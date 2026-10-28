@@ -1,0 +1,115 @@
+//! Stackless continuation state-machine host API, NOT a full compiler lowering.
+//! A frame pins CodeImage until continuation drop glue has run.
+//! Polling a budget cannot forcibly preempt ordinary synchronous native calls.
+use std::panic::{catch_unwind,AssertUnwindSafe};
+use std::sync::{Arc,Mutex,MutexGuard};
+use ucell_code_lifetime::CodeImage;
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub enum Event{
+ Start,Continue,Reply{request_id:u64,body:Vec<u8>},
+ Timeout{request_id:u64},Cancel,
+}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub enum Step{
+ Yield,Waiting{request_id:u64},Complete(Vec<u8>),Failed(String),
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Status{Ready,Waiting(u64),Done,Cancelled,Failed}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum ResumeError{WrongEvent,Finished,Panicked}
+/// All guest-managed references crossing a resume point must have verified
+/// layout/lifetime metadata. No &mut Actor state may survive a Yield/Waiting.
+pub trait Continuation:Send+'static{
+ fn resume(&mut self,event:Event,budget:&mut Budget)->Step;
+ fn on_cancel(&mut self){}
+}
+#[derive(Debug)]
+pub struct Budget{remaining:u32}
+impl Budget{
+ pub fn new(limit:u32)->Self{Self{remaining:limit}}
+ pub fn poll(&mut self)->bool{
+  if self.remaining==0{false}else{self.remaining-=1;true}
+ }
+ pub fn remaining(&self)->u32{self.remaining}
+}
+struct FrameState{
+ status:Status,
+ continuation:Box<dyn Continuation>,
+}
+pub struct Frame{
+ // Drop in field order: continuation MUST be destroyed before code guard.
+ inner:Mutex<FrameState>,
+ code:Arc<CodeImage>,
+}
+impl Frame{
+ pub fn new(code:Arc<CodeImage>,continuation:impl Continuation)->Self{
+  Self{inner:Mutex::new(FrameState{status:Status::Ready,
+   continuation:Box::new(continuation)}),code}
+ }
+ pub fn code_version(&self)->u64{self.code.version}
+ pub fn status(&self)->Status{
+  self.inner.lock().unwrap_or_else(|p|p.into_inner()).status
+ }
+ pub fn is_upgrade_boundary(&self)->bool{
+  matches!(self.status(),Status::Done|Status::Cancelled|Status::Failed)
+ }
+ pub fn resume(&self,event:Event,budget:u32)->Result<Step,ResumeError>{
+  let mut frame=self.inner.lock().unwrap_or_else(|p|p.into_inner());
+  let accepts=match (frame.status,&event){
+   (Status::Ready,Event::Start|Event::Continue|Event::Cancel)=>true,
+   (Status::Waiting(expected),Event::Reply{request_id,..}|
+      Event::Timeout{request_id}) if expected==*request_id=>true,
+   (Status::Waiting(_),Event::Cancel)=>true,
+   (Status::Done|Status::Cancelled|Status::Failed,_)=>return Err(ResumeError::Finished),
+   _=>false,
+  };
+  if !accepts{return Err(ResumeError::WrongEvent);}
+  if event==Event::Cancel{
+   let cleanup=catch_unwind(AssertUnwindSafe(||frame.continuation.on_cancel()));
+   frame.status=Status::Cancelled;
+   return cleanup.map(|_|Step::Failed("cancelled".into()))
+    .map_err(|_|ResumeError::Panicked);
+  }
+  let mut budget=Budget::new(budget);
+  let next=catch_unwind(AssertUnwindSafe(||frame.continuation.resume(event,&mut budget)))
+   .map_err(|_|ResumeError::Panicked);
+  match next{
+   Ok(step)=>{
+    frame.status=match &step{
+     Step::Yield=>Status::Ready,Step::Waiting{request_id}=>Status::Waiting(*request_id),
+     Step::Complete(_)=>Status::Done,Step::Failed(_)=>Status::Failed,
+    };
+    Ok(step)
+   }
+   Err(err)=>{frame.status=Status::Failed;Err(err)}
+  }
+ }
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ struct Await{stage:u8}
+ impl Continuation for Await{
+  fn resume(&mut self,event:Event,_budget:&mut Budget)->Step{
+   match (self.stage,event){
+    (0,Event::Start)=>{self.stage=1;Step::Waiting{request_id:8}},
+    (1,Event::Reply{request_id:8,body})=>{self.stage=2;Step::Complete(body)},
+    _=>Step::Failed("unexpected".into()),
+   }
+  }
+ }
+ #[test]
+ fn waiting_frame_pins_old_code(){
+  let image=Arc::new(CodeImage::new(1,[1;32],1,()));
+  let frame=Frame::new(image.clone(),Await{stage:0});
+  assert_eq!(frame.resume(Event::Start,5).unwrap(),Step::Waiting{request_id:8});
+  assert_eq!(frame.resume(Event::Reply{request_id:9,body:vec![]},5),
+    Err(ResumeError::WrongEvent));
+  assert!(!frame.is_upgrade_boundary());
+  assert_eq!(frame.resume(Event::Reply{request_id:8,body:vec![1]},5).unwrap(),
+    Step::Complete(vec![1]));
+  assert!(frame.is_upgrade_boundary());
+  drop(image);
+  assert_eq!(frame.code_version(),1);
+ }
+}
