@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use ucell_abi::{ActorHandle,ByteSpan,MutableByteSpan,GuestStatus};
 use ucell_app::{GuestError,GuestProgram};
+use ucell_runtime::ActorId;
 use ucell_code_lifetime::CodeImage;
 use ucell_loader::NativeCode;
 use ucell_schema::{decode,encode,Schema,Value,MAX_BYTES};
@@ -16,7 +17,7 @@ fn limit(next:usize)->Result<usize,GuestError>{
  Ok(next)
 }
 fn execute(
- image:&CodeImage,state:&Value,message:Option<&Value>,migrate:bool
+ image:&CodeImage,actor:Option<ActorId>,state:&Value,message:Option<&Value>,migrate:bool
 )->Result<(Value,Option<Value>),GuestError>{
  let native=image.resource::<NativeCode>().ok_or(GuestError::Version)?;
  let state_bytes=encode(state)?;
@@ -36,8 +37,14 @@ fn execute(
     }
    }else{
     match api.handle{
-     Some(func)=>unsafe{func(api.context,ActorHandle{slot:0,generation:1},
-      span(&state_bytes),span(&message_bytes),&mut state_out,&mut reply_out)},
+     Some(func)=>{
+      let actor=actor.ok_or(GuestError::Version);
+      match actor {
+       Ok(actor)=>unsafe{func(api.context,ActorHandle{slot:actor.slot,generation:actor.generation},
+        span(&state_bytes),span(&message_bytes),&mut state_out,&mut reply_out)},
+       Err(_)=>GuestStatus::Invalid as i32,
+      }
+     },
      None=>GuestStatus::Failed as i32,
     }
    }
@@ -63,12 +70,12 @@ pub fn make_native_program(
  image:Arc<CodeImage>,schema:Schema
 )->Result<Arc<GuestProgram>,GuestError>{
  let pin=Arc::clone(&image);
- Ok(Arc::new(GuestProgram::new(image,schema,move|state,message|{
-  let (next,response)=execute(&pin,state,Some(message),false)?;
+ Ok(Arc::new(GuestProgram::new(image,schema,move|actor,state,message|{
+  let (next,response)=execute(&pin,Some(actor),state,Some(message),false)?;
   *state=next;
   response.ok_or(GuestError::Rejected)
  })?))
 }
 pub fn migrate_native(target:&Arc<CodeImage>,old:&Value)->Result<Value,GuestError>{
- execute(target,old,None,true).map(|v|v.0)
+ execute(target,None,old,None,true).map(|v|v.0)
 }

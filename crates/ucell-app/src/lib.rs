@@ -16,7 +16,7 @@ impl From<SchemaError> for GuestError{
  fn from(e:SchemaError)->Self{Self::Schema(e)}
 }
 pub type GuestHandler=
- dyn Fn(&mut Value,&Value)->Result<Value,GuestError>+Send+Sync+'static;
+ dyn Fn(ActorId,&mut Value,&Value)->Result<Value,GuestError>+Send+Sync+'static;
 pub struct GuestProgram{
  pub code:Arc<CodeImage>,
  pub schema:Schema,
@@ -24,7 +24,7 @@ pub struct GuestProgram{
 }
 impl GuestProgram{
  pub fn new<F>(code:Arc<CodeImage>,schema:Schema,handler:F)->Result<Self,GuestError>
- where F:Fn(&mut Value,&Value)->Result<Value,GuestError>+Send+Sync+'static{
+ where F:Fn(ActorId,&mut Value,&Value)->Result<Value,GuestError>+Send+Sync+'static{
   if code.state_schema!=schema.version{return Err(GuestError::Version);}
   Ok(Self{code,schema,handler:Arc::new(handler)})
  }
@@ -40,13 +40,13 @@ impl ProgramCell{
  pub fn snapshot(&self)->Result<Vec<u8>,GuestError>{
   Ok(encode(&lock(&self.inner).value)?)
  }
- fn dispatch(&self,message:&Value)->Result<Value,GuestError>{
+ fn dispatch(&self,actor:ActorId,message:&Value)->Result<Value,GuestError>{
   let mut cell=lock(&self.inner);
   // Strong CodeImage pin covers the entire native handler or closure call.
   let program=Arc::clone(&cell.program);
   let _code_guard=Arc::clone(&program.code);
   let mut shadow=cell.value.clone();
-  let response=catch_unwind(AssertUnwindSafe(||(program.handler)(&mut shadow,message)))
+  let response=catch_unwind(AssertUnwindSafe(||(program.handler)(actor,&mut shadow,message)))
    .map_err(|_|GuestError::Panicked)??;
   program.schema.validate(&shadow)?;
   cell.value=shadow;
@@ -129,7 +129,7 @@ pub fn spawn(
  let cell=Arc::new(ProgramCell::new(program,initial).map_err(SpawnError::Guest)?);
  let handler_cell=Arc::clone(&cell);
  let address=runtime.spawn(capacity,move |envelope:Envelope,_context:&ActorContext|{
-  let result=handler_cell.dispatch(&envelope.message);
+  let result=handler_cell.dispatch(_context.id,&envelope.message);
   if let Some(reply)=envelope.reply{let _=reply.send(result);}
   ActorDecision::Continue
  }).map_err(SpawnError::Runtime)?;
@@ -150,7 +150,7 @@ mod tests{
  }
  fn program(v:u32)->Arc<GuestProgram>{
   Arc::new(GuestProgram::new(Arc::new(CodeImage::new(
-   v as u64,[v as u8;32],v,())),schema(v),|state,message|{
+   v as u64,[v as u8;32],v,())),schema(v),|_actor,state,message|{
    let Value::Record(fields)=state else{return Err(GuestError::Rejected);};
    let Value::I64(delta)=message else{return Err(GuestError::Rejected);};
    let Some(Value::I64(counter))=fields.get_mut(&1) else{return Err(GuestError::Rejected);};
