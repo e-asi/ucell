@@ -8,14 +8,12 @@ use std::fs;
 use std::io::{BufRead,BufReader,Write};
 use std::net::{TcpListener,TcpStream};
 use std::path::{Path,PathBuf};
-use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use ed25519_dalek::SigningKey;
-use ucell_app::{self,GuestProgram,VersionedActorRef};
-use ucell_arb::{sign,verify,Bundle,Entry};
-use ucell_cache::ImageCache;
-use ucell_code_lifetime::CodeImage;
+use ucell_app::{self,VersionedActorRef};
+use ucell_arb::{sign,Bundle,Entry};
+use ucell_release::ReleaseManager;
 use ucell_schema::{Field,Kind,Schema,Value};
 
 type DemoResult<T> = Result<T,String>;
@@ -27,35 +25,18 @@ fn schema(version:u32)->Schema {
  }
  Schema{type_id:10001,version,fields}
 }
-fn stage_native(
- cache:&ImageCache,library_file:&Path,version:u32,signing:&SigningKey,target:&str
-)->DemoResult<Arc<CodeImage>> {
- let kind=if cfg!(windows){"guest.dll"}else{"guest.so"};
- let resource_name=format!("native/{kind}");
- let native=fs::read(library_file).map_err(|e|e.to_string())?;
+fn sign_native(library_file:&Path,version:u32,signing:&SigningKey,target:&str)
+ ->DemoResult<Vec<u8>>{
+ let name=if cfg!(windows){"native/guest.dll"}else{"native/guest.so"};
+ let contents=fs::read(library_file).map_err(|e|e.to_string())?;
  let bundle=Bundle{
   manifest:format!("app=ucell-demo\nversion={version}\n").into_bytes(),
   target:target.to_string(),abi_major:1,
-  entries:BTreeMap::from([(resource_name.clone(),Entry{kind:1,bytes:native})]),
+  entries:BTreeMap::from([(name.into(),Entry{kind:1,bytes:contents})]),
  };
- // Production MUST use a separately provisioned signing identity and trust
- // policy; this intentionally uses a development-only deterministic key.
- let bytes=sign(&bundle,signing,"EXAMPLE-ONLY-UNTRUSTED",version as u64)
-  .map_err(|e|format!("sign: {e:?}"))?;
- let trusted=HashMap::from([("EXAMPLE-ONLY-UNTRUSTED".into(),signing.verifying_key())]);
- let verified=verify(&bytes,&trusted,version as u64)
-  .map_err(|e|format!("verify: {e:?}"))?;
- let staged=cache.stage(&verified,&resource_name,target)
-  .map_err(|e|format!("stage: {e:?}"))?;
- // SAFETY: this is a local development demo. Host controls file paths and
- // generated code, pre-verifies bytes, and uses a private, versioned cache.
- // In untrusted deployments, dependency closure and path races must be
- // hardened before invoking native code.
- unsafe {
-  ucell_loader::image_from_trusted_native(
-   version as u64,staged.release_id,version,&staged.path,staged.sha256
-  ).map_err(|e|format!("load: {e:?}"))
- }
+ // Deliberately insecure deterministic EXAMPLE-ONLY signer.
+ sign(&bundle,signing,"EXAMPLE-ONLY-UNTRUSTED",version as u64)
+  .map_err(|e|format!("sign: {e:?}"))
 }
 fn serve(actor:VersionedActorRef,listener:TcpListener)->DemoResult<()> {
  let (mut stream,_)=listener.accept().map_err(|e|e.to_string())?;
@@ -100,10 +81,14 @@ fn go()->DemoResult<()> {
  let key=SigningKey::from_bytes(&[41;32]);
  let target=format!("{}-{}",env::consts::ARCH,env::consts::OS);
  let private_cache:PathBuf=env::temp_dir().join(format!("ucell-spike-{}",std::process::id()));
- let cache=ImageCache::open(&private_cache).map_err(|e|format!("{e:?}"))?;
- let v1=stage_native(&cache,Path::new(&args[1]),1,&key,&target)?;
- let program1=ucell_native_adapter::make_native_program(Arc::clone(&v1),schema(1))
-  .map_err(|e|format!("{e:?}"))?;
+ let trusted=HashMap::from([("EXAMPLE-ONLY-UNTRUSTED".into(),key.verifying_key())]);
+ let manager=ReleaseManager::open(&private_cache,trusted,target.clone(),1,3)
+  .map_err(|e|format!("release manager: {e:?}"))?;
+ let first=sign_native(Path::new(&args[1]),1,&key,&target)?;
+ let release1=manager.prepare(&first,
+  if cfg!(windows){"native/guest.dll"}else{"native/guest.so"},1,schema(1))
+  .map_err(|e|format!("prepare v1: {e:?}"))?;
+ let program1=manager.activate(release1).map_err(|e|format!("activate v1: {e:?}"))?;
  let runtime=ucell_runtime::Runtime::new(2,32).map_err(|e|format!("{e:?}"))?;
  let actor=ucell_app::spawn(&runtime,1024,program1,
   Value::Record(BTreeMap::from([(1,Value::I64(0))])))
@@ -117,15 +102,18 @@ fn go()->DemoResult<()> {
  let mut responses=BufReader::new(client.try_clone().map_err(|e|e.to_string())?);
  assert_eq!(send(&mut client,&mut responses,"ADD 50")?,"50");
  assert_eq!(send(&mut client,&mut responses,"VERSION")?,"1");
- let v2=stage_native(&cache,Path::new(&args[2]),2,&key,&target)?;
- let program2:Arc<GuestProgram>=ucell_native_adapter::make_native_program(
-  Arc::clone(&v2),schema(2)
- ).map_err(|e|format!("{e:?}"))?;
- actor.migrate(program2,|state|ucell_native_adapter::migrate_native(&v2,state))
-  .map_err(|e|format!("migrate: {e:?}"))?;
+ let second=sign_native(Path::new(&args[2]),2,&key,&target)?;
+ let release2=manager.prepare(&second,
+  if cfg!(windows){"native/guest.dll"}else{"native/guest.so"},2,schema(2))
+  .map_err(|e|format!("prepare v2: {e:?}"))?;
+ manager.activate(release2).map_err(|e|format!("activate v2: {e:?}"))?;
+ manager.migrate_actor(&actor,release2).map_err(|e|format!("migrate: {e:?}"))?;
  assert_eq!(send(&mut client,&mut responses,"VERSION")?,"2");
  assert_eq!(send(&mut client,&mut responses,"GOLD")?,"50");
  assert_eq!(send(&mut client,&mut responses,"ADD 5")?,"55");
+ // Old guest code may be unloaded only after its last Actor/closure guard
+ // is gone. The cache file is intentionally not deleted here.
+ assert!(manager.retire_unused().contains(&release1));
  client.write_all(b"QUIT\n").map_err(|e|e.to_string())?;
  server.join().map_err(|_|"server panicked")??;
  println!("native .arb V1->V2 upgrade; same TCP connection, gold=55");

@@ -6,11 +6,8 @@ license.workspace = true
 
 [dependencies]
 ucell-arb = { path = "../../crates/ucell-arb" }
-ucell-cache = { path = "../../crates/ucell-cache" }
-ucell-loader = { path = "../../crates/ucell-loader" }
-ucell-native-adapter = { path = "../../crates/ucell-native-adapter" }
+ucell-release = { path = "../../crates/ucell-release" }
 ucell-app = { path = "../../crates/ucell-app" }
 ucell-runtime = { path = "../../crates/ucell-runtime" }
-ucell-code-lifetime = { path = "../../crates/ucell-code-lifetime" }
 ucell-schema = { path = "../../crates/ucell-schema" }
 ed25519-dalek = "2"
