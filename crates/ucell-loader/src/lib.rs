@@ -5,7 +5,7 @@ use libloading::{Library, Symbol};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use ucell_abi::{EntryPoint, GuestV1, UCELL_ABI_MAGIC, UCELL_ABI_MAJOR};
+use ucell_abi::{EntryPoint, GuestV1, UCELL_ABI_MAGIC, UCELL_ABI_MAJOR, UCELL_ABI_MINOR};
 use ucell_code_lifetime::CodeImage;
 
 #[derive(Debug)]
@@ -56,6 +56,7 @@ impl NativeCode {
         if table.is_null() { return Err(LoadError::MissingEntry); }
         let table = unsafe { &*table };
         if table.magic != UCELL_ABI_MAGIC || table.abi_major != UCELL_ABI_MAJOR
+            || table.abi_minor != UCELL_ABI_MINOR || table.reserved != 0
             || table.handle.is_none() {
             return Err(LoadError::AbiMismatch);
         }
@@ -66,12 +67,16 @@ impl NativeCode {
 /// The CodeImage is the lifetime root for native code. All native user work
 /// must clone this guard BEFORE acquiring any function pointer, not after.
 pub unsafe fn image_from_trusted_native(
-    version: u64, release: [u8; 32], schema: u32,
+    version: u64, release: [u8; 32], schema: u32, type_id: u128,
     path: &Path, expected_sha256: [u8; 32],
 ) -> Result<Arc<CodeImage>, LoadError> {
     let library = unsafe { NativeCode::open_trusted(path, expected_sha256)? };
     unsafe { library.with_v1(|table| {
-        if table.state_schema != schema { Err(LoadError::AbiMismatch) } else { Ok(()) }
+        if table.state_schema != schema ||
+           table.state_type_lo != type_id as u64 ||
+           table.state_type_hi != (type_id >> 64) as u64 {
+            Err(LoadError::AbiMismatch)
+        } else { Ok(()) }
     })? }?;
     Ok(Arc::new(CodeImage::new(version, release, schema, library)))
 }

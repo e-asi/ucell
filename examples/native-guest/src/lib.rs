@@ -98,7 +98,8 @@ struct ThreadSafeGuest(GuestV1);
 unsafe impl Sync for ThreadSafeGuest {}
 static TABLE:ThreadSafeGuest=ThreadSafeGuest(GuestV1{
  magic:UCELL_ABI_MAGIC,abi_major:UCELL_ABI_MAJOR,abi_minor:UCELL_ABI_MINOR,
- state_schema:SCHEMA,reserved:0,context:std::ptr::null_mut(),
+ state_schema:SCHEMA,reserved:0,state_type_lo:10001,state_type_hi:0,
+ context:std::ptr::null_mut(),
  handle:Some(handle),migrate:Some(migrate),
 });
 #[no_mangle]

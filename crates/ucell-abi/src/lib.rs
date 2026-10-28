@@ -1,7 +1,7 @@
 //! Provisional native module ABI. No Rust struct, String, Vec or panic crosses FFI.
 use std::ffi::c_void;
 pub const UCELL_ABI_MAJOR: u32 = 1;
-pub const UCELL_ABI_MINOR: u32 = 0;
+pub const UCELL_ABI_MINOR: u32 = 1;
 pub const UCELL_ABI_MAGIC: [u8; 8] = *b"UCELLABI";
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +33,9 @@ pub struct GuestV1 {
     pub abi_minor: u32,
     pub state_schema: u32,
     pub reserved: u32,
+    /// Type identity encoded as two fixed-width C-compatible halves.
+    pub state_type_lo: u64,
+    pub state_type_hi: u64,
     pub context: *mut c_void,
     pub handle: Option<HandleMessage>,
     pub migrate: Option<MigrateState>,

@@ -415,7 +415,9 @@ struct SafeTable(GuestV1);
 unsafe impl Sync for SafeTable {}
 static ENTRY:SafeTable=SafeTable(GuestV1{
  magic:UCELL_ABI_MAGIC,abi_major:UCELL_ABI_MAJOR,abi_minor:UCELL_ABI_MINOR,
- state_schema:STATE_VERSION,reserved:0,context:std::ptr::null_mut(),
+ state_schema:STATE_VERSION,reserved:0,
+ state_type_lo:TYPE_ID as u64,state_type_hi:(TYPE_ID>>64) as u64,
+ context:std::ptr::null_mut(),
  handle:Some(handle_guest),migrate:Some(migrate_guest),
 });
 #[no_mangle]

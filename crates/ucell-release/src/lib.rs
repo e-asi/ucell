@@ -91,7 +91,7 @@ impl ReleaseManager{
   // and no untrusted writers on any ancestor of the loaded image path.
   let code=unsafe{
    ucell_loader::image_from_trusted_native(
-    code_version,release_id,schema.version,&staged.path,staged.sha256
+    code_version,release_id,schema.version,schema.type_id,&staged.path,staged.sha256
    )
   }.map_err(|e|Error::Load(format!("{e:?}")))?;
   let program=ucell_native_adapter::make_native_program(Arc::clone(&code),schema)
