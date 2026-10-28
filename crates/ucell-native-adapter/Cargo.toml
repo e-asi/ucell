@@ -10,3 +10,4 @@ ucell-app = { path = "../ucell-app" }
 ucell-code-lifetime = { path = "../ucell-code-lifetime" }
 ucell-loader = { path = "../ucell-loader" }
 ucell-schema = { path = "../ucell-schema" }
+ucell-runtime = { path = "../ucell-runtime" }

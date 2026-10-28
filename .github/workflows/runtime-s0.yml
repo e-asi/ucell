@@ -1,9 +1,8 @@
 name: Rust Runtime S0
+# Validation is intentionally deferred until the final development gate.
+# No automatic push/PR compilation while source-only implementation proceeds.
 on:
-  push:
-    branches: [feature/runtime-s0]
-  pull_request:
-    branches: [main]
+  workflow_dispatch:
 jobs:
   runtime-test:
     strategy:
@@ -18,3 +17,5 @@ jobs:
         run: cargo test --workspace
       - name: Run counter demo
         run: cargo run -p actor-counter
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings

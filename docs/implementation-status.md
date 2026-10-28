@@ -1,0 +1,42 @@
+# ucell v2.2 implementation status — source-only development
+
+Working branch: feature/runtime-s0 (one branch). Source has been committed without local or CI build/test validation on request. The GitHub Actions workflow is manual-only until the final gate. **Writing a crate, unit-test source or demo is not the same as passing the specification's acceptance gates.**
+
+## Source implemented (at prototype depth)
+
+- RT-01/02, MSG-01: typed ActorId, bounded queued mailbox, work-stealing M:N workers, fairness budget, per-Actor single-handler processing. Scheduler's ordinary synchronous handlers are still non-preemptive.
+- RT-04/06, MSG-02/04: basic one-for-one supervisor (polling), bounded timers, correlation slots and tag-indexed receive. No comprehensive race/model checking.
+- RT-05, MSG-03: Actor Arena, shared immutable/owned bytes, bounded buffer reuse; not yet a full ownership checker or GC.
+- SPEC-02/SPEC-03: experimental native C ABI and canonical state/schema representation (not frozen specs).
+- PKG-01/02: signed deterministic ARB experimental binary profile, not the final canonical-CBOR ARB v1.
+- PKG-03/LDR-01/LDR-02: content-addressed cache, versioned native DLL/SO loading, Arc CodeImage strong pins; not yet proven TOCTOU/dependency/callback-safe in untrusted deployments.
+- HOT-01/HOT-02: shadow-state migrations, basic release-state coordinator and Native migration bridge; no fleet-level transactional rollback or full lifecycle FSM.
+- COMP-01/02/03/06 partial: lexer, parser, preliminary name/type checks and restricted scalar LLVM codegen through clang; no Actor or async lowering.
+- IO-02/03 partial: portable mio TCP readiness loop, pinned operation token lifecycle, simple HTTP/1.1 and WebSocket parsers. No direct IOCP-specific implementation, TLS or HTTP/2.
+- DIST-01/02 partial: bounded versioned message wire and local owner-epoch cache; no distributed transport, consensus, membership or exactly-once.
+- DIST-03 partial: immutable canonical snapshots; no durable atomic business transaction.
+- Examples: Rust Actor counter, Rust live TCP state switch, native cdylib guest and signed ARB -> verified cache -> OS-load -> Actor migration with one live TCP connection (source only).
+
+## Required before claiming a language/runtime release
+
+### Gate S0
+- Compile native V1 and V2 on Linux and Windows and run the native-hot-upgrade demo.
+- Verify no old code is unloaded while any handler, continuation, callbacks or drop glue remain.
+- Audit C ABI buffers/panics and image loader dependencies/TOCTOU.
+- Work-stealing fairness, deadlocks, lost wakeups, shutdown and high-volume soak.
+
+### Gate G0-G2
+- RFC-0001, RFC-0002 continuation/effect/ownership and memory lifecycle semantics, true compiler-to-Actor lowering, semantic type checking and comprehensive golden tests.
+- Durable capacity/overload policies, Timer and RPC cancellation race models, one-for-all/rest supervision.
+
+### Gate G3-G6
+- Windows IOCP Overlapped completion + Linux epoll token implementation with cancellation proof.
+- Fully interoperable canonical CBOR ARB v1, pinned production trust store and revocation.
+- Verified multi-version migration and rollback policies, inter-version wire adapters, epoch-based old code reclaim without UAF.
+
+### Gate G7+ and production
+- Persisted Actor recovery and replay / idempotency contracts; cluster routing and owner fencing with actual consensus or storage enforcement.
+- Full language front end (generics, match, borrow/move/effect analysis, async MIR, native LLVM objects), stdlib, LSP and source diagnostics.
+- HTTP/WS/TLS integration, observability, benchmarks, fuzzing, OS sanitizers and reproducible release gates.
+
+Not run: cargo fmt, cargo check, cargo clippy, unit/integration tests, benchmarks or manual native smoke. Do not merge the draft PR to main until full verification.
