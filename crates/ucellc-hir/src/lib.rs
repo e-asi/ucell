@@ -1,0 +1,244 @@
+//! Early semantic checking. Not yet full ownership/effect/borrow checking.
+use std::collections::{HashMap,HashSet};
+use ucellc_parser::{Actor,Expr,Function,Item,Program,Statement,Type};
+
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub enum Ty{I64,U64,Bool,String,Unit,Other(String)}
+impl Ty{
+ pub fn from_ast(t:&Type)->Self{
+  match t.name.as_str(){
+   "i64"=>Self::I64,"u64"=>Self::U64,"bool"=>Self::Bool,
+   "String"|"string"=>Self::String,"unit"=>Self::Unit,
+   name=>Self::Other(name.into()),
+  }
+ }
+}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct Diagnostic{pub code:&'static str,pub message:String}
+fn err(code:&'static str,message:impl Into<String>)->Diagnostic{
+ Diagnostic{code,message:message.into()}
+}
+fn compatible(expected:&Ty,actual:&Ty,expr:&Expr)->bool{
+ expected==actual||
+ (expected==&Ty::U64&&actual==&Ty::I64&&matches!(expr,Expr::Integer(n) if *n>=0))
+}
+struct Context<'a>{
+ locals:HashMap<String,Ty>,
+ fields:HashMap<String,Ty>,
+ functions:&'a HashMap<String,(Vec<Ty>,Ty)>,
+ diagnostics:Vec<Diagnostic>,
+ return_ty:Ty,
+}
+impl Context<'_>{
+ fn resolve(&mut self,expr:&Expr)->Ty{
+  match expr{
+   Expr::Integer(_)=>Ty::I64,Expr::Boolean(_)=>Ty::Bool,
+   Expr::String(_)=>Ty::String,
+   Expr::Variable(name)=>{
+    if name=="state"{return Ty::Other("ActorState".into());}
+    self.locals.get(name).cloned().unwrap_or_else(||{
+     self.diagnostics.push(err("UnknownName",format!("undefined variable: {name}")));
+     Ty::Other("<error>".into())
+    })
+   }
+   Expr::Field{base,name}=>{
+    if matches!(base.as_ref(),Expr::Variable(s) if s=="state"){
+     self.fields.get(name).cloned().unwrap_or_else(||{
+      self.diagnostics.push(err("UnknownField",format!("unknown Actor field: {name}")));
+      Ty::Other("<error>".into())
+     })
+    }else{
+     self.diagnostics.push(err("UnsupportedField","arbitrary record member access is not yet typed"));
+     Ty::Other("<error>".into())
+    }
+   }
+   Expr::Group(inner)=>self.resolve(inner),
+   Expr::Unary{operator,operand}=>{
+    let value=self.resolve(operand);
+    let expected=if operator=="!"{Ty::Bool}else{Ty::I64};
+    if value!=expected{self.diagnostics.push(err("TypeMismatch",format!("{operator} needs {expected:?}, got {value:?}")));}
+    expected
+   }
+   Expr::Call{callee,arguments}=>{
+    let Expr::Variable(name)=callee.as_ref() else{
+     self.diagnostics.push(err("InvalidCall","call target must be a function name"));return Ty::Other("<error>".into());
+    };
+    if name=="print"{for arg in arguments{self.resolve(arg);}return Ty::Unit;}
+    if name=="assert"{
+     if arguments.len()!=1{self.diagnostics.push(err("ArgumentCount","assert expects one argument"));}
+     for arg in arguments{
+      if self.resolve(arg)!=Ty::Bool{self.diagnostics.push(err("TypeMismatch","assert expects bool"));}
+     }
+     return Ty::Unit;
+    }
+    let Some((params,return_ty))=self.functions.get(name) else{
+     self.diagnostics.push(err("UnknownFunction",format!("unknown function: {name}")));
+     return Ty::Other("<error>".into());
+    };
+    let params=params.clone();let result=return_ty.clone();
+    if params.len()!=arguments.len(){self.diagnostics.push(err("ArgumentCount",format!("{name} expects {} arguments",params.len())));}
+    for (index,arg) in arguments.iter().enumerate(){
+     let actual=self.resolve(arg);
+     if let Some(expected)=params.get(index){
+      if !compatible(expected,&actual,arg){
+       self.diagnostics.push(err("TypeMismatch",format!("argument {index}: expected {expected:?}, got {actual:?}")));
+      }
+     }
+    }
+    result
+   }
+   Expr::Binary{operator,left,right}=>{
+    if matches!(operator.as_str(),"="|"+="|"-="|"*="|"/="){
+     if !matches!(left.as_ref(),Expr::Variable(_)|Expr::Field{..}){
+      self.diagnostics.push(err("InvalidAssignment","assignment target is not a place"));
+     }
+     let lhs=self.resolve(left);let rhs=self.resolve(right);
+     if !compatible(&lhs,&rhs,right){self.diagnostics.push(err("TypeMismatch","incompatible assignment types"));}
+     return lhs;
+    }
+    let left_ty=self.resolve(left);let right_ty=self.resolve(right);
+    match operator.as_str(){
+     "+"|"-"|"*"|"/"|"%"=>{
+      if left_ty!=Ty::I64||right_ty!=Ty::I64{
+       self.diagnostics.push(err("TypeMismatch","integer arithmetic expects i64 operands"));
+      }
+      Ty::I64
+     }
+     "=="|"!="=>{
+      if left_ty!=right_ty{self.diagnostics.push(err("TypeMismatch","comparison requires equal types"));}
+      Ty::Bool
+     }
+     "<"|"<="|">"|">="=>{
+      if left_ty!=right_ty||!matches!(left_ty,Ty::I64|Ty::U64){
+       self.diagnostics.push(err("TypeMismatch","ordering expects matching integers"));
+      }
+      Ty::Bool
+     }
+     "&&"|"||"=>{
+      if left_ty!=Ty::Bool||right_ty!=Ty::Bool{
+       self.diagnostics.push(err("TypeMismatch","logic expects bool operands"));
+      }
+      Ty::Bool
+     }
+     _=>{self.diagnostics.push(err("UnknownOperator","unknown operator"));Ty::Other("<error>".into())}
+    }
+   }
+  }
+ }
+ fn stmt(&mut self,s:&Statement){
+  match s{
+   Statement::Let{name,ty,value}=>{
+    let actual=self.resolve(value);
+    let selected=ty.as_ref().map(Ty::from_ast).unwrap_or_else(||actual.clone());
+    if !compatible(&selected,&actual,value){
+     self.diagnostics.push(err("TypeMismatch",format!("let {name}: {selected:?} cannot hold {actual:?}")));
+    }
+    if self.locals.insert(name.clone(),selected).is_some(){
+     self.diagnostics.push(err("DuplicateBinding",format!("duplicate binding {name}")));
+    }
+   }
+   Statement::Return(expr)=>{
+    let actual=expr.as_ref().map(|e|self.resolve(e)).unwrap_or(Ty::Unit);
+    let accepted=expr.as_ref().is_some_and(|e|compatible(&self.return_ty,&actual,e))||
+      (expr.is_none()&&self.return_ty==Ty::Unit);
+    if !accepted{
+     self.diagnostics.push(err("ReturnType",format!("expected {:?}, got {actual:?}",self.return_ty)));
+    }
+   }
+   Statement::Expr(expr)=>{self.resolve(expr);}
+   Statement::Block(body)=>{
+    let original=self.locals.clone();
+    for s in body{self.stmt(s);}
+    self.locals=original;
+   }
+   Statement::If{condition,then_body,else_body}=>{
+    if self.resolve(condition)!=Ty::Bool{
+     self.diagnostics.push(err("TypeMismatch","if condition must be bool"));
+    }
+    let original=self.locals.clone();
+    for s in then_body{self.stmt(s);}
+    self.locals=original.clone();
+    for s in else_body{self.stmt(s);}
+    self.locals=original;
+   }
+   Statement::While{condition,body}=>{
+    if self.resolve(condition)!=Ty::Bool{
+     self.diagnostics.push(err("TypeMismatch","while condition must be bool"));
+    }
+    let original=self.locals.clone();
+    for s in body{self.stmt(s);}
+    self.locals=original;
+   }
+  }
+ }
+}
+fn check_fn(
+ f:&Function, fields:&HashMap<String,Ty>,functions:&HashMap<String,(Vec<Ty>,Ty)>
+)->Vec<Diagnostic>{
+ let mut diagnostics=Vec::new();
+ if f.public&&f.output.is_none(){
+  diagnostics.push(err("PublicSignature",format!("public fn {} requires return type",f.name)));
+ }
+ let mut locals=HashMap::new();
+ for param in &f.params{
+  if locals.insert(param.name.clone(),Ty::from_ast(&param.ty)).is_some(){
+   diagnostics.push(err("DuplicateParameter",format!("duplicate parameter {}",param.name)));
+  }
+ }
+ let mut ctx=Context{locals,fields:fields.clone(),functions,diagnostics,
+  return_ty:f.output.as_ref().map(Ty::from_ast).unwrap_or(Ty::Unit)};
+ for stmt in &f.body{ctx.stmt(stmt);}
+ ctx.diagnostics
+}
+fn check_actor(actor:&Actor,funcs:&HashMap<String,(Vec<Ty>,Ty)>)->Vec<Diagnostic>{
+ let mut errs=Vec::new();let mut fields=HashMap::new();
+ for field in &actor.state{
+  let ty=Ty::from_ast(&field.ty);
+  if fields.insert(field.name.clone(),ty.clone()).is_some(){
+   errs.push(err("DuplicateField",format!("duplicate field {}",field.name)));
+  }
+  let literal_ty=match &field.initial{
+   Expr::Integer(_)=>Ty::I64,Expr::Boolean(_)=>Ty::Bool,
+   Expr::String(_)=>Ty::String,_=>Ty::Other("<expression>".into()),
+  };
+  if !compatible(&ty,&literal_ty,&field.initial){
+   errs.push(err("TypeMismatch",format!("invalid initializer for {}",field.name)));
+  }
+ }
+ for handler in &actor.handlers{errs.extend(check_fn(handler,&fields,funcs));}
+ let mut edges=HashSet::new();
+ for upgrade in &actor.upgrades{
+  if upgrade.from>=upgrade.to||!edges.insert((upgrade.from,upgrade.to)){
+   errs.push(err("InvalidUpgrade",format!("invalid/duplicate upgrade {} -> {}",upgrade.from,upgrade.to)));
+  }
+ }
+ errs
+}
+pub fn check(program:&Program)->Vec<Diagnostic>{
+ let mut errors=Vec::new();let mut functions=HashMap::new();let mut names=HashSet::new();
+ for item in &program.items{
+  let name=match item{Item::Function(f)=>&f.name,Item::Actor(a)=>&a.name};
+  if !names.insert(name.clone()){errors.push(err("DuplicateItem",format!("duplicate item {name}")));}
+  if let Item::Function(f)=item{
+   functions.insert(f.name.clone(),(f.params.iter().map(|p|Ty::from_ast(&p.ty)).collect(),
+    f.output.as_ref().map(Ty::from_ast).unwrap_or(Ty::Unit)));
+  }
+ }
+ for item in &program.items{
+  match item{
+   Item::Function(f)=>errors.extend(check_fn(f,&HashMap::new(),&functions)),
+   Item::Actor(actor)=>errors.extend(check_actor(actor,&functions)),
+  }
+ }
+ errors
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use ucellc_parser::parse;
+ #[test]
+ fn rejects_type_error(){
+  let ast=parse("fn main() -> i64 { let n: bool = 5; return 3; }").unwrap();
+  assert!(check(&ast).iter().any(|e|e.code=="TypeMismatch"));
+ }
+}
