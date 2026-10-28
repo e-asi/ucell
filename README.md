@@ -9,12 +9,15 @@ Modules:
 - ucell-schema: canonical bounded state values with stable numbered fields.
 - ucell-code-lifetime: pinned CodeImage registry and guarded reclamation.
 - ucell-upgrade: shadow-state migration and minimal release coordinator.
+- ucell-release: verified native release manager with prepare/activate/migrate/retire.
 - ucell-abi: provisional C ABI for native handlers/migrations.
 - ucell-loader: trusted native .dll/.so loader with SHA256 check and code pinning.
 - ucell-arb: deterministic signed ARB prototype, not frozen canonical CBOR v1.
-- ucellc-lexer/parser/hir/llvm/cli: early language front-end and scalar AOT path.
+- ucellc-lexer/parser/hir/effects/ownership/mir/llvm/cli: conservative static semantics, CFG MIR and restricted scalar LLVM AOT.
 - examples/hello/main.cer: LLVM scalar subset demo.
 - examples/hot-upgrade-player/main.cer: Actor syntax-only demo.
+- examples/native-guest: V1/V2 Rust cdylib C ABI modules.
+- examples/native-hot-upgrade: signed ARB + native loader + same TCP connection migration (source-only).
 - examples/actor-counter: Rust Actor runtime demo.
 
 Native clang build example:
@@ -25,3 +28,18 @@ Native clang build example:
     cargo run -p ucellc -- run examples/hello/main.cer
 
 Pending: work stealing, async, supervision, native callback lifecycle, complete official ARB v1, secure staging, IOCP/epoll, full Actor codegen, wire adapters, distributed runtime, fuzz and benchmark gates. See docs/compiler-status.md and docs/adr/0001-runtime-spike.md. All work remains on feature/runtime-s0 until verified.
+
+## Native hot upgrade S0 prototype
+
+Source-level Linux and Windows scripts, not yet executed:
+
+    bash scripts/native-spike-linux.sh
+    ./scripts/native-spike-windows.ps1
+
+The example uses an intentionally insecure embedded development signing key. NEVER deploy it as a production signer.
+
+Compiler partial MIR tool:
+
+    cargo run -p ucellc -- emit-mir examples/hello/main.cer
+
+See docs/CHECKPOINT.md for exact implementation boundaries and remaining P0 work. Automated CI runs have been deferred to manual triggering at the final verification gate.
