@@ -15,6 +15,8 @@ fn usage()->String{
   ucellc emit-mir input.cer
   ucellc build input.cer [output]
   ucellc run input.cer
+  ucellc actor-generate input.cer ACTOR VERSION OUT_DIR
+  ucellc actor-build input.cer ACTOR VERSION OUT_DIR
 
 Build requires clang on PATH. Only scalar i64 functions are supported in code generation."
  .into()
@@ -51,12 +53,44 @@ fn build(input:&Path,output:&Path)->Result<(),String>{
  println!("compiled {}",output.display());
  Ok(())
 }
+fn actor_project(input:&Path,actor:&str,version:u32,output:&Path)->Result<(),String>{
+ let ast=program(input)?;
+ let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize()
+  .map_err(|e|format!("ucell workspace root: {e}"))?;
+ let generated=ucellc_actor::generate(&ast,actor,version,&root)
+  .map_err(|e|e.0)?;
+ fs::create_dir_all(output.join("src")).map_err(|e|e.to_string())?;
+ fs::write(output.join("Cargo.toml"),generated.cargo_toml)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("src/lib.rs"),generated.source)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("initial-state.bin"),generated.initial_state)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("state-schema.txt"),generated.schema_description)
+  .map_err(|e|e.to_string())?;
+ println!("generated {} guest ABI source for Actor {} v{}",
+  output.display(),actor,version);
+ Ok(())
+}
 fn go()->Result<(),String>{
  let args:Vec<String>=env::args().collect();
  if args.len()<3 {return Err(usage());}
  let op=args[1].as_str();
  let input=Path::new(&args[2]);
  match op{
+  "actor-generate"|"actor-build"=>{
+   if args.len()!=6{return Err(usage());}
+   let version=args[4].parse::<u32>().map_err(|e|e.to_string())?;
+   let output=Path::new(&args[5]);
+   actor_project(input,&args[3],version,output)?;
+   if op=="actor-build"{
+    let status=Command::new("cargo").arg("build").arg("--release")
+     .arg("--manifest-path").arg(output.join("Cargo.toml"))
+     .status().map_err(|e|format!("cannot launch cargo: {e}"))?;
+    if !status.success(){return Err(format!("guest cargo build failed: {status}"));}
+    println!("native guest built under {}/target/release",output.display());
+   }
+  }
   "tokens"=>{
    let src=fs::read_to_string(input).map_err(|e|e.to_string())?;
    let tokens=ucellc_lexer::tokenize(&src).map_err(|diagnostics|

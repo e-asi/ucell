@@ -337,7 +337,7 @@ fn generate_actor(
  let schema_path=workspace_root.join("crates/ucell-schema");
  let package_name=format!("ucell_generated_{}",actor.name.to_ascii_lowercase());
  let cargo_toml=format!(
-  "[package]\nname = {:?}\nversion = \"0.0.1\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nucell-abi = {{ path = {:?} }}\nucell-schema = {{ path = {:?} }}\n",
+  "[package]\nname = {:?}\nversion = \"0.0.1\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[workspace]\n\n[dependencies]\nucell-abi = {{ path = {:?} }}\nucell-schema = {{ path = {:?} }}\n",
   package_name,abi_path.to_string_lossy().to_string(),schema_path.to_string_lossy().to_string()
  );
  let mut schema_description=format!(

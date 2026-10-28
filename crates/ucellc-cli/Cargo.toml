@@ -12,3 +12,4 @@ ucellc-llvm = { path = "../ucellc-llvm" }
 ucellc-effects = { path = "../ucellc-effects" }
 ucellc-mir = { path = "../ucellc-mir" }
 ucellc-ownership = { path = "../ucellc-ownership" }
+ucellc-actor = { path = "../ucellc-actor" }
