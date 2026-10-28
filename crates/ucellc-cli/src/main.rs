@@ -12,6 +12,7 @@ fn usage()->String{
   ucellc check input.cer
   ucellc tokens input.cer
   ucellc emit-llvm input.cer [output.ll]
+  ucellc emit-mir input.cer
   ucellc build input.cer [output]
   ucellc run input.cer
 
@@ -63,6 +64,16 @@ fn go()->Result<(),String>{
   "check"=>{
    let ast=program(input)?;
    println!("OK: {} items",ast.items.len());
+  }
+  "emit-mir"=>{
+   let ast=program(input)?;
+   for item in &ast.items{
+    if let ucellc_parser::Item::Function(f)=item{
+     let mir=ucellc_mir::lower_function(f)
+      .map_err(|err|format!("{}: {}",f.name,err.message))?;
+     println!("{mir:#?}");
+    }
+   }
   }
   "emit-llvm"=>{
    let output=output_path(input,args.get(3),"ll");
