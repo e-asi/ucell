@@ -214,3 +214,190 @@ mod tests{
   assert_eq!(registry.register(42,7,broken),Err(Error::UnsupportedChange));
  }
 }
+
+
+/// A deterministic, canonical wire contract artifact that can be included
+/// as signed content in an ARB. A catalog belongs to ONE Actor/version.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct MessageDescriptor{
+ pub id:u32,
+ pub name:String,
+ pub arguments:Vec<ucell_schema::Field>,
+ pub output:Option<ucell_schema::Kind>,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct MessageCatalog{
+ pub actor_type_id:u128,
+ pub version:u32,
+ pub messages:Vec<MessageDescriptor>,
+}
+fn kind_code(kind:ucell_schema::Kind)->u64{
+ use ucell_schema::Kind;
+ match kind{
+  Kind::Bool=>1,Kind::I64=>2,Kind::U64=>3,Kind::Text=>4,
+  Kind::Bytes=>5,Kind::Array=>6,Kind::Record=>7,
+ }
+}
+fn kind_from_code(code:u64)->Result<ucell_schema::Kind,Error>{
+ use ucell_schema::Kind;
+ match code{
+  1=>Ok(Kind::Bool),2=>Ok(Kind::I64),3=>Ok(Kind::U64),
+  4=>Ok(Kind::Text),5=>Ok(Kind::Bytes),
+  6=>Ok(Kind::Array),7=>Ok(Kind::Record),
+  _=>Err(Error::NonCanonical),
+ }
+}
+fn rec(items:impl IntoIterator<Item=(u32,Value)>)->Value{
+ Value::Record(items.into_iter().collect())
+}
+fn expect_record(value:&Value)->Result<&BTreeMap<u32,Value>,Error>{
+ let Value::Record(fields)=value else{return Err(Error::NonCanonical);};
+ Ok(fields)
+}
+fn expect_u64(value:Option<&Value>)->Result<u64,Error>{
+ let Some(Value::U64(value))=value else{return Err(Error::NonCanonical);};
+ Ok(*value)
+}
+fn expect_text(value:Option<&Value>)->Result<&str,Error>{
+ let Some(Value::Text(value))=value else{return Err(Error::NonCanonical);};
+ Ok(value.as_str())
+}
+fn expect_array(value:Option<&Value>)->Result<&Vec<Value>,Error>{
+ let Some(Value::Array(value))=value else{return Err(Error::NonCanonical);};
+ Ok(value)
+}
+impl MessageCatalog{
+ pub fn validate(&self)->Result<(),Error>{
+  if self.actor_type_id==0||self.version==0||self.messages.len()>4096{
+   return Err(Error::InvalidArguments);
+  }
+  let mut ids=std::collections::HashSet::new();
+  let mut names=std::collections::HashSet::new();
+  for message in &self.messages{
+   if message.id==0||message.name.is_empty()||
+    !ids.insert(message.id)||!names.insert(&message.name){
+    return Err(Error::DuplicateHandler);
+   }
+   Schema{type_id:self.actor_type_id,version:self.version,
+    fields:message.arguments.clone()}.validate_definition()?;
+  }
+  Ok(())
+ }
+ pub fn encode(&self)->Result<Vec<u8>,Error>{
+  self.validate()?;
+  let mut sorted=self.messages.clone();
+  sorted.sort_by_key(|message|message.id);
+  let mut defs=Vec::new();
+  for message in sorted{
+   let mut args=message.arguments;
+   args.sort_by_key(|arg|arg.id);
+   let fields=args.into_iter().map(|arg|{
+    rec([
+     (1,Value::U64(arg.id as u64)),
+     (2,Value::Text(arg.name)),
+     (3,Value::U64(kind_code(arg.kind))),
+     (4,arg.default.unwrap_or(Value::Null))
+    ])
+   }).collect();
+   defs.push(rec([
+    (1,Value::U64(message.id as u64)),
+    (2,Value::Text(message.name)),
+    (3,Value::U64(message.output.map(kind_code).unwrap_or(0))),
+    (4,Value::Array(fields))
+   ]));
+  }
+  let data=rec([
+   (1,Value::Bytes(self.actor_type_id.to_le_bytes().to_vec())),
+   (2,Value::U64(self.version as u64)),
+   (3,Value::Array(defs)),
+  ]);
+  let output=encode_value(&data)?;
+  if output.len()>MAX_FRAME{return Err(Error::TooLarge);}
+  Ok(output)
+ }
+ pub fn decode(input:&[u8])->Result<Self,Error>{
+  if input.len()>MAX_FRAME{return Err(Error::TooLarge);}
+  let data=decode_value(input)?;
+  let root=expect_record(&data)?;
+  if root.len()!=3{return Err(Error::NonCanonical);}
+  let Some(Value::Bytes(id_bytes))=root.get(&1) else{return Err(Error::NonCanonical);};
+  let actor_type_id=u128::from_le_bytes(id_bytes.as_slice()
+   .try_into().map_err(|_|Error::NonCanonical)?);
+  let version=u32::try_from(expect_u64(root.get(&2))?)
+   .map_err(|_|Error::Version)?;
+  let mut messages=Vec::new();
+  for def in expect_array(root.get(&3))?{
+   let body=expect_record(def)?;
+   if body.len()!=4{return Err(Error::NonCanonical);}
+   let id=u32::try_from(expect_u64(body.get(&1))?)
+    .map_err(|_|Error::NonCanonical)?;
+   let name=expect_text(body.get(&2))?.to_owned();
+   let output=match expect_u64(body.get(&3))?{
+    0=>None,n=>Some(kind_from_code(n)?),
+   };
+   let mut arguments=Vec::new();
+   for field in expect_array(body.get(&4))?{
+    let entries=expect_record(field)?;
+    if entries.len()!=4{return Err(Error::NonCanonical);}
+    let id=u32::try_from(expect_u64(entries.get(&1))?)
+     .map_err(|_|Error::NonCanonical)?;
+    let name=expect_text(entries.get(&2))?.to_owned();
+    let kind=kind_from_code(expect_u64(entries.get(&3))?)?;
+    let default=match entries.get(&4){
+     Some(Value::Null)=>None,
+     Some(value)=>Some(value.clone()),
+     None=>return Err(Error::NonCanonical),
+    };
+    arguments.push(ucell_schema::Field{id,name,kind,default});
+   }
+   messages.push(MessageDescriptor{id,name,arguments,output});
+  }
+  let catalog=MessageCatalog{actor_type_id,version,messages};
+  catalog.validate()?;
+  if catalog.encode()?!=input{return Err(Error::NonCanonical);}
+  Ok(catalog)
+ }
+}
+impl WireRegistry{
+ /// Build a complete, atomically unpublished registry from verified catalogs.
+ /// Any incompatible catalog aborts construction without exposing a partially
+ /// registered routing table.
+ pub fn from_catalogs(catalogs:&[MessageCatalog])->Result<Self,Error>{
+  let registry=Self::new();
+  for catalog in catalogs{
+   catalog.validate()?;
+   for message in &catalog.messages{
+    registry.register(catalog.actor_type_id,message.id,
+     Schema{
+      type_id:catalog.actor_type_id,version:catalog.version,
+      fields:message.arguments.clone(),
+     })?;
+   }
+  }
+  Ok(registry)
+ }
+}
+#[cfg(test)]
+mod catalog_tests{
+ use super::*;
+ use ucell_schema::{Field,Kind};
+ #[test]
+ fn canonical_catalog_and_atomic_install(){
+  let v1=MessageCatalog{actor_type_id:19,version:1,messages:vec![
+   MessageDescriptor{id:2,name:"GetGold".into(),arguments:vec![],output:Some(Kind::I64)},
+   MessageDescriptor{id:1,name:"Deposit".into(),arguments:vec![
+    Field{id:1,name:"amount".into(),kind:Kind::I64,default:None},
+   ],output:Some(Kind::I64)},
+  ]};
+  let encoded=v1.encode().unwrap();
+  assert_eq!(MessageCatalog::decode(&encoded).unwrap(),v1);
+  let registry=WireRegistry::from_catalogs(&[v1]).unwrap();
+  assert_eq!(registry.registered_count(),2);
+ }
+ #[test]
+ fn duplicate_ids_refused(){
+  let m=MessageDescriptor{id:1,name:"A".into(),arguments:vec![],output:None};
+  let c=MessageCatalog{actor_type_id:1,version:1,messages:vec![m.clone(),m]};
+  assert_eq!(c.validate(),Err(Error::DuplicateHandler));
+ }
+}
