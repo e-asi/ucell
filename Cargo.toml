@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/*", "examples/actor-counter", "examples/hot-upgrade-game", "examples/native-guest", "examples/native-hot-upgrade"]
+members = ["crates/*", "examples/actor-counter", "examples/hot-upgrade-game", "examples/native-guest", "examples/native-hot-upgrade", "examples/async-frame-demo"]
 
 [workspace.package]
 edition = "2021"
