@@ -1,6 +1,8 @@
 //! Integrated version-bound Actor handlers with atomic boundary migration.
 //! Rust business handlers are used until the native guest ABI is finalized.
 use std::panic::{catch_unwind,AssertUnwindSafe};
+use std::collections::{HashMap,VecDeque};
+use sha2::{Digest,Sha256};
 use std::sync::{mpsc,Arc,Mutex,MutexGuard};
 use std::time::Duration;
 use ucell_code_lifetime::CodeImage;
@@ -12,7 +14,7 @@ fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
  m.lock().unwrap_or_else(|e|e.into_inner())
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub enum GuestError{Rejected,Panicked,Schema(SchemaError),Wire(WireError),Version,Migration}
+pub enum GuestError{Rejected,Panicked,Schema(SchemaError),Wire(WireError),Version,Migration,ReplayConflict,ReplayResultUnavailable}
 impl From<SchemaError> for GuestError{
  fn from(e:SchemaError)->Self{Self::Schema(e)}
 }
@@ -30,12 +32,59 @@ impl GuestProgram{
   Ok(Self{code,schema,handler:Arc::new(handler)})
  }
 }
-struct CellState{program:Arc<GuestProgram>,value:Value}
+/// Bounded, per-Actor idempotency window, shared across code versions.
+/// Not a durable replay store and not a network authentication mechanism.
+const REPLAY_LIMIT:usize=1024;
+const REPLAY_BYTES:usize=4*1024*1024;
+const MAX_CACHED_REPLY:usize=128*1024;
+struct CachedReply{
+ fingerprint:[u8;32],
+ response:Option<Value>,
+ size:usize,
+}
+struct ReplayWindow{
+ entries:HashMap<u128,CachedReply>,
+ order:VecDeque<u128>,
+ bytes:usize,
+}
+impl ReplayWindow{
+ fn new()->Self{
+  Self{entries:HashMap::new(),order:VecDeque::new(),bytes:0}
+ }
+ fn lookup(&self,id:u128,fingerprint:&[u8;32])->Option<Result<Value,GuestError>>{
+  self.entries.get(&id).map(|entry|{
+   if &entry.fingerprint!=fingerprint{return Err(GuestError::ReplayConflict);}
+   entry.response.clone().ok_or(GuestError::ReplayResultUnavailable)
+  })
+ }
+ fn remember(&mut self,id:u128,fingerprint:[u8;32],result:&Value,encoded_size:usize){
+  if id==0{return;} // Fire-and-forget messages are deliberately not deduplicated.
+  let cacheable=encoded_size<=MAX_CACHED_REPLY;
+  let cost=if cacheable{encoded_size}else{0};
+  while self.entries.len()>=REPLAY_LIMIT||
+    self.bytes.checked_add(cost).is_none_or(|n|n>REPLAY_BYTES){
+   let Some(oldest)=self.order.pop_front() else{break;};
+   if let Some(removed)=self.entries.remove(&oldest){
+    self.bytes-=removed.size;
+   }
+  }
+  self.bytes+=cost;
+  self.order.push_back(id);
+  self.entries.insert(id,CachedReply{
+   fingerprint,response:cacheable.then(||result.clone()),size:cost,
+  });
+ }
+}
+struct CellState{
+ program:Arc<GuestProgram>,
+ value:Value,
+ replay:ReplayWindow,
+}
 pub struct ProgramCell{inner:Mutex<CellState>}
 impl ProgramCell{
  pub fn new(program:Arc<GuestProgram>,value:Value)->Result<Self,GuestError>{
   let value=program.schema.materialize(&value)?;
-  Ok(Self{inner:Mutex::new(CellState{program,value})})
+  Ok(Self{inner:Mutex::new(CellState{program,value,replay:ReplayWindow::new()})})
  }
  pub fn version(&self)->u64{lock(&self.inner).program.code.version}
  pub fn snapshot(&self)->Result<Vec<u8>,GuestError>{
@@ -47,6 +96,21 @@ impl ProgramCell{
   // exclusive cell lock that guards migrations and native handler execution.
   // A send racing with an upgrade is interpreted by the actual execution
   // version, never by the version observed by the sender.
+  let fingerprint=match inbound{
+   Inbound::Raw(_)=>None,
+   Inbound::Wire(wire,_) if wire.request_id==0=>None,
+   Inbound::Wire(wire,_)=>{
+    // Hash the complete canonical request (including Actor type, handler ID
+    // and argument bytes), so reusing a request ID for a DIFFERENT request
+    // fails instead of replaying an unrelated cached response.
+    let bytes=ucell_wire::encode(wire).map_err(GuestError::Wire)?;
+    let fingerprint:[u8;32]=Sha256::digest(&bytes).into();
+    if let Some(cached)=cell.replay.lookup(wire.request_id,&fingerprint){
+     return cached;
+    }
+    Some((wire.request_id,fingerprint))
+   }
+  };
   let message=match inbound{
    Inbound::Raw(value)=>value.clone(),
    Inbound::Wire(wire,registry)=>registry.adapt_to_guest(
@@ -59,7 +123,17 @@ impl ProgramCell{
   let mut shadow=cell.value.clone();
   let response=catch_unwind(AssertUnwindSafe(||(program.handler)(actor,&mut shadow,&message)))
    .map_err(|_|GuestError::Panicked)??;
-  cell.value=program.schema.materialize(&shadow)?;
+  let committed=program.schema.materialize(&shadow)?;
+  // A response too large for the bounded cache receives a tombstone. This
+  // protects from a repeated side effect, but a duplicate cannot receive
+  // its original large reply and gets ReplayResultUnavailable instead.
+  let encoded_response=if fingerprint.is_some(){
+   Some(encode(&response)?.len())
+  }else{None};
+  cell.value=committed;
+  if let (Some((id,digest)),Some(size))=(fingerprint,encoded_response){
+   cell.replay.remember(id,digest,&response,size);
+  }
   Ok(response)
  }
  /// Migration acquires the SAME exclusive boundary as message execution.
@@ -239,8 +313,19 @@ mod tests{
    Value::Record(BTreeMap::from([(1,Value::I64(4))]))).unwrap();
   assert_eq!(actor.call_wire(old.clone(),wire_registry.clone(),Duration::from_secs(2)),
    Ok(Value::I64(4)));
+  // A duplicate request in the same Actor must return the cached response,
+  // not repeat the deposit, including across a hot migration boundary.
+  assert_eq!(actor.call_wire(old.clone(),wire_registry.clone(),Duration::from_secs(2)),
+   Ok(Value::I64(4)));
   actor.migrate_additive(handler(2)).unwrap();
-  assert_eq!(actor.call_wire(old,wire_registry,Duration::from_secs(2)),
+  assert_eq!(actor.call_wire(old.clone(),wire_registry.clone(),Duration::from_secs(2)),
+   Ok(Value::I64(4)));
+  let conflicting=WireEnvelope{arguments:Value::Record(
+   BTreeMap::from([(1,Value::I64(999))])),..old.clone()};
+  assert_eq!(actor.call_wire(conflicting,wire_registry.clone(),Duration::from_secs(2)),
+   Err(CallError::Guest(GuestError::ReplayConflict)));
+  let fresh=WireEnvelope{request_id:10,..old};
+  assert_eq!(actor.call_wire(fresh,wire_registry,Duration::from_secs(2)),
    Ok(Value::I64(8)));
  }
  #[test]

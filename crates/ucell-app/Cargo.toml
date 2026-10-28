@@ -9,3 +9,4 @@ ucell-runtime = { path = "../ucell-runtime" }
 ucell-schema = { path = "../ucell-schema" }
 ucell-code-lifetime = { path = "../ucell-code-lifetime" }
 ucell-wire = { path = "../ucell-wire" }
+sha2 = "0.10"
