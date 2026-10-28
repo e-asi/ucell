@@ -23,10 +23,12 @@ fn program(path:&Path)->Result<ucellc_parser::Program,String>{
  let ast=parse(&source).map_err(|errors|errors.iter().map(|e|
   format!("{}..{}: {}",e.span.start,e.span.end,e.message))
   .collect::<Vec<_>>().join("\n"))?;
- let diagnostics=check(&ast);
+ let mut diagnostics:Vec<String>=check(&ast).into_iter()
+  .map(|d|format!("{}: {}",d.code,d.message)).collect();
+ diagnostics.extend(ucellc_effects::check(&ast).into_iter()
+  .map(|d|format!("{}: {}",d.code,d.message)));
  if !diagnostics.is_empty(){
-  return Err(diagnostics.iter().map(|d|format!("{}: {}",d.code,d.message))
-   .collect::<Vec<_>>().join("\n"));
+  return Err(diagnostics.join("\n"));
  }
  Ok(ast)
 }

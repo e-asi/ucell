@@ -9,3 +9,4 @@ ucellc-lexer = { path = "../ucellc-lexer" }
 ucellc-parser = { path = "../ucellc-parser" }
 ucellc-hir = { path = "../ucellc-hir" }
 ucellc-llvm = { path = "../ucellc-llvm" }
+ucellc-effects = { path = "../ucellc-effects" }

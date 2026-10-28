@@ -55,6 +55,10 @@ impl Context<'_>{
    Expr::Group(inner)=>self.resolve(inner),
    Expr::Unary{operator,operand}=>{
     let value=self.resolve(operand);
+    if operator=="await"{
+     self.resolve(operand);
+     return Ty::Other("<await-result-not-inferred>".into());
+    }
     let expected=if operator=="!"{Ty::Bool}else{Ty::I64};
     if value!=expected{self.diagnostics.push(err("TypeMismatch",format!("{operator} needs {expected:?}, got {value:?}")));}
     expected

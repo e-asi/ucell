@@ -121,6 +121,9 @@ impl Parser{
     self.expect("}")?;
    }else if self.eat("on"){
     handlers.push(self.function(false,false,true)?);
+   }else if self.eat("async"){
+    self.expect("on")?;
+    handlers.push(self.function(false,true,true)?);
    }else if self.eat("upgrade"){
     self.expect("from")?;let from=self.integer()?;
     self.expect("to")?;let to=self.integer()?;
@@ -164,7 +167,9 @@ impl Parser{
   Ok(Statement::Expr(expression))
  }
  fn expression(&mut self,min_power:u8)->Result<Expr,Diagnostic>{
-  let mut lhs=if self.eat("-"){
+  let mut lhs=if self.eat("await"){
+   Expr::Unary{operator:"await".into(),operand:Box::new(self.expression(25)?)}
+  }else if self.eat("-"){
    Expr::Unary{operator:"-".into(),operand:Box::new(self.expression(25)?)}
   }else if self.eat("!"){
    Expr::Unary{operator:"!".into(),operand:Box::new(self.expression(25)?)}
