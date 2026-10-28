@@ -1,0 +1,11 @@
+[package]
+name = "ucellc"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ucellc-lexer = { path = "../ucellc-lexer" }
+ucellc-parser = { path = "../ucellc-parser" }
+ucellc-hir = { path = "../ucellc-hir" }
+ucellc-llvm = { path = "../ucellc-llvm" }

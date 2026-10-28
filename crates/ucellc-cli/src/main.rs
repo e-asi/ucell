@@ -1,0 +1,91 @@
+//! ucellc scalar LLVM AOT prototype. Actor and async codegen unsupported.
+use std::env;
+use std::fs;
+use std::path::{Path,PathBuf};
+use std::process::{self,Command};
+use ucellc_hir::check;
+use ucellc_parser::parse;
+use ucellc_llvm::emit_ir;
+
+fn usage()->String{
+ "Usage:
+  ucellc check input.cer
+  ucellc tokens input.cer
+  ucellc emit-llvm input.cer [output.ll]
+  ucellc build input.cer [output]
+  ucellc run input.cer
+
+Build requires clang on PATH. Only scalar i64 functions are supported in code generation."
+ .into()
+}
+fn program(path:&Path)->Result<ucellc_parser::Program,String>{
+ let source=fs::read_to_string(path).map_err(|e|format!("{}: {e}",path.display()))?;
+ let ast=parse(&source).map_err(|errors|errors.iter().map(|e|
+  format!("{}..{}: {}",e.span.start,e.span.end,e.message))
+  .collect::<Vec<_>>().join("\n"))?;
+ let diagnostics=check(&ast);
+ if !diagnostics.is_empty(){
+  return Err(diagnostics.iter().map(|d|format!("{}: {}",d.code,d.message))
+   .collect::<Vec<_>>().join("\n"));
+ }
+ Ok(ast)
+}
+fn output_path(input:&Path,explicit:Option<&String>,extension:&str)->PathBuf{
+ explicit.map(PathBuf::from).unwrap_or_else(||input.with_extension(extension))
+}
+fn build(input:&Path,output:&Path)->Result<(),String>{
+ let ast=program(input)?;
+ let ir=emit_ir(&ast).map_err(|e|e.0)?;
+ let ll=output.with_extension("ll");
+ fs::write(&ll,ir).map_err(|e|e.to_string())?;
+ let status=Command::new("clang")
+  .arg("-x").arg("ir").arg("-O2")
+  .arg(&ll).arg("-o").arg(output)
+  .status().map_err(|e|format!("clang not installed or failed to launch: {e}"))?;
+ if !status.success(){return Err(format!("clang exited with {status}"));}
+ println!("compiled {}",output.display());
+ Ok(())
+}
+fn go()->Result<(),String>{
+ let args:Vec<String>=env::args().collect();
+ if args.len()<3 {return Err(usage());}
+ let op=args[1].as_str();
+ let input=Path::new(&args[2]);
+ match op{
+  "tokens"=>{
+   let src=fs::read_to_string(input).map_err(|e|e.to_string())?;
+   let tokens=ucellc_lexer::tokenize(&src).map_err(|diagnostics|
+    diagnostics.iter().map(|d|format!("{:?}: {}",d.span,d.message)).collect::<Vec<_>>().join("\n"))?;
+   for token in tokens{println!("{:?} @ {:?}",token.kind,token.span);}
+  }
+  "check"=>{
+   let ast=program(input)?;
+   println!("OK: {} items",ast.items.len());
+  }
+  "emit-llvm"=>{
+   let output=output_path(input,args.get(3),"ll");
+   fs::write(&output,emit_ir(&program(input)?).map_err(|e|e.0)?)
+    .map_err(|e|e.to_string())?;
+   println!("{}",output.display());
+  }
+  "build"=>{
+   let ext=if cfg!(windows){"exe"}else{"out"};
+   let output=output_path(input,args.get(3),ext);
+   build(input,&output)?;
+  }
+  "run"=>{
+   let mut output=env::temp_dir();
+   let exe=if cfg!(windows){format!("ucell-run-{}.exe",process::id())}
+    else{format!("ucell-run-{}",process::id())};
+   output.push(exe);
+   build(input,&output)?;
+   let status=Command::new(&output).status().map_err(|e|e.to_string())?;
+   let _=fs::remove_file(&output);
+   let _=fs::remove_file(output.with_extension("ll"));
+   if !status.success(){return Err(format!("program exited with {status}"));}
+  }
+  _=>return Err(usage()),
+ }
+ Ok(())
+}
+fn main(){if let Err(err)=go(){eprintln!("{err}");process::exit(1);}}

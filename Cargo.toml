@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ucell-runtime", "examples/actor-counter"]
+members = ["crates/*", "examples/actor-counter"]
 
 [workspace.package]
 edition = "2021"
