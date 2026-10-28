@@ -142,7 +142,10 @@ impl ProgramCell{
  where F:FnOnce(&Value)->Result<Value,GuestError>{
   let mut cell=lock(&self.inner);
   if cell.program.code.version==target.code.version{return Ok(());}
-  if cell.program.schema.type_id!=target.schema.type_id{return Err(GuestError::Version);}
+  if cell.program.schema.type_id!=target.schema.type_id||
+   target.schema.version<cell.program.schema.version{
+   return Err(GuestError::Version);
+  }
   let snapshot=decode(&encode(&cell.value)?)?;
   let candidate=catch_unwind(AssertUnwindSafe(||adapter(&snapshot)))
    .map_err(|_|GuestError::Panicked)??;
@@ -156,6 +159,9 @@ impl ProgramCell{
  pub fn migrate_additive(&self,target:Arc<GuestProgram>)->Result<(),GuestError>{
   let mut cell=lock(&self.inner);
   if cell.program.code.version==target.code.version{return Ok(());}
+  if target.schema.version<cell.program.schema.version{
+   return Err(GuestError::Version);
+  }
   let next=cell.program.schema.adapt(&target.schema,&cell.value)?;
   target.schema.validate(&next)?;
   let old=std::mem::replace(&mut cell.program,target);

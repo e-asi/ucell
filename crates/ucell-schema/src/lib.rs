@@ -240,6 +240,7 @@ impl Schema {
     /// rejected rather than silently dropping live state.
     pub fn adapt(&self, target: &Schema, source: &Value) -> Result<Value, Error> {
         if self.type_id != target.type_id { return Err(Error::WrongIdentity); }
+        if target.version < self.version { return Err(Error::Incompatible(0)); }
         self.validate(source)?;
         let Value::Record(old) = source else { return Err(Error::Invalid); };
         let mut next = BTreeMap::new();
