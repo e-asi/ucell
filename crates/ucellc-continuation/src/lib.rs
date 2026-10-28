@@ -34,6 +34,7 @@ pub struct ResumeState{
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct ContinuationPlan{
  pub function:String,pub result:Option<FrameType>,
+ pub parameter_count:usize,
  pub slots:Vec<FrameSlot>,pub states:Vec<ResumeState>,
 }
 fn has_await(value:&Expr)->bool{
@@ -143,12 +144,17 @@ pub fn lower(function:&Function)->Result<ContinuationPlan>{
   current.push(statement.clone());
  }
  states.push(ResumeState{id:ordinal,statements:current,wait:None});
- let plan=ContinuationPlan{function:function.name.clone(),result,slots,states};
+ if result.is_some()&&!returned{
+  return fail("non-unit async function requires explicit final top-level return");
+ }
+ let plan=ContinuationPlan{function:function.name.clone(),result,
+  parameter_count:function.params.len(),slots,states};
  verify(&plan)?;
  Ok(plan)
 }
 pub fn verify(plan:&ContinuationPlan)->Result<()>{
  if plan.states.is_empty(){return fail("empty continuation");}
+ if plan.parameter_count>plan.slots.len(){return fail("invalid parameter frame size");}
  let mut slot_ids=HashSet::new();
  for slot in &plan.slots{
   if slot.id==0||!slot_ids.insert(slot.id){return fail("duplicate frame slot");}
