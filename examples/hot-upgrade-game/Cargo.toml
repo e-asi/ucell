@@ -1,0 +1,9 @@
+[package]
+name = "hot-upgrade-game"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+[dependencies]
+ucell-upgrade = { path = "../../crates/ucell-upgrade" }
+ucell-code-lifetime = { path = "../../crates/ucell-code-lifetime" }
+ucell-schema = { path = "../../crates/ucell-schema" }
