@@ -11,7 +11,7 @@ pub struct Register(pub usize);
 pub struct Slot(pub usize);
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum ValueType{I64,Bool}
-#[derive(Clone,Debug,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum BinaryOp{
  AddChecked,SubtractChecked,MultiplyChecked,DivideChecked,RemainderChecked,
  Equal,NotEqual,Less,LessEqual,Greater,GreaterEqual,

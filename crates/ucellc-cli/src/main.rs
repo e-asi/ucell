@@ -28,6 +28,8 @@ fn program(path:&Path)->Result<ucellc_parser::Program,String>{
   .map(|d|format!("{}: {}",d.code,d.message)).collect();
  diagnostics.extend(ucellc_effects::check(&ast).into_iter()
   .map(|d|format!("{}: {}",d.code,d.message)));
+ diagnostics.extend(ucellc_ownership::check(&ast).into_iter()
+  .map(|d|format!("{}: {}",d.code,d.message)));
  if !diagnostics.is_empty(){
   return Err(diagnostics.join("\n"));
  }

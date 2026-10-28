@@ -169,6 +169,8 @@ impl Parser{
  fn expression(&mut self,min_power:u8)->Result<Expr,Diagnostic>{
   let mut lhs=if self.eat("await"){
    Expr::Unary{operator:"await".into(),operand:Box::new(self.expression(25)?)}
+  }else if self.eat("&"){
+   Expr::Unary{operator:"&".into(),operand:Box::new(self.expression(25)?)}
   }else if self.eat("-"){
    Expr::Unary{operator:"-".into(),operand:Box::new(self.expression(25)?)}
   }else if self.eat("!"){
