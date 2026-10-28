@@ -13,3 +13,4 @@ ucell-native-adapter = { path = "../ucell-native-adapter" }
 ucell-app = { path = "../ucell-app" }
 ucell-schema = { path = "../ucell-schema" }
 ed25519-dalek = "2"
+ucell-lifecycle = { path = "../ucell-lifecycle" }

@@ -11,6 +11,7 @@ use ucell_app::{GuestError,GuestProgram,VersionedActorRef};
 use ucell_arb::verify;
 use ucell_cache::ImageCache;
 use ucell_code_lifetime::CodeImage;
+use ucell_lifecycle::{ImagePin,ResidencyRegistry,RetainReason,RetentionReport};
 use ucell_schema::Schema;
 
 fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
@@ -20,7 +21,7 @@ fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
 pub enum Error{
  InvalidTarget,InvalidAbi,NotPrepared,NotActive,
  DuplicateRelease,RetainedCapacity,RollbackForbidden,
- InvalidSchema,Package(String),Cache(String),Load(String),Guest(GuestError),
+ InvalidSchema,Package(String),Cache(String),Load(String),Lifecycle(String),Guest(GuestError),
 }
 impl From<GuestError> for Error{fn from(err:GuestError)->Self{Self::Guest(err)}}
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -40,6 +41,7 @@ struct State{
 }
 pub struct ReleaseManager{
  cache:ImageCache,
+ lifetimes:ResidencyRegistry,
  keys:HashMap<String,VerifyingKey>,
  target:String,
  max_retained:usize,
@@ -58,7 +60,7 @@ impl ReleaseManager{
   }
   let cache=ImageCache::open(private_cache).map_err(|e|Error::Cache(format!("{e:?}")))?;
   Ok(Self{
-   cache,keys,target,max_retained,
+   cache,lifetimes:ResidencyRegistry::new(),keys,target,max_retained,
    state:Mutex::new(State{
     highest_release_counter:initial_min_counter,active:None,images:BTreeMap::new(),
    }),
@@ -108,6 +110,8 @@ impl ReleaseManager{
    return Err(Error::DuplicateRelease);
   }
   if state.images.len()>=self.max_retained{return Err(Error::RetainedCapacity);}
+  self.lifetimes.register(Arc::clone(&code))
+   .map_err(|e|Error::Lifecycle(format!("{e:?}")))?;
   state.images.insert(release_id,Prepared{info,code,program});
   Ok(release_id)
  }
@@ -150,10 +154,20 @@ impl ReleaseManager{
    let entry=state.images.get(&id).ok_or(Error::NotPrepared)?;
    (Arc::clone(&entry.program),Arc::clone(&entry.code))
   };
+  let _migration_guard=self.lifetimes.pin(id,RetainReason::Handler)
+   .map_err(|e|Error::Lifecycle(format!("{e:?}")))?;
   actor.migrate(program,move|old|
    ucell_native_adapter::migrate_native(&code,old)
   ).map_err(Error::Guest)
  }
+ /// Every native callback, guest destructor, frame, timer and OS operation
+ /// must carry a guard until final completion or destruction.
+ pub fn pin_code(&self,id:[u8;32],reason:RetainReason)->Result<ImagePin,Error>{
+  let state=lock(&self.state);
+  if !state.images.contains_key(&id){return Err(Error::NotPrepared);}
+  self.lifetimes.pin(id,reason).map_err(|e|Error::Lifecycle(format!("{e:?}")))
+ }
+ pub fn retention_report(&self)->Vec<RetentionReport>{self.lifetimes.report()}
  /// Remove only a non-active release with no Actor program references.
  /// Guest code itself remains loaded until the last CodeImage handle drops.
  /// Untracked raw function pointers violate the guest ABI and remain unsafe.
@@ -161,9 +175,18 @@ impl ReleaseManager{
   let mut state=lock(&self.state);
   let active=state.active;
   let stale:Vec<_>=state.images.iter()
-   .filter(|(id,entry)|Some(**id)!=active&&Arc::strong_count(&entry.program)==1)
+   .filter(|(id,entry)|{
+    Some(**id)!=active&&Arc::strong_count(&entry.program)==1&&
+     self.lifetimes.pins(**id).ok()==Some(0)
+   })
    .map(|(id,_)|*id).collect();
   for id in &stale{state.images.remove(id);}
+  drop(state);
+  for report in self.lifetimes.report(){
+   if Some(report.release_id)!=active{
+    self.lifetimes.reclaim(report.release_id);
+   }
+  }
   stale
  }
 }
