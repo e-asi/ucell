@@ -77,15 +77,15 @@ fn inspect(args:&[String])->Result<(),String>{
  let trusted=HashMap::from([(args[3].clone(),key)]);
  let min=args[5].parse::<u64>().map_err(|e|e.to_string())?;
  let verified=verify(&contents,&trusted,min).map_err(|e|format!("{e:?}"))?;
- println!("trusted key id: {}",verified.key_id);
- println!("release counter: {}",verified.release_counter);
- println!("target: {}",verified.bundle.target);
- println!("ABI: {}",verified.bundle.abi_major);
- println!("entries: {}",verified.bundle.entries.len());
+ println!("trusted key id: {}",verified.key_id());
+ println!("release counter: {}",verified.release_counter());
+ println!("target: {}",verified.bundle().target);
+ println!("ABI: {}",verified.bundle().abi_major);
+ println!("entries: {}",verified.bundle().entries.len());
  print!("content root: ");
- for byte in verified.release_id{print!("{byte:02x}");}
+ for byte in verified.release_id(){print!("{byte:02x}");}
  println!();
- for (name,entry) in &verified.bundle.entries{
+ for (name,entry) in &verified.bundle().entries{
   println!("kind={} bytes={} path={name}",entry.kind,entry.bytes.len());
  }
  Ok(())

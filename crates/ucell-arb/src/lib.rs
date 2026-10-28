@@ -25,8 +25,14 @@ pub struct Bundle{
 }
 #[derive(Debug)]
 pub struct VerifiedBundle{
- pub bundle:Bundle,pub release_id:[u8;32],
- pub key_id:String,pub release_counter:u64,
+ bundle:Bundle,release_id:[u8;32],
+ key_id:String,release_counter:u64,
+}
+impl VerifiedBundle {
+ pub fn bundle(&self)->&Bundle{&self.bundle}
+ pub fn release_id(&self)->[u8;32]{self.release_id}
+ pub fn key_id(&self)->&str{&self.key_id}
+ pub fn release_counter(&self)->u64{self.release_counter}
 }
 fn hash(data:&[u8])->[u8;32]{Sha256::digest(data).into()}
 fn path_ok(path:&str)->bool{
