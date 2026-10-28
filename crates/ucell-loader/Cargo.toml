@@ -1,0 +1,11 @@
+[package]
+name = "ucell-loader"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ucell-abi = { path = "../ucell-abi" }
+ucell-code-lifetime = { path = "../ucell-code-lifetime" }
+libloading = "0.8"
+sha2 = "0.10"
