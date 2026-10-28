@@ -1,6 +1,5 @@
 //! Trusted Rust cdylib guest for the S0 versioned .so/.dll loader.
 //! Build once with default features (V1) and once with state-v2 enabled.
-use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::panic::{catch_unwind,AssertUnwindSafe};
 use ucell_abi::{ActorHandle,ByteSpan,MutableByteSpan,GuestStatus,GuestV1,
@@ -15,8 +14,10 @@ fn parse(span:ByteSpan)->Result<Value,i32>{
  let bytes=unsafe{std::slice::from_raw_parts(span.ptr,span.len)};
  decode(bytes).map_err(|_|GuestStatus::Invalid as i32)
 }
-fn serialize(state:&Value,reply:Option<&Value>,
- state_out:*mut MutableByteSpan,reply_out:*mut MutableByteSpan)->i32{
+fn serialize(
+ state:&Value,reply:Option<&Value>,
+ state_out:*mut MutableByteSpan,reply_out:*mut MutableByteSpan
+)->i32{
  let Ok(data)=encode(state) else{return GuestStatus::Invalid as i32;};
  let response=match reply{
   Some(reply)=>match encode(reply){Ok(bytes)=>bytes,Err(_)=>return GuestStatus::Invalid as i32},
@@ -25,27 +26,25 @@ fn serialize(state:&Value,reply:Option<&Value>,
  if state_out.is_null()||(!response.is_empty()&&reply_out.is_null()){
   return GuestStatus::Invalid as i32;
  }
+ // SAFETY: native ABI requires distinct, valid output descriptor pointers
+ // for the duration of the call; the host owns both buffers.
  let out=unsafe{&mut *state_out};
  out.written=data.len();
- let reply=if reply_out.is_null(){None}else{Some(unsafe{&mut *reply_out})};
- if let Some(reply)=reply.as_ref(){
-  // assignment below is explicit to avoid hiding required sizes on overflow
-  if reply.capacity<response.len()||out.capacity<data.len(){
-   // Written length must be returned so the caller can resize.
-   if let Some(ptr)=reply_out.as_mut(){ptr.written=response.len();}
+ let reply_buffer=if reply_out.is_null(){None}else{Some(unsafe{&mut *reply_out})};
+ if let Some(buf)=reply_buffer.as_ref(){
+  // Report required lengths even when capacity is insufficient.
+  if buf.capacity<response.len(){
+   unsafe{(*reply_out).written=response.len()};
    return GuestStatus::BufferTooSmall as i32;
   }
  }
  if out.capacity<data.len(){return GuestStatus::BufferTooSmall as i32;}
- if out.ptr.is_null()||(!response.is_empty()&&reply_out.is_null()){
-  return GuestStatus::Invalid as i32;
- }
- if let Some(reply)=reply{
-  reply.written=response.len();
-  if response.len()>reply.capacity{return GuestStatus::BufferTooSmall as i32;}
-  if !response.is_empty()&&reply.ptr.is_null(){return GuestStatus::Invalid as i32;}
+ if out.ptr.is_null(){return GuestStatus::Invalid as i32;}
+ if let Some(buf)=reply_buffer{
+  buf.written=response.len();
   if !response.is_empty(){
-   unsafe{std::ptr::copy_nonoverlapping(response.as_ptr(),reply.ptr,response.len())};
+   if buf.ptr.is_null(){return GuestStatus::Invalid as i32;}
+   unsafe{std::ptr::copy_nonoverlapping(response.as_ptr(),buf.ptr,response.len())};
   }
  }
  unsafe{std::ptr::copy_nonoverlapping(data.as_ptr(),out.ptr,data.len())};
@@ -78,9 +77,9 @@ unsafe extern "C" fn migrate(
  _context:*mut c_void,old_state:ByteSpan,next:*mut MutableByteSpan
 )->i32{
  catch_unwind(AssertUnwindSafe(||{
-  let Value::Record(mut fields)=match parse(old_state){
-   Ok(value)=>value,Err(_)=>return GuestStatus::Invalid as i32
-  } else{return GuestStatus::Invalid as i32;};
+  let Ok(Value::Record(mut fields))=parse(old_state) else{
+   return GuestStatus::Invalid as i32;
+  };
   #[cfg(feature="state-v2")]
   {
    fields.entry(2).or_insert(Value::U64(100));

@@ -2,7 +2,7 @@
 //! A frame pins CodeImage until continuation drop glue has run.
 //! Polling a budget cannot forcibly preempt ordinary synchronous native calls.
 use std::panic::{catch_unwind,AssertUnwindSafe};
-use std::sync::{Arc,Mutex,MutexGuard};
+use std::sync::{Arc,Mutex};
 use ucell_code_lifetime::CodeImage;
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub enum Event{

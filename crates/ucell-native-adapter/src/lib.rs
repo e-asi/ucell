@@ -1,6 +1,5 @@
 //! Guest ABI adapter. Native code is only invoked under a strong CodeImage
 //! guard. The guest is trusted native code and can still crash the host.
-use std::ffi::c_void;
 use std::sync::Arc;
 use ucell_abi::{ActorHandle,ByteSpan,MutableByteSpan,GuestStatus};
 use ucell_app::{GuestError,GuestProgram};
