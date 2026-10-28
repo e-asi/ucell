@@ -1,0 +1,288 @@
+//! Recursive-descent .cer AST and Pratt expression parser.
+use std::ops::Range;
+use ucellc_lexer::{tokenize,Kind,Token};
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Diagnostic{pub span:Range<usize>,pub message:String}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Program{pub module:Option<String>,pub items:Vec<Item>}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum Item{Function(Function),Actor(Actor)}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Type{pub name:String,pub arguments:Vec<Type>}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Parameter{pub name:String,pub ty:Type}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Function{
+ pub name:String,pub is_async:bool,pub public:bool,
+ pub params:Vec<Parameter>,pub output:Option<Type>,pub body:Vec<Statement>,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Actor{
+ pub name:String,pub params:Vec<Parameter>,pub state:Vec<StateField>,
+ pub handlers:Vec<Function>,pub upgrades:Vec<UpgradeDecl>,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct StateField{pub name:String,pub ty:Type,pub initial:Expr}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct UpgradeDecl{pub from:u32,pub to:u32,pub old_parameter:String,pub body:Vec<Statement>}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum Statement{
+ Let{name:String,ty:Option<Type>,value:Expr},
+ Return(Option<Expr>),Expr(Expr),Block(Vec<Statement>),
+ If{condition:Expr,then_body:Vec<Statement>,else_body:Vec<Statement>},
+ While{condition:Expr,body:Vec<Statement>},
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum Expr{
+ Integer(i64),Boolean(bool),String(String),Variable(String),
+ Unary{operator:String,operand:Box<Expr>},
+ Binary{operator:String,left:Box<Expr>,right:Box<Expr>},
+ Call{callee:Box<Expr>,arguments:Vec<Expr>},
+ Field{base:Box<Expr>,name:String},
+ Group(Box<Expr>),
+}
+struct Parser{tokens:Vec<Token>,pos:usize,diagnostics:Vec<Diagnostic>}
+impl Parser{
+ fn at(&self,s:&str)->bool{
+  match &self.current().kind{Kind::Ident(v)=>v==s,Kind::Symbol(v)=>*v==s,_=>false}
+ }
+ fn current(&self)->&Token{&self.tokens[self.pos.min(self.tokens.len()-1)]}
+ fn eof(&self)->bool{matches!(self.current().kind,Kind::Eof)}
+ fn advance(&mut self){if !self.eof(){self.pos+=1;}}
+ fn eat(&mut self,s:&str)->bool{if self.at(s){self.advance();true}else{false}}
+ fn fail<T>(&self,message:impl Into<String>)->Result<T,Diagnostic>{
+  Err(Diagnostic{span:self.current().span.clone(),message:message.into()})
+ }
+ fn expect(&mut self,s:&str)->Result<(),Diagnostic>{
+  if self.eat(s){Ok(())}else{self.fail(format!("expected {s}"))}
+ }
+ fn name(&mut self)->Result<String,Diagnostic>{
+  if let Kind::Ident(name)=self.current().kind.clone(){self.advance();Ok(name)}
+  else{self.fail("expected identifier")}
+ }
+ fn integer(&mut self)->Result<u32,Diagnostic>{
+  if let Kind::Integer(value)=self.current().kind{
+   let n=u32::try_from(value).map_err(|_|Diagnostic{
+    span:self.current().span.clone(),message:"expected non-negative u32".into()})?;
+   self.advance();Ok(n)
+  }else{self.fail("expected integer")}
+ }
+ fn ty(&mut self)->Result<Type,Diagnostic>{
+  let mut name=self.name()?;
+  while self.eat("::"){name.push_str("::");name.push_str(&self.name()?);}
+  let mut arguments=Vec::new();
+  if self.eat("<"){
+   loop{
+    arguments.push(self.ty()?);
+    if !self.eat(","){break;}
+   }
+   self.expect(">")?;
+  }
+  Ok(Type{name,arguments})
+ }
+ fn params(&mut self)->Result<Vec<Parameter>,Diagnostic>{
+  self.expect("(")?;let mut out=Vec::new();
+  while !self.at(")"){
+   let name=self.name()?;self.expect(":")?;let ty=self.ty()?;
+   out.push(Parameter{name,ty});
+   if !self.eat(","){break;}
+  }
+  self.expect(")")?;Ok(out)
+ }
+ fn block(&mut self)->Result<Vec<Statement>,Diagnostic>{
+  self.expect("{")?;
+  let mut statements=Vec::new();
+  while !self.at("}")&&!self.eof(){statements.push(self.statement()?);}
+  self.expect("}")?;Ok(statements)
+ }
+ fn function(&mut self,public:bool,async_flag:bool,on:bool)->Result<Function,Diagnostic>{
+  let name=self.name()?;
+  let params=if self.at("("){self.params()?}else if on{Vec::new()}
+   else{return self.fail("expected function parameters");};
+  let output=if self.eat("->"){Some(self.ty()?)}else{None};
+  let body=self.block()?;
+  Ok(Function{name,is_async:async_flag,public,params,output,body})
+ }
+ fn actor(&mut self)->Result<Actor,Diagnostic>{
+  let name=self.name()?;
+  let params=if self.at("("){self.params()?}else{Vec::new()};
+  self.expect("{")?;
+  let mut state=Vec::new();let mut handlers=Vec::new();let mut upgrades=Vec::new();
+  while !self.at("}")&&!self.eof(){
+   if self.eat("state"){
+    self.expect("{")?;
+    while !self.at("}")&&!self.eof(){
+     let name=self.name()?;self.expect(":")?;let ty=self.ty()?;
+     self.expect("=")?;let initial=self.expression(0)?;
+     state.push(StateField{name,ty,initial});
+     if !self.eat(","){self.eat(";");}
+    }
+    self.expect("}")?;
+   }else if self.eat("on"){
+    handlers.push(self.function(false,false,true)?);
+   }else if self.eat("upgrade"){
+    self.expect("from")?;let from=self.integer()?;
+    self.expect("to")?;let to=self.integer()?;
+    self.expect("(")?;let old_parameter=self.name()?;self.expect(":")?;
+    let _old_ty=self.ty()?;self.expect(")")?;
+    if self.eat("->"){let _return_type=self.ty()?;}
+    let body=self.block()?;
+    upgrades.push(UpgradeDecl{from,to,old_parameter,body});
+   }else{return self.fail("expected state, on or upgrade inside actor");}
+  }
+  self.expect("}")?;
+  Ok(Actor{name,params,state,handlers,upgrades})
+ }
+ fn statement(&mut self)->Result<Statement,Diagnostic>{
+  if self.eat("let"){
+   let name=self.name()?;
+   let ty=if self.eat(":"){Some(self.ty()?)}else{None};
+   self.expect("=")?;let value=self.expression(0)?;
+   self.expect(";")?;return Ok(Statement::Let{name,ty,value});
+  }
+  if self.eat("return"){
+   if self.eat(";"){return Ok(Statement::Return(None));}
+   let value=self.expression(0)?;self.expect(";")?;
+   return Ok(Statement::Return(Some(value)));
+  }
+  if self.eat("if"){
+   let condition=self.expression(0)?;
+   let then_body=self.block()?;
+   let else_body=if self.eat("else"){
+    if self.at("if"){vec![self.statement()?]}else{self.block()?}
+   }else{Vec::new()};
+   return Ok(Statement::If{condition,then_body,else_body});
+  }
+  if self.eat("while"){
+   let condition=self.expression(0)?;let body=self.block()?;
+   return Ok(Statement::While{condition,body});
+  }
+  if self.at("{"){return Ok(Statement::Block(self.block()?));}
+  let expression=self.expression(0)?;
+  if !self.eat(";")&&!self.at("}"){return self.fail("expected semicolon");}
+  Ok(Statement::Expr(expression))
+ }
+ fn expression(&mut self,min_power:u8)->Result<Expr,Diagnostic>{
+  let mut lhs=if self.eat("-"){
+   Expr::Unary{operator:"-".into(),operand:Box::new(self.expression(25)?)}
+  }else if self.eat("!"){
+   Expr::Unary{operator:"!".into(),operand:Box::new(self.expression(25)?)}
+  }else if self.eat("("){
+   let value=self.expression(0)?;self.expect(")")?;Expr::Group(Box::new(value))
+  }else{
+   let token=self.current().clone();self.advance();
+   match token.kind{
+    Kind::Integer(value)=>Expr::Integer(value),
+    Kind::String(value)=>Expr::String(value),
+    Kind::Ident(name) if name=="true"=>Expr::Boolean(true),
+    Kind::Ident(name) if name=="false"=>Expr::Boolean(false),
+    Kind::Ident(name)=>Expr::Variable(name),
+    _=>return Err(Diagnostic{span:token.span,message:"expected expression".into()}),
+   }
+  };
+  loop{
+   if self.at("(")&&30>=min_power{
+    self.advance();let mut arguments=Vec::new();
+    while !self.at(")"){
+     arguments.push(self.expression(0)?);
+     if !self.eat(","){break;}
+    }
+    self.expect(")")?;
+    lhs=Expr::Call{callee:Box::new(lhs),arguments};continue;
+   }
+   if self.at(".")&&30>=min_power{
+    self.advance();let name=self.name()?;
+    lhs=Expr::Field{base:Box::new(lhs),name};continue;
+   }
+   let (l,r,op)=match &self.current().kind{
+    Kind::Symbol(op)=>match *op{
+     "="|"+="|"-="|"*="|"/="=>(1,1,*op),
+     "||"=>(2,3,*op),"&&"=>(4,5,*op),
+     "=="|"!="=>(6,7,*op),
+     "<"|"<="|">"|">="=>(8,9,*op),
+     "+"|"-"=>(10,11,*op),
+     "*"|"/"|"%"=>(12,13,*op),
+     _=>break,
+    },
+    _=>break,
+   };
+   if l<min_power{break;}
+   self.advance();
+   let rhs=self.expression(r)?;
+   lhs=Expr::Binary{operator:op.into(),left:Box::new(lhs),right:Box::new(rhs)};
+  }
+  Ok(lhs)
+ }
+ fn attributes(&mut self)->Result<(),Diagnostic>{
+  while self.eat("@"){
+   let _name=self.name()?;
+   if self.eat("("){
+    let mut nested=1usize;
+    while nested>0&&!self.eof(){
+     if self.eat("("){nested+=1;}
+     else if self.eat(")"){nested-=1;}
+     else{self.advance();}
+    }
+    if nested!=0{return self.fail("unterminated attribute");}
+   }
+  }
+  Ok(())
+ }
+ fn program(&mut self)->Result<Program,Vec<Diagnostic>>{
+  let module=if self.eat("module"){
+   match self.name(){Ok(name)=>{if let Err(e)=self.expect(";"){return Err(vec![e]);}Some(name)}
+    Err(e)=>return Err(vec![e])}
+  }else{None};
+  let mut items=Vec::new();
+  while !self.eof(){
+   let start=self.pos;
+   let result=(||{
+    self.attributes()?;
+    let public=self.eat("pub");
+    let async_flag=self.eat("async");
+    if self.eat("fn"){Ok(Item::Function(self.function(public,async_flag,false)?))}
+    else if self.eat("actor"){
+     if async_flag{return self.fail("actor cannot be async");}
+     Ok(Item::Actor(self.actor()?))
+    }else{self.fail("expected fn or actor")}
+   })();
+   match result{
+    Ok(item)=>items.push(item),
+    Err(err)=>{
+     self.diagnostics.push(err);
+     while !self.eof()&&!self.at("fn")&&!self.at("actor"){self.advance();}
+     if self.pos==start&&!self.eof(){self.advance();}
+    }
+   }
+  }
+  if self.diagnostics.is_empty(){Ok(Program{module,items})}
+  else{Err(std::mem::take(&mut self.diagnostics))}
+ }
+}
+pub fn parse(source:&str)->Result<Program,Vec<Diagnostic>>{
+ let tokens=tokenize(source).map_err(|errors|errors.into_iter()
+    .map(|e|Diagnostic{span:e.span,message:e.message}).collect::<Vec<_>>())?;
+ Parser{tokens,pos:0,diagnostics:Vec::new()}.program()
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ #[test]
+ fn function_precedence(){
+  let p=parse("module m; fn main() -> i64 { let x = 1 + 2 * 3; return x; }").unwrap();
+  assert_eq!(p.module,Some("m".into()));
+  let Item::Function(f)=&p.items[0] else{panic!("function expected");};
+  assert!(matches!(f.body[0],Statement::Let{..}));
+ }
+ #[test]
+ fn actor_state_and_upgrade(){
+  let p=parse("actor Player(id: u64) { state { gold: i64 = 0, energy: u64 = 100 } on Deposit(amount: i64) -> i64 { state.gold += amount; return state.gold; } upgrade from 1 to 2 (old: PlayerV1) -> PlayerV2 { return old; } }").unwrap();
+  let Item::Actor(actor)=&p.items[0] else{panic!("actor expected");};
+  assert_eq!(actor.state.len(),2);
+  assert_eq!(actor.handlers.len(),1);
+  assert_eq!(actor.upgrades.len(),1);
+ }
+ #[test]
+ fn catches_bad_syntax(){assert!(parse("fn a( {").is_err());}
+}
