@@ -1,9 +1,9 @@
 //! Experimental ucell S0 Runtime: bounded Actor mailboxes and cooperative scheduling.
 //! Experimental only: no native hot loading, continuation migration or preemption.
 //!
-//! Invariant: sender acquires ready-queue then mailbox; worker never acquires
-//! ready-queue while holding mailbox. Scheduled bit guards against double
-//! dispatch and lost wakeups. Capacity counts waiting, not in-flight messages.
+//! Invariant: send and scheduled-token publication share the mailbox lock;
+//! the stealing scheduler never holds a mailbox lock. The token prevents
+//! double dispatch and lost wakeups. Capacity counts queued, not in-flight.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -11,7 +11,6 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use ucell_scheduler::{Runnable, Scheduler, SchedulerHandle};
-use std::thread;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -270,6 +269,7 @@ impl Drop for Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};

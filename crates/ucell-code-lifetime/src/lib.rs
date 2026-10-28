@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
-#[derive(Debug)]
 pub struct CodeImage {
     pub version: u64,
     pub release_id: [u8; 32],
@@ -14,6 +13,13 @@ pub struct CodeImage {
     /// Can hold a loaded native image, resource table or FFI registration;
     /// dropping the last guard drops attached resources.
     keepalive: Arc<dyn Any + Send + Sync>,
+}
+impl std::fmt::Debug for CodeImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodeImage").field("version", &self.version)
+            .field("release_id", &self.release_id)
+            .field("state_schema", &self.state_schema).finish()
+    }
 }
 impl CodeImage {
     pub fn new<T: Any + Send + Sync>(
