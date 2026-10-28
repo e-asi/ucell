@@ -96,13 +96,9 @@ impl WireRegistry{
   if actor_type_id==0||handler_id==0||schema.version==0||schema.type_id!=actor_type_id{
    return Err(Error::WrongActor);
   }
-  // Validate the declared shape, defaults, ID uniqueness and no field 0.
-  let mut empty=BTreeMap::new();
-  for f in &schema.fields{
-   if f.id==0{return Err(Error::InvalidArguments);}
-   if let Some(default)=&f.default{empty.insert(f.id,default.clone());}
-  }
-  schema.validate(&Value::Record(empty))?;
+  // Definition validation must NOT demand concrete values for required
+  // arguments. Those are validated for every prepared/received message.
+  schema.validate_definition()?;
   let mut entries=write(&self.entries);
   let key=(actor_type_id,schema.version,handler_id);
   if entries.contains_key(&key){return Err(Error::DuplicateSchema);}

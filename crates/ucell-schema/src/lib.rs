@@ -175,18 +175,30 @@ fn kind_matches(v: &Value, kind: Kind) -> bool {
 }
 
 impl Schema {
-    pub fn validate(&self, value: &Value) -> Result<(), Error> {
+    /// Validate the schema declaration independently from a particular
+    /// state/argument value. Required (non-defaulted) fields remain legal.
+    pub fn validate_definition(&self) -> Result<(), Error> {
+        if self.version == 0 || self.type_id == 0 { return Err(Error::Invalid); }
         if self.fields.len() > MAX_FIELDS { return Err(Error::Limit); }
-        let Value::Record(record) = value else { return Err(Error::Invalid); };
         let mut definitions = BTreeMap::new();
         for field in &self.fields {
+            if field.id == 0 { return Err(Error::Invalid); }
             if definitions.insert(field.id, field).is_some() {
                 return Err(Error::DuplicateField(field.id));
             }
             if let Some(default) = &field.default {
-                if !kind_matches(default, field.kind) { return Err(Error::WrongType(field.id)); }
+                if !kind_matches(default, field.kind) {
+                    return Err(Error::WrongType(field.id));
+                }
             }
         }
+        Ok(())
+    }
+    pub fn validate(&self, value: &Value) -> Result<(), Error> {
+        self.validate_definition()?;
+        let Value::Record(record) = value else { return Err(Error::Invalid); };
+        let mut definitions = BTreeMap::new();
+        for field in &self.fields { definitions.insert(field.id, field); }
         for field in &self.fields {
             match record.get(&field.id) {
                 Some(value) if kind_matches(value, field.kind) => {},
