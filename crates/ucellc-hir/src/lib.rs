@@ -22,6 +22,12 @@ fn compatible(expected:&Ty,actual:&Ty,expr:&Expr)->bool{
  expected==actual||
  (expected==&Ty::U64&&actual==&Ty::I64&&matches!(expr,Expr::Integer(n) if *n>=0))
 }
+fn numeric_pair(lhs:&Ty,rhs:&Ty,left:&Expr,right:&Expr)->Option<Ty>{
+ if lhs==rhs&&matches!(lhs,Ty::I64|Ty::U64){return Some(lhs.clone());}
+ if lhs==&Ty::U64&&compatible(lhs,rhs,right){return Some(Ty::U64);}
+ if rhs==&Ty::U64&&compatible(rhs,lhs,left){return Some(Ty::U64);}
+ None
+}
 struct Context<'a>{
  locals:HashMap<String,Ty>,
  fields:HashMap<String,Ty>,
@@ -56,11 +62,9 @@ impl Context<'_>{
    Expr::Unary{operator,operand}=>{
     let value=self.resolve(operand);
     if operator=="await"{
-     self.resolve(operand);
      return Ty::Other("<await-result-not-inferred>".into());
     }
     if operator=="&"{
-     self.resolve(operand);
      return Ty::Other("<borrowed-reference>".into());
     }
     let expected=if operator=="!"{Ty::Bool}else{Ty::I64};
@@ -107,17 +111,21 @@ impl Context<'_>{
     let left_ty=self.resolve(left);let right_ty=self.resolve(right);
     match operator.as_str(){
      "+"|"-"|"*"|"/"|"%"=>{
-      if left_ty!=Ty::I64||right_ty!=Ty::I64{
-       self.diagnostics.push(err("TypeMismatch","integer arithmetic expects i64 operands"));
+      if let Some(ty)=numeric_pair(&left_ty,&right_ty,left,right){ty}
+      else{
+       self.diagnostics.push(err("TypeMismatch",
+        "integer arithmetic expects matching i64/u64 operands"));
+       Ty::Other("<error>".into())
       }
-      Ty::I64
      }
      "=="|"!="=>{
-      if left_ty!=right_ty{self.diagnostics.push(err("TypeMismatch","comparison requires equal types"));}
+      if left_ty!=right_ty&&numeric_pair(&left_ty,&right_ty,left,right).is_none(){
+       self.diagnostics.push(err("TypeMismatch","comparison requires compatible types"));
+      }
       Ty::Bool
      }
      "<"|"<="|">"|">="=>{
-      if left_ty!=right_ty||!matches!(left_ty,Ty::I64|Ty::U64){
+      if numeric_pair(&left_ty,&right_ty,left,right).is_none(){
        self.diagnostics.push(err("TypeMismatch","ordering expects matching integers"));
       }
       Ty::Bool
@@ -244,6 +252,11 @@ pub fn check(program:&Program)->Vec<Diagnostic>{
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn allows_u64_arithmetic_with_unsigned_literal(){
+  let ast=parse("actor Account { state { @id(1) balance:u64 = 50 } on @id(1) Add(delta:u64)->u64 { state.balance += 1; state.balance += delta; return state.balance; } }").unwrap();
+  assert!(check(&ast).is_empty());
+ }
  #[test]
  fn rejects_type_error(){
   let ast=parse("fn main() -> i64 { let n: bool = 5; return 3; }").unwrap();

@@ -86,6 +86,16 @@ impl<'a> Generator<'a>{
    _=>reject("only local variables and state.field are assignable"),
   }
  }
+ fn expression_as(&self,expr:&Expr,expected:Scalar)->Result<String>{
+  let (output,actual)=self.expression(expr)?;
+  if actual==expected{return Ok(output);}
+  if expected==Scalar::U64{
+   if let Expr::Integer(n)=expr{
+    if *n>=0{return Ok(format!("{n}u64"));}
+   }
+  }
+  reject("expected matching scalar type or a non-negative u64 literal")
+ }
  fn expression(&self,expr:&Expr)->Result<(String,Scalar)>{
   match expr{
    Expr::Integer(n)=>Ok((format!("{n}i64"),Scalar::I64)),
@@ -109,21 +119,28 @@ impl<'a> Generator<'a>{
     if matches!(operator.as_str(),"="|"+="|"-="|"*="|"/="){
      return reject("assignment is a statement, not a value expression");
     }
-    let (a,at)=self.expression(left)?;
-    let (b,bt)=self.expression(right)?;
-    if at!=bt{return reject(format!("incompatible binary operands: {at:?}, {bt:?}"));}
+    let (mut a,at)=self.expression(left)?;
+    let (mut b,bt)=self.expression(right)?;
+    let scalar=if at==bt{at}
+    else if at==Scalar::U64 {
+     b=self.expression_as(right,Scalar::U64)?;Scalar::U64
+    }else if bt==Scalar::U64 {
+     a=self.expression_as(left,Scalar::U64)?;Scalar::U64
+    }else{
+     return reject(format!("incompatible binary operands: {at:?}, {bt:?}"));
+    };
     match operator.as_str(){
-     "+"|"-"|"*"|"/"|"%" if matches!(at,Scalar::I64|Scalar::U64)=>{
+     "+"|"-"|"*"|"/"|"%" if matches!(scalar,Scalar::I64|Scalar::U64)=>{
       let method=match operator.as_str(){
        "+"=>"checked_add","-"=>"checked_sub","*"=>"checked_mul",
        "/"=>"checked_div",_=>"checked_rem",
       };
-      Ok((format!("({a}).{method}({b}).ok_or(GuestStatus::Failed as i32)?"),at))
+      Ok((format!("({a}).{method}({b}).ok_or(GuestStatus::Failed as i32)?"),scalar))
      }
      "=="|"!="=>Ok((format!("(({a}) {operator} ({b}))"),Scalar::Bool)),
-     "<"|"<="|">"|">=" if matches!(at,Scalar::I64|Scalar::U64)=>
+     "<"|"<="|">"|">=" if matches!(scalar,Scalar::I64|Scalar::U64)=>
       Ok((format!("(({a}) {operator} ({b}))"),Scalar::Bool)),
-     "&&"|"||" if at==Scalar::Bool=>
+     "&&"|"||" if scalar==Scalar::Bool=>
       Ok((format!("(({a}) {operator} ({b}))"),Scalar::Bool)),
      _=>reject("unsupported binary operation"),
     }
@@ -133,16 +150,7 @@ impl<'a> Generator<'a>{
  }
  fn assignment(&self,operator:&str,left:&Expr,right:&Expr)->Result<String>{
   let (target,expected)=self.place(left)?;
-  let (rhs,actual)=self.expression(right)?;
-  if expected!=actual{
-   // Integer literal of a non-negative u64 assignment is explicitly supported.
-   if expected==Scalar::U64 {
-    if let Expr::Integer(n)=right{
-     if *n>=0{return self.assign_value(operator,&target,&format!("{n}u64"));}
-    }
-   }
-   return reject("assignment type mismatch");
-  }
+  let rhs=self.expression_as(right,expected)?;
   self.assign_value(operator,&target,&rhs)
  }
  fn assign_value(&self,operator:&str,target:&str,rhs:&str)->Result<String>{
@@ -183,8 +191,7 @@ impl<'a> Generator<'a>{
     Statement::Return(value)=>{
      match (value,self.result){
       (Some(value),Some(expected))=>{
-       let (expr,kind)=self.expression(value)?;
-       if kind!=expected{return reject("handler return type mismatch");}
+       let expr=self.expression_as(value,expected)?;
        writeln!(out,"return Ok(Value::{}({expr}));",expected.variant()).unwrap();
       }
       (None,None)=>out.push_str("return Ok(Value::Null);\n"),
@@ -444,6 +451,12 @@ mod tests{
   assert_eq!(out.schema.fields[0].id,1);
   assert_eq!(ucell_schema::decode(&out.initial_state).unwrap(),
    Value::Record(BTreeMap::from([(1,Value::I64(0))])));
+ }
+ #[test]
+ fn generated_u64_checked_arithmetic(){
+  let ast=parse("actor Bank { state { @id(1) balance:u64=100 } on @id(1) AddOne()->u64 { state.balance += 1; return state.balance; } }").unwrap();
+  let out=generate(&ast,"Bank",1,Path::new("/tmp")).unwrap();
+  assert!(out.source.contains("checked_add(1u64)"));
  }
  #[test]
  fn refuses_unlowered_async_and_unknown_state(){
