@@ -14,3 +14,4 @@ ucell-app = { path = "../ucell-app" }
 ucell-schema = { path = "../ucell-schema" }
 ed25519-dalek = "2"
 ucell-lifecycle = { path = "../ucell-lifecycle" }
+ucell-counter = { path = "../ucell-counter" }

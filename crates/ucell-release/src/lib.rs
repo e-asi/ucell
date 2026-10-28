@@ -11,6 +11,7 @@ use ucell_app::{GuestError,GuestProgram,VersionedActorRef};
 use ucell_arb::verify;
 use ucell_cache::ImageCache;
 use ucell_code_lifetime::CodeImage;
+use ucell_counter::CounterJournal;
 use ucell_lifecycle::{ImagePin,ResidencyRegistry,RetainReason,RetentionReport};
 use ucell_schema::Schema;
 
@@ -21,7 +22,7 @@ fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
 pub enum Error{
  InvalidTarget,InvalidAbi,NotPrepared,NotActive,
  DuplicateRelease,RetainedCapacity,RollbackForbidden,
- InvalidSchema,Package(String),Cache(String),Load(String),Lifecycle(String),Guest(GuestError),
+ InvalidSchema,Package(String),Cache(String),Load(String),Counter(String),Lifecycle(String),Guest(GuestError),
 }
 impl From<GuestError> for Error{fn from(err:GuestError)->Self{Self::Guest(err)}}
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -41,6 +42,7 @@ struct State{
 }
 pub struct ReleaseManager{
  cache:ImageCache,
+ counter:CounterJournal,
  lifetimes:ResidencyRegistry,
  keys:HashMap<String,VerifyingKey>,
  target:String,
@@ -59,10 +61,13 @@ impl ReleaseManager{
    return Err(Error::InvalidTarget);
   }
   let cache=ImageCache::open(private_cache).map_err(|e|Error::Cache(format!("{e:?}")))?;
+  let counter=CounterJournal::open(&cache.root().join("release.counterlog"))
+   .map_err(|e|Error::Counter(format!("{e:?}")))?;
+  let lower_bound=initial_min_counter.max(counter.highest());
   Ok(Self{
-   cache,lifetimes:ResidencyRegistry::new(),keys,target,max_retained,
+   cache,counter,lifetimes:ResidencyRegistry::new(),keys,target,max_retained,
    state:Mutex::new(State{
-    highest_release_counter:initial_min_counter,active:None,images:BTreeMap::new(),
+    highest_release_counter:lower_bound,active:None,images:BTreeMap::new(),
    }),
   })
  }
@@ -126,10 +131,17 @@ impl ReleaseManager{
   }
   let counter=release.info.release_counter;
   let program=Arc::clone(&release.program);
+  // Crash-consistency barrier: persist the release floor before publishing
+  // the active version to other threads. Failed persistence rejects activate.
+  self.counter.advance(counter)
+   .map_err(|e|Error::Counter(format!("{e:?}")))?;
   state.highest_release_counter=state.highest_release_counter.max(counter);
   state.active=Some(id);
   Ok(program)
  }
+ /// High water mark is persisted in an append-only chained journal.
+ /// Against adversarial disk rollback, a TPM/external monotonic store is needed.
+ pub fn release_floor(&self)->u64{lock(&self.state).highest_release_counter}
  pub fn active(&self)->Option<Arc<GuestProgram>>{
   let state=lock(&self.state);
   state.active.and_then(|id|state.images.get(&id).map(|p|Arc::clone(&p.program)))

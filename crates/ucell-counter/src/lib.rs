@@ -29,6 +29,7 @@ struct State{
  sequence:u64,
  last_digest:[u8;32],
  size:usize,
+ poisoned:bool,
 }
 pub struct CounterJournal{inner:Mutex<State>}
 impl CounterJournal{
@@ -56,7 +57,7 @@ impl CounterJournal{
    sequence=seq;highest=counter;previous=hash;
   }
   Ok(Self{inner:Mutex::new(State{
-   file,highest,sequence,last_digest:previous,size:contents.len(),
+   file,highest,sequence,last_digest:previous,size:contents.len(),poisoned:false,
   })})
  }
  pub fn highest(&self)->u64{lock(&self.inner).highest}
@@ -64,6 +65,7 @@ impl CounterJournal{
  /// If sync_all fails, the current process refuses activation.
  pub fn advance(&self,counter:u64)->Result<(),Error>{
   let mut state=lock(&self.inner);
+  if state.poisoned{return Err(Error::Corrupt);}
   if counter<state.highest{return Err(Error::Rollback);}
   if counter==state.highest{return Ok(());}
   if state.size.checked_add(RECORD).is_none_or(|len|len>MAX_LOG){
@@ -76,8 +78,11 @@ impl CounterJournal{
   bytes.extend_from_slice(&sequence.to_le_bytes());
   bytes.extend_from_slice(&counter.to_le_bytes());
   bytes.extend_from_slice(&hash);
-  state.file.write_all(&bytes)?;
-  state.file.sync_all()?;
+  if let Err(e)=state.file.write_all(&bytes).and_then(|_|state.file.sync_all()){
+   // Any partial write/fsync error is terminal for this journal instance.
+   // A clean restart must validate the complete on-disk chain.
+   state.poisoned=true;return Err(Error::Io(e));
+  }
   state.highest=counter;
   state.sequence=sequence;
   state.last_digest=hash;
