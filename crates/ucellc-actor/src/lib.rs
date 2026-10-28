@@ -299,20 +299,27 @@ fn generate_actor(
  source.push_str("schema().validate(&state).map_err(|_|GuestStatus::Invalid as i32)?;\n");
  source.push_str("let Value::Record(mut fields)=state else{return Err(GuestStatus::Invalid as i32);};\n");
  source.push_str("let Value::Record(msg)=message else{return Err(GuestStatus::Invalid as i32);};\n");
- source.push_str("let Some(Value::Text(method))=msg.get(&0) else{return Err(GuestStatus::Invalid as i32);};\n");
+ source.push_str("let Some(Value::U64(method))=msg.get(&0) else{return Err(GuestStatus::Invalid as i32);};\n");
  for field in &specs{
   writeln!(&mut source,
    "let mut field_{}: {} = match fields.get(&{}) {{Some(Value::{}(v))=>*v,_=>return Err(GuestStatus::Invalid as i32)}};",
    field.name,field.ty.rust(),field.id,field.ty.variant()).unwrap();
  }
- source.push_str("match method.as_str(){\n");
+ source.push_str("match *method{\n");
  let mut handlers=HashSet::new();
+ let mut handler_ids=HashSet::new();
  for handler in &actor.handlers{
   if !handlers.insert(handler.name.clone()){return reject("duplicate handler name");}
+  let Some(message_id)=handler.message_id else{
+   return reject(format!("handler {} requires explicit on @id(number)",handler.name));
+  };
+  if message_id==0||!handler_ids.insert(message_id){
+   return reject("handler ID must be nonzero and unique");
+  }
   if handler.is_async{return reject("async Actor codegen requires real stackless continuations");}
   ident(&handler.name)?;
   let mut generator=Generator::new(&specs,handler)?;
-  writeln!(&mut source,"{:?}=>{{",handler.name).unwrap();
+  writeln!(&mut source,"{message_id}=>{{").unwrap();
   writeln!(&mut source,"if msg.len()!={}{{return Err(GuestStatus::Invalid as i32);}}",
    handler.params.len()+1).unwrap();
   for (index,param) in handler.params.iter().enumerate(){
@@ -430,7 +437,7 @@ mod tests{
  use ucellc_parser::parse;
  #[test]
  fn generates_native_actor_code_and_canonical_state(){
-  let ast=parse("module game; actor Player { state { @id(1) gold:i64=0 } on Deposit(amount:i64)->i64 { state.gold += amount; return state.gold; } }").unwrap();
+  let ast=parse("module game; actor Player { state { @id(1) gold:i64=0 } on @id(1) Deposit(amount:i64)->i64 { state.gold += amount; return state.gold; } }").unwrap();
   let out=generate(&ast,"Player",1,Path::new("/some/ucell")).unwrap();
   assert!(out.source.contains("ucell_guest_v1"));
   assert!(out.source.contains("checked_add"));
@@ -440,7 +447,7 @@ mod tests{
  }
  #[test]
  fn refuses_unlowered_async_and_unknown_state(){
-  let ast=parse("actor X { state { @id(1) n:i64=0 } async on Run()->i64 { return 3; } }").unwrap();
+  let ast=parse("actor X { state { @id(1) n:i64=0 } async on @id(1) Run()->i64 { return 3; } }").unwrap();
   assert!(generate(&ast,"X",1,Path::new("/some/ucell")).is_err());
  }
 }

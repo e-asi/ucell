@@ -4,11 +4,11 @@ actor Player {
     state {
         @id(1) gold: i64 = 0
     }
-    on Deposit(amount: i64) -> i64 {
+    on @id(1) Deposit(amount: i64) -> i64 {
         state.gold += amount;
         return state.gold;
     }
-    on GetGold -> i64 {
+    on @id(2) GetGold -> i64 {
         return state.gold;
     }
 }

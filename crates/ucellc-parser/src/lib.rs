@@ -14,7 +14,7 @@ pub struct Type{pub name:String,pub arguments:Vec<Type>}
 pub struct Parameter{pub name:String,pub ty:Type}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Function{
- pub name:String,pub is_async:bool,pub public:bool,
+ pub name:String,pub is_async:bool,pub public:bool,pub message_id:Option<u32>,
  pub params:Vec<Parameter>,pub output:Option<Type>,pub body:Vec<Statement>,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -97,12 +97,16 @@ impl Parser{
   self.expect("}")?;Ok(statements)
  }
  fn function(&mut self,public:bool,async_flag:bool,on:bool)->Result<Function,Diagnostic>{
+  let message_id=if on&&self.eat("@"){
+   self.expect("id")?;self.expect("(")?;
+   let value=self.integer()?;self.expect(")")?;Some(value)
+  }else{None};
   let name=self.name()?;
   let params=if self.at("("){self.params()?}else if on{Vec::new()}
    else{return self.fail("expected function parameters");};
   let output=if self.eat("->"){Some(self.ty()?)}else{None};
   let body=self.block()?;
-  Ok(Function{name,is_async:async_flag,public,params,output,body})
+  Ok(Function{name,is_async:async_flag,public,message_id,params,output,body})
  }
  fn actor(&mut self)->Result<Actor,Diagnostic>{
   let name=self.name()?;

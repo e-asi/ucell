@@ -30,8 +30,8 @@ fn schema(version:u32)->Schema{
  let type_id=u128::from_le_bytes(digest[..16].try_into().expect("sha256"));
  Schema{type_id,version,fields}
 }
-fn message(name:&str,args:&[Value])->Value{
- let mut record=BTreeMap::from([(0,Value::Text(name.to_string()))]);
+fn message(method_id:u64,args:&[Value])->Value{
+ let mut record=BTreeMap::from([(0,Value::U64(method_id))]);
  for (index,value) in args.iter().enumerate(){
   record.insert((index+1) as u32,value.clone());
  }
@@ -55,13 +55,13 @@ fn server(listener:TcpListener,actor:VersionedActorRef)->Result<()>{
   let command=line.trim();
   if command=="QUIT"{break;}
   let response=if command=="VERSION"{Ok(Value::I64(actor.version() as i64))}
-  else if command=="GOLD"{actor.call(message("GetGold",&[]),Duration::from_secs(2))
+  else if command=="GOLD"{actor.call(message(2,&[]),Duration::from_secs(2))
    .map_err(|e|format!("{e:?}"))}
-  else if command=="ENERGY"{actor.call(message("GetEnergy",&[]),Duration::from_secs(2))
+  else if command=="ENERGY"{actor.call(message(3,&[]),Duration::from_secs(2))
    .map_err(|e|format!("{e:?}"))}
   else if let Some(amount)=command.strip_prefix("ADD "){
    let n=amount.parse::<i64>().map_err(|e|e.to_string())?;
-   actor.call(message("Deposit",&[Value::I64(n)]),Duration::from_secs(2))
+   actor.call(message(1,&[Value::I64(n)]),Duration::from_secs(2))
     .map_err(|e|format!("{e:?}"))
   }else{Err("invalid command".into())};
   let result=match response{
