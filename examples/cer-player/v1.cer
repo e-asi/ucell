@@ -2,7 +2,7 @@ module game;
 // Release v1. Message envelope = Record({0: Text(handler), 1..N: args}).
 actor Player {
     state {
-        gold: i64 = 0
+        @id(1) gold: i64 = 0
     }
     on Deposit(amount: i64) -> i64 {
         state.gold += amount;

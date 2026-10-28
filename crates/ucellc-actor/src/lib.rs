@@ -257,12 +257,18 @@ fn generate_actor(
  let mut initial=BTreeMap::new();
  let mut schema_fields=Vec::new();
  let mut names=HashSet::new();
- for (idx,field) in actor.state.iter().enumerate(){
+ let mut assigned_ids=HashSet::new();
+ for field in &actor.state{
   ident(&field.name)?;
   if !names.insert(field.name.clone()){return reject("duplicate state field");}
   let ty=Scalar::of(&field.ty)?;
   let (expression,value)=literal(&field.initial,ty)?;
-  let id=u32::try_from(idx+1).map_err(|_|CodegenError("too many fields".into()))?;
+  let Some(id)=field.id else{
+   return reject(format!("state field {} requires explicit @id(number) for stable upgrade",field.name));
+  };
+  if id==0||!assigned_ids.insert(id){
+   return reject("state field IDs must be unique and nonzero");
+  }
   specs.push(FieldSpec{name:field.name.clone(),id,ty,default:expression});
   initial.insert(id,value.clone());
   schema_fields.push(Field{id,name:field.name.clone(),kind:ty.kind(),default:Some(value)});
@@ -422,7 +428,7 @@ mod tests{
  use ucellc_parser::parse;
  #[test]
  fn generates_native_actor_code_and_canonical_state(){
-  let ast=parse("module game; actor Player { state { gold:i64=0 } on Deposit(amount:i64)->i64 { state.gold += amount; return state.gold; } }").unwrap();
+  let ast=parse("module game; actor Player { state { @id(1) gold:i64=0 } on Deposit(amount:i64)->i64 { state.gold += amount; return state.gold; } }").unwrap();
   let out=generate(&ast,"Player",1,Path::new("/some/ucell")).unwrap();
   assert!(out.source.contains("ucell_guest_v1"));
   assert!(out.source.contains("checked_add"));
@@ -432,7 +438,7 @@ mod tests{
  }
  #[test]
  fn refuses_unlowered_async_and_unknown_state(){
-  let ast=parse("actor X { state { n:i64=0 } async on Run()->i64 { return 3; } }").unwrap();
+  let ast=parse("actor X { state { @id(1) n:i64=0 } async on Run()->i64 { return 3; } }").unwrap();
   assert!(generate(&ast,"X",1,Path::new("/some/ucell")).is_err());
  }
 }

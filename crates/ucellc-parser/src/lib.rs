@@ -23,7 +23,7 @@ pub struct Actor{
  pub handlers:Vec<Function>,pub upgrades:Vec<UpgradeDecl>,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub struct StateField{pub name:String,pub ty:Type,pub initial:Expr}
+pub struct StateField{pub id:Option<u32>,pub name:String,pub ty:Type,pub initial:Expr}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct UpgradeDecl{pub from:u32,pub to:u32,pub old_parameter:String,pub body:Vec<Statement>}
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -113,9 +113,13 @@ impl Parser{
    if self.eat("state"){
     self.expect("{")?;
     while !self.at("}")&&!self.eof(){
+     let id=if self.eat("@"){
+      self.expect("id")?;self.expect("(")?;
+      let id=self.integer()?;self.expect(")")?;Some(id)
+     }else{None};
      let name=self.name()?;self.expect(":")?;let ty=self.ty()?;
      self.expect("=")?;let initial=self.expression(0)?;
-     state.push(StateField{name,ty,initial});
+     state.push(StateField{id,name,ty,initial});
      if !self.eat(","){self.eat(";");}
     }
     self.expect("}")?;
