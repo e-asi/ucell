@@ -9,8 +9,9 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Mutex, MutexGuard};
+use ucell_scheduler::{Runnable, Scheduler, SchedulerHandle};
+use std::thread;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -84,10 +85,6 @@ struct MailboxState<M> {
 struct Mailbox<M> {
     state: Mutex<MailboxState<M>>,
     capacity: usize,
-}
-
-trait Runnable: Send + Sync {
-    fn run(&self, budget: usize) -> bool;
 }
 
 struct ActorTask<M, F> {
@@ -164,47 +161,33 @@ where
     }
 }
 
-struct ReadyQueue {
-    tasks: VecDeque<Arc<dyn Runnable>>,
-    stopping: bool,
-}
-
-struct Shared {
-    ready: Mutex<ReadyQueue>,
-    wake: Condvar,
-    next_slot: AtomicU64,
-    budget: usize,
-}
-
+/// Primary Actor runtime with M:N work-stealing scheduling.
+/// Actor mailbox admission is serialized by its own mutex; each Actor holds
+/// only one scheduling token while queued/running, preventing parallel handlers.
 pub struct Runtime {
-    shared: Arc<Shared>,
-    workers: Vec<JoinHandle<()>>,
+    scheduler: Scheduler,
+    next_slot: AtomicU64,
 }
 
-/// Typed, process-local address; generation is 1 until slot reuse is implemented.
+/// Typed process-local address; generation never reused in this initial runtime.
 pub struct ActorRef<M: Send + 'static> {
     id: ActorId,
-    shared: Arc<Shared>,
+    scheduler: SchedulerHandle,
     mailbox: Arc<Mailbox<M>>,
     runner: Arc<dyn Runnable>,
 }
-
 impl<M: Send + 'static> Clone for ActorRef<M> {
     fn clone(&self) -> Self {
         Self {
             id: self.id,
-            shared: Arc::clone(&self.shared),
+            scheduler: self.scheduler.clone(),
             mailbox: Arc::clone(&self.mailbox),
             runner: Arc::clone(&self.runner),
         }
     }
 }
-
 impl<M: Send + 'static> ActorRef<M> {
-    pub fn id(&self) -> ActorId {
-        self.id
-    }
-
+    pub fn id(&self) -> ActorId { self.id }
     pub fn status(&self) -> ActorStatus {
         let state = lock(&self.mailbox.state);
         ActorStatus {
@@ -215,69 +198,47 @@ impl<M: Send + 'static> ActorRef<M> {
             stop_reason: state.stop_reason,
         }
     }
-
-    /// A successful send acknowledges admission, not durable processing.
-    /// Rejection returns the original message.
+    /// Admission is serialized with the mailbox lock, and scheduler queue
+    /// tokens are published before unlocking the admitted message.
     pub fn try_send(&self, message: M) -> Result<(), SendError<M>> {
-        let mut ready = lock(&self.shared.ready);
-        if ready.stopping {
+        if self.scheduler.is_stopped() {
             return Err(SendError::RuntimeStopped(message));
         }
         let mut state = lock(&self.mailbox.state);
-        if state.closed {
-            return Err(SendError::Closed(message));
-        }
+        if state.closed { return Err(SendError::Closed(message)); }
         if state.messages.len() >= self.mailbox.capacity {
             return Err(SendError::Full(message));
         }
-        state.messages.push_back(message);
         if !state.scheduled {
+            // The worker cannot acquire this mailbox before the sender
+            // publishes the payload: both use this mutex.
+            if !self.scheduler.enqueue(Arc::clone(&self.runner)) {
+                return Err(SendError::RuntimeStopped(message));
+            }
             state.scheduled = true;
-            ready.tasks.push_back(Arc::clone(&self.runner));
-            self.shared.wake.notify_one();
         }
+        state.messages.push_back(message);
         Ok(())
     }
 }
-
 impl Runtime {
     pub fn new(worker_count: usize, messages_per_turn: usize) -> Result<Self, RuntimeError> {
-        if worker_count == 0 {
-            return Err(RuntimeError::InvalidWorkerCount);
-        }
-        if messages_per_turn == 0 {
-            return Err(RuntimeError::InvalidBudget);
-        }
-        let shared = Arc::new(Shared {
-            ready: Mutex::new(ReadyQueue {
-                tasks: VecDeque::new(),
-                stopping: false,
-            }),
-            wake: Condvar::new(),
+        if worker_count == 0 { return Err(RuntimeError::InvalidWorkerCount); }
+        if messages_per_turn == 0 { return Err(RuntimeError::InvalidBudget); }
+        Ok(Self {
+            scheduler: Scheduler::new(worker_count, messages_per_turn),
             next_slot: AtomicU64::new(1),
-            budget: messages_per_turn,
-        });
-        let mut workers = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
-            let shared = Arc::clone(&shared);
-            workers.push(thread::spawn(move || worker_loop(shared)));
-        }
-        Ok(Self { shared, workers })
+        })
     }
-
     pub fn spawn<M, F>(&self, capacity: usize, handler: F) -> Result<ActorRef<M>, RuntimeError>
     where
         M: Send + 'static,
         F: FnMut(M, &ActorContext) -> ActorDecision + Send + 'static,
     {
-        if capacity == 0 {
-            return Err(RuntimeError::InvalidMailboxCapacity);
-        }
-        if lock(&self.shared.ready).stopping {
-            return Err(RuntimeError::Shutdown);
-        }
+        if capacity == 0 { return Err(RuntimeError::InvalidMailboxCapacity); }
+        if self.scheduler.handle().is_stopped() { return Err(RuntimeError::Shutdown); }
         let id = ActorId {
-            slot: self.shared.next_slot.fetch_add(1, Ordering::Relaxed),
+            slot: self.next_slot.fetch_add(1, Ordering::Relaxed),
             generation: 1,
         };
         let mailbox = Arc::new(Mailbox {
@@ -296,58 +257,14 @@ impl Runtime {
             id,
         });
         Ok(ActorRef {
-            id,
-            shared: Arc::clone(&self.shared),
-            mailbox,
-            runner,
+            id, scheduler: self.scheduler.handle(), mailbox, runner,
         })
     }
-
-    /// Blocking user handlers may delay shutdown; cooperative cancellation is not implemented.
-    pub fn shutdown(&mut self) {
-        {
-            let mut ready = lock(&self.shared.ready);
-            ready.stopping = true;
-            ready.tasks.clear();
-            self.shared.wake.notify_all();
-        }
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
-        }
-    }
+    /// Blocking handlers can still delay shutdown until they return.
+    pub fn shutdown(&mut self) { self.scheduler.shutdown(); }
 }
-
 impl Drop for Runtime {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-
-fn worker_loop(shared: Arc<Shared>) {
-    loop {
-        let task = {
-            let mut ready = lock(&shared.ready);
-            loop {
-                if ready.stopping {
-                    return;
-                }
-                if let Some(task) = ready.tasks.pop_front() {
-                    break task;
-                }
-                ready = shared
-                    .wake
-                    .wait(ready)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-            }
-        };
-        if task.run(shared.budget) {
-            let mut ready = lock(&shared.ready);
-            if !ready.stopping {
-                ready.tasks.push_back(task);
-                shared.wake.notify_one();
-            }
-        }
-    }
+    fn drop(&mut self) { self.shutdown(); }
 }
 
 #[cfg(test)]
