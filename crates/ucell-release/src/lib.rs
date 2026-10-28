@@ -14,6 +14,7 @@ use ucell_code_lifetime::CodeImage;
 use ucell_counter::CounterJournal;
 use ucell_lifecycle::{ImagePin,ResidencyRegistry,RetainReason,RetentionReport};
 use ucell_schema::Schema;
+use ucell_wire::{MessageCatalog,WireRegistry};
 
 fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
  m.lock().unwrap_or_else(|e|e.into_inner())
@@ -22,7 +23,7 @@ fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
 pub enum Error{
  InvalidTarget,InvalidAbi,NotPrepared,NotActive,
  DuplicateRelease,RetainedCapacity,RollbackForbidden,
- InvalidSchema,Package(String),Cache(String),Load(String),Counter(String),Lifecycle(String),Guest(GuestError),
+ InvalidSchema,Package(String),Cache(String),Load(String),Counter(String),Lifecycle(String),Wire(String),Guest(GuestError),
 }
 impl From<GuestError> for Error{fn from(err:GuestError)->Self{Self::Guest(err)}}
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -39,11 +40,13 @@ struct State{
  highest_release_counter:u64,
  active:Option<[u8;32]>,
  images:BTreeMap<[u8;32],Prepared>,
+ catalogs:Vec<MessageCatalog>,
 }
 pub struct ReleaseManager{
  cache:ImageCache,
  counter:CounterJournal,
  lifetimes:ResidencyRegistry,
+ wire_registry:Arc<WireRegistry>,
  keys:HashMap<String,VerifyingKey>,
  target:String,
  max_retained:usize,
@@ -65,9 +68,11 @@ impl ReleaseManager{
    .map_err(|e|Error::Counter(format!("{e:?}")))?;
   let lower_bound=initial_min_counter.max(counter.highest());
   Ok(Self{
-   cache,counter,lifetimes:ResidencyRegistry::new(),keys,target,max_retained,
+   cache,counter,lifetimes:ResidencyRegistry::new(),
+   wire_registry:Arc::new(WireRegistry::new()),keys,target,max_retained,
    state:Mutex::new(State{
-    highest_release_counter:lower_bound,active:None,images:BTreeMap::new(),
+    highest_release_counter:lower_bound,active:None,
+    images:BTreeMap::new(),catalogs:Vec::new(),
    }),
   })
  }
@@ -82,6 +87,20 @@ impl ReleaseManager{
    .map_err(|e|Error::Package(format!("{e:?}")))?;
   if verified.bundle().target!=self.target{return Err(Error::InvalidTarget);}
   if verified.bundle().abi_major!=1{return Err(Error::InvalidAbi);}
+  // Catalog is part of the signed ARB. It is never read from an arbitrary
+  // filesystem sidecar when preparing a native release.
+  let catalog=match verified.bundle().entries.get("metadata/message-catalog.bin"){
+   Some(entry)=>{
+    if entry.kind!=2{return Err(Error::InvalidSchema);}
+    let decoded=MessageCatalog::decode(&entry.bytes)
+     .map_err(|e|Error::Wire(format!("{e:?}")))?;
+    if decoded.actor_type_id!=schema.type_id||decoded.version!=schema.version{
+     return Err(Error::InvalidSchema);
+    }
+    Some(decoded)
+   }
+   None=>None, // Legacy handwritten native modules do not carry a catalog.
+  };
   let release_id=verified.release_id();
   {
    let state=lock(&self.state);
@@ -89,6 +108,12 @@ impl ReleaseManager{
    if state.images.len()>=self.max_retained{return Err(Error::RetainedCapacity);}
    if state.images.values().any(|entry|entry.info.version==code_version){
     return Err(Error::DuplicateRelease);
+   }
+   if let Some(catalog)=&catalog{
+    let mut proposed=state.catalogs.clone();
+    proposed.push(catalog.clone());
+    WireRegistry::from_catalogs(&proposed)
+     .map_err(|e|Error::Wire(format!("{e:?}")))?;
    }
   }
   let staged=self.cache.stage(&verified,module_path,&self.target)
@@ -115,11 +140,27 @@ impl ReleaseManager{
    return Err(Error::DuplicateRelease);
   }
   if state.images.len()>=self.max_retained{return Err(Error::RetainedCapacity);}
+  // Race recheck: another release may have been staged while this dynamic
+  // library was loading. Publish a COMPLETE wire registry snapshot together
+  // with the admission of the new native CodeImage.
+  if let Some(catalog)=&catalog{
+   let mut proposed=state.catalogs.clone();
+   proposed.push(catalog.clone());
+   WireRegistry::from_catalogs(&proposed)
+    .map_err(|e|Error::Wire(format!("{e:?}")))?;
+   self.wire_registry.install_catalogs(&proposed)
+    .map_err(|e|Error::Wire(format!("{e:?}")))?;
+   state.catalogs=proposed;
+  }
   self.lifetimes.register(Arc::clone(&code))
    .map_err(|e|Error::Lifecycle(format!("{e:?}")))?;
   state.images.insert(release_id,Prepared{info,code,program});
   Ok(release_id)
  }
+ /// Shared, atomically refreshed directory built ONLY from verified ARB
+ /// catalogs. Existing Actor message turns adapt using a snapshot protected
+ /// by the ProgramCell migration lock.
+ pub fn wire_registry(&self)->Arc<WireRegistry>{Arc::clone(&self.wire_registry)}
  /// Publish the default image for future Actors. Existing Actors are unchanged.
  pub fn activate(&self,id:[u8;32])->Result<Arc<GuestProgram>,Error>{
   let mut state=lock(&self.state);
