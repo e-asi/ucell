@@ -82,6 +82,7 @@ impl ReleaseManager{
  pub fn prepare(
   &self,bytes:&[u8],module_path:&str,code_version:u64,schema:Schema,
  )->Result<[u8;32],Error>{
+  schema.validate_definition().map_err(|_|Error::InvalidSchema)?;
   let lower_bound=lock(&self.state).highest_release_counter;
   let verified=verify(bytes,&self.keys,lower_bound)
    .map_err(|e|Error::Package(format!("{e:?}")))?;
@@ -104,7 +105,10 @@ impl ReleaseManager{
   let release_id=verified.release_id();
   {
    let state=lock(&self.state);
-   if state.images.contains_key(&release_id){return Err(Error::DuplicateRelease);}
+   if state.images.contains_key(&release_id)||
+    self.lifetimes.contains(release_id){
+    return Err(Error::DuplicateRelease);
+   }
    if state.images.len()>=self.max_retained{return Err(Error::RetainedCapacity);}
    if state.images.values().any(|entry|entry.info.version==code_version){
     return Err(Error::DuplicateRelease);
@@ -136,6 +140,7 @@ impl ReleaseManager{
   // If an update interleaved with prepare, reject a stale release here.
   if info.release_counter<state.highest_release_counter{return Err(Error::RollbackForbidden);}
   if state.images.contains_key(&release_id)||
+   self.lifetimes.contains(release_id)||
    state.images.values().any(|entry|entry.info.version==code_version){
    return Err(Error::DuplicateRelease);
   }

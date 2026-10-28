@@ -1,29 +1,25 @@
-# Signed wire catalog loading in ReleaseManager
+# Signed native release and wire registry integration
 
-The experimental ReleaseManager::prepare path now reads an optional
-metadata/message-catalog.bin entry from the VERIFIED ARB bundle.
-The entry must have resource kind 2; decoded Actor type ID and version
-must equal the state schema used for the native guest loader.
+A release is prepared only from a verified experimental ARB. The Host checks:
+- trusted signer, release counter, runtime target and ABI major;
+- complete canonical state schema definition and unique, typed field IDs;
+- native GuestV1 table state schema VERSION and exact Actor TYPE ID;
+- if present, signed metadata/message-catalog.bin consistency and compatibility
+  against all retained signed message versions;
+- CodeImage lifetime registry uniqueness, even if an earlier registered image
+  has already been retired from the active release table but is still pinned.
 
-Before the OS attempts to load native code, the catalog is checked
-against existing committed signed catalogs for retained messages:
-- all published handler IDs keep their names and output types;
-- old argument IDs/types/names remain compatible;
-- newly appended arguments have typed defaults.
+Only after successful verification and protected staging/loading can the Host
+admit the CodeImage and atomically install the complete new wire directory.
+An Actor running the old code continues using its exact state version until
+migrate_actor successfully commits both state and code under the Actor lock.
+Messages adapt under that same lock to avoid send/upgrade races.
 
-The final prepare admission repeats the compatibility check and atomically
-publishes a replacement registry via WireRegistry::install_catalogs.
-Code version admission and catalog installation share the ReleaseManager
-state lock. Readers always observe a fully published catalog directory.
-Call ReleaseManager::wire_registry() to obtain the shared directory,
-and pass the Arc to VersionedActorRef::call_wire / send_wire.
+The ReleaseManager's wire_registry returns the shared directory. Catalog
+sources are validated from signed ARB entries, not unsigned sidecar files.
+The legacy handwritten native guest path may omit the catalog, but acquires
+no versioned-wire interoperability contract.
 
-The catalog is optional only for legacy handwritten guest modules; their
-unversioned messaging does NOT acquire interoperability guarantees.
-Signed catalog records are deliberately retained while the Host process
-runs, even after an old DLL is retired, so that older wire senders can
-continue translating to an active newer handler.
-
-This does not yet provide multi-process wire negotiation, authenticated
-network transport, durable catalog storage or the final canonical-CBOR
-ARB v1 release profile. No intermediate compilation/test was performed.
+This remains experimental. Multi-user filesystem/loader TOCTOU hardening,
+dependency closure, durable replay/consensus, final canonical-CBOR ARB v1 and
+full Windows/Linux verification are still outstanding.

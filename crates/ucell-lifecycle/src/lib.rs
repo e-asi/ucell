@@ -90,6 +90,7 @@ impl ResidencyRegistry{
   }
   entries.remove(&id);true
  }
+ pub fn contains(&self,id:[u8;32])->bool{lock(&self.images).contains_key(&id)}
  pub fn registered(&self)->usize{lock(&self.images).len()}
 }
 impl Default for ResidencyRegistry{fn default()->Self{Self::new()}}
