@@ -1,0 +1,161 @@
+//! Provisional signed-native-release lifecycle coordinator.
+//! No unverified bundle can enter the normal prepare path.
+//! This manages an active DEFAULT program; existing Actors remain bound to
+//! their previous snapshot until migrate_actor() succeeds at a dispatch boundary.
+//! It deliberately does NOT promise transactional rollback of I/O side effects.
+use std::collections::{BTreeMap,HashMap};
+use std::path::Path;
+use std::sync::{Arc,Mutex,MutexGuard};
+use ed25519_dalek::VerifyingKey;
+use ucell_app::{GuestError,GuestProgram,VersionedActorRef};
+use ucell_arb::verify;
+use ucell_cache::ImageCache;
+use ucell_code_lifetime::CodeImage;
+use ucell_schema::Schema;
+
+fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
+ m.lock().unwrap_or_else(|e|e.into_inner())
+}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub enum Error{
+ InvalidTarget,InvalidAbi,NotPrepared,NotActive,
+ DuplicateRelease,RetainedCapacity,RollbackForbidden,
+ InvalidSchema,Package(String),Cache(String),Load(String),Guest(GuestError),
+}
+impl From<GuestError> for Error{fn from(err:GuestError)->Self{Self::Guest(err)}}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ReleaseInfo{
+ pub release_id:[u8;32],pub version:u64,pub release_counter:u64,
+ pub state_schema:u32,pub active:bool,
+}
+struct Prepared{
+ info:ReleaseInfo,
+ code:Arc<CodeImage>,
+ program:Arc<GuestProgram>,
+}
+struct State{
+ highest_release_counter:u64,
+ active:Option<[u8;32]>,
+ images:BTreeMap<[u8;32],Prepared>,
+}
+pub struct ReleaseManager{
+ cache:ImageCache,
+ keys:HashMap<String,VerifyingKey>,
+ target:String,
+ max_retained:usize,
+ state:Mutex<State>,
+}
+impl ReleaseManager{
+ pub fn open(
+  private_cache:&Path,
+  keys:HashMap<String,VerifyingKey>,
+  target:String,
+  initial_min_counter:u64,
+  max_retained:usize,
+ )->Result<Self,Error>{
+  if keys.is_empty()||target.is_empty()||max_retained==0{
+   return Err(Error::InvalidTarget);
+  }
+  let cache=ImageCache::open(private_cache).map_err(|e|Error::Cache(format!("{e:?}")))?;
+  Ok(Self{
+   cache,keys,target,max_retained,
+   state:Mutex::new(State{
+    highest_release_counter:initial_min_counter,active:None,images:BTreeMap::new(),
+   }),
+  })
+ }
+ /// Verification happens before native images are written to the staging
+ /// directory. OS loading *may execute library constructors*, so the signer
+ /// and entire dependency closure MUST be trusted before calling prepare.
+ pub fn prepare(
+  &self,bytes:&[u8],module_path:&str,code_version:u64,schema:Schema,
+ )->Result<[u8;32],Error>{
+  let lower_bound=lock(&self.state).highest_release_counter;
+  let verified=verify(bytes,&self.keys,lower_bound)
+   .map_err(|e|Error::Package(format!("{e:?}")))?;
+  if verified.bundle().target!=self.target{return Err(Error::InvalidTarget);}
+  if verified.bundle().abi_major!=1{return Err(Error::InvalidAbi);}
+  let release_id=verified.release_id();
+  {
+   let state=lock(&self.state);
+   if state.images.contains_key(&release_id){return Err(Error::DuplicateRelease);}
+   if state.images.len()>=self.max_retained{return Err(Error::RetainedCapacity);}
+  }
+  let staged=self.cache.stage(&verified,module_path,&self.target)
+   .map_err(|e|Error::Cache(format!("{e:?}")))?;
+  // SAFETY: the caller has provisioned trusted signer keys and protected the
+  // private cache. Production additionally requires dependency validation
+  // and no untrusted writers on any ancestor of the loaded image path.
+  let code=unsafe{
+   ucell_loader::image_from_trusted_native(
+    code_version,release_id,schema.version,&staged.path,staged.sha256
+   )
+  }.map_err(|e|Error::Load(format!("{e:?}")))?;
+  let program=ucell_native_adapter::make_native_program(Arc::clone(&code),schema)
+   .map_err(Error::Guest)?;
+  let info=ReleaseInfo{
+   release_id,version:code_version,release_counter:verified.release_counter(),
+   state_schema:code.state_schema,active:false,
+  };
+  let mut state=lock(&self.state);
+  // If an update interleaved with prepare, reject a stale release here.
+  if info.release_counter<state.highest_release_counter{return Err(Error::RollbackForbidden);}
+  if state.images.contains_key(&release_id){return Err(Error::DuplicateRelease);}
+  if state.images.len()>=self.max_retained{return Err(Error::RetainedCapacity);}
+  state.images.insert(release_id,Prepared{info,code,program});
+  Ok(release_id)
+ }
+ /// Publish the default image for future Actors. Existing Actors are unchanged.
+ pub fn activate(&self,id:[u8;32])->Result<Arc<GuestProgram>,Error>{
+  let mut state=lock(&self.state);
+  let release=state.images.get(&id).ok_or(Error::NotPrepared)?;
+  if release.info.release_counter<state.highest_release_counter{
+   return Err(Error::RollbackForbidden);
+  }
+  let counter=release.info.release_counter;
+  let program=Arc::clone(&release.program);
+  state.highest_release_counter=state.highest_release_counter.max(counter);
+  state.active=Some(id);
+  Ok(program)
+ }
+ pub fn active(&self)->Option<Arc<GuestProgram>>{
+  let state=lock(&self.state);
+  state.active.and_then(|id|state.images.get(&id).map(|p|Arc::clone(&p.program)))
+ }
+ pub fn list(&self)->Vec<ReleaseInfo>{
+  let state=lock(&self.state);
+  state.images.values().map(|entry|{
+   let mut info=entry.info.clone();
+   info.active=state.active==Some(info.release_id);
+   info
+  }).collect()
+ }
+ /// Migrate a single Actor at a serialized message boundary. A migration
+ /// failure retains its old version and state; this does not roll back earlier
+ /// successfully migrated Actors or any business external side effects.
+ pub fn migrate_actor(
+  &self,actor:&VersionedActorRef,id:[u8;32]
+ )->Result<(),Error>{
+  let (program,code)={
+   let state=lock(&self.state);
+   if state.active!=Some(id){return Err(Error::NotActive);}
+   let entry=state.images.get(&id).ok_or(Error::NotPrepared)?;
+   (Arc::clone(&entry.program),Arc::clone(&entry.code))
+  };
+  actor.migrate(program,move|old|
+   ucell_native_adapter::migrate_native(&code,old)
+  ).map_err(Error::Guest)
+ }
+ /// Remove only a non-active release with no Actor program references.
+ /// Guest code itself remains loaded until the last CodeImage handle drops.
+ /// Untracked raw function pointers violate the guest ABI and remain unsafe.
+ pub fn retire_unused(&self)->Vec<[u8;32]>{
+  let mut state=lock(&self.state);
+  let active=state.active;
+  let stale:Vec<_>=state.images.iter()
+   .filter(|(id,entry)|Some(**id)!=active&&Arc::strong_count(&entry.program)==1)
+   .map(|(id,_)|*id).collect();
+  for id in &stale{state.images.remove(id);}
+  stale
+ }
+}
