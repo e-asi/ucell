@@ -34,7 +34,7 @@ struct CellState{program:Arc<GuestProgram>,value:Value}
 pub struct ProgramCell{inner:Mutex<CellState>}
 impl ProgramCell{
  pub fn new(program:Arc<GuestProgram>,value:Value)->Result<Self,GuestError>{
-  program.schema.validate(&value)?;
+  let value=program.schema.materialize(&value)?;
   Ok(Self{inner:Mutex::new(CellState{program,value})})
  }
  pub fn version(&self)->u64{lock(&self.inner).program.code.version}
@@ -59,8 +59,7 @@ impl ProgramCell{
   let mut shadow=cell.value.clone();
   let response=catch_unwind(AssertUnwindSafe(||(program.handler)(actor,&mut shadow,&message)))
    .map_err(|_|GuestError::Panicked)??;
-  program.schema.validate(&shadow)?;
-  cell.value=shadow;
+  cell.value=program.schema.materialize(&shadow)?;
   Ok(response)
  }
  /// Migration acquires the SAME exclusive boundary as message execution.
@@ -73,7 +72,7 @@ impl ProgramCell{
   let snapshot=decode(&encode(&cell.value)?)?;
   let candidate=catch_unwind(AssertUnwindSafe(||adapter(&snapshot)))
    .map_err(|_|GuestError::Panicked)??;
-  target.schema.validate(&candidate)?;
+  let candidate=target.schema.materialize(&candidate)?;
   // Both the state and handler/code snapshot become visible together.
   let old=std::mem::replace(&mut cell.program,target);
   cell.value=candidate;

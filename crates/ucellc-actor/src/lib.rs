@@ -296,7 +296,7 @@ fn generate_actor(
  }
  source.push_str("]}\n}\n");
  source.push_str("fn dispatch(state:Value,message:Value)->Result<(Value,Value),i32>{\n");
- source.push_str("schema().validate(&state).map_err(|_|GuestStatus::Invalid as i32)?;\n");
+ source.push_str("let state = schema().materialize(&state).map_err(|_|GuestStatus::Invalid as i32)?;\n");
  source.push_str("let Value::Record(mut fields)=state else{return Err(GuestStatus::Invalid as i32);};\n");
  source.push_str("let Value::Record(msg)=message else{return Err(GuestStatus::Invalid as i32);};\n");
  source.push_str("let Some(Value::U64(method))=msg.get(&0) else{return Err(GuestStatus::Invalid as i32);};\n");

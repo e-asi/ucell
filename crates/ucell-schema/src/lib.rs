@@ -213,6 +213,29 @@ impl Schema {
         Ok(())
     }
 
+    /// Convert any valid record into the complete canonical in-memory
+    /// representation, filling all omitted defaulted fields. Host state
+    /// must be stored in this materialized form; guests may not interpret
+    /// absent defaulted fields as uninitialized memory or invalid state.
+    pub fn materialize(&self, input: &Value) -> Result<Value, Error> {
+        self.validate(input)?;
+        let Value::Record(record) = input else { return Err(Error::Invalid); };
+        let mut completed = record.clone();
+        for field in &self.fields {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                completed.entry(field.id)
+            {
+                let Some(default) = &field.default else {
+                    return Err(Error::MissingField(field.id));
+                };
+                entry.insert(default.clone());
+            }
+        }
+        let output = Value::Record(completed);
+        self.validate(&output)?;
+        Ok(output)
+    }
+
     /// Strict, explicit field-number-preserving translation. Removed fields are
     /// rejected rather than silently dropping live state.
     pub fn adapt(&self, target: &Schema, source: &Value) -> Result<Value, Error> {
@@ -251,6 +274,19 @@ mod tests {
     fn duplicate_and_unsorted_rejected() {
         let unsorted = [7, 2, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0];
         assert_eq!(decode(&unsorted), Err(Error::Invalid));
+    }
+    #[test]
+    fn materializes_optional_fields_into_canonical_state() {
+        let schema = Schema { type_id: 7, version: 1, fields: vec![
+            Field { id: 1, name: "gold".into(), kind: Kind::I64, default: None },
+            Field { id: 2, name: "energy".into(), kind: Kind::U64,
+                default: Some(Value::U64(100)) },
+        ] };
+        let input = Value::Record(BTreeMap::from([(1, Value::I64(5))]));
+        assert_eq!(schema.materialize(&input).unwrap(),
+            Value::Record(BTreeMap::from([
+                (1,Value::I64(5)), (2,Value::U64(100))
+            ])));
     }
     #[test]
     fn additive_defaults_without_loss() {
