@@ -140,9 +140,17 @@ impl Emitter{
      Self::register(*dest),symbol(name)?));
    }
    Instruction::PollBudget=>{
-    // Polls are MIR semantics, NOT automatically CPU preemption. No runtime
-    // interface is wired for this prototype. Keep a distinctive audit marker.
-    self.line("; ucell.poll_budget is NOT yet lowered to a yieldable continuation");
+    // A finite per-call loop budget is enforced even without stackless
+    // continuation lowering. Exhaustion traps instead of monopolizing a
+    // scheduler thread. The budget is per function invocation, not per Actor.
+    let remaining=self.temporary();
+    self.line(format!("{remaining} = load i64, ptr %ucell_budget"));
+    let exhausted=self.temporary();
+    self.line(format!("{exhausted} = icmp eq i64 {remaining}, 0"));
+    self.guard_trap(&exhausted);
+    let updated=self.temporary();
+    self.line(format!("{updated} = sub i64 {remaining}, 1"));
+    self.line(format!("store i64 {updated}, ptr %ucell_budget"));
    }
   }
   Ok(())
@@ -158,6 +166,8 @@ impl Emitter{
   for block in &ir.blocks{
    self.label(format!("bb{}",block.id.0));
    if block.id.0==0{
+    self.line("%ucell_budget = alloca i64");
+    self.line("store i64 1000000, ptr %ucell_budget");
     for (i,slot_ty) in ir.slots.iter().enumerate(){
      self.line(format!("{} = alloca {}",Self::slot(i),ty(slot_ty)));
     }
@@ -245,7 +255,7 @@ mod tests{
   let ir=emit_ir(&ast).unwrap();
   assert!(ir.contains("br i1"));
   assert!(ir.contains("@llvm.sadd.with.overflow.i64"));
-  assert!(ir.contains("ucell.poll_budget"));
+  assert!(ir.contains("ptr %ucell_budget"));
   assert!(ir.contains("define i32 @main()"));
  }
  #[test]
