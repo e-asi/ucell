@@ -13,3 +13,4 @@ ucellc-effects = { path = "../ucellc-effects" }
 ucellc-mir = { path = "../ucellc-mir" }
 ucellc-ownership = { path = "../ucellc-ownership" }
 ucellc-actor = { path = "../ucellc-actor" }
+ucellc-compat = { path = "../ucellc-compat" }

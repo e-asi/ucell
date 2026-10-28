@@ -1,11 +1,11 @@
 //! Conservative v1-to-v2 additive compatibility checks for generated Actors.
 //! Incompatible changes require explicit migration/wire adapters; the current
 //! bootstrap backend does not compile arbitrary migration closures.
-use std::collections::{BTreeMap,HashMap,HashSet};
+use std::collections::{HashMap,HashSet};
 use std::path::Path;
 use ucellc_actor::{generate,GeneratedActor};
-use ucellc_parser::{Actor,Function,Item,Parameter,Program,Type};
-use ucell_schema::{decode,Kind};
+use ucellc_parser::{Actor,Function,Item,Program,Type};
+use ucell_schema::decode;
 
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Diagnostic{pub code:&'static str,pub message:String}

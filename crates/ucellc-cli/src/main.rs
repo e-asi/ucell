@@ -17,6 +17,7 @@ fn usage()->String{
   ucellc run input.cer
   ucellc actor-generate input.cer ACTOR VERSION OUT_DIR
   ucellc actor-build input.cer ACTOR VERSION OUT_DIR
+  ucellc actor-check-upgrade OLD.cer NEW.cer ACTOR FROM_VERSION TO_VERSION
 
 Build requires clang on PATH. Only scalar i64 functions are supported in code generation."
  .into()
@@ -78,6 +79,22 @@ fn go()->Result<(),String>{
  let op=args[1].as_str();
  let input=Path::new(&args[2]);
  match op{
+  "actor-check-upgrade"=>{
+   if args.len()!=7{return Err(usage());}
+   let previous=program(input)?;
+   let next=program(Path::new(&args[3]))?;
+   let from=args[5].parse::<u32>().map_err(|e|e.to_string())?;
+   let to=args[6].parse::<u32>().map_err(|e|e.to_string())?;
+   let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize()
+    .map_err(|e|e.to_string())?;
+   let result=ucellc_compat::check(&previous,&next,&args[4],from,to,&root)
+    .map_err(|errors|errors.into_iter()
+     .map(|e|format!("{}: {}",e.code,e.message))
+     .collect::<Vec<_>>().join("\n"))?;
+   println!("compatible upgrade {} -> {}",result.old_version,result.new_version);
+   for (id,name) in result.added_fields{println!("added field #{id}: {name}");}
+   for name in result.added_handlers{println!("added handler: {name}");}
+  }
   "actor-generate"|"actor-build"=>{
    if args.len()!=6{return Err(usage());}
    let version=args[4].parse::<u32>().map_err(|e|e.to_string())?;
