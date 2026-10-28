@@ -294,7 +294,7 @@ fn generate_actor(
   writeln!(&mut source,"Field{{id:{},name:{:?}.into(),kind:Kind::{kind},default:Some(Value::{kind}({}))}},",
    field.id,field.name,field.default).unwrap();
  }
- source.push_str("]}}\n}\n");
+ source.push_str("]}\n}\n");
  source.push_str("fn dispatch(state:Value,message:Value)->Result<(Value,Value),i32>{\n");
  source.push_str("schema().validate(&state).map_err(|_|GuestStatus::Invalid as i32)?;\n");
  source.push_str("let Value::Record(mut fields)=state else{return Err(GuestStatus::Invalid as i32);};\n");
@@ -343,7 +343,7 @@ fn generate_actor(
   }
   source.push_str("Ok((Value::Record(fields),response))\n}\n");
  }
- source.push_str("_=>Err(GuestStatus::Invalid as i32),\n}}\n}\n");
+ source.push_str("_=>Err(GuestStatus::Invalid as i32),\n}\n}\n");
  source.push_str(GUEST_SUFFIX);
  let root=workspace_root.to_string_lossy();
  let abi_path=workspace_root.join("crates/ucell-abi");
