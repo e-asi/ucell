@@ -98,3 +98,49 @@ Critical remaining semantic and safety blockers:
 
 Continue on feature/runtime-s0. Never create per-feature branches; leave PR #1
 Draft until final user-authorized verification and release readiness.
+
+## Next source-only checkpoint: versioned messages + async VM
+
+Committed and implemented at prototype depth:
+1. Replaced the scalar LLVM loop budget comment with actual bounded
+   checked decrement/llvm.trap on exhausted loop iterations. This is
+   NOT a preemptive scheduler yield.
+2. Added ucell-wire canonical message frame (type_id, handler ID, version,
+   request ID, payload + integrity digest) and signed deterministic message
+   catalogs. SHA256 is NOT network authentication.
+3. Implemented cross-version catalog compatibility for published handler
+   ID/name, return kind, argument field IDs/types and typed defaults.
+4. The .cer Actor generator now emits message-catalog.bin for native guests.
+5. ReleaseManager reads catalogs ONLY from verified signed ARB contents,
+   rejects malformed/incompatible schemas before native loading and
+   atomically publishes version adapters for existing Actor mailboxes.
+6. ucell-app applies wire adaptation at the locked execution boundary,
+   preventing upgrade races between send-time and handler-time versions.
+7. Added bounded per-Actor request-id response deduplication with conflict
+   detection and large-reply tombstones. In-memory window only; no durable
+   exactly-once or security/replay-authentication guarantee.
+8. Added canonical materialized defaults across Actor creation, dispatch
+   and migration; forward-only automatic additive state conversions.
+9. Improved typed u64 arithmetic with checked native operations and
+   explicit nonnegative literal coercions.
+10. Introduced ucellc-continuation resume-state/owned-frame IR for
+    restricted top-level async awaits; added ucell-async-vm source-level
+    nonblocking Frame executor with outbox/reply correlation and budget
+    polling, plus async-frame-demo preserving CodeImage pin across V1->V2.
+
+Core uncompleted items remain:
+- Actual native .cer async codegen and the scheduler-to-GuestV1 continuation
+  ABI, state-lock release/reacquire and native drop glue coverage.
+- Sound ownership and borrowing, generics, comprehensive type/effect checks
+  and complete compiler pipeline beyond the restricted scalar subset.
+- Production ARB canonical CBOR standard, signature/payload golden vectors,
+  revocation and signer trust policy, native DLL/SO dependency closure.
+- Real Windows IOCP/Unix epoll cancellation and completion, HTTP2/TLS/WS
+  integration and mature backpressure/memory/runtime scheduling.
+- Durable idempotency inbox, Actor restart/snapshot replay and distributed
+  ownership/consensus protocol.
+- Complete formal S0/G0-G8 gates; Linux/Windows cargo build, clippy, fmt,
+  unit/integration, sanitizers/fuzz/soak and benchmarks intentionally deferred.
+
+The single development branch is feature/runtime-s0; main remains unchanged,
+PR #1 remains Draft. Source is NOT compiled/tested during these commits.

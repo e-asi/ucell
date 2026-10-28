@@ -64,3 +64,34 @@ conversion. Intended scripts:
 No compiled binaries or tests were executed at this checkpoint. Generated code,
 the ABI and the ARB file layout remain provisional. See docs/actor-compat.md,
 docs/actor-wire.md, docs/native-abi-v1.md and docs/counter-journal.md.
+
+## Versioned messages and async continuation (experimental)
+
+The v0.1 source now includes:
+- ucell-wire: bounded, canonical versioned Actor message frames;
+  deterministic handler catalogs and additive schema adapters.
+- ucellc actor-build: emits message-catalog.bin from .cer Actor handler
+  declarations, alongside the native guest and initial-state.bin.
+- ucell-release: loads signed catalog entries from verified ARB during
+  prepare, validates old/new messages and atomically updates a shared
+  version directory.
+- ucell-app: applies incoming wire adapters under the SAME Actor lock
+  as dispatch/migration, with bounded request-ID deduplication retained
+  across in-place hot upgrades.
+- ucellc-continuation and ucell-async-vm: restricted top-level await
+  state-machine plans and a nonblocking owned-Value source-level executor
+  that uses ucell-coro::Frame and CodeImage pins.
+- ucellc-llvm: a real finite loop budget check, rather than an inert
+  safepoint comment.
+
+Source-only examples and intended commands:
+
+    cargo run -p ucellc -- emit-async examples/continuations/async.cer
+    cargo run -p async-frame-demo
+    bash scripts/cer-native-spike-linux.sh
+    ./scripts/cer-native-spike-windows.ps1
+
+The above commands have not been run or validated. The async executor
+is not a native GuestV1 async backend; true stackless Actor scheduling,
+direct LLVM async lowering and supported I/O completion are still pending.
+The source-level implementation checkpoint is in docs/CHECKPOINT.md.

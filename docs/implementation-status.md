@@ -11,9 +11,9 @@ Working branch: feature/runtime-s0 (one branch). Source has been committed witho
 - PKG-01/02: signed deterministic ARB experimental binary profile, not the final canonical-CBOR ARB v1.
 - PKG-03/LDR-01/LDR-02: content-addressed cache, versioned native DLL/SO loading, Arc CodeImage strong pins; not yet proven TOCTOU/dependency/callback-safe in untrusted deployments.
 - HOT-01/HOT-02: shadow-state migrations, basic coordinator, ReleaseManager signed-native lifecycle and native migration bridge; no fleet-level transactional rollback or full lifecycle FSM.
-- COMP-01/02/03/04/05/06 partial: lexer, parser, name/type/effect/ownership checking, scalar CFG MIR and restricted scalar LLVM codegen. Full borrow safety, MIR-to-LLVM pipeline, Actor/async lowering remain missing.
+- COMP partial: lexer/parser, name/type/effect/ownership checking, scalar CFG MIR-to-LLVM with finite loop budget, bootstrap .cer Actor-to-Rust GuestV1 native codegen, and restricted async-to-resume-state/owned-frame lowering. Full borrow safety, direct LLVM native Actor/async codegen, native continuation ABI remain missing.
 - IO-02/03 partial: portable mio TCP readiness loop, pinned operation token lifecycle, simple HTTP/1.1 and WebSocket parsers. No direct IOCP-specific implementation, TLS or HTTP/2.
-- DIST-01/02 partial: bounded versioned message wire and local owner-epoch cache; no distributed transport, consensus, membership or exactly-once.
+- DIST-01/02 partial: bounded typed Actor wire frames, signed message catalogs and additive version adapters, local owner-epoch cache and in-process bounded request dedup. No authenticated distributed transport, consensus, membership or durable exactly-once.
 - DIST-03 partial: immutable canonical snapshots; no durable atomic business transaction.
 - Examples: Rust Actor counter, Rust live TCP state switch, native cdylib guest and signed ARB -> verified cache -> OS-load -> Actor migration with one live TCP connection (source only).
 
