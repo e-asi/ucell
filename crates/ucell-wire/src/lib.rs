@@ -394,6 +394,16 @@ impl WireRegistry{
   }
   Ok(registry)
  }
+ /// Replace the entire version directory in one write-lock publication.
+ /// Readers see either the previous complete table or the new complete table.
+ /// Catalog verification and compatibility validation are performed BEFORE
+ /// acquiring the publication lock; no partly installed version is exposed.
+ pub fn install_catalogs(&self,catalogs:&[MessageCatalog])->Result<(),Error>{
+  let next=Self::from_catalogs(catalogs)?;
+  let complete=read(&next.entries).clone();
+  *write(&self.entries)=complete;
+  Ok(())
+ }
 }
 #[cfg(test)]
 mod catalog_tests{
