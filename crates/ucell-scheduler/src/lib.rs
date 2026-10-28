@@ -1,0 +1,146 @@
+//! M:N cooperative, per-worker deque work stealing.
+//! A task must enforce its own single-consumer scheduling token.
+//! This is not CPU preemption; long native handlers can still block a worker.
+use crossbeam_deque::{Injector,Steal,Stealer,Worker};
+use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
+use std::sync::{Arc,Mutex,MutexGuard};
+use std::thread::{self,JoinHandle,Thread};
+use std::time::Duration;
+
+fn lock<T>(mutex:&Mutex<T>)->MutexGuard<'_,T>{
+ mutex.lock().unwrap_or_else(|poisoned|poisoned.into_inner())
+}
+pub trait Runnable:Send+Sync+'static{
+ /// Returns true if runnable work remains and the scheduling token is held.
+ fn run(&self,budget:usize)->bool;
+}
+type Job=Arc<dyn Runnable>;
+struct Shared{
+ injector:Injector<Job>,
+ stopped:AtomicBool,
+ threads:Mutex<Vec<Thread>>,
+ round_robin:AtomicUsize,
+}
+#[derive(Clone)]
+pub struct SchedulerHandle{shared:Arc<Shared>}
+impl SchedulerHandle{
+ /// Admission is not a durability guarantee. Shutdown may drop queued work.
+ pub fn enqueue(&self,job:Job)->bool{
+  if self.shared.stopped.load(Ordering::Acquire){return false;}
+  self.shared.injector.push(job);
+  self.wake_one();true
+ }
+ pub fn is_stopped(&self)->bool{self.shared.stopped.load(Ordering::Acquire)}
+ fn wake_one(&self){
+  let threads=lock(&self.shared.threads);
+  if !threads.is_empty(){
+   let index=self.shared.round_robin.fetch_add(1,Ordering::Relaxed)%threads.len();
+   threads[index].unpark();
+  }
+ }
+}
+pub struct Scheduler{
+ handle:SchedulerHandle,
+ workers:Vec<JoinHandle<()>>,
+}
+impl Scheduler{
+ pub fn new(worker_count:usize,budget:usize)->Self{
+  assert!(worker_count>0&&budget>0);
+  let shared=Arc::new(Shared{
+   injector:Injector::new(),stopped:AtomicBool::new(false),
+   threads:Mutex::new(Vec::new()),round_robin:AtomicUsize::new(0),
+  });
+  let mut locals=Vec::with_capacity(worker_count);
+  let mut stealers=Vec::with_capacity(worker_count);
+  for _ in 0..worker_count{
+   let local=Worker::new_fifo();
+   stealers.push(local.stealer());locals.push(local);
+  }
+  let stealers=Arc::new(stealers);
+  let mut workers=Vec::with_capacity(worker_count);
+  for (index,local) in locals.into_iter().enumerate(){
+   let context=Arc::clone(&shared);
+   let peers=Arc::clone(&stealers);
+   workers.push(thread::spawn(move||worker_loop(index,local,peers,context,budget)));
+  }
+  {
+   let mut handles=lock(&shared.threads);
+   handles.extend(workers.iter().map(|join|join.thread().clone()));
+  }
+  Self{handle:SchedulerHandle{shared},workers}
+ }
+ pub fn handle(&self)->SchedulerHandle{self.handle.clone()}
+ pub fn shutdown(&mut self){
+  self.handle.shared.stopped.store(true,Ordering::Release);
+  for handle in lock(&self.handle.shared.threads).iter(){handle.unpark();}
+  for worker in self.workers.drain(..){let _=worker.join();}
+ }
+}
+impl Drop for Scheduler{fn drop(&mut self){self.shutdown();}}
+fn try_steal(
+ current:usize,local:&Worker<Job>,peers:&[Stealer<Job>],shared:&Shared
+)->Option<Job>{
+ if let Some(task)=local.pop(){return Some(task);}
+ match shared.injector.steal_batch_and_pop(local){
+  Steal::Success(task)=>return Some(task),
+  Steal::Retry=>return None,
+  Steal::Empty=>{},
+ }
+ for (index,peer) in peers.iter().enumerate(){
+  if index==current{continue;}
+  match peer.steal(){
+   Steal::Success(task)=>return Some(task),
+   Steal::Retry=>return None,
+   Steal::Empty=>{},
+  }
+ }
+ None
+}
+fn worker_loop(
+ index:usize,local:Worker<Job>,peers:Arc<Vec<Stealer<Job>>>,
+ shared:Arc<Shared>,budget:usize
+){
+ while !shared.stopped.load(Ordering::Acquire){
+  if let Some(task)=try_steal(index,&local,&peers,&shared){
+   if task.run(budget)&&!shared.stopped.load(Ordering::Acquire){
+    local.push(task);
+    // Another worker may steal this task while we handle other work.
+    let threads=lock(&shared.threads);
+    if !threads.is_empty(){
+     let id=shared.round_robin.fetch_add(1,Ordering::Relaxed)%threads.len();
+     threads[id].unpark();
+    }
+   }
+  }else{
+   // park/unpark has a retained token, avoiding lost notifications; a short
+   // timeout is also used to recover when another worker holds queued work.
+   thread::park_timeout(Duration::from_millis(10));
+  }
+ }
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use std::sync::atomic::{AtomicUsize,Ordering};
+ use std::time::Instant;
+ struct Counter(Arc<AtomicUsize>);
+ impl Runnable for Counter{
+  fn run(&self,_budget:usize)->bool{
+   self.0.fetch_add(1,Ordering::Relaxed);false
+  }
+ }
+ #[test]
+ fn distributes_jobs(){
+  let mut scheduler=Scheduler::new(4,64);
+  let total=Arc::new(AtomicUsize::new(0));
+  for _ in 0..1000{
+   assert!(scheduler.handle().enqueue(Arc::new(Counter(total.clone()))));
+  }
+  let until=Instant::now()+Duration::from_secs(5);
+  while total.load(Ordering::Relaxed)!=1000{
+   assert!(Instant::now()<until);thread::yield_now();
+  }
+  scheduler.shutdown();
+  assert!(!scheduler.handle().enqueue(Arc::new(Counter(total))));
+ }
+}
