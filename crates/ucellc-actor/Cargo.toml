@@ -1,0 +1,10 @@
+[package]
+name = "ucellc-actor"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ucellc-parser = { path = "../ucellc-parser" }
+ucell-schema = { path = "../ucell-schema" }
+sha2 = "0.10"
