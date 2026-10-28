@@ -37,6 +37,9 @@ pub fn encode(envelope:&WireEnvelope)->Result<Vec<u8>,Error>{
  if envelope.schema_version==0||envelope.handler_id==0{
   return Err(Error::Version);
  }
+ if !matches!(envelope.arguments,Value::Record(_)){
+  return Err(Error::InvalidArguments);
+ }
  let payload=encode_value(&envelope.arguments)?;
  if payload.len()>MAX_FRAME.saturating_sub(HEADER){return Err(Error::TooLarge);}
  let mut out=Vec::with_capacity(HEADER+payload.len());
@@ -364,8 +367,23 @@ impl WireRegistry{
  /// registered routing table.
  pub fn from_catalogs(catalogs:&[MessageCatalog])->Result<Self,Error>{
   let registry=Self::new();
+  let mut published:HashMap<(u128,u32),(&MessageDescriptor,u32)>=HashMap::new();
+  // Validate *all* inputs before creating the externally visible registry.
+  // WireRegistry::register separately verifies each additive argument schema.
   for catalog in catalogs{
    catalog.validate()?;
+   for message in &catalog.messages{
+    let key=(catalog.actor_type_id,message.id);
+    if let Some((previous,_version))=published.get(&key){
+     if previous.name!=message.name||
+      previous.output!=message.output{
+      return Err(Error::UnsupportedChange);
+     }
+    }
+    published.insert(key,(message,catalog.version));
+   }
+  }
+  for catalog in catalogs{
    for message in &catalog.messages{
     registry.register(catalog.actor_type_id,message.id,
      Schema{
@@ -395,6 +413,19 @@ mod catalog_tests{
   assert_eq!(decoded.messages.len(),v1.messages.len());
   let registry=WireRegistry::from_catalogs(&[v1]).unwrap();
   assert_eq!(registry.registered_count(),2);
+ }
+ #[test]
+ fn rejects_reused_handler_id_and_changed_reply(){
+  let base=MessageCatalog{actor_type_id:5,version:1,messages:vec![
+   MessageDescriptor{id:4,name:"Balance".into(),arguments:vec![],
+    output:Some(Kind::I64)}
+  ]};
+  let bad=MessageCatalog{actor_type_id:5,version:2,messages:vec![
+   MessageDescriptor{id:4,name:"Balance".into(),arguments:vec![],
+    output:Some(Kind::Bool)}
+  ]};
+  assert!(matches!(WireRegistry::from_catalogs(&[base,bad]),
+   Err(Error::UnsupportedChange)));
  }
  #[test]
  fn duplicate_ids_refused(){
