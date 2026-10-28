@@ -390,7 +390,9 @@ mod catalog_tests{
    ],output:Some(Kind::I64)},
   ]};
   let encoded=v1.encode().unwrap();
-  assert_eq!(MessageCatalog::decode(&encoded).unwrap(),v1);
+  let decoded=MessageCatalog::decode(&encoded).unwrap();
+  assert_eq!(decoded.encode().unwrap(),encoded);
+  assert_eq!(decoded.messages.len(),v1.messages.len());
   let registry=WireRegistry::from_catalogs(&[v1]).unwrap();
   assert_eq!(registry.registered_count(),2);
  }

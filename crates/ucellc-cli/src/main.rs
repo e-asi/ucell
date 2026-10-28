@@ -69,6 +69,8 @@ fn actor_project(input:&Path,actor:&str,version:u32,output:&Path)->Result<(),Str
   .map_err(|e|e.to_string())?;
  fs::write(output.join("state-schema.txt"),generated.schema_description)
   .map_err(|e|e.to_string())?;
+ fs::write(output.join("message-catalog.bin"),generated.message_catalog)
+  .map_err(|e|e.to_string())?;
  println!("generated {} guest ABI source for Actor {} v{}",
   output.display(),actor,version);
  Ok(())
