@@ -6,12 +6,13 @@ use std::time::Duration;
 use ucell_code_lifetime::CodeImage;
 use ucell_runtime::{ActorContext,ActorDecision,ActorId,ActorRef,Runtime,RuntimeError,SendError};
 use ucell_schema::{decode,encode,Error as SchemaError,Schema,Value};
+use ucell_wire::{WireEnvelope,WireRegistry,Error as WireError};
 
 fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
  m.lock().unwrap_or_else(|e|e.into_inner())
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub enum GuestError{Rejected,Panicked,Schema(SchemaError),Version,Migration}
+pub enum GuestError{Rejected,Panicked,Schema(SchemaError),Wire(WireError),Version,Migration}
 impl From<SchemaError> for GuestError{
  fn from(e:SchemaError)->Self{Self::Schema(e)}
 }
@@ -40,13 +41,23 @@ impl ProgramCell{
  pub fn snapshot(&self)->Result<Vec<u8>,GuestError>{
   Ok(encode(&lock(&self.inner).value)?)
  }
- fn dispatch(&self,actor:ActorId,message:&Value)->Result<Value,GuestError>{
+ fn dispatch(&self,actor:ActorId,inbound:&Inbound)->Result<Value,GuestError>{
   let mut cell=lock(&self.inner);
+  // Snapshot version and adapt the incoming message *under the very same*
+  // exclusive cell lock that guards migrations and native handler execution.
+  // A send racing with an upgrade is interpreted by the actual execution
+  // version, never by the version observed by the sender.
+  let message=match inbound{
+   Inbound::Raw(value)=>value.clone(),
+   Inbound::Wire(wire,registry)=>registry.adapt_to_guest(
+    wire,cell.program.schema.version,cell.program.schema.type_id
+   ).map_err(GuestError::Wire)?,
+  };
   // Strong CodeImage pin covers the entire native handler or closure call.
   let program=Arc::clone(&cell.program);
   let _code_guard=Arc::clone(&program.code);
   let mut shadow=cell.value.clone();
-  let response=catch_unwind(AssertUnwindSafe(||(program.handler)(actor,&mut shadow,message)))
+  let response=catch_unwind(AssertUnwindSafe(||(program.handler)(actor,&mut shadow,&message)))
    .map_err(|_|GuestError::Panicked)??;
   program.schema.validate(&shadow)?;
   cell.value=shadow;
@@ -78,9 +89,26 @@ impl ProgramCell{
   cell.value=next;drop(old);Ok(())
  }
 }
+enum Inbound{
+ Raw(Value),
+ Wire(WireEnvelope,Arc<WireRegistry>),
+}
 struct Envelope{
- message:Value,
+ message:Inbound,
  reply:Option<mpsc::SyncSender<Result<Value,GuestError>>>,
+}
+fn raw_error(error:SendError<Envelope>)->SendError<Value>{
+ let message=match error{
+  SendError::Full(env)=>return SendError::Full(match env.message{
+   Inbound::Raw(value)=>value,Inbound::Wire(..)=>unreachable!("raw sender envelope")
+  }),
+  SendError::Closed(env)=>return SendError::Closed(match env.message{
+   Inbound::Raw(value)=>value,Inbound::Wire(..)=>unreachable!("raw sender envelope")
+  }),
+  SendError::RuntimeStopped(env)=>env.message,
+ };
+ let Inbound::Raw(value)=message else{unreachable!("raw sender envelope");};
+ SendError::RuntimeStopped(value)
 }
 pub struct VersionedActorRef{
  address:ActorRef<Envelope>,
@@ -96,17 +124,40 @@ impl VersionedActorRef{
  pub fn version(&self)->u64{self.cell.version()}
  pub fn snapshot(&self)->Result<Vec<u8>,GuestError>{self.cell.snapshot()}
  pub fn send(&self,message:Value)->Result<(),SendError<Value>>{
-  self.address.try_send(Envelope{message,reply:None}).map_err(|error|match error{
-   SendError::Full(msg)=>SendError::Full(msg.message),
-   SendError::Closed(msg)=>SendError::Closed(msg.message),
-   SendError::RuntimeStopped(msg)=>SendError::RuntimeStopped(msg.message),
-  })
+  self.address.try_send(Envelope{message:Inbound::Raw(message),reply:None})
+   .map_err(raw_error)
+ }
+ /// Versioned messages are adapted only when their Actor's turn begins,
+ /// under the same mutex as state migration.
+ pub fn send_wire(
+  &self,message:WireEnvelope,registry:Arc<WireRegistry>
+ )->Result<(),CallError>{
+  self.address.try_send(Envelope{
+   message:Inbound::Wire(message,registry),reply:None
+  }).map_err(Self::admission_error)
+ }
+ fn admission_error(error:SendError<Envelope>)->CallError{
+  match error{
+   SendError::Full(_)=>CallError::Full,
+   SendError::Closed(_)=>CallError::Closed,
+   SendError::RuntimeStopped(_)=>CallError::Stopped,
+  }
+ }
+ pub fn call_wire(
+  &self,message:WireEnvelope,registry:Arc<WireRegistry>,timeout:Duration
+ )->Result<Value,CallError>{
+  let (tx,rx)=mpsc::sync_channel(1);
+  self.address.try_send(Envelope{
+   message:Inbound::Wire(message,registry),reply:Some(tx)
+  }).map_err(Self::admission_error)?;
+  rx.recv_timeout(timeout).map_err(|_|CallError::Timeout)?
+   .map_err(CallError::Guest)
  }
  /// Synchronous caller, intended for external threads / blocking pools only.
  /// Do not block an Actor worker waiting for another Actor response.
  pub fn call(&self,message:Value,timeout:Duration)->Result<Value,CallError>{
   let (tx,rx)=mpsc::sync_channel(1);
-  self.address.try_send(Envelope{message,reply:Some(tx)})
+  self.address.try_send(Envelope{message:Inbound::Raw(message),reply:Some(tx)})
    .map_err(|err|match err{
     SendError::Full(_)=>CallError::Full,
     SendError::Closed(_)=>CallError::Closed,
@@ -157,6 +208,41 @@ mod tests{
    *counter=counter.checked_add(*delta).ok_or(GuestError::Rejected)?;
    Ok(Value::I64(*counter))
   }).unwrap())
+ }
+ #[test]
+ fn wire_message_adapts_after_migration_in_execution_context(){
+  use ucell_schema::{Field,Kind};
+  let runtime=Runtime::new(2,8).unwrap();
+  let handler=|version:u32|{
+   Arc::new(GuestProgram::new(Arc::new(CodeImage::new(
+    version as u64,[version as u8;32],version,())),schema(version),
+    |_actor,state,message|{
+     let Value::Record(args)=message else{return Err(GuestError::Rejected);};
+     if args.get(&0)!=Some(&Value::U64(1)){return Err(GuestError::Rejected);}
+     let Some(Value::I64(amount))=args.get(&1) else{return Err(GuestError::Rejected);};
+     let Value::Record(fields)=state else{return Err(GuestError::Rejected);};
+     let Some(Value::I64(counter))=fields.get_mut(&1) else{return Err(GuestError::Rejected);};
+     *counter=counter.checked_add(*amount).ok_or(GuestError::Rejected)?;
+     Ok(Value::I64(*counter))
+    }).unwrap())
+  };
+  let actor=spawn(&runtime,16,handler(1),
+   Value::Record(BTreeMap::from([(1,Value::I64(0))]))).unwrap();
+  let wire_registry=Arc::new(WireRegistry::new());
+  wire_registry.register(100,1,Schema{type_id:100,version:1,fields:vec![
+   Field{id:1,name:"amount".into(),kind:Kind::I64,default:None}
+  ]}).unwrap();
+  wire_registry.register(100,1,Schema{type_id:100,version:2,fields:vec![
+   Field{id:1,name:"amount".into(),kind:Kind::I64,default:None},
+   Field{id:2,name:"notify".into(),kind:Kind::Bool,default:Some(Value::Bool(false))}
+  ]}).unwrap();
+  let old=wire_registry.prepare(100,1,1,9,
+   Value::Record(BTreeMap::from([(1,Value::I64(4))]))).unwrap();
+  assert_eq!(actor.call_wire(old.clone(),wire_registry.clone(),Duration::from_secs(2)),
+   Ok(Value::I64(4)));
+  actor.migrate_additive(handler(2)).unwrap();
+  assert_eq!(actor.call_wire(old,wire_registry,Duration::from_secs(2)),
+   Ok(Value::I64(8)));
  }
  #[test]
  fn message_boundary_migration(){
