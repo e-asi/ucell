@@ -27,7 +27,6 @@ fn read<'a>(data:&'a [u8],pos:&mut usize,n:usize)->Result<&'a [u8],Error>{
  let result=data.get(*pos..end).ok_or(Error::Truncated)?;
  *pos=end;Ok(result)
 }
-fn sha(data:&[u8])->[u8;32]{Sha256::digest(data).into()}
 pub fn encode(msg:&Message)->Result<Vec<u8>,Error>{
  if msg.payload.len()>MAX_PAYLOAD{return Err(Error::Limit);}
  if msg.flags!=0{return Err(Error::Flags);}
@@ -74,7 +73,7 @@ pub fn decode(data:&[u8])->Result<Message,Error>{
  let payload=read(data,&mut p,length)?.to_vec();
  if p!=data.len(){return Err(Error::Trailing);}
  let mut hasher=Sha256::new();hasher.update(&data[..PREFIX]);hasher.update(&payload);
- if hasher.finalize().as_slice()!=digest{return Err(Error::Integrity);}
+ if hasher.finalize().as_slice()!=digest.as_slice(){return Err(Error::Integrity);}
  Ok(Message{origin,destination:RemoteActor{slot,generation,owner,owner_epoch},
   type_id,wire_version,request_id,flags,payload})
 }

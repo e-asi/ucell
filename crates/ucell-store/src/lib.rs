@@ -45,7 +45,7 @@ pub fn decode_snapshot(
  let release_id=input[28..60].try_into().map_err(|_|Error::Format)?;
  let size=u32::from_le_bytes(input[60..64].try_into().map_err(|_|Error::Format)?) as usize;
  if size>MAX_BYTES||size.checked_add(HEADER)!=Some(input.len()){return Err(Error::Format);}
- if hash(&input[HEADER..])!=input[64..96]{return Err(Error::Checksum);}
+ if hash(&input[HEADER..]).as_slice()!=&input[64..96]{return Err(Error::Checksum);}
  let state=decode(&input[HEADER..])?;
  Ok(Snapshot{actor_slot,actor_generation,state_type_id:type_id,
   state_schema:version,release_id,state})

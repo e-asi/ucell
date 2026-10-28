@@ -19,8 +19,10 @@ struct Inner<T>{
  next:AtomicU64,
  capacity:usize,
 }
-#[derive(Clone)]
 pub struct RpcTable<T>{inner:Arc<Inner<T>>}
+impl<T> Clone for RpcTable<T>{
+ fn clone(&self)->Self{Self{inner:Arc::clone(&self.inner)}}
+}
 pub struct Request<T>{id:RequestId,slot:Arc<Slot<T>>,table:Weak<Inner<T>>}
 impl<T> RpcTable<T>{
  pub fn new(capacity:usize)->Self{
