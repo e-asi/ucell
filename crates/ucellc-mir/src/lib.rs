@@ -210,7 +210,7 @@ impl Builder{
    Statement::Let{name,ty,value}=>{
     let reg=self.expr(value)?;
     let kind=self.kind(reg)?;
-    if ty.as_ref().is_some_and(|t|t.name!=match kind{ValueType::I64=>"i64",ValueType::Bool=>"bool"}){
+    if ty.as_ref().is_some_and(|t|t.name!=match &kind{ValueType::I64=>"i64",ValueType::Bool=>"bool"}){
      return fail("local type mismatch");
     }
     if self.bindings.contains_key(name){return fail("binding shadowing awaits scopes");}
@@ -240,11 +240,16 @@ impl Builder{
     self.terminate(Terminator::Branch{condition,then_block:yes,else_block:no})?;
     let original=self.bindings.clone();
     self.current=yes;self.statements(then_body)?;
-    if self.blocks[yes.0].terminator.is_none(){self.terminate(Terminator::Jump(after))?;}
+    let yes_terminal=self.blocks[self.current.0].terminator.is_some();
+    if !yes_terminal{self.terminate(Terminator::Jump(after))?;}
     self.bindings=original.clone();
     self.current=no;self.statements(else_body)?;
-    if self.blocks[no.0].terminator.is_none(){self.terminate(Terminator::Jump(after))?;}
+    let no_terminal=self.blocks[self.current.0].terminator.is_some();
+    if !no_terminal{self.terminate(Terminator::Jump(after))?;}
     self.bindings=original;self.current=after;
+    if yes_terminal&&no_terminal{
+     self.terminate(Terminator::Trap)?;
+    }
    }
    Statement::While{condition,body}=>{
     let header=self.make_block();let body_block=self.make_block();let end=self.make_block();

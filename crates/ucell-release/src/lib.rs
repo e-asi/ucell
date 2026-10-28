@@ -80,6 +80,9 @@ impl ReleaseManager{
    let state=lock(&self.state);
    if state.images.contains_key(&release_id){return Err(Error::DuplicateRelease);}
    if state.images.len()>=self.max_retained{return Err(Error::RetainedCapacity);}
+   if state.images.values().any(|entry|entry.info.version==code_version){
+    return Err(Error::DuplicateRelease);
+   }
   }
   let staged=self.cache.stage(&verified,module_path,&self.target)
    .map_err(|e|Error::Cache(format!("{e:?}")))?;
@@ -100,7 +103,10 @@ impl ReleaseManager{
   let mut state=lock(&self.state);
   // If an update interleaved with prepare, reject a stale release here.
   if info.release_counter<state.highest_release_counter{return Err(Error::RollbackForbidden);}
-  if state.images.contains_key(&release_id){return Err(Error::DuplicateRelease);}
+  if state.images.contains_key(&release_id)||
+   state.images.values().any(|entry|entry.info.version==code_version){
+   return Err(Error::DuplicateRelease);
+  }
   if state.images.len()>=self.max_retained{return Err(Error::RetainedCapacity);}
   state.images.insert(release_id,Prepared{info,code,program});
   Ok(release_id)
@@ -109,7 +115,9 @@ impl ReleaseManager{
  pub fn activate(&self,id:[u8;32])->Result<Arc<GuestProgram>,Error>{
   let mut state=lock(&self.state);
   let release=state.images.get(&id).ok_or(Error::NotPrepared)?;
-  if release.info.release_counter<state.highest_release_counter{
+  if release.info.release_counter<state.highest_release_counter||
+   (state.active.is_some()&&state.active!=Some(id)&&
+    release.info.release_counter<=state.highest_release_counter){
    return Err(Error::RollbackForbidden);
   }
   let counter=release.info.release_counter;
