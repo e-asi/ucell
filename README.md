@@ -43,3 +43,24 @@ Compiler partial MIR tool:
     cargo run -p ucellc -- emit-mir examples/hello/main.cer
 
 See docs/CHECKPOINT.md for exact implementation boundaries and remaining P0 work. Automated CI runs have been deferred to manual triggering at the final verification gate.
+
+## Native .cer Actor bootstrap (source-only)
+
+The compiler now includes a restricted synchronous native Actor guest backend.
+It produces a Rust cdylib project implementing the provisional GuestV1 C ABI.
+State fields and handlers require explicit stable @id annotations.
+
+    cargo run -p ucellc -- actor-check-upgrade examples/cer-player/v1.cer examples/cer-player/v2.cer Player 1 2
+    cargo run -p ucellc -- actor-build examples/cer-player/v1.cer Player 1 target/cer-player-v1
+    cargo run -p ucellc -- actor-build examples/cer-player/v2.cer Player 2 target/cer-player-v2
+
+The full upgrade demonstration includes a single live TCP connection, signed
+experimental ARB bundles, versioned OS dynamic loading and canonical state
+conversion. Intended scripts:
+
+    bash scripts/cer-native-spike-linux.sh
+    ./scripts/cer-native-spike-windows.ps1
+
+No compiled binaries or tests were executed at this checkpoint. Generated code,
+the ABI and the ARB file layout remain provisional. See docs/actor-compat.md,
+docs/actor-wire.md, docs/native-abi-v1.md and docs/counter-journal.md.

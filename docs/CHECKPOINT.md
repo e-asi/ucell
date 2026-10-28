@@ -63,3 +63,38 @@ H. ONLY AT FINAL GATE: fmt, clippy, cargo build/test, Linux+Windows native
 
 Never claim the complete language or the S0 acceptance gate is achieved until
 the integrated tests have actually succeeded.
+
+## October 29 extended implementation checkpoint (source-only, not verified)
+
+New core compiler/upgrade modules and integration:
+- ucellc-actor: restricted .cer Actor -> Rust guest cdylib source/backend,
+  canonical initial-state.bin, stable Actor type ID, explicit state/handler IDs.
+- CLI: actor-generate, actor-build, actor-check-upgrade.
+- ucellc-compat: conservative additive schema and message signature compare.
+- ucell-lifecycle: classified CodeImage residency pins for guest callbacks,
+  continuation frames, destructors, timers and OS operation completions.
+- ReleaseManager integrates native pin registration, retention reports and
+  guarded retirement, and verifies native state type ID AND version.
+- ucell-counter: append-only release floor journal synced before activation,
+  with corruption detection but NOT adversarial filesystem rollback resistance.
+- examples/cer-player/v1.cer, v2.cer: compiled source Actor V1/V2 examples,
+  plus cer-native-upgrade host driver and Linux/Windows scripts.
+
+The user has explicitly requested no intermediate cargo compilation or
+test execution. Code remains source-only, unverified and NOT safe for production.
+
+Critical remaining semantic and safety blockers:
+1. Complete direct LLVM Actor codegen, stackless async frame lowering, sound
+   ownership/borrow/effect rules, generics, patterns and full language stdlib.
+2. Fix all compile errors and runtime test failures only at the final gate.
+3. Frozen ARB canonical-CBOR format, versioned message adapters, production
+   signing trust store and revocation, protected dependency-closure loader.
+4. Automated CodeImage guard registration for every native work item,
+   complete multi-version rollback and no-UAF proof under concurrent upgrades.
+5. Actual Windows IOCP / Linux epoll cancellation and completion safety,
+   TLS/HTTP2/WS integration, network throughput and memory efficiency.
+6. Durable Actor transaction/replay, consensus-backed cluster routing,
+   supervision tree semantics, observability and formal acceptance gates.
+
+Continue on feature/runtime-s0. Never create per-feature branches; leave PR #1
+Draft until final user-authorized verification and release readiness.
