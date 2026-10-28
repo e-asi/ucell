@@ -62,7 +62,10 @@ impl Context<'_>{
    Expr::Unary{operator,operand}=>{
     let value=self.resolve(operand);
     if operator=="await"{
-     return Ty::Other("<await-result-not-inferred>".into());
+     // Type the immediate result of a known awaitable call. A future typed
+     // effect system will distinguish synchronous values from Future<T>.
+     // For the bootstrap continuation pass, this is only provisional.
+     return value;
     }
     if operator=="&"{
      return Ty::Other("<borrowed-reference>".into());
