@@ -31,25 +31,49 @@ fn signature_equal(a:&Function,b:&Function)->bool{
  a.params.iter().zip(&b.params).all(|(one,two)|type_equal(&one.ty,&two.ty))
 }
 fn check_handler_names(a:&Actor,b:&Actor,errors:&mut Vec<Diagnostic>)->Vec<String>{
- let old:HashMap<&str,&Function>=a.handlers.iter().map(|h|(h.name.as_str(),h)).collect();
- let new:HashMap<&str,&Function>=b.handlers.iter().map(|h|(h.name.as_str(),h)).collect();
- if old.len()!=a.handlers.len()||new.len()!=b.handlers.len(){
-  errors.push(diag("DuplicateHandler","handler name must be unique per Actor"));
+ let mut before:HashMap<u32,&Function>=HashMap::new();
+ let mut after:HashMap<u32,&Function>=HashMap::new();
+ for handler in &a.handlers{
+  match handler.message_id{
+   Some(id) if id>0=>{
+    if before.insert(id,handler).is_some(){
+     errors.push(diag("DuplicateHandlerId",format!("old handler ID #{id} reused")));
+    }
+   }
+   _=>errors.push(diag("MissingHandlerId",
+    format!("old handler {} lacks a stable ID",handler.name))),
+  }
  }
- for (name,previous) in &old{
-  match new.get(name){
+ for handler in &b.handlers{
+  match handler.message_id{
+   Some(id) if id>0=>{
+    if after.insert(id,handler).is_some(){
+     errors.push(diag("DuplicateHandlerId",format!("new handler ID #{id} reused")));
+    }
+   }
+   _=>errors.push(diag("MissingHandlerId",
+    format!("new handler {} lacks a stable ID",handler.name))),
+  }
+ }
+ for (id,previous) in &before{
+  match after.get(id){
+   Some(next) if next.name!=previous.name=>{
+    errors.push(diag("ReusedHandlerId",
+     format!("handler ID #{id} changed from {} to {}",previous.name,next.name)));
+   }
    Some(next) if !signature_equal(previous,next)=>{
     errors.push(diag("ChangedMessageSignature",
-     format!("handler {name}: existing request/reply signature changed")));
+     format!("handler ID #{id} ({}) changed request/reply signature",previous.name)));
    }
    None=>errors.push(diag("RemovedHandler",
-    format!("handler {name}: previously published message was removed"))),
+    format!("handler ID #{id} ({}) was removed",previous.name))),
    _=>{},
   }
  }
- let mut added=new.keys().filter(|name|!old.contains_key(**name))
-  .map(|name|name.to_string()).collect::<Vec<_>>();
- added.sort();added
+ let mut added=after.iter().filter(|(id,_)|!before.contains_key(id))
+  .map(|(_,handler)|handler.name.clone()).collect::<Vec<_>>();
+ added.sort();
+ added
 }
 pub fn check(
  previous:&Program,next:&Program,name:&str,from:u32,to:u32,root:&Path
@@ -130,10 +154,17 @@ mod tests{
  use ucellc_parser::parse;
  #[test]
  fn safe_additive_change(){
-  let a=parse("module x; actor A { state { @id(1) gold:i64=0 } on Add(n:i64)->i64 { state.gold += n; return state.gold; } }").unwrap();
-  let b=parse("module x; actor A { state { @id(2) energy:u64=100, @id(1) gold:i64=0 } on Add(n:i64)->i64 { state.gold += n; return state.gold; } }").unwrap();
+  let a=parse("module x; actor A { state { @id(1) gold:i64=0 } on @id(1) Add(n:i64)->i64 { state.gold += n; return state.gold; } }").unwrap();
+  let b=parse("module x; actor A { state { @id(2) energy:u64=100, @id(1) gold:i64=0 } on @id(1) Add(n:i64)->i64 { state.gold += n; return state.gold; } }").unwrap();
   let result=check(&a,&b,"A",1,2,Path::new("/tmp")).unwrap();
   assert_eq!(result.added_fields,vec![(2,"energy".into())]);
+ }
+ #[test]
+ fn rejects_handler_id_reuse(){
+  let a=parse("module x; actor A { state { @id(1) gold:i64=0 } on @id(1) Add(n:i64)->i64 { return n; } }").unwrap();
+  let b=parse("module x; actor A { state { @id(1) gold:i64=0 } on @id(1) Take(n:i64)->i64 { return n; } }").unwrap();
+  let errors=check(&a,&b,"A",1,2,Path::new("/tmp")).unwrap_err();
+  assert!(errors.iter().any(|d|d.code=="ReusedHandlerId"));
  }
  #[test]
  fn rejects_old_field_id_reuse(){
