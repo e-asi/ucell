@@ -1,0 +1,179 @@
+//! RAII native code residency guards and live-image retention diagnostics.
+//!
+//! Every callback, timer, async frame, operation and guest destructor which
+//! holds a native pointer MUST own an ImagePin. Unknown untracked FFI pointers
+//! are a contract violation and cannot be made safe by Arc alone.
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize,Ordering};
+use std::sync::{Arc,Mutex,MutexGuard};
+use ucell_code_lifetime::CodeImage;
+
+pub const REASONS:usize=6;
+#[derive(Copy,Clone,Debug,PartialEq,Eq)]
+#[repr(usize)]
+pub enum RetainReason {
+ Handler=0,Continuation=1,Callback=2,Destructor=3,Timer=4,NativeIo=5,
+}
+impl RetainReason{
+ pub const ALL:[RetainReason;REASONS]=[
+  Self::Handler,Self::Continuation,Self::Callback,
+  Self::Destructor,Self::Timer,Self::NativeIo,
+ ];
+}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub enum Error{Duplicate,Missing,VersionCollision}
+#[derive(Debug,Clone)]
+pub struct RetentionReport{
+ pub release_id:[u8;32],pub version:u64,
+ /// Counts are sampled; they can change immediately after this call.
+ pub pinned_by_reason:[usize;REASONS],
+ pub strong_refs:usize,
+}
+impl RetentionReport{
+ pub fn total_pins(&self)->usize{self.pinned_by_reason.iter().sum()}
+ pub fn can_reclaim(&self)->bool{self.total_pins()==0&&self.strong_refs==1}
+}
+struct Entry{
+ image:Arc<CodeImage>,
+ counters:Arc<[AtomicUsize;REASONS]>,
+}
+fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
+ m.lock().unwrap_or_else(|e|e.into_inner())
+}
+pub struct ResidencyRegistry{
+ images:Mutex<BTreeMap<[u8;32],Entry>>,
+}
+impl ResidencyRegistry{
+ pub fn new()->Self{Self{images:Mutex::new(BTreeMap::new())}}
+ pub fn register(&self,image:Arc<CodeImage>)->Result<(),Error>{
+  let mut entries=lock(&self.images);
+  if let Some(existing)=entries.get(&image.release_id){
+   return if existing.image.version==image.version{
+    Err(Error::Duplicate)
+   }else{Err(Error::VersionCollision)};
+  }
+  entries.insert(image.release_id,Entry{
+   image,counters:Arc::new(std::array::from_fn(|_|AtomicUsize::new(0))),
+  });
+  Ok(())
+ }
+ pub fn pin(&self,id:[u8;32],reason:RetainReason)->Result<ImagePin,Error>{
+  let entries=lock(&self.images);
+  let entry=entries.get(&id).ok_or(Error::Missing)?;
+  let counters=Arc::clone(&entry.counters);
+  counters[reason as usize].fetch_add(1,Ordering::AcqRel);
+  Ok(ImagePin{
+   code:Arc::clone(&entry.image),counters,reason,
+  })
+ }
+ pub fn pins(&self,id:[u8;32])->Result<usize,Error>{
+  let entries=lock(&self.images);
+  let entry=entries.get(&id).ok_or(Error::Missing)?;
+  Ok(entry.counters.iter().map(|value|value.load(Ordering::Acquire)).sum())
+ }
+ pub fn report(&self)->Vec<RetentionReport>{
+  let entries=lock(&self.images);
+  entries.iter().map(|(id,entry)|RetentionReport{
+   release_id:*id,version:entry.image.version,
+   pinned_by_reason:std::array::from_fn(|idx|entry.counters[idx].load(Ordering::Acquire)),
+   strong_refs:Arc::strong_count(&entry.image),
+  }).collect()
+ }
+ /// Reclaims only when the registry is the *sole* CodeImage owner, and all
+ /// registered reference types are absent. Concurrency with pin is locked.
+ pub fn reclaim(&self,id:[u8;32])->bool{
+  let mut entries=lock(&self.images);
+  let Some(entry)=entries.get(&id) else{return false;};
+  if Arc::strong_count(&entry.image)!=1||
+   entry.counters.iter().any(|counter|counter.load(Ordering::Acquire)!=0){
+   return false;
+  }
+  entries.remove(&id);true
+ }
+ pub fn registered(&self)->usize{lock(&self.images).len()}
+}
+impl Default for ResidencyRegistry{fn default()->Self{Self::new()}}
+pub struct ImagePin{
+ code:Arc<CodeImage>,
+ counters:Arc<[AtomicUsize;REASONS]>,
+ reason:RetainReason,
+}
+impl ImagePin{
+ pub fn code(&self)->&Arc<CodeImage>{&self.code}
+ pub fn reason(&self)->RetainReason{self.reason}
+}
+impl Clone for ImagePin{
+ fn clone(&self)->Self{
+  self.counters[self.reason as usize].fetch_add(1,Ordering::AcqRel);
+  Self{code:Arc::clone(&self.code),counters:Arc::clone(&self.counters),reason:self.reason}
+ }
+}
+impl Drop for ImagePin{
+ fn drop(&mut self){
+  let old=self.counters[self.reason as usize].fetch_sub(1,Ordering::AcqRel);
+  debug_assert!(old>0,"resident code pin counter underflow");
+ }
+}
+/// Holds native callback pointer or closure together with a native-image pin.
+/// Dropping the wrapper destroys callback captures BEFORE releasing the pin.
+pub struct PinnedCallback<F>{
+ callback:Option<F>,
+ guard:ImagePin,
+}
+impl<F>PinnedCallback<F>{
+ pub fn new(callback:F,guard:ImagePin)->Self{Self{callback:Some(callback),guard}}
+ pub fn with<R>(&self,invoke:impl FnOnce(&F)->R)->R{
+  invoke(self.callback.as_ref().expect("callback alive"))
+ }
+ pub fn image_version(&self)->u64{self.guard.code.version}
+}
+impl<F>Drop for PinnedCallback<F>{
+ fn drop(&mut self){
+  // The guest destructor for callback captures may execute native code,
+  // therefore guard must be live during destruction.
+  drop(self.callback.take());
+ }
+}
+/// Same lifetime rule for native guest-owned resources and drop glue.
+pub struct PinnedResource<T>{
+ value:Option<T>,
+ guard:ImagePin,
+}
+impl<T>PinnedResource<T>{
+ pub fn new(value:T,guard:ImagePin)->Self{Self{value:Some(value),guard}}
+ pub fn get(&self)->&T{self.value.as_ref().expect("pinned resource alive")}
+ pub fn get_mut(&mut self)->&mut T{self.value.as_mut().expect("pinned resource alive")}
+ pub fn version(&self)->u64{self.guard.code.version}
+}
+impl<T>Drop for PinnedResource<T>{
+ fn drop(&mut self){drop(self.value.take());}
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ #[test]
+ fn pinned_native_callbacks_block_unload(){
+  let registry=ResidencyRegistry::new();
+  let id=[1u8;32];
+  let image=Arc::new(CodeImage::new(1,id,1,()));
+  registry.register(Arc::clone(&image)).unwrap();
+  let callback=PinnedCallback::new(||42,registry.pin(id,RetainReason::Callback).unwrap());
+  assert_eq!(callback.with(|f|f()),42);
+  drop(image);
+  assert!(!registry.reclaim(id));
+  assert_eq!(registry.report()[0].pinned_by_reason[RetainReason::Callback as usize],1);
+  drop(callback);
+  assert!(registry.reclaim(id));
+ }
+ #[test]
+ fn cloning_pins_is_counted(){
+  let registry=ResidencyRegistry::new();
+  let id=[7u8;32];
+  registry.register(Arc::new(CodeImage::new(7,id,1,()))).unwrap();
+  let a=registry.pin(id,RetainReason::Continuation).unwrap();
+  let b=a.clone();
+  assert_eq!(registry.pins(id),Ok(2));
+  drop(a);drop(b);
+  assert!(registry.reclaim(id));
+ }
+}
