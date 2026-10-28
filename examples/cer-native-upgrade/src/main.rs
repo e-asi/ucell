@@ -12,8 +12,8 @@ use std::thread;
 use std::time::Duration;
 use ed25519_dalek::SigningKey;
 use ucell_app::{self,VersionedActorRef};
-use ucell_arb::{sign,verify,Bundle,Entry};
-use ucell_wire::{MessageCatalog,WireRegistry};
+use ucell_arb::{sign,Bundle,Entry};
+use ucell_wire::WireRegistry;
 use ucell_release::ReleaseManager;
 use ucell_schema::{decode,Field,Kind,Schema,Value};
 type Result<T>=std::result::Result<T,String>;
@@ -43,19 +43,6 @@ fn send_wire(
   .map_err(|e|format!("wire prepare: {e:?}"))?;
  actor.call_wire(wire,registry.clone(),Duration::from_secs(2))
   .map_err(|e|format!("wire dispatch: {e:?}"))
-}
-fn trusted_catalog(
- signed:&[u8],keys:&HashMap<String,ed25519_dalek::VerifyingKey>,
- counter:u64
-)->Result<MessageCatalog>{
- let verified=verify(signed,keys,counter).map_err(|e|format!("verify: {e:?}"))?;
- let entry=verified.bundle().entries.get("metadata/message-catalog.bin")
-  .ok_or_else(||"signed package has no message-catalog.bin".to_string())?;
- if entry.kind!=2{return Err("message catalog must be a resource entry".into());}
- let catalog=MessageCatalog::decode(&entry.bytes)
-  .map_err(|e|format!("message catalog: {e:?}"))?;
- if catalog.version as u64!=counter{return Err("message version / release counter mismatch".into());}
- Ok(catalog)
 }
 fn sign_guest(path:&Path,catalog_path:&Path,version:u32,key:&SigningKey,target:&str)->Result<Vec<u8>>{
  let entry=if cfg!(windows){"native/player.dll"}else{"native/player.so"};
@@ -115,20 +102,15 @@ fn main_impl()->Result<()>{
  let trusted=HashMap::from([
   ("EXAMPLE-CER-ONLY".to_string(),signer.verifying_key())
  ]);
- let manager=ReleaseManager::open(&cache,trusted.clone(),target.clone(),1,4)
+ let manager=ReleaseManager::open(&cache,trusted,target.clone(),1,4)
   .map_err(|e|format!("{e:?}"))?;
  let entry=if cfg!(windows){"native/player.dll"}else{"native/player.so"};
  let data1=sign_guest(Path::new(&args[1]),Path::new(&args[4]),1,&signer,&target)?;
  let data2=sign_guest(Path::new(&args[2]),Path::new(&args[5]),2,&signer,&target)?;
- let first_catalog=trusted_catalog(&data1,&trusted,1)?;
- let second_catalog=trusted_catalog(&data2,&trusted,2)?;
  let type_id=schema(1).type_id;
- if first_catalog.actor_type_id!=type_id||
-    second_catalog.actor_type_id!=type_id{
-  return Err("signed wire Actor type does not match expected native schema".into());
- }
- let registry=Arc::new(WireRegistry::from_catalogs(&[first_catalog,second_catalog])
-  .map_err(|e|format!("catalog compatibility: {e:?}"))?);
+ // The ReleaseManager owns the wire registry and only installs schemas
+ // extracted from signed, verified ARB entries at each prepare step.
+ let registry=manager.wire_registry();
  let release1=manager.prepare(&data1,entry,1,schema(1))
   .map_err(|e|format!("prepare v1: {e:?}"))?;
  let first=manager.activate(release1).map_err(|e|format!("activate v1: {e:?}"))?;
