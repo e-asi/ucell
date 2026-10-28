@@ -1,0 +1,102 @@
+//! Version-pinned code snapshots. Raw execution pointers must never outlive
+//! a CodeImage Arc; only closure-scoped native symbol use is permitted later.
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+#[derive(Debug)]
+pub struct CodeImage {
+    pub version: u64,
+    pub release_id: [u8; 32],
+    pub state_schema: u32,
+    /// Can hold a loaded native image, resource table or FFI registration;
+    /// dropping the last guard drops attached resources.
+    keepalive: Arc<dyn Any + Send + Sync>,
+}
+impl CodeImage {
+    pub fn new<T: Any + Send + Sync>(
+        version: u64, release_id: [u8; 32], state_schema: u32, keepalive: T,
+    ) -> Self {
+        Self { version, release_id, state_schema, keepalive: Arc::new(keepalive) }
+    }
+    pub fn resource<T: Any>(&self) -> Option<&T> { self.keepalive.downcast_ref() }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RegistryError { Duplicate, Unknown, RetentionLimit }
+
+struct RegistryState {
+    active: u64,
+    entries: BTreeMap<u64, Arc<CodeImage>>,
+}
+pub struct CodeRegistry {
+    state: Mutex<RegistryState>,
+    max_versions: usize,
+}
+impl CodeRegistry {
+    pub fn new(initial: CodeImage, max_versions: usize) -> Result<Self, RegistryError> {
+        if max_versions == 0 { return Err(RegistryError::RetentionLimit); }
+        let version = initial.version;
+        Ok(Self { state: Mutex::new(RegistryState {
+            active: version,
+            entries: BTreeMap::from([(version, Arc::new(initial))]),
+        }), max_versions })
+    }
+    pub fn active(&self) -> Arc<CodeImage> {
+        let state = lock(&self.state);
+        Arc::clone(state.entries.get(&state.active).expect("registry active invariant"))
+    }
+    pub fn pin(&self, version: u64) -> Result<Arc<CodeImage>, RegistryError> {
+        lock(&self.state).entries.get(&version).cloned().ok_or(RegistryError::Unknown)
+    }
+    pub fn stage(&self, image: CodeImage) -> Result<(), RegistryError> {
+        let mut state = lock(&self.state);
+        if state.entries.contains_key(&image.version) { return Err(RegistryError::Duplicate); }
+        if state.entries.len() >= self.max_versions { return Err(RegistryError::RetentionLimit); }
+        state.entries.insert(image.version, Arc::new(image));
+        Ok(())
+    }
+    pub fn activate(&self, version: u64) -> Result<Arc<CodeImage>, RegistryError> {
+        let mut state = lock(&self.state);
+        if !state.entries.contains_key(&version) { return Err(RegistryError::Unknown); }
+        state.active = version;
+        Ok(Arc::clone(state.entries.get(&version).expect("checked")))
+    }
+    /// Reclaims only images whose sole remaining reference is the registry.
+    /// This DOES NOT prove safety for untracked native callbacks or raw FFI
+    /// pointers: callers must register all native work as pinned handles.
+    pub fn reclaim(&self) -> Vec<u64> {
+        let mut state = lock(&self.state);
+        let active = state.active;
+        let removable: Vec<u64> = state.entries.iter()
+            .filter(|(id, image)| **id != active && Arc::strong_count(image) == 1)
+            .map(|(id, _)| *id).collect();
+        for id in &removable { state.entries.remove(id); }
+        removable
+    }
+    pub fn blocking_guards(&self) -> Vec<(u64, usize)> {
+        let state = lock(&self.state);
+        state.entries.iter().filter(|(id, _)| **id != state.active)
+            .map(|(id, image)| (*id, Arc::strong_count(image).saturating_sub(1))).collect()
+    }
+    pub fn versions(&self) -> Vec<u64> {
+        lock(&self.state).entries.keys().copied().collect()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn image(v: u64) -> CodeImage { CodeImage::new(v, [v as u8; 32], 1, ()) }
+    #[test]
+    fn active_and_execution_guards() {
+        let registry = CodeRegistry::new(image(1), 2).unwrap();
+        let guard = registry.active();
+        registry.stage(image(2)).unwrap();
+        registry.activate(2).unwrap();
+        assert_eq!(registry.reclaim(), vec![]);
+        drop(guard);
+        assert_eq!(registry.reclaim(), vec![1]);
+    }
+}
