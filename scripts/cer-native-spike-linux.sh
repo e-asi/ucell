@@ -6,4 +6,6 @@ cargo run -p ucellc -- actor-build examples/cer-player/v2.cer Player 2 target/ce
 cargo run -p cer-native-upgrade -- \
   target/cer-player-v1/target/release/libucell_generated_player.so \
   target/cer-player-v2/target/release/libucell_generated_player.so \
-  target/cer-player-v1/initial-state.bin
+  target/cer-player-v1/initial-state.bin \
+  target/cer-player-v1/message-catalog.bin \
+  target/cer-player-v2/message-catalog.bin
