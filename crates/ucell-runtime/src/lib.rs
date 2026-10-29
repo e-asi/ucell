@@ -54,6 +54,7 @@ pub enum RuntimeError {
     InvalidWorkerCount,
     InvalidBudget,
     InvalidMailboxCapacity,
+    ActorIdExhausted,
     Shutdown,
 }
 
@@ -264,7 +265,10 @@ impl Runtime {
         if capacity == 0 { return Err(RuntimeError::InvalidMailboxCapacity); }
         if self.scheduler.handle().is_stopped() { return Err(RuntimeError::Shutdown); }
         let id = ActorId {
-            slot: self.next_slot.fetch_add(1, Ordering::Relaxed),
+            slot: self.next_slot.fetch_update(
+                Ordering::Relaxed, Ordering::Relaxed,
+                |current| current.checked_add(1),
+            ).map_err(|_| RuntimeError::ActorIdExhausted)?,
             generation: 1,
         };
         let mailbox = Arc::new(Mailbox {
@@ -326,6 +330,18 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn actor_id_exhaustion_never_wraps_to_an_old_address() {
+        let runtime = Runtime::new(1, 1).unwrap();
+        runtime.next_slot.store(u64::MAX - 1, Ordering::Relaxed);
+        let last = runtime.spawn(1, |_:u8, _| ActorDecision::Continue).unwrap();
+        assert_eq!(last.id().slot, u64::MAX - 1);
+        assert_eq!(last.id().generation, 1);
+        assert!(matches!(
+            runtime.spawn(1, |_:u8, _| ActorDecision::Continue),
+            Err(RuntimeError::ActorIdExhausted),
+        ));
+    }
     #[test]
     fn processes_fifo_and_exposes_id() {
         let runtime = Runtime::new(2, 3).unwrap();
