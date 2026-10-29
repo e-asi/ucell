@@ -12,3 +12,5 @@ ucell-runtime = { path = "../ucell-runtime" }
 ucell-schema = { path = "../ucell-schema" }
 ucellc-continuation = { path = "../ucellc-continuation" }
 ucell-lifecycle = { path = "../ucell-lifecycle" }
+ucell-abi = { path = "../ucell-abi" }
+ucell-native-async = { path = "../ucell-native-async" }

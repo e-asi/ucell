@@ -8,7 +8,9 @@ use std::time::Duration;
 use ucell_async_vm::{AwaitRequest, PlanMachine, RequestOutbox};
 use ucell_code_lifetime::CodeImage;
 use ucell_lifecycle::ImagePin;
-use ucell_coro::{Event, Frame, ResumeError, Step};
+use ucell_coro::{Continuation, Event, Frame, ResumeError, Step};
+use ucell_abi::ActorHandle;
+use ucell_native_async::{NativeMachine,NativeOutbox};
 use ucell_runtime::{ActorDecision, ActorRef, Runtime, RuntimeError, SendError};
 use ucell_schema::Value;
 use ucellc_continuation::ContinuationPlan;
@@ -88,6 +90,41 @@ fn wake_self(
         .ok_or(HostError::ActorClosed)?;
     address.try_send(command).map_err(admission)
 }
+trait EffectDrain:Send+'static {
+    fn take(&self)->Option<AwaitRequest>;
+}
+impl EffectDrain for RequestOutbox {
+    fn take(&self)->Option<AwaitRequest>{RequestOutbox::take(self)}
+}
+impl EffectDrain for NativeOutbox {
+    fn take(&self)->Option<AwaitRequest>{NativeOutbox::take(self)}
+}
+/// Start an optional trusted-native GuestAsyncV1 continuation under
+/// a classified CodeImage pin. The native Guest must implement the
+/// pure, serialized resume-frame contract.
+pub fn spawn_native_pinned<F>(
+    runtime:&Runtime,pin:ImagePin,actor:ActorHandle,type_id:u128,
+    initial_frame:Vec<u8>,mailbox_capacity:usize,reductions_per_turn:u32,effect:F,
+)->Result<AsyncSession,HostError>
+where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
+{
+    let code=Arc::clone(pin.code());
+    let (machine,outbox)=NativeMachine::new(Arc::clone(&code),actor,type_id,initial_frame)
+        .map_err(HostError::Plan)?;
+    spawn_inner(runtime,code,Some(pin),machine,outbox,
+        mailbox_capacity,reductions_per_turn,effect)
+}
+pub fn spawn_native<F>(
+    runtime:&Runtime,code:Arc<CodeImage>,actor:ActorHandle,type_id:u128,
+    initial_frame:Vec<u8>,mailbox_capacity:usize,reductions_per_turn:u32,effect:F,
+)->Result<AsyncSession,HostError>
+where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
+{
+    let (machine,outbox)=NativeMachine::new(Arc::clone(&code),actor,type_id,initial_frame)
+        .map_err(HostError::Plan)?;
+    spawn_inner(runtime,code,None,machine,outbox,
+        mailbox_capacity,reductions_per_turn,effect)
+}
 /// Start a continuation with explicit typed CodeImage residency. A Caller
 /// must obtain the RetainReason::Continuation pin before publishing work.
 pub fn spawn_pinned<F>(
@@ -103,7 +140,9 @@ pub fn spawn_pinned<F>(
 where F: Fn(AwaitRequest, ReplyPort) + Send + 'static,
 {
     let code = Arc::clone(pin.code());
-    spawn_inner(runtime, code, Some(pin), plan, instance, arguments,
+    let (machine,outbox)=PlanMachine::new(plan,instance,arguments)
+        .map_err(HostError::Plan)?;
+    spawn_inner(runtime, code, Some(pin), machine, outbox,
         mailbox_capacity, reductions_per_turn, effect)
 }
 /// Starts with a strong CodeImage Arc but no classified residency pin.
@@ -119,26 +158,28 @@ pub fn spawn<F>(
 ) -> Result<AsyncSession, HostError>
 where F: Fn(AwaitRequest, ReplyPort) + Send + 'static,
 {
-    spawn_inner(runtime, code, None, plan, instance, arguments,
+    let (machine,outbox)=PlanMachine::new(plan,instance,arguments)
+        .map_err(HostError::Plan)?;
+    spawn_inner(runtime, code, None, machine, outbox,
         mailbox_capacity, reductions_per_turn, effect)
 }
-fn spawn_inner<F>(
+fn spawn_inner<F,M,O>(
     runtime: &Runtime,
     code: Arc<CodeImage>,
     residency: Option<ImagePin>,
-    plan: Arc<ContinuationPlan>,
-    instance: u32,
-    arguments: Vec<Value>,
+    machine: M,
+    outbox: O,
     mailbox_capacity: usize,
     reductions_per_turn: u32,
     effect: F,
 ) -> Result<AsyncSession, HostError>
-where F: Fn(AwaitRequest, ReplyPort) + Send + 'static,
+where
+    F: Fn(AwaitRequest, ReplyPort) + Send + 'static,
+    M: Continuation,
+    O: EffectDrain,
 {
     if mailbox_capacity == 0 { return Err(HostError::InvalidCapacity); }
     if reductions_per_turn == 0 { return Err(HostError::InvalidBudget); }
-    let (machine, outbox) = PlanMachine::new(plan, instance, arguments)
-        .map_err(HostError::Plan)?;
     let self_address: Arc<Mutex<Weak<ActorRef<Command>>>> =
         Arc::new(Mutex::new(Weak::new()));
     let self_weak = Arc::clone(&self_address);
@@ -201,7 +242,7 @@ where F: Fn(AwaitRequest, ReplyPort) + Send + 'static,
     port.address.try_send(Command::Begin).map_err(admission)?;
     Ok(AsyncSession { responder: port, completed: terminal_rx })
 }
-fn outbox_request(outbox: &RequestOutbox, request_id: u64)
+fn outbox_request<O:EffectDrain>(outbox: &O, request_id: u64)
     -> Result<AwaitRequest, HostError>
 {
     let request = outbox.take().ok_or(HostError::MissingOutbox)?;
