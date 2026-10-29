@@ -42,6 +42,18 @@ impl Sink{
   }
  }
 }
+/// An atomic snapshot under the ingress mutex, not a globally
+/// synchronized cross-Actor transaction.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct IngressStats{
+ pub connections:usize,
+ pub pending_closes:usize,
+ pub pending_frames:usize,
+ pub pending_decoded_bytes:usize,
+ pub incomplete_frame_bytes:usize,
+ pub max_pending_decoded_bytes:usize,
+ pub max_incomplete_frame_bytes:usize,
+}
 pub struct WireIngress{
  handle:ReadHandle,
  downstream:Sink,
@@ -111,6 +123,17 @@ impl WireIngress{
  }
  pub fn incomplete_bytes(&self)->usize{self.incomplete_bytes}
  pub fn queued_bytes(&self)->usize{self.queued_bytes}
+ pub fn stats(&self)->IngressStats{
+  IngressStats{
+   connections:self.sessions.len(),
+   pending_closes:self.close_pending.len(),
+   pending_frames:self.sessions.values().map(|s|s.pending.len()).sum(),
+   pending_decoded_bytes:self.queued_bytes,
+   incomplete_frame_bytes:self.incomplete_bytes,
+   max_pending_decoded_bytes:self.max_total_bytes,
+   max_incomplete_frame_bytes:self.max_incomplete_bytes,
+  }
+ }
  fn remove_session(&mut self,id:u64)->Option<Session>{
   let session=self.sessions.remove(&id)?;
   self.queued_bytes-=session.queued_bytes;

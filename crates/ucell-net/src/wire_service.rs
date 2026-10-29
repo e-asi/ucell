@@ -153,6 +153,9 @@ impl ActorWireServer{
    .or_else(||self.retry.last_error())
  }
  pub fn connections(&self)->usize{lock(&self.ingress).connections()}
+ pub fn ingress_stats(&self)->crate::wire_ingress::IngressStats{
+  lock(&self.ingress).stats()
+ }
  /// No blocking cancellation from an Actor handler; invoke on a Host
  /// control thread. Callback/Actor state is owned outside this service.
  pub fn shutdown(&mut self){
@@ -242,6 +245,10 @@ mod tests{
   for chunk in bytes.chunks(5){client.write_all(chunk).unwrap();}
   assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),original);
   assert_eq!(server.last_error(),None);
+  let report=server.ingress_stats();
+  assert_eq!(report.pending_decoded_bytes,0);
+  assert_eq!(report.incomplete_frame_bytes,0);
+  assert!(report.connections<=1);
   server.shutdown();
  }
 }
