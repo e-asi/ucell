@@ -7,3 +7,6 @@ license.workspace = true
 [dependencies]
 ucellc-async-mir = { path = "../ucellc-async-mir" }
 ucellc-continuation = { path = "../ucellc-continuation" }
+
+[dev-dependencies]
+ucellc-parser = { path = "../ucellc-parser" }

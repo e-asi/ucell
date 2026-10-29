@@ -1,0 +1,7 @@
+module llvm_async;
+async fn Work(n:u64)->u64 {
+  let first:u64 = n + 1;
+  let second:u64 = await scale(first);
+  let third:u64 = second + 2;
+  return third;
+}

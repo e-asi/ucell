@@ -17,3 +17,4 @@ ucellc-compat = { path = "../ucellc-compat" }
 ucellc-continuation = { path = "../ucellc-continuation" }
 ucellc-native-async = { path = "../ucellc-native-async" }
 ucellc-async-mir = { path = "../ucellc-async-mir" }
+ucellc-async-llvm = { path = "../ucellc-async-llvm" }

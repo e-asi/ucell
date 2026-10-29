@@ -15,6 +15,7 @@ fn usage()->String{
   ucellc emit-mir input.cer
   ucellc emit-async input.cer
   ucellc emit-async-mir input.cer
+  ucellc emit-async-llvm input.cer FN_OR_ACTOR_HANDLER OUTPUT.ll
   ucellc build input.cer [output]
   ucellc run input.cer
   ucellc actor-generate input.cer ACTOR VERSION OUT_DIR
@@ -25,7 +26,7 @@ fn usage()->String{
   ucellc async-direct-build input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
   ucellc actor-check-upgrade OLD.cer NEW.cer ACTOR FROM_VERSION TO_VERSION
 
-Build requires clang on PATH. Only scalar i64 functions are supported in code generation."
+Build requires clang on PATH. The LLVM async core supports a restricted i64/u64/bool profile; it is not yet a Guest ABI library."
  .into()
 }
 fn program(path:&Path)->Result<ucellc_parser::Program,String>{
@@ -160,6 +161,36 @@ fn go()->Result<(),String>{
   "check"=>{
    let ast=program(input)?;
    println!("OK: {} items",ast.items.len());
+  }
+  "emit-async-llvm"=>{
+   if args.len()!=5{return Err(usage());}
+   let ast=program(input)?;
+   let (actor_name,function_name)=match args[3].split_once('.'){
+    Some((owner,name))=>(Some(owner),name),
+    None=>(None,args[3].as_str()),
+   };
+   let function=match actor_name{
+    Some(owner)=>ast.items.iter().find_map(|item|match item{
+     ucellc_parser::Item::Actor(a) if a.name==owner=>
+      a.handlers.iter().find(|f|f.name==function_name&&f.is_async),
+     _=>None,
+    }),
+    None=>ast.items.iter().find_map(|item|match item{
+     ucellc_parser::Item::Function(f) if f.name==function_name&&f.is_async=>Some(f),
+     _=>None,
+    }),
+   }.ok_or_else(||format!("unknown async function {}",args[3]))?;
+   let mir=ucellc_async_mir::lower(function).map_err(|e|e.0)?;
+   let module=ucellc_async_llvm::emit(&mir).map_err(|e|e.0)?;
+   let output=Path::new(&args[4]);
+   fs::write(output,&module.llvm_ir).map_err(|e|e.to_string())?;
+   let schema=format!(
+    "symbol={}\nresult={:?}\nslots={:?}\neffects={:#?}\n",
+    module.symbol,module.result,module.slots,module.effects
+   );
+   fs::write(output.with_extension("async-meta.txt"),schema)
+    .map_err(|e|e.to_string())?;
+   println!("emitted typed async LLVM core {}",output.display());
   }
   "emit-async-mir"=>{
    let ast=program(input)?;
