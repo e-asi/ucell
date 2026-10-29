@@ -23,7 +23,7 @@ pub struct TimerService{shared:Arc<Shared>,worker:Option<JoinHandle<()>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct TimerId(pub u64);
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum TimerError{Full,Shutdown,DeadlineOverflow,InvalidPinReason}
+pub enum TimerError{Full,Shutdown,DeadlineOverflow,IdExhausted,InvalidPinReason}
 impl TimerService{
  pub fn start(capacity:usize)->Self{
   let shared=Arc::new(Shared{
@@ -39,7 +39,11 @@ impl TimerService{
   let mut state=lock(&self.shared.state);
   if state.stopping{return Err(TimerError::Shutdown);}
   if state.entries.len()>=self.shared.capacity{return Err(TimerError::Full);}
-  let id=self.shared.next.fetch_add(1,Ordering::Relaxed);
+  // IDs must never wrap or be reused: stale cancellation IDs could
+  // otherwise cancel an unrelated future timer after a long uptime.
+  let id=self.shared.next.fetch_update(
+   Ordering::Relaxed,Ordering::Relaxed,|current|current.checked_add(1)
+  ).map_err(|_|TimerError::IdExhausted)?;
   let key=(deadline,id);
   state.index.insert(id,deadline);
   state.entries.insert(key,Box::new(task));
@@ -51,8 +55,13 @@ impl TimerService{
  pub fn cancel(&self,id:TimerId)->bool{
   let mut state=lock(&self.shared.state);
   let Some(deadline)=state.index.remove(&id.0) else{return false;};
-  state.entries.remove(&(deadline,id.0));
-  self.shared.wake.notify_one();true
+  let cancelled=state.entries.remove(&(deadline,id.0));
+  self.shared.wake.notify_one();
+  drop(state);
+  // A cancelled timer's captured native callback/drop glue must NEVER
+  // run under the timer service's mutex: it may re-enter scheduling.
+  drop(cancelled);
+  true
  }
  /// Timer callback does not block on mailbox capacity; accepted delivery is
  /// best-effort, and application must explicitly handle overload.
@@ -81,12 +90,16 @@ impl TimerService{
  }
  pub fn pending(&self)->usize{lock(&self.shared.state).index.len()}
  pub fn shutdown(&mut self){
-  {
+  let pending={
    let mut state=lock(&self.shared.state);
    state.stopping=true;
-   state.entries.clear();state.index.clear();
+   state.index.clear();
    self.shared.wake.notify_all();
-  }
+   // Take all callback captures out of the lock. They may own native
+   // CodeImage pins and their destructors can re-enter TimerService.
+   std::mem::take(&mut state.entries)
+  };
+  drop(pending);
   if let Some(worker)=self.worker.take(){let _=worker.join();}
  }
 }
@@ -124,6 +137,26 @@ fn worker_loop(shared:Arc<Shared>){
 mod tests{
  use super::*;
  use std::sync::mpsc;
+ struct ReenterOnDrop{
+  state:Arc<Shared>,
+ }
+ impl Drop for ReenterOnDrop{
+  fn drop(&mut self){
+   // Deadlocks if cancelled callback is dropped with timer lock held.
+   let guard=lock(&self.state.state);
+   assert!(guard.index.is_empty()||!guard.stopping);
+  }
+ }
+ #[test]
+ fn cancelled_native_capture_drop_is_outside_timer_lock(){
+  let mut timer=TimerService::start(2);
+  let guard=ReenterOnDrop{state:Arc::clone(&timer.shared)};
+  let id=timer.schedule(Duration::from_secs(3600),move||drop(guard)).unwrap();
+  assert!(timer.cancel(id));
+  let guard=ReenterOnDrop{state:Arc::clone(&timer.shared)};
+  timer.schedule(Duration::from_secs(3600),move||drop(guard)).unwrap();
+  timer.shutdown();
+ }
  #[test]
  fn fires_once_and_cancelled_task_never_runs(){
   let mut timer=TimerService::start(5);
