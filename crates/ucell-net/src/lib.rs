@@ -71,7 +71,9 @@ impl EchoServer{
        close=true;break;
       }
       conn.queued.extend(&scratch[..n]);
-      if n<SCRATCH{break;}
+      // Mio readiness is potentially edge-triggered. Drain a readable
+      // stream through WouldBlock rather than leaving pending bytes
+      // unobserved after a short successful read.
      }
      Err(e) if e.kind()==io::ErrorKind::WouldBlock=>break,
      Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
