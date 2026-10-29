@@ -39,7 +39,10 @@ impl ReadEvent{
 }
 #[derive(Debug)]
 pub enum ReadError{Closed,Full,Io(io::Error)}
-enum Command{Close(u64),Pause(u64),Resume(u64),StartAccepting}
+enum Command{
+ Close(u64),Pause(u64),Resume(u64),
+ StartAccepting(Option<SyncSender<io::Result<()>>>),
+}
 struct Shared{
  commands:Mutex<Option<SyncSender<Command>>>,
  stopped:AtomicBool,
@@ -65,7 +68,14 @@ impl ReadHandle{
  /// All Actor routing and retry handlers can be published BEFORE this
  /// command enters the poll thread. It is idempotent.
  pub fn start_accepting(&self)->Result<(),ReadError>{
-  self.submit(Command::StartAccepting)
+  self.submit(Command::StartAccepting(None))
+ }
+ /// Confirm activation of the kernel listener registration, not only
+ /// admission into the bounded Reactor command channel.
+ pub fn start_accepting_confirmed(&self)->Result<StartReceipt,ReadError>{
+  let (tx,rx)=mpsc::sync_channel(1);
+  self.submit(Command::StartAccepting(Some(tx)))?;
+  Ok(StartReceipt(rx))
  }
  fn submit(&self,command:Command)->Result<(),ReadError>{
   let admitted={
@@ -99,6 +109,21 @@ impl ReadHandle{
   let _=self.shared.waker.wake();
  }
  pub fn is_stopped(&self)->bool{self.shared.stopped.load(Ordering::Acquire)}
+}
+pub struct StartReceipt(Receiver<io::Result<()>>);
+impl StartReceipt{
+ /// Wait from a Host control thread; never block an Actor scheduler worker.
+ pub fn wait(self,timeout:Duration)->io::Result<()>{
+  match self.0.recv_timeout(timeout){
+   Ok(result)=>result,
+   Err(mpsc::RecvTimeoutError::Timeout)=>Err(io::Error::new(
+    io::ErrorKind::TimedOut,"listener activation not acknowledged"
+   )),
+   Err(mpsc::RecvTimeoutError::Disconnected)=>Err(io::Error::new(
+    io::ErrorKind::BrokenPipe,"Mio listener worker stopped before activation"
+   )),
+  }
+ }
 }
 struct Connection{
  stream:TcpStream,
@@ -269,7 +294,18 @@ fn run(
  while !shared.stopped.load(Ordering::Acquire)&&!failed_actor{
   loop{
    match rx.try_recv(){
-    Ok(Command::StartAccepting)=>{accepting=true;}
+    Ok(Command::StartAccepting(reply))=>{
+     // The kernel registration must succeed BEFORE acknowledging ready.
+     // Repeated activation is idempotent.
+     accepting=true;
+     let registered=if listener_registered{Ok(())}else{
+      poll.registry().register(&mut listener,LISTENER,Interest::READABLE)
+     };
+     if registered.is_ok(){listener_registered=true;}
+     let is_error=registered.is_err();
+     if let Some(reply)=reply{let _=reply.send(registered);}
+     if is_error{failed_actor=true;break;}
+    }
     Ok(Command::Close(id))=>{
      ready.remove(&id);
      close_session(&poll,&mut token_owner,&mut sessions,&mut peer_counts,id);
@@ -644,6 +680,24 @@ mod tests{
    ReadEvent::Accepted{..}));
   drop((first,second,third));
   listener.shutdown();
+ }
+ #[test]
+ fn start_receipt_confirms_kernel_listener_registration(){
+  let runtime=Runtime::new(2,8).unwrap();
+  let (tx,rx)=mpsc::sync_channel(4);
+  let actor=runtime.spawn(8,move|event:ReadEvent,_|{
+   tx.send(event).unwrap();ActorDecision::Continue
+  }).unwrap();
+  let mut reactor=TcpReadReactor::bind_credit_controlled_paused(
+   "127.0.0.1:0",actor,2,64,8
+  ).unwrap();
+  reactor.handle().start_accepting_confirmed().unwrap()
+   .wait(Duration::from_secs(2)).unwrap();
+  let client=StdStream::connect(reactor.local_addr()).unwrap();
+  assert!(matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+   ReadEvent::Accepted{..}));
+  drop(client);
+  reactor.shutdown();
  }
  #[test]
  fn stopped_reactor_rejects_more_close_commands(){

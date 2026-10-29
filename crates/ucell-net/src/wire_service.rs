@@ -153,9 +153,9 @@ impl ActorWireServer{
    Arc::clone(&ingress),limits.retry_interval
   ).map_err(|error|io::Error::new(io::ErrorKind::InvalidInput,error))?;
   *lock(&published)=Some(Route{ingress:Arc::clone(&ingress),notify:retry.handle()});
-  if let Err(error)=reactor.handle().start_accepting(){
-   return Err(io::Error::other(format!("cannot enable TCP listener: {error:?}")));
-  }
+  let start=reactor.handle().start_accepting_confirmed()
+   .map_err(|error|io::Error::other(format!("cannot queue listener activation: {error:?}")))?;
+  start.wait(Duration::from_secs(2))?;
   Ok(Self{reader,reactor,retry,ingress,last_ingress_error})
  }
  pub fn local_addr(&self)->SocketAddr{self.reactor.local_addr()}
