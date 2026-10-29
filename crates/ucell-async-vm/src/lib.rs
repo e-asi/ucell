@@ -243,11 +243,16 @@ impl PlanMachine{
      let Value::Bool(rhs)=self.eval(right)? else{return Err("|| needs bool".into());};
      return Ok(Value::Bool(rhs));
     }
+    // Evaluate each expression ONCE. A coercion may rewrite only an
+    // already-computed nonnegative integer LITERAL, never re-evaluate an
+    // expression with local assignments or other observable work.
     let mut rhs=self.eval(right)?;
-    let lhs=if matches!(lhs,Value::U64(_))&&matches!(rhs,Value::I64(_)){
-     rhs=self.eval_as(right,FrameType::U64)?;
-     lhs
-    }else if matches!(rhs,Value::U64(_))&&matches!(lhs,Value::I64(_)){
+    if matches!(lhs,Value::U64(_))&&matches!(rhs,Value::I64(_)){
+     if let Expr::Integer(n)=right.as_ref(){
+      if *n>=0{rhs=Value::U64(*n as u64);}
+     }
+    }
+    let lhs=if matches!(rhs,Value::U64(_))&&matches!(lhs,Value::I64(_)){
      if let Expr::Integer(n)=left.as_ref(){
       if *n>=0{Value::U64(*n as u64)}else{lhs}
      }else{lhs}
