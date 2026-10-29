@@ -476,7 +476,25 @@ mod tests{
  fn versioned_wire_callback_gets_guest_result_without_blocking_caller(){
   use std::sync::mpsc;
   let runtime=Runtime::new(2,8).unwrap();
-  let actor=spawn(&runtime,8,program(1),
+  let program=Arc::new(GuestProgram::new(
+   Arc::new(CodeImage::new(1,[1u8;32],1,())),schema(1),
+   |_id,state,args|{
+    let Value::Record(args)=args else{return Err(GuestError::Rejected)};
+    if args.get(&0)!=Some(&Value::U64(1)){
+     return Err(GuestError::Rejected);
+    }
+    let Some(Value::I64(delta))=args.get(&1) else{
+     return Err(GuestError::Rejected);
+    };
+    let Value::Record(record)=state else{return Err(GuestError::Rejected)};
+    let Some(Value::I64(counter))=record.get_mut(&1) else{
+     return Err(GuestError::Rejected);
+    };
+    *counter=counter.checked_add(*delta).ok_or(GuestError::Rejected)?;
+    Ok(Value::I64(*counter))
+   }
+  ).unwrap());
+  let actor=spawn(&runtime,8,program,
    Value::Record(BTreeMap::from([(1,Value::I64(0))]))).unwrap();
   let registry=Arc::new(WireRegistry::new());
   registry.register(100,1,Schema{
