@@ -98,7 +98,7 @@ impl<'a> Emitter<'a>{
   match value{
    Expression::I64(n)=>Ok((n.to_string(),FrameType::I64)),
    Expression::U64(n)=>Ok(((*n as i64).to_string(),FrameType::U64)),
-   Expression::Bool(v)=>Ok((if *v{"true"}else{"false"}.into(),FrameType::Bool)),
+   Expression::Bool(v)=>Ok(((if *v{"true"}else{"false"}).to_string(),FrameType::Bool)),
    Expression::Text(_)=>fail("String is not yet scalar LLVM async"),
    Expression::Slot(id)=>{
     let (ptr,kind)=self.slot_pointer(*id)?;
@@ -345,6 +345,15 @@ mod tests{
   assert!(generated.llvm_ir.contains("store i32 1, ptr %next_state"));
   assert!(generated.llvm_ir.contains("store i32 2, ptr %next_state"));
   assert!(generated.llvm_ir.contains("ret i32 2"));
+ }
+ #[test]
+ fn nested_short_circuit_uses_correct_phi_predecessors(){
+  let ast=parse("async fn Work(a:bool,b:bool,c:bool)->bool { let okay:bool=a&&(b||c); return okay; }").unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!();};
+  let llvm=emit(&lower(f).unwrap()).unwrap().llvm_ir;
+  assert_eq!(llvm.matches("phi i1").count(),2);
+  assert!(llvm.contains("logic_join"));
+  assert!(llvm.contains("logic_skip"));
  }
  #[test]
  fn short_circuit_skips_trapping_rhs_using_phi_blocks(){
