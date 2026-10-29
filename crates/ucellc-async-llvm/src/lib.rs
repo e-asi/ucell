@@ -52,6 +52,7 @@ struct Emitter<'a>{
  slots:HashMap<u32,(usize,FrameType)>,
  out:String,
  next:usize,
+ current_block:String,
 }
 impl<'a> Emitter<'a>{
  fn new(ir:&'a FunctionMir)->Result<Self>{
@@ -62,12 +63,13 @@ impl<'a> Emitter<'a>{
     return fail("duplicate LLVM async slot");
    }
   }
-  Ok(Self{source:ir,slots,out:String::new(),next:0})
+  Ok(Self{source:ir,slots,out:String::new(),next:0,current_block:String::new()})
  }
  fn line(&mut self,line:impl AsRef<str>){
   writeln!(&mut self.out,"  {}",line.as_ref()).unwrap();
  }
  fn label(&mut self,label:impl AsRef<str>){
+  self.current_block=label.as_ref().to_string();
   writeln!(&mut self.out,"{}:",label.as_ref()).unwrap();
  }
  fn temp(&mut self)->String{
@@ -124,10 +126,32 @@ impl<'a> Emitter<'a>{
     }
    }
    Expression::Binary{operator,left,right}=>{
-    // Reject short circuit until CFG lowering, rather than eagerly
-    // evaluating potentially trapping arithmetic in the RHS.
     if operator=="&&"||operator=="||"{
-     return fail("logical short circuit needs async expression CFG");
+     // A checked arithmetic expression in the RHS may fail, so short
+     // circuiting must be a real CFG diamond, not an eager LLVM and/or.
+     let (lhs,kind)=self.expression(left)?;
+     if kind!=FrameType::Bool{return fail("logical left operand must be bool");}
+     let id=self.next;self.next+=1;
+     let eval_label=format!("logic_eval{id}");
+     let skip_label=format!("logic_skip{id}");
+     let join_label=format!("logic_join{id}");
+     if operator=="&&"{
+      self.line(format!("br i1 {lhs}, label %{eval_label}, label %{skip_label}"));
+     }else{
+      self.line(format!("br i1 {lhs}, label %{skip_label}, label %{eval_label}"));
+     }
+     self.label(&eval_label);
+     let (rhs,kind)=self.expression(right)?;
+     if kind!=FrameType::Bool{return fail("logical right operand must be bool");}
+     let rhs_end=self.current_block.clone();
+     self.line(format!("br label %{join_label}"));
+     self.label(&skip_label);
+     self.line(format!("br label %{join_label}"));
+     self.label(&join_label);
+     let dst=self.temp();
+     let short=if operator=="&&"{"false"}else{"true"};
+     self.line(format!("{dst} = phi i1 [{rhs}, %{rhs_end}], [{short}, %{skip_label}]"));
+     return Ok((dst,FrameType::Bool));
     }
     let (lhs,left_ty)=self.expression(left)?;
     let (rhs,right_ty)=self.expression(right)?;
@@ -323,7 +347,18 @@ mod tests{
   assert!(generated.llvm_ir.contains("ret i32 2"));
  }
  #[test]
- fn preserves_unsigned_arithmetic_and_rejects_trapping_short_circuit(){
+ fn short_circuit_skips_trapping_rhs_using_phi_blocks(){
+  let ast=parse("async fn Work(n:i64)->bool { let test:bool=false && (n/0>0); return test; }").unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!();};
+  let ir=emit(&lower(f).unwrap()).unwrap().llvm_ir;
+  assert!(ir.contains("logic_skip"));
+  assert!(ir.contains("logic_eval"));
+  assert!(ir.contains("phi i1"));
+  assert!(ir.contains("sdiv i64"));
+  assert!(ir.contains("label %arith_error"));
+ }
+ #[test]
+ fn preserves_unsigned_arithmetic_for_native_scalar_guests(){
   let ast=parse("async fn Work(n:u64)->u64 { let a:u64=n+1; let b:u64=await fetch(a); return b; }").unwrap();
   let Item::Function(f)=&ast.items[0] else{panic!();};
   let native=emit(&lower(f).unwrap()).unwrap();
