@@ -144,3 +144,83 @@ Core uncompleted items remain:
 
 The single development branch is feature/runtime-s0; main remains unchanged,
 PR #1 remains Draft. Source is NOT compiled/tested during these commits.
+
+
+## Native async ABI / compiler backend milestone (source-only)
+
+This checkpoint follows the earlier source-level continuation work and
+includes new concrete implementation modules:
+
+1. ucell-async-host:
+   - Turns each in-flight continuation into an Actor with bounded mailbox,
+     serialized Begin / Continue / Reply / Timeout / Cancel events.
+   - Uses the existing M:N Runtime scheduler and per-turn budget instead of
+     blocking workers at an await.
+   - Supports BOTH source-level PlanMachine and native NativeMachine,
+     with one-shot external completion and correlation-checked replies.
+   - Classifies native code pins and releases them after frame cleanup.
+
+2. ucell-io / ucell-timer / ucell-lifecycle:
+   - OS operation pin attached to the generation-tagged buffer token; cancel
+     does not release native code until its final completion.
+   - TimerService can schedule pinned callbacks and deliver shared
+     request timeout events without creating a thread per await.
+   - Enforces RetainReason::NativeIo / Timer / Continuation at API boundaries,
+     with callback capture destructors preceding pinned library unload.
+
+3. ucell-abi / ucell-loader / ucell-native-async:
+   - Optional independent GuestAsyncV1 native ABI extension:
+     ucell_guest_async_v1, leaving synchronous GuestV1 unchanged.
+   - Serialized pointer-free native frames, typed outcomes, bounds checks,
+     effect descriptions and a protected CodeImage guard.
+   - Validates schema version/type identity and pure retry-after-buffer-growth
+     semantics; no native callback is allowed to keep Host pointers.
+
+4. ucell-async-vm:
+   - Canonical frame snapshot/restore with explicit instance ID, program
+     counter, statement offset, local scalar slots and pending request ID.
+   - Restore validates declared slot types, scope, bounds and correlation.
+   - Typed u64 literal coercions now align with synchronous Actor semantics.
+
+5. ucellc-native-async / ucellc-cli:
+   - New async-generate / async-build commands producing a Rust native cdylib
+     with the optional C ABI exported from a checked .cer async fn/handler.
+   - This is a RESTRICTED AOT-packaged interpreter backend; it is not yet
+     the final direct LLVM native async state machine.
+   - Generated Rust source builds a compiled-plan OnceLock, reconstructs
+     only canonical owned frames and lets Host dispatch effects.
+   - New examples/continuations/native-source.cer and Linux/Windows
+     cer-generated-async scripts define the final-gate demo.
+
+6. ReleaseManager:
+   - spawn_interpreted_async and spawn_native_async start ONLY on the active
+     signed release; in-flight frames remain pinned to their originating
+     library even when the default release changes.
+   - The source-level signed native Guest example and generator-produced
+     Guest example both exercise the intended two-await path.
+
+7. Fixed release counter replay to seek BOF before reading the persistent
+   journal. This avoids assuming append mode starts reads at the beginning.
+
+Current branch: feature/runtime-s0. Latest functional commit before this
+checkpoint is f1e511eebd1620e12657300c6ebaa243474d287d.
+S0 and ALL production gates remain UNVERIFIED. Cargo compilation, fmt,
+clippy, tests, fuzz, sanitizer runs, Windows/Linux native end-to-end runs,
+network benchmarks and real concurrency stress tests have NOT been executed
+per the explicit source-first workflow.
+
+## Immediate next P0 implementation sequence
+
+1. Replace the AOT-packaged continuation interpreter with direct typed
+   MIR/LLVM state-machine generation, including native scheduling safepoints.
+2. Bind asynchronous Actor state transactions to the same migration lock
+   while forbidding references to mutable state across await.
+3. Finish sound borrow/region ownership and pinned native resource/drop glue
+   verification, plus reliable error diagnostics from compiler passes.
+4. Freeze official canonical-CBOR ARB v1, signer revocation and independent
+   antirollback persistence. Harden Windows DLL closure and Linux loading.
+5. Implement actual IOCP/epoll completion registration, cancellation and
+   socket close under a real OS poller with protected buffers/CodeImages.
+6. Implement durable Actor replay/inbox and multi-node consensus/fencing.
+7. Only at final verification gate: compile, fix all errors, run all
+   conformance, upgrade, fuzz, sanitizer, soak and performance checks.

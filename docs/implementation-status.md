@@ -40,3 +40,15 @@ Working branch: feature/runtime-s0 (one branch). Source has been committed witho
 - HTTP/WS/TLS integration, observability, benchmarks, fuzzing, OS sanitizers and reproducible release gates.
 
 Not run: cargo fmt, cargo check, cargo clippy, unit/integration tests, benchmarks or manual native smoke. Do not merge the draft PR to main until full verification.
+
+
+## Optional native async ABI and scheduler bridge
+
+Source modules ucell-async-host, ucell-native-async, ucellc-native-async
+implement the first native GuestAsyncV1 extension and Actor scheduling
+bridge for nonblocking resumes. The byte-frame plan is canonical and
+pointer-free; old CodeImage lifetime is classified and protected through
+the final continuation/IO/timer event. A restricted .cer async fn/handler
+can now generate a Rust cdylib that embeds a checked continuation plan,
+but DOES NOT compile async flow into direct LLVM native code. This
+implementation has not been compiled/tested and is not production-ready.

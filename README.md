@@ -95,3 +95,31 @@ The above commands have not been run or validated. The async executor
 is not a native GuestV1 async backend; true stackless Actor scheduling,
 direct LLVM async lowering and supported I/O completion are still pending.
 The source-level implementation checkpoint is in docs/CHECKPOINT.md.
+
+## New native async milestone (experimental)
+
+The codebase now includes ucell-async-host, ucell-native-async and
+ucellc-native-async. The runtime supports bounded Actor mailbox resumes
+for BOTH interpreted and trusted native async Guest frames. A separate
+GuestAsyncV1 extension passes canonical byte state frames across the
+DLL/SO boundary; CodeImage pinning protects suspended old versions.
+
+The compiler can now generate a restricted native async guest project:
+
+    cargo run -p ucellc -- async-generate examples/continuations/native-source.cer Work 1 target/cer-async-work
+    cargo run -p ucellc -- async-build examples/continuations/native-source.cer Work 1 target/cer-async-work
+
+Source-level native end-to-end scripts (NOT EXECUTED):
+
+    bash scripts/cer-generated-async-linux.sh
+    ./scripts/cer-generated-async-windows.ps1
+
+A handwritten optional native async ABI example also exists:
+
+    bash scripts/native-async-spike-linux.sh
+    ./scripts/native-async-spike-windows.ps1
+
+The compiler-emitted native crate remains an AOT-packaged interpreter
+over a restricted ContinuationPlan. Direct LLVM async generation,
+real OS IOCP/epoll integration and complete async Actor state migration
+are not yet implemented. Tests, compiles and benchmarks are deferred.
