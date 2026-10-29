@@ -29,6 +29,35 @@ impl Scanner{
     Binding{kind:Self::ty(&parameter.ty),moved:false});
   }
  }
+ /// Detect a temporary or pre-existing borrow passed into a suspended
+ /// await call. Earlier checks only noticed already-bound &locals and
+ /// missed newly created await send(&local) arguments.
+ fn contains_borrow(&self,expr:&Expr)->bool{
+  match expr{
+   Expr::Variable(name)=>self.bindings.get(name)
+    .is_some_and(|binding|binding.kind==Kind::Borrow&&!binding.moved),
+   Expr::Unary{operator,operand}=>operator=="&"||self.contains_borrow(operand),
+   Expr::Group(inner)|Expr::Field{base:inner,..}=>self.contains_borrow(inner),
+   Expr::Binary{left,right,..}=>self.contains_borrow(left)||self.contains_borrow(right),
+   Expr::Call{callee,arguments}=>self.contains_borrow(callee)||
+    arguments.iter().any(|arg|self.contains_borrow(arg)),
+   Expr::Integer(_)|Expr::Boolean(_)|Expr::String(_)=>false,
+  }
+ }
+ /// Actor state is a versioned transactional resource, not an ordinary
+ /// serializable parameter to an arbitrary external async operation.
+ fn contains_actor_state(expr:&Expr)->bool{
+  match expr{
+   Expr::Variable(name)=>name=="state",
+   Expr::Unary{operand,..}|Expr::Group(operand)|
+   Expr::Field{base:operand,..}=>Self::contains_actor_state(operand),
+   Expr::Binary{left,right,..}=>Self::contains_actor_state(left)||
+    Self::contains_actor_state(right),
+   Expr::Call{callee,arguments}=>Self::contains_actor_state(callee)||
+    arguments.iter().any(Self::contains_actor_state),
+   Expr::Integer(_)|Expr::Boolean(_)|Expr::String(_)=>false,
+  }
+ }
  fn expr(&mut self,expression:&Expr,consume:bool)->Kind{
   match expression{
    Expr::Integer(_)|Expr::Boolean(_)=>Kind::Copy,
@@ -58,6 +87,14 @@ impl Scanner{
       if self.bindings.values().any(|value|value.kind==Kind::Borrow&&!value.moved){
        self.diagnose("BorrowAcrossSuspend",
         "borrowed references cannot survive an await suspension");
+      }
+      if self.contains_borrow(operand){
+       self.diagnose("BorrowIntoAwait",
+        "await effect arguments cannot retain temporary or captured references");
+      }
+      if Self::contains_actor_state(operand){
+       self.diagnose("ActorStateAcrossSuspend",
+        "Actor state must be read into canonical owned values before await");
       }
       self.expr(operand,true);Kind::Owned
      }
@@ -186,6 +223,13 @@ mod tests{
  fn use_after_move(){
   let ast=parse("fn main() { let a:String = \"abc\"; let b = a; print(a); }").unwrap();
   assert!(check(&ast).iter().any(|error|error.code=="UseAfterMove"));
+ }
+ #[test]
+ fn rejects_temporaries_and_actor_state_captured_during_await(){
+  let borrowed=parse("async fn main() { let a:String=\"abc\"; await write(&a); }").unwrap();
+  assert!(check(&borrowed).iter().any(|e|e.code=="BorrowIntoAwait"));
+  let state=parse("async fn main() { await update(state.count); }").unwrap();
+  assert!(check(&state).iter().any(|e|e.code=="ActorStateAcrossSuspend"));
  }
  #[test]
  fn borrow_across_await(){
