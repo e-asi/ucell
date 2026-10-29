@@ -195,6 +195,15 @@ impl PlanMachine{
    outbox:outbox.clone(),fingerprint};
   Ok((machine,outbox))
  }
+ /// Correlation ID of the suspended await, if any. Restored Frames must
+ /// be built as ucell_coro::Frame::from_waiting rather than Frame::new.
+ pub fn pending_request_id(&self)->Option<u64>{
+  self.pending.map(|(request_id,_)|request_id)
+ }
+ /// True when a saved continuation must resume with Continue, not Start.
+ pub fn has_started(&self)->bool{
+  self.state>0||self.offset>0||self.pending.is_some()
+ }
  fn eval_as(&mut self,expr:&Expr,expected:FrameType)->Result<Value,String>{
   let value=self.eval(expr)?;
   if type_matches(&value,expected){return Ok(value);}
@@ -468,6 +477,24 @@ mod tests{
    Step::Waiting{..}));
   let bytes=machine.snapshot().unwrap();
   assert!(PlanMachine::restore(Arc::new(lower(new).unwrap()),&bytes).is_err());
+ }
+ #[test]
+ fn restored_plan_machine_works_in_resumed_waiting_frame(){
+  let ast=parse("async fn ask()->i64 { let n:i64=await fetch(); return n; }").unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!();};
+  let plan=Arc::new(lower(f).unwrap());
+  let (mut machine,_)=PlanMachine::new(plan.clone(),27,vec![]).unwrap();
+  let wanted=(27u64<<32)|1;
+  assert_eq!(machine.resume(Event::Start,&mut Budget::new(8)),
+   Step::Waiting{request_id:wanted});
+  let persisted=machine.snapshot().unwrap();
+  let (resumed,_)=PlanMachine::restore(plan,&persisted).unwrap();
+  assert_eq!(resumed.pending_request_id(),Some(wanted));
+  let code=Arc::new(CodeImage::new(1,[3;32],1,()));
+  let frame=Frame::from_waiting(code,resumed,wanted).unwrap();
+  let answer=encode(&Value::I64(29)).unwrap();
+  assert_eq!(frame.resume(Event::Reply{request_id:wanted,body:answer.clone()},8),
+   Ok(Step::Complete(answer)));
  }
  #[test]
  fn malformed_waiting_frame_rejected(){

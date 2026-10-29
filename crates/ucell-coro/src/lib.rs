@@ -47,6 +47,24 @@ impl Frame{
   Self{inner:Mutex::new(FrameState{status:Status::Ready,
    started:false,continuation:Box::new(continuation)}),code}
  }
+ /// Construct a Frame for a restored already-waiting continuation.
+ /// The caller must have validated the serialized frame and its pending ID
+ /// against the ORIGINAL pinned program plan, never just the state number.
+ pub fn from_waiting(
+  code:Arc<CodeImage>,continuation:impl Continuation,request_id:u64
+ )->Result<Self,ResumeError>{
+  if request_id==0{return Err(ResumeError::WrongEvent);}
+  Ok(Self{inner:Mutex::new(FrameState{
+   status:Status::Waiting(request_id),started:true,
+   continuation:Box::new(continuation)}),code})
+ }
+ /// Construct a previously yielded continuation. It may receive Continue,
+ /// but must not replay Start (which could duplicate a side effect).
+ pub fn from_yielded(code:Arc<CodeImage>,continuation:impl Continuation)->Self{
+  Self{inner:Mutex::new(FrameState{
+   status:Status::Ready,started:true,
+   continuation:Box::new(continuation)}),code}
+ }
  pub fn code_version(&self)->u64{self.code.version}
  pub fn status(&self)->Status{
   self.inner.lock().unwrap_or_else(|p|p.into_inner()).status
@@ -120,6 +138,16 @@ mod tests{
   assert_eq!(frame.resume(Event::Start,1),Ok(Step::Yield));
   assert_eq!(frame.resume(Event::Start,1),Err(ResumeError::WrongEvent));
   assert_eq!(frame.resume(Event::Continue,1),Ok(Step::Complete(vec![1])));
+ }
+ #[test]
+ fn restored_waiting_frame_accepts_correlated_reply_not_start(){
+  let image=Arc::new(CodeImage::new(1,[5;32],1,()));
+  let frame=Frame::from_waiting(image,Await{stage:1},8).unwrap();
+  assert_eq!(frame.resume(Event::Start,1),Err(ResumeError::WrongEvent));
+  assert_eq!(frame.resume(Event::Reply{request_id:9,body:vec![]},1),
+   Err(ResumeError::WrongEvent));
+  assert_eq!(frame.resume(Event::Reply{request_id:8,body:vec![7]},1),
+   Ok(Step::Complete(vec![7])));
  }
  #[test]
  fn waiting_frame_pins_old_code(){
