@@ -289,9 +289,10 @@ fn run(
   for event in events.iter(){
    if event.token()==WAKE{continue;}
    if event.token()==LISTENER{
-    // The listener socket may have a large ready backlog. Process a
-    // bounded batch before returning to existing clients.
-    for _ in 0..128{
+    // Drain accept readiness until WouldBlock or the configured connection
+    // cap. Returning after a fixed batch would strand pending connections
+    // on edge-triggered pollers when no second readable edge arrives.
+    loop{
      if sessions.len()>=max_connections{break;}
      let (stream,peer)=match listener.accept(){
       Ok(v)=>v,
@@ -358,6 +359,41 @@ mod tests{
    }
   }
   assert_eq!(&data,b"abcdefghijkl");
+  reactor.shutdown();
+ }
+ #[test]
+ fn queued_data_reaches_actor_after_temporary_mailbox_backpressure(){
+  use std::sync::atomic::{AtomicBool,Ordering};
+  let runtime=Runtime::new(1,8).unwrap();
+  let (tx,rx)=mpsc::sync_channel(32);
+  let blocked=Arc::new(AtomicBool::new(true));
+  let unlock=Arc::clone(&blocked);
+  let actor=runtime.spawn(1,move|event:ReadEvent,_|{
+   if matches!(event,ReadEvent::Accepted{..}){
+    while unlock.load(Ordering::Acquire){
+     std::thread::sleep(Duration::from_millis(1));
+    }
+   }
+   tx.send(event).unwrap();
+   ActorDecision::Continue
+  }).unwrap();
+  let mut reactor=TcpReadReactor::bind("127.0.0.1:0",actor,2,4,4).unwrap();
+  let mut socket=StdStream::connect(reactor.local_addr()).unwrap();
+  socket.write_all(b"0123456789abcdef").unwrap();
+  // During admission pressure the reactor is allowed to retain one
+  // chunk, but must not drop bytes or spin through unlimited reads.
+  std::thread::sleep(Duration::from_millis(50));
+  blocked.store(false,Ordering::Release);
+  assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+   ReadEvent::Accepted{..}));
+  let mut output=Vec::new();
+  while output.len()<16{
+   match rx.recv_timeout(Duration::from_secs(3)).unwrap(){
+    ReadEvent::Data{bytes,..}=>output.extend(bytes),
+    event=>panic!("unexpected event: {event:?}"),
+   }
+  }
+  assert_eq!(output,b"0123456789abcdef");
   reactor.shutdown();
  }
  #[test]
