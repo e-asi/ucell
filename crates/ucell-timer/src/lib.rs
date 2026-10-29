@@ -56,6 +56,16 @@ impl TimerService{
  }
  /// Timer callback does not block on mailbox capacity; accepted delivery is
  /// best-effort, and application must explicitly handle overload.
+ /// Native guest timer callbacks must carry a RetainReason::Timer pin.
+ /// PinnedCallback ensures that callback captures run their drop glue while
+ /// the original CodeImage is still loaded, even if the timer is cancelled.
+ pub fn schedule_pinned<F>(
+  &self,delay:Duration,pin:ucell_lifecycle::ImagePin,callback:F
+ )->Result<TimerId,TimerError>
+ where F:FnOnce()+Send+'static{
+  let protected=ucell_lifecycle::PinnedCallback::new(callback,pin);
+  self.schedule(delay,move||protected.run(|f|f()))
+ }
  pub fn schedule_send<M:Send+'static>(
   &self,delay:Duration,target:ActorRef<M>,message:M
  )->Result<TimerId,TimerError>{

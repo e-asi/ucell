@@ -14,3 +14,4 @@ ucellc-continuation = { path = "../ucellc-continuation" }
 ucell-lifecycle = { path = "../ucell-lifecycle" }
 ucell-abi = { path = "../ucell-abi" }
 ucell-native-async = { path = "../ucell-native-async" }
+ucell-timer = { path = "../ucell-timer" }

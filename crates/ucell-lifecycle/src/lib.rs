@@ -127,6 +127,12 @@ impl<F>PinnedCallback<F>{
   invoke(self.callback.as_ref().expect("callback alive"))
  }
  pub fn image_version(&self)->u64{self.guard.code.version}
+ /// Consume a callback while retaining its original image guard until both
+ /// the callback body AND its captured native drop glue have finished.
+ pub fn run<R>(mut self,call:impl FnOnce(F)->R)->R{
+  let callback=self.callback.take().expect("callback alive");
+  call(callback)
+ }
 }
 impl<F>Drop for PinnedCallback<F>{
  fn drop(&mut self){

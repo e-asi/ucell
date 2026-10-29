@@ -12,6 +12,7 @@ use ucell_coro::{Continuation, Event, Frame, ResumeError, Step};
 use ucell_abi::ActorHandle;
 use ucell_native_async::{NativeMachine,NativeOutbox};
 use ucell_runtime::{ActorDecision, ActorRef, Runtime, RuntimeError, SendError};
+use ucell_timer::{TimerId,TimerService,TimerError};
 use ucell_schema::Value;
 use ucellc_continuation::ContinuationPlan;
 
@@ -64,6 +65,17 @@ impl ReplyPort {
     }
     pub fn cancel(&self) -> Result<(), HostError> {
         self.address.try_send(Command::Cancel).map_err(admission)
+    }
+    /// Route an await timeout through the shared bounded timer service.
+    /// The resulting TimerId should be cancelled after a successful reply,
+    /// but a late timeout is also checked against the Frame's request ID.
+    pub fn schedule_timeout(
+        &self,timers:&TimerService,request_id:u64,delay:Duration
+    )->Result<TimerId,TimerError>{
+        let responder=self.clone();
+        timers.schedule(delay,move||{
+            let _=responder.timeout(request_id);
+        })
     }
 }
 pub struct AsyncSession {
