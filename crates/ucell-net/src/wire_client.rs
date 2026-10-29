@@ -74,8 +74,23 @@ impl ClientHandle{
     return Err(ClientError::Protocol(error));
    }
   };
-  if bytes.len()>MAX_REQUEST{
+  if let Err(error)=self.enqueue(bytes){
    self.shared.book.cancel(receipt.request_id);
+   return Err(error);
+  }
+  Ok(receipt)
+ }
+ /// Fire-and-forget canonical Wire message. The request ID is always
+ /// forced to zero and no pending CallBook slot or response is created.
+ /// Enqueue success is NOT a remote execution acknowledgment.
+ pub fn notify(&self,mut envelope:WireEnvelope)->Result<(),ClientError>{
+  envelope.request_id=0;
+  let bytes=wire_frames::encode(&envelope).map_err(ClientError::Protocol)?;
+  self.enqueue(bytes)
+ }
+ /// Common finite, nonblocking outbound admission for calls and events.
+ fn enqueue(&self,bytes:Vec<u8>)->Result<(),ClientError>{
+  if bytes.is_empty()||bytes.len()>MAX_REQUEST{
    return Err(ClientError::WriteBudget);
   }
   let size=bytes.len();
@@ -83,7 +98,6 @@ impl ClientHandle{
    Ordering::AcqRel,Ordering::Acquire,
    |used|used.checked_add(size).filter(|n|*n<=self.shared.limit_bytes)
   ).is_err(){
-   self.shared.book.cancel(receipt.request_id);
    return Err(ClientError::WriteBudget);
   }
   let result={
@@ -103,16 +117,13 @@ impl ClientHandle{
   };
   match result{
    Ok(())=>{
-    // Even if wake fails after admission, only the worker can free the
-    // accepted bytes. It will close the book on terminal exit.
     if self.shared.waker.wake().is_err(){
      self.shared.stopped.store(true,Ordering::Release);
     }
-    Ok(receipt)
+    Ok(())
    }
    Err(error)=>{
     self.shared.outstanding_bytes.fetch_sub(size,Ordering::AcqRel);
-    self.shared.book.cancel(receipt.request_id);
     Err(error)
    }
   }
@@ -316,10 +327,12 @@ fn run(
    if event.token()==WAKE{continue;}
    if event.token()!=SOCKET{continue;}
    if !connected&&(event.is_writable()||event.is_readable()||event.is_error()){
-    let failure=socket.take_error().ok().flatten();
-    if let Some(error)=failure{
-     let _=ready_tx.send(Err(error));
-     fatal=true;break;
+    match socket.take_error(){
+     Ok(Some(error))|Err(error)=>{
+      let _=ready_tx.send(Err(error));
+      fatal=true;break;
+     }
+     Ok(None)=>{},
     }
     match socket.peer_addr(){
      Ok(_)=>{
@@ -411,6 +424,29 @@ mod tests{
   assert_eq!(pending.wait(Duration::from_secs(1)),Err(CallError::Closed));
   assert_eq!(client.pending_calls(),0);
   assert_eq!(client.handle().pending_write_bytes(),0);
+  server.shutdown();
+ }
+ #[test]
+ fn fire_and_forget_notify_uses_no_pending_call_slot(){
+  let runtime=Runtime::new(2,8).unwrap();
+  let (tx,rx)=mpsc::sync_channel(2);
+  let actor=runtime.spawn(8,move|wire:RoutedWire,_|{
+   tx.send(wire.envelope.request_id).unwrap();
+   ActorDecision::Continue
+  }).unwrap();
+  let mut server=ActorWireServer::bind_routed(
+   &runtime,"127.0.0.1:0",actor,InboundLimits::default()
+  ).unwrap();
+  let mut client=WireClient::connect(server.local_addr(),ClientLimits::default())
+   .unwrap();
+  let msg=WireEnvelope{
+   actor_type_id:101,schema_version:1,handler_id:7,request_id:777,
+   arguments:Value::Record(BTreeMap::new())
+  };
+  client.handle().notify(msg).unwrap();
+  assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),0);
+  assert_eq!(client.pending_calls(),0);
+  client.shutdown();
   server.shutdown();
  }
  #[test]
