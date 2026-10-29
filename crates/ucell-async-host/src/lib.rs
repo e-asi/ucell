@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::Duration;
 use ucell_async_vm::{AwaitRequest, PlanMachine, RequestOutbox};
 use ucell_code_lifetime::CodeImage;
-use ucell_lifecycle::ImagePin;
+use ucell_lifecycle::{ImagePin,RetainReason};
 use ucell_coro::{Continuation, Event, Frame, ResumeError, Step};
 use ucell_abi::ActorHandle;
 use ucell_native_async::{NativeMachine,NativeOutbox};
@@ -20,6 +20,7 @@ use ucellc_continuation::ContinuationPlan;
 pub enum HostError {
     InvalidBudget,
     InvalidCapacity,
+    InvalidPinReason,
     Plan(String),
     Runtime(RuntimeError),
     MailboxFull,
@@ -120,6 +121,9 @@ pub fn spawn_native_pinned<F>(
 )->Result<AsyncSession,HostError>
 where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
 {
+    if pin.reason()!=RetainReason::Continuation{
+        return Err(HostError::InvalidPinReason);
+    }
     let code=Arc::clone(pin.code());
     let (machine,outbox)=NativeMachine::new(Arc::clone(&code),actor,type_id,initial_frame)
         .map_err(HostError::Plan)?;
@@ -151,6 +155,9 @@ pub fn spawn_pinned<F>(
 ) -> Result<AsyncSession, HostError>
 where F: Fn(AwaitRequest, ReplyPort) + Send + 'static,
 {
+    if pin.reason()!=RetainReason::Continuation{
+        return Err(HostError::InvalidPinReason);
+    }
     let code = Arc::clone(pin.code());
     let (machine,outbox)=PlanMachine::new(plan,instance,arguments)
         .map_err(HostError::Plan)?;

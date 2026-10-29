@@ -23,7 +23,7 @@ pub struct TimerService{shared:Arc<Shared>,worker:Option<JoinHandle<()>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct TimerId(pub u64);
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum TimerError{Full,Shutdown,DeadlineOverflow}
+pub enum TimerError{Full,Shutdown,DeadlineOverflow,InvalidPinReason}
 impl TimerService{
  pub fn start(capacity:usize)->Self{
   let shared=Arc::new(Shared{
@@ -63,6 +63,9 @@ impl TimerService{
   &self,delay:Duration,pin:ucell_lifecycle::ImagePin,callback:F
  )->Result<TimerId,TimerError>
  where F:FnOnce()+Send+'static{
+  if pin.reason()!=ucell_lifecycle::RetainReason::Timer{
+   return Err(TimerError::InvalidPinReason);
+  }
   let protected=ucell_lifecycle::PinnedCallback::new(callback,pin);
   self.schedule(delay,move||protected.run(|f|f()))
  }

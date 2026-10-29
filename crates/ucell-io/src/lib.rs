@@ -3,11 +3,11 @@
 //! Cancellation requests NEVER free an in-flight buffer until completion.
 use std::pin::Pin;
 use std::sync::{Mutex,MutexGuard};
-use ucell_lifecycle::ImagePin;
+use ucell_lifecycle::{ImagePin,RetainReason};
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct OpToken{pub slot:u64,pub generation:u64}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum OpError{Capacity,InvalidToken,Stale,NotReady}
+pub enum OpError{Capacity,InvalidToken,Stale,NotReady,InvalidPinReason}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum IoResult{Bytes(usize),Cancelled,Failed(i32)}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -38,6 +38,7 @@ impl OperationTable{
  /// completion. A cancellation REQUEST only marks the token; it does not
  /// free the buffer nor this pin until complete() confirms OS completion.
  pub fn begin_pinned(&self,bytes:Vec<u8>,pin:ImagePin)->Result<OpToken,OpError>{
+  if pin.reason()!=RetainReason::NativeIo{return Err(OpError::InvalidPinReason);}
   self.begin_internal(bytes,Some(pin))
  }
  fn begin_internal(&self,bytes:Vec<u8>,pin:Option<ImagePin>)->Result<OpToken,OpError>{
