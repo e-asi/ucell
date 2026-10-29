@@ -14,7 +14,7 @@ fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
  m.lock().unwrap_or_else(|e|e.into_inner())
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub enum GuestError{Rejected,Panicked,Schema(SchemaError),Wire(WireError),Version,Migration,ReplayConflict,ReplayResultUnavailable}
+pub enum GuestError{Rejected,Panicked,Schema(SchemaError),Wire(WireError),Version,Migration,ReplayConflict,ReplayResultUnavailable,StateConflict,RevisionExhausted}
 impl From<SchemaError> for GuestError{
  fn from(e:SchemaError)->Self{Self::Schema(e)}
 }
@@ -75,29 +75,78 @@ impl ReplayWindow{
   });
  }
 }
+/// Owned state snapshot and optimistic commit fence for async Actor work.
+/// No Actor-local references, raw native pointers or mutable state borrows
+/// cross an await boundary. The resume turn MUST commit using the same
+/// Actor mailbox rather than writing the old snapshot unconditionally.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct StateTicket{
+ pub release_id:[u8;32],
+ pub actor_type_id:u128,
+ pub schema_version:u32,
+ pub revision:u64,
+ pub snapshot:Vec<u8>,
+}
 struct CellState{
  program:Arc<GuestProgram>,
  value:Value,
+ revision:u64,
  replay:ReplayWindow,
 }
 pub struct ProgramCell{inner:Mutex<CellState>}
 impl ProgramCell{
  pub fn new(program:Arc<GuestProgram>,value:Value)->Result<Self,GuestError>{
   let value=program.schema.materialize(&value)?;
-  Ok(Self{inner:Mutex::new(CellState{program,value,replay:ReplayWindow::new()})})
+  Ok(Self{inner:Mutex::new(CellState{program,value,revision:1,replay:ReplayWindow::new()})})
  }
  pub fn version(&self)->u64{lock(&self.inner).program.code.version}
  pub fn snapshot(&self)->Result<Vec<u8>,GuestError>{
   Ok(encode(&lock(&self.inner).value)?)
  }
- fn dispatch(&self,actor:ActorId,inbound:&Inbound)->Result<Value,GuestError>{
+ pub fn snapshot_ticket(&self)->Result<StateTicket,GuestError>{
+  let cell=lock(&self.inner);
+  Ok(StateTicket{
+   release_id:cell.program.code.release_id,
+   actor_type_id:cell.program.schema.type_id,
+   schema_version:cell.program.schema.version,
+   revision:cell.revision,
+   snapshot:encode(&cell.value)?,
+  })
+ }
+ /// Compare-and-swap against BOTH original code identity and state
+ /// revision, on the same lock used for guest handler/migration turns.
+ /// This is invoked from the Actor's mailbox Commit command.
+ fn commit_ticket(&self,ticket:&StateTicket,new_value:&Value)->Result<u64,GuestError>{
   let mut cell=lock(&self.inner);
+  if cell.revision!=ticket.revision||
+   cell.program.code.release_id!=ticket.release_id||
+   cell.program.schema.type_id!=ticket.actor_type_id||
+   cell.program.schema.version!=ticket.schema_version{
+   return Err(GuestError::StateConflict);
+  }
+  // Ensure ticket bytes describe the exact original snapshot, not just a
+  // guessed revision. Corrupt or forged tickets cannot overwrite state.
+  if encode(&cell.value)?!=ticket.snapshot{
+   return Err(GuestError::StateConflict);
+  }
+  let revision=cell.revision.checked_add(1).ok_or(GuestError::RevisionExhausted)?;
+  let candidate=cell.program.schema.materialize(new_value)?;
+  cell.value=candidate;
+  cell.revision=revision;
+  Ok(revision)
+ }
+ fn dispatch(&self,actor:ActorId,inbound:&Inbound)->Result<Value,GuestError>{
+  if let Inbound::Commit(ticket,value)=inbound{
+   return self.commit_ticket(ticket,value).map(Value::U64);
+  }
+  let mut cell=lock(&self.inner);
+  let next_revision=cell.revision.checked_add(1).ok_or(GuestError::RevisionExhausted)?;
   // Snapshot version and adapt the incoming message *under the very same*
   // exclusive cell lock that guards migrations and native handler execution.
   // A send racing with an upgrade is interpreted by the actual execution
   // version, never by the version observed by the sender.
   let fingerprint=match inbound{
-   Inbound::Raw(_)=>None,
+   Inbound::Raw(_)|Inbound::Commit(..)=>None,
    Inbound::Wire(wire,_) if wire.request_id==0=>None,
    Inbound::Wire(wire,_)=>{
     // Hash the complete canonical request (including Actor type, handler ID
@@ -113,6 +162,7 @@ impl ProgramCell{
   };
   let message=match inbound{
    Inbound::Raw(value)=>value.clone(),
+   Inbound::Commit(..)=>unreachable!("handled under the Actor lock"),
    Inbound::Wire(wire,registry)=>registry.adapt_to_guest(
     wire,cell.program.schema.version,cell.program.schema.type_id
    ).map_err(GuestError::Wire)?,
@@ -131,6 +181,7 @@ impl ProgramCell{
    Some(encode(&response)?.len())
   }else{None};
   cell.value=committed;
+  cell.revision=next_revision;
   if let (Some((id,digest)),Some(size))=(fingerprint,encoded_response){
    cell.replay.remember(id,digest,&response,size);
   }
@@ -142,6 +193,7 @@ impl ProgramCell{
  where F:FnOnce(&Value)->Result<Value,GuestError>{
   let mut cell=lock(&self.inner);
   if cell.program.code.version==target.code.version{return Ok(());}
+  let revision=cell.revision.checked_add(1).ok_or(GuestError::RevisionExhausted)?;
   if cell.program.schema.type_id!=target.schema.type_id||
    target.schema.version<cell.program.schema.version{
    return Err(GuestError::Version);
@@ -153,24 +205,27 @@ impl ProgramCell{
   // Both the state and handler/code snapshot become visible together.
   let old=std::mem::replace(&mut cell.program,target);
   cell.value=candidate;
+  cell.revision=revision;
   drop(old);
   Ok(())
  }
  pub fn migrate_additive(&self,target:Arc<GuestProgram>)->Result<(),GuestError>{
   let mut cell=lock(&self.inner);
   if cell.program.code.version==target.code.version{return Ok(());}
+  let revision=cell.revision.checked_add(1).ok_or(GuestError::RevisionExhausted)?;
   if target.schema.version<cell.program.schema.version{
    return Err(GuestError::Version);
   }
   let next=cell.program.schema.adapt(&target.schema,&cell.value)?;
   target.schema.validate(&next)?;
   let old=std::mem::replace(&mut cell.program,target);
-  cell.value=next;drop(old);Ok(())
+  cell.value=next;cell.revision=revision;drop(old);Ok(())
  }
 }
 enum Inbound{
  Raw(Value),
  Wire(WireEnvelope,Arc<WireRegistry>),
+ Commit(StateTicket,Value),
 }
 struct Envelope{
  message:Inbound,
@@ -179,7 +234,7 @@ struct Envelope{
 fn raw_error(error:SendError<Envelope>)->SendError<Value>{
  let message=match error{
   SendError::Full(env)=>return SendError::Full(match env.message{
-   Inbound::Raw(value)=>value,Inbound::Wire(..)=>unreachable!("raw sender envelope")
+   Inbound::Raw(value)=>value,Inbound::Wire(..)|Inbound::Commit(..)=>unreachable!("raw sender envelope")
   }),
   SendError::Closed(env)=>return SendError::Closed(match env.message{
    Inbound::Raw(value)=>value,Inbound::Wire(..)=>unreachable!("raw sender envelope")
@@ -202,6 +257,27 @@ impl VersionedActorRef{
  pub fn id(&self)->ActorId{self.address.id()}
  pub fn version(&self)->u64{self.cell.version()}
  pub fn snapshot(&self)->Result<Vec<u8>,GuestError>{self.cell.snapshot()}
+ pub fn snapshot_ticket(&self)->Result<StateTicket,GuestError>{
+  self.cell.snapshot_ticket()
+ }
+ /// Applies an async result only if no message handler or hot migration
+ /// changed state since the ticket. The commit turn participates in the
+ /// Actor mailbox order. Blocking call: external threads only.
+ pub fn commit_ticket(
+  &self,ticket:StateTicket,candidate:Value,timeout:Duration
+ )->Result<u64,CallError>{
+  let (tx,rx)=mpsc::sync_channel(1);
+  self.address.try_send(Envelope{
+   message:Inbound::Commit(ticket,candidate),reply:Some(tx)
+  }).map_err(Self::admission_error)?;
+  match rx.recv_timeout(timeout){
+   Ok(Ok(Value::U64(revision)))=>Ok(revision),
+   Ok(Ok(_))=>Err(CallError::Guest(GuestError::Rejected)),
+   Ok(Err(error))=>Err(CallError::Guest(error)),
+   Err(mpsc::RecvTimeoutError::Timeout)=>Err(CallError::Timeout),
+   Err(mpsc::RecvTimeoutError::Disconnected)=>Err(CallError::Closed),
+  }
+ }
  pub fn send(&self,message:Value)->Result<(),SendError<Value>>{
   self.address.try_send(Envelope{message:Inbound::Raw(message),reply:None})
    .map_err(raw_error)
@@ -333,6 +409,38 @@ mod tests{
   let fresh=WireEnvelope{request_id:10,..old};
   assert_eq!(actor.call_wire(fresh,wire_registry,Duration::from_secs(2)),
    Ok(Value::I64(8)));
+ }
+ #[test]
+ fn async_state_ticket_rejects_stale_message_and_upgrade_commits(){
+  let runtime=Runtime::new(2,8).unwrap();
+  let actor=spawn(&runtime,32,program(1),
+   Value::Record(BTreeMap::from([(1,Value::I64(10))]))).unwrap();
+  let ticket=actor.snapshot_ticket().unwrap();
+  assert_eq!(decode(&ticket.snapshot).unwrap(),
+   Value::Record(BTreeMap::from([(1,Value::I64(10))])));
+  actor.call(Value::I64(1),Duration::from_secs(2)).unwrap();
+  let stale=Value::Record(BTreeMap::from([(1,Value::I64(999))]));
+  assert_eq!(actor.commit_ticket(ticket,stale,Duration::from_secs(2)),
+   Err(CallError::Guest(GuestError::StateConflict)));
+  let ticket=actor.snapshot_ticket().unwrap();
+  actor.migrate_additive(program(2)).unwrap();
+  let stale=Value::Record(BTreeMap::from([(1,Value::I64(999))]));
+  assert_eq!(actor.commit_ticket(ticket,stale,Duration::from_secs(2)),
+   Err(CallError::Guest(GuestError::StateConflict)));
+  assert_eq!(actor.call(Value::I64(2),Duration::from_secs(2)),Ok(Value::I64(13)));
+ }
+ #[test]
+ fn async_state_ticket_commits_once_in_the_actor_mailbox(){
+  let runtime=Runtime::new(2,8).unwrap();
+  let actor=spawn(&runtime,32,program(1),
+   Value::Record(BTreeMap::from([(1,Value::I64(0))]))).unwrap();
+  let ticket=actor.snapshot_ticket().unwrap();
+  let new=Value::Record(BTreeMap::from([(1,Value::I64(44))]));
+  assert_eq!(actor.commit_ticket(ticket.clone(),new.clone(),Duration::from_secs(2)),
+   Ok(ticket.revision+1));
+  assert_eq!(actor.commit_ticket(ticket,new,Duration::from_secs(2)),
+   Err(CallError::Guest(GuestError::StateConflict)));
+  assert_eq!(actor.call(Value::I64(1),Duration::from_secs(2)),Ok(Value::I64(45)));
  }
  #[test]
  fn message_boundary_migration(){
