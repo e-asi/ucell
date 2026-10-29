@@ -1,16 +1,32 @@
 //! Portable nonblocking TCP echo/event-loop spike via mio.
 //! This is not yet a bespoke IOCP/epoll OpToken/buffer-lifecycle implementation.
 use mio::net::{TcpListener,TcpStream};
-use mio::{Events,Interest,Poll,Token};
+use mio::{Events,Interest,Poll,Token,Waker};
 use std::collections::{HashMap,VecDeque};
 use std::io::{self,Read,Write};
 use std::net::{SocketAddr,ToSocketAddrs};
 use std::sync::atomic::{AtomicBool,Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 const LISTENER:Token=Token(0);
+const WAKE:Token=Token(usize::MAX);
 const MAX_BATCH:usize=1024;
 const SCRATCH:usize=8192;
 
+/// A thread-safe handle for immediate event-loop shutdown, including
+/// when Poll is blocked waiting for OS readiness.
+#[derive(Clone)]
+pub struct ServerControl{
+ stopped:Arc<AtomicBool>,
+ waker:Arc<Waker>,
+}
+impl ServerControl{
+ pub fn stop(&self)->io::Result<()>{
+  self.stopped.store(true,Ordering::Release);
+  self.waker.wake()
+ }
+ pub fn is_stopped(&self)->bool{self.stopped.load(Ordering::Acquire)}
+}
 struct Connection{
  stream:TcpStream,
  queued:VecDeque<u8>,
@@ -18,6 +34,7 @@ struct Connection{
 }
 pub struct EchoServer{
  poll:Poll,
+ control:ServerControl,
  listener:TcpListener,
  sessions:HashMap<Token,Connection>,
  next_token:usize,
@@ -35,10 +52,13 @@ impl EchoServer{
   let poll=Poll::new()?;
   let mut listener=TcpListener::bind(address)?;
   poll.registry().register(&mut listener,LISTENER,Interest::READABLE)?;
-  Ok(Self{poll,listener,sessions:HashMap::new(),next_token:1,
+  let waker=Arc::new(Waker::new(poll.registry(),WAKE)?);
+  let control=ServerControl{stopped:Arc::new(AtomicBool::new(false)),waker};
+  Ok(Self{poll,control,listener,sessions:HashMap::new(),next_token:1,
    max_connections,max_queued_bytes})
  }
  pub fn local_addr(&self)->io::Result<SocketAddr>{self.listener.local_addr()}
+ pub fn control(&self)->ServerControl{self.control.clone()}
  pub fn connections(&self)->usize{self.sessions.len()}
  fn accept(&mut self)->io::Result<()>{
   loop{
@@ -105,13 +125,24 @@ impl EchoServer{
   }
   Ok(())
  }
- /// Runs until stop is set. TCP resources are owned by Host, not a guest
- /// code image, and can survive future hot-swap of a guest handler.
+ /// Runs with the explicit control handle, using a blocking OS poll
+ /// instead of timer-based stop checks. ServerControl::stop() wakes it.
+ pub fn run(&mut self)->io::Result<()>{
+  self.event_loop(None)
+ }
+ /// Compatibility API for applications with an existing external flag.
+ /// The flag has no Waker, so a short timeout still bounds stop latency.
  pub fn run_until(&mut self,stop:&AtomicBool)->io::Result<()>{
+  self.event_loop(Some(stop))
+ }
+ fn event_loop(&mut self,external_stop:Option<&AtomicBool>)->io::Result<()>{
   let mut events=Events::with_capacity(MAX_BATCH);
-  while !stop.load(Ordering::Acquire){
-   self.poll.poll(&mut events,Some(Duration::from_millis(50)))?;
+  while !self.control.is_stopped()&&
+   !external_stop.is_some_and(|flag|flag.load(Ordering::Acquire)){
+   let timeout=external_stop.map(|_|Duration::from_millis(50));
+   self.poll.poll(&mut events,timeout)?;
    for event in events.iter(){
+    if event.token()==WAKE{continue;}
     if event.token()==LISTENER{self.accept()?;}
     else{self.service(event.token(),event.is_readable(),event.is_writable())?;}
    }
@@ -126,6 +157,15 @@ impl EchoServer{
 mod tests{
  use super::*;
  use std::{net::TcpStream as StdStream,sync::Arc,thread};
+ #[test]
+ fn control_handle_wakes_idle_blocking_poller(){
+  let mut server=EchoServer::bind("127.0.0.1:0",2,4096).unwrap();
+  let control=server.control();
+  let worker=thread::spawn(move||server.run());
+  control.stop().unwrap();
+  worker.join().unwrap().unwrap();
+  assert!(control.is_stopped());
+ }
  #[test]
  fn echo_and_shutdown(){
   let mut server=EchoServer::bind("127.0.0.1:0",10,65536).unwrap();
