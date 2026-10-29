@@ -21,3 +21,4 @@ ucell-async-vm = { path = "../ucell-async-vm" }
 ucellc-continuation = { path = "../ucellc-continuation" }
 ucell-runtime = { path = "../ucell-runtime" }
 ucell-abi = { path = "../ucell-abi" }
+ucell-inbox = { path = "../ucell-inbox" }
