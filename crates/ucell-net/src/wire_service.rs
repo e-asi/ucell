@@ -172,11 +172,13 @@ impl ActorWireServer{
  /// No blocking cancellation from an Actor handler; invoke on a Host
  /// control thread. Callback/Actor state is owned outside this service.
  pub fn shutdown(&mut self){
-  // Admission is stopped before closing the OS worker. Already running
-  // handlers may finish, but queued ReadEvents are abandoned lock-free.
+  // Stop Actor admission, join the socket thread, then stop the retry
+  // thread. Only then clear all owned frame buffers, leaving no handler
+  // or kernel event able to publish another inbound session.
   self.reader.close();
   self.reactor.shutdown();
   self.retry.shutdown();
+  lock(&self.ingress).clear_after_shutdown();
  }
 }
 impl Drop for ActorWireServer{
@@ -242,6 +244,22 @@ mod tests{
   }
   assert!(rx.recv_timeout(Duration::from_millis(30)).is_err());
   server.shutdown();
+ }
+ #[test]
+ fn shutdown_clears_ingress_sessions_and_memory_counters(){
+  let runtime=Runtime::new(2,8).unwrap();
+  let target=runtime.spawn(8,|_wire:WireEnvelope,_|ActorDecision::Continue).unwrap();
+  let mut server=ActorWireServer::bind_mailbox(
+   &runtime,"127.0.0.1:0",target,InboundLimits::default()
+  ).unwrap();
+  let peer=TcpStream::connect(server.local_addr()).unwrap();
+  // A remote TCP accept may still be enqueued when shutdown begins.
+  server.shutdown();
+  assert_eq!(server.ingress_stats().connections,0);
+  assert_eq!(server.ingress_stats().pending_decoded_bytes,0);
+  assert_eq!(server.ingress_stats().incomplete_frame_bytes,0);
+  assert_eq!(server.ingress_stats().pending_closes,0);
+  drop(peer);
  }
  #[test]
  fn fully_wired_server_handles_fragmented_frames_without_external_retry_setup(){

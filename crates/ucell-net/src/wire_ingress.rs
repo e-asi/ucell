@@ -215,6 +215,15 @@ impl WireIngress{
   self.incomplete_bytes-=session.incomplete_bytes;
   Some(session)
  }
+ /// Release all in-memory decoded and partial-frame buffers AFTER
+ /// the owning Reactor and source ReadEvent Actor have stopped.
+ /// This never sends Close commands: kernel sockets are already gone.
+ pub fn clear_after_shutdown(&mut self){
+  self.sessions.clear();
+  self.close_pending.clear();
+  self.queued_bytes=0;
+  self.incomplete_bytes=0;
+ }
  pub fn connections(&self)->usize{self.sessions.len()}
  pub fn pending_closes(&self)->usize{self.close_pending.len()}
  pub fn needs_retry(&self)->bool{
