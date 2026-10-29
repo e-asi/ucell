@@ -103,14 +103,16 @@ impl WriteHandle{
   // AFTER leaving the queue-admission mutex, never inside the lock.
   let accepted={
    let guard=self.shared.commands.lock().unwrap_or_else(|p|p.into_inner());
-   match guard.as_ref(){
+   if self.shared.stopped.load(Ordering::Acquire){
+    Err((SubmitError::Closed,command))
+   }else{match guard.as_ref(){
     None=>Err((SubmitError::Closed,command)),
     Some(channel)=>match channel.try_send(command){
      Ok(())=>Ok(()),
      Err(TrySendError::Full(command))=>Err((SubmitError::Full,command)),
      Err(TrySendError::Disconnected(command))=>Err((SubmitError::Closed,command)),
     },
-   }
+   }}
   };
   if let Err((error,command))=accepted{
    drop(command);
@@ -419,8 +421,16 @@ fn run(mut poll:Poll,rx:Receiver<Command>,shared:Arc<Shared>,max_conn:usize){
   }
   fail_connection(&shared,conn,-1);
  }
- // Every accepted but unprocessed submission must be completed, so its
- // pinned native buffer and code image are not leaked on reactor stop.
+ // Seal new admissions BEFORE draining accepted commands. Without
+ // this fence, a producer can enqueue a new OpToken after our final
+ // try_recv() and leak the native CodeImage pin forever.
+ let sender={
+  let mut admission=shared.commands.lock().unwrap_or_else(|e|e.into_inner());
+  shared.stopped.store(true,Ordering::Release);
+  admission.take()
+ };
+ drop(sender);
+ // Every accepted but unprocessed submission must be completed.
  while let Ok(command)=rx.try_recv(){
   match command{
    Command::Write(_,token,sink)=>settle(
@@ -513,6 +523,17 @@ mod tests{
    IoResult::Bytes(size));
   reactor.shutdown();
   assert!(registry.reclaim(release));
+ }
+ #[test]
+ fn stopped_write_reactor_rejects_fresh_registration(){
+  let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+  let client=StdTcpStream::connect(listener.local_addr().unwrap()).unwrap();
+  let (_peer,_)=listener.accept().unwrap();
+  let mut reactor=TcpWriteReactor::start(2,4,4).unwrap();
+  let handle=reactor.handle();
+  reactor.shutdown();
+  assert!(matches!(handle.register(client),Err(SubmitError::Closed)));
+  assert_eq!(handle.active(),0);
  }
  #[test]
  fn pinned_nonblocking_socket_write_completes_and_releases_code(){

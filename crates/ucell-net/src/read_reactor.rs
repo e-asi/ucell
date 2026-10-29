@@ -69,14 +69,16 @@ impl ReadHandle{
  fn submit(&self,command:Command)->Result<(),ReadError>{
   let admitted={
    let guard=self.shared.commands.lock().unwrap_or_else(|e|e.into_inner());
-   match guard.as_ref(){
+   if self.shared.stopped.load(Ordering::Acquire){
+    Err(ReadError::Closed)
+   }else{match guard.as_ref(){
     None=>Err(ReadError::Closed),
     Some(sender)=>match sender.try_send(command){
      Ok(())=>Ok(()),
      Err(TrySendError::Full(_))=>Err(ReadError::Full),
      Err(TrySendError::Disconnected(_))=>Err(ReadError::Closed),
     },
-   }
+   }}
   };
   admitted?;
   // After successful admission, wake failure is not a rejection:
@@ -404,9 +406,16 @@ fn run(
    }
   }
  }
+ // Close command admission before the final drain. A stopped reactor
+ // must never report successful control submission to a dead thread.
+ let sender={
+  let mut admission=shared.commands.lock().unwrap_or_else(|e|e.into_inner());
+  shared.stopped.store(true,Ordering::Release);
+  admission.take()
+ };
+ drop(sender);
  for (_,mut conn) in sessions.drain(){let _=pause(&poll,&mut conn);}
- while rx.try_recv().is_ok(){}
- shared.stopped.store(true,Ordering::Release);
+ while rx.try_recv().is_ok(){};
 }
 #[cfg(test)]
 mod tests{
