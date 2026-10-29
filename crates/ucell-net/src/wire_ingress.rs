@@ -193,6 +193,86 @@ mod tests{
    arguments:Value::Record(BTreeMap::from([(1,Value::I64(7))]))}
  }
  #[test]
+ fn versioned_actor_receives_old_wire_messages_across_live_migration(){
+  use ucell_app::{self,GuestError,GuestProgram};
+  use ucell_code_lifetime::CodeImage;
+  use ucell_schema::{Schema,Field,Kind,decode};
+  use std::sync::mpsc::SyncSender;
+  fn program(version:u32,committed:SyncSender<i64>)->Arc<GuestProgram>{
+   let mut fields=vec![Field{id:1,name:"counter".into(),
+    kind:Kind::I64,default:None}];
+   if version>1{
+    fields.push(Field{id:2,name:"active".into(),kind:Kind::Bool,
+     default:Some(Value::Bool(true))});
+   }
+   Arc::new(GuestProgram::new(
+    Arc::new(CodeImage::new(
+     version as u64,[version as u8;32],version,()
+    )),
+    Schema{type_id:42,version,fields},
+    move|_actor,state,message|{
+     let Value::Record(args)=message else{return Err(GuestError::Rejected)};
+     if args.get(&0)!=Some(&Value::U64(7)){
+      return Err(GuestError::Rejected);
+     }
+     let Some(Value::I64(delta))=args.get(&1) else{
+      return Err(GuestError::Rejected);
+     };
+     let Value::Record(fields)=state else{return Err(GuestError::Rejected)};
+     let Some(Value::I64(value))=fields.get_mut(&1) else{
+      return Err(GuestError::Rejected);
+     };
+     *value=value.checked_add(*delta).ok_or(GuestError::Rejected)?;
+     committed.send(*value).map_err(|_|GuestError::Rejected)?;
+     Ok(Value::I64(*value))
+    }
+   ).unwrap())
+  }
+  let runtime=Runtime::new(4,8).unwrap();
+  let (committed,results)=mpsc::sync_channel(8);
+  let actor=ucell_app::spawn(
+   &runtime,16,program(1,committed.clone()),
+   Value::Record(BTreeMap::from([(1,Value::I64(0))]))
+  ).unwrap();
+  let registry=Arc::new(WireRegistry::new());
+  registry.register(42,7,Schema{type_id:42,version:1,
+   fields:vec![Field{id:1,name:"delta".into(),kind:Kind::I64,default:None}]
+  }).unwrap();
+  registry.register(42,7,Schema{type_id:42,version:2,
+   fields:vec![
+    Field{id:1,name:"delta".into(),kind:Kind::I64,default:None},
+    Field{id:2,name:"notify".into(),kind:Kind::Bool,
+     default:Some(Value::Bool(false))}
+   ]
+  }).unwrap();
+  let shared=Arc::new(Mutex::new(None::<WireIngress>));
+  let sink=Arc::clone(&shared);
+  let network_actor=runtime.spawn(16,move|event:ReadEvent,_|{
+   sink.lock().unwrap().as_mut().unwrap().on_event(event).unwrap();
+   ActorDecision::Continue
+  }).unwrap();
+  let mut server=crate::read_reactor::TcpReadReactor::bind_credit_controlled(
+   "127.0.0.1:0",network_actor,4,4096,16
+  ).unwrap();
+  *shared.lock().unwrap()=Some(
+   WireIngress::new_versioned(server.handle(),actor.clone(),registry,4,32).unwrap()
+  );
+  let mut client=TcpStream::connect(server.local_addr()).unwrap();
+  let old=wire(1);
+  client.write_all(&wire_frames::encode(&old).unwrap()).unwrap();
+  assert_eq!(results.recv_timeout(Duration::from_secs(2)).unwrap(),7);
+  actor.migrate_additive(program(2,committed)).unwrap();
+  let next=WireEnvelope{request_id:2,..old};
+  client.write_all(&wire_frames::encode(&next).unwrap()).unwrap();
+  assert_eq!(results.recv_timeout(Duration::from_secs(2)).unwrap(),14);
+  let Value::Record(state)=decode(&actor.snapshot().unwrap()).unwrap() else{
+   panic!("expected Actor Record")
+  };
+  assert_eq!(state.get(&1),Some(&Value::I64(14)));
+  assert_eq!(state.get(&2),Some(&Value::Bool(true)));
+  server.shutdown();
+ }
+ #[test]
  fn framed_actor_messages_cross_real_credit_controlled_tcp(){
   let runtime=Runtime::new(2,8).unwrap();
   let (tx,rx)=mpsc::sync_channel(8);
