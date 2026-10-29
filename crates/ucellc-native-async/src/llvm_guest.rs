@@ -326,7 +326,10 @@ fn publish(
  if outputs.iter().any(|&(ptr,bytes)|!bytes.is_empty()&&unsafe{(*ptr).ptr.is_null()}){
   return GuestStatus::Invalid as i32;
  }
- let payload_regions=outputs.map(|(ptr,bytes)|{
+ // from_fn borrows indexed Copy descriptors; unlike Array::map, it
+ // does NOT consume outputs, which is still needed by the copy pass.
+ let payload_regions:[Option<(usize,usize)>;3]=std::array::from_fn(|i|{
+  let (ptr,bytes)=outputs[i];
   let address=unsafe{(*ptr).ptr} as usize;
   region(address,bytes.len())
  });
@@ -444,6 +447,8 @@ mod tests{
   assert!(source.contains("(*ptr).ptr.is_null()"));
   assert!(source.contains("fn overlaps("));
   assert!(source.contains("payload_regions"));
+  assert!(source.contains("std::array::from_fn"));
+  assert!(!source.contains("payload_regions=outputs.map"));
   assert!(source.contains("descriptor_size"));
   assert!(source.contains("GuestStatus::Invalid as i32"));
   assert!(!source.contains("for (ptr,bytes) in outputs{"));
