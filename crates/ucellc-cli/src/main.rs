@@ -24,6 +24,8 @@ fn usage()->String{
   ucellc async-build input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
   ucellc async-direct-generate input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
   ucellc async-direct-build input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
+  ucellc async-llvm-generate input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
+  ucellc async-llvm-build input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
   ucellc actor-check-upgrade OLD.cer NEW.cer ACTOR FROM_VERSION TO_VERSION
 
 Build requires clang on PATH. The LLVM async core supports a restricted i64/u64/bool profile; it is not yet a Guest ABI library."
@@ -103,6 +105,28 @@ fn async_project(input:&Path,qualified:&str,version:u32,output:&Path,direct:bool
   qualified,version,output.display());
  Ok(())
 }
+/// Emit a complete experimental native GuestAsyncV1 cdylib project: direct
+/// LLVM native execution core, C ABI Rust bridge and clang link script.
+fn llvm_guest_project(input:&Path,qualified:&str,version:u32,output:&Path)->Result<(),String>{
+ let ast=program(input)?;
+ let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize()
+  .map_err(|e|format!("ucell workspace root: {e}"))?;
+ let project=ucellc_native_async::generate_llvm_guest(&ast,qualified,version,&root)
+  .map_err(|e|e.0)?;
+ fs::create_dir_all(output.join("src")).map_err(|e|e.to_string())?;
+ fs::write(output.join("Cargo.toml"),project.generated.cargo_toml)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("src/lib.rs"),project.generated.source)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("build.rs"),project.build_script)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("machine.ll"),project.llvm_ir)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("async-schema.txt"),project.generated.description)
+  .map_err(|e|e.to_string())?;
+ println!("generated direct LLVM asynchronous Guest project: {}",output.display());
+ Ok(())
+}
 fn go()->Result<(),String>{
  let args:Vec<String>=env::args().collect();
  if args.len()<3 {return Err(usage());}
@@ -124,6 +148,19 @@ fn go()->Result<(),String>{
    println!("compatible upgrade {} -> {}",result.old_version,result.new_version);
    for (id,name) in result.added_fields{println!("added field #{id}: {name}");}
    for name in result.added_handlers{println!("added handler: {name}");}
+  }
+  "async-llvm-generate"|"async-llvm-build"=>{
+   if args.len()!=6{return Err(usage());}
+   let version=args[4].parse::<u32>().map_err(|e|e.to_string())?;
+   let output=Path::new(&args[5]);
+   llvm_guest_project(input,&args[3],version,output)?;
+   if op=="async-llvm-build"{
+    let status=Command::new("cargo").arg("build").arg("--release")
+     .arg("--manifest-path").arg(output.join("Cargo.toml"))
+     .status().map_err(|e|format!("cannot launch cargo: {e}"))?;
+    if !status.success(){return Err(format!("LLVM native Guest build failed: {status}"));}
+    println!("LLVM native Guest built in {}/target/release",output.display());
+   }
   }
   "async-generate"|"async-build"|"async-direct-generate"|"async-direct-build"=>{
    if args.len()!=6{return Err(usage());}
