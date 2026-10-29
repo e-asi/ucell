@@ -39,10 +39,9 @@ fn checked_output(bytes:&[u8],written:usize)->Result<Vec<u8>,String>{
  Ok(bytes[..written].to_vec())
 }
 fn next_capacity(current:usize,written:usize)->Result<usize,String>{
+ if written<=current{return Ok(current);}
  let next=written.max(current.saturating_mul(2));
- if next>MAX_BYTES||next<=current{
-  return Err("native async output exceeds supported size".into());
- }
+ if next>MAX_BYTES{return Err("native async output exceeds supported size".into());}
  Ok(next)
 }
 fn decode_effect(bytes:&[u8],request_id:u64)->Result<AwaitRequest,String>{
@@ -141,9 +140,16 @@ impl NativeMachine{
     )}
    })}.map_err(|e|format!("native async dispatch: {e:?}"))?;
    if status==GuestStatus::BufferTooSmall as i32{
-    frame_cap=next_capacity(frame_cap,next_out.written)?;
-    effect_cap=next_capacity(effect_cap,effect_out.written)?;
-    reply_cap=next_capacity(reply_cap,result_out.written)?;
+    let next_frame_cap=next_capacity(frame_cap,next_out.written)?;
+    let next_effect_cap=next_capacity(effect_cap,effect_out.written)?;
+    let next_reply_cap=next_capacity(reply_cap,result_out.written)?;
+    if next_frame_cap==frame_cap&&next_effect_cap==effect_cap&&
+     next_reply_cap==reply_cap{
+     return Err("guest requested growth without reporting required size".into());
+    }
+    frame_cap=next_frame_cap;
+    effect_cap=next_effect_cap;
+    reply_cap=next_reply_cap;
     continue;
    }
    if status!=GuestStatus::Ok as i32{
@@ -193,7 +199,9 @@ impl NativeMachine{
 }
 impl Continuation for NativeMachine{
  fn resume(&mut self,event:Event,budget:&mut Budget)->Step{
-  if !budget.poll(){return Step::Yield;}
+  // Never transition a Waiting frame into Ready while silently discarding
+  // its correlated reply. A zero budget is a protocol error, not Yield.
+  if !budget.poll(){return Step::Failed("native async resume budget is zero".into());}
   self.native_resume(event).unwrap_or_else(Step::Failed)
  }
  fn on_cancel(&mut self){
