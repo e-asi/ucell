@@ -127,3 +127,32 @@ are not yet implemented. Tests, compiles and benchmarks are deferred.
 Provisional C/C++ native guest interop is available in
 `include/ucell_guest_abi.h`; see `docs/native-abi-c-interop.md`.
 The header has not been conformance-tested across toolchains.
+
+
+## Direct async native compiler and durable effect journal (prototype)
+
+The new ucellc-async-mir pass emits typed, explicit frame/await transitions.
+The direct native scalar backend generates compiled Rust state-machine
+GuestAsyncV1 code, not the older AOT-packaged interpreter:
+
+    cargo run -p ucellc -- emit-async-mir examples/continuations/native-source.cer
+    cargo run -p ucellc -- async-direct-generate examples/continuations/native-source.cer Work 1 target/cer-direct-work
+
+Final-gate example scripts (not executed):
+
+    bash scripts/cer-direct-async-linux.sh
+    ./scripts/cer-direct-async-windows.ps1
+
+The new ucell-inbox provides durable per-request Prepared -> IntentLogged ->
+Committed records. The Actor async Host checkpoint barrier flushes the
+waiting frame and intent BEFORE executing an external side effect, and
+persists the response BEFORE Guest resume. It replays committed responses
+instead of redispatching effects after a restart. IntentLogged requests
+without a response are uncertain and MUST be reconciled externally.
+
+ReleaseManager exposes separate durable new-spawn and old-release restore
+entry points for both source and native continuations. Durable Actor IDs
+must be stable and fenced; Runtime-local ActorId slots are not durable keys.
+
+Important: this is NOT globally exactly-once, secure against disk rollback,
+or a finished native LLVM backend. No intermediate builds/tests were run.

@@ -52,3 +52,23 @@ the final continuation/IO/timer event. A restricted .cer async fn/handler
 can now generate a Rust cdylib that embeds a checked continuation plan,
 but DOES NOT compile async flow into direct LLVM native code. This
 implementation has not been compiled/tested and is not production-ready.
+
+
+## Typed native async and durable inbox checkpoint
+
+ucellc-async-mir now defines a restricted typed intermediate form with
+definite-initialization checks and resume transition validation. The
+ucellc-native-async direct backend emits compiled Rust match(state)
+branches and owned canonical frame serialization; no original parser or
+interpreter is linked into a directly generated guest. Direct LLVM async
+Guest ABI lowering remains incomplete.
+
+ucell-inbox is a conservative append+fsync local journal and the async
+Host now supports durable waiting-frame/intent/response checkpoints.
+ReleaseManager may start new work only against the active signed release;
+it can reattach committed/pending work against an old retained image,
+replaying already committed replies but never blindly reissuing uncertain
+effects. This is NOT a distributed exactly-once protocol.
+
+Early scalar MIR/LLVM now also supports typed u64 checked arithmetic and
+unsigned ordering. No compiled/tested evidence is available yet.

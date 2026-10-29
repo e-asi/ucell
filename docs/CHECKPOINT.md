@@ -236,3 +236,85 @@ per the explicit source-first workflow.
 - This header has NOT been compiled on MSVC/Clang/GCC yet; ABI layout and
   safety conformance gates remain open.
 - Last source commit before this checkpoint: 16437e9a4277418f144803b4fda8d2ae787ba6e4.
+
+
+## Development checkpoint: typed async MIR, direct native scalar state machine,
+## durable Actor request inbox and restart-safe resumed frames
+
+Source-only implementation added in this cycle:
+
+1. Async event lifecycle correctness:
+   - Frame tracks whether Start has already run. Start cannot replay after
+     Yield or after restored suspension; an initial Continue is rejected.
+   - PlanMachine preserves the pending request correlation on a mismatched
+     reply and validates timeout IDs.
+   - Frame::from_waiting/from_yielded create resumed frames with the correct
+     scheduler state, rather than treating them as new invocations.
+   - Source and native frames carry provisional exact compiler-plan hashes.
+     These are NOT stable, interoperable authentication signatures.
+
+2. New ucellc-async-mir:
+   - Explicit typed slots, checked expressions, statements and await edges;
+     definite local initialization and stage-by-stage resume bindings.
+   - ucellc emit-async-mir exposes the plan. Original async Rust interpreter
+     backend checks the MIR before native guest generation.
+   - ucellc-native-async direct.rs emits a real statically compiled Rust
+     match(state) GuestAsyncV1 without embedding the .cer source/AST
+     parser/interpreter. Commands async-direct-generate/build.
+   - Dedicated Linux/Windows source-only signed native DLL/SO scenarios:
+     scripts/cer-direct-async-{linux.sh,windows.ps1}.
+   - This is native Rust state-machine codegen, NOT final direct LLVM async.
+
+3. New ucell-inbox append-only per-Actor journal:
+   - Stable persistent Actor durable_id:u128 and incarnation:u64, never
+     the reused process-local ActorId slot.
+   - Canonical saved waiting frames, signed release IDs, per-request digests.
+   - Prepared / IntentLogged / Committed transitions with append+fsync
+     before publication. IntentLogged is explicitly Uncertain on crash.
+   - Duplicate committed requests return their saved results. No unsafe
+     auto-repeat of an external effect after a crash.
+   - 1 MiB payload cap and 64 MiB log cap; hash-chained corruption checks.
+     Entire-prefix/suffix rollback, multi-process locking, directory fsync
+     and adversarial file replacement are NOT yet solved.
+
+4. Durable effect barrier across the actual Actor scheduler:
+   - Continuation::checkpoint and Frame::checkpoint_waiting return
+     canonical owned bytes only after Step::Waiting commits.
+   - ucell-async-host spawn_durable_pinned/spawn_durable_native_pinned
+     first persist waiting-frame + dispatch-intent, THEN invoke effect.
+   - Reply is persisted BEFORE Guest state-machine resumption.
+   - spawn_durable_restored_pinned and native counterpart restore the
+     ORIGINAL pinned signed CodeImage, validate release + exact frame and
+     replay committed replies without re-submitting external I/O.
+   - Uncertain effects require external idempotency or reconciliation.
+   - ReleaseManager has active-only durable spawn and retained-old-release
+     durable resume APIs for source and native guests.
+
+5. Scalar compiler fixes:
+   - Early MIR and textual LLVM support typed checked u64 literals,
+     variables, arithmetic, unsigned comparisons and unsigned division.
+   - Signed i64 logic keeps signed arithmetic and comparisons; no silent
+     reinterpretation of signed expressions.
+   - Existing basic scalar function call signatures remain incomplete;
+     full cross-function typed ABI and interprocedural effects pending.
+
+6. Important acceptance status:
+   - ALL code is still source-only. No cargo build, fmt, clippy, unit tests,
+     Windows/Linux native demo, sanitizers, fuzzers or performance benchmarks
+     were executed in this phase at the user's explicit request.
+   - This is not a complete language or production-ready hot update/runtime.
+   - CI workflow remains manual-only; PR #1 remains Draft, main untouched.
+
+Next engineering implementation sequence:
+A. Direct LLVM state-machine ABI lowering from typed async MIR, all
+   ownership/region/borrow checks and precise native drop glue.
+B. Stable, cross-compiler frame fingerprints, schema migration and
+   message/catalog compatibility for suspended calls across deployments.
+C. Real Windows IOCP and Linux epoll operations with completion/cancel
+   fencing, TLS/HTTP/WS, load testing and native safety auditing.
+D. Authenticated distributed transport, durable owner_epoch/consensus,
+   protected high-watermarks, replay/storage cleanup/compaction and
+   external idempotency contracts.
+E. Full stdlib, generics, package manager, LSP/debugger, benchmarks.
+F. Only at the final explicit gate: compile/test everything, resolve ALL
+   errors, fuzz/conformance/upgrade torture and performance regression.
