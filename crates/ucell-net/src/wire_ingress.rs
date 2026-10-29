@@ -447,7 +447,8 @@ mod tests{
    .unwrap().with_memory_limits(bytes,bytes*2).unwrap();
   ingress.sessions.insert(9,Session{
    decoder:WireDecoder::new(),
-   pending:VecDeque::from([(frame.clone(),bytes)]),queued_bytes:bytes,
+   pending:VecDeque::from([(frame.clone(),bytes)]),
+   queued_bytes:bytes,incomplete_bytes:0,
    credit_outstanding:false,closed:true,
   });
   ingress.queued_bytes=bytes;
