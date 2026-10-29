@@ -93,10 +93,10 @@ impl Lower<'_>{
     // Coerce ONLY a nonnegative literal; never re-evaluate an expression.
     if left.ty!=right.ty{
      if left.ty==FrameType::U64&&
-      matches!(right.expression,Expression::I64(n) if n>=0){
+      matches!(&right.expression,Expression::I64(n) if *n>=0){
       right=self.expr(right,Some(FrameType::U64))?;
      }else if right.ty==FrameType::U64&&
-      matches!(left.expression,Expression::I64(n) if n>=0){
+      matches!(&left.expression,Expression::I64(n) if *n>=0){
       left=self.expr(left,Some(FrameType::U64))?;
      }
     }

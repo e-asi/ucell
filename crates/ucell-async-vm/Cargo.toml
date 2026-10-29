@@ -10,3 +10,4 @@ ucell-coro = { path = "../ucell-coro" }
 ucell-schema = { path = "../ucell-schema" }
 ucellc-parser = { path = "../ucellc-parser" }
 ucell-code-lifetime = { path = "../ucell-code-lifetime" }
+sha2 = "0.10"

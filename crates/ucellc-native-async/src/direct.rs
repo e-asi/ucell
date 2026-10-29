@@ -7,6 +7,7 @@ use std::path::Path;
 use ucellc_async_mir::{Action,Exit,Expression,FunctionMir,TypedExpr};
 use ucellc_continuation::FrameType;
 use crate::{Error,Generated};
+use sha2::{Digest,Sha256};
 
 type Result<T>=std::result::Result<T,Error>;
 fn type_name(t:FrameType)->&'static str{
@@ -98,6 +99,8 @@ pub fn generate(
   return Err(Error("direct native backend supports <=256 states/slots".into()));
  }
  let mut code=String::new();
+ let identity:[u8;32]=Sha256::digest(format!("{mir:?}").as_bytes()).into();
+ writeln!(code,"const FRAME_ID:[u8;32]={identity:?};").unwrap();
  writeln!(code,"const TYPE_ID:u128={type_id}u128;").unwrap();
  writeln!(code,"const SCHEMA_VERSION:u32={version};").unwrap();
  code.push_str(DIRECT_PREAMBLE);
@@ -132,7 +135,8 @@ pub fn generate(
  code.push_str("(instance,0u32,slots)\n} else if event.kind==ASYNC_EVENT_REPLY || event.kind==ASYNC_EVENT_TIMEOUT {\n");
  code.push_str("let saved=decode(&input(frame)?).map_err(|e|format!(\"invalid stored frame: {e:?}\"))?;\n");
  code.push_str("let Value::Record(record)=saved else{return Err(\"stored frame must be Record\".into());};\n");
- code.push_str("if record.len()!=4{return Err(\"wrong stored frame layout\".into());}\n");
+ code.push_str("if record.len()!=5{return Err(\"wrong stored frame layout\".into());}\n");
+ code.push_str("if record.get(&5)!=Some(&Value::Bytes(FRAME_ID.to_vec())){return Err(\"native frame plan fingerprint mismatch\".into());}\n");
  code.push_str("let Some(Value::U64(instance))=record.get(&1) else{return Err(\"no stored instance\".into());};\n");
  code.push_str("let Some(Value::U64(state))=record.get(&2) else{return Err(\"no stored state\".into());};\n");
  code.push_str("let Some(Value::Record(slots))=record.get(&3) else{return Err(\"no stored locals\".into());};\n");
@@ -186,7 +190,7 @@ pub fn generate(
    Exit::Await{callee,arguments,request_ordinal,next_state,..}=>{
     let args=arguments.iter().map(|arg|value_expr(arg,&mir.slots)).collect::<Result<Vec<_>>>()?;
     writeln!(code,"let request_id=((instance as u64)<<32)|{request_ordinal}u64;").unwrap();
-    writeln!(code,"let next=Value::Record(BTreeMap::from([(1,Value::U64(instance as u64)),(2,Value::U64({next_state}u64)),(3,Value::Record(slots)),(4,Value::U64(request_id))]));").unwrap();
+    writeln!(code,"let next=Value::Record(BTreeMap::from([(1,Value::U64(instance as u64)),(2,Value::U64({next_state}u64)),(3,Value::Record(slots)),(4,Value::U64(request_id)),(5,Value::Bytes(FRAME_ID.to_vec()))]));").unwrap();
     writeln!(code,"let effect=Value::Record(BTreeMap::from([(1,Value::Text({callee:?}.into())),(2,Value::Array(vec![{}]))]));",args.join(",")).unwrap();
     code.push_str("return Ok(Outcome::waiting(encode(&next).map_err(|e|format!(\"{e:?}\"))?,encode(&effect).map_err(|e|format!(\"{e:?}\"))?,request_id));\n");
    }

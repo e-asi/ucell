@@ -7,6 +7,7 @@ use ucell_coro::{Budget,Continuation,Event,Step};
 use ucell_schema::{decode,encode,Value};
 use ucellc_continuation::{verify,ContinuationPlan,FrameType};
 use ucellc_parser::{Expr,Statement};
+use sha2::{Digest,Sha256};
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct AwaitRequest{
@@ -61,6 +62,7 @@ pub struct PlanMachine{
  pending:Option<(u64,Option<u32>)>,
  instance:u32,
  outbox:RequestOutbox,
+ fingerprint:[u8;32],
 }
 impl PlanMachine{
  pub fn new(
@@ -86,8 +88,9 @@ impl PlanMachine{
    locals.insert(slot.name.clone(),value);
   }
   let outbox=RequestOutbox(Arc::new(Mutex::new(None)));
+  let fingerprint:[u8;32]=Sha256::digest(format!("{plan:?}").as_bytes()).into();
   Ok((Self{plan,locals,state:0,offset:0,pending:None,instance,
-   outbox:outbox.clone()},outbox))
+   outbox:outbox.clone(),fingerprint},outbox))
  }
  /// Canonical, pointer-free continuation snapshot. Frame layout:
  /// {1: instance,2: state,3: statement_offset,4: slot_id -> value,
@@ -118,6 +121,7 @@ impl PlanMachine{
    (3,Value::U64(self.offset as u64)),
    (4,Value::Record(locals)),
    (5,pending),
+   (6,Value::Bytes(self.fingerprint.to_vec())),
   ]));
   encode(&frame).map_err(|e|format!("encode continuation: {e:?}"))
  }
@@ -130,7 +134,11 @@ impl PlanMachine{
   verify(&plan).map_err(|e|e.0)?;
   let value=decode(bytes).map_err(|e|format!("decode continuation: {e:?}"))?;
   let Value::Record(root)=value else{return Err("frame root must be Record".into());};
-  if root.len()!=5{return Err("invalid continuation frame fields".into());}
+  if root.len()!=6{return Err("invalid continuation frame fields".into());}
+  let fingerprint:[u8;32]=Sha256::digest(format!("{plan:?}").as_bytes()).into();
+  if root.get(&6)!=Some(&Value::Bytes(fingerprint.to_vec())){
+   return Err("continuation execution plan fingerprint mismatch".into());
+  }
   let number=|id:u32|match root.get(&id){
    Some(Value::U64(n))=>Ok(*n),
    _=>Err(format!("frame field #{id} must be U64")),
@@ -183,7 +191,8 @@ impl PlanMachine{
    _=>return Err("invalid pending frame value".into()),
   };
   let outbox=RequestOutbox(Arc::new(Mutex::new(None)));
-  let machine=Self{plan,locals,state,offset,pending,instance,outbox:outbox.clone()};
+  let machine=Self{plan,locals,state,offset,pending,instance,
+   outbox:outbox.clone(),fingerprint};
   Ok((machine,outbox))
  }
  fn eval_as(&mut self,expr:&Expr,expected:FrameType)->Result<Value,String>{
@@ -446,6 +455,19 @@ mod tests{
    request_id:((19u64)<<32)|1,body:result.clone()
   },&mut Budget::new(10));
   assert_eq!(completed,Step::Complete(result));
+ }
+ #[test]
+ fn refuses_same_shape_frame_with_changed_execution_plan(){
+  let first=parse("async fn work(n:i64)->i64 { let x:i64=await fetch(n); return x; }").unwrap();
+  let second=parse("async fn work(n:i64)->i64 { let x:i64=await fetch(n); return x+1; }").unwrap();
+  let Item::Function(old)=&first.items[0] else{panic!();};
+  let Item::Function(new)=&second.items[0] else{panic!();};
+  let (mut machine,_)=PlanMachine::new(Arc::new(lower(old).unwrap()),3,
+   vec![Value::I64(5)]).unwrap();
+  assert!(matches!(machine.resume(Event::Start,&mut Budget::new(10)),
+   Step::Waiting{..}));
+  let bytes=machine.snapshot().unwrap();
+  assert!(PlanMachine::restore(Arc::new(lower(new).unwrap()),&bytes).is_err());
  }
  #[test]
  fn malformed_waiting_frame_rejected(){
