@@ -123,3 +123,7 @@ The compiler-emitted native crate remains an AOT-packaged interpreter
 over a restricted ContinuationPlan. Direct LLVM async generation,
 real OS IOCP/epoll integration and complete async Actor state migration
 are not yet implemented. Tests, compiles and benchmarks are deferred.
+
+Provisional C/C++ native guest interop is available in
+`include/ucell_guest_abi.h`; see `docs/native-abi-c-interop.md`.
+The header has not been conformance-tested across toolchains.

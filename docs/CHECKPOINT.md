@@ -224,3 +224,15 @@ per the explicit source-first workflow.
 6. Implement durable Actor replay/inbox and multi-node consensus/fencing.
 7. Only at final verification gate: compile, fix all errors, run all
    conformance, upgrade, fuzz, sanitizer, soak and performance checks.
+
+## C/C++ Guest ABI interop source checkpoint
+
+- Added include/ucell_guest_abi.h matching the provisional Rust
+  synchronous GuestV1 and optional GuestAsyncV1 ABI tables.
+- Includes fixed-width structs, request/step status tags, exported symbols,
+  C/C++ linkage, size/offset assertions for 64-bit targets.
+- Resolved C namespace collision by naming typedefs ucell_guest_v1_table
+  and ucell_guest_async_v1_table separately from exported function names.
+- This header has NOT been compiled on MSVC/Clang/GCC yet; ABI layout and
+  safety conformance gates remain open.
+- Last source commit before this checkpoint: 16437e9a4277418f144803b4fda8d2ae787ba6e4.
