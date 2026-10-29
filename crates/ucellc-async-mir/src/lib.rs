@@ -238,35 +238,147 @@ pub fn lower_plan(plan:&ContinuationPlan)->Result<FunctionMir>{
  verify(&result)?;
  Ok(result)
 }
+/// Validate *arbitrary* typed MIR before code generation. Optimization
+/// passes and hand-built IR must never bypass definite initialization,
+/// return typing or scalar operator semantics.
 pub fn verify(ir:&FunctionMir)->Result<()>{
- if ir.states.is_empty(){return fail("async MIR has no state");}
+ if ir.states.is_empty()||ir.states.len()>4096||ir.slots.len()>4096{
+  return fail("invalid async MIR state/slot bounds");
+ }
  if ir.parameter_count>ir.slots.len(){return fail("async parameter count exceeds frame slots");}
- let mut ids=HashSet::new();
+ let mut slots=HashMap::<u32,(FrameType,u32)>::new();
  let mut names=HashSet::new();
- for (id,name,_,state) in &ir.slots{
-  if *id==0||!ids.insert(*id)||!names.insert(name)||
-   *state as usize>=ir.states.len(){
+ for (idx,(id,name,kind,born)) in ir.slots.iter().enumerate(){
+  if *id==0||name.is_empty()||!names.insert(name.clone())||
+   slots.insert(*id,(*kind,*born)).is_some()||
+   *born as usize>=ir.states.len(){
    return fail("invalid or duplicated async frame slot");
   }
+  if idx<ir.parameter_count&&*born!=0{
+   return fail("all async parameters must be present in state 0");
+  }
  }
- for (i,state) in ir.states.iter().enumerate(){
-  if state.id as usize!=i{return fail("noncanonical async resume state");}
+ fn check_expr(
+  value:&Expression,slots:&HashMap<u32,(FrameType,u32)>,
+  initialized:&HashSet<u32>,depth:usize
+ )->Result<FrameType>{
+  if depth>128{return fail("typed async expression nesting limit exceeded");}
+  match value{
+   Expression::I64(_)=>Ok(FrameType::I64),
+   Expression::U64(_)=>Ok(FrameType::U64),
+   Expression::Bool(_)=>Ok(FrameType::Bool),
+   Expression::Text(_)=>Ok(FrameType::String),
+   Expression::Slot(id)=>{
+    if !initialized.contains(id){return fail(format!("use of uninitialized slot {id}"));}
+    slots.get(id).map(|(ty,_)|*ty)
+     .ok_or_else(||Error(format!("unknown typed async slot {id}")))
+   }
+   Expression::Unary{operator,operand}=>{
+    let ty=check_expr(operand,slots,initialized,depth+1)?;
+    match (operator.as_str(),ty){
+     ("-",FrameType::I64)=>Ok(FrameType::I64),
+     ("!",FrameType::Bool)=>Ok(FrameType::Bool),
+     _=>fail("invalid typed MIR unary operator or operand kind"),
+    }
+   }
+   Expression::Binary{operator,left,right}=>{
+    let lhs=check_expr(left,slots,initialized,depth+1)?;
+    let rhs=check_expr(right,slots,initialized,depth+1)?;
+    if lhs!=rhs{return fail("typed MIR binary operands must have the same kind");}
+    match operator.as_str(){
+     "+"|"-"|"*"|"/"|"%" if matches!(lhs,FrameType::I64|FrameType::U64)=>
+      Ok(lhs),
+     "=="|"!="=>Ok(FrameType::Bool),
+     "<"|"<="|">"|">=" if matches!(lhs,FrameType::I64|FrameType::U64)=>
+      Ok(FrameType::Bool),
+     "&&"|"||" if lhs==FrameType::Bool=>Ok(FrameType::Bool),
+     _=>fail("invalid typed MIR binary operator or operand kind"),
+    }
+   }
+  }
+ }
+ fn check_typed(
+  value:&TypedExpr,slots:&HashMap<u32,(FrameType,u32)>,
+  initialized:&HashSet<u32>
+ )->Result<()>{
+  if check_expr(&value.expression,slots,initialized,0)?!=value.ty{
+   return fail("typed MIR annotation disagrees with expression type");
+  }
+  Ok(())
+ }
+ let mut initialized=HashSet::new();
+ for (id,_,_,_) in ir.slots.iter().take(ir.parameter_count){
+  initialized.insert(*id);
+ }
+ for (index,state) in ir.states.iter().enumerate(){
+  if state.id as usize!=index{return fail("noncanonical async resume state");}
+  if index==0&&state.resume_slot.is_some(){
+   return fail("initial state cannot resume from a pending await");
+  }
   if let Some(slot)=state.resume_slot{
-   let Some((_,_,_,created))=ir.slots.iter().find(|(id,_,_,_)|*id==slot) else{
+   let Some((_,born))=slots.get(&slot) else{
     return fail("unknown resume destination slot");
    };
-   if *created!=state.id{return fail("result slot must be born in resumed state");}
+   if *born!=state.id||initialized.contains(&slot){
+    return fail("resume slot must be newly introduced in resumed state");
+   }
+   initialized.insert(slot);
+  }
+  for (position,action) in state.actions.iter().enumerate(){
+   match action{
+    Action::Assign{slot,value}=>{
+     let Some((kind,born))=slots.get(slot) else{
+      return fail("assignment to undeclared async frame slot");
+     };
+     if *born>state.id{return fail("assignment before slot introduction");}
+     check_typed(value,&slots,&initialized)?;
+     if value.ty!=*kind{return fail("async assignment has wrong declared type");}
+     initialized.insert(*slot);
+    }
+    Action::Return(value)=>{
+     if position+1!=state.actions.len(){
+      return fail("unreachable instructions after typed async return");
+     }
+     match (value,ir.result){
+      (Some(value),Some(result))=>{
+       check_typed(value,&slots,&initialized)?;
+       if value.ty!=result{return fail("async return type mismatch");}
+      }
+      (None,None)=>{},
+      _=>return fail("missing or unexpected typed async return value"),
+     }
+    }
+   }
   }
   match &state.exit{
-   Exit::Await{request_ordinal,next_state,result_slot,..}=>{
-    if (*next_state as usize)!=i+1||*request_ordinal!=state.id+1||
-     i+1>=ir.states.len()||
-     ir.states[i+1].resume_slot!=*result_slot{
+   Exit::Await{callee,arguments,request_ordinal,next_state,result_slot}=>{
+    if callee.is_empty()||callee.len()>256||arguments.len()>64{
+     return fail("invalid effect callee or argument arity");
+    }
+    if state.actions.iter().any(|op|matches!(op,Action::Return(_))){
+     return fail("typed return cannot precede a pending await");
+    }
+    for arg in arguments{check_typed(arg,&slots,&initialized)?;}
+    if *next_state as usize!=index+1||*request_ordinal!=state.id+1||
+     index+1>=ir.states.len()||
+     ir.states[index+1].resume_slot!=*result_slot{
      return fail("broken typed async await transition");
     }
    }
-   Exit::Complete if i+1!=ir.states.len()=>return fail("premature async state completion"),
-   Exit::Complete=>{},
+   Exit::Complete=>{
+    if index+1!=ir.states.len(){return fail("premature async state completion");}
+    if ir.result.is_some()&&
+     !matches!(state.actions.last(),Some(Action::Return(Some(_)))){
+     return fail("non-unit async function must return a typed value");
+    }
+   }
+  }
+  // No frame may cross an await while containing a declared but
+  // uninitialized local. Native bridge snapshots all born frame slots.
+  for (id,(_,born)) in &slots{
+   if *born<=state.id&&!initialized.contains(id){
+    return fail(format!("uninitialized slot {id} across async state boundary"));
+   }
   }
  }
  Ok(())
@@ -379,6 +491,27 @@ mod tests{
   let a=lower(a).unwrap();let b=lower(b).unwrap();
   assert_eq!(fingerprint(&a).unwrap(),fingerprint(&a).unwrap());
   assert_ne!(fingerprint(&a).unwrap(),fingerprint(&b).unwrap());
+ }
+ #[test]
+ fn verifier_rejects_manually_built_uninitialized_slot_reads(){
+  let ast=parse("async fn run(n:i64)->i64 { let r:i64=n+1; return r; }").unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!();};
+  let mut mir=lower(f).unwrap();
+  let Action::Assign{value,..}=&mut mir.states[0].actions[0] else{panic!();};
+  value.expression=Expression::Slot(2);
+  assert!(verify(&mir).is_err());
+ }
+ #[test]
+ fn verifier_rejects_forged_expression_types_and_bad_returns(){
+  let ast=parse("async fn run(n:i64)->i64 { let r:i64=n+1; return r; }").unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!();};
+  let mut ir=lower(f).unwrap();
+  let Action::Assign{value,..}=&mut ir.states[0].actions[0] else{panic!();};
+  value.ty=FrameType::Bool;
+  assert!(verify(&ir).is_err());
+  let mut ir=lower(f).unwrap();
+  ir.states[0].actions.pop();
+  assert!(verify(&ir).is_err());
  }
  #[test]
  fn rejects_undeclared_local_and_nested_awaits(){
