@@ -209,7 +209,7 @@ fn close_session(
 fn run(
  mut poll:Poll,mut listener:TcpListener,actor:ActorRef<ReadEvent>,
  rx:Receiver<Command>,shared:Arc<Shared>,
- max_connections:usize,max_chunk:usize
+ max_connections:usize,max_chunk:usize,credit_controlled:bool
 ){
  let mut events=Events::with_capacity(EVENT_BATCH);
  let mut sessions=HashMap::<u64,Connection>::new();
@@ -235,8 +235,11 @@ fn run(
     }
     Ok(Command::Resume(id))=>{
      if let Some(conn)=sessions.get_mut(&id){
+      // Ignore stale resume commands for a connection that already
+      // entered terminal close/EOF processing. Do not rearm its socket.
+      if conn.closing{continue;}
       conn.paused=false;
-      if conn.pending.is_none()&&!conn.closing{
+      if conn.pending.is_none(){
        if arm(&poll,conn).is_err(){failed_actor=true;break;}
        ready.insert(id);
       }
@@ -479,6 +482,43 @@ mod tests{
   }
   assert_eq!(received,b"12345678");
   reactor.shutdown();
+ }
+ #[test]
+ fn actor_gets_ordered_data_then_eof_after_explicit_read_credits(){
+  let runtime=Runtime::new(2,8).unwrap();
+  let (tx,rx)=mpsc::sync_channel(8);
+  let actor=runtime.spawn(8,move|event:ReadEvent,_|{
+   tx.send(event).unwrap();ActorDecision::Continue
+  }).unwrap();
+  let mut server=TcpReadReactor::bind_credit_controlled(
+   "127.0.0.1:0",actor,2,3,8
+  ).unwrap();
+  let handle=server.handle();
+  let mut client=StdStream::connect(server.local_addr()).unwrap();
+  let id=match rx.recv_timeout(Duration::from_secs(2)).unwrap(){
+   ReadEvent::Accepted{connection,..}=>connection,
+   event=>panic!("expected accepted, got {event:?}"),
+  };
+  client.write_all(b"abcdef").unwrap();
+  client.shutdown(std::net::Shutdown::Write).unwrap();
+  let mut bytes=Vec::new();
+  loop{
+   handle.resume(id).unwrap();
+   match rx.recv_timeout(Duration::from_secs(2)).unwrap(){
+    ReadEvent::Data{connection,bytes:data}=>{
+     assert_eq!(connection,id);
+     bytes.extend(data);
+    }
+    ReadEvent::Closed{connection,os_error}=>{
+     assert_eq!(connection,id);
+     assert_eq!(os_error,None);
+     break;
+    }
+    event=>panic!("unexpected {event:?}"),
+   }
+  }
+  assert_eq!(bytes,b"abcdef");
+  server.shutdown();
  }
  #[test]
  fn stopped_reactor_rejects_more_close_commands(){
