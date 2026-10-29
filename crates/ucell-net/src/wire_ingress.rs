@@ -11,6 +11,8 @@ use ucell_wire::{WireEnvelope,WireRegistry};
 use crate::read_reactor::{ReadError,ReadEvent,ReadHandle};
 use crate::wire_frames::{WireDecoder,self};
 use crate::wire_routed::{RoutedWire,WireReplyPort};
+use crate::wire_replies::ReplyStatus;
+use ucell_schema::Value;
 const DEFAULT_PER_CONNECTION_BYTES:usize=2*ucell_wire::MAX_FRAME;
 const DEFAULT_TOTAL_QUEUED_BYTES:usize=32*ucell_wire::MAX_FRAME;
 const DEFAULT_TOTAL_INCOMPLETE_BYTES:usize=16*ucell_wire::MAX_FRAME;
@@ -38,6 +40,7 @@ enum Sink{
  Mailbox(ActorRef<WireEnvelope>),
  Versioned(VersionedActorRef,Arc<WireRegistry>),
  Routed(ActorRef<RoutedWire>,ReadHandle),
+ VersionedRouted(VersionedActorRef,Arc<WireRegistry>,ReadHandle),
 }
 impl Sink{
  fn try_send(&self,connection:u64,frame:WireEnvelope)
@@ -52,6 +55,18 @@ impl Sink{
      SendError::Full(message)=>SendError::Full(message.envelope),
      SendError::Closed(message)=>SendError::Closed(message.envelope),
      SendError::RuntimeStopped(message)=>SendError::RuntimeStopped(message.envelope),
+    })
+   }
+   Self::VersionedRouted(actor,registry,handle)=>{
+    let port=WireReplyPort::for_request(handle.clone(),connection,&frame);
+    actor.try_send_wire_with_callback(frame,Arc::clone(registry),move|outcome|{
+     // A bounded socket enqueue only. The Actor state lock is already
+     // released; failures never mutate the committed Actor state.
+     let (status,value)=match outcome{
+      Ok(value)=>(ReplyStatus::Ok,value),
+      Err(_)=>(ReplyStatus::GuestFailure,Value::Null),
+     };
+     let _=port.send(status,value);
     })
    }
   }
@@ -137,6 +152,24 @@ impl WireIngress{
   if max_sessions==0||max_pending_per_connection==0{return Err(Error::Capacity);}
   Ok(Self{
    downstream:Sink::Routed(downstream,handle.clone()),handle,
+   sessions:HashMap::new(),close_pending:HashSet::new(),
+   max_sessions,max_pending:max_pending_per_connection,
+   max_connection_bytes:DEFAULT_PER_CONNECTION_BYTES,
+   max_total_bytes:DEFAULT_TOTAL_QUEUED_BYTES,queued_bytes:0,
+   max_incomplete_bytes:DEFAULT_TOTAL_INCOMPLETE_BYTES,incomplete_bytes:0,
+   partial_timeout:Duration::from_secs(10),expired_frames:0,
+   handshake_timeout:Duration::from_secs(15),expired_handshakes:0,
+  })
+ }
+ /// Directly invoke a hot-upgradable Actor AND send its result to the
+ /// source connection without blocking the Actor scheduler.
+ pub fn new_versioned_routed(
+  handle:ReadHandle,actor:VersionedActorRef,registry:Arc<WireRegistry>,
+  max_sessions:usize,max_pending_per_connection:usize
+ )->Result<Self,Error>{
+  if max_sessions==0||max_pending_per_connection==0{return Err(Error::Capacity);}
+  Ok(Self{
+   downstream:Sink::VersionedRouted(actor,registry,handle.clone()),handle,
    sessions:HashMap::new(),close_pending:HashSet::new(),
    max_sessions,max_pending:max_pending_per_connection,
    max_connection_bytes:DEFAULT_PER_CONNECTION_BYTES,

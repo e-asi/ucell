@@ -56,6 +56,7 @@ enum Target{
  Mailbox(ActorRef<WireEnvelope>),
  Routed(ActorRef<RoutedWire>),
  Versioned(VersionedActorRef,Arc<WireRegistry>),
+ VersionedRouted(VersionedActorRef,Arc<WireRegistry>),
 }
 struct Route{
  ingress:Arc<Mutex<WireIngress>>,
@@ -89,6 +90,14 @@ impl ActorWireServer{
   registry:Arc<WireRegistry>,limits:InboundLimits
  )->io::Result<Self>{
   Self::bind_inner(runtime,address,Target::Versioned(target,registry),limits)
+ }
+ /// Invoke a hot-upgradable Actor and return a correlated reply to
+ /// the original client without blocking any Actor on recv_timeout.
+ pub fn bind_versioned_routed<A:ToSocketAddrs>(
+  runtime:&Runtime,address:A,target:VersionedActorRef,
+  registry:Arc<WireRegistry>,limits:InboundLimits
+ )->io::Result<Self>{
+  Self::bind_inner(runtime,address,Target::VersionedRouted(target,registry),limits)
  }
  fn bind_inner<A:ToSocketAddrs>(
   runtime:&Runtime,address:A,target:Target,limits:InboundLimits
@@ -149,6 +158,9 @@ impl ActorWireServer{
     reactor.handle(),target,limits.max_connections,limits.max_pending_frames
    ),
    Target::Versioned(actor,registry)=>WireIngress::new_versioned(
+    reactor.handle(),actor,registry,limits.max_connections,limits.max_pending_frames
+   ),
+   Target::VersionedRouted(actor,registry)=>WireIngress::new_versioned_routed(
     reactor.handle(),actor,registry,limits.max_connections,limits.max_pending_frames
    ),
   }.and_then(|ingress|ingress.with_memory_limits(
