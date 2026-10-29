@@ -85,7 +85,15 @@ impl WireIngress{
   match self.handle.close(connection){
    Ok(())|Err(ReadError::Closed)=>{},
    Err(ReadError::Full)|Err(ReadError::Io(_))=>{
-    self.close_pending.insert(connection);
+    if !self.close_pending.contains(&connection)&&
+       self.close_pending.len()>=self.max_sessions{
+     // A malicious peer must not manufacture unbounded deferred close
+     // state. Fail closed by stopping the entire listener/reactor.
+     self.handle.stop();
+     self.close_pending.clear();
+    }else{
+     self.close_pending.insert(connection);
+    }
    }
   }
  }
@@ -181,31 +189,41 @@ impl WireIngress{
  /// Try flushing each pending canonical envelope to the target Actor.
  /// A saturated target mailbox leaves exact owned messages in FIFO order.
  pub fn retry(&mut self,connection:u64)->Result<Admission,Error>{
-  let session=self.sessions.get_mut(&connection).ok_or(Error::UnknownConnection)?;
+  if !self.sessions.contains_key(&connection){return Err(Error::UnknownConnection);}
   loop{
-   let Some(frame)=session.pending.pop_front() else{break};
+   // Take one owned message with a short session borrow. Neither Actor
+   // admission nor a rejected native callback may hold this mutable
+   // borrow when a session needs to be closed/replaced.
+   let frame=self.sessions.get_mut(&connection)
+    .and_then(|session|session.pending.pop_front());
+   let Some(frame)=frame else{break};
    match self.downstream.try_send(frame){
     Ok(())=>{},
     Err(SendError::Full(frame))=>{
-     session.pending.push_front(frame);
+     self.sessions.get_mut(&connection).expect("session owned")
+      .pending.push_front(frame);
      return Ok(Admission::Backpressured);
     }
     Err(SendError::Closed(_)|SendError::RuntimeStopped(_))=>{
-     self.close_or_defer(connection);
+     // Release the session and any owned frame bytes BEFORE attempting
+     // to submit a reactor Close command.
      self.sessions.remove(&connection);
+     self.close_or_defer(connection);
      return Err(Error::DownstreamClosed);
     }
    }
   }
+  let session=self.sessions.get(&connection).expect("session owned");
   if session.closed{
    self.sessions.remove(&connection);
    return Ok(Admission::Closed);
   }
   if !session.credit_outstanding{
-   // A failed queue admission keeps credit_outstanding=false. A later
-   // retry is safe; no phantom read permission has been created.
+   // Preserve retryability if the bounded reactor command queue is
+   // full: the credit is published only after successful admission.
    self.handle.resume(connection).map_err(Error::Reactor)?;
-   session.credit_outstanding=true;
+   self.sessions.get_mut(&connection).expect("session owned")
+    .credit_outstanding=true;
   }
   Ok(Admission::Armed)
  }
