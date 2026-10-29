@@ -321,14 +321,39 @@ impl VersionedActorRef{
   self.address.try_send(Envelope{message:Inbound::Raw(message),reply:None})
    .map_err(raw_error)
  }
+ /// Send a versioned envelope without blocking the caller. If the
+ /// Actor mailbox is full/closed, return the ORIGINAL envelope to the
+ /// network ingress so it can retry without dropping or re-decoding bytes.
+ pub fn try_send_wire(
+  &self,message:WireEnvelope,registry:Arc<WireRegistry>
+ )->Result<(),SendError<WireEnvelope>>{
+  self.address.try_send(Envelope{
+   message:Inbound::Wire(message,registry),reply:None
+  }).map_err(|error|match error{
+   SendError::Full(env)=>{
+    let Inbound::Wire(message,_)=env.message else{unreachable!()};
+    SendError::Full(message)
+   }
+   SendError::Closed(env)=>{
+    let Inbound::Wire(message,_)=env.message else{unreachable!()};
+    SendError::Closed(message)
+   }
+   SendError::RuntimeStopped(env)=>{
+    let Inbound::Wire(message,_)=env.message else{unreachable!()};
+    SendError::RuntimeStopped(message)
+   }
+  })
+ }
  /// Versioned messages are adapted only when their Actor's turn begins,
  /// under the same mutex as state migration.
  pub fn send_wire(
   &self,message:WireEnvelope,registry:Arc<WireRegistry>
  )->Result<(),CallError>{
-  self.address.try_send(Envelope{
-   message:Inbound::Wire(message,registry),reply:None
-  }).map_err(Self::admission_error)
+  self.try_send_wire(message,registry).map_err(|error|match error{
+   SendError::Full(_)=>CallError::Full,
+   SendError::Closed(_)=>CallError::Closed,
+   SendError::RuntimeStopped(_)=>CallError::Stopped,
+  })
  }
  fn admission_error(error:SendError<Envelope>)->CallError{
   match error{
@@ -402,6 +427,19 @@ mod tests{
    *counter=counter.checked_add(*delta).ok_or(GuestError::Rejected)?;
    Ok(Value::I64(*counter))
   }).unwrap())
+ }
+ #[test]
+ fn wire_admission_returns_original_message_after_runtime_shutdown(){
+  let mut runtime=Runtime::new(1,8).unwrap();
+  let actor=spawn(&runtime,8,program(1),
+   Value::Record(BTreeMap::from([(1,Value::I64(0))]))).unwrap();
+  let registry=Arc::new(WireRegistry::new());
+  let wire=WireEnvelope{actor_type_id:100,schema_version:1,
+   handler_id:1,request_id:7,
+   arguments:Value::Record(BTreeMap::from([(1,Value::I64(123))]))};
+  runtime.shutdown();
+  assert_eq!(actor.try_send_wire(wire.clone(),registry),
+   Err(SendError::RuntimeStopped(wire)));
  }
  #[test]
  fn wire_message_adapts_after_migration_in_execution_context(){

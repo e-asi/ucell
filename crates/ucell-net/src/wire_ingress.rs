@@ -3,8 +3,10 @@
 //! with bind_credit_controlled. A downstream Actor's mailbox is the
 //! backpressure boundary; no external effect executes in this adapter.
 use std::collections::{HashMap,VecDeque};
+use std::sync::Arc;
+use ucell_app::VersionedActorRef;
 use ucell_runtime::{ActorRef,SendError};
-use ucell_wire::WireEnvelope;
+use ucell_wire::{WireEnvelope,WireRegistry};
 use crate::read_reactor::{ReadError,ReadEvent,ReadHandle};
 use crate::wire_frames::{WireDecoder,self};
 
@@ -23,9 +25,21 @@ struct Session{
  credit_outstanding:bool,
  closed:bool,
 }
+enum Sink{
+ Mailbox(ActorRef<WireEnvelope>),
+ Versioned(VersionedActorRef,Arc<WireRegistry>),
+}
+impl Sink{
+ fn try_send(&self,frame:WireEnvelope)->Result<(),SendError<WireEnvelope>>{
+  match self{
+   Self::Mailbox(actor)=>actor.try_send(frame),
+   Self::Versioned(actor,registry)=>actor.try_send_wire(frame,Arc::clone(registry)),
+  }
+ }
+}
 pub struct WireIngress{
  handle:ReadHandle,
- downstream:ActorRef<WireEnvelope>,
+ downstream:Sink,
  sessions:HashMap<u64,Session>,
  max_sessions:usize,
  max_pending:usize,
@@ -39,8 +53,24 @@ impl WireIngress{
    return Err(Error::Capacity);
   }
   Ok(Self{
-   handle,downstream,sessions:HashMap::new(),
+   handle,downstream:Sink::Mailbox(downstream),sessions:HashMap::new(),
    max_sessions,max_pending:max_pending_per_connection,
+  })
+ }
+ /// Direct path into a versioned hot-upgradable Actor. The captured
+ /// WireRegistry is used only when the Actor handles the message, under
+ /// the same state lock that serializes schema migrations.
+ pub fn new_versioned(
+  handle:ReadHandle,downstream:VersionedActorRef,
+  registry:Arc<WireRegistry>,
+  max_sessions:usize,max_pending_per_connection:usize
+ )->Result<Self,Error>{
+  if max_sessions==0||max_pending_per_connection==0{
+   return Err(Error::Capacity);
+  }
+  Ok(Self{
+   handle,downstream:Sink::Versioned(downstream,registry),
+   sessions:HashMap::new(),max_sessions,max_pending:max_pending_per_connection,
   })
  }
  pub fn connections(&self)->usize{self.sessions.len()}

@@ -10,3 +10,8 @@ ucell-io = { path = "../ucell-io" }
 ucell-lifecycle = { path = "../ucell-lifecycle" }
 ucell-runtime = { path = "../ucell-runtime" }
 ucell-wire = { path = "../ucell-wire" }
+ucell-app = { path = "../ucell-app" }
+
+[dev-dependencies]
+ucell-schema = { path = "../ucell-schema" }
+ucell-code-lifetime = { path = "../ucell-code-lifetime" }
