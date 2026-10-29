@@ -72,3 +72,16 @@ effects. This is NOT a distributed exactly-once protocol.
 
 Early scalar MIR/LLVM now also supports typed u64 checked arithmetic and
 unsigned ordering. No compiled/tested evidence is available yet.
+
+
+## Latest source implementation notes
+
+The LLVM async core + Rust GuestAsyncV1 shim generator exists, but is
+not compiled or verified. Both direct native scalar backends use a stable
+typed-MIR plan fingerprint. Durable Inbox holds an OS exclusive journal
+lock and supports external antirollback sequence floors; it is not
+distributed exactly-once. TCP Mio adds Waker shutdown; ownership analysis
+rejects temporary borrows and Actor state as awaited arguments.
+
+All production gates remain unverified until final source development
+and explicit final build/test/hardening phase.

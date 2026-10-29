@@ -318,3 +318,41 @@ D. Authenticated distributed transport, durable owner_epoch/consensus,
 E. Full stdlib, generics, package manager, LSP/debugger, benchmarks.
 F. Only at the final explicit gate: compile/test everything, resolve ALL
    errors, fuzz/conformance/upgrade torture and performance regression.
+
+
+## Source-only checkpoint: direct LLVM native Guest async + safety work
+
+All work remains on feature/runtime-s0; main stays unchanged.
+
+- New ucellc-async-llvm: direct typed i64/u64/bool scalar state
+  dispatch in native LLVM IR; signed/unsigned overflow, division,
+  await arguments, effect ordinals, next state and return paths.
+- Logical && / || use true LLVM branch/PHI short-circuiting.
+- New ucellc emit-async-llvm command and typed effect metadata.
+- LLVM GuestAsyncV1 generator: machine.ll, Rust frame/ABI shim,
+  Cargo.toml, build.rs (clang object link). Commands:
+  async-llvm-generate and async-llvm-build.
+- Linux/Windows signed-native two-await scripts created; not run.
+- Direct Rust and LLVM native Guests share a deterministic typed-MIR
+  SHA256 fingerprint with explicit length/tag/endian encoding;
+  no Rust Debug/HashMap order dependence. The older source interpreter
+  frame fingerprint remains provisional and incompatible.
+- Fixed ucell-inbox append using durable_id/incarnation, not obsolete
+  Runtime-local slot/generation fields. Added OS exclusive file lock
+  and optional externally trusted minimum journal sequence for rollback
+  detection, without claiming distributed consensus.
+- Fixed malformed ucell-io Cargo.toml dependency section.
+- TCP Mio readiness server drains readable stream to WouldBlock;
+  new ServerControl + OS Waker supports immediate reactor stop.
+- Ownership checker rejects temporary borrows and live Actor state
+  passed directly to an awaiting external effect.
+
+This is SOURCE CODE ONLY, not a verified result. No cargo, clang, tests,
+sanitizers, OS native runs or benchmarks were executed by instruction.
+Direct LLVM Guest ABI is not production-frozen. All S0/G0-G8 acceptance
+gates remain OPEN; draft PR stays unmerged.
+
+Next: fully sound MIR regions/ownership, cross-toolchain native ABI
+conformance, production IOCP/epoll completion+cancel, canonical ARB
+and revocation, durable actor owner fencing, distributed consensus,
+external idempotency contracts, final quality/performance acceptance.

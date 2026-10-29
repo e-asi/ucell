@@ -156,3 +156,22 @@ must be stable and fenced; Runtime-local ActorId slots are not durable keys.
 
 Important: this is NOT globally exactly-once, secure against disk rollback,
 or a finished native LLVM backend. No intermediate builds/tests were run.
+
+
+## Direct LLVM native async compiler, experimental
+
+The typed scalar .cer async compiler now emits an LLVM state-machine
+execution core plus a Rust C ABI GuestAsyncV1 frame/marshal shim.
+The compiled Guest has no parser/interpreter for native scalar execution.
+
+    cargo run -p ucellc -- emit-async-llvm examples/continuations/native-scalar-llvm.cer Work target/work.ll
+    cargo run -p ucellc -- async-llvm-generate examples/continuations/native-source.cer Work 1 target/cer-llvm-work
+    cargo run -p ucellc -- async-llvm-build examples/continuations/native-source.cer Work 1 target/cer-llvm-work
+
+Final-gate example scripts only (NOT executed):
+
+    bash scripts/cer-llvm-async-linux.sh
+    ./scripts/cer-llvm-async-windows.ps1
+
+See docs/llvm-async-native-guest.md. This restricted backend still lacks
+full language/ABI conformance and production performance validation.
