@@ -6,7 +6,7 @@ use std::fmt::Write;
 use std::path::Path;
 use sha2::{Digest,Sha256};
 use ucellc_async_mir::FunctionMir;
-use ucellc_async_llvm::{emit,Module};
+use ucellc_async_llvm::emit;
 use ucellc_continuation::FrameType;
 use crate::{Error,Generated};
 
@@ -16,14 +16,6 @@ fn ty(t:FrameType)->Result<&'static str,Error>{
   FrameType::U64=>Ok("1"),
   FrameType::Bool=>Ok("2"),
   FrameType::String=>Err(Error("LLVM guest does not support String frames".into())),
- }
-}
-fn scalar_word(value:FrameType)->Result<&'static str,Error>{
- match value{
-  FrameType::I64=>Ok("Value::I64(word as i64)"),
-  FrameType::U64=>Ok("Value::U64(word)"),
-  FrameType::Bool=>Ok("Value::Bool(word != 0)"),
-  FrameType::String=>Err(Error("String cannot be represented by LLVM scalar word".into())),
  }
 }
 pub struct LlvmGuest{
@@ -46,8 +38,7 @@ pub fn generate(
  // The complete, ordered slot map comes from the verified MIR. A native
  // guest must never infer type from dynamic Value payloads.
  source.push_str("const SLOTS:&[(u32,u32,u32)]=&[\n");
- for (index,(id,_,kind,introduced)) in ir.slots.iter().enumerate(){
-  let _=index;
+ for (id,_,kind,introduced) in &ir.slots{
   writeln!(source,"({id},{},{introduced}),",ty(*kind)?).unwrap();
  }
  source.push_str("];\n");
@@ -64,7 +55,7 @@ pub fn generate(
  writeln!(source,"const RESULT_TYPE:Option<u32>={};",
   module.result.map(|r|format!("Some({})",ty(r).unwrap()))
    .unwrap_or_else(||"None".into())).unwrap();
- writeln!(source,"#[link(name = \"\")]\nextern \"C\" {{\n #[link_name={:?}]\n fn run_scalar_machine(state:u32,slots:*mut u64,result:*mut u64,effects:*mut u64,next:*mut u32,ordinal:*mut u32,argc:*mut u32)->i32;\n}}",module.symbol).unwrap();
+ writeln!(source,"extern \"C\" {{\n #[link_name={:?}]\n fn run_scalar_machine(state:u32,slots:*mut u64,result:*mut u64,effects:*mut u64,next:*mut u32,ordinal:*mut u32,argc:*mut u32)->i32;\n}}",module.symbol).unwrap();
  source.push_str(BRIDGE_TEMPLATE);
  let package=format!("ucell_llvm_async_{}",qualified.to_ascii_lowercase().replace('.','_'));
  if package.bytes().any(|x|!x.is_ascii_alphanumeric()&&x!=b'_'){
