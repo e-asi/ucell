@@ -19,6 +19,7 @@ const SOCKET:Token=Token(0);
 const WAKE:Token=Token(1);
 const READ_CHUNK:usize=16*1024;
 const IO_BUDGET:usize=256*1024;
+const MAX_COMMAND_PER_TURN:usize=256;
 const MAX_REQUEST:usize=ucell_wire::MAX_FRAME+4;
 
 #[derive(Clone,Copy,Debug)]
@@ -220,9 +221,16 @@ fn run(
    break;
   }
   shared.book.expire(Instant::now());
-  while let Ok(command)=rx.try_recv(){
-   pending.push_back(command);
-   write_ready=true;
+  let mut command_backlog=false;
+  for index in 0..MAX_COMMAND_PER_TURN{
+   match rx.try_recv(){
+    Ok(command)=>{
+     pending.push_back(command);
+     write_ready=true;
+     if index+1==MAX_COMMAND_PER_TURN{command_backlog=true;}
+    }
+    Err(TryRecvError::Empty|TryRecvError::Disconnected)=>break,
+   }
   }
   if connected&&writable!=!pending.is_empty(){
    writable=!pending.is_empty();
@@ -289,7 +297,8 @@ fn run(
    }
   }
   if fatal||shared.stopped.load(Ordering::Acquire){break;}
-  if (connected&&read_ready)||(connected&&write_ready&&!pending.is_empty()){
+  if command_backlog||(connected&&read_ready)||
+     (connected&&write_ready&&!pending.is_empty()){
    continue;
   }
   let now=Instant::now();

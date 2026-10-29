@@ -25,6 +25,7 @@ const MAX_SEND_BYTES:usize=ucell_wire::MAX_FRAME+4;
 const MAX_OUTBOUND_BYTES:usize=32*1024*1024;
 const MAX_PER_CONNECTION_OUTBOUND:usize=4*1024*1024;
 const WRITE_BUDGET:usize=256*1024;
+const MAX_COMMAND_PER_TURN:usize=256;
 const HALF_CLOSE_DRAIN_GRACE:Duration=Duration::from_secs(2);
 const RETRY:Duration=Duration::from_millis(20);
 
@@ -399,7 +400,8 @@ fn run(
  }
  let mut failed_actor=false;
  while !shared.stopped.load(Ordering::Acquire)&&!failed_actor{
-  loop{
+  let mut commands_saturated=false;
+  for command_index in 0..MAX_COMMAND_PER_TURN{
    match rx.try_recv(){
     Ok(Command::StartAccepting(reply))=>{
      // The kernel registration must succeed BEFORE acknowledging ready.
@@ -450,6 +452,7 @@ fn run(
     Err(TryRecvError::Empty)=>break,
     Err(TryRecvError::Disconnected)=>break,
    }
+   if command_index+1==MAX_COMMAND_PER_TURN{commands_saturated=true;}
   }
   // A blocked mailbox creates at most one pending event per connection.
   // Retry delivery only while there are such pending events, with a
@@ -641,7 +644,7 @@ fn run(
   }
   if failed_actor||shared.stopped.load(Ordering::Acquire){break;}
   // Finish a bounded batch of known-ready work BEFORE another OS wait.
-  if accept_pending||!ready.is_empty()||!send_ready.is_empty(){continue;}
+  if commands_saturated||accept_pending||!ready.is_empty()||!send_ready.is_empty(){continue;}
   let closing_exists=sessions.values().any(|session|
    session.closing&&session.pending.is_none());
   let timeout=if pending_exists||closing_exists{Some(RETRY)}else{None};
