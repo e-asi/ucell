@@ -8,3 +8,4 @@ license.workspace = true
 mio = { version = "1", features = ["os-poll", "net"] }
 ucell-io = { path = "../ucell-io" }
 ucell-lifecycle = { path = "../ucell-lifecycle" }
+ucell-runtime = { path = "../ucell-runtime" }
