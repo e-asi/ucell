@@ -75,31 +75,37 @@ impl WireRetryDriver{
     drop(wake);
 
     loop{
-     let should_retry={
+     let (needs_retry,deadline_delay)={
       let ingress=lock(&ingress);
-      ingress.needs_retry()
+      (ingress.needs_retry(),ingress.next_partial_delay())
      };
-     if !should_retry{break;}
-     worker_counters.attempts.fetch_add(1,Ordering::Relaxed);
-     let result={
-      let mut ingress=lock(&ingress);
-      ingress.retry_all()
-     };
-     match result{
-      Ok(blocked)=>{
-       if blocked>0{worker_counters.blocked.fetch_add(1,Ordering::Relaxed);}
-      }
-      Err(error)=>{
-       worker_counters.errors.fetch_add(1,Ordering::Relaxed);
-       *lock(&worker_error)=Some(format!("{error:?}"));
+     if !needs_retry&&deadline_delay.is_none(){break;}
+     if needs_retry||deadline_delay.is_some_and(|d|d.is_zero()){
+      worker_counters.attempts.fetch_add(1,Ordering::Relaxed);
+      let outcome={
+       let mut ingress=lock(&ingress);
+       ingress.retry_all()
+      };
+      match outcome{
+       Ok(blocked)=>{
+        if blocked>0{worker_counters.blocked.fetch_add(1,Ordering::Relaxed);}
+       }
+       Err(error)=>{
+        worker_counters.errors.fetch_add(1,Ordering::Relaxed);
+        *lock(&worker_error)=Some(format!("{error:?}"));
+       }
       }
      }
-
+     let delay=match (needs_retry,deadline_delay){
+      (true,Some(deadline))=>retry_interval.min(deadline),
+      (true,None)=>retry_interval,
+      (false,Some(deadline))=>deadline,
+      (false,None)=>break,
+     };
      let wake=lock(&worker_control.notification);
      if wake.stopping{break;}
-     let (mut wake,_)=worker_control.changed.wait_timeout(
-      wake,retry_interval
-     ).unwrap_or_else(|e|e.into_inner());
+     let (mut wake,_)=worker_control.changed.wait_timeout(wake,delay)
+      .unwrap_or_else(|e|e.into_inner());
      if wake.stopping{break;}
      wake.pending=false;
      drop(wake);

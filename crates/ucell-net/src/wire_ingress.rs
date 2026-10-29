@@ -4,6 +4,7 @@
 //! backpressure boundary; no external effect executes in this adapter.
 use std::collections::{HashMap,HashSet,VecDeque};
 use std::sync::Arc;
+use std::time::{Duration,Instant};
 use ucell_app::VersionedActorRef;
 use ucell_runtime::{ActorRef,SendError};
 use ucell_wire::{WireEnvelope,WireRegistry};
@@ -16,7 +17,7 @@ const DEFAULT_TOTAL_INCOMPLETE_BYTES:usize=16*ucell_wire::MAX_FRAME;
 #[derive(Debug)]
 pub enum Error{
  UnknownConnection,DuplicateConnection,Capacity,Frame(wire_frames::Error),
- Reactor(ReadError),DownstreamClosed,
+ Reactor(ReadError),DownstreamClosed,PartialFrameTimeout,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Admission{Armed,Backpressured,Closed}
@@ -25,6 +26,7 @@ struct Session{
  pending:VecDeque<(WireEnvelope,usize)>,
  queued_bytes:usize,
  incomplete_bytes:usize,
+ partial_started:Option<Instant>,
  /// True iff exactly one explicit read credit has been admitted since
  /// the preceding Accepted/Data event.
  credit_outstanding:bool,
@@ -53,6 +55,7 @@ pub struct IngressStats{
  pub incomplete_frame_bytes:usize,
  pub max_pending_decoded_bytes:usize,
  pub max_incomplete_frame_bytes:usize,
+ pub expired_partial_frames:u64,
 }
 pub struct WireIngress{
  handle:ReadHandle,
@@ -66,6 +69,8 @@ pub struct WireIngress{
  queued_bytes:usize,
  max_incomplete_bytes:usize,
  incomplete_bytes:usize,
+ partial_timeout:Duration,
+ expired_frames:u64,
 }
 impl WireIngress{
  pub fn new(
@@ -82,6 +87,7 @@ impl WireIngress{
    max_connection_bytes:DEFAULT_PER_CONNECTION_BYTES,
    max_total_bytes:DEFAULT_TOTAL_QUEUED_BYTES,queued_bytes:0,
    max_incomplete_bytes:DEFAULT_TOTAL_INCOMPLETE_BYTES,incomplete_bytes:0,
+   partial_timeout:Duration::from_secs(10),expired_frames:0,
   })
  }
  /// Direct path into a versioned hot-upgradable Actor. The captured
@@ -101,6 +107,7 @@ impl WireIngress{
    max_connection_bytes:DEFAULT_PER_CONNECTION_BYTES,
    max_total_bytes:DEFAULT_TOTAL_QUEUED_BYTES,queued_bytes:0,
    max_incomplete_bytes:DEFAULT_TOTAL_INCOMPLETE_BYTES,incomplete_bytes:0,
+   partial_timeout:Duration::from_secs(10),expired_frames:0,
   })
  }
  /// Configure the maximum count of decoded queued Wire BYTES.
@@ -121,6 +128,34 @@ impl WireIngress{
   self.max_incomplete_bytes=max_bytes;
   Ok(self)
  }
+ /// A fixed frame deadline since first incomplete bytes; trickle
+ /// progress does NOT extend this deadline.
+ pub fn with_partial_timeout(mut self,timeout:Duration)->Result<Self,Error>{
+  if timeout.is_zero()||!self.sessions.is_empty(){return Err(Error::Capacity);}
+  self.partial_timeout=timeout;Ok(self)
+ }
+ pub fn expired_frames(&self)->u64{self.expired_frames}
+ pub fn next_partial_deadline(&self)->Option<Instant>{
+  self.sessions.values().filter_map(|s|
+   s.partial_started.and_then(|at|at.checked_add(self.partial_timeout))
+  ).min()
+ }
+ pub fn next_partial_delay(&self)->Option<Duration>{
+  self.next_partial_deadline().map(|deadline|
+   deadline.saturating_duration_since(Instant::now()))
+ }
+ pub fn expire_partial_frames(&mut self,now:Instant)->usize{
+  let expired:Vec<u64>=self.sessions.iter().filter_map(|(&id,s)|{
+   let deadline=s.partial_started?.checked_add(self.partial_timeout)?;
+   (now>=deadline).then_some(id)
+  }).collect();
+  for id in &expired{
+   self.remove_session(*id);
+   self.close_or_defer(*id);
+  }
+  self.expired_frames=self.expired_frames.saturating_add(expired.len() as u64);
+  expired.len()
+ }
  pub fn incomplete_bytes(&self)->usize{self.incomplete_bytes}
  pub fn queued_bytes(&self)->usize{self.queued_bytes}
  pub fn stats(&self)->IngressStats{
@@ -132,6 +167,7 @@ impl WireIngress{
    incomplete_frame_bytes:self.incomplete_bytes,
    max_pending_decoded_bytes:self.max_total_bytes,
    max_incomplete_frame_bytes:self.max_incomplete_bytes,
+   expired_partial_frames:self.expired_frames,
   }
  }
  fn remove_session(&mut self,id:u64)->Option<Session>{
@@ -166,6 +202,7 @@ impl WireIngress{
  /// is true. Covers downstream mailbox Full and a bounded reactor
  /// command queue temporarily refusing Close/Resume commands.
  pub fn retry_all(&mut self)->Result<usize,Error>{
+  self.expire_partial_frames(Instant::now());
   let closing:Vec<_>=self.close_pending.iter().copied().collect();
   for id in closing{
    match self.handle.close(id){
@@ -204,7 +241,7 @@ impl WireIngress{
     self.sessions.insert(connection,Session{
      decoder:WireDecoder::new(),pending:VecDeque::new(),
      queued_bytes:0,incomplete_bytes:0,
-     credit_outstanding:false,closed:false,
+     partial_started:None,credit_outstanding:false,closed:false,
     });
     self.retry(connection)
    }
@@ -235,8 +272,14 @@ impl WireIngress{
      return Err(Error::Capacity);
     }
     self.incomplete_bytes=next_incomplete.expect("checked");
-    self.sessions.get_mut(&connection).expect("session owned")
-     .incomplete_bytes=new_incomplete;
+    let session=self.sessions.get_mut(&connection).expect("session owned");
+    session.incomplete_bytes=new_incomplete;
+    if session.decoder.is_idle(){
+     session.partial_started=None;
+    }else if !frames.is_empty()||session.partial_started.is_none(){
+     // A completed frame and a new partial frame may share a TCP chunk.
+     session.partial_started=Some(Instant::now());
+    }
     // Account for actual canonical payload bytes, not just message count.
     let mut sized=Vec::with_capacity(frames.len());
     let mut added=0usize;
@@ -449,7 +492,7 @@ mod tests{
    decoder:WireDecoder::new(),
    pending:VecDeque::from([(frame.clone(),bytes)]),
    queued_bytes:bytes,incomplete_bytes:0,
-   credit_outstanding:false,closed:true,
+   partial_started:None,credit_outstanding:false,closed:true,
   });
   ingress.queued_bytes=bytes;
   assert_eq!(ingress.retry(9).unwrap(),Admission::Closed);
@@ -497,6 +540,31 @@ mod tests{
   }),Err(Error::Capacity)));
   assert_eq!(ingress.connections(),0);
   assert_eq!(ingress.queued_bytes(),0);
+  server.shutdown();
+ }
+ #[test]
+ fn slow_partial_frame_expires_at_original_start_despite_trickle(){
+  let runtime=Runtime::new(2,8).unwrap();
+  let target=runtime.spawn(4,|_wire:WireEnvelope,_|ActorDecision::Continue).unwrap();
+  let source=runtime.spawn(4,|_event:ReadEvent,_|ActorDecision::Continue).unwrap();
+  let mut server=crate::read_reactor::TcpReadReactor::bind_credit_controlled_paused(
+   "127.0.0.1:0",source,2,256,4
+  ).unwrap();
+  let mut ingress=WireIngress::new(server.handle(),target,2,2)
+   .unwrap().with_partial_timeout(Duration::from_secs(5)).unwrap();
+  let id=72;
+  let peer="127.0.0.1:2000".parse().unwrap();
+  ingress.on_event(ReadEvent::Accepted{connection:id,peer}).unwrap();
+  ingress.on_event(ReadEvent::Data{
+   connection:id,bytes:(100u32).to_le_bytes().to_vec()
+  }).unwrap();
+  let original=ingress.sessions.get(&id).unwrap().partial_started.unwrap();
+  ingress.on_event(ReadEvent::Data{connection:id,bytes:vec![1,2]}).unwrap();
+  assert_eq!(ingress.sessions.get(&id).unwrap().partial_started,Some(original));
+  assert_eq!(ingress.expire_partial_frames(original+Duration::from_secs(4)),0);
+  assert_eq!(ingress.expire_partial_frames(original+Duration::from_secs(5)),1);
+  assert_eq!(ingress.incomplete_bytes(),0);
+  assert_eq!(ingress.expired_frames(),1);
   server.shutdown();
  }
  #[test]
