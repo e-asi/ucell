@@ -6,7 +6,7 @@ use ucell_lifecycle::{ImagePin,RetainReason};
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct OpToken{pub slot:u64,pub generation:u64}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum OpError{Capacity,InvalidToken,Stale,NotReady,InvalidPinReason}
+pub enum OpError{Capacity,InvalidToken,Stale,NotReady,Busy,InvalidPinReason}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum IoResult{Bytes(usize),Cancelled,Failed(i32)}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -16,11 +16,30 @@ struct Slot{
  buffer:Option<Arc<[u8]>>,
  code_pin:Option<ImagePin>,
  cancel_requested:bool,
+ inspections:usize,
 }
 struct Table{
  slots:Vec<Slot>,free:Vec<usize>,active:usize,
 }
 pub struct OperationTable{table:Mutex<Table>,capacity:usize}
+/// Stable, immutable native I/O data and exact pinned CodeImage retained
+/// until a synchronous nonblocking syscall returns.
+struct BufferLease<'a>{
+ table:&'a OperationTable,
+ token:OpToken,
+ bytes:Arc<[u8]>,
+ image:Option<ImagePin>,
+}
+impl Drop for BufferLease<'_>{
+ fn drop(&mut self){
+  let mut table=lock(&self.table.table);
+  if let Ok(slot)=OperationTable::get(&mut table,self.token){
+   debug_assert!(slot.inspections>0);
+   slot.inspections-=1;
+  }
+  // The mutex is dropped before the ImagePin field is destroyed.
+ }
+}
 fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
  m.lock().unwrap_or_else(|poisoned|poisoned.into_inner())
 }
@@ -55,11 +74,13 @@ impl OperationTable{
    entry.buffer=Some(buffer);
    entry.code_pin=pin;
    entry.cancel_requested=false;
+   entry.inspections=0;
    (slot,next)
   }else{
    let slot=table.slots.len();
    table.slots.push(Slot{
-    generation:1,buffer:Some(buffer),code_pin:pin,cancel_requested:false
+    generation:1,buffer:Some(buffer),code_pin:pin,
+    cancel_requested:false,inspections:0
    });
    (slot,1)
   };
@@ -90,17 +111,22 @@ impl OperationTable{
  pub fn with_buffer<R>(
   &self,token:OpToken,inspect:impl FnOnce(&[u8])->R
  )->Result<R,OpError>{
-  let (bytes,pin)={
+  let lease={
    let mut table=lock(&self.table);
    let entry=Self::get(&mut table,token)?;
-   let bytes=Arc::clone(entry.buffer.as_ref().ok_or(OpError::NotReady)?);
-   // Completion may race with an OS write that is still using a byte
-   // slice. Keep BOTH bytes and native CodeImage alive until the
-   // closure returns, independently of the operation-table state.
-   (bytes,entry.code_pin.clone())
+   let next=entry.inspections.checked_add(1).ok_or(OpError::Capacity)?;
+   let lease=BufferLease{
+    table:self,token,
+    bytes:Arc::clone(entry.buffer.as_ref().ok_or(OpError::NotReady)?),
+    image:entry.code_pin.clone(),
+   };
+   entry.inspections=next;
+   lease
   };
-  let result=inspect(&bytes);
-  drop(pin);
+  // No table mutex is held across the OS write or callback.
+  // BufferLease::drop runs on success, error and Rust unwind.
+  let result=inspect(&lease.bytes);
+  drop(lease);
   Ok(result)
  }
  /// Only a confirmed OS completion may reclaim the buffer.
@@ -110,6 +136,7 @@ impl OperationTable{
    let mut table=lock(&self.table);
    let index=usize::try_from(token.slot).map_err(|_|OpError::InvalidToken)?;
    let entry=Self::get(&mut table,token)?;
+   if entry.inspections!=0{return Err(OpError::Busy);}
    if let IoResult::Bytes(count)=result{
     if count>entry.buffer.as_ref().ok_or(OpError::NotReady)?.len(){
      return Err(OpError::InvalidToken);
@@ -154,13 +181,13 @@ mod tests{
   let ops=OperationTable::new(1);
   let first=ops.begin(vec![7,8,9]).unwrap();
   let copied=ops.with_buffer(first,|bytes|{
-   // A reentrant complete would have deadlocked when inspect() was
-   // invoked under the global operation table mutex.
-   assert_eq!(ops.complete(first,IoResult::Bytes(3)).unwrap().result,
-    IoResult::Bytes(3));
+   // Reentrancy must be deadlock-free AND completion must remain Busy.
+   assert_eq!(ops.complete(first,IoResult::Bytes(3)),Err(OpError::Busy));
    bytes.to_vec()
   }).unwrap();
   assert_eq!(copied,vec![7,8,9]);
+  assert_eq!(ops.complete(first,IoResult::Bytes(3)).unwrap().result,
+   IoResult::Bytes(3));
   assert_eq!(ops.active(),0);
  }
  #[test]
@@ -175,12 +202,14 @@ mod tests{
   let token=ops.begin_pinned(vec![1,2,3],
    registry.pin(release,RetainReason::NativeIo).unwrap()).unwrap();
   let byte=ops.with_buffer(token,|bytes|{
-   ops.complete(token,IoResult::Bytes(3)).unwrap();
-   assert_eq!(registry.pins(release),Ok(1));
+   assert_eq!(ops.complete(token,IoResult::Bytes(3)),Err(OpError::Busy));
+   assert_eq!(registry.pins(release),Ok(2));
    assert!(!registry.reclaim(release));
    bytes[0]
   }).unwrap();
   assert_eq!(byte,1);
+  assert_eq!(registry.pins(release),Ok(1));
+  ops.complete(token,IoResult::Bytes(3)).unwrap();
   assert_eq!(registry.pins(release),Ok(0));
   assert!(registry.reclaim(release));
  }
