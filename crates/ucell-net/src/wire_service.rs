@@ -274,6 +274,38 @@ mod tests{
   drop(peer);
  }
  #[test]
+ fn cloned_reply_capability_cannot_admit_two_responses(){
+  use crate::wire_replies::ReplyStatus;
+  use crate::wire_routed::ReplyError;
+  use std::io::Read as _;
+  let runtime=Runtime::new(3,8).unwrap();
+  let (tx,rx)=mpsc::sync_channel(2);
+  let target=runtime.spawn(8,move|request:RoutedWire,_|{
+   let copy=request.reply_port.clone();
+   let accepted=request.reply(ReplyStatus::Ok,Value::U64(101));
+   let duplicate=copy.send(ReplyStatus::Ok,Value::U64(102));
+   tx.send((accepted.is_ok(),matches!(duplicate,Err(ReplyError::AlreadySent))))
+    .unwrap();
+   ActorDecision::Continue
+  }).unwrap();
+  let mut server=ActorWireServer::bind_routed(
+   &runtime,"127.0.0.1:0",target,InboundLimits::default()
+  ).unwrap();
+  let mut client=TcpStream::connect(server.local_addr()).unwrap();
+  client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+  let request=WireEnvelope{
+   actor_type_id:42,schema_version:1,handler_id:5,request_id:17,
+   arguments:Value::Record(BTreeMap::new())
+  };
+  client.write_all(&wire_frames::encode(&request).unwrap()).unwrap();
+  assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),(true,true));
+  let mut prefix=[0;4];client.read_exact(&mut prefix).unwrap();
+  let size=u32::from_le_bytes(prefix) as usize;
+  let mut frame=vec![0u8;size];client.read_exact(&mut frame).unwrap();
+  assert_eq!(crate::wire_replies::decode(&frame).unwrap().body,Value::U64(101));
+  server.shutdown();
+ }
+ #[test]
  fn same_connection_returns_request_correlated_canonical_reply(){
   use std::io::Read as _;
   use crate::wire_replies::{ReplyDecoder,ReplyStatus};

@@ -395,6 +395,25 @@ mod tests{
   server.shutdown();
  }
  #[test]
+ fn terminal_client_shutdown_releases_pending_receipts_and_write_budget(){
+  let runtime=Runtime::new(2,8).unwrap();
+  let actor=runtime.spawn(8,|_request:RoutedWire,_|ActorDecision::Continue).unwrap();
+  let mut server=ActorWireServer::bind_routed(
+   &runtime,"127.0.0.1:0",actor,InboundLimits::default()
+  ).unwrap();
+  let mut client=WireClient::connect(server.local_addr(),ClientLimits::default()).unwrap();
+  let original=WireEnvelope{
+   actor_type_id:101,schema_version:1,handler_id:7,request_id:0,
+   arguments:Value::Record(BTreeMap::new())
+  };
+  let pending=client.handle().call(original,Duration::from_secs(20)).unwrap();
+  client.shutdown();
+  assert_eq!(pending.wait(Duration::from_secs(1)),Err(CallError::Closed));
+  assert_eq!(client.pending_calls(),0);
+  assert_eq!(client.handle().pending_write_bytes(),0);
+  server.shutdown();
+ }
+ #[test]
  fn remote_plaintext_requires_explicit_unsafe_opt_in(){
   let result=WireClient::connect(
    "192.0.2.1:1",ClientLimits::default()
