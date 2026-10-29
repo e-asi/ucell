@@ -548,3 +548,55 @@ All commits remain on feature/runtime-s0. Main remains untouched.
      signed ARB dependency closure, code lifecycle and hot migration.
    - Continue compiler CFG/await, ownership and region proof, generics,
      packaging, debugger, library and final comprehensive acceptance.
+
+
+## Source checkpoint: Host-integrated Actor Wire TCP + resource safety
+
+All work remains on feature/runtime-s0. Main is unchanged. This checkpoint
+documents committed source changes; none has been compiled or tested.
+
+1. New ucell-net::wire_service::ActorWireServer:
+   - Builds a real Mio TCP read/accept reactor, bounded ReadEvent Actor,
+     one WireIngress and ONE shared WireRetryDriver per service.
+   - Allows regular Actor mailboxes or hot-upgradable VersionedActorRef
+     targets; Wire schema adaptation remains under the Actor migration lock.
+   - Two-stage listener startup: the new bind_credit_controlled_paused
+     factory disables listening until routes and retry driver are published.
+   - A coalesced Condvar wakeup and configurable retry interval restore
+     denied read credits, deferred closes and backpressured Actor sends.
+   - Idle retry threads sleep and do NOT exist per connection.
+   - Exposes IngressStats (connections, queued frames, pending bytes,
+     incomplete decoder bytes, deferred close count) and RetryStats.
+
+2. New resource and security policies:
+   - Exact pending Wire bytes are charged on decode and refunded on
+     accepted Actor delivery, closure or parser failure. Defaults: 2 MiB
+     per connection, 32 MiB total queued decoded envelopes.
+   - Incomplete decoder buffers have a SEPARATE global 16 MiB budget;
+     each decoder retains at most a 1 MiB unfinished canonical frame.
+   - Deferred Close IDs are bounded. Saturation fails closed by
+     stopping the whole reader, not leaking unbounded close entries.
+   - ActorWireServer binds loopback-only by default; remote plaintext
+     requires explicit allow_unauthenticated_remote=true. Wire SHA256
+     integrity is NOT a peer authentication mechanism. Do NOT deploy
+     remote plaintext in production.
+   - Source-only tests cover memory accounting, partial-frame memory,
+     fragmented TCP messages, mailbox saturation, automatic retry and
+     ordered delivery after the consumer is unblocked.
+
+3. Read/write reactor lifecycle hardening:
+   - Corrected the read Reactor event-loop credit_controlled parameter
+     mismatch (would otherwise prevent compilation).
+   - Graceful EOF after explicit read credits and stale Resume protection.
+   - OS worker exit now seals new command admissions under the same lock
+     as producers BEFORE the final queued-operation drain.
+   - Accepted write OpTokens drain with terminal Cancelled status, so
+     stopped reactors do not indefinitely retain CodeImage native pins.
+
+Remaining P0: real Windows IOCP overlapped send/recv completion, safe
+kernel-writable receive buffers, TLS/QUIC, authenticated distributed
+Actor routing/fencing and durable replay; LLVM full async CFG, ownership,
+ARB signed packaging, final Linux/Windows ABI and performance acceptance.
+
+Verification policy unchanged: no cargo, clang, tests, sanitizers, fuzz
+or benchmarks executed. PR #1 Draft; all production gates OPEN.

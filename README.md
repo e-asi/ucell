@@ -240,3 +240,25 @@ The new source tests include a continuous TCP stream that spans a live
 Actor v1->v2 upgrade and verifies correct old-message compatibility.
 
 This is not a TLS-authenticated or benchmarked production network stack.
+
+
+## Host-managed Actor Wire TCP ingress (source prototype)
+
+New ucell-net::wire_service::ActorWireServer joins real Mio sockets,
+Actor read credits, bounded incremental Wire decoding, direct
+VersionedActorRef dispatch and one shared conditional retry worker.
+Listener startup is gated until routing state is published.
+
+InboundLimits defines finite decoded/uncompleted frame budgets, maximum
+connections, commands, read chunk, retry interval and remote-plaintext
+policy. By default only loopback listeners are allowed. IngressStats
+and RetryStats expose resource limits and backpressure.
+
+Final acceptance only (NOT EXECUTED):
+
+    cargo test -p ucell-net -p ucell-app -p ucell-wire
+
+Relevant notes are in docs/host-actor-wire-server.md,
+docs/actor-wire-memory-budgets.md,
+docs/actor-wire-incomplete-budget.md and
+docs/reactor-stop-admission-fence.md.

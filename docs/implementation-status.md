@@ -132,3 +132,16 @@ close commands are retained for later bounded retry.
 These code paths have been committed without intermediate compile/test
 per user request. They do not establish IOCP/TLS production readiness,
 replay-safe distributed delivery or performance figures.
+
+
+## Latest source-only network development milestone
+
+The Actor Wire TCP transport now includes gated listener startup,
+one dedicated bounded retry worker per whole service, exact queued
+message byte budgets, global incomplete frame memory accounting,
+loopback-only plaintext policy and operator metrics. Read/write Mio
+workers seal command admission before shutdown cleanup.
+
+All changes are uncompiled and untested by current user request.
+Production TLS, IOCP, distributed ownership, language completeness,
+native ABI testing and benchmark gates remain open.
