@@ -23,6 +23,7 @@ const PER_SOCKET_TURN:usize=256*1024;
 const MAX_ACCEPT_PER_TURN:usize=128;
 const MAX_SEND_BYTES:usize=ucell_wire::MAX_FRAME+4;
 const MAX_OUTBOUND_BYTES:usize=32*1024*1024;
+const MAX_PER_CONNECTION_OUTBOUND:usize=4*1024*1024;
 const WRITE_BUDGET:usize=256*1024;
 const HALF_CLOSE_DRAIN_GRACE:Duration=Duration::from_secs(2);
 const RETRY:Duration=Duration::from_millis(20);
@@ -42,7 +43,7 @@ impl ReadEvent{
  }
 }
 #[derive(Debug)]
-pub enum ReadError{Closed,Full,TooLarge,OutboundBudget,Io(io::Error)}
+pub enum ReadError{Closed,Full,TooLarge,OutboundBudget,ConnectionBudget,Io(io::Error)}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum WriteFailure{Closed,Socket(i32)}
 pub struct SendReceipt(Receiver<Result<usize,WriteFailure>>);
@@ -59,7 +60,7 @@ impl SendReceipt{
  }
 }
 struct PendingWrite{
- bytes:Vec<u8>,offset:usize,
+ connection:u64,bytes:Vec<u8>,offset:usize,
  completion:SyncSender<Result<usize,WriteFailure>>,
 }
 enum Command{
@@ -73,6 +74,8 @@ struct Shared{
  waker:Arc<Waker>,
  outbound_bytes:AtomicUsize,
  outbound_budget:usize,
+ per_connection_bytes:Mutex<HashMap<u64,usize>>,
+ per_connection_budget:usize,
 }
 #[derive(Clone)]
 pub struct ReadHandle{shared:Arc<Shared>}
@@ -86,19 +89,41 @@ impl ReadHandle{
    Ordering::AcqRel,Ordering::Acquire,
    |used|used.checked_add(size).filter(|sum|*sum<=self.shared.outbound_budget)
   ).map_err(|_|ReadError::OutboundBudget)?;
+  // A single peer must not monopolize all available output bytes.
+  // This map contains only connections with outstanding reservations.
+  let per_connection={
+   let mut budgets=self.shared.per_connection_bytes.lock()
+    .unwrap_or_else(|error|error.into_inner());
+   let current=budgets.get(&connection).copied().unwrap_or(0);
+   match current.checked_add(size){
+    Some(total) if total<=self.shared.per_connection_budget=>{
+     budgets.insert(connection,total);Ok(())
+    }
+    _=>Err(ReadError::ConnectionBudget)
+   }
+  };
+  if let Err(error)=per_connection{
+   self.shared.outbound_bytes.fetch_sub(size,Ordering::AcqRel);
+   return Err(error);
+  }
   let (tx,rx)=mpsc::sync_channel(1);
   match self.submit(Command::Write(connection,PendingWrite{
-   bytes,offset:0,completion:tx
+   connection,bytes,offset:0,completion:tx
   })){
    Ok(())=>Ok(SendReceipt(rx)),
    Err(err)=>{
-    self.shared.outbound_bytes.fetch_sub(size,Ordering::AcqRel);
+    refund_write_bytes(&self.shared,connection,size);
     Err(err)
    }
   }
  }
  pub fn outbound_queued_bytes(&self)->usize{
   self.shared.outbound_bytes.load(Ordering::Acquire)
+ }
+ pub fn connection_queued_bytes(&self,connection:u64)->usize{
+  self.shared.per_connection_bytes.lock()
+   .unwrap_or_else(|error|error.into_inner())
+   .get(&connection).copied().unwrap_or(0)
  }
  pub fn close(&self,connection:u64)->Result<(),ReadError>{
   self.submit(Command::Close(connection))
@@ -247,6 +272,8 @@ impl TcpReadReactor{
   let shared=Arc::new(Shared{
    commands:Mutex::new(Some(tx)),stopped:AtomicBool::new(false),waker,
    outbound_bytes:AtomicUsize::new(0),outbound_budget:MAX_OUTBOUND_BYTES,
+   per_connection_bytes:Mutex::new(HashMap::new()),
+   per_connection_budget:MAX_PER_CONNECTION_OUTBOUND,
   });
   let cloned=Arc::clone(&shared);
   let worker=thread::spawn(move||run(poll,listener,actor,rx,cloned,
@@ -284,8 +311,20 @@ fn interest(poll:&Poll,conn:&mut Connection,read:bool)->io::Result<()>{
 }
 fn pause(poll:&Poll,conn:&mut Connection)->io::Result<()>{interest(poll,conn,false)}
 fn arm(poll:&Poll,conn:&mut Connection)->io::Result<()>{interest(poll,conn,true)}
+fn refund_write_bytes(shared:&Shared,connection:u64,size:usize){
+ {
+  let mut budgets=shared.per_connection_bytes.lock()
+   .unwrap_or_else(|error|error.into_inner());
+  if let Some(used)=budgets.get_mut(&connection){
+   debug_assert!(*used>=size);
+   *used-=size;
+   if *used==0{budgets.remove(&connection);}
+  }
+ }
+ shared.outbound_bytes.fetch_sub(size,Ordering::AcqRel);
+}
 fn finish_write(shared:&Shared,job:PendingWrite,result:Result<usize,WriteFailure>){
- shared.outbound_bytes.fetch_sub(job.bytes.len(),Ordering::AcqRel);
+ refund_write_bytes(shared,job.connection,job.bytes.len());
  let _=job.completion.send(result);
 }
 fn fail_writes(shared:&Shared,conn:&mut Connection,reason:WriteFailure){
