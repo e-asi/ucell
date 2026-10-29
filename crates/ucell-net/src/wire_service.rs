@@ -23,6 +23,11 @@ pub struct InboundLimits{
  pub reactor_commands:usize,
  pub read_actor_mailbox:usize,
  pub max_pending_frames:usize,
+ pub max_pending_bytes_per_connection:usize,
+ pub max_pending_bytes_total:usize,
+ /// Plain Wire SHA256 is not authentication. Explicitly opt in to
+ /// binding a publicly reachable address before TLS is implemented.
+ pub allow_unauthenticated_remote:bool,
  pub retry_interval:Duration,
 }
 impl Default for InboundLimits{
@@ -32,6 +37,9 @@ impl Default for InboundLimits{
   reactor_commands:2048,
   read_actor_mailbox:4096,
   max_pending_frames:32,
+  max_pending_bytes_per_connection:2*ucell_wire::MAX_FRAME,
+  max_pending_bytes_total:32*ucell_wire::MAX_FRAME,
+  allow_unauthenticated_remote:false,
   retry_interval:Duration::from_millis(20),
  }}
 }
@@ -70,8 +78,17 @@ impl ActorWireServer{
   if limits.max_connections==0||limits.max_read_chunk==0||
    limits.max_read_chunk>64*1024||limits.reactor_commands==0||
    limits.read_actor_mailbox==0||limits.max_pending_frames==0||
+   limits.max_pending_bytes_per_connection==0||
+   limits.max_pending_bytes_total<limits.max_pending_bytes_per_connection||
    limits.retry_interval.is_zero(){
    return Err(io::Error::new(io::ErrorKind::InvalidInput,"invalid Actor Wire inbound limits"));
+  }
+  let bind_addr=address.to_socket_addrs()?.next().ok_or_else(||
+   io::Error::new(io::ErrorKind::InvalidInput,"no resolved Wire bind address")
+  )?;
+  if !bind_addr.ip().is_loopback()&&!limits.allow_unauthenticated_remote{
+   return Err(io::Error::new(io::ErrorKind::PermissionDenied,
+    "ucell Wire is unauthenticated plaintext; remote binding requires explicit opt-in"));
   }
   let published=Arc::new(Mutex::new(None::<Route>));
   let capture=Arc::clone(&published);
@@ -100,7 +117,7 @@ impl ActorWireServer{
   // Two-phase startup: an external peer cannot be accepted until the
   // route, RetryDriver and backpressure policy have been published.
   let mut reactor=TcpReadReactor::bind_credit_controlled_paused(
-   address,reader,limits.max_connections,limits.max_read_chunk,
+   bind_addr,reader,limits.max_connections,limits.max_read_chunk,
    limits.reactor_commands
   )?;
   let inbound=match target{
@@ -110,7 +127,9 @@ impl ActorWireServer{
    Target::Versioned(actor,registry)=>WireIngress::new_versioned(
     reactor.handle(),actor,registry,limits.max_connections,limits.max_pending_frames
    ),
-  }.map_err(|error|io::Error::other(format!("cannot create Wire ingress: {error:?}")))?;
+  }.and_then(|ingress|ingress.with_memory_limits(
+   limits.max_pending_bytes_per_connection,limits.max_pending_bytes_total
+  )).map_err(|error|io::Error::other(format!("cannot create Wire ingress: {error:?}")))?;
   let ingress=Arc::new(Mutex::new(inbound));
   let retry=WireRetryDriver::start(
    Arc::clone(&ingress),limits.retry_interval
@@ -146,6 +165,15 @@ mod tests{
  use ucell_runtime::ActorDecision;
  use ucell_schema::Value;
  use crate::wire_frames;
+ #[test]
+ fn public_bind_is_rejected_without_explicit_insecure_remote_opt_in(){
+  let runtime=Runtime::new(1,8).unwrap();
+  let actor=runtime.spawn(4,|_wire:WireEnvelope,_|ActorDecision::Continue).unwrap();
+  let result=ActorWireServer::bind_mailbox(
+   &runtime,"0.0.0.0:0",actor,InboundLimits::default()
+  );
+  assert!(matches!(result,Err(ref e) if e.kind()==io::ErrorKind::PermissionDenied));
+ }
  #[test]
  fn fully_wired_server_handles_fragmented_frames_without_external_retry_setup(){
   let runtime=Runtime::new(3,8).unwrap();
