@@ -282,6 +282,15 @@ fn run(event:NativeAsyncEvent,frame:ByteSpan)->Result<Outcome,String>{
   _=>Err("invalid LLVM core step response".into()),
  }
 }
+// All C ABI output allocations are owned by the Host. Reject structural
+// overlap before writing descriptors or payload bytes; copying into an
+// overlapping output descriptor may otherwise mutate capacity metadata.
+fn region(address:usize,len:usize)->Option<(usize,usize)>{
+ address.checked_add(len).map(|end|(address,end))
+}
+fn overlaps(a:(usize,usize),b:(usize,usize))->bool{
+ a.0<b.1&&b.0<a.1
+}
 fn publish(
  out:Outcome,frame:*mut MutableByteSpan,effect:*mut MutableByteSpan,
  reply:*mut MutableByteSpan,result:*mut NativeAsyncOutcome
@@ -290,6 +299,21 @@ fn publish(
   return GuestStatus::Invalid as i32;
  }
  let outputs=[(frame,&out.frame),(effect,&out.effect),(reply,&out.reply)];
+ let descriptor_size=std::mem::size_of::<MutableByteSpan>();
+ let result_size=std::mem::size_of::<NativeAsyncOutcome>();
+ let descriptors=[
+  region(frame as usize,descriptor_size),
+  region(effect as usize,descriptor_size),
+  region(reply as usize,descriptor_size),
+  region(result as usize,result_size),
+ ];
+ if descriptors.iter().any(Option::is_none){return GuestStatus::Invalid as i32;}
+ let regions=descriptors.map(Option::unwrap);
+ for i in 0..regions.len(){
+  for j in i+1..regions.len(){
+   if overlaps(regions[i],regions[j]){return GuestStatus::Invalid as i32;}
+  }
+ }
  // Phase 1: publish required sizes without consuming the output table.
  // Every buffer is validated BEFORE the first byte is copied: even
  // malformed buffers must not produce partial guest-visible output.
@@ -301,6 +325,26 @@ fn publish(
  }
  if outputs.iter().any(|&(ptr,bytes)|!bytes.is_empty()&&unsafe{(*ptr).ptr.is_null()}){
   return GuestStatus::Invalid as i32;
+ }
+ let payload_regions=outputs.map(|(ptr,bytes)|{
+  let address=unsafe{(*ptr).ptr} as usize;
+  region(address,bytes.len())
+ });
+ if payload_regions.iter().any(Option::is_none){
+  return GuestStatus::Invalid as i32;
+ }
+ let payload_regions=payload_regions.map(Option::unwrap);
+ for (i,region) in payload_regions.iter().enumerate(){
+  if region.0==region.1{continue;}
+  if regions.iter().any(|&descriptor|overlaps(*region,descriptor)){
+   return GuestStatus::Invalid as i32;
+  }
+  for j in i+1..payload_regions.len(){
+   let other=payload_regions[j];
+   if other.0!=other.1&&overlaps(*region,other){
+    return GuestStatus::Invalid as i32;
+   }
+  }
  }
  for &(ptr,bytes) in &outputs{
   if bytes.is_empty(){continue;}
@@ -398,6 +442,10 @@ mod tests{
   assert!(source.contains("for &(ptr,bytes) in &outputs"));
   assert!(source.contains("capacity<bytes.len()"));
   assert!(source.contains("(*ptr).ptr.is_null()"));
+  assert!(source.contains("fn overlaps("));
+  assert!(source.contains("payload_regions"));
+  assert!(source.contains("descriptor_size"));
+  assert!(source.contains("GuestStatus::Invalid as i32"));
   assert!(!source.contains("for (ptr,bytes) in outputs{"));
  }
  #[test]
