@@ -174,7 +174,7 @@ impl PlanMachine{
     };
     let Some(wait)=&segment.wait else{return Err("pending frame not at an await".into());};
     if offset!=segment.statements.len()||
-     *id!=((instance as u64)<<32)|(wait.ordinal as u64)||
+     *id!=(((instance as u64)<<32)|(wait.ordinal as u64))||
      result_slot!=wait.result_slot{
      return Err("pending frame doesn't match its await site".into());
     }
