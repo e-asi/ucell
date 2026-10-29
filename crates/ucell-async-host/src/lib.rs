@@ -103,6 +103,8 @@ fn wake_self(
         .ok_or(HostError::ActorClosed)?;
     address.try_send(command).map_err(admission)
 }
+#[derive(Clone,Copy)]
+enum StartMode{New,Waiting(u64),Yielded}
 trait EffectDrain:Send+'static {
     fn take(&self)->Option<AwaitRequest>;
 }
@@ -127,8 +129,8 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
     let code=Arc::clone(pin.code());
     let (machine,outbox)=NativeMachine::new(Arc::clone(&code),actor,type_id,initial_frame)
         .map_err(HostError::Plan)?;
-    spawn_inner(runtime,code,Some(pin),machine,outbox,
-        mailbox_capacity,reductions_per_turn,effect)
+    spawn_inner_mode(runtime,code,Some(pin),machine,outbox,
+        mailbox_capacity,reductions_per_turn,StartMode::New,effect)
 }
 pub fn spawn_native<F>(
     runtime:&Runtime,code:Arc<CodeImage>,actor:ActorHandle,type_id:u128,
@@ -138,8 +140,8 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
 {
     let (machine,outbox)=NativeMachine::new(Arc::clone(&code),actor,type_id,initial_frame)
         .map_err(HostError::Plan)?;
-    spawn_inner(runtime,code,None,machine,outbox,
-        mailbox_capacity,reductions_per_turn,effect)
+    spawn_inner_mode(runtime,code,None,machine,outbox,
+        mailbox_capacity,reductions_per_turn,StartMode::New,effect)
 }
 /// Start a continuation with explicit typed CodeImage residency. A Caller
 /// must obtain the RetainReason::Continuation pin before publishing work.
@@ -161,8 +163,8 @@ where F: Fn(AwaitRequest, ReplyPort) + Send + 'static,
     let code = Arc::clone(pin.code());
     let (machine,outbox)=PlanMachine::new(plan,instance,arguments)
         .map_err(HostError::Plan)?;
-    spawn_inner(runtime, code, Some(pin), machine, outbox,
-        mailbox_capacity, reductions_per_turn, effect)
+    spawn_inner_mode(runtime, code, Some(pin), machine, outbox,
+        mailbox_capacity, reductions_per_turn,StartMode::New, effect)
 }
 /// Starts with a strong CodeImage Arc but no classified residency pin.
 pub fn spawn<F>(
@@ -179,10 +181,10 @@ where F: Fn(AwaitRequest, ReplyPort) + Send + 'static,
 {
     let (machine,outbox)=PlanMachine::new(plan,instance,arguments)
         .map_err(HostError::Plan)?;
-    spawn_inner(runtime, code, None, machine, outbox,
-        mailbox_capacity, reductions_per_turn, effect)
+    spawn_inner_mode(runtime, code, None, machine, outbox,
+        mailbox_capacity, reductions_per_turn,StartMode::New, effect)
 }
-fn spawn_inner<F,M,O>(
+fn spawn_inner_mode<F,M,O>(
     runtime: &Runtime,
     code: Arc<CodeImage>,
     residency: Option<ImagePin>,
@@ -190,6 +192,7 @@ fn spawn_inner<F,M,O>(
     outbox: O,
     mailbox_capacity: usize,
     reductions_per_turn: u32,
+    start_mode: StartMode,
     effect: F,
 ) -> Result<AsyncSession, HostError>
 where
@@ -203,7 +206,13 @@ where
         Arc::new(Mutex::new(Weak::new()));
     let self_weak = Arc::clone(&self_address);
     let (terminal_tx, terminal_rx) = mpsc::sync_channel(1);
-    let mut live_frame = Some(Frame::new(code, machine));
+    let restored = match start_mode{
+        StartMode::New=>Frame::new(code,machine),
+        StartMode::Waiting(id)=>Frame::from_waiting(code,machine,id)
+            .map_err(HostError::Frame)?,
+        StartMode::Yielded=>Frame::from_yielded(code,machine),
+    };
+    let mut live_frame = Some(restored);
     let mut residency = residency;
     let mut completion = Some(terminal_tx);
     let actor = runtime.spawn(mailbox_capacity, move |command: Command, _| {
@@ -258,7 +267,13 @@ where
     let actor = Arc::new(actor);
     *self_address.lock().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(&actor);
     let port = ReplyPort { address: Arc::clone(&actor) };
-    port.address.try_send(Command::Begin).map_err(admission)?;
+    match start_mode{
+        StartMode::New=>port.address.try_send(Command::Begin).map_err(admission)?,
+        StartMode::Yielded=>port.address.try_send(Command::Continue).map_err(admission)?,
+        // A restored wait has already dispatched its effect. Replay would
+        // duplicate side effects; only a correlated external reply may resume.
+        StartMode::Waiting(_)=>{},
+    }
     Ok(AsyncSession { responder: port, completed: terminal_rx })
 }
 fn outbox_request<O:EffectDrain>(outbox: &O, request_id: u64)
@@ -269,6 +284,53 @@ fn outbox_request<O:EffectDrain>(outbox: &O, request_id: u64)
         return Err(HostError::OutboxMismatch);
     }
     Ok(request)
+}
+/// Resume a serialized source continuation ONLY against its original
+/// compiler plan and signed CodeImage. The caller supplies its pending
+/// I/O reply through session.responder(); the awaited effect is not replayed.
+pub fn spawn_restored_pinned<F>(
+    runtime:&Runtime,pin:ImagePin,plan:Arc<ContinuationPlan>,
+    saved_frame:&[u8],mailbox_capacity:usize,
+    reductions_per_turn:u32,effect:F
+)->Result<AsyncSession,HostError>
+where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
+{
+    if pin.reason()!=RetainReason::Continuation{
+        return Err(HostError::InvalidPinReason);
+    }
+    let code=Arc::clone(pin.code());
+    let (machine,outbox)=PlanMachine::restore(plan,saved_frame)
+        .map_err(HostError::Plan)?;
+    let mode=match machine.pending_request_id(){
+        Some(id)=>StartMode::Waiting(id),
+        None if machine.has_started()=>StartMode::Yielded,
+        None=>StartMode::New,
+    };
+    spawn_inner_mode(runtime,code,Some(pin),machine,outbox,
+        mailbox_capacity,reductions_per_turn,mode,effect)
+}
+/// Attach a previously suspended NATIVE frame from its original CodeImage.
+/// The pending ID must originate from the verified saved-frame envelope;
+/// a spoofed correlation ID is rejected by the native Guest on resume.
+pub fn spawn_native_restored_pinned<F>(
+    runtime:&Runtime,pin:ImagePin,actor:ActorHandle,type_id:u128,
+    saved_frame:Vec<u8>,pending_request_id:u64,
+    mailbox_capacity:usize,reductions_per_turn:u32,effect:F
+)->Result<AsyncSession,HostError>
+where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
+{
+    if pin.reason()!=RetainReason::Continuation{
+        return Err(HostError::InvalidPinReason);
+    }
+    if pending_request_id==0||saved_frame.is_empty(){
+        return Err(HostError::Frame(ResumeError::WrongEvent));
+    }
+    let code=Arc::clone(pin.code());
+    let (machine,outbox)=NativeMachine::new(Arc::clone(&code),actor,type_id,saved_frame)
+        .map_err(HostError::Plan)?;
+    spawn_inner_mode(runtime,code,Some(pin),machine,outbox,
+        mailbox_capacity,reductions_per_turn,
+        StartMode::Waiting(pending_request_id),effect)
 }
 #[cfg(test)]
 mod tests {
@@ -324,6 +386,35 @@ mod tests {
             Err(HostError::Step(_))));
         assert_eq!(registry.pins(id),Ok(0));
         assert!(registry.reclaim(id));
+    }
+    #[test]
+    fn restored_waiting_source_does_not_reemit_effect(){
+        use ucell_lifecycle::{ResidencyRegistry,RetainReason};
+        use ucell_coro::{Budget,Continuation};
+        let ast=parse("async fn work(n:i64)->i64 { let x:i64=await once(n); return x; }").unwrap();
+        let Item::Function(f)=&ast.items[0] else{panic!();};
+        let plan=Arc::new(lower(f).unwrap());
+        let (mut original,_outbox)=PlanMachine::new(plan.clone(),4,vec![Value::I64(3)]).unwrap();
+        let wanted=(4u64<<32)|1;
+        assert_eq!(original.resume(Event::Start,&mut Budget::new(8)),
+            Step::Waiting{request_id:wanted});
+        let persisted=original.snapshot().unwrap();
+        let registry=ResidencyRegistry::new();
+        let id=[8u8;32];
+        registry.register(Arc::new(CodeImage::new(8,id,1,()))).unwrap();
+        let runtime=Runtime::new(2,8).unwrap();
+        let calls=Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count=Arc::clone(&calls);
+        let session=spawn_restored_pinned(&runtime,
+            registry.pin(id,RetainReason::Continuation).unwrap(),
+            plan,&persisted,16,8,
+            move |_req,_port|{count.fetch_add(1,std::sync::atomic::Ordering::SeqCst);},
+        ).unwrap();
+        let bytes=encode(&Value::I64(14)).unwrap();
+        session.responder().reply(wanted,bytes.clone()).unwrap();
+        assert_eq!(session.recv_timeout(Duration::from_secs(2)).unwrap(),bytes);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst),0);
+        assert_eq!(registry.pins(id),Ok(0));
     }
     #[test]
     fn cancellation_is_terminal() {
