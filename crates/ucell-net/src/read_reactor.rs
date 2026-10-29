@@ -4,11 +4,11 @@
 //! chunk per connection when an Actor mailbox is full. The poll registration
 //! is removed while backpressured so level-triggered sockets cannot spin.
 //! No guest or native callback pointers are stored in the network driver.
-use std::collections::{HashMap,HashSet};
-use std::io::{self,Read};
+use std::collections::{HashMap,HashSet,VecDeque};
+use std::io::{self,Read,Write};
 use std::net::{IpAddr,SocketAddr,ToSocketAddrs};
 use std::sync::{Arc,Mutex,mpsc::{self,SyncSender,Receiver,TrySendError,TryRecvError}};
-use std::sync::atomic::{AtomicBool,Ordering};
+use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
 use std::thread::{self,JoinHandle};
 use std::time::Duration;
 use mio::net::{TcpListener,TcpStream};
@@ -21,6 +21,9 @@ const EVENT_BATCH:usize=1024;
 const MAX_CHUNK:usize=64*1024;
 const PER_SOCKET_TURN:usize=256*1024;
 const MAX_ACCEPT_PER_TURN:usize=128;
+const MAX_SEND_BYTES:usize=ucell_wire::MAX_FRAME+4;
+const MAX_OUTBOUND_BYTES:usize=32*1024*1024;
+const WRITE_BUDGET:usize=256*1024;
 const RETRY:Duration=Duration::from_millis(20);
 
 #[derive(Debug)]
@@ -38,19 +41,64 @@ impl ReadEvent{
  }
 }
 #[derive(Debug)]
-pub enum ReadError{Closed,Full,Io(io::Error)}
+pub enum ReadError{Closed,Full,TooLarge,OutboundBudget,Io(io::Error)}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum WriteFailure{Closed,Socket(i32)}
+pub struct SendReceipt(Receiver<Result<usize,WriteFailure>>);
+impl SendReceipt{
+ /// Wait from a control thread, never an Actor scheduler worker.
+ pub fn wait(self,timeout:Duration)->io::Result<Result<usize,WriteFailure>>{
+  self.0.recv_timeout(timeout).map_err(|error|match error{
+   mpsc::RecvTimeoutError::Timeout=>io::Error::new(io::ErrorKind::TimedOut,"send completion pending"),
+   mpsc::RecvTimeoutError::Disconnected=>io::Error::new(io::ErrorKind::BrokenPipe,"send worker stopped"),
+  })
+ }
+ pub fn try_result(&self)->Option<Result<usize,WriteFailure>>{
+  self.0.try_recv().ok()
+ }
+}
+struct PendingWrite{
+ bytes:Vec<u8>,offset:usize,
+ completion:SyncSender<Result<usize,WriteFailure>>,
+}
 enum Command{
  Close(u64),Pause(u64),Resume(u64),
+ Write(u64,PendingWrite),
  StartAccepting(Option<SyncSender<io::Result<()>>>),
 }
 struct Shared{
  commands:Mutex<Option<SyncSender<Command>>>,
  stopped:AtomicBool,
  waker:Arc<Waker>,
+ outbound_bytes:AtomicUsize,
+ outbound_budget:usize,
 }
 #[derive(Clone)]
 pub struct ReadHandle{shared:Arc<Shared>}
 impl ReadHandle{
+ /// Bounded, nonblocking write on the SAME accepted TCP socket.
+ /// Completion means socket bytes written, not peer delivery.
+ pub fn send(&self,connection:u64,bytes:Vec<u8>)->Result<SendReceipt,ReadError>{
+  if bytes.is_empty()||bytes.len()>MAX_SEND_BYTES{return Err(ReadError::TooLarge);}
+  let size=bytes.len();
+  self.shared.outbound_bytes.fetch_update(
+   Ordering::AcqRel,Ordering::Acquire,
+   |used|used.checked_add(size).filter(|sum|*sum<=self.shared.outbound_budget)
+  ).map_err(|_|ReadError::OutboundBudget)?;
+  let (tx,rx)=mpsc::sync_channel(1);
+  match self.submit(Command::Write(connection,PendingWrite{
+   bytes,offset:0,completion:tx
+  })){
+   Ok(())=>Ok(SendReceipt(rx)),
+   Err(err)=>{
+    self.shared.outbound_bytes.fetch_sub(size,Ordering::AcqRel);
+    Err(err)
+   }
+  }
+ }
+ pub fn outbound_queued_bytes(&self)->usize{
+  self.shared.outbound_bytes.load(Ordering::Acquire)
+ }
  pub fn close(&self,connection:u64)->Result<(),ReadError>{
   self.submit(Command::Close(connection))
  }
@@ -133,6 +181,7 @@ struct Connection{
  paused:bool,
  credit_controlled:bool,
  pending:Option<ReadEvent>,
+ writes:VecDeque<PendingWrite>,
  closing:bool,
 }
 pub struct TcpReadReactor{
@@ -195,6 +244,7 @@ impl TcpReadReactor{
   let (tx,rx)=mpsc::sync_channel(command_capacity);
   let shared=Arc::new(Shared{
    commands:Mutex::new(Some(tx)),stopped:AtomicBool::new(false),waker,
+   outbound_bytes:AtomicUsize::new(0),outbound_budget:MAX_OUTBOUND_BYTES,
   });
   let cloned=Arc::clone(&shared);
   let worker=thread::spawn(move||run(poll,listener,actor,rx,cloned,
@@ -211,19 +261,33 @@ impl TcpReadReactor{
 impl Drop for TcpReadReactor{
  fn drop(&mut self){self.shutdown();}
 }
-fn pause(poll:&Poll,conn:&mut Connection)->io::Result<()>{
- if conn.registered{
-  poll.registry().deregister(&mut conn.stream)?;
-  conn.registered=false;
+// Inbound read credits do not gate WRITABLE readiness for responses.
+fn interest(poll:&Poll,conn:&mut Connection,read:bool)->io::Result<()>{
+ let want_read=read&&!conn.closing;
+ let want_write=!conn.writes.is_empty();
+ let want=match (want_read,want_write){
+  (true,true)=>Some(Interest::READABLE|Interest::WRITABLE),
+  (true,false)=>Some(Interest::READABLE),
+  (false,true)=>Some(Interest::WRITABLE),
+  (false,false)=>None,
+ };
+ match (conn.registered,want){
+  (true,Some(interest))=>poll.registry().reregister(&mut conn.stream,conn.token,interest)?,
+  (false,Some(interest))=>poll.registry().register(&mut conn.stream,conn.token,interest)?,
+  (true,None)=>poll.registry().deregister(&mut conn.stream)?,
+  (false,None)=>{},
  }
+ conn.registered=want.is_some();
  Ok(())
 }
-fn arm(poll:&Poll,conn:&mut Connection)->io::Result<()>{
- if !conn.registered&&!conn.closing{
-  poll.registry().register(&mut conn.stream,conn.token,Interest::READABLE)?;
-  conn.registered=true;
- }
- Ok(())
+fn pause(poll:&Poll,conn:&mut Connection)->io::Result<()>{interest(poll,conn,false)}
+fn arm(poll:&Poll,conn:&mut Connection)->io::Result<()>{interest(poll,conn,true)}
+fn finish_write(shared:&Shared,job:PendingWrite,result:Result<usize,WriteFailure>){
+ shared.outbound_bytes.fetch_sub(job.bytes.len(),Ordering::AcqRel);
+ let _=job.completion.send(result);
+}
+fn fail_writes(shared:&Shared,conn:&mut Connection,reason:WriteFailure){
+ for job in conn.writes.drain(..){finish_write(shared,job,Err(reason));}
 }
 fn deliver_pending(
  poll:&Poll,actor:&ActorRef<ReadEvent>,conn:&mut Connection
@@ -255,7 +319,7 @@ fn deliver_pending(
 fn close_session(
  poll:&Poll,owner:&mut HashMap<Token,u64>,
  sessions:&mut HashMap<u64,Connection>,
- peers:&mut HashMap<IpAddr,usize>,id:u64,
+ peers:&mut HashMap<IpAddr,usize>,shared:&Shared,id:u64,
 ){
  if let Some(mut conn)=sessions.remove(&id){
   owner.remove(&conn.token);
@@ -265,6 +329,7 @@ fn close_session(
    if *count==0{peers.remove(&addr);}
   }
   let _=pause(poll,&mut conn);
+  fail_writes(shared,&mut conn,WriteFailure::Closed);
  }
 }
 fn run(
@@ -278,6 +343,7 @@ fn run(
  let mut peer_counts=HashMap::<IpAddr,usize>::new();
  let mut token_owner=HashMap::<Token,u64>::new();
  let mut ready=HashSet::<u64>::new();
+ let mut send_ready=HashSet::<u64>::new();
  let mut next_id=1u64;
  let mut next_token=1usize;
  let mut accepting=!start_paused;
@@ -306,9 +372,20 @@ fn run(
      if let Some(reply)=reply{let _=reply.send(registered);}
      if is_error{failed_actor=true;break;}
     }
+    Ok(Command::Write(id,job))=>{
+     if let Some(conn)=sessions.get_mut(&id){
+      conn.writes.push_back(job);
+      let update=if conn.paused||conn.pending.is_some()||conn.closing{
+       pause(&poll,conn)
+      }else{arm(&poll,conn)};
+      if update.is_err(){failed_actor=true;break;}
+      send_ready.insert(id);
+     }else{finish_write(&shared,job,Err(WriteFailure::Closed));}
+    }
     Ok(Command::Close(id))=>{
      ready.remove(&id);
-     close_session(&poll,&mut token_owner,&mut sessions,&mut peer_counts,id);
+     send_ready.remove(&id);
+     close_session(&poll,&mut token_owner,&mut sessions,&mut peer_counts,&shared,id);
     }
     Ok(Command::Pause(id))=>{
      ready.remove(&id);
@@ -350,7 +427,7 @@ fn run(
     }
    }
   }
-  for id in closed{ready.remove(&id);close_session(&poll,&mut token_owner,&mut sessions,&mut peer_counts,id);}
+  for id in closed{ready.remove(&id);close_session(&poll,&mut token_owner,&mut sessions,&mut peer_counts,&shared,id);}
   if failed_actor{break;}
   // Pause accept while the session cap is reached instead of accepting
   // and discarding an unbounded number of established sockets.
@@ -361,6 +438,41 @@ fn run(
    if poll.registry().register(&mut listener,LISTENER,Interest::READABLE).is_err(){break;}
    listener_registered=true;
   }
+  // Per-socket WRITE budget preserves fairness while read credits may
+  // be withheld. Positive short writes continue until WouldBlock/budget.
+  let mut failed_writes=Vec::new();
+  for id in std::mem::take(&mut send_ready){
+   let Some(conn)=sessions.get_mut(&id) else{continue};
+   let mut used=0usize;
+   loop{
+    let Some(front)=conn.writes.front_mut() else{break};
+    if used>=WRITE_BUDGET{send_ready.insert(id);break;}
+    let end=front.offset.saturating_add(WRITE_BUDGET-used).min(front.bytes.len());
+    match conn.stream.write(&front.bytes[front.offset..end]){
+     Ok(0)=>{failed_writes.push(id);break;}
+     Ok(n)=>{
+      front.offset+=n;used+=n;
+      if front.offset==front.bytes.len(){
+       let complete=conn.writes.pop_front().expect("front");
+       let len=complete.bytes.len();
+       finish_write(&shared,complete,Ok(len));
+      }
+     }
+     Err(error) if error.kind()==io::ErrorKind::WouldBlock=>break,
+     Err(error) if error.kind()==io::ErrorKind::Interrupted=>continue,
+     Err(_)=>{failed_writes.push(id);break;}
+    }
+   }
+   let update=if conn.paused||conn.pending.is_some()||conn.closing{
+    pause(&poll,conn)
+   }else{arm(&poll,conn)};
+   if update.is_err(){failed_writes.push(id);}
+  }
+  for id in failed_writes{
+   ready.remove(&id);
+   close_session(&poll,&mut token_owner,&mut sessions,&mut peer_counts,&shared,id);
+  }
+  if failed_actor{break;}
   // Pending data was read before deregistration; it remains owned by
   // Connection until Actor admission succeeds (never silently dropped).
   let mut remove=Vec::new();
@@ -414,7 +526,7 @@ fn run(
     }
    }
   }
-  for id in remove{close_session(&poll,&mut token_owner,&mut sessions,&mut peer_counts,id);}
+  for id in remove{close_session(&poll,&mut token_owner,&mut sessions,&mut peer_counts,&shared,id);}
   if failed_actor||shared.stopped.load(Ordering::Acquire){break;}
   // Work-proportional accept readiness: never let a flood of peers
   // prevent existing sockets and Actor backpressure from advancing.
@@ -445,7 +557,8 @@ fn run(
     let token=Token(next_token);next_token+=1;
     let mut conn=Connection{
      stream,token,peer,registered:false,paused:false,credit_controlled,
-     pending:Some(ReadEvent::Accepted{connection:id,peer}),closing:false,
+     pending:Some(ReadEvent::Accepted{connection:id,peer}),
+     writes:VecDeque::new(),closing:false,
     };
     match deliver_pending(&poll,&actor,&mut conn){
      Ok(true)=>{if !conn.paused{ready.insert(id);}},
@@ -461,7 +574,7 @@ fn run(
   }
   if failed_actor||shared.stopped.load(Ordering::Acquire){break;}
   // Finish a bounded batch of known-ready work BEFORE another OS wait.
-  if accept_pending||!ready.is_empty(){continue;}
+  if accept_pending||!ready.is_empty()||!send_ready.is_empty(){continue;}
   let timeout=if pending_exists{Some(RETRY)}else{None};
   match poll.poll(&mut events,timeout){
    Ok(())=>{},
@@ -475,6 +588,7 @@ fn run(
     continue;
    }
    if let Some(&id)=token_owner.get(&event.token()){
+    if event.is_writable(){send_ready.insert(id);}
     if event.is_readable()||event.is_read_closed()||event.is_error(){
      ready.insert(id);
     }
@@ -489,8 +603,15 @@ fn run(
   admission.take()
  };
  drop(sender);
- for (_,mut conn) in sessions.drain(){let _=pause(&poll,&mut conn);}
- while rx.try_recv().is_ok(){};
+ for (_,mut conn) in sessions.drain(){
+  let _=pause(&poll,&mut conn);
+  fail_writes(&shared,&mut conn,WriteFailure::Closed);
+ }
+ while let Ok(cmd)=rx.try_recv(){
+  if let Command::Write(_,job)=cmd{
+   finish_write(&shared,job,Err(WriteFailure::Closed));
+  }
+ }
 }
 #[cfg(test)]
 mod tests{
@@ -697,6 +818,33 @@ mod tests{
   assert!(matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),
    ReadEvent::Accepted{..}));
   drop(client);
+  reactor.shutdown();
+ }
+ #[test]
+ fn full_duplex_send_while_read_credit_is_paused(){
+  use std::io::Read as _;
+  let runtime=Runtime::new(2,8).unwrap();
+  let (tx,rx)=mpsc::sync_channel(4);
+  let actor=runtime.spawn(8,move|event:ReadEvent,_|{
+   tx.send(event).unwrap();ActorDecision::Continue
+  }).unwrap();
+  let mut reactor=TcpReadReactor::bind_credit_controlled_paused(
+   "127.0.0.1:0",actor,2,64,8
+  ).unwrap();
+  reactor.handle().start_accepting_confirmed().unwrap()
+   .wait(Duration::from_secs(2)).unwrap();
+  let mut client=StdStream::connect(reactor.local_addr()).unwrap();
+  client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+  let id=match rx.recv_timeout(Duration::from_secs(2)).unwrap(){
+   ReadEvent::Accepted{connection,..}=>connection,
+   event=>panic!("expected Accepted, got {event:?}"),
+  };
+  let receipt=reactor.handle().send(id,b"response-1".to_vec()).unwrap();
+  let mut bytes=[0u8;10];
+  client.read_exact(&mut bytes).unwrap();
+  assert_eq!(&bytes,b"response-1");
+  assert_eq!(receipt.wait(Duration::from_secs(2)).unwrap(),Ok(10));
+  assert_eq!(reactor.handle().outbound_queued_bytes(),0);
   reactor.shutdown();
  }
  #[test]
