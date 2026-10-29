@@ -379,6 +379,89 @@ mod tests{
   server.shutdown();
  }
  #[test]
+ fn live_v1_to_v2_upgrade_keeps_old_client_rpc_on_same_socket(){
+  use ucell_app::{self,GuestProgram,GuestError};
+  use ucell_code_lifetime::CodeImage;
+  use ucell_schema::{Field,Kind,Schema};
+  use crate::wire_client::{WireClient,ClientLimits};
+  fn program(version:u32)->Arc<GuestProgram>{
+   let mut fields=vec![Field{
+    id:1,name:"counter".into(),kind:Kind::I64,default:None
+   }];
+   if version>=2{
+    fields.push(Field{
+     id:2,name:"active".into(),kind:Kind::Bool,
+     default:Some(Value::Bool(true))
+    });
+   }
+   let state_schema=Schema{type_id:100,version,fields};
+   Arc::new(GuestProgram::new(
+    Arc::new(CodeImage::new(
+     version as u64,[version as u8;32],version,()
+    )),state_schema,
+    |_actor,state,message|{
+     let Value::Record(args)=message else{return Err(GuestError::Rejected)};
+     if args.get(&0)!=Some(&Value::U64(7)){
+      return Err(GuestError::Rejected);
+     }
+     let Some(Value::I64(delta))=args.get(&1) else{
+      return Err(GuestError::Rejected);
+     };
+     let Value::Record(state)=state else{return Err(GuestError::Rejected)};
+     let Some(Value::I64(counter))=state.get_mut(&1) else{
+      return Err(GuestError::Rejected);
+     };
+     *counter=counter.checked_add(*delta).ok_or(GuestError::Rejected)?;
+     Ok(Value::I64(*counter))
+    }
+   ).unwrap())
+  }
+  let runtime=Runtime::new(3,8).unwrap();
+  let actor=ucell_app::spawn(
+   &runtime,16,program(1),
+   Value::Record(BTreeMap::from([(1,Value::I64(0))]))
+  ).unwrap();
+  let registry=Arc::new(WireRegistry::new());
+  registry.register(100,7,Schema{
+   type_id:100,version:1,
+   fields:vec![Field{
+    id:1,name:"delta".into(),kind:Kind::I64,default:None
+   }]
+  }).unwrap();
+  registry.register(100,7,Schema{
+   type_id:100,version:2,
+   fields:vec![
+    Field{id:1,name:"delta".into(),kind:Kind::I64,default:None},
+    Field{id:2,name:"flag".into(),kind:Kind::Bool,
+     default:Some(Value::Bool(false))}
+   ]
+  }).unwrap();
+  let mut server=ActorWireServer::bind_versioned_routed(
+   &runtime,"127.0.0.1:0",actor.clone(),registry,
+   InboundLimits::default()
+  ).unwrap();
+  let mut client=WireClient::connect(server.local_addr(),ClientLimits::default())
+   .unwrap();
+  let request=WireEnvelope{
+   actor_type_id:100,schema_version:1,handler_id:7,request_id:0,
+   arguments:Value::Record(BTreeMap::from([(1,Value::I64(7))]))
+  };
+  let first=client.handle().call(request.clone(),Duration::from_secs(3))
+   .unwrap().wait(Duration::from_secs(3)).unwrap();
+  assert_eq!(first.body,Value::I64(7));
+  actor.migrate_additive(program(2)).unwrap();
+  let second=client.handle().call(request,Duration::from_secs(3))
+   .unwrap().wait(Duration::from_secs(3)).unwrap();
+  assert_eq!(second.body,Value::I64(14));
+  assert_eq!(second.schema_version,1);
+  let Value::Record(state)=ucell_schema::decode(&actor.snapshot().unwrap())
+   .unwrap() else{panic!("state must remain a record")};
+  assert_eq!(state.get(&1),Some(&Value::I64(14)));
+  assert_eq!(state.get(&2),Some(&Value::Bool(true)));
+  client.shutdown();
+  server.shutdown();
+ }
+ #[test]
  fn fully_wired_server_handles_fragmented_frames_without_external_retry_setup(){
   let runtime=Runtime::new(3,8).unwrap();
   let (tx,rx)=mpsc::sync_channel(4);
