@@ -21,6 +21,8 @@ fn usage()->String{
   ucellc actor-build input.cer ACTOR VERSION OUT_DIR
   ucellc async-generate input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
   ucellc async-build input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
+  ucellc async-direct-generate input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
+  ucellc async-direct-build input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
   ucellc actor-check-upgrade OLD.cer NEW.cer ACTOR FROM_VERSION TO_VERSION
 
 Build requires clang on PATH. Only scalar i64 functions are supported in code generation."
@@ -79,13 +81,16 @@ fn actor_project(input:&Path,actor:&str,version:u32,output:&Path)->Result<(),Str
   output.display(),actor,version);
  Ok(())
 }
-fn async_project(input:&Path,qualified:&str,version:u32,output:&Path)->Result<(),String>{
+fn async_project(input:&Path,qualified:&str,version:u32,output:&Path,direct:bool)->Result<(),String>{
  let source=fs::read_to_string(input).map_err(|e|format!("{}: {e}",input.display()))?;
  let ast=program(input)?;
  let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize()
   .map_err(|e|format!("ucell workspace root: {e}"))?;
- let generated=ucellc_native_async::generate(&ast,&source,qualified,version,&root)
-  .map_err(|e|e.0)?;
+ let generated=if direct{
+  ucellc_native_async::generate_direct(&ast,qualified,version,&root)
+ }else{
+  ucellc_native_async::generate(&ast,&source,qualified,version,&root)
+ }.map_err(|e|e.0)?;
  fs::create_dir_all(output.join("src")).map_err(|e|e.to_string())?;
  fs::write(output.join("Cargo.toml"),generated.cargo_toml)
   .map_err(|e|e.to_string())?;
@@ -119,12 +124,13 @@ fn go()->Result<(),String>{
    for (id,name) in result.added_fields{println!("added field #{id}: {name}");}
    for name in result.added_handlers{println!("added handler: {name}");}
   }
-  "async-generate"|"async-build"=>{
+  "async-generate"|"async-build"|"async-direct-generate"|"async-direct-build"=>{
    if args.len()!=6{return Err(usage());}
    let version=args[4].parse::<u32>().map_err(|e|e.to_string())?;
    let output=Path::new(&args[5]);
-   async_project(input,&args[3],version,output)?;
-   if op=="async-build"{
+   let direct=op.starts_with("async-direct-");
+   async_project(input,&args[3],version,output,direct)?;
+   if op=="async-build"||op=="async-direct-build"{
     let status=Command::new("cargo").arg("build").arg("--release")
      .arg("--manifest-path").arg(output.join("Cargo.toml"))
      .status().map_err(|e|format!("cannot launch cargo: {e}"))?;
