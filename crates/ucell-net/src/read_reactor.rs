@@ -10,7 +10,7 @@ use std::net::{IpAddr,SocketAddr,ToSocketAddrs};
 use std::sync::{Arc,Mutex,mpsc::{self,SyncSender,Receiver,TrySendError,TryRecvError}};
 use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
 use std::thread::{self,JoinHandle};
-use std::time::Duration;
+use std::time::{Duration,Instant};
 use mio::net::{TcpListener,TcpStream};
 use mio::{Events,Interest,Poll,Token,Waker};
 use ucell_runtime::{ActorRef,SendError};
@@ -24,6 +24,7 @@ const MAX_ACCEPT_PER_TURN:usize=128;
 const MAX_SEND_BYTES:usize=ucell_wire::MAX_FRAME+4;
 const MAX_OUTBOUND_BYTES:usize=32*1024*1024;
 const WRITE_BUDGET:usize=256*1024;
+const HALF_CLOSE_DRAIN_GRACE:Duration=Duration::from_secs(2);
 const RETRY:Duration=Duration::from_millis(20);
 
 #[derive(Debug)]
@@ -183,6 +184,7 @@ struct Connection{
  pending:Option<ReadEvent>,
  writes:VecDeque<PendingWrite>,
  closing:bool,
+ closed_at:Option<Instant>,
 }
 pub struct TcpReadReactor{
  local:SocketAddr,
@@ -414,20 +416,19 @@ fn run(
   // Retry delivery only while there are such pending events, with a
   // bounded sleep; ordinary idle sessions use a fully blocking Poll.
   let mut pending_exists=false;
-  let mut closed=Vec::new();
   for (&id,conn) in sessions.iter_mut(){
    if conn.pending.is_some(){
     match deliver_pending(&poll,&actor,conn){
      Ok(true)=>{
-      if conn.closing{closed.push(id);}
-      else{ready.insert(id);}
+      // A peer's FIN closes READ, not the WRITE half. Let a business
+      // Actor finish its queued reply within a finite drain window.
+      if !conn.closing{ready.insert(id);}
      }
      Ok(false)=>pending_exists=true,
      Err(_)=>{failed_actor=true;break;}
     }
    }
   }
-  for id in closed{ready.remove(&id);close_session(&poll,&mut token_owner,&mut sessions,&mut peer_counts,&shared,id);}
   if failed_actor{break;}
   // Pause accept while the session cap is reached instead of accepting
   // and discarding an unbounded number of established sockets.
@@ -485,7 +486,6 @@ fn run(
   if failed_actor{break;}
   // Pending data was read before deregistration; it remains owned by
   // Connection until Actor admission succeeds (never silently dropped).
-  let mut remove=Vec::new();
   for id in std::mem::take(&mut ready){
    let Some(conn)=sessions.get_mut(&id) else{continue};
    if conn.pending.is_some()||conn.closing||conn.paused{continue;}
@@ -495,6 +495,7 @@ fn run(
     match conn.stream.read(&mut data){
      Ok(0)=>{
       conn.closing=true;
+      conn.closed_at=Some(Instant::now());
       conn.pending=Some(ReadEvent::Closed{connection:id,os_error:None});
       let _=pause(&poll,conn);
       break;
@@ -519,6 +520,8 @@ fn run(
      Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
      Err(e)=>{
       conn.closing=true;
+      conn.closed_at=None; // Fatal read error: no grace period.
+
       conn.pending=Some(ReadEvent::Closed{
        connection:id,os_error:e.raw_os_error()
       });
@@ -530,13 +533,28 @@ fn run(
    if failed_actor{break;}
    if conn.closing{
     match deliver_pending(&poll,&actor,conn){
-     Ok(true)=>remove.push(id),
+     Ok(true)=>{},
      Ok(false)=>pending_exists=true,
      Err(_)=>{failed_actor=true;break;}
     }
    }
   }
-  for id in remove{close_session(&poll,&mut token_owner,&mut sessions,&mut peer_counts,&shared,id);}
+  // A peer FIN may arrive before its Actor handler sends a reply.
+  // Retain the socket for a fixed grace period, but NEVER indefinitely:
+  // a peer that stops reading cannot pin arbitrarily many send buffers.
+  let now=Instant::now();
+  let terminal:Vec<u64>=sessions.iter().filter_map(|(&id,conn)|{
+   if !conn.closing||conn.pending.is_some(){return None;}
+   let expired=conn.closed_at
+    .map(|since|now.saturating_duration_since(since)>=HALF_CLOSE_DRAIN_GRACE)
+    .unwrap_or(true);
+   expired.then_some(id)
+  }).collect();
+  for id in terminal{
+   ready.remove(&id);
+   send_ready.remove(&id);
+   close_session(&poll,&mut token_owner,&mut sessions,&mut peer_counts,&shared,id);
+  }
   if failed_actor||shared.stopped.load(Ordering::Acquire){break;}
   // Work-proportional accept readiness: never let a flood of peers
   // prevent existing sockets and Actor backpressure from advancing.
@@ -568,7 +586,7 @@ fn run(
     let mut conn=Connection{
      stream,token,peer,registered:false,paused:false,credit_controlled,
      pending:Some(ReadEvent::Accepted{connection:id,peer}),
-     writes:VecDeque::new(),closing:false,
+     writes:VecDeque::new(),closing:false,closed_at:None,
     };
     match deliver_pending(&poll,&actor,&mut conn){
      Ok(true)=>{if !conn.paused{ready.insert(id);}},
@@ -585,7 +603,9 @@ fn run(
   if failed_actor||shared.stopped.load(Ordering::Acquire){break;}
   // Finish a bounded batch of known-ready work BEFORE another OS wait.
   if accept_pending||!ready.is_empty()||!send_ready.is_empty(){continue;}
-  let timeout=if pending_exists{Some(RETRY)}else{None};
+  let closing_exists=sessions.values().any(|session|
+   session.closing&&session.pending.is_none());
+  let timeout=if pending_exists||closing_exists{Some(RETRY)}else{None};
   match poll.poll(&mut events,timeout){
    Ok(())=>{},
    Err(error) if error.kind()==io::ErrorKind::Interrupted=>continue,
@@ -828,6 +848,39 @@ mod tests{
   assert!(matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),
    ReadEvent::Accepted{..}));
   drop(client);
+  reactor.shutdown();
+ }
+ #[test]
+ fn tcp_fin_does_not_discard_actor_reply_pending_in_write_half(){
+  use std::io::Read as _;
+  let runtime=Runtime::new(2,8).unwrap();
+  let (tx,rx)=mpsc::sync_channel(8);
+  let actor=runtime.spawn(8,move|event:ReadEvent,_|{
+   tx.send(event).unwrap();ActorDecision::Continue
+  }).unwrap();
+  let mut reactor=TcpReadReactor::bind_credit_controlled_paused(
+   "127.0.0.1:0",actor,2,1024,8
+  ).unwrap();
+  reactor.handle().start_accepting_confirmed().unwrap()
+   .wait(Duration::from_secs(2)).unwrap();
+  let mut socket=StdStream::connect(reactor.local_addr()).unwrap();
+  socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+  let id=match rx.recv_timeout(Duration::from_secs(2)).unwrap(){
+   ReadEvent::Accepted{connection,..}=>connection,_=>panic!("accept"),
+  };
+  socket.write_all(b"request").unwrap();
+  socket.shutdown(std::net::Shutdown::Write).unwrap();
+  reactor.handle().resume(id).unwrap();
+  assert!(matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+   ReadEvent::Data{..}));
+  reactor.handle().resume(id).unwrap();
+  assert!(matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+   ReadEvent::Closed{..}));
+  let done=reactor.handle().send(id,b"reply".to_vec()).unwrap();
+  let mut payload=[0u8;5];
+  socket.read_exact(&mut payload).unwrap();
+  assert_eq!(&payload,b"reply");
+  assert_eq!(done.wait(Duration::from_secs(2)).unwrap(),Ok(5));
   reactor.shutdown();
  }
  #[test]
