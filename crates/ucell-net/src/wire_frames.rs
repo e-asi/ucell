@@ -6,9 +6,10 @@ use ucell_wire::{self,WireEnvelope};
 
 pub const PREFIX_LEN:usize=4;
 const MAX_BATCH_OUTPUT:usize=4096;
+pub const MAX_FEED_CHUNK:usize=64*1024;
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub enum Error{
- ZeroLength,LengthOverflow,TooLarge,InvalidWire(ucell_wire::Error),
+ ZeroLength,LengthOverflow,TooLarge,InputChunkTooLarge,InvalidWire(ucell_wire::Error),
  Poisoned,TooManyFrames,
 }
 pub fn encode(envelope:&WireEnvelope)->Result<Vec<u8>,Error>{
@@ -48,6 +49,10 @@ impl WireDecoder{
  /// resume parsing at an unauthenticated byte offset.
  pub fn feed(&mut self,input:&[u8])->Result<Vec<WireEnvelope>,Error>{
   if self.poisoned{return Err(Error::Poisoned);}
+  if input.len()>MAX_FEED_CHUNK{
+   self.poisoned=true;self.bytes.clear();self.expected=None;self.prefix_used=0;
+   return Err(Error::InputChunkTooLarge);
+  }
   match self.feed_internal(input){
    Ok(value)=>Ok(value),
    Err(error)=>{

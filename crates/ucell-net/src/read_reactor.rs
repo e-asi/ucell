@@ -38,7 +38,7 @@ impl ReadEvent{
 }
 #[derive(Debug)]
 pub enum ReadError{Closed,Full,Io(io::Error)}
-enum Command{Close(u64)}
+enum Command{Close(u64),Pause(u64),Resume(u64)}
 struct Shared{
  commands:Mutex<Option<SyncSender<Command>>>,
  stopped:AtomicBool,
@@ -48,11 +48,24 @@ struct Shared{
 pub struct ReadHandle{shared:Arc<Shared>}
 impl ReadHandle{
  pub fn close(&self,connection:u64)->Result<(),ReadError>{
+  self.submit(Command::Close(connection))
+ }
+ /// Stop accepting new reads on one connection. Already admitted Actor
+ /// messages remain owned by the mailbox and are not retracted.
+ pub fn pause(&self,connection:u64)->Result<(),ReadError>{
+  self.submit(Command::Pause(connection))
+ }
+ /// Grant one more read turn in the credit-controlled mode. Must be
+ /// called after processing Accepted/Data to avoid unbounded backlog.
+ pub fn resume(&self,connection:u64)->Result<(),ReadError>{
+  self.submit(Command::Resume(connection))
+ }
+ fn submit(&self,command:Command)->Result<(),ReadError>{
   let admitted={
    let guard=self.shared.commands.lock().unwrap_or_else(|e|e.into_inner());
    match guard.as_ref(){
     None=>Err(ReadError::Closed),
-    Some(sender)=>match sender.try_send(Command::Close(connection)){
+    Some(sender)=>match sender.try_send(command){
      Ok(())=>Ok(()),
      Err(TrySendError::Full(_))=>Err(ReadError::Full),
      Err(TrySendError::Disconnected(_))=>Err(ReadError::Closed),
@@ -83,6 +96,8 @@ struct Connection{
  token:Token,
  peer:SocketAddr,
  registered:bool,
+ paused:bool,
+ credit_controlled:bool,
  pending:Option<ReadEvent>,
  closing:bool,
 }
@@ -96,8 +111,22 @@ impl TcpReadReactor{
   address:A,actor:ActorRef<ReadEvent>,
   max_connections:usize,max_chunk:usize,command_capacity:usize
  )->io::Result<Self>{
-  if max_connections==0||max_chunk==0||max_chunk>MAX_CHUNK||
-    command_capacity==0{
+  Self::bind_mode(address,actor,max_connections,max_chunk,command_capacity,false)
+ }
+ /// One Actor admission event grants no implicit next-read credit. The
+ /// Actor explicitly calls ReadHandle::resume(id) after processing each
+ /// Accepted/Data message. Useful for expensive protocol/DB handlers.
+ pub fn bind_credit_controlled<A:ToSocketAddrs>(
+  address:A,actor:ActorRef<ReadEvent>,
+  max_connections:usize,max_chunk:usize,command_capacity:usize
+ )->io::Result<Self>{
+  Self::bind_mode(address,actor,max_connections,max_chunk,command_capacity,true)
+ }
+ fn bind_mode<A:ToSocketAddrs>(
+  address:A,actor:ActorRef<ReadEvent>,max_connections:usize,
+  max_chunk:usize,command_capacity:usize,credit_controlled:bool
+ )->io::Result<Self>{
+  if max_connections==0||max_chunk==0||max_chunk>MAX_CHUNK||command_capacity==0{
    return Err(io::Error::new(io::ErrorKind::InvalidInput,
     "TCP accept/read limits must be nonzero; max_chunk <= 65536"));
   }
@@ -114,7 +143,7 @@ impl TcpReadReactor{
   });
   let cloned=Arc::clone(&shared);
   let worker=thread::spawn(move||run(poll,listener,actor,rx,cloned,
-   max_connections,max_chunk));
+   max_connections,max_chunk,credit_controlled));
   Ok(Self{local,handle:ReadHandle{shared},worker:Some(worker)})
  }
  pub fn local_addr(&self)->SocketAddr{self.local}
@@ -145,9 +174,15 @@ fn deliver_pending(
  poll:&Poll,actor:&ActorRef<ReadEvent>,conn:&mut Connection
 )->io::Result<bool>{
  let Some(event)=conn.pending.take() else{return Ok(true)};
+ let charged=matches!(event,ReadEvent::Accepted{..}|ReadEvent::Data{..});
  match actor.try_send(event){
   Ok(())=>{
-   if !conn.closing{arm(poll,conn)?;}
+   if conn.credit_controlled&&charged{
+    conn.paused=true;
+    pause(poll,conn)?;
+   }else if !conn.closing&&!conn.paused{
+    arm(poll,conn)?;
+   }
    Ok(true)
   }
   Err(SendError::Full(event))=>{
@@ -188,10 +223,24 @@ fn run(
   loop{
    match rx.try_recv(){
     Ok(Command::Close(id))=>{
-     // Explicit close releases this socket and its pending bytes. No
-     // implicit Closed event is produced after an owner-issued close.
      ready.remove(&id);
      close_session(&poll,&mut token_owner,&mut sessions,id);
+    }
+    Ok(Command::Pause(id))=>{
+     ready.remove(&id);
+     if let Some(conn)=sessions.get_mut(&id){
+      conn.paused=true;
+      if pause(&poll,conn).is_err(){failed_actor=true;break;}
+     }
+    }
+    Ok(Command::Resume(id))=>{
+     if let Some(conn)=sessions.get_mut(&id){
+      conn.paused=false;
+      if conn.pending.is_none()&&!conn.closing{
+       if arm(&poll,conn).is_err(){failed_actor=true;break;}
+       ready.insert(id);
+      }
+     }
     }
     Err(TryRecvError::Empty)=>break,
     Err(TryRecvError::Disconnected)=>break,
@@ -230,7 +279,7 @@ fn run(
   let mut remove=Vec::new();
   for id in std::mem::take(&mut ready){
    let Some(conn)=sessions.get_mut(&id) else{continue};
-   if conn.pending.is_some()||conn.closing{continue;}
+   if conn.pending.is_some()||conn.closing||conn.paused{continue;}
    let mut used=0usize;
    loop{
     let mut data=vec![0u8;max_chunk];
@@ -246,7 +295,7 @@ fn run(
       conn.pending=Some(ReadEvent::Data{connection:id,bytes:data});
       used+=n;
       match deliver_pending(&poll,&actor,conn){
-       Ok(true)=>{},
+       Ok(true)=>{if conn.paused{break;}},
        Ok(false)=>{pending_exists=true;break;}
        Err(_)=>{failed_actor=true;break;}
       }
@@ -306,11 +355,11 @@ fn run(
      let id=next_id;next_id+=1;
      let token=Token(next_token);next_token+=1;
      let mut conn=Connection{
-      stream,token,peer,registered:false,
+      stream,token,peer,registered:false,paused:false,credit_controlled,
       pending:Some(ReadEvent::Accepted{connection:id,peer}),closing:false,
      };
      match deliver_pending(&poll,&actor,&mut conn){
-      Ok(true)=>{ready.insert(id);}
+      Ok(true)=>{if !conn.paused{ready.insert(id);}}
       Ok(false)=>{pending_exists=true;}
       Err(_)=>{failed_actor=true;break;}
      }
@@ -394,6 +443,33 @@ mod tests{
    }
   }
   assert_eq!(output,b"0123456789abcdef");
+  reactor.shutdown();
+ }
+ #[test]
+ fn credit_controlled_read_requires_one_explicit_resume_per_chunk(){
+  let runtime=Runtime::new(2,8).unwrap();
+  let (tx,rx)=mpsc::sync_channel(8);
+  let actor=runtime.spawn(8,move|event:ReadEvent,_|{
+   tx.send(event).unwrap();ActorDecision::Continue
+  }).unwrap();
+  let mut reactor=TcpReadReactor::bind_credit_controlled(
+   "127.0.0.1:0",actor,2,4,8
+  ).unwrap();
+  let handle=reactor.handle();
+  let mut client=StdStream::connect(reactor.local_addr()).unwrap();
+  let id=match rx.recv_timeout(Duration::from_secs(2)).unwrap(){
+   ReadEvent::Accepted{connection,..}=>connection,
+   event=>panic!("expected Accepted: {event:?}"),
+  };
+  client.write_all(b"12345678").unwrap();
+  assert!(rx.recv_timeout(Duration::from_millis(40)).is_err());
+  handle.resume(id).unwrap();
+  assert!(matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+   ReadEvent::Data{bytes,..} if bytes==b"1234"));
+  assert!(rx.recv_timeout(Duration::from_millis(40)).is_err());
+  handle.resume(id).unwrap();
+  assert!(matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+   ReadEvent::Data{bytes,..} if bytes==b"5678"));
   reactor.shutdown();
  }
  #[test]
