@@ -25,6 +25,7 @@ pub struct InboundLimits{
  pub max_pending_frames:usize,
  pub max_pending_bytes_per_connection:usize,
  pub max_pending_bytes_total:usize,
+ pub max_incomplete_bytes_total:usize,
  /// Plain Wire SHA256 is not authentication. Explicitly opt in to
  /// binding a publicly reachable address before TLS is implemented.
  pub allow_unauthenticated_remote:bool,
@@ -39,6 +40,7 @@ impl Default for InboundLimits{
   max_pending_frames:32,
   max_pending_bytes_per_connection:2*ucell_wire::MAX_FRAME,
   max_pending_bytes_total:32*ucell_wire::MAX_FRAME,
+  max_incomplete_bytes_total:16*ucell_wire::MAX_FRAME,
   allow_unauthenticated_remote:false,
   retry_interval:Duration::from_millis(20),
  }}
@@ -80,6 +82,7 @@ impl ActorWireServer{
    limits.read_actor_mailbox==0||limits.max_pending_frames==0||
    limits.max_pending_bytes_per_connection==0||
    limits.max_pending_bytes_total<limits.max_pending_bytes_per_connection||
+   limits.max_incomplete_bytes_total==0||
    limits.retry_interval.is_zero(){
    return Err(io::Error::new(io::ErrorKind::InvalidInput,"invalid Actor Wire inbound limits"));
   }
@@ -129,6 +132,8 @@ impl ActorWireServer{
    ),
   }.and_then(|ingress|ingress.with_memory_limits(
    limits.max_pending_bytes_per_connection,limits.max_pending_bytes_total
+  )).and_then(|ingress|ingress.with_incomplete_limit(
+   limits.max_incomplete_bytes_total
   )).map_err(|error|io::Error::other(format!("cannot create Wire ingress: {error:?}")))?;
   let ingress=Arc::new(Mutex::new(inbound));
   let retry=WireRetryDriver::start(
