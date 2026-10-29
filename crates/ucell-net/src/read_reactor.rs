@@ -1,0 +1,372 @@
+//! Actor-delivered, bounded, nonblocking TCP accept/read reactor.
+//!
+//! One Mio Poll thread owns every socket. Reads are capped to one pending
+//! chunk per connection when an Actor mailbox is full. The poll registration
+//! is removed while backpressured so level-triggered sockets cannot spin.
+//! No guest or native callback pointers are stored in the network driver.
+use std::collections::{HashMap,HashSet};
+use std::io::{self,Read};
+use std::net::{SocketAddr,ToSocketAddrs};
+use std::sync::{Arc,Mutex,mpsc::{self,SyncSender,Receiver,TrySendError,TryRecvError}};
+use std::sync::atomic::{AtomicBool,Ordering};
+use std::thread::{self,JoinHandle};
+use std::time::Duration;
+use mio::net::{TcpListener,TcpStream};
+use mio::{Events,Interest,Poll,Token,Waker};
+use ucell_runtime::{ActorRef,SendError};
+
+const LISTENER:Token=Token(0);
+const WAKE:Token=Token(usize::MAX);
+const EVENT_BATCH:usize=1024;
+const MAX_CHUNK:usize=64*1024;
+const PER_SOCKET_TURN:usize=256*1024;
+const RETRY:Duration=Duration::from_millis(20);
+
+#[derive(Debug)]
+pub enum ReadEvent {
+ Accepted{connection:u64,peer:SocketAddr},
+ Data{connection:u64,bytes:Vec<u8>},
+ Closed{connection:u64,os_error:Option<i32>},
+}
+impl ReadEvent{
+ pub fn connection(&self)->u64{
+  match self{
+   Self::Accepted{connection,..}|Self::Data{connection,..}|
+   Self::Closed{connection,..}=>*connection,
+  }
+ }
+}
+#[derive(Debug)]
+pub enum ReadError{Closed,Full,Io(io::Error)}
+enum Command{Close(u64)}
+struct Shared{
+ commands:Mutex<Option<SyncSender<Command>>>,
+ stopped:AtomicBool,
+ waker:Arc<Waker>,
+}
+#[derive(Clone)]
+pub struct ReadHandle{shared:Arc<Shared>}
+impl ReadHandle{
+ pub fn close(&self,connection:u64)->Result<(),ReadError>{
+  let admitted={
+   let guard=self.shared.commands.lock().unwrap_or_else(|e|e.into_inner());
+   match guard.as_ref(){
+    None=>Err(ReadError::Closed),
+    Some(sender)=>match sender.try_send(Command::Close(connection)){
+     Ok(())=>Ok(()),
+     Err(TrySendError::Full(_))=>Err(ReadError::Full),
+     Err(TrySendError::Disconnected(_))=>Err(ReadError::Closed),
+    },
+   }
+  };
+  admitted?;
+  // After successful admission, wake failure is not a rejection:
+  // the reactor still owns the queued Close command.
+  if self.shared.waker.wake().is_err(){
+   self.shared.stopped.store(true,Ordering::Release);
+  }
+  Ok(())
+ }
+ pub fn stop(&self){
+  let sender={
+   let mut guard=self.shared.commands.lock().unwrap_or_else(|e|e.into_inner());
+   self.shared.stopped.store(true,Ordering::Release);
+   guard.take()
+  };
+  drop(sender);
+  let _=self.shared.waker.wake();
+ }
+ pub fn is_stopped(&self)->bool{self.shared.stopped.load(Ordering::Acquire)}
+}
+struct Connection{
+ stream:TcpStream,
+ token:Token,
+ peer:SocketAddr,
+ registered:bool,
+ pending:Option<ReadEvent>,
+ closing:bool,
+}
+pub struct TcpReadReactor{
+ local:SocketAddr,
+ handle:ReadHandle,
+ worker:Option<JoinHandle<()>>,
+}
+impl TcpReadReactor{
+ pub fn bind<A:ToSocketAddrs>(
+  address:A,actor:ActorRef<ReadEvent>,
+  max_connections:usize,max_chunk:usize,command_capacity:usize
+ )->io::Result<Self>{
+  if max_connections==0||max_chunk==0||max_chunk>MAX_CHUNK||
+    command_capacity==0{
+   return Err(io::Error::new(io::ErrorKind::InvalidInput,
+    "TCP accept/read limits must be nonzero; max_chunk <= 65536"));
+  }
+  let address=address.to_socket_addrs()?.next()
+   .ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"missing TCP bind address"))?;
+  let mut listener=TcpListener::bind(address)?;
+  let local=listener.local_addr()?;
+  let poll=Poll::new()?;
+  poll.registry().register(&mut listener,LISTENER,Interest::READABLE)?;
+  let waker=Arc::new(Waker::new(poll.registry(),WAKE)?);
+  let (tx,rx)=mpsc::sync_channel(command_capacity);
+  let shared=Arc::new(Shared{
+   commands:Mutex::new(Some(tx)),stopped:AtomicBool::new(false),waker,
+  });
+  let cloned=Arc::clone(&shared);
+  let worker=thread::spawn(move||run(poll,listener,actor,rx,cloned,
+   max_connections,max_chunk));
+  Ok(Self{local,handle:ReadHandle{shared},worker:Some(worker)})
+ }
+ pub fn local_addr(&self)->SocketAddr{self.local}
+ pub fn handle(&self)->ReadHandle{self.handle.clone()}
+ pub fn shutdown(&mut self){
+  self.handle.stop();
+  if let Some(worker)=self.worker.take(){let _=worker.join();}
+ }
+}
+impl Drop for TcpReadReactor{
+ fn drop(&mut self){self.shutdown();}
+}
+fn pause(poll:&Poll,conn:&mut Connection)->io::Result<()>{
+ if conn.registered{
+  poll.registry().deregister(&mut conn.stream)?;
+  conn.registered=false;
+ }
+ Ok(())
+}
+fn arm(poll:&Poll,conn:&mut Connection)->io::Result<()>{
+ if !conn.registered&&!conn.closing{
+  poll.registry().register(&mut conn.stream,conn.token,Interest::READABLE)?;
+  conn.registered=true;
+ }
+ Ok(())
+}
+fn deliver_pending(
+ poll:&Poll,actor:&ActorRef<ReadEvent>,conn:&mut Connection
+)->io::Result<bool>{
+ let Some(event)=conn.pending.take() else{return Ok(true)};
+ match actor.try_send(event){
+  Ok(())=>{
+   if !conn.closing{arm(poll,conn)?;}
+   Ok(true)
+  }
+  Err(SendError::Full(event))=>{
+   conn.pending=Some(event);
+   pause(poll,conn)?;
+   Ok(false)
+  }
+  Err(SendError::Closed(_)|SendError::RuntimeStopped(_))=>{
+   // Caller no longer owns an Actor mailbox. Terminate the read
+   // session rather than buffering messages with no consumer.
+   Err(io::Error::new(io::ErrorKind::BrokenPipe,"TCP owner Actor closed"))
+  }
+ }
+}
+fn close_session(
+ poll:&Poll,owner:&mut HashMap<Token,u64>,
+ sessions:&mut HashMap<u64,Connection>,id:u64,
+){
+ if let Some(mut conn)=sessions.remove(&id){
+  owner.remove(&conn.token);
+  let _=pause(poll,&mut conn);
+ }
+}
+fn run(
+ mut poll:Poll,mut listener:TcpListener,actor:ActorRef<ReadEvent>,
+ rx:Receiver<Command>,shared:Arc<Shared>,
+ max_connections:usize,max_chunk:usize
+){
+ let mut events=Events::with_capacity(EVENT_BATCH);
+ let mut sessions=HashMap::<u64,Connection>::new();
+ let mut token_owner=HashMap::<Token,u64>::new();
+ let mut ready=HashSet::<u64>::new();
+ let mut next_id=1u64;
+ let mut next_token=1usize;
+ let mut listener_registered=true;
+ let mut failed_actor=false;
+ while !shared.stopped.load(Ordering::Acquire)&&!failed_actor{
+  loop{
+   match rx.try_recv(){
+    Ok(Command::Close(id))=>{
+     // Explicit close releases this socket and its pending bytes. No
+     // implicit Closed event is produced after an owner-issued close.
+     ready.remove(&id);
+     close_session(&poll,&mut token_owner,&mut sessions,id);
+    }
+    Err(TryRecvError::Empty)=>break,
+    Err(TryRecvError::Disconnected)=>break,
+   }
+  }
+  // A blocked mailbox creates at most one pending event per connection.
+  // Retry delivery only while there are such pending events, with a
+  // bounded sleep; ordinary idle sessions use a fully blocking Poll.
+  let mut pending_exists=false;
+  let mut closed=Vec::new();
+  for (&id,conn) in sessions.iter_mut(){
+   if conn.pending.is_some(){
+    match deliver_pending(&poll,&actor,conn){
+     Ok(true)=>{
+      if conn.closing{closed.push(id);}
+      else{ready.insert(id);}
+     }
+     Ok(false)=>pending_exists=true,
+     Err(_)=>{failed_actor=true;break;}
+    }
+   }
+  }
+  for id in closed{ready.remove(&id);close_session(&poll,&mut token_owner,&mut sessions,id);}
+  if failed_actor{break;}
+  // Pause accept while the session cap is reached instead of accepting
+  // and discarding an unbounded number of established sockets.
+  if sessions.len()>=max_connections&&listener_registered{
+   if poll.registry().deregister(&mut listener).is_err(){break;}
+   listener_registered=false;
+  }else if sessions.len()<max_connections&&!listener_registered{
+   if poll.registry().register(&mut listener,LISTENER,Interest::READABLE).is_err(){break;}
+   listener_registered=true;
+  }
+  // Pending data was read before deregistration; it remains owned by
+  // Connection until Actor admission succeeds (never silently dropped).
+  let mut remove=Vec::new();
+  for id in std::mem::take(&mut ready){
+   let Some(conn)=sessions.get_mut(&id) else{continue};
+   if conn.pending.is_some()||conn.closing{continue;}
+   let mut used=0usize;
+   loop{
+    let mut data=vec![0u8;max_chunk];
+    match conn.stream.read(&mut data){
+     Ok(0)=>{
+      conn.closing=true;
+      conn.pending=Some(ReadEvent::Closed{connection:id,os_error:None});
+      let _=pause(&poll,conn);
+      break;
+     }
+     Ok(n)=>{
+      data.truncate(n);
+      conn.pending=Some(ReadEvent::Data{connection:id,bytes:data});
+      used+=n;
+      match deliver_pending(&poll,&actor,conn){
+       Ok(true)=>{},
+       Ok(false)=>{pending_exists=true;break;}
+       Err(_)=>{failed_actor=true;break;}
+      }
+      if used>=PER_SOCKET_TURN{
+       ready.insert(id);
+       // Avoid lost edge notifications if a socket remains readable.
+       let _=shared.waker.wake();
+       break;
+      }
+     }
+     Err(e) if e.kind()==io::ErrorKind::WouldBlock=>break,
+     Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+     Err(e)=>{
+      conn.closing=true;
+      conn.pending=Some(ReadEvent::Closed{
+       connection:id,os_error:e.raw_os_error()
+      });
+      let _=pause(&poll,conn);
+      break;
+     }
+    }
+   }
+   if failed_actor{break;}
+   if conn.closing{
+    match deliver_pending(&poll,&actor,conn){
+     Ok(true)=>remove.push(id),
+     Ok(false)=>pending_exists=true,
+     Err(_)=>{failed_actor=true;break;}
+    }
+   }
+  }
+  for id in remove{close_session(&poll,&mut token_owner,&mut sessions,id);}
+  if failed_actor||shared.stopped.load(Ordering::Acquire){break;}
+  let timeout=if pending_exists{Some(RETRY)}else{None};
+  match poll.poll(&mut events,timeout){
+   Ok(())=>{},
+   Err(error) if error.kind()==io::ErrorKind::Interrupted=>continue,
+   Err(_)=>break,
+  }
+  for event in events.iter(){
+   if event.token()==WAKE{continue;}
+   if event.token()==LISTENER{
+    // The listener socket may have a large ready backlog. Process a
+    // bounded batch before returning to existing clients.
+    for _ in 0..128{
+     if sessions.len()>=max_connections{break;}
+     let (stream,peer)=match listener.accept(){
+      Ok(v)=>v,
+      Err(e) if e.kind()==io::ErrorKind::WouldBlock=>break,
+      Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+      Err(_)=>{failed_actor=true;break;}
+     };
+     if next_id==u64::MAX||next_token==usize::MAX{
+      failed_actor=true;break;
+     }
+     let id=next_id;next_id+=1;
+     let token=Token(next_token);next_token+=1;
+     let mut conn=Connection{
+      stream,token,peer,registered:false,
+      pending:Some(ReadEvent::Accepted{connection:id,peer}),closing:false,
+     };
+     match deliver_pending(&poll,&actor,&mut conn){
+      Ok(true)=>{ready.insert(id);}
+      Ok(false)=>{pending_exists=true;}
+      Err(_)=>{failed_actor=true;break;}
+     }
+     token_owner.insert(token,id);
+     sessions.insert(id,conn);
+    }
+    continue;
+   }
+   if let Some(&id)=token_owner.get(&event.token()){
+    if event.is_readable()||event.is_read_closed()||event.is_error(){
+     ready.insert(id);
+    }
+   }
+  }
+ }
+ for (_,mut conn) in sessions.drain(){let _=pause(&poll,&mut conn);}
+ while let Ok(Command::Close(_))=rx.try_recv(){}
+ shared.stopped.store(true,Ordering::Release);
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use std::net::TcpStream as StdStream;
+ use std::io::Write;
+ use std::sync::mpsc;
+ use ucell_runtime::{Runtime,ActorDecision};
+ #[test]
+ fn accept_and_receive_two_data_chunks_as_actor_messages(){
+  let runtime=Runtime::new(2,16).unwrap();
+  let (tx,rx)=mpsc::sync_channel(8);
+  let actor=runtime.spawn(16,move|event:ReadEvent,_|{
+   tx.send(event).unwrap();ActorDecision::Continue
+  }).unwrap();
+  let mut reactor=TcpReadReactor::bind("127.0.0.1:0",actor,4,8,8).unwrap();
+  let mut client=StdStream::connect(reactor.local_addr()).unwrap();
+  let first=rx.recv_timeout(Duration::from_secs(2)).unwrap();
+  let id=match first{ReadEvent::Accepted{connection,..}=>connection,_=>panic!()};
+  client.write_all(b"abcdefghijkl").unwrap();
+  let mut data=Vec::new();
+  while data.len()<12{
+   match rx.recv_timeout(Duration::from_secs(2)).unwrap(){
+    ReadEvent::Data{connection,bytes}=>{
+     assert_eq!(connection,id);data.extend(bytes);
+    }
+    other=>panic!("unexpected: {other:?}"),
+   }
+  }
+  assert_eq!(&data,b"abcdefghijkl");
+  reactor.shutdown();
+ }
+ #[test]
+ fn stopped_reactor_rejects_more_close_commands(){
+  let runtime=Runtime::new(1,4).unwrap();
+  let actor=runtime.spawn(4,|_event:ReadEvent,_|ActorDecision::Continue).unwrap();
+  let mut reactor=TcpReadReactor::bind("127.0.0.1:0",actor,2,16,2).unwrap();
+  let handle=reactor.handle();
+  reactor.shutdown();
+  assert!(matches!(handle.close(1),Err(ReadError::Closed)));
+ }
+}
