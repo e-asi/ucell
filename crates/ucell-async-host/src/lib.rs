@@ -365,6 +365,27 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
  spawn_inner_mode(runtime,code,Some(pin),machine,outbox,mailbox_capacity,
   reductions_per_turn,StartMode::New,Some(durable),Some(pool),effect)
 }
+/// Durable, compiled native GuestAsyncV1 with bounded offloaded effects.
+/// The same original signed CodeImage is pinned through the continuation,
+/// and each queued callback holds its independent Callback-classified pin.
+pub fn spawn_durable_native_pinned_offloaded<F>(
+ runtime:&Runtime,pin:ImagePin,actor:ActorKey,inbox:Arc<DurableInbox>,
+ handle:ActorHandle,type_id:u128,initial_frame:Vec<u8>,
+ mailbox_capacity:usize,budget:u32,pool:EffectHandle,effect:F
+)->Result<AsyncSession,HostError>
+where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
+{
+ if pin.reason()!=RetainReason::Continuation{
+  return Err(HostError::InvalidPinReason);
+ }
+ let code=Arc::clone(pin.code());
+ let durable=DurableExecution{inbox,actor,release_id:code.release_id};
+ let (machine,outbox)=NativeMachine::new(Arc::clone(&code),
+  handle,type_id,initial_frame).map_err(HostError::Plan)?;
+ spawn_inner_mode(runtime,code,Some(pin),machine,outbox,
+  mailbox_capacity,budget,StartMode::New,Some(durable),
+  Some(pool),effect)
+}
 fn spawn_inner_mode<F,M,O>(
     runtime: &Runtime,
     code: Arc<CodeImage>,

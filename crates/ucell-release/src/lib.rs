@@ -326,6 +326,28 @@ impl ReleaseManager{
    mailbox_capacity,budget,pool,effect)
   .map_err(|e|Error::Async(format!("{e:?}")))
  }
+ /// Durable native GuestAsyncV1 execution with a bounded pool.
+ /// Only the active signed release can accept NEW work; the Inbox
+ /// captures the canonical frame and fsyncs Intent BEFORE queueing effect.
+ pub fn spawn_durable_native_async_offloaded<F>(
+  &self,runtime:&Runtime,id:[u8;32],actor:ActorKey,
+  inbox:Arc<DurableInbox>,handle:ActorHandle,initial_frame:Vec<u8>,
+  mailbox_capacity:usize,budget:u32,pool:EffectHandle,effect:F,
+ )->Result<AsyncSession,Error>
+ where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+  let (pin,type_id)={
+   let state=lock(&self.state);
+   if state.active!=Some(id){return Err(Error::NotActive);}
+   let entry=state.images.get(&id).ok_or(Error::NotPrepared)?;
+   let pin=self.lifetimes.pin(id,RetainReason::Continuation)
+    .map_err(|e|Error::Lifecycle(format!("{e:?}")))?;
+   (pin,entry.program.schema.type_id)
+  };
+  ucell_async_host::spawn_durable_native_pinned_offloaded(
+   runtime,pin,actor,inbox,handle,type_id,initial_frame,
+   mailbox_capacity,budget,pool,effect)
+  .map_err(|e|Error::Async(format!("{e:?}")))
+ }
  /// Reattach a previously persisted source continuation against its
  /// ORIGINAL signed release, even when the active default has moved forward.
  /// The old image MUST still be retained; otherwise the signed package must
