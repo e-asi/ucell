@@ -87,9 +87,9 @@ typedef struct ucell_guest_v1 {
     void *context;
     ucell_handle_message_fn handle;
     ucell_migrate_state_fn migrate;
-} ucell_guest_v1;
+} ucell_guest_v1_table;
 
-typedef const ucell_guest_v1 *(*ucell_guest_v1_entry_fn)(void);
+typedef const ucell_guest_v1_table *(*ucell_guest_v1_entry_fn)(void);
 
 /* Optional extension: export BOTH ucell_guest_v1 and ucell_guest_async_v1
  * when the current native loader is used. The sync entry may use a
@@ -128,10 +128,10 @@ typedef struct ucell_guest_async_v1 {
     uint64_t state_type_hi;
     void *context;
     ucell_native_async_resume_fn resume;
-} ucell_guest_async_v1;
+} ucell_guest_async_v1_table;
 
-UCELL_EXPORT const ucell_guest_v1 *ucell_guest_v1(void);
-UCELL_EXPORT const ucell_guest_async_v1 *ucell_guest_async_v1(void);
+UCELL_EXPORT const ucell_guest_v1_table *ucell_guest_v1(void);
+UCELL_EXPORT const ucell_guest_async_v1_table *ucell_guest_async_v1(void);
 
 #ifdef __cplusplus
 } /* extern "C" */
@@ -149,9 +149,9 @@ UCELL_STATIC_ASSERT(sizeof(ucell_actor_handle) == 16,
     "ucell ActorHandle must contain two 64-bit words");
 UCELL_STATIC_ASSERT(sizeof(ucell_native_async_outcome) == 16,
     "ucell native async outcome layout mismatch");
-UCELL_STATIC_ASSERT(offsetof(ucell_guest_v1, state_type_lo) == 24,
+UCELL_STATIC_ASSERT(offsetof(ucell_guest_v1_table, state_type_lo) == 24,
     "ucell guest identity field layout mismatch");
-UCELL_STATIC_ASSERT(offsetof(ucell_guest_async_v1, state_type_hi) == 32,
+UCELL_STATIC_ASSERT(offsetof(ucell_guest_async_v1_table, state_type_hi) == 32,
     "ucell async identity field layout mismatch");
 #if UINTPTR_MAX == UINT64_MAX
 UCELL_STATIC_ASSERT(sizeof(ucell_byte_span) == 16,
@@ -160,9 +160,9 @@ UCELL_STATIC_ASSERT(sizeof(ucell_mutable_byte_span) == 24,
     "ucell mutable span 64-bit layout mismatch");
 UCELL_STATIC_ASSERT(sizeof(ucell_native_async_event) == 32,
     "ucell async event 64-bit layout mismatch");
-UCELL_STATIC_ASSERT(sizeof(ucell_guest_v1) == 64,
+UCELL_STATIC_ASSERT(sizeof(ucell_guest_v1_table) == 64,
     "ucell synchronous GuestV1 64-bit layout mismatch");
-UCELL_STATIC_ASSERT(sizeof(ucell_guest_async_v1) == 56,
+UCELL_STATIC_ASSERT(sizeof(ucell_guest_async_v1_table) == 56,
     "ucell asynchronous GuestV1 64-bit layout mismatch");
 #endif
 #undef UCELL_STATIC_ASSERT
