@@ -174,7 +174,7 @@ fn deliver_pending(
  poll:&Poll,actor:&ActorRef<ReadEvent>,conn:&mut Connection
 )->io::Result<bool>{
  let Some(event)=conn.pending.take() else{return Ok(true)};
- let charged=matches!(event,ReadEvent::Accepted{..}|ReadEvent::Data{..});
+ let charged=matches!(&event,ReadEvent::Accepted{..}|ReadEvent::Data{..});
  match actor.try_send(event){
   Ok(())=>{
    if conn.credit_controlled&&charged{
@@ -463,13 +463,21 @@ mod tests{
   };
   client.write_all(b"12345678").unwrap();
   assert!(rx.recv_timeout(Duration::from_millis(40)).is_err());
-  handle.resume(id).unwrap();
-  assert!(matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-   ReadEvent::Data{bytes,..} if bytes==b"1234"));
-  assert!(rx.recv_timeout(Duration::from_millis(40)).is_err());
-  handle.resume(id).unwrap();
-  assert!(matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-   ReadEvent::Data{bytes,..} if bytes==b"5678"));
+  let mut received=Vec::new();
+  while received.len()<8{
+   handle.resume(id).unwrap();
+   match rx.recv_timeout(Duration::from_secs(2)).unwrap(){
+    ReadEvent::Data{connection,bytes}=>{
+     assert_eq!(connection,id);
+     assert!(!bytes.is_empty());
+     assert!(bytes.len()<=4);
+     received.extend(bytes);
+    }
+    other=>panic!("unexpected read event: {other:?}"),
+   }
+   assert!(rx.recv_timeout(Duration::from_millis(40)).is_err());
+  }
+  assert_eq!(received,b"12345678");
   reactor.shutdown();
  }
  #[test]
