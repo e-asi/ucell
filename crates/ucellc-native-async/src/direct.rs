@@ -18,42 +18,7 @@ fn rust_ty(t:FrameType)->&'static str{
   FrameType::Bool=>"bool",FrameType::String=>"String"}
 }
 fn slot_get(t:FrameType,id:u32)->String{
- format!("slot_{}(&slots,{id})?",rust_ty(t))
-}
-fn expr(ir:&TypedExpr)->Result<String>{
- fn visit(value:&Expression,ty:FrameType)->Result<String>{
-  match value{
-   Expression::I64(n)=>Ok(format!("{n}i64")),
-   Expression::U64(n)=>Ok(format!("{n}u64")),
-   Expression::Bool(v)=>Ok(v.to_string()),
-   Expression::Text(v)=>Ok(format!("{v:?}.to_owned()")),
-   Expression::Slot(id)=>Ok(slot_get(ty,*id)),
-   Expression::Unary{operator,operand}=>{
-    let source=visit(operand,ty)?;
-    match operator.as_str(){
-     "-"=>Ok(format!("({source}).checked_neg().ok_or_else(||\"i64 negation overflow\".to_string())?")),
-     "!"=>Ok(format!("!({source})")),
-     _=>Err(Error("unsupported typed unary operation".into())),
-    }
-   }
-   Expression::Binary{operator,left,right}=>{
-    let source_ty=if matches!(operator.as_str(),"=="|"!="|"<"|"<="|">"|">="|"&&"|"||"){
-     // Comparison result is bool; infer operand scalar kind from any
-     // referenced slot through a typed outer-node emission below.
-     return Err(Error("comparison requires expression operand annotations".into()));
-    }else{ty};
-    let l=visit(left,source_ty)?;
-    let r=visit(right,source_ty)?;
-    let op=match operator.as_str(){
-     "+"=>"checked_add","-"=>"checked_sub","*"=>"checked_mul",
-     "/"=>"checked_div","%"=>"checked_rem",
-     _=>return Err(Error("unknown arithmetic operation".into())),
-    };
-    Ok(format!("({l}).{op}({r}).ok_or_else(||\"integer overflow / zero divisor\".to_string())?"))
-   }
-  }
- }
- visit(&ir.expression,ir.ty)
+ format!("{}(&slots,{id})?",if t==FrameType::String{"slot_text".to_string()}else{format!("slot_{}",rust_ty(t))})
 }
 /// Determine static types for nested expression operands using the slot
 /// table. The compiler MIR validates types; codegen never guesses a type
@@ -272,7 +237,7 @@ fn slot_u64(slots:&BTreeMap<u32,Value>,id:u32)->Result<u64,String>{
 fn slot_bool(slots:&BTreeMap<u32,Value>,id:u32)->Result<bool,String>{
  match slots.get(&id){Some(Value::Bool(v))=>Ok(*v),_=>Err("wrong bool slot".into())}
 }
-fn slot_String(slots:&BTreeMap<u32,Value>,id:u32)->Result<String,String>{
+fn slot_text(slots:&BTreeMap<u32,Value>,id:u32)->Result<String,String>{
  match slots.get(&id){Some(Value::Text(v))=>Ok(v.clone()),_=>Err("wrong text slot".into())}
 }
 struct Outcome{frame:Vec<u8>,effect:Vec<u8>,result:Vec<u8>,step:u32,request_id:u64}
