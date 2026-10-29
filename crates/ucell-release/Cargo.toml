@@ -16,3 +16,7 @@ ed25519-dalek = "2"
 ucell-lifecycle = { path = "../ucell-lifecycle" }
 ucell-counter = { path = "../ucell-counter" }
 ucell-wire = { path = "../ucell-wire" }
+ucell-async-host = { path = "../ucell-async-host" }
+ucell-async-vm = { path = "../ucell-async-vm" }
+ucellc-continuation = { path = "../ucellc-continuation" }
+ucell-runtime = { path = "../ucell-runtime" }

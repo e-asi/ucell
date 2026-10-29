@@ -13,7 +13,11 @@ use ucell_cache::ImageCache;
 use ucell_code_lifetime::CodeImage;
 use ucell_counter::CounterJournal;
 use ucell_lifecycle::{ImagePin,ResidencyRegistry,RetainReason,RetentionReport};
-use ucell_schema::Schema;
+use ucell_schema::{Schema,Value};
+use ucell_runtime::Runtime;
+use ucellc_continuation::ContinuationPlan;
+use ucell_async_vm::AwaitRequest;
+use ucell_async_host::{AsyncSession,ReplyPort};
 use ucell_wire::{MessageCatalog,WireRegistry};
 
 fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
@@ -23,7 +27,7 @@ fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
 pub enum Error{
  InvalidTarget,InvalidAbi,NotPrepared,NotActive,
  DuplicateRelease,RetainedCapacity,RollbackForbidden,
- InvalidSchema,Package(String),Cache(String),Load(String),Counter(String),Lifecycle(String),Wire(String),Guest(GuestError),
+ InvalidSchema,Package(String),Cache(String),Load(String),Counter(String),Lifecycle(String),Wire(String),Async(String),Guest(GuestError),
 }
 impl From<GuestError> for Error{fn from(err:GuestError)->Self{Self::Guest(err)}}
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -217,6 +221,27 @@ impl ReleaseManager{
   actor.migrate(program,move|old|
    ucell_native_adapter::migrate_native(&code,old)
   ).map_err(Error::Guest)
+ }
+ /// Start the RESTRICTED interpreted .cer continuation plan using a signed
+ /// release's CodeImage, retaining the classified native image pin until the
+ /// frame finishes or is cancelled. This is not native async GuestV1 execution.
+ /// New work starts only on the active release; existing in-flight frames
+ /// retain the old release and continue across default version switches.
+ pub fn spawn_interpreted_async<F>(
+  &self,runtime:&Runtime,id:[u8;32],plan:Arc<ContinuationPlan>,
+  instance:u32,arguments:Vec<Value>,mailbox_capacity:usize,
+  budget:u32,effect:F,
+ )->Result<AsyncSession,Error>
+ where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+  let pin={
+   let state=lock(&self.state);
+   if state.active!=Some(id){return Err(Error::NotActive);}
+   self.lifetimes.pin(id,RetainReason::Continuation)
+    .map_err(|e|Error::Lifecycle(format!("{e:?}")))?
+  };
+  ucell_async_host::spawn_pinned(runtime,pin,plan,instance,arguments,
+   mailbox_capacity,budget,effect
+  ).map_err(|e|Error::Async(format!("{e:?}")))
  }
  /// Every native callback, guest destructor, frame, timer and OS operation
  /// must carry a guard until final completion or destruction.
