@@ -62,6 +62,7 @@ struct Connection{
  stream:TcpStream,
  token:Token,
  queued:VecDeque<Pending>,
+ registered:bool,
 }
 enum Command{
  Register(ConnectionId,StdTcpStream,SyncSender<io::Result<()>>),
@@ -193,15 +194,15 @@ fn run(mut poll:Poll,rx:Receiver<Command>,shared:Arc<Shared>,max_conn:usize){
       continue;
      }
      let token=Token(token_seq);token_seq+=1;
-     let mut stream=TcpStream::from_std(stream);
-     match poll.registry().register(&mut stream,token,Interest::WRITABLE){
-      Ok(())=>{
-       connections.insert(id,Connection{stream,token,queued:VecDeque::new()});
-       token_owner.insert(token,id);
-       let _=reply.send(Ok(()));
-      },
-      Err(error)=>{let _=reply.send(Err(error));},
-     }
+     // Keep idle write-only sockets OUT of the pollset. Persistently
+     // registering WRITABLE on an idle socket can spin on level-triggered
+     // backends; registering READABLE would spin on unread inbound data.
+     let stream=TcpStream::from_std(stream);
+     connections.insert(id,Connection{
+      stream,token,queued:VecDeque::new(),registered:false
+     });
+     token_owner.insert(token,id);
+     let _=reply.send(Ok(()));
     }
     Ok(Command::Write(id,token,reply))=>{
      if let Some(conn)=connections.get_mut(&id){
@@ -213,7 +214,9 @@ fn run(mut poll:Poll,rx:Receiver<Command>,shared:Arc<Shared>,max_conn:usize){
     Ok(Command::Close(id))=>{
      if let Some(mut conn)=connections.remove(&id){
       token_owner.remove(&conn.token);
-      let _=poll.registry().deregister(&mut conn.stream);
+      if conn.registered{
+       let _=poll.registry().deregister(&mut conn.stream);
+      }
       fail_connection(&shared,conn,-1);
      }
     }
@@ -239,7 +242,15 @@ fn run(mut poll:Poll,rx:Receiver<Command>,shared:Arc<Shared>,max_conn:usize){
   let mut failed=Vec::new();
   for (id,conn) in connections.iter_mut(){
    let mut error=None;
-   while let Some(job)=conn.queued.front_mut(){
+   if !conn.queued.is_empty()&&!conn.registered{
+    if let Err(e)=poll.registry().register(
+     &mut conn.stream,conn.token,Interest::WRITABLE
+    ){
+     error=Some(e.raw_os_error().unwrap_or(-1));
+    }else{conn.registered=true;}
+   }
+   while error.is_none(){
+    let Some(job)=conn.queued.front_mut() else{break;};
     let token=job.token;
     let offset=job.offset;
     let written=shared.ops.with_buffer(token,|bytes|{
@@ -264,6 +275,13 @@ fn run(mut poll:Poll,rx:Receiver<Command>,shared:Arc<Shared>,max_conn:usize){
      Err(_)=>{error=Some(-1);break;}
     }
    }
+   if error.is_none()&&conn.queued.is_empty()&&conn.registered{
+    // All bytes sent or cancelled; stop requesting continuously-ready
+    // writable events until a new command queues more data.
+    if let Err(e)=poll.registry().deregister(&mut conn.stream){
+     error=Some(e.raw_os_error().unwrap_or(-1));
+    }else{conn.registered=false;}
+   }
    if let Some(code)=error{failed.push((*id,code));}
   }
   for (id,code) in failed{
@@ -274,7 +292,11 @@ fn run(mut poll:Poll,rx:Receiver<Command>,shared:Arc<Shared>,max_conn:usize){
    }
   }
   if shared.stopped.load(Ordering::Acquire){break;}
-  if poll.poll(&mut events,None).is_err(){break;}
+  match poll.poll(&mut events,None){
+   Ok(())=>{},
+   Err(error) if error.kind()==io::ErrorKind::Interrupted=>continue,
+   Err(_)=>break,
+  }
   for event in events.iter(){
    if event.token()==WAKE{continue;}
    if let Some(&id)=token_owner.get(&event.token()){
@@ -283,7 +305,9 @@ fn run(mut poll:Poll,rx:Receiver<Command>,shared:Arc<Shared>,max_conn:usize){
       token_owner.remove(&conn.token);
       let code=conn.stream.take_error().ok().flatten()
        .and_then(|e|e.raw_os_error()).unwrap_or(-1);
-      let _=poll.registry().deregister(&mut conn.stream);
+      if conn.registered{
+       let _=poll.registry().deregister(&mut conn.stream);
+      }
       fail_connection(&shared,conn,code);
      }
     }
@@ -291,7 +315,9 @@ fn run(mut poll:Poll,rx:Receiver<Command>,shared:Arc<Shared>,max_conn:usize){
   }
  }
  for (_,mut conn) in connections.drain(){
-  let _=poll.registry().deregister(&mut conn.stream);
+  if conn.registered{
+   let _=poll.registry().deregister(&mut conn.stream);
+  }
   fail_connection(&shared,conn,-1);
  }
  // Every accepted but unprocessed submission must be completed, so its
@@ -315,6 +341,24 @@ mod tests{
  use std::net::TcpListener;
  use ucell_code_lifetime::CodeImage;
  use ucell_lifecycle::ResidencyRegistry;
+ #[test]
+ fn zero_length_write_releases_native_pin_without_socket_data(){
+  let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+  let client=StdTcpStream::connect(listener.local_addr().unwrap()).unwrap();
+  let (_peer,_)=listener.accept().unwrap();
+  let mut reactor=TcpWriteReactor::start(2,2,4).unwrap();
+  let (id,ready)=reactor.handle().register(client).unwrap();
+  ready.wait(Duration::from_secs(2)).unwrap();
+  let registry=ResidencyRegistry::new();
+  let image=[17u8;32];
+  registry.register(Arc::new(CodeImage::new(17,image,1,()))).unwrap();
+  let receipt=reactor.handle().send_pinned(id,Vec::new(),
+   registry.pin(image,RetainReason::NativeIo).unwrap()).unwrap();
+  assert_eq!(receipt.wait(Duration::from_secs(2)).unwrap().unwrap().result,
+   IoResult::Bytes(0));
+  reactor.shutdown();
+  assert!(registry.reclaim(image));
+ }
  #[test]
  fn pinned_nonblocking_socket_write_completes_and_releases_code(){
   let listener=TcpListener::bind("127.0.0.1:0").unwrap();
