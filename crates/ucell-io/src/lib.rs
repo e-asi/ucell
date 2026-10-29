@@ -3,6 +3,7 @@
 //! Cancellation requests NEVER free an in-flight buffer until completion.
 use std::pin::Pin;
 use std::sync::{Mutex,MutexGuard};
+use ucell_lifecycle::ImagePin;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct OpToken{pub slot:u64,pub generation:u64}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -14,6 +15,7 @@ pub struct Completion{pub result:IoResult,pub cancel_requested:bool}
 struct Slot{
  generation:u64,
  buffer:Option<Pin<Box<[u8]>>>,
+ code_pin:Option<ImagePin>,
  cancel_requested:bool,
 }
 struct Table{
@@ -30,17 +32,33 @@ impl OperationTable{
  /// Caller must arrange actual OS submission after acquiring this token.
  /// On a failed submission, call complete(token, Failed(...)) immediately.
  pub fn begin(&self,bytes:Vec<u8>)->Result<OpToken,OpError>{
+  self.begin_internal(bytes,None)
+ }
+ /// A native OS operation retains its exact CodeImage through the final
+ /// completion. A cancellation REQUEST only marks the token; it does not
+ /// free the buffer nor this pin until complete() confirms OS completion.
+ pub fn begin_pinned(&self,bytes:Vec<u8>,pin:ImagePin)->Result<OpToken,OpError>{
+  self.begin_internal(bytes,Some(pin))
+ }
+ fn begin_internal(&self,bytes:Vec<u8>,pin:Option<ImagePin>)->Result<OpToken,OpError>{
   let mut table=lock(&self.table);
   if table.active>=self.capacity{return Err(OpError::Capacity);}
   let buffer=Box::into_pin(bytes.into_boxed_slice());
-  let (slot,generation)=if let Some(slot)=table.free.pop(){
+  let (slot,generation)=if let Some(&slot)=table.free.last(){
+   // Do not pop the free index if generation increment fails.
+   let next=table.slots[slot].generation.checked_add(1).ok_or(OpError::Capacity)?;
+   table.free.pop();
    let entry=&mut table.slots[slot];
-   entry.generation=entry.generation.checked_add(1).ok_or(OpError::Capacity)?;
-   entry.buffer=Some(buffer);entry.cancel_requested=false;
-   (slot,entry.generation)
+   entry.generation=next;
+   entry.buffer=Some(buffer);
+   entry.code_pin=pin;
+   entry.cancel_requested=false;
+   (slot,next)
   }else{
    let slot=table.slots.len();
-   table.slots.push(Slot{generation:1,buffer:Some(buffer),cancel_requested:false});
+   table.slots.push(Slot{
+    generation:1,buffer:Some(buffer),code_pin:pin,cancel_requested:false
+   });
    (slot,1)
   };
   table.active+=1;
@@ -72,17 +90,24 @@ impl OperationTable{
  /// Only a confirmed OS completion may reclaim the buffer.
  /// Duplicate, late, or recycled-slot completions are rejected.
  pub fn complete(&self,token:OpToken,result:IoResult)->Result<Completion,OpError>{
-  let mut table=lock(&self.table);
-  let index=usize::try_from(token.slot).map_err(|_|OpError::InvalidToken)?;
-  let entry=Self::get(&mut table,token)?;
-  if let IoResult::Bytes(count)=result{
-   if count>entry.buffer.as_ref().ok_or(OpError::NotReady)?.len(){
-    return Err(OpError::InvalidToken);
+  let (cancelled,pin)={
+   let mut table=lock(&self.table);
+   let index=usize::try_from(token.slot).map_err(|_|OpError::InvalidToken)?;
+   let entry=Self::get(&mut table,token)?;
+   if let IoResult::Bytes(count)=result{
+    if count>entry.buffer.as_ref().ok_or(OpError::NotReady)?.len(){
+     return Err(OpError::InvalidToken);
+    }
    }
-  }
-  let cancelled=entry.cancel_requested;
-  entry.buffer=None;
-  table.free.push(index);table.active-=1;
+   let cancelled=entry.cancel_requested;
+   let pin=entry.code_pin.take();
+   entry.buffer=None;
+   table.free.push(index);table.active-=1;
+   (cancelled,pin)
+  };
+  // Drop guest code residency OUTSIDE the operation-table lock. Native
+  // DLL/SO destructor execution can reenter runtime or loader internals.
+  drop(pin);
   Ok(Completion{result,cancel_requested:cancelled})
  }
  pub fn active(&self)->usize{lock(&self.table).active}
@@ -90,6 +115,24 @@ impl OperationTable{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]
+ fn pinned_native_io_retains_code_until_os_completion(){
+  use std::sync::Arc;
+  use ucell_code_lifetime::CodeImage;
+  use ucell_lifecycle::{ResidencyRegistry,RetainReason};
+  let images=ResidencyRegistry::new();
+  let id=[7u8;32];
+  images.register(Arc::new(CodeImage::new(7,id,1,()))).unwrap();
+  let table=OperationTable::new(1);
+  let token=table.begin_pinned(vec![1,2,3],
+   images.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+  table.cancel(token).unwrap();
+  assert_eq!(images.pins(id),Ok(1));
+  assert!(!images.reclaim(id));
+  table.complete(token,IoResult::Cancelled).unwrap();
+  assert_eq!(images.pins(id),Ok(0));
+  assert!(images.reclaim(id));
+ }
  #[test]
  fn cancellation_does_not_free_buffer(){
   let ops=OperationTable::new(1);
