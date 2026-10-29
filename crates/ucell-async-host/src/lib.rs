@@ -720,6 +720,63 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
     #[test]
+    fn cancelled_actor_does_not_unload_old_code_before_offloaded_effect_finishes(){
+        use ucell_effects_executor::EffectExecutor;
+        use ucell_lifecycle::{ResidencyRegistry,RetainReason};
+        let registry=ResidencyRegistry::new();
+        let release=[91u8;32];
+        registry.register(Arc::new(CodeImage::new(91,release,1,()))).unwrap();
+        let ast=parse("async fn work()->i64 { let n:i64=await external(); return n; }").unwrap();
+        let Item::Function(function)=&ast.items[0] else{panic!();};
+        let plan=Arc::new(lower(function).unwrap());
+        let runtime=Runtime::new(2,8).unwrap();
+        let mut executor=EffectExecutor::new(1,2).unwrap();
+        let (started_tx,started_rx)=mpsc::sync_channel::<()>(1);
+        let (finish_tx,finish_rx)=mpsc::sync_channel::<()>(0);
+        let session=spawn_pinned_offloaded(&runtime,
+            registry.pin(release,RetainReason::Continuation).unwrap(),
+            plan,1,vec![],16,8,executor.handle(),
+            move |_request,_port|{
+                started_tx.send(()).unwrap();
+                finish_rx.recv().unwrap();
+            },
+        ).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(registry.pins(release),Ok(2));
+        session.cancel().unwrap();
+        assert!(matches!(session.recv_timeout(Duration::from_secs(2)),
+            Err(HostError::Step(_))));
+        // The Actor has stopped, but the background callback is active.
+        assert_eq!(registry.pins(release),Ok(1));
+        assert!(!registry.reclaim(release));
+        finish_tx.send(()).unwrap();
+        executor.shutdown();
+        assert_eq!(registry.pins(release),Ok(0));
+        assert!(registry.reclaim(release));
+    }
+    #[test]
+    fn effect_pool_closed_yields_terminal_error_instead_of_actor_blocking(){
+        use ucell_effects_executor::EffectExecutor;
+        use ucell_lifecycle::{ResidencyRegistry,RetainReason};
+        let registry=ResidencyRegistry::new();
+        let release=[92u8;32];
+        registry.register(Arc::new(CodeImage::new(92,release,1,()))).unwrap();
+        let mut executor=EffectExecutor::new(1,1).unwrap();
+        let handle=executor.handle();
+        executor.shutdown();
+        let ast=parse("async fn work()->i64 { let n:i64=await external(); return n; }").unwrap();
+        let Item::Function(function)=&ast.items[0] else{panic!();};
+        let runtime=Runtime::new(2,8).unwrap();
+        let session=spawn_pinned_offloaded(&runtime,
+            registry.pin(release,RetainReason::Continuation).unwrap(),
+            Arc::new(lower(function).unwrap()),1,vec![],16,8,handle,
+            move |_request,_port|{},
+        ).unwrap();
+        assert_eq!(session.recv_timeout(Duration::from_secs(2)),
+            Err(HostError::EffectPoolClosed));
+        assert!(registry.reclaim(release));
+    }
+    #[test]
     fn cancellation_is_terminal() {
         let ast = parse("async fn work()->i64 { let n:i64=await wait(); return n; }").unwrap();
         let Item::Function(f) = &ast.items[0] else { panic!() };
