@@ -15,6 +15,7 @@ use ucell_counter::CounterJournal;
 use ucell_lifecycle::{ImagePin,ResidencyRegistry,RetainReason,RetentionReport};
 use ucell_schema::{Schema,Value};
 use ucell_runtime::Runtime;
+use ucell_abi::ActorHandle;
 use ucellc_continuation::ContinuationPlan;
 use ucell_async_vm::AwaitRequest;
 use ucell_async_host::{AsyncSession,ReplyPort};
@@ -241,6 +242,29 @@ impl ReleaseManager{
   };
   ucell_async_host::spawn_pinned(runtime,pin,plan,instance,arguments,
    mailbox_capacity,budget,effect
+  ).map_err(|e|Error::Async(format!("{e:?}")))
+ }
+ /// Start a native serialized-frame continuation from the currently active
+ /// signed DLL/SO. The required ucell_guest_async_v1 extension is verified
+ /// by the native adapter and the original version remains pinned across
+ /// awaiting, cancellation and release switches.
+ pub fn spawn_native_async<F>(
+  &self,runtime:&Runtime,id:[u8;32],actor:ActorHandle,
+  initial_frame:Vec<u8>,mailbox_capacity:usize,
+  budget:u32,effect:F,
+ )->Result<AsyncSession,Error>
+ where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+  let (pin,type_id)={
+   let state=lock(&self.state);
+   if state.active!=Some(id){return Err(Error::NotActive);}
+   let entry=state.images.get(&id).ok_or(Error::NotPrepared)?;
+   let type_id=entry.program.schema.type_id;
+   let pin=self.lifetimes.pin(id,RetainReason::Continuation)
+    .map_err(|e|Error::Lifecycle(format!("{e:?}")))?;
+   (pin,type_id)
+  };
+  ucell_async_host::spawn_native_pinned(runtime,pin,actor,type_id,
+   initial_frame,mailbox_capacity,budget,effect
   ).map_err(|e|Error::Async(format!("{e:?}")))
  }
  /// Every native callback, guest destructor, frame, timer and OS operation

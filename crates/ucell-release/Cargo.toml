@@ -20,3 +20,4 @@ ucell-async-host = { path = "../ucell-async-host" }
 ucell-async-vm = { path = "../ucell-async-vm" }
 ucellc-continuation = { path = "../ucellc-continuation" }
 ucell-runtime = { path = "../ucell-runtime" }
+ucell-abi = { path = "../ucell-abi" }
