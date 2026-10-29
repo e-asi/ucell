@@ -175,3 +175,25 @@ Final-gate example scripts only (NOT executed):
 
 See docs/llvm-async-native-guest.md. This restricted backend still lacks
 full language/ABI conformance and production performance validation.
+
+
+## Bounded external effects and Actor async state fencing
+
+New crate ucell-effects-executor provides a fixed worker pool with a
+bounded work queue. Optional ucell-async-host and ReleaseManager APIs
+offload blocking callbacks instead of running them on M:N Actor scheduler
+workers. Queued/running callbacks keep their own signed CodeImage guard,
+even if their originating Actor is cancelled.
+
+The ucell-app StateTicket/CommitReceipt API enables optimistic async
+Actor state updates that cannot silently overwrite state changed by a
+concurrent message or a hot migration. CAS commits are serialized through
+the same Actor mailbox and state lock as normal Guest handlers. New
+examples/async-ticket-demo demonstrates conflict-safe old-version
+completion and success using a fresh ticket:
+
+    cargo run -p async-ticket-demo
+
+These examples and regression tests have NOT been run. Sound compiler
+ownership, native resource/drop lifetime verification and production
+network I/O still require substantial engineering.

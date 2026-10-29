@@ -356,3 +356,70 @@ Next: fully sound MIR regions/ownership, cross-toolchain native ABI
 conformance, production IOCP/epoll completion+cancel, canonical ARB
 and revocation, durable actor owner fencing, distributed consensus,
 external idempotency contracts, final quality/performance acceptance.
+
+
+## Next implementation checkpoint: verified async MIR, bounded effects and Actor state CAS
+
+This source milestone adds direct engineering work on the same working
+branch feature/runtime-s0 (no main change or extra branch).
+
+1. Bounded external-effect execution:
+   - New ucell-effects-executor with fixed worker count and bounded queue.
+     Nonblocking try_submit returns Full/Closed instead of blocking
+     M:N Actor scheduler workers; panics are isolated and counted.
+   - ucell-async-host supports pinned source and signed native Guest
+     offloaded spawns, plus a durable source offloaded option.
+   - ReleaseManager exposes active-only offloaded spawn variants.
+   - An offloaded job now retains its OWN classified ImagePin and Arc
+     CodeImage until its callback and captured native drop glue finish.
+     Actor cancellation alone cannot unload code still used by a job.
+   - Source tests cover cancellation while a worker is still blocked,
+     and closed-pool rejection. Real stress/sanitizer runs pending.
+   - This transitional blocking pool is NOT a production IOCP/epoll
+     completion driver or an unlimited I/O concurrency mechanism.
+
+2. Defensive typed async MIR verifier:
+   - Validates recursive operand types, operators, return type,
+     exact resume slot birth, local definite initialization, await
+     arguments, state transitions and control flow completeness.
+   - Rejects malformed or optimizer-constructed MIR before native code
+     generation; frame snapshots cannot silently read unborn slots.
+   - Limits expression depth and counts to bounded values.
+   - Sound ownership/region analysis, native destructor proof and full
+     Actor type/effect checking are still incomplete.
+
+3. Revision-fenced Actor async state:
+   - New StateTicket contains owned canonical state bytes and original
+     signed release ID, Actor type, schema version and monotonic revision.
+   - Every successful normal message turn and hot migration increments
+     the state revision, while cached duplicate replies do not.
+   - Commit arrives via the Actor mailbox, under the SAME state lock as
+     normal messages and hot migrations. Rejects stale ticket/release,
+     unexpected schema and mismatched original state.
+   - Old code destructor/unload is moved OUTSIDE the Actor state lock.
+   - Nonblocking submit_ticket returns a CommitReceipt that can be
+     polled without blocking scheduler workers.
+   - Ticket comparison is optimistic state fencing, not transparent
+     distributed exactly-once or rollback of remote side effects.
+
+4. Direct LLVM Guest cross-target build and concrete scenario:
+   - Generated build.rs now uses Cargo TARGET to select clang target,
+     COFF .obj on Windows and .o elsewhere, and links only the cdylib.
+   - New examples/async-ticket-demo demonstrates slow external work
+     crossing a schema migration, stale commit rejection, fresh ticket
+     acceptance and result 43.
+   - These commands and tests exist as source and were NOT EXECUTED.
+
+5. Current acceptance and remaining critical path:
+   - NO compilation, clippy, cargo tests, native runs, fuzz, sanitizers
+     or benchmarks performed by the user's explicit source-first policy.
+   - Direct LLVM async still covers a scalar subset, with full CFG,
+     nested waits, ownership/regions/generics and native ABI hardening
+     open. Real IOCP/epoll completion and cancellation, canonical ARB
+     v1, distributed fencing and consensus remain incomplete.
+   - Main untouched, PR #1 Draft. All production safety gates OPEN.
+
+Next implementation priorities: integrate StateTicket with compiler-generated
+Actor async effects; build a true async OS completion reactor; finalize
+native package dependencies/signing and multi-version resource ownership;
+expand typed MIR CFG/nested control-flow and analyze borrow regions.

@@ -85,3 +85,20 @@ rejects temporary borrows and Actor state as awaited arguments.
 
 All production gates remain unverified until final source development
 and explicit final build/test/hardening phase.
+
+
+## Latest source-only Actor async reliability work
+
+Bounded-effect worker pool ucell-effects-executor is wired into the
+async Host and signed ReleaseManager. Each background job independently
+retains the original native CodeImage through callback execution and
+drop glue, so cancelling the source Actor does not prematurely unload
+the old code version. Typed async MIR now performs complete structural,
+expression type and definite-initialization verification before emitting
+machine code. Actor StateTickets with release/schema/revision fences
+support mailbox-serialized CAS commits and nonblocking receipts, safely
+rejecting stale async results after hot migration.
+
+A Cargo-target-aware clang object/link generator and the
+async-ticket-demo scenario are added. Everything remains SOURCE-ONLY
+and unverified by compilation or runtime tests per current user policy.
