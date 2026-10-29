@@ -32,6 +32,7 @@ pub enum ActorDecision {
 pub enum StopReason {
     HandlerStopped,
     Panicked,
+    ExplicitClose,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,11 +99,18 @@ where
     F: FnMut(M, &ActorContext) -> ActorDecision + Send + 'static,
 {
     fn terminate(&self, reason: StopReason) {
-        let mut state = lock(&self.mailbox.state);
-        state.closed = true;
-        state.scheduled = false;
-        state.stop_reason = Some(reason);
-        state.messages.clear();
+        let abandoned = {
+            let mut state = lock(&self.mailbox.state);
+            if !state.closed {
+                state.closed = true;
+                state.stop_reason = Some(reason);
+            }
+            state.scheduled = false;
+            std::mem::take(&mut state.messages)
+        };
+        // Message Drop may release signed native CodeImage pins, invoke
+        // guest destructors or reenter the runtime: never under mailbox lock.
+        drop(abandoned);
     }
 }
 
@@ -196,6 +204,25 @@ impl<M: Send + 'static> ActorRef<M> {
             processed: state.processed,
             stop_reason: state.stop_reason,
         }
+    }
+    /// Explicitly close this Actor's message ingress and discard queued
+    /// messages. The already executing handler (if any) is NOT interrupted.
+    /// Returns false if another stop path already closed the Actor.
+    pub fn close(&self) -> bool {
+        let (changed, abandoned) = {
+            let mut state = lock(&self.mailbox.state);
+            if state.closed {
+                (false, VecDeque::new())
+            } else {
+                state.closed = true;
+                state.scheduled = false;
+                state.stop_reason = Some(StopReason::ExplicitClose);
+                (true, std::mem::take(&mut state.messages))
+            }
+        };
+        // Do not drop native callback captures under the Actor mailbox lock.
+        drop(abandoned);
+        changed
     }
     /// Admission is serialized with the mailbox lock, and scheduler queue
     /// tokens are published before unlocking the admitted message.
@@ -320,6 +347,34 @@ mod tests {
         until(|| actor.status().processed == 20);
     }
 
+    #[test]
+    fn explicit_close_drops_pending_messages_outside_the_mailbox_lock() {
+        struct ReenterOnDrop(ActorRef<GuardedMessage>);
+        struct GuardedMessage(Option<Box<ReenterOnDrop>>);
+        impl Drop for ReenterOnDrop {
+            fn drop(&mut self) {
+                // Deadlocks if the abandoned message is destroyed while
+                // the Actor mailbox mutex remains locked.
+                let _ = self.0.status();
+            }
+        }
+        let runtime = Runtime::new(1, 1).unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let actor = runtime.spawn(2, move |_msg: GuardedMessage, _| {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            ActorDecision::Continue
+        }).unwrap();
+        actor.try_send(GuardedMessage(None)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        actor.try_send(GuardedMessage(Some(Box::new(ReenterOnDrop(actor.clone()))))).unwrap();
+        assert!(actor.close());
+        assert!(!actor.close());
+        assert_eq!(actor.status().stop_reason, Some(StopReason::ExplicitClose));
+        assert_eq!(actor.status().pending, 0);
+        release_tx.send(()).unwrap();
+    }
     #[test]
     fn bounded_backpressure_preserves_rejected_payload() {
         let runtime = Runtime::new(1, 1).unwrap();

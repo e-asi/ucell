@@ -60,6 +60,7 @@ struct Route{
  notify:RetryHandle,
 }
 pub struct ActorWireServer{
+ reader:ActorRef<ReadEvent>,
  reactor:TcpReadReactor,
  retry:WireRetryDriver,
  ingress:Arc<Mutex<WireIngress>>,
@@ -128,7 +129,7 @@ impl ActorWireServer{
   // Two-phase startup: an external peer cannot be accepted until the
   // route, RetryDriver and backpressure policy have been published.
   let mut reactor=TcpReadReactor::bind_credit_controlled_paused_with_peer_limit(
-   bind_addr,reader,limits.max_connections,limits.max_connections_per_ip,
+   bind_addr,reader.clone(),limits.max_connections,limits.max_connections_per_ip,
    limits.max_read_chunk,limits.reactor_commands
   )?;
   let inbound=match target{
@@ -155,7 +156,7 @@ impl ActorWireServer{
   if let Err(error)=reactor.handle().start_accepting(){
    return Err(io::Error::other(format!("cannot enable TCP listener: {error:?}")));
   }
-  Ok(Self{reactor,retry,ingress,last_ingress_error})
+  Ok(Self{reader,reactor,retry,ingress,last_ingress_error})
  }
  pub fn local_addr(&self)->SocketAddr{self.reactor.local_addr()}
  pub fn read_handle(&self)->ReadHandle{self.reactor.handle()}
@@ -171,9 +172,15 @@ impl ActorWireServer{
  /// No blocking cancellation from an Actor handler; invoke on a Host
  /// control thread. Callback/Actor state is owned outside this service.
  pub fn shutdown(&mut self){
-  self.retry.shutdown();
+  // Admission is stopped before closing the OS worker. Already running
+  // handlers may finish, but queued ReadEvents are abandoned lock-free.
+  self.reader.close();
   self.reactor.shutdown();
+  self.retry.shutdown();
  }
+}
+impl Drop for ActorWireServer{
+ fn drop(&mut self){self.shutdown();}
 }
 #[cfg(test)]
 mod tests{
