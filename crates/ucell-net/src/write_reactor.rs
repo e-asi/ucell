@@ -2,7 +2,7 @@
 //! Each write uses the generation-safe, CodeImage-pinned OperationTable.
 //! Cancellation never releases an in-flight buffer before its owner thread
 //! confirms final completion. A partial socket write cannot be rolled back.
-use std::collections::{HashMap,VecDeque};
+use std::collections::{HashMap,HashSet,VecDeque};
 use std::io::{self,Write};
 use std::net::TcpStream as StdTcpStream;
 use std::sync::{Arc,Mutex,mpsc::{self,SyncSender,Receiver,TrySendError,TryRecvError}};
@@ -73,6 +73,7 @@ struct Shared{
  commands:Mutex<Option<SyncSender<Command>>>,
  waker:Arc<Waker>,
  stopped:AtomicBool,
+ cancel_epoch:AtomicU64,
  ids:AtomicU64,
  ops:Arc<OperationTable>,
  max_write:usize,
@@ -124,7 +125,10 @@ impl WriteHandle{
  /// A partial write reports Bytes(n) plus cancel_requested=true.
  pub fn cancel(&self,token:OpToken)->Result<bool,OpError>{
   let first=self.shared.ops.cancel(token)?;
-  let _=self.shared.waker.wake();
+  if first{
+   self.shared.cancel_epoch.fetch_add(1,Ordering::Release);
+   let _=self.shared.waker.wake();
+  }
   Ok(first)
  }
  pub fn close(&self,id:ConnectionId)->Result<(),SubmitError>{
@@ -154,7 +158,8 @@ impl TcpWriteReactor{
   let (tx,rx)=mpsc::sync_channel(command_capacity);
   let shared=Arc::new(Shared{
    commands:Mutex::new(Some(tx)),waker,
-   stopped:AtomicBool::new(false),ids:AtomicU64::new(1),
+   stopped:AtomicBool::new(false),cancel_epoch:AtomicU64::new(0),
+   ids:AtomicU64::new(1),
    ops:Arc::new(OperationTable::new(max_ops)),max_write:MAX_WRITE,
   });
   let worker_shared=Arc::clone(&shared);
@@ -183,6 +188,8 @@ fn run(mut poll:Poll,rx:Receiver<Command>,shared:Arc<Shared>,max_conn:usize){
  let mut connections=HashMap::<ConnectionId,Connection>::new();
  let mut token_owner=HashMap::<Token,ConnectionId>::new();
  let mut token_seq=1usize;
+ let mut dirty=HashSet::<ConnectionId>::new();
+ let mut seen_cancel_epoch=0u64;
  loop{
   // Commands are ordered by the mutex-serialized admission channel,
   // including registration before writes submitted from other threads.
@@ -207,11 +214,13 @@ fn run(mut poll:Poll,rx:Receiver<Command>,shared:Arc<Shared>,max_conn:usize){
     Ok(Command::Write(id,token,reply))=>{
      if let Some(conn)=connections.get_mut(&id){
       conn.queued.push_back(Pending{token,offset:0,reply});
+      dirty.insert(id);
      }else{
       settle(&shared,Pending{token,offset:0,reply},IoResult::Failed(-1));
      }
     }
     Ok(Command::Close(id))=>{
+     dirty.remove(&id);
      if let Some(mut conn)=connections.remove(&id){
       token_owner.remove(&conn.token);
       if conn.registered{
@@ -224,23 +233,31 @@ fn run(mut poll:Poll,rx:Receiver<Command>,shared:Arc<Shared>,max_conn:usize){
     Err(TryRecvError::Disconnected)=>break,
    }
   }
-  // Cancellation can happen from any thread, even if the peer socket
-  // has no writable event. Collect and finish cancelled operations now.
-  for conn in connections.values_mut(){
-   let mut keep=VecDeque::new();
-   while let Some(job)=conn.queued.pop_front(){
-    if shared.ops.cancelled(job.token).unwrap_or(false){
-     let result=if job.offset==0{IoResult::Cancelled}else{IoResult::Bytes(job.offset)};
-     settle(&shared,job,result);
-    }else{keep.push_back(job);}
-   }
-   conn.queued=keep;
+  // Only touch connections with newly queued writes or a WRITABLE event.
+  // A cancellation epoch forces a full scan because cancel() can race
+  // without publishing a new queue command. It is NOT the common path.
+  let epoch=shared.cancel_epoch.load(Ordering::Acquire);
+  if epoch!=seen_cancel_epoch{
+   seen_cancel_epoch=epoch;
+   dirty.extend(connections.keys().copied());
   }
   if shared.stopped.load(Ordering::Acquire){break;}
   // Nonblocking flush after every external wake, not only on a fresh
   // WRITABLE edge: sockets may remain writable while new writes arrive.
   let mut failed=Vec::new();
-  for (id,conn) in connections.iter_mut(){
+  for id in std::mem::take(&mut dirty){
+   let Some(conn)=connections.get_mut(&id) else{continue;};
+   // No OS buffer is freed until the loop observes cancellation and
+   // calls OperationTable::complete() with the final byte count.
+   let mut keep=VecDeque::new();
+   while let Some(job)=conn.queued.pop_front(){
+    if shared.ops.cancelled(job.token).unwrap_or(false){
+     let result=if job.offset==0{IoResult::Cancelled}
+      else{IoResult::Bytes(job.offset)};
+     settle(&shared,job,result);
+    }else{keep.push_back(job);}
+   }
+   conn.queued=keep;
    let mut error=None;
    if !conn.queued.is_empty()&&!conn.registered{
     if let Err(e)=poll.registry().register(
@@ -282,7 +299,7 @@ fn run(mut poll:Poll,rx:Receiver<Command>,shared:Arc<Shared>,max_conn:usize){
      error=Some(e.raw_os_error().unwrap_or(-1));
     }else{conn.registered=false;}
    }
-   if let Some(code)=error{failed.push((*id,code));}
+   if let Some(code)=error{failed.push((id,code));}
   }
   for (id,code) in failed{
    if let Some(mut conn)=connections.remove(&id){
@@ -300,7 +317,9 @@ fn run(mut poll:Poll,rx:Receiver<Command>,shared:Arc<Shared>,max_conn:usize){
   for event in events.iter(){
    if event.token()==WAKE{continue;}
    if let Some(&id)=token_owner.get(&event.token()){
+    if event.is_writable(){dirty.insert(id);}
     if event.is_error()||event.is_write_closed(){
+     dirty.remove(&id);
      if let Some(mut conn)=connections.remove(&id){
       token_owner.remove(&conn.token);
       let code=conn.stream.take_error().ok().flatten()
