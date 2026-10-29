@@ -75,6 +75,9 @@ impl Frame{
   if !matches!(frame.status,Status::Waiting(_)){return None;}
   frame.continuation.checkpoint()
  }
+ /// An owned CodeImage guard for queued native callbacks and I/O adapters.
+ /// Dropping an Actor frame never unloads code while this guard is alive.
+ pub fn code_image(&self)->Arc<CodeImage>{Arc::clone(&self.code)}
  pub fn code_version(&self)->u64{self.code.version}
  pub fn status(&self)->Status{
   self.inner.lock().unwrap_or_else(|p|p.into_inner()).status

@@ -143,7 +143,8 @@ impl DurableExecution{
 fn deliver_effect<F>(
  frame:&Frame,context:Option<&DurableExecution>,
  request:AwaitRequest,port:ReplyPort,
- pool:Option<&EffectHandle>,effect:&Arc<Mutex<F>>,
+ pool:Option<&EffectHandle>,pin:Option<&ImagePin>,
+ effect:&Arc<Mutex<F>>,
 )->Result<(),HostError>
 where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
 {
@@ -166,11 +167,19 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
  if let Some(pool)=pool{
   let callback=Arc::clone(effect);
   let failure=port.clone();
+  let image=frame.code_image();
+  // The callback itself can contain native drop glue. Hold this separate
+  // pin through both callback execution and final capture destruction,
+  // even after the Actor has been cancelled and dropped its own frame.
+  let pin=pin.cloned();
   pool.try_submit(move||{
    let result=catch_unwind(AssertUnwindSafe(||{
-    let callback=callback.lock().unwrap_or_else(|p|p.into_inner());
-    (*callback)(request,port);
+    let callback_guard=callback.lock().unwrap_or_else(|p|p.into_inner());
+    (*callback_guard)(request,port);
    }));
+   drop(callback);
+   drop(pin);
+   drop(image);
    if result.is_err(){
     let _=failure.cancel();
    }
@@ -386,7 +395,7 @@ where
             .map_err(HostError::Frame)?,
         StartMode::Yielded=>Frame::from_yielded(code,machine),
     };
-    let effect=Arc::new(Mutex::new(effect));
+    let mut effect=Some(Arc::new(Mutex::new(effect)));
     let mut live_frame = Some(restored);
     let mut residency = residency;
     let mut completion = Some(terminal_tx);
@@ -402,6 +411,7 @@ where
                 if frame.status()==Status::Waiting(*request_id){
                     if let Err(error)=context.complete(*request_id,bytes){
                         live_frame.take();
+                        effect.take();
                         residency.take();
                         if let Some(tx)=completion.take(){let _=tx.send(Err(error));}
                         return ActorDecision::Stop;
@@ -431,7 +441,8 @@ where
                     match port {
                         None => Some(Err(HostError::ActorClosed)),
                         Some(port) => match deliver_effect(
-                            frame,durable.as_ref(),request,port,pool.as_ref(),&effect
+                            frame,durable.as_ref(),request,port,pool.as_ref(),
+                             residency.as_ref(),effect.as_ref().expect("active callback")
                         ){
                             Ok(())=>None,
                             Err(error)=>Some(Err(error)),
@@ -448,7 +459,10 @@ where
             // Destroy guest continuation/drop glue while the associated
             // CodeImage guard is still held by the Frame.
             live_frame.take();
-            residency.take(); // releases classified pin after guest drop glue
+            // Callback captures may contain native destructors and MUST be
+            // destroyed while the old release residency pin is still held.
+            effect.take();
+            residency.take(); // any offloaded worker has its own cloned pin
             if let Some(tx) = completion.take() { let _ = tx.send(outcome); }
             ActorDecision::Stop
         } else {
