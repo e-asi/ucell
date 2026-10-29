@@ -1,0 +1,192 @@
+//! Credit-gated Actor transport ingress for bounded ucell-wire envelopes.
+//! Must be driven by ReadEvent messages from a TcpReadReactor constructed
+//! with bind_credit_controlled. A downstream Actor's mailbox is the
+//! backpressure boundary; no external effect executes in this adapter.
+use std::collections::{HashMap,VecDeque};
+use ucell_runtime::{ActorRef,SendError};
+use ucell_wire::WireEnvelope;
+use crate::read_reactor::{ReadError,ReadEvent,ReadHandle};
+use crate::wire_frames::{WireDecoder,self};
+
+#[derive(Debug)]
+pub enum Error{
+ UnknownConnection,DuplicateConnection,Capacity,Frame(wire_frames::Error),
+ Reactor(ReadError),DownstreamClosed,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Admission{Armed,Backpressured,Closed}
+struct Session{
+ decoder:WireDecoder,
+ pending:VecDeque<WireEnvelope>,
+ /// True iff exactly one explicit read credit has been admitted since
+ /// the preceding Accepted/Data event.
+ credit_outstanding:bool,
+ closed:bool,
+}
+pub struct WireIngress{
+ handle:ReadHandle,
+ downstream:ActorRef<WireEnvelope>,
+ sessions:HashMap<u64,Session>,
+ max_sessions:usize,
+ max_pending:usize,
+}
+impl WireIngress{
+ pub fn new(
+  handle:ReadHandle,downstream:ActorRef<WireEnvelope>,
+  max_sessions:usize,max_pending_per_connection:usize
+ )->Result<Self,Error>{
+  if max_sessions==0||max_pending_per_connection==0{
+   return Err(Error::Capacity);
+  }
+  Ok(Self{
+   handle,downstream,sessions:HashMap::new(),
+   max_sessions,max_pending:max_pending_per_connection,
+  })
+ }
+ pub fn connections(&self)->usize{self.sessions.len()}
+ pub fn pending(&self,connection:u64)->Option<usize>{
+  self.sessions.get(&connection).map(|s|s.pending.len())
+ }
+ /// Process one bounded ReadEvent. Never block an Actor scheduler worker.
+ /// In the Backpressured state, call retry(connection) after the consumer
+ /// makes progress. Do NOT hand out more TCP read credits until then.
+ pub fn on_event(&mut self,event:ReadEvent)->Result<Admission,Error>{
+  match event{
+   ReadEvent::Accepted{connection,..}=>{
+    if self.sessions.contains_key(&connection){return Err(Error::DuplicateConnection);}
+    if self.sessions.len()>=self.max_sessions{
+     let _=self.handle.close(connection);
+     return Err(Error::Capacity);
+    }
+    self.sessions.insert(connection,Session{
+     decoder:WireDecoder::new(),pending:VecDeque::new(),
+     credit_outstanding:false,closed:false,
+    });
+    self.retry(connection)
+   }
+   ReadEvent::Data{connection,bytes}=>{
+    let frames={
+     let session=self.sessions.get_mut(&connection).ok_or(Error::UnknownConnection)?;
+     if session.closed||!session.credit_outstanding{
+      return Err(Error::UnknownConnection);
+     }
+     session.credit_outstanding=false;
+     match session.decoder.feed(&bytes){
+      Ok(frames)=>frames,
+      Err(error)=>{
+       // The frame prefix was invalid. No more bytes can be trusted.
+       let _=self.handle.close(connection);
+       self.sessions.remove(&connection);
+       return Err(Error::Frame(error));
+      }
+     }
+    };
+    let session=self.sessions.get_mut(&connection).ok_or(Error::UnknownConnection)?;
+    if session.pending.len().checked_add(frames.len())
+      .is_none_or(|n|n>self.max_pending){
+     let _=self.handle.close(connection);
+     self.sessions.remove(&connection);
+     return Err(Error::Capacity);
+    }
+    session.pending.extend(frames);
+    self.retry(connection)
+   }
+   ReadEvent::Closed{connection,..}=>{
+    let Some(session)=self.sessions.get_mut(&connection) else{
+     return Err(Error::UnknownConnection);
+    };
+    session.closed=true;
+    session.credit_outstanding=false;
+    // A partial final frame is a protocol error, not a complete message.
+    if !session.decoder.is_idle(){
+     self.sessions.remove(&connection);
+     return Err(Error::Frame(wire_frames::Error::InvalidWire(
+      ucell_wire::Error::Truncated
+     )));
+    }
+    self.retry(connection)
+   }
+  }
+ }
+ /// Try flushing each pending canonical envelope to the target Actor.
+ /// A saturated target mailbox leaves exact owned messages in FIFO order.
+ pub fn retry(&mut self,connection:u64)->Result<Admission,Error>{
+  let session=self.sessions.get_mut(&connection).ok_or(Error::UnknownConnection)?;
+  loop{
+   let Some(frame)=session.pending.pop_front() else{break};
+   match self.downstream.try_send(frame){
+    Ok(())=>{},
+    Err(SendError::Full(frame))=>{
+     session.pending.push_front(frame);
+     return Ok(Admission::Backpressured);
+    }
+    Err(SendError::Closed(_)|SendError::RuntimeStopped(_))=>{
+     let _=self.handle.close(connection);
+     self.sessions.remove(&connection);
+     return Err(Error::DownstreamClosed);
+    }
+   }
+  }
+  if session.closed{
+   self.sessions.remove(&connection);
+   return Ok(Admission::Closed);
+  }
+  if !session.credit_outstanding{
+   // A failed queue admission keeps credit_outstanding=false. A later
+   // retry is safe; no phantom read permission has been created.
+   self.handle.resume(connection).map_err(Error::Reactor)?;
+   session.credit_outstanding=true;
+  }
+  Ok(Admission::Armed)
+ }
+ /// Explicitly discard a session. The corresponding socket Close command
+ /// is bounded/nonblocking and may return Full; callers can retry it.
+ pub fn close(&mut self,connection:u64)->Result<(),Error>{
+  self.handle.close(connection).map_err(Error::Reactor)?;
+  self.sessions.remove(&connection);
+  Ok(())
+ }
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use std::collections::BTreeMap;
+ use std::net::TcpStream;
+ use std::io::Write;
+ use std::sync::{Arc,Mutex,mpsc};
+ use std::time::Duration;
+ use ucell_runtime::{ActorDecision,Runtime};
+ use ucell_schema::Value;
+ fn wire(id:u128)->WireEnvelope{
+  WireEnvelope{actor_type_id:42,schema_version:1,
+   handler_id:7,request_id:id,
+   arguments:Value::Record(BTreeMap::from([(1,Value::I64(7))]))}
+ }
+ #[test]
+ fn framed_actor_messages_cross_real_credit_controlled_tcp(){
+  let runtime=Runtime::new(2,8).unwrap();
+  let (tx,rx)=mpsc::sync_channel(8);
+  let target=runtime.spawn(8,move|env:WireEnvelope,_|{
+   tx.send(env).unwrap();ActorDecision::Continue
+  }).unwrap();
+  let shared=Arc::new(Mutex::new(None::<WireIngress>));
+  let sink=Arc::clone(&shared);
+  let reader=runtime.spawn(8,move|event:ReadEvent,_|{
+   sink.lock().unwrap().as_mut().unwrap().on_event(event).unwrap();
+   ActorDecision::Continue
+  }).unwrap();
+  let mut server=crate::read_reactor::TcpReadReactor::bind_credit_controlled(
+   "127.0.0.1:0",reader,4,4096,8
+  ).unwrap();
+  *shared.lock().unwrap()=Some(WireIngress::new(server.handle(),target,4,32).unwrap());
+  let mut client=TcpStream::connect(server.local_addr()).unwrap();
+  let first=wire(100);
+  let second=wire(200);
+  let mut bytes=wire_frames::encode(&first).unwrap();
+  bytes.extend_from_slice(&wire_frames::encode(&second).unwrap());
+  client.write_all(&bytes).unwrap();
+  assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),first);
+  assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),second);
+  server.shutdown();
+ }
+}
