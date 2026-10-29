@@ -286,3 +286,31 @@ Source-only final acceptance targets (NOT EXECUTED):
 
 These changes do not imply a completed or benchmarked production
 Windows IOCP / Linux epoll / distributed networking implementation.
+
+
+## Bidirectional Actor TCP Wire (source-only prototype)
+
+TcpReadReactor is now full-duplex on its accepted sockets: bounded
+nonblocking writes run alongside credit-gated reads on ONE Mio Poll
+thread, with SendReceipt completion and finite outbound memory.
+
+ActorWireServer::bind_routed delivers a RoutedWire to a business Actor.
+The Actor can call request.reply(ReplyStatus::Ok, Value) to queue a
+canonical, request-correlated UCELRPLY response on the SAME socket.
+The independent ReplyDecoder reconstructs TCP reply frames, and
+WireCallBook offers bounded client-side identity and deadline matching.
+
+Final gate commands, NOT EXECUTED:
+
+    cargo test -p ucell-net
+    cargo test -p ucell-app -p ucell-wire
+
+Source: crates/ucell-net/src/read_reactor.rs,
+crates/ucell-net/src/wire_routed.rs,
+crates/ucell-net/src/wire_replies.rs,
+crates/ucell-net/src/wire_calls.rs,
+docs/wire-reply-v1.md.
+
+This remains a plaintext-loopback-by-default prototype; native
+Windows IOCP, authenticated TLS/QUIC, complete async client transport,
+durable delivery and production benchmarking are NOT complete.

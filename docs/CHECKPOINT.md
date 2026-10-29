@@ -674,3 +674,74 @@ Next work: native IOCP completion and exclusive kernel-write buffers;
 Actor outbound response path and complete request/reply session routing;
 distributed actor epoch/ownership, compiler control-flow and native
 ownership, crash/upgrade/sanitizer acceptance and performance tests.
+
+
+## Source checkpoint: bidirectional Actor Wire request/reply transport
+
+All changes are on feature/runtime-s0 only. Main is unchanged.
+
+1. Same-socket nonblocking TCP response path:
+   - TcpReadReactor now also owns bounded outbound nonblocking WRITABLE
+     work on the EXACT TCP sockets accepted by its READABLE loop.
+   - ReadHandle::send(connection, bytes) enqueues a write with a
+     SendReceipt that reports OS socket bytes written or WriteFailure.
+     One send caps at 1 MiB + 4-byte prefix, with a shared default
+     32 MiB outbound queued memory reservation.
+   - Positive short writes progress until WouldBlock or a per-socket
+     256 KiB work budget; pending output can progress even when inbound
+     Actor credits are paused and no per-connection thread is created.
+   - Normal send completion, rejection, closed/unknown connection and
+     shutdown return owned-byte reservations and terminalize receipts.
+     Socket errors propagate their OS error code.
+   - This is readiness-based Mio, NOT an IOCP overlapped write driver.
+
+2. Separate canonical versioned reply protocol:
+   - New wire_replies.rs uses UCELRPLY (distinct from request UCELWIRE)
+     with major version, reply status, actor type ID, schema version,
+     nonzero request ID and canonical ucell-schema Value payload.
+   - Length-prefixed reply frames (4-byte LE) carry an unkeyed SHA256
+     corruption check. Wire replies cannot be decoded as Actor invokes.
+   - ReplyDecoder handles fragmented and coalesced TCP frames with
+     bounded single-feed input, strict max frame and fail-closed
+     poisoning on invalid checksum or malformed payload.
+   - SHA256 is NOT authentication; production network use requires
+     peer-authenticated TLS and anti-replay/ownership fencing.
+
+3. Business Actor request routing and reply port:
+   - WireIngress::new_routed and ActorWireServer::bind_routed deliver
+     a RoutedWire{connection,envelope,reply_port} to a business Actor.
+   - WireReplyPort contains no raw fd or native pointer: only a typed
+     ReadHandle, unchanging connection ID, Actor identity/schema and
+     request ID. request.reply(status, value) emits UCELRPLY on the
+     same socket without a global application connection table.
+   - Mailbox Full errors recover the ORIGINAL owned WireEnvelope for
+     FIFO retry under credit-controlled backpressure.
+   - request_id 0 is fire-and-forget and cannot be replied to.
+   - Real-loopback SOURCE tests cover correlated reply decoding and
+     request_id 0 refusal, in addition to the existing migration case.
+
+4. Caller-side bounded correlation:
+   - WireCallBook tracks at most configured pending requests; each
+     registered request ID is checked and never reused.
+   - Completed replies must match request ID, Actor type and Schema
+     version; wrong identity leaves the pending call active.
+   - CallReceipt supports nonblocking polling or Host-side waiting.
+     Shared expire(now), next_deadline(), cancel(id) and close()
+     reclaim timed-out/rejected/shutdown pending calls without
+     a separate thread per request. Duplicate/late replies rejected.
+
+5. Unverified/next:
+   - No cargo compile, LLVM/clang, tests, native Linux/Windows sessions,
+     sanitizers, fuzz, network stress or performance benchmarks were
+     executed per user instruction; all S0/G0-G8 gates remain OPEN.
+   - There is no complete async TCP client connector/reader yet, nor
+     a durable request/reply network resume/retransmit protocol.
+     WireCallBook is the bounded correlation primitive, not a
+     completely wired outbound client.
+   - Writable-interest Mio is not Windows native overlapped IOCP.
+     TLS peer authentication, caller identity, distributed Actor
+     fencing, ownership migration, exactly-once external effects,
+     fairness tuning and hard QPS benchmarks remain future P0.
+   - Further areas: per-socket outbound queue byte ceilings, graceful
+     TCP half-close response drain, native async CFG/ownership and
+     C ABI/dynamic library validation, signed ARB trust.

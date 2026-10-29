@@ -164,3 +164,17 @@ checks output region aliasing before copying bytes.
 All code committed to feature/runtime-s0, not compiled/tested.
 Production IOCP, TLS identity, distributed durability and complete
 compiler/ownership/upgrade acceptance remain future work.
+
+
+## Current checkpoint: same-socket request/reply integration
+
+The Host networking path now accepts TCP, decodes canonical versioned
+Actor requests, forwards RoutedWire plus a safe reply capability into
+bounded Actor mailboxes, and writes UCELRPLY response frames back on
+the same nonblocking Mio connection. Caller-side WireCallBook checks
+request correlation, Actor type, version and timeout. Memory capacity,
+send completion and socket failure are reported explicitly.
+
+All code is committed as uncompiled/unexecuted source. Real Windows
+IOCP, TLS, distributed fencing and recovery/benchmark gates remain
+open.
