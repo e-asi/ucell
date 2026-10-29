@@ -313,3 +313,34 @@ pub extern "C" fn ucell_guest_v1()->*const GuestV1{&SYNC.0}
 #[no_mangle]
 pub extern "C" fn ucell_guest_async_v1()->*const GuestAsyncV1{&ASYNC.0}
 "###;
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use ucellc_async_mir::lower;
+ use ucellc_parser::{parse,Item};
+ #[test]
+ fn generated_llvm_guest_has_real_native_step_and_c_abi_bridge(){
+  let source="async fn Work(n:i64)->i64 { let x:i64=n+1; let y:i64=await twice(x); return y; }";
+  let ast=parse(source).unwrap();
+  let Item::Function(function)=&ast.items[0] else{panic!();};
+  let plan=lower(function).unwrap();
+  let output=generate(&plan,123,1,"Work",Path::new("/workspace")).unwrap();
+  assert!(output.llvm_ir.contains("define i32 @ucell_async_Work_step("));
+  assert!(output.llvm_ir.contains("@llvm.sadd.with.overflow.i64"));
+  assert!(output.generated.source.contains("ucell_guest_async_v1"));
+  assert!(output.generated.source.contains("FRAME_ID"));
+  assert!(output.generated.source.contains("run_scalar_machine"));
+  assert!(!output.generated.source.contains("PlanMachine"));
+  assert!(!output.generated.source.contains("CER_SOURCE"));
+  assert!(output.build_script.contains("machine.ll"));
+  assert!(output.generated.cargo_toml.contains("cdylib"));
+ }
+ #[test]
+ fn rejects_non_scalar_async_guest_before_compilation(){
+  let ast=parse("async fn Work(n:String)->String { return n; }").unwrap();
+  let Item::Function(function)=&ast.items[0] else{panic!();};
+  let plan=lower(function).unwrap();
+  assert!(generate(&plan,123,1,"Work",Path::new("/workspace")).is_err());
+ }
+}
