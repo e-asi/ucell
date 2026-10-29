@@ -22,6 +22,9 @@ pub enum ResumeError{WrongEvent,Finished,Panicked}
 pub trait Continuation:Send+'static{
  fn resume(&mut self,event:Event,budget:&mut Budget)->Step;
  fn on_cancel(&mut self){}
+ /// Returns a canonical, pointer-free snapshot only when the continuation
+ /// can be durably resumed. Default None explicitly disables journaling.
+ fn checkpoint(&self)->Option<Vec<u8>>{None}
 }
 #[derive(Debug)]
 pub struct Budget{remaining:u32}
@@ -64,6 +67,13 @@ impl Frame{
   Self{inner:Mutex::new(FrameState{
    status:Status::Ready,started:true,
    continuation:Box::new(continuation)}),code}
+ }
+ /// A snapshot is only exported from the Waiting state, after the entire
+ /// guest resume call has committed its next state and before dispatching I/O.
+ pub fn checkpoint_waiting(&self)->Option<Vec<u8>>{
+  let frame=self.inner.lock().unwrap_or_else(|p|p.into_inner());
+  if !matches!(frame.status,Status::Waiting(_)){return None;}
+  frame.continuation.checkpoint()
  }
  pub fn code_version(&self)->u64{self.code.version}
  pub fn status(&self)->Status{

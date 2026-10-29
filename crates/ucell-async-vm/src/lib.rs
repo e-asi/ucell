@@ -406,6 +406,9 @@ impl Continuation for PlanMachine{
   }
   self.advance(budget)
  }
+ fn checkpoint(&self)->Option<Vec<u8>>{
+  if self.pending.is_some(){self.snapshot().ok()}else{None}
+ }
  fn on_cancel(&mut self){
   self.pending=None;
   *lock(&self.outbox.0)=None;

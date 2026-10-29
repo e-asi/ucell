@@ -204,6 +204,9 @@ impl Continuation for NativeMachine{
   if !budget.poll(){return Step::Failed("native async resume budget is zero".into());}
   self.native_resume(event).unwrap_or_else(Step::Failed)
  }
+ fn checkpoint(&self)->Option<Vec<u8>>{
+  if self.frame.is_empty(){None}else{Some(self.frame.clone())}
+ }
  fn on_cancel(&mut self){
   self.frame.clear();
   *lock(&self.outbox.0)=None;
