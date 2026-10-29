@@ -69,14 +69,25 @@ pub fn generate(
 use std::{env,path::PathBuf,process::Command};
 fn main(){
  println!("cargo:rerun-if-changed=machine.ll");
+ println!("cargo:rerun-if-env-changed=UCELL_CLANG");
  let root=PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest"));
- let object=PathBuf::from(env::var_os("OUT_DIR").expect("output")).join("machine.o");
- let status=Command::new("clang")
-  .arg("-O2").arg("-fPIC").arg("-c").arg("-x").arg("ir")
+ let out=PathBuf::from(env::var_os("OUT_DIR").expect("output"));
+ let target=env::var("TARGET").expect("cargo compilation target");
+ let is_windows=target.contains("-windows-");
+ let extension=if is_windows{"obj"}else{"o"};
+ let object=out.join(format!("machine.{extension}"));
+ let compiler=env::var("UCELL_CLANG").unwrap_or_else(|_|"clang".into());
+ let mut clang=Command::new(&compiler);
+ clang.arg(format!("--target={target}")).arg("-O2");
+ if !is_windows{clang.arg("-fPIC");}
+ let status=clang.arg("-c").arg("-x").arg("ir")
   .arg(root.join("machine.ll")).arg("-o").arg(&object)
-  .status().expect("clang required for direct LLVM async guest compilation");
- if !status.success(){panic!("clang failed to compile async machine.ll");}
- println!("cargo:rustc-link-arg={}",object.display());
+  .status().unwrap_or_else(|e|panic!("cannot launch LLVM clang {compiler}: {e}"));
+ if !status.success(){panic!("clang failed to compile async machine.ll for {target}");}
+ // Pass the object explicitly to the dynamic-library linker so that
+ // the Rust ABI shim and LLVM body are guaranteed to belong to the same
+ // CodeImage. Avoid generic link-arg which leaks into other crate targets.
+ println!("cargo:rustc-link-arg-cdylib={}",object.display());
 }
 "###.to_string();
  Ok(LlvmGuest{
@@ -334,6 +345,8 @@ mod tests{
   assert!(!output.generated.source.contains("PlanMachine"));
   assert!(!output.generated.source.contains("CER_SOURCE"));
   assert!(output.build_script.contains("machine.ll"));
+  assert!(output.build_script.contains("rustc-link-arg-cdylib"));
+  assert!(output.build_script.contains("--target="));
   assert!(output.generated.cargo_toml.contains("cdylib"));
  }
  #[test]
