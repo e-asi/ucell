@@ -102,3 +102,17 @@ rejecting stale async results after hot migration.
 A Cargo-target-aware clang object/link generator and the
 async-ticket-demo scenario are added. Everything remains SOURCE-ONLY
 and unverified by compilation or runtime tests per current user policy.
+
+
+## Current source-only I/O and frame identity checkpoint
+
+The new shared multi-socket Mio writer, NativeIo/Callback pinned
+completions, nonblocking Actor mailbox notifications and RAII buffer
+leases are committed. The source PlanMachine has a canonical tagged
+fingerprint separate from the typed Rust/LLVM native MIR profile.
+Timer callback destructor lock ordering and LLVM Guest output publication
+are hardened, and durable native Guest effects can be offloaded.
+
+Source changes are uncompiled and untested. Real IOCP completion, full
+Actor network accept/read transport, distributed persistence, security
+and benchmark gates remain outstanding.

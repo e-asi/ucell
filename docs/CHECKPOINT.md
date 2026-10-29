@@ -423,3 +423,61 @@ Next implementation priorities: integrate StateTicket with compiler-generated
 Actor async effects; build a true async OS completion reactor; finalize
 native package dependencies/signing and multi-version resource ownership;
 expand typed MIR CFG/nested control-flow and analyze borrow regions.
+
+
+## Source checkpoint: shared Mio TCP send reactor, native I/O fencing, stable VM frame identity
+
+All changes remain on feature/runtime-s0; main untouched.
+
+1. New multi-socket ucell-net write_reactor (real Mio OS-readiness):
+   - One Poll thread manages multiple TCP sockets; no per-write thread,
+     idle sockets deregistered rather than continuously listening WRITABLE.
+   - Bounded cross-thread commands and native I/O OpToken admission.
+   - NativeIo CodeImage pins retained through final byte completion.
+   - Handles positive short writes, WouldBlock/Interrupted, cancellation,
+     partial bytes, connection close and reactor shutdown.
+   - Dirty ConnectionId work scheduling processes only active sockets in
+     common path. Cancellation epoch triggers an all-socket scan only
+     when required. Each socket has a 256 KiB per-turn byte budget.
+   - WriteReceipt can be polled or waited by external threads.
+   - send_to_actor maps native write completion directly into ActorRef
+     without per-write threads; Callback-classified pins protect mapper
+     code and destructor after NativeIo operation completion.
+   - Rejected command captures drop outside the admission mutex.
+   - Existing EchoServer is a separate readiness prototype.
+
+2. Native buffer and completion correctness:
+   - OperationTable now holds immutable, address-stable Arc<[u8]> send bytes.
+   - with_buffer uses short token-table locks; OS socket write executes
+     outside global mutex with a cloned CodeImage pin.
+   - RAII BufferLease tracks outstanding inspections and keeps immutable
+     bytes + native code alive through the syscall.
+   - complete rejects premature finalization with OpError::Busy until
+     all leases have returned. Cancel does not free active buffers.
+   - This read-only send API must NOT be used for kernel-writable
+     receive buffers; full IOCP overlapped read/write completion fencing
+     and exclusive mutable receive leases remain P0 work.
+
+3. Stable source continuation fingerprints:
+   - ucellc-continuation implements versioned, deterministic tagged SHA256
+     encoding of function/slot/statement/AST/await graph identity.
+   - Source PlanMachine uses it instead of Rust Debug serialization.
+   - Old Debug-based frames and separate typed native MIR frames remain
+     intentionally incompatible without explicit signed migration.
+
+4. Native durable offload and lifecycle correctness:
+   - ReleaseManager + Host now expose signed native GuestAsyncV1 with
+     durable Inbox and bounded external effect pool.
+   - Timer cancellation/shutdown drops native captures outside mutex;
+     timer ID wrap/reuse is rejected.
+   - LLVM Guest output bridge validates all output descriptors before
+     copying bytes, fixing Rust ownership errors.
+
+5. Validation and next critical work:
+   - No cargo build, clang, unit tests, fuzz/sanitizers, native Linux/Windows
+     runs or benchmarks executed per source-first user instruction.
+   - All S0/G0-G8 production safety/build/performance gates remain OPEN.
+   - Next: actual kernel IOCP overlapped completion plus shared TCP read/
+     accept, Actor networking and overload policies, TLS/HTTP2/WS,
+     full LLVM control-flow/nested await/ownership, canonical signed ARB,
+     durable distributed ownership/consensus and final comprehensive tests.

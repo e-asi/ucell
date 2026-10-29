@@ -197,3 +197,24 @@ completion and success using a fresh ticket:
 These examples and regression tests have NOT been run. Sound compiler
 ownership, native resource/drop lifetime verification and production
 network I/O still require substantial engineering.
+
+
+## Shared Mio native-pinned multi-socket TCP writes (prototype)
+
+ucell-net now provides write_reactor with one readiness-driven poll thread
+for many sockets, a bounded write queue, generation-tagged OpTokens,
+Callback/NativeIo CodeImage pins and per-connection byte fairness budgets.
+WriteHandle.send_pinned returns a WriteReceipt; WriteHandle.send_to_actor
+delivers completion to a typed Actor mailbox without one thread per I/O.
+
+ucell-io uses immutable stable Arc byte buffers and RAII BufferLease
+inspection counters: early complete() returns Busy instead of freeing
+bytes still in a synchronous nonblocking socket call. The source VM now
+uses a deterministic, versioned ContinuationPlan fingerprint.
+
+Final-gate commands (NOT RUN):
+    cargo test -p ucell-io -p ucell-net
+    cargo test -p ucellc-continuation -p ucell-async-vm
+
+This is NOT yet a full IOCP-overlapped or production TCP/TLS driver,
+nor evidence of measured high-QPS throughput.
