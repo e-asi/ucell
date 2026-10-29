@@ -13,6 +13,7 @@ pub mod read_reactor;
 pub mod wire_frames;
 pub mod wire_ingress;
 pub mod wire_retry;
+pub mod wire_service;
 const LISTENER:Token=Token(0);
 const WAKE:Token=Token(usize::MAX);
 const MAX_BATCH:usize=1024;

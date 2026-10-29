@@ -1,0 +1,172 @@
+//! A complete source-level Host-managed inbound Actor Wire TCP service.
+//! All sockets are owned by one Mio read reactor; a single bounded retry
+//! worker serves all connections. Listener admission is gated until the
+//! Actor route is fully initialized, avoiding a startup publication race.
+use std::io;
+use std::net::{SocketAddr,ToSocketAddrs};
+use std::sync::{Arc,Mutex,MutexGuard};
+use std::time::Duration;
+use ucell_app::VersionedActorRef;
+use ucell_runtime::{ActorDecision,ActorRef,Runtime};
+use ucell_wire::{WireEnvelope,WireRegistry};
+use crate::read_reactor::{ReadEvent,ReadHandle,TcpReadReactor};
+use crate::wire_ingress::WireIngress;
+use crate::wire_retry::{RetryHandle,RetryStats,WireRetryDriver};
+
+fn lock<T>(mutex:&Mutex<T>)->MutexGuard<'_,T>{
+ mutex.lock().unwrap_or_else(|e|e.into_inner())
+}
+#[derive(Clone,Copy,Debug)]
+pub struct InboundLimits{
+ pub max_connections:usize,
+ pub max_read_chunk:usize,
+ pub reactor_commands:usize,
+ pub read_actor_mailbox:usize,
+ pub max_pending_frames:usize,
+ pub retry_interval:Duration,
+}
+impl Default for InboundLimits{
+ fn default()->Self{Self{
+  max_connections:1024,
+  max_read_chunk:16*1024,
+  reactor_commands:2048,
+  read_actor_mailbox:4096,
+  max_pending_frames:32,
+  retry_interval:Duration::from_millis(20),
+ }}
+}
+enum Target{
+ Mailbox(ActorRef<WireEnvelope>),
+ Versioned(VersionedActorRef,Arc<WireRegistry>),
+}
+struct Route{
+ ingress:Arc<Mutex<WireIngress>>,
+ notify:RetryHandle,
+}
+pub struct ActorWireServer{
+ reactor:TcpReadReactor,
+ retry:WireRetryDriver,
+ ingress:Arc<Mutex<WireIngress>>,
+ last_ingress_error:Arc<Mutex<Option<String>>>,
+}
+impl ActorWireServer{
+ /// Source Actor adapter for low-level Wire messages.
+ pub fn bind_mailbox<A:ToSocketAddrs>(
+  runtime:&Runtime,address:A,target:ActorRef<WireEnvelope>,limits:InboundLimits
+ )->io::Result<Self>{
+  Self::bind_inner(runtime,address,Target::Mailbox(target),limits)
+ }
+ /// Hot-upgradable destination: WireRegistry adapts arguments INSIDE
+ /// the receiving Actor's message turn, serialized against migrations.
+ pub fn bind_versioned<A:ToSocketAddrs>(
+  runtime:&Runtime,address:A,target:VersionedActorRef,
+  registry:Arc<WireRegistry>,limits:InboundLimits
+ )->io::Result<Self>{
+  Self::bind_inner(runtime,address,Target::Versioned(target,registry),limits)
+ }
+ fn bind_inner<A:ToSocketAddrs>(
+  runtime:&Runtime,address:A,target:Target,limits:InboundLimits
+ )->io::Result<Self>{
+  if limits.max_connections==0||limits.max_read_chunk==0||
+   limits.max_read_chunk>64*1024||limits.reactor_commands==0||
+   limits.read_actor_mailbox==0||limits.max_pending_frames==0||
+   limits.retry_interval.is_zero(){
+   return Err(io::Error::new(io::ErrorKind::InvalidInput,"invalid Actor Wire inbound limits"));
+  }
+  let published=Arc::new(Mutex::new(None::<Route>));
+  let capture=Arc::clone(&published);
+  let last_ingress_error=Arc::new(Mutex::new(None));
+  let diagnostics=Arc::clone(&last_ingress_error);
+  let reader=runtime.spawn(limits.read_actor_mailbox,move|event:ReadEvent,_|{
+   let published={
+    let state=lock(&capture);
+    state.as_ref().map(|route|(
+     Arc::clone(&route.ingress),route.notify.clone()
+    ))
+   };
+   let Some((ingress,retry))=published else{
+    // The listening gate must prevent this path, even under a
+    // concurrent connection attempt during initial construction.
+    *lock(&diagnostics)=Some("read event before ingress publication".into());
+    return ActorDecision::Stop;
+   };
+   let result=lock(&ingress).on_event(event);
+   if let Err(error)=result{
+    *lock(&diagnostics)=Some(format!("{error:?}"));
+   }
+   retry.notify();
+   ActorDecision::Continue
+  }).map_err(|error|io::Error::other(format!("cannot spawn inbound Actor: {error:?}")))?;
+  // Two-phase startup: an external peer cannot be accepted until the
+  // route, RetryDriver and backpressure policy have been published.
+  let mut reactor=TcpReadReactor::bind_credit_controlled_paused(
+   address,reader,limits.max_connections,limits.max_read_chunk,
+   limits.reactor_commands
+  )?;
+  let inbound=match target{
+   Target::Mailbox(target)=>WireIngress::new(
+    reactor.handle(),target,limits.max_connections,limits.max_pending_frames
+   ),
+   Target::Versioned(actor,registry)=>WireIngress::new_versioned(
+    reactor.handle(),actor,registry,limits.max_connections,limits.max_pending_frames
+   ),
+  }.map_err(|error|io::Error::other(format!("cannot create Wire ingress: {error:?}")))?;
+  let ingress=Arc::new(Mutex::new(inbound));
+  let retry=WireRetryDriver::start(
+   Arc::clone(&ingress),limits.retry_interval
+  ).map_err(|error|io::Error::new(io::ErrorKind::InvalidInput,error))?;
+  *lock(&published)=Some(Route{ingress:Arc::clone(&ingress),notify:retry.handle()});
+  if let Err(error)=reactor.handle().start_accepting(){
+   return Err(io::Error::other(format!("cannot enable TCP listener: {error:?}")));
+  }
+  Ok(Self{reactor,retry,ingress,last_ingress_error})
+ }
+ pub fn local_addr(&self)->SocketAddr{self.reactor.local_addr()}
+ pub fn read_handle(&self)->ReadHandle{self.reactor.handle()}
+ pub fn retry_stats(&self)->RetryStats{self.retry.stats()}
+ pub fn last_error(&self)->Option<String>{
+  lock(&self.last_ingress_error).clone()
+   .or_else(||self.retry.last_error())
+ }
+ pub fn connections(&self)->usize{lock(&self.ingress).connections()}
+ /// No blocking cancellation from an Actor handler; invoke on a Host
+ /// control thread. Callback/Actor state is owned outside this service.
+ pub fn shutdown(&mut self){
+  self.retry.shutdown();
+  self.reactor.shutdown();
+ }
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use std::collections::BTreeMap;
+ use std::io::Write;
+ use std::net::TcpStream;
+ use std::sync::mpsc;
+ use ucell_runtime::ActorDecision;
+ use ucell_schema::Value;
+ use crate::wire_frames;
+ #[test]
+ fn fully_wired_server_handles_fragmented_frames_without_external_retry_setup(){
+  let runtime=Runtime::new(3,8).unwrap();
+  let (tx,rx)=mpsc::sync_channel(4);
+  let actor=runtime.spawn(16,move|wire:WireEnvelope,_|{
+   tx.send(wire).unwrap();
+   ActorDecision::Continue
+  }).unwrap();
+  let mut server=ActorWireServer::bind_mailbox(
+   &runtime,"127.0.0.1:0",actor,
+   InboundLimits{max_read_chunk:7,..InboundLimits::default()}
+  ).unwrap();
+  let mut client=TcpStream::connect(server.local_addr()).unwrap();
+  let original=WireEnvelope{
+   actor_type_id:91,schema_version:1,handler_id:10,request_id:1001,
+   arguments:Value::Record(BTreeMap::from([(1,Value::U64(37))])),
+  };
+  let bytes=wire_frames::encode(&original).unwrap();
+  for chunk in bytes.chunks(5){client.write_all(chunk).unwrap();}
+  assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),original);
+  assert_eq!(server.last_error(),None);
+  server.shutdown();
+ }
+}
