@@ -186,6 +186,16 @@ impl PlanMachine{
   let machine=Self{plan,locals,state,offset,pending,instance,outbox:outbox.clone()};
   Ok((machine,outbox))
  }
+ fn eval_as(&mut self,expr:&Expr,expected:FrameType)->Result<Value,String>{
+  let value=self.eval(expr)?;
+  if type_matches(&value,expected){return Ok(value);}
+  if expected==FrameType::U64{
+   if let Expr::Integer(n)=expr{
+    if *n>=0{return Ok(Value::U64(*n as u64));}
+   }
+  }
+  Err("async scalar expression type does not match declared slot".into())
+ }
  fn eval(&mut self,expr:&Expr)->Result<Value,String>{
   match expr{
    Expr::Integer(n)=>Ok(Value::I64(*n)),
@@ -208,10 +218,13 @@ impl PlanMachine{
      let Expr::Variable(name)=left.as_ref() else{
       return Err("assignment target must be a local".into());
      };
-     let rhs=self.eval(right)?;
+     let existing=self.locals.get(name).cloned()
+      .ok_or_else(||format!("unknown local {name}"))?;
+     let rhs=if matches!(existing,Value::U64(_)){
+      self.eval_as(right,FrameType::U64)?
+     }else{self.eval(right)?};
      let result=if operator=="="{rhs}else{
-      let lhs=self.locals.get(name).ok_or_else(||format!("unknown local {name}"))?;
-      numeric(&operator[..1],lhs,&rhs)?
+      numeric(&operator[..1],&existing,&rhs)?
      };
      if !self.locals.contains_key(name){return Err("assignment to unbound local".into());}
      self.locals.insert(name.clone(),result.clone());
@@ -230,7 +243,15 @@ impl PlanMachine{
      let Value::Bool(rhs)=self.eval(right)? else{return Err("|| needs bool".into());};
      return Ok(Value::Bool(rhs));
     }
-    let rhs=self.eval(right)?;
+    let mut rhs=self.eval(right)?;
+    let lhs=if matches!(lhs,Value::U64(_))&&matches!(rhs,Value::I64(_)){
+     rhs=self.eval_as(right,FrameType::U64)?;
+     lhs
+    }else if matches!(rhs,Value::U64(_))&&matches!(lhs,Value::I64(_)){
+     if let Expr::Integer(n)=left.as_ref(){
+      if *n>=0{Value::U64(*n as u64)}else{lhs}
+     }else{lhs}
+    }else{lhs};
     match operator.as_str(){
      "+"|"-"|"*"|"/"|"%"=>numeric(operator,&lhs,&rhs),
      "=="=>Ok(Value::Bool(lhs==rhs)),
@@ -256,17 +277,21 @@ impl PlanMachine{
  fn statement(&mut self,stmt:&Statement)->Result<Option<Value>,String>{
   match stmt{
    Statement::Let{name,ty:_,value}=>{
-    let value=self.eval(value)?;
     let expected=self.plan.slots.iter().find(|slot|slot.name==*name)
-     .ok_or_else(||format!("unknown frame slot {name}"))?;
-    if !type_matches(&value,expected.ty){
+     .ok_or_else(||format!("unknown frame slot {name}"))?.ty;
+    let value=self.eval_as(value,expected)?;
+    if !type_matches(&value,expected){
      return Err(format!("frame slot {name} initialized with wrong type"));
     }
     self.locals.insert(name.clone(),value);Ok(None)
    }
    Statement::Expr(expr)=>{self.eval(expr)?;Ok(None)}
    Statement::Return(value)=>{
-    let value=match value{Some(expr)=>self.eval(expr)?,None=>Value::Null};
+    let value=match (value,self.plan.result){
+     (Some(expr),Some(expected))=>self.eval_as(expr,expected)?,
+     (Some(expr),None)=>self.eval(expr)?,
+     (None,_)=>Value::Null,
+    };
     if let Some(expected)=self.plan.result{
      if !type_matches(&value,expected){return Err("invalid async return type".into());}
     }else if value!=Value::Null{return Err("unit async return must be Null".into());}
@@ -363,6 +388,15 @@ mod tests{
  use ucellc_continuation::lower;
  use ucell_code_lifetime::CodeImage;
  use ucell_coro::Frame;
+ #[test]
+ fn unsigned_frame_literals_are_coerced_only_when_nonnegative(){
+  let ast=parse("async fn work(balance:u64)->u64 { let result:u64=balance+1; return result; }").unwrap();
+  let Item::Function(function)=&ast.items[0] else{panic!();};
+  let plan=Arc::new(lower(function).unwrap());
+  let (mut machine,_)=PlanMachine::new(plan,1,vec![Value::U64(7)]).unwrap();
+  let result=machine.resume(Event::Start,&mut Budget::new(16));
+  assert_eq!(result,Step::Complete(encode(&Value::U64(8)).unwrap()));
+ }
  #[test]
  fn canonical_waiting_frame_roundtrip_without_pointers(){
   let ast=parse("async fn work(id:i64)->i64 { let n:i64=await fetch(id); return n; }").unwrap();
