@@ -41,3 +41,16 @@ The Host must obtain and fence this identity from an authoritative durable
 owner/cluster directory; creating an arbitrary stable ID is not sufficient
 to prove distributed ownership. Journal v1 keys are not interoperable with
 previous experimental slot-based drafts.
+
+The inbox now acquires an OS advisory exclusive lock on the journal file
+before replay and retains it for the lifetime of the open handle. A second
+process trying to open the same file should receive Error::Locked on the
+supported platforms. This is a single-machine coordination mechanism, NOT
+cluster fencing or protection against a process bypassing file locking.
+
+open_with_floor(path, min_sequence) rejects a journal whose fully validated
+sequence is lower than a separately trusted external high-water mark.
+sequence() exposes the latest fsynced record count. The caller must manage
+that external authority: saving a floor inside the same directory as the
+journal gives no adversarial rollback protection. The journal format and
+hash domain remain experimental.

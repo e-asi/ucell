@@ -8,6 +8,7 @@ use std::io::{self,Read,Seek,SeekFrom,Write};
 use std::path::Path;
 use std::sync::{Mutex,MutexGuard};
 use sha2::{Digest,Sha256};
+use fs2::FileExt;
 use ucell_schema::{decode,Value};
 
 const MAGIC:&[u8;8]=b"UCELINBX";
@@ -47,6 +48,7 @@ pub enum Admission{
 #[derive(Debug)]
 pub enum Error{
  Io(io::Error),Corrupt,Capacity,Invalid,Conflict,State,Poisoned,
+ Locked,Rollback,
 }
 impl From<io::Error> for Error{fn from(e:io::Error)->Self{Self::Io(e)}}
 fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
@@ -81,8 +83,18 @@ impl DurableInbox{
  /// Single Runtime owner only. Another process must not share the same
  /// journal without an external OS/cluster fencing lock.
  pub fn open(path:&Path)->Result<Self,Error>{
+  Self::open_with_floor(path,0)
+ }
+ /// The independent high-water mark must come from a separate
+ /// anti-rollback authority (secure monotonic counter or consensus).
+ /// Merely storing it beside this same journal does NOT prevent rollback.
+ pub fn open_with_floor(path:&Path,min_sequence:u64)->Result<Self,Error>{
   let mut file=OpenOptions::new().create(true).read(true).append(true).open(path)?;
   if !file.metadata()?.is_file(){return Err(Error::Invalid);}
+  file.try_lock_exclusive().map_err(|e|{
+   if e.kind()==io::ErrorKind::WouldBlock{Error::Locked}
+   else{Error::Io(e)}
+  })?;
   if file.metadata()?.len()>MAX_LOG as u64{return Err(Error::Capacity);}
   file.seek(SeekFrom::Start(0))?;
   let mut bytes=Vec::new();
@@ -155,6 +167,7 @@ impl DurableInbox{
    }
    previous=expected;sequence=seq;offset=end;
   }
+  if sequence<min_sequence{return Err(Error::Rollback);}
   Ok(Self{inner:Mutex::new(JournalState{
    file,entries,last_digest:previous,sequence,size:bytes.len(),poisoned:false
   })})
@@ -255,6 +268,9 @@ impl DurableInbox{
    .map(|(key,value)|(*key,value.clone())).collect()
  }
  pub fn entry_count(&self)->usize{lock(&self.inner).entries.len()}
+ /// Number of fsync-backed journal transitions. Persist an external floor
+ /// independently to detect full-record journal rollback on future opens.
+ pub fn sequence(&self)->u64{lock(&self.inner).sequence}
 }
 #[cfg(test)]
 mod tests{
@@ -298,6 +314,21 @@ mod tests{
   assert_eq!(inbox.prepare(key(),[1;32],[2;32],&frame).unwrap(),Admission::New);
   assert!(matches!(inbox.prepare(key(),[1;32],[3;32],&frame),Err(Error::Conflict)));
   drop(inbox);
+  std::fs::remove_file(path).unwrap();
+ }
+ #[test]
+ fn an_independent_floor_detects_complete_journal_rollback(){
+  let path=path();
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  let inbox=DurableInbox::open_with_floor(&path,0).unwrap();
+  inbox.prepare(key(),[1;32],[2;32],&frame).unwrap();
+  inbox.mark_dispatched(key()).unwrap();
+  assert_eq!(inbox.sequence(),2);
+  drop(inbox);
+  assert!(matches!(
+   DurableInbox::open_with_floor(&path,3),Err(Error::Rollback)
+  ));
+  assert_eq!(DurableInbox::open_with_floor(&path,2).unwrap().sequence(),2);
   std::fs::remove_file(path).unwrap();
  }
  #[test]
