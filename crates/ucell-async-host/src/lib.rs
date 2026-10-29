@@ -1,0 +1,228 @@
+//! Actor-driven stackless async execution. No scheduler worker waits for an
+//! awaited operation: each resume is a short mailbox turn with a fixed budget.
+//! This HOST runs the restricted ucell-async-vm plan; it is not the eventual
+//! LLVM-generated native continuation ABI.
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{mpsc, Arc, Mutex, Weak};
+use std::time::Duration;
+use ucell_async_vm::{AwaitRequest, PlanMachine, RequestOutbox};
+use ucell_code_lifetime::CodeImage;
+use ucell_coro::{Event, Frame, ResumeError, Step};
+use ucell_runtime::{ActorDecision, ActorRef, Runtime, RuntimeError, SendError};
+use ucell_schema::Value;
+use ucellc_continuation::ContinuationPlan;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostError {
+    InvalidBudget,
+    InvalidCapacity,
+    Plan(String),
+    Runtime(RuntimeError),
+    MailboxFull,
+    ActorClosed,
+    RuntimeStopped,
+    Frame(ResumeError),
+    Step(String),
+    MissingOutbox,
+    OutboxMismatch,
+    EffectPanicked,
+    CompletionDisconnected,
+    CompletionTimeout,
+}
+impl From<RuntimeError> for HostError {
+    fn from(e: RuntimeError) -> Self { Self::Runtime(e) }
+}
+fn admission<E>(error: SendError<E>) -> HostError {
+    match error {
+        SendError::Full(_) => HostError::MailboxFull,
+        SendError::Closed(_) => HostError::ActorClosed,
+        SendError::RuntimeStopped(_) => HostError::RuntimeStopped,
+    }
+}
+enum Command {
+    Begin,
+    Continue,
+    Reply { request_id: u64, bytes: Vec<u8> },
+    Timeout { request_id: u64 },
+    Cancel,
+}
+/// A responder may be retained by an independent I/O executor. It only
+/// enqueues mailbox messages; it never runs user code inline.
+#[derive(Clone)]
+pub struct ReplyPort {
+    address: Arc<ActorRef<Command>>,
+}
+impl ReplyPort {
+    pub fn reply(&self, request_id: u64, bytes: Vec<u8>) -> Result<(), HostError> {
+        self.address.try_send(Command::Reply { request_id, bytes }).map_err(admission)
+    }
+    pub fn timeout(&self, request_id: u64) -> Result<(), HostError> {
+        self.address.try_send(Command::Timeout { request_id }).map_err(admission)
+    }
+    pub fn cancel(&self) -> Result<(), HostError> {
+        self.address.try_send(Command::Cancel).map_err(admission)
+    }
+}
+pub struct AsyncSession {
+    responder: ReplyPort,
+    completed: mpsc::Receiver<Result<Vec<u8>, HostError>>,
+}
+impl AsyncSession {
+    pub fn responder(&self) -> ReplyPort { self.responder.clone() }
+    pub fn cancel(&self) -> Result<(), HostError> { self.responder.cancel() }
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<Vec<u8>, HostError> {
+        match self.completed.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(HostError::CompletionTimeout),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(HostError::CompletionDisconnected),
+        }
+    }
+}
+fn wake_self(
+    self_address: &Arc<Mutex<Weak<ActorRef<Command>>>>,
+    command: Command,
+) -> Result<(), HostError> {
+    let address = self_address.lock()
+        .unwrap_or_else(|p| p.into_inner()).upgrade()
+        .ok_or(HostError::ActorClosed)?;
+    address.try_send(command).map_err(admission)
+}
+/// Starts one continuation on an existing M:N Actor runtime.
+///
+/// The effect callback MUST be nonblocking: submit to an independent I/O
+/// queue and return. Inline ReplyPort.reply is safe because it only enqueues
+/// the completion to be handled in a later Actor turn.
+pub fn spawn<F>(
+    runtime: &Runtime,
+    code: Arc<CodeImage>,
+    plan: Arc<ContinuationPlan>,
+    instance: u32,
+    arguments: Vec<Value>,
+    mailbox_capacity: usize,
+    reductions_per_turn: u32,
+    effect: F,
+) -> Result<AsyncSession, HostError>
+where
+    F: Fn(AwaitRequest, ReplyPort) + Send + 'static,
+{
+    if mailbox_capacity == 0 { return Err(HostError::InvalidCapacity); }
+    if reductions_per_turn == 0 { return Err(HostError::InvalidBudget); }
+    let (machine, outbox) = PlanMachine::new(plan, instance, arguments)
+        .map_err(HostError::Plan)?;
+    let self_address: Arc<Mutex<Weak<ActorRef<Command>>>> =
+        Arc::new(Mutex::new(Weak::new()));
+    let self_weak = Arc::clone(&self_address);
+    let (terminal_tx, terminal_rx) = mpsc::sync_channel(1);
+    let mut live_frame = Some(Frame::new(code, machine));
+    let mut completion = Some(terminal_tx);
+    let actor = runtime.spawn(mailbox_capacity, move |command: Command, _| {
+        let Some(frame) = live_frame.as_ref() else {
+            return ActorDecision::Stop;
+        };
+        let event = match command {
+            Command::Begin => Event::Start,
+            Command::Continue => Event::Continue,
+            Command::Reply { request_id, bytes } =>
+                Event::Reply { request_id, body: bytes },
+            Command::Timeout { request_id } => Event::Timeout { request_id },
+            Command::Cancel => Event::Cancel,
+        };
+        let step = frame.resume(event, reductions_per_turn);
+        let next = match step {
+            Ok(Step::Yield) => match wake_self(&self_weak, Command::Continue) {
+                Ok(()) => None, Err(error) => Some(Err(error)),
+            },
+            Ok(Step::Waiting { request_id }) => match outbox_request(&outbox, request_id) {
+                Err(error) => Some(Err(error)),
+                Ok(request) => {
+                    let port = self_weak.lock()
+                        .unwrap_or_else(|p| p.into_inner()).upgrade()
+                        .map(|address| ReplyPort { address });
+                    match port {
+                        None => Some(Err(HostError::ActorClosed)),
+                        Some(port) => {
+                            let result = catch_unwind(AssertUnwindSafe(|| effect(request, port)));
+                            if result.is_err() { Some(Err(HostError::EffectPanicked)) }
+                            else { None }
+                        }
+                    }
+                }
+            },
+            Ok(Step::Complete(value)) => Some(Ok(value)),
+            Ok(Step::Failed(error)) => Some(Err(HostError::Step(error))),
+            Err(ResumeError::WrongEvent) => None, // stale or duplicate reply
+            Err(error) => Some(Err(HostError::Frame(error))),
+        };
+        if let Some(outcome) = next {
+            // Destroy guest continuation/drop glue while the associated
+            // CodeImage guard is still held by the Frame.
+            live_frame.take();
+            if let Some(tx) = completion.take() { let _ = tx.send(outcome); }
+            ActorDecision::Stop
+        } else {
+            ActorDecision::Continue
+        }
+    }).map_err(HostError::Runtime)?;
+    let actor = Arc::new(actor);
+    *self_address.lock().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(&actor);
+    let port = ReplyPort { address: Arc::clone(&actor) };
+    port.address.try_send(Command::Begin).map_err(admission)?;
+    Ok(AsyncSession { responder: port, completed: terminal_rx })
+}
+fn outbox_request(outbox: &RequestOutbox, request_id: u64)
+    -> Result<AwaitRequest, HostError>
+{
+    let request = outbox.take().ok_or(HostError::MissingOutbox)?;
+    if request.request_id != request_id {
+        return Err(HostError::OutboxMismatch);
+    }
+    Ok(request)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ucell_schema::{decode, encode};
+    use ucellc_continuation::lower;
+    use ucellc_parser::{parse, Item};
+
+    #[test]
+    fn runs_two_awaits_without_blocking_actor_worker() {
+        let ast = parse("async fn work(n:i64)->i64 { let answer:i64=await first(n); await second(answer); return answer; }").unwrap();
+        let Item::Function(f) = &ast.items[0] else { panic!() };
+        let plan = Arc::new(lower(f).unwrap());
+        let runtime = Runtime::new(2, 4).unwrap();
+        let (tx, rx) = mpsc::sync_channel(4);
+        let session = spawn(&runtime,
+            Arc::new(CodeImage::new(1,[1u8;32],1,())),
+            plan, 9, vec![Value::I64(7)], 16, 8,
+            move |request, reply| { tx.send((request, reply)).unwrap(); },
+        ).unwrap();
+        let (first, responder) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(first.callee, "first");
+        assert_eq!(first.arguments, vec![Value::I64(7)]);
+        responder.reply(first.request_id, encode(&Value::I64(12)).unwrap()).unwrap();
+        let (second, responder) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(second.callee, "second");
+        responder.reply(second.request_id, encode(&Value::Null).unwrap()).unwrap();
+        assert_eq!(decode(&session.recv_timeout(Duration::from_secs(2)).unwrap()).unwrap(),
+            Value::I64(12));
+    }
+
+    #[test]
+    fn cancellation_is_terminal() {
+        let ast = parse("async fn work()->i64 { let n:i64=await wait(); return n; }").unwrap();
+        let Item::Function(f) = &ast.items[0] else { panic!() };
+        let plan = Arc::new(lower(f).unwrap());
+        let runtime = Runtime::new(1, 2).unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let session = spawn(&runtime,
+            Arc::new(CodeImage::new(1,[1u8;32],1,())),
+            plan, 5, vec![], 16, 8,
+            move |request, _| { tx.send(request).unwrap(); },
+        ).unwrap();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        session.cancel().unwrap();
+        assert!(matches!(session.recv_timeout(Duration::from_secs(2)),
+            Err(HostError::Step(_))));
+    }
+}

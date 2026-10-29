@@ -1,0 +1,13 @@
+[package]
+name = "ucell-async-host"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ucell-async-vm = { path = "../ucell-async-vm" }
+ucell-coro = { path = "../ucell-coro" }
+ucell-code-lifetime = { path = "../ucell-code-lifetime" }
+ucell-runtime = { path = "../ucell-runtime" }
+ucell-schema = { path = "../ucell-schema" }
+ucellc-continuation = { path = "../ucellc-continuation" }
