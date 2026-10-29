@@ -22,7 +22,7 @@ fn symbol(name:&str)->Result<String>{
  Ok(format!("ucell_{name}"))
 }
 fn ty(kind:&ValueType)->&'static str{
- match kind{ValueType::I64=>"i64",ValueType::Bool=>"i1"}
+ match kind{ValueType::I64|ValueType::U64=>"i64",ValueType::Bool=>"i1"}
 }
 struct Emitter{
  lines:Vec<String>,
@@ -59,7 +59,17 @@ impl Emitter{
   self.line(format!("{overflow} = extractvalue {{ i64, i1 }} {pair}, 1"));
   self.guard_trap(&overflow);
  }
- fn checked_divide(&mut self,operator:&str,dest:&str,lhs:&str,rhs:&str){
+ fn checked_divide(
+  &mut self,operator:&str,dest:&str,lhs:&str,rhs:&str,unsigned:bool
+ ){
+  if unsigned{
+   let zero=self.temporary();
+   self.line(format!("{zero} = icmp eq i64 {rhs}, 0"));
+   self.guard_trap(&zero);
+   let op=if operator=="/"{"udiv"}else{"urem"};
+   self.line(format!("{dest} = {op} i64 {lhs}, {rhs}"));
+   return;
+  }
   let zero=self.temporary();
   self.line(format!("{zero} = icmp eq i64 {rhs}, 0"));
   let min=self.temporary();
@@ -75,22 +85,23 @@ impl Emitter{
   self.line(format!("{dest} = {op} i64 {lhs}, {rhs}"));
  }
  fn binary(
-  &mut self,kind:BinaryOp,dest:&str,lhs:&str,rhs:&str,operand_ty:&str
+  &mut self,kind:BinaryOp,dest:&str,lhs:&str,rhs:&str,
+  operand_ty:&str,unsigned:bool
  )->Result<()>{
   match kind{
-   BinaryOp::AddChecked=>self.checked("sadd",dest,lhs,rhs),
-   BinaryOp::SubtractChecked=>self.checked("ssub",dest,lhs,rhs),
-   BinaryOp::MultiplyChecked=>self.checked("smul",dest,lhs,rhs),
-   BinaryOp::DivideChecked=>self.checked_divide("/",dest,lhs,rhs),
-   BinaryOp::RemainderChecked=>self.checked_divide("%",dest,lhs,rhs),
+   BinaryOp::AddChecked=>self.checked(if unsigned{"uadd"}else{"sadd"},dest,lhs,rhs),
+   BinaryOp::SubtractChecked=>self.checked(if unsigned{"usub"}else{"ssub"},dest,lhs,rhs),
+   BinaryOp::MultiplyChecked=>self.checked(if unsigned{"umul"}else{"smul"},dest,lhs,rhs),
+   BinaryOp::DivideChecked=>self.checked_divide("/",dest,lhs,rhs,unsigned),
+   BinaryOp::RemainderChecked=>self.checked_divide("%",dest,lhs,rhs,unsigned),
    BinaryOp::Equal=>self.line(format!(
     "{dest} = icmp eq {operand_ty} {lhs}, {rhs}")),
    BinaryOp::NotEqual=>self.line(format!(
     "{dest} = icmp ne {operand_ty} {lhs}, {rhs}")),
-   BinaryOp::Less=>self.line(format!("{dest} = icmp slt i64 {lhs}, {rhs}")),
-   BinaryOp::LessEqual=>self.line(format!("{dest} = icmp sle i64 {lhs}, {rhs}")),
-   BinaryOp::Greater=>self.line(format!("{dest} = icmp sgt i64 {lhs}, {rhs}")),
-   BinaryOp::GreaterEqual=>self.line(format!("{dest} = icmp sge i64 {lhs}, {rhs}")),
+   BinaryOp::Less=>self.line(format!("{dest} = icmp {}lt i64 {lhs}, {rhs}",if unsigned{"u"}else{"s"})),
+   BinaryOp::LessEqual=>self.line(format!("{dest} = icmp {}le i64 {lhs}, {rhs}",if unsigned{"u"}else{"s"})),
+   BinaryOp::Greater=>self.line(format!("{dest} = icmp {}gt i64 {lhs}, {rhs}",if unsigned{"u"}else{"s"})),
+   BinaryOp::GreaterEqual=>self.line(format!("{dest} = icmp {}ge i64 {lhs}, {rhs}",if unsigned{"u"}else{"s"})),
    BinaryOp::LogicalAnd|BinaryOp::LogicalOr=>{
     return fail("short-circuit logic must be CFG lowered before LLVM");
    }
@@ -104,6 +115,9 @@ impl Emitter{
   match op{
    Instruction::ConstantI64{dest,value}=>{
     self.line(format!("{} = add i64 0, {value}",Self::register(*dest)));
+   }
+   Instruction::ConstantU64{dest,value}=>{
+    self.line(format!("{} = add i64 0, {}",Self::register(*dest),*value as i64));
    }
    Instruction::ConstantBool{dest,value}=>{
     self.line(format!("{} = icmp eq i1 {}, 1",
@@ -128,7 +142,8 @@ impl Emitter{
     let kind=ir.register_types.get(lhs.0)
      .ok_or_else(||CodegenError("invalid MIR source register".into()))?;
     self.binary(*op,&Self::register(*dest),
-     &Self::register(*lhs),&Self::register(*rhs),ty(kind))?;
+     &Self::register(*lhs),&Self::register(*rhs),ty(kind),
+     *kind==ValueType::U64)?;
    }
    Instruction::Call{dest,name,args}=>{
     let arity=signatures.get(name)
@@ -223,11 +238,14 @@ pub fn emit_ir(program:&Program)->Result<String>{
  };
  if !main.parameter_slots.is_empty(){return fail("main cannot have parameters");}
  let mut out=vec![
-  "; ucell early MIR/LLVM i64+bool prototype".into(),
+  "; ucell early MIR/LLVM i64/u64/bool prototype".into(),
   "declare void @llvm.trap()".into(),
   "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64,i64)".into(),
   "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64,i64)".into(),
   "declare { i64, i1 } @llvm.smul.with.overflow.i64(i64,i64)".into(),
+  "declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64,i64)".into(),
+  "declare { i64, i1 } @llvm.usub.with.overflow.i64(i64,i64)".into(),
+  "declare { i64, i1 } @llvm.umul.with.overflow.i64(i64,i64)".into(),
  ];
  for function in &functions{
   out.push(Emitter::new().function(function,&signatures)?);
@@ -257,6 +275,13 @@ mod tests{
   assert!(ir.contains("@llvm.sadd.with.overflow.i64"));
   assert!(ir.contains("ptr %ucell_budget"));
   assert!(ir.contains("define i32 @main()"));
+ }
+ #[test]
+ fn unsigned_ops_use_unsigned_overflow_and_ordering(){
+  let ast=parse("fn main()->u64 { let n:u64=5; n+=6; if n>10 { return n; } else { return 0; } }").unwrap();
+  let ir=emit_ir(&ast).unwrap();
+  assert!(ir.contains("@llvm.uadd.with.overflow.i64"));
+  assert!(ir.contains("icmp ugt i64"));
  }
  #[test]
  fn rejects_actor_codegen(){

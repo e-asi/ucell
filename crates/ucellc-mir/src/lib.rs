@@ -10,7 +10,7 @@ pub struct Register(pub usize);
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct Slot(pub usize);
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub enum ValueType{I64,Bool}
+pub enum ValueType{I64,U64,Bool}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum BinaryOp{
  AddChecked,SubtractChecked,MultiplyChecked,DivideChecked,RemainderChecked,
@@ -20,6 +20,7 @@ pub enum BinaryOp{
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Instruction{
  ConstantI64{dest:Register,value:i64},
+ ConstantU64{dest:Register,value:u64},
  ConstantBool{dest:Register,value:bool},
  Read{dest:Register,slot:Slot},
  Write{slot:Slot,src:Register},
@@ -60,15 +61,18 @@ impl Builder{
  fn new(function:&Function)->Result<Self>{
   if function.is_async{return fail("async functions require continuation lowering");}
   let result=match function.output.as_ref().map(|t|t.name.as_str()){
-   Some("i64")=>Some(ValueType::I64),None=>None,
-   _=>return fail("early MIR supports only i64 or unit return types"),
+   Some("i64")=>Some(ValueType::I64),Some("u64")=>Some(ValueType::U64),None=>None,
+   _=>return fail("early MIR supports i64/u64 or unit return types"),
   };
   let mut builder=Self{name:function.name.clone(),blocks:vec![BasicBlock{
    id:BlockId(0),instructions:vec![],terminator:None}],current:BlockId(0),
    slots:vec![],register_types:vec![],parameters:vec![],bindings:HashMap::new(),result};
   for parameter in &function.params{
-   if parameter.ty.name!="i64"{return fail("early MIR supports only i64 parameters");}
-   let slot=builder.add_slot(ValueType::I64);
+   let kind=match parameter.ty.name.as_str(){
+    "i64"=>ValueType::I64,"u64"=>ValueType::U64,
+    _=>return fail("early MIR supports only i64/u64 parameters"),
+   };
+   let slot=builder.add_slot(kind);
    if builder.bindings.insert(parameter.name.clone(),slot).is_some(){
     return fail("duplicate parameter name");
    }
@@ -101,6 +105,22 @@ impl Builder{
  fn expect_kind(&self,reg:Register,kind:ValueType)->Result<()>{
   if self.kind(reg)?!=kind{return fail("incompatible MIR expression types");}
   Ok(())
+ }
+ /// Coerce ONLY a nonnegative integer literal into an expected u64.
+ /// Arbitrary signed expressions are never silently reinterpreted.
+ fn expr_as(&mut self,expr:&Expr,expected:ValueType)->Result<Register>{
+  if expected==ValueType::U64{
+   if let Expr::Integer(n)=expr{
+    if *n>=0{
+     let dest=self.reg(ValueType::U64);
+     self.emit(Instruction::ConstantU64{dest,value:*n as u64});
+     return Ok(dest);
+    }
+   }
+  }
+  let reg=self.expr(expr)?;
+  self.expect_kind(reg,expected)?;
+  Ok(reg)
  }
  fn expr(&mut self,expr:&Expr)->Result<Register>{
   match expr{
@@ -135,7 +155,8 @@ impl Builder{
     if is_assign{
      let Expr::Variable(name)=left.as_ref() else{return fail("assignment needs local variable");};
      let slot=*self.bindings.get(name).ok_or(Error{message:"unknown local".into()})?;
-     let rhs=self.expr(right)?;
+     let target_ty=self.slots[slot.0].clone();
+     let rhs=self.expr_as(right,target_ty.clone())?;
      let next=if operator=="="{rhs}else{
       let lhs=self.reg(self.slots[slot.0].clone());
       self.emit(Instruction::Read{dest:lhs,slot});
@@ -144,33 +165,53 @@ impl Builder{
        "*="=>BinaryOp::MultiplyChecked,"/="=>BinaryOp::DivideChecked,
        _=>return fail("invalid assignment operator"),
       };
-      self.expect_kind(lhs,ValueType::I64)?;
-      self.expect_kind(rhs,ValueType::I64)?;
-      let dest=self.reg(ValueType::I64);
+      if !matches!(target_ty,ValueType::I64|ValueType::U64){
+       return fail("compound arithmetic needs numeric slot");
+      }
+      self.expect_kind(lhs,target_ty.clone())?;
+      self.expect_kind(rhs,target_ty.clone())?;
+      let dest=self.reg(target_ty);
       self.emit(Instruction::Binary{dest,op:operation,lhs,rhs});
       dest
      };
      self.expect_kind(next,self.slots[slot.0].clone())?;
      self.emit(Instruction::Write{slot,src:next});return Ok(next);
     }
-    let lhs=self.expr(left)?;
-    let rhs=self.expr(right)?;
+    let mut lhs=self.expr(left)?;
+    let mut rhs=self.expr(right)?;
+    if self.kind(lhs)?!=self.kind(rhs)?{
+     if self.kind(lhs)?==ValueType::U64&&
+      matches!(right.as_ref(),Expr::Integer(n) if *n>=0){
+      rhs=self.expr_as(right,ValueType::U64)?;
+     }else if self.kind(rhs)?==ValueType::U64&&
+      matches!(left.as_ref(),Expr::Integer(n) if *n>=0){
+      lhs=self.expr_as(left,ValueType::U64)?;
+     }
+    }
+    let numeric=self.kind(lhs)?;
     let (op,in_ty,out_ty)=match operator.as_str(){
-     "+"=>(BinaryOp::AddChecked,ValueType::I64,ValueType::I64),
-     "-"=>(BinaryOp::SubtractChecked,ValueType::I64,ValueType::I64),
-     "*"=>(BinaryOp::MultiplyChecked,ValueType::I64,ValueType::I64),
-     "/"=>(BinaryOp::DivideChecked,ValueType::I64,ValueType::I64),
-     "%"=>(BinaryOp::RemainderChecked,ValueType::I64,ValueType::I64),
+     "+"=>(BinaryOp::AddChecked,numeric.clone(),numeric.clone()),
+     "-"=>(BinaryOp::SubtractChecked,numeric.clone(),numeric.clone()),
+     "*"=>(BinaryOp::MultiplyChecked,numeric.clone(),numeric.clone()),
+     "/"=>(BinaryOp::DivideChecked,numeric.clone(),numeric.clone()),
+     "%"=>(BinaryOp::RemainderChecked,numeric.clone(),numeric.clone()),
      "=="=>(BinaryOp::Equal,self.kind(lhs)?,ValueType::Bool),
      "!="=>(BinaryOp::NotEqual,self.kind(lhs)?,ValueType::Bool),
-     "<"=>(BinaryOp::Less,ValueType::I64,ValueType::Bool),
-     "<="=>(BinaryOp::LessEqual,ValueType::I64,ValueType::Bool),
-     ">"=>(BinaryOp::Greater,ValueType::I64,ValueType::Bool),
-     ">="=>(BinaryOp::GreaterEqual,ValueType::I64,ValueType::Bool),
+     "<"=>(BinaryOp::Less,numeric.clone(),ValueType::Bool),
+     "<="=>(BinaryOp::LessEqual,numeric.clone(),ValueType::Bool),
+     ">"=>(BinaryOp::Greater,numeric.clone(),ValueType::Bool),
+     ">="=>(BinaryOp::GreaterEqual,numeric.clone(),ValueType::Bool),
      "&&"=>(BinaryOp::LogicalAnd,ValueType::Bool,ValueType::Bool),
      "||"=>(BinaryOp::LogicalOr,ValueType::Bool,ValueType::Bool),
      _=>return fail("unknown binary operator"),
     };
+    if matches!(op,
+     BinaryOp::AddChecked|BinaryOp::SubtractChecked|BinaryOp::MultiplyChecked|
+     BinaryOp::DivideChecked|BinaryOp::RemainderChecked|
+     BinaryOp::Less|BinaryOp::LessEqual|BinaryOp::Greater|BinaryOp::GreaterEqual)
+     &&!matches!(in_ty,ValueType::I64|ValueType::U64){
+     return fail("arithmetic/ordering needs matching integer kinds");
+    }
     self.expect_kind(lhs,in_ty.clone())?;
     self.expect_kind(rhs,in_ty)?;
     // Short-circuit operators require CFG lowering; deliberately reject
@@ -208,9 +249,16 @@ impl Builder{
  fn statement(&mut self,statement:&Statement)->Result<()>{
   match statement{
    Statement::Let{name,ty,value}=>{
-    let reg=self.expr(value)?;
+    let expected=ty.as_ref().map(|t|match t.name.as_str(){
+     "i64"=>Ok(ValueType::I64),"u64"=>Ok(ValueType::U64),
+     "bool"=>Ok(ValueType::Bool),_=>fail("unsupported scalar local type")
+    }).transpose()?;
+    let reg=match &expected{
+     Some(kind)=>self.expr_as(value,kind.clone())?,
+     None=>self.expr(value)?,
+    };
     let kind=self.kind(reg)?;
-    if ty.as_ref().is_some_and(|t|t.name!=match &kind{ValueType::I64=>"i64",ValueType::Bool=>"bool"}){
+    if expected.as_ref().is_some_and(|t|t!=&kind){
      return fail("local type mismatch");
     }
     if self.bindings.contains_key(name){return fail("binding shadowing awaits scopes");}
@@ -220,7 +268,10 @@ impl Builder{
    }
    Statement::Expr(expr)=>{self.expr(expr)?;}
    Statement::Return(result)=>{
-    let value=result.as_ref().map(|expr|self.expr(expr)).transpose()?;
+    let value=result.as_ref().map(|expr|match &self.result{
+     Some(kind)=>self.expr_as(expr,kind.clone()),
+     None=>self.expr(expr),
+    }).transpose()?;
     match (value,self.result.clone()){
      (Some(reg),Some(expected))=>self.expect_kind(reg,expected)?,
      (None,None)=>{},
@@ -323,6 +374,15 @@ pub fn verify(function:&MirFunction)->Result<()>{
 mod tests{
  use super::*;
  use ucellc_parser::{parse,Item};
+ #[test]
+ fn lowers_checked_unsigned_assignments_and_comparisons(){
+  let ast=parse("fn main()->u64 { let n:u64=5; n+=6; if n>10 { return n; } else { return 0; } }").unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!();};
+  let ir=lower_function(f).unwrap();
+  assert_eq!(ir.result,Some(ValueType::U64));
+  assert!(ir.blocks.iter().flat_map(|b|&b.instructions)
+   .any(|op|matches!(op,Instruction::ConstantU64{..})));
+ }
  #[test]
  fn lowers_if_while_with_budget(){
   let ast=parse("fn main()->i64 { let n:i64 = 0; while n < 3 { n += 1; } if n == 3 { return n; } else { return 0; } }").unwrap();
