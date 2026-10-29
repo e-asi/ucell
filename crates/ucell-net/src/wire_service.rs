@@ -274,6 +274,67 @@ mod tests{
   drop(peer);
  }
  #[test]
+ fn same_connection_returns_request_correlated_canonical_reply(){
+  use std::io::Read as _;
+  use crate::wire_replies::{ReplyDecoder,ReplyStatus};
+  let runtime=Runtime::new(3,8).unwrap();
+  let routed=runtime.spawn(16,move|request:RoutedWire,_|{
+   request.reply(ReplyStatus::Ok,Value::U64(12345)).unwrap();
+   ActorDecision::Continue
+  }).unwrap();
+  let mut server=ActorWireServer::bind_routed(
+   &runtime,"127.0.0.1:0",routed,InboundLimits::default()
+  ).unwrap();
+  let mut socket=TcpStream::connect(server.local_addr()).unwrap();
+  socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+  let message=WireEnvelope{
+   actor_type_id:18,schema_version:2,handler_id:7,request_id:98765,
+   arguments:Value::Record(BTreeMap::from([(1,Value::U64(1))]))
+  };
+  socket.write_all(&wire_frames::encode(&message).unwrap()).unwrap();
+  let mut prefix=[0u8;4];
+  socket.read_exact(&mut prefix).unwrap();
+  let length=u32::from_le_bytes(prefix) as usize;
+  assert!(length>0&&length<=ucell_wire::MAX_FRAME);
+  let mut payload=vec![0u8;length];
+  socket.read_exact(&mut payload).unwrap();
+  let mut decoder=ReplyDecoder::new();
+  let mut packet=prefix.to_vec();
+  packet.extend_from_slice(&payload);
+  let result=decoder.feed(&packet).unwrap();
+  assert_eq!(result.len(),1);
+  let reply=&result[0];
+  assert_eq!(reply.actor_type_id,18);
+  assert_eq!(reply.schema_version,2);
+  assert_eq!(reply.request_id,98765);
+  assert_eq!(reply.status,ReplyStatus::Ok);
+  assert_eq!(reply.body,Value::U64(12345));
+  server.shutdown();
+ }
+ #[test]
+ fn fire_and_forget_routed_requests_cannot_create_responses(){
+  use crate::wire_routed::ReplyError;
+  use crate::wire_replies::ReplyStatus;
+  let runtime=Runtime::new(3,8).unwrap();
+  let (tx,rx)=mpsc::sync_channel(2);
+  let routed=runtime.spawn(8,move|request:RoutedWire,_|{
+   let denied=request.reply(ReplyStatus::Ok,Value::U64(1));
+   tx.send(matches!(denied,Err(ReplyError::Uncorrelated))).unwrap();
+   ActorDecision::Continue
+  }).unwrap();
+  let mut server=ActorWireServer::bind_routed(
+   &runtime,"127.0.0.1:0",routed,InboundLimits::default()
+  ).unwrap();
+  let mut socket=TcpStream::connect(server.local_addr()).unwrap();
+  let message=WireEnvelope{
+   actor_type_id:18,schema_version:1,handler_id:7,request_id:0,
+   arguments:Value::Record(BTreeMap::new())
+  };
+  socket.write_all(&wire_frames::encode(&message).unwrap()).unwrap();
+  assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+  server.shutdown();
+ }
+ #[test]
  fn fully_wired_server_handles_fragmented_frames_without_external_retry_setup(){
   let runtime=Runtime::new(3,8).unwrap();
   let (tx,rx)=mpsc::sync_channel(4);
