@@ -11,7 +11,8 @@ ucell-lifecycle = { path = "../ucell-lifecycle" }
 ucell-runtime = { path = "../ucell-runtime" }
 ucell-wire = { path = "../ucell-wire" }
 ucell-app = { path = "../ucell-app" }
+ucell-schema = { path = "../ucell-schema" }
+sha2 = "0.10"
 
 [dev-dependencies]
-ucell-schema = { path = "../ucell-schema" }
 ucell-code-lifetime = { path = "../ucell-code-lifetime" }

@@ -11,6 +11,7 @@ use std::time::Duration;
 pub mod write_reactor;
 pub mod read_reactor;
 pub mod wire_frames;
+pub mod wire_replies;
 pub mod wire_ingress;
 pub mod wire_retry;
 pub mod wire_service;
