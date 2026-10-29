@@ -171,7 +171,7 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
   // The callback itself can contain native drop glue. Hold this separate
   // pin through both callback execution and final capture destruction,
   // even after the Actor has been cancelled and dropped its own frame.
-  let pin=pin.cloned();
+  let pin=pin.map(|p|p.reclassify(RetainReason::Callback));
   pool.try_submit(move||{
    let result=catch_unwind(AssertUnwindSafe(||{
     let callback_guard=callback.lock().unwrap_or_else(|p|p.into_inner());

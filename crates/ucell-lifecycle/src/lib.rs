@@ -102,6 +102,17 @@ pub struct ImagePin{
 impl ImagePin{
  pub fn code(&self)->&Arc<CodeImage>{&self.code}
  pub fn reason(&self)->RetainReason{self.reason}
+ /// Create an independent reference with a NEW classification. A running
+ /// native callback is not an Actor continuation; reporting it separately
+ /// explains why old code remains live after the Actor has finished.
+ pub fn reclassify(&self,reason:RetainReason)->ImagePin{
+  self.counters[reason as usize].fetch_add(1,Ordering::AcqRel);
+  ImagePin{
+   code:Arc::clone(&self.code),
+   counters:Arc::clone(&self.counters),
+   reason,
+  }
+ }
 }
 impl Clone for ImagePin{
  fn clone(&self)->Self{
@@ -170,6 +181,21 @@ mod tests{
   assert!(!registry.reclaim(id));
   assert_eq!(registry.report()[0].pinned_by_reason[RetainReason::Callback as usize],1);
   drop(callback);
+  assert!(registry.reclaim(id));
+ }
+ #[test]
+ fn callback_reclassification_survives_original_continuation_release(){
+  let registry=ResidencyRegistry::new();
+  let id=[13u8;32];
+  registry.register(Arc::new(CodeImage::new(13,id,1,()))).unwrap();
+  let frame_pin=registry.pin(id,RetainReason::Continuation).unwrap();
+  let callback_pin=frame_pin.reclassify(RetainReason::Callback);
+  drop(frame_pin);
+  let report=registry.report().pop().unwrap();
+  assert_eq!(report.pinned_by_reason[RetainReason::Continuation as usize],0);
+  assert_eq!(report.pinned_by_reason[RetainReason::Callback as usize],1);
+  assert!(!registry.reclaim(id));
+  drop(callback_pin);
   assert!(registry.reclaim(id));
  }
  #[test]
