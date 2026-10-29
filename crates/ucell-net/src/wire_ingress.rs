@@ -27,6 +27,7 @@ struct Session{
  queued_bytes:usize,
  incomplete_bytes:usize,
  partial_started:Option<Instant>,
+ handshake_started:Option<Instant>,
  /// True iff exactly one explicit read credit has been admitted since
  /// the preceding Accepted/Data event.
  credit_outstanding:bool,
@@ -56,6 +57,7 @@ pub struct IngressStats{
  pub max_pending_decoded_bytes:usize,
  pub max_incomplete_frame_bytes:usize,
  pub expired_partial_frames:u64,
+ pub expired_handshakes:u64,
 }
 pub struct WireIngress{
  handle:ReadHandle,
@@ -70,7 +72,9 @@ pub struct WireIngress{
  max_incomplete_bytes:usize,
  incomplete_bytes:usize,
  partial_timeout:Duration,
+ handshake_timeout:Duration,
  expired_frames:u64,
+ expired_handshakes:u64,
 }
 impl WireIngress{
  pub fn new(
@@ -88,6 +92,7 @@ impl WireIngress{
    max_total_bytes:DEFAULT_TOTAL_QUEUED_BYTES,queued_bytes:0,
    max_incomplete_bytes:DEFAULT_TOTAL_INCOMPLETE_BYTES,incomplete_bytes:0,
    partial_timeout:Duration::from_secs(10),expired_frames:0,
+   handshake_timeout:Duration::from_secs(15),expired_handshakes:0,
   })
  }
  /// Direct path into a versioned hot-upgradable Actor. The captured
@@ -108,6 +113,7 @@ impl WireIngress{
    max_total_bytes:DEFAULT_TOTAL_QUEUED_BYTES,queued_bytes:0,
    max_incomplete_bytes:DEFAULT_TOTAL_INCOMPLETE_BYTES,incomplete_bytes:0,
    partial_timeout:Duration::from_secs(10),expired_frames:0,
+   handshake_timeout:Duration::from_secs(15),expired_handshakes:0,
   })
  }
  /// Configure the maximum count of decoded queued Wire BYTES.
@@ -135,6 +141,38 @@ impl WireIngress{
   self.partial_timeout=timeout;Ok(self)
  }
  pub fn expired_frames(&self)->u64{self.expired_frames}
+ pub fn expired_handshakes(&self)->u64{self.expired_handshakes}
+ /// Maximum time a peer may hold an accepted socket without completing
+ /// a first authenticated-schema Wire frame. Credits are independent.
+ pub fn with_handshake_timeout(mut self,timeout:Duration)->Result<Self,Error>{
+  if timeout.is_zero()||!self.sessions.is_empty(){return Err(Error::Capacity);}
+  self.handshake_timeout=timeout;Ok(self)
+ }
+ pub fn next_handshake_deadline(&self)->Option<Instant>{
+  self.sessions.values().filter_map(|s|
+   s.handshake_started.and_then(|at|at.checked_add(self.handshake_timeout))
+  ).min()
+ }
+ pub fn next_timeout_delay(&self)->Option<Duration>{
+  let earliest=match (self.next_partial_deadline(),self.next_handshake_deadline()){
+   (Some(a),Some(b))=>Some(a.min(b)),
+   (Some(a),None)|(None,Some(a))=>Some(a),
+   (None,None)=>None,
+  };
+  earliest.map(|deadline|deadline.saturating_duration_since(Instant::now()))
+ }
+ pub fn expire_handshakes(&mut self,now:Instant)->usize{
+  let expired:Vec<_>=self.sessions.iter().filter_map(|(&id,s)|{
+   let deadline=s.handshake_started?.checked_add(self.handshake_timeout)?;
+   (now>=deadline).then_some(id)
+  }).collect();
+  for id in &expired{
+   self.remove_session(*id);
+   self.close_or_defer(*id);
+  }
+  self.expired_handshakes=self.expired_handshakes.saturating_add(expired.len() as u64);
+  expired.len()
+ }
  pub fn next_partial_deadline(&self)->Option<Instant>{
   self.sessions.values().filter_map(|s|
    s.partial_started.and_then(|at|at.checked_add(self.partial_timeout))
@@ -168,6 +206,7 @@ impl WireIngress{
    max_pending_decoded_bytes:self.max_total_bytes,
    max_incomplete_frame_bytes:self.max_incomplete_bytes,
    expired_partial_frames:self.expired_frames,
+   expired_handshakes:self.expired_handshakes,
   }
  }
  fn remove_session(&mut self,id:u64)->Option<Session>{
@@ -202,7 +241,9 @@ impl WireIngress{
  /// is true. Covers downstream mailbox Full and a bounded reactor
  /// command queue temporarily refusing Close/Resume commands.
  pub fn retry_all(&mut self)->Result<usize,Error>{
-  self.expire_partial_frames(Instant::now());
+  let now=Instant::now();
+  self.expire_partial_frames(now);
+  self.expire_handshakes(now);
   let closing:Vec<_>=self.close_pending.iter().copied().collect();
   for id in closing{
    match self.handle.close(id){
@@ -241,7 +282,8 @@ impl WireIngress{
     self.sessions.insert(connection,Session{
      decoder:WireDecoder::new(),pending:VecDeque::new(),
      queued_bytes:0,incomplete_bytes:0,
-     partial_started:None,credit_outstanding:false,closed:false,
+     partial_started:None,handshake_started:Some(Instant::now()),
+     credit_outstanding:false,closed:false,
     });
     self.retry(connection)
    }
@@ -263,6 +305,12 @@ impl WireIngress{
       return Err(Error::Frame(error));
      }
     };
+    if !frames.is_empty(){
+     // First complete frame ends the handshake window, even if later
+     // messages in the same TCP chunk are held by downstream backpressure.
+     self.sessions.get_mut(&connection).expect("session owned")
+      .handshake_started=None;
+    }
     let next_incomplete=self.incomplete_bytes
      .checked_sub(old_incomplete)
      .and_then(|n|n.checked_add(new_incomplete));
@@ -492,7 +540,8 @@ mod tests{
    decoder:WireDecoder::new(),
    pending:VecDeque::from([(frame.clone(),bytes)]),
    queued_bytes:bytes,incomplete_bytes:0,
-   partial_started:None,credit_outstanding:false,closed:true,
+   partial_started:None,handshake_started:None,
+   credit_outstanding:false,closed:true,
   });
   ingress.queued_bytes=bytes;
   assert_eq!(ingress.retry(9).unwrap(),Admission::Closed);
@@ -540,6 +589,27 @@ mod tests{
   }),Err(Error::Capacity)));
   assert_eq!(ingress.connections(),0);
   assert_eq!(ingress.queued_bytes(),0);
+  server.shutdown();
+ }
+ #[test]
+ fn accepted_but_silent_peer_expires_without_any_partial_frame(){
+  let runtime=Runtime::new(2,8).unwrap();
+  let target=runtime.spawn(4,|_frame:WireEnvelope,_|ActorDecision::Continue).unwrap();
+  let source=runtime.spawn(4,|_event:ReadEvent,_|ActorDecision::Continue).unwrap();
+  let mut server=crate::read_reactor::TcpReadReactor::bind_credit_controlled_paused(
+   "127.0.0.1:0",source,2,256,4
+  ).unwrap();
+  let mut ingress=WireIngress::new(server.handle(),target,2,4)
+   .unwrap().with_handshake_timeout(Duration::from_secs(5)).unwrap();
+  let id=91;
+  ingress.on_event(ReadEvent::Accepted{
+   connection:id,peer:"127.0.0.1:1000".parse().unwrap()
+  }).unwrap();
+  let start=ingress.sessions.get(&id).unwrap().handshake_started.unwrap();
+  assert_eq!(ingress.expire_handshakes(start+Duration::from_secs(4)),0);
+  assert_eq!(ingress.expire_handshakes(start+Duration::from_secs(5)),1);
+  assert_eq!(ingress.expired_handshakes(),1);
+  assert_eq!(ingress.connections(),0);
   server.shutdown();
  }
  #[test]

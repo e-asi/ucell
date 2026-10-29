@@ -77,7 +77,7 @@ impl WireRetryDriver{
     loop{
      let (needs_retry,deadline_delay)={
       let ingress=lock(&ingress);
-      (ingress.needs_retry(),ingress.next_partial_delay())
+      (ingress.needs_retry(),ingress.next_timeout_delay())
      };
      if !needs_retry&&deadline_delay.is_none(){break;}
      if needs_retry||deadline_delay.is_some_and(|d|d.is_zero()){

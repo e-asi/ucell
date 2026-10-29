@@ -31,6 +31,7 @@ pub struct InboundLimits{
  pub allow_unauthenticated_remote:bool,
  pub retry_interval:Duration,
  pub partial_frame_timeout:Duration,
+ pub first_frame_timeout:Duration,
 }
 impl Default for InboundLimits{
  fn default()->Self{Self{
@@ -45,6 +46,7 @@ impl Default for InboundLimits{
   allow_unauthenticated_remote:false,
   retry_interval:Duration::from_millis(20),
   partial_frame_timeout:Duration::from_secs(10),
+  first_frame_timeout:Duration::from_secs(15),
  }}
 }
 enum Target{
@@ -85,7 +87,8 @@ impl ActorWireServer{
    limits.max_pending_bytes_per_connection==0||
    limits.max_pending_bytes_total<limits.max_pending_bytes_per_connection||
    limits.max_incomplete_bytes_total==0||
-   limits.retry_interval.is_zero()||limits.partial_frame_timeout.is_zero(){
+   limits.retry_interval.is_zero()||limits.partial_frame_timeout.is_zero()||
+   limits.first_frame_timeout.is_zero(){
    return Err(io::Error::new(io::ErrorKind::InvalidInput,"invalid Actor Wire inbound limits"));
   }
   let bind_addr=address.to_socket_addrs()?.next().ok_or_else(||
@@ -138,6 +141,8 @@ impl ActorWireServer{
    limits.max_incomplete_bytes_total
   )).and_then(|ingress|ingress.with_partial_timeout(
    limits.partial_frame_timeout
+  )).and_then(|ingress|ingress.with_handshake_timeout(
+   limits.first_frame_timeout
   )).map_err(|error|io::Error::other(format!("cannot create Wire ingress: {error:?}")))?;
   let ingress=Arc::new(Mutex::new(inbound));
   let retry=WireRetryDriver::start(
