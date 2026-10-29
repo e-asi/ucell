@@ -1,6 +1,7 @@
 //! Restricted async/await lowering into an explicit stackless state graph.
 //! This compiler plan is NOT executable native guest lowering yet.
 use std::collections::{HashMap,HashSet};
+use sha2::{Digest,Sha256};
 use ucellc_parser::{Expr,Function,Statement,Type};
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Error(pub String);
@@ -179,6 +180,136 @@ pub fn verify(plan:&ContinuationPlan)->Result<()>{
  }
  Ok(())
 }
+/// Stable compiler-independent identity of a source ContinuationPlan.
+///
+/// All syntax uses fixed tags, length-prefixed UTF-8 strings and LE integers.
+/// This is intentionally NOT derived from Rust Debug formatting, struct
+/// memory layout or HashMap iteration order. It is a version-confusion guard,
+/// not a package authentication signature.
+pub fn fingerprint(plan:&ContinuationPlan)->Result<[u8;32]>{
+ verify(plan)?;
+ fn u32word(hash:&mut Sha256,value:u32){hash.update(value.to_le_bytes());}
+ fn count(hash:&mut Sha256,n:usize)->Result<()>{
+  u32word(hash,u32::try_from(n).map_err(|_|Error("plan collection size overflow".into()))?);
+  Ok(())
+ }
+ fn name(hash:&mut Sha256,value:&str)->Result<()>{
+  count(hash,value.len())?;hash.update(value.as_bytes());Ok(())
+ }
+ fn frame_ty(hash:&mut Sha256,ty:FrameType){
+  hash.update([match ty{
+   FrameType::I64=>1,FrameType::U64=>2,
+   FrameType::Bool=>3,FrameType::String=>4,
+  }]);
+ }
+ fn type_tag(hash:&mut Sha256,ty:&Type,depth:usize)->Result<()>{
+  if depth>128{return fail("frame type nesting exceeds 128");}
+  name(hash,&ty.name)?;
+  count(hash,ty.arguments.len())?;
+  for arg in &ty.arguments{type_tag(hash,arg,depth+1)?;}
+  Ok(())
+ }
+ fn expression(hash:&mut Sha256,e:&Expr,depth:usize)->Result<()>{
+  if depth>128{return fail("source plan expression nesting exceeds 128");}
+  match e{
+   Expr::Integer(n)=>{hash.update([1]);hash.update(n.to_le_bytes());}
+   Expr::Boolean(n)=>{hash.update([2,u8::from(*n)]);}
+   Expr::String(value)=>{hash.update([3]);name(hash,value)?;}
+   Expr::Variable(value)=>{hash.update([4]);name(hash,value)?;}
+   Expr::Unary{operator,operand}=>{
+    hash.update([5]);name(hash,operator)?;
+    expression(hash,operand,depth+1)?;
+   }
+   Expr::Binary{operator,left,right}=>{
+    hash.update([6]);name(hash,operator)?;
+    expression(hash,left,depth+1)?;
+    expression(hash,right,depth+1)?;
+   }
+   Expr::Call{callee,arguments}=>{
+    hash.update([7]);expression(hash,callee,depth+1)?;
+    count(hash,arguments.len())?;
+    for arg in arguments{expression(hash,arg,depth+1)?;}
+   }
+   Expr::Field{base,name:field}=>{
+    hash.update([8]);expression(hash,base,depth+1)?;
+    name(hash,field)?;
+   }
+   Expr::Group(value)=>{
+    hash.update([9]);expression(hash,value,depth+1)?;
+   }
+  }
+  Ok(())
+ }
+ fn statements(hash:&mut Sha256,statements:&[Statement],depth:usize)->Result<()>{
+  if depth>128{return fail("source plan statement nesting exceeds 128");}
+  count(hash,statements.len())?;
+  for statement in statements{
+   match statement{
+    Statement::Let{name:local,ty,value}=>{
+     hash.update([1]);name(hash,local)?;
+     if let Some(ty)=ty{hash.update([1]);type_tag(hash,ty,depth+1)?;}
+     else{hash.update([0]);}
+     expression(hash,value,depth+1)?;
+    }
+    Statement::Return(Some(value))=>{
+     hash.update([2]);expression(hash,value,depth+1)?;
+    }
+    Statement::Return(None)=>hash.update([3]),
+    Statement::Expr(value)=>{
+     hash.update([4]);expression(hash,value,depth+1)?;
+    }
+    Statement::Block(body)=>{
+     hash.update([5]);statements(hash,body,depth+1)?;
+    }
+    Statement::If{condition,then_body,else_body}=>{
+     hash.update([6]);expression(hash,condition,depth+1)?;
+     statements(hash,then_body,depth+1)?;
+     statements(hash,else_body,depth+1)?;
+    }
+    Statement::While{condition,body}=>{
+     hash.update([7]);expression(hash,condition,depth+1)?;
+     statements(hash,body,depth+1)?;
+    }
+   }
+  }
+  Ok(())
+ }
+ let mut hash=Sha256::new();
+ hash.update(b"UCELL-SOURCE-CONTINUATION-v1\0");
+ name(&mut hash,&plan.function)?;
+ match plan.result{
+  Some(ty)=>{hash.update([1]);frame_ty(&mut hash,ty);}
+  None=>hash.update([0]),
+ }
+ count(&mut hash,plan.parameter_count)?;
+ count(&mut hash,plan.slots.len())?;
+ for slot in &plan.slots{
+  u32word(&mut hash,slot.id);
+  name(&mut hash,&slot.name)?;
+  frame_ty(&mut hash,slot.ty);
+  u32word(&mut hash,slot.introduced_in);
+ }
+ count(&mut hash,plan.states.len())?;
+ for state in &plan.states{
+  u32word(&mut hash,state.id);
+  statements(&mut hash,&state.statements,0)?;
+  match &state.wait{
+   None=>hash.update([0]),
+   Some(wait)=>{
+    hash.update([1]);
+    name(&mut hash,&wait.callee)?;
+    count(&mut hash,wait.arguments.len())?;
+    for expr in &wait.arguments{expression(&mut hash,expr,0)?;}
+    match wait.result_slot{
+     Some(slot)=>{hash.update([1]);u32word(&mut hash,slot);}
+     None=>hash.update([0]),
+    }
+    u32word(&mut hash,wait.ordinal);
+   }
+  }
+ }
+ Ok(hash.finalize().into())
+}
 #[cfg(test)]
 mod tests{
  use super::*;
@@ -192,6 +323,16 @@ mod tests{
   assert_eq!(plan.states[0].wait.as_ref().unwrap().callee,"fetch");
   assert_eq!(plan.states[1].wait.as_ref().unwrap().callee,"flush");
   verify(&plan).unwrap();
+ }
+ #[test]
+ fn source_plan_fingerprint_is_stable_and_detects_changed_effects(){
+  let a=parse("async fn work(n:i64)->i64 { let x:i64=await fetch(n); return x+1; }").unwrap();
+  let b=parse("async fn work(n:i64)->i64 { let x:i64=await fetch(n); return x+2; }").unwrap();
+  let Item::Function(a)=&a.items[0] else{panic!();};
+  let Item::Function(b)=&b.items[0] else{panic!();};
+  let first=lower(a).unwrap();let second=lower(b).unwrap();
+  assert_eq!(fingerprint(&first).unwrap(),fingerprint(&first).unwrap());
+  assert_ne!(fingerprint(&first).unwrap(),fingerprint(&second).unwrap());
  }
  #[test]
  fn refuses_nested_suspension(){

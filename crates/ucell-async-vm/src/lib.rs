@@ -7,7 +7,6 @@ use ucell_coro::{Budget,Continuation,Event,Step};
 use ucell_schema::{decode,encode,Value};
 use ucellc_continuation::{verify,ContinuationPlan,FrameType};
 use ucellc_parser::{Expr,Statement};
-use sha2::{Digest,Sha256};
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct AwaitRequest{
@@ -88,7 +87,7 @@ impl PlanMachine{
    locals.insert(slot.name.clone(),value);
   }
   let outbox=RequestOutbox(Arc::new(Mutex::new(None)));
-  let fingerprint:[u8;32]=Sha256::digest(format!("{plan:?}").as_bytes()).into();
+  let fingerprint:[u8;32]=ucellc_continuation::fingerprint(&plan).map_err(|e|e.0)?;
   Ok((Self{plan,locals,state:0,offset:0,pending:None,instance,
    outbox:outbox.clone(),fingerprint},outbox))
  }
@@ -135,7 +134,7 @@ impl PlanMachine{
   let value=decode(bytes).map_err(|e|format!("decode continuation: {e:?}"))?;
   let Value::Record(root)=value else{return Err("frame root must be Record".into());};
   if root.len()!=6{return Err("invalid continuation frame fields".into());}
-  let fingerprint:[u8;32]=Sha256::digest(format!("{plan:?}").as_bytes()).into();
+  let fingerprint:[u8;32]=ucellc_continuation::fingerprint(&plan).map_err(|e|e.0)?;
   if root.get(&6)!=Some(&Value::Bytes(fingerprint.to_vec())){
    return Err("continuation execution plan fingerprint mismatch".into());
   }

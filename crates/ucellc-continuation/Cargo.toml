@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 ucellc-parser = { path = "../ucellc-parser" }
+sha2 = "0.10"
