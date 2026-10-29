@@ -9,3 +9,4 @@ ucellc-parser = { path = "../ucellc-parser" }
 ucellc-continuation = { path = "../ucellc-continuation" }
 sha2 = "0.10"
 ucellc-async-mir = { path = "../ucellc-async-mir" }
+ucellc-async-llvm = { path = "../ucellc-async-llvm" }

@@ -5,6 +5,7 @@
 //! It remains an AOT-packaged INTERPRETER backend, not direct LLVM async
 //! machine-code lowering or fully sound native ownership analysis.
 pub mod direct;
+pub mod llvm_guest;
 use std::fmt::Write;
 use std::path::Path;
 use sha2::{Digest,Sha256};
@@ -124,6 +125,31 @@ pub fn generate(
   "qualified={qualified}\ntype_id={type_id}\nschema_version={version}\nprofile=experimental AOT-packaged interpreter\ninitial_frame=ucell_schema::Record {{1: U64(instance), 2: Array(args)}}\n"
  );
  Ok(Generated{source,cargo_toml,description,actor_type_id:type_id})
+}
+/// Emit the actual direct LLVM scalar execution core, then wrap it in the
+/// separately compiled Rust GuestAsyncV1 serialization/C ABI bridge.
+/// Unlike the Rust direct backend, all scalar expressions run in native
+/// machine code generated from LLVM IR. This is an experimental profile.
+pub fn generate_llvm_guest(
+ program:&Program,qualified:&str,version:u32,root:&Path
+)->Result<llvm_guest::LlvmGuest>{
+ let baseline=generate_direct(program,qualified,version,root)?;
+ let (owner,name)=match qualified.split_once('.'){
+  Some((actor,name))=>(Some(actor),name),
+  None=>(None,qualified),
+ };
+ let function=match owner{
+  Some(actor)=>program.items.iter().find_map(|item|match item{
+   Item::Actor(a) if a.name==actor=>a.handlers.iter().find(|f|f.name==name),
+   _=>None,
+  }),
+  None=>program.items.iter().find_map(|item|match item{
+   Item::Function(f) if f.name==name=>Some(f),
+   _=>None,
+  }),
+ }.ok_or_else(||Error(format!("unknown async entry {qualified}")))?;
+ let mir=ucellc_async_mir::lower(function).map_err(|e|Error(e.0))?;
+ llvm_guest::generate(&mir,baseline.actor_type_id,version,qualified,root)
 }
 /// Compile supported scalar continuation MIR directly into a Rust native
 /// state machine (no AST interpreter or parser in the resulting guest).
