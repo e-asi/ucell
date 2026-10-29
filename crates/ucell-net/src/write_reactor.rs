@@ -1,0 +1,341 @@
+//! Shared Mio TCP write reactor. Many sockets, ONE nonblocking poll thread.
+//! Each write uses the generation-safe, CodeImage-pinned OperationTable.
+//! Cancellation never releases an in-flight buffer before its owner thread
+//! confirms final completion. A partial socket write cannot be rolled back.
+use std::collections::{HashMap,VecDeque};
+use std::io::{self,Write};
+use std::net::TcpStream as StdTcpStream;
+use std::sync::{Arc,Mutex,mpsc::{self,SyncSender,Receiver,TrySendError,TryRecvError}};
+use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
+use std::thread::{self,JoinHandle};
+use std::time::Duration;
+use mio::net::TcpStream;
+use mio::{Events,Interest,Poll,Token,Waker};
+use ucell_io::{OperationTable,OpToken,OpError,IoResult,Completion};
+use ucell_lifecycle::{ImagePin,RetainReason};
+
+const WAKE:Token=Token(0);
+const MAX_EVENT_BATCH:usize=1024;
+const MAX_WRITE:usize=1024*1024;
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
+pub struct ConnectionId(pub u64);
+#[derive(Debug)]
+pub enum SubmitError{
+ Closed,Full,InvalidCapacity,InvalidPinReason,IdExhausted,Io(io::Error),
+ Operation(OpError),
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ReceiptError{Closed}
+pub struct WriteReceipt{
+ pub token:OpToken,
+ receiver:Receiver<Completion>,
+}
+impl WriteReceipt{
+ pub fn try_result(&self)->Result<Option<Completion>,ReceiptError>{
+  match self.receiver.try_recv(){
+   Ok(value)=>Ok(Some(value)),
+   Err(TryRecvError::Empty)=>Ok(None),
+   Err(TryRecvError::Disconnected)=>Err(ReceiptError::Closed),
+  }
+ }
+ pub fn wait(self,timeout:Duration)->Result<Option<Completion>,ReceiptError>{
+  match self.receiver.recv_timeout(timeout){
+   Ok(completion)=>Ok(Some(completion)),
+   Err(mpsc::RecvTimeoutError::Timeout)=>Ok(None),
+   Err(mpsc::RecvTimeoutError::Disconnected)=>Err(ReceiptError::Closed),
+  }
+ }
+}
+pub struct Registration(Receiver<io::Result<()>>);
+impl Registration{
+ pub fn wait(self,timeout:Duration)->io::Result<()>{
+  self.0.recv_timeout(timeout)
+   .map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"registration not completed"))?
+ }
+}
+struct Pending{
+ token:OpToken,
+ offset:usize,
+ reply:SyncSender<Completion>,
+}
+struct Connection{
+ stream:TcpStream,
+ token:Token,
+ queued:VecDeque<Pending>,
+}
+enum Command{
+ Register(ConnectionId,StdTcpStream,SyncSender<io::Result<()>>),
+ Write(ConnectionId,OpToken,SyncSender<Completion>),
+ Close(ConnectionId),
+}
+struct Shared{
+ commands:Mutex<Option<SyncSender<Command>>>,
+ waker:Arc<Waker>,
+ stopped:AtomicBool,
+ ids:AtomicU64,
+ ops:Arc<OperationTable>,
+ max_write:usize,
+}
+#[derive(Clone)]
+pub struct WriteHandle{shared:Arc<Shared>}
+impl WriteHandle{
+ fn admit(&self,command:Command)->Result<(),SubmitError>{
+  let guard=self.shared.commands.lock().unwrap_or_else(|p|p.into_inner());
+  let Some(channel)=guard.as_ref() else{return Err(SubmitError::Closed)};
+  match channel.try_send(command){
+   Ok(())=>{},
+   Err(TrySendError::Full(_))=>return Err(SubmitError::Full),
+   Err(TrySendError::Disconnected(_))=>return Err(SubmitError::Closed),
+  }
+  // A failed Waker notification must fail the reactor, not silently
+  // leave an accepted command stalled in the queue indefinitely.
+  self.shared.waker.wake().map_err(SubmitError::Io)
+ }
+ /// Register an already-connected standard socket from a non-Actor caller.
+ /// The operation is asynchronous; wait for Registration outside an Actor.
+ pub fn register(&self,stream:StdTcpStream)
+ ->Result<(ConnectionId,Registration),SubmitError>{
+  let id=self.shared.ids.fetch_update(Ordering::Relaxed,Ordering::Relaxed,
+   |n|n.checked_add(1)).map_err(|_|SubmitError::IdExhausted)?;
+  if id==0{return Err(SubmitError::IdExhausted);}
+  stream.set_nonblocking(true).map_err(SubmitError::Io)?;
+  let (tx,rx)=mpsc::sync_channel(1);
+  self.admit(Command::Register(ConnectionId(id),stream,tx))?;
+  Ok((ConnectionId(id),Registration(rx)))
+ }
+ /// Bounded nonblocking submission. The caller supplies a NativeIo pin:
+ /// the queued bytes and native image stay live until final completion.
+ pub fn send_pinned(
+  &self,id:ConnectionId,bytes:Vec<u8>,pin:ImagePin
+ )->Result<WriteReceipt,SubmitError>{
+  if pin.reason()!=RetainReason::NativeIo{return Err(SubmitError::InvalidPinReason);}
+  if bytes.len()>self.shared.max_write{return Err(SubmitError::InvalidCapacity);}
+  let token=self.shared.ops.begin_pinned(bytes,pin).map_err(SubmitError::Operation)?;
+  let (tx,rx)=mpsc::sync_channel(1);
+  if let Err(error)=self.admit(Command::Write(id,token,tx)){
+   // No kernel operation has been submitted when queue admission fails.
+   let _=self.shared.ops.complete(token,IoResult::Cancelled);
+   return Err(error);
+  }
+  Ok(WriteReceipt{token,receiver:rx})
+ }
+ /// Cancel is a request, not a promise that no bytes reached the peer.
+ /// A partial write reports Bytes(n) plus cancel_requested=true.
+ pub fn cancel(&self,token:OpToken)->Result<bool,OpError>{
+  let first=self.shared.ops.cancel(token)?;
+  let _=self.shared.waker.wake();
+  Ok(first)
+ }
+ pub fn close(&self,id:ConnectionId)->Result<(),SubmitError>{
+  self.admit(Command::Close(id))
+ }
+ pub fn active(&self)->usize{self.shared.ops.active()}
+ pub fn stop(&self){
+  let mut guard=self.shared.commands.lock().unwrap_or_else(|p|p.into_inner());
+  self.shared.stopped.store(true,Ordering::Release);
+  guard.take();
+  drop(guard);
+  let _=self.shared.waker.wake();
+ }
+}
+pub struct TcpWriteReactor{
+ handle:WriteHandle,
+ worker:Option<JoinHandle<()>>,
+}
+impl TcpWriteReactor{
+ pub fn start(max_connections:usize,max_ops:usize,command_capacity:usize)
+ ->io::Result<Self>{
+  if max_connections==0||max_ops==0||command_capacity==0{
+   return Err(io::Error::new(io::ErrorKind::InvalidInput,"zero reactor limit"));
+  }
+  let poll=Poll::new()?;
+  let waker=Arc::new(Waker::new(poll.registry(),WAKE)?);
+  let (tx,rx)=mpsc::sync_channel(command_capacity);
+  let shared=Arc::new(Shared{
+   commands:Mutex::new(Some(tx)),waker,
+   stopped:AtomicBool::new(false),ids:AtomicU64::new(1),
+   ops:Arc::new(OperationTable::new(max_ops)),max_write:MAX_WRITE,
+  });
+  let worker_shared=Arc::clone(&shared);
+  let worker=thread::spawn(move||run(poll,rx,worker_shared,max_connections));
+  Ok(Self{handle:WriteHandle{shared},worker:Some(worker)})
+ }
+ pub fn handle(&self)->WriteHandle{self.handle.clone()}
+ pub fn shutdown(&mut self){
+  self.handle.stop();
+  if let Some(worker)=self.worker.take(){let _=worker.join();}
+ }
+}
+impl Drop for TcpWriteReactor{fn drop(&mut self){self.shutdown();}}
+fn settle(shared:&Shared,pending:Pending,result:IoResult){
+ if let Ok(done)=shared.ops.complete(pending.token,result){
+  let _=pending.reply.send(done);
+ }
+}
+fn fail_connection(shared:&Shared,mut conn:Connection,code:i32){
+ for job in conn.queued.drain(..){
+  settle(shared,job,IoResult::Failed(code));
+ }
+}
+fn run(mut poll:Poll,rx:Receiver<Command>,shared:Arc<Shared>,max_conn:usize){
+ let mut events=Events::with_capacity(MAX_EVENT_BATCH);
+ let mut connections=HashMap::<ConnectionId,Connection>::new();
+ let mut token_owner=HashMap::<Token,ConnectionId>::new();
+ let mut token_seq=1usize;
+ loop{
+  // Commands are ordered by the mutex-serialized admission channel,
+  // including registration before writes submitted from other threads.
+  loop{
+   match rx.try_recv(){
+    Ok(Command::Register(id,stream,reply))=>{
+     if connections.len()>=max_conn||token_seq==usize::MAX{
+      let _=reply.send(Err(io::Error::other("TCP session limit reached")));
+      continue;
+     }
+     let token=Token(token_seq);token_seq+=1;
+     let mut stream=TcpStream::from_std(stream);
+     match poll.registry().register(&mut stream,token,Interest::WRITABLE){
+      Ok(())=>{
+       connections.insert(id,Connection{stream,token,queued:VecDeque::new()});
+       token_owner.insert(token,id);
+       let _=reply.send(Ok(()));
+      },
+      Err(error)=>{let _=reply.send(Err(error));},
+     }
+    }
+    Ok(Command::Write(id,token,reply))=>{
+     if let Some(conn)=connections.get_mut(&id){
+      conn.queued.push_back(Pending{token,offset:0,reply});
+     }else{
+      settle(&shared,Pending{token,offset:0,reply},IoResult::Failed(-1));
+     }
+    }
+    Ok(Command::Close(id))=>{
+     if let Some(mut conn)=connections.remove(&id){
+      token_owner.remove(&conn.token);
+      let _=poll.registry().deregister(&mut conn.stream);
+      fail_connection(&shared,conn,-1);
+     }
+    }
+    Err(TryRecvError::Empty)=>break,
+    Err(TryRecvError::Disconnected)=>break,
+   }
+  }
+  // Cancellation can happen from any thread, even if the peer socket
+  // has no writable event. Collect and finish cancelled operations now.
+  for conn in connections.values_mut(){
+   let mut keep=VecDeque::new();
+   while let Some(job)=conn.queued.pop_front(){
+    if shared.ops.cancelled(job.token).unwrap_or(false){
+     let result=if job.offset==0{IoResult::Cancelled}else{IoResult::Bytes(job.offset)};
+     settle(&shared,job,result);
+    }else{keep.push_back(job);}
+   }
+   conn.queued=keep;
+  }
+  if shared.stopped.load(Ordering::Acquire){break;}
+  // Nonblocking flush after every external wake, not only on a fresh
+  // WRITABLE edge: sockets may remain writable while new writes arrive.
+  let mut failed=Vec::new();
+  for (id,conn) in connections.iter_mut(){
+   let mut error=None;
+   while let Some(job)=conn.queued.front_mut(){
+    let token=job.token;
+    let offset=job.offset;
+    let written=shared.ops.with_buffer(token,|bytes|{
+     if offset>=bytes.len(){Ok(0usize)}
+     else{conn.stream.write(&bytes[offset..])}
+    });
+    match written{
+     Ok(Ok(n))=>{
+      if n==0&&offset<shared.ops.with_buffer(token,|buf|buf.len()).unwrap_or(0){
+       error=Some(-1);break;
+      }
+      job.offset+=n;
+      let total=shared.ops.with_buffer(token,|buf|buf.len()).unwrap_or(0);
+      if job.offset>=total{
+       let finished=conn.queued.pop_front().expect("front exists");
+       settle(&shared,finished,IoResult::Bytes(total));
+      }else{break;}
+     }
+     Ok(Err(ref io_error)) if io_error.kind()==io::ErrorKind::WouldBlock=>break,
+     Ok(Err(ref io_error)) if io_error.kind()==io::ErrorKind::Interrupted=>continue,
+     Ok(Err(io_error))=>{error=Some(io_error.raw_os_error().unwrap_or(-1));break;}
+     Err(_)=>{error=Some(-1);break;}
+    }
+   }
+   if let Some(code)=error{failed.push((*id,code));}
+  }
+  for (id,code) in failed{
+   if let Some(mut conn)=connections.remove(&id){
+    token_owner.remove(&conn.token);
+    let _=poll.registry().deregister(&mut conn.stream);
+    fail_connection(&shared,conn,code);
+   }
+  }
+  if shared.stopped.load(Ordering::Acquire){break;}
+  if poll.poll(&mut events,None).is_err(){break;}
+  for event in events.iter(){
+   if event.token()==WAKE{continue;}
+   if let Some(&id)=token_owner.get(&event.token()){
+    if event.is_error()||event.is_write_closed(){
+     if let Some(mut conn)=connections.remove(&id){
+      token_owner.remove(&conn.token);
+      let code=conn.stream.take_error().ok().flatten()
+       .and_then(|e|e.raw_os_error()).unwrap_or(-1);
+      let _=poll.registry().deregister(&mut conn.stream);
+      fail_connection(&shared,conn,code);
+     }
+    }
+   }
+  }
+ }
+ for (_,mut conn) in connections.drain(){
+  let _=poll.registry().deregister(&mut conn.stream);
+  fail_connection(&shared,conn,-1);
+ }
+ // Every accepted but unprocessed submission must be completed, so its
+ // pinned native buffer and code image are not leaked on reactor stop.
+ while let Ok(command)=rx.try_recv(){
+  match command{
+   Command::Write(_,token,reply)=>settle(
+    &shared,Pending{token,offset:0,reply},IoResult::Cancelled
+   ),
+   Command::Register(_,_,reply)=>{
+    let _=reply.send(Err(io::Error::other("TCP reactor stopped")));
+   },
+   Command::Close(_)=>{},
+  }
+ }
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use std::io::Read;
+ use std::net::TcpListener;
+ use ucell_code_lifetime::CodeImage;
+ use ucell_lifecycle::ResidencyRegistry;
+ #[test]
+ fn pinned_nonblocking_socket_write_completes_and_releases_code(){
+  let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+  let address=listener.local_addr().unwrap();
+  let client=StdTcpStream::connect(address).unwrap();
+  let (mut accepted,_)=listener.accept().unwrap();
+  accepted.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+  let mut reactor=TcpWriteReactor::start(8,32,32).unwrap();
+  let (id,registration)=reactor.handle().register(client).unwrap();
+  registration.wait(Duration::from_secs(2)).unwrap();
+  let registry=ResidencyRegistry::new();
+  let image=[6u8;32];
+  registry.register(Arc::new(CodeImage::new(6,image,1,()))).unwrap();
+  let receipt=reactor.handle().send_pinned(id,b"hello world".to_vec(),
+   registry.pin(image,RetainReason::NativeIo).unwrap()).unwrap();
+  let mut output=[0u8;11];
+  accepted.read_exact(&mut output).unwrap();
+  assert_eq!(&output,b"hello world");
+  assert_eq!(receipt.wait(Duration::from_secs(2)).unwrap().unwrap().result,
+   IoResult::Bytes(11));
+  reactor.shutdown();
+  assert!(registry.reclaim(image));
+ }
+}

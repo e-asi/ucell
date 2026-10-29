@@ -80,6 +80,12 @@ impl OperationTable{
   // Deliberately no buffer release here.
   Ok(first)
  }
+ /// Snapshot a native I/O cancellation flag without releasing its
+ /// buffer or its original signed CodeImage residency pin.
+ pub fn cancelled(&self,token:OpToken)->Result<bool,OpError>{
+  let mut table=lock(&self.table);
+  Ok(Self::get(&mut table,token)?.cancel_requested)
+ }
  pub fn with_buffer<R>(
   &self,token:OpToken,inspect:impl FnOnce(&[u8])->R
  )->Result<R,OpError>{
