@@ -7,6 +7,7 @@ use std::path::Path;
 use ucellc_async_mir::FunctionMir;
 use ucellc_async_llvm::emit;
 use ucellc_continuation::FrameType;
+use sha2::{Digest,Sha256};
 use crate::{Error,Generated};
 
 fn ty(t:FrameType)->Result<&'static str,Error>{
@@ -28,7 +29,22 @@ pub fn generate(
  if version==0||type_id==0{return Err(Error("invalid LLVM async guest identity".into()));}
  let module=emit(ir).map_err(|e|Error(e.0))?;
  let mut source=String::new();
- let identity=ucellc_async_mir::fingerprint(ir).map_err(|e|Error(e.0))?;
+ let plan_identity=ucellc_async_mir::fingerprint(ir).map_err(|e|Error(e.0))?;
+ // A serialized native async frame is not portable between Actor types,
+ // schema generations or differently qualified entry points even if the
+ // scalar MIR happens to be identical. The signed CodeImage pin is still
+ // independently mandatory for native code lifetime protection.
+ let mut digest=Sha256::new();
+ digest.update(b"UCELL-LLVM-GUEST-FRAME-v2\0");
+ digest.update(plan_identity);
+ digest.update(type_id.to_le_bytes());
+ digest.update(version.to_le_bytes());
+ let name=qualified.as_bytes();
+ let name_length=u32::try_from(name.len())
+  .map_err(|_|Error("LLVM native guest qualified name too long".into()))?;
+ digest.update(name_length.to_le_bytes());
+ digest.update(name);
+ let identity:[u8;32]=digest.finalize().into();
  writeln!(source,"const TYPE_ID:u128={type_id}u128;").unwrap();
  writeln!(source,"const SCHEMA_VERSION:u32={version};").unwrap();
  writeln!(source,"const FRAME_ID:[u8;32]={identity:?};").unwrap();
@@ -354,6 +370,24 @@ mod tests{
   assert!(output.build_script.contains("rustc-link-arg-cdylib"));
   assert!(output.build_script.contains("--target="));
   assert!(output.generated.cargo_toml.contains("cdylib"));
+ }
+ #[test]
+ fn native_async_frame_identity_is_bound_to_type_schema_and_function(){
+  let ast=parse("async fn Work(n:i64)->i64 { let x:i64=await fetch(n); return x; }").unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!();};
+  let mir=lower(f).unwrap();
+  let a=generate(&mir,101,1,"Mod.Work",Path::new("/work")).unwrap();
+  let b=generate(&mir,102,1,"Mod.Work",Path::new("/work")).unwrap();
+  let c=generate(&mir,101,2,"Mod.Work",Path::new("/work")).unwrap();
+  let d=generate(&mir,101,1,"Other.Work",Path::new("/work")).unwrap();
+  fn id(g:&LlvmGuest)->&str{
+   g.generated.source.lines().find(|s|s.starts_with("const FRAME_ID:"))
+    .expect("generated frame ID")
+  }
+  assert_ne!(id(&a),id(&b));
+  assert_ne!(id(&a),id(&c));
+  assert_ne!(id(&a),id(&d));
+  assert!(a.generated.source.contains("LLVM continuation version/frame mismatch"));
  }
  #[test]
  fn generated_bridge_validates_all_outputs_before_copy(){
