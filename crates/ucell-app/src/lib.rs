@@ -262,6 +262,37 @@ impl Clone for VersionedActorRef{
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub enum CallError{Full,Closed,Stopped,Timeout,Guest(GuestError)}
+/// One-shot result of a mailbox-serialized state CAS. Submitting a commit
+/// never blocks an Actor worker; poll completion from a separate event
+/// source or resume the awaiting task when the receipt becomes ready.
+pub struct CommitReceipt{
+ receiver:mpsc::Receiver<Result<Value,GuestError>>,
+}
+impl CommitReceipt{
+ fn decode(outcome:Result<Value,GuestError>)->Result<u64,CallError>{
+  match outcome{
+   Ok(Value::U64(revision))=>Ok(revision),
+   Ok(_)=>Err(CallError::Guest(GuestError::Rejected)),
+   Err(error)=>Err(CallError::Guest(error)),
+  }
+ }
+ pub fn try_result(&self)->Result<Option<u64>,CallError>{
+  match self.receiver.try_recv(){
+   Ok(outcome)=>Self::decode(outcome).map(Some),
+   Err(mpsc::TryRecvError::Empty)=>Ok(None),
+   Err(mpsc::TryRecvError::Disconnected)=>Err(CallError::Closed),
+  }
+ }
+ /// Do not call this blocking method from an Actor scheduler worker.
+ /// Timeout is ambiguous: the Commit may already be queued or committed.
+ pub fn wait(self,timeout:Duration)->Result<u64,CallError>{
+  match self.receiver.recv_timeout(timeout){
+   Ok(outcome)=>Self::decode(outcome),
+   Err(mpsc::RecvTimeoutError::Timeout)=>Err(CallError::Timeout),
+   Err(mpsc::RecvTimeoutError::Disconnected)=>Err(CallError::Closed),
+  }
+ }
+}
 impl VersionedActorRef{
  pub fn id(&self)->ActorId{self.address.id()}
  pub fn version(&self)->u64{self.cell.version()}
@@ -272,20 +303,19 @@ impl VersionedActorRef{
  /// Applies an async result only if no message handler or hot migration
  /// changed state since the ticket. The commit turn participates in the
  /// Actor mailbox order. Blocking call: external threads only.
- pub fn commit_ticket(
-  &self,ticket:StateTicket,candidate:Value,timeout:Duration
- )->Result<u64,CallError>{
+ pub fn submit_ticket(
+  &self,ticket:StateTicket,candidate:Value
+ )->Result<CommitReceipt,CallError>{
   let (tx,rx)=mpsc::sync_channel(1);
   self.address.try_send(Envelope{
    message:Inbound::Commit(ticket,candidate),reply:Some(tx)
   }).map_err(Self::admission_error)?;
-  match rx.recv_timeout(timeout){
-   Ok(Ok(Value::U64(revision)))=>Ok(revision),
-   Ok(Ok(_))=>Err(CallError::Guest(GuestError::Rejected)),
-   Ok(Err(error))=>Err(CallError::Guest(error)),
-   Err(mpsc::RecvTimeoutError::Timeout)=>Err(CallError::Timeout),
-   Err(mpsc::RecvTimeoutError::Disconnected)=>Err(CallError::Closed),
-  }
+  Ok(CommitReceipt{receiver:rx})
+ }
+ pub fn commit_ticket(
+  &self,ticket:StateTicket,candidate:Value,timeout:Duration
+ )->Result<u64,CallError>{
+  self.submit_ticket(ticket,candidate)?.wait(timeout)
  }
  pub fn send(&self,message:Value)->Result<(),SendError<Value>>{
   self.address.try_send(Envelope{message:Inbound::Raw(message),reply:None})
@@ -437,6 +467,20 @@ mod tests{
   assert_eq!(actor.commit_ticket(ticket,stale,Duration::from_secs(2)),
    Err(CallError::Guest(GuestError::StateConflict)));
   assert_eq!(actor.call(Value::I64(2),Duration::from_secs(2)),Ok(Value::I64(13)));
+ }
+ #[test]
+ fn nonblocking_state_commit_receipt_can_be_polled(){
+  let runtime=Runtime::new(2,8).unwrap();
+  let actor=spawn(&runtime,32,program(1),
+   Value::Record(BTreeMap::from([(1,Value::I64(0))]))).unwrap();
+  let snapshot=actor.snapshot_ticket().unwrap();
+  let next=Value::Record(BTreeMap::from([(1,Value::I64(11))]));
+  let receipt=actor.submit_ticket(snapshot.clone(),next).unwrap();
+  let mut completed=receipt.try_result().unwrap();
+  if completed.is_none(){completed=Some(receipt.wait(Duration::from_secs(2)).unwrap());}
+  assert_eq!(completed,Some(snapshot.revision+1));
+  assert_eq!(actor.call(Value::I64(1),Duration::from_secs(2)),
+   Ok(Value::I64(12)));
  }
  #[test]
  fn async_state_ticket_commits_once_in_the_actor_mailbox(){
