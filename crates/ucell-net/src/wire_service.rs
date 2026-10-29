@@ -11,6 +11,7 @@ use ucell_runtime::{ActorDecision,ActorRef,Runtime};
 use ucell_wire::{WireEnvelope,WireRegistry};
 use crate::read_reactor::{ReadEvent,ReadHandle,TcpReadReactor};
 use crate::wire_ingress::WireIngress;
+use crate::wire_routed::RoutedWire;
 use crate::wire_retry::{RetryHandle,RetryStats,WireRetryDriver};
 
 fn lock<T>(mutex:&Mutex<T>)->MutexGuard<'_,T>{
@@ -53,6 +54,7 @@ impl Default for InboundLimits{
 }
 enum Target{
  Mailbox(ActorRef<WireEnvelope>),
+ Routed(ActorRef<RoutedWire>),
  Versioned(VersionedActorRef,Arc<WireRegistry>),
 }
 struct Route{
@@ -72,6 +74,13 @@ impl ActorWireServer{
   runtime:&Runtime,address:A,target:ActorRef<WireEnvelope>,limits:InboundLimits
  )->io::Result<Self>{
   Self::bind_inner(runtime,address,Target::Mailbox(target),limits)
+ }
+ /// Route an inbound Actor request with a per-message same-connection
+ /// reply capability. The Actor never touches raw socket descriptors.
+ pub fn bind_routed<A:ToSocketAddrs>(
+  runtime:&Runtime,address:A,target:ActorRef<RoutedWire>,limits:InboundLimits
+ )->io::Result<Self>{
+  Self::bind_inner(runtime,address,Target::Routed(target),limits)
  }
  /// Hot-upgradable destination: WireRegistry adapts arguments INSIDE
  /// the receiving Actor's message turn, serialized against migrations.
@@ -134,6 +143,9 @@ impl ActorWireServer{
   )?;
   let inbound=match target{
    Target::Mailbox(target)=>WireIngress::new(
+    reactor.handle(),target,limits.max_connections,limits.max_pending_frames
+   ),
+   Target::Routed(target)=>WireIngress::new_routed(
     reactor.handle(),target,limits.max_connections,limits.max_pending_frames
    ),
    Target::Versioned(actor,registry)=>WireIngress::new_versioned(

@@ -10,6 +10,7 @@ use ucell_runtime::{ActorRef,SendError};
 use ucell_wire::{WireEnvelope,WireRegistry};
 use crate::read_reactor::{ReadError,ReadEvent,ReadHandle};
 use crate::wire_frames::{WireDecoder,self};
+use crate::wire_routed::{RoutedWire,WireReplyPort};
 const DEFAULT_PER_CONNECTION_BYTES:usize=2*ucell_wire::MAX_FRAME;
 const DEFAULT_TOTAL_QUEUED_BYTES:usize=32*ucell_wire::MAX_FRAME;
 const DEFAULT_TOTAL_INCOMPLETE_BYTES:usize=16*ucell_wire::MAX_FRAME;
@@ -36,12 +37,23 @@ struct Session{
 enum Sink{
  Mailbox(ActorRef<WireEnvelope>),
  Versioned(VersionedActorRef,Arc<WireRegistry>),
+ Routed(ActorRef<RoutedWire>,ReadHandle),
 }
 impl Sink{
- fn try_send(&self,frame:WireEnvelope)->Result<(),SendError<WireEnvelope>>{
+ fn try_send(&self,connection:u64,frame:WireEnvelope)
+ ->Result<(),SendError<WireEnvelope>>{
   match self{
    Self::Mailbox(actor)=>actor.try_send(frame),
    Self::Versioned(actor,registry)=>actor.try_send_wire(frame,Arc::clone(registry)),
+   Self::Routed(actor,handle)=>{
+    let port=WireReplyPort::for_request(handle.clone(),connection,&frame);
+    let message=RoutedWire{connection,envelope:frame,reply_port:port};
+    actor.try_send(message).map_err(|error|match error{
+     SendError::Full(message)=>SendError::Full(message.envelope),
+     SendError::Closed(message)=>SendError::Closed(message.envelope),
+     SendError::RuntimeStopped(message)=>SendError::RuntimeStopped(message.envelope),
+    })
+   }
   }
  }
 }
@@ -109,6 +121,24 @@ impl WireIngress{
   Ok(Self{
    handle,downstream:Sink::Versioned(downstream,registry),
    sessions:HashMap::new(),close_pending:HashSet::new(),max_sessions,max_pending:max_pending_per_connection,
+   max_connection_bytes:DEFAULT_PER_CONNECTION_BYTES,
+   max_total_bytes:DEFAULT_TOTAL_QUEUED_BYTES,queued_bytes:0,
+   max_incomplete_bytes:DEFAULT_TOTAL_INCOMPLETE_BYTES,incomplete_bytes:0,
+   partial_timeout:Duration::from_secs(10),expired_frames:0,
+   handshake_timeout:Duration::from_secs(15),expired_handshakes:0,
+  })
+ }
+ /// Route bounded Wire requests together with a reply capability for
+ /// the original accepted socket. All fields are owned and Send-safe.
+ pub fn new_routed(
+  handle:ReadHandle,downstream:ActorRef<RoutedWire>,
+  max_sessions:usize,max_pending_per_connection:usize
+ )->Result<Self,Error>{
+  if max_sessions==0||max_pending_per_connection==0{return Err(Error::Capacity);}
+  Ok(Self{
+   downstream:Sink::Routed(downstream,handle.clone()),handle,
+   sessions:HashMap::new(),close_pending:HashSet::new(),
+   max_sessions,max_pending:max_pending_per_connection,
    max_connection_bytes:DEFAULT_PER_CONNECTION_BYTES,
    max_total_bytes:DEFAULT_TOTAL_QUEUED_BYTES,queued_bytes:0,
    max_incomplete_bytes:DEFAULT_TOTAL_INCOMPLETE_BYTES,incomplete_bytes:0,
@@ -393,7 +423,7 @@ impl WireIngress{
    let frame=self.sessions.get_mut(&connection)
     .and_then(|session|session.pending.pop_front());
    let Some((frame,bytes))=frame else{break};
-   match self.downstream.try_send(frame){
+   match self.downstream.try_send(connection,frame){
     Ok(())=>{
      self.sessions.get_mut(&connection).expect("session owned")
       .queued_bytes-=bytes;
