@@ -1,0 +1,395 @@
+//! One Mio-driven TCP client connection for versioned Actor Wire RPC.
+//! No per-call OS thread or blocking Actor mailbox send. Socket completion
+//! is not a durable acknowledgement or a guarantee of effect idempotency.
+use std::collections::VecDeque;
+use std::io::{self,Read,Write};
+use std::net::{SocketAddr,ToSocketAddrs};
+use std::sync::{Arc,Mutex,mpsc::{self,Receiver,SyncSender,TrySendError,TryRecvError}};
+use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
+use std::thread::{self,JoinHandle};
+use std::time::{Duration,Instant};
+use mio::{Events,Interest,Poll,Token,Waker};
+use mio::net::TcpStream;
+use ucell_wire::WireEnvelope;
+use crate::wire_frames;
+use crate::wire_calls::{WireCallBook,CallReceipt,CallError};
+use crate::wire_replies::ReplyDecoder;
+
+const SOCKET:Token=Token(0);
+const WAKE:Token=Token(1);
+const READ_CHUNK:usize=16*1024;
+const IO_BUDGET:usize=256*1024;
+const MAX_REQUEST:usize=ucell_wire::MAX_FRAME+4;
+
+#[derive(Clone,Copy,Debug)]
+pub struct ClientLimits{
+ pub max_pending_calls:usize,
+ pub command_capacity:usize,
+ pub max_queued_write_bytes:usize,
+ pub connect_timeout:Duration,
+ pub allow_unauthenticated_remote:bool,
+}
+impl Default for ClientLimits{
+ fn default()->Self{Self{
+  max_pending_calls:1024,command_capacity:1024,
+  max_queued_write_bytes:16*1024*1024,
+  connect_timeout:Duration::from_secs(5),
+  allow_unauthenticated_remote:false,
+ }}
+}
+#[derive(Debug)]
+pub enum ClientError{
+ Closed,Full,WriteBudget,Protocol(wire_frames::Error),
+ Call(CallError),Io(io::Error),
+}
+struct SendCommand{
+ bytes:Vec<u8>,
+ offset:usize,
+}
+struct Shared{
+ commands:Mutex<Option<SyncSender<SendCommand>>>,
+ stopped:AtomicBool,
+ outstanding_bytes:AtomicUsize,
+ limit_bytes:usize,
+ waker:Arc<Waker>,
+ book:Arc<WireCallBook>,
+}
+#[derive(Clone)]
+pub struct ClientHandle{shared:Arc<Shared>}
+impl ClientHandle{
+ /// Nonblocking Actor-facing request; returns a request-correlated future
+ /// receipt. Never wait on it from an Actor scheduler worker.
+ pub fn call(
+  &self,mut envelope:WireEnvelope,timeout:Duration
+ )->Result<CallReceipt,ClientError>{
+  let receipt=self.shared.book.register(
+   envelope.actor_type_id,envelope.schema_version,Instant::now(),timeout
+  ).map_err(ClientError::Call)?;
+  envelope.request_id=receipt.request_id;
+  let bytes=match wire_frames::encode(&envelope){
+   Ok(bytes)=>bytes,
+   Err(error)=>{
+    self.shared.book.cancel(receipt.request_id);
+    return Err(ClientError::Protocol(error));
+   }
+  };
+  if bytes.len()>MAX_REQUEST{
+   self.shared.book.cancel(receipt.request_id);
+   return Err(ClientError::WriteBudget);
+  }
+  let size=bytes.len();
+  if self.shared.outstanding_bytes.fetch_update(
+   Ordering::AcqRel,Ordering::Acquire,
+   |used|used.checked_add(size).filter(|n|*n<=self.shared.limit_bytes)
+  ).is_err(){
+   self.shared.book.cancel(receipt.request_id);
+   return Err(ClientError::WriteBudget);
+  }
+  let result={
+   let guard=self.shared.commands.lock().unwrap_or_else(|e|e.into_inner());
+   if self.shared.stopped.load(Ordering::Acquire){
+    Err(ClientError::Closed)
+   }else{
+    match guard.as_ref(){
+     Some(sender)=>match sender.try_send(SendCommand{bytes,offset:0}){
+      Ok(())=>Ok(()),
+      Err(TrySendError::Full(_))=>Err(ClientError::Full),
+      Err(TrySendError::Disconnected(_))=>Err(ClientError::Closed),
+     },
+     None=>Err(ClientError::Closed),
+    }
+   }
+  };
+  match result{
+   Ok(())=>{
+    // Even if wake fails after admission, only the worker can free the
+    // accepted bytes. It will close the book on terminal exit.
+    if self.shared.waker.wake().is_err(){
+     self.shared.stopped.store(true,Ordering::Release);
+    }
+    Ok(receipt)
+   }
+   Err(error)=>{
+    self.shared.outstanding_bytes.fetch_sub(size,Ordering::AcqRel);
+    self.shared.book.cancel(receipt.request_id);
+    Err(error)
+   }
+  }
+ }
+ pub fn pending_calls(&self)->usize{self.shared.book.pending()}
+ pub fn pending_write_bytes(&self)->usize{
+  self.shared.outstanding_bytes.load(Ordering::Acquire)
+ }
+ pub fn stop(&self){
+  let sender={
+   let mut commands=self.shared.commands.lock().unwrap_or_else(|e|e.into_inner());
+   self.shared.stopped.store(true,Ordering::Release);
+   commands.take()
+  };
+  drop(sender);
+  let _=self.shared.waker.wake();
+ }
+ pub fn is_stopped(&self)->bool{self.shared.stopped.load(Ordering::Acquire)}
+}
+pub struct WireClient{
+ handle:ClientHandle,
+ worker:Option<JoinHandle<()>>,
+}
+impl WireClient{
+ /// Connection setup is a bounded HOST operation. Once connected, all
+ /// calls and socket reads/writes are driven by ONE nonblocking worker.
+ pub fn connect<A:ToSocketAddrs>(address:A,limits:ClientLimits)->io::Result<Self>{
+  if limits.max_pending_calls==0||limits.command_capacity==0||
+   limits.max_queued_write_bytes==0||limits.connect_timeout.is_zero(){
+   return Err(io::Error::new(io::ErrorKind::InvalidInput,"invalid RPC client limits"));
+  }
+  let addr:SocketAddr=address.to_socket_addrs()?.next().ok_or_else(||
+   io::Error::new(io::ErrorKind::InvalidInput,"RPC endpoint has no address")
+  )?;
+  if !addr.ip().is_loopback()&&!limits.allow_unauthenticated_remote{
+   return Err(io::Error::new(io::ErrorKind::PermissionDenied,
+    "plaintext Wire RPC is loopback-only without unsafe remote opt-in"));
+  }
+  let mut socket=TcpStream::connect(addr)?;
+  let poll=Poll::new()?;
+  poll.registry().register(&mut socket,SOCKET,Interest::READABLE|Interest::WRITABLE)?;
+  let waker=Arc::new(Waker::new(poll.registry(),WAKE)?);
+  let (commands,rx)=mpsc::sync_channel(limits.command_capacity);
+  let (ready_tx,ready_rx)=mpsc::sync_channel(1);
+  let book=Arc::new(WireCallBook::new(limits.max_pending_calls)
+   .map_err(|_|io::Error::new(io::ErrorKind::InvalidInput,"invalid call capacity"))?);
+  let shared=Arc::new(Shared{
+   commands:Mutex::new(Some(commands)),stopped:AtomicBool::new(false),
+   outstanding_bytes:AtomicUsize::new(0),
+   limit_bytes:limits.max_queued_write_bytes,waker,book
+  });
+  let worker_shared=Arc::clone(&shared);
+  let worker=thread::spawn(move||run(poll,socket,rx,worker_shared,ready_tx,
+   limits.connect_timeout));
+  let mut client=Self{
+   handle:ClientHandle{shared},worker:Some(worker)
+  };
+  match ready_rx.recv_timeout(limits.connect_timeout){
+   Ok(Ok(()))=>Ok(client),
+   Ok(Err(error))=>{
+    client.shutdown();Err(error)
+   }
+   Err(mpsc::RecvTimeoutError::Timeout)=>{
+    client.shutdown();
+    Err(io::Error::new(io::ErrorKind::TimedOut,"RPC TCP connect deadline"))
+   }
+   Err(mpsc::RecvTimeoutError::Disconnected)=>{
+    client.shutdown();
+    Err(io::Error::new(io::ErrorKind::BrokenPipe,"RPC connect worker exited"))
+   }
+  }
+ }
+ pub fn handle(&self)->ClientHandle{self.handle.clone()}
+ pub fn pending_calls(&self)->usize{self.handle.pending_calls()}
+ pub fn shutdown(&mut self){
+  self.handle.stop();
+  if let Some(worker)=self.worker.take(){let _=worker.join();}
+  self.handle.shared.book.close();
+ }
+}
+impl Drop for WireClient{
+ fn drop(&mut self){self.shutdown();}
+}
+fn discard(shared:&Shared,command:SendCommand){
+ shared.outstanding_bytes.fetch_sub(command.bytes.len(),Ordering::AcqRel);
+}
+fn run(
+ mut poll:Poll,mut socket:TcpStream,rx:Receiver<SendCommand>,
+ shared:Arc<Shared>,ready_tx:SyncSender<io::Result<()>>,
+ connect_timeout:Duration
+){
+ let mut events=Events::with_capacity(128);
+ let mut pending=VecDeque::<SendCommand>::new();
+ let mut decoder=ReplyDecoder::new();
+ let mut connected=false;
+ let mut writable=true; // connecting socket needs WRITABLE initially
+ let started=Instant::now();
+ let mut fatal=false;
+ let mut read_ready=false;
+ let mut write_ready=false;
+ while !shared.stopped.load(Ordering::Acquire)&&!fatal{
+  if !connected&&started.elapsed()>=connect_timeout{
+   let _=ready_tx.send(Err(io::Error::new(
+    io::ErrorKind::TimedOut,"RPC TCP connection did not finish"
+   )));
+   break;
+  }
+  shared.book.expire(Instant::now());
+  while let Ok(command)=rx.try_recv(){
+   pending.push_back(command);
+   write_ready=true;
+  }
+  if connected&&writable!=!pending.is_empty(){
+   writable=!pending.is_empty();
+   let interest=if writable{Interest::READABLE|Interest::WRITABLE}
+    else{Interest::READABLE};
+   if poll.registry().reregister(&mut socket,SOCKET,interest).is_err(){
+    fatal=true;break;
+   }
+  }
+  if connected&&write_ready{
+   let mut bytes_written=0usize;
+   loop{
+    if bytes_written>=IO_BUDGET{break;}
+    let Some(front)=pending.front_mut() else{break};
+    let end=front.offset.saturating_add(IO_BUDGET-bytes_written)
+     .min(front.bytes.len());
+    match socket.write(&front.bytes[front.offset..end]){
+     Ok(0)=>{fatal=true;break;}
+     Ok(n)=>{
+      front.offset+=n;bytes_written+=n;
+      if front.offset==front.bytes.len(){
+       discard(&shared,pending.pop_front().expect("pending write"));
+      }
+     }
+     Err(error) if error.kind()==io::ErrorKind::WouldBlock=>{
+      write_ready=false;break;
+     }
+     Err(error) if error.kind()==io::ErrorKind::Interrupted=>continue,
+     Err(_)=>{fatal=true;break;}
+    }
+   }
+   if bytes_written<IO_BUDGET&&pending.is_empty(){write_ready=false;}
+  }
+  if fatal{break;}
+  if connected&&read_ready{
+   let mut used=0usize;
+   let mut buffer=[0u8;READ_CHUNK];
+   loop{
+    if used>=IO_BUDGET{break;}
+    match socket.read(&mut buffer){
+     Ok(0)=>{fatal=true;break;}
+     Ok(n)=>{
+      used+=n;
+      match decoder.feed(&buffer[..n]){
+       Ok(replies)=>{
+        for reply in replies{
+         match shared.book.complete(reply,Instant::now()){
+          Ok(())|Err(CallError::UnknownRequest)|Err(CallError::Expired)=>{},
+          Err(CallError::WrongActor|CallError::WrongSchema)=>{fatal=true;break;}
+          Err(_)=>{fatal=true;break;}
+         }
+        }
+        if fatal{break;}
+       }
+       Err(_)=>{fatal=true;break;}
+      }
+     }
+     Err(error) if error.kind()==io::ErrorKind::WouldBlock=>{
+      read_ready=false;break;
+     }
+     Err(error) if error.kind()==io::ErrorKind::Interrupted=>continue,
+     Err(_)=>{fatal=true;break;}
+    }
+   }
+  }
+  if fatal||shared.stopped.load(Ordering::Acquire){break;}
+  if (connected&&read_ready)||(connected&&write_ready&&!pending.is_empty()){
+   continue;
+  }
+  let now=Instant::now();
+  let timeout=if !connected{
+   Some(connect_timeout.saturating_sub(started.elapsed()))
+  }else{
+   shared.book.next_deadline().map(|t|t.saturating_duration_since(now))
+  };
+  match poll.poll(&mut events,timeout){
+   Ok(())=>{},
+   Err(error) if error.kind()==io::ErrorKind::Interrupted=>continue,
+   Err(_)=>break,
+  }
+  for event in events.iter(){
+   if event.token()==WAKE{continue;}
+   if event.token()!=SOCKET{continue;}
+   if !connected&&(event.is_writable()||event.is_readable()||event.is_error()){
+    let failure=socket.take_error().ok().flatten();
+    if let Some(error)=failure{
+     let _=ready_tx.send(Err(error));
+     fatal=true;break;
+    }
+    match socket.peer_addr(){
+     Ok(_)=>{
+      connected=true;
+      let _=ready_tx.send(Ok(()));
+      read_ready=event.is_readable();
+      write_ready=!pending.is_empty();
+     }
+     Err(error) if error.kind()==io::ErrorKind::NotConnected=>{},
+     Err(error)=>{
+      let _=ready_tx.send(Err(error));
+      fatal=true;break;
+     }
+    }
+   }else if connected{
+    if event.is_readable()||event.is_read_closed(){read_ready=true;}
+    if event.is_writable(){write_ready=true;}
+    if event.is_error()||event.is_write_closed(){fatal=true;}
+   }
+  }
+ }
+ // Seal queue admission before final drain; no sender can enqueue to a
+ // dead worker after it has completed the last outstanding write.
+ let sender={
+  let mut admission=shared.commands.lock().unwrap_or_else(|e|e.into_inner());
+  shared.stopped.store(true,Ordering::Release);
+  admission.take()
+ };
+ drop(sender);
+ while let Some(command)=pending.pop_front(){discard(&shared,command);}
+ while let Ok(command)=rx.try_recv(){discard(&shared,command);}
+ shared.book.close();
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use crate::wire_service::{ActorWireServer,InboundLimits};
+ use crate::wire_replies::ReplyStatus;
+ use crate::wire_routed::RoutedWire;
+ use ucell_runtime::{Runtime,ActorDecision};
+ use ucell_schema::Value;
+ use std::collections::BTreeMap;
+ #[test]
+ fn pipelined_calls_correlate_over_one_nonblocking_tcp_connection(){
+  let runtime=Runtime::new(3,8).unwrap();
+  let actor=runtime.spawn(16,|request:RoutedWire,_|{
+   let value=Value::Record(BTreeMap::from([
+    (1,Value::U64(request.envelope.request_id as u64))
+   ]));
+   request.reply(ReplyStatus::Ok,value).unwrap();
+   ActorDecision::Continue
+  }).unwrap();
+  let mut server=ActorWireServer::bind_routed(
+   &runtime,"127.0.0.1:0",actor,InboundLimits::default()
+  ).unwrap();
+  let mut client=WireClient::connect(server.local_addr(),ClientLimits::default()).unwrap();
+  let handle=client.handle();
+  let req=WireEnvelope{
+   actor_type_id:101,schema_version:1,handler_id:7,request_id:0,
+   arguments:Value::Record(BTreeMap::new())
+  };
+  let a=handle.call(req.clone(),Duration::from_secs(2)).unwrap();
+  let b=handle.call(req,Duration::from_secs(2)).unwrap();
+  let a_id=a.request_id;
+  let b_id=b.request_id;
+  assert_ne!(a_id,b_id);
+  let got_a=a.wait(Duration::from_secs(3)).unwrap();
+  let got_b=b.wait(Duration::from_secs(3)).unwrap();
+  assert_eq!(got_a.request_id,a_id);
+  assert_eq!(got_b.request_id,b_id);
+  assert_eq!(client.pending_calls(),0);
+  client.shutdown();
+  server.shutdown();
+ }
+ #[test]
+ fn remote_plaintext_requires_explicit_unsafe_opt_in(){
+  let result=WireClient::connect(
+   "192.0.2.1:1",ClientLimits::default()
+  );
+  assert!(matches!(result,Err(ref e) if e.kind()==io::ErrorKind::PermissionDenied));
+ }
+}
