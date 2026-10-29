@@ -14,7 +14,7 @@ use ucell_native_async::{NativeMachine,NativeOutbox};
 use ucell_runtime::{ActorDecision, ActorRef, Runtime, RuntimeError, SendError};
 use ucell_timer::{TimerId,TimerService,TimerError};
 use ucell_schema::{Value,encode};
-use ucell_inbox::{DurableInbox,ActorKey,RequestKey,Admission};
+use ucell_inbox::{DurableInbox,ActorKey,RequestKey,Admission,Phase};
 use sha2::{Digest,Sha256};
 use std::collections::BTreeMap;
 use ucellc_continuation::ContinuationPlan;
@@ -440,6 +440,71 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
         mailbox_capacity,reductions_per_turn,
         StartMode::Waiting(pending_request_id),None,effect)
 }
+/// Recover a waiting request from the SAME release and exact saved frame.
+/// Completed responses are queued back to the Actor without dispatching an
+/// external effect. IntentLogged remains pending for external reconciliation.
+fn recover_reply(
+ context:&DurableExecution,request_id:u64,frame:&[u8]
+)->Result<Option<Vec<u8>>,HostError>{
+ let entry=context.inbox.find(context.key(request_id))
+  .ok_or_else(||HostError::Inbox("durable request record missing".into()))?;
+ if entry.release_id!=context.release_id||entry.frame!=frame{
+  return Err(HostError::Inbox("durable frame/release identity mismatch".into()));
+ }
+ match entry.phase{
+  Phase::Committed=>entry.response.map(Some)
+   .ok_or_else(||HostError::Inbox("committed request missing response".into())),
+  Phase::IntentLogged=>Ok(None),
+  Phase::Prepared=>Err(HostError::Inbox(
+   "prepared effect has no dispatch record; resume requires explicit reconciliation".into())),
+ }
+}
+pub fn spawn_durable_restored_pinned<F>(
+ runtime:&Runtime,pin:ImagePin,actor:ActorKey,inbox:Arc<DurableInbox>,
+ plan:Arc<ContinuationPlan>,saved_frame:&[u8],
+ mailbox_capacity:usize,budget:u32,effect:F,
+)->Result<AsyncSession,HostError>
+where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
+{
+ if pin.reason()!=RetainReason::Continuation{
+  return Err(HostError::InvalidPinReason);
+ }
+ let code=Arc::clone(pin.code());
+ let context=DurableExecution{inbox,actor,release_id:code.release_id};
+ let (machine,outbox)=PlanMachine::restore(plan,saved_frame)
+  .map_err(HostError::Plan)?;
+ let Some(id)=machine.pending_request_id() else{
+  return Err(HostError::Frame(ResumeError::WrongEvent));
+ };
+ let replay=recover_reply(&context,id,saved_frame)?;
+ let session=spawn_inner_mode(runtime,code,Some(pin),machine,outbox,
+  mailbox_capacity,budget,StartMode::Waiting(id),Some(context),effect)?;
+ if let Some(bytes)=replay{session.responder().reply(id,bytes)?;}
+ Ok(session)
+}
+pub fn spawn_durable_native_restored_pinned<F>(
+ runtime:&Runtime,pin:ImagePin,actor:ActorKey,inbox:Arc<DurableInbox>,
+ handle:ActorHandle,type_id:u128,saved_frame:Vec<u8>,request_id:u64,
+ mailbox_capacity:usize,budget:u32,effect:F,
+)->Result<AsyncSession,HostError>
+where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
+{
+ if pin.reason()!=RetainReason::Continuation{
+  return Err(HostError::InvalidPinReason);
+ }
+ if request_id==0||saved_frame.is_empty(){
+  return Err(HostError::Frame(ResumeError::WrongEvent));
+ }
+ let code=Arc::clone(pin.code());
+ let context=DurableExecution{inbox,actor,release_id:code.release_id};
+ let replay=recover_reply(&context,request_id,&saved_frame)?;
+ let (machine,outbox)=NativeMachine::new(Arc::clone(&code),handle,type_id,saved_frame)
+  .map_err(HostError::Plan)?;
+ let session=spawn_inner_mode(runtime,code,Some(pin),machine,outbox,
+  mailbox_capacity,budget,StartMode::Waiting(request_id),Some(context),effect)?;
+ if let Some(bytes)=replay{session.responder().reply(request_id,bytes)?;}
+ Ok(session)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,6 +588,39 @@ mod tests {
         assert_eq!(session.recv_timeout(Duration::from_secs(2)).unwrap(),bytes);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst),0);
         assert_eq!(registry.pins(id),Ok(0));
+    }
+    #[test]
+    fn durable_effect_syncs_intent_and_committed_reply(){
+        use ucell_lifecycle::{ResidencyRegistry,RetainReason};
+        use std::time::{SystemTime,UNIX_EPOCH};
+        let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path=std::env::temp_dir().join(format!("ucell-host-inbox-{nonce}"));
+        let inbox=Arc::new(DurableInbox::open(&path).unwrap());
+        let registry=ResidencyRegistry::new();
+        let release=[4u8;32];
+        registry.register(Arc::new(CodeImage::new(1,release,1,()))).unwrap();
+        let ast=parse("async fn work(n:i64)->i64 { let a:i64=await double(n); return a; }").unwrap();
+        let Item::Function(f)=&ast.items[0] else{panic!()};
+        let plan=Arc::new(lower(f).unwrap());
+        let actor=ActorKey{durable_id:100,incarnation:1};
+        let runtime=Runtime::new(2,8).unwrap();
+        let session=spawn_durable_pinned(&runtime,
+            registry.pin(release,RetainReason::Continuation).unwrap(),
+            actor,inbox.clone(),plan,4,vec![Value::I64(5)],16,8,
+            move |request,port|{
+                let reply=encode(&Value::I64(10)).unwrap();
+                port.reply(request.request_id,reply).unwrap();
+            },
+        ).unwrap();
+        assert_eq!(decode(&session.recv_timeout(Duration::from_secs(2)).unwrap()),
+            Ok(Value::I64(10)));
+        let key=RequestKey{actor,request_id:((4u128)<<32)|1};
+        let entry=inbox.find(key).unwrap();
+        assert_eq!(entry.phase,Phase::Committed);
+        assert!(entry.response.is_some());
+        drop(session);
+        drop(inbox);
+        std::fs::remove_file(path).unwrap();
     }
     #[test]
     fn cancellation_is_terminal() {
