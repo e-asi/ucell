@@ -92,8 +92,8 @@ pub fn generate(
  let plan=lower(function).map_err(|e|Error(e.0))?;
  validate_plan(&plan)?;
  let mut hash=Sha256::new();
- if owner.is_some(){hash.update(b"ucell.Actor.type_id.v1\0".as_slice());}
- else{hash.update(b"ucell.AsyncFunction.type_id.v1\0".as_slice());}
+ if owner.is_some(){hash.update(b"ucell.Actor.type_id.v1\0");}
+ else{hash.update(b"ucell.AsyncFunction.type_id.v1\0");}
  hash.update(program.module.as_deref().unwrap_or("").as_bytes());
  hash.update(b"\0");
  hash.update(owner.unwrap_or(name).as_bytes());
@@ -106,7 +106,7 @@ pub fn generate(
  writeln!(&mut source,"const TYPE_ID:u128 = {type_id}u128;").unwrap();
  writeln!(&mut source,"const SCHEMA_VERSION:u32 = {version};").unwrap();
  source.push_str(NATIVE_TEMPLATE);
- let package=format!("ucell_async_{}",qualified.replace('.','_').to_ascii_lowercase());
+ let package=format!("ucell_async_{}",qualified.replace('.',"_").to_ascii_lowercase());
  let dependency=|name:&str|{
   root.join("crates").join(name).to_string_lossy().to_string()
  };

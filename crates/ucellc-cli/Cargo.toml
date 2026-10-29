@@ -15,3 +15,4 @@ ucellc-ownership = { path = "../ucellc-ownership" }
 ucellc-actor = { path = "../ucellc-actor" }
 ucellc-compat = { path = "../ucellc-compat" }
 ucellc-continuation = { path = "../ucellc-continuation" }
+ucellc-native-async = { path = "../ucellc-native-async" }
