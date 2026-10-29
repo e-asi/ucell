@@ -22,3 +22,4 @@ ucellc-continuation = { path = "../ucellc-continuation" }
 ucell-runtime = { path = "../ucell-runtime" }
 ucell-abi = { path = "../ucell-abi" }
 ucell-inbox = { path = "../ucell-inbox" }
+ucell-effects-executor = { path = "../ucell-effects-executor" }

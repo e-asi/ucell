@@ -20,6 +20,7 @@ use ucell_abi::ActorHandle;
 use ucellc_continuation::ContinuationPlan;
 use ucell_async_vm::AwaitRequest;
 use ucell_async_host::{AsyncSession,ReplyPort};
+use ucell_effects_executor::EffectHandle;
 use ucell_wire::{MessageCatalog,WireRegistry};
 
 fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
@@ -267,6 +268,63 @@ impl ReleaseManager{
   ucell_async_host::spawn_native_pinned(runtime,pin,actor,type_id,
    initial_frame,mailbox_capacity,budget,effect
   ).map_err(|e|Error::Async(format!("{e:?}")))
+ }
+ /// Active-only new source Actor with a bounded external effect executor.
+ /// All blocking callback work runs off Actor scheduler threads.
+ pub fn spawn_interpreted_async_offloaded<F>(
+  &self,runtime:&Runtime,id:[u8;32],plan:Arc<ContinuationPlan>,
+  instance:u32,args:Vec<Value>,mailbox_capacity:usize,budget:u32,
+  pool:EffectHandle,effect:F,
+ )->Result<AsyncSession,Error>
+ where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+  let pin={
+   let state=lock(&self.state);
+   if state.active!=Some(id){return Err(Error::NotActive);}
+   self.lifetimes.pin(id,RetainReason::Continuation)
+    .map_err(|e|Error::Lifecycle(format!("{e:?}")))?
+  };
+  ucell_async_host::spawn_pinned_offloaded(runtime,pin,plan,instance,args,
+   mailbox_capacity,budget,pool,effect)
+  .map_err(|e|Error::Async(format!("{e:?}")))
+ }
+ /// Active-only new signed native Guest with bounded offloaded effects.
+ pub fn spawn_native_async_offloaded<F>(
+  &self,runtime:&Runtime,id:[u8;32],actor:ActorHandle,
+  initial_frame:Vec<u8>,mailbox_capacity:usize,budget:u32,
+  pool:EffectHandle,effect:F,
+ )->Result<AsyncSession,Error>
+ where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+  let (pin,type_id)={
+   let state=lock(&self.state);
+   if state.active!=Some(id){return Err(Error::NotActive);}
+   let entry=state.images.get(&id).ok_or(Error::NotPrepared)?;
+   let pin=self.lifetimes.pin(id,RetainReason::Continuation)
+    .map_err(|e|Error::Lifecycle(format!("{e:?}")))?;
+   (pin,entry.program.schema.type_id)
+  };
+  ucell_async_host::spawn_native_pinned_offloaded(runtime,pin,actor,type_id,
+   initial_frame,mailbox_capacity,budget,pool,effect)
+  .map_err(|e|Error::Async(format!("{e:?}")))
+ }
+ /// Durable source execution with the same sync-before-dispatch barrier
+ /// and a bounded worker pool for external I/O.
+ pub fn spawn_durable_interpreted_async_offloaded<F>(
+  &self,runtime:&Runtime,id:[u8;32],actor:ActorKey,
+  inbox:Arc<DurableInbox>,plan:Arc<ContinuationPlan>,instance:u32,
+  args:Vec<Value>,mailbox_capacity:usize,budget:u32,
+  pool:EffectHandle,effect:F,
+ )->Result<AsyncSession,Error>
+ where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+  let pin={
+   let state=lock(&self.state);
+   if state.active!=Some(id){return Err(Error::NotActive);}
+   self.lifetimes.pin(id,RetainReason::Continuation)
+    .map_err(|e|Error::Lifecycle(format!("{e:?}")))?
+  };
+  ucell_async_host::spawn_durable_pinned_offloaded(
+   runtime,pin,actor,inbox,plan,instance,args,
+   mailbox_capacity,budget,pool,effect)
+  .map_err(|e|Error::Async(format!("{e:?}")))
  }
  /// Reattach a previously persisted source continuation against its
  /// ORIGINAL signed release, even when the active default has moved forward.
