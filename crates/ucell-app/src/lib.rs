@@ -140,7 +140,6 @@ impl ProgramCell{
    return self.commit_ticket(ticket,value).map(Value::U64);
   }
   let mut cell=lock(&self.inner);
-  let next_revision=cell.revision.checked_add(1).ok_or(GuestError::RevisionExhausted)?;
   // Snapshot version and adapt the incoming message *under the very same*
   // exclusive cell lock that guards migrations and native handler execution.
   // A send racing with an upgrade is interpreted by the actual execution
@@ -167,6 +166,9 @@ impl ProgramCell{
     wire,cell.program.schema.version,cell.program.schema.type_id
    ).map_err(GuestError::Wire)?,
   };
+  // Replay of an already committed request must still be available
+  // even if no additional state revisions can be allocated.
+  let next_revision=cell.revision.checked_add(1).ok_or(GuestError::RevisionExhausted)?;
   // Strong CodeImage pin covers the entire native handler or closure call.
   let program=Arc::clone(&cell.program);
   let _code_guard=Arc::clone(&program.code);
@@ -206,6 +208,9 @@ impl ProgramCell{
   let old=std::mem::replace(&mut cell.program,target);
   cell.value=candidate;
   cell.revision=revision;
+  drop(cell);
+  // The old native CodeImage's final destructor may call into the loader.
+  // Never run that drop glue while holding the Actor state/migration lock.
   drop(old);
   Ok(())
  }
@@ -213,13 +218,17 @@ impl ProgramCell{
   let mut cell=lock(&self.inner);
   if cell.program.code.version==target.code.version{return Ok(());}
   let revision=cell.revision.checked_add(1).ok_or(GuestError::RevisionExhausted)?;
-  if target.schema.version<cell.program.schema.version{
+  if target.schema.type_id!=cell.program.schema.type_id||
+   target.schema.version<cell.program.schema.version{
    return Err(GuestError::Version);
   }
   let next=cell.program.schema.adapt(&target.schema,&cell.value)?;
   target.schema.validate(&next)?;
   let old=std::mem::replace(&mut cell.program,target);
-  cell.value=next;cell.revision=revision;drop(old);Ok(())
+  cell.value=next;cell.revision=revision;
+  drop(cell);
+  drop(old);
+  Ok(())
  }
 }
 enum Inbound{
@@ -237,7 +246,7 @@ fn raw_error(error:SendError<Envelope>)->SendError<Value>{
    Inbound::Raw(value)=>value,Inbound::Wire(..)|Inbound::Commit(..)=>unreachable!("raw sender envelope")
   }),
   SendError::Closed(env)=>return SendError::Closed(match env.message{
-   Inbound::Raw(value)=>value,Inbound::Wire(..)=>unreachable!("raw sender envelope")
+   Inbound::Raw(value)=>value,Inbound::Wire(..)|Inbound::Commit(..)=>unreachable!("raw sender envelope")
   }),
   SendError::RuntimeStopped(env)=>env.message,
  };
