@@ -274,15 +274,21 @@ fn publish(
   return GuestStatus::Invalid as i32;
  }
  let outputs=[(frame,&out.frame),(effect,&out.effect),(reply,&out.reply)];
- for (ptr,bytes) in outputs{unsafe{(*ptr).written=bytes.len();}}
- if outputs.iter().any(|(ptr,bytes)|unsafe{(**ptr).capacity<bytes.len()}){
+ // Phase 1: publish required sizes without consuming the output table.
+ // Every buffer is validated BEFORE the first byte is copied: even
+ // malformed buffers must not produce partial guest-visible output.
+ for &(ptr,bytes) in &outputs{
+  unsafe{(*ptr).written=bytes.len();}
+ }
+ if outputs.iter().any(|&(ptr,bytes)|unsafe{(*ptr).capacity<bytes.len()}){
   return GuestStatus::BufferTooSmall as i32;
  }
- for (ptr,bytes) in outputs{
+ if outputs.iter().any(|&(ptr,bytes)|!bytes.is_empty()&&unsafe{(*ptr).ptr.is_null()}){
+  return GuestStatus::Invalid as i32;
+ }
+ for &(ptr,bytes) in &outputs{
   if bytes.is_empty(){continue;}
-  let dst=unsafe{(*ptr).ptr};
-  if dst.is_null(){return GuestStatus::Invalid as i32;}
-  unsafe{std::ptr::copy_nonoverlapping(bytes.as_ptr(),dst,bytes.len());}
+  unsafe{std::ptr::copy_nonoverlapping(bytes.as_ptr(),(*ptr).ptr,bytes.len());}
  }
  unsafe{*result=NativeAsyncOutcome{kind:out.kind,reserved:0,request_id:out.id};}
  GuestStatus::Ok as i32
@@ -348,6 +354,17 @@ mod tests{
   assert!(output.build_script.contains("rustc-link-arg-cdylib"));
   assert!(output.build_script.contains("--target="));
   assert!(output.generated.cargo_toml.contains("cdylib"));
+ }
+ #[test]
+ fn generated_bridge_validates_all_outputs_before_copy(){
+  let ast=parse("async fn Work()->i64 { let n:i64=await slow(); return n; }").unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!();};
+  let generated=generate(&lower(f).unwrap(),123,1,"Work",Path::new("/work")).unwrap();
+  let source=&generated.generated.source;
+  assert!(source.contains("for &(ptr,bytes) in &outputs"));
+  assert!(source.contains("capacity<bytes.len()"));
+  assert!(source.contains("(*ptr).ptr.is_null()"));
+  assert!(!source.contains("for (ptr,bytes) in outputs{"));
  }
  #[test]
  fn rejects_non_scalar_async_guest_before_compilation(){
