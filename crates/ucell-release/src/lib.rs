@@ -267,6 +267,47 @@ impl ReleaseManager{
    initial_frame,mailbox_capacity,budget,effect
   ).map_err(|e|Error::Async(format!("{e:?}")))
  }
+ /// Reattach a previously persisted source continuation against its
+ /// ORIGINAL signed release, even when the active default has moved forward.
+ /// The old image MUST still be retained; otherwise the signed package must
+ /// be verified and re-prepared before restoring its frame.
+ pub fn resume_interpreted_async<F>(
+  &self,runtime:&Runtime,id:[u8;32],plan:Arc<ContinuationPlan>,
+  saved_frame:&[u8],mailbox_capacity:usize,budget:u32,effect:F,
+ )->Result<AsyncSession,Error>
+ where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+  let pin={
+   let state=lock(&self.state);
+   if !state.images.contains_key(&id){return Err(Error::NotPrepared);}
+   self.lifetimes.pin(id,RetainReason::Continuation)
+    .map_err(|e|Error::Lifecycle(format!("{e:?}")))?
+  };
+  ucell_async_host::spawn_restored_pinned(
+   runtime,pin,plan,saved_frame,mailbox_capacity,budget,effect
+  ).map_err(|e|Error::Async(format!("{e:?}")))
+ }
+ /// Reattach a native pending frame against the original signed CodeImage.
+ /// IMPORTANT: the external effect must have been dispatched already, and
+ /// the pending request ID must be loaded from an authenticated durable inbox.
+ /// Reattaching NEVER executes or submits that effect a second time.
+ pub fn resume_native_async<F>(
+  &self,runtime:&Runtime,id:[u8;32],actor:ActorHandle,
+  saved_frame:Vec<u8>,pending_request_id:u64,
+  mailbox_capacity:usize,budget:u32,effect:F,
+ )->Result<AsyncSession,Error>
+ where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+  let (pin,type_id)={
+   let state=lock(&self.state);
+   let entry=state.images.get(&id).ok_or(Error::NotPrepared)?;
+   let type_id=entry.program.schema.type_id;
+   let pin=self.lifetimes.pin(id,RetainReason::Continuation)
+    .map_err(|e|Error::Lifecycle(format!("{e:?}")))?;
+   (pin,type_id)
+  };
+  ucell_async_host::spawn_native_restored_pinned(runtime,pin,actor,type_id,
+   saved_frame,pending_request_id,mailbox_capacity,budget,effect
+  ).map_err(|e|Error::Async(format!("{e:?}")))
+ }
  /// Every native callback, guest destructor, frame, timer and OS operation
  /// must carry a guard until final completion or destruction.
  pub fn pin_code(&self,id:[u8;32],reason:RetainReason)->Result<ImagePin,Error>{
