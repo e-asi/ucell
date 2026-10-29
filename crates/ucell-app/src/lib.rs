@@ -236,9 +236,25 @@ enum Inbound{
  Wire(WireEnvelope,Arc<WireRegistry>),
  Commit(StateTicket,Value),
 }
+enum ReplySink{
+ Channel(mpsc::SyncSender<Result<Value,GuestError>>),
+ Callback(Box<dyn FnOnce(Result<Value,GuestError>)+Send+'static>),
+}
+impl ReplySink{
+ fn deliver(self,result:Result<Value,GuestError>){
+  match self{
+   Self::Channel(sender)=>{let _=sender.send(result);},
+   Self::Callback(callback)=>{
+    // A user-provided mapper must not unwind through the internal
+    // state-adapter Actor and corrupt the Actor's scheduling contract.
+    let _=catch_unwind(AssertUnwindSafe(||callback(result)));
+   }
+  }
+ }
+}
 struct Envelope{
  message:Inbound,
- reply:Option<mpsc::SyncSender<Result<Value,GuestError>>>,
+ reply:Option<ReplySink>,
 }
 fn raw_error(error:SendError<Envelope>)->SendError<Value>{
  let message=match error{
@@ -308,7 +324,7 @@ impl VersionedActorRef{
  )->Result<CommitReceipt,CallError>{
   let (tx,rx)=mpsc::sync_channel(1);
   self.address.try_send(Envelope{
-   message:Inbound::Commit(ticket,candidate),reply:Some(tx)
+   message:Inbound::Commit(ticket,candidate),reply:Some(ReplySink::Channel(tx))
   }).map_err(Self::admission_error)?;
   Ok(CommitReceipt{receiver:rx})
  }
@@ -344,6 +360,34 @@ impl VersionedActorRef{
    }
   })
  }
+ /// Nonblocking versioned Actor invocation with an owned one-shot
+ /// completion mapper. Unlike call_wire, this never blocks a caller's
+ /// Actor scheduler worker. The callback runs AFTER the Actor's
+ /// execution turn dispatch has released the state migration mutex.
+ ///
+ /// On mailbox Full/Closed, the original envelope is returned intact.
+ pub fn try_send_wire_with_callback<F>(
+  &self,message:WireEnvelope,registry:Arc<WireRegistry>,callback:F
+ )->Result<(),SendError<WireEnvelope>>
+ where F:FnOnce(Result<Value,GuestError>)+Send+'static{
+  self.address.try_send(Envelope{
+   message:Inbound::Wire(message,registry),
+   reply:Some(ReplySink::Callback(Box::new(callback)))
+  }).map_err(|error|match error{
+   SendError::Full(envelope)=>{
+    let Inbound::Wire(wire,_)=envelope.message else{unreachable!()};
+    SendError::Full(wire)
+   }
+   SendError::Closed(envelope)=>{
+    let Inbound::Wire(wire,_)=envelope.message else{unreachable!()};
+    SendError::Closed(wire)
+   }
+   SendError::RuntimeStopped(envelope)=>{
+    let Inbound::Wire(wire,_)=envelope.message else{unreachable!()};
+    SendError::RuntimeStopped(wire)
+   }
+  })
+ }
  /// Versioned messages are adapted only when their Actor's turn begins,
  /// under the same mutex as state migration.
  pub fn send_wire(
@@ -367,7 +411,7 @@ impl VersionedActorRef{
  )->Result<Value,CallError>{
   let (tx,rx)=mpsc::sync_channel(1);
   self.address.try_send(Envelope{
-   message:Inbound::Wire(message,registry),reply:Some(tx)
+   message:Inbound::Wire(message,registry),reply:Some(ReplySink::Channel(tx))
   }).map_err(Self::admission_error)?;
   rx.recv_timeout(timeout).map_err(|_|CallError::Timeout)?
    .map_err(CallError::Guest)
@@ -376,7 +420,7 @@ impl VersionedActorRef{
  /// Do not block an Actor worker waiting for another Actor response.
  pub fn call(&self,message:Value,timeout:Duration)->Result<Value,CallError>{
   let (tx,rx)=mpsc::sync_channel(1);
-  self.address.try_send(Envelope{message:Inbound::Raw(message),reply:Some(tx)})
+  self.address.try_send(Envelope{message:Inbound::Raw(message),reply:Some(ReplySink::Channel(tx))})
    .map_err(|err|match err{
     SendError::Full(_)=>CallError::Full,
     SendError::Closed(_)=>CallError::Closed,
@@ -400,7 +444,7 @@ pub fn spawn(
  let handler_cell=Arc::clone(&cell);
  let address=runtime.spawn(capacity,move |envelope:Envelope,_context:&ActorContext|{
   let result=handler_cell.dispatch(_context.id,&envelope.message);
-  if let Some(reply)=envelope.reply{let _=reply.send(result);}
+  if let Some(reply)=envelope.reply{reply.deliver(result);}
   ActorDecision::Continue
  }).map_err(SpawnError::Runtime)?;
  Ok(VersionedActorRef{address,cell})
@@ -427,6 +471,27 @@ mod tests{
    *counter=counter.checked_add(*delta).ok_or(GuestError::Rejected)?;
    Ok(Value::I64(*counter))
   }).unwrap())
+ }
+ #[test]
+ fn versioned_wire_callback_gets_guest_result_without_blocking_caller(){
+  use std::sync::mpsc;
+  let runtime=Runtime::new(2,8).unwrap();
+  let actor=spawn(&runtime,8,program(1),
+   Value::Record(BTreeMap::from([(1,Value::I64(0))]))).unwrap();
+  let registry=Arc::new(WireRegistry::new());
+  registry.register(100,1,Schema{
+   type_id:100,version:1,
+   fields:vec![Field{id:1,name:"delta".into(),kind:Kind::I64,default:None}]
+  }).unwrap();
+  let (tx,rx)=mpsc::sync_channel(1);
+  let wire=WireEnvelope{
+   actor_type_id:100,schema_version:1,handler_id:1,request_id:1,
+   arguments:Value::Record(BTreeMap::from([(1,Value::I64(7))]))
+  };
+  actor.try_send_wire_with_callback(wire,registry,move|result|{
+   tx.send(result).unwrap();
+  }).unwrap();
+  assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),Ok(Value::I64(7)));
  }
  #[test]
  fn wire_admission_returns_original_message_after_runtime_shutdown(){
