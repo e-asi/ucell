@@ -4,7 +4,6 @@
 //! correlation checks and typed effect/result marshaling.
 use std::fmt::Write;
 use std::path::Path;
-use sha2::{Digest,Sha256};
 use ucellc_async_mir::FunctionMir;
 use ucellc_async_llvm::emit;
 use ucellc_continuation::FrameType;
@@ -29,7 +28,7 @@ pub fn generate(
  if version==0||type_id==0{return Err(Error("invalid LLVM async guest identity".into()));}
  let module=emit(ir).map_err(|e|Error(e.0))?;
  let mut source=String::new();
- let identity:[u8;32]=Sha256::digest(format!("{ir:?}").as_bytes()).into();
+ let identity=ucellc_async_mir::fingerprint(ir).map_err(|e|Error(e.0))?;
  writeln!(source,"const TYPE_ID:u128={type_id}u128;").unwrap();
  writeln!(source,"const SCHEMA_VERSION:u32={version};").unwrap();
  writeln!(source,"const FRAME_ID:[u8;32]={identity:?};").unwrap();

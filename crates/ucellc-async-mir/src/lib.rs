@@ -2,6 +2,7 @@
 //! No native code pointers, borrowed references or Actor state handles can
 //! become frame operands. Unsupported syntax is rejected before codegen.
 use std::collections::{HashMap,HashSet};
+use sha2::{Digest,Sha256};
 use ucellc_parser::{Expr,Function,Statement};
 use ucellc_continuation::{lower as lower_continuation,FrameType,ContinuationPlan};
 
@@ -270,6 +271,90 @@ pub fn verify(ir:&FunctionMir)->Result<()>{
  }
  Ok(())
 }
+/// Stable, architecture-independent fingerprint for the typed async MIR
+/// execution plan. Every field uses an explicit tag/length and LE numeric
+/// encoding; Rust Debug/HashMap order/struct padding are NOT incorporated.
+///
+/// This is a CODE-PLAN identity only. Its integrity still depends on the
+/// verified signed CodeImage and the persistent release ID.
+pub fn fingerprint(ir:&FunctionMir)->Result<[u8;32]>{
+ verify(ir)?;
+ let mut hash=Sha256::new();
+ hash.update(b"UCELL-TYPED-ASYNC-MIR-v1\0");
+ fn word(hash:&mut Sha256,n:u32){hash.update(n.to_le_bytes());}
+ fn int(hash:&mut Sha256,n:u64){hash.update(n.to_le_bytes());}
+ fn string(hash:&mut Sha256,s:&str)->Result<()>{
+  let length=u32::try_from(s.len()).map_err(|_|Error("frame string too long".into()))?;
+  word(hash,length);
+  hash.update(s.as_bytes());
+  Ok(())
+ }
+ fn ty(hash:&mut Sha256,t:FrameType){
+  hash.update([match t{
+   FrameType::I64=>1,FrameType::U64=>2,FrameType::Bool=>3,
+   FrameType::String=>4
+  }]);
+ }
+ fn option_slot(hash:&mut Sha256,id:Option<u32>){
+  match id{Some(id)=>{hash.update([1]);word(hash,id);},
+   None=>hash.update([0])}
+ }
+ fn expression(hash:&mut Sha256,expr:&Expression)->Result<()>{
+  match expr{
+   Expression::I64(n)=>{hash.update([1]);hash.update(n.to_le_bytes());}
+   Expression::U64(n)=>{hash.update([2]);int(hash,*n);}
+   Expression::Bool(n)=>{hash.update([3,u8::from(*n)]);}
+   Expression::Text(text)=>{hash.update([4]);string(hash,text)?;}
+   Expression::Slot(id)=>{hash.update([5]);word(hash,*id);}
+   Expression::Unary{operator,operand}=>{
+    hash.update([6]);string(hash,operator)?;expression(hash,operand)?;
+   }
+   Expression::Binary{operator,left,right}=>{
+    hash.update([7]);string(hash,operator)?;
+    expression(hash,left)?;expression(hash,right)?;
+   }
+  }
+  Ok(())
+ }
+ fn typed(hash:&mut Sha256,expr:&TypedExpr)->Result<()>{
+  ty(hash,expr.ty);expression(hash,&expr.expression)
+ }
+ string(&mut hash,&ir.name)?;
+ word(&mut hash,u32::try_from(ir.parameter_count).map_err(|_|Error("too many parameters".into()))?);
+ option_slot(&mut hash,ir.result.map(|kind|match kind{
+  FrameType::I64=>1,FrameType::U64=>2,FrameType::Bool=>3,FrameType::String=>4
+ }));
+ word(&mut hash,u32::try_from(ir.slots.len()).map_err(|_|Error("too many slots".into()))?);
+ for (id,name,kind,introduced) in &ir.slots{
+  word(&mut hash,*id);string(&mut hash,name)?;
+  ty(&mut hash,*kind);word(&mut hash,*introduced);
+ }
+ word(&mut hash,u32::try_from(ir.states.len()).map_err(|_|Error("too many states".into()))?);
+ for state in &ir.states{
+  word(&mut hash,state.id);option_slot(&mut hash,state.resume_slot);
+  word(&mut hash,u32::try_from(state.actions.len()).map_err(|_|Error("too many actions".into()))?);
+  for action in &state.actions{
+   match action{
+    Action::Assign{slot,value}=>{
+     hash.update([1]);word(&mut hash,*slot);typed(&mut hash,value)?;
+    }
+    Action::Return(Some(value))=>{hash.update([2]);typed(&mut hash,value)?;}
+    Action::Return(None)=>hash.update([3]),
+   }
+  }
+  match &state.exit{
+   Exit::Complete=>hash.update([1]),
+   Exit::Await{callee,arguments,request_ordinal,result_slot,next_state}=>{
+    hash.update([2]);string(&mut hash,callee)?;
+    word(&mut hash,*request_ordinal);option_slot(&mut hash,*result_slot);
+    word(&mut hash,*next_state);
+    word(&mut hash,u32::try_from(arguments.len()).map_err(|_|Error("too many arguments".into()))?);
+    for argument in arguments{typed(&mut hash,argument)?;}
+   }
+  }
+ }
+ Ok(hash.finalize().into())
+}
 #[cfg(test)]
 mod tests{
  use super::*;
@@ -284,6 +369,16 @@ mod tests{
   assert!(matches!(mir.states[0].exit,Exit::Await{next_state:1,..}));
   assert_eq!(mir.states[1].resume_slot,Some(3));
   verify(&mir).unwrap();
+ }
+ #[test]
+ fn stable_plan_fingerprint_changes_on_semantic_mutation(){
+  let old=parse("async fn Work(n:i64)->i64 { let x:i64=n+1; return x; }").unwrap();
+  let new=parse("async fn Work(n:i64)->i64 { let x:i64=n+2; return x; }").unwrap();
+  let Item::Function(a)=&old.items[0] else{panic!();};
+  let Item::Function(b)=&new.items[0] else{panic!();};
+  let a=lower(a).unwrap();let b=lower(b).unwrap();
+  assert_eq!(fingerprint(&a).unwrap(),fingerprint(&a).unwrap());
+  assert_ne!(fingerprint(&a).unwrap(),fingerprint(&b).unwrap());
  }
  #[test]
  fn rejects_undeclared_local_and_nested_awaits(){

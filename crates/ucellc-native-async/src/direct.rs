@@ -7,7 +7,6 @@ use std::path::Path;
 use ucellc_async_mir::{Action,Exit,Expression,FunctionMir,TypedExpr};
 use ucellc_continuation::FrameType;
 use crate::{Error,Generated};
-use sha2::{Digest,Sha256};
 
 type Result<T>=std::result::Result<T,Error>;
 fn type_name(t:FrameType)->&'static str{
@@ -99,7 +98,7 @@ pub fn generate(
   return Err(Error("direct native backend supports <=256 states/slots".into()));
  }
  let mut code=String::new();
- let identity:[u8;32]=Sha256::digest(format!("{mir:?}").as_bytes()).into();
+ let identity=ucellc_async_mir::fingerprint(mir).map_err(|e|Error(e.0))?;
  writeln!(code,"const FRAME_ID:[u8;32]={identity:?};").unwrap();
  writeln!(code,"const TYPE_ID:u128={type_id}u128;").unwrap();
  writeln!(code,"const SCHEMA_VERSION:u32={version};").unwrap();
