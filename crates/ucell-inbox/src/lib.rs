@@ -163,7 +163,7 @@ impl DurableInbox{
   state:&mut JournalState,key:RequestKey,entry:&Entry,phase:Phase,payload:&[u8]
  )->Result<(),Error>{
   if state.poisoned{return Err(Error::Poisoned);}
-  if key.request_id==0||key.actor.slot==0||key.actor.generation==0||
+  if key.request_id==0||key.actor.durable_id==0||key.actor.incarnation==0||
    payload.len()>MAX_PAYLOAD{return Err(Error::Invalid);}
   let sequence=state.sequence.checked_add(1).ok_or(Error::Capacity)?;
   let mut bytes=Vec::with_capacity(FIXED+payload.len()+DIGEST);
@@ -284,6 +284,20 @@ mod tests{
   }
   let inbox=DurableInbox::open(&path).unwrap();
   assert_eq!(inbox.find(key()).unwrap().response,Some(reply));
+  std::fs::remove_file(path).unwrap();
+ }
+ #[test]
+ fn rejects_invalid_durable_identity_and_conflicting_replays(){
+  let path=path();
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  let inbox=DurableInbox::open(&path).unwrap();
+  let invalid=RequestKey{actor:ActorKey{durable_id:0,incarnation:1},request_id:37};
+  assert!(matches!(inbox.prepare(invalid,[1;32],[2;32],&frame),Err(Error::Invalid)));
+  let invalid_inc=RequestKey{actor:ActorKey{durable_id:0x2001,incarnation:0},request_id:37};
+  assert!(matches!(inbox.prepare(invalid_inc,[1;32],[2;32],&frame),Err(Error::Invalid)));
+  assert_eq!(inbox.prepare(key(),[1;32],[2;32],&frame).unwrap(),Admission::New);
+  assert!(matches!(inbox.prepare(key(),[1;32],[3;32],&frame),Err(Error::Conflict)));
+  drop(inbox);
   std::fs::remove_file(path).unwrap();
  }
  #[test]
