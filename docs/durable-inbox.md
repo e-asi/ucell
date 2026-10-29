@@ -3,8 +3,9 @@
 ucell-inbox records per-durable-Actor-ID + incarnation request IDs and immutable canonical
 suspended continuation frames. The journal uses a hash-linked sequence with
 write_all + sync_all before exposing a state transition. Records are bounded
-to 1 MiB; the journal has a 64 MiB cap and fails closed on truncation,
-malformed transitions or hash mismatch.
+to 1 MiB; the journal has a 64 MiB cap and fails closed on partial-record truncation, malformed transitions or hash
+mismatch. Removing a complete suffix of valid records cannot be detected
+without an independently persisted high-watermark.
 
 Three durable phases:
 1. Prepared: canonical frame and signed release ID stored before I/O.

@@ -9,7 +9,7 @@ pub struct BlockId(pub usize);
 pub struct Register(pub usize);
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct Slot(pub usize);
-#[derive(Clone,Debug,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum ValueType{I64,U64,Bool}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum BinaryOp{
@@ -268,8 +268,9 @@ impl Builder{
    }
    Statement::Expr(expr)=>{self.expr(expr)?;}
    Statement::Return(result)=>{
-    let value=result.as_ref().map(|expr|match &self.result{
-     Some(kind)=>self.expr_as(expr,kind.clone()),
+    let expected=self.result;
+    let value=result.as_ref().map(|expr|match expected{
+     Some(kind)=>self.expr_as(expr,kind),
      None=>self.expr(expr),
     }).transpose()?;
     match (value,self.result.clone()){
