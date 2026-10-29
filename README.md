@@ -314,3 +314,29 @@ docs/wire-reply-v1.md.
 This remains a plaintext-loopback-by-default prototype; native
 Windows IOCP, authenticated TLS/QUIC, complete async client transport,
 durable delivery and production benchmarking are NOT complete.
+
+
+## Mio outbound Actor Wire RPC and upgrade-safe replies (source prototype)
+
+The new ucell-net WireClient drives a single nonblocking TCP connection,
+bounded FIFO sends and an incremental reply decoder with one OS poll
+worker. ClientHandle.call returns request-correlated CallReceipt values
+without blocking an Actor thread, and ClientHandle.notify handles
+fire-and-forget messages. Request ID, Actor type and schema are checked.
+
+ActorWireServer.bind_versioned_routed enables a hot-upgradable Actor to
+reply after its serialized state turn via an owned callback, while the
+server's WireReplyPort enforces one admitted response per request.
+Server connections also support finite FIN drain and isolated outgoing
+memory budgets.
+
+Final-only validation commands (NOT EXECUTED):
+    cargo test -p ucell-net -p ucell-app -p ucell-wire
+    cargo test -p ucell-runtime
+
+See docs/mio-async-rpc-client.md,
+docs/versioned-actor-tcp-reply-bridge.md,
+docs/wire-rpc-live-actor-upgrade.md,
+docs/tcp-fin-half-close-reply.md.
+
+No real IOCP, TLS authentication or benchmarked throughput yet.

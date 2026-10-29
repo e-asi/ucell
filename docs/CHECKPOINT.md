@@ -745,3 +745,67 @@ All changes are on feature/runtime-s0 only. Main is unchanged.
    - Further areas: per-socket outbound queue byte ceilings, graceful
      TCP half-close response drain, native async CFG/ownership and
      C ABI/dynamic library validation, signed ARB trust.
+
+
+## Source checkpoint: bounded outbound Mio RPC client, versioned Actor response
+
+All source changes are on feature/runtime-s0 only. Main is unchanged.
+No intermediate build/tests/sanitizers/native runs/benchmarks executed.
+
+1. A new ucell-net wire_client owns ONE Mio nonblocking outbound TCP
+   worker and one WireCallBook. The loopback-by-default Host connect
+   accepts finite connect timeout and explicit unsafe remote opt-in.
+   ClientHandle.call registers monotonic request IDs and deadline,
+   reserves finite send bytes, enqueues UCELWIRE without blocking an
+   Actor and returns a CallReceipt. ReplyDecoder decodes UCELRPLY and
+   CallBook matches request ID, Actor type and schema. Malformed or
+   mismatched identity replies fail closed; late/duplicate replies
+   cannot take another call's slot.
+   ClientHandle.notify sends request_id=0 one-way messages with the
+   same outbound quota and no pending CallReceipt. Shutdown or socket
+   failure settles pending calls as Closed and refunds all write bytes.
+   The worker uses at most 256 commands per event turn and 256 KiB
+   per I/O direction, not one thread per request.
+
+2. Server connection correctness: full-duplex Mio accepted socket
+   remains writable for a finite two-second interval after a peer FIN
+   (shutdown Write); pending Actor replies can still flush over the
+   same connection. The absolute drain timeout prevents a peer
+   holding buffers forever. Fatal socket errors do not receive grace.
+   WireReplyPort supports one successful response admission across
+   ALL cloned ports, with failure resetting its atomic state for retry.
+   A new 4 MiB PER-CONNECTION output reservation complements the
+   shared 32 MiB Reactor budget. Admission/completion/close/shutdown
+   refund the exact payload bytes. Both server/client command intake
+   are capped at 256 submissions per event turn for socket fairness.
+
+3. Hot-upgradable Actor RPC: VersionedActorRef now supports
+   try_send_wire_with_callback with original WireEnvelope returned on
+   mailbox rejection. It dispatches under the normal ProgramCell
+   migration/state lock and invokes a nonblocking, panic-isolated
+   completion callback after dispatch. Channel-based synchronous
+   call_wire, call and commit receipt paths remain supported.
+   ActorWireServer.bind_versioned_routed connects this API to the
+   original TCP WireReplyPort, returning UCELRPLY Ok(Value) or
+   GuestFailure(Null) without exposing Guest internals.
+
+4. Source-only acceptance scenarios include: pipelined RPC calls
+   over a single connection; one-way notify; timeout and terminal
+   shutdown refund; cloned reply port duplicate prevention;
+   full-duplex client FIN then Actor response; live V1->V2 Actor
+   additive migration while the old client remains connected and
+   sends a second original-schema request.
+
+5. Open critical gates: this code has NOT been compiled/tested,
+   checked under Windows/Linux native sockets, fuzzed or benchmarked.
+   Mio is NOT Windows native overlapped IOCP. TLS/QUIC authenticated
+   peer transport, distributed owner epochs, durable Inbox replay
+   and exactly-once external effects remain incomplete. Typed
+   response schema migration, full native compiler async CFG,
+   ownership, dynamic-library ABI, signed ARB and hot-upgrade
+   torture/performance gates also remain OPEN.
+
+Next: native IOCP completion lifecycle with exclusive kernel receive
+leases, safer cross-node identity/routing, client cancellation and
+proper graceful connection drain, response schema adapters, then
+broad cross-platform build and validation in the final phase.

@@ -178,3 +178,15 @@ send completion and socket failure are reported explicitly.
 All code is committed as uncompiled/unexecuted source. Real Windows
 IOCP, TLS, distributed fencing and recovery/benchmark gates remain
 open.
+
+
+## Latest source-only milestone: complete outbound RPC client and versioned reply
+
+Added one-worker Mio outbound WireClient, unified bounded call/notify
+admission, canonical reply decoder, strict correlation, deadlines,
+finite write quotas and cleanup on shutdown. Extended full-duplex
+server with per-socket budgets, FIN reply-drain grace and per-turn
+submission fairness. VersionedActorRef now has a callback delivery
+channel for nonblocking Wire RPC results after state migration lock
+release. All corresponding code and tests are SOURCE ONLY; no build
+or runtime testing yet. IOCP/TLS/distributed/ABI/QPS gates remain open.
