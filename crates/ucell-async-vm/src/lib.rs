@@ -353,7 +353,7 @@ impl Continuation for PlanMachine{
  fn resume(&mut self,event:Event,budget:&mut Budget)->Step{
   match event{
    Event::Reply{request_id,body}=>{
-    let Some((expected,slot))=self.pending.take() else{
+    let Some((expected,slot))=self.pending else{
      return Step::Failed("reply without awaited request".into());
     };
     if request_id!=expected{
@@ -371,9 +371,16 @@ impl Continuation for PlanMachine{
      }
      self.locals.insert(field.name.clone(),result);
     }
+    self.pending=None;
     self.state+=1;self.offset=0;
    }
-   Event::Timeout{..}=>return Step::Failed("await timeout".into()),
+   Event::Timeout{request_id}=>{
+    if !matches!(self.pending,Some((id,_)) if id==request_id){
+     return Step::Failed("timeout without matching awaited request".into());
+    }
+    self.pending=None;
+    return Step::Failed("await timeout".into());
+   },
    Event::Cancel=>{self.on_cancel();return Step::Failed("cancelled".into());}
    Event::Start|Event::Continue=>{
     if self.pending.is_some(){return Step::Failed("await still pending".into());}
@@ -401,6 +408,24 @@ mod tests{
   let (mut machine,_)=PlanMachine::new(plan,1,vec![Value::U64(7)]).unwrap();
   let result=machine.resume(Event::Start,&mut Budget::new(16));
   assert_eq!(result,Step::Complete(encode(&Value::U64(8)).unwrap()));
+ }
+ #[test]
+ fn wrong_correlated_reply_does_not_consume_waiting_state(){
+  let ast=parse("async fn work()->i64 { let n:i64=await query(); return n; }").unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!();};
+  let plan=Arc::new(lower(f).unwrap());
+  let (mut machine,_outbox)=PlanMachine::new(plan,23,vec![]).unwrap();
+  let wanted=((23u64)<<32)|1;
+  assert_eq!(machine.resume(Event::Start,&mut Budget::new(8)),
+   Step::Waiting{request_id:wanted});
+  let saved=machine.snapshot().unwrap();
+  assert!(matches!(
+   machine.resume(Event::Reply{request_id:wanted+1,body:vec![]},&mut Budget::new(8)),
+   Step::Failed(_)));
+  assert_eq!(machine.snapshot().unwrap(),saved);
+  let bytes=encode(&Value::I64(25)).unwrap();
+  assert_eq!(machine.resume(Event::Reply{request_id:wanted,body:bytes.clone()},&mut Budget::new(8)),
+   Step::Complete(bytes));
  }
  #[test]
  fn canonical_waiting_frame_roundtrip_without_pointers(){

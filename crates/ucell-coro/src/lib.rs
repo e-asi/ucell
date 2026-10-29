@@ -34,6 +34,7 @@ impl Budget{
 }
 struct FrameState{
  status:Status,
+ started:bool,
  continuation:Box<dyn Continuation>,
 }
 pub struct Frame{
@@ -44,7 +45,7 @@ pub struct Frame{
 impl Frame{
  pub fn new(code:Arc<CodeImage>,continuation:impl Continuation)->Self{
   Self{inner:Mutex::new(FrameState{status:Status::Ready,
-   continuation:Box::new(continuation)}),code}
+   started:false,continuation:Box::new(continuation)}),code}
  }
  pub fn code_version(&self)->u64{self.code.version}
  pub fn status(&self)->Status{
@@ -56,7 +57,9 @@ impl Frame{
  pub fn resume(&self,event:Event,budget:u32)->Result<Step,ResumeError>{
   let mut frame=self.inner.lock().unwrap_or_else(|p|p.into_inner());
   let accepts=match (frame.status,&event){
-   (Status::Ready,Event::Start|Event::Continue|Event::Cancel)=>true,
+   (Status::Ready,Event::Start) if !frame.started=>true,
+   (Status::Ready,Event::Continue) if frame.started=>true,
+   (Status::Ready,Event::Cancel)=>true,
    (Status::Waiting(expected),Event::Reply{request_id,..}|
       Event::Timeout{request_id}) if expected==*request_id=>true,
    (Status::Waiting(_),Event::Cancel)=>true,
@@ -70,6 +73,7 @@ impl Frame{
    return cleanup.map(|_|Step::Failed("cancelled".into()))
     .map_err(|_|ResumeError::Panicked);
   }
+  if matches!(event,Event::Start){frame.started=true;}
   let mut budget=Budget::new(budget);
   let next=catch_unwind(AssertUnwindSafe(||frame.continuation.resume(event,&mut budget)))
    .map_err(|_|ResumeError::Panicked);
@@ -97,6 +101,25 @@ mod tests{
     _=>Step::Failed("unexpected".into()),
    }
   }
+ }
+ struct YieldOnce{step:usize}
+ impl Continuation for YieldOnce{
+  fn resume(&mut self,event:Event,_budget:&mut Budget)->Step{
+   match (self.step,event){
+    (0,Event::Start)=>{self.step=1;Step::Yield},
+    (1,Event::Continue)=>{self.step=2;Step::Complete(vec![1])},
+    _=>Step::Failed("invalid resume event".into()),
+   }
+  }
+ }
+ #[test]
+ fn prevents_start_replay_after_reduction_yield(){
+  let code=Arc::new(CodeImage::new(1,[2u8;32],1,()));
+  let frame=Frame::new(code,YieldOnce{step:0});
+  assert_eq!(frame.resume(Event::Continue,1),Err(ResumeError::WrongEvent));
+  assert_eq!(frame.resume(Event::Start,1),Ok(Step::Yield));
+  assert_eq!(frame.resume(Event::Start,1),Err(ResumeError::WrongEvent));
+  assert_eq!(frame.resume(Event::Continue,1),Ok(Step::Complete(vec![1])));
  }
  #[test]
  fn waiting_frame_pins_old_code(){
