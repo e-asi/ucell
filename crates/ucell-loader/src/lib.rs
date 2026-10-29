@@ -5,7 +5,8 @@ use libloading::{Library, Symbol};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use ucell_abi::{EntryPoint, GuestV1, UCELL_ABI_MAGIC, UCELL_ABI_MAJOR, UCELL_ABI_MINOR};
+use ucell_abi::{EntryPoint, GuestV1, UCELL_ABI_MAGIC, UCELL_ABI_MAJOR, UCELL_ABI_MINOR,
+    AsyncEntryPoint, GuestAsyncV1, UCELL_ASYNC_MAGIC, UCELL_ASYNC_MAJOR, UCELL_ASYNC_MINOR};
 use ucell_code_lifetime::CodeImage;
 
 #[derive(Debug)]
@@ -45,6 +46,30 @@ impl NativeCode {
         Ok(Self { _library: library, path })
     }
     pub fn path(&self) -> &Path { &self.path }
+
+    /// Loads the optional *separate* async ABI entry point. The native image
+    /// is retained by the caller's CodeImage Arc; no native table/function
+    /// pointer may escape this closure.
+    ///
+    /// # Safety
+    /// The guest obeys the stateless serialized-frame ABI and must not retain
+    /// host pointers, invoke external I/O before Host commit, or unwind.
+    pub unsafe fn with_async_v1<R>(
+        &self, f: impl FnOnce(&GuestAsyncV1) -> R,
+    ) -> Result<R, LoadError> {
+        let entry: Symbol<'_, AsyncEntryPoint> =
+            unsafe { self._library.get(b"ucell_guest_async_v1\0")? };
+        let table = unsafe { entry() };
+        if table.is_null() { return Err(LoadError::MissingEntry); }
+        let table = unsafe { &*table };
+        if table.magic != UCELL_ASYNC_MAGIC ||
+            table.abi_major != UCELL_ASYNC_MAJOR ||
+            table.abi_minor != UCELL_ASYNC_MINOR ||
+            table.reserved != 0 || table.resume.is_none() {
+            return Err(LoadError::AbiMismatch);
+        }
+        Ok(f(table))
+    }
 
     /// # Safety
     /// The native guest must obey the ABI. No pointer/function reference
