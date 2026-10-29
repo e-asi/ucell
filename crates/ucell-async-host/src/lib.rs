@@ -311,14 +311,6 @@ where
         let Some(frame) = live_frame.as_ref() else {
             return ActorDecision::Stop;
         };
-        let event = match command {
-            Command::Begin => Event::Start,
-            Command::Continue => Event::Continue,
-            Command::Reply { request_id, bytes } =>
-                Event::Reply { request_id, body: bytes },
-            Command::Timeout { request_id } => Event::Timeout { request_id },
-            Command::Cancel => Event::Cancel,
-        };
         // The reply's durable outcome must commit BEFORE the guest resumes.
         // A storage error leaves an IntentLogged record for reconciliation;
         // the guest must never observe an uncommitted external response.
@@ -334,6 +326,14 @@ where
                 }
             }
         }
+        let event = match command {
+            Command::Begin => Event::Start,
+            Command::Continue => Event::Continue,
+            Command::Reply { request_id, bytes } =>
+                Event::Reply { request_id, body: bytes },
+            Command::Timeout { request_id } => Event::Timeout { request_id },
+            Command::Cancel => Event::Cancel,
+        };
         let step = frame.resume(event, reductions_per_turn);
         let next = match step {
             Ok(Step::Yield) => match wake_self(&self_weak, Command::Continue) {
