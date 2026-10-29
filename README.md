@@ -218,3 +218,25 @@ Final-gate commands (NOT RUN):
 
 This is NOT yet a full IOCP-overlapped or production TCP/TLS driver,
 nor evidence of measured high-QPS throughput.
+
+
+## Actor-aware TCP Read + Wire ingress (experimental source)
+
+ucell-net/read_reactor is a nonblocking Mio TCP accept/read driver.
+It emits Accepted/Data/Closed events into bounded Actor mailboxes.
+The optional manual-credit mode waits for ReadHandle::resume(id)
+before reading the next chunk after a delivered event.
+
+ucell-net/wire_frames reconstructs length-prefixed ucell-wire
+envelopes from arbitrary TCP fragmentation/coalescing. WireIngress
+limits queued decoded messages and stops granting read credits when
+the downstream Actor mailbox is full. The versioned Actor adapter
+preserves rejected WireEnvelopes for retry and performs schema
+adaptation only in the Actor execution turn under the migration lock.
+
+At the final verification phase only (NOT RUN):
+    cargo test -p ucell-net -p ucell-app -p ucell-wire
+The new source tests include a continuous TCP stream that spans a live
+Actor v1->v2 upgrade and verifies correct old-message compatibility.
+
+This is not a TLS-authenticated or benchmarked production network stack.

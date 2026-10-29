@@ -481,3 +481,70 @@ All changes remain on feature/runtime-s0; main untouched.
      accept, Actor networking and overload policies, TLS/HTTP2/WS,
      full LLVM control-flow/nested await/ownership, canonical signed ARB,
      durable distributed ownership/consensus and final comprehensive tests.
+
+
+## Source-first checkpoint: network Accept/Read, Wire framing and live Actor delivery
+
+All commits remain on feature/runtime-s0. Main remains untouched.
+
+1. Actual nonblocking shared Mio TCP Accept/Read Reactor:
+   - New ucell-net/src/read_reactor.rs owns listener + many nonblocking
+     TCP connections on one OS readiness thread, using a registered Waker.
+   - Bounds max client count, max read chunk (64 KiB), 256 KiB read work
+     per socket/turn and finite command queue. Pauses/rearms listener
+     at connection capacity and drains accept to WouldBlock.
+   - Every socket has at most ONE pending event when the recipient Actor
+     mailbox is Full. The socket's readable registration is disabled
+     until the message can be admitted; a bounded retry timer runs
+     only while such pending events exist.
+   - Offers both automatic mailbox backpressure (bind) and manual
+     per-chunk credit flow control (bind_credit_controlled). The Actor
+     must call ReadHandle::resume(conn) to permit the next Data chunk.
+   - Closed notifications preserve order after previously queued Data.
+     Errors, shutdown, limited mailbox and OS close are explicit paths.
+   - Added source-only TCP loopback and backpressure/credit tests.
+
+2. Stream framing and versioned Actor wire delivery:
+   - New wire_frames streaming codec implements 4-byte little-endian
+     length prefix for the existing canonical ucell-wire format.
+   - Handles fragmented/coalesced TCP segments, full checksum validation,
+     1 MiB wire packet cap and 64 KiB input-per-feed bound. A malformed
+     frame poisons its decoder; it is never partially dispatched.
+   - New WireIngress keeps one incremental decoder and a bounded FIFO
+     per connection. It forwards verified WireEnvelope objects directly
+     into a target Actor mailbox and WITHHOLDS read credits on Full.
+   - New VersionedActorRef::try_send_wire returns original WireEnvelope
+     on mailbox rejection (Full/Closed/RuntimeStopped), making retry
+     correct; the existing send_wire error behavior is preserved.
+   - WireIngress::new_versioned sends directly to the upgrade-safe Actor.
+     WireRegistry adaptation still runs in the Actor execution turn under
+     its migration mutex, never at a guessed network receive version.
+   - Close rejection by the bounded reactor command channel is retained
+     in close_pending; retry_all can progress both message backpressure
+     and deferred Close/Resume work. Host should schedule retry_all only
+     while needs_retry() is true.
+   - Added source-only end-to-end scenario: old v1 wire message over one
+     TCP connection, live Actor v1->v2 additive migration, second old v1
+     request over same connection, expected counter 7 -> 14.
+
+3. Safety boundaries still OPEN:
+   - Mio readiness is NOT complete native Windows IOCP overlapped I/O.
+     No kernel-owned mutable receive buffers, final completion fencing,
+     TLS/QUIC, authenticated peers, anti-replay owner epochs or consensus.
+   - Wire SHA256 checksum verifies accidental corruption, NOT authenticity.
+   - Ingress needs host-managed bounded retry scheduling when a downstream
+     Actor remains full. Delivery is not globally exactly-once and
+     an abrupt process crash may lose in-memory queued messages.
+   - Source-only acceptance: NO Rust build, unit tests, Linux/Windows
+     native runs, fuzzing, ASAN/TSAN or performance benchmarks executed.
+     This work is not claimed ready for production.
+
+4. Next implementation work:
+   - Host lifecycle for retry timers, explicit connection ownership
+     generation and distributed routing/fencing.
+   - Production async OS drivers: Linux epoll and Windows IOCP send/recv
+     submission, completion queue, cancel/close and resource lifetimes.
+   - Native TLS, protocol upgrades and Actor frame backpressure metrics;
+     signed ARB dependency closure, code lifecycle and hot migration.
+   - Continue compiler CFG/await, ownership and region proof, generics,
+     packaging, debugger, library and final comprehensive acceptance.

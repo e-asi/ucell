@@ -116,3 +116,19 @@ are hardened, and durable native Guest effects can be offloaded.
 Source changes are uncompiled and untested. Real IOCP completion, full
 Actor network accept/read transport, distributed persistence, security
 and benchmark gates remain outstanding.
+
+
+## Network Accept/Read and versioned Actor ingress source milestone
+
+The current feature/runtime-s0 branch has new Mio listener/read side
+plus an earlier multi-socket write reactor. Incoming bytes are bounded,
+Actor-delivered and decoded incrementally into authenticated-SCHEMA
+but NOT cryptographically-authenticated ucell-wire envelopes.
+WireIngress supports downstream mailbox backpressure and explicit read
+credits, and can route directly into VersionedActorRef with in-turn
+schema adaptation. Rejected original messages and deferred socket
+close commands are retained for later bounded retry.
+
+These code paths have been committed without intermediate compile/test
+per user request. They do not establish IOCP/TLS production readiness,
+replay-safe distributed delivery or performance figures.
