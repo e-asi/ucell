@@ -1,7 +1,7 @@
 //! Source-level stackless continuation executor for the early async subset.
 //! It demonstrates real suspension/resume without blocking an Actor worker.
 //! No native guest coroutine ABI or live Actor scheduler dispatch is wired yet.
-use std::collections::HashMap;
+use std::collections::{BTreeMap,HashMap,HashSet};
 use std::sync::{Arc,Mutex,MutexGuard};
 use ucell_coro::{Budget,Continuation,Event,Step};
 use ucell_schema::{decode,encode,Value};
@@ -88,6 +88,103 @@ impl PlanMachine{
   let outbox=RequestOutbox(Arc::new(Mutex::new(None)));
   Ok((Self{plan,locals,state:0,offset:0,pending:None,instance,
    outbox:outbox.clone()},outbox))
+ }
+ /// Canonical, pointer-free continuation snapshot. Frame layout:
+ /// {1: instance,2: state,3: statement_offset,4: slot_id -> value,
+ ///  5: null or {1: pending_request_id,2: awaited_slot_or_null}}.
+ pub fn snapshot(&self)->Result<Vec<u8>,String>{
+  let mut locals=BTreeMap::new();
+  for slot in &self.plan.slots{
+   if let Some(value)=self.locals.get(&slot.name){
+    if !type_matches(value,slot.ty){
+     return Err(format!("invalid type in frame slot {}",slot.name));
+    }
+    locals.insert(slot.id, value.clone());
+   }
+  }
+  if locals.len()!=self.locals.len(){
+   return Err("frame contains an undeclared local".into());
+  }
+  let pending=match self.pending{
+   Some((id,slot))=>Value::Record(BTreeMap::from([
+    (1,Value::U64(id)),
+    (2,slot.map(|n|Value::U64(n as u64)).unwrap_or(Value::Null)),
+   ])),
+   None=>Value::Null,
+  };
+  let frame=Value::Record(BTreeMap::from([
+   (1,Value::U64(self.instance as u64)),
+   (2,Value::U64(self.state as u64)),
+   (3,Value::U64(self.offset as u64)),
+   (4,Value::Record(locals)),
+   (5,pending),
+  ]));
+  encode(&frame).map_err(|e|format!("encode continuation: {e:?}"))
+ }
+ /// Restore a suspended frame against the SAME compiled continuation plan.
+ /// CodeImage version pinning is performed by ucell-coro::Frame and Host.
+ /// The serialized bytes contain no native pointers or borrowed Actor state.
+ pub fn restore(
+  plan:Arc<ContinuationPlan>,bytes:&[u8]
+ )->Result<(Self,RequestOutbox),String>{
+  verify(&plan).map_err(|e|e.0)?;
+  let value=decode(bytes).map_err(|e|format!("decode continuation: {e:?}"))?;
+  let Value::Record(root)=value else{return Err("frame root must be Record".into());};
+  if root.len()!=5{return Err("invalid continuation frame fields".into());}
+  let number=|id:u32|match root.get(&id){
+   Some(Value::U64(n))=>Ok(*n),
+   _=>Err(format!("frame field #{id} must be U64")),
+  };
+  let instance=u32::try_from(number(1)?).map_err(|_|"instance out of range")?;
+  if instance==0{return Err("instance must be nonzero".into());}
+  let state=usize::try_from(number(2)?).map_err(|_|"state out of range")?;
+  let offset=usize::try_from(number(3)?).map_err(|_|"offset out of range")?;
+  let Some(segment)=plan.states.get(state) else{return Err("invalid resume state".into());};
+  if offset>segment.statements.len(){return Err("invalid frame statement offset".into());}
+  let Some(Value::Record(saved))=root.get(&4) else{
+   return Err("frame locals must be canonical Record".into());
+  };
+  let mut locals=HashMap::new();
+  let mut seen=HashSet::new();
+  for (id,value) in saved{
+   let slot=plan.slots.iter().find(|slot|slot.id==*id)
+    .ok_or_else(||format!("unknown frame slot #{id}"))?;
+   if slot.introduced_in as usize>state||!type_matches(value,slot.ty){
+    return Err(format!("out-of-scope or wrong-type frame slot {}",slot.name));
+   }
+   if !seen.insert(slot.name.clone()){return Err("duplicate frame binding".into());}
+   locals.insert(slot.name.clone(),value.clone());
+  }
+  for slot in plan.slots.iter().take(plan.parameter_count){
+   if !locals.contains_key(&slot.name){
+    return Err(format!("missing frame argument {}",slot.name));
+   }
+  }
+  let pending=match root.get(&5){
+   Some(Value::Null)=>None,
+   Some(Value::Record(fields)) if fields.len()==2=>{
+    let Some(Value::U64(id))=fields.get(&1) else{
+     return Err("invalid pending request".into());
+    };
+    let result_slot=match fields.get(&2){
+     Some(Value::Null)=>None,
+     Some(Value::U64(slot))=>Some(u32::try_from(*slot)
+      .map_err(|_|"pending slot out of range")?),
+     _=>return Err("invalid pending result slot".into()),
+    };
+    let Some(wait)=&segment.wait else{return Err("pending frame not at an await".into());};
+    if offset!=segment.statements.len()||
+     *id!=((instance as u64)<<32)|(wait.ordinal as u64)||
+     result_slot!=wait.result_slot{
+     return Err("pending frame doesn't match its await site".into());
+    }
+    Some((*id,result_slot))
+   }
+   _=>return Err("invalid pending frame value".into()),
+  };
+  let outbox=RequestOutbox(Arc::new(Mutex::new(None)));
+  let machine=Self{plan,locals,state,offset,pending,instance,outbox:outbox.clone()};
+  Ok((machine,outbox))
  }
  fn eval(&mut self,expr:&Expr)->Result<Value,String>{
   match expr{
@@ -266,6 +363,40 @@ mod tests{
  use ucellc_continuation::lower;
  use ucell_code_lifetime::CodeImage;
  use ucell_coro::Frame;
+ #[test]
+ fn canonical_waiting_frame_roundtrip_without_pointers(){
+  let ast=parse("async fn work(id:i64)->i64 { let n:i64=await fetch(id); return n; }").unwrap();
+  let Item::Function(function)=&ast.items[0] else{panic!();};
+  let plan=Arc::new(lower(function).unwrap());
+  let (mut machine,outbox)=PlanMachine::new(plan.clone(),19,vec![Value::I64(5)]).unwrap();
+  let mut budget=Budget::new(10);
+  let first=machine.resume(Event::Start,&mut budget);
+  assert_eq!(first,Step::Waiting{request_id:((19u64)<<32)|1});
+  assert!(outbox.take().is_some());
+  let frame=machine.snapshot().unwrap();
+  let (mut restored,outbox)=PlanMachine::restore(plan,&frame).unwrap();
+  assert!(outbox.take().is_none());
+  assert_eq!(restored.snapshot().unwrap(),frame);
+  let result=encode(&Value::I64(12)).unwrap();
+  let completed=restored.resume(Event::Reply{
+   request_id:((19u64)<<32)|1,body:result.clone()
+  },&mut Budget::new(10));
+  assert_eq!(completed,Step::Complete(result));
+ }
+ #[test]
+ fn malformed_waiting_frame_rejected(){
+  let ast=parse("async fn work()->i64 { let n:i64=await read(); return n; }").unwrap();
+  let Item::Function(function)=&ast.items[0] else{panic!();};
+  let plan=Arc::new(lower(function).unwrap());
+  let fake=Value::Record(BTreeMap::from([
+   (1,Value::U64(2)),(2,Value::U64(0)),(3,Value::U64(0)),
+   (4,Value::Record(BTreeMap::new())),
+   (5,Value::Record(BTreeMap::from([
+    (1,Value::U64(999)),(2,Value::U64(1))
+   ])))
+  ]));
+  assert!(PlanMachine::restore(plan,&encode(&fake).unwrap()).is_err());
+ }
  #[test]
  fn nonblocking_await_reply_resume(){
   let ast=parse("async fn work(id:i64)->i64 { let answer:i64=await fetch(id); return answer; }").unwrap();
