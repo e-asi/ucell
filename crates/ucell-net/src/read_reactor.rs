@@ -38,7 +38,7 @@ impl ReadEvent{
 }
 #[derive(Debug)]
 pub enum ReadError{Closed,Full,Io(io::Error)}
-enum Command{Close(u64),Pause(u64),Resume(u64)}
+enum Command{Close(u64),Pause(u64),Resume(u64),StartAccepting}
 struct Shared{
  commands:Mutex<Option<SyncSender<Command>>>,
  stopped:AtomicBool,
@@ -59,6 +59,12 @@ impl ReadHandle{
  /// called after processing Accepted/Data to avoid unbounded backlog.
  pub fn resume(&self,connection:u64)->Result<(),ReadError>{
   self.submit(Command::Resume(connection))
+ }
+ /// Opens the listening gate in a deliberately start-paused Reactor.
+ /// All Actor routing and retry handlers can be published BEFORE this
+ /// command enters the poll thread. It is idempotent.
+ pub fn start_accepting(&self)->Result<(),ReadError>{
+  self.submit(Command::StartAccepting)
  }
  fn submit(&self,command:Command)->Result<(),ReadError>{
   let admitted={
@@ -111,7 +117,7 @@ impl TcpReadReactor{
   address:A,actor:ActorRef<ReadEvent>,
   max_connections:usize,max_chunk:usize,command_capacity:usize
  )->io::Result<Self>{
-  Self::bind_mode(address,actor,max_connections,max_chunk,command_capacity,false)
+  Self::bind_mode(address,actor,max_connections,max_chunk,command_capacity,false,false)
  }
  /// One Actor admission event grants no implicit next-read credit. The
  /// Actor explicitly calls ReadHandle::resume(id) after processing each
@@ -120,11 +126,21 @@ impl TcpReadReactor{
   address:A,actor:ActorRef<ReadEvent>,
   max_connections:usize,max_chunk:usize,command_capacity:usize
  )->io::Result<Self>{
-  Self::bind_mode(address,actor,max_connections,max_chunk,command_capacity,true)
+  Self::bind_mode(address,actor,max_connections,max_chunk,command_capacity,true,false)
+ }
+ /// Start in a listener-paused state. The Host can construct its
+ /// downstream Actor route and retry driver, then explicitly call
+ /// ReadHandle::start_accepting() to publish the complete service.
+ pub fn bind_credit_controlled_paused<A:ToSocketAddrs>(
+  address:A,actor:ActorRef<ReadEvent>,
+  max_connections:usize,max_chunk:usize,command_capacity:usize
+ )->io::Result<Self>{
+  Self::bind_mode(address,actor,max_connections,max_chunk,command_capacity,true,true)
  }
  fn bind_mode<A:ToSocketAddrs>(
   address:A,actor:ActorRef<ReadEvent>,max_connections:usize,
-  max_chunk:usize,command_capacity:usize,credit_controlled:bool
+  max_chunk:usize,command_capacity:usize,
+  credit_controlled:bool,start_paused:bool
  )->io::Result<Self>{
   if max_connections==0||max_chunk==0||max_chunk>MAX_CHUNK||command_capacity==0{
    return Err(io::Error::new(io::ErrorKind::InvalidInput,
@@ -143,7 +159,7 @@ impl TcpReadReactor{
   });
   let cloned=Arc::clone(&shared);
   let worker=thread::spawn(move||run(poll,listener,actor,rx,cloned,
-   max_connections,max_chunk,credit_controlled));
+   max_connections,max_chunk,credit_controlled,start_paused));
   Ok(Self{local,handle:ReadHandle{shared},worker:Some(worker)})
  }
  pub fn local_addr(&self)->SocketAddr{self.local}
@@ -209,7 +225,8 @@ fn close_session(
 fn run(
  mut poll:Poll,mut listener:TcpListener,actor:ActorRef<ReadEvent>,
  rx:Receiver<Command>,shared:Arc<Shared>,
- max_connections:usize,max_chunk:usize,credit_controlled:bool
+ max_connections:usize,max_chunk:usize,
+ credit_controlled:bool,start_paused:bool
 ){
  let mut events=Events::with_capacity(EVENT_BATCH);
  let mut sessions=HashMap::<u64,Connection>::new();
@@ -217,11 +234,20 @@ fn run(
  let mut ready=HashSet::<u64>::new();
  let mut next_id=1u64;
  let mut next_token=1usize;
+ let mut accepting=!start_paused;
  let mut listener_registered=true;
+ if start_paused{
+  if poll.registry().deregister(&mut listener).is_err(){
+   shared.stopped.store(true,Ordering::Release);
+   return;
+  }
+  listener_registered=false;
+ }
  let mut failed_actor=false;
  while !shared.stopped.load(Ordering::Acquire)&&!failed_actor{
   loop{
    match rx.try_recv(){
+    Ok(Command::StartAccepting)=>{accepting=true;}
     Ok(Command::Close(id))=>{
      ready.remove(&id);
      close_session(&poll,&mut token_owner,&mut sessions,id);
@@ -270,10 +296,10 @@ fn run(
   if failed_actor{break;}
   // Pause accept while the session cap is reached instead of accepting
   // and discarding an unbounded number of established sockets.
-  if sessions.len()>=max_connections&&listener_registered{
+  if (!accepting||sessions.len()>=max_connections)&&listener_registered{
    if poll.registry().deregister(&mut listener).is_err(){break;}
    listener_registered=false;
-  }else if sessions.len()<max_connections&&!listener_registered{
+  }else if accepting&&sessions.len()<max_connections&&!listener_registered{
    if poll.registry().register(&mut listener,LISTENER,Interest::READABLE).is_err(){break;}
    listener_registered=true;
   }
@@ -379,7 +405,7 @@ fn run(
   }
  }
  for (_,mut conn) in sessions.drain(){let _=pause(&poll,&mut conn);}
- while let Ok(Command::Close(_))=rx.try_recv(){}
+ while rx.try_recv().is_ok(){}
  shared.stopped.store(true,Ordering::Release);
 }
 #[cfg(test)]
