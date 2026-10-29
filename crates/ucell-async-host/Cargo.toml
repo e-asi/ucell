@@ -11,3 +11,4 @@ ucell-code-lifetime = { path = "../ucell-code-lifetime" }
 ucell-runtime = { path = "../ucell-runtime" }
 ucell-schema = { path = "../ucell-schema" }
 ucellc-continuation = { path = "../ucellc-continuation" }
+ucell-lifecycle = { path = "../ucell-lifecycle" }

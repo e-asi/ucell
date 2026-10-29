@@ -7,6 +7,7 @@ use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::Duration;
 use ucell_async_vm::{AwaitRequest, PlanMachine, RequestOutbox};
 use ucell_code_lifetime::CodeImage;
+use ucell_lifecycle::ImagePin;
 use ucell_coro::{Event, Frame, ResumeError, Step};
 use ucell_runtime::{ActorDecision, ActorRef, Runtime, RuntimeError, SendError};
 use ucell_schema::Value;
@@ -87,11 +88,25 @@ fn wake_self(
         .ok_or(HostError::ActorClosed)?;
     address.try_send(command).map_err(admission)
 }
-/// Starts one continuation on an existing M:N Actor runtime.
-///
-/// The effect callback MUST be nonblocking: submit to an independent I/O
-/// queue and return. Inline ReplyPort.reply is safe because it only enqueues
-/// the completion to be handled in a later Actor turn.
+/// Start a continuation with explicit typed CodeImage residency. A Caller
+/// must obtain the RetainReason::Continuation pin before publishing work.
+pub fn spawn_pinned<F>(
+    runtime: &Runtime,
+    pin: ImagePin,
+    plan: Arc<ContinuationPlan>,
+    instance: u32,
+    arguments: Vec<Value>,
+    mailbox_capacity: usize,
+    reductions_per_turn: u32,
+    effect: F,
+) -> Result<AsyncSession, HostError>
+where F: Fn(AwaitRequest, ReplyPort) + Send + 'static,
+{
+    let code = Arc::clone(pin.code());
+    spawn_inner(runtime, code, Some(pin), plan, instance, arguments,
+        mailbox_capacity, reductions_per_turn, effect)
+}
+/// Starts with a strong CodeImage Arc but no classified residency pin.
 pub fn spawn<F>(
     runtime: &Runtime,
     code: Arc<CodeImage>,
@@ -102,8 +117,23 @@ pub fn spawn<F>(
     reductions_per_turn: u32,
     effect: F,
 ) -> Result<AsyncSession, HostError>
-where
-    F: Fn(AwaitRequest, ReplyPort) + Send + 'static,
+where F: Fn(AwaitRequest, ReplyPort) + Send + 'static,
+{
+    spawn_inner(runtime, code, None, plan, instance, arguments,
+        mailbox_capacity, reductions_per_turn, effect)
+}
+fn spawn_inner<F>(
+    runtime: &Runtime,
+    code: Arc<CodeImage>,
+    residency: Option<ImagePin>,
+    plan: Arc<ContinuationPlan>,
+    instance: u32,
+    arguments: Vec<Value>,
+    mailbox_capacity: usize,
+    reductions_per_turn: u32,
+    effect: F,
+) -> Result<AsyncSession, HostError>
+where F: Fn(AwaitRequest, ReplyPort) + Send + 'static,
 {
     if mailbox_capacity == 0 { return Err(HostError::InvalidCapacity); }
     if reductions_per_turn == 0 { return Err(HostError::InvalidBudget); }
@@ -114,6 +144,7 @@ where
     let self_weak = Arc::clone(&self_address);
     let (terminal_tx, terminal_rx) = mpsc::sync_channel(1);
     let mut live_frame = Some(Frame::new(code, machine));
+    let mut residency = residency;
     let mut completion = Some(terminal_tx);
     let actor = runtime.spawn(mailbox_capacity, move |command: Command, _| {
         let Some(frame) = live_frame.as_ref() else {
@@ -157,6 +188,7 @@ where
             // Destroy guest continuation/drop glue while the associated
             // CodeImage guard is still held by the Frame.
             live_frame.take();
+            residency.take(); // releases classified pin after guest drop glue
             if let Some(tx) = completion.take() { let _ = tx.send(outcome); }
             ActorDecision::Stop
         } else {
@@ -208,6 +240,31 @@ mod tests {
             Value::I64(12));
     }
 
+    #[test]
+    fn suspended_frames_keep_typed_native_code_guard(){
+        use ucell_lifecycle::{ResidencyRegistry,RetainReason};
+        let registry = ResidencyRegistry::new();
+        let id = [3u8;32];
+        registry.register(Arc::new(CodeImage::new(3,id,1,()))).unwrap();
+        let ast = parse("async fn work()->i64 { let n:i64=await wait(); return n; }").unwrap();
+        let Item::Function(f) = &ast.items[0] else { panic!() };
+        let plan = Arc::new(lower(f).unwrap());
+        let runtime = Runtime::new(1, 3).unwrap();
+        let (tx,rx) = mpsc::sync_channel(1);
+        let session = spawn_pinned(&runtime,
+            registry.pin(id,RetainReason::Continuation).unwrap(),
+            plan,7,vec![],16,8,
+            move |request, _port| { tx.send(request).unwrap(); },
+        ).unwrap();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(registry.pins(id),Ok(1));
+        assert!(!registry.reclaim(id));
+        session.cancel().unwrap();
+        assert!(matches!(session.recv_timeout(Duration::from_secs(2)),
+            Err(HostError::Step(_))));
+        assert_eq!(registry.pins(id),Ok(0));
+        assert!(registry.reclaim(id));
+    }
     #[test]
     fn cancellation_is_terminal() {
         let ast = parse("async fn work()->i64 { let n:i64=await wait(); return n; }").unwrap();
