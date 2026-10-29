@@ -17,3 +17,4 @@ ucell-native-async = { path = "../ucell-native-async" }
 ucell-timer = { path = "../ucell-timer" }
 ucell-inbox = { path = "../ucell-inbox" }
 sha2 = "0.10"
+ucell-effects-executor = { path = "../ucell-effects-executor" }

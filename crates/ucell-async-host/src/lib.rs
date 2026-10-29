@@ -18,6 +18,7 @@ use ucell_inbox::{DurableInbox,ActorKey,RequestKey,Admission,Phase};
 use sha2::{Digest,Sha256};
 use std::collections::BTreeMap;
 use ucellc_continuation::ContinuationPlan;
+use ucell_effects_executor::{EffectHandle,SubmitError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostError {
@@ -34,6 +35,8 @@ pub enum HostError {
     MissingOutbox,
     OutboxMismatch,
     EffectPanicked,
+    EffectQueueFull,
+    EffectPoolClosed,
     CheckpointUnavailable,
     DurableUncertain,
     Inbox(String),
@@ -139,7 +142,8 @@ impl DurableExecution{
 /// must NOT be automatically retried after a crash.
 fn deliver_effect<F>(
  frame:&Frame,context:Option<&DurableExecution>,
- request:AwaitRequest,port:ReplyPort,effect:&F,
+ request:AwaitRequest,port:ReplyPort,
+ pool:Option<&EffectHandle>,effect:&Arc<Mutex<F>>,
 )->Result<(),HostError>
 where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
 {
@@ -159,8 +163,27 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
    }
   }
  }
- catch_unwind(AssertUnwindSafe(||effect(request,port)))
-  .map_err(|_|HostError::EffectPanicked)
+ if let Some(pool)=pool{
+  let callback=Arc::clone(effect);
+  let failure=port.clone();
+  pool.try_submit(move||{
+   let result=catch_unwind(AssertUnwindSafe(||{
+    let callback=callback.lock().unwrap_or_else(|p|p.into_inner());
+    (*callback)(request,port);
+   }));
+   if result.is_err(){
+    let _=failure.cancel();
+   }
+  }).map_err(|error|match error{
+   SubmitError::Full=>HostError::EffectQueueFull,
+   SubmitError::Closed=>HostError::EffectPoolClosed,
+  })
+ }else{
+  catch_unwind(AssertUnwindSafe(||{
+   let callback=effect.lock().unwrap_or_else(|p|p.into_inner());
+   (*callback)(request,port)
+  })).map_err(|_|HostError::EffectPanicked)
+ }
 }
 
 trait EffectDrain:Send+'static {
@@ -188,7 +211,7 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
     let (machine,outbox)=NativeMachine::new(Arc::clone(&code),actor,type_id,initial_frame)
         .map_err(HostError::Plan)?;
     spawn_inner_mode(runtime,code,Some(pin),machine,outbox,
-        mailbox_capacity,reductions_per_turn,StartMode::New,None,effect)
+        mailbox_capacity,reductions_per_turn,StartMode::New,None,None,effect)
 }
 pub fn spawn_native<F>(
     runtime:&Runtime,code:Arc<CodeImage>,actor:ActorHandle,type_id:u128,
@@ -199,7 +222,7 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
     let (machine,outbox)=NativeMachine::new(Arc::clone(&code),actor,type_id,initial_frame)
         .map_err(HostError::Plan)?;
     spawn_inner_mode(runtime,code,None,machine,outbox,
-        mailbox_capacity,reductions_per_turn,StartMode::New,None,effect)
+        mailbox_capacity,reductions_per_turn,StartMode::New,None,None,effect)
 }
 /// Start a continuation with explicit typed CodeImage residency. A Caller
 /// must obtain the RetainReason::Continuation pin before publishing work.
@@ -222,7 +245,7 @@ where F: Fn(AwaitRequest, ReplyPort) + Send + 'static,
     let (machine,outbox)=PlanMachine::new(plan,instance,arguments)
         .map_err(HostError::Plan)?;
     spawn_inner_mode(runtime, code, Some(pin), machine, outbox,
-        mailbox_capacity, reductions_per_turn,StartMode::New,None,effect)
+        mailbox_capacity, reductions_per_turn,StartMode::New,None,None,effect)
 }
 /// Starts with a strong CodeImage Arc but no classified residency pin.
 pub fn spawn<F>(
@@ -240,7 +263,7 @@ where F: Fn(AwaitRequest, ReplyPort) + Send + 'static,
     let (machine,outbox)=PlanMachine::new(plan,instance,arguments)
         .map_err(HostError::Plan)?;
     spawn_inner_mode(runtime, code, None, machine, outbox,
-        mailbox_capacity, reductions_per_turn,StartMode::New,None,effect)
+        mailbox_capacity, reductions_per_turn,StartMode::New,None,None,effect)
 }
 /// Durable source continuation: every pending frame and effect intent is
 /// fsynced before the nonblocking effect callback is invoked. The supplied
@@ -257,7 +280,7 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
  let ctx=DurableExecution{inbox,actor,release_id:code.release_id};
  let (machine,outbox)=PlanMachine::new(plan,instance,args).map_err(HostError::Plan)?;
  spawn_inner_mode(runtime,code,Some(pin),machine,outbox,
-  mailbox_capacity,budget,StartMode::New,Some(ctx),effect)
+  mailbox_capacity,budget,StartMode::New,Some(ctx),None,effect)
 }
 /// Same durable barrier for optional native GuestAsyncV1 frames.
 pub fn spawn_durable_native_pinned<F>(
@@ -273,7 +296,65 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
  let (machine,outbox)=NativeMachine::new(Arc::clone(&code),handle,type_id,initial_frame)
   .map_err(HostError::Plan)?;
  spawn_inner_mode(runtime,code,Some(pin),machine,outbox,
-  mailbox_capacity,budget,StartMode::New,Some(ctx),effect)
+  mailbox_capacity,budget,StartMode::New,Some(ctx),None,effect)
+}
+/// Offload a source continuation's external effect callback to a bounded
+/// worker pool. The Actor scheduler only schedules the task; it does not
+/// run potentially blocking user I/O. Backpressure errors are terminal.
+pub fn spawn_pinned_offloaded<F>(
+ runtime:&Runtime,pin:ImagePin,plan:Arc<ContinuationPlan>,
+ instance:u32,arguments:Vec<Value>,mailbox_capacity:usize,
+ reductions_per_turn:u32,pool:EffectHandle,effect:F
+)->Result<AsyncSession,HostError>
+where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
+{
+ if pin.reason()!=RetainReason::Continuation{
+  return Err(HostError::InvalidPinReason);
+ }
+ let code=Arc::clone(pin.code());
+ let (machine,outbox)=PlanMachine::new(plan,instance,arguments)
+  .map_err(HostError::Plan)?;
+ spawn_inner_mode(runtime,code,Some(pin),machine,outbox,mailbox_capacity,
+  reductions_per_turn,StartMode::New,None,Some(pool),effect)
+}
+/// Signed native GuestAsyncV1 with offloaded host effects, retaining the
+/// exact native CodeImage while the effect is outstanding.
+pub fn spawn_native_pinned_offloaded<F>(
+ runtime:&Runtime,pin:ImagePin,actor:ActorHandle,type_id:u128,
+ initial_frame:Vec<u8>,mailbox_capacity:usize,reductions_per_turn:u32,
+ pool:EffectHandle,effect:F
+)->Result<AsyncSession,HostError>
+where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
+{
+ if pin.reason()!=RetainReason::Continuation{
+  return Err(HostError::InvalidPinReason);
+ }
+ let code=Arc::clone(pin.code());
+ let (machine,outbox)=NativeMachine::new(Arc::clone(&code),actor,type_id,initial_frame)
+  .map_err(HostError::Plan)?;
+ spawn_inner_mode(runtime,code,Some(pin),machine,outbox,mailbox_capacity,
+  reductions_per_turn,StartMode::New,None,Some(pool),effect)
+}
+/// Durable variant: both frame and IntentLogged are fsynced BEFORE the
+/// offloaded effect is admitted. Failed admission stays conservatively
+/// uncertain, because recovery cannot assume the external API was untouched.
+pub fn spawn_durable_pinned_offloaded<F>(
+ runtime:&Runtime,pin:ImagePin,actor:ActorKey,inbox:Arc<DurableInbox>,
+ plan:Arc<ContinuationPlan>,instance:u32,arguments:Vec<Value>,
+ mailbox_capacity:usize,reductions_per_turn:u32,
+ pool:EffectHandle,effect:F
+)->Result<AsyncSession,HostError>
+where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
+{
+ if pin.reason()!=RetainReason::Continuation{
+  return Err(HostError::InvalidPinReason);
+ }
+ let code=Arc::clone(pin.code());
+ let durable=DurableExecution{inbox,actor,release_id:code.release_id};
+ let (machine,outbox)=PlanMachine::new(plan,instance,arguments)
+  .map_err(HostError::Plan)?;
+ spawn_inner_mode(runtime,code,Some(pin),machine,outbox,mailbox_capacity,
+  reductions_per_turn,StartMode::New,Some(durable),Some(pool),effect)
 }
 fn spawn_inner_mode<F,M,O>(
     runtime: &Runtime,
@@ -285,6 +366,7 @@ fn spawn_inner_mode<F,M,O>(
     reductions_per_turn: u32,
     start_mode: StartMode,
     durable: Option<DurableExecution>,
+    pool: Option<EffectHandle>,
     effect: F,
 ) -> Result<AsyncSession, HostError>
 where
@@ -304,6 +386,7 @@ where
             .map_err(HostError::Frame)?,
         StartMode::Yielded=>Frame::from_yielded(code,machine),
     };
+    let effect=Arc::new(Mutex::new(effect));
     let mut live_frame = Some(restored);
     let mut residency = residency;
     let mut completion = Some(terminal_tx);
@@ -348,7 +431,7 @@ where
                     match port {
                         None => Some(Err(HostError::ActorClosed)),
                         Some(port) => match deliver_effect(
-                            frame,durable.as_ref(),request,port,&effect
+                            frame,durable.as_ref(),request,port,pool.as_ref(),&effect
                         ){
                             Ok(())=>None,
                             Err(error)=>Some(Err(error)),
@@ -415,7 +498,7 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
         None=>StartMode::New,
     };
     spawn_inner_mode(runtime,code,Some(pin),machine,outbox,
-        mailbox_capacity,reductions_per_turn,mode,None,effect)
+        mailbox_capacity,reductions_per_turn,mode,None,None,effect)
 }
 /// Attach a previously suspended NATIVE frame from its original CodeImage.
 /// The pending ID must originate from the verified saved-frame envelope;
@@ -438,7 +521,7 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
         .map_err(HostError::Plan)?;
     spawn_inner_mode(runtime,code,Some(pin),machine,outbox,
         mailbox_capacity,reductions_per_turn,
-        StartMode::Waiting(pending_request_id),None,effect)
+        StartMode::Waiting(pending_request_id),None,None,effect)
 }
 /// Recover a waiting request from the SAME release and exact saved frame.
 /// Completed responses are queued back to the Actor without dispatching an
@@ -478,7 +561,7 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
  };
  let replay=recover_reply(&context,id,saved_frame)?;
  let session=spawn_inner_mode(runtime,code,Some(pin),machine,outbox,
-  mailbox_capacity,budget,StartMode::Waiting(id),Some(context),effect)?;
+  mailbox_capacity,budget,StartMode::Waiting(id),Some(context),None,effect)?;
  if let Some(bytes)=replay{session.responder().reply(id,bytes)?;}
  Ok(session)
 }
@@ -501,7 +584,7 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
  let (machine,outbox)=NativeMachine::new(Arc::clone(&code),handle,type_id,saved_frame)
   .map_err(HostError::Plan)?;
  let session=spawn_inner_mode(runtime,code,Some(pin),machine,outbox,
-  mailbox_capacity,budget,StartMode::Waiting(request_id),Some(context),effect)?;
+  mailbox_capacity,budget,StartMode::Waiting(request_id),Some(context),None,effect)?;
  if let Some(bytes)=replay{session.responder().reply(request_id,bytes)?;}
  Ok(session)
 }
