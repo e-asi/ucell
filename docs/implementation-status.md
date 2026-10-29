@@ -145,3 +145,22 @@ workers seal command admission before shutdown cleanup.
 All changes are uncompiled and untested by current user request.
 Production TLS, IOCP, distributed ownership, language completeness,
 native ABI testing and benchmark gates remain open.
+
+
+## Current source-only security/correctness checkpoint
+
+Added absolute first-frame/partial-frame timeouts to the one shared
+WireRetryDriver, bounded Accept batches, per-IP active connection
+quotas and acknowledged two-phase Mio listener activation. Server
+shutdown closes its internal read Actor, joins the workers and frees
+all local Wire ingress buffers.
+
+ucell-runtime gained explicit ActorRef close with native-safe lock-free
+message destruction and checked non-reusable ActorId allocation.
+The LLVM async Guest frame identity now includes typed MIR fingerprint,
+Actor type, schema version and function identity. C ABI publication
+checks output region aliasing before copying bytes.
+
+All code committed to feature/runtime-s0, not compiled/tested.
+Production IOCP, TLS identity, distributed durability and complete
+compiler/ownership/upgrade acceptance remain future work.

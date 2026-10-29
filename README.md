@@ -262,3 +262,27 @@ Relevant notes are in docs/host-actor-wire-server.md,
 docs/actor-wire-memory-budgets.md,
 docs/actor-wire-incomplete-budget.md and
 docs/reactor-stop-admission-fence.md.
+
+
+## Recent source work: connection lifetimes, Actor shutdown, LLVM frame v2
+
+ActorWireServer now enforces absolute deadlines for a partial Wire
+frame and for the first complete frame after accepting a peer.
+Per-IP connection limits and a fixed accept-attempt budget protect
+the existing Mio sockets against unfair connection floods.
+Host startup waits for kernel listener-registration confirmation.
+
+The Actor runtime now supports explicit address close, drops queued
+native-owned messages outside its mailbox lock and never reuses an
+overflowed ActorId. The native LLVM GuestAsyncV1 frame fingerprint is
+bound to the signed Actor type and schema identity, while output
+publication rejects overlapping ABI buffers.
+
+Source-only final acceptance targets (NOT EXECUTED):
+
+    cargo test -p ucell-runtime -p ucell-net
+    cargo test -p ucellc-async-mir -p ucellc-async-llvm
+    cargo test -p ucellc-native-async
+
+These changes do not imply a completed or benchmarked production
+Windows IOCP / Linux epoll / distributed networking implementation.

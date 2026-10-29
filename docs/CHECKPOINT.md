@@ -600,3 +600,77 @@ ARB signed packaging, final Linux/Windows ABI and performance acceptance.
 
 Verification policy unchanged: no cargo, clang, tests, sanitizers, fuzz
 or benchmarks executed. PR #1 Draft; all production gates OPEN.
+
+
+## Source checkpoint: bounded TCP lifetime, safe Actor stop and LLVM frame identity
+
+This milestone is on feature/runtime-s0 only; main remains untouched.
+
+1. Bounded TCP peer and frame lifetime:
+   - Every incomplete Wire frame now has a monotonic, ABSOLUTE
+     assembly deadline (default 10s). Sending trickle bytes does
+     not reset it; completing one frame and starting another in the
+     same TCP chunk establishes a new deadline for the new frame.
+   - Accepted peers must deliver their first complete Wire frame
+     within 15s by default. The first-frame clock is independent of
+     downstream mailbox backpressure and the subsequent frame clock.
+   - The ONE shared WireRetryDriver computes nearest timeout across
+     all sessions, so even without queued Actor work it wakes to
+     reclaim incomplete buffers and close offending connections.
+     No per-connection timer thread is created.
+   - The Mio read reactor limits admitted sockets by source IP
+     (ActorWireServer default 64 concurrent sockets per IP, with
+     global session cap 1024). Closed sockets return the IP slot.
+     A bounded 128-accept-attempt budget per turn prevents a stream
+     of rejected peers from starving existing socket I/O.
+   - StartReceipt now confirms the listening socket is actually
+     registered with the Mio kernel poll registry before
+     ActorWireServer::bind returns success; route publication remains
+     two-phase and start-paused.
+   - ActorWireServer has deterministic shutdown, rejecting new
+     ReadEvents, joining its socket/retry threads and clearing
+     queued/partial bytes and pending Close records.
+
+2. Actor process correctness:
+   - ActorRef::close explicitly marks mailbox admission closed,
+     returns a status on first close and preserves terminal reason
+     StopReason::ExplicitClose. In-flight handlers can finish.
+   - Both close and ActorTask termination drop queued message
+     payloads OUTSIDE the mailbox mutex to avoid reentrant native
+     destructor or callback deadlocks during hot upgrade/unload.
+   - Runtime::spawn uses checked atomic ActorId allocation; after
+     exhausting the u64 slot range it fails with ActorIdExhausted,
+     rather than wrapping to a stale Actor address.
+   - Source-only tests cover explicit close under reentrant drop
+     and ID exhaustion.
+
+3. Direct native LLVM async ABI:
+   - Generated native FRAME_ID is now SHA256 domain-separated v2 over
+     verified typed MIR plan, Actor type ID, schema version and
+     qualified function name. Wrong-type/wrong-version suspended
+     frames cannot be accidentally accepted despite identical MIR.
+   - Generated GuestAsyncV1 output publication rejects aliased
+     output descriptors/outcome and overlapping payload memory,
+     validating all regions before copying any bytes.
+   - Output arrays remain borrowed with std::array::from_fn rather
+     than moved, avoiding a new Rust code-generation compile error.
+   - Old plan-only LLVM async frame IDs require explicit version
+     migration; the new digest is an identity guard, NOT a signing
+     or OS memory-isolation proof.
+
+4. Not yet implemented or verified:
+   - NO intermediate build, cargo tests, clang, native Windows/Linux
+     runs, sanitizers, fuzzing or QPS benchmarks executed per the
+     user's source-first policy. All S0/G0-G8 gates remain OPEN.
+   - Production TLS mutual authentication, Windows overlapped IOCP,
+     Linux readiness conformance, distributed owner fencing and
+     durable redelivery remain missing. The current network is
+     still plaintext loopback by default.
+   - Full LLVM nested async CFG, borrow/region ownership proof,
+     native destructor ABI, ARB signing/dependency closure,
+     compiler/stdlib completeness and benchmarking remain P0.
+
+Next work: native IOCP completion and exclusive kernel-write buffers;
+Actor outbound response path and complete request/reply session routing;
+distributed actor epoch/ownership, compiler control-flow and native
+ownership, crash/upgrade/sanitizer acceptance and performance tests.
