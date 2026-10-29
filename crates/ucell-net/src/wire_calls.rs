@@ -93,7 +93,7 @@ impl WireCallBook{
    (pending.result,if timed_out{Err(CallError::Expired)}else{Ok(reply)})
   };
   // User callback/channel Drop executes outside the mutex.
-  let expired=matches!(result,Err(CallError::Expired));
+  let expired=matches!(&result,Err(CallError::Expired));
   let _=notify.send(result);
   if expired{Err(CallError::Expired)}else{Ok(())}
  }

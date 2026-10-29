@@ -440,7 +440,7 @@ fn run(
   }
   // Per-socket WRITE budget preserves fairness while read credits may
   // be withheld. Positive short writes continue until WouldBlock/budget.
-  let mut failed_writes=Vec::new();
+  let mut failed_writes=Vec::<(u64,WriteFailure)>::new();
   for id in std::mem::take(&mut send_ready){
    let Some(conn)=sessions.get_mut(&id) else{continue};
    let mut used=0usize;
@@ -449,7 +449,7 @@ fn run(
     if used>=WRITE_BUDGET{send_ready.insert(id);break;}
     let end=front.offset.saturating_add(WRITE_BUDGET-used).min(front.bytes.len());
     match conn.stream.write(&front.bytes[front.offset..end]){
-     Ok(0)=>{failed_writes.push(id);break;}
+     Ok(0)=>{failed_writes.push((id,WriteFailure::Socket(-1)));break;}
      Ok(n)=>{
       front.offset+=n;used+=n;
       if front.offset==front.bytes.len(){
@@ -460,16 +460,26 @@ fn run(
      }
      Err(error) if error.kind()==io::ErrorKind::WouldBlock=>break,
      Err(error) if error.kind()==io::ErrorKind::Interrupted=>continue,
-     Err(_)=>{failed_writes.push(id);break;}
+     Err(error)=>{
+      failed_writes.push((id,WriteFailure::Socket(error.raw_os_error().unwrap_or(-1))));
+      break;
+     }
     }
    }
    let update=if conn.paused||conn.pending.is_some()||conn.closing{
     pause(&poll,conn)
    }else{arm(&poll,conn)};
-   if update.is_err(){failed_writes.push(id);}
+   if let Err(error)=update{
+    failed_writes.push((id,WriteFailure::Socket(error.raw_os_error().unwrap_or(-1))));
+   }
   }
-  for id in failed_writes{
+  for (id,failure) in failed_writes{
    ready.remove(&id);
+   if let Some(conn)=sessions.get_mut(&id){
+    // Report the real OS failure before the generic socket close drains
+    // any remaining pending work. Each reservation is refunded once.
+    fail_writes(&shared,conn,failure);
+   }
    close_session(&poll,&mut token_owner,&mut sessions,&mut peer_counts,&shared,id);
   }
   if failed_actor{break;}

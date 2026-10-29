@@ -107,7 +107,9 @@ impl ReplyDecoder{
  pub fn feed(&mut self,bytes:&[u8])->Result<Vec<WireReply>,Error>{
   if self.poisoned{return Err(Error::Poisoned);}
   if bytes.len()>64*1024{
-   self.poisoned=true;return Err(Error::TooLarge);
+   self.poisoned=true;
+   self.expected=None;self.prefix_used=0;self.frame.clear();
+   return Err(Error::TooLarge);
   }
   match self.consume(bytes){
    Ok(replies)=>Ok(replies),
