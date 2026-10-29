@@ -180,6 +180,48 @@ mod tests{
   assert!(matches!(result,Err(ref e) if e.kind()==io::ErrorKind::PermissionDenied));
  }
  #[test]
+ fn saturated_downstream_mailbox_recovers_without_reordering_wire_messages(){
+  use std::sync::atomic::{AtomicBool,Ordering};
+  let runtime=Runtime::new(3,8).unwrap();
+  let blocked=Arc::new(AtomicBool::new(true));
+  let allow=Arc::clone(&blocked);
+  let (tx,rx)=mpsc::sync_channel(8);
+  let target=runtime.spawn(1,move|message:WireEnvelope,_|{
+   if message.request_id==1{
+    while allow.load(Ordering::Acquire){
+     std::thread::sleep(Duration::from_millis(1));
+    }
+   }
+   tx.send(message.request_id).unwrap();
+   ActorDecision::Continue
+  }).unwrap();
+  let mut server=ActorWireServer::bind_mailbox(
+   &runtime,"127.0.0.1:0",target,
+   InboundLimits{
+    max_read_chunk:4096,max_pending_frames:8,
+    retry_interval:Duration::from_millis(5),
+    ..InboundLimits::default()
+   }
+  ).unwrap();
+  let mut client=TcpStream::connect(server.local_addr()).unwrap();
+  let mut packet=Vec::new();
+  for id in 1..=3u128{
+   let wire=WireEnvelope{
+    actor_type_id:91,schema_version:1,handler_id:10,request_id:id,
+    arguments:Value::Record(BTreeMap::from([(1,Value::U64(id as u64))])),
+   };
+   packet.extend_from_slice(&wire_frames::encode(&wire).unwrap());
+  }
+  client.write_all(&packet).unwrap();
+  std::thread::sleep(Duration::from_millis(30));
+  blocked.store(false,Ordering::Release);
+  for id in 1..=3u128{
+   assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(),id);
+  }
+  assert!(rx.recv_timeout(Duration::from_millis(30)).is_err());
+  server.shutdown();
+ }
+ #[test]
  fn fully_wired_server_handles_fragmented_frames_without_external_retry_setup(){
   let runtime=Runtime::new(3,8).unwrap();
   let (tx,rx)=mpsc::sync_channel(4);
