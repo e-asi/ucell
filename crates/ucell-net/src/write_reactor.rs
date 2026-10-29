@@ -18,6 +18,7 @@ use ucell_runtime::ActorRef;
 const WAKE:Token=Token(0);
 const MAX_EVENT_BATCH:usize=1024;
 const MAX_WRITE:usize=1024*1024;
+const MAX_BYTES_PER_TURN:usize=256*1024;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct ConnectionId(pub u64);
 #[derive(Debug)]
@@ -323,31 +324,53 @@ fn run(mut poll:Poll,rx:Receiver<Command>,shared:Arc<Shared>,max_conn:usize){
      error=Some(e.raw_os_error().unwrap_or(-1));
     }else{conn.registered=true;}
    }
+   let mut bytes_this_turn=0usize;
+   let mut budget_yield=false;
    while error.is_none(){
     let Some(job)=conn.queued.front_mut() else{break;};
+    if bytes_this_turn>=MAX_BYTES_PER_TURN{
+     budget_yield=true;break;
+    }
     let token=job.token;
     let offset=job.offset;
-    let written=shared.ops.with_buffer(token,|bytes|{
-     if offset>=bytes.len(){Ok(0usize)}
-     else{conn.stream.write(&bytes[offset..])}
+    let available=MAX_BYTES_PER_TURN-bytes_this_turn;
+    // Exactly one short OpToken snapshot per OS write. The immutable
+    // Arc buffer and its CodeImage pin stay live outside the table lock.
+    let transfer=shared.ops.with_buffer(token,|bytes|{
+     let total=bytes.len();
+     if offset>=total{Ok((0usize,total))}
+     else{
+      let end=offset.saturating_add(available).min(total);
+      conn.stream.write(&bytes[offset..end]).map(|n|(n,total))
+     }
     });
-    match written{
-     Ok(Ok(n))=>{
-      if n==0&&offset<shared.ops.with_buffer(token,|buf|buf.len()).unwrap_or(0){
-       error=Some(-1);break;
-      }
+    match transfer{
+     Ok(Ok((n,total)))=>{
+      if n==0&&offset<total{error=Some(-1);break;}
       job.offset+=n;
-      let total=shared.ops.with_buffer(token,|buf|buf.len()).unwrap_or(0);
+      bytes_this_turn+=n;
       if job.offset>=total{
        let finished=conn.queued.pop_front().expect("front exists");
        settle(&shared,finished,IoResult::Bytes(total));
-      }else{break;}
+      }else if bytes_this_turn>=MAX_BYTES_PER_TURN{
+       budget_yield=true;break;
+      }else{
+       // A positive short write is NOT WouldBlock. Continue draining
+       // until the socket reports WouldBlock or our fairness budget.
+       continue;
+      }
      }
      Ok(Err(ref io_error)) if io_error.kind()==io::ErrorKind::WouldBlock=>break,
      Ok(Err(ref io_error)) if io_error.kind()==io::ErrorKind::Interrupted=>continue,
      Ok(Err(io_error))=>{error=Some(io_error.raw_os_error().unwrap_or(-1));break;}
      Err(_)=>{error=Some(-1);break;}
     }
+   }
+   if budget_yield&&error.is_none(){
+    // Explicitly requeue a still-writable connection. Edge-triggered
+    // pollers may not deliver a second WRITABLE event after partial writes.
+    dirty.insert(id);
+    let _=shared.waker.wake();
    }
    if error.is_none()&&conn.queued.is_empty()&&conn.registered{
     // All bytes sent or cancelled; stop requesting continuously-ready
@@ -466,6 +489,30 @@ mod tests{
    IoResult::Bytes(0));
   reactor.shutdown();
   assert!(registry.reclaim(image));
+ }
+ #[test]
+ fn large_write_exceeds_turn_budget_but_still_completes(){
+  let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+  let address=listener.local_addr().unwrap();
+  let client=StdTcpStream::connect(address).unwrap();
+  let (mut server,_)=listener.accept().unwrap();
+  server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+  let mut reactor=TcpWriteReactor::start(4,8,8).unwrap();
+  let (id,ready)=reactor.handle().register(client).unwrap();
+  ready.wait(Duration::from_secs(2)).unwrap();
+  let registry=ResidencyRegistry::new();
+  let release=[87u8;32];
+  registry.register(Arc::new(CodeImage::new(87,release,1,()))).unwrap();
+  let size=MAX_BYTES_PER_TURN+8192;
+  let receipt=reactor.handle().send_pinned(id,vec![0x5A;size],
+   registry.pin(release,RetainReason::NativeIo).unwrap()).unwrap();
+  let mut all=vec![0;size];
+  server.read_exact(&mut all).unwrap();
+  assert!(all.iter().all(|n|*n==0x5A));
+  assert_eq!(receipt.wait(Duration::from_secs(5)).unwrap().unwrap().result,
+   IoResult::Bytes(size));
+  reactor.shutdown();
+  assert!(registry.reclaim(release));
  }
  #[test]
  fn pinned_nonblocking_socket_write_completes_and_releases_code(){
