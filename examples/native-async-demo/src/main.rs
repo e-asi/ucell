@@ -14,7 +14,17 @@ use ucell_schema::{decode,encode,Schema,Value};
 type DemoResult<T>=Result<T,String>;
 fn run()->DemoResult<()>{
  let argv:Vec<String>=env::args().collect();
- if argv.len()!=2{return Err("Usage: native-async-demo GUEST_DLL_OR_SO".into());}
+ if argv.len()!=2&&argv.len()!=3{
+  return Err("Usage: native-async-demo GUEST_DLL_OR_SO [ACTOR_TYPE_ID]".into());
+ }
+ let type_id=if let Some(arg)=argv.get(2){
+  arg.parse::<u128>().map_err(|e|format!("invalid Actor type_id: {e}"))?
+ }else{4444};
+ let initial_frame=if argv.len()==3{
+  encode(&Value::Record(BTreeMap::from([
+   (1,Value::U64(1)),(2,Value::Array(vec![]))
+  ]))).map_err(|e|format!("{e:?}"))?
+ }else{Vec::new()};
  let target=format!("{}-{}",env::consts::ARCH,env::consts::OS);
  let name=if cfg!(windows){"native/async.dll"}else{"native/async.so"};
  let bytes=fs::read(&argv[1]).map_err(|e|e.to_string())?;
@@ -28,12 +38,12 @@ fn run()->DemoResult<()>{
  let manager=ReleaseManager::open(Path::new(&private),
   HashMap::from([("EXAMPLE-ASYNC-ONLY".into(),signing.verifying_key())]),
   target,0,3).map_err(|e|format!("{e:?}"))?;
- let version=manager.prepare(&package,name,1,Schema{type_id:4444,version:1,fields:vec![]})
+ let version=manager.prepare(&package,name,1,Schema{type_id,version:1,fields:vec![]})
   .map_err(|e|format!("prepare: {e:?}"))?;
  manager.activate(version).map_err(|e|format!("activate: {e:?}"))?;
  let runtime=Runtime::new(2,8).map_err(|e|format!("{e:?}"))?;
  let session=manager.spawn_native_async(&runtime,version,
-  ActorHandle{slot:1,generation:1},vec![],32,8,
+  ActorHandle{slot:1,generation:1},initial_frame,32,8,
   move |request,port|{
    let result=match request.callee.as_str(){
     "double"=>{
@@ -58,7 +68,7 @@ fn run()->DemoResult<()>{
  if decode(&result)!=Ok(Value::I64(43)){
   return Err(format!("unexpected native async result: {:?}",decode(&result)));
  }
- println!("signed native GuestAsyncV1: two awaits, mailbox resume, result 43");
+ println!("signed native GuestAsyncV1: two awaits, mailbox resume, result 43, Actor type {type_id}");
  Ok(())
 }
 fn main(){if let Err(err)=run(){eprintln!("{err}");std::process::exit(1);}}
