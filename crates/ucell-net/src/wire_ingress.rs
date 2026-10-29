@@ -2,7 +2,7 @@
 //! Must be driven by ReadEvent messages from a TcpReadReactor constructed
 //! with bind_credit_controlled. A downstream Actor's mailbox is the
 //! backpressure boundary; no external effect executes in this adapter.
-use std::collections::{HashMap,VecDeque};
+use std::collections::{HashMap,HashSet,VecDeque};
 use std::sync::Arc;
 use ucell_app::VersionedActorRef;
 use ucell_runtime::{ActorRef,SendError};
@@ -41,6 +41,7 @@ pub struct WireIngress{
  handle:ReadHandle,
  downstream:Sink,
  sessions:HashMap<u64,Session>,
+ close_pending:HashSet<u64>,
  max_sessions:usize,
  max_pending:usize,
 }
@@ -54,6 +55,7 @@ impl WireIngress{
   }
   Ok(Self{
    handle,downstream:Sink::Mailbox(downstream),sessions:HashMap::new(),
+   close_pending:HashSet::new(),
    max_sessions,max_pending:max_pending_per_connection,
   })
  }
@@ -70,10 +72,48 @@ impl WireIngress{
   }
   Ok(Self{
    handle,downstream:Sink::Versioned(downstream,registry),
-   sessions:HashMap::new(),max_sessions,max_pending:max_pending_per_connection,
+   sessions:HashMap::new(),close_pending:HashSet::new(),max_sessions,max_pending:max_pending_per_connection,
   })
  }
  pub fn connections(&self)->usize{self.sessions.len()}
+ pub fn pending_closes(&self)->usize{self.close_pending.len()}
+ pub fn needs_retry(&self)->bool{
+  !self.close_pending.is_empty()||self.sessions.values()
+   .any(|s|s.closed||!s.credit_outstanding||!s.pending.is_empty())
+ }
+ fn close_or_defer(&mut self,connection:u64){
+  match self.handle.close(connection){
+   Ok(())|Err(ReadError::Closed)=>{},
+   Err(ReadError::Full)|Err(ReadError::Io(_))=>{
+    self.close_pending.insert(connection);
+   }
+  }
+ }
+ /// Must be called periodically by a host timer while needs_retry()
+ /// is true. Covers downstream mailbox Full and a bounded reactor
+ /// command queue temporarily refusing Close/Resume commands.
+ pub fn retry_all(&mut self)->Result<usize,Error>{
+  let closing:Vec<_>=self.close_pending.iter().copied().collect();
+  for id in closing{
+   match self.handle.close(id){
+    Ok(())|Err(ReadError::Closed)=>{self.close_pending.remove(&id);},
+    Err(ReadError::Full)|Err(ReadError::Io(_))=>{},
+   }
+  }
+  let retry:Vec<_>=self.sessions.iter()
+   .filter(|(_,s)|s.closed||!s.credit_outstanding||!s.pending.is_empty())
+   .map(|(id,_)|*id).collect();
+  let mut blocked=0;
+  for id in retry{
+   match self.retry(id){
+    Ok(Admission::Backpressured)=>blocked+=1,
+    Ok(Admission::Armed|Admission::Closed)=>{},
+    Err(Error::Reactor(ReadError::Full))=>blocked+=1,
+    Err(error)=>return Err(error),
+   }
+  }
+  Ok(blocked+self.close_pending.len())
+ }
  pub fn pending(&self,connection:u64)->Option<usize>{
   self.sessions.get(&connection).map(|s|s.pending.len())
  }
@@ -85,7 +125,7 @@ impl WireIngress{
    ReadEvent::Accepted{connection,..}=>{
     if self.sessions.contains_key(&connection){return Err(Error::DuplicateConnection);}
     if self.sessions.len()>=self.max_sessions{
-     let _=self.handle.close(connection);
+     self.close_or_defer(connection);
      return Err(Error::Capacity);
     }
     self.sessions.insert(connection,Session{
@@ -95,26 +135,26 @@ impl WireIngress{
     self.retry(connection)
    }
    ReadEvent::Data{connection,bytes}=>{
-    let frames={
+    let parsed={
      let session=self.sessions.get_mut(&connection).ok_or(Error::UnknownConnection)?;
      if session.closed||!session.credit_outstanding{
       return Err(Error::UnknownConnection);
      }
      session.credit_outstanding=false;
-     match session.decoder.feed(&bytes){
-      Ok(frames)=>frames,
-      Err(error)=>{
-       // The frame prefix was invalid. No more bytes can be trusted.
-       let _=self.handle.close(connection);
-       self.sessions.remove(&connection);
-       return Err(Error::Frame(error));
-      }
+     session.decoder.feed(&bytes)
+    };
+    let frames=match parsed{
+     Ok(frames)=>frames,
+     Err(error)=>{
+      self.close_or_defer(connection);
+      self.sessions.remove(&connection);
+      return Err(Error::Frame(error));
      }
     };
     let session=self.sessions.get_mut(&connection).ok_or(Error::UnknownConnection)?;
     if session.pending.len().checked_add(frames.len())
       .is_none_or(|n|n>self.max_pending){
-     let _=self.handle.close(connection);
+     self.close_or_defer(connection);
      self.sessions.remove(&connection);
      return Err(Error::Capacity);
     }
@@ -151,7 +191,7 @@ impl WireIngress{
      return Ok(Admission::Backpressured);
     }
     Err(SendError::Closed(_)|SendError::RuntimeStopped(_))=>{
-     let _=self.handle.close(connection);
+     self.close_or_defer(connection);
      self.sessions.remove(&connection);
      return Err(Error::DownstreamClosed);
     }
@@ -270,6 +310,19 @@ mod tests{
   };
   assert_eq!(state.get(&1),Some(&Value::I64(14)));
   assert_eq!(state.get(&2),Some(&Value::Bool(true)));
+  server.shutdown();
+ }
+ #[test]
+ fn retry_all_is_idle_when_every_connection_has_a_credit(){
+  let runtime=Runtime::new(2,8).unwrap();
+  let target=runtime.spawn(16,|_frame:WireEnvelope,_|ActorDecision::Continue).unwrap();
+  let read_actor=runtime.spawn(16,|_event:ReadEvent,_|ActorDecision::Continue).unwrap();
+  let mut server=crate::read_reactor::TcpReadReactor::bind_credit_controlled(
+   "127.0.0.1:0",read_actor,4,1024,8
+  ).unwrap();
+  let mut ingress=WireIngress::new(server.handle(),target,4,32).unwrap();
+  assert_eq!(ingress.retry_all().unwrap(),0);
+  assert!(!ingress.needs_retry());
   server.shutdown();
  }
  #[test]
