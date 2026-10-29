@@ -1,8 +1,7 @@
 //! Generation-tagged I/O operation and pinned buffer lifecycle.
 //! Abstract protocol only: OS-specific IOCP/epoll submission is pending.
 //! Cancellation requests NEVER free an in-flight buffer until completion.
-use std::pin::Pin;
-use std::sync::{Mutex,MutexGuard};
+use std::sync::{Arc,Mutex,MutexGuard};
 use ucell_lifecycle::{ImagePin,RetainReason};
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct OpToken{pub slot:u64,pub generation:u64}
@@ -14,7 +13,7 @@ pub enum IoResult{Bytes(usize),Cancelled,Failed(i32)}
 pub struct Completion{pub result:IoResult,pub cancel_requested:bool}
 struct Slot{
  generation:u64,
- buffer:Option<Pin<Box<[u8]>>>,
+ buffer:Option<Arc<[u8]>>,
  code_pin:Option<ImagePin>,
  cancel_requested:bool,
 }
@@ -44,7 +43,9 @@ impl OperationTable{
  fn begin_internal(&self,bytes:Vec<u8>,pin:Option<ImagePin>)->Result<OpToken,OpError>{
   let mut table=lock(&self.table);
   if table.active>=self.capacity{return Err(OpError::Capacity);}
-  let buffer=Box::into_pin(bytes.into_boxed_slice());
+  // Arc<[u8]> is an immutable, stable allocation for synchronous
+  // nonblocking write calls, and can be retained outside the table mutex.
+  let buffer:Arc<[u8]>=Arc::from(bytes.into_boxed_slice());
   let (slot,generation)=if let Some(&slot)=table.free.last(){
    // Do not pop the free index if generation increment fails.
    let next=table.slots[slot].generation.checked_add(1).ok_or(OpError::Capacity)?;
@@ -89,10 +90,18 @@ impl OperationTable{
  pub fn with_buffer<R>(
   &self,token:OpToken,inspect:impl FnOnce(&[u8])->R
  )->Result<R,OpError>{
-  let mut table=lock(&self.table);
-  let entry=Self::get(&mut table,token)?;
-  let bytes=entry.buffer.as_ref().ok_or(OpError::NotReady)?;
-  Ok(inspect(bytes.as_ref().get_ref()))
+  let (bytes,pin)={
+   let mut table=lock(&self.table);
+   let entry=Self::get(&mut table,token)?;
+   let bytes=Arc::clone(entry.buffer.as_ref().ok_or(OpError::NotReady)?);
+   // Completion may race with an OS write that is still using a byte
+   // slice. Keep BOTH bytes and native CodeImage alive until the
+   // closure returns, independently of the operation-table state.
+   (bytes,entry.code_pin.clone())
+  };
+  let result=inspect(&bytes);
+  drop(pin);
+  Ok(result)
  }
  /// Only a confirmed OS completion may reclaim the buffer.
  /// Duplicate, late, or recycled-slot completions are rejected.
@@ -139,6 +148,41 @@ mod tests{
   table.complete(token,IoResult::Cancelled).unwrap();
   assert_eq!(images.pins(id),Ok(0));
   assert!(images.reclaim(id));
+ }
+ #[test]
+ fn nonblocking_buffer_access_does_not_hold_global_table_lock(){
+  let ops=OperationTable::new(1);
+  let first=ops.begin(vec![7,8,9]).unwrap();
+  let copied=ops.with_buffer(first,|bytes|{
+   // A reentrant complete would have deadlocked when inspect() was
+   // invoked under the global operation table mutex.
+   assert_eq!(ops.complete(first,IoResult::Bytes(3)).unwrap().result,
+    IoResult::Bytes(3));
+   bytes.to_vec()
+  }).unwrap();
+  assert_eq!(copied,vec![7,8,9]);
+  assert_eq!(ops.active(),0);
+ }
+ #[test]
+ fn code_pin_survives_a_completion_race_during_buffer_use(){
+  use std::sync::Arc;
+  use ucell_code_lifetime::CodeImage;
+  use ucell_lifecycle::ResidencyRegistry;
+  let registry=ResidencyRegistry::new();
+  let release=[41u8;32];
+  registry.register(Arc::new(CodeImage::new(41,release,1,()))).unwrap();
+  let ops=OperationTable::new(1);
+  let token=ops.begin_pinned(vec![1,2,3],
+   registry.pin(release,RetainReason::NativeIo).unwrap()).unwrap();
+  let byte=ops.with_buffer(token,|bytes|{
+   ops.complete(token,IoResult::Bytes(3)).unwrap();
+   assert_eq!(registry.pins(release),Ok(1));
+   assert!(!registry.reclaim(release));
+   bytes[0]
+  }).unwrap();
+  assert_eq!(byte,1);
+  assert_eq!(registry.pins(release),Ok(0));
+  assert!(registry.reclaim(release));
  }
  #[test]
  fn cancellation_does_not_free_buffer(){
