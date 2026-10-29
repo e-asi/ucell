@@ -14,10 +14,10 @@ const MAGIC:&[u8;8]=b"UCELINBX";
 const DOMAIN:&[u8]=b"UCELL-ACTOR-INBOX-v1\0";
 const MAX_LOG:usize=64*1024*1024;
 const MAX_PAYLOAD:usize=1024*1024;
-const FIXED:usize=8+8+8+8+16+32+32+1+4;
+const FIXED:usize=8+8+16+8+16+32+32+1+4;
 const DIGEST:usize=32;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
-pub struct ActorKey{pub slot:u64,pub generation:u64}
+pub struct ActorKey{pub durable_id:u128,pub incarnation:u64}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct RequestKey{pub actor:ActorKey,pub request_id:u128}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -103,21 +103,24 @@ impl DurableInbox{
     return Err(Error::Corrupt);
    }
    let key=RequestKey{
-    actor:ActorKey{slot:read_u64(16..24)?,generation:read_u64(24..32)?},
-    request_id:u128::from_le_bytes(head[32..48].try_into().map_err(|_|Error::Corrupt)?),
+    actor:ActorKey{
+     durable_id:u128::from_le_bytes(head[16..32].try_into().map_err(|_|Error::Corrupt)?),
+     incarnation:read_u64(32..40)?
+    },
+    request_id:u128::from_le_bytes(head[40..56].try_into().map_err(|_|Error::Corrupt)?),
    };
-   let release_id:[u8;32]=head[48..80].try_into().map_err(|_|Error::Corrupt)?;
-   let request_fingerprint:[u8;32]=head[80..112].try_into().map_err(|_|Error::Corrupt)?;
-   let phase=Phase::decode(head[112])?;
-   let size=u32::from_le_bytes(head[113..117].try_into().map_err(|_|Error::Corrupt)?) as usize;
+   let release_id:[u8;32]=head[56..88].try_into().map_err(|_|Error::Corrupt)?;
+   let request_fingerprint:[u8;32]=head[88..120].try_into().map_err(|_|Error::Corrupt)?;
+   let phase=Phase::decode(head[120])?;
+   let size=u32::from_le_bytes(head[121..125].try_into().map_err(|_|Error::Corrupt)?) as usize;
    let payload_end=head_end.checked_add(size).ok_or(Error::Corrupt)?;
    let end=payload_end.checked_add(DIGEST).ok_or(Error::Corrupt)?;
    if size>MAX_PAYLOAD||end>bytes.len()||key.request_id==0||
-    key.actor.slot==0||key.actor.generation==0{
+    key.actor.durable_id==0||key.actor.incarnation==0{
     return Err(Error::Corrupt);
    }
    let expected=digest(&previous,&bytes[offset..payload_end]);
-   if bytes[payload_end..end]!=expected{return Err(Error::Corrupt);}
+   if &bytes[payload_end..end]!=expected.as_slice(){return Err(Error::Corrupt);}
    let payload=&bytes[head_end..payload_end];
    match phase{
     Phase::Prepared=>{
@@ -166,8 +169,8 @@ impl DurableInbox{
   let mut bytes=Vec::with_capacity(FIXED+payload.len()+DIGEST);
   bytes.extend_from_slice(MAGIC);
   bytes.extend_from_slice(&sequence.to_le_bytes());
-  bytes.extend_from_slice(&key.actor.slot.to_le_bytes());
-  bytes.extend_from_slice(&key.actor.generation.to_le_bytes());
+  bytes.extend_from_slice(&key.actor.durable_id.to_le_bytes());
+  bytes.extend_from_slice(&key.actor.incarnation.to_le_bytes());
   bytes.extend_from_slice(&key.request_id.to_le_bytes());
   bytes.extend_from_slice(&entry.release_id);
   bytes.extend_from_slice(&entry.request_fingerprint);
@@ -263,7 +266,7 @@ mod tests{
   let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
   std::env::temp_dir().join(format!("ucell-inbox-{}-{nonce}",std::process::id()))
  }
- fn key()->RequestKey{RequestKey{actor:ActorKey{slot:2,generation:1},request_id:37}}
+ fn key()->RequestKey{RequestKey{actor:ActorKey{durable_id:0x2001,incarnation:1},request_id:37}}
  #[test]
  fn durable_prepare_intent_and_commit_replay(){
   let path=path();

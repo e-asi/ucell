@@ -1,6 +1,6 @@
 # Durable Actor request inbox (append-only local prototype)
 
-ucell-inbox records per-Actor-generation request IDs and immutable canonical
+ucell-inbox records per-durable-Actor-ID + incarnation request IDs and immutable canonical
 suspended continuation frames. The journal uses a hash-linked sequence with
 write_all + sync_all before exposing a state transition. Records are bounded
 to 1 MiB; the journal has a 64 MiB cap and fails closed on truncation,
@@ -33,3 +33,10 @@ A production implementation needs durable release pinning, retention,
 compaction, OS hardening, metrics, and integration with Actor crash restart.
 
 Source only; no compilation or tests performed.
+
+The persistent ActorKey uses a caller-managed stable u128 durable_id and
+monotonic incarnation u64, NOT the process-local Runtime ActorId slot.
+The Host must obtain and fence this identity from an authoritative durable
+owner/cluster directory; creating an arbitrary stable ID is not sufficient
+to prove distributed ownership. Journal v1 keys are not interoperable with
+previous experimental slot-based drafts.
