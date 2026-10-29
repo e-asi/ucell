@@ -9,6 +9,8 @@ use ucell_runtime::{ActorRef,SendError};
 use ucell_wire::{WireEnvelope,WireRegistry};
 use crate::read_reactor::{ReadError,ReadEvent,ReadHandle};
 use crate::wire_frames::{WireDecoder,self};
+const DEFAULT_PER_CONNECTION_BYTES:usize=2*ucell_wire::MAX_FRAME;
+const DEFAULT_TOTAL_QUEUED_BYTES:usize=32*ucell_wire::MAX_FRAME;
 
 #[derive(Debug)]
 pub enum Error{
@@ -19,7 +21,8 @@ pub enum Error{
 pub enum Admission{Armed,Backpressured,Closed}
 struct Session{
  decoder:WireDecoder,
- pending:VecDeque<WireEnvelope>,
+ pending:VecDeque<(WireEnvelope,usize)>,
+ queued_bytes:usize,
  /// True iff exactly one explicit read credit has been admitted since
  /// the preceding Accepted/Data event.
  credit_outstanding:bool,
@@ -44,6 +47,9 @@ pub struct WireIngress{
  close_pending:HashSet<u64>,
  max_sessions:usize,
  max_pending:usize,
+ max_connection_bytes:usize,
+ max_total_bytes:usize,
+ queued_bytes:usize,
 }
 impl WireIngress{
  pub fn new(
@@ -57,6 +63,8 @@ impl WireIngress{
    handle,downstream:Sink::Mailbox(downstream),sessions:HashMap::new(),
    close_pending:HashSet::new(),
    max_sessions,max_pending:max_pending_per_connection,
+   max_connection_bytes:DEFAULT_PER_CONNECTION_BYTES,
+   max_total_bytes:DEFAULT_TOTAL_QUEUED_BYTES,queued_bytes:0,
   })
  }
  /// Direct path into a versioned hot-upgradable Actor. The captured
@@ -73,7 +81,28 @@ impl WireIngress{
   Ok(Self{
    handle,downstream:Sink::Versioned(downstream,registry),
    sessions:HashMap::new(),close_pending:HashSet::new(),max_sessions,max_pending:max_pending_per_connection,
+   max_connection_bytes:DEFAULT_PER_CONNECTION_BYTES,
+   max_total_bytes:DEFAULT_TOTAL_QUEUED_BYTES,queued_bytes:0,
   })
+ }
+ /// Configure the maximum count of decoded queued Wire BYTES.
+ /// Incomplete frame decoder storage is tracked separately.
+ pub fn with_memory_limits(
+  mut self,per_connection_bytes:usize,total_bytes:usize
+ )->Result<Self,Error>{
+  if per_connection_bytes==0||total_bytes==0||
+     per_connection_bytes>total_bytes||!self.sessions.is_empty(){
+   return Err(Error::Capacity);
+  }
+  self.max_connection_bytes=per_connection_bytes;
+  self.max_total_bytes=total_bytes;
+  Ok(self)
+ }
+ pub fn queued_bytes(&self)->usize{self.queued_bytes}
+ fn remove_session(&mut self,id:u64)->Option<Session>{
+  let session=self.sessions.remove(&id)?;
+  self.queued_bytes-=session.queued_bytes;
+  Some(session)
  }
  pub fn connections(&self)->usize{self.sessions.len()}
  pub fn pending_closes(&self)->usize{self.close_pending.len()}
@@ -137,7 +166,7 @@ impl WireIngress{
      return Err(Error::Capacity);
     }
     self.sessions.insert(connection,Session{
-     decoder:WireDecoder::new(),pending:VecDeque::new(),
+     decoder:WireDecoder::new(),pending:VecDeque::new(),queued_bytes:0,
      credit_outstanding:false,closed:false,
     });
     self.retry(connection)
@@ -155,18 +184,36 @@ impl WireIngress{
      Ok(frames)=>frames,
      Err(error)=>{
       self.close_or_defer(connection);
-      self.sessions.remove(&connection);
+      self.remove_session(connection);
       return Err(Error::Frame(error));
      }
     };
-    let session=self.sessions.get_mut(&connection).ok_or(Error::UnknownConnection)?;
-    if session.pending.len().checked_add(frames.len())
-      .is_none_or(|n|n>self.max_pending){
+    // Account for actual canonical payload bytes, not just message count.
+    let mut sized=Vec::with_capacity(frames.len());
+    let mut added=0usize;
+    for frame in frames{
+     let bytes=ucell_wire::encode(&frame).map_err(|error|
+      Error::Frame(wire_frames::Error::InvalidWire(error))
+     )?.len();
+     added=added.checked_add(bytes).ok_or(Error::Capacity)?;
+     sized.push((frame,bytes));
+    }
+    let session=self.sessions.get(&connection).ok_or(Error::UnknownConnection)?;
+    let over=session.pending.len().checked_add(sized.len())
+      .is_none_or(|n|n>self.max_pending)||
+     session.queued_bytes.checked_add(added)
+      .is_none_or(|n|n>self.max_connection_bytes)||
+     self.queued_bytes.checked_add(added)
+      .is_none_or(|n|n>self.max_total_bytes);
+    if over{
      self.close_or_defer(connection);
-     self.sessions.remove(&connection);
+     self.remove_session(connection);
      return Err(Error::Capacity);
     }
-    session.pending.extend(frames);
+    let session=self.sessions.get_mut(&connection).ok_or(Error::UnknownConnection)?;
+    session.pending.extend(sized);
+    session.queued_bytes+=added;
+    self.queued_bytes+=added;
     self.retry(connection)
    }
    ReadEvent::Closed{connection,..}=>{
@@ -177,7 +224,7 @@ impl WireIngress{
     session.credit_outstanding=false;
     // A partial final frame is a protocol error, not a complete message.
     if !session.decoder.is_idle(){
-     self.sessions.remove(&connection);
+     self.remove_session(connection);
      return Err(Error::Frame(wire_frames::Error::InvalidWire(
       ucell_wire::Error::Truncated
      )));
@@ -196,18 +243,22 @@ impl WireIngress{
    // borrow when a session needs to be closed/replaced.
    let frame=self.sessions.get_mut(&connection)
     .and_then(|session|session.pending.pop_front());
-   let Some(frame)=frame else{break};
+   let Some((frame,bytes))=frame else{break};
    match self.downstream.try_send(frame){
-    Ok(())=>{},
+    Ok(())=>{
+     self.sessions.get_mut(&connection).expect("session owned")
+      .queued_bytes-=bytes;
+     self.queued_bytes-=bytes;
+    }
     Err(SendError::Full(frame))=>{
      self.sessions.get_mut(&connection).expect("session owned")
-      .pending.push_front(frame);
+      .pending.push_front((frame,bytes));
      return Ok(Admission::Backpressured);
     }
     Err(SendError::Closed(_)|SendError::RuntimeStopped(_))=>{
      // Release the session and any owned frame bytes BEFORE attempting
      // to submit a reactor Close command.
-     self.sessions.remove(&connection);
+     self.remove_session(connection);
      self.close_or_defer(connection);
      return Err(Error::DownstreamClosed);
     }
@@ -215,7 +266,7 @@ impl WireIngress{
   }
   let session=self.sessions.get(&connection).expect("session owned");
   if session.closed{
-   self.sessions.remove(&connection);
+   self.remove_session(connection);
    return Ok(Admission::Closed);
   }
   if !session.credit_outstanding{
@@ -231,7 +282,7 @@ impl WireIngress{
  /// is bounded/nonblocking and may return Full; callers can retry it.
  pub fn close(&mut self,connection:u64)->Result<(),Error>{
   self.handle.close(connection).map_err(Error::Reactor)?;
-  self.sessions.remove(&connection);
+  self.remove_session(connection);
   Ok(())
  }
 }
@@ -328,6 +379,52 @@ mod tests{
   };
   assert_eq!(state.get(&1),Some(&Value::I64(14)));
   assert_eq!(state.get(&2),Some(&Value::Bool(true)));
+  server.shutdown();
+ }
+ #[test]
+ fn pending_wire_byte_charge_is_returned_when_actor_accepts(){
+  let runtime=Runtime::new(2,8).unwrap();
+  let (tx,rx)=mpsc::sync_channel(2);
+  let target=runtime.spawn(2,move|message:WireEnvelope,_|{
+   tx.send(message).unwrap();ActorDecision::Continue
+  }).unwrap();
+  let source=runtime.spawn(8,|_event:ReadEvent,_|ActorDecision::Continue).unwrap();
+  let mut server=crate::read_reactor::TcpReadReactor::bind_credit_controlled_paused(
+   "127.0.0.1:0",source,2,512,4
+  ).unwrap();
+  let frame=wire(55);
+  let bytes=ucell_wire::encode(&frame).unwrap().len();
+  let mut ingress=WireIngress::new(server.handle(),target,2,2)
+   .unwrap().with_memory_limits(bytes,bytes*2).unwrap();
+  ingress.sessions.insert(9,Session{
+   decoder:WireDecoder::new(),
+   pending:VecDeque::from([(frame.clone(),bytes)]),queued_bytes:bytes,
+   credit_outstanding:false,closed:true,
+  });
+  ingress.queued_bytes=bytes;
+  assert_eq!(ingress.retry(9).unwrap(),Admission::Closed);
+  assert_eq!(ingress.queued_bytes(),0);
+  assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),frame);
+  server.shutdown();
+ }
+ #[test]
+ fn wire_byte_limit_rejects_oversized_decoded_pending_message(){
+  let runtime=Runtime::new(2,8).unwrap();
+  let target=runtime.spawn(4,|_message:WireEnvelope,_|ActorDecision::Continue).unwrap();
+  let source=runtime.spawn(4,|_event:ReadEvent,_|ActorDecision::Continue).unwrap();
+  let mut server=crate::read_reactor::TcpReadReactor::bind_credit_controlled_paused(
+   "127.0.0.1:0",source,2,1024,4
+  ).unwrap();
+  let mut ingress=WireIngress::new(server.handle(),target,2,4)
+   .unwrap().with_memory_limits(8,16).unwrap();
+  let id=9;
+  let peer="127.0.0.1:1000".parse().unwrap();
+  assert!(ingress.on_event(ReadEvent::Accepted{connection:id,peer}).is_ok());
+  assert!(matches!(ingress.on_event(ReadEvent::Data{
+   connection:id,bytes:wire_frames::encode(&wire(101)).unwrap()
+  }),Err(Error::Capacity)));
+  assert_eq!(ingress.connections(),0);
+  assert_eq!(ingress.queued_bytes(),0);
   server.shutdown();
  }
  #[test]
