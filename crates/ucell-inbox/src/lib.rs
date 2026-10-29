@@ -1,0 +1,300 @@
+//! A bounded append-only, hash-chained, locally durable Actor request inbox.
+//! This is NOT exactly-once execution or protected against filesystem rollback.
+//! The IntentLogged state is deliberately uncertain after a crash: the Host
+//! MUST NOT replay the external effect without an external idempotency proof.
+use std::collections::HashMap;
+use std::fs::{File,OpenOptions};
+use std::io::{self,Read,Seek,SeekFrom,Write};
+use std::path::Path;
+use std::sync::{Mutex,MutexGuard};
+use sha2::{Digest,Sha256};
+use ucell_schema::{decode,Value};
+
+const MAGIC:&[u8;8]=b"UCELINBX";
+const DOMAIN:&[u8]=b"UCELL-ACTOR-INBOX-v1\0";
+const MAX_LOG:usize=64*1024*1024;
+const MAX_PAYLOAD:usize=1024*1024;
+const FIXED:usize=8+8+8+8+16+32+32+1+4;
+const DIGEST:usize=32;
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
+pub struct ActorKey{pub slot:u64,pub generation:u64}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
+pub struct RequestKey{pub actor:ActorKey,pub request_id:u128}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Phase{Prepared=1,IntentLogged=2,Committed=3}
+impl Phase{
+ fn decode(byte:u8)->Result<Self,Error>{
+  match byte{1=>Ok(Self::Prepared),2=>Ok(Self::IntentLogged),
+   3=>Ok(Self::Committed),_=>Err(Error::Corrupt)}
+ }
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Entry{
+ pub release_id:[u8;32],
+ pub request_fingerprint:[u8;32],
+ pub phase:Phase,
+ pub frame:Vec<u8>,
+ pub response:Option<Vec<u8>>,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum Admission{
+ New,
+ Prepared,
+ /// An effect MAY have happened. Do not repeat it automatically.
+ Uncertain,
+ Committed(Vec<u8>),
+}
+#[derive(Debug)]
+pub enum Error{
+ Io(io::Error),Corrupt,Capacity,Invalid,Conflict,State,Poisoned,
+}
+impl From<io::Error> for Error{fn from(e:io::Error)->Self{Self::Io(e)}}
+fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
+ m.lock().unwrap_or_else(|p|p.into_inner())
+}
+fn digest(prev:&[u8;32],data:&[u8])->[u8;32]{
+ let mut sha=Sha256::new();
+ sha.update(DOMAIN);sha.update(prev);sha.update(data);sha.finalize().into()
+}
+fn valid_payload(input:&[u8],require_record:bool)->bool{
+ if input.len()>MAX_PAYLOAD{return false;}
+ let Ok(value)=decode(input) else{return false;};
+ !require_record||matches!(value,Value::Record(_))
+}
+fn admission(entry:&Entry)->Admission{
+ match entry.phase{
+  Phase::Prepared=>Admission::Prepared,
+  Phase::IntentLogged=>Admission::Uncertain,
+  Phase::Committed=>Admission::Committed(entry.response.clone().unwrap_or_default()),
+ }
+}
+struct JournalState{
+ file:File,
+ entries:HashMap<RequestKey,Entry>,
+ last_digest:[u8;32],
+ sequence:u64,
+ size:usize,
+ poisoned:bool,
+}
+pub struct DurableInbox{inner:Mutex<JournalState>}
+impl DurableInbox{
+ /// Single Runtime owner only. Another process must not share the same
+ /// journal without an external OS/cluster fencing lock.
+ pub fn open(path:&Path)->Result<Self,Error>{
+  let mut file=OpenOptions::new().create(true).read(true).append(true).open(path)?;
+  if !file.metadata()?.is_file(){return Err(Error::Invalid);}
+  if file.metadata()?.len()>MAX_LOG as u64{return Err(Error::Capacity);}
+  file.seek(SeekFrom::Start(0))?;
+  let mut bytes=Vec::new();
+  file.read_to_end(&mut bytes)?;
+  let mut entries=HashMap::new();
+  let mut offset=0usize;
+  let mut sequence=0u64;
+  let mut previous=[0u8;32];
+  while offset<bytes.len(){
+   let head_end=offset.checked_add(FIXED).ok_or(Error::Corrupt)?;
+   let Some(head)=bytes.get(offset..head_end) else{return Err(Error::Corrupt);};
+   if &head[..8]!=MAGIC{return Err(Error::Corrupt);}
+   let read_u64=|span:std::ops::Range<usize>|->Result<u64,Error>{
+    Ok(u64::from_le_bytes(head[span].try_into().map_err(|_|Error::Corrupt)?))
+   };
+   let seq=read_u64(8..16)?;
+   if seq!=sequence.checked_add(1).ok_or(Error::Corrupt)?{
+    return Err(Error::Corrupt);
+   }
+   let key=RequestKey{
+    actor:ActorKey{slot:read_u64(16..24)?,generation:read_u64(24..32)?},
+    request_id:u128::from_le_bytes(head[32..48].try_into().map_err(|_|Error::Corrupt)?),
+   };
+   let release_id:[u8;32]=head[48..80].try_into().map_err(|_|Error::Corrupt)?;
+   let request_fingerprint:[u8;32]=head[80..112].try_into().map_err(|_|Error::Corrupt)?;
+   let phase=Phase::decode(head[112])?;
+   let size=u32::from_le_bytes(head[113..117].try_into().map_err(|_|Error::Corrupt)?) as usize;
+   let payload_end=head_end.checked_add(size).ok_or(Error::Corrupt)?;
+   let end=payload_end.checked_add(DIGEST).ok_or(Error::Corrupt)?;
+   if size>MAX_PAYLOAD||end>bytes.len()||key.request_id==0||
+    key.actor.slot==0||key.actor.generation==0{
+    return Err(Error::Corrupt);
+   }
+   let expected=digest(&previous,&bytes[offset..payload_end]);
+   if bytes[payload_end..end]!=expected{return Err(Error::Corrupt);}
+   let payload=&bytes[head_end..payload_end];
+   match phase{
+    Phase::Prepared=>{
+     if entries.contains_key(&key)||release_id==[0;32]||
+      !valid_payload(payload,true){return Err(Error::Corrupt);}
+     entries.insert(key,Entry{
+      release_id,request_fingerprint,phase,frame:payload.to_vec(),
+      response:None,
+     });
+    }
+    Phase::IntentLogged=>{
+     if !payload.is_empty(){return Err(Error::Corrupt);}
+     let previous=entries.get_mut(&key).ok_or(Error::Corrupt)?;
+     if previous.phase!=Phase::Prepared||
+      previous.release_id!=release_id||
+      previous.request_fingerprint!=request_fingerprint{
+      return Err(Error::Corrupt);
+     }
+     previous.phase=Phase::IntentLogged;
+    }
+    Phase::Committed=>{
+     if !valid_payload(payload,false){return Err(Error::Corrupt);}
+     let previous=entries.get_mut(&key).ok_or(Error::Corrupt)?;
+     if previous.phase!=Phase::IntentLogged||
+      previous.release_id!=release_id||
+      previous.request_fingerprint!=request_fingerprint{
+      return Err(Error::Corrupt);
+     }
+     previous.phase=Phase::Committed;
+     previous.response=Some(payload.to_vec());
+    }
+   }
+   previous=expected;sequence=seq;offset=end;
+  }
+  Ok(Self{inner:Mutex::new(JournalState{
+   file,entries,last_digest:previous,sequence,size:bytes.len(),poisoned:false
+  })})
+ }
+ fn append(
+  state:&mut JournalState,key:RequestKey,entry:&Entry,phase:Phase,payload:&[u8]
+ )->Result<(),Error>{
+  if state.poisoned{return Err(Error::Poisoned);}
+  if key.request_id==0||key.actor.slot==0||key.actor.generation==0||
+   payload.len()>MAX_PAYLOAD{return Err(Error::Invalid);}
+  let sequence=state.sequence.checked_add(1).ok_or(Error::Capacity)?;
+  let mut bytes=Vec::with_capacity(FIXED+payload.len()+DIGEST);
+  bytes.extend_from_slice(MAGIC);
+  bytes.extend_from_slice(&sequence.to_le_bytes());
+  bytes.extend_from_slice(&key.actor.slot.to_le_bytes());
+  bytes.extend_from_slice(&key.actor.generation.to_le_bytes());
+  bytes.extend_from_slice(&key.request_id.to_le_bytes());
+  bytes.extend_from_slice(&entry.release_id);
+  bytes.extend_from_slice(&entry.request_fingerprint);
+  bytes.push(phase as u8);
+  bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+  debug_assert_eq!(bytes.len(),FIXED);
+  bytes.extend_from_slice(payload);
+  let hash=digest(&state.last_digest,&bytes);
+  bytes.extend_from_slice(&hash);
+  let next=state.size.checked_add(bytes.len()).ok_or(Error::Capacity)?;
+  if next>MAX_LOG{return Err(Error::Capacity);}
+  // Commit-to-inbox protocol: write + sync_all BEFORE publishing in-memory
+  // state or invoking external effects. Partial writes poison the instance.
+  if let Err(e)=state.file.write_all(&bytes).and_then(|_|state.file.sync_all()){
+   state.poisoned=true;return Err(Error::Io(e));
+  }
+  state.sequence=sequence;
+  state.last_digest=hash;
+  state.size=next;
+  Ok(())
+ }
+ /// Record a canonical suspended frame BEFORE any side-effect submission.
+ /// Duplicate IDs with a different request digest or release are rejected.
+ pub fn prepare(
+  &self,key:RequestKey,release_id:[u8;32],
+  fingerprint:[u8;32],frame:&[u8],
+ )->Result<Admission,Error>{
+  if release_id==[0;32]||!valid_payload(frame,true){
+   return Err(Error::Invalid);
+  }
+  let mut journal=lock(&self.inner);
+  if journal.poisoned{return Err(Error::Poisoned);}
+  if let Some(previous)=journal.entries.get(&key){
+   if previous.release_id!=release_id||
+    previous.request_fingerprint!=fingerprint||
+    previous.frame!=frame{return Err(Error::Conflict);}
+   return Ok(admission(previous));
+  }
+  let entry=Entry{
+   release_id,request_fingerprint:fingerprint,
+   phase:Phase::Prepared,frame:frame.to_vec(),response:None
+  };
+  Self::append(&mut journal,key,&entry,Phase::Prepared,frame)?;
+  journal.entries.insert(key,entry);
+  Ok(Admission::New)
+ }
+ /// Fsync the irreversible INTENT marker before dispatching the external
+ /// effect. After a crash this phase is Uncertain: never auto-retry it.
+ pub fn mark_dispatched(&self,key:RequestKey)->Result<(),Error>{
+  let mut journal=lock(&self.inner);
+  if journal.poisoned{return Err(Error::Poisoned);}
+  let entry=journal.entries.get(&key).ok_or(Error::Invalid)?.clone();
+  if entry.phase!=Phase::Prepared{return Err(Error::State);}
+  Self::append(&mut journal,key,&entry,Phase::IntentLogged,&[])?;
+  journal.entries.get_mut(&key).ok_or(Error::Corrupt)?.phase=Phase::IntentLogged;
+  Ok(())
+ }
+ /// Sync the response record before reporting durable completion.
+ /// This does NOT atomically commit an external database's side effect.
+ pub fn complete(&self,key:RequestKey,reply:&[u8])->Result<(),Error>{
+  if !valid_payload(reply,false){return Err(Error::Invalid);}
+  let mut journal=lock(&self.inner);
+  if journal.poisoned{return Err(Error::Poisoned);}
+  let entry=journal.entries.get(&key).ok_or(Error::Invalid)?.clone();
+  if entry.phase==Phase::Committed{
+   if entry.response.as_deref()==Some(reply){return Ok(());}
+   return Err(Error::Conflict);
+  }
+  if entry.phase!=Phase::IntentLogged{return Err(Error::State);}
+  Self::append(&mut journal,key,&entry,Phase::Committed,reply)?;
+  let live=journal.entries.get_mut(&key).ok_or(Error::Corrupt)?;
+  live.phase=Phase::Committed;
+  live.response=Some(reply.to_vec());
+  Ok(())
+ }
+ pub fn find(&self,key:RequestKey)->Option<Entry>{
+  lock(&self.inner).entries.get(&key).cloned()
+ }
+ pub fn pending_reconciliation(&self)->Vec<(RequestKey,Entry)>{
+  lock(&self.inner).entries.iter()
+   .filter(|(_,value)|value.phase==Phase::IntentLogged)
+   .map(|(key,value)|(*key,value.clone())).collect()
+ }
+ pub fn entry_count(&self)->usize{lock(&self.inner).entries.len()}
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use ucell_schema::{encode,Value};
+ use std::collections::BTreeMap;
+ use std::time::{SystemTime,UNIX_EPOCH};
+ fn path()->std::path::PathBuf{
+  let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+  std::env::temp_dir().join(format!("ucell-inbox-{}-{nonce}",std::process::id()))
+ }
+ fn key()->RequestKey{RequestKey{actor:ActorKey{slot:2,generation:1},request_id:37}}
+ #[test]
+ fn durable_prepare_intent_and_commit_replay(){
+  let path=path();
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  let reply=encode(&Value::I64(12)).unwrap();
+  {
+   let inbox=DurableInbox::open(&path).unwrap();
+   assert_eq!(inbox.prepare(key(),[1;32],[2;32],&frame).unwrap(),Admission::New);
+   assert_eq!(inbox.prepare(key(),[1;32],[2;32],&frame).unwrap(),Admission::Prepared);
+   inbox.mark_dispatched(key()).unwrap();
+   assert_eq!(inbox.prepare(key(),[1;32],[2;32],&frame).unwrap(),Admission::Uncertain);
+   inbox.complete(key(),&reply).unwrap();
+   assert_eq!(inbox.prepare(key(),[1;32],[2;32],&frame).unwrap(),
+    Admission::Committed(reply.clone()));
+  }
+  let inbox=DurableInbox::open(&path).unwrap();
+  assert_eq!(inbox.find(key()).unwrap().response,Some(reply));
+  std::fs::remove_file(path).unwrap();
+ }
+ #[test]
+ fn dispatch_intent_restarts_as_uncertain_not_new(){
+  let path=path();
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  {
+   let inbox=DurableInbox::open(&path).unwrap();
+   inbox.prepare(key(),[1;32],[2;32],&frame).unwrap();
+   inbox.mark_dispatched(key()).unwrap();
+  }
+  let inbox=DurableInbox::open(&path).unwrap();
+  assert_eq!(inbox.pending_reconciliation().len(),1);
+  assert_eq!(inbox.prepare(key(),[1;32],[2;32],&frame).unwrap(),Admission::Uncertain);
+  std::fs::remove_file(path).unwrap();
+ }
+}
