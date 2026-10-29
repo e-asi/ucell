@@ -4,7 +4,7 @@
 //! Production requires a hardware-sealed or external consensus-backed minimum.
 use sha2::{Digest,Sha256};
 use std::fs::{File,OpenOptions};
-use std::io::{Read,Write};
+use std::io::{Read,Seek,SeekFrom,Write};
 use std::path::Path;
 use std::sync::{Mutex,MutexGuard};
 const MAGIC:&[u8;8]=b"UCELLCNT";
@@ -40,6 +40,9 @@ impl CounterJournal{
   let meta=file.metadata()?;
   if !meta.is_file(){return Err(Error::Corrupt);}
   if meta.len()>MAX_LOG as u64{return Err(Error::Capacity);}
+  // Append handles do not guarantee their initial read cursor is at BOF.
+  // Always explicitly replay the full journal before deriving the floor.
+  file.seek(SeekFrom::Start(0))?;
   let mut contents=Vec::new();
   file.read_to_end(&mut contents)?;
   if contents.len()%RECORD!=0{return Err(Error::Corrupt);}
