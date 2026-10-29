@@ -9,6 +9,7 @@ use std::path::Path;
 use sha2::{Digest,Sha256};
 use ucellc_parser::{Expr,Function,Item,Program,Statement};
 use ucellc_continuation::{lower,ContinuationPlan};
+use ucellc_async_mir::lower_plan as lower_typed_mir;
 
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Error(pub String);
@@ -91,6 +92,7 @@ pub fn generate(
   Error(format!("async function or Actor handler {qualified} not found")))?;
  let plan=lower(function).map_err(|e|Error(e.0))?;
  validate_plan(&plan)?;
+ let _typed_mir=lower_typed_mir(&plan).map_err(|e|Error(e.0))?;
  let mut hash=Sha256::new();
  if owner.is_some(){hash.update(b"ucell.Actor.type_id.v1\0");}
  else{hash.update(b"ucell.AsyncFunction.type_id.v1\0");}

@@ -14,6 +14,7 @@ fn usage()->String{
   ucellc emit-llvm input.cer [output.ll]
   ucellc emit-mir input.cer
   ucellc emit-async input.cer
+  ucellc emit-async-mir input.cer
   ucellc build input.cer [output]
   ucellc run input.cer
   ucellc actor-generate input.cer ACTOR VERSION OUT_DIR
@@ -153,6 +154,32 @@ fn go()->Result<(),String>{
   "check"=>{
    let ast=program(input)?;
    println!("OK: {} items",ast.items.len());
+  }
+  "emit-async-mir"=>{
+   let ast=program(input)?;
+   let mut count=0usize;
+   for item in &ast.items{
+    match item{
+     ucellc_parser::Item::Function(f) if f.is_async=>{
+      let ir=ucellc_async_mir::lower(f)
+       .map_err(|e|format!("async fn {}: {}",f.name,e.0))?;
+      println!("{ir:#?}");
+      count+=1;
+     }
+     ucellc_parser::Item::Actor(actor)=>{
+      for handler in &actor.handlers{
+       if handler.is_async{
+        let ir=ucellc_async_mir::lower(handler)
+         .map_err(|e|format!("async {}.{}: {}",actor.name,handler.name,e.0))?;
+        println!("{ir:#?}");
+        count+=1;
+       }
+      }
+     }
+     _=>{},
+    }
+   }
+   if count==0{return Err("no async functions or handlers".into());}
   }
   "emit-async"=>{
    let ast=program(input)?;
