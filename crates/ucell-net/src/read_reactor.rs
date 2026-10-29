@@ -6,7 +6,7 @@
 //! No guest or native callback pointers are stored in the network driver.
 use std::collections::{HashMap,HashSet};
 use std::io::{self,Read};
-use std::net::{SocketAddr,ToSocketAddrs};
+use std::net::{IpAddr,SocketAddr,ToSocketAddrs};
 use std::sync::{Arc,Mutex,mpsc::{self,SyncSender,Receiver,TrySendError,TryRecvError}};
 use std::sync::atomic::{AtomicBool,Ordering};
 use std::thread::{self,JoinHandle};
@@ -119,7 +119,7 @@ impl TcpReadReactor{
   address:A,actor:ActorRef<ReadEvent>,
   max_connections:usize,max_chunk:usize,command_capacity:usize
  )->io::Result<Self>{
-  Self::bind_mode(address,actor,max_connections,max_chunk,command_capacity,false,false)
+  Self::bind_mode(address,actor,max_connections,max_chunk,command_capacity,false,false,max_connections)
  }
  /// One Actor admission event grants no implicit next-read credit. The
  /// Actor explicitly calls ReadHandle::resume(id) after processing each
@@ -128,7 +128,7 @@ impl TcpReadReactor{
   address:A,actor:ActorRef<ReadEvent>,
   max_connections:usize,max_chunk:usize,command_capacity:usize
  )->io::Result<Self>{
-  Self::bind_mode(address,actor,max_connections,max_chunk,command_capacity,true,false)
+  Self::bind_mode(address,actor,max_connections,max_chunk,command_capacity,true,false,max_connections)
  }
  /// Start in a listener-paused state. The Host can construct its
  /// downstream Actor route and retry driver, then explicitly call
@@ -137,14 +137,25 @@ impl TcpReadReactor{
   address:A,actor:ActorRef<ReadEvent>,
   max_connections:usize,max_chunk:usize,command_capacity:usize
  )->io::Result<Self>{
-  Self::bind_mode(address,actor,max_connections,max_chunk,command_capacity,true,true)
+  Self::bind_mode(address,actor,max_connections,max_chunk,command_capacity,true,true,max_connections)
+ }
+ /// A start-paused credit-controlled listener with a maximum number
+ /// of simultaneously admitted sockets per source IP.
+ pub fn bind_credit_controlled_paused_with_peer_limit<A:ToSocketAddrs>(
+  address:A,actor:ActorRef<ReadEvent>,
+  max_connections:usize,max_per_ip:usize,
+  max_chunk:usize,command_capacity:usize
+ )->io::Result<Self>{
+  Self::bind_mode(address,actor,max_connections,max_chunk,command_capacity,
+   true,true,max_per_ip)
  }
  fn bind_mode<A:ToSocketAddrs>(
   address:A,actor:ActorRef<ReadEvent>,max_connections:usize,
   max_chunk:usize,command_capacity:usize,
-  credit_controlled:bool,start_paused:bool
+  credit_controlled:bool,start_paused:bool,max_per_ip:usize
  )->io::Result<Self>{
-  if max_connections==0||max_chunk==0||max_chunk>MAX_CHUNK||command_capacity==0{
+  if max_connections==0||max_per_ip==0||max_chunk==0||
+     max_chunk>MAX_CHUNK||command_capacity==0{
    return Err(io::Error::new(io::ErrorKind::InvalidInput,
     "TCP accept/read limits must be nonzero; max_chunk <= 65536"));
   }
@@ -161,7 +172,7 @@ impl TcpReadReactor{
   });
   let cloned=Arc::clone(&shared);
   let worker=thread::spawn(move||run(poll,listener,actor,rx,cloned,
-   max_connections,max_chunk,credit_controlled,start_paused));
+   max_connections,max_chunk,credit_controlled,start_paused,max_per_ip));
   Ok(Self{local,handle:ReadHandle{shared},worker:Some(worker)})
  }
  pub fn local_addr(&self)->SocketAddr{self.local}
@@ -217,10 +228,16 @@ fn deliver_pending(
 }
 fn close_session(
  poll:&Poll,owner:&mut HashMap<Token,u64>,
- sessions:&mut HashMap<u64,Connection>,id:u64,
+ sessions:&mut HashMap<u64,Connection>,
+ peers:&mut HashMap<IpAddr,usize>,id:u64,
 ){
  if let Some(mut conn)=sessions.remove(&id){
   owner.remove(&conn.token);
+  let addr=conn.peer.ip();
+  if let Some(count)=peers.get_mut(&addr){
+   *count-=1;
+   if *count==0{peers.remove(&addr);}
+  }
   let _=pause(poll,&mut conn);
  }
 }
@@ -228,10 +245,11 @@ fn run(
  mut poll:Poll,mut listener:TcpListener,actor:ActorRef<ReadEvent>,
  rx:Receiver<Command>,shared:Arc<Shared>,
  max_connections:usize,max_chunk:usize,
- credit_controlled:bool,start_paused:bool
+ credit_controlled:bool,start_paused:bool,max_per_ip:usize
 ){
  let mut events=Events::with_capacity(EVENT_BATCH);
  let mut sessions=HashMap::<u64,Connection>::new();
+ let mut peer_counts=HashMap::<IpAddr,usize>::new();
  let mut token_owner=HashMap::<Token,u64>::new();
  let mut ready=HashSet::<u64>::new();
  let mut next_id=1u64;
@@ -252,7 +270,7 @@ fn run(
     Ok(Command::StartAccepting)=>{accepting=true;}
     Ok(Command::Close(id))=>{
      ready.remove(&id);
-     close_session(&poll,&mut token_owner,&mut sessions,id);
+     close_session(&poll,&mut token_owner,&mut sessions,&mut peer_counts,id);
     }
     Ok(Command::Pause(id))=>{
      ready.remove(&id);
@@ -294,7 +312,7 @@ fn run(
     }
    }
   }
-  for id in closed{ready.remove(&id);close_session(&poll,&mut token_owner,&mut sessions,id);}
+  for id in closed{ready.remove(&id);close_session(&poll,&mut token_owner,&mut sessions,&mut peer_counts,id);}
   if failed_actor{break;}
   // Pause accept while the session cap is reached instead of accepting
   // and discarding an unbounded number of established sockets.
@@ -358,7 +376,7 @@ fn run(
     }
    }
   }
-  for id in remove{close_session(&poll,&mut token_owner,&mut sessions,id);}
+  for id in remove{close_session(&poll,&mut token_owner,&mut sessions,&mut peer_counts,id);}
   if failed_actor||shared.stopped.load(Ordering::Acquire){break;}
   let timeout=if pending_exists{Some(RETRY)}else{None};
   match poll.poll(&mut events,timeout){
@@ -380,6 +398,12 @@ fn run(
       Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
       Err(_)=>{failed_actor=true;break;}
      };
+     // Source-IP cap is an admission barrier, not a transfer of TCP
+     // ownership. Rejected sockets drop here without an Actor event.
+     if peer_counts.get(&peer.ip()).copied().unwrap_or(0)>=max_per_ip{
+      drop(stream);
+      continue;
+     }
      if next_id==u64::MAX||next_token==usize::MAX{
       failed_actor=true;break;
      }
@@ -394,6 +418,7 @@ fn run(
       Ok(false)=>{pending_exists=true;}
       Err(_)=>{failed_actor=true;break;}
      }
+     *peer_counts.entry(peer.ip()).or_insert(0)+=1;
      token_owner.insert(token,id);
      sessions.insert(id,conn);
     }
@@ -554,6 +579,33 @@ mod tests{
   }
   assert_eq!(bytes,b"abcdef");
   server.shutdown();
+ }
+ #[test]
+ fn per_source_ip_limit_reclaims_slot_after_explicit_close(){
+  let runtime=Runtime::new(2,8).unwrap();
+  let (tx,rx)=mpsc::sync_channel(8);
+  let actor=runtime.spawn(8,move|event:ReadEvent,_|{
+   tx.send(event).unwrap();ActorDecision::Continue
+  }).unwrap();
+  let mut listener=TcpReadReactor::bind_credit_controlled_paused_with_peer_limit(
+   "127.0.0.1:0",actor,8,1,512,8
+  ).unwrap();
+  let control=listener.handle();
+  control.start_accepting().unwrap();
+  let first=StdStream::connect(listener.local_addr()).unwrap();
+  let id=match rx.recv_timeout(Duration::from_secs(2)).unwrap(){
+   ReadEvent::Accepted{connection,..}=>connection,
+   event=>panic!("expected Accepted, got {event:?}"),
+  };
+  let second=StdStream::connect(listener.local_addr()).unwrap();
+  assert!(rx.recv_timeout(Duration::from_millis(60)).is_err());
+  control.close(id).unwrap();
+  std::thread::sleep(Duration::from_millis(30));
+  let third=StdStream::connect(listener.local_addr()).unwrap();
+  assert!(matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+   ReadEvent::Accepted{..}));
+  drop((first,second,third));
+  listener.shutdown();
  }
  #[test]
  fn stopped_reactor_rejects_more_close_commands(){

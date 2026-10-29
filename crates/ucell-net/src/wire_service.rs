@@ -19,6 +19,7 @@ fn lock<T>(mutex:&Mutex<T>)->MutexGuard<'_,T>{
 #[derive(Clone,Copy,Debug)]
 pub struct InboundLimits{
  pub max_connections:usize,
+ pub max_connections_per_ip:usize,
  pub max_read_chunk:usize,
  pub reactor_commands:usize,
  pub read_actor_mailbox:usize,
@@ -36,6 +37,7 @@ pub struct InboundLimits{
 impl Default for InboundLimits{
  fn default()->Self{Self{
   max_connections:1024,
+  max_connections_per_ip:64,
   max_read_chunk:16*1024,
   reactor_commands:2048,
   read_actor_mailbox:4096,
@@ -81,7 +83,8 @@ impl ActorWireServer{
  fn bind_inner<A:ToSocketAddrs>(
   runtime:&Runtime,address:A,target:Target,limits:InboundLimits
  )->io::Result<Self>{
-  if limits.max_connections==0||limits.max_read_chunk==0||
+  if limits.max_connections==0||limits.max_connections_per_ip==0||
+   limits.max_read_chunk==0||
    limits.max_read_chunk>64*1024||limits.reactor_commands==0||
    limits.read_actor_mailbox==0||limits.max_pending_frames==0||
    limits.max_pending_bytes_per_connection==0||
@@ -124,9 +127,9 @@ impl ActorWireServer{
   }).map_err(|error|io::Error::other(format!("cannot spawn inbound Actor: {error:?}")))?;
   // Two-phase startup: an external peer cannot be accepted until the
   // route, RetryDriver and backpressure policy have been published.
-  let mut reactor=TcpReadReactor::bind_credit_controlled_paused(
-   bind_addr,reader,limits.max_connections,limits.max_read_chunk,
-   limits.reactor_commands
+  let mut reactor=TcpReadReactor::bind_credit_controlled_paused_with_peer_limit(
+   bind_addr,reader,limits.max_connections,limits.max_connections_per_ip,
+   limits.max_read_chunk,limits.reactor_commands
   )?;
   let inbound=match target{
    Target::Mailbox(target)=>WireIngress::new(
