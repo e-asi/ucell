@@ -20,6 +20,7 @@ const WAKE:Token=Token(usize::MAX);
 const EVENT_BATCH:usize=1024;
 const MAX_CHUNK:usize=64*1024;
 const PER_SOCKET_TURN:usize=256*1024;
+const MAX_ACCEPT_PER_TURN:usize=128;
 const RETRY:Duration=Duration::from_millis(20);
 
 #[derive(Debug)]
@@ -255,6 +256,7 @@ fn run(
  let mut next_id=1u64;
  let mut next_token=1usize;
  let mut accepting=!start_paused;
+ let mut accept_pending=false;
  let mut listener_registered=true;
  if start_paused{
   if poll.registry().deregister(&mut listener).is_err(){
@@ -378,6 +380,52 @@ fn run(
   }
   for id in remove{close_session(&poll,&mut token_owner,&mut sessions,&mut peer_counts,id);}
   if failed_actor||shared.stopped.load(Ordering::Acquire){break;}
+  // Work-proportional accept readiness: never let a flood of peers
+  // prevent existing sockets and Actor backpressure from advancing.
+  // Retain virtual accept readiness across the 128-attempt quota, so
+  // edge-triggered pollers cannot strand a nonempty listening backlog.
+  if accept_pending&&accepting&&sessions.len()<max_connections{
+   let mut attempts=0usize;
+   while attempts<MAX_ACCEPT_PER_TURN{
+    if sessions.len()>=max_connections{
+     accept_pending=false;break;
+    }
+    attempts+=1;
+    let (stream,peer)=match listener.accept(){
+     Ok(v)=>v,
+     Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{
+      accept_pending=false;break;
+     }
+     Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+     Err(_)=>{failed_actor=true;break;}
+    };
+    if peer_counts.get(&peer.ip()).copied().unwrap_or(0)>=max_per_ip{
+     drop(stream);continue;
+    }
+    if next_id==u64::MAX||next_token==usize::MAX{
+     failed_actor=true;break;
+    }
+    let id=next_id;next_id+=1;
+    let token=Token(next_token);next_token+=1;
+    let mut conn=Connection{
+     stream,token,peer,registered:false,paused:false,credit_controlled,
+     pending:Some(ReadEvent::Accepted{connection:id,peer}),closing:false,
+    };
+    match deliver_pending(&poll,&actor,&mut conn){
+     Ok(true)=>{if !conn.paused{ready.insert(id);}},
+     Ok(false)=>{pending_exists=true;},
+     Err(_)=>{failed_actor=true;break;}
+    }
+    *peer_counts.entry(peer.ip()).or_insert(0)+=1;
+    token_owner.insert(token,id);
+    sessions.insert(id,conn);
+   }
+  }else if !accepting||sessions.len()>=max_connections{
+   accept_pending=false;
+  }
+  if failed_actor||shared.stopped.load(Ordering::Acquire){break;}
+  // Finish a bounded batch of known-ready work BEFORE another OS wait.
+  if accept_pending||!ready.is_empty(){continue;}
   let timeout=if pending_exists{Some(RETRY)}else{None};
   match poll.poll(&mut events,timeout){
    Ok(())=>{},
@@ -387,41 +435,7 @@ fn run(
   for event in events.iter(){
    if event.token()==WAKE{continue;}
    if event.token()==LISTENER{
-    // Drain accept readiness until WouldBlock or the configured connection
-    // cap. Returning after a fixed batch would strand pending connections
-    // on edge-triggered pollers when no second readable edge arrives.
-    loop{
-     if sessions.len()>=max_connections{break;}
-     let (stream,peer)=match listener.accept(){
-      Ok(v)=>v,
-      Err(e) if e.kind()==io::ErrorKind::WouldBlock=>break,
-      Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
-      Err(_)=>{failed_actor=true;break;}
-     };
-     // Source-IP cap is an admission barrier, not a transfer of TCP
-     // ownership. Rejected sockets drop here without an Actor event.
-     if peer_counts.get(&peer.ip()).copied().unwrap_or(0)>=max_per_ip{
-      drop(stream);
-      continue;
-     }
-     if next_id==u64::MAX||next_token==usize::MAX{
-      failed_actor=true;break;
-     }
-     let id=next_id;next_id+=1;
-     let token=Token(next_token);next_token+=1;
-     let mut conn=Connection{
-      stream,token,peer,registered:false,paused:false,credit_controlled,
-      pending:Some(ReadEvent::Accepted{connection:id,peer}),closing:false,
-     };
-     match deliver_pending(&poll,&actor,&mut conn){
-      Ok(true)=>{if !conn.paused{ready.insert(id);}}
-      Ok(false)=>{pending_exists=true;}
-      Err(_)=>{failed_actor=true;break;}
-     }
-     *peer_counts.entry(peer.ip()).or_insert(0)+=1;
-     token_owner.insert(token,id);
-     sessions.insert(id,conn);
-    }
+    accept_pending=true;
     continue;
    }
    if let Some(&id)=token_owner.get(&event.token()){
@@ -579,6 +593,30 @@ mod tests{
   }
   assert_eq!(bytes,b"abcdef");
   server.shutdown();
+ }
+ #[test]
+ fn accept_batch_quota_is_finite_and_peer_limit_does_not_overflow(){
+  assert!(MAX_ACCEPT_PER_TURN>0);
+  assert!(MAX_ACCEPT_PER_TURN<=1024);
+  let runtime=Runtime::new(2,8).unwrap();
+  let (tx,rx)=mpsc::sync_channel(8);
+  let actor=runtime.spawn(16,move|message:ReadEvent,_|{
+   tx.send(message).unwrap();ActorDecision::Continue
+  }).unwrap();
+  let mut reactor=TcpReadReactor::bind_credit_controlled_paused_with_peer_limit(
+   "127.0.0.1:0",actor,4,2,64,8
+  ).unwrap();
+  reactor.handle().start_accepting().unwrap();
+  let a=StdStream::connect(reactor.local_addr()).unwrap();
+  let b=StdStream::connect(reactor.local_addr()).unwrap();
+  assert!(matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+   ReadEvent::Accepted{..}));
+  assert!(matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+   ReadEvent::Accepted{..}));
+  let c=StdStream::connect(reactor.local_addr()).unwrap();
+  assert!(rx.recv_timeout(Duration::from_millis(40)).is_err());
+  drop((a,b,c));
+  reactor.shutdown();
  }
  #[test]
  fn per_source_ip_limit_reclaims_slot_after_explicit_close(){
