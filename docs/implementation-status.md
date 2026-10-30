@@ -190,3 +190,16 @@ submission fairness. VersionedActorRef now has a callback delivery
 channel for nonblocking Wire RPC results after state migration lock
 release. All corresponding code and tests are SOURCE ONLY; no build
 or runtime testing yet. IOCP/TLS/distributed/ABI/QPS gates remain open.
+
+
+## Latest source-only RPC correctness milestone
+
+Replaced predictable per-client request ID collisions with OS-random
+nonzero session namespaces and a checked monotonic sequence, retaining
+per-Actor replay isolation across independently connected clients.
+Added local best-effort cancellation which drops only untouched wire
+frames, preserving already-partially transmitted frames. Fixed stale
+ReadError exhaustive matches and the client/server Mio poll starvation
+bug under sustained virtual work. Added cross-client and 300-message
+pipeline regression sources. No tests/compilation run, all production
+gates remain open.

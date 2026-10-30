@@ -809,3 +809,68 @@ Next: native IOCP completion lifecycle with exclusive kernel receive
 leases, safer cross-node identity/routing, client cancellation and
 proper graceful connection drain, response schema adapters, then
 broad cross-platform build and validation in the final phase.
+
+
+## Source checkpoint: RPC replay isolation, cancellation and poll starvation fixes
+
+One development branch only: feature/runtime-s0. Main is not modified.
+
+1. Cross-client idempotency key correctness:
+   - The previous WireCallBook gave EVERY new TCP client request IDs
+     1,2,3,..., which collides in the shared per-Actor replay window:
+     the second client can incorrectly receive ReplayConflict.
+   - Production WireCallBook::new now obtains an OS CSPRNG random
+     nonzero 64-bit session namespace via getrandom 0.3. The low 64
+     bits contain a strictly increasing per-book sequence counter:
+       request_id = (namespace << 64) | sequence
+   - Counter exhaustion fails explicitly. A zero namespace is rejected;
+     with_namespace remains for deterministic tests and externally
+     managed trusted recovery only.
+   - The source TCP upgrade acceptance now includes TWO independent
+     WireClient instances calling one live V1->V2 Actor, with expected
+     counter sequence 7 -> 14 -> 21 and no cross-client ID conflict.
+   - This is probabilistic session isolation, NOT cryptographic actor
+     authentication, durable cluster-wide ID allocation or a proof
+     against malicious replay.
+
+2. Safe best-effort RPC cancellation and deadline-driven send queue:
+   - ClientHandle::cancel removes a pending call and resolves its
+     CallReceipt as CallError::Cancelled, without stopping the socket.
+   - Each outbound SendCommand now records its optional request_id.
+     The Mio worker checks the CallBook before writing the first
+     byte and discards expired/cancelled UNSENT frames, releasing
+     their full pending byte reservation.
+   - A frame which already transmitted a prefix MUST be completed
+     even if the caller cancels; otherwise the TCP byte stream would
+     become corrupted for every subsequent request.
+   - Remote effects may still execute: cancellation is not a
+     server acknowledgement, a rollback or exactly-once guarantee.
+
+3. Confirmed source-level integration correction:
+   - The expansion of ReadError for outbound writes left exhaustive
+     matches in WireIngress::close_or_defer and retry_all incomplete.
+     Both now cover TooLarge, OutboundBudget and ConnectionBudget,
+     fixing a compiler-blocking non-exhaustive pattern.
+
+4. Mio kernel readiness fairness under sustained producer work:
+   - Bounded accept and command batches were insufficient because
+     both client and server loops could continuously 'continue'
+     without calling poll.poll when virtual readiness remained true.
+   - Both loops now use ZERO-timeout Poll whenever there is pending
+     virtual work, refreshing socket I/O and connection readiness
+     instead of starving OS events indefinitely.
+   - A source-only loopback test sends 300 one-way Wire notifications
+     and then an RPC on the SAME socket, requiring the correlated
+     result and all 300 notifications to complete.
+
+5. Remaining critical engineering and acceptance:
+   - All changes committed SOURCE ONLY per user instruction.
+     No cargo build, unit tests, Windows/Linux runs, sanitizers,
+     fuzzing, load tests or benchmarks have been executed.
+   - Mio readiness is not native Windows IOCP overlapped completion.
+     Authenticated TLS/QUIC, durable cross-node replay, owner epochs,
+     reply schema migration, full LLVM async CFG and ownership,
+     native ABI correctness, signed ARB and production benchmarking
+     remain OPEN.
+
+This milestone is NOT a verified or production-ready implementation.

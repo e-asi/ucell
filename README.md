@@ -340,3 +340,25 @@ docs/wire-rpc-live-actor-upgrade.md,
 docs/tcp-fin-half-close-reply.md.
 
 No real IOCP, TLS authentication or benchmarked throughput yet.
+
+
+## RPC replay correctness and Mio poll fairness (unverified source)
+
+The outbound client now generates OS-random nonzero 64-bit request
+namespaces and monotonic 64-bit per-connection sequences. Distinct
+clients no longer predictably collide in a hot-upgradable Actor's
+per-process replay cache. ClientHandle.cancel can discard requests
+that have not begun writing; a partially sent frame is always
+finished so subsequent TCP frames stay intact.
+
+Both Mio client and server now refresh OS readiness with zero-timeout
+Poll while command/accept/socket work remains, instead of letting
+virtual backlog bypass Poll indefinitely.
+
+Final-only acceptance cases (NOT RUN):
+    cargo test -p ucell-net -p ucell-app -p ucell-wire
+
+See docs/wire-rpc-session-namespace.md,
+docs/mio-rpc-cancel-safe.md,
+docs/mio-poll-fairness.md,
+docs/wire-rpc-multiclient-cancellation-tests.md.
