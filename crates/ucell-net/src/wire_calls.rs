@@ -57,10 +57,16 @@ impl WireCallBook{
  /// from starting at the SAME request_id=1 and colliding in the
  /// destination Actor's shared replay window.
  pub fn new(capacity:usize)->Result<Self,CallError>{
-  let mut bytes=[0u8;8];
-  getrandom::fill(&mut bytes).map_err(|_|CallError::Entropy)?;
-  let namespace=u64::from_le_bytes(bytes);
-  Self::with_namespace(capacity,namespace)
+  for _ in 0..4{
+   let mut bytes=[0u8;8];
+   getrandom::fill(&mut bytes).map_err(|_|CallError::Entropy)?;
+   let namespace=u64::from_le_bytes(bytes);
+   // Namespace zero reverts to the historically conflicting low-only
+   // request IDs (1,2,...). Reject it even though its probability is
+   // 2^-64 under a healthy CSPRNG.
+   if namespace!=0{return Self::with_namespace(capacity,namespace);}
+  }
+  Err(CallError::Entropy)
  }
  /// Explicit namespace for deterministic replay tests and trusted
  /// persistence adapters. Do not reuse a namespace across live clients.
@@ -213,7 +219,8 @@ mod tests{
   // random book falls back to a shared fixed counter namespace.
   assert_eq!(first.request_id as u64,1);
   assert_eq!(second.request_id as u64,1);
-  assert!(first.request_id>>64!=0||second.request_id>>64!=0);
+  assert_ne!(first.request_id>>64,0);
+  assert_ne!(second.request_id>>64,0);
  }
  #[test]
  fn expiration_and_close_drain_without_request_id_reuse(){
