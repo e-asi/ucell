@@ -328,12 +328,15 @@ fn run(
    }
   }
   if fatal||shared.stopped.load(Ordering::Acquire){break;}
-  if command_backlog||(connected&&read_ready)||
-     (connected&&write_ready&&!pending.is_empty()){
-   continue;
-  }
+  // A full command batch must NOT suppress Poll: that prevented
+  // asynchronous TCP connect events and incoming replies from being
+  // observed while producers were continuously filling the queue.
+  let virtual_ready=command_backlog||(connected&&read_ready)||
+   (connected&&write_ready&&!pending.is_empty());
   let now=Instant::now();
-  let timeout=if !connected{
+  let timeout=if virtual_ready{
+   Some(Duration::ZERO)
+  }else if !connected{
    Some(connect_timeout.saturating_sub(started.elapsed()))
   }else{
    shared.book.next_deadline().map(|t|t.saturating_duration_since(now))

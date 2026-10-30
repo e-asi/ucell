@@ -643,11 +643,17 @@ fn run(
    accept_pending=false;
   }
   if failed_actor||shared.stopped.load(Ordering::Acquire){break;}
-  // Finish a bounded batch of known-ready work BEFORE another OS wait.
-  if commands_saturated||accept_pending||!ready.is_empty()||!send_ready.is_empty(){continue;}
+  // Never skip OS readiness polling while virtual readiness exists.
+  // A continuous accept/command flood used to loop without Poll, thus
+  // starving already accepted sockets despite finite per-turn budgets.
+  // Zero-timeout Poll refreshes readiness while remaining nonblocking.
+  let virtual_ready=commands_saturated||accept_pending||
+   !ready.is_empty()||!send_ready.is_empty();
   let closing_exists=sessions.values().any(|session|
    session.closing&&session.pending.is_none());
-  let timeout=if pending_exists||closing_exists{Some(RETRY)}else{None};
+  let timeout=if virtual_ready{Some(Duration::ZERO)}
+   else if pending_exists||closing_exists{Some(RETRY)}
+   else{None};
   match poll.poll(&mut events,timeout){
    Ok(())=>{},
    Err(error) if error.kind()==io::ErrorKind::Interrupted=>continue,
