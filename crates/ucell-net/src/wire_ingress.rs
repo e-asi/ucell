@@ -296,7 +296,8 @@ impl WireIngress{
  fn close_or_defer(&mut self,connection:u64){
   match self.handle.close(connection){
    Ok(())|Err(ReadError::Closed)=>{},
-   Err(ReadError::Full)|Err(ReadError::Io(_))=>{
+   Err(ReadError::Full)|Err(ReadError::Io(_))|
+   Err(ReadError::TooLarge|ReadError::OutboundBudget|ReadError::ConnectionBudget)=>{
     if !self.close_pending.contains(&connection)&&
        self.close_pending.len()>=self.max_sessions{
      // A malicious peer must not manufacture unbounded deferred close
@@ -320,7 +321,8 @@ impl WireIngress{
   for id in closing{
    match self.handle.close(id){
     Ok(())|Err(ReadError::Closed)=>{self.close_pending.remove(&id);},
-    Err(ReadError::Full)|Err(ReadError::Io(_))=>{},
+    Err(ReadError::Full)|Err(ReadError::Io(_))|
+   Err(ReadError::TooLarge|ReadError::OutboundBudget|ReadError::ConnectionBudget)=>{},
    }
   }
   let retry:Vec<_>=self.sessions.iter()
