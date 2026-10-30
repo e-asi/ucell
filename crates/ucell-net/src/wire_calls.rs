@@ -11,7 +11,7 @@ fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub enum CallError{
- InvalidIdentity,Capacity,Exhausted,WrongActor,WrongSchema,
+ InvalidIdentity,Capacity,Exhausted,Entropy,WrongActor,WrongSchema,
  UnknownRequest,Closed,Expired,
 }
 struct Pending{
@@ -21,7 +21,8 @@ struct Pending{
  result:SyncSender<Result<WireReply,CallError>>,
 }
 struct State{
- next:u128,
+ namespace:u64,
+ next:u64,
  pending:HashMap<u128,Pending>,
  closed:bool,
 }
@@ -50,10 +51,23 @@ impl CallReceipt{
  }
 }
 impl WireCallBook{
+ /// Every independently constructed call book has an OS-random
+ /// session namespace. A monotonic 64-bit sequence occupies the low
+ /// half of the request ID. This prevents ordinary separate clients
+ /// from starting at the SAME request_id=1 and colliding in the
+ /// destination Actor's shared replay window.
  pub fn new(capacity:usize)->Result<Self,CallError>{
+  let mut bytes=[0u8;8];
+  getrandom::fill(&mut bytes).map_err(|_|CallError::Entropy)?;
+  let namespace=u64::from_le_bytes(bytes);
+  Self::with_namespace(capacity,namespace)
+ }
+ /// Explicit namespace for deterministic replay tests and trusted
+ /// persistence adapters. Do not reuse a namespace across live clients.
+ pub fn with_namespace(capacity:usize,namespace:u64)->Result<Self,CallError>{
   if capacity==0{return Err(CallError::Capacity);}
   Ok(Self{capacity,inner:Mutex::new(State{
-   next:1,pending:HashMap::new(),closed:false
+   namespace,next:1,pending:HashMap::new(),closed:false
   })})
  }
  pub fn pending(&self)->usize{lock(&self.inner).pending.len()}
@@ -71,8 +85,9 @@ impl WireCallBook{
   let mut state=lock(&self.inner);
   if state.closed{return Err(CallError::Closed);}
   if state.pending.len()>=self.capacity{return Err(CallError::Capacity);}
-  let id=state.next;
-  state.next=id.checked_add(1).ok_or(CallError::Exhausted)?;
+  let sequence=state.next;
+  state.next=sequence.checked_add(1).ok_or(CallError::Exhausted)?;
+  let id=((state.namespace as u128)<<64)|(sequence as u128);
   state.pending.insert(id,Pending{
    actor_type_id,schema_version,deadline,result:tx
   });
@@ -145,7 +160,7 @@ mod tests{
  }
  #[test]
  fn reply_must_match_actor_schema_and_request_correlation(){
-  let calls=WireCallBook::new(2).unwrap();
+  let calls=WireCallBook::with_namespace(2,0).unwrap();
   let now=Instant::now();
   let receipt=calls.register(11,2,now,Duration::from_secs(10)).unwrap();
   let id=receipt.request_id;
@@ -157,8 +172,34 @@ mod tests{
   assert_eq!(calls.complete(reply(id,11,2),now),Err(CallError::UnknownRequest));
  }
  #[test]
+ fn namespaces_prevent_cross_connection_request_id_collision(){
+  let a=WireCallBook::with_namespace(4,0x1234).unwrap();
+  let b=WireCallBook::with_namespace(4,0x4321).unwrap();
+  let now=Instant::now();
+  let first=a.register(100,1,now,Duration::from_secs(3)).unwrap();
+  let second=b.register(100,1,now,Duration::from_secs(3)).unwrap();
+  assert_ne!(first.request_id,second.request_id);
+  assert_eq!(first.request_id>>64,0x1234);
+  assert_eq!(second.request_id>>64,0x4321);
+  let third=a.register(100,1,now,Duration::from_secs(3)).unwrap();
+  assert_eq!(third.request_id,first.request_id+1);
+ }
+ #[test]
+ fn independent_production_call_books_use_random_nonzero_namespaces(){
+  let a=WireCallBook::new(1).unwrap();
+  let b=WireCallBook::new(1).unwrap();
+  let now=Instant::now();
+  let first=a.register(100,1,now,Duration::from_secs(3)).unwrap();
+  let second=b.register(100,1,now,Duration::from_secs(3)).unwrap();
+  // Even if one 64-bit OS-random collision occurs (~2^-64), neither
+  // random book falls back to a shared fixed counter namespace.
+  assert_eq!(first.request_id as u64,1);
+  assert_eq!(second.request_id as u64,1);
+  assert!(first.request_id>>64!=0||second.request_id>>64!=0);
+ }
+ #[test]
  fn expiration_and_close_drain_without_request_id_reuse(){
-  let calls=WireCallBook::new(1).unwrap();
+  let calls=WireCallBook::with_namespace(1,0).unwrap();
   let now=Instant::now();
   let a=calls.register(1,1,now,Duration::from_secs(5)).unwrap();
   assert!(matches!(calls.register(1,1,now,Duration::from_secs(5)),

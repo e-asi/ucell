@@ -13,6 +13,7 @@ ucell-wire = { path = "../ucell-wire" }
 ucell-app = { path = "../ucell-app" }
 ucell-schema = { path = "../ucell-schema" }
 sha2 = "0.10"
+getrandom = "0.3"
 
 [dev-dependencies]
 ucell-code-lifetime = { path = "../ucell-code-lifetime" }
