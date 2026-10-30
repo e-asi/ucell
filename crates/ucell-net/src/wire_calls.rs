@@ -12,7 +12,7 @@ fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub enum CallError{
  InvalidIdentity,Capacity,Exhausted,Entropy,WrongActor,WrongSchema,
- UnknownRequest,Closed,Expired,
+ UnknownRequest,Closed,Expired,Cancelled,
 }
 struct Pending{
  actor_type_id:u128,
@@ -71,6 +71,13 @@ impl WireCallBook{
   })})
  }
  pub fn pending(&self)->usize{lock(&self.inner).pending.len()}
+ /// Is the response still meaningful at this monotonic instant?
+ /// This is only an advisory send-time filter: cancellation may race
+ /// a nonblocking OS write and cannot undo already issued effects.
+ pub fn is_live(&self,id:u128,now:Instant)->bool{
+  let state=lock(&self.inner);
+  !state.closed&&state.pending.get(&id).is_some_and(|p|now<p.deadline)
+ }
  /// Each request ID is never reused during this book's lifetime.
  /// The returned receipt may be waited on outside Actor scheduler workers.
  pub fn register(
@@ -131,7 +138,7 @@ impl WireCallBook{
  pub fn cancel(&self,id:u128)->bool{
   let pending=lock(&self.inner).pending.remove(&id);
   if let Some(pending)=pending{
-   let _=pending.result.send(Err(CallError::Closed));
+   let _=pending.result.send(Err(CallError::Cancelled));
    true
   }else{false}
  }
@@ -170,6 +177,17 @@ mod tests{
   assert_eq!(calls.complete(reply(id,11,2),now),Ok(()));
   assert_eq!(receipt.wait(Duration::from_millis(10)).unwrap(),reply(id,11,2));
   assert_eq!(calls.complete(reply(id,11,2),now),Err(CallError::UnknownRequest));
+ }
+ #[test]
+ fn cancelled_call_is_not_live_and_notifies_cancelled(){
+  let calls=WireCallBook::with_namespace(2,88).unwrap();
+  let now=Instant::now();
+  let receipt=calls.register(15,2,now,Duration::from_secs(10)).unwrap();
+  assert!(calls.is_live(receipt.request_id,now));
+  assert!(calls.cancel(receipt.request_id));
+  assert!(!calls.is_live(receipt.request_id,now));
+  assert_eq!(receipt.wait(Duration::from_millis(10)),Err(CallError::Cancelled));
+  assert!(!calls.cancel(88u128<<64|1));
  }
  #[test]
  fn namespaces_prevent_cross_connection_request_id_collision(){

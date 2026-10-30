@@ -46,6 +46,7 @@ pub enum ClientError{
 struct SendCommand{
  bytes:Vec<u8>,
  offset:usize,
+ request_id:Option<u128>,
 }
 struct Shared{
  commands:Mutex<Option<SyncSender<SendCommand>>>,
@@ -74,7 +75,7 @@ impl ClientHandle{
     return Err(ClientError::Protocol(error));
    }
   };
-  if let Err(error)=self.enqueue(bytes){
+  if let Err(error)=self.enqueue(bytes,Some(receipt.request_id)){
    self.shared.book.cancel(receipt.request_id);
    return Err(error);
   }
@@ -86,10 +87,10 @@ impl ClientHandle{
  pub fn notify(&self,mut envelope:WireEnvelope)->Result<(),ClientError>{
   envelope.request_id=0;
   let bytes=wire_frames::encode(&envelope).map_err(ClientError::Protocol)?;
-  self.enqueue(bytes)
+  self.enqueue(bytes,None)
  }
  /// Common finite, nonblocking outbound admission for calls and events.
- fn enqueue(&self,bytes:Vec<u8>)->Result<(),ClientError>{
+ fn enqueue(&self,bytes:Vec<u8>,request_id:Option<u128>)->Result<(),ClientError>{
   if bytes.is_empty()||bytes.len()>MAX_REQUEST{
    return Err(ClientError::WriteBudget);
   }
@@ -106,7 +107,7 @@ impl ClientHandle{
     Err(ClientError::Closed)
    }else{
     match guard.as_ref(){
-     Some(sender)=>match sender.try_send(SendCommand{bytes,offset:0}){
+     Some(sender)=>match sender.try_send(SendCommand{bytes,offset:0,request_id}){
       Ok(())=>Ok(()),
       Err(TrySendError::Full(_))=>Err(ClientError::Full),
       Err(TrySendError::Disconnected(_))=>Err(ClientError::Closed),
@@ -127,6 +128,15 @@ impl ClientHandle{
     Err(error)
    }
   }
+ }
+ /// Cancel a pending local RPC receipt and prompt the worker to
+ /// skip its wire frame if no byte has yet been written. An already
+ /// partially transmitted request MUST finish to preserve framing.
+ /// Cancellation does not revoke a remote effect.
+ pub fn cancel(&self,request_id:u128)->bool{
+  let removed=self.shared.book.cancel(request_id);
+  if removed{let _=self.shared.waker.wake();}
+  removed
  }
  pub fn pending_calls(&self)->usize{self.shared.book.pending()}
  pub fn pending_write_bytes(&self)->usize{
@@ -255,7 +265,17 @@ fn run(
    let mut bytes_written=0usize;
    loop{
     if bytes_written>=IO_BUDGET{break;}
-    let Some(front)=pending.front_mut() else{break};
+    let Some(front)=pending.front() else{break};
+    // Before the FIRST byte, a cancelled or deadline-expired call can
+    // be skipped without creating a partial frame on the TCP stream.
+    // Once offset>0, finish that frame even if its receipt has gone.
+    if front.offset==0&&front.request_id.is_some_and(|id|
+     !shared.book.is_live(id,Instant::now())
+    ){
+     discard(&shared,pending.pop_front().expect("front exists"));
+     continue;
+    }
+    let front=pending.front_mut().expect("front exists");
     let end=front.offset.saturating_add(IO_BUDGET-bytes_written)
      .min(front.bytes.len());
     match socket.write(&front.bytes[front.offset..end]){
