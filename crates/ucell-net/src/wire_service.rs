@@ -450,14 +450,28 @@ mod tests{
    .unwrap().wait(Duration::from_secs(3)).unwrap();
   assert_eq!(first.body,Value::I64(7));
   actor.migrate_additive(program(2)).unwrap();
-  let second=client.handle().call(request,Duration::from_secs(3))
-   .unwrap().wait(Duration::from_secs(3)).unwrap();
+  let second_receipt=client.handle().call(request.clone(),Duration::from_secs(3))
+   .unwrap();
+  let second_id=second_receipt.request_id;
+  let second=second_receipt.wait(Duration::from_secs(3)).unwrap();
   assert_eq!(second.body,Value::I64(14));
   assert_eq!(second.schema_version,1);
+  // Two distinct client sessions SHOULD NOT both start with ID=1.
+  // Otherwise ProgramCell's Actor-scoped replay table would reject
+  // the next perfectly legitimate client as ReplayConflict.
+  let mut other=WireClient::connect(server.local_addr(),ClientLimits::default())
+   .unwrap();
+  let third_receipt=other.handle().call(request,Duration::from_secs(3))
+   .unwrap();
+  assert_ne!(second_id>>64,third_receipt.request_id>>64);
+  let third=third_receipt.wait(Duration::from_secs(3)).unwrap();
+  assert_eq!(third.body,Value::I64(21));
+  assert_eq!(third.schema_version,1);
   let Value::Record(state)=ucell_schema::decode(&actor.snapshot().unwrap())
    .unwrap() else{panic!("state must remain a record")};
-  assert_eq!(state.get(&1),Some(&Value::I64(14)));
+  assert_eq!(state.get(&1),Some(&Value::I64(21)));
   assert_eq!(state.get(&2),Some(&Value::Bool(true)));
+  other.shutdown();
   client.shutdown();
   server.shutdown();
  }

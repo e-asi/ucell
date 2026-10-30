@@ -470,6 +470,28 @@ mod tests{
   server.shutdown();
  }
  #[test]
+ fn cancelling_a_pending_rpc_resolves_receipt_without_stopping_socket(){
+  let runtime=Runtime::new(2,8).unwrap();
+  let actor=runtime.spawn(8,|_request:RoutedWire,_|ActorDecision::Continue).unwrap();
+  let mut server=ActorWireServer::bind_routed(
+   &runtime,"127.0.0.1:0",actor,InboundLimits::default()
+  ).unwrap();
+  let mut client=WireClient::connect(server.local_addr(),ClientLimits::default())
+   .unwrap();
+  let request=WireEnvelope{
+   actor_type_id:44,schema_version:1,handler_id:7,request_id:0,
+   arguments:Value::Record(BTreeMap::new())
+  };
+  let receipt=client.handle().call(request,Duration::from_secs(20)).unwrap();
+  let id=receipt.request_id;
+  assert!(client.handle().cancel(id));
+  assert_eq!(receipt.wait(Duration::from_secs(1)),Err(CallError::Cancelled));
+  assert!(!client.handle().cancel(id));
+  assert_eq!(client.pending_calls(),0);
+  assert!(!client.handle().is_stopped());
+  client.shutdown();server.shutdown();
+ }
+ #[test]
  fn remote_plaintext_requires_explicit_unsafe_opt_in(){
   let result=WireClient::connect(
    "192.0.2.1:1",ClientLimits::default()
