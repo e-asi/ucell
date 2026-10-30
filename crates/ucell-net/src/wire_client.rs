@@ -473,6 +473,41 @@ mod tests{
   server.shutdown();
  }
  #[test]
+ fn hundreds_of_one_way_messages_do_not_starve_same_socket_rpc_reply(){
+  use std::sync::atomic::{AtomicUsize,Ordering};
+  let runtime=Runtime::new(4,8).unwrap();
+  let received=Arc::new(AtomicUsize::new(0));
+  let count=Arc::clone(&received);
+  let actor=runtime.spawn(1024,move|request:RoutedWire,_|{
+   if request.envelope.request_id==0{
+    count.fetch_add(1,Ordering::Relaxed);
+   }else{
+    request.reply(ReplyStatus::Ok,Value::U64(777)).unwrap();
+   }
+   ActorDecision::Continue
+  }).unwrap();
+  let mut server=ActorWireServer::bind_routed(
+   &runtime,"127.0.0.1:0",actor,
+   InboundLimits{max_pending_frames:512,..InboundLimits::default()}
+  ).unwrap();
+  let mut client=WireClient::connect(server.local_addr(),ClientLimits{
+   command_capacity:512,..ClientLimits::default()
+  }).unwrap();
+  let request=WireEnvelope{
+   actor_type_id:101,schema_version:1,handler_id:7,request_id:0,
+   arguments:Value::Record(BTreeMap::new())
+  };
+  for _ in 0..300{
+   client.handle().notify(request.clone()).unwrap();
+  }
+  let result=client.handle().call(request,Duration::from_secs(8))
+   .unwrap().wait(Duration::from_secs(8)).unwrap();
+  assert_eq!(result.body,Value::U64(777));
+  assert_eq!(result.status,ReplyStatus::Ok);
+  assert_eq!(received.load(Ordering::Relaxed),300);
+  client.shutdown();server.shutdown();
+ }
+ #[test]
  fn cancelling_a_pending_rpc_resolves_receipt_without_stopping_socket(){
   let runtime=Runtime::new(2,8).unwrap();
   let actor=runtime.spawn(8,|_request:RoutedWire,_|ActorDecision::Continue).unwrap();
