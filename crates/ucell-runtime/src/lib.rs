@@ -617,6 +617,8 @@ mod tests {
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),
             ActorExit{id:actor.id(),reason:StopReason::Panicked});
         assert!(actor.is_quiescent());
+        // Break the test fixture's cell -> ActorRef -> handler -> cell cycle.
+        *lock(&cell)=None;
     }
 
     #[test]
