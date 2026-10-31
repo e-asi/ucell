@@ -627,6 +627,108 @@ mod tests{
         drop(all);
         assert!(registry.reclaim(id));
     }
+
+    #[test]
+    fn full_duplex_iocp_preserves_receive_bytes_and_send_ack_separately(){
+        use std::io::Write;
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server,_)=listener.accept().unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let residency=ResidencyRegistry::new();
+        let id=[175u8;32];
+        residency.register(Arc::new(CodeImage::new(175,id,1,()))).unwrap();
+        let writer=IocpWriter::new_with_io_limits(4,1,1024,64).unwrap();
+        let socket=writer.register(client).unwrap();
+        let recv=writer.recv(socket,64,
+            residency.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+        let send=writer.send(socket,b"ucell-send".to_vec(),
+            residency.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+        server.write_all(b"hello").unwrap();
+        let mut server_bytes=[0u8;10];
+        server.read_exact(&mut server_bytes).unwrap();
+        assert_eq!(&server_bytes,b"ucell-send");
+        let mut send_event=None;
+        let mut recv_event=None;
+        for _ in 0..40{
+            writer.poll_kernel(Duration::from_millis(100)).unwrap();
+            while let Some(event)=writer.try_take_ready(){
+                match event.direction{
+                    IoDirection::Send=>send_event=Some(event),
+                    IoDirection::Receive=>recv_event=Some(event),
+                }
+            }
+            if send_event.is_some()&&recv_event.is_some(){break;}
+        }
+        let sent=send_event.expect("send IOCP packet absent");
+        assert_eq!(sent.token,send);
+        assert_eq!(sent.completion.outcome.result,IoResult::Bytes(10));
+        assert!(sent.received.is_none());
+        let received=recv_event.expect("receive IOCP packet absent");
+        assert_eq!(received.token,recv);
+        let n=match received.completion.outcome.result{
+            IoResult::Bytes(n)=>n,_=>panic!("unexpected recv result")
+        };
+        assert!(n>0&&n<=5);
+        assert_eq!(received.received.as_deref(),Some(&b"hello"[..n]));
+        assert_eq!(residency.pins(id),Ok(2));
+        drop(sent);drop(received);
+        assert_eq!(residency.pins(id),Ok(0));
+        assert_eq!(writer.pending_kernel(),0);
+        assert_eq!(writer.stats().total,0);
+        assert!(residency.reclaim(id));
+    }
+    #[test]
+    fn receive_zero_byte_completion_is_peer_fin_not_cancellation(){
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server,_)=listener.accept().unwrap();
+        let residency=ResidencyRegistry::new();
+        let id=[176u8;32];
+        residency.register(Arc::new(CodeImage::new(176,id,1,()))).unwrap();
+        let writer=IocpWriter::new_with_io_limits(2,1,64,64).unwrap();
+        let socket=writer.register(client).unwrap();
+        let token=writer.recv(socket,16,
+            residency.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+        drop(server);
+        let mut ready=None;
+        for _ in 0..30{
+            writer.poll_kernel(Duration::from_millis(100)).unwrap();
+            if let Some(event)=writer.try_take_ready(){ready=Some(event);break;}
+        }
+        let event=ready.expect("EOF completion missing");
+        assert_eq!(event.token,token);
+        assert_eq!(event.direction,IoDirection::Receive);
+        assert_eq!(event.completion.outcome.result,IoResult::Bytes(0));
+        assert_eq!(event.received.as_deref(),Some(&[][..]));
+        drop(event);
+        assert!(residency.reclaim(id));
+    }
+    #[test]
+    fn receive_cancellation_requires_final_iocp_ack_before_unload(){
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_server,_)=listener.accept().unwrap();
+        let residency=ResidencyRegistry::new();
+        let id=[177u8;32];
+        residency.register(Arc::new(CodeImage::new(177,id,1,()))).unwrap();
+        let writer=IocpWriter::new_with_io_limits(1,1,64,64).unwrap();
+        let socket=writer.register(client).unwrap();
+        let token=writer.recv(socket,16,
+            residency.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+        let _=writer.cancel(token).unwrap();
+        assert!(residency.pins(id).unwrap()>0);
+        assert!(!residency.reclaim(id));
+        let (events,drained)=writer.drain_until(Duration::from_secs(3)).unwrap();
+        assert!(drained);
+        assert_eq!(events.len(),1);
+        assert_eq!(events[0].token,token);
+        assert_eq!(events[0].direction,IoDirection::Receive);
+        assert!(matches!(events[0].completion.outcome.result,
+            IoResult::Cancelled|IoResult::Failed(_)|IoResult::Bytes(_)));
+        drop(events);
+        assert!(residency.reclaim(id));
+    }
     #[test]
     fn iocp_stop_fences_new_socket_registration(){
         let writer=IocpWriter::new(2).unwrap();
