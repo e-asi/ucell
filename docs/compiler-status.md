@@ -61,3 +61,33 @@ type identity, even when schema version matches.
 
 Source-only demonstrations and scripts are in examples/cer-player,
 examples/cer-native-upgrade and scripts/cer-native-spike-*.
+
+## Direct LLVM native synchronous Actor Handler source backend
+
+The new `ucellc actor-llvm-generate` command translates the synchronous
+scalar Actor Handler body directly to LLVM machine-code IR, while
+retaining the canonical GuestV1 ABI in a Rust bridge. Each handler
+gets a stable `ucell_actor_<Actor>_<Handler>_core` native symbol.
+Its inputs and outputs are i64 bit patterns (bool normalized 0/1);
+checked overflow/division and loop-budget failures return GuestStatus
+Failed rather than calling a host-killing LLVM trap.
+
+The compiler packages native handler objects, generated Rust GuestV1
+bridge, canonical Schema, type ID, migration, initial state and
+MessageCatalog into the same cdylib. The output ABI bridge checks
+overlapping writable spans and descriptor buffers before copying
+canonical encoded state/replies. The original Rust bootstrap Actor
+backend remains available separately.
+
+The generic MIR and Actor MIR now lower Boolean `&&` and `||` using
+real CFG short-circuit branches rather than eagerly evaluating RHS.
+
+```text
+ucellc actor-llvm-generate main.cer ACTOR VERSION OUT_DIR
+ucellc actor-llvm-build main.cer ACTOR VERSION OUT_DIR
+```
+
+See `docs/native-llvm-actor.md` and `examples/cer-llvm-actor/`.
+**SOURCE ONLY:** This implementation has not been compiled or run.
+Direct Actor Async/await, arbitrary calls, aggregate state, native
+yield/resume scheduling, linking and unload stress tests remain open.
