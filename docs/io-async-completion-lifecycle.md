@@ -5,7 +5,7 @@ The `ucell-io` OperationTable now has two intentionally separate profiles:
 | Profile | Begin | Submission | Finalization |
 |---|---|---|---|
 | Synchronous Mio nonblocking write | `begin` / `begin_pinned` | One short blocking-free `with_buffer` closure performs `write()` | `complete()` after the syscall and all leases have returned |
-| Kernel-asynchronous IOCP/overlapped | `begin_async_pinned` | `arm_async` BEFORE issuing the OS call | `complete_async` ONLY on final authoritative OS completion |
+| Kernel-asynchronous IOCP send/receive | `begin_async_pinned` (send), `begin_async_receive_pinned` (recv) | `arm_async` BEFORE issuing `WSASend` or `WSARecv` | `unsafe acknowledge_async` on final GQCS acknowledgement; claim `IocpEvent` from ready FIFO |
 
 ## Strict native I/O operation states
 
@@ -98,15 +98,18 @@ this must NEVER run on an Actor scheduler worker. The queue size is
 bounded by the operation table capacity because each live slot owns
 at most one final acknowledgement.
 
-**Windows send-only implementation added:** `windows_iocp::IocpWriter`
-uses actual CreateIoCompletionPort / WSASend / GetQueuedCompletionStatus
-and integrates this queued acknowledgement protocol, with per-request
-heap-stable OVERLAPPED ownership and CancelIoEx cancellation intent.
-Its `drain_until` returns both pinned results and a terminal-drain flag.
-The Windows implementation is still source-only and unverified;
-WSARecv, AcceptEx, whole-server integration and Linux kernel-native
-async I/O remain outstanding. The default Mio readiness reactor still
-uses the short synchronous write/complete path. See
+**Windows full-duplex IOCP implementation source added:**
+`windows_iocp::IocpTransport` (also exported as `IocpWriter`) uses
+CreateIoCompletionPort, WSASend, WSARecv, GetQueuedCompletionStatus and
+CancelIoEx. Send contexts hold an immutable KernelBuffer Arc; recv
+contexts exclusively own their kernel-writable Box<[u8]> and native
+flags. The OperationTable never aliases recv bytes as immutable Arc.
+Both directions share final acknowledgement, a bounded ready FIFO,
+and pinned `IocpEvent` dispatch. `drain_until` preserves completed
+event ownership on OS errors. This remains an UNCOMPILED source
+implementation; AcceptEx, default EchoServer/Wire integration and a
+Linux kernel-native driver remain incomplete. The existing Mio reactor
+still runs its normal readiness path. See
 `docs/windows-iocp-driver.md`.
 
 ## Completion-to-callback handoff
@@ -155,10 +158,10 @@ with process-unique registry IDs and monotonic callback sequence IDs:
 ## Limitations and final verification
 
 The portable lifetime contract and callback registry now have an
-initial concrete Windows **send-only IOCP** user. They do not yet
-constitute a complete IOCP receive/accept or Linux kernel-native
-async network stack, nor do they make arbitrary FFI calls or Windows
-`CancelIoEx` intrinsically safe. The OS backend is responsible for
+initial concrete Windows **full-duplex send/receive IOCP** user.
+They do not yet constitute a complete IOCP AcceptEx server or Linux
+kernel-native async stack, nor do they make arbitrary FFI calls or
+Windows `CancelIoEx` intrinsically safe. The OS backend is responsible for
 lifetime-proofed kernel OVERLAPPED ownership, retained final
 completion events when `Busy`, generation validation, and stopping
 callbacks before releasing a native image.
