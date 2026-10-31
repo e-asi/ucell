@@ -6,6 +6,7 @@
 //! be destroyed on CancelIoEx or a shutdown request alone.
 #![cfg(windows)]
 
+use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::io;
 use std::mem;
@@ -53,7 +54,9 @@ pub struct SocketId(pub u64);
 /// alive until GetQueuedCompletionStatus dequeues the final packet.
 #[repr(C)]
 struct SendContext{
-    overlapped:OVERLAPPED,
+    // Kernel mutates OVERLAPPED asynchronously; UnsafeCell is needed
+    // rather than lending an ordinary Rust shared reference to it.
+    overlapped:UnsafeCell<OVERLAPPED>,
     wsabuf:WSABUF,
     token:OpToken,
     bytes:KernelBuffer,
@@ -66,7 +69,7 @@ impl SendContext{
         let mut ctx=Box::new(Self{
             // SAFETY: an all-zero Windows OVERLAPPED is the required
             // initial state. Never move this Box after OS submission.
-            overlapped:unsafe{mem::zeroed()},
+            overlapped:UnsafeCell::new(unsafe{mem::zeroed()}),
             wsabuf:WSABUF{len,buf:ptr::null_mut()},
             token,bytes,socket,
         });
@@ -74,7 +77,7 @@ impl SendContext{
         Ok(ctx)
     }
     fn overlapped_ptr(&mut self)->*mut OVERLAPPED{
-        &mut self.overlapped
+        self.overlapped.get()
     }
 }
 // Owned by the driver's Mutex, not shared through unprotected pointers.
@@ -198,7 +201,7 @@ impl IocpWriter{
             // Form two disjoint raw pointers without overlapping Rust
             // &mut borrows of this same pinned native context.
             let wsabuf=&mut context.wsabuf as *mut WSABUF;
-            let overlapped=&mut context.overlapped as *mut OVERLAPPED;
+            let overlapped=context.overlapped.get();
             WSASend(socket,wsabuf,1,ptr::null_mut(),0,overlapped,None)
         };
         if sent==0{return Ok(token);}
@@ -227,7 +230,7 @@ impl IocpWriter{
             // SAFETY: context remains pinned under state lock.
             let ok=unsafe{
                 CancelIoEx(ctx.socket.as_raw_socket() as HANDLE,
-                           &ctx.overlapped)
+                           ctx.overlapped.get().cast_const())
             };
             if ok==0{
                 let error=unsafe{GetLastError()} as i32;
@@ -333,7 +336,7 @@ impl IocpWriter{
             // constitute an OS completion or authorize buffer free.
             unsafe{
                 let _=CancelIoEx(ctx.socket.as_raw_socket() as HANDLE,
-                                 &ctx.overlapped);
+                                 ctx.overlapped.get().cast_const());
             }
         }
         drop(state);
