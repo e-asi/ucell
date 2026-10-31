@@ -89,6 +89,31 @@ panic-payload destructor checks live CodeImage pin counts. The timer
 test suite declares its direct `ucell-code-lifetime` test-only
 dependency. These source tests remain unexecuted.
 
+## Borrowed callback results and panic payloads
+
+`PinnedCallback::with` now also returns `PinnedResource<R>`, not
+plain `R`. Even a shared borrow of a callback can return a native
+closure or cloned callable object whose code image must survive the
+borrowed wrapper's destruction.
+
+Both `with` and `run` catch Rust unwinding callbacks and destroy the
+original panic payload while their old image pins are still alive.
+They then rethrow a sanitized panic (the original panic payload was
+intentionally destroyed to prevent its guest-native Drop glue escaping
+the pinned lifetime). External callers that previously downcast the
+original panic payload must adapt before the ABI is frozen. This
+does NOT catch aborts, arbitrary foreign exceptions or unsafe raw
+native pointers.
+
+A Host-managed `CallbackRegistry<F>` now provides bounded callback
+admission, never-reused process-local identifiers, unregister that
+does not revoke existing invocation leases, and strong
+`PinnedResource<R>` result ownership. `ReleaseManager::register_callback`
+connects its signed prepared release to the callback registry while
+holding the proper CodeImage pin. Details and remaining kernel-side
+trampoline obligations are documented in
+`docs/io-async-completion-lifecycle.md`.
+
 ## New source-only regressions
 
 - Reentrant native handler panic and migration-adapter panic payload
