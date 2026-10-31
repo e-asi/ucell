@@ -102,6 +102,8 @@ pub struct IocpWriter{
     port:HANDLE,
     state:Mutex<State>,
     ops:Arc<OperationTable>,
+    max_sockets:usize,
+    max_send_bytes:usize,
 }
 
 // A Windows HANDLE is a process-local opaque value. Access to all
@@ -112,7 +114,15 @@ unsafe impl Sync for IocpWriter{}
 
 impl IocpWriter{
     pub fn new(max_inflight:usize)->io::Result<Self>{
-        if max_inflight==0{return Err(invalid());}
+        Self::new_with_limits(max_inflight,max_inflight,1024*1024)
+    }
+    /// Enforce independent socket, in-flight, and per-send byte quotas.
+    /// At most max_inflight heap-stable OVERLAPPED contexts can be live.
+    pub fn new_with_limits(
+        max_inflight:usize,max_sockets:usize,max_send_bytes:usize
+    )->io::Result<Self>{
+        if max_inflight==0||max_sockets==0||max_send_bytes==0||
+           max_send_bytes>u32::MAX as usize{return Err(invalid());}
         // SAFETY: INVALID_HANDLE_VALUE with null existing port
         // creates a new, privately owned completion port.
         let port=unsafe{
@@ -127,12 +137,16 @@ impl IocpWriter{
                 tokens:HashMap::new(),
             }),
             ops:Arc::new(OperationTable::new(max_inflight)),
+            max_sockets,max_send_bytes,
         })
     }
     pub fn operations(&self)->Arc<OperationTable>{Arc::clone(&self.ops)}
     pub fn register(&self,stream:TcpStream)->io::Result<SocketId>{
         let mut state=lock(&self.state);
         if state.closed{return Err(io::Error::other("IOCP writer stopped"));}
+        if state.sockets.len()>=self.max_sockets{
+            return Err(io::Error::other("IOCP socket capacity exhausted"));
+        }
         let id=SocketId(state.next_socket);
         state.next_socket=state.next_socket.checked_add(1)
             .ok_or_else(invalid)?;
@@ -164,7 +178,7 @@ impl IocpWriter{
         if pin.reason()!=RetainReason::NativeIo{
             return Err(operation_error(OpError::InvalidPinReason));
         }
-        if bytes.len()>u32::MAX as usize{return Err(invalid());}
+        if bytes.len()>self.max_send_bytes{return Err(invalid());}
         let mut state=lock(&self.state);
         if state.closed{return Err(io::Error::other("IOCP writer stopped"));}
         let stream=Arc::clone(
