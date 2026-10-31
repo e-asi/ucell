@@ -430,6 +430,17 @@ impl OperationTable{
   drop(pin);
   Some((token,ConfirmedCompletion{outcome,callback_pin}))
  }
+ /// Wait for at least one finalized entry to become ready, without
+ /// CLAIMING it. The Windows full-duplex driver must atomically claim
+ /// its matching direction/receive-payload metadata afterwards; it
+ /// cannot use wait_ready_async() because that consumes the token.
+ pub fn wait_for_ready_signal(&self,timeout:Duration)->bool{
+  let state=lock(&self.table);
+  let (state,_)=self.ready_wake.wait_timeout_while(
+   state,timeout,|table|table.ready.is_empty()
+  ).unwrap_or_else(|poisoned|poisoned.into_inner());
+  !state.ready.is_empty()
+ }
  /// Block only the Host/OS completion management thread, never an Actor
  /// scheduler worker. None represents timeout, not kernel completion.
  pub fn wait_ready_async(
@@ -1216,5 +1227,26 @@ mod tests{
   assert_eq!(registry.pins(id),Ok(1));
   drop(completion);
   assert!(registry.reclaim(id));
+ }
+
+ #[test]
+ fn signal_wait_does_not_steal_ready_token_from_full_duplex_driver(){
+  use ucell_code_lifetime::CodeImage;
+  use ucell_lifecycle::ResidencyRegistry;
+  let images=ResidencyRegistry::new();
+  let id=[153u8;32];
+  images.register(Arc::new(CodeImage::new(153,id,1,()))).unwrap();
+  let table=OperationTable::new(1);
+  let token=table.begin_async_receive_pinned(8,
+   images.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+  table.arm_async(token).unwrap();
+  unsafe{table.acknowledge_async(token,IoResult::Bytes(4))}.unwrap();
+  assert!(table.wait_for_ready_signal(Duration::from_millis(1)));
+  assert_eq!(table.stats().ready,1);
+  let (actual,completion)=table.try_take_ready_async().unwrap();
+  assert_eq!(actual,token);
+  assert_eq!(completion.outcome.result,IoResult::Bytes(4));
+  drop(completion);
+  assert!(images.reclaim(id));
  }
 }
