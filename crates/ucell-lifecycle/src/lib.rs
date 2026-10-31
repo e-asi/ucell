@@ -139,8 +139,13 @@ pub struct PinnedCallback<F>{
 }
 impl<F>PinnedCallback<F>{
  pub fn new(callback:F,guard:ImagePin)->Self{Self{callback:Some(callback),guard}}
- pub fn with<R>(&self,invoke:impl FnOnce(&F)->R)->R{
-  invoke(self.callback.as_ref().expect("callback alive"))
+ /// Borrow a native callback while retaining its original image pin
+ /// on the result. R can contain an owned clone of the callback or
+ /// another native-code object; returning a bare R would allow that
+ /// native code to outlive this PinnedCallback.
+ pub fn with<R>(&self,invoke:impl FnOnce(&F)->R)->PinnedResource<R>{
+  let result=invoke(self.callback.as_ref().expect("callback alive"));
+  PinnedResource::new(result,self.guard.clone())
  }
  pub fn image_version(&self)->u64{self.guard.code.version}
  /// Transfer callback ownership to a user-supplied call, retaining
@@ -189,7 +194,7 @@ mod tests{
   let image=Arc::new(CodeImage::new(1,id,1,()));
   registry.register(Arc::clone(&image)).unwrap();
   let callback=PinnedCallback::new(||42,registry.pin(id,RetainReason::Callback).unwrap());
-  assert_eq!(callback.with(|f|f()),42);
+  assert_eq!(*callback.with(|f|f()).get(),42);
   drop(image);
   assert!(!registry.reclaim(id));
   assert_eq!(registry.report()[0].pinned_by_reason[RetainReason::Callback as usize],1);
@@ -280,6 +285,26 @@ mod tests{
   });
   assert_eq!(registry.pins(id),Ok(1));
   drop(value);
+  assert!(registry.reclaim(id));
+ }
+
+ #[test]
+ fn borrowed_callback_return_clone_remains_guarded_after_parent_drop(){
+  let registry=ResidencyRegistry::new();
+  let id=[116u8;32];
+  registry.register(Arc::new(CodeImage::new(116,id,1,()))).unwrap();
+  let callback=PinnedCallback::new(
+   Arc::new(||7u64),registry.pin(id,RetainReason::Callback).unwrap()
+  );
+  // Borrow-only APIs may return an owned clone of a callable guest
+  // pointer; the result must retain its own native CodeImage pin.
+  let copied=callback.with(Arc::clone);
+  assert_eq!(registry.pins(id),Ok(2));
+  drop(callback);
+  assert_eq!(registry.pins(id),Ok(1));
+  assert_eq!((copied.get())(),7);
+  assert!(!registry.reclaim(id));
+  drop(copied);
   assert!(registry.reclaim(id));
  }
 }
