@@ -214,6 +214,7 @@ struct Connection{
  credit_controlled:bool,
  pending:Option<ReadEvent>,
  writes:VecDeque<PendingWrite>,
+ write_blocked:bool,
  closing:bool,
  closed_at:Option<Instant>,
 }
@@ -427,7 +428,9 @@ fn run(
        pause(&poll,conn)
       }else{arm(&poll,conn)};
       if update.is_err(){failed_actor=true;break;}
-      send_ready.insert(id);
+      // Submissions are NOT kernel WRITABLE signals. A socket that
+      // already returned WouldBlock must wait for the OS edge.
+      if !conn.write_blocked{send_ready.insert(id);}
      }else{finish_write(&shared,job,Err(WriteFailure::Closed));}
     }
     Ok(Command::Close(id))=>{
@@ -506,7 +509,10 @@ fn run(
        finish_write(&shared,complete,Ok(len));
       }
      }
-     Err(error) if error.kind()==io::ErrorKind::WouldBlock=>break,
+     Err(error) if error.kind()==io::ErrorKind::WouldBlock=>{
+      conn.write_blocked=true;
+      break;
+     },
      Err(error) if error.kind()==io::ErrorKind::Interrupted=>continue,
      Err(error)=>{
       failed_writes.push((id,WriteFailure::Socket(error.raw_os_error().unwrap_or(-1))));
@@ -636,7 +642,8 @@ fn run(
     let mut conn=Connection{
      stream,token,peer,registered:false,paused:false,credit_controlled,
      pending:Some(ReadEvent::Accepted{connection:id,peer}),
-     writes:VecDeque::new(),closing:false,closed_at:None,
+     writes:VecDeque::new(),write_blocked:false,
+     closing:false,closed_at:None,
     };
     match deliver_pending(&poll,&actor,&mut conn){
      Ok(true)=>{if !conn.paused{ready.insert(id);}},
@@ -674,7 +681,12 @@ fn run(
     continue;
    }
    if let Some(&id)=token_owner.get(&event.token()){
-    if event.is_writable(){send_ready.insert(id);}
+    if event.is_writable(){
+     if let Some(conn)=sessions.get_mut(&id){
+      conn.write_blocked=false;
+     }
+     send_ready.insert(id);
+    }
     if event.is_readable()||event.is_read_closed()||event.is_error(){
      ready.insert(id);
     }
