@@ -54,6 +54,40 @@ The first registered native socket is Host-owned; Guest ownership
 begins only when the explicit image pin is attached. This prevents
 AcceptEx callbacks from introducing untracked native function pointers.
 
+## Bounded native server admission pump
+
+`ucell_net::iocp_server::IocpServerPump` now combines the
+`IocpAcceptor` and `IocpWriter` under one Host-facing API while
+maintaining separate native IOCP ports:
+
+- `bind(address,max_pending_accepts,max_connections,max_operations,
+  max_send_bytes,max_receive_bytes)` creates both engines and
+  initially preposts `min(max_pending_accepts,max_connections)`
+  AcceptEx requests.
+- `poll_once(timeout)` is to be executed from a dedicated Host
+  listener thread. It refills the bounded AcceptEx backlog, receives
+  one final accept packet, and calls the lossless
+  `AcceptedConnection::attach_to` transport handoff.
+- `PumpEvent::Attached` contains both AcceptToken and SocketId for
+  typed Actor notification; Host may use
+  `iocp_accept::try_forward_accepted` when it needs an explicit
+  version-pinned Actor mailbox handoff instead.
+- On full or stopped transport, `PumpEvent::Backpressured` keeps
+  the ORIGINAL connected TCP socket in a dedicated bounded blocked
+  slot. `poll_once` retries that socket before accepting more
+  clients. `take_blocked` allows a supervisor to assume ownership
+  and apply its own overload policy.
+- `stop()` requests cancellation in both engines; neither is
+  declared drained until its own definitive OS completion packets
+  have been collected via `drain_until`.
+
+The bounded pump is the first native TCP server admission loop, but
+it is still source-only and is not wired as the default EchoServer.
+The Host must arrange fair retries/backoff under sustained connection
+capacity pressure, and must drive the full-duplex IOCP
+`poll_kernel` loop on a separate Host worker; busy-looping on a
+Backpressured event from an Actor scheduler is explicitly forbidden.
+
 ## Cancellation and close
 
 `IocpAcceptor::cancel(AcceptToken)` and `stop()` only request
