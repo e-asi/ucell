@@ -1340,3 +1340,51 @@ This milestone is NOT a verified or production-ready implementation.
   native server or automatic replacement for the Mio EchoServer.
 - Source-only: no compilation, tests, CI, OS ABI verification,
   benchmarks, memory sanitizer or performance tuning executed.
+
+## Linux native TCP Host server source milestone: socket lease + bounded I/O
+
+- Fixed a previous native old-image escape route:
+  `EpollReactor::socket` now returns `EpollSocketLease` instead of
+  a bare Arc<TcpStream>. The lease retains an independent original
+  native CodeImage pin and a per-socket I/O gate; unregister revokes
+  all future reads/writes through old leases while waiting for a
+  currently executing short nonblocking syscall to finish.
+  The stream Arc and guest drop glue are released before the pin.
+- Added `crates/ucell-net/src/linux_stream.rs`:
+  `EpollWriteQueue` has global, per-connection, per-message and
+  per-turn byte limits, FIFO partial write offsets, explicit EAGAIN,
+  error and cancellation paths, and release of completed/aborted
+  ImagePins outside the queue mutex.
+- Added `EpollIoDriver` read turns with bounded allocation,
+  short nonblocking kernel syscalls, max read bytes, EAGAIN,
+  EINTR retry cap, EOF and error reporting. `EpollIoTurn` owns the
+  ready event's original version pin while carrying the completed
+  read bytes and write receipt. `forward_io_turn` places that
+  complete resource into a bounded Actor mailbox.
+- Added `crates/ucell-net/src/linux_accept.rs`:
+  native accept4 with SOCK_NONBLOCK/SOCK_CLOEXEC, EPOLLONESHOT
+  listener, bounded ready queue, accept fairness budget,
+  reactor handoff retaining original socket on capacity rejection,
+  stop fence and owned pending socket drain.
+- Added `crates/ucell-net/src/linux_server.rs`:
+  `LinuxServerPump` combines accept4/epoll, TCP read/write turns,
+  bounded output memory, capacity-backpressured accepted sockets,
+  explicit Host close and shutdown ownership returns. Linux network
+  Host code is now able to transfer real localhost TCP payloads
+  through a source-only echo-style test fixture.
+- New regression SOURCE for socket lease unregister, actual bounded
+  nonblocking read/write, partial FIFO writes, global/per-connection
+  memory quotas, read fairness budgets, native Actor data delivery
+  while retiring old code, accept queue pressure and full server
+  loopback response. No regression source was run.
+- Updated docs/linux-native-epoll.md and
+  docs/implementation-status.md. Existing Mio EchoServer/Wire remains
+  unchanged, as do the older public branch and PR layout.
+- OPEN: production-safe per-poller sharding (current queue uses one
+  global mutex for nonblocking write turns), autonomous Host worker
+  fairness and bounded Actor message credit, OS-native integration
+  testing, true compiler-to-native-Actor lowering and remaining
+  canonical hot-reload/ARB/wire/consensus acceptance gates.
+- As requested, NO compilation, tests, CI, benchmarks, sanitizer or
+  native DSO unloading validation has been performed. One branch:
+  feature/runtime-s0, main untouched.
