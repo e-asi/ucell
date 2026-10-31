@@ -995,3 +995,28 @@ This milestone is NOT a verified or production-ready implementation.
   production IOCP, distributed consensus or complete supervision FSM.
 - All changes remain on feature/runtime-s0 and are SOURCE ONLY:
   no intermediate compilation, tests, sanitizers or benchmarks run.
+
+## Source checkpoint: native CodeImage safe drop paths
+
+- Hardened ProgramCell dispatch and migration panic handling:
+  release the Actor state/migration mutex before disposing of owned
+  Rust panic payloads, while retaining the exact old GuestProgram
+  and CodeImage strong guards. No failed migration commits state.
+- ReleaseManager retirement detaches inactive, unpinned, unreferenced
+  Prepared programs under its state mutex, then drops ALL detached
+  guest handlers outside that lock before attempting CodeImage
+  residency reclamation. Tests cover reentrant handler destructors,
+  active releases, extra Actor refs and native callback pins.
+- EffectExecutor rejection paths drop unsent Task closures and their
+  potentially native-owned capture destructors outside its sender
+  admission lock; atomic admission vs shutdown is preserved.
+- Offloaded async effect panics dispose their panic payload BEFORE
+  releasing the callback's classified CodeImage pin / handle.
+- Added source-only regressions for reentrant panic/destructor paths
+  in ucell-app, ucell-release, ucell-effects-executor and
+  ucell-async-host. Design: docs/native-drop-lock-safety.md.
+- Commits: 853eea79, e9b820f2, e9bf9317, 11284e67,
+  922a07ae, daa0b909.
+- OPEN: FFI/raw symbol ownership, native DSO unload, async OS
+  completion lifetime, migration across detached effects and full
+  verification gates. No compilation or tests run by request.
