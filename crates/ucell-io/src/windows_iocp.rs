@@ -7,7 +7,7 @@
 #![cfg(windows)]
 
 use std::cell::UnsafeCell;
-use std::collections::HashMap;
+use std::collections::{HashMap,HashSet};
 use std::io;
 use std::mem;
 use std::net::TcpStream;
@@ -80,33 +80,40 @@ struct IoContext{
     flags:UnsafeCell<u32>,
     wsabuf:WSABUF,
     token:OpToken,
+    socket_id:SocketId,
     direction:IoDirection,
     send_bytes:Option<KernelBuffer>,
     recv_bytes:Option<Box<[u8]>>,
     socket:Arc<TcpStream>,
 }
 impl IoContext{
-    fn new_send(token:OpToken,bytes:KernelBuffer,socket:Arc<TcpStream>)
+    fn new_send(
+        token:OpToken,socket_id:SocketId,bytes:KernelBuffer,
+        socket:Arc<TcpStream>
+    )
     ->io::Result<Box<Self>>{
         let len=u32::try_from(bytes.len()).map_err(|_|invalid())?;
         let mut ctx=Box::new(Self{
             overlapped:UnsafeCell::new(unsafe{mem::zeroed()}),
             flags:UnsafeCell::new(0),
             wsabuf:WSABUF{len,buf:ptr::null_mut()},
-            token,direction:IoDirection::Send,
+            token,socket_id,direction:IoDirection::Send,
             send_bytes:Some(bytes),recv_bytes:None,socket
         });
         ctx.wsabuf.buf=ctx.send_bytes.as_ref().unwrap().as_ptr() as *mut u8;
         Ok(ctx)
     }
-    fn new_receive(token:OpToken,capacity:usize,socket:Arc<TcpStream>)
+    fn new_receive(
+        token:OpToken,socket_id:SocketId,capacity:usize,
+        socket:Arc<TcpStream>
+    )
     ->io::Result<Box<Self>>{
         let len=u32::try_from(capacity).map_err(|_|invalid())?;
         let mut ctx=Box::new(Self{
             overlapped:UnsafeCell::new(unsafe{mem::zeroed()}),
             flags:UnsafeCell::new(0),
             wsabuf:WSABUF{len,buf:ptr::null_mut()},
-            token,direction:IoDirection::Receive,
+            token,socket_id,direction:IoDirection::Receive,
             send_bytes:None,
             recv_bytes:Some(vec![0u8;capacity].into_boxed_slice()),
             socket
@@ -135,6 +142,10 @@ struct State{
     // Indexed by the exact pinned OVERLAPPED pointer returned from GQCS.
     inflight:HashMap<usize,Box<IoContext>>,
     tokens:HashMap<OpToken,usize>,
+    // TCP byte-stream correctness: exactly one pending send and one
+    // pending receive per socket; multiple connections run concurrently.
+    sending:HashSet<SocketId>,
+    receiving:HashSet<SocketId>,
     // Recorded before the corresponding table acknowledgement is made
     // ready to consumers. Full-duplex results preserve receive bytes.
     finished:HashMap<OpToken,(IoDirection,Option<Vec<u8>>)>,
@@ -209,6 +220,7 @@ impl IocpWriter{
                 next_socket:1,closed:false,
                 sockets:HashMap::new(),inflight:HashMap::new(),
                 tokens:HashMap::new(),finished:HashMap::new(),
+                sending:HashSet::new(),receiving:HashSet::new(),
             }),
             ops:Arc::new(OperationTable::new(max_inflight)),
             max_sockets,max_send_bytes,max_receive_bytes,
@@ -258,6 +270,10 @@ impl IocpWriter{
         let stream=Arc::clone(
             state.sockets.get(&socket).ok_or_else(invalid)?
         );
+        if state.sending.contains(&socket){
+            return Err(io::Error::new(io::ErrorKind::WouldBlock,
+                "previous IOCP send on this socket is still in flight"));
+        }
         let token=self.ops.begin_async_pinned(bytes,pin)
             .map_err(operation_error)?;
         if let Err(error)=self.ops.arm_async(token){
@@ -276,7 +292,7 @@ impl IocpWriter{
                 return Err(operation_error(error));
             }
         };
-        let mut context=match IoContext::new_send(token,buffer,stream){
+        let mut context=match IoContext::new_send(token,socket,buffer,stream){
             Ok(context)=>context,
             Err(error)=>{
                 // Still unsubmitted. No kernel reference exists, even
@@ -293,6 +309,7 @@ impl IocpWriter{
         // synchronously, the GQCS thread cannot remove this context
         // until we release the state lock after WSASend returns.
         state.tokens.insert(token,key);
+        state.sending.insert(socket);
         state.inflight.insert(key,context);
         let sent=unsafe{
             let context=state.inflight.get_mut(&key).expect("inserted");
@@ -310,6 +327,7 @@ impl IocpWriter{
         // packet. Detach the native context under lock, then free
         // both the context and CodeImage pin AFTER unlocking.
         state.tokens.remove(&token);
+        state.sending.remove(&socket);
         let rejected=state.inflight.remove(&key);
         drop(state);
         let _=unsafe{
@@ -332,6 +350,10 @@ impl IocpWriter{
         let mut state=lock(&self.state);
         if state.closed{return Err(io::Error::other("IOCP transport stopped"));}
         let stream=Arc::clone(state.sockets.get(&socket).ok_or_else(invalid)?);
+        if state.receiving.contains(&socket){
+            return Err(io::Error::new(io::ErrorKind::WouldBlock,
+                "previous IOCP receive on this socket is still in flight"));
+        }
         let token=self.ops.begin_async_receive_pinned(capacity,pin)
             .map_err(operation_error)?;
         if let Err(error)=self.ops.arm_async(token){
@@ -339,7 +361,7 @@ impl IocpWriter{
             let _=self.ops.abort_unsubmitted(token,IoResult::Cancelled);
             return Err(operation_error(error));
         }
-        let mut context=match IoContext::new_receive(token,capacity,stream){
+        let mut context=match IoContext::new_receive(token,socket,capacity,stream){
             Ok(context)=>context,
             Err(error)=>{
                 // Not submitted yet: the OS holds NO native buffer.
@@ -352,6 +374,7 @@ impl IocpWriter{
         };
         let key=context.overlapped_ptr() as usize;
         state.tokens.insert(token,key);
+        state.receiving.insert(socket);
         state.inflight.insert(key,context);
         // WSARecv flags are native IN/OUT storage in UnsafeCell.
         // Both WSABUF and OVERLAPPED live at stable Box addresses.
@@ -365,6 +388,7 @@ impl IocpWriter{
         let error=unsafe{WSAGetLastError()};
         if error==WSA_PENDING{return Ok(token);}
         state.tokens.remove(&token);
+        state.receiving.remove(&socket);
         let rejected=state.inflight.remove(&key);
         drop(state);
         let _=unsafe{
@@ -428,6 +452,10 @@ impl IocpWriter{
             let mut ctx=state.inflight.remove(&key)
                 .ok_or_else(||io::Error::other("unknown IOCP completion"))?;
             state.tokens.remove(&ctx.token);
+            match ctx.direction{
+                IoDirection::Send=>{state.sending.remove(&ctx.socket_id);},
+                IoDirection::Receive=>{state.receiving.remove(&ctx.socket_id);},
+            }
             let received=if ctx.direction==IoDirection::Receive{
                 match result{
                     IoResult::Bytes(count)=>ctx.take_received(count),
