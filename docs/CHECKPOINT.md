@@ -903,3 +903,18 @@ This milestone is NOT a verified or production-ready implementation.
   were added in wire_client.rs; see docs/mio-outbound-write-lifetime.md.
 - Commits: 7fefe6ee, 66db787d, b6662dbf.
 - Same single branch feature/runtime-s0. NOT compiled or tested.
+
+## Source checkpoint: ordered RPC deadline index
+
+- WireCallBook uses a HashMap for request correlation plus an exact
+  BTreeSet<(Instant, request_id)> secondary deadline index.
+- next_deadline() no longer scans all pending calls. Expiration visits
+  only due deadlines, and all terminal paths remove index entries:
+  reply completion, cancellation, receipt drop, expiry, and close.
+- Index memory is bounded by max_pending_calls with no stale tombstones.
+  Source regression covers identical deadlines and each removal path.
+- Source: crates/ucell-net/src/wire_calls.rs.
+  Rationale: docs/rpc-deadline-index.md.
+- Commits: c0ab10b0, 27a45391.
+- Same feature/runtime-s0 branch, main unchanged. Source-only,
+  without compilation, tests, Windows/Linux runs or benchmark proof.
