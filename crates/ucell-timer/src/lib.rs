@@ -36,19 +36,32 @@ impl TimerService{
  }
  pub fn schedule(&self,delay:Duration,task:impl FnOnce()+Send+'static)->Result<TimerId,TimerError>{
   let deadline=Instant::now().checked_add(delay).ok_or(TimerError::DeadlineOverflow)?;
-  let mut state=lock(&self.shared.state);
-  if state.stopping{return Err(TimerError::Shutdown);}
-  if state.entries.len()>=self.shared.capacity{return Err(TimerError::Full);}
-  // IDs must never wrap or be reused: stale cancellation IDs could
-  // otherwise cancel an unrelated future timer after a long uptime.
-  let id=self.shared.next.fetch_update(
-   Ordering::Relaxed,Ordering::Relaxed,|current|current.checked_add(1)
-  ).map_err(|_|TimerError::IdExhausted)?;
-  let key=(deadline,id);
-  state.index.insert(id,deadline);
-  state.entries.insert(key,Box::new(task));
-  self.shared.wake.notify_one();
-  Ok(TimerId(id))
+  // Rejected native callback captures can reenter TimerService on Drop.
+  // Keep ownership outside the mutex until admission succeeds and
+  // destroy rejected tasks only AFTER the state lock is released.
+  let mut task:Option<Action>=Some(Box::new(task));
+  let result={
+   let mut state=lock(&self.shared.state);
+   if state.stopping{Err(TimerError::Shutdown)}
+   else if state.entries.len()>=self.shared.capacity{Err(TimerError::Full)}
+   else{
+    // IDs never wrap, preserving stale TimerId cancellation safety.
+    match self.shared.next.fetch_update(
+     Ordering::Relaxed,Ordering::Relaxed,|current|current.checked_add(1)
+    ){
+     Err(_)=>Err(TimerError::IdExhausted),
+     Ok(id)=>{
+      let key=(deadline,id);
+      state.index.insert(id,deadline);
+      state.entries.insert(key,task.take().expect("task owned by admission"));
+      self.shared.wake.notify_one();
+      Ok(TimerId(id))
+     }
+    }
+   }
+  };
+  drop(task);
+  result
  }
  /// Returns false if already fired or cancelled. The single Timer worker
  /// removes a deadline under lock before dispatching its callback.
@@ -75,8 +88,18 @@ impl TimerService{
   if pin.reason()!=ucell_lifecycle::RetainReason::Timer{
    return Err(TimerError::InvalidPinReason);
   }
+  // A panicking callback can carry native destructor glue in its
+  // panic payload. Retain a second pin until that payload is disposed.
+  let unwind_guard=pin.clone();
   let protected=ucell_lifecycle::PinnedCallback::new(callback,pin);
-  self.schedule(delay,move||protected.run(|f|f()))
+  self.schedule(delay,move||{
+   let caught=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+    drop(protected.run(|f|f()))
+   ));
+   // Drop guest-owned unwind payload before the separate guard goes away.
+   drop(caught);
+   drop(unwind_guard);
+  })
  }
  pub fn schedule_send<M:Send+'static>(
   &self,delay:Duration,target:ActorRef<M>,message:M
@@ -167,5 +190,59 @@ mod tests{
   timer.schedule(Duration::from_millis(1),move||tx.send(1).unwrap()).unwrap();
   assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(),1);
   timer.shutdown();
+ }
+
+ #[test]
+ fn saturated_timer_rejection_drops_callback_outside_schedule_lock(){
+  let mut timer=TimerService::start(1);
+  let one=timer.schedule(Duration::from_secs(3600),||{}).unwrap();
+  let capture=ReenterOnDrop{state:Arc::clone(&timer.shared)};
+  let result=timer.schedule(Duration::from_secs(3600),move||drop(capture));
+  assert_eq!(result,Err(TimerError::Full));
+  assert!(timer.cancel(one));
+  timer.shutdown();
+  let capture=ReenterOnDrop{state:Arc::clone(&timer.shared)};
+  let result=timer.schedule(Duration::from_secs(1),move||drop(capture));
+  assert_eq!(result,Err(TimerError::Shutdown));
+ }
+ #[test]
+ fn native_timer_panic_payload_keeps_original_code_pin_until_drop(){
+  use std::sync::atomic::{AtomicBool,Ordering};
+  use ucell_code_lifetime::CodeImage;
+  use ucell_lifecycle::{ResidencyRegistry,RetainReason};
+  struct ReenterPin{
+   registry:Arc<ResidencyRegistry>,
+   id:[u8;32],
+   dropped:Arc<AtomicBool>,
+  }
+  impl Drop for ReenterPin{
+   fn drop(&mut self){
+    assert!(self.registry.pins(self.id).unwrap()>0,
+     "timer panic payload destructor must run before old image unload");
+    self.dropped.store(true,Ordering::Release);
+   }
+  }
+  let registry=Arc::new(ResidencyRegistry::new());
+  let id=[101u8;32];
+  registry.register(Arc::new(CodeImage::new(101,id,1,()))).unwrap();
+  let dropped=Arc::new(AtomicBool::new(false));
+  let flag=Arc::clone(&dropped);
+  let native=Arc::clone(&registry);
+  let mut timer=TimerService::start(4);
+  timer.schedule_pinned(Duration::from_millis(1),
+   registry.pin(id,RetainReason::Timer).unwrap(),move||{
+    std::panic::panic_any(ReenterPin{
+     registry:Arc::clone(&native),id,dropped:Arc::clone(&flag)
+    })
+   }
+  ).unwrap();
+  let until=Instant::now()+Duration::from_secs(3);
+  while !dropped.load(Ordering::Acquire){
+   assert!(Instant::now()<until);
+   thread::yield_now();
+  }
+  timer.shutdown();
+  assert_eq!(registry.pins(id),Ok(0));
+  assert!(registry.reclaim(id));
  }
 }
