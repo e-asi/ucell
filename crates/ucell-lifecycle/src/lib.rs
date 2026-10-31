@@ -143,11 +143,19 @@ impl<F>PinnedCallback<F>{
   invoke(self.callback.as_ref().expect("callback alive"))
  }
  pub fn image_version(&self)->u64{self.guard.code.version}
- /// Consume a callback while retaining its original image guard until both
- /// the callback body AND its captured native drop glue have finished.
- pub fn run<R>(mut self,call:impl FnOnce(F)->R)->R{
+ /// Transfer callback ownership to a user-supplied call, retaining
+ /// the original CodeImage in the returned value as well.
+ ///
+ /// Returning R directly was NOT safe when R contained the moved callback
+ /// (or its guest-owned native state): the wrapper's ImagePin would be
+ /// dropped while R still carried a callable pointer into the old DLL.
+ /// The result is therefore wrapped in PinnedResource<R> and retains
+ /// the same classified residency reason until the result is dropped.
+ pub fn run<R>(mut self,call:impl FnOnce(F)->R)->PinnedResource<R>{
   let callback=self.callback.take().expect("callback alive");
-  call(callback)
+  let guard=self.guard.clone();
+  let result=call(callback);
+  PinnedResource::new(result,guard)
  }
 }
 impl<F>Drop for PinnedCallback<F>{
@@ -229,6 +237,49 @@ mod tests{
   let b=a.clone();
   assert_eq!(registry.pins(id),Ok(2));
   drop(a);drop(b);
+  assert!(registry.reclaim(id));
+ }
+
+ #[test]
+ fn returned_callback_cannot_outlive_its_original_code_image_guard(){
+  let registry=ResidencyRegistry::new();
+  let id=[99u8;32];
+  registry.register(Arc::new(CodeImage::new(99,id,1,()))).unwrap();
+  let callback=PinnedCallback::new(
+   ||42u64,registry.pin(id,RetainReason::Callback).unwrap()
+  );
+  // This returned closure is STILL callable native-backed work;
+  // run() must NOT drop the sole old-image guard on return.
+  let escaped=callback.run(|f|f);
+  assert_eq!(registry.pins(id),Ok(1));
+  assert!(!registry.reclaim(id));
+  assert_eq!((escaped.get())(),42u64);
+  drop(escaped);
+  assert!(registry.reclaim(id));
+ }
+ #[test]
+ fn pinned_callback_return_value_drops_before_its_image_guard(){
+  let registry=Arc::new(ResidencyRegistry::new());
+  let id=[100u8;32];
+  registry.register(Arc::new(CodeImage::new(100,id,1,()))).unwrap();
+  struct Captured{
+   owner:Arc<ResidencyRegistry>,
+   id:[u8;32],
+  }
+  impl Drop for Captured{
+   fn drop(&mut self){
+    assert!(self.owner.pins(self.id).unwrap()>0,
+     "native return Drop must finish while CodeImage is pinned");
+   }
+  }
+  let value=PinnedCallback::new(
+   ||{},registry.pin(id,RetainReason::Callback).unwrap()
+  ).run(|callback|{
+   callback();
+   Captured{owner:Arc::clone(&registry),id}
+  });
+  assert_eq!(registry.pins(id),Ok(1));
+  drop(value);
   assert!(registry.reclaim(id));
  }
 }
