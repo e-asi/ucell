@@ -12,6 +12,7 @@ use ucell_wire::{WireEnvelope,WireRegistry};
 use crate::read_reactor::{ReadEvent,ReadHandle,TcpReadReactor};
 use crate::wire_ingress::WireIngress;
 use crate::wire_routed::RoutedWire;
+use crate::wire_response::WireResponseRegistry;
 use crate::wire_retry::{RetryHandle,RetryStats,WireRetryDriver};
 
 fn lock<T>(mutex:&Mutex<T>)->MutexGuard<'_,T>{
@@ -56,7 +57,7 @@ enum Target{
  Mailbox(ActorRef<WireEnvelope>),
  Routed(ActorRef<RoutedWire>),
  Versioned(VersionedActorRef,Arc<WireRegistry>),
- VersionedRouted(VersionedActorRef,Arc<WireRegistry>),
+ VersionedRouted(VersionedActorRef,Arc<WireRegistry>,Arc<WireResponseRegistry>),
 }
 struct Route{
  ingress:Arc<Mutex<WireIngress>>,
@@ -97,7 +98,19 @@ impl ActorWireServer{
   runtime:&Runtime,address:A,target:VersionedActorRef,
   registry:Arc<WireRegistry>,limits:InboundLimits
  )->io::Result<Self>{
-  Self::bind_inner(runtime,address,Target::VersionedRouted(target,registry),limits)
+  Self::bind_versioned_routed_with_responses(
+   runtime,address,target,registry,Arc::new(WireResponseRegistry::new()),limits
+  )
+ }
+ /// Require explicit response migration when an Actor executes a newer
+ /// schema than the requesting client.
+ pub fn bind_versioned_routed_with_responses<A:ToSocketAddrs>(
+  runtime:&Runtime,address:A,target:VersionedActorRef,
+  registry:Arc<WireRegistry>,responses:Arc<WireResponseRegistry>,
+  limits:InboundLimits
+ )->io::Result<Self>{
+  Self::bind_inner(runtime,address,
+   Target::VersionedRouted(target,registry,responses),limits)
  }
  fn bind_inner<A:ToSocketAddrs>(
   runtime:&Runtime,address:A,target:Target,limits:InboundLimits
@@ -160,9 +173,11 @@ impl ActorWireServer{
    Target::Versioned(actor,registry)=>WireIngress::new_versioned(
     reactor.handle(),actor,registry,limits.max_connections,limits.max_pending_frames
    ),
-   Target::VersionedRouted(actor,registry)=>WireIngress::new_versioned_routed(
-    reactor.handle(),actor,registry,limits.max_connections,limits.max_pending_frames
-   ),
+   Target::VersionedRouted(actor,registry,responses)=>
+    WireIngress::new_versioned_routed_with_responses(
+     reactor.handle(),actor,registry,responses,
+     limits.max_connections,limits.max_pending_frames
+    ),
   }.and_then(|ingress|ingress.with_memory_limits(
    limits.max_pending_bytes_per_connection,limits.max_pending_bytes_total
   )).and_then(|ingress|ingress.with_incomplete_limit(
@@ -384,6 +399,7 @@ mod tests{
   use ucell_code_lifetime::CodeImage;
   use ucell_schema::{Field,Kind,Schema};
   use crate::wire_client::{WireClient,ClientLimits};
+  use crate::wire_response::WireResponseRegistry;
   fn program(version:u32)->Arc<GuestProgram>{
    let mut fields=vec![Field{
     id:1,name:"counter".into(),kind:Kind::I64,default:None
@@ -436,8 +452,11 @@ mod tests{
      default:Some(Value::Bool(false))}
    ]
   }).unwrap();
-  let mut server=ActorWireServer::bind_versioned_routed(
-   &runtime,"127.0.0.1:0",actor.clone(),registry,
+  let responses=Arc::new(WireResponseRegistry::new());
+  // Explicitly permit stable V2 i64 results on the old V1 contract.
+  responses.register(100,2,1,Ok).unwrap();
+  let mut server=ActorWireServer::bind_versioned_routed_with_responses(
+   &runtime,"127.0.0.1:0",actor.clone(),registry,responses,
    InboundLimits::default()
   ).unwrap();
   let mut client=WireClient::connect(server.local_addr(),ClientLimits::default())

@@ -12,6 +12,7 @@ use crate::read_reactor::{ReadError,ReadEvent,ReadHandle};
 use crate::wire_frames::{WireDecoder,self};
 use crate::wire_routed::{RoutedWire,WireReplyPort};
 use crate::wire_replies::ReplyStatus;
+use crate::wire_response::{WireResponseRegistry,ResponseError};
 use ucell_schema::Value;
 const DEFAULT_PER_CONNECTION_BYTES:usize=2*ucell_wire::MAX_FRAME;
 const DEFAULT_TOTAL_QUEUED_BYTES:usize=32*ucell_wire::MAX_FRAME;
@@ -40,7 +41,7 @@ enum Sink{
  Mailbox(ActorRef<WireEnvelope>),
  Versioned(VersionedActorRef,Arc<WireRegistry>),
  Routed(ActorRef<RoutedWire>,ReadHandle),
- VersionedRouted(VersionedActorRef,Arc<WireRegistry>,ReadHandle),
+ VersionedRouted(VersionedActorRef,Arc<WireRegistry>,ReadHandle,Arc<WireResponseRegistry>),
 }
 impl Sink{
  fn try_send(&self,connection:u64,frame:WireEnvelope)
@@ -57,17 +58,26 @@ impl Sink{
      SendError::RuntimeStopped(message)=>SendError::RuntimeStopped(message.envelope),
     })
    }
-   Self::VersionedRouted(actor,registry,handle)=>{
+   Self::VersionedRouted(actor,registry,handle,responses)=>{
     let port=WireReplyPort::for_request(handle.clone(),connection,&frame);
-    actor.try_send_wire_with_callback(frame,Arc::clone(registry),move|outcome|{
-     // A bounded socket enqueue only. The Actor state lock is already
-     // released; failures never mutate the committed Actor state.
-     let (status,value)=match outcome{
-      Ok(value)=>(ReplyStatus::Ok,value),
-      Err(_)=>(ReplyStatus::GuestFailure,Value::Null),
-     };
-     let _=port.send(status,value);
-    })
+    let client_version=frame.schema_version;
+    let actor_type=frame.actor_type_id;
+    let responses=Arc::clone(responses);
+    actor.try_send_wire_with_versioned_callback(
+     frame,Arc::clone(registry),move|outcome|{
+      let (status,value)=match outcome{
+       Ok((executed,value))=>match responses.adapt(
+        actor_type,executed,client_version,value
+       ){
+        Ok(converted)=>(ReplyStatus::Ok,converted),
+        Err(ResponseError::MissingAdapter)=>(ReplyStatus::Unavailable,Value::Null),
+        Err(_)=>(ReplyStatus::GuestFailure,Value::Null),
+       },
+       Err(_)=>(ReplyStatus::GuestFailure,Value::Null),
+      };
+      let _=port.send(status,value);
+     }
+    )
    }
   }
  }
@@ -167,9 +177,19 @@ impl WireIngress{
   handle:ReadHandle,actor:VersionedActorRef,registry:Arc<WireRegistry>,
   max_sessions:usize,max_pending_per_connection:usize
  )->Result<Self,Error>{
+  Self::new_versioned_routed_with_responses(
+   handle,actor,registry,Arc::new(WireResponseRegistry::new()),
+   max_sessions,max_pending_per_connection
+  )
+ }
+ pub fn new_versioned_routed_with_responses(
+  handle:ReadHandle,actor:VersionedActorRef,registry:Arc<WireRegistry>,
+  responses:Arc<WireResponseRegistry>,
+  max_sessions:usize,max_pending_per_connection:usize
+ )->Result<Self,Error>{
   if max_sessions==0||max_pending_per_connection==0{return Err(Error::Capacity);}
   Ok(Self{
-   downstream:Sink::VersionedRouted(actor,registry,handle.clone()),handle,
+   downstream:Sink::VersionedRouted(actor,registry,handle.clone(),responses),handle,
    sessions:HashMap::new(),close_pending:HashSet::new(),
    max_sessions,max_pending:max_pending_per_connection,
    max_connection_bytes:DEFAULT_PER_CONNECTION_BYTES,
