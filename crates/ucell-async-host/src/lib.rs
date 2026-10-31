@@ -177,10 +177,15 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
     let callback_guard=callback.lock().unwrap_or_else(|p|p.into_inner());
     (*callback_guard)(request,port);
    }));
+   // Panic payloads can own guest/native destructor glue. Destroy them
+   // BEFORE releasing the callback's classified CodeImage pin: otherwise
+   // a guest DLL could unload while a panic payload is still dropping.
+   let panicked=result.is_err();
+   drop(result);
    drop(callback);
    drop(pin);
    drop(image);
-   if result.is_err(){
+   if panicked{
     let _=failure.cancel();
    }
   }).map_err(|error|match error{
@@ -813,5 +818,51 @@ mod tests {
         session.cancel().unwrap();
         assert!(matches!(session.recv_timeout(Duration::from_secs(2)),
             Err(HostError::Step(_))));
+    }
+
+    #[test]
+    fn offloaded_panic_payload_drops_while_old_code_is_still_pinned(){
+        use ucell_effects_executor::EffectExecutor;
+        use ucell_lifecycle::{ResidencyRegistry,RetainReason};
+        use std::sync::atomic::{AtomicBool,Ordering};
+        struct NativePayload{
+            registry:Arc<ResidencyRegistry>,
+            release:[u8;32],
+            observed:Arc<AtomicBool>,
+        }
+        impl Drop for NativePayload{
+            fn drop(&mut self){
+                // This destructor could invoke guest native drop glue.
+                assert!(self.registry.pins(self.release).unwrap()>0,
+                    "panic payload Drop must precede last CodeImage pin");
+                self.observed.store(true,Ordering::Release);
+            }
+        }
+        let registry=Arc::new(ResidencyRegistry::new());
+        let release=[93u8;32];
+        registry.register(Arc::new(CodeImage::new(93,release,1,()))).unwrap();
+        let ast=parse("async fn work()->i64 { let n:i64=await external(); return n; }").unwrap();
+        let Item::Function(function)=&ast.items[0] else{panic!();};
+        let plan=Arc::new(lower(function).unwrap());
+        let runtime=Runtime::new(2,8).unwrap();
+        let mut executor=EffectExecutor::new(1,2).unwrap();
+        let inspected=Arc::new(AtomicBool::new(false));
+        let reg=Arc::clone(&registry);
+        let observed=Arc::clone(&inspected);
+        let session=spawn_pinned_offloaded(&runtime,
+            registry.pin(release,RetainReason::Continuation).unwrap(),
+            plan,1,vec![],16,8,executor.handle(),
+            move |_request,_port|{
+                std::panic::panic_any(NativePayload{
+                    registry:Arc::clone(&reg),release,observed:Arc::clone(&observed)
+                });
+            },
+        ).unwrap();
+        assert!(matches!(session.recv_timeout(Duration::from_secs(2)),
+            Err(HostError::Step(_))));
+        executor.shutdown();
+        assert!(inspected.load(Ordering::Acquire));
+        assert_eq!(registry.pins(release),Ok(0));
+        assert!(registry.reclaim(release));
     }
 }
