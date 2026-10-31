@@ -274,15 +274,15 @@ impl EpollReactor{
         let detached={
             let mut state=lock(&self.state);
             let slot=Self::lookup(&mut state,token)?;
-            let gate=lock(&slot.gate.active);
+            let mut live=lock(&slot.gate.active);
             let fd=slot.stream.as_ref().unwrap().as_raw_fd();
             let status=unsafe{
                 libc::epoll_ctl(self.fd.as_raw_fd(),libc::EPOLL_CTL_DEL,
                                 fd,ptr::null_mut())
             };
             if status!=0{return Err(last_error());}
-            drop(gate);
-            let mut live=lock(&slot.gate.active);
+            // Keep the SAME per-connection gate held through both
+            // deletion and revocation: no read/write can slip between.
             *live=false;
             drop(live);
             let pin=slot.pin.take();
@@ -448,6 +448,59 @@ mod tests{
         ));
         epoll.shutdown();
         assert_eq!(epoll.active(),0);
+    }
+
+    #[test]
+    fn leased_nonblocking_tcp_io_survives_reactor_retirement_without_unpinned_code(){
+        use std::io::Read;
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer,_)=listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let registry=ResidencyRegistry::new();
+        let id=[204u8;32];
+        registry.register(Arc::new(CodeImage::new(204,id,1,()))).unwrap();
+        let poll=EpollReactor::new(1,8).unwrap();
+        let token=poll.register_pinned(client,EpollInterest::READ_WRITE,
+            registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+        let lease=poll.socket(token).unwrap();
+        assert_eq!(lease.native_image_version(),Some(204));
+        assert_eq!(lease.write_nonblocking(b"lease-data").unwrap(),10);
+        let mut bytes=[0u8;10];
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes,b"lease-data");
+        poll.unregister(token).unwrap();
+        assert_eq!(registry.pins(id),Ok(1));
+        assert!(lease.write_nonblocking(b"late").is_err());
+        assert!(!registry.reclaim(id));
+        drop(lease);
+        assert!(registry.reclaim(id));
+    }
+    #[test]
+    fn real_epoll_recv_reads_short_syscall_and_rearms_oneshot(){
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer,_)=listener.accept().unwrap();
+        let poll=EpollReactor::new(1,8).unwrap();
+        let token=poll.register(client,EpollInterest::READ).unwrap();
+        peer.write_all(b"hello epoll").unwrap();
+        let ready=poll.poll(Duration::from_secs(2)).unwrap();
+        assert_eq!(ready.len(),1);
+        assert!(ready[0].readable);
+        let lease=poll.socket(token).unwrap();
+        let mut data=[0u8;32];
+        let n=lease.read_nonblocking(&mut data).unwrap();
+        assert_eq!(&data[..n],b"hello epoll");
+        assert!(matches!(lease.read_nonblocking(&mut data),
+            Err(ref e) if e.kind()==io::ErrorKind::WouldBlock));
+        poll.rearm(token,EpollInterest::READ).unwrap();
+        peer.write_all(b"next").unwrap();
+        let ready=poll.poll(Duration::from_secs(2)).unwrap();
+        assert_eq!(ready.len(),1);
+        let n=lease.read_nonblocking(&mut data).unwrap();
+        assert_eq!(&data[..n],b"next");
+        drop(lease);
+        poll.unregister(token).unwrap();
     }
     #[test]
     fn epoll_shutdown_retains_a_cloned_ready_callback_pin(){
