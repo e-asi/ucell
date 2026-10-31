@@ -297,6 +297,7 @@ impl EpollReactor{
             let mut state=lock(&self.state);
             state.stopped=true;
             let mut resources=Vec::new();
+            let mut freed=Vec::new();
             for (index,slot) in state.slots.iter_mut().enumerate(){
                 if let Some(stream)=slot.stream.take(){
                     unsafe{
@@ -307,9 +308,10 @@ impl EpollReactor{
                     }
                     resources.push((stream,slot.pin.take()));
                     slot.armed=false;
-                    state.free.push(index as u32);
+                    freed.push(index as u32);
                 }
             }
+            state.free.extend(freed);
             state.active=0;
             resources
         };
