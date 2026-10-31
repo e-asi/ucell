@@ -48,6 +48,55 @@ An unpinned socket may produce basic Host readiness, but a
 Guest-native callback requires a pinned event; `dispatch` refuses
 a bare Host event with `NoNativePin`.
 
+## Real Linux native TCP read/write and backpressure
+
+`EpollReactor::socket(token)` no longer leaks a bare
+`Arc<TcpStream>` to callers. It returns `EpollSocketLease`,
+which owns a strong reference to the original stream AND an
+independent clone of its original `NativeIo ImagePin`, if registered.
+It exposes `read_nonblocking` and `write_nonblocking` as short
+kernel syscalls. A per-socket shared gate is held around each
+syscall and through `EPOLL_CTL_DEL` / revocation, so unregister
+cannot race with a new syscall on the old lease. A retired lease
+cannot initiate new I/O, and its old CodeImage stays pinned
+until that lease itself is dropped.
+
+`ucell_net::linux_stream::EpollWriteQueue` introduces a bounded,
+Host-managed pending-write queue:
+
+- Independent global, per-socket, single-message and per-turn byte
+  budgets; the queue refuses invalid native pins and returns the
+  ORIGINAL bytes and pin on every admission rejection.
+- Keeps partial-write offsets until all bytes are written, preserving
+  submission order. Only written bytes refund the exact reserved
+  memory budget. The queue never confuses `EAGAIN` with completion.
+- `cancel(token)` and `shutdown()` detach pending writes while
+  locked and drop their native ImagePins AFTER releasing the mutex.
+- `enqueue_and_rearm` requests `EPOLLOUT` after accepting a
+  bounded write. If rearm fails, `AdmittedButRearm` explicitly
+  means the queue STILL owns the bytes; do not resubmit them twice.
+- `flush_and_rearm` drains the actual nonblocking syscall budget
+  and rearms `EPOLLONESHOT` with READ_WRITE only while bytes remain,
+  else READ.
+
+`EpollIoDriver` performs bounded short reads into owned Vec data,
+checking `WouldBlock`, `Interrupted` (bounded retries), EOF,
+per-turn byte limits and other socket errors. Its `service()`
+processes an `EpollReady`, optionally performs a bounded write
+turn and rearms the token. The returned `EpollIoTurn` still owns
+the old ImagePin through its inner `EpollReady`. The Host may
+call `EpollIoTurn::dispatch` or
+`epoll_actor::forward_io_turn` to move all data, error status
+and completed-write counters into the Actor's bounded mailbox
+as ONE `PinnedResource<Message>`.
+
+The current queue uses a **single Host mutex** around bounded
+nonblocking flushes. It is correct as an early-source ownership
+prototype but may contend under many busy sockets. Future P1
+performance work should split per-socket queue state, use
+per-poller affinity and compare CPU, p99 latency and QPS against
+the established portable Mio path before promoting it.
+
 ## Cancellation and closure
 
 For epoll, cancellation means deregistering the fd and dropping
@@ -66,9 +115,11 @@ image independently.
 - The existing Mio EchoServer/wire stack has NOT been replaced.
 - Linux epoll readiness uses Host-side nonblocking read/write, not
   an io_uring-style kernel-owned submission buffer.
-- No integrated native epoll stream I/O queues, TLS, syscall batch
-  metrics, request fairness, per-connection read/write state machine,
-  HPACK, or HTTP/2 backend yet.
+- A bounded native epoll Host stream queue/read-turn prototype now
+  exists, but not a full autonomous, multithreaded TCP server:
+  no native epoll accept distribution, persisted Host command queue,
+  per-poller sharded flush, TLS, syscall batch instrumentation,
+  verified fairness, HPACK or HTTP/2 backend.
 - The implementation is SOURCE ONLY. No Linux target compiler run,
   epoll integration execution, native unload stress, memory sanitizer
   or performance/latency benchmark has been performed.
