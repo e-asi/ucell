@@ -4,6 +4,7 @@
 //! holds a native pointer MUST own an ImagePin. Unknown untracked FFI pointers
 //! are a contract violation and cannot be made safe by Arc alone.
 use std::collections::BTreeMap;
+use std::panic::{catch_unwind,AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize,Ordering};
 use std::sync::{Arc,Mutex,MutexGuard};
 use ucell_code_lifetime::CodeImage;
@@ -144,8 +145,19 @@ impl<F>PinnedCallback<F>{
  /// another native-code object; returning a bare R would allow that
  /// native code to outlive this PinnedCallback.
  pub fn with<R>(&self,invoke:impl FnOnce(&F)->R)->PinnedResource<R>{
-  let result=invoke(self.callback.as_ref().expect("callback alive"));
-  PinnedResource::new(result,self.guard.clone())
+  let result=catch_unwind(AssertUnwindSafe(||
+   invoke(self.callback.as_ref().expect("callback alive"))
+  ));
+  match result{
+   Ok(value)=>PinnedResource::new(value,self.guard.clone()),
+   Err(payload)=>{
+    // A panic payload may own native guest drop glue. Consume it
+    // WHILE self still owns its CodeImage pin, then propagate a
+    // sanitized panic instead of its now-destroyed native payload.
+    drop(payload);
+    std::panic::resume_unwind(Box::new("pinned callback invocation panicked"));
+   }
+  }
  }
  pub fn image_version(&self)->u64{self.guard.code.version}
  /// Transfer callback ownership to a user-supplied call, retaining
@@ -159,8 +171,16 @@ impl<F>PinnedCallback<F>{
  pub fn run<R>(mut self,call:impl FnOnce(F)->R)->PinnedResource<R>{
   let callback=self.callback.take().expect("callback alive");
   let guard=self.guard.clone();
-  let result=call(callback);
-  PinnedResource::new(result,guard)
+  let result=catch_unwind(AssertUnwindSafe(||call(callback)));
+  match result{
+   Ok(value)=>PinnedResource::new(value,guard),
+   Err(payload)=>{
+    // The callback has already been consumed, but both guards still
+    // keep its native image live while its unwind payload is dropped.
+    drop(payload);
+    std::panic::resume_unwind(Box::new("pinned callback invocation panicked"));
+   }
+  }
  }
 }
 impl<F>Drop for PinnedCallback<F>{
@@ -305,6 +325,75 @@ mod tests{
   assert_eq!((copied.get())(),7);
   assert!(!registry.reclaim(id));
   drop(copied);
+  assert!(registry.reclaim(id));
+ }
+
+ #[test]
+ fn panic_payload_drop_from_borrowed_native_callback_keeps_old_image_pinned(){
+  use std::sync::atomic::{AtomicBool,Ordering};
+  struct NativePanic{
+   registry:Arc<ResidencyRegistry>,
+   id:[u8;32],
+   observed:Arc<AtomicBool>,
+  }
+  impl Drop for NativePanic{
+   fn drop(&mut self){
+    assert!(self.registry.pins(self.id).unwrap()>0);
+    self.observed.store(true,Ordering::Release);
+   }
+  }
+  let registry=Arc::new(ResidencyRegistry::new());
+  let id=[117u8;32];
+  registry.register(Arc::new(CodeImage::new(117,id,1,()))).unwrap();
+  let done=Arc::new(AtomicBool::new(false));
+  let owner=Arc::clone(&registry);
+  let mark=Arc::clone(&done);
+  let callback=PinnedCallback::new(
+   move||->(){std::panic::panic_any(NativePanic{
+    registry:Arc::clone(&owner),id,observed:Arc::clone(&mark)
+   });},
+   registry.pin(id,RetainReason::Callback).unwrap()
+  );
+  let failure=std::panic::catch_unwind(AssertUnwindSafe(||{
+   callback.with(|f|f());
+  }));
+  assert!(failure.is_err());
+  assert!(done.load(Ordering::Acquire));
+  assert_eq!(registry.pins(id),Ok(1));
+  drop(callback);
+  assert!(registry.reclaim(id));
+ }
+ #[test]
+ fn panic_payload_drop_from_owned_native_callback_keeps_old_image_pinned(){
+  use std::sync::atomic::{AtomicBool,Ordering};
+  struct NativePanic{
+   registry:Arc<ResidencyRegistry>,
+   id:[u8;32],
+   observed:Arc<AtomicBool>,
+  }
+  impl Drop for NativePanic{
+   fn drop(&mut self){
+    assert!(self.registry.pins(self.id).unwrap()>0);
+    self.observed.store(true,Ordering::Release);
+   }
+  }
+  let registry=Arc::new(ResidencyRegistry::new());
+  let id=[118u8;32];
+  registry.register(Arc::new(CodeImage::new(118,id,1,()))).unwrap();
+  let done=Arc::new(AtomicBool::new(false));
+  let owner=Arc::clone(&registry);
+  let mark=Arc::clone(&done);
+  let callback=PinnedCallback::new(
+   move||->(){std::panic::panic_any(NativePanic{
+    registry:Arc::clone(&owner),id,observed:Arc::clone(&mark)
+   });},
+   registry.pin(id,RetainReason::Callback).unwrap()
+  );
+  let failure=std::panic::catch_unwind(AssertUnwindSafe(||{
+   callback.run(|f|f());
+  }));
+  assert!(failure.is_err());
+  assert!(done.load(Ordering::Acquire));
   assert!(registry.reclaim(id));
  }
 }
