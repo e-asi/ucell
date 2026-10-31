@@ -136,10 +136,18 @@ impl ProgramCell{
   Ok(revision)
  }
  fn dispatch(&self,actor:ActorId,inbound:&Inbound)->Result<Value,GuestError>{
+  self.dispatch_with_version(actor,inbound).map(|(_,value)|value)
+ }
+ /// Capture the execution schema version inside the SAME state mutex
+ /// as dispatch, so a concurrent migration cannot relabel a result.
+ fn dispatch_with_version(
+  &self,actor:ActorId,inbound:&Inbound
+ )->Result<(u32,Value),GuestError>{
   if let Inbound::Commit(ticket,value)=inbound{
-   return self.commit_ticket(ticket,value).map(Value::U64);
+   return self.commit_ticket(ticket,value).map(|v|(0,Value::U64(v)));
   }
   let mut cell=lock(&self.inner);
+  let execution_version=cell.program.schema.version;
   // Snapshot version and adapt the incoming message *under the very same*
   // exclusive cell lock that guards migrations and native handler execution.
   // A send racing with an upgrade is interpreted by the actual execution
@@ -154,7 +162,7 @@ impl ProgramCell{
     let bytes=ucell_wire::encode(wire).map_err(GuestError::Wire)?;
     let fingerprint:[u8;32]=Sha256::digest(&bytes).into();
     if let Some(cached)=cell.replay.lookup(wire.request_id,&fingerprint){
-     return cached;
+     return cached.map(|value|(execution_version,value));
     }
     Some((wire.request_id,fingerprint))
    }
@@ -187,7 +195,7 @@ impl ProgramCell{
   if let (Some((id,digest)),Some(size))=(fingerprint,encoded_response){
    cell.replay.remember(id,digest,&response,size);
   }
-  Ok(response)
+  Ok((execution_version,response))
  }
  /// Migration acquires the SAME exclusive boundary as message execution.
  /// Never migrate a suspended continuation; there are none in this backend.
@@ -239,6 +247,7 @@ enum Inbound{
 enum ReplySink{
  Channel(mpsc::SyncSender<Result<Value,GuestError>>),
  Callback(Box<dyn FnOnce(Result<Value,GuestError>)+Send+'static>),
+ VersionedCallback(Box<dyn FnOnce(Result<(u32,Value),GuestError>)+Send+'static>),
 }
 impl ReplySink{
  fn deliver(self,result:Result<Value,GuestError>){
@@ -248,6 +257,9 @@ impl ReplySink{
     // A user-provided mapper must not unwind through the internal
     // state-adapter Actor and corrupt the Actor's scheduling contract.
     let _=catch_unwind(AssertUnwindSafe(||callback(result)));
+   }
+   Self::VersionedCallback(_)=>{
+    unreachable!("versioned callback requires schema-aware dispatch")
    }
   }
  }
@@ -388,6 +400,32 @@ impl VersionedActorRef{
    }
   })
  }
+ /// The completion receives the ACTUAL execution schema version,
+ /// captured under the same mutex as the handler and state mutation.
+ /// This is required when adapting newer Actor results for old clients:
+ /// never silently label a V2 result as a V1 response.
+ pub fn try_send_wire_with_versioned_callback<F>(
+  &self,message:WireEnvelope,registry:Arc<WireRegistry>,callback:F
+ )->Result<(),SendError<WireEnvelope>>
+ where F:FnOnce(Result<(u32,Value),GuestError>)+Send+'static{
+  self.address.try_send(Envelope{
+   message:Inbound::Wire(message,registry),
+   reply:Some(ReplySink::VersionedCallback(Box::new(callback)))
+  }).map_err(|error|match error{
+   SendError::Full(env)=>{
+    let Inbound::Wire(wire,_)=env.message else{unreachable!()};
+    SendError::Full(wire)
+   }
+   SendError::Closed(env)=>{
+    let Inbound::Wire(wire,_)=env.message else{unreachable!()};
+    SendError::Closed(wire)
+   }
+   SendError::RuntimeStopped(env)=>{
+    let Inbound::Wire(wire,_)=env.message else{unreachable!()};
+    SendError::RuntimeStopped(wire)
+   }
+  })
+ }
  /// Versioned messages are adapted only when their Actor's turn begins,
  /// under the same mutex as state migration.
  pub fn send_wire(
@@ -443,8 +481,17 @@ pub fn spawn(
  let cell=Arc::new(ProgramCell::new(program,initial).map_err(SpawnError::Guest)?);
  let handler_cell=Arc::clone(&cell);
  let address=runtime.spawn(capacity,move |envelope:Envelope,_context:&ActorContext|{
-  let result=handler_cell.dispatch(_context.id,&envelope.message);
-  if let Some(reply)=envelope.reply{reply.deliver(result);}
+  let outcome=handler_cell.dispatch_with_version(_context.id,&envelope.message);
+  if let Some(reply)=envelope.reply{
+   match reply{
+    ReplySink::VersionedCallback(callback)=>{
+     // Execute the response callback outside the state lock, carrying
+     // the actual committed program version captured INSIDE it.
+     let _=catch_unwind(AssertUnwindSafe(||callback(outcome)));
+    }
+    other=>other.deliver(outcome.map(|(_,value)|value)),
+   }
+  }
   ActorDecision::Continue
  }).map_err(SpawnError::Runtime)?;
  Ok(VersionedActorRef{address,cell})
@@ -471,6 +518,21 @@ mod tests{
    *counter=counter.checked_add(*delta).ok_or(GuestError::Rejected)?;
    Ok(Value::I64(*counter))
   }).unwrap())
+ }
+ #[test]
+ fn actual_schema_version_is_captured_at_handler_dispatch(){
+  let runtime=Runtime::new(2,8).unwrap();
+  let actor=spawn(&runtime,8,program(1),
+   Value::Record(BTreeMap::from([(1,Value::I64(0))]))).unwrap();
+  let result=actor.cell.dispatch_with_version(
+   actor.address.id(),&Inbound::Raw(Value::I64(2))
+  ).unwrap();
+  assert_eq!(result,(1,Value::I64(2)));
+  actor.migrate_additive(program(2)).unwrap();
+  let next=actor.cell.dispatch_with_version(
+   actor.address.id(),&Inbound::Raw(Value::I64(3))
+  ).unwrap();
+  assert_eq!(next,(2,Value::I64(5)));
  }
  #[test]
  fn versioned_wire_callback_gets_guest_result_without_blocking_caller(){
