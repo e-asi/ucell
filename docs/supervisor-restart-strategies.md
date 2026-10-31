@@ -22,16 +22,23 @@ Each child can specify a `RestartPolicy` via `add_with_policy`:
   and cannot be resurrected by a later sibling failure. An already
   stopped transient child is likewise not revived.
 
-The supervisor detects eligible stopped children during an explicit
-`poll()` call. It determines the affected group, determines which
-children are eligible to be *replaced*, then checks the entire batch
-against a sliding-window budget BEFORE closing a healthy sibling.
-Every individual replacement counts toward the restart budget.
-An exceeded budget becomes a persistent `RestartLimit` error.
+The supervisor detects eligible child exits when `poll()` is called
+or a bounded one-slot Actor-exit channel wakes `wait_and_poll(timeout)`.
+It determines the affected group, decides which children may be
+*replaced*, then checks the entire batch against a sliding-window budget
+BEFORE closing a healthy sibling. Every individual replacement counts
+toward the restart budget. An exceeded budget becomes a persistent
+`RestartLimit` error. Notifications are coalesced: the management
+thread always rereads the authoritative Actor status after awakening.
 
-Children are closed before replacement publication. SupervisedRef
-keeps a shared pointer to each child and serializes sending with
-address replacement, so subsequent lookups use the new ActorId.
+Children are closed before replacement publication. The batch remains
+pending until EVERY affected old Actor has acknowledged quiescence:
+its handler stack has returned and all abandoned mailbox messages have
+finished dropping outside the mailbox lock. No healthy sibling can be
+replaced while another sibling is still executing. A new Actor
+registers its monitor before replacement address publication. 
+SupervisedRef keeps a shared pointer to each child and serializes
+sending with address replacement, so subsequent lookups use the new ActorId.
 A child factory panic is isolated with `catch_unwind` on the supervisor
 management caller, and any failed replacement leaves a persistent
 `Spawn` or `FactoryPanicked` error instead of falsely declaring
@@ -82,12 +89,15 @@ remains subject to the existing non-isolated construction API.
 
 This is STILL a source-only prototype; it is not OTP-complete:
 
-- Polling, not monitor-driven event delivery. The Host must call
-  `poll` outside an Actor scheduler worker.
-- An explicit Actor `close()` prevents **new** mailbox admission and
-  drains queued messages, but it DOES NOT interrupt a handler already
-  executing. An old handler can finish side effects after its
-  replacement starts. This is NOT a transactional restart barrier.
+- Host-driven event delivery uses a bounded, coalesced channel. The
+  Host must invoke `wait_and_poll(timeout)` or `poll()` on its
+  management thread; there is no independently hosted supervisor actor.
+- An Actor `close()` prevents **new** mailbox admission but does NOT
+  preempt a running native handler. Restart now waits for that handler
+  to finish and for abandoned mailbox destructors to complete; a
+  handler that never returns therefore stalls its restart batch.
+  Background effects or external callbacks detached from the Actor
+  are NOT covered by this barrier. No distributed/transactional fence.
 - No durable state/queued message migration, children dynamic
   deletion, multi-node supervisor recovery, automatic backoff,
   or process-tree lifetime escalation on terminal errors.
