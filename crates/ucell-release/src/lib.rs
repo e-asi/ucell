@@ -49,6 +49,20 @@ struct State{
  images:BTreeMap<[u8;32],Prepared>,
  catalogs:Vec<MessageCatalog>,
 }
+/// Collect only unreferenced inactive programs while holding the
+/// release-state mutex. CALLER MUST destroy the detached entries outside
+/// that mutex: handler/drop-glue destruction may reenter this manager.
+fn detach_retired(state:&mut State,lifetimes:&ResidencyRegistry)
+ ->(Vec<[u8;32]>,Vec<Prepared>){
+ let stale:Vec<[u8;32]>=state.images.iter()
+  .filter(|(id,entry)|{
+   Some(**id)!=state.active&&Arc::strong_count(&entry.program)==1&&
+    lifetimes.pins(**id).ok()==Some(0)
+  }).map(|(id,_)|*id).collect();
+ let detached=stale.iter()
+  .filter_map(|id|state.images.remove(id)).collect::<Vec<_>>();
+ (stale,detached)
+}
 pub struct ReleaseManager{
  cache:ImageCache,
  counter:CounterJournal,
@@ -486,17 +500,9 @@ impl ReleaseManager{
  pub fn retire_unused(&self)->Vec<[u8;32]>{
   let mut state=lock(&self.state);
   let active=state.active;
-  let stale:Vec<_>=state.images.iter()
-   .filter(|(id,entry)|{
-    Some(**id)!=active&&Arc::strong_count(&entry.program)==1&&
-     self.lifetimes.pins(**id).ok()==Some(0)
-   })
-   .map(|(id,_)|*id).collect();
-  // Detach under the release lock, but NEVER destruct a native guest
-  // handler, migration callback or CodeImage while holding that lock.
-  // Destructors may reenter list(), prepare(), and retention diagnostics.
-  let retired:Vec<Prepared>=stale.iter()
-   .filter_map(|id|state.images.remove(id)).collect();
+  // Detach under the release lock. The retired GuestProgram must not
+  // be destroyed before dropping the state guard.
+  let (stale,retired)=detach_retired(&mut state,&self.lifetimes);
   drop(state);
   drop(retired);
   // Registry reclamation also detaches CodeImages under its mutex and
@@ -507,5 +513,95 @@ impl ReleaseManager{
    }
   }
   stale
+ }
+}
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use std::sync::atomic::{AtomicBool,Ordering};
+ use ucell_schema::{Field,Kind};
+ #[test]
+ fn retirement_never_runs_guest_handler_destructor_under_release_mutex(){
+  struct Reenter{
+   state:std::sync::Weak<Mutex<State>>,
+   dropped:Arc<AtomicBool>,
+  }
+  impl Drop for Reenter{
+   fn drop(&mut self){
+    let state=self.state.upgrade().expect("release state alive");
+    assert!(lock(&state).images.is_empty(),
+     "handler Drop must run outside release-state lock");
+    self.dropped.store(true,Ordering::Release);
+   }
+  }
+  let state=Arc::new(Mutex::new(State{
+   highest_release_counter:1,active:None,
+   images:BTreeMap::new(),catalogs:Vec::new()
+  }));
+  let lifetimes=ResidencyRegistry::new();
+  let id=[110u8;32];
+  let code=Arc::new(CodeImage::new(1,id,1,()));
+  lifetimes.register(Arc::clone(&code)).unwrap();
+  let dropped=Arc::new(AtomicBool::new(false));
+  let probe=Reenter{state:Arc::downgrade(&state),dropped:Arc::clone(&dropped)};
+  let program=Arc::new(GuestProgram::new(Arc::clone(&code),
+   Schema{type_id:110,version:1,fields:vec![
+    Field{id:1,name:"value".into(),kind:Kind::I64,default:None}
+   ]},move|_,_,_|{
+    let _kept_alive=&probe;
+    Ok(Value::Null)
+   }
+  ).unwrap());
+  let extra=Arc::clone(&program);
+  lock(&state).images.insert(id,Prepared{
+   info:ReleaseInfo{release_id:id,version:1,release_counter:1,
+    state_schema:1,active:false},
+   code,program
+  });
+  // Outstanding Actor program references must prevent retirement.
+  {
+   let mut locked=lock(&state);
+   let (ids,retired)=detach_retired(&mut locked,&lifetimes);
+   assert!(ids.is_empty());
+   assert!(retired.is_empty());
+  }
+  drop(extra);
+  let (ids,retired)={
+   let mut locked=lock(&state);
+   detach_retired(&mut locked,&lifetimes)
+  };
+  assert_eq!(ids,vec![id]);
+  assert!(!dropped.load(Ordering::Acquire));
+  drop(retired); // The Reenter destructor takes the SAME state mutex.
+  assert!(dropped.load(Ordering::Acquire));
+  assert!(lifetimes.reclaim(id));
+ }
+ #[test]
+ fn active_or_pinned_image_must_not_be_detached(){
+  let state=Mutex::new(State{
+   highest_release_counter:1,active:Some([111u8;32]),
+   images:BTreeMap::new(),catalogs:Vec::new()
+  });
+  let lifetimes=ResidencyRegistry::new();
+  let id=[111u8;32];
+  let code=Arc::new(CodeImage::new(1,id,1,()));
+  lifetimes.register(Arc::clone(&code)).unwrap();
+  let program=Arc::new(GuestProgram::new(Arc::clone(&code),
+   Schema{type_id:111,version:1,fields:vec![]},
+   |_,_,_|Ok(Value::Null)
+  ).unwrap());
+  lock(&state).images.insert(id,Prepared{
+   info:ReleaseInfo{release_id:id,version:1,release_counter:1,
+    state_schema:1,active:true},code,program
+  });
+  assert!(detach_retired(&mut lock(&state),&lifetimes).0.is_empty());
+  lock(&state).active=None;
+  let pin=lifetimes.pin(id,RetainReason::Callback).unwrap();
+  assert!(detach_retired(&mut lock(&state),&lifetimes).0.is_empty());
+  drop(pin);
+  let (_,detached)=detach_retired(&mut lock(&state),&lifetimes);
+  drop(detached);
+  assert!(lifetimes.reclaim(id));
  }
 }
