@@ -89,6 +89,34 @@ fn value_expr(ir:&TypedExpr,slots:&[(u32,String,FrameType,u32)])->Result<String>
 fn is_slot(value:&str)->bool{
  !value.is_empty()&&value.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_')
 }
+fn emit_action(
+ code:&mut String,action:&Action,slots:&[(u32,String,FrameType,u32)],
+ depth:usize
+)->Result<()>{
+ if depth>32{return Err(Error("native conditional nesting exceeds 32".into()));}
+ match action{
+  Action::Assign{slot,value}=>{
+   let val=value_expr(value,slots)?;
+   writeln!(code,"slots.insert({slot},{val});").unwrap();
+  }
+  Action::Return(Some(value))=>{
+   let val=value_expr(value,slots)?;
+   writeln!(code,"return Ok(Outcome::complete(encode(&{val}).map_err(|e|format!(\"{{e:?}}\"))?));").unwrap();
+  }
+  Action::Return(None)=>{
+   code.push_str("return Ok(Outcome::complete(encode(&Value::Null).map_err(|e|format!(\"{e:?}\"))?));\n");
+  }
+  Action::Conditional{condition,when_true,when_false}=>{
+   let cond=typed_expr(condition,slots)?;
+   writeln!(code,"if {cond} {{").unwrap();
+   for item in when_true{emit_action(code,item,slots,depth+1)?;}
+   code.push_str("} else {\n");
+   for item in when_false{emit_action(code,item,slots,depth+1)?;}
+   code.push_str("}\n");
+  }
+ }
+ Ok(())
+}
 pub fn generate(
  mir:&FunctionMir,type_id:u128,version:u32,qualified:&str,root:&Path
 )->Result<Generated>{
@@ -171,19 +199,7 @@ pub fn generate(
  for state in &mir.states{
   writeln!(code,"{}=>{{",state.id).unwrap();
   for action in &state.actions{
-   match action{
-    Action::Assign{slot,value}=>{
-     let val=value_expr(value,&mir.slots)?;
-     writeln!(code,"slots.insert({slot},{val});").unwrap();
-    }
-    Action::Return(Some(value))=>{
-     let v=value_expr(value,&mir.slots)?;
-     writeln!(code,"return Ok(Outcome::complete(encode(&{v}).map_err(|e|format!(\"{{e:?}}\"))?));").unwrap();
-    }
-    Action::Return(None)=>{
-     code.push_str("return Ok(Outcome::complete(encode(&Value::Null).map_err(|e|format!(\"{e:?}\"))?));\n");
-    }
-   }
+   emit_action(&mut code,action,&mir.slots,0)?;
   }
   match &state.exit{
    Exit::Await{callee,arguments,request_ordinal,next_state,..}=>{
@@ -315,6 +331,16 @@ mod tests{
  use super::*;
  use ucellc_async_mir::lower;
  use ucellc_parser::{parse,Item};
+ #[test]
+ fn native_direct_guest_emits_finite_if_else_across_await(){
+  let ast=parse("async fn Work(n:i64)->i64 { let x:i64=n; if n>0 { x+=1; } else { x-=1; } let a:i64=await fetch(x); return a; }").unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!();};
+  let result=generate(&lower(f).unwrap(),42,1,"Work",Path::new("/workspace")).unwrap();
+  assert!(result.source.contains("if ("));
+  assert!(result.source.contains("} else {"));
+  assert!(result.source.contains("checked_add"));
+  assert!(result.source.contains("slots.insert"));
+ }
  #[test]
  fn emits_direct_native_machine_without_source_interpreter(){
   let ast=parse("async fn Work(n:u64)->u64 { let a:u64=n+1; let x:u64=await twice(a); return x; }").unwrap();

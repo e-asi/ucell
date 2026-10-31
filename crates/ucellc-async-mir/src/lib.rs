@@ -288,8 +288,10 @@ fn action_nodes(actions:&[Action],depth:usize)->Result<usize>{
    Error("async state work count overflow".into())
   )?;
   if let Action::Conditional{when_true,when_false,..}=action{
-   count=count.checked_add(action_nodes(when_true,depth+1)?)
-    .and_then(|n|n.checked_add(action_nodes(when_false,depth+1).ok()?))
+   let true_count=action_nodes(when_true,depth+1)?;
+   let false_count=action_nodes(when_false,depth+1)?;
+   count=count.checked_add(true_count)
+    .and_then(|n|n.checked_add(false_count))
     .ok_or_else(||Error("async conditional work count overflow".into()))?;
   }
   if count>MAX_ACTIONS_PER_STATE{
