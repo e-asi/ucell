@@ -107,8 +107,10 @@ flags. The OperationTable never aliases recv bytes as immutable Arc.
 Both directions share final acknowledgement, a bounded ready FIFO,
 and pinned `IocpEvent` dispatch. `drain_until` preserves completed
 event ownership on OS errors. This remains an UNCOMPILED source
-implementation; AcceptEx, default EchoServer/Wire integration and a
-Linux kernel-native driver remain incomplete. The existing Mio reactor
+implementation; AcceptEx is now implemented as a separate bounded native listener
+with explicit socket handoff (see `docs/windows-acceptex-listener.md`).
+Default EchoServer/Wire integration and a full Linux stream-I/O
+driver remain incomplete. The existing Mio reactor
 still runs its normal readiness path. See
 `docs/windows-iocp-driver.md`.
 
