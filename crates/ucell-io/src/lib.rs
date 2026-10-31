@@ -239,6 +239,23 @@ impl OperationTable{
    }
   }
  }
+ /// Variant for callbacks that return guest/native-owned resources,
+ /// including closures or copied native entry points. Unlike the
+ /// generic with_buffer (for ordinary POD/scalar syscall results),
+ /// its returned value retains the old CodeImage until its Drop.
+ /// A token without a NativeIo residency guard is rejected.
+ pub fn with_buffer_pinned<R>(
+  &self,token:OpToken,inspect:impl FnOnce(&[u8])->R
+ )->Result<PinnedResource<R>,OpError>{
+  let pin={
+   let mut table=lock(&self.table);
+   let entry=Self::get(&mut table,token)?;
+   if entry.pending_completion.is_some(){return Err(OpError::CompletionPending);}
+   entry.code_pin.clone().ok_or(OpError::InvalidPinReason)?
+  };
+  let result=self.with_buffer(token,inspect)?;
+  Ok(PinnedResource::new(result,pin))
+ }
  /// Only a confirmed OS completion may reclaim the buffer.
  /// Duplicate, late, or recycled-slot completions are rejected.
  /// Complete a legacy short synchronous nonblocking I/O operation.
@@ -1006,6 +1023,47 @@ mod tests{
   assert!(ops.try_take_ready_async().is_none());
   assert_eq!(ops.stats().total,0);
   assert_eq!(registry.pins(id),Ok(0));
+  assert!(registry.reclaim(id));
+ }
+
+ #[test]
+ fn returned_native_resource_from_buffer_lease_remains_pinned(){
+  use std::sync::atomic::{AtomicBool,Ordering};
+  use ucell_code_lifetime::CodeImage;
+  use ucell_lifecycle::ResidencyRegistry;
+  struct NativeReturn{
+   registry:Arc<ResidencyRegistry>,
+   id:[u8;32],
+   dropped:Arc<AtomicBool>,
+  }
+  impl Drop for NativeReturn{
+   fn drop(&mut self){
+    assert_eq!(self.registry.pins(self.id),Ok(1));
+    self.dropped.store(true,Ordering::Release);
+   }
+  }
+  let registry=Arc::new(ResidencyRegistry::new());
+  let id=[148u8;32];
+  registry.register(Arc::new(CodeImage::new(148,id,1,()))).unwrap();
+  let table=OperationTable::new(2);
+  let plain=table.begin(vec![7]).unwrap();
+  assert!(matches!(table.with_buffer_pinned(plain,|_|()),Err(OpError::InvalidPinReason)));
+  table.complete(plain,IoResult::Cancelled).unwrap();
+  let token=table.begin_pinned(vec![4],
+   registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+  let done=Arc::new(AtomicBool::new(false));
+  let owner=Arc::clone(&registry);
+  let flag=Arc::clone(&done);
+  let returned=table.with_buffer_pinned(token,move|bytes|{
+   assert_eq!(bytes, &[4u8]);
+   NativeReturn{registry:owner,id,dropped:flag}
+  }).unwrap();
+  assert_eq!(registry.pins(id),Ok(2));
+  table.complete(token,IoResult::Bytes(1)).unwrap();
+  assert_eq!(registry.pins(id),Ok(1));
+  assert!(!registry.reclaim(id));
+  drop(returned);
+  assert!(done.load(Ordering::Acquire));
   assert!(registry.reclaim(id));
  }
 }
