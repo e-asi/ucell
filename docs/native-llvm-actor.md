@@ -88,8 +88,9 @@ their last use. Adding a direct LLVM body does not waive this rule.
   custom upgrade bodies, constructor parameters, generic/aggregate
   values, arbitrary field dereference, or async Actor Handler
   continuation integration yet.
-- Boolean `&&` / `||` remain rejected by scalar MIR until a
-  genuine short-circuit CFG lowering is added.
+- Boolean `&&` / `||` now use genuine short-circuit MIR CFG
+  branches, including nested expressions; a non-selected RHS never
+  evaluates, including its potential arithmetic or call errors.
 - The model is *not* a fully direct C/LLVM-only GuestV1 implementation:
   canonical schema/wire/migration/ABI lives in the trusted generated
   Rust bridge. The computational Handler body is native LLVM.
@@ -98,6 +99,8 @@ their last use. Adding a direct LLVM body does not waive this rule.
   rather than suspending it to resume in the scheduler.
 - Rust guest migration and C ABI output buffer alias/overlap safety
   require the deferred executable validation and adversarial tests.
+  The generated GuestV1 bridge now also checks descriptor and writable
+  output-buffer overlap before copying canonical state/reply bytes.
   Existing signed release and safety gates remain unverified.
 
 ## New commands and artifacts
@@ -123,7 +126,7 @@ unlowered features.
 
 ## Next implementation goals
 
-1. Real boolean short-circuit CFG lowering and typed unit calls.
+1. Typed unit calls, aggregates and richer Actor expression forms.
 2. Native async Actor Handler continuation + mailbox/effect protocol.
 3. Direct compiler-generated Actor dispatch scheduling budget/yield.
 4. Native CodeImage unload stress, ABI compatibility, signed release
