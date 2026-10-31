@@ -75,6 +75,17 @@ pub struct ShutdownPending{
  pub armed:Vec<OpToken>,
  pub synchronous:Vec<OpToken>,
 }
+/// Consistent management-thread snapshot under the OperationTable mutex.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct OperationStats{
+ pub total:usize,
+ pub prepared:usize,
+ pub armed_waiting_kernel:usize,
+ pub deferred_by_inspections:usize,
+ pub ready:usize,
+ pub synchronous:usize,
+ pub stopped:bool,
+}
 /// Stable, immutable native I/O data and exact pinned CodeImage retained
 /// until a synchronous nonblocking syscall returns.
 struct BufferLease<'a>{
@@ -201,7 +212,9 @@ impl OperationTable{
  )->Result<R,OpError>{
   let lease={
    let mut table=lock(&self.table);
+   let stopped=table.stopped;
    let entry=Self::get(&mut table,token)?;
+   if stopped&&entry.phase==Phase::Prepared{return Err(OpError::Closed);}
    if entry.pending_completion.is_some(){return Err(OpError::CompletionPending);}
    let next=entry.inspections.checked_add(1).ok_or(OpError::Capacity)?;
    let lease=BufferLease{
@@ -388,6 +401,59 @@ impl OperationTable{
    }
   }
   pending
+ }
+ /// Once admission is sealed, prepared tokens have NOT touched the
+ /// kernel. Reclaim them in one bounded pass outside native pins' Drop
+ /// path. Prepared tokens with an outstanding inspection are skipped
+ /// and can be reaped on a later call after that short lease ends.
+ pub fn abort_prepared_after_shutdown(
+  &self
+ )->Result<Vec<(OpToken,Completion)>,OpError>{
+  let detached={
+   let mut table=lock(&self.table);
+   if !table.stopped{return Err(OpError::WrongPhase);}
+   let mut cleaned=Vec::new();
+   for (index,slot) in table.slots.iter_mut().enumerate(){
+    if slot.buffer.is_none()||slot.phase!=Phase::Prepared||
+       slot.inspections!=0{continue;}
+    let token=OpToken{slot:index as u64,generation:slot.generation};
+    let cancelled=slot.cancel_requested;
+    let pin=slot.code_pin.take();
+    slot.buffer=None;
+    cleaned.push((index,token,Completion{
+     result:IoResult::Cancelled,cancel_requested:cancelled
+    },pin));
+   }
+   for (index,_,_,_) in &cleaned{table.free.push(*index);}
+   table.active-=cleaned.len();
+   cleaned
+  };
+  let mut done=Vec::with_capacity(detached.len());
+  for (_,token,result,pin) in detached{
+   drop(pin); // no release-state/operation-state mutex held
+   done.push((token,result));
+  }
+  Ok(done)
+ }
+ pub fn stats(&self)->OperationStats{
+  let table=lock(&self.table);
+  let mut stats=OperationStats{
+   total:table.active,ready:table.ready.len(),
+   stopped:table.stopped,..OperationStats::default()
+  };
+  for slot in &table.slots{
+   if slot.buffer.is_none(){continue;}
+   match slot.phase{
+    Phase::Synchronous=>stats.synchronous+=1,
+    Phase::Prepared=>stats.prepared+=1,
+    Phase::Armed if slot.pending_completion.is_none()=>
+     stats.armed_waiting_kernel+=1,
+    Phase::Armed if slot.inspections!=0=>
+     stats.deferred_by_inspections+=1,
+    Phase::Armed=>{},
+   }
+  }
+  stats
  }
  pub fn is_stopped(&self)->bool{lock(&self.table).stopped}
  pub fn active(&self)->usize{lock(&self.table).active}
