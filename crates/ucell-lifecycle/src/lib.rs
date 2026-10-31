@@ -88,7 +88,12 @@ impl ResidencyRegistry{
    entry.counters.iter().any(|counter|counter.load(Ordering::Acquire)!=0){
    return false;
   }
-  entries.remove(&id);true
+  // Detach under the registry mutex, but NEVER unload a native image
+  // under it: guest/library destruction can re-enter registration APIs.
+  let retired=entries.remove(&id);
+  drop(entries);
+  drop(retired);
+  true
  }
  pub fn contains(&self,id:[u8;32])->bool{lock(&self.images).contains_key(&id)}
  pub fn registered(&self)->usize{lock(&self.images).len()}
@@ -196,6 +201,23 @@ mod tests{
   assert_eq!(report.pinned_by_reason[RetainReason::Callback as usize],1);
   assert!(!registry.reclaim(id));
   drop(callback_pin);
+  assert!(registry.reclaim(id));
+ }
+ #[test]
+ fn reclaim_keepalive_destructor_can_query_residency_registry(){
+  struct Reenter(std::sync::Weak<ResidencyRegistry>);
+  impl Drop for Reenter {
+   fn drop(&mut self) {
+    if let Some(registry)=self.0.upgrade(){
+     assert_eq!(registry.registered(),0);
+    }
+   }
+  }
+  let registry=Arc::new(ResidencyRegistry::new());
+  let id=[44u8;32];
+  registry.register(Arc::new(CodeImage::new(
+   44,id,1,Reenter(Arc::downgrade(&registry))
+  ))).unwrap();
   assert!(registry.reclaim(id));
  }
  #[test]

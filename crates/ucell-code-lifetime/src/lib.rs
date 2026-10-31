@@ -79,7 +79,13 @@ impl CodeRegistry {
         let removable: Vec<u64> = state.entries.iter()
             .filter(|(id, image)| **id != active && Arc::strong_count(image) == 1)
             .map(|(id, _)| *id).collect();
-        for id in &removable { state.entries.remove(id); }
+        let retired: Vec<Arc<CodeImage>> = removable.iter()
+            .filter_map(|id| state.entries.remove(id)).collect();
+        drop(state);
+        // CodeImage::keepalive can own native DLL handles or guest-owned
+        // finalizers. Dropping its last Arc under the registry mutex
+        // could deadlock if an unload callback re-enters the registry.
+        drop(retired);
         removable
     }
     pub fn blocking_guards(&self) -> Vec<(u64, usize)> {
@@ -95,6 +101,26 @@ impl CodeRegistry {
 mod tests {
     use super::*;
     fn image(v: u64) -> CodeImage { CodeImage::new(v, [v as u8; 32], 1, ()) }
+    #[test]
+    fn reclaim_native_image_destructor_may_reenter_code_registry() {
+        struct Reenter(Arc<Mutex<Option<std::sync::Weak<CodeRegistry>>>>);
+        impl Drop for Reenter {
+            fn drop(&mut self) {
+                let weak=self.0.lock().unwrap().clone().unwrap();
+                if let Some(registry)=weak.upgrade() {
+                    assert_eq!(registry.versions(),vec![2]);
+                }
+            }
+        }
+        let link=Arc::new(Mutex::new(None));
+        let registry=Arc::new(CodeRegistry::new(
+            CodeImage::new(1,[1u8;32],1,Reenter(Arc::clone(&link))),2
+        ).unwrap());
+        *link.lock().unwrap()=Some(Arc::downgrade(&registry));
+        registry.stage(image(2)).unwrap();
+        drop(registry.activate(2).unwrap());
+        assert_eq!(registry.reclaim(),vec![1]);
+    }
     #[test]
     fn active_and_execution_guards() {
         let registry = CodeRegistry::new(image(1), 2).unwrap();
