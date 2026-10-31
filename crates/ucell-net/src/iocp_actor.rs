@@ -16,6 +16,16 @@ pub enum ForwardError<M>{
     CallbackPanicked,
     Admission(SendError<PinnedResource<M>>),
 }
+impl<M> std::fmt::Debug for ForwardError<M>{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        match self{
+            Self::CallbackPanicked=>f.write_str("CallbackPanicked"),
+            Self::Admission(SendError::Full(_))=>f.write_str("MailboxFull"),
+            Self::Admission(SendError::Closed(_))=>f.write_str("ActorClosed"),
+            Self::Admission(SendError::RuntimeStopped(_))=>f.write_str("RuntimeStopped"),
+        }
+    }
+}
 /// Poll exactly one already-acknowledged IOCP completion. A dedicated
 /// Host completion worker must call IocpWriter::poll_kernel() first.
 ///
