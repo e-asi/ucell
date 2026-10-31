@@ -11,6 +11,7 @@ type Handler<M>=Box<dyn FnMut(M,&ActorContext)->ActorDecision+Send+'static>;
 type Factory<M>=Arc<dyn Fn()->Handler<M>+Send+Sync>;
 trait Child:Send{
  fn needs_restart(&self)->bool;
+ fn restart_on_group(&self)->bool;
  fn close(&self);
  fn restart(&mut self,rt:&Runtime)->Result<(),RuntimeError>;
 }
@@ -28,6 +29,19 @@ impl<M:Send+'static> Child for ChildEntry<M>{
    (RestartPolicy::Permanent,Some(StopReason::Panicked|StopReason::HandlerStopped))=>true,
    (RestartPolicy::Transient,Some(StopReason::Panicked))=>true,
    _=>false,
+  }
+ }
+ fn restart_on_group(&self)->bool{
+  // Temporary children are never revived, even when a sibling fails.
+  // An independently stopped child must not be resurrected by a
+  // subsequent unrelated group failure.
+  let reason=self.current.read().unwrap_or_else(|p|p.into_inner())
+   .status().stop_reason;
+  match (self.policy,reason){
+   (RestartPolicy::Temporary,_)=>false,
+   (_,Some(StopReason::ExplicitClose))=>false,
+   (RestartPolicy::Transient,Some(StopReason::HandlerStopped))=>false,
+   _=>true,
   }
  }
  fn close(&self){
@@ -137,8 +151,9 @@ impl<'a> Supervisor<'a>{
  ///
  /// Count each replacement against the sliding-window restart budget.
  /// Check the *whole* batch before closing any healthy sibling.
- /// A Permanent child also triggers restart on HandlerStopped;
- /// ExplicitClose never does, regardless of policy.
+ /// A Permanent child also triggers restart on HandlerStopped.
+ /// Group shutdown does not revive Temporary or ExplicitClose children,
+ /// or Transient children which have already exited normally.
  /// Already-running old handlers may finish after close(); therefore this
  /// prototype does not yet provide atomic side-effect fencing.
  pub fn poll(&mut self)->Result<usize,SupervisorError>{
@@ -152,11 +167,16 @@ impl<'a> Supervisor<'a>{
    RestartStrategy::OneForAll=>(0..self.children.len()).collect(),
    RestartStrategy::RestForOne=>(failed[0]..self.children.len()).collect(),
   };
+  // Eligibility must be decided BEFORE closing any healthy sibling.
+  // Temporary children are stopped but not replaced by group restarts.
+  let replace=affected.iter().copied()
+   .filter(|&index|self.children[index].restart_on_group())
+   .collect::<Vec<_>>();
   let now=Instant::now();
   while self.history.front().is_some_and(|then|now.duration_since(*then)>self.window){
    self.history.pop_front();
   }
-  if affected.len()>self.max_restarts.saturating_sub(self.history.len()){
+  if replace.len()>self.max_restarts.saturating_sub(self.history.len()){
    self.terminal=Some(SupervisorError::RestartLimit);
    return Err(SupervisorError::RestartLimit);
   }
@@ -164,7 +184,7 @@ impl<'a> Supervisor<'a>{
   // All affected admissions close before ANY replacement is published.
   for &index in affected.iter().rev(){self.children[index].close();}
   let mut restarted=0;
-  for index in affected{
+  for index in replace{
    if let Err(error)=self.children[index].restart(self.runtime){
     let terminal=SupervisorError::Spawn(error);
     self.terminal=Some(terminal);
@@ -330,6 +350,43 @@ mod tests{
   // Even Permanent cannot undo an explicit administrative stop.
   let new_actor=permanent.0.read().unwrap_or_else(|p|p.into_inner()).clone();
   new_actor.close();
+  assert_eq!(sup.poll(),Ok(0));
+ }
+
+ #[test]
+ fn one_for_all_never_resurrects_temporary_or_explicitly_closed_children(){
+  let runtime=Runtime::new(3,4).unwrap();
+  let mut sup=Supervisor::with_strategy(
+   &runtime,3,Duration::from_secs(5),RestartStrategy::OneForAll
+  );
+  let trigger=sup.add(4,||move|n:u8,_:&ActorContext|{
+   if n==99{panic!("trigger");}
+   ActorDecision::Continue
+  }).unwrap();
+  let temporary=sup.add_with_policy(4,RestartPolicy::Temporary,
+   ||move|_:u8,_:&ActorContext|ActorDecision::Continue).unwrap();
+  let administrative=sup.add_with_policy(4,RestartPolicy::Permanent,
+   ||move|_:u8,_:&ActorContext|ActorDecision::Continue).unwrap();
+  let old=[trigger.id(),temporary.id(),administrative.id()];
+  let closed=administrative.0.read()
+   .unwrap_or_else(|p|p.into_inner()).clone();
+  assert!(closed.close());
+  trigger.try_send(99).unwrap();
+  let deadline=Instant::now()+Duration::from_secs(3);
+  loop{
+   let count=sup.poll().unwrap();
+   if count>0{
+    assert_eq!(count,1,"only the trigger should be replaced");
+    break;
+   }
+   assert!(Instant::now()<deadline);
+   thread::yield_now();
+  }
+  assert_ne!(trigger.id(),old[0]);
+  assert_eq!(temporary.id(),old[1]);
+  assert_eq!(administrative.id(),old[2]);
+  assert!(matches!(temporary.try_send(1),Err(SendError::Closed(1))));
+  assert!(matches!(administrative.try_send(1),Err(SendError::Closed(1))));
   assert_eq!(sup.poll(),Ok(0));
  }
 }
