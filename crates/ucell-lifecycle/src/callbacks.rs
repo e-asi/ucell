@@ -221,4 +221,41 @@ mod tests{
   ),Err(CallbackError::Closed));
   assert!(residency.reclaim(id));
  }
+
+ #[test]
+ fn concurrent_unregister_does_not_reclaim_callback_while_invocation_runs(){
+  use std::sync::Barrier;
+  use std::thread;
+  let residency=Arc::new(ResidencyRegistry::new());
+  let id=[128u8;32];
+  residency.register(Arc::new(CodeImage::new(128,id,1,()))).unwrap();
+  let callbacks=Arc::new(CallbackRegistry::<fn()->u64>::new(1).unwrap());
+  let key=callbacks.register(
+   residency.pin(id,RetainReason::Callback).unwrap(),||33u64
+  ).unwrap();
+  let started=Arc::new(Barrier::new(2));
+  let proceed=Arc::new(Barrier::new(2));
+  let lease=callbacks.acquire(key).unwrap();
+  let enter=Arc::clone(&started);
+  let exit=Arc::clone(&proceed);
+  let worker=thread::spawn(move||lease.invoke(move|f|{
+   enter.wait();
+   exit.wait();
+   f()
+  }).unwrap());
+  started.wait();
+  assert!(callbacks.unregister(key));
+  callbacks.shutdown();
+  assert!(callbacks.acquire(key).is_none());
+  assert!(callbacks.is_closed());
+  assert_eq!(residency.pins(id),Ok(1));
+  assert!(!residency.reclaim(id));
+  proceed.wait();
+  let value=worker.join().unwrap();
+  assert_eq!(*value.get(),33);
+  assert!(!residency.reclaim(id));
+  drop(value);
+  assert_eq!(residency.pins(id),Ok(0));
+  assert!(residency.reclaim(id));
+ }
 }
