@@ -528,6 +528,72 @@ mod tests{
   }).unwrap())
  }
  #[test]
+ fn repeated_wire_after_v1_to_v2_migration_reuses_original_result_and_state(){
+  fn versioned(version:u32)->Arc<GuestProgram>{
+   let mut fields=vec![Field{
+    id:1,name:"counter".into(),kind:Kind::I64,default:None
+   }];
+   if version==2{
+    fields.push(Field{
+     id:2,name:"new".into(),kind:Kind::Bool,
+     default:Some(Value::Bool(true))
+    });
+   }
+   Arc::new(GuestProgram::new(
+    Arc::new(CodeImage::new(
+     version as u64,[version as u8;32],version,()
+    )),
+    Schema{type_id:100,version,fields},
+    |_actor,state,message|{
+     let Value::Record(args)=message else{return Err(GuestError::Rejected)};
+     let Some(Value::I64(delta))=args.get(&1) else{
+      return Err(GuestError::Rejected);
+     };
+     let Value::Record(fields)=state else{return Err(GuestError::Rejected)};
+     let Some(Value::I64(counter))=fields.get_mut(&1) else{
+      return Err(GuestError::Rejected);
+     };
+     *counter=counter.checked_add(*delta).ok_or(GuestError::Rejected)?;
+     Ok(Value::I64(*counter))
+    }
+   ).unwrap())
+  }
+  let runtime=Runtime::new(2,8).unwrap();
+  let actor=spawn(&runtime,8,versioned(1),
+   Value::Record(BTreeMap::from([(1,Value::I64(0))]))
+  ).unwrap();
+  let registry=Arc::new(WireRegistry::new());
+  registry.register(100,17,Schema{
+   type_id:100,version:1,
+   fields:vec![Field{
+    id:1,name:"delta".into(),kind:Kind::I64,default:None
+   }]
+  }).unwrap();
+  registry.register(100,17,Schema{
+   type_id:100,version:2,
+   fields:vec![
+    Field{id:1,name:"delta".into(),kind:Kind::I64,default:None},
+    Field{id:2,name:"flag".into(),kind:Kind::Bool,
+     default:Some(Value::Bool(false))}
+   ]
+  }).unwrap();
+  let request=WireEnvelope{
+   actor_type_id:100,schema_version:1,handler_id:17,
+   request_id:0x1234_0000_0000_0001,
+   arguments:Value::Record(BTreeMap::from([(1,Value::I64(5))]))
+  };
+  let inbound=Inbound::Wire(request,registry);
+  let first=actor.cell.dispatch_with_version(actor.address.id(),&inbound).unwrap();
+  assert_eq!(first,(1,Value::I64(5)));
+  actor.migrate_additive(versioned(2)).unwrap();
+  let replay=actor.cell.dispatch_with_version(actor.address.id(),&inbound).unwrap();
+  assert_eq!(replay,first);
+  let state=decode(&actor.snapshot().unwrap()).unwrap();
+  assert_eq!(state,Value::Record(BTreeMap::from([
+   (1,Value::I64(5)),(2,Value::Bool(true))
+  ])));
+ }
+ #[test]
  fn cached_replay_preserves_original_schema_identity_across_migration(){
   let mut replay=ReplayWindow::new();
   let digest=[7u8;32];
