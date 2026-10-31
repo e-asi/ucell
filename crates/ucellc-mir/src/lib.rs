@@ -465,7 +465,7 @@ pub fn lower_actor_handler(actor:&ucellc_parser::Actor,handler:&Function)
   params.push(param.clone());
  }
  let rewritten=Function{
-  name:format!("ucell_actor_{}_{}_core",actor.name,handler.name),
+  name:format!("actor_{}_{}_core",actor.name,handler.name),
   is_async:false,public:false,message_id:handler.message_id,
   params,output:handler.output.clone(),
   body:actor_statements(&handler.body,&state,0)?,
