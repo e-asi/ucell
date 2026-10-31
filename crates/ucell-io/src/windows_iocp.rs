@@ -227,24 +227,38 @@ impl IocpWriter{
         })
     }
     pub fn operations(&self)->Arc<OperationTable>{Arc::clone(&self.ops)}
+    /// Compatibility entry point: on failed admission the caller-supplied
+    /// socket is closed. Use register_owned for lossless AcceptEx handoff.
     pub fn register(&self,stream:TcpStream)->io::Result<SocketId>{
+        self.register_owned(stream).map_err(|(error,_socket)|error)
+    }
+    /// Attach an AcceptEx-produced socket to this driver's IOCP port.
+    /// On capacity, stopped driver or CreateIOCompletionPort failure,
+    /// return the original socket so the AcceptEx Host can retry.
+    pub fn register_owned(
+        &self,stream:TcpStream
+    )->Result<SocketId,(io::Error,TcpStream)>{
         let mut state=lock(&self.state);
-        if state.closed{return Err(io::Error::other("IOCP writer stopped"));}
+        if state.closed{
+            return Err((io::Error::other("IOCP transport stopped"),stream));
+        }
         if state.sockets.len()>=self.max_sockets{
-            return Err(io::Error::other("IOCP socket capacity exhausted"));
+            return Err((io::Error::other("IOCP socket capacity exhausted"),stream));
         }
         let id=SocketId(state.next_socket);
-        state.next_socket=state.next_socket.checked_add(1)
-            .ok_or_else(invalid)?;
-        let socket=Arc::new(stream);
-        // SAFETY: connected standard TCP socket, owned by this driver.
-        // The caller must not register it with another completion port.
+        let next=match state.next_socket.checked_add(1){
+            Some(next)=>next,
+            None=>return Err((io::Error::other("IOCP socket id exhausted"),stream)),
+        };
+        // This socket must not already be associated with a different
+        // completion port; AcceptEx supplies a not-yet-associated one.
         let result=unsafe{
-            CreateIoCompletionPort(socket.as_raw_socket() as HANDLE,self.port,
+            CreateIoCompletionPort(stream.as_raw_socket() as HANDLE,self.port,
                                    id.0 as usize,0)
         };
-        if result.is_null(){return Err(sys_error());}
-        state.sockets.insert(id,socket);
+        if result.is_null(){return Err((sys_error(),stream));}
+        state.next_socket=next;
+        state.sockets.insert(id,Arc::new(stream));
         Ok(id)
     }
     /// Remove admission to a socket. Inflight contexts still own a strong
