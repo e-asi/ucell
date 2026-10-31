@@ -104,7 +104,8 @@ pub struct EpollReactor{
 }
 impl EpollReactor{
     pub fn new(capacity:usize,batch:usize)->io::Result<Self>{
-        if capacity==0||batch==0||capacity>u32::MAX as usize{
+        if capacity==0||batch==0||batch>4096||
+           capacity>u32::MAX as usize{
             return Err(invalid());
         }
         let fd=unsafe{libc::epoll_create1(libc::EPOLL_CLOEXEC)};
@@ -356,6 +357,45 @@ mod tests{
         assert!(registry.reclaim(id));
     }
 
+
+    #[test]
+    fn stale_slot_generation_cannot_address_replacement_tcp_connection(){
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let first=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_first_peer,_)=listener.accept().unwrap();
+        let epoll=EpollReactor::new(1,8).unwrap();
+        let old=epoll.register(first,EpollInterest::WRITE).unwrap();
+        epoll.unregister(old).unwrap();
+        let next=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_second_peer,_)=listener.accept().unwrap();
+        let replacement=epoll.register(next,EpollInterest::WRITE).unwrap();
+        assert_eq!(old.slot,replacement.slot);
+        assert_ne!(old.generation,replacement.generation);
+        assert!(epoll.socket(old).is_err());
+        assert!(epoll.rearm(old,EpollInterest::WRITE).is_err());
+        let ready=epoll.poll(Duration::from_secs(2)).unwrap();
+        assert!(ready.iter().all(|event|event.token==replacement));
+        epoll.unregister(replacement).unwrap();
+        assert_eq!(epoll.active(),0);
+    }
+    #[test]
+    fn no_native_image_cannot_dispatch_guest_callback(){
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer,_)=listener.accept().unwrap();
+        let epoll=EpollReactor::new(1,8).unwrap();
+        epoll.register(client,EpollInterest::WRITE).unwrap();
+        let mut ready=epoll.poll(Duration::from_secs(2)).unwrap();
+        assert_eq!(ready.len(),1);
+        let event=ready.remove(0);
+        assert_eq!(event.native_image_version(),None);
+        assert!(matches!(
+            event.dispatch(|_,_,_,_,_|()),
+            Err(EpollError::NoNativePin)
+        ));
+        epoll.shutdown();
+        assert_eq!(epoll.active(),0);
+    }
     #[test]
     fn epoll_shutdown_retains_a_cloned_ready_callback_pin(){
         let listener=TcpListener::bind("127.0.0.1:0").unwrap();
