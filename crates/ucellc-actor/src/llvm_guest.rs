@@ -120,9 +120,13 @@ mod tests{
         assert!(!llvm.llvm_ir.contains("call void @llvm.trap()"));
     }
     #[test]
-    fn native_guest_rejects_unlowered_bool_short_circuit_until_cfg_exists(){
+    fn native_guest_short_circuit_uses_real_cfg_and_boolean_reply(){
         let ast=parse("actor A { state { @id(1) enabled:bool=true } on @id(1) Check(flag:bool)->bool { return flag && state.enabled; } }").unwrap();
-        assert!(generate(&ast,"A",1,Path::new("/tmp")).is_err());
+        let built=generate(&ast,"A",1,Path::new("/tmp")).unwrap();
+        assert!(built.llvm_ir.contains("br i1"));
+        assert!(built.llvm_ir.contains("define i32 @ucell_actor_A_Check_core("));
+        assert!(built.llvm_ir.contains("zext i1"));
+        assert!(built.generated.source.contains("Value::Bool("));
     }
     #[test]
     fn multiple_actor_handlers_emit_independent_native_machine_bodies(){
