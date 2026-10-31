@@ -189,8 +189,21 @@ impl ProgramCell{
   let program=Arc::clone(&cell.program);
   let _code_guard=Arc::clone(&program.code);
   let mut shadow=cell.value.clone();
-  let response=catch_unwind(AssertUnwindSafe(||(program.handler)(actor,&mut shadow,&message)))
-   .map_err(|_|GuestError::Panicked)??;
+  // A Rust panic can carry an arbitrary user-defined Drop payload.
+  // Dropping it under the ProgramCell mutex can reenter snapshot(),
+  // migrate(), loader callbacks or CodeImage retirement and deadlock.
+  // Retain this exact GuestProgram/CodeImage while destroying the
+  // payload, but release the Actor state mutex first.
+  let response=match catch_unwind(AssertUnwindSafe(||
+   (program.handler)(actor,&mut shadow,&message)
+  )){
+   Ok(result)=>result?,
+   Err(payload)=>{
+    drop(cell);
+    drop(payload);
+    return Err(GuestError::Panicked);
+   }
+  };
   let committed=program.schema.materialize(&shadow)?;
   // A response too large for the bounded cache receives a tombstone. This
   // protects from a repeated side effect, but a duplicate cannot receive
@@ -217,8 +230,16 @@ impl ProgramCell{
    return Err(GuestError::Version);
   }
   let snapshot=decode(&encode(&cell.value)?)?;
-  let candidate=catch_unwind(AssertUnwindSafe(||adapter(&snapshot)))
-   .map_err(|_|GuestError::Panicked)??;
+  // The adapter may panic with an arbitrary native-owned payload.
+  // Release the migration lock before invoking its Drop glue.
+  let candidate=match catch_unwind(AssertUnwindSafe(||adapter(&snapshot))){
+   Ok(result)=>result?,
+   Err(payload)=>{
+    drop(cell);
+    drop(payload);
+    return Err(GuestError::Panicked);
+   }
+  };
   let candidate=target.schema.materialize(&candidate)?;
   // Both the state and handler/code snapshot become visible together.
   let old=std::mem::replace(&mut cell.program,target);
@@ -772,5 +793,78 @@ mod tests{
   assert_eq!(actor.call(Value::I64(3),Duration::from_secs(2)).unwrap(),Value::I64(10));
   let Value::Record(state)=decode(&actor.snapshot().unwrap()).unwrap() else{panic!();};
   assert_eq!(state.get(&2),Some(&Value::U64(100)));
+ }
+
+ #[test]
+ fn native_handler_panic_payload_reenters_snapshot_without_deadlock(){
+  use std::sync::Weak;
+  struct Reenter(Weak<ProgramCell>);
+  impl Drop for Reenter{
+   fn drop(&mut self){
+    if let Some(cell)=self.0.upgrade(){
+     assert!(cell.snapshot().is_ok());
+    }
+   }
+  }
+  let schema=Schema{type_id:801,version:1,fields:vec![
+   Field{id:1,name:"count".into(),kind:Kind::I64,default:None}
+  ]};
+  let actor=ActorId{slot:1,generation:1};
+  let cell_slot=Arc::new(Mutex::new(Weak::<ProgramCell>::new()));
+  let link=Arc::clone(&cell_slot);
+  let program=Arc::new(GuestProgram::new(
+   Arc::new(CodeImage::new(1,[90;32],1,())),
+   schema,
+   move|_,_,_|->Result<Value,GuestError>{
+    std::panic::panic_any(Reenter(lock(&link).clone()))
+   }
+  ).unwrap());
+  let cell=Arc::new(ProgramCell::new(
+   program,Value::Record(std::collections::BTreeMap::from([
+    (1,Value::I64(1))
+   ]))
+  ).unwrap());
+  *lock(&cell_slot)=Arc::downgrade(&cell);
+  assert_eq!(cell.dispatch(actor,&Inbound::Raw(Value::Null)),Err(GuestError::Panicked));
+  assert_eq!(cell.version(),1);
+  assert!(cell.snapshot().is_ok());
+ }
+ #[test]
+ fn migration_panic_payload_reenters_old_cell_without_deadlock(){
+  use std::sync::Weak;
+  struct Reenter(Weak<ProgramCell>);
+  impl Drop for Reenter{
+   fn drop(&mut self){
+    if let Some(cell)=self.0.upgrade(){
+     assert_eq!(cell.version(),1);
+     assert!(cell.snapshot().is_ok());
+    }
+   }
+  }
+  let schema=Schema{type_id:802,version:1,fields:vec![
+   Field{id:1,name:"count".into(),kind:Kind::I64,default:None}
+  ]};
+  let next=Schema{type_id:802,version:2,fields:vec![
+   Field{id:1,name:"count".into(),kind:Kind::I64,default:None}
+  ]};
+  let program=Arc::new(GuestProgram::new(
+   Arc::new(CodeImage::new(1,[91;32],1,())),schema,
+   |_,_,_|Ok(Value::Null)
+  ).unwrap());
+  let target=Arc::new(GuestProgram::new(
+   Arc::new(CodeImage::new(2,[92;32],2,())),next,
+   |_,_,_|Ok(Value::Null)
+  ).unwrap());
+  let cell=Arc::new(ProgramCell::new(
+   program,Value::Record(std::collections::BTreeMap::from([
+    (1,Value::I64(5))
+   ]))
+  ).unwrap());
+  let weak=Arc::downgrade(&cell);
+  let result=cell.migrate(target,move|_|->Result<Value,GuestError>{
+   std::panic::panic_any(Reenter(weak.clone()))
+  });
+  assert_eq!(result,Err(GuestError::Panicked));
+  assert_eq!(cell.version(),1);
  }
 }
