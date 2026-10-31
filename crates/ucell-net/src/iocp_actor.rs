@@ -167,4 +167,56 @@ mod tests{
         }
         assert!(registry.reclaim(release));
     }
+
+    #[test]
+    fn received_iocp_bytes_remain_pinned_through_actor_mailbox(){
+        use std::io::Write;
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server,_)=listener.accept().unwrap();
+        let residency=Arc::new(ResidencyRegistry::new());
+        let image=[182u8;32];
+        residency.register(Arc::new(CodeImage::new(182,image,1,()))).unwrap();
+        let runtime=Runtime::new(1,4).unwrap();
+        let (tx,rx)=mpsc::sync_channel(1);
+        let registry=Arc::clone(&residency);
+        let actor=runtime.spawn(4,move|msg:PinnedResource<Vec<u8>>,_|{
+            assert!(registry.pins(image).unwrap()>0);
+            tx.send(msg.get().clone()).unwrap();
+            ActorDecision::Stop
+        }).unwrap();
+        let writer=IocpWriter::new_with_io_limits(2,1,64,64).unwrap();
+        let socket=writer.register(client).unwrap();
+        let token=writer.recv(socket,64,
+            residency.pin(image,RetainReason::NativeIo).unwrap()).unwrap();
+        server.write_all(b"hello").unwrap();
+        let mut forwarded=false;
+        for _ in 0..30{
+            writer.poll_kernel(Duration::from_millis(100)).unwrap();
+            if try_forward_one(&writer,&actor,|current,direction,completion,received|{
+                assert_eq!(current,token);
+                assert_eq!(direction,IoDirection::Receive);
+                let n=match completion.result{
+                    ucell_io::IoResult::Bytes(n)=>n,
+                    _=>panic!("receive failed")
+                };
+                let bytes=received.expect("recv data missing");
+                assert_eq!(bytes.len(),n);
+                assert_eq!(bytes.as_slice(),&b"hello"[..n]);
+                bytes
+            }).unwrap(){
+                forwarded=true;break;
+            }
+        }
+        assert!(forwarded);
+        let result=rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!result.is_empty());
+        assert_eq!(result.as_slice(),&b"hello"[..result.len()]);
+        let end=std::time::Instant::now()+Duration::from_secs(2);
+        while residency.pins(image).unwrap()!=0{
+            assert!(std::time::Instant::now()<end);
+            std::thread::yield_now();
+        }
+        assert!(residency.reclaim(image));
+    }
 }
