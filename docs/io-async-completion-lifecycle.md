@@ -67,6 +67,23 @@ Prepared --arm_async--> Armed --OS final completion--> Completed
   a production backend must retain its Arc<OperationTable> and drain
   every OS completion before destruction.
 
+## Native-owned results escaping short buffer access
+
+The ordinary `with_buffer` API is intended for immediate, plain
+kernel-call results (byte counts, simple errors, numbers) that cannot
+invoke old code after returning. Native/guest-owned results must use
+`with_buffer_pinned`, which first obtains an independent strong
+NativeIo ImagePin for the precise operation, then returns
+`PinnedResource<R>`. This keeps guest destructor glue, copied callable
+wrappers and foreign objects alive beyond the original short buffer
+lease, even if the underlying I/O token later completes. Unpinned
+operations are rejected by the guarded variant.
+
+This is an opt-in safe wrapper; C pointers exported through arbitrary
+Rust values without a declared image ownership contract are still
+unsupported. Future native async drivers should exclusively use the
+guarded variant whenever a guest/native result could escape.
+
 ## Completion acknowledgement and drain boundary
 
 The OS completion driver calls `unsafe acknowledge_async(token, result)`
