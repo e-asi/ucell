@@ -959,3 +959,39 @@ This milestone is NOT a verified or production-ready implementation.
   child creation, and stopped-tree child-admission rejection.
 - Design: docs/supervisor-restart-strategies.md.
 - Code is SOURCE ONLY; no build/tests/benchmarks have run.
+
+## Source checkpoint: event-driven Actor exits and quiescent supervision
+
+- Actor mailbox tracks handler execution and outstanding concurrent
+  queued-message destruction, and publishes one terminal exit event
+  only AFTER both have completed. `ActorRef::watch_exit` supports
+  late subscriber notification, a per-Actor cap of 1024 observers,
+  and nonblocking `try_send` on finite/coalesced channels.
+  `ActorRef::is_quiescent` tests the final exit publication state.
+- Panic payload destructors are released outside the Actor mailbox
+  mutex to avoid reentrant status/CodeImage drop deadlocks.
+- Supervisor registers monitored child exits before publishing their
+  addresses. A single bounded (capacity 1) channel wakes Host
+  `wait_and_poll(timeout)`; a wakeup always scans authoritative
+  child status because notifications may coalesce or be stale.
+- OneForAll/RestForOne groups CLOSE all affected old Actors before
+  replacement and wait for handler+message-drop quiescence. No new
+  group replacement is published while an affected old handler runs.
+  Pending restart age is exposed; restart-intensity timestamps are
+  recorded at actual replacement, not at initial shutdown detection.
+- On a replacement failure, the supervisor becomes terminal and
+  closes every managed child's ingress, including partially published
+  replacements. Source regression tests cover pause-in-handler
+  group restart, bounded/late exit watches, panic exits, reentrant
+  panic payload drops and abandoned-message destructor gating.
+- Implementation: crates/ucell-runtime/src/lib.rs and
+  crates/ucell-supervisor/src/lib.rs. Design:
+  docs/actor-exit-supervision.md and docs/supervisor-restart-strategies.md.
+- Scope: this is a PROCESS-LOCAL exit barrier for Handler execution
+  and queued message Drop. Detached background effects, callback/
+  handler captures retained by external ActorRef clones, OS kernel
+  operation completion and CodeImage unloading are NOT implied
+  quiescent by this API. There is no force-preemption of hung handlers,
+  production IOCP, distributed consensus or complete supervision FSM.
+- All changes remain on feature/runtime-s0 and are SOURCE ONLY:
+  no intermediate compilation, tests, sanitizers or benchmarks run.
