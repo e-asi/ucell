@@ -2,7 +2,7 @@
 //! Explicit blocks, local slots, checked arithmetic, calls, branch/loop edges
 //! and poll markers. This is NOT a suspendable continuation-frame lowering.
 use std::collections::HashMap;
-use ucellc_parser::{Expr,Function,Statement};
+use ucellc_parser::{Expr,Function,Item,Program,Statement,Type};
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct BlockId(pub usize);
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
@@ -47,6 +47,30 @@ pub struct MirFunction{
  pub parameter_slots:Vec<Slot>,pub register_types:Vec<ValueType>,
  pub result:Option<ValueType>,pub may_suspend:bool,
 }
+/// Symbol signatures are complete before MIR lowering. No call can
+/// silently reinterpret bool/i1 as signed/unsigned i64 or call
+/// an unlowered Actor/async entry point.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct FunctionSignature{
+ pub parameters:Vec<ValueType>,
+ pub result:Option<ValueType>,
+}
+fn scalar_type(ty:&Type)->Result<ValueType>{
+ if !ty.arguments.is_empty(){return fail("scalar calls reject generic types");}
+ match ty.name.as_str(){
+  "i64"=>Ok(ValueType::I64),
+  "u64"=>Ok(ValueType::U64),
+  "bool"=>Ok(ValueType::Bool),
+  _=>fail(format!("unsupported scalar call type: {}",ty.name)),
+ }
+}
+fn signature(function:&Function)->Result<FunctionSignature>{
+ let parameters=function.params.iter()
+  .map(|parameter|scalar_type(&parameter.ty))
+  .collect::<Result<Vec<_>>>()?;
+ let result=function.output.as_ref().map(scalar_type).transpose()?;
+ Ok(FunctionSignature{parameters,result})
+}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Error{pub message:String}
 type Result<T>=std::result::Result<T,Error>;
@@ -56,9 +80,12 @@ struct Builder{
  name:String,blocks:Vec<BasicBlock>,current:BlockId,
  slots:Vec<ValueType>,register_types:Vec<ValueType>,
  parameters:Vec<Slot>,bindings:HashMap<String,Slot>,result:Option<ValueType>,
+ signatures:HashMap<String,FunctionSignature>,
 }
 impl Builder{
- fn new(function:&Function)->Result<Self>{
+ fn new(
+  function:&Function,signatures:&HashMap<String,FunctionSignature>
+ )->Result<Self>{
   if function.is_async{return fail("async functions require continuation lowering");}
   if function.output.as_ref().is_some_and(|ty|!ty.arguments.is_empty()){
    return fail("scalar MIR rejects generic return types");
@@ -72,7 +99,8 @@ impl Builder{
   };
   let mut builder=Self{name:function.name.clone(),blocks:vec![BasicBlock{
    id:BlockId(0),instructions:vec![],terminator:None}],current:BlockId(0),
-   slots:vec![],register_types:vec![],parameters:vec![],bindings:HashMap::new(),result};
+   slots:vec![],register_types:vec![],parameters:vec![],
+   bindings:HashMap::new(),result,signatures:signatures.clone()};
   for parameter in &function.params{
    if !parameter.ty.arguments.is_empty(){
     return fail("scalar MIR rejects generic parameter types");
@@ -234,14 +262,24 @@ impl Builder{
     self.emit(Instruction::Binary{dest,op,lhs,rhs});Ok(dest)
    }
    Expr::Call{callee,arguments}=>{
-    let Expr::Variable(name)=callee.as_ref() else{return fail("indirect call unsupported");};
-    let mut args=Vec::new();
-    for expression in arguments{
-     let reg=self.expr(expression)?;
-     self.expect_kind(reg,ValueType::I64)?;
-     args.push(reg);
+    let Expr::Variable(name)=callee.as_ref() else{
+     return fail("indirect call unsupported");
+    };
+    let signature=self.signatures.get(name)
+     .ok_or_else(||Error{message:format!("unknown scalar function: {name}")})?
+     .clone();
+    if signature.parameters.len()!=arguments.len(){
+     return fail(format!("incorrect call arity for {name}"));
     }
-    let dest=self.reg(ValueType::I64);
+    let Some(result)=signature.result else{
+     return fail("unit-returning calls cannot be used as expressions yet");
+    };
+    let mut args=Vec::new();
+    for (expression,kind) in arguments.iter()
+     .zip(signature.parameters.iter()){
+     args.push(self.expr_as(expression,*kind)?);
+    }
+    let dest=self.reg(result);
     self.emit(Instruction::Call{dest,name:name.clone(),args});
     Ok(dest)
    }
@@ -346,9 +384,34 @@ impl Builder{
  }
 }
 pub fn lower_function(function:&Function)->Result<MirFunction>{
- let mut builder=Builder::new(function)?;
+ let mut builder=Builder::new(function,&HashMap::new())?;
  builder.statements(&function.body)?;
  builder.finish()
+}
+/// Resolve exact scalar signatures FIRST, then lower typed cross-
+/// function calls without guessing the callee's LLVM calling ABI.
+pub fn lower_functions(program:&Program)->Result<Vec<MirFunction>>{
+ let mut signatures=HashMap::new();
+ for item in &program.items{
+  let Item::Function(function)=item else{
+   return fail("scalar MIR program cannot lower Actor items");
+  };
+  if function.is_async{
+   return fail("async function requires continuation lowering");
+  }
+  if signatures.insert(function.name.clone(),signature(function)?)
+   .is_some(){
+   return fail(format!("duplicate scalar function: {}",function.name));
+  }
+ }
+ let mut lowered=Vec::new();
+ for item in &program.items{
+  let Item::Function(function)=item else{unreachable!()};
+  let mut builder=Builder::new(function,&signatures)?;
+  builder.statements(&function.body)?;
+  lowered.push(builder.finish()?);
+ }
+ Ok(lowered)
 }
 pub fn verify(function:&MirFunction)->Result<()>{
  if function.blocks.is_empty(){return fail("MIR has no entry block");}
@@ -413,5 +476,29 @@ mod tests{
   assert_eq!(ir.slots[ir.parameter_slots[0].0],ValueType::Bool);
   assert_eq!(ir.result,Some(ValueType::Bool));
   assert!(verify(&ir).is_ok());
+ }
+
+ #[test]
+ fn typed_calls_validate_bool_and_unsigned_result_registers(){
+  let ast=parse("fn invert(flag:bool)->bool { return !flag; } fn twice(n:u64)->u64 { return n+n; } fn main()->bool { return invert(true); }").unwrap();
+  let functions=lower_functions(&ast).unwrap();
+  assert_eq!(functions.len(),3);
+  let main=&functions[2];
+  assert_eq!(main.result,Some(ValueType::Bool));
+  assert!(main.blocks.iter().flat_map(|b|b.instructions.iter())
+   .any(|op|matches!(op,Instruction::Call{dest,..}
+    if main.register_types[dest.0]==ValueType::Bool)));
+  let unsigned=parse("fn twice(n:u64)->u64 { return n+n; } fn main()->u64 { return twice(3); }").unwrap();
+  let functions=lower_functions(&unsigned).unwrap();
+  assert_eq!(functions[1].result,Some(ValueType::U64));
+  assert!(functions[1].blocks.iter().flat_map(|b|b.instructions.iter())
+   .any(|op|matches!(op,Instruction::ConstantU64{value:3,..})));
+ }
+ #[test]
+ fn typed_calls_refuse_incompatible_guest_signatures(){
+  let invalid=parse("fn flip(b:bool)->bool { return !b; } fn main()->bool { return flip(1); }").unwrap();
+  assert!(lower_functions(&invalid).is_err());
+  let missing=parse("fn main()->i64 { return missing(1); }").unwrap();
+  assert!(lower_functions(&missing).is_err());
  }
 }
