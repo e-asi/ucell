@@ -34,6 +34,9 @@ pub struct ClientLimits{
  /// Maximum absolute age of a partially transmitted request/notify frame.
  /// Expiry closes this socket; dropping only its tail breaks TCP framing.
  pub partial_write_timeout:Duration,
+ /// Maximum time pending outbound bytes can make NO socket progress.
+ /// Covers never-written notify frames without an RPC deadline.
+ pub write_stall_timeout:Duration,
  pub allow_unauthenticated_remote:bool,
 }
 impl Default for ClientLimits{
@@ -43,6 +46,7 @@ impl Default for ClientLimits{
   connect_timeout:Duration::from_secs(5),
   partial_reply_timeout:Duration::from_secs(10),
   partial_write_timeout:Duration::from_secs(30),
+  write_stall_timeout:Duration::from_secs(30),
   allow_unauthenticated_remote:false,
  }}
 }
@@ -185,7 +189,8 @@ impl WireClient{
  pub fn connect<A:ToSocketAddrs>(address:A,limits:ClientLimits)->io::Result<Self>{
   if limits.max_pending_calls==0||limits.command_capacity==0||
    limits.max_queued_write_bytes==0||limits.connect_timeout.is_zero()||
-    limits.partial_reply_timeout.is_zero()||limits.partial_write_timeout.is_zero(){
+    limits.partial_reply_timeout.is_zero()||limits.partial_write_timeout.is_zero()||
+    limits.write_stall_timeout.is_zero(){
    return Err(io::Error::new(io::ErrorKind::InvalidInput,"invalid RPC client limits"));
   }
   let addr:SocketAddr=address.to_socket_addrs()?.next().ok_or_else(||
@@ -212,7 +217,7 @@ impl WireClient{
   let worker_shared=Arc::clone(&shared);
   let worker=thread::spawn(move||run(poll,socket,rx,worker_shared,ready_tx,
    limits.connect_timeout,limits.partial_reply_timeout,
-   limits.partial_write_timeout));
+   limits.partial_write_timeout,limits.write_stall_timeout));
   let mut client=Self{
    handle:ClientHandle{shared},worker:Some(worker)
   };
@@ -264,6 +269,14 @@ fn prune_unsent(
  });
  removed
 }
+/// One per-connection no-progress deadline, armed for pending outbound bytes.
+/// Extra queue arrivals cannot refresh it; actual write progress can.
+fn update_write_stall_clock(
+ has_pending:bool,made_progress:bool,started:&mut Option<Instant>,now:Instant
+){
+ if !has_pending{*started=None;}
+ else if made_progress||started.is_none(){*started=Some(now);}
+}
 /// Remember first partial write, never refresh it on trickled progress.
 /// Completing a frame resets the clock for the next frame.
 fn update_partial_write_clock(
@@ -289,7 +302,7 @@ fn run(
  mut poll:Poll,mut socket:TcpStream,rx:Receiver<SendCommand>,
  shared:Arc<Shared>,ready_tx:SyncSender<io::Result<()>>,
  connect_timeout:Duration,partial_reply_timeout:Duration,
- partial_write_timeout:Duration
+ partial_write_timeout:Duration,write_stall_timeout:Duration
 ){
  let mut events=Events::with_capacity(128);
  let mut pending=VecDeque::<SendCommand>::new();
@@ -298,6 +311,7 @@ fn run(
  let mut partial_reply_started:Option<Instant>=None;
  // Never release an in-flight partial frame without closing the socket.
  let mut partial_write_started:Option<Instant>=None;
+ let mut stalled_write_started:Option<Instant>=None;
  let mut connected=false;
  let mut writable=true; // connecting socket needs WRITABLE initially
  let started=Instant::now();
@@ -317,6 +331,8 @@ fn run(
   if partial_deadline_delay(partial_reply_started,now,partial_reply_timeout)
    .is_some_and(|delay|delay.is_zero())||
    partial_deadline_delay(partial_write_started,now,partial_write_timeout)
+   .is_some_and(|delay|delay.is_zero())||
+   partial_deadline_delay(stalled_write_started,now,write_stall_timeout)
    .is_some_and(|delay|delay.is_zero())
   ){fatal=true;break;}
   if shared.book.expire(now)>0{
@@ -326,7 +342,9 @@ fn run(
   if prune_epoch!=last_prune_epoch{
    prune_unsent(&shared,&mut pending,now);
    last_prune_epoch=prune_epoch;
-   if pending.is_empty(){write_ready=false;write_blocked=false;}
+   if pending.is_empty(){
+    write_ready=false;write_blocked=false;stalled_write_started=None;
+   }
   }
   let mut command_backlog=false;
   for index in 0..MAX_COMMAND_PER_TURN{
@@ -339,6 +357,7 @@ fn run(
       continue;
      }
      pending.push_back(command);
+     update_write_stall_clock(true,false,&mut stalled_write_started,Instant::now());
      // Additional queued commands are NOT evidence of OS writability.
      // After WouldBlock we may write again only on a new WRITABLE event.
      if !write_blocked{write_ready=true;}
@@ -367,6 +386,8 @@ fn run(
      !shared.book.is_live(id,Instant::now())
     ){
      discard(&shared,pending.pop_front().expect("front exists"));
+     update_write_stall_clock(!pending.is_empty(),true,
+      &mut stalled_write_started,Instant::now());
      continue;
     }
     let front=pending.front_mut().expect("front exists");
@@ -381,6 +402,8 @@ fn run(
       if !incomplete{
        discard(&shared,pending.pop_front().expect("pending write"));
       }
+      update_write_stall_clock(!pending.is_empty(),true,
+       &mut stalled_write_started,Instant::now());
      }
      Err(error) if error.kind()==io::ErrorKind::WouldBlock=>{
       write_blocked=true;
@@ -447,7 +470,11 @@ fn run(
    let write_delay=partial_deadline_delay(
     partial_write_started,now,partial_write_timeout
    );
-   [call_delay,reply_delay,write_delay].into_iter().flatten().min()
+   let stall_delay=partial_deadline_delay(
+    stalled_write_started,now,write_stall_timeout
+   );
+   [call_delay,reply_delay,write_delay,stall_delay]
+    .into_iter().flatten().min()
   };
   match poll.poll(&mut events,timeout){
    Ok(())=>{},
@@ -723,6 +750,32 @@ mod tests{
   assert_eq!(client.handle().pending_write_bytes(),0);
   client.shutdown();
   peer.join().unwrap();
+ }
+ #[test]
+ fn write_stall_clock_tracks_progress_and_never_written_queue(){
+  let start=Instant::now();
+  let mut stalled=None;
+  update_write_stall_clock(true,false,&mut stalled,start);
+  assert_eq!(stalled,Some(start));
+  let later=start+Duration::from_secs(4);
+  update_write_stall_clock(true,false,&mut stalled,later);
+  assert_eq!(stalled,Some(start),"new admissions do not reset stall age");
+  assert_eq!(partial_deadline_delay(stalled,later,Duration::from_secs(5)),
+   Some(Duration::from_secs(1)));
+  assert_eq!(partial_deadline_delay(stalled,start+Duration::from_secs(6),
+   Duration::from_secs(5)),Some(Duration::ZERO));
+  update_write_stall_clock(true,true,&mut stalled,later);
+  assert_eq!(stalled,Some(later),"successful write refreshes stall clock");
+  update_write_stall_clock(false,false,&mut stalled,later);
+  assert_eq!(stalled,None);
+ }
+ #[test]
+ fn rejects_zero_write_stall_deadline(){
+  let error=WireClient::connect("127.0.0.1:9",ClientLimits{
+   write_stall_timeout:Duration::ZERO,
+   ..ClientLimits::default()
+  }).err().expect("must reject zero deadline before TCP connect");
+  assert_eq!(error.kind(),io::ErrorKind::InvalidInput);
  }
  #[test]
  fn partial_write_clock_is_absolute_and_resets_between_frames(){
