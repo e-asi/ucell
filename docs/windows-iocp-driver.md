@@ -44,8 +44,11 @@ measurements or production robustness certification.
   as authoritative completion.
 - `stop()` closes admission, snapshots the remaining operations
   and requests cancellation of all in-flight OVERLAPPED requests.
-  `drain_until(timeout)` can subsequently dequeue OS packets and
-  return the pinned completion capabilities to the Host.
+  `drain_until(timeout)` dequeues OS packets, returning both the
+  pinned completion capabilities and a `drained` status. On an OS
+  dequeue error, `DrainFailure` carries ALL results already
+  acknowledged during that drain, so errors cannot silently discard
+  native-owned business responses.
 - Dropping an undrained IocpWriter is an exceptional fail-closed
   path: it intentionally leaks remaining heap-stable OS contexts
   (and OperationTable retains native CodeImage pins) rather than
@@ -144,7 +147,8 @@ Key constraints:
 Windows-only test sources cover localhost WSASend and GQCS delivery,
 CodeImage pin release after final completion, successful stop/drain
 including cancellation races, bounded socket admission and send
-payload sizes, and IOCP-completion-to-Actor mailbox residency.
+payload sizes, IOCP-completion-to-Actor mailbox residency and
+retrying an original pinned native message after mailbox overflow.
 
 These tests are written but **not executed**, as requested during
 the current source-first development phase.
