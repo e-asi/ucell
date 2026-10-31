@@ -255,6 +255,12 @@ impl<'a> Supervisor<'a>{
    return Ok(0);
   }
   let batch=self.pending_batch.take().expect("restart batch was created");
+  // Charge restart intensity at actual publication, not at the start
+  // of an arbitrarily long old-handler shutdown.
+  let restarted_at=Instant::now();
+  while self.history.front().is_some_and(|then|
+   restarted_at.saturating_duration_since(*then)>self.window
+  ){self.history.pop_front();}
   let mut restarted=0;
   for index in batch.replace{
    if let Err(error)=self.children[index].restart(self.runtime,&self.exit_tx){
@@ -264,7 +270,7 @@ impl<'a> Supervisor<'a>{
     for child in self.children.iter().rev(){child.close();}
     return Err(error);
    }
-   self.history.push_back(batch.began);
+   self.history.push_back(restarted_at);
    restarted+=1;
   }
   Ok(restarted)
@@ -289,6 +295,11 @@ impl<'a> Supervisor<'a>{
   for child in self.children.iter().rev(){child.close();}
  }
  pub fn is_stopped(&self)->bool{self.stopped}
+ /// Age of a restart batch currently waiting for old Actors to stop.
+ /// A long interval signals a stuck handler or pending destructor.
+ pub fn pending_restart_age(&self)->Option<Duration>{
+  self.pending_batch.as_ref().map(|batch|batch.began.elapsed())
+ }
  pub fn child_count(&self)->usize{self.children.len()}
 }
 impl Drop for Supervisor<'_>{
