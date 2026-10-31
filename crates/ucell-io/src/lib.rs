@@ -1076,4 +1076,50 @@ mod tests{
   assert!(done.load(Ordering::Acquire));
   assert!(registry.reclaim(id));
  }
+
+ #[test]
+ fn multiple_completion_waiters_claim_distinct_events(){
+  use std::sync::{Arc,Barrier};
+  use std::thread;
+  use ucell_code_lifetime::CodeImage;
+  use ucell_lifecycle::ResidencyRegistry;
+  let registry=ResidencyRegistry::new();
+  let id=[149u8;32];
+  registry.register(Arc::new(CodeImage::new(149,id,1,()))).unwrap();
+  let ops=Arc::new(OperationTable::new(2));
+  let first=ops.begin_async_pinned(vec![1],
+   registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+  let second=ops.begin_async_pinned(vec![2],
+   registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+  ops.arm_async(first).unwrap();
+  ops.arm_async(second).unwrap();
+  let start=Arc::new(Barrier::new(3));
+  let mut workers=Vec::new();
+  for _ in 0..2{
+   let table=Arc::clone(&ops);
+   let wait=Arc::clone(&start);
+   workers.push(thread::spawn(move||{
+    wait.wait();
+    table.wait_ready_async(Duration::from_secs(3))
+     .map(|(token,completion)|{
+      let result=completion.outcome.result;
+      drop(completion);
+      (token,result)
+     })
+   }));
+  }
+  start.wait();
+  unsafe{ops.acknowledge_async(second,IoResult::Bytes(1))}.unwrap();
+  unsafe{ops.acknowledge_async(first,IoResult::Bytes(1))}.unwrap();
+  let mut delivered=Vec::new();
+  for worker in workers{
+   delivered.push(worker.join().unwrap().expect("lost completion"));
+  }
+  delivered.sort_by_key(|(token,_)|token.slot);
+  let mut expected=vec![(first,IoResult::Bytes(1)),(second,IoResult::Bytes(1))];
+  expected.sort_by_key(|(token,_)|token.slot);
+  assert_eq!(delivered,expected);
+  assert_eq!(ops.stats().total,0);
+  assert!(registry.reclaim(id));
+ }
 }
