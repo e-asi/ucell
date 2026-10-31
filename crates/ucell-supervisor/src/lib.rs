@@ -3,6 +3,7 @@
 //! Closing a child blocks new message admission but does NOT interrupt a
 //! handler already executing. This is not a transactional restart barrier.
 use std::collections::VecDeque;
+use std::panic::{catch_unwind,AssertUnwindSafe};
 use std::sync::{Arc,RwLock};
 use std::time::{Duration,Instant};
 use ucell_runtime::{ActorContext,ActorDecision,ActorRef,Runtime,RuntimeError,SendError,StopReason};
@@ -13,7 +14,7 @@ trait Child:Send{
  fn needs_restart(&self)->bool;
  fn restart_on_group(&self)->bool;
  fn close(&self);
- fn restart(&mut self,rt:&Runtime)->Result<(),RuntimeError>;
+ fn restart(&mut self,rt:&Runtime)->Result<(),SupervisorError>;
 }
 struct ChildEntry<M:Send+'static>{
  current:Arc<RwLock<ActorRef<M>>>,
@@ -50,8 +51,13 @@ impl<M:Send+'static> Child for ChildEntry<M>{
   let current=self.current.read().unwrap_or_else(|p|p.into_inner()).clone();
   current.close();
  }
- fn restart(&mut self,runtime:&Runtime)->Result<(),RuntimeError>{
-  let replacement=runtime.spawn(self.capacity,(self.factory)())?;
+ fn restart(&mut self,runtime:&Runtime)->Result<(),SupervisorError>{
+  // A user-provided factory can panic before Runtime::spawn is reached.
+  // Catch it so a partially stopped restart batch stays terminal-failed.
+  let handler=catch_unwind(AssertUnwindSafe(||(self.factory)()))
+   .map_err(|_|SupervisorError::FactoryPanicked)?;
+  let replacement=runtime.spawn(self.capacity,handler)
+   .map_err(SupervisorError::Spawn)?;
   let old={
    let mut guard=self.current.write().unwrap_or_else(|p|p.into_inner());
    std::mem::replace(&mut *guard,replacement)
@@ -93,7 +99,7 @@ pub enum RestartStrategy{
  RestForOne,
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum SupervisorError{RestartLimit,Spawn(RuntimeError)}
+pub enum SupervisorError{RestartLimit,Spawn(RuntimeError),FactoryPanicked}
 pub struct Supervisor<'a>{
  runtime:&'a Runtime,
  children:Vec<Box<dyn Child>>,
@@ -186,9 +192,8 @@ impl<'a> Supervisor<'a>{
   let mut restarted=0;
   for index in replace{
    if let Err(error)=self.children[index].restart(self.runtime){
-    let terminal=SupervisorError::Spawn(error);
-    self.terminal=Some(terminal);
-    return Err(terminal);
+    self.terminal=Some(error);
+    return Err(error);
    }
    self.history.push_back(now);
    restarted+=1;
@@ -388,5 +393,31 @@ mod tests{
   assert!(matches!(temporary.try_send(1),Err(SendError::Closed(1))));
   assert!(matches!(administrative.try_send(1),Err(SendError::Closed(1))));
   assert_eq!(sup.poll(),Ok(0));
+ }
+
+ #[test]
+ fn restart_factory_panic_is_isolated_and_terminal(){
+  let runtime=Runtime::new(2,4).unwrap();
+  let attempts=Arc::new(AtomicUsize::new(0));
+  let counter=Arc::clone(&attempts);
+  let mut sup=Supervisor::new(&runtime,2,Duration::from_secs(3));
+  let actor=sup.add(4,move||{
+   let index=counter.fetch_add(1,Ordering::SeqCst);
+   if index!=0{panic!("restart factory panicked");}
+   move|_:(),_:&ActorContext|->ActorDecision{panic!("handler panic")}
+  }).unwrap();
+  actor.try_send(()).unwrap();
+  let deadline=Instant::now()+Duration::from_secs(3);
+  loop{
+   match sup.poll(){
+    Err(SupervisorError::FactoryPanicked)=>break,
+    Ok(0)=>{},
+    other=>panic!("unexpected restart result: {other:?}"),
+   }
+   assert!(Instant::now()<deadline);
+   thread::yield_now();
+  }
+  assert_eq!(attempts.load(Ordering::SeqCst),2);
+  assert_eq!(sup.poll(),Err(SupervisorError::FactoryPanicked));
  }
 }
