@@ -6,6 +6,7 @@ use std::fmt::Write;
 use std::path::Path;
 use ucellc_async_mir::{Action,Exit,Expression,FunctionMir,TypedExpr};
 use ucellc_continuation::FrameType;
+use sha2::{Digest,Sha256};
 use crate::{Error,Generated};
 
 type Result<T>=std::result::Result<T,Error>;
@@ -126,7 +127,20 @@ pub fn generate(
   return Err(Error("direct native backend supports <=256 states/slots".into()));
  }
  let mut code=String::new();
- let identity=ucellc_async_mir::fingerprint(mir).map_err(|e|Error(e.0))?;
+ let plan=ucellc_async_mir::fingerprint(mir).map_err(|e|Error(e.0))?;
+ // Domain-separate this native frame layout from both LLVM and the
+ // interpreter, but bind the SAME source-plan, Actor/schema and symbol.
+ let mut digest=Sha256::new();
+ digest.update(b"UCELL-DIRECT-GUEST-FRAME-v2\0");
+ digest.update(plan);
+ digest.update(type_id.to_le_bytes());
+ digest.update(version.to_le_bytes());
+ let symbol=qualified.as_bytes();
+ let len=u32::try_from(symbol.len())
+  .map_err(|_|Error("qualified async function name too long".into()))?;
+ digest.update(len.to_le_bytes());
+ digest.update(symbol);
+ let identity:[u8;32]=digest.finalize().into();
  writeln!(code,"const FRAME_ID:[u8;32]={identity:?};").unwrap();
  writeln!(code,"const TYPE_ID:u128={type_id}u128;").unwrap();
  writeln!(code,"const SCHEMA_VERSION:u32={version};").unwrap();
@@ -331,6 +345,23 @@ mod tests{
  use super::*;
  use ucellc_async_mir::lower;
  use ucellc_parser::{parse,Item};
+ #[test]
+ fn direct_guest_frame_fingerprint_binds_type_schema_and_function(){
+  let ast=parse("async fn Work(n:i64)->i64 { let a:i64=await fetch(n); return a; }").unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!();};
+  let mir=lower(f).unwrap();
+  fn id(g:&Generated)->String{
+   g.source.lines().find(|x|x.starts_with("const FRAME_ID:"))
+    .unwrap().to_owned()
+  }
+  let a=generate(&mir,100,1,"Some.Work",Path::new("/workspace")).unwrap();
+  let b=generate(&mir,101,1,"Some.Work",Path::new("/workspace")).unwrap();
+  let c=generate(&mir,100,2,"Some.Work",Path::new("/workspace")).unwrap();
+  let d=generate(&mir,100,1,"Other.Work",Path::new("/workspace")).unwrap();
+  assert_ne!(id(&a),id(&b));
+  assert_ne!(id(&a),id(&c));
+  assert_ne!(id(&a),id(&d));
+ }
  #[test]
  fn native_direct_guest_emits_finite_if_else_across_await(){
   let ast=parse("async fn Work(n:i64)->i64 { let x:i64=n; if n>0 { x+=1; } else { x-=1; } let a:i64=await fetch(x); return a; }").unwrap();
