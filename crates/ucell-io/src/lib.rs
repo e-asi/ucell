@@ -7,17 +7,28 @@ use ucell_lifecycle::{ImagePin,RetainReason};
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct OpToken{pub slot:u64,pub generation:u64}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum OpError{Capacity,InvalidToken,Stale,NotReady,Busy,InvalidPinReason,CallbackPanicked}
+pub enum OpError{
+ Capacity,InvalidToken,Stale,NotReady,Busy,InvalidPinReason,
+ CallbackPanicked,WrongPhase,Cancelled,
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum IoResult{Bytes(usize),Cancelled,Failed(i32)}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Completion{pub result:IoResult,pub cancel_requested:bool}
+/// Legacy Mio synchronous nonblocking writes and strict kernel-async
+/// operations have DIFFERENT lifetime rules. An async operation must
+/// be armed BEFORE its OS submission, and freed only on final OS ack.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Phase{Synchronous,Prepared,Armed}
+#[derive(Clone,Copy)]
+enum Finish{Synchronous,Rejected,Unsubmitted,Confirmed}
 struct Slot{
  generation:u64,
  buffer:Option<Arc<[u8]>>,
  code_pin:Option<ImagePin>,
  cancel_requested:bool,
  inspections:usize,
+ phase:Phase,
 }
 struct Table{
  slots:Vec<Slot>,free:Vec<usize>,active:usize,
@@ -51,16 +62,25 @@ impl OperationTable{
  /// Caller must arrange actual OS submission after acquiring this token.
  /// On a failed submission, call complete(token, Failed(...)) immediately.
  pub fn begin(&self,bytes:Vec<u8>)->Result<OpToken,OpError>{
-  self.begin_internal(bytes,None)
+  self.begin_internal(bytes,None,Phase::Synchronous)
  }
  /// A native OS operation retains its exact CodeImage through the final
  /// completion. A cancellation REQUEST only marks the token; it does not
  /// free the buffer nor this pin until complete() confirms OS completion.
  pub fn begin_pinned(&self,bytes:Vec<u8>,pin:ImagePin)->Result<OpToken,OpError>{
   if pin.reason()!=RetainReason::NativeIo{return Err(OpError::InvalidPinReason);}
-  self.begin_internal(bytes,Some(pin))
+  self.begin_internal(bytes,Some(pin),Phase::Synchronous)
  }
- fn begin_internal(&self,bytes:Vec<u8>,pin:Option<ImagePin>)->Result<OpToken,OpError>{
+ /// Reserve an OS-async operation with its native CodeImage and stable
+ /// buffer, without yet handing ownership to the kernel. A failed
+ /// submission must use abort_unsubmitted() or submission_rejected().
+ pub fn begin_async_pinned(&self,bytes:Vec<u8>,pin:ImagePin)->Result<OpToken,OpError>{
+  if pin.reason()!=RetainReason::NativeIo{return Err(OpError::InvalidPinReason);}
+  self.begin_internal(bytes,Some(pin),Phase::Prepared)
+ }
+ fn begin_internal(
+  &self,bytes:Vec<u8>,pin:Option<ImagePin>,phase:Phase
+ )->Result<OpToken,OpError>{
   let mut table=lock(&self.table);
   if table.active>=self.capacity{return Err(OpError::Capacity);}
   // Arc<[u8]> is an immutable, stable allocation for synchronous
@@ -76,12 +96,13 @@ impl OperationTable{
    entry.code_pin=pin;
    entry.cancel_requested=false;
    entry.inspections=0;
+   entry.phase=phase;
    (slot,next)
   }else{
    let slot=table.slots.len();
    table.slots.push(Slot{
     generation:1,buffer:Some(buffer),code_pin:pin,
-    cancel_requested:false,inspections:0
+    cancel_requested:false,inspections:0,phase
    });
    (slot,1)
   };
@@ -95,6 +116,20 @@ impl OperationTable{
   if slot.buffer.is_none(){return Err(OpError::NotReady);}
   Ok(slot)
  }
+ /// Arm immediately BEFORE calling the OS asynchronous submission API.
+ /// The backend must be prepared for a completion arriving before the OS
+ /// submit call returns. A rejected submit must call submission_rejected()
+ /// only when the OS guarantees no outstanding reference to the buffer.
+ pub fn arm_async(&self,token:OpToken)->Result<(),OpError>{
+  let mut table=lock(&self.table);
+  let entry=Self::get(&mut table,token)?;
+  if entry.phase!=Phase::Prepared{return Err(OpError::WrongPhase);}
+  if entry.cancel_requested{return Err(OpError::Cancelled);}
+  entry.phase=Phase::Armed;
+  Ok(())
+ }
+ /// Cancel is only an intent, even for a PREPARED operation. The caller
+ /// must still release a never-submitted token explicitly.
  pub fn cancel(&self,token:OpToken)->Result<bool,OpError>{
   let mut table=lock(&self.table);
   let entry=Self::get(&mut table,token)?;
@@ -140,12 +175,48 @@ impl OperationTable{
  }
  /// Only a confirmed OS completion may reclaim the buffer.
  /// Duplicate, late, or recycled-slot completions are rejected.
+ /// Complete a legacy short synchronous nonblocking I/O operation.
+ /// This method intentionally REJECTS every strict kernel-async token.
  pub fn complete(&self,token:OpToken,result:IoResult)->Result<Completion,OpError>{
+  self.finish(token,result,Finish::Synchronous)
+ }
+ /// Release a strict async operation which was NEVER armed or sent.
+ /// Cancellation alone never releases its image or buffer.
+ pub fn abort_unsubmitted(&self,token:OpToken,result:IoResult)
+ ->Result<Completion,OpError>{
+  self.finish(token,result,Finish::Unsubmitted)
+ }
+ /// A kernel submit which was armed but SYNCHRONOUSLY REJECTED and
+ /// guaranteed no outstanding kernel use. Never call for Pending/IOCP
+ /// operations or after a completion can still arrive.
+ pub fn submission_rejected(&self,token:OpToken,result:IoResult)
+ ->Result<Completion,OpError>{
+  self.finish(token,result,Finish::Rejected)
+ }
+ /// Exactly one definitive OS completion notification reclaims an
+ /// ARMED buffer; an attempted cancel DOES NOT satisfy this contract.
+ pub fn complete_async(&self,token:OpToken,result:IoResult)
+ ->Result<Completion,OpError>{
+  self.finish(token,result,Finish::Confirmed)
+ }
+ fn finish(&self,token:OpToken,result:IoResult,how:Finish)
+ ->Result<Completion,OpError>{
   let (cancelled,pin)={
    let mut table=lock(&self.table);
    let index=usize::try_from(token.slot).map_err(|_|OpError::InvalidToken)?;
    let entry=Self::get(&mut table,token)?;
+   match (entry.phase,how){
+    (Phase::Synchronous,Finish::Synchronous)|
+    (Phase::Prepared,Finish::Unsubmitted)|
+    (Phase::Armed,Finish::Rejected)|
+    (Phase::Armed,Finish::Confirmed)=>{},
+    _=>return Err(OpError::WrongPhase),
+   }
    if entry.inspections!=0{return Err(OpError::Busy);}
+   if matches!(how,Finish::Rejected|Finish::Unsubmitted)&&
+    matches!(result,IoResult::Bytes(_)){
+    return Err(OpError::WrongPhase);
+   }
    if let IoResult::Bytes(count)=result{
     if count>entry.buffer.as_ref().ok_or(OpError::NotReady)?.len(){
      return Err(OpError::InvalidToken);
@@ -157,8 +228,8 @@ impl OperationTable{
    table.free.push(index);table.active-=1;
    (cancelled,pin)
   };
-  // Drop guest code residency OUTSIDE the operation-table lock. Native
-  // DLL/SO destructor execution can reenter runtime or loader internals.
+  // Final guest destructors/native unload NEVER run while holding the
+  // operation-table mutex, including error and cancellation paths.
   drop(pin);
   Ok(Completion{result,cancel_requested:cancelled})
  }
@@ -274,5 +345,81 @@ mod tests{
   ops.complete(token,IoResult::Failed(-1)).unwrap();
   assert_eq!(registry.pins(id),Ok(0));
   assert!(registry.reclaim(id));
+ }
+
+ #[test]
+ fn strict_async_requires_arm_and_final_kernel_completion(){
+  use ucell_code_lifetime::CodeImage;
+  use ucell_lifecycle::ResidencyRegistry;
+  let registry=ResidencyRegistry::new();
+  let image=[111u8;32];
+  registry.register(Arc::new(CodeImage::new(111,image,1,()))).unwrap();
+  let table=OperationTable::new(1);
+  let token=table.begin_async_pinned(vec![1,2,3,4],
+   registry.pin(image,RetainReason::NativeIo).unwrap()).unwrap();
+  assert_eq!(table.complete(token,IoResult::Cancelled),Err(OpError::WrongPhase));
+  assert_eq!(table.complete_async(token,IoResult::Bytes(4)),Err(OpError::WrongPhase));
+  assert_eq!(table.active(),1);
+  assert_eq!(registry.pins(image),Ok(1));
+  table.arm_async(token).unwrap();
+  assert_eq!(table.arm_async(token),Err(OpError::WrongPhase));
+  assert_eq!(table.abort_unsubmitted(token,IoResult::Cancelled),
+   Err(OpError::WrongPhase));
+  assert!(table.cancel(token).unwrap());
+  assert_eq!(table.complete(token,IoResult::Cancelled),Err(OpError::WrongPhase));
+  assert_eq!(registry.pins(image),Ok(1));
+  assert!(!registry.reclaim(image));
+  let completed=table.complete_async(token,IoResult::Bytes(2)).unwrap();
+  assert_eq!(completed.result,IoResult::Bytes(2));
+  assert!(completed.cancel_requested);
+  assert_eq!(table.complete_async(token,IoResult::Cancelled),Err(OpError::NotReady));
+  assert_eq!(registry.pins(image),Ok(0));
+  assert!(registry.reclaim(image));
+ }
+ #[test]
+ fn strict_async_rejection_and_prepared_cancellation_preserve_tokens(){
+  use ucell_code_lifetime::CodeImage;
+  use ucell_lifecycle::ResidencyRegistry;
+  let registry=ResidencyRegistry::new();
+  let image=[112u8;32];
+  registry.register(Arc::new(CodeImage::new(112,image,1,()))).unwrap();
+  let table=OperationTable::new(1);
+  let early=table.begin_async_pinned(vec![9],
+   registry.pin(image,RetainReason::NativeIo).unwrap()).unwrap();
+  assert!(table.cancel(early).unwrap());
+  assert_eq!(table.arm_async(early),Err(OpError::Cancelled));
+  assert_eq!(table.complete_async(early,IoResult::Cancelled),Err(OpError::WrongPhase));
+  assert!(table.abort_unsubmitted(early,IoResult::Cancelled).unwrap().cancel_requested);
+  let next=table.begin_async_pinned(vec![10],
+   registry.pin(image,RetainReason::NativeIo).unwrap()).unwrap();
+  assert_eq!(next.slot,early.slot);
+  assert_ne!(next.generation,early.generation);
+  assert_eq!(table.abort_unsubmitted(early,IoResult::Failed(-1)),Err(OpError::Stale));
+  table.arm_async(next).unwrap();
+  assert_eq!(table.submission_rejected(next,IoResult::Bytes(1)),Err(OpError::WrongPhase));
+  table.submission_rejected(next,IoResult::Failed(-2)).unwrap();
+  assert_eq!(table.active(),0);
+  assert_eq!(registry.pins(image),Ok(0));
+  assert!(registry.reclaim(image));
+ }
+ #[test]
+ fn strict_async_completion_waits_for_buffer_inspection_to_finish(){
+  use ucell_code_lifetime::CodeImage;
+  use ucell_lifecycle::ResidencyRegistry;
+  let registry=ResidencyRegistry::new();
+  let image=[113u8;32];
+  registry.register(Arc::new(CodeImage::new(113,image,1,()))).unwrap();
+  let table=OperationTable::new(1);
+  let token=table.begin_async_pinned(vec![1,2],
+   registry.pin(image,RetainReason::NativeIo).unwrap()).unwrap();
+  table.arm_async(token).unwrap();
+  table.with_buffer(token,|bytes|{
+   assert_eq!(bytes.len(),2);
+   assert_eq!(table.complete_async(token,IoResult::Bytes(2)),Err(OpError::Busy));
+   assert_eq!(registry.pins(image),Ok(2));
+  }).unwrap();
+  table.complete_async(token,IoResult::Bytes(2)).unwrap();
+  assert_eq!(registry.pins(image),Ok(0));
+  assert!(registry.reclaim(image));
  }
 }
