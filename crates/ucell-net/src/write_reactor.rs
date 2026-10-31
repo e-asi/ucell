@@ -57,15 +57,23 @@ impl Registration{
 }
 enum CompletionSink{
  Receipt(SyncSender<Completion>),
- Actor(Box<dyn FnOnce(Completion)+Send+'static>),
+ // Must outlive callback execution, native panic payload and captures.
+ Actor{
+  callback:Box<dyn FnOnce(Completion)+Send+'static>,
+  guard:ImagePin,
+ },
 }
 impl CompletionSink{
  fn deliver(self,result:Completion){
   match self{
    Self::Receipt(sender)=>{let _=sender.send(result);},
-   Self::Actor(callback)=>{
-    // A guest-supplied mapper may panic; never kill the reactor.
-    let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||callback(result)));
+   Self::Actor{callback,guard}=>{
+    let result=std::panic::catch_unwind(
+     std::panic::AssertUnwindSafe(||callback(result))
+    );
+    // Guest-owned panic payload destructors need the old CodeImage.
+    drop(result);
+    drop(guard);
    },
   }
  }
@@ -169,12 +177,13 @@ impl WriteHandle{
   let callback_pin=pin.reclassify(RetainReason::Callback);
   let token=self.shared.ops.begin_pinned(bytes,pin)
    .map_err(SubmitError::Operation)?;
-  let sink=CompletionSink::Actor(Box::new(move|completion|{
-   let message=mapper(token,completion);
-   let _=actor.try_send(message);
-   // The mapper's native destructor runs while callback_pin is still live.
-   drop(callback_pin);
-  }));
+  let sink=CompletionSink::Actor{
+   callback:Box::new(move|completion|{
+    let message=mapper(token,completion);
+    let _=actor.try_send(message);
+   }),
+   guard:callback_pin,
+  };
   if let Err(error)=self.admit(Command::Write(id,token,sink)){
    let _=self.shared.ops.complete(token,IoResult::Cancelled);
    return Err(error);
@@ -557,5 +566,38 @@ mod tests{
    IoResult::Bytes(11));
   reactor.shutdown();
   assert!(registry.reclaim(image));
+ }
+
+ #[test]
+ fn completion_mapper_panic_payload_drops_while_callback_pin_is_live(){
+  use std::sync::atomic::{AtomicBool,Ordering};
+  struct NativeDrop{
+   registry:Arc<ResidencyRegistry>,
+   id:[u8;32],
+   done:Arc<AtomicBool>,
+  }
+  impl Drop for NativeDrop{
+   fn drop(&mut self){
+    assert!(self.registry.pins(self.id).unwrap()>0,
+     "panic destructor needs its original CodeImage pin");
+    self.done.store(true,Ordering::Release);
+   }
+  }
+  let registry=Arc::new(ResidencyRegistry::new());
+  let id=[92u8;32];
+  registry.register(Arc::new(CodeImage::new(92,id,1,()))).unwrap();
+  let observed=Arc::new(AtomicBool::new(false));
+  let owner=Arc::clone(&registry);
+  let done=Arc::clone(&observed);
+  let sink=CompletionSink::Actor{
+   callback:Box::new(move|_|{
+    std::panic::panic_any(NativeDrop{registry:owner,id,done});
+   }),
+   guard:registry.pin(id,RetainReason::Callback).unwrap()
+  };
+  sink.deliver(Completion{result:IoResult::Bytes(2),cancel_requested:false});
+  assert!(observed.load(Ordering::Acquire));
+  assert_eq!(registry.pins(id),Ok(0));
+  assert!(registry.reclaim(id));
  }
 }
