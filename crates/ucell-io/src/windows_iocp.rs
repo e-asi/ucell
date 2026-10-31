@@ -156,7 +156,7 @@ pub struct IocpWriter{
 /// completion capabilities. The Host still owns every pinned result
 /// and can dispatch it before retrying the incomplete drain.
 pub struct DrainFailure{
-    pub completed:Vec<(OpToken,ConfirmedCompletion)>,
+    pub completed:Vec<IocpEvent>,
     pub error:io::Error,
 }
 impl std::fmt::Debug for DrainFailure{
@@ -466,7 +466,7 @@ impl IocpWriter{
     /// triggers the documented fail-closed context retention.
     pub fn drain_until(
         &self,timeout:Duration
-    )->Result<(Vec<(OpToken,ConfirmedCompletion)>,bool),DrainFailure>{
+    )->Result<(Vec<IocpEvent>,bool),DrainFailure>{
         self.stop();
         let began=Instant::now();
         let mut completed=Vec::new();
@@ -483,8 +483,8 @@ impl IocpWriter{
                     Ok(false)=>return Ok((completed,false)),
                     Err(error)=>return Err(DrainFailure{completed,error}),
                 }
-            }else if let Some(ready)=self.ops.wait_ready_async(left){
-                completed.push(ready);
+            }else if self.ops.wait_for_ready_signal(left){
+                continue;
             }else{return Ok((completed,false));}
         }
     }
@@ -557,14 +557,16 @@ mod tests{
                 delivered=Some((actual,completion));break;
             }
         }
-        let (actual,completion)=delivered.expect("IOCP never delivered packet");
-        assert_eq!(actual,token);
-        assert_eq!(completion.outcome.result,IoResult::Bytes(10));
+        let event=delivered.expect("IOCP never delivered packet");
+        assert_eq!(event.token,token);
+        assert_eq!(event.direction,IoDirection::Send);
+        assert!(event.received.is_none());
+        assert_eq!(event.completion.outcome.result,IoResult::Bytes(10));
         let mut data=[0u8;10];
         server.read_exact(&mut data).unwrap();
         assert_eq!(&data,b"ucell-iocp");
         assert_eq!(registry.pins(id),Ok(1));
-        drop(completion);
+        drop(event);
         assert_eq!(registry.pins(id),Ok(0));
         assert!(registry.reclaim(id));
         assert_eq!(writer.pending_kernel(),0);
@@ -611,9 +613,10 @@ mod tests{
         let (all,drained)=writer.drain_until(Duration::from_secs(3)).unwrap();
         assert!(drained,"IOCP final packet was not drained");
         assert_eq!(all.len(),1);
-        assert_eq!(all[0].0,token);
+        assert_eq!(all[0].token,token);
+        assert_eq!(all[0].direction,IoDirection::Send);
         // Cancellation request may win or lose its race against send.
-        assert!(matches!(all[0].1.outcome.result,
+        assert!(matches!(all[0].completion.outcome.result,
             IoResult::Bytes(7)|IoResult::Cancelled|IoResult::Failed(_)));
         assert_eq!(writer.pending_kernel(),0);
         assert_eq!(writer.stats().total,0);
