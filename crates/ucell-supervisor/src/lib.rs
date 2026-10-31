@@ -4,9 +4,9 @@
 //! handler already executing. This is not a transactional restart barrier.
 use std::collections::VecDeque;
 use std::panic::{catch_unwind,AssertUnwindSafe};
-use std::sync::{Arc,RwLock};
+use std::sync::{Arc,RwLock,mpsc::{self,SyncSender,Receiver}};
 use std::time::{Duration,Instant};
-use ucell_runtime::{ActorContext,ActorDecision,ActorRef,Runtime,RuntimeError,SendError,StopReason};
+use ucell_runtime::{ActorContext,ActorDecision,ActorRef,ActorExit,Runtime,RuntimeError,SendError,StopReason};
 
 type Handler<M>=Box<dyn FnMut(M,&ActorContext)->ActorDecision+Send+'static>;
 type Factory<M>=Arc<dyn Fn()->Handler<M>+Send+Sync>;
@@ -14,7 +14,8 @@ trait Child:Send{
  fn needs_restart(&self)->bool;
  fn restart_on_group(&self)->bool;
  fn close(&self);
- fn restart(&mut self,rt:&Runtime)->Result<(),SupervisorError>;
+ fn is_quiescent(&self)->bool;
+ fn restart(&mut self,rt:&Runtime,notify:&SyncSender<ActorExit>)->Result<(),SupervisorError>;
 }
 struct ChildEntry<M:Send+'static>{
  current:Arc<RwLock<ActorRef<M>>>,
@@ -51,13 +52,19 @@ impl<M:Send+'static> Child for ChildEntry<M>{
   let current=self.current.read().unwrap_or_else(|p|p.into_inner()).clone();
   current.close();
  }
- fn restart(&mut self,runtime:&Runtime)->Result<(),SupervisorError>{
+ fn is_quiescent(&self)->bool{
+  self.current.read().unwrap_or_else(|p|p.into_inner()).is_quiescent()
+ }
+ fn restart(&mut self,runtime:&Runtime,notify:&SyncSender<ActorExit>)->Result<(),SupervisorError>{
   // A user-provided factory can panic before Runtime::spawn is reached.
   // Catch it so a partially stopped restart batch stays terminal-failed.
   let handler=catch_unwind(AssertUnwindSafe(||(self.factory)()))
    .map_err(|_|SupervisorError::FactoryPanicked)?;
   let replacement=runtime.spawn(self.capacity,handler)
    .map_err(SupervisorError::Spawn)?;
+  // Register before publication: an early exit cannot be missed.
+  replacement.watch_exit(notify.clone())
+   .expect("freshly spawned actor has an empty monitor registry");
   let old={
    let mut guard=self.current.write().unwrap_or_else(|p|p.into_inner());
    std::mem::replace(&mut *guard,replacement)
@@ -100,6 +107,12 @@ pub enum RestartStrategy{
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum SupervisorError{RestartLimit,Spawn(RuntimeError),FactoryPanicked,Closed}
+/// A stopped group awaits completion of ALL in-flight old handlers.
+struct RestartBatch{
+ affected:Vec<usize>,
+ replace:Vec<usize>,
+ began:Instant,
+}
 pub struct Supervisor<'a>{
  runtime:&'a Runtime,
  children:Vec<Box<dyn Child>>,
@@ -107,6 +120,9 @@ pub struct Supervisor<'a>{
  max_restarts:usize,
  window:Duration,
  strategy:RestartStrategy,
+ exit_tx:SyncSender<ActorExit>,
+ exit_rx:Receiver<ActorExit>,
+ pending_batch:Option<RestartBatch>,
  // Once a multi-child restart partially fails, never falsely report
  // a healthy tree on future polls. Host must rebuild/stop this tree.
  terminal:Option<SupervisorError>,
@@ -120,8 +136,10 @@ impl<'a> Supervisor<'a>{
  pub fn with_strategy(
   runtime:&'a Runtime,max_restarts:usize,within:Duration,strategy:RestartStrategy
  )->Self{
+  let (exit_tx,exit_rx)=mpsc::sync_channel(1);
   Self{runtime,children:Vec::new(),history:VecDeque::new(),
-   max_restarts,window:within,strategy,terminal:None,stopped:false}
+   max_restarts,window:within,strategy,terminal:None,stopped:false,
+   exit_tx,exit_rx,pending_batch:None}
  }
  pub fn strategy(&self)->RestartStrategy{self.strategy}
  /// Panic-isolated initial construction, with a typed supervisor error.
@@ -152,6 +170,8 @@ impl<'a> Supervisor<'a>{
    .map_err(|_|SupervisorError::FactoryPanicked)?;
   let actor=self.runtime.spawn(capacity,handler)
    .map_err(SupervisorError::Spawn)?;
+  actor.watch_exit(self.exit_tx.clone())
+   .expect("freshly spawned actor has no existing monitors");
   let address=Arc::new(RwLock::new(actor));
   self.children.push(Box::new(ChildEntry{
    current:Arc::clone(&address),capacity,factory,policy,
@@ -179,6 +199,8 @@ impl<'a> Supervisor<'a>{
   if self.stopped||self.terminal.is_some(){return Err(RuntimeError::Shutdown);}
   let factory:Factory<M>=Arc::new(move||Box::new(factory()));
   let actor=self.runtime.spawn(capacity,factory())?;
+  actor.watch_exit(self.exit_tx.clone())
+   .expect("freshly spawned actor has no existing monitors");
   let address=Arc::new(RwLock::new(actor));
   self.children.push(Box::new(ChildEntry{
    current:Arc::clone(&address),capacity,factory,policy,
@@ -200,47 +222,70 @@ impl<'a> Supervisor<'a>{
  pub fn poll(&mut self)->Result<usize,SupervisorError>{
   if self.stopped{return Err(SupervisorError::Closed);}
   if let Some(error)=self.terminal{return Err(error);}
-  let failed=self.children.iter().enumerate()
-   .filter_map(|(index,child)|child.needs_restart().then_some(index))
-   .collect::<Vec<_>>();
-  if failed.is_empty(){return Ok(0);}
-  let affected=match self.strategy{
-   RestartStrategy::OneForOne=>failed,
-   RestartStrategy::OneForAll=>(0..self.children.len()).collect(),
-   RestartStrategy::RestForOne=>(failed[0]..self.children.len()).collect(),
-  };
-  // Eligibility must be decided BEFORE closing any healthy sibling.
-  // Temporary children are stopped but not replaced by group restarts.
-  let replace=affected.iter().copied()
-   .filter(|&index|self.children[index].restart_on_group())
-   .collect::<Vec<_>>();
-  let now=Instant::now();
-  while self.history.front().is_some_and(|then|now.duration_since(*then)>self.window){
-   self.history.pop_front();
+  if self.pending_batch.is_none(){
+   let failed=self.children.iter().enumerate()
+    .filter_map(|(index,child)|child.needs_restart().then_some(index))
+    .collect::<Vec<_>>();
+   if failed.is_empty(){return Ok(0);}
+   let affected=match self.strategy{
+    RestartStrategy::OneForOne=>failed,
+    RestartStrategy::OneForAll=>(0..self.children.len()).collect(),
+    RestartStrategy::RestForOne=>(failed[0]..self.children.len()).collect(),
+   };
+   let replace=affected.iter().copied()
+    .filter(|&index|self.children[index].restart_on_group())
+    .collect::<Vec<_>>();
+   let now=Instant::now();
+   while self.history.front().is_some_and(|then|
+    now.saturating_duration_since(*then)>self.window
+   ){self.history.pop_front();}
+   if replace.len()>self.max_restarts.saturating_sub(self.history.len()){
+    self.terminal=Some(SupervisorError::RestartLimit);
+    return Err(SupervisorError::RestartLimit);
+   }
+   // Closes may race an executing handler. None of the replacements
+   // become visible until all closed old Actors reach quiescence.
+   for &index in affected.iter().rev(){self.children[index].close();}
+   self.pending_batch=Some(RestartBatch{affected,replace,began:now});
   }
-  if replace.len()>self.max_restarts.saturating_sub(self.history.len()){
-   self.terminal=Some(SupervisorError::RestartLimit);
-   return Err(SupervisorError::RestartLimit);
+  if self.pending_batch.as_ref().is_some_and(|batch|
+   batch.affected.iter().any(|&index|!self.children[index].is_quiescent())
+  ){
+   // Do not block an Actor scheduler worker waiting for an old handler.
+   return Ok(0);
   }
-  // Stop in reverse order, restart in original declaration order.
-  // All affected admissions close before ANY replacement is published.
-  for &index in affected.iter().rev(){self.children[index].close();}
+  let batch=self.pending_batch.take().expect("restart batch was created");
   let mut restarted=0;
-  for index in replace{
-   if let Err(error)=self.children[index].restart(self.runtime){
+  for index in batch.replace{
+   if let Err(error)=self.children[index].restart(self.runtime,&self.exit_tx){
     self.terminal=Some(error);
+    // A partially completed restart may have published new Actors.
+    // Seal every child admission on a terminal batch failure.
+    for child in self.children.iter().rev(){child.close();}
     return Err(error);
    }
-   self.history.push_back(now);
+   self.history.push_back(batch.began);
    restarted+=1;
   }
   Ok(restarted)
+ }
+ /// Wait on a single bounded, coalesced exit notification instead of
+ /// timer-polling every child. Always scan statuses after wakeup; channel
+ /// messages can refer to retired Actor IDs or coalesce multiple exits.
+ /// This is a Host management-thread API, never call it from an Actor
+ /// worker with an unbounded timeout.
+ pub fn wait_and_poll(&mut self,timeout:Duration)->Result<usize,SupervisorError>{
+  let count=self.poll()?;
+  if count!=0{return Ok(count);}
+  let _=self.exit_rx.recv_timeout(timeout);
+  self.poll()
  }
  /// Stop supervision and close child message admission. Repeated
  /// shutdown is idempotent; in-flight handlers are NOT preempted.
  pub fn shutdown(&mut self){
   if self.stopped{return;}
   self.stopped=true;
+  self.pending_batch=None;
   for child in self.children.iter().rev(){child.close();}
  }
  pub fn is_stopped(&self)->bool{self.stopped}
@@ -509,5 +554,52 @@ mod tests{
   sup.shutdown();
   assert!(matches!(sup.try_add(4,||move|_:u8,_:&ActorContext|
    ActorDecision::Continue),Err(SupervisorError::Closed)));
+ }
+
+ #[test]
+ fn group_restart_waits_for_quiescence_without_polling(){
+  use std::sync::atomic::{AtomicBool,Ordering};
+  let runtime=Runtime::new(3,1).unwrap();
+  let mut sup=Supervisor::with_strategy(
+   &runtime,4,Duration::from_secs(5),RestartStrategy::OneForAll
+  );
+  let executing=Arc::new(AtomicBool::new(false));
+  let release=Arc::new(AtomicBool::new(false));
+  let entered=Arc::clone(&executing);
+  let can_finish=Arc::clone(&release);
+  let worker=sup.try_add(3,move||{
+   let started=Arc::clone(&entered);
+   let permit=Arc::clone(&can_finish);
+   move|_:u8,_:&ActorContext|{
+    started.store(true,Ordering::Release);
+    while !permit.load(Ordering::Acquire){
+     thread::sleep(Duration::from_millis(1));
+    }
+    ActorDecision::Continue
+   }
+  }).unwrap();
+  let failing=sup.try_add(3,||move|_:u8,_:&ActorContext|->ActorDecision{
+   panic!("trigger group restart")
+  }).unwrap();
+  let old=worker.id();
+  worker.try_send(1).unwrap();
+  let deadline=Instant::now()+Duration::from_secs(3);
+  while !executing.load(Ordering::Acquire){
+   assert!(Instant::now()<deadline);thread::yield_now();
+  }
+  failing.try_send(1).unwrap();
+  while sup.poll().unwrap()==0{
+   assert!(Instant::now()<deadline);
+   // While the old worker runs, a replacement MUST NOT be published.
+   assert_eq!(worker.id(),old);
+   if sup.pending_batch.is_some(){break;}
+   thread::yield_now();
+  }
+  assert!(sup.pending_batch.is_some());
+  assert_eq!(worker.id(),old);
+  assert_eq!(sup.wait_and_poll(Duration::from_millis(10)),Ok(0));
+  release.store(true,Ordering::Release);
+  assert_eq!(sup.wait_and_poll(Duration::from_secs(2)),Ok(2));
+  assert_ne!(worker.id(),old);
  }
 }
