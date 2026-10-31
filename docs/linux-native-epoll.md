@@ -97,6 +97,47 @@ performance work should split per-socket queue state, use
 per-poller affinity and compare CPU, p99 latency and QPS against
 the established portable Mio path before promoting it.
 
+## Native accept4 and server admission loop
+
+`ucell_net::linux_accept::EpollAcceptor` manages a dedicated
+`EPOLLIN | EPOLLONESHOT` listener registration. Each accepted TCP
+socket comes from `accept4(SOCK_NONBLOCK | SOCK_CLOEXEC)`, avoiding
+the separate-fcntl race when multiple Host workers accept sockets.
+
+Its userspace ready queue has a fixed capacity, and a Host loop
+accepts at most `max_per_turn` clients in one wakeup. If the queue
+fills, the listener is left disarmed. Claiming a socket explicitly
+rearams the listener when room exists, providing hard backpressure
+instead of accumulating arbitrarily many unclaimed connections.
+
+`AcceptedSocket::attach` transfers socket ownership into
+`EpollReactor::register_owned` and returns the SAME connected socket
+on admission errors. It can be retried after a reactor slot frees;
+there is no synthetic second TCP accept. The Guest-native pin used
+for a failed attempt must be reacquired before retry.
+
+`ucell_net::linux_server::LinuxServerPump` integrates this
+listener, the native epoll Reactor, `EpollWriteQueue` and
+`EpollIoDriver` into a bounded Host-facing TCP server:
+
+- `accept_one(timeout,pin)` returns Idle, Attached or Backpressured.
+  The latter keeps the original accepted TCP stream for retry
+  before admitting another connection.
+- `poll_io(timeout)` returns `Vec<EpollIoTurn>` with owned received
+  bytes and protected old CodeImage references, suitable for Actor
+  forwarding using `epoll_actor::forward_io_turn`.
+- `send(token,bytes,pin)` admits bounded write memory and rearms
+  EPOLLOUT; `close(token)` unregisters the socket and refunds
+  queued bytes, with native pin destructor work outside the locks.
+- `stop()` returns any accepted-but-not-registered sockets to
+  the caller. The caller must account for or close these sockets.
+  This path does NOT silently discard accepted streams.
+
+An autonomous multithreaded dispatcher, production fairness budget
+for Actor mailbox backpressure, TLS/HTTP2 and dynamic backend
+selection remain incomplete. This is still a source-only Host
+server prototype, not the application's default network stack.
+
 ## Cancellation and closure
 
 For epoll, cancellation means deregistering the fd and dropping
@@ -112,7 +153,9 @@ image independently.
 
 ## Limitations and production work remaining
 
-- The existing Mio EchoServer/wire stack has NOT been replaced.
+- The existing Mio EchoServer/wire stack has NOT been replaced;
+  standalone Linux accept4/epoll ServerPump and write queues are now
+  present as explicit opt-in Host source modules.
 - Linux epoll readiness uses Host-side nonblocking read/write, not
   an io_uring-style kernel-owned submission buffer.
 - A bounded native epoll Host stream queue/read-turn prototype now
