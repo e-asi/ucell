@@ -234,6 +234,7 @@ fn run(
  let mut fatal=false;
  let mut read_ready=false;
  let mut write_ready=false;
+ let mut write_blocked=false; // Await a NEW kernel WRITABLE notification.
  while !shared.stopped.load(Ordering::Acquire)&&!fatal{
   if !connected&&started.elapsed()>=connect_timeout{
    let _=ready_tx.send(Err(io::Error::new(
@@ -247,7 +248,9 @@ fn run(
    match rx.try_recv(){
     Ok(command)=>{
      pending.push_back(command);
-     write_ready=true;
+     // Additional queued commands are NOT evidence of OS writability.
+     // After WouldBlock we may write again only on a new WRITABLE event.
+     if !write_blocked{write_ready=true;}
      if index+1==MAX_COMMAND_PER_TURN{command_backlog=true;}
     }
     Err(TryRecvError::Empty|TryRecvError::Disconnected)=>break,
@@ -287,6 +290,7 @@ fn run(
       }
      }
      Err(error) if error.kind()==io::ErrorKind::WouldBlock=>{
+      write_blocked=true;
       write_ready=false;break;
      }
      Err(error) if error.kind()==io::ErrorKind::Interrupted=>continue,
@@ -362,6 +366,7 @@ fn run(
       connected=true;
       let _=ready_tx.send(Ok(()));
       read_ready=event.is_readable();
+      write_blocked=false;
       write_ready=!pending.is_empty();
      }
      Err(error) if error.kind()==io::ErrorKind::NotConnected=>{},
@@ -372,7 +377,10 @@ fn run(
     }
    }else if connected{
     if event.is_readable()||event.is_read_closed(){read_ready=true;}
-    if event.is_writable(){write_ready=true;}
+    if event.is_writable(){
+     write_blocked=false;
+     write_ready=!pending.is_empty();
+    }
     if event.is_error()||event.is_write_closed(){fatal=true;}
    }
   }
