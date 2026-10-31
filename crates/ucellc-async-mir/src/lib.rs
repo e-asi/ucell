@@ -277,6 +277,27 @@ pub fn lower_plan(plan:&ContinuationPlan)->Result<FunctionMir>{
 /// Validate *arbitrary* typed MIR before code generation. Optimization
 /// passes and hand-built IR must never bypass definite initialization,
 /// return typing or scalar operator semantics.
+const MAX_ACTIONS_PER_STATE:usize=1024;
+/// Conservatively bound native work emitted for any single resumable
+/// state. A finite nested conditional must not bypass the same cap.
+fn action_nodes(actions:&[Action],depth:usize)->Result<usize>{
+ if depth>32{return fail("async action nesting exceeds 32");}
+ let mut count=0usize;
+ for action in actions{
+  count=count.checked_add(1).ok_or_else(||
+   Error("async state work count overflow".into())
+  )?;
+  if let Action::Conditional{when_true,when_false,..}=action{
+   count=count.checked_add(action_nodes(when_true,depth+1)?)
+    .and_then(|n|n.checked_add(action_nodes(when_false,depth+1).ok()?))
+    .ok_or_else(||Error("async conditional work count overflow".into()))?;
+  }
+  if count>MAX_ACTIONS_PER_STATE{
+   return fail("async state exceeds maximum native action budget");
+  }
+ }
+ Ok(count)
+}
 pub fn verify(ir:&FunctionMir)->Result<()>{
  if ir.states.is_empty()||ir.states.len()>4096||ir.slots.len()>4096{
   return fail("invalid async MIR state/slot bounds");
@@ -374,6 +395,7 @@ pub fn verify(ir:&FunctionMir)->Result<()>{
   initialized.insert(*id);
  }
  for (index,state) in ir.states.iter().enumerate(){
+  action_nodes(&state.actions,0)?;
   if state.id as usize!=index{return fail("noncanonical async resume state");}
   if index==0&&state.resume_slot.is_some(){
    return fail("initial state cannot resume from a pending await");
@@ -563,6 +585,19 @@ mod tests{
   assert!(matches!(&ir.states[0].actions[1],Action::Conditional{..}));
   assert!(matches!(&ir.states[1].actions[0],Action::Conditional{..}));
   assert_ne!(fingerprint(&ir).unwrap(),[0u8;32]);
+ }
+ #[test]
+ fn verifier_bounds_large_finite_native_branch_work(){
+  let ast=ucellc_parser::parse(
+   "async fn Work(n:i64)->i64 { let x:i64=n; return x; }"
+  ).unwrap();
+  let ucellc_parser::Item::Function(f)=&ast.items[0] else{panic!();};
+  let mut ir=lower(f).unwrap();
+  let value=TypedExpr{ty:FrameType::I64,expression:Expression::I64(1)};
+  ir.states[0].actions.splice(1..1,(0..MAX_ACTIONS_PER_STATE+1).map(|_|
+   Action::Assign{slot:2,value:value.clone()}
+  ));
+  assert!(verify(&ir).is_err());
  }
  #[test]
  fn rejects_new_local_inside_unmerged_async_branch(){
