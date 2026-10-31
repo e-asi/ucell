@@ -513,4 +513,87 @@ mod tests{
         assert_eq!(queue.enqueue(second,vec![1],None).unwrap_err().reason,
                    QueueReject::Closed);
     }
+
+    #[test]
+    fn native_epoll_full_duplex_read_write_turns_are_bounded_and_pinned(){
+        use std::io::Write;
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer,_)=listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let residency=ResidencyRegistry::new();
+        let id=[213u8;32];
+        residency.register(Arc::new(CodeImage::new(213,id,1,()))).unwrap();
+        let epoll=EpollReactor::new(1,16).unwrap();
+        let token=epoll.register_pinned(client,EpollInterest::READ_WRITE,
+            residency.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+        let queue=EpollWriteQueue::new(256,128,64,3).unwrap();
+        let driver=EpollIoDriver::new(6,3).unwrap();
+        queue.enqueue_and_rearm(&epoll,token,b"response".to_vec(),
+            Some(residency.pin(id,RetainReason::NativeIo).unwrap())).unwrap();
+        peer.write_all(b"request").unwrap();
+        let mut read_data=Vec::new();
+        let mut native_event=None;
+        for _ in 0..30{
+            let turns=driver.poll_turns(&epoll,&queue,Duration::from_millis(100))
+                .unwrap();
+            for turn in turns{
+                if !turn.read.received.is_empty(){native_event=Some(turn);break;}
+            }
+            if native_event.is_some()&&queue.pending_bytes(token)==0{break;}
+        }
+        let mut message=native_event.expect("no native epoll read turn");
+        assert!(message.read.received.len()<=6);
+        assert_eq!(message.image_version(),Some(213));
+        let read=std::mem::take(&mut message.read.received);
+        read_data.extend(read);
+        let protected=message.dispatch(move|_,_,_,_,turn,_,_|turn.received)
+            .unwrap();
+        epoll.unregister(token).unwrap();
+        queue.cancel(token);
+        assert!(!residency.reclaim(id));
+        drop(protected);
+        assert!(residency.reclaim(id));
+        assert!(!read_data.is_empty());
+        assert_eq!(read_data.as_slice(),&b"request"[..read_data.len()]);
+    }
+    #[test]
+    fn accepted_write_without_readiness_rearm_is_identifiably_owned(){
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer,_)=listener.accept().unwrap();
+        let epoll=EpollReactor::new(1,8).unwrap();
+        let token=epoll.register(client,EpollInterest::READ).unwrap();
+        let queue=EpollWriteQueue::new(32,16,16,8).unwrap();
+        epoll.unregister(token).unwrap();
+        let outcome=queue.enqueue_and_rearm(&epoll,token,b"hello".to_vec(),None)
+            .unwrap_err();
+        assert!(matches!(outcome,ScheduleWriteError::AdmittedButRearm(_)));
+        assert_eq!(queue.pending_bytes(token),5);
+        assert_eq!(queue.cancel(token),1);
+        assert_eq!(queue.stats().pending_bytes,0);
+    }
+    #[test]
+    fn read_turn_terminates_on_budget_even_when_peer_has_more_bytes(){
+        use std::io::Write;
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer,_)=listener.accept().unwrap();
+        let epoll=EpollReactor::new(1,8).unwrap();
+        let token=epoll.register(client,EpollInterest::READ).unwrap();
+        let driver=EpollIoDriver::new(4,2).unwrap();
+        let queue=EpollWriteQueue::new(32,16,16,4).unwrap();
+        peer.write_all(b"abcdefgh").unwrap();
+        let mut first=driver.poll_turns(&epoll,&queue,Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(first.len(),1);
+        let turn=first.remove(0);
+        assert_eq!(turn.read.received,b"abcd");
+        assert!(turn.read.budget_exhausted);
+        let mut second=driver.poll_turns(&epoll,&queue,Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(second.len(),1);
+        assert_eq!(second.remove(0).read.received,b"efgh");
+        epoll.unregister(token).unwrap();
+    }
 }
