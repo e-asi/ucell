@@ -1,0 +1,321 @@
+//! Windows overlapped TCP send backend backed by a real IOCP.
+//!
+//! This is deliberately a low-level Host facility. Actor workers MUST NOT
+//! block in poll_kernel(); a dedicated I/O completion thread owns that wait.
+//! No pre-completion buffer, OVERLAPPED context or native CodeImage may
+//! be destroyed on CancelIoEx or a shutdown request alone.
+#![cfg(windows)]
+
+use std::collections::HashMap;
+use std::io;
+use std::mem;
+use std::net::TcpStream;
+use std::os::windows::io::AsRawSocket;
+use std::ptr;
+use std::sync::{Arc,Mutex,MutexGuard};
+use std::time::Duration;
+use windows_sys::Win32::Foundation::{
+    CloseHandle,GetLastError,HANDLE,INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Networking::WinSock::{
+    WSASend,WSABUF,WSAGetLastError,
+};
+use windows_sys::Win32::System::IO::{
+    CancelIoEx,CreateIoCompletionPort,GetQueuedCompletionStatus,OVERLAPPED,
+};
+use crate::{
+    ConfirmedCompletion,IoResult,KernelBuffer,OpError,OpToken,OperationStats,
+    OperationTable,RetainReason,ImagePin,ShutdownPending,
+};
+
+const WSA_PENDING:i32=997;
+const ERROR_OPERATION_ABORTED:i32=995;
+const ERROR_NOT_FOUND:i32=1168;
+const WAIT_TIMEOUT:i32=258;
+
+fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
+    m.lock().unwrap_or_else(|p|p.into_inner())
+}
+fn invalid()->io::Error{
+    io::Error::new(io::ErrorKind::InvalidInput,"invalid IOCP operation")
+}
+fn operation_error(error:OpError)->io::Error{
+    io::Error::other(format!("native operation: {error:?}"))
+}
+fn sys_error()->io::Error{io::Error::last_os_error()}
+
+#[derive(Copy,Clone,Debug,PartialEq,Eq,Hash)]
+pub struct SocketId(pub u64);
+
+/// OVERLAPPED is the FIRST field, so its stable pointer can be used
+/// as a key in the process-private IOCP completion map.
+/// WSABUF, the stable Arc buffer, and the owning socket MUST stay
+/// alive until GetQueuedCompletionStatus dequeues the final packet.
+#[repr(C)]
+struct SendContext{
+    overlapped:OVERLAPPED,
+    wsabuf:WSABUF,
+    token:OpToken,
+    bytes:KernelBuffer,
+    socket:Arc<TcpStream>,
+}
+impl SendContext{
+    fn new(token:OpToken,bytes:KernelBuffer,socket:Arc<TcpStream>)
+    ->io::Result<Box<Self>>{
+        let len=u32::try_from(bytes.len()).map_err(|_|invalid())?;
+        let mut ctx=Box::new(Self{
+            // SAFETY: an all-zero Windows OVERLAPPED is the required
+            // initial state. Never move this Box after OS submission.
+            overlapped:unsafe{mem::zeroed()},
+            wsabuf:WSABUF{len,buf:ptr::null_mut()},
+            token,bytes,socket,
+        });
+        ctx.wsabuf.buf=ctx.bytes.as_ptr() as *mut u8;
+        Ok(ctx)
+    }
+    fn overlapped_ptr(&mut self)->*mut OVERLAPPED{
+        &mut self.overlapped
+    }
+}
+
+struct State{
+    next_socket:u64,
+    closed:bool,
+    sockets:HashMap<SocketId,Arc<TcpStream>>,
+    // Indexed by the exact pinned OVERLAPPED pointer returned from GQCS.
+    inflight:HashMap<usize,Box<SendContext>>,
+    tokens:HashMap<OpToken,usize>,
+}
+
+/// Real Windows IOCP socket writer. Each operation owns its own pinned
+/// OVERLAPPED context; a single IOCP can service many registered sockets.
+/// The Host should poll on a dedicated completion thread and use
+/// OperationTable's wakeable acknowledged-completion queue for delivery.
+pub struct IocpWriter{
+    port:HANDLE,
+    state:Mutex<State>,
+    ops:Arc<OperationTable>,
+}
+
+// A Windows HANDLE is a process-local opaque value. Access to all
+// mutable driver state is serialized by the Mutex; every SendContext
+// lives at a stable heap address until the final IOCP packet.
+unsafe impl Send for IocpWriter{}
+unsafe impl Sync for IocpWriter{}
+
+impl IocpWriter{
+    pub fn new(max_inflight:usize)->io::Result<Self>{
+        if max_inflight==0{return Err(invalid());}
+        // SAFETY: INVALID_HANDLE_VALUE with null existing port
+        // creates a new, privately owned completion port.
+        let port=unsafe{
+            CreateIoCompletionPort(INVALID_HANDLE_VALUE,ptr::null_mut(),0,0)
+        };
+        if port.is_null(){return Err(sys_error());}
+        Ok(Self{
+            port,
+            state:Mutex::new(State{
+                next_socket:1,closed:false,
+                sockets:HashMap::new(),inflight:HashMap::new(),
+                tokens:HashMap::new(),
+            }),
+            ops:Arc::new(OperationTable::new(max_inflight)),
+        })
+    }
+    pub fn operations(&self)->Arc<OperationTable>{Arc::clone(&self.ops)}
+    pub fn register(&self,stream:TcpStream)->io::Result<SocketId>{
+        let mut state=lock(&self.state);
+        if state.closed{return Err(io::Error::other("IOCP writer stopped"));}
+        let id=SocketId(state.next_socket);
+        state.next_socket=state.next_socket.checked_add(1)
+            .ok_or_else(invalid)?;
+        let socket=Arc::new(stream);
+        // SAFETY: connected standard TCP socket, owned by this driver.
+        // The caller must not register it with another completion port.
+        let result=unsafe{
+            CreateIoCompletionPort(socket.as_raw_socket() as HANDLE,self.port,
+                                   id.0 as usize,0)
+        };
+        if result.is_null(){return Err(sys_error());}
+        state.sockets.insert(id,socket);
+        Ok(id)
+    }
+    /// Remove admission to a socket. Inflight contexts still own a strong
+    /// stream reference, so closes do not invalidate kernel accesses.
+    pub fn unregister(&self,id:SocketId)->bool{
+        let removed=lock(&self.state).sockets.remove(&id);
+        let exists=removed.is_some();
+        drop(removed); // outside IOCP state lock
+        exists
+    }
+    /// Issue one real WSASend. Immediate WSASend success is NOT a
+    /// completion: Windows normally still enqueues an IOCP packet.
+    /// The callback and CodeImage pins outlive that final notification.
+    pub fn send(
+        &self,socket:SocketId,bytes:Vec<u8>,pin:ImagePin
+    )->io::Result<OpToken>{
+        if pin.reason()!=RetainReason::NativeIo{
+            return Err(operation_error(OpError::InvalidPinReason));
+        }
+        if bytes.len()>u32::MAX as usize{return Err(invalid());}
+        let mut state=lock(&self.state);
+        if state.closed{return Err(io::Error::other("IOCP writer stopped"));}
+        let stream=Arc::clone(
+            state.sockets.get(&socket).ok_or_else(invalid)?
+        );
+        let token=self.ops.begin_async_pinned(bytes,pin)
+            .map_err(operation_error)?;
+        if let Err(error)=self.ops.arm_async(token){
+            drop(state);
+            let _=self.ops.abort_unsubmitted(token,IoResult::Cancelled);
+            return Err(operation_error(error));
+        }
+        let buffer=match self.ops.retain_kernel_buffer(token){
+            Ok(buffer)=>buffer,
+            Err(error)=>{
+                drop(state);
+                // Armed but definitely NOT submitted to the OS.
+                let _=unsafe{
+                    self.ops.submission_rejected(token,IoResult::Failed(-1))
+                };
+                return Err(operation_error(error));
+            }
+        };
+        let mut context=SendContext::new(token,buffer,stream)?;
+        let key=context.overlapped_ptr() as usize;
+        // Register before calling the OS. Even if completion arrives
+        // synchronously, the GQCS thread cannot remove this context
+        // until we release the state lock after WSASend returns.
+        state.tokens.insert(token,key);
+        state.inflight.insert(key,context);
+        let sent=unsafe{
+            let context=state.inflight.get_mut(&key).expect("inserted");
+            let socket=context.socket.as_raw_socket() as usize;
+            WSASend(socket,&mut context.wsabuf,1,ptr::null_mut(),0,
+                    context.overlapped_ptr(),None)
+        };
+        if sent==0{return Ok(token);}
+        let error=unsafe{WSAGetLastError()};
+        if error==WSA_PENDING{return Ok(token);}
+        // Synchronous failure guarantees there is no future IOCP
+        // packet. Detach the native context under lock, then free
+        // both the context and CodeImage pin AFTER unlocking.
+        state.tokens.remove(&token);
+        let rejected=state.inflight.remove(&key);
+        drop(state);
+        let _=unsafe{
+            self.ops.submission_rejected(token,IoResult::Failed(error))
+        };
+        drop(rejected);
+        Err(io::Error::from_raw_os_error(error))
+    }
+    /// CancelIoEx requests kernel cancellation and may lose a race with
+    /// normal completion. Neither outcome permits freeing OVERLAPPED.
+    pub fn cancel(&self,token:OpToken)->io::Result<bool>{
+        let state=lock(&self.state);
+        let key=*state.tokens.get(&token).ok_or_else(invalid)?;
+        let ctx=state.inflight.get(&key).expect("owned context");
+        let first=self.ops.cancel(token).map_err(operation_error)?;
+        if first{
+            // SAFETY: context remains pinned under state lock.
+            let ok=unsafe{
+                CancelIoEx(ctx.socket.as_raw_socket() as HANDLE,
+                           &ctx.overlapped)
+            };
+            if ok==0{
+                let error=unsafe{GetLastError()} as i32;
+                // ERROR_NOT_FOUND: operation may have already completed.
+                if error!=ERROR_NOT_FOUND{
+                    return Err(io::Error::from_raw_os_error(error));
+                }
+            }
+        }
+        Ok(first)
+    }
+    /// Dequeue ONE definitive OS packet. The kernel no longer accesses
+    /// this context. The operation table stages the result and wakes
+    /// the Host even if an overlapping short buffer lease is still live.
+    /// This method must only be called from dedicated I/O Host threads.
+    pub fn poll_kernel(&self,timeout:Duration)->io::Result<bool>{
+        let mut bytes=0u32;
+        let mut completion_key=0usize;
+        let mut overlapped=ptr::null_mut();
+        let millis=timeout.as_millis().min(u32::MAX as u128) as u32;
+        let success=unsafe{
+            GetQueuedCompletionStatus(self.port,&mut bytes,
+                &mut completion_key,&mut overlapped,millis)
+        };
+        let error=if success==0{unsafe{GetLastError()} as i32}else{0};
+        if overlapped.is_null(){
+            return if error==WAIT_TIMEOUT{Ok(false)}
+                else{Err(io::Error::from_raw_os_error(error))};
+        }
+        // Always locate the pointer in our OWN registry before any
+        // dereference. Foreign or duplicate completions cannot free
+        // an unrelated/possibly-reused native context.
+        let context={
+            let mut state=lock(&self.state);
+            let key=overlapped as usize;
+            let ctx=state.inflight.remove(&key)
+                .ok_or_else(||io::Error::other("unknown IOCP completion"))?;
+            state.tokens.remove(&ctx.token);
+            ctx
+        };
+        let result=if success!=0{IoResult::Bytes(bytes as usize)}
+            else if error==ERROR_OPERATION_ABORTED{IoResult::Cancelled}
+            else{IoResult::Failed(error)};
+        // SAFETY: GQCS delivered the final packet for this OVERLAPPED.
+        // No future kernel write can access its WSABUF or native buffer.
+        let recorded=unsafe{self.ops.acknowledge_async(context.token,result)};
+        // Complete the native context lifetime AFTER the final packet.
+        // Even an operation-table logic error cannot release memory
+        // before the kernel has finished using it.
+        drop(context);
+        recorded.map_err(operation_error)?;
+        Ok(true)
+    }
+    /// Host management thread: collect already acknowledged completions.
+    /// Returning the pinned result does not run guest callback code here.
+    pub fn try_take_ready(&self)->Option<(OpToken,ConfirmedCompletion)>{
+        self.ops.try_take_ready_async()
+    }
+    pub fn stats(&self)->OperationStats{self.ops.stats()}
+    pub fn pending_kernel(&self)->usize{lock(&self.state).inflight.len()}
+    pub fn is_stopped(&self)->bool{lock(&self.state).closed}
+    /// Seal submission; request cancellation of every outstanding send.
+    /// Requires subsequent poll_kernel() until pending_kernel()==0
+    /// and draining try_take_ready(). It does NOT close the IOCP handle
+    /// or drop native buffers early.
+    pub fn stop(&self)->ShutdownPending{
+        let state=lock(&self.state);
+        // serialize admission and cancellation against WSASend itself.
+        let pending=self.ops.shutdown();
+        for ctx in state.inflight.values(){
+            // CancelIoEx failure (including racing completion) does not
+            // constitute an OS completion or authorize buffer free.
+            unsafe{
+                let _=CancelIoEx(ctx.socket.as_raw_socket() as HANDLE,
+                                 &ctx.overlapped);
+            }
+        }
+        drop(state);
+        let _=self.ops.abort_prepared_after_shutdown();
+        pending
+    }
+}
+impl Drop for IocpWriter{
+    fn drop(&mut self){
+        self.stop();
+        let state=self.state.get_mut().unwrap_or_else(|p|p.into_inner());
+        // Fail closed on abandonment: an in-flight OVERLAPPED and its
+        // socket must stay allocated until OS acknowledgement. A buggy
+        // Host that drops this driver without draining deliberately
+        // leaks only the still-inflight contexts; never risk UAF.
+        for (_,context) in state.inflight.drain(){
+            mem::forget(context);
+        }
+        // After any possible context retention, closing our own port
+        // handle cannot free the heap-stable kernel buffers.
+        unsafe{let _=CloseHandle(self.port);}
+    }
+}
