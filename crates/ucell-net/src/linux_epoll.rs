@@ -7,8 +7,7 @@
 //! This module is a low-level Host mechanism, not yet default EchoServer.
 #![cfg(target_os="linux")]
 
-use std::io;
-use std::mem;
+use std::io::{self,Read,Write};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd,FromRawFd,OwnedFd};
 use std::panic::{catch_unwind,AssertUnwindSafe};
@@ -50,6 +49,43 @@ impl EpollInterest{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum EpollError{NoNativePin,CallbackPanicked}
+/// A registered socket lease protects both its native CodeImage and
+/// the short read/write syscalls against a concurrent unregister.
+/// The kernel fd is NOT exposed as a bare Arc that could outlive its
+/// original old-image residency guarantee.
+struct SocketGate{active:Mutex<bool>}
+pub struct EpollSocketLease{
+    token:EpollToken,
+    stream:Arc<TcpStream>,
+    gate:Arc<SocketGate>,
+    pin:Option<ImagePin>,
+}
+impl EpollSocketLease{
+    pub fn token(&self)->EpollToken{self.token}
+    pub fn native_image_version(&self)->Option<u64>{
+        self.pin.as_ref().map(|pin|pin.code().version)
+    }
+    pub fn read_nonblocking(&self,bytes:&mut [u8])->io::Result<usize>{
+        let active=lock(&self.gate.active);
+        if !*active{return Err(closed());}
+        // Stream is held under a strong Arc and the precise CodeImage
+        // pin is held by this lease through the entire syscall.
+        let mut stream=&*self.stream;
+        stream.read(bytes)
+    }
+    pub fn write_nonblocking(&self,bytes:&[u8])->io::Result<usize>{
+        let active=lock(&self.gate.active);
+        if !*active{return Err(closed());}
+        let mut stream=&*self.stream;
+        stream.write(bytes)
+    }
+}
+impl Drop for EpollSocketLease{
+    fn drop(&mut self){
+        // The Arc<TcpStream> field is dropped before the pin field
+        // (declaration order), keeping native drop glue protected.
+    }
+}
 pub struct EpollReady{
     pub token:EpollToken,
     pub readable:bool,
@@ -89,6 +125,7 @@ struct Slot{
     pin:Option<ImagePin>,
     armed:bool,
     interest:EpollInterest,
+    gate:Arc<SocketGate>,
 }
 struct State{
     slots:Vec<Slot>,
@@ -180,6 +217,7 @@ impl EpollReactor{
         let entry=Slot{
             generation,stream:Some(Arc::new(stream)),
             pin,armed:true,interest,
+            gate:Arc::new(SocketGate{active:Mutex::new(true)}),
         };
         if slot as usize==state.slots.len(){state.slots.push(entry);}
         else{state.slots[slot as usize]=entry;}
@@ -215,12 +253,19 @@ impl EpollReactor{
         slot.armed=true;
         Ok(())
     }
-    /// Clone the Host-owned socket while locked, then perform the actual
-    /// nonblocking OS I/O OUTSIDE the global registry lock.
-    pub fn socket(&self,token:EpollToken)->io::Result<Arc<TcpStream>>{
+    /// Lease one connected socket with a strong version pin; callers
+    /// can perform real short read/write syscalls outside the registry
+    /// mutex. The per-socket gate prevents new I/O after unregister.
+    pub fn socket(&self,token:EpollToken)->io::Result<EpollSocketLease>{
         let mut state=lock(&self.state);
+        if state.stopped{return Err(closed());}
         let slot=Self::lookup(&mut state,token)?;
-        Ok(Arc::clone(slot.stream.as_ref().unwrap()))
+        Ok(EpollSocketLease{
+            token,
+            stream:Arc::clone(slot.stream.as_ref().unwrap()),
+            gate:Arc::clone(&slot.gate),
+            pin:slot.pin.as_ref().map(ImagePin::clone),
+        })
     }
     /// Remove the fd from the kernel registry before dropping the TCP
     /// socket or old native image. Stale queued events fail generation
@@ -229,12 +274,17 @@ impl EpollReactor{
         let detached={
             let mut state=lock(&self.state);
             let slot=Self::lookup(&mut state,token)?;
+            let gate=lock(&slot.gate.active);
             let fd=slot.stream.as_ref().unwrap().as_raw_fd();
             let status=unsafe{
                 libc::epoll_ctl(self.fd.as_raw_fd(),libc::EPOLL_CTL_DEL,
                                 fd,ptr::null_mut())
             };
             if status!=0{return Err(last_error());}
+            drop(gate);
+            let mut live=lock(&slot.gate.active);
+            *live=false;
+            drop(live);
             let pin=slot.pin.take();
             let stream=slot.stream.take();
             state.free.push(token.slot);
@@ -301,12 +351,15 @@ impl EpollReactor{
             let mut freed=Vec::new();
             for (index,slot) in state.slots.iter_mut().enumerate(){
                 if let Some(stream)=slot.stream.take(){
+                    let mut live=lock(&slot.gate.active);
+                    *live=false;
                     unsafe{
                         let _=libc::epoll_ctl(
                             self.fd.as_raw_fd(),libc::EPOLL_CTL_DEL,
                             stream.as_raw_fd(),ptr::null_mut()
                         );
                     }
+                    drop(live);
                     resources.push((stream,slot.pin.take()));
                     slot.armed=false;
                     freed.push(index as u32);
