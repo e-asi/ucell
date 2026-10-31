@@ -152,6 +152,9 @@ pub struct IocpWriter{
     max_send_bytes:usize,
     max_receive_bytes:usize,
 }
+/// New code can use this neutral name for the full-duplex engine;
+/// IocpWriter is kept as a source compatibility alias for send users.
+pub type IocpTransport=IocpWriter;
 /// A transient IOCP wait error must not discard already delivered
 /// completion capabilities. The Host still owns every pinned result
 /// and can dispatch it before retrying the incomplete drain.
@@ -553,8 +556,8 @@ mod tests{
         let mut delivered=None;
         for _ in 0..30{
             let _=writer.poll_kernel(Duration::from_millis(100)).unwrap();
-            if let Some((actual,completion))=writer.try_take_ready(){
-                delivered=Some((actual,completion));break;
+            if let Some(event)=writer.try_take_ready(){
+                delivered=Some(event);break;
             }
         }
         let event=delivered.expect("IOCP never delivered packet");
