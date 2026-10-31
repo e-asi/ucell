@@ -7,3 +7,6 @@ license.workspace = true
 [dependencies]
 ucell-runtime = { path = "../ucell-runtime" }
 ucell-lifecycle = { path = "../ucell-lifecycle" }
+
+[dev-dependencies]
+ucell-code-lifetime = { path = "../ucell-code-lifetime" }
