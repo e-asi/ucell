@@ -24,6 +24,11 @@ fn symbol(name:&str)->Result<String>{
 fn ty(kind:&ValueType)->&'static str{
  match kind{ValueType::I64|ValueType::U64=>"i64",ValueType::Bool=>"i1"}
 }
+#[derive(Clone,Debug)]
+struct Signature{
+ params:Vec<ValueType>,
+ result:Option<ValueType>,
+}
 struct Emitter{
  lines:Vec<String>,
  next:usize,
@@ -110,7 +115,7 @@ impl Emitter{
  }
  fn instruction(
   &mut self,ir:&MirFunction,op:&Instruction,
-  signatures:&HashMap<String,usize>
+  signatures:&HashMap<String,Signature>
  )->Result<()>{
   match op{
    Instruction::ConstantI64{dest,value}=>{
@@ -146,9 +151,21 @@ impl Emitter{
      *kind==ValueType::U64)?;
    }
    Instruction::Call{dest,name,args}=>{
-    let arity=signatures.get(name)
+    let signature=signatures.get(name)
      .ok_or_else(||CodegenError(format!("undefined call target: {name}")))?;
-    if *arity!=args.len(){return fail(format!("wrong number of arguments for {name}"));}
+    if signature.params.len()!=args.len(){
+     return fail(format!("wrong number of arguments for {name}"));
+    }
+    // Scalar Call MIR currently carries only i64 parameters/result.
+    // Rejected incompatible calls must never emit malformed i1/i64 IR.
+    if signature.result!=Some(ValueType::I64)||
+       signature.params.iter().any(|kind|*kind!=ValueType::I64){
+     return fail(format!("non-i64 signature for {name} requires typed Call MIR"));
+    }
+    if args.iter().any(|reg|
+       ir.register_types.get(reg.0)!=Some(&ValueType::I64)){
+     return fail(format!("incorrect argument type in call to {name}"));
+    }
     let values=args.iter().map(|reg|format!("i64 {}",Self::register(*reg)))
      .collect::<Vec<_>>().join(", ");
     self.line(format!("{} = call i64 @{}({values})",
@@ -170,13 +187,14 @@ impl Emitter{
   }
   Ok(())
  }
- fn function(&mut self,ir:&MirFunction,signatures:&HashMap<String,usize>)
+ fn function(&mut self,ir:&MirFunction,signatures:&HashMap<String,Signature>)
   ->Result<String>{
   verify(ir).map_err(|e|CodegenError(e.message))?;
   let output=ir.result.as_ref().map(ty).unwrap_or("void");
   let name=symbol(&ir.name)?;
   let params=ir.parameter_slots.iter().enumerate()
-   .map(|(i,_)|format!("i64 %arg{i}")).collect::<Vec<_>>().join(", ");
+   .map(|(i,slot)|format!("{} %arg{i}",ty(&ir.slots[slot.0])))
+   .collect::<Vec<_>>().join(", ");
   self.lines.push(format!("define {output} @{name}({params}) {{"));
   for block in &ir.blocks{
    self.label(format!("bb{}",block.id.0));
@@ -187,7 +205,8 @@ impl Emitter{
      self.line(format!("{} = alloca {}",Self::slot(i),ty(slot_ty)));
     }
     for (i,slot) in ir.parameter_slots.iter().enumerate(){
-     self.line(format!("store i64 %arg{i}, ptr {}",Self::slot(slot.0)));
+     self.line(format!("store {} %arg{i}, ptr {}",
+      ty(&ir.slots[slot.0]),Self::slot(slot.0)));
     }
    }
    for instruction in &block.instructions{
@@ -227,8 +246,13 @@ pub fn emit_ir(program:&Program)->Result<String>{
    Item::Function(f)=>{
     if !unique.insert(f.name.clone()){return fail("duplicate function");}
     symbol(&f.name)?;
-    signatures.insert(f.name.clone(),f.params.len());
-    functions.push(lower_function(f).map_err(|e|CodegenError(e.message))?);
+    let lowered=lower_function(f).map_err(|e|CodegenError(e.message))?;
+    signatures.insert(f.name.clone(),Signature{
+     params:lowered.parameter_slots.iter()
+      .map(|slot|lowered.slots[slot.0]).collect(),
+     result:lowered.result,
+    });
+    functions.push(lowered);
    }
    Item::Actor(_)=>return fail("Actor lowering requires native guest handler ABI"),
   }
@@ -252,13 +276,21 @@ pub fn emit_ir(program:&Program)->Result<String>{
  }
  out.push("define i32 @main() {".into());
  out.push("entry:".into());
- if main.result.is_none(){
-  out.push("  call void @ucell_main()".into());
-  out.push("  ret i32 0".into());
- }else{
-  out.push("  %result = call i64 @ucell_main()".into());
-  out.push("  %status = trunc i64 %result to i32".into());
-  out.push("  ret i32 %status".into());
+ match main.result{
+  None=>{
+   out.push("  call void @ucell_main()".into());
+   out.push("  ret i32 0".into());
+  }
+  Some(ValueType::Bool)=>{
+   out.push("  %result = call i1 @ucell_main()".into());
+   out.push("  %status = zext i1 %result to i32".into());
+   out.push("  ret i32 %status".into());
+  }
+  Some(ValueType::I64|ValueType::U64)=>{
+   out.push("  %result = call i64 @ucell_main()".into());
+   out.push("  %status = trunc i64 %result to i32".into());
+   out.push("  ret i32 %status".into());
+  }
  }
  out.push("}".into());
  Ok(out.join("\n")+"\n")
@@ -286,6 +318,21 @@ mod tests{
  #[test]
  fn rejects_actor_codegen(){
   let program=parse("actor Counter { state { n:i64=0 } }").unwrap();
+  assert!(emit_ir(&program).is_err());
+ }
+
+ #[test]
+ fn emits_boolean_i1_function_abi_and_main_conversion(){
+  let program=parse("fn invert(flag:bool)->bool { return !flag; } fn main()->bool { return true; }").unwrap();
+  let llvm=emit_ir(&program).unwrap();
+  assert!(llvm.contains("define i1 @ucell_invert(i1 %arg0)"));
+  assert!(llvm.contains("store i1 %arg0, ptr %slot0"));
+  assert!(llvm.contains("%result = call i1 @ucell_main()"));
+  assert!(llvm.contains("%status = zext i1 %result to i32"));
+ }
+ #[test]
+ fn rejects_boolean_callee_when_scalar_call_mir_is_untyped_i64(){
+  let program=parse("fn invert(flag:bool)->bool { return !flag; } fn main()->i64 { return invert(1); }").unwrap();
   assert!(emit_ir(&program).is_err());
  }
 }
