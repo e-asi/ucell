@@ -177,13 +177,18 @@ where
                 let mut handler = lock(&self.handler);
                 catch_unwind(AssertUnwindSafe(|| (*handler)(message, &ActorContext { id: self.id })))
             };
-            // Atomically clear 'running', record the termination reason
-            // and collect watchers. This prevents close() from publishing
-            // an exit while a handler is still on the stack.
+            // A panic payload can have a user-defined Drop which queries
+            // Actor status, reenters a loader or releases native CodeImage
+            // pins. Destroy it OUTSIDE the mailbox and handler locks.
+            let outcome=result.map_err(|payload|{
+                drop(payload);
+            });
+            // Atomically clear 'running' and record the termination reason.
+            // The later drain barrier fences queued-message destructors.
             let (closed, abandoned) = {
                 let mut state = lock(&self.mailbox.state);
                 state.running = false;
-                match result {
+                match outcome {
                     Ok(decision) => {
                         state.processed = state.processed.saturating_add(1);
                         if decision == ActorDecision::Stop && !state.closed {
@@ -675,5 +680,31 @@ mod tests {
             ActorExit{id:actor.id(),reason:StopReason::ExplicitClose});
         assert!(actor.is_quiescent());
         allow_tx.send(()).unwrap();
+    }
+
+    #[test]
+    fn panic_payload_destructor_may_reenter_actor_status_without_deadlock() {
+        struct Reenter(Arc<Mutex<Option<ActorRef<()>>>>);
+        impl Drop for Reenter {
+            fn drop(&mut self) {
+                let actor=lock(&self.0).clone();
+                if let Some(actor)=actor {
+                    let _=actor.status();
+                }
+            }
+        }
+        let runtime=Runtime::new(1,1).unwrap();
+        let cell=Arc::new(Mutex::new(None));
+        let capture=Arc::clone(&cell);
+        let actor=runtime.spawn(1,move|_:(),_| -> ActorDecision{
+            std::panic::panic_any(Reenter(Arc::clone(&capture)))
+        }).unwrap();
+        *lock(&cell)=Some(actor.clone());
+        let (tx,rx)=mpsc::sync_channel(1);
+        actor.watch_exit(tx).unwrap();
+        actor.try_send(()).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            ActorExit{id:actor.id(),reason:StopReason::Panicked});
+        assert!(actor.is_quiescent());
     }
 }
