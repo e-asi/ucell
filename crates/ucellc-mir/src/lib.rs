@@ -60,17 +60,28 @@ struct Builder{
 impl Builder{
  fn new(function:&Function)->Result<Self>{
   if function.is_async{return fail("async functions require continuation lowering");}
+  if function.output.as_ref().is_some_and(|ty|!ty.arguments.is_empty()){
+   return fail("scalar MIR rejects generic return types");
+  }
   let result=match function.output.as_ref().map(|t|t.name.as_str()){
-   Some("i64")=>Some(ValueType::I64),Some("u64")=>Some(ValueType::U64),None=>None,
-   _=>return fail("early MIR supports i64/u64 or unit return types"),
+   Some("i64")=>Some(ValueType::I64),
+   Some("u64")=>Some(ValueType::U64),
+   Some("bool")=>Some(ValueType::Bool),
+   None=>None,
+   _=>return fail("scalar MIR supports i64/u64/bool or unit return types"),
   };
   let mut builder=Self{name:function.name.clone(),blocks:vec![BasicBlock{
    id:BlockId(0),instructions:vec![],terminator:None}],current:BlockId(0),
    slots:vec![],register_types:vec![],parameters:vec![],bindings:HashMap::new(),result};
   for parameter in &function.params{
+   if !parameter.ty.arguments.is_empty(){
+    return fail("scalar MIR rejects generic parameter types");
+   }
    let kind=match parameter.ty.name.as_str(){
-    "i64"=>ValueType::I64,"u64"=>ValueType::U64,
-    _=>return fail("early MIR supports only i64/u64 parameters"),
+    "i64"=>ValueType::I64,
+    "u64"=>ValueType::U64,
+    "bool"=>ValueType::Bool,
+    _=>return fail("scalar MIR supports only i64/u64/bool parameters"),
    };
    let slot=builder.add_slot(kind);
    if builder.bindings.insert(parameter.name.clone(),slot).is_some(){
@@ -392,5 +403,15 @@ mod tests{
   assert!(mir.blocks.iter().any(|b|b.instructions.iter().any(
    |i|matches!(i,Instruction::PollBudget))));
   assert!(verify(&mir).is_ok());
+ }
+
+ #[test]
+ fn supports_bool_function_parameters_and_returns(){
+  let ast=parse("fn negate(flag:bool)->bool { return !flag; } fn main()->bool { return true; }").unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!();};
+  let ir=lower_function(f).unwrap();
+  assert_eq!(ir.slots[ir.parameter_slots[0].0],ValueType::Bool);
+  assert_eq!(ir.result,Some(ValueType::Bool));
+  assert!(verify(&ir).is_ok());
  }
 }
