@@ -30,5 +30,6 @@ state schemas/message catalogs for this subset.
 
 Important limitations: no direct async handler LLVM lowering, custom
 upgrade blocks, generic/aggregate state, arbitrary calls, and currently
-no short-circuit boolean CFG. No native build, runtime test, hot-update
+bool short-circuit CFG is supported, but not indirect/foreign calls.
+No native build, runtime test, hot-update
 test, performance benchmark or DSO unload proof has been run.
