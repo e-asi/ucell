@@ -315,6 +315,61 @@ impl IocpWriter{
         drop(rejected);
         Err(io::Error::from_raw_os_error(error))
     }
+    /// Post a real overlapped WSARecv on an already-associated socket.
+    /// Receive bytes are owned by ONE heap-stable, kernel-writable
+    /// Box<[u8]>; the operation table only tracks the capacity and pin.
+    /// Never expose that mutable native allocation before GQCS.
+    pub fn recv(
+        &self,socket:SocketId,capacity:usize,pin:ImagePin
+    )->io::Result<OpToken>{
+        if pin.reason()!=RetainReason::NativeIo{
+            return Err(operation_error(OpError::InvalidPinReason));
+        }
+        if capacity==0||capacity>self.max_receive_bytes{return Err(invalid());}
+        let mut state=lock(&self.state);
+        if state.closed{return Err(io::Error::other("IOCP transport stopped"));}
+        let stream=Arc::clone(state.sockets.get(&socket).ok_or_else(invalid)?);
+        let token=self.ops.begin_async_receive_pinned(capacity,pin)
+            .map_err(operation_error)?;
+        if let Err(error)=self.ops.arm_async(token){
+            drop(state);
+            let _=self.ops.abort_unsubmitted(token,IoResult::Cancelled);
+            return Err(operation_error(error));
+        }
+        let mut context=match IoContext::new_receive(token,capacity,stream){
+            Ok(context)=>context,
+            Err(error)=>{
+                // Not submitted yet: the OS holds NO native buffer.
+                drop(state);
+                let _=unsafe{
+                    self.ops.submission_rejected(token,IoResult::Failed(-1))
+                };
+                return Err(error);
+            }
+        };
+        let key=context.overlapped_ptr() as usize;
+        state.tokens.insert(token,key);
+        state.inflight.insert(key,context);
+        // WSARecv flags are native IN/OUT storage in UnsafeCell.
+        // Both WSABUF and OVERLAPPED live at stable Box addresses.
+        let submitted=unsafe{
+            let ctx=state.inflight.get_mut(&key).expect("inserted");
+            let socket=ctx.socket.as_raw_socket() as usize;
+            WSARecv(socket,&mut ctx.wsabuf,1,ptr::null_mut(),
+                    ctx.flags.get(),ctx.overlapped.get(),None)
+        };
+        if submitted==0{return Ok(token);}
+        let error=unsafe{WSAGetLastError()};
+        if error==WSA_PENDING{return Ok(token);}
+        state.tokens.remove(&token);
+        let rejected=state.inflight.remove(&key);
+        drop(state);
+        let _=unsafe{
+            self.ops.submission_rejected(token,IoResult::Failed(error))
+        };
+        drop(rejected);
+        Err(io::Error::from_raw_os_error(error))
+    }
     /// CancelIoEx requests kernel cancellation and may lose a race with
     /// normal completion. Neither outcome permits freeing OVERLAPPED.
     pub fn cancel(&self,token:OpToken)->io::Result<bool>{
@@ -359,31 +414,43 @@ impl IocpWriter{
         // Always locate the pointer in our OWN registry before any
         // dereference. Foreign or duplicate completions cannot free
         // an unrelated/possibly-reused native context.
-        let context={
-            let mut state=lock(&self.state);
-            let key=overlapped as usize;
-            let ctx=state.inflight.remove(&key)
-                .ok_or_else(||io::Error::other("unknown IOCP completion"))?;
-            state.tokens.remove(&ctx.token);
-            ctx
-        };
         let result=if success!=0{IoResult::Bytes(bytes as usize)}
             else if error==ERROR_OPERATION_ABORTED{IoResult::Cancelled}
             else{IoResult::Failed(error)};
-        // SAFETY: GQCS delivered the final packet for this OVERLAPPED.
-        // No future kernel write can access its WSABUF or native buffer.
-        let recorded=unsafe{self.ops.acknowledge_async(context.token,result)};
-        // Complete the native context lifetime AFTER the final packet.
-        // Even an operation-table logic error cannot release memory
-        // before the kernel has finished using it.
+        // Serialize kernel acknowledgement against cancel and stop:
+        // all three acquire State -> OperationTable in that order.
+        let (context,recorded)={
+            let mut state=lock(&self.state);
+            let key=overlapped as usize;
+            let mut ctx=state.inflight.remove(&key)
+                .ok_or_else(||io::Error::other("unknown IOCP completion"))?;
+            state.tokens.remove(&ctx.token);
+            let received=if ctx.direction==IoDirection::Receive{
+                match result{
+                    IoResult::Bytes(count)=>ctx.take_received(count),
+                    _=>ctx.take_received(0),
+                }
+            }else{None};
+            state.finished.insert(ctx.token,(ctx.direction,received));
+            // SAFETY: GQCS returned the final packet for THIS exact
+            // OVERLAPPED. Kernel access to ctx buffers is finished.
+            let recorded=unsafe{self.ops.acknowledge_async(ctx.token,result)};
+            if recorded.is_err(){state.finished.remove(&ctx.token);}
+            (ctx,recorded)
+        };
+        // Release the native OVERLAPPED, socket and mutable buffer only
+        // after actual OS completion, and OUTSIDE the State mutex.
         drop(context);
         recorded.map_err(operation_error)?;
         Ok(true)
     }
     /// Host management thread: collect already acknowledged completions.
     /// Returning the pinned result does not run guest callback code here.
-    pub fn try_take_ready(&self)->Option<(OpToken,ConfirmedCompletion)>{
-        self.ops.try_take_ready_async()
+    pub fn try_take_ready(&self)->Option<IocpEvent>{
+        let (token,completion)=self.ops.try_take_ready_async()?;
+        let (direction,received)=lock(&self.state).finished.remove(&token)
+            .expect("kernel metadata published before acknowledgement");
+        Some(IocpEvent{token,direction,completion,received})
     }
     pub fn stats(&self)->OperationStats{self.ops.stats()}
     pub fn pending_kernel(&self)->usize{lock(&self.state).inflight.len()}
