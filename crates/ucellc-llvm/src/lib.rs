@@ -4,10 +4,10 @@
 //! stackless budget/yield continuation ABI. Actor/async are rejected.
 use std::collections::{HashMap,HashSet};
 use ucellc_mir::{
- lower_function,verify,BinaryOp,Instruction,MirFunction,Register,
+ lower_functions,verify,BinaryOp,Instruction,MirFunction,Register,
  Terminator,ValueType
 };
-use ucellc_parser::{Item,Program};
+use ucellc_parser::Program;
 
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct CodegenError(pub String);
@@ -156,20 +156,21 @@ impl Emitter{
     if signature.params.len()!=args.len(){
      return fail(format!("wrong number of arguments for {name}"));
     }
-    // Scalar Call MIR currently carries only i64 parameters/result.
-    // Rejected incompatible calls must never emit malformed i1/i64 IR.
-    if signature.result!=Some(ValueType::I64)||
-       signature.params.iter().any(|kind|*kind!=ValueType::I64){
-     return fail(format!("non-i64 signature for {name} requires typed Call MIR"));
+    let result=signature.result
+     .ok_or_else(||CodegenError(format!("unit call target cannot be expression: {name}")))?;
+    if ir.register_types.get(dest.0)!=Some(&result){
+     return fail(format!("incorrect return type in call to {name}"));
     }
-    if args.iter().any(|reg|
-       ir.register_types.get(reg.0)!=Some(&ValueType::I64)){
-     return fail(format!("incorrect argument type in call to {name}"));
+    for (reg,expected) in args.iter().zip(signature.params.iter()){
+     if ir.register_types.get(reg.0)!=Some(expected){
+      return fail(format!("incorrect argument type in call to {name}"));
+     }
     }
-    let values=args.iter().map(|reg|format!("i64 {}",Self::register(*reg)))
+    let values=args.iter().zip(signature.params.iter())
+     .map(|(reg,kind)|format!("{} {}",ty(kind),Self::register(*reg)))
      .collect::<Vec<_>>().join(", ");
-    self.line(format!("{} = call i64 @{}({values})",
-     Self::register(*dest),symbol(name)?));
+    self.line(format!("{} = call {} @{}({values})",
+     Self::register(*dest),ty(&result),symbol(name)?));
    }
    Instruction::PollBudget=>{
     // A finite per-call loop budget is enforced even without stackless
@@ -238,24 +239,18 @@ impl Emitter{
 /// Complete scalar .cer -> AST -> typed MIR -> LLVM textual IR path.
 /// Actual native binary generation remains delegated to clang.
 pub fn emit_ir(program:&Program)->Result<String>{
+ let functions=lower_functions(program)
+  .map_err(|error|CodegenError(error.message))?;
  let mut signatures=HashMap::new();
- let mut functions=Vec::new();
  let mut unique=HashSet::new();
- for item in &program.items{
-  match item{
-   Item::Function(f)=>{
-    if !unique.insert(f.name.clone()){return fail("duplicate function");}
-    symbol(&f.name)?;
-    let lowered=lower_function(f).map_err(|e|CodegenError(e.message))?;
-    signatures.insert(f.name.clone(),Signature{
-     params:lowered.parameter_slots.iter()
-      .map(|slot|lowered.slots[slot.0]).collect(),
-     result:lowered.result,
-    });
-    functions.push(lowered);
-   }
-   Item::Actor(_)=>return fail("Actor lowering requires native guest handler ABI"),
-  }
+ for function in &functions{
+  if !unique.insert(function.name.clone()){return fail("duplicate function");}
+  symbol(&function.name)?;
+  signatures.insert(function.name.clone(),Signature{
+   params:function.parameter_slots.iter()
+    .map(|slot|function.slots[slot.0]).collect(),
+   result:function.result,
+  });
  }
  let Some(main)=functions.iter().find(|f|f.name=="main") else{
   return fail("missing main function");
@@ -334,5 +329,16 @@ mod tests{
  fn rejects_boolean_callee_when_scalar_call_mir_is_untyped_i64(){
   let program=parse("fn invert(flag:bool)->bool { return !flag; } fn main()->i64 { return invert(1); }").unwrap();
   assert!(emit_ir(&program).is_err());
+ }
+
+ #[test]
+ fn typed_calls_emit_exact_boolean_and_unsigned_llvm_signatures(){
+  let a=parse("fn invert(flag:bool)->bool { return !flag; } fn main()->bool { return invert(true); }").unwrap();
+  let llvm=emit_ir(&a).unwrap();
+  assert!(llvm.contains("call i1 @ucell_invert(i1 %r"));
+  let b=parse("fn twice(n:u64)->u64 { return n+n; } fn main()->u64 { return twice(3); }").unwrap();
+  let llvm=emit_ir(&b).unwrap();
+  assert!(llvm.contains("call i64 @ucell_twice(i64 %r"));
+  assert!(llvm.contains("define i64 @ucell_twice(i64 %arg0)"));
  }
 }
