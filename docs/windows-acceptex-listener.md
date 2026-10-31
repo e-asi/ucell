@@ -21,7 +21,10 @@ the transport without waiting for the remote side's first data.
 
 The listener enforces a quota across BOTH outstanding kernel requests
 and ready-but-unclaimed connected sockets. Completion publication and
-admission quota checks share one mutex. An immediate AcceptEx success
+admission quota checks share one mutex. A dedicated Host listener can
+call `replenish(target_posted)` after claiming a socket; it refills
+the pending AcceptEx backlog up to its target, but never breaches the
+global posted+ready capacity. An immediate AcceptEx success
 or `WSA_IO_PENDING` is still *not* final completion; only a
 `GetQueuedCompletionStatus` packet authorizes releasing the native
 OVERLAPPED address buffer.
