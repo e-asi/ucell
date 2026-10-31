@@ -22,3 +22,8 @@ empty call book and zero-deadline configuration. No compilation or tests
 have been executed, in keeping with the source-only development policy.
 This is process-local resource protection, not remote authentication
 or durable delivery proof.
+
+If one socket read completes an old partial frame and starts another,
+the newer frame gets a fresh absolute timer; a completed frame never
+borrows a stale earlier frame's timeout. A deterministic source test
+covers completion, coalesced next-frame prefix, and trickled bytes.
