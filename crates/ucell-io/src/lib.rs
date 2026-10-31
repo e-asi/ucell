@@ -6,6 +6,8 @@ use std::panic::{catch_unwind,AssertUnwindSafe};
 use std::sync::{Arc,Condvar,Mutex,MutexGuard};
 use std::time::{Duration,Instant};
 use ucell_lifecycle::{ImagePin,PinnedResource,RetainReason};
+#[cfg(windows)]
+pub mod windows_iocp;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct OpToken{pub slot:u64,pub generation:u64}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
