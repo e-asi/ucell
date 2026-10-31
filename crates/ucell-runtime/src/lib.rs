@@ -96,6 +96,8 @@ struct MailboxState<M> {
     // Set together with dequeue, cleared together with handler outcome.
     running: bool,
     exit_published: bool,
+    // Exit must await all native destructor/drop paths, not only handler.
+    draining: usize,
     watchers: Vec<SyncSender<ActorExit>>,
 }
 
@@ -103,7 +105,8 @@ struct MailboxState<M> {
 fn take_exit_watchers<M>(
     state: &mut MailboxState<M>, id: ActorId
 ) -> Option<(ActorExit, Vec<SyncSender<ActorExit>>)> {
-    if !state.closed || state.running || state.exit_published { return None; }
+    if !state.closed || state.running || state.draining!=0 ||
+       state.exit_published { return None; }
     let reason = state.stop_reason?;
     state.exit_published = true;
     Some((ActorExit { id, reason }, std::mem::take(&mut state.watchers)))
@@ -124,6 +127,17 @@ fn publish_exit(notices: Option<(ActorExit, Vec<SyncSender<ActorExit>>)>) {
 struct Mailbox<M> {
     state: Mutex<MailboxState<M>>,
     capacity: usize,
+}
+/// A concurrent close and terminating handler may drain independently.
+/// Only the final completed drain may issue a one-shot terminal notice.
+fn finish_drain<M>(mailbox:&Mailbox<M>,id:ActorId) {
+    let notices={
+        let mut state=lock(&mailbox.state);
+        debug_assert!(state.draining>0);
+        state.draining-=1;
+        take_exit_watchers(&mut state,id)
+    };
+    publish_exit(notices);
 }
 
 struct ActorTask<M, F> {
@@ -166,7 +180,7 @@ where
             // Atomically clear 'running', record the termination reason
             // and collect watchers. This prevents close() from publishing
             // an exit while a handler is still on the stack.
-            let (closed, abandoned, notices) = {
+            let (closed, abandoned) = {
                 let mut state = lock(&self.mailbox.state);
                 state.running = false;
                 match result {
@@ -186,16 +200,19 @@ where
                 }
                 let abandoned = if state.closed {
                     state.scheduled = false;
+                    state.draining+=1;
                     std::mem::take(&mut state.messages)
                 } else { VecDeque::new() };
-                let notices = take_exit_watchers(&mut state, self.id);
-                (state.closed, abandoned, notices)
+                (state.closed, abandoned)
             };
-            // Native destructors and observer notifications never run
-            // while holding a mailbox/handler lock.
+            // Native destructors and watcher delivery never run inside
+            // the mailbox or handler mutex. A concurrent close() may
+            // still be dropping its own abandoned messages.
             drop(abandoned);
-            publish_exit(notices);
-            if closed { return false; }
+            if closed {
+                finish_drain(&self.mailbox,self.id);
+                return false;
+            }
         }
         let mut state = lock(&self.mailbox.state);
         if state.messages.is_empty() || state.closed {
@@ -238,7 +255,7 @@ impl<M: Send + 'static> ActorRef<M> {
     /// returned. Supervisors must use this before publishing a replacement.
     pub fn is_quiescent(&self) -> bool {
         let state = lock(&self.mailbox.state);
-        state.closed && !state.running
+        state.exit_published
     }
     /// Subscribe a bounded one-shot exit notification. Registering after
     /// termination delivers the event immediately, without a lost-exit gap.
@@ -276,22 +293,21 @@ impl<M: Send + 'static> ActorRef<M> {
     /// messages. The already executing handler (if any) is NOT interrupted.
     /// Returns false if another stop path already closed the Actor.
     pub fn close(&self) -> bool {
-        let (changed, abandoned, notices) = {
+        let (changed, abandoned) = {
             let mut state = lock(&self.mailbox.state);
             if state.closed {
-                (false, VecDeque::new(), None)
+                (false, VecDeque::new())
             } else {
                 state.closed = true;
                 state.scheduled = false;
                 state.stop_reason = Some(StopReason::ExplicitClose);
-                let abandoned = std::mem::take(&mut state.messages);
-                let notices = take_exit_watchers(&mut state,self.id);
-                (true, abandoned, notices)
+                state.draining+=1;
+                (true, std::mem::take(&mut state.messages))
             }
         };
-        // Do not drop native callback captures under the Actor mailbox lock.
+        // Drop queued resources before a supervisor can observe exit.
         drop(abandoned);
-        publish_exit(notices);
+        if changed { finish_drain(&self.mailbox,self.id); }
         changed
     }
     /// Admission is serialized with the mailbox lock, and scheduler queue
@@ -349,6 +365,7 @@ impl Runtime {
                 stop_reason: None,
                 running: false,
                 exit_published: false,
+                draining: 0,
                 watchers: Vec::new(),
             }),
             capacity,
@@ -613,5 +630,50 @@ mod tests {
         for rx in receivers {
             assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().id,actor.id());
         }
+    }
+
+    #[test]
+    fn exit_watch_never_precedes_abandoned_message_destructors() {
+        use std::sync::atomic::{AtomicBool,Ordering};
+        struct SlowDrop(Arc<AtomicBool>,Arc<AtomicBool>);
+        impl Drop for SlowDrop {
+            fn drop(&mut self) {
+                self.0.store(true,Ordering::Release);
+                while !self.1.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+        let runtime=Runtime::new(1,1).unwrap();
+        let (busy_tx,busy_rx)=mpsc::sync_channel(1);
+        let (allow_tx,allow_rx)=mpsc::sync_channel(1);
+        let blocker=runtime.spawn(1,move|_:(),_|{
+            busy_tx.send(()).unwrap();
+            allow_rx.recv().unwrap();
+            ActorDecision::Continue
+        }).unwrap();
+        blocker.try_send(()).unwrap();
+        busy_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // A single worker cannot dequeue this second Actor's message.
+        let actor=runtime.spawn(2,|_:SlowDrop,_|ActorDecision::Continue).unwrap();
+        let started=Arc::new(AtomicBool::new(false));
+        let release=Arc::new(AtomicBool::new(false));
+        actor.try_send(SlowDrop(Arc::clone(&started),Arc::clone(&release))).unwrap();
+        let (event_tx,event_rx)=mpsc::sync_channel(1);
+        actor.watch_exit(event_tx).unwrap();
+        let other=actor.clone();
+        let closer=thread::spawn(move||other.close());
+        let until=Instant::now()+Duration::from_secs(3);
+        while !started.load(Ordering::Acquire){
+            assert!(Instant::now()<until);thread::yield_now();
+        }
+        assert!(!actor.is_quiescent());
+        assert!(matches!(event_rx.try_recv(),Err(mpsc::TryRecvError::Empty)));
+        release.store(true,Ordering::Release);
+        assert!(closer.join().unwrap());
+        assert_eq!(event_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            ActorExit{id:actor.id(),reason:StopReason::ExplicitClose});
+        assert!(actor.is_quiescent());
+        allow_tx.send(()).unwrap();
     }
 }
