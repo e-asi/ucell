@@ -39,6 +39,7 @@ const REPLAY_BYTES:usize=4*1024*1024;
 const MAX_CACHED_REPLY:usize=128*1024;
 struct CachedReply{
  fingerprint:[u8;32],
+ execution_schema:u32,
  response:Option<Value>,
  size:usize,
 }
@@ -51,13 +52,16 @@ impl ReplayWindow{
  fn new()->Self{
   Self{entries:HashMap::new(),order:VecDeque::new(),bytes:0}
  }
- fn lookup(&self,id:u128,fingerprint:&[u8;32])->Option<Result<Value,GuestError>>{
+ fn lookup(&self,id:u128,fingerprint:&[u8;32])
+  ->Option<Result<(u32,Value),GuestError>>{
   self.entries.get(&id).map(|entry|{
    if &entry.fingerprint!=fingerprint{return Err(GuestError::ReplayConflict);}
-   entry.response.clone().ok_or(GuestError::ReplayResultUnavailable)
+   entry.response.clone().map(|value|(entry.execution_schema,value))
+    .ok_or(GuestError::ReplayResultUnavailable)
   })
  }
- fn remember(&mut self,id:u128,fingerprint:[u8;32],result:&Value,encoded_size:usize){
+ fn remember(&mut self,id:u128,fingerprint:[u8;32],result:&Value,
+  encoded_size:usize,execution_schema:u32){
   if id==0{return;} // Fire-and-forget messages are deliberately not deduplicated.
   let cacheable=encoded_size<=MAX_CACHED_REPLY;
   let cost=if cacheable{encoded_size}else{0};
@@ -71,7 +75,8 @@ impl ReplayWindow{
   self.bytes+=cost;
   self.order.push_back(id);
   self.entries.insert(id,CachedReply{
-   fingerprint,response:cacheable.then(||result.clone()),size:cost,
+   fingerprint,execution_schema,
+   response:cacheable.then(||result.clone()),size:cost,
   });
  }
 }
@@ -162,7 +167,10 @@ impl ProgramCell{
     let bytes=ucell_wire::encode(wire).map_err(GuestError::Wire)?;
     let fingerprint:[u8;32]=Sha256::digest(&bytes).into();
     if let Some(cached)=cell.replay.lookup(wire.request_id,&fingerprint){
-     return cached.map(|value|(execution_version,value));
+     // Replayed results keep the execution version at the ORIGINAL
+     // commit. A current V2 Actor can replay a V1 cached result without
+     // spuriously adapting that already-V1 result as if it were V2.
+     return cached;
     }
     Some((wire.request_id,fingerprint))
    }
@@ -193,7 +201,7 @@ impl ProgramCell{
   cell.value=committed;
   cell.revision=next_revision;
   if let (Some((id,digest)),Some(size))=(fingerprint,encoded_response){
-   cell.replay.remember(id,digest,&response,size);
+   cell.replay.remember(id,digest,&response,size,execution_version);
   }
   Ok((execution_version,response))
  }
@@ -518,6 +526,16 @@ mod tests{
    *counter=counter.checked_add(*delta).ok_or(GuestError::Rejected)?;
    Ok(Value::I64(*counter))
   }).unwrap())
+ }
+ #[test]
+ fn cached_replay_preserves_original_schema_identity_across_migration(){
+  let mut replay=ReplayWindow::new();
+  let digest=[7u8;32];
+  replay.remember(12345,digest,&Value::I64(31),9,1);
+  assert_eq!(replay.lookup(12345,&digest),
+   Some(Ok((1,Value::I64(31)))));
+  assert_eq!(replay.lookup(12345,&[8u8;32]),
+   Some(Err(GuestError::ReplayConflict)));
  }
  #[test]
  fn actual_schema_version_is_captured_at_handler_dispatch(){
