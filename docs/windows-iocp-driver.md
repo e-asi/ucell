@@ -162,10 +162,14 @@ Key constraints:
 - The default Mio EchoServer, wire RPC clients and read reactor
   are not switched to IOCP. This is the first concrete Windows
   **full-duplex TCP send/receive** transport source implementation.
-- No Windows IOCP AcceptEx listener yet. Incoming TCP connections
-  must still be accepted elsewhere and registered as TcpStream.
-  Socket reuse/transfer policies, TLS, whole-network-driver
-  integration and performance measurements remain pending.
+- A Windows AcceptEx listener source prototype now exists separately
+  in `windows_acceptex.rs`, with its own completion port, dynamically
+  looked-up AcceptEx entry point, bounded pre-post/replenishment and
+  explicit transfer of accepted sockets via `register_owned`.
+  See `docs/windows-acceptex-listener.md`. A unified one-IOCP
+  accept/read/write server with autonomous Host scheduling, socket
+  reuse/transfer policy, TLS, whole-network-driver integration and
+  performance measurements remains incomplete.
 - Production-grade callback/worker cancellation, kernel error
   injection, HANDLE exhaustion, long-running soak, mixed-completion
   ordering, performance tuning and release unloading must be verified.
