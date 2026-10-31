@@ -8,6 +8,7 @@ use std::io;
 use ucell_lifecycle::PinnedResource;
 use ucell_runtime::{ActorRef,SendError};
 use crate::linux_epoll::{EpollReady,EpollToken,EpollError,EpollReactor};
+use crate::linux_stream::{EpollIoTurn,ReadTurn,FlushReport};
 
 pub enum EpollForwardError<M>{
     NoNativePin,
@@ -38,6 +39,26 @@ where M:Send+'static,
       F:FnOnce(EpollToken,bool,bool,bool,bool)->M,
 {
     let message=event.dispatch(map).map_err(|reason|match reason{
+        EpollError::NoNativePin=>EpollForwardError::NoNativePin,
+        EpollError::CallbackPanicked=>EpollForwardError::CallbackPanicked,
+    })?;
+    actor.try_send(message).map_err(EpollForwardError::Admission)
+}
+/// Forward a completed bounded nonblocking TCP read/write turn as
+/// ONE CodeImage-pinned Actor mailbox message. The received bytes and
+/// partial-write status must not escape the pinned event unguarded.
+pub fn forward_io_turn<M,F>(
+    turn:EpollIoTurn,
+    actor:&ActorRef<PinnedResource<M>>,
+    map:F
+)->Result<(),EpollForwardError<M>>
+where M:Send+'static,
+      F:FnOnce(
+          EpollToken,bool,bool,bool,ReadTurn,
+          Option<FlushReport>,Option<io::Error>
+      )->M,
+{
+    let message=turn.dispatch(map).map_err(|reason|match reason{
         EpollError::NoNativePin=>EpollForwardError::NoNativePin,
         EpollError::CallbackPanicked=>EpollForwardError::CallbackPanicked,
     })?;
