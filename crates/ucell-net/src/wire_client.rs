@@ -28,6 +28,9 @@ pub struct ClientLimits{
  pub command_capacity:usize,
  pub max_queued_write_bytes:usize,
  pub connect_timeout:Duration,
+ /// Maximum absolute age of a partially received Wire reply.
+ /// Byte trickling does not refresh this deadline.
+ pub partial_reply_timeout:Duration,
  pub allow_unauthenticated_remote:bool,
 }
 impl Default for ClientLimits{
@@ -35,6 +38,7 @@ impl Default for ClientLimits{
   max_pending_calls:1024,command_capacity:1024,
   max_queued_write_bytes:16*1024*1024,
   connect_timeout:Duration::from_secs(5),
+  partial_reply_timeout:Duration::from_secs(10),
   allow_unauthenticated_remote:false,
  }}
 }
@@ -176,7 +180,8 @@ impl WireClient{
  /// calls and socket reads/writes are driven by ONE nonblocking worker.
  pub fn connect<A:ToSocketAddrs>(address:A,limits:ClientLimits)->io::Result<Self>{
   if limits.max_pending_calls==0||limits.command_capacity==0||
-   limits.max_queued_write_bytes==0||limits.connect_timeout.is_zero(){
+   limits.max_queued_write_bytes==0||limits.connect_timeout.is_zero()||
+    limits.partial_reply_timeout.is_zero(){
    return Err(io::Error::new(io::ErrorKind::InvalidInput,"invalid RPC client limits"));
   }
   let addr:SocketAddr=address.to_socket_addrs()?.next().ok_or_else(||
@@ -202,7 +207,7 @@ impl WireClient{
   });
   let worker_shared=Arc::clone(&shared);
   let worker=thread::spawn(move||run(poll,socket,rx,worker_shared,ready_tx,
-   limits.connect_timeout));
+   limits.connect_timeout,limits.partial_reply_timeout));
   let mut client=Self{
    handle:ClientHandle{shared},worker:Some(worker)
   };
@@ -257,11 +262,13 @@ fn prune_unsent(
 fn run(
  mut poll:Poll,mut socket:TcpStream,rx:Receiver<SendCommand>,
  shared:Arc<Shared>,ready_tx:SyncSender<io::Result<()>>,
- connect_timeout:Duration
+ connect_timeout:Duration,partial_reply_timeout:Duration
 ){
  let mut events=Events::with_capacity(128);
  let mut pending=VecDeque::<SendCommand>::new();
  let mut decoder=ReplyDecoder::new();
+ // Absolute age since first incomplete reply, NOT last byte activity.
+ let mut partial_reply_started:Option<Instant>=None;
  let mut connected=false;
  let mut writable=true; // connecting socket needs WRITABLE initially
  let started=Instant::now();
@@ -278,6 +285,9 @@ fn run(
    break;
   }
   let now=Instant::now();
+  if partial_reply_started.is_some_and(|since|
+   now.duration_since(since)>=partial_reply_timeout
+  ){fatal=true;break;}
   if shared.book.expire(now)>0{
    shared.prune_epoch.fetch_add(1,Ordering::Release);
   }
@@ -361,6 +371,8 @@ fn run(
       used+=n;
       match decoder.feed(&buffer[..n]){
        Ok(replies)=>{
+        if decoder.is_idle(){partial_reply_started=None;}
+        else{partial_reply_started.get_or_insert_with(Instant::now);}
         for reply in replies{
          match shared.book.complete(reply,Instant::now()){
           Ok(())|Err(CallError::UnknownRequest)|Err(CallError::Expired)=>{},
@@ -393,7 +405,17 @@ fn run(
   }else if !connected{
    Some(connect_timeout.saturating_sub(started.elapsed()))
   }else{
-   shared.book.next_deadline().map(|t|t.saturating_duration_since(now))
+   let call_delay=shared.book.next_deadline()
+    .map(|deadline|deadline.saturating_duration_since(now));
+   let reply_delay=partial_reply_started.map(|since|
+    partial_reply_timeout.saturating_sub(now.duration_since(since))
+   );
+   match (call_delay,reply_delay){
+    (Some(call),Some(reply))=>Some(call.min(reply)),
+    (Some(call),None)=>Some(call),
+    (None,Some(reply))=>Some(reply),
+    (None,None)=>None,
+   }
   };
   match poll.poll(&mut events,timeout){
    Ok(())=>{},
@@ -613,6 +635,42 @@ mod tests{
   assert_eq!(client.pending_calls(),0);
   assert!(!client.handle().is_stopped());
   client.shutdown();server.shutdown();
+ }
+ #[test]
+ fn incomplete_reply_expires_even_when_no_call_is_pending(){
+  let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+  let addr=listener.local_addr().unwrap();
+  let (tx,rx)=mpsc::sync_channel(1);
+  let peer=thread::spawn(move||{
+   let (mut socket,_)=listener.accept().unwrap();
+   socket.write_all(&128u32.to_le_bytes()).unwrap();
+   tx.send(()).unwrap();
+   socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+   let mut byte=[0u8;1];
+   let _=socket.read(&mut byte);
+  });
+  let mut client=WireClient::connect(addr,ClientLimits{
+   partial_reply_timeout:Duration::from_millis(50),
+   ..ClientLimits::default()
+  }).unwrap();
+  rx.recv_timeout(Duration::from_secs(2)).unwrap();
+  let until=Instant::now()+Duration::from_secs(2);
+  while !client.handle().is_stopped()&&Instant::now()<until{
+   thread::sleep(Duration::from_millis(10));
+  }
+  assert!(client.handle().is_stopped(),"stalled reply must close client");
+  assert_eq!(client.pending_calls(),0);
+  assert_eq!(client.handle().pending_write_bytes(),0);
+  client.shutdown();
+  peer.join().unwrap();
+ }
+ #[test]
+ fn rejects_zero_partial_reply_deadline(){
+  let error=WireClient::connect("127.0.0.1:9",ClientLimits{
+   partial_reply_timeout:Duration::ZERO,
+   ..ClientLimits::default()
+  }).err().expect("must reject zero deadline before network access");
+  assert_eq!(error.kind(),io::ErrorKind::InvalidInput);
  }
  #[test]
  fn remote_plaintext_requires_explicit_unsafe_opt_in(){
