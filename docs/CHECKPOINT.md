@@ -1213,3 +1213,50 @@ This milestone is NOT a verified or production-ready implementation.
   network transport. No target compilation, tests, CI, OS stress,
   benchmarks, throughput comparisons or formal native unload proof
   were executed.
+
+## Windows IOCP full-duplex WSARecv and per-socket concurrency — source milestone
+
+- The Windows IOCP transport now implements real `WSARecv` as well
+  as `WSASend`, both sharing one completion port and one
+  generation-tagged `OperationTable`. `IocpTransport` aliases the
+  preexisting `IocpWriter` name during the source API transition.
+- Added `begin_async_receive_pinned(capacity,pin)`: the operation
+  slot records the receive byte limit and original CodeImage without
+  making a second copy of the kernel-writable buffer. Send bytes
+  remain immutable `KernelBuffer`; each native WSARecv context
+  owns exactly one writable, heap-stable `Box<[u8]>` and its
+  flags/OVERLAPPED inside UnsafeCell. No Rust shared reference
+  aliases a kernel-writable region.
+- A definitive GQCS packet now records direction plus owned
+  receive bytes before publishing the final operation-table ack.
+  `try_take_ready()` returns typed `IocpEvent { token, direction,
+  completion, received }`; `IocpEvent::dispatch` runs the mapper
+  while retaining the original CodeImage pin and wraps its result
+  in `PinnedResource<R>`.
+- Shutdown drain and `DrainFailure` preserve the entire typed
+  IocpEvent (including receive payload) rather than dropping
+  received data on OS errors. `OperationTable::wait_for_ready_signal`
+  allows the IOCP management thread to await events without
+  stealing token metadata needed to assemble these results.
+- Socket-local ordering: at most one in-flight WSASend and one
+  in-flight WSARecv per socket, while different sockets can submit
+  concurrently. Both admission lanes clear only after a definitive
+  OS completion or synchronous rejection.
+- Connection close: `close_socket` seals a socket for admission
+  and requests cancellation for all outstanding operations. It
+  does NOT free the socket or native buffers until final GQCS
+  acknowledgement. Existing `unregister` semantics are unchanged
+  (admission removal without proactively canceling accepted work).
+- Windows-only regression SOURCES cover concurrent send/receive
+  on one socket, receive payload delivery to a typed Actor mailbox,
+  zero-length successful receive as EOF, cancellation race,
+  direction-specific bounds, per-socket duplicate receive
+  rejection, and connection-close fencing.
+- Design: docs/windows-iocp-driver.md,
+  docs/io-async-completion-lifecycle.md.
+  All changes continue on feature/runtime-s0, with no new branches.
+- Not complete: Windows AcceptEx / native accept loop, integration
+  as EchoServer/Wire default, Linux kernel-native async driver,
+  real scheduler-backed completion dispatch, and measured IOCP
+  performance. No source build, Windows execution, tests,
+  benchmarks, CI or native DSO safety verification performed.
