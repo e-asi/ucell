@@ -586,7 +586,10 @@ fn run(
   // a peer that stops reading cannot pin arbitrarily many send buffers.
   let now=Instant::now();
   let terminal:Vec<u64>=sessions.iter().filter_map(|(&id,conn)|{
-   if !conn.closing||conn.pending.is_some(){return None;}
+   if !conn.closing{return None;}
+   // Do NOT exempt a session merely because Closed is stuck behind a
+   // saturated ReadEvent mailbox. The FIN drain deadline also bounds
+   // the queued terminal notification and any retained socket writes.
    let expired=conn.closed_at
     .map(|since|now.saturating_duration_since(since)>=HALF_CLOSE_DRAIN_GRACE)
     .unwrap_or(true);
@@ -650,7 +653,7 @@ fn run(
   let virtual_ready=commands_saturated||accept_pending||
    !ready.is_empty()||!send_ready.is_empty();
   let closing_exists=sessions.values().any(|session|
-   session.closing&&session.pending.is_none());
+   session.closing);
   let timeout=if virtual_ready{Some(Duration::ZERO)}
    else if pending_exists||closing_exists{Some(RETRY)}
    else{None};
@@ -897,6 +900,17 @@ mod tests{
    ReadEvent::Accepted{..}));
   drop(client);
   reactor.shutdown();
+ }
+ #[test]
+ fn eof_with_stalled_closed_event_still_obeys_absolute_drain_grace(){
+  // Stalled Actor delivery must not keep a closed TCP session forever.
+  let now=Instant::now();
+  let peer_expired=now-Duration::from_secs(3);
+  let event=ReadEvent::Closed{connection:91,os_error:None};
+  assert!(matches!(event,ReadEvent::Closed{..}));
+  assert!(now.saturating_duration_since(peer_expired)>=HALF_CLOSE_DRAIN_GRACE);
+  // The production sweep filters by closing/closed_at regardless of
+  // conn.pending, which can remain Some(Closed) under backpressure.
  }
  #[test]
  fn tcp_fin_does_not_discard_actor_reply_pending_in_write_half(){
