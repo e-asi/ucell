@@ -105,6 +105,20 @@ pub struct IocpWriter{
     max_sockets:usize,
     max_send_bytes:usize,
 }
+/// A transient IOCP wait error must not discard already delivered
+/// completion capabilities. The Host still owns every pinned result
+/// and can dispatch it before retrying the incomplete drain.
+pub struct DrainFailure{
+    pub completed:Vec<(OpToken,ConfirmedCompletion)>,
+    pub error:io::Error,
+}
+impl std::fmt::Debug for DrainFailure{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.debug_struct("DrainFailure")
+            .field("completed_count",&self.completed.len())
+            .field("error",&self.error).finish()
+    }
+}
 
 // A Windows HANDLE is a process-local opaque value. Access to all
 // mutable driver state is serialized by the Mutex; every SendContext
@@ -328,7 +342,7 @@ impl IocpWriter{
     /// triggers the documented fail-closed context retention.
     pub fn drain_until(
         &self,timeout:Duration
-    )->io::Result<(Vec<(OpToken,ConfirmedCompletion)>,bool)>{
+    )->Result<(Vec<(OpToken,ConfirmedCompletion)>,bool),DrainFailure>{
         self.stop();
         let began=Instant::now();
         let mut completed=Vec::new();
@@ -340,7 +354,11 @@ impl IocpWriter{
             let left=timeout.saturating_sub(began.elapsed());
             if left.is_zero(){return Ok((completed,false));}
             if self.pending_kernel()!=0{
-                if !self.poll_kernel(left)?{return Ok((completed,false));}
+                match self.poll_kernel(left){
+                    Ok(true)=>{},
+                    Ok(false)=>return Ok((completed,false)),
+                    Err(error)=>return Err(DrainFailure{completed,error}),
+                }
             }else if let Some(ready)=self.ops.wait_ready_async(left){
                 completed.push(ready);
             }else{return Ok((completed,false));}
