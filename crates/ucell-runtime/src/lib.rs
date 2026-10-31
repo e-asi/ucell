@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc::{SyncSender,TrySendError}};
 use ucell_scheduler::{Runnable, Scheduler, SchedulerHandle};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -34,6 +34,18 @@ pub enum StopReason {
     Panicked,
     ExplicitClose,
 }
+
+/// Notification issued only after a closed Actor has NO executing handler.
+/// An OS thread panic/abort or unsafe native callback is not recoverable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActorExit {
+    pub id: ActorId,
+    pub reason: StopReason,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitorError { Capacity }
+const MAX_EXIT_WATCHERS: usize = 1024;
+
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActorContext {
@@ -81,6 +93,32 @@ struct MailboxState<M> {
     closed: bool,
     processed: u64,
     stop_reason: Option<StopReason>,
+    // Set together with dequeue, cleared together with handler outcome.
+    running: bool,
+    exit_published: bool,
+    watchers: Vec<SyncSender<ActorExit>>,
+}
+
+/// Drain observers under the mailbox lock; deliver outside of it.
+fn take_exit_watchers<M>(
+    state: &mut MailboxState<M>, id: ActorId
+) -> Option<(ActorExit, Vec<SyncSender<ActorExit>>)> {
+    if !state.closed || state.running || state.exit_published { return None; }
+    let reason = state.stop_reason?;
+    state.exit_published = true;
+    Some((ActorExit { id, reason }, std::mem::take(&mut state.watchers)))
+}
+fn publish_exit(notices: Option<(ActorExit, Vec<SyncSender<ActorExit>>)>) {
+    if let Some((event, watchers)) = notices {
+        // Coalesced bounded channels can be full: the supervisor also
+        // inspects durable child status after every wakeup.
+        for watcher in watchers {
+            match watcher.try_send(event) {
+                Ok(()) | Err(TrySendError::Full(_)) |
+                Err(TrySendError::Disconnected(_)) => {},
+            }
+        }
+    }
 }
 
 struct Mailbox<M> {
@@ -92,27 +130,6 @@ struct ActorTask<M, F> {
     mailbox: Arc<Mailbox<M>>,
     handler: Mutex<F>,
     id: ActorId,
-}
-
-impl<M, F> ActorTask<M, F>
-where
-    M: Send + 'static,
-    F: FnMut(M, &ActorContext) -> ActorDecision + Send + 'static,
-{
-    fn terminate(&self, reason: StopReason) {
-        let abandoned = {
-            let mut state = lock(&self.mailbox.state);
-            if !state.closed {
-                state.closed = true;
-                state.stop_reason = Some(reason);
-            }
-            state.scheduled = false;
-            std::mem::take(&mut state.messages)
-        };
-        // Message Drop may release signed native CodeImage pins, invoke
-        // guest destructors or reenter the runtime: never under mailbox lock.
-        drop(abandoned);
-    }
 }
 
 impl<M, F> Runnable for ActorTask<M, F>
@@ -129,7 +146,10 @@ where
                     return false;
                 }
                 match state.messages.pop_front() {
-                    Some(message) => message,
+                    Some(message) => {
+                        state.running = true;
+                        message
+                    },
                     None => {
                         state.scheduled = false;
                         return false;
@@ -143,21 +163,39 @@ where
                 let mut handler = lock(&self.handler);
                 catch_unwind(AssertUnwindSafe(|| (*handler)(message, &ActorContext { id: self.id })))
             };
-            match result {
-                Ok(decision) => {
-                    let mut state = lock(&self.mailbox.state);
-                    state.processed += 1;
-                    if decision == ActorDecision::Stop {
-                        drop(state);
-                        self.terminate(StopReason::HandlerStopped);
-                        return false;
+            // Atomically clear 'running', record the termination reason
+            // and collect watchers. This prevents close() from publishing
+            // an exit while a handler is still on the stack.
+            let (closed, abandoned, notices) = {
+                let mut state = lock(&self.mailbox.state);
+                state.running = false;
+                match result {
+                    Ok(decision) => {
+                        state.processed = state.processed.saturating_add(1);
+                        if decision == ActorDecision::Stop && !state.closed {
+                            state.closed = true;
+                            state.stop_reason = Some(StopReason::HandlerStopped);
+                        }
+                    }
+                    Err(_) => {
+                        if !state.closed {
+                            state.closed = true;
+                            state.stop_reason = Some(StopReason::Panicked);
+                        }
                     }
                 }
-                Err(_) => {
-                    self.terminate(StopReason::Panicked);
-                    return false;
-                }
-            }
+                let abandoned = if state.closed {
+                    state.scheduled = false;
+                    std::mem::take(&mut state.messages)
+                } else { VecDeque::new() };
+                let notices = take_exit_watchers(&mut state, self.id);
+                (state.closed, abandoned, notices)
+            };
+            // Native destructors and observer notifications never run
+            // while holding a mailbox/handler lock.
+            drop(abandoned);
+            publish_exit(notices);
+            if closed { return false; }
         }
         let mut state = lock(&self.mailbox.state);
         if state.messages.is_empty() || state.closed {
@@ -196,6 +234,34 @@ impl<M: Send + 'static> Clone for ActorRef<M> {
 }
 impl<M: Send + 'static> ActorRef<M> {
     pub fn id(&self) -> ActorId { self.id }
+    /// True only when the Actor is closed AND all handler execution has
+    /// returned. Supervisors must use this before publishing a replacement.
+    pub fn is_quiescent(&self) -> bool {
+        let state = lock(&self.mailbox.state);
+        state.closed && !state.running
+    }
+    /// Subscribe a bounded one-shot exit notification. Registering after
+    /// termination delivers the event immediately, without a lost-exit gap.
+    /// Notification delivery is nonblocking and may be coalesced if the
+    /// consumer's bounded channel is already full; status remains queryable.
+    pub fn watch_exit(&self, notify: SyncSender<ActorExit>) -> Result<(), MonitorError> {
+        let immediate = {
+            let mut state = lock(&self.mailbox.state);
+            if state.exit_published {
+                state.stop_reason.map(|reason|ActorExit{id:self.id,reason})
+            } else {
+                if state.watchers.len() >= MAX_EXIT_WATCHERS {
+                    return Err(MonitorError::Capacity);
+                }
+                state.watchers.push(notify.clone());
+                None
+            }
+        };
+        if let Some(event) = immediate {
+            let _ = notify.try_send(event);
+        }
+        Ok(())
+    }
     pub fn status(&self) -> ActorStatus {
         let state = lock(&self.mailbox.state);
         ActorStatus {
@@ -210,19 +276,22 @@ impl<M: Send + 'static> ActorRef<M> {
     /// messages. The already executing handler (if any) is NOT interrupted.
     /// Returns false if another stop path already closed the Actor.
     pub fn close(&self) -> bool {
-        let (changed, abandoned) = {
+        let (changed, abandoned, notices) = {
             let mut state = lock(&self.mailbox.state);
             if state.closed {
-                (false, VecDeque::new())
+                (false, VecDeque::new(), None)
             } else {
                 state.closed = true;
                 state.scheduled = false;
                 state.stop_reason = Some(StopReason::ExplicitClose);
-                (true, std::mem::take(&mut state.messages))
+                let abandoned = std::mem::take(&mut state.messages);
+                let notices = take_exit_watchers(&mut state,self.id);
+                (true, abandoned, notices)
             }
         };
         // Do not drop native callback captures under the Actor mailbox lock.
         drop(abandoned);
+        publish_exit(notices);
         changed
     }
     /// Admission is serialized with the mailbox lock, and scheduler queue
@@ -278,6 +347,9 @@ impl Runtime {
                 closed: false,
                 processed: 0,
                 stop_reason: None,
+                running: false,
+                exit_published: false,
+                watchers: Vec::new(),
             }),
             capacity,
         });
@@ -483,5 +555,63 @@ mod tests {
         assert_eq!(actor.try_send(()), Err(SendError::Closed(())));
         runtime.shutdown();
         assert_eq!(actor.try_send(()), Err(SendError::RuntimeStopped(())));
+    }
+
+    #[test]
+    fn exit_watch_reports_exactly_once_after_handler_returns() {
+        let runtime = Runtime::new(2, 1).unwrap();
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let actor = runtime.spawn(2, move |_: (), _| {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            ActorDecision::Continue
+        }).unwrap();
+        let (exit_tx, exit_rx) = mpsc::sync_channel(1);
+        actor.watch_exit(exit_tx).unwrap();
+        actor.try_send(()).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!actor.is_quiescent());
+        assert!(actor.close());
+        assert!(!actor.is_quiescent());
+        assert!(matches!(exit_rx.try_recv(),Err(mpsc::TryRecvError::Empty)));
+        release_tx.send(()).unwrap();
+        let event=exit_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(event,ActorExit{id:actor.id(),reason:StopReason::ExplicitClose});
+        assert!(actor.is_quiescent());
+        assert!(matches!(exit_rx.try_recv(),Err(mpsc::TryRecvError::Disconnected)));
+        let (late_tx, late_rx)=mpsc::sync_channel(1);
+        actor.watch_exit(late_tx).unwrap();
+        assert_eq!(late_rx.recv_timeout(Duration::from_secs(2)).unwrap(),event);
+    }
+
+    #[test]
+    fn exit_watch_reports_handler_panic_without_polling() {
+        let runtime=Runtime::new(1,1).unwrap();
+        let actor=runtime.spawn(1,|_:(),_| -> ActorDecision{panic!("boom")}).unwrap();
+        let (tx,rx)=mpsc::sync_channel(1);
+        actor.watch_exit(tx).unwrap();
+        actor.try_send(()).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            ActorExit{id:actor.id(),reason:StopReason::Panicked});
+        assert!(actor.is_quiescent());
+    }
+
+    #[test]
+    fn bounded_exit_watchers_do_not_grow_without_limit() {
+        let runtime=Runtime::new(1,1).unwrap();
+        let actor=runtime.spawn(1,|_:(),_|ActorDecision::Continue).unwrap();
+        let mut receivers=Vec::new();
+        for _ in 0..MAX_EXIT_WATCHERS {
+            let (tx,rx)=mpsc::sync_channel(1);
+            actor.watch_exit(tx).unwrap();
+            receivers.push(rx);
+        }
+        let (tx,_rx)=mpsc::sync_channel(1);
+        assert_eq!(actor.watch_exit(tx),Err(MonitorError::Capacity));
+        assert!(actor.close());
+        for rx in receivers {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().id,actor.id());
+        }
     }
 }
