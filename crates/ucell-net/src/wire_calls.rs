@@ -2,7 +2,7 @@
 //! No timer per request: one Host driver may call expire(now) using
 //! next_deadline(), with all pending request state stored in one table.
 use std::collections::HashMap;
-use std::sync::{Mutex,MutexGuard,mpsc::{self,Receiver,SyncSender,TryRecvError}};
+use std::sync::{Arc,Weak,Mutex,MutexGuard,mpsc::{self,Receiver,SyncSender,TryRecvError}};
 use std::time::{Instant,Duration};
 use crate::wire_replies::WireReply;
 
@@ -27,14 +27,22 @@ struct State{
  closed:bool,
 }
 pub struct WireCallBook{
- inner:Mutex<State>,
+ inner:Arc<Mutex<State>>,
  capacity:usize,
 }
 pub struct CallReceipt{
  pub request_id:u128,
  response:Receiver<Result<WireReply,CallError>>,
+ owner:Weak<Mutex<State>>,
+ drop_hook:Option<Box<dyn Fn()+Send+Sync+'static>>,
 }
 impl CallReceipt{
+ /// The network client installs a coalesced worker wakeup, so dropping
+ /// an unawaited receipt promptly reclaims unsent queued frames.
+ pub(crate) fn with_drop_hook<F>(mut self,notify:F)->Self
+ where F:Fn()+Send+Sync+'static{
+  self.drop_hook=Some(Box::new(notify));self
+ }
  pub fn try_result(&self)->Option<Result<WireReply,CallError>>{
   match self.response.try_recv(){
    Ok(message)=>Some(message),
@@ -47,6 +55,21 @@ impl CallReceipt{
    Ok(result)=>result,
    Err(mpsc::RecvTimeoutError::Timeout)=>Err(CallError::Expired),
    Err(mpsc::RecvTimeoutError::Disconnected)=>Err(CallError::Closed),
+  }
+ }
+}
+impl Drop for CallReceipt{
+ fn drop(&mut self){
+  let Some(owner)=self.owner.upgrade() else{return;};
+  let abandoned={
+   let mut state=lock(&owner);
+   state.pending.remove(&self.request_id)
+  };
+  // Destroy the owned sender (and notify the I/O worker) only AFTER
+  // releasing the book's mutex. Already-completed calls are untouched.
+  if abandoned.is_some(){
+   drop(abandoned);
+   if let Some(callback)=self.drop_hook.take(){callback();}
   }
  }
 }
@@ -72,9 +95,9 @@ impl WireCallBook{
  /// persistence adapters. Do not reuse a namespace across live clients.
  pub fn with_namespace(capacity:usize,namespace:u64)->Result<Self,CallError>{
   if capacity==0{return Err(CallError::Capacity);}
-  Ok(Self{capacity,inner:Mutex::new(State{
+  Ok(Self{capacity,inner:Arc::new(Mutex::new(State{
    namespace,next:1,pending:HashMap::new(),closed:false
-  })})
+  }))})
  }
  pub fn pending(&self)->usize{lock(&self.inner).pending.len()}
  /// Is the response still meaningful at this monotonic instant?
@@ -104,7 +127,8 @@ impl WireCallBook{
   state.pending.insert(id,Pending{
    actor_type_id,schema_version,deadline,result:tx
   });
-  Ok(CallReceipt{request_id:id,response:rx})
+  Ok(CallReceipt{request_id:id,response:rx,
+   owner:Arc::downgrade(&self.inner),drop_hook:None})
  }
  /// Deliver ONLY a reply whose identity matches the original caller's
  /// admission. A mismatch leaves the entry live for a valid response.
@@ -183,6 +207,18 @@ mod tests{
   assert_eq!(calls.complete(reply(id,11,2),now),Ok(()));
   assert_eq!(receipt.wait(Duration::from_millis(10)).unwrap(),reply(id,11,2));
   assert_eq!(calls.complete(reply(id,11,2),now),Err(CallError::UnknownRequest));
+ }
+ #[test]
+ fn dropping_unawaited_receipt_reclaims_slot_and_never_reuses_id(){
+  let book=WireCallBook::with_namespace(1,77).unwrap();
+  let now=Instant::now();
+  let abandoned=book.register(1,1,now,Duration::from_secs(100)).unwrap();
+  let old_id=abandoned.request_id;
+  assert_eq!(book.pending(),1);
+  drop(abandoned);
+  assert_eq!(book.pending(),0);
+  let next=book.register(1,1,now,Duration::from_secs(100)).unwrap();
+  assert_eq!(next.request_id,old_id+1);
  }
  #[test]
  fn cancelled_call_is_not_live_and_notifies_cancelled(){

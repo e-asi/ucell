@@ -68,6 +68,16 @@ impl ClientHandle{
   let receipt=self.shared.book.register(
    envelope.actor_type_id,envelope.schema_version,Instant::now(),timeout
   ).map_err(ClientError::Call)?;
+  // Never create a strong ClientHandle -> Receipt -> ClientHandle cycle.
+  // A dropped caller receipt abandons its CallBook slot and triggers
+  // the existing coalesced unsent-queue cleanup on the ONE I/O worker.
+  let shared=Arc::downgrade(&self.shared);
+  let receipt=receipt.with_drop_hook(move||{
+   if let Some(shared)=shared.upgrade(){
+    shared.prune_epoch.fetch_add(1,Ordering::Release);
+    let _=shared.waker.wake();
+   }
+  });
   envelope.request_id=receipt.request_id;
   let bytes=match wire_frames::encode(&envelope){
    Ok(bytes)=>bytes,
