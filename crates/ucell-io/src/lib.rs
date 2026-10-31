@@ -663,4 +663,122 @@ mod tests{
   assert_eq!(registry.pins(id),Ok(0));
   assert!(registry.reclaim(id));
  }
+
+ #[test]
+ fn busy_kernel_completion_is_staged_once_and_wakes_last_lease(){
+  use std::sync::{Arc,Barrier};
+  use std::thread;
+  use ucell_code_lifetime::CodeImage;
+  use ucell_lifecycle::ResidencyRegistry;
+  let registry=Arc::new(ResidencyRegistry::new());
+  let id=[141u8;32];
+  registry.register(Arc::new(CodeImage::new(141,id,1,()))).unwrap();
+  let ops=Arc::new(OperationTable::new(1));
+  let token=ops.begin_async_pinned(vec![1,2,3],
+   registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+  ops.arm_async(token).unwrap();
+  let entered=Arc::new(Barrier::new(2));
+  let released=Arc::new(Barrier::new(2));
+  let owner=Arc::clone(&ops);
+  let enter=Arc::clone(&entered);
+  let release=Arc::clone(&released);
+  let inspector=thread::spawn(move||owner.with_buffer(token,|bytes|{
+   assert_eq!(bytes.len(),3);
+   enter.wait();
+   release.wait();
+  }));
+  entered.wait();
+  unsafe {ops.acknowledge_async(token,IoResult::Bytes(3))}.unwrap();
+  assert_eq!(unsafe {ops.acknowledge_async(token,IoResult::Bytes(3))},
+   Err(OpError::CompletionPending));
+  assert_eq!(ops.cancel(token),Err(OpError::CompletionPending));
+  assert_eq!(ops.with_buffer(token,|_|()),Err(OpError::CompletionPending));
+  assert_eq!(ops.try_take_ready_async().is_some(),false);
+  assert_eq!(registry.pins(id),Ok(2));
+  let snapshot=ops.shutdown();
+  assert_eq!(snapshot.armed,vec![token]);
+  assert!(ops.is_stopped());
+  assert_eq!(registry.pins(id),Ok(2));
+  released.wait();
+  inspector.join().unwrap().unwrap();
+  let (claimed,completion)=ops.wait_ready_async(Duration::from_secs(2)).unwrap();
+  assert_eq!(claimed,token);
+  assert_eq!(completion.outcome.result,IoResult::Bytes(3));
+  assert!(!completion.outcome.cancel_requested);
+  assert_eq!(ops.active(),0);
+  assert_eq!(registry.pins(id),Ok(1));
+  drop(completion);
+  assert!(registry.reclaim(id));
+ }
+ #[test]
+ fn ready_queue_is_bounded_and_reuse_rejects_stale_completion(){
+  use ucell_code_lifetime::CodeImage;
+  use ucell_lifecycle::ResidencyRegistry;
+  let registry=ResidencyRegistry::new();
+  let id=[142u8;32];
+  registry.register(Arc::new(CodeImage::new(142,id,1,()))).unwrap();
+  let ops=OperationTable::new(2);
+  let mut tokens=Vec::new();
+  for _ in 0..2{
+   let token=ops.begin_async_pinned(vec![0],
+    registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+   ops.arm_async(token).unwrap();
+   unsafe{ops.acknowledge_async(token,IoResult::Cancelled)}.unwrap();
+   tokens.push(token);
+  }
+  assert_eq!(ops.begin(vec![]),Err(OpError::Capacity));
+  let first=ops.try_take_ready_async().unwrap();
+  assert_eq!(first.0,tokens[0]);
+  assert_eq!(ops.active(),1);
+  assert_eq!(ops.cancel(tokens[0]),Err(OpError::NotReady));
+  drop(first);
+  let second=ops.try_take_ready_async().unwrap();
+  assert_eq!(second.0,tokens[1]);
+  drop(second);
+  assert_eq!(ops.active(),0);
+  let replacement=ops.begin_async_pinned(vec![8],
+   registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+  assert!(tokens.iter().any(|old|old.slot==replacement.slot));
+  let original=tokens.iter().find(|old|old.slot==replacement.slot).unwrap();
+  assert_ne!(original.generation,replacement.generation);
+  assert_eq!(unsafe{ops.acknowledge_async(*original,IoResult::Cancelled)},
+   Err(OpError::Stale));
+  ops.abort_unsubmitted(replacement,IoResult::Cancelled).unwrap();
+  assert!(registry.reclaim(id));
+ }
+ #[test]
+ fn shutdown_seals_admission_without_falsely_completing_kernel_work(){
+  use ucell_code_lifetime::CodeImage;
+  use ucell_lifecycle::ResidencyRegistry;
+  let registry=ResidencyRegistry::new();
+  let id=[143u8;32];
+  registry.register(Arc::new(CodeImage::new(143,id,1,()))).unwrap();
+  let ops=OperationTable::new(3);
+  let prepared=ops.begin_async_pinned(vec![1],
+   registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+  let armed=ops.begin_async_pinned(vec![2],
+   registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+  ops.arm_async(armed).unwrap();
+  let sync=ops.begin(vec![3]).unwrap();
+  let first=ops.shutdown();
+  assert_eq!(first.prepared,vec![prepared]);
+  assert_eq!(first.armed,vec![armed]);
+  assert_eq!(first.synchronous,vec![sync]);
+  assert_eq!(ops.shutdown(),first);
+  assert_eq!(ops.begin(vec![]),Err(OpError::Closed));
+  assert_eq!(ops.arm_async(prepared),Err(OpError::Closed));
+  assert_eq!(registry.pins(id),Ok(2));
+  assert!(!registry.reclaim(id));
+  ops.abort_unsubmitted(prepared,IoResult::Cancelled).unwrap();
+  assert_eq!(registry.pins(id),Ok(1));
+  assert_eq!(ops.active(),2);
+  // An initial cancellation during shutdown is not proof of completion.
+  unsafe{ops.acknowledge_async(armed,IoResult::Cancelled)}.unwrap();
+  let (_,event)=ops.try_take_ready_async().unwrap();
+  assert!(event.outcome.cancel_requested);
+  drop(event);
+  ops.complete(sync,IoResult::Cancelled).unwrap();
+  assert_eq!(ops.active(),0);
+  assert!(registry.reclaim(id));
+ }
 }
