@@ -1083,3 +1083,42 @@ This milestone is NOT a verified or production-ready implementation.
   hot-unload stress tests; no untracked native pointers.
 - All commits remain on feature/runtime-s0. No intermediate build,
   tests, benchmarks, fuzzing, native smoke, CI or main merge.
+
+## Source checkpoint: reliable BUSY kernel completion staging and shutdown drain
+
+- Completed ucell-io per-operation final-ack staging for future
+  OS-native async drivers: unsafe acknowledge_async(token,result)
+  stores one authoritative OS completion in its ARMED slot. An
+  overlapping BufferLease may still be active; the slot retains
+  its CodeImage NativeIo pin and stable buffer until the LAST short
+  lease drops. That RAII release enqueues the token exactly once.
+- The capacity-bounded ready FIFO and Condvar provide
+  try_take_ready_async / wait_ready_async(timeout) on the Host
+  completion management thread. Final delivery transfers NativeIo
+  residency into a Callback-classified ConfirmedCompletion; duplicate
+  acknowledgements and new inspections after acknowledgement are
+  rejected, with no slot generation reuse until final claim.
+- shutdown seals new admission, requests cancellation but NEVER
+  treats cancellation as OS completion. ShutdownPending lists live
+  Prepared, Armed and synchronous tokens; OperationStats reports
+  awaiting-kernel, deferred-by-inspections, queued-ready, prepared,
+  synchronous and total counts. abort_prepared_after_shutdown can
+  reclaim ONLY never-submitted Prepared operations without active
+  inspectors and drops native pins outside the table mutex.
+- Fail-closed Drop: if a buggy Host abandons an Armed operation
+  without authoritative OS completion, its stable buffer and image
+  pin are intentionally leaked rather than freed during possible
+  kernel access. This is NOT the normal lifetime strategy: native
+  OS backends must own Arc<OperationTable> until completion drain.
+- New regression SOURCE: completion ack before lease exit, duplicate
+  and stale ack fences, cancelled/shutdown snapshot semantics, leaked
+  table fallback, timeout/wake of management waiter, 3-op bounded
+  completion burst FIFO, and pin counters after reclaim.
+- Design updated docs/io-async-completion-lifecycle.md, status
+  updated docs/implementation-status.md. Commits: 9fd35189,
+  7aab842e, fc94d16d, d94335dc, d6293fe6, 0927508c,
+  b1ad773a.
+- OPEN: actual Windows IOCP OVERLAPPED heap context and final
+  dequeue/cancel proof, Linux kernel-native completion driver,
+  portable driver cancellation acknowledgements and OS resource
+  tests; no builds, tests, runtime validation, CI or benchmarks run.
