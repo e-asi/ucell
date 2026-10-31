@@ -17,3 +17,6 @@ getrandom = "0.3"
 
 [dev-dependencies]
 ucell-code-lifetime = { path = "../ucell-code-lifetime" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
