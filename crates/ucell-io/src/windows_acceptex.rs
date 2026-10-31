@@ -445,6 +445,51 @@ mod tests{
         assert_eq!(transport.pending_kernel(),0);
     }
 
+
+    #[test]
+    fn stopping_pending_accept_requires_final_kernel_packet(){
+        let bind=SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST),0);
+        let acceptor=IocpAcceptor::bind(bind,1).unwrap();
+        let token=acceptor.post().unwrap();
+        acceptor.stop();
+        assert!(acceptor.stats().stopped);
+        assert!(acceptor.post().is_err());
+        // A cancel request alone did not remove or free the native
+        // OVERLAPPED context. Completion is the only release point.
+        assert_eq!(acceptor.stats().posted,1);
+        let (results,drained)=acceptor.drain_until(Duration::from_secs(3))
+            .unwrap();
+        assert!(drained);
+        assert_eq!(results.len(),1);
+        assert_eq!(results[0].token,token);
+        assert!(matches!(results[0].result,Err(_)));
+        assert_eq!(acceptor.stats().posted,0);
+    }
+
+    #[test]
+    fn accepted_ready_socket_still_counts_against_total_quota(){
+        let bind=SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST),0);
+        let acceptor=IocpAcceptor::bind(bind,1).unwrap();
+        let first=acceptor.post().unwrap();
+        let _client=TcpStream::connect(acceptor.local_addr().unwrap()).unwrap();
+        let mut accepted=false;
+        for _ in 0..30{
+            acceptor.poll_kernel(Duration::from_millis(100)).unwrap();
+            if acceptor.stats().ready==1{accepted=true;break;}
+        }
+        assert!(accepted);
+        assert_eq!(acceptor.stats().posted,0);
+        assert!(matches!(acceptor.post(),
+            Err(e) if e.kind()==io::ErrorKind::WouldBlock));
+        let finished=acceptor.try_take_ready().unwrap();
+        assert_eq!(finished.token,first);
+        assert!(finished.result.is_ok());
+        drop(finished);
+        // After consuming the ready entry, capacity is available again.
+        let _second=acceptor.post().unwrap();
+        let (_,drained)=acceptor.drain_until(Duration::from_secs(3)).unwrap();
+        assert!(drained);
+    }
     #[test]
     fn accept_ex_quota_and_shutdown_keep_owned_results(){
         let bind=SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST),0);
