@@ -99,7 +99,7 @@ pub enum RestartStrategy{
  RestForOne,
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum SupervisorError{RestartLimit,Spawn(RuntimeError),FactoryPanicked}
+pub enum SupervisorError{RestartLimit,Spawn(RuntimeError),FactoryPanicked,Closed}
 pub struct Supervisor<'a>{
  runtime:&'a Runtime,
  children:Vec<Box<dyn Child>>,
@@ -110,6 +110,7 @@ pub struct Supervisor<'a>{
  // Once a multi-child restart partially fails, never falsely report
  // a healthy tree on future polls. Host must rebuild/stop this tree.
  terminal:Option<SupervisorError>,
+ stopped:bool,
 }
 impl<'a> Supervisor<'a>{
  /// Backward-compatible default: restart only the panicked child.
@@ -120,7 +121,7 @@ impl<'a> Supervisor<'a>{
   runtime:&'a Runtime,max_restarts:usize,within:Duration,strategy:RestartStrategy
  )->Self{
   Self{runtime,children:Vec::new(),history:VecDeque::new(),
-   max_restarts,window:within,strategy,terminal:None}
+   max_restarts,window:within,strategy,terminal:None,stopped:false}
  }
  pub fn strategy(&self)->RestartStrategy{self.strategy}
  /// Default Transient policy matches the original panics-only API.
@@ -141,7 +142,7 @@ impl<'a> Supervisor<'a>{
   F:Fn()->H+Send+Sync+'static,
   H:FnMut(M,&ActorContext)->ActorDecision+Send+'static,
  {
-  if self.terminal.is_some(){return Err(RuntimeError::Shutdown);}
+  if self.stopped||self.terminal.is_some(){return Err(RuntimeError::Shutdown);}
   let factory:Factory<M>=Arc::new(move||Box::new(factory()));
   let actor=self.runtime.spawn(capacity,factory())?;
   let address=Arc::new(RwLock::new(actor));
@@ -163,6 +164,7 @@ impl<'a> Supervisor<'a>{
  /// Already-running old handlers may finish after close(); therefore this
  /// prototype does not yet provide atomic side-effect fencing.
  pub fn poll(&mut self)->Result<usize,SupervisorError>{
+  if self.stopped{return Err(SupervisorError::Closed);}
   if let Some(error)=self.terminal{return Err(error);}
   let failed=self.children.iter().enumerate()
    .filter_map(|(index,child)|child.needs_restart().then_some(index))
@@ -200,7 +202,18 @@ impl<'a> Supervisor<'a>{
   }
   Ok(restarted)
  }
+ /// Stop supervision and close child message admission. Repeated
+ /// shutdown is idempotent; in-flight handlers are NOT preempted.
+ pub fn shutdown(&mut self){
+  if self.stopped{return;}
+  self.stopped=true;
+  for child in self.children.iter().rev(){child.close();}
+ }
+ pub fn is_stopped(&self)->bool{self.stopped}
  pub fn child_count(&self)->usize{self.children.len()}
+}
+impl Drop for Supervisor<'_>{
+ fn drop(&mut self){self.shutdown();}
 }
 #[cfg(test)]
 mod tests{
@@ -419,5 +432,29 @@ mod tests{
   }
   assert_eq!(attempts.load(Ordering::SeqCst),2);
   assert_eq!(sup.poll(),Err(SupervisorError::FactoryPanicked));
+ }
+
+ #[test]
+ fn supervisor_shutdown_and_drop_close_remaining_child_addresses(){
+  let runtime=Runtime::new(2,4).unwrap();
+  let child= {
+   let mut sup=Supervisor::new(&runtime,4,Duration::from_secs(4));
+   let address=sup.add(4,||move|_:u8,_:&ActorContext|ActorDecision::Continue).unwrap();
+   assert!(!sup.is_stopped());
+   sup.shutdown();
+   sup.shutdown(); // must be idempotent
+   assert!(sup.is_stopped());
+   assert_eq!(sup.poll(),Err(SupervisorError::Closed));
+   assert!(matches!(sup.add(4,||move|_:u8,_:&ActorContext|
+    ActorDecision::Continue),Err(RuntimeError::Shutdown)));
+   address
+  };
+  assert!(matches!(child.try_send(1),Err(SendError::Closed(1))));
+  let another={
+   let mut sup=Supervisor::new(&runtime,4,Duration::from_secs(4));
+   sup.add(4,||move|_:u8,_:&ActorContext|ActorDecision::Continue).unwrap()
+  };
+  assert!(matches!(another.try_send(2),Err(SendError::Closed(2))),
+   "dropping the supervisor must release its owned Actor children");
  }
 }
