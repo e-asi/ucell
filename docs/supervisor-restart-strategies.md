@@ -1,0 +1,64 @@
+# Supervisor restart strategies and policies (source-only)
+
+The bounded ucell Actor supervisor now supports three structural restart
+strategies (without changing the original `Supervisor::new` API):
+
+| Strategy | On a restartable child exit |
+|---|---|
+| `OneForOne` | Only the failed child is replaced. |
+| `OneForAll` | All siblings are closed in reverse order; eligible children are replaced in declaration order. |
+| `RestForOne` | From the earliest failed child to the final child, close in reverse order and replace in declaration order. |
+
+`Supervisor::with_strategy(rt,max_restarts,within,strategy)` selects a
+strategy. `Supervisor::new` defaults to `OneForOne`.
+
+Each child can specify a `RestartPolicy` via `add_with_policy`:
+
+- `Permanent`: restart on `Panicked` or normal `HandlerStopped`.
+- `Transient`: restart on `Panicked` only. Default for `add`.
+- `Temporary`: never automatically restart, even when a sibling
+  triggers a `OneForAll` or `RestForOne` group shutdown.
+- `ExplicitClose` from an administrative close is never a trigger
+  and cannot be resurrected by a later sibling failure. An already
+  stopped transient child is likewise not revived.
+
+The supervisor detects eligible stopped children during an explicit
+`poll()` call. It determines the affected group, determines which
+children are eligible to be *replaced*, then checks the entire batch
+against a sliding-window budget BEFORE closing a healthy sibling.
+Every individual replacement counts toward the restart budget.
+An exceeded budget becomes a persistent `RestartLimit` error.
+
+Children are closed before replacement publication. SupervisedRef
+keeps a shared pointer to each child and serializes sending with
+address replacement, so subsequent lookups use the new ActorId.
+A child factory panic is isolated with `catch_unwind` on the supervisor
+management caller, and any failed replacement leaves a persistent
+`Spawn` or `FactoryPanicked` error instead of falsely declaring
+a healthy supervision tree. The Host must reconstruct or shut down a
+terminally failed supervisor; there is no automatic retry of a partial
+batch.
+
+## Critical limitations
+
+This is STILL a source-only prototype; it is not OTP-complete:
+
+- Polling, not monitor-driven event delivery. The Host must call
+  `poll` outside an Actor scheduler worker.
+- An explicit Actor `close()` prevents **new** mailbox admission and
+  drains queued messages, but it DOES NOT interrupt a handler already
+  executing. An old handler can finish side effects after its
+  replacement starts. This is NOT a transactional restart barrier.
+- No durable state/queued message migration, children dynamic
+  deletion, multi-node supervisor recovery, automatic backoff,
+  or process-tree lifetime escalation on terminal errors.
+- User-defined initial factory execution in `add` is not yet
+  panic-isolated. Aborting/native faults are not catchable by Rust
+  `catch_unwind`.
+- `Temporary` children stay as closed supervised addresses after a
+  group shutdown. Full dynamic child-spec removal is not yet modeled.
+
+Added source regression coverage for all three restart strategies,
+restart budget preflight, policy distinctions, administrative close,
+and restart-factory panic. No compilation, tests or benchmarking were
+performed per user-requested development order.
