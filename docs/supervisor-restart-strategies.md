@@ -40,6 +40,27 @@ terminally failed supervisor; there is no automatic retry of a partial
 batch.
 
 
+## Checked initial child construction
+
+Use `Supervisor::try_add(capacity,factory)` or
+`Supervisor::try_add_with_policy(capacity,policy,factory)` when a Host
+cannot tolerate arbitrary user factory panics escaping a management thread.
+These methods catch Rust unwinding panics, returning
+`SupervisorError::FactoryPanicked`. The factory must return a handler
+and the Runtime spawn must succeed before a new child/address is
+published; failures do not leave a half-registered child.
+
+Unlike a failed replacement of an existing tree, an initial factory
+panic leaves the supervisor usable: the caller can correct the factory
+and add another child. `SupervisorError::Spawn` preserves the Runtime
+error, and `Closed` or the stored terminal error are surfaced if
+the tree is no longer accepting new children.
+
+The original `add` and `add_with_policy` methods are kept for source
+compatibility. They retain their earlier `RuntimeError` return types,
+and their initial user factory execution remains non-isolated.
+Prefer the checked APIs in new Host orchestration.
+
 ## Supervisor ownership and shutdown
 
 `shutdown()` is idempotent, closes child message admission in reverse
