@@ -938,4 +938,74 @@ mod tests{
   assert_eq!(registry.pins(id),Ok(1));
   assert!(!registry.reclaim(id));
  }
+
+ #[test]
+ fn blocked_completion_waiter_wakes_when_last_inspection_returns(){
+  use std::sync::mpsc;
+  use std::thread;
+  use ucell_code_lifetime::CodeImage;
+  use ucell_lifecycle::ResidencyRegistry;
+  let registry=ResidencyRegistry::new();
+  let id=[146u8;32];
+  registry.register(Arc::new(CodeImage::new(146,id,1,()))).unwrap();
+  let ops=Arc::new(OperationTable::new(1));
+  let token=ops.begin_async_pinned(vec![9],
+   registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+  ops.arm_async(token).unwrap();
+  let (entered_tx,entered_rx)=mpsc::sync_channel(1);
+  let (release_tx,release_rx)=mpsc::sync_channel(1);
+  let task=Arc::clone(&ops);
+  let inspector=thread::spawn(move||task.with_buffer(token,|_|{
+   entered_tx.send(()).unwrap();
+   release_rx.recv().unwrap();
+  }));
+  entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+  unsafe{ops.acknowledge_async(token,IoResult::Bytes(1))}.unwrap();
+  let waiter_ops=Arc::clone(&ops);
+  let waiter=thread::spawn(move||
+   waiter_ops.wait_ready_async(Duration::from_secs(2))
+  );
+  release_tx.send(()).unwrap();
+  inspector.join().unwrap().unwrap();
+  let (received,completion)=waiter.join().unwrap().expect("completion was lost");
+  assert_eq!(received,token);
+  assert_eq!(completion.outcome.result,IoResult::Bytes(1));
+  drop(completion);
+  assert_eq!(ops.stats().total,0);
+  assert!(registry.reclaim(id));
+ }
+ #[test]
+ fn burst_kernel_acks_are_bounded_and_preserve_fifo_delivery(){
+  use ucell_code_lifetime::CodeImage;
+  use ucell_lifecycle::ResidencyRegistry;
+  let registry=ResidencyRegistry::new();
+  let id=[147u8;32];
+  registry.register(Arc::new(CodeImage::new(147,id,1,()))).unwrap();
+  let ops=OperationTable::new(3);
+  let mut pending=Vec::new();
+  for n in 0..3{
+   let token=ops.begin_async_pinned(vec![n],
+    registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+   ops.arm_async(token).unwrap();
+   pending.push(token);
+  }
+  let order=[2usize,0,1];
+  for &i in &order{
+   unsafe{ops.acknowledge_async(pending[i],IoResult::Bytes(1))}.unwrap();
+  }
+  let stat=ops.stats();
+  assert_eq!(stat.ready,3);
+  assert_eq!(stat.armed_waiting_kernel,0);
+  assert_eq!(stat.deferred_by_inspections,0);
+  for i in order{
+   let (token,completion)=ops.try_take_ready_async().unwrap();
+   assert_eq!(token,pending[i]);
+   assert_eq!(completion.outcome.result,IoResult::Bytes(1));
+   drop(completion);
+  }
+  assert!(ops.try_take_ready_async().is_none());
+  assert_eq!(ops.stats().total,0);
+  assert_eq!(registry.pins(id),Ok(0));
+  assert!(registry.reclaim(id));
+ }
 }
