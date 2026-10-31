@@ -21,6 +21,8 @@ fn usage()->String{
   ucellc run input.cer
   ucellc actor-generate input.cer ACTOR VERSION OUT_DIR
   ucellc actor-build input.cer ACTOR VERSION OUT_DIR
+  ucellc actor-llvm-generate input.cer ACTOR VERSION OUT_DIR
+  ucellc actor-llvm-build input.cer ACTOR VERSION OUT_DIR
   ucellc async-generate input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
   ucellc async-build input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
   ucellc async-direct-generate input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
@@ -83,6 +85,36 @@ fn actor_project(input:&Path,actor:&str,version:u32,output:&Path)->Result<(),Str
   .map_err(|e|e.to_string())?;
  println!("generated {} guest ABI source for Actor {} v{}",
   output.display(),actor,version);
+ Ok(())
+}
+/// Generate both the canonical GuestV1 Rust shim and native LLVM
+/// handler machine code. All object files join the SAME cdylib;
+/// CodeImage cannot unload one without the other.
+fn actor_llvm_project(
+ input:&Path,actor:&str,version:u32,output:&Path
+)->Result<(),String>{
+ let ast=program(input)?;
+ let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize()
+  .map_err(|e|format!("ucell workspace root: {e}"))?;
+ let generated=ucellc_actor::llvm_guest::generate(&ast,actor,version,&root)
+  .map_err(|error|error.0)?;
+ fs::create_dir_all(output.join("src")).map_err(|e|e.to_string())?;
+ fs::write(output.join("Cargo.toml"),generated.generated.cargo_toml)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("src/lib.rs"),generated.generated.source)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("actor.ll"),generated.llvm_ir)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("build.rs"),generated.build_script)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("initial-state.bin"),generated.generated.initial_state)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("state-schema.txt"),generated.generated.schema_description)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("message-catalog.bin"),generated.generated.message_catalog)
+  .map_err(|e|e.to_string())?;
+ println!("generated LLVM-native Actor {} v{} in {}",
+  actor,version,output.display());
  Ok(())
 }
 fn async_project(input:&Path,qualified:&str,version:u32,output:&Path,direct:bool)->Result<(),String>{
@@ -175,6 +207,22 @@ fn go()->Result<(),String>{
      .status().map_err(|e|format!("cannot launch cargo: {e}"))?;
     if !status.success(){return Err(format!("native async guest cargo failed: {status}"));}
     println!("async native guest built in {}/target/release",output.display());
+   }
+  }
+  "actor-llvm-generate"|"actor-llvm-build"=>{
+   if args.len()!=6{return Err(usage());}
+   let version=args[4].parse::<u32>().map_err(|e|e.to_string())?;
+   let output=Path::new(&args[5]);
+   actor_llvm_project(input,&args[3],version,output)?;
+   if op=="actor-llvm-build"{
+    let status=Command::new("cargo").arg("build").arg("--release")
+     .arg("--manifest-path").arg(output.join("Cargo.toml"))
+     .status().map_err(|e|format!("cannot launch cargo: {e}"))?;
+    if !status.success(){
+     return Err(format!("LLVM native Actor build failed: {status}"));
+    }
+    println!("native Actor GuestV1 built in {}/target/release",
+     output.display());
    }
   }
   "actor-generate"|"actor-build"=>{
