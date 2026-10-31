@@ -204,7 +204,9 @@ mod tests{
   let residency=ResidencyRegistry::new();
   let id=[127u8;32];
   residency.register(Arc::new(CodeImage::new(127,id,1,()))).unwrap();
-  let callbacks=CallbackRegistry::new(1).unwrap();
+  // Explicit fn-pointer type accepts multiple independent noncapturing
+  // closure literals; each closure expression has its own Rust type.
+  let callbacks=CallbackRegistry::<fn()>::new(1).unwrap();
   let other=CallbackRegistry::<fn()>::new(1).unwrap();
   let key=callbacks.register(
    residency.pin(id,RetainReason::Callback).unwrap(),||()
