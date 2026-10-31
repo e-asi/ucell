@@ -117,4 +117,52 @@ mod tests{
         }
         assert!(registry.reclaim(id));
     }
+
+    #[test]
+    fn mailbox_overflow_returns_the_same_pinned_guest_message_for_retry(){
+        use std::sync::mpsc;
+        use std::time::{Duration,Instant};
+        let registry=Arc::new(ResidencyRegistry::new());
+        let release=[181u8;32];
+        registry.register(Arc::new(CodeImage::new(181,release,1,()))).unwrap();
+        let runtime=Runtime::new(1,4).unwrap();
+        let (entered_tx,entered_rx)=mpsc::sync_channel(1);
+        let (unblock_tx,unblock_rx)=mpsc::sync_channel(1);
+        let (handled_tx,handled_rx)=mpsc::sync_channel(3);
+        let actor=runtime.spawn(1,move |value:PinnedResource<usize>,_|{
+            let ordinal=*value.get();
+            if ordinal==1{
+                entered_tx.send(()).unwrap();
+                unblock_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            handled_tx.send(ordinal).unwrap();
+            ActorDecision::Continue
+        }).unwrap();
+        let protect=|ordinal|{
+            PinnedResource::new(ordinal,
+                registry.pin(release,RetainReason::Callback).unwrap())
+        };
+        assert!(actor.try_send(protect(1)).is_ok());
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(actor.try_send(protect(2)).is_ok()); // queued
+        let pending=retry_pinned(&actor,protect(3));
+        let original=match pending{
+            Err(SendError::Full(message))=>message,
+            _=>panic!("mailbox did not preserve the rejected pinned value")
+        };
+        assert_eq!(*original.get(),3);
+        assert_eq!(registry.pins(release),Ok(3));
+        unblock_tx.send(()).unwrap();
+        assert_eq!(handled_rx.recv_timeout(Duration::from_secs(2)).unwrap(),1);
+        assert_eq!(handled_rx.recv_timeout(Duration::from_secs(2)).unwrap(),2);
+        assert!(retry_pinned(&actor,original).is_ok());
+        assert_eq!(handled_rx.recv_timeout(Duration::from_secs(2)).unwrap(),3);
+        actor.close();
+        let deadline=Instant::now()+Duration::from_secs(2);
+        while registry.pins(release).unwrap()!=0{
+            assert!(Instant::now()<deadline);
+            std::thread::yield_now();
+        }
+        assert!(registry.reclaim(release));
+    }
 }
