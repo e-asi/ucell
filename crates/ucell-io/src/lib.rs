@@ -8,6 +8,8 @@ use std::time::{Duration,Instant};
 use ucell_lifecycle::{ImagePin,PinnedResource,RetainReason};
 #[cfg(windows)]
 pub mod windows_iocp;
+#[cfg(windows)]
+pub mod windows_acceptex;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct OpToken{pub slot:u64,pub generation:u64}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
