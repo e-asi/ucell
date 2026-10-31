@@ -31,6 +31,9 @@ pub struct ClientLimits{
  /// Maximum absolute age of a partially received Wire reply.
  /// Byte trickling does not refresh this deadline.
  pub partial_reply_timeout:Duration,
+ /// Maximum absolute age of a partially transmitted request/notify frame.
+ /// Expiry closes this socket; dropping only its tail breaks TCP framing.
+ pub partial_write_timeout:Duration,
  pub allow_unauthenticated_remote:bool,
 }
 impl Default for ClientLimits{
@@ -39,6 +42,7 @@ impl Default for ClientLimits{
   max_queued_write_bytes:16*1024*1024,
   connect_timeout:Duration::from_secs(5),
   partial_reply_timeout:Duration::from_secs(10),
+  partial_write_timeout:Duration::from_secs(30),
   allow_unauthenticated_remote:false,
  }}
 }
@@ -181,7 +185,7 @@ impl WireClient{
  pub fn connect<A:ToSocketAddrs>(address:A,limits:ClientLimits)->io::Result<Self>{
   if limits.max_pending_calls==0||limits.command_capacity==0||
    limits.max_queued_write_bytes==0||limits.connect_timeout.is_zero()||
-    limits.partial_reply_timeout.is_zero(){
+    limits.partial_reply_timeout.is_zero()||limits.partial_write_timeout.is_zero(){
    return Err(io::Error::new(io::ErrorKind::InvalidInput,"invalid RPC client limits"));
   }
   let addr:SocketAddr=address.to_socket_addrs()?.next().ok_or_else(||
@@ -207,7 +211,8 @@ impl WireClient{
   });
   let worker_shared=Arc::clone(&shared);
   let worker=thread::spawn(move||run(poll,socket,rx,worker_shared,ready_tx,
-   limits.connect_timeout,limits.partial_reply_timeout));
+   limits.connect_timeout,limits.partial_reply_timeout,
+   limits.partial_write_timeout));
   let mut client=Self{
    handle:ClientHandle{shared},worker:Some(worker)
   };
@@ -259,6 +264,19 @@ fn prune_unsent(
  });
  removed
 }
+/// Remember first partial write, never refresh it on trickled progress.
+/// Completing a frame resets the clock for the next frame.
+fn update_partial_write_clock(
+ incomplete:bool,started:&mut Option<Instant>,now:Instant
+){
+ if incomplete{started.get_or_insert(now);}
+ else{*started=None;}
+}
+fn partial_deadline_delay(
+ started:Option<Instant>,now:Instant,limit:Duration
+)->Option<Duration>{
+ started.map(|since|limit.saturating_sub(now.saturating_duration_since(since)))
+}
 /// A complete frame clears a partial deadline; if the same read also
 /// begins the NEXT frame, that next frame receives its OWN absolute clock.
 fn update_partial_reply_clock(
@@ -270,13 +288,16 @@ fn update_partial_reply_clock(
 fn run(
  mut poll:Poll,mut socket:TcpStream,rx:Receiver<SendCommand>,
  shared:Arc<Shared>,ready_tx:SyncSender<io::Result<()>>,
- connect_timeout:Duration,partial_reply_timeout:Duration
+ connect_timeout:Duration,partial_reply_timeout:Duration,
+ partial_write_timeout:Duration
 ){
  let mut events=Events::with_capacity(128);
  let mut pending=VecDeque::<SendCommand>::new();
  let mut decoder=ReplyDecoder::new();
  // Absolute age since first incomplete reply, NOT last byte activity.
  let mut partial_reply_started:Option<Instant>=None;
+ // Never release an in-flight partial frame without closing the socket.
+ let mut partial_write_started:Option<Instant>=None;
  let mut connected=false;
  let mut writable=true; // connecting socket needs WRITABLE initially
  let started=Instant::now();
@@ -293,8 +314,10 @@ fn run(
    break;
   }
   let now=Instant::now();
-  if partial_reply_started.is_some_and(|since|
-   now.duration_since(since)>=partial_reply_timeout
+  if partial_deadline_delay(partial_reply_started,now,partial_reply_timeout)
+   .is_some_and(|delay|delay.is_zero())||
+   partial_deadline_delay(partial_write_started,now,partial_write_timeout)
+   .is_some_and(|delay|delay.is_zero())
   ){fatal=true;break;}
   if shared.book.expire(now)>0{
    shared.prune_epoch.fetch_add(1,Ordering::Release);
@@ -353,7 +376,9 @@ fn run(
      Ok(0)=>{fatal=true;break;}
      Ok(n)=>{
       front.offset+=n;bytes_written+=n;
-      if front.offset==front.bytes.len(){
+      let incomplete=front.offset<front.bytes.len();
+      update_partial_write_clock(incomplete,&mut partial_write_started,Instant::now());
+      if !incomplete{
        discard(&shared,pending.pop_front().expect("pending write"));
       }
      }
@@ -416,15 +441,13 @@ fn run(
   }else{
    let call_delay=shared.book.next_deadline()
     .map(|deadline|deadline.saturating_duration_since(now));
-   let reply_delay=partial_reply_started.map(|since|
-    partial_reply_timeout.saturating_sub(now.duration_since(since))
+   let reply_delay=partial_deadline_delay(
+    partial_reply_started,now,partial_reply_timeout
    );
-   match (call_delay,reply_delay){
-    (Some(call),Some(reply))=>Some(call.min(reply)),
-    (Some(call),None)=>Some(call),
-    (None,Some(reply))=>Some(reply),
-    (None,None)=>None,
-   }
+   let write_delay=partial_deadline_delay(
+    partial_write_started,now,partial_write_timeout
+   );
+   [call_delay,reply_delay,write_delay].into_iter().flatten().min()
   };
   match poll.poll(&mut events,timeout){
    Ok(())=>{},
@@ -700,6 +723,33 @@ mod tests{
   assert_eq!(client.handle().pending_write_bytes(),0);
   client.shutdown();
   peer.join().unwrap();
+ }
+ #[test]
+ fn partial_write_clock_is_absolute_and_resets_between_frames(){
+  let start=Instant::now();
+  let mut partial=None;
+  update_partial_write_clock(true,&mut partial,start);
+  assert_eq!(partial,Some(start));
+  let trickle=start+Duration::from_secs(3);
+  update_partial_write_clock(true,&mut partial,trickle);
+  assert_eq!(partial,Some(start),"trickle must not refresh deadline");
+  assert_eq!(partial_deadline_delay(partial,trickle,Duration::from_secs(10)),
+   Some(Duration::from_secs(7)));
+  assert_eq!(partial_deadline_delay(partial,start+Duration::from_secs(11),
+   Duration::from_secs(10)),Some(Duration::ZERO));
+  update_partial_write_clock(false,&mut partial,trickle);
+  assert_eq!(partial,None);
+  let next=trickle+Duration::from_secs(1);
+  update_partial_write_clock(true,&mut partial,next);
+  assert_eq!(partial,Some(next),"next frame needs fresh deadline");
+ }
+ #[test]
+ fn rejects_zero_partial_write_deadline(){
+  let error=WireClient::connect("127.0.0.1:9",ClientLimits{
+   partial_write_timeout:Duration::ZERO,
+   ..ClientLimits::default()
+  }).err().expect("must reject zero deadline before network access");
+  assert_eq!(error.kind(),io::ErrorKind::InvalidInput);
  }
  #[test]
  fn rejects_zero_partial_reply_deadline(){
