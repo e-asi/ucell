@@ -918,3 +918,30 @@ This milestone is NOT a verified or production-ready implementation.
 - Commits: c0ab10b0, 27a45391.
 - Same feature/runtime-s0 branch, main unchanged. Source-only,
   without compilation, tests, Windows/Linux runs or benchmark proof.
+
+## Source checkpoint: structured supervision and child lifecycle
+
+- `ucell-supervisor` now provides OneForOne (existing default),
+  OneForAll and RestForOne group restart strategies.
+- Per-child Permanent / Transient (existing default) / Temporary
+  restart policies distinguish normal, panic and administrative exits.
+  Group restart never resurrects Temporary, ExplicitClose, or a
+  normally exited Transient child.
+- All affected children close in reverse declaration order before
+  eligible replacements are published in forward order. The *full
+  replacement batch* is checked against the sliding restart budget
+  before touching healthy siblings. Any restart budget overflow,
+  spawn failure or restart factory panic becomes sticky terminal state.
+- SupervisedRef admission holds its shared address read lock across
+  send so it cannot pick an obsolete Actor after pointer publication.
+  Drop/explicit shutdown closes owned child admission idempotently;
+  no additional children are accepted afterward.
+- Added source-only tests for all strategies, policy interactions,
+  group-budget rejection, factory panic, and shutdown ownership.
+- Source: crates/ucell-supervisor/src/lib.rs.
+  Design: docs/supervisor-restart-strategies.md.
+- CRITICAL GAPS: polling rather than monitors, no preemption of
+  already-running old handlers, no transactional sibling restart or
+  multi-node lifetime guarantees. Initial add factory is not yet
+  panic isolated. No compilation/tests/benchmarks run.
+- All commits stay on feature/runtime-s0. Do not merge main yet.
