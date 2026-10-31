@@ -400,15 +400,40 @@ impl WireRegistry{
  /// acquiring the publication lock; no partly installed version is exposed.
  pub fn install_catalogs(&self,catalogs:&[MessageCatalog])->Result<(),Error>{
   let next=Self::from_catalogs(catalogs)?;
-  let complete=read(&next.entries).clone();
-  *write(&self.entries)=complete;
+  self.install_prevalidated(next);
   Ok(())
+ }
+ /// Infallible publication of an ALREADY validated whole directory.
+ /// The caller must build next via from_catalogs (or equivalent
+ /// schema-checked registration) BEFORE committing a native release.
+ /// Drop old schema entries outside the global RwLock.
+ pub fn install_prevalidated(&self,next:Self){
+  let complete=next.entries.into_inner()
+   .unwrap_or_else(|poisoned|poisoned.into_inner());
+  let previous={
+   let mut current=write(&self.entries);
+   std::mem::replace(&mut *current,complete)
+  };
+  drop(previous);
  }
 }
 #[cfg(test)]
 mod catalog_tests{
  use super::*;
  use ucell_schema::{Field,Kind};
+ #[test]
+ fn replacing_prevalidated_directory_retires_old_catalog_all_at_once(){
+  let c1=MessageCatalog{actor_type_id:19,version:1,messages:vec![
+   MessageDescriptor{id:2,name:"Hello".into(),arguments:vec![],output:None}
+  ]};
+  let c2=MessageCatalog{actor_type_id:19,version:2,messages:vec![
+   MessageDescriptor{id:2,name:"Hello".into(),arguments:vec![],output:None}
+  ]};
+  let live=WireRegistry::from_catalogs(&[c1.clone()]).unwrap();
+  let next=WireRegistry::from_catalogs(&[c1,c2]).unwrap();
+  live.install_prevalidated(next);
+  assert_eq!(live.registered_count(),2);
+ }
  #[test]
  fn canonical_catalog_and_atomic_install(){
   let v1=MessageCatalog{actor_type_id:19,version:1,messages:vec![

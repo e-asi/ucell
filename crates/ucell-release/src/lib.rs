@@ -155,18 +155,26 @@ impl ReleaseManager{
   // Race recheck: another release may have been staged while this dynamic
   // library was loading. Publish a COMPLETE wire registry snapshot together
   // with the admission of the new native CodeImage.
-  if let Some(catalog)=&catalog{
+  // Construct and validate a COMPLETE replacement directory before
+  // any externally visible publication. Never install a new catalog
+  // ahead of the CodeImage that contains its implementation.
+  let ready=if let Some(catalog)=&catalog{
    let mut proposed=state.catalogs.clone();
    proposed.push(catalog.clone());
-   WireRegistry::from_catalogs(&proposed)
+   let registry=WireRegistry::from_catalogs(&proposed)
     .map_err(|e|Error::Wire(format!("{e:?}")))?;
-   self.wire_registry.install_catalogs(&proposed)
-    .map_err(|e|Error::Wire(format!("{e:?}")))?;
-   state.catalogs=proposed;
-  }
+   Some((proposed,registry))
+  }else{None};
+  // After this fallible register, all remaining operations are locally
+  // infallible: publish code first, then atomically swap the prevalidated
+  // wire directory. If register fails, no schema has escaped.
   self.lifetimes.register(Arc::clone(&code))
    .map_err(|e|Error::Lifecycle(format!("{e:?}")))?;
   state.images.insert(release_id,Prepared{info,code,program});
+  if let Some((proposed,registry))=ready{
+   self.wire_registry.install_prevalidated(registry);
+   state.catalogs=proposed;
+  }
   Ok(release_id)
  }
  /// Shared, atomically refreshed directory built ONLY from verified ARB
