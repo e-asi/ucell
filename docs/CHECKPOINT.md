@@ -1313,3 +1313,30 @@ This milestone is NOT a verified or production-ready implementation.
   benchmark, sanitizer or final release gate was performed. All
   changes use one existing branch feature/runtime-s0; main
   remains untouched and PR #1 remains a draft.
+
+## Additional Windows Host admission pump, after AcceptEx/epoll milestones
+
+- Added `crates/ucell-net/src/iocp_server.rs`:
+  `IocpServerPump::bind` creates the Windows native AcceptEx listener
+  and full-duplex IOCP transport, preposts a bounded number of accepts,
+  and `poll_once` replenishes the backlog and attaches completed
+  sockets to the I/O transport without an Actor scheduler block.
+- Lossless transport-capacity backpressure: `PumpEvent::Backpressured`
+  retains the ORIGINAL TcpStream in one blocked slot; the next
+  Host poll retries that same connection before accepting more.
+  A supervisor may explicitly `take_blocked` to assume ownership.
+  No synthetic new accept or Guest mapper replay occurs.
+- `PumpEvent::Attached` carries AcceptToken and SocketId for typed
+  Actor notification. Pinned Actor acceptance and response forwarding
+  are provided separately by iocp_accept and iocp_actor; any
+  callback path MUST protect the native CodeImage until handler and
+  message destructor finish.
+- Windows loopback source fixtures cover accept->WSARecv, bounded
+  wait and retry of blocked accepted connection after a transport
+  socket slot is released.
+- Host workers are still required to drive both the dedicated
+  AcceptEx completion port and the full-duplex transport's GQCS
+  queue. This pump does not yet constitute a unified one-port
+  native server or automatic replacement for the Mio EchoServer.
+- Source-only: no compilation, tests, CI, OS ABI verification,
+  benchmarks, memory sanitizer or performance tuning executed.
