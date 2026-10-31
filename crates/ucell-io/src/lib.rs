@@ -1,15 +1,17 @@
 //! Generation-tagged I/O operation and pinned buffer lifecycle.
 //! Abstract protocol only: OS-specific IOCP/epoll submission is pending.
 //! Cancellation requests NEVER free an in-flight buffer until completion.
+use std::collections::VecDeque;
 use std::panic::{catch_unwind,AssertUnwindSafe};
-use std::sync::{Arc,Mutex,MutexGuard};
+use std::sync::{Arc,Condvar,Mutex,MutexGuard};
+use std::time::Duration;
 use ucell_lifecycle::{ImagePin,PinnedResource,RetainReason};
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct OpToken{pub slot:u64,pub generation:u64}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum OpError{
  Capacity,InvalidToken,Stale,NotReady,Busy,InvalidPinReason,
- CallbackPanicked,WrongPhase,Cancelled,
+ CallbackPanicked,WrongPhase,Cancelled,CompletionPending,Closed,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum IoResult{Bytes(usize),Cancelled,Failed(i32)}
@@ -55,11 +57,24 @@ struct Slot{
  cancel_requested:bool,
  inspections:usize,
  phase:Phase,
+ // Final OS acknowledgement stays here until all short leases end.
+ pending_completion:Option<Completion>,
 }
 struct Table{
- slots:Vec<Slot>,free:Vec<usize>,active:usize,
+ slots:Vec<Slot>,free:Vec<usize>,ready:VecDeque<OpToken>,
+ active:usize,stopped:bool,
 }
-pub struct OperationTable{table:Mutex<Table>,capacity:usize}
+pub struct OperationTable{
+ table:Mutex<Table>,ready_wake:Condvar,capacity:usize
+}
+/// Shutdown only requests cancellation; outstanding OS operations
+/// retain their buffers until authoritative completion.
+#[derive(Debug,Default,PartialEq,Eq)]
+pub struct ShutdownPending{
+ pub prepared:Vec<OpToken>,
+ pub armed:Vec<OpToken>,
+ pub synchronous:Vec<OpToken>,
+}
 /// Stable, immutable native I/O data and exact pinned CodeImage retained
 /// until a synchronous nonblocking syscall returns.
 struct BufferLease<'a>{
@@ -74,6 +89,10 @@ impl Drop for BufferLease<'_>{
   if let Ok(slot)=OperationTable::get(&mut table,self.token){
    debug_assert!(slot.inspections>0);
    slot.inspections-=1;
+   if slot.inspections==0&&slot.pending_completion.is_some(){
+    table.ready.push_back(self.token);
+    self.table.ready_wake.notify_one();
+   }
   }
   // The mutex is dropped before the ImagePin field is destroyed.
  }
@@ -83,7 +102,10 @@ fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
 }
 impl OperationTable{
  pub fn new(capacity:usize)->Self{
-  Self{table:Mutex::new(Table{slots:Vec::new(),free:Vec::new(),active:0}),capacity}
+  Self{table:Mutex::new(Table{
+   slots:Vec::new(),free:Vec::new(),ready:VecDeque::new(),
+   active:0,stopped:false
+  }),ready_wake:Condvar::new(),capacity}
  }
  /// Caller must arrange actual OS submission after acquiring this token.
  /// On a failed submission, call complete(token, Failed(...)) immediately.
@@ -108,6 +130,7 @@ impl OperationTable{
   &self,bytes:Vec<u8>,pin:Option<ImagePin>,phase:Phase
  )->Result<OpToken,OpError>{
   let mut table=lock(&self.table);
+  if table.stopped{return Err(OpError::Closed);}
   if table.active>=self.capacity{return Err(OpError::Capacity);}
   // Arc<[u8]> is an immutable, stable allocation for synchronous
   // nonblocking write calls, and can be retained outside the table mutex.
@@ -123,12 +146,13 @@ impl OperationTable{
    entry.cancel_requested=false;
    entry.inspections=0;
    entry.phase=phase;
+   entry.pending_completion=None;
    (slot,next)
   }else{
    let slot=table.slots.len();
    table.slots.push(Slot{
     generation:1,buffer:Some(buffer),code_pin:pin,
-    cancel_requested:false,inspections:0,phase
+    cancel_requested:false,inspections:0,phase,pending_completion:None
    });
    (slot,1)
   };
@@ -148,6 +172,7 @@ impl OperationTable{
  /// only when the OS guarantees no outstanding reference to the buffer.
  pub fn arm_async(&self,token:OpToken)->Result<(),OpError>{
   let mut table=lock(&self.table);
+  if table.stopped{return Err(OpError::Closed);}
   let entry=Self::get(&mut table,token)?;
   if entry.phase!=Phase::Prepared{return Err(OpError::WrongPhase);}
   if entry.cancel_requested{return Err(OpError::Cancelled);}
@@ -159,6 +184,7 @@ impl OperationTable{
  pub fn cancel(&self,token:OpToken)->Result<bool,OpError>{
   let mut table=lock(&self.table);
   let entry=Self::get(&mut table,token)?;
+  if entry.pending_completion.is_some(){return Err(OpError::CompletionPending);}
   let first=!entry.cancel_requested;
   entry.cancel_requested=true;
   // Deliberately no buffer release here.
@@ -176,6 +202,7 @@ impl OperationTable{
   let lease={
    let mut table=lock(&self.table);
    let entry=Self::get(&mut table,token)?;
+   if entry.pending_completion.is_some(){return Err(OpError::CompletionPending);}
    let next=entry.inspections.checked_add(1).ok_or(OpError::Capacity)?;
    let lease=BufferLease{
     table:self,token,
@@ -252,6 +279,7 @@ impl OperationTable{
    let mut table=lock(&self.table);
    let index=usize::try_from(token.slot).map_err(|_|OpError::InvalidToken)?;
    let entry=Self::get(&mut table,token)?;
+   if entry.pending_completion.is_some(){return Err(OpError::CompletionPending);}
    match (entry.phase,how){
     (Phase::Synchronous,Finish::Synchronous)|
     (Phase::Prepared,Finish::Unsubmitted)|
@@ -280,6 +308,88 @@ impl OperationTable{
   // callback lifetime with no unprotected unload interval.
   Ok((Completion{result,cancel_requested:cancelled},pin))
  }
+ /// Store exactly one definitive kernel completion per armed slot.
+ /// Unlike complete_async, this never discards a BUSY completion.
+ ///
+ /// # Safety
+ /// The OS must have finished using the buffer for this token and
+ /// generation. Timeouts, cancellation, or submission are insufficient.
+ pub unsafe fn acknowledge_async(
+  &self,token:OpToken,result:IoResult
+ )->Result<(),OpError>{
+  let mut table=lock(&self.table);
+  let entry=Self::get(&mut table,token)?;
+  if entry.phase!=Phase::Armed{return Err(OpError::WrongPhase);}
+  if entry.pending_completion.is_some(){return Err(OpError::CompletionPending);}
+  if let IoResult::Bytes(n)=result{
+   if n>entry.buffer.as_ref().expect("live slot has buffer").len(){
+    return Err(OpError::InvalidToken);
+   }
+  }
+  let cancelled=entry.cancel_requested;
+  let ready=entry.inspections==0;
+  entry.pending_completion=Some(Completion{result,cancel_requested:cancelled});
+  if ready{
+   table.ready.push_back(token);
+   self.ready_wake.notify_one();
+  }
+  Ok(())
+ }
+ /// Collect a final kernel acknowledgement when no short buffer lease
+ /// remains. Completion and all returned guest-owned values remain
+ /// guarded by the exact old image via a Callback-classified pin.
+ pub fn try_take_ready_async(&self)->Option<(OpToken,ConfirmedCompletion)>{
+  let (token,outcome,pin)={
+   let mut table=lock(&self.table);
+   let token=table.ready.pop_front()?;
+   let index=usize::try_from(token.slot).expect("queued token index");
+   let entry=Self::get(&mut table,token).expect("queued live generation");
+   debug_assert_eq!(entry.inspections,0);
+   let outcome=entry.pending_completion.take().expect("queued ack");
+   let pin=entry.code_pin.take().expect("async native image pin");
+   entry.buffer=None;
+   table.free.push(index);
+   table.active-=1;
+   (token,outcome,pin)
+  };
+  let callback_pin=pin.reclassify(RetainReason::Callback);
+  drop(pin);
+  Some((token,ConfirmedCompletion{outcome,callback_pin}))
+ }
+ /// Block only the Host/OS completion management thread, never an Actor
+ /// scheduler worker. None represents timeout, not kernel completion.
+ pub fn wait_ready_async(
+  &self,timeout:Duration
+ )->Option<(OpToken,ConfirmedCompletion)>{
+  let mut table=lock(&self.table);
+  if table.ready.is_empty(){
+   table=self.ready_wake.wait_timeout_while(
+    table,timeout,|state|state.ready.is_empty()
+   ).unwrap_or_else(|poisoned|poisoned.into_inner()).0;
+  }
+  drop(table);
+  self.try_take_ready_async()
+ }
+ /// Stop new admission, request cancellation, retain ALL outstanding
+ /// buffers/pins until their owners explicitly finalize them.
+ /// Snapshot reports which OS operations require backend drain.
+ pub fn shutdown(&self)->ShutdownPending{
+  let mut table=lock(&self.table);
+  table.stopped=true;
+  let mut pending=ShutdownPending::default();
+  for (slot,entry) in table.slots.iter_mut().enumerate(){
+   if entry.buffer.is_none(){continue;}
+   let token=OpToken{slot:slot as u64,generation:entry.generation};
+   if entry.pending_completion.is_none(){entry.cancel_requested=true;}
+   match entry.phase{
+    Phase::Synchronous=>pending.synchronous.push(token),
+    Phase::Prepared=>pending.prepared.push(token),
+    Phase::Armed=>pending.armed.push(token),
+   }
+  }
+  pending
+ }
+ pub fn is_stopped(&self)->bool{lock(&self.table).stopped}
  pub fn active(&self)->usize{lock(&self.table).active}
 }
 #[cfg(test)]
