@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::panic::{catch_unwind,AssertUnwindSafe};
 use std::sync::{Arc,Condvar,Mutex,MutexGuard};
-use std::time::Duration;
+use std::time::{Duration,Instant};
 use ucell_lifecycle::{ImagePin,PinnedResource,RetainReason};
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct OpToken{pub slot:u64,pub generation:u64}
@@ -391,14 +391,24 @@ impl OperationTable{
  pub fn wait_ready_async(
   &self,timeout:Duration
  )->Option<(OpToken,ConfirmedCompletion)>{
-  let mut table=lock(&self.table);
-  if table.ready.is_empty(){
-   table=self.ready_wake.wait_timeout_while(
-    table,timeout,|state|state.ready.is_empty()
-   ).unwrap_or_else(|poisoned|poisoned.into_inner()).0;
+  let started=Instant::now();
+  loop{
+   let mut table=lock(&self.table);
+   if !table.ready.is_empty(){
+    drop(table);
+    if let Some(event)=self.try_take_ready_async(){return Some(event);}
+    // Another consumer claimed the wakeup. Still wait until our
+    // OWN deadline expires; a stolen event is not a timeout.
+    continue;
+   }
+   let remaining=timeout.saturating_sub(started.elapsed());
+   if remaining.is_zero(){return None;}
+   let (next,_)=self.ready_wake.wait_timeout(
+    table,remaining
+   ).unwrap_or_else(|poisoned|poisoned.into_inner());
+   table=next;
+   drop(table);
   }
-  drop(table);
-  self.try_take_ready_async()
  }
  /// Stop new admission, request cancellation, retain ALL outstanding
  /// buffers/pins until their owners explicitly finalize them.
