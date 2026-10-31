@@ -9,6 +9,12 @@ use std::sync::atomic::{AtomicUsize,Ordering};
 use std::sync::{Arc,Mutex,MutexGuard};
 use ucell_code_lifetime::CodeImage;
 
+// A registered callback is identified by a non-reused process-local
+// token. Users acquire an Arc-backed lease before invoking native code;
+// unregistration cannot free an in-flight callback or its old CodeImage.
+mod callbacks;
+pub use callbacks::{CallbackId,CallbackError,CallbackRegistry,CallbackLease};
+
 pub const REASONS:usize=6;
 #[derive(Copy,Clone,Debug,PartialEq,Eq)]
 #[repr(usize)]
