@@ -42,6 +42,31 @@ release retirement and Rust panic payloads may execute guest/native drop glue.
   handle are released. The resulting failure still requests Actor
   cancellation.
 
+## Moved native callbacks cannot escape their CodeImage pin
+
+`PinnedCallback::run` previously consumed a callback and returned
+an unconstrained plain `R`. A caller could write
+`callback.run(|f| f)`: the returned `F` might still be a callable
+native function wrapper, but the only `ImagePin` was destroyed on
+return from `run`. Native DSO retirement could then unload code that
+the escaped callback would invoke.
+
+`PinnedCallback::run` now returns `PinnedResource<R>`, not `R`.
+This wrapper holds a cloned classified `ImagePin` through the entire
+lifetime and final destructor of the returned object. The original
+callback captures are destroyed while the original pin is alive;
+returned guest-owned values remain protected until the caller drops
+the pinned result. An ordinary scalar result can be read with
+`pinned.get()`. Returning the callback itself also remains guarded.
+
+**Compatibility note:** this deliberately changes the source signature
+of `run` during the pre-ABI-freeze period. Any caller expecting `R`
+must retain the returned `PinnedResource<R>` and access its contents
+through `get`/`get_mut`, rather than extracting unsafe native
+pointers. This is not a guarantee for deliberately untracked raw FFI
+pointers or native objects moved out through user-defined interior
+mutability; those still require explicit pin ownership contracts.
+
 ## New source-only regressions
 
 - Reentrant native handler panic and migration-adapter panic payload
