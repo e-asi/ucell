@@ -64,6 +64,15 @@ struct Table{
  slots:Vec<Slot>,free:Vec<usize>,ready:VecDeque<OpToken>,
  active:usize,stopped:bool,
 }
+/// An independent stable, immutable allocation owned by the OS
+/// submission context until the final completion packet. Its Arc is
+/// separate from any short synchronous BufferLease.
+pub struct KernelBuffer{bytes:Arc<[u8]>}
+impl KernelBuffer{
+ pub fn as_ptr(&self)->*const u8{self.bytes.as_ptr()}
+ pub fn len(&self)->usize{self.bytes.len()}
+ pub fn is_empty(&self)->bool{self.bytes.is_empty()}
+}
 pub struct OperationTable{
  table:Mutex<Table>,ready_wake:Condvar,capacity:usize
 }
@@ -189,6 +198,19 @@ impl OperationTable{
   if entry.cancel_requested{return Err(OpError::Cancelled);}
   entry.phase=Phase::Armed;
   Ok(())
+ }
+ /// Obtain a stable, Arc-owned view of the ARMED buffer for a
+ /// native kernel submission. The OS driver must keep KernelBuffer
+ /// in the heap-stable OVERLAPPED context until the final completion;
+ /// this method never lends a stack-scoped slice to the kernel.
+ pub fn retain_kernel_buffer(&self,token:OpToken)->Result<KernelBuffer,OpError>{
+  let mut table=lock(&self.table);
+  let entry=Self::get(&mut table,token)?;
+  if entry.phase!=Phase::Armed{return Err(OpError::WrongPhase);}
+  if entry.pending_completion.is_some(){return Err(OpError::CompletionPending);}
+  Ok(KernelBuffer{
+   bytes:Arc::clone(entry.buffer.as_ref().expect("active buffer"))
+  })
  }
  /// Cancel is only an intent, even for a PREPARED operation. The caller
  /// must still release a never-submitted token explicitly.
@@ -1120,6 +1142,32 @@ mod tests{
   expected.sort_by_key(|(token,_)|token.slot);
   assert_eq!(delivered,expected);
   assert_eq!(ops.stats().total,0);
+  assert!(registry.reclaim(id));
+ }
+ 
+ #[test]
+ fn kernel_buffer_keeps_exact_allocation_stable_through_os_submission(){
+  use ucell_code_lifetime::CodeImage;
+  use ucell_lifecycle::ResidencyRegistry;
+  let registry=ResidencyRegistry::new();
+  let id=[151u8;32];
+  registry.register(Arc::new(CodeImage::new(151,id,1,()))).unwrap();
+  let ops=OperationTable::new(1);
+  let token=ops.begin_async_pinned(vec![3,4,5],
+   registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+  assert!(matches!(ops.retain_kernel_buffer(token),Err(OpError::WrongPhase)));
+  ops.arm_async(token).unwrap();
+  let buffer=ops.retain_kernel_buffer(token).unwrap();
+  assert_eq!(buffer.len(),3);
+  assert_eq!(unsafe {std::slice::from_raw_parts(buffer.as_ptr(),buffer.len())},
+   &[3,4,5]);
+  unsafe {ops.acknowledge_async(token,IoResult::Bytes(3))}.unwrap();
+  assert!(matches!(ops.retain_kernel_buffer(token),
+   Err(OpError::CompletionPending)));
+  let (_,result)=ops.try_take_ready_async().unwrap();
+  assert_eq!(result.outcome.result,IoResult::Bytes(3));
+  drop(result);
+  drop(buffer);
   assert!(registry.reclaim(id));
  }
 }
