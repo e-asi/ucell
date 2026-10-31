@@ -1420,3 +1420,55 @@ This milestone is NOT a verified or production-ready implementation.
 - Updated docs/compiler-status.md and implementation status.
   All commits remain on the existing feature/runtime-s0 branch.
   No build, tests, CI, benchmarks or intermediate verification run.
+
+## New direct LLVM synchronous Actor Guest backend — source-only checkpoint
+
+- Added `ucellc_mir::lower_actor_handler`: verified per-Actor scalar
+  state-field rewriting to private MIR bindings; state fields become
+  first native inputs/outputs, followed by typed Handler message
+  parameters. Arbitrary `state` expressions, unsupported fields,
+  arbitrary calls, async and constructor-based Actors fail before
+  native code is emitted.
+- Added `ucellc_llvm::emit_actor_core`: each Handler body emits a
+  real LLVM `ucell_actor_<Actor>_<Handler>_core` native function.
+  A simple i64 scalar C boundary transports i64/u64 bits and
+  normalized bool 0/1 into typed native LLVM CFG. On success its
+  only observable output is private state/reply cells and status 0.
+  Checked arithmetic, divide/rem and loop-budget failure return
+  GuestStatus Failed (3) instead of process-fatal llvm.trap.
+- Reused existing `ucellc_actor` canonical GuestV1: the Rust ABI
+  shim still validates TypeId/schema/Handler ID/message fields,
+  serializes canonical state/reply and performs additive migration.
+  Native LLVM bodies are linked into the SAME cdylib/CodeImage,
+  not separately reloaded or linked to an unpinned function pointer.
+  The original generated Rust Actor Handler remains the fallback.
+- Added `ucellc-actor/src/llvm_guest.rs` project generator,
+  linking target LLVM `actor.ll` via Clang in `build.rs`. Added
+  `ucellc actor-llvm-generate` and `actor-llvm-build` CLI commands,
+  and examples/cer-llvm-actor/main.cer with instructions.
+- Generic scalar MIR now lowers true Boolean short-circuit `&&`/
+  `||` to CFG branches and a join slot. The unselected RHS
+  cannot trigger arithmetic traps or further computation.
+  Native Actor Handler uses the same CFG machinery.
+- Generated GuestV1 Rust state/reply output now rejects aliased
+  output span descriptors, metadata overlaps, and overlapping
+  canonical output buffers before copying bytes, using checked
+  pointer interval arithmetic. Both the bootstrap and LLVM Actor
+  generated bridges share this safety correction.
+- Source regression fixtures assert canonical Schema, initial
+  state and MessageCatalog byte parity between bootstrap and
+  LLVM Actor implementations, independent native symbols for
+  multiple handlers, bool and unsigned scalar FFI, nontrapping
+  status errors, invalid source rejection, and short-circuit CFG.
+- Source docs: docs/native-llvm-actor.md,
+  docs/compiler-status.md, docs/implementation-status.md.
+- OPEN: native async Actor Handler continuation integration,
+  a real cooperative yield/resume scheduler ABI, generic/aggregate
+  state/values, effect-safe direct calls, signed CodeImage hot
+  upgrade execute/unload validation, Windows+Linux Clang ABI tests,
+  QPS/latency/allocator benchmarks and end-to-end compiler
+  acceptance. Direct LLVM Actor is a restricted scalar subset,
+  NOT a fully completed production language.
+- All changes committed to one existing feature/runtime-s0
+  development branch. As requested: NO compilation, tests,
+  CI, native execution, performance measurements or merge to main.
