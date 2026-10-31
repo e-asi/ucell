@@ -36,10 +36,56 @@ Prepared --arm_async--> Armed --OS final completion--> Completed
 - The operation slot is retired only once, after the final result is
   validated and no buffer inspections remain. A reused slot increments
   generation; stale completions cannot retire a different request.
-- If completion arrives while a `with_buffer` inspection still holds
-  a short lease, finalization returns `Busy`; the future native backend
-  MUST retain the OS completion and retry after the inspection ends.
-  The present source does not yet implement that backend queue.
+- `acknowledge_async` (unsafe, requires final OS completion proof)
+  retains one completion in its original slot even when a short
+  `with_buffer` lease remains active. Duplicate acknowledgement is
+  rejected with `CompletionPending`. A late cancel or new inspection
+  cannot change the already-snapshotted completion result.
+- When the last inspection finishes, its RAII `BufferLease` enqueues
+  the operation token in a bounded ready FIFO and signals a Condvar.
+  `try_take_ready_async`/`wait_ready_async(timeout)` transfer the
+  NativeIo pin into the completion callback pin and free the slot.
+  No completion event must be retried or thrown away on `Busy`.
+- The legacy unsafe `complete_async` remains for callers with no
+  overlapping short inspection; it deliberately rejects any token
+  already acknowledged through the queued API. New kernel drivers
+  should prefer `acknowledge_async` and consume the ready queue.
+- `shutdown` seals admission and requests cancellation, but does
+  not finalize kernel operations. Its `ShutdownPending` snapshot
+  identifies Prepared/Armed/synchronous live operations. Host drivers
+  must perform final OS cancellation and acknowledgement for Armed
+  operations and synchronous settlement for the Mio path.
+- `abort_prepared_after_shutdown` can release slots provably NOT
+  handed to the kernel; slots with outstanding inspection leases
+  are skipped and may be retried after they finish. `OperationStats`
+  reports prepared, awaiting-kernel, deferred-by-inspection, ready
+  and synchronous counts.
+- As an emergency safety fallback, dropping OperationTable with a
+  still-Armed, unacknowledged operation intentionally leaks its native
+  CodeImage pin and stable buffer rather than freeing memory that
+  the kernel may still be accessing. This is NOT normal cleanup:
+  a production backend must retain its Arc<OperationTable> and drain
+  every OS completion before destruction.
+
+## Completion acknowledgement and drain boundary
+
+The OS completion driver calls `unsafe acknowledge_async(token, result)`
+ONLY after the kernel has definitively finished using that token's
+buffer. The slot owns the unique immutable result, including the
+cancel-requested bit as it stood at acknowledgement time. Multiple
+completions cannot enqueue duplicate tokens.
+
+The backend then drains `try_take_ready_async()` in a loop or blocks
+on `wait_ready_async(timeout)` from a dedicated management thread;
+this must NEVER run on an Actor scheduler worker. The queue size is
+bounded by the operation table capacity because each live slot owns
+at most one final acknowledgement.
+
+**Backend integration is still required:** IOCP completion dispatch,
+kernel-owned OVERLAPPED context lifetimes and OS cancellation/drain
+logic are not implemented merely by these portable table methods.
+Likewise, the Mio readiness reactor continues using the existing
+short synchronous write/complete path.
 
 ## Completion-to-callback handoff
 
