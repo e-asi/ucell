@@ -217,18 +217,28 @@ impl OperationTable{
   Ok(done)
  }
  /// A kernel submit which was armed but SYNCHRONOUSLY REJECTED and
- /// guaranteed no outstanding kernel use. Never call for Pending/IOCP
- /// operations or after a completion can still arrive.
- pub fn submission_rejected(&self,token:OpToken,result:IoResult)
+ /// guaranteed no outstanding kernel use. Never call for Pending/IOCP.
+ ///
+ /// # Safety
+ /// The OS must have definitively rejected this exact armed request,
+ /// and no kernel callback/completion can still reference its buffer.
+ /// An unsafe caller violating this rule can create use-after-free.
+ pub unsafe fn submission_rejected(&self,token:OpToken,result:IoResult)
  ->Result<Completion,OpError>{
   let (done,pin)=self.finish(token,result,Finish::Rejected)?;
   drop(pin);
   Ok(done)
  }
  /// Only a definitive OS final completion can reclaim an ARMED buffer.
- /// The returned capability changes NativeIo residency to Callback:
- /// the network driver MUST keep it while mapping the final result.
- pub fn complete_async(&self,token:OpToken,result:IoResult)
+ /// The returned capability changes NativeIo residency to Callback.
+ ///
+ /// # Safety
+ /// The backend must have observed the kernel's FINAL completion for
+ /// this exact token and generation. A cancellation request, timeout,
+ /// or initial submit success alone does NOT grant that guarantee.
+ /// The backend must ensure there is no further kernel access to
+ /// this buffer and cannot issue this completion notification twice.
+ pub unsafe fn complete_async(&self,token:OpToken,result:IoResult)
  ->Result<ConfirmedCompletion,OpError>{
   let (outcome,pin)=self.finish(token,result,Finish::Confirmed)?;
   let pin=pin.expect("strict kernel async operation has a NativeIo image pin");
@@ -395,7 +405,7 @@ mod tests{
   let token=table.begin_async_pinned(vec![1,2,3,4],
    registry.pin(image,RetainReason::NativeIo).unwrap()).unwrap();
   assert_eq!(table.complete(token,IoResult::Cancelled),Err(OpError::WrongPhase));
-  assert!(matches!(table.complete_async(token,IoResult::Bytes(4)),
+  assert!(matches!(unsafe {table.complete_async(token,IoResult::Bytes(4))},
    Err(OpError::WrongPhase)));
   assert_eq!(table.active(),1);
   assert_eq!(registry.pins(image),Ok(1));
@@ -407,10 +417,10 @@ mod tests{
   assert_eq!(table.complete(token,IoResult::Cancelled),Err(OpError::WrongPhase));
   assert_eq!(registry.pins(image),Ok(1));
   assert!(!registry.reclaim(image));
-  let completed=table.complete_async(token,IoResult::Bytes(2)).unwrap();
+  let completed=unsafe {table.complete_async(token,IoResult::Bytes(2))}.unwrap();
   assert_eq!(completed.outcome.result,IoResult::Bytes(2));
   assert!(completed.outcome.cancel_requested);
-  assert!(matches!(table.complete_async(token,IoResult::Cancelled),
+  assert!(matches!(unsafe {table.complete_async(token,IoResult::Cancelled)},
    Err(OpError::NotReady)));
   assert_eq!(registry.pins(image),Ok(1));
   assert_eq!(registry.report()[0].pinned_by_reason[RetainReason::Callback as usize],1);
@@ -430,7 +440,7 @@ mod tests{
    registry.pin(image,RetainReason::NativeIo).unwrap()).unwrap();
   assert!(table.cancel(early).unwrap());
   assert_eq!(table.arm_async(early),Err(OpError::Cancelled));
-  assert!(matches!(table.complete_async(early,IoResult::Cancelled),
+  assert!(matches!(unsafe {table.complete_async(early,IoResult::Cancelled)},
    Err(OpError::WrongPhase)));
   assert!(table.abort_unsubmitted(early,IoResult::Cancelled).unwrap().cancel_requested);
   let next=table.begin_async_pinned(vec![10],
@@ -439,8 +449,8 @@ mod tests{
   assert_ne!(next.generation,early.generation);
   assert_eq!(table.abort_unsubmitted(early,IoResult::Failed(-1)),Err(OpError::Stale));
   table.arm_async(next).unwrap();
-  assert_eq!(table.submission_rejected(next,IoResult::Bytes(1)),Err(OpError::WrongPhase));
-  table.submission_rejected(next,IoResult::Failed(-2)).unwrap();
+  assert_eq!(unsafe {table.submission_rejected(next,IoResult::Bytes(1))},Err(OpError::WrongPhase));
+  unsafe {table.submission_rejected(next,IoResult::Failed(-2))}.unwrap();
   assert_eq!(table.active(),0);
   assert_eq!(registry.pins(image),Ok(0));
   assert!(registry.reclaim(image));
@@ -458,11 +468,11 @@ mod tests{
   table.arm_async(token).unwrap();
   table.with_buffer(token,|bytes|{
    assert_eq!(bytes.len(),2);
-   assert!(matches!(table.complete_async(token,IoResult::Bytes(2)),
+   assert!(matches!(unsafe {table.complete_async(token,IoResult::Bytes(2))},
     Err(OpError::Busy)));
    assert_eq!(registry.pins(image),Ok(2));
   }).unwrap();
-  table.complete_async(token,IoResult::Bytes(2)).unwrap();
+  unsafe {table.complete_async(token,IoResult::Bytes(2))}.unwrap();
   assert_eq!(registry.pins(image),Ok(0));
   assert!(registry.reclaim(image));
  }
@@ -490,7 +500,7 @@ mod tests{
   let token=table.begin_async_pinned(vec![1],
    registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
   table.arm_async(token).unwrap();
-  let completion=table.complete_async(token,IoResult::Bytes(1)).unwrap();
+  let completion=unsafe {table.complete_async(token,IoResult::Bytes(1))}.unwrap();
   assert_eq!(completion.image_version(),114);
   assert_eq!(table.active(),0);
   assert_eq!(registry.report()[0].pinned_by_reason[RetainReason::NativeIo as usize],0);
@@ -531,7 +541,7 @@ mod tests{
   let token=table.begin_async_pinned(vec![7],
    registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
   table.arm_async(token).unwrap();
-  let completion=table.complete_async(token,IoResult::Failed(-1)).unwrap();
+  let completion=unsafe {table.complete_async(token,IoResult::Failed(-1))}.unwrap();
   let dropped=Arc::new(AtomicBool::new(false));
   let live=Arc::clone(&registry);
   let done=Arc::clone(&dropped);
