@@ -61,6 +61,9 @@ struct Slot{
  phase:Phase,
  // Final OS acknowledgement stays here until all short leases end.
  pending_completion:Option<Completion>,
+ // Recv buffer memory is owned by the separate pinned OS context.
+ // The OperationTable never aliases kernel-writable bytes through Arc.
+ receive_capacity:Option<usize>,
 }
 struct Table{
  slots:Vec<Slot>,free:Vec<usize>,ready:VecDeque<OpToken>,
@@ -132,24 +135,35 @@ impl OperationTable{
  /// Caller must arrange actual OS submission after acquiring this token.
  /// On a failed submission, call complete(token, Failed(...)) immediately.
  pub fn begin(&self,bytes:Vec<u8>)->Result<OpToken,OpError>{
-  self.begin_internal(bytes,None,Phase::Synchronous)
+  self.begin_internal(bytes,None,Phase::Synchronous,None)
  }
  /// A native OS operation retains its exact CodeImage through the final
  /// completion. A cancellation REQUEST only marks the token; it does not
  /// free the buffer nor this pin until complete() confirms OS completion.
  pub fn begin_pinned(&self,bytes:Vec<u8>,pin:ImagePin)->Result<OpToken,OpError>{
   if pin.reason()!=RetainReason::NativeIo{return Err(OpError::InvalidPinReason);}
-  self.begin_internal(bytes,Some(pin),Phase::Synchronous)
+  self.begin_internal(bytes,Some(pin),Phase::Synchronous,None)
  }
  /// Reserve an OS-async operation with its native CodeImage and stable
  /// buffer, without yet handing ownership to the kernel. A failed
  /// submission must use abort_unsubmitted() or submission_rejected().
  pub fn begin_async_pinned(&self,bytes:Vec<u8>,pin:ImagePin)->Result<OpToken,OpError>{
   if pin.reason()!=RetainReason::NativeIo{return Err(OpError::InvalidPinReason);}
-  self.begin_internal(bytes,Some(pin),Phase::Prepared)
+  self.begin_internal(bytes,Some(pin),Phase::Prepared,None)
+ }
+ /// Reserve a kernel-writable receive operation without copying or
+ /// aliasing the mutable WSABUF into an immutable Arc<[u8]>.
+ /// Its actual receive allocation lives in the OS completion context.
+ pub fn begin_async_receive_pinned(
+  &self,capacity:usize,pin:ImagePin
+ )->Result<OpToken,OpError>{
+  if pin.reason()!=RetainReason::NativeIo{return Err(OpError::InvalidPinReason);}
+  if capacity==0||capacity>u32::MAX as usize{return Err(OpError::Capacity);}
+  self.begin_internal(Vec::new(),Some(pin),Phase::Prepared,Some(capacity))
  }
  fn begin_internal(
-  &self,bytes:Vec<u8>,pin:Option<ImagePin>,phase:Phase
+  &self,bytes:Vec<u8>,pin:Option<ImagePin>,phase:Phase,
+  receive_capacity:Option<usize>
  )->Result<OpToken,OpError>{
   let mut table=lock(&self.table);
   if table.stopped{return Err(OpError::Closed);}
@@ -169,12 +183,14 @@ impl OperationTable{
    entry.inspections=0;
    entry.phase=phase;
    entry.pending_completion=None;
+   entry.receive_capacity=receive_capacity;
    (slot,next)
   }else{
    let slot=table.slots.len();
    table.slots.push(Slot{
     generation:1,buffer:Some(buffer),code_pin:pin,
-    cancel_requested:false,inspections:0,phase,pending_completion:None
+    cancel_requested:false,inspections:0,phase,pending_completion:None,
+    receive_capacity
    });
    (slot,1)
   };
@@ -209,6 +225,7 @@ impl OperationTable{
   let mut table=lock(&self.table);
   let entry=Self::get(&mut table,token)?;
   if entry.phase!=Phase::Armed{return Err(OpError::WrongPhase);}
+  if entry.receive_capacity.is_some(){return Err(OpError::WrongPhase);}
   if entry.pending_completion.is_some(){return Err(OpError::CompletionPending);}
   Ok(KernelBuffer{
    bytes:Arc::clone(entry.buffer.as_ref().expect("active buffer"))
@@ -239,6 +256,7 @@ impl OperationTable{
    let stopped=table.stopped;
    let entry=Self::get(&mut table,token)?;
    if stopped&&entry.phase==Phase::Prepared{return Err(OpError::Closed);}
+   if entry.receive_capacity.is_some(){return Err(OpError::WrongPhase);}
    if entry.pending_completion.is_some(){return Err(OpError::CompletionPending);}
    let next=entry.inspections.checked_add(1).ok_or(OpError::Capacity)?;
    let lease=BufferLease{
@@ -347,9 +365,10 @@ impl OperationTable{
     return Err(OpError::WrongPhase);
    }
    if let IoResult::Bytes(count)=result{
-    if count>entry.buffer.as_ref().ok_or(OpError::NotReady)?.len(){
-     return Err(OpError::InvalidToken);
-    }
+    let max=entry.receive_capacity.unwrap_or(
+     entry.buffer.as_ref().ok_or(OpError::NotReady)?.len()
+    );
+    if count>max{return Err(OpError::InvalidToken);}
    }
    let cancelled=entry.cancel_requested;
    let pin=entry.code_pin.take();
@@ -376,9 +395,10 @@ impl OperationTable{
   if entry.phase!=Phase::Armed{return Err(OpError::WrongPhase);}
   if entry.pending_completion.is_some(){return Err(OpError::CompletionPending);}
   if let IoResult::Bytes(n)=result{
-   if n>entry.buffer.as_ref().expect("live slot has buffer").len(){
-    return Err(OpError::InvalidToken);
-   }
+   let max=entry.receive_capacity.unwrap_or(
+    entry.buffer.as_ref().expect("live slot has buffer").len()
+   );
+   if n>max{return Err(OpError::InvalidToken);}
   }
   let cancelled=entry.cancel_requested;
   let ready=entry.inspections==0;
@@ -1170,6 +1190,31 @@ mod tests{
   assert_eq!(result.outcome.result,IoResult::Bytes(3));
   drop(result);
   drop(buffer);
+  assert!(registry.reclaim(id));
+ }
+ 
+ #[test]
+ fn kernel_receive_tracks_bounds_without_aliasing_native_write_buffer(){
+  use ucell_code_lifetime::CodeImage;
+  use ucell_lifecycle::ResidencyRegistry;
+  let registry=ResidencyRegistry::new();
+  let id=[152u8;32];
+  registry.register(Arc::new(CodeImage::new(152,id,1,()))).unwrap();
+  let table=OperationTable::new(1);
+  let token=table.begin_async_receive_pinned(16,
+   registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+  assert_eq!(table.with_buffer(token,|_|()),Err(OpError::WrongPhase));
+  table.arm_async(token).unwrap();
+  assert!(matches!(table.retain_kernel_buffer(token),Err(OpError::WrongPhase)));
+  assert_eq!(unsafe{table.acknowledge_async(token,IoResult::Bytes(17))},
+   Err(OpError::InvalidToken));
+  assert_eq!(table.active(),1);
+  unsafe{table.acknowledge_async(token,IoResult::Bytes(16))}.unwrap();
+  assert_eq!(table.stats().ready,1);
+  let (_,completion)=table.try_take_ready_async().unwrap();
+  assert_eq!(completion.outcome.result,IoResult::Bytes(16));
+  assert_eq!(registry.pins(id),Ok(1));
+  drop(completion);
   assert!(registry.reclaim(id));
  }
 }
