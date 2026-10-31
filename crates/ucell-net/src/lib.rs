@@ -35,6 +35,15 @@ pub mod epoll_actor;
 #[cfg(target_os="linux")]
 pub mod linux_stream;
 #[cfg(target_os="linux")]
+pub mod linux_accept;
+#[cfg(target_os="linux")]
+pub mod linux_server;
+#[cfg(target_os="linux")]
+pub use linux_accept::{EpollAcceptor,AcceptedSocket as EpollAcceptedSocket};
+#[cfg(target_os="linux")]
+pub use linux_server::{LinuxServerPump,ServerAccept};
+
+#[cfg(target_os="linux")]
 pub use linux_epoll::{
     EpollReactor,EpollToken,EpollInterest,EpollReady,EpollError,
     EpollSocketLease,
