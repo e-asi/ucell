@@ -1,4 +1,5 @@
-//! ucellc scalar LLVM AOT prototype. Actor and async codegen unsupported.
+//! ucellc scalar LLVM AOT plus experimental native Actor and async codegen commands.
+//! Scalar build/emit-llvm remain separate from GuestV1/GuestAsyncV1 generation.
 use std::env;
 use std::fs;
 use std::path::{Path,PathBuf};
@@ -283,12 +284,19 @@ fn go()->Result<(),String>{
   }
   "emit-mir"=>{
    let ast=program(input)?;
-   for item in &ast.items{
-    if let ucellc_parser::Item::Function(f)=item{
-     let mir=ucellc_mir::lower_function(f)
-      .map_err(|err|format!("{}: {}",f.name,err.message))?;
-     println!("{mir:#?}");
-    }
+   // Scalar MIR linking needs the FULL module signature table before
+   // any function body is lowered. Actor/async entries are routed
+   // through their separate typed codegen paths.
+   let scalar=ucellc_parser::Program{
+    module:ast.module.clone(),
+    items:ast.items.iter().filter(|item|
+     matches!(item,ucellc_parser::Item::Function(f) if !f.is_async)
+    ).cloned().collect(),
+   };
+   if scalar.items.is_empty(){return Err("no synchronous scalar functions".into());}
+   for mir in ucellc_mir::lower_functions(&scalar)
+    .map_err(|err|err.message)?{
+    println!("{mir:#?}");
    }
   }
   "emit-llvm"=>{
