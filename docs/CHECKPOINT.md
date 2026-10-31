@@ -1388,3 +1388,35 @@ This milestone is NOT a verified or production-ready implementation.
 - As requested, NO compilation, tests, CI, benchmarks, sanitizer or
   native DSO unloading validation has been performed. One branch:
   feature/runtime-s0, main untouched.
+
+## Compiler typed scalar call graph — source-only milestone
+
+- MIR Builder now accepts exact scalar bool function parameters and
+  bool results, rejects generic-looking scalar types rather than
+  accidentally treating them as plain i64/u64/bool.
+- `lower_functions(Program)` constructs an exact module-level
+  signature table before lowering ANY function body. MIR Call
+  arguments and return registers use the callee's actual
+  i64/u64/bool type, including context-known positive integer
+  literal coercion to u64. Unknown names, incorrect call arity and
+  incompatible argument/return types fail before LLVM emission.
+- LLVM function declaration and entry stores now emit `i1` for
+  bool and `i64` for i64/u64 instead of emitting hardcoded i64 for
+  every parameter. Typed Call instructions check their MIR operand
+  kinds and produce correctly typed LLVM signatures. A bool main
+  returns `i32` through `zext i1`; numeric main returns through
+  the existing i64-to-i32 truncation.
+- `ucellc emit-mir` now collects all synchronous scalar functions
+  from a module and resolves their signatures together. Actor/async
+  entries remain on their separate codegen paths and are not
+  mislabeled as scalar MIR.
+- New regression SOURCE includes bool local/function arguments,
+  bool main return, nonnegative literal passed to u64 parameter,
+  exact i1/u64 LLVM call signatures, and mismatched call rejection.
+- The native Actor GuestV1 Rust shim and LLVM async GuestAsyncV1
+  bridge remain experimental and separate. No direct LLVM lowering
+  of Actor state handlers, full generic/aggregate/indirect function
+  calls or ownership-safe FFI interface is claimed.
+- Updated docs/compiler-status.md and implementation status.
+  All commits remain on the existing feature/runtime-s0 branch.
+  No build, tests, CI, benchmarks or intermediate verification run.
