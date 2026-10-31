@@ -3,7 +3,7 @@
 //! Cancellation requests NEVER free an in-flight buffer until completion.
 use std::panic::{catch_unwind,AssertUnwindSafe};
 use std::sync::{Arc,Mutex,MutexGuard};
-use ucell_lifecycle::{ImagePin,RetainReason};
+use ucell_lifecycle::{ImagePin,PinnedResource,RetainReason};
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct OpToken{pub slot:u64,pub generation:u64}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -15,6 +15,32 @@ pub enum OpError{
 pub enum IoResult{Bytes(usize),Cancelled,Failed(i32)}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Completion{pub result:IoResult,pub cancel_requested:bool}
+/// The OS has finished with the operation's original buffer, but a
+/// guest-native completion callback may still execute code from that image.
+/// Keep the exact old image pinned until callback/result destruction.
+pub struct ConfirmedCompletion{
+ pub outcome:Completion,
+ callback_pin:ImagePin,
+}
+impl ConfirmedCompletion{
+ pub fn image_version(&self)->u64{self.callback_pin.code().version}
+ /// Map completion into a guest-owned result. The result is pinned as
+ /// well: returning a native callback/pointer wrapper cannot release
+ /// its original code image until the returned resource is dropped.
+ pub fn dispatch<R>(
+  self,invoke:impl FnOnce(Completion)->R
+ )->Result<PinnedResource<R>,OpError>{
+  let ConfirmedCompletion{outcome,callback_pin}=self;
+  let result=catch_unwind(AssertUnwindSafe(||invoke(outcome)));
+  match result{
+   Ok(value)=>Ok(PinnedResource::new(value,callback_pin)),
+   Err(payload)=>{
+    drop(payload);
+    drop(callback_pin);
+    Err(OpError::CallbackPanicked)
+   }
+  }
+}
 /// Legacy Mio synchronous nonblocking writes and strict kernel-async
 /// operations have DIFFERENT lifetime rules. An async operation must
 /// be armed BEFORE its OS submission, and freed only on final OS ack.
@@ -178,29 +204,40 @@ impl OperationTable{
  /// Complete a legacy short synchronous nonblocking I/O operation.
  /// This method intentionally REJECTS every strict kernel-async token.
  pub fn complete(&self,token:OpToken,result:IoResult)->Result<Completion,OpError>{
-  self.finish(token,result,Finish::Synchronous)
+  let (done,pin)=self.finish(token,result,Finish::Synchronous)?;
+  drop(pin);
+  Ok(done)
  }
  /// Release a strict async operation which was NEVER armed or sent.
  /// Cancellation alone never releases its image or buffer.
  pub fn abort_unsubmitted(&self,token:OpToken,result:IoResult)
  ->Result<Completion,OpError>{
-  self.finish(token,result,Finish::Unsubmitted)
+  let (done,pin)=self.finish(token,result,Finish::Unsubmitted)?;
+  drop(pin);
+  Ok(done)
  }
  /// A kernel submit which was armed but SYNCHRONOUSLY REJECTED and
  /// guaranteed no outstanding kernel use. Never call for Pending/IOCP
  /// operations or after a completion can still arrive.
  pub fn submission_rejected(&self,token:OpToken,result:IoResult)
  ->Result<Completion,OpError>{
-  self.finish(token,result,Finish::Rejected)
+  let (done,pin)=self.finish(token,result,Finish::Rejected)?;
+  drop(pin);
+  Ok(done)
  }
- /// Exactly one definitive OS completion notification reclaims an
- /// ARMED buffer; an attempted cancel DOES NOT satisfy this contract.
+ /// Only a definitive OS final completion can reclaim an ARMED buffer.
+ /// The returned capability changes NativeIo residency to Callback:
+ /// the network driver MUST keep it while mapping the final result.
  pub fn complete_async(&self,token:OpToken,result:IoResult)
- ->Result<Completion,OpError>{
-  self.finish(token,result,Finish::Confirmed)
+ ->Result<ConfirmedCompletion,OpError>{
+  let (outcome,pin)=self.finish(token,result,Finish::Confirmed)?;
+  let pin=pin.expect("strict kernel async operation has a NativeIo image pin");
+  let callback_pin=pin.reclassify(RetainReason::Callback);
+  drop(pin);
+  Ok(ConfirmedCompletion{outcome,callback_pin})
  }
  fn finish(&self,token:OpToken,result:IoResult,how:Finish)
- ->Result<Completion,OpError>{
+ ->Result<(Completion,Option<ImagePin>),OpError>{
   let (cancelled,pin)={
    let mut table=lock(&self.table);
    let index=usize::try_from(token.slot).map_err(|_|OpError::InvalidToken)?;
@@ -228,10 +265,10 @@ impl OperationTable{
    table.free.push(index);table.active-=1;
    (cancelled,pin)
   };
-  // Final guest destructors/native unload NEVER run while holding the
-  // operation-table mutex, including error and cancellation paths.
-  drop(pin);
-  Ok(Completion{result,cancel_requested:cancelled})
+  // The pin leaves the table mutex without being destroyed. A caller
+  // either drops it outside the lock or transfers it to the completion
+  // callback lifetime with no unprotected unload interval.
+  Ok((Completion{result,cancel_requested:cancelled},pin))
  }
  pub fn active(&self)->usize{lock(&self.table).active}
 }
@@ -358,7 +395,8 @@ mod tests{
   let token=table.begin_async_pinned(vec![1,2,3,4],
    registry.pin(image,RetainReason::NativeIo).unwrap()).unwrap();
   assert_eq!(table.complete(token,IoResult::Cancelled),Err(OpError::WrongPhase));
-  assert_eq!(table.complete_async(token,IoResult::Bytes(4)),Err(OpError::WrongPhase));
+  assert!(matches!(table.complete_async(token,IoResult::Bytes(4)),
+   Err(OpError::WrongPhase)));
   assert_eq!(table.active(),1);
   assert_eq!(registry.pins(image),Ok(1));
   table.arm_async(token).unwrap();
@@ -370,9 +408,13 @@ mod tests{
   assert_eq!(registry.pins(image),Ok(1));
   assert!(!registry.reclaim(image));
   let completed=table.complete_async(token,IoResult::Bytes(2)).unwrap();
-  assert_eq!(completed.result,IoResult::Bytes(2));
-  assert!(completed.cancel_requested);
-  assert_eq!(table.complete_async(token,IoResult::Cancelled),Err(OpError::NotReady));
+  assert_eq!(completed.outcome.result,IoResult::Bytes(2));
+  assert!(completed.outcome.cancel_requested);
+  assert!(matches!(table.complete_async(token,IoResult::Cancelled),
+   Err(OpError::NotReady)));
+  assert_eq!(registry.pins(image),Ok(1));
+  assert_eq!(registry.report()[0].pinned_by_reason[RetainReason::Callback as usize],1);
+  drop(completed);
   assert_eq!(registry.pins(image),Ok(0));
   assert!(registry.reclaim(image));
  }
@@ -388,7 +430,8 @@ mod tests{
    registry.pin(image,RetainReason::NativeIo).unwrap()).unwrap();
   assert!(table.cancel(early).unwrap());
   assert_eq!(table.arm_async(early),Err(OpError::Cancelled));
-  assert_eq!(table.complete_async(early,IoResult::Cancelled),Err(OpError::WrongPhase));
+  assert!(matches!(table.complete_async(early,IoResult::Cancelled),
+   Err(OpError::WrongPhase)));
   assert!(table.abort_unsubmitted(early,IoResult::Cancelled).unwrap().cancel_requested);
   let next=table.begin_async_pinned(vec![10],
    registry.pin(image,RetainReason::NativeIo).unwrap()).unwrap();
@@ -415,11 +458,89 @@ mod tests{
   table.arm_async(token).unwrap();
   table.with_buffer(token,|bytes|{
    assert_eq!(bytes.len(),2);
-   assert_eq!(table.complete_async(token,IoResult::Bytes(2)),Err(OpError::Busy));
+   assert!(matches!(table.complete_async(token,IoResult::Bytes(2)),
+    Err(OpError::Busy)));
    assert_eq!(registry.pins(image),Ok(2));
   }).unwrap();
   table.complete_async(token,IoResult::Bytes(2)).unwrap();
   assert_eq!(registry.pins(image),Ok(0));
   assert!(registry.reclaim(image));
+ }
+
+ #[test]
+ fn kernel_completion_mapper_result_remains_code_pinned_until_destroyed(){
+  use std::sync::atomic::{AtomicBool,Ordering};
+  use ucell_code_lifetime::CodeImage;
+  use ucell_lifecycle::ResidencyRegistry;
+  struct NativeResult{
+   live:Arc<ResidencyRegistry>,
+   id:[u8;32],
+   dropped:Arc<AtomicBool>,
+  }
+  impl Drop for NativeResult{
+   fn drop(&mut self){
+    assert_eq!(self.live.pins(self.id),Ok(1));
+    self.dropped.store(true,Ordering::Release);
+   }
+  }
+  let registry=Arc::new(ResidencyRegistry::new());
+  let id=[114u8;32];
+  registry.register(Arc::new(CodeImage::new(114,id,1,()))).unwrap();
+  let table=OperationTable::new(1);
+  let token=table.begin_async_pinned(vec![1],
+   registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+  table.arm_async(token).unwrap();
+  let completion=table.complete_async(token,IoResult::Bytes(1)).unwrap();
+  assert_eq!(completion.image_version(),114);
+  assert_eq!(table.active(),0);
+  assert_eq!(registry.report()[0].pinned_by_reason[RetainReason::NativeIo as usize],0);
+  assert_eq!(registry.report()[0].pinned_by_reason[RetainReason::Callback as usize],1);
+  let dropped=Arc::new(AtomicBool::new(false));
+  let monitor=Arc::clone(&registry);
+  let flag=Arc::clone(&dropped);
+  let result=completion.dispatch(move|outcome|{
+   assert_eq!(outcome.result,IoResult::Bytes(1));
+   NativeResult{live:monitor,id,dropped:flag}
+  }).unwrap();
+  assert!(!registry.reclaim(id));
+  assert_eq!(result.version(),114);
+  drop(result);
+  assert!(dropped.load(Ordering::Acquire));
+  assert!(registry.reclaim(id));
+ }
+ #[test]
+ fn kernel_completion_panic_payload_is_destroyed_while_callback_pin_is_live(){
+  use std::sync::atomic::{AtomicBool,Ordering};
+  use ucell_code_lifetime::CodeImage;
+  use ucell_lifecycle::ResidencyRegistry;
+  struct NativePanic{
+   live:Arc<ResidencyRegistry>,
+   id:[u8;32],
+   dropped:Arc<AtomicBool>,
+  }
+  impl Drop for NativePanic{
+   fn drop(&mut self){
+    assert_eq!(self.live.pins(self.id),Ok(1));
+    self.dropped.store(true,Ordering::Release);
+   }
+  }
+  let registry=Arc::new(ResidencyRegistry::new());
+  let id=[115u8;32];
+  registry.register(Arc::new(CodeImage::new(115,id,1,()))).unwrap();
+  let table=OperationTable::new(1);
+  let token=table.begin_async_pinned(vec![7],
+   registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+  table.arm_async(token).unwrap();
+  let completion=table.complete_async(token,IoResult::Failed(-1)).unwrap();
+  let dropped=Arc::new(AtomicBool::new(false));
+  let live=Arc::clone(&registry);
+  let done=Arc::clone(&dropped);
+  let response=completion.dispatch(move|_|->(){
+   std::panic::panic_any(NativePanic{live,id,dropped:done});
+  });
+  assert!(matches!(response,Err(OpError::CallbackPanicked)));
+  assert!(dropped.load(Ordering::Acquire));
+  assert_eq!(registry.pins(id),Ok(0));
+  assert!(registry.reclaim(id));
  }
 }
