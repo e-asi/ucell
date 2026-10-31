@@ -15,6 +15,7 @@ pub mod wire_replies;
 pub mod wire_routed;
 pub mod wire_calls;
 pub mod wire_client;
+pub mod wire_response;
 pub mod wire_ingress;
 pub mod wire_retry;
 pub mod wire_service;
