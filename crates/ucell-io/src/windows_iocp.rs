@@ -419,6 +419,30 @@ mod tests{
         assert!(writer.unregister(socket));
     }
 
+
+    #[test]
+    fn iocp_limits_bound_registration_and_single_write(){
+        assert!(IocpWriter::new_with_limits(0,1,32).is_err());
+        assert!(IocpWriter::new_with_limits(1,0,32).is_err());
+        assert!(IocpWriter::new_with_limits(1,1,0).is_err());
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let first=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer,_)=listener.accept().unwrap();
+        let second=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer2,_)=listener.accept().unwrap();
+        let writer=IocpWriter::new_with_limits(1,1,4).unwrap();
+        let socket=writer.register(first).unwrap();
+        assert!(writer.register(second).is_err());
+        let registry=ResidencyRegistry::new();
+        let id=[172u8;32];
+        registry.register(Arc::new(CodeImage::new(172,id,1,()))).unwrap();
+        assert!(writer.send(socket,vec![1,2,3,4,5],
+            registry.pin(id,RetainReason::NativeIo).unwrap()).is_err());
+        assert_eq!(writer.pending_kernel(),0);
+        assert_eq!(registry.pins(id),Ok(0));
+        assert!(registry.reclaim(id));
+        assert!(writer.unregister(socket));
+    }
     #[test]
     fn iocp_graceful_stop_drains_final_kernel_packets(){
         let listener=TcpListener::bind("127.0.0.1:0").unwrap();
