@@ -1020,3 +1020,25 @@ This milestone is NOT a verified or production-ready implementation.
 - OPEN: FFI/raw symbol ownership, native DSO unload, async OS
   completion lifetime, migration across detached effects and full
   verification gates. No compilation or tests run by request.
+
+## Source checkpoint: pinned callback return and timer panic lifetime
+
+- PinnedCallback::run now returns PinnedResource<R> instead of R:
+  moved native callbacks or result captures can no longer silently
+  outlive the original CodeImage guard after run() returns.
+  This is a deliberate SOURCE API change before the ABI freeze.
+- TimerService::schedule_pinned was updated to consume/drop the
+  returned PinnedResource<()> inside the timer action, and an
+  independent Timer ImagePin remains held while any unwind panic
+  payload is disposed of.
+- TimerService::schedule now destroys rejected task closures after
+  releasing the state mutex, preserving admission vs shutdown
+  serialization and preventing reentrant native destructor deadlocks.
+- Added source tests for an escaped callback, result drop glue,
+  rejected timer callback destructor reentrancy, shutdown rejection,
+  and timer panic payload destructor with CodeImage pin diagnostics.
+  Added ucell-timer's direct CodeImage test-only dependency.
+- Rationale: docs/native-drop-lock-safety.md.
+  Commits: 2947a0a4, 73af6c35, aed1591f, 1557d915, 285c9b1d.
+- Changes remain SOURCE ONLY on feature/runtime-s0. No build,
+  unit tests, native DSO unload, sanitizers or benchmarks have run.
