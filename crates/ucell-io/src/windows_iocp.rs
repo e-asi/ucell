@@ -255,6 +255,32 @@ impl IocpWriter{
         drop(removed); // outside IOCP state lock
         exists
     }
+    /// Stop admission to one connection and request cancellation of its
+    /// outstanding send/receive. Do not release any context until GQCS
+    /// acknowledges the final packet for that exact OVERLAPPED pointer.
+    /// Unlike unregister(), this also initiates cancel for in-flight I/O.
+    pub fn close_socket(&self,id:SocketId)->bool{
+        let removed={
+            let mut state=lock(&self.state);
+            let detached=state.sockets.remove(&id);
+            if detached.is_some(){
+                for ctx in state.inflight.values(){
+                    if ctx.socket_id!=id{continue;}
+                    let _=self.ops.cancel(ctx.token);
+                    // CancelIoEx may race with a successful completion.
+                    // Neither return value authorizes early frees.
+                    unsafe{
+                        let _=CancelIoEx(ctx.socket.as_raw_socket() as HANDLE,
+                                         ctx.overlapped.get().cast_const());
+                    }
+                }
+            }
+            detached
+        };
+        let existed=removed.is_some();
+        drop(removed); // guest/native drop glue never runs under State mutex
+        existed
+    }
     /// Issue one real WSASend. Immediate WSASend success is NOT a
     /// completion: Windows normally still enqueues an IOCP packet.
     /// The callback and CodeImage pins outlive that final notification.
@@ -756,6 +782,58 @@ mod tests{
             IoResult::Cancelled|IoResult::Failed(_)|IoResult::Bytes(_)));
         drop(events);
         assert!(residency.reclaim(id));
+    }
+
+    #[test]
+    fn closing_socket_fences_admission_until_all_overlapped_ops_settle(){
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_server,_)=listener.accept().unwrap();
+        let registry=ResidencyRegistry::new();
+        let image=[178u8;32];
+        registry.register(Arc::new(CodeImage::new(178,image,1,()))).unwrap();
+        let writer=IocpWriter::new_with_io_limits(2,1,64,64).unwrap();
+        let socket=writer.register(client).unwrap();
+        let token=writer.recv(socket,32,
+            registry.pin(image,RetainReason::NativeIo).unwrap()).unwrap();
+        assert!(writer.close_socket(socket));
+        assert!(!writer.close_socket(socket));
+        assert!(writer.recv(socket,8,
+            registry.pin(image,RetainReason::NativeIo).unwrap()).is_err());
+        assert!(registry.pins(image).unwrap()>0);
+        // The final kernel completion can still arrive after close.
+        let (events,drained)=writer.drain_until(Duration::from_secs(3)).unwrap();
+        assert!(drained);
+        assert_eq!(events.len(),1);
+        assert_eq!(events[0].token,token);
+        assert_eq!(events[0].direction,IoDirection::Receive);
+        drop(events);
+        assert!(registry.reclaim(image));
+    }
+    #[test]
+    fn duplicate_receive_admission_is_rejected_without_extra_pin_leak(){
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_server,_)=listener.accept().unwrap();
+        let registry=ResidencyRegistry::new();
+        let image=[179u8;32];
+        registry.register(Arc::new(CodeImage::new(179,image,1,()))).unwrap();
+        let writer=IocpWriter::new_with_io_limits(3,1,64,64).unwrap();
+        let socket=writer.register(client).unwrap();
+        let first=writer.recv(socket,16,
+            registry.pin(image,RetainReason::NativeIo).unwrap()).unwrap();
+        let failure=writer.recv(socket,16,
+            registry.pin(image,RetainReason::NativeIo).unwrap());
+        assert!(matches!(failure,Err(ref e) if e.kind()==io::ErrorKind::WouldBlock));
+        assert_eq!(writer.pending_kernel(),1);
+        assert_eq!(registry.pins(image),Ok(1));
+        assert!(writer.close_socket(socket));
+        let (events,drained)=writer.drain_until(Duration::from_secs(3)).unwrap();
+        assert!(drained);
+        assert_eq!(events.len(),1);
+        assert_eq!(events[0].token,first);
+        drop(events);
+        assert!(registry.reclaim(image));
     }
     #[test]
     fn iocp_stop_fences_new_socket_registration(){
