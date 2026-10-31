@@ -13,7 +13,7 @@ use std::net::TcpStream;
 use std::os::windows::io::AsRawSocket;
 use std::ptr;
 use std::sync::{Arc,Mutex,MutexGuard};
-use std::time::Duration;
+use std::time::{Duration,Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle,GetLastError,HANDLE,INVALID_HANDLE_VALUE,
 };
@@ -289,6 +289,35 @@ impl IocpWriter{
     pub fn stats(&self)->OperationStats{self.ops.stats()}
     pub fn pending_kernel(&self)->usize{lock(&self.state).inflight.len()}
     pub fn is_stopped(&self)->bool{lock(&self.state).closed}
+    /// Cancel outstanding OS submissions, then drain the actual kernel
+    /// packets and any deferred short buffer inspections. Completed
+    /// values are returned, not dropped: callers must own their native
+    /// callback pins until final response dispatch/destruction.
+    ///
+    /// The second return value is true ONLY after the operation table has
+    /// zero outstanding tokens. false means the deadline expired: keep
+    /// this IocpWriter alive and call drain_until again. Abandoning it
+    /// triggers the documented fail-closed context retention.
+    pub fn drain_until(
+        &self,timeout:Duration
+    )->io::Result<(Vec<(OpToken,ConfirmedCompletion)>,bool)>{
+        self.stop();
+        let began=Instant::now();
+        let mut completed=Vec::new();
+        loop{
+            while let Some(ready)=self.try_take_ready(){completed.push(ready);}
+            if self.ops.active()==0&&self.pending_kernel()==0{
+                return Ok((completed,true));
+            }
+            let left=timeout.saturating_sub(began.elapsed());
+            if left.is_zero(){return Ok((completed,false));}
+            if self.pending_kernel()!=0{
+                if !self.poll_kernel(left)?{return Ok((completed,false));}
+            }else if let Some(ready)=self.ops.wait_ready_async(left){
+                completed.push(ready);
+            }else{return Ok((completed,false));}
+        }
+    }
     /// Seal submission; request cancellation of every outstanding send.
     /// Requires subsequent poll_kernel() until pending_kernel()==0
     /// and draining try_take_ready(). It does NOT close the IOCP handle
@@ -373,6 +402,31 @@ mod tests{
         assert!(writer.unregister(socket));
     }
 
+    #[test]
+    fn iocp_graceful_stop_drains_final_kernel_packets(){
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_server,_)=listener.accept().unwrap();
+        let registry=ResidencyRegistry::new();
+        let id=[171u8;32];
+        registry.register(Arc::new(CodeImage::new(171,id,1,()))).unwrap();
+        let writer=IocpWriter::new(2).unwrap();
+        let socket=writer.register(client).unwrap();
+        let token=writer.send(socket,b"pending".to_vec(),
+            registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+        let (all,drained)=writer.drain_until(Duration::from_secs(3)).unwrap();
+        assert!(drained,"IOCP final packet was not drained");
+        assert_eq!(all.len(),1);
+        assert_eq!(all[0].0,token);
+        // Cancellation request may win or lose its race against send.
+        assert!(matches!(all[0].1.outcome.result,
+            IoResult::Bytes(7)|IoResult::Cancelled|IoResult::Failed(_)));
+        assert_eq!(writer.pending_kernel(),0);
+        assert_eq!(writer.stats().total,0);
+        assert_eq!(registry.pins(id),Ok(1));
+        drop(all);
+        assert!(registry.reclaim(id));
+    }
     #[test]
     fn iocp_stop_fences_new_socket_registration(){
         let writer=IocpWriter::new(2).unwrap();
