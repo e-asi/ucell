@@ -106,6 +106,25 @@ mod tests{
         assert!(generate(&program,"A",1,Path::new("/tmp")).is_err());
     }
     #[test]
+    fn new_llvm_core_uses_exact_existing_actor_schema_and_message_catalog(){
+        let ast=parse("module bank; actor Wallet { state { @id(1) balance:u64=100, @id(2) enabled:bool=true } on @id(1) Add(amount:u64)->u64 { if state.enabled { state.balance += amount; } return state.balance; } }").unwrap();
+        let rust=crate::generate(&ast,"Wallet",5,Path::new("/tmp/ucell")).unwrap();
+        let llvm=generate(&ast,"Wallet",5,Path::new("/tmp/ucell")).unwrap();
+        assert_eq!(llvm.generated.initial_state,rust.initial_state);
+        assert_eq!(llvm.generated.message_catalog,rust.message_catalog);
+        assert_eq!(llvm.generated.schema,rust.schema);
+        assert!(llvm.generated.source.contains("state_type_lo:TYPE_ID as u64"));
+        assert!(llvm.generated.source.contains("state_schema:STATE_VERSION"));
+        assert!(llvm.generated.source.contains("handle:Some(handle_guest),migrate:Some(migrate_guest)"));
+        assert!(llvm.llvm_ir.contains("ret i32 3"));
+        assert!(!llvm.llvm_ir.contains("call void @llvm.trap()"));
+    }
+    #[test]
+    fn native_guest_rejects_unlowered_bool_short_circuit_until_cfg_exists(){
+        let ast=parse("actor A { state { @id(1) enabled:bool=true } on @id(1) Check(flag:bool)->bool { return flag && state.enabled; } }").unwrap();
+        assert!(generate(&ast,"A",1,Path::new("/tmp")).is_err());
+    }
+    #[test]
     fn multiple_actor_handlers_emit_independent_native_machine_bodies(){
         let program=parse("actor A { state { @id(1) n:u64=1 } on @id(1) Inc(v:u64)->u64 { state.n += v; return state.n; } on @id(2) Read()->u64 { return state.n; } }").unwrap();
         let built=generate(&program,"A",1,Path::new("/tmp")).unwrap();
