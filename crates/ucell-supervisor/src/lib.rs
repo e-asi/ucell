@@ -124,6 +124,40 @@ impl<'a> Supervisor<'a>{
    max_restarts,window:within,strategy,terminal:None,stopped:false}
  }
  pub fn strategy(&self)->RestartStrategy{self.strategy}
+ /// Panic-isolated initial construction, with a typed supervisor error.
+ /// Unlike the legacy add() API, a factory panic cannot unwind the Host.
+ pub fn try_add<M,F,H>(&mut self,capacity:usize,factory:F)
+ ->Result<SupervisedRef<M>,SupervisorError>
+ where
+  M:Send+'static,
+  F:Fn()->H+Send+Sync+'static,
+  H:FnMut(M,&ActorContext)->ActorDecision+Send+'static,
+ {
+  self.try_add_with_policy(capacity,RestartPolicy::Transient,factory)
+ }
+ pub fn try_add_with_policy<M,F,H>(
+  &mut self,capacity:usize,policy:RestartPolicy,factory:F
+ )->Result<SupervisedRef<M>,SupervisorError>
+ where
+  M:Send+'static,
+  F:Fn()->H+Send+Sync+'static,
+  H:FnMut(M,&ActorContext)->ActorDecision+Send+'static,
+ {
+  if self.stopped{return Err(SupervisorError::Closed);}
+  if let Some(error)=self.terminal{return Err(error);}
+  let factory:Factory<M>=Arc::new(move||Box::new(factory()));
+  // Never publish an address or child spec before both factory and
+  // Runtime::spawn have completed successfully.
+  let handler=catch_unwind(AssertUnwindSafe(||(factory)()))
+   .map_err(|_|SupervisorError::FactoryPanicked)?;
+  let actor=self.runtime.spawn(capacity,handler)
+   .map_err(SupervisorError::Spawn)?;
+  let address=Arc::new(RwLock::new(actor));
+  self.children.push(Box::new(ChildEntry{
+   current:Arc::clone(&address),capacity,factory,policy,
+  }));
+  Ok(SupervisedRef(address))
+ }
  /// Default Transient policy matches the original panics-only API.
  pub fn add<M,F,H>(&mut self,capacity:usize,factory:F)
  ->Result<SupervisedRef<M>,RuntimeError>
@@ -456,5 +490,24 @@ mod tests{
   };
   assert!(matches!(another.try_send(2),Err(SendError::Closed(2))),
    "dropping the supervisor must release its owned Actor children");
+ }
+
+ #[test]
+ fn checked_initial_factory_panic_does_not_publish_partial_child(){
+  let runtime=Runtime::new(2,4).unwrap();
+  let mut sup=Supervisor::new(&runtime,3,Duration::from_secs(3));
+  let denied=sup.try_add(4,||->fn(u8,&ActorContext)->ActorDecision{
+   panic!("initial child factory failed")
+  });
+  assert!(matches!(denied,Err(SupervisorError::FactoryPanicked)));
+  assert_eq!(sup.child_count(),0);
+  assert_eq!(sup.poll(),Ok(0));
+  let child=sup.try_add(4,||move|_:u8,_:&ActorContext|
+   ActorDecision::Continue).unwrap();
+  assert!(child.try_send(1).is_ok());
+  assert_eq!(sup.child_count(),1);
+  sup.shutdown();
+  assert!(matches!(sup.try_add(4,||move|_:u8,_:&ActorContext|
+   ActorDecision::Continue),Err(SupervisorError::Closed)));
  }
 }
