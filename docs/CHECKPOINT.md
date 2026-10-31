@@ -874,3 +874,16 @@ One development branch only: feature/runtime-s0. Main is not modified.
      remain OPEN.
 
 This milestone is NOT a verified or production-ready implementation.
+
+## Source checkpoint: outbound Mio RPC partial reply lifetime
+
+- Added a nonzero configurable absolute incomplete-reply deadline
+  (default 10s) in ClientLimits. Trickle bytes do not reset its clock.
+- Poll uses the earlier of call expiry or partial reply expiry even
+  with no outstanding RPC calls; terminal teardown frees the decoder,
+  queued write reservations and settles unfinished receipts as Closed.
+- New source tests: prefix-only peer with no active calls and
+  invalid zero-timeout configuration.
+- Design note: docs/outbound-rpc-partial-reply-deadline.md.
+- Commits: abe2387a (implementation), acd6e50c (documentation).
+- All code remains uncompiled and untested on feature/runtime-s0.
