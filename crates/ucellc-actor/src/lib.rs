@@ -479,20 +479,56 @@ fn input(span:ByteSpan)->Result<Value,i32>{
  let data=unsafe{std::slice::from_raw_parts(span.ptr,span.len)};
  decode(data).map_err(|_|GuestStatus::Invalid as i32)
 }
+/// Reject overlapping caller-controlled output buffers and span
+/// descriptors, including usize arithmetic overflow. No mutable
+/// references are formed before descriptor overlap is checked.
+fn spans_overlap(a:*const u8,alen:usize,b:*const u8,blen:usize)->bool{
+ if alen==0||blen==0{return false;}
+ let (a,b)=(a as usize,b as usize);
+ match (a.checked_add(alen),b.checked_add(blen)){
+  (Some(ae),Some(be))=>a<be&&b<ae,
+  _=>true,
+ }
+}
 fn output(state:&Value,reply:Option<&Value>,state_ptr:*mut MutableByteSpan,reply_ptr:*mut MutableByteSpan)->i32{
  let Ok(state_bytes)=encode(state) else{return GuestStatus::Invalid as i32;};
  let reply_bytes=match reply{Some(v)=>match encode(v){Ok(bytes)=>bytes,Err(_)=>return GuestStatus::Invalid as i32},None=>Vec::new()};
- if state_ptr.is_null()||(!reply_bytes.is_empty()&&reply_ptr.is_null()){return GuestStatus::Invalid as i32;}
+ if state_ptr.is_null()||(!reply_bytes.is_empty()&&reply_ptr.is_null()){
+  return GuestStatus::Invalid as i32;
+ }
+ let descriptor_len=std::mem::size_of::<MutableByteSpan>();
+ if !reply_ptr.is_null()&&spans_overlap(
+  state_ptr.cast(),descriptor_len,reply_ptr.cast(),descriptor_len
+ ){return GuestStatus::Invalid as i32;}
  let state_out=unsafe{&mut *state_ptr};
  state_out.written=state_bytes.len();
  if !reply_ptr.is_null(){unsafe{(*reply_ptr).written=reply_bytes.len()};}
  let reply_capacity=if reply_ptr.is_null(){0}else{unsafe{(*reply_ptr).capacity}};
- if state_out.capacity<state_bytes.len()||reply_capacity<reply_bytes.len(){return GuestStatus::BufferTooSmall as i32;}
+ if state_out.capacity<state_bytes.len()||reply_capacity<reply_bytes.len(){
+  return GuestStatus::BufferTooSmall as i32;
+ }
  if state_out.ptr.is_null(){return GuestStatus::Invalid as i32;}
- if !reply_bytes.is_empty()&&unsafe{(*reply_ptr).ptr.is_null()}{return GuestStatus::Invalid as i32;}
+ let reply_buffer=if reply_ptr.is_null(){std::ptr::null_mut()}
+  else{unsafe{(*reply_ptr).ptr}};
+ if !reply_bytes.is_empty()&&reply_buffer.is_null(){
+  return GuestStatus::Invalid as i32;
+ }
+ if spans_overlap(state_out.ptr,state_bytes.len(),
+                  state_ptr.cast(),descriptor_len)||
+    (!reply_ptr.is_null()&&spans_overlap(
+     state_out.ptr,state_bytes.len(),reply_ptr.cast(),descriptor_len))||
+    (!reply_bytes.is_empty()&&(
+     spans_overlap(reply_buffer,reply_bytes.len(),state_ptr.cast(),descriptor_len)||
+     spans_overlap(reply_buffer,reply_bytes.len(),reply_ptr.cast(),descriptor_len)||
+     spans_overlap(state_out.ptr,state_bytes.len(),reply_buffer,reply_bytes.len())
+    )){
+  return GuestStatus::Invalid as i32;
+ }
  unsafe{
   std::ptr::copy_nonoverlapping(state_bytes.as_ptr(),state_out.ptr,state_bytes.len());
-  if !reply_bytes.is_empty(){std::ptr::copy_nonoverlapping(reply_bytes.as_ptr(),(*reply_ptr).ptr,reply_bytes.len());}
+  if !reply_bytes.is_empty(){
+   std::ptr::copy_nonoverlapping(reply_bytes.as_ptr(),reply_buffer,reply_bytes.len());
+  }
  }
  GuestStatus::Ok as i32
 }
@@ -562,5 +598,15 @@ mod tests{
  fn refuses_unlowered_async_and_unknown_state(){
   let ast=parse("actor X { state { @id(1) n:i64=0 } async on @id(1) Run()->i64 { return 3; } }").unwrap();
   assert!(generate(&ast,"X",1,Path::new("/some/ucell")).is_err());
+ }
+
+ #[test]
+ fn generated_guest_refuses_overlapping_ffi_output_regions(){
+  let ast=parse("actor Bank { state { @id(1) n:i64=0 } on @id(1) Read()->i64 { return state.n; } }").unwrap();
+  let out=generate(&ast,"Bank",1,Path::new("/tmp")).unwrap();
+  assert!(out.source.contains("fn spans_overlap("));
+  assert!(out.source.contains("descriptor_len"));
+  assert!(out.source.contains("spans_overlap(state_out.ptr,state_bytes.len(),reply_buffer,reply_bytes.len())"));
+  assert!(out.source.contains("checked_add(alen)"));
  }
 }
