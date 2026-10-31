@@ -24,6 +24,7 @@ pub struct TypedExpr{pub ty:FrameType,pub expression:Expression}
 pub enum Action{
  Assign{slot:u32,value:TypedExpr},
  Return(Option<TypedExpr>),
+ Conditional{condition:TypedExpr,when_true:Vec<Action>,when_false:Vec<Action>},
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Exit{
@@ -149,6 +150,33 @@ impl Lower<'_>{
   Ok(Action::Assign{slot,value:expression})
  }
 }
+/// Only finite, non-suspending branches writing already initialized
+/// frame slots are lowered. No new local, await, return or loop.
+fn branch_actions(lower:&Lower<'_>,body:&[Statement],depth:usize)->Result<Vec<Action>>{
+ if depth>32{return fail("async conditional nesting exceeds 32");}
+ let mut out=Vec::new();
+ for stmt in body{
+  match stmt{
+   Statement::Expr(Expr::Binary{operator,left,right}) if
+    matches!(operator.as_str(),"="|"+="|"-="|"*="|"/="|"%=")=>{
+    let Expr::Variable(name)=left.as_ref() else{
+     return fail("if assignment requires initialized local target");
+    };
+    out.push(lower.assignment(operator,name,right)?);
+   }
+   Statement::If{condition,then_body,else_body}=>{
+    out.push(Action::Conditional{
+     condition:lower.expr(condition,Some(FrameType::Bool))?,
+     when_true:branch_actions(lower,then_body,depth+1)?,
+     when_false:branch_actions(lower,else_body,depth+1)?,
+    });
+   }
+   Statement::Block(body)=>out.extend(branch_actions(lower,body,depth+1)?),
+   _=>return fail("async if supports only initialized assignments and nested finite if"),
+  }
+ }
+ Ok(out)
+}
 /// Convert supported async .cer statements into a typed straight-line
 /// resume-state graph. Every await has an explicit effect and next-state
 /// transition; local frame slots are stable numbered values. No AST remains
@@ -197,6 +225,14 @@ pub fn lower_plan(plan:&ContinuationPlan)->Result<FunctionMir>{
      };
      actions.push(lower.assignment(operator,name,right)?);
     }
+    Statement::If{condition,then_body,else_body}=>{
+     actions.push(Action::Conditional{
+      condition:lower.expr(condition,Some(FrameType::Bool))?,
+      when_true:branch_actions(&lower,then_body,1)?,
+      when_false:branch_actions(&lower,else_body,1)?,
+     });
+    }
+    Statement::Block(body)=>actions.extend(branch_actions(&lower,body,1)?),
     Statement::Expr(_)=>return fail(
      "async MIR has no effectful plain expression except assignment or await"
     ),
@@ -306,6 +342,33 @@ pub fn verify(ir:&FunctionMir)->Result<()>{
   }
   Ok(())
  }
+ fn check_branch(
+  actions:&[Action],slots:&HashMap<u32,(FrameType,u32)>,
+  initialized:&HashSet<u32>,state:u32,depth:usize
+ )->Result<()>{
+  if depth>32{return fail("typed branch nesting exceeds 32");}
+  for action in actions{
+   match action{
+    Action::Assign{slot,value}=>{
+     let (kind,born)=slots.get(slot).ok_or_else(||
+      Error("if assignment targets unknown frame slot".into()))?;
+     if *born>state||!initialized.contains(slot){
+      return fail("if assignment targets uninitialized or future slot");
+     }
+     check_typed(value,slots,initialized)?;
+     if value.ty!=*kind{return fail("typed if assignment mismatch");}
+    }
+    Action::Conditional{condition,when_true,when_false}=>{
+     check_typed(condition,slots,initialized)?;
+     if condition.ty!=FrameType::Bool{return fail("if condition must be bool");}
+     check_branch(when_true,slots,initialized,state,depth+1)?;
+     check_branch(when_false,slots,initialized,state,depth+1)?;
+    }
+    Action::Return(_)=>return fail("return inside native async if is unsupported"),
+   }
+  }
+  Ok(())
+ }
  let mut initialized=HashSet::new();
  for (id,_,_,_) in ir.slots.iter().take(ir.parameter_count){
   initialized.insert(*id);
@@ -334,6 +397,12 @@ pub fn verify(ir:&FunctionMir)->Result<()>{
      check_typed(value,&slots,&initialized)?;
      if value.ty!=*kind{return fail("async assignment has wrong declared type");}
      initialized.insert(*slot);
+    }
+    Action::Conditional{condition,when_true,when_false}=>{
+     check_typed(condition,&slots,&initialized)?;
+     if condition.ty!=FrameType::Bool{return fail("async if condition must be bool");}
+     check_branch(when_true,&slots,&initialized,state.id,1)?;
+     check_branch(when_false,&slots,&initialized,state.id,1)?;
     }
     Action::Return(value)=>{
      if position+1!=state.actions.len(){
@@ -431,6 +500,26 @@ pub fn fingerprint(ir:&FunctionMir)->Result<[u8;32]>{
  fn typed(hash:&mut Sha256,expr:&TypedExpr)->Result<()>{
   ty(hash,expr.ty);expression(hash,&expr.expression)
  }
+ fn digest_action(hash:&mut Sha256,op:&Action,depth:usize)->Result<()>{
+  if depth>32{return fail("async if fingerprint nesting exceeded");}
+  match op{
+   Action::Assign{slot,value}=>{
+    hash.update([1]);word(hash,*slot);typed(hash,value)?;
+   }
+   Action::Return(Some(value))=>{hash.update([2]);typed(hash,value)?;}
+   Action::Return(None)=>hash.update([3]),
+   Action::Conditional{condition,when_true,when_false}=>{
+    hash.update([4]);typed(hash,condition)?;
+    word(hash,u32::try_from(when_true.len())
+     .map_err(|_|Error("true branch too large".into()))?);
+    for item in when_true{digest_action(hash,item,depth+1)?;}
+    word(hash,u32::try_from(when_false.len())
+     .map_err(|_|Error("false branch too large".into()))?);
+    for item in when_false{digest_action(hash,item,depth+1)?;}
+   }
+  }
+  Ok(())
+ }
  string(&mut hash,&ir.name)?;
  word(&mut hash,u32::try_from(ir.parameter_count).map_err(|_|Error("too many parameters".into()))?);
  option_slot(&mut hash,ir.result.map(|kind|match kind{
@@ -445,15 +534,7 @@ pub fn fingerprint(ir:&FunctionMir)->Result<[u8;32]>{
  for state in &ir.states{
   word(&mut hash,state.id);option_slot(&mut hash,state.resume_slot);
   word(&mut hash,u32::try_from(state.actions.len()).map_err(|_|Error("too many actions".into()))?);
-  for action in &state.actions{
-   match action{
-    Action::Assign{slot,value}=>{
-     hash.update([1]);word(&mut hash,*slot);typed(&mut hash,value)?;
-    }
-    Action::Return(Some(value))=>{hash.update([2]);typed(&mut hash,value)?;}
-    Action::Return(None)=>hash.update([3]),
-   }
-  }
+  for op in &state.actions{digest_action(&mut hash,op,0)?;}
   match &state.exit{
    Exit::Complete=>hash.update([1]),
    Exit::Await{callee,arguments,request_ordinal,result_slot,next_state}=>{
@@ -471,6 +552,26 @@ pub fn fingerprint(ir:&FunctionMir)->Result<[u8;32]>{
 mod tests{
  use super::*;
  use ucellc_parser::{parse,Item};
+ #[test]
+ fn lowers_finite_branches_before_and_after_await(){
+  let ast=ucellc_parser::parse(
+   "async fn Work(n:i64)->i64 { let x:i64=n; if n>0 { x+=1; } else { x-=1; } let y:i64=await fetch(x); if y>5 { x+=y; } else { x-=y; } return x; }"
+  ).unwrap();
+  let ucellc_parser::Item::Function(f)=&ast.items[0] else{panic!();};
+  let ir=lower(f).unwrap();
+  assert_eq!(ir.states.len(),2);
+  assert!(matches!(&ir.states[0].actions[1],Action::Conditional{..}));
+  assert!(matches!(&ir.states[1].actions[0],Action::Conditional{..}));
+  assert_ne!(fingerprint(&ir).unwrap(),[0u8;32]);
+ }
+ #[test]
+ fn rejects_new_local_inside_unmerged_async_branch(){
+  let ast=ucellc_parser::parse(
+   "async fn Work(n:i64)->i64 { let x:i64=n; if n>0 { let y:i64=2; } return x; }"
+  ).unwrap();
+  let ucellc_parser::Item::Function(f)=&ast.items[0] else{panic!();};
+  assert!(lower(f).is_err());
+ }
  #[test]
  fn builds_typed_framed_await_and_resumption(){
   let ast=parse("async fn run(n:u64)->u64 { let a:u64=n+1; let b:u64=await add(a); return b; }").unwrap();

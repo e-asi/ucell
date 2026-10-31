@@ -233,11 +233,45 @@ impl<'a> Emitter<'a>{
   self.line(format!("store i64 {word}, ptr {ptr}"));
   Ok(())
  }
+ /// Finite, non-suspending branch. Shared frame slots are canonical
+ /// storage, so both arms join without native pointers or Phi spills.
+ fn emit_conditional(
+  &mut self,condition:&TypedExpr,yes:&[Action],no:&[Action]
+ )->Result<()>{
+  let (flag,kind)=self.typed(condition)?;
+  if kind!=FrameType::Bool{return fail("LLVM conditional must be bool");}
+  let id=self.next;self.next+=1;
+  let then_label=format!("if_then{id}");
+  let else_label=format!("if_else{id}");
+  let join_label=format!("if_join{id}");
+  self.line(format!("br i1 {flag}, label %{then_label}, label %{else_label}"));
+  self.label(&then_label);
+  self.emit_branch_actions(yes)?;
+  self.line(format!("br label %{join_label}"));
+  self.label(&else_label);
+  self.emit_branch_actions(no)?;
+  self.line(format!("br label %{join_label}"));
+  self.label(&join_label);
+  Ok(())
+ }
+ fn emit_branch_actions(&mut self,actions:&[Action])->Result<()>{
+  for action in actions{
+   match action{
+    Action::Assign{slot,value}=>self.store_slot(*slot,value)?,
+    Action::Conditional{condition,when_true,when_false}=>
+     self.emit_conditional(condition,when_true,when_false)?,
+    Action::Return(_)=>return fail("LLVM conditional cannot contain return"),
+   }
+  }
+  Ok(())
+ }
  fn emit_state(&mut self,state:&ucellc_async_mir::State)->Result<()>{
   self.label(format!("state{}",state.id));
   for action in &state.actions{
    match action{
     Action::Assign{slot,value}=>self.store_slot(*slot,value)?,
+    Action::Conditional{condition,when_true,when_false}=>
+     self.emit_conditional(condition,when_true,when_false)?,
     Action::Return(value)=>{
      match (value,self.source.result){
       (Some(v),Some(declared))=>{
@@ -334,6 +368,19 @@ mod tests{
  use super::*;
  use ucellc_async_mir::lower;
  use ucellc_parser::{parse,Item};
+ #[test]
+ fn direct_llvm_emits_nested_if_else_before_checked_return(){
+  let ast=parse(
+   "async fn Work(n:i64)->i64 { let x:i64=n; if n>0 { x+=1; if n>10 { x*=2; } } else { x-=1; } return x; }"
+  ).unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!();};
+  let llvm=emit(&lower(f).unwrap()).unwrap().llvm_ir;
+  assert!(llvm.contains("if_then"));
+  assert!(llvm.contains("if_else"));
+  assert!(llvm.contains("if_join"));
+  assert!(llvm.contains("@llvm.sadd.with.overflow.i64"));
+  assert!(llvm.contains("ret i32 2"));
+ }
  #[test]
  fn lowers_direct_native_checked_two_awaits(){
   let ast=parse("async fn Work(n:i64)->i64 { let a:i64=n+1; let b:i64=await twice(a); let c:i64=await plus(b,1); return c; }").unwrap();
