@@ -290,6 +290,7 @@ impl WireIngress{
  pub fn connections(&self)->usize{self.sessions.len()}
  pub fn pending_closes(&self)->usize{self.close_pending.len()}
  pub fn needs_retry(&self)->bool{
+  if self.handle.is_stopped(){return !self.sessions.is_empty()||!self.close_pending.is_empty();}
   !self.close_pending.is_empty()||self.sessions.values()
    .any(|s|s.closed||!s.credit_outstanding||!s.pending.is_empty())
  }
@@ -314,6 +315,12 @@ impl WireIngress{
  /// is true. Covers downstream mailbox Full and a bounded reactor
  /// command queue temporarily refusing Close/Resume commands.
  pub fn retry_all(&mut self)->Result<usize,Error>{
+  // The backend has no command consumer after stop; trying Close or
+  // Resume again would only generate errors and infinite retry work.
+  if self.handle.is_stopped(){
+   self.clear_after_shutdown();
+   return Ok(0);
+  }
   let now=Instant::now();
   self.expire_partial_frames(now);
   self.expire_handshakes(now);

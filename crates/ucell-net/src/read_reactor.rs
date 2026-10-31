@@ -121,6 +121,11 @@ impl ReadHandle{
  pub fn outbound_queued_bytes(&self)->usize{
   self.shared.outbound_bytes.load(Ordering::Acquire)
  }
+ /// True once the Mio worker has sealed command admission or an
+ /// external owner has requested stop. No further I/O can be relied on.
+ pub fn is_stopped(&self)->bool{
+  self.shared.stopped.load(Ordering::Acquire)
+ }
  pub fn connection_queued_bytes(&self,connection:u64)->usize{
   self.shared.per_connection_bytes.lock()
    .unwrap_or_else(|error|error.into_inner())
