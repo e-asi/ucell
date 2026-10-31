@@ -1122,3 +1122,20 @@ This milestone is NOT a verified or production-ready implementation.
   dequeue/cancel proof, Linux kernel-native completion driver,
   portable driver cancellation acknowledgements and OS resource
   tests; no builds, tests, runtime validation, CI or benchmarks run.
+
+## Follow-on source hardening: pinned buffer returns and concurrent waiters
+
+- OperationTable::with_buffer_pinned is available when a buffer
+  inspection returns native-owned guest objects or callable wrappers.
+  It returns PinnedResource<R> with the exact old CodeImage pin,
+  unlike ordinary with_buffer intended for short scalar syscall
+  results. Returning guest objects cannot silently release the last
+  CodeImage pin when the original I/O slot completes.
+- wait_ready_async(timeout) now retries within the caller's own
+  deadline when a concurrent waiter steals a queued completion.
+  Such queue contention is not reported as a timeout.
+- Added regression source for resource result destruction after
+  token finalization and two simultaneous waiters claiming two
+  distinct final kernel notifications without loss or duplication.
+- Source commits: e4368de2, 2eb3d85e, 6916559c, 1074fb3c.
+  No compilation/tests/CI/benchmarks were executed.
