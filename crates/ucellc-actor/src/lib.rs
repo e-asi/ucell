@@ -9,6 +9,7 @@ use sha2::{Digest,Sha256};
 use ucell_schema::{encode,Field,Kind,Schema,Value};
 use ucell_wire::{MessageCatalog,MessageDescriptor};
 use ucellc_parser::{Actor,Expr,Function,Item,Program,Statement,Type};
+pub mod llvm_guest;
 
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct CodegenError(pub String);
@@ -251,10 +252,20 @@ pub fn generate(
  let actor=program.items.iter().find_map(|item|match item{
   Item::Actor(a) if a.name==actor_name=>Some(a),_=>None,
  }).ok_or_else(||CodegenError(format!("Actor not found: {actor_name}")))?;
- generate_actor(program,actor,version,workspace_root)
+ generate_actor(program,actor,version,workspace_root,false)
+}
+pub(crate) fn generate_llvm_base(
+ program:&Program,actor_name:&str,version:u32,workspace_root:&Path
+)->Result<GeneratedActor>{
+ if version==0{return reject("state schema version must be > 0");}
+ let actor=program.items.iter().find_map(|item|match item{
+  Item::Actor(a) if a.name==actor_name=>Some(a),_=>None,
+ }).ok_or_else(||CodegenError(format!("Actor not found: {actor_name}")))?;
+ generate_actor(program,actor,version,workspace_root,true)
 }
 fn generate_actor(
- program:&Program,actor:&Actor,version:u32,workspace_root:&Path
+ program:&Program,actor:&Actor,version:u32,workspace_root:&Path,
+ llvm_core:bool
 )->Result<GeneratedActor>{
  ident(&actor.name)?;
  if !actor.params.is_empty(){return reject("Actor constructor parameters not supported until spawn ABI is implemented");}
@@ -304,6 +315,21 @@ fn generate_actor(
    field.id,field.name,field.default).unwrap();
  }
  source.push_str("]}\n}\n");
+ if llvm_core{
+  for handler in &actor.handlers{
+   ident(&handler.name)?;
+   if handler.is_async{return reject("LLVM Actor requires sync handler");}
+   let symbol=format!("ucell_actor_{}_{}_core",actor.name,handler.name);
+   let mut args=(0..(specs.len()+handler.params.len()))
+    .map(|i|format!("arg{i}:i64")).collect::<Vec<_>>();
+   for i in 0..(specs.len()+usize::from(handler.output.is_some())){
+    args.push(format!("out{i}:*mut i64"));
+   }
+   writeln!(&mut source,
+    "extern \"C\" {{ #[link_name={symbol:?}] fn {symbol}({})->i32; }}",
+    args.join(",")).unwrap();
+  }
+ }
  source.push_str("fn dispatch(state:Value,message:Value)->Result<(Value,Value),i32>{\n");
  source.push_str("let state = schema().materialize(&state).map_err(|_|GuestStatus::Invalid as i32)?;\n");
  source.push_str("let Value::Record(mut fields)=state else{return Err(GuestStatus::Invalid as i32);};\n");
@@ -356,10 +382,63 @@ fn generate_actor(
     "let mut loc_{}: {} = match msg.get(&{}){{Some(Value::{}(v))=>*v,_=>return Err(GuestStatus::Invalid as i32)}};",
     param.name,scalar.rust(),index+1,scalar.variant()).unwrap();
   }
-  source.push_str("let mut steps:u64 = 0;\n");
   source.push_str("let response:Value = (|| -> Result<Value,i32> {\n");
-  generator.block(&handler.body,&mut source,0)?;
-  source.push_str("Ok(Value::Null)\n})()?;\n");
+  if llvm_core{
+   let mut args=Vec::new();
+   for field in &specs{
+    args.push(match field.ty{
+     Scalar::I64=>format!("field_{}",field.name),
+     Scalar::U64=>format!("field_{} as i64",field.name),
+     Scalar::Bool=>format!("if field_{} {{1i64}} else {{0i64}}",field.name),
+    });
+   }
+   for param in &handler.params{
+    let kind=Scalar::of(&param.ty)?;
+    args.push(match kind{
+     Scalar::I64=>format!("loc_{}",param.name),
+     Scalar::U64=>format!("loc_{} as i64",param.name),
+     Scalar::Bool=>format!("if loc_{} {{1i64}} else {{0i64}}",param.name),
+    });
+   }
+   for i in 0..(specs.len()+usize::from(handler.output.is_some())){
+    writeln!(&mut source,"let mut native_out_{i}:i64=0;").unwrap();
+    args.push(format!("&mut native_out_{i} as *mut i64"));
+   }
+   let symbol=format!("ucell_actor_{}_{}_core",actor.name,handler.name);
+   writeln!(&mut source,"let native_status=unsafe{{{symbol}({})}};",
+    args.join(",")).unwrap();
+   source.push_str("if native_status!=0 {return Err(native_status);}\n");
+   for (i,field) in specs.iter().enumerate(){
+    let scalar=match field.ty{
+     Scalar::I64=>format!("native_out_{i}"),
+     Scalar::U64=>format!("native_out_{i} as u64"),
+     Scalar::Bool=>format!(
+      "match native_out_{i} {{0=>false,1=>true,_=>return Err(GuestStatus::Invalid as i32)}}"
+     ),
+    };
+    writeln!(&mut source,"field_{}={scalar};",field.name).unwrap();
+   }
+   let response=match handler.output.as_ref().map(Scalar::of).transpose()?{
+    None=>"Value::Null".to_owned(),
+    Some(kind)=>{
+     let i=specs.len();
+     let scalar=match kind{
+      Scalar::I64=>format!("native_out_{i}"),
+      Scalar::U64=>format!("native_out_{i} as u64"),
+      Scalar::Bool=>format!(
+       "match native_out_{i} {{0=>false,1=>true,_=>return Err(GuestStatus::Invalid as i32)}}"
+      ),
+     };
+     format!("Value::{}({scalar})",kind.variant())
+    }
+   };
+   writeln!(&mut source,"Ok({response})").unwrap();
+  }else{
+   source.push_str("let mut steps:u64 = 0;\n");
+   generator.block(&handler.body,&mut source,0)?;
+   source.push_str("Ok(Value::Null)\n");
+  }
+  source.push_str("})()?;\n");
   for field in &specs{
    writeln!(&mut source,"fields.insert({},Value::{}(field_{}));",
     field.id,field.ty.variant(),field.name).unwrap();
