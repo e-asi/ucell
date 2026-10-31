@@ -1139,3 +1139,48 @@ This milestone is NOT a verified or production-ready implementation.
   distinct final kernel notifications without loss or duplication.
 - Source commits: e4368de2, 2eb3d85e, 6916559c, 1074fb3c.
   No compilation/tests/CI/benchmarks were executed.
+
+## Windows IOCP native send backend — source-only milestone
+
+- Implemented `crates/ucell-io/src/windows_iocp.rs` behind
+  `cfg(windows)`, using Windows CreateIoCompletionPort, per-write
+  WSASend / heap-stable UnsafeCell<OVERLAPPED> / WSABUF,
+  GetQueuedCompletionStatus, CancelIoEx and WinSock error handling.
+  Target-only dependency: windows-sys 0.61 with Win32 Foundation,
+  System IO and Networking WinSock features.
+- Each native send holds a KernelBuffer Arc, an Arc<TcpStream> and
+  an OpToken until the authoritative OS completion is dequeued.
+  The OperationTable pins the exact signed CodeImage through that
+  final event, then transfers native residency into callback result
+  and Actor mailbox PinnedResource lifetimes.
+- Socket registration, in-flight writes and single-write payload
+  have separate finite quotas. Socket IDs are monotonic, and
+  per-operation OVERLAPPED pointers are owned by the in-flight map.
+  Synchronous definitive WSASend rejection is separate from
+  WSA_IO_PENDING and normal success; neither accepted state frees
+  native memory until the IOCP packet is actually dequeued.
+- Stop seals new submissions and requests CancelIoEx; it does NOT
+  count as final OS completion. drain_until(timeout) returns pinned
+  acknowledgements and a boolean indicating whether the entire
+  operation table has reached zero active tokens. Timed-out shutdown
+  must keep the driver alive for later drain.
+- The catastrophic Drop fallback intentionally retains/forgets
+  unacknowledged native OVERLAPPED contexts and OperationTable's
+  CodeImage-backed buffers instead of risking use-after-free.
+  This fallback is not a normal OS resource reclamation strategy.
+- `ucell-net` now exports the Windows-only IocpWriter and a
+  native completion -> pinned Actor mailbox adapter. If mailbox
+  admission fails, the original PinnedResource message is returned
+  for retry without repeating a side-effecting Guest mapper.
+- Windows-target regression source added for localhost IOCP
+  WSASend/GQCS send, shutdown cancellation races, pinned Actor
+  message delivery and independent admission quotas. NONE of the
+  tests has been executed.
+- Full explanation: docs/windows-iocp-driver.md.
+- OPEN: compiling and executing on Windows; IOCP WSARecv,
+  AcceptEx, native read/accept server integration, TLS, end-to-end
+  choice of transport backend, Linux native io_uring, sustained
+  performance/QPS and OS kernel cancellation/close stress testing.
+- Entire change set remains committed on the ONE branch
+  feature/runtime-s0. No compilation, tests, CI, benchmarking
+  or merge to main was performed in this session.
