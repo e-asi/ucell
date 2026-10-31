@@ -10,7 +10,7 @@ use ucell_runtime::{ActorContext,ActorDecision,ActorRef,Runtime,RuntimeError,Sen
 type Handler<M>=Box<dyn FnMut(M,&ActorContext)->ActorDecision+Send+'static>;
 type Factory<M>=Arc<dyn Fn()->Handler<M>+Send+Sync>;
 trait Child:Send{
- fn abnormal(&self)->bool;
+ fn needs_restart(&self)->bool;
  fn close(&self);
  fn restart(&mut self,rt:&Runtime)->Result<(),RuntimeError>;
 }
@@ -18,11 +18,17 @@ struct ChildEntry<M:Send+'static>{
  current:Arc<RwLock<ActorRef<M>>>,
  capacity:usize,
  factory:Factory<M>,
+ policy:RestartPolicy,
 }
 impl<M:Send+'static> Child for ChildEntry<M>{
- fn abnormal(&self)->bool{
-  self.current.read().unwrap_or_else(|p|p.into_inner()).status().stop_reason==
-   Some(StopReason::Panicked)
+ fn needs_restart(&self)->bool{
+  let reason=self.current.read().unwrap_or_else(|p|p.into_inner())
+   .status().stop_reason;
+  match (self.policy,reason){
+   (RestartPolicy::Permanent,Some(StopReason::Panicked|StopReason::HandlerStopped))=>true,
+   (RestartPolicy::Transient,Some(StopReason::Panicked))=>true,
+   _=>false,
+  }
  }
  fn close(&self){
   // The close() path may drop queued messages and invoke arbitrary
@@ -54,7 +60,18 @@ impl<M:Send+'static> SupervisedRef<M>{
   self.0.read().unwrap_or_else(|p|p.into_inner()).id()
  }
 }
-/// The affected set of children when one or more children panic.
+/// Child restart policy for normal handler exits and abnormal panics.
+/// ExplicitClose is administrative and never causes an automatic restart.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum RestartPolicy{
+ /// Restart after panic or normal HandlerStopped.
+ Permanent,
+ /// Restart after panic only. The default, preserving old behavior.
+ Transient,
+ /// Never restart this child automatically.
+ Temporary,
+}
+/// The affected set of children when one or more satisfy restart policy.
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum RestartStrategy{
  OneForOne,
@@ -86,6 +103,7 @@ impl<'a> Supervisor<'a>{
    max_restarts,window:within,strategy,terminal:None}
  }
  pub fn strategy(&self)->RestartStrategy{self.strategy}
+ /// Default Transient policy matches the original panics-only API.
  pub fn add<M,F,H>(&mut self,capacity:usize,factory:F)
  ->Result<SupervisedRef<M>,RuntimeError>
  where
@@ -93,30 +111,40 @@ impl<'a> Supervisor<'a>{
   F:Fn()->H+Send+Sync+'static,
   H:FnMut(M,&ActorContext)->ActorDecision+Send+'static,
  {
-  // Stop admitting new children after an irrecoverable restart error.
+  self.add_with_policy(capacity,RestartPolicy::Transient,factory)
+ }
+ pub fn add_with_policy<M,F,H>(
+  &mut self,capacity:usize,policy:RestartPolicy,factory:F
+ )->Result<SupervisedRef<M>,RuntimeError>
+ where
+  M:Send+'static,
+  F:Fn()->H+Send+Sync+'static,
+  H:FnMut(M,&ActorContext)->ActorDecision+Send+'static,
+ {
   if self.terminal.is_some(){return Err(RuntimeError::Shutdown);}
   let factory:Factory<M>=Arc::new(move||Box::new(factory()));
   let actor=self.runtime.spawn(capacity,factory())?;
   let address=Arc::new(RwLock::new(actor));
   self.children.push(Box::new(ChildEntry{
-   current:Arc::clone(&address),capacity,factory,
+   current:Arc::clone(&address),capacity,factory,policy,
   }));
   Ok(SupervisedRef(address))
  }
- /// Invoke periodically from a management loop after an abnormal exit.
+ /// Invoke periodically from a management loop after a restartable exit.
  /// - OneForOne: each failed child restarts in place.
  /// - OneForAll: if any child fails, all children are stopped and restarted.
  /// - RestForOne: the earliest failed child and all later siblings restart.
  ///
  /// Count each replacement against the sliding-window restart budget.
- /// Check the *whole* batch before closing any healthy sibling. Normal
- /// exits and explicit closes do not independently trigger a restart.
+ /// Check the *whole* batch before closing any healthy sibling.
+ /// A Permanent child also triggers restart on HandlerStopped;
+ /// ExplicitClose never does, regardless of policy.
  /// Already-running old handlers may finish after close(); therefore this
  /// prototype does not yet provide atomic side-effect fencing.
  pub fn poll(&mut self)->Result<usize,SupervisorError>{
   if let Some(error)=self.terminal{return Err(error);}
   let failed=self.children.iter().enumerate()
-   .filter_map(|(index,child)|child.abnormal().then_some(index))
+   .filter_map(|(index,child)|child.needs_restart().then_some(index))
    .collect::<Vec<_>>();
   if failed.is_empty(){return Ok(0);}
   let affected=match self.strategy{
@@ -268,5 +296,40 @@ mod tests{
   assert!(old.close());
   assert_eq!(sup.poll(),Ok(0));
   assert_eq!(addr.id(),id);
+ }
+
+ #[test]
+ fn restart_policy_distinguishes_normal_panic_and_admin_close(){
+  let runtime=Runtime::new(3,4).unwrap();
+  let mut sup=Supervisor::new(&runtime,4,Duration::from_secs(3));
+  let permanent=sup.add_with_policy(4,RestartPolicy::Permanent,
+   ||move|_:(),_:&ActorContext|ActorDecision::Stop).unwrap();
+  let transient=sup.add_with_policy(4,RestartPolicy::Transient,
+   ||move|_:(),_:&ActorContext|ActorDecision::Stop).unwrap();
+  let temporary=sup.add_with_policy(4,RestartPolicy::Temporary,
+   ||move|_:(),_:&ActorContext|->ActorDecision{panic!("temporary")}).unwrap();
+  let orig=[permanent.id(),transient.id(),temporary.id()];
+  permanent.try_send(()).unwrap();
+  transient.try_send(()).unwrap();
+  temporary.try_send(()).unwrap();
+  // Wait for all child handlers to stop before checking policy.
+  let until=Instant::now()+Duration::from_secs(3);
+  loop{
+   let stopped=[&permanent,&transient,&temporary].iter().all(|addr|
+    addr.0.read().unwrap_or_else(|p|p.into_inner()).status().closed
+   );
+   if stopped{break;}
+   assert!(Instant::now()<until);
+   thread::yield_now();
+  }
+  assert_eq!(sup.poll(),Ok(1));
+  assert_ne!(permanent.id(),orig[0]);
+  assert_eq!(transient.id(),orig[1]);
+  assert_eq!(temporary.id(),orig[2]);
+  assert_eq!(sup.poll(),Ok(0));
+  // Even Permanent cannot undo an explicit administrative stop.
+  let new_actor=permanent.0.read().unwrap_or_else(|p|p.into_inner()).clone();
+  new_actor.close();
+  assert_eq!(sup.poll(),Ok(0));
  }
 }
