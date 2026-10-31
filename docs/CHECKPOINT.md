@@ -1184,3 +1184,32 @@ This milestone is NOT a verified or production-ready implementation.
 - Entire change set remains committed on the ONE branch
   feature/runtime-s0. No compilation, tests, CI, benchmarking
   or merge to main was performed in this session.
+
+## Windows IOCP follow-up: quotas, drain preservation and mailbox backpressure
+
+- IOCP writer now exposes new_with_limits(max_inflight,max_sockets,
+  max_send_bytes). It enforces finite socket count and maximum
+  per-send memory before creating an OS submission context; default
+  convenience configuration uses max_inflight socket quota and a
+  1 MiB maximum write.
+- Explicit source-level fix: unsubmitted native SendContext allocation
+  failure, after an operation is armed, completes via the guaranteed
+  no-kernel-submission rejection path rather than leaking the token.
+- Kernel-mutated OVERLAPPED is housed in UnsafeCell, with raw pointers
+  passed to WSASend and CancelIoEx; Rust shared references never claim
+  immutable ownership of kernel-mutated bytes.
+- drain_until now returns DrainFailure{completed,error} on OS errors
+  instead of dropping previously acknowledged pinned completions.
+  Native/guest business messages are retained even when a later
+  GQCS operation fails.
+- IOCP Actor bridge now formats admission errors without requiring
+  Debug from guest-owned payloads. Windows regression source checks
+  that a saturated Actor mailbox returns the original
+  PinnedResource<Message>, which can be retried exactly once without
+  rerunning its Guest mapper, preserving signed CodeImage residency.
+- Updated docs/windows-iocp-driver.md and IO lifecycle status.
+  All source changes remain on the single feature/runtime-s0 branch.
+- Windows IOCP backend is SEND ONLY and is NOT the project's default
+  network transport. No target compilation, tests, CI, OS stress,
+  benchmarks, throughput comparisons or formal native unload proof
+  were executed.
