@@ -12,7 +12,7 @@ fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub enum CallError{
  InvalidIdentity,Capacity,Exhausted,Entropy,WrongActor,WrongSchema,
- UnknownRequest,Closed,Expired,Cancelled,
+ UnknownRequest,Closed,Expired,WaitTimeout,Cancelled,
 }
 struct Pending{
  actor_type_id:u128,
@@ -53,7 +53,10 @@ impl CallReceipt{
  pub fn wait(self,timeout:Duration)->Result<WireReply,CallError>{
   match self.response.recv_timeout(timeout){
    Ok(result)=>result,
-   Err(mpsc::RecvTimeoutError::Timeout)=>Err(CallError::Expired),
+   // A caller-supplied wait duration is not the RPC's registered
+   // deadline. Drop of this consumed receipt subsequently abandons
+   // its pending slot without pretending the remote effect is undone.
+   Err(mpsc::RecvTimeoutError::Timeout)=>Err(CallError::WaitTimeout),
    Err(mpsc::RecvTimeoutError::Disconnected)=>Err(CallError::Closed),
   }
  }
@@ -207,6 +210,16 @@ mod tests{
   assert_eq!(calls.complete(reply(id,11,2),now),Ok(()));
   assert_eq!(receipt.wait(Duration::from_millis(10)).unwrap(),reply(id,11,2));
   assert_eq!(calls.complete(reply(id,11,2),now),Err(CallError::UnknownRequest));
+ }
+ #[test]
+ fn local_wait_timeout_is_distinct_from_rpc_deadline_expiration(){
+  let book=WireCallBook::with_namespace(1,7).unwrap();
+  let now=Instant::now();
+  let receipt=book.register(100,1,now,Duration::from_secs(30)).unwrap();
+  assert_eq!(receipt.wait(Duration::from_millis(1)),
+   Err(CallError::WaitTimeout));
+  // CallReceipt::Drop cancels the abandoned client-side slot.
+  assert_eq!(book.pending(),0);
  }
  #[test]
  fn dropping_unawaited_receipt_reclaims_slot_and_never_reuses_id(){
