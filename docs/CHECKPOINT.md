@@ -1260,3 +1260,56 @@ This milestone is NOT a verified or production-ready implementation.
   real scheduler-backed completion dispatch, and measured IOCP
   performance. No source build, Windows execution, tests,
   benchmarks, CI or native DSO safety verification performed.
+
+## Source milestone: Windows AcceptEx admission and Linux native epoll readiness
+
+- Windows: added `crates/ucell-io/src/windows_acceptex.rs`.
+  Bounded native AcceptEx listener uses dynamically fetched provider
+  function pointer (WSAIoctl + WSAID_ACCEPTEX), heap-stable OVERLAPPED
+  contexts, separate listener completion port, zero initial receive
+  bytes, required dual-address output buffer, SO_UPDATE_ACCEPT_CONTEXT,
+  explicit final GQCS retirement and per-operation CancelIoEx.
+  Quota counts BOTH posted and completed-but-unclaimed accepts.
+- `IocpAcceptor::replenish(target)` enables Host-driven refill of
+  pending accepts without exceeding global posted+ready capacity.
+  `drain_until` retains all accepted sockets/outcomes across errors
+  and reports whether the kernel accept queue actually reached zero;
+  cancel/stop alone never frees an unacknowledged native context.
+- `IocpWriter::register_owned` returns the unchanged TcpStream on
+  admission/OS association error. The accepted socket is associated
+  once with the full-duplex writer's IOCP after SO_UPDATE_ACCEPT_CONTEXT.
+  The listener owns its own IOCP; this is NOT a single unified
+  accept/send/recv port yet.
+- Windows `ucell-net/src/iocp_accept.rs` adds a version-pinned
+  AcceptEx -> IOCP registration -> Actor mailbox bridge. Guest
+  mapper panic payload Drop is fenced while the Callback ImagePin
+  is live; rejection returns the original accepted socket or
+  PinnedResource Actor message for retry.
+- Linux: added `ucell-net/src/linux_epoll.rs` and
+  `ucell-net/src/epoll_actor.rs`. Uses native epoll_create1,
+  epoll_ctl/epoll_wait, bounded EPOLLONESHOT readiness,
+  generation-coded 64-bit token payloads, per-event old CodeImage
+  Callback pins, explicit rearm, stale-event rejection, and Actor
+  mailbox admission with pinned error ownership.
+- Linux direct epoll is READINESS, not an IOCP-style kernel-owned
+  buffer/completion path. The Host still performs ordinary
+  nonblocking syscall I/O and must rearm after draining to EAGAIN.
+  Existing Mio network services are unchanged.
+- New source-only regression fixtures include Windows AcceptEx
+  loopback -> owned IOCP socket -> WSARecv, cancellation/stop,
+  accept ready/backlog quotas, idempotent capacity refill and
+  Actor handoff failure/retry; Linux loopback epoll writable/readable,
+  EPOLLONESHOT rearm, generation recycling, no-image Guest dispatch
+  rejection, shutdown image retention and pinned Actor delivery.
+- Updated docs/windows-acceptex-listener.md,
+  docs/windows-iocp-driver.md,
+  docs/linux-native-epoll.md and docs/implementation-status.md.
+- Remain OPEN: unified production listener/transport lifecycle,
+  autonomous bounded Host I/O worker service and Actor routing;
+  native Linux stream-level read/write queues; TLS/HTTP2; native
+  upgrade unload proof; direct compiler-generated Actor handlers;
+  canonical ARB v1 packaging and complete v2.2 plan acceptance.
+- NO compiler check, test execution, OS integration run, CI,
+  benchmark, sanitizer or final release gate was performed. All
+  changes use one existing branch feature/runtime-s0; main
+  remains untouched and PR #1 remains a draft.
