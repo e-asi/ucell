@@ -9,3 +9,5 @@ ucellc-parser = { path = "../ucellc-parser" }
 ucell-schema = { path = "../ucell-schema" }
 sha2 = "0.10"
 ucell-wire = { path = "../ucell-wire" }
+ucellc-mir = { path = "../ucellc-mir" }
+ucellc-llvm = { path = "../ucellc-llvm" }
