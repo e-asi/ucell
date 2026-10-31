@@ -16,6 +16,13 @@ pub use ucell_io::windows_iocp::{
     SocketId as IocpSocketId,DrainFailure as IocpDrainFailure,
 };
 #[cfg(windows)]
+pub use ucell_io::windows_acceptex::{
+    IocpAcceptor,AcceptToken,AcceptedConnection,AcceptOutcome,
+    AcceptStats,AcceptDrainFailure,
+};
+#[cfg(windows)]
+pub mod iocp_accept;
+#[cfg(windows)]
 pub mod iocp_actor;
 pub mod write_reactor;
 pub mod read_reactor;
