@@ -267,6 +267,31 @@ impl IocpAcceptor{
         drop(removed);
         Err(io::Error::from_raw_os_error(error))
     }
+    /// Best-effort replenishment for a dedicated Host accept loop.
+    /// Keep up to target outstanding AcceptEx requests while respecting
+    /// the stricter global (posted + ready) capacity bound. Concurrent
+    /// callers may temporarily race toward target, but post() itself
+    /// enforces the hard quota atomically under the State mutex.
+    /// This never runs blocking or guest-owned callback code.
+    pub fn replenish(&self,target:usize)->io::Result<usize>{
+        if target==0{return Ok(0);}
+        let target=target.min(self.capacity);
+        let mut posted=0usize;
+        loop{
+            let state=self.stats();
+            if state.stopped{return Err(stopped());}
+            if state.posted>=target||
+               state.posted+state.ready>=self.capacity{
+                return Ok(posted);
+            }
+            match self.post(){
+                Ok(_)=>posted+=1,
+                Err(error) if error.kind()==io::ErrorKind::WouldBlock=>
+                    return Ok(posted),
+                Err(error)=>return Err(error),
+            }
+        }
+    }
     /// Request cancellation; never complete just because CancelIoEx
     /// returned success. The final GQCS packet always owns retirement.
     pub fn cancel(&self,token:AcceptToken)->io::Result<()>{
@@ -446,6 +471,32 @@ mod tests{
     }
 
 
+
+    #[test]
+    fn replenish_respects_posted_and_ready_socket_capacity(){
+        let bind=SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST),0);
+        let acceptor=IocpAcceptor::bind(bind,2).unwrap();
+        assert_eq!(acceptor.replenish(1).unwrap(),1);
+        assert_eq!(acceptor.replenish(2).unwrap(),1);
+        assert_eq!(acceptor.replenish(4).unwrap(),0);
+        assert_eq!(acceptor.stats().posted,2);
+        let client=TcpStream::connect(acceptor.local_addr().unwrap()).unwrap();
+        let mut got_ready=false;
+        for _ in 0..30{
+            acceptor.poll_kernel(Duration::from_millis(100)).unwrap();
+            if acceptor.stats().ready==1{got_ready=true;break;}
+        }
+        assert!(got_ready);
+        assert_eq!(acceptor.stats().posted,1);
+        assert_eq!(acceptor.replenish(2).unwrap(),0);
+        let accepted=acceptor.try_take_ready().unwrap().result.unwrap();
+        assert_eq!(accepted.peer_addr().unwrap().ip(),client.local_addr().unwrap().ip());
+        drop(accepted);
+        assert_eq!(acceptor.replenish(2).unwrap(),1);
+        assert_eq!(acceptor.stats().posted,2);
+        let (_results,drained)=acceptor.drain_until(Duration::from_secs(3)).unwrap();
+        assert!(drained);
+    }
     #[test]
     fn stopping_pending_accept_requires_final_kernel_packet(){
         let bind=SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST),0);
