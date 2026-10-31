@@ -123,13 +123,17 @@ mod tests{
     fn native_acceptex_pump_handoffs_to_iocp_recv(){
         let mut pump=bind();
         let mut client=TcpStream::connect(pump.local_addr().unwrap()).unwrap();
-        let (token,socket)=loop{
+        let mut attached=None;
+        for _ in 0..30{
             match pump.poll_once(Duration::from_millis(100)).unwrap(){
-                PumpEvent::Attached{token,socket}=>break(token,socket),
-                PumpEvent::Idle=>continue,
+                PumpEvent::Attached{token,socket}=>{
+                    attached=Some((token,socket));break;
+                },
+                PumpEvent::Idle=>{},
                 event=>panic!("unexpected accept event: {event:?}"),
             }
-        };
+        }
+        let (token,socket)=attached.expect("accept was not delivered");
         assert!(token.0>0);
         let registry=ResidencyRegistry::new();
         let id=[211u8;32];
@@ -164,13 +168,17 @@ mod tests{
     fn blocked_handoff_retries_original_socket_after_capacity_frees(){
         let mut pump=bind();
         let _first=TcpStream::connect(pump.local_addr().unwrap()).unwrap();
-        let first_socket=loop{
+        let mut first_socket=None;
+        for _ in 0..30{
             match pump.poll_once(Duration::from_millis(100)).unwrap(){
-                PumpEvent::Attached{socket,..}=>break socket,
-                PumpEvent::Idle=>continue,
-                event=>panic!("unexpected first accept: {event:?}")
+                PumpEvent::Attached{socket,..}=>{
+                    first_socket=Some(socket);break;
+                },
+                PumpEvent::Idle=>{},
+                event=>panic!("unexpected first accept: {event:?}"),
             }
-        };
+        }
+        let first_socket=first_socket.expect("first accept missing");
         // Writer can hold only one registered TCP connection.
         let _second=TcpStream::connect(pump.local_addr().unwrap()).unwrap();
         let mut blocked=false;
