@@ -652,7 +652,7 @@ mod tests{
   let mir=lower_function(function).unwrap();
   verify(&mir).unwrap();
   let branches=mir.blocks.iter().filter(|b|
-   matches!(b.terminator,Some(Terminator::Branch{..}))
+   matches!(b.terminator.as_ref(),Some(Terminator::Branch{..}))
   ).count();
   assert!(branches>=2);
   assert!(mir.slots.iter().filter(|kind|**kind==ValueType::Bool).count()>=2);
@@ -663,7 +663,7 @@ mod tests{
   let Item::Actor(actor)=&ast.items[0] else{panic!()};
   let mir=lower_actor_handler(actor,&actor.handlers[0]).unwrap();
   assert!(mir.blocks.iter().any(|b|
-   matches!(b.terminator,Some(Terminator::Branch{..}))
+   matches!(b.terminator.as_ref(),Some(Terminator::Branch{..}))
   ));
   verify(&mir).unwrap();
  }
