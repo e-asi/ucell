@@ -383,6 +383,95 @@ impl Builder{
   Ok(function)
  }
 }
+/// Lower a synchronous Actor handler to native scalar MIR. Canonical
+/// state fields become the FIRST scalar parameters, followed by message
+/// arguments. The first N parameter slots are also the state outputs
+/// read by the native Guest shim after successful execution.
+fn actor_expression(expr:&Expr,state:&std::collections::HashSet<String>)->Result<Expr>{
+ Ok(match expr{
+  Expr::Field{base,name} if matches!(base.as_ref(),Expr::Variable(s) if s=="state")=>{
+   if !state.contains(name){return fail(format!("unknown Actor state field: {name}"));}
+   Expr::Variable(format!("__ucell_state_{name}"))
+  }
+  Expr::Field{..}=>return fail("native Actor scalar core rejects arbitrary field access"),
+  Expr::Unary{operator,operand}=>Expr::Unary{
+   operator:operator.clone(),operand:Box::new(actor_expression(operand,state)?)
+  },
+  Expr::Binary{operator,left,right}=>Expr::Binary{
+   operator:operator.clone(),
+   left:Box::new(actor_expression(left,state)?),
+   right:Box::new(actor_expression(right,state)?),
+  },
+  Expr::Call{..}=>return fail("native Actor scalar core rejects unverified function calls"),
+  Expr::Group(expr)=>Expr::Group(Box::new(actor_expression(expr,state)?)),
+  Expr::Variable(name) if name.starts_with("__ucell_state_")=>
+   return fail("native Actor reserved local namespace"),
+  Expr::Variable(name) if name=="state"=>
+   return fail("native Actor state is not a scalar expression"),
+  other=>other.clone(),
+ })
+}
+fn actor_statements(
+ statements:&[Statement],state:&std::collections::HashSet<String>,
+ depth:usize
+)->Result<Vec<Statement>>{
+ if depth>32{return fail("native Actor handler nesting exceeds 32");}
+ statements.iter().map(|stmt|Ok(match stmt{
+  Statement::Let{name,ty,value}=>{
+   if name=="state"||name.starts_with("__ucell_state_"){
+    return fail("native Actor handler binds a reserved identifier");
+   }
+   Statement::Let{name:name.clone(),ty:ty.clone(),
+    value:actor_expression(value,state)?}
+  }
+  Statement::Return(v)=>Statement::Return(v.as_ref()
+   .map(|v|actor_expression(v,state)).transpose()?),
+  Statement::Expr(e)=>Statement::Expr(actor_expression(e,state)?),
+  Statement::Block(b)=>Statement::Block(actor_statements(b,state,depth+1)?),
+  Statement::If{condition,then_body,else_body}=>Statement::If{
+   condition:actor_expression(condition,state)?,
+   then_body:actor_statements(then_body,state,depth+1)?,
+   else_body:actor_statements(else_body,state,depth+1)?,
+  },
+  Statement::While{condition,body}=>Statement::While{
+   condition:actor_expression(condition,state)?,
+   body:actor_statements(body,state,depth+1)?,
+  },
+ })).collect()
+}
+/// Native Actor scalar profile: i64/u64/bool fields and message
+/// arguments, synchronous no-call expressions and bounded CFG. This
+/// does NOT silently lower asynchronous handlers or aggregate state.
+pub fn lower_actor_handler(actor:&ucellc_parser::Actor,handler:&Function)
+ ->Result<MirFunction>{
+ if handler.is_async{return fail("async Actor requires continuation MIR");}
+ if !actor.params.is_empty(){return fail("Actor constructor parameters need spawn ABI");}
+ if actor.state.len()>256{return fail("native Actor LLVM core state limit is 256 fields");}
+ let mut state=std::collections::HashSet::new();
+ let mut params=Vec::new();
+ for field in &actor.state{
+  if !state.insert(field.name.clone()){return fail("duplicate Actor state field");}
+  scalar_type(&field.ty)?;
+  params.push(ucellc_parser::Parameter{
+   name:format!("__ucell_state_{}",field.name),
+   ty:field.ty.clone(),
+  });
+ }
+ for param in &handler.params{
+  if param.name=="state"||param.name.starts_with("__ucell_state_"){
+   return fail("reserved native Actor parameter namespace");
+  }
+  scalar_type(&param.ty)?;
+  params.push(param.clone());
+ }
+ let rewritten=Function{
+  name:format!("ucell_actor_{}_{}_core",actor.name,handler.name),
+  is_async:false,public:false,message_id:handler.message_id,
+  params,output:handler.output.clone(),
+  body:actor_statements(&handler.body,&state,0)?,
+ };
+ lower_function(&rewritten)
+}
 pub fn lower_function(function:&Function)->Result<MirFunction>{
  let mut builder=Builder::new(function,&HashMap::new())?;
  builder.statements(&function.body)?;
@@ -500,5 +589,26 @@ mod tests{
   assert!(lower_functions(&invalid).is_err());
   let missing=parse("fn main()->i64 { return missing(1); }").unwrap();
   assert!(lower_functions(&missing).is_err());
+ }
+
+ #[test]
+ fn actor_scalar_fields_lower_as_state_inputs_and_mutable_result_slots(){
+  let ast=parse("actor Bank { state { @id(1) funds:u64=0, @id(2) active:bool=true } on @id(1) Add(n:u64)->u64 { if state.active { state.funds += n; } return state.funds; } }").unwrap();
+  let Item::Actor(actor)=&ast.items[0] else{panic!();};
+  let lowered=lower_actor_handler(actor,&actor.handlers[0]).unwrap();
+  assert_eq!(lowered.parameter_slots.len(),3);
+  assert_eq!(lowered.slots[lowered.parameter_slots[0].0],ValueType::U64);
+  assert_eq!(lowered.slots[lowered.parameter_slots[1].0],ValueType::Bool);
+  assert_eq!(lowered.result,Some(ValueType::U64));
+  assert!(lowered.blocks.iter().flat_map(|b|b.instructions.iter())
+   .any(|ins|matches!(ins,Instruction::Binary{op:BinaryOp::AddChecked,..})));
+  verify(&lowered).unwrap();
+ }
+ #[test]
+ fn actor_scalar_lowering_refuses_unknown_state_and_reserved_names(){
+  let source="actor A { state { @id(1) n:i64=0 } on @id(1) Bad()->i64 { return state.missing; } }";
+  let ast=parse(source).unwrap();
+  let Item::Actor(actor)=&ast.items[0] else{panic!();};
+  assert!(lower_actor_handler(actor,&actor.handlers[0]).is_err());
  }
 }
