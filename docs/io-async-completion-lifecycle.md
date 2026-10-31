@@ -98,11 +98,16 @@ this must NEVER run on an Actor scheduler worker. The queue size is
 bounded by the operation table capacity because each live slot owns
 at most one final acknowledgement.
 
-**Backend integration is still required:** IOCP completion dispatch,
-kernel-owned OVERLAPPED context lifetimes and OS cancellation/drain
-logic are not implemented merely by these portable table methods.
-Likewise, the Mio readiness reactor continues using the existing
-short synchronous write/complete path.
+**Windows send-only implementation added:** `windows_iocp::IocpWriter`
+uses actual CreateIoCompletionPort / WSASend / GetQueuedCompletionStatus
+and integrates this queued acknowledgement protocol, with per-request
+heap-stable OVERLAPPED ownership and CancelIoEx cancellation intent.
+Its `drain_until` returns both pinned results and a terminal-drain flag.
+The Windows implementation is still source-only and unverified;
+WSARecv, AcceptEx, whole-server integration and Linux kernel-native
+async I/O remain outstanding. The default Mio readiness reactor still
+uses the short synchronous write/complete path. See
+`docs/windows-iocp-driver.md`.
 
 ## Completion-to-callback handoff
 
@@ -149,9 +154,10 @@ with process-unique registry IDs and monotonic callback sequence IDs:
 
 ## Limitations and final verification
 
-This is a backend-independent contract and source-level callback
-registry, NOT a complete IOCP/epoll submission implementation. It
-does not make ordinary arbitrary FFI calls or Windows
+The portable lifetime contract and callback registry now have an
+initial concrete Windows **send-only IOCP** user. They do not yet
+constitute a complete IOCP receive/accept or Linux kernel-native
+async network stack, nor do they make arbitrary FFI calls or Windows
 `CancelIoEx` intrinsically safe. The OS backend is responsible for
 lifetime-proofed kernel OVERLAPPED ownership, retained final
 completion events when `Busy`, generation validation, and stopping
