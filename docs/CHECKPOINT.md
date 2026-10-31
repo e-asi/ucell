@@ -1042,3 +1042,44 @@ This milestone is NOT a verified or production-ready implementation.
   Commits: 2947a0a4, 73af6c35, aed1591f, 1557d915, 285c9b1d.
 - Changes remain SOURCE ONLY on feature/runtime-s0. No build,
   unit tests, native DSO unload, sanitizers or benchmarks have run.
+
+## Source checkpoint: kernel-async I/O lifetime and registered native callbacks
+
+- ucell-io now distinguishes synchronous Mio nonblocking operations
+  from stricter future kernel async operations. Strict slots move
+  Prepared -> Armed -> final completion; a cancel request NEVER
+  frees a pinned native buffer. Rejected OS submission and confirmed
+  completion require explicit unsafe OS-ownership attestations.
+- Final strict completion transfers RetainReason::NativeIo to
+  RetainReason::Callback with no unpinned interval and returns
+  ConfirmedCompletion. Its dispatch invokes guest result mapping
+  outside the table mutex, destroys any panic payload while pinned,
+  and returns PinnedResource<R> retaining the exact old CodeImage.
+  Duplicate/stale tokens and inspection/completion races are guarded.
+- The ordinary Mio TcpWriteReactor still uses synchronous complete();
+  its Actor completion mapper has a separate Callback pin which
+  outlives panic payload Drop. Native OS-specific IOCP / epoll
+  implementations have NOT been added yet.
+- PinnedCallback::with now returns PinnedResource<R>, matching run(),
+  so even borrowed callback invocation cannot return an unguarded
+  native-owned result. Both paths destroy original panic payloads
+  while the image is pinned, then resume a sanitized Rust panic.
+  This is a pre-ABI-freeze API compatibility change.
+- New ucell-lifecycle callbacks.rs provides bounded CallbackRegistry,
+  process-scoped monotonic IDs, acquisition leases, safe unregister
+  vs in-flight invocation, no destructor work under registry mutex,
+  and pinned callback results. ReleaseManager::register_callback
+  pins the signed release before registering external Host callbacks.
+- Regression test SOURCE includes strict phase and cancel/complete
+  paths, replayed/stale tokens, callback result lifetime, callback
+  panic, callback unregister racing invocation, and reentrant
+  registration cleanup. These tests were NOT compiled/executed.
+- Design: docs/io-async-completion-lifecycle.md and
+  docs/native-drop-lock-safety.md.
+- OPEN production gates: real Windows IOCP OVERLAPPED and explicit
+  Linux epoll completion backends; retention of Busy completion
+  notifications until outstanding inspectors finish; foreign
+  callback trampolines and deregistration acknowledgements; DSO
+  hot-unload stress tests; no untracked native pointers.
+- All commits remain on feature/runtime-s0. No intermediate build,
+  tests, benchmarks, fuzzing, native smoke, CI or main merge.
