@@ -458,6 +458,25 @@ impl OperationTable{
  pub fn is_stopped(&self)->bool{lock(&self.table).stopped}
  pub fn active(&self)->usize{lock(&self.table).active}
 }
+/// Safety fallback if a buggy Host abandons the table before a final
+/// OS acknowledgement. Armed, unacknowledged kernel operations may still
+/// hold pointers into their buffers, so freeing those allocations or native
+/// CodeImage could create use-after-free. Intentionally leak ONLY those
+/// particular allocations (not acknowledged, prepared or sync slots).
+/// Production backends MUST still retain Arc<OperationTable> and drain OS
+/// completions normally; this is an emergency fail-closed fallback.
+impl Drop for OperationTable{
+ fn drop(&mut self){
+  let table=self.table.get_mut().unwrap_or_else(|p|p.into_inner());
+  for slot in &mut table.slots{
+   if slot.phase==Phase::Armed&&slot.buffer.is_some()&&
+      slot.pending_completion.is_none(){
+    if let Some(buffer)=slot.buffer.take(){std::mem::forget(buffer);}
+    if let Some(pin)=slot.code_pin.take(){std::mem::forget(pin);}
+   }
+  }
+ }
+}
 #[cfg(test)]
 mod tests{
  use super::*;
@@ -846,5 +865,77 @@ mod tests{
   ops.complete(sync,IoResult::Cancelled).unwrap();
   assert_eq!(ops.active(),0);
   assert!(registry.reclaim(id));
+ }
+
+ #[test]
+ fn shutdown_reaps_prepared_but_retains_armed_and_inspected_work(){
+  use std::sync::{Arc,Barrier};
+  use std::thread;
+  use ucell_code_lifetime::CodeImage;
+  use ucell_lifecycle::ResidencyRegistry;
+  let registry=ResidencyRegistry::new();
+  let id=[144u8;32];
+  registry.register(Arc::new(CodeImage::new(144,id,1,()))).unwrap();
+  let ops=Arc::new(OperationTable::new(3));
+  let prepared=ops.begin_async_pinned(vec![5],
+   registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+  let prepared_busy=ops.begin_async_pinned(vec![6],
+   registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+  let armed=ops.begin_async_pinned(vec![7],
+   registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+  ops.arm_async(armed).unwrap();
+  assert_eq!(ops.stats().prepared,2);
+  assert_eq!(ops.stats().armed_waiting_kernel,1);
+  let entered=Arc::new(Barrier::new(2));
+  let released=Arc::new(Barrier::new(2));
+  let task=Arc::clone(&ops);
+  let entered2=Arc::clone(&entered);
+  let released2=Arc::clone(&released);
+  let worker=thread::spawn(move||task.with_buffer(prepared_busy,|_|{
+   entered2.wait();
+   released2.wait();
+  }));
+  entered.wait();
+  let shutdown=ops.shutdown();
+  assert_eq!(shutdown.prepared,vec![prepared,prepared_busy]);
+  let removed=ops.abort_prepared_after_shutdown().unwrap();
+  assert_eq!(removed.len(),1);
+  assert_eq!(removed[0].0,prepared);
+  assert_eq!(ops.stats().prepared,1);
+  assert_eq!(ops.stats().armed_waiting_kernel,1);
+  assert_eq!(ops.with_buffer(prepared_busy,|_|()),Err(OpError::Closed));
+  assert_eq!(registry.pins(id),Ok(3));
+  released.wait();
+  worker.join().unwrap().unwrap();
+  let removed=ops.abort_prepared_after_shutdown().unwrap();
+  assert_eq!(removed.len(),1);
+  assert_eq!(removed[0].0,prepared_busy);
+  assert_eq!(ops.stats().prepared,0);
+  assert_eq!(registry.pins(id),Ok(1));
+  unsafe{ops.acknowledge_async(armed,IoResult::Cancelled)}.unwrap();
+  assert_eq!(ops.stats().ready,1);
+  assert_eq!(ops.stats().armed_waiting_kernel,0);
+  let (_,done)=ops.try_take_ready_async().unwrap();
+  drop(done);
+  assert_eq!(ops.stats().total,0);
+  assert!(registry.reclaim(id));
+ }
+ #[test]
+ fn abandonment_of_unconfirmed_kernel_slot_fails_closed_not_uaf(){
+  use ucell_code_lifetime::CodeImage;
+  use ucell_lifecycle::ResidencyRegistry;
+  let registry=ResidencyRegistry::new();
+  let id=[145u8;32];
+  registry.register(Arc::new(CodeImage::new(145,id,1,()))).unwrap();
+  let ops=OperationTable::new(1);
+  let token=ops.begin_async_pinned(vec![77],
+   registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+  ops.arm_async(token).unwrap();
+  assert_eq!(registry.pins(id),Ok(1));
+  // A Host bug abandoned its still-kernel-owned operation.
+  // Fail-safe deliberately leaks the pinned allocation and CodeImage.
+  drop(ops);
+  assert_eq!(registry.pins(id),Ok(1));
+  assert!(!registry.reclaim(id));
  }
 }
