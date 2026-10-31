@@ -492,8 +492,15 @@ impl ReleaseManager{
      self.lifetimes.pins(**id).ok()==Some(0)
    })
    .map(|(id,_)|*id).collect();
-  for id in &stale{state.images.remove(id);}
+  // Detach under the release lock, but NEVER destruct a native guest
+  // handler, migration callback or CodeImage while holding that lock.
+  // Destructors may reenter list(), prepare(), and retention diagnostics.
+  let retired:Vec<Prepared>=stale.iter()
+   .filter_map(|id|state.images.remove(id)).collect();
   drop(state);
+  drop(retired);
+  // Registry reclamation also detaches CodeImages under its mutex and
+  // invokes native unload/destructor glue only AFTER unlocking.
   for report in self.lifetimes.report(){
    if Some(report.release_id)!=active{
     self.lifetimes.reclaim(report.release_id);
