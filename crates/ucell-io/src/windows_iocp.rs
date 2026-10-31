@@ -328,3 +328,59 @@ impl Drop for IocpWriter{
         unsafe{let _=CloseHandle(self.port);}
     }
 }
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+    use ucell_code_lifetime::CodeImage;
+    use ucell_lifecycle::ResidencyRegistry;
+
+    #[test]
+    fn loopback_overlapped_send_reaches_real_completion_port(){
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server,_)=listener.accept().unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let registry=ResidencyRegistry::new();
+        let id=[170u8;32];
+        registry.register(Arc::new(CodeImage::new(170,id,1,()))).unwrap();
+        let writer=IocpWriter::new(8).unwrap();
+        let socket=writer.register(client).unwrap();
+        let token=writer.send(socket,b"ucell-iocp".to_vec(),
+            registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+
+        let mut delivered=None;
+        for _ in 0..30{
+            let _=writer.poll_kernel(Duration::from_millis(100)).unwrap();
+            if let Some((actual,completion))=writer.try_take_ready(){
+                delivered=Some((actual,completion));break;
+            }
+        }
+        let (actual,completion)=delivered.expect("IOCP never delivered packet");
+        assert_eq!(actual,token);
+        assert_eq!(completion.outcome.result,IoResult::Bytes(10));
+        let mut data=[0u8;10];
+        server.read_exact(&mut data).unwrap();
+        assert_eq!(&data,b"ucell-iocp");
+        assert_eq!(registry.pins(id),Ok(1));
+        drop(completion);
+        assert_eq!(registry.pins(id),Ok(0));
+        assert!(registry.reclaim(id));
+        assert_eq!(writer.pending_kernel(),0);
+        assert_eq!(writer.stats().total,0);
+        assert!(writer.unregister(socket));
+    }
+
+    #[test]
+    fn iocp_stop_fences_new_socket_registration(){
+        let writer=IocpWriter::new(2).unwrap();
+        assert_eq!(writer.pending_kernel(),0);
+        let snapshot=writer.stop();
+        assert!(snapshot.armed.is_empty());
+        assert!(writer.is_stopped());
+        assert!(writer.operations().is_stopped());
+        assert!(writer.stop().armed.is_empty());
+    }
+}
