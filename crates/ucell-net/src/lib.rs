@@ -23,6 +23,10 @@ pub use ucell_io::windows_acceptex::{
 #[cfg(windows)]
 pub mod iocp_accept;
 #[cfg(windows)]
+pub mod iocp_server;
+#[cfg(windows)]
+pub use iocp_server::{IocpServerPump,PumpEvent};
+#[cfg(windows)]
 pub mod iocp_actor;
 #[cfg(target_os="linux")]
 pub mod linux_epoll;
