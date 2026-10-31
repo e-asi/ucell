@@ -1,4 +1,4 @@
-# Windows IOCP native TCP send backend — source milestone
+# Windows IOCP native TCP full-duplex backend — source milestone
 
 Working branch: `feature/runtime-s0`. This design describes the new
 Windows-only `ucell_io::windows_iocp::IocpWriter` and
@@ -15,26 +15,32 @@ measurements or production robustness certification.
 - Associates connected `std::net::TcpStream` sockets with that port.
   Socket identity is monotonically increasing; registered socket
   quotas and in-flight quotas are independent.
-- `IocpWriter::send(socket_id, bytes, NativeIo ImagePin)` creates a
-  strict `OperationTable` token, arms it, creates one heap-stable,
-  `#[repr(C)]` `SendContext`, registers its pointer and submits a real
-  overlapped TCP write using `WSASend`.
-- The context's FIRST field is an `UnsafeCell<OVERLAPPED>`; it also
-  owns a stable `WSABUF`, `KernelBuffer` (strong `Arc<[u8]>`) and
-  an `Arc<TcpStream>`. The underlying native buffer is shared, not
-  copied into an unpinned transient storage.
-- `WSASend` returning success is NOT the final completion. An
-  immediate `WSA_IO_PENDING` is also not a completion. Neither case
-  releases the operation's buffer or CodeImage.
+- `IocpWriter::send` and `IocpWriter::recv` create separate
+  strict `OperationTable` tokens and a stable, heap-owned `IoContext`
+  for each `WSASend` / `WSARecv` request. The neutral public alias
+  `IocpTransport` exposes the same full-duplex implementation.
+- The first context field is an `UnsafeCell<OVERLAPPED>`; it also
+  owns a stable `WSABUF`, an `Arc<TcpStream>` and direction-specific
+  bytes. `WSASend` retains an immutable `KernelBuffer` (`Arc<[u8]>`);
+  `WSARecv` instead has an exclusively owned, kernel-writable
+  `Box<[u8]>` and a persistent `UnsafeCell<u32>` flag value. The
+  OperationTable records receive capacity WITHOUT aliasing this
+  mutable native allocation through the immutable send-buffer Arc.
+- Immediate success from `WSASend` or `WSARecv` is NOT the final
+  completion; neither is `WSA_IO_PENDING`. The single IOCP port
+  handles both directions, with no buffer or CodeImage release until
+  its final `GetQueuedCompletionStatus` packet is dequeued.
 - A synchronous definitive rejection (non-Pending WSASend error)
   removes the context under the submission lock and calls the unsafe
   `submission_rejected` path only after releasing that lock.
-- `poll_kernel(timeout)` uses `GetQueuedCompletionStatus`. Only a
-  returned, nonnull and currently registered OVERLAPPED pointer can
-  identify a final result. The driver removes its owner from the
-  in-flight maps, reports `IoResult::Bytes / Cancelled / Failed`
-  through `unsafe OperationTable::acknowledge_async`, and only then
-  destroys the per-operation kernel context.
+- `poll_kernel(timeout)` uses `GetQueuedCompletionStatus`. It
+  validates the exact nonnull OVERLAPPED pointer, records the
+  `IoDirection` and optional completed receive bytes, then calls
+  `unsafe OperationTable::acknowledge_async` under the same driver
+  mutex used for cancel/stop. Only after final acknowledgement does
+  it release the native context. `IocpEvent` is a typed completion
+  with `token`, `direction`, `ConfirmedCompletion` and `received`.
+  `IoResult::Bytes(0)` for a successful receive identifies TCP EOF.
 - The OperationTable retains definitive final notifications when a
   short buffer inspector is still active. Its bounded ready FIFO
   defers delivery until the last inspection exits.
@@ -73,6 +79,33 @@ retains the entire original `PinnedResource<Message>` and its image
 pin. The Host can retry the original message using
 `iocp_actor::retry_pinned`; it MUST NOT rerun the already dispatched
 callback, which might cause duplicate side effects.
+
+## Full-duplex receive, ordering, and connection close
+
+A native recv must call `begin_async_receive_pinned(capacity,pin)`
+rather than `begin_async_pinned(vec![0;capacity],pin)`. This avoids
+duplicating the entire receive buffer and ensures no Rust immutable Arc
+aliases the kernel's writable memory. The IOCP context owns the
+`Box<[u8]>` until the final GQCS packet, then converts the owned buffer
+into `Vec<u8>` using its observed byte count.
+
+The transport enforces one in-flight send and one in-flight receive per
+socket to avoid competing WSASend/WSARecv calls from multiple threads
+reordering a TCP byte stream. **Different sockets** can be serviced
+concurrently by the same completion port.
+
+`unregister(id)` closes admission to the socket but lets already
+accepted operations finish. `close_socket(id)` additionally requests
+`CancelIoEx` for all in-flight send and receive operations on that
+socket; it never treats a successful cancellation request as a final
+OS completion. Underlying socket Arc owners survive until the final
+completion is dequeued.
+
+`IocpEvent::dispatch` passes operation token, direction, completion
+and optional owned receive bytes to a guest mapper while maintaining
+the old CodeImage pin. The resulting `PinnedResource<Message>` enters
+the Actor mailbox as a single value. Completion fanout and typed
+receive payloads must not be split into unpinned fields.
 
 ## Core lifetime/lock order
 
@@ -126,12 +159,13 @@ Key constraints:
 
 ## Still outstanding
 
-- The default Mio EchoServer, wire RPC clients and read reactor are
-  not switched to IOCP. This is the first concrete Windows native
-  **send-only** backend.
-- No Windows IOCP `WSARecv`, AcceptEx, socket reuse/transfer policies,
-  TLS handshake, whole-network-driver integration or performance
-  measurements yet.
+- The default Mio EchoServer, wire RPC clients and read reactor
+  are not switched to IOCP. This is the first concrete Windows
+  **full-duplex TCP send/receive** transport source implementation.
+- No Windows IOCP AcceptEx listener yet. Incoming TCP connections
+  must still be accepted elsewhere and registered as TcpStream.
+  Socket reuse/transfer policies, TLS, whole-network-driver
+  integration and performance measurements remain pending.
 - Production-grade callback/worker cancellation, kernel error
   injection, HANDLE exhaustion, long-running soak, mixed-completion
   ordering, performance tuning and release unloading must be verified.
@@ -144,7 +178,7 @@ Key constraints:
 
 ## Source regression fixtures
 
-Windows-only test sources cover localhost WSASend and GQCS delivery,
+Windows-only test sources cover localhost WSASend, WSARecv, GQCS delivery,
 CodeImage pin release after final completion, successful stop/drain
 including cancellation races, bounded socket admission and send
 payload sizes, IOCP-completion-to-Actor mailbox residency and
