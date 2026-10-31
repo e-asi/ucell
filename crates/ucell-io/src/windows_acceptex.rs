@@ -126,6 +126,15 @@ pub struct AcceptedConnection{
     pub token:AcceptToken,
     pub stream:TcpStream,
 }
+impl std::fmt::Debug for AcceptedConnection{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.debug_struct("AcceptedConnection")
+            .field("token",&self.token)
+            .field("local_addr",&self.stream.local_addr().ok())
+            .field("peer_addr",&self.stream.peer_addr().ok())
+            .finish()
+    }
+}
 impl AcceptedConnection{
     pub fn peer_addr(&self)->io::Result<SocketAddr>{self.stream.peer_addr()}
     pub fn local_addr(&self)->io::Result<SocketAddr>{self.stream.local_addr()}
@@ -293,38 +302,40 @@ impl IocpAcceptor{
             return if error==WAIT_TIMEOUT{Ok(false)}
                    else{Err(io::Error::from_raw_os_error(error))};
         }
-        let context={
+        let (context,failed_socket)={
             let mut state=lock(&self.state);
             let pointer=overlapped as usize;
-            let ctx=state.inflight.remove(&pointer)
+            let mut context=state.inflight.remove(&pointer)
                 .ok_or_else(||io::Error::other("unknown AcceptEx pointer"))?;
-            state.pending.remove(&ctx.token);
-            ctx
-        };
-        let mut context=context;
-        let token=context.token;
-        let outcome=if status==0{
-            Err(io::Error::from_raw_os_error(
-                if error==CANCELLED{CANCELLED}else{error}
-            ))
-        }else{
-            let stream=context.accepted.take().expect("completed accept");
-            let listener_socket=context.listener.as_raw_socket() as usize;
-            let updated=unsafe{
-                setsockopt(
-                    stream.as_raw_socket() as usize,SOL_SOCKET as i32,
-                    SO_UPDATE_ACCEPT_CONTEXT as i32,
-                    &listener_socket as *const usize as *const u8,
-                    size_of::<usize>() as i32,
-                )
+            state.pending.remove(&context.token);
+            let token=context.token;
+            // Keep the mutex through ready publication, so concurrent
+            // post() cannot pass quota checks between removing inflight
+            // and adding its completed connection to ready.
+            let (outcome,failed_socket)=if status==0{
+                (Err(io::Error::from_raw_os_error(
+                    if error==CANCELLED{CANCELLED}else{error}
+                )),None)
+            }else{
+                let stream=context.accepted.take().expect("completed accept");
+                let listener_socket=context.listener.as_raw_socket() as usize;
+                let updated=unsafe{
+                    setsockopt(
+                        stream.as_raw_socket() as usize,SOL_SOCKET as i32,
+                        SO_UPDATE_ACCEPT_CONTEXT as i32,
+                        &listener_socket as *const usize as *const u8,
+                        size_of::<usize>() as i32,
+                    )
+                };
+                if updated!=0{(Err(winsock_error()),Some(stream))}
+                else{(Ok(AcceptedConnection{token,stream}),None)}
             };
-            if updated!=0{Err(winsock_error())}
-            else{Ok(AcceptedConnection{token,stream})}
+            state.ready.push_back(AcceptOutcome{token,result:outcome});
+            (context,failed_socket)
         };
-        // No OS access remains; callback, socket and context drop glue
-        // must never run under State's mutex.
+        // All destructor work happens after leaving the listener mutex.
+        drop(failed_socket);
         drop(context);
-        lock(&self.state).ready.push_back(AcceptOutcome{token,result:outcome});
         Ok(true)
     }
     pub fn try_take_ready(&self)->Option<AcceptOutcome>{
@@ -427,7 +438,7 @@ mod tests{
         let count=match reply.completion.outcome.result{
             IoResult::Bytes(n)=>n,_=>panic!("IOCP recv failed")
         };
-        assert_eq!(reply.received.unwrap().len(),count);
+        assert_eq!(reply.received.as_ref().unwrap().len(),count);
         drop(reply);
         assert!(residency.reclaim(release));
         assert_eq!(acceptor.stats().posted,0);
