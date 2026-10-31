@@ -67,6 +67,28 @@ pointers. This is not a guarantee for deliberately untracked raw FFI
 pointers or native objects moved out through user-defined interior
 mutability; those still require explicit pin ownership contracts.
 
+## Pinned timer callbacks and rejection handling
+
+`TimerService::schedule` now keeps a rejected task as an owned
+`Option<Action>` until the TimerService state mutex has been released.
+Returning `Full`, `Shutdown` or exhausted-ID errors therefore cannot
+destroy a guest/native closure while holding the timer lock. The same
+principle already applies to cancellation and shutdown.
+
+`TimerService::schedule_pinned` consumes the updated
+`PinnedCallback::run` result by explicitly dropping the
+`PinnedResource<()>` during the timer action. It also retains an
+independent `RetainReason::Timer` pin across an inner `catch_unwind`,
+then destroys the entire unwind result *before* dropping this guard.
+A custom panic payload therefore cannot execute old guest destructor
+code after the last timer pin has been released.
+
+The timer regression sources cover a saturated queue's reentrant
+rejection drop, shutdown rejection, and a panicking callback whose
+panic-payload destructor checks live CodeImage pin counts. The timer
+test suite declares its direct `ucell-code-lifetime` test-only
+dependency. These source tests remain unexecuted.
+
 ## New source-only regressions
 
 - Reentrant native handler panic and migration-adapter panic payload
