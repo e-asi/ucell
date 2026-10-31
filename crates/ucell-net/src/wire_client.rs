@@ -259,6 +259,14 @@ fn prune_unsent(
  });
  removed
 }
+/// A complete frame clears a partial deadline; if the same read also
+/// begins the NEXT frame, that next frame receives its OWN absolute clock.
+fn update_partial_reply_clock(
+ decoder:&ReplyDecoder,completed:usize,started:&mut Option<Instant>,now:Instant
+){
+ if decoder.is_idle(){*started=None;}
+ else if completed>0||started.is_none(){*started=Some(now);}
+}
 fn run(
  mut poll:Poll,mut socket:TcpStream,rx:Receiver<SendCommand>,
  shared:Arc<Shared>,ready_tx:SyncSender<io::Result<()>>,
@@ -371,8 +379,9 @@ fn run(
       used+=n;
       match decoder.feed(&buffer[..n]){
        Ok(replies)=>{
-        if decoder.is_idle(){partial_reply_started=None;}
-        else{partial_reply_started.get_or_insert_with(Instant::now);}
+        update_partial_reply_clock(
+         &decoder,replies.len(),&mut partial_reply_started,Instant::now()
+        );
         for reply in replies{
          match shared.book.complete(reply,Instant::now()){
           Ok(())|Err(CallError::UnknownRequest)|Err(CallError::Expired)=>{},
@@ -635,6 +644,34 @@ mod tests{
   assert_eq!(client.pending_calls(),0);
   assert!(!client.handle().is_stopped());
   client.shutdown();server.shutdown();
+ }
+ #[test]
+ fn completing_one_reply_and_starting_next_resets_only_new_frame_clock(){
+  use crate::wire_replies::{encode as encode_reply,WireReply,ReplyStatus};
+  let frame=encode_reply(&WireReply{
+   actor_type_id:7,schema_version:1,request_id:5,
+   status:ReplyStatus::Ok,body:Value::Null
+  }).unwrap();
+  let mut decoder=ReplyDecoder::new();
+  let mut started=None;
+  let t0=Instant::now();
+  assert!(decoder.feed(&frame[..5]).unwrap().is_empty());
+  update_partial_reply_clock(&decoder,0,&mut started,t0);
+  assert_eq!(started,Some(t0));
+  let mut rest=frame[5..].to_vec();
+  rest.extend_from_slice(&frame[..4]); // next frame's prefix
+  let decoded=decoder.feed(&rest).unwrap();
+  assert_eq!(decoded.len(),1);
+  let t1=t0+Duration::from_secs(3);
+  update_partial_reply_clock(&decoder,decoded.len(),&mut started,t1);
+  assert_eq!(started,Some(t1));
+  // A trickle that does not complete the second frame must not reset t1.
+  assert!(decoder.feed(&frame[4..8]).unwrap().is_empty());
+  update_partial_reply_clock(&decoder,0,&mut started,t1+Duration::from_secs(1));
+  assert_eq!(started,Some(t1));
+  assert_eq!(decoder.feed(&frame[8..]).unwrap().len(),1);
+  update_partial_reply_clock(&decoder,1,&mut started,t1+Duration::from_secs(2));
+  assert_eq!(started,None);
  }
  #[test]
  fn incomplete_reply_expires_even_when_no_call_is_pending(){
