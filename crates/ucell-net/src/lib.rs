@@ -33,8 +33,11 @@ pub mod linux_epoll;
 #[cfg(target_os="linux")]
 pub mod epoll_actor;
 #[cfg(target_os="linux")]
+pub mod linux_stream;
+#[cfg(target_os="linux")]
 pub use linux_epoll::{
     EpollReactor,EpollToken,EpollInterest,EpollReady,EpollError,
+    EpollSocketLease,
 };
 pub mod write_reactor;
 pub mod read_reactor;
