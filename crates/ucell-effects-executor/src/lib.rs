@@ -25,21 +25,32 @@ impl EffectHandle{
  /// Nonblocking. Submission never waits on the underlying effect or a
  /// saturated bounded queue. Every accepted task has one owned closure.
  pub fn try_submit(&self,task:impl FnOnce()+Send+'static)->Result<(),SubmitError>{
-  let sender=self.inner.sender.lock().unwrap_or_else(|p|p.into_inner());
-  let Some(sender)=sender.as_ref() else{
-   self.inner.counts.rejected.fetch_add(1,Ordering::Relaxed);
-   return Err(SubmitError::Closed);
+  // Task closures can carry native CodeImage pins and drop glue.
+  // A rejected task MUST be dropped outside the sender mutex, because
+  // its captures may submit new effects or query pool status.
+  // Keep the actual try_send inside the mutex to serialize admission
+  // against shutdown; cloning SyncSender outside the lock would allow
+  // new accepted tasks after shutdown sealed admission.
+  let task:Task=Box::new(task);
+  let result={
+   let sender=self.inner.sender.lock().unwrap_or_else(|p|p.into_inner());
+   match sender.as_ref(){
+    Some(sender)=>sender.try_send(task),
+    None=>Err(TrySendError::Disconnected(task)),
+   }
   };
-  match sender.try_send(Box::new(task)){
+  match result{
    Ok(())=>{
     self.inner.counts.submitted.fetch_add(1,Ordering::Relaxed);Ok(())
    }
-   Err(TrySendError::Full(_))=>{
+   Err(TrySendError::Full(rejected))=>{
     self.inner.counts.rejected.fetch_add(1,Ordering::Relaxed);
+    drop(rejected);
     Err(SubmitError::Full)
    }
-   Err(TrySendError::Disconnected(_))=>{
+   Err(TrySendError::Disconnected(rejected))=>{
     self.inner.counts.rejected.fetch_add(1,Ordering::Relaxed);
+    drop(rejected);
     Err(SubmitError::Closed)
    }
   }
@@ -124,5 +135,41 @@ mod tests{
   pool.shutdown();
   assert!(flag.load(Ordering::Acquire));
   assert_eq!(pool.handle().stats().panicked,1);
+ }
+
+ #[test]
+ fn rejected_task_destructor_can_reenter_pool_without_deadlock(){
+  struct Reenter{
+   handle:EffectHandle,
+   dropped:Arc<AtomicBool>,
+  }
+  impl Drop for Reenter{
+   fn drop(&mut self){
+    // This would deadlock if try_submit still held sender mutex while
+    // destroying a rejected native callback capture.
+    let _=self.handle.is_closed();
+    self.dropped.store(true,Ordering::Release);
+   }
+  }
+  let mut pool=EffectExecutor::new(1,1).unwrap();
+  let handle=pool.handle();
+  let (started_tx,started_rx)=mpsc::sync_channel(1);
+  let (release_tx,release_rx)=mpsc::sync_channel(1);
+  handle.try_submit(move||{
+   started_tx.send(()).unwrap();
+   release_rx.recv().unwrap();
+  }).unwrap();
+  started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+  handle.try_submit(||{}).unwrap(); // fill single queued slot
+  let dropped=Arc::new(AtomicBool::new(false));
+  let capture=Reenter{handle:handle.clone(),dropped:Arc::clone(&dropped)};
+  let result=handle.try_submit(move||{
+   let _capture=capture;
+  });
+  assert_eq!(result,Err(SubmitError::Full));
+  assert!(dropped.load(Ordering::Acquire));
+  release_tx.send(()).unwrap();
+  pool.shutdown();
+  assert_eq!(handle.stats().rejected,1);
  }
 }
