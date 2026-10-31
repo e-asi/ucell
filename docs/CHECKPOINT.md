@@ -887,3 +887,19 @@ This milestone is NOT a verified or production-ready implementation.
 - Design note: docs/outbound-rpc-partial-reply-deadline.md.
 - Commits: abe2387a (implementation), acd6e50c (documentation).
 - All code remains uncompiled and untested on feature/runtime-s0.
+
+## Source checkpoint: outbound TCP write lifetime
+
+- `ucell-net/WireClient` now has independent configurable nonzero
+  `partial_write_timeout` (default 30s, absolute per frame)
+  and `write_stall_timeout` (default 30s, reset only on actual
+  TCP write progress). The latter also covers wholly unsent notifications
+  that have no registered RPC deadline.
+- The Mio poll timeout is the earliest active call, partial reply,
+  partial write or no-progress deadline. Timed out writes close the
+  socket and use existing terminal cleanup; never truncate a partial
+  length-prefixed frame and then reuse the same connection.
+- Source-only deterministic clock and invalid-configuration regressions
+  were added in wire_client.rs; see docs/mio-outbound-write-lifetime.md.
+- Commits: 7fefe6ee, 66db787d, b6662dbf.
+- Same single branch feature/runtime-s0. NOT compiled or tested.
