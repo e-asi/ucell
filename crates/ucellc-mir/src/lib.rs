@@ -216,6 +216,39 @@ impl Builder{
      self.expect_kind(next,self.slots[slot.0].clone())?;
      self.emit(Instruction::Write{slot,src:next});return Ok(next);
     }
+    if operator=="&&"||operator=="||"{
+     // Real short-circuit CFG lowering. The RHS is reached ONLY if
+     // required by the LHS. Each arm writes the same boolean slot
+     // before joining; subsequent code reads one canonical result.
+     let lhs=self.expr(left)?;
+     self.expect_kind(lhs,ValueType::Bool)?;
+     let result=self.add_slot(ValueType::Bool);
+     let evaluate=self.make_block();
+     let skip=self.make_block();
+     let join=self.make_block();
+     let (yes,no)=if operator=="&&"{
+      (evaluate,skip)
+     }else{(skip,evaluate)};
+     self.terminate(Terminator::Branch{
+      condition:lhs,then_block:yes,else_block:no
+     })?;
+     self.current=skip;
+     let constant=self.reg(ValueType::Bool);
+     self.emit(Instruction::ConstantBool{
+      dest:constant,value:operator=="||"
+     });
+     self.emit(Instruction::Write{slot:result,src:constant});
+     self.terminate(Terminator::Jump(join))?;
+     self.current=evaluate;
+     let rhs=self.expr(right)?;
+     self.expect_kind(rhs,ValueType::Bool)?;
+     self.emit(Instruction::Write{slot:result,src:rhs});
+     self.terminate(Terminator::Jump(join))?;
+     self.current=join;
+     let dest=self.reg(ValueType::Bool);
+     self.emit(Instruction::Read{dest,slot:result});
+     return Ok(dest);
+    }
     let mut lhs=self.expr(left)?;
     let mut rhs=self.expr(right)?;
     if self.kind(lhs)?!=self.kind(rhs)?{
@@ -610,5 +643,28 @@ mod tests{
   let ast=parse(source).unwrap();
   let Item::Actor(actor)=&ast.items[0] else{panic!();};
   assert!(lower_actor_handler(actor,&actor.handlers[0]).is_err());
+ }
+
+ #[test]
+ fn nested_short_circuit_is_explicit_cfg_and_skips_rhs_evaluation(){
+  let ast=parse("fn main()->bool { let n:i64=0; return false && (1/n>0) || true; }").unwrap();
+  let Item::Function(function)=&ast.items[0] else{panic!()};
+  let mir=lower_function(function).unwrap();
+  verify(&mir).unwrap();
+  let branches=mir.blocks.iter().filter(|b|
+   matches!(b.terminator,Some(Terminator::Branch{..}))
+  ).count();
+  assert!(branches>=2);
+  assert!(mir.slots.iter().filter(|kind|**kind==ValueType::Bool).count()>=2);
+ }
+ #[test]
+ fn actor_bool_short_circuit_uses_same_typed_cfg(){
+  let ast=parse("actor Gate { state { @id(1) enabled:bool=true } on @id(1) Check(flag:bool)->bool { return flag && state.enabled; } }").unwrap();
+  let Item::Actor(actor)=&ast.items[0] else{panic!()};
+  let mir=lower_actor_handler(actor,&actor.handlers[0]).unwrap();
+  assert!(mir.blocks.iter().any(|b|
+   matches!(b.terminator,Some(Terminator::Branch{..}))
+  ));
+  verify(&mir).unwrap();
  }
 }
