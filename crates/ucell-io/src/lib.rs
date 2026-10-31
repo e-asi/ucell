@@ -1,12 +1,13 @@
 //! Generation-tagged I/O operation and pinned buffer lifecycle.
 //! Abstract protocol only: OS-specific IOCP/epoll submission is pending.
 //! Cancellation requests NEVER free an in-flight buffer until completion.
+use std::panic::{catch_unwind,AssertUnwindSafe};
 use std::sync::{Arc,Mutex,MutexGuard};
 use ucell_lifecycle::{ImagePin,RetainReason};
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct OpToken{pub slot:u64,pub generation:u64}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum OpError{Capacity,InvalidToken,Stale,NotReady,Busy,InvalidPinReason}
+pub enum OpError{Capacity,InvalidToken,Stale,NotReady,Busy,InvalidPinReason,CallbackPanicked}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum IoResult{Bytes(usize),Cancelled,Failed(i32)}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -123,11 +124,19 @@ impl OperationTable{
    entry.inspections=next;
    lease
   };
-  // No table mutex is held across the OS write or callback.
-  // BufferLease::drop runs on success, error and Rust unwind.
-  let result=inspect(&lease.bytes);
-  drop(lease);
-  Ok(result)
+  // No table mutex is held during the callback. A panic payload
+  // can itself own native destructor glue; destroy the payload while
+  // this lease still owns its precise CodeImage pin, not after unwind
+  // has already dropped the final image reference.
+  let result=catch_unwind(AssertUnwindSafe(||inspect(&lease.bytes)));
+  match result{
+   Ok(value)=>{drop(lease);Ok(value)}
+   Err(payload)=>{
+    drop(payload);
+    drop(lease);
+    Err(OpError::CallbackPanicked)
+   }
+  }
  }
  /// Only a confirmed OS completion may reclaim the buffer.
  /// Duplicate, late, or recycled-slot completions are rejected.
@@ -227,5 +236,43 @@ mod tests{
   assert_eq!(first.slot,second.slot);
   assert_ne!(first.generation,second.generation);
   assert_eq!(ops.complete(first,IoResult::Bytes(0)),Err(OpError::Stale));
+ }
+
+ #[test]
+ fn panic_payload_destructor_runs_before_native_buffer_lease_pin_releases(){
+  use std::sync::atomic::{AtomicBool,Ordering};
+  use ucell_code_lifetime::CodeImage;
+  use ucell_lifecycle::ResidencyRegistry;
+  struct PanicDrop{
+   registry:Arc<ResidencyRegistry>,
+   id:[u8;32],
+   dropped:Arc<AtomicBool>,
+  }
+  impl Drop for PanicDrop{
+   fn drop(&mut self){
+    assert!(self.registry.pins(self.id).unwrap()>0,
+     "native panic payload must not outlive buffer lease pin");
+    self.dropped.store(true,Ordering::Release);
+   }
+  }
+  let registry=Arc::new(ResidencyRegistry::new());
+  let id=[87u8;32];
+  registry.register(Arc::new(CodeImage::new(87,id,1,()))).unwrap();
+  let ops=OperationTable::new(1);
+  let token=ops.begin_pinned(vec![1,2,3],
+   registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+  let observed=Arc::new(AtomicBool::new(false));
+  let watcher=Arc::clone(&registry);
+  let complete=Arc::clone(&observed);
+  let result=ops.with_buffer(token,move|_bytes|->(){
+   std::panic::panic_any(PanicDrop{registry:watcher,id,dropped:complete});
+  });
+  assert_eq!(result,Err(OpError::CallbackPanicked));
+  assert!(observed.load(Ordering::Acquire));
+  // The operation remains alive until its acknowledged completion.
+  assert_eq!(registry.pins(id),Ok(1));
+  ops.complete(token,IoResult::Failed(-1)).unwrap();
+  assert_eq!(registry.pins(id),Ok(0));
+  assert!(registry.reclaim(id));
  }
 }
