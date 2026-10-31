@@ -1,7 +1,7 @@
 //! Portable nonblocking TCP echo/event-loop spike via mio.
 //! The readiness-based server remains Mio-driven. Windows also exposes
-//! a separate low-level, actual IOCP overlapped-send implementation through
-//! `IocpWriter`; it is not yet the default transport for EchoServer/Wire.
+//! a separate low-level, full-duplex IOCP overlapped send/receive
+//! transport; it is not yet the default EchoServer/Wire backend.
 use mio::net::{TcpListener,TcpStream};
 use mio::{Events,Interest,Poll,Token,Waker};
 use std::collections::{HashMap,VecDeque};
@@ -11,7 +11,10 @@ use std::sync::atomic::{AtomicBool,Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 #[cfg(windows)]
-pub use ucell_io::windows_iocp::{IocpWriter,SocketId as IocpSocketId};
+pub use ucell_io::windows_iocp::{
+    IocpWriter,IocpTransport,IocpEvent,IoDirection,
+    SocketId as IocpSocketId,DrainFailure as IocpDrainFailure,
+};
 #[cfg(windows)]
 pub mod iocp_actor;
 pub mod write_reactor;
