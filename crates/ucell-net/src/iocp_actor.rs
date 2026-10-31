@@ -4,7 +4,7 @@
 //! mailbox queuing, handler execution, and guest message destructor.
 //! This intentionally does not run blocking GQCS on Actor scheduler threads.
 #![cfg(windows)]
-use ucell_io::windows_iocp::IocpWriter;
+use ucell_io::windows_iocp::{IoDirection,IocpWriter};
 use ucell_io::{Completion,OpError,OpToken};
 use ucell_lifecycle::PinnedResource;
 use ucell_runtime::{ActorRef,SendError};
@@ -41,12 +41,12 @@ pub fn try_forward_one<M,F>(
     mapper:F,
 )->Result<bool,ForwardError<M>>
 where M:Send+'static,
-      F:FnOnce(OpToken,Completion)->M,
+      F:FnOnce(OpToken,IoDirection,Completion,Option<Vec<u8>>)->M,
 {
-    let Some((token,completion))=writer.try_take_ready() else{
+    let Some(event)=writer.try_take_ready() else{
         return Ok(false);
     };
-    let message=completion.dispatch(|outcome|mapper(token,outcome))
+    let message=event.dispatch(mapper)
         .map_err(|error|match error{
             OpError::CallbackPanicked=>ForwardError::CallbackPanicked,
             _=>ForwardError::CallbackPanicked,
@@ -98,8 +98,10 @@ mod tests{
         let mut accepted=false;
         for _ in 0..30{
             writer.poll_kernel(Duration::from_millis(100)).unwrap();
-            if try_forward_one(&writer,&actor,|completed,result|{
+            if try_forward_one(&writer,&actor,|completed,direction,result,data|{
                 assert_eq!(completed,token);
+                assert_eq!(direction,IoDirection::Send);
+                assert!(data.is_none());
                 assert_eq!(result.result,ucell_io::IoResult::Bytes(1));
                 180usize
             }).unwrap(){
