@@ -1,4 +1,4 @@
-//! Windows overlapped TCP send backend backed by a real IOCP.
+//! Windows overlapped full-duplex TCP backend backed by a real IOCP.
 //!
 //! This is deliberately a low-level Host facility. Actor workers MUST NOT
 //! block in poll_kernel(); a dedicated I/O completion thread owns that wait.
@@ -19,13 +19,13 @@ use windows_sys::Win32::Foundation::{
     CloseHandle,GetLastError,HANDLE,INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Networking::WinSock::{
-    WSASend,WSABUF,WSAGetLastError,
+    WSASend,WSARecv,WSABUF,WSAGetLastError,
 };
 use windows_sys::Win32::System::IO::{
     CancelIoEx,CreateIoCompletionPort,GetQueuedCompletionStatus,OVERLAPPED,
 };
 use crate::{
-    ConfirmedCompletion,IoResult,KernelBuffer,OpError,OpToken,OperationStats,
+    Completion,ConfirmedCompletion,IoResult,KernelBuffer,OpError,OpToken,OperationStats,
     OperationTable,RetainReason,ImagePin,ShutdownPending,
 };
 
@@ -50,48 +50,94 @@ pub struct SocketId(pub u64);
 
 /// OVERLAPPED is the FIRST field, so its stable pointer can be used
 /// as a key in the process-private IOCP completion map.
-/// WSABUF, the stable Arc buffer, and the owning socket MUST stay
-/// alive until GetQueuedCompletionStatus dequeues the final packet.
+/// WSABUF, a stable owned send or receive buffer, and the socket MUST
+/// remain alive until GQCS dequeues the final completion packet.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum IoDirection{Send,Receive}
+
+/// The pin is transferred to the message/handler rather than released
+/// when the final native completion packet is dequeued.
+pub struct IocpEvent{
+    pub token:OpToken,
+    pub direction:IoDirection,
+    pub completion:ConfirmedCompletion,
+    /// Available only for Receive; Bytes(0) signals TCP EOF.
+    pub received:Option<Vec<u8>>,
+}
+impl IocpEvent{
+    pub fn dispatch<R>(
+        self,mapper:impl FnOnce(OpToken,IoDirection,Completion,Option<Vec<u8>>)->R
+    )->Result<ucell_lifecycle::PinnedResource<R>,OpError>{
+        let Self{token,direction,completion,received}=self;
+        completion.dispatch(move|outcome|mapper(token,direction,outcome,received))
+    }
+}
 #[repr(C)]
-struct SendContext{
-    // Kernel mutates OVERLAPPED asynchronously; UnsafeCell is needed
-    // rather than lending an ordinary Rust shared reference to it.
+struct IoContext{
+    // The Windows kernel may mutate these two cells concurrently.
+    // They must never be exposed via ordinary immutable Rust references.
     overlapped:UnsafeCell<OVERLAPPED>,
+    flags:UnsafeCell<u32>,
     wsabuf:WSABUF,
     token:OpToken,
-    bytes:KernelBuffer,
+    direction:IoDirection,
+    send_bytes:Option<KernelBuffer>,
+    recv_bytes:Option<Box<[u8]>>,
     socket:Arc<TcpStream>,
 }
-impl SendContext{
-    fn new(token:OpToken,bytes:KernelBuffer,socket:Arc<TcpStream>)
+impl IoContext{
+    fn new_send(token:OpToken,bytes:KernelBuffer,socket:Arc<TcpStream>)
     ->io::Result<Box<Self>>{
         let len=u32::try_from(bytes.len()).map_err(|_|invalid())?;
         let mut ctx=Box::new(Self{
-            // SAFETY: an all-zero Windows OVERLAPPED is the required
-            // initial state. Never move this Box after OS submission.
             overlapped:UnsafeCell::new(unsafe{mem::zeroed()}),
+            flags:UnsafeCell::new(0),
             wsabuf:WSABUF{len,buf:ptr::null_mut()},
-            token,bytes,socket,
+            token,direction:IoDirection::Send,
+            send_bytes:Some(bytes),recv_bytes:None,socket
         });
-        ctx.wsabuf.buf=ctx.bytes.as_ptr() as *mut u8;
+        ctx.wsabuf.buf=ctx.send_bytes.as_ref().unwrap().as_ptr() as *mut u8;
         Ok(ctx)
     }
-    fn overlapped_ptr(&mut self)->*mut OVERLAPPED{
-        self.overlapped.get()
+    fn new_receive(token:OpToken,capacity:usize,socket:Arc<TcpStream>)
+    ->io::Result<Box<Self>>{
+        let len=u32::try_from(capacity).map_err(|_|invalid())?;
+        let mut ctx=Box::new(Self{
+            overlapped:UnsafeCell::new(unsafe{mem::zeroed()}),
+            flags:UnsafeCell::new(0),
+            wsabuf:WSABUF{len,buf:ptr::null_mut()},
+            token,direction:IoDirection::Receive,
+            send_bytes:None,
+            recv_bytes:Some(vec![0u8;capacity].into_boxed_slice()),
+            socket
+        });
+        ctx.wsabuf.buf=ctx.recv_bytes.as_mut().unwrap().as_mut_ptr();
+        Ok(ctx)
+    }
+    fn overlapped_ptr(&mut self)->*mut OVERLAPPED{self.overlapped.get()}
+    /// Convert the completed owned receive buffer into a Vec in place.
+    /// No borrowed kernel-writable alias can escape the final packet.
+    fn take_received(&mut self,count:usize)->Option<Vec<u8>>{
+        let mut bytes=self.recv_bytes.take()?.into_vec();
+        bytes.truncate(count.min(bytes.len()));
+        Some(bytes)
     }
 }
-// Owned by the driver's Mutex, not shared through unprotected pointers.
-// The OS may read fields while the Box stays immobile; only the IOCP
-// completion path detaches and drops a context after kernel acknowledgement.
-unsafe impl Send for SendContext{}
+// Native contexts move between Host threads ONLY under State's mutex.
+// The OS sees raw stable pointers; no shared Rust references to the
+// kernel-writable OVERLAPPED, flags or receive bytes are published.
+unsafe impl Send for IoContext{}
 
 struct State{
     next_socket:u64,
     closed:bool,
     sockets:HashMap<SocketId,Arc<TcpStream>>,
     // Indexed by the exact pinned OVERLAPPED pointer returned from GQCS.
-    inflight:HashMap<usize,Box<SendContext>>,
+    inflight:HashMap<usize,Box<IoContext>>,
     tokens:HashMap<OpToken,usize>,
+    // Recorded before the corresponding table acknowledgement is made
+    // ready to consumers. Full-duplex results preserve receive bytes.
+    finished:HashMap<OpToken,(IoDirection,Option<Vec<u8>>)>,
 }
 
 /// Real Windows IOCP socket writer. Each operation owns its own pinned
@@ -104,6 +150,7 @@ pub struct IocpWriter{
     ops:Arc<OperationTable>,
     max_sockets:usize,
     max_send_bytes:usize,
+    max_receive_bytes:usize,
 }
 /// A transient IOCP wait error must not discard already delivered
 /// completion capabilities. The Host still owns every pinned result
@@ -135,8 +182,18 @@ impl IocpWriter{
     pub fn new_with_limits(
         max_inflight:usize,max_sockets:usize,max_send_bytes:usize
     )->io::Result<Self>{
+        Self::new_with_io_limits(max_inflight,max_sockets,
+                                 max_send_bytes,max_send_bytes)
+    }
+    /// Independent bounded receive and send allocations.
+    pub fn new_with_io_limits(
+        max_inflight:usize,max_sockets:usize,
+        max_send_bytes:usize,max_receive_bytes:usize
+    )->io::Result<Self>{
         if max_inflight==0||max_sockets==0||max_send_bytes==0||
-           max_send_bytes>u32::MAX as usize{return Err(invalid());}
+           max_receive_bytes==0||
+           max_send_bytes>u32::MAX as usize||
+           max_receive_bytes>u32::MAX as usize{return Err(invalid());}
         // SAFETY: INVALID_HANDLE_VALUE with null existing port
         // creates a new, privately owned completion port.
         let port=unsafe{
@@ -148,10 +205,10 @@ impl IocpWriter{
             state:Mutex::new(State{
                 next_socket:1,closed:false,
                 sockets:HashMap::new(),inflight:HashMap::new(),
-                tokens:HashMap::new(),
+                tokens:HashMap::new(),finished:HashMap::new(),
             }),
             ops:Arc::new(OperationTable::new(max_inflight)),
-            max_sockets,max_send_bytes,
+            max_sockets,max_send_bytes,max_receive_bytes,
         })
     }
     pub fn operations(&self)->Arc<OperationTable>{Arc::clone(&self.ops)}
@@ -216,7 +273,7 @@ impl IocpWriter{
                 return Err(operation_error(error));
             }
         };
-        let mut context=match SendContext::new(token,buffer,stream){
+        let mut context=match IoContext::new_send(token,buffer,stream){
             Ok(context)=>context,
             Err(error)=>{
                 // Still unsubmitted. No kernel reference exists, even
