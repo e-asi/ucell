@@ -10,7 +10,7 @@ use ucell_runtime::{ActorRef,SendError};
 use ucell_wire::{WireEnvelope,WireRegistry};
 use crate::read_reactor::{ReadError,ReadEvent,ReadHandle};
 use crate::wire_frames::{WireDecoder,self};
-use crate::wire_routed::{RoutedWire,WireReplyPort};
+use crate::wire_routed::{RoutedWire,WireReplyPort,ReplyError};
 use crate::wire_replies::ReplyStatus;
 use crate::wire_response::{WireResponseRegistry,ResponseError};
 use ucell_schema::Value;
@@ -70,12 +70,18 @@ impl Sink{
         actor_type,executed,client_version,value
        ){
         Ok(converted)=>(ReplyStatus::Ok,converted),
-        Err(ResponseError::MissingAdapter)=>(ReplyStatus::Unavailable,Value::Null),
+        Err(ResponseError::MissingAdapter)=>
+         (ReplyStatus::ResponseSchemaMismatch,Value::Null),
         Err(_)=>(ReplyStatus::GuestFailure,Value::Null),
        },
        Err(_)=>(ReplyStatus::GuestFailure,Value::Null),
       };
-      let _=port.send(status,value);
+      if let Err(ReplyError::Encode(_))=port.send(status,value){
+       // Guest work MAY already be committed. A failed canonical
+       // response encode has not reached the Reactor; the reply-port
+       // one-shot flag resets, allowing a tiny terminal error frame.
+       let _=port.send(ReplyStatus::GuestFailure,Value::Null);
+      }
      }
     )
    }

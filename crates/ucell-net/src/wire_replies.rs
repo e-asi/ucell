@@ -16,13 +16,17 @@ pub const MAX_REPLY_BYTES:usize=MAX_FRAME+PREFIX_LEN;
 #[repr(u16)]
 pub enum ReplyStatus{
  Ok=0,GuestFailure=1,InvalidRequest=2,Overloaded=3,Unavailable=4,
+ /// Handler may have committed; its result cannot be converted to the
+ /// caller's schema. Do not blindly retry under a fresh request ID.
+ ResponseSchemaMismatch=5,
 }
 impl ReplyStatus{
  fn parse(value:u16)->Result<Self,Error>{
   match value{
    0=>Ok(Self::Ok),1=>Ok(Self::GuestFailure),
    2=>Ok(Self::InvalidRequest),3=>Ok(Self::Overloaded),
-   4=>Ok(Self::Unavailable),_=>Err(Error::Status)
+   4=>Ok(Self::Unavailable),5=>Ok(Self::ResponseSchemaMismatch),
+   _=>Err(Error::Status)
   }
  }
 }
