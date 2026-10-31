@@ -120,4 +120,51 @@ mod tests{
         }
         assert!(registry.reclaim(image));
     }
+
+    #[test]
+    fn native_read_turn_message_outlives_epoll_socket_and_old_release(){
+        use std::io::Write;
+        use crate::linux_stream::{EpollIoDriver,EpollWriteQueue};
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer,_)=listener.accept().unwrap();
+        let registry=Arc::new(ResidencyRegistry::new());
+        let id=[205u8;32];
+        registry.register(Arc::new(CodeImage::new(205,id,1,()))).unwrap();
+        let epoll=EpollReactor::new(1,8).unwrap();
+        let token=epoll.register_pinned(client,EpollInterest::READ,
+            registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+        let io=EpollIoDriver::new(64,8).unwrap();
+        let writes=EpollWriteQueue::new(64,32,32,8).unwrap();
+        peer.write_all(b"actor-data").unwrap();
+        let mut turns=io.poll_turns(&epoll,&writes,Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(turns.len(),1);
+        assert_eq!(turns[0].image_version(),Some(205));
+        let runtime=Runtime::new(1,2).unwrap();
+        let (tx,rx)=mpsc::sync_channel(1);
+        let residency=Arc::clone(&registry);
+        let actor=runtime.spawn(4,move|msg:PinnedResource<Vec<u8>>,_|{
+            assert!(residency.pins(id).unwrap()>0);
+            tx.send(msg.get().clone()).unwrap();
+            ActorDecision::Stop
+        }).unwrap();
+        epoll.unregister(token).unwrap();
+        assert_eq!(registry.pins(id),Ok(1));
+        forward_io_turn(turns.remove(0),&actor,
+            |actual,_,_,_,read,_,_|{
+                assert_eq!(actual,token);
+                assert!(read.error.is_none());
+                read.received
+            }
+        ).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                   b"actor-data");
+        let end=Instant::now()+Duration::from_secs(2);
+        while registry.pins(id).unwrap()!=0{
+            assert!(Instant::now()<end);
+            std::thread::yield_now();
+        }
+        assert!(registry.reclaim(id));
+    }
 }
