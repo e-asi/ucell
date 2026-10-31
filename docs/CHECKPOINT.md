@@ -945,3 +945,17 @@ This milestone is NOT a verified or production-ready implementation.
   multi-node lifetime guarantees. Initial add factory is not yet
   panic isolated. No compilation/tests/benchmarks run.
 - All commits stay on feature/runtime-s0. Do not merge main yet.
+
+## Source checkpoint: checked initial Supervisor child construction
+
+- Added `Supervisor::try_add` and `try_add_with_policy`, preserving
+  legacy add/add_with_policy signatures for compatibility.
+- Checked variants catch initial child factory unwinding panics,
+  report `FactoryPanicked` without publishing partial child specs or
+  Actor addresses, and propagate typed Runtime spawn/closed errors.
+  The Host may retry an *initial* factory failure; failed multi-child
+  restarts remain terminal-fenced.
+- Added regression source for initial factory panic, healthy later
+  child creation, and stopped-tree child-admission rejection.
+- Design: docs/supervisor-restart-strategies.md.
+- Code is SOURCE ONLY; no build/tests/benchmarks have run.
