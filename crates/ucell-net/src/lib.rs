@@ -12,6 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 #[cfg(windows)]
 pub use ucell_io::windows_iocp::{IocpWriter,SocketId as IocpSocketId};
+#[cfg(windows)]
+pub mod iocp_actor;
 pub mod write_reactor;
 pub mod read_reactor;
 pub mod wire_frames;
