@@ -1,7 +1,7 @@
 //! Bounded caller-side matching for canonical Actor Wire replies.
 //! No timer per request: one Host driver may call expire(now) using
 //! next_deadline(), with all pending request state stored in one table.
-use std::collections::HashMap;
+use std::collections::{HashMap,BTreeSet};
 use std::sync::{Arc,Weak,Mutex,MutexGuard,mpsc::{self,Receiver,SyncSender,TryRecvError}};
 use std::time::{Instant,Duration};
 use crate::wire_replies::WireReply;
@@ -24,7 +24,17 @@ struct State{
  namespace:u64,
  next:u64,
  pending:HashMap<u128,Pending>,
+ // Exact secondary index; every entry is removed on any terminal path.
+ // Bounds its memory to the CallBook's finite pending capacity.
+ deadlines:BTreeSet<(Instant,u128)>,
  closed:bool,
+}
+impl State{
+ fn remove_pending(&mut self,id:u128)->Option<Pending>{
+  let pending=self.pending.remove(&id)?;
+  self.deadlines.remove(&(pending.deadline,id));
+  Some(pending)
+ }
 }
 pub struct WireCallBook{
  inner:Arc<Mutex<State>>,
@@ -66,7 +76,7 @@ impl Drop for CallReceipt{
   let Some(owner)=self.owner.upgrade() else{return;};
   let abandoned={
    let mut state=lock(&owner);
-   state.pending.remove(&self.request_id)
+   state.remove_pending(self.request_id)
   };
   // Destroy the owned sender (and notify the I/O worker) only AFTER
   // releasing the book's mutex. Already-completed calls are untouched.
@@ -99,7 +109,8 @@ impl WireCallBook{
  pub fn with_namespace(capacity:usize,namespace:u64)->Result<Self,CallError>{
   if capacity==0{return Err(CallError::Capacity);}
   Ok(Self{capacity,inner:Arc::new(Mutex::new(State{
-   namespace,next:1,pending:HashMap::new(),closed:false
+   namespace,next:1,pending:HashMap::new(),
+   deadlines:BTreeSet::new(),closed:false
   }))})
  }
  pub fn pending(&self)->usize{lock(&self.inner).pending.len()}
@@ -130,6 +141,7 @@ impl WireCallBook{
   state.pending.insert(id,Pending{
    actor_type_id,schema_version,deadline,result:tx
   });
+  state.deadlines.insert((deadline,id));
   Ok(CallReceipt{request_id:id,response:rx,
    owner:Arc::downgrade(&self.inner),drop_hook:None})
  }
@@ -144,7 +156,7 @@ impl WireCallBook{
    if pending.actor_type_id!=reply.actor_type_id{return Err(CallError::WrongActor);}
    if pending.schema_version!=reply.schema_version{return Err(CallError::WrongSchema);}
    let timed_out=now>=pending.deadline;
-   let pending=state.pending.remove(&id).expect("identity checked");
+   let pending=state.remove_pending(id).expect("identity checked");
    (pending.result,if timed_out{Err(CallError::Expired)}else{Ok(reply)})
   };
   // User callback/channel Drop executes outside the mutex.
@@ -152,16 +164,22 @@ impl WireCallBook{
   let _=notify.send(result);
   if expired{Err(CallError::Expired)}else{Ok(())}
  }
+ /// O(1) earliest deadline lookup; avoids per-poll O(n) RPC scans.
  pub fn next_deadline(&self)->Option<Instant>{
-  lock(&self.inner).pending.values().map(|s|s.deadline).min()
+  lock(&self.inner).deadlines.first().map(|(deadline,_)|*deadline)
  }
  pub fn expire(&self,now:Instant)->usize{
   let expired={
    let mut state=lock(&self.inner);
-   let ids=state.pending.iter().filter_map(|(&id,call)|
-    (now>=call.deadline).then_some(id)).collect::<Vec<_>>();
-   ids.into_iter().filter_map(|id|state.pending.remove(&id))
-    .collect::<Vec<_>>()
+   let mut expired=Vec::new();
+   while let Some(&(deadline,id))=state.deadlines.first(){
+    if deadline>now{break;}
+    state.deadlines.pop_first();
+    if let Some(pending)=state.pending.remove(&id){
+     expired.push(pending);
+    }
+   }
+   expired
   };
   let count=expired.len();
   for pending in expired{let _=pending.result.send(Err(CallError::Expired));}
@@ -169,7 +187,10 @@ impl WireCallBook{
  }
  /// Cancel a failed outbound send, so it cannot leak a pending call.
  pub fn cancel(&self,id:u128)->bool{
-  let pending=lock(&self.inner).pending.remove(&id);
+  let pending={
+   let mut state=lock(&self.inner);
+   state.remove_pending(id)
+  };
   if let Some(pending)=pending{
    let _=pending.result.send(Err(CallError::Cancelled));
    true
@@ -179,6 +200,7 @@ impl WireCallBook{
   let pending={
    let mut state=lock(&self.inner);
    state.closed=true;
+   state.deadlines.clear();
    std::mem::take(&mut state.pending)
   };
   for (_,p) in pending{let _=p.result.send(Err(CallError::Closed));}
@@ -270,6 +292,37 @@ mod tests{
   assert_eq!(second.request_id as u64,1);
   assert_ne!(first.request_id>>64,0);
   assert_ne!(second.request_id>>64,0);
+ }
+ #[test]
+ fn ordered_deadlines_track_completion_cancel_drop_and_expire(){
+  let book=WireCallBook::with_namespace(8,9).unwrap();
+  let now=Instant::now();
+  let long=book.register(100,1,now,Duration::from_secs(30)).unwrap();
+  let cancel=book.register(100,1,now,Duration::from_secs(5)).unwrap();
+  let drop_me=book.register(100,1,now,Duration::from_secs(5)).unwrap();
+  assert_eq!(book.next_deadline(),Some(now+Duration::from_secs(5)));
+  assert!(book.cancel(cancel.request_id));
+  assert_eq!(cancel.wait(Duration::from_secs(1)),Err(CallError::Cancelled));
+  assert_eq!(book.next_deadline(),Some(now+Duration::from_secs(5)));
+  drop(drop_me);
+  assert_eq!(book.next_deadline(),Some(now+Duration::from_secs(30)));
+  assert_eq!(book.complete(reply(long.request_id,100,1),now),Ok(()));
+  assert_eq!(long.wait(Duration::from_secs(1)).unwrap().status,ReplyStatus::Ok);
+  assert_eq!(book.next_deadline(),None);
+  let short=book.register(100,1,now,Duration::from_secs(3)).unwrap();
+  let later=book.register(100,1,now,Duration::from_secs(10)).unwrap();
+  assert_eq!(book.expire(now+Duration::from_secs(4)),1);
+  assert_eq!(short.wait(Duration::from_secs(1)),Err(CallError::Expired));
+  assert_eq!(book.next_deadline(),Some(now+Duration::from_secs(10)));
+  assert_eq!(book.pending(),1);
+  {
+   let state=lock(&book.inner);
+   assert_eq!(state.deadlines.len(),state.pending.len());
+  }
+  book.close();
+  assert_eq!(later.wait(Duration::from_secs(1)),Err(CallError::Closed));
+  assert_eq!(book.next_deadline(),None);
+  assert!(lock(&book.inner).deadlines.is_empty());
  }
  #[test]
  fn expiration_and_close_drain_without_request_id_reuse(){
