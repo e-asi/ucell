@@ -39,6 +39,24 @@ a healthy supervision tree. The Host must reconstruct or shut down a
 terminally failed supervisor; there is no automatic retry of a partial
 batch.
 
+
+## Supervisor ownership and shutdown
+
+`shutdown()` is idempotent, closes child message admission in reverse
+declaration order, and marks the supervisor stopped. After shutdown,
+`poll()` returns `SupervisorError::Closed` and `add`/
+`add_with_policy` reject further child admission. Dropping the
+`Supervisor` also calls shutdown, so a management Host dropping a
+supervision tree cannot leave its owned Actors accepting messages.
+Existing cloned `SupervisedRef` handles then return `SendError::Closed`.
+
+Shutdown does not force an in-flight handler to stop executing or
+reclaim its outstanding native side effects. The runtime's Actor
+handler cancellation/acknowledgement barrier is still future work.
+Restart factory panics are caught and converted to sticky
+`FactoryPanicked` errors; the initial factory passed to `add`
+remains subject to the existing non-isolated construction API.
+
 ## Critical limitations
 
 This is STILL a source-only prototype; it is not OTP-complete:
