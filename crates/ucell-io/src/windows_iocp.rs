@@ -77,6 +77,10 @@ impl SendContext{
         &mut self.overlapped
     }
 }
+// Owned by the driver's Mutex, not shared through unprotected pointers.
+// The OS may read fields while the Box stays immobile; only the IOCP
+// completion path detaches and drops a context after kernel acknowledgement.
+unsafe impl Send for SendContext{}
 
 struct State{
     next_socket:u64,
@@ -191,8 +195,11 @@ impl IocpWriter{
         let sent=unsafe{
             let context=state.inflight.get_mut(&key).expect("inserted");
             let socket=context.socket.as_raw_socket() as usize;
-            WSASend(socket,&mut context.wsabuf,1,ptr::null_mut(),0,
-                    context.overlapped_ptr(),None)
+            // Form two disjoint raw pointers without overlapping Rust
+            // &mut borrows of this same pinned native context.
+            let wsabuf=&mut context.wsabuf as *mut WSABUF;
+            let overlapped=&mut context.overlapped as *mut OVERLAPPED;
+            WSASend(socket,wsabuf,1,ptr::null_mut(),0,overlapped,None)
         };
         if sent==0{return Ok(token);}
         let error=unsafe{WSAGetLastError()};
@@ -287,8 +294,10 @@ impl IocpWriter{
     /// and draining try_take_ready(). It does NOT close the IOCP handle
     /// or drop native buffers early.
     pub fn stop(&self)->ShutdownPending{
-        let state=lock(&self.state);
-        // serialize admission and cancellation against WSASend itself.
+        let mut state=lock(&self.state);
+        // Seal socket registration and submission under the SAME mutex
+        // guarding active WSASend calls, then close OperationTable admission.
+        state.closed=true;
         let pending=self.ops.shutdown();
         for ctx in state.inflight.values(){
             // CancelIoEx failure (including racing completion) does not
