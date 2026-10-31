@@ -12,7 +12,9 @@ use ucell_arb::verify;
 use ucell_cache::ImageCache;
 use ucell_code_lifetime::CodeImage;
 use ucell_counter::CounterJournal;
-use ucell_lifecycle::{ImagePin,ResidencyRegistry,RetainReason,RetentionReport};
+use ucell_lifecycle::{
+ ImagePin,ResidencyRegistry,RetainReason,RetentionReport,CallbackId,CallbackRegistry
+};
 use ucell_schema::{Schema,Value};
 use ucell_runtime::Runtime;
 use ucell_inbox::{ActorKey,DurableInbox};
@@ -492,6 +494,19 @@ impl ReleaseManager{
   let state=lock(&self.state);
   if !state.images.contains_key(&id){return Err(Error::NotPrepared);}
   self.lifetimes.pin(id,reason).map_err(|e|Error::Lifecycle(format!("{e:?}")))
+ }
+ /// Register a Host-mediated native callback against a PREPARED signed
+ /// release. Pin and release retirement share the ReleaseManager lock:
+ /// an old image cannot be retired between admission and registration.
+ /// The registry then holds the Callback pin until unregister and every
+ /// in-flight invocation/result have finished. Never hand raw pointers
+ /// directly to external C APIs without an independent Host trampoline.
+ pub fn register_callback<F>(
+  &self,id:[u8;32],registry:&CallbackRegistry<F>,callback:F
+ )->Result<CallbackId,Error>{
+  let pin=self.pin_code(id,RetainReason::Callback)?;
+  registry.register(pin,callback)
+   .map_err(|error|Error::Lifecycle(format!("{error:?}")))
  }
  pub fn retention_report(&self)->Vec<RetentionReport>{self.lifetimes.report()}
  /// Remove only a non-active release with no Actor program references.
