@@ -32,9 +32,10 @@ struct Signature{
 struct Emitter{
  lines:Vec<String>,
  next:usize,
+ actor_state:Option<usize>,
 }
 impl Emitter{
- fn new()->Self{Self{lines:Vec::new(),next:0}}
+ fn new()->Self{Self{lines:Vec::new(),next:0,actor_state:None}}
  fn line(&mut self,line:impl Into<String>){
   self.lines.push(format!("  {}",line.into()));
  }
@@ -50,8 +51,13 @@ impl Emitter{
   let id=self.next;self.next+=1;
   self.line(format!("br i1 {condition}, label %trap{id}, label %ok{id}"));
   self.label(format!("trap{id}"));
-  self.line("call void @llvm.trap()");
-  self.line("unreachable");
+  if self.actor_state.is_some(){
+   // Trapping inside native Guest would kill the long-running Host.
+   self.line("ret i32 3");
+  }else{
+   self.line("call void @llvm.trap()");
+   self.line("unreachable");
+  }
   self.label(format!("ok{id}"));
  }
  fn checked(&mut self,opcode:&str,dest:&str,lhs:&str,rhs:&str){
@@ -191,11 +197,20 @@ impl Emitter{
  fn function(&mut self,ir:&MirFunction,signatures:&HashMap<String,Signature>)
   ->Result<String>{
   verify(ir).map_err(|e|CodegenError(e.message))?;
-  let output=ir.result.as_ref().map(ty).unwrap_or("void");
+  let native_state=self.actor_state;
+  let output=if native_state.is_some(){"i32"}
+   else{ir.result.as_ref().map(ty).unwrap_or("void")};
   let name=symbol(&ir.name)?;
-  let params=ir.parameter_slots.iter().enumerate()
-   .map(|(i,slot)|format!("{} %arg{i}",ty(&ir.slots[slot.0])))
-   .collect::<Vec<_>>().join(", ");
+  let mut params=ir.parameter_slots.iter().enumerate()
+   .map(|(i,slot)|format!("{} %arg{i}",
+    if native_state.is_some(){"i64"}else{ty(&ir.slots[slot.0])}))
+   .collect::<Vec<_>>();
+  if let Some(fields)=native_state{
+   for i in 0..(fields+usize::from(ir.result.is_some())){
+    params.push(format!("ptr %out{i}"));
+   }
+  }
+  let params=params.join(", ");
   self.lines.push(format!("define {output} @{name}({params}) {{"));
   for block in &ir.blocks{
    self.label(format!("bb{}",block.id.0));
@@ -206,8 +221,14 @@ impl Emitter{
      self.line(format!("{} = alloca {}",Self::slot(i),ty(slot_ty)));
     }
     for (i,slot) in ir.parameter_slots.iter().enumerate(){
-     self.line(format!("store {} %arg{i}, ptr {}",
-      ty(&ir.slots[slot.0]),Self::slot(slot.0)));
+     if native_state.is_some()&&ir.slots[slot.0]==ValueType::Bool{
+      let flag=self.temporary();
+      self.line(format!("{flag} = icmp ne i64 %arg{i}, 0"));
+      self.line(format!("store i1 {flag}, ptr {}",Self::slot(slot.0)));
+     }else{
+      self.line(format!("store {} %arg{i}, ptr {}",
+       ty(&ir.slots[slot.0]),Self::slot(slot.0)));
+     }
     }
    }
    for instruction in &block.instructions{
@@ -215,6 +236,36 @@ impl Emitter{
    }
    match block.terminator.as_ref().ok_or_else(||
     CodegenError("unterminated MIR block".into()))?{
+    Terminator::Return(value) if native_state.is_some()=>{
+     let fields=native_state.expect("actor mode");
+     // Compute all state and reply values within native scalar MIR.
+     // Failed checked arithmetic branches RETURN WITHOUT STORES.
+     for i in 0..fields{
+      let slot=ir.parameter_slots[i];
+      let kind=ir.slots[slot.0];
+      let loaded=self.temporary();
+      self.line(format!("{loaded} = load {}, ptr {}",
+       ty(&kind),Self::slot(slot.0)));
+      let scalar=if kind==ValueType::Bool{
+       let wide=self.temporary();
+       self.line(format!("{wide} = zext i1 {loaded} to i64"));
+       wide
+      }else{loaded};
+      self.line(format!("store i64 {scalar}, ptr %out{i}"));
+     }
+     if let Some(reg)=value{
+      let kind=ir.result.ok_or_else(||CodegenError(
+       "native Actor result type missing".into()))?;
+      let input=Self::register(*reg);
+      let scalar=if kind==ValueType::Bool{
+       let wide=self.temporary();
+       self.line(format!("{wide} = zext i1 {input} to i64"));
+       wide
+      }else{input};
+      self.line(format!("store i64 {scalar}, ptr %out{fields}"));
+     }
+     self.line("ret i32 0");
+    }
     Terminator::Return(Some(reg))=>{
      let kind=ir.result.as_ref().ok_or_else(||CodegenError("unexpected return".into()))?;
      self.line(format!("ret {} {}",ty(kind),Self::register(*reg)));
@@ -226,8 +277,11 @@ impl Emitter{
       Self::register(*condition),then_block.0,else_block.0));
     }
     Terminator::Trap=>{
-     self.line("call void @llvm.trap()");
-     self.line("unreachable");
+     if native_state.is_some(){self.line("ret i32 3");}
+     else{
+      self.line("call void @llvm.trap()");
+      self.line("unreachable");
+     }
     }
    }
   }
@@ -236,6 +290,33 @@ impl Emitter{
  }
 }
 
+/// Emits a synchronous scalar Actor body, not the GuestV1 C ABI.
+/// The Rust Guest wrapper owns the canonical wire/state buffers.
+/// FFI input and output cells use i64 bit patterns (bool is 0/1).
+/// Error paths return 3 instead of trapping the entire Host.
+pub fn emit_actor_core(ir:&MirFunction,state_fields:usize)->Result<String>{
+ if state_fields>ir.parameter_slots.len()||state_fields>256{
+  return fail("invalid Actor state parameter count");
+ }
+ if ir.blocks.iter().flat_map(|b|b.instructions.iter())
+  .any(|instruction|matches!(instruction,Instruction::Call{..})){
+  return fail("Actor core cannot contain unverified calls");
+ }
+ let mut emitter=Emitter::new();
+ emitter.actor_state=Some(state_fields);
+ let body=emitter.function(ir,&HashMap::new())?;
+ let declarations=[
+  "; native Actor scalar core; canonical GuestV1 remains in Rust shim",
+  "declare void @llvm.trap()",
+  "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64,i64)",
+  "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64,i64)",
+  "declare { i64, i1 } @llvm.smul.with.overflow.i64(i64,i64)",
+  "declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64,i64)",
+  "declare { i64, i1 } @llvm.usub.with.overflow.i64(i64,i64)",
+  "declare { i64, i1 } @llvm.umul.with.overflow.i64(i64,i64)",
+ ];
+ Ok(format!("{}\n{body}\n",declarations.join("\n")))
+}
 /// Complete scalar .cer -> AST -> typed MIR -> LLVM textual IR path.
 /// Actual native binary generation remains delegated to clang.
 pub fn emit_ir(program:&Program)->Result<String>{
@@ -340,5 +421,20 @@ mod tests{
   let llvm=emit_ir(&b).unwrap();
   assert!(llvm.contains("call i64 @ucell_twice(i64 %r"));
   assert!(llvm.contains("define i64 @ucell_twice(i64 %arg0)"));
+ }
+
+ #[test]
+ fn actor_native_core_returns_error_status_not_host_fatal_trap(){
+  use ucellc_parser::Item;
+  let source="actor Bank { state { @id(1) funds:u64=3, @id(2) enabled:bool=true } on @id(1) Add(n:u64)->u64 { if state.enabled { state.funds += n; } return state.funds; } }";
+  let ast=parse(source).unwrap();
+  let Item::Actor(actor)=&ast.items[0] else{panic!()};
+  let mir=ucellc_mir::lower_actor_handler(actor,&actor.handlers[0]).unwrap();
+  let core=emit_actor_core(&mir,2).unwrap();
+  assert!(core.contains("define i32 @ucell_actor_Bank_Add_core(i64 %arg0, i64 %arg1, i64 %arg2, ptr %out0, ptr %out1, ptr %out2)"));
+  assert!(core.contains("ret i32 3"));
+  assert!(core.contains("ret i32 0"));
+  assert!(core.contains("icmp ne i64 %arg1, 0"));
+  assert!(!core.contains("call void @llvm.trap()"));
  }
 }
