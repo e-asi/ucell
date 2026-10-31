@@ -202,7 +202,18 @@ impl IocpWriter{
                 return Err(operation_error(error));
             }
         };
-        let mut context=SendContext::new(token,buffer,stream)?;
+        let mut context=match SendContext::new(token,buffer,stream){
+            Ok(context)=>context,
+            Err(error)=>{
+                // Still unsubmitted. No kernel reference exists, even
+                // though the strict token was already armed.
+                drop(state);
+                let _=unsafe{
+                    self.ops.submission_rejected(token,IoResult::Failed(-1))
+                };
+                return Err(error);
+            }
+        };
         let key=context.overlapped_ptr() as usize;
         // Register before calling the OS. Even if completion arrives
         // synchronously, the GQCS thread cannot remove this context
