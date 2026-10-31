@@ -5,7 +5,7 @@ Working branch: feature/runtime-s0 (one branch). Source has been committed witho
 ## Source implemented (at prototype depth)
 
 - RT-01/02, MSG-01: typed ActorId, bounded queued mailbox, work-stealing M:N workers, fairness budget, per-Actor single-handler processing. Scheduler's ordinary synchronous handlers are still non-preemptive.
-- RT-04/06, MSG-02/04: polling-based OneForOne / OneForAll / RestForOne supervisor with Permanent / Transient / Temporary child policies, batch restart-intensity precheck and sticky failure reporting; bounded timers, correlation slots and tag-indexed receive. In-flight old handlers are not preempted; no monitor-driven, transactional restart barrier or comprehensive race/model checking.
+- RT-04/06, MSG-02/04: OneForOne / OneForAll / RestForOne supervisor with Permanent / Transient / Temporary policies, bounded coalesced Actor-exit monitoring, quiescent old-handler/message-drop barrier before group replacement, restart-intensity precheck and sticky failure reporting; bounded timers, correlation slots and tag-indexed receive. Event wakeup remains Host-driven (no autonomously hosted supervision process); native handlers are not preempted, detached callbacks are not fenced and comprehensive race/model checking is missing.
 - RT-05, MSG-03: Actor Arena, shared immutable/owned bytes, bounded buffer reuse; not yet a full ownership checker or GC.
 - SPEC-02/SPEC-03: experimental native C ABI and canonical state/schema representation (not frozen specs).
 - PKG-01/02: signed deterministic ARB experimental binary profile, not the final canonical-CBOR ARB v1.
