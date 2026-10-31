@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::io::{self,Read,Write};
 use std::net::{SocketAddr,ToSocketAddrs};
 use std::sync::{Arc,Mutex,mpsc::{self,Receiver,SyncSender,TrySendError,TryRecvError}};
-use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
+use std::sync::atomic::{AtomicBool,AtomicU64,AtomicUsize,Ordering};
 use std::thread::{self,JoinHandle};
 use std::time::{Duration,Instant};
 use mio::{Events,Interest,Poll,Token,Waker};
@@ -52,6 +52,7 @@ struct Shared{
  commands:Mutex<Option<SyncSender<SendCommand>>>,
  stopped:AtomicBool,
  outstanding_bytes:AtomicUsize,
+ prune_epoch:AtomicU64,
  limit_bytes:usize,
  waker:Arc<Waker>,
  book:Arc<WireCallBook>,
@@ -135,7 +136,10 @@ impl ClientHandle{
  /// Cancellation does not revoke a remote effect.
  pub fn cancel(&self,request_id:u128)->bool{
   let removed=self.shared.book.cancel(request_id);
-  if removed{let _=self.shared.waker.wake();}
+  if removed{
+   self.shared.prune_epoch.fetch_add(1,Ordering::Release);
+   let _=self.shared.waker.wake();
+  }
   removed
  }
  pub fn pending_calls(&self)->usize{self.shared.book.pending()}
@@ -183,6 +187,7 @@ impl WireClient{
   let shared=Arc::new(Shared{
    commands:Mutex::new(Some(commands)),stopped:AtomicBool::new(false),
    outstanding_bytes:AtomicUsize::new(0),
+   prune_epoch:AtomicU64::new(0),
    limit_bytes:limits.max_queued_write_bytes,waker,book
   });
   let worker_shared=Arc::clone(&shared);
@@ -220,6 +225,25 @@ impl Drop for WireClient{
 fn discard(shared:&Shared,command:SendCommand){
  shared.outstanding_bytes.fetch_sub(command.bytes.len(),Ordering::AcqRel);
 }
+/// Drop cancelled/expired UNSENT frames anywhere in the FIFO, without
+/// waiting for a blocked partially transmitted front frame. Do not
+/// truncate a frame after even one byte has reached the TCP stream.
+fn prune_unsent(
+ shared:&Shared,pending:&mut VecDeque<SendCommand>,now:Instant
+)->usize{
+ let mut removed=0usize;
+ pending.retain(|cmd|{
+  let obsolete=cmd.offset==0&&cmd.request_id.is_some_and(|id|
+   !shared.book.is_live(id,now)
+  );
+  if obsolete{
+   shared.outstanding_bytes.fetch_sub(cmd.bytes.len(),Ordering::AcqRel);
+   removed+=1;
+  }
+  !obsolete
+ });
+ removed
+}
 fn run(
  mut poll:Poll,mut socket:TcpStream,rx:Receiver<SendCommand>,
  shared:Arc<Shared>,ready_tx:SyncSender<io::Result<()>>,
@@ -234,7 +258,8 @@ fn run(
  let mut fatal=false;
  let mut read_ready=false;
  let mut write_ready=false;
- let mut write_blocked=false; // Await a NEW kernel WRITABLE notification.
+ let mut write_blocked=false;
+ let mut last_prune_epoch=0u64; // Await a NEW kernel WRITABLE notification.
  while !shared.stopped.load(Ordering::Acquire)&&!fatal{
   if !connected&&started.elapsed()>=connect_timeout{
    let _=ready_tx.send(Err(io::Error::new(
@@ -242,11 +267,26 @@ fn run(
    )));
    break;
   }
-  shared.book.expire(Instant::now());
+  let now=Instant::now();
+  if shared.book.expire(now)>0{
+   shared.prune_epoch.fetch_add(1,Ordering::Release);
+  }
+  let prune_epoch=shared.prune_epoch.load(Ordering::Acquire);
+  if prune_epoch!=last_prune_epoch{
+   prune_unsent(&shared,&mut pending,now);
+   last_prune_epoch=prune_epoch;
+   if pending.is_empty(){write_ready=false;write_blocked=false;}
+  }
   let mut command_backlog=false;
   for index in 0..MAX_COMMAND_PER_TURN{
    match rx.try_recv(){
     Ok(command)=>{
+     if command.offset==0&&command.request_id.is_some_and(|id|
+      !shared.book.is_live(id,Instant::now())
+     ){
+      discard(&shared,command);
+      continue;
+     }
      pending.push_back(command);
      // Additional queued commands are NOT evidence of OS writability.
      // After WouldBlock we may write again only on a new WRITABLE event.
@@ -514,6 +554,33 @@ mod tests{
   assert_eq!(result.status,ReplyStatus::Ok);
   assert_eq!(received.load(Ordering::Relaxed),300);
   client.shutdown();server.shutdown();
+ }
+ #[test]
+ fn cancelled_unsent_behind_partial_write_is_reclaimed_independently(){
+  let poll=Poll::new().unwrap();
+  let waker=Arc::new(Waker::new(poll.registry(),WAKE).unwrap());
+  let book=Arc::new(WireCallBook::with_namespace(4,17).unwrap());
+  let now=Instant::now();
+  let partly=book.register(10,1,now,Duration::from_secs(5)).unwrap();
+  let unsent=book.register(10,1,now,Duration::from_secs(5)).unwrap();
+  let shared=Shared{
+   commands:Mutex::new(None),stopped:AtomicBool::new(false),
+   outstanding_bytes:AtomicUsize::new(10),
+   prune_epoch:AtomicU64::new(0),limit_bytes:100,
+   waker,book:Arc::clone(&book),
+  };
+  let mut pending=VecDeque::from([
+   SendCommand{bytes:vec![1;6],offset:3,request_id:Some(partly.request_id)},
+   SendCommand{bytes:vec![2;4],offset:0,request_id:Some(unsent.request_id)},
+  ]);
+  assert!(book.cancel(partly.request_id));
+  assert!(book.cancel(unsent.request_id));
+  assert_eq!(prune_unsent(&shared,&mut pending,now),1);
+  assert_eq!(pending.len(),1);
+  assert_eq!(pending[0].offset,3);
+  assert_eq!(shared.outstanding_bytes.load(Ordering::Acquire),6);
+  assert_eq!(partly.wait(Duration::from_millis(10)),Err(CallError::Cancelled));
+  assert_eq!(unsent.wait(Duration::from_millis(10)),Err(CallError::Cancelled));
  }
  #[test]
  fn cancelling_a_pending_rpc_resolves_receipt_without_stopping_socket(){
