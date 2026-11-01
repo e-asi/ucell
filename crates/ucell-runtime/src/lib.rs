@@ -5,11 +5,11 @@
 //! the stealing scheduler never holds a mailbox lock. The token prevents
 //! double dispatch and lost wakeups. Capacity counts queued, not in-flight.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap,VecDeque};
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc::{SyncSender,TrySendError}};
+use std::sync::{Arc,Weak,Mutex,MutexGuard, mpsc::{SyncSender,TrySendError}};
 use ucell_scheduler::{Runnable, Scheduler, SchedulerHandle};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -99,20 +99,25 @@ struct MailboxState<M> {
     // Exit must await all native destructor/drop paths, not only handler.
     draining: usize,
     watchers: Vec<SyncSender<ActorExit>>,
+    exit_callbacks: HashMap<u64,Box<dyn FnOnce(ActorExit)+Send+'static>>,
+    next_exit_callback:u64,
 }
 
 /// Drain observers under the mailbox lock; deliver outside of it.
+type ExitNotice=(ActorExit,Vec<SyncSender<ActorExit>>,
+ Vec<Box<dyn FnOnce(ActorExit)+Send+'static>>);
 fn take_exit_watchers<M>(
     state: &mut MailboxState<M>, id: ActorId
-) -> Option<(ActorExit, Vec<SyncSender<ActorExit>>)> {
+) -> Option<ExitNotice> {
     if !state.closed || state.running || state.draining!=0 ||
        state.exit_published { return None; }
     let reason = state.stop_reason?;
     state.exit_published = true;
-    Some((ActorExit { id, reason }, std::mem::take(&mut state.watchers)))
+    Some((ActorExit { id, reason }, std::mem::take(&mut state.watchers),
+     std::mem::take(&mut state.exit_callbacks).into_values().collect()))
 }
-fn publish_exit(notices: Option<(ActorExit, Vec<SyncSender<ActorExit>>)>) {
-    if let Some((event, watchers)) = notices {
+fn publish_exit(notices: Option<ExitNotice>) {
+    if let Some((event, watchers, callbacks)) = notices {
         // Coalesced bounded channels can be full: the supervisor also
         // inspects durable child status after every wakeup.
         for watcher in watchers {
@@ -120,6 +125,12 @@ fn publish_exit(notices: Option<(ActorExit, Vec<SyncSender<ActorExit>>)>) {
                 Ok(()) | Err(TrySendError::Full(_)) |
                 Err(TrySendError::Disconnected(_)) => {},
             }
+        }
+        // Only lightweight, nonblocking control callbacks belong here.
+        // They run AFTER mailbox locks and handler state are released.
+        for callback in callbacks {
+            let outcome=catch_unwind(AssertUnwindSafe(||callback(event)));
+            drop(outcome); // panic payloads can have reentrant Drop glue
         }
     }
 }
@@ -138,6 +149,23 @@ fn finish_drain<M>(mailbox:&Mailbox<M>,id:ActorId) {
         take_exit_watchers(&mut state,id)
     };
     publish_exit(notices);
+}
+
+/// Unsubscribes an Actor exit callback on Drop, preventing a live
+/// parent from accumulating callbacks for already-finished children.
+/// Removal and callback dispatch are exclusive under the mailbox
+/// lock; an exit callback already claimed by dispatch may still run.
+pub struct ActorExitWatch<M:Send+'static>{
+    mailbox:Weak<Mailbox<M>>,
+    id:u64,
+}
+impl<M:Send+'static> Drop for ActorExitWatch<M>{
+ fn drop(&mut self){
+  if let Some(mailbox)=self.mailbox.upgrade(){
+   let callback={lock(&mailbox.state).exit_callbacks.remove(&self.id)};
+   drop(callback); // never drop user captures under mailbox mutex
+  }
+ }
 }
 
 struct ActorTask<M, F> {
@@ -272,7 +300,7 @@ impl<M: Send + 'static> ActorRef<M> {
             if state.exit_published {
                 state.stop_reason.map(|reason|ActorExit{id:self.id,reason})
             } else {
-                if state.watchers.len() >= MAX_EXIT_WATCHERS {
+                if state.watchers.len()+state.exit_callbacks.len() >= MAX_EXIT_WATCHERS {
                     return Err(MonitorError::Capacity);
                 }
                 state.watchers.push(notify.clone());
@@ -283,6 +311,37 @@ impl<M: Send + 'static> ActorRef<M> {
             let _ = notify.try_send(event);
         }
         Ok(())
+    }
+    /// Subscribe a detachable, nonblocking control callback to Actor
+    /// EXIT (not just close request). The callback runs outside the
+    /// mailbox mutex, exactly once if it remains registered at exit.
+    /// Parent-linked async cancellations MUST use only try_send/close;
+    /// they must never block a scheduler on I/O or another Actor call.
+    pub fn watch_exit_callback<F>(&self,callback:F)
+     ->Result<ActorExitWatch<M>,MonitorError>
+    where F:FnOnce(ActorExit)+Send+'static{
+        let mut pending:Option<Box<dyn FnOnce(ActorExit)+Send>>=Some(Box::new(callback));
+        let (id,immediate)={
+            let mut state=lock(&self.mailbox.state);
+            if state.exit_published {
+                (0,state.stop_reason.map(|reason|ActorExit{id:self.id,reason}))
+            } else {
+                if state.watchers.len()+state.exit_callbacks.len()>=MAX_EXIT_WATCHERS {
+                    return Err(MonitorError::Capacity);
+                }
+                let id=state.next_exit_callback;
+                state.next_exit_callback=state.next_exit_callback.checked_add(1)
+                    .ok_or(MonitorError::Capacity)?;
+                state.exit_callbacks.insert(id,pending.take().expect("owned exit callback"));
+                (id,None)
+            }
+        };
+        if let Some(event)=immediate {
+            let callback=pending.take().expect("immediate exit callback");
+            let outcome=catch_unwind(AssertUnwindSafe(||callback(event)));
+            drop(outcome);
+        }
+        Ok(ActorExitWatch{mailbox:Arc::downgrade(&self.mailbox),id})
     }
     pub fn status(&self) -> ActorStatus {
         let state = lock(&self.mailbox.state);
@@ -372,6 +431,8 @@ impl Runtime {
                 exit_published: false,
                 draining: 0,
                 watchers: Vec::new(),
+                exit_callbacks: HashMap::new(),
+                next_exit_callback:1,
             }),
             capacity,
         });
@@ -621,6 +682,34 @@ mod tests {
         *lock(&cell)=None;
     }
 
+    #[test]
+    fn detachable_exit_callbacks_do_not_accumulate_and_observe_shutdown_once(){
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        let runtime=Runtime::new(1,1).unwrap();
+        let actor=runtime.spawn(2,|_:(),_|ActorDecision::Continue).unwrap();
+        let fired=Arc::new(AtomicUsize::new(0));
+        for _ in 0..(MAX_EXIT_WATCHERS*2){
+            let count=Arc::clone(&fired);
+            let subscription=actor.watch_exit_callback(move |_|{
+                count.fetch_add(1,Ordering::SeqCst);
+            }).unwrap();
+            drop(subscription);
+        }
+        let count=Arc::clone(&fired);
+        let active=actor.watch_exit_callback(move |event|{
+            assert_eq!(event.reason,StopReason::ExplicitClose);
+            count.fetch_add(1,Ordering::SeqCst);
+        }).unwrap();
+        assert!(actor.close());
+        assert_eq!(fired.load(Ordering::SeqCst),1);
+        drop(active);
+        let count=Arc::clone(&fired);
+        let late=actor.watch_exit_callback(move |_|{
+            count.fetch_add(1,Ordering::SeqCst);
+        }).unwrap();
+        drop(late);
+        assert_eq!(fired.load(Ordering::SeqCst),2);
+    }
     #[test]
     fn bounded_exit_watchers_do_not_grow_without_limit() {
         let runtime=Runtime::new(1,1).unwrap();
