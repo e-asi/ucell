@@ -111,7 +111,7 @@ impl PendingAsyncRoute{
         releases.spawn_native_actor_snapshot(
             runtime,ticket.release_id,handle,&ticket,&self.message,
             instance,mailbox_capacity,budget,guarded_effect
-        ).map(Some)
+        ).map(|session|Some(session.cancel_when_dropped()))
     }
     /// Same routed, mailbox-ordered ticket is used for the deferred
     /// CAS commit after native await. Never re-snapshot a completed
@@ -139,7 +139,9 @@ impl PendingAsyncRoute{
             runtime,ticket.release_id,handle,&ticket,&self.message,
             instance,mailbox_capacity,budget,guarded_effect
         )?;
-        Ok(Some(AsyncCommitSession::new(self.actor.clone(),ticket,session)))
+        Ok(Some(AsyncCommitSession::new(
+            self.actor.clone(),ticket,session.cancel_when_dropped()
+        )))
     }
     /// Preferred start path: the Host never supplies or guesses an
     /// instance ID, so two concurrent Async Handlers cannot collide.
