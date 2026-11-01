@@ -321,21 +321,25 @@ impl<M: Send + 'static> ActorRef<M> {
      ->Result<ActorExitWatch<M>,MonitorError>
     where F:FnOnce(ActorExit)+Send+'static{
         let mut pending:Option<Box<dyn FnOnce(ActorExit)+Send>>=Some(Box::new(callback));
-        let (id,immediate)={
+        // A rejected callback's captured resources may have reentrant
+        // Drop logic. Defer error returns until AFTER releasing the
+        // mailbox mutex; never destroy those captures under the lock.
+        let admission={
             let mut state=lock(&self.mailbox.state);
             if state.exit_published {
-                (0,state.stop_reason.map(|reason|ActorExit{id:self.id,reason}))
-            } else {
-                if state.watchers.len()+state.exit_callbacks.len()>=MAX_EXIT_WATCHERS {
-                    return Err(MonitorError::Capacity);
-                }
+                Ok((0,state.stop_reason.map(|reason|ActorExit{id:self.id,reason})))
+            } else if state.watchers.len()+state.exit_callbacks.len()>=MAX_EXIT_WATCHERS {
+                Err(MonitorError::Capacity)
+            } else if let Some(next)=state.next_exit_callback.checked_add(1){
                 let id=state.next_exit_callback;
-                state.next_exit_callback=state.next_exit_callback.checked_add(1)
-                    .ok_or(MonitorError::Capacity)?;
+                state.next_exit_callback=next;
                 state.exit_callbacks.insert(id,pending.take().expect("owned exit callback"));
-                (id,None)
+                Ok((id,None))
+            } else {
+                Err(MonitorError::Capacity)
             }
         };
+        let (id,immediate)=admission?;
         if let Some(event)=immediate {
             let callback=pending.take().expect("immediate exit callback");
             let outcome=catch_unwind(AssertUnwindSafe(||callback(event)));
