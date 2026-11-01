@@ -76,7 +76,7 @@ impl AsyncAdmission{
  }
  /// A crash-recovered allocator backed by the SAME private, exclusive
  /// CounterJournal semantics as release activation. It persistently
- /// reserves blocks of 4096 IDs before issuing the first ID of a block;
+ /// reserves blocks of 65536 IDs before issuing the first ID of a block;
  /// an unclean restart skips the remainder of any reserved block.
  ///
  /// The journal must be opened only by one ReleaseManager process.
@@ -124,7 +124,7 @@ impl AsyncAdmission{
    .map_err(|_|AdmissionError::InstanceExhausted)?;
   if instance==0{return Err(AdmissionError::InstanceExhausted);}
   if state.next_instance>state.reserved_through{
-   let watermark=state.next_instance.saturating_add(4095)
+   let watermark=state.next_instance.saturating_add(65535)
     .min(u32::MAX as u64);
    let Some(journal)=state.journal.as_ref() else{
     return Err(AdmissionError::DurableJournal);
