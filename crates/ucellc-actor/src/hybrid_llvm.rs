@@ -1,8 +1,11 @@
-//! One-CodeImage hybrid Actor profile (one LLVM async Handler and
+//! One-CodeImage hybrid Actor profile (multiple LLVM async Handlers and
 //! one or more LLVM synchronous Handlers), with both public C ABI
 //! entry points living in the SAME signed native library.
 //! Experimental: explicit Host dispatch is still required for async.
 use std::path::Path;
+use std::fmt::Write as _;
+use std::collections::HashSet;
+use ucell_schema::AsyncActorDirectory;
 use ucellc_parser::{Item,Program};
 use ucellc_native_async::actor_llvm;
 use super::{CodegenError,GeneratedActor,llvm_guest};
@@ -13,7 +16,7 @@ pub struct HybridActor{
  pub async_llvm:String,
  pub build_script:String,
  pub async_contract:Vec<u8>,
- pub async_handler:String,
+ pub async_handlers:Vec<String>,
 }
 pub fn generate(
  program:&Program,actor_name:&str,version:u32,root:&Path
@@ -24,12 +27,11 @@ pub fn generate(
  let sync=actor.handlers.iter().filter(|h|!h.is_async).count();
  let async_names=actor.handlers.iter().filter(|h|h.is_async)
   .map(|h|h.name.clone()).collect::<Vec<_>>();
- if sync==0||async_names.len()!=1{
+ if sync==0||async_names.is_empty()||async_names.len()>64{
   return Err(CodegenError(
-   "hybrid LLVM Actor requires >=1 sync and exactly 1 async Handler".into()
+   "hybrid LLVM Actor requires >=1 sync and between 1 and 64 async Handlers".into()
   ));
  }
- let async_name=async_names[0].clone();
  // The synchronous core only sees synchronous handlers. The async
  // core is built separately from the FULL original program to
  // validate Actor-wide Handler ID uniqueness and snapshot fields.
@@ -44,47 +46,169 @@ pub fn generate(
  let mut sync=llvm_guest::generate(
   &sync_program,actor_name,version,root
  )?;
- let async_project=actor_llvm::generate(
-  program,actor_name,&async_name,version,root
- ).map_err(|error|CodegenError(error.0))?;
- if sync.generated.schema!=async_project.contract.schema||
-    sync.generated.schema.type_id!=async_project.guest.generated.actor_type_id{
-  return Err(CodegenError(
-   "hybrid Actor native sync/async schema or type identity mismatch".into()
-  ));
+ // Each async Handler has its own signed frame fingerprint,
+ // LLVM machine symbol and continuation-local state.
+ let mut projects=Vec::new();
+ let mut contracts=Vec::new();
+ let mut frame_ids=HashSet::new();
+ let mut async_llvm=String::new();
+ let mut native_dispatch=String::new();
+ native_dispatch.push_str(r#"
+mod __ucell_native_async_handlers {
+ use std::{collections::BTreeMap,ffi::c_void,panic::{catch_unwind,AssertUnwindSafe}};
+ use ucell_abi::{
+  ActorHandle,ByteSpan,MutableByteSpan,NativeAsyncEvent,NativeAsyncOutcome,
+  GuestStatus,GuestAsyncV1,
+  UCELL_ASYNC_MAGIC,UCELL_ASYNC_MAJOR,UCELL_ASYNC_MINOR,
+  ASYNC_EVENT_START,ASYNC_EVENT_REPLY,ASYNC_EVENT_TIMEOUT,
+ };
+ use ucell_schema::{Value,encode,decode,MAX_BYTES};
+"#);
+ for (index,name) in async_names.iter().enumerate(){
+  let project=actor_llvm::generate(program,actor_name,name,version,root)
+   .map_err(|error|CodegenError(error.0))?;
+  if sync.generated.schema!=project.contract.schema||
+     sync.generated.schema.type_id!=project.guest.generated.actor_type_id{
+   return Err(CodegenError(
+    "hybrid Actor native sync/async schema or type identity mismatch".into()
+   ));
+  }
+  let mut async_source=project.guest.generated.source.clone();
+  // Retired/awaiting handlers must return to their exact original
+  // native machine, including after a new global default release.
+  let frame_id=async_source.lines().find(|line|
+   line.starts_with("const FRAME_ID:[u8;32]=")
+  ).ok_or_else(||CodegenError("async handler has no stable frame ID".into()))?;
+  if !frame_ids.insert(frame_id.to_owned()){
+   return Err(CodegenError("duplicate native async frame identity".into()));
+  }
+  for (old,new) in [
+   ("const FRAME_ID:[u8;32]=","pub(super) const FRAME_ID:[u8;32]="),
+   ("unsafe extern \"C\" fn guest_resume(","pub(super) unsafe extern \"C\" fn guest_resume("),
+   ("#[no_mangle]\\npub extern \"C\" fn ucell_guest_v1",
+    "pub(super) extern \"C\" fn private_sync_entry"),
+   ("#[no_mangle]\\npub extern \"C\" fn ucell_guest_async_v1",
+    "pub(super) extern \"C\" fn private_async_entry")
+  ]{
+   let old=old.replace("\\n","\n");
+   if !async_source.contains(&old){
+    return Err(CodegenError(format!(
+     "async GuestV1 bridge export changed: {old}"
+    )));
+   }
+   async_source=async_source.replacen(&old,new,1);
+  }
+  writeln!(&mut native_dispatch,
+   " mod handler_{index} {{\n{async_source}\n}}"
+  ).unwrap();
+  let llvm=&project.guest.llvm_ir;
+  if index==0{
+   async_llvm.push_str(llvm);
+  }else{
+   let def=llvm.find("define i32 @").ok_or_else(||CodegenError(
+    "async LLVM module has no machine function".into()
+   ))?;
+   async_llvm.push_str("\n");
+   async_llvm.push_str(&llvm[def..]);
+  }
+  contracts.push(project.contract.manifest()
+   .map_err(|error|CodegenError(error.0))?);
+  projects.push(project);
  }
- let mut async_source=async_project.guest.generated.source;
- // The async Guest generator normally exports a reject_sync GuestV1
- // entry for use as an independent async-only library. In a hybrid
- // image, the synchronous Actor is the SOLE public GuestV1 export.
- // Mask this private reject_sync entry before embedding the module.
- const SYNC_EXPORT:&str="#[no_mangle]\npub extern \"C\" fn ucell_guest_v1";
- if !async_source.contains(SYNC_EXPORT){
-  return Err(CodegenError(
-   "async Guest bridge changed its GuestV1 export signature".into()
-  ));
+ // The directory is a SINGLE authenticated ARB metadata resource,
+ // even when there are many asynchronous entry points. The Host
+ // chooses the entry by MessageId, then creates a tagged START.
+ let async_contract=AsyncActorDirectory{handlers:contracts}
+  .encode(&sync.generated.schema)
+  .map_err(|e|CodegenError(format!("invalid multi-async directory: {e:?}")))?;
+ // Route START by signed MethodId. Awaiting frames instead carry an
+ // exact frame fingerprint from their original Handler. Neither
+ // routing decision depends on a mutable code pointer or Actor state.
+ native_dispatch.push_str(r#"
+ fn route(frame:ByteSpan,event:NativeAsyncEvent)->Result<(usize,Vec<u8>),()>{
+  if frame.len==0||frame.len>MAX_BYTES||frame.ptr.is_null(){return Err(());}
+  let bytes=unsafe{std::slice::from_raw_parts(frame.ptr,frame.len)};
+  let Value::Record(mut fields)=decode(bytes).map_err(|_|())? else{return Err(());};
+  match event.kind{
+   ASYNC_EVENT_START=>{
+    if fields.len()!=3{return Err(());}
+    let Some(Value::U64(method))=fields.remove(&3) else{return Err(());};
+    let selector=match method{
+"#);
+ for (i,contract) in projects.iter().enumerate(){
+  writeln!(&mut native_dispatch,
+   "     {} => {i},",contract.contract.message_id
+  ).unwrap();
  }
- async_source=async_source.replacen(
-  SYNC_EXPORT,"pub extern \"C\" fn private_reject_sync_guest_v1",1
- );
- // Keep async bridge imports/type aliases/state declarations inside
- // a Rust module to prevent collisions with the sync GuestV1 shim.
- // #[no_mangle] on ucell_guest_async_v1 still exports globally.
- if !async_source.contains(
-  "#[no_mangle]\npub extern \"C\" fn ucell_guest_async_v1"
- ){
-  return Err(CodegenError(
-   "async Guest bridge lacks GuestAsyncV1 export".into()
-  ));
+ native_dispatch.push_str(r#"
+     _=>return Err(()),
+    };
+    // Child GuestAsyncV1 remains ABI-compatible: remove only the
+    // Hybrid MethodId before passing the canonical START Record.
+    let inner=encode(&Value::Record(fields)).map_err(|_|())?;
+    Ok((selector,inner))
+   }
+   ASYNC_EVENT_REPLY|ASYNC_EVENT_TIMEOUT=>{
+    if fields.len()!=5{return Err(());}
+    let Some(Value::Bytes(frame_id))=fields.get(&5) else{return Err(());};
+    let selector=if false{0}
+"#);
+ for (i,_) in projects.iter().enumerate(){
+  writeln!(&mut native_dispatch,
+   "    else if frame_id.as_slice()==&handler_{i}::FRAME_ID {{ {i} }}"
+  ).unwrap();
  }
- sync.generated.source.push_str(
-  "\nmod __ucell_native_async_handler {\n"
- );
- sync.generated.source.push_str(&async_source);
- sync.generated.source.push_str("\n}\n");
+ native_dispatch.push_str(r#"
+    else{return Err(());};
+    Ok((selector,bytes.to_vec()))
+   }
+   _=>Err(()),
+  }
+ }
+ unsafe extern "C" fn dispatch(
+  context:*mut c_void,actor:ActorHandle,frame:ByteSpan,event:NativeAsyncEvent,
+  next:*mut MutableByteSpan,effect:*mut MutableByteSpan,
+  result:*mut MutableByteSpan,outcome:*mut NativeAsyncOutcome
+ )->i32{
+  match catch_unwind(AssertUnwindSafe(||{
+   let (selected,mut bytes)=route(frame,event).map_err(|_|())?;
+   let source=ByteSpan{ptr:bytes.as_ptr(),len:bytes.len()};
+   let status=unsafe{match selected{
+"#);
+ for (i,_) in projects.iter().enumerate(){
+  writeln!(&mut native_dispatch,
+   "    {i}=>handler_{i}::guest_resume(context,actor,source,event,next,effect,result,outcome),"
+  ).unwrap();
+ }
+ native_dispatch.push_str(r#"
+    _=>return Err(()),
+   }};
+   // Caller owns outputs. The temporary canonical START buffer is
+   // zeroed before Drop only when the Host's threat model requires it.
+   bytes.clear();
+   Ok(status)
+  })){
+   Ok(Ok(status))=>status,
+   _=>GuestStatus::Invalid as i32,
+  }
+ }
+ struct Table(GuestAsyncV1);
+ unsafe impl Sync for Table{}
+ static TABLE:Table=Table(GuestAsyncV1{
+  magic:UCELL_ASYNC_MAGIC,abi_major:UCELL_ASYNC_MAJOR,abi_minor:UCELL_ASYNC_MINOR,
+  state_schema:super::STATE_VERSION,reserved:0,
+  state_type_lo:super::TYPE_ID as u64,
+  state_type_hi:(super::TYPE_ID>>64) as u64,
+  context:std::ptr::null_mut(),resume:Some(dispatch)
+ });
+ #[no_mangle]
+ pub extern "C" fn ucell_guest_async_v1()->*const GuestAsyncV1{&TABLE.0}
+}
+"#);
+ sync.generated.source.push_str(&native_dispatch);
  sync.generated.schema_description.push_str(&format!(
-  "profile=LLVM hybrid Actor GuestV1 and GuestAsyncV1\nasync_handler={}\n",
-  async_name
+  "profile=LLVM hybrid Actor GuestV1 and GuestAsyncV1\nasync_handlers={:?}\n",
+  async_names
  ));
  let build_script=r###"
 use std::{env,path::PathBuf,process::Command};
@@ -115,10 +239,10 @@ fn main(){
  Ok(HybridActor{
   generated:sync.generated,
   actor_llvm:sync.llvm_ir,
-  async_llvm:async_project.guest.llvm_ir,
+  async_llvm,
   build_script,
-  async_contract:async_project.contract_bytes,
-  async_handler:async_name,
+  async_contract,
+  async_handlers:async_names,
  })
 }
 
