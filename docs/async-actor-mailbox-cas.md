@@ -122,7 +122,7 @@ await or guessing an ID. Call `PendingAsyncRoute::instance()`
 while the route is pending, or use the allocated start methods
 to avoid passing IDs entirely.
 
-Native IDs are reserved in durable 4096-ID blocks using a separate
+Native IDs are reserved in durable 65536-ID blocks using a separate
 private `CounterJournal`. Unused IDs are skipped after restart
 rather than reused. The namespace is single-process and is NOT
 yet safe against disk rollback or multi-process cluster reuse.
@@ -150,3 +150,11 @@ quota, cancellation and remaining multi-node fencing contract.
 - End-to-end build and tests: LLVM IR validity, ABI compatibility,
   native frame routing, real rollback and race stress, ASAN/TSAN,
   DSO hot unload and performance compared with Erlang/OTP.
+
+## Dedicated Effect workers and native callback protection
+
+The signed Actor route now provides offloaded/timed variants for
+native Effect callbacks. See `docs/async-effect-execution.md` for
+global/per-Actor Effect quotas, bounded worker-pool scheduling,
+admission-time deadlines, old CodeImage Callback pinning, parent
+Actor close checks, and limits of best-effort cancellation.
