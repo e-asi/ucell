@@ -1,0 +1,275 @@
+//! Version-fenced, read-only Actor snapshots for native LLVM async
+//! handlers. No Actor state pointer, mutable reference, or native
+//! function pointer is serialized across an await.
+use std::collections::{BTreeMap,HashSet};
+use std::path::Path;
+use sha2::{Digest,Sha256};
+use ucell_schema::{encode,Field,Kind,Schema,Value};
+use ucellc_parser::{Actor,Expr,Function,Item,Parameter,Program,Statement,Type};
+use ucellc_async_mir;
+use super::{Error,llvm_guest::{self,LlvmGuest}};
+
+type Result<T>=std::result::Result<T,Error>;
+fn fail<T>(message:impl Into<String>)->Result<T>{Err(Error(message.into()))}
+fn scalar(ty:&Type)->Result<Kind>{
+ if !ty.arguments.is_empty(){return fail("async Actor snapshot cannot contain generics");}
+ match ty.name.as_str(){
+  "i64"=>Ok(Kind::I64),"u64"=>Ok(Kind::U64),
+  "bool"=>Ok(Kind::Bool),
+  _=>fail(format!("async Actor snapshot rejects non-scalar field: {}",ty.name)),
+ }
+}
+fn default(expr:&Expr,ty:Kind)->Result<Value>{
+ match (ty,expr){
+  (Kind::I64,Expr::Integer(n))=>Ok(Value::I64(*n)),
+  (Kind::U64,Expr::Integer(n)) if *n>=0=>Ok(Value::U64(*n as u64)),
+  (Kind::Bool,Expr::Boolean(b))=>Ok(Value::Bool(*b)),
+  (Kind::I64,Expr::Unary{operator,operand}) if operator=="-"=>match operand.as_ref(){
+   Expr::Integer(n)=>n.checked_neg().map(Value::I64)
+    .ok_or_else(||Error("signed default overflow".into())),
+   _=>fail("state default must be a scalar literal"),
+  },
+  _=>fail("async Actor state default must match the scalar field type"),
+ }
+}
+fn valid(name:&str)->bool{
+ !name.is_empty()&&(name.as_bytes()[0].is_ascii_alphabetic()||
+  name.as_bytes()[0]==b'_')&&name.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'_')
+}
+fn snapshot_name(field:&str)->String{format!("__ucell_async_snapshot_{field}")}
+fn rewrite_expr(expr:&Expr,fields:&HashSet<String>)->Result<Expr>{
+ Ok(match expr{
+  Expr::Field{base,name} if matches!(base.as_ref(),Expr::Variable(v) if v=="state")=>{
+   if !fields.contains(name){return fail(format!("unknown async Actor state field: {name}"));}
+   Expr::Variable(snapshot_name(name))
+  },
+  Expr::Field{..}=>return fail("async Actor only supports read-only state.field snapshot"),
+  Expr::Variable(name) if name=="state"||name.starts_with("__ucell_async_snapshot_")=>
+   return fail("async Actor code references reserved state identifier"),
+  Expr::Group(inner)=>Expr::Group(Box::new(rewrite_expr(inner,fields)?)),
+  Expr::Unary{operator,operand}=>Expr::Unary{
+   operator:operator.clone(),operand:Box::new(rewrite_expr(operand,fields)?)
+  },
+  Expr::Binary{operator,left,right}=>{
+   if matches!(operator.as_str(),"="|"+="|"-="|"*="|"/="|"%="){
+    if matches!(left.as_ref(),Expr::Field{..}){
+     return fail("async Actor cannot mutate state during an await");
+    }
+   }
+   Expr::Binary{operator:operator.clone(),
+    left:Box::new(rewrite_expr(left,fields)?),
+    right:Box::new(rewrite_expr(right,fields)?),
+   }
+  },
+  Expr::Call{callee,arguments}=>Expr::Call{
+   callee:Box::new(rewrite_expr(callee,fields)?),
+   arguments:arguments.iter().map(|a|rewrite_expr(a,fields)).collect::<Result<_>>()?,
+  },
+  other=>other.clone(),
+ })
+}
+fn rewrite_body(body:&[Statement],fields:&HashSet<String>,depth:usize)->Result<Vec<Statement>>{
+ if depth>32{return fail("async Actor body nesting exceeds 32");}
+ body.iter().map(|s|Ok(match s{
+  Statement::Let{name,ty,value}=>{
+   if name=="state"||name.starts_with("__ucell_async_snapshot_"){
+    return fail("async Actor local shadows reserved state snapshot");
+   }
+   Statement::Let{name:name.clone(),ty:ty.clone(),
+    value:rewrite_expr(value,fields)?}
+  },
+  Statement::Return(value)=>Statement::Return(
+   value.as_ref().map(|v|rewrite_expr(v,fields)).transpose()?
+  ),
+  Statement::Expr(expr)=>Statement::Expr(rewrite_expr(expr,fields)?),
+  Statement::Block(body)=>Statement::Block(rewrite_body(body,fields,depth+1)?),
+  Statement::If{condition,then_body,else_body}=>Statement::If{
+   condition:rewrite_expr(condition,fields)?,
+   then_body:rewrite_body(then_body,fields,depth+1)?,
+   else_body:rewrite_body(else_body,fields,depth+1)?,
+  },
+  Statement::While{condition,body}=>Statement::While{
+   condition:rewrite_expr(condition,fields)?,
+   body:rewrite_body(body,fields,depth+1)?,
+  },
+ })).collect()
+}
+fn kind_matches(value:&Value,kind:Kind)->bool{
+ matches!((value,kind),
+  (Value::I64(_),Kind::I64)|(Value::U64(_),Kind::U64)|
+  (Value::Bool(_),Kind::Bool))
+}
+/// A declared Host admission protocol. No state/message native pointer
+/// can enter an async frame. This is deliberately an IMMUTABLE snapshot;
+/// any state mutation after an await requires transactional Actor code.
+#[derive(Clone,Debug)]
+pub struct ActorAsyncContract{
+ pub actor:String,
+ pub handler:String,
+ pub message_id:u32,
+ pub schema:Schema,
+ /// Actor fields in declaration order, not HashMap iteration order.
+ pub snapshot_field_ids:Vec<u32>,
+ pub message_types:Vec<Kind>,
+}
+impl ActorAsyncContract{
+ pub fn make_start_frame(
+  &self,instance:u32,state:&Value,message:&Value
+ )->Result<Vec<u8>>{
+  if instance==0{return fail("async Actor instance must be nonzero");}
+  let complete=self.schema.materialize(state)
+   .map_err(|e|Error(format!("Actor state schema: {e:?}")))?;
+  let Value::Record(state)=complete else{unreachable!()};
+  let Value::Record(message)=message else{
+   return fail("async Actor message must be a canonical record");
+  };
+  if message.len()!=self.message_types.len()+1||
+     message.get(&0)!=Some(&Value::U64(self.message_id as u64)){
+   return fail("async Actor message method/arity mismatch");
+  }
+  let mut arguments=Vec::with_capacity(self.snapshot_field_ids.len()+
+   self.message_types.len());
+  for id in &self.snapshot_field_ids{
+   arguments.push(state.get(id).cloned()
+    .ok_or_else(||Error(format!("missing materialized Actor state field {id}")))?);
+  }
+  for (index,kind) in self.message_types.iter().enumerate(){
+   let id=u32::try_from(index+1).map_err(|_|Error("argument count overflow".into()))?;
+   let value=message.get(&id).ok_or_else(||Error(format!("missing argument {id}")))?;
+   if !kind_matches(value,*kind){
+    return fail(format!("async Actor argument {id} has wrong scalar type"));
+   }
+   arguments.push(value.clone());
+  }
+  let frame=Value::Record(BTreeMap::from([
+   (1,Value::U64(instance as u64)),(2,Value::Array(arguments))
+  ]));
+  encode(&frame).map_err(|e|Error(format!("async Actor start frame: {e:?}")))
+ }
+}
+pub struct LlvmActorAsync{
+ pub guest:LlvmGuest,
+ pub contract:ActorAsyncContract,
+}
+pub fn generate(
+ program:&Program,actor_name:&str,handler_name:&str,
+ version:u32,root:&Path
+)->Result<LlvmActorAsync>{
+ if version==0{return fail("async Actor schema version must be nonzero");}
+ if !valid(actor_name)||!valid(handler_name){
+  return fail("async Actor requires ASCII identifiers");
+ }
+ let actor=program.items.iter().find_map(|item|match item{
+  Item::Actor(actor) if actor.name==actor_name=>Some(actor),_=>None,
+ }).ok_or_else(||Error(format!("unknown async Actor: {actor_name}")))?;
+ make(program,actor,handler_name,version,root)
+}
+fn make(program:&Program,actor:&Actor,handler_name:&str,version:u32,root:&Path)
+ ->Result<LlvmActorAsync>{
+ if !actor.params.is_empty(){
+  return fail("native async Actor constructors require a spawn ABI");
+ }
+ let handler=actor.handlers.iter().find(|handler|handler.name==handler_name)
+  .ok_or_else(||Error(format!("unknown async Actor Handler: {handler_name}")))?;
+ if !handler.is_async{return fail("async Actor Handler must use async on");}
+ let message_id=handler.message_id
+  .filter(|id|*id>0).ok_or_else(||Error("async Handler needs nonzero @id".into()))?;
+ if actor.state.len()>256||handler.params.len()>64{
+  return fail("native async Actor snapshot/argument limits exceeded");
+ }
+ let mut state_names=HashSet::new();
+ let mut state_ids=HashSet::new();
+ let mut fields=Vec::new();
+ let mut parameters=Vec::new();
+ let mut field_ids=Vec::new();
+ for field in &actor.state{
+  if !valid(&field.name)||!state_names.insert(field.name.clone()){
+   return fail("invalid or duplicate Actor state field");
+  }
+  let id=field.id.filter(|id|*id>0)
+   .ok_or_else(||Error("async Actor state requires nonzero @id".into()))?;
+  if !state_ids.insert(id){return fail("duplicate async Actor state field ID");}
+  let kind=scalar(&field.ty)?;
+  let value=default(&field.initial,kind)?;
+  fields.push(Field{id,name:field.name.clone(),kind,default:Some(value)});
+  field_ids.push(id);
+  parameters.push(Parameter{name:snapshot_name(&field.name),ty:field.ty.clone()});
+ }
+ let mut names=HashSet::new();
+ let mut arguments=Vec::new();
+ for param in &handler.params{
+  if !valid(&param.name)||param.name=="state"||
+     param.name.starts_with("__ucell_async_snapshot_")||
+     state_names.contains(&param.name)||!names.insert(param.name.clone()){
+   return fail("invalid or reserved async Actor argument");
+  }
+  arguments.push(scalar(&param.ty)?);
+  parameters.push(param.clone());
+ }
+ let mut hasher=Sha256::new();
+ hasher.update(b"ucell.Actor.type_id.v1\0");
+ hasher.update(program.module.as_deref().unwrap_or("").as_bytes());
+ hasher.update(b"\0");
+ hasher.update(actor.name.as_bytes());
+ let digest:[u8;32]=hasher.finalize().into();
+ let type_id=u128::from_le_bytes(digest[..16].try_into().expect("SHA256 length"));
+ let schema=Schema{type_id,version,fields};
+ schema.validate_definition().map_err(|e|Error(format!("bad Actor schema: {e:?}")))?;
+ let body=rewrite_body(&handler.body,&state_names,0)?;
+ let function=Function{
+  name:format!("{}_{}_snapshot_async",actor.name,handler.name),
+  is_async:true,public:false,message_id:Some(message_id),
+  params:parameters,output:handler.output.clone(),body
+ };
+ let mir=ucellc_async_mir::lower(&function).map_err(|e|Error(e.0))?;
+ let qualified=format!("{}.{}",actor.name,handler.name);
+ let mut guest=llvm_guest::generate(&mir,type_id,version,&qualified,root)?;
+ let contract=ActorAsyncContract{
+  actor:actor.name.clone(),handler:handler.name.clone(),message_id,
+  schema,snapshot_field_ids:field_ids,message_types:arguments
+ };
+ guest.generated.description.push_str(&format!(
+  "async_actor_snapshot=read-only\nmessage_id={}\nstate_field_ids={:?}\nmessage_types={:?}\nstart_frame=Record {{1:U64(instance),2:Array(state snapshot then message args)}}\n",
+  message_id,contract.snapshot_field_ids,contract.message_types
+ ));
+ Ok(LlvmActorAsync{guest,contract})
+}
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use ucell_schema::decode;
+ use ucellc_parser::parse;
+ #[test]
+ fn async_actor_snapshot_compiles_to_native_llvm_and_validates_start_frame(){
+  let program=parse("module game; actor Bank { state { @id(1) gold:u64=10, @id(2) enabled:bool=true } async on @id(4) Fetch(n:u64)->u64 { let amount:u64=await fetch(state.gold+n); return amount; } }").unwrap();
+  let output=generate(&program,"Bank","Fetch",3,Path::new("/tmp/ucell")).unwrap();
+  assert_eq!(output.contract.message_id,4);
+  assert_eq!(output.contract.schema.version,3);
+  assert_eq!(output.guest.generated.actor_type_id,output.contract.schema.type_id);
+  assert!(output.guest.llvm_ir.contains("define i32 @ucell_async_Bank_Fetch_snapshot_async_step"));
+  let state=Value::Record(BTreeMap::from([(1,Value::U64(42))]));
+  let message=Value::Record(BTreeMap::from([
+   (0,Value::U64(4)),(1,Value::U64(8))
+  ]));
+  let frame=output.contract.make_start_frame(9,&state,&message).unwrap();
+  assert_eq!(decode(&frame).unwrap(),Value::Record(BTreeMap::from([
+   (1,Value::U64(9)),(2,Value::Array(vec![
+    Value::U64(42),Value::Bool(true),Value::U64(8)
+   ]))
+  ])));
+  assert!(output.contract.make_start_frame(0,&state,&message).is_err());
+ }
+ #[test]
+ fn async_actor_snapshot_rejects_mutable_state_writes_and_wrong_message_id(){
+  let program=parse("actor Bank { state { @id(1) gold:u64=10 } async on @id(1) Change(n:u64)->u64 { state.gold += n; return state.gold; } }").unwrap();
+  assert!(generate(&program,"Bank","Change",1,Path::new("/tmp")).is_err());
+  let program=parse("actor Bank { state { @id(1) gold:u64=10 } async on @id(1) Fetch(n:u64)->u64 { return await fetch(n); } }").unwrap();
+  let generated=generate(&program,"Bank","Fetch",1,Path::new("/tmp")).unwrap();
+  let state=Value::Record(BTreeMap::from([(1,Value::U64(10))]));
+  let wrong=Value::Record(BTreeMap::from([
+   (0,Value::U64(2)),(1,Value::U64(3))
+  ]));
+  assert!(generated.contract.make_start_frame(1,&state,&wrong).is_err());
+ }
+}
