@@ -1,0 +1,195 @@
+//! Bounded nonblocking Host effect dispatch for native Actor awaits.
+//!
+//! The continuation Actor's scheduler turn only reserves a credit and
+//! tries to enqueue work into a dedicated executor. External blocking
+//! callbacks NEVER run on the scheduler worker in this profile.
+//! Credits track queued/running callbacks; a callback which launches
+//! further network I/O must arrange its own request lifetime limits.
+use std::collections::HashMap;
+use std::panic::{catch_unwind,AssertUnwindSafe};
+use std::sync::{Arc,Mutex,MutexGuard};
+use ucell_async_host::ReplyPort;
+use ucell_async_vm::AwaitRequest;
+use ucell_effects_executor::{EffectHandle,SubmitError};
+use ucell_runtime::ActorId;
+
+fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
+ m.lock().unwrap_or_else(|error|error.into_inner())
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum EffectLimitError{InvalidLimit,GlobalFull,ActorFull}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct EffectStats{
+ pub active:usize,
+ pub actors:usize,
+ pub max_global:usize,
+ pub max_per_actor:usize,
+ pub quota_rejected:u64,
+ pub executor_rejected:u64,
+ pub callback_panicked:u64,
+}
+struct State{
+ global:usize,
+ per_actor:HashMap<ActorId,usize>,
+ max_global:usize,
+ max_per_actor:usize,
+ quota_rejected:u64,
+ executor_rejected:u64,
+ callback_panicked:u64,
+}
+#[derive(Clone)]
+pub struct EffectAdmission{
+ inner:Arc<Mutex<State>>,
+}
+pub struct EffectPermit{
+ inner:Arc<Mutex<State>>,
+ actor:ActorId,
+}
+impl Drop for EffectPermit{
+ fn drop(&mut self){
+  let mut state=lock(&self.inner);
+  if let Some(count)=state.per_actor.get_mut(&self.actor){
+   *count-=1;
+   if *count==0{state.per_actor.remove(&self.actor);}
+   state.global-=1;
+  }
+ }
+}
+impl EffectAdmission{
+ pub fn new(global:usize,per_actor:usize)->Result<Self,EffectLimitError>{
+  if global==0||per_actor==0{return Err(EffectLimitError::InvalidLimit);}
+  Ok(Self{inner:Arc::new(Mutex::new(State{
+   global:0,per_actor:HashMap::new(),max_global:global,
+   max_per_actor:per_actor,quota_rejected:0,
+   executor_rejected:0,callback_panicked:0,
+  }))})
+ }
+ pub fn set_limits(
+  &self,global:usize,per_actor:usize
+ )->Result<(),EffectLimitError>{
+  if global==0||per_actor==0{return Err(EffectLimitError::InvalidLimit);}
+  let mut state=lock(&self.inner);
+  state.max_global=global;state.max_per_actor=per_actor;
+  Ok(())
+ }
+ pub fn stats(&self)->EffectStats{
+  let state=lock(&self.inner);
+  EffectStats{
+   active:state.global,actors:state.per_actor.len(),
+   max_global:state.max_global,max_per_actor:state.max_per_actor,
+   quota_rejected:state.quota_rejected,
+   executor_rejected:state.executor_rejected,
+   callback_panicked:state.callback_panicked,
+  }
+ }
+ pub fn reserve(&self,actor:ActorId)->Result<EffectPermit,EffectLimitError>{
+  let mut state=lock(&self.inner);
+  if state.global>=state.max_global{
+   state.quota_rejected=state.quota_rejected.saturating_add(1);
+   return Err(EffectLimitError::GlobalFull);
+  }
+  if state.per_actor.get(&actor).copied().unwrap_or(0)>=state.max_per_actor{
+   state.quota_rejected=state.quota_rejected.saturating_add(1);
+   return Err(EffectLimitError::ActorFull);
+  }
+  *state.per_actor.entry(actor).or_default()+=1;
+  state.global+=1;
+  Ok(EffectPermit{inner:Arc::clone(&self.inner),actor})
+ }
+ fn executor_rejected(&self){
+  let mut state=lock(&self.inner);
+  state.executor_rejected=state.executor_rejected.saturating_add(1);
+ }
+ fn callback_panicked(&self){
+  let mut state=lock(&self.inner);
+  state.callback_panicked=state.callback_panicked.saturating_add(1);
+ }
+ /// Wrap a callback so that the continuation's scheduler turn does no
+ /// potentially-blocking work. A submit rejection or panic requests a
+ /// cancellation of the WHOLE waiting continuation. Cancellation can
+ /// race with a full mailbox; external timeouts are still necessary.
+ ///
+ /// The permit stays in the queued/running task closure through
+ /// the end of callback execution and its captured drop glue.
+ pub fn offloaded<F>(
+  &self,actor:ActorId,pool:EffectHandle,effect:F
+ )->impl Fn(AwaitRequest,ReplyPort)+Send+'static
+ where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+  let ledger=self.clone();
+  let shared=Arc::new(Mutex::new(effect));
+  move |request,port|{
+   let permit=match ledger.reserve(actor){
+    Ok(permit)=>permit,
+    Err(_)=>{
+     let _=port.cancel();
+     return;
+    }
+   };
+   let callback=Arc::clone(&shared);
+   let cancelled=port.clone();
+   let counts=ledger.clone();
+   let scheduled=pool.try_submit(move||{
+    // The callback, its panic payload and any native/native-adjacent
+    // destructor must be dropped BEFORE the permit is released.
+    let outcome=catch_unwind(AssertUnwindSafe(||{
+     let callback=lock(&callback);
+     (*callback)(request,port);
+    }));
+    let panicked=outcome.is_err();
+    drop(outcome);
+    if panicked{
+     counts.callback_panicked();
+     let _=cancelled.cancel();
+    }
+    drop(permit);
+   });
+   if matches!(scheduled,Err(SubmitError::Full|SubmitError::Closed)){
+    ledger.executor_rejected();
+    // Submission failure dropped its owned task outside executor locks.
+    // Do not run the rejected callback inline on this scheduler turn.
+    // The executor above owns a cloned ReplyPort, so cancellation must
+    // use a separate port retained outside the closure.
+   }
+  }
+ }
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use ucell_effects_executor::EffectExecutor;
+ use std::sync::mpsc;
+ use std::time::Duration;
+ #[test]
+ fn quotas_count_tasks_and_refund_after_drop(){
+  let ledger=EffectAdmission::new(2,1).unwrap();
+  let actor=ActorId{slot:1,generation:1};
+  let other=ActorId{slot:2,generation:1};
+  let one=ledger.reserve(actor).unwrap();
+  assert_eq!(ledger.reserve(actor).err(),Some(EffectLimitError::ActorFull));
+  let two=ledger.reserve(other).unwrap();
+  assert_eq!(ledger.reserve(other).err(),Some(EffectLimitError::GlobalFull));
+  assert_eq!(ledger.stats().active,2);
+  drop((one,two));
+  assert_eq!(ledger.stats().active,0);
+  assert_eq!(ledger.stats().actors,0);
+ }
+ #[test]
+ fn submitted_work_holds_credit_until_callback_finishes(){
+  let ledger=EffectAdmission::new(1,1).unwrap();
+  let mut pool=EffectExecutor::new(1,2).unwrap();
+  let actor=ActorId{slot:5,generation:1};
+  let (start_tx,start_rx)=mpsc::sync_channel(1);
+  let (finish_tx,finish_rx)=mpsc::sync_channel(1);
+  let permit=ledger.reserve(actor).unwrap();
+  pool.handle().try_submit(move||{
+   let _permit=permit;
+   start_tx.send(()).unwrap();
+   finish_rx.recv().unwrap();
+  }).unwrap();
+  start_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+  assert_eq!(ledger.reserve(actor).err(),Some(EffectLimitError::GlobalFull));
+  finish_tx.send(()).unwrap();
+  pool.shutdown();
+  assert_eq!(ledger.stats().active,0);
+ }
+}
