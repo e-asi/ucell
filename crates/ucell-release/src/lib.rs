@@ -25,6 +25,11 @@ use ucell_async_host::{AsyncSession,ReplyPort};
 use ucell_effects_executor::EffectHandle;
 use ucell_wire::{MessageCatalog,WireRegistry};
 
+fn ticket_matches_release(ticket:&StateTicket,id:[u8;32],schema:&Schema)->bool{
+ ticket.revision>0&&ticket.release_id==id&&
+ ticket.actor_type_id==schema.type_id&&
+ ticket.schema_version==schema.version
+}
 fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
  m.lock().unwrap_or_else(|e|e.into_inner())
 }
@@ -270,13 +275,17 @@ impl ReleaseManager{
    mailbox_capacity,budget,effect
   ).map_err(|e|Error::Async(format!("{e:?}")))
  }
+ /// Actor-local release identity, not global DEFAULT activation,
+ /// is authoritative for an already-running Actor. A still-prepared
+ /// old release can continue serving old Actors after a new default
+ /// release is activated, until migration and quiescent retirement.
  /// Spawn a read-only, LLVM-native Actor async Handler from an
  /// atomic Actor StateTicket and a release-attached snapshot manifest.
  ///
- /// Both the current active release AND the Actor snapshot ticket must
- /// identify this exact release. This is intentional fail-closed
- /// behavior: one must not bind an Actor state taken from old code to
- /// the new release just because its schema version happens to match.
+ /// The prepared release AND the Actor snapshot ticket must identify
+ /// this exact release, even when it is no longer the default active
+ /// version. This is intentional fail-closed behavior: an old Actor
+ /// state must not bind to new code merely because schemas match.
  /// A successfully spawned continuation retains its original
  /// Continuation-classified ImagePin through await/reply/cancel.
  ///
@@ -291,12 +300,9 @@ impl ReleaseManager{
  where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
   let (pin,schema)={
    let state=lock(&self.state);
-   if state.active!=Some(id){return Err(Error::NotActive);}
    let entry=state.images.get(&id).ok_or(Error::NotPrepared)?;
    let schema=entry.program.schema.clone();
-   if ticket.release_id!=id||
-      ticket.actor_type_id!=schema.type_id||
-      ticket.schema_version!=schema.version{
+   if !ticket_matches_release(ticket,id,&schema){
     return Err(Error::Async("Actor state ticket release/type/schema mismatch".into()));
    }
    let pin=self.lifetimes.pin(id,RetainReason::Continuation)
@@ -658,5 +664,30 @@ mod tests{
   let (_,detached)=detach_retired(&mut lock(&state),&lifetimes);
   drop(detached);
   assert!(lifetimes.reclaim(id));
+ }
+
+ #[test]
+ fn actor_async_ticket_admission_preserves_old_release_after_default_switch(){
+  let old=[241u8;32];
+  let newer=[242u8;32];
+  let schema=Schema{type_id:77,version:3,fields:vec![
+   Field{id:1,name:"n".into(),kind:Kind::I64,default:Some(Value::I64(0))}
+  ]};
+  let ticket=StateTicket{
+   release_id:old,actor_type_id:77,schema_version:3,
+   revision:11,snapshot:ucell_schema::encode(
+    &Value::Record(BTreeMap::from([(1,Value::I64(9))]))
+   ).unwrap(),
+  };
+  // A global default release switch does not change an old Actor's
+  // already committed schema identity or its authorized native code.
+  assert!(ticket_matches_release(&ticket,old,&schema));
+  assert!(!ticket_matches_release(&ticket,newer,&schema));
+  assert!(!ticket_matches_release(&StateTicket{revision:0,..ticket.clone()},
+   old,&schema));
+  assert!(!ticket_matches_release(&StateTicket{schema_version:4,..ticket.clone()},
+   old,&schema));
+  assert!(!ticket_matches_release(&StateTicket{actor_type_id:99,..ticket},
+   old,&schema));
  }
 }
