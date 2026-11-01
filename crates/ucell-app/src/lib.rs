@@ -159,6 +159,7 @@ impl ProgramCell{
   // version, never by the version observed by the sender.
   let fingerprint=match inbound{
    Inbound::Raw(_)|Inbound::Commit(..)=>None,
+   Inbound::Snapshot(..)=>unreachable!("Actor worker intercepts snapshot"),
    Inbound::Wire(wire,_) if wire.request_id==0=>None,
    Inbound::Wire(wire,_)=>{
     // Hash the complete canonical request (including Actor type, handler ID
@@ -178,6 +179,7 @@ impl ProgramCell{
   let message=match inbound{
    Inbound::Raw(value)=>value.clone(),
    Inbound::Commit(..)=>unreachable!("handled under the Actor lock"),
+   Inbound::Snapshot(..)=>unreachable!("Actor worker intercepts snapshot"),
    Inbound::Wire(wire,registry)=>registry.adapt_to_guest(
     wire,cell.program.schema.version,cell.program.schema.type_id
    ).map_err(GuestError::Wire)?,
@@ -272,6 +274,9 @@ enum Inbound{
  Raw(Value),
  Wire(WireEnvelope,Arc<WireRegistry>),
  Commit(StateTicket,Value),
+ /// A queued state snapshot is ordered with regular Actor messages.
+ /// Only the Actor worker receives this command, outside guest dispatch.
+ Snapshot(mpsc::SyncSender<Result<StateTicket,GuestError>>),
 }
 enum ReplySink{
  Channel(mpsc::SyncSender<Result<Value,GuestError>>),
@@ -300,10 +305,10 @@ struct Envelope{
 fn raw_error(error:SendError<Envelope>)->SendError<Value>{
  let message=match error{
   SendError::Full(env)=>return SendError::Full(match env.message{
-   Inbound::Raw(value)=>value,Inbound::Wire(..)|Inbound::Commit(..)=>unreachable!("raw sender envelope")
+   Inbound::Raw(value)=>value,Inbound::Wire(..)|Inbound::Commit(..)|Inbound::Snapshot(..)=>unreachable!("raw sender envelope")
   }),
   SendError::Closed(env)=>return SendError::Closed(match env.message{
-   Inbound::Raw(value)=>value,Inbound::Wire(..)|Inbound::Commit(..)=>unreachable!("raw sender envelope")
+   Inbound::Raw(value)=>value,Inbound::Wire(..)|Inbound::Commit(..)|Inbound::Snapshot(..)=>unreachable!("raw sender envelope")
   }),
   SendError::RuntimeStopped(env)=>env.message,
  };
@@ -322,6 +327,29 @@ pub enum CallError{Full,Closed,Stopped,Timeout,Guest(GuestError)}
 /// One-shot result of a mailbox-serialized state CAS. Submitting a commit
 /// never blocks an Actor worker; poll completion from a separate event
 /// source or resume the awaiting task when the receipt becomes ready.
+/// Host-only, nonblocking one-shot reply to an Actor mailbox
+/// snapshot turn. The state and release identity are sampled in the
+/// SAME mailbox order as ordinary messages and CAS commits.
+pub struct SnapshotReceipt{
+ receiver:mpsc::Receiver<Result<StateTicket,GuestError>>,
+}
+impl SnapshotReceipt{
+ pub fn try_result(&self)->Result<Option<StateTicket>,CallError>{
+  match self.receiver.try_recv(){
+   Ok(result)=>result.map(Some).map_err(CallError::Guest),
+   Err(mpsc::TryRecvError::Empty)=>Ok(None),
+   Err(mpsc::TryRecvError::Disconnected)=>Err(CallError::Closed),
+  }
+ }
+ /// Blocking convenience for external Host threads only.
+ pub fn wait(self,timeout:Duration)->Result<StateTicket,CallError>{
+  match self.receiver.recv_timeout(timeout){
+   Ok(result)=>result.map_err(CallError::Guest),
+   Err(mpsc::RecvTimeoutError::Timeout)=>Err(CallError::Timeout),
+   Err(mpsc::RecvTimeoutError::Disconnected)=>Err(CallError::Closed),
+  }
+ }
+}
 pub struct CommitReceipt{
  receiver:mpsc::Receiver<Result<Value,GuestError>>,
 }
@@ -356,6 +384,17 @@ impl VersionedActorRef{
  pub fn snapshot(&self)->Result<Vec<u8>,GuestError>{self.cell.snapshot()}
  pub fn snapshot_ticket(&self)->Result<StateTicket,GuestError>{
   self.cell.snapshot_ticket()
+ }
+ /// Enqueue a state snapshot as an Actor mailbox turn, preserving
+ /// ordering relative to both synchronous messages and CAS commits.
+ /// This is required to route async methods without sampling state
+ /// ahead of an earlier enqueued message. No guest code executes.
+ pub fn submit_snapshot(&self)->Result<SnapshotReceipt,CallError>{
+  let (tx,rx)=mpsc::sync_channel(1);
+  self.address.try_send(Envelope{
+   message:Inbound::Snapshot(tx),reply:None
+  }).map_err(Self::admission_error)?;
+  Ok(SnapshotReceipt{receiver:rx})
  }
  /// Applies an async result only if no message handler or hot migration
  /// changed state since the ticket. The commit turn participates in the
@@ -510,8 +549,19 @@ pub fn spawn(
  let cell=Arc::new(ProgramCell::new(program,initial).map_err(SpawnError::Guest)?);
  let handler_cell=Arc::clone(&cell);
  let address=runtime.spawn(capacity,move |envelope:Envelope,_context:&ActorContext|{
-  let outcome=handler_cell.dispatch_with_version(_context.id,&envelope.message);
-  if let Some(reply)=envelope.reply{
+  let Envelope{message,reply}=envelope;
+  let message=match message{
+   Inbound::Snapshot(sender)=>{
+    // Snapshot command is mailbox-ordered but never mutates state.
+    // Both state bytes and CodeImage identity are captured together.
+    let result=handler_cell.snapshot_ticket();
+    let _=sender.send(result);
+    return ActorDecision::Continue;
+   }
+   other=>other
+  };
+  let outcome=handler_cell.dispatch_with_version(_context.id,&message);
+  if let Some(reply)=reply{
    match reply{
     ReplySink::VersionedCallback(callback)=>{
      // Execute the response callback outside the state lock, carrying
@@ -736,6 +786,20 @@ mod tests{
   let fresh=WireEnvelope{request_id:10,..old};
   assert_eq!(actor.call_wire(fresh,wire_registry,Duration::from_secs(2)),
    Ok(Value::I64(8)));
+ }
+ #[test]
+ fn mailbox_snapshot_command_follows_prior_messages_and_precedes_later_messages(){
+  let runtime=Runtime::new(1,8).unwrap();
+  let actor=spawn(&runtime,32,program(1),
+   Value::Record(BTreeMap::from([(1,Value::I64(0))]))).unwrap();
+  actor.send(Value::I64(2)).unwrap();
+  let ticket=actor.submit_snapshot().unwrap();
+  actor.send(Value::I64(3)).unwrap();
+  let snapshot=ticket.wait(Duration::from_secs(2)).unwrap();
+  assert_eq!(decode(&snapshot.snapshot).unwrap(),
+   Value::Record(BTreeMap::from([(1,Value::I64(2))])));
+  assert_eq!(snapshot.revision,2);
+  assert_eq!(actor.call(Value::I64(0),Duration::from_secs(2)),Ok(Value::I64(5)));
  }
  #[test]
  fn async_state_ticket_rejects_stale_message_and_upgrade_commits(){
