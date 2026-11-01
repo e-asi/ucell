@@ -143,6 +143,21 @@ impl PendingAsyncRoute{
             self.actor.clone(),ticket,session.cancel_when_dropped()
         )))
     }
+    /// Cancel a queued-but-NOT-STARTED async routing request.
+    /// This abandons the snapshot receiver and frees its capacity
+    /// permit immediately. The already-queued Actor snapshot mailbox
+    /// turn may still execute (it only reads state, never invokes an
+    /// effect). Allocated instance IDs remain permanently consumed.
+    pub fn cancel_pending(&mut self)->Result<(),Error>{
+        if self.terminal{
+            return Err(Error::Async("async Actor route already consumed".into()));
+        }
+        self.terminal=true;
+        self.snapshot.take();
+        self.ticket.take();
+        self.permit.take();
+        Ok(())
+    }
     /// Preferred start path: the Host never supplies or guesses an
     /// instance ID, so two concurrent Async Handlers cannot collide.
     pub fn try_start_allocated<F>(
