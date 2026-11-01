@@ -70,20 +70,29 @@ version, Handler ID, qualified name, state IDs/types in *declared
 order* and parameter types in *declared order*.
 
 The manifest is a canonical bounded ucell-schema Value binary.
-Both the compiler and the Host reuse the same encode/decode and
-strict validation library. The Host only uses a
-`RetainReason::Continuation` pin and validates
-`ImagePin.code().state_schema == manifest.schema_version`.
-`NativeMachine::new` also checks GuestAsyncV1's exported
-type/schema table. The signed CodeImage pin survives all suspend,
-resume, timeout and failure paths managed by AsyncHost.
+Both compiler and Host reuse the same encode/decode and strict
+validation library. A `Continuation` ImagePin must be retained,
+and `NativeMachine::new` checks GuestAsyncV1 type/schema identity.
 
-IMPORTANT: the release packager/loader MUST authenticate the
-manifest as part of the **same signed release** as the async library.
-The current low-level API accepts supplied manifest bytes; its
-field checks alone do NOT cryptographically prove membership in
-the signed release. Packaging this metadata in the ARB and
-verifying that membership is an explicit remaining acceptance gate.
+**Signed-release integration now exists:** package
+`actor-async-contract.bin` under the ARB entry path
+`metadata/actor-async-contract.bin` with resource kind 2.
+`ReleaseManager::prepare` verifies the Ed25519-signed ARB first,
+then decodes and validates this exact entry against the prepared
+Actor Schema. If this metadata exists, prepare also demands a
+compatible `ucell_guest_async_v1` native export BEFORE publication.
+The authenticated manifest bytes are retained in Prepared release
+metadata. `ReleaseManager::spawn_native_actor_snapshot` reads them
+from this entry rather than accepting a free-floating sidecar.
+
+The lower-level `ucell_async_host::spawn_native_actor_snapshot_pinned`
+still accepts supplied bytes, for trusted Host integrations only.
+Callers using it directly MUST independently authenticate those
+bytes as part of the SAME signed release; field/type checks alone
+are not cryptographic authentication.
+
+The signed CodeImage pin survives suspend, resume, timeout,
+cancellation and final continuation destruction.
 
 Unlike new Actors, an existing old-version Actor remains tied to its
 old `StateTicket.release_id` after the GLOBAL default release
@@ -115,9 +124,11 @@ Generated `src/lib.rs`, `machine.ll`, `Cargo.toml`,
 - Await is supported through existing typed continuation MIR and
   GuestAsyncV1, with its current straight-line/supported branch
   restrictions; arbitrary nested await/loops are not yet lowered.
-- Exact Host-side Actor mailbox start admission and automated
-  authenticated ARB packing, durable continuation recovery
-  across upgrade, scheduler fairness, arbitrary effect safety
-  and native unload proof remain incomplete.
+- Verified ARB metadata extraction now exists, but the CLI still
+  generates a standalone contract file: automated packing of
+  `metadata/actor-async-contract.bin` into the signed release,
+  multi-handler hybrid packaging, direct Actor mailbox start
+  routing, durable upgrade recovery, scheduler fairness, arbitrary
+  effect safety and native unload proof remain incomplete.
 - Some unverified compiler source and regression tests may still
   need changes once the unified build/ABI validation stage starts.
