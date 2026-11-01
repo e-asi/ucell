@@ -12,6 +12,8 @@ use ucell_async_host::ReplyPort;
 use ucell_async_vm::AwaitRequest;
 use ucell_effects_executor::{EffectHandle,SubmitError};
 use ucell_runtime::ActorId;
+use ucell_timer::TimerService;
+use std::time::Duration;
 
 fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
  m.lock().unwrap_or_else(|error|error.into_inner())
@@ -27,6 +29,7 @@ pub struct EffectStats{
  pub quota_rejected:u64,
  pub executor_rejected:u64,
  pub callback_panicked:u64,
+ pub deadline_rejected:u64,
 }
 struct State{
  global:usize,
@@ -36,6 +39,7 @@ struct State{
  quota_rejected:u64,
  executor_rejected:u64,
  callback_panicked:u64,
+ deadline_rejected:u64,
 }
 #[derive(Clone)]
 pub struct EffectAdmission{
@@ -61,7 +65,7 @@ impl EffectAdmission{
   Ok(Self{inner:Arc::new(Mutex::new(State{
    global:0,per_actor:HashMap::new(),max_global:global,
    max_per_actor:per_actor,quota_rejected:0,
-   executor_rejected:0,callback_panicked:0,
+   executor_rejected:0,callback_panicked:0,deadline_rejected:0,
   }))})
  }
  pub fn set_limits(
@@ -80,6 +84,7 @@ impl EffectAdmission{
    quota_rejected:state.quota_rejected,
    executor_rejected:state.executor_rejected,
    callback_panicked:state.callback_panicked,
+   deadline_rejected:state.deadline_rejected,
   }
  }
  pub fn reserve(&self,actor:ActorId)->Result<EffectPermit,EffectLimitError>{
@@ -104,6 +109,10 @@ impl EffectAdmission{
   let mut state=lock(&self.inner);
   state.callback_panicked=state.callback_panicked.saturating_add(1);
  }
+ fn deadline_rejected(&self){
+  let mut state=lock(&self.inner);
+  state.deadline_rejected=state.deadline_rejected.saturating_add(1);
+ }
  /// Wrap a callback so that the continuation's scheduler turn does no
  /// potentially-blocking work. A submit rejection or panic requests a
  /// cancellation of the WHOLE waiting continuation. Cancellation can
@@ -113,6 +122,27 @@ impl EffectAdmission{
  /// the end of callback execution and its captured drop glue.
  pub fn offloaded<F>(
   &self,actor:ActorId,pool:EffectHandle,effect:F
+ )->impl Fn(AwaitRequest,ReplyPort)+Send+'static
+ where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+  self.offloaded_inner(actor,pool,None,effect)
+ }
+ /// Start a deadline at Effect ADMISSION, not at worker dequeue.
+ /// The timer belongs to a shared bounded TimerService and sends
+ /// the precise request_id timeout to the waiting continuation.
+ ///
+ /// A successful reply may leave a stale timer event; Frame rejects
+ /// it by request ID. Timeouts do NOT preempt a blocking OS call,
+ /// so the callback must still use its own socket/provider deadline.
+ pub fn offloaded_with_timeout<F>(
+  &self,actor:ActorId,pool:EffectHandle,
+  timers:Arc<TimerService>,deadline:Duration,effect:F
+ )->impl Fn(AwaitRequest,ReplyPort)+Send+'static
+ where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+  self.offloaded_inner(actor,pool,Some((timers,deadline)),effect)
+ }
+ fn offloaded_inner<F>(
+  &self,actor:ActorId,pool:EffectHandle,
+  timeout:Option<(Arc<TimerService>,Duration)>,effect:F
  )->impl Fn(AwaitRequest,ReplyPort)+Send+'static
  where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
   let ledger=self.clone();
@@ -125,21 +155,29 @@ impl EffectAdmission{
      return;
     }
    };
+   // A missing timer slot is a closed admission path, NOT a reason
+   // to dispatch an external effect without the requested deadline.
+   if let Some((timers,deadline))=&timeout{
+    if deadline.is_zero()||
+       port.schedule_timeout(timers,request.request_id,*deadline).is_err(){
+     ledger.deadline_rejected();
+     let _=port.cancel();
+     drop(permit);
+     return;
+    }
+   }
    let callback=Arc::clone(&shared);
    let cancelled=port.clone();
-   // Executor rejection destroys the submitted closure, including
-   // its ReplyPort. Keep this distinct copy so rejection can always
-   // request cancellation from the Actor scheduler.
    let rejected_port=port.clone();
    let counts=ledger.clone();
    let scheduled=pool.try_submit(move||{
-    // The callback, its panic payload and any native/native-adjacent
-    // destructor must be dropped BEFORE the permit is released.
     let outcome=catch_unwind(AssertUnwindSafe(||{
      let callback=lock(&callback);
      (*callback)(request,port);
     }));
     let panicked=outcome.is_err();
+    // A panic payload may contain callbacks/native destructor glue;
+    // release it before the permit and old CodeImage guard.
     drop(outcome);
     if panicked{
      counts.callback_panicked();
@@ -149,8 +187,6 @@ impl EffectAdmission{
    });
    if matches!(scheduled,Err(SubmitError::Full|SubmitError::Closed)){
     ledger.executor_rejected();
-    // The task was rejected and dropped outside executor locks.
-    // Never execute blocking Effect code inline as a fallback.
     let _=rejected_port.cancel();
    }
   }
