@@ -122,3 +122,35 @@ NO compilation, tests or runtime execution was performed.
 Multiple async handlers in one hybrid image, async state writes
 via mailbox CAS, autonomous routing, complete hot-upgrade restore
 and performance validation remain incomplete.
+
+## One-CodeImage LLVM hybrid Actor profile
+
+The compiler now has a restricted hybrid project generator:
+
+```text
+ucellc actor-hybrid-llvm-generate source.cer ACTOR VERSION OUT_DIR
+ucellc actor-hybrid-llvm-build source.cer ACTOR VERSION OUT_DIR
+```
+
+It compiles one or more synchronous scalar Actor Handlers using the
+direct LLVM Actor CFG backend, and exactly one `async on` Handler
+using the typed LLVM continuation backend, then links both native
+object files into ONE GuestV1 + GuestAsyncV1 cdylib/CodeImage.
+The generated Rust bridge retains canonical state Schema, migration,
+GuestV1 and the read-only Async Actor snapshot frame protocol.
+Both ABI tables must match the same Actor type ID/schema version.
+
+The generated project emits `actor.ll`, `machine.ll`,
+`actor-async-contract.bin`, `build.rs`, `src/lib.rs`, state
+and synchronous message metadata. The release packager must
+place the contract at `metadata/actor-async-contract.bin`
+inside the Ed25519-signed ARB. The ReleaseManager now rejects
+metadata that does not match the schema or a compatible
+GuestAsyncV1 export BEFORE publishing the CodeImage.
+
+Current restrictions: only one async Handler per hybrid image,
+no automatic async dispatch from the ordinary synchronous
+wire MessageCatalog, no async state mutation/transaction CAS
+lowering, no general-purpose FFI, aggregate state or complete
+scheduler yield/resume. All work remains SOURCE ONLY:
+no compilation/tests/CI/benchmarks were run.
