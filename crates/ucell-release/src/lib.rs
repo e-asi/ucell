@@ -327,6 +327,24 @@ impl ReleaseManager{
    mailbox_capacity,budget,effect
   ).map_err(|e|Error::Async(format!("{e:?}")))
  }
+ /// Explicit message-to-async admission for a versioned Actor.
+ /// The Actor snapshot and release are captured under one ProgramCell
+ /// lock. This route does not block its scheduler worker, mutate Actor
+ /// state, or infer a new global default CodeImage. The signed directory
+ /// chooses the async Handler by the canonical message ID.
+ pub fn spawn_actor_async_message<F>(
+  &self,runtime:&Runtime,actor:&VersionedActorRef,message:&Value,
+  instance:u32,mailbox_capacity:usize,budget:u32,effect:F,
+ )->Result<AsyncSession,Error>
+ where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+  let ticket=actor.snapshot_ticket().map_err(Error::Guest)?;
+  let id=actor.id();
+  let handle=ActorHandle{slot:id.slot,generation:id.generation};
+  self.spawn_native_actor_snapshot(
+   runtime,ticket.release_id,handle,&ticket,message,
+   instance,mailbox_capacity,budget,effect
+  )
+ }
  /// Actor-local release identity, not global DEFAULT activation,
  /// is authoritative for an already-running Actor. A still-prepared
  /// old release can continue serving old Actors after a new default
