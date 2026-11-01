@@ -226,9 +226,10 @@ mod tests{
   ).unwrap();
   let WireGateAdmission::Prepared(intent)=gate.admit([2;32],&wire).unwrap()
    else{panic!("prepared state lost");};
-  let _dispatch=intent.mark_dispatched().unwrap();
+  let dispatch=intent.mark_dispatched().unwrap();
   assert!(matches!(gate.admit([2;32],&wire).unwrap(),
    WireGateAdmission::Uncertain));
+  drop(dispatch);
   drop(gate);
   std::fs::remove_file(path).unwrap();
  }
@@ -245,7 +246,7 @@ mod tests{
   let wire=packet(301);
   let WireGateAdmission::New(intent)=gate.admit([4;32],&wire).unwrap()
    else{panic!("new")};
-  let _dispatched=intent.mark_dispatched().unwrap();
+  let dispatched=intent.mark_dispatched().unwrap();
   assert!(matches!(gate.admit([4;32],&wire).unwrap(),
    WireGateAdmission::Uncertain));
   assert_eq!(gate.pending_reconciliation(),
@@ -255,6 +256,7 @@ mod tests{
    Err(WireGateError::Journal(ucell_inbox::Error::Conflict))));
   assert!(matches!(gate.admit([5;32],&wire),
    Err(WireGateError::Journal(ucell_inbox::Error::Conflict))));
+  drop(dispatched);
   drop(gate);
   std::fs::remove_file(&path).unwrap();
  }
