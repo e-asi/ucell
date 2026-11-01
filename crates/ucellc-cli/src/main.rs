@@ -23,6 +23,8 @@ fn usage()->String{
   ucellc actor-build input.cer ACTOR VERSION OUT_DIR
   ucellc actor-llvm-generate input.cer ACTOR VERSION OUT_DIR
   ucellc actor-llvm-build input.cer ACTOR VERSION OUT_DIR
+  ucellc actor-hybrid-llvm-generate input.cer ACTOR VERSION OUT_DIR
+  ucellc actor-hybrid-llvm-build input.cer ACTOR VERSION OUT_DIR
   ucellc async-generate input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
   ucellc async-build input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
   ucellc async-direct-generate input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
@@ -166,6 +168,39 @@ fn llvm_guest_project(input:&Path,qualified:&str,version:u32,output:&Path)->Resu
 /// native LLVM GuestAsyncV1 machine. No native Actor state pointer crosses
 /// the await; the Host must pin the specific signed CodeImage through
 /// every continuation and pending reply.
+/// One signed CodeImage with both GuestV1 and GuestAsyncV1 entry
+/// points, a sync Actor LLVM core and one native async Handler core.
+fn actor_hybrid_llvm_project(
+ input:&Path,actor:&str,version:u32,output:&Path
+)->Result<(),String>{
+ let ast=program(input)?;
+ let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize()
+  .map_err(|e|format!("ucell workspace root: {e}"))?;
+ let generated=ucellc_actor::hybrid_llvm::generate(&ast,actor,version,&root)
+  .map_err(|e|e.0)?;
+ fs::create_dir_all(output.join("src")).map_err(|e|e.to_string())?;
+ fs::write(output.join("Cargo.toml"),generated.generated.cargo_toml)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("src/lib.rs"),generated.generated.source)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("actor.ll"),generated.actor_llvm)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("machine.ll"),generated.async_llvm)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("build.rs"),generated.build_script)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("initial-state.bin"),generated.generated.initial_state)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("state-schema.txt"),generated.generated.schema_description)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("message-catalog.bin"),generated.generated.message_catalog)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("actor-async-contract.bin"),generated.async_contract)
+  .map_err(|e|e.to_string())?;
+ println!("generated hybrid LLVM Actor with one async Handler in {}",
+  output.display());
+ Ok(())
+}
 fn actor_async_llvm_project(
  input:&Path,qualified:&str,version:u32,output:&Path
 )->Result<(),String>{
@@ -216,6 +251,20 @@ fn go()->Result<(),String>{
    println!("compatible upgrade {} -> {}",result.old_version,result.new_version);
    for (id,name) in result.added_fields{println!("added field #{id}: {name}");}
    for name in result.added_handlers{println!("added handler: {name}");}
+  }
+  "actor-hybrid-llvm-generate"|"actor-hybrid-llvm-build"=>{
+   if args.len()!=6{return Err(usage());}
+   let version=args[4].parse::<u32>().map_err(|e|e.to_string())?;
+   let output=Path::new(&args[5]);
+   actor_hybrid_llvm_project(input,&args[3],version,output)?;
+   if op=="actor-hybrid-llvm-build"{
+    let status=Command::new("cargo").arg("build").arg("--release")
+     .arg("--manifest-path").arg(output.join("Cargo.toml"))
+     .status().map_err(|e|format!("cannot launch cargo: {e}"))?;
+    if !status.success(){
+     return Err(format!("hybrid native Actor build failed: {status}"));
+    }
+   }
   }
   "actor-async-llvm-generate"|"actor-async-llvm-build"=>{
    if args.len()!=6{return Err(usage());}
