@@ -852,6 +852,52 @@ mod tests {
     }
 
     #[test]
+    fn successful_reply_cancels_its_tracked_timeout_without_stale_timer_capacity(){
+        let ast=parse("async fn work()->i64 { let x:i64=await wait(); return x; }").unwrap();
+        let Item::Function(f)=&ast.items[0] else{panic!()};
+        let plan=Arc::new(lower(f).unwrap());
+        let runtime=Runtime::new(1,8).unwrap();
+        let timers=Arc::new(TimerService::start(2));
+        let (tx,rx)=mpsc::sync_channel(1);
+        let session=spawn(&runtime,Arc::new(CodeImage::new(71,[71u8;32],1,())),
+            plan,19,vec![],8,8,move |request,port|{
+                tx.send((request,port)).unwrap();
+            }).unwrap();
+        let (request,port)=rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let expired=Arc::new(AtomicBool::new(false));
+        port.schedule_tracked_timeout(&timers,request.request_id,
+            Duration::from_secs(3600),Arc::clone(&expired)).unwrap();
+        assert_eq!(timers.pending(),1);
+        port.reply(request.request_id,encode(&Value::I64(42)).unwrap()).unwrap();
+        assert_eq!(timers.pending(),0);
+        assert!(!expired.load(Ordering::Acquire));
+        assert_eq!(decode(&session.recv_timeout(Duration::from_secs(2)).unwrap()).unwrap(),
+                   Value::I64(42));
+    }
+    #[test]
+    fn parent_exit_event_cancels_await_and_detaches_subscription_at_terminal(){
+        let ast=parse("async fn work()->i64 { let x:i64=await never(); return x; }").unwrap();
+        let Item::Function(f)=&ast.items[0] else{panic!()};
+        let plan=Arc::new(lower(f).unwrap());
+        let runtime=Runtime::new(2,8).unwrap();
+        let parent=runtime.spawn(4,|_:(),_|ActorDecision::Continue).unwrap();
+        let (tx,rx)=mpsc::sync_channel(1);
+        let session=spawn(&runtime,Arc::new(CodeImage::new(72,[72u8;32],1,())),
+            plan,20,vec![],8,8,move |request,_port|{
+                tx.send(request).unwrap();
+            }).unwrap();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let subscription=parent.watch_exit_callback(
+            session.responder().cancel_on_parent_exit()
+        ).unwrap();
+        session.retain_parent_exit_link(Box::new(subscription));
+        assert!(parent.close());
+        assert!(matches!(session.recv_timeout(Duration::from_secs(2)),
+            Err(HostError::Step(_))));
+        let controls=session.responder.controls.clone();
+        assert!(controls.exit_links.lock().unwrap().is_empty());
+    }
+    #[test]
     fn suspended_frames_keep_typed_native_code_guard(){
         use ucell_lifecycle::{ResidencyRegistry,RetainReason};
         let registry = ResidencyRegistry::new();
