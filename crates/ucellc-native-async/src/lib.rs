@@ -6,6 +6,7 @@
 //! machine-code lowering or fully sound native ownership analysis.
 pub mod direct;
 pub mod llvm_guest;
+pub mod actor_llvm;
 use std::fmt::Write;
 use std::path::Path;
 use sha2::{Digest,Sha256};
