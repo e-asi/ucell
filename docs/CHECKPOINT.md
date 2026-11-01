@@ -1865,3 +1865,67 @@ This milestone is NOT a verified or production-ready implementation.
 - Source-only milestone, no compilation, tests, CI, performance
   measurements, sanitizer or executed native unload proof.
   Only existing feature/runtime-s0 development branch changed.
+
+## Unified signed Actor send / Wire ingress / bounded route pump (source-only)
+
+- Added `ReleaseManager::bind_actor(&VersionedActorRef)` and
+  `RoutedActorRef::send(Value)`: one explicit Host-facing
+  `send` API automatically classifies signed GuestV1 synchronous
+  vs GuestAsyncV1 asynchronous Handler IDs, preserving the
+  original bounded mailbox, StateTicket and release fences.
+  Legacy `VersionedActorRef::send` remains compatible and
+  synchronous; no silent background worker or auto session leak.
+- Added `RoutedActorRef::send_wire(WireEnvelope)` and
+  `ReleaseManager::route_actor_wire`: validated client Wire
+  arguments are normalized by `WireRegistry::adapt_to_guest`
+  against the Actor's exact schema/type. Routing then checks
+  the SAME original release ID again before enqueueing:
+  a concurrent migration during argument conversion refuses
+  admission instead of misrouting a transformed old message
+  to a new release. `RoutedWireMessage` includes the original
+  128-bit request_id, Handler ID and client schema version.
+  `WireRouteReject` preserves the original envelope.
+- Added `RoutedActorRef::send_packet(Vec<u8>)`: canonical wire
+  decoder validates format, frame bounds and SHA256 integrity
+  before signed routing. `WirePacketReject` retains the EXACT
+  inbound bytes on checksum/version/schema/mailbox failures;
+  it does NOT confer authentication or anti-replay protection.
+- New `ucell-release/src/actor_route_pump.rs`:
+  `ActorRoutePump` is a bounded Host-owned, explicitly-polled
+  ingress adapter. It holds synchronous mailbox receipts,
+  pending async snapshot tickets and active AsyncSession owners
+  under one in-flight capacity. `poll(max_steps)` visits
+  at most the specified number of entries round-robin without
+  waiting on a pending Effect, and emits typed `RouteCompletion`
+  events with original request_id/handler/client schema metadata.
+  It uses the existing bounded EffectHandle, shared TimerService,
+  admission-time deadlines and original CodeImage Callback pins.
+  Caller Drop of pump triggers existing routed session
+  cancel-on-drop behavior rather than orphaning native tasks.
+- Fixed `ReplyPort::schedule_tracked_timeout` registration race:
+  `ReplyPort::reply` publishes its accepted request ID before
+  registry cancellation. If the timer is scheduled after a
+  same-ID response was already admitted or the continuation
+  went terminal, the registrar cancels the newly scheduled
+  timer OUTSIDE the control mutex instead of leaving a
+  stale timer occupying capacity. Original request-id Frame
+  validation remains authoritative.
+- Regression source fixtures for exactly preserved Wire envelopes
+  and rejected raw packet bytes, checksum corruption, signed
+  sync/async dispatch, correlation ID retention, bounded pump
+  backpressure, round-robin sync completion, no-NativeCode
+  async start rejection and admission-permit refund. New timer
+  race source test covers reply-before-timer registration.
+- Technical guide `docs/unified-actor-send.md`; updated
+  `docs/async-actor-mailbox-cas.md`,
+  `docs/async-effect-execution.md` and
+  `docs/implementation-status.md`.
+- OPEN: transport-specific response encoding and authentication,
+  automatic `VersionedActorRef::send` redirection (deliberately
+  not changed), production Host event-loop wiring, durable
+  deduplicated external effects, .cer post-await state update
+  compilation, OS-I/O cancel/close, all Rust/LLVM/ABI/hot-upgrade
+  execution testing, memory and network performance acceptance.
+- As requested, no compilation, tests, CI, benchmark or new
+  branch was performed; only existing feature/runtime-s0
+  was updated and main remained unchanged.
