@@ -153,12 +153,19 @@ impl ProgramCell{
   }
   let mut cell=lock(&self.inner);
   let execution_version=cell.program.schema.version;
+  // A route selected by the Host must not be silently reinterpreted
+  // after a competing migration installs a new Actor CodeImage.
+  if let Inbound::ReleaseBoundRaw(expected,_)=inbound{
+   if cell.program.code.release_id!=*expected{
+    return Err(GuestError::Version);
+   }
+  }
   // Snapshot version and adapt the incoming message *under the very same*
   // exclusive cell lock that guards migrations and native handler execution.
   // A send racing with an upgrade is interpreted by the actual execution
   // version, never by the version observed by the sender.
   let fingerprint=match inbound{
-   Inbound::Raw(_)|Inbound::Commit(..)=>None,
+   Inbound::Raw(_)|Inbound::Commit(..)|Inbound::ReleaseBoundRaw(..)=>None,
    Inbound::Snapshot(..)=>unreachable!("Actor worker intercepts snapshot"),
    Inbound::Wire(wire,_) if wire.request_id==0=>None,
    Inbound::Wire(wire,_)=>{
@@ -177,7 +184,7 @@ impl ProgramCell{
    }
   };
   let message=match inbound{
-   Inbound::Raw(value)=>value.clone(),
+   Inbound::Raw(value)|Inbound::ReleaseBoundRaw(_,value)=>value.clone(),
    Inbound::Commit(..)=>unreachable!("handled under the Actor lock"),
    Inbound::Snapshot(..)=>unreachable!("Actor worker intercepts snapshot"),
    Inbound::Wire(wire,registry)=>registry.adapt_to_guest(
@@ -272,6 +279,9 @@ impl ProgramCell{
 }
 enum Inbound{
  Raw(Value),
+ /// Only execute if the Actor still uses the release selected by
+ /// the Host's signed routing directory when the mailbox turn runs.
+ ReleaseBoundRaw([u8;32],Value),
  Wire(WireEnvelope,Arc<WireRegistry>),
  Commit(StateTicket,Value),
  /// A queued state snapshot is ordered with regular Actor messages.
@@ -305,10 +315,10 @@ struct Envelope{
 fn raw_error(error:SendError<Envelope>)->SendError<Value>{
  let message=match error{
   SendError::Full(env)=>return SendError::Full(match env.message{
-   Inbound::Raw(value)=>value,Inbound::Wire(..)|Inbound::Commit(..)|Inbound::Snapshot(..)=>unreachable!("raw sender envelope")
+   Inbound::Raw(value)=>value,Inbound::Wire(..)|Inbound::Commit(..)|Inbound::Snapshot(..)|Inbound::ReleaseBoundRaw(..)=>unreachable!("raw sender envelope")
   }),
   SendError::Closed(env)=>return SendError::Closed(match env.message{
-   Inbound::Raw(value)=>value,Inbound::Wire(..)|Inbound::Commit(..)|Inbound::Snapshot(..)=>unreachable!("raw sender envelope")
+   Inbound::Raw(value)=>value,Inbound::Wire(..)|Inbound::Commit(..)|Inbound::Snapshot(..)|Inbound::ReleaseBoundRaw(..)=>unreachable!("raw sender envelope")
   }),
   SendError::RuntimeStopped(env)=>env.message,
  };
@@ -330,6 +340,28 @@ pub enum CallError{Full,Closed,Stopped,Timeout,Guest(GuestError)}
 /// Host-only, nonblocking one-shot reply to an Actor mailbox
 /// snapshot turn. The state and release identity are sampled in the
 /// SAME mailbox order as ordinary messages and CAS commits.
+/// Nonblocking confirmation of a release-bound synchronous
+/// message. A migration between routing and execution returns
+/// GuestError::Version instead of running the wrong Handler.
+pub struct BoundCallReceipt{
+ receiver:mpsc::Receiver<Result<Value,GuestError>>,
+}
+impl BoundCallReceipt{
+ pub fn try_result(&self)->Result<Option<Value>,CallError>{
+  match self.receiver.try_recv(){
+   Ok(value)=>value.map(Some).map_err(CallError::Guest),
+   Err(mpsc::TryRecvError::Empty)=>Ok(None),
+   Err(mpsc::TryRecvError::Disconnected)=>Err(CallError::Closed),
+  }
+ }
+ pub fn wait(self,timeout:Duration)->Result<Value,CallError>{
+  match self.receiver.recv_timeout(timeout){
+   Ok(value)=>value.map_err(CallError::Guest),
+   Err(mpsc::RecvTimeoutError::Timeout)=>Err(CallError::Timeout),
+   Err(mpsc::RecvTimeoutError::Disconnected)=>Err(CallError::Closed),
+  }
+ }
+}
 pub struct SnapshotReceipt{
  receiver:mpsc::Receiver<Result<StateTicket,GuestError>>,
 }
@@ -384,6 +416,19 @@ impl VersionedActorRef{
  pub fn snapshot(&self)->Result<Vec<u8>,GuestError>{self.cell.snapshot()}
  pub fn snapshot_ticket(&self)->Result<StateTicket,GuestError>{
   self.cell.snapshot_ticket()
+ }
+ /// Enqueue a release-bound synchronous call. The release check and
+ /// native execution occur together under ProgramCell's migration
+ /// mutex when this exact mailbox turn is reached.
+ pub fn submit_release_bound(
+  &self,expected:[u8;32],message:Value
+ )->Result<BoundCallReceipt,CallError>{
+  let (tx,rx)=mpsc::sync_channel(1);
+  self.address.try_send(Envelope{
+   message:Inbound::ReleaseBoundRaw(expected,message),
+   reply:Some(ReplySink::Channel(tx)),
+  }).map_err(Self::admission_error)?;
+  Ok(BoundCallReceipt{receiver:rx})
  }
  /// Enqueue a state snapshot as an Actor mailbox turn, preserving
  /// ordering relative to both synchronous messages and CAS commits.
@@ -786,6 +831,20 @@ mod tests{
   let fresh=WireEnvelope{request_id:10,..old};
   assert_eq!(actor.call_wire(fresh,wire_registry,Duration::from_secs(2)),
    Ok(Value::I64(8)));
+ }
+ #[test]
+ fn release_bound_sync_call_is_mailbox_ordered_and_never_crosses_upgrade(){
+  let runtime=Runtime::new(1,8).unwrap();
+  let actor=spawn(&runtime,32,program(1),
+   Value::Record(BTreeMap::from([(1,Value::I64(0))]))).unwrap();
+  let release=actor.snapshot_ticket().unwrap().release_id;
+  let call=actor.submit_release_bound(release,Value::I64(3)).unwrap();
+  assert_eq!(call.wait(Duration::from_secs(2)),Ok(Value::I64(3)));
+  actor.migrate_additive(program(2)).unwrap();
+  let old_call=actor.submit_release_bound(release,Value::I64(99)).unwrap();
+  assert_eq!(old_call.wait(Duration::from_secs(2)),
+   Err(CallError::Guest(GuestError::Version)));
+  assert_eq!(actor.call(Value::I64(1),Duration::from_secs(2)),Ok(Value::I64(4)));
  }
  #[test]
  fn mailbox_snapshot_command_follows_prior_messages_and_precedes_later_messages(){
