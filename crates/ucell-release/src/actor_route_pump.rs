@@ -186,7 +186,7 @@ mod tests{
     use ucell_app::{GuestProgram,spawn};
     use ucell_code_lifetime::CodeImage;
     use ucell_effects_executor::EffectExecutor;
-    use ucell_schema::{Field,Kind,Schema};
+    use ucell_schema::{Field,Kind,Schema,AsyncActorSnapshotContract,AsyncActorDirectory};
     use super::super::{ReleaseManager,Prepared,ReleaseInfo};
 
     #[test]
@@ -212,19 +212,29 @@ mod tests{
         let runtime=Runtime::new(1,8).unwrap();
         let actor=spawn(&runtime,8,Arc::clone(&program),
             Value::Record(BTreeMap::new())).unwrap();
-        releases.wire_registry.register(80,7,Schema{
-            type_id:80,version:1,fields:vec![
-                Field{id:1,name:"value".into(),kind:Kind::U64,
-                    default:None}
-            ]
-        }).unwrap();
+        for handler in [7,8]{
+            releases.wire_registry.register(80,handler,Schema{
+                type_id:80,version:1,fields:vec![
+                    Field{id:1,name:"value".into(),kind:Kind::U64,
+                        default:None}
+                ]
+            }).unwrap();
+        }
+        let directory=AsyncActorDirectory{handlers:vec![
+            AsyncActorSnapshotContract{
+                actor_type_id:80,schema_version:1,message_id:8,
+                qualified_handler:"Counter.Await".into(),
+                state_fields:vec![(1,Kind::U64)],
+                argument_types:vec![Kind::U64],
+            }
+        ]}.encode(&schema).unwrap();
         {
             let mut state=super::super::lock(&releases.state);
             state.active=Some(id);
             state.images.insert(id,Prepared{
                 info:ReleaseInfo{release_id:id,version:188,
                     release_counter:1,state_schema:1,active:true},
-                code,program,async_contract:None
+                code,program,async_contract:Some(directory)
             });
         }
         let mut executor=EffectExecutor::new(1,2).unwrap();
@@ -242,6 +252,9 @@ mod tests{
         let second=WireEnvelope{request_id:901,..first};
         let rejected=pump.send_wire(second.clone()).err().unwrap();
         assert_eq!(rejected.original,second);
+        let rejected_packet=ucell_wire::encode(&second).unwrap();
+        let rejected=pump.send_packet(rejected_packet.clone()).err().unwrap();
+        assert_eq!(rejected.original,rejected_packet);
         assert_eq!(pump.active(),1);
         let deadline=Instant::now()+Duration::from_secs(2);
         loop{
@@ -255,6 +268,29 @@ mod tests{
             std::thread::yield_now();
         }
         assert_eq!(pump.active(),0);
+        // Same pump also recognizes a signed Async Handler, then
+        // handles a NativeCode-less test fixture as a reported START
+        // error; it must refund the reserved continuation credit.
+        let async_wire=WireEnvelope{
+            actor_type_id:80,schema_version:1,handler_id:8,request_id:902,
+            arguments:Value::Record(BTreeMap::from([
+                (1,Value::U64(3))
+            ])),
+        };
+        pump.send_wire(async_wire).unwrap();
+        let deadline=Instant::now()+Duration::from_secs(2);
+        loop{
+            if let Some(event)=pump.poll(1).into_iter().next(){
+                assert_eq!(event.request_id,902);
+                assert!(matches!(event.outcome,
+                    Err(RouteCompletionError::Start(_))));
+                break;
+            }
+            assert!(Instant::now()<deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(pump.active(),0);
+        assert_eq!(releases.actor_async_stats().active,0);
         executor.shutdown();
         drop(pump); // release borrowed ReleaseManager/Runtime first
         drop(actor);
