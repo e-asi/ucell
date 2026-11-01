@@ -31,6 +31,8 @@ pub mod actor_router;
 pub use actor_router::{RoutedActorMessage,PendingAsyncRoute,RouteReject};
 pub mod async_admission;
 pub use async_admission::{AsyncAdmission,AsyncPermit,AdmissionError,AdmissionStats};
+pub mod effect_admission;
+pub use effect_admission::{EffectAdmission,EffectPermit,EffectLimitError,EffectStats};
 
 /// Accept exclusively metadata from a cryptographically VerifiedBundle.
 /// Caller MUST verify signature, rollback floor and target before this
@@ -144,6 +146,7 @@ pub struct ReleaseManager{
  target:String,
  max_retained:usize,
  async_admission:AsyncAdmission,
+ effect_admission:EffectAdmission,
  state:Mutex<State>,
 }
 impl ReleaseManager{
@@ -174,6 +177,8 @@ impl ReleaseManager{
    cache,counter,lifetimes:ResidencyRegistry::new(),
    wire_registry:Arc::new(WireRegistry::new()),keys,target,max_retained,
    async_admission,
+   effect_admission:EffectAdmission::new(4096,64)
+    .expect("nonzero native Actor Effect limits"),
    state:Mutex::new(State{
     highest_release_counter:lower_bound,active:None,
     images:BTreeMap::new(),catalogs:Vec::new(),
@@ -190,6 +195,17 @@ impl ReleaseManager{
  }
  pub fn actor_async_stats(&self)->AdmissionStats{
   self.async_admission.stats()
+ }
+ /// Limits count queued and running blocking Effect callbacks admitted
+ /// through the signed Actor offload path. A callback that launches
+ /// detached I/O must independently account for that external lifetime.
+ pub fn set_actor_effect_limits(
+  &self,max_global:usize,max_per_actor:usize
+ )->Result<(),EffectLimitError>{
+  self.effect_admission.set_limits(max_global,max_per_actor)
+ }
+ pub fn actor_effect_stats(&self)->EffectStats{
+  self.effect_admission.stats()
  }
  /// Verification happens before native images are written to the staging
  /// directory. OS loading *may execute library constructors*, so the signer
