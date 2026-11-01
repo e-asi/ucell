@@ -7,7 +7,7 @@ use std::collections::{BTreeMap,HashMap};
 use std::path::Path;
 use std::sync::{Arc,Mutex,MutexGuard};
 use ed25519_dalek::VerifyingKey;
-use ucell_app::{GuestError,GuestProgram,VersionedActorRef};
+use ucell_app::{GuestError,GuestProgram,StateTicket,VersionedActorRef};
 use ucell_arb::verify;
 use ucell_cache::ImageCache;
 use ucell_code_lifetime::CodeImage;
@@ -15,7 +15,7 @@ use ucell_counter::CounterJournal;
 use ucell_lifecycle::{
  ImagePin,ResidencyRegistry,RetainReason,RetentionReport,CallbackId,CallbackRegistry
 };
-use ucell_schema::{Schema,Value};
+use ucell_schema::{Schema,Value,decode};
 use ucell_runtime::Runtime;
 use ucell_inbox::{ActorKey,DurableInbox};
 use ucell_abi::ActorHandle;
@@ -268,6 +268,46 @@ impl ReleaseManager{
   };
   ucell_async_host::spawn_pinned(runtime,pin,plan,instance,arguments,
    mailbox_capacity,budget,effect
+  ).map_err(|e|Error::Async(format!("{e:?}")))
+ }
+ /// Spawn a read-only, LLVM-native Actor async Handler from an
+ /// atomic Actor StateTicket and a release-attached snapshot manifest.
+ ///
+ /// Both the current active release AND the Actor snapshot ticket must
+ /// identify this exact release. This is intentional fail-closed
+ /// behavior: one must not bind an Actor state taken from old code to
+ /// the new release just because its schema version happens to match.
+ /// A successfully spawned continuation retains its original
+ /// Continuation-classified ImagePin through await/reply/cancel.
+ ///
+ /// The caller must authenticate `signed_contract` as part of the SAME
+ /// signed release artifact; a free-floating manifest is not trusted
+ /// solely because its schema and type IDs happen to match.
+ pub fn spawn_native_actor_snapshot<F>(
+  &self,runtime:&Runtime,id:[u8;32],actor:ActorHandle,
+  ticket:&StateTicket,signed_contract:&[u8],
+  message:&Value,instance:u32,mailbox_capacity:usize,budget:u32,effect:F,
+ )->Result<AsyncSession,Error>
+ where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+  let (pin,schema)={
+   let state=lock(&self.state);
+   if state.active!=Some(id){return Err(Error::NotActive);}
+   let entry=state.images.get(&id).ok_or(Error::NotPrepared)?;
+   let schema=entry.program.schema.clone();
+   if ticket.release_id!=id||
+      ticket.actor_type_id!=schema.type_id||
+      ticket.schema_version!=schema.version{
+    return Err(Error::Async("Actor state ticket release/type/schema mismatch".into()));
+   }
+   let pin=self.lifetimes.pin(id,RetainReason::Continuation)
+    .map_err(|e|Error::Lifecycle(format!("{e:?}")))?;
+   (pin,schema)
+  };
+  let snapshot=decode(&ticket.snapshot)
+   .map_err(|e|Error::Async(format!("Actor snapshot ticket decode: {e:?}")))?;
+  ucell_async_host::spawn_native_actor_snapshot_pinned(
+   runtime,pin,actor,signed_contract,&schema,instance,
+   &snapshot,message,mailbox_capacity,budget,effect
   ).map_err(|e|Error::Async(format!("{e:?}")))
  }
  /// Start a native serialized-frame continuation from the currently active
