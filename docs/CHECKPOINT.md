@@ -1976,9 +1976,12 @@ This milestone is NOT a verified or production-ready implementation.
   transaction with external databases/providers.
 - Added `ucell-release/src/durable_route_pump.rs`:
   optional `DurableActorRoutePump` couples the fsync gate to the
-  existing bounded route pump. Capacity checks occur before
-  journaling; malformed raw packets are rejected before any
-  intent log. For accepted new requests, fsync IntentLogged
+  existing bounded route pump. Capacity checks, exact original
+  signed PREPARED CodeImage/type/schema admission, and typed
+  WireRegistry request adaptation are performed BEFORE any
+  journal fsync. Unregistered/incompatible packet types cannot
+  poison the durable uncertainty log. For accepted new requests,
+  fsync IntentLogged
   always precedes Actor mailbox admission. A later mailbox
   rejection is conservatively Uncertain, not silently retried.
   Only a known successful Actor outcome can be completed in the
