@@ -2,17 +2,17 @@
 //! native Async Handler messages. The pump never blocks an Actor worker,
 //! executes a network callback inline, or creates a background thread.
 //! Its poll budget bounds how much Host control work occurs per turn.
-use std::collections::VecDeque;
+use std::collections::{VecDeque,HashSet};
 use std::sync::Arc;
 use std::time::Duration;
-use ucell_app::{BoundCallReceipt,CallError};
+use ucell_app::{BoundCallReceipt,CallError,GuestError};
 use ucell_async_host::{AsyncSession,HostError,ReplyPort};
 use ucell_async_vm::AwaitRequest;
 use ucell_effects_executor::EffectHandle;
 use ucell_runtime::Runtime;
 use ucell_schema::{Value,decode,Error as SchemaError};
 use ucell_timer::TimerService;
-use ucell_wire::WireEnvelope;
+use ucell_wire::{WireEnvelope,WireResponse,ResponseStatus,ResponseError};
 use super::{
     actor_router::{RoutedActorRef,RoutedActorMessage,PendingAsyncRoute,
         WireRouteReject,WirePacketReject},
@@ -28,10 +28,49 @@ pub enum RouteCompletionError{
 }
 #[derive(Debug)]
 pub struct RouteCompletion{
+    pub actor_type_id:u128,
     pub request_id:u128,
     pub handler_id:u32,
     pub client_schema_version:u32,
     pub outcome:Result<Value,RouteCompletionError>,
+}
+impl RouteCompletion{
+    /// Public error mapping is intentionally stable and information-
+    /// minimal. Private native/Host diagnostics belong in server logs,
+    /// NOT in untrusted wire response payloads.
+    pub fn into_wire_response(self)->WireResponse{
+        let (status,value)=match self.outcome{
+            Ok(value)=>(ResponseStatus::Ok,value),
+            Err(RouteCompletionError::Sync(CallError::Full))|
+            Err(RouteCompletionError::Native(HostError::MailboxFull|
+                HostError::EffectQueueFull))=>(ResponseStatus::Overloaded,Value::Null),
+            Err(RouteCompletionError::Sync(CallError::Guest(
+                GuestError::Version|GuestError::StateConflict|
+                GuestError::ReplayConflict|GuestError::ReplayResultUnavailable
+            )))=>(ResponseStatus::Conflict,Value::Null),
+            Err(RouteCompletionError::Sync(CallError::Guest(GuestError::Rejected)))=>
+                (ResponseStatus::Rejected,Value::Null),
+            Err(RouteCompletionError::Sync(CallError::Closed|
+                CallError::Stopped|CallError::Timeout))|
+            Err(RouteCompletionError::Native(HostError::ActorClosed|
+                HostError::RuntimeStopped|HostError::CompletionTimeout))=>
+                (ResponseStatus::Cancelled,Value::Null),
+            Err(_)=>(ResponseStatus::Internal,Value::Null),
+        };
+        WireResponse{
+            actor_type_id:self.actor_type_id,
+            client_schema_version:self.client_schema_version,
+            handler_id:self.handler_id,request_id:self.request_id,
+            status,value
+        }
+    }
+}
+/// Each completed request owns either a canonical wire frame or a
+/// bounded response-encoding failure, with its correlation ID intact.
+/// The caller is responsible for transport framing and backpressure.
+pub struct EncodedRouteCompletion{
+    pub request_id:u128,
+    pub encoded:Result<Vec<u8>,ResponseError>,
 }
 enum InFlightState{
     Sync(BoundCallReceipt),
@@ -39,6 +78,7 @@ enum InFlightState{
     Native(AsyncSession),
 }
 struct InFlight{
+    actor_type_id:u128,
     request_id:u128,
     handler_id:u32,
     client_schema_version:u32,
@@ -60,6 +100,9 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
     reductions_per_turn:u32,
     capacity:usize,
     inflight:VecDeque<InFlight>,
+    /// Only in-flight request IDs: this is a local duplicate guard,
+    /// NOT persistent exactly-once/durable replay protection.
+    pending_ids:HashSet<u128>,
 }
 impl<'a,F> ActorRoutePump<'a,F>
 where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
@@ -77,6 +120,7 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
             sender,runtime,effects,timers,effect:Arc::new(effect),
             timeout,continuation_mailbox,reductions_per_turn,
             capacity,inflight:VecDeque::new(),
+            pending_ids:HashSet::new(),
         })
     }
     pub fn active(&self)->usize{self.inflight.len()}
@@ -88,6 +132,13 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
             return Err(WireRouteReject{
                 reason:Error::Async("Actor route pump at capacity".into()),
                 original:wire
+            });
+        }
+        if self.pending_ids.contains(&wire.request_id){
+            return Err(WireRouteReject{
+                reason:Error::Async(
+                    "duplicate in-flight Actor wire request_id".into()
+                ),original:wire
             });
         }
         let route=self.sender.send_wire(wire)?;
@@ -102,16 +153,25 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
                 original:packet
             });
         }
-        let route=self.sender.send_packet(packet)?;
-        self.push(route);
-        Ok(())
+        // Parse once, then use the same checked wire admission as
+        // send_wire. Any failure preserves EXACT original packet bytes.
+        let wire=ucell_wire::decode(&packet).map_err(|e|WirePacketReject{
+            reason:Error::Wire(format!("wire decode: {e:?}")),
+            original:packet.clone(),
+        })?;
+        self.send_wire(wire).map_err(|rejection|WirePacketReject{
+            reason:rejection.reason,original:packet
+        })
     }
     fn push(&mut self,route:super::RoutedWireMessage){
+        // No in-flight duplicate has survived the caller's check.
+        self.pending_ids.insert(route.request_id);
         let state=match route.route{
             RoutedActorMessage::Synchronous(receipt)=>InFlightState::Sync(receipt),
             RoutedActorMessage::Asynchronous(pending)=>InFlightState::Admission(pending),
         };
         self.inflight.push_back(InFlight{
+            actor_type_id:route.actor_type_id,
             request_id:route.request_id,handler_id:route.handler_id,
             client_schema_version:route.client_schema_version,state
         });
@@ -164,13 +224,28 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
                 item.state=state;
                 self.inflight.push_back(item);
             }else if let Some(outcome)=completed{
+                self.pending_ids.remove(&item.request_id);
                 done.push(RouteCompletion{
+                    actor_type_id:item.actor_type_id,
                     request_id:item.request_id,handler_id:item.handler_id,
                     client_schema_version:item.client_schema_version,outcome,
                 });
             }
         }
         done
+    }
+    /// Turn up to max_steps completed requests into canonical Actor
+    /// response frames. The Host sends these bytes over its authenticated
+    /// transport; an oversized result returns ResponseError::TooLarge
+    /// rather than emitting an invalid/truncated response frame.
+    pub fn poll_frames(&mut self,max_steps:usize)->Vec<EncodedRouteCompletion>{
+        self.poll(max_steps).into_iter().map(|result|{
+            let id=result.request_id;
+            EncodedRouteCompletion{
+                request_id:id,
+                encoded:ucell_wire::response::encode(&result.into_wire_response())
+            }
+        }).collect()
     }
     fn sender_releases(&self)->&super::ReleaseManager{
         self.sender.releases()
