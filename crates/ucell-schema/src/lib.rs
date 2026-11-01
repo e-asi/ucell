@@ -1,6 +1,8 @@
 //! Canonical, bounded, platform-independent Actor state and wire values.
 //! This is a provisional schema representation; it is not the frozen ARB wire ABI.
 use std::collections::BTreeMap;
+pub mod async_snapshot;
+pub use async_snapshot::AsyncActorSnapshotContract;
 
 pub const MAX_DEPTH: usize = 32;
 pub const MAX_FIELDS: usize = 4096;
