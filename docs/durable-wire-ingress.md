@@ -92,6 +92,75 @@ requires a reconciliation or manually classifying no-dispatch errors.
 Never optimistically move `mark_dispatched` after the Actor send
 without a transactional operation claiming protocol.
 
+## Optional bounded DurableActorRoutePump
+
+`DurableActorRoutePump` is an opt-in integration of the already
+bounded `ActorRoutePump` and `DurableWireGate`. The Host provides
+its authenticated stable `ActorKey`, private `DurableInbox`,
+signed `ReleaseManager`, Actor, Effect worker handle and TimerService.
+
+```rust
+let gate = DurableWireGate::new(
+    std::sync::Arc::new(DurableInbox::open(&journal_path)?),
+    ActorKey { durable_id: stable_actor_id, incarnation: epoch },
+)?;
+let sender = releases.bind_actor(&actor);
+let mut pump = DurableActorRoutePump::new(
+    sender, gate, &runtime, effect_pool.handle(), timers.clone(),
+    |request, reply_port| {
+        // Authenticated, bounded Host Effect adapter.
+    },
+    256, Duration::from_secs(5), 16, 8,
+)?;
+match pump.send_packet(packet)? {
+    DurableIngress::Admitted => {
+        // Drive poll(max_steps) in the Host event loop.
+    }
+    DurableIngress::Replay(original_response) => {
+        // Send EXACT durable response bytes; do not re-execute.
+    }
+    DurableIngress::Uncertain => {
+        // Do NOT execute; reconcile with the provider.
+    }
+}
+for outcome in pump.poll(64) {
+    match outcome {
+        DurableResult::Replied { request_id, packet } => {
+            // Journal fsync has completed; send packet to client.
+        }
+        DurableResult::Uncertain { request_id } => {
+            // No automatic retry, including after an Effect error.
+        }
+    }
+}
+```
+
+Capacity checks happen BEFORE journaling; a saturated pump returns
+`DurableIngressError::Full` with the original envelope or bytes,
+and is therefore safe to retry when capacity becomes available.
+Malformed network frames return `DurableIngressError::Wire` before
+creating a durable intent.
+
+For an otherwise admissible new request, the pump fsyncs
+`IntentLogged` BEFORE posting it to the Actor mailbox. If mailbox
+admission then fails, it returns `DispatchUncertain` and retains
+the durable uncertain state for later reconciliation. This may
+conservatively fence a request that never reached the Actor.
+The operation MUST NOT be automatically repeated.
+
+A known successful Actor result is converted to `WireResponse`
+and written to the original journal BEFORE the pump exposes its
+response packet. Any failed execution or failed journal completion
+becomes `DurableResult::Uncertain`; external Effect failures may
+have partially executed and must not be committed as proof that
+nothing happened.
+
+This integration is **not** a multi-resource transaction between
+the durable journal, Actor state and outside databases. Long-lived
+servers need bounded log rotation, safe recovery processing, and
+provider-level idempotency. `DurableActorRoutePump` does not spawn a
+background progress worker and does not modify legacy ActorRef::send.
+
 ## Limits and boundaries
 
 - A committed WireResponse does not prove the external database,
@@ -112,9 +181,11 @@ without a transactional operation claiming protocol.
   journal frame or response envelope may exceed the journal's
   payload limit; reject it rather than silently omitting a
   durable record.
-- No automatic network sending or Host ActorRoutePump dispatch is
-  implied by constructing a gate or a prepared intent.
-- Rust build, tests, fsync fault injection, cross-process restart,
+- Constructing a bare gate alone does not enqueue an Actor message.
+  The optional DurableActorRoutePump explicitly integrates it
+  with the bounded Host sender; external network reply transmission
+  remains the caller's responsibility.
+- Rust build, tests, fsync fault injection, multi-process recovery,
   Actor state reconciliation and performance benchmarks are not yet
   executed.
 
