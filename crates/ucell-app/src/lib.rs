@@ -412,6 +412,10 @@ impl CommitReceipt{
 }
 impl VersionedActorRef{
  pub fn id(&self)->ActorId{self.address.id()}
+ /// Read mailbox termination state without waiting on an Actor turn
+ /// or taking the state migration lock. Host Effect workers use this
+ /// before starting a queued external request on behalf of the Actor.
+ pub fn is_closed(&self)->bool{self.address.status().closed}
  pub fn version(&self)->u64{self.cell.version()}
  pub fn snapshot(&self)->Result<Vec<u8>,GuestError>{self.cell.snapshot()}
  pub fn snapshot_ticket(&self)->Result<StateTicket,GuestError>{
