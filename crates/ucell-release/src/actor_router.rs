@@ -81,6 +81,19 @@ impl<'a> RoutedActorRef<'a>{
     ->Result<RoutedWireMessage,WireRouteReject>{
         self.releases.route_actor_wire(&self.actor,wire)
     }
+    /// Network ingress convenience. Both decoding failures and Actor
+    /// mailbox backpressure retain the EXACT original frame bytes
+    /// instead of reconstructing a possibly different wire packet.
+    pub fn send_packet(&self,packet:Vec<u8>)
+    ->Result<RoutedWireMessage,WirePacketReject>{
+        let wire=ucell_wire::decode(&packet).map_err(|e|WirePacketReject{
+            reason:Error::Wire(format!("wire decode: {e:?}")),
+            original:packet.clone(),
+        })?;
+        self.send_wire(wire).map_err(|rejection|WirePacketReject{
+            reason:rejection.reason,original:packet,
+        })
+    }
 }
 pub struct RoutedWireMessage{
     pub request_id:u128,
@@ -91,6 +104,19 @@ pub struct RoutedWireMessage{
 pub struct WireRouteReject{
     pub reason:Error,
     pub original:WireEnvelope,
+}
+/// Preserve exact ingress bytes across decode, schema, release-fence
+/// and mailbox-admission failures. The caller chooses retry/overload;
+/// the Runtime never silently retries a possibly accepted send.
+pub struct WirePacketReject{
+    pub reason:Error,
+    pub original:Vec<u8>,
+}
+impl std::fmt::Debug for WirePacketReject{
+ fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+  f.debug_struct("WirePacketReject").field("reason",&self.reason)
+    .field("frame_len",&self.original.len()).finish()
+ }
 }
 impl std::fmt::Debug for WireRouteReject{
  fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
@@ -616,6 +642,16 @@ mod tests{
                 (1,Value::U64(3))
             ])),
         };
+        let packet=ucell_wire::encode(&wire).unwrap();
+        let corrupted={
+            let mut bytes=packet.clone();
+            let index=bytes.len()-1;
+            bytes[index]^=1;
+            bytes
+        };
+        let rejected=sender.send_packet(corrupted.clone()).err()
+            .expect("corrupted packet rejected before Actor mailbox");
+        assert_eq!(rejected.original,corrupted);
         let RoutedWireMessage{request_id,route,..}=sender.send_wire(wire.clone()).unwrap();
         assert_eq!(request_id,601);
         let mut pending=match route{
@@ -624,6 +660,15 @@ mod tests{
         };
         assert_eq!(pending.message(),&message);
         pending.cancel_pending().unwrap();
+        let bytes=ucell_wire::encode(&wire).unwrap();
+        let routed=sender.send_packet(bytes).unwrap();
+        assert_eq!(routed.request_id,601);
+        let mut received=match routed.route{
+            RoutedActorMessage::Asynchronous(p)=>p,
+            RoutedActorMessage::Synchronous(_)=>panic!("wire packet route"),
+        };
+        assert_eq!(received.message(),&message);
+        received.cancel_pending().unwrap();
         let forged=WireEnvelope{actor_type_id:99,..wire.clone()};
         let error=sender.send_wire(forged.clone()).err()
             .expect("wire actor type mismatch must fail");
