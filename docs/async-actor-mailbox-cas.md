@@ -108,6 +108,34 @@ external effects. Exactly-once external I/O still requires the
 existing durable inbox/effect protocol and idempotent provider
 operations. No automatic conflict retry/merge is performed.
 
+## Crash-safe async instance allocation and admission credits
+
+`ReleaseManager::route_actor_message` now reserves a nonzero native
+async instance ID and a bounded credit **before** queuing the
+Actor mailbox snapshot. Reservations count both waiting
+`PendingAsyncRoute` objects and running native continuations.
+
+The default limits are 1024 global and 32 per Actor; configure with
+`set_actor_async_limits`. A full pool returns a `RouteReject`
+containing the original canonical message, without starting a new
+await or guessing an ID. Call `PendingAsyncRoute::instance()`
+while the route is pending, or use the allocated start methods
+to avoid passing IDs entirely.
+
+Native IDs are reserved in durable 4096-ID blocks using a separate
+private `CounterJournal`. Unused IDs are skipped after restart
+rather than reused. The namespace is single-process and is NOT
+yet safe against disk rollback or multi-process cluster reuse.
+
+Pending routes support `cancel_pending()`. After native start,
+the quota is held by the AsyncHost callback's lifetime, and
+signed routed sessions enable best-effort cancel-on-drop.
+Cancellation request does not imply effect rollback, terminal
+cleanup or early quota release.
+
+See `docs/async-instance-quota.md` for the persistent ID,
+quota, cancellation and remaining multi-node fencing contract.
+
 ## Open items
 
 - Automatic routing on ordinary Actor `send()` and all
@@ -116,8 +144,9 @@ operations. No automatic conflict retry/merge is performed.
   deadline enforcement and admission counters.
 - First-class `.cer` syntax for transactional post-await state
   updates and compiler-generated candidate builders.
-- Release-stable, persistent async instance ID allocation and
-  coordinated cancellation after Actor termination/migration.
+- Cluster-safe instance namespace/epoch fencing, active effect
+  deadlines and coordinated cancellation after Actor termination
+  or migration (single-process durable ID blocks now exist).
 - End-to-end build and tests: LLVM IR validity, ABI compatibility,
   native frame routing, real rollback and race stress, ASAN/TSAN,
   DSO hot unload and performance compared with Erlang/OTP.
