@@ -912,6 +912,53 @@ mod tests {
         assert!(controls.exit_links.lock().unwrap().is_empty());
     }
     #[test]
+    fn force_closed_private_continuation_cleans_up_timer_and_parent_subscription(){
+        let ast=parse("async fn work()->i64 { let x:i64=await wait(); return x; }").unwrap();
+        let Item::Function(f)=&ast.items[0] else{panic!()};
+        let plan=Arc::new(lower(f).unwrap());
+        let runtime=Runtime::new(2,8).unwrap();
+        let timers=Arc::new(TimerService::start(2));
+        let parent=runtime.spawn(2,|_:(),_|ActorDecision::Continue).unwrap();
+        let (tx,rx)=mpsc::sync_channel(1);
+        let session=spawn(&runtime,Arc::new(CodeImage::new(75,[75u8;32],1,())),
+            plan,22,vec![],8,8,move |request,port|{
+                tx.send((request,port)).unwrap();
+            }).unwrap();
+        let (request,port)=rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let subscribed=parent.watch_exit_callback(
+            session.responder().cancel_on_parent_exit()
+        ).unwrap();
+        session.retain_parent_exit_link(Box::new(subscribed));
+        port.schedule_tracked_timeout(&timers,request.request_id,
+            Duration::from_secs(3600),Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(timers.pending(),1);
+        assert!(session.responder.address.close());
+        assert_eq!(timers.pending(),0);
+        assert!(session.responder.controls.exit_links.lock().unwrap().is_empty());
+        assert!(parent.close());
+    }
+    #[test]
+    fn parent_already_exited_fires_immediate_cancellation_hook(){
+        let ast=parse("async fn work()->i64 { let x:i64=await wait(); return x; }").unwrap();
+        let Item::Function(f)=&ast.items[0] else{panic!()};
+        let plan=Arc::new(lower(f).unwrap());
+        let runtime=Runtime::new(2,8).unwrap();
+        let parent=runtime.spawn(2,|_:(),_|ActorDecision::Continue).unwrap();
+        assert!(parent.close());
+        let (tx,rx)=mpsc::sync_channel(1);
+        let session=spawn(&runtime,Arc::new(CodeImage::new(76,[76u8;32],1,())),
+            plan,23,vec![],8,8,move |request,_port|{
+                tx.send(request).unwrap();
+            }).unwrap();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let link=parent.watch_exit_callback(
+            session.responder().cancel_on_parent_exit()
+        ).unwrap();
+        session.retain_parent_exit_link(Box::new(link));
+        assert!(matches!(session.recv_timeout(Duration::from_secs(2)),
+            Err(HostError::Step(_))));
+    }
+    #[test]
     fn suspended_frames_keep_typed_native_code_guard(){
         use ucell_lifecycle::{ResidencyRegistry,RetainReason};
         let registry = ResidencyRegistry::new();
