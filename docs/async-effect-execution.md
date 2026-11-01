@@ -174,3 +174,15 @@ backend. A forced continuation close does not forcibly destroy that
 worker's independent Callback pin. As with other steps in this
 project, these new paths have only regression SOURCE, no executed
 acceptance tests.
+
+## Concurrent reply and timer-registration barrier
+
+`ReplyPort::reply` now records the exact request ID of an accepted
+reply before removing its tracked TimerId. If timer scheduling races
+with that acknowledgement, the insertion path checks the reply
+identity/terminal flag under the registry lock and cancels the just
+scheduled timer without retaining an obsolete entry. Timer callback
+destruction is always outside the control mutex to allow reentrant
+native Drop glue. The continuation still checks request IDs when
+processing queued responses; the control registry is not a substitute
+for Frame-level event validation.
