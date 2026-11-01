@@ -158,3 +158,15 @@ native Effect callbacks. See `docs/async-effect-execution.md` for
 global/per-Actor Effect quotas, bounded worker-pool scheduling,
 admission-time deadlines, old CodeImage Callback pinning, parent
 Actor close checks, and limits of best-effort cancellation.
+
+## Parent exit-linked cancellation and stale timer cleanup
+
+Routed AsyncSessions now register detachable Actor-exit callbacks
+against the ORIGINAL parent Actor's quiescent-exit barrier. They
+issue a nonblocking Cancel to the child continuation on parent
+shutdown, with private-child close fallback for saturated mailboxes.
+Each continuation drops its subscription on terminal cleanup,
+including forced child closure. Replies admitted to the continuation
+also cancel their corresponding tracked TimerId; an already-running
+timer event can race but is rejected by the Frame request-ID fence.
+See `docs/async-effect-execution.md` for full semantics.
