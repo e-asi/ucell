@@ -20,6 +20,7 @@ use std::time::Duration;
 use ucell_schema::{
     AsyncActorDirectory,AsyncActorSnapshotContract,Value
 };
+use ucell_wire::WireEnvelope;
 use super::{Error,ReleaseManager,AsyncCommitSession,AsyncPermit};
 
 /// Parent-linked native sessions must have a detachable exit watch.
@@ -54,6 +55,48 @@ pub enum RoutedActorMessage{
     Synchronous(BoundCallReceipt),
     /// Async snapshot was queued; poll from a dedicated Host worker.
     Asynchronous(PendingAsyncRoute),
+}
+/// Host-facing ActorRef: a single `send()` entry automatically selects
+/// synchronous or asynchronous execution by the SIGNED prepared release
+/// method directory, never by untrusted message names.
+///
+/// This facade does not alter legacy VersionedActorRef::send semantics.
+/// Callers must retain the returned receipt/route and poll it; there
+/// is no hidden background worker or unbounded internal queue.
+#[derive(Clone)]
+pub struct RoutedActorRef<'a>{
+    releases:&'a ReleaseManager,
+    actor:VersionedActorRef,
+}
+impl<'a> RoutedActorRef<'a>{
+    pub fn actor(&self)->&VersionedActorRef{&self.actor}
+    pub fn send(&self,message:Value)
+    ->Result<RoutedActorMessage,RouteReject>{
+        self.releases.route_actor_message(&self.actor,message)
+    }
+    /// Decode and adapt a client wire message under its original
+    /// Actor release, preserving request_id for response correlation.
+    /// Mailbox-full errors return the original WireEnvelope unchanged.
+    pub fn send_wire(&self,wire:WireEnvelope)
+    ->Result<RoutedWireMessage,WireRouteReject>{
+        self.releases.route_actor_wire(&self.actor,wire)
+    }
+}
+pub struct RoutedWireMessage{
+    pub request_id:u128,
+    pub handler_id:u32,
+    pub client_schema_version:u32,
+    pub route:RoutedActorMessage,
+}
+pub struct WireRouteReject{
+    pub reason:Error,
+    pub original:WireEnvelope,
+}
+impl std::fmt::Debug for WireRouteReject{
+ fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+  f.debug_struct("WireRouteReject").field("reason",&self.reason)
+    .field("original",&self.original).finish()
+ }
 }
 /// An Async Actor snapshot admission is NOT the native continuation
 /// itself. Poll after the mailbox has serialized earlier messages,
@@ -350,6 +393,40 @@ fn is_async_method(metadata:Option<&[u8]>,message:&Value)->Result<bool,Error>{
     Ok(single.message_id==method)
 }
 impl ReleaseManager{
+    /// Bind the normal Host message sender to one Actor; the same
+    /// `send` API covers both GuestV1 and signed GuestAsyncV1 routes.
+    pub fn bind_actor<'a>(&'a self,actor:&VersionedActorRef)->RoutedActorRef<'a>{
+        RoutedActorRef{releases:self,actor:actor.clone()}
+    }
+    /// Versioned wire ingress: never silently label an adapted message
+    /// with a different Actor release if migration races conversion.
+    pub fn route_actor_wire(
+        &self,actor:&VersionedActorRef,wire:WireEnvelope
+    )->Result<RoutedWireMessage,WireRouteReject>{
+        let ticket=actor.snapshot_ticket().map_err(|reason|WireRouteReject{
+            reason:Error::Guest(reason),original:wire.clone(),
+        })?;
+        let release=ticket.release_id;
+        let canonical=self.wire_registry.adapt_to_guest(
+            &wire,ticket.schema_version,ticket.actor_type_id
+        ).map_err(|reason|WireRouteReject{
+            reason:Error::Wire(format!("{reason:?}")),original:wire.clone(),
+        })?;
+        // Re-snapshot and fence EXACT release identity after adaptation.
+        // A migration between wire decode and mailbox enqueue must
+        // result in an explicit rejection, not a wrong-version call.
+        let route=self.route_actor_message_fenced(
+            actor,canonical,Some(release)
+        ).map_err(|rejection|WireRouteReject{
+            reason:rejection.reason,original:wire.clone(),
+        })?;
+        Ok(RoutedWireMessage{
+            request_id:wire.request_id,
+            handler_id:wire.handler_id,
+            client_schema_version:wire.schema_version,
+            route,
+        })
+    }
     /// Route a canonical Actor Value through an explicit Host ingress.
     ///
     /// The signed prepared release selects sync vs async. Sync calls
@@ -366,9 +443,23 @@ impl ReleaseManager{
     pub fn route_actor_message(
         &self,actor:&VersionedActorRef,message:Value
     )->Result<RoutedActorMessage,RouteReject>{
+        self.route_actor_message_fenced(actor,message,None)
+    }
+    fn route_actor_message_fenced(
+        &self,actor:&VersionedActorRef,message:Value,
+        required_release:Option<[u8;32]>
+    )->Result<RoutedActorMessage,RouteReject>{
         let ticket=actor.snapshot_ticket().map_err(|e|RouteReject{
             reason:Error::Guest(e),original:message.clone(),
         })?;
+        if required_release.is_some_and(|id|id!=ticket.release_id){
+            return Err(RouteReject{
+                reason:Error::Async(
+                    "Actor release changed during versioned wire adaptation".into()
+                ),
+                original:message,
+            });
+        }
         let classified=(||{
             let state=super::lock(&self.state);
             let entry=state.images.get(&ticket.release_id)
