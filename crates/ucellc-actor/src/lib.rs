@@ -10,6 +10,7 @@ use ucell_schema::{encode,Field,Kind,Schema,Value};
 use ucell_wire::{MessageCatalog,MessageDescriptor};
 use ucellc_parser::{Actor,Expr,Function,Item,Program,Statement,Type};
 pub mod llvm_guest;
+pub mod hybrid_llvm;
 
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct CodegenError(pub String);
