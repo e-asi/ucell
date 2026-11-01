@@ -1,0 +1,277 @@
+//! Opt-in bounded Actor route pump with fsync-backed request/reply
+//! replay. It never auto-retries an IntentLogged external Effect.
+//! External Actor identities, signed release admission and provider
+//! idempotency still need Host policy and authenticated transport.
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use ucell_app::{VersionedActorRef,GuestError};
+use ucell_async_host::ReplyPort;
+use ucell_async_vm::AwaitRequest;
+use ucell_effects_executor::EffectHandle;
+use ucell_runtime::Runtime;
+use ucell_timer::TimerService;
+use ucell_wire::WireEnvelope;
+use super::{
+ ActorRoutePump,RoutedActorRef,RouteCompletionError,
+ DurableWireGate,WireGateAdmission,WireGateError,DispatchedWireIntent,
+ Error,
+};
+
+pub enum DurableIngress{
+ /// Request was accepted into the bounded Actor route pump.
+ Admitted,
+ /// Previously fsync-committed reply: send these SAME bytes to the
+ /// authenticated client WITHOUT re-executing native code.
+ Replay(Vec<u8>),
+ /// Dispatch may already have occurred; reconciliation is mandatory.
+ Uncertain,
+}
+#[derive(Debug)]
+pub enum DurableIngressError{
+ Full,Actor(GuestError),Journal(WireGateError),
+ /// IntentLogged has ALREADY been persisted. The Host must not
+ /// retry this request; investigate possible mailbox/Effect execution.
+ DispatchUncertain(Error),
+}
+pub struct DurableIngressReject{
+ pub reason:DurableIngressError,
+ pub original:WireEnvelope,
+}
+pub struct DurablePacketReject{
+ pub reason:DurableIngressError,
+ pub original:Vec<u8>,
+}
+pub enum DurableResult{
+ /// Response is durably synced before being made available to network.
+ Replied{request_id:u128,packet:Vec<u8>},
+ /// A dispatched request failed, completion could not be committed,
+ /// or an effect may have occurred. NO automatic replay allowed.
+ Uncertain{request_id:u128},
+}
+/// A bound per-Actor Host pump. Both the ephemeral route pump and its
+/// durable gate share the same stable actor identity at this Host
+/// boundary; the Actor's process-local ID must not serve as ActorKey.
+pub struct DurableActorRoutePump<'a,F>
+where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
+ actor:VersionedActorRef,
+ gate:DurableWireGate,
+ pump:ActorRoutePump<'a,F>,
+ dispatched:HashMap<u128,DispatchedWireIntent>,
+}
+impl<'a,F> DurableActorRoutePump<'a,F>
+where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
+ pub fn new(
+  sender:RoutedActorRef<'a>,gate:DurableWireGate,
+  runtime:&'a Runtime,effects:EffectHandle,
+  timers:Arc<TimerService>,effect:F,
+  capacity:usize,timeout:Duration,
+  continuation_mailbox:usize,reductions_per_turn:u32,
+ )->Result<Self,&'static str>{
+  let actor=sender.actor().clone();
+  let pump=ActorRoutePump::new(
+   sender,runtime,effects,timers,effect,capacity,timeout,
+   continuation_mailbox,reductions_per_turn
+  )?;
+  Ok(Self{actor,gate,pump,dispatched:HashMap::new()})
+ }
+ pub fn active(&self)->usize{self.pump.active()}
+ pub fn pending_reconciliation(&self)->Vec<ucell_inbox::RequestKey>{
+  self.gate.pending_reconciliation()
+ }
+ pub fn send_wire(
+  &mut self,wire:WireEnvelope
+ )->Result<DurableIngress,DurableIngressReject>{
+  // Saturation occurs BEFORE a journal intent. Therefore the Host
+  // may safely retry Full; no guest/effect dispatch was attempted.
+  if self.pump.is_full(){
+   return Err(DurableIngressReject{
+    reason:DurableIngressError::Full,original:wire
+   });
+  }
+  let ticket=self.actor.snapshot_ticket().map_err(|e|DurableIngressReject{
+   reason:DurableIngressError::Actor(e),original:wire.clone()
+  })?;
+  if wire.actor_type_id!=ticket.actor_type_id{
+   return Err(DurableIngressReject{
+    reason:DurableIngressError::Journal(
+     WireGateError::InvalidIdentity
+    ),original:wire
+   });
+  }
+  // Gate's SHA fingerprint includes Handler ID/schema/args and this
+  // exact signed prepared CodeImage identity. Recovery is fail-closed.
+  let admission=self.gate.admit(ticket.release_id,&wire)
+   .map_err(|e|DurableIngressReject{
+    reason:DurableIngressError::Journal(e),original:wire.clone()
+   })?;
+  match admission{
+   WireGateAdmission::Committed(reply)=>Ok(DurableIngress::Replay(reply)),
+   WireGateAdmission::Uncertain=>Ok(DurableIngress::Uncertain),
+   WireGateAdmission::New(intent)|WireGateAdmission::Prepared(intent)=>{
+    // This fsync MUST precede actor mailbox admission. Crashes
+    // between intent logging and admission become conservative
+    // Uncertain, not an unsafe automatic rerun.
+    let dispatched=intent.mark_dispatched().map_err(|e|
+     DurableIngressReject{
+      reason:DurableIngressError::Journal(e),original:wire.clone()
+     }
+    )?;
+    let id=dispatched.key().request_id;
+    match self.pump.send_wire(wire){
+     Ok(())=>{
+      self.dispatched.insert(id,dispatched);
+      Ok(DurableIngress::Admitted)
+     }
+     Err(error)=>Err(DurableIngressReject{
+      reason:DurableIngressError::DispatchUncertain(error.reason),
+      original:error.original
+     })
+    }
+   }
+  }
+ }
+ pub fn send_packet(
+  &mut self,packet:Vec<u8>
+ )->Result<DurableIngress,DurablePacketReject>{
+  if self.pump.is_full(){
+   return Err(DurablePacketReject{
+    reason:DurableIngressError::Full,original:packet
+   });
+  }
+  let wire=ucell_wire::decode(&packet).map_err(|e|
+   DurablePacketReject{
+    reason:DurableIngressError::DispatchUncertain(
+     Error::Wire(format!("wire decode: {e:?}"))
+    ),original:packet.clone()
+   }
+  )?;
+  self.send_wire(wire).map_err(|e|DurablePacketReject{
+   reason:e.reason,original:packet
+  })
+ }
+ /// Poll each in-flight request at most once per Host turn. A known
+ /// successful result MUST be durably completed before returned as a
+ /// client packet. All other results stay IntentLogged/Uncertain;
+ /// never pretend that an error rolls back external side effects.
+ pub fn poll(&mut self,max_steps:usize)->Vec<DurableResult>{
+  let mut responses=Vec::new();
+  for completed in self.pump.poll(max_steps){
+   let request_id=completed.request_id;
+   let Some(intent)=self.dispatched.remove(&request_id) else{
+    // A completed request without its original durable intent
+    // cannot be safely delivered as a claimed durable reply.
+    responses.push(DurableResult::Uncertain{request_id});
+    continue;
+   };
+   if completed.outcome.is_err(){
+    responses.push(DurableResult::Uncertain{request_id});
+    continue;
+   }
+   let response=completed.into_wire_response();
+   match intent.complete(&response){
+    Ok(packet)=>responses.push(DurableResult::Replied{request_id,packet}),
+    Err(_)=>responses.push(DurableResult::Uncertain{request_id}),
+   }
+  }
+  responses
+ }
+}
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use std::collections::{BTreeMap,HashMap};
+ use std::time::{Instant,SystemTime,UNIX_EPOCH};
+ use ed25519_dalek::SigningKey;
+ use ucell_app::{GuestProgram,spawn};
+ use ucell_code_lifetime::CodeImage;
+ use ucell_inbox::{ActorKey,DurableInbox};
+ use ucell_effects_executor::EffectExecutor;
+ use ucell_schema::{Field,Kind,Schema,Value};
+ use ucell_wire::{WireResponse,ResponseStatus};
+ use super::super::{ReleaseManager,Prepared,ReleaseInfo};
+
+ #[test]
+ fn durable_actor_route_commits_sync_response_then_replays_without_second_dispatch(){
+  let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+  let root=std::env::temp_dir().join(format!(
+   "ucell-durable-route-{}-{nonce}",std::process::id()
+  ));
+  std::fs::create_dir_all(&root).unwrap();
+  let inbox_path=root.join("wire.journal");
+  let releases=ReleaseManager::open(&root,HashMap::from([
+   ("test".into(),SigningKey::from_bytes(&[111u8;32]).verifying_key())
+  ]),"x86_64-unknown-linux-gnu".into(),0,4).unwrap();
+  let schema=Schema{type_id:81,version:1,fields:vec![
+   Field{id:1,name:"total".into(),kind:Kind::U64,
+    default:Some(Value::U64(0))}
+  ]};
+  let id=[180u8;32];
+  let code=Arc::new(CodeImage::new(180,id,1,()));
+  releases.lifetimes.register(Arc::clone(&code)).unwrap();
+  let program=Arc::new(GuestProgram::new(
+   Arc::clone(&code),schema.clone(),|_,_,_|Ok(Value::U64(101))
+  ).unwrap());
+  let runtime=Runtime::new(1,8).unwrap();
+  let actor=spawn(&runtime,8,Arc::clone(&program),
+   Value::Record(BTreeMap::new())).unwrap();
+  releases.wire_registry.register(81,2,Schema{
+   type_id:81,version:1,fields:vec![Field{
+    id:1,name:"value".into(),kind:Kind::U64,default:None
+   }]
+  }).unwrap();
+  {
+   let mut state=super::super::lock(&releases.state);
+   state.active=Some(id);
+   state.images.insert(id,Prepared{
+    info:ReleaseInfo{release_id:id,version:180,
+     release_counter:1,state_schema:1,active:true},
+    code,program,async_contract:None
+   });
+  }
+  let gate=DurableWireGate::new(
+   Arc::new(DurableInbox::open(&inbox_path).unwrap()),
+   ActorKey{durable_id:500,incarnation:1}
+  ).unwrap();
+  let mut worker=EffectExecutor::new(1,2).unwrap();
+  let mut pump=DurableActorRoutePump::new(
+   releases.bind_actor(&actor),gate,&runtime,
+   worker.handle(),Arc::new(TimerService::start(4)),|_,_|{},
+   4,Duration::from_secs(10),4,8
+  ).unwrap();
+  let wire=WireEnvelope{
+   actor_type_id:81,schema_version:1,handler_id:2,
+   request_id:909,arguments:Value::Record(BTreeMap::from([
+    (1,Value::U64(3))
+   ]))
+  };
+  assert!(matches!(pump.send_wire(wire.clone()).unwrap(),
+   DurableIngress::Admitted));
+  assert!(matches!(pump.send_wire(wire.clone()).unwrap(),
+   DurableIngress::Uncertain));
+  let deadline=Instant::now()+Duration::from_secs(2);
+  let committed=loop{
+   if let Some(result)=pump.poll(1).into_iter().next(){
+    match result{
+     DurableResult::Replied{request_id,packet}=>{
+      assert_eq!(request_id,909);break packet
+     }
+     DurableResult::Uncertain{..}=>panic!("known sync outcome lost")
+    }
+   }
+   assert!(Instant::now()<deadline);
+   std::thread::yield_now();
+  };
+  let replay=pump.send_wire(wire).unwrap();
+  let DurableIngress::Replay(bytes)=replay else{panic!("not replayed");};
+  assert_eq!(bytes,committed);
+  let decoded=ucell_wire::response::decode(&bytes).unwrap();
+  assert_eq!(decoded.status,ResponseStatus::Ok);
+  assert_eq!(decoded.value,Value::U64(101));
+  worker.shutdown();
+  drop(pump);
+  drop((actor,runtime,releases));
+  let _=std::fs::remove_dir_all(root);
+ }
+}
