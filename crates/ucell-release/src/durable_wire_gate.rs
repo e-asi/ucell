@@ -44,6 +44,7 @@ pub struct DurableWireGate{
 /// dispatch fence. Both New and recovered Prepared entries have a
 /// stable canonical request fingerprint and release identity.
 pub struct PreparedWireIntent{
+ inbox:Arc<DurableInbox>,
  key:RequestKey,
  release_id:[u8;32],
  actor_type_id:u128,
@@ -93,6 +94,7 @@ impl DurableWireGate{
   let key=RequestKey{actor:self.actor,request_id:wire.request_id};
   let result=self.inbox.prepare(key,release_id,fingerprint,&frame)?;
   let intent=PreparedWireIntent{
+   inbox:Arc::clone(&self.inbox),
    key,release_id,actor_type_id:wire.actor_type_id,
    handler_id:wire.handler_id,schema_version:wire.schema_version,
   };
@@ -130,11 +132,10 @@ impl PreparedWireIntent{
  /// MUST happen before enqueueing any operation that can reach guest
  /// code or external Effects. A crash after this point requires
  /// reconciliation, not an automatic replay of the native call.
- pub fn mark_dispatched(
-  self,gate:&DurableWireGate
- )->Result<DispatchedWireIntent,WireGateError>{
-  if self.key.actor!=gate.actor{return Err(WireGateError::InvalidIdentity);}
-  gate.inbox.mark_dispatched(self.key)?;
+ pub fn mark_dispatched(self)->Result<DispatchedWireIntent,WireGateError>{
+  // The ticket binds its original inbox handle. It can never be
+  // mistakenly advanced in another Actor's or namespace's journal.
+  self.inbox.mark_dispatched(self.key)?;
   Ok(DispatchedWireIntent{intent:self})
  }
 }
@@ -144,14 +145,14 @@ impl DispatchedWireIntent{
  /// acknowledge it to a client. Caller must never interpret this
  /// as atomic commit of the external side effect itself.
  pub fn complete(
-  self,gate:&DurableWireGate,response:&WireResponse
+  self,response:&WireResponse
  )->Result<Vec<u8>,WireGateError>{
-  if self.intent.key.actor!=gate.actor||!self.intent.matches(response){
+  if !self.intent.matches(response){
    return Err(WireGateError::WrongResponse);
   }
   let packet=ucell_wire::response::encode(response)?;
   let response_value=encode_value(&Value::Bytes(packet.clone()))?;
-  gate.inbox.complete(self.intent.key,&response_value)?;
+  self.intent.inbox.complete(self.intent.key,&response_value)?;
   Ok(packet)
  }
 }
@@ -188,8 +189,8 @@ mod tests{
    ).unwrap();
    let WireGateAdmission::New(intent)=gate.admit([9;32],&request).unwrap()
     else{panic!("first admission");};
-   let intent=intent.mark_dispatched(&gate).unwrap();
-   let reply=intent.complete(&gate,&response(900)).unwrap();
+   let intent=intent.mark_dispatched().unwrap();
+   let reply=intent.complete(&response(900)).unwrap();
    match gate.admit([9;32],&request).unwrap(){
     WireGateAdmission::Committed(bytes)=>assert_eq!(bytes,reply),
     _=>panic!("committed response not replayed"),
@@ -219,7 +220,7 @@ mod tests{
   let wire=packet(301);
   let WireGateAdmission::New(intent)=gate.admit([4;32],&wire).unwrap()
    else{panic!("new")};
-  let _dispatched=intent.mark_dispatched(&gate).unwrap();
+  let _dispatched=intent.mark_dispatched().unwrap();
   assert!(matches!(gate.admit([4;32],&wire).unwrap(),
    WireGateAdmission::Uncertain));
   assert_eq!(gate.pending_reconciliation(),
@@ -244,8 +245,8 @@ mod tests{
   ).unwrap();
   let WireGateAdmission::New(intent)=gate.admit([2;32],&packet(20)).unwrap()
    else{panic!("new")};
-  let dispatched=intent.mark_dispatched(&gate).unwrap();
-  assert!(matches!(dispatched.complete(&gate,&response(21)),
+  let dispatched=intent.mark_dispatched().unwrap();
+  assert!(matches!(dispatched.complete(&response(21)),
    Err(WireGateError::WrongResponse)));
   assert!(matches!(gate.admit([2;32],&packet(20)).unwrap(),
    WireGateAdmission::Uncertain));
