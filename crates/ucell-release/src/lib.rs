@@ -176,6 +176,21 @@ impl ReleaseManager{
     code_version,release_id,schema.version,schema.type_id,&staged.path,staged.sha256
    )
   }.map_err(|e|Error::Load(format!("{e:?}")))?;
+  if async_contract.is_some(){
+   let native=code.resource::<ucell_loader::NativeCode>()
+    .ok_or_else(||Error::Load("CodeImage lacks native library".into()))?;
+   // SAFETY: at this point the complete ARB and native DLL/SO were
+   // authenticated and loaded from the private trusted staging area.
+   // The entry table stays borrowed for this call, under CodeImage.
+   let compatible=unsafe{native.with_async_v1(|table|{
+    table.state_schema==code.state_schema&&
+     table.state_type_lo==schema.type_id as u64&&
+     table.state_type_hi==(schema.type_id>>64) as u64
+   })}.map_err(|e|Error::Load(format!(
+    "signed Async Actor manifest requires GuestAsyncV1: {e:?}"
+   )))?;
+   if !compatible{return Err(Error::InvalidAbi);}
+  }
   let program=ucell_native_adapter::make_native_program(Arc::clone(&code),schema)
    .map_err(Error::Guest)?;
   let info=ReleaseInfo{
