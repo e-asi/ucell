@@ -1672,3 +1672,68 @@ This milestone is NOT a verified or production-ready implementation.
 - SOURCE ONLY: no compilation, tests, CI, native DLL/SO
   execution, hot-upgrade stress or benchmarks were run. All
   commits in existing feature/runtime-s0; main untouched.
+
+## Durable Actor Async IDs, admission quotas and native terminal fencing
+
+- Added `crates/ucell-release/src/async_admission.rs`:
+  one shared `AsyncAdmission` ledger uses atomic Mutex-protected
+  global and per-(ActorId slot+generation) active counts. It
+  reserves quota BEFORE the Actor mailbox snapshot turn, so pending
+  routes count toward Host overload protection. Default limits
+  in ReleaseManager are 1024 total, 32 per Actor; live
+  `set_actor_async_limits` updates do not invalidate running work.
+  `AdmissionStats` reports active permits and next ID.
+- Each admitted native continuation receives a distinct nonzero
+  `u32` instance ID; its await request ID combines this with its
+  per-machine 32-bit ordinal. No wrap/recycle on cancellation,
+  same-slot new generation, hot upgrade or failed start.
+- ReleaseManager now opens a PRIVATE, separate
+  `actor-async-instances.counterlog` alongside the signed release
+  journal. Allocating a new batch reserves at most 4096 IDs using
+  `CounterJournal::advance` (durable sync) BEFORE any member ID
+  is published. Restart recovers the recorded high water and
+  skips the remaining reserved range. Any journal error fails
+  admission closed. This is not safe for multi-process shared
+  filesystems, whole-disk rollback, or cluster identity
+  without an external epoch/fence.
+- `PendingAsyncRoute` owns a quota permit from Host ingress
+  through mailbox snapshot admission. Full global/Actor capacity
+  rejects admission with the original canonical Value intact.
+  Abandoning or `cancel_pending()` on an unstarted route
+  immediately refunds the permit but never recycles its ID.
+- The preferred `try_start_allocated` /
+  `try_start_for_commit_allocated` methods consume the permit
+  and attach it to the AsyncHost's native effect closure.
+  The callback remains owned by the continuation Actor through
+  actual final cleanup, including in-flight offloaded callbacks.
+  Caller result-receiver Drop alone does not release the quota
+  early or allow CodeImage unload while native code still runs.
+  The older manual-ID route methods now require exact equality
+  with the allocated reservation.
+- AsyncHost gained opt-in `AsyncSession::cancel_when_dropped`.
+  Signed routed sessions use it to request cancellation if the
+  owner disappears. A queued cancel is best effort and is NOT
+  proof of external effect rollback or continuation termination.
+  Standalone legacy sessions preserve explicit-cancel behavior.
+- Added quota-safe direct compatibility helpers:
+  `spawn_actor_async_message_allocated` and
+  `spawn_actor_async_message_for_commit_allocated`. The
+  ordinary mailbox-ordered routing path remains preferred.
+  Low-level legacy manual-ID APIs still bypass this pool and
+  require their own quota/identity guarantees.
+- Regression SOURCE now includes concurrent 128-instance
+  reservation with unique IDs, Actor/global backpressure,
+  quota reset on release/drop, dynamic limit shrink, durable
+  journal recovery skipping crashed block, unstarted-route
+  cancellation and attempts to start using a stale ID.
+- Technical docs: `docs/async-instance-quota.md`,
+  `docs/async-actor-mailbox-cas.md` and
+  `docs/implementation-status.md`.
+- OPEN: in-flight effects per Actor, active deadline enforcement,
+  parent Actor exit-triggered cancellation, fully signed durable
+  restoration and multi-node epoch fencing, automatic send() Async
+  dispatch, compiler-generated state-CAS syntax, complete native
+  code hot-swap/LLVM ABI tests, native network QPS acceptance.
+- All changes on feature/runtime-s0 only; no new branch or main
+  merge. User-requested source-first mode retained: no build,
+  compilation, test execution, CI, sanitizer or benchmark.
