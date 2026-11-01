@@ -160,6 +160,40 @@ Generated `src/lib.rs`, `machine.ll`, `Cargo.toml`,
 `actor-async-contract.bin`. See
 `examples/cer-llvm-async-actor/`.
 
+## Mailbox-ordered routing and post-await state commits
+
+The Host now has an opt-in signed routing façade,
+`ReleaseManager::route_actor_message`. It chooses between
+`RoutedActorMessage::Synchronous` and
+`RoutedActorMessage::Asynchronous`, based on the signed prepared
+CodeImage's method directory. Both routes participate in the
+Actor's bounded mailbox:
+
+- Sync: `submit_release_bound` checks the exact CodeImage release
+  under the same state lock as dispatch, rejecting a competing
+  migration with `GuestError::Version`.
+- Async: `submit_snapshot` enqueues a ticket-capture turn after
+  earlier sync messages. `PendingAsyncRoute::try_start` polls
+  that receipt without blocking an Actor worker, checks the
+  selected original release and then starts GuestAsyncV1.
+- For a state-changing async operation, use
+  `try_start_for_commit` (or
+  `spawn_actor_async_message_for_commit`) and poll the resulting
+  `AsyncCommitSession`. A trusted Host mapper translates the
+  completed canonical result to a candidate next state; the
+  Actor mailbox CAS compares the captured release/type/schema,
+  state revision and exact previous snapshot.
+- On mailbox-full admission, the candidate state remains owned
+  by the coordinator and may be retried WITHOUT reexecuting the
+  native async effect or mapper. A committed revision is terminal
+  and not enqueued twice.
+
+A native continuation's effects are not rolled back by cancellation
+or timeout; exactly-once external I/O remains dependent on durable
+effect identity and idempotency. Ordinary
+`VersionedActorRef::send()` has NOT been silently redirected to
+the Host router. See `docs/async-actor-mailbox-cas.md`.
+
 ## Deliberate restrictions
 
 - Standalone native GuestAsyncV1 targets one Actor.Handler.
