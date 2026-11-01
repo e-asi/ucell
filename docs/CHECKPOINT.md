@@ -1929,3 +1929,75 @@ This milestone is NOT a verified or production-ready implementation.
 - As requested, no compilation, tests, CI, benchmark or new
   branch was performed; only existing feature/runtime-s0
   was updated and main remained unchanged.
+
+## Canonical Actor WireResponse + bounded durable request/replay ingress (source milestone)
+
+- Added `ucell-wire/src/response.rs`: separate `UCELRESP` V1
+  reply format with version/flags, exact Actor u128 type identity,
+  Handler ID, client schema version, original 128-bit request ID,
+  stable public status, bounded canonical result Value and SHA-256
+  checksum. Non-OK packets MUST have Value::Null to prevent leaking
+  internal Guest/Host error strings. Unknown statuses/flags,
+  invalid metadata, checksum failures, truncation, noncanonical
+  values and oversized payloads are rejected. SHA256 is NOT client
+  authentication, authorization or replay protection.
+- Extended `RoutedWireMessage` and `RouteCompletion` to retain
+  Actor type identity. `RouteCompletion::into_wire_response`
+  exposes a finite public failure taxonomy without native/Host
+  diagnostic strings. `ActorRoutePump::poll_frames(max_steps)`
+  emits correlated canonical WireResponse bytes. Success results
+  exceeding a valid wire frame receive a compact Internal error
+  frame with their original request ID rather than no reply.
+- Added in-flight `request_id` dedup inside bounded
+  `ActorRoutePump`, including canonical packet sender path.
+  It rejects duplicate IDs before Actor mailbox admission and
+  frees keys at terminal completion. This protection lasts ONLY
+  while that pump holds the request, not across process restart.
+  Errors preserve the exact original WireEnvelope or raw bytes.
+- Added `ucell-release/src/durable_wire_gate.rs`:
+  an opt-in typed adapter over the EXISTING fsync-backed
+  `ucell-inbox::DurableInbox`. Requests are bound to authenticated
+  stable ActorKey (durable_id+incarnation), exact signed release,
+  SHA-256 canonical Wire fingerprint and original 128-bit request
+  ID. The journal persists typed canonical Value metadata,
+  not pointers or native handles. Returned intent tokens own the
+  same Arc<DurableInbox> so they cannot accidentally commit to
+  another journal. Successful responses are wrapped as canonical
+  Value::Bytes and fsync-backed before the Host may replay them.
+- Enforced the explicit durable sequence:
+    New/Prepared -> fsync IntentLogged -> Actor/Effect dispatch ->
+    fsync Committed reply -> client send.
+  On repeated admission, previously Committed requests return
+  the identical reply bytes without reexecution; IntentLogged
+  returns Uncertain and MUST NOT automatically rerun external I/O.
+  Prepared after restart may be advanced to IntentLogged since
+  no dispatch marker has yet been saved. Key, release or request
+  fingerprint conflicts are rejected. This is NOT an atomic
+  transaction with external databases/providers.
+- Added `ucell-release/src/durable_route_pump.rs`:
+  optional `DurableActorRoutePump` couples the fsync gate to the
+  existing bounded route pump. Capacity checks occur before
+  journaling; malformed raw packets are rejected before any
+  intent log. For accepted new requests, fsync IntentLogged
+  always precedes Actor mailbox admission. A later mailbox
+  rejection is conservatively Uncertain, not silently retried.
+  Only a known successful Actor outcome can be completed in the
+  journal and returned as a confirmed response; failed/ambiguous
+  external effects remain for explicit reconciliation.
+- Test SOURCE covers exact u128 response correlation, checksum
+  errors, unknown status/flags, no internal error-text leaks,
+  oversized-result fallback, in-flight duplicate rejection,
+  successful bounded sync completion, journal crash/reopen
+  Committed replay, Prepared vs Uncertain recovery, Handler/schema/
+  release mismatches, and bounded durable pump replay with no
+  second Actor dispatch. Tests were NOT executed.
+- Docs: `docs/durable-wire-ingress.md`,
+  `docs/unified-actor-send.md` and implementation status updated.
+- OPEN: real transport-specific response writing and auth;
+  durable journal compaction/rotation, multi-node stable Actor
+  ownership fencing, provider idempotency and reconciliation,
+  OS-level I/O cancellation, first-class .cer post-await CAS
+  compilation, complete Rust/LLVM native ABI and DSO unload
+  validation, benchmark/QPS acceptance.
+- Original feature/runtime-s0 only; no build, tests, CI,
+  sanitizer, live native execution, new branch or main merge.
