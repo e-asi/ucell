@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 pub mod async_snapshot;
 pub use async_snapshot::AsyncActorSnapshotContract;
+pub mod async_directory;
+pub use async_directory::AsyncActorDirectory;
 
 pub const MAX_DEPTH: usize = 32;
 pub const MAX_FIELDS: usize = 4096;
