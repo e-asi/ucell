@@ -70,6 +70,7 @@ pub struct RoutedActorRef<'a>{
 }
 impl<'a> RoutedActorRef<'a>{
     pub fn actor(&self)->&VersionedActorRef{&self.actor}
+    pub(crate) fn releases(&self)->&'a ReleaseManager{self.releases}
     pub fn send(&self,message:Value)
     ->Result<RoutedActorMessage,RouteReject>{
         self.releases.route_actor_message(&self.actor,message)
