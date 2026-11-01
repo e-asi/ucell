@@ -6,6 +6,12 @@ actor Wallet {
         @id(2) active:bool = true;
     }
 
+    // Synchronous native Handler updates the authoritative Actor state.
+    on @id(1) Deposit(amount:u64) -> u64 {
+        state.balance += amount;
+        return state.balance;
+    }
+
     // This Handler observes a read-only snapshot of current Actor state.
     // It does not hold mutable Actor memory across the suspend boundary.
     async on @id(5) Quote(extra:u64) -> u64 {
