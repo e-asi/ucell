@@ -263,7 +263,7 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
             }
         }).collect()
     }
-    fn sender_releases(&self)->&super::ReleaseManager{
+    pub(crate) fn sender_releases(&self)->&super::ReleaseManager{
         self.sender.releases()
     }
 }
