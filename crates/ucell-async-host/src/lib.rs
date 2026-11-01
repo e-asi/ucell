@@ -114,9 +114,9 @@ impl ReplyPort {
         self.address.try_send(Command::Timeout { request_id }).map_err(admission)
     }
     pub fn cancel(&self) -> Result<(), HostError> {
-        let result=self.address.try_send(Command::Cancel).map_err(admission);
-        if result.is_ok(){self.controls.cleanup();}
-        result
+        // A queued Cancel is NOT terminal cleanup: keep all Actor
+        // parent links and timers until the frame has actually stopped.
+        self.address.try_send(Command::Cancel).map_err(admission)
     }
     /// Nonblocking one-shot control signal for a parent Actor exit.
     /// The watcher only captures a Weak continuation reference, not
