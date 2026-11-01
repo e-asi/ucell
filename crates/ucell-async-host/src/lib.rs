@@ -916,6 +916,56 @@ mod tests {
     }
 
     #[test]
+    fn actor_async_host_selects_signed_multi_method_directory_before_native_machine(){
+        use ucell_schema::{Field,Kind};
+        use ucell_lifecycle::ResidencyRegistry;
+        let residency=ResidencyRegistry::new();
+        let id=[249u8;32];
+        residency.register(Arc::new(CodeImage::new(249,id,2,()))).unwrap();
+        let schema=Schema{type_id:981,version:2,fields:vec![
+            Field{id:1,name:"balance".into(),kind:Kind::U64,
+                default:Some(Value::U64(20))}
+        ]};
+        let descriptor=|id,name:&str|AsyncActorSnapshotContract{
+            actor_type_id:981,schema_version:2,message_id:id,
+            qualified_handler:format!("Wallet.{name}"),
+            state_fields:vec![(1,Kind::U64)],argument_types:vec![Kind::Bool],
+        };
+        let directory=AsyncActorDirectory{handlers:vec![
+            descriptor(7,"Quote"),descriptor(8,"Audit")
+        ]};
+        let signed=directory.encode(&schema).unwrap();
+        let state=Value::Record(BTreeMap::new());
+        let message=Value::Record(BTreeMap::from([
+            (0,Value::U64(8)),(1,Value::Bool(true))
+        ]));
+        let frame=directory.make_start_frame(&schema,11,&state,&message).unwrap();
+        let Value::Record(parsed)=ucell_schema::decode(&frame).unwrap() else{
+            panic!("hybrid start must be Record");
+        };
+        assert_eq!(parsed.get(&3),Some(&Value::U64(8)));
+        let runtime=Runtime::new(1,4).unwrap();
+        let handle=ActorHandle{slot:3,generation:9};
+        // CodeImage intentionally lacks native DLL. The VALID hybrid
+        // contract must reach NativeMachine and fail there, not on
+        // directory decoding or handler selection.
+        let err=spawn_native_actor_snapshot_pinned(
+            &runtime,residency.pin(id,RetainReason::Continuation).unwrap(),
+            handle,&signed,&schema,11,&state,&message,4,8,|_,_|{}
+        );
+        assert!(matches!(err,Err(HostError::Plan(_))));
+        let invalid=Value::Record(BTreeMap::from([
+            (0,Value::U64(99)),(1,Value::Bool(true))
+        ]));
+        let err=spawn_native_actor_snapshot_pinned(
+            &runtime,residency.pin(id,RetainReason::Continuation).unwrap(),
+            handle,&signed,&schema,11,&state,&invalid,4,8,|_,_|{}
+        );
+        assert!(matches!(err,Err(HostError::Plan(_))));
+        assert_eq!(residency.pins(id),Ok(0));
+        assert!(residency.reclaim(id));
+    }
+    #[test]
     fn actor_async_snapshot_host_rejects_wrong_version_handler_and_type_before_native_ffi(){
         use ucell_schema::{Field,Kind};
         use ucell_lifecycle::ResidencyRegistry;
