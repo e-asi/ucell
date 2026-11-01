@@ -170,3 +170,16 @@ including forced child closure. Replies admitted to the continuation
 also cancel their corresponding tracked TimerId; an already-running
 timer event can race but is rejected by the Frame request-ID fence.
 See `docs/async-effect-execution.md` for full semantics.
+
+## Unified network and Host sender façade
+
+`ReleaseManager::bind_actor(actor)` now returns `RoutedActorRef`.
+Its `send(Value)` method selects the signed synchronous or async
+Actor message route automatically; `send_wire(WireEnvelope)`
+performs versioned Schema conversion with an exact CodeImage release
+fence and retains the original 128-bit request ID. `send_packet`
+decodes canonical wire bytes and returns the EXACT input packet on
+decode, version, signed routing or mailbox-admission failure, so
+network ingress can apply its own overload and retry policy.
+See `docs/unified-actor-send.md`. The old low-level
+`VersionedActorRef::send` retains its synchronous semantics.
