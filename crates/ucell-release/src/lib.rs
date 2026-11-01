@@ -15,7 +15,7 @@ use ucell_counter::CounterJournal;
 use ucell_lifecycle::{
  ImagePin,ResidencyRegistry,RetainReason,RetentionReport,CallbackId,CallbackRegistry
 };
-use ucell_schema::{Schema,Value,decode};
+use ucell_schema::{Schema,Value,AsyncActorSnapshotContract,decode};
 use ucell_runtime::Runtime;
 use ucell_inbox::{ActorKey,DurableInbox};
 use ucell_abi::ActorHandle;
@@ -49,6 +49,9 @@ struct Prepared{
  info:ReleaseInfo,
  code:Arc<CodeImage>,
  program:Arc<GuestProgram>,
+ /// Canonical bytes read from the VerifiedBundle; never an unsigned
+ /// sidecar or runtime-supplied pointer.
+ async_contract:Option<Vec<u8>>,
 }
 struct State{
  highest_release_counter:u64,
@@ -130,6 +133,21 @@ impl ReleaseManager{
    }
    None=>None, // Legacy handwritten native modules do not carry a catalog.
   };
+  // A native async Actor admission manifest is executable routing
+  // metadata. Verify its structure and EXACT schema identity only
+  // AFTER Ed25519 verified the complete ARB entry set.
+  let async_contract=match verified.bundle().entries
+   .get("metadata/actor-async-contract.bin"){
+   Some(entry)=>{
+    if entry.kind!=2{return Err(Error::InvalidSchema);}
+    let contract=AsyncActorSnapshotContract::decode(&entry.bytes)
+     .map_err(|e|Error::Async(format!("signed Actor async contract: {e:?}")))?;
+    contract.validate(&schema)
+     .map_err(|e|Error::Async(format!("Actor async contract/schema mismatch: {e:?}")))?;
+    Some(entry.bytes.clone())
+   }
+   None=>None,
+  };
   let release_id=verified.release_id();
   {
    let state=lock(&self.state);
@@ -191,7 +209,9 @@ impl ReleaseManager{
   // wire directory. If register fails, no schema has escaped.
   self.lifetimes.register(Arc::clone(&code))
    .map_err(|e|Error::Lifecycle(format!("{e:?}")))?;
-  state.images.insert(release_id,Prepared{info,code,program});
+  state.images.insert(release_id,Prepared{
+   info,code,program,async_contract
+  });
   if let Some((proposed,registry))=ready{
    self.wire_registry.install_prevalidated(registry);
    state.catalogs=proposed;
@@ -289,30 +309,36 @@ impl ReleaseManager{
  /// A successfully spawned continuation retains its original
  /// Continuation-classified ImagePin through await/reply/cancel.
  ///
- /// The caller must authenticate `signed_contract` as part of the SAME
- /// signed release artifact; a free-floating manifest is not trusted
- /// solely because its schema and type IDs happen to match.
+ /// The manifest is read ONLY from the bundle's authenticated
+ /// `metadata/actor-async-contract.bin` entry at prepare time.
+ /// Unsigned sidecars or caller-supplied manifest bytes are NEVER
+ /// accepted by this high-level ReleaseManager API.
  pub fn spawn_native_actor_snapshot<F>(
   &self,runtime:&Runtime,id:[u8;32],actor:ActorHandle,
-  ticket:&StateTicket,signed_contract:&[u8],
+  ticket:&StateTicket,
   message:&Value,instance:u32,mailbox_capacity:usize,budget:u32,effect:F,
  )->Result<AsyncSession,Error>
  where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
-  let (pin,schema)={
+  let (pin,schema,contract)={
    let state=lock(&self.state);
    let entry=state.images.get(&id).ok_or(Error::NotPrepared)?;
    let schema=entry.program.schema.clone();
    if !ticket_matches_release(ticket,id,&schema){
     return Err(Error::Async("Actor state ticket release/type/schema mismatch".into()));
    }
+   // Only verified ARB metadata may authorize a GuestAsyncV1
+   // handler. A supplied unsigned sidecar cannot change the entry.
+   let contract=entry.async_contract.clone().ok_or_else(||
+    Error::Async("release has no signed Actor async contract".into())
+   )?;
    let pin=self.lifetimes.pin(id,RetainReason::Continuation)
     .map_err(|e|Error::Lifecycle(format!("{e:?}")))?;
-   (pin,schema)
+   (pin,schema,contract)
   };
   let snapshot=decode(&ticket.snapshot)
    .map_err(|e|Error::Async(format!("Actor snapshot ticket decode: {e:?}")))?;
   ucell_async_host::spawn_native_actor_snapshot_pinned(
-   runtime,pin,actor,signed_contract,&schema,instance,
+   runtime,pin,actor,&contract,&schema,instance,
    &snapshot,message,mailbox_capacity,budget,effect
   ).map_err(|e|Error::Async(format!("{e:?}")))
  }
