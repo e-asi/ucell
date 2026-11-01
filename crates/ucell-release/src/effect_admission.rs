@@ -161,24 +161,30 @@ impl EffectAdmission{
    // queued in the bounded executor. The timer marks the same flag
    // before posting the request-correlated Timeout event.
    let expired=Arc::new(AtomicBool::new(false));
-   let deadline_at=if let Some((timers,deadline))=&timeout{
+   let (deadline_at,timer_ticket)=if let Some((timers,deadline))=&timeout{
     let at=Instant::now().checked_add(*deadline);
-    let expired_for_timer=Arc::clone(&expired);
-    let timeout_port=port.clone();
-    let request_id=request.request_id;
-    if deadline.is_zero()||at.is_none()||timers.schedule(
-     *deadline,move||{
-      expired_for_timer.store(true,Ordering::Release);
-      let _=timeout_port.timeout(request_id);
-     }
-    ).is_err(){
+    if deadline.is_zero()||at.is_none(){
      ledger.deadline_rejected();
      let _=port.cancel();
      drop(permit);
      return;
     }
-    at
-   }else{None};
+    let expired_for_timer=Arc::clone(&expired);
+    let timeout_port=port.clone();
+    let request_id=request.request_id;
+    match timers.schedule(*deadline,move||{
+     expired_for_timer.store(true,Ordering::Release);
+     let _=timeout_port.timeout(request_id);
+    }){
+     Ok(id)=>(at,Some((Arc::clone(timers),id))),
+     Err(_)=>{
+      ledger.deadline_rejected();
+      let _=port.cancel();
+      drop(permit);
+      return;
+     }
+    }
+   }else{(None,None)};
    let callback=Arc::clone(&shared);
    let cancelled=port.clone();
    let rejected_port=port.clone();
@@ -207,6 +213,9 @@ impl EffectAdmission{
     drop(permit);
    });
    if matches!(scheduled,Err(SubmitError::Full|SubmitError::Closed)){
+    // No external work was accepted; free the timer slot now instead
+    // of retaining an unnecessary timeout until its future deadline.
+    if let Some((service,id))=timer_ticket{service.cancel(id);}
     ledger.executor_rejected();
     let _=rejected_port.cancel();
    }
