@@ -125,12 +125,15 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
         let mut done=Vec::new();
         for _ in 0..rounds{
             let Some(mut item)=self.inflight.pop_front() else{break};
-            let step=match item.state{
+            let (next,completed):(
+                Option<InFlightState>,
+                Option<Result<Value,RouteCompletionError>>
+            )=match item.state{
                 InFlightState::Sync(receipt)=>{
                     match receipt.try_result(){
-                        Ok(Some(value))=>Ok((None,Some(Ok(value)))),
-                        Ok(None)=>Ok((Some(InFlightState::Sync(receipt)),None)),
-                        Err(e)=>Ok((None,Some(Err(RouteCompletionError::Sync(e))))),
+                        Ok(Some(value))=>(None,Some(Ok(value))),
+                        Ok(None)=>(Some(InFlightState::Sync(receipt)),None),
+                        Err(e)=>(None,Some(Err(RouteCompletionError::Sync(e)))),
                     }
                 }
                 InFlightState::Admission(mut pending)=>{
@@ -142,27 +145,21 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
                         self.reductions_per_turn,
                         move |request,port|(effect)(request,port),
                     ){
-                        Ok(Some(session))=>Ok((Some(InFlightState::Native(session)),None)),
-                        Ok(None)=>Ok((Some(InFlightState::Admission(pending)),None)),
-                        Err(error)=>Ok((None,Some(Err(RouteCompletionError::Start(error))))),
+                        Ok(Some(session))=>(Some(InFlightState::Native(session)),None),
+                        Ok(None)=>(Some(InFlightState::Admission(pending)),None),
+                        Err(error)=>(None,Some(Err(RouteCompletionError::Start(error)))),
                     }
                 }
                 InFlightState::Native(session)=>{
                     match session.try_result(){
-                        Ok(Some(bytes))=>Ok((None,Some(
+                        Ok(Some(bytes))=>(None,Some(
                             decode(&bytes).map_err(RouteCompletionError::Decode)
-                        ))),
-                        Ok(None)=>Ok((Some(InFlightState::Native(session)),None)),
-                        Err(error)=>Ok((None,Some(Err(RouteCompletionError::Native(error))))),
+                        )),
+                        Ok(None)=>(Some(InFlightState::Native(session)),None),
+                        Err(error)=>(None,Some(Err(RouteCompletionError::Native(error)))),
                     }
                 }
             };
-            // Explicitly type the local result, preserving one transition
-            // and never re-enqueueing an already reported completion.
-            let (next,completed):(
-                Option<InFlightState>,
-                Option<Result<Value,RouteCompletionError>>
-            )=match step{Ok(result)=>result};
             if let Some(state)=next{
                 item.state=state;
                 self.inflight.push_back(item);
@@ -222,7 +219,7 @@ mod tests{
             ]
         }).unwrap();
         {
-            let mut state=super::super::super::lock(&releases.state);
+            let mut state=super::super::lock(&releases.state);
             state.active=Some(id);
             state.images.insert(id,Prepared{
                 info:ReleaseInfo{release_id:id,version:188,
