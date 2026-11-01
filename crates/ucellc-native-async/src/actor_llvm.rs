@@ -165,6 +165,19 @@ fn make(program:&Program,actor:&Actor,handler_name:&str,version:u32,root:&Path)
  if !actor.params.is_empty(){
   return fail("native async Actor constructors require a spawn ABI");
  }
+ // Dispatch IDs are Actor-wide, not specific to the async backend.
+ // A duplicate sync/async ID would make a canonical wire message
+ // ambiguous even if the selected Handler itself were valid.
+ let mut handler_names=HashSet::new();
+ let mut handler_ids=HashSet::new();
+ for h in &actor.handlers{
+  if !valid(&h.name)||!handler_names.insert(h.name.clone()){
+   return fail("invalid or duplicate Actor handler name");
+  }
+  let id=h.message_id.filter(|id|*id>0)
+   .ok_or_else(||Error("every Actor Handler needs nonzero @id".into()))?;
+  if !handler_ids.insert(id){return fail("duplicate Actor Handler message ID");}
+ }
  let handler=actor.handlers.iter().find(|handler|handler.name==handler_name)
   .ok_or_else(||Error(format!("unknown async Actor Handler: {handler_name}")))?;
  if !handler.is_async{return fail("async Actor Handler must use async on");}
@@ -274,5 +287,12 @@ mod tests{
    (0,Value::U64(2)),(1,Value::U64(3))
   ]));
   assert!(generated.contract.make_start_frame(1,&state,&wrong).is_err());
+ }
+
+ #[test]
+ fn cannot_publish_ambiguous_sync_and_async_actor_message_ids(){
+  let src="actor Bank { state { @id(1) n:u64=0 } on @id(1) Get()->u64 { return state.n; } async on @id(1) Fetch()->u64 { let n:u64=await load(); return n; } }";
+  let program=parse(src).unwrap();
+  assert!(generate(&program,"Bank","Fetch",1,Path::new("/tmp")).is_err());
  }
 }
