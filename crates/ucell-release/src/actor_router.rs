@@ -15,7 +15,7 @@ use ucell_runtime::Runtime;
 use ucell_schema::{
     AsyncActorDirectory,AsyncActorSnapshotContract,Value
 };
-use super::{Error,ReleaseManager,AsyncCommitSession};
+use super::{Error,ReleaseManager,AsyncCommitSession,AsyncPermit};
 
 pub struct RouteReject{
     pub reason:Error,
@@ -44,11 +44,18 @@ pub struct PendingAsyncRoute{
     message:Value,
     snapshot:Option<SnapshotReceipt>,
     ticket:Option<StateTicket>,
+    /// Retained through mailbox admission; transferred into the native
+    /// effect callback lifetime after START. An abandoned pending route
+    /// drops this permit immediately, freeing the pending quota.
+    permit:Option<AsyncPermit>,
     terminal:bool,
 }
 impl PendingAsyncRoute{
     pub fn message(&self)->&Value{&self.message}
     pub fn expected_release(&self)->[u8;32]{self.expected_release}
+    pub fn instance(&self)->u32{
+        self.permit.as_ref().expect("route already started").instance()
+    }
     fn ready_ticket(&mut self)->Result<Option<StateTicket>,Error>{
         if self.terminal{
             return Err(Error::Async(
@@ -81,17 +88,27 @@ impl PendingAsyncRoute{
         instance:u32,mailbox_capacity:usize,budget:u32,effect:F,
     )->Result<Option<AsyncSession>,Error>
     where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+        if self.permit.as_ref().map(|permit|permit.instance())!=Some(instance){
+            return Err(Error::Async("native Actor instance ID must match the reserved admission".into()));
+        }
         let Some(ticket)=self.ready_ticket()? else{return Ok(None);};
         let id=self.actor.id();
         let handle=ucell_abi::ActorHandle{
             slot:id.slot,generation:id.generation
         };
-        // A native spawn error may be ambiguous once effects have
-        // been admitted; do not retry that start automatically.
+        // After a native start, the quota MUST stay held until the
+        // machine has actually terminated, even if the caller drops
+        // its AsyncSession receiver early. The async Host owns its
+        // callback closure through the terminal Actor turn.
+        let permit=self.permit.take().expect("validated permit");
+        let guarded_effect=move |request,reply|{
+            let _lifetime=&permit;
+            effect(request,reply);
+        };
         self.terminal=true;
         releases.spawn_native_actor_snapshot(
             runtime,ticket.release_id,handle,&ticket,&self.message,
-            instance,mailbox_capacity,budget,effect
+            instance,mailbox_capacity,budget,guarded_effect
         ).map(Some)
     }
     /// Same routed, mailbox-ordered ticket is used for the deferred
@@ -102,17 +119,43 @@ impl PendingAsyncRoute{
         instance:u32,mailbox_capacity:usize,budget:u32,effect:F,
     )->Result<Option<AsyncCommitSession>,Error>
     where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+        if self.permit.as_ref().map(|permit|permit.instance())!=Some(instance){
+            return Err(Error::Async("native Actor instance ID must match the reserved admission".into()));
+        }
         let Some(ticket)=self.ready_ticket()? else{return Ok(None);};
         let id=self.actor.id();
         let handle=ucell_abi::ActorHandle{
             slot:id.slot,generation:id.generation
         };
+        let permit=self.permit.take().expect("validated permit");
+        let guarded_effect=move |request,reply|{
+            let _lifetime=&permit;
+            effect(request,reply);
+        };
         self.terminal=true;
         let session=releases.spawn_native_actor_snapshot(
             runtime,ticket.release_id,handle,&ticket,&self.message,
-            instance,mailbox_capacity,budget,effect
+            instance,mailbox_capacity,budget,guarded_effect
         )?;
         Ok(Some(AsyncCommitSession::new(self.actor.clone(),ticket,session)))
+    }
+    /// Preferred start path: the Host never supplies or guesses an
+    /// instance ID, so two concurrent Async Handlers cannot collide.
+    pub fn try_start_allocated<F>(
+        &mut self,releases:&ReleaseManager,runtime:&Runtime,
+        mailbox_capacity:usize,budget:u32,effect:F
+    )->Result<Option<AsyncSession>,Error>
+    where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+        let instance=self.instance();
+        self.try_start(releases,runtime,instance,mailbox_capacity,budget,effect)
+    }
+    pub fn try_start_for_commit_allocated<F>(
+        &mut self,releases:&ReleaseManager,runtime:&Runtime,
+        mailbox_capacity:usize,budget:u32,effect:F
+    )->Result<Option<AsyncCommitSession>,Error>
+    where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+        let instance=self.instance();
+        self.try_start_for_commit(releases,runtime,instance,mailbox_capacity,budget,effect)
     }
 }
 /// Classify only against an Ed25519-verified Prepared release.
@@ -169,6 +212,15 @@ impl ReleaseManager{
             reason,original:message.clone()
         })?;
         if classified{
+            // Reserve BEFORE queuing the snapshot so a saturated Host
+            // cannot accumulate unbounded pending Actor routes.
+            let permit=self.async_admission.reserve(actor.id())
+                .map_err(|error|RouteReject{
+                    reason:Error::Async(format!(
+                        "Actor async quota admission: {error:?}"
+                    )),
+                    original:message.clone(),
+                })?;
             let receipt=actor.submit_snapshot().map_err(|error|RouteReject{
                 reason:Error::Async(format!(
                     "async Actor mailbox admission: {error:?}"
@@ -177,7 +229,8 @@ impl ReleaseManager{
             })?;
             Ok(RoutedActorMessage::Asynchronous(PendingAsyncRoute{
                 actor:actor.clone(),expected_release:ticket.release_id,
-                message,snapshot:Some(receipt),ticket:None,terminal:false
+                message,snapshot:Some(receipt),ticket:None,
+                permit:Some(permit),terminal:false
             }))
         }else{
             let receipt=actor.submit_release_bound(ticket.release_id,message.clone())
