@@ -243,6 +243,44 @@ mod tests{
   assert_eq!(ledger.stats().actors,0);
  }
  #[test]
+ fn parallel_effect_credits_never_exceed_global_or_actor_caps(){
+  use std::thread;
+  let ledger=EffectAdmission::new(16,4).unwrap();
+  let threads=(0u64..4).map(|slot|{
+   let credits=ledger.clone();
+   thread::spawn(move||{
+    let id=ActorId{slot,generation:1};
+    (0..4).map(|_|credits.reserve(id).unwrap())
+     .collect::<Vec<_>>()
+   })
+  }).collect::<Vec<_>>();
+  let permits=threads.into_iter().flat_map(|join|join.join().unwrap())
+   .collect::<Vec<_>>();
+  assert_eq!(ledger.stats().active,16);
+  assert_eq!(ledger.stats().actors,4);
+  assert_eq!(ledger.reserve(ActorId{slot:99,generation:1}).err(),
+   Some(EffectLimitError::GlobalFull));
+  drop(permits);
+  assert_eq!(ledger.stats().active,0);
+  assert_eq!(ledger.stats().actors,0);
+ }
+ #[test]
+ fn shrinking_effect_limits_preserves_existing_callback_permits(){
+  let ledger=EffectAdmission::new(4,3).unwrap();
+  let actor=ActorId{slot:10,generation:2};
+  let a=ledger.reserve(actor).unwrap();
+  let b=ledger.reserve(actor).unwrap();
+  ledger.set_limits(1,1).unwrap();
+  assert_eq!(ledger.stats().active,2);
+  assert_eq!(ledger.reserve(actor).err(),Some(EffectLimitError::GlobalFull));
+  drop((a,b));
+  let fresh=ledger.reserve(actor).unwrap();
+  assert_eq!(ledger.stats().active,1);
+  drop(fresh);
+  assert_eq!(ledger.stats().active,0);
+  assert_eq!(ledger.set_limits(0,1),Err(EffectLimitError::InvalidLimit));
+ }
+ #[test]
  fn submitted_work_holds_credit_until_callback_finishes(){
   let ledger=EffectAdmission::new(1,1).unwrap();
   let mut pool=EffectExecutor::new(1,2).unwrap();
