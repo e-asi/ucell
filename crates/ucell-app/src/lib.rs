@@ -851,6 +851,16 @@ mod tests{
   assert_eq!(actor.call(Value::I64(1),Duration::from_secs(2)),Ok(Value::I64(4)));
  }
  #[test]
+ fn parent_closed_check_reflects_actor_mailbox_termination_immediately(){
+  let runtime=Runtime::new(1,8).unwrap();
+  let actor=spawn(&runtime,8,program(1),
+   Value::Record(BTreeMap::from([(1,Value::I64(0))]))).unwrap();
+  assert!(!actor.is_closed());
+  assert!(actor.address.close());
+  assert!(actor.is_closed());
+  assert!(actor.submit_snapshot().is_err());
+ }
+ #[test]
  fn mailbox_snapshot_command_follows_prior_messages_and_precedes_later_messages(){
   let runtime=Runtime::new(1,8).unwrap();
   let actor=spawn(&runtime,32,program(1),
