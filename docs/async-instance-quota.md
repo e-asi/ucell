@@ -18,7 +18,7 @@ generations and CodeImage releases managed by one ReleaseManager.
 For normal production-path ReleaseManager instances the allocator
 uses a **separate crash-consistent CounterJournal** at
 `<private cache>/actor-async-instances.counterlog`. On first use
-of a new block, it reserves up to 4096 future IDs by calling
+of a new block, it reserves up to 65536 future IDs by calling
 `CounterJournal::advance(highest)` and waiting for the journal's
 sync before publishing the first ID. Subsequent reservations in that
 block are in-memory only. A process crash skips unused IDs in the
@@ -112,3 +112,8 @@ fenced callbacks and properly bounded I/O drivers.
 - Compilation, cross-platform Rust/LLVM/C ABI tests, fault
   injection across fsync boundaries, benchmark, native DLL unload,
   and high-contention concurrent cancellation stress tests.
+
+The 65536-ID reservation block keeps the full u32 instance space
+within the existing bounded CounterJournal size; small 4096-ID
+blocks would fill that log before all available instance IDs were
+issued. Unused reserved IDs are still skipped after a crash.
