@@ -15,7 +15,7 @@ use ucell_counter::CounterJournal;
 use ucell_lifecycle::{
  ImagePin,ResidencyRegistry,RetainReason,RetentionReport,CallbackId,CallbackRegistry
 };
-use ucell_schema::{Schema,Value,AsyncActorSnapshotContract,decode};
+use ucell_schema::{Schema,Value,AsyncActorSnapshotContract,AsyncActorDirectory,decode};
 use ucell_runtime::Runtime;
 use ucell_inbox::{ActorKey,DurableInbox};
 use ucell_abi::ActorHandle;
@@ -34,12 +34,21 @@ fn verified_async_contract(
  match verified.bundle().entries.get("metadata/actor-async-contract.bin"){
   Some(entry)=>{
    if entry.kind!=2{return Err(Error::InvalidSchema);}
-   let contract=AsyncActorSnapshotContract::decode(&entry.bytes)
-    .map_err(|e|Error::Async(format!("signed Actor async contract: {e:?}")))?;
-   contract.validate(schema)
-    .map_err(|e|Error::Async(format!(
-     "Actor async contract/schema mismatch: {e:?}"
+   // Both the v1 single-handler manifest and the newer bounded
+   // multi-handler directory are admitted ONLY after ARB signature
+   // verification. Never guess an unknown format as a valid handler.
+   if let Ok(directory)=AsyncActorDirectory::decode(&entry.bytes){
+    directory.validate(schema).map_err(|e|Error::Async(format!(
+     "signed Actor async directory/schema mismatch: {e:?}"
     )))?;
+   }else{
+    let contract=AsyncActorSnapshotContract::decode(&entry.bytes)
+     .map_err(|e|Error::Async(format!("signed Actor async contract: {e:?}")))?;
+    contract.validate(schema)
+     .map_err(|e|Error::Async(format!(
+      "Actor async contract/schema mismatch: {e:?}"
+     )))?;
+   }
    Ok(Some(entry.bytes.clone()))
   }
   None=>Ok(None),
