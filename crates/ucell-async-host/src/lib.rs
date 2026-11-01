@@ -13,7 +13,7 @@ use ucell_abi::ActorHandle;
 use ucell_native_async::{NativeMachine,NativeOutbox};
 use ucell_runtime::{ActorDecision, ActorRef, Runtime, RuntimeError, SendError};
 use ucell_timer::{TimerId,TimerService,TimerError};
-use ucell_schema::{Value,encode};
+use ucell_schema::{Value,Schema,AsyncActorSnapshotContract,encode};
 use ucell_inbox::{DurableInbox,ActorKey,RequestKey,Admission,Phase};
 use sha2::{Digest,Sha256};
 use std::collections::BTreeMap;
@@ -208,6 +208,44 @@ impl EffectDrain for RequestOutbox {
 }
 impl EffectDrain for NativeOutbox {
     fn take(&self)->Option<AwaitRequest>{NativeOutbox::take(self)}
+}
+/// Start a read-only Actor-snapshot native LLVM continuation.
+/// This is a Host admission gate (not a direct Actor state mutation):
+/// - manifest must be authenticated with the very same signed release
+///   as the GuestAsyncV1 library (the release packager is responsible);
+/// - Actor schema, release schema generation, handler ID and argument
+///   types are validated BEFORE creating the native machine;
+/// - only canonical VALUES enter the START frame, never pointers into
+///   the Actor state, mailbox, guest DLL or scheduler.
+///
+/// The Continuation-classified ImagePin is consumed by spawn_native_pinned
+/// and held until completion, failure, cancellation or restored receipt.
+pub fn spawn_native_actor_snapshot_pinned<F>(
+    runtime:&Runtime,pin:ImagePin,actor:ActorHandle,
+    signed_contract:&[u8],schema:&Schema,instance:u32,
+    state:&Value,message:&Value,
+    mailbox_capacity:usize,reductions_per_turn:u32,effect:F,
+)->Result<AsyncSession,HostError>
+where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
+{
+    if pin.reason()!=RetainReason::Continuation{
+        return Err(HostError::InvalidPinReason);
+    }
+    let contract=AsyncActorSnapshotContract::decode(signed_contract)
+        .map_err(|e|HostError::Plan(format!(
+            "invalid native Actor async contract: {e:?}"
+        )))?;
+    if pin.code().state_schema!=schema.version{
+        return Err(HostError::Plan(
+            "native CodeImage schema version differs from Actor snapshot".into()
+        ));
+    }
+    let frame=contract.make_start_frame(schema,instance,state,message)
+        .map_err(|e|HostError::Plan(format!(
+            "native Actor async admission rejected: {e:?}"
+        )))?;
+    spawn_native_pinned(runtime,pin,actor,contract.actor_type_id,
+        frame,mailbox_capacity,reductions_per_turn,effect)
 }
 /// Start an optional trusted-native GuestAsyncV1 continuation under
 /// a classified CodeImage pin. The native Guest must implement the
