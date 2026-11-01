@@ -921,6 +921,25 @@ mod tests {
         assert!(controls.exit_links.lock().unwrap().is_empty());
     }
     #[test]
+    fn late_parent_exit_watch_registration_after_fast_completion_is_immediately_detached(){
+        let ast=parse("async fn work()->i64 { return 7; }").unwrap();
+        let Item::Function(f)=&ast.items[0] else{panic!()};
+        let plan=Arc::new(lower(f).unwrap());
+        let runtime=Runtime::new(1,4).unwrap();
+        let parent=runtime.spawn(2,|_:(),_|ActorDecision::Continue).unwrap();
+        let session=spawn(&runtime,Arc::new(CodeImage::new(77,[77u8;32],1,())),
+            plan,24,vec![],8,8,|_,_|panic!("no await expected")).unwrap();
+        assert_eq!(decode(&session.recv_timeout(Duration::from_secs(2)).unwrap()).unwrap(),
+                   Value::I64(7));
+        let subscribed=parent.watch_exit_callback(
+            session.responder().cancel_on_parent_exit()
+        ).unwrap();
+        session.retain_parent_exit_link(Box::new(subscribed));
+        assert!(session.responder.controls.terminal.load(Ordering::Acquire));
+        assert!(session.responder.controls.exit_links.lock().unwrap().is_empty());
+        assert!(parent.close());
+    }
+    #[test]
     fn force_closed_private_continuation_cleans_up_timer_and_parent_subscription(){
         let ast=parse("async fn work()->i64 { let x:i64=await wait(); return x; }").unwrap();
         let Item::Function(f)=&ast.items[0] else{panic!()};
