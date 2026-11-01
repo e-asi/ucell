@@ -750,6 +750,49 @@ mod tests{
  }
 
  #[test]
+ fn signed_arb_multi_async_directory_is_bound_to_exact_prepared_actor_schema(){
+  use ed25519_dalek::SigningKey;
+  use ucell_arb::{Bundle,Entry,sign};
+  let key=SigningKey::from_bytes(&[66u8;32]);
+  let trusted=HashMap::from([("release".into(),key.verifying_key())]);
+  let schema=Schema{type_id:197,version:3,fields:vec![
+   Field{id:1,name:"amount".into(),kind:Kind::U64,
+    default:Some(Value::U64(0))}
+  ]};
+  let new_handler=|id,name:&str|AsyncActorSnapshotContract{
+   actor_type_id:197,schema_version:3,message_id:id,
+   qualified_handler:format!("Counter.{name}"),
+   state_fields:vec![(1,Kind::U64)],argument_types:vec![Kind::U64],
+  };
+  let directory=AsyncActorDirectory{
+   handlers:vec![new_handler(2,"Audit"),new_handler(3,"Quote")]
+  };
+  let signed_bytes=directory.encode(&schema).unwrap();
+  let bundle=Bundle{
+   manifest:b"multi async metadata".to_vec(),
+   target:"x86_64-unknown-linux-gnu".into(),abi_major:1,
+   entries:BTreeMap::from([
+    ("metadata/actor-async-contract.bin".into(),Entry{
+     kind:2,bytes:signed_bytes.clone()
+    })
+   ])
+  };
+  let signed=sign(&bundle,&key,"release",13).unwrap();
+  let verified=ucell_arb::verify(&signed,&trusted,0).unwrap();
+  assert_eq!(verified_async_contract(&verified,&schema).unwrap(),
+             Some(signed_bytes.clone()));
+  let wrong_schema=Schema{type_id:198,..schema.clone()};
+  assert!(verified_async_contract(&verified,&wrong_schema).is_err());
+  let mut altered=signed;
+  let index=altered.len()-1;
+  altered[index]^=0x20;
+  assert!(ucell_arb::verify(&altered,&trusted,0).is_err());
+  let duplicate=AsyncActorDirectory{
+   handlers:vec![new_handler(2,"Audit"),new_handler(2,"Quote")]
+  };
+  assert!(duplicate.encode(&schema).is_err());
+ }
+ #[test]
  fn signed_async_actor_manifest_is_read_only_from_authenticated_arb(){
   use ed25519_dalek::SigningKey;
   use ucell_arb::{Bundle,Entry,sign};
