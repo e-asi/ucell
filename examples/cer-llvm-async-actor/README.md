@@ -19,12 +19,20 @@ The generated project contains:
   snapshot/argument admission manifest
 - `async-schema.txt`: human-readable frame and handler metadata
 
-The Host must authenticate `actor-async-contract.bin` as belonging
-to the **same signed release** as the async guest DLL/SO. Load the
-manifest through `ucell_schema::AsyncActorSnapshotContract::decode`;
-create a consistent `VersionedActorRef::snapshot_ticket()` and use
-`ReleaseManager::spawn_native_actor_snapshot` to validate the Actor
-release, schema and handler before spawning a continuation.
+The release packager places the generated file at the signed ARB
+resource path `metadata/actor-async-contract.bin` (kind 2).
+`ReleaseManager::prepare` verifies its Ed25519 signature and exact
+Actor Schema, and rejects a library lacking a compatible
+`ucell_guest_async_v1` export. The release manager retains the
+authenticated bytes itself; no loose, caller-supplied contract is
+allowed in its high-level spawn API.
+
+Obtain a consistent `VersionedActorRef::snapshot_ticket()` and
+invoke `ReleaseManager::spawn_native_actor_snapshot` with that
+ticket, canonical Actor message, instance ID and the ticket's
+prepared release ID. This checks original old-release identity and
+pins that CodeImage across the entire continuation, even after a
+new global default release has been activated.
 
 The Actor snapshot is immutable across await. If the Actor changes
 state or upgrades meanwhile, this asynchronous operation may finish
