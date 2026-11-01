@@ -138,8 +138,13 @@ for outcome in pump.poll(64) {
 Capacity checks happen BEFORE journaling; a saturated pump returns
 `DurableIngressError::Full` with the original envelope or bytes,
 and is therefore safe to retry when capacity becomes available.
-Malformed network frames return `DurableIngressError::Wire` before
-creating a durable intent.
+Before any fsync, the wrapper also verifies the Actor's original
+CodeImage is in the signed PREPARED release set with matching
+type/schema, then uses WireRegistry to validate and adapt the
+actual client schema and Handler arguments. Malformed, unregistered,
+or incompatible network frames return `DurableIngressError::Wire`
+(or `Preflight` for missing prepared releases) without creating
+a durable intent.
 
 For an otherwise admissible new request, the pump fsyncs
 `IntentLogged` BEFORE posting it to the Actor mailbox. If mailbox
