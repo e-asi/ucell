@@ -29,7 +29,8 @@ pub enum DurableIngress{
 }
 #[derive(Debug)]
 pub enum DurableIngressError{
- Full,Wire(ucell_wire::Error),Actor(GuestError),Journal(WireGateError),
+ Full,Wire(ucell_wire::Error),Actor(GuestError),
+ Preflight(Error),Journal(WireGateError),
  /// IntentLogged has ALREADY been persisted. The Host must not
  /// retry this request; investigate possible mailbox/Effect execution.
  DispatchUncertain(Error),
@@ -97,6 +98,31 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
     reason:DurableIngressError::Journal(
      WireGateError::InvalidIdentity
     ),original:wire
+   });
+  }
+  // Verify the original signed PREPARED CodeImage and the typed
+  // client wire schema BEFORE writing any irreversible journal state.
+  // A malformed request must never pollute the fsynced IntentLog.
+  let release=self.pump.sender_releases();
+  let verified_prepared={
+   let state=super::lock(&release.state);
+   state.images.get(&ticket.release_id)
+    .filter(|entry|super::ticket_matches_release(
+     &ticket,ticket.release_id,&entry.program.schema
+    ))
+    .is_some()
+  };
+  if !verified_prepared{
+   return Err(DurableIngressReject{
+    reason:DurableIngressError::Preflight(Error::NotPrepared),
+    original:wire
+   });
+  }
+  if let Err(error)=release.wire_registry.adapt_to_guest(
+   &wire,ticket.schema_version,ticket.actor_type_id
+  ){
+   return Err(DurableIngressReject{
+    reason:DurableIngressError::Wire(error),original:wire
    });
   }
   // Gate's SHA fingerprint includes Handler ID/schema/args and this
@@ -262,6 +288,15 @@ mod tests{
    assert!(Instant::now()<deadline);
    std::thread::yield_now();
   };
+  let unknown=WireEnvelope{
+   actor_type_id:81,schema_version:1,handler_id:99,
+   request_id:999,arguments:Value::Record(BTreeMap::new())
+  };
+  let error=pump.send_wire(unknown.clone()).err().unwrap();
+  assert!(matches!(error.reason,DurableIngressError::Wire(_)));
+  assert_eq!(error.original,unknown);
+  assert!(pump.pending_reconciliation().is_empty(),
+   "invalid wire schema must not create IntentLogged journal entry");
   let replay=pump.send_wire(wire).unwrap();
   let DurableIngress::Replay(bytes)=replay else{panic!("not replayed");};
   assert_eq!(bytes,committed);
