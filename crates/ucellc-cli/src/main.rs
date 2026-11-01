@@ -29,6 +29,8 @@ fn usage()->String{
   ucellc async-direct-build input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
   ucellc async-llvm-generate input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
   ucellc async-llvm-build input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
+  ucellc actor-async-llvm-generate input.cer ACTOR.HANDLER VERSION OUT_DIR
+  ucellc actor-async-llvm-build input.cer ACTOR.HANDLER VERSION OUT_DIR
   ucellc actor-check-upgrade OLD.cer NEW.cer ACTOR FROM_VERSION TO_VERSION
 
 Build requires clang on PATH. The LLVM async core supports a restricted i64/u64/bool profile; it is not yet a Guest ABI library."
@@ -160,6 +162,37 @@ fn llvm_guest_project(input:&Path,qualified:&str,version:u32,output:&Path)->Resu
  println!("generated direct LLVM asynchronous Guest project: {}",output.display());
  Ok(())
 }
+/// Generate the stable read-only Actor state snapshot contract AND
+/// native LLVM GuestAsyncV1 machine. No native Actor state pointer crosses
+/// the await; the Host must pin the specific signed CodeImage through
+/// every continuation and pending reply.
+fn actor_async_llvm_project(
+ input:&Path,qualified:&str,version:u32,output:&Path
+)->Result<(),String>{
+ let (actor,handler)=qualified.split_once('.').ok_or_else(||
+  "Actor async LLVM entry must be ACTOR.HANDLER".to_string()
+ )?;
+ let ast=program(input)?;
+ let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize()
+  .map_err(|e|format!("ucell workspace root: {e}"))?;
+ let project=ucellc_native_async::actor_llvm::generate(
+  &ast,actor,handler,version,&root
+ ).map_err(|error|error.0)?;
+ fs::create_dir_all(output.join("src")).map_err(|e|e.to_string())?;
+ fs::write(output.join("Cargo.toml"),project.guest.generated.cargo_toml)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("src/lib.rs"),project.guest.generated.source)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("build.rs"),project.guest.build_script)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("machine.ll"),project.guest.llvm_ir)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("async-schema.txt"),project.guest.generated.description)
+  .map_err(|e|e.to_string())?;
+ println!("generated native LLVM Actor async snapshot: {}",
+  output.display());
+ Ok(())
+}
 fn go()->Result<(),String>{
  let args:Vec<String>=env::args().collect();
  if args.len()<3 {return Err(usage());}
@@ -181,6 +214,20 @@ fn go()->Result<(),String>{
    println!("compatible upgrade {} -> {}",result.old_version,result.new_version);
    for (id,name) in result.added_fields{println!("added field #{id}: {name}");}
    for name in result.added_handlers{println!("added handler: {name}");}
+  }
+  "actor-async-llvm-generate"|"actor-async-llvm-build"=>{
+   if args.len()!=6{return Err(usage());}
+   let version=args[4].parse::<u32>().map_err(|e|e.to_string())?;
+   let output=Path::new(&args[5]);
+   actor_async_llvm_project(input,&args[3],version,output)?;
+   if op=="actor-async-llvm-build"{
+    let status=Command::new("cargo").arg("build").arg("--release")
+     .arg("--manifest-path").arg(output.join("Cargo.toml"))
+     .status().map_err(|e|format!("cannot launch cargo: {e}"))?;
+    if !status.success(){
+     return Err(format!("native async Actor LLVM build failed: {status}"));
+    }
+   }
   }
   "async-llvm-generate"|"async-llvm-build"=>{
    if args.len()!=6{return Err(usage());}
