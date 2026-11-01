@@ -71,8 +71,15 @@ enum Command {
 struct SessionControls{
  deadlines:Mutex<HashMap<u64,(Weak<TimerService>,TimerId)>>,
  exit_links:Mutex<Vec<Box<dyn Any+Send>>>,
+ terminal:AtomicBool,
 }
 impl SessionControls{
+ fn finish(&self){
+  // Set the flag FIRST: a parent watch being registered between
+  // terminal cleanup and publication of ActorExit must not leak.
+  self.terminal.store(true,Ordering::Release);
+  self.cleanup();
+ }
  fn cancel_timeout(&self,id:u64){
   let timer=self.deadlines.lock().unwrap_or_else(|e|e.into_inner()).remove(&id);
   if let Some((service,timer_id))=timer{
@@ -180,7 +187,7 @@ pub struct AsyncSession {
 }
 impl Drop for AsyncSession {
     fn drop(&mut self) {
-        if self.cancel_on_drop {
+        if self.cancel_on_drop && !self.responder.controls.terminal.load(Ordering::Acquire) {
             // Prefer the guest's cooperative Cancel turn. A full or
             // stopped continuation mailbox cannot accept that turn:
             // close this PRIVATE continuation actor directly so it
@@ -209,14 +216,16 @@ impl AsyncSession {
         let controls=&self.responder.controls;
         let mut guards=controls.exit_links.lock()
             .unwrap_or_else(|e|e.into_inner());
-        if self.responder.address.is_quiescent(){
+        if controls.terminal.load(Ordering::Acquire)||
+           self.responder.address.is_quiescent(){
             drop(guards);drop(link);return;
         }
         guards.push(link);
         drop(guards);
         // A completion could race with registration. Re-check after
         // insertion to avoid leaving a stale parent subscription.
-        if self.responder.address.is_quiescent(){controls.cleanup();}
+        if controls.terminal.load(Ordering::Acquire)||
+           self.responder.address.is_quiescent(){controls.finish();}
     }
     pub fn cancel(&self) -> Result<(), HostError> { self.responder.cancel() }
     /// Poll the owned final outcome without blocking any Actor scheduler
@@ -623,7 +632,7 @@ where
                     if let Err(error)=context.complete(*request_id,bytes){
                         live_frame.take();
                         effect.take();
-                        terminal_controls.cleanup();
+                        terminal_controls.finish();
                         residency.take();
                         if let Some(tx)=completion.take(){let _=tx.send(Err(error));}
                         return ActorDecision::Stop;
@@ -676,7 +685,7 @@ where
             // Callback captures may contain native destructors and MUST be
             // destroyed while the old release residency pin is still held.
             effect.take();
-            terminal_controls.cleanup();
+            terminal_controls.finish();
             residency.take(); // any offloaded worker has its own cloned pin
             if let Some(tx) = completion.take() { let _ = tx.send(outcome); }
             ActorDecision::Stop
@@ -693,7 +702,7 @@ where
     // cycles and never invoke a blocking watcher on an Actor scheduler.
     let weak_controls=Arc::downgrade(&controls);
     let exit_watch=actor.watch_exit_callback(move |_|{
-        if let Some(controls)=weak_controls.upgrade(){controls.cleanup();}
+        if let Some(controls)=weak_controls.upgrade(){controls.finish();}
     }).map_err(|e|HostError::Plan(format!(
         "cannot register private continuation cleanup hook: {e:?}"
     )))?;
