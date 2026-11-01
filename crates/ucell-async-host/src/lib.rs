@@ -903,4 +903,49 @@ mod tests {
         assert_eq!(registry.pins(release),Ok(0));
         assert!(registry.reclaim(release));
     }
+
+    #[test]
+    fn actor_async_snapshot_host_rejects_wrong_version_handler_and_type_before_native_ffi(){
+        use ucell_schema::{Field,Kind};
+        use ucell_lifecycle::ResidencyRegistry;
+        let registry=ResidencyRegistry::new();
+        let id=[244u8;32];
+        registry.register(Arc::new(CodeImage::new(244,id,2,()))).unwrap();
+        let schema=Schema{type_id:917,version:2,fields:vec![
+            Field{id:1,name:"gold".into(),kind:Kind::U64,
+                default:Some(Value::U64(10))}
+        ]};
+        let contract=AsyncActorSnapshotContract{
+            actor_type_id:917,schema_version:2,message_id:4,
+            qualified_handler:"Bank.Fetch".into(),
+            state_fields:vec![(1,Kind::U64)],
+            argument_types:vec![Kind::Bool],
+        };
+        let contract_bytes=contract.encode().unwrap();
+        let state=Value::Record(BTreeMap::new());
+        let valid=Value::Record(BTreeMap::from([
+            (0,Value::U64(4)),(1,Value::Bool(true))
+        ]));
+        let wrong_id=Value::Record(BTreeMap::from([
+            (0,Value::U64(5)),(1,Value::Bool(true))
+        ]));
+        let runtime=Runtime::new(1,4).unwrap();
+        let actor=ActorHandle{slot:1,generation:1};
+        let admit=|raw:&[u8],schema:&Schema,message:&Value|{
+            spawn_native_actor_snapshot_pinned(
+                &runtime,registry.pin(id,RetainReason::Continuation).unwrap(),
+                actor,raw,schema,1,&state,message,4,8,|_,_|{}
+            )
+        };
+        assert!(matches!(admit(b"corrupt",&schema,&valid),Err(HostError::Plan(_))));
+        assert!(matches!(admit(&contract_bytes,&schema,&wrong_id),Err(HostError::Plan(_))));
+        let mismatched=Schema{version:1,..schema.clone()};
+        assert!(matches!(admit(&contract_bytes,&mismatched,&valid),Err(HostError::Plan(_))));
+        // Correct schema/message reaches trusted native loader, but
+        // this test CodeImage contains NO NativeCode library. It must
+        // reject there without starting an unpinned Actor continuation.
+        assert!(matches!(admit(&contract_bytes,&schema,&valid),Err(HostError::Plan(_))));
+        assert_eq!(registry.pins(id),Ok(0));
+        assert!(registry.reclaim(id));
+    }
 }
