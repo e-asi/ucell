@@ -1737,3 +1737,67 @@ This milestone is NOT a verified or production-ready implementation.
 - All changes on feature/runtime-s0 only; no new branch or main
   merge. User-requested source-first mode retained: no build,
   compilation, test execution, CI, sanitizer or benchmark.
+
+## Bounded native Async Actor Effect execution and deadline fencing (source only)
+
+- Added `ucell-release/src/effect_admission.rs`: one bounded
+  `EffectAdmission` ledger for queued AND running Host callbacks,
+  separate from native continuation admission. Default per-process
+  caps are 4096 callbacks globally, 64 per ActorId. Nonzero live
+  limits, active Actor/callback counts and quota/queue/panic/deadline
+  rejection counters are exposed from ReleaseManager.
+- New `PendingAsyncRoute::try_start_offloaded` and
+  `try_start_for_commit_offloaded` take a caller-managed bounded
+  `EffectHandle`. The Actor scheduler only tries bounded queue
+  admission; blocking external callbacks run in worker threads.
+  Queue Full/Closed, Effect quota exhausted, or callback panic
+  requests continuation cancellation; blocking I/O is NEVER run
+  inline as a scheduler fallback.
+- Added timed versions `try_start_offloaded_timed` and
+  `try_start_for_commit_offloaded_timed` accepting a shared
+  `TimerService` and deadline. Timer is scheduled at await Effect
+  ADMISSION rather than worker dequeue. Worker checks both the
+  absolute Instant deadline and timer's expired AtomicBool before
+  executing the external callback, refusing queued work that
+  timed out before pickup. Timer scheduling failure fails closed;
+  worker pool rejection cancels the newly reserved timer slot.
+  Every timeout carries the exact await request_id; Frame filters
+  stale/duplicate events. Active blocking OS calls require their
+  own provider/socket deadline and cancellation.
+- CodeImage lifetime hardening: offloaded Effect wrappers now
+  obtain an INDEPENDENT RetainReason::Callback pin from the
+  original signed release after the mailbox StateTicket resolves.
+  That pin is captured inside the bounded worker callback and
+  remains available if the continuation times out or is cancelled
+  before the external callback's native drop glue finishes.
+  A newly activated CodeImage is never substituted for that pin.
+- `VersionedActorRef::is_closed` exposes Actor mailbox termination
+  status without a blocking Actor turn. Before running an offloaded
+  callback, the worker checks its original Actor incarnation:
+  already-closed parents cause cancellation instead of starting
+  unnecessary external I/O.
+- `AsyncSession::cancel_when_dropped` still tries cooperative
+  Cancel first. On a full/stopped continuation mailbox it closes
+  that PRIVATE continuation actor directly rather than ignoring
+  an undeliverable cancellation. In-flight workers still retain
+  their own callback CodeImage pins and credits until termination.
+- Fixed durable Actor instance reservation block from 4096 to
+  **65536** IDs to let the entire finite u32 namespace fit within
+  the CounterJournal's bounded 8 MB record log. Restart still
+  skips an unconsumed reserved block, never recycles an old ID.
+- New regression SOURCE for global/Actor Effect caps under parallel
+  reservations, safe dynamic quota shrink and credit refund
+  after blocking worker completion; parent Actor closure check
+  fixture added to ucell-app. Existing timer/executor tests remain.
+- New `docs/async-effect-execution.md`; updated instance quota,
+  mailbox CAS and implementation-status documents.
+- REMAINING: default ordinary Actor send() routing; callback
+  completion-aware timer cancellation instead of stale timers;
+  OS-level cancellable I/O and effect outstanding (not just
+  worker-callback) credits; automatic parent Actor exit event
+  supervisor rather than only worker-start checks; multi-node
+  epoch fencing; native CodeImage hot-unload and full acceptance.
+- User-selected source-only phase: NO compiler invocation,
+  Cargo build, test execution, CI, benchmark, sanitizer, or
+  production deployment performed. All commits remain on
+  feature/runtime-s0; main is untouched.
