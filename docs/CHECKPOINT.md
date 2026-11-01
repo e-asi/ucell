@@ -1801,3 +1801,67 @@ This milestone is NOT a verified or production-ready implementation.
   Cargo build, test execution, CI, benchmark, sanitizer, or
   production deployment performed. All commits remain on
   feature/runtime-s0; main is untouched.
+
+## Detachable parent Actor exit links and request-scoped timer cleanup — source only
+
+- `ucell-runtime/src/lib.rs`: introduced bounded, detachable
+  `ActorExitWatch<M>` for one-shot Actor exit callbacks alongside
+  existing channel watchers. The Runtime invokes callbacks ONLY
+  after Actor mailbox draining, handler return and quiescent
+  exit publication, entirely outside mailbox/handler locks.
+  `ActorExitWatch` unregisters on Drop so long-lived parents
+  cannot accumulate child-completion listeners. Registration
+  against an already-exited Actor invokes the callback at once.
+  Rejected callback/drop glue is destroyed outside mailbox locks;
+  the callback is panic-contained. Global MAX_EXIT_WATCHERS
+  applies to channel watchers and callback subscribers together.
+- `ucell-app::VersionedActorRef::watch_exit_callback`: exposes an
+  erased, detachable watcher handle without making private
+  `Inbound/Envelope` types part of the public Actor API.
+- `ucell-async-host`: every continuation now owns a shared
+  `SessionControls` record with a terminal flag, per-request
+  tracked TimerId registry, and detachable parent exit handles.
+  Registry holds WEAK TimerService references to prevent
+  callback/timer ownership cycles. `ReplyPort::reply` cancels
+  the specific request TimerId AFTER accepted mailbox admission.
+  Timers racing with replies still carry the original request_id
+  and are rejected as stale by the Frame.
+- Child terminal cleanup sets the terminal flag BEFORE removing
+  timers and parent subscriptions. A late watcher registration
+  checks the terminal flag and drops the subscription immediately,
+  closing the fast-completion/late-registration window. Each
+  private continuation ALSO registers a quiescent exit hook to
+  clean controls when its own mailbox is forcibly closed after
+  Cancel admission fails. A queued Cancel is not misreported as
+  terminal: links remain until actual child termination.
+- `ucell-release::actor_router::link_parent_exit`: installs an
+  Actor-exit callback which holds only a WEAK child ActorRef,
+  sends Cancel nonblocking on parent exit and closes the
+  private continuation if its mailbox cannot accept Cancel.
+  Both signed mailbox-routed AsyncSessions and the quota-safe
+  direct-start compatibility APIs now use this link; it is
+  removed automatically as the child terminates.
+- `ucell-release::EffectAdmission`: timed worker offload now
+  uses `ReplyPort::schedule_tracked_timeout`. A successfully
+  admitted Reply cancels its corresponding timer immediately;
+  rejected worker admission cancels the timer as well, and
+  every child terminal/forced close cancels outstanding timers.
+  A worker still refuses effects whose admission-time deadline
+  passed before dequeue; actual running OS I/O requires
+  explicit provider-specific cancellation/deadline.
+- Regression TEST SOURCE covers detachable callbacks under
+  repeated registration, rejected callback Drop outside
+  mailbox locks, parent exit after child has awaited, parent
+  already exited before linking, late watch after fast
+  completion, early timer cancellation after reply, and forced
+  child Actor close timer+subscription cleanup.
+- Docs: docs/async-effect-execution.md,
+  docs/async-actor-mailbox-cas.md and implementation status.
+- OPEN: OS cancel/abort of already executing external I/O,
+  provider-level request in-flight quota accounting, Actor
+  send()/wire automatic async route, fully durable multi-node
+  supervision and .cer compiler-generated post-await CAS;
+  all compiler/native ABI/hot-unload and race stress acceptance.
+- Source-only milestone, no compilation, tests, CI, performance
+  measurements, sanitizer or executed native unload proof.
+  Only existing feature/runtime-s0 development branch changed.
