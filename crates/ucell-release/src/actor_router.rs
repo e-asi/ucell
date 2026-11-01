@@ -13,6 +13,9 @@ use ucell_async_host::{AsyncSession,ReplyPort};
 use ucell_async_vm::AwaitRequest;
 use ucell_runtime::Runtime;
 use ucell_effects_executor::EffectHandle;
+use ucell_timer::TimerService;
+use std::sync::Arc;
+use std::time::Duration;
 use ucell_schema::{
     AsyncActorDirectory,AsyncActorSnapshotContract,Value
 };
@@ -172,6 +175,38 @@ impl PendingAsyncRoute{
     where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
         let offloaded=releases.effect_admission.offloaded(
             self.actor.id(),pool,effect
+        );
+        self.try_start_for_commit_allocated(
+            releases,runtime,mailbox_capacity,budget,offloaded
+        )
+    }
+    /// Offloaded Host effect plus a deadline that begins on the
+    /// first await's execution admission, BEFORE the worker dequeues
+    /// the external call. Late replies are rejected by request_id.
+    ///
+    /// This timeout is a continuation deadline, not forceful OS-I/O
+    /// interruption; blocking drivers need their own real deadlines.
+    pub fn try_start_offloaded_timed<F>(
+        &mut self,releases:&ReleaseManager,runtime:&Runtime,
+        pool:EffectHandle,timers:Arc<TimerService>,deadline:Duration,
+        mailbox_capacity:usize,budget:u32,effect:F
+    )->Result<Option<AsyncSession>,Error>
+    where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+        let offloaded=releases.effect_admission.offloaded_with_timeout(
+            self.actor.id(),pool,timers,deadline,effect
+        );
+        self.try_start_allocated(
+            releases,runtime,mailbox_capacity,budget,offloaded
+        )
+    }
+    pub fn try_start_for_commit_offloaded_timed<F>(
+        &mut self,releases:&ReleaseManager,runtime:&Runtime,
+        pool:EffectHandle,timers:Arc<TimerService>,deadline:Duration,
+        mailbox_capacity:usize,budget:u32,effect:F
+    )->Result<Option<AsyncCommitSession>,Error>
+    where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+        let offloaded=releases.effect_admission.offloaded_with_timeout(
+            self.actor.id(),pool,timers,deadline,effect
         );
         self.try_start_for_commit_allocated(
             releases,runtime,mailbox_capacity,budget,offloaded
