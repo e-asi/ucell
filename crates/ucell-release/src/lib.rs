@@ -28,7 +28,8 @@ use ucell_wire::{MessageCatalog,WireRegistry};
 pub mod actor_async_commit;
 pub use actor_async_commit::{AsyncCommitSession,AsyncCommitError,CommitProgress};
 pub mod actor_router;
-pub use actor_router::{RoutedActorMessage,PendingAsyncRoute,RouteReject};
+pub use actor_router::{RoutedActorMessage,PendingAsyncRoute,RouteReject,
+ RoutedActorRef,RoutedWireMessage,WireRouteReject};
 pub mod async_admission;
 pub use async_admission::{AsyncAdmission,AsyncPermit,AdmissionError,AdmissionStats};
 pub mod effect_admission;
