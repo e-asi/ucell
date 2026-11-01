@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc,Mutex,MutexGuard};
 use ucell_runtime::ActorId;
+use ucell_counter::CounterJournal;
 
 fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
  m.lock().unwrap_or_else(|e|e.into_inner())
@@ -15,6 +16,7 @@ pub enum AdmissionError{
  GlobalFull,
  ActorFull,
  InstanceExhausted,
+ DurableJournal,
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct AdmissionStats{
@@ -26,6 +28,10 @@ pub struct AdmissionStats{
 }
 struct State{
  next_instance:u64,
+ /// The highest instance reserved on stable storage before use.
+ /// A crash skips any allocated-but-unused IDs from the last block.
+ reserved_through:u64,
+ journal:Option<CounterJournal>,
  max_global:usize,
  max_per_actor:usize,
  active:usize,
@@ -63,7 +69,29 @@ impl AsyncAdmission{
  ->Result<Self,AdmissionError>{
   if max_global==0||max_per_actor==0{return Err(AdmissionError::InvalidLimit);}
   Ok(Self{inner:Arc::new(Mutex::new(State{
-   next_instance:1,max_global,max_per_actor,active:0,
+   next_instance:1,reserved_through:u32::MAX as u64,
+   journal:None,max_global,max_per_actor,active:0,
+   per_actor:HashMap::new(),
+  }))})
+ }
+ /// A crash-recovered allocator backed by the SAME private, exclusive
+ /// CounterJournal semantics as release activation. It persistently
+ /// reserves blocks of 4096 IDs before issuing the first ID of a block;
+ /// an unclean restart skips the remainder of any reserved block.
+ ///
+ /// The journal must be opened only by one ReleaseManager process.
+ /// Copying/rolling back a whole filesystem snapshot still requires
+ /// external epoch fencing; the journal is not a hardware root of trust.
+ pub fn durable(
+  journal:CounterJournal,max_global:usize,max_per_actor:usize
+ )->Result<Self,AdmissionError>{
+  if max_global==0||max_per_actor==0{return Err(AdmissionError::InvalidLimit);}
+  let previous=journal.highest();
+  let next=previous.checked_add(1)
+   .ok_or(AdmissionError::InstanceExhausted)?;
+  Ok(Self{inner:Arc::new(Mutex::new(State{
+   next_instance:next,reserved_through:previous,
+   journal:Some(journal),max_global,max_per_actor,active:0,
    per_actor:HashMap::new(),
   }))})
  }
@@ -95,7 +123,19 @@ impl AsyncAdmission{
   let instance=u32::try_from(state.next_instance)
    .map_err(|_|AdmissionError::InstanceExhausted)?;
   if instance==0{return Err(AdmissionError::InstanceExhausted);}
-  state.next_instance+=1; // next_instance at most u32::MAX+1
+  if state.next_instance>state.reserved_through{
+   let watermark=state.next_instance.saturating_add(4095)
+    .min(u32::MAX as u64);
+   let Some(journal)=state.journal.as_ref() else{
+    return Err(AdmissionError::DurableJournal);
+   };
+   // Persist the upper limit BEFORE any ID from this block can be
+   // published. On fsync error the journal poisons itself.
+   journal.advance(watermark)
+    .map_err(|_|AdmissionError::DurableJournal)?;
+   state.reserved_through=watermark;
+  }
+  state.next_instance+=1; // never wraps or recycles a u32 identity
   state.active+=1;
   *state.per_actor.entry(actor).or_insert(0)+=1;
   Ok(AsyncPermit{
@@ -154,6 +194,29 @@ mod tests{
   assert_eq!(ids.len(),128);
   drop(all);
   assert_eq!(pool.stats().active,0);
+ }
+ #[test]
+ fn durable_ids_skip_crash_reserved_ranges_across_reopen(){
+  use std::time::{SystemTime,UNIX_EPOCH};
+  let nonce=SystemTime::now().duration_since(UNIX_EPOCH)
+   .unwrap().as_nanos();
+  let path=std::env::temp_dir().join(format!(
+   "ucell-async-quota-{}-{nonce}.counterlog",std::process::id()
+  ));
+  let actor=ActorId{slot:5,generation:1};
+  let first={
+   let journal=CounterJournal::open(&path).unwrap();
+   let pool=AsyncAdmission::durable(journal,2,2).unwrap();
+   let held=pool.reserve(actor).unwrap();
+   assert_eq!(pool.stats().next_instance,2);
+   held.instance()
+  };
+  let journal=CounterJournal::open(&path).unwrap();
+  let pool=AsyncAdmission::durable(journal,2,2).unwrap();
+  let second=pool.reserve(actor).unwrap().instance();
+  assert!(second>first+1,
+   "crash-recovered instance must skip already-persisted block");
+  std::fs::remove_file(path).unwrap();
  }
  #[test]
  fn changed_limits_only_affect_future_reservations(){
