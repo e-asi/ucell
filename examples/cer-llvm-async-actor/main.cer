@@ -18,4 +18,11 @@ actor Wallet {
         let quoted:u64 = await pricing(state.balance+extra);
         return quoted;
     }
+
+    // Independent continuation state graph, sharing the same signed
+    // Actor CodeImage but never sharing a native stack frame with Quote.
+    async on @id(6) Audit(verify:bool) -> bool {
+        let accepted:bool = await audit_service(state.active && verify);
+        return accepted;
+    }
 }
