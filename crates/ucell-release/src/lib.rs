@@ -644,7 +644,7 @@ mod tests{
   lock(&state).images.insert(id,Prepared{
    info:ReleaseInfo{release_id:id,version:1,release_counter:1,
     state_schema:1,active:false},
-   code,program
+   code,program,async_contract:None
   });
   // Outstanding Actor program references must prevent retirement.
   {
@@ -680,7 +680,7 @@ mod tests{
   ).unwrap());
   lock(&state).images.insert(id,Prepared{
    info:ReleaseInfo{release_id:id,version:1,release_counter:1,
-    state_schema:1,active:true},code,program
+    state_schema:1,active:true},code,program,async_contract:None
   });
   assert!(detach_retired(&mut lock(&state),&lifetimes).0.is_empty());
   lock(&state).active=None;
