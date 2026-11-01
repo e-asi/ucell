@@ -161,11 +161,19 @@ impl ReleaseManager{
   let counter=CounterJournal::open(&cache.root().join("release.counterlog"))
    .map_err(|e|Error::Counter(format!("{e:?}")))?;
   let lower_bound=initial_min_counter.max(counter.highest());
+  // Native request_id embeds a u32 instance. Store a separate
+  // crash-replayed high-water journal under the private release cache
+  // BEFORE admitting any native Async Actor. Reservations are batched;
+  // an unclean restart skips unused IDs from the last synced block.
+  let async_journal=CounterJournal::open(
+   &cache.root().join("actor-async-instances.counterlog")
+  ).map_err(|e|Error::Counter(format!("Actor instance journal: {e:?}")))?;
+  let async_admission=AsyncAdmission::durable(async_journal,1024,32)
+   .map_err(|e|Error::Counter(format!("Actor instance allocator: {e:?}")))?;
   Ok(Self{
    cache,counter,lifetimes:ResidencyRegistry::new(),
    wire_registry:Arc::new(WireRegistry::new()),keys,target,max_retained,
-   async_admission:AsyncAdmission::new(1024,32)
-    .expect("nonzero default Actor continuation limits"),
+   async_admission,
    state:Mutex::new(State{
     highest_release_counter:lower_bound,active:None,
     images:BTreeMap::new(),catalogs:Vec::new(),
