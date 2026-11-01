@@ -11,3 +11,4 @@ sha2 = "0.10"
 ucell-wire = { path = "../ucell-wire" }
 ucellc-mir = { path = "../ucellc-mir" }
 ucellc-llvm = { path = "../ucellc-llvm" }
+ucellc-native-async = { path = "../ucellc-native-async" }
