@@ -4,6 +4,9 @@
 //! LLVM-generated native continuation ABI.
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{mpsc, Arc, Mutex, Weak};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool,Ordering};
+use std::any::Any;
 use std::time::Duration;
 use ucell_async_vm::{AwaitRequest, PlanMachine, RequestOutbox};
 use ucell_code_lifetime::CodeImage;
@@ -11,7 +14,7 @@ use ucell_lifecycle::{ImagePin,RetainReason};
 use ucell_coro::{Continuation, Event, Frame, ResumeError, Step, Status};
 use ucell_abi::ActorHandle;
 use ucell_native_async::{NativeMachine,NativeOutbox};
-use ucell_runtime::{ActorDecision, ActorRef, Runtime, RuntimeError, SendError};
+use ucell_runtime::{ActorDecision, ActorExit, ActorRef, Runtime, RuntimeError, SendError};
 use ucell_timer::{TimerId,TimerService,TimerError};
 use ucell_schema::{Value,Schema,AsyncActorSnapshotContract,AsyncActorDirectory,encode};
 use ucell_inbox::{DurableInbox,ActorKey,RequestKey,Admission,Phase};
@@ -60,21 +63,100 @@ enum Command {
     Timeout { request_id: u64 },
     Cancel,
 }
+/// Bounded per-continuation control resources. The timer registry owns
+/// only Weak TimerService handles, avoiding a timer->ReplyPort->timer
+/// reference cycle. Subscriptions are dropped as soon as the native
+/// Actor reaches a terminal state, preventing parent watcher leaks.
+#[derive(Default)]
+struct SessionControls{
+ deadlines:Mutex<HashMap<u64,(Weak<TimerService>,TimerId)>>,
+ exit_links:Mutex<Vec<Box<dyn Any+Send>>>,
+}
+impl SessionControls{
+ fn cancel_timeout(&self,id:u64){
+  let timer=self.deadlines.lock().unwrap_or_else(|e|e.into_inner()).remove(&id);
+  if let Some((service,timer_id))=timer{
+   if let Some(service)=service.upgrade(){service.cancel(timer_id);}
+  }
+ }
+ fn cleanup(&self){
+  let pending={
+   let mut guards=self.deadlines.lock().unwrap_or_else(|e|e.into_inner());
+   std::mem::take(&mut *guards)
+  };
+  for (_, (service,id)) in pending{
+   if let Some(service)=service.upgrade(){service.cancel(id);}
+  }
+  let links={
+   let mut guards=self.exit_links.lock().unwrap_or_else(|e|e.into_inner());
+   std::mem::take(&mut *guards)
+  };
+  drop(links);
+ }
+}
 /// A responder may be retained by an independent I/O executor. It only
 /// enqueues mailbox messages; it never runs user code inline.
 #[derive(Clone)]
 pub struct ReplyPort {
     address: Arc<ActorRef<Command>>,
+    controls: Arc<SessionControls>,
 }
 impl ReplyPort {
     pub fn reply(&self, request_id: u64, bytes: Vec<u8>) -> Result<(), HostError> {
-        self.address.try_send(Command::Reply { request_id, bytes }).map_err(admission)
+        self.address.try_send(Command::Reply { request_id, bytes }).map_err(admission)?;
+        // Once a matching response is accepted, do not keep a stale
+        // timeout callback holding capacity in the timer worker.
+        self.controls.cancel_timeout(request_id);
+        Ok(())
     }
     pub fn timeout(&self, request_id: u64) -> Result<(), HostError> {
+        self.controls.cancel_timeout(request_id);
         self.address.try_send(Command::Timeout { request_id }).map_err(admission)
     }
     pub fn cancel(&self) -> Result<(), HostError> {
-        self.address.try_send(Command::Cancel).map_err(admission)
+        let result=self.address.try_send(Command::Cancel).map_err(admission);
+        if result.is_ok(){self.controls.cleanup();}
+        result
+    }
+    /// Nonblocking one-shot control signal for a parent Actor exit.
+    /// The watcher only captures a Weak continuation reference, not
+    /// a strong parent->child cycle. Cancel fallback closes the
+    /// private continuation when its mailbox is already full.
+    pub fn cancel_on_parent_exit(&self)->impl FnOnce(ActorExit)+Send+'static{
+        let weak=Arc::downgrade(&self.address);
+        move |_|{
+            if let Some(address)=weak.upgrade(){
+                if address.try_send(Command::Cancel).is_err(){let _=address.close();}
+            }
+        }
+    }
+    /// Tracked, request-scoped deadline. The callback marks the
+    /// deadline flag before issuing the Timeout event; ReplyPort::reply
+    /// cancels its TimerId as soon as a response was admitted.
+    pub fn schedule_tracked_timeout(
+        &self,timers:&Arc<TimerService>,request_id:u64,delay:Duration,
+        expired:Arc<AtomicBool>
+    )->Result<TimerId,TimerError>{
+        {
+         let guards=self.controls.deadlines.lock()
+          .unwrap_or_else(|e|e.into_inner());
+         if guards.contains_key(&request_id){return Err(TimerError::Full);}
+        }
+        let responder=self.clone();
+        let fired=Arc::clone(&expired);
+        let id=timers.schedule(delay,move||{
+            fired.store(true,Ordering::Release);
+            let _=responder.timeout(request_id);
+        })?;
+        let mut guards=self.controls.deadlines.lock()
+         .unwrap_or_else(|e|e.into_inner());
+        if !expired.load(Ordering::Acquire){
+            guards.insert(request_id,(Arc::downgrade(timers),id));
+        } // Timer may have fired before registration; never insert stale IDs.
+        Ok(id)
+    }
+    pub fn cancel_tracked_timeout(&self,id:u64){
+        self.controls.cancel_timeout(id);
     }
     /// Route an await timeout through the shared bounded timer service.
     /// The resulting TimerId should be cancelled after a successful reply,
@@ -120,6 +202,22 @@ impl AsyncSession {
         self
     }
     pub fn responder(&self) -> ReplyPort { self.responder.clone() }
+    /// Keep a detachable parent exit subscription until the native
+    /// continuation actually reaches its terminal cleanup. Dropping
+    /// the result receiver must not detach its parent safety link.
+    pub fn retain_parent_exit_link(&self,link:Box<dyn Any+Send>){
+        let controls=&self.responder.controls;
+        let mut guards=controls.exit_links.lock()
+            .unwrap_or_else(|e|e.into_inner());
+        if self.responder.address.is_quiescent(){
+            drop(guards);drop(link);return;
+        }
+        guards.push(link);
+        drop(guards);
+        // A completion could race with registration. Re-check after
+        // insertion to avoid leaving a stale parent subscription.
+        if self.responder.address.is_quiescent(){controls.cleanup();}
+    }
     pub fn cancel(&self) -> Result<(), HostError> { self.responder.cancel() }
     /// Poll the owned final outcome without blocking any Actor scheduler
     /// thread. A successful Some consumes the terminal result; callers
@@ -506,6 +604,8 @@ where
             .map_err(HostError::Frame)?,
         StartMode::Yielded=>Frame::from_yielded(code,machine),
     };
+    let controls=Arc::new(SessionControls::default());
+    let terminal_controls=Arc::clone(&controls);
     let mut effect=Some(Arc::new(Mutex::new(effect)));
     let mut live_frame = Some(restored);
     let mut residency = residency;
@@ -523,6 +623,7 @@ where
                     if let Err(error)=context.complete(*request_id,bytes){
                         live_frame.take();
                         effect.take();
+                        terminal_controls.cleanup();
                         residency.take();
                         if let Some(tx)=completion.take(){let _=tx.send(Err(error));}
                         return ActorDecision::Stop;
@@ -548,7 +649,9 @@ where
                 Ok(request) => {
                     let port = self_weak.lock()
                         .unwrap_or_else(|p| p.into_inner()).upgrade()
-                        .map(|address| ReplyPort { address });
+                        .map(|address| ReplyPort {
+                            address,controls:Arc::clone(&terminal_controls)
+                        });
                     match port {
                         None => Some(Err(HostError::ActorClosed)),
                         Some(port) => match deliver_effect(
@@ -573,6 +676,7 @@ where
             // Callback captures may contain native destructors and MUST be
             // destroyed while the old release residency pin is still held.
             effect.take();
+            terminal_controls.cleanup();
             residency.take(); // any offloaded worker has its own cloned pin
             if let Some(tx) = completion.take() { let _ = tx.send(outcome); }
             ActorDecision::Stop
@@ -582,7 +686,9 @@ where
     }).map_err(HostError::Runtime)?;
     let actor = Arc::new(actor);
     *self_address.lock().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(&actor);
-    let port = ReplyPort { address: Arc::clone(&actor) };
+    let port = ReplyPort {
+        address: Arc::clone(&actor),controls
+    };
     match start_mode{
         StartMode::New=>port.address.try_send(Command::Begin).map_err(admission)?,
         StartMode::Yielded=>port.address.try_send(Command::Continue).map_err(admission)?,
