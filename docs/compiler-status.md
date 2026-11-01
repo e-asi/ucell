@@ -91,3 +91,34 @@ See `docs/native-llvm-actor.md` and `examples/cer-llvm-actor/`.
 **SOURCE ONLY:** This implementation has not been compiled or run.
 Direct Actor Async/await, arbitrary calls, aggregate state, native
 yield/resume scheduling, linking and unload stress tests remain open.
+
+## Read-only Async Actor native LLVM snapshot profile
+
+The compiler can now lower an Actor's `async on @id(...)`
+Handler with scalar state reads into the existing LLVM-native
+GuestAsyncV1 state machine. Each `state.field` is rewritten to
+a private immutable frame parameter, supplied from an atomically
+captured `VersionedActorRef::snapshot_ticket()`. Direct async
+mutation of Actor state, raw state borrows and unsupported
+nested awaits are explicitly rejected.
+
+The new `actor-async-llvm-generate` command outputs both native
+LLVM continuation source and a canonical
+`actor-async-contract.bin` manifest. The shared `ucell-schema`
+contract validates Actor type ID, schema version, Handler ID,
+ordered state field IDs/kinds and message argument kinds.
+
+The Host and ReleaseManager now support version-bound admission:
+a verified ARB entry
+`metadata/actor-async-contract.bin` (kind 2) is parsed during
+signed prepare; an associated GuestAsyncV1 export is required
+before publication. A `StateTicket` tied to an old still-prepared
+release can start on its own old CodeImage even after a newer
+default release is activated.
+
+See `docs/native-llvm-async-actor.md` and
+`examples/cer-llvm-async-actor/`. Source implementation only:
+NO compilation, tests or runtime execution was performed.
+Multiple async handlers in one hybrid image, async state writes
+via mailbox CAS, autonomous routing, complete hot-upgrade restore
+and performance validation remain incomplete.
