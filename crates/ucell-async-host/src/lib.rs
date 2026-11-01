@@ -685,6 +685,20 @@ where
         }
     }).map_err(HostError::Runtime)?;
     let actor = Arc::new(actor);
+    // Terminal handler cleanup covers ordinary completion. A private
+    // continuation Actor may also be force-closed when Cancel cannot
+    // enter a full mailbox. Its quiescent exit notification then
+    // releases outstanding timer slots and parent exit subscriptions.
+    // Use a Weak control reference to avoid Actor->callback->control
+    // cycles and never invoke a blocking watcher on an Actor scheduler.
+    let weak_controls=Arc::downgrade(&controls);
+    let exit_watch=actor.watch_exit_callback(move |_|{
+        if let Some(controls)=weak_controls.upgrade(){controls.cleanup();}
+    }).map_err(|e|HostError::Plan(format!(
+        "cannot register private continuation cleanup hook: {e:?}"
+    )))?;
+    controls.exit_links.lock().unwrap_or_else(|e|e.into_inner())
+        .push(Box::new(exit_watch));
     *self_address.lock().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(&actor);
     let port = ReplyPort {
         address: Arc::clone(&actor),controls
