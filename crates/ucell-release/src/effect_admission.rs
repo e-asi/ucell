@@ -169,14 +169,11 @@ impl EffectAdmission{
      drop(permit);
      return;
     }
-    let expired_for_timer=Arc::clone(&expired);
-    let timeout_port=port.clone();
     let request_id=request.request_id;
-    match timers.schedule(*deadline,move||{
-     expired_for_timer.store(true,Ordering::Release);
-     let _=timeout_port.timeout(request_id);
-    }){
-     Ok(id)=>(at,Some((Arc::clone(timers),id))),
+    match port.schedule_tracked_timeout(
+     timers,request_id,*deadline,Arc::clone(&expired)
+    ){
+     Ok(_)=>(at,true),
      Err(_)=>{
       ledger.deadline_rejected();
       let _=port.cancel();
@@ -184,10 +181,11 @@ impl EffectAdmission{
       return;
      }
     }
-   }else{(None,None)};
+   }else{(None,false)};
    let callback=Arc::clone(&shared);
    let cancelled=port.clone();
    let rejected_port=port.clone();
+   let request_id=request.request_id;
    let counts=ledger.clone();
    let scheduled=pool.try_submit(move||{
     // A saturated worker queue can keep a request waiting beyond its
@@ -215,7 +213,7 @@ impl EffectAdmission{
    if matches!(scheduled,Err(SubmitError::Full|SubmitError::Closed)){
     // No external work was accepted; free the timer slot now instead
     // of retaining an unnecessary timeout until its future deadline.
-    if let Some((service,id))=timer_ticket{service.cancel(id);}
+    if timer_ticket{rejected_port.cancel_tracked_timeout(request_id);}
     ledger.executor_rejected();
     let _=rejected_port.cancel();
    }
