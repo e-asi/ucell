@@ -1472,3 +1472,74 @@ This milestone is NOT a verified or production-ready implementation.
 - All changes committed to one existing feature/runtime-s0
   development branch. As requested: NO compilation, tests,
   CI, native execution, performance measurements or merge to main.
+
+## LLVM Async Actor read-only snapshot + signed hybrid CodeImage (source milestone)
+
+- Added `ucellc-native-async/src/actor_llvm.rs`: `.cer`
+  `async on` Handler can read immutable `state.field` scalar
+  snapshots (i64/u64/bool) across `await`. The compiler rewrites
+  field reads to reserved typed frame parameters, rejects mutable
+  state writes, raw field dereference, unsupported constructor/async
+  constructs, duplicate Actor-wide Handler message IDs and reserved
+  argument identifiers. Async Handler machine code is generated
+  through the existing verified native async MIR / LLVM / GuestAsyncV1
+  state-machine stack.
+- Added `ucell-schema/src/async_snapshot.rs`:
+  `AsyncActorSnapshotContract` is a canonical portable bounded
+  manifest with exact u128 Actor type ID, Schema version, qualified
+  Handler, Handler message ID, ordered state fields and ordered
+  message parameter kinds. It supports strict encode/decode and
+  produces canonical `Record{1:U64(instance),2:Array(snapshot+args)}`
+  START frames only after Schema materialization and typed message
+  admission. A snapshot is owned data; it stores no Actor pointer.
+- New CLI `actor-async-llvm-generate` and `-build` output
+  `machine.ll`, native GuestAsyncV1 bridge and
+  `actor-async-contract.bin`.
+- Added `ucell_async_host::spawn_native_actor_snapshot_pinned`:
+  manifest, exact CodeImage.schema and canonical state/message
+  are validated before native resume; a Continuation ImagePin
+  protects async frames through suspended effects, replies,
+  timeouts and cancellation.
+- Added `ReleaseManager::spawn_native_actor_snapshot`:
+  obtains a Continuation-classified pin under the release mutex,
+  verifies atomic `StateTicket` release_id/type/schema/revision
+  against the PREPARED CodeImage, decodes original state bytes and
+  launches via Host. Already-running old Actors may start old-code
+  continuations after a new default release is activated, provided
+  their old release remains prepared and unretired.
+- **ARB signature provenance implemented:** `ReleaseManager::prepare`
+  reads `metadata/actor-async-contract.bin` (resource kind 2)
+  only from the Ed25519 VerifiedBundle, requires manifest-schema
+  identity and a compatible native `ucell_guest_async_v1` export
+  before publication, and retains exactly those signed bytes in
+  Prepared. High-level spawn no longer accepts user-supplied
+  loose metadata. A lower-level Host API still exists for callers
+  that independently authenticate native release metadata.
+- Added `ucellc-actor/src/hybrid_llvm.rs`: one source-only
+  **Hybrid Actor** profile compiles >=1 synchronous LLVM Handler
+  and exactly one LLVM async Handler, combines original canonical
+  GuestV1 + async GuestAsyncV1 bridges, and links both native LLVM
+  `actor.ll` + `machine.ll` objects into ONE cdylib CodeImage.
+  The duplicate async-only reject_sync GuestV1 export is suppressed.
+  Sync and async actor schemas and type IDs are checked for equality
+  before generating the hybrid project.
+- New CLI `actor-hybrid-llvm-generate` / `-build` outputs the
+  combined ABI project and the signed-ARB-ready async contract.
+  Updated examples/cer-llvm-async-actor with a synchronous state
+  mutation Handler and a read-only asynchronous quote Handler.
+- Source-only regressions cover state snapshot frame encoding,
+  schema/type/version/Handler mismatch rejection, native Host
+  admission, old release StateTicket matching, Ed25519 ARB metadata
+  tamper rejection, and hybrid GuestV1/GuestAsyncV1 export identity.
+- Updated docs/native-llvm-async-actor.md,
+  docs/compiler-status.md and docs/implementation-status.md.
+- OPEN: multiple async handlers under one hybrid guest,
+  automatic ordinary Actor mailbox -> async dispatch, async state
+  mutation via StateTicket/CAS at resumed mailbox turn, automated
+  ARB packaging/manifest placement, general native Effect ABI,
+  complete hot-code upgrade/rollback, parallel scheduler load
+  integration, compiler and OS-native end-to-end validation.
+- All changes in feature/runtime-s0 only. No new branch, merge,
+  compiler invocation, test execution, CI, benchmarks or final
+  production unload/security proof was performed. All claims
+  refer to committed, UNVERIFIED source implementation.
