@@ -30,6 +30,8 @@ pub use actor_async_commit::{AsyncCommitSession,AsyncCommitError,CommitProgress}
 pub mod actor_router;
 pub use actor_router::{RoutedActorMessage,PendingAsyncRoute,RouteReject,
  RoutedActorRef,RoutedWireMessage,WireRouteReject,WirePacketReject};
+pub mod actor_route_pump;
+pub use actor_route_pump::{ActorRoutePump,RouteCompletion,RouteCompletionError};
 pub mod async_admission;
 pub use async_admission::{AsyncAdmission,AsyncPermit,AdmissionError,AdmissionStats};
 pub mod effect_admission;
