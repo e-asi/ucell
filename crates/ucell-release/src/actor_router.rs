@@ -567,6 +567,14 @@ mod tests{
             "x86_64-unknown-linux-gnu".into(),0,4).unwrap();
         releases.set_actor_async_limits(1,1).unwrap();
         let (schema,manifest,message,_)=fixtures();
+        releases.wire_registry.register(
+            schema.type_id,5,Schema{
+                type_id:schema.type_id,version:schema.version,
+                fields:vec![Field{
+                    id:1,name:"amount".into(),kind:Kind::U64,default:None
+                }]
+            }
+        ).unwrap();
         let id=[217u8;32];
         let code=Arc::new(CodeImage::new(1,id,schema.version,()));
         releases.lifetimes.register(Arc::clone(&code)).unwrap();
@@ -585,14 +593,15 @@ mod tests{
                 code,program,async_contract:Some(manifest),
             });
         }
-        let first=releases.route_actor_message(&actor,message.clone()).unwrap();
+        let sender=releases.bind_actor(&actor);
+        let first=sender.send(message.clone()).unwrap();
         let mut pending=match first{
             RoutedActorMessage::Asynchronous(pending)=>pending,
             RoutedActorMessage::Synchronous(_)=>panic!("wrong dispatch"),
         };
         let instance=pending.instance().unwrap();
         assert_ne!(instance,0);
-        let rejection=releases.route_actor_message(&actor,message.clone());
+        let rejection=sender.send(message.clone());
         let Err(rejection)=rejection else{panic!("quota bypass")};
         assert_eq!(rejection.original,message);
         assert_eq!(releases.actor_async_stats().active,1);
@@ -601,7 +610,25 @@ mod tests{
         assert_eq!(releases.actor_async_stats().active,0);
         assert!(pending.cancel_pending().is_err());
         drop(pending);
-        let second=releases.route_actor_message(&actor,message).unwrap();
+        let wire=WireEnvelope{
+            actor_type_id:91,schema_version:2,handler_id:5,
+            request_id:601,arguments:Value::Record(BTreeMap::from([
+                (1,Value::U64(3))
+            ])),
+        };
+        let RoutedWireMessage{request_id,route,..}=sender.send_wire(wire.clone()).unwrap();
+        assert_eq!(request_id,601);
+        let mut pending=match route{
+            RoutedActorMessage::Asynchronous(pending)=>pending,
+            RoutedActorMessage::Synchronous(_)=>panic!("expected signed async route"),
+        };
+        assert_eq!(pending.message(),&message);
+        pending.cancel_pending().unwrap();
+        let forged=WireEnvelope{actor_type_id:99,..wire.clone()};
+        let error=sender.send_wire(forged.clone()).err()
+            .expect("wire actor type mismatch must fail");
+        assert_eq!(error.original,forged);
+        let second=sender.send(message).unwrap();
         let mut pending=match second{
             RoutedActorMessage::Asynchronous(pending)=>pending,
             RoutedActorMessage::Synchronous(_)=>panic!("wrong dispatch"),
