@@ -53,8 +53,10 @@ pub struct PendingAsyncRoute{
 impl PendingAsyncRoute{
     pub fn message(&self)->&Value{&self.message}
     pub fn expected_release(&self)->[u8;32]{self.expected_release}
-    pub fn instance(&self)->u32{
-        self.permit.as_ref().expect("route already started").instance()
+    /// Allocated monotonic ID, present only while this route has not
+    /// already started. Never fabricate zero or reuse a released ID.
+    pub fn instance(&self)->Option<u32>{
+        self.permit.as_ref().map(|permit|permit.instance())
     }
     fn ready_ticket(&mut self)->Result<Option<StateTicket>,Error>{
         if self.terminal{
@@ -146,7 +148,9 @@ impl PendingAsyncRoute{
         mailbox_capacity:usize,budget:u32,effect:F
     )->Result<Option<AsyncSession>,Error>
     where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
-        let instance=self.instance();
+        let instance=self.instance().ok_or_else(||Error::Async(
+            "native Actor route has no remaining instance reservation".into()
+        ))?;
         self.try_start(releases,runtime,instance,mailbox_capacity,budget,effect)
     }
     pub fn try_start_for_commit_allocated<F>(
@@ -154,7 +158,9 @@ impl PendingAsyncRoute{
         mailbox_capacity:usize,budget:u32,effect:F
     )->Result<Option<AsyncCommitSession>,Error>
     where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
-        let instance=self.instance();
+        let instance=self.instance().ok_or_else(||Error::Async(
+            "native Actor route has no remaining instance reservation".into()
+        ))?;
         self.try_start_for_commit(releases,runtime,instance,mailbox_capacity,budget,effect)
     }
 }
@@ -279,6 +285,83 @@ mod tests{
         assert_eq!(is_async_method(Some(&directory),&sync_message),Ok(false));
         assert_eq!(is_async_method(None,&async_message),Ok(false));
         assert!(is_async_method(Some(b"tampered"),&async_message).is_err());
+    }
+
+    #[test]
+    fn signed_async_route_reserves_quota_before_mailbox_and_refunds_on_drop(){
+        use std::sync::Arc;
+        use std::collections::HashMap;
+        use std::time::{Duration,Instant,SystemTime,UNIX_EPOCH};
+        use ed25519_dalek::SigningKey;
+        use ucell_app::{GuestProgram,spawn};
+        use ucell_code_lifetime::CodeImage;
+        use super::super::{Prepared,ReleaseInfo};
+        let nonce=SystemTime::now().duration_since(UNIX_EPOCH)
+            .unwrap().as_nanos();
+        let root=std::env::temp_dir().join(format!(
+            "ucell-async-route-{}-{nonce}",std::process::id()
+        ));
+        let signer=SigningKey::from_bytes(&[119u8;32]);
+        let keys=HashMap::from([
+            ("router".into(),signer.verifying_key())
+        ]);
+        let releases=ReleaseManager::open(&root,keys,
+            "x86_64-unknown-linux-gnu".into(),0,4).unwrap();
+        releases.set_actor_async_limits(1,1).unwrap();
+        let (schema,manifest,message,_)=fixtures();
+        let id=[217u8;32];
+        let code=Arc::new(CodeImage::new(1,id,schema.version,()));
+        releases.lifetimes.register(Arc::clone(&code)).unwrap();
+        let program=Arc::new(GuestProgram::new(
+            Arc::clone(&code),schema,|_,_,_|Ok(Value::Null)
+        ).unwrap());
+        let runtime=Runtime::new(1,4).unwrap();
+        let actor=spawn(&runtime,8,Arc::clone(&program),
+            Value::Record(BTreeMap::new())).unwrap();
+        {
+            let mut state=super::super::lock(&releases.state);
+            state.active=Some(id);
+            state.images.insert(id,Prepared{
+                info:ReleaseInfo{release_id:id,version:1,
+                    release_counter:1,state_schema:2,active:true},
+                code,program,async_contract:Some(manifest),
+            });
+        }
+        let first=releases.route_actor_message(&actor,message.clone()).unwrap();
+        let mut pending=match first{
+            RoutedActorMessage::Asynchronous(pending)=>pending,
+            RoutedActorMessage::Synchronous(_)=>panic!("wrong dispatch"),
+        };
+        let instance=pending.instance().unwrap();
+        assert_ne!(instance,0);
+        let rejection=releases.route_actor_message(&actor,message.clone());
+        let Err(rejection)=rejection else{panic!("quota bypass")};
+        assert_eq!(rejection.original,message);
+        assert_eq!(releases.actor_async_stats().active,1);
+        drop(pending);
+        assert_eq!(releases.actor_async_stats().active,0);
+        let second=releases.route_actor_message(&actor,message).unwrap();
+        let mut pending=match second{
+            RoutedActorMessage::Asynchronous(pending)=>pending,
+            RoutedActorMessage::Synchronous(_)=>panic!("wrong dispatch"),
+        };
+        assert!(pending.instance().unwrap()>instance);
+        assert!(pending.try_start(&releases,&runtime,instance,4,4,|_,_|{})
+            .is_err(),"stale caller instance must not bypass reservation");
+        let deadline=Instant::now()+Duration::from_secs(2);
+        loop{
+            match pending.try_start_allocated(&releases,&runtime,4,4,|_,_|{}){
+                Ok(None)=>{
+                    assert!(Instant::now()<deadline);
+                    std::thread::yield_now();
+                }
+                Err(_)=>break, // no native CodeImage loaded in fixture
+                Ok(Some(_))=>panic!("fake native CodeImage executed"),
+            }
+        }
+        assert_eq!(releases.actor_async_stats().active,0);
+        drop((actor,releases,runtime));
+        let _=std::fs::remove_dir_all(root);
     }
     #[test]
     fn legacy_signed_single_handler_remains_supported(){
