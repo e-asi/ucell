@@ -1603,3 +1603,72 @@ This milestone is NOT a verified or production-ready implementation.
   async FRAME_ID/version compatibility and multi-version hot swap
   end-to-end native tests, OS compiler ABI verification and
   production performance acceptance.
+
+## Mailbox-ordered async Actor routing and optimistic post-await state commit
+
+- Extended `ucell_app::Inbound` with a new Snapshot mailbox command:
+  `VersionedActorRef::submit_snapshot()` captures a
+  `StateTicket` (original CodeImage ID, Actor type/schema,
+  exact state bytes and revision) IN the serialized Actor mailbox
+  turn, after all earlier synchronous messages. `SnapshotReceipt`
+  exposes nonblocking `try_result` and Host-thread-only
+  `wait(timeout)`.
+- Extended `ucell_app::Inbound` with release-bound synchronous
+  dispatch: `submit_release_bound(release_id,message)` checks
+  the expected CodeImage ID INSIDE the same ProgramCell lock
+  used for normal handler execution and migrations. Wrong-release
+  messages fail explicitly instead of being reinterpreted as a
+  different version's Handler. `BoundCallReceipt` exposes a
+  nonblocking acknowledgment.
+- Added `ucell-release/src/actor_router.rs` and the opt-in
+  `ReleaseManager::route_actor_message`: classifies canonical
+  MessageId only against a previously VERIFIED signed prepared
+  method directory. Sync messages get a release-bound mailbox
+  turn; Async messages enqueue a mailbox-ordered snapshot turn
+  and return `PendingAsyncRoute`. Host pollers call
+  `try_start` or `try_start_for_commit` once the queued
+  snapshot resolves; migration to a different release before
+  the snapshot is rejected. Mailbox admission failures return
+  `RouteReject` with the ORIGINAL Value intact for retry.
+- Added `AsyncSession::try_result()` to collect the finished
+  native continuation outcome nonblockingly rather than blocking
+  an Actor scheduler worker on its mpsc receiver.
+- Added `ucell-release/src/actor_async_commit.rs`:
+  `AsyncCommitSession::poll_with` decodes terminal native
+  result into a canonical Value, runs a trusted Host mapper
+  ONCE to create candidate Actor state, and submits the
+  ORIGINAL StateTicket + candidate to the Actor mailbox CAS.
+  On `CallError::Full`, candidate is retained for retry; no
+  duplicate async effects or mapper invocation. Accepted
+  mailbox CAS is observed through a nonblocking CommitReceipt,
+  and the new committed revision is a terminal idempotent
+  polling result.
+- Added `ReleaseManager::spawn_actor_async_message_for_commit`:
+  native START and delayed optimistic commit share the same
+  immutable StateTicket; no post-await re-snapshot that could
+  mislabel stale work as current. Original ProgramCell CAS
+  requires release ID, Actor type/schema ID, state revision
+  and exact previously serialized state to all match before
+  applying the schema-materialized candidate. Hot-updated
+  Actors cannot be overwritten by old await completion.
+- Hardened signed ARB prepare: when both MessageCatalog and
+  AsyncActorDirectory/legacy contract exist, all sync and
+  async Handler IDs must be disjoint. Conflicting signed
+  resources are rejected BEFORE loading the native library.
+- Added source regression fixtures for mailbox snapshot
+  ordering, release-bound sync refusal on migration, successful
+  and stale async CAS, signed route lookup and invalid metadata,
+  and sync/async Handler ID collision rejection.
+- New detailed documentation:
+  `docs/async-actor-mailbox-cas.md`; updated
+  `docs/native-llvm-async-actor.md` and
+  `docs/implementation-status.md`.
+- OPEN: ordinary Actor send() default async dispatch, full
+  network/wire ingress integration, persistent unique async
+  instance allocation, per-Actor/global effect credits,
+  compiler-generated .cer async state commit syntax, native
+  multiversion upgrade resume tests, allocator/scheduler
+  performance, final language/type safety and ABI closure.
+- SOURCE ONLY: no compilation, tests, CI, native DLL/SO
+  execution, hot-upgrade stress or benchmarks were run. All
+  commits in existing feature/runtime-s0; main untouched.
