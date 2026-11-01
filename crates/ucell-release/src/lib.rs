@@ -464,7 +464,8 @@ impl ReleaseManager{
   let session=self.spawn_actor_async_message(
    runtime,actor,message,instance,mailbox_capacity,budget,guarded
   )?;
-  Ok((instance,session.cancel_when_dropped()))
+  let session=actor_router::link_parent_exit(actor,session)?;
+  Ok((instance,session))
  }
  /// Allocation-safe direct post-await CAS start. The continuation
  /// and original StateTicket belong to the same release and each
@@ -488,8 +489,9 @@ impl ReleaseManager{
    runtime,ticket.release_id,handle,&ticket,message,
    instance,mailbox_capacity,budget,guarded
   )?;
+  let session=actor_router::link_parent_exit(actor,session)?;
   Ok((instance,AsyncCommitSession::new(
-   actor.clone(),ticket,session.cancel_when_dropped()
+   actor.clone(),ticket,session
   )))
  }
  /// Actor-local release identity, not global DEFAULT activation,
