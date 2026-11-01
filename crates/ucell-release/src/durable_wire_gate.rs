@@ -208,6 +208,31 @@ mod tests{
   std::fs::remove_file(&path).unwrap();
  }
  #[test]
+ fn prepared_request_survives_crash_without_claiming_effect_was_dispatched(){
+  let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+  let path=std::env::temp_dir().join(format!(
+   "ucell-wire-prepared-{}-{nonce}.journal",std::process::id()
+  ));
+  let actor=ActorKey{durable_id:800,incarnation:3};
+  let wire=packet(715);
+  {
+   let gate=DurableWireGate::new(
+    Arc::new(DurableInbox::open(&path).unwrap()),actor
+   ).unwrap();
+   assert!(matches!(gate.admit([2;32],&wire).unwrap(),WireGateAdmission::New(_)));
+  }
+  let gate=DurableWireGate::new(
+   Arc::new(DurableInbox::open(&path).unwrap()),actor
+  ).unwrap();
+  let WireGateAdmission::Prepared(intent)=gate.admit([2;32],&wire).unwrap()
+   else{panic!("prepared state lost");};
+  let _dispatch=intent.mark_dispatched().unwrap();
+  assert!(matches!(gate.admit([2;32],&wire).unwrap(),
+   WireGateAdmission::Uncertain));
+  drop(gate);
+  std::fs::remove_file(path).unwrap();
+ }
+ #[test]
  fn intent_logged_is_uncertain_and_conflicting_replay_is_rejected(){
   let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
   let path=std::env::temp_dir().join(format!(
