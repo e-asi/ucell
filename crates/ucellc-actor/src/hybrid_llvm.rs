@@ -165,6 +165,75 @@ mod __ucell_native_async_handlers {
    _=>Err(()),
   }
  }
+ #[cfg(test)]
+ mod route_tests{
+  use super::*;
+  fn event(kind:u32)->NativeAsyncEvent{
+   NativeAsyncEvent{
+    kind,reserved:0,request_id:0,
+    payload:ByteSpan{ptr:std::ptr::null(),len:0}
+   }
+  }
+  fn call_route(value:Value,kind:u32)->Result<(usize,Value),()>{
+   let bytes=encode(&value).map_err(|_|())?;
+   let frame=ByteSpan{ptr:bytes.as_ptr(),len:bytes.len()};
+   let (selector,canonical)=route(frame,event(kind))?;
+   Ok((selector,decode(&canonical).map_err(|_|())?))
+  }
+  #[test]
+  fn signed_method_selector_is_removed_before_child_native_start(){
+   for (method,index) in [
+"#);
+ for (i,contract) in projects.iter().enumerate(){
+  writeln!(&mut native_dispatch,
+   "    ({}u64,{i}usize),",contract.contract.message_id
+  ).unwrap();
+ }
+ native_dispatch.push_str(r#"
+   ]{
+    let start=Value::Record(BTreeMap::from([
+     (1,Value::U64(9)),(2,Value::Array(Vec::new())),
+     (3,Value::U64(method))
+    ]));
+    let (selected,unwrapped)=call_route(start,ASYNC_EVENT_START).unwrap();
+    assert_eq!(selected,index);
+    let Value::Record(fields)=unwrapped else{panic!()};
+    assert_eq!(fields.len(),2);
+    assert!(!fields.contains_key(&3));
+   }
+   let invalid=Value::Record(BTreeMap::from([
+    (1,Value::U64(9)),(2,Value::Array(Vec::new())),
+    (3,Value::U64(u64::MAX))
+   ]));
+   assert!(call_route(invalid,ASYNC_EVENT_START).is_err());
+  }
+  #[test]
+  fn restored_frame_fingerprint_never_selects_another_handler(){
+   for (id,index) in [
+"#);
+ for (i,_) in projects.iter().enumerate(){
+  writeln!(&mut native_dispatch,
+   "    (handler_{i}::FRAME_ID,{i}usize),"
+  ).unwrap();
+ }
+ native_dispatch.push_str(r#"
+   ]{
+    let state=Value::Record(BTreeMap::from([
+     (1,Value::U64(9)),(2,Value::U64(1)),
+     (3,Value::Record(BTreeMap::new())),
+     (4,Value::U64(2)),(5,Value::Bytes(id.to_vec()))
+    ]));
+    let (selected,_) = call_route(state,ASYNC_EVENT_REPLY).unwrap();
+    assert_eq!(selected,index);
+   }
+   let forged=Value::Record(BTreeMap::from([
+    (1,Value::U64(9)),(2,Value::U64(1)),
+    (3,Value::Record(BTreeMap::new())),
+    (4,Value::U64(2)),(5,Value::Bytes(vec![255;32]))
+   ]));
+   assert!(call_route(forged,ASYNC_EVENT_REPLY).is_err());
+  }
+ }
  unsafe extern "C" fn dispatch(
   context:*mut c_void,actor:ActorHandle,frame:ByteSpan,event:NativeAsyncEvent,
   next:*mut MutableByteSpan,effect:*mut MutableByteSpan,
