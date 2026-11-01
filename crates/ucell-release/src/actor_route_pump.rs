@@ -38,6 +38,22 @@ impl RouteCompletion{
     /// Public error mapping is intentionally stable and information-
     /// minimal. Private native/Host diagnostics belong in server logs,
     /// NOT in untrusted wire response payloads.
+    /// Encode an authenticated transport's public response. On a
+    /// response-body size overflow, emit a small INTERNAL response
+    /// with identical request identity rather than dropping the only
+    /// reply a client is waiting for. This does NOT retry execution.
+    pub fn into_encoded_response(self)->Result<Vec<u8>,ResponseError>{
+        let mut response=self.into_wire_response();
+        match ucell_wire::response::encode(&response){
+            Ok(bytes)=>Ok(bytes),
+            Err(ResponseError::TooLarge)=>{
+                response.status=ResponseStatus::Internal;
+                response.value=Value::Null;
+                ucell_wire::response::encode(&response)
+            }
+            Err(error)=>Err(error)
+        }
+    }
     pub fn into_wire_response(self)->WireResponse{
         let (status,value)=match self.outcome{
             Ok(value)=>(ResponseStatus::Ok,value),
@@ -243,7 +259,7 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
             let id=result.request_id;
             EncodedRouteCompletion{
                 request_id:id,
-                encoded:ucell_wire::response::encode(&result.into_wire_response())
+                encoded:result.into_encoded_response()
             }
         }).collect()
     }
@@ -264,6 +280,22 @@ mod tests{
     use ucell_schema::{Field,Kind,Schema,AsyncActorSnapshotContract,AsyncActorDirectory};
     use super::super::{ReleaseManager,Prepared,ReleaseInfo};
 
+    #[test]
+    fn oversized_result_emits_public_error_with_original_correlation_id(){
+        let event=RouteCompletion{
+            actor_type_id:44,request_id:u128::MAX-4,
+            handler_id:9,client_schema_version:7,
+            outcome:Ok(Value::Bytes(vec![77u8;ucell_wire::MAX_FRAME]))
+        };
+        let bytes=event.into_encoded_response().unwrap();
+        let result=ucell_wire::response::decode(&bytes).unwrap();
+        assert_eq!(result.request_id,u128::MAX-4);
+        assert_eq!(result.actor_type_id,44);
+        assert_eq!(result.handler_id,9);
+        assert_eq!(result.client_schema_version,7);
+        assert_eq!(result.status,ResponseStatus::Internal);
+        assert_eq!(result.value,Value::Null);
+    }
     #[test]
     fn unified_pump_keeps_wire_request_ids_and_enforces_capacity(){
         let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
