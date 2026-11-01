@@ -1,0 +1,265 @@
+//! Bounded, explicitly polled Host ingress for signed Actor sync and
+//! native Async Handler messages. The pump never blocks an Actor worker,
+//! executes a network callback inline, or creates a background thread.
+//! Its poll budget bounds how much Host control work occurs per turn.
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::Duration;
+use ucell_app::{BoundCallReceipt,CallError};
+use ucell_async_host::{AsyncSession,HostError,ReplyPort};
+use ucell_async_vm::AwaitRequest;
+use ucell_effects_executor::EffectHandle;
+use ucell_runtime::Runtime;
+use ucell_schema::{Value,decode,Error as SchemaError};
+use ucell_timer::TimerService;
+use ucell_wire::WireEnvelope;
+use super::{
+    actor_router::{RoutedActorRef,RoutedActorMessage,PendingAsyncRoute,
+        WireRouteReject,WirePacketReject},
+    Error,
+};
+
+#[derive(Debug)]
+pub enum RouteCompletionError{
+    Sync(CallError),
+    Start(Error),
+    Native(HostError),
+    Decode(SchemaError),
+}
+#[derive(Debug)]
+pub struct RouteCompletion{
+    pub request_id:u128,
+    pub handler_id:u32,
+    pub client_schema_version:u32,
+    pub outcome:Result<Value,RouteCompletionError>,
+}
+enum InFlightState{
+    Sync(BoundCallReceipt),
+    Admission(PendingAsyncRoute),
+    Native(AsyncSession),
+}
+struct InFlight{
+    request_id:u128,
+    handler_id:u32,
+    client_schema_version:u32,
+    state:InFlightState,
+}
+/// Host-specific bounded ingress facade: call send_wire/send_packet and
+/// poll(max_steps) from an event-loop thread. No task makes progress
+/// without Host polls EXCEPT the existing Actor scheduler and dedicated
+/// Effect workers. Dropping the pump cancels its owned native sessions.
+pub struct ActorRoutePump<'a,F>
+where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
+    sender:RoutedActorRef<'a>,
+    runtime:&'a Runtime,
+    effects:EffectHandle,
+    timers:Arc<TimerService>,
+    effect:Arc<F>,
+    timeout:Duration,
+    continuation_mailbox:usize,
+    reductions_per_turn:u32,
+    capacity:usize,
+    inflight:VecDeque<InFlight>,
+}
+impl<'a,F> ActorRoutePump<'a,F>
+where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
+    pub fn new(
+        sender:RoutedActorRef<'a>,runtime:&'a Runtime,
+        effects:EffectHandle,timers:Arc<TimerService>,
+        effect:F,capacity:usize,timeout:Duration,
+        continuation_mailbox:usize,reductions_per_turn:u32,
+    )->Result<Self,&'static str>{
+        if capacity==0||timeout.is_zero()||
+           continuation_mailbox==0||reductions_per_turn==0{
+            return Err("Actor route pump capacity, timeout, mailbox and budget must be nonzero");
+        }
+        Ok(Self{
+            sender,runtime,effects,timers,effect:Arc::new(effect),
+            timeout,continuation_mailbox,reductions_per_turn,
+            capacity,inflight:VecDeque::new(),
+        })
+    }
+    pub fn active(&self)->usize{self.inflight.len()}
+    pub fn capacity(&self)->usize{self.capacity}
+    pub fn is_full(&self)->bool{self.inflight.len()>=self.capacity}
+    pub fn send_wire(&mut self,wire:WireEnvelope)
+    ->Result<(),WireRouteReject>{
+        if self.is_full(){
+            return Err(WireRouteReject{
+                reason:Error::Async("Actor route pump at capacity".into()),
+                original:wire
+            });
+        }
+        let route=self.sender.send_wire(wire)?;
+        self.push(route);
+        Ok(())
+    }
+    pub fn send_packet(&mut self,packet:Vec<u8>)
+    ->Result<(),WirePacketReject>{
+        if self.is_full(){
+            return Err(WirePacketReject{
+                reason:Error::Async("Actor route pump at capacity".into()),
+                original:packet
+            });
+        }
+        let route=self.sender.send_packet(packet)?;
+        self.push(route);
+        Ok(())
+    }
+    fn push(&mut self,route:super::RoutedWireMessage){
+        let state=match route.route{
+            RoutedActorMessage::Synchronous(receipt)=>InFlightState::Sync(receipt),
+            RoutedActorMessage::Asynchronous(pending)=>InFlightState::Admission(pending),
+        };
+        self.inflight.push_back(InFlight{
+            request_id:route.request_id,handler_id:route.handler_id,
+            client_schema_version:route.client_schema_version,state
+        });
+    }
+    /// Visit at most `max_steps` pending entries once each, round-robin.
+    /// A running await never stalls later senders. Results transfer
+    /// immediately to the caller (no unbounded completion backlog).
+    /// A returned completion leaves the pump and releases its slot.
+    pub fn poll(&mut self,max_steps:usize)->Vec<RouteCompletion>{
+        let rounds=self.inflight.len().min(max_steps);
+        let mut done=Vec::new();
+        for _ in 0..rounds{
+            let Some(mut item)=self.inflight.pop_front() else{break};
+            let step=match item.state{
+                InFlightState::Sync(receipt)=>{
+                    match receipt.try_result(){
+                        Ok(Some(value))=>Ok((None,Some(Ok(value)))),
+                        Ok(None)=>Ok((Some(InFlightState::Sync(receipt)),None)),
+                        Err(e)=>Ok((None,Some(Err(RouteCompletionError::Sync(e))))),
+                    }
+                }
+                InFlightState::Admission(mut pending)=>{
+                    let effect=Arc::clone(&self.effect);
+                    match pending.try_start_offloaded_timed(
+                        self.sender_releases(),self.runtime,
+                        self.effects.clone(),Arc::clone(&self.timers),
+                        self.timeout,self.continuation_mailbox,
+                        self.reductions_per_turn,
+                        move |request,port|(effect)(request,port),
+                    ){
+                        Ok(Some(session))=>Ok((Some(InFlightState::Native(session)),None)),
+                        Ok(None)=>Ok((Some(InFlightState::Admission(pending)),None)),
+                        Err(error)=>Ok((None,Some(Err(RouteCompletionError::Start(error))))),
+                    }
+                }
+                InFlightState::Native(session)=>{
+                    match session.try_result(){
+                        Ok(Some(bytes))=>Ok((None,Some(
+                            decode(&bytes).map_err(RouteCompletionError::Decode)
+                        ))),
+                        Ok(None)=>Ok((Some(InFlightState::Native(session)),None)),
+                        Err(error)=>Ok((None,Some(Err(RouteCompletionError::Native(error))))),
+                    }
+                }
+            };
+            // Explicitly type the local result, preserving one transition
+            // and never re-enqueueing an already reported completion.
+            let (next,completed):(
+                Option<InFlightState>,
+                Option<Result<Value,RouteCompletionError>>
+            )=match step{Ok(result)=>result};
+            if let Some(state)=next{
+                item.state=state;
+                self.inflight.push_back(item);
+            }else if let Some(outcome)=completed{
+                done.push(RouteCompletion{
+                    request_id:item.request_id,handler_id:item.handler_id,
+                    client_schema_version:item.client_schema_version,outcome,
+                });
+            }
+        }
+        done
+    }
+    fn sender_releases(&self)->&super::ReleaseManager{
+        self.sender.releases()
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use std::collections::{BTreeMap,HashMap};
+    use std::time::{Instant,SystemTime,UNIX_EPOCH};
+    use ed25519_dalek::SigningKey;
+    use ucell_app::{GuestProgram,spawn};
+    use ucell_code_lifetime::CodeImage;
+    use ucell_effects_executor::EffectExecutor;
+    use ucell_schema::{Field,Kind,Schema};
+    use super::super::{ReleaseManager,Prepared,ReleaseInfo};
+
+    #[test]
+    fn unified_pump_keeps_wire_request_ids_and_enforces_capacity(){
+        let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root=std::env::temp_dir().join(format!(
+            "ucell-route-pump-{}-{nonce}",std::process::id()
+        ));
+        let signer=SigningKey::from_bytes(&[118u8;32]);
+        let releases=ReleaseManager::open(&root,HashMap::from([
+            ("test".into(),signer.verifying_key())
+        ]),"x86_64-unknown-linux-gnu".into(),0,4).unwrap();
+        let schema=Schema{type_id:80,version:1,fields:vec![
+            Field{id:1,name:"total".into(),kind:Kind::U64,
+                default:Some(Value::U64(0))}
+        ]};
+        let id=[188u8;32];
+        let code=Arc::new(CodeImage::new(188,id,1,()));
+        releases.lifetimes.register(Arc::clone(&code)).unwrap();
+        let program=Arc::new(GuestProgram::new(
+            Arc::clone(&code),schema.clone(),|_,_,_|Ok(Value::U64(77))
+        ).unwrap());
+        let runtime=Runtime::new(1,8).unwrap();
+        let actor=spawn(&runtime,8,Arc::clone(&program),
+            Value::Record(BTreeMap::new())).unwrap();
+        releases.wire_registry.register(80,7,Schema{
+            type_id:80,version:1,fields:vec![
+                Field{id:1,name:"value".into(),kind:Kind::U64,
+                    default:None}
+            ]
+        }).unwrap();
+        {
+            let mut state=super::super::super::lock(&releases.state);
+            state.active=Some(id);
+            state.images.insert(id,Prepared{
+                info:ReleaseInfo{release_id:id,version:188,
+                    release_counter:1,state_schema:1,active:true},
+                code,program,async_contract:None
+            });
+        }
+        let mut executor=EffectExecutor::new(1,2).unwrap();
+        let timers=Arc::new(TimerService::start(4));
+        let sender=releases.bind_actor(&actor);
+        let mut pump=ActorRoutePump::new(sender,&runtime,
+            executor.handle(),timers,|_,_|panic!("sync only"),
+            1,Duration::from_secs(10),4,8).unwrap();
+        let first=WireEnvelope{actor_type_id:80,schema_version:1,
+            handler_id:7,request_id:900,
+            arguments:Value::Record(BTreeMap::from([
+                (1,Value::U64(2))
+            ]))};
+        pump.send_wire(first.clone()).unwrap();
+        let second=WireEnvelope{request_id:901,..first};
+        let rejected=pump.send_wire(second.clone()).err().unwrap();
+        assert_eq!(rejected.original,second);
+        assert_eq!(pump.active(),1);
+        let deadline=Instant::now()+Duration::from_secs(2);
+        loop{
+            let done=pump.poll(1);
+            if let Some(result)=done.into_iter().next(){
+                assert_eq!(result.request_id,900);
+                assert!(matches!(result.outcome,Ok(Value::U64(77))));
+                break;
+            }
+            assert!(Instant::now()<deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(pump.active(),0);
+        executor.shutdown();
+        drop((pump,actor,releases,runtime));
+        let _=std::fs::remove_dir_all(root);
+    }
+}
