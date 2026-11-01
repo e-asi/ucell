@@ -155,7 +155,7 @@ mod __ucell_native_async_handlers {
 "#);
  for (i,_) in projects.iter().enumerate(){
   writeln!(&mut native_dispatch,
-   "    else if frame_id.as_slice()==&handler_{i}::FRAME_ID {{ {i} }}"
+   "    else if frame_id.as_slice()==handler_{i}::FRAME_ID.as_slice() {{ {i} }}"
   ).unwrap();
  }
  native_dispatch.push_str(r#"
@@ -250,8 +250,7 @@ fn main(){
 mod tests{
  use super::*;
  use ucellc_parser::parse;
- use ucell_schema::AsyncActorSnapshotContract;
- #[test]
+  #[test]
  fn sync_and_async_actor_share_exact_type_identity_and_one_cdylib(){
   let code="module sample; actor Bank { state { @id(1) funds:u64=7 } on @id(1) Deposit(n:u64)->u64 { state.funds += n; return state.funds; } async on @id(2) Quote(extra:u64)->u64 { let n:u64=await pricing(state.funds+extra); return n; } }";
   let program=parse(code).unwrap();
@@ -268,12 +267,43 @@ mod tests{
   ).count(),1);
   assert!(output.actor_llvm.contains("define i32 @ucell_actor_Bank_Deposit_core"));
   assert!(output.async_llvm.contains("define i32 @ucell_async_Bank_Quote_snapshot_async_step"));
-  let contract=AsyncActorSnapshotContract::decode(&output.async_contract).unwrap();
+  let directory=ucell_schema::AsyncActorDirectory::decode(&output.async_contract).unwrap();
+  directory.validate(&output.generated.schema).unwrap();
+  assert_eq!(directory.handlers.len(),1);
+  let contract=&directory.handlers[0];
   assert_eq!(contract.actor_type_id,output.generated.schema.type_id);
   assert_eq!(contract.schema_version,4);
   assert_eq!(contract.message_id,2);
+  assert_eq!(output.async_handlers,vec!["Quote".to_string()]);
+  assert!(output.generated.source.contains("handler_0::FRAME_ID"));
+  assert!(output.generated.source.contains("let Some(Value::U64(method))=fields.remove(&3)"));
   assert!(output.build_script.contains("actor.ll"));
   assert!(output.build_script.contains("machine.ll"));
+ }
+ #[test]
+ fn multiple_llvm_async_handlers_share_one_dispatch_table_and_have_unique_frame_pins(){
+  let code="actor Bank { state { @id(1) funds:u64=7 } on @id(1) Deposit(n:u64)->u64 { state.funds += n; return state.funds; } async on @id(2) Quote(extra:u64)->u64 { let n:u64=await pricing(state.funds+extra); return n; } async on @id(3) Audit(flag:bool)->bool { let ok:bool=await lookup(flag); return ok; } }";
+  let program=parse(code).unwrap();
+  let output=generate(&program,"Bank",4,Path::new("/tmp/ucell")).unwrap();
+  assert_eq!(output.async_handlers,vec!["Quote","Audit"]);
+  assert_eq!(output.generated.source.matches(
+   "#[no_mangle]\npub extern \"C\" fn ucell_guest_async_v1"
+  ).count(),1);
+  assert_eq!(output.generated.source.matches(
+   "#[no_mangle]\npub extern \"C\" fn ucell_guest_v1"
+  ).count(),1);
+  assert!(output.generated.source.contains("handler_0::FRAME_ID"));
+  assert!(output.generated.source.contains("handler_1::FRAME_ID"));
+  assert!(output.generated.source.contains("2 => 0,"));
+  assert!(output.generated.source.contains("3 => 1,"));
+  assert_eq!(output.async_llvm.matches("define i32 @ucell_async_").count(),2);
+  assert_eq!(output.async_llvm.matches(
+   "declare { i64, i1 } @llvm.uadd.with.overflow.i64"
+  ).count(),1);
+  let directory=ucell_schema::AsyncActorDirectory::decode(&output.async_contract).unwrap();
+  directory.validate(&output.generated.schema).unwrap();
+  assert_eq!(directory.handlers.iter().map(|h|h.message_id).collect::<Vec<_>>(),
+   vec![2,3]);
  }
  #[test]
  fn hybrid_rejects_ambiguous_or_incomplete_handler_profiles(){
