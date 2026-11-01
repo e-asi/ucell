@@ -91,8 +91,29 @@ impl ReplyPort {
 pub struct AsyncSession {
     responder: ReplyPort,
     completed: mpsc::Receiver<Result<Vec<u8>, HostError>>,
+    /// Existing standalone API preserves its prior explicit-cancel
+    /// semantics. Signed Actor router enables best-effort cancellation
+    /// when the owner is dropped before its continuation completes.
+    cancel_on_drop: bool,
+}
+impl Drop for AsyncSession {
+    fn drop(&mut self) {
+        if self.cancel_on_drop {
+            // A full/stopped mailbox means cancellation is not yet
+            // confirmed. CodeImage and async admission credits remain
+            // pinned in the continuation actor until TERMINAL cleanup.
+            let _ = self.responder.cancel();
+        }
+    }
 }
 impl AsyncSession {
+    /// Ownership policy for Host-routed asynchronous messages.
+    /// Dropping this session REQUESTS cancel, but cannot guarantee
+    /// rollback of external effects or immediate quota reclamation.
+    pub fn cancel_when_dropped(mut self) -> Self {
+        self.cancel_on_drop = true;
+        self
+    }
     pub fn responder(&self) -> ReplyPort { self.responder.clone() }
     pub fn cancel(&self) -> Result<(), HostError> { self.responder.cancel() }
     /// Poll the owned final outcome without blocking any Actor scheduler
@@ -564,7 +585,9 @@ where
         // duplicate side effects; only a correlated external reply may resume.
         StartMode::Waiting(_)=>{},
     }
-    Ok(AsyncSession { responder: port, completed: terminal_rx })
+    Ok(AsyncSession {
+        responder: port, completed: terminal_rx, cancel_on_drop: false
+    })
 }
 fn outbox_request<O:EffectDrain>(outbox: &O, request_id: u64)
     -> Result<AwaitRequest, HostError>
