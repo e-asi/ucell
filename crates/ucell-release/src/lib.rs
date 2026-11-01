@@ -59,6 +59,32 @@ fn verified_async_contract(
   None=>Ok(None),
  }
 }
+/// A correctly signed release can still carry an internally
+/// inconsistent routing catalogue. Reject overlap across the sync
+/// MessageCatalog and async directory before loading any native DLL.
+fn require_disjoint_handler_ids(
+ catalog:Option<&MessageCatalog>,async_bytes:Option<&[u8]>
+)->Result<(),Error>{
+ let (Some(catalog),Some(bytes))=(catalog,async_bytes) else{return Ok(());};
+ let mut ids=std::collections::HashSet::new();
+ if let Ok(directory)=AsyncActorDirectory::decode(bytes){
+  ids.extend(directory.handlers.into_iter().map(|handler|handler.message_id));
+ }else{
+  let contract=AsyncActorSnapshotContract::decode(bytes)
+   .map_err(|e|Error::Async(format!(
+    "invalid authenticated async routing metadata: {e:?}"
+   )))?;
+  ids.insert(contract.message_id);
+ }
+ for handler in &catalog.messages{
+  if ids.contains(&handler.id){
+   return Err(Error::Async(format!(
+    "ambiguous signed sync/async Actor Handler ID: {}",handler.id
+   )));
+  }
+ }
+ Ok(())
+}
 fn ticket_matches_release(ticket:&StateTicket,id:[u8;32],schema:&Schema)->bool{
  ticket.revision>0&&ticket.release_id==id&&
  ticket.actor_type_id==schema.type_id&&
@@ -170,6 +196,7 @@ impl ReleaseManager{
   // Manifest routing authorization depends on the Ed25519-verified
   // ARB entry set, never on a loose file or caller-supplied bytes.
   let async_contract=verified_async_contract(&verified,&schema)?;
+  require_disjoint_handler_ids(catalog.as_ref(),async_contract.as_deref())?;
   let release_id=verified.release_id();
   {
    let state=lock(&self.state);
@@ -798,6 +825,36 @@ mod tests{
    old,&schema));
  }
 
+ #[test]
+ fn signed_release_rejects_cross_catalog_sync_async_message_id_conflicts(){
+  let schema=Schema{type_id:101,version:3,fields:vec![
+   Field{id:1,name:"value".into(),kind:Kind::I64,
+    default:Some(Value::I64(0))}
+  ]};
+  let directory=AsyncActorDirectory{handlers:vec![
+   AsyncActorSnapshotContract{
+    actor_type_id:101,schema_version:3,message_id:7,
+    qualified_handler:"A.Async".into(),
+    state_fields:vec![(1,Kind::I64)],argument_types:vec![],
+   }
+  ]}.encode(&schema).unwrap();
+  let sync=MessageCatalog{
+   actor_type_id:101,version:3,
+   messages:vec![ucell_wire::MessageDescriptor{
+    id:7,name:"Sync".into(),arguments:vec![],output:Some(Kind::I64),
+   }],
+  };
+  assert!(matches!(
+   require_disjoint_handler_ids(Some(&sync),Some(&directory)),
+   Err(Error::Async(_))
+  ));
+  let valid=MessageCatalog{messages:vec![
+   ucell_wire::MessageDescriptor{
+    id:1,name:"Sync".into(),arguments:vec![],output:Some(Kind::I64)
+   }
+  ],..sync};
+  assert_eq!(require_disjoint_handler_ids(Some(&valid),Some(&directory)),Ok(()));
+ }
  #[test]
  fn signed_arb_multi_async_directory_is_bound_to_exact_prepared_actor_schema(){
   use ed25519_dalek::SigningKey;
