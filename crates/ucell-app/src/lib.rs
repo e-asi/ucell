@@ -1,6 +1,7 @@
 //! Integrated version-bound Actor handlers with atomic boundary migration.
 //! Rust business handlers are used until the native guest ABI is finalized.
 use std::panic::{catch_unwind,AssertUnwindSafe};
+use std::any::Any;
 use std::collections::{HashMap,VecDeque};
 use sha2::{Digest,Sha256};
 use std::sync::{mpsc,Arc,Mutex,MutexGuard};
@@ -416,6 +417,16 @@ impl VersionedActorRef{
  /// or taking the state migration lock. Host Effect workers use this
  /// before starting a queued external request on behalf of the Actor.
  pub fn is_closed(&self)->bool{self.address.status().closed}
+ /// Detachable Actor-exit notification, invoked after mailbox drain.
+ /// The type-erased subscription can be owned by a child continuation
+ /// and dropped when that child terminates; it does not leak watchers
+ /// on a long-lived parent Actor.
+ pub fn watch_exit_callback<F>(&self,callback:F)
+  ->Result<Box<dyn Any+Send>,ucell_runtime::MonitorError>
+ where F:FnOnce(ucell_runtime::ActorExit)+Send+'static{
+  self.address.watch_exit_callback(callback)
+   .map(|watch|Box::new(watch) as Box<dyn Any+Send>)
+ }
  pub fn version(&self)->u64{self.cell.version()}
  pub fn snapshot(&self)->Result<Vec<u8>,GuestError>{self.cell.snapshot()}
  pub fn snapshot_ticket(&self)->Result<StateTicket,GuestError>{
