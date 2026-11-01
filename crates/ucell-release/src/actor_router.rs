@@ -22,6 +22,21 @@ use ucell_schema::{
 };
 use super::{Error,ReleaseManager,AsyncCommitSession,AsyncPermit};
 
+/// Parent-linked native sessions must have a detachable exit watch.
+/// The watch's callback holds only a Weak child address; when the child
+/// terminates the session's control state drops the subscription.
+/// A parent exiting during registration fires the callback immediately.
+pub(crate) fn link_parent_exit(
+ actor:&VersionedActorRef,session:AsyncSession
+)->Result<AsyncSession,Error>{
+ let session=session.cancel_when_dropped();
+ let callback=session.responder().cancel_on_parent_exit();
+ let watch=actor.watch_exit_callback(callback).map_err(|e|{
+  Error::Async(format!("parent Actor exit watcher admission: {e:?}"))
+ })?;
+ session.retain_parent_exit_link(watch);
+ Ok(session)
+}
 pub struct RouteReject{
     pub reason:Error,
     /// Original Value is always retained when an Actor mailbox
@@ -116,7 +131,7 @@ impl PendingAsyncRoute{
         releases.spawn_native_actor_snapshot(
             runtime,ticket.release_id,handle,&ticket,&self.message,
             instance,mailbox_capacity,budget,guarded_effect
-        ).map(|session|Some(session.cancel_when_dropped()))
+        ).and_then(|session|link_parent_exit(&self.actor,session).map(Some))
     }
     /// Same routed, mailbox-ordered ticket is used for the deferred
     /// CAS commit after native await. Never re-snapshot a completed
@@ -144,8 +159,9 @@ impl PendingAsyncRoute{
             runtime,ticket.release_id,handle,&ticket,&self.message,
             instance,mailbox_capacity,budget,guarded_effect
         )?;
+        let session=link_parent_exit(&self.actor,session)?;
         Ok(Some(AsyncCommitSession::new(
-            self.actor.clone(),ticket,session.cancel_when_dropped()
+            self.actor.clone(),ticket,session
         )))
     }
     /// Native Actor effect execution with enforced global/per-Actor
