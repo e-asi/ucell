@@ -13,7 +13,7 @@ use ucell_abi::ActorHandle;
 use ucell_native_async::{NativeMachine,NativeOutbox};
 use ucell_runtime::{ActorDecision, ActorRef, Runtime, RuntimeError, SendError};
 use ucell_timer::{TimerId,TimerService,TimerError};
-use ucell_schema::{Value,Schema,AsyncActorSnapshotContract,encode};
+use ucell_schema::{Value,Schema,AsyncActorSnapshotContract,AsyncActorDirectory,encode};
 use ucell_inbox::{DurableInbox,ActorKey,RequestKey,Admission,Phase};
 use sha2::{Digest,Sha256};
 use std::collections::BTreeMap;
@@ -231,20 +231,31 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+'static,
     if pin.reason()!=RetainReason::Continuation{
         return Err(HostError::InvalidPinReason);
     }
-    let contract=AsyncActorSnapshotContract::decode(signed_contract)
-        .map_err(|e|HostError::Plan(format!(
-            "invalid native Actor async contract: {e:?}"
-        )))?;
     if pin.code().state_schema!=schema.version{
         return Err(HostError::Plan(
             "native CodeImage schema version differs from Actor snapshot".into()
         ));
     }
-    let frame=contract.make_start_frame(schema,instance,state,message)
-        .map_err(|e|HostError::Plan(format!(
-            "native Actor async admission rejected: {e:?}"
-        )))?;
-    spawn_native_pinned(runtime,pin,actor,contract.actor_type_id,
+    // Multi-handler libraries use an authenticated directory and a
+    // tagged START frame. The native dispatcher removes the selector
+    // before calling the selected per-handler GuestAsyncV1 bridge.
+    // Keep the original single-handler signed manifest supported.
+    let frame=if let Ok(directory)=AsyncActorDirectory::decode(signed_contract){
+        directory.make_start_frame(schema,instance,state,message)
+            .map_err(|e|HostError::Plan(format!(
+                "native Actor async method directory admission: {e:?}"
+            )))?
+    }else{
+        let contract=AsyncActorSnapshotContract::decode(signed_contract)
+            .map_err(|e|HostError::Plan(format!(
+                "invalid native Actor async contract: {e:?}"
+            )))?;
+        contract.make_start_frame(schema,instance,state,message)
+            .map_err(|e|HostError::Plan(format!(
+                "native Actor async admission rejected: {e:?}"
+            )))?
+    };
+    spawn_native_pinned(runtime,pin,actor,schema.type_id,
         frame,mailbox_capacity,reductions_per_turn,effect)
 }
 /// Start an optional trusted-native GuestAsyncV1 continuation under
