@@ -127,6 +127,10 @@ impl EffectAdmission{
    };
    let callback=Arc::clone(&shared);
    let cancelled=port.clone();
+   // Executor rejection destroys the submitted closure, including
+   // its ReplyPort. Keep this distinct copy so rejection can always
+   // request cancellation from the Actor scheduler.
+   let rejected_port=port.clone();
    let counts=ledger.clone();
    let scheduled=pool.try_submit(move||{
     // The callback, its panic payload and any native/native-adjacent
@@ -145,10 +149,9 @@ impl EffectAdmission{
    });
    if matches!(scheduled,Err(SubmitError::Full|SubmitError::Closed)){
     ledger.executor_rejected();
-    // Submission failure dropped its owned task outside executor locks.
-    // Do not run the rejected callback inline on this scheduler turn.
-    // The executor above owns a cloned ReplyPort, so cancellation must
-    // use a separate port retained outside the closure.
+    // The task was rejected and dropped outside executor locks.
+    // Never execute blocking Effect code inline as a fallback.
+    let _=rejected_port.cancel();
    }
   }
  }
