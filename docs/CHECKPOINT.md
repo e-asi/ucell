@@ -1543,3 +1543,63 @@ This milestone is NOT a verified or production-ready implementation.
   compiler invocation, test execution, CI, benchmarks or final
   production unload/security proof was performed. All claims
   refer to committed, UNVERIFIED source implementation.
+
+## Multi-handler Hybrid Actor LLVM native routing (source milestone)
+
+- Added `ucell-schema/src/async_directory.rs`:
+  bounded `AsyncActorDirectory` admits 1–64 native async Handlers
+  with distinct MethodIds and qualified names, EXACT same u128 Actor
+  type ID and schema version, declaration-order state/argument kinds,
+  canonical encoding/decoding and type-safe START-frame construction.
+  The Hybrid START format extends the legacy owned frame with
+  `Record[3]=U64(method_id)`; per-handler GuestAsyncV1 still uses
+  the untagged two-field START after dispatch.
+- Updated `ucell-async-host` and `ReleaseManager::prepare` to
+  accept either legacy single-handler metadata OR a signed async
+  directory from the verified ARB resource
+  `metadata/actor-async-contract.bin`. Directory and all entries
+  must validate against the original prepared signed CodeImage
+  schema/type before publication or any native resume.
+- Reworked `ucellc-actor/src/hybrid_llvm.rs` to compile one or
+  more synchronous scalar LLVM Handlers and 1–64 distinct native
+  LLVM async continuations into ONE CDylib CodeImage:
+  * each child Guest source owns its own compiled frame ID, native
+    step symbol, and private Rust GuestAsyncV1 bridge;
+  * only one top-level GuestV1 export and one GuestAsyncV1 export
+    are published; duplicate child exports are hidden in nested
+    Rust modules;
+  * START dispatch uses the signed MethodId and strips only the
+    routing selector before per-Handler canonical frame admission;
+  * REPLY/TIMEOUT dispatch uses EXACT `FRAME_ID` from suspended
+    frame field 5, never a mutable function pointer, method guess or
+    a newly activated release. Unknown/corrupt identities fail;
+  * native LLVM core declarations are emitted once, with an
+    independent LLVM step definition for each Handler in machine.ll;
+  * the compiler rejects duplicate frame IDs and wrong shared
+    schema/type identities.
+- New `ReleaseManager::spawn_actor_async_message` explicitly
+  accepts a VersionedActorRef and canonical Value message, atomically
+  obtains the existing StateTicket, and launches the signed method
+  on that Actor's PREPARED release with a Continuation pin.
+  This is a nonblocking Host admission API, NOT yet a transparent
+  replacement for synchronous `VersionedActorRef::send`.
+- Updated examples/cer-llvm-async-actor to include sync Deposit,
+  async Quote, and independent async Audit Handlers in one native
+  signed CodeImage.
+- New regression SOURCE covers canonical bounded method directory,
+  MethodId conflicts, state/schema validation, hybrid multiple
+  GuestAsyncV1 child isolation, exact single exported ABI table,
+  unique per-handler frame dispatch, unknown/tampered state frame
+  rejection and Host signed admission.
+  Also generated internal tests in each Hybrid guest project for
+  START selection, selector removal and FRAME_ID restart routing.
+- No tests, compilation, CI, link, OS execution, sanitizer,
+  native DLL/SO upgrade/unload or QPS benchmark has been run.
+  Existing default branch and the single feature/runtime-s0
+  development branch remain unchanged except for these commits.
+- OPEN: automatic Actor mailbox async send routing, message-credit
+  and effect cancellation quotas, async state changes with CAS
+  mailbox commit, signed ARB packaging convenience commands, full
+  async FRAME_ID/version compatibility and multi-version hot swap
+  end-to-end native tests, OS compiler ABI verification and
+  production performance acceptance.
