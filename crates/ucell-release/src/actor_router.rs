@@ -97,6 +97,7 @@ impl<'a> RoutedActorRef<'a>{
     }
 }
 pub struct RoutedWireMessage{
+    pub actor_type_id:u128,
     pub request_id:u128,
     pub handler_id:u32,
     pub client_schema_version:u32,
@@ -448,6 +449,7 @@ impl ReleaseManager{
             reason:rejection.reason,original:wire.clone(),
         })?;
         Ok(RoutedWireMessage{
+            actor_type_id:wire.actor_type_id,
             request_id:wire.request_id,
             handler_id:wire.handler_id,
             client_schema_version:wire.schema_version,
