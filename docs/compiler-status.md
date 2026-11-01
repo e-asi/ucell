@@ -133,24 +133,29 @@ ucellc actor-hybrid-llvm-build source.cer ACTOR VERSION OUT_DIR
 ```
 
 It compiles one or more synchronous scalar Actor Handlers using the
-direct LLVM Actor CFG backend, and exactly one `async on` Handler
-using the typed LLVM continuation backend, then links both native
-object files into ONE GuestV1 + GuestAsyncV1 cdylib/CodeImage.
+direct LLVM Actor CFG backend and up to 64 independent `async on`
+Handlers using typed LLVM continuations, then links the native
+objects into ONE GuestV1 + GuestAsyncV1 cdylib/CodeImage.
+Only one public GuestAsyncV1 table exists. START frames are dispatched
+by signed Handler message IDs; resumed frames are dispatched by
+the original machine's 32-byte FRAME_ID, ensuring precise
+version/Handler routing across outstanding await operations.
 The generated Rust bridge retains canonical state Schema, migration,
 GuestV1 and the read-only Async Actor snapshot frame protocol.
 Both ABI tables must match the same Actor type ID/schema version.
 
 The generated project emits `actor.ll`, `machine.ll`,
-`actor-async-contract.bin`, `build.rs`, `src/lib.rs`, state
-and synchronous message metadata. The release packager must
+a bounded `AsyncActorDirectory` in `actor-async-contract.bin`,
+`build.rs`, `src/lib.rs`, state and synchronous message metadata. The release packager must
 place the contract at `metadata/actor-async-contract.bin`
 inside the Ed25519-signed ARB. The ReleaseManager now rejects
 metadata that does not match the schema or a compatible
 GuestAsyncV1 export BEFORE publishing the CodeImage.
 
-Current restrictions: only one async Handler per hybrid image,
-no automatic async dispatch from the ordinary synchronous
-wire MessageCatalog, no async state mutation/transaction CAS
-lowering, no general-purpose FFI, aggregate state or complete
+Current restrictions: no automatic async dispatch from ordinary
+synchronous wire MessageCatalog; explicit
+`ReleaseManager::spawn_actor_async_message` now snapshots the
+Actor and routes its signed async Handler without blocking
+scheduler workers. No async state mutation/transaction CAS lowering, no general-purpose FFI, aggregate state or complete
 scheduler yield/resume. All work remains SOURCE ONLY:
 no compilation/tests/CI/benchmarks were run.
