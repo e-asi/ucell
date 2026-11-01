@@ -366,8 +366,51 @@ mod tests{
         }
         assert_eq!(pump.active(),0);
         assert_eq!(releases.actor_async_stats().active,0);
+        drop(pump);
+        // In-flight dedup is bounded to one Actor route pump; once a
+        // terminal completion has been delivered the request key is
+        // removed. It does NOT claim persistent exactly-once I/O.
+        let mut response_pump=ActorRoutePump::new(
+            releases.bind_actor(&actor),&runtime,executor.handle(),
+            Arc::new(TimerService::start(4)),
+            |_,_|panic!("sync response requires no effect"),
+            2,Duration::from_secs(10),4,8
+        ).unwrap();
+        let request=WireEnvelope{
+            actor_type_id:80,schema_version:1,handler_id:7,
+            request_id:0x1234_5678_9abc_def0_u128,
+            arguments:Value::Record(BTreeMap::from([
+                (1,Value::U64(9))
+            ])),
+        };
+        response_pump.send_wire(request.clone()).unwrap();
+        let rejected=response_pump.send_wire(request.clone()).err().unwrap();
+        assert_eq!(rejected.original,request);
+        assert_eq!(response_pump.active(),1);
+        let deadline=Instant::now()+Duration::from_secs(2);
+        loop{
+            let responses=response_pump.poll_frames(2);
+            if let Some(reply)=responses.into_iter().next(){
+                assert_eq!(reply.request_id,request.request_id);
+                let decoded=ucell_wire::response::decode(
+                    &reply.encoded.unwrap()
+                ).unwrap();
+                assert_eq!(decoded.actor_type_id,80);
+                assert_eq!(decoded.handler_id,7);
+                assert_eq!(decoded.request_id,request.request_id);
+                assert_eq!(decoded.client_schema_version,1);
+                assert_eq!(decoded.status,ResponseStatus::Ok);
+                assert_eq!(decoded.value,Value::U64(77));
+                break;
+            }
+            assert!(Instant::now()<deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(response_pump.active(),0);
+        response_pump.send_wire(request.clone()).unwrap();
+        assert_eq!(response_pump.active(),1);
+        drop(response_pump);
         executor.shutdown();
-        drop(pump); // release borrowed ReleaseManager/Runtime first
         drop(actor);
         drop(runtime);
         drop(releases);
