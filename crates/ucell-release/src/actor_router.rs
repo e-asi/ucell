@@ -355,8 +355,11 @@ mod tests{
         let Err(rejection)=rejection else{panic!("quota bypass")};
         assert_eq!(rejection.original,message);
         assert_eq!(releases.actor_async_stats().active,1);
-        drop(pending);
+        pending.cancel_pending().unwrap();
+        assert_eq!(pending.instance(),None);
         assert_eq!(releases.actor_async_stats().active,0);
+        assert!(pending.cancel_pending().is_err());
+        drop(pending);
         let second=releases.route_actor_message(&actor,message).unwrap();
         let mut pending=match second{
             RoutedActorMessage::Asynchronous(pending)=>pending,
