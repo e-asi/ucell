@@ -13,7 +13,8 @@ use ucell_async_vm::AwaitRequest;
 use ucell_effects_executor::{EffectHandle,SubmitError};
 use ucell_runtime::ActorId;
 use ucell_timer::TimerService;
-use std::time::Duration;
+use std::time::{Duration,Instant};
+use std::sync::atomic::{AtomicBool,Ordering};
 
 fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
  m.lock().unwrap_or_else(|error|error.into_inner())
@@ -155,22 +156,42 @@ impl EffectAdmission{
      return;
     }
    };
-   // A missing timer slot is a closed admission path, NOT a reason
-   // to dispatch an external effect without the requested deadline.
-   if let Some((timers,deadline))=&timeout{
-    if deadline.is_zero()||
-       port.schedule_timeout(timers,request.request_id,*deadline).is_err(){
+   // The deadline starts at scheduler admission, not worker pickup.
+   // A worker MUST NOT execute an effect already timed out while
+   // queued in the bounded executor. The timer marks the same flag
+   // before posting the request-correlated Timeout event.
+   let expired=Arc::new(AtomicBool::new(false));
+   let deadline_at=if let Some((timers,deadline))=&timeout{
+    let at=Instant::now().checked_add(*deadline);
+    let expired_for_timer=Arc::clone(&expired);
+    let timeout_port=port.clone();
+    let request_id=request.request_id;
+    if deadline.is_zero()||at.is_none()||timers.schedule(
+     *deadline,move||{
+      expired_for_timer.store(true,Ordering::Release);
+      let _=timeout_port.timeout(request_id);
+     }
+    ).is_err(){
      ledger.deadline_rejected();
      let _=port.cancel();
      drop(permit);
      return;
     }
-   }
+    at
+   }else{None};
    let callback=Arc::clone(&shared);
    let cancelled=port.clone();
    let rejected_port=port.clone();
    let counts=ledger.clone();
    let scheduled=pool.try_submit(move||{
+    // A saturated worker queue can keep a request waiting beyond its
+    // deadline. Refuse to START a now-expired external side effect.
+    if expired.load(Ordering::Acquire)||
+       deadline_at.is_some_and(|at|Instant::now()>=at){
+     let _=port.timeout(request.request_id);
+     drop(permit);
+     return;
+    }
     let outcome=catch_unwind(AssertUnwindSafe(||{
      let callback=lock(&callback);
      (*callback)(request,port);
