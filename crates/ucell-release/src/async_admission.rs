@@ -1,0 +1,169 @@
+//! Bounded Actor-native async admission and non-reusable instance IDs.
+//! Quota counts waiting mailbox snapshots AND running continuations.
+//! The permit is owned by the pending route until spawn, then by the
+//! native AsyncHost callback's lifetime (NOT by a droppable result RX).
+use std::collections::HashMap;
+use std::sync::{Arc,Mutex,MutexGuard};
+use ucell_runtime::ActorId;
+
+fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
+ m.lock().unwrap_or_else(|e|e.into_inner())
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum AdmissionError{
+ InvalidLimit,
+ GlobalFull,
+ ActorFull,
+ InstanceExhausted,
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct AdmissionStats{
+ pub active:usize,
+ pub actors:usize,
+ pub next_instance:u64,
+ pub max_global:usize,
+ pub max_per_actor:usize,
+}
+struct State{
+ next_instance:u64,
+ max_global:usize,
+ max_per_actor:usize,
+ active:usize,
+ per_actor:HashMap<ActorId,usize>,
+}
+/// One allocator per ReleaseManager. IDs increase monotonically over
+/// ALL Actor incarnations and all CodeImage releases in this process.
+/// Never wrap/recycle an instance ID, including after cancellation.
+#[derive(Clone)]
+pub struct AsyncAdmission{
+ inner:Arc<Mutex<State>>,
+}
+pub struct AsyncPermit{
+ inner:Arc<Mutex<State>>,
+ actor:ActorId,
+ instance:u32,
+}
+impl AsyncPermit{
+ pub fn instance(&self)->u32{self.instance}
+}
+impl Drop for AsyncPermit{
+ fn drop(&mut self){
+  let mut state=lock(&self.inner);
+  // Only one owner of each permit exists and the allocation is atomic.
+  // Clearing the last Actor entry prevents unbounded map tombstones.
+  if let Some(used)=state.per_actor.get_mut(&self.actor){
+   *used-=1;
+   if *used==0{state.per_actor.remove(&self.actor);}
+   state.active-=1;
+  }
+ }
+}
+impl AsyncAdmission{
+ pub fn new(max_global:usize,max_per_actor:usize)
+ ->Result<Self,AdmissionError>{
+  if max_global==0||max_per_actor==0{return Err(AdmissionError::InvalidLimit);}
+  Ok(Self{inner:Arc::new(Mutex::new(State{
+   next_instance:1,max_global,max_per_actor,active:0,
+   per_actor:HashMap::new(),
+  }))})
+ }
+ /// Decreasing a limit does not invalidate already-running work.
+ /// New reservations fail while use exceeds the new limit.
+ pub fn set_limits(
+  &self,max_global:usize,max_per_actor:usize
+ )->Result<(),AdmissionError>{
+  if max_global==0||max_per_actor==0{return Err(AdmissionError::InvalidLimit);}
+  let mut state=lock(&self.inner);
+  state.max_global=max_global;
+  state.max_per_actor=max_per_actor;
+  Ok(())
+ }
+ pub fn stats(&self)->AdmissionStats{
+  let state=lock(&self.inner);
+  AdmissionStats{
+   active:state.active,actors:state.per_actor.len(),
+   next_instance:state.next_instance,
+   max_global:state.max_global,max_per_actor:state.max_per_actor,
+  }
+ }
+ pub fn reserve(&self,actor:ActorId)->Result<AsyncPermit,AdmissionError>{
+  let mut state=lock(&self.inner);
+  if state.active>=state.max_global{return Err(AdmissionError::GlobalFull);}
+  if state.per_actor.get(&actor).copied().unwrap_or(0)>=state.max_per_actor{
+   return Err(AdmissionError::ActorFull);
+  }
+  let instance=u32::try_from(state.next_instance)
+   .map_err(|_|AdmissionError::InstanceExhausted)?;
+  if instance==0{return Err(AdmissionError::InstanceExhausted);}
+  state.next_instance+=1; // next_instance at most u32::MAX+1
+  state.active+=1;
+  *state.per_actor.entry(actor).or_insert(0)+=1;
+  Ok(AsyncPermit{
+   inner:Arc::clone(&self.inner),actor,instance
+  })
+ }
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use std::collections::HashSet;
+ use std::thread;
+ #[test]
+ fn actor_quota_includes_pending_routes_and_releases_on_drop(){
+  let pool=AsyncAdmission::new(3,2).unwrap();
+  let a=ActorId{slot:1,generation:2};
+  let b=ActorId{slot:2,generation:2};
+  let p1=pool.reserve(a).unwrap();
+  let p2=pool.reserve(a).unwrap();
+  assert_eq!(pool.reserve(a).err(),Some(AdmissionError::ActorFull));
+  let p3=pool.reserve(b).unwrap();
+  assert_eq!(pool.reserve(b).err(),Some(AdmissionError::GlobalFull));
+  assert_eq!(pool.stats().active,3);
+  let used=[p1.instance(),p2.instance(),p3.instance()];
+  drop(p2);
+  let p4=pool.reserve(a).unwrap();
+  assert!(!used.contains(&p4.instance()));
+  drop((p1,p3,p4));
+  assert_eq!(pool.stats().active,0);
+  assert_eq!(pool.stats().actors,0);
+ }
+ #[test]
+ fn no_instance_reuse_across_release_or_actor_generation(){
+  let pool=AsyncAdmission::new(2,1).unwrap();
+  let a=ActorId{slot:11,generation:1};
+  let first=pool.reserve(a).unwrap().instance();
+  let second=pool.reserve(ActorId{slot:11,generation:2}).unwrap().instance();
+  assert_ne!(first,second);
+  assert_eq!(pool.stats().next_instance,3);
+ }
+ #[test]
+ fn concurrent_reservations_never_exceed_global_limit_or_duplicate_id(){
+  let pool=AsyncAdmission::new(128,64).unwrap();
+  let mut jobs=Vec::new();
+  for i in 0..16{
+   let pool=pool.clone();
+   jobs.push(thread::spawn(move ||{
+    let actor=ActorId{slot:i,generation:1};
+    (0..8).map(|_|pool.reserve(actor).unwrap()).collect::<Vec<_>>()
+   }));
+  }
+  let all=jobs.into_iter().flat_map(|h|h.join().unwrap())
+   .collect::<Vec<_>>();
+  assert_eq!(pool.stats().active,128);
+  let ids=all.iter().map(|p|p.instance()).collect::<HashSet<_>>();
+  assert_eq!(ids.len(),128);
+  drop(all);
+  assert_eq!(pool.stats().active,0);
+ }
+ #[test]
+ fn changed_limits_only_affect_future_reservations(){
+  let pool=AsyncAdmission::new(3,3).unwrap();
+  let actor=ActorId{slot:5,generation:1};
+  let first=pool.reserve(actor).unwrap();
+  let second=pool.reserve(actor).unwrap();
+  pool.set_limits(1,1).unwrap();
+  assert_eq!(pool.reserve(actor).err(),Some(AdmissionError::GlobalFull));
+  drop((first,second));
+  assert!(pool.reserve(actor).is_ok());
+ }
+}
