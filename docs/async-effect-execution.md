@@ -87,10 +87,14 @@ Limitations that must not be hidden:
 - This is not OS preemption. A callback that has already entered
   blocking `read`, `connect`, `recv` or provider SDK code must
   also set its own OS/network deadline or issue native cancellation.
-- The timer currently remains scheduled until its deadline even
-  if a successful reply arrives first. Its later timeout is stale
-  and rejected by the continuation, but that timer occupies
-  bounded capacity until expiration.
+- The timed offload path now registers the timer with the
+  continuation's shared request-ID control registry. A successful
+  ReplyPort::reply cancels its TimerId as soon as the reply is
+  admitted to the continuation mailbox. Terminal continuation
+  cleanup also cancels all outstanding tracked timer IDs.
+  A timer which already fired may still race with an accepted reply;
+  the Frame validates request-ID correlation and ignores stale
+  timeout/reply events.
 - If the continuation mailbox itself is full/stopped, a
   best-effort timer/cancel event may not be admitted. Native
   IOCP/epoll cancellation and a guaranteed supervisor terminal
@@ -104,6 +108,16 @@ Before executing an offloaded task, the wrapper checks
 `VersionedActorRef::is_closed()`. If the originating Actor has
 already closed, it requests cancellation rather than invoking
 its external Host callback.
+
+Signed routed sessions now also install detachable Actor-exit
+subscriptions. When the parent Actor reaches its quiescent exit
+barrier (AFTER queued message/destructor cleanup), its exit
+callback sends a nonblocking Cancel to each linked continuation,
+falling back to close if the private child mailbox is saturated.
+The continuation's terminal cleanup unregisters that watch,
+so long-lived Actors do not accumulate old task subscriptions.
+When the child is externally force-closed, its own exit notifier
+clears timer slots and parent watchers as well.
 
 Each offloaded worker task additionally retains a separate
 `RetainReason::Callback` pin from the Actor's **original signed
@@ -141,3 +155,22 @@ Compiler+Clang ABIs, callback/drop pin lifetimes, timer saturation,
 actor-close races, effect worker panics, native cancellation, network
 deadlines, hot DSO unloading, multi-version recovery and QPS are
 not yet validated by executable tests.
+
+## Terminal observer design and known gaps
+
+The runtime now exposes a detachable `ActorExitWatch` callback
+subscription. Callbacks run strictly after an Actor becomes
+quiescent and outside the mailbox lock; dropped subscriptions
+unsubscribe without waiting for parent termination. Native async
+sessions keep the subscription in their shared continuation control
+state and release it when the continuation completes, fails or
+closes. Late registration against an already-exited Actor invokes
+the callback immediately.
+
+This is a notification-based safety barrier rather than kernel
+preemption. A blocking Effect already running on an external worker
+must still be interrupted or timed out by its real OS/provider I/O
+backend. A forced continuation close does not forcibly destroy that
+worker's independent Callback pin. As with other steps in this
+project, these new paths have only regression SOURCE, no executed
+acceptance tests.
