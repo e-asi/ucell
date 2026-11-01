@@ -95,6 +95,16 @@ pub struct AsyncSession {
 impl AsyncSession {
     pub fn responder(&self) -> ReplyPort { self.responder.clone() }
     pub fn cancel(&self) -> Result<(), HostError> { self.responder.cancel() }
+    /// Poll the owned final outcome without blocking any Actor scheduler
+    /// thread. A successful Some consumes the terminal result; callers
+    /// must persist the outcome or commit ticket before polling again.
+    pub fn try_result(&self) -> Result<Option<Vec<u8>>, HostError> {
+        match self.completed.try_recv() {
+            Ok(outcome) => outcome.map(Some),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => Err(HostError::CompletionDisconnected),
+        }
+    }
     pub fn recv_timeout(&self, timeout: Duration) -> Result<Vec<u8>, HostError> {
         match self.completed.recv_timeout(timeout) {
             Ok(result) => result,
