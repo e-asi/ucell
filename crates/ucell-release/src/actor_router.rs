@@ -12,6 +12,7 @@ use ucell_app::{
 use ucell_async_host::{AsyncSession,ReplyPort};
 use ucell_async_vm::AwaitRequest;
 use ucell_runtime::Runtime;
+use ucell_effects_executor::EffectHandle;
 use ucell_schema::{
     AsyncActorDirectory,AsyncActorSnapshotContract,Value
 };
@@ -142,6 +143,39 @@ impl PendingAsyncRoute{
         Ok(Some(AsyncCommitSession::new(
             self.actor.clone(),ticket,session.cancel_when_dropped()
         )))
+    }
+    /// Native Actor effect execution with enforced global/per-Actor
+    /// callback credits and dedicated bounded workers.
+    ///
+    /// The continuation Actor scheduler only reserves a credit and
+    /// enqueues the callback. A full worker pool, full credit pool
+    /// or panicking callback cancels the corresponding continuation;
+    /// the callback itself NEVER runs inline on the scheduler.
+    pub fn try_start_offloaded<F>(
+        &mut self,releases:&ReleaseManager,runtime:&Runtime,
+        pool:EffectHandle,mailbox_capacity:usize,budget:u32,effect:F
+    )->Result<Option<AsyncSession>,Error>
+    where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+        let offloaded=releases.effect_admission.offloaded(
+            self.actor.id(),pool,effect
+        );
+        self.try_start_allocated(
+            releases,runtime,mailbox_capacity,budget,offloaded
+        )
+    }
+    /// Same offloaded Effect policy, retaining StateTicket for
+    /// mailbox CAS after the native continuation has completed.
+    pub fn try_start_for_commit_offloaded<F>(
+        &mut self,releases:&ReleaseManager,runtime:&Runtime,
+        pool:EffectHandle,mailbox_capacity:usize,budget:u32,effect:F
+    )->Result<Option<AsyncCommitSession>,Error>
+    where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+        let offloaded=releases.effect_admission.offloaded(
+            self.actor.id(),pool,effect
+        );
+        self.try_start_for_commit_allocated(
+            releases,runtime,mailbox_capacity,budget,offloaded
+        )
     }
     /// Cancel a queued-but-NOT-STARTED async routing request.
     /// This abandons the snapshot receiver and frees its capacity
