@@ -159,8 +159,15 @@ impl PendingAsyncRoute{
         pool:EffectHandle,mailbox_capacity:usize,budget:u32,effect:F
     )->Result<Option<AsyncSession>,Error>
     where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+        // A queued Effect belongs to the originating Actor incarnation.
+        // Recheck the parent immediately BEFORE external I/O begins.
+        let actor=self.actor.clone();
+        let linked=move |request,reply:ReplyPort|{
+            if actor.is_closed(){let _=reply.cancel();}
+            else{effect(request,reply);}
+        };
         let offloaded=releases.effect_admission.offloaded(
-            self.actor.id(),pool,effect
+            self.actor.id(),pool,linked
         );
         self.try_start_allocated(
             releases,runtime,mailbox_capacity,budget,offloaded
@@ -173,8 +180,15 @@ impl PendingAsyncRoute{
         pool:EffectHandle,mailbox_capacity:usize,budget:u32,effect:F
     )->Result<Option<AsyncCommitSession>,Error>
     where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+        // A queued Effect belongs to the originating Actor incarnation.
+        // Recheck the parent immediately BEFORE external I/O begins.
+        let actor=self.actor.clone();
+        let linked=move |request,reply:ReplyPort|{
+            if actor.is_closed(){let _=reply.cancel();}
+            else{effect(request,reply);}
+        };
         let offloaded=releases.effect_admission.offloaded(
-            self.actor.id(),pool,effect
+            self.actor.id(),pool,linked
         );
         self.try_start_for_commit_allocated(
             releases,runtime,mailbox_capacity,budget,offloaded
@@ -192,8 +206,13 @@ impl PendingAsyncRoute{
         mailbox_capacity:usize,budget:u32,effect:F
     )->Result<Option<AsyncSession>,Error>
     where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+        let actor=self.actor.clone();
+        let linked=move |request,reply:ReplyPort|{
+            if actor.is_closed(){let _=reply.cancel();}
+            else{effect(request,reply);}
+        };
         let offloaded=releases.effect_admission.offloaded_with_timeout(
-            self.actor.id(),pool,timers,deadline,effect
+            self.actor.id(),pool,timers,deadline,linked
         );
         self.try_start_allocated(
             releases,runtime,mailbox_capacity,budget,offloaded
@@ -205,8 +224,13 @@ impl PendingAsyncRoute{
         mailbox_capacity:usize,budget:u32,effect:F
     )->Result<Option<AsyncCommitSession>,Error>
     where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+        let actor=self.actor.clone();
+        let linked=move |request,reply:ReplyPort|{
+            if actor.is_closed(){let _=reply.cancel();}
+            else{effect(request,reply);}
+        };
         let offloaded=releases.effect_admission.offloaded_with_timeout(
-            self.actor.id(),pool,timers,deadline,effect
+            self.actor.id(),pool,timers,deadline,linked
         );
         self.try_start_for_commit_allocated(
             releases,runtime,mailbox_capacity,budget,offloaded
