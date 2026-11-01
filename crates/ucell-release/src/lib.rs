@@ -35,6 +35,11 @@ pub use actor_route_pump::{ActorRoutePump,RouteCompletion,RouteCompletionError,E
 pub mod durable_wire_gate;
 pub use durable_wire_gate::{DurableWireGate,WireGateAdmission,WireGateError,
  PreparedWireIntent,DispatchedWireIntent};
+pub mod durable_route_pump;
+pub use durable_route_pump::{
+ DurableActorRoutePump,DurableIngress,DurableIngressError,
+ DurableIngressReject,DurablePacketReject,DurableResult
+};
 pub mod async_admission;
 pub use async_admission::{AsyncAdmission,AsyncPermit,AdmissionError,AdmissionStats};
 pub mod effect_admission;
