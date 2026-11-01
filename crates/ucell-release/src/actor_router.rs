@@ -14,6 +14,7 @@ use ucell_async_vm::AwaitRequest;
 use ucell_runtime::Runtime;
 use ucell_effects_executor::EffectHandle;
 use ucell_timer::TimerService;
+use ucell_lifecycle::RetainReason;
 use std::sync::Arc;
 use std::time::Duration;
 use ucell_schema::{
@@ -161,8 +162,18 @@ impl PendingAsyncRoute{
     where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
         // A queued Effect belongs to the originating Actor incarnation.
         // Recheck the parent immediately BEFORE external I/O begins.
+        // Offloaded callbacks may still execute AFTER the waiting
+        // continuation has timed out and released its own ImagePin.
+        // Every worker task must retain a separate Callback pin from
+        // the original signed CodeImage until the task AND its captured
+        // native drop glue have been destroyed.
+        let Some(ticket)=self.ready_ticket()? else{return Ok(None);};
+        let callback_pin=releases.pin_code(
+            ticket.release_id,RetainReason::Callback
+        )?;
         let actor=self.actor.clone();
         let linked=move |request,reply:ReplyPort|{
+            let _keep_native=&callback_pin;
             if actor.is_closed(){let _=reply.cancel();}
             else{effect(request,reply);}
         };
@@ -182,8 +193,18 @@ impl PendingAsyncRoute{
     where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
         // A queued Effect belongs to the originating Actor incarnation.
         // Recheck the parent immediately BEFORE external I/O begins.
+        // Offloaded callbacks may still execute AFTER the waiting
+        // continuation has timed out and released its own ImagePin.
+        // Every worker task must retain a separate Callback pin from
+        // the original signed CodeImage until the task AND its captured
+        // native drop glue have been destroyed.
+        let Some(ticket)=self.ready_ticket()? else{return Ok(None);};
+        let callback_pin=releases.pin_code(
+            ticket.release_id,RetainReason::Callback
+        )?;
         let actor=self.actor.clone();
         let linked=move |request,reply:ReplyPort|{
+            let _keep_native=&callback_pin;
             if actor.is_closed(){let _=reply.cancel();}
             else{effect(request,reply);}
         };
@@ -206,8 +227,18 @@ impl PendingAsyncRoute{
         mailbox_capacity:usize,budget:u32,effect:F
     )->Result<Option<AsyncSession>,Error>
     where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+        // Offloaded callbacks may still execute AFTER the waiting
+        // continuation has timed out and released its own ImagePin.
+        // Every worker task must retain a separate Callback pin from
+        // the original signed CodeImage until the task AND its captured
+        // native drop glue have been destroyed.
+        let Some(ticket)=self.ready_ticket()? else{return Ok(None);};
+        let callback_pin=releases.pin_code(
+            ticket.release_id,RetainReason::Callback
+        )?;
         let actor=self.actor.clone();
         let linked=move |request,reply:ReplyPort|{
+            let _keep_native=&callback_pin;
             if actor.is_closed(){let _=reply.cancel();}
             else{effect(request,reply);}
         };
@@ -224,8 +255,18 @@ impl PendingAsyncRoute{
         mailbox_capacity:usize,budget:u32,effect:F
     )->Result<Option<AsyncCommitSession>,Error>
     where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+        // Offloaded callbacks may still execute AFTER the waiting
+        // continuation has timed out and released its own ImagePin.
+        // Every worker task must retain a separate Callback pin from
+        // the original signed CodeImage until the task AND its captured
+        // native drop glue have been destroyed.
+        let Some(ticket)=self.ready_ticket()? else{return Ok(None);};
+        let callback_pin=releases.pin_code(
+            ticket.release_id,RetainReason::Callback
+        )?;
         let actor=self.actor.clone();
         let linked=move |request,reply:ReplyPort|{
+            let _keep_native=&callback_pin;
             if actor.is_closed(){let _=reply.cancel();}
             else{effect(request,reply);}
         };
