@@ -216,6 +216,7 @@ mod tests{
   let second=pool.reserve(actor).unwrap().instance();
   assert!(second>first+1,
    "crash-recovered instance must skip already-persisted block");
+  drop(pool); // close journal handle before deletion on Windows
   std::fs::remove_file(path).unwrap();
  }
  #[test]
