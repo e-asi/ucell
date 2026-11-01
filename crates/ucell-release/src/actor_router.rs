@@ -1,0 +1,242 @@
+//! Signed Actor message routing at the Host ingress boundary.
+//!
+//! A synchronous handler stays a normal, ordered Actor mailbox
+//! execution turn. An asynchronous handler instead enqueues a
+//! SNAPSHOT TURN into that same mailbox; a Host poller starts the
+//! signed GuestAsyncV1 only after the snapshot turn is acknowledged.
+//! This prevents a preceding sync message from being skipped when
+//! starting an asynchronous continuation.
+use ucell_app::{
+    BoundCallReceipt,CallError,SnapshotReceipt,StateTicket,VersionedActorRef
+};
+use ucell_async_host::{AsyncSession,ReplyPort};
+use ucell_async_vm::AwaitRequest;
+use ucell_runtime::Runtime;
+use ucell_schema::{
+    AsyncActorDirectory,AsyncActorSnapshotContract,Value
+};
+use super::{Error,ReleaseManager,AsyncCommitSession};
+
+pub struct RouteReject{
+    pub reason:Error,
+    /// Original Value is always retained when an Actor mailbox
+    /// admission fails; Host may retry without reconstructing bytes.
+    pub original:Value,
+}
+impl std::fmt::Debug for RouteReject{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.debug_struct("RouteReject").field("reason",&self.reason)
+            .field("original",&self.original).finish()
+    }
+}
+pub enum RoutedActorMessage{
+    /// Actor executes the synchronous handler in its mailbox turn.
+    Synchronous(BoundCallReceipt),
+    /// Async snapshot was queued; poll from a dedicated Host worker.
+    Asynchronous(PendingAsyncRoute),
+}
+/// An Async Actor snapshot admission is NOT the native continuation
+/// itself. Poll after the mailbox has serialized earlier messages,
+/// then bind to the matching prepared old CodeImage.
+pub struct PendingAsyncRoute{
+    actor:VersionedActorRef,
+    expected_release:[u8;32],
+    message:Value,
+    snapshot:Option<SnapshotReceipt>,
+    ticket:Option<StateTicket>,
+    terminal:bool,
+}
+impl PendingAsyncRoute{
+    pub fn message(&self)->&Value{&self.message}
+    pub fn expected_release(&self)->[u8;32]{self.expected_release}
+    fn ready_ticket(&mut self)->Result<Option<StateTicket>,Error>{
+        if self.terminal{
+            return Err(Error::Async(
+                "asynchronous Actor route has already been consumed".into()
+            ));
+        }
+        if let Some(ticket)=&self.ticket{return Ok(Some(ticket.clone()));}
+        let Some(receipt)=self.snapshot.as_ref() else{
+            return Err(Error::Async("missing async Actor snapshot receipt".into()));
+        };
+        let result=receipt.try_result().map_err(|e|
+            Error::Async(format!("Actor snapshot mailbox turn: {e:?}"))
+        )?;
+        let Some(ticket)=result else{return Ok(None);};
+        // A competing Actor migration between classification and
+        // mailbox processing MUST NOT silently retarget this message.
+        if ticket.release_id!=self.expected_release{
+            self.terminal=true;
+            self.snapshot.take();
+            return Err(Error::Async(
+                "Actor release changed during async mailbox admission".into()
+            ));
+        }
+        self.snapshot.take();
+        self.ticket=Some(ticket.clone());
+        Ok(Some(ticket))
+    }
+    pub fn try_start<F>(
+        &mut self,releases:&ReleaseManager,runtime:&Runtime,
+        instance:u32,mailbox_capacity:usize,budget:u32,effect:F,
+    )->Result<Option<AsyncSession>,Error>
+    where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+        let Some(ticket)=self.ready_ticket()? else{return Ok(None);};
+        let id=self.actor.id();
+        let handle=ucell_abi::ActorHandle{
+            slot:id.slot,generation:id.generation
+        };
+        // A native spawn error may be ambiguous once effects have
+        // been admitted; do not retry that start automatically.
+        self.terminal=true;
+        releases.spawn_native_actor_snapshot(
+            runtime,ticket.release_id,handle,&ticket,&self.message,
+            instance,mailbox_capacity,budget,effect
+        ).map(Some)
+    }
+    /// Same routed, mailbox-ordered ticket is used for the deferred
+    /// CAS commit after native await. Never re-snapshot a completed
+    /// continuation under another release or state revision.
+    pub fn try_start_for_commit<F>(
+        &mut self,releases:&ReleaseManager,runtime:&Runtime,
+        instance:u32,mailbox_capacity:usize,budget:u32,effect:F,
+    )->Result<Option<AsyncCommitSession>,Error>
+    where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+        let Some(ticket)=self.ready_ticket()? else{return Ok(None);};
+        let id=self.actor.id();
+        let handle=ucell_abi::ActorHandle{
+            slot:id.slot,generation:id.generation
+        };
+        self.terminal=true;
+        let session=releases.spawn_native_actor_snapshot(
+            runtime,ticket.release_id,handle,&ticket,&self.message,
+            instance,mailbox_capacity,budget,effect
+        )?;
+        Ok(Some(AsyncCommitSession::new(self.actor.clone(),ticket,session)))
+    }
+}
+/// Classify only against an Ed25519-verified Prepared release.
+/// Ordinary invalid/unknown MethodIds fall through to the sync
+/// guest, which rejects unsupported calls with its normal ABI.
+/// Corrupt metadata must fail closed rather than route to sync.
+fn is_async_method(metadata:Option<&[u8]>,message:&Value)->Result<bool,Error>{
+    let Some(metadata)=metadata else{return Ok(false);};
+    let Value::Record(fields)=message else{return Ok(false);};
+    let Some(Value::U64(raw))=fields.get(&0) else{return Ok(false);};
+    let Ok(method)=u32::try_from(*raw) else{return Ok(false);};
+    if let Ok(directory)=AsyncActorDirectory::decode(metadata){
+        return Ok(directory.handlers.iter().any(|h|h.message_id==method));
+    }
+    let single=AsyncActorSnapshotContract::decode(metadata)
+        .map_err(|e|Error::Async(format!(
+            "prepared Actor async manifest is invalid: {e:?}"
+        )))?;
+    Ok(single.message_id==method)
+}
+impl ReleaseManager{
+    /// Route a canonical Actor Value through an explicit Host ingress.
+    ///
+    /// The signed prepared release selects sync vs async. Sync calls
+    /// are mailbox-ordered and recheck the *exact selected release*
+    /// when executed; async calls enqueue a mailbox SNAPSHOT at the
+    /// correct turn and later launch from that same original release.
+    ///
+    /// This method is nonblocking. A caller MUST poll the returned
+    /// Synchronous receipt or Asynchronous PendingAsyncRoute; a
+    /// successful return does NOT mean a Handler has finished.
+    ///
+    /// This is opt-in Host routing; it does not change the semantics
+    /// of VersionedActorRef::send and cannot bypass its Actor mailbox.
+    pub fn route_actor_message(
+        &self,actor:&VersionedActorRef,message:Value
+    )->Result<RoutedActorMessage,RouteReject>{
+        let ticket=actor.snapshot_ticket().map_err(|e|RouteReject{
+            reason:Error::Guest(e),original:message.clone(),
+        })?;
+        let classified=(||{
+            let state=super::lock(&self.state);
+            let entry=state.images.get(&ticket.release_id)
+                .ok_or(Error::NotPrepared)?;
+            if !super::ticket_matches_release(
+                &ticket,ticket.release_id,&entry.program.schema
+            ){
+                return Err(Error::Async(
+                    "Actor release/type/schema mismatch during routing".into()
+                ));
+            }
+            is_async_method(entry.async_contract.as_deref(),&message)
+        })().map_err(|reason|RouteReject{
+            reason,original:message.clone()
+        })?;
+        if classified{
+            let receipt=actor.submit_snapshot().map_err(|error|RouteReject{
+                reason:Error::Async(format!(
+                    "async Actor mailbox admission: {error:?}"
+                )),
+                original:message.clone(),
+            })?;
+            Ok(RoutedActorMessage::Asynchronous(PendingAsyncRoute{
+                actor:actor.clone(),expected_release:ticket.release_id,
+                message,snapshot:Some(receipt),ticket:None,terminal:false
+            }))
+        }else{
+            let receipt=actor.submit_release_bound(ticket.release_id,message.clone())
+                .map_err(|error|RouteReject{
+                    reason:Error::Async(format!(
+                        "synchronous Actor mailbox admission: {error:?}"
+                    )),
+                    original:message,
+                })?;
+            Ok(RoutedActorMessage::Synchronous(receipt))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use ucell_schema::{Field,Kind,Schema};
+    use std::collections::BTreeMap;
+    fn fixtures()->(Schema,Vec<u8>,Value,Value){
+        let schema=Schema{type_id:91,version:2,fields:vec![
+            Field{id:1,name:"n".into(),kind:Kind::U64,
+                default:Some(Value::U64(0))}
+        ]};
+        let descriptor=|id,name:&str|AsyncActorSnapshotContract{
+            actor_type_id:91,schema_version:2,
+            message_id:id,qualified_handler:format!("A.{name}"),
+            state_fields:vec![(1,Kind::U64)],
+            argument_types:vec![Kind::U64],
+        };
+        let directory=AsyncActorDirectory{
+            handlers:vec![descriptor(4,"Quote"),descriptor(5,"Audit")]
+        }.encode(&schema).unwrap();
+        let async_message=Value::Record(BTreeMap::from([
+            (0,Value::U64(5)),(1,Value::U64(3))
+        ]));
+        let sync_message=Value::Record(BTreeMap::from([
+            (0,Value::U64(1)),(1,Value::U64(3))
+        ]));
+        (schema,directory,async_message,sync_message)
+    }
+    #[test]
+    fn signed_directory_routing_distinguishes_sync_and_async_methods(){
+        let (_,directory,async_message,sync_message)=fixtures();
+        assert_eq!(is_async_method(Some(&directory),&async_message),Ok(true));
+        assert_eq!(is_async_method(Some(&directory),&sync_message),Ok(false));
+        assert_eq!(is_async_method(None,&async_message),Ok(false));
+        assert!(is_async_method(Some(b"tampered"),&async_message).is_err());
+    }
+    #[test]
+    fn legacy_signed_single_handler_remains_supported(){
+        let (schema,_,message,_)=fixtures();
+        let legacy=AsyncActorSnapshotContract{
+            actor_type_id:91,schema_version:2,message_id:5,
+            qualified_handler:"A.Audit".into(),
+            state_fields:vec![(1,Kind::U64)],
+            argument_types:vec![Kind::U64],
+        }.encode().unwrap();
+        assert!(schema.validate_definition().is_ok());
+        assert_eq!(is_async_method(Some(&legacy),&message),Ok(true));
+    }
+}
