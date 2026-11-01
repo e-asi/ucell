@@ -13,7 +13,7 @@ use ucell_runtime::Runtime;
 use ucell_timer::TimerService;
 use ucell_wire::WireEnvelope;
 use super::{
- ActorRoutePump,RoutedActorRef,RouteCompletionError,
+ ActorRoutePump,RoutedActorRef,
  DurableWireGate,WireGateAdmission,WireGateError,DispatchedWireIntent,
  Error,
 };
@@ -29,7 +29,7 @@ pub enum DurableIngress{
 }
 #[derive(Debug)]
 pub enum DurableIngressError{
- Full,Actor(GuestError),Journal(WireGateError),
+ Full,Wire(ucell_wire::Error),Actor(GuestError),Journal(WireGateError),
  /// IntentLogged has ALREADY been persisted. The Host must not
  /// retry this request; investigate possible mailbox/Effect execution.
  DispatchUncertain(Error),
@@ -141,9 +141,8 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
   }
   let wire=ucell_wire::decode(&packet).map_err(|e|
    DurablePacketReject{
-    reason:DurableIngressError::DispatchUncertain(
-     Error::Wire(format!("wire decode: {e:?}"))
-    ),original:packet.clone()
+    reason:DurableIngressError::Wire(e),
+    original:packet.clone()
    }
   )?;
   self.send_wire(wire).map_err(|e|DurablePacketReject{
@@ -189,7 +188,7 @@ mod tests{
  use ucell_inbox::{ActorKey,DurableInbox};
  use ucell_effects_executor::EffectExecutor;
  use ucell_schema::{Field,Kind,Schema,Value};
- use ucell_wire::{WireResponse,ResponseStatus};
+ use ucell_wire::ResponseStatus;
  use super::super::{ReleaseManager,Prepared,ReleaseInfo};
 
  #[test]
