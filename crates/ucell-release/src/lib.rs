@@ -427,6 +427,55 @@ impl ReleaseManager{
   )?;
   Ok(AsyncCommitSession::new(actor.clone(),ticket,session))
  }
+ /// Allocation-safe direct Host start. Prefer the mailbox-ordered
+ /// route_actor_message for normal Actor ingress: this compatibility
+ /// API snapshots the Actor at call time, ahead of queued messages.
+ /// The instance ID is durable and allocated before native spawn.
+ /// The permit remains in AsyncHost's effect capture until the native
+ /// Actor is terminal, not until the caller drops its result receiver.
+ pub fn spawn_actor_async_message_allocated<F>(
+  &self,runtime:&Runtime,actor:&VersionedActorRef,message:&Value,
+  mailbox_capacity:usize,budget:u32,effect:F,
+ )->Result<(u32,AsyncSession),Error>
+ where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+  let permit=self.async_admission.reserve(actor.id())
+   .map_err(|e|Error::Async(format!("Actor async admission: {e:?}")))?;
+  let instance=permit.instance();
+  let guarded=move |request,reply|{
+   let _keep=&permit;
+   effect(request,reply);
+  };
+  let session=self.spawn_actor_async_message(
+   runtime,actor,message,instance,mailbox_capacity,budget,guarded
+  )?;
+  Ok((instance,session.cancel_when_dropped()))
+ }
+ /// Allocation-safe direct post-await CAS start. The continuation
+ /// and original StateTicket belong to the same release and each
+ /// callback's quota stays held until native terminal cleanup.
+ pub fn spawn_actor_async_message_for_commit_allocated<F>(
+  &self,runtime:&Runtime,actor:&VersionedActorRef,message:&Value,
+  mailbox_capacity:usize,budget:u32,effect:F,
+ )->Result<(u32,AsyncCommitSession),Error>
+ where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+  let permit=self.async_admission.reserve(actor.id())
+   .map_err(|e|Error::Async(format!("Actor async admission: {e:?}")))?;
+  let instance=permit.instance();
+  let guarded=move |request,reply|{
+   let _keep=&permit;
+   effect(request,reply);
+  };
+  let ticket=actor.snapshot_ticket().map_err(Error::Guest)?;
+  let id=actor.id();
+  let handle=ActorHandle{slot:id.slot,generation:id.generation};
+  let session=self.spawn_native_actor_snapshot(
+   runtime,ticket.release_id,handle,&ticket,message,
+   instance,mailbox_capacity,budget,guarded
+  )?;
+  Ok((instance,AsyncCommitSession::new(
+   actor.clone(),ticket,session.cancel_when_dropped()
+  )))
+ }
  /// Actor-local release identity, not global DEFAULT activation,
  /// is authoritative for an already-running Actor. A still-prepared
  /// old release can continue serving old Actors after a new default
