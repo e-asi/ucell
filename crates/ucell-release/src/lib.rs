@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Arc,Mutex,MutexGuard};
 use ed25519_dalek::VerifyingKey;
 use ucell_app::{GuestError,GuestProgram,StateTicket,VersionedActorRef};
-use ucell_arb::verify;
+use ucell_arb::{verify,VerifiedBundle};
 use ucell_cache::ImageCache;
 use ucell_code_lifetime::CodeImage;
 use ucell_counter::CounterJournal;
@@ -25,6 +25,26 @@ use ucell_async_host::{AsyncSession,ReplyPort};
 use ucell_effects_executor::EffectHandle;
 use ucell_wire::{MessageCatalog,WireRegistry};
 
+/// Accept exclusively metadata from a cryptographically VerifiedBundle.
+/// Caller MUST verify signature, rollback floor and target before this
+/// function. Never read an unverified filesystem sidecar for routing.
+fn verified_async_contract(
+ verified:&VerifiedBundle,schema:&Schema
+)->Result<Option<Vec<u8>>,Error>{
+ match verified.bundle().entries.get("metadata/actor-async-contract.bin"){
+  Some(entry)=>{
+   if entry.kind!=2{return Err(Error::InvalidSchema);}
+   let contract=AsyncActorSnapshotContract::decode(&entry.bytes)
+    .map_err(|e|Error::Async(format!("signed Actor async contract: {e:?}")))?;
+   contract.validate(schema)
+    .map_err(|e|Error::Async(format!(
+     "Actor async contract/schema mismatch: {e:?}"
+    )))?;
+   Ok(Some(entry.bytes.clone()))
+  }
+  None=>Ok(None),
+ }
+}
 fn ticket_matches_release(ticket:&StateTicket,id:[u8;32],schema:&Schema)->bool{
  ticket.revision>0&&ticket.release_id==id&&
  ticket.actor_type_id==schema.type_id&&
@@ -133,21 +153,9 @@ impl ReleaseManager{
    }
    None=>None, // Legacy handwritten native modules do not carry a catalog.
   };
-  // A native async Actor admission manifest is executable routing
-  // metadata. Verify its structure and EXACT schema identity only
-  // AFTER Ed25519 verified the complete ARB entry set.
-  let async_contract=match verified.bundle().entries
-   .get("metadata/actor-async-contract.bin"){
-   Some(entry)=>{
-    if entry.kind!=2{return Err(Error::InvalidSchema);}
-    let contract=AsyncActorSnapshotContract::decode(&entry.bytes)
-     .map_err(|e|Error::Async(format!("signed Actor async contract: {e:?}")))?;
-    contract.validate(&schema)
-     .map_err(|e|Error::Async(format!("Actor async contract/schema mismatch: {e:?}")))?;
-    Some(entry.bytes.clone())
-   }
-   None=>None,
-  };
+  // Manifest routing authorization depends on the Ed25519-verified
+  // ARB entry set, never on a loose file or caller-supplied bytes.
+  let async_contract=verified_async_contract(&verified,&schema)?;
   let release_id=verified.release_id();
   {
    let state=lock(&self.state);
@@ -730,5 +738,41 @@ mod tests{
    old,&schema));
   assert!(!ticket_matches_release(&StateTicket{actor_type_id:99,..ticket},
    old,&schema));
+ }
+
+ #[test]
+ fn signed_async_actor_manifest_is_read_only_from_authenticated_arb(){
+  use ed25519_dalek::SigningKey;
+  use ucell_arb::{Bundle,Entry,sign};
+  let key=SigningKey::from_bytes(&[47u8;32]);
+  let trusted=HashMap::from([("builder".into(),key.verifying_key())]);
+  let schema=Schema{type_id:99,version:2,fields:vec![
+   Field{id:1,name:"funds".into(),kind:Kind::U64,
+    default:Some(Value::U64(12))}
+  ]};
+  let manifest=AsyncActorSnapshotContract{
+   actor_type_id:99,schema_version:2,message_id:7,
+   qualified_handler:"Bank.Fetch".into(),
+   state_fields:vec![(1,Kind::U64)],argument_types:vec![Kind::Bool],
+  }.encode().unwrap();
+  let bundle=Bundle{
+   manifest:b"native-async-fixture".to_vec(),
+   target:"x86_64-unknown-linux-gnu".into(),abi_major:1,
+   entries:BTreeMap::from([
+    ("metadata/actor-async-contract.bin".into(),Entry{
+     kind:2,bytes:manifest.clone()
+    })
+   ]),
+  };
+  let signed=sign(&bundle,&key,"builder",8).unwrap();
+  let verified=ucell_arb::verify(&signed,&trusted,0).unwrap();
+  assert_eq!(verified_async_contract(&verified,&schema).unwrap(),Some(manifest));
+  let other=Schema{version:3,..schema};
+  assert!(verified_async_contract(&verified,&other).is_err());
+  // A single flipped byte invalidates the bundle-level hash/signature.
+  let mut tampered=signed.clone();
+  let last=tampered.len()-1;
+  tampered[last]^=1;
+  assert!(ucell_arb::verify(&tampered,&trusted,0).is_err());
  }
 }
