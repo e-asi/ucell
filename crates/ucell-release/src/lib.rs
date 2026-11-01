@@ -29,6 +29,8 @@ pub mod actor_async_commit;
 pub use actor_async_commit::{AsyncCommitSession,AsyncCommitError,CommitProgress};
 pub mod actor_router;
 pub use actor_router::{RoutedActorMessage,PendingAsyncRoute,RouteReject};
+pub mod async_admission;
+pub use async_admission::{AsyncAdmission,AsyncPermit,AdmissionError,AdmissionStats};
 
 /// Accept exclusively metadata from a cryptographically VerifiedBundle.
 /// Caller MUST verify signature, rollback floor and target before this
@@ -141,6 +143,7 @@ pub struct ReleaseManager{
  keys:HashMap<String,VerifyingKey>,
  target:String,
  max_retained:usize,
+ async_admission:AsyncAdmission,
  state:Mutex<State>,
 }
 impl ReleaseManager{
@@ -161,11 +164,24 @@ impl ReleaseManager{
   Ok(Self{
    cache,counter,lifetimes:ResidencyRegistry::new(),
    wire_registry:Arc::new(WireRegistry::new()),keys,target,max_retained,
+   async_admission:AsyncAdmission::new(1024,32)
+    .expect("nonzero default Actor continuation limits"),
    state:Mutex::new(State{
     highest_release_counter:lower_bound,active:None,
     images:BTreeMap::new(),catalogs:Vec::new(),
    }),
   })
+ }
+ /// Configure bounded Host Actor async admission. Includes mailbox-pending
+ /// snapshots and running native continuations, not standalone legacy
+ /// spawn_native_async operations. Existing admissions remain in flight.
+ pub fn set_actor_async_limits(
+  &self,max_global:usize,max_per_actor:usize
+ )->Result<(),AdmissionError>{
+  self.async_admission.set_limits(max_global,max_per_actor)
+ }
+ pub fn actor_async_stats(&self)->AdmissionStats{
+  self.async_admission.stats()
  }
  /// Verification happens before native images are written to the staging
  /// directory. OS loading *may execute library constructors*, so the signer
