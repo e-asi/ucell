@@ -72,6 +72,11 @@ struct SessionControls{
  deadlines:Mutex<HashMap<u64,(Weak<TimerService>,TimerId)>>,
  exit_links:Mutex<Vec<Box<dyn Any+Send>>>,
  terminal:AtomicBool,
+ /// One continuation waits on at most one request at a time. Keep
+ /// the exact last successfully admitted Reply ID to close the race
+ /// between a timer being scheduled and registered. Never use >=:
+ /// a stray future-ID reply must not suppress another request's timer.
+ last_accepted_reply:std::sync::atomic::AtomicU64,
 }
 impl SessionControls{
  fn finish(&self){
@@ -111,8 +116,10 @@ pub struct ReplyPort {
 impl ReplyPort {
     pub fn reply(&self, request_id: u64, bytes: Vec<u8>) -> Result<(), HostError> {
         self.address.try_send(Command::Reply { request_id, bytes }).map_err(admission)?;
-        // Once a matching response is accepted, do not keep a stale
-        // timeout callback holding capacity in the timer worker.
+        // Publish the admitted reply identity BEFORE acquiring the
+        // timer-registry lock. Concurrent schedule registration can
+        // then see it and cancel the newly-created timer immediately.
+        self.controls.last_accepted_reply.store(request_id,Ordering::Release);
         self.controls.cancel_timeout(request_id);
         Ok(())
     }
@@ -144,6 +151,9 @@ impl ReplyPort {
         &self,timers:&Arc<TimerService>,request_id:u64,delay:Duration,
         expired:Arc<AtomicBool>
     )->Result<TimerId,TimerError>{
+        if self.controls.terminal.load(Ordering::Acquire){
+            return Err(TimerError::Shutdown);
+        }
         {
          let guards=self.controls.deadlines.lock()
           .unwrap_or_else(|e|e.into_inner());
@@ -155,11 +165,21 @@ impl ReplyPort {
             fired.store(true,Ordering::Release);
             let _=responder.timeout(request_id);
         })?;
-        let mut guards=self.controls.deadlines.lock()
-         .unwrap_or_else(|e|e.into_inner());
-        if !expired.load(Ordering::Acquire){
-            guards.insert(request_id,(Arc::downgrade(timers),id));
-        } // Timer may have fired before registration; never insert stale IDs.
+        let should_cancel={
+            let mut guards=self.controls.deadlines.lock()
+                .unwrap_or_else(|e|e.into_inner());
+            if expired.load(Ordering::Acquire)||
+               self.controls.terminal.load(Ordering::Acquire)||
+               self.controls.last_accepted_reply.load(Ordering::Acquire)==request_id{
+                true
+            }else{
+                guards.insert(request_id,(Arc::downgrade(timers),id));
+                false
+            }
+        };
+        // Timer callbacks may hold native pins and ReplyPorts; never
+        // destroy them while holding SessionControls' registry lock.
+        if should_cancel{let _=timers.cancel(id);}
         Ok(id)
     }
     pub fn cancel_tracked_timeout(&self,id:u64){
@@ -874,6 +894,26 @@ mod tests {
             Value::I64(12));
     }
 
+    #[test]
+    fn late_timer_registration_after_accepted_reply_does_not_consume_capacity(){
+        let ast=parse("async fn work()->i64 { let x:i64=await wait(); return x; }").unwrap();
+        let Item::Function(f)=&ast.items[0] else{panic!()};
+        let plan=Arc::new(lower(f).unwrap());
+        let runtime=Runtime::new(1,8).unwrap();
+        let timers=Arc::new(TimerService::start(1));
+        let (tx,rx)=mpsc::sync_channel(1);
+        let session=spawn(&runtime,Arc::new(CodeImage::new(81,[81u8;32],1,())),
+            plan,25,vec![],8,8,move |request,port|{
+                tx.send((request,port)).unwrap();
+            }).unwrap();
+        let (request,port)=rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        port.reply(request.request_id,encode(&Value::I64(11)).unwrap()).unwrap();
+        port.schedule_tracked_timeout(&timers,request.request_id,
+            Duration::from_secs(3600),Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(timers.pending(),0);
+        assert_eq!(decode(&session.recv_timeout(Duration::from_secs(2)).unwrap()).unwrap(),
+                   Value::I64(11));
+    }
     #[test]
     fn successful_reply_cancels_its_tracked_timeout_without_stale_timer_capacity(){
         let ast=parse("async fn work()->i64 { let x:i64=await wait(); return x; }").unwrap();
