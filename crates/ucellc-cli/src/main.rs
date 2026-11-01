@@ -189,6 +189,8 @@ fn actor_async_llvm_project(
   .map_err(|e|e.to_string())?;
  fs::write(output.join("async-schema.txt"),project.guest.generated.description)
   .map_err(|e|e.to_string())?;
+ fs::write(output.join("actor-async-contract.bin"),project.contract_bytes)
+  .map_err(|e|e.to_string())?;
  println!("generated native LLVM Actor async snapshot: {}",
   output.display());
  Ok(())
