@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap,HashSet};
 use std::path::Path;
 use sha2::{Digest,Sha256};
-use ucell_schema::{encode,Field,Kind,Schema,Value};
+use ucell_schema::{AsyncActorSnapshotContract,Field,Kind,Schema,Value};
 use ucellc_parser::{Actor,Expr,Function,Item,Parameter,Program,Statement,Type};
 use ucellc_async_mir;
 use super::{Error,llvm_guest::{self,LlvmGuest}};
@@ -113,43 +113,39 @@ pub struct ActorAsyncContract{
  pub message_types:Vec<Kind>,
 }
 impl ActorAsyncContract{
+ pub fn manifest(&self)->Result<AsyncActorSnapshotContract>{
+  let mut ordered=Vec::with_capacity(self.snapshot_field_ids.len());
+  for id in &self.snapshot_field_ids{
+   let field=self.schema.fields.iter().find(|field|field.id==*id)
+    .ok_or_else(||Error(format!("unknown native Actor state field {id}")))?;
+   ordered.push((*id,field.kind));
+  }
+  let contract=AsyncActorSnapshotContract{
+   actor_type_id:self.schema.type_id,
+   schema_version:self.schema.version,
+   message_id:self.message_id,
+   qualified_handler:format!("{}.{}",self.actor,self.handler),
+   state_fields:ordered,
+   argument_types:self.message_types.clone(),
+  };
+  contract.validate(&self.schema).map_err(|e|
+   Error(format!("invalid Actor async manifest: {e:?}"))
+  )?;
+  Ok(contract)
+ }
  pub fn make_start_frame(
   &self,instance:u32,state:&Value,message:&Value
  )->Result<Vec<u8>>{
-  if instance==0{return fail("async Actor instance must be nonzero");}
-  let complete=self.schema.materialize(state)
-   .map_err(|e|Error(format!("Actor state schema: {e:?}")))?;
-  let Value::Record(state)=complete else{unreachable!()};
-  let Value::Record(message)=message else{
-   return fail("async Actor message must be a canonical record");
-  };
-  if message.len()!=self.message_types.len()+1||
-     message.get(&0)!=Some(&Value::U64(self.message_id as u64)){
-   return fail("async Actor message method/arity mismatch");
-  }
-  let mut arguments=Vec::with_capacity(self.snapshot_field_ids.len()+
-   self.message_types.len());
-  for id in &self.snapshot_field_ids{
-   arguments.push(state.get(id).cloned()
-    .ok_or_else(||Error(format!("missing materialized Actor state field {id}")))?);
-  }
-  for (index,kind) in self.message_types.iter().enumerate(){
-   let id=u32::try_from(index+1).map_err(|_|Error("argument count overflow".into()))?;
-   let value=message.get(&id).ok_or_else(||Error(format!("missing argument {id}")))?;
-   if !kind_matches(value,*kind){
-    return fail(format!("async Actor argument {id} has wrong scalar type"));
-   }
-   arguments.push(value.clone());
-  }
-  let frame=Value::Record(BTreeMap::from([
-   (1,Value::U64(instance as u64)),(2,Value::Array(arguments))
-  ]));
-  encode(&frame).map_err(|e|Error(format!("async Actor start frame: {e:?}")))
+  self.manifest()?.make_start_frame(
+   &self.schema,instance,state,message
+  ).map_err(|e|Error(format!("native Actor async admission: {e:?}")))
  }
 }
 pub struct LlvmActorAsync{
  pub guest:LlvmGuest,
  pub contract:ActorAsyncContract,
+ /// Authenticated release metadata; Host decodes via ucell-schema.
+ pub contract_bytes:Vec<u8>,
 }
 pub fn generate(
  program:&Program,actor_name:&str,handler_name:&str,
@@ -232,7 +228,9 @@ fn make(program:&Program,actor:&Actor,handler_name:&str,version:u32,root:&Path)
   "async_actor_snapshot=read-only\nmessage_id={}\nstate_field_ids={:?}\nmessage_types={:?}\nstart_frame=Record {{1:U64(instance),2:Array(state snapshot then message args)}}\n",
   message_id,contract.snapshot_field_ids,contract.message_types
  ));
- Ok(LlvmActorAsync{guest,contract})
+ let contract_bytes=contract.manifest()?.encode()
+  .map_err(|e|Error(format!("encode Actor async contract: {e:?}")))?;
+ Ok(LlvmActorAsync{guest,contract,contract_bytes})
 }
 
 #[cfg(test)]
@@ -246,6 +244,11 @@ mod tests{
   let output=generate(&program,"Bank","Fetch",3,Path::new("/tmp/ucell")).unwrap();
   assert_eq!(output.contract.message_id,4);
   assert_eq!(output.contract.schema.version,3);
+  let contract=AsyncActorSnapshotContract::decode(&output.contract_bytes).unwrap();
+  assert_eq!(contract.message_id,4);
+  assert_eq!(contract.qualified_handler,"Bank.Fetch");
+  assert_eq!(contract.state_fields,vec![(1,Kind::U64),(2,Kind::Bool)]);
+  contract.validate(&output.contract.schema).unwrap();
   assert_eq!(output.guest.generated.actor_type_id,output.contract.schema.type_id);
   assert!(output.guest.llvm_ir.contains("define i32 @ucell_async_Bank_Fetch_snapshot_async_step"));
   let state=Value::Record(BTreeMap::from([(1,Value::U64(42))]));
@@ -264,7 +267,7 @@ mod tests{
  fn async_actor_snapshot_rejects_mutable_state_writes_and_wrong_message_id(){
   let program=parse("actor Bank { state { @id(1) gold:u64=10 } async on @id(1) Change(n:u64)->u64 { state.gold += n; return state.gold; } }").unwrap();
   assert!(generate(&program,"Bank","Change",1,Path::new("/tmp")).is_err());
-  let program=parse("actor Bank { state { @id(1) gold:u64=10 } async on @id(1) Fetch(n:u64)->u64 { return await fetch(n); } }").unwrap();
+  let program=parse("actor Bank { state { @id(1) gold:u64=10 } async on @id(1) Fetch(n:u64)->u64 { let amount:u64=await fetch(n); return amount; } }").unwrap();
   let generated=generate(&program,"Bank","Fetch",1,Path::new("/tmp")).unwrap();
   let state=Value::Record(BTreeMap::from([(1,Value::U64(10))]));
   let wrong=Value::Record(BTreeMap::from([
