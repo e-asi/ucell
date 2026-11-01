@@ -35,11 +35,13 @@ ReleaseManager.spawn_native_actor_snapshot(...)
 
 ## Single-CodeImage Hybrid Actor profile
 
-The new `ucellc actor-hybrid-llvm-generate` backend combines
-one or more synchronous scalar LLVM handlers with **exactly one**
-asynchronous LLVM Handler in a single generated Rust cdylib. It
-emits two native IR files (`actor.ll` and `machine.ll`), then
-links both compiled objects and both ABI bridges into ONE CodeImage.
+The `ucellc actor-hybrid-llvm-generate` backend now combines
+one or more synchronous LLVM handlers with **1–64** distinct
+asynchronous LLVM Handlers in a single generated Rust cdylib.
+It emits two native IR files (`actor.ll` and `machine.ll`),
+with a separate machine function and canonical continuation FRAME_ID
+for each asynchronous Handler, then links both compiled objects and
+both ABI bridges into ONE CodeImage.
 
 ```shell
 ucellc actor-hybrid-llvm-generate wallet.cer Wallet 1 OUT_DIR
@@ -47,18 +49,37 @@ ucellc actor-hybrid-llvm-build wallet.cer Wallet 1 OUT_DIR
 ```
 
 Only the synchronous Rust bridge exports `ucell_guest_v1`.
-The asynchronous bridge lives in a nested Rust module, hides its
-otherwise duplicated reject-sync GuestV1 entry, and exports exactly
-one `ucell_guest_async_v1`. Both type ID/schema identities are
-compared during generation, and the single signed ARB carries
-`metadata/actor-async-contract.bin` for the async entry.
+The asynchronous bridges live in separate nested Rust modules,
+hide their duplicate ABI entrypoints and expose their independently
+generated `FRAME_ID` and C ABI resume only to the parent dispatcher.
+Exactly ONE public `ucell_guest_async_v1` export selects the
+correct nested Handler.
 
-This design makes both native Handler kinds part of the same
-signed CodeImage and subject to the same version pinning/unload
-barrier. The synchronous MessageCatalog currently lists only
-synchronous Handlers; asynchronous method admission must use the
-explicit Host StateTicket/AsyncSession route. Multi-async routing
-inside one hybrid image is not yet implemented.
+The signed ARB carries one canonical
+`metadata/actor-async-contract.bin` resource containing a bounded
+`AsyncActorDirectory` of typed Handler contracts. START frames have
+the extra `Record[3]=U64(method_id)` selector. The dispatcher
+validates it against the generated Handler ID table, strips field 3
+and forwards the legacy 2-field START frame to the selected bridge.
+
+On REPLY/TIMEOUT, a continuation's saved frame contains
+`Record[5]=Bytes(FRAME_ID)` as produced by its original LLVM
+machine. Dispatch compares the exact 32-byte fingerprint and resumes
+ONLY that native Handler, even if two Handlers share an await ordinal.
+Unknown frame IDs fail closed; no native function pointer or state
+reference is included in the frame.
+
+The signed CodeImage is the common unload/retention root.
+`ReleaseManager::spawn_actor_async_message` accepts a
+`VersionedActorRef` and canonical message, atomically snapshots
+the current Actor via `StateTicket`, then selects the matching
+signed directory entry and old/current prepared CodeImage without
+blocking an Actor scheduler worker.
+
+The synchronous MessageCatalog currently lists only synchronous
+Handlers. Asynchronous admission remains a separate explicit API;
+ordinary `VersionedActorRef::send` does NOT transparently start
+an AsyncSession yet.
 
 ## Snapshot semantics
 
@@ -142,10 +163,10 @@ Generated `src/lib.rs`, `machine.ll`, `Cargo.toml`,
 ## Deliberate restrictions
 
 - Standalone native GuestAsyncV1 targets one Actor.Handler.
-  The new restricted hybrid library combines sync native Handlers
-  with ONE async Handler in the same CodeImage; full multi-async
-  message multiplexing and automatic Actor mailbox routing
-  remain unsupported.
+  Hybrid combines synchronous LLVM Handlers and 1–64 async Handlers
+  in one CodeImage, with signed directory and FRAME_ID routing;
+  ordinary Actor mailbox send-to-AsyncSession integration and
+  truly concurrent stateful async Handler commits remain OPEN.
 - Snapshot fields and Handler arguments are scalar i64/u64/bool,
   with at most 256 fields and 64 explicit message arguments.
 - No async state writes, Actor constructor parameters, raw field
@@ -154,7 +175,7 @@ Generated `src/lib.rs`, `machine.ll`, `Cargo.toml`,
   GuestAsyncV1, with its current straight-line/supported branch
   restrictions; arbitrary nested await/loops are not yet lowered.
 - Verified ARB metadata extraction and hybrid code generation now exist,
-  but the CLI still emits a standalone contract file: automated packing of
+  but the CLI still emits a standalone contract/directory file: automated packing of
   `metadata/actor-async-contract.bin` into the signed release,
   multi-handler hybrid packaging, direct Actor mailbox start
   routing, durable upgrade recovery, scheduler fairness, arbitrary
