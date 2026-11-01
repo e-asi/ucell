@@ -99,10 +99,15 @@ pub struct AsyncSession {
 impl Drop for AsyncSession {
     fn drop(&mut self) {
         if self.cancel_on_drop {
-            // A full/stopped mailbox means cancellation is not yet
-            // confirmed. CodeImage and async admission credits remain
-            // pinned in the continuation actor until TERMINAL cleanup.
-            let _ = self.responder.cancel();
+            // Prefer the guest's cooperative Cancel turn. A full or
+            // stopped continuation mailbox cannot accept that turn:
+            // close this PRIVATE continuation actor directly so it
+            // cannot dispatch additional effects after owner loss.
+            // External callbacks already running keep their own pins,
+            // permits and reply ports until the worker actually exits.
+            if self.responder.cancel().is_err() {
+                let _ = self.responder.address.close();
+            }
         }
     }
 }
