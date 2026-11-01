@@ -256,7 +256,10 @@ mod tests{
         }
         assert_eq!(pump.active(),0);
         executor.shutdown();
-        drop((pump,actor,releases,runtime));
+        drop(pump); // release borrowed ReleaseManager/Runtime first
+        drop(actor);
+        drop(runtime);
+        drop(releases);
         let _=std::fs::remove_dir_all(root);
     }
 }
