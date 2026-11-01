@@ -102,3 +102,54 @@ and transport security.
 
 No Rust compiler, test runner, CI, sanitizer, native DSO hot swap or
 QPS benchmark has been executed in this source-first iteration.
+
+## Bounded, explicit event-loop pump
+
+The new `ActorRoutePump` owns a bounded set of in-flight signed
+wire requests and advances every state with a nonblocking
+`poll(max_steps)` round-robin pass. It is an ordinary Host-owned
+object, **not** an implicit background thread and does not create
+unbounded queues.
+
+```rust
+let sender = releases.bind_actor(&actor);
+let mut pump = ActorRoutePump::new(
+    sender, &runtime, executor.handle(), timers.clone(),
+    |await_request, reply_port| {
+        // Trusted Host implementation of the external Effect.
+        // This callback runs in the bounded Effect executor.
+    },
+    128, std::time::Duration::from_secs(5), 16, 8,
+)?;
+
+pump.send_packet(network_frame)?;
+for completed in pump.poll(64) {
+    // completed.request_id and client_schema_version correspond
+    // to the ORIGINAL versioned WireEnvelope at ingress.
+    // Encode the response for the correct client or map error.
+}
+```
+
+`send_wire(WireEnvelope)` and `send_packet(Vec<u8>)` perform
+signed version-fenced routing before adding an in-flight slot.
+A full pump rejects new work BEFORE mailbox admission and returns
+the complete original envelope or bytes. `poll` visits at most
+the requested number of items; awaiting one external request does
+not hold up other entries. Sync results arrive as canonical Values.
+Async results are decoded from canonical GuestAsyncV1 bytes.
+Errors are tagged as synchronous mailbox errors, native-start
+failures, native completion errors or canonical decode failures.
+
+The pump owns started sessions through terminal completion; its
+Drop invokes the signed session's best-effort cancellation behavior.
+The Host must drive `poll` as part of its normal event loop and
+provide an Effect executor with real external I/O deadlines.
+This is a SOURCE-ONLY adapter, not verified production routing.
+
+### Remaining response integration
+
+`RouteCompletion` preserves request ID, method ID and the original
+client schema version, but it does not yet automatically encode an
+HTTP/WebSocket/TCP reply, authenticate the network peer or
+durably replay/reconcile external side effects. A transport adapter
+must manage those separately before acknowledging clients.
