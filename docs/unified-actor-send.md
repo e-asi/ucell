@@ -153,3 +153,36 @@ client schema version, but it does not yet automatically encode an
 HTTP/WebSocket/TCP reply, authenticate the network peer or
 durably replay/reconcile external side effects. A transport adapter
 must manage those separately before acknowledging clients.
+
+## Canonical response packets and optional durable replay
+
+`ucell-wire/src/response.rs` now defines a separate `UCELRESP`
+format for response frames (not reinterpretable as `UCELWIRE`
+requests). The versioned frame contains Actor type ID, Handler ID,
+client schema version, original 128-bit request ID, stable public
+response status and canonical result Value. SHA-256 verifies accidental
+corruption; it does NOT authenticate clients.
+
+`ActorRoutePump::poll_frames(max_steps)` converts synchronous and
+asynchronous completions to bounded, checksum-validated response
+frames. Private Host error messages do not appear on the wire.
+Results that exceed the 1 MiB frame boundary are replaced with a
+small `Internal` response retaining the original request identity.
+
+A per-pump in-flight `request_id` set rejects accidental client
+retries before mailbox admission, and releases the key after terminal
+completion. This in-memory set is **not** crash-safe replay
+protection.
+
+For a durable option, `DurableWireGate` wraps the existing
+fsync-backed `DurableInbox`; `DurableActorRoutePump` integrates the
+same journal with bounded Host Actor routing. Only an authoritative
+successful completion and its fsync-backed response record are
+replayed. An unknown external-effect outcome remains
+`Uncertain` until independent provider reconciliation.
+See `docs/durable-wire-ingress.md`.
+
+Transport adapters must still authenticate the client, identify its
+stable Actor, apply ACLs/rate limits, handle partial socket writes and
+choose explicit delivery and retry policies. No claim of
+end-to-end exactly-once network or database execution is made.
