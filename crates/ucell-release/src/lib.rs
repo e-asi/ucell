@@ -27,6 +27,8 @@ use ucell_wire::{MessageCatalog,WireRegistry};
 
 pub mod actor_async_commit;
 pub use actor_async_commit::{AsyncCommitSession,AsyncCommitError,CommitProgress};
+pub mod actor_router;
+pub use actor_router::{RoutedActorMessage,PendingAsyncRoute,RouteReject};
 
 /// Accept exclusively metadata from a cryptographically VerifiedBundle.
 /// Caller MUST verify signature, rollback floor and target before this
