@@ -25,6 +25,9 @@ use ucell_async_host::{AsyncSession,ReplyPort};
 use ucell_effects_executor::EffectHandle;
 use ucell_wire::{MessageCatalog,WireRegistry};
 
+pub mod actor_async_commit;
+pub use actor_async_commit::{AsyncCommitSession,AsyncCommitError,CommitProgress};
+
 /// Accept exclusively metadata from a cryptographically VerifiedBundle.
 /// Caller MUST verify signature, rollback floor and target before this
 /// function. Never read an unverified filesystem sidecar for routing.
@@ -344,6 +347,32 @@ impl ReleaseManager{
    runtime,ticket.release_id,handle,&ticket,message,
    instance,mailbox_capacity,budget,effect
   )
+ }
+ /// Start an async Actor Handler with a retained state ticket and
+ /// return a NONBLOCKING mailbox-commit coordinator. The same ticket
+ /// drives the native START and, if the application chooses a
+ /// candidate state, the eventual Actor mailbox CAS after await.
+ ///
+ /// Call AsyncCommitSession::poll_with from a Host poller. Its mapper
+ /// consumes the finished canonical result once and constructs a
+ /// candidate state outside the Actor worker; a full mailbox keeps
+ /// that candidate for subsequent admission attempts.
+ ///
+ /// Never start an async task from one ticket and later re-snapshot
+ /// another ticket: doing so could commit stale work as current state.
+ pub fn spawn_actor_async_message_for_commit<F>(
+  &self,runtime:&Runtime,actor:&VersionedActorRef,message:&Value,
+  instance:u32,mailbox_capacity:usize,budget:u32,effect:F,
+ )->Result<AsyncCommitSession,Error>
+ where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+  let ticket=actor.snapshot_ticket().map_err(Error::Guest)?;
+  let id=actor.id();
+  let handle=ActorHandle{slot:id.slot,generation:id.generation};
+  let session=self.spawn_native_actor_snapshot(
+   runtime,ticket.release_id,handle,&ticket,message,
+   instance,mailbox_capacity,budget,effect
+  )?;
+  Ok(AsyncCommitSession::new(actor.clone(),ticket,session))
  }
  /// Actor-local release identity, not global DEFAULT activation,
  /// is authoritative for an already-running Actor. A still-prepared
