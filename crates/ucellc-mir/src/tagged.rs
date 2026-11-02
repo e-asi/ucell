@@ -677,6 +677,16 @@ impl Lower<'_>{
      };
      self.locals.insert(name.clone(),updated);
     }
+    Statement::Expr(expr @ Expr::Call{..})=>{
+     // A call used for its side effects still emits a fully typed
+     // call register. The result may be deliberately discarded.
+     self.call_value(expr)?;
+    }
+    Statement::Expr(Expr::Unary{operator,operand}) if operator=="try"=>{
+     // A standalone 'f()?;' propagates the failure side of the
+     // current Option/Result function without binding success data.
+     self.propagate(operand)?;
+    }
     Statement::Return(Some(value))=>{
      let result=self.expr_as(value,self.sig.result)?;
      self.exit(Exit::Return(result))?;
@@ -1173,6 +1183,35 @@ mod tests{
   let functions=lower(&ast).unwrap();
   assert!(!functions[0].blocks.iter().flat_map(|b|&b.operations)
    .any(|op|matches!(op,Op::Phi{..})));
+ }
+ #[test]
+ fn standalone_function_call_statement_emits_exactly_one_call(){
+  let ast=parse(r#"
+   fn producer(n:i64)->i64{return n+1;}
+   fn main()->i64{
+    producer(4);
+    return producer(5);
+   }
+  "#).unwrap();
+  let functions=lower(&ast).unwrap();
+  let main=functions.iter().find(|f|f.name=="main").unwrap();
+  assert_eq!(main.blocks.iter().flat_map(|b|&b.operations)
+   .filter(|op|matches!(op,Op::Call{name,..} if name=="producer")).count(),2);
+ }
+ #[test]
+ fn standalone_try_expression_propagates_result_failure(){
+  let ast=parse(r#"
+   fn load()->Result<i64,bool>{return Ok(3);}
+   fn main()->Result<i64,bool>{
+    load()?;
+    return Ok(9);
+   }
+  "#).unwrap();
+  let functions=lower(&ast).unwrap();
+  let main=functions.iter().find(|f|f.name=="main").unwrap();
+  assert!(main.blocks.iter().any(|b|matches!(b.exit,Some(Exit::Branch{..}))));
+  assert!(main.blocks.iter().flat_map(|b|&b.operations)
+   .any(|op|matches!(op,Op::Payload{variant:Variant::Err,..})));
  }
  #[test]
  fn logical_and_or_lower_into_short_circuit_branches_and_typed_phi(){
