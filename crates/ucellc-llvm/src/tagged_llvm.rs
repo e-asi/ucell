@@ -377,6 +377,21 @@ mod tests{
   assert!(ir.contains("icmp sge i64"));
  }
  #[test]
+ fn payload_wildcard_emits_no_llvm_aggregate_data_extract(){
+  let src=
+   "fn check(input:Result<i64,bool>)->Result<i64,bool>{ \
+    match input{Ok(_)=>{return Ok(2);},Err(_)=>{return Err(false);}}} \
+    fn main()->Result<i64,bool>{return check(Ok(10));}";
+  let ir=emit_ir(&parse(src).unwrap()).unwrap();
+  // Tags must be checked, but the discarded data field is not read.
+  assert!(ir.contains("icmp eq i8"));
+  assert!(ir.contains("extractvalue { i8, i64 }"));
+  assert!(!ir.lines().any(|line|
+   line.contains("extractvalue { i8, i64 }") &&
+   line.trim_end().ends_with(", 1")
+  ));
+ }
+ #[test]
  fn option_and_result_match_lower_to_tag_branches_and_payload_extract(){
   let source=
    "fn choose(x:Option<i64>)->Option<i64>{ \
