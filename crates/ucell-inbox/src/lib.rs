@@ -390,6 +390,15 @@ impl DurableInbox{
   let source=Self::open_internal(
    &record.path,record.anchor.source_sequence,baseline,false
   )?;
+  // A checkpoint may contain entries that predate the raw tail.
+  // Validate the snapshot ownership too; raw tail-only checks are
+  // insufficient to stop foreign Actor data being adopted.
+  {
+   let state=lock(&source.inner);
+   if state.entries.keys().any(|key|key.actor!=owner.actor){
+    return Err(Error::Fenced);
+   }
+  }
   let report={
    let mut state=lock(&source.inner);
    state.file.seek(SeekFrom::Start(0))?;
