@@ -646,6 +646,29 @@ mod tests{
  use super::*;
  use ucellc_parser::{parse,Item};
  #[test]
+ fn async_match_before_and_after_await_lowers_into_bounded_conditional_actions(){
+  let source="async fn Work(flag:bool)->i64 { let x:i64=0; match flag { true => { x+=2; }, false => { x+=3; } } let y:i64=await fetch(x); match y { 1 => { x+=10; }, _ => { x+=y; } } return x; }";
+  let ast=ucellc_parser::parse(source).unwrap();
+  let ucellc_parser::Item::Function(f)=&ast.items[0] else{panic!();};
+  let mir=lower(f).unwrap();
+  verify(&mir).unwrap();
+  assert_eq!(mir.states.len(),2);
+  assert!(mir.states[0].actions.iter().any(|a|matches!(a,Action::Conditional{..})));
+  assert!(mir.states[1].actions.iter().any(|a|matches!(a,Action::Conditional{..})));
+  assert_ne!(fingerprint(&mir).unwrap(),[0;32]);
+ }
+ #[test]
+ fn async_match_rejects_unmatched_or_awaiting_branches(){
+  let missing="async fn Work(n:i64)->i64 { let x:i64=1; match n { 1 => { x+=1; } } return x; }";
+  let parsed=ucellc_parser::parse(missing).unwrap();
+  let ucellc_parser::Item::Function(f)=&parsed.items[0] else{panic!();};
+  assert!(lower(f).is_err());
+  let nested="async fn Work(n:i64)->i64 { let x:i64=1; match n { 1 => { x+=await fetch(1); }, _ => { x+=0; } } return x; }";
+  let parsed=ucellc_parser::parse(nested).unwrap();
+  let ucellc_parser::Item::Function(f)=&parsed.items[0] else{panic!();};
+  assert!(lower(f).is_err());
+ }
+ #[test]
  fn lowers_finite_branches_before_and_after_await(){
   let ast=ucellc_parser::parse(
    "async fn Work(n:i64)->i64 { let x:i64=n; if n>0 { x+=1; } else { x-=1; } let y:i64=await fetch(x); if y>5 { x+=y; } else { x-=y; } return x; }"
