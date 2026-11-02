@@ -603,6 +603,24 @@ mod tests{
   assert!(ir.contains("insertvalue { i8, i1 }"));
  }
  #[test]
+ fn match_phi_uses_post_check_llvm_predecessors_from_both_arms(){
+  let ast=parse(r#"
+   fn main()->Result<i64,bool>{
+    let count:i64=0;
+    let result:Result<i64,bool>=Ok(3);
+    match result{
+     Ok(n)=>{count=n+1;},
+     Err(e)=>{count=count+9;}
+    }
+    return Ok(count);
+   }
+  "#).unwrap();
+  let ir=emit_ir(&ast).unwrap();
+  let phi=ir.lines().find(|line|line.contains(" = phi i64 ")).unwrap();
+  assert_eq!(phi.matches("%tagok").count(),2,"{phi}");
+  assert!(!phi.contains("%bb"),"{phi}");
+ }
+ #[test]
  fn phi_uses_real_llvm_predecessor_after_checked_arithmetic_split(){
   let ast=parse(r#"
    fn main()->Option<i64>{
