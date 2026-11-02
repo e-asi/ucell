@@ -61,3 +61,12 @@ cargo test -p ucellc-hir -p ucellc-mir -p ucellc-llvm
 - `CodeRegistry::try_stage_pinned` 原子地暂存并 pin CodeImage；`UpgradeCoordinator` 将该引用保留到最终提交或拒绝。新镜像不能被预检期间的并发回收提前卸载。
 - 失败暂存的 CodeImage 析构、成功提交后旧 CodeImage 引用释放，均在协调器内部状态锁释放后进行，避免原生 DLL/SO 析构回调重入造成自锁。
 - 以上均为未编译/未运行的源码实现与测试用例。真实 ABI、生命周期、分布式故障恢复与性能仍需验收。
+
+
+## 预检默认入口保护与取消 API
+
+调用 `prepare_verified(image)` 后，升级协调器保留新镜像 pin；`preflight(version)` 捕获并保留当前默认 CodeImage 作为预期旧版本。之后 `activate()` 使用原子条件切换，若其它发布者已改变默认版本则返回 `ConcurrentActivation`，不会静默覆盖该发布者。
+
+`cancel_prepared()` 允许取消尚未真正激活的 `Prepared/Preflight` 发布，释放新旧镜像 pin，并仅在镜像未活动、没有额外引用时回收暂存的新版本。已激活的发布不能调用该接口；需要另行执行迁移和健康检查编排。
+
+当前 Registry 条件切换按版本 ID 比较，没有携带切换世代计数，所以不应声称已防御一次切换后又回到相同版本 ID 的 ABA 情形；该功能属于后续一致性增强。所有改动仍然未运行测试。
