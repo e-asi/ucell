@@ -581,9 +581,9 @@ mod tests {
             ActorDecision::Continue
         }).unwrap();
         let dropped=Arc::new(AtomicUsize::new(0));
-        actor.try_send(Msg{dropped:Arc::clone(&dropped),query:None}).unwrap();
+        assert!(actor.try_send(Msg{dropped:Arc::clone(&dropped),query:None}).is_ok());
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        actor.try_send(Msg{dropped:Arc::clone(&dropped),query:Some(actor.clone())}).unwrap();
+        assert!(actor.try_send(Msg{dropped:Arc::clone(&dropped),query:Some(actor.clone())}).is_ok());
         let shutdown_handle=runtime.scheduler.handle();
         let thread=thread::spawn(move||{
             runtime.shutdown();
