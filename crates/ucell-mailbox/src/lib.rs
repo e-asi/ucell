@@ -133,6 +133,17 @@ impl<M> Queue<M>{
   let node=self.detach(seq).expect("global first links to live node");
   Some((node.tag,node.value))
  }
+ /// Return the OLDEST global message matching any of the supplied tags.
+ /// Only per-tag head sequences need inspection (O(tag_count), not
+ /// O(mailbox_size)); each list is ordered by its sequence number.
+ /// Repeated/absent tags do not change ordering or correctness.
+ fn pop_select(&mut self,tags:&[Tag])->Option<(Tag,M)>{
+  let seq=tags.iter()
+   .filter_map(|tag|self.by_tag.get(tag).and_then(|list|list.first))
+   .min()?;
+  let node=self.detach(seq).expect("selected tag head remains indexed");
+  Some((node.tag,node.value))
+ }
 }
 impl<M> TaggedMailbox<M>{
  pub fn new(capacity:usize)->Self{
@@ -213,6 +224,35 @@ impl<M> TaggedMailbox<M>{
   if let Some(value)=queue.pop_first(){return Ok(Some(value));}
   if queue.closed{Err(RecvError::Closed)}else{Ok(None)}
  }
+ /// Nonblocking receive matching ANY tag in the supplied set.
+ /// Of all eligible messages, returns the one with the earliest
+ /// global insertion sequence (the Erlang mailbox-order rule).
+ /// Complexity O(tags.len()) regardless of unmatched mailbox depth.
+ /// An empty tag slice never matches; on an open mailbox it returns
+ /// Ok(None). Closed and drained mailboxes return Closed.
+ pub fn try_recv_select(&self,tags:&[Tag])
+  ->Result<Option<(Tag,M)>,RecvError>{
+  let mut queue=lock(&self.state);
+  if let Some(message)=queue.pop_select(tags){return Ok(Some(message));}
+  if queue.closed{Err(RecvError::Closed)}else{Ok(None)}
+ }
+ /// Bounded nonblocking receive of the oldest messages matching
+ /// ANY selected tag. Order is GLOBAL FIFO among matching messages;
+ /// unselected messages are left in place.
+ /// Duplicate tags are accepted but waste lookup work.
+ pub fn try_recv_select_batch(&self,tags:&[Tag],max:usize)
+  ->Result<Vec<(Tag,M)>,RecvError>{
+  if max==0{return Ok(Vec::new());}
+  let mut queue=lock(&self.state);
+  let count=max.min(queue.nodes.len());
+  let mut batch=Vec::with_capacity(count.min(4096));
+  for _ in 0..count{
+   let Some(message)=queue.pop_select(tags) else{break;};
+   batch.push(message);
+  }
+  if batch.is_empty()&&queue.closed{Err(RecvError::Closed)}
+  else{Ok(batch)}
+ }
  /// Drain a bounded consecutive batch under ONE mailbox lock,
  /// reducing lock and condvar overhead for throughput-oriented Actor
  /// pumps. A batch does not change ordering or bypass backpressure.
@@ -260,6 +300,15 @@ impl<M> TaggedMailbox<M>{
     .unwrap_or_else(|p|p.into_inner()).0;
   }
  }
+ /// Wait for the globally-oldest message matching one of several
+ /// tags. The unmatched mailbox can grow without affecting lookup
+ /// complexity. Empty selection immediately returns Timeout rather
+ /// than blocking on an impossible predicate.
+ pub fn recv_select(&self,tags:&[Tag],timeout:Duration)
+  ->Result<(Tag,M),RecvError>{
+  if tags.is_empty(){return Err(RecvError::Timeout);}
+  self.wait_until(timeout,|queue|queue.pop_select(tags))
+ }
  pub fn recv_tag(&self,tag:Tag,timeout:Duration)->Result<M,RecvError>{
   self.wait_until(timeout,|queue|queue.pop_tag(tag))
  }
@@ -270,6 +319,58 @@ impl<M> TaggedMailbox<M>{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]
+ fn selective_any_of_tags_follows_global_fifo_and_preserves_unmatched(){
+  let mailbox=TaggedMailbox::new(16);
+  mailbox.try_send_batch(vec![
+   (9,10),(5,20),(2,30),(9,40),(5,50),(2,60),(1,70)
+  ]).unwrap();
+  assert_eq!(mailbox.try_recv_select(&[2,5]),Ok(Some((5,20))));
+  assert_eq!(mailbox.try_recv_select(&[2,5,2]),Ok(Some((2,30))));
+  assert_eq!(mailbox.try_recv_select_batch(&[2,5],8),
+   Ok(vec![(5,50),(2,60)]));
+  assert_eq!(mailbox.try_recv_any_batch(5),
+   Ok(vec![(9,10),(9,40),(1,70)]));
+  assert_eq!(mailbox.try_recv_select(&[5,2]),Ok(None));
+  assert_eq!(mailbox.try_recv_select(&[]),Ok(None));
+  assert_eq!(mailbox.recv_select(&[],Duration::ZERO),Err(RecvError::Timeout));
+ }
+ #[test]
+ fn selective_any_of_tags_uses_earliest_seq_not_tag_priority(){
+  let q=TaggedMailbox::new(20);
+  q.try_send_batch(vec![(100,1),(9,2),(4,3),(9,4),(4,5)]).unwrap();
+  assert_eq!(q.try_recv_select(&[4,9]),Ok(Some((9,2))));
+  assert_eq!(q.try_recv_select(&[9,4]),Ok(Some((4,3))));
+  assert_eq!(q.try_recv_select(&[4,9]),Ok(Some((9,4))));
+  assert_eq!(q.try_recv_any_batch(3),Ok(vec![(100,1),(4,5)]));
+ }
+ #[test]
+ fn waiting_any_of_tags_wakes_for_matching_batch_or_close(){
+  use std::sync::Arc;
+  use std::thread;
+  use std::sync::mpsc;
+  let q=Arc::new(TaggedMailbox::new(8));
+  let (tx,rx)=mpsc::channel();
+  let reader=Arc::clone(&q);
+  let worker=thread::spawn(move||{
+   tx.send(()).unwrap();
+   reader.recv_select(&[11,27],Duration::from_secs(3))
+  });
+  rx.recv_timeout(Duration::from_secs(1)).unwrap();
+  q.try_send_batch(vec![(1,100),(27,200),(11,300)]).unwrap();
+  assert_eq!(worker.join().unwrap(),Ok((27,200)));
+  assert_eq!(q.try_recv_any_batch(3),Ok(vec![(1,100),(11,300)]));
+  let (tx,rx)=mpsc::channel();
+  let reader=Arc::clone(&q);
+  let worker=thread::spawn(move||{
+   tx.send(()).unwrap();
+   reader.recv_select(&[11,27],Duration::from_secs(3))
+  });
+  rx.recv_timeout(Duration::from_secs(1)).unwrap();
+  q.close();
+  assert_eq!(worker.join().unwrap(),Err(RecvError::Closed));
+  assert_eq!(q.try_recv_select(&[11]),Err(RecvError::Closed));
+ }
  #[test]
  fn tagged_mailbox_headroom_tracks_capacity_and_close(){
   let q=TaggedMailbox::new(3);
