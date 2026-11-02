@@ -296,6 +296,29 @@ mod tests{
  use super::*;
  use ucellc_parser::parse;
  #[test]
+ fn scalar_match_inside_result_return_uses_real_llvm_branches(){
+  let source=
+   "fn main()->Result<i64,bool>{let n:i64=2; \
+    match n { 1=>{return Ok(7);}, \
+              2=>{return Ok(8);}, \
+              _=>{return Err(true);} } }";
+  let ir=emit_ir(&parse(source).unwrap()).unwrap();
+  assert!(ir.contains("icmp eq i64"));
+  assert!(ir.matches("br i1 %r").count()>=2);
+  assert!(ir.contains("ret { i8, i64 }"));
+ }
+ #[test]
+ fn conditional_and_match_fallthrough_emit_forward_llvm_jumps(){
+  let source=
+   "fn main()->Option<i64>{let x:i64=3; \
+    if x==1 {let a:i64=2;} \
+    match x { 1=>{}, _=>{let b:i64=4;} } \
+    return Some(x);}";
+  let ir=emit_ir(&parse(source).unwrap()).unwrap();
+  assert!(ir.matches("br label %bb").count()>=3);
+  assert!(ir.contains("ret { i8, i64 }"));
+ }
+ #[test]
  fn mixed_scalar_and_tagged_llvm_functions_share_exact_call_abi(){
   let source=
    "fn twice(v:i64)->i64{return v+v;} \
