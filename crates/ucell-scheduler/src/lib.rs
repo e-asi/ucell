@@ -4,6 +4,7 @@
 use crossbeam_deque::{Injector,Steal,Stealer,Worker};
 use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
 use std::sync::{Arc,Mutex,MutexGuard};
+use std::panic::{catch_unwind,AssertUnwindSafe};
 use std::thread::{self,JoinHandle,Thread};
 use std::time::Duration;
 
@@ -134,13 +135,26 @@ fn worker_loop(
 ){
  while !shared.stopped.load(Ordering::Acquire){
   if let Some(task)=try_steal(index,&local,&peers,&shared){
-   if task.run(budget)&&!shared.stopped.load(Ordering::Acquire){
-    local.push(task);
-    // Another worker may steal this task while we handle other work.
-    let threads=lock(&shared.threads);
-    if !threads.is_empty(){
-     let id=shared.round_robin.fetch_add(1,Ordering::Relaxed)%threads.len();
-     threads[id].unpark();
+   // One bad native Runnable must not permanently kill a scheduler
+   // worker and strand unrelated Actors in the ready queue.
+   let outcome=catch_unwind(AssertUnwindSafe(||task.run(budget)));
+   match outcome{
+    Ok(true) if !shared.stopped.load(Ordering::Acquire)=>{
+     local.push(task);
+     // Another worker may steal this task while we handle other work.
+     let threads=lock(&shared.threads);
+     if !threads.is_empty(){
+      let id=shared.round_robin.fetch_add(1,Ordering::Relaxed)%threads.len();
+      threads[id].unpark();
+     }
+    }
+    Ok(_)=>drop(task),
+    Err(payload)=>{
+     // The panic payload can own guest native destructors and even
+     // re-enter SchedulerHandle::enqueue. No internal mutex held.
+     // Keep the task Arc pinned until the payload is disposed.
+     drop(payload);
+     drop(task);
     }
    }
   }else{
@@ -230,6 +244,37 @@ mod tests{
   rx.recv_timeout(Duration::from_secs(5))
    .expect("worker should complete self-shutdown");
   assert!(handle.is_stopped());
+ }
+ struct PanickingJob(SchedulerHandle);
+ impl Runnable for PanickingJob{
+  fn run(&self,_budget:usize)->bool{
+   struct Reenter(SchedulerHandle);
+   impl Drop for Reenter{
+    fn drop(&mut self){
+     // Panic payload destructors are executed after worker locks
+     // have been released. Reentrant queue operations must succeed.
+     assert!(!self.0.is_stopped());
+    }
+   }
+   std::panic::panic_any(Reenter(self.0.clone()));
+  }
+ }
+ #[test]
+ fn worker_survives_runnable_panic_and_processes_subsequent_work(){
+  let mut scheduler=Scheduler::new(1,1);
+  let handle=scheduler.handle();
+  let total=Arc::new(AtomicUsize::new(0));
+  assert!(handle.enqueue(Arc::new(PanickingJob(handle.clone()))));
+  for _ in 0..32{
+   assert!(handle.enqueue(Arc::new(Counter(Arc::clone(&total)))));
+  }
+  let deadline=Instant::now()+Duration::from_secs(5);
+  while total.load(Ordering::Relaxed)<32{
+   assert!(Instant::now()<deadline,"worker died after runnable panic");
+   thread::yield_now();
+  }
+  scheduler.shutdown();
+  assert_eq!(total.load(Ordering::Relaxed),32);
  }
  #[test]
  fn distributes_jobs(){
