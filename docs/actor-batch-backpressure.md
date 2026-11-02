@@ -120,3 +120,37 @@ NOT recall in-flight I/O or suspended callbacks, and does not provide a
 multi-node or rollbackable hot-release transaction. It must be composed
 with the separate code registry, schema migration and tagged-mailbox
 handoff facilities behind an explicit release coordinator.
+
+
+## Sequential low-disruption rolling restarts
+
+The group-wide `request_rolling_restart()` described above deliberately
+waits for ALL children to quiesce before publishing ANY replacement.
+It is a coordinated **whole-group barrier**, not a sequential rollout.
+
+For high-availability maintenance, the Supervisor ALSO supports
+`request_sequential_restart()`:
+
+1. Preflight the complete registered-child count against the sliding-window
+   restart budget. If insufficient, fail without draining a single child.
+2. Stage child 0 only. All other children remain fully addressable and can
+   receive new messages during the first child’s drain.
+3. Drive `poll()` or `wait_and_poll()` on a management thread. When
+   child 0 quiesces, recreate and publish only that child.
+4. Only *after* publication of child 0, request child 1 to drain, etc.
+5. `sequential_restart_pending()` reports whether the multi-step rollout
+   still has pending work. A concurrent group restart, second sequential
+   rollout, or fault-restart batch is rejected with `RestartPending`.
+6. Factory/spawn failure is terminal; future siblings stop being rolled
+   forward and remaining published children are closed. This does **not**
+   revert the already-published replacements or external side effects.
+
+With N children, each successful `poll()` advances at most one
+replacement in sequential mode. This reduces simultaneous downtime but
+does not guarantee zero downtime for the one child being replaced. No
+automatic traffic draining/proxy failover, state migration or native
+CodeImage health gate is implied.
+
+Source-only regressions cover stable address progression, simultaneous
+group barrier behavior, untouched sibling admission, restart budget
+preflight and terminal-state cleanup. No tests have been executed.
