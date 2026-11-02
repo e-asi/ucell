@@ -1082,6 +1082,26 @@ mod tests{
    });
    Ok(())
   }
+  fn publish_reconciled_long_tail(
+   &self,owner:OwnerEpoch,generation:u64,
+   expected:JournalHead,updated:JournalHead,records:u64
+  )->Result<(),Error>{
+   self.verify_current(owner)?;
+   if records<=tail_recovery::MAX_REVIEW_RECORDS as u64||
+      expected.sequence.checked_add(records)!=Some(updated.sequence){
+    return Err(Error::Fenced);
+   }
+   let mut active=lock(&self.active);
+   let mut head=lock(&self.expected);
+   if active.owner!=owner||active.generation!=generation||
+      active.exact_head!=Some(expected)||*head!=Some(expected){
+    return Err(Error::Fenced);
+   }
+   active.exact_head=Some(updated);
+   active.min_sequence=updated.sequence;
+   *head=Some(updated);
+   Ok(())
+  }
   fn publish_reconciled_tail(
    &self,owner:OwnerEpoch,generation:u64,
    expected:JournalHead,updated:JournalHead,records:usize
@@ -1197,6 +1217,65 @@ mod tests{
   assert_eq!(adopted.prepare(key(),[1;32],[2;32],&frame).unwrap(),
    Admission::Committed(response));
   drop(adopted);
+  std::fs::remove_file(source).unwrap();
+ }
+ #[test]
+ fn paged_review_257_orphans_uses_multiple_bounded_pages_one_final_cas(){
+  let source=path();
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  let writer=DurableInbox::open(&source).unwrap();
+  for id in 1..=257u128{
+   writer.prepare(RequestKey{
+    actor:key().actor,request_id:id
+   },[1;32],[2;32],&frame).unwrap();
+  }
+  let exact=writer.checked_head().unwrap();
+  drop(writer);
+  let genesis=JournalHead{sequence:0,tip:[0;32]};
+  let (owner,authority)=fresh_test_segment_authority(&source,genesis);
+  let mut counts=Vec::new();
+  let mut seen=Vec::new();
+  let adopted=DurableInbox::adopt_paged_tail_from_authority(
+   owner,authority.clone(),64,|report,page|{
+    assert_eq!(report.unanchored_records,257);
+    assert!(!page.is_empty()&&page.len()<=64);
+    counts.push(page.len());
+    seen.extend(page.iter().map(|record|record.sequence));
+    Ok(())
+   }
+  ).unwrap();
+  assert_eq!(counts,vec![64,64,64,64,1]);
+  assert_eq!(seen,(1..=257u64).collect::<Vec<_>>());
+  assert_eq!(adopted.checked_head().unwrap(),exact);
+  assert_eq!(lock(&authority.active).exact_head,Some(exact));
+  assert_eq!(lock(&authority.active).min_sequence,257);
+  drop(adopted);
+  std::fs::remove_file(source).unwrap();
+ }
+ #[test]
+ fn paged_review_rejection_cannot_publish_any_intermediate_head(){
+  let source=path();
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  let writer=DurableInbox::open(&source).unwrap();
+  for id in 1..=257u128{
+   writer.prepare(RequestKey{
+    actor:key().actor,request_id:id
+   },[1;32],[2;32],&frame).unwrap();
+  }
+  drop(writer);
+  let genesis=JournalHead{sequence:0,tip:[0;32]};
+  let (owner,authority)=fresh_test_segment_authority(&source,genesis);
+  let mut page=0usize;
+  let outcome=DurableInbox::adopt_paged_tail_from_authority(
+   owner,authority.clone(),128,|_,_|{
+    page+=1;
+    if page==2{Err(Error::Unresolved)}else{Ok(())}
+   }
+  );
+  assert!(matches!(outcome,Err(Error::Unresolved)));
+  assert_eq!(page,2);
+  assert_eq!(lock(&authority.active).exact_head,Some(genesis));
+  assert_eq!(lock(&authority.active).min_sequence,0);
   std::fs::remove_file(source).unwrap();
  }
  #[test]
