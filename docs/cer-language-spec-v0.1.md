@@ -733,9 +733,9 @@ guard arithmetic; invalid discriminants trap. `ucellc emit-mir`
 and `emit-llvm` now both dispatch to this profile when tagged
 return types are present.
 
-The first profile deliberately restricts a compilation unit to
-only synchronous tagged-returning functions with scalar arguments,
-explicitly typed scalar locals, direct tagged calls, variant
+The current profile restricts a compilation unit to synchronous
+tagged-returning functions with scalar OR shallow tagged arguments,
+explicitly typed scalar or shallow tagged locals, direct tagged calls, variant
 returns, `?`, a limited checked expression set, and exhaustive
 returning if/else. No sum-valued arguments, sum-valued locals,
 loops, pattern matching, arbitrary CFG join, generic tagged
