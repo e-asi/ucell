@@ -363,12 +363,15 @@ impl Context<'_>{
           format!("wrong variant binding arity for {name}")));
         }
         if let (Some(ty),Some(var))=(payload,binding){
-         if original.contains_key(var){
-          self.diagnostics.push(err("DuplicateBinding",
-           format!("pattern binding shadows existing local {var}")));
-         }else{
-          self.locals=original.clone();
-          self.locals.insert(var.clone(),ty);
+         // A payload wildcard accepts the variant but does not add
+         // an accessible variable to the arm's lexical scope.
+         if var!="_"{
+          if original.contains_key(var){
+           self.diagnostics.push(err("DuplicateBinding",
+            format!("pattern binding shadows existing local {var}")));
+          }else{
+           self.locals.insert(var.clone(),ty);
+          }
          }
         }
        }else{
@@ -735,6 +738,17 @@ mod tests{
   for (src,_expected) in bad{
    assert!(!check(&parse(src).unwrap()).is_empty(),"bad pattern accepted: {src}");
   }
+ }
+ #[test]
+ fn variant_payload_wildcard_is_not_an_accessible_binding(){
+  let source=
+   "fn f(v:Result<i64,bool>)->Result<i64,bool>{ \
+    match v{Ok(_)=>{return Ok(1);},Err(_)=>{return Err(false);}}}";
+  assert!(check(&parse(source).unwrap()).is_empty());
+  let wrong=
+   "fn f(v:Option<i64>)->Option<i64>{ \
+    match v{Some(_)=>{return Some(_);},None=>{return None();}}}";
+  assert!(!check(&parse(wrong).unwrap()).is_empty());
  }
  #[test]
  fn match_rejects_redundant_boolean_and_sum_wildcards(){
