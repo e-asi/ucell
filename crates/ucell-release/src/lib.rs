@@ -15,7 +15,7 @@ use ucell_counter::CounterJournal;
 use ucell_lifecycle::{
  ImagePin,ResidencyRegistry,RetainReason,RetentionReport,CallbackId,CallbackRegistry
 };
-use ucell_schema::{Schema,Value,AsyncActorSnapshotContract,AsyncActorDirectory,decode};
+use ucell_schema::{Schema,Value,AsyncActorSnapshotContract,AsyncActorDirectory,AsyncStatePatchPlan,decode};
 use ucell_runtime::Runtime;
 use ucell_inbox::{ActorKey,DurableInbox};
 use ucell_abi::ActorHandle;
@@ -80,6 +80,38 @@ fn verified_async_contract(
   None=>Ok(None),
  }
 }
+/// A post-await Actor mutation plan is executable authorization
+/// metadata: NEVER accept it from a loose sidecar or the client wire.
+/// It must be included in the SAME Ed25519-verified release as its
+/// native async Handler and signed snapshot contract.
+fn verified_async_state_patch(
+ verified:&VerifiedBundle,schema:&Schema,
+ async_contract:Option<&[u8]>
+)->Result<Option<Vec<u8>>,Error>{
+ let Some(entry)=verified.bundle().entries.get(
+  "metadata/actor-async-patch.bin"
+ ) else{return Ok(None);};
+ if entry.kind!=2{return Err(Error::InvalidSchema);}
+ let bytes=async_contract.ok_or_else(||Error::Async(
+  "signed state patch requires signed Actor async contract".into()
+ ))?;
+ let patch=AsyncStatePatchPlan::decode(&entry.bytes,schema)
+  .map_err(|e|Error::Async(format!(
+   "invalid signed post-await state patch: {e:?}"
+  )))?;
+ let permitted=if let Ok(directory)=AsyncActorDirectory::decode(bytes){
+  directory.handlers.iter().any(|handler|
+   handler.message_id==patch.message_id
+  )
+ }else{
+  let contract=AsyncActorSnapshotContract::decode(bytes).map_err(|e|
+   Error::Async(format!("invalid async contract for patch: {e:?}"))
+  )?;
+  contract.message_id==patch.message_id
+ };
+ if !permitted{return Err(Error::InvalidSchema);}
+ Ok(Some(entry.bytes.clone()))
+}
 /// A correctly signed release can still carry an internally
 /// inconsistent routing catalogue. Reject overlap across the sync
 /// MessageCatalog and async directory before loading any native DLL.
@@ -133,6 +165,7 @@ struct Prepared{
  /// Canonical bytes read from the VerifiedBundle; never an unsigned
  /// sidecar or runtime-supplied pointer.
  async_contract:Option<Vec<u8>>,
+ async_patch:Option<Vec<u8>>,
 }
 struct State{
  highest_release_counter:u64,
@@ -254,6 +287,9 @@ impl ReleaseManager{
   // ARB entry set, never on a loose file or caller-supplied bytes.
   let async_contract=verified_async_contract(&verified,&schema)?;
   require_disjoint_handler_ids(catalog.as_ref(),async_contract.as_deref())?;
+  let async_patch=verified_async_state_patch(
+   &verified,&schema,async_contract.as_deref()
+  )?;
   let release_id=verified.release_id();
   {
    let state=lock(&self.state);
@@ -331,13 +367,49 @@ impl ReleaseManager{
   self.lifetimes.register(Arc::clone(&code))
    .map_err(|e|Error::Lifecycle(format!("{e:?}")))?;
   state.images.insert(release_id,Prepared{
-   info,code,program,async_contract
+   info,code,program,async_contract,async_patch
   });
   if let Some((proposed,registry))=ready{
    self.wire_registry.install_prevalidated(registry);
    state.catalogs=proposed;
   }
   Ok(release_id)
+ }
+ /// Access the canonical post-await patch ONLY from this prepared
+ /// signed CodeImage. Its original identity and message ID must still
+ /// match when the Actor commits with the original StateTicket.
+ pub fn signed_async_state_patch(
+  &self,id:[u8;32],message_id:u32
+ )->Result<(Schema,AsyncStatePatchPlan),Error>{
+  let state=lock(&self.state);
+  let entry=state.images.get(&id).ok_or(Error::NotPrepared)?;
+  let bytes=entry.async_patch.as_deref().ok_or_else(||Error::Async(
+   "release has no signed Actor state patch".into()
+  ))?;
+  let schema=entry.program.schema.clone();
+  let patch=AsyncStatePatchPlan::decode(bytes,&schema).map_err(|e|
+   Error::Async(format!("signed state patch validation: {e:?}"))
+  )?;
+  if patch.message_id!=message_id{return Err(Error::InvalidSchema);}
+  Ok((schema,patch))
+ }
+ /// Poll the original Actor async continuation and construct its
+ /// candidate from a VERIFIED signed patch. No mapper sidecars and
+ /// no second native Effect evaluation. One original-ticket mailbox
+ /// CAS either commits or reports a state/version conflict.
+ pub fn poll_actor_async_patch(
+  &self,session:&mut AsyncCommitSession,message_id:u32
+ )->Result<CommitProgress,Error>{
+  let (schema,patch)=self.signed_async_state_patch(
+   session.ticket().release_id,message_id
+  )?;
+  if session.ticket().actor_type_id!=patch.actor_type_id||
+     session.ticket().schema_version!=patch.schema_version{
+   return Err(Error::InvalidSchema);
+  }
+  session.poll_with_patch(&patch,&schema).map_err(|e|
+   Error::Async(format!("post-await Actor CAS: {e:?}"))
+  )
  }
  /// Shared, atomically refreshed directory built ONLY from verified ARB
  /// catalogs. Existing Actor message turns adapt using a snapshot protected
@@ -860,7 +932,7 @@ mod tests{
   lock(&state).images.insert(id,Prepared{
    info:ReleaseInfo{release_id:id,version:1,release_counter:1,
     state_schema:1,active:false},
-   code,program,async_contract:None
+   code,program,async_contract:None,async_patch:None
   });
   // Outstanding Actor program references must prevent retirement.
   {
@@ -896,7 +968,7 @@ mod tests{
   ).unwrap());
   lock(&state).images.insert(id,Prepared{
    info:ReleaseInfo{release_id:id,version:1,release_counter:1,
-    state_schema:1,active:true},code,program,async_contract:None
+    state_schema:1,active:true},code,program,async_contract:None,async_patch:None
   });
   assert!(detach_retired(&mut lock(&state),&lifetimes).0.is_empty());
   lock(&state).active=None;
