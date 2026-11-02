@@ -456,3 +456,78 @@ tests exist; no compilation or execution has been run.
 
 This is the first completed source path toward generic compilation,
 not completion of the planned general type system.
+
+
+## Offline multi-file scalar modules — static native linking (source only)
+
+Syntax now retains explicit `import` dependencies after a module
+declaration and before top-level items:
+
+```cer
+// ROOT/app/main.cer
+module app.main;
+import app.math;
+
+fn main() -> i64 {
+    return twice(21);
+}
+```
+
+```cer
+// ROOT/app/math.cer
+module app.math;
+pub fn twice<T>(value:T) -> T {
+    return value + value;
+}
+```
+
+**Strict source-to-file rule:** module `app.math` maps to exactly
+`ROOT/app/math.cer`. Imports are explicit, bounded (max 64 loaded
+modules, 128 direct imports per parser, 1 MiB/file) and must form
+an acyclic DAG. The project linker requires exact module-name
+declarations, canonical paths within the source root, regular
+non-symlink files and ASCII-safe module path segments. It never
+fetches code from a network or dependency registry.
+
+Only `pub fn` declarations can cross module boundaries. Same
+module can call its own private functions. Calls may be unqualified
+when a name resolves unambiguously from declared imports, or
+qualified `app.math.twice(...)`. Missing/unimported, private,
+duplicate and ambiguous names fail closed; a module cannot
+implicitly use another file just because its source is nearby.
+
+The linker resolves and mangles functions into unique LLVM-safe
+native symbol names; it preserves generic templates for the
+subsequent AOT monomorphization and then hands the linked program
+to existing HIR, typed MIR and LLVM. No Python/Rust evaluator or
+runtime function dictionary is involved. Non-root functions
+carry a module-specific name; the selected entry module's
+`main` is the actual executable entry point. A collision
+between mangled names from different modules is rejected.
+Unlinked import metadata reaching standalone HIR/MIR/LLVM is
+rejected instead of silently ignored.
+
+New compiler commands (source-only, not executed):
+
+```text
+ucellc check-project ROOT_DIR ENTRY_MODULE
+ucellc emit-project-llvm ROOT_DIR ENTRY_MODULE OUTPUT.ll
+ucellc build-project ROOT_DIR ENTRY_MODULE OUTPUT
+```
+
+A complete source example is in
+`examples/module-project/app/main.cer`,
+`examples/module-project/app/math.cer`. The project suite
+contains positive native LLVM link, imported generic specialization,
+private symbol access denial, ambiguous exports, circular
+imports, invalid/mismatched file declarations and missing
+dependency tests.
+
+**Current explicit limitations:** only synchronous scalar
+functions, no cross-module Actor/struct/enum/type imports,
+no module aliases/globs, no binary dependency metadata,
+no incremental compilation or package registry, no cross-module
+hot-upgrade ABI and no Unicode module path mangling. These
+profiles must be implemented and independently accepted before
+claiming a full module system. All source/tests remain uncompiled
+and unexecuted.
