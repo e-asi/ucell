@@ -124,6 +124,9 @@ fn signatures(program:&Program)->Result<HashMap<String,Signature>>{
   if f.is_async||!f.type_params.is_empty(){
    return fail("tagged native MIR rejects async/generic function ABI");
   }
+  if matches!(f.name.as_str(),"Some"|"None"|"Ok"|"Err"){
+   return fail("tagged variant constructor names are reserved");
+  }
   let output=f.output.as_ref().ok_or_else(||
    Error(format!("tagged function {} must declare Result/Option",f.name))
   )?;
@@ -710,6 +713,14 @@ mod tests{
  fn unreachable_code_after_exhaustive_tagged_if_is_rejected(){
   let src="fn main()->Option<i64>{if true{return Some(1);}else{return None();}return Some(2);}";
   assert!(lower(&parse(src).unwrap()).is_err());
+ }
+ #[test]
+ fn tagged_mir_rejects_intrinsic_function_name_shadowing(){
+  let ast=parse(
+   "fn Ok(v:i64)->Result<i64,bool>{return Err(true);} \
+    fn main()->Result<i64,bool>{return Ok(7);}"
+  ).unwrap();
+  assert!(lower(&ast).is_err());
  }
  #[test]
  fn verifier_rejects_undefined_register_and_cross_branch_use(){
