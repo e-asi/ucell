@@ -88,6 +88,10 @@ impl<A:RenewableOwner> LeaseSupervisor<A>{
       };
      *next=next_time;
     }
+    // Concurrent Host health checks may already have fenced this
+    // owner while the SQL renew call was in progress. Never report
+    // a locally revoked owner as healthy after such a race.
+    if self.is_fenced(){return Err(Error::Fenced);}
     Ok(renewed)
    }
    Err(error)=>{
@@ -104,6 +108,9 @@ impl<A:RenewableOwner> LeaseSupervisor<A>{
    self.fenced.store(true,Ordering::Release);
    return Err(error);
   }
+  // One-way local fencing must dominate an older concurrent
+  // successful database read.
+  if self.is_fenced(){return Err(Error::Fenced);}
   Ok(())
  }
 }
