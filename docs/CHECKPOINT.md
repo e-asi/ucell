@@ -760,3 +760,10 @@ regression **sources**, NOT a pass report.
 - Project linking, generic monomorphization, native async Actor source rewriting, continuation fingerprints, effects and ownership traversals were updated for the new AST variants. Native async continuation MIR still rejects unsupported loop control rather than silently translating it.
 - Added `examples/tagged-native/break-continue.cer`.
 - IMPORTANT LIMITS: Source and regression fixtures only. No Cargo compilation/tests, LLVM native verification, sanitizer, CI or benchmarks run. Loop-control semantics and all cross-module backends remain unverified; ownership path sensitivity, Actor scheduling, all generic ADTs and stable cross-image native ABI remain pending.
+
+
+### 2026-11-02 final source-only loop-control hardening
+
+- New keywords `break` and `continue` are reserved by the parser's identifier consumer, including local and function binding names, not merely recognized in statement position.
+- Native Actor generator has explicit source regressions confirming generated inner-loop break/continue while keeping the existing per-loop execution-step budget. Scalar and tagged MIR regression sources cover nested loops, multiple early continues, break-exit Phi, and invalid loop control outside any while.
+- No tests, native LLVM verification, Cargo compilation, runtime execution, CI, memory sanitizer, or benchmark were run; all status entries are implementation-source claims only.
