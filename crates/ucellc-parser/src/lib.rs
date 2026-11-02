@@ -44,6 +44,7 @@ pub enum Statement{
  Match{scrutinee:Expr,arms:Vec<MatchArm>},
  If{condition:Expr,then_body:Vec<Statement>,else_body:Vec<Statement>},
  While{condition:Expr,body:Vec<Statement>},
+ Break,Continue,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Pattern{
@@ -253,6 +254,8 @@ impl Parser{
    let condition=self.expression(0)?;let body=self.block()?;
    return Ok(Statement::While{condition,body});
   }
+  if self.eat("break"){self.expect(";")?;return Ok(Statement::Break);}
+  if self.eat("continue"){self.expect(";")?;return Ok(Statement::Continue);}
   if self.at("{"){return Ok(Statement::Block(self.block()?));}
   let expression=self.expression(0)?;
   if !self.eat(";")&&!self.at("}"){return self.fail("expected semicolon");}
@@ -539,6 +542,28 @@ mod tests{
    "fn f(x:Option<i64>){match x {None(n)=>{}}}",
    "fn f(x:Result<i64,bool>){match x {Err()=>{}}}",
   ]{assert!(parse(source).is_err(),"invalid arity: {source}");}
+ }
+ #[test]
+ fn parses_break_continue_as_explicit_control_flow_statements(){
+  let parsed=parse(r#"
+   fn main()->i64{
+    let i:i64=0;
+    while i<10{
+     i+=1;
+     if i==3{continue;}
+     if i==9{break;}
+    }
+    return i;
+   }
+  "#).unwrap();
+  let Item::Function(function)=&parsed.items[0] else{panic!("fn")};
+  let Statement::While{body,..}=&function.body[1] else{panic!("while")};
+  assert!(matches!(&body[1],Statement::If{then_body,..}
+   if matches!(then_body.first(),Some(Statement::Continue))));
+  assert!(matches!(&body[2],Statement::If{then_body,..}
+   if matches!(then_body.first(),Some(Statement::Break))));
+  assert!(parse("fn main(){break}").is_err());
+  assert!(parse("fn main(){continue}").is_err());
  }
  #[test]
  fn catches_bad_syntax(){assert!(parse("fn a( {").is_err());}
