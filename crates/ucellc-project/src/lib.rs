@@ -93,21 +93,9 @@ impl Loader{
     "module {module} contains Actor; Actor cross-module ABI not implemented"
    ));
   }
-  // The current cross-module linker only has scalar call signatures.
-  // Tagged aggregate ABI and ? early-return across code images must
-  // be defined before allowing public Option/Result imports.
-  let sum_type=|ty:&ucellc_parser::Type|
-   matches!(ty.name.as_str(),"Option"|"Result");
-  if parsed.items.iter().any(|item|match item{
-   Item::Function(f)=>
-    f.output.as_ref().is_some_and(&sum_type)||
-    f.params.iter().any(|p|sum_type(&p.ty)),
-   Item::Actor(_)=>false,
-  }){
-   return fail(format!(
-    "module {module} uses tagged Option/Result: cross-module native ABI pending"
-   ));
-  }
+  // Cross-module code generation is static inside ONE LLVM image,
+  // not a stable DLL/FFI or independently replaceable CodeImage ABI.
+  // The whole linked unit chooses one native return ABI.
   self.visiting.insert(module.into());
   for dependency in &parsed.imports{
    if dependency==module{return fail("module cannot import itself");}
@@ -271,6 +259,52 @@ fn rewrite_body(body:&[Statement],module:&Module,entry:&str,
 /// module. The output has one scalar module with globally unique
 /// functions; generic templates retain their T parameters for the
 /// subsequent monomorphization pass.
+fn scalar_signature(ty:&ucellc_parser::Type)->bool{
+ ty.arguments.is_empty()&&
+ matches!(ty.name.as_str(),"i64"|"u64"|"bool")
+}
+fn shallow_tagged(ty:&ucellc_parser::Type)->bool{
+ match (ty.name.as_str(),ty.arguments.as_slice()){
+  ("Option",[inner])=>scalar_signature(inner),
+  ("Result",[ok,err])=>scalar_signature(ok)&&scalar_signature(err),
+  _=>false,
+ }
+}
+/// Exactly ONE internal native return ABI per compiled source image:
+/// no silent mixing of tagged and scalar function returns.
+fn check_native_profile(modules:&[Module])->Result<bool>{
+ let mut tagged=false;
+ for module in modules{
+  for item in &module.program.items{
+   let Item::Function(function)=item else{unreachable!()};
+   if function.is_async{
+    return fail("static native project does not support async function ABI");
+   }
+   tagged|=function.output.as_ref().is_some_and(|ty|
+    matches!(ty.name.as_str(),"Option"|"Result")
+   );
+  }
+ }
+ if tagged{
+  for module in modules{
+   for item in &module.program.items{
+    let Item::Function(function)=item else{unreachable!()};
+    if !function.type_params.is_empty(){
+     return fail("tagged cross-module generic specialization is not implemented");
+    }
+    if !function.output.as_ref().is_some_and(shallow_tagged){
+     return fail("tagged project cannot mix tagged and scalar function returns");
+    }
+    if function.params.iter().any(|p|
+     !scalar_signature(&p.ty)&&!shallow_tagged(&p.ty)
+    ){
+     return fail("tagged project argument is not shallow scalar/sum");
+    }
+   }
+  }
+ }
+ Ok(tagged)
+}
 pub fn load(root:&Path,entry:&str)->Result<Program>{
  if !valid_module(entry){return fail("invalid root module");}
  let root=root.canonicalize().map_err(|e|
@@ -282,6 +316,7 @@ pub fn load(root:&Path,entry:&str)->Result<Program>{
   modules:Vec::new()
  };
  loader.visit(entry)?;
+ let tagged=check_native_profile(&loader.modules)?;
  // This build profile produces an executable. The designated entry
  // module, not a dependency, MUST own an ordinary native main.
  let root_module=loader.modules.last().ok_or_else(||
@@ -292,13 +327,14 @@ pub fn load(root:&Path,entry:&str)->Result<Program>{
  ).ok_or_else(||Error(format!(
   "entry module {entry} does not define fn main"
  )))?;
+ let correct_return=if tagged{
+  entry_main.output.as_ref().is_some_and(shallow_tagged)
+ }else{
+  !entry_main.output.as_ref().is_some_and(|t|!scalar_signature(t))
+ };
  if entry_main.is_async||!entry_main.type_params.is_empty()||
-    !entry_main.params.is_empty()||
-    entry_main.output.as_ref().is_some_and(|t|
-     !t.arguments.is_empty()||
-     !matches!(t.name.as_str(),"i64"|"u64"|"bool")
-    ){
-  return fail("native project main must be synchronous, non-generic, parameterless and scalar");
+    !entry_main.params.is_empty()||!correct_return{
+  return fail("project main must be parameterless, synchronous, non-generic and match its native return ABI");
  }
  let mut exports=Exports::new();
  let mut symbols=HashSet::new();
@@ -435,11 +471,41 @@ mod tests{
   fs::remove_dir_all(root).unwrap();
  }
  #[test]
- fn tagged_sum_signature_is_not_silently_linked_as_scalar_module(){
+ fn static_imported_tagged_function_uses_aggregate_llvm_abi(){
   let root=folder();
+  write(&root,"app.api",
+   "module app.api; \
+    pub fn read()->Result<i64,bool>{return Ok(7);} \
+    pub fn relay(value:Result<i64,bool>)->Result<i64,bool>{return value;}");
   write(&root,"app.main",
-   "module app.main; fn main()->Result<i64,bool>{return Ok(7);}");
+   "module app.main; import app.api; \
+    fn main()->Result<i64,bool>{ \
+      let incoming:Result<i64,bool>=read(); \
+      let saved:Result<i64,bool>=relay(incoming); \
+      let n:i64=saved?;return Ok(n+2);}");
+  let project=load(&root,"app.main").unwrap();
+  let llvm=ucellc_llvm::emit_ir(&project).unwrap();
+  assert!(llvm.contains(
+   "define { i8, i64 } @ucell___ucell_mod_3_app_3_api__relay({ i8, i64 } %r0)"
+  ));
+  assert!(llvm.contains(
+   "call { i8, i64 } @ucell___ucell_mod_3_app_3_api__relay({ i8, i64 } %r"
+  ));
+  assert!(llvm.contains("extractvalue { i8, i64 }"));
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn tagged_project_rejects_mixed_scalar_return_abi_early(){
+  let root=folder();
+  write(&root,"app.api",
+   "module app.api; pub fn scalar(x:i64)->i64{return x;}");
+  write(&root,"app.main",
+   "module app.main; import app.api; \
+    fn main()->Result<i64,bool>{return Ok(7);}");
   assert!(load(&root,"app.main").is_err());
+  write(&root,"app.api",
+   "module app.api; pub fn scalar()->Result<i64,bool>{return Ok(7);}");
+  assert!(load(&root,"app.main").is_ok());
   fs::remove_dir_all(root).unwrap();
  }
  #[test]
