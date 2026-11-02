@@ -22,6 +22,18 @@ fn release_guest<T>(value:T){
 }
 #[derive(Debug,PartialEq,Eq)]
 pub enum TableError<V>{Full(V)}
+/// A capacity claim must be rolled back if K::Hash / K::Eq panics
+/// during HashMap insertion after the atomic count was incremented.
+struct CapacityReservation<'a>{
+ count:&'a AtomicUsize,committed:bool,
+}
+impl Drop for CapacityReservation<'_>{
+ fn drop(&mut self){
+  if !self.committed{
+   self.count.fetch_sub(1,Ordering::AcqRel);
+  }
+ }
+}
 pub struct ShardedTable<K,V>{
  shards:Vec<RwLock<HashMap<K,V>>>,
  // Per-table randomized sharding prevents user-chosen keys from
@@ -57,7 +69,15 @@ impl<K:Hash+Eq,V> ShardedTable<K,V>{
    if self.size.compare_exchange_weak(count,count+1,
     Ordering::AcqRel,Ordering::Acquire).is_ok(){break;}
   }
-  map.insert(key,value);Ok(None)
+  let mut reservation=CapacityReservation{
+   count:&self.size,committed:false
+  };
+  let replaced=map.insert(key,value);
+  // This key was not present before admission, so a replacement here
+  // would indicate a broken Hash/Eq contract. Fail without masking it.
+  debug_assert!(replaced.is_none());
+  reservation.committed=true;
+  Ok(replaced)
  }
  pub fn remove(&self,key:&K)->Option<V>{
   let mut map=write(&self.shards[self.shard(key)]);
@@ -204,6 +224,18 @@ mod tests{
   assert_eq!(owned,"original");
   assert_eq!(table.get_cloned(&"key").as_deref(),Some("original-new"));
   assert_eq!(table.get_cloned(&"absent"),None);
+ }
+ #[test]
+ fn unused_capacity_reservation_is_rolled_back_during_unwind(){
+  let total=AtomicUsize::new(1);
+  let result=std::panic::catch_unwind(||{
+   let _reservation=CapacityReservation{
+    count:&total,committed:false,
+   };
+   panic!("simulated hash panic after capacity reservation");
+  });
+  assert!(result.is_err());
+  assert_eq!(total.load(Ordering::Acquire),0);
  }
  #[test]
  fn bounds_and_replace(){
