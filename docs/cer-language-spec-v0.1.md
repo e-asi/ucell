@@ -581,3 +581,41 @@ external ABI has been declared yet.
 
 All source and positive/negative regression tests remain
 uncompiled and unexecuted.
+
+
+### Built-in scalar generic constraints (source only)
+
+Generic declarations now permit a bounded built-in scalar constraint:
+
+```cer
+fn twice<T: Integer>(x: T) -> T {
+    return x + x;
+}
+
+fn identity<T: Scalar>(x: T) -> T {
+    return x;
+}
+
+fn bool_only<T: Bool>(flag: T) -> T {
+    return flag;
+}
+```
+
+Current permitted bounds:
+- `Scalar`: `i64`, `u64` or `bool`.
+- `Integer`: `i64` or `u64` only.
+- `Bool`: `bool` only.
+- Omitted bound: same scalar-only profile as `Scalar`.
+
+The parser retains a bound for each generic type parameter. The
+monomorphizer validates ALL generic declarations, even unused ones,
+then checks each concrete inferred instantiation against its bound
+before typed MIR/LLVM emission. A disallowed specialization such
+as `twice(true)`, an unknown bound or invalid free type parameter
+is a hard compile error. No dictionary ABI, runtime trait objects
+or dynamic method lookup is introduced.
+
+**Not implemented:** user-defined traits, trait method resolution,
+associated types, where-clauses, generic structs or enums,
+non-scalar `Option/Result` and `?` propagation. Source/tests
+uncompiled and unexecuted.
