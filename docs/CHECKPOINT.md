@@ -587,3 +587,23 @@ regression **sources**, NOT a pass report.
   code publication, NOT already migrated actor states, I/O side
   effects, suspended continuations, or partial distributed releases.
   Full orchestrated shadow-state rollback remains open.
+
+
+## 2026-11-02 P0 compiler-wide non-Copy Pattern integration (SOURCE ONLY)
+
+- The `Pattern::Variant{name,binding}` AST addition invalidated
+  several pre-existing paths that assumed `Pattern: Copy`.
+  The legacy scalar MIR now borrows patterns and rejects sum patterns;
+  module import rewriting, generic monomorphization and native async
+  Actor snapshot rewriting explicitly clone patterns.
+- `ucellc-async-mir` now borrows pattern literals and rejects tagged
+  patterns pending a real typed sum continuation-frame ABI. A negative
+  source regression was added.
+- `ucellc-native-async/actor_post_await` borrows bool patterns and
+  retains its exhaustive true/false-only patch contract.
+- `ucellc-continuation` source fingerprints now include the
+  algebraic constructor and payload-binding identifier, so different
+  patterns cannot silently reuse an old suspended plan identity.
+- This integration prevents known source-level enum-exhaustiveness
+  and non-Copy move errors, but has **NOT** passed cargo check,
+  llvm-as, runtime tests, CI, or platform tests.
