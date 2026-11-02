@@ -95,6 +95,7 @@ struct Builder{
  slots:Vec<ValueType>,register_types:Vec<ValueType>,
  parameters:Vec<Slot>,bindings:HashMap<String,Slot>,result:Option<ValueType>,
  signatures:HashMap<String,FunctionSignature>,
+ loops:Vec<(BlockId,BlockId)>,
 }
 impl Builder{
  fn new(
@@ -114,7 +115,8 @@ impl Builder{
   let mut builder=Self{name:function.name.clone(),blocks:vec![BasicBlock{
    id:BlockId(0),instructions:vec![],terminator:None}],current:BlockId(0),
    slots:vec![],register_types:vec![],parameters:vec![],
-   bindings:HashMap::new(),result,signatures:signatures.clone()};
+   bindings:HashMap::new(),result,signatures:signatures.clone(),
+   loops:Vec::new()};
   for parameter in &function.params{
    if !parameter.ty.arguments.is_empty(){
     return fail("scalar MIR rejects generic parameter types");
@@ -426,11 +428,22 @@ impl Builder{
     self.expect_kind(test,ValueType::Bool)?;
     self.terminate(Terminator::Branch{condition:test,then_block:body_block,else_block:end})?;
     let original=self.bindings.clone();
-    self.current=body_block;self.statements(body)?;
+    self.loops.push((header,end));
+    self.current=body_block;
+    let body_result=self.statements(body);
+    self.loops.pop();
+    body_result?;
     if self.blocks[self.current.0].terminator.is_none(){
      self.terminate(Terminator::Jump(header))?;
     }
     self.bindings=original;self.current=end;
+   }
+   Statement::Break|Statement::Continue=>{
+    let &(header,end)=self.loops.last().ok_or_else(||
+     Error{message:"break/continue outside while".into()}
+    )?;
+    let target=if matches!(statement,Statement::Break){end}else{header};
+    self.terminate(Terminator::Jump(target))?;
    }
    Statement::Match{scrutinee,arms}=>{
     if arms.is_empty(){return fail("empty match is not executable");}
@@ -590,6 +603,8 @@ fn actor_statements(
    condition:actor_expression(condition,state)?,
    body:actor_statements(body,state,depth+1)?,
   },
+  Statement::Break=>Statement::Break,
+  Statement::Continue=>Statement::Continue,
   Statement::Match{scrutinee,arms}=>Statement::Match{
    scrutinee:actor_expression(scrutinee,state)?,
    arms:arms.iter().map(|arm|Ok(ucellc_parser::MatchArm{
@@ -702,6 +717,42 @@ pub fn verify(function:&MirFunction)->Result<()>{
   }
  }
  Ok(())
+}
+#[cfg(test)]
+mod loop_control_regressions{
+ use super::*;
+ use ucellc_parser::parse;
+ #[test]
+ fn scalar_mir_break_continue_use_innermost_loop_targets(){
+  let ast=parse(r#"
+   fn main()->i64{
+    let outer:i64=0;
+    while outer<4{
+     let inner:i64=0;
+     while inner<3{
+      inner+=1;
+      if inner==2{continue;}
+      if inner==3{break;}
+     }
+     outer+=1;
+     if outer==3{break;}
+    }
+    return outer;
+   }
+  "#).unwrap();
+  let lowered=lower_functions(&ast).unwrap();
+  assert_eq!(lowered.len(),1);
+  assert!(lowered[0].blocks.iter().any(|block|
+   matches!(block.terminator,Some(Terminator::Jump(target))
+    if target.0<block.id.0)));
+ }
+ #[test]
+ fn scalar_mir_rejects_break_and_continue_outside_while(){
+  for src in ["fn main()->i64{break;return 0;}",
+              "fn main()->i64{continue;return 0;}"]{
+   assert!(lower_functions(&parse(src).unwrap()).is_err());
+  }
+ }
 }
 #[cfg(test)]
 mod tests{
