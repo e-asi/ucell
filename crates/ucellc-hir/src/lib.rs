@@ -345,7 +345,15 @@ pub fn check(program:&Program)->Vec<Diagnostic>{
  }
  for item in &program.items{
   match item{
-   Item::Function(f)=>errors.extend(check_fn(f,&HashMap::new(),&functions)),
+   Item::Function(f)=>{
+    if !f.type_params.is_empty(){
+     errors.push(err("GenericNotSpecialized",format!(
+      "function {} must be specialized before HIR type checking",f.name
+     )));
+    }else{
+     errors.extend(check_fn(f,&HashMap::new(),&functions));
+    }
+   },
    Item::Actor(actor)=>errors.extend(check_actor(actor,&functions)),
   }
  }
@@ -380,6 +388,12 @@ mod tests{
   assert!(check(&duplicate).iter().any(|d|d.code=="UnreachablePattern"));
   let mismatch=parse("fn choose(v:u64) { match v { -1 => { return; }, _ => { return; } } }").unwrap();
   assert!(check(&mismatch).iter().any(|d|d.code=="PatternTypeMismatch"));
+ }
+ #[test]
+ fn hir_rejects_unspecialized_generic_templates(){
+  let raw=parse("fn id<T>(x:T)->T{return x;} fn main()->i64{return id(5);}")
+   .unwrap();
+  assert!(check(&raw).iter().any(|d|d.code=="GenericNotSpecialized"));
  }
  #[test]
  fn nonunit_return_is_required_on_every_control_flow_path(){
