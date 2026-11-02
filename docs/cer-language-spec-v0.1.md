@@ -252,3 +252,19 @@ an explicit unsupported diagnostic at a known compiler phase.
 
 All validations remain OPEN until actual builds, tests, fuzz and
 runtime soak are executed at the user's final acceptance gate.
+
+
+## Async/Actor follow-up (source-only)
+
+The restricted scalar `match` syntax is now carried through the
+continuation nesting scan and canonical source-plan fingerprint.
+Typed async MIR lowers finite non-suspending match branches before
+and after top-level await into bounded Conditional actions; it refuses
+nested await, new frame locals inside branches, unbounded loops,
+nonexhaustive scalar patterns and direct Actor-state references. The
+native Actor async snapshot rewriter explicitly traverses match arms,
+rewrites read-only `state.field` accesses to owned snapshot scalars
+and rejects direct state mutation. The direct Rust and LLVM async
+backends may consume this verified MIR profile; the legacy embedded
+AST interpreter still fails closed. Post-await StateTicket CAS mutation
+remains unimplemented; no build/test was run.
