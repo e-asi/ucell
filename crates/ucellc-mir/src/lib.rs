@@ -448,7 +448,7 @@ impl Builder{
     for (index,arm) in arms.iter().enumerate(){
      if wildcard{return fail("unreachable match arm after wildcard");}
      let body=self.make_block();
-     match arm.pattern{
+     match &arm.pattern{
       Pattern::Wildcard=>{
        wildcard=true;
        if index+1!=arms.len(){return fail("wildcard must be final match arm");}
@@ -456,9 +456,9 @@ impl Builder{
       }
       Pattern::Bool(value)=>{
        if kind!=ValueType::Bool{return fail("bool match pattern on non-bool value");}
-       if !seen_bool.insert(value){return fail("duplicate boolean match arm");}
+       if !seen_bool.insert(*value){return fail("duplicate boolean match arm");}
        let constant=self.reg(ValueType::Bool);
-       self.emit(Instruction::ConstantBool{dest:constant,value});
+       self.emit(Instruction::ConstantBool{dest:constant,value:*value});
        let condition=self.reg(ValueType::Bool);
        self.emit(Instruction::Binary{
         dest:condition,op:BinaryOp::Equal,lhs:scrutinee,rhs:constant
@@ -470,12 +470,12 @@ impl Builder{
        self.current=otherwise;
       }
       Pattern::Integer(value)=>{
-       if !seen_numbers.insert(value){return fail("duplicate integer match arm");}
+       if !seen_numbers.insert(*value){return fail("duplicate integer match arm");}
        let constant=self.reg(kind);
        match kind{
-        ValueType::I64=>self.emit(Instruction::ConstantI64{dest:constant,value}),
-        ValueType::U64 if value>=0=>
-         self.emit(Instruction::ConstantU64{dest:constant,value:value as u64}),
+        ValueType::I64=>self.emit(Instruction::ConstantI64{dest:constant,value:*value}),
+        ValueType::U64 if *value>=0=>
+         self.emit(Instruction::ConstantU64{dest:constant,value:*value as u64}),
         _=>return fail("integer match pattern has incompatible type"),
        }
        let condition=self.reg(ValueType::Bool);
@@ -487,6 +487,11 @@ impl Builder{
         condition,then_block:body,else_block:otherwise
        })?;
        self.current=otherwise;
+      }
+      Pattern::Variant{..}=>{
+       // Sum-valued patterns must be lowered by tagged MIR, never
+       // interpreted as a scalar condition or a wildcard.
+       return fail("Option/Result variant pattern requires tagged MIR");
       }
      }
      // Keep the next-test block separate from the arm body. A body
