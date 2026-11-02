@@ -1001,6 +1001,60 @@ mod tests {
             Value::Record(BTreeMap::from([(1,Value::I64(7))])));
     }
     #[test]
+    fn optimistic_dispatch_conflict_drops_callback_result_after_state_unlock(){
+        struct Reenter(Arc<VersionedCell>);
+        impl Drop for Reenter{
+            fn drop(&mut self){
+                assert_eq!(self.0.version(),1);
+                assert_eq!(self.0.revision(),1);
+            }
+        }
+        let cell=Arc::new(VersionedCell::new(
+            Arc::new(CodeImage::new(1,[1;32],1,())),schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(10))]))
+        ).unwrap());
+        let owned=Arc::clone(&cell);
+        let result=cell.dispatch_optimistic(move|state|{
+            let Value::Record(fields)=state else{panic!("record")};
+            fields.insert(1,Value::I64(99));
+            // Reenter the same cell as a normal handler while the
+            // optimistic shadow still holds its stale snapshot.
+            owned.dispatch(|current|{
+                let Value::Record(fields)=current else{panic!("record")};
+                fields.insert(1,Value::I64(12));
+                Ok(())
+            }).unwrap();
+            Ok(Reenter(Arc::clone(&owned)))
+        });
+        assert!(matches!(result,Err(UpgradeError::StateConflict)));
+        assert_eq!(decode(&cell.snapshot().unwrap().1).unwrap(),
+            Value::Record(BTreeMap::from([(1,Value::I64(12))])));
+    }
+    #[test]
+    fn optimistic_dispatch_panic_payload_reenters_state_safely(){
+        struct Reenter(Arc<VersionedCell>);
+        impl Drop for Reenter{
+            fn drop(&mut self){
+                assert_eq!(self.0.version(),1);
+                assert_eq!(self.0.revision(),0);
+            }
+        }
+        let cell=Arc::new(VersionedCell::new(
+            Arc::new(CodeImage::new(1,[1;32],1,())),schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(10))]))
+        ).unwrap());
+        let owned=Arc::clone(&cell);
+        let failure=cell.dispatch_optimistic(move|state|->Result<(),UpgradeError>{
+            let Value::Record(fields)=state else{panic!("record")};
+            fields.insert(1,Value::I64(99));
+            std::panic::panic_any(Reenter(owned));
+        });
+        assert_eq!(failure,Err(UpgradeError::HandlerPanicked));
+        assert_eq!(cell.revision(),0);
+        assert_eq!(decode(&cell.snapshot().unwrap().1).unwrap(),
+            Value::Record(BTreeMap::from([(1,Value::I64(10))])));
+    }
+    #[test]
     fn optimistic_dispatch_rejects_concurrent_update_without_overwriting_it(){
         use std::sync::mpsc;
         let cell=Arc::new(VersionedCell::new(
