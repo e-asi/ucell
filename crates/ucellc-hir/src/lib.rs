@@ -335,6 +335,10 @@ fn check_actor(actor:&Actor,funcs:&HashMap<String,(Vec<Ty>,Ty)>)->Vec<Diagnostic
 }
 pub fn check(program:&Program)->Vec<Diagnostic>{
  let mut errors=Vec::new();let mut functions=HashMap::new();let mut names=HashSet::new();
+ if !program.imports.is_empty(){
+  errors.push(err("UnlinkedImports",
+   "module imports must be resolved with the project linker before HIR"));
+ }
  for item in &program.items{
   let name=match item{Item::Function(f)=>&f.name,Item::Actor(a)=>&a.name};
   if !names.insert(name.clone()){errors.push(err("DuplicateItem",format!("duplicate item {name}")));}
@@ -388,6 +392,13 @@ mod tests{
   assert!(check(&duplicate).iter().any(|d|d.code=="UnreachablePattern"));
   let mismatch=parse("fn choose(v:u64) { match v { -1 => { return; }, _ => { return; } } }").unwrap();
   assert!(check(&mismatch).iter().any(|d|d.code=="PatternTypeMismatch"));
+ }
+ #[test]
+ fn hir_rejects_unlinked_imports(){
+  let ast=parse(
+   "module app.main; import app.math; fn main()->i64{return 1;}"
+  ).unwrap();
+  assert!(check(&ast).iter().any(|d|d.code=="UnlinkedImports"));
  }
  #[test]
  fn hir_rejects_unspecialized_generic_templates(){
