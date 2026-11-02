@@ -506,3 +506,18 @@ Cargo workspace 是 `crates/*` 动态成员；这两个 crate 删除后不再成
   has run.** The change remains unverified until the later gate.
   This is a shallow scalar sum profile, not nested generic ADTs,
   arbitrary structural patterns, ownership-aware moves or Actor/async ABI.
+
+
+## 2026-11-02 P0 semantic hardening: unreachable match arms (SOURCE ONLY)
+
+- Corrected HIR branch reachability: an arm following exhaustive
+  `true/false`, `Some/None`, or `Ok/Err` coverage now receives
+  `UnreachablePattern`, even without a preceding wildcard.
+- Reinitialized lexical bindings at the start of EACH arm, avoiding a
+  mistaken carryover of a previous variant payload binding into a
+  malformed/incompatible subsequent arm. Removed the prior conditional
+  reset and kept strict arm-local scope.
+- Added HIR negative fixtures for redundant wildcard arms across
+  boolean, Option and Result domains, plus invalid-variant scope.
+- Remains **uncompiled and untested** under the source-only workflow;
+  neither compiler conformance nor LLVM execution is established.
