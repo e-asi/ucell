@@ -621,6 +621,41 @@ mod tests{
   assert!(!phi.contains("%bb"),"{phi}");
  }
  #[test]
+ fn native_boolean_short_circuit_routes_call_only_through_rhs_block(){
+  let ast=parse(r#"
+   fn touch()->bool{return true;}
+   fn both(flag:bool)->bool{return flag&&touch();}
+   fn either(flag:bool)->bool{return flag||touch();}
+  "#).unwrap();
+  let ir=emit_ir(&ast).unwrap();
+  for name in ["both","either"]{
+   let begin=ir.find(&format!("define i1 @ucell_{name}(")).unwrap();
+   let finish=ir[begin..].find("\n}\n").unwrap()+begin;
+   let body=&ir[begin..finish];
+   assert!(body.contains("br i1 %r0, label %bb"),
+    "short circuit does not branch before RHS: {body}");
+   assert!(body.contains("call i1 @ucell_touch()"));
+   assert!(body.contains(" = phi i1 [ "));
+   assert_eq!(body.matches("call i1 @ucell_touch()").count(),1);
+  }
+ }
+ #[test]
+ fn short_circuit_try_propagation_has_separate_result_early_return(){
+  let ast=parse(r#"
+   fn predicate()->Result<bool,bool>{return Ok(true);}
+   fn main(flag:bool)->Result<bool,bool>{
+    return Ok(flag&&predicate()?);
+   }
+  "#).unwrap();
+  let ir=emit_ir(&ast).unwrap();
+  let start=ir.find("define { i8, i1 } @ucell_main(").unwrap();
+  let stop=ir[start..].find("\n}\n").unwrap()+start;
+  let body=&ir[start..stop];
+  assert!(body.contains(" = phi i1 [ "));
+  assert!(body.contains("call { i8, i1 } @ucell_predicate()"));
+  assert!(body.matches("ret { i8, i1 }").count()>=2);
+ }
+ #[test]
  fn phi_uses_real_llvm_predecessor_after_checked_arithmetic_split(){
   let ast=parse(r#"
    fn main()->Option<i64>{
