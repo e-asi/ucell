@@ -63,10 +63,16 @@ impl Writer{
   self.line(format!("{overflow} = extractvalue {{ i64, i1 }} {pair}, 1"));
   self.check_or_trap(&overflow);
  }
- fn tag(&mut self,source:Reg,sum:Sum)->String{
+ fn tag_raw(&mut self,source:Reg,sum:Sum)->String{
   let tag=self.temp();
   self.line(format!("{tag} = extractvalue {} {}, 0",llvm(sum),reg(source)));
-  // An invalid tag is never silently treated as failure / None.
+  tag
+ }
+ fn tag(&mut self,source:Reg,sum:Sum)->String{
+  let tag=self.tag_raw(source,sum);
+  // Validate untrusted native ABI boundaries. All subsequent native
+  // aggregate values are either checked parameters, compiler-built
+  // variants, or calls to other verified functions in this image.
   let invalid=self.temp();
   self.line(format!("{invalid} = icmp ugt i8 {tag}, 1"));
   self.check_or_trap(&invalid);
@@ -222,7 +228,10 @@ impl Writer{
     let Kind::Sum(sum)=kind(*source)? else{
      return fail("tag check source not a sum");
     };
-    let tag=self.tag(*source,sum);
+    // The tagged MIR verifier only accepts compiler-generated local
+    // calls/constructors and ingress-validated parameters. Avoid a
+    // redundant second range trap at each case dispatch.
+    let tag=self.tag_raw(*source,sum);
     self.line(format!(
      "{} = icmp eq i8 {tag}, {expected}",reg(*dest)
     ));
@@ -598,6 +607,39 @@ mod tests{
   assert!(ir.contains(" = phi i64 [ "));
   assert!(ir.contains(" = phi { i8, i64 } [ "));
   assert!(ir.contains(", %bb"));
+ }
+ #[test]
+ fn match_tag_checks_are_raw_after_single_native_ingress_validation(){
+  let ast=parse(r#"
+   fn check(x:Option<i64>)->i64{
+    match x{Some(n)=>{return n;},None=>{return 0;}}
+   }
+   fn main()->Option<i64>{return Some(check(Some(8)));}
+  "#).unwrap();
+  let ir=emit_ir(&ast).unwrap();
+  let start=ir.find("define i64 @ucell_check(").unwrap();
+  let end=ir[start..].find("\n}\n").unwrap()+start;
+  let function=&ir[start..end];
+  assert_eq!(function.matches("icmp ugt i8").count(),1);
+  assert_eq!(function.matches("call void @llvm.trap()").count(),1);
+  assert_eq!(function.matches("icmp eq i8").count(),1);
+  assert!(function.contains("extractvalue { i8, i64 } %r0, 1"));
+ }
+ #[test]
+ fn native_match_phi_for_mutated_scalar_and_aggregate_locals(){
+  let ast=parse(r#"
+   fn main()->Result<i64,bool>{
+    let count:i64=0;
+    let state:Result<i64,bool>=Ok(2);
+    match state{
+     Ok(v)=>{count=v+1;},
+     Err(e)=>{count=9;}
+    }
+    return Ok(count);
+   }
+  "#).unwrap();
+  let ir=emit_ir(&ast).unwrap();
+  assert!(ir.contains(" = phi i64 [ "));
  }
  #[test]
  fn native_tagged_parameters_validate_discriminants_once_on_entry(){
