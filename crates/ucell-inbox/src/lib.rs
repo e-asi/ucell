@@ -23,6 +23,10 @@ const DIGEST:usize=32;
 pub struct ActorKey{pub durable_id:u128,pub incarnation:u64}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct RequestKey{pub actor:ActorKey,pub request_id:u128}
+/// Last fsync-backed journal transition. Independently anchor both
+/// sequence AND tip to detect append-tail alteration, not only rollback.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct JournalHead{pub sequence:u64,pub tip:[u8;32]}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Phase{Prepared=1,IntentLogged=2,Committed=3}
 impl Phase{
@@ -111,6 +115,18 @@ impl DurableInbox{
  )->Result<Self,Error>{
   if min_sequence<trusted.source_sequence{return Err(Error::Rollback);}
   Self::open_internal(path,min_sequence,Some(trusted))
+ }
+ /// Strong fail-closed recovery when an independent authority tracks
+ /// the EXACT final digest and sequence after checkpoint cutover.
+ /// It rejects even same-sequence edits to appended journal records.
+ pub fn open_checkpoint_with_verified_head(
+  path:&Path,trusted:CheckpointAnchor,expected:JournalHead
+ )->Result<Self,Error>{
+  let inbox=Self::open_checkpoint_with_floor(
+   path,trusted,expected.sequence
+  )?;
+  if inbox.checked_head()?!=expected{return Err(Error::Rollback);}
+  Ok(inbox)
  }
  fn open_internal(
   path:&Path,min_sequence:u64,anchor:Option<CheckpointAnchor>
@@ -412,9 +428,21 @@ impl DurableInbox{
   #[cfg(unix)]
   {
    let directory=destination.parent().ok_or(Error::Invalid)?;
+   let directory=if directory.as_os_str().is_empty(){
+    Path::new(".")
+   }else{directory};
    File::open(directory)?.sync_all()?;
   }
   Ok(metadata)
+ }
+ /// Obtain a stable view of the current chain tip only if journal
+ /// writes remain healthy. Persist it in a separate authority before
+ /// claiming strong replay/rollback safety for acknowledged work.
+ pub fn checked_head(&self)->Result<JournalHead,Error>{
+  let state=lock(&self.inner);
+  if state.poisoned{return Err(Error::Poisoned);}
+  if state.sealed{return Err(Error::Sealed);}
+  Ok(JournalHead{sequence:state.sequence,tip:state.last_digest})
  }
  pub fn is_sealed(&self)->bool{lock(&self.inner).sealed}
  pub fn entry_count(&self)->usize{lock(&self.inner).entries.len()}
@@ -608,7 +636,21 @@ mod tests{
   let resumed=DurableInbox::open_checkpoint(&destination,trusted).unwrap();
   assert_eq!(resumed.sequence(),old_sequence+1);
   assert_eq!(resumed.entry_count(),4);
+  let head=resumed.checked_head().unwrap();
+  assert_eq!(head.sequence,old_sequence+1);
   drop(resumed);
+  let mut altered=head;
+  altered.tip[0]^=1;
+  assert!(matches!(
+   DurableInbox::open_checkpoint_with_verified_head(
+    &destination,trusted,altered
+   ),Err(Error::Rollback)
+  ));
+  let strict=DurableInbox::open_checkpoint_with_verified_head(
+   &destination,trusted,head
+  ).unwrap();
+  assert_eq!(strict.entry_count(),4);
+  drop(strict);
   assert!(matches!(
    DurableInbox::open_checkpoint_with_floor(
     &destination,trusted,old_sequence+2
