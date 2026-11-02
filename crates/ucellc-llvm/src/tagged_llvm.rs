@@ -79,6 +79,13 @@ impl Writer{
    CodegenError("invalid tagged LLVM register".into())
   );
   match op{
+   Op::Phi{dest,sources}=>{
+    let ty=kind_ty(kind(*dest)?);
+    let incoming=sources.iter().map(|(block,source)|format!(
+     "[ {}, %bb{} ]",reg(*source),block.0
+    )).collect::<Vec<_>>().join(", ");
+    self.line(format!("{} = phi {ty} {incoming}",reg(*dest)));
+   }
    Op::ConstI64{dest,value}=>self.line(format!(
     "{} = add i64 0, {value}",reg(*dest)
    )),
@@ -265,10 +272,9 @@ impl Writer{
   for (param,kind) in function.parameters.iter()
    .zip(function.signature.parameters.iter()){
    if let Kind::Sum(sum)=kind{
-    let tag=self.tag(*param,*sum);
-    let invalid=self.temp();
-    self.line(format!("{invalid} = icmp ugt i8 {tag}, 1"));
-    self.check_or_trap(&invalid);
+    // tag() performs the bounds check and branches to the success
+    // continuation. Do not add a second identical test here.
+    self.tag(*param,*sum);
    }
   }
   self.line("br label %bb0");
@@ -568,6 +574,30 @@ mod tests{
   let ir=emit_ir(&ast).unwrap();
   assert!(ir.contains("define { i8, i1 } @ucell_main()"));
   assert!(ir.contains("insertvalue { i8, i1 }"));
+ }
+ #[test]
+ fn native_if_assignment_uses_scalar_and_sum_phi_at_join(){
+  let src=r#"
+   fn main()->Option<i64>{
+    let a:i64=1;
+    let b:Option<i64>=None();
+    if true{
+     a=5;
+     b=Some(a);
+    }else{
+     a=8;
+     b=None();
+    }
+    match b{
+     Some(v)=>{return Some(v+a);},
+     None=>{return Some(a);}
+    }
+   }
+  "#;
+  let ir=emit_ir(&parse(src).unwrap()).unwrap();
+  assert!(ir.contains(" = phi i64 [ "));
+  assert!(ir.contains(" = phi { i8, i64 } [ "));
+  assert!(ir.contains(", %bb"));
  }
  #[test]
  fn native_tagged_parameters_validate_discriminants_once_on_entry(){
