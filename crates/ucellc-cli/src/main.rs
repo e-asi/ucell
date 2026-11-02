@@ -197,6 +197,12 @@ fn actor_hybrid_llvm_project(
   .map_err(|e|e.to_string())?;
  fs::write(output.join("actor-async-contract.bin"),generated.async_contract)
   .map_err(|e|e.to_string())?;
+ if let Some(bytes)=generated.async_patch_directory{
+  // Only a verified, signed ARB metadata entry authorizes CAS at Host:
+  // metadata/actor-async-patches.bin
+  fs::write(output.join("actor-async-patches.bin"),bytes)
+   .map_err(|e|e.to_string())?;
+ }
  println!("generated hybrid LLVM Actor with one async Handler in {}",
   output.display());
  Ok(())
