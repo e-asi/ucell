@@ -96,6 +96,10 @@ pub(super) fn audit(bytes:&[u8],active:&ActiveSegment)->Result<TailAudit,Error>{
    actor,request_id:u128::from_le_bytes(header[40..56].try_into()
     .map_err(|_|Error::Corrupt)?),
   };
+  // An authority-selected segment belongs to ONE durable Actor.
+  // A foreign-Actor record can hash correctly but is never allowed
+  // to become evidence for this owner's journal or Effect ledger.
+  if actor!=active.owner.actor{return Err(Error::Fenced);}
   if actor.durable_id==0||actor.incarnation==0||key.request_id==0{
    return Err(Error::Corrupt);
   }
