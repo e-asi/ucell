@@ -612,7 +612,7 @@ pub fn lower_actor_handler(actor:&ucellc_parser::Actor,handler:&Function)
  let rewritten=Function{
   name:format!("actor_{}_{}_core",actor.name,handler.name),
   is_async:false,public:false,message_id:handler.message_id,
-  type_params:Vec::new(),params,output:handler.output.clone(),
+  type_params:Vec::new(),type_bounds:Vec::new(),params,output:handler.output.clone(),
   body:actor_statements(&handler.body,&state,0)?,
  };
  lower_function(&rewritten)
