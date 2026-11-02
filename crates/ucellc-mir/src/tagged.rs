@@ -196,13 +196,15 @@ impl Lower<'_>{
    }
    Expr::Binary{operator,left,right} if
     matches!(operator.as_str(),"+"|"-"|"*"|"=="|"!=")=>{
-    let left=self.scalar_expr(left,expected)?;
+    let comparison=matches!(operator.as_str(),"=="|"!=");
+    // The boolean RESULT of equality must not force either
+    // operand's scalar type to bool; e.g. if 4==4 is valid i64.
+    let left=self.scalar_expr(left,if comparison{None}else{expected})?;
     let Kind::Scalar(kind)=self.kind(left)? else{
      return fail("tagged binary input is not scalar");
     };
     let right=self.scalar_expr(right,Some(kind))?;
     self.expect(right,Kind::Scalar(kind))?;
-    let comparison=matches!(operator.as_str(),"=="|"!=");
     if !comparison&&kind==Scalar::Bool{
      return fail("tagged arithmetic requires i64/u64");
     }
