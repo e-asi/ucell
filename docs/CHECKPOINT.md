@@ -2038,3 +2038,23 @@ This milestone is NOT a verified or production-ready implementation.
   rotation/compaction with independent antirollback floor, .cer
   post-await transactional codegen, production OS I/O cancellation,
   all final Rust/LLVM/ABI/hot-unload and concurrency acceptance gates.
+
+
+## Canonical UCELRESP over bounded Mio same-connection transport (source only)
+
+- Added `WireReplyPort::send_canonical_packet` and `send_canonical`
+  to the existing network reply capability. Before enqueueing the
+  original durable UCELRESP bytes, the Host verifies SHA256 and
+  Actor type/schema/Handler/request correlation against the original
+  socket capability, without replacing or re-encoding committed bytes.
+- Unified legacy and canonical one-shot reply-port reservation with
+  shared bounded `ReadHandle::send` admission and write receipt.
+  Accepted means queued to the reactor, not delivered to the client.
+- Added `CanonicalReplyDecoder` for 4-byte-length-framed UCELRESP,
+  split/coalesced TCP reads, size bounds and terminal frame poisoning.
+  UCELRPLY remains supported as a separate legacy wire profile.
+- Source fixtures added, but no compile/test/actual socket execution
+  has been performed. Full transport integration with the durable
+  request pump, client authentication, TLS and disconnect/failure
+  ownership policy remains OPEN. Windows IOCP/Linux epoll runtime
+  conformance and hot-reload safety likewise unverified.
