@@ -2,6 +2,7 @@
 //! Explicit blocks, local slots, checked arithmetic, calls, branch/loop edges
 //! and poll markers. This is NOT a suspendable continuation-frame lowering.
 use std::collections::HashMap;
+pub mod monomorphize;
 use ucellc_parser::{Expr,Function,Item,Program,Statement,Type,Pattern};
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct BlockId(pub usize);
@@ -596,6 +597,9 @@ pub fn lower_actor_handler(actor:&ucellc_parser::Actor,handler:&Function)
  lower_function(&rewritten)
 }
 pub fn lower_function(function:&Function)->Result<MirFunction>{
+ if !function.type_params.is_empty(){
+  return fail("generic function must be monomorphized before standalone MIR lowering");
+ }
  let mut builder=Builder::new(function,&HashMap::new())?;
  builder.statements(&function.body)?;
  builder.finish()
@@ -603,6 +607,9 @@ pub fn lower_function(function:&Function)->Result<MirFunction>{
 /// Resolve exact scalar signatures FIRST, then lower typed cross-
 /// function calls without guessing the callee's LLVM calling ABI.
 pub fn lower_functions(program:&Program)->Result<Vec<MirFunction>>{
+ let expanded=monomorphize::specialize(program)
+  .map_err(|e|Error{message:e.0})?;
+ let program=&expanded;
  let mut signatures=HashMap::new();
  for item in &program.items{
   let Item::Function(function)=item else{
