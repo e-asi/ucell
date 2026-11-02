@@ -33,6 +33,10 @@ pub struct LeaseSupervisor<A:RenewableOwner>{
  ttl:Duration,
  interval:Duration,
  next:Mutex<Instant>,
+ /// Local conservative safety deadline, established from time BEFORE
+ /// the SQL renewal request, not after its response. Never extended
+ /// by read-only owner verification.
+ safe_until:Mutex<Instant>,
  fenced:AtomicBool,
 }
 impl<A:RenewableOwner> LeaseSupervisor<A>{
@@ -53,12 +57,19 @@ impl<A:RenewableOwner> LeaseSupervisor<A>{
      ){
    return Err(Error::Invalid);
   }
-  authority.verify_current(owner)?;
-  let now=Instant::now();
-  let next=now.checked_add(interval).ok_or(Error::Invalid)?;
+  // Initial owner SELECT alone cannot reveal its remaining lease
+  // duration. RENEW first; a fresh full TTL must be confirmed before
+  // creating a locally admissible capability.
+  let started=Instant::now();
+  authority.renew_owner(owner,ttl)?;
+  let deadline=started.checked_add(ttl-interval)
+   .ok_or(Error::Invalid)?;
+  if Instant::now()>=deadline{return Err(Error::Fenced);}
+  let next=started.checked_add(interval).ok_or(Error::Invalid)?;
   Ok(Self{
    authority,owner,ttl,interval,
-   next:Mutex::new(next),fenced:AtomicBool::new(false)
+   next:Mutex::new(next),safe_until:Mutex::new(deadline),
+   fenced:AtomicBool::new(false)
   })
  }
  pub fn owner(&self)->OwnerEpoch{self.owner}
@@ -75,6 +86,21 @@ impl<A:RenewableOwner> LeaseSupervisor<A>{
  pub fn is_fenced(&self)->bool{
   self.fenced.load(Ordering::Acquire)
  }
+ /// Local ONLY check for Actor/Network scheduler hot paths. It does
+ /// NOT invoke PostgreSQL; the async control plane must renew leases
+ /// before the conservative deadline. A stalled worker, wallclock
+ /// jump or lost reply can only make this fail closed, never revive.
+ /// Provider-side epoch checks at commit remain mandatory.
+ pub fn check_local(&self)->Result<(),Error>{
+  if self.is_fenced(){return Err(Error::Fenced);}
+  let deadline=*lock(&self.safe_until);
+  if Instant::now()>=deadline{
+   self.revoke_local();
+   return Err(Error::Fenced);
+  }
+  if self.is_fenced(){return Err(Error::Fenced);}
+  Ok(())
+ }
  /// Invoke at every shared Host scheduler tick, even if no Actor
  /// messages arrive. Any failure (including timeout/DB partition)
  /// is treated as terminal because the renewal outcome is unknown.
@@ -84,8 +110,11 @@ impl<A:RenewableOwner> LeaseSupervisor<A>{
  pub fn tick(&self)->Result<bool,Error>{
   let mut next=lock(&self.next);
   if self.is_fenced(){return Err(Error::Fenced);}
-  let now=Instant::now();
-  let result=if now>=*next{
+  // Claim the deadline BEFORE any possibly blocking DB round trip.
+  // A renewal begun after the safe local expiry must never revive.
+  self.check_local()?;
+  let started=Instant::now();
+  let result=if started>=*next{
    self.authority.renew_owner(self.owner,self.ttl).map(|_|true)
   }else{
    self.authority.verify_current(self.owner).map(|_|false)
@@ -93,11 +122,23 @@ impl<A:RenewableOwner> LeaseSupervisor<A>{
   match result{
    Ok(renewed)=>{
     if renewed{
-     let Some(next_time)=Instant::now().checked_add(self.interval)
+     let Some(next_time)=started.checked_add(self.interval)
       else{
-       self.fenced.store(true,Ordering::Release);
+       self.revoke_local();
        return Err(Error::Fenced);
       };
+     let Some(deadline)=started.checked_add(self.ttl-self.interval)
+      else{
+       self.revoke_local();
+       return Err(Error::Fenced);
+      };
+     if Instant::now()>=deadline{
+      self.revoke_local();
+      return Err(Error::Fenced);
+     }
+     // Do not publish renewed local safety after a concurrent retire.
+     if self.is_fenced(){return Err(Error::Fenced);}
+     *lock(&self.safe_until)=deadline;
      *next=next_time;
     }
     // Concurrent Host health checks may already have fenced this
@@ -115,18 +156,17 @@ impl<A:RenewableOwner> LeaseSupervisor<A>{
  /// Never allow an already-failed lease monitor to be reused.
  /// Verification is independent of local elapsed-time estimates.
  pub fn verify_healthy(&self)->Result<(),Error>{
-  if self.is_fenced(){return Err(Error::Fenced);}
+  self.check_local()?;
   if let Err(error)=self.authority.verify_current(self.owner){
    self.fenced.store(true,Ordering::Release);
    return Err(error);
   }
   // One-way local fencing must dominate an older concurrent
   // successful database read.
-  if self.is_fenced(){return Err(Error::Fenced);}
-  Ok(())
+  self.check_local()
  }
 }
-#[cfg(test)]
+#[cfg(test]
 mod tests{
  use super::*;
  use std::sync::atomic::{AtomicU64,Ordering};
