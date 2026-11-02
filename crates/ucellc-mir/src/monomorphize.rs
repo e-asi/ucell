@@ -266,14 +266,35 @@ impl State{
     };
     let template=call_name.and_then(|name|self.templates.get(name)).cloned();
     let signature=call_name.and_then(|name|self.signatures.get(name)).cloned();
+    // Collect all known concrete scalar bindings before recursively
+    // instantiating nested calls. Otherwise same(id(7), u64_value)
+    // eagerly commits id<i64> before discovering T is u64.
+    let mut hints=HashMap::<String,String>::new();
+    if let Some(template)=&template{
+     if let (Some(expected),Some(output))=(expected,&template.output){
+      if template.type_params.contains(&output.name){
+       hints.insert(output.name.clone(),expected.into());
+      }
+     }
+     for (parameter,arg) in template.params.iter().zip(arguments.iter()){
+      if matches!(arg,Expr::Integer(n) if *n>=0){continue;}
+      if template.type_params.contains(&parameter.ty.name){
+       if let Some(known)=self.infer(arg,locals){
+        if let Some(old)=hints.insert(parameter.ty.name.clone(),known.clone()){
+         if old!=known{return fail(format!(
+          "conflicting contextual type for generic parameter {}",parameter.ty.name
+         ));}
+        }
+       }
+      }
+     }
+    }
     let mut args=Vec::with_capacity(arguments.len());
     for (index,arg) in arguments.iter().enumerate(){
      let arg_expected=if let Some(template)=&template{
       template.params.get(index).and_then(|p|{
-       if let Some(output)=&template.output{
-        if output.name==p.ty.name && template.type_params.contains(&p.ty.name){
-         return expected;
-        }
+       if template.type_params.contains(&p.ty.name){
+        return hints.get(&p.ty.name).map(String::as_str);
        }
        if scalar(&p.ty.name){Some(p.ty.name.as_str())}else{None}
       })
@@ -494,6 +515,19 @@ mod tests{
   assert!(!result.items.iter().any(|item|matches!(item,
    Item::Function(f) if f.name=="__ucell_mono_id__i64"
   )));
+ }
+ #[test]
+ fn outer_concrete_generic_argument_guides_nested_template_expansion(){
+  let source="fn id<T>(x:T)->T{return x;} \
+    fn same<T>(a:T,b:T)->T{return a;} \
+    fn f(x:u64)->u64{return same(id(7),x);}";
+  let result=specialize(&parse(source).unwrap()).unwrap();
+  let names=result.items.iter().filter_map(|item|match item{
+   Item::Function(f)=>Some(f.name.as_str()),_=>None
+  }).collect::<Vec<_>>();
+  assert!(names.contains(&"__ucell_mono_id__u64"));
+  assert!(names.contains(&"__ucell_mono_same__u64"));
+  assert!(!names.contains(&"__ucell_mono_id__i64"));
  }
  #[test]
  fn generic_inference_is_not_biased_by_positive_literal_parameter_order(){
