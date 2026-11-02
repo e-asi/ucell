@@ -19,6 +19,8 @@ pub enum UpgradeError {
     WrongVersion,
     InvalidPhase,
     UnknownVersion,
+    DuplicateVersion,
+    RetentionLimit,
     MigrationRejected,
     HandlerPanicked,
     MigrationPanicked,
@@ -31,10 +33,14 @@ pub struct UpgradeCoordinator {
     registry: Arc<CodeRegistry>,
     phase: Mutex<ReleasePhase>,
     target: Mutex<Option<u64>>,
+    // Pin the former default until commit/rollback; registry.reclaim()
+    // must not unload its native image during a pending migration.
+    previous: Mutex<Option<Arc<CodeImage>>>,
 }
 impl UpgradeCoordinator {
     pub fn new(registry: Arc<CodeRegistry>) -> Self {
-        Self { registry, phase: Mutex::new(ReleasePhase::Discovered), target: Mutex::new(None) }
+        Self { registry, phase: Mutex::new(ReleasePhase::Discovered),
+            target: Mutex::new(None), previous: Mutex::new(None) }
     }
     pub fn phase(&self) -> ReleasePhase { *lock(&self.phase) }
     /// Verification of signed input MUST be performed by the ARB verifier
@@ -44,15 +50,24 @@ impl UpgradeCoordinator {
         if !matches!(*phase, ReleasePhase::Discovered | ReleasePhase::Committed | ReleasePhase::Aborted) {
             return Err(UpgradeError::InvalidPhase);
         }
-        self.registry.stage(image).map_err(|_| UpgradeError::UnknownVersion)?;
+        let version = image.version;
+        self.registry.stage(image).map_err(|err| match err {
+            RegistryError::Duplicate => UpgradeError::DuplicateVersion,
+            RegistryError::RetentionLimit => UpgradeError::RetentionLimit,
+            RegistryError::Unknown => UpgradeError::UnknownVersion,
+        })?;
+        *lock(&self.target) = Some(version);
         *phase = ReleasePhase::Prepared;
         Ok(())
     }
     pub fn preflight(&self, version: u64) -> Result<(), UpgradeError> {
         let mut phase = lock(&self.phase);
         if *phase != ReleasePhase::Prepared { return Err(UpgradeError::InvalidPhase); }
+        // Only the image staged by this coordinator can be selected.
+        if *lock(&self.target) != Some(version) {
+            return Err(UpgradeError::WrongVersion);
+        }
         self.registry.pin(version).map_err(|_| UpgradeError::UnknownVersion)?;
-        *lock(&self.target) = Some(version);
         *phase = ReleasePhase::Preflight;
         Ok(())
     }
@@ -60,7 +75,10 @@ impl UpgradeCoordinator {
         let mut phase = lock(&self.phase);
         if *phase != ReleasePhase::Preflight { return Err(UpgradeError::InvalidPhase); }
         let version = (*lock(&self.target)).ok_or(UpgradeError::UnknownVersion)?;
+        let former = self.registry.active();
+        if former.version == version { return Err(UpgradeError::WrongVersion); }
         let current = self.registry.activate(version).map_err(|_| UpgradeError::UnknownVersion)?;
+        *lock(&self.previous) = Some(former);
         *phase = ReleasePhase::Active;
         Ok(current)
     }
@@ -70,11 +88,25 @@ impl UpgradeCoordinator {
         *phase = ReleasePhase::Migrating;
         Ok(())
     }
-    /// Caller supplies migration completion and health gate; neither is
-    /// inferred from this API. External side effects are not rolled back.
+    /// Only the registry's DEFAULT native image is rolled back when the
+    /// health gate fails. Actors already migrated to the newer image are
+    /// NOT automatically rolled back; callers must coordinate their own
+    /// shadow-state migration barrier before declaring a release healthy.
+    /// External side effects are never rolled back by this method.
     pub fn commit(&self, healthy: bool) -> Result<(), UpgradeError> {
         let mut phase = lock(&self.phase);
         if *phase != ReleasePhase::Migrating { return Err(UpgradeError::InvalidPhase); }
+        if !healthy {
+            let old = lock(&self.previous);
+            let previous = old.as_ref().ok_or(UpgradeError::UnknownVersion)?;
+            self.registry.activate(previous.version)
+                .map_err(|_| UpgradeError::UnknownVersion)?;
+        }
+        // Preserve old image guards throughout the activation transition.
+        // No versioned native destructor runs under the coordinator lock:
+        // the registry still owns the previously active image.
+        *lock(&self.previous) = None;
+        *lock(&self.target) = None;
         *phase = if healthy { ReleasePhase::Committed } else { ReleasePhase::Aborted };
         Ok(())
     }
@@ -122,7 +154,13 @@ impl VersionedCell {
         -> Result<(), UpgradeError>
     where F: FnOnce(&Value) -> Result<Value, UpgradeError> {
         let mut inner = lock(&self.inner);
-        if target.version == inner.code.version { return Ok(()); }
+        if target.version == inner.code.version {
+            return if target.release_id == inner.code.release_id && schema == inner.schema {
+                Ok(())
+            } else {
+                Err(UpgradeError::WrongVersion)
+            };
+        }
         if schema.version != target.state_schema || schema.type_id != inner.schema.type_id {
             return Err(UpgradeError::WrongVersion);
         }
@@ -135,7 +173,9 @@ impl VersionedCell {
         let old_image = std::mem::replace(&mut inner.code, target);
         let old_state = std::mem::replace(&mut inner.state, new_value);
         inner.schema = schema;
-        // Old data is plain canonical data, so it has no guest drop glue.
+        // A native library unload / keepalive destructor may re-enter the
+        // cell. It must never run while holding its state mutex.
+        drop(inner);
         drop(old_state);
         drop(old_image);
         Ok(())
@@ -147,11 +187,21 @@ impl VersionedCell {
         if schema.type_id != inner.schema.type_id || schema.version != target.state_schema {
             return Err(UpgradeError::WrongVersion);
         }
+        if target.version == inner.code.version {
+            return if target.release_id == inner.code.release_id && schema == inner.schema {
+                Ok(())
+            } else {
+                Err(UpgradeError::WrongVersion)
+            };
+        }
         let state = inner.schema.adapt(&schema, &inner.state)?;
         schema.validate(&state)?;
-        inner.state = state;
+        let old_state = std::mem::replace(&mut inner.state, state);
         inner.schema = schema;
-        inner.code = target;
+        let old_image = std::mem::replace(&mut inner.code, target);
+        drop(inner);
+        drop(old_state);
+        drop(old_image);
         Ok(())
     }
 }
@@ -167,6 +217,48 @@ mod tests {
             fields.push(Field { id: 2, name: "energy".into(), kind: Kind::U64, default: Some(Value::U64(100)) });
         }
         Schema { type_id: 15, version, fields }
+    }
+    #[test]
+    fn failed_health_check_restores_previous_default_and_keeps_version_pinned() {
+        let registry = Arc::new(CodeRegistry::new(
+            CodeImage::new(1, [1; 32], 1, ()), 2).unwrap());
+        let coordinator = UpgradeCoordinator::new(Arc::clone(&registry));
+        coordinator.prepare_verified(CodeImage::new(2, [2; 32], 2, ())).unwrap();
+        assert_eq!(coordinator.preflight(1), Err(UpgradeError::WrongVersion));
+        coordinator.preflight(2).unwrap();
+        drop(coordinator.activate().unwrap());
+        // The registry cannot reclaim the former default during migration.
+        assert!(registry.reclaim().is_empty());
+        coordinator.start_migration().unwrap();
+        coordinator.commit(false).unwrap();
+        assert_eq!(coordinator.phase(), ReleasePhase::Aborted);
+        assert_eq!(registry.active().version, 1);
+        assert_eq!(registry.reclaim(), vec![2]);
+    }
+    #[test]
+    fn successful_health_check_keeps_new_default_and_releases_old_pin() {
+        let registry = Arc::new(CodeRegistry::new(
+            CodeImage::new(1, [1; 32], 1, ()), 2).unwrap());
+        let coordinator = UpgradeCoordinator::new(Arc::clone(&registry));
+        coordinator.prepare_verified(CodeImage::new(2, [2; 32], 2, ())).unwrap();
+        coordinator.preflight(2).unwrap();
+        drop(coordinator.activate().unwrap());
+        coordinator.start_migration().unwrap();
+        coordinator.commit(true).unwrap();
+        assert_eq!(registry.active().version, 2);
+        assert_eq!(registry.reclaim(), vec![1]);
+    }
+    #[test]
+    fn same_version_different_image_cannot_bypass_migration_validation() {
+        let v1 = Arc::new(CodeImage::new(1, [1; 32], 1, ()));
+        let cell = VersionedCell::new(v1, schema(1),
+            Value::Record(BTreeMap::from([(1, Value::I64(10))]))).unwrap();
+        let replacement = Arc::new(CodeImage::new(1, [9; 32], 1, ()));
+        assert_eq!(cell.migrate_additive(Arc::clone(&replacement), schema(1)),
+            Err(UpgradeError::WrongVersion));
+        assert_eq!(cell.migrate(replacement, schema(1), |_| Ok(Value::Null)),
+            Err(UpgradeError::WrongVersion));
+        assert_eq!(cell.version(), 1);
     }
     #[test]
     fn migration_preserves_gold_and_fails_atomically() {
