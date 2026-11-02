@@ -125,3 +125,61 @@ monitoring, renewal jitter/backoff and production health gating are
 still OPEN. The local monitor does NOT retroactively stop an
 already-dispatched native callback: the provider must independently
 fence stale owner epochs at its own commit point.
+
+
+## One shared Host lease scheduler (source milestone)
+
+`SharedLeaseScheduler<PgAuthority>` now replaces ad-hoc separate
+heartbeat loops for multiple Actor owners. It is a bounded
+round-robin registry of `Arc<LeaseSupervisor<PgAuthority>>` handles.
+The Host polls a configured budget of owners per control-plane
+turn; no thread is created for an individual Actor and database I/O
+does not hold the registry mutex.
+
+Register an Actor before exposing its provider Effect capability:
+
+```rust
+let scheduler = SharedLeaseScheduler::new(authority.clone(), 4096)?;
+let guarded = GuardedSqlActor::new_registered(
+    authority.clone(), &scheduler, owner,
+    Duration::from_secs(30), Duration::from_secs(5),
+)?;
+let events = scheduler.poll(128); // Host control-plane, not Actor worker
+```
+
+A second owner for the same stable ActorKey is rejected, including
+when the first owner has already failed. Explicitly call
+`scheduler.retire(old_owner)` before registering a newly claimed
+higher epoch. Retirement permanently fences the SAME Arc held by
+the old `GuardedSqlActor`; the old capability cannot revive after a
+transient PostgreSQL reconnection. A scheduler from a different
+`Arc<PgAuthority>` is rejected even if the database configuration
+strings happen to match.
+
+`FencedDurableTcpHost` is the source-level network integration:
+it only wraps an existing `DurableTcpService` if that service's
+durable gate owner exactly matches a registered lease handle.
+Each Host poll verifies that same lease and scheduler registration
+BEFORE allowing any bounded TCP admissions. On failure it shuts
+down the service's new network intake, permanently seals the local
+handle and returns an error. In-flight `IntentLogged` requests stay
+uncertain and must be reconciled under a new owner; it never
+replays callbacks.
+
+Production restrictions:
+- Drive the shared scheduler independently of incoming traffic;
+  do not block Erlang-like Actor worker threads on PostgreSQL.
+- `LeaseSupervisor` now requires TTL between 3 and 60 seconds and
+  tick intervals of at least 100 ms and at most TTL/3, avoiding
+  sub-millisecond rounding which would invalidate safety checks.
+- Registry capacity is bounded and ActorKey registration unique;
+  a slow PostgreSQL call still blocks that particular Host poll,
+  so real installations need a dedicated control-plane executor.
+- A Host network wrapper cannot stop an irreversible callback that
+  is already in flight. The EXTERNAL provider must independently
+  reject stale owner epochs at its own commit point.
+- The TCP listener remains unauthenticated without deployment-level
+  TLS, peer identity, authorization and ActorKey binding.
+- These source changes have NOT been compiled or exercised in real
+  multi-node, network partition, Windows/Linux or crash/failover
+  acceptance tests.
