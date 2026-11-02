@@ -767,3 +767,16 @@ regression **sources**, NOT a pass report.
 - New keywords `break` and `continue` are reserved by the parser's identifier consumer, including local and function binding names, not merely recognized in statement position.
 - Native Actor generator has explicit source regressions confirming generated inner-loop break/continue while keeping the existing per-loop execution-step budget. Scalar and tagged MIR regression sources cover nested loops, multiple early continues, break-exit Phi, and invalid loop control outside any while.
 - No tests, native LLVM verification, Cargo compilation, runtime execution, CI, memory sanitizer, or benchmark were run; all status entries are implementation-source claims only.
+
+
+## 2026-11-02 P0 ownership: live CFG joins, local borrow roots, cyclic move analysis (SOURCE ONLY)
+
+- `ucellc-ownership` now stops scanning unreachable code following `return/break/continue`. `if` and `match` join ONLY normally live branches; a terminated move no longer contaminates unrelated paths. Existing lexical locals are preserved at block exits but inner declarations cannot escape. Moving a value and reinitializing it before a subsequent read is represented as a real reinitialization, not an irreversible false move flag.
+- `LoopExits` collects `break` exit states and `continue` backedge states per innermost loop. The loop checker uses conservative monotone header/exit state joins and fixed-point re-analysis, catching a value moved on one iteration and used again on the next. Iteration work is bounded; insufficient convergence reports `OwnershipLoopAnalysisLimit` rather than granting safety.
+- Added a SHARED per-function `fuel` budget to prevent malicious nesting from multiplying per-loop fixed-point scans exponentially. Exhaustion reports `OwnershipAnalysisLimit` and compilation through the existing CLI safety checks is rejected.
+- Each borrow binding retains a conservative set of local source roots. Moving an owned root while referenced now reports `MoveWhileBorrowed`; overwriting it reports `AssignWhileBorrowed`. Aliases inherit roots; branch joins union possible roots. Outer bindings borrowing a shorter-lived local across ordinary block exit, break or continue report `EscapingLocalBorrow`.
+- Constant false `&&` / true `||` skip ownership scanning of unreachable RHS moves. Primitive scalar binary computations now classify Copy in the AST approximation.
+- Regressions committed for exiting/returning branches, nested break/continue moves, loop-carried reuse, full reinitializations, borrow alias chains, lexical expiry, borrow escape and total analysis budget; **tests were NOT run**.
+- Confirmed `ucellc-cli::program` and `project_program` already call HIR, effects and ownership checks on the specialized linked AST; this analysis is connected to the front-end build paths.
+- Added `docs/ownership-flow-p0.md` for transfer rules, known limits and future typed-MIR work.
+- IMPORTANT: This remains a conservative AST checker, NOT a fully sound, field-sensitive/nonlexical Rust-style borrow checker. Full typed ownership regions, recursive reference provenance, native FFI alias safety and Send/Sync proof still remain. No Cargo, LLVM validation, native execution, CI or benchmark performed. Only `feature/runtime-s0` updated, no SQL or Postgres core dependency introduced.
