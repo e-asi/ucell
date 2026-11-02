@@ -227,6 +227,16 @@ key. Journal hash chaining is tamper-evidence against accidental
 corruption, not a MAC or filesystem rollback defense. A trusted
 external sequence floor and secure journal storage remain required.
 
+Operator recovery should use
+`DurableActorRoutePump::pending_reconciliation_page(after_request_id, limit)`
+(or the equivalent method on `DurableWireGate`) instead of gathering
+all pending entries. It returns original `ReconciliationContext`
+values sorted by the exclusive `request_id` cursor and restricted to
+the gate's stable ActorKey. A page holds at most 512 results, so
+memory scales with the page, although scanning the current in-memory
+journal index is still O(total entries) per page. Concurrent writes
+mean this is an operational cursor, not a snapshot-isolated transaction.
+
 This stage adds source fixtures for the replay/uncertain lookup,
 saturated execution admission, malformed/conflicting request rejection
 and verified reconciliation after a journal reopen. The fixtures were
