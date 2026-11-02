@@ -104,6 +104,63 @@ impl Writer{
     self.checked_arithmetic(&format!("{prefix}{operation}"),
      *dest,&reg(*left),&reg(*right));
    }
+   Op::Divide{dest,left,right}|Op::Remainder{dest,left,right}=>{
+    let Kind::Scalar(source_ty)=kind(*dest)? else{
+     return fail("integer division destination not scalar");
+    };
+    // LLVM sdiv/srem/udiv/urem are poison for division by zero,
+    // and signed min/-1 overflows. Always guard before emitting
+    // the native operation, rather than trusting a runtime trap.
+    let zero=self.temp();
+    self.line(format!("{zero} = icmp eq i64 {}, 0",reg(*right)));
+    self.check_or_trap(&zero);
+    if source_ty==Scalar::I64{
+     let minimum=self.temp();
+     self.line(format!(
+      "{minimum} = icmp eq i64 {}, -9223372036854775808",reg(*left)
+     ));
+     let negative_one=self.temp();
+     self.line(format!(
+      "{negative_one} = icmp eq i64 {}, -1",reg(*right)
+     ));
+     let overflow=self.temp();
+     self.line(format!(
+      "{overflow} = and i1 {minimum}, {negative_one}"
+     ));
+     self.check_or_trap(&overflow);
+    }
+    let op=match (matches!(op,Op::Remainder{..}),source_ty){
+     (false,Scalar::I64)=>"sdiv",
+     (false,Scalar::U64)=>"udiv",
+     (true,Scalar::I64)=>"srem",
+     (true,Scalar::U64)=>"urem",
+     _=>return fail("integer division requires i64/u64"),
+    };
+    self.line(format!(
+     "{} = {op} i64 {}, {}",reg(*dest),reg(*left),reg(*right)
+    ));
+   }
+   Op::Less{dest,left,right}|Op::LessEqual{dest,left,right}|
+   Op::Greater{dest,left,right}|Op::GreaterEqual{dest,left,right}=>{
+    let Kind::Scalar(source_ty)=kind(*left)? else{
+     return fail("integer ordering source not scalar");
+    };
+    let prefix=match source_ty{
+     Scalar::I64=>"s",Scalar::U64=>"u",
+     Scalar::Bool=>return fail("boolean ordering is unsupported"),
+    };
+    let order=match op{
+     Op::Less{..}=>"lt",
+     Op::LessEqual{..}=>"le",
+     Op::Greater{..}=>"gt",
+     Op::GreaterEqual{..}=>"ge",
+     _=>unreachable!(),
+    };
+    self.line(format!(
+     "{} = icmp {prefix}{order} i64 {}, {}",
+     reg(*dest),reg(*left),reg(*right)
+    ));
+   }
    Op::Equal{dest,left,right}|Op::NotEqual{dest,left,right}=>{
     let Kind::Scalar(source_ty)=kind(*left)? else{
      return fail("tagged comparison source not scalar");
@@ -295,6 +352,30 @@ pub fn emit_ir(program:&Program)->Result<String>{
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn guarded_division_and_remainder_emit_preconditions_before_llvm_ops(){
+  let src=
+   "fn div(a:i64,b:i64)->i64{return a/b;} \
+    fn rem(a:u64,b:u64)->u64{return a%b;} \
+    fn main()->Result<i64,bool>{return Ok(div(10,2));}";
+  let ir=emit_ir(&parse(src).unwrap()).unwrap();
+  assert!(ir.contains("icmp eq i64"));
+  assert!(ir.contains("icmp eq i64 %r0, -9223372036854775808"));
+  assert!(ir.contains("sdiv i64"));
+  assert!(ir.contains("urem i64"));
+  assert!(ir.contains("call void @llvm.trap()"));
+ }
+ #[test]
+ fn native_ordering_emits_signed_or_unsigned_comparisons(){
+  let src=
+   "fn lower(a:u64,b:u64)->bool{return a<b;} \
+    fn higher(a:i64,b:i64)->bool{return a>=b;} \
+    fn main()->Option<i64>{if lower(1,2){return Some(3);} \
+    return None();}";
+  let ir=emit_ir(&parse(src).unwrap()).unwrap();
+  assert!(ir.contains("icmp ult i64"));
+  assert!(ir.contains("icmp sge i64"));
+ }
  #[test]
  fn scalar_match_inside_result_return_uses_real_llvm_branches(){
   let source=
