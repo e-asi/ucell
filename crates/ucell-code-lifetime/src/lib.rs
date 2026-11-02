@@ -31,7 +31,7 @@ impl CodeImage {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum RegistryError { Duplicate, Unknown, RetentionLimit }
+pub enum RegistryError { Duplicate, Unknown, RetentionLimit, ActiveChanged }
 
 struct RegistryState {
     active: u64,
@@ -69,6 +69,19 @@ impl CodeRegistry {
         if !state.entries.contains_key(&version) { return Err(RegistryError::Unknown); }
         state.active = version;
         Ok(Arc::clone(state.entries.get(&version).expect("checked")))
+    }
+    /// Compare-and-activate under ONE registry mutex. Callers coordinating
+    /// hot upgrades must use this rather than a separate active()/activate()
+    /// pair, otherwise a concurrent publisher can be overwritten.
+    /// The returned Arc pins the new native code across caller handoff.
+    pub fn activate_if_active(
+        &self, expected_active: u64, version: u64,
+    ) -> Result<Arc<CodeImage>, RegistryError> {
+        let mut state = lock(&self.state);
+        if state.active != expected_active { return Err(RegistryError::ActiveChanged); }
+        let next = state.entries.get(&version).cloned().ok_or(RegistryError::Unknown)?;
+        state.active = version;
+        Ok(next)
     }
     /// Reclaims only images whose sole remaining reference is the registry.
     /// This DOES NOT prove safety for untracked native callbacks or raw FFI
@@ -120,6 +133,19 @@ mod tests {
         registry.stage(image(2)).unwrap();
         drop(registry.activate(2).unwrap());
         assert_eq!(registry.reclaim(),vec![1]);
+    }
+    #[test]
+    fn compare_and_activate_never_overwrites_a_newer_default() {
+        let registry = CodeRegistry::new(image(1), 3).unwrap();
+        registry.stage(image(2)).unwrap();
+        registry.stage(image(3)).unwrap();
+        let old = registry.active();
+        drop(registry.activate_if_active(1, 2).unwrap());
+        assert_eq!(registry.activate_if_active(old.version, 3),
+            Err(RegistryError::ActiveChanged));
+        assert_eq!(registry.active().version, 2);
+        drop(registry.activate_if_active(2, 3).unwrap());
+        assert_eq!(registry.active().version, 3);
     }
     #[test]
     fn active_and_execution_guards() {
