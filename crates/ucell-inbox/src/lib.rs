@@ -5,7 +5,7 @@
 use std::collections::{HashMap,BinaryHeap};
 use std::fs::{File,OpenOptions};
 use std::io::{self,Read,Seek,SeekFrom,Write};
-use std::path::Path;
+use std::path::{Path,PathBuf};
 pub mod checkpoint;
 pub use checkpoint::{CheckpointMetadata,CheckpointAnchor};
 pub mod owner_fence;
@@ -93,6 +93,7 @@ fn admission(entry:&Entry)->Admission{
 }
 struct JournalState{
  file:File,
+ path:PathBuf,
  entries:HashMap<RequestKey,Entry>,
  last_digest:[u8;32],
  sequence:u64,
@@ -265,7 +266,7 @@ impl DurableInbox{
   }
   if sequence<min_sequence{return Err(Error::Rollback);}
   Ok(Self{inner:Mutex::new(JournalState{
-   file,entries,last_digest:previous,sequence,size:bytes.len(),
+   file,path:path.to_path_buf(),entries,last_digest:previous,sequence,size:bytes.len(),
    poisoned:false,sealed:false
   }),owner_fence:None})
  }
@@ -565,6 +566,7 @@ impl DurableInbox{
   // local cutover linearization point. Existing Arc owners never
   // need to replace DurableInbox, and old file lock is released.
   journal.file=target;
+  journal.path=destination.to_path_buf();
   journal.size=metadata.bytes;
   journal.last_digest=metadata.checkpoint_tip;
   Ok(metadata)
@@ -583,7 +585,8 @@ impl DurableInbox{
   current.validate()?;
   if current.owner!=owner||
      current.generation.checked_add(1)!=Some(next_generation)||
-     current.path==destination{
+     current.path==destination||
+     current.path!=self.active_segment_path()?{
    return Err(Error::Fenced);
   }
   self.rotate_online(destination,|old,metadata|{
@@ -591,12 +594,21 @@ impl DurableInbox{
    let next=ActiveSegment{
     owner,generation:next_generation,path:destination.to_path_buf(),
     anchor:metadata.anchor(),min_sequence:metadata.source_sequence,
-    exact_head:Some(JournalHead{
-     sequence:metadata.source_sequence,tip:metadata.checkpoint_tip
-    }),
+    // Future transitions can append immediately after this CAS;
+    // an exact head is valid only if the external authority ALSO
+    // publishes it after each subsequent committed transition.
+    exact_head:None,
    };
    authority.publish_rotation(owner,old,&next)
   })
+ }
+ /// Report the writer's current segment path only while its owner
+ /// epoch is verified. An external authority must select this same
+ /// path during recovery; file mtimes are never evidence of ownership.
+ pub fn active_segment_path(&self)->Result<PathBuf,Error>{
+  let mut journal=lock(&self.inner);
+  self.check_owner(&mut journal,None)?;
+  Ok(journal.path.clone())
  }
  /// Guarded threshold check. Calling rotate_online under high load
  /// pauses journal operations at its mutex; it is not a lock-free
