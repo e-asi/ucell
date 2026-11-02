@@ -2653,3 +2653,51 @@ This milestone is NOT a verified or production-ready implementation.
   compaction and historical retention; generic `.cer` Actor async
   transaction CFG, exception handling and type/ownership integration;
   native source-to-binary provenance and signed release validation.
+
+
+## Dedicated Host lease control plane + conservative expiry and Actor assignment guard (SOURCE ONLY)
+
+- Continued exclusively on branch `feature/runtime-s0`; main untouched.
+  Per source-first instruction, NO compilation, tests, CI, PostgreSQL
+  integration, platform power-loss verification, or benchmarks ran.
+- New `ucell-postgres-authority::LeaseControlPlane<A>` encapsulates
+  ONE Host-level lease worker, not per-Actor threads. Bounded
+  1-command queue coalesces repeated poll requests and never
+  blocks the caller; a bounded 2-batch report channel may drop
+  telemetry without changing the original owner lease safety state.
+  A worker/connection failure causes next request to fail closed.
+  Explicit shutdown fences all registered leases and closes channel
+  without waiting for a potentially wedged PostgreSQL query.
+- `LeaseSupervisor::new` now performs an initial authoritative
+  RENEWAL, because a SELECT/verify alone cannot establish remaining
+  lease duration. Each renewal calculates a conservative local
+  `Instant` deadline measured BEFORE the SQL request and subtracts
+  an interval margin. Pure verification never extends deadline.
+  `check_local` is zero-database-call Actor/TCP preflight and
+  permanently revokes overdue leases; stale database replies never
+  revive them. Mock tests cover deterministic expiry without sleep.
+- `SharedLeaseScheduler` now binds in-flight checks to exact full
+  `OwnerEpoch` so an obsolete polling completion after a new epoch
+  is registered cannot clear its in-flight marker. Registration
+  also rejects an expired but not-yet-polled lease.
+- `FencedDurableTcpHost::poll_controlled` uses the control-plane
+  nonblocking poll request, exact registered shared lease Arc and
+  local monotonic safety deadline before intake. On stale/worker
+  failure, stops admitting and seals the local owner. This only
+  avoids the synchronous PG OWNER-LEASE read; the underlying
+  durable journal fsync/PG head-CAS, HTTP/TCP reactor and SQL
+  Provider transaction remain synchronous and need separate I/O
+  execution to avoid Actor worker stalls.
+- `ucellc-native-async::actor_llvm` blocks grouped lvalue
+  `(state.field)+=...` that would otherwise be rewritten to a
+  mutable snapshot variable without a signed StateTicket CAS.
+  Added source-only negative regression fixture.
+- Documentation updated in
+  `docs/ucell-provider-sql-reconciliation.md`,
+  `docs/implementation-status.md`; source tests unexecuted.
+- OPEN: real Host service scheduler integration and bounded async
+  durable I/O/PG execution, network partition and misordered
+  deadline/failover tests, Windows/Linux abrupt power loss, provider
+  epoch-at-commit enforcement outside PostgreSQL, full online
+  segmented log retention, generic .cer async CFG and signed
+  binary build provenance.
