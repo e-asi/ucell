@@ -20,6 +20,16 @@ use super::{
  TcpCompletion,DurableIngressError,
 };
 
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct DurableTcpStats{
+ pub admitted:u64,
+ pub replayed:u64,
+ pub uncertain:u64,
+ pub rejected:u64,
+ pub capacity_deferrals:u64,
+ pub completed:u64,
+ pub tcp_write_retries:u64,
+}
 pub enum DurableTcpEvent{
  /// An admission, replay attempt or definite unresolved request.
  Admission(TcpAdmission),
@@ -38,6 +48,7 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
  inbox:Arc<RoutedWireInbox>,
  bridge:DurableTcpBridge<'a,F>,
  held:Option<RoutedWire>,
+ stats:DurableTcpStats,
 }
 impl<'a,F> DurableTcpService<'a,F>
 where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
@@ -56,7 +67,8 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
    runtime,address,Arc::clone(&inbox),limits
   )?;
   Ok(Self{
-   server,inbox,bridge:DurableTcpBridge::new(pump),held:None
+   server,inbox,bridge:DurableTcpBridge::new(pump),
+   held:None,stats:DurableTcpStats::default()
   })
  }
  pub fn local_addr(&self)->SocketAddr{self.server.local_addr()}
@@ -65,6 +77,7 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
  pub fn active_execution(&self)->usize{self.bridge.pending()}
  pub fn blocked_on_execution_capacity(&self)->bool{self.held.is_some()}
  pub fn last_network_error(&self)->Option<String>{self.server.last_error()}
+ pub fn stats(&self)->DurableTcpStats{self.stats}
  /// Poll completed durable results FIRST to free execution capacity;
  /// then admit at most max_admissions new requests in FIFO order.
  /// An ActorMailbox Full error retains its original message in held,
@@ -73,22 +86,53 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
  pub fn poll(
   &mut self,max_completions:usize,max_admissions:usize
  )->Vec<DurableTcpEvent>{
-  let mut events=self.bridge.poll(max_completions).into_iter()
-   .map(DurableTcpEvent::Completion).collect::<Vec<_>>();
+  let mut events=Vec::new();
+  for completed in self.bridge.poll(max_completions){
+   match &completed{
+    TcpCompletion::Replied{write,..}=>{
+     self.stats.completed=self.stats.completed.saturating_add(1);
+     if matches!(write,super::TcpWrite::Retry{..}){
+      self.stats.tcp_write_retries=self.stats.tcp_write_retries.saturating_add(1);
+     }
+    }
+    TcpCompletion::Uncertain{..}=>{
+     self.stats.uncertain=self.stats.uncertain.saturating_add(1);
+    }
+   }
+   events.push(DurableTcpEvent::Completion(completed));
+  }
   for _ in 0..max_admissions{
    let routed=match self.held.take().or_else(||self.inbox.pop()){
     Some(routed)=>routed,
     None=>break,
    };
    match self.bridge.admit(routed){
-    Ok(admission)=>events.push(DurableTcpEvent::Admission(admission)),
+    Ok(admission)=>{
+     match &admission{
+      TcpAdmission::Admitted{..}=>{
+       self.stats.admitted=self.stats.admitted.saturating_add(1);
+      }
+      TcpAdmission::Replay{write,..}=>{
+       self.stats.replayed=self.stats.replayed.saturating_add(1);
+       if matches!(write,super::TcpWrite::Retry{..}){
+        self.stats.tcp_write_retries=self.stats.tcp_write_retries.saturating_add(1);
+       }
+      }
+      TcpAdmission::Uncertain{..}=>{
+       self.stats.uncertain=self.stats.uncertain.saturating_add(1);
+      }
+     }
+     events.push(DurableTcpEvent::Admission(admission));
+    },
     Err(rejected)=>{
      if matches!(rejected.reason,DurableIngressError::Full){
       // Exactly one owned request is retained; it has not crossed
       // the dispatch intent boundary and is safe to try again.
       self.held=Some(rejected.original);
+      self.stats.capacity_deferrals=self.stats.capacity_deferrals.saturating_add(1);
       break;
      }
+     self.stats.rejected=self.stats.rejected.saturating_add(1);
      events.push(DurableTcpEvent::Rejected(rejected));
     }
    }
@@ -256,6 +300,11 @@ mod tests{
   }
   assert_eq!(read_reply(&mut second),original);
   assert_eq!(calls.load(Ordering::Relaxed),1);
+  let stats=service.stats();
+  assert_eq!(stats.admitted,1);
+  assert_eq!(stats.completed,1);
+  assert_eq!(stats.replayed,1);
+  assert_eq!(stats.tcp_write_retries,0);
   service.shutdown();
   drop(service);
   effects.shutdown();
