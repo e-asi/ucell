@@ -1,0 +1,156 @@
+# Durable inbox orphan-tail audit and controlled recovery
+
+**Status:** source-only prototype, not compiled or tested. This is
+NOT an automatic crash repair mechanism. Target branch:
+`feature/runtime-s0`.
+
+## The uncertain fsync-to-CAS interval
+
+A strongly bound `DurableInbox` uses two durability barriers:
+
+1. Append and `sync_all` the canonical hash-chained local record.
+2. Publish the new exact `(sequence,digest)` and independent rollback
+   floor through `SegmentAuthority::publish_head`, guarded by the
+   owner's lease/epoch, active generation and previous exact head.
+
+The Host receives success **only** after step 2 succeeds. If the
+client loses the PostgreSQL response to step 2, the local segment
+may be one record ahead of the authority. The original writer poisons
+itself, does not acknowledge the operation, and stops accepting or
+replaying work.
+
+Never 'fix' this by automatically truncating the file, ignoring a
+higher sequence, advancing the authority to an arbitrary local tip,
+or re-running an `IntentLogged` Effect. An external Effect may have
+happened before a committed response was logged.
+
+## Read-only forensics
+
+```rust
+use ucell_inbox::{DurableInbox,TailStatus};
+
+let audit=DurableInbox::inspect_authoritative_tail(
+    owner, authority.as_ref()
+)?;
+match audit.status {
+    TailStatus::Aligned => { /* exact independent head matches */ }
+    TailStatus::UnanchoredTail => {
+        // A valid local prefix matches the authority, but local
+        // records after that point have NOT been attested.
+        // audit.examples gives at most 64 original record IDs/phases.
+        // audit.unanchored_records gives the exact total count.
+    }
+    TailStatus::AuthorityAhead => {
+        // Missing local records / rollback: DO NOT activate this file.
+    }
+    TailStatus::Divergent => {
+        // Hash substitution/fork at the authority's sequence.
+        // DO NOT adopt local records.
+    }
+}
+```
+
+The forensic reader locks the existing authority-selected segment
+without creating missing files. It first validates all existing
+checkpoint/append records and their phases, re-reads the complete
+file while the OS lock is held, verifies each tail digest and sequence,
+and compares the hash at the independently attested exact sequence.
+It rechecks the external owner and entire ActiveSegment after
+reading. It never exposes a writer or modifies the authority.
+
+`Aligned` means an exact head match, not necessarily that the
+provider's external Effect already succeeded: `IntentLogged` is
+still unresolved.
+
+## Optional operator-approved single-record adoption
+
+Only one complete, valid appended record is eligible for the
+current provisional API. Any mismatch, missing anchor, invalid
+checksum, altered generation, additional records, or nonexistent
+external owner is a hard rejection.
+
+```rust
+let recovered = DurableInbox::adopt_single_tail_from_authority(
+    owner,
+    authority.clone(),
+    |audit| {
+        // Real operators must review request identity, phase, effect
+        // outcome evidence and operational change/incident context.
+        // Returning Ok is explicit approval, not proof that an
+        // external Effect did/did not occur.
+        assert_eq!(audit.unanchored_records, 1);
+        Ok(())
+    },
+)?;
+```
+
+The reader keeps the original exclusive file lock from inspection
+through `sync_all`, independent authority revalidation and the
+single-step CAS from the trusted external exact head to the verified
+orphan's exact head. No additional ordinary journal append is
+performed during adoption. It then discards the read-only instance
+and opens a fresh fully fenced writer using the new authoritative
+head. A crash between CAS and reopening is recoverable by ordinary
+exact-head startup.
+
+The operation may encounter another ambiguous CAS result. In that
+case it does **not** guess success; inspect and reconcile again under
+an authorized owner epoch. Never ignore the original response error.
+
+Preserved phase semantics:
+
+| Original tail phase | After explicit adoption |
+|---|---|
+| `Prepared` | Prepared; no native Effect execution implied |
+| `IntentLogged` | Uncertain; requires provider evidence, never auto-reexecute |
+| `Committed` | Committed original response bytes, never recalculate them |
+
+There is no permissive batch-adoption API. Multiple unanchored
+records, an independently attested head ahead of local storage or a
+divergent chain all require separate incident investigation and
+recovery design. Forensic logs must not expose request frames or
+sensitive response payloads to broad telemetry.
+
+## Host-triggered managed rotation
+
+`DurableInbox::rotate_if_needed_managed(threshold,
+successor_path,&authority)` is a **one-shot Host poll**. It does
+not create a worker, timer, storage cleanup loop or background task.
+
+It refuses invalid thresholds and requires an attached owner +
+active SegmentAuthority. Below threshold it returns
+`RotationDecision::BelowThreshold`. Above threshold, it estimates
+a full retained-state checkpoint; if savings are less than 4096
+bytes it returns `RotationDecision::NoSpaceBenefit`, avoiding an
+unbounded sequence of almost-identical files. Otherwise it
+uses the existing managed generation CAS/anchor publication path
+and returns `RotationDecision::Rotated(metadata)`.
+
+The Host chooses a new, absolute, private destination path. The
+successor is opened using create_new semantics. Never infer a
+destination from an untrusted network request. Existing logs
+are never deleted, and the full dedup/uncertain/committed history is
+retained. If the full state grows to the 64 MiB file cap, rotation
+cannot magically reduce it: a separate retention policy with
+independent proof and request expiration protocol is required.
+
+## Still required for a production release
+
+- Real Rust compilation and test runs, disabled until the user's
+  source-first implementation pass finishes.
+- Fault injection for PostgreSQL ambiguous commit responses,
+  OS kill/power loss between every barrier, Windows/Linux fsync
+  and directory entry durability, and concurrent lease failover.
+- Strong cross-node file sharing/replication and independently
+  durable PostgreSQL WAL/failover.
+- Authentic external provider idempotency/epoch-at-commit checks,
+  durable evidence for reconciliation of `IntentLogged` Effects.
+- Prove that real Hosts keep request/reply admission blocked during
+  unresolved audit states, and cannot re-execute an uncertain Effect.
+- Bound tail inspection I/O and operator approval latency under
+  high concurrent load, as well as limits for retained unique keys.
+- Design a separate multi-record evidence-driven incident recovery
+  protocol; do NOT weaken this single-record guard for convenience.
+
+References: `docs/durable-inbox-online-rotation.md` and
+`docs/ucell-postgres-authority.md`.
