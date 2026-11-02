@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::{Duration,SystemTime,UNIX_EPOCH};
 use postgres::{Client,NoTls};
  use ucell_inbox::{ActorKey,DurableInbox};
-use ucell_postgres_authority::{PgAuthority,SqlOnceResult};
+use ucell_postgres_authority::{
+ PgAuthority,SqlOnceResult,SharedLeaseScheduler,LeasePollOutcome
+};
 use ucell_provider_sql::{GuardedSqlActor,Error};
 use ucell_release::durable_wire_gate::{
  DurableWireGate,WireGateAdmission
@@ -56,11 +58,18 @@ fn completed_same_database_effect_is_reconciled_without_reexecution(){
   value:Value::U64(80),
  };
  let packet=ucell_wire::response::encode(&response).unwrap();
- let bridge=GuardedSqlActor::new(
-  authority.clone(),owner,
+ let scheduler=SharedLeaseScheduler::new(
+  authority.clone(),16
+ ).unwrap();
+ let bridge=GuardedSqlActor::new_registered(
+  authority.clone(),&scheduler,owner,
   Duration::from_secs(30),Duration::from_secs(5)
  ).unwrap();
- assert!(!bridge.heartbeat().unwrap());
+ let report=scheduler.poll(1);
+ assert_eq!(report.len(),1);
+ assert_eq!(report[0].owner,owner);
+ assert_eq!(report[0].outcome,LeasePollOutcome::Healthy);
+ assert!(!bridge.is_fenced());
  assert!(matches!(bridge.execute_wire_once(
   &gate,&wire,[9;32],|transaction|{
    // Application SQL runs inside the fenced owner-row transaction.
@@ -82,6 +91,11 @@ fn completed_same_database_effect_is_reconciled_without_reexecution(){
  assert!(matches!(bridge.reconcile(
   &gate,&wire
  ),Err(Error::NotUncertain)));
+ assert!(scheduler.retire(owner));
+ assert!(bridge.is_fenced());
+ assert!(bridge.execute_wire_once(
+  &gate,&wire,[9;32],|_|panic!("retired owner must not execute SQL")
+ ).is_err());
  drop(gate);
  authority.release(owner).unwrap();
  std::fs::remove_file(path).unwrap();
