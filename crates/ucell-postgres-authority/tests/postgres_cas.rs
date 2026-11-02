@@ -93,6 +93,34 @@ fn postgresql_fences_old_epoch_and_advances_exact_head_across_rotation(){
  ).is_err());
  authority.renew(owner,Duration::from_secs(20)).unwrap();
  authority.verify_current(owner).unwrap();
+ let request=ucell_inbox::RequestKey{actor,request_id:271};
+ let first=authority.execute_once_sql(
+  owner,request,[71;32],[99;32],|transaction|{
+   let row=transaction.query_one("SELECT 71::bigint AS stored",&[])
+    .map_err(|error|ucell_inbox::Error::Io(
+     std::io::Error::other(error)
+    ))?;
+   let n:i64=row.get("stored");
+   Ok(n.to_le_bytes().to_vec())
+  }
+ ).unwrap();
+ assert!(matches!(first,
+  ucell_postgres_authority::SqlOnceResult::Executed(_)));
+ let cached=authority.execute_once_sql(
+  owner,request,[71;32],[99;32],|_|panic!(
+   "idempotent replay must not invoke SQL side-effect callback"
+  )
+ ).unwrap();
+ assert!(matches!(cached,
+  ucell_postgres_authority::SqlOnceResult::Replayed(_)));
+ assert_eq!(first.response(),cached.response());
+ assert!(matches!(
+  authority.execute_once_sql(
+   owner,request,[71;32],[100;32],|_|panic!(
+    "mismatched fingerprint must not execute SQL"
+   )
+  ),Err(ucell_inbox::Error::Conflict)
+  ));
  let guarded:i64=authority.with_fenced_sql(owner,|transaction|{
   let row=transaction.query_one("SELECT 42::bigint AS value",&[])
    .map_err(|error|ucell_inbox::Error::Io(std::io::Error::other(error)))?;
@@ -139,6 +167,14 @@ fn postgresql_fences_old_epoch_and_advances_exact_head_across_rotation(){
   actor,now^0x123456,Duration::from_secs(20)
  ).unwrap();
  assert_eq!(next_owner.epoch,2);
+ let after_failover=authority.execute_once_sql(
+  next_owner,request,[71;32],[99;32],|_|panic!(
+   "new owner must not reexecute committed SQL effect"
+  )
+ ).unwrap();
+ assert_eq!(after_failover.response(),first.response());
+ assert!(matches!(after_failover,
+  ucell_postgres_authority::SqlOnceResult::Replayed(_)));
  assert!(authority.publish_head(owner,2,two,JournalHead{
   sequence:3,tip:[53;32]
  }).is_err());
