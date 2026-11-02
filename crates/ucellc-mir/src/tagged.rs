@@ -986,7 +986,7 @@ fn verify_ssa(function:&FunctionMir)->Result<()>{
    return false;
   };
   if def_block==&block{
-   match (def_pos,position){
+   match (*def_pos,position){
     (None,_)=>true,
     (Some(defined),Some(used))=>defined<used,
     (Some(_),None)=>true, // predecessor terminator / Phi edge
