@@ -30,9 +30,14 @@ pub struct UpgradeDecl{pub from:u32,pub to:u32,pub old_parameter:String,pub body
 pub enum Statement{
  Let{name:String,ty:Option<Type>,value:Expr},
  Return(Option<Expr>),Expr(Expr),Block(Vec<Statement>),
+ Match{scrutinee:Expr,arms:Vec<MatchArm>},
  If{condition:Expr,then_body:Vec<Statement>,else_body:Vec<Statement>},
  While{condition:Expr,body:Vec<Statement>},
 }
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum Pattern{Wildcard,Bool(bool),Integer(i64)}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct MatchArm{pub pattern:Pattern,pub body:Vec<Statement>}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Expr{
  Integer(i64),Boolean(bool),String(String),Variable(String),
@@ -145,7 +150,37 @@ impl Parser{
   self.expect("}")?;
   Ok(Actor{name,params,state,handlers,upgrades})
  }
+ fn match_pattern(&mut self)->Result<Pattern,Diagnostic>{
+  if self.eat("_"){return Ok(Pattern::Wildcard);}
+  if self.eat("true"){return Ok(Pattern::Bool(true));}
+  if self.eat("false"){return Ok(Pattern::Bool(false));}
+  let negative=self.eat("-");
+  if let Kind::Integer(value)=self.current().kind{
+   self.advance();
+   let literal=if negative{value.checked_neg().ok_or_else(||
+    Diagnostic{span:self.current().span.clone(),message:"pattern integer overflow".into()}
+   )?}else{value};
+   Ok(Pattern::Integer(literal))
+  }else{self.fail("expected literal bool/integer or _ pattern")}
+ }
+ fn match_statement(&mut self)->Result<Statement,Diagnostic>{
+  let scrutinee=self.expression(0)?;
+  self.expect("{")?;
+  let mut arms=Vec::new();
+  while !self.at("}")&&!self.eof(){
+   let pattern=self.match_pattern()?;
+   self.expect("=>")?;
+   let body=self.block()?;
+   arms.push(MatchArm{pattern,body});
+   if !self.eat(",")&&!self.at("}"){return self.fail("expected comma after match arm");}
+  }
+  self.expect("}")?;
+  if arms.is_empty(){return self.fail("match requires at least one arm");}
+  self.eat(";");
+  Ok(Statement::Match{scrutinee,arms})
+ }
  fn statement(&mut self)->Result<Statement,Diagnostic>{
+  if self.eat("match"){return self.match_statement();}
   if self.eat("let"){
    let name=self.name()?;
    let ty=if self.eat(":"){Some(self.ty()?)}else{None};
@@ -297,6 +332,23 @@ mod tests{
   assert_eq!(actor.state.len(),2);
   assert_eq!(actor.handlers.len(),1);
   assert_eq!(actor.upgrades.len(),1);
+ }
+ #[test]
+ fn match_literal_patterns_and_nested_arms_are_preserved(){
+  let source="fn pick(n:i64)->i64 { match n { -5 => { return 1; }, 0 => { return 2; }, _ => { if true { return 3; } else { return 4; } }, } }";
+  let parsed=parse(source).unwrap();
+  let Item::Function(function)=&parsed.items[0] else{panic!("function");};
+  let Statement::Match{arms,..}=&function.body[0] else{panic!("match");};
+  assert_eq!(arms.len(),3);
+  assert_eq!(arms[0].pattern,Pattern::Integer(-5));
+  assert_eq!(arms[1].pattern,Pattern::Integer(0));
+  assert_eq!(arms[2].pattern,Pattern::Wildcard);
+ }
+ #[test]
+ fn rejects_match_missing_arrow_or_bad_pattern(){
+  assert!(parse("fn f(x:i64) { match x { 1 { return; } } }").is_err());
+  assert!(parse("fn f(x:i64) { match x { what => { return; } } }").is_err());
+  assert!(parse("fn f(x:i64) { match x { } }").is_err());
  }
  #[test]
  fn catches_bad_syntax(){assert!(parse("fn a( {").is_err());}
