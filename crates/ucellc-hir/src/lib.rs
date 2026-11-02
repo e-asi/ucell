@@ -238,6 +238,31 @@ impl Context<'_>{
   }
  }
 }
+/// Conservative CFG return coverage for all syntax currently emitted
+/// by the scalar and Actor frontends. A while loop never proves a
+/// return (its condition might be false), and a nonexhaustive integer
+/// match cannot prove a value even if all listed arms return.
+fn block_returns(body:&[Statement])->bool{
+ for statement in body{
+  if statement_returns(statement){return true;}
+ }
+ false
+}
+fn statement_returns(statement:&Statement)->bool{
+ match statement{
+  Statement::Return(_)=>true,
+  Statement::Block(body)=>block_returns(body),
+  Statement::If{then_body,else_body,..}=>!else_body.is_empty()&&
+   block_returns(then_body)&&block_returns(else_body),
+  Statement::Match{arms,..}=>{
+   let exhaustive=arms.iter().any(|arm|matches!(arm.pattern,Pattern::Wildcard))||
+    (arms.iter().any(|arm|matches!(arm.pattern,Pattern::Bool(true)))&&
+     arms.iter().any(|arm|matches!(arm.pattern,Pattern::Bool(false))));
+   exhaustive&&!arms.is_empty()&&arms.iter().all(|arm|block_returns(&arm.body))
+  }
+  Statement::Let{..}|Statement::Expr(_)|Statement::While{..}=>false,
+ }
+}
 fn check_fn(
  f:&Function, fields:&HashMap<String,Ty>,functions:&HashMap<String,(Vec<Ty>,Ty)>
 )->Vec<Diagnostic>{
@@ -254,6 +279,15 @@ fn check_fn(
  let mut ctx=Context{locals,fields:fields.clone(),functions,diagnostics,
   return_ty:f.output.as_ref().map(Ty::from_ast).unwrap_or(Ty::Unit)};
  for stmt in &f.body{ctx.stmt(stmt);}
+ // A non-unit function must return on EVERY reachable control-flow
+ // path. Previously a branch-only return could fall through the
+ // native LLVM function, which is an ABI and type-safety hazard.
+ if f.output.is_some()&&ctx.return_ty!=Ty::Unit&&
+    !block_returns(&f.body){
+  ctx.diagnostics.push(err("MissingReturn",format!(
+   "function {} can fall through without returning {:?}",f.name,ctx.return_ty
+  )));
+ }
  ctx.diagnostics
 }
 fn check_actor(actor:&Actor,funcs:&HashMap<String,(Vec<Ty>,Ty)>)->Vec<Diagnostic>{
@@ -346,6 +380,30 @@ mod tests{
   assert!(check(&duplicate).iter().any(|d|d.code=="UnreachablePattern"));
   let mismatch=parse("fn choose(v:u64) { match v { -1 => { return; }, _ => { return; } } }").unwrap();
   assert!(check(&mismatch).iter().any(|d|d.code=="PatternTypeMismatch"));
+ }
+ #[test]
+ fn nonunit_return_is_required_on_every_control_flow_path(){
+  let accepted=[
+   "fn f(b:bool)->i64 { if b { return 1; } else { return 2; } }",
+   "fn f(b:bool)->i64 { match b { true => { return 1; }, false => { return 2; } } }",
+   "fn f(v:i64)->i64 { match v { 1 => { return 1; }, _ => { return 2; } } }",
+  ];
+  for source in accepted{
+   let program=parse(source).unwrap();
+   assert!(check(&program).iter().all(|e|e.code!="MissingReturn"),
+    "all-path return was rejected: {source}");
+  }
+  let rejected=[
+   "fn f(b:bool)->i64 { if b { return 1; } }",
+   "fn f(v:i64)->i64 { match v { 1 => { return 1; }, _ => { let x=2; } } }",
+   "fn f(b:bool)->i64 { while b { return 1; } }",
+   "fn f()->i64 { let n:i64=3; }",
+  ];
+  for source in rejected{
+   let program=parse(source).unwrap();
+   assert!(check(&program).iter().any(|e|e.code=="MissingReturn"),
+    "missing return was accepted: {source}");
+  }
  }
  #[test]
  fn rejects_type_error(){
