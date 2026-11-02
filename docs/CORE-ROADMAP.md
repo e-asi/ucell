@@ -218,3 +218,11 @@
 - `while` move/borrow state uses a bounded fixed-point, including break and continue exits; it detects repeated consumption across iterations without assuming one body pass suffices. Added an overall per-function traversal limit to avoid exponential nested-loop analysis.
 - Ownership is called in CLI single-file and project compilation pipelines. Source-only test fixtures added. No tests/compiles/LLVM validation/CI benchmarks actually run.
 - Future P0 prerequisites: typed MIR region/liveness and precise drop insertion, nonlexical borrow analysis, generics/user ADTs, stable native FFI + cross-image ABI; P1 Actor scheduling, native I/O, and P2 upgrade still outstanding.
+
+
+### 2026-11-03: Actor batch ingress and ownership safety (source-only; no acceptance)
+
+- P0 ownership diagnostics now reject address-of temporaries and unchecked direct Actor-state references; builtin `Option/Result` containing only Copy types is classified as Copy, while Owned payloads preserve move rules. Typed MIR region/drop analysis is still a prerequisite to a sound borrow model.
+- P1 runtime adds all-or-nothing `ActorRef::try_send_batch`, returning the original batch without copying after backpressure or shutdown. One lock and one scheduler admission token cover each successful batch.
+- P4 indexed selective mailbox adds atomic tagged batch enqueue and non-reserving headroom with checked sequence-range preflight. Global FIFO and per-tag FIFO remain invariant, including failed capacity checks.
+- Added dedicated backpressure specification and regression sources. Next: native event batch integration, high-performance I/O, typed Actor/FFI ABI, ownership regions and hot-upgrade coordination. Nothing was compiled, executed or benchmarked under the existing source-only constraint.
