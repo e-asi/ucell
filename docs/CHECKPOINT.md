@@ -535,3 +535,55 @@ Cargo workspace 是 `crates/*` 动态成员；这两个 crate 删除后不再成
   untouched; all work remains on `feature/runtime-s0`.
 - No compilation, unit tests, CI, LLVM verification, or benchmarks
   were executed. Source-level implementation is not acceptance.
+
+
+## 2026-11-02 P0/P1/P2 safety continuation (SOURCE ONLY)
+
+All changes stayed on `feature/runtime-s0`; `main` was untouched.
+Per the agreed workflow: no Rust compilation, unit tests, CI, LLVM validation,
+benchmark or platform acceptance has been executed. Existing tests are
+regression **sources**, NOT a pass report.
+
+### Compiler P0
+- Non-Copy algebraic `Pattern::Variant` had made the legacy scalar
+  `ucellc-mir` match lowering non-exhaustive and moved a pattern out
+  of a shared borrow. Corrected scalar MIR to match by reference,
+  explicitly dereference literal payloads and reject variant patterns
+  that require the tagged-sum backend.
+- Added a negative scalar-backend regression and
+  `examples/tagged-native/variant-match.cer` demonstrating typed
+  `Some/None/Ok/Err` branches with mixed scalar + tagged calls.
+- Remaining: complete generic ADTs, SSA Phi, borrow/drop ownership,
+  native Actor/async aggregates, cross-image ABI, real conformance gates.
+
+### Actor scheduler P1
+- The task injector and shutdown stop flag now share a short admission
+  mutex, preventing publishing an enqueue after the shutdown boundary.
+  Rejected job values are dropped outside that mutex to avoid
+  destructor reentrancy deadlocks.
+- After worker joins, global injector jobs are drained and dropped
+  outside locks even if cloned handles remain alive; unexecuted work is
+  discarded and is NOT a delivery guarantee.
+- Self-shutdown by a scheduler worker no longer attempts to join its
+  own thread. Added source regressions covering queued-job retirement
+  and worker-initiated shutdown.
+- Still missing: preemption of long-running user handlers, actor-wide
+  structured shutdown, fairness under load, native IOCP/epoll and
+  validated throughput/memory measurements.
+
+### Hot upgrade P2
+- UpgradeCoordinator tracks the actual staged version, pins the former
+  active image, and rolls back the default registry entry on a failed
+  health gate. Stage failures now distinguish duplicate/retention.
+- CodeRegistry adds mutex-atomic `activate_if_active(expected,new)`.
+  Upgrade activation/rollback use CAS so a concurrent publisher is
+  NEVER silently overwritten. A changed default returns
+  `ConcurrentActivation` and leaves the phase pending.
+- VersionedCell rejects same-version/different-release identity as a
+  false no-op and defers old native image drops until AFTER the
+  migration state mutex is released. Source tests cover destructor
+  callbacks reentering that same cell.
+- **LIMITATION:** a failed health gate rolls back ONLY the default
+  code publication, NOT already migrated actor states, I/O side
+  effects, suspended continuations, or partial distributed releases.
+  Full orchestrated shadow-state rollback remains open.
