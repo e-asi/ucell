@@ -162,6 +162,17 @@ impl UpgradeCoordinator {
     pub fn commit(&self, healthy: bool) -> Result<(), UpgradeError> {
         let mut phase = lock(&self.phase);
         if *phase != ReleasePhase::Migrating { return Err(UpgradeError::InvalidPhase); }
+        // A successful health gate may only commit the release that
+        // this coordinator actually published. Do not report success
+        // after another publisher advanced the active image/epoch.
+        if healthy {
+            let target=(*lock(&self.target)).ok_or(UpgradeError::UnknownVersion)?;
+            let epoch=(*lock(&self.published_epoch))
+                .ok_or(UpgradeError::UnknownVersion)?;
+            if self.registry.active_ticket()!=(target,epoch){
+                return Err(UpgradeError::ConcurrentActivation);
+            }
+        }
         let rejected = if !healthy {
             let old = lock(&self.previous);
             let previous = old.as_ref().ok_or(UpgradeError::UnknownVersion)?;
@@ -573,6 +584,22 @@ mod tests {
         assert_eq!(registry.active().version,1);
         upgrade.cancel_prepared().unwrap();
         assert_eq!(registry.versions(),vec![1,3]);
+    }
+    #[test]
+    fn success_gate_refuses_to_commit_a_superseded_release(){
+        let registry=Arc::new(CodeRegistry::new(
+            CodeImage::new(1,[1;32],1,()),3).unwrap());
+        let coordinator=UpgradeCoordinator::new(Arc::clone(&registry));
+        coordinator.prepare_verified(CodeImage::new(2,[2;32],2,())).unwrap();
+        coordinator.preflight(2).unwrap();
+        drop(coordinator.activate().unwrap());
+        coordinator.start_migration().unwrap();
+        registry.stage(CodeImage::new(3,[3;32],3,())).unwrap();
+        drop(registry.activate(3).unwrap());
+        assert_eq!(coordinator.commit(true),
+            Err(UpgradeError::ConcurrentActivation));
+        assert_eq!(registry.active().version,3);
+        assert_eq!(coordinator.phase(),ReleasePhase::Migrating);
     }
     #[test]
     fn rollback_detects_aba_after_target_was_published(){
