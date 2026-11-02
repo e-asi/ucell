@@ -245,18 +245,18 @@ mod tests{
    .expect("worker should complete self-shutdown");
   assert!(handle.is_stopped());
  }
- struct PanickingJob(SchedulerHandle);
+ struct PanickingJob(SchedulerHandle,Arc<AtomicUsize>);
  impl Runnable for PanickingJob{
   fn run(&self,_budget:usize)->bool{
-   struct Reenter(SchedulerHandle);
+   struct Reenter(SchedulerHandle,Arc<AtomicUsize>);
    impl Drop for Reenter{
     fn drop(&mut self){
-     // Panic payload destructors are executed after worker locks
-     // have been released. Reentrant queue operations must succeed.
-     assert!(!self.0.is_stopped());
+     // Payload destruction re-enters the same work injector. The
+     // worker must not hold a scheduler mutex during this callback.
+     assert!(self.0.enqueue(Arc::new(Counter(Arc::clone(&self.1)))));
     }
    }
-   std::panic::panic_any(Reenter(self.0.clone()));
+   std::panic::panic_any(Reenter(self.0.clone(),Arc::clone(&self.1)));
   }
  }
  #[test]
@@ -264,17 +264,19 @@ mod tests{
   let mut scheduler=Scheduler::new(1,1);
   let handle=scheduler.handle();
   let total=Arc::new(AtomicUsize::new(0));
-  assert!(handle.enqueue(Arc::new(PanickingJob(handle.clone()))));
+  assert!(handle.enqueue(Arc::new(PanickingJob(
+   handle.clone(),Arc::clone(&total)))));
   for _ in 0..32{
    assert!(handle.enqueue(Arc::new(Counter(Arc::clone(&total)))));
   }
   let deadline=Instant::now()+Duration::from_secs(5);
-  while total.load(Ordering::Relaxed)<32{
+  // 32 ordinary jobs plus one enqueued by the panic payload Drop.
+  while total.load(Ordering::Relaxed)<33{
    assert!(Instant::now()<deadline,"worker died after runnable panic");
    thread::yield_now();
   }
   scheduler.shutdown();
-  assert_eq!(total.load(Ordering::Relaxed),32);
+  assert_eq!(total.load(Ordering::Relaxed),33);
  }
  #[test]
  fn distributes_jobs(){
