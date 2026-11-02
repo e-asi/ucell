@@ -155,12 +155,19 @@ fn signatures(program:&Program)->Result<HashMap<String,Signature>>{
  }
  Ok(all)
 }
+struct LoopFrame{
+ header:Block,exit:Block,
+ header_phis:Vec<(String,Reg)>,
+ break_edges:Vec<(Block,HashMap<String,Reg>)>,
+ continue_edges:Vec<(Block,HashMap<String,Reg>)>,
+}
 struct Lower<'a>{
  name:String,
  sig:Signature,
  all:&'a HashMap<String,Signature>,
  kinds:Vec<Kind>,blocks:Vec<BasicBlock>,current:Block,
  locals:HashMap<String,Reg>,parameters:Vec<Reg>,
+ loops:Vec<LoopFrame>,
 }
 impl Lower<'_>{
  fn reg(&mut self,kind:Kind)->Reg{
@@ -754,6 +761,22 @@ impl Lower<'_>{
       self.current=no_end;
      }
     }
+    Statement::Break|Statement::Continue=>{
+     let frame=self.loops.last().ok_or_else(||
+      Error("break/continue outside while loop".into())
+     )?;
+     let is_break=matches!(statement,Statement::Break);
+     let target=if is_break{frame.exit}else{frame.header};
+     let predecessor=self.current;
+     let locals=self.locals.clone();
+     self.exit(Exit::Jump(target))?;
+     let frame=self.loops.last_mut().expect("frame kept");
+     if is_break{
+      frame.break_edges.push((predecessor,locals));
+     }else{
+      frame.continue_edges.push((predecessor,locals));
+     }
+    }
     Statement::While{condition,body}=>{
      // Introduce a header Phi for each preexisting local. The initial
      // edge supplies its pre-loop value; an optional backedge supplies
@@ -783,29 +806,59 @@ impl Lower<'_>{
      self.exit(Exit::Branch{
       cond:condition_value,yes:body_start,no:after_loop
      })?;
+     let condition_end=self.current;
      let header_locals=self.locals.clone();
+     self.loops.push(LoopFrame{
+      header,exit:after_loop,header_phis:header_phis.clone(),
+      break_edges:Vec::new(),continue_edges:Vec::new(),
+     });
      self.current=body_start;
      self.statements(body)?;
-     let last=self.current;
-     let returns=self.blocks[last.0].exit.is_some();
-     if !returns{
-      let body_locals=self.locals.clone();
+     if self.blocks[self.current.0].exit.is_none(){
+      // Ordinary body fallthrough is equivalent to an implicit
+      // continue; it supplies exactly one loop backedge.
+      let last=self.current;
+      let values=self.locals.clone();
       self.exit(Exit::Jump(header))?;
-      for (name,dest) in &header_phis{
-       let source=*body_locals.get(name)
-        .expect("loop header local must remain bound");
-       let phi=self.blocks[header.0].operations.iter_mut()
-        .find(|op|matches!(op,Op::Phi{dest:current,..}
-         if *current==*dest))
-        .expect("loop header phi must exist");
-       let Op::Phi{sources,..}=phi else{unreachable!()};
-       sources.push((last,source));
+      self.loops.last_mut().expect("while frame")
+       .continue_edges.push((last,values));
+     }
+     let frame=self.loops.pop().expect("while frame balanced");
+     for (name,dest) in &frame.header_phis{
+      let phi=self.blocks[header.0].operations.iter_mut()
+       .find(|op|matches!(op,Op::Phi{dest:current,..} if current==dest))
+       .expect("loop header Phi exists");
+      let Op::Phi{sources,..}=phi else{unreachable!()};
+      for (pred,locals) in &frame.continue_edges{
+       sources.push((*pred,*locals.get(name)
+        .expect("continue contains loop header binding")));
       }
      }
      self.current=after_loop;
-     // No body-local name escapes the loop. Phi registers represent
-     // values from any completed iteration or the zero-iteration edge.
-     self.locals=header_locals;
+     // Every break edge contributes to the exit Phi; the condition
+     // false edge contributes the header's latest loop-carried value.
+     let mut incoming=vec![(condition_end,header_locals.clone())];
+     incoming.extend(frame.break_edges);
+     self.locals=header_locals.clone();
+     let mut names=header_locals.keys().cloned().collect::<Vec<_>>();
+     names.sort_unstable();
+     for name in names{
+      let sources=incoming.iter().map(|(pred,locals)|{
+       (*pred,*locals.get(&name)
+        .expect("break preserves enclosing loop variables"))
+      }).collect::<Vec<_>>();
+      let initial=sources[0].1;
+      let value=if sources.iter().all(|(_,reg)|*reg==initial){
+       initial
+      }else{
+       let kind=self.kind(initial)?;
+       for (_,reg) in &sources{self.expect(*reg,kind)?;}
+       let dest=self.reg(kind);
+       self.op(Op::Phi{dest,sources});
+       dest
+      };
+      self.locals.insert(name,value);
+     }
     }
     Statement::Match{scrutinee,arms}=>{
      self.match_arms(scrutinee,arms)?;
@@ -838,6 +891,7 @@ pub fn lower(program:&Program)->Result<Vec<FunctionMir>>{
    kinds:Vec::new(),
    blocks:vec![BasicBlock{operations:Vec::new(),exit:None}],
    current:Block(0),locals:HashMap::new(),parameters:Vec::new(),
+   loops:Vec::new(),
   };
   for (param,kind) in f.params.iter().zip(signature.parameters.iter()){
    let reg=builder.reg(*kind);
