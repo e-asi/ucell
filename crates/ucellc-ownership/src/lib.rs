@@ -185,6 +185,7 @@ impl Scanner{
     self.expr(condition,false);
     self.block(body);
    }
+   Statement::Break|Statement::Continue=>{},
    Statement::Match{scrutinee,arms}=>{
     self.expr(scrutinee,false);
     let original=self.bindings.clone();
