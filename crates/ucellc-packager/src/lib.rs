@@ -1,0 +1,186 @@
+//! Signed .arb builder for compiler-generated native Actor projects.
+//! No private signing keys are read from source/project directories.
+//! Metadata is revalidated against the trusted compiler Schema before
+//! signing and MUST be verified by ReleaseManager before native load.
+use std::collections::{BTreeMap,HashMap,HashSet};
+use std::fs;
+use std::io;
+use std::path::{Path,PathBuf};
+use ed25519_dalek::{SigningKey,VerifyingKey};
+use ucell_arb::{Bundle,Entry};
+use ucell_schema::{
+ Schema,Value,AsyncActorSnapshotContract,AsyncActorDirectory,
+ AsyncStatePatchPlan,AsyncStatePatchDirectory
+};
+use ucell_wire::MessageCatalog;
+const MAX_BINARY:usize=128*1024*1024;
+const MAX_META:usize=16*1024*1024;
+#[derive(Debug)]
+pub enum Error{
+ Io(io::Error),Invalid(String),
+ Schema(ucell_schema::Error),Arb(ucell_arb::Error),
+}
+impl From<io::Error> for Error{fn from(e:io::Error)->Self{Self::Io(e)}}
+impl From<ucell_schema::Error> for Error{
+ fn from(e:ucell_schema::Error)->Self{Self::Schema(e)}
+}
+impl From<ucell_arb::Error> for Error{
+ fn from(e:ucell_arb::Error)->Self{Self::Arb(e)}
+}
+fn invalid(message:impl Into<String>)->Error{Error::Invalid(message.into())}
+fn read_regular(path:&Path,limit:usize)->Result<Vec<u8>,Error>{
+ let meta=fs::symlink_metadata(path)?;
+ if !meta.is_file()||meta.file_type().is_symlink()||
+    meta.len()>limit as u64{
+  return Err(invalid(format!(
+   "not a regular bounded build artifact: {}",path.display()
+  )));
+ }
+ let bytes=fs::read(path)?;
+ if bytes.len()>limit{return Err(invalid("artifact changed/grew while signing"));}
+ Ok(bytes)
+}
+fn maybe_file(root:&Path,file:&str)->Result<Option<Vec<u8>>,Error>{
+ let path=root.join(file);
+ match fs::symlink_metadata(&path){
+  Ok(_) => Ok(Some(read_regular(&path,MAX_META)?)),
+  Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(None),
+  Err(e)=>Err(Error::Io(e)),
+ }
+}
+fn valid_module_path(name:&str)->bool{
+ name.starts_with("native/")&&name.len()<=240&&
+ name["native/".len()..].bytes().all(|ch|
+  ch.is_ascii_alphanumeric()||b"._-".contains(&ch)
+ )&&!name.ends_with('.')&&!name.ends_with(' ')&&
+ name!="native/"
+}
+pub struct NativeActorArtifacts{
+ /// Generated project directory containing optional compiler metadata.
+ pub root:PathBuf,
+ /// Final native dynamic library; not a source or uncompiled object.
+ pub native_file:PathBuf,
+ /// Canonical signed ARB entry path, e.g. native/bank.so.
+ pub module_path:String,
+ /// The exact compiled Actor schema, never parsed from text sidecars.
+ pub schema:Schema,
+ pub manifest:Vec<u8>,
+ pub target:String,
+}
+impl NativeActorArtifacts{
+ /// Validate COMPLETE paired signed metadata before packaging.
+ /// No unknown file in the project root is silently included.
+ pub fn collect(&self)->Result<Bundle,Error>{
+  self.schema.validate_definition()?;
+  if self.manifest.is_empty()||self.manifest.len()>1024*1024||
+    self.target.is_empty()||!self.target.is_ascii()||
+    !valid_module_path(&self.module_path){
+   return Err(invalid("invalid signed native module path/manifest/target"));
+  }
+  let mut entries=BTreeMap::new();
+  entries.insert(self.module_path.clone(),Entry{
+   kind:1,bytes:read_regular(&self.native_file,MAX_BINARY)?
+  });
+  let catalog=maybe_file(&self.root,"message-catalog.bin")?;
+  if let Some(bytes)=&catalog{
+   let decoded=MessageCatalog::decode(bytes)
+    .map_err(|e|invalid(format!("invalid message catalog: {e:?}")))?;
+   if decoded.actor_type_id!=self.schema.type_id||
+      decoded.version!=self.schema.version{
+    return Err(invalid("signed catalog Actor identity mismatch"));
+   }
+   entries.insert("metadata/message-catalog.bin".into(),
+    Entry{kind:2,bytes:bytes.clone()});
+  }
+  let contract=maybe_file(&self.root,"actor-async-contract.bin")?;
+  let mut async_handlers=HashSet::new();
+  let mut multi_contract=false;
+  if let Some(bytes)=&contract{
+   if let Ok(directory)=AsyncActorDirectory::decode(bytes){
+    directory.validate(&self.schema)?;
+    for handler in &directory.handlers{
+     async_handlers.insert(handler.message_id);
+    }
+    multi_contract=true;
+   }else{
+    let manifest=AsyncActorSnapshotContract::decode(bytes)?;
+    manifest.validate(&self.schema)?;
+    async_handlers.insert(manifest.message_id);
+   }
+   entries.insert("metadata/actor-async-contract.bin".into(),
+    Entry{kind:2,bytes:bytes.clone()});
+  }
+  if let Some(catalog)=catalog{
+   let decoded=MessageCatalog::decode(&catalog)
+    .map_err(|e|invalid(format!("invalid message catalog: {e:?}")))?;
+   if decoded.messages.iter().any(|h|async_handlers.contains(&h.id)){
+    return Err(invalid("sync and async Handler IDs overlap"));
+   }
+  }
+  let single=maybe_file(&self.root,"actor-async-patch.bin")?;
+  let multiple=maybe_file(&self.root,"actor-async-patches.bin")?;
+  if single.is_some()&&multiple.is_some(){
+   return Err(invalid("single and multi patches cannot be signed together"));
+  }
+  if single.is_some()||multiple.is_some(){
+   if contract.is_none(){return Err(invalid("patch lacks signed async contract"));}
+  }
+  if let Some(bytes)=single{
+   let patch=AsyncStatePatchPlan::decode(&bytes,&self.schema)?;
+   if !async_handlers.contains(&patch.message_id){
+    return Err(invalid("patch message ID absent from signed async manifest"));
+   }
+   entries.insert("metadata/actor-async-patch.bin".into(),
+    Entry{kind:2,bytes});
+  }
+  if let Some(bytes)=multiple{
+   if !multi_contract{
+    return Err(invalid("multi-patch requires multi-handler async directory"));
+   }
+   let directory=AsyncStatePatchDirectory::decode(&bytes,&self.schema)?;
+   for patch in &directory.patches{
+    if !async_handlers.contains(&patch.message_id){
+     return Err(invalid("unrecognized signed multi-handler patch"));
+    }
+   }
+   entries.insert("metadata/actor-async-patches.bin".into(),
+    Entry{kind:2,bytes});
+  }
+  if let Some(bytes)=maybe_file(&self.root,"initial-state.bin")?{
+   let value=ucell_schema::decode(&bytes)?;
+   if ucell_schema::encode(&value)?.as_slice()!=bytes{
+    return Err(invalid("noncanonical initial Actor state"));
+   }
+   if !matches!(&value,Value::Record(_)){
+    return Err(invalid("initial Actor state must be Record"));
+   }
+   self.schema.materialize(&value)?;
+   entries.insert("metadata/initial-state.bin".into(),
+    Entry{kind:2,bytes});
+  }
+  Ok(Bundle{
+   manifest:self.manifest.clone(),target:self.target.clone(),
+   abi_major:1,entries
+  })
+ }
+ /// The signing key is an explicit caller-owned capability, NEVER
+ /// loaded from a generated code directory. SHA256 and Ed25519 cover
+ /// the actual native binary and every admitted metadata entry.
+ pub fn sign(
+  &self,key:&SigningKey,key_id:&str,counter:u64
+ )->Result<Vec<u8>,Error>{
+  if counter==0{return Err(invalid("release counter must be positive"));}
+  let bundle=self.collect()?;
+  let bytes=ucell_arb::sign(&bundle,key,key_id,counter)?;
+  // Self-check the freshly signed release, including the canonical
+  // entries the Host will see. Prevent packaging drift.
+  let trusted=HashMap::from([(
+   key_id.to_string(),VerifyingKey::from(key)
+  )]);
+  let verified=ucell_arb::verify(&bytes,&trusted,counter)?;
+  if verified.bundle()!=&bundle{
+   return Err(invalid("signed bundle differs from validated source"));
+  }
+  Ok(bytes)
+ }
+}
