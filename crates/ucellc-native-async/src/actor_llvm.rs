@@ -4,7 +4,8 @@
 use std::collections::{BTreeMap,HashSet};
 use std::path::Path;
 use sha2::{Digest,Sha256};
-use ucell_schema::{AsyncActorSnapshotContract,Field,Kind,Schema,Value};
+use ucell_schema::{AsyncActorSnapshotContract,AsyncStatePatchPlan,Field,Kind,Schema,Value};
+use super::actor_post_await;
 use ucellc_parser::{Actor,Expr,Function,Item,Parameter,Program,Statement,Type};
 use ucellc_async_mir;
 use super::{Error,llvm_guest::{self,LlvmGuest}};
@@ -153,6 +154,10 @@ pub struct LlvmActorAsync{
  pub contract:ActorAsyncContract,
  /// Authenticated release metadata; Host decodes via ucell-schema.
  pub contract_bytes:Vec<u8>,
+ /// Canonical patch metadata MUST be included in the signed ARB.
+ /// Never load state patch actions from unsigned sidecars.
+ pub state_patch:Option<AsyncStatePatchPlan>,
+ pub state_patch_bytes:Option<Vec<u8>>,
 }
 pub fn generate(
  program:&Program,actor_name:&str,handler_name:&str,
@@ -231,7 +236,8 @@ fn make(program:&Program,actor:&Actor,handler_name:&str,version:u32,root:&Path)
  let type_id=u128::from_le_bytes(digest[..16].try_into().expect("SHA256 length"));
  let schema=Schema{type_id,version,fields};
  schema.validate_definition().map_err(|e|Error(format!("bad Actor schema: {e:?}")))?;
- let body=rewrite_body(&handler.body,&state_names,0)?;
+ let (cleaned,patch)=actor_post_await::split(handler,&schema,message_id)?;
+ let body=rewrite_body(&cleaned.body,&state_names,0)?;
  let function=Function{
   name:format!("{}_{}_snapshot_async",actor.name,handler.name),
   is_async:true,public:false,message_id:Some(message_id),
@@ -250,7 +256,18 @@ fn make(program:&Program,actor:&Actor,handler_name:&str,version:u32,root:&Path)
  ));
  let contract_bytes=contract.manifest()?.encode()
   .map_err(|e|Error(format!("encode Actor async contract: {e:?}")))?;
- Ok(LlvmActorAsync{guest,contract,contract_bytes})
+ let state_patch_bytes=patch.as_ref().map(|plan|plan.encode(&contract.schema))
+  .transpose().map_err(|e|Error(format!("encode state patch: {e:?}")))?;
+ if let Some(bytes)=&state_patch_bytes{
+  guest.generated.description.push_str(&format!(
+   "post_await_state_patch=required-signed-metadata\\npatch_bytes={}\\n",
+   bytes.len()
+  ));
+ }
+ Ok(LlvmActorAsync{
+  guest,contract,contract_bytes,
+  state_patch:patch,state_patch_bytes,
+ })
 }
 
 #[cfg(test)]
