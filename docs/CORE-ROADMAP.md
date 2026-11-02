@@ -168,3 +168,13 @@
 - **P1 / Actor**：消息和异常载荷 `Drop` 出错时逐个隔离，避免错误清理阻断剩余消息释放和 Actor 单次退出通知；阻塞原生 Handler、强抢占和真实 I/O Reactor 仍待完善。
 - **P4 / 标准库**：TimerService 取消、关闭、回调的嵌套 panic 清理按回调隔离；ucell-io 原生完成回调保护精确 CodeImage pin；ShardedTable 的已存在键替换和删除释放用户键对象移到分片锁外，降低可重入析构死锁风险。
 - 本批全部为源代码及测试用例，原分支 `feature/runtime-s0`，没有 SQL/PG 核心依赖，按约定没有提前执行编译测试/CI/性能测试。真正 Linux/Windows、并发、内存、I/O 性能与代码版本切换验收待后续开展。
+
+
+## 2026-11-02 P0 SSA Phi / native LLVM progress (SOURCE ONLY)
+
+- Tagged MIR now handles typed forward SSA Phi for if/else and match branch assignments of existing i64/u64/bool and shallow Option/Result locals. The verifier checks incoming edge coverage, dominance and type compatibility.
+- LLVM now uses actual predecessor tails instead of MIR bbN labels when checked arithmetic/tag traps have split the outgoing LLVM block; regression fixtures cover both if and match branches.
+- HIR now resolves contextual sum-constructor assignments using destination type. Unresolved constructors and noninteger compound assignments fail closed.
+- Native sum values are range-checked on ABI entry; validated internal match paths omit redundant tag traps, but this is NOT a public cross-image ABI claim.
+- P4 ShardedTable gained safe per-shard clear and unwind-safe capacity accounting.
+- Pending: loop SSA Phi, generics and ownership, native Actor/async IO/FFI integration, release isolation, compiler verification and performance measurement. No tests, builds, LLVM validations, CI, or benchmarks were executed this turn.
