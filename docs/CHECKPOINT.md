@@ -486,3 +486,23 @@ Cargo workspace 是 `crates/*` 动态成员；这两个 crate 删除后不再成
 - The code has NOT been compiled, run, unit-tested or benchmarked, following
   the current source-only workflow. Pattern destructuring for
   `Some/None/Ok/Err`, Phi joins and ownership are still outstanding.
+
+
+## 2026-11-02 P0: Shallow Option/Result pattern destructuring (SOURCE ONLY)
+
+- Parser AST now represents `Some(name)`, `None()`, `Ok(name)` and
+  `Err(name)` in match arms. The parser validates variant payload arity.
+- HIR validates the variant family against the scrutinee, rejects
+  duplicate/non-exhaustive variant coverage, and gives each payload
+  binding a typed, arm-local lexical scope.
+- Tagged MIR builds ordered forward branches with `IsTag`, extracts
+  successful `Payload` only within the selected arm, and merges
+  non-returning arms via the existing forward CFG join. Invalid variant
+  family, duplicate coverage, arity, cross-arm bindings and redundant
+  trailing wildcard reject rather than silently falling back.
+- Added positive and negative MIR source fixtures for both Option and
+  Result. All source changes remain on `feature/runtime-s0`.
+- **No cargo check/test/build, LLVM verification or native acceptance
+  has run.** The change remains unverified until the later gate.
+  This is a shallow scalar sum profile, not nested generic ADTs,
+  arbitrary structural patterns, ownership-aware moves or Actor/async ABI.
