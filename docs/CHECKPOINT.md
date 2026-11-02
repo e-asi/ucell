@@ -690,3 +690,14 @@ regression **sources**, NOT a pass report.
 - Native guest panic payload destructors are dropped outside injector, admission and worker-thread mutexes, while retaining the current Runnable Arc until the payload is disposed.
 - Added a regression fixture where panic payload destructor re-enters the scheduler injector and enqueues more work. It must finish on the same surviving worker after the original panic.
 - This is not hard CPU preemption and cannot isolate process abort, segfault or native UB. A user-defined Runnable that panics while holding its own scheduling token may still need higher-level supervision; `ActorTask` already handles its own handler termination. No test has been run.
+
+
+## 2026-11-02 continuous P0/P1/P2: contextual sum matching and lock-short Actor turns (SOURCE ONLY)
+
+- Actor `VersionedCell::new` materializes declared defaulted fields before storing canonical state. `snapshot()` captures version + Value in one short critical section, but encodes wire bytes outside the Actor mutex.
+- Added an opt-in `dispatch_optimistic` API. It runs the handler over a detached state snapshot with no Actor mutex held and uses a revision + CodeImage identity + schema compare at commit; a competing handler/migration produces `StateConflict`, not lost updates. It deliberately does not retry handlers with irreversible external effects. Existing serialized `dispatch` semantics are unchanged.
+- Regressions cover self-reentrant optimistic handlers, direct competing dispatch, stale-result destructor reentrancy, handler panic payload cleanup and unchanged state on failure. These are source-only fixtures.
+- `ucell-runtime::shutdown` now marks ALL heterogeneous Actor mailboxes closed before dropping queued messages and notifying exits, then waits for scheduler workers. This avoids exit callback observers seeing arbitrary partially-shutdown sibling states and frees queued native pins before a blocked handler joins.
+- `ucell-scheduler` now also catches a panic from destructor cleanup of failed Runnable or its panic payload, preventing one faulty guest cleanup from killing a worker. Includes a regression for a panic payload whose own Drop panics.
+- Tagged MIR supports `match Some(...)` or `match Err(...)` when the enclosing function's concrete Option/Result return kind provides the correct constructor type. It rejects missing/wrong family context, preserving the shallow sum profile. LLVM IR regression sources cover the new lowering.
+- All modifications use `feature/runtime-s0`. No compiler/test/CI execution occurred; these are NOT acceptance statements. Full generic ADT, Phi, ownership, native async and cross-image ABI are still pending.
