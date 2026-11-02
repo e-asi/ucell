@@ -1504,7 +1504,7 @@ mod tests{
   "#).unwrap();
   let functions=lower(&ast).unwrap();
   let f=&functions[0];
-  assert!(f.blocks.iter().any(|b|matches!(b.exit,
+  assert!(f.blocks.iter().any(|b|matches!(b.exit.as_ref(),
    Some(Exit::Jump(target)) if target.0<3)));
   let header=&f.blocks[1];
   assert_eq!(header.operations.iter().filter(|op|
@@ -1528,6 +1528,30 @@ mod tests{
   let header=&f[0].blocks[1];
   assert!(header.operations.iter().any(|op|
    matches!(op,Op::Phi{sources,..} if sources.len()==1)));
+ }
+ #[test]
+ fn while_condition_can_short_circuit_and_propagate_result_error(){
+  let ast=parse(r#"
+   fn check(n:i64)->Result<bool,bool>{return Ok(n<4);}
+   fn main()->Result<i64,bool>{
+    let n:i64=0;
+    while (n<6)&&check(n)?{
+     n+=1;
+    }
+    return Ok(n);
+   }
+  "#).unwrap();
+  let functions=lower(&ast).unwrap();
+  let main=functions.iter().find(|f|f.name=="main").unwrap();
+  assert!(main.blocks.iter().any(|b|matches!(
+   b.exit.as_ref(),Some(Exit::Jump(target)) if target.0==1
+  )));
+  assert!(main.blocks.iter().flat_map(|b|&b.operations).any(
+   |op|matches!(op,Op::Payload{variant:Variant::Err,..})
+  ));
+  assert!(main.blocks.iter().flat_map(|b|&b.operations).any(
+   |op|matches!(op,Op::Phi{..})
+  ));
  }
  #[test]
  fn while_loop_keeps_zero_iteration_value_and_rejects_bad_condition(){
