@@ -22,7 +22,7 @@ pub enum ControlPlaneError{Stopped}
 /// dropping it invalidates all registered local lease capabilities.
 pub struct LeaseControlPlane<A:RenewableOwner+'static>{
  scheduler:Arc<SharedLeaseScheduler<A>>,
- commands:SyncSender<Command>,
+ commands:Option<SyncSender<Command>>,
  reports:Mutex<Receiver<Vec<LeasePollEvent>>>,
  running:Arc<AtomicBool>,
  worker:Option<JoinHandle<()>>,
@@ -49,7 +49,7 @@ impl<A:RenewableOwner+'static> LeaseControlPlane<A>{
     alive.store(false,Ordering::Release);
    })?;
   Ok(Self{
-   scheduler,commands,reports:Mutex::new(reports),
+   scheduler,commands:Some(commands),reports:Mutex::new(reports),
    running,worker:Some(worker)
   })
  }
@@ -66,7 +66,10 @@ impl<A:RenewableOwner+'static> LeaseControlPlane<A>{
  pub fn request_poll(&self,max_checks:usize)->Result<(),ControlPlaneError>{
   if !self.is_running(){return Err(ControlPlaneError::Stopped);}
   if max_checks==0{return Ok(());}
-  match self.commands.try_send(Command::Poll(max_checks)){
+  let Some(sender)=self.commands.as_ref() else{
+   return Err(ControlPlaneError::Stopped);
+  };
+  match sender.try_send(Command::Poll(max_checks)){
    Ok(())|Err(TrySendError::Full(_))=>Ok(()),
    Err(TrySendError::Disconnected(_))=>Err(ControlPlaneError::Stopped)
   }
@@ -90,7 +93,11 @@ impl<A:RenewableOwner+'static> LeaseControlPlane<A>{
  pub fn shutdown(&mut self){
   self.running.store(false,Ordering::Release);
   self.scheduler.shutdown();
-  // Drop does not join a potentially wedged DB operation.
+  // Close the ONLY command sender so the receiver exits even when
+  // shutdown() is called explicitly without dropping this object.
+  self.commands.take();
+  // Dropping JoinHandle detaches a possibly stalled DB operation,
+  // whose registered Actor leases have ALREADY been sealed.
   self.worker.take();
  }
 }
@@ -102,8 +109,8 @@ mod tests{
  use super::*;
  use std::sync::atomic::{AtomicU64,Ordering};
  use std::time::{Duration,Instant};
- use crate::{LeaseSupervisor,OwnerEpochAuthority};
- use ucell_inbox::{ActorKey,Error,OwnerEpoch};
+ use crate::LeaseSupervisor;
+ use ucell_inbox::{ActorKey,Error,OwnerEpoch,OwnerEpochAuthority};
  struct Mock{checks:AtomicU64}
  impl OwnerEpochAuthority for Mock{
   fn verify_current(&self,_:OwnerEpoch)->Result<(),Error>{
