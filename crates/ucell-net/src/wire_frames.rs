@@ -48,6 +48,16 @@ impl WireDecoder{
  /// The caller must drop the connection, not skip a malformed frame and
  /// resume parsing at an unauthenticated byte offset.
  pub fn feed(&mut self,input:&[u8])->Result<Vec<WireEnvelope>,Error>{
+  self.feed_sized(input).map(|frames|
+   frames.into_iter().map(|(message,_)|message).collect()
+  )
+ }
+ /// The canonical byte length is obtained from the verified TCP
+ /// frame rather than re-encoding a large request inside WireIngress
+ /// on every queue/backpressure retry. ucell_wire::decode rejects
+ /// noncanonical payloads before returning an envelope.
+ pub fn feed_sized(&mut self,input:&[u8])
+ ->Result<Vec<(WireEnvelope,usize)>,Error>{
   if self.poisoned{return Err(Error::Poisoned);}
   if input.len()>MAX_FEED_CHUNK{
    self.poisoned=true;self.bytes.clear();self.expected=None;self.prefix_used=0;
@@ -64,7 +74,8 @@ impl WireDecoder{
    }
   }
  }
- fn feed_internal(&mut self,mut input:&[u8])->Result<Vec<WireEnvelope>,Error>{
+ fn feed_internal(&mut self,mut input:&[u8])
+ ->Result<Vec<(WireEnvelope,usize)>,Error>{
   let mut messages=Vec::new();
   while !input.is_empty(){
    if self.expected.is_none(){
@@ -90,7 +101,7 @@ impl WireDecoder{
      return Err(Error::TooManyFrames);
     }
     let wire=ucell_wire::decode(&self.bytes).map_err(Error::InvalidWire)?;
-    messages.push(wire);
+    messages.push((wire,expected));
     self.expected=None;
     self.bytes.clear();
    }
@@ -122,6 +133,16 @@ mod tests{
    assert!(decoder.is_idle());
    assert!(!decoder.is_poisoned());
   }
+ }
+ #[test]
+ fn sized_decoder_uses_verified_canonical_wire_size_without_reencoding(){
+  let a=message(55);
+  let bytes=encode(&a).unwrap();
+  let mut decoder=WireDecoder::new();
+  let split=bytes.len()/2;
+  assert!(decoder.feed_sized(&bytes[..split]).unwrap().is_empty());
+  let result=decoder.feed_sized(&bytes[split..]).unwrap();
+  assert_eq!(result,vec![(a,bytes.len()-PREFIX_LEN)]);
  }
  #[test]
  fn coalesced_packets_preserve_frame_order(){
