@@ -293,7 +293,7 @@ mod tests{
    state.images.insert(id,Prepared{
     info:ReleaseInfo{release_id:id,version:180,
      release_counter:1,state_schema:1,active:true},
-    code,program,async_contract:None
+    code,program,async_contract:None,async_patch:None
    });
   }
   let gate=DurableWireGate::new(
