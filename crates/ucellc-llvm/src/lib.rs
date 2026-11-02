@@ -391,6 +391,33 @@ mod tests{
   assert!(ir.contains("br i1"));
  }
  #[test]
+ fn generics_compile_to_distinct_typed_native_llvm_symbols(){
+  let source="fn identity<T>(value:T)->T { return value; } \
+    fn choose(b:bool)->bool{return identity(b);} \
+    fn add(x:i64)->i64{return identity(x);} \
+    fn main()->i64{return add(7);}";
+  let ir=emit_ir(&parse(source).unwrap()).unwrap();
+  assert!(ir.contains("define i64 @ucell___ucell_mono_identity__i64(i64 %arg0)"));
+  assert!(ir.contains("define i1 @ucell___ucell_mono_identity__bool(i1 %arg0)"));
+  assert!(ir.contains("call i64 @ucell___ucell_mono_identity__i64"));
+  assert!(ir.contains("call i1 @ucell___ucell_mono_identity__bool"));
+  assert!(!ir.contains("define i64 @ucell_identity("));
+ }
+ #[test]
+ fn generic_nested_calls_generate_once_and_preserve_real_llvm_calling_abi(){
+  let source="fn id<T>(x:T)->T{return x;} \
+    fn main()->i64 {return id(id(17));}";
+  let ir=emit_ir(&parse(source).unwrap()).unwrap();
+  assert_eq!(ir.matches("define i64 @ucell___ucell_mono_id__i64").count(),1);
+  assert_eq!(ir.matches("call i64 @ucell___ucell_mono_id__i64").count(),2);
+ }
+ #[test]
+ fn generic_conflicts_fail_before_native_emission(){
+  let source="fn same<T>(a:T,b:T)->T{return a;} \
+    fn main()->i64 {return same(9,true);}";
+  assert!(emit_ir(&parse(source).unwrap()).is_err());
+ }
+ #[test]
  fn cfg_and_checked_operators(){
   let ast=parse("fn main()->i64 { let n:i64=0; while n < 3 { n += 1; } return n-3; }").unwrap();
   let ir=emit_ir(&ast).unwrap();
