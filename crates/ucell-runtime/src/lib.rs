@@ -172,10 +172,33 @@ fn close_mailbox<M>(mailbox:&Mailbox<M>,id:ActorId)->bool{
     changed
 }
 
+/// Finalization of an Actor shutdown is deliberately deferred until
+/// EVERY registered Actor has been marked closed. A finalizer may run
+/// arbitrary message destructors and user exit callbacks.
+type ShutdownFinish=Box<dyn FnOnce()+Send+'static>;
 /// Heterogeneous, weak shutdown handles: the Runtime must not own strong
 /// Actor references or keep otherwise-unused native handler images alive.
 trait ShutdownActor:Send+Sync{
-    fn close_for_shutdown(&self);
+    fn begin_shutdown(&self)->Option<ShutdownFinish>;
+}
+fn begin_shutdown_mailbox<M:Send+'static>(
+    mailbox:Arc<Mailbox<M>>,id:ActorId,
+)->Option<ShutdownFinish>{
+    let abandoned={
+        let mut state=lock(&mailbox.state);
+        if state.closed{return None;}
+        state.closed=true;
+        state.scheduled=false;
+        state.stop_reason=Some(StopReason::ExplicitClose);
+        state.draining+=1;
+        std::mem::take(&mut state.messages)
+    };
+    Some(Box::new(move||{
+        // User queue destructors and notification callbacks cannot run
+        // under mailbox lock or before sibling Actors are marked closed.
+        drop(abandoned);
+        finish_drain(&mailbox,id);
+    }))
 }
 
 /// Unsubscribes an Actor exit callback on Drop, preventing a live
@@ -205,8 +228,8 @@ where
     M:Send+'static,
     F:FnMut(M,&ActorContext)->ActorDecision+Send+'static,
 {
-    fn close_for_shutdown(&self){
-        close_mailbox(&self.mailbox,self.id);
+    fn begin_shutdown(&self)->Option<ShutdownFinish>{
+        begin_shutdown_mailbox(Arc::clone(&self.mailbox),self.id)
     }
 }
 
@@ -492,12 +515,24 @@ impl Runtime {
     /// This does not forcibly interrupt a blocking native handler.
     pub fn shutdown(&mut self) {
         let actors=std::mem::take(&mut *lock(&self.actors));
+        let mut live=Vec::new();
+        let mut finish=Vec::new();
+        // Phase 1: mark ALL mailboxes closed. No queued payload Drop or
+        // supervisor callback may run during the registration sweep.
         for actor in actors {
-            if let Some(live)=actor.upgrade(){
-                // May invoke user watchers/destructors: no registry lock held.
-                live.close_for_shutdown();
+            if let Some(actor)=actor.upgrade(){
+                if let Some(finalize)=actor.begin_shutdown(){
+                    finish.push(finalize);
+                }
+                live.push(actor);
             }
         }
+        // Phase 2: release abandoned messages and publish terminal
+        // notifications. Even reentrant callbacks now observe every
+        // sibling Actor as closed.
+        for finalize in finish {finalize();}
+        drop(live);
+        // Phase 3: wait for already executing handler turns to finish.
         self.scheduler.shutdown();
     }
 }
@@ -584,6 +619,23 @@ mod tests {
         assert_eq!(exit.reason,StopReason::ExplicitClose);
         assert!(actor.is_quiescent());
         assert!(matches!(actor.try_send(()),Err(SendError::RuntimeStopped(()))));
+    }
+    #[test]
+    fn shutdown_closes_all_sibling_mailboxes_before_any_exit_callback(){
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let first=runtime.spawn(4,|_:u8,_|ActorDecision::Continue).unwrap();
+        let second=runtime.spawn(4,|_:String,_|ActorDecision::Continue).unwrap();
+        let first_b=second.clone();
+        let (notified_tx,notified_rx)=mpsc::channel();
+        let _watch=first.watch_exit_callback(move |_|{
+            // If exit callbacks ran during the first sweep, this
+            // second typed Actor might still have an open mailbox.
+            assert!(first_b.status().closed);
+            notified_tx.send(()).unwrap();
+        }).unwrap();
+        runtime.shutdown();
+        notified_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(first.is_quiescent()&&second.is_quiescent());
     }
     #[test]
     fn queued_actor_messages_are_released_before_shutdown_joins_blocked_worker(){
