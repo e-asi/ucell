@@ -86,12 +86,29 @@ impl Writer{
     "{} = icmp eq i1 {}, true",reg(*dest),
     if *value{"true"}else{"false"}
    )),
-   Op::Add{dest,left,right}=>{
+   Op::Add{dest,left,right}|Op::Subtract{dest,left,right}|
+   Op::Multiply{dest,left,right}=>{
     let Kind::Scalar(kind)=kind(*dest)? else{
      return fail("tagged arithmetic destination not scalar");
     };
-    let opcode=if kind==Scalar::U64{"uadd"}else{"sadd"};
-    self.checked_arithmetic(opcode,*dest,&reg(*left),&reg(*right));
+    let prefix=if kind==Scalar::U64{"u"}else{"s"};
+    let operation=match op{
+     Op::Add{..}=>"add",
+     Op::Subtract{..}=>"sub",
+     Op::Multiply{..}=>"mul",
+     _=>unreachable!()
+    };
+    self.checked_arithmetic(&format!("{prefix}{operation}"),
+     *dest,&reg(*left),&reg(*right));
+   }
+   Op::Equal{dest,left,right}|Op::NotEqual{dest,left,right}=>{
+    let Kind::Scalar(source_ty)=kind(*left)? else{
+     return fail("tagged comparison source not scalar");
+    };
+    let comparison=if matches!(op,Op::Equal{..}){"eq"}else{"ne"};
+    self.line(format!("{} = icmp {comparison} {} {}, {}",
+     reg(*dest),scalar(source_ty),reg(*left),reg(*right)
+    ));
    }
    Op::Neg{dest,value}=>{
     self.checked_arithmetic("ssub",*dest,"0",&reg(*value));
@@ -221,6 +238,9 @@ pub fn emit_ir(program:&Program)->Result<String>{
   "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64,i64)",
   "declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64,i64)",
   "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64,i64)",
+  "declare { i64, i1 } @llvm.usub.with.overflow.i64(i64,i64)",
+  "declare { i64, i1 } @llvm.smul.with.overflow.i64(i64,i64)",
+  "declare { i64, i1 } @llvm.umul.with.overflow.i64(i64,i64)",
  ].iter().map(|line|(*line).to_string()));
  for function in &functions{
   writer.function(function,&all)?;
@@ -275,6 +295,16 @@ pub fn emit_ir(program:&Program)->Result<String>{
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn tagged_llvm_uses_checked_mul_sub_and_integer_conditions(){
+  let ast=parse("fn main()->Result<i64,bool>{ \
+   if 4==4{return Ok(7*3-9);}else{return Err(true);} }").unwrap();
+  let ir=emit_ir(&ast).unwrap();
+  assert!(ir.contains("@llvm.smul.with.overflow.i64"));
+  assert!(ir.contains("@llvm.ssub.with.overflow.i64"));
+  assert!(ir.contains("icmp eq i64"));
+  assert!(ir.contains("insertvalue { i8, i64 }"));
+ }
  #[test]
  fn llvm_result_try_produces_aggregate_returns_and_early_exit(){
   let ast=parse("fn read()->Result<i64,bool>{return Ok(7);} \
