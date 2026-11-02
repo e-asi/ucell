@@ -104,7 +104,19 @@ No PostgreSQL dependency reintroduced; no compile, test, CI, native execution or
 - Actor/async HIR explicitly reports `SumBackendUnsupported`
   on tagged or propagating expressions, avoiding an incorrect
   hot-update/continuation ABI.
-- OPEN: actual tagged sum CFG MIR and LLVM backend with
-  construction/destruction, branching and `?` early return;
-  cross-function error representation, ownership/drop and
-  async continuation frame layout. Not built/tested.
+- NEW restricted synchronous implementation: `ucellc-mir::tagged`
+  now lowers shallow `Option<scalar>`/`Result<scalar,scalar>` into
+  typed `Make/IsTag/Payload/Call` operations and explicit CFG
+  `Return/Branch` exits. `?` returns a freshly typed failure
+  immediately; success payload extraction occurs on the matching
+  tag edge. `ucellc-llvm::tagged_llvm` emits real LLVM aggregate
+  `{i8,i64}` or `{i8,i1}` native functions with checked
+  add/subtract/multiply, malformed tag traps and a tagged main
+  wrapper that exits 0 on Some/Ok, 1 on None/Err.
+  `ucellc emit-mir/emit-llvm/build` source routing now selects
+  this aggregate path rather than scalar sentinel substitution.
+  Source tests and real .cer examples added, UNEXECUTED.
+- OPEN: mixed scalar/tagged calling signatures, tagged args/locals,
+  nested sums, tagged generics, deconstruction match, complete CFG
+  joins, ownership/drop, stable FFI/CodeImage ABI and Actor/async
+  continuation layout. No compilation/native ABI acceptance done.
