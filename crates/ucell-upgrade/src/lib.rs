@@ -22,6 +22,8 @@ pub enum UpgradeError {
     DuplicateVersion,
     RetentionLimit,
     ConcurrentActivation,
+    StateConflict,
+    RevisionExhausted,
     MigrationRejected,
     HandlerPanicked,
     MigrationPanicked,
@@ -126,22 +128,93 @@ struct Inner {
     code: Arc<CodeImage>,
     schema: Schema,
     state: Value,
+    // Every successful state turn or migration gets a unique revision.
+    revision: u64,
 }
 
 /// A single serial mutation boundary. Mutex serializes dispatch and migrate.
 /// State is canonical data, never an untyped old-version native State*.
-pub struct VersionedCell { inner: Mutex<Inner> }
+/// An opaque snapshot remains owned by one particular Actor cell.
+/// Pinned CodeImage and schema are retained until the checkpoint drops.
+#[derive(Clone)]
+pub struct StateCheckpoint {
+    owner: Arc<()>,
+    code: Arc<CodeImage>,
+    schema: Schema,
+    state: Value,
+    revision: u64,
+}
+impl StateCheckpoint {
+    pub fn version(&self) -> u64 { self.code.version }
+    pub fn revision(&self) -> u64 { self.revision }
+}
+pub struct VersionedCell {
+    inner: Mutex<Inner>,
+    // Pointer-unique within this process: cannot apply another Actor's
+    // state checkpoint even when type/version/revision happen to match.
+    identity: Arc<()>,
+}
 impl VersionedCell {
     pub fn new(code: Arc<CodeImage>, schema: Schema, state: Value) -> Result<Self, UpgradeError> {
         if code.state_schema != schema.version { return Err(UpgradeError::WrongVersion); }
         schema.validate(&state)?;
-        Ok(Self { inner: Mutex::new(Inner { code, schema, state }) })
+        Ok(Self {
+            inner: Mutex::new(Inner { code, schema, state, revision: 0 }),
+            identity: Arc::new(()),
+        })
     }
     pub fn snapshot(&self) -> Result<(u64, Vec<u8>), UpgradeError> {
         let inner = lock(&self.inner);
         Ok((inner.code.version, encode(&inner.state)?))
     }
     pub fn version(&self) -> u64 { lock(&self.inner).code.version }
+    pub fn revision(&self) -> u64 { lock(&self.inner).revision }
+    /// Snapshot only at a serialized Actor boundary. The pinned native
+    /// image survives staging/activation/reclaim until the snapshot drops.
+    pub fn checkpoint(&self) -> StateCheckpoint {
+        let inner = lock(&self.inner);
+        StateCheckpoint {
+            owner: Arc::clone(&self.identity),
+            code: Arc::clone(&inner.code),
+            schema: inner.schema.clone(),
+            state: inner.state.clone(),
+            revision: inner.revision,
+        }
+    }
+    /// Undo exactly ONE upgrade transition, and only if no handler or
+    /// later migration has changed the state since. This prevents a
+    /// failed release health gate from erasing newer Actor messages.
+    /// External I/O is NOT undone; orchestrators must quarantine
+    /// messaging and coordinate release rollback independently.
+    pub fn restore_after_upgrade(
+        &self, snapshot: StateCheckpoint, upgraded_version: u64,
+    ) -> Result<(), UpgradeError> {
+        if !Arc::ptr_eq(&self.identity, &snapshot.owner) {
+            return Err(UpgradeError::StateConflict);
+        }
+        let mut inner = lock(&self.inner);
+        if upgraded_version == snapshot.code.version ||
+           inner.code.version != upgraded_version ||
+           inner.revision != snapshot.revision.checked_add(1)
+               .ok_or(UpgradeError::RevisionExhausted)? {
+            return Err(UpgradeError::StateConflict);
+        }
+        if inner.revision == u64::MAX { return Err(UpgradeError::RevisionExhausted); }
+        snapshot.schema.validate(&snapshot.state)?;
+        if snapshot.code.state_schema != snapshot.schema.version {
+            return Err(UpgradeError::WrongVersion);
+        }
+        let old_code = std::mem::replace(&mut inner.code, snapshot.code);
+        let old_state = std::mem::replace(&mut inner.state, snapshot.state);
+        inner.schema = snapshot.schema;
+        inner.revision += 1;
+        drop(inner);
+        // Neither guest release nor user payload destructor may run under
+        // the Actor state mutex (native code can re-enter the host).
+        drop(old_state);
+        drop(old_code);
+        Ok(())
+    }
 
     /// Handler reads/modifies a detached shadow copy. A failing handler cannot
     /// leave partially modified state, but irreversible I/O side effects are
@@ -149,12 +222,14 @@ impl VersionedCell {
     pub fn dispatch<R, F>(&self, handler: F) -> Result<R, UpgradeError>
     where F: FnOnce(&mut Value) -> Result<R, UpgradeError> {
         let mut inner = lock(&self.inner);
+        if inner.revision == u64::MAX { return Err(UpgradeError::RevisionExhausted); }
         let _pin = Arc::clone(&inner.code);
         let mut next = inner.state.clone();
         let result = catch_unwind(AssertUnwindSafe(|| handler(&mut next)))
             .map_err(|_| UpgradeError::HandlerPanicked)??;
         inner.schema.validate(&next)?;
         inner.state = next;
+        inner.revision += 1;
         Ok(result)
     }
 
@@ -174,6 +249,7 @@ impl VersionedCell {
         if schema.version != target.state_schema || schema.type_id != inner.schema.type_id {
             return Err(UpgradeError::WrongVersion);
         }
+        if inner.revision == u64::MAX { return Err(UpgradeError::RevisionExhausted); }
         let old = decode(&encode(&inner.state)?)?;
         let new_value = catch_unwind(AssertUnwindSafe(|| converter(&old)))
             .map_err(|_| UpgradeError::MigrationPanicked)??;
@@ -183,6 +259,7 @@ impl VersionedCell {
         let old_image = std::mem::replace(&mut inner.code, target);
         let old_state = std::mem::replace(&mut inner.state, new_value);
         inner.schema = schema;
+        inner.revision += 1;
         // A native library unload / keepalive destructor may re-enter the
         // cell. It must never run while holding its state mutex.
         drop(inner);
@@ -204,11 +281,13 @@ impl VersionedCell {
                 Err(UpgradeError::WrongVersion)
             };
         }
+        if inner.revision == u64::MAX { return Err(UpgradeError::RevisionExhausted); }
         let state = inner.schema.adapt(&schema, &inner.state)?;
         schema.validate(&state)?;
         let old_state = std::mem::replace(&mut inner.state, state);
         inner.schema = schema;
         let old_image = std::mem::replace(&mut inner.code, target);
+        inner.revision += 1;
         drop(inner);
         drop(old_state);
         drop(old_image);
