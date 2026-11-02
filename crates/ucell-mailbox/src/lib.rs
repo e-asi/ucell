@@ -15,6 +15,22 @@ pub type Tag=u64;
 pub enum RecvError{Timeout,Closed}
 #[derive(Debug,PartialEq,Eq)]
 pub enum SendError<M>{Full(M),Closed(M),SequenceExhausted(M)}
+/// A tagged batch is admitted as ONE transaction. Failure returns the
+/// original ordered (tag, payload) vector with no copied messages.
+#[derive(Debug,PartialEq,Eq)]
+pub enum SendBatchError<M>{
+ Full(Vec<(Tag,M)>),
+ Closed(Vec<(Tag,M)>),
+ SequenceExhausted(Vec<(Tag,M)>),
+}
+impl<M> SendBatchError<M>{
+ pub fn into_messages(self)->Vec<(Tag,M)>{
+  match self{
+   Self::Full(items)|Self::Closed(items)|
+   Self::SequenceExhausted(items)=>items,
+  }
+ }
+}
 struct Node<M>{
  tag:Tag,value:M,previous:Option<u64>,next:Option<u64>,
 }
@@ -37,6 +53,12 @@ impl<M> Queue<M>{
   if self.next_sequence==u64::MAX{
    return Err(SendError::SequenceExhausted(value));
   }
+  self.append_unchecked(tag,value);
+  Ok(())
+ }
+ /// Caller already owns the queue lock and has reserved BOTH slot
+ /// capacity and the entire sequence number range.
+ fn append_unchecked(&mut self,tag:Tag,value:M){
   let seq=self.next_sequence;
   self.next_sequence+=1;
   let previous=self.last;
@@ -49,7 +71,6 @@ impl<M> Queue<M>{
   self.last=Some(seq);
   self.nodes.insert(seq,node);
   self.by_tag.entry(tag).or_default().push_back(seq);
-  Ok(())
  }
  fn detach(&mut self,seq:u64)->Option<Node<M>>{
   let node=self.nodes.remove(&seq)?;
@@ -106,6 +127,32 @@ impl<M> TaggedMailbox<M>{
  pub fn try_send(&self,tag:Tag,message:M)->Result<(),SendError<M>>{
   let mut state=lock(&self.state);
   state.append(tag,message)?;
+  self.wake.notify_all();
+  Ok(())
+ }
+ /// Append all tagged messages under one lock, preserving both global
+ /// FIFO and independent per-tag FIFO. A failed batch leaves the
+ /// mailbox COMPLETELY unchanged and returns the original Vec.
+ /// The entire sequence range is preflighted before the first write.
+ /// Empty batches are no-ops, including after close.
+ pub fn try_send_batch(
+  &self,messages:Vec<(Tag,M)>
+ )->Result<(),SendBatchError<M>>{
+  if messages.is_empty(){return Ok(());}
+  let mut state=lock(&self.state);
+  if state.closed{return Err(SendBatchError::Closed(messages));}
+  if messages.len()>state.capacity.saturating_sub(state.nodes.len()){
+   return Err(SendBatchError::Full(messages));
+  }
+  let Some(count)=u64::try_from(messages.len()).ok() else{
+   return Err(SendBatchError::SequenceExhausted(messages));
+  };
+  if state.next_sequence.checked_add(count).is_none(){
+   return Err(SendBatchError::SequenceExhausted(messages));
+  }
+  for (tag,message) in messages{
+   state.append_unchecked(tag,message);
+  }
   self.wake.notify_all();
   Ok(())
  }
@@ -181,6 +228,58 @@ impl<M> TaggedMailbox<M>{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]
+ fn atomic_tagged_batch_preserves_global_and_per_tag_fifo(){
+  let q=TaggedMailbox::new(8);
+  q.try_send_batch(vec![(1,10),(2,20),(1,30),(3,40)])
+   .unwrap();
+  assert_eq!(q.try_recv_tag(1),Ok(Some(10)));
+  assert_eq!(q.try_recv_any_batch(3),
+   Ok(vec![(2,20),(1,30),(3,40)]));
+  q.try_send_batch(vec![(2,50),(2,60),(1,70)]).unwrap();
+  assert_eq!(q.try_recv_tag_batch(2,3),Ok(vec![50,60]));
+  assert_eq!(q.try_recv_any(),Ok(Some((1,70))));
+ }
+ #[test]
+ fn full_tagged_batch_rejection_keeps_indexes_and_messages_unchanged(){
+  let q=TaggedMailbox::new(3);
+  q.try_send(9,1).unwrap();
+  let before=lock(&q.state).next_sequence;
+  let rejected=q.try_send_batch(vec![(2,2),(2,3),(4,4)]);
+  assert_eq!(rejected,Err(SendBatchError::Full(
+   vec![(2,2),(2,3),(4,4)])));
+  assert_eq!(lock(&q.state).next_sequence,before);
+  assert_eq!(q.len(),1);
+  assert_eq!(q.try_recv_any(),Ok(Some((9,1))));
+  assert_eq!(q.try_recv_any(),Ok(None));
+ }
+ #[test]
+ fn sequence_exhaustion_rejects_whole_batch_without_mutating_queue(){
+  let q=TaggedMailbox::new(10);
+  {
+   let mut state=lock(&q.state);
+   state.next_sequence=u64::MAX-1;
+  }
+  assert_eq!(q.try_send_batch(vec![(1,10),(2,20)]),
+   Err(SendBatchError::SequenceExhausted(
+    vec![(1,10),(2,20)])));
+  assert_eq!(q.len(),0);
+  assert_eq!(lock(&q.state).next_sequence,u64::MAX-1);
+  q.try_send_batch(vec![(3,30)]).unwrap();
+  assert_eq!(q.try_recv_any(),Ok(Some((3,30))));
+  assert_eq!(q.try_send_batch(vec![(4,40)]),
+   Err(SendBatchError::SequenceExhausted(vec![(4,40)])));
+ }
+ #[test]
+ fn closed_tagged_batch_returns_original_messages_without_copying(){
+  let q=TaggedMailbox::new(3);
+  q.close();
+  let items=vec![(1,String::from("a")),(2,String::from("b"))];
+  assert_eq!(q.try_send_batch(items),Err(SendBatchError::Closed(
+   vec![(1,String::from("a")),(2,String::from("b"))]
+  )));
+  assert_eq!(q.try_send_batch(Vec::new()),Ok(()));
+ }
  #[test]
  fn ordered_selective_receive(){
   let q=TaggedMailbox::new(3);
