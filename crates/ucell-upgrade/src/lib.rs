@@ -523,6 +523,15 @@ impl VersionedCell {
 pub fn restore_batch_after_upgrade(
     entries:&[(&VersionedCell,&StateCheckpoint)], upgraded_version:u64,
 )->Result<usize,UpgradeError>{
+    restore_batch_checked_release(entries,upgraded_version,None)
+}
+/// The receipt-aware path additionally fences the exact target
+/// release ID under ALL Actor locks. Version numbers alone cannot
+/// disambiguate two distinct CodeImages that share a version.
+fn restore_batch_checked_release(
+    entries:&[(&VersionedCell,&StateCheckpoint)],
+    upgraded_version:u64,required_release:Option<[u8;32]>,
+)->Result<usize,UpgradeError>{
     const MAX_BATCH:usize=1024;
     if entries.len()>MAX_BATCH{return Err(UpgradeError::MigrationRejected);}
     if entries.is_empty(){return Ok(0);}
@@ -562,6 +571,7 @@ pub fn restore_batch_after_upgrade(
         }
         if inner.revision!=expected||
             inner.code.version!=upgraded_version||
+            required_release.is_some_and(|id|inner.code.release_id!=id)||
             inner.schema.type_id!=checkpoint.schema.type_id{
             return Err(UpgradeError::StateConflict);
         }
@@ -587,6 +597,37 @@ pub fn restore_batch_after_upgrade(
     Ok(entries.len())
 }
 
+/// Holds the EXACT checkpoints captured by the successful multi-Actor
+/// migration's CAS-protected prepare/commit operation. The caller need
+/// not guess when to snapshot or race with a concurrent Actor turn.
+///
+/// Rollback is allowed only while EACH Actor is still at the published
+/// target release and expected revision; otherwise nothing is changed.
+/// This cannot rollback external I/O or native side effects.
+pub struct BatchMigrationReceipt{
+    previous:Vec<StateCheckpoint>,
+    target_version:u64,
+    target_release_id:[u8;32],
+}
+impl BatchMigrationReceipt{
+    pub fn len(&self)->usize{self.previous.len()}
+    pub fn is_empty(&self)->bool{self.previous.is_empty()}
+    pub fn target_version(&self)->u64{self.target_version}
+    pub fn target_release_id(&self)->[u8;32]{self.target_release_id}
+    /// Performs a one-use, all-or-nothing compare-and-restore of the
+    /// supplied Actors, in the SAME order used for migration.
+    /// A duplicate/missing/reordered Actor fails before committing.
+    pub fn rollback(&self,cells:&[&VersionedCell])->Result<usize,UpgradeError>{
+        if cells.len()!=self.previous.len(){
+            return Err(UpgradeError::StateConflict);
+        }
+        let entries=cells.iter().copied().zip(self.previous.iter())
+            .collect::<Vec<_>>();
+        restore_batch_checked_release(
+            &entries,self.target_version,Some(self.target_release_id)
+        )
+    }
+}
 /// Optimistically prepare additive migrations for multiple Actors, then
 /// publish ALL their new states under deterministically ordered state locks.
 /// No user converter is run under a collection of Actor locks.
@@ -610,9 +651,26 @@ pub fn migrate_additive_batch_bounded(
     cells:&[&VersionedCell],target:Arc<CodeImage>,schema:Schema,
     max_prepared_bytes:usize,
 )->Result<usize,UpgradeError>{
+    migrate_additive_batch_checkpointed_bounded(
+        cells,target,schema,max_prepared_bytes
+    ).map(|receipt|receipt.len())
+}
+/// Prepares and CAS-commits a bounded additive migration, returning
+/// exact OLD checkpoints that can be rolled back only if the upgraded
+/// release and every revision remain unchanged. Empty batches return
+/// an empty receipt. No native callback is run under Actor locks.
+pub fn migrate_additive_batch_checkpointed_bounded(
+    cells:&[&VersionedCell],target:Arc<CodeImage>,schema:Schema,
+    max_prepared_bytes:usize,
+)->Result<BatchMigrationReceipt,UpgradeError>{
     const MAX_BATCH:usize=1024;
     if cells.len()>MAX_BATCH{return Err(UpgradeError::MigrationRejected);}
-    if cells.is_empty(){return Ok(0);}
+    if cells.is_empty(){
+        return Ok(BatchMigrationReceipt{
+            previous:Vec::new(),target_version:target.version,
+            target_release_id:target.release_id,
+        });
+    }
     if schema.version!=target.state_schema{return Err(UpgradeError::WrongVersion);}
     let mut seen=HashSet::with_capacity(cells.len());
     let mut snapshots=Vec::with_capacity(cells.len());
@@ -678,7 +736,10 @@ pub fn migrate_additive_batch_bounded(
     }
     drop(guards);
     drop(retired); // Native release destructor/FFI cleanup outside ALL locks.
-    Ok(cells.len())
+    Ok(BatchMigrationReceipt{
+        previous:snapshots,target_version:target.version,
+        target_release_id:target.release_id,
+    })
 }
 
 #[cfg(test)]
@@ -692,6 +753,57 @@ mod tests {
             fields.push(Field { id: 2, name: "energy".into(), kind: Kind::U64, default: Some(Value::U64(100)) });
         }
         Schema { type_id: 15, version, fields }
+    }
+    #[test]
+    fn migration_receipt_exact_rollback_restores_all_cells(){
+        let first=VersionedCell::new(
+            Arc::new(CodeImage::new(1,[1;32],1,())),schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(3))]))
+        ).unwrap();
+        let second=VersionedCell::new(
+            Arc::new(CodeImage::new(1,[1;32],1,())),schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(8))]))
+        ).unwrap();
+        let receipt=migrate_additive_batch_checkpointed_bounded(
+            &[&first,&second],Arc::new(CodeImage::new(2,[2;32],2,())),
+            schema(2),1024
+        ).unwrap();
+        assert_eq!(receipt.len(),2);
+        assert_eq!(receipt.target_version(),2);
+        assert_eq!(receipt.target_release_id(),[2;32]);
+        assert_eq!(first.version(),2);
+        assert_eq!(second.version(),2);
+        assert_eq!(receipt.rollback(&[&first,&second]),Ok(2));
+        assert_eq!((first.version(),second.version()),(1,1));
+        assert_eq!((first.revision(),second.revision()),(2,2));
+        assert_eq!(receipt.rollback(&[&first,&second]),
+            Err(UpgradeError::StateConflict));
+    }
+    #[test]
+    fn migration_receipt_rejects_reordered_cells_and_intervening_turns(){
+        let first=VersionedCell::new(
+            Arc::new(CodeImage::new(1,[1;32],1,())),schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(3))]))
+        ).unwrap();
+        let second=VersionedCell::new(
+            Arc::new(CodeImage::new(1,[1;32],1,())),schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(8))]))
+        ).unwrap();
+        let receipt=migrate_additive_batch_checkpointed_bounded(
+            &[&first,&second],Arc::new(CodeImage::new(2,[2;32],2,())),
+            schema(2),1024
+        ).unwrap();
+        assert_eq!(receipt.rollback(&[&second,&first]),
+            Err(UpgradeError::StateConflict));
+        first.dispatch(|value|{
+            let Value::Record(fields)=value else{panic!("record")};
+            fields.insert(1,Value::I64(4));
+            Ok(())
+        }).unwrap();
+        assert_eq!(receipt.rollback(&[&first,&second]),
+            Err(UpgradeError::StateConflict));
+        assert_eq!(second.version(),2,
+            "a conflict in any Actor must block rollback of ALL Actors");
     }
     #[test]
     fn preflight_snapshot_rejects_aba_from_external_publishers(){
