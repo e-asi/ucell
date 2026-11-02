@@ -391,6 +391,28 @@ mod tests{
    vec![2,3]);
  }
  #[test]
+ fn hybrid_collects_exact_signed_patches_from_multiple_async_handlers(){
+  let code="actor Bank { state { @id(1) balance:u64=10 } on @id(1) Deposit(n:u64)->u64 { state.balance+=n; return state.balance; } async on @id(2) Charge(n:u64)->u64 { let paid:u64=await pay(n); state.balance+=paid; return paid; } async on @id(3) Confirm(n:u64)->bool { let accepted:bool=await check(n); if accepted { state.balance+=5; } else { state.balance+=0; } return accepted; } async on @id(4) Quote(n:u64)->u64 { let price:u64=await quote(n); return price; } }";
+  let program=parse(code).unwrap();
+  let output=generate(&program,"Bank",4,Path::new("/tmp/ucell")).unwrap();
+  let bytes=output.async_patch_directory.as_ref().expect("signed patch directory");
+  let dir=ucell_schema::AsyncStatePatchDirectory::decode(
+   bytes,&output.generated.schema
+  ).unwrap();
+  assert_eq!(dir.patches.len(),2);
+  assert_eq!(dir.patches[0].message_id,2);
+  assert_eq!(dir.patches[1].message_id,3);
+  assert!(dir.select(4).is_none(),"read-only handler must not need CAS patch");
+  assert!(matches!(
+   &dir.select(3).unwrap().changes[0].input,
+   ucell_schema::PatchInput::SelectBool{..}
+  ));
+  let contract=ucell_schema::AsyncActorDirectory::decode(
+   &output.async_contract
+  ).unwrap();
+  assert_eq!(contract.handlers.len(),3);
+ }
+ #[test]
  fn hybrid_rejects_ambiguous_or_incomplete_handler_profiles(){
   let code="actor A { state { @id(1) n:u64=1 } async on @id(1) Read()->u64 { let n:u64=await fetch(state.n); return n; } }";
   let program=parse(code).unwrap();
