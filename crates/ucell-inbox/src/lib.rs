@@ -389,12 +389,15 @@ impl DurableInbox{
   if !allow_uncertain&&journal.entries.values().any(
    |entry|entry.phase==Phase::IntentLogged
   ){return Err(Error::Unresolved);}
+  // Verify that the complete checkpoint can fit BEFORE sealing an
+  // otherwise healthy Runtime. Capacity/validation errors should not
+  // force a restart when no destination was ever written.
+  let (bytes,metadata)=checkpoint::encode(&journal)?;
   journal.sealed=true;
   if let Err(err)=journal.file.sync_all(){
    journal.poisoned=true;
    return Err(Error::Io(err));
   }
-  let (bytes,metadata)=checkpoint::encode(&journal)?;
   let mut target=OpenOptions::new().write(true).create_new(true)
    .open(destination)?;
   if let Err(err)=target.write_all(&bytes).and_then(|_|target.sync_all()){
