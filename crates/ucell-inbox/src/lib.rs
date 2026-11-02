@@ -2,7 +2,7 @@
 //! This is NOT exactly-once execution or protected against filesystem rollback.
 //! The IntentLogged state is deliberately uncertain after a crash: the Host
 //! MUST NOT replay the external effect without an external idempotency proof.
-use std::collections::HashMap;
+use std::collections::{HashMap,BinaryHeap};
 use std::fs::{File,OpenOptions};
 use std::io::{self,Read,Seek,SeekFrom,Write};
 use std::path::Path;
@@ -267,6 +267,33 @@ impl DurableInbox{
    .filter(|(_,value)|value.phase==Phase::IntentLogged)
    .map(|(key,value)|(*key,value.clone())).collect()
  }
+ /// Deterministic, bounded page of unresolved dispatches for one stable
+ /// Actor identity. Keeps at most min(limit, 512) request IDs in memory
+ /// while scanning the hash index, and only clones the returned frames.
+ /// Cursor is exclusive; callers may restart a page after concurrent
+ /// changes. It is NOT a transactionally frozen journal snapshot.
+ pub fn pending_reconciliation_page(
+  &self,actor:ActorKey,after_request_id:u128,limit:usize
+ )->Vec<(RequestKey,Entry)>{
+  let count=limit.min(512);
+  if count==0{return Vec::new();}
+  let journal=lock(&self.inner);
+  let mut smallest=BinaryHeap::with_capacity(count);
+  for (key,entry) in &journal.entries{
+   if key.actor!=actor||key.request_id<=after_request_id||
+      entry.phase!=Phase::IntentLogged{continue;}
+   if smallest.len()<count{
+    smallest.push(key.request_id);
+   }else if smallest.peek().is_some_and(|last|key.request_id<*last){
+    smallest.pop();
+    smallest.push(key.request_id);
+   }
+  }
+  smallest.into_sorted_vec().into_iter().filter_map(|request_id|{
+   let key=RequestKey{actor,request_id};
+   journal.entries.get(&key).cloned().map(|entry|(key,entry))
+  }).collect()
+ }
  pub fn entry_count(&self)->usize{lock(&self.inner).entries.len()}
  /// Number of fsync-backed journal transitions. Persist an external floor
  /// independently to detect full-record journal rollback on future opens.
@@ -329,6 +356,39 @@ mod tests{
    DurableInbox::open_with_floor(&path,3),Err(Error::Rollback)
   ));
   assert_eq!(DurableInbox::open_with_floor(&path,2).unwrap().sequence(),2);
+  std::fs::remove_file(path).unwrap();
+ }
+ #[test]
+ fn bounded_reconciliation_pages_return_stable_order_and_exact_actor(){
+  let path=path();
+  let inbox=DurableInbox::open(&path).unwrap();
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  let actor=key().actor;
+  for id in [41u128,39,47,40,42]{
+   let request=RequestKey{actor,request_id:id};
+   inbox.prepare(request,[1;32],[2;32],&frame).unwrap();
+   inbox.mark_dispatched(request).unwrap();
+  }
+  let other=RequestKey{
+   actor:ActorKey{durable_id:actor.durable_id+1,incarnation:actor.incarnation},
+   request_id:38,
+  };
+  inbox.prepare(other,[1;32],[2;32],&frame).unwrap();
+  inbox.mark_dispatched(other).unwrap();
+  assert!(inbox.pending_reconciliation_page(actor,0,0).is_empty());
+  let first=inbox.pending_reconciliation_page(actor,0,2);
+  assert_eq!(first.iter().map(|(key,_)|key.request_id).collect::<Vec<_>>(),
+   vec![39,40]);
+  let second=inbox.pending_reconciliation_page(actor,40,2);
+  assert_eq!(second.iter().map(|(key,_)|key.request_id).collect::<Vec<_>>(),
+   vec![41,42]);
+  let third=inbox.pending_reconciliation_page(actor,42,2);
+  assert_eq!(third.iter().map(|(key,_)|key.request_id).collect::<Vec<_>>(),
+   vec![47]);
+  let result=inbox.pending_reconciliation_page(actor,47,2);
+  assert!(result.is_empty());
+  assert_eq!(inbox.pending_reconciliation_page(other.actor,0,2).len(),1);
+  drop(inbox);
   std::fs::remove_file(path).unwrap();
  }
  #[test]
