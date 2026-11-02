@@ -6,7 +6,8 @@
 //! No messages are copied; only sequence IDs appear in tag indexes.
 //! All queue state is changed under ONE mutex, so tag/global FIFO,
 //! capacity and lost-wakeup invariants remain consistent.
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap,HashMap,HashSet};
 use std::sync::{Condvar,Mutex,MutexGuard};
 use std::time::{Duration,Instant};
 
@@ -157,6 +158,39 @@ impl<M> Queue<M>{
    .min()?;
   let node=self.detach(seq).expect("selected tag head remains indexed");
   Some((node.tag,node.value))
+ }
+ /// Merge each selected per-tag FIFO by global sequence, without
+ /// rescanning every tag after every message. A min-heap holds at most
+ /// one current head for each DISTINCT selected and present tag.
+ /// This is O(unique tags + extracted * log(unique tags)) instead
+ /// of O(extracted * tags.len()) in a large selective batch.
+ fn pop_select_batch(&mut self,tags:&[Tag],max:usize)->Vec<(Tag,M)>{
+  let limit=max.min(self.nodes.len()).min(MAX_RECEIVE_BATCH);
+  let mut result=Vec::with_capacity(limit);
+  if limit==0||tags.is_empty(){return result;}
+  let mut seen=HashSet::new();
+  let mut candidates=BinaryHeap::new();
+  for &tag in tags{
+   if seen.insert(tag){
+    if let Some(seq)=self.by_tag.get(&tag).and_then(|list|list.first){
+     candidates.push(Reverse((seq,tag)));
+    }
+   }
+  }
+  for _ in 0..limit{
+   let Some(Reverse((seq,tag)))=candidates.pop() else{break;};
+   debug_assert_eq!(
+    self.by_tag.get(&tag).and_then(|list|list.first),
+    Some(seq),
+    "selective heap head must be current"
+   );
+   let node=self.detach(seq).expect("heap head links to live node");
+   result.push((tag,node.value));
+   if let Some(next)=self.by_tag.get(&tag).and_then(|list|list.first){
+    candidates.push(Reverse((next,tag)));
+   }
+  }
+  result
  }
 }
 impl<M> TaggedMailbox<M>{
@@ -349,12 +383,7 @@ impl<M> TaggedMailbox<M>{
   ->Result<Vec<(Tag,M)>,RecvError>{
   if max==0{return Ok(Vec::new());}
   let mut queue=lock(&self.state);
-  let count=max.min(queue.nodes.len()).min(MAX_RECEIVE_BATCH);
-  let mut batch=Vec::with_capacity(count);
-  for _ in 0..count{
-   let Some(message)=queue.pop_select(tags) else{break;};
-   batch.push(message);
-  }
+  let batch=queue.pop_select_batch(tags,max);
   if batch.is_empty()&&queue.closed{Err(RecvError::Closed)}
   else{Ok(batch)}
  }
@@ -636,6 +665,36 @@ mod tests{
   q.try_send(1,8).unwrap();
   assert_eq!(q.close_and_take_pending(),vec![(1,8)]);
   assert_eq!(worker.join().unwrap(),Err(RecvError::Closed));
+ }
+ #[test]
+ fn heap_selected_batch_matches_reference_fifo_with_duplicate_and_missing_tags(){
+  let mailbox=TaggedMailbox::new(2048);
+  let mut reference=Vec::new();
+  for n in 0..1300u64{
+   let item=(n%47,n);
+   mailbox.try_send(item.0,item.1).unwrap();
+   reference.push(item);
+  }
+  let selected=(0..80u64).map(|n|n%21)
+   .chain([999,999,2,2]).collect::<Vec<_>>();
+  let expected=reference.iter().copied()
+   .filter(|(tag,_)|selected.contains(tag)).collect::<Vec<_>>();
+  let actual=mailbox.try_recv_select_batch(&selected,usize::MAX).unwrap();
+  assert_eq!(actual,expected);
+  let unchanged=reference.into_iter()
+   .filter(|(tag,_)|!selected.contains(tag)).collect::<Vec<_>>();
+  assert_eq!(mailbox.try_recv_any_batch(usize::MAX),Ok(unchanged));
+ }
+ #[test]
+ fn selected_batch_with_one_or_zero_tags_matches_single_tag_receive(){
+  let mailbox=TaggedMailbox::new(8);
+  mailbox.try_send_batch(vec![(1,10),(2,20),(1,30),(3,40)]).unwrap();
+  assert_eq!(mailbox.try_recv_select_batch(&[],usize::MAX),
+   Ok(Vec::new()));
+  assert_eq!(mailbox.try_recv_select_batch(&[1,1,1],usize::MAX),
+   Ok(vec![(1,10),(1,30)]));
+  assert_eq!(mailbox.try_recv_tag(2),Ok(Some(20)));
+  assert_eq!(mailbox.try_recv_any(),Ok(Some((3,40))));
  }
  #[test]
  fn selective_any_of_tags_follows_global_fifo_and_preserves_unmatched(){
