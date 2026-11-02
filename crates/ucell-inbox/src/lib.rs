@@ -836,6 +836,25 @@ mod tests{
    });
    Ok(())
   }
+  fn publish_head(
+   &self,owner:OwnerEpoch,generation:u64,
+   expected:JournalHead,updated:JournalHead
+  )->Result<(),Error>{
+   self.verify_current(owner)?;
+   if expected.sequence.checked_add(1)!=Some(updated.sequence)||
+      updated.tip==[0;32]{return Err(Error::Fenced);}
+   let mut active=lock(&self.active);
+   let mut head=lock(&self.expected);
+   if active.owner!=owner||active.generation!=generation||
+      active.exact_head!=Some(expected)||
+      *head!=Some(expected){
+    return Err(Error::Fenced);
+   }
+   active.min_sequence=updated.sequence;
+   active.exact_head=Some(updated);
+   *head=Some(updated);
+   Ok(())
+  }
  }
  #[test]
  fn externally_selected_genesis_reopens_without_creating_missing_file(){
@@ -885,26 +904,36 @@ mod tests{
     owner,generation:1,path:source.clone(),
     anchor:CheckpointAnchor{
      source_sequence:0,source_tip:[0;32],checkpoint_tip:[0;32]
-    },min_sequence:0,exact_head:None,
+    },min_sequence:0,
+    exact_head:Some(JournalHead{sequence:0,tip:[0;32]}),
    }),
-   expected:Mutex::new(None),
+   expected:Mutex::new(Some(JournalHead{sequence:0,tip:[0;32]})),
   });
   let inbox=DurableInbox::open(&source).unwrap()
    .with_owner_fence(OwnerFence::new(owner,authority.clone()).unwrap())
-   .unwrap();
+   .unwrap()
+   .with_segment_authority(authority.clone()).unwrap();
   let request=key();
   let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
   let reply=encode(&Value::U64(11)).unwrap();
   inbox.prepare(request,[1;32],[2;32],&frame).unwrap();
   inbox.mark_dispatched(request).unwrap();
   inbox.complete(request,&reply).unwrap();
-  *lock(&authority.expected)=Some(inbox.checked_head().unwrap());
+  assert_eq!(*lock(&authority.expected),Some(inbox.checked_head().unwrap()));
   let meta=inbox.rotate_online_managed(&next,2,authority.as_ref()).unwrap();
   assert_eq!(inbox.active_segment_path().unwrap(),next);
   assert_eq!(lock(&authority.active).anchor,meta.anchor());
   assert_eq!(lock(&authority.active).generation,2);
   let later=RequestKey{request_id:88,..key()};
   inbox.prepare(later,[1;32],[2;32],&frame).unwrap();
+  assert_eq!(
+   lock(&authority.active).exact_head,
+   Some(inbox.checked_head().unwrap())
+  );
+  assert_eq!(
+   lock(&authority.active).min_sequence,
+   meta.source_sequence+1
+  );
   drop(inbox);
   let restored=DurableInbox::open_latest_from_authority(
    owner,Arc::clone(&authority)
@@ -944,6 +973,9 @@ mod tests{
   }
   fn publish_rotation(&self,_:OwnerEpoch,_:JournalHead,_:&ActiveSegment)
    ->Result<(),Error>{Err(Error::Fenced)}
+  fn publish_head(
+   &self,_:OwnerEpoch,_:u64,_:JournalHead,_:JournalHead
+  )->Result<(),Error>{Err(Error::Fenced)}
  }
  #[test]
  fn restart_refuses_segment_generation_change_while_parsing_disk(){
