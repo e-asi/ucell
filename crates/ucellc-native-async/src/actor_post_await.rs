@@ -3,7 +3,7 @@
 //! metadata candidate recipe consumed by AsyncCommitSession + the
 //! ORIGINAL StateTicket mailbox CAS. Nothing may mutate state during
 //! native continuation execution.
-use std::collections::HashMap;
+use std::collections::{BTreeMap,HashMap};
 use ucell_schema::{
  AsyncStatePatchPlan,FieldPatch,PatchOp,PatchInput,Kind,Schema,Value
 };
@@ -158,29 +158,49 @@ pub fn split(
   if true_arm.len()!=false_arm.len()||true_arm.len()>64{
    return Err(error("conditional state patch arms must cover same fields"));
   }
-  for (yes,no) in true_arm.iter().zip(false_arm.iter()){
-   let (name,operator,when_yes)=field_write(yes)
-    .ok_or_else(||error("conditional patch arms may contain only field writes"))?;
-   let (other,other_op,when_no)=field_write(no)
-    .ok_or_else(||error("conditional patch arms may contain only field writes"))?;
-   if name!=other||operator!=other_op{
-    return Err(error("conditional patch arms must use identical field/operator"));
+  // Each arm may mention independent fields in a different order.
+  // Resolve by STABLE field IDs and sort deterministically; reject
+  // duplicates, mismatched operations, nonliteral operands and any
+  // field not written on BOTH paths before emitting one signed plan.
+  let build_arm=|body:&[Statement]|->Result<BTreeMap<u32,(PatchOp,Value)>>{
+   let mut writes=BTreeMap::new();
+   for statement in body{
+    let (name,operator,rhs)=field_write(statement)
+     .ok_or_else(||error("conditional patch arms may contain only field writes"))?;
+    let (id,field_kind)=*fields.get(name).ok_or_else(||
+     error("unknown Actor state patch field")
+    )?;
+    let op=match operator{
+     "="=>PatchOp::Set,"+="=>PatchOp::Add,"-="=>PatchOp::Subtract,
+     _=>return Err(error("post-await conditional supports only = += -=")),
+    };
+    let PatchInput::Constant(constant)=value(
+     rhs,field_kind,"__ucell_conditional_literal_only"
+    )? else{
+     return Err(error("conditional patch operand must be a literal constant"));
+    };
+    if writes.insert(id,(op,constant)).is_some(){
+     return Err(error("duplicate Actor field write in conditional arm"));
+    }
    }
-   let (id,field_kind)=*fields.get(name).ok_or_else(||
-    error("unknown Actor state patch field")
-   )?;
-   let op=match operator{
-    "="=>PatchOp::Set,"+="=>PatchOp::Add,"-="=>PatchOp::Subtract,
-    _=>return Err(error("post-await conditional supports only = += -=")),
+   Ok(writes)
+  };
+  let yes=build_arm(true_arm)?;
+  let no=build_arm(false_arm)?;
+  if yes.is_empty()||yes.len()!=no.len(){
+   return Err(error("conditional Actor patches require both full branches"));
+  }
+  for (id,(op,when_true)) in yes{
+   let Some((false_op,when_false))=no.get(&id) else{
+    return Err(error("conditional patch arms must write same field IDs"));
    };
-   let t=value(when_yes,field_kind,"__ucell_conditional_literal_only")?;
-   let f=value(when_no,field_kind,"__ucell_conditional_literal_only")?;
-   let (PatchInput::Constant(when_true),PatchInput::Constant(when_false))=
-    (t,f) else{
-    return Err(error("conditional patch operand must be a literal constant"));
-   };
+   if op!=*false_op{
+    return Err(error("conditional patch arms must use identical operators"));
+   }
    patches.push(FieldPatch{
-    id,op,input:PatchInput::SelectBool{when_true,when_false}
+    id,op,input:PatchInput::SelectBool{
+     when_true,when_false:when_false.clone()
+    }
    });
   }
  }else{
