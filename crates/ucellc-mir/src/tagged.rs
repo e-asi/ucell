@@ -826,6 +826,35 @@ mod tests{
   assert!(lower(&ucellc_parser::parse(source).unwrap()).is_ok());
  }
  #[test]
+ fn heterogeneous_calls_reject_implicit_sum_unwrap_and_try_in_scalar_function(){
+  for source in [
+   "fn read()->Result<i64,bool>{return Ok(9);} \
+    fn main()->i64{return read();}",
+   "fn read()->Result<i64,bool>{return Ok(9);} \
+    fn main()->i64{let n:i64=read()?;return n;}",
+   "fn read()->Option<i64>{return Some(3);} \
+    fn main()->Result<i64,bool>{return Ok(read());}",
+   "fn read()->Result<i64,bool>{return Ok(9);} \
+    fn main()->Result<i64,bool>{let n:bool=read();return Ok(1);}",
+  ]{
+   let program=ucellc_parser::parse(source).unwrap();
+   assert!(lower(&program).is_err(),
+    "invalid scalar/tagged conversion should reject: {source}");
+  }
+ }
+ #[test]
+ fn scalar_function_may_forward_tagged_parameter_without_unwrapping(){
+  let source=
+   "fn scalar(value:Option<i64>)->i64{return 7;} \
+    fn main()->Option<i64>{return Some(scalar(None()));}";
+  let functions=lower(&ucellc_parser::parse(source).unwrap()).unwrap();
+  let scalar=functions.iter().find(|f|f.name=="scalar").unwrap();
+  assert_eq!(scalar.signature.result,Kind::Scalar(Scalar::I64));
+  assert_eq!(scalar.signature.parameters,vec![
+   Kind::Sum(Sum::Option(Scalar::I64))
+  ]);
+ }
+ #[test]
  fn tagged_sum_values_can_be_locals_parameters_and_direct_returns(){
   let ast=parse(
    "fn read()->Result<i64,bool>{return Ok(7);} \
