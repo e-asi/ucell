@@ -1142,6 +1142,36 @@ mod tests{
   std::fs::remove_file(source).unwrap();
  }
  #[test]
+ fn oversized_reconciliation_suffix_does_not_invoke_approval(){
+  let source=path();
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  let writer=DurableInbox::open(&source).unwrap();
+  for id in 1..=tail_recovery::MAX_REVIEW_RECORDS+1{
+   let request=RequestKey{
+    actor:key().actor,request_id:id as u128
+   };
+   writer.prepare(request,[1;32],[2;32],&frame).unwrap();
+  }
+  drop(writer);
+  let original=JournalHead{sequence:0,tip:[0;32]};
+  let (owner,authority)=fresh_test_segment_authority(&source,original);
+  let audit=DurableInbox::inspect_authoritative_tail(
+   owner,authority.as_ref()
+  ).unwrap();
+  assert_eq!(audit.unanchored_records,
+   tail_recovery::MAX_REVIEW_RECORDS+1);
+  assert!(!audit.review_complete());
+  let mut approved=false;
+  assert!(matches!(DurableInbox::adopt_reviewed_tail_from_authority(
+   owner,authority.clone(),|_,_|{
+    approved=true;Ok(())
+   }
+  ),Err(Error::Rollback)));
+  assert!(!approved);
+  assert_eq!(lock(&authority.active).exact_head,Some(original));
+  std::fs::remove_file(source).unwrap();
+ }
+ #[test]
  fn reviewer_denial_does_not_advance_any_orphan_record(){
   let source=path();
   let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
