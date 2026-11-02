@@ -56,3 +56,64 @@ Cargo workspace 是 `crates/*` 动态成员；这两个 crate 删除后不再成
 - 不把未验收源码表述为“全部完成”；最终必须执行多平台编译、单元测试、并发测试、基准、热更新失败注入及安全验收。
 - 历史 SQL 与持久化专项记录可从 Git 历史查看，但**不再决定当前开发方向**。
 
+
+
+## P0 continuation: scalar generic monomorphization + module/import static linker (2026-11-02)
+
+- Only branch `feature/runtime-s0`. No SQL/PostgreSQL changes.
+  No compilation, tests, CI, clang executable build, benchmark or
+  cross-platform acceptance executed, per user request.
+- Parser: Function gains `type_params:Vec<String>`; declarations such
+  as `fn id<T>(x:T)->T` and bounded 8-param syntax now parse with
+  duplicate/empty checks. Actor handlers reject generics. Program
+  gains `imports:Vec<String>` with bounded, deduplicated dotted
+  `import a.b;` declarations following `module`.
+  MIR and native Actor transformed Function constructors were updated.
+- New `ucellc-mir/src/monomorphize.rs`: closed-world, typed
+  `i64/u64/bool` generic instantiation from scalar argument types
+  and known function signatures. Substitute parameters, local
+  annotations and returns; cache each concrete specialization
+  once, max 256, and rewrite call sites including nested calls.
+  Unsupported/uninferable/conflicting type parameters, aggregate
+  or async generics and unsafe symbols are explicit errors.
+  Even unused generic templates are signature-validated.
+  Non-generic modules are passed through unchanged.
+- `ucellc-cli::program` now specializes first before HIR/effect/
+  ownership checks; `ucellc-mir::lower_functions` specializes for
+  standalone native LLVM emit entry points. HIR rejects raw generic
+  templates and unresolved imports; standalone MIR rejects unresolved
+  imports. LLVM source tests cover independently emitted scalar
+  generic symbols and ABI-typed calls.
+- New `crates/ucellc-project`: static offline import resolver for
+  modules mapped from `ROOT/app/math.cer` to `module app.math`.
+  Enforces canonical source-root confinement, regular files,
+  bounded source bytes/modules, exact module declaration, acyclic
+  import DAG and explicit `pub fn` visibility; unresolved,
+  private, ambiguous or duplicate native function symbols reject.
+  Rewrites qualified/unqualified calls to deterministic LLVM-safe
+  names; root module's main becomes executable `main`.
+  Parser project metadata is removed only after successful link.
+  Actor/aggregate cross-module ABI is deliberately unsupported.
+- Compiler CLI now supports:
+  `ucellc check-project ROOT_DIR ENTRY_MODULE`,
+  `ucellc emit-project-llvm ROOT_DIR ENTRY_MODULE OUTPUT.ll`,
+  `ucellc build-project ROOT_DIR ENTRY_MODULE OUTPUT`.
+  Legacy single-file build emits explicit use-project diagnostic if
+  unresolved imports exist, never silently ignores dependencies.
+- New examples: `examples/generic-scalar/main.cer` and
+  `examples/module-project/app/{math,main}.cer`.
+  Source tests cover typed LLVM linking, imported generic
+  specialization, reusing identical instantiations, conflicting
+  inferences, unused template errors, private symbols, ambiguity,
+  circular imports, missing path/module declarations and invalid
+  imports; all tests UNEXECUTED.
+- Documents updated: `docs/CORE-ROADMAP.md`,
+  `docs/cer-language-spec-v0.1.md`,
+  `docs/implementation-status.md`. These are source milestone
+  descriptions, NOT acceptance signoff.
+- Next P0: extend generic type inference with explicit type arguments,
+  constraints/traits, aggregates, Option<T>/Result<T,E> and `?` in
+  typed MIR + native LLVM; support public/imported Actor ABI and
+  incremental project linking; improve diagnostic spans and then
+  return to runtime P1 scheduling/I/O, P2 versioned hot update,
+  P3 performance and P4 stdlib.
