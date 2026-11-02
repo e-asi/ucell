@@ -86,4 +86,15 @@ pub trait SegmentAuthority:OwnerEpochAuthority{
  )->Result<(),Error>{
   Err(Error::Unresolved)
  }
+ /// One-shot CAS after a FULL two-pass, page-by-page operator review
+ /// of a long orphan suffix. Never checkpoint or advance an
+ /// intermediate head between approval pages. The caller holds the
+ /// original OS file lock and revalidates the live owner/segment
+ /// before invoking this. Unsupported backends fail closed.
+ fn publish_reconciled_long_tail(
+  &self,_owner:OwnerEpoch,_generation:u64,
+  _expected:JournalHead,_updated:JournalHead,_records:u64
+ )->Result<(),Error>{
+  Err(Error::Unresolved)
+ }
 }
