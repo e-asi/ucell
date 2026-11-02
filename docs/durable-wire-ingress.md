@@ -166,6 +166,72 @@ servers need bounded log rotation, safe recovery processing, and
 provider-level idempotency. `DurableActorRoutePump` does not spawn a
 background progress worker and does not modify legacy ActorRef::send.
 
+## Read-only retry lookup and authoritative reconciliation
+
+`DurableWireGate::lookup_existing(&wire)` checks the complete canonical
+Wire fingerprint AND the saved typed request frame without changing the
+journal. It reports `Prepared`, `Uncertain`, or `Committed` plus
+the original release identity. In `Committed`, it verifies the stored
+response's Actor type, Handler ID, client schema and exact u128 request
+ID before returning the original encoded bytes.
+
+`DurableActorRoutePump::send_wire/send_packet` now consult this
+read-only lookup BEFORE checking execution-queue capacity and BEFORE
+examining the Actor's *current* signed CodeImage. This matters after a
+hot migration: a legitimate older request can replay its already
+persisted response even when that native code is no longer loaded.
+`Uncertain` remains blocked from reexecution even when the old image
+has been unloaded. Conflicting bodies reusing a request ID are
+rejected. Unknown and merely `Prepared` requests still require free
+Actor capacity, a valid current StateTicket, signed PREPARED CodeImage,
+WireRegistry schema validation, and the normal fsync-before-dispatch
+protocol. No new journal entry is written by a saturated admission.
+
+An `IntentLogged` request may be resolved explicitly with
+`DurableWireGate::reconcile_with`, or with the bounded pump's
+`reconcile_with` forwarding method. The latter also rejects a request
+whose execution remains in-flight in that pump.
+
+```rust
+// The Host has ALREADY authenticated the ActorKey and stopped any
+// outstanding invocation for request.request_id.
+// Ask the authoritative provider using its ORIGINAL idempotency key.
+// evidence and the verifier are supplied by the application, NEVER
+// deduced from a timeout, socket close or lack of a reply.
+let committed_packet = pump.reconcile_with(
+    &request,
+    &confirmed_success_response, // status MUST be Ok
+    &provider_receipt_bytes,
+    |ctx, receipt, response| {
+        // Verify provider signatures/transaction IDs, and bind the
+        // provider result to ctx.key, ctx.request_fingerprint,
+        // ctx.release_id, ctx.original_frame and response.
+        provider.verify_original_effect(ctx, receipt, response)
+    },
+)?;
+```
+
+Only a positive verified `ResponseStatus::Ok` is accepted.
+A mismatch, failed verifier, still-active request, non-IntentLogged
+phase or mismatched response identity does not change journal state.
+A verified response passes through the existing `complete()`
+`fsync` barrier before any packet is returned. When application
+semantics cannot provide conclusive evidence, leave the request
+`Uncertain` and report it for human or provider reconciliation.
+
+**Security boundary:** `reconcile_with` does not validate provider
+credentials by itself. A permissive verifier callback would invalidate
+the safety claim. The caller must authenticate the provider and bind
+its proof to the same durable Actor identity and original idempotency
+key. Journal hash chaining is tamper-evidence against accidental
+corruption, not a MAC or filesystem rollback defense. A trusted
+external sequence floor and secure journal storage remain required.
+
+This stage adds source fixtures for the replay/uncertain lookup,
+saturated execution admission, malformed/conflicting request rejection
+and verified reconciliation after a journal reopen. The fixtures were
+not compiled or executed, per the source-first development policy.
+
 ## Limits and boundaries
 
 - A committed WireResponse does not prove the external database,
