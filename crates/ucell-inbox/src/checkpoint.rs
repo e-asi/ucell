@@ -25,7 +25,7 @@ fn canonical(input:&[u8],require_record:bool)->bool{
  if require_record&&!matches!(value,ucell_schema::Value::Record(_)){
   return false;
  }
- matches!(ucell_schema::encode(&value),Ok(bytes) if bytes==input)
+ matches!(ucell_schema::encode(&value),Ok(bytes) if bytes.as_slice()==input)
 }
 
 /// Trusted independently stored activation fence. Saving only a copy
