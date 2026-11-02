@@ -45,6 +45,14 @@ pub struct MaintenanceStatus{
  pub sealed:bool,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum RotationDecision{
+ BelowThreshold,
+ /// A full-state checkpoint would save too little space; never
+ /// rotate repeatedly just because the old log crossed a threshold.
+ NoSpaceBenefit,
+ Rotated(CheckpointMetadata),
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Phase{Prepared=1,IntentLogged=2,Committed=3}
 impl Phase{
  fn decode(byte:u8)->Result<Self,Error>{
@@ -801,6 +809,42 @@ impl DurableInbox{
    };
    authority.publish_rotation(owner,old,&next)
   },Some(next_generation))
+ }
+ /// Poll-driven, one-shot managed rollover policy. There is no
+ /// autonomous background task or implicit auto-deletion of segments.
+ ///
+ /// A rollover is attempted only if the current log crossed a legal
+ /// threshold AND a complete retained-state checkpoint is estimated
+ /// to save at least 4096 bytes. This avoids infinite near-capacity
+ /// rotation when unique request IDs dominate retained history.
+ ///
+ /// Caller supplies an explicitly owned, unique successor filename.
+ /// The external authority supplies the generation and enforces its
+ /// CAS. Failure/ambiguity follows the same poisoning rules as the
+ /// managed rollover path. Host remains responsible for deciding how
+ /// to pause inbound requests and for segment retention policy.
+ pub fn rotate_if_needed_managed<A:SegmentAuthority>(
+  &self,threshold:usize,destination:&Path,authority:&A
+ )->Result<RotationDecision,Error>{
+  if threshold==0||threshold>MAX_LOG{return Err(Error::Invalid);}
+  let owner=self.owner_fence.as_ref().ok_or(Error::Fenced)?.owner;
+  if self.segment_authority.is_none(){return Err(Error::Fenced);}
+  {
+   let mut state=lock(&self.inner);
+   self.check_owner(&mut state,None)?;
+   if state.size<threshold{
+    return Ok(RotationDecision::BelowThreshold);
+   }
+   let estimated=checkpoint::estimated_size(&state)?;
+   if estimated.checked_add(4096).is_none_or(|n|n>=state.size){
+    return Ok(RotationDecision::NoSpaceBenefit);
+   }
+  }
+  let current=authority.current_segment(owner)?;
+  current.validate()?;
+  let next=current.generation.checked_add(1).ok_or(Error::Capacity)?;
+  let result=self.rotate_online_managed(destination,next,authority)?;
+  Ok(RotationDecision::Rotated(result))
  }
  /// Report the writer's current segment path only while its owner
  /// epoch is verified. An external authority must select this same
