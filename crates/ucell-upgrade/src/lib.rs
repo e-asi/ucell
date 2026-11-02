@@ -243,36 +243,47 @@ impl VersionedCell {
 
     /// Adapter may be user-supplied but must be side-effect-free. Panics are
     /// rejected without modifying state/version; SIGSEGV is not isolated.
+    /// Compute the new state outside the Actor mutex. A user converter may
+    /// inspect this cell, so running it under the mutex could self-deadlock.
+    /// The original revision is checked again at the commit boundary: if a
+    /// handler changed the state in the meantime, no update is published.
+    /// Converters must still be side-effect-free: external effects cannot
+    /// be rolled back after a StateConflict or panic.
     pub fn migrate<F>(&self, target: Arc<CodeImage>, schema: Schema, converter: F)
         -> Result<(), UpgradeError>
     where F: FnOnce(&Value) -> Result<Value, UpgradeError> {
-        let mut inner = lock(&self.inner);
-        if target.version == inner.code.version {
-            return if target.release_id == inner.code.release_id && schema == inner.schema {
+        let old=self.checkpoint();
+        if target.version == old.code.version {
+            return if target.release_id == old.code.release_id && schema == old.schema {
                 Ok(())
-            } else {
+            }else{
                 Err(UpgradeError::WrongVersion)
             };
         }
-        if schema.version != target.state_schema || schema.type_id != inner.schema.type_id {
+        if schema.version != target.state_schema || schema.type_id != old.schema.type_id {
             return Err(UpgradeError::WrongVersion);
         }
-        if inner.revision == u64::MAX { return Err(UpgradeError::RevisionExhausted); }
-        let old = decode(&encode(&inner.state)?)?;
-        let new_value = catch_unwind(AssertUnwindSafe(|| converter(&old)))
-            .map_err(|_| UpgradeError::MigrationPanicked)??;
+        if old.revision==u64::MAX {return Err(UpgradeError::RevisionExhausted);}
+        let canonical=decode(&encode(&old.state)?)?;
+        let new_value=catch_unwind(AssertUnwindSafe(||converter(&canonical)))
+            .map_err(|_|UpgradeError::MigrationPanicked)??;
         schema.validate(&new_value)?;
-        // Commit uses a complete shadow value; neither version nor schema is
-        // swapped until the adapter and validation both succeed.
-        let old_image = std::mem::replace(&mut inner.code, target);
-        let old_state = std::mem::replace(&mut inner.state, new_value);
-        inner.schema = schema;
-        inner.revision += 1;
-        // A native library unload / keepalive destructor may re-enter the
-        // cell. It must never run while holding its state mutex.
+        // No user-provided code executes while the Actor mutex is held.
+        let mut inner=lock(&self.inner);
+        if inner.revision!=old.revision ||
+            inner.code.version!=old.code.version ||
+            inner.code.release_id!=old.code.release_id ||
+            inner.schema!=old.schema {
+            return Err(UpgradeError::StateConflict);
+        }
+        let old_code=std::mem::replace(&mut inner.code,target);
+        let old_state=std::mem::replace(&mut inner.state,new_value);
+        inner.schema=schema;
+        inner.revision+=1;
         drop(inner);
+        // Drop old native image and captured state only after unlocking.
         drop(old_state);
-        drop(old_image);
+        drop(old_code);
         Ok(())
     }
 
@@ -515,6 +526,57 @@ mod tests {
             ]))),
         ).unwrap();
         assert_eq!(cell.version(), 2);
+    }
+    #[test]
+    fn converter_can_reenter_read_only_actor_apis_without_deadlock() {
+        let cell=VersionedCell::new(
+            Arc::new(CodeImage::new(1,[1;32],1,())),
+            schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(10))])),
+        ).unwrap();
+        let pin=Arc::new(CodeImage::new(2,[2;32],2,()));
+        cell.migrate(pin,schema(2),|old|{
+            assert_eq!(cell.version(),1);
+            assert_eq!(cell.revision(),0);
+            assert_eq!(cell.checkpoint().version(),1);
+            let Value::Record(mut fields)=old.clone() else {panic!("record")};
+            fields.insert(2,Value::U64(100));
+            Ok(Value::Record(fields))
+        }).unwrap();
+        assert_eq!(cell.version(),2);
+        assert_eq!(cell.revision(),1);
+    }
+    #[test]
+    fn concurrent_dispatch_during_conversion_aborts_migration_without_losing_update(){
+        use std::sync::mpsc;
+        let cell=Arc::new(VersionedCell::new(
+            Arc::new(CodeImage::new(1,[1;32],1,())),
+            schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(10))])),
+        ).unwrap());
+        let (started,go)=mpsc::channel();
+        let (resume,continue_rx)=mpsc::channel();
+        let worker=Arc::clone(&cell);
+        let thread=std::thread::spawn(move||worker.migrate(
+            Arc::new(CodeImage::new(2,[2;32],2,())),schema(2),|old|{
+                started.send(()).unwrap();
+                continue_rx.recv().unwrap();
+                let Value::Record(mut fields)=old.clone() else {panic!("record")};
+                fields.insert(2,Value::U64(100));
+                Ok(Value::Record(fields))
+            }));
+        go.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        cell.dispatch(|value|{
+            let Value::Record(fields)=value else {panic!("record")};
+            fields.insert(1,Value::I64(11));
+            Ok(())
+        }).unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(thread.join().unwrap(),Err(UpgradeError::StateConflict));
+        assert_eq!(cell.version(),1);
+        assert_eq!(cell.revision(),1);
+        assert_eq!(decode(&cell.snapshot().unwrap().1).unwrap(),
+            Value::Record(BTreeMap::from([(1,Value::I64(11))])));
     }
     #[test]
     fn additive_batch_commits_two_actor_states_and_preserves_revisions() {
