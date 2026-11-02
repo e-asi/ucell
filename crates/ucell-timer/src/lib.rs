@@ -123,7 +123,15 @@ impl TimerService{
    std::mem::take(&mut state.entries)
   };
   drop(pending);
-  if let Some(worker)=self.worker.take(){let _=worker.join();}
+  if let Some(worker)=self.worker.take(){
+   if worker.thread().id()==thread::current().id(){
+    // A timer callback may own and shut down its own service.
+    // The worker observes stopping=true after this callback returns.
+    drop(worker);
+   }else{
+    let _=worker.join();
+   }
+  }
  }
 }
 impl Drop for TimerService{fn drop(&mut self){self.shutdown();}}
@@ -179,6 +187,24 @@ mod tests{
   let guard=ReenterOnDrop{state:Arc::clone(&timer.shared)};
   timer.schedule(Duration::from_secs(3600),move||drop(guard)).unwrap();
   timer.shutdown();
+ }
+ #[test]
+ fn callback_may_shutdown_its_own_service_without_self_join(){
+  let timer=TimerService::start(2);
+  let holder=Arc::new(Mutex::new(None::<TimerService>));
+  let captured=Arc::clone(&holder);
+  let (ready_tx,ready_rx)=mpsc::channel();
+  let (done_tx,done_rx)=mpsc::channel();
+  timer.schedule(Duration::ZERO,move||{
+   ready_rx.recv().unwrap();
+   let mut service=lock(&captured).take().expect("timer in holder");
+   service.shutdown();
+   done_tx.send(()).unwrap();
+  }).unwrap();
+  *lock(&holder)=Some(timer);
+  ready_tx.send(()).unwrap();
+  done_rx.recv_timeout(Duration::from_secs(5))
+   .expect("timer must not self-join");
  }
  #[test]
  fn fires_once_and_cancelled_task_never_runs(){
