@@ -84,6 +84,7 @@ pub struct ReconciliationContext{
 pub enum ReconcileError<E>{
  Gate(WireGateError),
  NotUncertain,
+ Active,
  NotSuccessful,
  Verification(E),
 }
@@ -375,10 +376,10 @@ mod tests{
   let WireGateAdmission::New(intent)=gate.admit([8;32],&request).unwrap()
    else{panic!("first admission")};
   assert!(matches!(gate.lookup_existing(&request).unwrap(),
-   Some(ExistingWireRequest::Prepared{release_id:[8;32]})));
+   Some(ExistingWireRequest::Prepared{release_id}) if release_id==[8;32]));
   let dispatched=intent.mark_dispatched().unwrap();
   assert!(matches!(gate.lookup_existing(&request).unwrap(),
-   Some(ExistingWireRequest::Uncertain{release_id:[8;32]})));
+   Some(ExistingWireRequest::Uncertain{release_id}) if release_id==[8;32]));
   let expected=dispatched.complete(&response(5011)).unwrap();
   let Some(ExistingWireRequest::Committed{release_id,packet:actual})=
    gate.lookup_existing(&request).unwrap() else{panic!("committed lookup")};
