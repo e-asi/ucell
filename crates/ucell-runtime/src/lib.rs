@@ -584,11 +584,14 @@ mod tests {
         actor.try_send(Msg{dropped:Arc::clone(&dropped),query:None}).unwrap();
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         actor.try_send(Msg{dropped:Arc::clone(&dropped),query:Some(actor.clone())}).unwrap();
+        let shutdown_handle=runtime.scheduler.handle();
         let thread=thread::spawn(move||{
             runtime.shutdown();
         });
-        // Scheduler shutdown joins the running handler, then closes
-        // the mailbox and drops the queued message.
+        // Do not release the current handler until the scheduler's
+        // admission fence has closed. Otherwise the queued message
+        // could run before shutdown and make this test nondeterministic.
+        until(||shutdown_handle.is_stopped());
         resume_tx.send(()).unwrap();
         thread.join().unwrap();
         assert_eq!(dropped.load(Ordering::SeqCst),1);
