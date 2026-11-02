@@ -743,7 +743,7 @@ mod loop_control_regressions{
   let lowered=lower_functions(&ast).unwrap();
   assert_eq!(lowered.len(),1);
   assert!(lowered[0].blocks.iter().any(|block|
-   matches!(block.terminator,Some(Terminator::Jump(target))
+   matches!(block.terminator.as_ref(),Some(Terminator::Jump(target))
     if target.0<block.id.0)));
  }
  #[test]
