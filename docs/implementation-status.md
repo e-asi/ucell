@@ -159,3 +159,34 @@ No PostgreSQL dependency reintroduced; no compile, test, CI, native execution or
   Mixed return ABI, nested sums, aggregate enum patterns,
   generic ADTs, ownership-aware drop, Actor/async continuation
   and compiler diagnostics remain OPEN.
+
+
+## P0 milestone — heterogeneous scalar/tagged calls and SSA-safe conditional joins (source-only)
+
+- `ucellc-mir::tagged::Signature.result` changed from `Sum`
+  to `Kind`; each synchronous function carries a distinct
+  scalar or shallow tagged native return type. Tagged MIR now
+  has one strongly typed native direct-call path for scalar and
+  aggregate returns. Scalar calls can appear inside Option/Result
+  constructors, typed lets, arithmetic and tagged success paths;
+  implicit unwrapping and `?` in a scalar-returning function
+  are rejected.
+- `ucellc-llvm::tagged_llvm` emits matching per-function
+  `i64/i1/{i8,payload}` return types and exact typed call
+  instructions. Its executable main wrapper supports either
+  scalar or tagged main while preserving the correct process
+  exit semantics.
+- `ucellc-llvm::emit_ir` and `ucellc-cli emit-mir` select
+  this backend if any function has a tagged parameter or result.
+  `ucellc-project` now validates concrete heterogeneous
+  native signatures across static imports rather than
+  restricting the whole source image to tagged returns.
+- Tagged `if` / `else` can now merge forward to a new
+  basic block when either branch falls through, and may
+  contain an early return in one branch. Branch-local
+  bindings and lexical block locals do not escape; SSA
+  dominance checking rejects cross-branch undefined reads.
+  No Phi, mutation joins, loops/backward CFG or async ABI.
+- Added mixed-native and mixed-project .cer examples and
+  positive/negative MIR/LLVM/project-linker source tests.
+  All remain **uncompiled and unexecuted**.
