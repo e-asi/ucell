@@ -2,7 +2,7 @@
 //! Explicit blocks, local slots, checked arithmetic, calls, branch/loop edges
 //! and poll markers. This is NOT a suspendable continuation-frame lowering.
 use std::collections::HashMap;
-use ucellc_parser::{Expr,Function,Item,Program,Statement,Type};
+use ucellc_parser::{Expr,Function,Item,Program,Statement,Type,Pattern};
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct BlockId(pub usize);
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
@@ -400,6 +400,89 @@ impl Builder{
     }
     self.bindings=original;self.current=end;
    }
+   Statement::Match{scrutinee,arms}=>{
+    if arms.is_empty(){return fail("empty match is not executable");}
+    let scrutinee=self.expr(scrutinee)?;
+    let kind=self.kind(scrutinee)?;
+    if !matches!(kind,ValueType::Bool|ValueType::I64|ValueType::U64){
+     return fail("MIR match supports bool/i64/u64 only");
+    }
+    let original=self.bindings.clone();
+    let join=self.make_block();
+    let mut seen_bool=std::collections::HashSet::new();
+    let mut seen_numbers=std::collections::HashSet::new();
+    let mut wildcard=false;
+    let mut every_arm_terminated=true;
+    for (index,arm) in arms.iter().enumerate(){
+     if wildcard{return fail("unreachable match arm after wildcard");}
+     let body=self.make_block();
+     match arm.pattern{
+      Pattern::Wildcard=>{
+       wildcard=true;
+       if index+1!=arms.len(){return fail("wildcard must be final match arm");}
+       self.terminate(Terminator::Jump(body))?;
+      }
+      Pattern::Bool(value)=>{
+       if kind!=ValueType::Bool{return fail("bool match pattern on non-bool value");}
+       if !seen_bool.insert(value){return fail("duplicate boolean match arm");}
+       let constant=self.reg(ValueType::Bool);
+       self.emit(Instruction::ConstantBool{dest:constant,value});
+       let condition=self.reg(ValueType::Bool);
+       self.emit(Instruction::Binary{
+        dest:condition,op:BinaryOp::Equal,lhs:scrutinee,rhs:constant
+       });
+       let otherwise=self.make_block();
+       self.terminate(Terminator::Branch{
+        condition,then_block:body,else_block:otherwise
+       })?;
+       self.current=otherwise;
+      }
+      Pattern::Integer(value)=>{
+       if !seen_numbers.insert(value){return fail("duplicate integer match arm");}
+       let constant=self.reg(kind);
+       match kind{
+        ValueType::I64=>self.emit(Instruction::ConstantI64{dest:constant,value}),
+        ValueType::U64 if value>=0=>
+         self.emit(Instruction::ConstantU64{dest:constant,value:value as u64}),
+        _=>return fail("integer match pattern has incompatible type"),
+       }
+       let condition=self.reg(ValueType::Bool);
+       self.emit(Instruction::Binary{
+        dest:condition,op:BinaryOp::Equal,lhs:scrutinee,rhs:constant
+       });
+       let otherwise=self.make_block();
+       self.terminate(Terminator::Branch{
+        condition,then_block:body,else_block:otherwise
+       })?;
+       self.current=otherwise;
+      }
+     }
+     // Keep the next-test block separate from the arm body. A body
+     // may return and never branch back to the dispatch chain.
+     let next_test=self.current;
+     self.current=body;
+     self.bindings=original.clone();
+     self.statements(&arm.body)?;
+     let terminated=self.blocks[self.current.0].terminator.is_some();
+     if !terminated{
+      every_arm_terminated=false;
+      self.terminate(Terminator::Jump(join))?;
+     }
+     self.current=next_test;
+     self.bindings=original.clone();
+    }
+    if !wildcard&&!(kind==ValueType::Bool&&seen_bool.len()==2){
+     return fail("non-exhaustive match: integer needs _, bool needs true/false or _");
+    }
+    if !wildcard{
+     // The final false edge of an exhaustive bool dispatch is
+     // unreachable by construction. Keep the CFG verifiable.
+     self.terminate(Terminator::Trap)?;
+    }
+    self.current=join;
+    self.bindings=original;
+    if every_arm_terminated{self.terminate(Terminator::Trap)?;}
+   }
   }
   Ok(())
  }
@@ -469,6 +552,13 @@ fn actor_statements(
   Statement::While{condition,body}=>Statement::While{
    condition:actor_expression(condition,state)?,
    body:actor_statements(body,state,depth+1)?,
+  },
+  Statement::Match{scrutinee,arms}=>Statement::Match{
+   scrutinee:actor_expression(scrutinee,state)?,
+   arms:arms.iter().map(|arm|Ok(ucellc_parser::MatchArm{
+    pattern:arm.pattern.clone(),
+    body:actor_statements(&arm.body,state,depth+1)?
+   })).collect::<Result<Vec<_>>>()?,
   },
  })).collect()
 }
