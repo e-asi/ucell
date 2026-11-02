@@ -368,6 +368,66 @@ mod tests{
   assert!(lock(&q.state).by_tag.is_empty());
  }
  #[test]
+ fn indexed_fifo_matches_reference_model_under_mixed_traffic(){
+  let queue=TaggedMailbox::new(128);
+  let mut reference=Vec::<(Tag,u64)>::new();
+  let mut seed=0x79b9_1234_abcd_ef01u64;
+  let mut value=0u64;
+  for _ in 0..6000{
+   // Fixed seed: deterministic, reproducible stress without depending
+   // on rand or on the randomized HashMap iteration order.
+   seed^=seed<<13;
+   seed^=seed>>7;
+   seed^=seed<<17;
+   let tag=(seed>>11)%29;
+   match seed%4{
+    0 if reference.len()<128=>{
+     queue.try_send(tag,value).unwrap();
+     reference.push((tag,value));
+     value+=1;
+    }
+    1=>{
+     let expected=if reference.is_empty(){None}
+      else{Some(reference.remove(0))};
+     assert_eq!(queue.try_recv_any(),Ok(expected));
+    }
+    2=>{
+     let found=reference.iter().position(|(t,_)|*t==tag);
+     let expected=found.map(|index|reference.remove(index).1);
+     assert_eq!(queue.try_recv_tag(tag),Ok(expected));
+    }
+    _=>{
+     let count=1+(seed as usize%3);
+     let items=(0..count).map(|index|(
+      (tag+index as u64)%29,value+index as u64
+     )).collect::<Vec<_>>();
+     if count<=128-reference.len(){
+      queue.try_send_batch(items.clone()).unwrap();
+      reference.extend(items);
+      value+=count as u64;
+     }else{
+      assert_eq!(queue.try_send_batch(items.clone()),
+       Err(SendBatchError::Full(items)));
+     }
+    }
+   }
+   let state=lock(&queue.state);
+   assert_eq!(state.nodes.len(),reference.len());
+   assert_eq!(state.by_tag.values().map(|list|list.len).sum::<usize>(),
+    reference.len());
+   assert_eq!(state.first.is_none(),reference.is_empty());
+   if let Some(first)=reference.first(){
+    let sequence=state.first.unwrap();
+    let node=state.nodes.get(&sequence).unwrap();
+    assert_eq!((node.tag,node.value),*first);
+   }
+  }
+  for expected in reference{
+   assert_eq!(queue.try_recv_any(),Ok(Some(expected)));
+  }
+  assert!(lock(&queue.state).by_tag.is_empty());
+ }
+ #[test]
  fn waiting_selective_receivers_wake_after_atomic_batch_or_close(){
   use std::sync::Arc;
   use std::thread;
