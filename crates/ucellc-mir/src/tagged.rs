@@ -1771,13 +1771,20 @@ mod tests{
   }
  }
  #[test]
+ fn integer_assignment_remains_supported_in_tagged_mir(){
+  let src="fn main()->Result<i64,bool>{let n:i64=2; n+=3;return Ok(n);}";
+  let result=lower(&parse(src).unwrap()).unwrap();
+  assert!(result[0].blocks.iter().flat_map(|b|&b.operations)
+   .any(|op|matches!(op,Op::Add{..})));
+ }
+ #[test]
  fn mismatch_or_unsupported_expression_fails_closed(){
   for src in [
    "fn a()->Result<i64,bool>{return Ok(1);} \
     fn b()->Result<i64,i64>{let n:i64=a()?;return Ok(n);}",
    "fn a()->Option<i64>{return Some(1);} \
     fn b()->Result<i64,bool>{let n:i64=a()?;return Ok(n);}",
-   "fn main()->Result<i64,bool>{let n:i64=2; n+=3;return Ok(n);}",
+   "fn main()->Result<i64,bool>{let n:Option<i64>=None(); n+=Some(3);return Ok(5);}",
   ]{
    assert!(lower(&parse(src).unwrap()).is_err(),"{src}");
   }
