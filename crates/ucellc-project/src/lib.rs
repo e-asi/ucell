@@ -330,6 +330,23 @@ mod tests{
   fs::remove_dir_all(root).unwrap();
  }
  #[test]
+ fn imported_scalar_generic_specializes_into_a_real_native_symbol(){
+  let root=folder();
+  write(&root,"app.util",
+   "module app.util; pub fn id<T>(x:T)->T{return x;}");
+  write(&root,"app.main",
+   "module app.main; import app.util; fn main()->i64{return id(21);}");
+  let linked=load(&root,"app.main").unwrap();
+  let ir=ucellc_llvm::emit_ir(&linked).unwrap();
+  assert!(ir.contains(
+   "define i64 @ucell___ucell_mono___ucell_mod_app__util__id__i64"
+  ));
+  assert!(ir.contains(
+   "call i64 @ucell___ucell_mono___ucell_mod_app__util__id__i64"
+  ));
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
  fn circular_import_private_symbol_and_ambiguous_import_fail(){
   let root=folder();
   write(&root,"app.a","module app.a; import app.b; pub fn a()->i64{return 1;}");
