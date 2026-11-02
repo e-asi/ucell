@@ -1,7 +1,7 @@
 //! Conservative v0.1 ownership checks for source AST.
 //! A fully sound borrow checker requires typed MIR region/liveness analysis;
 //! this pass MUST NOT be advertised as a Rust-equivalent ownership proof.
-use std::collections::HashMap;
+use std::collections::{HashMap,HashSet};
 use ucellc_parser::{Actor,Expr,Function,Item,Parameter,Program,Statement,Type};
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Diagnostic{pub code:&'static str,pub message:String}
@@ -15,6 +15,7 @@ struct Binding{
  borrowed_from:Vec<String>,
 }
 struct LoopExits{
+ visible:HashSet<String>,
  breaks:Vec<HashMap<String,Binding>>,
  continues:Vec<HashMap<String,Binding>>,
 }
@@ -77,6 +78,25 @@ impl Scanner{
     .map(|binding|binding.borrowed_from.clone()).unwrap_or_default(),
    Expr::Group(inner)=>self.borrow_roots(inner),
    _=>Vec::new(),
+  }
+ }
+ fn warn_escaping_roots(&mut self,
+  state:&HashMap<String,Binding>,visible:&HashSet<String>
+ ){
+  // Only bindings that survive the scope boundary can carry dangling
+  // aliases into the successor. Origins of references that stay
+  // strictly local are irrelevant after their scope ends.
+  for (name,binding) in state{
+   if !visible.contains(name)||binding.kind!=Kind::Borrow||binding.moved{
+    continue;
+   }
+   for root in &binding.borrowed_from{
+    if !visible.contains(root){
+     self.diagnose("EscapingLocalBorrow",format!(
+      "reference {name} borrows local {root} beyond its lexical scope"
+     ));
+    }
+   }
   }
  }
  fn live_borrow_of(&self,name:&str)->bool{
@@ -261,6 +281,10 @@ impl Scanner{
   let original=self.bindings.clone();
   let live=self.statements(body);
   let after=self.bindings.clone();
+  if live{
+   let visible=original.keys().cloned().collect::<HashSet<_>>();
+   self.warn_escaping_roots(&after,&visible);
+  }
   // A lexical block with a live exit carries its LATEST values,
   // including reinitialization of a previously moved variable. Only
   // newly declared names disappear at the block boundary.
@@ -338,6 +362,7 @@ impl Scanner{
       Self::union(existing,&after_condition);
      }else{exit=Some(after_condition.clone());}
      self.loops.push(LoopExits{
+      visible:after_condition.keys().cloned().collect(),
       breaks:Vec::new(),continues:Vec::new()
      });
      let body_live=self.block(body);
@@ -361,19 +386,20 @@ impl Scanner{
     self.bindings=exit.unwrap_or(initial);
     true // while condition may fail before the first body iteration
    }
-   Statement::Break=>{
-    if let Some(frame)=self.loops.last_mut(){
-     frame.breaks.push(self.bindings.clone());
+   Statement::Break|Statement::Continue=>{
+    let Some(visible)=self.loops.last().map(|frame|frame.visible.clone())
+    else{
+     self.diagnose("LoopControlOutsideLoop",
+      "break/continue outside while loop");
+     return false;
+    };
+    let current=self.bindings.clone();
+    self.warn_escaping_roots(&current,&visible);
+    let frame=self.loops.last_mut().expect("enclosing loop exists");
+    if matches!(statement,Statement::Break){
+     frame.breaks.push(current);
     }else{
-     self.diagnose("LoopControlOutsideLoop","break outside while loop");
-    }
-    false
-   }
-   Statement::Continue=>{
-    if let Some(frame)=self.loops.last_mut(){
-     frame.continues.push(self.bindings.clone());
-    }else{
-     self.diagnose("LoopControlOutsideLoop","continue outside while loop");
+     frame.continues.push(current);
     }
     false
    }
