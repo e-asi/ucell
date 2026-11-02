@@ -209,3 +209,17 @@ No PostgreSQL dependency reintroduced; no compile, test, CI, native execution or
   `Some/None/Ok/Err` patterns; no full ADT ownership, Phi
   merges or loop support. This remains a partial P0 milestone.
   No compilation or native execution ran.
+
+
+## Tagged native integer division and ordering parity (SOURCE ONLY)
+
+- Typed Tagged MIR adds `Divide`, `Remainder`,
+  `Less/LessEqual/Greater/GreaterEqual`; comparison results
+  remain bool and ordered operands must have the same concrete
+  i64/u64 type. All reads remain subject to SSA dominance.
+- The LLVM backend emits zero-divisor checks before sdiv/udiv/
+  srem/urem and signed i64::MIN/-1 overflow checks before
+  sdiv/srem. It uses exact signed vs unsigned ordering
+  intrinsics to prevent silently changing comparisons.
+- Added positive and negative source fixtures for the new
+  native operations. No compilation, tests or benchmarks ran.
