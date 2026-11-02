@@ -2214,3 +2214,51 @@ This milestone is NOT a verified or production-ready implementation.
   and destructuring, full `let mut` contract, async/await and post-await
   transactional state codegen, full Actor API grammar, stable field/handler
   schema ABI, compiler error locations and full S0/S1/S2 gates.
+
+
+## Restored development priority: online segments -> owner epoch -> .cer Actor/async (source-only)
+
+- User explicitly corrected a priority drift to standalone .cer syntax.
+  Resume the committed original sequence without switching main branch:
+  online journal rotation, independent owner fencing, then Actor/async
+  continuation and transactional post-await semantics.
+- `ucell-inbox::owner_fence`: `OwnerEpoch`, `OwnerEpochAuthority`,
+  `OwnerFence` bind a durable Actor to an independently verified owner
+  epoch/nonzero token. On each prepare, intent, completion and
+  authoritative replay, the journal checks its owner while holding
+  the journal mutex. Revocation permanently seals the instance; a
+  new owner must reopen under an external authority.
+- `ucell-inbox::DurableInbox::rotate_online` retains ALL dedup phases
+  and response bytes; encodes a new immutable checkpoint, fsyncs,
+  publishes its path/anchor under caller-provided CAS, then swaps the
+  same Arc-owned OS file/hash head with no fallible operation after
+  publication. Writes/replay are blocked only while holding the mutex;
+  old segments are not deleted. An ambiguous publication error
+  poisons the current instance to prevent unsafe old-path writes.
+- `ucell-inbox::segmented`: `SegmentAuthority` and `ActiveSegment`
+  define external generation/path/anchor/floor selection. Managed
+  rollover verifies the currently selected path, owner and next
+  generation; `open_latest_from_authority` uses the external record
+  instead of filesystem guessing. Optional exact final head requires
+  independent tail-head publication after later transitions.
+- SOURCE tests cover existing Arc replay/late completion through
+  rollover, uncertain request retention, original file preservation,
+  revoked owner rejecting admission/replay, ambiguous external CAS
+  poisoning, managed successor activation and authority-selected
+  crash recovery. No code was compiled/run.
+- `ucellc-continuation` now includes match arms in nested await
+  rejection and source frame-plan fingerprints. `ucellc-async-mir`
+  lowers finite match to typed bounded Conditional trees, including
+  resumed post-await scalar assignments. `ucellc-native-async` limits
+  these additions to verified direct Rust/LLVM backends and keeps
+  the legacy interpreter fail-closed. The Actor snapshot rewriter
+  recursively validates match branch reads and refuses state writes.
+- Read `docs/durable-inbox-online-rotation.md` for crash windows,
+  independent provider fencing, limit of 64MiB snapshots, Windows
+  durability gap, and actual external authority prerequisites.
+- STILL OPEN: production linearizable CAS/lease implementation,
+  provider-side epoch enforcement, continuous high-watermark/head
+  publication, automatic bounded segment retention, real power-loss
+  conformance, near-zero-pause rollover, .cer post-await StateTicket
+  transactional mutation, ownership/async codegen acceptance and
+  cross-target compilation. All S0-G9 gates remain UNVERIFIED.
