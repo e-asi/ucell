@@ -109,6 +109,53 @@ impl<M> TaggedMailbox<M>{
   self.wake.notify_all();
   Ok(())
  }
+ /// Nonblocking tagged receive for Actor schedulers. Open and empty
+ /// returns Ok(None); closed and empty returns Closed. The original
+ /// message is moved without cloning or waiting on an OS condvar.
+ pub fn try_recv_tag(&self,tag:Tag)->Result<Option<M>,RecvError>{
+  let mut queue=lock(&self.state);
+  if let Some(value)=queue.pop_tag(tag){return Ok(Some(value));}
+  if queue.closed{Err(RecvError::Closed)}else{Ok(None)}
+ }
+ /// Nonblocking global oldest receive; retains stable FIFO order
+ /// even if earlier messages from other tags were selectively removed.
+ pub fn try_recv_any(&self)->Result<Option<(Tag,M)>,RecvError>{
+  let mut queue=lock(&self.state);
+  if let Some(value)=queue.pop_first(){return Ok(Some(value));}
+  if queue.closed{Err(RecvError::Closed)}else{Ok(None)}
+ }
+ /// Drain a bounded consecutive batch under ONE mailbox lock,
+ /// reducing lock and condvar overhead for throughput-oriented Actor
+ /// pumps. A batch does not change ordering or bypass backpressure.
+ pub fn try_recv_any_batch(
+  &self,max:usize
+ )->Result<Vec<(Tag,M)>,RecvError>{
+  if max==0{return Ok(Vec::new());}
+  let mut queue=lock(&self.state);
+  let mut batch=Vec::with_capacity(max.min(queue.nodes.len()).min(4096));
+  for _ in 0..max{
+   let Some(message)=queue.pop_first() else{break;};
+   batch.push(message);
+  }
+  if batch.is_empty()&&queue.closed{Err(RecvError::Closed)}
+  else{Ok(batch)}
+ }
+ /// Bounded per-tag batch, preserving that tag's FIFO while leaving
+ /// unrelated messages' global order unmodified.
+ pub fn try_recv_tag_batch(
+  &self,tag:Tag,max:usize
+ )->Result<Vec<M>,RecvError>{
+  if max==0{return Ok(Vec::new());}
+  let mut queue=lock(&self.state);
+  let count=queue.by_tag.get(&tag).map_or(0,VecDeque::len);
+  let mut batch=Vec::with_capacity(max.min(count).min(4096));
+  for _ in 0..max{
+   let Some(message)=queue.pop_tag(tag) else{break;};
+   batch.push(message);
+  }
+  if batch.is_empty()&&queue.closed{Err(RecvError::Closed)}
+  else{Ok(batch)}
+ }
  fn wait_until<R>(
   &self,timeout:Duration,mut take:impl FnMut(&mut Queue<M>)->Option<R>
  )->Result<R,RecvError>{
@@ -173,6 +220,24 @@ mod tests{
   assert_eq!(q.recv_tag(9,Duration::ZERO),Ok(3));
   assert_eq!(q.recv_any(Duration::ZERO),Ok((2,2)));
   assert_eq!(q.recv_tag(9,Duration::ZERO),Ok(4));
+ }
+ #[test]
+ fn nonblocking_and_batched_receive_keep_tag_and_global_fifo(){
+  let queue=TaggedMailbox::new(7);
+  assert_eq!(queue.try_recv_any(),Ok(None));
+  for (tag,message) in [(1,10),(2,20),(1,30),(3,40),(2,50),(1,60)]{
+   queue.try_send(tag,message).unwrap();
+  }
+  assert_eq!(queue.try_recv_tag_batch(1,2),Ok(vec![10,30]));
+  assert_eq!(queue.try_recv_any_batch(3),
+   Ok(vec![(2,20),(3,40),(2,50)]));
+  assert_eq!(queue.try_recv_tag(1),Ok(Some(60)));
+  assert_eq!(queue.try_recv_any(),Ok(None));
+  assert_eq!(queue.len(),0);
+  assert_eq!(queue.try_recv_any_batch(0),Ok(Vec::new()));
+  queue.close();
+  assert_eq!(queue.try_recv_tag_batch(1,4),Err(RecvError::Closed));
+  assert_eq!(queue.try_recv_any(),Err(RecvError::Closed));
  }
  #[test]
  fn close_wakes_waiters_and_drains_existing_messages(){
