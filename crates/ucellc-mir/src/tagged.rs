@@ -5,9 +5,12 @@
 //! represented as sentinel integers: each has a separate tag and
 //! fully typed payload. 'try' emits a conditional EARLY return.
 //!
-//! Not supported: nested sums, sum arguments/locals, aggregates,
-//! Actor/async, mutable locals, user-defined variants, match,
-//! loops, or cross-family error conversion. These fail closed.
+//! Supported here: i64/u64/bool locals, shallow Option/Result values,
+//! exhaustive if/match, branch-local bindings, integer assignments and
+//! forward SSA Phi at if/match joins (including sum-valued locals).
+//! Not supported: nested sums, arbitrary aggregates, Actor/async MIR,
+//! user-defined variants, loop backedges/loop Phi, or cross-family error
+//! conversion. These fail closed.
 use std::collections::{HashMap,HashSet};
 use ucellc_parser::{Expr,Function,Item,Program,Statement,Type,MatchArm,Pattern};
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
