@@ -17,9 +17,9 @@
 - [x] AST：函数、Actor、状态字段、if/while、有限标量 match、async/await（当前原型）
 - [x] HIR 基础类型检查、模式匹配穷尽性、所有权/effect 早期诊断
 - [x] 本次：非 unit 函数全路径 return 证明，checked 2/8/10/16 进制常量及坏字面量拒绝
-- [ ] 函数级声明泛型、泛型参数/约束、单态化或共享字典的明确 ABI 设计与实现
+- [~] 函数级泛型：已提交 `fn id<T>(x:T)->T` 解析、闭世界 i64/u64/bool 类型实参推断、最多 256 份原生单态化函数、HIR/MIR/LLVM 贯通（源码未验收）；仍待泛型约束/trait、聚合类型与显式类型参数
 - [ ] 结构体/枚举/Result/Option、解构模式、错误传播 `?` 的 HIR→MIR→LLVM 全链打通
-- [ ] module/import、公开导出、文件级符号解析、跨模块循环依赖诊断、增量编译
+- [~] module/import：已提交同步标量模块的安全本地 DAG 解析、pub 可见性、跨文件符号改名和 `ucellc check-project / emit-project-llvm / build-project`（源码未验收）；Actor 跨模块、结构体、增量编译和版本化 ABI 待做
 - [ ] 借用/生命周期/跨 await 的严格所有权验证（当前仍是保守 AST 扫描）
 - [ ] 完整控制流 MIR、异常和错误返回、类型特化与 LLVM 原生代码生成
 - [ ] 稳定诊断 span、错误恢复、覆盖所有负例的编译器回归测试
