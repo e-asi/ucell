@@ -686,6 +686,93 @@ mod tests{
    .with_owner_fence(OwnerFence::new(owner,authority).unwrap())
    .unwrap()
  }
+ struct TestSegmentAuthority{
+  epoch:std::sync::atomic::AtomicU64,
+  active:Mutex<ActiveSegment>,
+  expected:Mutex<Option<JournalHead>>,
+ }
+ impl OwnerEpochAuthority for TestSegmentAuthority{
+  fn verify_current(&self,owner:OwnerEpoch)->Result<(),Error>{
+   use std::sync::atomic::Ordering;
+   if owner.actor!=key().actor||owner.epoch!=
+     self.epoch.load(Ordering::SeqCst)||owner.token!=0xabc{
+    return Err(Error::Fenced);
+   }
+   Ok(())
+  }
+ }
+ impl SegmentAuthority for TestSegmentAuthority{
+  fn current_segment(&self,owner:OwnerEpoch)->Result<ActiveSegment,Error>{
+   self.verify_current(owner)?;
+   Ok(lock(&self.active).clone())
+  }
+  fn publish_rotation(
+   &self,owner:OwnerEpoch,expected:JournalHead,
+   next:&ActiveSegment
+  )->Result<(),Error>{
+   self.verify_current(owner)?;
+   let mut active=lock(&self.active);
+   let mut head=lock(&self.expected);
+   if next.owner!=owner||
+      active.generation.checked_add(1)!=Some(next.generation)||
+      head.as_ref()!=Some(&expected)||
+      next.anchor.source_sequence!=expected.sequence||
+      next.anchor.source_tip!=expected.tip{
+    return Err(Error::Fenced);
+   }
+   next.validate()?;
+   *active=next.clone();
+   *head=Some(JournalHead{
+    sequence:next.anchor.source_sequence,tip:next.anchor.checkpoint_tip
+   });
+   Ok(())
+  }
+ }
+ #[test]
+ fn managed_segment_cas_and_restart_consult_external_authority(){
+  let source=path();let next=path();
+  let owner=OwnerEpoch{actor:key().actor,epoch:1,token:0xabc};
+  let authority=Arc::new(TestSegmentAuthority{
+   epoch:std::sync::atomic::AtomicU64::new(1),
+   active:Mutex::new(ActiveSegment{
+    owner,generation:1,path:source.clone(),
+    anchor:CheckpointAnchor{
+     source_sequence:0,source_tip:[0;32],checkpoint_tip:[0;32]
+    },min_sequence:0,exact_head:None,
+   }),
+   expected:Mutex::new(None),
+  });
+  let inbox=DurableInbox::open(&source).unwrap()
+   .with_owner_fence(OwnerFence::new(owner,authority.clone()).unwrap())
+   .unwrap();
+  let request=key();
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  let reply=encode(&Value::U64(11)).unwrap();
+  inbox.prepare(request,[1;32],[2;32],&frame).unwrap();
+  inbox.mark_dispatched(request).unwrap();
+  inbox.complete(request,&reply).unwrap();
+  *lock(&authority.expected)=Some(inbox.checked_head().unwrap());
+  let meta=inbox.rotate_online_managed(&next,2,authority.as_ref()).unwrap();
+  assert_eq!(inbox.active_segment_path().unwrap(),next);
+  assert_eq!(lock(&authority.active).anchor,meta.anchor());
+  assert_eq!(lock(&authority.active).generation,2);
+  let later=RequestKey{request_id:88,..key()};
+  inbox.prepare(later,[1;32],[2;32],&frame).unwrap();
+  drop(inbox);
+  let restored=DurableInbox::open_latest_from_authority(
+   owner,Arc::clone(&authority)
+  ).unwrap();
+  assert_eq!(restored.prepare(request,[1;32],[2;32],&frame).unwrap(),
+   Admission::Committed(reply));
+  assert_eq!(restored.prepare(later,[1;32],[2;32],&frame).unwrap(),
+   Admission::Prepared);
+  assert_eq!(restored.sequence(),meta.source_sequence+1);
+  drop(restored);
+  // Distinct source journal remains; the active authority does not
+  // consult filenames or directory modification times.
+  std::fs::remove_file(source).unwrap();
+  std::fs::remove_file(next).unwrap();
+ }
  #[test]
  fn online_rotation_keeps_same_arc_handlers_and_uncertain_entries(){
   let source=path();let segment=path();
