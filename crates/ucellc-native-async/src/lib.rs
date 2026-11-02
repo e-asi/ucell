@@ -331,6 +331,17 @@ mod tests{
  use super::*;
  use ucellc_parser::parse;
  #[test]
+ fn finite_match_is_supported_by_direct_and_llvm_but_not_legacy_interpreter(){
+  let source="async fn Work(flag:bool)->i64 { let n:i64=1; match flag { true => { n+=2; }, false => { n+=3; } } let r:i64=await fetch(n); match r { 0 => { n+=10; }, _ => { n+=r; } } return n; }";
+  let program=parse(source).unwrap();
+  let root=Path::new("/tmp/ucell");
+  assert!(generate(&program,source,"Work",1,root).is_err());
+  let direct=generate_direct(&program,"Work",1,root).unwrap();
+  assert!(direct.source.contains("ucell_guest_async_v1"));
+  let llvm=generate_llvm_guest(&program,"Work",1,root).unwrap();
+  assert!(llvm.llvm_ir.contains("br i1"));
+ }
+ #[test]
  fn generates_async_guest_abi_exports(){
   let source="module m; async fn Work(n:i64)->i64 { let a:i64=await twice(n); return a; }";
   let program=parse(source).unwrap();
