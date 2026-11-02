@@ -692,6 +692,47 @@ mod tests {
         runtime.shutdown();
     }
     #[test]
+    fn rejected_batch_native_payloads_drop_outside_mailbox_lock(){
+        struct Reenter {
+            owner:Option<ActorRef<Reenter>>,
+            dropped:Arc<AtomicUsize>,
+        }
+        impl Drop for Reenter{
+            fn drop(&mut self){
+                if let Some(actor)=&self.owner{
+                    assert_eq!(actor.status().pending,1);
+                }
+                self.dropped.fetch_add(1,Ordering::SeqCst);
+            }
+        }
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let (started_tx,started_rx)=mpsc::channel();
+        let (resume_tx,resume_rx)=mpsc::channel();
+        let actor=runtime.spawn(1,move |_:Reenter,_|{
+            started_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+            ActorDecision::Continue
+        }).unwrap();
+        let dropped=Arc::new(AtomicUsize::new(0));
+        actor.try_send(Reenter{owner:None,dropped:Arc::clone(&dropped)}).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        actor.try_send(Reenter{owner:None,dropped:Arc::clone(&dropped)}).unwrap();
+        let batch=vec![
+            Reenter{owner:Some(actor.clone()),dropped:Arc::clone(&dropped)},
+            Reenter{owner:Some(actor.clone()),dropped:Arc::clone(&dropped)},
+        ];
+        let rejected=actor.try_send_batch(batch).unwrap_err().into_messages();
+        assert_eq!(actor.status().pending,1);
+        drop(rejected); // must be safe to reenter the same mailbox
+        assert_eq!(dropped.load(Ordering::SeqCst),2);
+        resume_tx.send(()).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        resume_tx.send(()).unwrap();
+        until(||actor.status().processed==2);
+        runtime.shutdown();
+        assert_eq!(dropped.load(Ordering::SeqCst),4);
+    }
+    #[test]
     fn batch_returns_original_payloads_after_close_or_runtime_stop(){
         let mut runtime=Runtime::new(1,1).unwrap();
         let actor=runtime.spawn(3,|_:String,_|ActorDecision::Continue).unwrap();
