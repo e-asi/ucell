@@ -108,7 +108,11 @@ impl Context<'_>{
   }
   if let Expr::Unary{operator,operand}=expr{
    if operator=="try"{
-    let input=self.resolve(operand);
+    // Nested construction, e.g. Some(5)?, can only infer its sum
+    // discriminator from the current function's return family.
+    // Ordinary calls still retain their own fully declared type.
+    let enclosing=self.return_ty.clone();
+    let input=self.resolve_expected(operand,Some(&enclosing));
     return match (&self.return_ty,input){
      (Ty::Option(_),Ty::Option(value))=>*value,
      (Ty::Result(_,outer_error),Ty::Result(value,error))=>{
@@ -522,6 +526,14 @@ mod tests{
    "fn Some(n:i64)->i64{return n;} fn main()->i64{return Some(7);}"
   ).unwrap();
   assert!(check(&ast).iter().any(|d|d.code=="ReservedConstructor"));
+ }
+ #[test]
+ fn nested_variant_propagation_infers_enclosing_sum_family(){
+  let ast=parse(
+   "fn value()->Option<i64>{let x:i64=Some(9)?;return Some(x);}     fn error()->Result<i64,bool>{let x:i64=Ok(7)?;return Ok(x);}"
+  ).unwrap();
+  let d=check(&ast);
+  assert!(d.is_empty(),"variant propagation: {d:?}");
  }
  #[test]
  fn contextual_constructors_work_inside_groups_and_nested_sum_values(){
