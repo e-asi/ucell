@@ -945,6 +945,62 @@ mod tests{
  use std::sync::atomic::{AtomicBool,Ordering};
  use ucell_schema::{Field,Kind};
  #[test]
+ fn release_accepts_signed_multi_patch_directory_and_rejects_unknown_handler(){
+  use ucell_schema::{FieldPatch,PatchOp,PatchInput,Kind};
+  use ucell_arb::{Bundle,Entry,sign};
+  let signer=ed25519_dalek::SigningKey::from_bytes(&[91;32]);
+  let keys=HashMap::from([("local".into(),signer.verifying_key())]);
+  let schema=Schema{type_id:91,version:2,fields:vec![Field{
+   id:1,name:"balance".into(),kind:Kind::U64,
+   default:Some(Value::U64(1))
+  }]};
+  let handler=|id,qualified|{
+   AsyncActorSnapshotContract{
+    actor_type_id:91,schema_version:2,message_id:id,
+    qualified_handler:qualified.to_owned(),
+    state_fields:vec![(1,Kind::U64)],
+    argument_types:vec![Kind::U64]
+   }
+  };
+  let manifest=AsyncActorDirectory{handlers:vec![
+   handler(2,"Bank.Charge"),handler(3,"Bank.Confirm"),
+  ]}.encode(&schema).unwrap();
+  let patch=|message_id|AsyncStatePatchPlan{
+   actor_type_id:91,schema_version:2,message_id,
+   result_kind:Kind::U64,changes:vec![FieldPatch{
+    id:1,op:PatchOp::Add,input:PatchInput::AsyncResult
+   }]
+  };
+  let make=|patches:Vec<AsyncStatePatchPlan>|{
+   let directory=AsyncStatePatchDirectory{patches};
+   let encoded=directory.encode(&schema).unwrap();
+   Bundle{
+    manifest:b"test=multi-patch".to_vec(),
+    target:"x86_64-unknown-linux-gnu".into(),abi_major:1,
+    entries:BTreeMap::from([
+     ("metadata/actor-async-contract.bin".into(),Entry{
+      kind:2,bytes:manifest.clone()
+     }),
+     ("metadata/actor-async-patches.bin".into(),Entry{
+      kind:2,bytes:encoded
+     }),
+    ])
+   }
+  };
+  let package=sign(&make(vec![patch(2),patch(3)]),
+   &signer,"local",1).unwrap();
+  let verified=verify(&package,&keys,0).unwrap();
+  assert!(verified_async_state_patch(
+   &verified,&schema,Some(&manifest)
+  ).is_ok());
+  let invalid=sign(&make(vec![patch(2),patch(7)]),
+   &signer,"local",1).unwrap();
+  let verified=verify(&invalid,&keys,0).unwrap();
+  assert!(verified_async_state_patch(
+   &verified,&schema,Some(&manifest)
+  ).is_err());
+ }
+ #[test]
  fn release_accepts_only_signed_and_handler_bound_post_await_patch(){
   use ucell_schema::{FieldPatch,PatchOp,PatchInput};
   use ucell_arb::{Bundle,Entry,sign};
