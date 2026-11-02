@@ -423,27 +423,40 @@ impl Lower<'_>{
      self.exit(Exit::Return(result))?;
     }
     Statement::If{condition,then_body,else_body}=>{
-     if else_body.is_empty(){
-      return fail("tagged bootstrap requires exhaustive if/else returns");
-     }
      let cond=self.scalar_expr(condition,Some(Scalar::Bool))?;
-     let yes=self.block();let no=self.block();
+     let yes=self.block();
+     let no=self.block();
      self.exit(Exit::Branch{cond,yes,no})?;
-     let original=self.locals.clone();
+     // Branch-local bindings cannot escape the join; only the
+     // values available on BOTH predecessor paths remain visible.
+     // Mutable branch-phi values require a separate later MIR pass.
+     let outer=self.locals.clone();
      self.current=yes;
      self.statements(then_body)?;
-     if self.blocks[self.current.0].exit.is_none(){
-      return fail("tagged if true branch must terminate");
-     }
-     self.current=no;self.locals=original.clone();
+     let yes_end=self.current;
+     let yes_open=self.blocks[yes_end.0].exit.is_none();
+     self.current=no;
+     self.locals=outer.clone();
      self.statements(else_body)?;
-     if self.blocks[self.current.0].exit.is_none(){
-      return fail("tagged if false branch must terminate");
+     let no_end=self.current;
+     let no_open=self.blocks[no_end.0].exit.is_none();
+     self.locals=outer;
+     if yes_open||no_open{
+      let join=self.block();
+      if yes_open{
+       self.current=yes_end;
+       self.exit(Exit::Jump(join))?;
+      }
+      if no_open{
+       self.current=no_end;
+       self.exit(Exit::Jump(join))?;
+      }
+      self.current=join;
+     }else{
+      // Both arms terminate; retaining an already terminated
+      // current block causes any trailing statement to be rejected.
+      self.current=no_end;
      }
-     self.locals=original;
-     // Both branches must terminate. Do not return from the
-     // statement LIST here: the next statement, if any, must trip
-     // the unreachable-statement guard instead of disappearing.
     }
     Statement::Block(inner)=>self.statements(inner)?,
     _=>return fail("tagged MIR only supports typed let, return and exhaustive if"),
@@ -729,6 +742,35 @@ mod tests{
   assert_eq!(functions.len(),2);
   assert!(functions[1].blocks.iter().flat_map(|b|&b.operations).any(|o|
    matches!(o,Op::Make{variant:Variant::None,payload:None,..})));
+ }
+ #[test]
+ fn tagged_if_join_allows_following_code_without_cross_branch_registers(){
+  let source=
+   "fn main()->Result<i64,bool>{let base:i64=2; \
+    if base==1 {let local:i64=5;} else {let other:i64=6;} \
+    return Ok(base+3);}";
+  let mir=lower(&ucellc_parser::parse(source).unwrap()).unwrap();
+  assert!(mir[0].blocks.iter().any(|b|
+   matches!(b.exit,Some(Exit::Jump(_)))));
+  let signature=mir.iter().map(|f|(f.name.clone(),f.signature.clone()))
+   .collect::<HashMap<_,_>>();
+  assert!(verify(&mir[0],&signature).is_ok());
+ }
+ #[test]
+ fn tagged_if_supports_one_early_return_and_one_fallthrough(){
+  let source=
+   "fn main()->Option<i64>{if false{return None();} \
+    let n:i64=8;return Some(n);}";
+  let funcs=lower(&ucellc_parser::parse(source).unwrap()).unwrap();
+  assert!(funcs[0].blocks.iter().any(|b|
+   matches!(b.exit,Some(Exit::Jump(_)))));
+ }
+ #[test]
+ fn tagged_branch_local_must_not_escape_join(){
+  let source=
+   "fn main()->Option<i64>{if true{let x:i64=7;} \
+    return Some(x);}";
+  assert!(lower(&ucellc_parser::parse(source).unwrap()).is_err());
  }
  #[test]
  fn unreachable_code_after_exhaustive_tagged_if_is_rejected(){
