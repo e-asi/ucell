@@ -450,7 +450,10 @@ mod tests{
   assert_eq!(tagged[0],0);
   assert_eq!(tagged[MAX_RECEIVE_BATCH-1],8190);
   let selected=q.try_recv_select_batch(&[0,1],usize::MAX).unwrap();
-  assert_eq!(selected.len(),9000-MAX_RECEIVE_BATCH);
+  assert_eq!(selected.len(),MAX_RECEIVE_BATCH);
+  assert_eq!(q.len(),9000-2*MAX_RECEIVE_BATCH);
+  let tail=q.try_recv_select_batch(&[0,1],usize::MAX).unwrap();
+  assert_eq!(tail.len(),9000-2*MAX_RECEIVE_BATCH);
   assert_eq!(q.len(),0);
  }
  #[test]
