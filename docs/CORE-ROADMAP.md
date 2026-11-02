@@ -233,3 +233,13 @@
 - P0 ownership call analysis now respects declared Copy/Owned return types for known local functions after specialization, including shallow all-Copy Option/Result, while unknown/native calls remain conservative Owned. Regression fixtures committed, not run.
 - P1/P4 selective mailbox changed to intrusive per-tag links stored within each message node, removing a separate VecDeque allocation per tag while maintaining global FIFO and per-tag FIFO in expected O(1) removals. Condvar wakeup moved after queue unlocking. Added model-based 6,000-step regression fixture.
 - NEXT: actual compiler/native tests and performance comparison are still required; further typed ownership, general ADT, scheduler and async IO/hot-upgrade integration remain outstanding.
+
+
+### 2026-11-03 P1/P2 source progress: indexed selective receive and rolling-release primitives
+
+- P1 Indexed TaggedMailbox accepts multi-tag receive with earliest global matching message, bounded batched variant, and blocking Condvar wait. O(number of selected tags) independent of unmatched mailbox backlog.
+- P2 Same-process atomic tagged mailbox transfer (`try_handoff_to`) performs checked capacity/sequence/allocation preflight, stable dual-lock ordering and FIFO transfer without cloning or dropping native pins. It is a prerequisite for *local* hot release, not a state/ABI compatibility check or distributed transaction.
+- P1 scheduler uses once-initialized worker Thread handles without a hot-path wake mutex; shutdown's queued guest destructor failures are isolated.
+- P1 ActorRef supports `close_after_drain` plus admission-closed/drain-pending status, with exactly one terminal notification. Supervisor stable addresses expose batched enqueue and graceful administrative closure without accidental restarts.
+- P2 host upgrade executor isolates nested panic payload Drop during optimistic/serialized handler or state converter failure; no revision advancement in the failure case.
+- Pending: end-to-end quiescent code-image and mailbox atomic switch, typed Actor native ABI, cancellation and nonblocking reactor, distributed routing, public multi-node upgrade coordination and performance validation. All listed work is source-only, not compile/test accepted.
