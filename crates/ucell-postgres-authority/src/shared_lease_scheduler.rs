@@ -70,7 +70,10 @@ impl<A:RenewableOwner> SharedLeaseScheduler<A>{
   if !lease.uses_authority(&self.authority){
    return Err(ScheduleError::WrongAuthority);
   }
-  if lease.is_fenced(){return Err(ScheduleError::Fenced);}
+  // A timed-out lease may not yet have been explicitly polled;
+  // registration must never revive it just because the flag was
+  // not previously set.
+  if lease.check_local().is_err(){return Err(ScheduleError::Fenced);}
   let mut state=lock(&self.inner);
   let actor=lease.owner().actor;
   if state.leases.contains_key(&actor){
