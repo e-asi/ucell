@@ -12,6 +12,7 @@ use ucell_wire::{WireEnvelope,WireRegistry};
 use crate::read_reactor::{ReadEvent,ReadHandle,TcpReadReactor};
 use crate::wire_ingress::WireIngress;
 use crate::wire_routed::RoutedWire;
+use crate::routed_inbox::RoutedWireInbox;
 use crate::wire_response::WireResponseRegistry;
 use crate::wire_retry::{RetryHandle,RetryStats,WireRetryDriver};
 
@@ -56,6 +57,7 @@ impl Default for InboundLimits{
 enum Target{
  Mailbox(ActorRef<WireEnvelope>),
  Routed(ActorRef<RoutedWire>),
+ RoutedInbox(Arc<RoutedWireInbox>),
  Versioned(VersionedActorRef,Arc<WireRegistry>),
  VersionedRouted(VersionedActorRef,Arc<WireRegistry>,Arc<WireResponseRegistry>),
 }
@@ -69,6 +71,7 @@ pub struct ActorWireServer{
  retry:WireRetryDriver,
  ingress:Arc<Mutex<WireIngress>>,
  last_ingress_error:Arc<Mutex<Option<String>>>,
+ host_inbox:Option<Arc<RoutedWireInbox>>,
 }
 impl ActorWireServer{
  /// Source Actor adapter for low-level Wire messages.
@@ -83,6 +86,20 @@ impl ActorWireServer{
   runtime:&Runtime,address:A,target:ActorRef<RoutedWire>,limits:InboundLimits
  )->io::Result<Self>{
   Self::bind_inner(runtime,address,Target::Routed(target),limits)
+ }
+ /// Bind the existing Mio listener directly to a bounded Host-owned
+ /// intake FIFO. Unlike bind_routed, no Guest/Actor handler runs on
+ /// ingress; a Host control loop drains the inbox and drives the
+ /// durable route pump. TCP read credits pause while the FIFO is full.
+ pub fn bind_routed_inbox<A:ToSocketAddrs>(
+  runtime:&Runtime,address:A,inbox:Arc<RoutedWireInbox>,
+  limits:InboundLimits
+ )->io::Result<Self>{
+  if inbox.is_closed(){
+   return Err(io::Error::new(io::ErrorKind::BrokenPipe,
+    "Host RoutedWireInbox already closed"));
+  }
+  Self::bind_inner(runtime,address,Target::RoutedInbox(inbox),limits)
  }
  /// Hot-upgradable destination: WireRegistry adapts arguments INSIDE
  /// the receiving Actor's message turn, serialized against migrations.
@@ -133,6 +150,10 @@ impl ActorWireServer{
    return Err(io::Error::new(io::ErrorKind::PermissionDenied,
     "ucell Wire is unauthenticated plaintext; remote binding requires explicit opt-in"));
   }
+  let host_inbox=match &target{
+   Target::RoutedInbox(inbox)=>Some(Arc::clone(inbox)),
+   _=>None,
+  };
   let published=Arc::new(Mutex::new(None::<Route>));
   let capture=Arc::clone(&published);
   let last_ingress_error=Arc::new(Mutex::new(None));
@@ -170,6 +191,9 @@ impl ActorWireServer{
    Target::Routed(target)=>WireIngress::new_routed(
     reactor.handle(),target,limits.max_connections,limits.max_pending_frames
    ),
+   Target::RoutedInbox(inbox)=>WireIngress::new_routed_inbox(
+    reactor.handle(),inbox,limits.max_connections,limits.max_pending_frames
+   ),
    Target::Versioned(actor,registry)=>WireIngress::new_versioned(
     reactor.handle(),actor,registry,limits.max_connections,limits.max_pending_frames
    ),
@@ -192,10 +216,11 @@ impl ActorWireServer{
    Arc::clone(&ingress),limits.retry_interval
   ).map_err(|error|io::Error::new(io::ErrorKind::InvalidInput,error))?;
   *lock(&published)=Some(Route{ingress:Arc::clone(&ingress),notify:retry.handle()});
+  if let Some(inbox)=host_inbox.as_ref(){inbox.bind_retry(retry.handle());}
   let start=reactor.handle().start_accepting_confirmed()
    .map_err(|error|io::Error::other(format!("cannot queue listener activation: {error:?}")))?;
   start.wait(Duration::from_secs(2))?;
-  Ok(Self{reader,reactor,retry,ingress,last_ingress_error})
+  Ok(Self{reader,reactor,retry,ingress,last_ingress_error,host_inbox})
  }
  pub fn local_addr(&self)->SocketAddr{self.reactor.local_addr()}
  pub fn read_handle(&self)->ReadHandle{self.reactor.handle()}
@@ -214,6 +239,7 @@ impl ActorWireServer{
   // Stop Actor admission, join the socket thread, then stop the retry
   // thread. Only then clear all owned frame buffers, leaving no handler
   // or kernel event able to publish another inbound session.
+  if let Some(inbox)=self.host_inbox.as_ref(){inbox.close();}
   self.reader.close();
   self.reactor.shutdown();
   self.retry.shutdown();
