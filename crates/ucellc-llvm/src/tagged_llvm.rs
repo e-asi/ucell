@@ -30,14 +30,24 @@ fn storage(sum:Sum)->&'static str{
 fn reg(reg:Reg)->String{format!("%r{}",reg.0)}
 struct Writer{
  lines:Vec<String>,next:usize,
+ current_label:String,
+ // LLVM safety checks split a MIR basic block into tagok*/tagtrap*
+ // blocks. Phi sources must refer to the ACTUAL LLVM predecessor label
+ // from which the jump was emitted, never blindly to bbN.
+ block_tails:HashMap<usize,String>,
 }
 impl Writer{
- fn new()->Self{Self{lines:Vec::new(),next:0}}
+ fn new()->Self{Self{
+  lines:Vec::new(),next:0,current_label:String::new(),
+  block_tails:HashMap::new(),
+ }}
  fn line(&mut self,line:impl Into<String>){
   self.lines.push(format!("  {}",line.into()));
  }
  fn label(&mut self,name:impl Into<String>){
-  self.lines.push(format!("{}:",name.into()));
+  let name=name.into();
+  self.current_label=name.clone();
+  self.lines.push(format!("{name}:"));
  }
  fn temp(&mut self)->String{
   let id=self.next;self.next+=1;
@@ -87,9 +97,12 @@ impl Writer{
   match op{
    Op::Phi{dest,sources}=>{
     let ty=kind_ty(kind(*dest)?);
-    let incoming=sources.iter().map(|(block,source)|format!(
-     "[ {}, %bb{} ]",reg(*source),block.0
-    )).collect::<Vec<_>>().join(", ");
+    let incoming=sources.iter().map(|(block,source)|{
+     let predecessor=self.block_tails.get(&block.0).ok_or_else(||
+      CodegenError("Phi refers to a missing LLVM predecessor tail".into())
+     )?;
+     Ok(format!("[ {}, %{} ]",reg(*source),predecessor))
+    }).collect::<Result<Vec<_>>>()?.join(", ");
     self.line(format!("{} = phi {ty} {incoming}",reg(*dest)));
    }
    Op::ConstI64{dest,value}=>self.line(format!(
@@ -272,6 +285,7 @@ impl Writer{
    .map(|(r,ty)|format!("{} {}",kind_ty(*ty),reg(*r)))
    .collect::<Vec<_>>().join(", ");
   self.lines.push(format!("define {output} @{name}({inputs}) {{"));
+  self.block_tails.clear();
   self.label("entry");
   // The MIR payload verifier relies on a TWO-tag sum domain: the
   // false edge of IsTag(0) proves 1 and vice versa. Validate native
@@ -290,6 +304,9 @@ impl Writer{
   for (i,block) in function.blocks.iter().enumerate(){
    self.label(format!("bb{i}"));
    for op in &block.operations{self.operation(function,op,all)?;}
+   // Capture the final LLVM label after zero or more overflow/tag
+   // safety splits, BEFORE emitting the MIR terminator from it.
+   let actual_tail=self.current_label.clone();
    match block.exit.as_ref().ok_or_else(||
     CodegenError("unterminated tagged LLVM block".into())
    )?{
@@ -302,6 +319,7 @@ impl Writer{
      reg(*cond),yes.0,no.0
     )),
    }
+   self.block_tails.insert(i,actual_tail);
   }
   self.lines.push("}".into());
   Ok(())
@@ -583,6 +601,26 @@ mod tests{
   let ir=emit_ir(&ast).unwrap();
   assert!(ir.contains("define { i8, i1 } @ucell_main()"));
   assert!(ir.contains("insertvalue { i8, i1 }"));
+ }
+ #[test]
+ fn phi_uses_real_llvm_predecessor_after_checked_arithmetic_split(){
+  let ast=parse(r#"
+   fn main()->Option<i64>{
+    let result:i64=1;
+    if true{
+     result+=3;
+    }else{
+     result-=7;
+    }
+    return Some(result);
+   }
+  "#).unwrap();
+  let ir=emit_ir(&ast).unwrap();
+  let phi=ir.lines().find(|line|line.contains(" = phi i64 ")).unwrap();
+  // Checked add/sub inserts trap + continuation labels before the
+  // outgoing jump. The predecessor is tagokN, NOT the original bbN.
+  assert!(phi.matches("%tagok").count()>=2,"{phi}");
+  assert!(!phi.contains("%bb"));
  }
  #[test]
  fn native_if_assignment_uses_scalar_and_sum_phi_at_join(){
