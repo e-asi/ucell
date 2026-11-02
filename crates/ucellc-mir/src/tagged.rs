@@ -1416,6 +1416,58 @@ mod tests{
   assert!(verify(&corrupt,&names).is_err());
  }
  #[test]
+ fn forged_loop_phi_cannot_extract_a_variant_without_rechecking_tag(){
+  let sum=Sum::Option(Scalar::I64);
+  let signature=Signature{
+   parameters:vec![],result:Kind::Scalar(Scalar::I64),
+  };
+  let mut signatures=HashMap::new();
+  signatures.insert("main".into(),signature.clone());
+  let forged=FunctionMir{
+   name:"main".into(),signature,
+   kinds:vec![
+    Kind::Scalar(Scalar::I64),Kind::Sum(sum),Kind::Sum(sum),
+    Kind::Scalar(Scalar::I64),Kind::Scalar(Scalar::Bool),
+    Kind::Sum(sum),
+   ],
+   parameters:vec![],
+   blocks:vec![
+    BasicBlock{
+     operations:vec![
+      Op::ConstI64{dest:Reg(0),value:5},
+      Op::Make{dest:Reg(1),sum,variant:Variant::Some,
+       payload:Some(Reg(0))}
+     ],
+     exit:Some(Exit::Jump(Block(1))),
+    },
+    BasicBlock{
+     operations:vec![
+      Op::Phi{dest:Reg(2),sources:vec![
+       (Block(0),Reg(1)),(Block(2),Reg(5))
+      ]},
+      // First iteration enters with Some, but the backedge enters
+      // with None. This extraction has NO dominating IsTag branch.
+      Op::Payload{dest:Reg(3),source:Reg(2),variant:Variant::Some},
+      Op::ConstBool{dest:Reg(4),value:true},
+     ],
+     exit:Some(Exit::Branch{cond:Reg(4),yes:Block(2),no:Block(3)}),
+    },
+    BasicBlock{
+     operations:vec![
+      Op::Make{dest:Reg(5),sum,variant:Variant::None,payload:None}
+     ],
+     exit:Some(Exit::Jump(Block(1))),
+    },
+    BasicBlock{
+     operations:vec![],
+     exit:Some(Exit::Return(Reg(3))),
+    }
+   ],
+  };
+  assert!(verify(&forged,&signatures).is_err(),
+   "loop-carried None cannot justify a Some payload extract");
+ }
+ #[test]
  fn unsafe_payload_tag_fact_must_not_leak_across_while_backedge(){
   let ast=parse(r#"
    fn main()->Option<i64>{
