@@ -186,6 +186,7 @@ fn match_actions(
     if subject.ty==FrameType::U64{
      Expression::U64(*n as u64)
     }else{Expression::I64(*n)}
+   }
    Pattern::Variant{..}=>{
     // Async continuation frames only encode scalar pattern matches;
     // never accept a tagged payload binding without its frame ABI.
