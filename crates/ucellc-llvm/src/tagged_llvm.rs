@@ -257,6 +257,20 @@ impl Writer{
    .collect::<Vec<_>>().join(", ");
   self.lines.push(format!("define {output} @{name}({inputs}) {{"));
   self.label("entry");
+  // The MIR payload verifier relies on a TWO-tag sum domain: the
+  // false edge of IsTag(0) proves 1 and vice versa. Validate native
+  // aggregate parameter discriminants ONCE at the function boundary
+  // so malformed externally-supplied tags (e.g. 2) cannot bypass the
+  // proof and trigger extraction of inactive payload bytes.
+  for (param,kind) in function.parameters.iter()
+   .zip(function.signature.parameters.iter()){
+   if let Kind::Sum(sum)=kind{
+    let tag=self.tag(*param,*sum);
+    let invalid=self.temp();
+    self.line(format!("{invalid} = icmp ugt i8 {tag}, 1"));
+    self.check_or_trap(&invalid);
+   }
+  }
   self.line("br label %bb0");
   for (i,block) in function.blocks.iter().enumerate(){
    self.label(format!("bb{i}"));
@@ -556,6 +570,31 @@ mod tests{
   assert!(ir.contains("insertvalue { i8, i1 }"));
  }
  #[test]
+ fn native_tagged_parameters_validate_discriminants_once_on_entry(){
+  let ast=parse(r#"
+   fn from_option(x:Option<i64>)->i64{
+    match x {Some(n)=>{return n;},None=>{return 0;}}
+   }
+   fn from_result(x:Result<i64,bool>)->i64{
+    match x {Ok(n)=>{return n;},Err(e)=>{return 0;}}
+   }
+   fn main()->Option<i64>{
+    return Some(from_option(Some(4))+from_result(Ok(5)));
+   }
+  "#).unwrap();
+  let ir=emit_ir(&ast).unwrap();
+  for name in ["from_option","from_result"]{
+   let start=ir.find(&format!("define i64 @ucell_{name}(")).unwrap();
+   let end=ir[start..].find("\n}\n").unwrap()+start;
+   let body=&ir[start..end];
+   assert!(body.contains("icmp ugt i8"),"missing {name} ingress tag check");
+   assert!(body.contains("call void @llvm.trap()"));
+   // Entry validation permits cheap dominator-proven Payload extraction.
+   let payload_line=body.find("extractvalue { i8, i64 } %r0, 1").unwrap();
+   assert!(payload_line>body.find("icmp ugt i8").unwrap());
+  }
+ }
+ #[test]
  fn verified_payload_extraction_emits_no_redundant_tag_guard(){
   let ast=parse(r#"
    fn unwrap(x:Option<i64>)->i64{
@@ -564,15 +603,16 @@ mod tests{
    fn main()->Option<i64>{return Some(unwrap(Some(4)));}
   "#).unwrap();
   let ir=emit_ir(&ast).unwrap();
-  // sum-returning main emits an independent invalid-tag trap, but
-  // the unwrapping native function should contain no internal trap.
+  // Sum-returning main has its own tag trap. Callee functions
+  // validate aggregate arguments once at entry, not per extraction.
   let start=ir.find("define i64 @ucell_unwrap(").unwrap();
   let end=ir[start..].find("\n}\n").unwrap()+start;
   let body=&ir[start..end];
   assert!(body.contains("extractvalue { i8, i64 }"));
   assert!(body.contains("icmp eq i8"));
-  assert!(!body.contains("tagtrap"));
-  assert!(!body.contains("call void @llvm.trap()"));
+  assert_eq!(body.matches("call void @llvm.trap()").count(),1);
+  assert!(body.contains("icmp ugt i8"));
+  assert!(!body.contains("icmp ne i8"));
  }
  #[test]
  fn result_error_payload_is_propagated_without_collapsing_to_none(){
