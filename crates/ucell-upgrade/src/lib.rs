@@ -123,11 +123,14 @@ impl UpgradeCoordinator {
                 })?;
             Some(target)
         }else{None};
-        // Preserve old image guards throughout the activation transition.
-        *lock(&self.previous) = None;
+        // Retain the former native image as a local guard across the
+        // publication update. Do not run its last destructor while
+        // either the coordinator phase or previous-image mutex is held.
+        let former=lock(&self.previous).take();
         *lock(&self.target) = None;
         *phase = if healthy { ReleasePhase::Committed } else { ReleasePhase::Aborted };
         drop(phase);
+        drop(former);
         // A rejected CodeImage may own DLL unload callbacks that reenter
         // the coordinator; never drop them under its phase mutex.
         // If an Actor/continuation still pins the rejected image, keep
