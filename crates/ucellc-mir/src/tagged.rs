@@ -1006,12 +1006,14 @@ mod tests{
  }
  #[test]
  fn exhaustive_tagged_match_payload_extractions_have_dominating_proofs(){
-  let ast=parse(
-   "fn choose(x:Option<i64>)->Option<i64>{ \\
-    match x{Some(n)=>{return Some(n);},None=>{return None();}}} \\
-    fn check(x:Result<i64,bool>)->Result<i64,bool>{ \\
-    match x{Ok(n)=>{return Ok(n);},Err(e)=>{return Err(e);}}}"
-  ).unwrap();
+  let ast=parse(r#"
+    fn choose(x:Option<i64>)->Option<i64>{
+      match x { Some(n)=>{return Some(n);}, None=>{return None();} }
+    }
+    fn check(x:Result<i64,bool>)->Result<i64,bool>{
+      match x { Ok(n)=>{return Ok(n);}, Err(e)=>{return Err(e);} }
+    }
+  "#).unwrap();
   assert!(lower(&ast).is_ok());
  }
  #[test]
