@@ -422,82 +422,132 @@ impl Lower<'_>{
  /// exhaustive boolean {false,true} pair. No branch-local binding
  /// survives the join, so no uninitialized SSA register is invented.
  fn match_arms(&mut self,scrutinee:&Expr,arms:&[MatchArm])->Result<()>{
-  let source=self.scalar_expr(scrutinee,None)?;
-  let Kind::Scalar(scrutinee_kind)=self.kind(source)? else{
-   return fail("match scrutinee must be scalar in tagged profile");
-  };
   if arms.is_empty(){return fail("tagged match cannot be empty");}
+  // Resolve sum-typed sources without inventing a contextual constructor
+  // type; an unannotated constructor is ambiguous and must be rejected.
+  let source=match scrutinee{
+   Expr::Variable(name)=>{
+    *self.locals.get(name).ok_or_else(||
+     Error(format!("unbound match scrutinee {name}")))?
+   }
+   Expr::Group(inner)=>self.match_source(inner)?,
+   Expr::Call{..}=>self.call_value(scrutinee)?,
+   _=>self.scalar_expr(scrutinee,None)?,
+  };
+  self.match_from_reg(source,arms)
+ }
+ fn match_source(&mut self,scrutinee:&Expr)->Result<Reg>{
+  match scrutinee{
+   Expr::Group(inner)=>self.match_source(inner),
+   Expr::Variable(name)=>self.locals.get(name).copied().ok_or_else(||
+    Error(format!("unbound match scrutinee {name}"))),
+   Expr::Call{..}=>self.call_value(scrutinee),
+   _=>self.scalar_expr(scrutinee,None),
+  }
+ }
+ fn match_from_reg(&mut self,source:Reg,arms:&[MatchArm])->Result<()>{
+  let source_kind=self.kind(source)?;
   let mut booleans=HashSet::new();
   let mut integers=HashSet::new();
+  let mut variants=HashSet::new();
   let mut wildcard=false;
   for (index,arm) in arms.iter().enumerate(){
    match &arm.pattern{
     Pattern::Wildcard=>{
      if index+1!=arms.len(){return fail("wildcard must be the final match arm");}
-     // Both boolean alternatives already cover the domain. An
-     // unreachable catch-all is a source error, not dead native code.
-     if scrutinee_kind==Scalar::Bool&&booleans.len()==2{
-      return fail("unreachable wildcard after exhaustive boolean patterns");
-     }
      wildcard=true;
     }
     Pattern::Bool(value)=>{
-     if scrutinee_kind!=Scalar::Bool{
-      return fail("boolean pattern requires a bool scrutinee");
+     if source_kind!=Kind::Scalar(Scalar::Bool){
+      return fail("boolean match pattern requires bool");
      }
-     if !booleans.insert(*value){
-      return fail("duplicate boolean match pattern");
-     }
+     if !booleans.insert(*value){return fail("duplicate boolean pattern");}
     }
     Pattern::Integer(value)=>{
-     if scrutinee_kind==Scalar::Bool||
-       (scrutinee_kind==Scalar::U64&&*value<0){
-      return fail("integer pattern requires matching i64/u64 scrutinee");
+     if !matches!(source_kind,Kind::Scalar(Scalar::I64|Scalar::U64))||
+      matches!(source_kind,Kind::Scalar(Scalar::U64))&&*value<0{
+      return fail("integer pattern requires compatible integer scrutinee");
      }
-     if !integers.insert(*value){
-      return fail("duplicate integer match pattern");
+     if !integers.insert(*value){return fail("duplicate integer pattern");}
+    }
+    Pattern::Variant{name,binding}=>{
+     let Kind::Sum(sum)=source_kind else{
+      return fail("variant pattern requires Option/Result scrutinee");
+     };
+     let variant=Self::match_variant(name)?;
+     let payload=variant.payload(sum).ok_or_else(||
+      Error("variant pattern for wrong sum family".into()))?;
+     if payload.is_some()!=binding.is_some(){
+      return fail("variant pattern payload binding arity mismatch");
+     }
+     if !variants.insert(variant.tag(sum).expect("checked")){
+      return fail("duplicate sum variant pattern");
      }
     }
    }
   }
-  if !wildcard&&!(scrutinee_kind==Scalar::Bool&&booleans.len()==2){
-   return fail("tagged match is non-exhaustive (integer needs wildcard)");
-  }
+  let exhaustive=match source_kind{
+   Kind::Scalar(Scalar::Bool)=>booleans.len()==2,
+   Kind::Scalar(_)=>false,
+   Kind::Sum(_)=>variants.len()==2,
+  };
+  if wildcard&&exhaustive{return fail("unreachable wildcard after exhaustive match");}
+  if !wildcard&&!exhaustive{return fail("nonexhaustive tagged match");}
   let outer=self.locals.clone();
   let mut open=Vec::<Block>::new();
   for (index,arm) in arms.iter().enumerate(){
    let final_arm=index+1==arms.len();
    let rest=if final_arm{None}else{
-    let probe=match &arm.pattern{
+    let condition=match &arm.pattern{
      Pattern::Bool(value)=>{
-      let dest=self.reg(Kind::Scalar(Scalar::Bool));
-      self.op(Op::ConstBool{dest,value:*value});
-      dest
+      let probe=self.reg(Kind::Scalar(Scalar::Bool));
+      self.op(Op::ConstBool{dest:probe,value:*value});
+      let cond=self.reg(Kind::Scalar(Scalar::Bool));
+      self.op(Op::Equal{dest:cond,left:source,right:probe});
+      cond
      }
-     Pattern::Integer(n)=>self.literal(*n,scrutinee_kind)?,
-     Pattern::Wildcard=>return fail("unreachable wildcard match arm"),
+     Pattern::Integer(value)=>{
+      let Kind::Scalar(ty)=source_kind else{unreachable!()};
+      let probe=self.literal(*value,ty)?;
+      let cond=self.reg(Kind::Scalar(Scalar::Bool));
+      self.op(Op::Equal{dest:cond,left:source,right:probe});
+      cond
+     }
+     Pattern::Variant{name,..}=>{
+      let Kind::Sum(sum)=source_kind else{unreachable!()};
+      let variant=Self::match_variant(name)?;
+      let cond=self.reg(Kind::Scalar(Scalar::Bool));
+      self.op(Op::IsTag{dest:cond,source,
+       tag:variant.tag(sum).expect("validated")});
+      cond
+     }
+     Pattern::Wildcard=>return fail("wildcard must be final"),
     };
-    let cond=self.reg(Kind::Scalar(Scalar::Bool));
-    self.op(Op::Equal{dest:cond,left:source,right:probe});
     let yes=self.block();
-    let rest=self.block();
-    self.exit(Exit::Branch{cond,yes,no:rest})?;
+    let no=self.block();
+    self.exit(Exit::Branch{cond:condition,yes,no})?;
     self.current=yes;
-    Some(rest)
+    Some(no)
    };
    self.locals=outer.clone();
-   self.statements(&arm.body)?;
-   if self.blocks[self.current.0].exit.is_none(){
-    open.push(self.current);
+   if let Pattern::Variant{name,binding:Some(binding)}=&arm.pattern{
+    if self.locals.contains_key(binding){
+     return fail("variant payload binding shadows an existing local");
+    }
+    let Kind::Sum(sum)=source_kind else{unreachable!()};
+    let variant=Self::match_variant(name)?;
+    let payload_kind=variant.payload(sum)
+     .expect("validated sum family").expect("validated payload");
+    let extracted=self.reg(Kind::Scalar(payload_kind));
+    self.op(Op::Payload{dest:extracted,source,variant});
+    self.locals.insert(binding.clone(),extracted);
    }
-   if let Some(rest)=rest{self.current=rest;}
+   self.statements(&arm.body)?;
+   if self.blocks[self.current.0].exit.is_none(){open.push(self.current);}
+   if let Some(no)=rest{self.current=no;}
   }
   self.locals=outer;
-  if open.is_empty(){
-   // Every arm returned: leave current on the terminated final
-   // arm so a following statement is correctly rejected.
-   return Ok(());
-  }
+  if open.is_empty(){return Ok(());}
   let join=self.block();
   for predecessor in open{
    self.current=predecessor;
@@ -505,6 +555,13 @@ impl Lower<'_>{
   }
   self.current=join;
   Ok(())
+ }
+ fn match_variant(name:&str)->Result<Variant>{
+  match name{
+   "Some"=>Ok(Variant::Some),"None"=>Ok(Variant::None),
+   "Ok"=>Ok(Variant::Ok),"Err"=>Ok(Variant::Err),
+   _=>fail("unknown sum variant pattern"),
+  }
  }
  fn statements(&mut self,body:&[Statement])->Result<()>{
   for statement in body{
@@ -885,6 +942,32 @@ mod tests{
   assert_eq!(functions.len(),2);
   assert!(functions[1].blocks.iter().flat_map(|b|&b.operations).any(|o|
    matches!(o,Op::Make{variant:Variant::None,payload:None,..})));
+ }
+ #[test]
+ fn tagged_sum_match_extracts_typed_payloads_and_exhaustive_variants(){
+  let program=parse(
+   "fn opt(input:Option<i64>)->Option<i64>{     match input {Some(x)=>{return Some(x+1);},None()=>{return None();}}}     fn res(input:Result<i64,bool>)->Result<i64,bool>{     match input {Ok(value)=>{return Ok(value);},     Err(reason)=>{return Err(reason);}}}"
+  ).unwrap();
+  let functions=lower(&program).unwrap();
+  assert_eq!(functions.len(),2);
+  assert!(functions.iter().flat_map(|f|&f.blocks)
+   .flat_map(|b|&b.operations).any(|op|
+    matches!(op,Op::Payload{variant:Variant::Some,..})));
+  assert!(functions.iter().flat_map(|f|&f.blocks)
+   .flat_map(|b|&b.operations).any(|op|
+    matches!(op,Op::Payload{variant:Variant::Err,..})));
+ }
+ #[test]
+ fn tagged_sum_match_rejects_incomplete_duplicate_and_wrong_family(){
+  for src in [
+   "fn f(x:Option<i64>)->Option<i64>{match x {Some(n)=>{return Some(n);}}}",
+   "fn f(x:Option<i64>)->Option<i64>{match x {Ok(n)=>{return Some(n);},_=>{return None();}}}",
+   "fn f(x:Option<i64>)->Option<i64>{match x {Some(n)=>{return Some(n);},Some(m)=>{return Some(m);},None()=>{return None();}}}",
+   "fn f(x:Option<i64>)->Option<i64>{match x {Some(n)=>{return Some(n);},None()=>{return None();},_=>{return None();}}}",
+   "fn f(x:Result<i64,bool>)->Result<i64,bool>{match x {Err(b)=>{return Err(b);},_=>{return Ok(0);}} return Ok(b);}",
+  ]{
+   assert!(lower(&parse(src).unwrap()).is_err(),"invalid match: {src}");
+  }
  }
  #[test]
  fn tagged_match_accepts_exhaustive_boolean_and_integer_wildcard(){
