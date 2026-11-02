@@ -34,7 +34,7 @@ pub enum Statement{
  If{condition:Expr,then_body:Vec<Statement>,else_body:Vec<Statement>},
  While{condition:Expr,body:Vec<Statement>},
 }
-#[derive(Clone,Debug,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Pattern{Wildcard,Bool(bool),Integer(i64)}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct MatchArm{pub pattern:Pattern,pub body:Vec<Statement>}
