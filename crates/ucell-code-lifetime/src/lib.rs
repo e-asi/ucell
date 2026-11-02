@@ -57,12 +57,28 @@ impl CodeRegistry {
     pub fn pin(&self, version: u64) -> Result<Arc<CodeImage>, RegistryError> {
         lock(&self.state).entries.get(&version).cloned().ok_or(RegistryError::Unknown)
     }
-    pub fn stage(&self, image: CodeImage) -> Result<(), RegistryError> {
-        let mut state = lock(&self.state);
-        if state.entries.contains_key(&image.version) { return Err(RegistryError::Duplicate); }
-        if state.entries.len() >= self.max_versions { return Err(RegistryError::RetentionLimit); }
-        state.entries.insert(image.version, Arc::new(image));
+    /// Fallible admission that returns the rejected image to its caller.
+    /// A native image's keepalive Drop may execute guest unload callbacks,
+    /// so callers coordinating an upgrade can drop it OUTSIDE their locks.
+    pub fn try_stage(&self, image:CodeImage)
+        ->Result<(),(RegistryError,CodeImage)> {
+        let mut state=lock(&self.state);
+        if state.entries.contains_key(&image.version){
+            return Err((RegistryError::Duplicate,image));
+        }
+        if state.entries.len()>=self.max_versions{
+            return Err((RegistryError::RetentionLimit,image));
+        }
+        state.entries.insert(image.version,Arc::new(image));
         Ok(())
+    }
+    pub fn stage(&self, image: CodeImage) -> Result<(), RegistryError> {
+        self.try_stage(image).map_err(|(error,rejected)|{
+            // try_stage released its registry lock before user-provided
+            // keepalive / native destructor code is allowed to run.
+            drop(rejected);
+            error
+        })
     }
     pub fn activate(&self, version: u64) -> Result<Arc<CodeImage>, RegistryError> {
         let mut state = lock(&self.state);
@@ -163,6 +179,25 @@ mod tests {
         assert_eq!(registry.active().version, 2);
         drop(registry.activate_if_active(2, 3).unwrap());
         assert_eq!(registry.active().version, 3);
+    }
+    #[test]
+    fn failed_stage_returns_native_keepalive_without_dropping_under_registry_lock(){
+        struct Reenter(Arc<std::sync::Weak<CodeRegistry>>);
+        impl Drop for Reenter{
+            fn drop(&mut self){
+                if let Some(registry)=self.0.upgrade(){
+                    assert_eq!(registry.versions(),vec![1]);
+                }
+            }
+        }
+        let registry=Arc::new(CodeRegistry::new(image(1),1).unwrap());
+        let rejected=CodeImage::new(2,[2;32],1,
+            Reenter(Arc::new(Arc::downgrade(&registry))));
+        let (error,rejected)=registry.try_stage(rejected).unwrap_err();
+        assert_eq!(error,RegistryError::RetentionLimit);
+        assert_eq!(registry.versions(),vec![1]);
+        drop(rejected); // destructor may safely reenter registry
+        assert_eq!(registry.versions(),vec![1]);
     }
     #[test]
     fn retire_specific_version_obeys_pins_and_unloads_outside_registry_mutex() {
