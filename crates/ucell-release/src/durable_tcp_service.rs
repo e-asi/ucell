@@ -108,3 +108,158 @@ impl<'a,F> Drop for DurableTcpService<'a,F>
 where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
  fn drop(&mut self){self.shutdown();}
 }
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use std::collections::{BTreeMap,HashMap};
+ use std::io::{Read,Write};
+ use std::net::TcpStream;
+ use std::sync::atomic::{AtomicUsize,Ordering};
+ use std::time::{Duration,Instant,SystemTime,UNIX_EPOCH};
+ use ed25519_dalek::SigningKey;
+ use ucell_app::{GuestProgram,spawn};
+ use ucell_code_lifetime::CodeImage;
+ use ucell_inbox::{ActorKey,DurableInbox};
+ use ucell_effects_executor::EffectExecutor;
+ use ucell_schema::{Field,Kind,Schema,Value};
+ use ucell_timer::TimerService;
+ use ucell_wire::{WireEnvelope,ResponseStatus};
+ use super::super::{
+  ReleaseManager,Prepared,ReleaseInfo,DurableWireGate,lock,TcpWrite,
+ };
+ fn read_reply(stream:&mut TcpStream)->Vec<u8>{
+  let mut prefix=[0u8;4];
+  stream.read_exact(&mut prefix).unwrap();
+  let size=u32::from_le_bytes(prefix) as usize;
+  assert!(size<=ucell_wire::MAX_FRAME);
+  let mut packet=vec![0u8;size];
+  stream.read_exact(&mut packet).unwrap();packet
+ }
+ #[test]
+ fn real_loopback_tcp_executes_once_then_replays_identical_durable_response(){
+  let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+  let root=std::env::temp_dir().join(format!(
+   "ucell-durable-tcp-{}-{nonce}",std::process::id()
+  ));
+  std::fs::create_dir_all(&root).unwrap();
+  let releases=ReleaseManager::open(&root,HashMap::from([
+   ("test".into(),SigningKey::from_bytes(&[87u8;32]).verifying_key())
+  ]),"x86_64-unknown-linux-gnu".into(),0,4).unwrap();
+  let schema=Schema{type_id:773,version:1,fields:vec![Field{
+   id:1,name:"total".into(),kind:Kind::U64,
+   default:Some(Value::U64(0))
+  }]};
+  let release_id=[71u8;32];
+  let code=Arc::new(CodeImage::new(71,release_id,1,()));
+  releases.lifetimes.register(Arc::clone(&code)).unwrap();
+  let calls=Arc::new(AtomicUsize::new(0));
+  let invoked=Arc::clone(&calls);
+  let program=Arc::new(GuestProgram::new(
+   Arc::clone(&code),schema.clone(),move|_,_,_|{
+    invoked.fetch_add(1,Ordering::Relaxed);
+    Ok(Value::U64(844))
+   }
+  ).unwrap());
+  let runtime=Runtime::new(2,8).unwrap();
+  let actor=spawn(&runtime,8,Arc::clone(&program),
+   Value::Record(BTreeMap::new())).unwrap();
+  releases.wire_registry.register(773,9,Schema{
+   type_id:773,version:1,fields:vec![Field{
+    id:1,name:"arg".into(),kind:Kind::U64,default:None
+   }]
+  }).unwrap();
+  {
+   let mut state=lock(&releases.state);
+   state.active=Some(release_id);
+   state.images.insert(release_id,Prepared{
+    info:ReleaseInfo{release_id,version:71,release_counter:1,
+     state_schema:1,active:true},
+    code,program,async_contract:None
+   });
+  }
+  let gate=DurableWireGate::new(Arc::new(
+   DurableInbox::open(&root.join("requests.journal")).unwrap()
+  ),ActorKey{durable_id:8500,incarnation:1}).unwrap();
+  let mut effects=EffectExecutor::new(1,2).unwrap();
+  let pump=DurableActorRoutePump::new(
+   releases.bind_actor(&actor),gate,&runtime,effects.handle(),
+   Arc::new(TimerService::start(8)),|_,_|{},4,
+   Duration::from_secs(3),4,8
+  ).unwrap();
+  let mut service=DurableTcpService::bind(
+   &runtime,"127.0.0.1:0",InboundLimits::default(),
+   pump,4,2*ucell_wire::MAX_FRAME
+  ).unwrap();
+  let wire=WireEnvelope{
+   actor_type_id:773,schema_version:1,handler_id:9,
+   request_id:0x1234_5678_9abc_def0_1234_5678_9abc_def0,
+   arguments:Value::Record(BTreeMap::from([(1,Value::U64(25))]))
+  };
+  let mut frame=(ucell_wire::encode(&wire).unwrap().len() as u32)
+   .to_le_bytes().to_vec();
+  frame.extend_from_slice(&ucell_wire::encode(&wire).unwrap());
+
+  let mut first=TcpStream::connect(service.local_addr()).unwrap();
+  first.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+  first.write_all(&frame).unwrap();
+  let deadline=Instant::now()+Duration::from_secs(3);
+  let mut wrote=false;
+  while !wrote{
+   for event in service.poll(8,8){
+    if let DurableTcpEvent::Completion(
+     TcpCompletion::Replied{request_id,write}
+    )=event{
+     assert_eq!(request_id,wire.request_id);
+     match write{
+      TcpWrite::Queued(receipt)=>assert!(receipt.wait(Duration::from_secs(2))
+       .unwrap().is_ok()),
+      TcpWrite::Retry{reason,..}=>panic!("unexpected TCP write refusal: {reason:?}"),
+     }
+     wrote=true;
+    }
+   }
+   assert!(Instant::now()<deadline,"first durable reply timed out");
+   std::thread::yield_now();
+  }
+  let original=read_reply(&mut first);
+  let response=ucell_wire::response::decode(&original).unwrap();
+  assert_eq!(response.status,ResponseStatus::Ok);
+  assert_eq!(response.request_id,wire.request_id);
+  assert_eq!(response.value,Value::U64(844));
+  assert_eq!(calls.load(Ordering::Relaxed),1);
+
+  // A fresh TCP connection repeats the identical canonical request.
+  // The journal must replay exactly the same signed-release response
+  // without invoking the native Actor handler for a second time.
+  let mut second=TcpStream::connect(service.local_addr()).unwrap();
+  second.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+  second.write_all(&frame).unwrap();
+  let deadline=Instant::now()+Duration::from_secs(3);
+  let mut replayed=false;
+  while !replayed{
+   for event in service.poll(8,8){
+    if let DurableTcpEvent::Admission(
+     TcpAdmission::Replay{request_id,write}
+    )=event{
+     assert_eq!(request_id,wire.request_id);
+     match write{
+      TcpWrite::Queued(receipt)=>assert!(receipt.wait(Duration::from_secs(2))
+       .unwrap().is_ok()),
+      TcpWrite::Retry{reason,..}=>panic!("unexpected replay write refusal: {reason:?}"),
+     }
+     replayed=true;
+    }
+   }
+   assert!(Instant::now()<deadline,"committed TCP replay timed out");
+   std::thread::yield_now();
+  }
+  assert_eq!(read_reply(&mut second),original);
+  assert_eq!(calls.load(Ordering::Relaxed),1);
+  service.shutdown();
+  drop(service);
+  effects.shutdown();
+  drop((first,second,actor,runtime,releases));
+  let _=std::fs::remove_dir_all(root);
+ }
+}
