@@ -431,7 +431,7 @@ impl WireIngress{
       return Err(Error::UnknownConnection);
      }
      session.credit_outstanding=false;
-     let parsed=session.decoder.feed(&bytes);
+     let parsed=session.decoder.feed_sized(&bytes);
      (parsed,session.decoder.buffered_bytes(),session.incomplete_bytes)
     };
     let frames=match parsed{
@@ -465,13 +465,12 @@ impl WireIngress{
      // A completed frame and a new partial frame may share a TCP chunk.
      session.partial_started=Some(Instant::now());
     }
-    // Account for actual canonical payload bytes, not just message count.
+    // WireDecoder guarantees canonical bytes and supplies their
+    // original measured lengths. Never allocate/hash a second copy of
+    // each payload just for queue accounting.
     let mut sized=Vec::with_capacity(frames.len());
     let mut added=0usize;
-    for frame in frames{
-     let bytes=ucell_wire::encode(&frame).map_err(|error|
-      Error::Frame(wire_frames::Error::InvalidWire(error))
-     )?.len();
+    for (frame,bytes) in frames{
      added=added.checked_add(bytes).ok_or(Error::Capacity)?;
      sized.push((frame,bytes));
     }
