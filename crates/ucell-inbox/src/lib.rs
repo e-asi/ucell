@@ -503,6 +503,123 @@ mod tests{
   std::fs::remove_file(path).unwrap();
  }
  #[test]
+ fn sealed_checkpoint_preserves_all_request_phases_and_chain_floor(){
+  let source=path();
+  let destination=path();
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  let response=encode(&Value::U64(777)).unwrap();
+  let prepared=RequestKey{request_id:41,..key()};
+  let uncertain=RequestKey{request_id:42,..key()};
+  let committed=RequestKey{request_id:43,..key()};
+  let original_size;
+  let trusted;
+  let old_sequence;
+  {
+   let inbox=DurableInbox::open(&source).unwrap();
+   for request in [prepared,uncertain,committed]{
+    assert_eq!(inbox.prepare(request,[7;32],[8;32],&frame).unwrap(),
+     Admission::New);
+   }
+   inbox.mark_dispatched(uncertain).unwrap();
+   inbox.mark_dispatched(committed).unwrap();
+   inbox.complete(committed,&response).unwrap();
+   old_sequence=inbox.sequence();
+   original_size=std::fs::metadata(&source).unwrap().len();
+   let metadata=inbox.export_checkpoint(&destination).unwrap();
+   assert_eq!(metadata.source_sequence,old_sequence);
+   assert_eq!(metadata.entries,3);
+   assert_eq!(metadata.bytes as u64,
+    std::fs::metadata(&destination).unwrap().len());
+   assert!(metadata.bytes as u64<original_size,
+    "the full-state checkpoint should eliminate old transitions");
+   trusted=metadata.anchor();
+   assert!(inbox.is_sealed());
+   assert!(matches!(inbox.checked_find(committed),Err(Error::Sealed)));
+   assert!(matches!(inbox.prepare(key(),[7;32],[8;32],&frame),
+    Err(Error::Sealed)));
+   assert!(matches!(inbox.mark_dispatched(prepared),Err(Error::Sealed)));
+   assert!(matches!(inbox.complete(uncertain,&response),Err(Error::Sealed)));
+  }
+  assert!(matches!(
+   DurableInbox::open_with_floor(&destination,0),
+   Err(Error::UnanchoredCheckpoint)
+  ));
+  let mut wrong=trusted;
+  wrong.source_tip[0]^=1;
+  assert!(matches!(DurableInbox::open_checkpoint(&destination,wrong),
+   Err(Error::Rollback)));
+  let mut wrong=trusted;
+  wrong.checkpoint_tip[0]^=1;
+  assert!(matches!(DurableInbox::open_checkpoint(&destination,wrong),
+   Err(Error::Rollback)));
+  {
+   let resumed=DurableInbox::open_checkpoint(&destination,trusted).unwrap();
+   assert_eq!(resumed.sequence(),old_sequence);
+   assert_eq!(resumed.entry_count(),3);
+   assert_eq!(resumed.prepare(prepared,[7;32],[8;32],&frame).unwrap(),
+    Admission::Prepared);
+   assert_eq!(resumed.prepare(uncertain,[7;32],[8;32],&frame).unwrap(),
+    Admission::Uncertain);
+   assert_eq!(resumed.prepare(committed,[7;32],[8;32],&frame).unwrap(),
+    Admission::Committed(response.clone()));
+   assert_eq!(resumed.pending_reconciliation().len(),1);
+   let new_key=RequestKey{request_id:44,..key()};
+   assert_eq!(resumed.prepare(new_key,[7;32],[8;32],&frame).unwrap(),
+    Admission::New);
+   assert_eq!(resumed.sequence(),old_sequence+1);
+  }
+  // The independently anchored START checkpoint still validates when
+  // new normal journal transitions have been appended after cutover.
+  let resumed=DurableInbox::open_checkpoint(&destination,trusted).unwrap();
+  assert_eq!(resumed.sequence(),old_sequence+1);
+  assert_eq!(resumed.entry_count(),4);
+  drop(resumed);
+  // The original has NEVER been replaced or truncated: an explicit
+  // operator rollback policy can inspect it, subject to external floors.
+  let old=DurableInbox::open_with_floor(&source,old_sequence).unwrap();
+  assert_eq!(old.entry_count(),3);
+  drop(old);
+  std::fs::remove_file(&source).unwrap();
+  std::fs::remove_file(&destination).unwrap();
+ }
+ #[test]
+ fn checkpoint_tamper_and_duplicate_destination_fail_closed(){
+  let source=path();
+  let destination=path();
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  let trusted;
+  {
+   let inbox=DurableInbox::open(&source).unwrap();
+   inbox.prepare(key(),[7;32],[8;32],&frame).unwrap();
+   trusted=inbox.export_checkpoint(&destination).unwrap().anchor();
+   assert!(matches!(inbox.export_checkpoint(&destination),Err(Error::Sealed)));
+  }
+  {
+   use std::io::{Read as _,Seek as _,Write as _};
+   let mut output=OpenOptions::new().read(true).write(true)
+    .open(&destination).unwrap();
+   let mut bytes=Vec::new();
+   output.read_to_end(&mut bytes).unwrap();
+   *bytes.last_mut().unwrap()^=1;
+   output.seek(SeekFrom::Start(0)).unwrap();
+   output.write_all(&bytes).unwrap();
+   output.sync_all().unwrap();
+  }
+  assert!(matches!(
+   DurableInbox::open_checkpoint(&destination,trusted),Err(Error::Corrupt)
+  ));
+  // On an existing destination, create_new never truncates the file,
+  // and the source is sealed rather than continuing post-failure writes.
+  let second=path();
+  let inbox=DurableInbox::open(&second).unwrap();
+  assert!(matches!(inbox.export_checkpoint(&destination),Err(Error::Io(_))));
+  assert!(inbox.is_sealed());
+  drop(inbox);
+  std::fs::remove_file(&second).unwrap();
+  std::fs::remove_file(&source).unwrap();
+  std::fs::remove_file(&destination).unwrap();
+ }
+ #[test]
  fn dispatch_intent_restarts_as_uncertain_not_new(){
   let path=path();
   let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
