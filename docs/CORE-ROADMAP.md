@@ -30,7 +30,7 @@
 
 - [x] M:N work-stealing 线程调度、每 Actor 唯一执行 token、bounded mailbox
 - [x] 监督策略、退出监视、tag-indexed selective receive（现为源码原型）
-- [x] 本次：`ucell-mailbox` 从全局 BTreeMap 改为双链全局 FIFO + 标签索引，常见发送/按标签/按最早接收预期 O(1)
+- [x] 本次：`ucell-mailbox` 从全局 BTreeMap 改为双链全局 FIFO + 标签索引，常见发送/按标签/按最早接收预期 O(1)，并增加非阻塞选择性接收与单锁批量出队
 - [ ] Actor 分层优先级与公平调度、选择性接收的编译器模式规则、减少邮箱锁竞争
 - [ ] 运行时抢占/预算检查、长原生调用隔离、suspend/resume 与取消的资源清理
 - [ ] 事件驱动异步 I/O：Windows IOCP / Linux io_uring 或 epoll，背压与 socket 所有权
