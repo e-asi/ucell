@@ -944,6 +944,29 @@ mod tests{
    matches!(o,Op::Make{variant:Variant::None,payload:None,..})));
  }
  #[test]
+ fn tagged_match_evaluates_sum_call_once_and_joins_nonreturning_arms(){
+  let source=
+   "fn fetch()->Option<i64>{return Some(4);} \
+    fn main()->Option<i64>{ \
+      match fetch(){Some(n)=>{let x:i64=n+1;},None=>{}} \
+      return Some(8);}";
+  let f=lower(&parse(source).unwrap()).unwrap();
+  let main=f.iter().find(|f|f.name=="main").unwrap();
+  assert_eq!(main.blocks.iter().flat_map(|b|&b.operations)
+   .filter(|op|matches!(op,Op::Call{name,..} if name=="fetch")).count(),1);
+  assert!(main.blocks.iter().any(|b|matches!(b.exit,Some(Exit::Jump(_)))));
+  assert!(main.blocks.iter().flat_map(|b|&b.operations).any(|op|
+   matches!(op,Op::Payload{variant:Variant::Some,..})));
+ }
+ #[test]
+ fn tagged_match_never_exposes_extracted_payload_after_join(){
+  let source=
+   "fn f(input:Option<i64>)->Option<i64>{ \
+    match input{Some(value)=>{},None=>{}} \
+    return Some(value);}";
+  assert!(lower(&parse(source).unwrap()).is_err());
+ }
+ #[test]
  fn tagged_sum_match_extracts_typed_payloads_and_exhaustive_variants(){
   let program=parse(
    "fn opt(input:Option<i64>)->Option<i64>{     match input {Some(x)=>{return Some(x+1);},None()=>{return None();}}}     fn res(input:Result<i64,bool>)->Result<i64,bool>{     match input {Ok(value)=>{return Ok(value);},     Err(reason)=>{return Err(reason);}}}"
