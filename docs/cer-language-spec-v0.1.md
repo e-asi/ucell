@@ -884,3 +884,21 @@ pattern matching. `Some(value)`, `None`, `Ok(value)`,
 ADT destructuring are NOT yet parsed/lowered here and remain
 P0 open tasks. See `examples/mixed-native/matching.cer`.
 Nothing has been compiled or executed.
+
+
+## Tagged native scalar operator parity: checked integer division/ordering
+
+The heterogeneous synchronous Tagged MIR additionally handles
+typed integer `/`, `%` and `< <= > >=` across i64/u64
+arguments and returns. Division and remainder emit an explicit
+LLVM guard against a zero divisor. Signed division/remainder
+also guards `i64::MIN / -1` (and its remainder counterpart),
+which would otherwise yield undefined/poison LLVM behavior.
+Both guards trap before the native `sdiv/udiv/srem/urem`
+instructions. Ordering emits signed `icmp s*` or unsigned
+`icmp u*` based on the concrete operand type, never a
+platform-dependent default.
+
+These code paths have source-level MIR/LLVM tests only.
+No compiler invocation, native binary execution or runtime
+fault testing was performed.
