@@ -212,6 +212,21 @@ mod tests {
         assert_eq!(registry.reclaim(),vec![1]);
     }
     #[test]
+    fn exhausted_publication_epoch_does_not_mutate_active_default(){
+        let registry=CodeRegistry::new(image(1),2).unwrap();
+        registry.stage(image(2)).unwrap();
+        lock(&registry.state).epoch=u64::MAX;
+        assert!(matches!(registry.activate(2),
+            Err(RegistryError::EpochExhausted)));
+        assert!(matches!(registry.activate_if_snapshot(1,u64::MAX,2),
+            Err(RegistryError::EpochExhausted)));
+        assert!(matches!(registry.activate_if_active(1,2),
+            Err(RegistryError::EpochExhausted)));
+        let (image,epoch)=registry.snapshot_active();
+        assert_eq!(image.version,1);
+        assert_eq!(epoch,u64::MAX);
+    }
+    #[test]
     fn publication_epoch_detects_aba_even_when_active_version_matches(){
         let registry=CodeRegistry::new(image(1),3).unwrap();
         registry.stage(image(2)).unwrap();
