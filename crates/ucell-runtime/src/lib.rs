@@ -693,6 +693,84 @@ mod tests {
     }
 
     #[test]
+    fn graceful_drain_completes_admitted_messages_before_one_exit(){
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let (started_tx,started_rx)=mpsc::channel();
+        let (resume_tx,resume_rx)=mpsc::channel();
+        let actor=runtime.spawn(4,move |n:u32,_|{
+            started_tx.send(n).unwrap();
+            resume_rx.recv().unwrap();
+            ActorDecision::Continue
+        }).unwrap();
+        let (exits,events)=mpsc::sync_channel(2);
+        actor.watch_exit(exits).unwrap();
+        actor.try_send(10).unwrap();
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)),Ok(10));
+        actor.try_send_batch(vec![20,30]).unwrap();
+        assert!(actor.close_after_drain());
+        assert!(!actor.close_after_drain());
+        assert!(actor.status().drain_requested);
+        assert!(!actor.status().closed);
+        assert_eq!(actor.available_capacity(),0);
+        assert_eq!(actor.try_send(40),Err(SendError::Closed(40)));
+        assert_eq!(actor.try_send_batch(vec![50]),
+            Err(SendBatchError::Closed(vec![50])));
+        resume_tx.send(()).unwrap();
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)),Ok(20));
+        resume_tx.send(()).unwrap();
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)),Ok(30));
+        resume_tx.send(()).unwrap();
+        let exit=events.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(exit.reason,StopReason::ExplicitClose);
+        assert!(actor.is_quiescent());
+        assert_eq!(actor.status().processed,3);
+        assert!(actor.status().closed);
+        assert!(events.try_recv().is_err());
+        runtime.shutdown();
+    }
+    #[test]
+    fn idle_graceful_close_notifies_without_scheduling_a_turn(){
+        let mut runtime=Runtime::new(1,2).unwrap();
+        let actor=runtime.spawn(3,|_:u64,_|ActorDecision::Continue).unwrap();
+        let (tx,rx)=mpsc::sync_channel(1);
+        actor.watch_exit(tx).unwrap();
+        assert!(actor.close_after_drain());
+        assert!(!actor.close_after_drain());
+        assert!(actor.is_quiescent());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().reason,
+           StopReason::ExplicitClose);
+        assert_eq!(actor.status().processed,0);
+        assert_eq!(actor.try_send(9),Err(SendError::Closed(9)));
+        runtime.shutdown();
+    }
+    #[test]
+    fn immediate_close_can_override_a_blocked_graceful_drain(){
+        struct Msg(Arc<AtomicUsize>);
+        impl Drop for Msg{
+            fn drop(&mut self){self.0.fetch_add(1,Ordering::SeqCst);}
+        }
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let (started_tx,started_rx)=mpsc::channel();
+        let (resume_tx,resume_rx)=mpsc::channel();
+        let actor=runtime.spawn(4,move |_:Msg,_|{
+            started_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+            ActorDecision::Continue
+        }).unwrap();
+        let released=Arc::new(AtomicUsize::new(0));
+        actor.try_send(Msg(Arc::clone(&released))).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        actor.try_send(Msg(Arc::clone(&released))).unwrap();
+        assert!(actor.close_after_drain());
+        assert!(actor.close());
+        assert_eq!(released.load(Ordering::SeqCst),1);
+        resume_tx.send(()).unwrap();
+        until(||actor.is_quiescent());
+        assert_eq!(released.load(Ordering::SeqCst),2);
+        assert_eq!(actor.status().processed,1);
+        runtime.shutdown();
+    }
+    #[test]
     fn batch_send_enqueues_in_order_and_releases_exactly_once(){
         let mut runtime=Runtime::new(2,3).unwrap();
         let (tx,rx)=mpsc::channel::<u64>();
