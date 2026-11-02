@@ -326,7 +326,7 @@ where
             });
             // Atomically clear 'running' and record the termination reason.
             // The later drain barrier fences queued-message destructors.
-            let (closed, abandoned) = {
+            let (closed, paused, abandoned) = {
                 let mut state = lock(&self.mailbox.state);
                 state.running = false;
                 match outcome {
@@ -357,7 +357,7 @@ where
                     state.draining+=1;
                     std::mem::take(&mut state.messages)
                 } else { VecDeque::new() };
-                (state.closed, abandoned)
+                (state.closed,state.paused,abandoned)
             };
             // Native destructors and watcher delivery never run inside
             // the mailbox or handler mutex. A concurrent close() may
@@ -369,7 +369,7 @@ where
             }
             // Once the final admitted message finishes, the Actor is
             // quiescent but NOT exited. No ready token is republished.
-            if lock(&self.mailbox.state).paused{return false;}
+            if paused{return false;}
         }
         let mut state = lock(&self.mailbox.state);
         if state.messages.is_empty() || state.closed || state.paused {
