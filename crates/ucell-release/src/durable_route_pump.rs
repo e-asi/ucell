@@ -78,6 +78,11 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
   Ok(Self{actor,gate,pump,dispatched:HashMap::new()})
  }
  pub fn active(&self)->usize{self.pump.active()}
+ /// Current configured provider epoch identity, not a guarantee of
+ /// continued lease validity. Native Effect providers must enforce it.
+ pub fn owner_epoch(&self)->Option<ucell_inbox::OwnerEpoch>{
+  self.gate.owner_epoch()
+ }
  /// An authoritative Provider result may settle an uncertain request
  /// only after the original Host request is no longer in flight.
  /// The verifier must validate external evidence for this exact
