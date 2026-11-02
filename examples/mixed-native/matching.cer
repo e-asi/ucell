@@ -1,0 +1,27 @@
+module examples.matching;
+
+// Scalar match may now appear inside a tagged-returning function.
+// Integer matches require an exhaustive '_' arm; bool matches
+// may enumerate both true and false.
+fn square(x:i64)->i64 {
+    return x * x;
+}
+
+fn safe_square(x:i64)->Result<i64,bool> {
+    match x {
+        0 => { return Ok(0); },
+        1 => { return Ok(1); },
+        _ => {
+            let number:i64 = square(x);
+            return Ok(number);
+        }
+    }
+}
+
+fn main()->Result<i64,bool> {
+    let base:i64 = safe_square(3)?;
+    match base {
+        9 => { return Ok(base); },
+        _ => { return Err(true); }
+    }
+}
