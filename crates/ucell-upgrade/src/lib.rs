@@ -414,6 +414,77 @@ mod tests {
         assert_eq!(cell.version(), 2);
     }
     #[test]
+    fn checkpoint_restores_only_one_unmodified_upgrade_turn() {
+        let cell = VersionedCell::new(
+            Arc::new(CodeImage::new(1, [1; 32], 1, ())),
+            schema(1),
+            Value::Record(BTreeMap::from([(1, Value::I64(10))])),
+        ).unwrap();
+        let checkpoint = cell.checkpoint();
+        assert_eq!(checkpoint.revision(), 0);
+        assert_eq!(checkpoint.version(), 1);
+        cell.migrate_additive(
+            Arc::new(CodeImage::new(2, [2; 32], 2, ())),
+            schema(2),
+        ).unwrap();
+        assert_eq!(cell.revision(), 1);
+        cell.restore_after_upgrade(checkpoint.clone(), 2).unwrap();
+        assert_eq!(cell.version(), 1);
+        assert_eq!(cell.revision(), 2);
+        assert_eq!(decode(&cell.snapshot().unwrap().1).unwrap(),
+            Value::Record(BTreeMap::from([(1, Value::I64(10))])));
+        assert_eq!(cell.restore_after_upgrade(checkpoint, 2),
+            Err(UpgradeError::StateConflict));
+    }
+    #[test]
+    fn checkpoint_rejects_new_messages_and_foreign_actor_state() {
+        let original = Value::Record(BTreeMap::from([(1, Value::I64(10))]));
+        let cell = VersionedCell::new(
+            Arc::new(CodeImage::new(1, [1; 32], 1, ())),
+            schema(1), original.clone(),
+        ).unwrap();
+        let other = VersionedCell::new(
+            Arc::new(CodeImage::new(1, [1; 32], 1, ())),
+            schema(1), original,
+        ).unwrap();
+        let old = cell.checkpoint();
+        let foreign = other.checkpoint();
+        cell.migrate_additive(
+            Arc::new(CodeImage::new(2, [2; 32], 2, ())),
+            schema(2),
+        ).unwrap();
+        assert_eq!(cell.restore_after_upgrade(foreign, 2),
+            Err(UpgradeError::StateConflict));
+        cell.dispatch(|state| {
+            let Value::Record(record) = state else { panic!("record expected") };
+            record.insert(1, Value::I64(20));
+            Ok(())
+        }).unwrap();
+        assert_eq!(cell.revision(), 2);
+        assert_eq!(cell.restore_after_upgrade(old, 2),
+            Err(UpgradeError::StateConflict));
+        assert_eq!(cell.version(), 2);
+        assert!(matches!(
+            decode(&cell.snapshot().unwrap().1).unwrap(),
+            Value::Record(record) if record.get(&1) == Some(&Value::I64(20))
+        ));
+    }
+    #[test]
+    fn revision_exhaustion_fails_closed_without_running_handler() {
+        let cell = VersionedCell::new(
+            Arc::new(CodeImage::new(1, [1; 32], 1, ())),
+            schema(1),
+            Value::Record(BTreeMap::from([(1, Value::I64(10))])),
+        ).unwrap();
+        lock(&cell.inner).revision = u64::MAX;
+        let invoked = std::cell::Cell::new(false);
+        assert_eq!(cell.dispatch(|_| {
+            invoked.set(true);
+            Ok(())
+        }), Err(UpgradeError::RevisionExhausted));
+        assert!(!invoked.get());
+    }
+    #[test]
     fn migration_preserves_gold_and_fails_atomically() {
         let v1 = Arc::new(CodeImage::new(1, [1; 32], 1, ()));
         let v2 = Arc::new(CodeImage::new(2, [2; 32], 2, ()));
