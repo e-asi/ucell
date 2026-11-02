@@ -149,7 +149,7 @@ impl AsyncStatePatchPlan{
   }).collect::<Vec<_>>();
   encode(&Value::Record(BTreeMap::from([
    (1,Value::U64(if self.changes.iter().any(|patch|
-    matches!(patch.input,PatchInput::SelectBool{..})
+    matches!(&patch.input,PatchInput::SelectBool{..})
    ){VERSION_V2}else{VERSION_V1})),
    (2,Value::Bytes(self.actor_type_id.to_le_bytes().to_vec())),
    (3,Value::U64(self.schema_version as u64)),
@@ -220,7 +220,7 @@ impl AsyncStatePatchPlan{
   plan.validate(schema)?;
   if wire_version==VERSION_V2&&
      !plan.changes.iter().any(|patch|matches!(
-      patch.input,PatchInput::SelectBool{..}
+      &patch.input,PatchInput::SelectBool{..}
      )){
    return Err(Error::Invalid);
   }
