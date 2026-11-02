@@ -619,7 +619,7 @@ mod tests{
             state.images.insert(id,Prepared{
                 info:ReleaseInfo{release_id:id,version:1,
                     release_counter:1,state_schema:2,active:true},
-                code,program,async_contract:Some(manifest),
+                code,program,async_contract:Some(manifest),async_patch:None,
             });
         }
         let sender=releases.bind_actor(&actor);
