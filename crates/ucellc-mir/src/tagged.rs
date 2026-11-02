@@ -590,6 +590,23 @@ mod tests{
   assert!(lower(&parse(src).unwrap()).is_err());
  }
  #[test]
+ fn verifier_rejects_wrong_tagged_call_and_variant_without_sentinel_fallback(){
+  let program=parse("fn get()->Option<i64>{return Some(2);} \
+   fn main()->Option<i64>{let v:i64=get()?;return Some(v);}")
+   .unwrap();
+  let mut lowered=lower(&program).unwrap();
+  let mut signatures=HashMap::new();
+  for f in &lowered{
+   signatures.insert(f.name.clone(),f.signature.clone());
+  }
+  let main=lowered.iter_mut().find(|f|f.name=="main").unwrap();
+  let make=main.blocks.iter_mut().flat_map(|b|b.operations.iter_mut())
+   .find(|op|matches!(op,Op::Make{variant:Variant::Some,..}))
+   .expect("Some constructor");
+  if let Op::Make{variant,..}=make{*variant=Variant::Err;}
+  assert!(verify(main,&signatures).is_err());
+ }
+ #[test]
  fn mismatch_or_unsupported_expression_fails_closed(){
   for src in [
    "fn a()->Result<i64,bool>{return Ok(1);} \
