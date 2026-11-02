@@ -62,6 +62,12 @@ fn inspect_stmt(stmt:&Statement,context:Context,diags:&mut Vec<Diagnostic>){
    }
    inspect_expr(condition,context,diags);inspect_body(body,context,diags);
   }
+  Statement::Match{scrutinee,arms}=>{
+   inspect_expr(scrutinee,context,diags);
+   // Every arm is traversed: an unreachable/effectful arm cannot
+   // smuggle an external call into an upgrade migration.
+   for arm in arms{inspect_body(&arm.body,context,diags);}
+  }
  }
 }
 fn inspect_body(body:&[Statement],context:Context,diags:&mut Vec<Diagnostic>){
