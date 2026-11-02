@@ -2438,3 +2438,60 @@ This milestone is NOT a verified or production-ready implementation.
   orphan reconciliation, safe evidence retention, lease renewal
   supervision, external provider adapters, fault injection and
   complete .cer Actor/async transactional compilation/acceptance.
+
+
+## Multi-tail CAS + SQL evidence + bool conditional/hybrid post-await Actor CAS (source only)
+
+- Branch continues `feature/runtime-s0`; `main` untouched. No build,
+  tests, CI, live PostgreSQL, Linux/Windows filesystem, crash, network
+  partition or production verification was executed.
+- `ucell-inbox::tail_recovery` now retains every orphan transition
+  for complete operator review when count <=256, including original
+  Actor/request ID, phase, release ID, fingerprint and record hash
+  tip. `adopt_reviewed_tail_from_authority` requires 2–256 complete
+  transitions, validates the full hash chain and exact external prefix,
+  demands explicit approval of ALL transitions, then commits ONE
+  authority CAS under original exclusive OS file lock. It never
+  truncates or re-runs an Effect. Single-record adoption remains
+  separate. >256 and divergent/authority-ahead orphans fail closed.
+- `SegmentAuthority::publish_reconciled_tail` defaults to Unresolved
+  for providers without atomic jump support. `PgAuthority` implements
+  bounded multi-tail conditional UPDATE guarded by current owner,
+  generation, exact head and lease, with exact head + rollback floor
+  written together in one transaction. Source tests cover approved
+  3-record CAS, denied approval, 257-record limit and ignored live
+  PostgreSQL multi-tail fixture.
+- `PgAuthority::confirmed_sql_response` is positive-only evidence:
+  a matching committed same-PostgreSQL effect row returns original
+  bytes under current owner SQL row-fence; no record is NOT proof an
+  external Effect never executed, nor authorization to reexecute.
+- `ucell-schema::AsyncStatePatchPlan` now encodes version 2 only when
+  a `SelectBool` choice exists, with canonical true/false scalar
+  operands. Legacy unconditional version 1 stays supported.
+  Native Guest still cannot mutate Actor state after await: the
+  result-driven signed Host mapper builds a candidate from original
+  ticket snapshot and submits mailbox CAS once.
+- `ucellc-native-async::actor_post_await`: recognizes restricted
+  exhaustive top-level `if returned_bool { state.field op= literal }
+  else { ... }` or `match returned_bool {true/false}`, both arms with
+  exactly the same state fields/operators/order, a preceding top-level
+  await and final bool return. Hoists both choices into signed
+  conditional patch and strips writes from Guest. Fails closed on
+  mismatched/one-sided/nested/nonliteral fields or guards.
+- `ucell-schema::AsyncStatePatchDirectory`: sorted/unique
+  multi-handler patch metadata up to 64 native async handlers, with
+  strict canonical encode/decode. `ucellc-actor::hybrid_llvm` and
+  CLI emit `actor-async-patches.bin` when any handler writes state.
+  `ReleaseManager::prepare` recognizes signed
+  `metadata/actor-async-patches.bin` and binds every patch to the
+  same signed multi-async Handler directory + Actor schema, rejects
+  unknown handler or both single/multi entries. Getter selects patch
+  by the ORIGINAL session handler ID.
+- Documentation updated: `docs/durable-inbox-tail-recovery.md`,
+  `docs/ucell-postgres-authority.md`,
+  `docs/cer-language-spec-v0.1.md`.
+- OPEN: actual compilation and fault testing, 257+ orphan incident
+  plan, signed ARB packager integration, arbitrary transactional
+  post-await CFG and state ticket semantics, provider-side
+  cross-system epoch enforcement, safe segment retention, lease
+  renewer, Windows/Linux acceptance and S0/S1/etc release gates.
