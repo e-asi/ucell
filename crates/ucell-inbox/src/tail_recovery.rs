@@ -27,6 +27,9 @@ pub struct TailTransition{
  pub sequence:u64,
  pub key:RequestKey,
  pub phase:Phase,
+ /// Immutable original request binding, without exposing payloads.
+ pub release_id:[u8;32],
+ pub request_fingerprint:[u8;32],
  /// Original hash-chain tip for this exact record: auditors can
  /// correlate provider evidence without exposing request payloads.
  pub record_tip:[u8;32],
@@ -110,7 +113,10 @@ pub(super) fn audit(bytes:&[u8],active:&ActiveSegment)->Result<TailAudit,Error>{
   if seq>expected.sequence{
    remaining=remaining.checked_add(1).ok_or(Error::Capacity)?;
    let transition=TailTransition{
-    sequence:seq,key,phase,record_tip:next
+    sequence:seq,key,phase,
+    release_id:header[56..88].try_into().map_err(|_|Error::Corrupt)?,
+    request_fingerprint:header[88..120].try_into().map_err(|_|Error::Corrupt)?,
+    record_tip:next
    };
    if tail.len()<MAX_EXAMPLES{
     tail.push(transition);
