@@ -1,6 +1,9 @@
 //! Strict reconciliation bridge for same-PostgreSQL transactional
 //! Actor Effects only. A missing provider result is NEVER a request
 //! to re-run a possibly successful external Effect.
+pub mod guarded;
+pub use guarded::GuardedSqlActor;
+
 use sha2::{Digest,Sha256};
 use ucell_inbox::{OwnerEpoch,RequestKey};
 use ucell_postgres_authority::PgAuthority;
