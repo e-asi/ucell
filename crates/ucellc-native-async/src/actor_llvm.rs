@@ -105,7 +105,7 @@ fn rewrite_body(body:&[Statement],fields:&HashSet<String>,depth:usize)->Result<V
   Statement::Match{scrutinee,arms}=>Statement::Match{
    scrutinee:rewrite_expr(scrutinee,fields)?,
    arms:arms.iter().map(|arm|Ok(ucellc_parser::MatchArm{
-    pattern:arm.pattern,
+    pattern:arm.pattern.clone(),
     body:rewrite_body(&arm.body,fields,depth+1)?,
    })).collect::<Result<Vec<_>>>()?,
   },
