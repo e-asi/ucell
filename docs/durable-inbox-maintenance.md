@@ -175,3 +175,12 @@ Further work: retention/tombstone contract, multi-segment automatic
 rollover, continuous externally anchored chain-tip publication,
 independent ownership/consensus, storage encryption/access controls
 and operational migration tooling.
+
+
+## Online rollover follow-up
+
+An additional same-Arc online rollover prototype is now available.
+See `docs/durable-inbox-online-rotation.md` for the CAS-ledger
+publication protocol, external owner epochs, successor selection and
+remaining safety gaps. The offline `export_checkpoint` API here is
+**unchanged** and must not be mistaken for an online writer handoff.
