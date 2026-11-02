@@ -895,6 +895,87 @@ mod tests{
   std::fs::remove_file(source).unwrap();
  }
  #[test]
+ fn same_epoch_segment_switch_fences_old_writer_before_any_replay_or_append(){
+  let old_path=path();
+  let owner=OwnerEpoch{actor:key().actor,epoch:1,token:0xabc};
+  let initial=JournalHead{sequence:0,tip:[0;32]};
+  let authority=Arc::new(TestSegmentAuthority{
+   epoch:std::sync::atomic::AtomicU64::new(1),
+   active:Mutex::new(ActiveSegment{
+    owner,generation:1,path:old_path.clone(),
+    anchor:CheckpointAnchor{
+     source_sequence:0,source_tip:[0;32],checkpoint_tip:[0;32]
+    },min_sequence:0,exact_head:Some(initial)
+   }),
+   expected:Mutex::new(Some(initial)),
+  });
+  let inbox=DurableInbox::open(&old_path).unwrap()
+   .with_owner_fence(OwnerFence::new(owner,authority.clone()).unwrap())
+   .unwrap().with_segment_authority(authority.clone()).unwrap();
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  inbox.prepare(key(),[1;32],[2;32],&frame).unwrap();
+  let before=inbox.checked_head().unwrap();
+  // Another process publishing a new segment under the SAME owner
+  // epoch is enough to invalidate this old writer.
+  lock(&authority.active).generation=2;
+  assert!(matches!(inbox.checked_find(key()),Err(Error::Fenced)));
+  assert!(inbox.is_sealed());
+  assert!(matches!(inbox.mark_dispatched(key()),Err(Error::Sealed)));
+  assert_eq!(inbox.sequence(),before.sequence);
+  drop(inbox);
+  std::fs::remove_file(old_path).unwrap();
+ }
+ struct RejectHeadAuthority{
+  owner:OwnerEpoch,path:PathBuf,head:JournalHead,
+ }
+ impl OwnerEpochAuthority for RejectHeadAuthority{
+  fn verify_current(&self,owner:OwnerEpoch)->Result<(),Error>{
+   if owner==self.owner{Ok(())}else{Err(Error::Fenced)}
+  }
+ }
+ impl SegmentAuthority for RejectHeadAuthority{
+  fn current_segment(&self,owner:OwnerEpoch)->Result<ActiveSegment,Error>{
+   self.verify_current(owner)?;
+   Ok(ActiveSegment{
+    owner,generation:1,path:self.path.clone(),
+    anchor:CheckpointAnchor{
+     source_sequence:0,source_tip:[0;32],checkpoint_tip:[0;32]
+    },min_sequence:0,exact_head:Some(self.head)
+   })
+  }
+  fn publish_rotation(
+   &self,_:OwnerEpoch,_:JournalHead,_:&ActiveSegment
+  )->Result<(),Error>{Err(Error::Fenced)}
+  fn publish_head(
+   &self,_:OwnerEpoch,_:u64,_:JournalHead,_:JournalHead
+  )->Result<(),Error>{Err(Error::Fenced)}
+ }
+ #[test]
+ fn failed_or_ambiguous_head_publication_never_acknowledges_fsynced_intent(){
+  let source=path();
+  let owner=OwnerEpoch{actor:key().actor,epoch:1,token:0xabc};
+  let authority=Arc::new(RejectHeadAuthority{
+   owner,path:source.clone(),
+   head:JournalHead{sequence:0,tip:[0;32]}
+  });
+  let inbox=DurableInbox::open(&source).unwrap()
+   .with_owner_fence(OwnerFence::new(owner,authority.clone()).unwrap())
+   .unwrap().with_segment_authority(authority).unwrap();
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  assert!(matches!(
+   inbox.prepare(key(),[1;32],[2;32],&frame),Err(Error::Fenced)
+  ));
+  assert!(matches!(
+   inbox.checked_find(key()),Err(Error::Poisoned)
+  ));
+  // A physical record may exist after an ambiguous remote CAS; it
+  // cannot authorize any Actor Effect until trusted recovery resolves
+  // the intended independent head/floor.
+  assert!(std::fs::metadata(&source).unwrap().len()>0);
+  drop(inbox);
+  std::fs::remove_file(source).unwrap();
+ }
+ #[test]
  fn managed_segment_cas_and_restart_consult_external_authority(){
   let source=path();let next=path();
   let owner=OwnerEpoch{actor:key().actor,epoch:1,token:0xabc};
