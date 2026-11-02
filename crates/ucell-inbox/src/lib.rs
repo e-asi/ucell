@@ -10,7 +10,9 @@ pub mod checkpoint;
 pub use checkpoint::{CheckpointMetadata,CheckpointAnchor};
 pub mod owner_fence;
 pub use owner_fence::{OwnerEpoch,OwnerEpochAuthority,OwnerFence};
-use std::sync::{Mutex,MutexGuard};
+pub mod segmented;
+pub use segmented::{ActiveSegment,SegmentAuthority};
+use std::sync::{Arc,Mutex,MutexGuard};
 use sha2::{Digest,Sha256};
 use fs2::FileExt;
 use ucell_schema::{decode,Value};
@@ -140,6 +142,30 @@ impl DurableInbox{
   )?;
   if inbox.checked_head()?!=expected{return Err(Error::Rollback);}
   Ok(inbox)
+ }
+ /// Resume the exact segment designated by an independent authority,
+ /// never by a directory scan. Reject missing/wrong anchor, rollback
+ /// floors, tampering and ownership revocation before returning work.
+ pub fn open_latest_from_authority<A>(
+  owner:OwnerEpoch,authority:Arc<A>
+ )->Result<Self,Error>
+ where A:SegmentAuthority+'static{
+  owner.validate()?;
+  authority.verify_current(owner)?;
+  let current=authority.current_segment(owner)?;
+  current.validate()?;
+  if current.owner!=owner{return Err(Error::Fenced);}
+  let inbox=match current.exact_head{
+   Some(head)=>{
+    Self::open_checkpoint_with_verified_head(
+     &current.path,current.anchor,head
+    )?
+   }
+   None=>Self::open_checkpoint_with_floor(
+    &current.path,current.anchor,current.min_sequence
+   )?,
+  };
+  inbox.with_owner_fence(OwnerFence::new(owner,authority)?)
  }
  fn open_internal(
   path:&Path,min_sequence:u64,anchor:Option<CheckpointAnchor>
@@ -542,6 +568,35 @@ impl DurableInbox{
   journal.size=metadata.bytes;
   journal.last_digest=metadata.checkpoint_tip;
   Ok(metadata)
+ }
+ /// Managed online rollover. The external SegmentAuthority MUST
+ /// atomically reject a stale epoch, generation or source head and
+ /// publish the successor path+anchor as one independently durable CAS.
+ /// Every later reboot uses open_latest_from_authority(), not filename
+ /// ordering. As with rotate_online(), there is no guaranteed
+ /// interruption-free latency bound while fsync is held under the lock.
+ pub fn rotate_online_managed<A:SegmentAuthority>(
+  &self,destination:&Path,next_generation:u64,authority:&A
+ )->Result<CheckpointMetadata,Error>{
+  let owner=self.owner_fence.as_ref().ok_or(Error::Fenced)?.owner;
+  let current=authority.current_segment(owner)?;
+  current.validate()?;
+  if current.owner!=owner||
+     current.generation.checked_add(1)!=Some(next_generation)||
+     current.path==destination{
+   return Err(Error::Fenced);
+  }
+  self.rotate_online(destination,|old,metadata|{
+   authority.verify_current(owner)?;
+   let next=ActiveSegment{
+    owner,generation:next_generation,path:destination.to_path_buf(),
+    anchor:metadata.anchor(),min_sequence:metadata.source_sequence,
+    exact_head:Some(JournalHead{
+     sequence:metadata.source_sequence,tip:metadata.checkpoint_tip
+    }),
+   };
+   authority.publish_rotation(owner,old,&next)
+  })
  }
  /// Guarded threshold check. Calling rotate_online under high load
  /// pauses journal operations at its mutex; it is not a lock-free
