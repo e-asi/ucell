@@ -302,7 +302,25 @@ impl Context<'_>{
     self.locals=original;
    }
    Statement::Match{scrutinee,arms}=>{
-    let scrutinee_ty=self.resolve(scrutinee);
+    // A directly constructed sum has no intrinsic Result/Option type.
+    // Match the same strict contextual convention as tagged MIR: only
+    // the current function's explicit sum return type can provide it.
+    // Grouping is transparent to contextual type propagation.
+    fn direct_variant(expr:&Expr)->bool{
+     match expr{
+      Expr::Group(inner)=>direct_variant(inner),
+      Expr::Call{callee,..}=>matches!(callee.as_ref(),
+       Expr::Variable(name) if matches!(
+        name.as_str(),"Some"|"None"|"Ok"|"Err"
+       )),
+      _=>false,
+     }
+    }
+    let expected=if direct_variant(scrutinee)&&
+     matches!(self.return_ty,Ty::Option(_)|Ty::Result(_,_)){
+     Some(self.return_ty.clone())
+    }else{None};
+    let scrutinee_ty=self.resolve_expected(scrutinee,expected.as_ref());
     let mut bool_seen=HashSet::new();
     let mut integers=HashSet::new();
     let mut wildcard=false;
@@ -594,6 +612,42 @@ mod tests{
   assert!(diagnostics.iter().any(|d|d.code=="InvalidStateFieldId"));
   assert!(diagnostics.iter().any(|d|d.code=="InvalidHandlerId"));
   assert!(diagnostics.iter().any(|d|d.code=="InvalidUpgrade"));
+ }
+ #[test]
+ fn direct_sum_constructor_match_infers_only_declared_return_family(){
+  let valid=parse(r#"
+   fn choose()->Option<i64>{
+    match (Some(4)) {
+     Some(value)=>{return Some(value+1);},
+     None=>{return None();}
+    }
+   }
+   fn fail()->Result<i64,bool>{
+    match Err(false){
+     Ok(value)=>{return Ok(value);},
+     Err(reason)=>{return Err(reason);}
+    }
+   }
+  "#).unwrap();
+  assert!(check(&valid).is_empty());
+  let ambiguous=parse(r#"
+   fn main()->i64{
+    match Some(7){
+     Some(value)=>{return value;},
+     None=>{return 0;}
+    }
+   }
+  "#).unwrap();
+  assert!(check(&ambiguous).iter().any(|d|d.code=="VariantContext"));
+  let wrong=parse(r#"
+   fn f()->Result<i64,bool>{
+    match Some(5) {
+     Ok(value)=>{return Ok(value);},
+     Err(value)=>{return Err(value);}
+    }
+   }
+  "#).unwrap();
+  assert!(check(&wrong).iter().any(|d|d.code=="VariantContext"));
  }
  #[test]
  fn match_exhaustiveness_type_and_unreachable_diagnostics(){
