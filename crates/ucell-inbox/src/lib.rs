@@ -115,7 +115,7 @@ impl DurableInbox{
  fn open_internal(
   path:&Path,min_sequence:u64,anchor:Option<CheckpointAnchor>
  )->Result<Self,Error>{
-  let mut file=OpenOptions::new().create(true).read(true).append(true).open(path)?;
+  let mut file=OpenOptions::new().create(anchor.is_none()).read(true).append(true).open(path)?;
   if !file.metadata()?.is_file(){return Err(Error::Invalid);}
   file.try_lock_exclusive().map_err(|e|{
    if e.kind()==io::ErrorKind::WouldBlock{Error::Locked}
