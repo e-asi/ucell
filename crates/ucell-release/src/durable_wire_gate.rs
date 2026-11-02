@@ -96,6 +96,12 @@ impl DurableWireGate{
   Ok(Self{inbox,actor})
  }
  pub fn actor(&self)->ActorKey{self.actor}
+ /// Capture this owner epoch in provider Effect requests, then have
+ /// the provider validate it at its own irreversible commit point.
+ /// An Option::None means standalone/unfenced single-node operation.
+ pub fn owner_epoch(&self)->Option<ucell_inbox::OwnerEpoch>{
+  self.inbox.owner_epoch()
+ }
  /// Look up a known durable request BEFORE Host capacity or current-release
  /// admission checks. A committed response remains replayable when the
  /// originating signed release has retired or the execution pump is full.
@@ -261,6 +267,9 @@ impl PreparedWireIntent{
 }
 impl DispatchedWireIntent{
  pub fn key(&self)->RequestKey{self.intent.key}
+ pub fn owner_epoch(&self)->Option<ucell_inbox::OwnerEpoch>{
+  self.intent.inbox.owner_epoch()
+ }
  /// A terminal response is synced BEFORE the caller is allowed to
  /// acknowledge it to a client. Caller must never interpret this
  /// as atomic commit of the external side effect itself.
