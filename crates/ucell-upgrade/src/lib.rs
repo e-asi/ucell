@@ -314,6 +314,81 @@ impl VersionedCell {
     }
 }
 
+/// Restore a complete collection of one-step Actor checkpoints.
+/// No Actor is modified if any actor has processed a new message since
+/// migration, if the checkpoint came from another Actor, or if different
+/// new release identities are mixed in one batch.
+///
+/// Callers must stop new message admission while obtaining snapshots and
+/// coordinate CodeRegistry default publication separately. This restores
+/// in-process canonical state only; external effects are not reversible.
+pub fn restore_batch_after_upgrade(
+    entries:&[(&VersionedCell,&StateCheckpoint)], upgraded_version:u64,
+)->Result<usize,UpgradeError>{
+    const MAX_BATCH:usize=1024;
+    if entries.len()>MAX_BATCH{return Err(UpgradeError::MigrationRejected);}
+    if entries.is_empty(){return Ok(0);}
+    let mut seen=HashSet::with_capacity(entries.len());
+    let mut candidates=Vec::with_capacity(entries.len());
+    for (cell,snapshot) in entries {
+        let id=(*cell as *const VersionedCell) as usize;
+        if !seen.insert(id)||!Arc::ptr_eq(&cell.identity,&snapshot.owner){
+            return Err(UpgradeError::StateConflict);
+        }
+        if snapshot.code.version==upgraded_version ||
+            snapshot.code.state_schema!=snapshot.schema.version {
+            return Err(UpgradeError::WrongVersion);
+        }
+        snapshot.schema.validate(&snapshot.state)?;
+        candidates.push(Some((
+            Arc::clone(&snapshot.code),snapshot.schema.clone(),
+            snapshot.state.clone()
+        )));
+    }
+    let mut order:Vec<usize>=(0..entries.len()).collect();
+    order.sort_unstable_by_key(|&i|
+        entries[i].0 as *const VersionedCell as usize);
+    let mut guards=Vec::with_capacity(entries.len());
+    for index in order{
+        guards.push((index,lock(&entries[index].0.inner)));
+    }
+    // All checks happen BEFORE the first commit. Revision is a
+    // one-use CAS fence; a subsequent handler makes rollback conflict.
+    let mut current_release=None;
+    for (index,inner) in &guards {
+        let checkpoint=entries[*index].1;
+        let expected=checkpoint.revision.checked_add(1)
+            .ok_or(UpgradeError::RevisionExhausted)?;
+        if inner.revision==u64::MAX {
+            return Err(UpgradeError::RevisionExhausted);
+        }
+        if inner.revision!=expected||
+            inner.code.version!=upgraded_version||
+            inner.schema.type_id!=checkpoint.schema.type_id{
+            return Err(UpgradeError::StateConflict);
+        }
+        match current_release {
+            None=>current_release=Some(inner.code.release_id),
+            Some(release) if release!=inner.code.release_id=>
+                return Err(UpgradeError::StateConflict),
+            _=>{}
+        }
+    }
+    let mut retired=Vec::with_capacity(entries.len());
+    for (index,inner) in &mut guards {
+        let (prior_code,prior_schema,prior_state)=
+            candidates[*index].take().expect("candidate checked once");
+        let old_code=std::mem::replace(&mut inner.code,prior_code);
+        let old_state=std::mem::replace(&mut inner.state,prior_state);
+        inner.schema=prior_schema;
+        inner.revision+=1;
+        retired.push((old_code,old_state));
+    }
+    drop(guards);
+    drop(retired); // Release native DLL handles outside Actor locks.
+    Ok(entries.len())
+}
+
 /// Optimistically prepare additive migrations for multiple Actors, then
 /// publish ALL their new states under deterministically ordered state locks.
 /// No user converter is run under a collection of Actor locks.
@@ -636,6 +711,51 @@ mod tests {
         assert_eq!(left.revision(),0);
         assert_eq!(right.version(),1);
         assert_eq!(right.revision(),0);
+    }
+    #[test]
+    fn batch_restore_recovers_all_original_states_after_additive_upgrade() {
+        let v1=Arc::new(CodeImage::new(1,[1;32],1,()));
+        let a=VersionedCell::new(Arc::clone(&v1),schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(3))]))).unwrap();
+        let b=VersionedCell::new(v1,schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(5))]))).unwrap();
+        let before_a=a.checkpoint();
+        let before_b=b.checkpoint();
+        assert_eq!(migrate_additive_batch(&[&a,&b],
+            Arc::new(CodeImage::new(2,[2;32],2,())),schema(2)),Ok(2));
+        assert_eq!(restore_batch_after_upgrade(
+            &[(&b,&before_b),(&a,&before_a)],2),Ok(2));
+        assert_eq!((a.version(),b.version()),(1,1));
+        assert_eq!((a.revision(),b.revision()),(2,2));
+        assert_eq!(decode(&a.snapshot().unwrap().1).unwrap(),
+            Value::Record(BTreeMap::from([(1,Value::I64(3))])));
+        assert_eq!(decode(&b.snapshot().unwrap().1).unwrap(),
+            Value::Record(BTreeMap::from([(1,Value::I64(5))])));
+    }
+    #[test]
+    fn batch_restore_rejects_post_upgrade_message_without_partial_rollback(){
+        let v1=Arc::new(CodeImage::new(1,[1;32],1,()));
+        let a=VersionedCell::new(Arc::clone(&v1),schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(3))]))).unwrap();
+        let b=VersionedCell::new(v1,schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(5))]))).unwrap();
+        let prior_a=a.checkpoint();
+        let prior_b=b.checkpoint();
+        migrate_additive_batch(&[&a,&b],
+            Arc::new(CodeImage::new(2,[2;32],2,())),schema(2)).unwrap();
+        b.dispatch(|state|{
+            let Value::Record(fields)=state else {panic!("record")};
+            fields.insert(1,Value::I64(99));
+            Ok(())
+        }).unwrap();
+        assert_eq!(restore_batch_after_upgrade(
+            &[(&a,&prior_a),(&b,&prior_b)],2),
+            Err(UpgradeError::StateConflict));
+        assert_eq!((a.version(),b.version()),(2,2));
+        assert_eq!((a.revision(),b.revision()),(1,2));
+        assert_eq!(decode(&b.snapshot().unwrap().1).unwrap(),
+            Value::Record(BTreeMap::from([
+                (1,Value::I64(99)),(2,Value::U64(100))])));
     }
     #[test]
     fn bounded_batch_rejects_large_candidate_set_without_partial_publish() {
