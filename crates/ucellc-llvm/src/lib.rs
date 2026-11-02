@@ -178,6 +178,22 @@ impl Emitter{
     self.line(format!("{} = call {} @{}({values})",
      Self::register(*dest),ty(&result),symbol(name)?));
    }
+   Instruction::CallUnit{name,args}=>{
+    let signature=signatures.get(name)
+     .ok_or_else(||CodegenError(format!("undefined unit call target: {name}")))?;
+    if signature.result.is_some()||signature.params.len()!=args.len(){
+     return fail(format!("invalid void function call signature: {name}"));
+    }
+    for (reg,expected) in args.iter().zip(signature.params.iter()){
+     if ir.register_types.get(reg.0)!=Some(expected){
+      return fail(format!("incorrect void call argument type: {name}"));
+     }
+    }
+    let values=args.iter().zip(signature.params.iter())
+     .map(|(reg,kind)|format!("{} {}",ty(kind),Self::register(*reg)))
+     .collect::<Vec<_>>().join(", ");
+    self.line(format!("call void @{}({values})",symbol(name)?));
+   }
    Instruction::PollBudget=>{
     // A finite per-call loop budget is enforced even without stackless
     // continuation lowering. Exhaustion traps instead of monopolizing a
@@ -389,6 +405,17 @@ mod tests{
   let ir=emit_ir(&parse(source).unwrap()).unwrap();
   assert!(ir.contains("icmp eq i1"));
   assert!(ir.contains("br i1"));
+ }
+ #[test]
+ fn unit_function_statement_compiles_to_llvm_void_call(){
+  let source="fn noop(value:i64) { let x:i64=value; } \
+    fn main()->i64 { noop(7); return 0; }";
+  let llvm=emit_ir(&parse(source).unwrap()).unwrap();
+  assert!(llvm.contains("define void @ucell_noop(i64 %arg0)"));
+  assert!(llvm.contains("call void @ucell_noop(i64 %r"));
+  assert!(emit_ir(&parse(
+   "fn noop() {} fn main()->i64 { return noop(); }"
+  ).unwrap()).is_err());
  }
  #[test]
  fn generics_compile_to_distinct_typed_native_llvm_symbols(){
