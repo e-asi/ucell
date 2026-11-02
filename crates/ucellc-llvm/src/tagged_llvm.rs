@@ -246,9 +246,11 @@ pub fn emit_ir(program:&Program)->Result<String>{
   writer.function(function,&all)?;
  }
  let result=main.signature.result;
- // The executable entry maps a successful scalar payload to exit
- // status, while failure/None maps to status 1. This is a *program*
- // policy, not an exported reusable C ABI.
+ // A successful Option/Result is PROCESS success (exit 0),
+ // regardless of whether its scalar payload is zero. The typed
+ // payload remains available inside native functions. Err/None
+ // maps to a nonzero process status (1). This is a temporary entry
+ // policy, never an externally exported tagged-value ABI.
  writer.lines.push("define i32 @main() {".into());
  writer.label("entry");
  writer.line(format!(
@@ -266,26 +268,7 @@ pub fn emit_ir(program:&Program)->Result<String>{
  writer.check_or_trap(&bad_tag);
  writer.line("br i1 %exitok, label %exit_success, label %exit_failure");
  writer.label("exit_success");
- let kind=result.success();
- writer.line(format!(
-  "%exitpayload = extractvalue {} %exitresult, 1",llvm(result)
- ));
- let status=match kind{
-  Scalar::Bool if wide(result)=>{
-   writer.line("%exitflag = trunc i64 %exitpayload to i1");
-   writer.line("%exitstatus = zext i1 %exitflag to i32");
-   "%exitstatus"
-  }
-  Scalar::Bool=>{
-   writer.line("%exitstatus = zext i1 %exitpayload to i32");
-   "%exitstatus"
-  }
-  Scalar::I64|Scalar::U64=>{
-   writer.line("%exitstatus = trunc i64 %exitpayload to i32");
-   "%exitstatus"
-  }
- };
- writer.line(format!("ret i32 {status}"));
+ writer.line("ret i32 0");
  writer.label("exit_failure");
  writer.line("ret i32 1");
  writer.lines.push("}".into());
@@ -304,6 +287,15 @@ mod tests{
   assert!(ir.contains("@llvm.ssub.with.overflow.i64"));
   assert!(ir.contains("icmp eq i64"));
   assert!(ir.contains("insertvalue { i8, i64 }"));
+ }
+ #[test]
+ fn successful_tagged_main_is_process_success_not_payload_exit_status(){
+  let ast=parse("fn main()->Result<i64,bool>{return Ok(12);}")
+   .unwrap();
+  let ir=emit_ir(&ast).unwrap();
+  assert!(ir.contains("exit_success:\n  ret i32 0"));
+  assert!(ir.contains("exit_failure:\n  ret i32 1"));
+  assert!(!ir.contains("trunc i64 %exitpayload to i32"));
  }
  #[test]
  fn llvm_result_try_produces_aggregate_returns_and_early_exit(){
