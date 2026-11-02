@@ -222,9 +222,20 @@ impl State{
    Expr::Unary{operator,operand}=>Expr::Unary{
     operator:operator.clone(),operand:Box::new(self.expr(operand,locals,expected)?)
    },
-   Expr::Binary{operator,left,right}=>Expr::Binary{
-    operator:operator.clone(),left:Box::new(self.expr(left,locals,expected)?),
-    right:Box::new(self.expr(right,locals,expected)?)
+   Expr::Binary{operator,left,right}=>{
+    // The expected RESULT type is only a sound operand hint for
+    // same-type scalar arithmetic/logical operators. Comparisons
+    // produce bool but accept numeric operands: passing expected
+    // bool to their operands would specialize id(7) as id<bool>.
+    let operand_hint=match operator.as_str(){
+     "+"|"-"|"*"|"/"|"%"|"&&"|"||"=>expected,
+     _=>None,
+    };
+    Expr::Binary{
+     operator:operator.clone(),
+     left:Box::new(self.expr(left,locals,operand_hint)?),
+     right:Box::new(self.expr(right,locals,operand_hint)?)
+    }
    },
    Expr::Group(inner)=>Expr::Group(Box::new(self.expr(inner,locals,expected)?)),
    Expr::Field{base,name}=>Expr::Field{
@@ -297,7 +308,7 @@ impl State{
      else_body:self.body(else_body,&mut locals.clone(),return_type)?,
     },
     Statement::While{condition,body}=>Statement::While{
-     condition:self.expr(condition,locals)?,
+     condition:self.expr(condition,locals,Some("bool"))?,
      body:self.body(body,&mut locals.clone(),return_type)?,
     },
     Statement::Match{scrutinee,arms}=>Statement::Match{
@@ -449,6 +460,35 @@ mod tests{
   assert!(names.contains(&"__ucell_mono_identity__u64"));
   assert!(names.contains(&"__ucell_mono_identity__bool"));
   assert!(!names.contains(&"identity"));
+ }
+ #[test]
+ fn expected_u64_context_specializes_positive_literals_without_i64_casts(){
+  let program=parse(
+   "fn id<T>(x:T)->T{return x;} \
+    fn u()->u64{let value:u64=id(7);return value;} \
+    fn main()->u64{return id(id(9));}"
+  ).unwrap();
+  let result=specialize(&program).unwrap();
+  assert!(result.items.iter().any(|item|matches!(item,
+   Item::Function(f) if f.name=="__ucell_mono_id__u64"
+  )));
+  assert!(!result.items.iter().any(|item|matches!(item,
+   Item::Function(f) if f.name=="__ucell_mono_id__i64"
+  )));
+ }
+ #[test]
+ fn comparison_bool_result_must_not_force_numeric_generic_to_bool(){
+  let program=parse(
+   "fn id<T>(x:T)->T{return x;} \
+    fn main()->bool{return id(7)==7;}"
+  ).unwrap();
+  let result=specialize(&program).unwrap();
+  assert!(result.items.iter().any(|item|matches!(item,
+   Item::Function(f) if f.name=="__ucell_mono_id__i64"
+  )));
+  assert!(!result.items.iter().any(|item|matches!(item,
+   Item::Function(f) if f.name=="__ucell_mono_id__bool"
+  )));
  }
  #[test]
  fn specialization_is_memoized_for_nested_generic_calls(){
