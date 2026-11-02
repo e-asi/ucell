@@ -29,6 +29,9 @@ pub enum Instruction{
  Not{dest:Register,src:Register},
  Binary{dest:Register,op:BinaryOp,lhs:Register,rhs:Register},
  Call{dest:Register,name:String,args:Vec<Register>},
+ /// A statement-level call to an explicitly unit-returning function.
+ /// It has no result register and cannot be used in a value context.
+ CallUnit{name:String,args:Vec<Register>},
  PollBudget,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -349,7 +352,25 @@ impl Builder{
     self.bindings.insert(name.clone(),slot);
     self.emit(Instruction::Write{slot,src:reg});
    }
-   Statement::Expr(expr)=>{self.expr(expr)?;}
+   Statement::Expr(expr)=>{
+    if let Expr::Call{callee,arguments}=expr{
+     if let Expr::Variable(name)=callee.as_ref(){
+      if let Some(signature)=self.signatures.get(name).cloned(){
+       if signature.result.is_none(){
+        if signature.parameters.len()!=arguments.len(){
+         return fail(format!("incorrect unit call arity for {name}"));
+        }
+        let args=arguments.iter().zip(signature.parameters.iter())
+         .map(|(e,kind)|self.expr_as(e,*kind))
+         .collect::<Result<Vec<_>>>()?;
+        self.emit(Instruction::CallUnit{name:name.clone(),args});
+        return Ok(());
+       }
+      }
+     }
+    }
+    self.expr(expr)?;
+   }
    Statement::Return(result)=>{
     let expected=self.result;
     let value=result.as_ref().map(|expr|match expected{
@@ -671,6 +692,25 @@ pub fn verify(function:&MirFunction)->Result<()>{
 mod tests{
  use super::*;
  use ucellc_parser::{parse,Item};
+ #[test]
+ fn standalone_unit_function_call_has_void_mir_instruction(){
+  let ast=ucellc_parser::parse(
+   "fn noop(x:i64) { let y:i64=x; } fn main()->i64 { noop(8); return 0; }"
+  ).unwrap();
+  let lowered=lower_functions(&ast).unwrap();
+  let main=lowered.iter().find(|f|f.name=="main").unwrap();
+  assert!(main.blocks.iter().flat_map(|b|&b.instructions)
+   .any(|op|matches!(op,Instruction::CallUnit{name,args}
+    if name=="noop"&&args.len()==1)));
+  assert!(lowered.iter().all(|f|verify(f).is_ok()));
+ }
+ #[test]
+ fn unit_calls_cannot_be_used_as_values(){
+  let ast=ucellc_parser::parse(
+   "fn noop() {} fn main()->i64 { let n:i64=noop(); return n; }"
+  ).unwrap();
+  assert!(lower_functions(&ast).is_err());
+ }
  #[test]
  fn unresolved_imports_are_not_silently_ignored_by_native_backend(){
   let ast=ucellc_parser::parse(
