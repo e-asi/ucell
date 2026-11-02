@@ -521,3 +521,17 @@ Cargo workspace 是 `crates/*` 动态成员；这两个 crate 删除后不再成
   boolean, Option and Result domains, plus invalid-variant scope.
 - Remains **uncompiled and untested** under the source-only workflow;
   neither compiler conformance nor LLVM execution is established.
+
+
+## 2026-11-02 P0 continued: sum match ergonomics and CFG safety (SOURCE ONLY)
+
+- Parser now accepts bare `None` as a nullary match pattern as well
+  as `None()`. `Some/Ok/Err` still require a named scalar payload.
+  Existing constructor-expression behavior is unchanged.
+- Added MIR regression fixtures for one-time evaluation of a
+  sum-returning match scrutinee call, a forward join after arms that
+  fall through, and rejection of pattern payloads escaping their arm.
+- Keeps signed/native hot-upgrade, runtime, and database architecture
+  untouched; all work remains on `feature/runtime-s0`.
+- No compilation, unit tests, CI, LLVM verification, or benchmarks
+  were executed. Source-level implementation is not acceptance.
