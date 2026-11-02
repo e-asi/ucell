@@ -31,9 +31,9 @@ propagation.
 Limitations: one compiled unit must use tagged result functions
 exclusively; synchronous scalar or shallow tagged parameters, shallow
 `Option<scalar>` or `Result<scalar,scalar>`, explicit typed
-scalar locals, variant return, direct tagged calls, checked
-`+`, unary ops and exhaustive returning if. No nested sums,
-sum arguments/locals, generic tagged functions, loops, match
+scalar or shallow tagged locals, variant return, direct tagged
+calls, checked `+/-/*`, equality and exhaustive returning if.
+No nested sums, generic tagged functions, loops, match
 destructuring, async Actor frames, sum-to-C ABI, stable cross-image
 ABI, drop semantics or mixed scalar/sum calls. Unsupported code
 must fail closed. The old scalar MIR keeps its separate path.
