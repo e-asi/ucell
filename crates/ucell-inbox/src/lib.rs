@@ -8,6 +8,8 @@ use std::io::{self,Read,Seek,SeekFrom,Write};
 use std::path::Path;
 pub mod checkpoint;
 pub use checkpoint::{CheckpointMetadata,CheckpointAnchor};
+pub mod owner_fence;
+pub use owner_fence::{OwnerEpoch,OwnerEpochAuthority,OwnerFence};
 use std::sync::{Mutex,MutexGuard};
 use sha2::{Digest,Sha256};
 use fs2::FileExt;
@@ -65,7 +67,7 @@ pub enum Admission{
 #[derive(Debug)]
 pub enum Error{
  Io(io::Error),Corrupt,Capacity,Invalid,Conflict,State,Poisoned,
- Locked,Rollback,Sealed,UnanchoredCheckpoint,Unresolved,
+ Locked,Rollback,Sealed,UnanchoredCheckpoint,Unresolved,Fenced,
 }
 impl From<io::Error> for Error{fn from(e:io::Error)->Self{Self::Io(e)}}
 fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
@@ -96,7 +98,7 @@ struct JournalState{
  poisoned:bool,
  sealed:bool,
 }
-pub struct DurableInbox{inner:Mutex<JournalState>}
+pub struct DurableInbox{inner:Mutex<JournalState>,owner_fence:Option<OwnerFence>}
 impl DurableInbox{
  /// Single Runtime owner only. Another process must not share the same
  /// journal without an external OS/cluster fencing lock.
@@ -239,7 +241,38 @@ impl DurableInbox{
   Ok(Self{inner:Mutex::new(JournalState{
    file,entries,last_digest:previous,sequence,size:bytes.len(),
    poisoned:false,sealed:false
-  })})
+  }),owner_fence:None})
+ }
+ /// Bind the instance to ONE independently verifiable Actor owner.
+ /// Only call while taking ownership, before placing this inbox in
+ /// an Arc and before any Actor or Effect is admitted.
+ pub fn with_owner_fence(mut self,owner:OwnerFence)->Result<Self,Error>{
+  owner.verify()?;
+  {
+   let state=lock(&self.inner);
+   if state.entries.keys().any(|key|key.actor!=owner.owner.actor){
+    return Err(Error::Fenced);
+   }
+  }
+  self.owner_fence=Some(owner);
+  Ok(self)
+ }
+ /// Verify the current external owner while holding the local journal
+ /// mutex. On lease loss permanently seal this process-local instance:
+ /// a later re-acquisition must reopen/recover under an external fence.
+ fn check_owner(
+  &self,state:&mut JournalState,actor:Option<ActorKey>
+ )->Result<(),Error>{
+  if state.poisoned{return Err(Error::Poisoned);}
+  if state.sealed{return Err(Error::Sealed);}
+  if let Some(fence)=self.owner_fence.as_ref(){
+   if actor.is_some_and(|actor|actor!=fence.owner.actor)||
+      fence.verify().is_err(){
+    state.sealed=true;
+    return Err(Error::Fenced);
+   }
+  }
+  Ok(())
  }
  fn append(
   state:&mut JournalState,key:RequestKey,entry:&Entry,phase:Phase,payload:&[u8]
@@ -285,8 +318,7 @@ impl DurableInbox{
    return Err(Error::Invalid);
   }
   let mut journal=lock(&self.inner);
-  if journal.poisoned{return Err(Error::Poisoned);}
-  if journal.sealed{return Err(Error::Sealed);}
+  self.check_owner(&mut journal,Some(key.actor))?;
   if let Some(previous)=journal.entries.get(&key){
    if previous.release_id!=release_id||
     previous.request_fingerprint!=fingerprint||
@@ -305,8 +337,7 @@ impl DurableInbox{
  /// effect. After a crash this phase is Uncertain: never auto-retry it.
  pub fn mark_dispatched(&self,key:RequestKey)->Result<(),Error>{
   let mut journal=lock(&self.inner);
-  if journal.poisoned{return Err(Error::Poisoned);}
-  if journal.sealed{return Err(Error::Sealed);}
+  self.check_owner(&mut journal,Some(key.actor))?;
   let entry=journal.entries.get(&key).ok_or(Error::Invalid)?.clone();
   if entry.phase!=Phase::Prepared{return Err(Error::State);}
   Self::append(&mut journal,key,&entry,Phase::IntentLogged,&[])?;
@@ -318,8 +349,7 @@ impl DurableInbox{
  pub fn complete(&self,key:RequestKey,reply:&[u8])->Result<(),Error>{
   if !valid_payload(reply,false){return Err(Error::Invalid);}
   let mut journal=lock(&self.inner);
-  if journal.poisoned{return Err(Error::Poisoned);}
-  if journal.sealed{return Err(Error::Sealed);}
+  self.check_owner(&mut journal,Some(key.actor))?;
   let entry=journal.entries.get(&key).ok_or(Error::Invalid)?.clone();
   if entry.phase==Phase::Committed{
    if entry.response.as_deref()==Some(reply){return Ok(());}
@@ -337,9 +367,8 @@ impl DurableInbox{
  /// poisoned the journal. The caller must stop admitting/replaying
  /// external requests until a clean reopen and independent floor check.
  pub fn checked_find(&self,key:RequestKey)->Result<Option<Entry>,Error>{
-  let state=lock(&self.inner);
-  if state.poisoned{return Err(Error::Poisoned);}
-  if state.sealed{return Err(Error::Sealed);}
+  let mut state=lock(&self.inner);
+  self.check_owner(&mut state,Some(key.actor))?;
   Ok(state.entries.get(&key).cloned())
  }
  /// Legacy inspection-only lookup. Do NOT use for execution or replay
@@ -409,8 +438,7 @@ impl DurableInbox{
   &self,destination:&Path,allow_uncertain:bool
  )->Result<CheckpointMetadata,Error>{
   let mut journal=lock(&self.inner);
-  if journal.poisoned{return Err(Error::Poisoned);}
-  if journal.sealed{return Err(Error::Sealed);}
+  self.check_owner(&mut journal,None)?;
   // Do not quietly turn an executing effect into a permanently
   // unresolved request by sealing its writer during a normal export.
   if !allow_uncertain&&journal.entries.values().any(
@@ -450,9 +478,8 @@ impl DurableInbox{
  /// writes remain healthy. Persist it in a separate authority before
  /// claiming strong replay/rollback safety for acknowledged work.
  pub fn checked_head(&self)->Result<JournalHead,Error>{
-  let state=lock(&self.inner);
-  if state.poisoned{return Err(Error::Poisoned);}
-  if state.sealed{return Err(Error::Sealed);}
+  let mut state=lock(&self.inner);
+  self.check_owner(&mut state,None)?;
   Ok(JournalHead{sequence:state.sequence,tip:state.last_digest})
  }
  /// Nonmutating operator diagnostics; no fsync or write side effect.
