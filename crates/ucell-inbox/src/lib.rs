@@ -28,6 +28,17 @@ pub struct RequestKey{pub actor:ActorKey,pub request_id:u128}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct JournalHead{pub sequence:u64,pub tip:[u8;32]}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct MaintenanceStatus{
+ pub sequence:u64,
+ pub journal_bytes:usize,
+ pub estimated_checkpoint_bytes:Option<usize>,
+ pub prepared:usize,
+ pub uncertain:usize,
+ pub committed:usize,
+ pub poisoned:bool,
+ pub sealed:bool,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Phase{Prepared=1,IntentLogged=2,Committed=3}
 impl Phase{
  fn decode(byte:u8)->Result<Self,Error>{
@@ -444,6 +455,29 @@ impl DurableInbox{
   if state.sealed{return Err(Error::Sealed);}
   Ok(JournalHead{sequence:state.sequence,tip:state.last_digest})
  }
+ /// Nonmutating operator diagnostics; no fsync or write side effect.
+ /// Counts current entries O(number of unique request IDs) once.
+ /// A None estimate means that a full-state checkpoint is too large
+ /// or invalid, not that dropping dedup history is authorized.
+ pub fn maintenance_status(&self)->MaintenanceStatus{
+  let journal=lock(&self.inner);
+  let mut prepared=0usize;
+  let mut uncertain=0usize;
+  let mut committed=0usize;
+  for entry in journal.entries.values(){
+   match entry.phase{
+    Phase::Prepared=>prepared+=1,
+    Phase::IntentLogged=>uncertain+=1,
+    Phase::Committed=>committed+=1,
+   }
+  }
+  MaintenanceStatus{
+   sequence:journal.sequence,journal_bytes:journal.size,
+   estimated_checkpoint_bytes:checkpoint::estimated_size(&journal).ok(),
+   prepared,uncertain,committed,
+   poisoned:journal.poisoned,sealed:journal.sealed,
+  }
+ }
  pub fn is_sealed(&self)->bool{lock(&self.inner).sealed}
  pub fn entry_count(&self)->usize{lock(&self.inner).entries.len()}
  /// Number of fsync-backed journal transitions. Persist an external floor
@@ -583,6 +617,12 @@ mod tests{
    inbox.complete(committed,&response).unwrap();
    old_sequence=inbox.sequence();
    original_size=std::fs::metadata(&source).unwrap().len();
+   let before=inbox.maintenance_status();
+   assert_eq!(before.prepared,1);
+   assert_eq!(before.uncertain,1);
+   assert_eq!(before.committed,1);
+   assert_eq!(before.sequence,old_sequence);
+   assert!(before.estimated_checkpoint_bytes.is_some());
    assert!(matches!(
     inbox.export_checkpoint(&destination),Err(Error::Unresolved)
    ));
@@ -591,6 +631,7 @@ mod tests{
     .unwrap();
    assert_eq!(metadata.source_sequence,old_sequence);
    assert_eq!(metadata.entries,3);
+   assert_eq!(Some(metadata.bytes),before.estimated_checkpoint_bytes);
    assert_eq!(metadata.bytes as u64,
     std::fs::metadata(&destination).unwrap().len());
    assert!(metadata.bytes as u64<original_size,
