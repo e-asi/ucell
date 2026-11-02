@@ -92,6 +92,12 @@ impl UpgradeCoordinator {
         if lock(&self.staged).as_ref().map(|pin|pin.version)!=Some(version){
             return Err(UpgradeError::UnknownVersion);
         }
+        // Freeze the expected baseline at preflight. Do not let an
+        // external publisher change default before activate and then
+        // silently become our rollback target.
+        let baseline=self.registry.active();
+        if baseline.version==version {return Err(UpgradeError::WrongVersion);}
+        *lock(&self.previous)=Some(baseline);
         *phase = ReleasePhase::Preflight;
         Ok(())
     }
@@ -99,16 +105,35 @@ impl UpgradeCoordinator {
         let mut phase = lock(&self.phase);
         if *phase != ReleasePhase::Preflight { return Err(UpgradeError::InvalidPhase); }
         let version = (*lock(&self.target)).ok_or(UpgradeError::UnknownVersion)?;
-        let former = self.registry.active();
-        if former.version == version { return Err(UpgradeError::WrongVersion); }
-        let current = self.registry.activate_if_active(former.version, version)
+        let expected=lock(&self.previous).as_ref()
+            .cloned().ok_or(UpgradeError::UnknownVersion)?;
+        let current = self.registry.activate_if_active(expected.version, version)
             .map_err(|err| match err {
                 RegistryError::ActiveChanged => UpgradeError::ConcurrentActivation,
                 _ => UpgradeError::UnknownVersion,
             })?;
-        *lock(&self.previous) = Some(former);
         *phase = ReleasePhase::Active;
         Ok(current)
+    }
+    /// Cancel a staged image before default publication. Safe even if a
+    /// concurrent external publisher advanced the default after preflight.
+    /// Neither prior nor staged native image may unload inside phase locks.
+    pub fn cancel_prepared(&self)->Result<(),UpgradeError>{
+        let mut phase=lock(&self.phase);
+        if !matches!(*phase,ReleasePhase::Prepared|ReleasePhase::Preflight){
+            return Err(UpgradeError::InvalidPhase);
+        }
+        let target=lock(&self.target).take();
+        let baseline=lock(&self.previous).take();
+        let pin=lock(&self.staged).take();
+        *phase=ReleasePhase::Aborted;
+        drop(phase);
+        drop(pin);
+        drop(baseline);
+        if let Some(version)=target {
+            self.registry.retire_if_unpinned(version);
+        }
+        Ok(())
     }
     pub fn start_migration(&self) -> Result<(), UpgradeError> {
         let mut phase = lock(&self.phase);
@@ -514,6 +539,35 @@ mod tests {
             fields.push(Field { id: 2, name: "energy".into(), kind: Kind::U64, default: Some(Value::U64(100)) });
         }
         Schema { type_id: 15, version, fields }
+    }
+    #[test]
+    fn preflight_cas_refuses_to_overwrite_a_concurrent_default_release(){
+        let registry=Arc::new(CodeRegistry::new(
+            CodeImage::new(1,[1;32],1,()),3).unwrap());
+        let upgrade=UpgradeCoordinator::new(Arc::clone(&registry));
+        upgrade.prepare_verified(CodeImage::new(2,[2;32],2,())).unwrap();
+        upgrade.preflight(2).unwrap();
+        registry.stage(CodeImage::new(3,[3;32],3,())).unwrap();
+        drop(registry.activate(3).unwrap());
+        assert!(matches!(upgrade.activate(),
+            Err(UpgradeError::ConcurrentActivation)));
+        assert_eq!(registry.active().version,3);
+        assert_eq!(upgrade.phase(),ReleasePhase::Preflight);
+        upgrade.cancel_prepared().unwrap();
+        assert_eq!(upgrade.phase(),ReleasePhase::Aborted);
+        assert_eq!(registry.active().version,3);
+        assert_eq!(registry.versions(),vec![1,3]);
+    }
+    #[test]
+    fn prepared_release_can_be_cancelled_without_running_migration(){
+        let registry=Arc::new(CodeRegistry::new(
+            CodeImage::new(1,[1;32],1,()),2).unwrap());
+        let upgrade=UpgradeCoordinator::new(Arc::clone(&registry));
+        upgrade.prepare_verified(CodeImage::new(2,[2;32],2,())).unwrap();
+        upgrade.cancel_prepared().unwrap();
+        assert_eq!(upgrade.phase(),ReleasePhase::Aborted);
+        assert_eq!(registry.versions(),vec![1]);
+        assert_eq!(upgrade.cancel_prepared(),Err(UpgradeError::InvalidPhase));
     }
     #[test]
     fn prepared_image_survives_concurrent_registry_reclaim_until_commit(){
