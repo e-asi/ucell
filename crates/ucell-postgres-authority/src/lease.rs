@@ -156,6 +156,31 @@ mod tests{
   assert!(matches!(monitor.tick(),Err(Error::Fenced)));
  }
  #[test]
+ fn due_heartbeat_renews_exact_owner_and_stale_epoch_seals(){
+  let owner=OwnerEpoch{
+   actor:ActorKey{durable_id:6,incarnation:2},
+   epoch:9,token:99,
+  };
+  let authority=Arc::new(Mock{
+   epoch:AtomicU64::new(9),
+   renew_count:AtomicU64::new(0),
+   fail:AtomicBool::new(false)
+  });
+  let supervisor=LeaseSupervisor::new(
+   authority.clone(),owner,
+   Duration::from_secs(30),Duration::from_secs(5)
+  ).unwrap();
+  *lock(&supervisor.next)=Instant::now();
+  assert!(supervisor.tick().unwrap());
+  assert_eq!(authority.renew_count.load(Ordering::SeqCst),1);
+  assert!(!supervisor.tick().unwrap());
+  authority.epoch.store(10,Ordering::Release);
+  assert!(matches!(
+   supervisor.verify_healthy(),Err(Error::Fenced)
+  ));
+  assert!(supervisor.is_fenced());
+ }
+ #[test]
  fn invalid_heartbeat_period_cannot_start(){
   let owner=OwnerEpoch{
    actor:ActorKey{durable_id:5,incarnation:2},
