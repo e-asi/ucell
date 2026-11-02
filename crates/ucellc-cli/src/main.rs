@@ -570,6 +570,7 @@ fn go()->Result<(),String>{
    // through their separate typed codegen paths.
    let scalar=ucellc_parser::Program{
     module:ast.module.clone(),
+    imports:ast.imports.clone(),
     items:ast.items.iter().filter(|item|
      matches!(item,ucellc_parser::Item::Function(f) if !f.is_async)
     ).cloned().collect(),
