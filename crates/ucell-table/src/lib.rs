@@ -59,6 +59,32 @@ impl<K:Hash+Eq,V> ShardedTable<K,V>{
    value
   })
  }
+ /// Remove every entry, releasing arbitrary user key/value destructors
+ /// OUTSIDE every shard mutex. Each shard is atomically emptied, but
+ /// concurrent writers may add fresh entries before the method returns:
+ /// this is not a whole-table linearizable snapshot or transaction.
+ ///
+ /// Returns the number of removed entries. A panicking native Drop in
+ /// one entry cannot prevent attempts to reclaim subsequent entries.
+ pub fn clear(&self)->usize{
+  let mut removed=0usize;
+  for shard in &self.shards{
+   let old={
+    let mut map=write(shard);
+    let old=std::mem::take(&mut *map);
+    self.size.fetch_sub(old.len(),Ordering::AcqRel);
+    old
+   };
+   removed+=old.len();
+   for (key,value) in old{
+    // Capture each destructor independently so one guest panic does
+    // not strand unrelated native image pins in the removed shard.
+    let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||drop(key)));
+    let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||drop(value)));
+   }
+  }
+  removed
+ }
  pub fn with<R>(&self,key:&K,f:impl FnOnce(Option<&V>)->R)->R{
   let map=read(&self.shards[self.shard(key)]);
   f(map.get(key))
@@ -117,6 +143,45 @@ mod tests{
   let lookup=mk(5,false);
   assert_eq!(table.remove(&lookup),Some(2));
   assert_eq!(dropped.load(Ordering::SeqCst),2);
+  assert_eq!(table.len(),0);
+ }
+ #[test]
+ fn clear_drops_all_owned_keys_outside_shard_locks(){
+  let table=Arc::new(ShardedTable::<LockProbeKey,usize>::new(1,16));
+  let dropped=Arc::new(AtomicUsize::new(0));
+  for id in 0..8{
+   let key=LockProbeKey{
+    id,table:Some(Arc::downgrade(&table)),
+    dropped:Arc::clone(&dropped),
+   };
+   assert_eq!(table.insert(key,id as usize),Ok(None));
+  }
+  assert_eq!(table.clear(),8);
+  assert_eq!(dropped.load(Ordering::SeqCst),8);
+  assert_eq!(table.len(),0);
+  assert_eq!(table.clear(),0);
+  assert_eq!(table.insert(LockProbeKey{
+   id:99,table:None,dropped:Arc::clone(&dropped),
+  },99),Ok(None));
+ }
+ struct UntrustedValue(Arc<AtomicUsize>,bool);
+ impl Drop for UntrustedValue{
+  fn drop(&mut self){
+   self.0.fetch_add(1,Ordering::SeqCst);
+   if self.1{panic!("one native record failed during clear");}
+  }
+ }
+ #[test]
+ fn clear_continues_after_one_value_drop_panics(){
+  let table=ShardedTable::new(1,4);
+  let cleaned=Arc::new(AtomicUsize::new(0));
+  for index in 0..3 {
+   assert!(table.insert(index,UntrustedValue(
+    Arc::clone(&cleaned),index==1
+   )).is_ok());
+  }
+  assert_eq!(table.clear(),3);
+  assert_eq!(cleaned.load(Ordering::SeqCst),3);
   assert_eq!(table.len(),0);
  }
  #[test]
