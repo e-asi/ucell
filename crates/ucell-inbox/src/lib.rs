@@ -222,6 +222,50 @@ impl DurableInbox{
   drop(inbox);
   Ok(report)
  }
+ /// Atomic, evidence-driven adoption of a COMPLETE bounded orphan
+ /// suffix. This does not replay or settle any Effect: IntentLogged
+ /// remains Uncertain, and committed reply bytes remain unchanged.
+ /// Review receives EVERY unanchored transition in original sequence
+ /// order, including its exact hash-chain tip. A partial review is
+ /// not accepted. The external authority performs one atomic CAS.
+ ///
+ /// Forensic reads and the CAS stay under one exclusive OS file lock.
+ /// Failure/unknown outcome never authorizes a recovered writer;
+ /// the next owner must re-check the independent selected head.
+ pub fn adopt_reviewed_tail_from_authority<A,F>(
+  owner:OwnerEpoch,authority:Arc<A>,review:F
+ )->Result<Self,Error>
+ where A:SegmentAuthority+'static,
+       F:FnOnce(&TailAudit,&[TailTransition])->Result<(),Error>{
+  let (source,record,report)=
+   Self::forensic_source(owner,authority.as_ref())?;
+  if report.status==TailStatus::Aligned{
+   drop(source);
+   return Self::open_latest_from_authority(owner,authority);
+  }
+  if !report.review_complete()||
+     report.local.sequence!=report.expected.sequence
+      .checked_add(report.unanchored_records as u64)
+      .ok_or(Error::Capacity)?{
+   return Err(Error::Rollback);
+  }
+  review(&report,&report.review)?;
+  // Hold the lock across fresh local durability and remote CAS.
+  // No native callback may run in this procedure.
+  {
+   let state=lock(&source.inner);
+   state.file.sync_all()?;
+  }
+  authority.verify_current(owner)?;
+  let observed=authority.current_segment(owner)?;
+  if observed!=record{return Err(Error::Fenced);}
+  authority.publish_reconciled_tail(
+   owner,record.generation,report.expected,report.local,
+   report.unanchored_records
+  )?;
+  drop(source);
+  Self::open_latest_from_authority(owner,authority)
+ }
  /// EXPLICIT operator-controlled adoption of exactly ONE complete
  /// unacknowledged journal transition. Requires a live, independently
  /// verified owner and an approval callback that reviews the forensic
