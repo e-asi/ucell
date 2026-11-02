@@ -559,6 +559,10 @@ impl<'a> Supervisor<'a>{
     self.children[next].close_after_drain();
    }else{
     self.rolling_active=false;
+    self.rolling_gate=false;
+    self.rolling_waiting_approval=false;
+    self.rolling_last_published=None;
+    self.rolling_completed.clear();
    }
   }
   Ok(restarted)
@@ -570,7 +574,10 @@ impl<'a> Supervisor<'a>{
  /// worker with an unbounded timeout.
  pub fn wait_and_poll(&mut self,timeout:Duration)->Result<usize,SupervisorError>{
   let count=self.poll()?;
-  if count!=0{return Ok(count);}
+  // A health-gated rollout is awaiting an external *management* action,
+  // not an Actor exit. Sleeping on the exit Condvar here would delay the
+  // deployment controller's approval and would provide no useful wakeup.
+  if count!=0||self.rolling_waiting_approval{return Ok(count);}
   let _=self.exit_rx.recv_timeout(timeout);
   self.poll()
  }
@@ -675,6 +682,24 @@ mod tests{
    thread::yield_now();
   }
   assert_eq!(sup.sequential_restart_progress(),None);
+  sup.shutdown();
+ }
+ #[test]
+ fn gated_management_wait_returns_immediately_while_approval_is_pending(){
+  let runtime=Runtime::new(1,1).unwrap();
+  let mut sup=Supervisor::new(&runtime,3,Duration::from_secs(10));
+  for _ in 0..2{
+   sup.add(2,||move|_:(),_:&ActorContext|ActorDecision::Continue)
+    .unwrap();
+  }
+  sup.request_sequential_restart_children_gated(&[0,1]).unwrap();
+  assert_eq!(sup.poll(),Ok(1));
+  assert!(sup.sequential_restart_progress().unwrap().awaiting_approval);
+  let start=Instant::now();
+  assert_eq!(sup.wait_and_poll(Duration::from_secs(2)),Ok(0));
+  assert!(start.elapsed()<Duration::from_secs(1),
+   "a paused health gate must not block on the Actor exit channel");
+  assert_eq!(sup.cancel_sequential_remaining(),Ok(1));
   sup.shutdown();
  }
  #[test]
