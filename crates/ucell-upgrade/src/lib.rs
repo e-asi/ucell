@@ -1,5 +1,6 @@
 //! Actor-boundary shadow-state migration. No suspended continuation is migrated.
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use ucell_code_lifetime::{CodeImage, CodeRegistry, RegistryError};
 use ucell_schema::{decode, encode, Error as SchemaError, Schema, Value};
@@ -302,6 +303,80 @@ impl VersionedCell {
     }
 }
 
+/// Optimistically prepare additive migrations for multiple Actors, then
+/// publish ALL their new states under deterministically ordered state locks.
+/// No user converter is run under a collection of Actor locks.
+///
+/// The method is process-local; a distributed release still requires its
+/// own release/replication protocol. Concurrent message turns may cause a
+/// StateConflict (nothing is committed), and all native images remain
+/// pinned until outside the state locks.
+pub fn migrate_additive_batch(
+    cells:&[&VersionedCell],target:Arc<CodeImage>,schema:Schema,
+)->Result<usize,UpgradeError>{
+    const MAX_BATCH:usize=1024;
+    if cells.len()>MAX_BATCH{return Err(UpgradeError::MigrationRejected);}
+    if cells.is_empty(){return Ok(0);}
+    if schema.version!=target.state_schema{return Err(UpgradeError::WrongVersion);}
+    let mut seen=HashSet::with_capacity(cells.len());
+    let mut snapshots=Vec::with_capacity(cells.len());
+    let mut prepared=Vec::with_capacity(cells.len());
+    // Phase 1: no Actor state locks are held during adaptation or
+    // allocations. A source Actor may still handle messages here.
+    for cell in cells{
+        let id=(*cell as *const VersionedCell) as usize;
+        if !seen.insert(id){return Err(UpgradeError::StateConflict);}
+        let snapshot=cell.checkpoint();
+        if snapshot.schema.type_id!=schema.type_id ||
+           snapshot.code.version==target.version{
+            return Err(UpgradeError::WrongVersion);
+        }
+        if snapshot.revision==u64::MAX{
+            return Err(UpgradeError::RevisionExhausted);
+        }
+        let next=snapshot.schema.adapt(&schema,&snapshot.state)?;
+        schema.validate(&next)?;
+        snapshots.push(snapshot);
+        prepared.push(Some((schema.clone(),next)));
+    }
+    // Phase 2: acquire locks by stable process-local address so
+    // concurrent batches never invert their Actor lock ordering.
+    let mut order:(Vec<usize>)=(0..cells.len()).collect();
+    order.sort_unstable_by_key(|&i|cells[i] as *const VersionedCell as usize);
+    let mut guards=Vec::with_capacity(cells.len());
+    for index in order{
+        guards.push((index,lock(&cells[index].inner)));
+    }
+    // Validate the entire candidate set before modifying ANY Actor.
+    for (index,inner) in &guards{
+        let snapshot=&snapshots[*index];
+        if inner.revision!=snapshot.revision ||
+           inner.code.version!=snapshot.code.version ||
+           inner.code.release_id!=snapshot.code.release_id ||
+           inner.schema!=snapshot.schema{
+            return Err(UpgradeError::StateConflict);
+        }
+        if inner.revision==u64::MAX{
+            return Err(UpgradeError::RevisionExhausted);
+        }
+    }
+    // Phase 3: all validation passed and all Actor locks are owned.
+    // Every new schema/state was allocated in phase 1.
+    let mut retired=Vec::with_capacity(cells.len());
+    for (index,inner) in &mut guards{
+        let (next_schema,next_state)=prepared[*index].take()
+            .expect("prepared migration indexed once");
+        let old_state=std::mem::replace(&mut inner.state,next_state);
+        let old_code=std::mem::replace(&mut inner.code,Arc::clone(&target));
+        inner.schema=next_schema;
+        inner.revision+=1;
+        retired.push((old_code,old_state));
+    }
+    drop(guards);
+    drop(retired); // Native release destructor/FFI cleanup outside ALL locks.
+    Ok(cells.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,6 +515,57 @@ mod tests {
             ]))),
         ).unwrap();
         assert_eq!(cell.version(), 2);
+    }
+    #[test]
+    fn additive_batch_commits_two_actor_states_and_preserves_revisions() {
+        let old=Arc::new(CodeImage::new(1,[1;32],1,()));
+        let left=VersionedCell::new(Arc::clone(&old),schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(10))]))).unwrap();
+        let right=VersionedCell::new(old,schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(20))]))).unwrap();
+        let upgraded=Arc::new(CodeImage::new(2,[2;32],2,()));
+        assert_eq!(migrate_additive_batch(
+            &[&right,&left],upgraded,schema(2)
+        ),Ok(2));
+        assert_eq!(left.version(),2);
+        assert_eq!(right.version(),2);
+        assert_eq!(left.revision(),1);
+        assert_eq!(right.revision(),1);
+        assert_eq!(decode(&left.snapshot().unwrap().1).unwrap(),
+            Value::Record(BTreeMap::from([
+                (1,Value::I64(10)),(2,Value::U64(100))])));
+        assert_eq!(decode(&right.snapshot().unwrap().1).unwrap(),
+            Value::Record(BTreeMap::from([
+                (1,Value::I64(20)),(2,Value::U64(100))])));
+    }
+    #[test]
+    fn additive_batch_rejects_foreign_type_without_touching_other_actor() {
+        let old=Arc::new(CodeImage::new(1,[1;32],1,()));
+        let left=VersionedCell::new(Arc::clone(&old),schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(10))]))).unwrap();
+        let mut foreign=schema(1);
+        foreign.type_id=999;
+        let right=VersionedCell::new(old,foreign,
+            Value::Record(BTreeMap::from([(1,Value::I64(20))]))).unwrap();
+        assert_eq!(migrate_additive_batch(&[&left,&right],
+            Arc::new(CodeImage::new(2,[2;32],2,())),schema(2)),
+            Err(UpgradeError::WrongVersion));
+        assert_eq!(left.version(),1);
+        assert_eq!(left.revision(),0);
+        assert_eq!(right.version(),1);
+        assert_eq!(right.revision(),0);
+    }
+    #[test]
+    fn additive_batch_rejects_duplicate_actors_before_mutation() {
+        let cell=VersionedCell::new(
+            Arc::new(CodeImage::new(1,[1;32],1,())),schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(10))])),
+        ).unwrap();
+        assert_eq!(migrate_additive_batch(&[&cell,&cell],
+            Arc::new(CodeImage::new(2,[2;32],2,())),schema(2)),
+            Err(UpgradeError::StateConflict));
+        assert_eq!(cell.version(),1);
+        assert_eq!(cell.revision(),0);
     }
     #[test]
     fn checkpoint_restores_only_one_unmodified_upgrade_turn() {
