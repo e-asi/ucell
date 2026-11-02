@@ -845,3 +845,42 @@ Added source-only native and multi-file demonstrations under
 Neither the Rust compiler, LLVM verifier, clang native execution
 nor any unit/integration tests were run. No SQL dependency
 was added to the language runtime.
+
+
+## Tagged-returning functions: scalar match lowering (source-only)
+
+A synchronous function returning shallow `Option<T>` or
+`Result<T,E>` may now use the existing finite *scalar*
+`match` patterns to select a tagged return or continue
+to a common following block.
+
+```cer
+fn select(x:i64) -> Result<i64,bool> {
+    match x {
+        0 => { return Ok(0); },
+        1 => { return Ok(1); },
+        _ => { return Ok(x+1); }
+    }
+}
+```
+
+The new compiler path evaluates the scalar scrutinee once,
+generates an ordered chain of typed `Equal` and forward
+`Branch` instructions and emits LLVM `icmp eq i64/i1`.
+Integer matches require a final wildcard for exhaustion;
+boolean matches require `true/false` coverage or a final
+wildcard. Duplicate literal patterns, wildcard arms before
+the last arm and incompatible pattern/scrutinee types fail.
+
+Arm-local declarations never escape their branch. If an arm
+returns early, the others may still continue to a common
+forward-only join, with SSA availability checked at that join.
+There is no mutable-branch Phi inference or general loop
+backedge support yet.
+
+**Distinct limitation:** this is not tagged constructor
+pattern matching. `Some(value)`, `None`, `Ok(value)`,
+`Err(error)` patterns, binding/guard patterns and nested
+ADT destructuring are NOT yet parsed/lowered here and remain
+P0 open tasks. See `examples/mixed-native/matching.cer`.
+Nothing has been compiled or executed.
