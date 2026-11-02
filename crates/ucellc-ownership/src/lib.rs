@@ -272,12 +272,12 @@ impl Scanner{
     // ownership scan, an unmatched scrutinee is treated as one more
     // fallthrough path unless a complete set is visible.
     let wildcard=arms.iter().any(|arm|matches!(
-     arm.pattern,ucellc_parser::Pattern::Wildcard));
+     &arm.pattern,ucellc_parser::Pattern::Wildcard));
     let exhaustive=wildcard||
      (arms.iter().any(|arm|matches!(
-       arm.pattern,ucellc_parser::Pattern::Bool(true)))&&
+       &arm.pattern,ucellc_parser::Pattern::Bool(true)))&&
       arms.iter().any(|arm|matches!(
-       arm.pattern,ucellc_parser::Pattern::Bool(false))))||
+       &arm.pattern,ucellc_parser::Pattern::Bool(false))))||
      (arms.iter().any(|arm|matches!(
        &arm.pattern,ucellc_parser::Pattern::Variant{name,..}
         if name=="Some"))&&
@@ -327,6 +327,64 @@ pub fn check(program:&Program)->Vec<Diagnostic>{
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn returning_arm_cannot_poison_live_branch_ownership(){
+  let source=r#"
+   fn main(flag:bool){
+    let value:String="hello";
+    if flag{
+     print(value);
+     return;
+    }
+    print(value);
+   }
+  "#;
+  assert!(!check(&parse(source).unwrap()).iter().any(|d|
+   d.code=="UseAfterMove"),
+   "an early-return branch must not poison its live sibling");
+ }
+ #[test]
+ fn unreachable_statements_after_return_break_continue_are_not_scanned(){
+  for source in [
+   r#"fn main(){let value:String="hello";return;print(value);print(value);}"#,
+   r#"fn main(){let value:String="hello";while true{break;print(value);print(value);}}"#,
+   r#"fn main(){let value:String="hello";while true{continue;print(value);print(value);}}"#,
+  ]{
+   assert!(!check(&parse(source).unwrap()).iter().any(|d|
+    d.code=="UseAfterMove"),"{source}");
+  }
+ }
+ #[test]
+ fn break_and_continue_moves_propagate_to_loop_successor(){
+  for source in [
+   r#"fn main(){let value:String="hello";while true{print(value);break;}print(value);}"#,
+   r#"fn main(){let value:String="hello";while true{print(value);continue;}print(value);}"#,
+   r#"fn main(flag:bool){let value:String="hello";while true{
+       if flag{print(value);break;}else{continue;}
+      }print(value);}"#,
+   r#"fn main(){let value:String="hello";while true{
+       while true{print(value);break;}break;
+      }print(value);}"#,
+  ]{
+   assert!(check(&parse(source).unwrap()).iter().any(|d|
+    d.code=="UseAfterMove"),"{source}");
+  }
+ }
+ #[test]
+ fn returning_exhaustive_match_arm_does_not_poison_following_path(){
+  let source=r#"
+   fn main(flag:bool){
+    let value:String="hello";
+    match flag{
+     true=>{print(value);return;},
+     false=>{}
+    }
+    print(value);
+   }
+  "#;
+  assert!(!check(&parse(source).unwrap()).iter().any(|d|
+   d.code=="UseAfterMove"));
+ }
  #[test]
  fn match_branches_propagate_ownership_moves(){
   let ast=parse("fn main(flag:bool) { let value:String = \"hello\"; match flag { true => { print(value); }, false => { let taken = value; } } print(value); }").unwrap();
