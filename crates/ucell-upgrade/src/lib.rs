@@ -436,7 +436,7 @@ pub fn migrate_additive_batch_bounded(
         let next=snapshot.schema.adapt(&schema,&snapshot.state)?;
         schema.validate(&next)?;
         // Check byte budget before taking a collection of Actor locks.
-        let encoded_len=encode(&next)?.len();
+        let encoded_len=ucell_schema::encoded_size(&next)?;
         prepared_bytes=prepared_bytes.checked_add(encoded_len)
             .ok_or(UpgradeError::MigrationRejected)?;
         if prepared_bytes>max_prepared_bytes {
