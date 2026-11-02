@@ -9,8 +9,9 @@
 //! exhaustive if/match, branch-local bindings, integer assignments and
 //! forward SSA Phi at if/match joins (including sum-valued locals).
 //! Not supported: nested sums, arbitrary aggregates, Actor/async MIR,
-//! user-defined variants, loop backedges/loop Phi, or cross-family error
-//! conversion. These fail closed.
+//! user-defined variants, break/continue, or cross-family error
+//! conversion. Loops now use typed header/backedge Phi; arbitrary
+//! irreducible CFG is still beyond the source-lowering profile.
 use std::collections::{HashMap,HashSet};
 use ucellc_parser::{Expr,Function,Item,Program,Statement,Type,MatchArm,Pattern};
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
@@ -858,12 +859,10 @@ pub fn lower(program:&Program)->Result<Vec<FunctionMir>>{
  }
  Ok(result)
 }
-/// SSA structural verification: every register is written ONCE,
-/// every use is available from ALL incoming control-flow paths,
-/// including nested ? early exits. The tagged bootstrap only lowers
-/// acyclic forward-only CFGs, so predecessor intersections can be
-/// computed in a single block-number pass. This rejects unsafe
-/// cross-branch values without inventing default payloads or phi.
+/// SSA structural verification: every register is written once and
+/// each ordinary use is dominated by its definition. Phi operands
+/// must dominate the corresponding predecessor edge, including
+/// loop backedges and nested propagation early returns.
 /// Validate acyclic AND cyclic SSA using dominance. A loop-header
 /// Phi may reference a register defined in a later-numbered backedge
 /// block, so forward-only available-register simulation is insufficient.
@@ -1041,10 +1040,10 @@ fn verify_ssa(function:&FunctionMir)->Result<()>{
 /// tag. Syntax lowering already creates tag branches, but this verifier
 /// also protects LLVM from forged MIR and future unsafe optimization passes.
 ///
-/// All tagged CFG edges are forward-only. For each successor, propagate
-/// known (sum register -> tag) facts and intersect them at joins. The
-/// false edge of an IsTag test proves the complementary tag because
-/// Option/Result in this native profile have exactly two alternatives.
+/// Tagged CFG may have backedges. Propagate known (sum register -> tag)
+/// facts to a fixed point and intersect them at joins. The false
+/// edge of an IsTag test proves the complementary tag because native
+/// Option/Result in this profile have exactly two validated tags.
 /// Must-tag dataflow across forward edges AND loop backedges.
 /// Facts are intersected across incoming edges; an unproven tag is
 /// NEVER inferred from only a single iteration's value. We reach a
