@@ -377,6 +377,8 @@ impl State{
      condition:self.expr(condition,locals,Some("bool"))?,
      body:self.body(body,&mut locals.clone(),return_type)?,
     },
+    Statement::Break=>Statement::Break,
+    Statement::Continue=>Statement::Continue,
     Statement::Match{scrutinee,arms}=>Statement::Match{
      scrutinee:self.expr(scrutinee,locals,None)?,
      arms:arms.iter().map(|arm|Ok(MatchArm{
