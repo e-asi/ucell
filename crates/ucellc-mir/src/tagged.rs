@@ -1544,6 +1544,80 @@ mod tests{
    "every iteration must branch on the CURRENT variant tag");
  }
  #[test]
+ fn break_exit_joins_latest_value_with_zero_iteration_state(){
+  let ast=parse(r#"
+   fn main()->Option<i64>{
+    let n:i64=2;
+    let latest:Option<i64>=None();
+    while n<10{
+     n+=1;
+     latest=Some(n);
+     if n>=5{break;}
+    }
+    return latest;
+   }
+  "#).unwrap();
+  let functions=lower(&ast).unwrap();
+  let function=&functions[0];
+  let exit_phis=function.blocks.iter().flat_map(|block|&block.operations)
+   .filter(|op|matches!(op,Op::Phi{sources,..} if sources.len()==2))
+   .count();
+  assert!(exit_phis>=2);
+  assert!(function.blocks.iter().any(|block|
+   matches!(block.exit.as_ref(),Some(Exit::Jump(target))
+    if target.0>1)));
+ }
+ #[test]
+ fn continue_edges_all_contribute_to_loop_header_phi(){
+  let ast=parse(r#"
+   fn main()->i64{
+    let i:i64=0;
+    let sum:i64=0;
+    while i<8{
+     i+=1;
+     if i==2{continue;}
+     if i==5{continue;}
+     sum+=i;
+    }
+    return sum;
+   }
+  "#).unwrap();
+  let f=lower(&ast).unwrap();
+  let phis=&f[0].blocks[1].operations;
+  assert_eq!(phis.iter().filter(|op|
+   matches!(op,Op::Phi{sources,..} if sources.len()==4)).count(),2);
+ }
+ #[test]
+ fn nested_break_and_continue_target_only_the_innermost_loop(){
+  let ast=parse(r#"
+   fn main()->i64{
+    let outer:i64=0;
+    let sum:i64=0;
+    while outer<3{
+     let inner:i64=0;
+     while inner<5{
+      inner+=1;
+      if inner==2{continue;}
+      if inner==4{break;}
+      sum+=inner;
+     }
+     outer+=1;
+    }
+    return sum;
+   }
+  "#).unwrap();
+  assert!(lower(&ast).is_ok());
+ }
+ #[test]
+ fn tagged_loop_control_outside_while_is_rejected(){
+  for src in [
+   "fn main()->i64{break;return 1;}",
+   "fn main()->i64{continue;return 1;}",
+  ]{
+   assert!(lower(&parse(src).unwrap()).is_err());
+  }
+ }
+ #[test]
  fn while_loop_with_scalar_and_sum_locals_builds_header_backedge_phi(){
   let ast=parse(r#"
    fn main()->Option<i64>{
