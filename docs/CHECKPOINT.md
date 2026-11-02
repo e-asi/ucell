@@ -2120,3 +2120,24 @@ This milestone is NOT a verified or production-ready implementation.
   actual external provider idempotency integration, `.cer` ownership
   and post-await codegen, protected multi-node owner fencing, all
   source compile repairs and cross-platform conformance/performance.
+
+
+## Journal poisoning and Host TCP observability (source-only)
+
+- Introduced `DurableInbox::checked_find` for authoritative replay
+  inspection: returns `Error::Poisoned` after any failed write/sync
+  instead of allowing cached committed records to be sent as trusted.
+  Updated `DurableWireGate::lookup_existing/reconcile_with` to fail
+  closed when the original journal is poisoned. Legacy `find` is
+  explicitly inspection-only and may not authorize effect dispatch.
+- Added fault-injection test SOURCE for poisoned cached-commit lookup;
+  test not executed.
+- `DurableTcpStats` now tracks admitted, replayed, uncertain,
+  rejected, capacity deferral attempts, committed results and
+  outbound write-retry outcomes for Host diagnostics. The bridge
+  still does not count confirmed client deliveries.
+- Optimized WireDecoder so both the legacy and new sized API return
+  only one output vector allocation (generic monomorphized builder).
+- Uncompiled / untested by explicit source-first policy; remain on
+  feature/runtime-s0. Full integration, rollback, hot-unload and
+  performance gates remain OPEN.
