@@ -9,7 +9,7 @@
 use std::panic::{catch_unwind,AssertUnwindSafe};
 use ucell_app::{CallError,CommitReceipt,GuestError,StateTicket,VersionedActorRef};
 use ucell_async_host::{AsyncSession,HostError};
-use ucell_schema::{decode,Error as SchemaError,Value};
+use ucell_schema::{decode,Error as SchemaError,Value,Schema,AsyncStatePatchPlan};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum CommitProgress{
@@ -101,6 +101,23 @@ impl AsyncCommitSession{
     /// another native await. The Host mapper runs once, on a complete
     /// successful native outcome; its output is validated again under
     /// the Actor's current schema at the mailbox CAS boundary.
+    /// Apply an ALREADY VERIFIED signed-release patch plan. A native
+    /// continuation's single terminal result becomes one canonical
+    /// candidate derived from the original StateTicket snapshot; the
+    /// existing mailbox-serialized CAS rejects any intervening message
+    /// or hot migration. Do not pass client-controlled/unsigned plans.
+    pub fn poll_with_patch(
+        &mut self,plan:&AsyncStatePatchPlan,schema:&Schema
+    )->Result<CommitProgress,AsyncCommitError>{
+        self.poll_with(|ticket,result|{
+            if ticket.actor_type_id!=plan.actor_type_id||
+                ticket.schema_version!=plan.schema_version{
+                return Err(GuestError::StateConflict);
+            }
+            plan.candidate(schema,&ticket.snapshot,result)
+                .map_err(GuestError::Schema)
+        })
+    }
     pub fn poll_with<F>(&mut self,mapper:F)
     ->Result<CommitProgress,AsyncCommitError>
     where F:FnOnce(&StateTicket,&Value)->Result<Value,GuestError>{
@@ -180,6 +197,34 @@ mod tests{
         let actor=spawn(&runtime,8,program,Value::Record(BTreeMap::new())).unwrap();
         let ticket=actor.snapshot_ticket().unwrap();
         (runtime,actor,ticket)
+    }
+    #[test]
+    fn signed_patch_candidate_commits_with_original_ticket_and_rejects_stale(){
+        use ucell_schema::{FieldPatch,PatchOp,PatchInput,Kind,Field};
+        let (_runtime,actor,ticket)=fixture();
+        let schema=Schema{type_id:88,version:1,fields:vec![
+            Field{id:1,name:"count".into(),kind:Kind::I64,
+                default:Some(Value::I64(0))}
+        ]};
+        let patch=AsyncStatePatchPlan{
+            actor_type_id:88,schema_version:1,message_id:1,
+            result_kind:Kind::I64,changes:vec![
+                FieldPatch{id:1,op:PatchOp::Add,input:PatchInput::AsyncResult}
+            ]
+        };
+        let old=ticket.clone();
+        let candidate=patch.candidate(&schema,&ticket.snapshot,&Value::I64(11))
+            .unwrap();
+        let first=actor.commit_ticket(ticket,candidate,
+            Duration::from_secs(2)).unwrap();
+        assert_eq!(first,old.revision+1);
+        let reused=patch.candidate(&schema,&old.snapshot,&Value::I64(200))
+            .unwrap();
+        assert!(matches!(actor.commit_ticket(old,reused,
+            Duration::from_secs(2)),
+            Err(CallError::Guest(GuestError::StateConflict))));
+        assert_eq!(decode(&actor.snapshot().unwrap()).unwrap(),
+            Value::Record(BTreeMap::from([(1,Value::I64(11))])));
     }
     #[test]
     fn committed_state_can_only_arrive_through_original_ticket_mailbox_cas(){
