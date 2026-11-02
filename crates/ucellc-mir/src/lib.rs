@@ -662,6 +662,39 @@ mod tests{
  use super::*;
  use ucellc_parser::{parse,Item};
  #[test]
+ fn scalar_match_uses_typed_branch_chain_and_exhaustive_fallback(){
+  let ast=parse("fn choose(n:i64)->i64 { match n { -1 => { return 7; }, 0 => { return 8; }, _ => { return 9; } } }").unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!();};
+  let ir=lower_function(f).unwrap();
+  verify(&ir).unwrap();
+  assert_eq!(ir.result,Some(ValueType::I64));
+  assert!(ir.blocks.iter().filter(|block|
+   matches!(block.terminator,Some(Terminator::Branch{..}))).count()>=2);
+  assert!(ir.blocks.iter().flat_map(|block|&block.instructions)
+   .any(|ins|matches!(ins,Instruction::ConstantI64{value:-1,..})));
+ }
+ #[test]
+ fn boolean_match_does_not_require_wildcard(){
+  let ast=parse("fn choose(n:bool)->i64 { match n { true => { return 1; }, false => { return 0; } } }").unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!();};
+  assert!(verify(&lower_function(f).unwrap()).is_ok());
+ }
+ #[test]
+ fn native_actor_match_reads_versioned_state_slots(){
+  let ast=parse("actor Counter { state { @id(1) active:bool=true, @id(2) hits:u64=0 } on @id(1) Hit()->u64 { match state.active { true => { state.hits += 1; }, false => { state.hits += 0; } } return state.hits; } }").unwrap();
+  let Item::Actor(actor)=&ast.items[0] else{panic!();};
+  let ir=lower_actor_handler(actor,&actor.handlers[0]).unwrap();
+  verify(&ir).unwrap();
+  assert!(ir.blocks.iter().flat_map(|b|&b.instructions)
+   .any(|ins|matches!(ins,Instruction::Binary{op:BinaryOp::Equal,..})));
+ }
+ #[test]
+ fn lowering_rejects_nonexhaustive_match_even_if_hir_bypassed(){
+  let ast=parse("fn choose(n:i64)->i64 { match n { 1 => { return 1; } } }").unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!();};
+  assert!(lower_function(f).is_err());
+ }
+ #[test]
  fn lowers_checked_unsigned_assignments_and_comparisons(){
   let ast=parse("fn main()->u64 { let n:u64=5; n+=6; if n>10 { return n; } else { return 0; } }").unwrap();
   let Item::Function(f)=&ast.items[0] else{panic!();};
