@@ -24,4 +24,5 @@ ucell-abi = { path = "../ucell-abi" }
 ucell-inbox = { path = "../ucell-inbox" }
 ucell-effects-executor = { path = "../ucell-effects-executor" }
 ucell-timer = { path = "../ucell-timer" }
+ucell-net = { path = "../ucell-net" }
 sha2 = "0.10"
