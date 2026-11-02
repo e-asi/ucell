@@ -2141,3 +2141,34 @@ This milestone is NOT a verified or production-ready implementation.
 - Uncompiled / untested by explicit source-first policy; remain on
   feature/runtime-s0. Full integration, rollback, hot-unload and
   performance gates remain OPEN.
+
+
+## Offline durable journal full-state checkpoint (source-only, not verified)
+
+- Added `crates/ucell-inbox/src/checkpoint.rs`: canonical sorted
+  `UCELSNAP` v1 carrying all ActorKey/RequestKey fingerprints, signed
+  release IDs, Prepared / IntentLogged / Committed phases, full request
+  frames, and exact committed response bytes. The independently anchored
+  original chain sequence/tip are bound to the new checkpoint digest;
+  ordinary UCELINBX append transitions continue afterward without
+  resetting the sequence. A checkpoint cannot silently authorize a
+  duplicate external Effect after restart.
+- `DurableInbox::export_checkpoint` first validates size and state,
+  seals the original writer, fsyncs, writes a new exclusive path and
+  leaves the original journal intact. Unresolved effects block the
+  safe default export; `export_checkpoint_preserving_uncertain`
+  requires explicit Host quiescence and keeps those effects uncertain.
+- `open_checkpoint` REQUIRES externally protected CheckpointAnchor.
+  `open_checkpoint_with_floor` rejects tail rollback below an
+  independently advanced sequence; `open_checkpoint_with_verified_head`
+  checks a separately protected exact final hash-chain tip and
+  sequence. Unanchored checkpoint opens are rejected, and a missing
+  checkpoint path is never created as an empty replacement.
+- Added SOURCE tests for phase survival, replay, sequence continuity,
+  original-file retention, sealed writer safety, tamper detection,
+  existing destination refusal, wrong anchors, and strict chain-head
+  checks. Nothing has been compiled or executed.
+- Operator runbook: `docs/durable-inbox-maintenance.md`. OPEN:
+  actual external owner/epoch fencing and trust-store integration,
+  multi-segment automatic online rollover, retention/tombstone policy,
+  Windows/Linux power-loss validation and all S0/G0-G9 acceptance.
