@@ -276,8 +276,9 @@ fn shallow_tagged(ty:&ucellc_parser::Type)->bool{
   _=>false,
  }
 }
-/// Exactly ONE internal native return ABI per compiled source image:
-/// no silent mixing of tagged and scalar function returns.
+/// One typed internal LLVM backend per linked image. Its function
+/// signatures may mix scalar and shallow tagged values, but remain
+/// strictly synchronous and use concrete non-generic parameters.
 fn check_native_profile(modules:&[Module])->Result<bool>{
  let mut tagged=false;
  for module in modules{
@@ -300,8 +301,9 @@ fn check_native_profile(modules:&[Module])->Result<bool>{
     if !function.type_params.is_empty(){
      return fail("tagged cross-module generic specialization is not implemented");
     }
-    if !function.output.as_ref().is_some_and(shallow_tagged){
-     return fail("tagged project cannot mix tagged and scalar function returns");
+    if !function.output.as_ref().is_some_and(|ty|
+      shallow_tagged(ty)||scalar_signature(ty)){
+     return fail("mixed tagged project needs concrete scalar/tagged returns");
     }
     if function.params.iter().any(|p|
      !scalar_signature(&p.ty)&&!shallow_tagged(&p.ty)
@@ -336,7 +338,8 @@ pub fn load(root:&Path,entry:&str)->Result<Program>{
   "entry module {entry} does not define fn main"
  )))?;
  let correct_return=if tagged{
-  entry_main.output.as_ref().is_some_and(shallow_tagged)
+  entry_main.output.as_ref().is_some_and(|ty|
+   shallow_tagged(ty)||scalar_signature(ty))
  }else{
   !entry_main.output.as_ref().is_some_and(|t|!scalar_signature(t))
  };
@@ -521,17 +524,19 @@ mod tests{
   fs::remove_dir_all(root).unwrap();
  }
  #[test]
- fn tagged_project_rejects_mixed_scalar_return_abi_early(){
+ fn tagged_project_supports_mixed_scalar_return_signatures(){
   let root=folder();
   write(&root,"app.api",
-   "module app.api; pub fn scalar(x:i64)->i64{return x;}");
+   "module app.api; pub fn twice(x:i64)->i64{return x+x;}");
   write(&root,"app.main",
    "module app.main; import app.api; \
-    fn main()->Result<i64,bool>{return Ok(7);}");
-  assert!(load(&root,"app.main").is_err());
-  write(&root,"app.api",
-   "module app.api; pub fn scalar()->Result<i64,bool>{return Ok(7);}");
-  assert!(load(&root,"app.main").is_ok());
+    fn get()->Result<i64,bool>{return Ok(twice(21));} \
+    fn main()->Result<i64,bool>{let n:i64=get()?;return Ok(twice(n));}");
+  let linked=load(&root,"app.main").unwrap();
+  let ir=ucellc_llvm::emit_ir(&linked).unwrap();
+  assert!(ir.contains("define i64 @ucell___ucell_mod_3_app_3_api__twice(i64 %r0)"));
+  assert!(ir.contains("call i64 @ucell___ucell_mod_3_app_3_api__twice"));
+  assert!(ir.contains("define { i8, i64 } @ucell_main()"));
   fs::remove_dir_all(root).unwrap();
  }
  #[test]
