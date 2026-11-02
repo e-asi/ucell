@@ -3,7 +3,7 @@
 //! This is not CPU preemption; long native handlers can still block a worker.
 use crossbeam_deque::{Injector,Steal,Stealer,Worker};
 use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
-use std::sync::{Arc,Mutex,MutexGuard};
+use std::sync::{Arc,Mutex,MutexGuard,OnceLock};
 use std::panic::{catch_unwind,AssertUnwindSafe};
 use std::thread::{self,JoinHandle,Thread};
 use std::time::Duration;
@@ -16,12 +16,23 @@ pub trait Runnable:Send+Sync+'static{
  fn run(&self,budget:usize)->bool;
 }
 type Job=Arc<dyn Runnable>;
+fn dispose_untrusted<T>(value:T){
+ if let Err(payload)=catch_unwind(AssertUnwindSafe(||drop(value))){
+  // Guest Drop may throw twice: the panic payload itself may own
+  // destructor glue that panics. Neither unwind may strand this
+  // scheduler worker or skip the remaining shutdown queue.
+  let _=catch_unwind(AssertUnwindSafe(||drop(payload)));
+ }
+}
+
 struct Shared{
  injector:Injector<Job>,
  stopped:AtomicBool,
  // Admission and shutdown share one short critical section.
  admission:Mutex<()>,
- threads:Mutex<Vec<Thread>>,
+ // Initialized exactly once before Scheduler::new returns.
+ // Hot-path wakeups never contend on an auxiliary threads mutex.
+ threads:OnceLock<Vec<Thread>>,
  round_robin:AtomicUsize,
 }
 #[derive(Clone)]
@@ -42,10 +53,11 @@ impl SchedulerHandle{
  }
  pub fn is_stopped(&self)->bool{self.shared.stopped.load(Ordering::Acquire)}
  fn wake_one(&self){
-  let threads=lock(&self.shared.threads);
-  if !threads.is_empty(){
-   let index=self.shared.round_robin.fetch_add(1,Ordering::Relaxed)%threads.len();
-   threads[index].unpark();
+  if let Some(threads)=self.shared.threads.get(){
+   if !threads.is_empty(){
+    let index=self.shared.round_robin.fetch_add(1,Ordering::Relaxed)%threads.len();
+    threads[index].unpark();
+   }
   }
  }
 }
@@ -59,7 +71,7 @@ impl Scheduler{
   let shared=Arc::new(Shared{
    injector:Injector::new(),stopped:AtomicBool::new(false),
    admission:Mutex::new(()),
-   threads:Mutex::new(Vec::new()),round_robin:AtomicUsize::new(0),
+   threads:OnceLock::new(),round_robin:AtomicUsize::new(0),
   });
   let mut locals=Vec::with_capacity(worker_count);
   let mut stealers=Vec::with_capacity(worker_count);
@@ -74,10 +86,8 @@ impl Scheduler{
    let peers=Arc::clone(&stealers);
    workers.push(thread::spawn(move||worker_loop(index,local,peers,context,budget)));
   }
-  {
-   let mut handles=lock(&shared.threads);
-   handles.extend(workers.iter().map(|join|join.thread().clone()));
-  }
+  shared.threads.set(workers.iter().map(|join|join.thread().clone())
+   .collect()).expect("scheduler thread list initialized exactly once");
   Self{handle:SchedulerHandle{shared},workers}
  }
  pub fn handle(&self)->SchedulerHandle{self.handle.clone()}
@@ -87,7 +97,9 @@ impl Scheduler{
    let _admission=lock(&self.handle.shared.admission);
    self.handle.shared.stopped.store(true,Ordering::Release);
   }
-  for handle in lock(&self.handle.shared.threads).iter(){handle.unpark();}
+  if let Some(threads)=self.handle.shared.threads.get(){
+   for handle in threads{handle.unpark();}
+  }
   let current=thread::current().id();
   for worker in self.workers.drain(..){
    if worker.thread().id()==current{
@@ -102,7 +114,7 @@ impl Scheduler{
   // No scheduler lock is held during a job destructor.
   loop {
    match self.handle.shared.injector.steal(){
-    Steal::Success(job)=>drop(job),
+    Steal::Success(job)=>dispose_untrusted(job),
     Steal::Retry=>continue,
     Steal::Empty=>break,
    }
@@ -142,23 +154,24 @@ fn worker_loop(
     Ok(true) if !shared.stopped.load(Ordering::Acquire)=>{
      local.push(task);
      // Another worker may steal this task while we handle other work.
-     let threads=lock(&shared.threads);
-     if !threads.is_empty(){
-      let id=shared.round_robin.fetch_add(1,Ordering::Relaxed)%threads.len();
-      threads[id].unpark();
+     if let Some(threads)=shared.threads.get(){
+      if !threads.is_empty(){
+       let id=shared.round_robin.fetch_add(1,Ordering::Relaxed)%threads.len();
+       threads[id].unpark();
+      }
      }
     }
     Ok(_)=>{
      // Native task destructors can also panic. Isolate teardown
      // from the shared worker thread, without holding any locks.
-     let _=catch_unwind(AssertUnwindSafe(||drop(task)));
+     dispose_untrusted(task);
     }
     Err(payload)=>{
      // The panic payload can own guest native destructors and even
      // re-enter SchedulerHandle::enqueue. No internal mutex held.
      // Keep the task Arc pinned until the payload is disposed.
-     let _=catch_unwind(AssertUnwindSafe(||drop(payload)));
-     let _=catch_unwind(AssertUnwindSafe(||drop(task)));
+     dispose_untrusted(payload);
+     dispose_untrusted(task);
     }
    }
   }else{
@@ -196,6 +209,59 @@ mod tests{
  }
  impl Runnable for DroppedJob{
   fn run(&self,_budget:usize)->bool{false}
+ }
+ struct PanickingQueuedResource(Arc<AtomicUsize>,bool);
+ impl Drop for PanickingQueuedResource{
+  fn drop(&mut self){
+   self.0.fetch_add(1,Ordering::SeqCst);
+   if self.1{panic!("failed native image destructor");}
+  }
+ }
+ impl Runnable for PanickingQueuedResource{
+  fn run(&self,_budget:usize)->bool{false}
+ }
+ #[test]
+ fn shutdown_continues_draining_after_queued_job_drop_panics(){
+  let mut scheduler=Scheduler::new(1,1);
+  let sender=scheduler.handle();
+  let (started,entered)=std::sync::mpsc::channel();
+  let (resume_tx,resume_rx)=std::sync::mpsc::channel();
+  assert!(sender.enqueue(Arc::new(Blocking{
+   started,finish:Mutex::new(resume_rx)
+  })));
+  entered.recv_timeout(Duration::from_secs(5)).unwrap();
+  let dropped=Arc::new(AtomicUsize::new(0));
+  for bad in [false,true,false,true,false]{
+   assert!(sender.enqueue(Arc::new(PanickingQueuedResource(
+    Arc::clone(&dropped),bad
+   ))));
+  }
+  let worker=thread::spawn(move||scheduler.shutdown());
+  let timeout=Instant::now()+Duration::from_secs(5);
+  while !sender.is_stopped(){
+   assert!(Instant::now()<timeout);
+   thread::yield_now();
+  }
+  resume_tx.send(()).unwrap();
+  worker.join().unwrap();
+  assert_eq!(dropped.load(Ordering::SeqCst),5,
+   "a panicking native destructor cannot strand the remaining queue");
+ }
+ #[test]
+ fn initialized_worker_handles_are_readable_without_mutex(){
+  let mut scheduler=Scheduler::new(3,8);
+  let handle=scheduler.handle();
+  assert_eq!(handle.shared.threads.get().unwrap().len(),3);
+  let count=Arc::new(AtomicUsize::new(0));
+  for _ in 0..100{
+   assert!(handle.enqueue(Arc::new(Counter(Arc::clone(&count)))));
+  }
+  let deadline=Instant::now()+Duration::from_secs(5);
+  while count.load(Ordering::SeqCst)!=100{
+   assert!(Instant::now()<deadline);
+   thread::yield_now();
+  }
+  scheduler.shutdown();
  }
  #[test]
  fn shutdown_releases_queued_jobs_even_when_handles_survive(){
