@@ -99,7 +99,7 @@ fn decision_arms<'a>(
    }
    let mut yes=None;let mut no=None;
    for arm in arms{
-    match arm.pattern{
+    match &arm.pattern{
      Pattern::Bool(true) if yes.is_none()=>yes=Some(arm.body.as_slice()),
      Pattern::Bool(false) if no.is_none()=>no=Some(arm.body.as_slice()),
      _=>return Err(error("post-await match needs true/false arms")),
