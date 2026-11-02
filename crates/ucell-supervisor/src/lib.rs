@@ -148,6 +148,10 @@ pub struct Supervisor<'a>{
  exit_tx:SyncSender<ActorExit>,
  exit_rx:Receiver<ActorExit>,
  pending_batch:Option<RestartBatch>,
+ // Sequential rolling restart admits only one old Actor drain at a
+ // time. Other Actors remain available until their own turn.
+ rolling_remaining:VecDeque<usize>,
+ rolling_active:bool,
  // Once a multi-child restart partially fails, never falsely report
  // a healthy tree on future polls. Host must rebuild/stop this tree.
  terminal:Option<SupervisorError>,
@@ -164,7 +168,8 @@ impl<'a> Supervisor<'a>{
   let (exit_tx,exit_rx)=mpsc::sync_channel(1);
   Self{runtime,children:Vec::new(),history:VecDeque::new(),
    max_restarts,window:within,strategy,terminal:None,stopped:false,
-   exit_tx,exit_rx,pending_batch:None}
+   exit_tx,exit_rx,pending_batch:None,
+   rolling_remaining:VecDeque::new(),rolling_active:false}
  }
  pub fn strategy(&self)->RestartStrategy{self.strategy}
  /// Panic-isolated initial construction, with a typed supervisor error.
@@ -245,7 +250,9 @@ impl<'a> Supervisor<'a>{
  pub fn request_rolling_restart(&mut self)->Result<usize,SupervisorError>{
   if self.stopped{return Err(SupervisorError::Closed);}
   if let Some(error)=self.terminal{return Err(error);}
-  if self.pending_batch.is_some(){return Err(SupervisorError::RestartPending);}
+  if self.pending_batch.is_some()||self.rolling_active{
+   return Err(SupervisorError::RestartPending);
+  }
   let count=self.children.len();
   if count==0{return Ok(0);}
   let now=Instant::now();
@@ -263,6 +270,44 @@ impl<'a> Supervisor<'a>{
   });
   for child in self.children.iter().rev(){child.close_after_drain();}
   Ok(count)
+ }
+ /// Start a true SEQUENTIAL, low-disruption rolling factory
+ /// restart. Only the FIRST old Actor stops accepting new messages.
+ /// After that Actor drains and its replacement is published, poll()
+ /// requests a drain of the NEXT child. The untouched children remain
+ /// online throughout earlier steps.
+ ///
+ /// Full restart intensity budget is reserved logically up front
+ /// (preflight before any drain). A later factory failure is terminal:
+ /// this primitive is not an all-or-nothing code-image upgrade.
+ /// A return of 0 means there are no registered children.
+ pub fn request_sequential_restart(&mut self)->Result<usize,SupervisorError>{
+  if self.stopped{return Err(SupervisorError::Closed);}
+  if let Some(error)=self.terminal{return Err(error);}
+  if self.pending_batch.is_some()||self.rolling_active{
+   return Err(SupervisorError::RestartPending);
+  }
+  let count=self.children.len();
+  if count==0{return Ok(0);}
+  let now=Instant::now();
+  while self.history.front().is_some_and(|then|
+   now.saturating_duration_since(*then)>self.window
+  ){self.history.pop_front();}
+  if count>self.max_restarts.saturating_sub(self.history.len()){
+   return Err(SupervisorError::RestartLimit);
+  }
+  self.rolling_remaining=(1..count).collect();
+  self.rolling_active=true;
+  self.pending_batch=Some(RestartBatch{
+   affected:vec![0],replace:vec![0],began:now,
+  });
+  self.children[0].close_after_drain();
+  Ok(count)
+ }
+ /// True while an explicitly requested, sequential rolling restart is
+ /// in flight (including its last child's quiescence barrier).
+ pub fn sequential_restart_pending(&self)->bool{
+  self.rolling_active
  }
  /// Invoke periodically from a management loop after a restartable exit.
  /// - OneForOne: each failed child restarts in place.
@@ -330,6 +375,18 @@ impl<'a> Supervisor<'a>{
    self.history.push_back(restarted_at);
    restarted+=1;
   }
+  if self.rolling_active{
+   if let Some(next)=self.rolling_remaining.pop_front(){
+    // Publish step N before touching step N+1. Its still-current
+    // sibling remains fully addressable until this exact point.
+    self.pending_batch=Some(RestartBatch{
+     affected:vec![next],replace:vec![next],began:Instant::now(),
+    });
+    self.children[next].close_after_drain();
+   }else{
+    self.rolling_active=false;
+   }
+  }
   Ok(restarted)
  }
  /// Wait on a single bounded, coalesced exit notification instead of
@@ -349,6 +406,8 @@ impl<'a> Supervisor<'a>{
   if self.stopped{return;}
   self.stopped=true;
   self.pending_batch=None;
+  self.rolling_remaining.clear();
+  self.rolling_active=false;
   for child in self.children.iter().rev(){child.close();}
  }
  pub fn is_stopped(&self)->bool{self.stopped}
@@ -410,6 +469,83 @@ mod tests{
   assert_eq!(address.id(),original,
    "administrative graceful close must not trigger Permanent restart");
   supervisor.shutdown();
+ }
+ #[test]
+ fn sequential_restart_preserves_other_actor_admission_until_its_turn(){
+  use std::sync::mpsc;
+  let runtime=Runtime::new(2,1).unwrap();
+  let mut sup=Supervisor::new(&runtime,4,Duration::from_secs(10));
+  let (started_tx,started_rx)=mpsc::channel();
+  let (resume_tx,resume_rx)=mpsc::channel();
+  let waits=Arc::new(std::sync::Mutex::new(resume_rx));
+  let a=sup.add(3,move||{
+   let tx=started_tx.clone();
+   let waits=Arc::clone(&waits);
+   move|_:u8,_:&ActorContext|{
+    tx.send(()).unwrap();
+    waits.lock().unwrap().recv().unwrap();
+    ActorDecision::Continue
+   }
+  }).unwrap();
+  let served=Arc::new(AtomicUsize::new(0));
+  let count=Arc::clone(&served);
+  let b=sup.add(3,move||{
+   let count=Arc::clone(&count);
+   move|_:u8,_:&ActorContext|{
+    count.fetch_add(1,Ordering::SeqCst);
+    ActorDecision::Continue
+   }
+  }).unwrap();
+  let old_a=a.id();
+  let old_b=b.id();
+  a.try_send(1).unwrap();
+  started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+  assert_eq!(sup.request_sequential_restart(),Ok(2));
+  assert!(sup.sequential_restart_pending());
+  assert_eq!(sup.request_rolling_restart(),Err(SupervisorError::RestartPending));
+  assert!(matches!(a.try_send(2),Err(SendError::Closed(2))));
+  b.try_send(9).unwrap(); // B stays online while A is draining.
+  let deadline=Instant::now()+Duration::from_secs(3);
+  while served.load(Ordering::SeqCst)!=1{
+   assert!(Instant::now()<deadline);
+   thread::yield_now();
+  }
+  assert_eq!(sup.poll(),Ok(0));
+  assert_eq!(a.id(),old_a);
+  assert_eq!(b.id(),old_b);
+  resume_tx.send(()).unwrap();
+  let deadline=Instant::now()+Duration::from_secs(4);
+  while sup.poll().unwrap()==0{
+   assert!(Instant::now()<deadline);
+   thread::yield_now();
+  }
+  assert_ne!(a.id(),old_a);
+  assert_eq!(b.id(),old_b,"B cannot switch before A is published");
+  let deadline=Instant::now()+Duration::from_secs(4);
+  while sup.poll().unwrap()==0{
+   assert!(Instant::now()<deadline);
+   thread::yield_now();
+  }
+  assert_ne!(b.id(),old_b);
+  assert!(!sup.sequential_restart_pending());
+  assert!(a.try_send(3).is_ok());
+  assert!(b.try_send(3).is_ok());
+  resume_tx.send(()).unwrap();
+  sup.shutdown();
+ }
+ #[test]
+ fn sequential_restart_budget_failure_keeps_entire_tree_available(){
+  let runtime=Runtime::new(1,1).unwrap();
+  let mut sup=Supervisor::new(&runtime,1,Duration::from_secs(10));
+  let a=sup.add(3,||move|_:u8,_:&ActorContext|ActorDecision::Continue)
+   .unwrap();
+  let b=sup.add(3,||move|_:u8,_:&ActorContext|ActorDecision::Continue)
+   .unwrap();
+  assert_eq!(sup.request_sequential_restart(),Err(SupervisorError::RestartLimit));
+  assert!(!sup.sequential_restart_pending());
+  assert!(a.try_send(1).is_ok());
+  assert!(b.try_send(2).is_ok());
+  sup.shutdown();
  }
  #[test]
  fn rolling_restart_waits_for_all_old_handlers_before_any_publication(){
