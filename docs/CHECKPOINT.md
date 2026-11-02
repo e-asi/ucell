@@ -712,3 +712,16 @@ regression **sources**, NOT a pass report.
 - ucell-io pinned completion dispatch and synchronous buffer lease callbacks now dispose nested guest panic payloads before releasing the exact CodeImage retention guard, and return `CallbackPanicked` rather than letting a second Rust unwind escape. Source regression covers the nesting.
 - ShardedTable key replacement/removal no longer invokes user-defined key `Drop` while a shard write lock is held. Replacement uses `get_mut` + `mem::replace`; removal uses `remove_entry`, releasing the lock before key destruction. A regression uses a key `Drop` that probes shard lock availability.
 - **Status: source and test fixtures committed to `feature/runtime-s0` only.** No cargo compilation, tests, CI, LLVM assembly, native execution, sanitizer, or performance benchmark was run. This is not a claim of production safety or measured speedup.
+
+
+## 2026-11-02 P0: typed SSA Phi and native LLVM predecessor provenance (SOURCE ONLY)
+
+- Tagged MIR added typed Op::Phi at forward joins. Existing local assignment operators =, +=, -=, *= and /= now create new registers; nested lexical blocks preserve updates to preexisting bindings.
+- If/else and exhaustive match now merge all live predecessor environments into i64/u64/bool or shallow Option/Result Phi values. Returning arms do not contribute edges, and single live predecessors do not require Phi.
+- SSA verifier requires Phi at block start, exactly one live and type-compatible incoming register for every real predecessor, and no duplicate or missing predecessor entries.
+- LLVM emits scalar and aggregate Phi. CRITICAL: checked arithmetic and tag guards split a MIR block into extra LLVM tagok labels, so the original bbN is not necessarily a legal Phi predecessor. Writer tracks the true terminal LLVM label of each MIR block and uses it for incoming Phi sources. Regression tests cover checked arithmetic in both if and match arms.
+- HIR assignment now propagates LHS expected type to Some/None/Ok/Err constructor RHS; integer compound operators reject sum values. Added examples/tagged-native/phi-branches.cer.
+- Tagged native ABI validates sum parameter tags at entry; compiler-generated same-image match dispatch reads those already validated tags without repeated range traps. A public or cross-image ABI requires separate validation and is not claimed.
+- ShardedTable added per-shard clear that drops keys/values outside locks and isolates panicking destructors; atomic capacity claims are rolled back on unwind during hash insertion.
+- Not implemented: loop backedges and loop Phi, general nested/user-defined ADTs, cross-image stable ABI, complete ownership and async Actor lowering.
+- Entire change set is source-only: NO cargo check/test, CI, LLVM verification, native execution, sanitizer or benchmark has been run. Branch remains feature/runtime-s0, main untouched, no SQL/PG core dependency.
