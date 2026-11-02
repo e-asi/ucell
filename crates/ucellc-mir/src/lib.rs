@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 pub mod monomorphize;
 pub mod sum_layout;
+pub mod tagged;
 use ucellc_parser::{Expr,Function,Item,Program,Statement,Type,Pattern};
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct BlockId(pub usize);
