@@ -349,7 +349,8 @@ loop {
         }
     }
     // The application integrates this polling with its own
-    // event loop/timer and shutdown signal.
+    // event loop/timer and shutdown signal. Do not busy-spin here:
+    // use an event-loop notification or bounded Host sleep/wakeup.
 }
 ```
 
@@ -360,6 +361,11 @@ a same-connection reply capability. Its canonical frame length is
 measured ONCE during validated decoding, and reused for ingress and
 Host queue byte budgets; no extra large-payload serialization occurs
 on every capacity retry.
+
+The service exposes `DurableTcpStats` via `stats()` to monitor
+admission, replay, uncertain results, rejection, Full retry attempts,
+durable completion and outbound queue rejection. These are
+cumulative Host control-loop counters, not client-delivery metrics.
 
 The Host FIFO has independent message and byte limits. When full,
 `WireIngress` preserves the original envelope in the per-connection
