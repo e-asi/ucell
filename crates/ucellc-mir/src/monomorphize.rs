@@ -255,6 +255,10 @@ pub fn specialize(program:&Program)->Result<Program>{
    Item::Actor(_)=>{},
   }
  }
+ // No generic declaration: preserve all existing non-generic
+ // language paths byte-for-byte, including Actor, async and
+ // aggregate-typed functions beyond the scalar profile.
+ if state.templates.is_empty(){return Ok(program.clone());}
  let mut items=Vec::new();
  for item in &program.items{
   match item{
@@ -338,6 +342,13 @@ mod tests{
   assert_eq!(result.items.iter().filter(|item|matches!(item,
    Item::Function(f) if f.name=="__ucell_mono_id__i64"
   )).count(),1);
+ }
+ #[test]
+ fn modules_without_generics_preserve_the_existing_ast(){
+  let program=parse(
+   "fn text(x:String)->String{return x;} async fn event(x:i64)->i64{return x;}"
+  ).unwrap();
+  assert_eq!(specialize(&program).unwrap(),program);
  }
  #[test]
  fn rejects_unknown_inference_conflicts_and_unsupported_aggregates(){
