@@ -67,18 +67,21 @@ pub struct ExpectedGeneratedMetadata{
  pub async_patches:Option<Vec<u8>>,
 }
 impl ExpectedGeneratedMetadata{
- pub fn verify_files(&self,project:&Path)->Result<(),Error>{
-  for (filename,expected) in [
-   ("message-catalog.bin",&self.message_catalog),
-   ("initial-state.bin",&self.initial_state),
-   ("actor-async-contract.bin",&self.async_contract),
-   ("actor-async-patch.bin",&self.async_patch),
-   ("actor-async-patches.bin",&self.async_patches),
+ pub fn verify_bundle(&self,bundle:&Bundle)->Result<(),Error>{
+  // Compare IN-MEMORY collected bytes to compiler output, then sign
+  // this SAME Bundle object. Never reread project files after
+  // validation (otherwise a hostile rename could race the signer).
+  for (entry_path,expected) in [
+   ("metadata/message-catalog.bin",&self.message_catalog),
+   ("metadata/initial-state.bin",&self.initial_state),
+   ("metadata/actor-async-contract.bin",&self.async_contract),
+   ("metadata/actor-async-patch.bin",&self.async_patch),
+   ("metadata/actor-async-patches.bin",&self.async_patches),
   ]{
-   let actual=maybe_file(project,filename)?;
-   if actual.as_ref()!=expected.as_ref(){
+   let actual=bundle.entries.get(entry_path).map(|entry|&entry.bytes);
+   if actual!=expected.as_ref(){
     return Err(invalid(format!(
-     "generated metadata does not match current .cer source: {filename}"
+     "metadata differs from current .cer compiler output: {entry_path}"
     )));
    }
   }
@@ -201,8 +204,9 @@ impl NativeActorArtifacts{
   &self,expected:&ExpectedGeneratedMetadata,
   key:&SigningKey,key_id:&str,counter:u64
  )->Result<Vec<u8>,Error>{
-  expected.verify_files(&self.root)?;
-  self.sign(key,key_id,counter)
+  let bundle=self.collect()?;
+  expected.verify_bundle(&bundle)?;
+  Self::sign_bundle(&bundle,key,key_id,counter)
  }
  /// The signing key is an explicit caller-owned capability, NEVER
  /// loaded from a generated code directory. SHA256 and Ed25519 cover
@@ -210,9 +214,14 @@ impl NativeActorArtifacts{
  pub fn sign(
   &self,key:&SigningKey,key_id:&str,counter:u64
  )->Result<Vec<u8>,Error>{
-  if counter==0{return Err(invalid("release counter must be positive"));}
   let bundle=self.collect()?;
-  let bytes=ucell_arb::sign(&bundle,key,key_id,counter)?;
+  Self::sign_bundle(&bundle,key,key_id,counter)
+ }
+ fn sign_bundle(
+  bundle:&Bundle,key:&SigningKey,key_id:&str,counter:u64
+ )->Result<Vec<u8>,Error>{
+  if counter==0{return Err(invalid("release counter must be positive"));}
+  let bytes=ucell_arb::sign(bundle,key,key_id,counter)?;
   // Self-check the freshly signed release, including the canonical
   // entries the Host will see. Prevent packaging drift.
   let trusted=HashMap::from([(
