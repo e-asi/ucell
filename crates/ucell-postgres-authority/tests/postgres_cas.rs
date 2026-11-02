@@ -13,6 +13,60 @@ use ucell_postgres_authority::PgAuthority;
 
 #[test]
 #[ignore = "requires isolated PostgreSQL; never run with production authority"]
+fn postgresql_reviews_and_atomically_adopts_three_orphan_transitions(){
+ use std::collections::BTreeMap;
+ use ucell_inbox::{RequestKey,Phase,Admission};
+ use ucell_schema::{Value,encode};
+ let dsn=std::env::var("UCELL_TEST_PG_DSN").expect("isolated DB required");
+ let authority=std::sync::Arc::new(PgAuthority::new(
+  Client::connect(&dsn,NoTls).unwrap()
+ ));
+ authority.migrate().unwrap();
+ let nonce=SystemTime::now().duration_since(UNIX_EPOCH)
+  .unwrap().as_nanos();
+ let actor=ActorKey{durable_id:nonce.max(1),
+  incarnation:std::process::id() as u64};
+ let path=std::env::temp_dir().join(format!(
+  "ucell-pg-batch-{}-{nonce}.log",std::process::id()
+ ));
+ let baseline=DurableInbox::open(&path).unwrap();
+ let head=baseline.checked_head().unwrap();
+ drop(baseline);
+ authority.bootstrap(actor,&path,head).unwrap();
+ let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+ let response=encode(&Value::U64(15)).unwrap();
+ let request=RequestKey{actor,request_id:8};
+ let writer=DurableInbox::open_existing(&path,0).unwrap();
+ writer.prepare(request,[1;32],[2;32],&frame).unwrap();
+ writer.mark_dispatched(request).unwrap();
+ writer.complete(request,&response).unwrap();
+ let after=writer.checked_head().unwrap();
+ drop(writer);
+ let owner=authority.claim(actor,nonce^0x998877,
+  Duration::from_secs(30)).unwrap();
+ let adopted=DurableInbox::adopt_reviewed_tail_from_authority(
+  owner,authority.clone(),|report,records|{
+   assert!(report.review_complete());
+   assert_eq!(records.len(),3);
+   assert_eq!(records[0].phase,Phase::Prepared);
+   assert_eq!(records[1].phase,Phase::IntentLogged);
+   assert_eq!(records[2].phase,Phase::Committed);
+   assert_eq!(records[2].record_tip,after.tip);
+   assert_eq!(records[0].release_id,[1;32]);
+   assert_eq!(records[0].request_fingerprint,[2;32]);
+   Ok(())
+  }
+ ).unwrap();
+ assert_eq!(adopted.checked_head().unwrap(),after);
+ assert_eq!(authority.current_segment(owner).unwrap().min_sequence,3);
+ assert_eq!(adopted.prepare(request,[1;32],[2;32],&frame).unwrap(),
+  Admission::Committed(response));
+ drop(adopted);
+ authority.release(owner).unwrap();
+ std::fs::remove_file(path).unwrap();
+}
+#[test]
+#[ignore = "requires isolated PostgreSQL; never run with production authority"]
 fn postgresql_operator_adopts_one_fsynced_orphan_without_effect_reexecution(){
  use ucell_inbox::{TailStatus,RequestKey,Admission};
  use ucell_schema::{Value,encode};
@@ -114,6 +168,16 @@ fn postgresql_fences_old_epoch_and_advances_exact_head_across_rotation(){
  assert!(matches!(cached,
   ucell_postgres_authority::SqlOnceResult::Replayed(_)));
  assert_eq!(first.response(),cached.response());
+ assert_eq!(authority.confirmed_sql_response(
+  owner,request,[71;32],[99;32]
+ ).unwrap().as_deref(),Some(first.response()));
+ assert!(authority.confirmed_sql_response(
+  owner,ucell_inbox::RequestKey{actor,request_id:999},
+  [71;32],[99;32]
+ ).unwrap().is_none());
+ assert!(matches!(authority.confirmed_sql_response(
+  owner,request,[71;32],[100;32]
+ ),Err(ucell_inbox::Error::Conflict)));
  assert!(matches!(
   authority.execute_once_sql(
    owner,request,[71;32],[100;32],|_|panic!(
