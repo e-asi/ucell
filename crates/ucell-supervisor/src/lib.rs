@@ -128,6 +128,18 @@ pub enum RestartStrategy{
  OneForAll,
  RestForOne,
 }
+/// A non-reserving view of an in-progress SEQUENTIAL operator rollout.
+/// All values are process-local snapshots; statuses can change on the
+/// next management-loop poll or while an old Handler finishes.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct SequentialRestartProgress{
+ pub total:usize,
+ pub published:usize,
+ pub active_child:usize,
+ pub remaining_after_active:usize,
+ pub awaiting_quiescence:bool,
+}
+
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum SupervisorError{
  RestartLimit,RestartPending,InvalidChildSelection,
@@ -153,6 +165,8 @@ pub struct Supervisor<'a>{
  // time. Other Actors remain available until their own turn.
  rolling_remaining:VecDeque<usize>,
  rolling_active:bool,
+ rolling_total:usize,
+ rolling_published:usize,
  // Once a multi-child restart partially fails, never falsely report
  // a healthy tree on future polls. Host must rebuild/stop this tree.
  terminal:Option<SupervisorError>,
@@ -170,7 +184,8 @@ impl<'a> Supervisor<'a>{
   Self{runtime,children:Vec::new(),history:VecDeque::new(),
    max_restarts,window:within,strategy,terminal:None,stopped:false,
    exit_tx,exit_rx,pending_batch:None,
-   rolling_remaining:VecDeque::new(),rolling_active:false}
+   rolling_remaining:VecDeque::new(),rolling_active:false,
+   rolling_total:0,rolling_published:0}
  }
  pub fn strategy(&self)->RestartStrategy{self.strategy}
  /// Panic-isolated initial construction, with a typed supervisor error.
@@ -324,6 +339,8 @@ impl<'a> Supervisor<'a>{
   }
   self.rolling_remaining=children[1..].iter().copied().collect();
   self.rolling_active=true;
+  self.rolling_total=count;
+  self.rolling_published=0;
   self.pending_batch=Some(RestartBatch{
    affected:vec![children[0]],replace:vec![children[0]],began:now,
   });
@@ -334,6 +351,24 @@ impl<'a> Supervisor<'a>{
  /// in flight (including its last child's quiescence barrier).
  pub fn sequential_restart_pending(&self)->bool{
   self.rolling_active
+ }
+ /// Snapshot of the current sequential manual rollout for orchestration
+ /// and UI. Never treat this as a migration/health success certificate:
+ /// only publication and old-Actor quiescence are counted here.
+ pub fn sequential_restart_progress(&self)
+  ->Option<SequentialRestartProgress>{
+  if !self.rolling_active{return None;}
+  let batch=self.pending_batch.as_ref()?;
+  let active_child=*batch.affected.first()?;
+  let awaiting_quiescence=batch.affected.iter()
+   .any(|&id|!self.children[id].is_quiescent());
+  Some(SequentialRestartProgress{
+   total:self.rolling_total,
+   published:self.rolling_published,
+   active_child,
+   remaining_after_active:self.rolling_remaining.len(),
+   awaiting_quiescence,
+  })
  }
  /// Invoke periodically from a management loop after a restartable exit.
  /// - OneForOne: each failed child restarts in place.
@@ -395,6 +430,8 @@ impl<'a> Supervisor<'a>{
     self.terminal=Some(error);
     self.rolling_remaining.clear();
     self.rolling_active=false;
+    self.rolling_total=0;
+    self.rolling_published=0;
     // A partially completed restart may have published new Actors.
     // Seal every child admission on a terminal batch failure.
     for child in self.children.iter().rev(){child.close();}
@@ -404,6 +441,7 @@ impl<'a> Supervisor<'a>{
    restarted+=1;
   }
   if self.rolling_active{
+   self.rolling_published+=restarted;
    if let Some(next)=self.rolling_remaining.pop_front(){
     // Publish step N before touching step N+1. Its still-current
     // sibling remains fully addressable until this exact point.
@@ -436,6 +474,8 @@ impl<'a> Supervisor<'a>{
   self.pending_batch=None;
   self.rolling_remaining.clear();
   self.rolling_active=false;
+  self.rolling_total=0;
+  self.rolling_published=0;
   for child in self.children.iter().rev(){child.close();}
  }
  pub fn is_stopped(&self)->bool{self.stopped}
@@ -497,6 +537,33 @@ mod tests{
   assert_eq!(address.id(),original,
    "administrative graceful close must not trigger Permanent restart");
   supervisor.shutdown();
+ }
+ #[test]
+ fn sequential_restart_progress_tracks_quiescence_and_publications(){
+  let runtime=Runtime::new(1,1).unwrap();
+  let mut sup=Supervisor::new(&runtime,4,Duration::from_secs(10));
+  for _ in 0..3{
+   sup.add(2,||move|_:(),_:&ActorContext|ActorDecision::Continue)
+    .unwrap();
+  }
+  assert_eq!(sup.sequential_restart_progress(),None);
+  assert_eq!(sup.request_sequential_restart_children(&[2,0]),Ok(2));
+  let first=sup.sequential_restart_progress().unwrap();
+  assert_eq!(first.total,2);
+  assert_eq!(first.published,0);
+  assert_eq!(first.active_child,2);
+  assert_eq!(first.remaining_after_active,1);
+  let deadline=Instant::now()+Duration::from_secs(4);
+  assert_eq!(sup.poll(),Ok(1));
+  assert_eq!(sup.sequential_restart_progress().unwrap().published,1);
+  assert_eq!(sup.sequential_restart_progress().unwrap().active_child,0);
+  while sup.sequential_restart_pending(){
+   let _=sup.poll().unwrap();
+   assert!(Instant::now()<deadline);
+   thread::yield_now();
+  }
+  assert_eq!(sup.sequential_restart_progress(),None);
+  sup.shutdown();
  }
  #[test]
  fn selected_sequential_rollout_preserves_unselected_actor_addresses(){
