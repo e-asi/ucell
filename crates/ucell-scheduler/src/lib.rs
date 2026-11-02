@@ -148,13 +148,17 @@ fn worker_loop(
       threads[id].unpark();
      }
     }
-    Ok(_)=>drop(task),
+    Ok(_)=>{
+     // Native task destructors can also panic. Isolate teardown
+     // from the shared worker thread, without holding any locks.
+     let _=catch_unwind(AssertUnwindSafe(||drop(task)));
+    }
     Err(payload)=>{
      // The panic payload can own guest native destructors and even
      // re-enter SchedulerHandle::enqueue. No internal mutex held.
      // Keep the task Arc pinned until the payload is disposed.
-     drop(payload);
-     drop(task);
+     let _=catch_unwind(AssertUnwindSafe(||drop(payload)));
+     let _=catch_unwind(AssertUnwindSafe(||drop(task)));
     }
    }
   }else{
@@ -258,6 +262,41 @@ mod tests{
    }
    std::panic::panic_any(Reenter(self.0.clone(),Arc::clone(&self.1)));
   }
+ }
+ struct PanicInPayloadDrop(Arc<AtomicUsize>);
+ impl Drop for PanicInPayloadDrop{
+  fn drop(&mut self){
+   self.0.fetch_add(1,Ordering::SeqCst);
+   panic!("malicious guest panic payload destructor");
+  }
+ }
+ struct PanicDuringPanicCleanup(Arc<AtomicUsize>);
+ impl Runnable for PanicDuringPanicCleanup{
+  fn run(&self,_budget:usize)->bool{
+   std::panic::panic_any(PanicInPayloadDrop(Arc::clone(&self.0)));
+  }
+ }
+ #[test]
+ fn worker_survives_nested_panic_in_guest_payload_destructor(){
+  let mut scheduler=Scheduler::new(1,1);
+  let handle=scheduler.handle();
+  let dropped=Arc::new(AtomicUsize::new(0));
+  let processed=Arc::new(AtomicUsize::new(0));
+  assert!(handle.enqueue(Arc::new(PanicDuringPanicCleanup(
+   Arc::clone(&dropped)))));
+  for _ in 0..16{
+   assert!(handle.enqueue(Arc::new(Counter(Arc::clone(&processed)))));
+  }
+  let deadline=Instant::now()+Duration::from_secs(5);
+  while processed.load(Ordering::SeqCst)<16||
+   dropped.load(Ordering::SeqCst)<1{
+   assert!(Instant::now()<deadline,
+    "scheduler worker terminated in nested panic cleanup");
+   thread::yield_now();
+  }
+  scheduler.shutdown();
+  assert_eq!(processed.load(Ordering::SeqCst),16);
+  assert_eq!(dropped.load(Ordering::SeqCst),1);
  }
  #[test]
  fn worker_survives_runnable_panic_and_processes_subsequent_work(){
