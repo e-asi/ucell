@@ -14,7 +14,7 @@ use std::sync::{Mutex,MutexGuard};
 use std::time::Duration;
 use postgres::{Client,Row};
 use ucell_inbox::{
- ActiveSegment,ActorKey,CheckpointAnchor,Error,
+ ActiveSegment,ActorKey,RequestKey,CheckpointAnchor,Error,
  JournalHead,OwnerEpoch,OwnerEpochAuthority,SegmentAuthority
 };
 
@@ -67,6 +67,20 @@ fn segment(row:Row,owner:OwnerEpoch)->Result<ActiveSegment,Error>{
  };
  record.validate()?;
  Ok(record)
+}
+
+/// Same-database Effect result. For an existing request, the database
+/// returns the identical committed response without executing the SQL
+/// callback a second time, even after a new owner claims a higher epoch.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum SqlOnceResult{
+ Executed(Vec<u8>),
+ Replayed(Vec<u8>),
+}
+impl SqlOnceResult{
+ pub fn response(&self)->&[u8]{
+  match self{Self::Executed(bytes)|Self::Replayed(bytes)=>bytes}
+ }
 }
 
 /// One synchronous PostgreSQL connection shared behind a small mutex.
@@ -227,6 +241,68 @@ impl PgAuthority{
   if !still_current{return Err(Error::Fenced);}
   transaction.commit().map_err(db)?;
   Ok(result)
+ }
+
+ /// Perform a same-PostgreSQL business operation once per stable
+ /// (ActorKey, request_id), across ANY owner-epoch transition.
+ ///
+ /// The original SQL mutations, immutable fingerprint/release ID and
+ /// complete response bytes commit in the SAME PostgreSQL transaction
+ /// as the existing owner-row fence. If commit acknowledgement is lost,
+ /// a later current owner reads the saved response and NEVER invokes
+ /// the callback again. No external I/O is allowed in the callback.
+ ///
+ /// Request IDs and fingerprints MUST come from authenticated Actor
+ /// ingress, not arbitrary untrusted business identifiers. There is
+ /// no automatic ledger eviction, cross-provider atomicity, or retry
+ /// of a possibly-running out-of-transaction native Effect.
+ pub fn execute_once_sql<F>(
+  &self,owner:OwnerEpoch,key:RequestKey,
+  release_id:[u8;32],fingerprint:[u8;32],effect:F
+ )->Result<SqlOnceResult,Error>
+ where F:FnOnce(&mut postgres::Transaction<'_>)->Result<Vec<u8>,Error>{
+  if key.actor!=owner.actor||key.request_id==0||
+     release_id==[0;32]||fingerprint==[0;32]{
+   return Err(Error::Invalid);
+  }
+  let (actor,incarnation)=identity(key.actor)?;
+  let request=key.request_id.to_le_bytes().to_vec();
+  let release=release_id.to_vec();
+  let digest=fingerprint.to_vec();
+  self.with_fenced_sql(owner,|transaction|{
+   let previous=transaction.query_opt(
+    "SELECT release_id,fingerprint,response
+     FROM ucell_actor_effect_once
+     WHERE actor_id=$1 AND incarnation=$2 AND request_id=$3
+     FOR UPDATE",
+    &[&actor,&incarnation,&request]
+   ).map_err(db)?;
+   if let Some(row)=previous{
+    let old_release:Vec<u8>=row.try_get("release_id").map_err(db)?;
+    let old_fingerprint:Vec<u8>=row.try_get("fingerprint").map_err(db)?;
+    if old_release!=release||old_fingerprint!=digest{
+     return Err(Error::Conflict);
+    }
+    let response:Vec<u8>=row.try_get("response").map_err(db)?;
+    if response.len()>1024*1024{return Err(Error::Corrupt);}
+    return Ok(SqlOnceResult::Replayed(response));
+   }
+   // The idempotency row is inserted ONLY if the Effect callback
+   // succeeds. An error rolls back both business SQL and the row.
+   // The outer with_fenced_sql checks lease validity once more
+   // AFTER the callback and BEFORE committing the transaction.
+   let response=effect(transaction)?;
+   if response.len()>1024*1024{return Err(Error::Capacity);}
+   let inserted=transaction.execute(
+    "INSERT INTO ucell_actor_effect_once
+      (actor_id,incarnation,request_id,release_id,fingerprint,response)
+     VALUES($1,$2,$3,$4,$5,$6)
+     ON CONFLICT DO NOTHING",
+    &[&actor,&incarnation,&request,&release,&digest,&response]
+   ).map_err(db)?;
+   if inserted!=1{return Err(Error::Conflict);}
+   Ok(SqlOnceResult::Executed(response))
+  })
  }
 
  /// Voluntarily expire the lease. This is NOT a substitute for
