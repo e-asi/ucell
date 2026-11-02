@@ -12,6 +12,8 @@ pub mod owner_fence;
 pub use owner_fence::{OwnerEpoch,OwnerEpochAuthority,OwnerFence};
 pub mod segmented;
 pub use segmented::{ActiveSegment,SegmentAuthority};
+pub mod tail_recovery;
+pub use tail_recovery::{TailAudit,TailStatus,TailTransition};
 use std::sync::{Arc,Mutex,MutexGuard};
 use sha2::{Digest,Sha256};
 use fs2::FileExt;
@@ -197,6 +199,96 @@ impl DurableInbox{
   let fence=OwnerFence::new(owner,authority.clone())?;
   inbox.with_owner_fence(fence)?
    .with_segment_authority(authority)
+ }
+ /// Forensic, read-only inspection of a local source segment whose
+ /// fsynced tail may be ahead of the external authoritative exact
+ /// head after a lost/ambiguous CAS acknowledgement. Both whole-file
+ /// validation and authority recheck occur under an exclusive OS file
+ /// lock. Inspection NEVER publishes, truncates, or re-executes.
+ pub fn inspect_authoritative_tail<A>(
+  owner:OwnerEpoch,authority:&A
+ )->Result<TailAudit,Error>
+ where A:SegmentAuthority{
+  let (inbox,_record,report)=
+   Self::forensic_source(owner,authority)?;
+  drop(inbox);
+  Ok(report)
+ }
+ /// EXPLICIT operator-controlled adoption of exactly ONE complete
+ /// unacknowledged journal transition. Requires a live, independently
+ /// verified owner and an approval callback that reviews the forensic
+ /// phase/key and authorizes only bookkeeping reconciliation.
+ ///
+ /// No external Effect is re-run. IntentLogged remains Uncertain,
+ /// committed bytes are retained. The local file remains locked from
+ /// inspection through sync_all and the authoritative CAS. If the
+ /// response to CAS is ambiguous, do not guess: retry inspection with
+ /// a fresh owner/authority decision. Never discard an orphan tail.
+ pub fn adopt_single_tail_from_authority<A,F>(
+  owner:OwnerEpoch,authority:Arc<A>,approve:F
+ )->Result<Self,Error>
+ where A:SegmentAuthority+'static,
+       F:FnOnce(&TailAudit)->Result<(),Error>{
+  let (mut source,record,report)=
+   Self::forensic_source(owner,authority.as_ref())?;
+  match report.status{
+   TailStatus::Aligned=>{
+    drop(source);
+    return Self::open_latest_from_authority(owner,authority);
+   }
+   TailStatus::UnanchoredTail if report.unanchored_records==1&&
+    report.local.sequence==report.expected.sequence.checked_add(1)
+     .ok_or(Error::Capacity)?=>{}
+   _=>return Err(Error::Rollback),
+  }
+  approve(&report)?;
+  // No fallible external work may occur between the authoritative
+  // CAS success and returning a freshly reopened, bound writer.
+  // A failed/ambiguous CAS never authorizes the orphan locally.
+  {
+   let mut state=lock(&source.inner);
+   state.file.sync_all()?;
+  }
+  authority.verify_current(owner)?;
+  let still=authority.current_segment(owner)?;
+  if still!=record{return Err(Error::Fenced);}
+  authority.publish_head(
+   owner,record.generation,report.expected,report.local
+  )?;
+  drop(source);
+  Self::open_latest_from_authority(owner,authority)
+ }
+ fn forensic_source<A>(
+  owner:OwnerEpoch,authority:&A
+ )->Result<(Self,ActiveSegment,TailAudit),Error>
+ where A:SegmentAuthority{
+  owner.validate()?;
+  authority.verify_current(owner)?;
+  let record=authority.current_segment(owner)?;
+  record.validate()?;
+  if record.owner!=owner||record.exact_head.is_none(){
+   return Err(Error::Fenced);
+  }
+  // Open WITHOUT authority's final floor, but never without the
+  // checkpoint's own authenticated base: the objective here is to
+  // classify a divergent/behind/extra tail rather than accept it.
+  let baseline=if record.is_legacy_genesis(){None}else{
+   Some(record.anchor)
+  };
+  let source=Self::open_internal(
+   &record.path,record.anchor.source_sequence,baseline,false
+  )?;
+  let report={
+   let mut state=lock(&source.inner);
+   state.file.seek(SeekFrom::Start(0))?;
+   let mut bytes=Vec::new();
+   state.file.read_to_end(&mut bytes)?;
+   tail_recovery::audit(&bytes,&record)?
+  };
+  authority.verify_current(owner)?;
+  let observed=authority.current_segment(owner)?;
+  if observed!=record{return Err(Error::Fenced);}
+  Ok((source,record,report))
  }
  fn open_internal(
   path:&Path,min_sequence:u64,
