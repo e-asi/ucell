@@ -194,8 +194,28 @@ impl Scanner{
      }else{self.expr(left,false);}
      return rhs;
     }
-    self.expr(left,false);self.expr(right,false);
-    if matches!(operator.as_str(),"=="|"!="|"<"|">"|"<="|">="|"&&"|"||"){
+    if operator=="&&"||operator=="||"{
+     // Constant LHS determines reachability for true short-circuit
+     // evaluation. Do not claim a move happened inside an RHS that
+     // cannot execute. Dynamic LHS is conservatively assumed to run
+     // the RHS, preserving safe move diagnostics.
+     fn constant(expr:&Expr)->Option<bool>{
+      match expr{
+       Expr::Boolean(value)=>Some(*value),
+       Expr::Group(inner)=>constant(inner),
+       _=>None,
+      }
+     }
+     self.expr(left,false);
+     let skipped=matches!(constant(left),Some(false))&&operator=="&&"||
+      matches!(constant(left),Some(true))&&operator=="||";
+     if !skipped{self.expr(right,false);}
+     return Kind::Copy;
+    }
+    let lhs=self.expr(left,false);
+    let rhs=self.expr(right,false);
+    if matches!(operator.as_str(),"=="|"!="|"<"|">"|"<="|">=")||
+       lhs==Kind::Copy&&rhs==Kind::Copy{
      Kind::Copy
     }else{Kind::Owned}
    }
@@ -404,6 +424,29 @@ pub fn check(program:&Program)->Vec<Diagnostic>{
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn constant_short_circuit_does_not_move_unreachable_rhs_inputs(){
+  for literal in ["false&&consume(value)","true||consume(value)"]{
+   let src=format!(
+    "fn main(){{let value:String=\"hello\";let ready:bool={literal};consume(value);}}");
+   let ast=parse(&src).unwrap();
+   assert!(!check(&ast).iter().any(|d|d.code=="UseAfterMove"),
+    "RHS is unreachable: {literal}");
+  }
+  for literal in ["true&&consume(value)","false||consume(value)"]{
+   let src=format!(
+    "fn main(){{let value:String=\"hello\";let ready:bool={literal};consume(value);}}");
+   let ast=parse(&src).unwrap();
+   assert!(check(&ast).iter().any(|d|d.code=="UseAfterMove"),
+    "RHS is reachable: {literal}");
+  }
+ }
+ #[test]
+ fn scalar_binary_expressions_remain_copy_values(){
+  let ast=parse(r#"fn main(){let total=1+2;consume(total);consume(total);}"#)
+   .unwrap();
+  assert!(!check(&ast).iter().any(|d|d.code=="UseAfterMove"));
+ }
  #[test]
  fn cannot_move_or_replace_local_while_a_live_reference_borrows_it(){
   for source in [
