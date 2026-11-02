@@ -352,9 +352,9 @@ impl Lower<'_>{
       return fail("tagged if false branch must terminate");
      }
      self.locals=original;
-     // All paths already returned; unreachable statements after
-     // an if must not be silently accepted.
-     return Ok(());
+     // Both branches must terminate. Do not return from the
+     // statement LIST here: the next statement, if any, must trip
+     // the unreachable-statement guard instead of disappearing.
     }
     Statement::Block(inner)=>self.statements(inner)?,
     _=>return fail("tagged MIR only supports typed let, return and exhaustive if"),
@@ -522,6 +522,11 @@ mod tests{
   assert_eq!(functions.len(),2);
   assert!(functions[1].blocks.iter().flat_map(|b|&b.operations).any(|o|
    matches!(o,Op::Make{variant:Variant::None,payload:None,..})));
+ }
+ #[test]
+ fn unreachable_code_after_exhaustive_tagged_if_is_rejected(){
+  let src="fn main()->Option<i64>{if true{return Some(1);}else{return None();}return Some(2);}";
+  assert!(lower(&parse(src).unwrap()).is_err());
  }
  #[test]
  fn mismatch_or_unsupported_expression_fails_closed(){
