@@ -1,0 +1,79 @@
+# ucell 核心开发路线（2026-11-02 调整版）
+
+分支：`feature/runtime-s0`。目标：实现一门具备 Erlang 式轻量 Actor、高并发、监督、代码热更新能力，并拥有现代静态类型和 LLVM 原生编译的新语言。
+
+## 约束与架构边界
+
+1. **语言核心绝不依赖 SQL / PostgreSQL / 远端数据库 / 外部权威租约。**
+   默认单进程 Actor、消息传递和热更新在本地独立完成。任何数据库只是未来的可选标准库驱动。
+2. 不以强持久化 Actor 为默认模型；磁盘日志、集群一致性及网络容错不阻塞核心编译器/运行时演进。
+3. 原生可执行代码版本不可就地覆盖，必须以显式 CodeImage/ABI/版本身份加载、保留和回收。迁移失败必须保留旧 Actor 状态与旧代码的可用性。
+4. 以严格类型检查、确定性编译、内存安全和消息一致性为性能优化前提；不通过牺牲正确性获取单点 benchmark QPS。
+5. 当前阶段按要求**只实现源码并补测试用例，不执行编译、CI 或性能基准**。这不代表功能已经验收；进入稳定里程碑后必须完整执行。
+
+## 优先级 P0 — 编译器与语言完整性
+
+- [x] .cer UTF-8 词法分析，数字字面量，标识符与注释（当前原型）
+- [x] AST：函数、Actor、状态字段、if/while、有限标量 match、async/await（当前原型）
+- [x] HIR 基础类型检查、模式匹配穷尽性、所有权/effect 早期诊断
+- [x] 本次：非 unit 函数全路径 return 证明，checked 2/8/10/16 进制常量及坏字面量拒绝
+- [ ] 函数级声明泛型、泛型参数/约束、单态化或共享字典的明确 ABI 设计与实现
+- [ ] 结构体/枚举/Result/Option、解构模式、错误传播 `?` 的 HIR→MIR→LLVM 全链打通
+- [ ] module/import、公开导出、文件级符号解析、跨模块循环依赖诊断、增量编译
+- [ ] 借用/生命周期/跨 await 的严格所有权验证（当前仍是保守 AST 扫描）
+- [ ] 完整控制流 MIR、异常和错误返回、类型特化与 LLVM 原生代码生成
+- [ ] 稳定诊断 span、错误恢复、覆盖所有负例的编译器回归测试
+
+验收：可实际编译执行多文件 .cer；泛型和 Result<T,E> 跨函数正确；类型错误含来源位置；生成原生 LLVM 代码而非强制运行解释器。
+
+## 优先级 P1 — Actor 与高并发 Runtime
+
+- [x] M:N work-stealing 线程调度、每 Actor 唯一执行 token、bounded mailbox
+- [x] 监督策略、退出监视、tag-indexed selective receive（现为源码原型）
+- [x] 本次：`ucell-mailbox` 从全局 BTreeMap 改为双链全局 FIFO + 标签索引，常见发送/按标签/按最早接收预期 O(1)
+- [ ] Actor 分层优先级与公平调度、选择性接收的编译器模式规则、减少邮箱锁竞争
+- [ ] 运行时抢占/预算检查、长原生调用隔离、suspend/resume 与取消的资源清理
+- [ ] 事件驱动异步 I/O：Windows IOCP / Linux io_uring 或 epoll，背压与 socket 所有权
+- [ ] Arena/对象池/region/引用共享消息、跨 Actor 所有权和内存安全的完整保证
+- [ ] 监督树规模化与 actor 生命周期、内存泄漏/竞态的可重复并发测试
+
+验收：Actor 唯一消费与无唤醒丢失；大量 Actor 的内存上界、负载均衡、选择性接收 FIFO 正确性，跨 Linux/Windows 的真实 I/O 验证。
+
+## 优先级 P2 — 单文件产物和热更新
+
+- [x] 原型：签名 ARB、版本化 CodeImage、原生动态库装载、版本持有
+- [x] 原型：Actor 状态快照、版本号绑定、邮件箱串行迁移和 old image 保留
+- [ ] 明确定义单文件构建：本机原生 code + schema + stdlib 元数据 + 资源的完整签名包
+- [ ] 常量时间新入口选择与旧帧留存，禁止悬挂函数地址和未结束回调提前释放
+- [ ] Shadow state 验证→切换→回退的事务化时序；已启动 continuation 的安全生命周期
+- [ ] Actor 状态升级、兼容规则和热迁移失败回退；迁移期间消息有序性
+- [ ] Windows DLL 占用缓存、Linux dlopen/dlmopen 限制与依赖库隔离的跨平台验收
+
+验收：不中断其他 Actor 热升级；保留旧执行帧，卸载时无悬挂指针；迁移失败不损坏旧状态。
+
+## 优先级 P3 — 性能
+
+- [ ] 减少跨 Actor 消息拷贝，零拷贝/引用不可变缓冲与小对象内联
+- [ ] 热点调度器和邮箱预分配、缓存局部性、原子操作和公平性优化
+- [ ] 高效函数 ABI、inlining、escape analysis、专用内存分配器策略
+- [ ] LLVM 优化等级与 LTO/PGO、原生编码 vs 异步状态机成本
+- [ ] 分场景基准：1/10/100 万 Actor、消息吞吐、p50/p99、内存、热更新时间
+
+验收：固定环境、可复现 benchmark；每项改动有安全回归和跨平台性能证据，避免仅优化 hello world。
+
+## 优先级 P4 — 标准库与生态
+
+- [ ] 集合、字符串、数值、时间、任务与结果处理
+- [ ] 文件系统与 I/O、TCP/UDP/TLS、HTTP、WebSocket 与异步网络接口
+- [ ] FFI/C ABI/NIF/Port、多平台加载、panic/error 边界
+- [ ] 标准包管理、模块缓存、依赖锁文件和源码映射
+- [ ] 数据库只作为**可选库/驱动**，禁止反向侵入 Actor runtime 和基础语言工具链
+
+验收：跨平台标准库、清晰资源所有权、错误语义、可安装发布及稳定 API。
+
+## 本次方向调整的具体变更
+
+- 已从分支删除 `crates/ucell-postgres-authority` 和 `crates/ucell-provider-sql` 两个纯 SQL 集成 crate 及对应 SQL 文档。
+- 未删除可独立工作的 `ucell-runtime`、`ucell-scheduler`、`ucell-mailbox`、`ucell-app`、`ucell-code-lifetime` 等语言核心 crate。
+- 之前实现的强持久化 inbox / owner-fence 等可选代码暂保留为孤立实验性子系统，**暂停其产品化**，不再把数据库或集群恢复前置到主线。
+- 当前开发检查点以本文和 `docs/CHECKPOINT.md` 为准；旧 Git commit 保留作为审计历史，但不决定未来优先级。
