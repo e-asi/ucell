@@ -62,6 +62,7 @@ fn inspect_stmt(stmt:&Statement,context:Context,diags:&mut Vec<Diagnostic>){
    }
    inspect_expr(condition,context,diags);inspect_body(body,context,diags);
   }
+  Statement::Break|Statement::Continue=>{},
   Statement::Match{scrutinee,arms}=>{
    inspect_expr(scrutinee,context,diags);
    // Every arm is traversed: an unreachable/effectful arm cannot
