@@ -268,6 +268,64 @@ impl DurableInbox{
   drop(source);
   Self::open_latest_from_authority(owner,authority)
  }
+ /// Complete, page-by-page review of a LONG orphan suffix (>256).
+ /// Every page MUST be approved while the SAME original OS file lock
+ /// is held. No intermediate page is published to SegmentAuthority:
+ /// either ALL records are adopted with ONE guarded external CAS, or
+ /// the external exact head remains unchanged.
+ ///
+ /// The caller must arrange lease renewal through its Host supervisor:
+ /// a human review that outlives the owner lease fails closed. The
+ /// approval callback MUST NOT call back into this inbox (lock held).
+ /// Neither this API nor the reviewer executes external Effects.
+ pub fn adopt_paged_tail_from_authority<A,F>(
+  owner:OwnerEpoch,authority:Arc<A>,page_size:usize,
+  mut approve:F
+ )->Result<Self,Error>
+ where A:SegmentAuthority+'static,
+       F:FnMut(&TailAudit,&[TailTransition])->Result<(),Error>{
+  if page_size==0||page_size>tail_recovery::MAX_REVIEW_RECORDS{
+   return Err(Error::Invalid);
+  }
+  let (source,record,report)=
+   Self::forensic_source(owner,authority.as_ref())?;
+  if report.status!=TailStatus::UnanchoredTail||
+     report.unanchored_records<=tail_recovery::MAX_REVIEW_RECORDS{
+   return Err(Error::Unresolved);
+  }
+  // Source was locked by forensic_source. A second full scan validates
+  // and streams ALL records in bounded groups. No partial CAS allowed.
+  let reviewed={
+   let mut state=lock(&source.inner);
+   state.file.seek(SeekFrom::Start(0))?;
+   let mut bytes=Vec::new();
+   state.file.read_to_end(&mut bytes)?;
+   let approved=tail_recovery::review_paged(
+    &bytes,&record,page_size,|page|approve(&report,page)
+   )?;
+   if approved!=report{return Err(Error::Rollback);}
+   state.file.sync_all()?;
+   approved
+  };
+  let count=u64::try_from(reviewed.unanchored_records)
+   .map_err(|_|Error::Capacity)?;
+  if count<=tail_recovery::MAX_REVIEW_RECORDS as u64||
+     reviewed.expected.sequence.checked_add(count)!=
+      Some(reviewed.local.sequence){
+   return Err(Error::Rollback);
+  }
+  authority.verify_current(owner)?;
+  if authority.current_segment(owner)?!=record{
+   return Err(Error::Fenced);
+  }
+  authority.publish_reconciled_long_tail(
+   owner,record.generation,reviewed.expected,reviewed.local,count
+  )?;
+  drop(source);
+  // CAS may have committed before a crash/connection loss: only
+  // externally selected exact-head recovery can return a writer.
+  Self::open_latest_from_authority(owner,authority)
+ }
  /// EXPLICIT operator-controlled adoption of exactly ONE complete
  /// unacknowledged journal transition. Requires a live, independently
  /// verified owner and an approval callback that reviews the forensic
