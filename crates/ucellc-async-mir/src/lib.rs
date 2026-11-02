@@ -3,7 +3,7 @@
 //! become frame operands. Unsupported syntax is rejected before codegen.
 use std::collections::{HashMap,HashSet};
 use sha2::{Digest,Sha256};
-use ucellc_parser::{Expr,Function,Statement};
+use ucellc_parser::{Expr,Function,Statement,MatchArm,Pattern};
 use ucellc_continuation::{lower as lower_continuation,FrameType,ContinuationPlan};
 
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -150,6 +150,69 @@ impl Lower<'_>{
   Ok(Action::Assign{slot,value:expression})
  }
 }
+/// Compile a finite `match` into the already verified Conditional
+/// action tree. The scrutinee must be a pure typed scalar expression:
+/// native calls, borrowed Actor state and nested awaits fail closed.
+fn match_actions(
+ lower:&Lower<'_>,scrutinee:&Expr,arms:&[MatchArm],depth:usize
+)->Result<Vec<Action>>{
+ if depth>32{return fail("async match nesting exceeds 32");}
+ if arms.is_empty(){return fail("async match requires an arm");}
+ let subject=lower.expr(scrutinee,None)?;
+ if !matches!(subject.ty,FrameType::I64|FrameType::U64|FrameType::Bool){
+  return fail("async match requires a numeric or boolean frame scalar");
+ }
+ let mut bools=HashSet::new();let mut numbers=HashSet::new();
+ let mut choices=Vec::new();let mut otherwise=None;
+ for (index,arm) in arms.iter().enumerate(){
+  if otherwise.is_some(){return fail("async match arm after wildcard");}
+  let body=branch_actions(lower,&arm.body,depth+1)?;
+  let pattern=match arm.pattern{
+   Pattern::Wildcard=>{
+    if index+1!=arms.len(){return fail("async wildcard must be last");}
+    otherwise=Some(body);continue;
+   }
+   Pattern::Bool(v)=>{
+    if subject.ty!=FrameType::Bool{return fail("boolean match pattern type mismatch");}
+    if !bools.insert(v){return fail("duplicate boolean match pattern");}
+    Expression::Bool(v)
+   }
+   Pattern::Integer(n)=>{
+    if !matches!(subject.ty,FrameType::I64|FrameType::U64)||
+       (subject.ty==FrameType::U64&&n<0){
+     return fail("async integer match pattern type mismatch");
+    }
+    if !numbers.insert(n){return fail("duplicate async integer pattern");}
+    if subject.ty==FrameType::U64{
+     Expression::U64(n as u64)
+    }else{Expression::I64(n)}
+   }
+  };
+  let condition=TypedExpr{ty:FrameType::Bool,
+   expression:Expression::Binary{
+    operator:"==".into(),
+    left:Box::new(subject.expression.clone()),
+    right:Box::new(pattern),
+   }
+  };
+  choices.push((condition,body));
+ }
+ // A bool with both literals is exhaustive; the remaining branch
+ // after the first match can safely execute the final arm. Integer
+ // dispatch MUST have a wildcard to avoid silent missing cases.
+ let mut tail=if let Some(fallback)=otherwise{fallback}else{
+  if subject.ty!=FrameType::Bool||bools.len()!=2{
+   return fail("nonexhaustive async match requires a wildcard");
+  }
+  choices.pop().ok_or_else(||Error("empty boolean match".into()))?.1
+ };
+ for (condition,when_true) in choices.into_iter().rev(){
+  tail=vec![Action::Conditional{
+   condition,when_true,when_false:tail
+  }];
+ }
+ Ok(tail)
+}
 /// Only finite, non-suspending branches writing already initialized
 /// frame slots are lowered. No new local, await, return or loop.
 fn branch_actions(lower:&Lower<'_>,body:&[Statement],depth:usize)->Result<Vec<Action>>{
@@ -172,7 +235,10 @@ fn branch_actions(lower:&Lower<'_>,body:&[Statement],depth:usize)->Result<Vec<Ac
     });
    }
    Statement::Block(body)=>out.extend(branch_actions(lower,body,depth+1)?),
-   _=>return fail("async if supports only initialized assignments and nested finite if"),
+   Statement::Match{scrutinee,arms}=>out.extend(
+    match_actions(lower,scrutinee,arms,depth+1)?
+   ),
+   _=>return fail("async branch supports only finite initialized assignments and nested if/match"),
   }
  }
  Ok(out)
@@ -233,6 +299,9 @@ pub fn lower_plan(plan:&ContinuationPlan)->Result<FunctionMir>{
      });
     }
     Statement::Block(body)=>actions.extend(branch_actions(&lower,body,1)?),
+    Statement::Match{scrutinee,arms}=>actions.extend(
+     match_actions(&lower,scrutinee,arms,1)?
+    ),
     Statement::Expr(_)=>return fail(
      "async MIR has no effectful plain expression except assignment or await"
     ),
