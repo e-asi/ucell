@@ -258,19 +258,45 @@ fn actor_arb_sign(args:&[String])->Result<(),String>{
  if version==0{return Err("Actor version must be positive".into());}
  let root=Path::new(env!("CARGO_MANIFEST_DIR"))
   .join("../..").canonicalize().map_err(|e|e.to_string())?;
- let schema=match args[5].as_str(){
-  "sync"=>ucellc_actor::llvm_guest::generate(
-   &ast,actor,version,&root
-  ).map_err(|e|e.0)?.generated.schema,
-  "hybrid"=>ucellc_actor::hybrid_llvm::generate(
-   &ast,actor,version,&root
-  ).map_err(|e|e.0)?.generated.schema,
+ // Recompute the authoritative compiler metadata from EXACT source,
+ // not from potentially stale or swapped generated sidecars.
+ let (schema,expected)=match args[5].as_str(){
+  "sync"=>{
+   let result=ucellc_actor::llvm_guest::generate(
+    &ast,actor,version,&root
+   ).map_err(|e|e.0)?;
+   let expected=ucellc_packager::ExpectedGeneratedMetadata{
+    message_catalog:Some(result.generated.message_catalog),
+    initial_state:Some(result.generated.initial_state),
+    ..Default::default()
+   };
+   (result.generated.schema,expected)
+  }
+  "hybrid"=>{
+   let result=ucellc_actor::hybrid_llvm::generate(
+    &ast,actor,version,&root
+   ).map_err(|e|e.0)?;
+   let expected=ucellc_packager::ExpectedGeneratedMetadata{
+    message_catalog:Some(result.generated.message_catalog),
+    initial_state:Some(result.generated.initial_state),
+    async_contract:Some(result.async_contract),
+    async_patches:result.async_patch_directory,
+    ..Default::default()
+   };
+   (result.generated.schema,expected)
+  }
   profile if profile.starts_with("async:")=>{
    let handler=profile.strip_prefix("async:").unwrap();
    if handler.is_empty(){return Err("missing async Handler".into());}
-   ucellc_native_async::actor_llvm::generate(
+   let result=ucellc_native_async::actor_llvm::generate(
     &ast,actor,handler,version,&root
-   ).map_err(|e|e.0)?.contract.schema
+   ).map_err(|e|e.0)?;
+   let expected=ucellc_packager::ExpectedGeneratedMetadata{
+    async_contract:Some(result.contract_bytes),
+    async_patch:result.state_patch_bytes,
+    ..Default::default()
+   };
+   (result.contract.schema,expected)
   }
   _=>return Err("profile must be sync, hybrid or async:HANDLER".into())
  };
@@ -314,7 +340,7 @@ fn actor_arb_sign(args:&[String])->Result<(),String>{
   ).into_bytes(),
   target:args[8].clone()
  };
- let bundle=artifacts.sign(&signer,&args[9],counter)
+ let bundle=artifacts.sign_with_expected(&expected,&signer,&args[9],counter)
   .map_err(|e|format!("signed ARB packaging: {e:?}"))?;
  // Never overwrite an already published signed release. Keep all
  // source errors before writing, then sync the immutable result.
