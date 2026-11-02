@@ -2533,3 +2533,66 @@ This milestone is NOT a verified or production-ready implementation.
   prepared native load + StateTicket CAS, ABI/security acceptance,
   PostgreSQL and filesystem fault injection, plus remaining
   complete .cer Actor/async semantics.
+
+
+## Long orphan journal tail + fenced SQL provider bridge + lease monitor (source-only)
+
+- Work continued solely on `feature/runtime-s0`, with no changes to main.
+  The requested source-first rule was preserved: no Rust compile, unit
+  test, PostgreSQL integration, CI, Windows/Linux failure-injection
+  or benchmark was run. These are committed source changes only.
+- `ucell-inbox/src/tail_recovery.rs`: all raw orphan records must
+  belong to the externally selected Actor; checkpoint-loaded entries
+  must ALSO match the owner. For suffixes >256, first validate the
+  complete hash chain and external prefix, then re-scan the same
+  locked file emitting original ordered record evidence in bounded
+  1–256-entry pages for an operator callback. Any rejected page fails
+  without externally publishing partial heads.
+- `DurableInbox::adopt_paged_tail_from_authority` requires the
+  complete review of every page, original OS lock held throughout,
+  source fsync, fresh owner+active-generation confirmation and ONE
+  external CAS of the WHOLE tail. It never truncates the file,
+  replays an IntentLogged Effect, guesses a failed provider Effect or
+  returns a writer after ambiguous CAS failure.
+- `SegmentAuthority::publish_reconciled_long_tail` defaults to
+  fail-closed for unsupported providers. `PgAuthority` supplies an
+  owner-token/generation/previous-exact-tip guarded UPDATE of the
+  final head and rollback floor, bounded by the 64 MiB source-record
+  count. Source tests cover 257 transitions in 64-record pages and
+  operator denial on page 2 without partial CAS. No power-loss test.
+- `PgAuthority::confirmed_sql_response` remains positive-only
+  evidence. New `ucell-provider-sql` `reconcile_confirmed_sql`
+  correlates original signed release ID + exact wire fingerprint +
+  stable Actor/request ID to one immutable canonical UCELRESP
+  stored inside the same PostgreSQL transactional SQL effect ledger.
+  It validates status, schema, Actor type, handler and request ID,
+  then calls `DurableWireGate::reconcile_with`; NO duplicate native
+  call or database side effect is initiated. Unknown SQL result is
+  still UNCERTAIN, not permission to retry.
+- `ucell-postgres-authority::LeaseSupervisor` is Host-polled,
+  bounded TTL and renewal interval (<= TTL/3), with epoch check and
+  permanent seal on ambiguous/failing renew. New
+  `ucell-provider-sql::GuardedSqlActor` binds the SAME
+  `Arc<PgAuthority>`, current lease monitor and strongly owner-
+  fenced `DurableWireGate` to execute a canonical successful wire
+  response once per original request within a PostgreSQL transaction,
+  or return immutable previously committed bytes. Shared Host
+  scheduler integration must still be implemented; no automatic
+  per-Actor background thread exists.
+- Added isolated PostgreSQL end-to-end optional/ignored source test
+  covering durable IntentLogged -> fenced SQL once-only -> exact
+  committed canonical reply -> original journal reconciliation and
+  replay; also pure negative tests for corrupted/mismatched response
+  and lease mock tests for normal due renewal, stale epoch and
+  terminal seal. All tests UNEXECUTED.
+- New/update docs:
+  `docs/durable-inbox-tail-recovery.md`,
+  `docs/ucell-provider-sql-reconciliation.md`,
+  `docs/implementation-status.md`.
+- OPEN: actually compiling/testing all workspace changes,
+  scheduled Host multi-Actor renewer, provider-side fencing for
+  external payments/queues/other databases, idempotent real network
+  delivery, distributed failure/race/power-loss testing, Windows
+  directory durability, segment retention, long-tail streaming I/O
+  and near-zero-pause compaction, and full general .cer Actor/async
+  control-flow transaction codegen and native binary provenance.
