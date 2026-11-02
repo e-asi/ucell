@@ -6,7 +6,7 @@ use std::collections::{BTreeMap,HashMap,HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path,PathBuf};
-use ed25519_dalek::{SigningKey,VerifyingKey};
+use ed25519_dalek::SigningKey;
 use ucell_arb::{Bundle,Entry};
 use ucell_schema::{
  Schema,Value,AsyncActorSnapshotContract,AsyncActorDirectory,
@@ -175,12 +175,112 @@ impl NativeActorArtifacts{
   // Self-check the freshly signed release, including the canonical
   // entries the Host will see. Prevent packaging drift.
   let trusted=HashMap::from([(
-   key_id.to_string(),VerifyingKey::from(key)
+   key_id.to_string(),key.verifying_key()
   )]);
   let verified=ucell_arb::verify(&bytes,&trusted,counter)?;
   if verified.bundle()!=&bundle{
    return Err(invalid("signed bundle differs from validated source"));
   }
   Ok(bytes)
+ }
+}
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use std::time::{SystemTime,UNIX_EPOCH};
+ use ucell_schema::{
+  Field,Kind,FieldPatch,PatchOp,PatchInput
+ };
+ fn make_project()->(PathBuf,NativeActorArtifacts){
+  let stamp=SystemTime::now().duration_since(UNIX_EPOCH)
+   .unwrap().as_nanos();
+  let root=std::env::temp_dir().join(format!(
+   "ucell-packager-{}-{stamp}",std::process::id()
+  ));
+  fs::create_dir(&root).unwrap();
+  let binary=root.join("bank.so");
+  fs::write(&binary,b"fake-native-test-binary").unwrap();
+  let schema=Schema{type_id:27,version:3,fields:vec![Field{
+   id:1,name:"gold".into(),kind:ucell_schema::Kind::U64,
+   default:Some(Value::U64(0))
+  }]};
+  let manifest=AsyncActorDirectory{handlers:vec![
+   AsyncActorSnapshotContract{
+    actor_type_id:27,schema_version:3,message_id:4,
+    qualified_handler:"Bank.Credit".into(),
+    state_fields:vec![(1,Kind::U64)],
+    argument_types:vec![Kind::Bool]
+   }
+  ]};
+  fs::write(root.join("actor-async-contract.bin"),
+   manifest.encode(&schema).unwrap()).unwrap();
+  let patch=AsyncStatePatchPlan{
+   actor_type_id:27,schema_version:3,message_id:4,
+   result_kind:Kind::Bool,
+   changes:vec![FieldPatch{
+    id:1,op:PatchOp::Add,input:PatchInput::SelectBool{
+     when_true:Value::U64(10),when_false:Value::U64(0)
+    }
+   }]
+  };
+  fs::write(root.join("actor-async-patches.bin"),
+   AsyncStatePatchDirectory{patches:vec![patch]}
+    .encode(&schema).unwrap()).unwrap();
+  let artifacts=NativeActorArtifacts{
+   root:root.clone(),native_file:binary,
+   module_path:"native/bank.so".into(),
+   schema,manifest:b"project=bank".to_vec(),
+   target:"x86_64-unknown-linux-gnu".into(),
+  };
+  (root,artifacts)
+ }
+ #[test]
+ fn signed_native_binary_and_v2_multi_patch_are_covered_by_one_root(){
+  let (root,project)=make_project();
+  let signing=SigningKey::from_bytes(&[77;32]);
+  let bytes=project.sign(&signing,"local",7).unwrap();
+  let trusted=HashMap::from([("local".into(),signing.verifying_key())]);
+  let verified=ucell_arb::verify(&bytes,&trusted,7).unwrap();
+  assert!(verified.bundle().entries.contains_key(
+   "native/bank.so"
+  ));
+  let meta=verified.bundle().entries.get(
+   "metadata/actor-async-patches.bin"
+  ).unwrap();
+  assert!(AsyncStatePatchDirectory::decode(
+   &meta.bytes,&project.schema
+  ).is_ok());
+  let mut tampered=bytes;
+  *tampered.last_mut().unwrap()^=1;
+  assert!(ucell_arb::verify(&tampered,&trusted,7).is_err());
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn signing_rejects_missing_contract_and_conflicting_patch_formats(){
+  let (root,project)=make_project();
+  fs::remove_file(root.join("actor-async-contract.bin")).unwrap();
+  assert!(project.collect().is_err());
+  let contract=AsyncActorDirectory{handlers:vec![
+   AsyncActorSnapshotContract{
+    actor_type_id:27,schema_version:3,message_id:4,
+    qualified_handler:"Bank.Credit".into(),
+    state_fields:vec![(1,Kind::U64)],
+    argument_types:vec![Kind::Bool]
+   }
+  ]};
+  fs::write(root.join("actor-async-contract.bin"),
+   contract.encode(&project.schema).unwrap()).unwrap();
+  let patch=AsyncStatePatchPlan{
+   actor_type_id:27,schema_version:3,message_id:4,
+   result_kind:Kind::U64,
+   changes:vec![FieldPatch{
+    id:1,op:PatchOp::Set,input:PatchInput::AsyncResult
+   }]
+  };
+  fs::write(root.join("actor-async-patch.bin"),
+   patch.encode(&project.schema).unwrap()).unwrap();
+  assert!(project.collect().is_err(),"both signed patch formats cannot coexist");
+  fs::remove_dir_all(root).unwrap();
  }
 }
