@@ -2262,3 +2262,17 @@ This milestone is NOT a verified or production-ready implementation.
   conformance, near-zero-pause rollover, .cer post-await StateTicket
   transactional mutation, ownership/async codegen acceptance and
   cross-target compilation. All S0-G9 gates remain UNVERIFIED.
+
+
+## Provider owner-epoch propagation (source-only follow-up)
+
+- Exposed `owner_epoch()` from DurableInbox, DurableWireGate,
+  DispatchedWireIntent and DurableActorRoutePump so Host-native Effect
+  adapters can forward the independent owner epoch to external providers.
+- This accessor alone does NOT verify a live lease and does NOT enforce
+  provider-side fencing. Any actual SQL/payment/queue commit must check
+  the epoch atomically in that system; full external provider adapters,
+  continuous exact head anchors and distributed leader CAS are OPEN.
+- Development stayed on feature/runtime-s0; no compilation, tests,
+  CI or benchmark were executed. Continue planned transactional
+  .cer Actor state updates after await and complete rollover acceptance.
