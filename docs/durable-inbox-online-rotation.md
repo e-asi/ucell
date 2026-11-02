@@ -245,3 +245,15 @@ message queues.
 All source tests remain unexecuted. Synchronous PostgreSQL
 replication, externally accessible durable segment storage and real
 provider-side fencing remain deployment and acceptance prerequisites.
+
+
+## Single-record orphan-tail reconciliation follow-up
+
+Source-only `DurableInbox::inspect_authoritative_tail` and
+`adopt_single_tail_from_authority` now expose an explicit, externally
+fenced read-only forensic classification and approval-gated CAS of ONE
+complete orphan transition. No automatic replay or truncation occurs.
+The `rotate_if_needed_managed` Host-polled threshold/savings guard
+avoids non-beneficial compaction loops; it neither deletes segments nor
+starts background automation. See `docs/durable-inbox-tail-recovery.md`.
+No runtime acceptance has been performed.
