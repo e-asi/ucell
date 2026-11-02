@@ -11,6 +11,7 @@ use ucell_wire::{WireEnvelope,WireRegistry};
 use crate::read_reactor::{ReadError,ReadEvent,ReadHandle};
 use crate::wire_frames::{WireDecoder,self};
 use crate::wire_routed::{RoutedWire,WireReplyPort,ReplyError};
+use crate::routed_inbox::RoutedWireInbox;
 use crate::wire_replies::ReplyStatus;
 use crate::wire_response::{WireResponseRegistry,ResponseError};
 use ucell_schema::Value;
@@ -41,6 +42,7 @@ enum Sink{
  Mailbox(ActorRef<WireEnvelope>),
  Versioned(VersionedActorRef,Arc<WireRegistry>),
  Routed(ActorRef<RoutedWire>,ReadHandle),
+ RoutedInbox(Arc<RoutedWireInbox>,ReadHandle),
  VersionedRouted(VersionedActorRef,Arc<WireRegistry>,ReadHandle,Arc<WireResponseRegistry>),
 }
 impl Sink{
@@ -57,6 +59,15 @@ impl Sink{
      SendError::Closed(message)=>SendError::Closed(message.envelope),
      SendError::RuntimeStopped(message)=>SendError::RuntimeStopped(message.envelope),
     })
+   }
+   Self::RoutedInbox(inbox,handle)=>{
+    let port=WireReplyPort::for_request(handle.clone(),connection,&frame);
+    inbox.try_push(RoutedWire{connection,envelope:frame,reply_port:port})
+     .map_err(|error|match error{
+      SendError::Full(message)=>SendError::Full(message.envelope),
+      SendError::Closed(message)=>SendError::Closed(message.envelope),
+      SendError::RuntimeStopped(message)=>SendError::RuntimeStopped(message.envelope),
+     })
    }
    Self::VersionedRouted(actor,registry,handle,responses)=>{
     let port=WireReplyPort::for_request(handle.clone(),connection,&frame);
@@ -168,6 +179,25 @@ impl WireIngress{
   if max_sessions==0||max_pending_per_connection==0{return Err(Error::Capacity);}
   Ok(Self{
    downstream:Sink::Routed(downstream,handle.clone()),handle,
+   sessions:HashMap::new(),close_pending:HashSet::new(),
+   max_sessions,max_pending:max_pending_per_connection,
+   max_connection_bytes:DEFAULT_PER_CONNECTION_BYTES,
+   max_total_bytes:DEFAULT_TOTAL_QUEUED_BYTES,queued_bytes:0,
+   max_incomplete_bytes:DEFAULT_TOTAL_INCOMPLETE_BYTES,incomplete_bytes:0,
+   partial_timeout:Duration::from_secs(10),expired_frames:0,
+   handshake_timeout:Duration::from_secs(15),expired_handshakes:0,
+  })
+ }
+ /// Push decoded same-connection requests into a bounded Host inbox,
+ /// not a Guest/Actor callback. On full, the upstream per-connection FIFO
+ /// retains the original WireEnvelope and pauses future TCP read credits.
+ pub fn new_routed_inbox(
+  handle:ReadHandle,inbox:Arc<RoutedWireInbox>,
+  max_sessions:usize,max_pending_per_connection:usize
+ )->Result<Self,Error>{
+  if max_sessions==0||max_pending_per_connection==0{return Err(Error::Capacity);}
+  Ok(Self{
+   downstream:Sink::RoutedInbox(inbox,handle.clone()),handle,
    sessions:HashMap::new(),close_pending:HashSet::new(),
    max_sessions,max_pending:max_pending_per_connection,
    max_connection_bytes:DEFAULT_PER_CONNECTION_BYTES,
