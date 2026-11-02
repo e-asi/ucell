@@ -243,7 +243,9 @@ impl DurableInbox{
    drop(source);
    return Self::open_latest_from_authority(owner,authority);
   }
-  if !report.review_complete()||
+  // Single orphan transitions use adopt_single_tail_from_authority;
+  // the batch CAS is deliberately restricted to at least two entries.
+  if report.unanchored_records<2||!report.review_complete()||
      report.local.sequence!=report.expected.sequence
       .checked_add(report.unanchored_records as u64)
       .ok_or(Error::Capacity)?{
