@@ -643,6 +643,16 @@ pub fn migrate_additive_batch(
     migrate_additive_batch_bounded(cells,target,schema,64*1024*1024)
 }
 
+/// Convenient default-bounded migration returning its exact old
+/// checkpoints for a later all-or-nothing health-gate rollback.
+/// The receipt retains old CodeImages until the caller releases it.
+pub fn migrate_additive_batch_checkpointed(
+    cells:&[&VersionedCell],target:Arc<CodeImage>,schema:Schema,
+)->Result<BatchMigrationReceipt,UpgradeError>{
+    migrate_additive_batch_checkpointed_bounded(
+        cells,target,schema,64*1024*1024
+    )
+}
 /// Like migrate_additive_batch, with a caller-specified upper bound on
 /// the total canonical byte size of prepared replacement Actor states.
 /// All candidates are rejected before publication if the budget is
@@ -778,6 +788,42 @@ mod tests {
         assert_eq!((first.revision(),second.revision()),(2,2));
         assert_eq!(receipt.rollback(&[&first,&second]),
             Err(UpgradeError::StateConflict));
+    }
+    #[test]
+    fn migration_receipt_rejects_replaced_release_even_with_same_version(){
+        let cell=VersionedCell::new(
+            Arc::new(CodeImage::new(1,[1;32],1,())),schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(3))]))
+        ).unwrap();
+        let receipt=migrate_additive_batch_checkpointed(
+            &[&cell],Arc::new(CodeImage::new(2,[2;32],2,())),schema(2)
+        ).unwrap();
+        let retired={
+            let mut inner=lock(&cell.inner);
+            std::mem::replace(
+                &mut inner.code,
+                Arc::new(CodeImage::new(2,[9;32],2,()))
+            )
+        };
+        drop(retired);
+        assert_eq!(receipt.rollback(&[&cell]),Err(UpgradeError::StateConflict));
+        assert_eq!(cell.version(),2);
+        assert_eq!(lock(&cell.inner).code.release_id,[9;32]);
+    }
+    #[test]
+    fn migration_receipt_budget_failure_does_not_change_any_actor(){
+        let cell=VersionedCell::new(
+            Arc::new(CodeImage::new(1,[1;32],1,())),schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(3))]))
+        ).unwrap();
+        assert!(matches!(
+            migrate_additive_batch_checkpointed_bounded(
+                &[&cell],Arc::new(CodeImage::new(2,[2;32],2,())),
+                schema(2),0
+            ),Err(UpgradeError::MigrationRejected)
+        ));
+        assert_eq!(cell.version(),1);
+        assert_eq!(cell.revision(),0);
     }
     #[test]
     fn migration_receipt_rejects_reordered_cells_and_intervening_turns(){
