@@ -399,3 +399,60 @@ unexecuted and not released. Actual automatic ARB packager
 inclusion, cross-platform native generation, signed multi-handler
 Effect integration, complex nested CFG transactions and crash/lease
 acceptance remain OPEN.
+
+
+## Scalar function generics — native specialization profile (source only)
+
+The compiler now accepts generic type parameter declarations on
+**synchronous top-level functions**:
+
+```cer
+fn identity<T>(value: T) -> T {
+    return value;
+}
+
+fn swap_first<A, B>(first: A, second: B) -> A {
+    return first;
+}
+
+fn main() -> i64 {
+    return identity(identity(17));
+}
+```
+
+This is a **closed-world ahead-of-time monomorphization** profile,
+not a shared runtime dictionary or a general trait system.
+The parser retains bounded type parameters (1–8, no duplicates).
+The monomorphization pass infers each concrete parameter solely
+from the typed value arguments at the call site, instantiates
+ordinary non-generic Function ASTs, substitutes all scalar parameter,
+return and local annotations, rewrites all concrete call sites and
+deduplicates identical specializations. The existing typed CFG MIR
+and LLVM backend then emits distinct native functions with exact
+`i64`, `u64` or `bool` ABI signatures. It does not call a
+runtime interpreter. The maximum generated specialization count
+per compilation unit is 256.
+
+Supported: `fn id<T>(x:T)->T`, `fn pick<A,B>(a:A,b:B)->A`,
+nested generic scalar calls, i64/u64/bool arguments inferred from
+concrete variables/literals, and reuse of identical instantiations.
+
+Not yet supported: generics on Actor handlers or async functions,
+generic aggregates, traits/constraints, explicit type arguments
+on call syntax, default type parameters, generic structs/enums,
+recursion that creates unbounded instantiations, type inference
+from only an expected return type, numeric literal inference into
+u64 without an explicitly typed variable, or generic references.
+Unsatisfied/contradictory inference and unknown non-scalar types
+are hard compile errors; no silently erased type parameters.
+Unused generic templates are not separately emitted as functions.
+
+The CLI specializes templates **before** running HIR, effect and
+ownership analyses. Standalone scalar MIR/LLVM emission also
+specializes before native lowering. Unspecialized generic Function
+ASTs are rejected by HIR/standalone MIR boundaries rather than
+treated as a concrete symbol. Source-only parser, pass and LLVM
+tests exist; no compilation or execution has been run.
+
+This is the first completed source path toward generic compilation,
+not completion of the planned general type system.
