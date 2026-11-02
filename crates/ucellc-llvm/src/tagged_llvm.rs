@@ -621,6 +621,31 @@ mod tests{
   assert!(!phi.contains("%bb"),"{phi}");
  }
  #[test]
+ fn tagged_llvm_output_is_stable_across_randomized_local_maps(){
+  let ast=parse(r#"
+   fn main()->Option<i64>{
+    let cherry:i64=2;
+    let banana:i64=3;
+    let apple:i64=4;
+    if true{
+     cherry+=1;
+     banana+=2;
+     apple+=3;
+    }else{
+     cherry+=4;
+     banana+=5;
+     apple+=6;
+    }
+    return Some(cherry+banana+apple);
+   }
+  "#).unwrap();
+  let original=emit_ir(&ast).unwrap();
+  for _ in 0..16{
+   assert_eq!(emit_ir(&ast).unwrap(),original,
+    "native LLVM IR must not depend on randomized HashMap seeds");
+  }
+ }
+ #[test]
  fn native_boolean_short_circuit_routes_call_only_through_rhs_block(){
   let ast=parse(r#"
    fn touch()->bool{return true;}
