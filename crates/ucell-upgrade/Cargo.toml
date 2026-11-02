@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 ucell-schema = { path = "../ucell-schema" }
 ucell-code-lifetime = { path = "../ucell-code-lifetime" }
+ucell-runtime = { path = "../ucell-runtime" }
