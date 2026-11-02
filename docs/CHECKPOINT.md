@@ -302,3 +302,50 @@ Cargo workspace 是 `crates/*` 动态成员；这两个 crate 删除后不再成
   error conversion; cross-module type signatures, generics and
   Actor/async continuation-frame ABI. Continue with P1 Actor
   runtime and P2 hot-upgrade priorities after compiler P0.
+
+
+## P0: shallow tagged parameters, locals, verified SSA and static multi-module LLVM (SOURCE ONLY)
+
+- **Branch `feature/runtime-s0` only**; `main` unchanged.
+  No SQL/PostgreSQL code added. Per user-established policy,
+  did NOT run cargo, Rust compilation, EUnit, unit/integration
+  tests, CI, LLVM verifier, clang native build, benchmarks or
+  Windows/Linux acceptance.
+- `crates/ucellc-mir/src/tagged.rs`:
+  * `Signature.parameters` now stores `Kind`, allowing
+    scalar OR shallow tagged arguments; `Lower::expr_as`
+    routes actual arguments by exact type.
+  * Explicitly typed sum-valued `let` locals, sum-valued
+    parameters, return of tagged bindings and `?` on tagged
+    locals/arguments are now lowered without sentinel values.
+    Constructors in formal tagged positions inherit type
+    context, but sum-family/type mismatches fail closed.
+  * Added source tests for local → function argument →
+    local → `?` propagation and invalid constructors/locals.
+- `crates/ucellc-llvm/src/tagged_llvm.rs` now emits correct
+  native LLVM `{i8,i64}` or `{i8,i1}` parameter types
+  for tagged sum arguments, preserving exact callee ABI
+  across static calls. HIR also resolves constructors under
+  formal tagged argument expected types.
+- `verify_ssa` on tagged MIR rejects undefined SSA registers,
+  multiple definitions, branch-external uses and unreadied
+  terminator operands; incoming predecessor sets are intersected
+  over a strict forward-only CFG to avoid values from a sibling
+  branch being read. Added direct wrong-SSA negative source tests.
+- `crates/ucellc-project/src/lib.rs`: permits tagged function
+  signatures ONLY for one statically compiled LLVM image.
+  Chooses one global scalar or tagged return ABI, rejects
+  mixing those return profiles, async and generic tagged
+  declarations and nested/unsupported tagged arguments.
+  Entrypoint may return a shallow tagged type in tagged mode.
+  `examples/tagged-native/forwarding.cer` and
+  `examples/tagged-project/` added; cross-module LLVM tests
+  assert exact aggregate callee signatures.
+- **Still NOT verified or production-ready.** Next P0:
+  real generic `Option/Result` monomorphization, typed
+  Some/None/Ok/Err pattern matching, mixed scalar/tagged
+  native function calls with a single verifier, sum-valued
+  CFG joins and ownership/drop, then cross-code-image ABI
+  and async/Actor frame schema. Complete P1 Actor runtime,
+  P2 hot reload, P3 performance, P4 stdlib as laid out in
+  `docs/CORE-ROADMAP.md`.
