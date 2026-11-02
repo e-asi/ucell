@@ -474,3 +474,15 @@ Cargo workspace 是 `crates/*` 动态成员；这两个 crate 删除后不再成
 - Pending: nested tagged destructuring and ownership,
   generic Option/Result specialization, Phi joins, loops,
   Actor/async frame ABI, dynamic hot-update signatures.
+
+
+## 2026-11-02 P0 scalar match exhaustiveness hardening (SOURCE ONLY)
+
+- Continued on `feature/runtime-s0` without SQL/PostgreSQL changes.
+- The tagged MIR match lowering now refuses an unreachable final wildcard
+  when both `true` and `false` have already been matched. This makes
+  dead-arm diagnostics consistent with existing duplicate literal checks.
+- Added two negative regression fixtures for both boolean arm orders.
+- The code has NOT been compiled, run, unit-tested or benchmarked, following
+  the current source-only workflow. Pattern destructuring for
+  `Some/None/Ok/Err`, Phi joins and ownership are still outstanding.
