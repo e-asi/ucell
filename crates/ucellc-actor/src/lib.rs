@@ -600,6 +600,28 @@ mod tests{
    Value::Record(BTreeMap::from([(1,Value::I64(0))])));
  }
  #[test]
+ fn generated_actor_break_continue_target_bounded_inner_loop(){
+  let ast=parse(r#"
+   actor Counter {
+    state { @id(1) total:i64=0 }
+    on @id(1) Run(limit:i64)->i64 {
+     let i:i64=0;
+     while i<limit{
+      i+=1;
+      if i==2{continue;}
+      if i==5{break;}
+      state.total+=i;
+     }
+     return state.total;
+    }
+   }
+  "#).unwrap();
+  let guest=generate(&ast,"Counter",1,Path::new("/tmp")).unwrap();
+  assert!(guest.source.contains("continue;"));
+  assert!(guest.source.contains("break;"));
+  assert!(guest.source.contains("if steps > 1_000_000"));
+ }
+ #[test]
  fn generated_u64_checked_arithmetic(){
   let ast=parse("actor Bank { state { @id(1) balance:u64=100 } on @id(1) AddOne()->u64 { state.balance += 1; return state.balance; } }").unwrap();
   let out=generate(&ast,"Bank",1,Path::new("/tmp")).unwrap();
