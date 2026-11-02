@@ -258,6 +258,24 @@ pub fn load(root:&Path,entry:&str)->Result<Program>{
   modules:Vec::new()
  };
  loader.visit(entry)?;
+ // This build profile produces an executable. The designated entry
+ // module, not a dependency, MUST own an ordinary native main.
+ let root_module=loader.modules.last().ok_or_else(||
+  Error("empty module project".into())
+ )?;
+ let entry_main=root_module.program.items.iter().find_map(|item|
+  match item{Item::Function(f) if f.name=="main"=>Some(f),_=>None}
+ ).ok_or_else(||Error(format!(
+  "entry module {entry} does not define fn main"
+ )))?;
+ if entry_main.is_async||!entry_main.type_params.is_empty()||
+    !entry_main.params.is_empty()||
+    entry_main.output.as_ref().is_some_and(|t|
+     !t.arguments.is_empty()||
+     !matches!(t.name.as_str(),"i64"|"u64"|"bool")
+    ){
+  return fail("native project main must be synchronous, non-generic, parameterless and scalar");
+ }
  let mut exports=Exports::new();
  let mut symbols=HashSet::new();
  for module in &loader.modules{
@@ -360,6 +378,19 @@ mod tests{
   write(&root,"app.a",
    "module app.a; import app.b; import app.c; fn main()->i64{return same();}");
   assert!(load(&root,"app.a").is_err());
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn entry_must_be_a_concrete_parameterless_native_main(){
+  let root=folder();
+  write(&root,"app.main","module app.main; fn helper()->i64{return 5;}");
+  assert!(load(&root,"app.main").is_err());
+  write(&root,"app.main",
+   "module app.main; async fn main()->i64{return 0;}");
+  assert!(load(&root,"app.main").is_err());
+  write(&root,"app.main",
+   "module app.main; fn main<T>(a:T)->T{return a;}");
+  assert!(load(&root,"app.main").is_err());
   fs::remove_dir_all(root).unwrap();
  }
  #[test]
