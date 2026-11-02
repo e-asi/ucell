@@ -748,3 +748,15 @@ regression **sources**, NOT a pass report.
 - Added `examples/tagged-native/while-phi.cer`, nested loop tests, early-return and malformed-condition tests, and native LLVM loop Phi tests.
 - Source-lowering profile does NOT yet include break/continue, general user-defined/nested ADTs, global ownership/drop inference or stable cross-image native ABI. The iterative SSA verifier is a correctness-first bootstrap and not yet optimized for very large functions.
 - As agreed, this batch modified ONLY `feature/runtime-s0` and **did not execute any compilation, cargo test, LLVM verification, CI, native run or benchmark**. New code and tests remain unverified source; this is not an acceptance report.
+
+
+## 2026-11-02: explicit break/continue through scalar and tagged compiler pipelines (SOURCE ONLY)
+
+- The .cer parser now recognizes semicolon-terminated `break;` and `continue;` as distinct Statement variants. HIR tracks lexical `loop_depth` and rejects either keyword outside a while loop as LoopControlOutsideLoop.
+- Tagged MIR tracks a stack of LoopFrame contexts. A `continue` emits Jump to the INNERMOST loop header and contributes its register environment as an additional backedge Phi input. A `break` emits Jump to the INNERMOST loop exit and contributes its environment to that exit's typed Phi, alongside the loop condition's normal false edge. No body-local binding escapes the enclosing loop.
+- Nested while loops maintain independent targets and typed environments; early returns do not produce fictitious backedges. Multi-continue and break/zero-iteration exit Phi regressions were committed.
+- LLVM's existing delayed Phi incoming-label patching supports break/continue jumps whose checked integer arithmetic split native blocks into trap and continuation tails; new IR fixtures exercise real predecessor labels.
+- Legacy scalar MIR has a matching innermost-loop target stack and Jump semantics. Native Actor source generation emits break/continue under a lexical loop depth guard and retains its existing per-loop step budget.
+- Project linking, generic monomorphization, native async Actor source rewriting, continuation fingerprints, effects and ownership traversals were updated for the new AST variants. Native async continuation MIR still rejects unsupported loop control rather than silently translating it.
+- Added `examples/tagged-native/break-continue.cer`.
+- IMPORTANT LIMITS: Source and regression fixtures only. No Cargo compilation/tests, LLVM native verification, sanitizer, CI or benchmarks run. Loop-control semantics and all cross-module backends remain unverified; ownership path sensitivity, Actor scheduling, all generic ADTs and stable cross-image native ABI remain pending.
