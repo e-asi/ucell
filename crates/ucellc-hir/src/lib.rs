@@ -199,7 +199,10 @@ impl Context<'_>{
     let params=params.clone();let result=return_ty.clone();
     if params.len()!=arguments.len(){self.diagnostics.push(err("ArgumentCount",format!("{name} expects {} arguments",params.len())));}
     for (index,arg) in arguments.iter().enumerate(){
-     let actual=self.resolve(arg);
+     // Tagged constructors inside calls must inherit the formal
+     // parameter type: pass(Some(7)) is just as well-typed as
+     // let value:Option<i64>=Some(7);pass(value).
+     let actual=self.resolve_expected(arg,params.get(index));
      if let Some(expected)=params.get(index){
       if !compatible(expected,&actual,arg){
        self.diagnostics.push(err("TypeMismatch",format!("argument {index}: expected {expected:?}, got {actual:?}")));
@@ -579,6 +582,22 @@ mod tests{
    "fn Some(n:i64)->i64{return n;} fn main()->i64{return Some(7);}"
   ).unwrap();
   assert!(check(&ast).iter().any(|d|d.code=="ReservedConstructor"));
+ }
+ #[test]
+ fn sum_constructor_arguments_use_known_function_parameter_types(){
+  let ast=parse(
+   "fn forward(value:Option<i64>)->Option<i64>{return value;} \
+    fn main()->Option<i64>{return forward(Some(7));}"
+  ).unwrap();
+  let diagnostics=check(&ast);
+  assert!(diagnostics.is_empty(),
+   "tagged actual should inherit formal type: {diagnostics:?}");
+  let bad=parse(
+   "fn forward(value:Result<i64,bool>)->Result<i64,bool>{return value;} \
+    fn main()->Result<i64,bool>{return forward(Some(7));}"
+  ).unwrap();
+  assert!(!check(&bad).is_empty(),
+   "wrong tagged constructor family must be rejected");
  }
  #[test]
  fn nested_variant_propagation_infers_enclosing_sum_family(){
