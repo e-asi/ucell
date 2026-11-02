@@ -434,6 +434,11 @@ impl Lower<'_>{
    match &arm.pattern{
     Pattern::Wildcard=>{
      if index+1!=arms.len(){return fail("wildcard must be the final match arm");}
+     // Both boolean alternatives already cover the domain. An
+     // unreachable catch-all is a source error, not dead native code.
+     if scrutinee_kind==Scalar::Bool&&booleans.len()==2{
+      return fail("unreachable wildcard after exhaustive boolean patterns");
+     }
      wildcard=true;
     }
     Pattern::Bool(value)=>{
@@ -917,6 +922,8 @@ mod tests{
    "fn main()->Option<i64>{match 3 {3=>{return Some(1);} }}",
    "fn main()->Option<i64>{match true {true=>{return Some(1);},true=>{return Some(2);},_=>{return None();}}}",
    "fn main()->Option<i64>{match 2 { _=>{return Some(3);},1=>{return None();} }}",
+   "fn main()->Option<i64>{match true {true=>{return Some(1);},false=>{return None();},_=>{return Some(3);} }}",
+   "fn main()->Option<i64>{match false {false=>{return Some(1);},true=>{return None();},_=>{return Some(3);} }}",
   ];
   for src in invalid{
    assert!(lower(&ucellc_parser::parse(src).unwrap()).is_err(),
