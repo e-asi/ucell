@@ -81,3 +81,42 @@ Source-only regression cases cover multi-tag ordering, blocked waiters,
 two-way concurrent lock-order safety, full/closed/sequence-exhausted target
 rejection, FIFO preservation across moves, and native payload ownership
 without destructor calls during transfer. These fixtures have **not run**.
+
+
+## Graceful supervised rolling restarts
+
+`ActorRef::close_after_drain()` is a **cooperative admission barrier**:
+new messages (including batches) are rejected, existing queued messages
+are processed in order, and the Actor publishes exactly one terminal exit
+after the final handler finishes. A long blocking native handler can delay
+closure forever because this is not CPU preemption. An immediate
+`ActorRef::close()` overrides graceful drain and discards queued messages.
+
+`SupervisedRef<M>` exposes `try_send_batch`, `available_capacity`
+and `close_after_drain` on its stable address. Use `Supervisor::
+request_rolling_restart()` when restarting **all** supervised children
+without discarding admitted messages:
+
+1. Validate that supervision is active and no restart batch is pending.
+2. Preflight the full replacement count against the restart intensity
+   budget; rejection leaves all children accepting messages.
+3. Stage a pending group, request graceful drain in reverse child order,
+   and stop admitting new messages to old Actors.
+4. Drive the existing management-thread `poll()` or `wait_and_poll()`.
+   It returns zero while any old Actor is not quiescent. It publishes
+   **no** replacement address until ALL affected old Actors have exited.
+5. Recreate handlers from registered factories and publish replacements at
+   the stable supervised addresses. A factory/spawn failure makes the
+   supervisor terminal and closes children; it is not silently ignored.
+
+This manual operation deliberately includes Temporary children: it is
+an operator-initiated replacement, not a fault-policy restart.
+`SupervisorError::RestartPending` rejects overlapping requests.
+The full group consumes restart budget at publication.
+
+**Limits:** This is a local Actor factory restart. It does NOT migrate
+Actor state, does NOT switch CodeImage or transactional native ABI, does
+NOT recall in-flight I/O or suspended callbacks, and does not provide a
+multi-node or rollbackable hot-release transaction. It must be composed
+with the separate code registry, schema migration and tagged-mailbox
+handoff facilities behind an explicit release coordinator.
