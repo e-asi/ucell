@@ -197,3 +197,12 @@
 - LLVM Phi emission now resolves forward-referenced backedge sources after actual native predecessor labels are known. Existing overflow/tag safety splits remain accounted for.
 - New source tests include nested loops, sum values, early returns, malformed conditions, forged backedge Phi sources and forged unsafe variant extraction.
 - Not complete: break/continue, loop scheduling/preemption, generalized ADT/ownership, stable native ABI and compiler performance tuning. Validation with Cargo, LLVM verifier, actual binary execution, race/ASan/TSan and benchmarks is intentionally deferred under the user's source-only instruction.
+
+
+### 2026-11-02 P0 compiler progress: nested break/continue (unvalidated source)
+
+- Added explicit break/continue AST nodes, HIR loop-scope legality checks, Tagged MIR header/exit SSA Phi edge merging and nested-loop isolation.
+- Legacy scalar MIR and generated Actor loops now emit target-correct control flow instead of rejecting the new syntax. Loop-step accounting remains in generated native Actor handlers.
+- Propagated new node variants across project linking, monomorphization, continuation hashing, ownership/effects analysis, and unsupported async backends.
+- Added MIR/LLVM regressions for multiple continue paths, early break, aggregate loop-carried values, nested loop behavior, and checked native predecessor labels. All are source tests, not executed.
+- Next work: verify nested loop dominance and predecessor edge consistency in actual LLVM, improve path-sensitive ownership and async loop lowering, extend generic user-defined ADTs/FFI and upgrade isolation. No compile/test/CI/bench acceptance under current source-only workflow.
