@@ -6,6 +6,8 @@ use std::collections::{HashMap,BinaryHeap};
 use std::fs::{File,OpenOptions};
 use std::io::{self,Read,Seek,SeekFrom,Write};
 use std::path::Path;
+pub mod checkpoint;
+pub use checkpoint::{CheckpointMetadata,CheckpointAnchor};
 use std::sync::{Mutex,MutexGuard};
 use sha2::{Digest,Sha256};
 use fs2::FileExt;
@@ -48,7 +50,7 @@ pub enum Admission{
 #[derive(Debug)]
 pub enum Error{
  Io(io::Error),Corrupt,Capacity,Invalid,Conflict,State,Poisoned,
- Locked,Rollback,
+ Locked,Rollback,Sealed,UnanchoredCheckpoint,
 }
 impl From<io::Error> for Error{fn from(e:io::Error)->Self{Self::Io(e)}}
 fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
@@ -77,6 +79,7 @@ struct JournalState{
  sequence:u64,
  size:usize,
  poisoned:bool,
+ sealed:bool,
 }
 pub struct DurableInbox{inner:Mutex<JournalState>}
 impl DurableInbox{
@@ -89,6 +92,20 @@ impl DurableInbox{
  /// anti-rollback authority (secure monotonic counter or consensus).
  /// Merely storing it beside this same journal does NOT prevent rollback.
  pub fn open_with_floor(path:&Path,min_sequence:u64)->Result<Self,Error>{
+  Self::open_internal(path,min_sequence,None)
+ }
+ /// Open a checkpoint ONLY if its sequence, old log chain head and
+ /// checkpoint body digest match independently protected operator
+ /// evidence. The caller must not read these expected values from the
+ /// checkpoint file itself. Additional normal records may follow it.
+ pub fn open_checkpoint(
+  path:&Path,trusted:CheckpointAnchor
+ )->Result<Self,Error>{
+  Self::open_internal(path,trusted.source_sequence,Some(trusted))
+ }
+ fn open_internal(
+  path:&Path,min_sequence:u64,anchor:Option<CheckpointAnchor>
+ )->Result<Self,Error>{
   let mut file=OpenOptions::new().create(true).read(true).append(true).open(path)?;
   if !file.metadata()?.is_file(){return Err(Error::Invalid);}
   file.try_lock_exclusive().map_err(|e|{
@@ -99,10 +116,25 @@ impl DurableInbox{
   file.seek(SeekFrom::Start(0))?;
   let mut bytes=Vec::new();
   file.read_to_end(&mut bytes)?;
-  let mut entries=HashMap::new();
-  let mut offset=0usize;
-  let mut sequence=0u64;
-  let mut previous=[0u8;32];
+  let parsed=checkpoint::parse(&bytes)?;
+  let (mut entries,mut offset,mut sequence,mut previous)=
+   match parsed{
+    Some(snapshot)=>{
+     let metadata=snapshot.metadata;
+     let expected=anchor.ok_or(Error::UnanchoredCheckpoint)?;
+     if expected.source_sequence!=metadata.source_sequence||
+        expected.source_tip!=metadata.source_tip||
+        expected.checkpoint_tip!=metadata.checkpoint_tip{
+      return Err(Error::Rollback);
+     }
+     (snapshot.entries,snapshot.bytes,
+      metadata.source_sequence,metadata.checkpoint_tip)
+    }
+    None=>{
+     if anchor.is_some(){return Err(Error::UnanchoredCheckpoint);}
+     (HashMap::new(),0usize,0u64,[0u8;32])
+    }
+   };
   while offset<bytes.len(){
    let head_end=offset.checked_add(FIXED).ok_or(Error::Corrupt)?;
    let Some(head)=bytes.get(offset..head_end) else{return Err(Error::Corrupt);};
@@ -169,13 +201,15 @@ impl DurableInbox{
   }
   if sequence<min_sequence{return Err(Error::Rollback);}
   Ok(Self{inner:Mutex::new(JournalState{
-   file,entries,last_digest:previous,sequence,size:bytes.len(),poisoned:false
+   file,entries,last_digest:previous,sequence,size:bytes.len(),
+   poisoned:false,sealed:false
   })})
  }
  fn append(
   state:&mut JournalState,key:RequestKey,entry:&Entry,phase:Phase,payload:&[u8]
  )->Result<(),Error>{
   if state.poisoned{return Err(Error::Poisoned);}
+  if state.sealed{return Err(Error::Sealed);}
   if key.request_id==0||key.actor.durable_id==0||key.actor.incarnation==0||
    payload.len()>MAX_PAYLOAD{return Err(Error::Invalid);}
   let sequence=state.sequence.checked_add(1).ok_or(Error::Capacity)?;
@@ -216,6 +250,7 @@ impl DurableInbox{
   }
   let mut journal=lock(&self.inner);
   if journal.poisoned{return Err(Error::Poisoned);}
+  if journal.sealed{return Err(Error::Sealed);}
   if let Some(previous)=journal.entries.get(&key){
    if previous.release_id!=release_id||
     previous.request_fingerprint!=fingerprint||
@@ -235,6 +270,7 @@ impl DurableInbox{
  pub fn mark_dispatched(&self,key:RequestKey)->Result<(),Error>{
   let mut journal=lock(&self.inner);
   if journal.poisoned{return Err(Error::Poisoned);}
+  if journal.sealed{return Err(Error::Sealed);}
   let entry=journal.entries.get(&key).ok_or(Error::Invalid)?.clone();
   if entry.phase!=Phase::Prepared{return Err(Error::State);}
   Self::append(&mut journal,key,&entry,Phase::IntentLogged,&[])?;
@@ -247,6 +283,7 @@ impl DurableInbox{
   if !valid_payload(reply,false){return Err(Error::Invalid);}
   let mut journal=lock(&self.inner);
   if journal.poisoned{return Err(Error::Poisoned);}
+  if journal.sealed{return Err(Error::Sealed);}
   let entry=journal.entries.get(&key).ok_or(Error::Invalid)?.clone();
   if entry.phase==Phase::Committed{
    if entry.response.as_deref()==Some(reply){return Ok(());}
@@ -266,6 +303,7 @@ impl DurableInbox{
  pub fn checked_find(&self,key:RequestKey)->Result<Option<Entry>,Error>{
   let state=lock(&self.inner);
   if state.poisoned{return Err(Error::Poisoned);}
+  if state.sealed{return Err(Error::Sealed);}
   Ok(state.entries.get(&key).cloned())
  }
  /// Legacy inspection-only lookup. Do NOT use for execution or replay
@@ -305,6 +343,50 @@ impl DurableInbox{
    journal.entries.get(&key).cloned().map(|entry|(key,entry))
   }).collect()
  }
+ /// Explicit OFFLINE maintenance hand-off: permanently seal the old
+ /// process-local writer, fsync the source, and export a canonical full
+ /// state checkpoint to a NEW path with create_new() semantics.
+ ///
+ /// The original file is never replaced, truncated or removed. The
+ /// caller MUST quiesce all Actor/effect work first, then stop/drop
+ /// the old Runtime and acquire a trusted external ownership fence
+ /// before opening the destination with open_checkpoint(). A failure
+ /// leaves the source sealed; restart from the original file rather
+ /// than attempting an unsafe live rewrite.
+ ///
+ /// A successful export returns metadata that MUST be pinned in an
+ /// independent monotonic/trusted authority, including both chain
+ /// digests. A file-local manifest cannot protect against rollback.
+ pub fn export_checkpoint(&self,destination:&Path)
+ ->Result<CheckpointMetadata,Error>{
+  let mut journal=lock(&self.inner);
+  if journal.poisoned{return Err(Error::Poisoned);}
+  if journal.sealed{return Err(Error::Sealed);}
+  journal.sealed=true;
+  if let Err(err)=journal.file.sync_all(){
+   journal.poisoned=true;
+   return Err(Error::Io(err));
+  }
+  let (bytes,metadata)=checkpoint::encode(&journal)?;
+  let mut target=OpenOptions::new().write(true).create_new(true)
+   .open(destination)?;
+  if let Err(err)=target.write_all(&bytes).and_then(|_|target.sync_all()){
+   drop(target);
+   let _=std::fs::remove_file(destination);
+   return Err(Error::Io(err));
+  }
+  drop(target);
+  // On Unix directory fsync seals the new directory entry. On Windows
+  // there is no portable directory-sync contract in std::fs; the old
+  // journal remains intact until an operator-verified durable cutover.
+  #[cfg(unix)]
+  {
+   let directory=destination.parent().ok_or(Error::Invalid)?;
+   File::open(directory)?.sync_all()?;
+  }
+  Ok(metadata)
+ }
+ pub fn is_sealed(&self)->bool{lock(&self.inner).sealed}
  pub fn entry_count(&self)->usize{lock(&self.inner).entries.len()}
  /// Number of fsync-backed journal transitions. Persist an external floor
  /// independently to detect full-record journal rollback on future opens.
