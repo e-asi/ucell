@@ -174,6 +174,34 @@ impl<M> TaggedMailbox<M>{
   // deliberately issued after releasing the contended queue mutex.
   self.wake.notify_all();
  }
+ /// Atomically stop admission and take ownership of ALL queued
+ /// messages, preserving global FIFO. Unlike close(), no pending
+ /// message remains for consumers to receive afterwards.
+ ///
+ /// Ownership moves to the caller; user message Drop, native image
+ /// releases and deserialization MUST happen OUTSIDE this lock.
+ /// Concurrent receivers may have already taken earlier messages.
+ /// Repeated calls return an empty vector.
+ pub fn close_and_take_pending(&self)->Vec<(Tag,M)>{
+  let (mut pending,head)={
+   let mut queue=lock(&self.state);
+   queue.closed=true;
+   let head=queue.first.take();
+   queue.last=None;
+   queue.by_tag.clear();
+   (std::mem::take(&mut queue.nodes),head)
+  };
+  self.wake.notify_all();
+  let mut messages=Vec::with_capacity(pending.len());
+  let mut next=head;
+  while let Some(seq)=next{
+   let node=pending.remove(&seq).expect("global FIFO chain is intact");
+   next=node.next;
+   messages.push((node.tag,node.value));
+  }
+  debug_assert!(pending.is_empty());
+  messages
+ }
  pub fn try_send(&self,tag:Tag,message:M)->Result<(),SendError<M>>{
   let mut state=lock(&self.state);
   state.append(tag,message)?;
@@ -319,6 +347,61 @@ impl<M> TaggedMailbox<M>{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]
+ fn close_and_take_pending_preserves_global_order_after_selective_pop(){
+  let q=TaggedMailbox::new(8);
+  q.try_send_batch(vec![(1,10),(3,20),(2,30),(3,40),(1,50)]).unwrap();
+  assert_eq!(q.try_recv_select(&[2,3]),Ok(Some((3,20))));
+  assert_eq!(q.close_and_take_pending(),
+   vec![(1,10),(2,30),(3,40),(1,50)]);
+  assert_eq!(q.len(),0);
+  assert_eq!(q.try_recv_any(),Err(RecvError::Closed));
+  assert_eq!(q.try_recv_tag(3),Err(RecvError::Closed));
+  assert_eq!(q.try_recv_select(&[1,2]),Err(RecvError::Closed));
+  assert!(q.close_and_take_pending().is_empty());
+  assert_eq!(q.try_send(7,70),Err(SendError::Closed(70)));
+ }
+ #[test]
+ fn close_and_take_pending_drops_guest_messages_after_unlock(){
+  use std::sync::{Arc,Weak};
+  struct Reenter{
+   mailbox:Weak<TaggedMailbox<Reenter>>,
+  }
+  impl Drop for Reenter{
+   fn drop(&mut self){
+    if let Some(mailbox)=self.mailbox.upgrade(){
+     // If a message destructor runs inside the mailbox lock, this
+     // status query would deadlock.
+     assert_eq!(mailbox.len(),0);
+     assert_eq!(mailbox.available_capacity(),0);
+    }
+   }
+  }
+  let q=Arc::new(TaggedMailbox::new(4));
+  for tag in 1..=3{
+   q.try_send(tag,Reenter{mailbox:Arc::downgrade(&q)}).unwrap();
+  }
+  let messages=q.close_and_take_pending();
+  assert_eq!(messages.len(),3);
+  drop(messages);
+  assert_eq!(q.try_recv_any(),Err(RecvError::Closed));
+ }
+ #[test]
+ fn close_and_take_pending_wakes_selective_waiter(){
+  use std::sync::{Arc,mpsc};
+  use std::thread;
+  let q=Arc::new(TaggedMailbox::new(5));
+  let (tx,rx)=mpsc::channel();
+  let consumer=Arc::clone(&q);
+  let worker=thread::spawn(move||{
+   tx.send(()).unwrap();
+   consumer.recv_select(&[999],Duration::from_secs(2))
+  });
+  rx.recv_timeout(Duration::from_secs(1)).unwrap();
+  q.try_send(1,8).unwrap();
+  assert_eq!(q.close_and_take_pending(),vec![(1,8)]);
+  assert_eq!(worker.join().unwrap(),Err(RecvError::Closed));
+ }
  #[test]
  fn selective_any_of_tags_follows_global_fifo_and_preserves_unmatched(){
   let mailbox=TaggedMailbox::new(16);
