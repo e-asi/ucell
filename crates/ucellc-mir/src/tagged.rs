@@ -58,6 +58,10 @@ pub enum Op{
  ConstU64{dest:Reg,value:u64},
  ConstBool{dest:Reg,value:bool},
  Add{dest:Reg,left:Reg,right:Reg},
+ Subtract{dest:Reg,left:Reg,right:Reg},
+ Multiply{dest:Reg,left:Reg,right:Reg},
+ Equal{dest:Reg,left:Reg,right:Reg},
+ NotEqual{dest:Reg,left:Reg,right:Reg},
  Neg{dest:Reg,value:Reg},
  Not{dest:Reg,value:Reg},
  Call{dest:Reg,name:String,args:Vec<Reg>},
@@ -190,17 +194,28 @@ impl Lower<'_>{
     else{self.op(Op::Neg{dest,value:operand});}
     dest
    }
-   Expr::Binary{operator,left,right} if operator=="+"=>{
+   Expr::Binary{operator,left,right} if
+    matches!(operator.as_str(),"+"|"-"|"*"|"=="|"!=")=>{
     let left=self.scalar_expr(left,expected)?;
-    let kind=match self.kind(left)?{
-     Kind::Scalar(Scalar::I64)=>Scalar::I64,
-     Kind::Scalar(Scalar::U64)=>Scalar::U64,
-     _=>return fail("tagged arithmetic only supports matching integers"),
+    let Kind::Scalar(kind)=self.kind(left)? else{
+     return fail("tagged binary input is not scalar");
     };
     let right=self.scalar_expr(right,Some(kind))?;
     self.expect(right,Kind::Scalar(kind))?;
-    let dest=self.reg(Kind::Scalar(kind));
-    self.op(Op::Add{dest,left,right});dest
+    let comparison=matches!(operator.as_str(),"=="|"!=");
+    if !comparison&&kind==Scalar::Bool{
+     return fail("tagged arithmetic requires i64/u64");
+    }
+    let dest=self.reg(Kind::Scalar(if comparison{Scalar::Bool}else{kind}));
+    let instruction=match operator.as_str(){
+     "+"=>Op::Add{dest,left,right},
+     "-"=>Op::Subtract{dest,left,right},
+     "*"=>Op::Multiply{dest,left,right},
+     "=="=>Op::Equal{dest,left,right},
+     "!="=>Op::NotEqual{dest,left,right},
+     _=>unreachable!(),
+    };
+    self.op(instruction);dest
    }
    _=>return fail("unsupported tagged scalar expression; no silent scalar fallback"),
   };
@@ -444,11 +459,19 @@ pub fn verify(function:&FunctionMir,signatures:&HashMap<String,Signature>)->Resu
      return fail("bad tagged u64 literal"),
     Op::ConstBool{dest,..} if kind(*dest)?!=Kind::Scalar(Scalar::Bool)=>
      return fail("bad tagged bool literal"),
-    Op::Add{dest,left,right}=>{
+    Op::Add{dest,left,right}|Op::Subtract{dest,left,right}|
+    Op::Multiply{dest,left,right}=>{
      let ty=kind(*dest)?;
      if !matches!(ty,Kind::Scalar(Scalar::I64|Scalar::U64))||
         kind(*left)?!=ty||kind(*right)?!=ty{
       return fail("invalid tagged integer arithmetic");
+     }
+    }
+    Op::Equal{dest,left,right}|Op::NotEqual{dest,left,right}=>{
+     let ty=kind(*left)?;
+     if kind(*dest)?!=Kind::Scalar(Scalar::Bool)||
+        !matches!(ty,Kind::Scalar(_))||kind(*right)?!=ty{
+      return fail("invalid tagged scalar comparison");
      }
     }
     Op::Neg{dest,value}=>{
@@ -528,6 +551,17 @@ mod tests{
    matches!(b.exit,Some(Exit::Branch{..}))));
   assert!(compute.blocks.iter().flat_map(|b|&b.operations).any(|o|
    matches!(o,Op::Payload{variant:Variant::Err,..})));
+ }
+ #[test]
+ fn checked_arithmetic_and_boolean_equality_remain_typed_before_llvm(){
+  let source="fn main()->Result<i64,bool>{ \
+   if 4==4 {return Ok((7*3)-9);}else{return Err(true);} }";
+  let functions=lower(&parse(source).unwrap()).unwrap();
+  let operations=functions[0].blocks.iter()
+   .flat_map(|b|&b.operations).collect::<Vec<_>>();
+  assert!(operations.iter().any(|o|matches!(o,Op::Equal{..})));
+  assert!(operations.iter().any(|o|matches!(o,Op::Multiply{..})));
+  assert!(operations.iter().any(|o|matches!(o,Op::Subtract{..})));
  }
  #[test]
  fn contextual_constructor_try_preserves_family_and_early_return(){
