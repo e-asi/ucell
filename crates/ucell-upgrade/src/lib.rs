@@ -23,6 +23,7 @@ pub enum UpgradeError {
     DuplicateVersion,
     RetentionLimit,
     ConcurrentActivation,
+    PublicationEpochExhausted,
     StateConflict,
     RevisionExhausted,
     MigrationRejected,
@@ -40,6 +41,8 @@ pub struct UpgradeCoordinator {
     // Stage and pin atomically: a concurrent registry reclaim cannot
     // remove the prepared image during preflight.
     staged: Mutex<Option<Arc<CodeImage>>>,
+    baseline_epoch:Mutex<Option<u64>>,
+    published_epoch:Mutex<Option<u64>>,
     // Pin the former default until commit/rollback; registry.reclaim()
     // must not unload its native image during a pending migration.
     previous: Mutex<Option<Arc<CodeImage>>>,
@@ -48,6 +51,7 @@ impl UpgradeCoordinator {
     pub fn new(registry: Arc<CodeRegistry>) -> Self {
         Self { registry, phase: Mutex::new(ReleasePhase::Discovered),
             target: Mutex::new(None), staged:Mutex::new(None),
+            baseline_epoch:Mutex::new(None),published_epoch:Mutex::new(None),
             previous: Mutex::new(None) }
     }
     pub fn phase(&self) -> ReleasePhase { *lock(&self.phase) }
@@ -74,6 +78,7 @@ impl UpgradeCoordinator {
                 RegistryError::RetentionLimit => UpgradeError::RetentionLimit,
                 RegistryError::Unknown => UpgradeError::UnknownVersion,
                 RegistryError::ActiveChanged => UpgradeError::ConcurrentActivation,
+                RegistryError::EpochExhausted => UpgradeError::PublicationEpochExhausted,
             });
             }
         };
@@ -95,9 +100,10 @@ impl UpgradeCoordinator {
         // Freeze the expected baseline at preflight. Do not let an
         // external publisher change default before activate and then
         // silently become our rollback target.
-        let baseline=self.registry.active();
+        let (baseline,epoch)=self.registry.snapshot_active();
         if baseline.version==version {return Err(UpgradeError::WrongVersion);}
         *lock(&self.previous)=Some(baseline);
+        *lock(&self.baseline_epoch)=Some(epoch);
         *phase = ReleasePhase::Preflight;
         Ok(())
     }
@@ -107,11 +113,16 @@ impl UpgradeCoordinator {
         let version = (*lock(&self.target)).ok_or(UpgradeError::UnknownVersion)?;
         let expected=lock(&self.previous).as_ref()
             .cloned().ok_or(UpgradeError::UnknownVersion)?;
-        let current = self.registry.activate_if_active(expected.version, version)
-            .map_err(|err| match err {
-                RegistryError::ActiveChanged => UpgradeError::ConcurrentActivation,
-                _ => UpgradeError::UnknownVersion,
-            })?;
+        let epoch=(*lock(&self.baseline_epoch))
+            .ok_or(UpgradeError::UnknownVersion)?;
+        let (current,new_epoch)=self.registry.activate_if_snapshot(
+            expected.version,epoch,version
+        ).map_err(|err| match err{
+            RegistryError::ActiveChanged=>UpgradeError::ConcurrentActivation,
+            RegistryError::EpochExhausted=>UpgradeError::PublicationEpochExhausted,
+            _=>UpgradeError::UnknownVersion,
+        })?;
+        *lock(&self.published_epoch)=Some(new_epoch);
         *phase = ReleasePhase::Active;
         Ok(current)
     }
@@ -126,6 +137,8 @@ impl UpgradeCoordinator {
         let target=lock(&self.target).take();
         let baseline=lock(&self.previous).take();
         let pin=lock(&self.staged).take();
+        *lock(&self.baseline_epoch)=None;
+        *lock(&self.published_epoch)=None;
         *phase=ReleasePhase::Aborted;
         drop(phase);
         drop(pin);
@@ -153,10 +166,13 @@ impl UpgradeCoordinator {
             let old = lock(&self.previous);
             let previous = old.as_ref().ok_or(UpgradeError::UnknownVersion)?;
             let target = (*lock(&self.target)).ok_or(UpgradeError::UnknownVersion)?;
-            self.registry.activate_if_active(target, previous.version)
-                .map_err(|err| match err {
-                    RegistryError::ActiveChanged => UpgradeError::ConcurrentActivation,
-                    _ => UpgradeError::UnknownVersion,
+            let epoch=(*lock(&self.published_epoch))
+                .ok_or(UpgradeError::UnknownVersion)?;
+            self.registry.activate_if_snapshot(target,epoch,previous.version)
+                .map_err(|err| match err{
+                    RegistryError::ActiveChanged=>UpgradeError::ConcurrentActivation,
+                    RegistryError::EpochExhausted=>UpgradeError::PublicationEpochExhausted,
+                    _=>UpgradeError::UnknownVersion,
                 })?;
             Some(target)
         }else{None};
@@ -166,6 +182,8 @@ impl UpgradeCoordinator {
         let former=lock(&self.previous).take();
         let staged=lock(&self.staged).take();
         *lock(&self.target) = None;
+        *lock(&self.baseline_epoch)=None;
+        *lock(&self.published_epoch)=None;
         *phase = if healthy { ReleasePhase::Committed } else { ReleasePhase::Aborted };
         drop(phase);
         drop(former);
@@ -539,6 +557,39 @@ mod tests {
             fields.push(Field { id: 2, name: "energy".into(), kind: Kind::U64, default: Some(Value::U64(100)) });
         }
         Schema { type_id: 15, version, fields }
+    }
+    #[test]
+    fn preflight_snapshot_rejects_aba_from_external_publishers(){
+        let registry=Arc::new(CodeRegistry::new(
+            CodeImage::new(1,[1;32],1,()),3).unwrap());
+        let upgrade=UpgradeCoordinator::new(Arc::clone(&registry));
+        upgrade.prepare_verified(CodeImage::new(2,[2;32],2,())).unwrap();
+        upgrade.preflight(2).unwrap();
+        registry.stage(CodeImage::new(3,[3;32],3,())).unwrap();
+        drop(registry.activate(3).unwrap());
+        drop(registry.activate(1).unwrap()); // ABA: back to the same version
+        assert_eq!(upgrade.activate().err(),
+            Some(UpgradeError::ConcurrentActivation));
+        assert_eq!(registry.active().version,1);
+        upgrade.cancel_prepared().unwrap();
+        assert_eq!(registry.versions(),vec![1,3]);
+    }
+    #[test]
+    fn rollback_detects_aba_after_target_was_published(){
+        let registry=Arc::new(CodeRegistry::new(
+            CodeImage::new(1,[1;32],1,()),3).unwrap());
+        let upgrade=UpgradeCoordinator::new(Arc::clone(&registry));
+        upgrade.prepare_verified(CodeImage::new(2,[2;32],2,())).unwrap();
+        upgrade.preflight(2).unwrap();
+        drop(upgrade.activate().unwrap());
+        upgrade.start_migration().unwrap();
+        registry.stage(CodeImage::new(3,[3;32],3,())).unwrap();
+        drop(registry.activate(3).unwrap());
+        drop(registry.activate(2).unwrap()); // ABA: target looks active again
+        assert_eq!(upgrade.commit(false),
+            Err(UpgradeError::ConcurrentActivation));
+        assert_eq!(registry.active().version,2);
+        assert_eq!(upgrade.phase(),ReleasePhase::Migrating);
     }
     #[test]
     fn preflight_cas_refuses_to_overwrite_a_concurrent_default_release(){
