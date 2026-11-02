@@ -63,4 +63,15 @@ pub trait SegmentAuthority:OwnerEpochAuthority{
   &self,owner:OwnerEpoch,expected:JournalHead,
   proposed:&ActiveSegment
  )->Result<(),Error>;
+ /// Independently publish the EXACT newly fsynced head before allowing
+ /// the corresponding write to be acknowledged. This operation MUST
+ /// be one durable, linearizable CAS of (owner token, generation,
+ /// active segment path, expected exact head) -> updated exact head,
+ /// advancing the rollback sequence floor in the SAME transaction.
+ /// On an ambiguous commit result, the caller permanently poisons
+ /// the local writer; the authority is then consulted during recovery.
+ fn publish_head(
+  &self,owner:OwnerEpoch,generation:u64,
+  expected:JournalHead,updated:JournalHead
+ )->Result<(),Error>;
 }
