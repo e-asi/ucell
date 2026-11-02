@@ -68,6 +68,9 @@ impl Context<'_>{
  /// Result tags are semantically distinct; their inactive payloads
  /// can NEVER stand in for a successful value.
  fn resolve_expected(&mut self,expr:&Expr,expected:Option<&Ty>)->Ty{
+  if let Expr::Group(inner)=expr{
+   return self.resolve_expected(inner,expected);
+  }
   if let Expr::Call{callee,arguments}=expr{
    if let Expr::Variable(name)=callee.as_ref(){
     let payload=match (name.as_str(),expected){
@@ -505,6 +508,14 @@ mod tests{
   ).unwrap();
   let errors=check(&valid);
   assert!(errors.is_empty(),"unexpected sum diagnostics: {errors:?}");
+ }
+ #[test]
+ fn contextual_constructors_work_inside_groups_and_nested_sum_values(){
+  let ast=ucellc_parser::parse(
+   "fn outer()->Option<Result<i64,bool>>{return (Some(Ok(7)));}     fn no_value()->Option<i64>{return (None());}     fn error()->Result<i64,bool>{return (Err(true));}"
+  ).unwrap();
+  let errors=check(&ast);
+  assert!(errors.is_empty(),"nested tagged types: {errors:?}");
  }
  #[test]
  fn try_rejects_mismatched_error_types_and_unwrapped_scalar(){
