@@ -21,6 +21,7 @@ pub enum UpgradeError {
     UnknownVersion,
     DuplicateVersion,
     RetentionLimit,
+    ConcurrentActivation,
     MigrationRejected,
     HandlerPanicked,
     MigrationPanicked,
@@ -55,6 +56,7 @@ impl UpgradeCoordinator {
             RegistryError::Duplicate => UpgradeError::DuplicateVersion,
             RegistryError::RetentionLimit => UpgradeError::RetentionLimit,
             RegistryError::Unknown => UpgradeError::UnknownVersion,
+            RegistryError::ActiveChanged => UpgradeError::ConcurrentActivation,
         })?;
         *lock(&self.target) = Some(version);
         *phase = ReleasePhase::Prepared;
@@ -77,7 +79,11 @@ impl UpgradeCoordinator {
         let version = (*lock(&self.target)).ok_or(UpgradeError::UnknownVersion)?;
         let former = self.registry.active();
         if former.version == version { return Err(UpgradeError::WrongVersion); }
-        let current = self.registry.activate(version).map_err(|_| UpgradeError::UnknownVersion)?;
+        let current = self.registry.activate_if_active(former.version, version)
+            .map_err(|err| match err {
+                RegistryError::ActiveChanged => UpgradeError::ConcurrentActivation,
+                _ => UpgradeError::UnknownVersion,
+            })?;
         *lock(&self.previous) = Some(former);
         *phase = ReleasePhase::Active;
         Ok(current)
@@ -99,8 +105,12 @@ impl UpgradeCoordinator {
         if !healthy {
             let old = lock(&self.previous);
             let previous = old.as_ref().ok_or(UpgradeError::UnknownVersion)?;
-            self.registry.activate(previous.version)
-                .map_err(|_| UpgradeError::UnknownVersion)?;
+            let target = (*lock(&self.target)).ok_or(UpgradeError::UnknownVersion)?;
+            self.registry.activate_if_active(target, previous.version)
+                .map_err(|err| match err {
+                    RegistryError::ActiveChanged => UpgradeError::ConcurrentActivation,
+                    _ => UpgradeError::UnknownVersion,
+                })?;
         }
         // Preserve old image guards throughout the activation transition.
         // No versioned native destructor runs under the coordinator lock:
@@ -234,6 +244,21 @@ mod tests {
         assert_eq!(coordinator.phase(), ReleasePhase::Aborted);
         assert_eq!(registry.active().version, 1);
         assert_eq!(registry.reclaim(), vec![2]);
+    }
+    #[test]
+    fn failed_rollback_never_overwrites_concurrent_activation() {
+        let registry = Arc::new(CodeRegistry::new(
+            CodeImage::new(1, [1; 32], 1, ()), 3).unwrap());
+        let coordinator = UpgradeCoordinator::new(Arc::clone(&registry));
+        coordinator.prepare_verified(CodeImage::new(2, [2; 32], 2, ())).unwrap();
+        coordinator.preflight(2).unwrap();
+        drop(coordinator.activate().unwrap());
+        coordinator.start_migration().unwrap();
+        registry.stage(CodeImage::new(3, [3; 32], 3, ())).unwrap();
+        drop(registry.activate(3).unwrap()); // Outside publisher.
+        assert_eq!(coordinator.commit(false), Err(UpgradeError::ConcurrentActivation));
+        assert_eq!(registry.active().version, 3);
+        assert_eq!(coordinator.phase(), ReleasePhase::Migrating);
     }
     #[test]
     fn successful_health_check_keeps_new_default_and_releases_old_pin() {
