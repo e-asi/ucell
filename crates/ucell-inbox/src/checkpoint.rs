@@ -17,6 +17,14 @@ const HEADER_NO_HASH:usize=8+8+32+4+4;
 const HEADER:usize=HEADER_NO_HASH+32;
 const RECORD:usize=16+8+16+32+32+1+4+4;
 
+/// Trusted independently stored activation fence. Saving only a copy
+/// beside the new journal does NOT provide rollback or tamper security.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct CheckpointAnchor{
+ pub source_sequence:u64,
+ pub source_tip:[u8;32],
+ pub checkpoint_tip:[u8;32],
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct CheckpointMetadata{
  /// Last fsync-backed sequence from the original (uncompacted) log.
@@ -28,6 +36,15 @@ pub struct CheckpointMetadata{
  pub checkpoint_tip:[u8;32],
  pub entries:usize,
  pub bytes:usize,
+}
+impl CheckpointMetadata{
+ pub fn anchor(self)->CheckpointAnchor{
+  CheckpointAnchor{
+   source_sequence:self.source_sequence,
+   source_tip:self.source_tip,
+   checkpoint_tip:self.checkpoint_tip,
+  }
+ }
 }
 pub(super) struct ParsedCheckpoint{
  pub entries:HashMap<RequestKey,Entry>,
