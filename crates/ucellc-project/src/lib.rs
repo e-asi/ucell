@@ -93,6 +93,21 @@ impl Loader{
     "module {module} contains Actor; Actor cross-module ABI not implemented"
    ));
   }
+  // The current cross-module linker only has scalar call signatures.
+  // Tagged aggregate ABI and ? early-return across code images must
+  // be defined before allowing public Option/Result imports.
+  let sum_type=|ty:&ucellc_parser::Type|
+   matches!(ty.name.as_str(),"Option"|"Result");
+  if parsed.items.iter().any(|item|match item{
+   Item::Function(f)=>
+    f.output.as_ref().is_some_and(&sum_type)||
+    f.params.iter().any(|p|sum_type(&p.ty)),
+   Item::Actor(_)=>false,
+  }){
+   return fail(format!(
+    "module {module} uses tagged Option/Result: cross-module native ABI pending"
+   ));
+  }
   self.visiting.insert(module.into());
   for dependency in &parsed.imports{
    if dependency==module{return fail("module cannot import itself");}
@@ -417,6 +432,14 @@ mod tests{
   write(&root,"app.a",
    "module app.a; import app.b; import app.c; fn main()->i64{return same();}");
   assert!(load(&root,"app.a").is_err());
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn tagged_sum_signature_is_not_silently_linked_as_scalar_module(){
+  let root=folder();
+  write(&root,"app.main",
+   "module app.main; fn main()->Result<i64,bool>{return Ok(7);}");
+  assert!(load(&root,"app.main").is_err());
   fs::remove_dir_all(root).unwrap();
  }
  #[test]
