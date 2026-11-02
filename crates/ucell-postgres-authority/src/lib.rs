@@ -18,6 +18,9 @@ use ucell_inbox::{
  JournalHead,OwnerEpoch,OwnerEpochAuthority,SegmentAuthority
 };
 
+pub mod lease;
+pub use lease::{LeaseSupervisor,RenewableOwner};
+
 pub const SCHEMA_SQL:&str=include_str!("../schema.sql");
 
 fn lock<T>(mutex:&Mutex<T>)->MutexGuard<'_,T>{
