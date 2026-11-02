@@ -49,3 +49,24 @@ This continuation made two linked compiler milestones:
 - **Offline multi-file module linker:** parser now carries ordered `import` declarations. New `ucellc-project` resolves `module a.b` from `ROOT/a/b.cer`, checks exact names, canonical root-bound files, max 64 modules, file and import size bounds, DAG cycles, explicit public visibility and ambiguous/private/undeclared functions. It emits globally unique native function names and rewrites module-qualified/unqualified static calls before HIR/MIR/LLVM; generic templates remain available for later scalar specialization. CLI adds `check-project`, `emit-project-llvm`, `build-project`; standalone calls with unresolved imports fail closed. Scalar project + cross-file generic examples and positive/negative source tests added. Actor cross-module linking, incremental compilation, aggregate APIs and stable hot-upgrade module ABI remain OPEN.
 
 No PostgreSQL dependency reintroduced; no compile, test, CI, native execution or benchmark was run. See `docs/cer-language-spec-v0.1.md`, `docs/CORE-ROADMAP.md`, `examples/generic-scalar` and `examples/module-project`.
+
+
+## Additional P0 compiler work: contextual inference and void calls
+
+- Scalar generic monomorphizer now applies expected result types from
+  declared locals/returns and concrete callee arguments; it infers
+  positive integer literals as `u64` only with a real `u64` context,
+  processes all concrete generic arguments before postponable
+  integer literals and propagates inferred types to nested generic
+  calls. Rejected negative/nonliteral conversions are not silently
+  allowed. Generic references from async/Actor handlers fail closed,
+  including references in while-loop conditions.
+- Scalar MIR and native LLVM add proper statement-level
+  `Instruction::CallUnit` and `call void`; no return register,
+  correct scalar argument ABI and no use of void result as a value.
+  `ucellc-project` tests also cover native void calls across modules.
+- Cross-module symbols now encode module path segments with their
+  lengths to eliminate dotted/underscore ambiguities in the
+  provisional LLVM symbol ABI. All native identities are still
+  experimental, not released.
+- No build, test, CI, runtime or benchmark executed. No SQL changes.
