@@ -32,3 +32,52 @@
 - High-level producer-side batching policy (latency budget, retry, priority, fairness) and distributed routing/backpressure; **do not** make storage or PostgreSQL a language runtime dependency.
 - Integration of typed Actor IDs and native hot-code image pins with cross-node envelopes.
 - Compile, run, fuzz and race-test the source changes before any production-readiness claim.
+
+
+## Multi-tag selective receive
+
+`TaggedMailbox` supports `try_recv_select(&[Tag])`,
+`recv_select(&[Tag], Duration)` and
+`try_recv_select_batch(&[Tag], max)`. Each operation considers the
+**head sequence of every selected tag**, and selects the minimum sequence.
+Thus the earliest globally enqueued matching message wins. This has
+O(number of requested tags) selection cost rather than walking the mailbox
+backlog, while retaining the global FIFO for unmatched messages. Repeated
+tags are harmless but duplicate the lookup work.
+
+For an empty selection, nonblocking receive returns no message;
+blocking receive fails immediately with `RecvError::Timeout`.
+A closed, drained mailbox yields `RecvError::Closed`. All blocking
+receive operations use the same mutex/Condvar predicate and are notified
+after send, transfer or close; the condition is always rechecked on wake.
+
+## Local hot-update / restart message handoff
+
+- `close_and_take_pending()` closes ingress and atomically detaches all
+  still-queued messages; the caller receives them in FIFO order. In-flight
+  messages already taken by a consumer are **not** recalled.
+- `try_handoff_to(&destination)` is an **all-or-nothing, same-process**
+  move of pending messages between same-type `TaggedMailbox<M>` queues.
+  It appends messages after any older destination messages and closes
+  the source on success. If target is full, closed, its sequence range
+  would overflow, allocation preflight fails, or source equals destination,
+  nothing moves; the source retains its prior open/closed state.
+- For deadlock freedom, the source and destination mutexes are acquired in
+  stable address order. The capacity check and sequence validation include
+  *every* transferred message before any mutation. Reserve operations run
+  before the transfer to minimize risk of partial updates from allocation.
+- No guest callback or message destructor runs under these locks.
+  Messages retain their exact ownership and native code-image pins through
+  the move; the target's caller subsequently controls destruction.
+- Transfer is O(pending message count) and holds both queue locks throughout
+  the move. It is for infrequent hot-upgrade/restart handoff, **not** a
+  high-frequency cross-Actor send or distributed migration protocol.
+- This is a **queue handoff primitive**, not an end-to-end Actor hot-update
+  transaction. A real upgrade also requires stopping/reaching safepoints
+  of in-flight handlers, checking schema/ABI compatibility, coordinating
+  code pins and state migrations, and rolling back if admission fails.
+
+Source-only regression cases cover multi-tag ordering, blocked waiters,
+two-way concurrent lock-order safety, full/closed/sequence-exhausted target
+rejection, FIFO preservation across moves, and native payload ownership
+without destructor calls during transfer. These fixtures have **not run**.
