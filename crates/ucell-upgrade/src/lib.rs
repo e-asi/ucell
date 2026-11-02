@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use ucell_code_lifetime::{CodeImage, CodeRegistry, RegistryError};
+use ucell_runtime::ActorPause;
 use ucell_schema::{decode, encode, Error as SchemaError, Schema, Value};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -683,6 +684,51 @@ pub fn migrate_additive_batch(
     migrate_additive_batch_bounded(cells,target,schema,64*1024*1024)
 }
 
+/// Require explicit, live quiescence capabilities before migrating
+/// states associated with a homogeneous group of Actors.
+///
+/// An ActorPause<M> is issued only after the runtime closes ingress
+/// (new sends rejected) and processes its existing queue. The release
+/// coordinator MUST keep the capabilities alive through its schema,
+/// ABI and health checks and resume each Actor ONLY after publishing the
+/// new CodeImage. A caller still owns the mapping from Actor to its
+/// VersionedCell: this function does not infer identities or migrate
+/// in-flight native/async callbacks.
+///
+/// No migration begins if even one Actor has not drained, has stopped
+/// or has lost its pause epoch. This prevents partial publication on
+/// basic Actor-safepoint failure. State migration itself uses the
+/// existing all-cell compare-and-swap transaction.
+pub fn migrate_additive_paused_batch_bounded<M:Send+'static>(
+    entries:&[(&ActorPause<M>,&VersionedCell)],
+    target:Arc<CodeImage>,schema:Schema,max_prepared_bytes:usize,
+)->Result<BatchMigrationReceipt,UpgradeError>{
+    const MAX_BATCH:usize=1024;
+    if entries.len()>MAX_BATCH{
+        return Err(UpgradeError::MigrationRejected);
+    }
+    if entries.iter().any(|(pause,_)|!pause.is_quiescent()){
+        return Err(UpgradeError::StateConflict);
+    }
+    let mut actor_ids=HashSet::with_capacity(entries.len());
+    if entries.iter().any(|(pause,_)|!actor_ids.insert(pause.actor_id())){
+        return Err(UpgradeError::StateConflict);
+    }
+    let cells=entries.iter().map(|(_,cell)|*cell).collect::<Vec<_>>();
+    migrate_additive_batch_checkpointed_bounded(
+        &cells,target,schema,max_prepared_bytes
+    )
+}
+/// Default 64MiB state-preparation budget variant of the paused
+/// multi-Actor batch migration API.
+pub fn migrate_additive_paused_batch<M:Send+'static>(
+    entries:&[(&ActorPause<M>,&VersionedCell)],
+    target:Arc<CodeImage>,schema:Schema,
+)->Result<BatchMigrationReceipt,UpgradeError>{
+    migrate_additive_paused_batch_bounded(
+        entries,target,schema,64*1024*1024
+    )
+}
 /// Convenient default-bounded migration returning its exact old
 /// checkpoints for a later all-or-nothing health-gate rollback.
 /// The receipt retains old CodeImages until the caller releases it.
@@ -828,6 +874,74 @@ mod tests {
         assert_eq!((first.revision(),second.revision()),(2,2));
         assert_eq!(receipt.rollback(&[&first,&second]),
             Err(UpgradeError::StateConflict));
+    }
+    #[test]
+    fn paused_batch_migration_requires_every_actor_to_be_fully_drained(){
+        use ucell_runtime::{ActorDecision,Runtime};
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let actor=runtime.spawn(2,|_:u64,_|ActorDecision::Continue).unwrap();
+        let state=VersionedCell::new(
+            Arc::new(CodeImage::new(1,[1;32],1,())),schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(3))]))
+        ).unwrap();
+        let pause=actor.request_pause_after_drain().unwrap();
+        assert!(pause.is_quiescent());
+        let receipt=migrate_additive_paused_batch(
+            &[(&pause,&state)],
+            Arc::new(CodeImage::new(2,[2;32],2,())),schema(2)
+        ).unwrap();
+        assert_eq!(receipt.verify_published(&[&state]),Ok(()));
+        assert_eq!(state.version(),2);
+        assert_eq!(receipt.rollback(&[&state]),Ok(1));
+        assert_eq!(state.version(),1);
+        assert!(pause.resume());
+        assert!(actor.try_send(5).is_ok());
+        runtime.shutdown();
+    }
+    #[test]
+    fn paused_batch_rejects_unfinished_actor_without_mutating_other_states(){
+        use ucell_runtime::{ActorDecision,Runtime};
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let mut runtime=Runtime::new(2,1).unwrap();
+        let ready=runtime.spawn(2,|_:u64,_|ActorDecision::Continue).unwrap();
+        let (entered_tx,entered_rx)=mpsc::channel();
+        let (resume_tx,resume_rx)=mpsc::channel();
+        let blocked=runtime.spawn(2,move |_:u64,_|{
+            entered_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+            ActorDecision::Continue
+        }).unwrap();
+        blocked.try_send(1).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let first=VersionedCell::new(
+            Arc::new(CodeImage::new(1,[1;32],1,())),schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(2))]))
+        ).unwrap();
+        let second=VersionedCell::new(
+            Arc::new(CodeImage::new(1,[1;32],1,())),schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(7))]))
+        ).unwrap();
+        let ready_pause=ready.request_pause_after_drain().unwrap();
+        let pending_pause=blocked.request_pause_after_drain().unwrap();
+        assert!(ready_pause.is_quiescent());
+        assert!(!pending_pause.is_quiescent());
+        assert!(matches!(
+            migrate_additive_paused_batch(
+                &[(&ready_pause,&first),(&pending_pause,&second)],
+                Arc::new(CodeImage::new(2,[2;32],2,())),schema(2)
+            ),Err(UpgradeError::StateConflict)
+        ));
+        assert_eq!((first.version(),second.version()),(1,1));
+        resume_tx.send(()).unwrap();
+        let deadline=std::time::Instant::now()+Duration::from_secs(3);
+        while !pending_pause.is_quiescent(){
+            assert!(std::time::Instant::now()<deadline);
+            std::thread::yield_now();
+        }
+        assert!(ready_pause.resume());
+        assert!(pending_pause.resume());
+        runtime.shutdown();
     }
     #[test]
     fn receipt_verify_published_accepts_exact_target_until_actor_turn(){
