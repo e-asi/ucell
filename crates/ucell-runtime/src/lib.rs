@@ -881,6 +881,64 @@ mod tests {
         runtime.shutdown();
     }
     #[test]
+    fn handler_panic_during_pause_invalidates_capability_and_publishes_exit(){
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let (entered_tx,entered_rx)=mpsc::channel();
+        let (release_tx,release_rx)=mpsc::channel();
+        let actor=runtime.spawn(3,move |_:u64,_|->ActorDecision{
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            panic!("guest handler stopped during pending upgrade");
+        }).unwrap();
+        let (exit_tx,exit_rx)=mpsc::sync_channel(1);
+        actor.watch_exit(exit_tx).unwrap();
+        actor.try_send(1).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let pause=actor.request_pause_after_drain().unwrap();
+        assert!(!pause.is_quiescent());
+        release_tx.send(()).unwrap();
+        let exit=exit_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(exit.reason,StopReason::Panicked);
+        assert!(!pause.is_quiescent());
+        assert!(!pause.resume());
+        assert_eq!(actor.try_send(2),Err(SendError::Closed(2)));
+        runtime.shutdown();
+    }
+    #[test]
+    fn cancel_pending_pause_never_spawns_duplicate_scheduler_tokens(){
+        let mut runtime=Runtime::new(2,1).unwrap();
+        let (entered_tx,entered_rx)=mpsc::channel();
+        let (resume_tx,resume_rx)=mpsc::channel();
+        let active=Arc::new(AtomicUsize::new(0));
+        let peak=Arc::new(AtomicUsize::new(0));
+        let a=Arc::clone(&active);
+        let p=Arc::clone(&peak);
+        let actor=runtime.spawn(5,move |n:u64,_|{
+            let count=a.fetch_add(1,Ordering::SeqCst)+1;
+            p.fetch_max(count,Ordering::SeqCst);
+            entered_tx.send(n).unwrap();
+            resume_rx.recv().unwrap();
+            a.fetch_sub(1,Ordering::SeqCst);
+            ActorDecision::Continue
+        }).unwrap();
+        actor.try_send(1).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        actor.try_send(2).unwrap();
+        let pause=actor.request_pause_after_drain().unwrap();
+        assert!(!pause.is_quiescent());
+        assert!(pause.resume()); // cancels before old queued turns finish
+        actor.try_send(3).unwrap();
+        resume_tx.send(()).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        resume_tx.send(()).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        resume_tx.send(()).unwrap();
+        until(||actor.status().processed==3);
+        assert_eq!(peak.load(Ordering::SeqCst),1,
+            "canceling pause cannot schedule a concurrent handler");
+        runtime.shutdown();
+    }
+    #[test]
     fn forgotten_pause_capability_fails_closed_until_actor_is_closed(){
         let mut runtime=Runtime::new(1,2).unwrap();
         let actor=runtime.spawn(2,|_:u64,_|ActorDecision::Continue).unwrap();
