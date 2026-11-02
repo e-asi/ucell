@@ -82,7 +82,16 @@ pub fn decode(bytes:&[u8])->Result<WireEnvelope,Error>{
  }
  let arguments=decode_value(&bytes[HEADER..])?;
  if !matches!(arguments,Value::Record(_)){return Err(Error::InvalidArguments);}
- Ok(WireEnvelope{actor_type_id,schema_version,handler_id,request_id,arguments})
+ let decoded=WireEnvelope{
+  actor_type_id,schema_version,handler_id,request_id,arguments
+ };
+ // A checksum alone does NOT make alternative byte encodings safe.
+ // Enforce ONE canonical representation for durable request IDs and
+ // fingerprints, or two wire forms could share a decoded request and
+ // bypass the intended replay-conflict semantics. This single encode
+ // replaces downstream per-message canonical sizing/re-encoding.
+ if encode(&decoded)?.as_slice()!=bytes{return Err(Error::NonCanonical);}
+ Ok(decoded)
 }
 fn read<T>(lock:&RwLock<T>)->RwLockReadGuard<'_,T>{
  lock.read().unwrap_or_else(|p|p.into_inner())
