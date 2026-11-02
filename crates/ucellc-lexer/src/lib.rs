@@ -46,21 +46,40 @@ pub fn tokenize(input:&str)->Result<Vec<Token>,Vec<LexError>>{
    }
    Kind::Ident(input[start..pos].into())
   }else if c.is_ascii_digit(){
-   pos+=1;
-   if input[start..].starts_with("0x"){
-    pos=start+2;
-    while input.as_bytes().get(pos).is_some_and(|c|c.is_ascii_hexdigit()||*c==b'_'){pos+=1;}
-    let digits=input[start+2..pos].replace('_',"");
-    match i64::from_str_radix(&digits,16){
-     Ok(n)=>Kind::Integer(n),
-     Err(_)=>{errors.push(LexError{span:start..pos,message:"invalid hexadecimal integer".into()});continue;}
-    }
-   }else{
-    while input.as_bytes().get(pos).is_some_and(|c|c.is_ascii_digit()||*c==b'_'){pos+=1;}
-    let digits=input[start..pos].replace('_',"");
-    match digits.parse::<i64>(){
-     Ok(n)=>Kind::Integer(n),
-     Err(_)=>{errors.push(LexError{span:start..pos,message:"integer overflow".into()});continue;}
+   // Explicit binary/octal/hex and decimal literals share checked
+   // parsing and underscore validation. A malformed token must not
+   // silently split into two identifiers or wrap an i64.
+   let (radix,offset)=if input[start..].starts_with(["0x","0X"]){
+    (16u32,2usize)
+   }else if input[start..].starts_with(["0b","0B"]){
+    (2u32,2usize)
+   }else if input[start..].starts_with(["0o","0O"]){
+    (8u32,2usize)
+   }else{(10u32,0usize)};
+   pos=start+offset;
+   while input.as_bytes().get(pos).is_some_and(|byte|
+    byte.is_ascii_alphanumeric()||*byte==b'_'){
+    pos+=1;
+   }
+   let literal=&input[start+offset..pos];
+   let valid=!literal.is_empty()&&
+    !literal.starts_with('_')&&!literal.ends_with('_')&&
+    !literal.contains("__")&&literal.bytes().all(|byte|
+     byte==b'_'||char::from(byte).to_digit(radix).is_some()
+    );
+   if !valid{
+    errors.push(LexError{
+     span:start..pos,message:"invalid integer literal or digit separator".into()
+    });
+    continue;
+   }
+   let digits=literal.replace('_',"");
+   match i64::from_str_radix(&digits,radix){
+    Ok(value)=>Kind::Integer(value),
+    Err(_)=>{
+     errors.push(LexError{
+      span:start..pos,message:"integer overflow".into()
+     });continue;
     }
    }
   }else if c=='"'{ 
@@ -110,6 +129,26 @@ mod tests{
   let ts=tokenize("module 游戏; /* nested /* ok */ */ fn main() { 0x2a }").unwrap();
   assert_eq!(ts[1].kind,Kind::Ident("游戏".into()));
   assert!(ts.iter().any(|t|t.kind==Kind::Integer(42)));
+ }
+ #[test]
+ fn checked_binary_octal_hex_decimal_with_separators(){
+  let tokens=tokenize("0b1010_0011 0o755 0Xff 1_000_002 0B11 0O10").unwrap();
+  let integers=tokens.iter().filter_map(|t|match t.kind{
+   Kind::Integer(value)=>Some(value),_=>None
+  }).collect::<Vec<_>>();
+  assert_eq!(integers,vec![163,493,255,1_000_002,3,8]);
+ }
+ #[test]
+ fn rejects_malformed_numeric_literals_without_silent_token_splits(){
+  for source in [
+   "0x","0b","0o","0b102","0o98","0xGG",
+   "0x_FF","123_","1__0","9223372036854775808",
+   "0xFFFFFFFFFFFFFFFF","123foo"
+  ]{
+   let diagnostics=tokenize(source).unwrap_err();
+   assert!(!diagnostics.is_empty(),"bad literal accepted: {source}");
+   assert_eq!(diagnostics[0].span.start,0);
+  }
  }
  #[test]
  fn errors_have_positions(){
