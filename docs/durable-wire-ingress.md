@@ -315,6 +315,79 @@ receipts. Automatic server bootstrap, TLS/client identity binding,
 connection teardown policy, flow control across the Actor callback
 boundary and OS-target end-to-end acceptance remain unfinished.
 
+## Host-owned real TCP lifecycle (new source milestone)
+
+A complete optional control-loop facade now exists:
+
+```rust
+use ucell_net::wire_service::InboundLimits;
+use ucell_release::{DurableTcpService,DurableTcpEvent};
+
+// Runtime, signed ReleaseManager, stable ActorKey, DurableWireGate,
+// EffectExecutor and DurableActorRoutePump have been initialized.
+let mut service = DurableTcpService::bind(
+    &runtime, "127.0.0.1:0",
+    InboundLimits::default(),
+    durable_actor_pump,
+    128, 8 * 1024 * 1024, // Host queue slots and total owned bytes
+)?;
+
+loop {
+    // Run on a Host control thread, NOT on an Actor scheduler worker.
+    for event in service.poll(64, 128) {
+        match event {
+            DurableTcpEvent::Admission(admission) => {
+                // Admitted / Replay / Uncertain; handle explicitly.
+            }
+            DurableTcpEvent::Completion(completion) => {
+                // Inspect TCP write receipts; do NOT assume peer delivery.
+            }
+            DurableTcpEvent::Rejected(rejected) => {
+                // Examine the original connection, request and reason.
+                // A dispatch-uncertain failure MUST NOT auto-reexecute.
+            }
+        }
+    }
+    // The application integrates this polling with its own
+    // event loop/timer and shutdown signal.
+}
+```
+
+`ActorWireServer::bind_routed_inbox` starts the existing Mio listener
+only after a bounded Host `RoutedWireInbox` and the shared
+`WireRetryDriver` are published. Each accepted message carries
+a same-connection reply capability. Its canonical frame length is
+measured ONCE during validated decoding, and reused for ingress and
+Host queue byte budgets; no extra large-payload serialization occurs
+on every capacity retry.
+
+The Host FIFO has independent message and byte limits. When full,
+`WireIngress` preserves the original envelope in the per-connection
+queue and withholds read credit, then resumes via the coalesced retry
+notification on Host pop. An individually oversized request is
+rejected/closed instead of remaining perpetually blocked. A shared
+`DurableTcpService` can hold at most one additional pre-dispatch
+request if the underlying durable execution pump is full; it retries
+that exact request before consuming newer Host FIFO entries.
+
+`poll(max_completions, max_admissions)` processes already finished
+durable calls first (making room), then admits bounded new work.
+It emits explicit `Rejected`, `Uncertain`, `Replay`, `Admitted`
+and `Replied` outcomes instead of silently rerunning Effects or
+discarding a failed response write. Its `shutdown()` tears down
+network ingress and closes the Host FIFO. Already dispatched Effects
+remain under the durable uncertain/reconciliation contract.
+
+This milestone adds unexecuted source fixtures for real loopback
+TCP two-request FIFO backpressure, shutdown, canonical split/coalesced
+frames, and a full Host loopback request -> fsync commit -> UCELRESP
+write -> second-connection exact replay with a single Guest invocation.
+
+**Not production-ready:** no runtime test has been executed, and there
+is no TLS/mTLS, authenticated remote ActorKey mapping, transport ACK,
+connection-principal authorization, host scheduling integration with
+a real production daemon, journal compaction, or multi-node fencing.
+
 ## Limits and boundaries
 
 - A committed WireResponse does not prove the external database,
