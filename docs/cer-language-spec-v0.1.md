@@ -515,6 +515,12 @@ ucellc emit-project-llvm ROOT_DIR ENTRY_MODULE OUTPUT.ll
 ucellc build-project ROOT_DIR ENTRY_MODULE OUTPUT
 ```
 
+The selected entry module MUST define a synchronous, non-generic,
+zero-argument `main` with a unit or i64/u64/bool result; otherwise
+project linking fails before LLVM emission. This initial project
+profile intentionally builds an executable rather than a standalone
+shared library.
+
 A complete source example is in
 `examples/module-project/app/main.cer`,
 `examples/module-project/app/math.cer`. The project suite
