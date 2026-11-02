@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::panic::{catch_unwind,AssertUnwindSafe};
 use std::sync::{Arc,RwLock,mpsc::{self,SyncSender,Receiver}};
 use std::time::{Duration,Instant};
-use ucell_runtime::{ActorContext,ActorDecision,ActorRef,ActorExit,Runtime,RuntimeError,SendError,StopReason};
+use ucell_runtime::{ActorContext,ActorDecision,ActorRef,ActorExit,Runtime,RuntimeError,SendError,SendBatchError,StopReason};
 
 type Handler<M>=Box<dyn FnMut(M,&ActorContext)->ActorDecision+Send+'static>;
 type Factory<M>=Arc<dyn Fn()->Handler<M>+Send+Sync>;
@@ -82,6 +82,23 @@ impl<M:Send+'static> SupervisedRef<M>{
   // Serialize address selection/admission against pointer replacement.
   // A sender arriving after restart publication cannot send to old Actor.
   self.0.read().unwrap_or_else(|p|p.into_inner()).try_send(message)
+ }
+ /// Batch admission is serialized against supervisor address
+ /// replacement exactly like try_send. A rejected Vec is returned
+ /// intact for producer-side retry or backpressure.
+ pub fn try_send_batch(&self,messages:Vec<M>)->Result<(),SendBatchError<M>>{
+  self.0.read().unwrap_or_else(|p|p.into_inner()).try_send_batch(messages)
+ }
+ /// Non-reserving headroom of the currently published Actor.
+ pub fn available_capacity(&self)->usize{
+  self.0.read().unwrap_or_else(|p|p.into_inner()).available_capacity()
+ }
+ /// Administrative, graceful quiescence of the CURRENT Actor only.
+ /// Clone the address under the supervisor read lock, then release it
+ /// before the close may synchronously publish user exit callbacks.
+ pub fn close_after_drain(&self)->bool{
+  let current=self.0.read().unwrap_or_else(|p|p.into_inner()).clone();
+  current.close_after_drain()
  }
  pub fn id(&self)->ucell_runtime::ActorId{
   self.0.read().unwrap_or_else(|p|p.into_inner()).id()
@@ -309,6 +326,51 @@ impl Drop for Supervisor<'_>{
 mod tests{
  use super::*;
  use std::{sync::atomic::{AtomicUsize,Ordering},thread};
+ #[test]
+ fn supervised_address_batches_and_admin_drain_do_not_autorestart(){
+  use std::sync::mpsc;
+  let runtime=Runtime::new(1,1).unwrap();
+  let mut supervisor=Supervisor::new(&runtime,3,Duration::from_secs(5));
+  let (started_tx,started_rx)=mpsc::channel();
+  let (resume_tx,resume_rx)=mpsc::channel();
+  let rx=Arc::new(std::sync::Mutex::new(resume_rx));
+  let count=Arc::new(AtomicUsize::new(0));
+  let watch=Arc::clone(&count);
+  let address=supervisor.add_with_policy(4,RestartPolicy::Permanent,move||{
+   let notify=started_tx.clone();
+   let rx=Arc::clone(&rx);
+   let count=Arc::clone(&watch);
+   move|value:u32,_:&ActorContext|{
+    notify.send(value).unwrap();
+    rx.lock().unwrap().recv().unwrap();
+    count.fetch_add(1,Ordering::SeqCst);
+    ActorDecision::Continue
+   }
+  }).unwrap();
+  let original=address.id();
+  address.try_send(1).unwrap();
+  assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)),Ok(1));
+  assert_eq!(address.available_capacity(),4);
+  address.try_send_batch(vec![2,3]).unwrap();
+  assert!(address.close_after_drain());
+  assert!(!address.close_after_drain());
+  assert_eq!(address.available_capacity(),0);
+  assert!(matches!(address.try_send(4),Err(SendError::Closed(4))));
+  resume_tx.send(()).unwrap();
+  assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)),Ok(2));
+  resume_tx.send(()).unwrap();
+  assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)),Ok(3));
+  resume_tx.send(()).unwrap();
+  let deadline=Instant::now()+Duration::from_secs(4);
+  while count.load(Ordering::SeqCst)!=3{
+   assert!(Instant::now()<deadline);
+   thread::yield_now();
+  }
+  assert_eq!(supervisor.poll(),Ok(0));
+  assert_eq!(address.id(),original,
+   "administrative graceful close must not trigger Permanent restart");
+  supervisor.shutdown();
+ }
  #[test]
  fn restarts_panicked_actor(){
   let runtime=Runtime::new(2,4).unwrap();
