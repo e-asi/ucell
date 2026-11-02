@@ -687,8 +687,9 @@ pub fn migrate_additive_batch(
 /// Require explicit, live quiescence capabilities before migrating
 /// states associated with a homogeneous group of Actors.
 ///
-/// An ActorPause<M> is issued only after the runtime closes ingress
-/// (new sends rejected) and processes its existing queue. The release
+/// An ActorPause<M> is issued while the runtime closes new ingress;
+/// the capability becomes quiescent only AFTER its queued turns finish.
+/// The release
 /// coordinator MUST keep the capabilities alive through its schema,
 /// ABI and health checks and resume each Actor ONLY after publishing the
 /// new CodeImage. A caller still owns the mapping from Actor to its
