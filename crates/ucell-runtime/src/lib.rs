@@ -77,6 +77,10 @@ pub struct ActorStatus {
     pub scheduled: bool,
     pub closed: bool,
     pub drain_requested: bool,
+    /// Admission is frozen while already queued turns finish.
+    pub pause_requested: bool,
+    /// No scheduled or in-flight Actor turn remains; handler is alive.
+    pub paused: bool,
     pub processed: u64,
     pub stop_reason: Option<StopReason>,
 }
@@ -142,6 +146,8 @@ struct MailboxState<M> {
     running: bool,
     /// Stop new ingress but allow queued messages to finish.
     drain_requested: bool,
+    pause_requested: bool,
+    paused: bool,
     exit_published: bool,
     // Exit must await all native destructor/drop paths, not only handler.
     draining: usize,
@@ -289,7 +295,7 @@ where
         for _ in 0..budget {
             let message = {
                 let mut state = lock(&self.mailbox.state);
-                if state.closed {
+                if state.closed || state.paused {
                     state.scheduled = false;
                     return false;
                 }
@@ -300,6 +306,7 @@ where
                     },
                     None => {
                         state.scheduled = false;
+                        if state.pause_requested {state.paused=true;}
                         return false;
                     }
                 }
@@ -341,6 +348,10 @@ where
                     state.closed=true;
                     state.stop_reason=Some(StopReason::ExplicitClose);
                 }
+                if state.pause_requested&&!state.closed&&state.messages.is_empty(){
+                    state.paused=true;
+                    state.scheduled=false;
+                }
                 let abandoned = if state.closed {
                     state.scheduled = false;
                     state.draining+=1;
@@ -356,9 +367,12 @@ where
                 finish_drain(&self.mailbox,self.id);
                 return false;
             }
+            // Once the final admitted message finishes, the Actor is
+            // quiescent but NOT exited. No ready token is republished.
+            if lock(&self.mailbox.state).paused{return false;}
         }
         let mut state = lock(&self.mailbox.state);
-        if state.messages.is_empty() || state.closed {
+        if state.messages.is_empty() || state.closed || state.paused {
             state.scheduled = false;
             false
         } else {
@@ -467,6 +481,8 @@ impl<M: Send + 'static> ActorRef<M> {
             scheduled: state.scheduled,
             closed: state.closed,
             drain_requested: state.drain_requested,
+            pause_requested: state.pause_requested,
+            paused: state.paused,
             processed: state.processed,
             stop_reason: state.stop_reason,
         }
@@ -478,9 +494,51 @@ impl<M: Send + 'static> ActorRef<M> {
     pub fn available_capacity(&self)->usize{
         if self.scheduler.is_stopped(){return 0;}
         let state=lock(&self.mailbox.state);
-        if state.closed||state.drain_requested{0}else{
+        if state.closed||state.drain_requested||state.pause_requested{0}else{
             self.mailbox.capacity.saturating_sub(state.messages.len())
         }
+    }
+    /// Freeze new message admission, process every message already
+    /// queued, then enter a LIVE, quiescent Actor state. No exit event
+    /// is published, no handler is destroyed and no ActorId changes.
+    ///
+    /// The caller MUST observe is_paused() before migrating in-memory
+    /// state or switching the native code image. This is cooperative:
+    /// blocking handlers and external pending async callbacks still
+    /// require their own safe-point/side-effect coordination.
+    pub fn request_pause_after_drain(&self)->bool{
+        if self.scheduler.is_stopped(){return false;}
+        let mut state=lock(&self.mailbox.state);
+        if state.closed||state.drain_requested||state.pause_requested{
+            return false;
+        }
+        state.pause_requested=true;
+        if !state.running&&!state.scheduled&&state.messages.is_empty(){
+            state.paused=true;
+        }
+        true
+    }
+    /// Restore admission after quiescence, or cancel a still-pending
+    /// pause request. If a handler terminated in the meantime this
+    /// cannot reopen the Actor; close/shutdown is irreversible.
+    /// Only the release coordinator should call this while a cutover
+    /// is in progress.
+    pub fn resume_after_pause(&self)->bool{
+        if self.scheduler.is_stopped(){return false;}
+        let mut state=lock(&self.mailbox.state);
+        if state.closed||state.drain_requested||!state.pause_requested{
+            return false;
+        }
+        state.pause_requested=false;
+        state.paused=false;
+        true
+    }
+    /// True only after the final queued handler is completed and no
+    /// Actor execution token remains. Unlike is_quiescent(), this does
+    /// NOT imply terminal exit or release of handler CodeImage pins.
+    pub fn is_paused(&self)->bool{
+        let state=lock(&self.mailbox.state);
+        state.paused&&!state.running&&!state.scheduled&&!state.closed
     }
     /// Stop new ingress but run all messages already queued before
     /// publishing the one-shot ExplicitClose event.
@@ -516,7 +574,7 @@ impl<M: Send + 'static> ActorRef<M> {
             return Err(SendError::RuntimeStopped(message));
         }
         let mut state = lock(&self.mailbox.state);
-        if state.closed||state.drain_requested{
+        if state.closed||state.drain_requested||state.pause_requested{
             return Err(SendError::Closed(message));
         }
         if state.messages.len() >= self.mailbox.capacity {
@@ -548,7 +606,7 @@ impl<M: Send + 'static> ActorRef<M> {
             return Err(SendBatchError::RuntimeStopped(messages));
         }
         let mut state=lock(&self.mailbox.state);
-        if state.closed||state.drain_requested{
+        if state.closed||state.drain_requested||state.pause_requested{
             return Err(SendBatchError::Closed(messages));
         }
         // Use subtraction, never pending+count: attacker-chosen batch
@@ -599,6 +657,8 @@ impl Runtime {
                 stop_reason: None,
                 running: false,
                 drain_requested: false,
+                pause_requested:false,
+                paused:false,
                 exit_published: false,
                 draining: 0,
                 watchers: Vec::new(),
@@ -740,6 +800,76 @@ mod tests {
         assert_eq!(actor.status().processed,0);
         assert_eq!(actor.status().pending,0);
         assert!(rx.try_recv().is_err());
+        runtime.shutdown();
+    }
+    #[test]
+    fn pause_after_drain_preserves_actor_identity_and_no_exit_is_emitted(){
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let (entered_tx,entered_rx)=mpsc::channel();
+        let (release_tx,release_rx)=mpsc::channel();
+        let actor=runtime.spawn(3,move |number:u64,_|{
+            entered_tx.send(number).unwrap();
+            release_rx.recv().unwrap();
+            ActorDecision::Continue
+        }).unwrap();
+        let id=actor.id();
+        let (notify,events)=mpsc::sync_channel(1);
+        actor.watch_exit(notify).unwrap();
+        actor.try_send(1).unwrap();
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)),Ok(1));
+        actor.try_send_batch(vec![2,3]).unwrap();
+        assert!(actor.request_pause_after_drain());
+        assert!(!actor.request_pause_after_drain());
+        assert!(actor.status().pause_requested);
+        assert!(!actor.is_paused());
+        assert_eq!(actor.available_capacity(),0);
+        assert_eq!(actor.try_send(4),Err(SendError::Closed(4)));
+        release_tx.send(()).unwrap();
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)),Ok(2));
+        release_tx.send(()).unwrap();
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)),Ok(3));
+        release_tx.send(()).unwrap();
+        let deadline=Instant::now()+Duration::from_secs(3);
+        while !actor.is_paused(){
+            assert!(Instant::now()<deadline);
+            thread::yield_now();
+        }
+        assert_eq!(actor.id(),id);
+        assert!(!actor.status().closed);
+        assert_eq!(actor.status().processed,3);
+        assert!(events.try_recv().is_err());
+        assert!(actor.resume_after_pause());
+        assert!(!actor.is_paused());
+        actor.try_send(5).unwrap();
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)),Ok(5));
+        release_tx.send(()).unwrap();
+        until(||actor.status().processed==4);
+        runtime.shutdown();
+    }
+    #[test]
+    fn idle_pause_is_reversible_without_scheduling_a_handler(){
+        let mut runtime=Runtime::new(1,2).unwrap();
+        let actor=runtime.spawn(2,|_:u64,_|ActorDecision::Continue).unwrap();
+        assert!(actor.request_pause_after_drain());
+        assert!(actor.is_paused());
+        assert_eq!(actor.status().processed,0);
+        assert_eq!(actor.try_send_batch(vec![1,2]),
+            Err(SendBatchError::Closed(vec![1,2])));
+        assert!(actor.resume_after_pause());
+        assert!(actor.try_send(3).is_ok());
+        until(||actor.status().processed==1);
+        runtime.shutdown();
+    }
+    #[test]
+    fn close_overrides_pause_and_cannot_be_resumed(){
+        let mut runtime=Runtime::new(1,2).unwrap();
+        let actor=runtime.spawn(3,|_:u64,_|ActorDecision::Continue).unwrap();
+        assert!(actor.request_pause_after_drain());
+        assert!(actor.is_paused());
+        assert!(actor.close());
+        assert!(!actor.resume_after_pause());
+        assert!(!actor.is_paused());
+        assert!(actor.is_quiescent());
         runtime.shutdown();
     }
     #[test]
