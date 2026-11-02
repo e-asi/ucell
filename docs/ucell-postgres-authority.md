@@ -175,3 +175,15 @@ provider adapters, backup/restore and authority promotion
 procedures, bounded independent lease renewal, SQL transaction
 idempotency at request granularity, log orphan-tail reconciliation,
 and multi-host availability/performance benchmarking.
+
+
+## Single-record orphan-tail reconciliation follow-up
+
+Source-only `DurableInbox::inspect_authoritative_tail` and
+`adopt_single_tail_from_authority` now expose an explicit, externally
+fenced read-only forensic classification and approval-gated CAS of ONE
+complete orphan transition. No automatic replay or truncation occurs.
+The `rotate_if_needed_managed` Host-polled threshold/savings guard
+avoids non-beneficial compaction loops; it neither deletes segments nor
+starts background automation. See `docs/durable-inbox-tail-recovery.md`.
+No runtime acceptance has been performed.
