@@ -18,6 +18,8 @@ type Job=Arc<dyn Runnable>;
 struct Shared{
  injector:Injector<Job>,
  stopped:AtomicBool,
+ // Admission and shutdown share one short critical section.
+ admission:Mutex<()>,
  threads:Mutex<Vec<Thread>>,
  round_robin:AtomicUsize,
 }
@@ -26,8 +28,10 @@ pub struct SchedulerHandle{shared:Arc<Shared>}
 impl SchedulerHandle{
  /// Admission is not a durability guarantee. Shutdown may drop queued work.
  pub fn enqueue(&self,job:Job)->bool{
+  let admission=lock(&self.shared.admission);
   if self.shared.stopped.load(Ordering::Acquire){return false;}
   self.shared.injector.push(job);
+  drop(admission);
   self.wake_one();true
  }
  pub fn is_stopped(&self)->bool{self.shared.stopped.load(Ordering::Acquire)}
@@ -48,6 +52,7 @@ impl Scheduler{
   assert!(worker_count>0&&budget>0);
   let shared=Arc::new(Shared{
    injector:Injector::new(),stopped:AtomicBool::new(false),
+   admission:Mutex::new(()),
    threads:Mutex::new(Vec::new()),round_robin:AtomicUsize::new(0),
   });
   let mut locals=Vec::with_capacity(worker_count);
@@ -71,9 +76,22 @@ impl Scheduler{
  }
  pub fn handle(&self)->SchedulerHandle{self.handle.clone()}
  pub fn shutdown(&mut self){
-  self.handle.shared.stopped.store(true,Ordering::Release);
+  // Enqueues cannot be published after this shutdown boundary.
+  {
+   let _admission=lock(&self.handle.shared.admission);
+   self.handle.shared.stopped.store(true,Ordering::Release);
+  }
   for handle in lock(&self.handle.shared.threads).iter(){handle.unpark();}
   for worker in self.workers.drain(..){let _=worker.join();}
+  // Release queued native pins even if SchedulerHandle clones remain.
+  // No scheduler lock is held during a job destructor.
+  loop {
+   match self.handle.shared.injector.steal(){
+    Steal::Success(job)=>drop(job),
+    Steal::Retry=>continue,
+    Steal::Empty=>break,
+   }
+  }
  }
 }
 impl Drop for Scheduler{fn drop(&mut self){self.shutdown();}}
