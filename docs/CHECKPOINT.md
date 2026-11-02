@@ -450,3 +450,27 @@ Cargo workspace 是 `crates/*` 动态成员；这两个 crate 删除后不再成
   hot-update ABI are still pending. No Rust compilation,
   llvm-as, clang, unit tests, integration or benchmarks
   were run.
+
+
+## 2026-11-02 P0 arithmetic continuation: checked native div/rem/order (SOURCE ONLY)
+
+- Still only `feature/runtime-s0` and never `main`.
+  No SQL, no PostgreSQL dependencies, no cargo compiler,
+  clang verifier, tests, CI or native execution.
+- `ucellc-mir::tagged`: added verified binary operations
+  Divide, Remainder, Less/LessEqual, Greater/GreaterEqual.
+  Integer divisions and ordered comparisons require exact
+  matching i64/u64 scalar types; ordered results are bool.
+  SSA verifier lists all operands/destinations for the new
+  operations and still forbids uninitialized/cross-branch
+  uses.
+- `ucellc-llvm::tagged_llvm`: integer `/` and `%`
+  explicitly branch to trap on divisor 0; signed i64 min
+  divided or remainder by -1 also traps before LLVM
+  `sdiv/srem` so no LLVM poison/UB is relied upon.
+  Signed/unsigned comparisons emit `icmp slt/sle/sgt/sge`
+  or `icmp ult/ule/ugt/uge` based on source scalar kind.
+  Added LLVM-IR-oriented regression fixtures, NOT executed.
+- Pending: nested tagged destructuring and ownership,
+  generic Option/Result specialization, Phi joins, loops,
+  Actor/async frame ABI, dynamic hot-update signatures.
