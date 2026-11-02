@@ -425,15 +425,7 @@ impl Lower<'_>{
   if arms.is_empty(){return fail("tagged match cannot be empty");}
   // Resolve sum-typed sources without inventing a contextual constructor
   // type; an unannotated constructor is ambiguous and must be rejected.
-  let source=match scrutinee{
-   Expr::Variable(name)=>{
-    *self.locals.get(name).ok_or_else(||
-     Error(format!("unbound match scrutinee {name}")))?
-   }
-   Expr::Group(inner)=>self.match_source(inner)?,
-   Expr::Call{..}=>self.call_value(scrutinee)?,
-   _=>self.scalar_expr(scrutinee,None)?,
-  };
+  let source=self.match_source(scrutinee)?;
   self.match_from_reg(source,arms)
  }
  fn match_source(&mut self,scrutinee:&Expr)->Result<Reg>{
@@ -441,6 +433,18 @@ impl Lower<'_>{
    Expr::Group(inner)=>self.match_source(inner),
    Expr::Variable(name)=>self.locals.get(name).copied().ok_or_else(||
     Error(format!("unbound match scrutinee {name}"))),
+   Expr::Call{callee,..} if matches!(callee.as_ref(),
+      Expr::Variable(name) if matches!(
+       name.as_str(),"Some"|"None"|"Ok"|"Err"
+      ))=>{
+    // A direct constructor has no independently declared sum type.
+    // The enclosing return type may provide context only for the
+    // same Option/Result family; do not silently invent a generic ADT.
+    let Kind::Sum(sum)=self.sig.result else{
+     return fail("matching a sum constructor requires a tagged context");
+    };
+    self.sum_expr(scrutinee,sum)
+   }
    Expr::Call{..}=>self.call_value(scrutinee),
    _=>self.scalar_expr(scrutinee,None),
   }
@@ -1035,6 +1039,41 @@ mod tests{
   // Only the true predecessor proves Ok. The false predecessor
   // proves Err; their join cannot safely extract the Ok payload.
   assert!(verify(&function,&signatures).is_err());
+ }
+ #[test]
+ fn contextual_sum_constructor_can_be_matched_directly(){
+  let source=r#"
+   fn opt()->Option<i64>{
+    match Some(3){
+     Some(value)=>{return Some(value+1);},
+     None=>{return None();}
+    }
+   }
+   fn res()->Result<i64,bool>{
+    match Err(false){
+     Ok(value)=>{return Ok(value);},
+     Err(reason)=>{return Err(reason);}
+    }
+   }
+  "#;
+  let functions=lower(&parse(source).unwrap()).unwrap();
+  assert_eq!(functions.len(),2);
+  assert!(functions.iter().flat_map(|f|&f.blocks)
+   .flat_map(|b|&b.operations).any(|op|
+    matches!(op,Op::Make{variant:Variant::Some,..})));
+  assert!(functions.iter().flat_map(|f|&f.blocks)
+   .flat_map(|b|&b.operations).any(|op|
+    matches!(op,Op::Make{variant:Variant::Err,..})));
+ }
+ #[test]
+ fn contextual_constructor_matching_rejects_untyped_or_wrong_family(){
+  for src in [
+   "fn f()->i64{match Some(1){Some(n)=>{return n;},None=>{return 0;}}}",
+   "fn f()->Result<i64,bool>{match Some(1){Some(n)=>{return Ok(n);},None=>{return Err(true);}}}",
+   "fn f()->Option<i64>{match Err(false){Ok(n)=>{return Some(n);},Err(e)=>{return None();}}}"
+  ]{
+   assert!(lower(&parse(src).unwrap()).is_err(),"accepted: {src}");
+  }
  }
  #[test]
  fn exhaustive_tagged_match_payload_extractions_have_dominating_proofs(){
