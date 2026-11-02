@@ -66,11 +66,12 @@ struct Generator<'a>{
  fields:&'a [FieldSpec],
  locals:HashMap<String,Scalar>,
  result:Option<Scalar>,
+ loop_depth:usize,
 }
 impl<'a> Generator<'a>{
  fn new(fields:&'a [FieldSpec],f:&Function)->Result<Self>{
   let result=f.output.as_ref().map(Scalar::of).transpose()?;
-  Ok(Self{fields,locals:HashMap::new(),result})
+  Ok(Self{fields,locals:HashMap::new(),result,loop_depth:0})
  }
  fn field(&self,name:&str)->Result<&FieldSpec>{
   self.fields.iter().find(|f|f.name==name)
@@ -229,8 +230,17 @@ impl<'a> Generator<'a>{
      out.push_str("steps = steps.checked_add(1).ok_or(GuestStatus::Failed as i32)?;\n");
      out.push_str("if steps > 1_000_000 { return Err(GuestStatus::Failed as i32); }\n");
      writeln!(out,"if !({expr}) {{ break; }}").unwrap();
-     self.block(body,out,depth+1)?;
+     self.loop_depth+=1;
+     let result=self.block(body,out,depth+1);
+     self.loop_depth-=1;
+     result?;
      out.push_str("}\n");
+    }
+    Statement::Break|Statement::Continue=>{
+     if self.loop_depth==0{return reject("break/continue outside loop");}
+     out.push_str(if matches!(stmt,Statement::Break){
+      "break;\n"
+     }else{"continue;\n"});
     }
    }
   }
