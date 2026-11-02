@@ -224,7 +224,7 @@ impl Context<'_>{
      if !compatible(&lhs,&rhs,right){
       self.diagnostics.push(err("TypeMismatch","incompatible assignment types"));
      }
-     if operator!="="&&!matches!(lhs,Ty::I64|Ty::U64){
+     if operator!="="&&!matches!(&lhs,Ty::I64|Ty::U64){
       self.diagnostics.push(err("CompoundAssignmentType",
        "compound assignment is only supported for i64/u64"));
      }
