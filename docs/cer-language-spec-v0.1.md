@@ -349,8 +349,8 @@ actor Bank {
 ```
 
 An exhaustive `match approved { true => {...}, false => {...} }`
-has the same semantics. Both arms MUST write identical ordered
-field IDs with identical operators (`=`, `+=`, `-=`) using
+has the same semantics. Both arms MUST write the same distinct
+stable field IDs with identical operators (`=`, `+=`, `-=`) using
 literal scalar constants of the required types. The decision must
 be the final returned bool variable, and a top-level await must
 have happened earlier. More complex guards, one-sided writes,
@@ -385,6 +385,14 @@ and unsigned source sidecars. Read-only async handlers require no
 state patch entry. `signed_async_state_patch` selects by the
 original source handler ID; `AsyncCommitSession` verifies that
 ID before original-ticket mailbox CAS.
+
+For **multi-field** conditional updates, the branches may list
+independent fields in different source order. The compiler matches
+fields by stable `@id`, rejects duplicate writes and mismatched
+operators/types, and sorts the resulting signed patch plan by field
+ID. This produces the same deterministic canonical plan regardless
+of branch statement order. No live shared-state reads or external
+calls are allowed in these patch operands.
 
 **Status:** source-only implementation and added tests, uncompiled,
 unexecuted and not released. Actual automatic ARB packager
