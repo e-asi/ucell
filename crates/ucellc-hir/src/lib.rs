@@ -373,10 +373,50 @@ fn statement_returns(statement:&Statement)->bool{
   Statement::Let{..}|Statement::Expr(_)|Statement::While{..}=>false,
  }
 }
+fn has_try_expr(expr:&Expr)->bool{
+ match expr{
+  Expr::Unary{operator,operand}=>operator=="try"||has_try_expr(operand),
+  Expr::Binary{left,right,..}=>has_try_expr(left)||has_try_expr(right),
+  Expr::Group(inner)|Expr::Field{base:inner,..}=>has_try_expr(inner),
+  Expr::Call{callee,arguments}=>has_try_expr(callee)||
+   arguments.iter().any(has_try_expr),
+  _=>false,
+ }
+}
+fn has_try_statements(body:&[Statement])->bool{
+ body.iter().any(|statement|match statement{
+  Statement::Let{value,..}|Statement::Expr(value)=>has_try_expr(value),
+  Statement::Return(value)=>value.as_ref().is_some_and(has_try_expr),
+  Statement::Block(body)=>has_try_statements(body),
+  Statement::If{condition,then_body,else_body}=>has_try_expr(condition)||
+   has_try_statements(then_body)||has_try_statements(else_body),
+  Statement::While{condition,body}=>has_try_expr(condition)||
+   has_try_statements(body),
+  Statement::Match{scrutinee,arms}=>has_try_expr(scrutinee)||
+   arms.iter().any(|arm|has_try_statements(&arm.body)),
+ })
+}
+fn is_sum_type(ty:&Type)->bool{
+ matches!(ty.name.as_str(),"Option"|"Result")||
+ ty.arguments.iter().any(is_sum_type)
+}
 fn check_fn(
- f:&Function, fields:&HashMap<String,Ty>,functions:&HashMap<String,(Vec<Ty>,Ty)>
+ f:&Function, fields:&HashMap<String,Ty>,
+ functions:&HashMap<String,(Vec<Ty>,Ty)>,in_actor:bool
 )->Vec<Diagnostic>{
  let mut diagnostics=Vec::new();
+ // Native Actor continuations and async functions do not yet have
+ // a tagged value frame ABI or rollback-safe ? early-return lowering.
+ // Reject explicitly at HIR instead of accepting and silently
+ // generating a scalar/old-frame continuation.
+ if (f.is_async||in_actor)&&(
+  has_try_statements(&f.body)||
+  f.output.as_ref().is_some_and(is_sum_type)||
+  f.params.iter().any(|parameter|is_sum_type(&parameter.ty))
+ ){
+  diagnostics.push(err("SumBackendUnsupported",
+   "Option/Result and ? are not yet supported in Actor/async code generation"));
+ }
  if f.public&&f.output.is_none(){
   diagnostics.push(err("PublicSignature",format!("public fn {} requires return type",f.name)));
  }
@@ -412,6 +452,7 @@ fn check_actor(actor:&Actor,funcs:&HashMap<String,(Vec<Ty>,Ty)>)->Vec<Diagnostic
      format!("zero or duplicate state field ID {id}")));
    }
   }
+  validate_type(&field.ty,&mut errs);
   let ty=Ty::from_ast(&field.ty);
   if fields.insert(field.name.clone(),ty.clone()).is_some(){
    errs.push(err("DuplicateField",format!("duplicate field {}",field.name)));
@@ -432,7 +473,7 @@ fn check_actor(actor:&Actor,funcs:&HashMap<String,(Vec<Ty>,Ty)>)->Vec<Diagnostic
      format!("zero or duplicate handler message ID {id}")));
    }
   }
-  errs.extend(check_fn(handler,&fields,funcs));
+  errs.extend(check_fn(handler,&fields,funcs,true));
  }
  let mut edges=HashSet::new();
  for upgrade in &actor.upgrades{
@@ -474,7 +515,7 @@ pub fn check(program:&Program)->Vec<Diagnostic>{
       "function {} must be specialized before HIR type checking",f.name
      )));
     }else{
-     errors.extend(check_fn(f,&HashMap::new(),&functions));
+     errors.extend(check_fn(f,&HashMap::new(),&functions,false));
     }
    },
    Item::Actor(actor)=>errors.extend(check_actor(actor,&functions)),
@@ -519,6 +560,18 @@ mod tests{
   ).unwrap();
   let errors=check(&valid);
   assert!(errors.is_empty(),"unexpected sum diagnostics: {errors:?}");
+ }
+ #[test]
+ fn asynchronous_actor_sum_effects_fail_explicitly_before_native_lowering(){
+  for source in [
+   "async fn task()->Result<i64,bool>{return Ok(4);}",
+   "actor A { state {} on @id(1) Get()->Option<i64>{return None();} }",
+   "actor A { state {} async on @id(1) Get()->Result<i64,bool>{return Ok(3);} }",
+  ]{
+   let ast=parse(source).unwrap();
+   assert!(check(&ast).iter().any(|d|d.code=="SumBackendUnsupported"),
+    "unsupported async/actor tagged ABI was admitted: {source}");
+  }
  }
  #[test]
  fn sum_constructors_are_not_shadowable_functions(){
