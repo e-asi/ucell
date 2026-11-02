@@ -175,3 +175,33 @@ call to `MAX_RECEIVE_BATCH` (4096). Even passing `usize::MAX` will not
 lock the inbox for an arbitrarily long complete drain; call repeatedly
 until the returned batch is shorter than the cap, and handle concurrent
 producers rather than assuming the mailbox is empty.
+
+
+## Optional health-gated sequential rollout
+
+`request_sequential_restart_children_gated(&indices)` changes the regular
+sequential rollout so that *after* each replacement is published, the
+Supervisor pauses before draining the next old Actor. The deployment
+controller performs its own health checks and then invokes
+`approve_next_sequential_step()`. Approval also verifies that **every**
+previously published replacement in the same rollout remains live and
+accepting ingress. `sequential_restart_progress()` reports
+`awaiting_approval`; `wait_and_poll()` does not block on the exit
+channel during this gate.
+
+`cancel_sequential_remaining()` is legal only while at an approval
+boundary. It leaves all untouched Actors online and keeps any previously
+published replacements. It does **not** roll back state, native CodeImage
+changes or external effects. Source regressions exercise multiple
+approvals, early cancellation, and an earlier child crashing before
+a later approval.
+
+## Reversible Actor quiescence
+
+For *in-place* state/code migration (not Actor replacement), the runtime
+now has `ActorRef::request_pause_after_drain()` which returns an
+exclusive `ActorPause<M>` permit. Existing queued messages are processed;
+new ingress is rejected; `is_quiescent()` becomes true only when the
+handler and scheduling token have finished. `resume(self)` is explicitly
+required to reopen ingress. Dropping the permit keeps the Actor frozen.
+See `docs/HOT-UPGRADE-SAFEPOINT.md` for the paired CAS migration gate.
