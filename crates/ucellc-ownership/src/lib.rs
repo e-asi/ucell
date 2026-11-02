@@ -110,6 +110,17 @@ impl Scanner{
    }
   }
  }
+ /// Only named lexical roots have a lifetime that this AST pass
+ /// can conservatively bound. References to expression temporaries,
+ /// arbitrary call results and nested allocations are prohibited
+ /// until typed MIR materializes an owned temporary + region.
+ fn borrowed_root(expr:&Expr)->Option<&str>{
+  match expr{
+   Expr::Variable(name)=>Some(name.as_str()),
+   Expr::Group(inner)|Expr::Field{base:inner,..}=>Self::borrowed_root(inner),
+   _=>None,
+  }
+ }
  fn live_borrow_of(&self,name:&str)->bool{
   self.bindings.iter().any(|(owner,binding)|
    owner!=name&&binding.kind==Kind::Borrow&&!binding.moved&&
@@ -175,7 +186,20 @@ impl Scanner{
    Expr::Group(inner)=>self.expr(inner,consume),
    Expr::Unary{operator,operand}=>{
     match operator.as_str(){
-     "&"=>{self.expr(operand,false);Kind::Borrow}
+     "&"=>{
+      match Self::borrowed_root(operand){
+       None=>self.diagnose("BorrowTemporary",
+        "cannot borrow a temporary expression before typed MIR lifetime lowering"),
+       Some(name) if !self.bindings.contains_key(name)&&name!="state"=>
+        self.diagnose("BorrowUnknownRoot",
+         format!("cannot establish a lexical lifetime for borrow of {name}")),
+       Some("state")=>self.diagnose("BorrowActorState",
+        "versioned Actor state cannot be referenced outside an owned snapshot"),
+       _=>{}
+      }
+      self.expr(operand,false);
+      Kind::Borrow
+     }
      "await"=>{
       if self.bindings.values().any(|value|value.kind==Kind::Borrow&&!value.moved){
        self.diagnose("BorrowAcrossSuspend",
@@ -522,6 +546,27 @@ mod tests{
   scanner.statements(&function.body);
   assert!(scanner.errors.iter().any(|d|
    d.code=="OwnershipAnalysisLimit"));
+ }
+ #[test]
+ fn borrowing_temporaries_and_unmanaged_state_is_rejected(){
+  for source in [
+   r#"fn main(){let r=&("temporary");}"#,
+   r#"fn main(){let r=&(1+2);}"#,
+   r#"fn main(){let r=&create();}"#,
+  ]{
+   let diagnostics=check(&parse(source).unwrap());
+   assert!(diagnostics.iter().any(|d|d.code=="BorrowTemporary"),
+    "borrow of temporary needs a stable owned root: {diagnostics:?}");
+  }
+  let ast=parse(r#"fn main(){let r=&state.value;}"#).unwrap();
+  assert!(check(&ast).iter().any(|d|d.code=="BorrowActorState"));
+ }
+ #[test]
+ fn borrowing_a_live_local_is_allowed_before_it_expires(){
+  let ast=parse(r#"fn main(){let s:String="abc";let r=&s;consume(r);}"#)
+   .unwrap();
+  assert!(!check(&ast).iter().any(|d|
+   matches!(d.code,"BorrowTemporary"|"BorrowUnknownRoot"|"BorrowActorState")));
  }
  #[test]
  fn shallow_option_and_result_are_copy_only_for_copy_payloads(){
