@@ -26,6 +26,14 @@
 
 批量迁移不涵盖异步 continuation 的执行帧，不回滚网络或外部副作用，不提供跨节点事务一致性，也不自动协调 `UpgradeCoordinator` 的默认 CodeImage 激活。调用方仍必须对新消息接纳、版本目录和健康检查安排完整的发布屏障。
 
+## 迁移过程中的内存约束与检查点批量恢复
+
+- `migrate_additive_batch` 默认上限为 64 MiB 候选状态的规范序列化字节量；`migrate_additive_batch_bounded` 允许调用方传入更严格的上限。所有候选状态都在获得全体 Actor 状态锁前完成构造与检查；超限返回 `MigrationRejected`，不触发任何单元更新。
+- 自定义转换函数 `VersionedCell::migrate` 现于状态锁外执行。转换过程中可以读取该 Actor；如果转换期间有新的消息修改了状态，重新获得锁后修订号 CAS 检查失败、返回 `StateConflict`，不会覆盖新消息结果。
+- `restore_batch_after_upgrade` 使用原始检查点同时恢复一批已完成单步升级的 Actor。全体状态锁按稳定地址顺序获取，并在任意写入前检查所有来源、版本、目标发布身份及修订号；任意一个 Actor 在新版本处理过消息，都会阻止整批回滚。
+- 状态回滚仍然不具备外部副作用撤销能力，也不自动恢复已发送网络消息或异步 continuation；必须由发布协调器在停止新消息接纳的边界调用。
+- `BufferPool` 不再允许零容量缓冲区进入缓存，避免仅限制字节而不限对象元数据造成的无界增长。
+
 ## 热更新版本清理
 
 健康检查失败，`UpgradeCoordinator` 先使用 `CodeRegistry::activate_if_active` 条件恢复旧默认镜像，再尝试 `retire_if_unpinned` 只回收被拒绝的新版本。
