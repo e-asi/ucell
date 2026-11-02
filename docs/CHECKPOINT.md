@@ -824,3 +824,13 @@ regression **sources**, NOT a pass report.
 - Source regressions test a blocked Handler with queued backlog, admission rejection while draining, manual restart of Temporary child, budget rejection without closing an existing Actor, overlapping restart request rejection, empty-group no-op and a TWO-child group in which one completed child must not publish while its sibling is still running.
 - `docs/actor-batch-backpressure.md` now distinguishes graceful local factory restart from true CodeImage/versioned state and multi-node upgrade transactions. Factory panics, publication failures and in-flight external side effects still require release-level coordination.
 - No compile, tests, CI, LLVM verifier, sanitizers, runtime execution or performance benchmarks have been run. Source committed to the existing `feature/runtime-s0` branch; no SQL/PG core dependency and no main-branch changes.
+
+
+## 2026-11-03 P1: true sequential rolling restarts (SOURCE ONLY)
+
+- Retained the existing `Supervisor::request_rolling_restart()` API for all-child coordinated quiescence before any stable address publication.
+- Added `Supervisor::request_sequential_restart()` and `sequential_restart_pending()`. Whole-tree budget is checked first, then only ONE child at a time is drained, replaced and published by `poll()`; siblings remain available until their own turn. Manual restart deliberately includes Temporary policy.
+- Supervisor tracks `rolling_remaining` and `rolling_active`, rejects overlapping manual/fault restart batches, cancels the remaining plan on terminal factory/spawn failure and clears rollout state on shutdown.
+- Regressions added (not run): two-child sequential progress while the first handler blocks, unaffected sibling still accepting sends, zero downtime for unselected sibling, and budget failure without any closure.
+- As with the group barrier, this is an Actor factory restart—not native code-image replacement, state migration, health-gated atomic hot upgrade or distributed transaction.
+- Source-only on `feature/runtime-s0`. No compilation, unit tests, LLVM verifier, CI, sanitizers or benchmarks.
