@@ -1,0 +1,354 @@
+//! Closed-world, deterministic scalar generic function specialization.
+//!
+//! The source compiler accepts `fn f<T>(arg:T)->T` and infers T from
+//! concrete value arguments. Each distinct scalar instantiation emits
+//! a separate ordinary Function, then existing typed MIR and LLVM
+//! compile the specialized code without an interpreter/dictionary ABI.
+//!
+//! This is intentionally not a general-purpose trait/ADT system:
+//! i64/u64/bool only, no generic Actor handlers/async functions,
+//! no partially inferred type parameters and no aggregate types.
+//! All unsupported profiles fail closed; never silently erase T.
+use std::collections::{HashMap,HashSet,VecDeque};
+use ucellc_parser::{Program,Item,Function,Statement,Expr,Type,MatchArm};
+
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct Error(pub String);
+type Result<T>=std::result::Result<T,Error>;
+fn fail<T>(message:impl Into<String>)->Result<T>{Err(Error(message.into()))}
+
+const MAX_SPECIALIZATIONS:usize=256;
+const PREFIX:&str="__ucell_mono_";
+fn scalar(name:&str)->bool{matches!(name,"i64"|"u64"|"bool")}
+fn type_name(ty:&Type)->Result<String>{
+ if !ty.arguments.is_empty()||!scalar(&ty.name){
+  return fail(format!("generic scalar profile rejects type {}",ty.name));
+ }
+ Ok(ty.name.clone())
+}
+fn typ(name:&str)->Type{Type{name:name.into(),arguments:Vec::new()}}
+fn symbol(name:&str)->bool{
+ let mut chars=name.bytes();
+ chars.next().is_some_and(|c|c.is_ascii_alphabetic()||c==b'_')&&
+ chars.all(|c|c.is_ascii_alphanumeric()||c==b'_')
+}
+fn substitute(ty:&Type,bindings:&HashMap<String,String>)->Result<Type>{
+ if !ty.arguments.is_empty(){
+  return fail("generic scalar profile does not support aggregate type arguments");
+ }
+ let name=bindings.get(&ty.name).cloned().unwrap_or_else(||ty.name.clone());
+ if !scalar(&name){return fail(format!("unresolved generic scalar type: {name}"));}
+ Ok(typ(&name))
+}
+type Signature=(Vec<Type>,Option<Type>);
+struct State{
+ templates:HashMap<String,Function>,
+ signatures:HashMap<String,Signature>,
+ used_names:HashSet<String>,
+ seen:HashSet<String>,
+ todo:VecDeque<(String,HashMap<String,String>,String)>,
+ generated:Vec<Item>,
+}
+impl State{
+ fn infer(&self,expr:&Expr,locals:&HashMap<String,String>)->Option<String>{
+  match expr{
+   Expr::Integer(_)=>Some("i64".into()),
+   Expr::Boolean(_)=>Some("bool".into()),
+   Expr::Variable(name)=>locals.get(name).cloned(),
+   Expr::Group(inner)=>self.infer(inner,locals),
+   Expr::Unary{operator,operand}=>match operator.as_str(){
+    "!"=>Some("bool".into()),"-"=>self.infer(operand,locals),
+    _=>None
+   },
+   Expr::Binary{operator,left,right}=>match operator.as_str(){
+    "=="|"!="|"<"|"<="|">"|">="|"&&"|"||"=>Some("bool".into()),
+    "="|"+="|"-="|"*="|"/="=>self.infer(left,locals),
+    "+"|"-"|"*"|"/"|"%"=>self.infer(left,locals)
+      .or_else(||self.infer(right,locals)),
+    _=>None,
+   },
+   Expr::Call{callee,..}=>{
+    let Expr::Variable(name)=callee.as_ref() else{return None;};
+    self.signatures.get(name).and_then(|(_,output)|
+     output.as_ref().map(|t|t.name.clone())
+    )
+   }
+   Expr::Field{..}|Expr::String(_)=>None,
+  }
+ }
+ fn request(&mut self,name:&str,arguments:&[Expr],
+  locals:&HashMap<String,String>)->Result<String>{
+  let function=self.templates.get(name).ok_or_else(||
+   Error(format!("unknown generic function: {name}"))
+  )?.clone();
+  if function.params.len()!=arguments.len(){
+   return fail(format!("generic {name} argument count mismatch"));
+  }
+  let mut bindings=HashMap::<String,String>::new();
+  for (formal,argument) in function.params.iter().zip(arguments){
+   let actual=self.infer(argument,locals).ok_or_else(||
+    Error(format!("cannot infer scalar argument type for generic {name}"))
+   )?;
+   if !scalar(&actual){
+    return fail(format!("generic {name} requires concrete scalar arguments"));
+   }
+   if function.type_params.contains(&formal.ty.name){
+    if !formal.ty.arguments.is_empty(){
+     return fail("nested generic value arguments unsupported");
+    }
+    match bindings.get(&formal.ty.name){
+     Some(previous) if previous!=&actual=>
+      return fail(format!("conflicting inferred types for {} in {name}",
+       formal.ty.name)),
+     _=>{bindings.insert(formal.ty.name.clone(),actual);}
+    }
+   }else if type_name(&formal.ty)?!=actual{
+    return fail(format!("generic {name} argument type mismatch"));
+   }
+  }
+  let mut suffix=Vec::new();
+  for parameter in &function.type_params{
+   let kind=bindings.get(parameter).ok_or_else(||
+    Error(format!("unresolved generic type parameter {parameter} in {name}"))
+   )?;
+   suffix.push(kind.clone());
+  }
+  if !symbol(name){return fail("generic function must have ASCII LLVM-safe name");}
+  let generated=format!("{PREFIX}{name}__{}",suffix.join("_"));
+  if self.used_names.contains(&generated)&&!self.seen.contains(&generated){
+   return fail("generated generic specialization conflicts with existing symbol");
+  }
+  if self.seen.insert(generated.clone()){
+   if self.seen.len()>MAX_SPECIALIZATIONS{
+    return fail("generic monomorphization specialization budget exceeded");
+   }
+   let signature=(function.params.iter().map(|p|
+    substitute(&p.ty,&bindings)
+   ).collect::<Result<Vec<_>>>()?,
+    function.output.as_ref().map(|t|substitute(t,&bindings)).transpose()?);
+   self.signatures.insert(generated.clone(),signature);
+   self.todo.push_back((name.into(),bindings,generated.clone()));
+  }
+  Ok(generated)
+ }
+ fn expr(&mut self,expr:&Expr,locals:&HashMap<String,String>)->Result<Expr>{
+  Ok(match expr{
+   Expr::Unary{operator,operand}=>Expr::Unary{
+    operator:operator.clone(),operand:Box::new(self.expr(operand,locals)?)
+   },
+   Expr::Binary{operator,left,right}=>Expr::Binary{
+    operator:operator.clone(),left:Box::new(self.expr(left,locals)?),
+    right:Box::new(self.expr(right,locals)?)
+   },
+   Expr::Group(inner)=>Expr::Group(Box::new(self.expr(inner,locals)?)),
+   Expr::Field{base,name}=>Expr::Field{
+    base:Box::new(self.expr(base,locals)?),name:name.clone()
+   },
+   Expr::Call{callee,arguments}=>{
+    let args=arguments.iter().map(|e|self.expr(e,locals))
+     .collect::<Result<Vec<_>>>()?;
+    let rewritten_callee=match callee.as_ref(){
+     Expr::Variable(name) if self.templates.contains_key(name)=>
+      Expr::Variable(self.request(name,&args,locals)?),
+     other=>self.expr(other,locals)?,
+    };
+    Expr::Call{callee:Box::new(rewritten_callee),arguments:args}
+   }
+   other=>other.clone(),
+  })
+ }
+ fn body(&mut self,body:&[Statement],
+  locals:&mut HashMap<String,String>)->Result<Vec<Statement>>{
+  let mut result=Vec::with_capacity(body.len());
+  for statement in body{
+   result.push(match statement{
+    Statement::Let{name,ty,value}=>{
+     let value=self.expr(value,locals)?;
+     let kind=if let Some(ty)=ty{
+      type_name(ty)?
+     }else{
+      self.infer(&value,locals).ok_or_else(||
+       Error(format!("cannot infer scalar local {name} in generic profile"))
+      )?
+     };
+     if locals.contains_key(name){
+      return fail(format!("generic specialization shadows local {name}"));
+     }
+     locals.insert(name.clone(),kind);
+     Statement::Let{name:name.clone(),ty:ty.clone(),value}
+    }
+    Statement::Expr(expr)=>Statement::Expr(self.expr(expr,locals)?),
+    Statement::Return(value)=>Statement::Return(
+     value.as_ref().map(|e|self.expr(e,locals)).transpose()?
+    ),
+    Statement::Block(inner)=>{
+     Statement::Block(self.body(inner,&mut locals.clone())?)
+    }
+    Statement::If{condition,then_body,else_body}=>Statement::If{
+     condition:self.expr(condition,locals)?,
+     then_body:self.body(then_body,&mut locals.clone())?,
+     else_body:self.body(else_body,&mut locals.clone())?,
+    },
+    Statement::While{condition,body}=>Statement::While{
+     condition:self.expr(condition,locals)?,
+     body:self.body(body,&mut locals.clone())?,
+    },
+    Statement::Match{scrutinee,arms}=>Statement::Match{
+     scrutinee:self.expr(scrutinee,locals)?,
+     arms:arms.iter().map(|arm|Ok(MatchArm{
+      pattern:arm.pattern,
+      body:self.body(&arm.body,&mut locals.clone())?,
+     })).collect::<Result<Vec<_>>>()?,
+    }
+   });
+  }
+  Ok(result)
+ }
+ fn rewrite_function(&mut self,mut function:Function)->Result<Function>{
+  if function.is_async{
+   // No false promise that generic calls are supported by an async
+   // backend with a different continuation ABI.
+   return Ok(function);
+  }
+  let mut locals=HashMap::new();
+  for parameter in &function.params{
+   locals.insert(parameter.name.clone(),type_name(&parameter.ty)?);
+  }
+  function.body=self.body(&function.body,&mut locals)?;
+  Ok(function)
+ }
+}
+/// Expand reachable generic scalar functions into ordinary functions.
+/// Invoked before HIR and by standalone MIR/LLVM entry points.
+pub fn specialize(program:&Program)->Result<Program>{
+ let mut state=State{
+  templates:HashMap::new(),signatures:HashMap::new(),
+  used_names:HashSet::new(),seen:HashSet::new(),
+  todo:VecDeque::new(),generated:Vec::new(),
+ };
+ for item in &program.items{
+  match item{
+   Item::Function(function)=>{
+    if function.name.starts_with(PREFIX){
+     return fail("reserved generic specialization symbol prefix");
+    }
+    if !state.used_names.insert(function.name.clone()){
+     return fail(format!("duplicate function: {}",function.name));
+    }
+    if function.type_params.is_empty(){
+     state.signatures.insert(function.name.clone(),(
+      function.params.iter().map(|p|p.ty.clone()).collect(),
+      function.output.clone()
+     ));
+    }else{
+     if function.is_async||function.type_params.len()>8{
+      return fail("generic async functions or too many type parameters unsupported");
+     }
+     if !symbol(&function.name)||function.type_params.iter().any(|p|
+      !symbol(p)||scalar(p)
+     ){
+      return fail("generic type parameters require distinct non-scalar identifiers");
+     }
+     state.templates.insert(function.name.clone(),function.clone());
+    }
+   }
+   Item::Actor(_)=>{},
+  }
+ }
+ let mut items=Vec::new();
+ for item in &program.items{
+  match item{
+   Item::Function(f) if !f.type_params.is_empty()=>{},
+   Item::Function(f)=>items.push(Item::Function(
+    state.rewrite_function(f.clone())?
+   )),
+   Item::Actor(actor)=>items.push(Item::Actor(actor.clone())),
+  }
+ }
+ while let Some((name,bindings,generated))=state.todo.pop_front(){
+  let original=state.templates.get(&name).ok_or_else(||
+   Error("generic template vanished during specialization".into())
+  )?.clone();
+  let mut instance=original.clone();
+  instance.name=generated;
+  instance.type_params.clear();
+  instance.params=original.params.iter().map(|p|Ok(
+   ucellc_parser::Parameter{name:p.name.clone(),
+    ty:substitute(&p.ty,&bindings)?}
+  )).collect::<Result<Vec<_>>>()?;
+  instance.output=original.output.as_ref()
+   .map(|ty|substitute(ty,&bindings)).transpose()?;
+  fn substitute_body_types(
+   body:&mut [Statement],bindings:&HashMap<String,String>
+  )->Result<()>{
+   for stmt in body{
+    match stmt{
+     Statement::Let{ty,..}=>{
+      if let Some(t)=ty{*t=substitute(t,bindings)?;}
+     }
+     Statement::Block(body)|Statement::While{body,..}=>
+      substitute_body_types(body,bindings)?,
+     Statement::If{then_body,else_body,..}=>{
+      substitute_body_types(then_body,bindings)?;
+      substitute_body_types(else_body,bindings)?;
+     }
+     Statement::Match{arms,..}=>{
+      for arm in arms{substitute_body_types(&mut arm.body,bindings)?;}
+     }
+     _=>{},
+    }
+   }
+   Ok(())
+  }
+  substitute_body_types(&mut instance.body,&bindings)?;
+  items.push(Item::Function(state.rewrite_function(instance)?));
+ }
+ // Keep entry source order, and append stable specialization discovery
+ // order. Never leave template declarations unresolved in LLVM input.
+ Ok(Program{module:program.module.clone(),items})
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use ucellc_parser::parse;
+ #[test]
+ fn specializes_bool_i64_and_u64_into_distinct_real_functions(){
+  let program=parse(
+   "fn identity<T>(x:T)->T { return x; }\n\
+    fn i(a:i64)->i64 { return identity(a); }\n\
+    fn u(a:u64)->u64 { return identity(a); }\n\
+    fn b(a:bool)->bool { return identity(a); }"
+  ).unwrap();
+  let result=specialize(&program).unwrap();
+  let names=result.items.iter().filter_map(|item|match item{
+   Item::Function(f)=>Some(f.name.as_str()),_=>None
+  }).collect::<Vec<_>>();
+  assert!(names.contains(&"__ucell_mono_identity__i64"));
+  assert!(names.contains(&"__ucell_mono_identity__u64"));
+  assert!(names.contains(&"__ucell_mono_identity__bool"));
+  assert!(!names.contains(&"identity"));
+ }
+ #[test]
+ fn specialization_is_memoized_for_nested_generic_calls(){
+  let program=parse(
+   "fn id<T>(x:T)->T { return x; }\n\
+    fn call(a:i64)->i64 { return id(id(a)); }"
+  ).unwrap();
+  let result=specialize(&program).unwrap();
+  assert_eq!(result.items.iter().filter(|item|matches!(item,
+   Item::Function(f) if f.name=="__ucell_mono_id__i64"
+  )).count(),1);
+ }
+ #[test]
+ fn rejects_unknown_inference_conflicts_and_unsupported_aggregates(){
+  for source in [
+   "fn choose<T>(x:T,y:T)->T{return x;} fn f(a:i64,b:bool)->i64{return choose(a,b);}",
+   "fn empty<T>()->T{return 1;} fn f()->i64{return empty();}",
+   "fn bad<T>(x:Vec<T>)->T{return x;} fn f(a:i64)->i64{return bad(a);}",
+   "async fn generic<T>(x:T)->T{return x;}",
+  ]{
+   let parsed=parse(source).unwrap();
+   assert!(specialize(&parsed).is_err(),"should fail closed: {source}");
+  }
+ }
+}
