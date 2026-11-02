@@ -205,6 +205,32 @@ mod tests{
         (runtime,actor,ticket)
     }
     #[test]
+    fn async_commit_rejects_patch_from_another_signed_handler_before_admission(){
+        use ucell_schema::{FieldPatch,PatchOp,PatchInput,Field,Kind};
+        let (_runtime,actor,ticket)=fixture();
+        let schema=Schema{type_id:88,version:1,fields:vec![
+            Field{id:1,name:"count".into(),kind:Kind::I64,
+                default:Some(Value::I64(0))}
+        ]};
+        let patch=AsyncStatePatchPlan{
+            actor_type_id:88,schema_version:1,message_id:7,
+            result_kind:Kind::I64,
+            changes:vec![FieldPatch{
+                id:1,op:PatchOp::Add,input:PatchInput::AsyncResult
+            }],
+        };
+        let mut pending=AsyncCommitSession{
+            actor,ticket,handler_id:3,
+            phase:Phase::Admission(Value::Record(BTreeMap::from([
+                (1,Value::I64(12))
+            ])))
+        };
+        assert!(matches!(
+            pending.poll_with_patch(&patch,&schema),
+            Err(AsyncCommitError::Mapper(GuestError::StateConflict))
+        ));
+    }
+    #[test]
     fn signed_patch_candidate_commits_with_original_ticket_and_rejects_stale(){
         use ucell_schema::{FieldPatch,PatchOp,PatchInput,Kind,Field};
         let (_runtime,actor,ticket)=fixture();
