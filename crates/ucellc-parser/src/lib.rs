@@ -19,7 +19,8 @@ pub struct Function{
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Actor{
- pub name:String,pub params:Vec<Parameter>,pub state:Vec<StateField>,
+ pub name:String,pub state_version:Option<u32>,
+ pub params:Vec<Parameter>,pub state:Vec<StateField>,
  pub handlers:Vec<Function>,pub upgrades:Vec<UpgradeDecl>,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -148,7 +149,7 @@ impl Parser{
    }else{return self.fail("expected state, on or upgrade inside actor");}
   }
   self.expect("}")?;
-  Ok(Actor{name,params,state,handlers,upgrades})
+  Ok(Actor{name,state_version:None,params,state,handlers,upgrades})
  }
  fn match_pattern(&mut self)->Result<Pattern,Diagnostic>{
   if self.eat("_"){return Ok(Pattern::Wildcard);}
@@ -264,20 +265,26 @@ impl Parser{
   }
   Ok(lhs)
  }
- fn attributes(&mut self)->Result<(),Diagnostic>{
+ /// Top-level attributes are semantic metadata, NEVER discard them
+ /// without checking. Version identity must survive into the HIR.
+ fn attributes(&mut self)->Result<Option<u32>,Diagnostic>{
+  let mut state_version=None;
   while self.eat("@"){
-   let _name=self.name()?;
-   if self.eat("("){
-    let mut nested=1usize;
-    while nested>0&&!self.eof(){
-     if self.eat("("){nested+=1;}
-     else if self.eat(")"){nested-=1;}
-     else{self.advance();}
+   let name=self.name()?;
+   match name.as_str(){
+    "state_version"=>{
+     self.expect("(")?;
+     let value=self.integer()?;
+     if value==0{return self.fail("state_version must be positive");}
+     self.expect(")")?;
+     if state_version.replace(value).is_some(){
+      return self.fail("duplicate @state_version");
+     }
     }
-    if nested!=0{return self.fail("unterminated attribute");}
+    _=>return self.fail(format!("unknown item attribute @{name}")),
    }
   }
-  Ok(())
+  Ok(state_version)
  }
  fn program(&mut self)->Result<Program,Vec<Diagnostic>>{
   let module=if self.eat("module"){
@@ -293,13 +300,19 @@ impl Parser{
   while !self.eof(){
    let start=self.pos;
    let result=(||{
-    self.attributes()?;
+    let state_version=self.attributes()?;
     let public=self.eat("pub");
     let async_flag=self.eat("async");
-    if self.eat("fn"){Ok(Item::Function(self.function(public,async_flag,false)?))}
-    else if self.eat("actor"){
+    if self.eat("fn"){
+     if state_version.is_some(){
+      return self.fail("@state_version applies to actor only");
+     }
+     Ok(Item::Function(self.function(public,async_flag,false)?))
+    }else if self.eat("actor"){
      if async_flag{return self.fail("actor cannot be async");}
-     Ok(Item::Actor(self.actor()?))
+     let mut actor=self.actor()?;
+     actor.state_version=state_version;
+     Ok(Item::Actor(actor))
     }else{self.fail("expected fn or actor")}
    })();
    match result{
@@ -335,6 +348,16 @@ mod tests{
   assert_eq!(p.module,Some("m".into()));
   let Item::Function(f)=&p.items[0] else{panic!("function expected");};
   assert!(matches!(f.body[0],Statement::Let{..}));
+ }
+ #[test]
+ fn actor_state_version_is_retained_and_unknown_attributes_fail_closed(){
+  let ast=parse("@state_version(2) pub actor User { state { count:u64=0 } upgrade from 1 to 2 (old: UserV1) { return old; } }").unwrap();
+  let Item::Actor(actor)=&ast.items[0] else{panic!("actor");};
+  assert_eq!(actor.state_version,Some(2));
+  assert!(parse("@state_version(0) actor A {}").is_err());
+  assert!(parse("@state_version(2) @state_version(3) actor A {}").is_err());
+  assert!(parse("@unknown(1) actor A {}").is_err());
+  assert!(parse("@state_version(2) fn main() {}").is_err());
  }
  #[test]
  fn actor_state_and_upgrade(){
