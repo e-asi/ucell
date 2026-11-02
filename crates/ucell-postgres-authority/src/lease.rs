@@ -44,8 +44,10 @@ impl<A:RenewableOwner> LeaseSupervisor<A>{
   ttl:Duration,interval:Duration
  )->Result<Self,Error>{
   owner.validate()?;
-  if ttl.is_zero()||ttl>Duration::from_secs(60)||
-     interval.is_zero()||
+  // Do not accept sub-millisecond / near-zero leases: as_millis()
+  // would round them to zero, silently defeating the 3-ticks rule.
+  if ttl<Duration::from_secs(3)||ttl>Duration::from_secs(60)||
+     interval<Duration::from_millis(100)||
      interval.as_millis().checked_mul(3).is_none_or(|value|
       value>ttl.as_millis()
      ){
@@ -213,7 +215,11 @@ mod tests{
    Duration::from_secs(12),Duration::from_secs(6)
   ),Err(Error::Invalid)));
   assert!(matches!(LeaseSupervisor::new(
-   authority,owner,Duration::ZERO,Duration::from_secs(1)
+   authority.clone(),owner,Duration::ZERO,Duration::from_secs(1)
+  ),Err(Error::Invalid)));
+  assert!(matches!(LeaseSupervisor::new(
+   authority,owner,Duration::from_micros(5),
+   Duration::from_nanos(1)
   ),Err(Error::Invalid)));
  }
 }
