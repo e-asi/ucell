@@ -421,6 +421,57 @@ impl<M> TaggedMailbox<M>{
 mod tests{
  use super::*;
  #[test]
+ fn selective_receive_matches_reference_fifo_under_mixed_tags(){
+  let q=TaggedMailbox::new(100);
+  let mut expected=Vec::<(Tag,u64)>::new();
+  let mut seed=0x8b72c02f8a6d4521u64;
+  let mut next_value=0u64;
+  for step in 0..2600{
+   seed^=seed<<13;seed^=seed>>7;seed^=seed<<17;
+   if step%5<=1&&expected.len()<98{
+    let tag=(seed>>9)%17;
+    q.try_send(tag,next_value).unwrap();
+    expected.push((tag,next_value));
+    next_value+=1;
+   }else{
+    let tags=[
+     (seed>>7)%17,
+     (seed>>15)%17,
+     (seed>>21)%17,
+    ];
+    let selected=expected.iter().position(|(tag,_)|tags.contains(tag))
+     .map(|index|expected.remove(index));
+    assert_eq!(q.try_recv_select(&tags),Ok(selected),
+     "the oldest matching message must win, never tag-list priority");
+   }
+   assert_eq!(q.len(),expected.len());
+  }
+  assert_eq!(q.try_recv_any_batch(usize::MAX),Ok(expected));
+  assert!(q.is_empty());
+ }
+ #[test]
+ fn handoff_moves_native_owned_payloads_without_copy_or_drop(){
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicUsize,Ordering};
+  struct Owned(Arc<AtomicUsize>);
+  impl Drop for Owned{
+   fn drop(&mut self){self.0.fetch_add(1,Ordering::SeqCst);}
+  }
+  let released=Arc::new(AtomicUsize::new(0));
+  let old=TaggedMailbox::new(3);
+  let next=TaggedMailbox::new(3);
+  for tag in 0..3{
+   old.try_send(tag,Owned(Arc::clone(&released))).unwrap();
+  }
+  assert_eq!(old.try_handoff_to(&next),Ok(3));
+  assert_eq!(released.load(Ordering::SeqCst),0,
+   "handoff must move, not destroy native/pinned messages");
+  let pending=next.close_and_take_pending();
+  assert_eq!(released.load(Ordering::SeqCst),0);
+  drop(pending);
+  assert_eq!(released.load(Ordering::SeqCst),3);
+ }
+ #[test]
  fn atomic_handoff_preserves_both_fifo_indexes_and_closes_source(){
   let old=TaggedMailbox::new(8);
   let fresh=TaggedMailbox::new(10);
