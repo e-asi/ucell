@@ -79,6 +79,7 @@ impl<K:Hash+Eq,V> ShardedTable<K,V>{
 #[cfg(test)]
 mod tests{
  use super::*;
+ use std::sync::Arc;
  struct LockProbeKey {
   id:u64,
   table:Option<std::sync::Weak<ShardedTable<LockProbeKey,usize>>>,
