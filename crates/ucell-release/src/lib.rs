@@ -138,6 +138,15 @@ fn require_disjoint_handler_ids(
  }
  Ok(())
 }
+fn async_commit_message_id(message:&Value)->Result<u32,Error>{
+ let Value::Record(fields)=message else{return Err(Error::InvalidSchema);};
+ let Some(Value::U64(id))=fields.get(&0) else{
+  return Err(Error::InvalidSchema);
+ };
+ let id=u32::try_from(*id).map_err(|_|Error::InvalidSchema)?;
+ if id==0{return Err(Error::InvalidSchema);}
+ Ok(id)
+}
 fn ticket_matches_release(ticket:&StateTicket,id:[u8;32],schema:&Schema)->bool{
  ticket.revision>0&&ticket.release_id==id&&
  ticket.actor_type_id==schema.type_id&&
@@ -400,6 +409,9 @@ impl ReleaseManager{
  pub fn poll_actor_async_patch(
   &self,session:&mut AsyncCommitSession,message_id:u32
  )->Result<CommitProgress,Error>{
+  if session.handler_id()==0||session.handler_id()!=message_id{
+   return Err(Error::InvalidSchema);
+  }
   let (schema,patch)=self.signed_async_state_patch(
    session.ticket().release_id,message_id
   )?;
@@ -523,6 +535,8 @@ impl ReleaseManager{
   instance:u32,mailbox_capacity:usize,budget:u32,effect:F,
  )->Result<AsyncCommitSession,Error>
  where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+  let handler_id=async_commit_message_id(message)?;
+  let handler_id=async_commit_message_id(message)?;
   let ticket=actor.snapshot_ticket().map_err(Error::Guest)?;
   let id=actor.id();
   let handle=ActorHandle{slot:id.slot,generation:id.generation};
@@ -530,7 +544,7 @@ impl ReleaseManager{
    runtime,ticket.release_id,handle,&ticket,message,
    instance,mailbox_capacity,budget,effect
   )?;
-  Ok(AsyncCommitSession::new(actor.clone(),ticket,session))
+  Ok(AsyncCommitSession::new(actor.clone(),ticket,session,handler_id))
  }
  /// Allocation-safe direct Host start. Prefer the mailbox-ordered
  /// route_actor_message for normal Actor ingress: this compatibility
@@ -580,7 +594,7 @@ impl ReleaseManager{
   )?;
   let session=actor_router::link_parent_exit(actor,session)?;
   Ok((instance,AsyncCommitSession::new(
-   actor.clone(),ticket,session
+   actor.clone(),ticket,session,handler_id
   )))
  }
  /// Actor-local release identity, not global DEFAULT activation,
