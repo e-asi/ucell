@@ -107,7 +107,7 @@ impl DurableWireGate{
    return Err(WireGateError::InvalidIdentity);
   }
   let key=RequestKey{actor:self.actor,request_id:wire.request_id};
-  let Some(entry)=self.inbox.find(key) else{return Ok(None);};
+  let Some(entry)=self.inbox.checked_find(key)? else{return Ok(None);};
   let bytes=ucell_wire::encode(wire)?;
   let fingerprint:[u8;32]=Sha256::digest(&bytes).into();
   let original=Value::Record(BTreeMap::from([
@@ -157,7 +157,9 @@ impl DurableWireGate{
    return Err(ReconcileError::NotSuccessful);
   }
   let key=RequestKey{actor:self.actor,request_id:wire.request_id};
-  let entry=self.inbox.find(key).ok_or(ReconcileError::NotUncertain)?;
+  let entry=self.inbox.checked_find(key)
+   .map_err(|error|ReconcileError::Gate(WireGateError::Journal(error)))?
+   .ok_or(ReconcileError::NotUncertain)?;
   if entry.phase!=Phase::IntentLogged||entry.release_id!=release_id{
    return Err(ReconcileError::NotUncertain);
   }
