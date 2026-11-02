@@ -394,6 +394,19 @@ is no TLS/mTLS, authenticated remote ActorKey mapping, transport ACK,
 connection-principal authorization, host scheduling integration with
 a real production daemon, journal compaction, or multi-node fencing.
 
+
+### Fsync poisoning is terminal for replay admission
+
+A journal write/sync failure poisons that `DurableInbox` instance.
+`DurableWireGate::lookup_existing` and explicit
+`reconcile_with` now call `DurableInbox::checked_find`, which
+refuses to return any cached committed result while poisoned.
+The older `find` method is inspection-only; never use it to
+authorize new Effects or retransmit an allegedly durable response.
+An operator must repair/reopen a valid journal under the existing
+exclusive lock and externally anchored antirollback floor.
+A partially written tail is not automatically truncated.
+
 ## Limits and boundaries
 
 - A committed WireResponse does not prove the external database,
