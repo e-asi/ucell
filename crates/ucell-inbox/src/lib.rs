@@ -474,6 +474,83 @@ impl DurableInbox{
   }
   Ok(metadata)
  }
+ /// ONLINE full-state segment rollover. This same DurableInbox instance
+ /// remains usable by every Arc<DurableInbox>/DurableWireGate holder.
+ ///
+ /// ALL prepare/intent/complete/replay operations are serialized on the
+ /// journal mutex while the new segment is prepared. A new segment uses
+ /// create_new, exclusive OS lock, full retained dedup/phase state,
+ /// write_all+sync_all, and directory sync on Unix BEFORE publishing.
+ /// The original segment is NEVER truncated, renamed or removed.
+ ///
+ /// An independent fenced owner MUST be attached. `publish` MUST
+ /// perform a linearizable compare-and-swap from `old` to `metadata`,
+ /// atomically recording the new destination path and checkpoint anchor
+ /// in a durable external authority. It must not call methods on this
+ /// inbox while the journal mutex is held (deadlock). If publication
+ /// could have succeeded but returned error, we permanently poison
+ /// this process-local writer; recovery MUST consult the authority.
+ ///
+ /// On Windows, std::fs does not guarantee directory entry fsync:
+ /// the external publisher MUST verify storage durability separately
+ /// before acknowledging activation. Provider-side owner epoch fencing
+ /// remains mandatory. No unlimited unique-request compaction.
+ pub fn rotate_online<P>(
+  &self,destination:&Path,publish:P
+ )->Result<CheckpointMetadata,Error>
+ where P:FnOnce(JournalHead,CheckpointMetadata)->Result<(),Error>{
+  let mut journal=lock(&self.inner);
+  if self.owner_fence.is_none(){return Err(Error::Fenced);}
+  self.check_owner(&mut journal,None)?;
+  let old=JournalHead{
+   sequence:journal.sequence,tip:journal.last_digest
+  };
+  // Full state, including IntentLogged uncertainty, is retained.
+  // Validation failure leaves the live source unchanged and writable.
+  let (bytes,metadata)=checkpoint::encode(&journal)?;
+  if let Err(e)=journal.file.sync_all(){
+   journal.poisoned=true;return Err(Error::Io(e));
+  }
+  let mut target=OpenOptions::new().read(true).write(true)
+   .append(true).create_new(true).open(destination)?;
+  if let Err(e)=target.try_lock_exclusive(){
+   return Err(if e.kind()==io::ErrorKind::WouldBlock{
+    Error::Locked
+   }else{Error::Io(e)});
+  }
+  if let Err(e)=target.write_all(&bytes).and_then(|_|target.sync_all()){
+   return Err(Error::Io(e));
+  }
+  #[cfg(unix)]
+  {
+   let directory=destination.parent().ok_or(Error::Invalid)?;
+   let directory=if directory.as_os_str().is_empty(){
+    Path::new(".")
+   }else{directory};
+   File::open(directory)?.sync_all()?;
+  }
+  // The independent authority must pin the successor path/anchor
+  // BEFORE any new request may be fsynced on that segment.
+  if let Err(err)=publish(old,metadata){
+   journal.poisoned=true;
+   return Err(err);
+  }
+  // No fallible operation after external publication: this is the
+  // local cutover linearization point. Existing Arc owners never
+  // need to replace DurableInbox, and old file lock is released.
+  journal.file=target;
+  journal.size=metadata.bytes;
+  journal.last_digest=metadata.checkpoint_tip;
+  Ok(metadata)
+ }
+ /// Guarded threshold check. Calling rotate_online under high load
+ /// pauses journal operations at its mutex; it is not a lock-free
+ /// snapshot or a no-pause online compactor.
+ pub fn needs_rollover(&self,at_or_above_bytes:usize)->Result<bool,Error>{
+  let mut journal=lock(&self.inner);
+  self.check_owner(&mut journal,None)?;
+  Ok(journal.size>=at_or_above_bytes)
+ }
  /// Obtain a stable view of the current chain tip only if journal
  /// writes remain healthy. Persist it in a separate authority before
  /// claiming strong replay/rollback safety for acknowledged work.
