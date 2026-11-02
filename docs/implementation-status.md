@@ -84,3 +84,27 @@ No PostgreSQL dependency reintroduced; no compile, test, CI, native execution or
 - User-defined trait resolution, generic aggregate ABI, exception
   propagation and full `Result/Option` HIR/MIR/LLVM remain open.
   Nothing was compiled or executed.
+
+
+## P0 tagged sum types and propagation (source-only, incomplete native backend)
+
+- Parser: postfix `?` is represented as a high-precedence
+  `Expr::Unary{operator:"try"}`, preserving nested call and
+  arithmetic precedence.
+- HIR: parameterized `Ty::Option` and `Ty::Result`, built-in
+  generic arity validation, contextual `Some/None/Ok/Err` typed
+  construction, reserved constructor names, error-type equality
+  for `Result ?`, `Option ?` family matching and explicit
+  diagnostics in non-sum return functions. Nested/grouped values
+  preserve sum context.
+- `ucellc-mir::sum_layout`: provisional explicit-tag scalar
+  value layouts, bounded nesting/size, no sentinel collision
+  and invalid tag rejection. Ordinary scalar MIR explicitly
+  fails closed on tagged sum signatures.
+- Actor/async HIR explicitly reports `SumBackendUnsupported`
+  on tagged or propagating expressions, avoiding an incorrect
+  hot-update/continuation ABI.
+- OPEN: actual tagged sum CFG MIR and LLVM backend with
+  construction/destruction, branching and `?` early return;
+  cross-function error representation, ownership/drop and
+  async continuation frame layout. Not built/tested.
