@@ -2596,3 +2596,60 @@ This milestone is NOT a verified or production-ready implementation.
   directory durability, segment retention, long-tail streaming I/O
   and near-zero-pause compaction, and full general .cer Actor/async
   control-flow transaction codegen and native binary provenance.
+
+
+## Shared Host lease polling + fenced TCP and conditional Actor multi-field commits (source-only)
+
+- Continued exclusive use of `feature/runtime-s0`, main untouched.
+  Per user request, NO cargo compile/test/CI/benchmarks, real PostgreSQL,
+  Linux/Windows crash/power-loss or failover experiment was run.
+- Added `ucell-postgres-authority::SharedLeaseScheduler<A>`: one
+  bounded round-robin Host control-plane registry keyed by ActorKey.
+  At most configured Actor capacity; polls at most max_checks owners
+  per turn. Only the matching Arc authority can register; duplicate
+  actors/epochs fail, retirement seals old lease Arc permanently
+  before a new epoch can register, and no per-Actor thread starts.
+  Database I/O occurs outside the registry mutex; concurrent retirement
+  cannot requeue or revive the old lease. Source mock tests cover
+  fairness, capacity, authority mismatch, exact-epoch retirement,
+  reconnect after sealing, and shutdown.
+- Extended LeaseSupervisor with exact-Arc authority binding and
+  revoke_local(); near-zero lease durations no longer bypass rounded
+  millisecond renewal safety limits (TTL 3s–60s, heartbeat >=100ms
+  and <=TTL/3). Successful renewal/health return still checks
+  one-way local fenced state against concurrent revocation.
+- `ucell-provider-sql::GuardedSqlActor` stores a shared
+  `Arc<LeaseSupervisor<PgAuthority>>`; `new_registered` installs
+  that exact Arc in a Host SharedLeaseScheduler before granting
+  provider capabilities. Post-SQL lease verification fails closed on
+  concurrent retirement, retaining original durable evidence for
+  later reconciliation. Ignored PostgreSQL source integration fixture
+  now drives the scheduler, tests registered identity and verifies
+  old adapter cannot execute again after retire.
+- New `ucell-provider-sql::FencedDurableTcpHost` wraps an existing
+  durable TCP Actor service ONLY if its owner epoch matches the
+  scheduler's exact registered lease Arc. Before any Host poll/admission
+  it runs bounded shared lease polls, checks registration and the
+  live authority; on failure shuts down network intake and permanently
+  fences the local handle. Existing IntentLogged requests are NOT
+  automatically retried; external/native Effects still need provider-
+  side epoch checks at irreversible commit points.
+- Source-level repo fixture audit repaired missing `async_patch:None`
+  in `ucell-release/src/durable_route_pump.rs`, which otherwise did
+  not initialize the complete Prepared structure.
+- `ucellc-native-async::actor_post_await` now merges conditional
+  bool if/match patch arms by stable field IDs rather than positional
+  statement order, rejecting duplicates/different fields/ops, and
+  emits deterministic sorted signed FieldPatch entries. LLVM source
+  test covers two fields in reversed arm order and checks true/false
+  candidates. This is still only the restricted result-driven profile.
+- Updated `docs/ucell-provider-sql-reconciliation.md`,
+  `docs/cer-language-spec-v0.1.md`, and implementation-status.
+- OPEN: actual workspace compilation/testing; real Host scheduler
+  process integration and nonblocking PostgreSQL control-plane
+  executor; TCP authentication/TLS, per-provider epoch-at-commit
+  protection for external networks/queues/payments; power-fail
+  and multi-Host failover tests; safe bounded online journal
+  compaction and historical retention; generic `.cer` Actor async
+  transaction CFG, exception handling and type/ownership integration;
+  native source-to-binary provenance and signed release validation.
