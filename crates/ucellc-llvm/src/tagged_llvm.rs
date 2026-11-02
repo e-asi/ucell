@@ -11,6 +11,9 @@ use super::{symbol,CodegenError,Result,fail};
 fn scalar(t:Scalar)->&'static str{
  match t{Scalar::Bool=>"i1",Scalar::I64|Scalar::U64=>"i64"}
 }
+fn kind_ty(kind:Kind)->&'static str{
+ match kind{Kind::Scalar(t)=>scalar(t),Kind::Sum(s)=>llvm(s)}
+}
 fn wide(sum:Sum)->bool{
  match sum{
   Sum::Option(Scalar::Bool)=>false,
@@ -121,7 +124,7 @@ impl Writer{
      CodegenError("unknown tagged callee".into())
     )?;
     let values=args.iter().zip(&sig.parameters)
-     .map(|(arg,kind)|format!("{} {}",scalar(*kind),reg(*arg)))
+     .map(|(arg,kind)|format!("{} {}",kind_ty(*kind),reg(*arg)))
      .collect::<Vec<_>>().join(", ");
     self.line(format!("{} = call {} @{}({values})",
      reg(*dest),llvm(sig.result),symbol(name)?));
@@ -190,7 +193,7 @@ impl Writer{
   let output=llvm(function.signature.result);
   let name=symbol(&function.name)?;
   let inputs=function.parameters.iter().zip(&function.signature.parameters)
-   .map(|(r,ty)|format!("{} {}",scalar(*ty),reg(*r)))
+   .map(|(r,ty)|format!("{} {}",kind_ty(*ty),reg(*r)))
    .collect::<Vec<_>>().join(", ");
   self.lines.push(format!("define {output} @{name}({inputs}) {{"));
   self.label("entry");
@@ -278,6 +281,26 @@ pub fn emit_ir(program:&Program)->Result<String>{
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn native_tagged_parameters_and_locals_keep_aggregate_llvm_signature(){
+  let ast=parse(
+   "fn read()->Result<i64,bool>{return Ok(7);} \
+    fn forward(input:Result<i64,bool>)->Result<i64,bool>{return input;} \
+    fn main()->Result<i64,bool>{ \
+      let value:Result<i64,bool>=read(); \
+      let passed:Result<i64,bool>=forward(value); \
+      let n:i64=passed?;return Ok(n+5);}"
+  ).unwrap();
+  let llvm=emit_ir(&ast).unwrap();
+  assert!(llvm.contains(
+   "define { i8, i64 } @ucell_forward({ i8, i64 } %r0)"
+  ));
+  assert!(llvm.contains(
+   "call { i8, i64 } @ucell_forward({ i8, i64 } %r"
+  ));
+  assert!(llvm.contains("extractvalue { i8, i64 }"));
+  assert!(llvm.contains("ret { i8, i64 } %r0"));
+ }
  #[test]
  fn tagged_llvm_uses_checked_mul_sub_and_integer_conditions(){
   let ast=parse("fn main()->Result<i64,bool>{ \
