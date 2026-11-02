@@ -209,3 +209,12 @@
 
 
 - Loop-control syntax now reserves `break`/`continue` against reuse as identifiers. Generated native Actor handlers have source tests for correct loop jump statements and their existing step budget; runtime behavior is not yet compiled/verified.
+
+
+### 2026-11-02 P0 Ownership and lifetime source progress (not yet accepted)
+
+- Implemented conservative live-edge ownership merging for returning/breaking/continuing paths. Ordinary blocks and all-live if/match branches respect valid owned-value reinitialization.
+- Tracked root provenance of borrowed locals, direct and aliased. Moving/assigning still-borrowed values or allowing a reference to outlive its source block/loop reports a compile diagnostic.
+- `while` move/borrow state uses a bounded fixed-point, including break and continue exits; it detects repeated consumption across iterations without assuming one body pass suffices. Added an overall per-function traversal limit to avoid exponential nested-loop analysis.
+- Ownership is called in CLI single-file and project compilation pipelines. Source-only test fixtures added. No tests/compiles/LLVM validation/CI benchmarks actually run.
+- Future P0 prerequisites: typed MIR region/liveness and precise drop insertion, nonlexical borrow analysis, generics/user ADTs, stable native FFI + cross-image ABI; P1 Actor scheduling, native I/O, and P2 upgrade still outstanding.
