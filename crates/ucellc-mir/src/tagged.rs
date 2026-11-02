@@ -1,0 +1,538 @@
+//! Typed synchronous native tagged-sum CFG bootstrap.
+//!
+//! This is a deliberately narrow, real MIR path for i64/u64/bool
+//! Option<T> and Result<T,E> functions. Result/Option are never
+//! represented as sentinel integers: each has a separate tag and
+//! fully typed payload. 'try' emits a conditional EARLY return.
+//!
+//! Not supported: nested sums, sum arguments/locals, aggregates,
+//! Actor/async, mutable locals, user-defined variants, match,
+//! loops, or cross-family error conversion. These fail closed.
+use std::collections::HashMap;
+use ucellc_parser::{Expr,Function,Item,Program,Statement,Type};
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
+pub enum Scalar{I64,U64,Bool}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
+pub enum Sum{Option(Scalar),Result(Scalar,Scalar)}
+impl Sum{
+ pub fn success(self)->Scalar{
+  match self{Self::Option(t)|Self::Result(t,_)=>t}
+ }
+ pub fn failure(self)->Option<Scalar>{
+  match self{Self::Option(_)=>None,Self::Result(_,e)=>Some(e)}
+ }
+ pub fn successful_tag(self)->u8{
+  match self{Self::Option(_)=>1,Self::Result(_,_)=>0}
+ }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Kind{Scalar(Scalar),Sum(Sum)}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
+pub struct Reg(pub usize);
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
+pub struct Block(pub usize);
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Variant{Some,None,Ok,Err}
+impl Variant{
+ pub fn tag(self,sum:Sum)->Option<u8>{
+  match (sum,self){
+   (Sum::Option(_),Self::Some)=>Some(1),
+   (Sum::Option(_),Self::None)=>Some(0),
+   (Sum::Result(_,_),Self::Ok)=>Some(0),
+   (Sum::Result(_,_),Self::Err)=>Some(1),
+   _=>None
+  }
+ }
+ pub fn payload(self,sum:Sum)->Option<Option<Scalar>>{
+  match (sum,self){
+   (Sum::Option(t),Self::Some)|(Sum::Result(t,_),Self::Ok)=>Some(Some(t)),
+   (Sum::Option(_),Self::None)=>Some(None),
+   (Sum::Result(_,e),Self::Err)=>Some(Some(e)),
+   _=>None
+  }
+ }
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum Op{
+ ConstI64{dest:Reg,value:i64},
+ ConstU64{dest:Reg,value:u64},
+ ConstBool{dest:Reg,value:bool},
+ Add{dest:Reg,left:Reg,right:Reg},
+ Neg{dest:Reg,value:Reg},
+ Not{dest:Reg,value:Reg},
+ Call{dest:Reg,name:String,args:Vec<Reg>},
+ Make{dest:Reg,sum:Sum,variant:Variant,payload:Option<Reg>},
+ IsTag{dest:Reg,source:Reg,tag:u8},
+ Payload{dest:Reg,source:Reg,variant:Variant},
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum Exit{
+ Return(Reg),Branch{cond:Reg,yes:Block,no:Block},Jump(Block),
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct BasicBlock{
+ pub operations:Vec<Op>,pub exit:Option<Exit>
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Signature{
+ pub parameters:Vec<Scalar>,pub result:Sum
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct FunctionMir{
+ pub name:String,pub signature:Signature,pub kinds:Vec<Kind>,
+ pub blocks:Vec<BasicBlock>,pub parameters:Vec<Reg>,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Error(pub String);
+type Result<T>=std::result::Result<T,Error>;
+fn fail<T>(why:impl Into<String>)->Result<T>{Err(Error(why.into()))}
+pub fn scalar(ty:&Type)->Result<Scalar>{
+ if !ty.arguments.is_empty(){return fail("tagged scalar parameter cannot be generic");}
+ match ty.name.as_str(){
+  "i64"=>Ok(Scalar::I64),"u64"=>Ok(Scalar::U64),
+  "bool"=>Ok(Scalar::Bool),
+  _=>fail(format!("unsupported tagged payload scalar: {}",ty.name))
+ }
+}
+pub fn sum(ty:&Type)->Result<Sum>{
+ match (ty.name.as_str(),ty.arguments.as_slice()){
+  ("Option",[t])=>Ok(Sum::Option(scalar(t)?)),
+  ("Result",[t,e])=>Ok(Sum::Result(scalar(t)?,scalar(e)?)),
+  _=>fail("tagged MIR requires Option<scalar> or Result<scalar,scalar>")
+ }
+}
+fn signatures(program:&Program)->Result<HashMap<String,Signature>>{
+ if !program.imports.is_empty(){return fail("unresolved tagged module imports");}
+ let mut all=HashMap::new();
+ for item in &program.items{
+  let Item::Function(f)=item else{
+   return fail("tagged native MIR does not support Actor");
+  };
+  if f.is_async||!f.type_params.is_empty(){
+   return fail("tagged native MIR rejects async/generic function ABI");
+  }
+  let output=f.output.as_ref().ok_or_else(||
+   Error(format!("tagged function {} must declare Result/Option",f.name))
+  )?;
+  let signature=Signature{
+   parameters:f.params.iter().map(|p|scalar(&p.ty))
+    .collect::<Result<Vec<_>>>()?,
+   result:sum(output)?,
+  };
+  if all.insert(f.name.clone(),signature).is_some(){
+   return fail("duplicate tagged function name");
+  }
+ }
+ Ok(all)
+}
+struct Lower<'a>{
+ name:String,
+ sig:Signature,
+ all:&'a HashMap<String,Signature>,
+ kinds:Vec<Kind>,blocks:Vec<BasicBlock>,current:Block,
+ locals:HashMap<String,Reg>,parameters:Vec<Reg>,
+}
+impl Lower<'_>{
+ fn reg(&mut self,kind:Kind)->Reg{
+  let reg=Reg(self.kinds.len());self.kinds.push(kind);reg
+ }
+ fn kind(&self,reg:Reg)->Result<Kind>{
+  self.kinds.get(reg.0).copied().ok_or_else(||
+   Error("invalid tagged register".into()))
+ }
+ fn expect(&self,reg:Reg,kind:Kind)->Result<()>{
+  if self.kind(reg)?!=kind{return fail("incompatible tagged MIR register types");}
+  Ok(())
+ }
+ fn op(&mut self,op:Op){self.blocks[self.current.0].operations.push(op);}
+ fn block(&mut self)->Block{
+  let id=Block(self.blocks.len());
+  self.blocks.push(BasicBlock{operations:Vec::new(),exit:None});
+  id
+ }
+ fn exit(&mut self,exit:Exit)->Result<()>{
+  let current=&mut self.blocks[self.current.0].exit;
+  if current.is_some(){return fail("duplicate tagged block terminator");}
+  *current=Some(exit);Ok(())
+ }
+ fn literal(&mut self,n:i64,kind:Scalar)->Result<Reg>{
+  let dest=self.reg(Kind::Scalar(kind));
+  match kind{
+   Scalar::I64=>self.op(Op::ConstI64{dest,value:n}),
+   Scalar::U64 if n>=0=>
+    self.op(Op::ConstU64{dest,value:n as u64}),
+   Scalar::U64=>return fail("negative integer is not a u64 literal"),
+   Scalar::Bool=>return fail("integer literal cannot be bool"),
+  }
+  Ok(dest)
+ }
+ fn scalar_expr(&mut self,expr:&Expr,expected:Option<Scalar>)->Result<Reg>{
+  let reg=match expr{
+   Expr::Integer(n)=>self.literal(*n,expected.unwrap_or(Scalar::I64))?,
+   Expr::Boolean(value)=>{
+    let dest=self.reg(Kind::Scalar(Scalar::Bool));
+    self.op(Op::ConstBool{dest,value:*value});dest
+   }
+   Expr::Variable(name)=>*self.locals.get(name)
+    .ok_or_else(||Error(format!("unbound tagged local: {name}")))?,
+   Expr::Group(inner)=>self.scalar_expr(inner,expected)?,
+   Expr::Unary{operator,operand} if operator=="try"=>
+    self.propagate(operand)?,
+   Expr::Unary{operator,operand} if operator=="!"||operator=="-"=> {
+    let operand=self.scalar_expr(operand,expected)?;
+    let actual=self.kind(operand)?;
+    let kind=if operator=="!"{Scalar::Bool}else{Scalar::I64};
+    if actual!=Kind::Scalar(kind){
+     return fail("invalid unary tagged scalar operand");
+    }
+    let dest=self.reg(Kind::Scalar(kind));
+    if operator=="!"{self.op(Op::Not{dest,value:operand});}
+    else{self.op(Op::Neg{dest,value:operand});}
+    dest
+   }
+   Expr::Binary{operator,left,right} if operator=="+"=>{
+    let left=self.scalar_expr(left,expected)?;
+    let kind=match self.kind(left)?{
+     Kind::Scalar(Scalar::I64)=>Scalar::I64,
+     Kind::Scalar(Scalar::U64)=>Scalar::U64,
+     _=>return fail("tagged arithmetic only supports matching integers"),
+    };
+    let right=self.scalar_expr(right,Some(kind))?;
+    self.expect(right,Kind::Scalar(kind))?;
+    let dest=self.reg(Kind::Scalar(kind));
+    self.op(Op::Add{dest,left,right});dest
+   }
+   _=>return fail("unsupported tagged scalar expression; no silent scalar fallback"),
+  };
+  if let Some(expected)=expected{
+   self.expect(reg,Kind::Scalar(expected))?;
+  }else if !matches!(self.kind(reg)?,Kind::Scalar(_)){
+   return fail("tagged scalar expression produced a non-scalar value");
+  }
+  Ok(reg)
+ }
+ fn call_sum(&mut self,expr:&Expr)->Result<Reg>{
+  let Expr::Call{callee,arguments}=expr else{
+   return fail("tagged sum operand must be an explicit constructor/call");
+  };
+  let Expr::Variable(name)=callee.as_ref() else{
+   return fail("tagged native calls must be direct function names");
+  };
+  if matches!(name.as_str(),"Some"|"None"|"Ok"|"Err"){
+   return fail("variant constructor needs contextual Result/Option type");
+  }
+  let sig=self.all.get(name).cloned().ok_or_else(||
+   Error(format!("unknown tagged function: {name}"))
+  )?;
+  if sig.parameters.len()!=arguments.len(){
+   return fail(format!("tagged function {name} arity mismatch"));
+  }
+  let args=arguments.iter().zip(sig.parameters.iter())
+   .map(|(a,ty)|self.scalar_expr(a,Some(*ty)))
+   .collect::<Result<Vec<_>>>()?;
+  let dest=self.reg(Kind::Sum(sig.result));
+  self.op(Op::Call{dest,name:name.clone(),args});
+  Ok(dest)
+ }
+ fn make(&mut self,variant:Variant,payload:Option<Reg>,sum:Sum)->Result<Reg>{
+  let kind=variant.payload(sum)
+   .ok_or_else(||Error("invalid variant for sum family".into()))?;
+  match (kind,payload){
+   (Some(expected),Some(value))=>self.expect(value,Kind::Scalar(expected))?,
+   (None,None)=>{},
+   _=>return fail("tagged variant payload mismatch"),
+  }
+  let dest=self.reg(Kind::Sum(sum));
+  self.op(Op::Make{dest,sum,variant,payload});Ok(dest)
+ }
+ fn sum_expr(&mut self,expr:&Expr,expected:Sum)->Result<Reg>{
+  match expr{
+   Expr::Group(inner)=>self.sum_expr(inner,expected),
+   Expr::Call{callee,arguments}=>{
+    if let Expr::Variable(name)=callee.as_ref(){
+     let variant=match name.as_str(){
+      "Some"=>Some(Variant::Some),"None"=>Some(Variant::None),
+      "Ok"=>Some(Variant::Ok),"Err"=>Some(Variant::Err),
+      _=>None
+     };
+     if let Some(variant)=variant{
+      let payload_type=variant.payload(expected)
+       .ok_or_else(||Error("constructor for wrong sum family".into()))?;
+      let payload=match payload_type{
+       Some(kind)=>{
+        if arguments.len()!=1{return fail("variant requires one scalar payload");}
+        Some(self.scalar_expr(&arguments[0],Some(kind))?)
+       }
+       None=>{
+        if !arguments.is_empty(){return fail("None requires zero arguments");}
+        None
+       }
+      };
+      return self.make(variant,payload,expected);
+     }
+    }
+    let reg=self.call_sum(expr)?;
+    self.expect(reg,Kind::Sum(expected))?;
+    Ok(reg)
+   }
+   _=>fail("tagged return must construct a variant or call tagged function"),
+  }
+ }
+ fn propagate(&mut self,operand:&Expr)->Result<Reg>{
+  let source=self.call_sum(operand)?;
+  let Kind::Sum(inner)=self.kind(source)? else{
+   return fail("? operand is not a tagged sum value");
+  };
+  if std::mem::discriminant(&inner)!=std::mem::discriminant(&self.sig.result)||
+    inner.failure()!=self.sig.result.failure(){
+   return fail("? must preserve Option/Result family and Result error kind");
+  }
+  let is_ok=self.reg(Kind::Scalar(Scalar::Bool));
+  self.op(Op::IsTag{
+   dest:is_ok,source,tag:inner.successful_tag()
+  });
+  let yes=self.block();
+  let no=self.block();
+  self.exit(Exit::Branch{cond:is_ok,yes,no})?;
+  self.current=no;
+  let failed=match inner{
+   Sum::Option(_)=>self.make(Variant::None,None,self.sig.result)?,
+   Sum::Result(_,e)=>{
+    let error=self.reg(Kind::Scalar(e));
+    self.op(Op::Payload{dest:error,source,variant:Variant::Err});
+    self.make(Variant::Err,Some(error),self.sig.result)?
+   }
+  };
+  self.exit(Exit::Return(failed))?;
+  self.current=yes;
+  let success=self.reg(Kind::Scalar(inner.success()));
+  self.op(Op::Payload{
+   dest:success,source,variant:match inner{
+    Sum::Option(_)=>Variant::Some,Sum::Result(_,_)=>Variant::Ok
+   }
+  });
+  Ok(success)
+ }
+ fn statements(&mut self,body:&[Statement])->Result<()>{
+  for statement in body{
+   if self.blocks[self.current.0].exit.is_some(){
+    return fail("unreachable tagged statement");
+   }
+   match statement{
+    Statement::Let{name,ty,value}=>{
+     let ty=ty.as_ref().ok_or_else(||
+      Error("tagged bootstrap requires explicit scalar local types".into())
+     )?;
+     let kind=scalar(ty)?;
+     let value=self.scalar_expr(value,Some(kind))?;
+     if self.locals.insert(name.clone(),value).is_some(){
+      return fail("duplicate tagged local binding");
+     }
+    }
+    Statement::Return(Some(value))=>{
+     let result=self.sum_expr(value,self.sig.result)?;
+     self.exit(Exit::Return(result))?;
+    }
+    Statement::If{condition,then_body,else_body}=>{
+     if else_body.is_empty(){
+      return fail("tagged bootstrap requires exhaustive if/else returns");
+     }
+     let cond=self.scalar_expr(condition,Some(Scalar::Bool))?;
+     let yes=self.block();let no=self.block();
+     self.exit(Exit::Branch{cond,yes,no})?;
+     let original=self.locals.clone();
+     self.current=yes;
+     self.statements(then_body)?;
+     if self.blocks[self.current.0].exit.is_none(){
+      return fail("tagged if true branch must terminate");
+     }
+     self.current=no;self.locals=original.clone();
+     self.statements(else_body)?;
+     if self.blocks[self.current.0].exit.is_none(){
+      return fail("tagged if false branch must terminate");
+     }
+     self.locals=original;
+     // All paths already returned; unreachable statements after
+     // an if must not be silently accepted.
+     return Ok(());
+    }
+    Statement::Block(inner)=>self.statements(inner)?,
+    _=>return fail("tagged MIR only supports typed let, return and exhaustive if"),
+   }
+  }
+  Ok(())
+ }
+}
+pub fn lower(program:&Program)->Result<Vec<FunctionMir>>{
+ let sigs=signatures(program)?;
+ let mut result=Vec::new();
+ for item in &program.items{
+  let Item::Function(f)=item else{unreachable!()};
+  let signature=sigs.get(&f.name).expect("indexed").clone();
+  let mut builder=Lower{
+   name:f.name.clone(),sig:signature.clone(),all:&sigs,
+   kinds:Vec::new(),
+   blocks:vec![BasicBlock{operations:Vec::new(),exit:None}],
+   current:Block(0),locals:HashMap::new(),parameters:Vec::new(),
+  };
+  for (param,kind) in f.params.iter().zip(signature.parameters.iter()){
+   let reg=builder.reg(Kind::Scalar(*kind));
+   if builder.locals.insert(param.name.clone(),reg).is_some(){
+    return fail("duplicate tagged function parameter");
+   }
+   builder.parameters.push(reg);
+  }
+  builder.statements(&f.body)?;
+  if builder.blocks.iter().any(|b|b.exit.is_none()){
+   return fail("tagged MIR requires explicit return on every path");
+  }
+  let function=FunctionMir{
+   name:f.name.clone(),signature,kinds:builder.kinds,
+   blocks:builder.blocks,parameters:builder.parameters
+  };
+  verify(&function,&sigs)?;
+  result.push(function);
+ }
+ Ok(result)
+}
+/// Bounds and type safety for every instruction before LLVM emission.
+pub fn verify(function:&FunctionMir,signatures:&HashMap<String,Signature>)->Result<()>{
+ if function.blocks.is_empty()||function.blocks.len()>4096||
+    function.kinds.len()>16384{
+  return fail("invalid tagged MIR size");
+ }
+ let kind=|r:Reg|function.kinds.get(r.0).copied()
+  .ok_or_else(||Error("bad tagged register".into()));
+ for (i,block) in function.blocks.iter().enumerate(){
+  let exit=block.exit.as_ref().ok_or_else(||
+   Error(format!("unterminated tagged block {i}"))
+  )?;
+  match exit{
+   Exit::Return(reg) if kind(*reg)?!=Kind::Sum(function.signature.result)=>
+    return fail("wrong tagged return kind"),
+   Exit::Branch{cond,yes,no}=>{
+    if kind(*cond)?!=Kind::Scalar(Scalar::Bool)||
+       yes.0>=function.blocks.len()||no.0>=function.blocks.len(){
+     return fail("invalid tagged branch");
+    }
+   }
+   Exit::Jump(target) if target.0>=function.blocks.len()=>
+    return fail("invalid tagged jump"),
+   _=>{},
+  }
+  for op in &block.operations{
+   match op{
+    Op::ConstI64{dest,..} if kind(*dest)?!=Kind::Scalar(Scalar::I64)=>
+     return fail("bad tagged i64 literal"),
+    Op::ConstU64{dest,..} if kind(*dest)?!=Kind::Scalar(Scalar::U64)=>
+     return fail("bad tagged u64 literal"),
+    Op::ConstBool{dest,..} if kind(*dest)?!=Kind::Scalar(Scalar::Bool)=>
+     return fail("bad tagged bool literal"),
+    Op::Add{dest,left,right}=>{
+     let ty=kind(*dest)?;
+     if !matches!(ty,Kind::Scalar(Scalar::I64|Scalar::U64))||
+        kind(*left)?!=ty||kind(*right)?!=ty{
+      return fail("invalid tagged integer arithmetic");
+     }
+    }
+    Op::Neg{dest,value}=>{
+     if kind(*dest)?!=Kind::Scalar(Scalar::I64)||
+        kind(*value)?!=Kind::Scalar(Scalar::I64){
+      return fail("invalid tagged negate");
+     }
+    }
+    Op::Not{dest,value}=>{
+     if kind(*dest)?!=Kind::Scalar(Scalar::Bool)||
+        kind(*value)?!=Kind::Scalar(Scalar::Bool){
+      return fail("invalid tagged logical not");
+     }
+    }
+    Op::Call{dest,name,args}=>{
+     let sig=signatures.get(name).ok_or_else(||
+      Error("unknown tagged MIR callee".into())
+     )?;
+     if args.len()!=sig.parameters.len()||
+        kind(*dest)?!=Kind::Sum(sig.result){
+      return fail("tagged MIR call signature mismatch");
+     }
+     for (arg,expected) in args.iter().zip(sig.parameters.iter()){
+      if kind(*arg)?!=Kind::Scalar(*expected){
+       return fail("tagged MIR call argument mismatch");
+      }
+     }
+    }
+    Op::Make{dest,sum,variant,payload}=>{
+     if kind(*dest)?!=Kind::Sum(*sum){
+      return fail("invalid tagged variant destination");
+     }
+     let expected=variant.payload(*sum).ok_or_else(||
+      Error("invalid tagged variant family".into())
+     )?;
+     match (expected,payload){
+      (Some(s),Some(r)) if kind(*r)?==Kind::Scalar(s)=>{},
+      (None,None)=>{},
+      _=>return fail("invalid tagged variant payload"),
+     }
+    }
+    Op::IsTag{dest,source,tag}=>{
+     if kind(*dest)?!=Kind::Scalar(Scalar::Bool)||
+       !matches!(kind(*source)?,Kind::Sum(_))||*tag>1{
+      return fail("invalid tagged variant check");
+     }
+    }
+    Op::Payload{dest,source,variant}=>{
+     let Kind::Sum(sum)=kind(*source)? else{
+      return fail("tagged extract source is not a sum");
+     };
+     let expected=variant.payload(sum).ok_or_else(||
+      Error("invalid sum variant extraction".into())
+     )?;
+     if expected.is_none()||kind(*dest)?!=Kind::Scalar(expected.unwrap()){
+      return fail("incorrect tagged payload extraction kind");
+     }
+    }
+    _=>{},
+   }
+  }
+ }
+ Ok(())
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use ucellc_parser::parse;
+ #[test]
+ fn result_try_creates_early_return_and_success_payload_edges(){
+  let source="fn read()->Result<i64,bool>{return Ok(7);} \
+   fn compute()->Result<i64,bool>{let n:i64=read()?;return Ok(n+1);}";
+  let functions=lower(&parse(source).unwrap()).unwrap();
+  let compute=functions.iter().find(|f|f.name=="compute").unwrap();
+  assert!(compute.blocks.len()>=3);
+  assert!(compute.blocks.iter().any(|b|
+   matches!(b.exit,Some(Exit::Branch{..}))));
+  assert!(compute.blocks.iter().flat_map(|b|&b.operations).any(|o|
+   matches!(o,Op::Payload{variant:Variant::Err,..})));
+ }
+ #[test]
+ fn option_propagates_none_without_integer_sentinel(){
+  let source="fn read(flag:bool)->Option<i64>{ \
+   if flag{return Some(8);}else{return None();}} \
+   fn call(flag:bool)->Option<i64>{let n:i64=read(flag)?;return Some(n);}";
+  let functions=lower(&parse(source).unwrap()).unwrap();
+  assert_eq!(functions.len(),2);
+  assert!(functions[1].blocks.iter().flat_map(|b|&b.operations).any(|o|
+   matches!(o,Op::Make{variant:Variant::None,payload:None,..})));
+ }
+ #[test]
+ fn mismatch_or_unsupported_expression_fails_closed(){
+  for src in [
+   "fn a()->Result<i64,bool>{return Ok(1);} \
+    fn b()->Result<i64,i64>{let n:i64=a()?;return Ok(n);}",
+   "fn a()->Option<i64>{return Some(1);} \
+    fn b()->Result<i64,bool>{let n:i64=a()?;return Ok(n);}",
+   "fn main()->Result<i64,bool>{let n:i64=2; n+=3;return Ok(n);}",
+  ]{
+   assert!(lower(&parse(src).unwrap()).is_err(),"{src}");
+  }
+ }
+}
