@@ -178,3 +178,12 @@
 - Native sum values are range-checked on ABI entry; validated internal match paths omit redundant tag traps, but this is NOT a public cross-image ABI claim.
 - P4 ShardedTable gained safe per-shard clear and unwind-safe capacity accounting.
 - Pending: loop SSA Phi, generics and ownership, native Actor/async IO/FFI integration, release isolation, compiler verification and performance measurement. No tests, builds, LLVM validations, CI, or benchmarks were executed this turn.
+
+
+### 2026-11-02 P0 milestone: short-circuit boolean CFG, reproducible Phi (not validated)
+
+- `&&`/`||` are now lowered into lazy CFG branches + bool Phi. The right expression, including function calls and `?` early propagation, is only evaluated along the correct branch, not eagerly. Added positive and negative MIR tests and native LLVM IR regressions.
+- Phi node allocation for changed locals in `if`/`match` is sorted for deterministic compiler output. Added LLVM repeated-emission regression source; no benchmark or native verifier was run.
+- Tagged MIR now accepts standalone function calls and standalone Option/Result error propagation statements. Scalar integer `+=` remains supported and an old contradictory negative test was updated.
+- P4 shared table fixes the full-capacity key rejection Drop path to release the shard lock before user cleanup; existing per-shard bounded map design is unchanged.
+- Next implementation steps: while-loop header/backedge Phi, complete generic/ADT/ownership, Actor native scheduling and async I/O, release ABI and multi-node upgrade. No compilation, CI, unit tests or benchmarking has been run under the current source-only workflow.
