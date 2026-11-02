@@ -282,6 +282,39 @@ disconnect ownership, retry policy and end-to-end Host integration
 remain open. Neither socket write completion nor retry implies
 external Effect exactly-once execution.
 
+## Optional Host-owned TCP durable reply bridge
+
+`DurableTcpBridge` in `ucell-release` now connects a
+`DurableActorRoutePump` to a `RoutedWire` with the original
+same-connection `WireReplyPort`, without making the port visible to
+Guest code or executing network sends inside an Actor handler.
+
+- `admit(routed_wire)` performs the existing durable admission.
+  `Admitted` stores ONE bounded reply capability for the request.
+  `Replay` immediately queues the original committed UCELRESP bytes.
+  `Uncertain` never reexecutes the Actor or Effect.
+- `poll(max_steps)` advances at most the route pump's bounded per-turn
+  work and sends only fsync-committed responses on the original socket.
+  Unknown/lost reply capability is reported as `Uncertain`, not as
+  a claim of remote delivery.
+- A `TcpWrite::Queued(receipt)` means the Mio outbound reactor
+  accepted the write command; it does not mean peer delivery.
+  A `TcpWrite::Retry { packet, port, reason }` returns the original
+  canonical bytes and one-shot reply capability after a failed queue
+  admission. The Host may retry the SAME transport write without
+  rerunning the Actor. Do not conflate a network retry with reexecution
+  of the external side effect.
+- `pending_reconciliation_page` and `reconcile_with` remain available,
+  and the bridge refuses provider reconciliation while the matching
+  request still owns an in-flight reply slot.
+
+The bridge is **explicitly Host-driven**: an application must arrange
+delivery of `RoutedWire` from `ActorWireServer::bind_routed`, invoke
+`admit` and `poll` on a control loop, and retain/inspect write
+receipts. Automatic server bootstrap, TLS/client identity binding,
+connection teardown policy, flow control across the Actor callback
+boundary and OS-target end-to-end acceptance remain unfinished.
+
 ## Limits and boundaries
 
 - A committed WireResponse does not prove the external database,
