@@ -405,6 +405,59 @@ mod tests{
  use super::*;
  use ucellc_parser::parse;
  #[test]
+ fn cannot_move_or_replace_local_while_a_live_reference_borrows_it(){
+  for source in [
+   r#"fn main(){let value:String="hello";let r=&value;let taken=value;}"#,
+   r#"fn main(){let value:String="hello";let r=&value;value="other";}"#,
+   r#"fn main(){let value:String="hello";let r=&value;value+="other";}"#,
+  ]{
+   let diagnostics=check(&parse(source).unwrap());
+   assert!(diagnostics.iter().any(|d|matches!(d.code,
+    "MoveWhileBorrowed"|"AssignWhileBorrowed")),
+    "{diagnostics:?}");
+  }
+ }
+ #[test]
+ fn transitive_borrow_aliases_keep_the_original_root_live(){
+  let source=r#"
+   fn main(){
+    let value:String="hello";
+    let first=&value;
+    let second=first;
+    let taken=value;
+   }
+  "#;
+  assert!(check(&parse(source).unwrap()).iter().any(|d|
+   d.code=="MoveWhileBorrowed"));
+ }
+ #[test]
+ fn finished_inner_borrow_scope_no_longer_blocks_owner_move(){
+  let source=r#"
+   fn main(){
+    let value:String="hello";
+    {let r=&value;}
+    let taken=value;
+   }
+  "#;
+  assert!(!check(&parse(source).unwrap()).iter().any(|d|
+   d.code=="MoveWhileBorrowed"));
+ }
+ #[test]
+ fn conditional_borrow_sources_are_conservatively_unioned(){
+  let source=r#"
+   fn main(flag:bool){
+    let left:String="left";
+    let right:String="right";
+    let borrowed=&left;
+    if flag{borrowed=&right;}
+    let taken=right;
+   }
+  "#;
+  assert!(check(&parse(source).unwrap()).iter().any(|d|
+   d.code=="MoveWhileBorrowed"),
+   "a possible borrowed root must not disappear at an if-join");
+ }
+ #[test]
  fn returning_arm_cannot_poison_live_branch_ownership(){
   let source=r#"
    fn main(flag:bool){
