@@ -2327,3 +2327,51 @@ This milestone is NOT a verified or production-ready implementation.
   external CAS/lease provider, provider-side epoch rejection, tail
   high-watermark publication, Windows/Linux crash/power-loss acceptance,
   automatic segment retention and full S0/S1/gates.
+
+
+## PostgreSQL linearizable Actor authority + per-write journal head (SOURCE ONLY)
+
+- Branch `feature/runtime-s0` is still the only development branch.
+  Continue durable journal and Actor/async priority; do NOT switch to
+  standalone .cer syntax cleanup ahead of outstanding safety gates.
+- New `SegmentAuthority::publish_head(owner,generation,expected,updated)`
+  contract: exact head and rollback floor must advance through one
+  external durable compare-and-swap for EACH locally fsynced inbox
+  transition BEFORE acknowledgement. A failed/ambiguous remote CAS
+  poisons the process-local writer (local unacknowledged tail may
+  remain and needs authoritative reconciliation).
+- `DurableInbox::with_segment_authority` pins same Actor owner,
+  exact active segment path, generation and head. Every prepare,
+  dispatch intent, complete and checked replay re-verifies active
+  segment identity AND independently held lease. A newer generation
+  under the SAME epoch seals an obsolete writer. Offline/manual
+  legacy APIs remain weaker and must NOT be advertised as strongly
+  fenced. `rotate_online_managed` uses an exact successor checkpoint
+  head and updates local generation; manual rotate is forbidden when
+  a managed segment authority has been bound.
+- Concrete new crate `crates/ucell-postgres-authority`:
+  `schema.sql` uses binary u64/u128 identifiers and chain counters;
+  `PgAuthority` has external row-locked lease claim, renewal, release,
+  current generation selector, journal exact-head CAS and rotation
+  CAS. `bootstrap` exclusively inspects an EXISTING original journal
+  and verifies exact original head before first ledger registration;
+  it never creates a new empty file. Lease expiries rely on PostgreSQL
+  server clock; caller supplies a CSPRNG nonzero u128 token.
+- `PgAuthority::with_fenced_sql` holds owner-row lock in the SAME
+  database transaction as application SQL and rechecks lease before
+  commit. This is NOT generic network/payment/other-DB effect
+  fencing; those providers still require independent enforcement.
+- Source tests: stale same-epoch generation, failed attestation never
+  returns success, managed rollover with continuous externally
+  advancing head/floor, strict genesis inspection, opt-in real
+  PostgreSQL lease/CAS/SQL-effect integration. All remain UNEXECUTED.
+- Deployment and limitations: `docs/ucell-postgres-authority.md`;
+  require independent trusted PostgreSQL with durable WAL and
+  synchronous failover, protected TLS/roles, accessible journal files
+  and no insecure provider out-of-transaction effects.
+- STILL OPEN: compile/test; real PostgreSQL multi-node concurrency;
+  network partition and crash/power-loss fault injection; orphan-tail
+  proof/reconciliation protocol; PostgreSQL HA promotion semantics;
+  independent provider epoch fencing; lease renewer supervision;
+  high-load latency and bounded online compaction; Actor/async
+  transactional CFG and signed release packager acceptance.
