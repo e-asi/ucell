@@ -2058,3 +2058,25 @@ This milestone is NOT a verified or production-ready implementation.
   request pump, client authentication, TLS and disconnect/failure
   ownership policy remains OPEN. Windows IOCP/Linux epoll runtime
   conformance and hot-reload safety likewise unverified.
+
+
+## Host-owned durable TCP bridge source checkpoint
+
+- Added `ucell-release/src/durable_tcp_bridge.rs` and a release->net
+  dependency without changing `main` or introducing a new branch.
+- `DurableTcpBridge` accepts authenticated Host-supplied `RoutedWire`
+  and preserves exactly one same-connection reply port for each Actor
+  route pump admitted request; no unbounded connection reply map.
+- Existing fsync-completed or replayed UCELRESP packets are sent
+  through the bounded Mio writer, with their original unmodified
+  bytes, and no second native Guest/Effect dispatch.
+- Failed TCP queue admission returns the exact packet and original
+  reply capability for transport-only retries. Successful queue
+  admission does NOT imply the remote peer got the bytes.
+- Explicit poll(max_steps), no background worker; in-flight and
+  uncertain reconciliation fences remain enforced. Client auth,
+  automatic WireServer orchestration, TLS, lifecycle teardown and
+  compiled integration tests still OPEN.
+- All changes are source-only and unverified. No cargo build, tests,
+  CI, runtime smoke, performance benchmark, Windows/Linux acceptance
+  or merge was performed in this development interval.
