@@ -39,6 +39,12 @@ fn postgresql_fences_old_epoch_and_advances_exact_head_across_rotation(){
  ).is_err());
  authority.renew(owner,Duration::from_secs(20)).unwrap();
  authority.verify_current(owner).unwrap();
+ let guarded:i64=authority.with_fenced_sql(owner,|transaction|{
+  let row=transaction.query_one("SELECT 42::bigint AS value",&[])
+   .map_err(|error|ucell_inbox::Error::Io(std::io::Error::other(error)))?;
+  Ok(row.get("value"))
+ }).unwrap();
+ assert_eq!(guarded,42);
  let original=authority.current_segment(owner).unwrap();
  assert!(original.is_legacy_genesis());
  assert_eq!(original.exact_head,Some(genesis));
@@ -69,6 +75,12 @@ fn postgresql_fences_old_epoch_and_advances_exact_head_across_rotation(){
  assert_eq!(authority.current_segment(owner).unwrap().min_sequence,2);
  authority.release(owner).unwrap();
  assert!(authority.verify_current(owner).is_err());
+ let mut stale_effect_ran=false;
+ assert!(authority.with_fenced_sql(owner,|_|{
+  stale_effect_ran=true;
+  Ok(())
+ }).is_err());
+ assert!(!stale_effect_ran,"stale owner entered the SQL Effect transaction");
  let next_owner=authority.claim(
   actor,now^0x123456,Duration::from_secs(20)
  ).unwrap();
