@@ -572,7 +572,12 @@ impl Lower<'_>{
    self.exit(Exit::Jump(join))?;
   }
   self.current=join;
-  for (name,original) in &outer{
+  // HashMap iteration order is deliberately randomized. Emit Phi nodes
+  // in stable lexical-name order to keep native compilation reproducible.
+  let mut names=outer.keys().collect::<Vec<_>>();
+  names.sort_unstable();
+  for name in names{
+   let original=&outer[name];
    let incoming=open.iter().map(|(block,locals)|(
     *block,*locals.get(name).unwrap_or(original)
    )).collect::<Vec<_>>();
@@ -677,7 +682,10 @@ impl Lower<'_>{
        self.exit(Exit::Jump(join))?;
       }
       self.current=join;
-      for (name,original) in &outer{
+      let mut names=outer.keys().collect::<Vec<_>>();
+      names.sort_unstable();
+      for name in names{
+       let original=&outer[name];
        let yes_value=*yes_locals.get(name).unwrap_or(original);
        let no_value=*no_locals.get(name).unwrap_or(original);
        let merged=match (yes_open,no_open){
@@ -1133,6 +1141,36 @@ mod tests{
   let functions=lower(&ast).unwrap();
   assert!(!functions[0].blocks.iter().flat_map(|b|&b.operations)
    .any(|op|matches!(op,Op::Phi{..})));
+ }
+ #[test]
+ fn phi_register_allocation_is_deterministic_across_hashmap_seeds(){
+  let ast=parse(r#"
+   fn main()->Option<i64>{
+    let zebra:i64=1;
+    let apple:i64=2;
+    let mango:i64=3;
+    if true{
+     zebra=9;
+     apple=8;
+     mango=7;
+    }else{
+     zebra=5;
+     apple=4;
+     mango=3;
+    }
+    let sum:Option<i64>=Some(2);
+    match sum{
+     Some(value)=>{apple=value;zebra=7;},
+     None=>{apple=4;zebra=6;}
+    }
+    return Some(zebra+apple+mango);
+   }
+  "#).unwrap();
+  let first=lower(&ast).unwrap();
+  for _ in 0..24{
+   assert_eq!(lower(&ast).unwrap(),first,
+    "randomized HashMap order must not change MIR register numbering");
+  }
  }
  #[test]
  fn typed_if_assignment_creates_phi_for_scalar_and_sum_locals(){
