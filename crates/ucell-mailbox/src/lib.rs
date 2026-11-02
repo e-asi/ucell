@@ -11,6 +11,10 @@ use std::sync::{Condvar,Mutex,MutexGuard};
 use std::time::{Duration,Instant};
 
 pub type Tag=u64;
+/// Fairness cap for one selective or global receive turn. Larger
+/// caller limits are serviced incrementally across repeated calls,
+/// so one slow consumer cannot hold the mailbox mutex indefinitely.
+pub const MAX_RECEIVE_BATCH:usize=4096;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum RecvError{Timeout,Closed}
 #[derive(Debug,PartialEq,Eq)]
@@ -345,8 +349,8 @@ impl<M> TaggedMailbox<M>{
   ->Result<Vec<(Tag,M)>,RecvError>{
   if max==0{return Ok(Vec::new());}
   let mut queue=lock(&self.state);
-  let count=max.min(queue.nodes.len());
-  let mut batch=Vec::with_capacity(count.min(4096));
+  let count=max.min(queue.nodes.len()).min(MAX_RECEIVE_BATCH);
+  let mut batch=Vec::with_capacity(count);
   for _ in 0..count{
    let Some(message)=queue.pop_select(tags) else{break;};
    batch.push(message);
@@ -362,8 +366,9 @@ impl<M> TaggedMailbox<M>{
  )->Result<Vec<(Tag,M)>,RecvError>{
   if max==0{return Ok(Vec::new());}
   let mut queue=lock(&self.state);
-  let mut batch=Vec::with_capacity(max.min(queue.nodes.len()).min(4096));
-  for _ in 0..max{
+  let count=max.min(queue.nodes.len()).min(MAX_RECEIVE_BATCH);
+  let mut batch=Vec::with_capacity(count);
+  for _ in 0..count{
    let Some(message)=queue.pop_first() else{break;};
    batch.push(message);
   }
@@ -378,8 +383,9 @@ impl<M> TaggedMailbox<M>{
   if max==0{return Ok(Vec::new());}
   let mut queue=lock(&self.state);
   let count=queue.by_tag.get(&tag).map_or(0,|list|list.len);
-  let mut batch=Vec::with_capacity(max.min(count).min(4096));
-  for _ in 0..max{
+  let count=max.min(count).min(MAX_RECEIVE_BATCH);
+  let mut batch=Vec::with_capacity(count);
+  for _ in 0..count{
    let Some(message)=queue.pop_tag(tag) else{break;};
    batch.push(message);
   }
@@ -420,6 +426,33 @@ impl<M> TaggedMailbox<M>{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]
+ fn huge_batch_limit_is_bounded_per_turn_without_losing_fifo(){
+  let q=TaggedMailbox::new(9000);
+  let items=(0..8200u64).map(|n|(n%3,n)).collect::<Vec<_>>();
+  q.try_send_batch(items.clone()).unwrap();
+  let first=q.try_recv_any_batch(usize::MAX).unwrap();
+  assert_eq!(first,items[..MAX_RECEIVE_BATCH].to_vec());
+  assert_eq!(q.len(),items.len()-MAX_RECEIVE_BATCH);
+  let second=q.try_recv_any_batch(usize::MAX).unwrap();
+  assert_eq!(second,items[MAX_RECEIVE_BATCH..(2*MAX_RECEIVE_BATCH)].to_vec());
+  let last=q.try_recv_any_batch(usize::MAX).unwrap();
+  assert_eq!(last,items[(2*MAX_RECEIVE_BATCH)..].to_vec());
+  assert_eq!(q.len(),0);
+ }
+ #[test]
+ fn tag_and_multitag_batches_respect_same_fairness_cap(){
+  let q=TaggedMailbox::new(10000);
+  let items=(0..9000u64).map(|n|(n%2,n)).collect::<Vec<_>>();
+  q.try_send_batch(items).unwrap();
+  let tagged=q.try_recv_tag_batch(0,usize::MAX).unwrap();
+  assert_eq!(tagged.len(),MAX_RECEIVE_BATCH);
+  assert_eq!(tagged[0],0);
+  assert_eq!(tagged[MAX_RECEIVE_BATCH-1],8190);
+  let selected=q.try_recv_select_batch(&[0,1],usize::MAX).unwrap();
+  assert_eq!(selected.len(),9000-MAX_RECEIVE_BATCH);
+  assert_eq!(q.len(),0);
+ }
  #[test]
  fn selective_receive_matches_reference_fifo_under_mixed_tags(){
   let q=TaggedMailbox::new(100);
