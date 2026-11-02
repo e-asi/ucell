@@ -9,6 +9,17 @@ fn read<T>(m:&RwLock<T>)->RwLockReadGuard<'_,T>{
 fn write<T>(m:&RwLock<T>)->RwLockWriteGuard<'_,T>{
  m.write().unwrap_or_else(|p|p.into_inner())
 }
+fn release_guest<T>(value:T){
+ if let Err(payload)=std::panic::catch_unwind(
+  std::panic::AssertUnwindSafe(||drop(value))
+ ){
+  // A panicking guest destructor can itself carry a native panic
+  // payload with a throwing Drop. Keep both levels outside locks.
+  let _=std::panic::catch_unwind(
+   std::panic::AssertUnwindSafe(||drop(payload))
+  );
+ }
+}
 #[derive(Debug,PartialEq,Eq)]
 pub enum TableError<V>{Full(V)}
 pub struct ShardedTable<K,V>{
@@ -79,8 +90,8 @@ impl<K:Hash+Eq,V> ShardedTable<K,V>{
    for (key,value) in old{
     // Capture each destructor independently so one guest panic does
     // not strand unrelated native image pins in the removed shard.
-    let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||drop(key)));
-    let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||drop(value)));
+    release_guest(key);
+    release_guest(value);
    }
   }
   removed
