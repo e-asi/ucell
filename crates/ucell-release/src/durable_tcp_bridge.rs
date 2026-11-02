@@ -67,11 +67,9 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
  pub fn admit(&mut self,routed:RoutedWire)
  ->Result<TcpAdmission,TcpIngressReject>{
   let request_id=routed.envelope.request_id;
-  // Reject a Host bookkeeping collision without consuming a durable
-  // intent. Normally the underlying journal is already Uncertain.
-  if self.waiting.contains_key(&request_id){
-   return Ok(TcpAdmission::Uncertain{request_id});
-  }
+  // Even when the original request is active, route through the
+  // durable fingerprint check. A different payload reusing the same
+  // 128-bit request ID is a CONFLICT, not a harmless Uncertain retry.
   match self.pump.send_wire(routed.envelope.clone()){
    Ok(DurableIngress::Admitted)=>{
     self.waiting.insert(request_id,routed.reply_port);
