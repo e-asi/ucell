@@ -7,9 +7,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use sha2::{Digest,Sha256};
-use ucell_inbox::{DurableInbox,ActorKey,RequestKey,Admission};
+use ucell_inbox::{DurableInbox,ActorKey,RequestKey,Admission,Phase};
 use ucell_schema::{Value,encode as encode_value,decode as decode_value};
-use ucell_wire::{WireEnvelope,WireResponse};
+use ucell_wire::{WireEnvelope,WireResponse,ResponseStatus};
 
 #[derive(Debug)]
 pub enum WireGateError{
@@ -64,6 +64,29 @@ pub enum WireGateAdmission{
  /// never re-run the original Effect or Actor message.
  Committed(Vec<u8>),
 }
+/// Read-only lookup state. No fsync, mailbox admission or Effect dispatch.
+pub enum ExistingWireRequest{
+ Prepared{release_id:[u8;32]},
+ Uncertain{release_id:[u8;32]},
+ Committed{release_id:[u8;32],packet:Vec<u8>},
+}
+/// Evidence supplied by an independently authenticated provider. The Host
+/// verifier MUST bind the proof to the ORIGINAL idempotency key and effect.
+/// Bytes in this struct are context, not an authentication mechanism.
+#[derive(Clone,Debug)]
+pub struct ReconciliationContext{
+ pub key:RequestKey,
+ pub release_id:[u8;32],
+ pub request_fingerprint:[u8;32],
+ pub original_frame:Vec<u8>,
+}
+#[derive(Debug)]
+pub enum ReconcileError<E>{
+ Gate(WireGateError),
+ NotUncertain,
+ NotSuccessful,
+ Verification(E),
+}
 impl DurableWireGate{
  pub fn new(inbox:Arc<DurableInbox>,actor:ActorKey)->Result<Self,WireGateError>{
   if actor.durable_id==0||actor.incarnation==0{
@@ -72,6 +95,86 @@ impl DurableWireGate{
   Ok(Self{inbox,actor})
  }
  pub fn actor(&self)->ActorKey{self.actor}
+ /// Look up a known durable request BEFORE Host capacity or current-release
+ /// admission checks. A committed response remains replayable when the
+ /// originating signed release has retired or the execution pump is full.
+ /// Host authentication/authorization for the ActorKey remains mandatory.
+ pub fn lookup_existing(
+  &self,wire:&WireEnvelope
+ )->Result<Option<ExistingWireRequest>,WireGateError>{
+  if wire.request_id==0||wire.actor_type_id==0{
+   return Err(WireGateError::InvalidIdentity);
+  }
+  let key=RequestKey{actor:self.actor,request_id:wire.request_id};
+  let Some(entry)=self.inbox.find(key) else{return Ok(None);};
+  let bytes=ucell_wire::encode(wire)?;
+  let fingerprint:[u8;32]=Sha256::digest(&bytes).into();
+  let original=Value::Record(BTreeMap::from([
+   (1,Value::Bytes(wire.actor_type_id.to_le_bytes().to_vec())),
+   (2,Value::U64(wire.schema_version as u64)),
+   (3,Value::U64(wire.handler_id as u64)),
+   (4,wire.arguments.clone()),
+  ]));
+  let frame=encode_value(&original)?;
+  if entry.request_fingerprint!=fingerprint||entry.frame!=frame{
+   return Err(WireGateError::Journal(ucell_inbox::Error::Conflict));
+  }
+  let state=match entry.phase{
+   Phase::Prepared=>ExistingWireRequest::Prepared{release_id:entry.release_id},
+   Phase::IntentLogged=>ExistingWireRequest::Uncertain{release_id:entry.release_id},
+   Phase::Committed=>{
+    let Some(raw)=entry.response else{return Err(WireGateError::ReplayCorrupt);};
+    let Value::Bytes(packet)=decode_value(&raw)? else{
+     return Err(WireGateError::ReplayCorrupt);
+    };
+    let response=ucell_wire::response::decode(&packet)?;
+    if response.actor_type_id!=wire.actor_type_id||
+       response.handler_id!=wire.handler_id||
+       response.client_schema_version!=wire.schema_version||
+       response.request_id!=wire.request_id{
+     return Err(WireGateError::ReplayCorrupt);
+    }
+    ExistingWireRequest::Committed{release_id:entry.release_id,packet}
+   }
+  };
+  Ok(Some(state))
+ }
+ /// Explicitly settle an IntentLogged request ONLY after a Host-provided
+ /// verifier has checked authoritative external evidence for this exact
+ /// request. This API NEVER re-dispatches an effect. In particular, a
+ /// timeout or a guessed 'not executed' response is not valid proof.
+ /// Reconcile only after the original in-flight request has terminated.
+ pub fn reconcile_with<E>(
+  &self,wire:&WireEnvelope,response:&WireResponse,evidence:&[u8],
+  verify:impl FnOnce(&ReconciliationContext,&[u8],&WireResponse)->Result<(),E>
+ )->Result<Vec<u8>,ReconcileError<E>>{
+  let existing=self.lookup_existing(wire).map_err(ReconcileError::Gate)?;
+  let Some(ExistingWireRequest::Uncertain{release_id})=existing else{
+   return Err(ReconcileError::NotUncertain);
+  };
+  if response.status!=ResponseStatus::Ok{
+   return Err(ReconcileError::NotSuccessful);
+  }
+  let key=RequestKey{actor:self.actor,request_id:wire.request_id};
+  let entry=self.inbox.find(key).ok_or(ReconcileError::NotUncertain)?;
+  if entry.phase!=Phase::IntentLogged||entry.release_id!=release_id{
+   return Err(ReconcileError::NotUncertain);
+  }
+  let intent=PreparedWireIntent{
+   inbox:Arc::clone(&self.inbox),key,release_id,
+   actor_type_id:wire.actor_type_id,handler_id:wire.handler_id,
+   schema_version:wire.schema_version,
+  };
+  if !intent.matches(response){
+   return Err(ReconcileError::Gate(WireGateError::WrongResponse));
+  }
+  let context=ReconciliationContext{
+   key,release_id,request_fingerprint:entry.request_fingerprint,
+   original_frame:entry.frame,
+  };
+  verify(&context,evidence,response).map_err(ReconcileError::Verification)?;
+  DispatchedWireIntent{intent}.complete(response).map_err(ReconcileError::Gate)
+ }
  /// Host must verify that release_id belongs to this Actor's signed
  /// prepared CodeImage BEFORE calling admit(). Caller-supplied request
  /// bytes never authorize loading native code or accessing an Actor.
@@ -259,6 +362,75 @@ mod tests{
   drop(dispatched);
   drop(gate);
   std::fs::remove_file(&path).unwrap();
+ }
+ #[test]
+ fn existing_committed_and_uncertain_requests_are_read_only_and_conflict_checked(){
+  let path=std::env::temp_dir().join(format!("ucell-replay-{}",std::process::id()));
+  let actor=ActorKey{durable_id:5010,incarnation:2};
+  let gate=DurableWireGate::new(
+   Arc::new(DurableInbox::open(&path).unwrap()),actor
+  ).unwrap();
+  let request=packet(5011);
+  assert!(matches!(gate.lookup_existing(&request).unwrap(),None));
+  let WireGateAdmission::New(intent)=gate.admit([8;32],&request).unwrap()
+   else{panic!("first admission")};
+  assert!(matches!(gate.lookup_existing(&request).unwrap(),
+   Some(ExistingWireRequest::Prepared{release_id:[8;32]})));
+  let dispatched=intent.mark_dispatched().unwrap();
+  assert!(matches!(gate.lookup_existing(&request).unwrap(),
+   Some(ExistingWireRequest::Uncertain{release_id:[8;32]})));
+  let expected=dispatched.complete(&response(5011)).unwrap();
+  let Some(ExistingWireRequest::Committed{release_id,packet:actual})=
+   gate.lookup_existing(&request).unwrap() else{panic!("committed lookup")};
+  assert_eq!(release_id,[8;32]);assert_eq!(expected,actual);
+  let conflicting=WireEnvelope{handler_id:55,..request};
+  assert!(matches!(gate.lookup_existing(&conflicting),
+   Err(WireGateError::Journal(ucell_inbox::Error::Conflict))));
+  drop(gate);
+  std::fs::remove_file(path).unwrap();
+ }
+ #[test]
+ fn reconciliation_requires_independently_verified_positive_evidence(){
+  let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+  let path=std::env::temp_dir().join(format!("ucell-reconcile-{nonce}"));
+  let actor=ActorKey{durable_id:6001,incarnation:3};
+  let request=packet(7001);
+  {
+   let gate=DurableWireGate::new(
+    Arc::new(DurableInbox::open(&path).unwrap()),actor
+   ).unwrap();
+   let WireGateAdmission::New(intent)=gate.admit([7;32],&request).unwrap()
+    else{panic!("new")};
+   intent.mark_dispatched().unwrap();
+  }
+  let gate=DurableWireGate::new(
+   Arc::new(DurableInbox::open(&path).unwrap()),actor
+  ).unwrap();
+  let denied=gate.reconcile_with(&request,&response(7001),b"invalid",
+   |_,evidence,_|if evidence==b"authoritative:7001"{
+    Ok(())}else{Err("not verified")}
+  );
+  assert!(matches!(denied,Err(ReconcileError::Verification("not verified"))));
+  assert_eq!(gate.pending_reconciliation().len(),1);
+  let wrong=response(7002);
+  assert!(matches!(gate.reconcile_with(&request,&wrong,b"authoritative:7001",
+   |_,_,_|Ok::<(),()>(())),Err(ReconcileError::Gate(WireGateError::WrongResponse))));
+  let bytes=gate.reconcile_with(&request,&response(7001),b"authoritative:7001",
+   |ctx,evidence,reply|{
+    assert_eq!(ctx.key.actor,actor);
+    assert_eq!(ctx.key.request_id,7001);
+    assert_eq!(ctx.release_id,[7;32]);
+    assert_eq!(reply.request_id,7001);
+    if evidence==b"authoritative:7001"{Ok(())}else{Err("bad proof")}
+   }
+  ).unwrap();
+  assert!(gate.pending_reconciliation().is_empty());
+  assert!(matches!(gate.lookup_existing(&request).unwrap(),
+   Some(ExistingWireRequest::Committed{packet,..}) if packet==bytes));
+  assert!(matches!(gate.reconcile_with(&request,&response(7001),b"authoritative:7001",
+   |_,_,_|Ok::<(),()>(())),Err(ReconcileError::NotUncertain)));
+  drop(gate);
+  std::fs::remove_file(path).unwrap();
  }
  #[test]
  fn cannot_finish_wrong_request_or_actor_identity(){
