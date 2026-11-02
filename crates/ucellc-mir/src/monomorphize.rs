@@ -118,6 +118,7 @@ fn contains_generic_call(body:&[Statement],templates:&HashMap<String,Function>)-
   Statement::If{condition,then_body,else_body}=>expr(condition,templates)||
     contains_generic_call(then_body,templates)||
     contains_generic_call(else_body,templates),
+  Statement::Break|Statement::Continue=>false,
   Statement::Match{scrutinee,arms}=>expr(scrutinee,templates)||
     arms.iter().any(|arm|contains_generic_call(&arm.body,templates)),
  })
