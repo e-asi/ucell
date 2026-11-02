@@ -501,7 +501,9 @@ impl Lower<'_>{
   if wildcard&&exhaustive{return fail("unreachable wildcard after exhaustive match");}
   if !wildcard&&!exhaustive{return fail("nonexhaustive tagged match");}
   let outer=self.locals.clone();
-  let mut open=Vec::<Block>::new();
+  // Each live arm contributes its own register environment to the
+  // eventual merge. Returning arms contribute no outgoing edge.
+  let mut open=Vec::<(Block,HashMap<String,Reg>)>::new();
   for (index,arm) in arms.iter().enumerate(){
    let final_arm=index+1==arms.len();
    let rest=if final_arm{None}else{
@@ -554,17 +556,35 @@ impl Lower<'_>{
     }
    }
    self.statements(&arm.body)?;
-   if self.blocks[self.current.0].exit.is_none(){open.push(self.current);}
+   if self.blocks[self.current.0].exit.is_none(){
+    open.push((self.current,self.locals.clone()));
+   }
    if let Some(no)=rest{self.current=no;}
   }
-  self.locals=outer;
+  self.locals=outer.clone();
   if open.is_empty(){return Ok(());}
   let join=self.block();
-  for predecessor in open{
-   self.current=predecessor;
+  for (predecessor,_) in &open{
+   self.current=*predecessor;
    self.exit(Exit::Jump(join))?;
   }
   self.current=join;
+  for (name,original) in &outer{
+   let incoming=open.iter().map(|(block,locals)|(
+    *block,*locals.get(name).unwrap_or(original)
+   )).collect::<Vec<_>>();
+   let first=incoming[0].1;
+   let merged=if incoming.iter().all(|(_,value)|*value==first){
+    first
+   }else{
+    let expected=self.kind(*original)?;
+    for (_,source) in &incoming{self.expect(*source,expected)?;}
+    let dest=self.reg(expected);
+    self.op(Op::Phi{dest,sources:incoming});
+    dest
+   };
+   self.locals.insert(name.clone(),merged);
+  }
   Ok(())
  }
  fn match_variant(name:&str)->Result<Variant>{
@@ -1075,6 +1095,41 @@ mod tests{
    ],
   };
   assert!(verify(&function,&names).is_err());
+ }
+ #[test]
+ fn match_arm_assignment_creates_phi_across_live_result_branches(){
+  let ast=parse(r#"
+   fn main()->Result<i64,bool>{
+    let number:i64=0;
+    let state:Result<i64,bool>=Ok(1);
+    match state{
+     Ok(value)=>{number=value+10;},
+     Err(reason)=>{number=2;}
+    }
+    return Ok(number);
+   }
+  "#).unwrap();
+  let functions=lower(&ast).unwrap();
+  let phis=functions[0].blocks.iter().flat_map(|b|&b.operations)
+   .filter(|op|matches!(op,Op::Phi{..})).count();
+  assert_eq!(phis,1);
+ }
+ #[test]
+ fn match_phi_with_one_live_arm_needs_no_merge(){
+  let ast=parse(r#"
+   fn main()->Option<i64>{
+    let number:i64=1;
+    let state:Option<i64>=Some(4);
+    match state{
+     Some(value)=>{return Some(value);},
+     None=>{number=7;}
+    }
+    return Some(number);
+   }
+  "#).unwrap();
+  let functions=lower(&ast).unwrap();
+  assert!(!functions[0].blocks.iter().flat_map(|b|&b.operations)
+   .any(|op|matches!(op,Op::Phi{..})));
  }
  #[test]
  fn typed_if_assignment_creates_phi_for_scalar_and_sum_locals(){
