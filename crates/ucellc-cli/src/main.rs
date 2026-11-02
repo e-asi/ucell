@@ -43,9 +43,14 @@ Build requires clang on PATH. The LLVM async core supports a restricted i64/u64/
 }
 fn program(path:&Path)->Result<ucellc_parser::Program,String>{
  let source=fs::read_to_string(path).map_err(|e|format!("{}: {e}",path.display()))?;
- let ast=parse(&source).map_err(|errors|errors.iter().map(|e|
+ let parsed=parse(&source).map_err(|errors|errors.iter().map(|e|
   format!("{}..{}: {}",e.span.start,e.span.end,e.message))
   .collect::<Vec<_>>().join("\n"))?;
+ // Monomorphize reachable scalar generic calls BEFORE HIR, effects
+ // analysis and the MIR/LLVM compiler. Each specialization retains
+ // concrete signatures, so no generic ABI leaks into native calls.
+ let ast=ucellc_mir::monomorphize::specialize(&parsed)
+  .map_err(|error|format!("generic specialization: {}",error.0))?;
  let mut diagnostics:Vec<String>=check(&ast).into_iter()
   .map(|d|format!("{}: {}",d.code,d.message)).collect();
  diagnostics.extend(ucellc_effects::check(&ast).into_iter()
