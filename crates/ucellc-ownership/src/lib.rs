@@ -7,7 +7,7 @@ use ucellc_parser::{Actor,Expr,Function,Item,Parameter,Program,Statement,Type};
 pub struct Diagnostic{pub code:&'static str,pub message:String}
 #[derive(Debug,Copy,Clone,PartialEq,Eq)]
 enum Kind{Copy,Owned,Borrow}
-#[derive(Clone)]
+#[derive(Clone,PartialEq,Eq)]
 struct Binding{
  kind:Kind,moved:bool,
  /// Conservative roots of live local borrows. A branch may borrow
@@ -28,7 +28,12 @@ impl Scanner{
   bindings:HashMap::new(),errors:Vec::new(),loops:Vec::new()
  }}
  fn diagnose(&mut self,code:&'static str,message:impl Into<String>){
-  self.errors.push(Diagnostic{code,message:message.into()});
+  let message=message.into();
+  // Loop fixed-point analysis revisits the same source locations.
+  // Without spans, repeated identical diagnostics add no information.
+  if !self.errors.iter().any(|error|error.code==code&&error.message==message){
+   self.errors.push(Diagnostic{code,message});
+  }
  }
  fn ty(ty:&Type)->Kind{
   match ty.name.as_str(){
@@ -221,8 +226,10 @@ impl Scanner{
    }
   }
  }
- fn merge(&mut self,other:HashMap<String,Binding>){
-  for (name,binding) in &mut self.bindings{
+ fn union(target:&mut HashMap<String,Binding>,
+  other:&HashMap<String,Binding>
+ ){
+  for (name,binding) in target{
    if let Some(after)=other.get(name){
     binding.moved|=after.moved;
     if after.kind==Kind::Borrow{
@@ -236,6 +243,10 @@ impl Scanner{
    }
   }
  }
+ fn merge(&mut self,other:HashMap<String,Binding>){
+  Self::union(&mut self.bindings,&other);
+ }
+
  /// Track whether a source branch still has a normally executing
  /// successor. A returning, breaking or continuing branch contributes
  /// no bindings to statements after its exit; loop exits are saved
@@ -302,24 +313,47 @@ impl Scanner{
     yes_live||no_live
    }
    Statement::While{condition,body}=>{
-    self.expr(condition,false);
     let initial=self.bindings.clone();
-    self.loops.push(LoopExits{
-     breaks:Vec::new(),continues:Vec::new()
-    });
-    let body_live=self.block(body);
-    let after=self.bindings.clone();
-    let frame=self.loops.pop().expect("ownership loop frame balanced");
-    // Conservatively join the zero-iteration path with EVERY
-    // possible body exit, including break and continue. Thus a move
-    // in a future iteration cannot be forgotten after a loop.
-    self.bindings=initial;
-    if body_live{self.merge(after);}
-    for state in frame.breaks.into_iter()
-     .chain(frame.continues.into_iter()){
-     self.merge(state);
+    let mut header=initial.clone();
+    let mut exit:Option<HashMap<String,Binding>>=None;
+    // A loop may execute arbitrarily many times. Compute a MUST-safe
+    // conservative union of move/borrow facts across zero or more
+    // iterations. The domain is finite: each binding can only add
+    // a moved bit, borrowed kind or another tracked borrow root.
+    let max_passes=initial.len().saturating_mul(
+     initial.len().saturating_add(3)
+    ).saturating_add(4).min(256);
+    let mut converged=false;
+    for _ in 0..max_passes{
+     self.bindings=header.clone();
+     self.expr(condition,false);
+     let after_condition=self.bindings.clone();
+     if let Some(existing)=exit.as_mut(){
+      Self::union(existing,&after_condition);
+     }else{exit=Some(after_condition.clone());}
+     self.loops.push(LoopExits{
+      breaks:Vec::new(),continues:Vec::new()
+     });
+     let body_live=self.block(body);
+     let body_exit=self.bindings.clone();
+     let frame=self.loops.pop().expect("ownership loop frame balanced");
+     let mut next=initial.clone();
+     if body_live{Self::union(&mut next,&body_exit);}
+     for state in &frame.continues{Self::union(&mut next,state);}
+     let exit_state=exit.as_mut().expect("loop has an exit state");
+     for state in &frame.breaks{Self::union(exit_state,state);}
+     if next==header{
+      converged=true;
+      break;
+     }
+     header=next;
     }
-    true // condition can be false before the first iteration
+    if !converged{
+     self.diagnose("OwnershipLoopAnalysisLimit",
+      "loop move/borrow analysis did not converge within its safety budget");
+    }
+    self.bindings=exit.unwrap_or(initial);
+    true // while condition may fail before the first body iteration
    }
    Statement::Break=>{
     if let Some(frame)=self.loops.last_mut(){
