@@ -2029,6 +2029,10 @@ This milestone is NOT a verified or production-ready implementation.
   reopening + verifier rejection/acceptance, in-flight capacity-
   independent replay and packet replay. None of the test code has
   been executed. Original source branch only; main/CI unchanged.
+- Added `DurableInbox::pending_reconciliation_page` and forwarding
+  Host gate/pump APIs: stable request-ID cursor, actor-scoped and
+  bounded to 512 returned contexts per scan; only selected frames
+  are cloned. No snapshot-isolation or constant-time indexing claim.
 - Still OPEN: complete transport response writer and auth, external
   idempotency integration and proof signatures, retained journal
   rotation/compaction with independent antirollback floor, .cer
