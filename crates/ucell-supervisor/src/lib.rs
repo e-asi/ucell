@@ -14,6 +14,7 @@ trait Child:Send{
  fn needs_restart(&self)->bool;
  fn restart_on_group(&self)->bool;
  fn close(&self);
+ fn close_after_drain(&self);
  fn is_quiescent(&self)->bool;
  fn restart(&mut self,rt:&Runtime,notify:&SyncSender<ActorExit>)->Result<(),SupervisorError>;
 }
@@ -51,6 +52,11 @@ impl<M:Send+'static> Child for ChildEntry<M>{
   // destructors. Never hold the SupervisedRef address lock across it.
   let current=self.current.read().unwrap_or_else(|p|p.into_inner()).clone();
   current.close();
+ }
+ fn close_after_drain(&self){
+  // Clone the selected address before invoking any user exit callback.
+  let current=self.current.read().unwrap_or_else(|p|p.into_inner()).clone();
+  current.close_after_drain();
  }
  fn is_quiescent(&self)->bool{
   self.current.read().unwrap_or_else(|p|p.into_inner()).is_quiescent()
@@ -123,7 +129,9 @@ pub enum RestartStrategy{
  RestForOne,
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum SupervisorError{RestartLimit,Spawn(RuntimeError),FactoryPanicked,Closed}
+pub enum SupervisorError{
+ RestartLimit,RestartPending,Spawn(RuntimeError),FactoryPanicked,Closed
+}
 /// A stopped group awaits completion of ALL in-flight old handlers.
 struct RestartBatch{
  affected:Vec<usize>,
@@ -223,6 +231,38 @@ impl<'a> Supervisor<'a>{
    current:Arc::clone(&address),capacity,factory,policy,
   }));
   Ok(SupervisedRef(address))
+ }
+ /// Manually stage a graceful replacement of ALL current children.
+ /// This is a local Actor factory restart, NOT a code/image or state
+ /// migration transaction. Existing admitted messages are processed
+ /// before the new factory instances become visible at stable addresses.
+ ///
+ /// Manual request deliberately replaces Temporary children too; unlike
+ /// fault policy, it represents an explicit operator action.
+ /// The restart budget is checked for the WHOLE batch BEFORE closing
+ /// admission on any child. Complete publication is driven by poll().
+ /// At most one restart batch may be pending.
+ pub fn request_rolling_restart(&mut self)->Result<usize,SupervisorError>{
+  if self.stopped{return Err(SupervisorError::Closed);}
+  if let Some(error)=self.terminal{return Err(error);}
+  if self.pending_batch.is_some(){return Err(SupervisorError::RestartPending);}
+  let count=self.children.len();
+  if count==0{return Ok(0);}
+  let now=Instant::now();
+  while self.history.front().is_some_and(|then|
+   now.saturating_duration_since(*then)>self.window
+  ){self.history.pop_front();}
+  if count>self.max_restarts.saturating_sub(self.history.len()){
+   return Err(SupervisorError::RestartLimit);
+  }
+  let all=(0..count).collect::<Vec<_>>();
+  // Stage the batch BEFORE requesting drains. Exit callbacks may wake
+  // an external management loop but cannot observe a half-planned batch.
+  self.pending_batch=Some(RestartBatch{
+   affected:all.clone(),replace:all,began:now
+  });
+  for child in self.children.iter().rev(){child.close_after_drain();}
+  Ok(count)
  }
  /// Invoke periodically from a management loop after a restartable exit.
  /// - OneForOne: each failed child restarts in place.
@@ -370,6 +410,72 @@ mod tests{
   assert_eq!(address.id(),original,
    "administrative graceful close must not trigger Permanent restart");
   supervisor.shutdown();
+ }
+ #[test]
+ fn rolling_restart_drains_existing_messages_before_address_swap(){
+  use std::sync::mpsc;
+  let runtime=Runtime::new(2,1).unwrap();
+  let mut supervisor=Supervisor::new(&runtime,4,Duration::from_secs(10));
+  let (seen_tx,seen_rx)=mpsc::channel();
+  let (release_tx,release_rx)=mpsc::channel();
+  let releases=Arc::new(std::sync::Mutex::new(release_rx));
+  let seen=Arc::new(AtomicUsize::new(0));
+  let count=Arc::clone(&seen);
+  let addr=supervisor.add_with_policy(4,RestartPolicy::Temporary,move||{
+   let tx=seen_tx.clone();
+   let releases=Arc::clone(&releases);
+   let count=Arc::clone(&count);
+   move|message:u64,_:&ActorContext|{
+    tx.send(message).unwrap();
+    releases.lock().unwrap().recv().unwrap();
+    count.fetch_add(1,Ordering::SeqCst);
+    ActorDecision::Continue
+   }
+  }).unwrap();
+  let old=addr.id();
+  addr.try_send(1).unwrap();
+  assert_eq!(seen_rx.recv_timeout(Duration::from_secs(3)),Ok(1));
+  addr.try_send_batch(vec![2,3]).unwrap();
+  assert_eq!(supervisor.request_rolling_restart(),Ok(1));
+  assert_eq!(supervisor.request_rolling_restart(),
+   Err(SupervisorError::RestartPending));
+  assert_eq!(supervisor.poll(),Ok(0));
+  assert_eq!(addr.id(),old);
+  assert!(matches!(addr.try_send(4),Err(SendError::Closed(4))));
+  release_tx.send(()).unwrap();
+  assert_eq!(seen_rx.recv_timeout(Duration::from_secs(3)),Ok(2));
+  assert_eq!(supervisor.poll(),Ok(0));
+  release_tx.send(()).unwrap();
+  assert_eq!(seen_rx.recv_timeout(Duration::from_secs(3)),Ok(3));
+  release_tx.send(()).unwrap();
+  let deadline=Instant::now()+Duration::from_secs(4);
+  while supervisor.poll().unwrap()==0{
+   assert!(Instant::now()<deadline,"graceful restart timed out");
+   thread::yield_now();
+  }
+  assert_ne!(addr.id(),old);
+  assert_eq!(seen.load(Ordering::SeqCst),3);
+  assert!(addr.try_send(5).is_ok());
+  release_tx.send(()).unwrap();
+  supervisor.shutdown();
+ }
+ #[test]
+ fn rolling_restart_rejected_by_budget_does_not_close_existing_actor(){
+  let runtime=Runtime::new(1,1).unwrap();
+  let mut supervisor=Supervisor::new(&runtime,0,Duration::from_secs(10));
+  let addr=supervisor.add(4,||move|_:u64,_:&ActorContext|
+   ActorDecision::Continue).unwrap();
+  assert_eq!(supervisor.request_rolling_restart(),
+   Err(SupervisorError::RestartLimit));
+  assert!(addr.try_send(42).is_ok());
+  supervisor.shutdown();
+ }
+ #[test]
+ fn rolling_restart_of_empty_supervisor_is_a_noop(){
+  let runtime=Runtime::new(1,1).unwrap();
+  let mut supervisor=Supervisor::new(&runtime,2,Duration::from_secs(10));
+  assert_eq!(supervisor.request_rolling_restart(),Ok(0));
+  assert_eq!(supervisor.poll(),Ok(0));
  }
  #[test]
  fn restarts_panicked_actor(){
