@@ -377,6 +377,21 @@ mod tests{
   assert!(ir.contains("icmp sge i64"));
  }
  #[test]
+ fn option_and_result_match_lower_to_tag_branches_and_payload_extract(){
+  let source=
+   "fn choose(x:Option<i64>)->Option<i64>{ \
+      match x {Some(n)=>{return Some(n+1);},None()=>{return None();}}} \
+    fn check(x:Result<i64,bool>)->Result<i64,bool>{ \
+      match x {Ok(n)=>{return Ok(n);},Err(e)=>{return Err(e);}}} \
+    fn main()->Option<i64>{return choose(Some(4));}";
+  let ir=emit_ir(&parse(source).unwrap()).unwrap();
+  assert!(ir.contains("define { i8, i64 } @ucell_choose"));
+  assert!(ir.contains("define { i8, i64 } @ucell_check"));
+  assert!(ir.contains("icmp eq i8"));
+  assert!(ir.contains("br i1 %r"));
+  assert!(ir.contains("extractvalue { i8, i64 }"));
+ }
+ #[test]
  fn scalar_match_inside_result_return_uses_real_llvm_branches(){
   let source=
    "fn main()->Result<i64,bool>{let n:i64=2; \
