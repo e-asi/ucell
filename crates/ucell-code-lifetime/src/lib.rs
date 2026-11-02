@@ -141,8 +141,8 @@ mod tests {
         registry.stage(image(3)).unwrap();
         let old = registry.active();
         drop(registry.activate_if_active(1, 2).unwrap());
-        assert_eq!(registry.activate_if_active(old.version, 3),
-            Err(RegistryError::ActiveChanged));
+        assert!(matches!(registry.activate_if_active(old.version, 3),
+            Err(RegistryError::ActiveChanged)));
         assert_eq!(registry.active().version, 2);
         drop(registry.activate_if_active(2, 3).unwrap());
         assert_eq!(registry.active().version, 3);
