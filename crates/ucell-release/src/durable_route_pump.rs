@@ -95,6 +95,13 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
  pub fn pending_reconciliation(&self)->Vec<ucell_inbox::RequestKey>{
   self.gate.pending_reconciliation()
  }
+ /// Deterministic bounded recovery scan; process exactly these ORIGINAL
+ /// journal contexts with an independently authenticated provider.
+ pub fn pending_reconciliation_page(
+  &self,after_request_id:u128,limit:usize
+ )->Vec<ReconciliationContext>{
+  self.gate.pending_reconciliation_page(after_request_id,limit)
+ }
  pub fn send_wire(
   &mut self,wire:WireEnvelope
  )->Result<DurableIngress,DurableIngressReject>{
@@ -302,6 +309,15 @@ mod tests{
   };
   assert!(matches!(pump.send_wire(wire.clone()).unwrap(),
    DurableIngress::Admitted));
+  let proposed=WireResponse{
+   actor_type_id:81,client_schema_version:1,handler_id:2,
+   request_id:909,status:ResponseStatus::Ok,value:Value::U64(101)
+  };
+  assert!(matches!(
+   pump.reconcile_with(&wire,&proposed,b"provider-proof",
+    |_,_,_|Ok::<(),()>(())
+   ),Err(ReconcileError::Active)
+  ),"active Host work must not be settled by an external verifier");
   assert!(matches!(pump.send_wire(wire.clone()).unwrap(),
    DurableIngress::Uncertain));
   let deadline=Instant::now()+Duration::from_secs(2);
