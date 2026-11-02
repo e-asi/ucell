@@ -252,6 +252,8 @@ fn rewrite_body(body:&[Statement],module:&Module,entry:&str,
    condition:rewrite_expr(condition,module,entry,exports)?,
    body:rewrite_body(body,module,entry,exports)?,
   },
+  Statement::Break=>Statement::Break,
+  Statement::Continue=>Statement::Continue,
   Statement::Match{scrutinee,arms}=>Statement::Match{
    scrutinee:rewrite_expr(scrutinee,module,entry,exports)?,
    arms:arms.iter().map(|arm|Ok(MatchArm{
