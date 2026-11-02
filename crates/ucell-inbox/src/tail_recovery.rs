@@ -88,7 +88,7 @@ pub(super) fn audit(bytes:&[u8],active:&ActiveSegment)->Result<TailAudit,Error>{
   let body=bytes.get(position..payload_end).ok_or(Error::Corrupt)?;
   let found=bytes.get(payload_end..record_end).ok_or(Error::Corrupt)?;
   let next=digest(&tip,body);
-  if found!=next{return Err(Error::Corrupt);}
+  if found!=next.as_slice(){return Err(Error::Corrupt);}
   if seq==expected.sequence{prefix=Some(next);}
   if seq>expected.sequence{
    remaining=remaining.checked_add(1).ok_or(Error::Capacity)?;
