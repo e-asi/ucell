@@ -55,6 +55,25 @@ hash domain and becomes the *previous hash* of the first subsequent
 `UCELINBX` transition. Its sequence is **source_sequence + 1**.
 A compacted log never resets the global sequence counter.
 
+## Preflight observability
+
+`DurableInbox::maintenance_status()` returns a read-only
+`MaintenanceStatus` snapshot: total bytes, estimated full-state
+checkpoint bytes, number of Prepared/IntentLogged/Committed entries,
+current fsynced sequence, sealed flag and poisoned flag. It only scans
+the in-memory request map; it does not write, seal or fsync.
+
+A `None` checkpoint estimate means a full snapshot cannot fit the
+current 64 MiB limit (or encountered invalid state). **Do not drop
+deduplication history** to force it to fit. An estimate that is
+larger than the original journal means full-state rewriting will not
+save space; a separate retention protocol is needed.
+
+Use this read-only preflight before stopping a long-running service.
+A positive estimate is not proof that no Effects are still active:
+the Host must independently quiesce native callbacks, suspension
+frames, pending timers and provider operations.
+
 ## Operator-only hand-off sequence
 
 1. Stop network admission, quiesce all signed Actor native work,
