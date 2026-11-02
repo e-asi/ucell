@@ -31,7 +31,7 @@ Cargo workspace 是 `crates/*` 动态成员；这两个 crate 删除后不再成
 
 ### 新源码
 
-- `ucell-mailbox/src/lib.rs`：全局 FIFO 从 BTreeMap 更新为双向链结点 HashMap + 按标签 VecDeque 序号索引。发送、按标签取、任意取均为均摊预期 O(1)，不复制消息主体，容量、close 和等待行为保留。
+- `ucell-mailbox/src/lib.rs`：全局 FIFO 从 BTreeMap 更新为双向链结点 HashMap + 按标签 VecDeque 序号索引。发送、按标签取、任意取均为均摊预期 O(1)，不复制消息主体，容量、close 和等待行为保留。随后新增非阻塞 try_recv_tag/try_recv_any 及按标签/全局 FIFO 的有界单锁批量出队，减少一次批量获取时的重复锁开销；测试源码已补。
 - `ucellc-hir/src/lib.rs`：新增 if/else、穷尽 match、嵌套 Block 的全路径返回分析，拒绝非 unit 函数隐式 fallthrough，while 不被当作必定执行。
 - `ucellc-lexer/src/lib.rs`：checked 2/8/10/16 进制字面量解析、数字下划线位置检查和溢出诊断。
 
