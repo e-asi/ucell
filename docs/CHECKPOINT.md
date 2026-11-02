@@ -237,3 +237,68 @@ Cargo workspace 是 `crates/*` 动态成员；这两个 crate 删除后不再成
   layout is fully lowered and versioned. This is a fail-closed
   source-only safeguard; current project linker is scalar-only.
   Negative test added, unexecuted.
+
+
+## 2026-11-02 P0: Real restricted tagged Sum MIR -> native LLVM (SOURCE ONLY)
+
+- Continue **ONLY** `feature/runtime-s0`; do not create a new branch,
+  do not change main, do NOT reintroduce SQL/PostgreSQL.
+  As requested, no Rust compilation, cargo tests, clang IR validation,
+  execution, CI, benchmarks, Linux/Windows or failure acceptance ran.
+- New `crates/ucellc-mir/src/tagged.rs`: a separate typed
+  synchronous `Option<i64/u64/bool>` and
+  `Result<i64/u64/bool,i64/u64/bool>` MIR. Explicit
+  `Make{sum,variant,payload}`, `IsTag`, `Payload`,
+  typed direct `Call`, checked scalar arithmetic, equality and
+  `Exit::{Return,Branch,Jump}` across basic blocks.
+  `?` checks the source tag, early-returns a newly constructed
+  correct outer `None` or `Err(E)`, and extracts the success
+  payload only on the success edge. It supports contextual
+  parenthesized `(Some(...))?` in the limited profile.
+  Missing return, invalid tag/variant, incorrect E family,
+  wrong argument kinds, unsupported control flow and trailing
+  unreachable code fail closed. Verifier includes signature
+  and variant-type checks; negative tampering fixture added.
+- New `crates/ucellc-llvm/src/tagged_llvm.rs`: LLVM native
+  aggregate return ABI internally uses `{ i8, i64 }` for wide
+  payloads and `{ i8, i1 }` for bool-only payloads. Fully
+  independent tag, no integer sentinel, separate payload and
+  invalid-tag traps. Signed/unsigned checked add/subtract/multiply
+  use LLVM overflow intrinsics, checked signed unary negation,
+  typed comparisons, direct native tagged calls and explicit
+  branch/return are emitted. The tagged executable main returns
+  PROCESS exit 0 for Some/Ok (regardless of payload), exit 1
+  for None/Err, to avoid misreporting Ok(12) as process failure.
+  This process policy is not a public C/FFI ABI.
+- `ucellc-llvm::emit_ir` now dispatches to the tagged backend
+  whenever any synchronous function has a tagged result.
+  `ucellc-cli` `emit-mir` also chooses the dedicated tagged
+  MIR path, rather than treating tagged values as scalar registers.
+  `emit-llvm`, `build`, `run` use `emit_ir`; however native
+  execution has **NOT** been performed.
+- New sources in `examples/tagged-native/`: real Result
+  `read()? -> process()? -> main` and Option
+  `Some/None` exhaustive if/else. Source tests cover nested
+  calls, ? failure early return, distinct tags, checked arithmetic,
+  LLVM aggregate calls, contextual constructors, wrong E and
+  wrong tagged variant verification.
+- **STRICT CURRENT LIMITS**: all functions in a tagged compilation
+  unit must return shallow tagged sums; parameter arguments and
+  locals must be i64/u64/bool scalar only. Only typed scalar let,
+  scalar expressions (+,-,*,==,!=,! and checked neg),
+  direct tagged calls, variant returns, ? and exhaustive
+  returning if/else. No mixed scalar/tagged ABI, nested sums,
+  sum-valued locals/arguments, tagged generics, match
+  Some/None/Ok/Err, loops, generic drop/ownership, Actor/async
+  continuation, cross-module public ABI or FFI. Those must be
+  rejected, NOT silently interpreted.
+- Previous CHECKPOINT statements of 'tagged MIR not yet
+  implemented' describe the **prior** milestone and are now
+  superseded by this section. Nevertheless all Rust/LLVM,
+  platform, linker, runtime and semantic validation are OPEN.
+- Next: actual user-defined enum/struct algebraic pattern
+  coverage and typed CFG joins; mixed scalar/tagged function
+  interface, LLVM call ABI, ownership-aware drop and Result
+  error conversion; cross-module type signatures, generics and
+  Actor/async continuation-frame ABI. Continue with P1 Actor
+  runtime and P2 hot-upgrade priorities after compiler P0.
