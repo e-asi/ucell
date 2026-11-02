@@ -20,7 +20,7 @@ Working branch: feature/runtime-s0 (one branch). Source has been committed witho
 
 - JOURNAL replay hardening partial: `DurableInbox::checked_find` rejects replay inspection after append/fsync poisoning; `DurableWireGate` applies it to committed-response lookup and evidence-verified reconciliation. The legacy `find` remains for inspection only; poisoned journals require explicit repair, not an unsafe truncate. Host counters record admission, replay, uncertain, rejection, Full retry attempts and outbound queue refusals. Test fixtures are source-only, unexecuted.
 
-## Required before claiming a language/runtime release
+- JOURNAL checkpoint source milestone: `ucell-inbox::checkpoint` now defines a deterministic, domain-separated full-state `UCELSNAP` prefix preserving all request IDs, exact signed release fingerprints, Prepared/IntentLogged/Committed phases and canonical committed reply bytes. `DurableInbox::export_checkpoint` seals + fsyncs the existing writer, exports to `create_new` destination without truncating/deleting the original, and returns an externally anchored original/checkpoint chain certificate. Default export refuses unresolved Effects; explicit operator preserving-uncertain export retains them. Reopen requires a trusted CheckpointAnchor; later appended records retain monotonic sequence and can enforce an independently advanced sequence floor or exact JournalHead. No unattended rollover or deletion; multi-node fencing/retention and real crash tests remain OPEN. Source tests not executed.\n\n## Required before claiming a language/runtime release
 
 ### Gate S0
 - Compile native V1 and V2 on Linux and Windows and run the native-hot-upgrade demo.
