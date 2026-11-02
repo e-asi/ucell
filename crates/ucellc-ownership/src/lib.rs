@@ -43,7 +43,14 @@ impl Scanner{
  fn ty(ty:&Type)->Kind{
   match ty.name.as_str(){
    "bool"|"i8"|"i16"|"i32"|"i64"|"u8"|"u16"|"u32"|"u64"|
-   "f32"|"f64"=>Kind::Copy,
+   "f32"|"f64" if ty.arguments.is_empty()=>Kind::Copy,
+   // Tagged sum values may be copied only when ALL possible
+   // payloads are Copy. In particular, Result<i64,String> is Owned
+   // because a failing branch can carry an owned String.
+   "Option" if ty.arguments.len()==1&&
+    Self::ty(&ty.arguments[0])==Kind::Copy=>Kind::Copy,
+   "Result" if ty.arguments.len()==2&&
+    ty.arguments.iter().all(|arg|Self::ty(arg)==Kind::Copy)=>Kind::Copy,
    name if name.starts_with('&')=>Kind::Borrow,
    _=>Kind::Owned,
   }
@@ -515,6 +522,27 @@ mod tests{
   scanner.statements(&function.body);
   assert!(scanner.errors.iter().any(|d|
    d.code=="OwnershipAnalysisLimit"));
+ }
+ #[test]
+ fn shallow_option_and_result_are_copy_only_for_copy_payloads(){
+  let copy=parse(r#"
+   fn main(a:Option<i64>,b:Result<bool,i64>){
+    let one=a;
+    let two=a;
+    let yes=b;
+    let no=b;
+   }
+  "#).unwrap();
+  assert!(!check(&copy).iter().any(|d|d.code=="UseAfterMove"));
+  let owned=parse(r#"
+   fn main(a:Option<String>,b:Result<i64,String>){
+    let one=a;
+    let two=a;
+    let yes=b;
+    let no=b;
+   }
+  "#).unwrap();
+  assert!(check(&owned).iter().filter(|d|d.code=="UseAfterMove").count()>=2);
  }
  #[test]
  fn borrower_cannot_escape_a_shorter_lexical_owner_scope(){
