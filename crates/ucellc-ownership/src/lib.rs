@@ -8,7 +8,12 @@ pub struct Diagnostic{pub code:&'static str,pub message:String}
 #[derive(Debug,Copy,Clone,PartialEq,Eq)]
 enum Kind{Copy,Owned,Borrow}
 #[derive(Clone)]
-struct Binding{kind:Kind,moved:bool}
+struct Binding{
+ kind:Kind,moved:bool,
+ /// Conservative roots of live local borrows. A branch may borrow
+ /// different values, so their union is retained until scope exit.
+ borrowed_from:Vec<String>,
+}
 struct LoopExits{
  breaks:Vec<HashMap<String,Binding>>,
  continues:Vec<HashMap<String,Binding>>,
@@ -36,8 +41,44 @@ impl Scanner{
  fn parameters(&mut self,params:&[Parameter]){
   for parameter in params{
    self.bindings.insert(parameter.name.clone(),
-    Binding{kind:Self::ty(&parameter.ty),moved:false});
+    Binding{kind:Self::ty(&parameter.ty),moved:false,
+    borrowed_from:Vec::new()});
   }
+ }
+ /// Resolve local borrow provenance, including alias bindings and
+ /// grouped field borrows. We track the enclosing owned root instead
+ /// of pretending field-level aliasing is already fully understood.
+ fn borrow_roots(&self,expr:&Expr)->Vec<String>{
+  match expr{
+   Expr::Unary{operator,operand} if operator=="&"=>{
+    fn root(expr:&Expr)->Option<&str>{
+     match expr{
+      Expr::Variable(name)=>Some(name),
+      Expr::Group(inner)|Expr::Field{base:inner,..}=>root(inner),
+      _=>None,
+     }
+    }
+    if let Some(name)=root(operand){
+     if let Some(binding)=self.bindings.get(name){
+      if binding.kind==Kind::Borrow{
+       return binding.borrowed_from.clone();
+      }
+     }
+     return vec![name.to_owned()];
+    }
+    self.borrow_roots(operand)
+   }
+   Expr::Variable(name)=>self.bindings.get(name)
+    .map(|binding|binding.borrowed_from.clone()).unwrap_or_default(),
+   Expr::Group(inner)=>self.borrow_roots(inner),
+   _=>Vec::new(),
+  }
+ }
+ fn live_borrow_of(&self,name:&str)->bool{
+  self.bindings.iter().any(|(owner,binding)|
+   owner!=name&&binding.kind==Kind::Borrow&&!binding.moved&&
+   binding.borrowed_from.iter().any(|root|root==name)
+  )
  }
  /// Detect a temporary or pre-existing borrow passed into a suspended
  /// await call. Earlier checks only noticed already-bound &locals and
@@ -73,6 +114,12 @@ impl Scanner{
    Expr::Integer(_)|Expr::Boolean(_)=>Kind::Copy,
    Expr::String(_)=>Kind::Owned,
    Expr::Variable(name)=>{
+    if consume&&self.bindings.get(name).is_some_and(|binding|
+      binding.kind==Kind::Owned&&!binding.moved)&&
+      self.live_borrow_of(name){
+     self.diagnose("MoveWhileBorrowed",
+      format!("cannot move {name} while a live local reference borrows it"));
+    }
     let Some(binding)=self.bindings.get_mut(name) else{
      // Names resolved by the HIR checker (including builtins).
      return Kind::Owned;
@@ -125,13 +172,23 @@ impl Scanner{
    }
    Expr::Binary{operator,left,right}=>{
     if matches!(operator.as_str(),"="|"+="|"-="|"*="|"/="){
+     let roots=self.borrow_roots(right);
      let rhs=self.expr(right,true);
      if let Expr::Variable(name)=left.as_ref(){
+      if self.live_borrow_of(name){
+       self.diagnose("AssignWhileBorrowed",
+        format!("cannot reassign {name} while a local reference borrows it"));
+      }
       if let Some(existing)=self.bindings.get_mut(name){
        if operator!="="&&existing.moved{
-        self.diagnose("UseAfterMove",format!("compound assignment to moved value {name}"));
+        self.diagnose("UseAfterMove",
+         format!("compound assignment to moved value {name}"));
        }else{
-        existing.kind=rhs;existing.moved=false;
+        existing.kind=rhs;
+        existing.moved=false;
+        existing.borrowed_from=if rhs==Kind::Borrow{
+         roots
+        }else{Vec::new()};
        }
       }
      }else{self.expr(left,false);}
@@ -148,7 +205,14 @@ impl Scanner{
   for (name,binding) in &mut self.bindings{
    if let Some(after)=other.get(name){
     binding.moved|=after.moved;
-    if after.kind==Kind::Borrow{binding.kind=Kind::Borrow;}
+    if after.kind==Kind::Borrow{
+     binding.kind=Kind::Borrow;
+     for root in &after.borrowed_from{
+      if !binding.borrowed_from.contains(root){
+       binding.borrowed_from.push(root.clone());
+      }
+     }
+    }
    }
   }
  }
@@ -175,6 +239,7 @@ impl Scanner{
  fn statement(&mut self,statement:&Statement)->bool{
   match statement{
    Statement::Let{name,ty,value}=>{
+    let roots=self.borrow_roots(value);
     let inferred=self.expr(value,true);
     let declared=ty.as_ref().map(Self::ty).unwrap_or(inferred);
     let kind=if inferred==Kind::Borrow{Kind::Borrow}else{declared};
@@ -182,7 +247,10 @@ impl Scanner{
      self.diagnose("DuplicateBinding",
       format!("shadowing requires an explicit scope: {name}"));
     }
-    self.bindings.insert(name.clone(),Binding{kind,moved:false});
+    self.bindings.insert(name.clone(),Binding{
+     kind,moved:false,
+     borrowed_from:if kind==Kind::Borrow{roots}else{Vec::new()}
+    });
     true
    }
    Statement::Return(value)=>{
@@ -262,7 +330,14 @@ impl Scanner{
       for (name,binding) in &mut merged{
        if let Some(other)=arm_state.get(name){
         binding.moved|=other.moved;
-        if other.kind==Kind::Borrow{binding.kind=Kind::Borrow;}
+        if other.kind==Kind::Borrow{
+         binding.kind=Kind::Borrow;
+         for root in &other.borrowed_from{
+          if !binding.borrowed_from.contains(root){
+           binding.borrowed_from.push(root.clone());
+          }
+         }
+        }
        }
       }
      }
@@ -307,7 +382,9 @@ fn scan_actor(actor:&Actor)->Vec<Diagnostic>{
  for handler in &actor.handlers{result.extend(scan_fn(handler));}
  for upgrade in &actor.upgrades{
   let mut scanner=Scanner::new();
-  scanner.bindings.insert(upgrade.old_parameter.clone(),Binding{kind:Kind::Owned,moved:false});
+  scanner.bindings.insert(upgrade.old_parameter.clone(),Binding{
+   kind:Kind::Owned,moved:false,borrowed_from:Vec::new()
+  });
   scanner.statements(&upgrade.body);
   result.extend(scanner.errors);
  }
