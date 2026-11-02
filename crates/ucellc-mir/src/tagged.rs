@@ -279,7 +279,23 @@ impl Lower<'_>{
   }
  }
  fn propagate(&mut self,operand:&Expr)->Result<Reg>{
-  let source=self.call_sum(operand)?;
+  // An immediate Some/Ok/Err/None constructor under '?' inherits
+  // the enclosing tagged family (same rule as contextual HIR).
+  // A normal function call retains its independently declared sum
+  // signature so its success type may differ from our outer type.
+  let ungrouped=match operand{
+   Expr::Group(inner)=>inner.as_ref(),other=>other,
+  };
+  let constructor=matches!(ungrouped,Expr::Call{callee,..}
+   if matches!(callee.as_ref(),Expr::Variable(name)
+    if matches!(name.as_str(),"Some"|"None"|"Ok"|"Err")));
+  let source=if constructor{
+   self.sum_expr(ungrouped,self.sig.result)?
+  }else if let Expr::Group(inner)=operand{
+   self.call_sum(inner)?
+  }else{
+   self.call_sum(operand)?
+  };
   let Kind::Sum(inner)=self.kind(source)? else{
    return fail("? operand is not a tagged sum value");
   };
@@ -512,6 +528,15 @@ mod tests{
    matches!(b.exit,Some(Exit::Branch{..}))));
   assert!(compute.blocks.iter().flat_map(|b|&b.operations).any(|o|
    matches!(o,Op::Payload{variant:Variant::Err,..})));
+ }
+ #[test]
+ fn contextual_constructor_try_preserves_family_and_early_return(){
+  let src="fn main()->Option<i64>{let n:i64=(Some(3))?;return Some(n+2);}";
+  let mir=lower(&parse(src).unwrap()).unwrap();
+  assert!(mir[0].blocks.iter().any(|b|
+   matches!(b.exit,Some(Exit::Branch{..}))));
+  assert!(mir[0].blocks.iter().flat_map(|b|&b.operations).any(|op|
+   matches!(op,Op::Make{variant:Variant::None,..})));
  }
  #[test]
  fn option_propagates_none_without_integer_sentinel(){
