@@ -2,6 +2,7 @@
 //! A fully sound borrow checker requires typed MIR region/liveness analysis;
 //! this pass MUST NOT be advertised as a Rust-equivalent ownership proof.
 use std::collections::{HashMap,HashSet};
+use std::sync::Arc;
 use ucellc_parser::{Actor,Expr,Function,Item,Parameter,Program,Statement,Type};
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Diagnostic{pub code:&'static str,pub message:String}
@@ -23,6 +24,9 @@ struct Scanner{
  bindings:HashMap<String,Binding>,
  errors:Vec<Diagnostic>,
  loops:Vec<LoopExits>,
+ /// Functions are already specialized by the CLI; only declarations
+ /// from this program may supply a Copy result classification.
+ returns:Arc<HashMap<String,Kind>>,
  /// Shared recursive/fixed-point budget. A per-loop cap alone would
  /// permit exponential scans of maliciously nested while loops.
  fuel:usize,
@@ -30,8 +34,13 @@ struct Scanner{
 impl Scanner{
  fn new()->Self{Self{
   bindings:HashMap::new(),errors:Vec::new(),loops:Vec::new(),
-  fuel:100_000
+  returns:Arc::new(HashMap::new()),fuel:100_000
  }}
+ fn with_returns(returns:&Arc<HashMap<String,Kind>>)->Self{
+  let mut scanner=Self::new();
+  scanner.returns=Arc::clone(returns);
+  scanner
+ }
  fn diagnose(&mut self,code:&'static str,message:impl Into<String>){
   let message=message.into();
   // Loop fixed-point analysis revisits the same source locations.
@@ -227,6 +236,13 @@ impl Scanner{
      if unsafe_send&&kind==Kind::Borrow{
       self.diagnose("NotSend","borrowed references cannot cross an Actor boundary");
      }
+    }
+    if let Expr::Variable(name)=callee.as_ref(){
+     // Unknown calls remain Owned (never assume external/native/FFI
+     // output is trivially Copy). Builtins return unit, whereas
+     // user-declared functions carry their explicit concrete result.
+     if matches!(name.as_str(),"print"|"assert"){return Kind::Copy;}
+     if let Some(kind)=self.returns.get(name){return *kind;}
     }
     Kind::Owned
    }
@@ -492,17 +508,23 @@ impl Scanner{
  }
 
 }
-fn scan_fn(f:&Function)->Vec<Diagnostic>{
- let mut scanner=Scanner::new();
+fn scan_fn(f:&Function,returns:&Arc<HashMap<String,Kind>>)->Vec<Diagnostic>{
+ let mut scanner=Scanner::with_returns(returns);
  scanner.parameters(&f.params);
  scanner.statements(&f.body);
  scanner.errors
 }
-fn scan_actor(actor:&Actor)->Vec<Diagnostic>{
+fn scan_actor(actor:&Actor,global:&Arc<HashMap<String,Kind>>)->Vec<Diagnostic>{
+ let mut outputs=global.as_ref().clone();
+ for handler in &actor.handlers{
+  outputs.insert(handler.name.clone(),handler.output.as_ref()
+   .map(Scanner::ty).unwrap_or(Kind::Copy));
+ }
+ let returns=Arc::new(outputs);
  let mut result=Vec::new();
- for handler in &actor.handlers{result.extend(scan_fn(handler));}
+ for handler in &actor.handlers{result.extend(scan_fn(handler,&returns));}
  for upgrade in &actor.upgrades{
-  let mut scanner=Scanner::new();
+  let mut scanner=Scanner::with_returns(&returns);
   scanner.bindings.insert(upgrade.old_parameter.clone(),Binding{
    kind:Kind::Owned,moved:false,borrowed_from:Vec::new()
   });
@@ -512,11 +534,19 @@ fn scan_actor(actor:&Actor)->Vec<Diagnostic>{
  result
 }
 pub fn check(program:&Program)->Vec<Diagnostic>{
+ let mut returns=HashMap::new();
+ for item in &program.items{
+  if let Item::Function(function)=item{
+   returns.insert(function.name.clone(),
+    function.output.as_ref().map(Scanner::ty).unwrap_or(Kind::Copy));
+  }
+ }
+ let returns=Arc::new(returns);
  let mut result=Vec::new();
  for item in &program.items{
   match item{
-   Item::Function(function)=>result.extend(scan_fn(function)),
-   Item::Actor(actor)=>result.extend(scan_actor(actor)),
+   Item::Function(function)=>result.extend(scan_fn(function,&returns)),
+   Item::Actor(actor)=>result.extend(scan_actor(actor,&returns)),
   }
  }
  result
@@ -567,6 +597,42 @@ mod tests{
    .unwrap();
   assert!(!check(&ast).iter().any(|d|
    matches!(d.code,"BorrowTemporary"|"BorrowUnknownRoot"|"BorrowActorState")));
+ }
+ #[test]
+ fn known_scalar_and_copy_sum_function_results_remain_copy(){
+  let ast=parse(r#"
+   fn scalar()->i64{return 7;}
+   fn flag()->bool{return true;}
+   fn opt()->Option<i64>{return Some(7);}
+   fn main(){
+    let n=scalar();
+    let a=n;
+    let b=n;
+    let ok=flag();
+    let first=ok;
+    let second=ok;
+    let result=opt();
+    let copy=result;
+    let again=result;
+   }
+  "#).unwrap();
+  assert!(!check(&ast).iter().any(|d|d.code=="UseAfterMove"));
+ }
+ #[test]
+ fn known_owned_function_results_remain_move_only(){
+  let ast=parse(r#"
+   fn text()->String{return "owned";}
+   fn possible()->Option<String>{return Some("owned");}
+   fn main(){
+    let a=text();
+    let taken=a;
+    let again=a;
+    let b=possible();
+    let first=b;
+    let second=b;
+   }
+  "#).unwrap();
+  assert!(check(&ast).iter().filter(|d|d.code=="UseAfterMove").count()>=2);
  }
  #[test]
  fn shallow_option_and_result_are_copy_only_for_copy_payloads(){
