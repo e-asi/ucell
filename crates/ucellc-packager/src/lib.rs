@@ -228,7 +228,7 @@ impl NativeActorArtifacts{
    key_id.to_string(),key.verifying_key()
   )]);
   let verified=ucell_arb::verify(&bytes,&trusted,counter)?;
-  if verified.bundle()!=&bundle{
+  if verified.bundle()!=bundle{
    return Err(invalid("signed bundle differs from validated source"));
   }
   Ok(bytes)
