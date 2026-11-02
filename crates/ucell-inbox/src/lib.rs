@@ -755,6 +755,44 @@ mod tests{
   }
  }
  #[test]
+ fn externally_selected_genesis_reopens_without_creating_missing_file(){
+  let source=path();
+  let owner=OwnerEpoch{actor:key().actor,epoch:1,token:0xabc};
+  let authority=Arc::new(TestSegmentAuthority{
+   epoch:std::sync::atomic::AtomicU64::new(1),
+   active:Mutex::new(ActiveSegment{
+    owner,generation:1,path:source.clone(),
+    anchor:CheckpointAnchor{
+     source_sequence:0,source_tip:[0;32],checkpoint_tip:[0;32]
+    },min_sequence:0,exact_head:None,
+   }),
+   expected:Mutex::new(None),
+  });
+  assert!(matches!(
+   DurableInbox::open_latest_from_authority(owner,Arc::clone(&authority)),
+   Err(Error::Io(_))
+  ));
+  assert!(!source.exists(),"missing authority-selected log was created");
+  let initial=DurableInbox::open(&source).unwrap();
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  initial.prepare(key(),[1;32],[2;32],&frame).unwrap();
+  let head=initial.checked_head().unwrap();
+  {
+   let mut record=lock(&authority.active);
+   record.min_sequence=head.sequence;
+   record.exact_head=Some(head);
+  }
+  drop(initial);
+  let recovered=DurableInbox::open_latest_from_authority(
+   owner,Arc::clone(&authority)
+  ).unwrap();
+  assert_eq!(recovered.prepare(key(),[1;32],[2;32],&frame).unwrap(),
+   Admission::Prepared);
+  assert_eq!(recovered.checked_head().unwrap(),head);
+  drop(recovered);
+  std::fs::remove_file(source).unwrap();
+ }
+ #[test]
  fn managed_segment_cas_and_restart_consult_external_authority(){
   let source=path();let next=path();
   let owner=OwnerEpoch{actor:key().actor,epoch:1,token:0xabc};
