@@ -3,12 +3,21 @@ use std::collections::{HashMap,HashSet};
 use ucellc_parser::{Actor,Expr,Function,Item,Program,Statement,Type,Pattern};
 
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub enum Ty{I64,U64,Bool,String,Unit,Other(String)}
+pub enum Ty{
+ I64,U64,Bool,String,Unit,
+ Option(Box<Ty>),Result(Box<Ty>,Box<Ty>),
+ Other(String)
+}
 impl Ty{
  pub fn from_ast(t:&Type)->Self{
   match t.name.as_str(){
    "i64"=>Self::I64,"u64"=>Self::U64,"bool"=>Self::Bool,
    "String"|"string"=>Self::String,"unit"=>Self::Unit,
+   "Option" if t.arguments.len()==1=>
+    Self::Option(Box::new(Self::from_ast(&t.arguments[0]))),
+   "Result" if t.arguments.len()==2=>
+    Self::Result(Box::new(Self::from_ast(&t.arguments[0])),
+      Box::new(Self::from_ast(&t.arguments[1]))),
    name=>Self::Other(name.into()),
   }
  }
@@ -17,6 +26,25 @@ impl Ty{
 pub struct Diagnostic{pub code:&'static str,pub message:String}
 fn err(code:&'static str,message:impl Into<String>)->Diagnostic{
  Diagnostic{code,message:message.into()}
+}
+/// Parse-time generic syntax is not sufficient to prove a valid
+/// built-in sum type. Reject naked/incorrectly parameterized types
+/// during semantic checking rather than silently erasing their ABI.
+fn validate_type(ty:&Type,errors:&mut Vec<Diagnostic>){
+ let count=match ty.name.as_str(){
+  "Option"=>Some(1),"Result"=>Some(2),
+  "i64"|"u64"|"bool"|"String"|"string"|"unit"=>Some(0),
+  _=>None,
+ };
+ if let Some(expected)=count{
+  if ty.arguments.len()!=expected{
+   errors.push(err("TypeArity",format!(
+    "type {} requires {expected} type arguments, got {}",
+    ty.name,ty.arguments.len()
+   )));
+  }
+ }
+ for arg in &ty.arguments{validate_type(arg,errors);}
 }
 fn compatible(expected:&Ty,actual:&Ty,expr:&Expr)->bool{
  expected==actual||
@@ -36,6 +64,72 @@ struct Context<'a>{
  return_ty:Ty,
 }
 impl Context<'_>{
+ /// Context-directed construction of algebraic values. Option and
+ /// Result tags are semantically distinct; their inactive payloads
+ /// can NEVER stand in for a successful value.
+ fn resolve_expected(&mut self,expr:&Expr,expected:Option<&Ty>)->Ty{
+  if let Expr::Call{callee,arguments}=expr{
+   if let Expr::Variable(name)=callee.as_ref(){
+    let payload=match (name.as_str(),expected){
+     ("Some",Some(Ty::Option(value)))=>Some((Some(value.as_ref()),0usize)),
+     ("None",Some(Ty::Option(_)))=>Some((None,0usize)),
+     ("Ok",Some(Ty::Result(value,_)))=>Some((Some(value.as_ref()),0usize)),
+     ("Err",Some(Ty::Result(_,error)))=>Some((Some(error.as_ref()),0usize)),
+     _=>None,
+    };
+    if let Some((kind,_))=payload{
+     let count=usize::from(kind.is_some());
+     if arguments.len()!=count{
+      self.diagnostics.push(err("VariantArity",format!(
+       "{name} requires {count} arguments"
+      )));
+      return Ty::Other("<error>".into());
+     }
+     if let Some(payload)=kind{
+      let actual=self.resolve_expected(&arguments[0],Some(payload));
+      if !compatible(payload,&actual,&arguments[0]){
+       self.diagnostics.push(err("TypeMismatch",format!(
+        "{name} expects {payload:?}, got {actual:?}"
+       )));
+      }
+     }
+     return expected.expect("constructor type checked").clone();
+    }
+    if matches!(name.as_str(),"Some"|"None"|"Ok"|"Err"){
+     self.diagnostics.push(err("VariantContext",format!(
+      "{name} needs an explicit Option<T> or Result<T,E> expected type"
+     )));
+     return Ty::Other("<error>".into());
+    }
+   }
+  }
+  if let Expr::Unary{operator,operand}=expr{
+   if operator=="try"{
+    let input=self.resolve(operand);
+    return match (&self.return_ty,input){
+     (Ty::Option(_),Ty::Option(value))=>*value,
+     (Ty::Result(_,outer_error),Ty::Result(value,error))=>{
+      if outer_error!=&error{
+       self.diagnostics.push(err("TryErrorType",
+        "Result ? error type must match the enclosing function error type"));
+      }
+      *value
+     }
+     (Ty::Option(_),_)|(Ty::Result(_,_),_)=>{
+      self.diagnostics.push(err("TryOperand",
+       "? requires the matching Option<T> or Result<T,E> operand"));
+      Ty::Other("<error>".into())
+     }
+     _=>{
+      self.diagnostics.push(err("TryReturn",
+       "? may only be used inside an Option or Result returning function"));
+      Ty::Other("<error>".into())
+     }
+    };
+   }
+  }
+  self.resolve(expr)
+ }
  fn resolve(&mut self,expr:&Expr)->Ty{
   match expr{
    Expr::Integer(_)=>Ty::I64,Expr::Boolean(_)=>Ty::Bool,
@@ -58,8 +152,9 @@ impl Context<'_>{
      Ty::Other("<error>".into())
     }
    }
-   Expr::Group(inner)=>self.resolve(inner),
+   Expr::Group(inner)=>self.resolve_expected(inner,None),
    Expr::Unary{operator,operand}=>{
+    if operator=="try"{return self.resolve_expected(expr,None);}
     let value=self.resolve(operand);
     if operator=="await"{
      // Type the immediate result of a known awaitable call. A future typed
@@ -75,6 +170,10 @@ impl Context<'_>{
     expected
    }
    Expr::Call{callee,arguments}=>{
+    if matches!(callee.as_ref(),Expr::Variable(name) if
+     matches!(name.as_str(),"Some"|"None"|"Ok"|"Err")){
+     return self.resolve_expected(expr,None);
+    }
     let Expr::Variable(name)=callee.as_ref() else{
      self.diagnostics.push(err("InvalidCall","call target must be a function name"));return Ty::Other("<error>".into());
     };
@@ -147,8 +246,10 @@ impl Context<'_>{
  fn stmt(&mut self,s:&Statement){
   match s{
    Statement::Let{name,ty,value}=>{
-    let actual=self.resolve(value);
-    let selected=ty.as_ref().map(Ty::from_ast).unwrap_or_else(||actual.clone());
+    if let Some(ty)=ty{validate_type(ty,&mut self.diagnostics);}
+    let expected=ty.as_ref().map(Ty::from_ast);
+    let actual=self.resolve_expected(value,expected.as_ref());
+    let selected=expected.unwrap_or_else(||actual.clone());
     if !compatible(&selected,&actual,value){
      self.diagnostics.push(err("TypeMismatch",format!("let {name}: {selected:?} cannot hold {actual:?}")));
     }
@@ -157,7 +258,9 @@ impl Context<'_>{
     }
    }
    Statement::Return(expr)=>{
-    let actual=expr.as_ref().map(|e|self.resolve(e)).unwrap_or(Ty::Unit);
+    let result_type=self.return_ty.clone();
+    let actual=expr.as_ref().map(|e|self.resolve_expected(e,Some(&result_type)))
+     .unwrap_or(Ty::Unit);
     let accepted=expr.as_ref().is_some_and(|e|compatible(&self.return_ty,&actual,e))||
       (expr.is_none()&&self.return_ty==Ty::Unit);
     if !accepted{
@@ -272,10 +375,12 @@ fn check_fn(
  }
  let mut locals=HashMap::new();
  for param in &f.params{
+  validate_type(&param.ty,&mut diagnostics);
   if locals.insert(param.name.clone(),Ty::from_ast(&param.ty)).is_some(){
    diagnostics.push(err("DuplicateParameter",format!("duplicate parameter {}",param.name)));
   }
  }
+ if let Some(output)=&f.output{validate_type(output,&mut diagnostics);}
  let mut ctx=Context{locals,fields:fields.clone(),functions,diagnostics,
   return_ty:f.output.as_ref().map(Ty::from_ast).unwrap_or(Ty::Unit)};
  for stmt in &f.body{ctx.stmt(stmt);}
@@ -392,6 +497,37 @@ mod tests{
   assert!(check(&duplicate).iter().any(|d|d.code=="UnreachablePattern"));
   let mismatch=parse("fn choose(v:u64) { match v { -1 => { return; }, _ => { return; } } }").unwrap();
   assert!(check(&mismatch).iter().any(|d|d.code=="PatternTypeMismatch"));
+ }
+ #[test]
+ fn option_result_constructors_and_try_have_distinct_hir_types(){
+  let valid=ucellc_parser::parse(
+   "fn maybe(flag:bool)->Option<i64>{if flag{return Some(7);}else{return None();}}     fn calc(flag:bool)->Result<i64,bool>{return Ok(9);}     fn use_maybe()->Option<i64>{let n:i64=maybe(true)?;return Some(n);}     fn use_result()->Result<i64,bool>{let n:i64=calc(true)?;return Ok(n);}"
+  ).unwrap();
+  let errors=check(&valid);
+  assert!(errors.is_empty(),"unexpected sum diagnostics: {errors:?}");
+ }
+ #[test]
+ fn try_rejects_mismatched_error_types_and_unwrapped_scalar(){
+  let cases=[
+   ("fn a()->Result<i64,bool>{return Ok(1);} fn b()->Result<i64,i64>{let n:i64=a()?;return Ok(n);}",
+     "TryErrorType"),
+   ("fn a()->i64{return 1;} fn b()->Result<i64,bool>{return Ok(a()?);}",
+     "TryOperand"),
+   ("fn a()->Result<i64,bool>{return Ok(1);} fn b()->i64{return a()?;}",
+     "TryReturn"),
+   ("fn a()->Option<i64>{return Some(true);}",
+     "TypeMismatch"),
+   ("fn a()->Result<i64,bool>{return None();}",
+     "VariantContext"),
+   ("fn a()->Option{return None();}",
+     "TypeArity"),
+  ];
+  for (source,expected) in cases{
+   let ast=ucellc_parser::parse(source).unwrap();
+   let diagnostics=check(&ast);
+   assert!(diagnostics.iter().any(|d|d.code==expected),
+    "{expected} missing in {diagnostics:?}");
+  }
  }
  #[test]
  fn hir_rejects_unlinked_imports(){
