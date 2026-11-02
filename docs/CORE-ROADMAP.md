@@ -250,3 +250,9 @@
 - Added operator-requested, budget-preflighted full-tree graceful Actor factory restart, driven by management-loop `poll`. Source code reuses the all-child quiescence barrier and stable supervised address publication; overlap is explicitly rejected.
 - Test fixtures include per-Actor backlog draining, Permanent/Temporary manual behavior and two-child no-early-publication checks. Not run.
 - Still pending for P2: schema migration and CodeImage CAS + mailbox handoff as a coordinated rollback/health-gated release. This manual restart alone is **not hot state migration**. No compilation or benchmark verification has been executed.
+
+
+### 2026-11-03 P1 true sequential Supervisor rolling restart
+
+- Supplemented manual *group-barrier* restart with `request_sequential_restart()`: each child drains/publishes before the next child stops ingress. Other children remain online during preceding steps; entire rollout budget is preflighted.
+- Pending-state and terminal cleanup rules implemented; source regressions added. Distinguish this from P2 atomic CodeImage/state migration and from cluster-wide failover. No compilation or test execution performed.
