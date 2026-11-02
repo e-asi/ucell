@@ -664,3 +664,12 @@ regression **sources**, NOT a pass report.
 - Added `cancel_prepared` for `Prepared/Preflight` phases. It clears the target and image guards, transitions to Aborted, then attempts targeted inactive image retirement outside coordinator mutexes. It cannot cancel a published Active/Migrating release.
 - New negative regression sources cover preflight publication races, cancellation, previously staged image retirement, and one-Actor additive idempotence.
 - CAUTION: compare-and-activate currently compares active version IDs, not a monotonically increasing activation-generation counter; a complete ABA-resistant publication epoch remains a separate follow-up. No code/test/CI/bench verification was executed.
+
+
+## 2026-11-02 continued: ABA-resistant publication epochs (SOURCE ONLY)
+
+- `CodeRegistry` now increments a nonwrapping `epoch: u64` on every successful active publication, exposing `snapshot_active`, `active_ticket`, and `activate_if_snapshot(expected_version,expected_epoch,new_version)`.
+- The coordinator captures a version+epoch at preflight, publishes the staged image by that exact CAS ticket, and stores the resulting published epoch. Failure rollback must match both the staged version and its publication epoch, preventing A->B->A ABA overwrite by a competing publisher.
+- The healthy commit gate also requires the active ticket to match the publication that this coordinator activated. Otherwise it returns `ConcurrentActivation` without falsely claiming successful release.
+- Stage, preflight, cancellation and commit continue retaining and dropping appropriate old/new CodeImage pins outside coordinator locks.
+- New test sources cover activation ABA, rollback ABA and superseded success gate. **None were compiled or executed**. Full multi-node publication orchestration and real ABI validation remain open.
