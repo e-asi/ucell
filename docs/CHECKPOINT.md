@@ -647,3 +647,11 @@ regression **sources**, NOT a pass report.
 - `ucell-memory::BufferPool` no longer pools zero-capacity Vec leases, closing a case where a pure byte budget could admit arbitrarily many zero-byte bucket objects.
 - More complete architecture notes are in `docs/actor-shutdown-batch-upgrade.md`.
 - **Source-only**. None of the added tests, code paths, race conditions, LLVM, Cargo, CI, Windows/Linux run-time behaviors or benchmarks have been executed/verified. SQL/PostgreSQL remains outside the language core.
+
+
+## 2026-11-02 ongoing hardening: prepared-image pin and destructor reentrancy (SOURCE ONLY)
+
+- `CodeRegistry::try_stage_pinned` now inserts the staged image and returns an Arc execution pin under the SAME registry mutex, eliminating the preflight-stage-to-pin reclaim window. The previous `try_stage` and `stage` APIs are retained as wrappers for callers that do not require a preparation pin.
+- UpgradeCoordinator now owns a `staged` image pin from successful `prepare_verified` through preflight and migration commit. Aborted releases drop that pin outside coordinator locks before attempting targeted retirement.
+- Failed `prepare_verified` admission hands the rejected CodeImage back, releases its phase mutex, then runs the native keepalive destructor. Successful commit similarly moves previous and staged pins out of mutex state and drops them after releasing phase lock.
+- New regression sources test rejection callback reentry and staged image survival during concurrent reclaim. No compiler, runtime, CI, or performance validation has been executed.
