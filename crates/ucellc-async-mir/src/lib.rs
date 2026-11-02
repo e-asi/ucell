@@ -664,6 +664,15 @@ mod tests{
   assert_ne!(fingerprint(&mir).unwrap(),[0;32]);
  }
  #[test]
+ fn async_scalar_backend_rejects_sum_pattern_without_frame_abi(){
+  let ast=parse(
+   "async fn Work(flag:bool)->i64 { let n:i64=1; \
+    match flag {Some(v)=>{n+=1;},_=>{n+=2;}} return n;}"
+  ).unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!("function")};
+  assert!(lower(f).is_err());
+ }
+ #[test]
  fn async_match_rejects_unmatched_or_awaiting_branches(){
   let missing="async fn Work(n:i64)->i64 { let x:i64=1; match n { 1 => { x+=1; } } return x; }";
   let parsed=ucellc_parser::parse(missing).unwrap();
