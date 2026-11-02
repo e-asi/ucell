@@ -259,6 +259,17 @@ impl DurableInbox{
   live.response=Some(reply.to_vec());
   Ok(())
  }
+ /// A validated durable lookup. Never expose an in-memory committed
+ /// response as trustworthy if a preceding append/fsync failed and
+ /// poisoned the journal. The caller must stop admitting/replaying
+ /// external requests until a clean reopen and independent floor check.
+ pub fn checked_find(&self,key:RequestKey)->Result<Option<Entry>,Error>{
+  let state=lock(&self.inner);
+  if state.poisoned{return Err(Error::Poisoned);}
+  Ok(state.entries.get(&key).cloned())
+ }
+ /// Legacy inspection-only lookup. Do NOT use for execution or replay
+ /// admission: it does not report poisoned journal state.
  pub fn find(&self,key:RequestKey)->Option<Entry>{
   lock(&self.inner).entries.get(&key).cloned()
  }
@@ -388,6 +399,24 @@ mod tests{
   let result=inbox.pending_reconciliation_page(actor,47,2);
   assert!(result.is_empty());
   assert_eq!(inbox.pending_reconciliation_page(other.actor,0,2).len(),1);
+  drop(inbox);
+  std::fs::remove_file(path).unwrap();
+ }
+ #[test]
+ fn poisoned_journal_refuses_authoritative_read_even_with_cached_commit(){
+  let path=path();
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  let reply=encode(&Value::U64(1)).unwrap();
+  let inbox=DurableInbox::open(&path).unwrap();
+  inbox.prepare(key(),[1;32],[2;32],&frame).unwrap();
+  inbox.mark_dispatched(key()).unwrap();
+  inbox.complete(key(),&reply).unwrap();
+  assert!(inbox.checked_find(key()).unwrap().is_some());
+  // Fault injection only: emulate the state after a failed sync_all.
+  lock(&inbox.inner).poisoned=true;
+  assert!(matches!(inbox.checked_find(key()),Err(Error::Poisoned)));
+  assert!(matches!(inbox.prepare(key(),[1;32],[2;32],&frame),
+   Err(Error::Poisoned)));
   drop(inbox);
   std::fs::remove_file(path).unwrap();
  }
