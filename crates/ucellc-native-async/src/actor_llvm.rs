@@ -250,7 +250,7 @@ fn make(program:&Program,actor:&Actor,handler_name:&str,version:u32,root:&Path)
  let function=Function{
   name:format!("{}_{}_snapshot_async",actor.name,handler.name),
   is_async:true,public:false,message_id:Some(message_id),
-  params:parameters,output:handler.output.clone(),body
+  type_params:Vec::new(),params:parameters,output:handler.output.clone(),body
  };
  let mir=ucellc_async_mir::lower(&function).map_err(|e|Error(e.0))?;
  let qualified=format!("{}.{}",actor.name,handler.name);
