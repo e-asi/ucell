@@ -23,10 +23,14 @@ struct Scanner{
  bindings:HashMap<String,Binding>,
  errors:Vec<Diagnostic>,
  loops:Vec<LoopExits>,
+ /// Shared recursive/fixed-point budget. A per-loop cap alone would
+ /// permit exponential scans of maliciously nested while loops.
+ fuel:usize,
 }
 impl Scanner{
  fn new()->Self{Self{
-  bindings:HashMap::new(),errors:Vec::new(),loops:Vec::new()
+  bindings:HashMap::new(),errors:Vec::new(),loops:Vec::new(),
+  fuel:100_000
  }}
  fn diagnose(&mut self,code:&'static str,message:impl Into<String>){
   let message=message.into();
@@ -273,6 +277,12 @@ impl Scanner{
  /// separately and conservatively merged at the enclosing loop exit.
  fn statements(&mut self,body:&[Statement])->bool{
   for statement in body{
+   if self.fuel==0{
+    self.diagnose("OwnershipAnalysisLimit",
+     "ownership CFG traversal exceeded the per-function safety budget");
+    return false;
+   }
+   self.fuel-=1;
    if !self.statement(statement){return false;}
   }
   true
@@ -484,6 +494,28 @@ pub fn check(program:&Program)->Vec<Diagnostic>{
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn nested_ownership_analysis_budget_fails_closed(){
+  let ast=parse(r#"
+   fn main(){
+    let value:String="hello";
+    let n:i64=0;
+    while n<2{
+     while n<3{
+      consume(value);
+      n+=1;
+     }
+     n+=1;
+    }
+   }
+  "#).unwrap();
+  let Item::Function(function)=&ast.items[0] else{panic!("fn")};
+  let mut scanner=Scanner::new();
+  scanner.fuel=3;
+  scanner.statements(&function.body);
+  assert!(scanner.errors.iter().any(|d|
+   d.code=="OwnershipAnalysisLimit"));
+ }
  #[test]
  fn borrower_cannot_escape_a_shorter_lexical_owner_scope(){
   for source in [
