@@ -780,3 +780,13 @@ regression **sources**, NOT a pass report.
 - Confirmed `ucellc-cli::program` and `project_program` already call HIR, effects and ownership checks on the specialized linked AST; this analysis is connected to the front-end build paths.
 - Added `docs/ownership-flow-p0.md` for transfer rules, known limits and future typed-MIR work.
 - IMPORTANT: This remains a conservative AST checker, NOT a fully sound, field-sensitive/nonlexical Rust-style borrow checker. Full typed ownership regions, recursive reference provenance, native FFI alias safety and Send/Sync proof still remain. No Cargo, LLVM validation, native execution, CI or benchmark performed. Only `feature/runtime-s0` updated, no SQL or Postgres core dependency introduced.
+
+
+## 2026-11-03 ongoing P0/P1/P4: conservative borrow roots and atomic Actor batch ingress (SOURCE ONLY)
+
+- Ownership checker added lexical-root validation for address-of expressions: borrowing arbitrary call results, temporaries or the versioned Actor state directly is rejected until typed MIR can materialize an owned temporary/borrow region. New diagnostics include `BorrowTemporary`, `BorrowUnknownRoot` and `BorrowActorState`. This remains a conservative AST approximation, NOT a sound borrow checker.
+- Copy classification now recursively recognizes `Option<T>` and `Result<T,E>` only when **all** payload types are Copy; containers with String or any Owned payload remain move-only. Source regressions cover both cases.
+- `ucell-runtime::ActorRef::try_send_batch(Vec<M>)` implements bounded, all-or-nothing FIFO enqueue under a single mailbox lock and at most one scheduler wake token. `SendBatchError<M>` returns the original Vec on full/closed/stopped failure without payload copies. Empty batches succeed. `available_capacity` returns non-reserving headroom and reports zero after close/shutdown.
+- `ucell-mailbox::TaggedMailbox::try_send_batch(Vec<(Tag,M)>)` admits indexed batches atomically, preserving global and per-tag FIFO. Preflights both queue capacity and the entire u64 sequence-number range before mutating either index. Failed batches preserve queue state and return all original tagged messages; `available_capacity` exposes non-reserving headroom.
+- Added source regressions for FIFO ordering, capacity overflow, sequential sequence exhaustion, shutdown, native destructor reentrancy on rejected batches and retry ownership. Added `docs/actor-batch-backpressure.md`.
+- NO compilation, unit tests, native execution, LLVM validation, fuzzing, CI or benchmarks were performed this turn. This work is not performance-measured or production-validated. All commits remain in `feature/runtime-s0` only; `main` and SQL/PG core untouched.
