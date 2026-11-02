@@ -55,6 +55,36 @@ fn valid_module_path(name:&str)->bool{
  )&&!name.ends_with('.')&&!name.ends_with(' ')&&
  name!="native/"
 }
+/// Authoritative compiler output regenerated from the SAME .cer
+/// source and target profile being signed. Prevent old/mismatched
+/// metadata from silently entering a newly signed native bundle.
+#[derive(Default)]
+pub struct ExpectedGeneratedMetadata{
+ pub message_catalog:Option<Vec<u8>>,
+ pub initial_state:Option<Vec<u8>>,
+ pub async_contract:Option<Vec<u8>>,
+ pub async_patch:Option<Vec<u8>>,
+ pub async_patches:Option<Vec<u8>>,
+}
+impl ExpectedGeneratedMetadata{
+ pub fn verify_files(&self,project:&Path)->Result<(),Error>{
+  for (filename,expected) in [
+   ("message-catalog.bin",&self.message_catalog),
+   ("initial-state.bin",&self.initial_state),
+   ("actor-async-contract.bin",&self.async_contract),
+   ("actor-async-patch.bin",&self.async_patch),
+   ("actor-async-patches.bin",&self.async_patches),
+  ]{
+   let actual=maybe_file(project,filename)?;
+   if actual.as_ref()!=expected.as_ref(){
+    return Err(invalid(format!(
+     "generated metadata does not match current .cer source: {filename}"
+    )));
+   }
+  }
+  Ok(())
+ }
+}
 pub struct NativeActorArtifacts{
  /// Generated project directory containing optional compiler metadata.
  pub root:PathBuf,
@@ -162,6 +192,17 @@ impl NativeActorArtifacts{
    manifest:self.manifest.clone(),target:self.target.clone(),
    abi_major:1,entries
   })
+ }
+ /// Preferred compiler entry: require that EVERY emitted metadata
+ /// file EXACTLY matches fresh, trusted compiler output for the
+ /// selected .cer source. No orphaned/stale signed patch sidecar may
+ /// silently be promoted into a newer release.
+ pub fn sign_with_expected(
+  &self,expected:&ExpectedGeneratedMetadata,
+  key:&SigningKey,key_id:&str,counter:u64
+ )->Result<Vec<u8>,Error>{
+  expected.verify_files(&self.root)?;
+  self.sign(key,key_id,counter)
  }
  /// The signing key is an explicit caller-owned capability, NEVER
  /// loaded from a generated code directory. SHA256 and Ed25519 cover
