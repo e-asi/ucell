@@ -753,6 +753,59 @@ impl Lower<'_>{
       self.current=no_end;
      }
     }
+    Statement::While{condition,body}=>{
+     // Introduce a header Phi for each preexisting local. The initial
+     // edge supplies its pre-loop value; an optional backedge supplies
+     // the body's final version. These SSA registers are also visible
+     // when evaluating a condition containing a nested short circuit.
+     let preheader=self.current;
+     let outer=self.locals.clone();
+     let header=self.block();
+     self.exit(Exit::Jump(header))?;
+     let mut names=outer.keys().cloned().collect::<Vec<_>>();
+     names.sort_unstable();
+     let mut header_phis=Vec::with_capacity(names.len());
+     self.current=header;
+     for name in names{
+      let incoming=outer[&name];
+      let kind=self.kind(incoming)?;
+      let dest=self.reg(kind);
+      self.op(Op::Phi{dest,sources:vec![(preheader,incoming)]});
+      self.locals.insert(name.clone(),dest);
+      header_phis.push((name,dest));
+     }
+     // The condition can produce extra CFG blocks (&&, ||, ?), so
+     // its actual branching terminator is not necessarily the header.
+     let condition_value=self.scalar_expr(condition,Some(Scalar::Bool))?;
+     let body_start=self.block();
+     let after_loop=self.block();
+     self.exit(Exit::Branch{
+      cond:condition_value,yes:body_start,no:after_loop
+     })?;
+     let header_locals=self.locals.clone();
+     self.current=body_start;
+     self.statements(body)?;
+     let last=self.current;
+     let returns=self.blocks[last.0].exit.is_some();
+     if !returns{
+      let body_locals=self.locals.clone();
+      self.exit(Exit::Jump(header))?;
+      for (name,dest) in &header_phis{
+       let source=*body_locals.get(name)
+        .expect("loop header local must remain bound");
+       let phi=self.blocks[header.0].operations.iter_mut()
+        .find(|op|matches!(op,Op::Phi{dest:current,..}
+         if current==dest))
+        .expect("loop header phi must exist");
+       let Op::Phi{sources,..}=phi else{unreachable!()};
+       sources.push((last,source));
+      }
+     }
+     self.current=after_loop;
+     // No body-local name escapes the loop. Phi registers represent
+     // values from any completed iteration or the zero-iteration edge.
+     self.locals=header_locals;
+    }
     Statement::Match{scrutinee,arms}=>{
      self.match_arms(scrutinee,arms)?;
     }
@@ -1183,6 +1236,59 @@ mod tests{
   let functions=lower(&ast).unwrap();
   assert!(!functions[0].blocks.iter().flat_map(|b|&b.operations)
    .any(|op|matches!(op,Op::Phi{..})));
+ }
+ #[test]
+ fn while_loop_with_scalar_and_sum_locals_builds_header_backedge_phi(){
+  let ast=parse(r#"
+   fn main()->Option<i64>{
+    let i:i64=0;
+    let value:Option<i64>=None();
+    while i<3{
+     i+=1;
+     value=Some(i);
+    }
+    return value;
+   }
+  "#).unwrap();
+  let functions=lower(&ast).unwrap();
+  let f=&functions[0];
+  assert!(f.blocks.iter().any(|b|matches!(b.exit,
+   Some(Exit::Jump(target)) if target.0<3)));
+  let header=&f.blocks[1];
+  assert_eq!(header.operations.iter().filter(|op|
+   matches!(op,Op::Phi{sources,..} if sources.len()==2)).count(),2);
+  assert!(header.operations.iter().any(|op|
+   matches!(op,Op::Phi{dest,sources} if f.kinds[dest.0]
+    ==Kind::Sum(Sum::Option(Scalar::I64))&&sources.len()==2)));
+ }
+ #[test]
+ fn while_loop_allows_returning_body_without_phantom_backedge(){
+  let ast=parse(r#"
+   fn main()->Result<i64,bool>{
+    let i:i64=0;
+    while i<3{
+     return Ok(i);
+    }
+    return Ok(i);
+   }
+  "#).unwrap();
+  let f=lower(&ast).unwrap();
+  let header=&f[0].blocks[1];
+  assert!(header.operations.iter().any(|op|
+   matches!(op,Op::Phi{sources,..} if sources.len()==1)));
+ }
+ #[test]
+ fn while_loop_keeps_zero_iteration_value_and_rejects_bad_condition(){
+  let good=parse(r#"
+   fn main()->i64{
+    let x:i64=7;
+    while false{x+=1;}
+    return x;
+   }
+  "#).unwrap();
+  assert!(lower(&good).is_ok());
+  let bad=parse("fn main()->i64{while 1{return 4;}return 5;}").unwrap();
+  assert!(lower(&bad).is_err());
  }
  #[test]
  fn standalone_function_call_statement_emits_exactly_one_call(){
