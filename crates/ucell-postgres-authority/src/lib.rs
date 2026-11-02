@@ -90,6 +90,15 @@ impl PgAuthority{
  pub fn bootstrap(
   &self,actor:ActorKey,path:&Path,initial:JournalHead
  )->Result<(),Error>{
+  // Bootstrap is only safe for a stopped/unowned original journal:
+  // take its exclusive OS lock, parse every hash-chained record,
+  // verify the externally supplied exact tip, and NEVER manufacture
+  // an empty source file by implicitly creating a missing path.
+  let inspected=ucell_inbox::DurableInbox::open_existing(
+   path,initial.sequence
+  )?;
+  if inspected.checked_head()?!=initial{return Err(Error::Rollback);}
+  drop(inspected);
   let (id,inc)=identity(actor)?;
   let path=selected_path(path)?;
   let zero_epoch=0u64.to_le_bytes().to_vec();
