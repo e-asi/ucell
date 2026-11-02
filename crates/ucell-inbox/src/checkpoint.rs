@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use sha2::{Digest,Sha256};
 use super::{
  ActorKey,RequestKey,Entry,Error,Phase,JournalState,
- valid_payload,MAX_LOG,MAX_PAYLOAD,
+ MAX_LOG,MAX_PAYLOAD,
 };
 
 const MAGIC:&[u8;8]=b"UCELSNAP";
@@ -16,6 +16,17 @@ const DOMAIN:&[u8]=b"UCELL-ACTOR-CHECKPOINT-v1\0";
 const HEADER_NO_HASH:usize=8+8+32+4+4;
 const HEADER:usize=HEADER_NO_HASH+32;
 const RECORD:usize=16+8+16+32+32+1+4+4;
+/// Enforce canonical data even when the original journal historically
+/// accepted merely decodable schema bytes. Ambiguous representations
+/// must never enter the compacted replay/duplicate evidence store.
+fn canonical(input:&[u8],require_record:bool)->bool{
+ if input.len()>MAX_PAYLOAD{return false;}
+ let Ok(value)=ucell_schema::decode(input) else{return false;};
+ if require_record&&!matches!(value,ucell_schema::Value::Record(_)){
+  return false;
+ }
+ matches!(ucell_schema::encode(&value),Ok(bytes) if bytes==input)
+}
 
 /// Trusted independently stored activation fence. Saving only a copy
 /// beside the new journal does NOT provide rollback or tamper security.
@@ -126,11 +137,11 @@ pub(super) fn parse(input:&[u8])->Result<Option<ParsedCheckpoint>,Error>{
   if release_id==[0;32]||frame_size>MAX_PAYLOAD||
      response_size>MAX_PAYLOAD{return Err(Error::Corrupt);}
   let frame=take(payload,&mut offset,frame_size)?;
-  if !valid_payload(frame,true){return Err(Error::Corrupt);}
+  if !canonical(frame,true){return Err(Error::Corrupt);}
   let response=match phase{
    Phase::Committed=>{
     let bytes=take(payload,&mut offset,response_size)?;
-    if !valid_payload(bytes,false){return Err(Error::Corrupt);}
+    if !canonical(bytes,false){return Err(Error::Corrupt);}
     Some(bytes.to_vec())
    }
    Phase::Prepared|Phase::IntentLogged=>{
@@ -185,13 +196,13 @@ pub(super) fn encode(state:&JournalState)
  for (key,entry) in ordered{
   if key.actor.durable_id==0||key.actor.incarnation==0||
      key.request_id==0||entry.release_id==[0;32]||
-     !valid_payload(&entry.frame,true){
+     !canonical(&entry.frame,true){
    return Err(Error::Invalid);
   }
   let reply=match entry.phase{
    Phase::Committed=>{
     let data=entry.response.as_ref().ok_or(Error::Invalid)?;
-    if !valid_payload(data,false){return Err(Error::Invalid);}
+    if !canonical(data,false){return Err(Error::Invalid);}
     data.as_slice()
    }
    Phase::Prepared|Phase::IntentLogged=>{
