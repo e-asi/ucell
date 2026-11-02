@@ -226,3 +226,10 @@
 - P1 runtime adds all-or-nothing `ActorRef::try_send_batch`, returning the original batch without copying after backpressure or shutdown. One lock and one scheduler admission token cover each successful batch.
 - P4 indexed selective mailbox adds atomic tagged batch enqueue and non-reserving headroom with checked sequence-range preflight. Global FIFO and per-tag FIFO remain invariant, including failed capacity checks.
 - Added dedicated backpressure specification and regression sources. Next: native event batch integration, high-performance I/O, typed Actor/FFI ABI, ownership regions and hot-upgrade coordination. Nothing was compiled, executed or benchmarked under the existing source-only constraint.
+
+
+### 2026-11-03 P0/P1/P4 source progress: declared result ownership and indexed selective mailboxes
+
+- P0 ownership call analysis now respects declared Copy/Owned return types for known local functions after specialization, including shallow all-Copy Option/Result, while unknown/native calls remain conservative Owned. Regression fixtures committed, not run.
+- P1/P4 selective mailbox changed to intrusive per-tag links stored within each message node, removing a separate VecDeque allocation per tag while maintaining global FIFO and per-tag FIFO in expected O(1) removals. Condvar wakeup moved after queue unlocking. Added model-based 6,000-step regression fixture.
+- NEXT: actual compiler/native tests and performance comparison are still required; further typed ownership, general ADT, scheduler and async IO/hot-upgrade integration remain outstanding.
