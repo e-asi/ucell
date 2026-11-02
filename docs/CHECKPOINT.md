@@ -607,3 +607,32 @@ regression **sources**, NOT a pass report.
 - This integration prevents known source-level enum-exhaustiveness
   and non-Copy move errors, but has **NOT** passed cargo check,
   llvm-as, runtime tests, CI, or platform tests.
+
+
+## 2026-11-02 P2/P3/P4: Actor checkpoint, memory, timer and shared table (SOURCE ONLY)
+
+- VersionedCell now exposes opaque, pinned per-Actor
+  `StateCheckpoint` values and `restore_after_upgrade` to roll back
+  exactly one version transition if the current revision is still
+  the expected successor. Every successful handler turn/migration
+  increments a nonwrapping revision; saturation rejects new writes.
+  Checkpoints carry a per-cell pointer-unique owner token to prevent
+  state from another Actor being restored.
+- Snapshot restore drops old code images outside the Actor state mutex.
+  Source regressions cover clean restore, stale revision after a
+  post-migration message, foreign-Actor checkpoint, and revision
+  exhaustion. This is NOT a global release transaction nor a
+  rollback of irreversible effects.
+- `ucell-memory::BufferPool` now tracks cached capacity in O(1)
+  instead of summing all pooled vectors on every return. Large
+  allocations and buffer zero-initialization occur after releasing
+  the shared pool mutex, reducing cross-Actor lock contention.
+- `ucell-timer` no longer joins its own worker when a callback owns
+  and shuts down the timer service. A source-level regression was
+  added for this lifecycle path.
+- `ucell-table::ShardedTable` uses a per-table seeded RandomState
+  for shard selection rather than unseeded DefaultHasher, and offers
+  `get_cloned` to read values without holding a shard lock while
+  downstream user code runs.
+- All tests and benchmark assertions above are source fixtures.
+  **No builds, cargo tests, LLVM validation or benchmarks were run.**
