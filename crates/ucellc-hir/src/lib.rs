@@ -216,8 +216,18 @@ impl Context<'_>{
      if !matches!(left.as_ref(),Expr::Variable(_)|Expr::Field{..}){
       self.diagnostics.push(err("InvalidAssignment","assignment target is not a place"));
      }
-     let lhs=self.resolve(left);let rhs=self.resolve(right);
-     if !compatible(&lhs,&rhs,right){self.diagnostics.push(err("TypeMismatch","incompatible assignment types"));}
+     let lhs=self.resolve(left);
+     // Assignment inherits its destination's concrete type, just like
+     // let/return/call arguments. Without this, a typed Option local
+     // rejects 'value = Some(3)' as an untyped constructor.
+     let rhs=self.resolve_expected(right,Some(&lhs));
+     if !compatible(&lhs,&rhs,right){
+      self.diagnostics.push(err("TypeMismatch","incompatible assignment types"));
+     }
+     if operator!="="&&!matches!(lhs,Ty::I64|Ty::U64){
+      self.diagnostics.push(err("CompoundAssignmentType",
+       "compound assignment is only supported for i64/u64"));
+     }
      return lhs;
     }
     let left_ty=self.resolve(left);let right_ty=self.resolve(right);
@@ -612,6 +622,28 @@ mod tests{
   assert!(diagnostics.iter().any(|d|d.code=="InvalidStateFieldId"));
   assert!(diagnostics.iter().any(|d|d.code=="InvalidHandlerId"));
   assert!(diagnostics.iter().any(|d|d.code=="InvalidUpgrade"));
+ }
+ #[test]
+ fn typed_sum_assignment_uses_lhs_context_and_checks_compound_ops(){
+  let valid=parse(r#"
+   fn main()->Option<i64>{
+    let count:i64=0;
+    let maybe:Option<i64>=None();
+    if true{count+=1;maybe=Some(count);}
+    else{count=2;maybe=None();}
+    return maybe;
+   }
+  "#).unwrap();
+  assert!(check(&valid).is_empty());
+  let invalid=parse(r#"
+   fn main()->Option<i64>{
+    let maybe:Option<i64>=None();
+    maybe+=Some(3);
+    return maybe;
+   }
+  "#).unwrap();
+  assert!(check(&invalid).iter().any(|d|
+   d.code=="CompoundAssignmentType"));
  }
  #[test]
  fn direct_sum_constructor_match_infers_only_declared_return_family(){
