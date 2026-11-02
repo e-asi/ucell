@@ -187,3 +187,50 @@ The `rotate_if_needed_managed` Host-polled threshold/savings guard
 avoids non-beneficial compaction loops; it neither deletes segments nor
 starts background automation. See `docs/durable-inbox-tail-recovery.md`.
 No runtime acceptance has been performed.
+
+
+## Same-PostgreSQL request-level idempotency (source-only)
+
+`PgAuthority::execute_once_sql(owner, key, release_id,
+request_fingerprint, effect)` runs the following operations
+inside one PostgreSQL transaction, holding the exact Actor-owner
+row lock for its entire duration:
+
+1. Verify the current owner epoch/token and server-clock lease.
+2. Look up `(actor_id, incarnation, request_id)` in the
+   **permanent** `ucell_actor_effect_once` table.
+3. On an existing entry, require the same release ID and fingerprint,
+   and return `SqlOnceResult::Replayed(original_response_bytes)`.
+   The business SQL callback is NOT invoked a second time.
+4. On a new entry, invoke the callback ONCE using only the supplied
+   transaction. Insert its bounded response, release and fingerprint
+   into the same transaction as the business SQL mutations.
+5. Recheck the lease at the commit boundary. Only a successful commit
+   returns `SqlOnceResult::Executed(original_response_bytes)`.
+
+The row is keyed by a stable Actor and request ID, **not** the
+owner epoch; a later legitimate higher-epoch owner can replay the
+original result after ambiguous acknowledgement without repeating
+the same-database side effect. A conflicting release/fingerprint is
+a hard `Error::Conflict`, never an overwrite or a second execution.
+
+Response bytes are bounded to 1 MiB. The source API deliberately
+does not erase idempotency records by age or by generation because
+losing that evidence would permit later duplicate execution.
+
+**Critical limitation:** this proves atomic once-per-key processing
+only for SQL inside that SAME PostgreSQL transaction, assuming
+a correctly durable, single-writer PostgreSQL authority. It does
+NOT provide exactly-once network I/O, payments, other databases,
+messages, local native callbacks or non-transactional operations.
+A stored result must not be sent to the client ahead of the
+transaction commit. On an ambiguous commit reply, the caller
+must retry the original exact request under an authorized owner
+and read the durable idempotency row, or preserve uncertainty.
+
+Production deployment still needs authenticated request identity,
+reconciliation of prior `IntentLogged` transitions, provider
+idempotency retention policy, and independent high-availability
+failure proofs. The ignored PostgreSQL integration fixture now
+includes same-request replay, cross-epoch replay, fingerprint
+conflict and lack of callback reexecution; it has NOT been run.
