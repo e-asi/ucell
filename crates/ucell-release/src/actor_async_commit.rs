@@ -57,15 +57,18 @@ enum Phase{
 pub struct AsyncCommitSession{
     actor:VersionedActorRef,
     ticket:StateTicket,
+    handler_id:u32,
     phase:Phase,
 }
 impl AsyncCommitSession{
     pub(crate) fn new(
-        actor:VersionedActorRef,ticket:StateTicket,session:AsyncSession
+        actor:VersionedActorRef,ticket:StateTicket,session:AsyncSession,
+        handler_id:u32
     )->Self{
-        Self{actor,ticket,phase:Phase::Running(session)}
+        Self{actor,ticket,handler_id,phase:Phase::Running(session)}
     }
     pub fn ticket(&self)->&StateTicket{&self.ticket}
+    pub fn handler_id(&self)->u32{self.handler_id}
     pub fn cancel(&self)->Result<(),AsyncCommitError>{
         match &self.phase{
             Phase::Running(session)=>session.cancel().map_err(AsyncCommitError::Native),
@@ -109,6 +112,9 @@ impl AsyncCommitSession{
     pub fn poll_with_patch(
         &mut self,plan:&AsyncStatePatchPlan,schema:&Schema
     )->Result<CommitProgress,AsyncCommitError>{
+        if self.handler_id==0||self.handler_id!=plan.message_id{
+            return Err(AsyncCommitError::Mapper(GuestError::StateConflict));
+        }
         self.poll_with(|ticket,result|{
             if ticket.actor_type_id!=plan.actor_type_id||
                 ticket.schema_version!=plan.schema_version{
@@ -233,7 +239,7 @@ mod tests{
         // without fabricating a native DLL. Only the mailbox half is
         // exercised here; the integration path uses AsyncSession.
         let mut session=AsyncCommitSession{
-            actor:actor.clone(),ticket:ticket.clone(),
+            actor:actor.clone(),ticket:ticket.clone(),handler_id:1,
             phase:Phase::Admission(Value::Record(BTreeMap::from([
                 (1,Value::I64(42))
             ]))),
@@ -267,7 +273,7 @@ mod tests{
             std::thread::yield_now();
         }
         let mut session=AsyncCommitSession{
-            actor:actor.clone(),ticket,
+            actor:actor.clone(),ticket,handler_id:1,
             phase:Phase::Admission(Value::Record(BTreeMap::from([
                 (1,Value::I64(999))
             ]))),
