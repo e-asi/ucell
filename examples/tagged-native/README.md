@@ -29,7 +29,7 @@ illustrates `Some/None` with a two-armed if and optional
 propagation.
 
 Limitations: one compiled unit must use tagged result functions
-exclusively; only synchronous scalar parameters, shallow
+exclusively; synchronous scalar or shallow tagged parameters, shallow
 `Option<scalar>` or `Result<scalar,scalar>`, explicit typed
 scalar locals, variant return, direct tagged calls, checked
 `+`, unary ops and exhaustive returning if. No nested sums,
