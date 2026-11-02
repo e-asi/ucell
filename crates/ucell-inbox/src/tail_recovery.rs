@@ -7,6 +7,8 @@ use super::{
 };
 
 const MAX_EXAMPLES:usize=64;
+/// Never allocate unbounded operator approval data for a 64 MiB log.
+pub const MAX_REVIEW_RECORDS:usize=256;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum TailStatus{
  /// Full local log agrees with the independent exact head.
@@ -25,6 +27,9 @@ pub struct TailTransition{
  pub sequence:u64,
  pub key:RequestKey,
  pub phase:Phase,
+ /// Original hash-chain tip for this exact record: auditors can
+ /// correlate provider evidence without exposing request payloads.
+ pub record_tip:[u8;32],
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct TailAudit{
@@ -35,6 +40,17 @@ pub struct TailAudit{
  /// Only the first bounded set of transitions, ordered by sequence.
  /// These are forensic evidence, NOT authorization to re-execute.
  pub examples:Vec<TailTransition>,
+ /// Complete ordered list ONLY when `unanchored_records<=256`.
+ /// Otherwise this is a prefix, and batch adoption MUST reject.
+ pub review:Vec<TailTransition>,
+}
+impl TailAudit{
+ pub fn review_complete(&self)->bool{
+  self.status==TailStatus::UnanchoredTail&&
+   self.unanchored_records>0&&
+   self.unanchored_records<=MAX_REVIEW_RECORDS&&
+   self.review.len()==self.unanchored_records
+ }
 }
 pub(super) fn audit(bytes:&[u8],active:&ActiveSegment)->Result<TailAudit,Error>{
  active.validate()?;
@@ -56,6 +72,7 @@ pub(super) fn audit(bytes:&[u8],active:&ActiveSegment)->Result<TailAudit,Error>{
  };
  let mut prefix=if sequence==expected.sequence{Some(tip)}else{None};
  let mut tail=Vec::new();
+ let mut review=Vec::new();
  let mut remaining=0usize;
  while position<bytes.len(){
   let end_fixed=position.checked_add(FIXED).ok_or(Error::Corrupt)?;
@@ -92,8 +109,14 @@ pub(super) fn audit(bytes:&[u8],active:&ActiveSegment)->Result<TailAudit,Error>{
   if seq==expected.sequence{prefix=Some(next);}
   if seq>expected.sequence{
    remaining=remaining.checked_add(1).ok_or(Error::Capacity)?;
+   let transition=TailTransition{
+    sequence:seq,key,phase,record_tip:next
+   };
    if tail.len()<MAX_EXAMPLES{
-    tail.push(TailTransition{sequence:seq,key,phase});
+    tail.push(transition);
+   }
+   if review.len()<MAX_REVIEW_RECORDS{
+    review.push(transition);
    }
   }
   sequence=seq;tip=next;position=record_end;
@@ -110,6 +133,6 @@ pub(super) fn audit(bytes:&[u8],active:&ActiveSegment)->Result<TailAudit,Error>{
  };
  Ok(TailAudit{
   expected,local,status,
-  unanchored_records:remaining,examples:tail
+  unanchored_records:remaining,examples:tail,review
  })
 }
