@@ -346,7 +346,9 @@ pub fn emit_ir(program:&Program)->Result<String>{
  let tagged=program.items.iter().any(|item|matches!(item,
   ucellc_parser::Item::Function(function) if
    function.output.as_ref().is_some_and(|ty|
-    matches!(ty.name.as_str(),"Option"|"Result"))
+    matches!(ty.name.as_str(),"Option"|"Result"))||
+   function.params.iter().any(|p|
+    matches!(p.ty.name.as_str(),"Option"|"Result"))
  ));
  if tagged{
   return tagged_llvm::emit_ir(program);
