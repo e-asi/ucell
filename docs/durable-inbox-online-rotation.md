@@ -193,3 +193,26 @@ network Actor service tests, and multi-owner split-brain proof.
 This document is an implementation milestone, **not a declaration
 that distributed exactly-once execution or near-zero-pause hot
 compaction has been solved**.
+
+
+## 6. Recovery race hardening (source milestone)
+
+`open_latest_from_authority` now double-checks the independently
+selected full `ActiveSegment` record: once before filesystem open and
+again **after** reading and locking the journal, before enabling the
+owner fence. A same-epoch transition to a newer generation during
+disk parsing is rejected rather than serving the obsolete segment.
+A missing authority-selected path is NEVER created as a blank log.
+
+Generation 1 may explicitly designate a pre-checkpoint legacy
+`UCELINBX` file with all-zero `CheckpointAnchor`, provided the
+**external** authority supplies its owning epoch and monotonic
+rollback floor (and optionally an exact final chain head).
+Only generation 1 supports this marker; generation 2+ must use an
+anchored `UCELSNAP` checkpoint. This is not a general fallback
+for corrupt snapshot files.
+
+Source fixtures cover missing legacy path refusal, externally
+selected legacy replay and exact head, and same-epoch generation
+change during recovery. These fixtures remain unexecuted.
+
