@@ -412,6 +412,64 @@ mod tests{
   supervisor.shutdown();
  }
  #[test]
+ fn rolling_restart_waits_for_all_old_handlers_before_any_publication(){
+  use std::sync::mpsc;
+  let runtime=Runtime::new(2,1).unwrap();
+  let mut sup=Supervisor::with_strategy(
+   &runtime,4,Duration::from_secs(10),RestartStrategy::OneForAll
+  );
+  let (started_a,rx_a)=mpsc::channel();
+  let (release_a_tx,release_a_rx)=mpsc::channel();
+  let blocked_a=Arc::new(std::sync::Mutex::new(release_a_rx));
+  let a=sup.add(4,move||{
+   let signal=started_a.clone();
+   let blocked=Arc::clone(&blocked_a);
+   move|_:(),_:&ActorContext|{
+    signal.send(()).unwrap();
+    blocked.lock().unwrap().recv().unwrap();
+    ActorDecision::Continue
+   }
+  }).unwrap();
+  let (started_b,rx_b)=mpsc::channel();
+  let (release_b_tx,release_b_rx)=mpsc::channel();
+  let blocked_b=Arc::new(std::sync::Mutex::new(release_b_rx));
+  let b=sup.add(4,move||{
+   let signal=started_b.clone();
+   let blocked=Arc::clone(&blocked_b);
+   move|_:(),_:&ActorContext|{
+    signal.send(()).unwrap();
+    blocked.lock().unwrap().recv().unwrap();
+    ActorDecision::Continue
+   }
+  }).unwrap();
+  a.try_send(()).unwrap();
+  b.try_send(()).unwrap();
+  rx_a.recv_timeout(Duration::from_secs(3)).unwrap();
+  rx_b.recv_timeout(Duration::from_secs(3)).unwrap();
+  let old_a=a.id();
+  let old_b=b.id();
+  assert_eq!(sup.request_rolling_restart(),Ok(2));
+  release_a_tx.send(()).unwrap();
+  let deadline=Instant::now()+Duration::from_secs(3);
+  while !a.0.read().unwrap().is_quiescent(){
+   assert!(Instant::now()<deadline);
+   thread::yield_now();
+  }
+  assert_eq!(sup.poll(),Ok(0));
+  assert_eq!(a.id(),old_a);
+  assert_eq!(b.id(),old_b,
+   "still-running sibling must block ALL replacement publications");
+  release_b_tx.send(()).unwrap();
+  let deadline=Instant::now()+Duration::from_secs(4);
+  while sup.poll().unwrap()==0{
+   assert!(Instant::now()<deadline);
+   thread::yield_now();
+  }
+  assert_ne!(a.id(),old_a);
+  assert_ne!(b.id(),old_b);
+  sup.shutdown();
+ }
+ #[test]
  fn rolling_restart_drains_existing_messages_before_address_swap(){
   use std::sync::mpsc;
   let runtime=Runtime::new(2,1).unwrap();
