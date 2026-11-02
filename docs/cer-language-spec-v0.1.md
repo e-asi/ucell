@@ -324,3 +324,70 @@ production Actor mailbox admission ordering or rollback floors.
 The hybrid LLVM Actor generator has not yet adopted this patch
 profile. No code or tests have been executed in this session.
 
+
+
+## Signed conditional post-await CAS — limited v2 profile (source only)
+
+The native `.cer` LLVM Actor compiler can now extract TWO
+equivalent, bounded scalar state-update branches, guarded exclusively
+by the final async **bool result**:
+
+```cer
+actor Bank {
+    state { @id(1) balance: u64 = 10 }
+
+    async on @id(4) Credit(amount: u64) -> bool {
+        let approved: bool = await authorize(amount);
+        if approved {
+            state.balance += 10;
+        } else {
+            state.balance += 1;
+        }
+        return approved;
+    }
+}
+```
+
+An exhaustive `match approved { true => {...}, false => {...} }`
+has the same semantics. Both arms MUST write identical ordered
+field IDs with identical operators (`=`, `+=`, `-=`) using
+literal scalar constants of the required types. The decision must
+be the final returned bool variable, and a top-level await must
+have happened earlier. More complex guards, one-sided writes,
+nonconstant operands, extra awaits, branches that update different
+fields, and native/borrowed state references fail closed.
+
+The compiler strips only validated mutation code from GuestAsyncV1.
+The exact final bool result selects the signed v2
+`PatchInput::SelectBool { when_true, when_false }` operand inside
+the Host's canonical candidate mapper. All state remains read-only
+to the guest until the original StateTicket mailbox CAS succeeds;
+a stale revision or code migration causes StateConflict, never
+implicit Effect reexecution. Legacy v1 unconditional patch blobs
+remain valid and canonical.
+
+### Hybrid sync+async Actor release
+
+`ucellc-actor::hybrid_llvm` now collects patch plans from up to
+64 native asynchronous handlers inside one CodeImage and emits a
+canonical, sorted `AsyncStatePatchDirectory` blob. The CLI writes
+`actor-async-patches.bin` for packaging as
+`metadata/actor-async-patches.bin` inside the SIGNED ARB.
+Standalone async Actor emits `actor-async-patch.bin` as before.
+
+`ReleaseManager::prepare` validates patch metadata ONLY from
+the Ed25519-verified bundle, checks each patch's Actor state schema,
+and verifies EVERY patched message ID exists in the same signed
+`AsyncActorDirectory`. It rejects both single and multi patch
+metadata entries appearing at once, duplicate/out-of-order IDs,
+unknown handlers, wrong field types, incompatible result types
+and unsigned source sidecars. Read-only async handlers require no
+state patch entry. `signed_async_state_patch` selects by the
+original source handler ID; `AsyncCommitSession` verifies that
+ID before original-ticket mailbox CAS.
+
+**Status:** source-only implementation and added tests, uncompiled,
+unexecuted and not released. Actual automatic ARB packager
+inclusion, cross-platform native generation, signed multi-handler
+Effect integration, complex nested CFG transactions and crash/lease
+acceptance remain OPEN.
