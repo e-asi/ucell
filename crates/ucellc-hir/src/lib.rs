@@ -1,6 +1,6 @@
 //! Early semantic checking. Not yet full ownership/effect/borrow checking.
 use std::collections::{HashMap,HashSet};
-use ucellc_parser::{Actor,Expr,Function,Item,Program,Statement,Type};
+use ucellc_parser::{Actor,Expr,Function,Item,Program,Statement,Type,Pattern};
 
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub enum Ty{I64,U64,Bool,String,Unit,Other(String)}
@@ -188,6 +188,53 @@ impl Context<'_>{
     for s in body{self.stmt(s);}
     self.locals=original;
    }
+   Statement::Match{scrutinee,arms}=>{
+    let scrutinee_ty=self.resolve(scrutinee);
+    let mut bool_seen=HashSet::new();
+    let mut integers=HashSet::new();
+    let mut wildcard=false;
+    let original=self.locals.clone();
+    for (index,arm) in arms.iter().enumerate(){
+     if wildcard{
+      self.diagnostics.push(err("UnreachablePattern",
+       format!("match arm {index} follows wildcard")));
+     }
+     match arm.pattern{
+      Pattern::Wildcard=>{
+       wildcard=true;
+      }
+      Pattern::Bool(value)=>{
+       if scrutinee_ty!=Ty::Bool{
+        self.diagnostics.push(err("PatternTypeMismatch",
+         format!("boolean pattern for {scrutinee_ty:?}")));
+       }
+       if !bool_seen.insert(value){
+        self.diagnostics.push(err("UnreachablePattern",
+         format!("duplicate boolean pattern {value}")));
+       }
+      }
+      Pattern::Integer(value)=>{
+       if !matches!(scrutinee_ty,Ty::I64|Ty::U64)||
+        (scrutinee_ty==Ty::U64&&value<0){
+        self.diagnostics.push(err("PatternTypeMismatch",
+         format!("integer pattern {value} for {scrutinee_ty:?}")));
+       }
+       if !integers.insert(value){
+        self.diagnostics.push(err("UnreachablePattern",
+         format!("duplicate integer pattern {value}")));
+       }
+      }
+     }
+     self.locals=original.clone();
+     for stmt in &arm.body{self.stmt(stmt);}
+     self.locals=original.clone();
+    }
+    if !wildcard&&!(scrutinee_ty==Ty::Bool&&bool_seen.len()==2){
+     self.diagnostics.push(err("NonExhaustiveMatch",
+      "integer match requires _, boolean match requires true and false or _"));
+    }
+   }
+
   }
  }
 }
@@ -259,6 +306,17 @@ mod tests{
  fn allows_u64_arithmetic_with_unsigned_literal(){
   let ast=parse("actor Account { state { @id(1) balance:u64 = 50 } on @id(1) Add(delta:u64)->u64 { state.balance += 1; state.balance += delta; return state.balance; } }").unwrap();
   assert!(check(&ast).is_empty());
+ }
+ #[test]
+ fn match_exhaustiveness_type_and_unreachable_diagnostics(){
+  let good=parse("fn choose(v:bool)->i64 { match v { true => { return 1; }, false => { return 2; } } }").unwrap();
+  assert!(check(&good).is_empty());
+  let incomplete=parse("fn choose(v:i64) { match v { 1 => { return; } } }").unwrap();
+  assert!(check(&incomplete).iter().any(|d|d.code=="NonExhaustiveMatch"));
+  let duplicate=parse("fn choose(v:bool) { match v { true => { return; }, true => { return; }, _ => { return; } } }").unwrap();
+  assert!(check(&duplicate).iter().any(|d|d.code=="UnreachablePattern"));
+  let mismatch=parse("fn choose(v:u64) { match v { -1 => { return; }, _ => { return; } } }").unwrap();
+  assert!(check(&mismatch).iter().any(|d|d.code=="PatternTypeMismatch"));
  }
  #[test]
  fn rejects_type_error(){
