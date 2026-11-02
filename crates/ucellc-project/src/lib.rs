@@ -357,6 +357,20 @@ mod tests{
   fs::remove_dir_all(root).unwrap();
  }
  #[test]
+ fn imported_void_function_is_a_typed_statement_call(){
+  let root=folder();
+  write(&root,"app.util",
+   "module app.util; pub fn ping(x:i64){let copied:i64=x;}");
+  write(&root,"app.main",
+   "module app.main; import app.util; \
+    fn main()->i64{ping(8);return 0;}");
+  let linked=load(&root,"app.main").unwrap();
+  let ir=ucellc_llvm::emit_ir(&linked).unwrap();
+  assert!(ir.contains("define void @ucell___ucell_mod_3_app_4_util__ping"));
+  assert!(ir.contains("call void @ucell___ucell_mod_3_app_4_util__ping"));
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
  fn module_mangling_disambiguates_dotted_and_underscored_paths(){
   let root=folder();
   write(&root,"app.math",
