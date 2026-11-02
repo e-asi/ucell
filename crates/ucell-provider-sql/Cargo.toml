@@ -1,0 +1,12 @@
+[package]
+name = "ucell-provider-sql"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ucell-release = { path = "../ucell-release" }
+ucell-postgres-authority = { path = "../ucell-postgres-authority" }
+ucell-inbox = { path = "../ucell-inbox" }
+ucell-wire = { path = "../ucell-wire" }
+sha2 = "0.10"
