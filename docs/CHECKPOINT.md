@@ -682,3 +682,11 @@ regression **sources**, NOT a pass report.
 - `ucellc-mir/tagged`: a second forward-CFG dataflow verifier now requires every `Op::Payload` to be dominated by a verified matching sum tag, either a known `Op::Make` or an `Op::IsTag` branch. Edge facts for Option/Result (exactly two tag alternatives) are intersected across all incoming CFG paths. Forged unguarded payloads and ambiguous merge-path extraction reject instead of reaching LLVM. This is a narrow shallow sum profile, not arbitrary nested ADT or Phi.
 - `ucell-code-lifetime`: source regression ensures activation returns `EpochExhausted` without modifying the active publication when the nonwrapping epoch is saturated.
 - All source changes remain on `feature/runtime-s0`. No build, cargo check/test, LLVM verification, native execution, CI or benchmark was performed, per the existing source-only development convention. Validation is an outstanding task.
+
+
+## 2026-11-02 scheduler Runnable panic isolation (SOURCE ONLY)
+
+- `ucell-scheduler::worker_loop` wraps each Runnable turn in `catch_unwind`; one Rust-panic task is discarded without killing its scheduler worker and reducing available execution threads.
+- Native guest panic payload destructors are dropped outside injector, admission and worker-thread mutexes, while retaining the current Runnable Arc until the payload is disposed.
+- Added a regression fixture where panic payload destructor re-enters the scheduler injector and enqueues more work. It must finish on the same surviving worker after the original panic.
+- This is not hard CPU preemption and cannot isolate process abort, segfault or native UB. A user-defined Runnable that panics while holding its own scheduling token may still need higher-level supervision; `ActorTask` already handles its own handler termination. No test has been run.
