@@ -133,6 +133,12 @@ fn resolve(
  if name.is_empty(){return fail("empty function reference");}
  if name.len()==1{
   let function=&name[0];
+  // These four are type-directed built-in tagged constructors, NOT
+  // user functions or imported module symbols. Keep their exact
+  // spelling for HIR and tagged native MIR after module linking.
+  if matches!(function.as_str(),"Some"|"None"|"Ok"|"Err"){
+   return Ok(function.clone());
+  }
   if let Some(found)=exports.get(&module.name)
    .and_then(|table|table.get(function)){
    return Ok(found.symbol.clone());
@@ -347,6 +353,9 @@ pub fn load(root:&Path,entry:&str)->Result<Program>{
    if function.name.starts_with("__ucell_mod_"){
     return fail("module function uses reserved linker prefix");
    }
+   if matches!(function.name.as_str(),"Some"|"None"|"Ok"|"Err"){
+    return fail("tagged variant constructors are reserved compiler names");
+   }
    if table.contains_key(&function.name){
     return fail(format!("duplicate function in {}",module.name));
    }
@@ -470,6 +479,21 @@ mod tests{
   write(&root,"app.a",
    "module app.a; import app.b; import app.c; fn main()->i64{return same();}");
   assert!(load(&root,"app.a").is_err());
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn tagged_constructors_are_not_resolved_as_imported_functions(){
+  let root=folder();
+  write(&root,"app.main",
+   "module app.main; fn main()->Option<i64>{return Some(7);}");
+  let linked=load(&root,"app.main").unwrap();
+  let ir=ucellc_llvm::emit_ir(&linked).unwrap();
+  assert!(ir.contains("insertvalue { i8, i64 }"));
+  write(&root,"app.main",
+   "module app.main; fn Some(v:i64)->Option<i64>{return None();} \
+    fn main()->Option<i64>{return Some(7);}");
+  assert!(load(&root,"app.main").is_err(),
+   "reserved constructors cannot be shadowed by project exports");
   fs::remove_dir_all(root).unwrap();
  }
  #[test]
