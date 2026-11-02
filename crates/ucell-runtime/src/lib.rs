@@ -76,6 +76,7 @@ pub struct ActorStatus {
     pub pending: usize,
     pub scheduled: bool,
     pub closed: bool,
+    pub drain_requested: bool,
     pub processed: u64,
     pub stop_reason: Option<StopReason>,
 }
@@ -139,6 +140,8 @@ struct MailboxState<M> {
     stop_reason: Option<StopReason>,
     // Set together with dequeue, cleared together with handler outcome.
     running: bool,
+    /// Stop new ingress but allow queued messages to finish.
+    drain_requested: bool,
     exit_published: bool,
     // Exit must await all native destructor/drop paths, not only handler.
     draining: usize,
@@ -334,6 +337,10 @@ where
                         }
                     }
                 }
+                if state.drain_requested&&!state.closed&&state.messages.is_empty(){
+                    state.closed=true;
+                    state.stop_reason=Some(StopReason::ExplicitClose);
+                }
                 let abandoned = if state.closed {
                     state.scheduled = false;
                     state.draining+=1;
@@ -459,6 +466,7 @@ impl<M: Send + 'static> ActorRef<M> {
             pending: state.messages.len(),
             scheduled: state.scheduled,
             closed: state.closed,
+            drain_requested: state.drain_requested,
             processed: state.processed,
             stop_reason: state.stop_reason,
         }
@@ -470,9 +478,30 @@ impl<M: Send + 'static> ActorRef<M> {
     pub fn available_capacity(&self)->usize{
         if self.scheduler.is_stopped(){return 0;}
         let state=lock(&self.mailbox.state);
-        if state.closed{0}else{
+        if state.closed||state.drain_requested{0}else{
             self.mailbox.capacity.saturating_sub(state.messages.len())
         }
+    }
+    /// Stop new ingress but run all messages already queued before
+    /// publishing the one-shot ExplicitClose event.
+    /// This is a cooperative quiescence boundary, not CPU preemption:
+    /// an in-flight blocking handler must still return.
+    ///
+    /// Returns true only for the first graceful drain request.
+    pub fn close_after_drain(&self)->bool{
+        let notices={
+            let mut state=lock(&self.mailbox.state);
+            if state.closed||state.drain_requested{return false;}
+            state.drain_requested=true;
+            if !state.running&&state.messages.is_empty(){
+                state.closed=true;
+                state.scheduled=false;
+                state.stop_reason=Some(StopReason::ExplicitClose);
+                take_exit_watchers(&mut state,self.id)
+            }else{None}
+        };
+        publish_exit(notices); // callbacks may re-enter; no lock held
+        true
     }
     /// Explicitly close this Actor's message ingress and discard queued
     /// messages. The already executing handler (if any) is NOT interrupted.
@@ -487,7 +516,9 @@ impl<M: Send + 'static> ActorRef<M> {
             return Err(SendError::RuntimeStopped(message));
         }
         let mut state = lock(&self.mailbox.state);
-        if state.closed { return Err(SendError::Closed(message)); }
+        if state.closed||state.drain_requested{
+            return Err(SendError::Closed(message));
+        }
         if state.messages.len() >= self.mailbox.capacity {
             return Err(SendError::Full(message));
         }
@@ -517,7 +548,7 @@ impl<M: Send + 'static> ActorRef<M> {
             return Err(SendBatchError::RuntimeStopped(messages));
         }
         let mut state=lock(&self.mailbox.state);
-        if state.closed{
+        if state.closed||state.drain_requested{
             return Err(SendBatchError::Closed(messages));
         }
         // Use subtraction, never pending+count: attacker-chosen batch
@@ -567,6 +598,7 @@ impl Runtime {
                 processed: 0,
                 stop_reason: None,
                 running: false,
+                drain_requested: false,
                 exit_published: false,
                 draining: 0,
                 watchers: Vec::new(),
