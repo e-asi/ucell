@@ -70,3 +70,17 @@ No PostgreSQL dependency reintroduced; no compile, test, CI, native execution or
   provisional LLVM symbol ABI. All native identities are still
   experimental, not released.
 - No build, test, CI, runtime or benchmark executed. No SQL changes.
+
+
+## P0 incremental: intrinsic generic constraints (source only)
+
+- Parser now retains `type_bounds` paired with `type_params`.
+  Monomorphization enforces `Scalar`, `Integer`, or `Bool`
+  on every actual scalar specialization, and rejects unknown
+  bounds even on unused generic templates. Native Actor lowering
+  carries empty type-bound metadata for generated non-generic
+  functions. LLVM source tests include positive integer
+  instantiation and rejection of bool for `Integer`.
+- User-defined trait resolution, generic aggregate ABI, exception
+  propagation and full `Result/Option` HIR/MIR/LLVM remain open.
+  Nothing was compiled or executed.
