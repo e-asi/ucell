@@ -112,7 +112,16 @@ type Exports=HashMap<String,HashMap<String,Export>>;
 fn mangle(module:&str,function:&str,entry:&str)->Result<String>{
  if !valid_segment(function){return fail("module function needs ASCII LLVM-safe name");}
  if module==entry&&function=="main"{return Ok("main".into());}
- Ok(format!("__ucell_mod_{}__{function}",module.replace('.',"__")))
+ // Reversible LENGTH-prefixed segments avoid ambiguous mangling:
+ // app.math vs app__math must never map to the same ABI symbol.
+ let mut encoded=String::new();
+ for segment in module.split('.'){
+  encoded.push_str(&segment.len().to_string());
+  encoded.push('_');
+  encoded.push_str(segment);
+  encoded.push('_');
+ }
+ Ok(format!("__ucell_mod_{encoded}_{function}"))
 }
 fn resolve(
  module:&Module,entry:&str,exports:&Exports,
@@ -343,8 +352,24 @@ mod tests{
   assert_eq!(project.items.len(),2);
   assert!(project.imports.is_empty());
   let ir=ucellc_llvm::emit_ir(&project).unwrap();
-  assert!(ir.contains("define i64 @ucell___ucell_mod_app__math__twice"));
-  assert!(ir.contains("call i64 @ucell___ucell_mod_app__math__twice"));
+  assert!(ir.contains("define i64 @ucell___ucell_mod_3_app_4_math__twice"));
+  assert!(ir.contains("call i64 @ucell___ucell_mod_3_app_4_math__twice"));
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn module_mangling_disambiguates_dotted_and_underscored_paths(){
+  let root=folder();
+  write(&root,"app.math",
+   "module app.math; pub fn f(x:i64)->i64{return x+1;}");
+  write(&root,"app__math",
+   "module app__math; pub fn f(x:i64)->i64{return x+2;}");
+  write(&root,"app.main",
+   "module app.main; import app.math; import app__math; \
+    fn main()->i64{return app.math.f(2)+app__math.f(3);}");
+  let linked=load(&root,"app.main").unwrap();
+  let llvm=ucellc_llvm::emit_ir(&linked).unwrap();
+  assert!(llvm.contains("@ucell___ucell_mod_3_app_4_math__f"));
+  assert!(llvm.contains("@ucell___ucell_mod_9_app__math__f"));
   fs::remove_dir_all(root).unwrap();
  }
  #[test]
@@ -357,10 +382,10 @@ mod tests{
   let linked=load(&root,"app.main").unwrap();
   let ir=ucellc_llvm::emit_ir(&linked).unwrap();
   assert!(ir.contains(
-   "define i64 @ucell___ucell_mono___ucell_mod_app__util__id__i64"
+   "define i64 @ucell___ucell_mono___ucell_mod_3_app_4_util__id__i64"
   ));
   assert!(ir.contains(
-   "call i64 @ucell___ucell_mono___ucell_mod_app__util__id__i64"
+   "call i64 @ucell___ucell_mono___ucell_mod_3_app_4_util__id__i64"
   ));
   fs::remove_dir_all(root).unwrap();
  }
