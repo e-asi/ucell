@@ -101,7 +101,16 @@ impl DurableInbox{
  pub fn open_checkpoint(
   path:&Path,trusted:CheckpointAnchor
  )->Result<Self,Error>{
-  Self::open_internal(path,trusted.source_sequence,Some(trusted))
+  Self::open_checkpoint_with_floor(path,trusted,trusted.source_sequence)
+ }
+ /// After cutover an independent high-water mark must continue to
+ /// advance on every fsync-backed transaction. A valid checkpoint
+ /// anchor alone cannot detect rollback of later appended records.
+ pub fn open_checkpoint_with_floor(
+  path:&Path,trusted:CheckpointAnchor,min_sequence:u64
+ )->Result<Self,Error>{
+  if min_sequence<trusted.source_sequence{return Err(Error::Rollback);}
+  Self::open_internal(path,min_sequence,Some(trusted))
  }
  fn open_internal(
   path:&Path,min_sequence:u64,anchor:Option<CheckpointAnchor>
@@ -597,6 +606,16 @@ mod tests{
   assert_eq!(resumed.sequence(),old_sequence+1);
   assert_eq!(resumed.entry_count(),4);
   drop(resumed);
+  assert!(matches!(
+   DurableInbox::open_checkpoint_with_floor(
+    &destination,trusted,old_sequence+2
+   ),Err(Error::Rollback)
+  ));
+  let validated=DurableInbox::open_checkpoint_with_floor(
+   &destination,trusted,old_sequence+1
+  ).unwrap();
+  assert_eq!(validated.entry_count(),4);
+  drop(validated);
   // The original has NEVER been replaced or truncated: an explicit
   // operator rollback policy can inspect it, subject to external floors.
   let old=DurableInbox::open_with_floor(&source,old_sequence).unwrap();
