@@ -226,6 +226,38 @@ impl Lower<'_>{
     else{self.op(Op::Neg{dest,value:operand});}
     dest
    }
+   Expr::Binary{operator,left,right} if operator=="&&"||operator=="||"=>{
+    // Preserve short-circuit semantics, even when the RHS contains a
+    // function call or Result propagation. The RHS is evaluated on
+    // exactly one edge; a typed bool Phi joins both live paths.
+    let lhs=self.scalar_expr(left,Some(Scalar::Bool))?;
+    let evaluate=self.block();
+    let skip=self.block();
+    let (yes,no)=if operator=="&&"{
+     (evaluate,skip)
+    }else{
+     (skip,evaluate)
+    };
+    self.exit(Exit::Branch{cond:lhs,yes,no})?;
+    self.current=skip;
+    let constant=self.reg(Kind::Scalar(Scalar::Bool));
+    self.op(Op::ConstBool{dest:constant,value:operator=="||"});
+    let skipped_end=self.current;
+    self.current=evaluate;
+    let rhs=self.scalar_expr(right,Some(Scalar::Bool))?;
+    let evaluated_end=self.current;
+    let join=self.block();
+    self.current=skipped_end;
+    self.exit(Exit::Jump(join))?;
+    self.current=evaluated_end;
+    self.exit(Exit::Jump(join))?;
+    self.current=join;
+    let dest=self.reg(Kind::Scalar(Scalar::Bool));
+    self.op(Op::Phi{dest,sources:vec![
+     (skipped_end,constant),(evaluated_end,rhs),
+    ]});
+    dest
+   }
    Expr::Binary{operator,left,right} if
     matches!(operator.as_str(),
      "+"|"-"|"*"|"/"|"%"|"=="|"!="|"<"|"<="|">"|">=")=>{
@@ -1141,6 +1173,40 @@ mod tests{
   let functions=lower(&ast).unwrap();
   assert!(!functions[0].blocks.iter().flat_map(|b|&b.operations)
    .any(|op|matches!(op,Op::Phi{..})));
+ }
+ #[test]
+ fn logical_and_or_lower_into_short_circuit_branches_and_typed_phi(){
+  let ast=parse(r#"
+   fn touch()->bool{return true;}
+   fn both(flag:bool)->bool{return flag&&touch();}
+   fn either(flag:bool)->bool{return flag||touch();}
+  "#).unwrap();
+  let functions=lower(&ast).unwrap();
+  for f in functions.iter().filter(|f|f.name!="touch"){
+   assert_eq!(f.blocks.iter().flat_map(|b|&b.operations)
+    .filter(|op|matches!(op,Op::Phi{..})).count(),1);
+   assert_eq!(f.blocks.iter().flat_map(|b|&b.operations)
+    .filter(|op|matches!(op,Op::Call{name,..} if name=="touch")).count(),1);
+   assert!(f.blocks.iter().any(|b|matches!(b.exit,Some(Exit::Branch{..}))));
+  }
+ }
+ #[test]
+ fn nested_logical_expressions_remain_ssa_valid(){
+  let ast=parse(r#"
+   fn main()->bool{
+    return (true||false)&&(false||true)&&!false;
+   }
+  "#).unwrap();
+  assert!(lower(&ast).is_ok());
+ }
+ #[test]
+ fn short_circuit_rejects_nonboolean_operands(){
+  for src in [
+   "fn main()->bool{return 1&&true;}",
+   "fn main()->bool{return false||5;}"
+  ]{
+   assert!(lower(&parse(src).unwrap()).is_err());
+  }
  }
  #[test]
  fn phi_register_allocation_is_deterministic_across_hashmap_seeds(){
