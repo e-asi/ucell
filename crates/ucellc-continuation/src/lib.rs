@@ -57,6 +57,7 @@ fn contains_await(statement:&Statement)->bool{
    then_body.iter().any(contains_await)||else_body.iter().any(contains_await),
   Statement::While{condition,body}=>has_await(condition)||
    body.iter().any(contains_await),
+  Statement::Break|Statement::Continue=>false,
   Statement::Match{scrutinee,arms}=>has_await(scrutinee)||
    arms.iter().any(|arm|arm.body.iter().any(contains_await)),
  }
@@ -272,6 +273,8 @@ pub fn fingerprint(plan:&ContinuationPlan)->Result<[u8;32]>{
      hash.update([7]);expression(hash,condition,depth+1)?;
      statements(hash,body,depth+1)?;
     }
+    Statement::Break=>hash.update([9]),
+    Statement::Continue=>hash.update([10]),
     Statement::Match{scrutinee,arms}=>{
      hash.update([8]);expression(hash,scrutinee,depth+1)?;
      count(hash,arms.len())?;
