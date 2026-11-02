@@ -224,6 +224,32 @@ mod tests{
   assert_eq!(scheduler.active(),0);
  }
  #[test]
+ fn capacity_and_cross_authority_registration_fail_closed(){
+  let authority=Arc::new(MockAuthority{
+   revoked:AtomicBool::new(false),renewals:AtomicU64::new(0)
+  });
+  let unrelated=Arc::new(MockAuthority{
+   revoked:AtomicBool::new(false),renewals:AtomicU64::new(0)
+  });
+  let scheduler=SharedLeaseScheduler::new(authority.clone(),1).unwrap();
+  let foreign=lease(unrelated,owner(1));
+  assert_eq!(scheduler.register(foreign),
+   Err(ScheduleError::WrongAuthority));
+  let first=lease(authority.clone(),owner(1));
+  scheduler.register(first.clone()).unwrap();
+  assert_eq!(scheduler.register(lease(authority.clone(),owner(2))),
+   Err(ScheduleError::Capacity));
+  assert!(!scheduler.retire(owner(2)));
+  assert!(!scheduler.retire(OwnerEpoch{
+   epoch:2,..owner(1)
+  }));
+  assert_eq!(scheduler.active(),1);
+  assert!(scheduler.retire(owner(1)));
+  assert!(first.is_fenced());
+  assert_eq!(scheduler.poll(100),Vec::new());
+  assert_eq!(scheduler.active(),0);
+ }
+ #[test]
  fn owner_failure_is_terminal_and_invalid_registry_is_rejected(){
   let authority=Arc::new(MockAuthority{
    revoked:AtomicBool::new(false),renewals:AtomicU64::new(0)
