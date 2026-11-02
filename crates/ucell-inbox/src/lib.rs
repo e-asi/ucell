@@ -610,6 +610,13 @@ impl DurableInbox{
   self.check_owner(&mut journal,None)?;
   Ok(journal.path.clone())
  }
+ /// Return the owner identity attached to this journal. This is
+ /// metadata, NOT evidence that its lease remains valid. Every
+ /// irreversible external Effect must independently present and
+ /// validate this epoch at the provider commit boundary.
+ pub fn owner_epoch(&self)->Option<OwnerEpoch>{
+  self.owner_fence.as_ref().map(|fence|fence.owner)
+ }
  /// Guarded threshold check. Calling rotate_online under high load
  /// pauses journal operations at its mutex; it is not a lock-free
  /// snapshot or a no-pause online compactor.
