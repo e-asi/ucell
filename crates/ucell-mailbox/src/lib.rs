@@ -23,6 +23,16 @@ pub enum SendBatchError<M>{
  Closed(Vec<(Tag,M)>),
  SequenceExhausted(Vec<(Tag,M)>),
 }
+/// Atomic pending-message migration between same-type mailboxes.
+/// No messages or native pins are taken on any failure.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum HandoffError {
+ SameMailbox,
+ DestinationClosed,
+ DestinationFull,
+ SequenceExhausted,
+ Allocation,
+}
 impl<M> SendBatchError<M>{
  pub fn into_messages(self)->Vec<(Tag,M)>{
   match self{
@@ -237,6 +247,69 @@ impl<M> TaggedMailbox<M>{
   self.wake.notify_all();
   Ok(())
  }
+ /// Transfer ALL pending messages from this mailbox into another
+ /// mailbox of the same type. This is intended for a same-process
+ /// Actor restart or versioned-message-queue handoff.
+ ///
+ /// Two mutexes are always acquired in address order, preventing
+ /// simultaneous A->B and B->A handoffs from deadlocking.
+ /// Preflight capacity, sequence range and allocations before any
+ /// source mutation. On success the source is closed, the destination
+ /// retains its own older messages and receives the source batch in
+ /// original global FIFO order, including per-tag FIFO.
+ /// On failure NEITHER mailbox changes and the source remains open
+ /// if it was open before the attempt.
+ ///
+ /// The operation holds both queue locks for the O(message_count)
+ /// transfer. No user callback, destructor or native code runs inside.
+ pub fn try_handoff_to(&self,destination:&Self)->Result<usize,HandoffError>{
+  if std::ptr::eq(self,destination){return Err(HandoffError::SameMailbox);}
+  let source_address=std::ptr::addr_of!(self.state) as usize;
+  let destination_address=std::ptr::addr_of!(destination.state) as usize;
+  let outcome=if source_address<destination_address{
+   let mut source=lock(&self.state);
+   let mut target=lock(&destination.state);
+   Self::handoff_locked(&mut source,&mut target)
+  }else{
+   let mut target=lock(&destination.state);
+   let mut source=lock(&self.state);
+   Self::handoff_locked(&mut source,&mut target)
+  };
+  if outcome.is_ok(){
+   self.wake.notify_all();
+   destination.wake.notify_all();
+  }
+  outcome
+ }
+ fn handoff_locked(source:&mut Queue<M>,target:&mut Queue<M>)
+  ->Result<usize,HandoffError>{
+  if target.closed{return Err(HandoffError::DestinationClosed);}
+  let count=source.nodes.len();
+  if count>target.capacity.saturating_sub(target.nodes.len()){
+   return Err(HandoffError::DestinationFull);
+  }
+  let Some(count64)=u64::try_from(count).ok() else{
+   return Err(HandoffError::SequenceExhausted);
+  };
+  if target.next_sequence.checked_add(count64).is_none(){
+   return Err(HandoffError::SequenceExhausted);
+  }
+  // Make allocation failure a recoverable preflight error. After these
+  // reserves, inserting u64 keys for each moved node is allocation-free.
+  target.nodes.try_reserve(count).map_err(|_|HandoffError::Allocation)?;
+  let new_tags=source.by_tag.keys()
+   .filter(|tag|!target.by_tag.contains_key(tag)).count();
+  target.by_tag.try_reserve(new_tags)
+   .map_err(|_|HandoffError::Allocation)?;
+  for _ in 0..count{
+   let (tag,message)=source.pop_first()
+    .expect("source FIFO count remains stable under two queue locks");
+   target.append_unchecked(tag,message);
+  }
+  source.closed=true;
+  debug_assert!(source.nodes.is_empty()&&source.by_tag.is_empty());
+  Ok(count)
+ }
  /// Nonblocking tagged receive for Actor schedulers. Open and empty
  /// returns Ok(None); closed and empty returns Closed. The original
  /// message is moved without cloning or waiting on an OS condvar.
@@ -347,6 +420,81 @@ impl<M> TaggedMailbox<M>{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]
+ fn atomic_handoff_preserves_both_fifo_indexes_and_closes_source(){
+  let old=TaggedMailbox::new(8);
+  let fresh=TaggedMailbox::new(10);
+  fresh.try_send_batch(vec![(9,1),(5,2)]).unwrap();
+  old.try_send_batch(vec![(2,3),(9,4),(2,5)]).unwrap();
+  assert_eq!(old.try_handoff_to(&fresh),Ok(3));
+  assert_eq!(old.len(),0);
+  assert_eq!(old.try_recv_any(),Err(RecvError::Closed));
+  assert_eq!(old.try_send(8,6),Err(SendError::Closed(6)));
+  assert_eq!(fresh.try_recv_select(&[2,9]),Ok(Some((9,1))));
+  assert_eq!(fresh.try_recv_tag_batch(2,8),Ok(vec![3,5]));
+  assert_eq!(fresh.try_recv_any_batch(8),
+   Ok(vec![(5,2),(9,4)]));
+  assert_eq!(fresh.len(),0);
+ }
+ #[test]
+ fn failed_handoff_preserves_both_mailboxes_and_can_be_retried(){
+  let old=TaggedMailbox::new(6);
+  let fresh=TaggedMailbox::new(3);
+  old.try_send_batch(vec![(1,1),(2,2)]).unwrap();
+  fresh.try_send_batch(vec![(5,5),(6,6)]).unwrap();
+  assert_eq!(old.try_handoff_to(&fresh),Err(HandoffError::DestinationFull));
+  assert_eq!(old.len(),2);
+  assert_eq!(fresh.len(),2);
+  assert_eq!(fresh.try_recv_any(),Ok(Some((5,5))));
+  assert_eq!(old.try_handoff_to(&fresh),Ok(2));
+  assert_eq!(fresh.try_recv_any_batch(5),
+   Ok(vec![(6,6),(1,1),(2,2)]));
+  assert_eq!(old.try_handoff_to(&fresh),Ok(0));
+ }
+ #[test]
+ fn overflow_and_closed_target_reject_handoff_without_changes(){
+  let old=TaggedMailbox::new(5);
+  let fresh=TaggedMailbox::new(5);
+  old.try_send_batch(vec![(1,1),(2,2)]).unwrap();
+  {
+   let mut state=lock(&fresh.state);
+   state.next_sequence=u64::MAX-1;
+  }
+  assert_eq!(old.try_handoff_to(&fresh),Err(HandoffError::SequenceExhausted));
+  assert_eq!(old.len(),2);
+  assert_eq!(fresh.len(),0);
+  fresh.close();
+  assert_eq!(old.try_handoff_to(&fresh),Err(HandoffError::DestinationClosed));
+  assert_eq!(old.len(),2);
+  assert_eq!(old.try_send(3,3),Ok(()));
+  assert_eq!(old.try_handoff_to(&old),Err(HandoffError::SameMailbox));
+ }
+ #[test]
+ fn opposite_direction_handoffs_use_consistent_lock_order(){
+  use std::sync::{Arc,Barrier};
+  use std::thread;
+  let a=Arc::new(TaggedMailbox::new(8));
+  let b=Arc::new(TaggedMailbox::new(8));
+  a.try_send(1,1).unwrap();
+  b.try_send(2,2).unwrap();
+  let barrier=Arc::new(Barrier::new(3));
+  let spawn=|source:Arc<TaggedMailbox<u64>>,
+             target:Arc<TaggedMailbox<u64>>,
+             start:Arc<Barrier>|{
+   thread::spawn(move||{
+    start.wait();
+    source.try_handoff_to(&target)
+   })
+  };
+  let first=spawn(Arc::clone(&a),Arc::clone(&b),Arc::clone(&barrier));
+  let second=spawn(Arc::clone(&b),Arc::clone(&a),Arc::clone(&barrier));
+  barrier.wait();
+  let results=[first.join().unwrap(),second.join().unwrap()];
+  assert_eq!(results.iter().filter(|value|**value==Ok(1)).count(),1);
+  assert_eq!(results.iter().filter(|value|
+   **value==Err(HandoffError::DestinationClosed)).count(),1);
+  assert_eq!(a.len()+b.len(),2);
+ }
  #[test]
  fn close_and_take_pending_preserves_global_order_after_selective_pop(){
   let q=TaggedMailbox::new(8);
