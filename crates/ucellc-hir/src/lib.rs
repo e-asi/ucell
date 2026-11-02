@@ -309,9 +309,16 @@ impl Context<'_>{
     let mut variants=HashSet::new();
     let original=self.locals.clone();
     for (index,arm) in arms.iter().enumerate(){
-     if wildcard{
+     self.locals=original.clone();
+     let already_complete=match &scrutinee_ty{
+      Ty::Bool=>bool_seen.len()==2,
+      Ty::Option(_)=>variants.contains("Some")&&variants.contains("None"),
+      Ty::Result(_,_)=>variants.contains("Ok")&&variants.contains("Err"),
+      _=>false,
+     };
+     if wildcard||already_complete{
       self.diagnostics.push(err("UnreachablePattern",
-       format!("match arm {index} follows wildcard")));
+       format!("match arm {index} is unreachable")));
      }
      match &arm.pattern{
       Pattern::Wildcard=>{
@@ -370,10 +377,6 @@ impl Context<'_>{
        }
       }
      }
-     // Preserve a variant payload binding while checking its arm.
-     if !matches!(&arm.pattern,Pattern::Variant{..}){
-      self.locals=original.clone();
-     }
      for stmt in &arm.body{self.stmt(stmt);}
      self.locals=original.clone();
     }
@@ -384,7 +387,7 @@ impl Context<'_>{
     };
     if !wildcard&&!(scrutinee_ty==Ty::Bool&&bool_seen.len()==2)&&!sum_complete{
      self.diagnostics.push(err("NonExhaustiveMatch",
-      "integer match requires _, boolean match requires true and false or _"));
+      "match requires exhaustive patterns or a final wildcard"));
     }
    }
 
@@ -732,6 +735,23 @@ mod tests{
   for (src,_expected) in bad{
    assert!(!check(&parse(src).unwrap()).is_empty(),"bad pattern accepted: {src}");
   }
+ }
+ #[test]
+ fn match_rejects_redundant_boolean_and_sum_wildcards(){
+  for source in [
+   "fn f(x:bool)->i64{match x{true=>{return 1;},false=>{return 2;},_=>{return 3;}}}",
+   "fn f(x:Option<i64>)->i64{match x{Some(n)=>{return n;},None()=>{return 0;},_=>{return 9;}}}",
+   "fn f(x:Result<i64,bool>)->i64{match x{Err(e)=>{return 0;},Ok(n)=>{return n;},_=>{return 9;}}}",
+  ]{
+   let d=check(&parse(source).unwrap());
+   assert!(d.iter().any(|d|d.code=="UnreachablePattern"),"{d:?}");
+  }
+ }
+ #[test]
+ fn invalid_variant_arm_does_not_inherit_previous_binding(){
+  let src="fn f(x:Option<i64>)->i64{match x{Some(n)=>{return n;},Err(e)=>{return n;},_=>{return 0;}}}";
+  let d=check(&parse(src).unwrap());
+  assert!(!d.is_empty(),"invalid branch unexpectedly passed HIR");
  }
  #[test]
  fn rejects_type_error(){
