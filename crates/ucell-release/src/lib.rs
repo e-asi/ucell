@@ -43,7 +43,7 @@ pub use durable_route_pump::{
 };
 pub mod durable_tcp_bridge;
 pub mod durable_tcp_service;
-pub use durable_tcp_service::{DurableTcpService,DurableTcpEvent};
+pub use durable_tcp_service::{DurableTcpService,DurableTcpEvent,DurableTcpStats};
 pub use durable_tcp_bridge::{DurableTcpBridge,TcpAdmission,TcpCompletion,
  TcpIngressReject,TcpWrite};
 pub mod async_admission;
