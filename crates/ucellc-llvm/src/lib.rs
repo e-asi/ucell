@@ -407,6 +407,17 @@ mod tests{
   assert!(ir.contains("br i1"));
  }
  #[test]
+ fn integer_constraint_keeps_typed_llvm_monomorphs_and_rejects_bool(){
+  let good="fn double<T:Integer>(x:T)->T{return x+x;} \
+    fn main()->i64{return double(6);}";
+  let ir=emit_ir(&parse(good).unwrap()).unwrap();
+  assert!(ir.contains("define i64 @ucell___ucell_mono_double__i64"));
+  assert!(ir.contains("call i64 @ucell___ucell_mono_double__i64"));
+  let bad="fn double<T:Integer>(x:T)->T{return x;} \
+    fn main()->bool{return double(true);}";
+  assert!(emit_ir(&parse(bad).unwrap()).is_err());
+ }
+ #[test]
  fn unit_function_statement_compiles_to_llvm_void_call(){
   let source="fn noop(value:i64) { let x:i64=value; } \
     fn main()->i64 { noop(7); return 0; }";
