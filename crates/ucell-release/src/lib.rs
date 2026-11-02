@@ -15,7 +15,7 @@ use ucell_counter::CounterJournal;
 use ucell_lifecycle::{
  ImagePin,ResidencyRegistry,RetainReason,RetentionReport,CallbackId,CallbackRegistry
 };
-use ucell_schema::{Schema,Value,AsyncActorSnapshotContract,AsyncActorDirectory,AsyncStatePatchPlan,decode};
+use ucell_schema::{Schema,Value,AsyncActorSnapshotContract,AsyncActorDirectory,AsyncStatePatchPlan,AsyncStatePatchDirectory,decode};
 use ucell_runtime::Runtime;
 use ucell_inbox::{ActorKey,DurableInbox};
 use ucell_abi::ActorHandle;
@@ -88,28 +88,55 @@ fn verified_async_state_patch(
  verified:&VerifiedBundle,schema:&Schema,
  async_contract:Option<&[u8]>
 )->Result<Option<Vec<u8>>,Error>{
- let Some(entry)=verified.bundle().entries.get(
+ let single=verified.bundle().entries.get(
   "metadata/actor-async-patch.bin"
- ) else{return Ok(None);};
+ );
+ let multiple=verified.bundle().entries.get(
+  "metadata/actor-async-patches.bin"
+ );
+ if single.is_some()&&multiple.is_some(){
+  return Err(Error::InvalidSchema);
+ }
+ let Some(entry)=single.or(multiple) else{return Ok(None);};
  if entry.kind!=2{return Err(Error::InvalidSchema);}
  let bytes=async_contract.ok_or_else(||Error::Async(
   "signed state patch requires signed Actor async contract".into()
  ))?;
- let patch=AsyncStatePatchPlan::decode(&entry.bytes,schema)
-  .map_err(|e|Error::Async(format!(
-   "invalid signed post-await state patch: {e:?}"
-  )))?;
- let permitted=if let Ok(directory)=AsyncActorDirectory::decode(bytes){
-  directory.handlers.iter().any(|handler|
-   handler.message_id==patch.message_id
-  )
- }else{
-  let contract=AsyncActorSnapshotContract::decode(bytes).map_err(|e|
-   Error::Async(format!("invalid async contract for patch: {e:?}"))
+ if multiple.is_some(){
+  // A multi-handler patch directory MUST be bound to a signed
+  // multi-handler async contract, never a single handler manifest.
+  let directory=AsyncActorDirectory::decode(bytes).map_err(|e|
+   Error::Async(format!("signed multi-async directory required: {e:?}"))
   )?;
-  contract.message_id==patch.message_id
- };
- if !permitted{return Err(Error::InvalidSchema);}
+  directory.validate(schema).map_err(|e|
+   Error::Async(format!("signed multi-async contract mismatch: {e:?}"))
+  )?;
+  let patches=AsyncStatePatchDirectory::decode(&entry.bytes,schema)
+   .map_err(|e|Error::Async(format!(
+    "signed multi-async patch directory invalid: {e:?}"
+   )))?;
+  for patch in &patches.patches{
+   if !directory.handlers.iter().any(|handler|
+    handler.message_id==patch.message_id
+   ){return Err(Error::InvalidSchema);}
+  }
+ }else{
+  let patch=AsyncStatePatchPlan::decode(&entry.bytes,schema)
+   .map_err(|e|Error::Async(format!(
+    "invalid signed post-await state patch: {e:?}"
+   )))?;
+  let permitted=if let Ok(directory)=AsyncActorDirectory::decode(bytes){
+   directory.handlers.iter().any(|handler|
+    handler.message_id==patch.message_id
+   )
+  }else{
+   let contract=AsyncActorSnapshotContract::decode(bytes).map_err(|e|
+    Error::Async(format!("invalid async contract for patch: {e:?}"))
+   )?;
+   contract.message_id==patch.message_id
+  };
+  if !permitted{return Err(Error::InvalidSchema);}
+ }
  Ok(Some(entry.bytes.clone()))
 }
 /// A correctly signed release can still carry an internally
@@ -396,9 +423,16 @@ impl ReleaseManager{
    "release has no signed Actor state patch".into()
   ))?;
   let schema=entry.program.schema.clone();
-  let patch=AsyncStatePatchPlan::decode(bytes,&schema).map_err(|e|
-   Error::Async(format!("signed state patch validation: {e:?}"))
-  )?;
+  let patch=if let Ok(directory)=AsyncStatePatchDirectory::decode(
+   bytes,&schema
+  ){
+   directory.select(message_id).cloned()
+    .ok_or(Error::InvalidSchema)?
+  }else{
+   AsyncStatePatchPlan::decode(bytes,&schema).map_err(|e|
+    Error::Async(format!("signed state patch validation: {e:?}"))
+   )?
+  };
   if patch.message_id!=message_id{return Err(Error::InvalidSchema);}
   Ok((schema,patch))
  }
