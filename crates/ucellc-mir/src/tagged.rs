@@ -864,110 +864,176 @@ pub fn lower(program:&Program)->Result<Vec<FunctionMir>>{
 /// acyclic forward-only CFGs, so predecessor intersections can be
 /// computed in a single block-number pass. This rejects unsafe
 /// cross-branch values without inventing default payloads or phi.
+/// Validate acyclic AND cyclic SSA using dominance. A loop-header
+/// Phi may reference a register defined in a later-numbered backedge
+/// block, so forward-only available-register simulation is insufficient.
+/// First index all definitions, then prove use/edge dominance over the
+/// actual reachable CFG. A register is defined exactly once.
 fn verify_ssa(function:&FunctionMir)->Result<()>{
- let mut predecessors=vec![Vec::<usize>::new();function.blocks.len()];
+ let len=function.blocks.len();
+ if len==0{return fail("tagged CFG requires an entry block");}
+ let mut predecessors=vec![Vec::<usize>::new();len];
+ let mut successors=vec![Vec::<usize>::new();len];
  for (index,block) in function.blocks.iter().enumerate(){
   let exit=block.exit.as_ref().ok_or_else(||
    Error("unterminated tagged CFG in SSA verification".into())
   )?;
-  let successors:Vec<Block>=match exit{
+  let destinations:Vec<usize>=match exit{
    Exit::Return(_)=>Vec::new(),
-   Exit::Jump(target)=>vec![*target],
-   Exit::Branch{yes,no,..}=>vec![*yes,*no],
-  };
-  for successor in successors{
-   if successor.0<=index||successor.0>=function.blocks.len(){
-    return fail("tagged CFG must have forward reachable branches");
+   Exit::Jump(target)=>vec![target.0],
+   Exit::Branch{yes,no,..}=>{
+    if yes==no{return fail("duplicate tagged CFG branch target");}
+    vec![yes.0,no.0]
    }
-   predecessors[successor.0].push(index);
+  };
+  for target in destinations{
+   if target>=len{return fail("tagged CFG successor out of bounds");}
+   predecessors[target].push(index);
+   successors[index].push(target);
   }
+ }
+ let mut reachable=vec![false;len];
+ let mut work=vec![0usize];
+ reachable[0]=true;
+ while let Some(index)=work.pop(){
+  for &target in &successors[index]{
+   if !reachable[target]{
+    reachable[target]=true;
+    work.push(target);
+   }
+  }
+ }
+ if let Some(unreachable)=reachable.iter().position(|r|!*r){
+  return fail(format!("unreachable tagged CFG block {unreachable}"));
+ }
+ // Classic iterative block dominance; backedges converge to a fixed
+ // point rather than depending on source block ordering.
+ let all=(0..len).collect::<HashSet<usize>>();
+ let mut dominates=vec![all.clone();len];
+ dominates[0]=HashSet::from([0]);
+ loop{
+  let mut changed=false;
+  for index in 1..len{
+   let Some((&first,rest))=predecessors[index].split_first() else{
+    return fail("nonentry tagged block has no predecessor");
+   };
+   let mut next=dominates[first].clone();
+   for &pred in rest{next.retain(|v|dominates[pred].contains(v));}
+   next.insert(index);
+   if next!=dominates[index]{dominates[index]=next;changed=true;}
+  }
+  if !changed{break;}
  }
  if function.parameters.len()!=function.signature.parameters.len(){
   return fail("tagged parameter register count mismatch");
  }
- let mut globally_defined=HashSet::<Reg>::new();
- let mut initial=HashSet::<Reg>::new();
- for (reg,expected) in function.parameters.iter()
+ // Register -> defining (block, operation index); None operation
+ // index means a formal parameter defined before entry instruction 0.
+ let mut definitions=vec![None::<(usize,Option<usize>)>;function.kinds.len()];
+ for (reg,kind) in function.parameters.iter()
   .zip(function.signature.parameters.iter()){
-  if function.kinds.get(reg.0)!=Some(expected)||
-     !globally_defined.insert(*reg){
+  if function.kinds.get(reg.0)!=Some(kind)||
+     definitions.get(reg.0).is_none()||
+     definitions[reg.0].replace((0,None)).is_some(){
    return fail("invalid or duplicate tagged parameter definition");
   }
-  initial.insert(*reg);
  }
- let mut out=Vec::<HashSet<Reg>>::new();
- for (index,block) in function.blocks.iter().enumerate(){
-  let mut live=if index==0{initial.clone()}else{
-   let Some((first,rest))=predecessors[index].split_first() else{
-    return fail(format!("unreachable tagged CFG block {index}"));
+ // Index all definitions BEFORE verifying uses, since a loop-backedge
+ // register naturally appears AFTER its header Phi in block ordering.
+ for (block_index,block) in function.blocks.iter().enumerate(){
+  let mut seen_non_phi=false;
+  for (pos,op) in block.operations.iter().enumerate(){
+   let dest=match op{
+    Op::ConstI64{dest,..}|Op::ConstU64{dest,..}|
+    Op::ConstBool{dest,..}|Op::Add{dest,..}|
+    Op::Subtract{dest,..}|Op::Multiply{dest,..}|
+    Op::Divide{dest,..}|Op::Remainder{dest,..}|
+    Op::Less{dest,..}|Op::LessEqual{dest,..}|
+    Op::Greater{dest,..}|Op::GreaterEqual{dest,..}|
+    Op::Equal{dest,..}|Op::NotEqual{dest,..}|
+    Op::Neg{dest,..}|Op::Not{dest,..}|
+    Op::Call{dest,..}|Op::Make{dest,..}|
+    Op::IsTag{dest,..}|Op::Payload{dest,..}|
+    Op::Phi{dest,..}=>*dest,
    };
-   let mut live=out[*first].clone();
-   for predecessor in rest{
-    live.retain(|reg|out[*predecessor].contains(reg));
-   }
-   live
-  };
-  let mut non_phi=false;
-  for op in &block.operations{
-   if let Op::Phi{dest,sources}=op{
-    if index==0||non_phi||sources.len()!=predecessors[index].len(){
+   if let Op::Phi{sources,..}=op{
+    if block_index==0||seen_non_phi||
+       sources.len()!=predecessors[block_index].len(){
      return fail("tagged Phi must lead a join and cover every predecessor");
     }
-    let mut seen=HashSet::new();
-    for (block,reg) in sources{
-     if !seen.insert(block.0)||
-        !predecessors[index].contains(&block.0)||
-        !out[block.0].contains(reg){
-      return fail("tagged Phi reads undefined or duplicate incoming edge");
+    let mut incoming=HashSet::new();
+    if sources.iter().any(|(pred,_)|
+       !incoming.insert(pred.0)||
+       !predecessors[block_index].contains(&pred.0)){
+     return fail("tagged Phi has duplicate or nonexistent incoming edge");
+    }
+   }else{seen_non_phi=true;}
+   let Some(slot)=definitions.get_mut(dest.0) else{
+    return fail("tagged definition register out of bounds");
+   };
+   if slot.replace((block_index,Some(pos))).is_some(){
+    return fail("duplicate tagged SSA register definition");
+   }
+  }
+ }
+ if definitions.iter().any(Option::is_none){
+  return fail("tagged MIR declares registers without definitions");
+ }
+ // A source used on a Phi edge must dominate the PREDECESSOR block,
+ // not the Phi's own block. This distinction is mandatory for loops.
+ let available=|reg:Reg,block:usize,position:Option<usize>|->bool{
+  let Some(Some((def_block,def_pos)))=definitions.get(reg.0) else{
+   return false;
+  };
+  if def_block==&block{
+   match (def_pos,position){
+    (None,_)=>true,
+    (Some(defined),Some(used))=>defined<used,
+    (Some(_),None)=>true, // predecessor terminator / Phi edge
+   }
+  }else{
+   dominates[block].contains(def_block)
+  }
+ };
+ for (index,block) in function.blocks.iter().enumerate(){
+  for (position,op) in block.operations.iter().enumerate(){
+   if let Op::Phi{sources,..}=op{
+    for (pred,source) in sources{
+     if !available(*source,pred.0,None){
+      return fail("tagged Phi incoming register does not dominate predecessor");
      }
     }
-    if dest.0>=function.kinds.len()||
-       !globally_defined.insert(*dest){
-     return fail("tagged Phi has invalid or duplicate destination");
-    }
-    live.insert(*dest);
     continue;
    }
-   non_phi=true;
-   let (dest,uses):(Reg,Vec<Reg>)=match op{
-    Op::ConstI64{dest,..}|Op::ConstU64{dest,..}|
-    Op::ConstBool{dest,..}=>(*dest,vec![]),
-    Op::Add{dest,left,right}|Op::Subtract{dest,left,right}|
-    Op::Multiply{dest,left,right}|Op::Divide{dest,left,right}|
-    Op::Remainder{dest,left,right}|Op::Less{dest,left,right}|
-    Op::LessEqual{dest,left,right}|Op::Greater{dest,left,right}|
-    Op::GreaterEqual{dest,left,right}|Op::Equal{dest,left,right}|
-    Op::NotEqual{dest,left,right}=>(*dest,vec![*left,*right]),
-    Op::Neg{dest,value}|Op::Not{dest,value}=>(*dest,vec![*value]),
-    Op::Call{dest,args,..}=>(*dest,args.clone()),
-    Op::Make{dest,payload,..}=>(*dest,payload.iter().copied().collect()),
-    Op::IsTag{dest,source,..}|Op::Payload{dest,source,..}=>
-     (*dest,vec![*source]),
-    Op::Phi{..}=>unreachable!("Phi handled at block start"),
+   let uses:Vec<Reg>=match op{
+    Op::ConstI64{..}|Op::ConstU64{..}|Op::ConstBool{..}=>vec![],
+    Op::Add{left,right,..}|Op::Subtract{left,right,..}|
+    Op::Multiply{left,right,..}|Op::Divide{left,right,..}|
+    Op::Remainder{left,right,..}|Op::Less{left,right,..}|
+    Op::LessEqual{left,right,..}|Op::Greater{left,right,..}|
+    Op::GreaterEqual{left,right,..}|Op::Equal{left,right,..}|
+    Op::NotEqual{left,right,..}=>vec![*left,*right],
+    Op::Neg{value,..}|Op::Not{value,..}=>vec![*value],
+    Op::Call{args,..}=>args.clone(),
+    Op::Make{payload,..}=>payload.iter().copied().collect(),
+    Op::IsTag{source,..}|Op::Payload{source,..}=>vec![*source],
+    Op::Phi{..}=>unreachable!(),
    };
-   if uses.iter().any(|reg|!live.contains(reg)){
+   if uses.iter().any(|reg|!available(*reg,index,Some(position))){
     return fail(format!(
-     "tagged CFG uses register before guaranteed definition in block {index}"
+     "tagged register used without dominance in block {index}"
     ));
    }
-   if dest.0>=function.kinds.len()||!globally_defined.insert(dest){
-    return fail("tagged CFG register is undefined, redefined or out of bounds");
-   }
-   live.insert(dest);
   }
-  let exit=block.exit.as_ref().expect("CFG exit checked");
+  let exit=block.exit.as_ref().expect("validated CFG terminator");
   let required=match exit{
-   Exit::Return(reg)=>Some(*reg),
+   Exit::Return(value)=>Some(*value),
    Exit::Branch{cond,..}=>Some(*cond),
    Exit::Jump(_)=>None,
   };
-  if required.is_some_and(|reg|!live.contains(&reg)){
-   return fail("tagged CFG terminator uses an uninitialized register");
+  if required.is_some_and(|reg|!available(reg,index,None)){
+   return fail("tagged terminator uses register without dominance");
   }
-  out.push(live);
- }
- if globally_defined.len()!=function.kinds.len(){
-  return fail("tagged MIR declares registers that have no definition");
  }
  Ok(())
 }
