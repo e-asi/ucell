@@ -29,7 +29,7 @@ fn awaited(stmt:&Statement)->bool{
   Statement::Match{scrutinee,arms}=>has(scrutinee)||
    arms.iter().any(|arm|arm.body.iter().any(awaited)),
   Statement::Block(body)=>body.iter().any(awaited),
-  Statement::Return(None)=>false,
+  Statement::Return(None)|Statement::Break|Statement::Continue=>false,
  }
 }
 fn field_write<'a>(stmt:&'a Statement)->Option<(&'a str,&'a str,&'a Expr)>{
