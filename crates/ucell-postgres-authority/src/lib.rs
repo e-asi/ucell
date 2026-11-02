@@ -20,6 +20,8 @@ use ucell_inbox::{
 
 pub mod lease;
 pub use lease::{LeaseSupervisor,RenewableOwner};
+pub mod shared_lease_scheduler;
+pub use shared_lease_scheduler::{SharedLeaseScheduler,ScheduleError,LeasePollEvent,LeasePollOutcome};
 
 pub const SCHEMA_SQL:&str=include_str!("../schema.sql");
 
