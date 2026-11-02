@@ -65,7 +65,13 @@ impl<K:Hash+Eq,V> ShardedTable<K,V>{
   }
   loop{
    let count=self.size.load(Ordering::Acquire);
-   if count>=self.max_entries{return Err(TableError::Full(value));}
+   if count>=self.max_entries{
+    // A rejected KEY may own native guest Drop glue that re-enters
+    // this shard. Release the write guard before destroying the key.
+    drop(map);
+    drop(key);
+    return Err(TableError::Full(value));
+   }
    if self.size.compare_exchange_weak(count,count+1,
     Ordering::AcqRel,Ordering::Acquire).is_ok(){break;}
   }
@@ -157,6 +163,20 @@ mod tests{
     self.dropped.fetch_add(1,Ordering::SeqCst);
    }
   }
+ }
+ #[test]
+ fn full_capacity_rejection_drops_key_after_unlock(){
+  let table=Arc::new(ShardedTable::<LockProbeKey,usize>::new(1,1));
+  let drops=Arc::new(AtomicUsize::new(0));
+  let make=|id,probe|LockProbeKey{
+   id,table:if probe{Some(Arc::downgrade(&table))}else{None},
+   dropped:Arc::clone(&drops),
+  };
+  assert_eq!(table.insert(make(1,false),10),Ok(None));
+  assert_eq!(table.insert(make(2,true),20),Err(TableError::Full(20)));
+  assert_eq!(drops.load(Ordering::SeqCst),1);
+  assert_eq!(table.len(),1);
+  assert_eq!(table.remove(&make(1,false)),Some(10));
  }
  #[test]
  fn key_replacement_and_removal_drop_owned_keys_outside_shard_lock(){
