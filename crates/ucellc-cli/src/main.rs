@@ -624,10 +624,23 @@ fn go()->Result<(),String>{
      matches!(item,ucellc_parser::Item::Function(f) if !f.is_async)
     ).cloned().collect(),
    };
-   if scalar.items.is_empty(){return Err("no synchronous scalar functions".into());}
-   for mir in ucellc_mir::lower_functions(&scalar)
-    .map_err(|err|err.message)?{
-    println!("{mir:#?}");
+   if scalar.items.is_empty(){return Err("no synchronous functions".into());}
+   let tagged=scalar.items.iter().any(|item|matches!(item,
+    ucellc_parser::Item::Function(f) if f.output.as_ref()
+     .is_some_and(|t|matches!(t.name.as_str(),"Option"|"Result"))
+   ));
+   if tagged{
+    // Mirror exactly the native LLVM routing. Emit the real typed
+    // tagged CFG rather than rejecting Option/Result in scalar MIR.
+    for mir in ucellc_mir::tagged::lower(&scalar)
+     .map_err(|err|err.0)?{
+     println!("{mir:#?}");
+    }
+   }else{
+    for mir in ucellc_mir::lower_functions(&scalar)
+     .map_err(|err|err.message)?{
+     println!("{mir:#?}");
+    }
    }
   }
   "emit-llvm"=>{
