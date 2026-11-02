@@ -325,6 +325,18 @@ impl VersionedCell {
 pub fn migrate_additive_batch(
     cells:&[&VersionedCell],target:Arc<CodeImage>,schema:Schema,
 )->Result<usize,UpgradeError>{
+    // Bound temporary candidate serialization across many Actors.
+    migrate_additive_batch_bounded(cells,target,schema,64*1024*1024)
+}
+
+/// Like migrate_additive_batch, with a caller-specified upper bound on
+/// the total canonical byte size of prepared replacement Actor states.
+/// All candidates are rejected before publication if the budget is
+/// exceeded; callers may partition workloads into smaller batches.
+pub fn migrate_additive_batch_bounded(
+    cells:&[&VersionedCell],target:Arc<CodeImage>,schema:Schema,
+    max_prepared_bytes:usize,
+)->Result<usize,UpgradeError>{
     const MAX_BATCH:usize=1024;
     if cells.len()>MAX_BATCH{return Err(UpgradeError::MigrationRejected);}
     if cells.is_empty(){return Ok(0);}
@@ -332,6 +344,7 @@ pub fn migrate_additive_batch(
     let mut seen=HashSet::with_capacity(cells.len());
     let mut snapshots=Vec::with_capacity(cells.len());
     let mut prepared=Vec::with_capacity(cells.len());
+    let mut prepared_bytes=0usize;
     // Phase 1: no Actor state locks are held during adaptation or
     // allocations. A source Actor may still handle messages here.
     for cell in cells{
@@ -347,6 +360,13 @@ pub fn migrate_additive_batch(
         }
         let next=snapshot.schema.adapt(&schema,&snapshot.state)?;
         schema.validate(&next)?;
+        // Check byte budget before taking a collection of Actor locks.
+        let encoded_len=encode(&next)?.len();
+        prepared_bytes=prepared_bytes.checked_add(encoded_len)
+            .ok_or(UpgradeError::MigrationRejected)?;
+        if prepared_bytes>max_prepared_bytes {
+            return Err(UpgradeError::MigrationRejected);
+        }
         snapshots.push(snapshot);
         prepared.push(Some((schema.clone(),next)));
     }
@@ -616,6 +636,33 @@ mod tests {
         assert_eq!(left.revision(),0);
         assert_eq!(right.version(),1);
         assert_eq!(right.revision(),0);
+    }
+    #[test]
+    fn bounded_batch_rejects_large_candidate_set_without_partial_publish() {
+        use ucell_schema::{Field,Kind};
+        let first_schema=Schema {
+            type_id:18,version:1,
+            fields:vec![Field{id:1,name:"bytes".into(),kind:Kind::Bytes,default:None}],
+        };
+        let next_schema=Schema {
+            type_id:18,version:2,fields:first_schema.fields.clone(),
+        };
+        let old=Arc::new(CodeImage::new(1,[1;32],1,()));
+        let make=||VersionedCell::new(
+            Arc::clone(&old),first_schema.clone(),
+            Value::Record(BTreeMap::from([(1,Value::Bytes(vec![42;128]))])),
+        ).unwrap();
+        let one=make();
+        let two=make();
+        let result=migrate_additive_batch_bounded(
+            &[&one,&two],Arc::new(CodeImage::new(2,[2;32],2,())),
+            next_schema,128,
+        );
+        assert_eq!(result,Err(UpgradeError::MigrationRejected));
+        assert_eq!(one.version(),1);
+        assert_eq!(two.version(),1);
+        assert_eq!(one.revision(),0);
+        assert_eq!(two.revision(),0);
     }
     #[test]
     fn additive_batch_rejects_duplicate_actors_before_mutation() {
