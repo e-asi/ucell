@@ -636,3 +636,14 @@ regression **sources**, NOT a pass report.
   downstream user code runs.
 - All tests and benchmark assertions above are source fixtures.
   **No builds, cargo tests, LLVM validation or benchmarks were run.**
+
+
+## 2026-11-02 next continuous batch: lock-safe conversions, atomic rollback, bounded migrations (SOURCE ONLY)
+
+- `ucell-upgrade::VersionedCell::migrate` now captures a canonical checkpoint and calls user-defined conversion outside the Actor state lock. It validates the expected revision, old release identity and schema at publication, returning `StateConflict` if a handler raced; no partially converted data is committed. Added converter reentrancy and concurrent-dispatch regression sources.
+- `migrate_additive_batch_bounded` adds a caller-specified canonical output-byte budget (default public `migrate_additive_batch` budget: 64 MiB) for candidate states. Memory budget failures occur before any Actor state lock is acquired or mutations are committed.
+- `restore_batch_after_upgrade` now supports process-local, all-or-nothing multi-Actor checkpoint restoration. It validates the provenance of each checkpoint, forbids duplicate Actor pointers, CAS-checks each Actor revision, requires a consistent upgraded native release identity, then swaps all states under deterministically ordered locks. Guest resources are dropped only after all locks have been released.
+- `ucell-schema::encoded_size` computes exact canonical wire lengths without constructing a temporary serialization buffer. It enforces the same maximum depth, field counts and byte limit as `encode`; batch admission now calls it. Schema adaptation uses an indexed target-field map instead of a quadratic repeated linear scan.
+- `ucell-memory::BufferPool` no longer pools zero-capacity Vec leases, closing a case where a pure byte budget could admit arbitrarily many zero-byte bucket objects.
+- More complete architecture notes are in `docs/actor-shutdown-batch-upgrade.md`.
+- **Source-only**. None of the added tests, code paths, race conditions, LLVM, Cargo, CI, Windows/Linux run-time behaviors or benchmarks have been executed/verified. SQL/PostgreSQL remains outside the language core.
