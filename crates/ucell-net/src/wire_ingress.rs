@@ -46,7 +46,7 @@ enum Sink{
  VersionedRouted(VersionedActorRef,Arc<WireRegistry>,ReadHandle,Arc<WireResponseRegistry>),
 }
 impl Sink{
- fn try_send(&self,connection:u64,frame:WireEnvelope)
+ fn try_send(&self,connection:u64,frame:WireEnvelope,bytes:usize)
  ->Result<(),SendError<WireEnvelope>>{
   match self{
    Self::Mailbox(actor)=>actor.try_send(frame),
@@ -62,7 +62,7 @@ impl Sink{
    }
    Self::RoutedInbox(inbox,handle)=>{
     let port=WireReplyPort::for_request(handle.clone(),connection,&frame);
-    inbox.try_push(RoutedWire{connection,envelope:frame,reply_port:port})
+    inbox.try_push(RoutedWire{connection,envelope:frame,reply_port:port},bytes)
      .map_err(|error|match error{
       SendError::Full(message)=>SendError::Full(message.envelope),
       SendError::Closed(message)=>SendError::Closed(message.envelope),
@@ -521,7 +521,7 @@ impl WireIngress{
    let frame=self.sessions.get_mut(&connection)
     .and_then(|session|session.pending.pop_front());
    let Some((frame,bytes))=frame else{break};
-   match self.downstream.try_send(connection,frame){
+   match self.downstream.try_send(connection,frame,bytes){
     Ok(())=>{
      self.sessions.get_mut(&connection).expect("session owned")
       .queued_bytes-=bytes;
