@@ -747,3 +747,54 @@ Source example: `examples/tagged-native/`. Actual Rust
 compilation, LLVM IR verification, clang execution, multiple
 platforms, malformed input fuzzing, and native ABI acceptance
 remain OPEN.
+
+
+## Static cross-module tagged ABI and SSA verification — new source milestone
+
+The original restriction "tagged sums cannot cross a module import"
+has been lifted ONLY when every imported module is compiled into
+**the same closed-world native LLVM image**. This is not a stable
+binary module, DLL, FFI, distributed Actor, or CodeImage ABI.
+
+A native tagged function may now accept:
+- `i64/u64/bool` scalar arguments,
+- shallow `Option<i64/u64/bool>` arguments,
+- shallow `Result<scalar,scalar>` arguments,
+
+and pass/return these typed values by value. A `let` statement
+may contain an explicitly annotated shallow tagged aggregate
+as a local; it can be forwarded to another tagged function or
+used as the operand of postfix `?`. Nested sums, sum-valued
+arithmetic, mutable aggregate locals, non-copy payloads, trait
+objects and implicit drop are not included. Scalar payloads are
+currently Copy values; this does not establish ownership rules
+for heap aggregates.
+
+The tagged MIR signature now contains `Kind::Scalar` or
+`Kind::Sum` for every formal parameter. LLVM emits the
+matching `i64`, `i1`, `{ i8, i64 }`, or `{ i8, i1 }`
+argument type at both definition and call sites; a tagged
+result retains the same verified aggregate return. The
+existing HIR resolves e.g. `forward(Some(7))` using the
+declared formal tagged type to select the variant family.
+
+The tagged-MIR verifier now also enforces SSA-style register
+single-definition and **availability on every predecessor path**,
+with no cross-branch use of a value defined in a sibling branch.
+The current backend only allows forward acyclic CFG and checks
+each predecessor set before native LLVM emission. It rejects
+undefined/redefined registers, invalid termination operands and
+unreachable blocks, not only scalar type mismatches.
+
+The `ucellc-project` static linker chooses ONE native result ABI
+for the complete import DAG. Its limited tagged profile requires
+every function to be synchronous, non-generic, with a shallow
+tagged return; parameters may be scalar or shallow tagged.
+Mixing scalar-return and tagged-return functions is explicitly
+rejected until both backends share a typed heterogeneous-call
+lowering. Source example: `examples/tagged-project/`.
+
+This implementation has not been compiled, run, or exercised
+through LLVM verifier/clang. Cross-file static source linking
+must not be described as compatible hot-update code-image
+loading, dynamic import or cross-platform stable binary ABI.
