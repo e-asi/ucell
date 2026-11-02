@@ -62,6 +62,7 @@ struct Context<'a>{
  functions:&'a HashMap<String,(Vec<Ty>,Ty)>,
  diagnostics:Vec<Diagnostic>,
  return_ty:Ty,
+ loop_depth:usize,
 }
 impl Context<'_>{
  /// Context-directed construction of algebraic values. Option and
@@ -308,8 +309,16 @@ impl Context<'_>{
      self.diagnostics.push(err("TypeMismatch","while condition must be bool"));
     }
     let original=self.locals.clone();
+    self.loop_depth+=1;
     for s in body{self.stmt(s);}
+    self.loop_depth-=1;
     self.locals=original;
+   }
+   Statement::Break|Statement::Continue=>{
+    if self.loop_depth==0{
+     self.diagnostics.push(err("LoopControlOutsideLoop",
+      "break and continue are only permitted inside while loops"));
+    }
    }
    Statement::Match{scrutinee,arms}=>{
     // A directly constructed sum has no intrinsic Result/Option type.
@@ -451,7 +460,8 @@ fn statement_returns(statement:&Statement)->bool{
      arms.iter().any(|arm|matches!(&arm.pattern,Pattern::Variant{name,..} if name=="Err")));
    exhaustive&&!arms.is_empty()&&arms.iter().all(|arm|block_returns(&arm.body))
   }
-  Statement::Let{..}|Statement::Expr(_)|Statement::While{..}=>false,
+  Statement::Let{..}|Statement::Expr(_)|Statement::While{..}|
+  Statement::Break|Statement::Continue=>false,
  }
 }
 fn has_try_expr(expr:&Expr)->bool{
@@ -473,6 +483,7 @@ fn has_try_statements(body:&[Statement])->bool{
    has_try_statements(then_body)||has_try_statements(else_body),
   Statement::While{condition,body}=>has_try_expr(condition)||
    has_try_statements(body),
+  Statement::Break|Statement::Continue=>false,
   Statement::Match{scrutinee,arms}=>has_try_expr(scrutinee)||
    arms.iter().any(|arm|has_try_statements(&arm.body)),
  })
@@ -510,7 +521,8 @@ fn check_fn(
  }
  if let Some(output)=&f.output{validate_type(output,&mut diagnostics);}
  let mut ctx=Context{locals,fields:fields.clone(),functions,diagnostics,
-  return_ty:f.output.as_ref().map(Ty::from_ast).unwrap_or(Ty::Unit)};
+  return_ty:f.output.as_ref().map(Ty::from_ast).unwrap_or(Ty::Unit),
+  loop_depth:0};
  for stmt in &f.body{ctx.stmt(stmt);}
  // A non-unit function must return on EVERY reachable control-flow
  // path. Previously a branch-only return could fall through the
@@ -852,6 +864,31 @@ mod tests{
   let src="fn f(x:Option<i64>)->i64{match x{Some(n)=>{return n;},Err(e)=>{return n;},_=>{return 0;}}}";
   let d=check(&parse(src).unwrap());
   assert!(!d.is_empty(),"invalid branch unexpectedly passed HIR");
+ }
+ #[test]
+ fn break_continue_require_enclosing_loop_scope(){
+  for source in [
+   "fn main()->i64{break;return 0;}",
+   "fn main()->i64{continue;return 0;}",
+   "fn main()->i64{if true{break;}return 0;}"
+  ]{
+   let diagnostics=check(&parse(source).unwrap());
+   assert!(diagnostics.iter().any(|diagnostic|
+    diagnostic.code=="LoopControlOutsideLoop"),"{diagnostics:?}");
+  }
+  let valid=parse(r#"
+   fn main()->i64{
+    let x:i64=0;
+    while x<5{
+     if x==1{continue;}
+     while x<3{break;}
+     break;
+    }
+    return 1;
+   }
+  "#).unwrap();
+  assert!(!check(&valid).iter().any(|diagnostic|
+   diagnostic.code=="LoopControlOutsideLoop"));
  }
  #[test]
  fn rejects_type_error(){
