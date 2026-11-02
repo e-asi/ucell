@@ -30,19 +30,44 @@ impl ActorArena {
  pub fn allocated_bytes(&self)->usize{self.0.allocated_bytes()}
 }
 impl Default for ActorArena{fn default()->Self{Self::new()}}
+struct PoolState {
+ buffers:Vec<Vec<u8>>,
+ cached_bytes:usize,
+}
 pub struct BufferPool {
- buffers:Mutex<Vec<Vec<u8>>>,
+ state:Mutex<PoolState>,
  max_buffer:usize,max_pool:usize,
 }
 impl BufferPool {
  pub fn new(max_buffer:usize,max_pool:usize)->Arc<Self>{
-  Arc::new(Self{buffers:Mutex::new(Vec::new()),max_buffer,max_pool})
+  Arc::new(Self{
+   state:Mutex::new(PoolState{buffers:Vec::new(),cached_bytes:0}),
+   max_buffer,max_pool,
+  })
+ }
+ pub fn cached_bytes(&self)->usize{
+  self.state.lock().unwrap_or_else(|p|p.into_inner()).cached_bytes
+ }
+ pub fn cached_buffers(&self)->usize{
+  self.state.lock().unwrap_or_else(|p|p.into_inner()).buffers.len()
  }
  pub fn checkout(self:&Arc<Self>,len:usize)->PooledBuffer{
-  let mut guard=self.buffers.lock().unwrap_or_else(|p|p.into_inner());
-  let index=guard.iter().position(|b|b.capacity()>=len);
-  let mut bytes=index.map(|i|guard.swap_remove(i)).unwrap_or_else(||Vec::with_capacity(len));
-  bytes.resize(len,0);bytes.fill(0);
+  // Only lookup / metadata changes require the pool lock. Heap
+  // allocation, resize and zeroing must happen outside it.
+  let cached={
+   let mut state=self.state.lock().unwrap_or_else(|p|p.into_inner());
+   let index=state.buffers.iter().position(|b|b.capacity()>=len);
+   index.map(|i|{
+    let buf=state.buffers.swap_remove(i);
+    state.cached_bytes-=buf.capacity();
+    buf
+   })
+  };
+  let mut bytes=cached.unwrap_or_else(||Vec::with_capacity(len));
+  // The pool does not expose stale contents even when the caller
+  // requests fewer bytes than the former owner used.
+  bytes.clear();
+  bytes.resize(len,0);
   PooledBuffer{owner:self.clone(),data:Some(bytes)}
  }
 }
@@ -57,16 +82,39 @@ impl Drop for PooledBuffer {
   let Some(mut data)=self.data.take() else{return;};
   if data.capacity()>self.owner.max_buffer{return;}
   data.fill(0);data.clear();
-  let mut pool=self.owner.buffers.lock().unwrap_or_else(|p|p.into_inner());
-  let total:usize=pool.iter().map(Vec::capacity).sum();
-  if total.checked_add(data.capacity()).is_some_and(|n|n<=self.owner.max_pool){
-   pool.push(data);
+  let mut pool=self.owner.state.lock().unwrap_or_else(|p|p.into_inner());
+  if pool.cached_bytes.checked_add(data.capacity())
+      .is_some_and(|n|n<=self.owner.max_pool){
+   pool.cached_bytes+=data.capacity();
+   pool.buffers.push(data);
   }
  }
 }
 #[cfg(test)]
 mod tests {
  use super::*;
+ #[test]
+ fn pooled_buffers_keep_constant_time_capacity_accounting(){
+  let pool=BufferPool::new(256,256);
+  let first=pool.checkout(64);
+  let second=pool.checkout(64);
+  assert_eq!(pool.cached_buffers(),0);
+  drop(first);
+  assert_eq!(pool.cached_buffers(),1);
+  let footprint=pool.cached_bytes();
+  assert!(footprint>=64&&footprint<=256);
+  drop(second);
+  assert_eq!(pool.cached_bytes(),footprint*2);
+  let reused=pool.checkout(20);
+  assert_eq!(pool.cached_buffers(),1);
+  assert_eq!(pool.cached_bytes(),footprint);
+  assert_eq!(reused.as_slice(),&[0;20]);
+  drop(reused);
+  assert_eq!(pool.cached_bytes(),footprint*2);
+  let large=pool.checkout(512);
+  drop(large);
+  assert_eq!(pool.cached_bytes(),footprint*2);
+ }
  #[test]
  fn slices_and_buffer_reuse() {
   let shared=SharedBytes::new(vec![1,2,3]);
