@@ -376,6 +376,21 @@ mod tests{
  use super::*;
  use ucellc_parser::parse;
  #[test]
+ fn match_lowering_reuses_llvm_branch_and_equality_primitives(){
+  let source="fn main()->i64 { let v:i64=5; match v { 3 => { return 30; }, 5 => { return 50; }, _ => { return 0; } } }";
+  let ir=emit_ir(&parse(source).unwrap()).unwrap();
+  assert!(ir.contains("icmp eq i64"));
+  assert!(ir.matches("br i1").count()>=2);
+  assert!(ir.contains("ret i64"));
+ }
+ #[test]
+ fn match_boolean_exhaustiveness_does_not_need_default_arm(){
+  let source="fn main()->i64 { match true { false => { return 0; }, true => { return 1; } } }";
+  let ir=emit_ir(&parse(source).unwrap()).unwrap();
+  assert!(ir.contains("icmp eq i1"));
+  assert!(ir.contains("br i1"));
+ }
+ #[test]
  fn cfg_and_checked_operators(){
   let ast=parse("fn main()->i64 { let n:i64=0; while n < 3 { n += 1; } return n-3; }").unwrap();
   let ir=emit_ir(&ast).unwrap();
