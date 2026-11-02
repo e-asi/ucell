@@ -224,21 +224,24 @@ impl Writer{
     let Kind::Sum(sum)=kind(*source)? else{
      return fail("tagged payload source not a sum");
     };
-    let expected=variant.tag(sum).ok_or_else(||
-     CodegenError("invalid payload variant".into())
-    )?;
-    let tag=self.tag(*source,sum);
-    let invalid=self.temp();
-    self.line(format!("{invalid} = icmp ne i8 {tag}, {expected}"));
-    self.check_or_trap(&invalid);
-    let extracted=self.temp();
-    self.line(format!("{extracted} = extractvalue {} {}, 1",
-     llvm(sum),reg(*source)));
-    if kind(*dest)?==Kind::Scalar(Scalar::Bool)&&wide(sum){
+    // tagged::lower runs verify_payload_tags() before this writer.
+    // Every extract is dominated by either a constructed tag or a
+    // successful IsTag branch. A second per-extract trap would add a
+    // redundant tag read, compare and branch on the hot match path.
+    let expected_kind=variant.payload(sum)
+     .ok_or_else(||CodegenError("invalid payload variant".into()))?
+     .ok_or_else(||CodegenError("variant has no payload".into()))?;
+    if kind(*dest)?!=Kind::Scalar(expected_kind){
+     return fail("invalid native tagged payload destination");
+    }
+    if expected_kind==Scalar::Bool&&wide(sum){
+     let extracted=self.temp();
+     self.line(format!("{extracted} = extractvalue {} {}, 1",
+      llvm(sum),reg(*source)));
      self.line(format!("{} = trunc i64 {extracted} to i1",reg(*dest)));
     }else{
-     self.line(format!("{} = add {} {}, 0",
-      reg(*dest),storage(sum),extracted));
+     self.line(format!("{} = extractvalue {} {}, 1",
+      reg(*dest),llvm(sum),reg(*source)));
     }
    }
   }
@@ -553,13 +556,35 @@ mod tests{
   assert!(ir.contains("insertvalue { i8, i1 }"));
  }
  #[test]
+ fn verified_payload_extraction_emits_no_redundant_tag_guard(){
+  let ast=parse(r#"
+   fn unwrap(x:Option<i64>)->i64{
+    match x {Some(n)=>{return n;},None=>{return 0;}}
+   }
+   fn main()->Option<i64>{return Some(unwrap(Some(4)));}
+  "#).unwrap();
+  let ir=emit_ir(&ast).unwrap();
+  // sum-returning main emits an independent invalid-tag trap, but
+  // the unwrapping native function should contain no internal trap.
+  let start=ir.find("define i64 @ucell_unwrap(").unwrap();
+  let end=ir[start..].find("\n}\n").unwrap()+start;
+  let body=&ir[start..end];
+  assert!(body.contains("extractvalue { i8, i64 }"));
+  assert!(body.contains("icmp eq i8"));
+  assert!(!body.contains("tagtrap"));
+  assert!(!body.contains("call void @llvm.trap()"));
+ }
+ #[test]
  fn result_error_payload_is_propagated_without_collapsing_to_none(){
   let ast=parse("fn read()->Result<i64,bool>{return Err(true);} \
    fn main()->Result<u64,bool>{let n:i64=read()?;return Ok(9);}")
    .unwrap();
   let ir=emit_ir(&ast).unwrap();
-  assert!(ir.contains("icmp ne i8"));
+  // The sum tag was checked by the branch preceding the Err
+  // extraction; no duplicate per-payload trap is required.
+  assert!(ir.contains("icmp eq i8"));
   assert!(ir.contains("zext i1"));
   assert!(ir.contains("extractvalue { i8, i64 }"));
+  assert!(!ir.contains("icmp ne i8"));
  }
 }
