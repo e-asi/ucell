@@ -366,3 +366,55 @@ Cargo workspace 是 `crates/*` 动态成员；这两个 crate 删除后不再成
 - ABI scope remains one LLVM image, without cross-version,
   external FFI or Actor hot-upgrade compatibility. No code was
   compiled, linked or tested.
+
+
+## 2026-11-02 P0 next: heterogeneous scalar + tagged call ABI and if-join lowering (SOURCE ONLY)
+
+- Work continued on **the same `feature/runtime-s0` branch**.
+  No SQL/PostgreSQL code was added; `main` was not changed.
+  Per user-established instruction, NO cargo check/build/test,
+  clang, llvm-as, integration tests, CI or benchmarks were run.
+- `ucellc-mir/src/tagged.rs`: `Signature.result` is now
+  `Kind` rather than always `Sum`. `Lower::call_value`
+  reads the concrete callee result and parameter types
+  (scalar or shallow tagged); `scalar_expr` supports typed
+  scalar-returning calls and `sum_expr` still supports
+  tagged constructors and calls. `Return` uses the actual
+  declared result kind; scalar-result functions cannot
+  use `?`, even if their operands are tagged.
+  MIR verifier checks call/result/argument kinds against each
+  exact declared signature. Source negative fixtures reject
+  implicit sum-to-scalar and wrong-family conversions.
+- `ucellc-llvm/src/tagged_llvm.rs` generates exact
+  `i64/i1/{i8,payload}` result and call argument types for
+  every native function. A mixed program with scalar main
+  uses scalar process-exit conversion; tagged main returns 0
+  for Some/Ok and 1 for None/Err. Mixed normal/Result LLVM
+  output fixture added.
+- `ucellc-llvm/src/lib.rs` and `ucellc-cli/src/main.rs`
+  select tagged MIR/LLVM when ANY signature contains a
+  shallow sum, including an argument to a scalar-returning
+  function. Pure scalar compilation continues using the
+  original scalar backend.
+- `ucellc-project/src/lib.rs`: closed-world static imports
+  accept typed scalar and tagged returns in one private LLVM
+  image. Reject nonconcrete return types, unsupported
+  generic/async declarations, sum nesting and unsupported
+  argument types in this tagged profile. Cross-code-image,
+  shared-library, hot-update and FFI ABIs remain unimplemented.
+- Tagged `Statement::If` now supports returning or falling
+  through to forward-only SSA-safe join blocks; empty else is
+  allowed and unguarded registers are never fabricated. Lexical
+  `Block` restores its outer local binding environment;
+  new branch-local bindings cannot escape and still must
+  pass SSA dominance checks. No loops/backedges, Phi values
+  or mutation across conditional joins yet.
+- New examples `examples/mixed-native/`,
+  `examples/mixed-project/`, and positive/negative MIR,
+  LLVM and module-linking source fixtures. Not run.
+- Next P0: pattern matching on tagged constructors
+  Some/None/Ok/Err; general typed CFG/Phi joins and
+  ownership/drop semantics, generic tagged values and
+  reusable module ABI. P1 Actor scheduling/IO, P2 hot
+  reload, P3 optimization, P4 stdlib follow the
+  `docs/CORE-ROADMAP.md` priority plan.
