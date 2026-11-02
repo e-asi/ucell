@@ -298,6 +298,45 @@ mod tests{
   fs::remove_dir_all(root).unwrap();
  }
  #[test]
+ fn source_regeneration_detects_swapped_signed_patch_metadata(){
+  let (root,project)=make_project();
+  let expected=ExpectedGeneratedMetadata{
+   async_contract:Some(fs::read(
+    root.join("actor-async-contract.bin")
+   ).unwrap()),
+   async_patches:Some(fs::read(
+    root.join("actor-async-patches.bin")
+   ).unwrap()),
+   ..Default::default()
+  };
+  let signing=SigningKey::from_bytes(&[19;32]);
+  let original=project.sign_with_expected(
+   &expected,&signing,"local",3
+  ).unwrap();
+  assert!(!original.is_empty());
+  // An attacker can replace a canonical patch with another valid
+  // patch for the SAME schema and handler ID. Schema-only checks
+  // would accept it; source-output parity must reject it.
+  let replacement=AsyncStatePatchPlan{
+   actor_type_id:27,schema_version:3,message_id:4,
+   result_kind:Kind::Bool,
+   changes:vec![FieldPatch{
+    id:1,op:PatchOp::Add,input:PatchInput::SelectBool{
+     when_true:Value::U64(9999),when_false:Value::U64(0)
+    }
+   }]
+  };
+  fs::write(root.join("actor-async-patches.bin"),
+   AsyncStatePatchDirectory{patches:vec![replacement]}
+    .encode(&project.schema).unwrap()).unwrap();
+  assert!(project.collect().is_ok(),
+   "a schema-compatible swapped patch is still structurally valid");
+  assert!(project.sign_with_expected(
+   &expected,&signing,"local",4
+  ).is_err(),"old/mismatched patch must never be signed as current source");
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
  fn signing_rejects_missing_contract_and_conflicting_patch_formats(){
   let (root,project)=make_project();
   fs::remove_file(root.join("actor-async-contract.bin")).unwrap();
