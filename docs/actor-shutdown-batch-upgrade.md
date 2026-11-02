@@ -51,3 +51,13 @@ cargo test -p ucellc-hir -p ucellc-mir -p ucellc-llvm
 ```
 
 以上命令是后续验收入口，不是已通过的报告。下一步还需要 Windows/Linux 真正执行、sanitizer/并发压力、百万级 Actor 内存与抢占验证，以及完整热更新发布回退的集成测试。
+
+
+## 本轮增量：转换重入、内存上限和镜像保留
+
+- `VersionedCell::migrate` 将用户自定义转换函数从状态锁内移至锁外，先使用锁内短暂快照，再在转换结束后按旧状态修订号和 CodeImage 发布身份进行条件提交。并发消息已修改状态时返回 `StateConflict`，不覆盖现有状态。
+- `migrate_additive_batch_bounded` 根据 `ucell_schema::encoded_size` 估计全部候选状态的规范编码字节量。该函数不产生额外的编码字节数组；`migrate_additive_batch` 使用 64 MiB 默认预算。预算仅限制候选状态的规范长度，不等于迁移所有快照的实际总内存峰值。
+- `restore_batch_after_upgrade` 提供单进程多 Actor 的条件批量检查点回退：验证来源、全体修订号和新发布身份后统一提交，不允许在已有新消息时只回滚部分 Actor。
+- `CodeRegistry::try_stage_pinned` 原子地暂存并 pin CodeImage；`UpgradeCoordinator` 将该引用保留到最终提交或拒绝。新镜像不能被预检期间的并发回收提前卸载。
+- 失败暂存的 CodeImage 析构、成功提交后旧 CodeImage 引用释放，均在协调器内部状态锁释放后进行，避免原生 DLL/SO 析构回调重入造成自锁。
+- 以上均为未编译/未运行的源码实现与测试用例。真实 ABI、生命周期、分布式故障恢复与性能仍需验收。
