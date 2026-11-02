@@ -156,12 +156,17 @@ impl<M> TaggedMailbox<M>{
  /// messages. An empty closed mailbox wakes and returns Closed.
  pub fn close(&self){
   let mut state=lock(&self.state);
+  if state.closed{return;}
   state.closed=true;
+  drop(state);
+  // Waiters must see closure before notification; wakeups are
+  // deliberately issued after releasing the contended queue mutex.
   self.wake.notify_all();
  }
  pub fn try_send(&self,tag:Tag,message:M)->Result<(),SendError<M>>{
   let mut state=lock(&self.state);
   state.append(tag,message)?;
+  drop(state);
   self.wake.notify_all();
   Ok(())
  }
@@ -188,6 +193,8 @@ impl<M> TaggedMailbox<M>{
   for (tag,message) in messages{
    state.append_unchecked(tag,message);
   }
+  drop(state);
+  // No wakeup is ever sent on a failed batch.
   self.wake.notify_all();
   Ok(())
  }
@@ -359,6 +366,32 @@ mod tests{
   }
   assert_eq!(q.len(),0);
   assert!(lock(&q.state).by_tag.is_empty());
+ }
+ #[test]
+ fn waiting_selective_receivers_wake_after_atomic_batch_or_close(){
+  use std::sync::Arc;
+  use std::thread;
+  use std::sync::mpsc;
+  let queue=Arc::new(TaggedMailbox::new(16));
+  let (started,ready)=mpsc::channel();
+  let waiter=Arc::clone(&queue);
+  let waiting=thread::spawn(move||{
+   started.send(()).unwrap();
+   waiter.recv_tag(19,Duration::from_secs(3))
+  });
+  ready.recv_timeout(Duration::from_secs(1)).unwrap();
+  queue.try_send_batch(vec![(5,10),(19,20),(5,30)]).unwrap();
+  assert_eq!(waiting.join().unwrap(),Ok(20));
+  assert_eq!(queue.try_recv_any_batch(2),Ok(vec![(5,10),(5,30)]));
+  let (started,ready)=mpsc::channel();
+  let waiter=Arc::clone(&queue);
+  let waiting=thread::spawn(move||{
+   started.send(()).unwrap();
+   waiter.recv_tag(27,Duration::from_secs(3))
+  });
+  ready.recv_timeout(Duration::from_secs(1)).unwrap();
+  queue.close();
+  assert_eq!(waiting.join().unwrap(),Err(RecvError::Closed));
  }
  #[test]
  fn per_tag_head_and_tail_recover_after_emptying_and_reinserting(){
