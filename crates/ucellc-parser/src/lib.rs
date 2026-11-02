@@ -281,8 +281,13 @@ impl Parser{
  }
  fn program(&mut self)->Result<Program,Vec<Diagnostic>>{
   let module=if self.eat("module"){
-   match self.name(){Ok(name)=>{if let Err(e)=self.expect(";"){return Err(vec![e]);}Some(name)}
-    Err(e)=>return Err(vec![e])}
+   let mut name=match self.name(){Ok(name)=>name,Err(e)=>return Err(vec![e])};
+   while self.eat("."){
+    let segment=match self.name(){Ok(n)=>n,Err(e)=>return Err(vec![e])};
+    name.push('.');name.push_str(&segment);
+   }
+   if let Err(e)=self.expect(";"){return Err(vec![e]);}
+   Some(name)
   }else{None};
   let mut items=Vec::new();
   while !self.eof(){
@@ -318,6 +323,12 @@ pub fn parse(source:&str)->Result<Program,Vec<Diagnostic>>{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]
+ fn dotted_utf8_module_names_are_parsed_as_full_paths(){
+  let parsed=parse("module game.玩家.math; pub fn add(n:i64)->i64 { return n; }").unwrap();
+  assert_eq!(parsed.module,Some("game.玩家.math".into()));
+  assert!(parse("module game.; fn main() {}").is_err());
+ }
  #[test]
  fn function_precedence(){
   let p=parse("module m; fn main() -> i64 { let x = 1 + 2 * 3; return x; }").unwrap();
