@@ -531,16 +531,20 @@ impl Lower<'_>{
    };
    self.locals=outer.clone();
    if let Pattern::Variant{name,binding:Some(binding)}=&arm.pattern{
-    if self.locals.contains_key(binding){
-     return fail("variant payload binding shadows an existing local");
+    // '_' is a discard pattern, not a binding or an unnecessary
+    // native aggregate payload extraction.
+    if binding!="_"{
+     if self.locals.contains_key(binding){
+      return fail("variant payload binding shadows an existing local");
+     }
+     let Kind::Sum(sum)=source_kind else{unreachable!()};
+     let variant=Self::match_variant(name)?;
+     let payload_kind=variant.payload(sum)
+      .expect("validated sum family").expect("validated payload");
+     let extracted=self.reg(Kind::Scalar(payload_kind));
+     self.op(Op::Payload{dest:extracted,source,variant});
+     self.locals.insert(binding.clone(),extracted);
     }
-    let Kind::Sum(sum)=source_kind else{unreachable!()};
-    let variant=Self::match_variant(name)?;
-    let payload_kind=variant.payload(sum)
-     .expect("validated sum family").expect("validated payload");
-    let extracted=self.reg(Kind::Scalar(payload_kind));
-    self.op(Op::Payload{dest:extracted,source,variant});
-    self.locals.insert(binding.clone(),extracted);
    }
    self.statements(&arm.body)?;
    if self.blocks[self.current.0].exit.is_none(){open.push(self.current);}
@@ -965,6 +969,21 @@ mod tests{
     match input{Some(value)=>{},None=>{}} \
     return Some(value);}";
   assert!(lower(&parse(source).unwrap()).is_err());
+ }
+ #[test]
+ fn ignored_variant_payloads_skip_native_extraction(){
+  let source=
+   "fn f(input:Result<i64,bool>)->Result<i64,bool>{ \
+    match input{Ok(_)=>{return Ok(10);},Err(_)=>{return Err(false);}}}";
+  let functions=lower(&parse(source).unwrap()).unwrap();
+  assert!(functions[0].blocks.iter().flat_map(|b|&b.operations)
+   .any(|op|matches!(op,Op::IsTag{..})));
+  assert!(!functions[0].blocks.iter().flat_map(|b|&b.operations)
+   .any(|op|matches!(op,Op::Payload{..})));
+  let wrong=
+   "fn f(input:Option<i64>)->Option<i64>{ \
+    match input{Some(_)=>{return Some(_);},None=>{return None();}}}";
+  assert!(lower(&parse(wrong).unwrap()).is_err());
  }
  #[test]
  fn tagged_sum_match_extracts_typed_payloads_and_exhaustive_variants(){
