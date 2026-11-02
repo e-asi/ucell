@@ -73,6 +73,12 @@ fn symbol(name:&str)->Result<()>{
 pub fn generate(
  program:&Program,original_source:&str,qualified:&str,version:u32,root:&Path
 )->Result<Generated>{
+ generate_baseline(program,original_source,qualified,version,root,false)
+}
+fn generate_baseline(
+ program:&Program,original_source:&str,qualified:&str,
+ version:u32,root:&Path,compiled_only:bool
+)->Result<Generated>{
  if version==0{return fail("async guest schema version must be nonzero");}
  let (owner,name)=match qualified.split_once('.') {
   Some((actor,handler))=>(Some(actor),handler),
@@ -94,7 +100,11 @@ pub fn generate(
  let function=function.ok_or_else(||
   Error(format!("async function or Actor handler {qualified} not found")))?;
  let plan=lower(function).map_err(|e|Error(e.0))?;
- validate_plan(&plan)?;
+ // The legacy embedded PlanMachine interpreter cannot execute nested
+ // match/if statements. Direct Rust and LLVM codegen consume verified
+ // typed async MIR and may lower finite non-suspending match branches.
+ // Never claim interpreter compatibility for compiled-only statements.
+ if !compiled_only{validate_plan(&plan)?;}
  let _typed_mir=lower_typed_mir(&plan).map_err(|e|Error(e.0))?;
  let mut hash=Sha256::new();
  if owner.is_some(){hash.update(b"ucell.Actor.type_id.v1\0");}
@@ -158,7 +168,7 @@ pub fn generate_llvm_guest(
 pub fn generate_direct(
  program:&Program,qualified:&str,version:u32,root:&Path
 )->Result<Generated>{
- let baseline=generate(program,"",qualified,version,root)?;
+ let baseline=generate_baseline(program,"",qualified,version,root,true)?;
  let (owner,name)=match qualified.split_once('.'){
   Some((owner,name))=>(Some(owner),name),
   None=>(None,qualified),
