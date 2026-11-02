@@ -762,6 +762,78 @@ fn verify_ssa(function:&FunctionMir)->Result<()>{
  }
  Ok(())
 }
+/// A payload extract must be dominated by proof of the exact variant
+/// tag. Syntax lowering already creates tag branches, but this verifier
+/// also protects LLVM from forged MIR and future unsafe optimization passes.
+///
+/// All tagged CFG edges are forward-only. For each successor, propagate
+/// known (sum register -> tag) facts and intersect them at joins. The
+/// false edge of an IsTag test proves the complementary tag because
+/// Option/Result in this native profile have exactly two alternatives.
+fn verify_payload_tags(function:&FunctionMir)->Result<()>{
+ let mut tests=HashMap::<Reg,(Reg,u8)>::new();
+ for block in &function.blocks{
+  for operation in &block.operations{
+   if let Op::IsTag{dest,source,tag}=operation{
+    tests.insert(*dest,(*source,*tag));
+   }
+  }
+ }
+ let mut incoming=vec![Vec::<HashMap<Reg,u8>>::new();function.blocks.len()];
+ for (index,block) in function.blocks.iter().enumerate(){
+  let mut known=if index==0{
+   HashMap::<Reg,u8>::new()
+  }else{
+   let Some((first,remaining))=incoming[index].split_first() else{
+    return fail("unreachable tagged CFG in payload verifier");
+   };
+   let mut facts=first.clone();
+   facts.retain(|reg,tag|remaining.iter()
+    .all(|incoming|incoming.get(reg)==Some(tag)));
+   facts
+  };
+  for operation in &block.operations{
+   match operation{
+    Op::Make{dest,sum,variant,..}=>{
+     let tag=variant.tag(*sum)
+      .ok_or_else(||Error("invalid constructed variant tag".into()))?;
+     known.insert(*dest,tag);
+    }
+    Op::Payload{source,variant,..}=>{
+     let Some(Kind::Sum(sum))=function.kinds.get(source.0) else{
+      return fail("payload proof references a non-sum value");
+     };
+     let expected=variant.tag(*sum)
+      .ok_or_else(||Error("payload proof has wrong variant family".into()))?;
+     if known.get(source)!=Some(&expected){
+      return fail("tagged payload extraction lacks a dominating tag proof");
+     }
+    }
+    _=>{}
+   }
+  }
+  let exit=block.exit.as_ref()
+   .ok_or_else(||Error("unterminated tagged CFG in payload verifier".into()))?;
+  match exit{
+   Exit::Return(_)=>{},
+   Exit::Jump(target)=>incoming[target.0].push(known),
+   Exit::Branch{cond,yes,no}=>{
+    if let Some(&(source,tag))=tests.get(cond){
+     let mut when_true=known.clone();
+     when_true.insert(source,tag);
+     let mut when_false=known;
+     when_false.insert(source,1-tag);
+     incoming[yes.0].push(when_true);
+     incoming[no.0].push(when_false);
+    }else{
+     incoming[yes.0].push(known.clone());
+     incoming[no.0].push(known);
+    }
+   }
+  }
+ }
+ Ok(())
+}
 /// Bounds, scalar kinds, aggregate tags and SSA dominance before
 /// native LLVM emission.
 pub fn verify(function:&FunctionMir,signatures:&HashMap<String,Signature>)->Result<()>{
@@ -882,12 +954,66 @@ pub fn verify(function:&FunctionMir,signatures:&HashMap<String,Signature>)->Resu
   }
  }
  verify_ssa(function)?;
+ verify_payload_tags(function)?;
  Ok(())
 }
 #[cfg(test)]
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn tagged_verifier_rejects_unguarded_and_wrong_variant_payloads(){
+  let sum=Sum::Option(Scalar::I64);
+  let sig=Signature{
+   parameters:vec![Kind::Sum(sum)],result:Kind::Scalar(Scalar::I64)
+  };
+  let mut signatures=HashMap::new();
+  signatures.insert("bad".into(),sig.clone());
+  let bad=FunctionMir{
+   name:"bad".into(),signature:sig,kinds:vec![
+    Kind::Sum(sum),Kind::Scalar(Scalar::I64)
+   ],parameters:vec![Reg(0)],
+   blocks:vec![BasicBlock{
+    operations:vec![Op::Payload{
+     dest:Reg(1),source:Reg(0),variant:Variant::Some
+    }],exit:Some(Exit::Return(Reg(1)))
+   }]
+  };
+  assert!(verify(&bad,&signatures).is_err());
+  // Forged MIR cannot extract the successful payload on a known None
+  // path, even if source and output scalar kinds look correct.
+  let mut wrong=bad.clone();
+  wrong.kinds.push(Kind::Scalar(Scalar::Bool));
+  wrong.blocks[0].operations.insert(0,Op::IsTag{
+   dest:Reg(2),source:Reg(0),tag:0
+  });
+  // Test the tag proof on an explicit success branch.
+  wrong.blocks[0].operations.retain(|op|!matches!(op,Op::Payload{..}));
+  wrong.blocks[0].exit=Some(Exit::Branch{
+   cond:Reg(2),yes:Block(1),no:Block(2)
+  });
+  wrong.blocks.push(BasicBlock{
+   operations:vec![Op::Payload{
+    dest:Reg(1),source:Reg(0),variant:Variant::Some
+   }],exit:Some(Exit::Return(Reg(1)))
+  });
+  wrong.blocks.push(BasicBlock{
+   operations:vec![Op::ConstI64{dest:Reg(3),value:0}],
+   exit:Some(Exit::Return(Reg(3)))
+  });
+  wrong.kinds.push(Kind::Scalar(Scalar::I64));
+  assert!(verify(&wrong,&signatures).is_err());
+ }
+ #[test]
+ fn exhaustive_tagged_match_payload_extractions_have_dominating_proofs(){
+  let ast=parse(
+   "fn choose(x:Option<i64>)->Option<i64>{ \\
+    match x{Some(n)=>{return Some(n);},None=>{return None();}}} \\
+    fn check(x:Result<i64,bool>)->Result<i64,bool>{ \\
+    match x{Ok(n)=>{return Ok(n);},Err(e)=>{return Err(e);}}}"
+  ).unwrap();
+  assert!(lower(&ast).is_ok());
+ }
  #[test]
  fn result_try_creates_early_return_and_success_payload_edges(){
   let source="fn read()->Result<i64,bool>{return Ok(7);} \
