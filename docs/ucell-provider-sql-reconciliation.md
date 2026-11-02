@@ -42,6 +42,46 @@ journal completion. The recommended Host path uses
 standalone journal. A lease revocation between PostgreSQL lookup
 and journal append causes the inbox to fail closed.
 
+## Host-facing guarded execution
+
+`GuardedSqlActor` combines the SAME `Arc<PgAuthority>` used for
+transactional SQL, the current owner `LeaseSupervisor` and the
+original `DurableWireGate`. It is not a replacement for the
+DurableInbox and must be used only with a strong owner- and
+segment-fenced journal.
+
+```rust
+let actor = GuardedSqlActor::new(
+    authority.clone(), owner,
+    Duration::from_secs(30),
+    Duration::from_secs(5),
+)?;
+actor.heartbeat()?; // Host shared scheduler, including idle Actors
+let once = actor.execute_wire_once(
+    &gate, &wire, original_signed_release_id,
+    |transaction| {
+        // Business SQL must run exclusively through transaction.
+        // Return the exact successful canonical WireResponse.
+        execute_business_sql(transaction)
+    },
+)?;
+let confirmed = actor.reconcile(&gate, &wire)?;
+```
+
+The execution API refuses requests not already in
+`IntentLogged`, an Actor whose gate is not bound to the current
+owner epoch, a different original signed release, or a mismatched
+response Actor type, schema, handler, request ID or status.
+`PgAuthority::execute_once_sql` either commits the exact original
+successful wire packet with business SQL, or replays its existing
+bytes without invoking the callback.
+
+The guarded adapter's `heartbeat()` is explicitly driven by a
+SHARED Host scheduler; creating the adapter does NOT create an
+automatic background task. On a failed/ambiguous renewal, it
+becomes permanently sealed and requires a new owner claim.
+Network interruption and Host pause remain deployment concerns.
+
 ## Important boundaries
 
 - SQL callback must store the **entire** canonical successful public
