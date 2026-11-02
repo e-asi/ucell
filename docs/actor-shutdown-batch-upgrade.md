@@ -1,0 +1,45 @@
+# Actor 运行时关闭与进程内批量迁移（源码原型）
+
+> 分支：`feature/runtime-s0`。本阶段按约定只提交源码和回归测试，尚未执行编译、测试、LLVM 验证或性能基准；不可作为生产验收结论。
+
+## Actor Runtime 关闭
+
+`Runtime::shutdown()` 首先关闭调度器入队边界并处理调度工作线程，然后通过弱引用注册表关闭剩余存活 Actor。不同 `ActorRef<M>` 的消息类型不会要求运行时复制或擦除消息本身，统一关闭仅操作 Actor 的控制边界。
+
+- 关闭将待处理消息移出邮箱锁后析构；已运行处理器不能被抢占。
+- 仅当运行中的 handler 和队列资源释放完毕，才发出一次 `ActorExit`。
+- 显式关闭和 Runtime 统一关闭共享一条幂等路径。退出监视器和回调不在邮箱锁下运行。
+- `ActorRef` 不会因运行时维护注册表而被强引用常驻；弱记录按几何容量阈值压缩。
+- 运行时已经停止时，`ActorRef::try_send` 返回 `RuntimeStopped`。
+- 若处理器阻塞，`shutdown` 仍可能被阻塞；没有内核级抢占或强行线程终止。
+
+## 热更新：进程内 Actor 批量加法式迁移
+
+`ucell_upgrade::migrate_additive_batch(cells, target, schema)` 当前支持最多 1024 个 **同一逻辑 Schema 类型** 的 `VersionedCell`：
+
+1. 为每个 Actor 捕获旧 CodeImage、schema、Value 和修订号，并计算/验证新的候选状态。这一步不会长时间持有任何 Actor 状态锁。
+2. 依据 Actor 对象的进程内地址对锁排序，获取整批锁。
+3. 在写入前一次性验证所有修订号、版本、发布身份和 Schema 未改变；任一个失败，则整批不提交。
+4. 所有条件通过后替换全部状态，递增修订号；释放所有锁后销毁旧镜像引用。
+
+重复的 Actor、迁移类型不兼容、修订号耗尽、任何一个 Actor 在准备阶段被并发消息修改，都必须拒绝批量提交。
+
+批量迁移不涵盖异步 continuation 的执行帧，不回滚网络或外部副作用，不提供跨节点事务一致性，也不自动协调 `UpgradeCoordinator` 的默认 CodeImage 激活。调用方仍必须对新消息接纳、版本目录和健康检查安排完整的发布屏障。
+
+## 热更新版本清理
+
+健康检查失败，`UpgradeCoordinator` 先使用 `CodeRegistry::activate_if_active` 条件恢复旧默认镜像，再尝试 `retire_if_unpinned` 只回收被拒绝的新版本。
+
+若新版本仍被 Actor、异步帧或原生回调引用，镜像不能卸载，必须等持有者释放后再回收。所有 DLL/SO 资源析构都应在注册表锁外执行。
+
+## 验收（尚未执行）
+
+```powershell
+cargo test -p ucell-runtime
+cargo test -p ucell-upgrade
+cargo test -p ucell-code-lifetime
+cargo test -p ucell-memory
+cargo test -p ucellc-hir -p ucellc-mir -p ucellc-llvm
+```
+
+以上命令是后续验收入口，不是已通过的报告。下一步还需要 Windows/Linux 真正执行、sanitizer/并发压力、百万级 Actor 内存与抢占验证，以及完整热更新发布回退的集成测试。
