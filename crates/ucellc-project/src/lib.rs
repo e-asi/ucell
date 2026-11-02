@@ -282,6 +282,8 @@ fn check_native_profile(modules:&[Module])->Result<bool>{
    }
    tagged|=function.output.as_ref().is_some_and(|ty|
     matches!(ty.name.as_str(),"Option"|"Result")
+   )||function.params.iter().any(|p|
+    matches!(p.ty.name.as_str(),"Option"|"Result")
    );
   }
  }
