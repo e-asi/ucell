@@ -125,7 +125,7 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
      events.push(DurableTcpEvent::Admission(admission));
     },
     Err(rejected)=>{
-     if matches!(rejected.reason,DurableIngressError::Full){
+     if matches!(&rejected.reason,DurableIngressError::Full){
       // Exactly one owned request is retained; it has not crossed
       // the dispatch intent boundary and is safe to try again.
       self.held=Some(rejected.original);
