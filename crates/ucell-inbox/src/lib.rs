@@ -599,6 +599,111 @@ mod tests{
   std::env::temp_dir().join(format!("ucell-inbox-{}-{nonce}",std::process::id()))
  }
  fn key()->RequestKey{RequestKey{actor:ActorKey{durable_id:0x2001,incarnation:1},request_id:37}}
+ struct TestOwnerAuthority{
+  epoch:std::sync::atomic::AtomicU64,
+ }
+ impl OwnerEpochAuthority for TestOwnerAuthority{
+  fn verify_current(&self,owner:OwnerEpoch)->Result<(),Error>{
+   use std::sync::atomic::Ordering;
+   if owner.actor!=key().actor||owner.token!=0xabc||
+      self.epoch.load(Ordering::SeqCst)!=owner.epoch{
+    return Err(Error::Fenced);
+   }
+   Ok(())
+  }
+ }
+ fn owned_inbox(path:&Path,authority:std::sync::Arc<TestOwnerAuthority>)
+ ->DurableInbox{
+  let owner=OwnerEpoch{actor:key().actor,epoch:1,token:0xabc};
+  DurableInbox::open(path).unwrap()
+   .with_owner_fence(OwnerFence::new(owner,authority).unwrap())
+   .unwrap()
+ }
+ #[test]
+ fn online_rotation_keeps_same_arc_handlers_and_uncertain_entries(){
+  let source=path();let segment=path();
+  let authority=std::sync::Arc::new(TestOwnerAuthority{
+   epoch:std::sync::atomic::AtomicU64::new(1)
+  });
+  let inbox=std::sync::Arc::new(owned_inbox(&source,authority));
+  let held=std::sync::Arc::clone(&inbox);
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  let reply=encode(&Value::U64(99)).unwrap();
+  let uncommitted=RequestKey{request_id:98,..key()};
+  inbox.prepare(key(),[1;32],[2;32],&frame).unwrap();
+  inbox.mark_dispatched(key()).unwrap();
+  inbox.complete(key(),&reply).unwrap();
+  inbox.prepare(uncommitted,[1;32],[2;32],&frame).unwrap();
+  inbox.mark_dispatched(uncommitted).unwrap();
+  let previous=inbox.checked_head().unwrap();
+  let metadata=inbox.rotate_online(&segment,|old,metadata|{
+   assert_eq!(old,previous);
+   assert_eq!(metadata.source_sequence,old.sequence);
+   assert_eq!(metadata.source_tip,old.tip);
+   Ok(())
+  }).unwrap();
+  assert_eq!(held.sequence(),previous.sequence);
+  assert_eq!(held.prepare(key(),[1;32],[2;32],&frame).unwrap(),
+   Admission::Committed(reply.clone()));
+  assert_eq!(held.prepare(uncommitted,[1;32],[2;32],&frame).unwrap(),
+   Admission::Uncertain);
+  assert_eq!(held.pending_reconciliation().len(),1);
+  // A worker that already holds this Arc can complete its original
+  // dispatched request after the file switch, without reexecution.
+  held.complete(uncommitted,&reply).unwrap();
+  let new_head=inbox.checked_head().unwrap();
+  assert_eq!(new_head.sequence,previous.sequence+1);
+  drop(held);drop(inbox);
+  assert_eq!(DurableInbox::open_with_floor(&source,previous.sequence)
+   .unwrap().sequence(),previous.sequence);
+  let restored=DurableInbox::open_checkpoint_with_verified_head(
+   &segment,metadata.anchor(),new_head
+  ).unwrap();
+  assert_eq!(restored.prepare(uncommitted,[1;32],[2;32],&frame)
+   .unwrap(),Admission::Committed(reply));
+  drop(restored);
+  std::fs::remove_file(source).unwrap();
+  std::fs::remove_file(segment).unwrap();
+ }
+ #[test]
+ fn stale_owner_is_sealed_before_request_admission_or_replay(){
+  use std::sync::atomic::Ordering;
+  let source=path();
+  let authority=std::sync::Arc::new(TestOwnerAuthority{
+   epoch:std::sync::atomic::AtomicU64::new(1)
+  });
+  let inbox=owned_inbox(&source,std::sync::Arc::clone(&authority));
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  inbox.prepare(key(),[1;32],[2;32],&frame).unwrap();
+  authority.epoch.store(2,Ordering::SeqCst);
+  assert!(matches!(inbox.checked_find(key()),Err(Error::Fenced)));
+  assert!(inbox.is_sealed());
+  assert!(matches!(inbox.mark_dispatched(key()),Err(Error::Sealed)));
+  assert!(matches!(inbox.prepare(key(),[1;32],[2;32],&frame),
+   Err(Error::Sealed)));
+  drop(inbox);std::fs::remove_file(source).unwrap();
+ }
+ #[test]
+ fn online_publish_ambiguity_poison_fences_old_journal(){
+  let source=path();let successor=path();
+  let authority=std::sync::Arc::new(TestOwnerAuthority{
+   epoch:std::sync::atomic::AtomicU64::new(1)
+  });
+  let inbox=owned_inbox(&source,authority);
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  inbox.prepare(key(),[1;32],[2;32],&frame).unwrap();
+  assert!(matches!(inbox.rotate_online(&successor,|_,_|Err(Error::Fenced)),
+   Err(Error::Fenced)));
+  assert!(matches!(inbox.checked_find(key()),Err(Error::Poisoned)));
+  assert!(matches!(inbox.prepare(key(),[1;32],[2;32],&frame),
+   Err(Error::Poisoned)));
+  drop(inbox);
+  // Recovery must consult external authority to decide which file
+  // was committed; both files remain untouched for operator recovery.
+  assert!(source.exists());assert!(successor.exists());
+  std::fs::remove_file(source).unwrap();
+  std::fs::remove_file(successor).unwrap();
+ }
  #[test]
  fn durable_prepare_intent_and_commit_replay(){
   let path=path();
