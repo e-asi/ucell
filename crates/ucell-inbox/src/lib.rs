@@ -166,6 +166,15 @@ impl DurableInbox{
     &current.path,current.anchor,current.min_sequence
    )?,
   };
+  // The owner epoch may be unchanged while the SAME owner publishes
+  // a newer generation during disk parsing. A second independently
+  // linearizable directory read is mandatory after locking/opening
+  // the selected file, before that instance can serve any request.
+  let observed=authority.current_segment(owner)?;
+  observed.validate()?;
+  if observed!=current||observed.owner!=owner{
+   return Err(Error::Fenced);
+  }
   inbox.with_owner_fence(OwnerFence::new(owner,authority)?)
  }
  fn open_internal(
