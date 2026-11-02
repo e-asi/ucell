@@ -614,6 +614,46 @@ impl BatchMigrationReceipt{
     pub fn is_empty(&self)->bool{self.previous.is_empty()}
     pub fn target_version(&self)->u64{self.target_version}
     pub fn target_release_id(&self)->[u8;32]{self.target_release_id}
+    /// Verify that every migrated Actor is STILL at the exact
+    /// revision and release from this receipt, without changing state.
+    /// This is a snapshot gate before enabling new message ingress,
+    /// NOT a reservation: callers must keep Actors quiescent until
+    /// they publish the new CodeImage and reopen routing.
+    pub fn verify_published(&self,cells:&[&VersionedCell])
+        ->Result<(),UpgradeError>{
+        if cells.len()!=self.previous.len(){
+            return Err(UpgradeError::StateConflict);
+        }
+        if cells.is_empty(){return Ok(());}
+        let mut seen=HashSet::with_capacity(cells.len());
+        for (cell,checkpoint) in cells.iter().zip(&self.previous){
+            let ptr=*cell as *const VersionedCell as usize;
+            if !seen.insert(ptr)||
+               !Arc::ptr_eq(&cell.identity,&checkpoint.owner){
+                return Err(UpgradeError::StateConflict);
+            }
+        }
+        let mut order=(0..cells.len()).collect::<Vec<_>>();
+        order.sort_unstable_by_key(|&idx|
+            cells[idx] as *const VersionedCell as usize
+        );
+        let mut guards=Vec::with_capacity(cells.len());
+        for index in order{
+            guards.push((index,lock(&cells[index].inner)));
+        }
+        for (index,inner) in &guards{
+            let checkpoint=&self.previous[*index];
+            let expected=checkpoint.revision.checked_add(1)
+                .ok_or(UpgradeError::RevisionExhausted)?;
+            if inner.revision!=expected||
+               inner.code.version!=self.target_version||
+               inner.code.release_id!=self.target_release_id||
+               inner.schema.type_id!=checkpoint.schema.type_id{
+                return Err(UpgradeError::StateConflict);
+            }
+        }
+        Ok(())
+    }
     /// Performs a one-use, all-or-nothing compare-and-restore of the
     /// supplied Actors, in the SAME order used for migration.
     /// A duplicate/missing/reordered Actor fails before committing.
@@ -788,6 +828,31 @@ mod tests {
         assert_eq!((first.revision(),second.revision()),(2,2));
         assert_eq!(receipt.rollback(&[&first,&second]),
             Err(UpgradeError::StateConflict));
+    }
+    #[test]
+    fn receipt_verify_published_accepts_exact_target_until_actor_turn(){
+        let one=VersionedCell::new(
+            Arc::new(CodeImage::new(1,[1;32],1,())),schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(3))]))
+        ).unwrap();
+        let two=VersionedCell::new(
+            Arc::new(CodeImage::new(1,[1;32],1,())),schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(8))]))
+        ).unwrap();
+        let receipt=migrate_additive_batch_checkpointed(
+            &[&one,&two],Arc::new(CodeImage::new(2,[2;32],2,())),schema(2)
+        ).unwrap();
+        assert_eq!(receipt.verify_published(&[&one,&two]),Ok(()));
+        assert_eq!(receipt.verify_published(&[&two,&one]),
+            Err(UpgradeError::StateConflict));
+        one.dispatch(|state|{
+            let Value::Record(fields)=state else{panic!("record")};
+            fields.insert(1,Value::I64(4));
+            Ok(())
+        }).unwrap();
+        assert_eq!(receipt.verify_published(&[&one,&two]),
+            Err(UpgradeError::StateConflict));
+        assert_eq!(two.version(),2);
     }
     #[test]
     fn migration_receipt_rejects_replaced_release_even_with_same_version(){
