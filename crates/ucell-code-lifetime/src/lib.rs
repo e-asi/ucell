@@ -60,8 +60,11 @@ impl CodeRegistry {
     /// Fallible admission that returns the rejected image to its caller.
     /// A native image's keepalive Drop may execute guest unload callbacks,
     /// so callers coordinating an upgrade can drop it OUTSIDE their locks.
-    pub fn try_stage(&self, image:CodeImage)
-        ->Result<(),(RegistryError,CodeImage)> {
+    /// Atomically stage and pin a native image. The returned pin
+    /// protects preflighted code from concurrent reclaim before it
+    /// becomes the active publication.
+    pub fn try_stage_pinned(&self,image:CodeImage)
+        ->Result<Arc<CodeImage>,(RegistryError,CodeImage)> {
         let mut state=lock(&self.state);
         if state.entries.contains_key(&image.version){
             return Err((RegistryError::Duplicate,image));
@@ -69,8 +72,13 @@ impl CodeRegistry {
         if state.entries.len()>=self.max_versions{
             return Err((RegistryError::RetentionLimit,image));
         }
-        state.entries.insert(image.version,Arc::new(image));
-        Ok(())
+        let pin=Arc::new(image);
+        state.entries.insert(pin.version,Arc::clone(&pin));
+        Ok(pin)
+    }
+    pub fn try_stage(&self, image:CodeImage)
+        ->Result<(),(RegistryError,CodeImage)> {
+        self.try_stage_pinned(image).map(drop)
     }
     pub fn stage(&self, image: CodeImage) -> Result<(), RegistryError> {
         self.try_stage(image).map_err(|(error,rejected)|{
@@ -179,6 +187,17 @@ mod tests {
         assert_eq!(registry.active().version, 2);
         drop(registry.activate_if_active(2, 3).unwrap());
         assert_eq!(registry.active().version, 3);
+    }
+    #[test]
+    fn staged_native_image_cannot_be_retired_until_preflight_pin_is_released(){
+        let registry=CodeRegistry::new(image(1),2).unwrap();
+        let pin=registry.try_stage_pinned(image(2)).unwrap();
+        assert_eq!(pin.version,2);
+        assert!(!registry.retire_if_unpinned(2));
+        assert_eq!(registry.versions(),vec![1,2]);
+        drop(pin);
+        assert!(registry.retire_if_unpinned(2));
+        assert_eq!(registry.versions(),vec![1]);
     }
     #[test]
     fn failed_stage_returns_native_keepalive_without_dropping_under_registry_lock(){
