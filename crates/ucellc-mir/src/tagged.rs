@@ -74,6 +74,9 @@ pub enum Op{
  Make{dest:Reg,sum:Sum,variant:Variant,payload:Option<Reg>},
  IsTag{dest:Reg,source:Reg,tag:u8},
  Payload{dest:Reg,source:Reg,variant:Variant},
+ /// A typed SSA join, located at the beginning of its destination
+ /// block. Every CFG predecessor contributes exactly one live source.
+ Phi{dest:Reg,sources:Vec<(Block,Reg)>},
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Exit{
@@ -587,6 +590,33 @@ impl Lower<'_>{
       return fail("duplicate tagged local binding");
      }
     }
+    Statement::Expr(Expr::Binary{operator,left,right})
+      if matches!(operator.as_str(),"="|"+="|"-="|"*="|"/=")=>{
+     let Expr::Variable(name)=left.as_ref() else{
+      return fail("tagged assignment target must be a local variable");
+     };
+     let old=*self.locals.get(name).ok_or_else(||
+      Error(format!("assignment to undeclared tagged local {name}"))
+     )?;
+     let expected=self.kind(old)?;
+     let rhs=self.expr_as(right,expected)?;
+     let updated=if operator=="="{rhs}else{
+      if !matches!(expected,Kind::Scalar(Scalar::I64|Scalar::U64)){
+       return fail("compound assignment requires an integer local");
+      }
+      let dest=self.reg(expected);
+      let operation=match operator.as_str(){
+       "+="=>Op::Add{dest,left:old,right:rhs},
+       "-="=>Op::Subtract{dest,left:old,right:rhs},
+       "*="=>Op::Multiply{dest,left:old,right:rhs},
+       "/="=>Op::Divide{dest,left:old,right:rhs},
+       _=>unreachable!(),
+      };
+      self.op(operation);
+      dest
+     };
+     self.locals.insert(name.clone(),updated);
+    }
     Statement::Return(Some(value))=>{
      let result=self.expr_as(value,self.sig.result)?;
      self.exit(Exit::Return(result))?;
@@ -596,20 +626,23 @@ impl Lower<'_>{
      let yes=self.block();
      let no=self.block();
      self.exit(Exit::Branch{cond,yes,no})?;
-     // Branch-local bindings cannot escape the join; only the
-     // values available on BOTH predecessor paths remain visible.
-     // Mutable branch-phi values require a separate later MIR pass.
+     // Preserve only bindings that existed before this lexical
+     // branch. For a value updated along both live predecessors,
+     // create a genuine SSA Phi instead of silently restoring the
+     // pre-branch register and losing the assignment.
      let outer=self.locals.clone();
      self.current=yes;
      self.statements(then_body)?;
      let yes_end=self.current;
      let yes_open=self.blocks[yes_end.0].exit.is_none();
+     let yes_locals=self.locals.clone();
      self.current=no;
      self.locals=outer.clone();
      self.statements(else_body)?;
      let no_end=self.current;
      let no_open=self.blocks[no_end.0].exit.is_none();
-     self.locals=outer;
+     let no_locals=self.locals.clone();
+     self.locals=outer.clone();
      if yes_open||no_open{
       let join=self.block();
       if yes_open{
@@ -621,6 +654,26 @@ impl Lower<'_>{
        self.exit(Exit::Jump(join))?;
       }
       self.current=join;
+      for (name,original) in &outer{
+       let yes_value=*yes_locals.get(name).unwrap_or(original);
+       let no_value=*no_locals.get(name).unwrap_or(original);
+       let merged=match (yes_open,no_open){
+        (true,true) if yes_value!=no_value=>{
+         let expected=self.kind(*original)?;
+         self.expect(yes_value,expected)?;
+         self.expect(no_value,expected)?;
+         let dest=self.reg(expected);
+         self.op(Op::Phi{dest,sources:vec![
+          (yes_end,yes_value),(no_end,no_value),
+         ]});
+         dest
+        }
+        (true,_)=>yes_value,
+        (_,true)=>no_value,
+        (false,false)=>unreachable!(),
+       };
+       self.locals.insert(name.clone(),merged);
+      }
      }else{
       // Both arms terminate; retaining an already terminated
       // current block causes any trailing statement to be rejected.
@@ -633,11 +686,15 @@ impl Lower<'_>{
     Statement::Block(inner)=>{
      let outer=self.locals.clone();
      self.statements(inner)?;
-     // A lexical block may return/propagate early, but never
-     // exports a local binding into its parent scope.
-     self.locals=outer;
+     // Lexically introduced names disappear, but assignments to an
+     // already-visible mutable name MUST survive the block boundary.
+     let after=self.locals.clone();
+     self.locals=outer.into_iter().map(|(name,old)|{
+      let value=*after.get(&name).unwrap_or(&old);
+      (name,value)
+     }).collect();
     }
-    _=>return fail("tagged MIR only supports typed let, return and exhaustive if"),
+    _=>return fail("tagged MIR operation not implemented for this syntax"),
    }
   }
   Ok(())
@@ -965,6 +1022,57 @@ pub fn verify(function:&FunctionMir,signatures:&HashMap<String,Signature>)->Resu
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn typed_if_assignment_creates_phi_for_scalar_and_sum_locals(){
+  let ast=parse(r#"
+   fn main()->Option<i64>{
+    let count:i64=0;
+    let answer:Option<i64>=None();
+    if true{
+     count=1;
+     answer=Some(count);
+    }else{
+     count=2;
+     answer=None();
+    }
+    match answer{
+     Some(value)=>{return Some(value+count);},
+     None=>{return Some(count);}
+    }
+   }
+  "#).unwrap();
+  let functions=lower(&ast).unwrap();
+  let merges=functions[0].blocks.iter()
+   .flat_map(|block|&block.operations)
+   .filter(|op|matches!(op,Op::Phi{..})).count();
+  assert_eq!(merges,2);
+ }
+ #[test]
+ fn only_one_fallthrough_if_branch_needs_no_phi(){
+  let ast=parse(r#"
+   fn main()->Option<i64>{
+    let count:i64=1;
+    if true{return Some(4);}else{count=8;}
+    return Some(count);
+   }
+  "#).unwrap();
+  let f=lower(&ast).unwrap();
+  assert!(!f[0].blocks.iter().flat_map(|b|&b.operations)
+   .any(|op|matches!(op,Op::Phi{..})));
+ }
+ #[test]
+ fn lexical_block_assignment_updates_existing_local(){
+  let ast=parse(r#"
+   fn main()->Option<i64>{
+    let count:i64=1;
+    {count+=3;}
+    return Some(count);
+   }
+  "#).unwrap();
+  let f=lower(&ast).unwrap();
+  assert!(f[0].blocks.iter().flat_map(|b|&b.operations)
+   .any(|op|matches!(op,Op::Add{..})));
+ }
  #[test]
  fn tagged_verifier_rejects_unguarded_and_wrong_variant_payloads(){
   let sum=Sum::Option(Scalar::I64);
