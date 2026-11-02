@@ -79,7 +79,9 @@ pub struct BasicBlock{
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Signature{
- pub parameters:Vec<Scalar>,pub result:Sum
+ /// Scalar or shallow tagged values may be passed by value.
+ /// The return remains tagged in this initial native profile.
+ pub parameters:Vec<Kind>,pub result:Sum
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct FunctionMir{
@@ -96,6 +98,13 @@ pub fn scalar(ty:&Type)->Result<Scalar>{
   "i64"=>Ok(Scalar::I64),"u64"=>Ok(Scalar::U64),
   "bool"=>Ok(Scalar::Bool),
   _=>fail(format!("unsupported tagged payload scalar: {}",ty.name))
+ }
+}
+pub fn kind(ty:&Type)->Result<Kind>{
+ if matches!(ty.name.as_str(),"Option"|"Result"){
+  Ok(Kind::Sum(sum(ty)?))
+ }else{
+  Ok(Kind::Scalar(scalar(ty)?))
  }
 }
 pub fn sum(ty:&Type)->Result<Sum>{
@@ -119,7 +128,7 @@ fn signatures(program:&Program)->Result<HashMap<String,Signature>>{
    Error(format!("tagged function {} must declare Result/Option",f.name))
   )?;
   let signature=Signature{
-   parameters:f.params.iter().map(|p|scalar(&p.ty))
+   parameters:f.params.iter().map(|p|kind(&p.ty))
     .collect::<Result<Vec<_>>>()?,
    result:sum(output)?,
   };
@@ -245,7 +254,7 @@ impl Lower<'_>{
    return fail(format!("tagged function {name} arity mismatch"));
   }
   let args=arguments.iter().zip(sig.parameters.iter())
-   .map(|(a,ty)|self.scalar_expr(a,Some(*ty)))
+   .map(|(a,ty)|self.expr_as(a,*ty))
    .collect::<Result<Vec<_>>>()?;
   let dest=self.reg(Kind::Sum(sig.result));
   self.op(Op::Call{dest,name:name.clone(),args});
@@ -262,9 +271,20 @@ impl Lower<'_>{
   let dest=self.reg(Kind::Sum(sum));
   self.op(Op::Make{dest,sum,variant,payload});Ok(dest)
  }
+ /// Typed expression from a declared local, function argument or
+ /// constructor. No dynamic coercion between distinct sum families.
+ fn expr_as(&mut self,expr:&Expr,expected:Kind)->Result<Reg>{
+  match expected{
+   Kind::Scalar(t)=>self.scalar_expr(expr,Some(t)),
+   Kind::Sum(sum)=>self.sum_expr(expr,sum),
+  }
+ }
  fn sum_expr(&mut self,expr:&Expr,expected:Sum)->Result<Reg>{
-  match expr{
-   Expr::Group(inner)=>self.sum_expr(inner,expected),
+  let reg=match expr{
+   Expr::Group(inner)=>self.sum_expr(inner,expected)?,
+   Expr::Variable(name)=>*self.locals.get(name).ok_or_else(||
+    Error(format!("unbound tagged sum local: {name}"))
+   )?,
    Expr::Call{callee,arguments}=>{
     if let Expr::Variable(name)=callee.as_ref(){
      let variant=match name.as_str(){
@@ -285,34 +305,46 @@ impl Lower<'_>{
         None
        }
       };
-      return self.make(variant,payload,expected);
+      self.make(variant,payload,expected)?
+     }else{
+      self.call_sum(expr)?
      }
+    }else{return fail("tagged native calls must be direct function names");}
+   }
+   _=>return fail("tagged sum expression must be a local, constructor or direct call")
+  };
+  self.expect(reg,Kind::Sum(expected))?;
+  Ok(reg)
+ }
+ /// A ? operand can have a DIFFERENT success payload type than the
+ /// enclosing function; only family and Result error type must match.
+ /// Constructors are context-directed; locals and tagged calls carry
+ /// their OWN independently checked type.
+ fn operand_sum(&mut self,expr:&Expr)->Result<Reg>{
+  match expr{
+   Expr::Group(inner)=>self.operand_sum(inner),
+   Expr::Variable(name)=>{
+    let reg=*self.locals.get(name).ok_or_else(||
+     Error(format!("unbound tagged ? local: {name}"))
+    )?;
+    if !matches!(self.kind(reg)?,Kind::Sum(_)){
+     return fail("? requires a sum-typed local");
     }
-    let reg=self.call_sum(expr)?;
-    self.expect(reg,Kind::Sum(expected))?;
     Ok(reg)
    }
-   _=>fail("tagged return must construct a variant or call tagged function"),
+   Expr::Call{callee,..}=>{
+    if matches!(callee.as_ref(),Expr::Variable(name) if
+      matches!(name.as_str(),"Some"|"None"|"Ok"|"Err")){
+     self.sum_expr(expr,self.sig.result)
+    }else{
+     self.call_sum(expr)
+    }
+   }
+   _=>fail("? requires a tagged local, constructor or direct sum call")
   }
  }
  fn propagate(&mut self,operand:&Expr)->Result<Reg>{
-  // An immediate Some/Ok/Err/None constructor under '?' inherits
-  // the enclosing tagged family (same rule as contextual HIR).
-  // A normal function call retains its independently declared sum
-  // signature so its success type may differ from our outer type.
-  let ungrouped=match operand{
-   Expr::Group(inner)=>inner.as_ref(),other=>other,
-  };
-  let constructor=matches!(ungrouped,Expr::Call{callee,..}
-   if matches!(callee.as_ref(),Expr::Variable(name)
-    if matches!(name.as_str(),"Some"|"None"|"Ok"|"Err")));
-  let source=if constructor{
-   self.sum_expr(ungrouped,self.sig.result)?
-  }else if let Expr::Group(inner)=operand{
-   self.call_sum(inner)?
-  }else{
-   self.call_sum(operand)?
-  };
+  let source=self.operand_sum(operand)?;
   let Kind::Sum(inner)=self.kind(source)? else{
    return fail("? operand is not a tagged sum value");
   };
@@ -354,10 +386,10 @@ impl Lower<'_>{
    match statement{
     Statement::Let{name,ty,value}=>{
      let ty=ty.as_ref().ok_or_else(||
-      Error("tagged bootstrap requires explicit scalar local types".into())
+      Error("tagged bootstrap requires explicit local types".into())
      )?;
-     let kind=scalar(ty)?;
-     let value=self.scalar_expr(value,Some(kind))?;
+     let kind=kind(ty)?;
+     let value=self.expr_as(value,kind)?;
      if self.locals.insert(name.clone(),value).is_some(){
       return fail("duplicate tagged local binding");
      }
@@ -409,7 +441,7 @@ pub fn lower(program:&Program)->Result<Vec<FunctionMir>>{
    current:Block(0),locals:HashMap::new(),parameters:Vec::new(),
   };
   for (param,kind) in f.params.iter().zip(signature.parameters.iter()){
-   let reg=builder.reg(Kind::Scalar(*kind));
+   let reg=builder.reg(*kind);
    if builder.locals.insert(param.name.clone(),reg).is_some(){
     return fail("duplicate tagged function parameter");
    }
@@ -497,7 +529,7 @@ pub fn verify(function:&FunctionMir,signatures:&HashMap<String,Signature>)->Resu
       return fail("tagged MIR call signature mismatch");
      }
      for (arg,expected) in args.iter().zip(sig.parameters.iter()){
-      if kind(*arg)?!=Kind::Scalar(*expected){
+      if kind(*arg)?!=*expected{
        return fail("tagged MIR call argument mismatch");
       }
      }
@@ -605,6 +637,40 @@ mod tests{
    .expect("Some constructor");
   if let Op::Make{variant,..}=make{*variant=Variant::Err;}
   assert!(verify(main,&signatures).is_err());
+ }
+ #[test]
+ fn tagged_sum_values_can_be_locals_parameters_and_direct_returns(){
+  let ast=parse(
+   "fn read()->Result<i64,bool>{return Ok(7);} \
+    fn forward(value:Result<i64,bool>)->Result<i64,bool>{return value;} \
+    fn main()->Result<i64,bool>{ \
+      let initial:Result<i64,bool>=read(); \
+      let copied:Result<i64,bool>=forward(initial); \
+      let n:i64=copied?;return Ok(n+2);}"
+  ).unwrap();
+  let funcs=lower(&ast).unwrap();
+  let f=funcs.iter().find(|f|f.name=="forward").unwrap();
+  assert_eq!(f.signature.parameters,vec![
+   Kind::Sum(Sum::Result(Scalar::I64,Scalar::Bool))
+  ]);
+  let main=funcs.iter().find(|f|f.name=="main").unwrap();
+  assert!(main.blocks.iter().flat_map(|b|&b.operations).any(|op|
+   matches!(op,Op::Call{args,..} if args.len()==1)));
+  assert!(main.blocks.iter().any(|b|matches!(b.exit,Some(Exit::Branch{..}))));
+ }
+ #[test]
+ fn tagged_variant_as_argument_and_local_mismatch_fail_closed(){
+  for source in [
+   "fn f(x:Option<i64>)->Option<i64>{return x;} \
+    fn main()->Option<i64>{return f(Ok(3));}",
+   "fn f(x:Result<i64,bool>)->Result<i64,bool>{return x;} \
+    fn main()->Result<i64,bool>{return f(Err(3));}",
+   "fn main()->Option<i64>{let x:Result<i64,bool>=Some(3);return None();}",
+   "fn main()->Result<i64,bool>{let n:i64=3;return n;}",
+  ]{
+   assert!(lower(&parse(source).unwrap()).is_err(),
+    "invalid sum argument/local accepted: {source}");
+  }
  }
  #[test]
  fn mismatch_or_unsupported_expression_fails_closed(){
