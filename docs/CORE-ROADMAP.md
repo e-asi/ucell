@@ -77,3 +77,12 @@
 - 未删除可独立工作的 `ucell-runtime`、`ucell-scheduler`、`ucell-mailbox`、`ucell-app`、`ucell-code-lifetime` 等语言核心 crate。
 - 之前实现的强持久化 inbox / owner-fence 等可选代码暂保留为孤立实验性子系统，**暂停其产品化**，不再把数据库或集群恢复前置到主线。
 - 当前开发检查点以本文和 `docs/CHECKPOINT.md` 为准；旧 Git commit 保留作为审计历史，但不决定未来优先级。
+
+
+### 本批 P0 增量（源码待验收）
+
+- `fn f<T: Integer>(x:T)->T` 等内建约束已打通解析与标量单态化；支持 `Scalar/Integer/Bool`，拒绝未知约束和不合法实例。**用户自定义 trait/泛型聚合、where 子句待做。**
+- 从函数返回类型、局部类型、调用形参、其他实参推断泛型类型，包含嵌套调用和无符号正整数常量；不偷偷把非字面量 i64 转成 u64。
+- 标量 MIR/LLVM 增加 `CallUnit` / `call void`；跨模块公开 unit 函数可以调用，但 unit 不能冒充值。
+- 多文件 LLVM 符号名采用长度前缀防碰撞编码；模块 ABI 仍是实验性约定。
+- 严格保持 **无 SQL 核心依赖** 和本阶段 **只提交源码测试、暂不执行编译/CI** 的约定。
