@@ -736,3 +736,15 @@ regression **sources**, NOT a pass report.
 - `ShardedTable::insert` now releases its shard write lock before destroying a capacity-rejected user key, complementing existing replacement/removal and `clear` lock-safe destructors. A key whose Drop reenters its table is covered by source regression.
 - Added `examples/tagged-native/short-circuit.cer` documenting boolean short-circuiting, standalone calls and Result propagation.
 - Outstanding P0 compiler: loop backedge Phi/termination, complete generic ADT, ownership/drop, module ABI and real LLVM native validation. All changes stay on `feature/runtime-s0`, source-only with NO cargo, LLVM, CI, runtime or benchmark execution. PostgreSQL/SQL is not part of core.
+
+
+## 2026-11-02 P0 compiler milestone: while-loop SSA backedges (SOURCE ONLY)
+
+- Tagged MIR now lowers `while bool { ... }` to a preheader, typed loop-header Phi nodes for preexisting locals, a condition branch, body and exit block. Header Phi incoming values include the zero-iteration preheader state and any surviving body backedge. Early-returning bodies omit the backedge; body-local bindings never escape the loop.
+- Loops carry i64/u64/bool and shallow Option/Result locals, preserve checked arithmetic and integrate boolean short-circuit (`&&`, `||`) and typed `?` propagation in the condition. Nested while loops are covered by source fixtures.
+- Replaced the old forward-only tagged SSA verifier with whole-CFG reachability, fixed-point block dominance, complete register definition indexing, per-use dominance, and per-Phi predecessor-edge dominance. A later-numbered loop body may now legitimately supply an earlier loop-header Phi. Malformed/duplicate/missing Phi edges remain errors.
+- Reworked `verify_payload_tags` into iterative must-tag dataflow. Proof facts are intersected across all incoming edges, including loop backedges; one iteration cannot confer a false `Some/Ok/Err` payload guarantee on subsequent iterations. Added a forged MIR regression where a loop carries Some first and None on its backedge yet attempts an unchecked Some extraction.
+- LLVM writer defers resolution of Phi operands until ALL native LLVM block terminal labels have been emitted. This is required for backedge operands pointing to future blocks and for safety checks splitting a MIR block into tagok continuations. The completed Phi uses the real post-check LLVM predecessor, not a guessed bbN label.
+- Added `examples/tagged-native/while-phi.cer`, nested loop tests, early-return and malformed-condition tests, and native LLVM loop Phi tests.
+- Source-lowering profile does NOT yet include break/continue, general user-defined/nested ADTs, global ownership/drop inference or stable cross-image native ABI. The iterative SSA verifier is a correctness-first bootstrap and not yet optimized for very large functions.
+- As agreed, this batch modified ONLY `feature/runtime-s0` and **did not execute any compilation, cargo test, LLVM verification, CI, native run or benchmark**. New code and tests remain unverified source; this is not an acceptance report.
