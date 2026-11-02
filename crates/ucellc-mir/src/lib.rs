@@ -757,6 +757,12 @@ mod tests{
    .any(|ins|matches!(ins,Instruction::ConstantI64{value:-1,..})));
  }
  #[test]
+ fn scalar_backend_rejects_sum_patterns_instead_of_miscompiling(){
+  let ast=parse("fn main()->i64{match true{Some(value)=>{return 1;},_=>{return 0;}}}").unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!("function")};
+  assert!(lower_function(f).is_err());
+ }
+ #[test]
  fn boolean_match_does_not_require_wildcard(){
   let ast=parse("fn choose(n:bool)->i64 { match n { true => { return 1; }, false => { return 0; } } }").unwrap();
   let Item::Function(f)=&ast.items[0] else{panic!();};
