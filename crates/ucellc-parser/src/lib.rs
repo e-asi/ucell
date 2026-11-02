@@ -514,5 +514,18 @@ mod tests{
   }
  }
  #[test]
+ fn parses_sum_match_and_rejects_invalid_variant_arity(){
+  let ast=parse("fn f(x:Option<i64>)->Option<i64>{match x {Some(value)=>{return Some(value);},None()=>{return None();}}}").unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!("function")};
+  let Statement::Match{arms,..}=&f.body[0] else{panic!("match")};
+  assert_eq!(arms[0].pattern,Pattern::Variant{name:"Some".into(),binding:Some("value".into())});
+  assert_eq!(arms[1].pattern,Pattern::Variant{name:"None".into(),binding:None});
+  for source in [
+   "fn f(x:Option<i64>){match x {Some()=>{}}}",
+   "fn f(x:Option<i64>){match x {None(n)=>{}}}",
+   "fn f(x:Result<i64,bool>){match x {Err()=>{}}}",
+  ]{assert!(parse(source).is_err(),"invalid arity: {source}");}
+ }
+ #[test]
  fn catches_bad_syntax(){assert!(parse("fn a( {").is_err());}
 }
