@@ -815,3 +815,12 @@ regression **sources**, NOT a pass report.
 - `SupervisedRef<M>` now exposes stable-address `try_send_batch`, non-reserving `available_capacity`, and `close_after_drain`. It clones the ActorRef before calling user-visible close callbacks rather than holding the supervisor address lock. Administrative ExplicitClose does not automatically restart a Permanent/Transient child.
 - Regressions committed but NOT EXECUTED: multi-tag receive fairness and waiting/close, reference-model selective FIFO, copy-free native message handoff, opposite-direction lock ordering, full/closed/overflow rejection, scheduler shutdown panicking Drop, serialized/optimistic Handler panic payloads, converter panic, graceful backlog drain/override, supervisor permanent policy.
 - All modifications remain in `feature/runtime-s0`. No Cargo/LLVM compilation, tests, sanitizers, race/fuzz execution, CI or benchmarks were run. This remains source-only and is not a production hot-upgrade or measured performance claim.
+
+
+## 2026-11-03 P1 rolling-restart supervisor source milestone (NOT EXECUTED)
+
+- Added `Supervisor::request_rolling_restart()`: explicit manual all-child replacement, even for Temporary restart policy, using `Child::close_after_drain()` rather than fault-restart's queue-dropping `close()`. It preflights restart budget and rejects overlapping requests with `SupervisorError::RestartPending`.
+- Reuses the existing restart batch barrier: do not publish ANY new stable ActorRef until EVERY old affected Actor has reached quiescence. The normal `poll()` management loop completes factory replacement and charges restart intensity when publishing.
+- Source regressions test a blocked Handler with queued backlog, admission rejection while draining, manual restart of Temporary child, budget rejection without closing an existing Actor, overlapping restart request rejection, empty-group no-op and a TWO-child group in which one completed child must not publish while its sibling is still running.
+- `docs/actor-batch-backpressure.md` now distinguishes graceful local factory restart from true CodeImage/versioned state and multi-node upgrade transactions. Factory panics, publication failures and in-flight external side effects still require release-level coordination.
+- No compile, tests, CI, LLVM verifier, sanitizers, runtime execution or performance benchmarks have been run. Source committed to the existing `feature/runtime-s0` branch; no SQL/PG core dependency and no main-branch changes.
