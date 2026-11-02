@@ -483,12 +483,14 @@ impl Runtime {
             id, scheduler: self.scheduler.handle(), mailbox, runner,
         })
     }
-    /// Stop admission and wait for scheduler workers, then mark ALL
-    /// remaining live Actors closed and release queued payloads. Exit
-    /// monitors observe the same ExplicitClose event as ActorRef::close.
-    /// Blocking handlers can still delay shutdown until they return.
+    /// First close all Actor mailboxes and drop queued payloads; only
+    /// then wait for scheduler workers. Waiting for threads first could
+    /// hold large backlogs and pinned native images for as long as a
+    /// handler blocks. Exit notifications are still delayed until the
+    /// currently executing handler finishes.
+    ///
+    /// This does not forcibly interrupt a blocking native handler.
     pub fn shutdown(&mut self) {
-        self.scheduler.shutdown();
         let actors=std::mem::take(&mut *lock(&self.actors));
         for actor in actors {
             if let Some(live)=actor.upgrade(){
@@ -496,6 +498,7 @@ impl Runtime {
                 live.close_for_shutdown();
             }
         }
+        self.scheduler.shutdown();
     }
 }
 impl Drop for Runtime {
@@ -581,6 +584,43 @@ mod tests {
         assert_eq!(exit.reason,StopReason::ExplicitClose);
         assert!(actor.is_quiescent());
         assert!(matches!(actor.try_send(()),Err(SendError::RuntimeStopped(()))));
+    }
+    #[test]
+    fn queued_actor_messages_are_released_before_shutdown_joins_blocked_worker(){
+        struct Message {
+            destructor:Option<mpsc::Sender<()>>,
+        }
+        impl Drop for Message {
+            fn drop(&mut self) {
+                if let Some(notify)=self.destructor.take(){
+                    notify.send(()).unwrap();
+                }
+            }
+        }
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let (entered_tx,entered_rx)=mpsc::channel();
+        let (resume_tx,resume_rx)=mpsc::channel();
+        let actor=runtime.spawn(4,move |_:Message,_|{
+            entered_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+            ActorDecision::Continue
+        }).unwrap();
+        let (released_tx,released_rx)=mpsc::channel();
+        assert!(actor.try_send(Message{destructor:None}).is_ok());
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(actor.try_send(Message{
+            destructor:Some(released_tx)
+        }).is_ok());
+        let shutdown=thread::spawn(move||runtime.shutdown());
+        // The queued message's destructor must run before the
+        // blocked handler is resumed or the worker could be joined.
+        released_rx.recv_timeout(Duration::from_secs(2))
+            .expect("shutdown did not release queued messages promptly");
+        assert!(actor.status().closed);
+        assert!(!actor.is_quiescent());
+        resume_tx.send(()).unwrap();
+        shutdown.join().unwrap();
+        assert!(actor.is_quiescent());
     }
     #[test]
     fn runtime_shutdown_drops_queued_messages_outside_mailbox_lock() {
