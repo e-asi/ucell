@@ -1045,7 +1045,12 @@ fn verify_ssa(function:&FunctionMir)->Result<()>{
 /// known (sum register -> tag) facts and intersect them at joins. The
 /// false edge of an IsTag test proves the complementary tag because
 /// Option/Result in this native profile have exactly two alternatives.
+/// Must-tag dataflow across forward edges AND loop backedges.
+/// Facts are intersected across incoming edges; an unproven tag is
+/// NEVER inferred from only a single iteration's value. We reach a
+/// fixed point before allowing any payload extraction.
 fn verify_payload_tags(function:&FunctionMir)->Result<()>{
+ let blocks=function.blocks.len();
  let mut tests=HashMap::<Reg,(Reg,u8)>::new();
  for block in &function.blocks{
   for operation in &block.operations{
@@ -1054,56 +1059,96 @@ fn verify_payload_tags(function:&FunctionMir)->Result<()>{
    }
   }
  }
- let mut incoming=vec![Vec::<HashMap<Reg,u8>>::new();function.blocks.len()];
+ type Facts=HashMap<Reg,u8>;
+ // One entry per outgoing CFG edge. Two branches can carry distinct
+ // facts, and both must participate in an eventual intersection.
+ let mut outgoing=vec![Vec::<(usize,Facts)>::new();blocks];
+ let intersection=|dest:usize,edges:&[Vec<(usize,Facts)>]|->Facts{
+  let mut incoming=edges.iter().flat_map(|edges|edges.iter())
+   .filter(|(target,_)|*target==dest).map(|(_,facts)|facts);
+  let Some(first)=incoming.next() else{return Facts::new()};
+  let mut common=first.clone();
+  for facts in incoming{
+   common.retain(|source,tag|facts.get(source)==Some(tag));
+  }
+  common
+ };
+ // Dataflow starts with zero trusted facts and may only admit facts
+ // consistent across all observed incoming paths. A bounded iteration
+ // count protects compiler availability from pathological user CFGs.
+ let max_passes=blocks.saturating_mul(function.kinds.len().saturating_add(2))
+  .saturating_add(2);
+ let mut converged=false;
+ for _ in 0..max_passes{
+  let mut next=vec![Vec::<(usize,Facts)>::new();blocks];
+  for (index,block) in function.blocks.iter().enumerate(){
+   let mut known=if index==0{
+    Facts::new()
+   }else{
+    intersection(index,&outgoing)
+   };
+   for operation in &block.operations{
+    if let Op::Make{dest,sum,variant,..}=operation{
+     let tag=variant.tag(*sum).ok_or_else(||
+      Error("invalid constructed variant tag".into()))?;
+     known.insert(*dest,tag);
+    }
+    // Do not guess the tag of a sum Phi: its predecessor sources
+    // may carry different variants on different iterations.
+   }
+   match block.exit.as_ref().ok_or_else(||
+    Error("unterminated tagged CFG in payload verifier".into())
+   )?{
+    Exit::Return(_)=>{},
+    Exit::Jump(dest)=>next[index].push((dest.0,known)),
+    Exit::Branch{cond,yes,no}=>{
+     if let Some(&(source,tag))=tests.get(cond){
+      let mut yes_facts=known.clone();
+      yes_facts.insert(source,tag);
+      let mut no_facts=known;
+      no_facts.insert(source,1-tag);
+      next[index].push((yes.0,yes_facts));
+      next[index].push((no.0,no_facts));
+     }else{
+      next[index].push((yes.0,known.clone()));
+      next[index].push((no.0,known));
+     }
+    }
+   }
+  }
+  if next==outgoing{
+   converged=true;
+   break;
+  }
+  outgoing=next;
+ }
+ if !converged{
+  return fail("tagged payload tag proof did not converge");
+ }
  for (index,block) in function.blocks.iter().enumerate(){
   let mut known=if index==0{
-   HashMap::<Reg,u8>::new()
+   Facts::new()
   }else{
-   let Some((first,remaining))=incoming[index].split_first() else{
-    return fail("unreachable tagged CFG in payload verifier");
-   };
-   let mut facts=first.clone();
-   facts.retain(|reg,tag|remaining.iter()
-    .all(|incoming|incoming.get(reg)==Some(tag)));
-   facts
+   intersection(index,&outgoing)
   };
   for operation in &block.operations{
    match operation{
     Op::Make{dest,sum,variant,..}=>{
-     let tag=variant.tag(*sum)
-      .ok_or_else(||Error("invalid constructed variant tag".into()))?;
+     let tag=variant.tag(*sum).ok_or_else(||
+      Error("invalid constructed variant tag".into()))?;
      known.insert(*dest,tag);
     }
     Op::Payload{source,variant,..}=>{
      let Some(Kind::Sum(sum))=function.kinds.get(source.0) else{
       return fail("payload proof references a non-sum value");
      };
-     let expected=variant.tag(*sum)
-      .ok_or_else(||Error("payload proof has wrong variant family".into()))?;
+     let expected=variant.tag(*sum).ok_or_else(||
+      Error("payload proof has wrong variant family".into()))?;
      if known.get(source)!=Some(&expected){
-      return fail("tagged payload extraction lacks a dominating tag proof");
+      return fail("tagged payload extraction lacks all-path tag proof");
      }
     }
     _=>{}
-   }
-  }
-  let exit=block.exit.as_ref()
-   .ok_or_else(||Error("unterminated tagged CFG in payload verifier".into()))?;
-  match exit{
-   Exit::Return(_)=>{},
-   Exit::Jump(target)=>incoming[target.0].push(known),
-   Exit::Branch{cond,yes,no}=>{
-    if let Some(&(source,tag))=tests.get(cond){
-     let mut when_true=known.clone();
-     when_true.insert(source,tag);
-     let mut when_false=known;
-     when_false.insert(source,1-tag);
-     incoming[yes.0].push(when_true);
-     incoming[no.0].push(when_false);
-    }else{
-     incoming[yes.0].push(known.clone());
-     incoming[no.0].push(known);
-    }
    }
   }
  }
