@@ -38,6 +38,15 @@ fn valid(name:&str)->bool{
   name.as_bytes()[0]==b'_')&&name.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'_')
 }
 fn snapshot_name(field:&str)->String{format!("__ucell_async_snapshot_{field}")}
+/// Assignment targets containing grouped Actor state fields must
+/// never become writable local snapshot variables after rewriting.
+fn state_assignment_target(expr:&Expr)->bool{
+ match expr{
+  Expr::Field{..}=>true,
+  Expr::Group(inner)=>state_assignment_target(inner),
+  _=>false
+ }
+}
 fn rewrite_expr(expr:&Expr,fields:&HashSet<String>)->Result<Expr>{
  Ok(match expr{
   Expr::Field{base,name} if matches!(base.as_ref(),Expr::Variable(v) if v=="state")=>{
@@ -53,8 +62,8 @@ fn rewrite_expr(expr:&Expr,fields:&HashSet<String>)->Result<Expr>{
   },
   Expr::Binary{operator,left,right}=>{
    if matches!(operator.as_str(),"="|"+="|"-="|"*="|"/="|"%="){
-    if matches!(left.as_ref(),Expr::Field{..}){
-     return fail("async Actor cannot mutate state during an await");
+    if state_assignment_target(left){
+     return fail("async Actor cannot mutate grouped or direct state snapshot");
     }
    }
    Expr::Binary{operator:operator.clone(),
