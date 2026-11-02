@@ -2080,3 +2080,43 @@ This milestone is NOT a verified or production-ready implementation.
 - All changes are source-only and unverified. No cargo build, tests,
   CI, runtime smoke, performance benchmark, Windows/Linux acceptance
   or merge was performed in this development interval.
+
+
+## Host-integrated durable TCP service and canonical ingress optimization (source-only)
+
+- Same development branch `feature/runtime-s0`, no `main` changes.
+- New `ucell-net::RoutedWireInbox` with bounded count+wire bytes,
+  FIFO ownership and a coalesced retry wakeup. `WireIngress` now
+  supports a direct `Sink::RoutedInbox` which does no disk/network
+  sync or Guest execution within an Actor read event.
+- New `ActorWireServer::bind_routed_inbox` registers the route and
+  retry worker BEFORE activating the TCP listener; shutdown seals
+  and drains pending unjournaled Host messages. Permanently oversized
+  packets are refused, rather than stalling read credits forever.
+- New `ucell-release::DurableTcpService` wraps the real TCP listener,
+  bounded Host inbox, signed durable Actor pump and original TCP
+  response ports. Its Host-controlled `poll(max_completions,
+  max_admissions)` processes completions first and then FIFO admission;
+  one extra pre-dispatch Full request may be held for retry. Original
+  rejected envelope and port are retained on non-capacity errors.
+- Fixed `DurableTcpBridge::admit` request-ID duplicate shortcut:
+  same-ID incoming requests ALWAYS hit the durable fingerprint
+  check, so conflicting payloads cannot masquerade as an ordinary
+  uncertain retry while the original request is in flight.
+- `ucell_wire::decode` rejects noncanonical signed-checksum wire
+  representations. `WireDecoder::feed_sized` returns the already
+  verified incoming wire length; ingress and Host byte accounting
+  reuse that length, avoiding repeated large-payload encoding/hashing
+  under backpressure. Original `WireDecoder::feed` remains compatible.
+- Added SOURCE fixtures for real TCP Host FIFO/backpressure and
+  loopback Actor dispatch -> fsync -> canonical UCELRESP -> another
+  connection's identical request replay, with one Guest execution.
+- ALL additions remain UNCOMPILED and UNTESTED. No CI, benchmarks,
+  Windows/Linux I/O runs, sanitizers, fuzzers or runtime hot-update
+  torture were executed, and none of the G0-G9 / S0 gates is claimed.
+- OPEN: TLS/mTLS and principal-to-stable-ActorKey authentication,
+  full production daemon polling, portable I/O callback teardown,
+  durable journal compaction/rotation with secure rollback floors,
+  actual external provider idempotency integration, `.cer` ownership
+  and post-await codegen, protected multi-node owner fencing, all
+  source compile repairs and cross-platform conformance/performance.
