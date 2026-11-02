@@ -162,6 +162,25 @@ impl State{
     }
    }
   }
+  // Pass one: concrete nonliteral arguments bind generic parameters.
+  // Positive integer literals are postponed to pass two so a later
+  // u64 variable can constrain an earlier "5" without order bias.
+  for (formal,argument) in function.params.iter().zip(arguments){
+   if matches!(argument,Expr::Integer(n) if *n>=0){continue;}
+   let actual=self.infer(argument,locals).ok_or_else(||
+    Error(format!("cannot infer scalar argument type for generic {name}"))
+   )?;
+   if !scalar(&actual){return fail("generic arguments must be scalar");}
+   if function.type_params.contains(&formal.ty.name){
+    match bindings.get(&formal.ty.name){
+     Some(previous) if previous!=&actual=>
+      return fail(format!("conflicting inferred types for {}",formal.ty.name)),
+     _=>{bindings.insert(formal.ty.name.clone(),actual);}
+    }
+   }
+  }
+  // Pass two: every formal type must agree with the final concrete
+  // binding (including return-context hints and deferred literals).
   for (formal,argument) in function.params.iter().zip(arguments){
    let mut actual=self.infer(argument,locals).ok_or_else(||
     Error(format!("cannot infer scalar argument type for generic {name}"))
@@ -474,6 +493,21 @@ mod tests{
   )));
   assert!(!result.items.iter().any(|item|matches!(item,
    Item::Function(f) if f.name=="__ucell_mono_id__i64"
+  )));
+ }
+ #[test]
+ fn generic_inference_is_not_biased_by_positive_literal_parameter_order(){
+  let program=parse(
+   "fn same<T>(a:T,b:T)->T{return a;} \
+    fn first(x:u64)->u64{return same(7,x);} \
+    fn second(x:u64)->u64{return same(x,7);}"
+  ).unwrap();
+  let result=specialize(&program).unwrap();
+  assert!(result.items.iter().any(|item|matches!(item,
+   Item::Function(f) if f.name=="__ucell_mono_same__u64"
+  )));
+  assert!(!result.items.iter().any(|item|matches!(item,
+   Item::Function(f) if f.name=="__ucell_mono_same__i64"
   )));
  }
  #[test]
