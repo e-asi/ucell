@@ -34,7 +34,8 @@ pub mod actor_route_pump;
 pub use actor_route_pump::{ActorRoutePump,RouteCompletion,RouteCompletionError,EncodedRouteCompletion};
 pub mod durable_wire_gate;
 pub use durable_wire_gate::{DurableWireGate,WireGateAdmission,WireGateError,
- PreparedWireIntent,DispatchedWireIntent};
+ PreparedWireIntent,DispatchedWireIntent,ExistingWireRequest,
+ ReconciliationContext,ReconcileError};
 pub mod durable_route_pump;
 pub use durable_route_pump::{
  DurableActorRoutePump,DurableIngress,DurableIngressError,
