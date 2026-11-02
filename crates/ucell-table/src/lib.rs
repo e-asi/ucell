@@ -32,7 +32,14 @@ impl<K:Hash+Eq,V> ShardedTable<K,V>{
  pub fn len(&self)->usize{self.size.load(Ordering::Acquire)}
  pub fn insert(&self,key:K,value:V)->Result<Option<V>,TableError<V>>{
   let mut map=write(&self.shards[self.shard(&key)]);
-  if map.contains_key(&key){return Ok(map.insert(key,value));}
+  if let Some(existing)=map.get_mut(&key){
+   // HashMap::insert on an existing key discards the NEW key while
+   // the shard write lock is held. Native key Drop may reenter table.
+   let previous=std::mem::replace(existing,value);
+   drop(map);
+   drop(key);
+   return Ok(Some(previous));
+  }
   loop{
    let count=self.size.load(Ordering::Acquire);
    if count>=self.max_entries{return Err(TableError::Full(value));}
@@ -43,9 +50,14 @@ impl<K:Hash+Eq,V> ShardedTable<K,V>{
  }
  pub fn remove(&self,key:&K)->Option<V>{
   let mut map=write(&self.shards[self.shard(key)]);
-  let result=map.remove(key);
-  if result.is_some(){self.size.fetch_sub(1,Ordering::AcqRel);}
-  result
+  // Remove the owned key WITHOUT destructing it under the shard lock.
+  let entry=map.remove_entry(key);
+  if entry.is_some(){self.size.fetch_sub(1,Ordering::AcqRel);}
+  drop(map);
+  entry.map(|(owned,value)|{
+   drop(owned);
+   value
+  })
  }
  pub fn with<R>(&self,key:&K,f:impl FnOnce(Option<&V>)->R)->R{
   let map=read(&self.shards[self.shard(key)]);
@@ -67,6 +79,45 @@ impl<K:Hash+Eq,V> ShardedTable<K,V>{
 #[cfg(test)]
 mod tests{
  use super::*;
+ struct LockProbeKey {
+  id:u64,
+  table:Option<std::sync::Weak<ShardedTable<LockProbeKey,usize>>>,
+  dropped:Arc<AtomicUsize>,
+ }
+ impl PartialEq for LockProbeKey{
+  fn eq(&self,other:&Self)->bool{self.id==other.id}
+ }
+ impl Eq for LockProbeKey{}
+ impl Hash for LockProbeKey{
+  fn hash<H:Hasher>(&self,state:&mut H){self.id.hash(state);}
+ }
+ impl Drop for LockProbeKey{
+  fn drop(&mut self){
+   if let Some(table)=self.table.as_ref().and_then(|owner|owner.upgrade()){
+    assert!(table.shards[0].try_read().is_ok(),
+     "owned key Drop executed while shard write lock is held");
+    self.dropped.fetch_add(1,Ordering::SeqCst);
+   }
+  }
+ }
+ #[test]
+ fn key_replacement_and_removal_drop_owned_keys_outside_shard_lock(){
+  use std::sync::Arc;
+  let table=Arc::new(ShardedTable::<LockProbeKey,usize>::new(1,2));
+  let dropped=Arc::new(AtomicUsize::new(0));
+  let mk=|id,probe|LockProbeKey{
+   id,table:if probe{Some(Arc::downgrade(&table))}else{None},
+   dropped:Arc::clone(&dropped),
+  };
+  assert!(table.insert(mk(5,true),1).is_ok());
+  assert_eq!(table.insert(mk(5,true),2),Ok(Some(1)));
+  assert_eq!(dropped.load(Ordering::SeqCst),1);
+  assert_eq!(table.len(),1);
+  let lookup=mk(5,false);
+  assert_eq!(table.remove(&lookup),Some(2));
+  assert_eq!(dropped.load(Ordering::SeqCst),2);
+  assert_eq!(table.len(),0);
+ }
  #[test]
  fn cloned_reads_do_not_borrow_shards_across_user_operations(){
   let table=ShardedTable::new(8,4);
