@@ -76,6 +76,10 @@ fn decision_arms<'a>(
 )->Result<Option<(&'a [Statement],&'a [Statement])>>{
  match stmt{
   Statement::If{condition,then_body,else_body}=>{
+   if !then_body.iter().chain(else_body.iter())
+      .any(|stmt|field_write(stmt).is_some()){
+    return Ok(None);
+   }
    if !matches!(condition,Expr::Variable(name) if name==result_name){
     return Err(error("post-await patch if must test returned bool result"));
    }
@@ -85,6 +89,10 @@ fn decision_arms<'a>(
    Ok(Some((then_body,else_body)))
   }
   Statement::Match{scrutinee,arms}=>{
+   if !arms.iter().flat_map(|arm|arm.body.iter())
+      .any(|stmt|field_write(stmt).is_some()){
+    return Ok(None);
+   }
    if !matches!(scrutinee,Expr::Variable(name) if name==result_name)||
       arms.len()!=2{
     return Err(error("post-await match must cover returned bool exactly"));
