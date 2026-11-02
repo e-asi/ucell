@@ -282,6 +282,24 @@ mod tests{
  use super::*;
  use ucellc_parser::parse;
  #[test]
+ fn variant_arguments_and_parameter_propagation_preserve_sum_identity(){
+  let ast=parse(
+   "fn unwrap(input:Option<i64>)->Option<i64>{ \
+     let number:i64=input?;return Some(number+1); } \
+    fn main()->Option<i64>{return unwrap(Some(7));}"
+  ).unwrap();
+  let ir=emit_ir(&ast).unwrap();
+  assert!(ir.contains(
+   "define { i8, i64 } @ucell_unwrap({ i8, i64 } %r0)"
+  ));
+  assert!(ir.contains(
+   "call { i8, i64 } @ucell_unwrap({ i8, i64 } %r"
+  ));
+  assert!(ir.contains("icmp eq i8"));
+  assert!(ir.contains("extractvalue { i8, i64 }"));
+  assert!(ir.contains("exit_success:\n  ret i32 0"));
+ }
+ #[test]
  fn native_tagged_parameters_and_locals_keep_aggregate_llvm_signature(){
   let ast=parse(
    "fn read()->Result<i64,bool>{return Ok(7);} \
