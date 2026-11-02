@@ -5,10 +5,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration,SystemTime,UNIX_EPOCH};
 use postgres::{Client,NoTls};
-use sha2::{Digest,Sha256};
-use ucell_inbox::{ActorKey,DurableInbox,RequestKey};
+ use ucell_inbox::{ActorKey,DurableInbox};
 use ucell_postgres_authority::{PgAuthority,SqlOnceResult};
-use ucell_provider_sql::{reconcile_confirmed_sql,Error};
+use ucell_provider_sql::{GuardedSqlActor,Error};
 use ucell_release::durable_wire_gate::{
  DurableWireGate,WireGateAdmission
 };
@@ -57,22 +56,31 @@ fn completed_same_database_effect_is_reconciled_without_reexecution(){
   value:Value::U64(80),
  };
  let packet=ucell_wire::response::encode(&response).unwrap();
- let fingerprint:[u8;32]=Sha256::digest(
-  ucell_wire::encode(&wire).unwrap()
- ).into();
- let key=RequestKey{actor,request_id:wire.request_id};
- assert!(matches!(authority.execute_once_sql(
-  owner,key,[9;32],fingerprint,|_|Ok(packet.clone())
+ let bridge=GuardedSqlActor::new(
+  authority.clone(),owner,
+  Duration::from_secs(30),Duration::from_secs(5)
+ ).unwrap();
+ assert!(!bridge.heartbeat().unwrap());
+ assert!(matches!(bridge.execute_wire_once(
+  &gate,&wire,[9;32],|transaction|{
+   // Application SQL runs inside the fenced owner-row transaction.
+   transaction.query_one("SELECT 1",&[])
+    .map_err(|e|ucell_inbox::Error::Io(std::io::Error::other(e)))?;
+   Ok(response.clone())
+  }
  ).unwrap(),SqlOnceResult::Executed(_)));
- let repaired=reconcile_confirmed_sql(
-  &gate,owner,authority.as_ref(),&wire
- ).unwrap().unwrap();
+ assert!(matches!(bridge.execute_wire_once(
+  &gate,&wire,[9;32],|_|panic!(
+   "previously committed SQL callback cannot execute twice"
+  )
+ ).unwrap(),SqlOnceResult::Replayed(_)));
+ let repaired=bridge.reconcile(&gate,&wire).unwrap().unwrap();
  assert_eq!(repaired,packet);
  assert!(matches!(gate.admit([9;32],&wire).unwrap(),
   WireGateAdmission::Committed(bytes) if bytes==packet
  ));
- assert!(matches!(reconcile_confirmed_sql(
-  &gate,owner,authority.as_ref(),&wire
+ assert!(matches!(bridge.reconcile(
+  &gate,&wire
  ),Err(Error::NotUncertain)));
  drop(gate);
  authority.release(owner).unwrap();
