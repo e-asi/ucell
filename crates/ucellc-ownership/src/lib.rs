@@ -9,9 +9,19 @@ pub struct Diagnostic{pub code:&'static str,pub message:String}
 enum Kind{Copy,Owned,Borrow}
 #[derive(Clone)]
 struct Binding{kind:Kind,moved:bool}
-struct Scanner{bindings:HashMap<String,Binding>,errors:Vec<Diagnostic>}
+struct LoopExits{
+ breaks:Vec<HashMap<String,Binding>>,
+ continues:Vec<HashMap<String,Binding>>,
+}
+struct Scanner{
+ bindings:HashMap<String,Binding>,
+ errors:Vec<Diagnostic>,
+ loops:Vec<LoopExits>,
+}
 impl Scanner{
- fn new()->Self{Self{bindings:HashMap::new(),errors:Vec::new()}}
+ fn new()->Self{Self{
+  bindings:HashMap::new(),errors:Vec::new(),loops:Vec::new()
+ }}
  fn diagnose(&mut self,code:&'static str,message:impl Into<String>){
   self.errors.push(Diagnostic{code,message:message.into()});
  }
@@ -142,71 +152,154 @@ impl Scanner{
    }
   }
  }
- fn block(&mut self,body:&[Statement]){
+ /// Track whether a source branch still has a normally executing
+ /// successor. A returning, breaking or continuing branch contributes
+ /// no bindings to statements after its exit; loop exits are saved
+ /// separately and conservatively merged at the enclosing loop exit.
+ fn statements(&mut self,body:&[Statement])->bool{
+  for statement in body{
+   if !self.statement(statement){return false;}
+  }
+  true
+ }
+ fn block(&mut self,body:&[Statement])->bool{
   let original=self.bindings.clone();
-  for statement in body{self.statement(statement);}
+  let live=self.statements(body);
   let after=self.bindings.clone();
   self.bindings=original;
-  self.merge(after);
+  // Preserve changes to preexisting locals only. Local names declared
+  // inside the block must never escape their lexical scope.
+  if live{self.merge(after);}
+  live
  }
- fn statement(&mut self,statement:&Statement){
+ fn statement(&mut self,statement:&Statement)->bool{
   match statement{
    Statement::Let{name,ty,value}=>{
     let inferred=self.expr(value,true);
     let declared=ty.as_ref().map(Self::ty).unwrap_or(inferred);
     let kind=if inferred==Kind::Borrow{Kind::Borrow}else{declared};
     if self.bindings.contains_key(name){
-     self.diagnose("DuplicateBinding",format!("shadowing requires an explicit scope: {name}"));
+     self.diagnose("DuplicateBinding",
+      format!("shadowing requires an explicit scope: {name}"));
     }
     self.bindings.insert(name.clone(),Binding{kind,moved:false});
+    true
    }
    Statement::Return(value)=>{
     if let Some(value)=value{
      let kind=self.expr(value,true);
      if kind==Kind::Borrow{
-      self.diagnose("EscapingBorrow","cannot return an Actor-local borrowed reference");
+      self.diagnose("EscapingBorrow",
+       "cannot return an Actor-local borrowed reference");
      }
     }
+    false
    }
-   Statement::Expr(expression)=>{self.expr(expression,false);}
+   Statement::Expr(expression)=>{
+    self.expr(expression,false);
+    true
+   }
    Statement::Block(body)=>self.block(body),
    Statement::If{condition,then_body,else_body}=>{
     self.expr(condition,false);
-    let original=self.bindings.clone();
-    self.block(then_body);
-    let then_result=self.bindings.clone();
-    self.bindings=original.clone();
-    self.block(else_body);
-    let else_result=self.bindings.clone();
-    self.bindings=original;
-    self.merge(then_result);self.merge(else_result);
+    let initial=self.bindings.clone();
+    let yes_live=self.block(then_body);
+    let yes=self.bindings.clone();
+    self.bindings=initial.clone();
+    let no_live=self.block(else_body);
+    let no=self.bindings.clone();
+    self.bindings=initial;
+    if yes_live{self.merge(yes);}
+    if no_live{self.merge(no);}
+    yes_live||no_live
    }
    Statement::While{condition,body}=>{
     self.expr(condition,false);
-    self.block(body);
+    let initial=self.bindings.clone();
+    self.loops.push(LoopExits{
+     breaks:Vec::new(),continues:Vec::new()
+    });
+    let body_live=self.block(body);
+    let after=self.bindings.clone();
+    let frame=self.loops.pop().expect("ownership loop frame balanced");
+    // Conservatively join the zero-iteration path with EVERY
+    // possible body exit, including break and continue. Thus a move
+    // in a future iteration cannot be forgotten after a loop.
+    self.bindings=initial;
+    if body_live{self.merge(after);}
+    for state in frame.breaks.into_iter()
+     .chain(frame.continues.into_iter()){
+     self.merge(state);
+    }
+    true // condition can be false before the first iteration
    }
-   Statement::Break|Statement::Continue=>{},
+   Statement::Break=>{
+    if let Some(frame)=self.loops.last_mut(){
+     frame.breaks.push(self.bindings.clone());
+    }else{
+     self.diagnose("LoopControlOutsideLoop","break outside while loop");
+    }
+    false
+   }
+   Statement::Continue=>{
+    if let Some(frame)=self.loops.last_mut(){
+     frame.continues.push(self.bindings.clone());
+    }else{
+     self.diagnose("LoopControlOutsideLoop","continue outside while loop");
+    }
+    false
+   }
    Statement::Match{scrutinee,arms}=>{
     self.expr(scrutinee,false);
-    let original=self.bindings.clone();
-    let mut branches=Vec::with_capacity(arms.len());
+    let initial=self.bindings.clone();
+    let mut any_live=false;
+    let mut merged=initial.clone();
     for arm in arms{
-     self.bindings=original.clone();
-     self.block(&arm.body);
-     branches.push(self.bindings.clone());
+     self.bindings=initial.clone();
+     if self.block(&arm.body){
+      any_live=true;
+      let arm_state=self.bindings.clone();
+      for (name,binding) in &mut merged{
+       if let Some(other)=arm_state.get(name){
+        binding.moved|=other.moved;
+        if other.kind==Kind::Borrow{binding.kind=Kind::Borrow;}
+       }
+      }
+     }
     }
-    self.bindings=original;
-    // Conservative union of all possible arm moves. A value moved
-    // in ONE reachable arm is considered moved after the match.
-    for branch in branches{self.merge(branch);}
+    self.bindings=merged;
+    // HIR separately verifies exhaustiveness. In the conservative
+    // ownership scan, an unmatched scrutinee is treated as one more
+    // fallthrough path unless a complete set is visible.
+    let wildcard=arms.iter().any(|arm|matches!(
+     arm.pattern,ucellc_parser::Pattern::Wildcard));
+    let exhaustive=wildcard||
+     (arms.iter().any(|arm|matches!(
+       arm.pattern,ucellc_parser::Pattern::Bool(true)))&&
+      arms.iter().any(|arm|matches!(
+       arm.pattern,ucellc_parser::Pattern::Bool(false))))||
+     (arms.iter().any(|arm|matches!(
+       &arm.pattern,ucellc_parser::Pattern::Variant{name,..}
+        if name=="Some"))&&
+      arms.iter().any(|arm|matches!(
+       &arm.pattern,ucellc_parser::Pattern::Variant{name,..}
+        if name=="None")))||
+     (arms.iter().any(|arm|matches!(
+       &arm.pattern,ucellc_parser::Pattern::Variant{name,..}
+        if name=="Ok"))&&
+      arms.iter().any(|arm|matches!(
+       &arm.pattern,ucellc_parser::Pattern::Variant{name,..}
+        if name=="Err")));
+    any_live||!exhaustive
    }
   }
  }
+
 }
 fn scan_fn(f:&Function)->Vec<Diagnostic>{
  let mut scanner=Scanner::new();
  scanner.parameters(&f.params);
- for stmt in &f.body{scanner.statement(stmt);}
+ scanner.statements(&f.body);
  scanner.errors
 }
 fn scan_actor(actor:&Actor)->Vec<Diagnostic>{
@@ -215,7 +308,7 @@ fn scan_actor(actor:&Actor)->Vec<Diagnostic>{
  for upgrade in &actor.upgrades{
   let mut scanner=Scanner::new();
   scanner.bindings.insert(upgrade.old_parameter.clone(),Binding{kind:Kind::Owned,moved:false});
-  for statement in &upgrade.body{scanner.statement(statement);}
+  scanner.statements(&upgrade.body);
   result.extend(scanner.errors);
  }
  result
