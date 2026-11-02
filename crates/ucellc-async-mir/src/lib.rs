@@ -167,26 +167,31 @@ fn match_actions(
  for (index,arm) in arms.iter().enumerate(){
   if otherwise.is_some(){return fail("async match arm after wildcard");}
   let body=branch_actions(lower,&arm.body,depth+1)?;
-  let pattern=match arm.pattern{
+  let pattern=match &arm.pattern{
    Pattern::Wildcard=>{
     if index+1!=arms.len(){return fail("async wildcard must be last");}
     otherwise=Some(body);continue;
    }
    Pattern::Bool(v)=>{
     if subject.ty!=FrameType::Bool{return fail("boolean match pattern type mismatch");}
-    if !bools.insert(v){return fail("duplicate boolean match pattern");}
-    Expression::Bool(v)
+    if !bools.insert(*v){return fail("duplicate boolean match pattern");}
+    Expression::Bool(*v)
    }
    Pattern::Integer(n)=>{
     if !matches!(subject.ty,FrameType::I64|FrameType::U64)||
-       (subject.ty==FrameType::U64&&n<0){
+       (subject.ty==FrameType::U64&&*n<0){
      return fail("async integer match pattern type mismatch");
     }
-    if !numbers.insert(n){return fail("duplicate async integer pattern");}
+    if !numbers.insert(*n){return fail("duplicate async integer pattern");}
     if subject.ty==FrameType::U64{
-     Expression::U64(n as u64)
-    }else{Expression::I64(n)}
+     Expression::U64(*n as u64)
+    }else{Expression::I64(*n)}
+   Pattern::Variant{..}=>{
+    // Async continuation frames only encode scalar pattern matches;
+    // never accept a tagged payload binding without its frame ABI.
+    return fail("async tagged variant match needs typed sum frame lowering");
    }
+  }
   };
   let condition=TypedExpr{ty:FrameType::Bool,
    expression:Expression::Binary{
