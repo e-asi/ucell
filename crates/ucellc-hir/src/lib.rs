@@ -306,13 +306,14 @@ impl Context<'_>{
     let mut bool_seen=HashSet::new();
     let mut integers=HashSet::new();
     let mut wildcard=false;
+    let mut variants=HashSet::new();
     let original=self.locals.clone();
     for (index,arm) in arms.iter().enumerate(){
      if wildcard{
       self.diagnostics.push(err("UnreachablePattern",
        format!("match arm {index} follows wildcard")));
      }
-     match arm.pattern{
+     match &arm.pattern{
       Pattern::Wildcard=>{
        wildcard=true;
       }
@@ -321,28 +322,67 @@ impl Context<'_>{
         self.diagnostics.push(err("PatternTypeMismatch",
          format!("boolean pattern for {scrutinee_ty:?}")));
        }
-       if !bool_seen.insert(value){
+       if !bool_seen.insert(*value){
         self.diagnostics.push(err("UnreachablePattern",
          format!("duplicate boolean pattern {value}")));
        }
       }
       Pattern::Integer(value)=>{
        if !matches!(scrutinee_ty,Ty::I64|Ty::U64)||
-        (scrutinee_ty==Ty::U64&&value<0){
+        (scrutinee_ty==Ty::U64&&*value<0){
         self.diagnostics.push(err("PatternTypeMismatch",
          format!("integer pattern {value} for {scrutinee_ty:?}")));
        }
-       if !integers.insert(value){
+       if !integers.insert(*value){
         self.diagnostics.push(err("UnreachablePattern",
          format!("duplicate integer pattern {value}")));
        }
       }
+      Pattern::Variant{name,binding}=>{
+       let payload=match (&scrutinee_ty,name.as_str()){
+        (Ty::Option(t),"Some")=>Some(Some((**t).clone())),
+        (Ty::Option(_),"None")=>Some(None),
+        (Ty::Result(t,_),"Ok")=>Some(Some((**t).clone())),
+        (Ty::Result(_,e),"Err")=>Some(Some((**e).clone())),
+        _=>None,
+       };
+       if let Some(payload)=payload{
+        if !variants.insert(name.clone()){
+         self.diagnostics.push(err("UnreachablePattern",
+          format!("duplicate variant pattern {name}")));
+        }
+        if payload.is_some()!=binding.is_some(){
+         self.diagnostics.push(err("PatternTypeMismatch",
+          format!("wrong variant binding arity for {name}")));
+        }
+        if let (Some(ty),Some(var))=(payload,binding){
+         if original.contains_key(var){
+          self.diagnostics.push(err("DuplicateBinding",
+           format!("pattern binding shadows existing local {var}")));
+         }else{
+          self.locals=original.clone();
+          self.locals.insert(var.clone(),ty);
+         }
+        }
+       }else{
+        self.diagnostics.push(err("PatternTypeMismatch",
+         format!("variant {name} for {scrutinee_ty:?}")));
+       }
+      }
      }
-     self.locals=original.clone();
+     // Preserve a variant payload binding while checking its arm.
+     if !matches!(&arm.pattern,Pattern::Variant{..}){
+      self.locals=original.clone();
+     }
      for stmt in &arm.body{self.stmt(stmt);}
      self.locals=original.clone();
     }
-    if !wildcard&&!(scrutinee_ty==Ty::Bool&&bool_seen.len()==2){
+    let sum_complete=match &scrutinee_ty{
+     Ty::Option(_)=>variants.contains("Some")&&variants.contains("None"),
+     Ty::Result(_,_)=>variants.contains("Ok")&&variants.contains("Err"),
+     _=>false,
+    };
+    if !wildcard&&!(scrutinee_ty==Ty::Bool&&bool_seen.len()==2)&&!sum_complete{
      self.diagnostics.push(err("NonExhaustiveMatch",
       "integer match requires _, boolean match requires true and false or _"));
     }
@@ -368,9 +408,13 @@ fn statement_returns(statement:&Statement)->bool{
   Statement::If{then_body,else_body,..}=>!else_body.is_empty()&&
    block_returns(then_body)&&block_returns(else_body),
   Statement::Match{arms,..}=>{
-   let exhaustive=arms.iter().any(|arm|matches!(arm.pattern,Pattern::Wildcard))||
-    (arms.iter().any(|arm|matches!(arm.pattern,Pattern::Bool(true)))&&
-     arms.iter().any(|arm|matches!(arm.pattern,Pattern::Bool(false))));
+   let exhaustive=arms.iter().any(|arm|matches!(&arm.pattern,Pattern::Wildcard))||
+    (arms.iter().any(|arm|matches!(&arm.pattern,Pattern::Bool(true)))&&
+     arms.iter().any(|arm|matches!(&arm.pattern,Pattern::Bool(false))))||
+    (arms.iter().any(|arm|matches!(&arm.pattern,Pattern::Variant{name,..} if name=="Some"))&&
+     arms.iter().any(|arm|matches!(&arm.pattern,Pattern::Variant{name,..} if name=="None")))||
+    (arms.iter().any(|arm|matches!(&arm.pattern,Pattern::Variant{name,..} if name=="Ok"))&&
+     arms.iter().any(|arm|matches!(&arm.pattern,Pattern::Variant{name,..} if name=="Err")));
    exhaustive&&!arms.is_empty()&&arms.iter().all(|arm|block_returns(&arm.body))
   }
   Statement::Let{..}|Statement::Expr(_)|Statement::While{..}=>false,
