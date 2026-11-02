@@ -309,7 +309,7 @@ pub fn specialize(program:&Program)->Result<Program>{
  }
  // Keep entry source order, and append stable specialization discovery
  // order. Never leave template declarations unresolved in LLVM input.
- Ok(Program{module:program.module.clone(),items})
+ Ok(Program{module:program.module.clone(),imports:program.imports.clone(),items})
 }
 #[cfg(test)]
 mod tests{
