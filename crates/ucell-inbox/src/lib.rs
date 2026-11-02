@@ -613,6 +613,15 @@ impl DurableInbox{
   &self,destination:&Path,publish:P
  )->Result<CheckpointMetadata,Error>
  where P:FnOnce(JournalHead,CheckpointMetadata)->Result<(),Error>{
+  // Once a writer is registered with SegmentAuthority, only the
+  // managed generation-changing CAS is allowed to activate a new path.
+  if self.segment_authority.is_some(){return Err(Error::Fenced);}
+  self.rotate_inner(destination,publish,None)
+ }
+ fn rotate_inner<P>(
+  &self,destination:&Path,publish:P,new_generation:Option<u64>
+ )->Result<CheckpointMetadata,Error>
+ where P:FnOnce(JournalHead,CheckpointMetadata)->Result<(),Error>{
   let mut journal=lock(&self.inner);
   if self.owner_fence.is_none(){return Err(Error::Fenced);}
   self.check_owner(&mut journal,None)?;
@@ -654,6 +663,9 @@ impl DurableInbox{
   // need to replace DurableInbox, and old file lock is released.
   journal.file=target;
   journal.path=destination.to_path_buf();
+  if let Some(generation)=new_generation{
+   journal.generation=Some(generation);
+  }
   journal.size=metadata.bytes;
   journal.last_digest=metadata.checkpoint_tip;
   Ok(metadata)
@@ -668,6 +680,7 @@ impl DurableInbox{
   &self,destination:&Path,next_generation:u64,authority:&A
  )->Result<CheckpointMetadata,Error>{
   let owner=self.owner_fence.as_ref().ok_or(Error::Fenced)?.owner;
+  if self.segment_authority.is_none(){return Err(Error::Fenced);}
   let current=authority.current_segment(owner)?;
   current.validate()?;
   if current.owner!=owner||
@@ -676,18 +689,20 @@ impl DurableInbox{
      current.path!=self.active_segment_path()?{
    return Err(Error::Fenced);
   }
-  self.rotate_online(destination,|old,metadata|{
+  self.rotate_inner(destination,|old,metadata|{
    authority.verify_current(owner)?;
    let next=ActiveSegment{
     owner,generation:next_generation,path:destination.to_path_buf(),
     anchor:metadata.anchor(),min_sequence:metadata.source_sequence,
-    // Future transitions can append immediately after this CAS;
-    // an exact head is valid only if the external authority ALSO
-    // publishes it after each subsequent committed transition.
-    exact_head:None,
+    // Checkpoint itself is the new segment's head. ALL subsequent
+    // fsynced transitions synchronously advance this exact head and
+    // floor through publish_head, before any success is returned.
+    exact_head:Some(JournalHead{
+     sequence:metadata.source_sequence,tip:metadata.checkpoint_tip
+    }),
    };
    authority.publish_rotation(owner,old,&next)
-  })
+  },Some(next_generation))
  }
  /// Report the writer's current segment path only while its owner
  /// epoch is verified. An external authority must select this same
