@@ -17,6 +17,42 @@ pub struct Error(pub String);
 type Result<T>=std::result::Result<T,Error>;
 fn fail<T>(message:impl Into<String>)->Result<T>{Err(Error(message.into()))}
 
+/// Validate ALL template signatures, including unused functions.
+/// Delayed code generation is not permission to silently accept a
+/// free, unbound or unsupported type parameter in a public ABI.
+fn validate_template_signature(function:&Function)->Result<()>{
+ let mut declared=HashSet::new();
+ for name in &function.type_params{
+  if !symbol(name)||scalar(name)||!declared.insert(name.clone()){
+   return fail(format!("invalid generic type parameter: {name}"));
+  }
+ }
+ let mut used=HashSet::new();
+ for parameter in &function.params{
+  let ty=&parameter.ty;
+  if !ty.arguments.is_empty(){
+   return fail("generic scalar signature rejects aggregate parameters");
+  }
+  if declared.contains(&ty.name){used.insert(ty.name.clone());}
+  else if !scalar(&ty.name){
+   return fail(format!("unknown type {} in generic signature",ty.name));
+  }
+ }
+ if let Some(result)=&function.output{
+  if !result.arguments.is_empty()||
+    (!scalar(&result.name)&&!declared.contains(&result.name)){
+   return fail("generic scalar function has unsupported return type");
+  }
+ }
+ for generic in &function.type_params{
+  if !used.contains(generic){
+   return fail(format!(
+    "generic parameter {generic} cannot be inferred from function arguments"
+   ));
+  }
+ }
+ Ok(())
+}
 const MAX_SPECIALIZATIONS:usize=256;
 const PREFIX:&str="__ucell_mono_";
 fn scalar(name:&str)->bool{matches!(name,"i64"|"u64"|"bool")}
@@ -249,6 +285,7 @@ pub fn specialize(program:&Program)->Result<Program>{
      ){
       return fail("generic type parameters require distinct non-scalar identifiers");
      }
+     validate_template_signature(function)?;
      state.templates.insert(function.name.clone(),function.clone());
     }
    }
@@ -342,6 +379,18 @@ mod tests{
   assert_eq!(result.items.iter().filter(|item|matches!(item,
    Item::Function(f) if f.name=="__ucell_mono_id__i64"
   )).count(),1);
+ }
+ #[test]
+ fn unused_generic_templates_must_still_have_valid_inferable_signatures(){
+  for bad in [
+   "fn f<T>(x:i64)->i64{return x;}",
+   "fn f<T>(x:NotDeclared)->i64{return 1;}",
+   "fn f<T>(x:Vec<T>)->T{return x;}",
+   "fn f<i64>(x:i64)->i64{return x;}",
+  ]{
+   assert!(specialize(&parse(bad).unwrap()).is_err(),
+    "unused unsafe generic declaration accepted: {bad}");
+  }
  }
  #[test]
  fn modules_without_generics_preserve_the_existing_ast(){
