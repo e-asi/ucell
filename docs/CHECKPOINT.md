@@ -131,3 +131,38 @@ Cargo workspace 是 `crates/*` 动态成员；这两个 crate 删除后不再成
   standalone MIR fail-closed rule.
 - This module link profile is native executable-only, not a general
   Actor dynamic package/FFI ABI or asynchronous multi-module compiler.
+
+
+## P0 continued: expected-type generic inference, typed unit calls and unambiguous symbols
+
+- Only `feature/runtime-s0`, main untouched. No compilation,
+  unit/integration tests, CI, LLVM/clang execution, perf benchmarks
+  or PostgreSQL-related development performed.
+- `ucellc-mir::monomorphize` now uses declared scalar local types,
+  return types and concrete function parameter signatures as context.
+  Positive integer literal can specialize to u64 only when safely
+  compatible; binding nonliteral arguments first makes `same(7,u64)`
+  and `same(u64,7)` select the same native instantiation. Nested
+  calls such as `same(id(7),x:u64)` propagate outer generic
+  context into inner `id<u64>`. Bool comparison result does NOT
+  change numeric operand specialization. Nonliteral conflicting
+  scalar types fail closed.
+- Specializer now scans `while` conditions as well as loop bodies
+  for template references; otherwise it could remove declarations
+  referenced only in conditions. Unsupported generic calls from
+  async and Actor handlers fail closed rather than invoking a
+  missing native symbol. Source tests cover the negative edges.
+- `ucellc-mir::Instruction::CallUnit` represents a typed
+  statement-only call to a void-return function. LLVM generator
+  verifies original signatures, argument register types and emits
+  `call void`. Function-as-value misuse fails; native cross-module
+  unit calls get the same static symbol binding.
+- `ucellc-project` mangler now uses length-prefixed source module
+  path components, avoiding `app.math` vs `app__math`
+  collision without nondeterministic source hashing. The linker's
+  provisional ABI is NOT stable or production-verified.
+- Next P0 milestone remains Option/Result and checked `?`
+  semantics through HIR, typed CFG MIR and native LLVM; do not
+  introduce an untyped sentinel-based shortcut. Follow with
+  aggregate types, generic constraints, cross-module type symbol
+  linking, then P1/P2/P3/P4 milestones in CORE-ROADMAP.
