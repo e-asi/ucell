@@ -166,3 +166,26 @@ Cargo workspace 是 `crates/*` 动态成员；这两个 crate 删除后不再成
   introduce an untyped sentinel-based shortcut. Follow with
   aggregate types, generic constraints, cross-module type symbol
   linking, then P1/P2/P3/P4 milestones in CORE-ROADMAP.
+
+
+## P0 continued: bounded built-in scalar generic constraints (SOURCE ONLY)
+
+- Single branch `feature/runtime-s0`, main untouched, no SQL code.
+  No Rust compiler invocation, unit/integration tests, CI, clang
+  build or benchmark was executed.
+- Parser `Function` gains `type_bounds:Vec<Option<String>>`,
+  paired with `type_params`. Grammar now accepts
+  `fn twice<T:Integer>(x:T)->T{...}` and multiple bounded
+  parameters such as `A:Scalar,B:Bool`. No dynamic trait ABI.
+- `ucellc-mir::monomorphize` validates all bound names, including
+  unused templates. `Integer` permits i64/u64; `Bool` permits
+  bool; `Scalar`/omitted permits the existing 3 scalar kinds.
+  Exact type instances are checked before generating native MIR
+  functions; unknown constraints and wrong scalar type fail closed.
+  `instance.type_bounds` is cleared after concrete specialization.
+- Native Actor transformed Function constructors updated to include
+  the new non-generic bound field. Parser/MIR/LLVM source tests added.
+- Next P0: implement real tagged `Option<T>/Result<T,E>` layout,
+  typed construction/destructuring and `?` early-exit through HIR,
+  MIR, LLVM and async safety; don't use sentinel encodings or
+  claim complete generics before ownership and aggregate ABI exist.
