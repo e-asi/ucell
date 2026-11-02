@@ -95,7 +95,9 @@ fn contains_generic_call(body:&[Statement],templates:&HashMap<String,Function>)-
  body.iter().any(|statement|match statement{
   Statement::Let{value,..}|Statement::Expr(value)=>expr(value,templates),
   Statement::Return(value)=>value.as_ref().is_some_and(|v|expr(v,templates)),
-  Statement::Block(body)|Statement::While{body,..}=>contains_generic_call(body,templates),
+  Statement::Block(body)=>contains_generic_call(body,templates),
+  Statement::While{condition,body}=>expr(condition,templates)||
+   contains_generic_call(body,templates),
   Statement::If{condition,then_body,else_body}=>expr(condition,templates)||
     contains_generic_call(then_body,templates)||
     contains_generic_call(else_body,templates),
@@ -514,6 +516,15 @@ mod tests{
   )));
   assert!(!result.items.iter().any(|item|matches!(item,
    Item::Function(f) if f.name=="__ucell_mono_id__i64"
+  )));
+ }
+ #[test]
+ fn templates_used_only_in_while_condition_are_not_dropped(){
+  let source="fn id<T>(x:T)->T{return x;} \
+    fn main()->i64{let n:i64=0;while id(false){n+=1;}return n;}";
+  let output=specialize(&parse(source).unwrap()).unwrap();
+  assert!(output.items.iter().any(|item|matches!(item,
+   Item::Function(f) if f.name=="__ucell_mono_id__bool"
   )));
  }
  #[test]
