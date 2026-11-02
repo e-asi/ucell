@@ -1,0 +1,24 @@
+// Typed native SSA Phi example (source-only; tests not yet executed).
+// Both scalar registers and tagged Option/Result registers can join after
+// 'if'. A later exhaustive match also merges writes to existing locals.
+
+fn choose(flag:bool)->Option<i64>{
+    let count:i64=0;
+    let result:Option<i64>=None();
+    if flag {
+        count+=3;
+        result=Some(count);
+    } else {
+        count+=9;
+        result=None();
+    }
+    match result {
+        Some(n)=>{ count=n+2; },
+        None=>{ count=count+1; }
+    }
+    return Some(count);
+}
+
+fn main()->Option<i64>{
+    return choose(true);
+}
