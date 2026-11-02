@@ -3,6 +3,7 @@
 //! Safe-point poll markers are NOT runtime preemption until linked to a
 //! stackless budget/yield continuation ABI. Actor/async are rejected.
 use std::collections::{HashMap,HashSet};
+pub mod tagged_llvm;
 use ucellc_mir::{
  lower_functions,verify,BinaryOp,Instruction,MirFunction,Register,
  Terminator,ValueType
