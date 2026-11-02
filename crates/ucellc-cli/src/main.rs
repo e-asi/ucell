@@ -226,6 +226,13 @@ fn actor_async_llvm_project(
   .map_err(|e|e.to_string())?;
  fs::write(output.join("actor-async-contract.bin"),project.contract_bytes)
   .map_err(|e|e.to_string())?;
+ if let Some(bytes)=project.state_patch_bytes{
+  // The ARB packager MUST include these exact canonical bytes as
+  // metadata/actor-async-patch.bin in the signed release entry set.
+  // A generated sidecar by itself NEVER authorizes state mutation.
+  fs::write(output.join("actor-async-patch.bin"),bytes)
+   .map_err(|e|e.to_string())?;
+ }
  println!("generated native LLVM Actor async snapshot: {}",
   output.display());
  Ok(())
