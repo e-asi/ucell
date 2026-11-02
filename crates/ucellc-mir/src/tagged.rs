@@ -9,7 +9,7 @@
 //! Actor/async, mutable locals, user-defined variants, match,
 //! loops, or cross-family error conversion. These fail closed.
 use std::collections::{HashMap,HashSet};
-use ucellc_parser::{Expr,Function,Item,Program,Statement,Type};
+use ucellc_parser::{Expr,Function,Item,Program,Statement,Type,MatchArm,Pattern};
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub enum Scalar{I64,U64,Bool}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
@@ -402,6 +402,90 @@ impl Lower<'_>{
   });
   Ok(success)
  }
+ /// Lower finite scalar match to explicit forward-only branches.
+ /// The final pattern may be wildcard, or the second side of an
+ /// exhaustive boolean {false,true} pair. No branch-local binding
+ /// survives the join, so no uninitialized SSA register is invented.
+ fn match_arms(&mut self,scrutinee:&Expr,arms:&[MatchArm])->Result<()>{
+  let source=self.scalar_expr(scrutinee,None)?;
+  let Kind::Scalar(scrutinee_kind)=self.kind(source)? else{
+   return fail("match scrutinee must be scalar in tagged profile");
+  };
+  if arms.is_empty(){return fail("tagged match cannot be empty");}
+  let mut booleans=HashSet::new();
+  let mut integers=HashSet::new();
+  let mut wildcard=false;
+  for (index,arm) in arms.iter().enumerate(){
+   match &arm.pattern{
+    Pattern::Wildcard=>{
+     if index+1!=arms.len(){return fail("wildcard must be the final match arm");}
+     wildcard=true;
+    }
+    Pattern::Bool(value)=>{
+     if scrutinee_kind!=Scalar::Bool{
+      return fail("boolean pattern requires a bool scrutinee");
+     }
+     if !booleans.insert(*value){
+      return fail("duplicate boolean match pattern");
+     }
+    }
+    Pattern::Integer(value)=>{
+     if scrutinee_kind==Scalar::Bool||
+       (scrutinee_kind==Scalar::U64&&*value<0){
+      return fail("integer pattern requires matching i64/u64 scrutinee");
+     }
+     if !integers.insert(*value){
+      return fail("duplicate integer match pattern");
+     }
+    }
+   }
+  }
+  if !wildcard&&!(scrutinee_kind==Scalar::Bool&&booleans.len()==2){
+   return fail("tagged match is non-exhaustive (integer needs wildcard)");
+  }
+  let outer=self.locals.clone();
+  let mut open=Vec::<Block>::new();
+  for (index,arm) in arms.iter().enumerate(){
+   let final_arm=index+1==arms.len();
+   let rest=if final_arm{None}else{
+    let probe=match &arm.pattern{
+     Pattern::Bool(value)=>{
+      let dest=self.reg(Kind::Scalar(Scalar::Bool));
+      self.op(Op::ConstBool{dest,value:*value});
+      dest
+     }
+     Pattern::Integer(n)=>self.literal(*n,scrutinee_kind)?,
+     Pattern::Wildcard=>return fail("unreachable wildcard match arm"),
+    };
+    let cond=self.reg(Kind::Scalar(Scalar::Bool));
+    self.op(Op::Equal{dest:cond,left:source,right:probe});
+    let yes=self.block();
+    let rest=self.block();
+    self.exit(Exit::Branch{cond,yes,no:rest})?;
+    self.current=yes;
+    Some(rest)
+   };
+   self.locals=outer.clone();
+   self.statements(&arm.body)?;
+   if self.blocks[self.current.0].exit.is_none(){
+    open.push(self.current);
+   }
+   if let Some(rest)=rest{self.current=rest;}
+  }
+  self.locals=outer;
+  if open.is_empty(){
+   // Every arm returned: leave current on the terminated final
+   // arm so a following statement is correctly rejected.
+   return Ok(());
+  }
+  let join=self.block();
+  for predecessor in open{
+   self.current=predecessor;
+   self.exit(Exit::Jump(join))?;
+  }
+  self.current=join;
+  Ok(())
+ }
  fn statements(&mut self,body:&[Statement])->Result<()>{
   for statement in body{
    if self.blocks[self.current.0].exit.is_some(){
@@ -457,6 +541,9 @@ impl Lower<'_>{
       // current block causes any trailing statement to be rejected.
       self.current=no_end;
      }
+    }
+    Statement::Match{scrutinee,arms}=>{
+     self.match_arms(scrutinee,arms)?;
     }
     Statement::Block(inner)=>{
      let outer=self.locals.clone();
@@ -748,6 +835,48 @@ mod tests{
   assert_eq!(functions.len(),2);
   assert!(functions[1].blocks.iter().flat_map(|b|&b.operations).any(|o|
    matches!(o,Op::Make{variant:Variant::None,payload:None,..})));
+ }
+ #[test]
+ fn tagged_match_accepts_exhaustive_boolean_and_integer_wildcard(){
+  let source=
+   "fn classify(v:i64)->Result<i64,bool>{ \
+      match v { 1 => {return Ok(2);}, \
+                2 => {return Ok(3);}, \
+                _ => {return Ok(4);} } } \
+    fn main()->Result<i64,bool>{ \
+      let n:i64=classify(1)?; \
+      match n { 2 => {return Ok(n);}, _ => {return Err(true);} }}";
+  let lowered=lower(&ucellc_parser::parse(source).unwrap()).unwrap();
+  assert!(lowered.iter().any(|f|f.name=="main"));
+  assert!(lowered.iter().flat_map(|f|&f.blocks).any(|b|
+   matches!(b.exit,Some(Exit::Branch{..}))));
+ }
+ #[test]
+ fn tagged_match_joins_branch_fallthrough_without_leaking_arm_locals(){
+  let source=
+   "fn main()->Option<i64>{let x:i64=4; \
+      match x { 1 => {let y:i64=1;}, \
+                _ => {let z:i64=2;} } \
+      return Some(x+1);}";
+  let f=lower(&ucellc_parser::parse(source).unwrap()).unwrap();
+  assert!(f[0].blocks.iter().any(|b|matches!(b.exit,Some(Exit::Jump(_)))));
+  let bad=
+   "fn main()->Option<i64>{let x:i64=1; \
+      match x {1=>{let y:i64=2;},_=>{}} return Some(y);}";
+  assert!(lower(&ucellc_parser::parse(bad).unwrap()).is_err());
+ }
+ #[test]
+ fn tagged_match_rejects_duplicates_and_nonexhaustive_arms(){
+  let invalid=[
+   "fn main()->Option<i64>{match true { true=>{return Some(1);} }}",
+   "fn main()->Option<i64>{match 3 {3=>{return Some(1);} }}",
+   "fn main()->Option<i64>{match true {true=>{return Some(1);},true=>{return Some(2);},_=>{return None();}}}",
+   "fn main()->Option<i64>{match 2 { _=>{return Some(3);},1=>{return None();} }}",
+  ];
+  for src in invalid{
+   assert!(lower(&ucellc_parser::parse(src).unwrap()).is_err(),
+    "bad tagged match was accepted: {src}");
+  }
  }
  #[test]
  fn tagged_if_join_allows_following_code_without_cross_branch_registers(){
