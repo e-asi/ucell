@@ -418,3 +418,35 @@ Cargo workspace 是 `crates/*` 动态成员；这两个 crate 删除后不再成
   reusable module ABI. P1 Actor scheduling/IO, P2 hot
   reload, P3 optimization, P4 stdlib follow the
   `docs/CORE-ROADMAP.md` priority plan.
+
+
+## 2026-11-02 P0 continued: finite scalar match inside tagged CFG (SOURCE ONLY)
+
+- All source changes stayed in `feature/runtime-s0`;
+  main was unchanged. No SQL/PostgreSQL or distributed
+  durability work was introduced. User-requested deferral
+  of compile/test/CI/benchmarks remains in effect.
+- `crates/ucellc-mir/src/tagged.rs` now imports `MatchArm`
+  and `Pattern` and implements `Lower::match_arms`. It
+  evaluates the typed scalar scrutinee once and lowers
+  finite bool/i64/u64 literals through ordered typed
+  equality + forward branches, with a final exhaustive
+  fallback arm. It rejects duplicate literals, a wildcard
+  before the last arm, incompatible scalar pattern kinds,
+  nonexhaustive integer matches and nonexhaustive booleans.
+  Branch bodies can return, propagate `?` or fall through;
+  arm-local bindings do not escape; open predecessor blocks
+  jump to a final forward-only SSA-safe join. Existing
+  verification guards cross-arm uninitialized registers.
+- Native LLVM source tests validate scalar-pattern comparisons,
+  branches and join labels inside functions returning Result/
+  Option. Negative fixtures validate nonexhaustive/duplicate
+  and escaped local cases. New example at
+  `examples/mixed-native/matching.cer`.
+- This is **SCALAR** match support in a tagged-return function.
+  Algebraic variant match patterns (`Some/None/Ok/Err`),
+  scrutinee destructuring, Phi values, mutable control-flow
+  joins, loops, generic enum patterns, async/Actor and stable
+  hot-update ABI are still pending. No Rust compilation,
+  llvm-as, clang, unit tests, integration or benchmarks
+  were run.
