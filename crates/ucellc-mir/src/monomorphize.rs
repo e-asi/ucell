@@ -379,7 +379,7 @@ impl State{
     Statement::Match{scrutinee,arms}=>Statement::Match{
      scrutinee:self.expr(scrutinee,locals,None)?,
      arms:arms.iter().map(|arm|Ok(MatchArm{
-      pattern:arm.pattern,
+      pattern:arm.pattern.clone(),
       body:self.body(&arm.body,&mut locals.clone(),return_type)?,
      })).collect::<Result<Vec<_>>>()?,
     }
