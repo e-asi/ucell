@@ -96,6 +96,31 @@ pub enum SendError<M> {
     RuntimeStopped(M),
 }
 
+/// All-or-nothing admission failure. The ORIGINAL owned batch is
+/// returned without cloning or dropping any payload under mailbox locks.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SendBatchError<M> {
+    Full(Vec<M>),
+    Closed(Vec<M>),
+    RuntimeStopped(Vec<M>),
+}
+impl<M> SendBatchError<M>{
+    pub fn into_messages(self)->Vec<M>{
+        match self{
+            Self::Full(messages)|Self::Closed(messages)|
+            Self::RuntimeStopped(messages)=>messages,
+        }
+    }
+}
+impl<M> fmt::Display for SendBatchError<M>{
+    fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{
+        match self{
+            Self::Full(_)=>write!(f,"actor mailbox lacks capacity for entire batch"),
+            Self::Closed(_)=>write!(f,"actor is closed"),
+            Self::RuntimeStopped(_)=>write!(f,"runtime has stopped"),
+        }
+    }
+}
 impl<M: fmt::Debug> fmt::Display for SendError<M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -466,6 +491,38 @@ impl<M: Send + 'static> ActorRef<M> {
         state.messages.push_back(message);
         Ok(())
     }
+
+    /// Atomically enqueue a collection of messages in FIFO order.
+    /// Admission is ALL-OR-NOTHING and needs a single mailbox lock
+    /// acquisition and at most one scheduler token publication.
+    /// An empty batch is a no-op, even if the Actor has stopped.
+    ///
+    /// Capacity counts only queued messages (not the in-flight turn).
+    /// Rejected batches return their original Vec without copying any
+    /// native payload. This is not a distributed transaction.
+    pub fn try_send_batch(&self,messages:Vec<M>)->Result<(),SendBatchError<M>>{
+        if messages.is_empty(){return Ok(());}
+        if self.scheduler.is_stopped(){
+            return Err(SendBatchError::RuntimeStopped(messages));
+        }
+        let mut state=lock(&self.mailbox.state);
+        if state.closed{
+            return Err(SendBatchError::Closed(messages));
+        }
+        // Use subtraction, never pending+count: attacker-chosen batch
+        // lengths must not overflow capacity accounting.
+        if messages.len()>self.mailbox.capacity.saturating_sub(state.messages.len()){
+            return Err(SendBatchError::Full(messages));
+        }
+        if !state.scheduled{
+            if !self.scheduler.enqueue(Arc::clone(&self.runner)){
+                return Err(SendBatchError::RuntimeStopped(messages));
+            }
+            state.scheduled=true;
+        }
+        state.messages.extend(messages);
+        Ok(())
+    }
 }
 impl Runtime {
     pub fn new(worker_count: usize, messages_per_turn: usize) -> Result<Self, RuntimeError> {
@@ -592,6 +649,62 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn batch_send_enqueues_in_order_and_releases_exactly_once(){
+        let mut runtime=Runtime::new(2,3).unwrap();
+        let (tx,rx)=mpsc::channel::<u64>();
+        let actor=runtime.spawn(64,move |value:u64,_|{
+            tx.send(value).unwrap();
+            ActorDecision::Continue
+        }).unwrap();
+        actor.try_send_batch((0..32).collect()).unwrap();
+        let values=(0..32).map(|_|rx.recv_timeout(Duration::from_secs(2)).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(values,(0..32).collect::<Vec<_>>());
+        until(||actor.status().processed==32);
+        assert_eq!(actor.status().pending,0);
+        runtime.shutdown();
+    }
+    #[test]
+    fn batch_admission_full_is_atomic_and_preserves_original_messages(){
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let (entered_tx,entered_rx)=mpsc::channel();
+        let (release_tx,release_rx)=mpsc::channel();
+        let actor=runtime.spawn(2,move |_:u64,_|{
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            ActorDecision::Continue
+        }).unwrap();
+        actor.try_send(1).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        actor.try_send_batch(vec![2,3]).unwrap();
+        let pending=actor.status().pending;
+        assert_eq!(pending,2);
+        let rejected=actor.try_send_batch(vec![4,5]);
+        assert_eq!(rejected,Err(SendBatchError::Full(vec![4,5])));
+        assert_eq!(actor.status().pending,pending);
+        release_tx.send(()).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        release_tx.send(()).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        release_tx.send(()).unwrap();
+        until(||actor.status().processed==3);
+        runtime.shutdown();
+    }
+    #[test]
+    fn batch_returns_original_payloads_after_close_or_runtime_stop(){
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let actor=runtime.spawn(3,|_:String,_|ActorDecision::Continue).unwrap();
+        assert_eq!(actor.try_send_batch(Vec::new()),Ok(()));
+        assert!(actor.close());
+        let rejected=actor.try_send_batch(vec!["one".into(),"two".into()]);
+        assert!(matches!(&rejected,Err(SendBatchError::Closed(messages))
+            if messages==&vec!["one".to_string(),"two".to_string()]));
+        runtime.shutdown();
+        let rejected=actor.try_send_batch(vec!["three".into()]);
+        assert_eq!(rejected,Err(SendBatchError::RuntimeStopped(vec!["three".into()])));
+        assert_eq!(actor.try_send_batch(Vec::new()),Ok(()));
+    }
     #[test]
     fn runtime_shutdown_closes_heterogeneous_live_actors_and_exit_watchers() {
         let mut runtime=Runtime::new(2,8).unwrap();
