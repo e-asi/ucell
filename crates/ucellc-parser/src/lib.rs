@@ -190,6 +190,11 @@ impl Parser{
   if matches!(self.current().kind,Kind::Ident(ref name) if
     matches!(name.as_str(),"Some"|"None"|"Ok"|"Err")){
    let name=self.name()?;
+   // A nullary variant is a valid standalone pattern. Keep None()
+   // for compatibility with the existing constructor spelling.
+   if name=="None"&&!self.at("("){
+    return Ok(Pattern::Variant{name,binding:None});
+   }
    self.expect("(")?;
    let binding=if self.at(")"){None}else{Some(self.name()?)};
    self.expect(")")?;
@@ -512,6 +517,15 @@ mod tests{
   ]{
    assert!(parse(invalid).is_err(),"must reject: {invalid}");
   }
+ }
+ #[test]
+ fn bare_none_pattern_is_nullary_but_some_requires_payload(){
+  let source="fn f(x:Option<i64>)->Option<i64>{match x{Some(n)=>{return Some(n);},None=>{return None();}}}";
+  let program=parse(source).unwrap();
+  let Item::Function(f)=&program.items[0] else{panic!("function")};
+  let Statement::Match{arms,..}=&f.body[0] else{panic!("match")};
+  assert_eq!(arms[1].pattern,Pattern::Variant{name:"None".into(),binding:None});
+  assert!(parse("fn f(x:Option<i64>){match x{Some=>{}}}").is_err());
  }
  #[test]
  fn parses_sum_match_and_rejects_invalid_variant_arity(){
