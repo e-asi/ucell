@@ -1005,6 +1005,38 @@ mod tests{
   assert!(verify(&wrong,&signatures).is_err());
  }
  #[test]
+ fn payload_proof_must_hold_on_every_path_through_a_cfg_join(){
+  let sum=Sum::Result(Scalar::I64,Scalar::Bool);
+  let signature=Signature{
+   parameters:vec![Kind::Sum(sum)],result:Kind::Scalar(Scalar::I64)
+  };
+  let mut signatures=HashMap::new();
+  signatures.insert("join".into(),signature.clone());
+  let function=FunctionMir{
+   name:"join".into(),signature,
+   kinds:vec![Kind::Sum(sum),Kind::Scalar(Scalar::Bool),
+              Kind::Scalar(Scalar::I64)],
+   parameters:vec![Reg(0)],
+   blocks:vec![
+    BasicBlock{
+     operations:vec![Op::IsTag{dest:Reg(1),source:Reg(0),tag:0}],
+     exit:Some(Exit::Branch{cond:Reg(1),yes:Block(1),no:Block(2)})
+    },
+    BasicBlock{operations:vec![],exit:Some(Exit::Jump(Block(3)))},
+    BasicBlock{operations:vec![],exit:Some(Exit::Jump(Block(3)))},
+    BasicBlock{
+     operations:vec![Op::Payload{
+      dest:Reg(2),source:Reg(0),variant:Variant::Ok
+     }],
+     exit:Some(Exit::Return(Reg(2)))
+    },
+   ]
+  };
+  // Only the true predecessor proves Ok. The false predecessor
+  // proves Err; their join cannot safely extract the Ok payload.
+  assert!(verify(&function,&signatures).is_err());
+ }
+ #[test]
  fn exhaustive_tagged_match_payload_extractions_have_dominating_proofs(){
   let ast=parse(r#"
     fn choose(x:Option<i64>)->Option<i64>{
