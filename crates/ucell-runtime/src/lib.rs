@@ -424,7 +424,7 @@ impl<M: Send + 'static> ActorRef<M> {
         if let Some(event)=immediate {
             let callback=pending.take().expect("immediate exit callback");
             let outcome=catch_unwind(AssertUnwindSafe(||callback(event)));
-            drop(outcome);
+            if let Err(payload)=outcome{discard_untrusted(payload);}
         }
         Ok(ActorExitWatch{mailbox:Arc::downgrade(&self.mailbox),id})
     }
@@ -677,6 +677,23 @@ mod tests {
         assert!(actor.is_quiescent());
         runtime.shutdown();
         assert_eq!(cleaned.load(Ordering::SeqCst),3);
+    }
+    #[test]
+    fn immediate_exit_callback_nested_panic_does_not_escape_supervisor(){
+        struct BadPayload;
+        impl Drop for BadPayload{
+            fn drop(&mut self){panic!("nested callback panic cleanup");}
+        }
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let actor=runtime.spawn(4,|_:(),_|ActorDecision::Continue).unwrap();
+        assert!(actor.close());
+        assert!(actor.is_quiescent());
+        let watch=actor.watch_exit_callback(|_|{
+            std::panic::panic_any(BadPayload);
+        }).unwrap();
+        drop(watch);
+        assert!(actor.is_quiescent());
+        runtime.shutdown();
     }
     #[test]
     fn handler_panic_payload_drop_may_panic_without_stranding_exit(){
