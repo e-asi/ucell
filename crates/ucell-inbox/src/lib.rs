@@ -50,7 +50,7 @@ pub enum Admission{
 #[derive(Debug)]
 pub enum Error{
  Io(io::Error),Corrupt,Capacity,Invalid,Conflict,State,Poisoned,
- Locked,Rollback,Sealed,UnanchoredCheckpoint,
+ Locked,Rollback,Sealed,UnanchoredCheckpoint,Unresolved,
 }
 impl From<io::Error> for Error{fn from(e:io::Error)->Self{Self::Io(e)}}
 fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
@@ -359,9 +359,27 @@ impl DurableInbox{
  /// digests. A file-local manifest cannot protect against rollback.
  pub fn export_checkpoint(&self,destination:&Path)
  ->Result<CheckpointMetadata,Error>{
+  self.export_checkpoint_inner(destination,false)
+ }
+ /// Operator-only maintenance option: preserve and retain all
+ /// IntentLogged entries as Uncertain in the destination, without
+ /// rerunning them. Only use after quiescing the Host and proving that
+ /// no old callback/effect can still append a late completion.
+ pub fn export_checkpoint_preserving_uncertain(&self,destination:&Path)
+ ->Result<CheckpointMetadata,Error>{
+  self.export_checkpoint_inner(destination,true)
+ }
+ fn export_checkpoint_inner(
+  &self,destination:&Path,allow_uncertain:bool
+ )->Result<CheckpointMetadata,Error>{
   let mut journal=lock(&self.inner);
   if journal.poisoned{return Err(Error::Poisoned);}
   if journal.sealed{return Err(Error::Sealed);}
+  // Do not quietly turn an executing effect into a permanently
+  // unresolved request by sealing its writer during a normal export.
+  if !allow_uncertain&&journal.entries.values().any(
+   |entry|entry.phase==Phase::IntentLogged
+  ){return Err(Error::Unresolved);}
   journal.sealed=true;
   if let Err(err)=journal.file.sync_all(){
    journal.poisoned=true;
@@ -525,7 +543,12 @@ mod tests{
    inbox.complete(committed,&response).unwrap();
    old_sequence=inbox.sequence();
    original_size=std::fs::metadata(&source).unwrap().len();
-   let metadata=inbox.export_checkpoint(&destination).unwrap();
+   assert!(matches!(
+    inbox.export_checkpoint(&destination),Err(Error::Unresolved)
+   ));
+   assert!(!inbox.is_sealed());
+   let metadata=inbox.export_checkpoint_preserving_uncertain(&destination)
+    .unwrap();
    assert_eq!(metadata.source_sequence,old_sequence);
    assert_eq!(metadata.entries,3);
    assert_eq!(metadata.bytes as u64,
