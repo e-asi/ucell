@@ -22,8 +22,9 @@ and a success branch that extracts the payload. Invalid tags trap;
 checked integer arithmetic also traps on overflow.
 
 For the example, `Result<i64,bool>` uses `Ok(7)`, then calls
-`read()?` and `process()?`; the success path exits with
-status 12 while failure exits with status 1. `option.cer`
+`read()?` and `process()?`; the internal native result is
+`Ok(12)`. The executable entry exits with status **0 on Some/Ok**
+and **1 on None/Err**. `option.cer`
 illustrates `Some/None` with a two-armed if and optional
 propagation.
 
