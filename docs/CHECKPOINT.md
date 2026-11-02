@@ -117,3 +117,17 @@ Cargo workspace 是 `crates/*` 动态成员；这两个 crate 删除后不再成
   incremental project linking; improve diagnostic spans and then
   return to runtime P1 scheduling/I/O, P2 versioned hot update,
   P3 performance and P4 stdlib.
+
+
+### Project entrypoint profile tightened (source-only)
+
+- `ucellc-project::load` additionally requires the selected final
+  project module to declare a **synchronous, non-generic, zero-arg
+  `main`** returning unit or scalar i64/u64/bool, rejecting
+  libraries with no executable entry and async/generic mains.
+  Added negative entrypoint fixture; tests remain unexecuted.
+- `ucellc-hir::check` rejects any unresolved `Program.imports`
+  directly (with `UnlinkedImports` diagnostic), matching the
+  standalone MIR fail-closed rule.
+- This module link profile is native executable-only, not a general
+  Actor dynamic package/FFI ABI or asynchronous multi-module compiler.
