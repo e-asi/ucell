@@ -5,12 +5,19 @@ use std::sync::atomic::{AtomicU64,Ordering};
 use std::sync::{Arc,Condvar,Mutex,MutexGuard};
 use std::thread::{self,JoinHandle};
 use std::time::{Duration,Instant};
+use std::panic::{catch_unwind,AssertUnwindSafe};
 use ucell_runtime::{ActorRef,SendError};
 
 fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
  m.lock().unwrap_or_else(|poisoned|poisoned.into_inner())
 }
 type Action=Box<dyn FnOnce()+Send+'static>;
+fn discard_untrusted<T>(value:T){
+ if let Err(payload)=catch_unwind(AssertUnwindSafe(||drop(value))){
+  let _=catch_unwind(AssertUnwindSafe(||drop(payload)));
+ }
+}
+
 struct State{
  entries:BTreeMap<(Instant,u64),Action>,
  index:HashMap<u64,Instant>,
@@ -60,7 +67,7 @@ impl TimerService{
     }
    }
   };
-  drop(task);
+  discard_untrusted(task);
   result
  }
  /// Returns false if already fired or cancelled. The single Timer worker
@@ -73,7 +80,7 @@ impl TimerService{
   drop(state);
   // A cancelled timer's captured native callback/drop glue must NEVER
   // run under the timer service's mutex: it may re-enter scheduling.
-  drop(cancelled);
+  discard_untrusted(cancelled);
   true
  }
  /// Timer callback does not block on mailbox capacity; accepted delivery is
@@ -97,8 +104,8 @@ impl TimerService{
     drop(protected.run(|f|f()))
    ));
    // Drop guest-owned unwind payload before the separate guard goes away.
-   drop(caught);
-   drop(unwind_guard);
+   if let Err(payload)=caught{discard_untrusted(payload);}
+   discard_untrusted(unwind_guard);
   })
  }
  pub fn schedule_send<M:Send+'static>(
@@ -122,7 +129,9 @@ impl TimerService{
    // CodeImage pins and their destructors can re-enter TimerService.
    std::mem::take(&mut state.entries)
   };
-  drop(pending);
+  // Free EVERY canceled timer individually; a panicking Drop may
+  // otherwise abort collection teardown and leak remaining captures.
+  for (_,action) in pending{discard_untrusted(action);}
   if let Some(worker)=self.worker.take(){
    if worker.thread().id()==thread::current().id(){
     // A timer callback may own and shut down its own service.
@@ -160,7 +169,9 @@ fn worker_loop(shared:Arc<Shared>){
   };
   if let Some(action)=action{
    // Timer closure panics should not kill the timer service.
-   let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(action));
+   if let Err(payload)=catch_unwind(AssertUnwindSafe(action)){
+    discard_untrusted(payload);
+   }
   }
  }
 }
@@ -187,6 +198,46 @@ mod tests{
   let guard=ReenterOnDrop{state:Arc::clone(&timer.shared)};
   timer.schedule(Duration::from_secs(3600),move||drop(guard)).unwrap();
   timer.shutdown();
+ }
+ struct PanickingDrop(Arc<std::sync::atomic::AtomicUsize>);
+ impl Drop for PanickingDrop{
+  fn drop(&mut self){
+   self.0.fetch_add(1,Ordering::SeqCst);
+   panic!("native timer capture destructor");
+  }
+ }
+ #[test]
+ fn timer_worker_survives_nested_panic_payload_drop(){
+  let mut timer=TimerService::start(8);
+  let dropped=Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  let (tx,rx)=mpsc::channel();
+  let pin=Arc::clone(&dropped);
+  timer.schedule(Duration::ZERO,move||{
+   std::panic::panic_any(PanickingDrop(pin));
+  }).unwrap();
+  timer.schedule(Duration::from_millis(20),move||{
+   tx.send(()).unwrap();
+  }).unwrap();
+  rx.recv_timeout(Duration::from_secs(5))
+   .expect("timer worker must survive nested panic in a callback");
+  timer.shutdown();
+  assert_eq!(dropped.load(Ordering::SeqCst),1);
+ }
+ #[test]
+ fn cancel_and_shutdown_drop_all_timer_captures_despite_panicking_drop(){
+  let mut timer=TimerService::start(8);
+  let dropped=Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  let mut one=Some(PanickingDrop(Arc::clone(&dropped)));
+  let token=timer.schedule(Duration::from_secs(3600),move||{
+   drop(one.take());
+  }).unwrap();
+  assert!(timer.cancel(token));
+  for _ in 0..3{
+   let capture=PanickingDrop(Arc::clone(&dropped));
+   timer.schedule(Duration::from_secs(3600),move||drop(capture)).unwrap();
+  }
+  timer.shutdown();
+  assert_eq!(dropped.load(Ordering::SeqCst),4);
  }
  #[test]
  fn callback_may_shutdown_its_own_service_without_self_join(){
