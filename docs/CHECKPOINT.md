@@ -2172,3 +2172,15 @@ This milestone is NOT a verified or production-ready implementation.
   actual external owner/epoch fencing and trust-store integration,
   multi-segment automatic online rollover, retention/tombstone policy,
   Windows/Linux power-loss validation and all S0/G0-G9 acceptance.
+
+
+## Read-only checkpoint preflight (source-only)
+
+- Added allocation-free `checkpoint::estimated_size` and
+  `DurableInbox::maintenance_status` with phase counts,
+  original bytes, projected full-state checkpoint bytes,
+  journal sequence and sealed/poisoned indicators.
+- Source test compares projected and exported exact byte sizes for
+  Prepared/IntentLogged/Committed mixed requests. No execution.
+- This is a maintenance tool, not a license to evict unique request
+  IDs or claim online hot rotation. All final gates remain OPEN.
