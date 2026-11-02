@@ -261,6 +261,55 @@ mod tests {
         assert_eq!(cell.version(), 1);
     }
     #[test]
+    fn old_native_image_destructor_may_reenter_cell_after_additive_migration() {
+        struct Reenter(Arc<Mutex<Option<std::sync::Weak<VersionedCell>>>>);
+        impl Drop for Reenter {
+            fn drop(&mut self) {
+                let weak = lock(&self.0).clone().expect("test cell published");
+                let cell = weak.upgrade().expect("cell alive during replacement");
+                assert_eq!(cell.version(), 2);
+            }
+        }
+        let link = Arc::new(Mutex::new(None));
+        let cell = Arc::new(VersionedCell::new(
+            Arc::new(CodeImage::new(1, [1; 32], 1, Reenter(Arc::clone(&link)))),
+            schema(1),
+            Value::Record(BTreeMap::from([(1, Value::I64(10))])),
+        ).unwrap());
+        *lock(&link) = Some(Arc::downgrade(&cell));
+        cell.migrate_additive(
+            Arc::new(CodeImage::new(2, [2; 32], 2, ())),
+            schema(2),
+        ).unwrap();
+        assert_eq!(cell.version(), 2);
+    }
+    #[test]
+    fn old_native_image_destructor_may_reenter_after_converter_migration() {
+        struct Reenter(Arc<Mutex<Option<std::sync::Weak<VersionedCell>>>>);
+        impl Drop for Reenter {
+            fn drop(&mut self) {
+                let weak = lock(&self.0).clone().expect("test cell published");
+                let cell = weak.upgrade().expect("cell alive during replacement");
+                assert_eq!(cell.version(), 2);
+            }
+        }
+        let link = Arc::new(Mutex::new(None));
+        let cell = Arc::new(VersionedCell::new(
+            Arc::new(CodeImage::new(1, [1; 32], 1, Reenter(Arc::clone(&link)))),
+            schema(1),
+            Value::Record(BTreeMap::from([(1, Value::I64(10))])),
+        ).unwrap());
+        *lock(&link) = Some(Arc::downgrade(&cell));
+        cell.migrate(
+            Arc::new(CodeImage::new(2, [2; 32], 2, ())),
+            schema(2),
+            |_| Ok(Value::Record(BTreeMap::from([
+                (1, Value::I64(10)), (2, Value::U64(100)),
+            ]))),
+        ).unwrap();
+        assert_eq!(cell.version(), 2);
+    }
+    #[test]
     fn migration_preserves_gold_and_fails_atomically() {
         let v1 = Arc::new(CodeImage::new(1, [1; 32], 1, ()));
         let v2 = Arc::new(CodeImage::new(2, [2; 32], 2, ()));
