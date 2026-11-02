@@ -112,7 +112,7 @@ impl DurableInbox{
  /// anti-rollback authority (secure monotonic counter or consensus).
  /// Merely storing it beside this same journal does NOT prevent rollback.
  pub fn open_with_floor(path:&Path,min_sequence:u64)->Result<Self,Error>{
-  Self::open_internal(path,min_sequence,None)
+  Self::open_internal(path,min_sequence,None,true)
  }
  /// Open a checkpoint ONLY if its sequence, old log chain head and
  /// checkpoint body digest match independently protected operator
@@ -130,7 +130,7 @@ impl DurableInbox{
   path:&Path,trusted:CheckpointAnchor,min_sequence:u64
  )->Result<Self,Error>{
   if min_sequence<trusted.source_sequence{return Err(Error::Rollback);}
-  Self::open_internal(path,min_sequence,Some(trusted))
+  Self::open_internal(path,min_sequence,Some(trusted),false)
  }
  /// Strong fail-closed recovery when an independent authority tracks
  /// the EXACT final digest and sequence after checkpoint cutover.
@@ -156,15 +156,23 @@ impl DurableInbox{
   let current=authority.current_segment(owner)?;
   current.validate()?;
   if current.owner!=owner{return Err(Error::Fenced);}
-  let inbox=match current.exact_head{
-   Some(head)=>{
-    Self::open_checkpoint_with_verified_head(
+  let inbox=if current.is_legacy_genesis(){
+   let source=Self::open_internal(
+    &current.path,current.min_sequence,None,false
+   )?;
+   if current.exact_head.is_some_and(|head|
+     source.checked_head().ok()!=Some(head)
+   ){return Err(Error::Rollback);}
+   source
+  }else{
+   match current.exact_head{
+    Some(head)=>Self::open_checkpoint_with_verified_head(
      &current.path,current.anchor,head
-    )?
+    )?,
+    None=>Self::open_checkpoint_with_floor(
+     &current.path,current.anchor,current.min_sequence
+    )?,
    }
-   None=>Self::open_checkpoint_with_floor(
-    &current.path,current.anchor,current.min_sequence
-   )?,
   };
   // The owner epoch may be unchanged while the SAME owner publishes
   // a newer generation during disk parsing. A second independently
@@ -178,9 +186,11 @@ impl DurableInbox{
   inbox.with_owner_fence(OwnerFence::new(owner,authority)?)
  }
  fn open_internal(
-  path:&Path,min_sequence:u64,anchor:Option<CheckpointAnchor>
+  path:&Path,min_sequence:u64,
+  anchor:Option<CheckpointAnchor>,create_missing:bool
  )->Result<Self,Error>{
-  let mut file=OpenOptions::new().create(anchor.is_none()).read(true).append(true).open(path)?;
+  let mut file=OpenOptions::new().create(create_missing)
+   .read(true).append(true).open(path)?;
   if !file.metadata()?.is_file(){return Err(Error::Invalid);}
   file.try_lock_exclusive().map_err(|e|{
    if e.kind()==io::ErrorKind::WouldBlock{Error::Locked}
