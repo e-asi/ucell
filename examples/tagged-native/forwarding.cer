@@ -1,0 +1,28 @@
+module examples.tagged_forwarding;
+
+// Option/Result are FIRST-CLASS typed values in this restricted
+// synchronous native profile, not sentinel integers or erased i64.
+// Their current payloads are scalar and thus have copy semantics.
+
+fn load() -> Result<i64,bool> {
+    return Ok(40);
+}
+
+fn forward(source:Result<i64,bool>) -> Result<i64,bool> {
+    return source;
+}
+
+fn transform(source:Result<i64,bool>) -> Result<i64,bool> {
+    // The aggregate is a typed local; ? tests its actual tag.
+    let saved:Result<i64,bool> = forward(source);
+    let number:i64 = saved?;
+    return Ok(number + 2);
+}
+
+fn main() -> Result<i64,bool> {
+    let incoming:Result<i64,bool> = load();
+    // Constructor argument is inferred from forward's type.
+    let result:Result<i64,bool> = transform(incoming);
+    let final_value:i64 = result?;
+    return Ok(final_value);
+}
