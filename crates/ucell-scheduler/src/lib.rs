@@ -29,7 +29,12 @@ impl SchedulerHandle{
  /// Admission is not a durability guarantee. Shutdown may drop queued work.
  pub fn enqueue(&self,job:Job)->bool{
   let admission=lock(&self.shared.admission);
-  if self.shared.stopped.load(Ordering::Acquire){return false;}
+  if self.shared.stopped.load(Ordering::Acquire){
+   // The rejected job may contain a destructor that re-enters
+   // SchedulerHandle. Drop it only AFTER releasing admission.
+   drop(admission);
+   return false;
+  }
   self.shared.injector.push(job);
   drop(admission);
   self.wake_one();true
@@ -146,6 +151,51 @@ mod tests{
   fn run(&self,_budget:usize)->bool{
    self.0.fetch_add(1,Ordering::Relaxed);false
   }
+ }
+ struct Blocking{
+  started:std::sync::mpsc::Sender<()>,
+  finish:Mutex<std::sync::mpsc::Receiver<()>>,
+ }
+ impl Runnable for Blocking{
+  fn run(&self,_budget:usize)->bool{
+   self.started.send(()).unwrap();
+   self.finish.lock().unwrap().recv().unwrap();
+   false
+  }
+ }
+ struct DroppedJob(Arc<AtomicUsize>);
+ impl Drop for DroppedJob{
+  fn drop(&mut self){self.0.fetch_add(1,Ordering::SeqCst);}
+ }
+ impl Runnable for DroppedJob{
+  fn run(&self,_budget:usize)->bool{false}
+ }
+ #[test]
+ fn shutdown_releases_queued_jobs_even_when_handles_survive(){
+  let scheduler=Scheduler::new(1,1);
+  let sender=scheduler.handle();
+  let (started_tx,started_rx)=std::sync::mpsc::channel();
+  let (finish_tx,finish_rx)=std::sync::mpsc::channel();
+  assert!(sender.enqueue(Arc::new(Blocking{
+   started:started_tx,finish:Mutex::new(finish_rx),
+  })));
+  started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+  let dropped=Arc::new(AtomicUsize::new(0));
+  assert!(sender.enqueue(Arc::new(DroppedJob(Arc::clone(&dropped)))));
+  let thread=thread::spawn(move||{
+   let mut scheduler=scheduler;
+   scheduler.shutdown();
+  });
+  let until=Instant::now()+Duration::from_secs(5);
+  while !sender.is_stopped(){
+   assert!(Instant::now()<until,"shutdown admission timed out");
+   thread::yield_now();
+  }
+  finish_tx.send(()).unwrap();
+  thread.join().unwrap();
+  // A retained SenderHandle must not retain the queued native pin.
+  assert_eq!(dropped.load(Ordering::SeqCst),1);
+  assert!(!sender.enqueue(Arc::new(Counter(Arc::new(AtomicUsize::new(0))))));
  }
  #[test]
  fn distributes_jobs(){
