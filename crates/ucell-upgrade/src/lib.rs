@@ -55,12 +55,19 @@ impl UpgradeCoordinator {
             return Err(UpgradeError::InvalidPhase);
         }
         let version = image.version;
-        self.registry.stage(image).map_err(|err| match err {
-            RegistryError::Duplicate => UpgradeError::DuplicateVersion,
-            RegistryError::RetentionLimit => UpgradeError::RetentionLimit,
-            RegistryError::Unknown => UpgradeError::UnknownVersion,
-            RegistryError::ActiveChanged => UpgradeError::ConcurrentActivation,
-        })?;
+        if let Err((err,rejected))=self.registry.try_stage(image){
+            // Failure destroys an unadmitted native CodeImage. Its
+            // keepalive may call back into this coordinator; drop only
+            // AFTER releasing the phase mutex, leaving phase unchanged.
+            drop(phase);
+            drop(rejected);
+            return Err(match err{
+                RegistryError::Duplicate => UpgradeError::DuplicateVersion,
+                RegistryError::RetentionLimit => UpgradeError::RetentionLimit,
+                RegistryError::Unknown => UpgradeError::UnknownVersion,
+                RegistryError::ActiveChanged => UpgradeError::ConcurrentActivation,
+            });
+        }
         *lock(&self.target) = Some(version);
         *phase = ReleasePhase::Prepared;
         Ok(())
@@ -494,6 +501,28 @@ mod tests {
             fields.push(Field { id: 2, name: "energy".into(), kind: Kind::U64, default: Some(Value::U64(100)) });
         }
         Schema { type_id: 15, version, fields }
+    }
+    #[test]
+    fn failed_stage_destructor_may_reenter_upgrade_phase_without_deadlocking(){
+        struct Reenter(Arc<Mutex<Option<std::sync::Weak<UpgradeCoordinator>>>>);
+        impl Drop for Reenter{
+            fn drop(&mut self){
+                let weak=lock(&self.0).clone().expect("coordinator published");
+                if let Some(coordinator)=weak.upgrade(){
+                    assert_eq!(coordinator.phase(),ReleasePhase::Discovered);
+                }
+            }
+        }
+        let registry=Arc::new(CodeRegistry::new(
+            CodeImage::new(1,[1;32],1,()),1).unwrap());
+        let coordinator=Arc::new(UpgradeCoordinator::new(registry));
+        let link=Arc::new(Mutex::new(
+            None::<std::sync::Weak<UpgradeCoordinator>>));
+        *lock(&link)=Some(Arc::downgrade(&coordinator));
+        let rejected=CodeImage::new(2,[2;32],2,Reenter(link));
+        assert_eq!(coordinator.prepare_verified(rejected),
+            Err(UpgradeError::RetentionLimit));
+        assert_eq!(coordinator.phase(),ReleasePhase::Discovered);
     }
     #[test]
     fn failed_health_check_restores_previous_default_and_keeps_version_pinned() {
