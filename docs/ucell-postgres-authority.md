@@ -1,0 +1,177 @@
+# PostgreSQL owner/segment authority — source milestone
+
+Status: **prototype implementation, no compilation, CI, integration
+test execution, real crash injection or production approval**.
+Branch: `feature/runtime-s0`. Package:
+`crates/ucell-postgres-authority`.
+
+This is the first concrete external implementation of
+`OwnerEpochAuthority + SegmentAuthority`. It uses PostgreSQL
+**server-side row locks and conditional UPDATEs**, not the
+filesystem's modification times or caller wall-clock time.
+Every fsync-backed journal transition needs an independently
+durable exact-chain-head CAS before the Actor is told it succeeded.
+
+## Provisioning
+
+1. Deploy an **independent** trusted PostgreSQL instance/cluster.
+   Using the same unprotected local disk does not prevent rollback.
+   Give the runtime a dedicated least-privilege role. Require
+   authenticated TLS and protected PostgreSQL credentials. This
+   library accepts a caller-configured `postgres::Client`; it does
+   not automatically configure transport security.
+2. Install `crates/ucell-postgres-authority/schema.sql` using a
+   controlled schema migration. It creates one row per stable
+   `(ActorKey.durable_id, ActorKey.incarnation)`. Identifiers,
+   owner tokens, sequence numbers and generation counters use
+   fixed-width BYTEA to retain their entire u64/u128 range
+   (PostgreSQL signed BIGINT would silently cap valid values).
+3. Require durable WAL and PostgreSQL **synchronous replication**
+   before enabling authority failover. An asynchronously promoted
+   replica can lose acknowledged owner/chain-head CAS transactions,
+   defeating the security contract. Do not set
+   `synchronous_commit=off` or use an asynchronous read replica
+   as a lease source. Configure failover so two primaries cannot
+   both claim authority.
+4. Ensure that the selected Actor journal segment exists on storage
+   available to any eligible recovering Host. CAS publication does
+   **not** replicate the journal files themselves. Host failover
+   without shared/replicated durable storage must refuse recovery.
+5. Provide an **external CSPRNG** for a fresh nonzero u128 owner
+   token on every claim. Never derive owner tokens from timestamps,
+   fixed IDs, log sequence or process IDs. The operator is
+   responsible for encrypting/restoring its secrets.
+
+## Initial bootstrap and ownership
+
+Before first managed use, stop/unown the Actor, verify the complete
+original UCELINBX journal and independently trusted head. The
+`PgAuthority::bootstrap(actor, path, head)` method reopens an
+**existing** file in strict mode and verifies the entire hash chain
+plus exact head before inserting a generation-one ledger row.
+`ON CONFLICT DO NOTHING` never overwrites an existing authority
+record or resets its owner epoch. Missing journals are not created.
+
+```rust
+use std::sync::Arc;
+use std::time::Duration;
+use ucell_inbox::{DurableInbox,OwnerFence};
+use ucell_postgres_authority::PgAuthority;
+
+// Client comes from an operator-managed TLS connection and role.
+// let client: postgres::Client = ...;
+let authority = Arc::new(PgAuthority::new(client));
+
+let source = std::path::Path::new("/protected/ucell/inbox-0001.log");
+// Only while the original Actor is stopped and no other owner active:
+let original = DurableInbox::open_existing(source, trusted_min_sequence)?;
+let head = original.checked_head()?;
+drop(original);
+authority.bootstrap(actor_key, source, head)?;
+
+// Provide a fresh CSPRNG-issued nonce. No implicit token generator.
+let owner = authority.claim(actor_key, fresh_token, Duration::from_secs(20))?;
+let inbox = DurableInbox::open_latest_from_authority(
+    owner, Arc::clone(&authority)
+)?;
+// inbox may now be shared via Arc, after external owner+generation+head
+// binding has been installed by open_latest_from_authority().
+```
+
+A dedicated Host lease renewer must call
+`authority.renew(owner, ttl)` while all native Actor/Effector work
+remains in progress. Calls to `renew` cannot revive an expired lease:
+a new owner must `claim` the next higher epoch and recover the
+authority-selected journal head.
+
+## Journal write acknowledgement and online rotation
+
+`with_segment_authority(Arc<PgAuthority>)` binds an explicitly
+opened journal to the exact published generation/path/head.
+`open_latest_from_authority` installs this binding automatically.
+
+Every `prepare`, `mark_dispatched`, `complete`, or checked
+durable replay consults the selected segment as well as the owner
+lease. For NEW transitions the sequence is:
+
+```
+validate current owner + generation/path/exact head
+  -> append original hash-chained record
+  -> sync_all(log file)
+  -> PostgreSQL UPDATE ... WHERE owner/token/generation/old-head
+  -> atomically advance (min_sequence, exact_sequence, exact_tip)
+  -> return success to the Actor/Host
+```
+
+If PostgreSQL CAS fails, times out, disconnects, or returns an
+ambiguous outcome AFTER the local fsync, the instance becomes
+permanently poisoned. Do not treat the request as acknowledged.
+The local log may be ahead of the externally pinned head, and the
+Host MUST reconcile it before resuming. Never silently truncate
+or discard such records: an external Effect may already exist.
+
+`rotate_online_managed` creates/fsyncs a full retained-state
+UCELSNAP successor, then conditionally replaces the external
+generation/path/anchor and exact checkpoint head in a single
+PostgreSQL UPDATE guarded by the previous exact head and lease.
+The original log is never removed; existing Actor inbox references
+remain usable. The next fsync-backed transition on the new file
+calls `publish_head`, so the authority does not remain stuck at
+the checkpoint baseline.
+
+**No-pause and no-retention guarantees do not exist yet.**
+The journal mutex covers checkpoint encoding and source/new-file
+fsync, so long Actor histories may cause significant stalls.
+Full-state snapshots preserve all unique request IDs, including
+uncertain external Effects, and can still exceed the 64 MiB cap.
+
+## Same-database business SQL fencing
+
+`PgAuthority::with_fenced_sql(owner, closure)` starts a PostgreSQL
+transaction, locks the exact Actor owner row with `FOR UPDATE`,
+verifies the lease using server time, executes SQL supplied through
+the **same transaction**, checks the lease again after the SQL,
+and commits. Ownership claim/release and the fenced SQL operation
+serialize through the same database row.
+
+This only fences transactional work on **that same PostgreSQL
+connection/database**. The closure must not call payment APIs,
+enqueue external messages, launch detached tasks or mutate a
+different database: those effects cannot be rolled back when the
+transaction aborts. The API does not automatically deduplicate
+the same request ID, so transactional idempotency keys still matter.
+
+Other external Effect providers MUST implement an equivalent
+epoch-at-commit check or a stronger idempotent/reconciliation
+protocol. Returning `OwnerEpoch` from a Host accessor is not
+itself proof of a valid lease.
+
+## Failure and verification checklist
+
+| Scenario | Required handling |
+|---|---|
+| Two Hosts claim same unexpired lease | Exactly one authority row owner |
+| Expired lease / stale token | Old Host receives Fenced, new claim increments epoch |
+| Same epoch, different active generation | Old segment writer immediately seals |
+| Local fsync succeeded, external head CAS ambiguous | Poison writer; reconcile from authority, no acknowledgement |
+| External CAS succeeded, local process crashes | Recover from full authoritative exact head |
+| New segment file missing after CAS | Fail closed; never synthesize a blank segment |
+| PostgreSQL promoted from stale async replica | Unsupported; synchronous durable HA required |
+| Lease expires while SQL Effect runs | SQL transaction aborts; claim/revoke serialized by row lock |
+| External side effect outside same database | Separate provider-side fencing mandatory |
+| Windows directory durability / power loss | NOT validated; release gate remains OPEN |
+| Unique request history exceeds checkpoint size | Capacity error; do not evict dedup evidence |
+
+An ignored real-database test is provided in
+`crates/ucell-postgres-authority/tests/postgres_cas.rs`. To run it
+during the eventual final acceptance phase, use an isolated DB and
+set `UCELL_TEST_PG_DSN`, then explicitly enable ignored tests.
+It covers lease claims, renewal, stale owners, rolling generation
+CAS, monotonic exact heads and same-DB transaction checks.
+It has **not been run**.
+
+Pending: high-availability/failover fault injection, actual
+provider adapters, backup/restore and authority promotion
+procedures, bounded independent lease renewal, SQL transaction
+idempotency at request granularity, log orphan-tail reconciliation,
+and multi-host availability/performance benchmarking.
