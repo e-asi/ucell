@@ -276,6 +276,50 @@ mod tests{
  use ucell_schema::decode;
  use ucellc_parser::parse;
  #[test]
+ fn post_await_ticket_patch_is_extracted_and_code_remains_readonly(){
+  use ucell_schema::{AsyncStatePatchPlan,PatchOp,PatchInput};
+  let source="actor Bank { state { @id(1) gold:u64=10, @id(2) enabled:bool=true } async on @id(4) Add(n:u64)->u64 { let amount:u64=await fetch(n); state.gold += amount; return amount; } }";
+  let program=parse(source).unwrap();
+  let output=generate(&program,"Bank","Add",2,Path::new("/tmp")).unwrap();
+  let bytes=output.state_patch_bytes.as_ref().expect("signed patch artifact");
+  let plan=AsyncStatePatchPlan::decode(bytes,&output.contract.schema).unwrap();
+  assert_eq!(plan.message_id,4);
+  assert_eq!(plan.changes.len(),1);
+  assert_eq!(plan.changes[0].id,1);
+  assert_eq!(plan.changes[0].op,PatchOp::Add);
+  assert_eq!(plan.changes[0].input,PatchInput::AsyncResult);
+  // The LLVM async core never writes Actor state: the Host is solely
+  // responsible for building a candidate and submitting mailbox CAS.
+  let snapshot=ucell_schema::encode(&Value::Record(BTreeMap::from([
+   (1,Value::U64(10)),(2,Value::Bool(true))
+  ]))).unwrap();
+  let candidate=plan.candidate(&output.contract.schema,&snapshot,&Value::U64(7))
+   .unwrap();
+  assert_eq!(candidate,Value::Record(BTreeMap::from([
+   (1,Value::U64(17)),(2,Value::Bool(true))
+  ])));
+ }
+ #[test]
+ fn post_await_rejects_unsafe_or_ambiguous_state_patch_sources(){
+  let bad=[
+   // Pre-await writes are not covered by an original resume ticket.
+   "actor B { state { @id(1) n:u64=0 } async on @id(1) A(x:u64)->u64 { state.n += x; let y:u64=await fetch(x); return y; } }",
+   // Nested conditions cannot hide a state mutation.
+   "actor B { state { @id(1) n:u64=0 } async on @id(1) A(x:u64)->u64 { let y:u64=await fetch(x); if y>0 { state.n += y; } return y; } }",
+   // Wrong return expression cannot act as unambiguous mapper input.
+   "actor B { state { @id(1) n:u64=0 } async on @id(1) A(x:u64)->u64 { let y:u64=await fetch(x); state.n += y; return y+1; } }",
+   // Return result and target field must share an exact scalar kind.
+   "actor B { state { @id(1) n:bool=true } async on @id(1) A(x:u64)->u64 { let y:u64=await fetch(x); state.n = y; return y; } }",
+   // A patch cannot appear before the first await.
+   "actor B { state { @id(1) n:u64=0 } async on @id(1) A(x:u64)->u64 { state.n += x; return x; } }",
+  ];
+  for source in bad{
+   let program=parse(source).unwrap();
+   assert!(generate(&program,"B","A",1,Path::new("/tmp")).is_err(),
+    "unsafe post-await patch accepted: {source}");
+  }
+ }
+ #[test]
  fn async_actor_snapshot_compiles_to_native_llvm_and_validates_start_frame(){
   let program=parse("module game; actor Bank { state { @id(1) gold:u64=10, @id(2) enabled:bool=true } async on @id(4) Fetch(n:u64)->u64 { let amount:u64=await fetch(state.gold+n); return amount; } }").unwrap();
   let output=generate(&program,"Bank","Fetch",3,Path::new("/tmp/ucell")).unwrap();
