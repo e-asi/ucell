@@ -231,13 +231,39 @@ mod tests{
   ).unwrap();
   *lock(&supervisor.next)=Instant::now();
   assert!(supervisor.tick().unwrap());
-  assert_eq!(authority.renew_count.load(Ordering::SeqCst),1);
+  // Constructor renews first to establish an independently bounded
+  // local deadline; this due tick is the second renewal.
+  assert_eq!(authority.renew_count.load(Ordering::SeqCst),2);
   assert!(!supervisor.tick().unwrap());
   authority.epoch.store(10,Ordering::Release);
   assert!(matches!(
    supervisor.verify_healthy(),Err(Error::Fenced)
   ));
   assert!(supervisor.is_fenced());
+ }
+ #[test]
+ fn local_deadline_fences_without_any_database_call(){
+  let owner=OwnerEpoch{
+   actor:ActorKey{durable_id:7,incarnation:2},
+   epoch:11,token:171,
+  };
+  let authority=Arc::new(Mock{
+   epoch:AtomicU64::new(11),
+   renew_count:AtomicU64::new(0),
+   fail:AtomicBool::new(false),
+  });
+  let monitor=LeaseSupervisor::new(
+   authority.clone(),owner,
+   Duration::from_secs(3),Duration::from_millis(100)
+  ).unwrap();
+  let before=authority.renew_count.load(Ordering::SeqCst);
+  assert!(monitor.check_local().is_ok());
+  // Source-only deterministic deadline expiry without sleeping.
+  *lock(&monitor.safe_until)=Instant::now();
+  assert!(matches!(monitor.check_local(),Err(Error::Fenced)));
+  assert!(monitor.is_fenced());
+  assert_eq!(authority.renew_count.load(Ordering::SeqCst),before);
+  assert!(monitor.tick().is_err());
  }
  #[test]
  fn invalid_heartbeat_period_cannot_start(){
