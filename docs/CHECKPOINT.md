@@ -2375,3 +2375,38 @@ This milestone is NOT a verified or production-ready implementation.
   independent provider epoch fencing; lease renewer supervision;
   high-load latency and bounded online compaction; Actor/async
   transactional CFG and signed release packager acceptance.
+
+
+## Fenced orphan-tail forensics + Host-triggered space-aware rollover (SOURCE ONLY)
+
+- Continue existing `feature/runtime-s0`; no branch change, no compilation,
+  tests, CI, live database, cross-OS or power-loss validation executed.
+- `crates/ucell-inbox/src/tail_recovery.rs`: bounded first-64 forensic
+  transitions plus total tail count; independently verifies checkpoint
+  base and every local appended hash chain and classifies exact aligned,
+  unmatched extra tail, rollback/authority-ahead, and digest fork.
+  `inspect_authoritative_tail` opens only the designated existing
+  segment with OS exclusive lock, validates full recovered phases,
+  rereads forensics and rechecks the authoritative generation/owner.
+- `adopt_single_tail_from_authority`: REVIEW/APPROVAL REQUIRED and
+  exactly ONE complete append beyond the independently pinned tip;
+  maintains the OS file lock through fsync and compare-and-publish,
+  then reopens under full owner/segment fencing. It does not truncate,
+  re-execute any Effect, or automatically settle IntentLogged requests.
+  Multi-record orphan, hash fork and authority-ahead states remain
+  quarantined and fail closed; ambiguous external CAS returns error.
+- `rotate_if_needed_managed`: poll-driven Host option with strict
+  bounded threshold and checkpoint-savings estimate. Below threshold
+  returns BelowThreshold; insufficient room reclamation (<4096 bytes)
+  returns NoSpaceBenefit; only then invokes existing atomic managed
+  segment generation CAS. No timer, automatic background work or
+  deletion of retained journal segments is introduced.
+- Source tests cover explicit approval denial, single-record adoption
+  and prepared replay, multi-record fail-closed, fork and rollback
+  classification, below-threshold/no-benefit no-op. Ignored real
+  PostgreSQL test case covers authorized orphan CAS reconciliation.
+- New operator runbook: `docs/durable-inbox-tail-recovery.md`.
+- STILL OPEN: real test execution, ambiguous PostgreSQL commit fault
+  injection, concurrent Host multi-owner churn, Windows/Linux fsync
+  and abrupt power-fail, provider-side epoch idempotency, retention
+  cutoff proof, lease renewer and .cer Actor/async continuation work.
