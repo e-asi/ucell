@@ -619,3 +619,69 @@ or dynamic method lookup is introduced.
 associated types, where-clauses, generic structs or enums,
 non-scalar `Option/Result` and `?` propagation. Source/tests
 uncompiled and unexecuted.
+
+
+## Tagged Option/Result and postfix `?` — typed front-end milestone
+
+The parser accepts the following restricted generic sum types and
+postfix propagation syntax:
+
+```cer
+fn read() -> Result<i64, bool> {
+    return Ok(7);
+}
+
+fn compute() -> Result<i64, bool> {
+    let n: i64 = read()?;
+    return Ok(n + 1);
+}
+
+fn optional(flag: bool) -> Option<i64> {
+    if flag { return Some(42); }
+    else { return None(); }
+}
+```
+
+HIR now models `Option<T>` and `Result<T,E>` as **distinct
+parameterized types** (rather than erasing generic arguments into
+an opaque name). It type-checks `Some(value)`, `None()`,
+`Ok(value)` and `Err(value)` with an expected tagged sum
+type. Constructors can nest and preserve the expected type through
+parentheses. In this initial strict profile, a constructor needs
+a contextual type such as an annotated local or a declared function
+return; unconstrained `let x = None();` is rejected.
+
+`?` has high postfix precedence and unwraps the success payload
+only in a matching containing function return family. For
+`Option<T>` it propagates `None`; for `Result<T,E>` it
+propagates `Err(E)`, requiring the operand error type to equal
+the enclosing function error type. The success type may differ
+from the enclosing result success type. Use in non-sum functions,
+a mismatched family or an incompatible error type is a compile
+error. `Some/None/Ok/Err` names are reserved, not user-overridable
+functions.
+
+**ABI design (not yet executable):** `ucellc-mir::sum_layout`
+defines a provisional, explicit one-byte variant discriminator
+at offset 0 and a separately aligned payload region. For
+`Option<i64>` and `Result<i64,bool>` the candidate size
+is 16 bytes (8-byte payload alignment). `Option<bool>`
+uses 2 bytes. Tags `0/1` identify each family's two variants.
+No zero integer, null pointer or boolean sentinel encodes
+`None` or `Err`, so full scalar domains remain available.
+Invalid discriminants and excess nesting are rejected.
+
+**Critical implementation boundary:** the current normal
+scalar MIR/LLVM path does NOT yet lower these tagged sum
+types to executable code or implement `?` early-exit CFG
+with real payload transfer and cleanup. It validates the
+candidate shape and deliberately fails closed on sum
+signatures instead of generating incorrect scalar code.
+Actor/async HIR explicitly rejects sum/`?` until a tagged
+continuation frame and state-migration ABI is implemented.
+The next milestone must implement and test tagged MIR
+instructions, control-flow joins, LLVM aggregate ABI,
+drop/move ownership and error propagation before claiming
+full native `Option/Result` support.
+
+All new source-only tests are UNCOMPILED and UNEXECUTED.
