@@ -1,0 +1,177 @@
+//! Host-polled, fail-closed PostgreSQL Actor lease renewal supervision.
+//!
+//! One supervisor is bound to ONE owner epoch. A failed/ambiguous
+//! renewal permanently revokes this in-process supervisor; the Host
+//! must stop admission and recover under a freshly claimed epoch.
+//!
+//! This intentionally does NOT create one background thread per
+//! Actor. A shared Host scheduler calls tick() with an appropriate
+//! cadence, and monitors is_fenced(). No local timer can fence an
+//! already-running external Effect: providers must validate epochs
+//! at their own commit boundary.
+use std::sync::{Arc,Mutex,MutexGuard};
+use std::sync::atomic::{AtomicBool,Ordering};
+use std::time::{Duration,Instant};
+use ucell_inbox::{Error,OwnerEpoch,OwnerEpochAuthority};
+use crate::PgAuthority;
+
+pub trait RenewableOwner:OwnerEpochAuthority+Send+Sync{
+ fn renew_owner(&self,owner:OwnerEpoch,ttl:Duration)->Result<(),Error>;
+}
+impl RenewableOwner for PgAuthority{
+ fn renew_owner(&self,owner:OwnerEpoch,ttl:Duration)->Result<(),Error>{
+  self.renew(owner,ttl)
+ }
+}
+fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
+ m.lock().unwrap_or_else(|e|e.into_inner())
+}
+/// Intended for a bounded shared scheduler, not a separate actor thread.
+pub struct LeaseSupervisor<A:RenewableOwner>{
+ authority:Arc<A>,
+ owner:OwnerEpoch,
+ ttl:Duration,
+ interval:Duration,
+ next:Mutex<Instant>,
+ fenced:AtomicBool,
+}
+impl<A:RenewableOwner> LeaseSupervisor<A>{
+ /// Require renewal at least 3 times within one lease period.
+ /// The Host must tick frequently enough, with clock/window margin
+ /// for network stalls. This is NOT a proof of hard realtime timing.
+ pub fn new(
+  authority:Arc<A>,owner:OwnerEpoch,
+  ttl:Duration,interval:Duration
+ )->Result<Self,Error>{
+  owner.validate()?;
+  if ttl.is_zero()||ttl>Duration::from_secs(60)||
+     interval.is_zero()||
+     interval.as_millis().checked_mul(3).is_none_or(|value|
+      value>ttl.as_millis()
+     ){
+   return Err(Error::Invalid);
+  }
+  authority.verify_current(owner)?;
+  let now=Instant::now();
+  let next=now.checked_add(interval).ok_or(Error::Invalid)?;
+  Ok(Self{
+   authority,owner,ttl,interval,
+   next:Mutex::new(next),fenced:AtomicBool::new(false)
+  })
+ }
+ pub fn owner(&self)->OwnerEpoch{self.owner}
+ pub fn is_fenced(&self)->bool{
+  self.fenced.load(Ordering::Acquire)
+ }
+ /// Invoke at every shared Host scheduler tick, even if no Actor
+ /// messages arrive. Any failure (including timeout/DB partition)
+ /// is treated as terminal because the renewal outcome is unknown.
+ ///
+ /// Returns true when a new lease was renewed; false if a fresh
+ /// independent ownership check succeeded but renewal is not due.
+ pub fn tick(&self)->Result<bool,Error>{
+  let mut next=lock(&self.next);
+  if self.is_fenced(){return Err(Error::Fenced);}
+  let now=Instant::now();
+  let result=if now>=*next{
+   self.authority.renew_owner(self.owner,self.ttl).map(|_|true)
+  }else{
+   self.authority.verify_current(self.owner).map(|_|false)
+  };
+  match result{
+   Ok(renewed)=>{
+    if renewed{
+     let Some(next_time)=Instant::now().checked_add(self.interval)
+      else{
+       self.fenced.store(true,Ordering::Release);
+       return Err(Error::Fenced);
+      };
+     *next=next_time;
+    }
+    Ok(renewed)
+   }
+   Err(error)=>{
+    self.fenced.store(true,Ordering::Release);
+    Err(error)
+   }
+  }
+ }
+ /// Never allow an already-failed lease monitor to be reused.
+ /// Verification is independent of local elapsed-time estimates.
+ pub fn verify_healthy(&self)->Result<(),Error>{
+  if self.is_fenced(){return Err(Error::Fenced);}
+  if let Err(error)=self.authority.verify_current(self.owner){
+   self.fenced.store(true,Ordering::Release);
+   return Err(error);
+  }
+  Ok(())
+ }
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use std::sync::atomic::{AtomicU64,Ordering};
+ use ucell_inbox::ActorKey;
+ struct Mock{
+  epoch:AtomicU64,
+  renew_count:AtomicU64,
+  fail:AtomicBool
+ }
+ impl OwnerEpochAuthority for Mock{
+  fn verify_current(&self,owner:OwnerEpoch)->Result<(),Error>{
+   if self.fail.load(Ordering::Acquire)||
+      self.epoch.load(Ordering::Acquire)!=owner.epoch{
+    return Err(Error::Fenced);
+   }
+   Ok(())
+  }
+ }
+ impl RenewableOwner for Mock{
+  fn renew_owner(&self,owner:OwnerEpoch,_:Duration)->Result<(),Error>{
+   self.verify_current(owner)?;
+   self.renew_count.fetch_add(1,Ordering::SeqCst);
+   Ok(())
+  }
+ }
+ #[test]
+ fn renewal_failure_permanently_fences_local_supervisor(){
+  let owner=OwnerEpoch{
+   actor:ActorKey{durable_id:5,incarnation:2},
+   epoch:8,token:123,
+  };
+  let authority=Arc::new(Mock{
+   epoch:AtomicU64::new(8),
+   renew_count:AtomicU64::new(0),
+   fail:AtomicBool::new(false),
+  });
+  let monitor=LeaseSupervisor::new(
+   authority.clone(),owner,
+   Duration::from_secs(30),Duration::from_secs(5)
+  ).unwrap();
+  assert!(!monitor.tick().unwrap());
+  authority.fail.store(true,Ordering::Release);
+  assert!(matches!(monitor.tick(),Err(Error::Fenced)));
+  authority.fail.store(false,Ordering::Release);
+  assert!(monitor.is_fenced());
+  assert!(matches!(monitor.tick(),Err(Error::Fenced)));
+ }
+ #[test]
+ fn invalid_heartbeat_period_cannot_start(){
+  let owner=OwnerEpoch{
+   actor:ActorKey{durable_id:5,incarnation:2},
+   epoch:8,token:123,
+  };
+  let authority=Arc::new(Mock{
+   epoch:AtomicU64::new(8),
+   renew_count:AtomicU64::new(0),
+   fail:AtomicBool::new(false),
+  });
+  assert!(matches!(LeaseSupervisor::new(
+   authority.clone(),owner,
+   Duration::from_secs(12),Duration::from_secs(6)
+  ),Err(Error::Invalid)));
+  assert!(matches!(LeaseSupervisor::new(
+   authority,owner,Duration::ZERO,Duration::from_secs(1)
+  ),Err(Error::Invalid)));
+ }
+}
