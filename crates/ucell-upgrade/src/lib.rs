@@ -309,13 +309,42 @@ impl VersionedCell {
     where F: FnOnce(&mut Value) -> Result<R, UpgradeError> {
         let mut inner = lock(&self.inner);
         if inner.revision == u64::MAX { return Err(UpgradeError::RevisionExhausted); }
-        let _pin = Arc::clone(&inner.code);
+        // Keep guest code resident across execution, including any guest
+        // panic payload or rejected shadow-state cleanup.
+        let pin = Arc::clone(&inner.code);
         let mut next = inner.state.clone();
-        let result = catch_unwind(AssertUnwindSafe(|| handler(&mut next)))
-            .map_err(|_| UpgradeError::HandlerPanicked)??;
-        inner.schema.validate(&next)?;
-        inner.state = next;
-        inner.revision += 1;
+        let outcome = catch_unwind(AssertUnwindSafe(|| handler(&mut next)));
+        let result = match outcome {
+            Err(payload) => {
+                drop(inner);
+                drop(next);
+                // Panic payload destructors may call cell APIs and must never
+                // execute under the Actor state mutex.
+                drop(payload);
+                drop(pin);
+                return Err(UpgradeError::HandlerPanicked);
+            }
+            Ok(Err(error)) => {
+                drop(inner);
+                drop(next);
+                drop(pin);
+                return Err(error);
+            }
+            Ok(Ok(result)) => result,
+        };
+        if let Err(error)=inner.schema.validate(&next) {
+            drop(inner);
+            drop(next);
+            drop(result);
+            drop(pin);
+            return Err(UpgradeError::Schema(error));
+        }
+        // Publish a complete shadow value only after validation.
+        let previous=std::mem::replace(&mut inner.state,next);
+        inner.revision+=1;
+        drop(inner);
+        drop(previous);
+        drop(pin);
         Ok(result)
     }
 
@@ -810,6 +839,53 @@ mod tests {
             ]))),
         ).unwrap();
         assert_eq!(cell.version(), 2);
+    }
+    #[test]
+    fn dispatch_panic_payload_destructor_may_query_actor_after_lock_release() {
+        struct Reenter(Arc<VersionedCell>);
+        impl Drop for Reenter {
+            fn drop(&mut self) {
+                assert_eq!(self.0.version(),1);
+                assert_eq!(self.0.revision(),0);
+            }
+        }
+        let cell=Arc::new(VersionedCell::new(
+            Arc::new(CodeImage::new(1,[1;32],1,())),
+            schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(10))]))
+        ).unwrap());
+        let owner=Arc::clone(&cell);
+        assert_eq!(cell.dispatch(move|state| -> Result<(),UpgradeError> {
+            let Value::Record(fields)=state else {panic!("record")};
+            fields.insert(1,Value::I64(999));
+            std::panic::panic_any(Reenter(owner));
+        }),Err(UpgradeError::HandlerPanicked));
+        assert_eq!(cell.revision(),0);
+        assert_eq!(decode(&cell.snapshot().unwrap().1).unwrap(),
+            Value::Record(BTreeMap::from([(1,Value::I64(10))])));
+    }
+    #[test]
+    fn dispatch_rejected_result_destructor_can_query_actor() {
+        struct Reenter(Arc<VersionedCell>);
+        impl Drop for Reenter {
+            fn drop(&mut self) {
+                assert_eq!(self.0.revision(),0);
+                assert_eq!(self.0.version(),1);
+            }
+        }
+        let cell=Arc::new(VersionedCell::new(
+            Arc::new(CodeImage::new(1,[1;32],1,())),
+            schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(10))]))
+        ).unwrap());
+        let owner=Arc::clone(&cell);
+        let error=cell.dispatch(move|state| {
+            let Value::Record(fields)=state else {panic!("record")};
+            fields.insert(1,Value::Bool(true)); // deliberately invalid
+            Ok(Reenter(owner))
+        }).err().unwrap();
+        assert_eq!(error,UpgradeError::Schema(SchemaError::WrongType(1)));
+        assert_eq!(cell.revision(),0);
     }
     #[test]
     fn converter_can_reenter_read_only_actor_apis_without_deadlock() {
