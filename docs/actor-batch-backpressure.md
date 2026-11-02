@@ -154,3 +154,24 @@ CodeImage health gate is implied.
 Source-only regressions cover stable address progression, simultaneous
 group barrier behavior, untouched sibling admission, restart budget
 preflight and terminal-state cleanup. No tests have been executed.
+
+
+## Selected rolling deployments and mailbox fairness
+
+`Supervisor::request_sequential_restart_children(&[usize])` lets an operator
+replace only selected child slots in the supplied order. The complete set
+is validated for duplicate/out-of-range indexes, and its total count
+preflighted against restart intensity before any admission barrier is
+activated. Adding new children while a restart batch is pending is rejected;
+this prevents registration from changing planned child indexes.
+
+`sequential_restart_progress()` is a non-reserving snapshot with total
+targets, published replacements, currently draining child, remaining
+children and old-handler quiescence. It is observational only, **not**
+a health check or a cross-node upgrade acknowledgement.
+
+For receive fairness, all three `try_recv_*_batch` variants limit one
+call to `MAX_RECEIVE_BATCH` (4096). Even passing `usize::MAX` will not
+lock the inbox for an arbitrarily long complete drain; call repeatedly
+until the returned batch is shorter than the cap, and handle concurrent
+producers rather than assuming the mailbox is empty.
