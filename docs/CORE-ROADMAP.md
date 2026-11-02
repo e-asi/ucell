@@ -160,3 +160,11 @@
 - **P1**：新增可选的 `dispatch_optimistic`，在不持有 Actor 状态锁时执行 Handler，通过修订号 CAS 避免迁移或消息竞争覆盖。原有串行 `dispatch` 不变；业务外部副作用和冲突重试应由上层处理。运行时 shutdown 按“全部邮箱标记关闭→释放队列/通知→等待线程”执行，调度器将 Runnable/panic payload 析构再抛出的异常隔离在工作线程边界。
 - **P2**：构造 Actor 状态时物化 Schema 默认字段；序列化快照移至锁外，减少持锁时间。仍需真正的热更新 Actor 安全点与端到端验收。
 - **待完成**：泛型 ADT、完整 SSA Phi、所有权/析构规范、原生高并发 Actor、异步 I/O、跨代码镜像 ABI、标准库与性能验证。本批仅提交源码，不运行编译或 CI。
+
+
+### 2026-11-02 P0/P1/P4 后续源码增量（未编译/未验收）
+
+- **P0 / LLVM**：通过 Tagged MIR 的 `Payload` 路径证明，删除 LLVM 内重复的标签判断和 trap，保留必要的 native ABI 边界检查；`match` 的直接 Option/Result 构造式对象与 HIR 返回类型推断统一。性能收益尚未运行基准确认。
+- **P1 / Actor**：消息和异常载荷 `Drop` 出错时逐个隔离，避免错误清理阻断剩余消息释放和 Actor 单次退出通知；阻塞原生 Handler、强抢占和真实 I/O Reactor 仍待完善。
+- **P4 / 标准库**：TimerService 取消、关闭、回调的嵌套 panic 清理按回调隔离；ucell-io 原生完成回调保护精确 CodeImage pin；ShardedTable 的已存在键替换和删除释放用户键对象移到分片锁外，降低可重入析构死锁风险。
+- 本批全部为源代码及测试用例，原分支 `feature/runtime-s0`，没有 SQL/PG 核心依赖，按约定没有提前执行编译测试/CI/性能测试。真正 Linux/Windows、并发、内存、I/O 性能与代码版本切换验收待后续开展。
