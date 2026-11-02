@@ -798,3 +798,50 @@ This implementation has not been compiled, run, or exercised
 through LLVM verifier/clang. Cross-file static source linking
 must not be described as compatible hot-update code-image
 loading, dynamic import or cross-platform stable binary ABI.
+
+
+## Heterogeneous scalar/tagged native calls and forward-only CFG joins
+
+The bounded synchronous native Tagged backend has advanced beyond
+the initial all-tagged-return profile. Each native function now
+stores its own **typed result kind**: `Scalar(i64/u64/bool)` or
+`Sum(Option<scalar>/Result<scalar,scalar>)`. Both kinds
+can be passed to or returned from ordinary direct synchronous
+functions in one LLVM image, and calls use each callee's exact
+`i64`, `i1` or `{i8,payload}` native signature. The
+backend is selected if any function has a sum parameter OR
+return. The original all-scalar MIR remains the default when
+no tagged values are present.
+
+For example, `fn twice(x:i64)->i64{return x+x;}` may be
+called inside `Ok(twice(21))`; a `Result` function may
+call `twice` after `load()?`. A **scalar-returning**
+function may accept/forward tagged parameters, but may NOT
+use `?` to propagate a failure, since its own return has
+no compatible failure representation. Implicit sum-to-scalar
+conversion is a hard compile error. Scalar `main` retains
+the existing process-exit conversion, while tagged `main`
+exits 0 on success and 1 on failure.
+
+The same contract now extends to `ucellc-project`'s
+closed-world imported functions. The static linker checks
+all functions are synchronous and, in a tagged project,
+non-generic with concrete shallow scalar or sum return and
+parameter types. It does **not** promise dynamic linking,
+cross-CodeImage ABI stability, hot reload compatibility or
+C/FFI interop.
+
+The Tagged MIR's `if/else` lowering also admits **fallthrough
+and forward control-flow joins**. A branch can return early or
+continue to a join; variables defined only in one arm cannot
+escape its lexical scope. SSA verification intersects
+definitions available on all predecessor paths. Nested
+lexical blocks also restore their original local environment.
+This profile still has no mutation-aware Phi values, loop
+back-edges or general exception/cleanup control flow.
+
+Added source-only native and multi-file demonstrations under
+`examples/mixed-native/` and `examples/mixed-project/`.
+Neither the Rust compiler, LLVM verifier, clang native execution
+nor any unit/integration tests were run. No SQL dependency
+was added to the language runtime.
