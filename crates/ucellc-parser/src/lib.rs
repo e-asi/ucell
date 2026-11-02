@@ -5,7 +5,13 @@ use ucellc_lexer::{tokenize,Kind,Token};
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Diagnostic{pub span:Range<usize>,pub message:String}
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub struct Program{pub module:Option<String>,pub items:Vec<Item>}
+pub struct Program{
+ pub module:Option<String>,
+ /// Explicit dotted module dependencies, resolved only by the
+ /// bounded multi-file project linker (never network-loaded).
+ pub imports:Vec<String>,
+ pub items:Vec<Item>,
+}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Item{Function(Function),Actor(Actor)}
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -311,6 +317,29 @@ impl Parser{
    if let Err(e)=self.expect(";"){return Err(vec![e]);}
    Some(name)
   }else{None};
+  let mut imports=Vec::new();
+  while self.eat("import"){
+   let path=(||->Result<String,Diagnostic>{
+    let mut path=self.name()?;
+    while self.eat("."){
+     path.push('.');path.push_str(&self.name()?);
+    }
+    self.expect(";")?;
+    Ok(path)
+   })();
+   let path=match path{Ok(name)=>name,Err(e)=>return Err(vec![e])};
+   if imports.contains(&path){
+    return Err(vec![Diagnostic{
+     span:self.current().span.clone(),message:"duplicate module import".into()
+    }]);
+   }
+   imports.push(path);
+   if imports.len()>128{
+    return Err(vec![Diagnostic{
+     span:self.current().span.clone(),message:"too many module imports".into()
+    }]);
+   }
+  }
   let mut items=Vec::new();
   while !self.eof(){
    let start=self.pos;
@@ -339,7 +368,7 @@ impl Parser{
     }
    }
   }
-  if self.diagnostics.is_empty(){Ok(Program{module,items})}
+  if self.diagnostics.is_empty(){Ok(Program{module,imports,items})}
   else{Err(std::mem::take(&mut self.diagnostics))}
  }
 }
@@ -398,6 +427,15 @@ mod tests{
   assert!(parse("fn f(x:i64) { match x { 1 { return; } } }").is_err());
   assert!(parse("fn f(x:i64) { match x { what => { return; } } }").is_err());
   assert!(parse("fn f(x:i64) { match x { } }").is_err());
+ }
+ #[test]
+ fn dotted_imports_are_preserved_and_duplicate_imports_fail(){
+  let ast=parse(
+   "module app.main; import app.math; import app.strings; fn main()->i64{return 1;}"
+  ).unwrap();
+  assert_eq!(ast.imports,vec!["app.math","app.strings"]);
+  assert!(parse("module app.main; import app.math; import app.math; fn f() {}").is_err());
+  assert!(parse("module app.main; import app.; fn f() {}").is_err());
  }
  #[test]
  fn generic_function_parameters_are_preserved(){
