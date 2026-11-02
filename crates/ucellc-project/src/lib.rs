@@ -255,7 +255,7 @@ fn rewrite_body(body:&[Statement],module:&Module,entry:&str,
   Statement::Match{scrutinee,arms}=>Statement::Match{
    scrutinee:rewrite_expr(scrutinee,module,entry,exports)?,
    arms:arms.iter().map(|arm|Ok(MatchArm{
-    pattern:arm.pattern,
+    pattern:arm.pattern.clone(),
     body:rewrite_body(&arm.body,module,entry,exports)?
    })).collect::<Result<Vec<_>>>()?,
   },
