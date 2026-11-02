@@ -18,7 +18,7 @@
 - [x] HIR 基础类型检查、模式匹配穷尽性、所有权/effect 早期诊断
 - [x] 本次：非 unit 函数全路径 return 证明，checked 2/8/10/16 进制常量及坏字面量拒绝
 - [~] 函数级泛型：已提交 `fn id<T>(x:T)->T` 解析、闭世界 i64/u64/bool 类型实参推断、最多 256 份原生单态化函数、HIR/MIR/LLVM 贯通（源码未验收）；仍待泛型约束/trait、聚合类型与显式类型参数
-- [ ] 结构体/枚举/Result/Option、解构模式、错误传播 `?` 的 HIR→MIR→LLVM 全链打通
+- [~] `Option<T>` / `Result<T,E>` / 后缀 `?`：已提交解析器和 HIR 静态语义、显式标签布局计划与负例诊断；**MIR 的 tagged CFG、LLVM ABI、解构模式与原生执行仍待实现**，目前后端明确拒绝，不可视为已完成
 - [~] module/import：已提交同步标量模块的安全本地 DAG 解析、pub 可见性、跨文件符号改名和 `ucellc check-project / emit-project-llvm / build-project`（源码未验收）；Actor 跨模块、结构体、增量编译和版本化 ABI 待做
 - [ ] 借用/生命周期/跨 await 的严格所有权验证（当前仍是保守 AST 扫描）
 - [ ] 完整控制流 MIR、异常和错误返回、类型特化与 LLVM 原生代码生成
