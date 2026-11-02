@@ -285,6 +285,14 @@ mod tests{
  use ucell_schema::decode;
  use ucellc_parser::parse;
  #[test]
+ fn grouped_actor_state_lvalue_is_never_silently_compiled_as_snapshot_write(){
+  let source="actor Bank { state { @id(1) gold:u64=5 } async on @id(4) Credit(n:u64)->u64 { let received:u64=await fetch(n); (state.gold)+=received; return received; } }";
+  let program=parse(source).unwrap();
+  assert!(generate(
+   &program,"Bank","Credit",2,Path::new("/tmp")
+  ).is_err(),"parenthesized state mutation must never bypass signed StateTicket patch");
+ }
+ #[test]
  fn bool_if_patch_is_signed_and_yields_distinct_candidates(){
   use ucell_schema::{AsyncStatePatchPlan,PatchOp,PatchInput};
   let source="actor Bank { state { @id(1) gold:u64=10 } async on @id(4) Credit(n:u64)->bool { let approved:bool=await authorize(n); if approved { state.gold+=10; } else { state.gold+=1; } return approved; } }";
