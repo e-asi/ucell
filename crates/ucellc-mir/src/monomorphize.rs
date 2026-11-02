@@ -21,6 +21,15 @@ fn fail<T>(message:impl Into<String>)->Result<T>{Err(Error(message.into()))}
 /// Delayed code generation is not permission to silently accept a
 /// free, unbound or unsupported type parameter in a public ABI.
 fn validate_template_signature(function:&Function)->Result<()>{
+ if function.type_bounds.len()!=function.type_params.len(){
+  return fail("generic constraints must match declared type parameters");
+ }
+ for bound in &function.type_bounds{
+  if !matches!(bound.as_deref(),None|Some("Scalar")|
+    Some("Integer")|Some("Bool")){
+   return fail(format!("unsupported built-in generic constraint: {bound:?}"));
+  }
+ }
  let mut declared=HashSet::new();
  for name in &function.type_params{
   if !symbol(name)||scalar(name)||!declared.insert(name.clone()){
@@ -56,6 +65,14 @@ fn validate_template_signature(function:&Function)->Result<()>{
 const MAX_SPECIALIZATIONS:usize=256;
 const PREFIX:&str="__ucell_mono_";
 fn scalar(name:&str)->bool{matches!(name,"i64"|"u64"|"bool")}
+fn bound_allows(bound:Option<&str>,kind:&str)->bool{
+ match bound{
+  None|Some("Scalar")=>scalar(kind),
+  Some("Integer")=>matches!(kind,"i64"|"u64"),
+  Some("Bool")=>kind=="bool",
+  _=>false,
+ }
+}
 fn type_name(ty:&Type)->Result<String>{
  if !ty.arguments.is_empty()||!scalar(&ty.name){
   return fail(format!("generic scalar profile rejects type {}",ty.name));
@@ -213,10 +230,16 @@ impl State{
    }
   }
   let mut suffix=Vec::new();
-  for parameter in &function.type_params{
+  for (index,parameter) in function.type_params.iter().enumerate(){
    let kind=bindings.get(parameter).ok_or_else(||
     Error(format!("unresolved generic type parameter {parameter} in {name}"))
    )?;
+   if !bound_allows(function.type_bounds[index].as_deref(),kind){
+    return fail(format!(
+     "type {kind} violates constraint {:?} on {parameter} in {name}",
+     function.type_bounds[index]
+    ));
+   }
    suffix.push(kind.clone());
   }
   if !symbol(name){return fail("generic function must have ASCII LLVM-safe name");}
@@ -447,6 +470,7 @@ pub fn specialize(program:&Program)->Result<Program>{
   let mut instance=original.clone();
   instance.name=generated;
   instance.type_params.clear();
+  instance.type_bounds.clear();
   instance.params=original.params.iter().map(|p|Ok(
    ucellc_parser::Parameter{name:p.name.clone(),
     ty:substitute(&p.ty,&bindings)?}
@@ -502,6 +526,29 @@ mod tests{
   assert!(names.contains(&"__ucell_mono_identity__u64"));
   assert!(names.contains(&"__ucell_mono_identity__bool"));
   assert!(!names.contains(&"identity"));
+ }
+ #[test]
+ fn integer_generic_constraints_select_native_integer_only_instances(){
+  let good=parse(
+   "fn twice<T:Integer>(x:T)->T{return x+x;} \
+    fn a(v:i64)->i64{return twice(v);} \
+    fn b(v:u64)->u64{return twice(v);}"
+  ).unwrap();
+  let program=specialize(&good).unwrap();
+  assert!(program.items.iter().any(|item|matches!(item,
+   Item::Function(f) if f.name=="__ucell_mono_twice__i64"
+  )));
+  assert!(program.items.iter().any(|item|matches!(item,
+   Item::Function(f) if f.name=="__ucell_mono_twice__u64"
+  )));
+  for invalid in [
+   "fn twice<T:Integer>(x:T)->T{return x;} fn main()->bool{return twice(true);}",
+   "fn not<T:Bool>(x:T)->T{return x;} fn main()->i64{return not(3);}",
+   "fn unsupported<T:Hash>(x:T)->T{return x;} fn main()->i64{return 1;}",
+  ]{
+   assert!(specialize(&parse(invalid).unwrap()).is_err(),
+    "constraint error should reject: {invalid}");
+  }
  }
  #[test]
  fn expected_u64_context_specializes_positive_literals_without_i64_casts(){
