@@ -276,6 +276,48 @@ mod tests{
  use ucell_schema::decode;
  use ucellc_parser::parse;
  #[test]
+ fn bool_if_patch_is_signed_and_yields_distinct_candidates(){
+  use ucell_schema::{AsyncStatePatchPlan,PatchOp,PatchInput};
+  let source="actor Bank { state { @id(1) gold:u64=10 } async on @id(4) Credit(n:u64)->bool { let approved:bool=await authorize(n); if approved { state.gold+=10; } else { state.gold+=1; } return approved; } }";
+  let ast=parse(source).unwrap();
+  let output=generate(&ast,"Bank","Credit",2,Path::new("/tmp")).unwrap();
+  let bytes=output.state_patch_bytes.as_ref().unwrap();
+  let patch=AsyncStatePatchPlan::decode(bytes,&output.contract.schema).unwrap();
+  assert_eq!(patch.changes.len(),1);
+  assert_eq!(patch.changes[0].op,PatchOp::Add);
+  assert_eq!(patch.changes[0].input,PatchInput::SelectBool{
+   when_true:Value::U64(10),when_false:Value::U64(1)
+  });
+  let old=ucell_schema::encode(&Value::Record(BTreeMap::from([
+   (1,Value::U64(10))
+  ]))).unwrap();
+  let yes=patch.candidate(&output.contract.schema,&old,&Value::Bool(true)).unwrap();
+  let no=patch.candidate(&output.contract.schema,&old,&Value::Bool(false)).unwrap();
+  assert_eq!(yes,Value::Record(BTreeMap::from([(1,Value::U64(20))])));
+  assert_eq!(no,Value::Record(BTreeMap::from([(1,Value::U64(11))])));
+  assert!(output.guest.llvm_ir.contains("ret"));
+ }
+ #[test]
+ fn bool_match_patches_must_cover_both_arms_and_matching_fields(){
+  use ucell_schema::{AsyncStatePatchPlan,PatchInput};
+  let good="actor Bank { state { @id(1) gold:u64=10 } async on @id(4) Credit(n:u64)->bool { let allowed:bool=await authorize(n); match allowed { true => { state.gold+=15; }, false => { state.gold+=0; } } return allowed; } }";
+  let output=generate(&parse(good).unwrap(),"Bank","Credit",2,Path::new("/tmp")).unwrap();
+  let plan=AsyncStatePatchPlan::decode(
+   output.state_patch_bytes.as_ref().unwrap(),&output.contract.schema
+  ).unwrap();
+  assert!(matches!(plan.changes[0].input,PatchInput::SelectBool{..}));
+  let rejected=[
+   "actor Bank { state { @id(1) gold:u64=10 } async on @id(4) Credit(n:u64)->bool { let allowed:bool=await authorize(n); if allowed { state.gold+=10; } return allowed; } }",
+   "actor Bank { state { @id(1) gold:u64=10, @id(2) bonus:u64=0 } async on @id(4) Credit(n:u64)->bool { let allowed:bool=await authorize(n); if allowed { state.gold+=10; } else { state.bonus+=2; } return allowed; } }",
+   "actor Bank { state { @id(1) gold:u64=10 } async on @id(4) Credit(n:u64)->bool { let allowed:bool=await authorize(n); match allowed { true => { state.gold+=10; }, _ => { state.gold+=0; } } return allowed; } }",
+   "actor Bank { state { @id(1) gold:u64=10 } async on @id(4) Credit(n:u64)->bool { let allowed:bool=await authorize(n); if allowed { state.gold+=n; } else { state.gold+=0; } return allowed; } }",
+  ];
+  for source in rejected{
+   assert!(generate(&parse(source).unwrap(),"Bank","Credit",2,
+    Path::new("/tmp")).is_err(),"unsafe conditional patch: {source}");
+  }
+ }
+ #[test]
  fn post_await_ticket_patch_is_extracted_and_code_remains_readonly(){
   use ucell_schema::{AsyncStatePatchPlan,PatchOp,PatchInput};
   let source="actor Bank { state { @id(1) gold:u64=10, @id(2) enabled:bool=true } async on @id(4) Add(n:u64)->u64 { let amount:u64=await fetch(n); state.gold += amount; return amount; } }";
