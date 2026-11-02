@@ -276,11 +276,21 @@ pub fn fingerprint(plan:&ContinuationPlan)->Result<[u8;32]>{
      hash.update([8]);expression(hash,scrutinee,depth+1)?;
      count(hash,arms.len())?;
      for arm in arms{
-      match arm.pattern{
+      match &arm.pattern{
        Pattern::Wildcard=>hash.update([1]),
-       Pattern::Bool(value)=>hash.update([2,u8::from(value)]),
+       Pattern::Bool(value)=>hash.update([2,u8::from(*value)]),
        Pattern::Integer(value)=>{
         hash.update([3]);hash.update(value.to_le_bytes());
+       }
+       Pattern::Variant{name:variant,binding}=>{
+        // Patterns form part of the continuation schema. Include both
+        // constructor and binding spelling to avoid frame reuse after
+        // source changes that alter local variable references.
+        hash.update([4]);name(hash,variant)?;
+        match binding{
+         None=>hash.update([0]),
+         Some(var)=>{hash.update([1]);name(hash,var)?;}
+        }
        }
       }
       statements(hash,&arm.body,depth+1)?;
