@@ -16,6 +16,25 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// One failed message or panic-payload destructor must not strand the
+/// Actor's running/draining bookkeeping. Cleanup never holds mailbox or
+/// handler locks. Native process abort/UB remains outside this boundary.
+fn discard_untrusted<T>(value:T){
+    if let Err(payload)=catch_unwind(AssertUnwindSafe(||drop(value))){
+        // A panic payload can itself have a panicking Drop.
+        // The second catch prevents it from escaping cleanup as well.
+        let _=catch_unwind(AssertUnwindSafe(||drop(payload)));
+    }
+}
+fn discard_messages<M>(mut messages:VecDeque<M>){
+    // Dropping a VecDeque as one value aborts its cleanup at the first
+    // panicking item. Drain one-by-one so every queued native image pin
+    // and user message receives its own cleanup attempt.
+    while let Some(message)=messages.pop_front(){
+        discard_untrusted(message);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ActorId {
     pub slot: u64,
@@ -130,7 +149,7 @@ fn publish_exit(notices: Option<ExitNotice>) {
         // They run AFTER mailbox locks and handler state are released.
         for callback in callbacks {
             let outcome=catch_unwind(AssertUnwindSafe(||callback(event)));
-            drop(outcome); // panic payloads can have reentrant Drop glue
+            if let Err(payload)=outcome {discard_untrusted(payload);}
         }
     }
 }
@@ -167,7 +186,7 @@ fn close_mailbox<M>(mailbox:&Mailbox<M>,id:ActorId)->bool{
             (true,std::mem::take(&mut state.messages))
         }
     };
-    drop(abandoned);
+    discard_messages(abandoned);
     if changed { finish_drain(mailbox,id); }
     changed
 }
@@ -196,7 +215,7 @@ fn begin_shutdown_mailbox<M:Send+'static>(
     Some(Box::new(move||{
         // User queue destructors and notification callbacks cannot run
         // under mailbox lock or before sibling Actors are marked closed.
-        drop(abandoned);
+        discard_messages(abandoned);
         finish_drain(&mailbox,id);
     }))
 }
@@ -268,7 +287,7 @@ where
             // Actor status, reenters a loader or releases native CodeImage
             // pins. Destroy it OUTSIDE the mailbox and handler locks.
             let outcome=result.map_err(|payload|{
-                drop(payload);
+                discard_untrusted(payload);
             });
             // Atomically clear 'running' and record the termination reason.
             // The later drain barrier fences queued-message destructors.
@@ -300,7 +319,7 @@ where
             // Native destructors and watcher delivery never run inside
             // the mailbox or handler mutex. A concurrent close() may
             // still be dropping its own abandoned messages.
-            drop(abandoned);
+            discard_messages(abandoned);
             if closed {
                 finish_drain(&self.mailbox,self.id);
                 return false;
@@ -619,6 +638,64 @@ mod tests {
         assert_eq!(exit.reason,StopReason::ExplicitClose);
         assert!(actor.is_quiescent());
         assert!(matches!(actor.try_send(()),Err(SendError::RuntimeStopped(()))));
+    }
+    #[test]
+    fn panicking_queued_message_destructors_do_not_block_remaining_drains(){
+        struct Msg {
+            cleaned:Arc<AtomicUsize>,
+            bad:bool,
+        }
+        impl Drop for Msg{
+            fn drop(&mut self){
+                self.cleaned.fetch_add(1,Ordering::SeqCst);
+                if self.bad{panic!("simulated native guest message destructor");}
+            }
+        }
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let (started_tx,started_rx)=mpsc::channel();
+        let (release_tx,release_rx)=mpsc::channel();
+        let actor=runtime.spawn(8,move |_:Msg,_|{
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            ActorDecision::Continue
+        }).unwrap();
+        let cleaned=Arc::new(AtomicUsize::new(0));
+        assert!(actor.try_send(Msg{cleaned:Arc::clone(&cleaned),bad:false}).is_ok());
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(actor.try_send(Msg{cleaned:Arc::clone(&cleaned),bad:true}).is_ok());
+        assert!(actor.try_send(Msg{cleaned:Arc::clone(&cleaned),bad:false}).is_ok());
+        let (exit_tx,exit_rx)=mpsc::sync_channel(1);
+        actor.watch_exit(exit_tx).unwrap();
+        let closer=actor.clone();
+        let thread=thread::spawn(move||closer.close());
+        assert!(thread.join().unwrap());
+        assert_eq!(cleaned.load(Ordering::SeqCst),2);
+        assert!(!actor.is_quiescent());
+        release_tx.send(()).unwrap();
+        let exit=exit_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(exit.reason,StopReason::ExplicitClose);
+        assert!(actor.is_quiescent());
+        runtime.shutdown();
+        assert_eq!(cleaned.load(Ordering::SeqCst),3);
+    }
+    #[test]
+    fn handler_panic_payload_drop_may_panic_without_stranding_exit(){
+        struct NestedPanic;
+        impl Drop for NestedPanic{
+            fn drop(&mut self){panic!("nested payload destructor panic");}
+        }
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let actor=runtime.spawn(8,move |_:(),_|{
+            std::panic::panic_any(NestedPanic);
+        }).unwrap();
+        let (exit_tx,exit_rx)=mpsc::sync_channel(1);
+        actor.watch_exit(exit_tx).unwrap();
+        assert!(actor.try_send(()).is_ok());
+        let event=exit_rx.recv_timeout(Duration::from_secs(2))
+            .expect("Actor must retire after nested panic payload drop");
+        assert_eq!(event.reason,StopReason::Panicked);
+        assert!(actor.is_quiescent());
+        runtime.shutdown();
     }
     #[test]
     fn shutdown_closes_all_sibling_mailboxes_before_any_exit_callback(){
