@@ -6,6 +6,13 @@ use std::panic::{catch_unwind,AssertUnwindSafe};
 use std::sync::{Arc,Condvar,Mutex,MutexGuard};
 use std::time::{Duration,Instant};
 use ucell_lifecycle::{ImagePin,PinnedResource,RetainReason};
+/// Guest callback destructors may throw a SECOND panic while releasing
+/// the first unwind payload. Confine both levels to the I/O boundary.
+fn discard_untrusted<T>(value:T){
+ if let Err(payload)=catch_unwind(AssertUnwindSafe(||drop(value))){
+  let _=catch_unwind(AssertUnwindSafe(||drop(payload)));
+ }
+}
 #[cfg(windows)]
 pub mod windows_iocp;
 #[cfg(windows)]
@@ -41,8 +48,10 @@ impl ConfirmedCompletion{
   match result{
    Ok(value)=>Ok(PinnedResource::new(value,callback_pin)),
    Err(payload)=>{
-    drop(payload);
-    drop(callback_pin);
+    // Keep the native code pin alive until even the nested panic
+    // destructor has been disposed.
+    discard_untrusted(payload);
+    discard_untrusted(callback_pin);
     Err(OpError::CallbackPanicked)
    }
   }
@@ -277,8 +286,8 @@ impl OperationTable{
   match result{
    Ok(value)=>{drop(lease);Ok(value)}
    Err(payload)=>{
-    drop(payload);
-    drop(lease);
+    discard_untrusted(payload);
+    discard_untrusted(lease);
     Err(OpError::CallbackPanicked)
    }
   }
@@ -635,6 +644,36 @@ mod tests{
   assert_eq!(ops.complete(first,IoResult::Bytes(0)),Err(OpError::Stale));
  }
 
+ #[test]
+ fn nested_native_panic_payload_cleanup_does_not_escape_buffer_lease(){
+  use std::sync::atomic::{AtomicUsize,Ordering};
+  use ucell_code_lifetime::CodeImage;
+  use ucell_lifecycle::ResidencyRegistry;
+  struct NestedDrop(Arc<AtomicUsize>);
+  impl Drop for NestedDrop{
+   fn drop(&mut self){
+    self.0.fetch_add(1,Ordering::SeqCst);
+    panic!("native callback's panic payload destructor");
+   }
+  }
+  let registry=ResidencyRegistry::new();
+  let id=[70u8;32];
+  registry.register(Arc::new(CodeImage::new(70,id,1,()))).unwrap();
+  let ops=OperationTable::new(1);
+  let token=ops.begin_pinned(vec![1,2,3],
+   registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
+  let drops=Arc::new(AtomicUsize::new(0));
+  let capture=Arc::clone(&drops);
+  let returned=ops.with_buffer(token,move|_|->(){
+   std::panic::panic_any(NestedDrop(capture));
+  });
+  assert_eq!(returned,Err(OpError::CallbackPanicked));
+  assert_eq!(drops.load(Ordering::SeqCst),1);
+  assert_eq!(registry.pins(id),Ok(1));
+  ops.complete(token,IoResult::Failed(-1)).unwrap();
+  assert_eq!(registry.pins(id),Ok(0));
+  assert!(registry.reclaim(id));
+ }
  #[test]
  fn panic_payload_destructor_runs_before_native_buffer_lease_pin_releases(){
   use std::sync::atomic::{AtomicBool,Ordering};
