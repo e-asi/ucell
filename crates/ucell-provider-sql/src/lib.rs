@@ -21,6 +21,7 @@ pub enum Error{
  Request(ucell_wire::Error),
  Response(ucell_wire::ResponseError),
  EvidenceMismatch,
+ Schedule(ucell_postgres_authority::ScheduleError),
 }
 fn validate_response(
  wire:&WireEnvelope,packet:&[u8]
