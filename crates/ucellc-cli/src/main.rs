@@ -11,6 +11,9 @@ use ucellc_llvm::emit_ir;
 
 fn usage()->String{
  "Usage:
+  ucellc check-project ROOT_DIR ENTRY_MODULE
+  ucellc emit-project-llvm ROOT_DIR ENTRY_MODULE OUTPUT.ll
+  ucellc build-project ROOT_DIR ENTRY_MODULE OUTPUT
   ucellc check input.cer
   ucellc tokens input.cer
   ucellc emit-llvm input.cer [output.ll]
@@ -49,6 +52,9 @@ fn program(path:&Path)->Result<ucellc_parser::Program,String>{
  // Monomorphize reachable scalar generic calls BEFORE HIR, effects
  // analysis and the MIR/LLVM compiler. Each specialization retains
  // concrete signatures, so no generic ABI leaks into native calls.
+ if !parsed.imports.is_empty(){
+  return Err("this source imports modules: use check-project / build-project / emit-project-llvm with ROOT_DIR and ENTRY_MODULE".into());
+ }
  let ast=ucellc_mir::monomorphize::specialize(&parsed)
   .map_err(|error|format!("generic specialization: {}",error.0))?;
  let mut diagnostics:Vec<String>=check(&ast).into_iter()
@@ -61,6 +67,23 @@ fn program(path:&Path)->Result<ucellc_parser::Program,String>{
   return Err(diagnostics.join("\n"));
  }
  Ok(ast)
+}
+/// Offline multi-file import/link. Every source is confined to
+/// ROOT_DIR; linker enforces module DAG, exact declaration, public
+/// cross-module symbols and deterministic native link names.
+fn project_program(root:&Path,entry:&str)->Result<ucellc_parser::Program,String>{
+ let linked=ucellc_project::load(root,entry)
+  .map_err(|e|format!("module import/link: {}",e.0))?;
+ let ast=ucellc_mir::monomorphize::specialize(&linked)
+  .map_err(|e|format!("generic specialization: {}",e.0))?;
+ let mut errors=ucellc_hir::check(&ast).into_iter()
+  .map(|d|format!("{}: {}",d.code,d.message))
+  .collect::<Vec<_>>();
+ errors.extend(ucellc_effects::check(&ast).into_iter()
+  .map(|d|format!("{}: {}",d.code,d.message)));
+ errors.extend(ucellc_ownership::check(&ast).into_iter()
+  .map(|d|format!("{}: {}",d.code,d.message)));
+ if errors.is_empty(){Ok(ast)}else{Err(errors.join("\n"))}
 }
 fn output_path(input:&Path,explicit:Option<&String>,extension:&str)->PathBuf{
  explicit.map(PathBuf::from).unwrap_or_else(||input.with_extension(extension))
@@ -370,6 +393,32 @@ fn go()->Result<(),String>{
  let op=args[1].as_str();
  let input=Path::new(&args[2]);
  match op{
+  "check-project"=>{
+   if args.len()!=4{return Err(usage());}
+   let ast=project_program(input,&args[3])?;
+   println!("project {}: {} linked functions passed source checks",
+    &args[3],ast.items.len());
+  }
+  "emit-project-llvm"|"build-project"=>{
+   if args.len()!=5{return Err(usage());}
+   let ast=project_program(input,&args[3])?;
+   let output=Path::new(&args[4]);
+   let ir=emit_ir(&ast).map_err(|e|e.0)?;
+   if op=="emit-project-llvm"{
+    fs::write(output,ir).map_err(|e|e.to_string())?;
+   }else{
+    let ll=output.with_extension("ll");
+    fs::write(&ll,ir).map_err(|e|e.to_string())?;
+    let status=Command::new("clang")
+     .arg("-x").arg("ir").arg("-O2")
+     .arg(&ll).arg("-o").arg(output)
+     .status().map_err(|e|format!("clang: {e}"))?;
+    if !status.success(){
+     return Err(format!("native project clang exit: {status}"));
+    }
+   }
+   println!("linked {} -> {}",&args[3],output.display());
+  }
   "actor-arb-sign"=>actor_arb_sign(&args)?,
   "actor-check-upgrade"=>{
    if args.len()!=7{return Err(usage());}
