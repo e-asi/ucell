@@ -45,8 +45,12 @@ pub enum Statement{
  If{condition:Expr,then_body:Vec<Statement>,else_body:Vec<Statement>},
  While{condition:Expr,body:Vec<Statement>},
 }
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Pattern{Wildcard,Bool(bool),Integer(i64)}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum Pattern{
+ Wildcard,Bool(bool),Integer(i64),
+ /// Shallow Option/Result pattern. A payload binds an immutable scalar.
+ Variant{name:String,binding:Option<String>},
+}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct MatchArm{pub pattern:Pattern,pub body:Vec<Statement>}
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -183,6 +187,17 @@ impl Parser{
   if self.eat("_"){return Ok(Pattern::Wildcard);}
   if self.eat("true"){return Ok(Pattern::Bool(true));}
   if self.eat("false"){return Ok(Pattern::Bool(false));}
+  if matches!(self.current().kind,Kind::Ident(ref name) if
+    matches!(name.as_str(),"Some"|"None"|"Ok"|"Err")){
+   let name=self.name()?;
+   self.expect("(")?;
+   let binding=if self.at(")"){None}else{Some(self.name()?)};
+   self.expect(")")?;
+   if (name=="None")!=binding.is_none(){
+    return self.fail("Some/Ok/Err require one binding; None requires none");
+   }
+   return Ok(Pattern::Variant{name,binding});
+  }
   let negative=self.eat("-");
   if let Kind::Integer(value)=self.current().kind{
    self.advance();
