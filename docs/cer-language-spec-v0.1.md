@@ -83,10 +83,16 @@ match_pattern  = "_" | "true" | "false" | ["-"], integer ;
 ```
 
 This describes the bootstrap recursive-descent parser, NOT the final
-language's full `struct/enum/match` expression grammar. Attributes
-outside handler `@id` and state `@id` are currently consumed but not
-fully semantically enforced; do not treat `@state_version` as frozen
-metadata yet.
+language's full `struct/enum/match` expression grammar.
+The top-level `@state_version(N)` is now explicitly parsed and
+retained for Actors, and must be a nonzero `u32`. Duplicate attributes,
+unknown attributes and `@state_version` on a function are rejected
+instead of silently ignored. State field `@id(N)` and handler
+`on @id(N)` must be nonzero and unique within their respective
+Actor identities. A declared `upgrade from X to Y` must have
+`0 < X < Y <= state_version` when `@state_version` is provided.
+These are semantic source checks, NOT a finalized wire/state schema
+compatibility or serialized-ABI policy.
 
 ### Expression precedence
 
@@ -210,8 +216,11 @@ The reference form `on AddGold(...) -> Result<...>` is still a
 - `spawn Player(...)`, `player.send Message`,
   `player.call Message(...).await?`, timeout, selector `receive`,
   supervision tree declarations and structured `scope` API.
-- `upgrade from ...` effects, committed state migration ABI,
-  schema-version enforcement and cross-release continuation safety.
+- `upgrade from ...` migration effect legality, committed state
+  migration ABI, **cross-release** schema-version compatibility and
+  continuation safety. Local `@state_version` and numeric `@id`
+  checks exist; stable ABI and actual V1/V2 migration execution are
+  NOT guaranteed by the checks alone.
 - Backend-independent lifetime semantics for borrows, allocations,
   drop glue, migration and async cancellation.
 - Full import resolution, module/name visibility, overload rules,
@@ -227,9 +236,11 @@ an explicit unsupported diagnostic at a known compiler phase.
 - Tokenizer: UTF-8 modules, malformed UTF-8 source, unterminated
   comments/strings, malformed pattern literal and integer overflow.
 - Parser: dotted modules, nested matches, trailing commas, invalid
-  arrows, invalid patterns, empty matches.
+  arrows, invalid patterns, empty matches, unknown/duplicate attributes
+  and preserved Actor state versions.
 - HIR: pattern/scrutinee type compatibility, exhaustive bool and
-  integer fallback, duplicates, unreachable arms.
+  integer fallback, duplicates, unreachable arms, repeated/zero
+  field and handler IDs and invalid upgrade version ranges.
 - Ownership/effects: temporary borrows and moves in each branch,
   forbidding async suspension in synchronous/upgrade branches.
 - MIR: one scrutinee evaluation, correct left-to-right tests,
