@@ -264,3 +264,12 @@
 - P1/P4 indexed TaggedMailbox receive batches have a published 4,096-item fairness cap per call to prevent unbounded lock hold; repeated calls drain larger backlogs.
 - P2 `migrate_additive_batch_checkpointed[_bounded]` returns a receipt of exactly the Actor state/version checkpoints that were CAS-committed. Multi-Actor rollback checks all revisions and the target release ID while holding sorted Actor locks. No partial rollback is allowed if even one Actor processed a new message or switched releases.
 - Pending: typed native ABI and Actor safepoint orchestration across quiescence, state receipt, message handoff, CodeImage activation and asynchronous I/O; multi-node migration is NOT implemented. No compilation, unit tests, LLVM verifier, CI, runtime or benchmark executed.
+
+
+### 2026-11-03: gated rollout, multi-tag heap and live Actor safepoints (SOURCE ONLY)
+
+- P1 sequential Supervisor releases now optionally pause between child replacements for operator health approval, validating all previously published children and rejecting advancement if one has stopped. Remaining steps can be canceled without touching unselected child admission.
+- P1 selective batched receive uses a per-tag-head min-heap with tag deduplication and a 4096-message turn cap, reducing worst-case repeated tag scans.
+- P2 release preparation can create an epoch-bound, non-cloneable ActorPause capability while a live Actor processes its already queued turns. Quiescent pause differs from terminal close: no ActorId replacement or exit event, and an explicit consuming resume is mandatory.
+- P2 `migrate_additive_paused_batch` requires ALL ActorPause capabilities quiescent before any VersionedCell migration commit, and returns an exact CAS rollback receipt. Receipt verification checks target release, Actor identity and revision before re-enabling ingress.
+- P2 **still outstanding**: single atomic controller combining verified CodeImage publication, state receipt, native async callback pin retirement, external effect fencing, rollback and message gateway swap. See `docs/HOT-UPGRADE-SAFEPOINT.md`. No source builds/tests or runtime benchmarks executed.
