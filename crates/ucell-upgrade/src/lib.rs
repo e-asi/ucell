@@ -313,28 +313,24 @@ impl VersionedCell {
 
     pub fn migrate_additive(&self, target: Arc<CodeImage>, schema: Schema)
         -> Result<(), UpgradeError> {
-        let mut inner = lock(&self.inner);
-        if schema.type_id != inner.schema.type_id || schema.version != target.state_schema {
-            return Err(UpgradeError::WrongVersion);
+        {
+            // Preserve the public no-op contract for exactly the same
+            // release and schema, without creating a new revision.
+            let inner=lock(&self.inner);
+            if schema.type_id!=inner.schema.type_id ||
+                schema.version!=target.state_schema{
+                return Err(UpgradeError::WrongVersion);
+            }
+            if target.version==inner.code.version{
+                return if target.release_id==inner.code.release_id &&
+                    schema==inner.schema {Ok(())}
+                    else{Err(UpgradeError::WrongVersion)};
+            }
         }
-        if target.version == inner.code.version {
-            return if target.release_id == inner.code.release_id && schema == inner.schema {
-                Ok(())
-            } else {
-                Err(UpgradeError::WrongVersion)
-            };
-        }
-        if inner.revision == u64::MAX { return Err(UpgradeError::RevisionExhausted); }
-        let state = inner.schema.adapt(&schema, &inner.state)?;
-        schema.validate(&state)?;
-        let old_state = std::mem::replace(&mut inner.state, state);
-        inner.schema = schema;
-        let old_image = std::mem::replace(&mut inner.code, target);
-        inner.revision += 1;
-        drop(inner);
-        drop(old_state);
-        drop(old_image);
-        Ok(())
+        // Share the same optimistic prepare/validate/commit path used
+        // by multi-Actor migration. Large schema/value adaptation is
+        // no longer done while holding the Actor's state mutex.
+        migrate_additive_batch(&[self],target,schema).map(|_|())
     }
 }
 
@@ -856,6 +852,22 @@ mod tests {
             Err(UpgradeError::StateConflict));
         assert_eq!(cell.version(),1);
         assert_eq!(cell.revision(),0);
+    }
+    #[test]
+    fn single_additive_migration_is_idempotent_only_for_identical_release(){
+        let first=Arc::new(CodeImage::new(1,[1;32],1,()));
+        let cell=VersionedCell::new(first,schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(9))]))).unwrap();
+        let v2=Arc::new(CodeImage::new(2,[2;32],2,()));
+        cell.migrate_additive(Arc::clone(&v2),schema(2)).unwrap();
+        assert_eq!(cell.revision(),1);
+        cell.migrate_additive(v2,schema(2)).unwrap();
+        assert_eq!(cell.revision(),1);
+        assert_eq!(cell.migrate_additive(
+            Arc::new(CodeImage::new(2,[8;32],2,())),schema(2)
+        ),Err(UpgradeError::WrongVersion));
+        assert_eq!(cell.version(),2);
+        assert_eq!(cell.revision(),1);
     }
     #[test]
     fn checkpoint_restores_only_one_unmodified_upgrade_turn() {
