@@ -223,6 +223,20 @@ impl DurableWireGate{
    .filter_map(|(key,_)|if key.actor==self.actor{Some(key)}else{None})
    .collect()
  }
+ /// Bounded operational recovery scan ordered by request ID. Pass the
+ /// last returned request_id as the exclusive cursor for the next page.
+ /// Never interpret the list as proof that an Effect did or did not run.
+ pub fn pending_reconciliation_page(
+  &self,after_request_id:u128,limit:usize
+ )->Vec<ReconciliationContext>{
+  self.inbox.pending_reconciliation_page(
+   self.actor,after_request_id,limit
+  ).into_iter().map(|(key,entry)|ReconciliationContext{
+   key,release_id:entry.release_id,
+   request_fingerprint:entry.request_fingerprint,
+   original_frame:entry.frame,
+  }).collect()
+ }
 }
 impl PreparedWireIntent{
  pub fn key(&self)->RequestKey{self.key}
