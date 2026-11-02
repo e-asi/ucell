@@ -116,7 +116,13 @@ No PostgreSQL dependency reintroduced; no compile, test, CI, native execution or
   `ucellc emit-mir/emit-llvm/build` source routing now selects
   this aggregate path rather than scalar sentinel substitution.
   Source tests and real .cer examples added, UNEXECUTED.
-- OPEN: mixed scalar/tagged calling signatures, tagged args/locals,
-  nested sums, tagged generics, deconstruction match, complete CFG
+- NEW: first-class shallow tagged parameters and explicitly typed
+  tagged locals now use exact aggregate LLVM parameter ABI;
+  HIR contextual constructors follow formal argument types and
+  `?` can consume a tagged local/argument. Tagged SSA verifier
+  requires unique definitions and all-path availability for every
+  value, rejecting sibling-branch reads/undefined registers.
+- OPEN: mixed scalar/tagged return signatures, nested sums,
+  tagged generics, deconstruction match, complete CFG
   joins, ownership/drop, stable FFI/CodeImage ABI and Actor/async
   continuation layout. No compilation/native ABI acceptance done.
