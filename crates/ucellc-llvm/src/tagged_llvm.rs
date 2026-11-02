@@ -706,6 +706,46 @@ mod tests{
   assert!(body.matches("ret { i8, i1 }").count()>=2);
  }
  #[test]
+ fn break_exit_phi_uses_real_checked_llvm_predecessors(){
+  let ast=parse(r#"
+   fn main()->Option<i64>{
+    let count:i64=1;
+    while count<10{
+     count+=2;
+     if count>=5{break;}
+    }
+    return Some(count);
+   }
+  "#).unwrap();
+  let ir=emit_ir(&ast).unwrap();
+  let phi=ir.lines().filter(|line|line.contains(" = phi i64 "))
+   .collect::<Vec<_>>();
+  assert!(phi.len()>=2,"{ir}");
+  assert!(phi.iter().any(|line|line.contains("%tagok")),
+   "the checked break predecessor should be a post-trap label");
+  assert!(ir.contains("br label %bb1"));
+ }
+ #[test]
+ fn multiple_continue_paths_emit_all_backedge_phi_operands(){
+  let ast=parse(r#"
+   fn main()->i64{
+    let i:i64=0;
+    while i<5{
+     i+=1;
+     if i==2{continue;}
+     if i==4{continue;}
+    }
+    return i;
+   }
+  "#).unwrap();
+  let ir=emit_ir(&ast).unwrap();
+  let phi=ir.lines().find(|line|line.contains(" = phi i64 "))
+   .expect("header Phi with multiple continue sources");
+  assert_eq!(phi.matches("[").count(),4,"{phi}");
+  assert!(phi.contains("%bb0"));
+  assert!(phi.contains("%tagok"));
+ }
+ #[test]
  fn while_loop_llvm_phi_resolves_forward_referenced_backedge(){
   let ast=parse(r#"
    fn main()->Option<i64>{
