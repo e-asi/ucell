@@ -2004,3 +2004,33 @@ This milestone is NOT a verified or production-ready implementation.
   validation, benchmark/QPS acceptance.
 - Original feature/runtime-s0 only; no build, tests, CI,
   sanitizer, live native execution, new branch or main merge.
+
+
+## Durable Wire recovery and reconciliation follow-up (source-only)
+
+- On the EXISTING `feature/runtime-s0` branch, expanded
+  `ucell-release/src/durable_wire_gate.rs` with
+  `lookup_existing`: read-only, complete request fingerprint/frame
+  comparison and validated committed response identity; returns
+  Prepared / Uncertain / Committed with originating release ID.
+- `DurableActorRoutePump::send_wire/send_packet` can replay a verified
+  committed response despite a saturated execution pump or a retired
+  native CodeImage, and can return Uncertain without re-dispatch.
+  Unknown/Prepared work still needs execution capacity and signed
+  current-release/schema preflight BEFORE any irreversible fsync.
+- New `reconcile_with` requires Host-verifiable external effect
+  evidence for the exact stable ActorKey, request fingerprint,
+  originating release and positive response. After successful
+  verification it uses the same append+fsync Committed transition.
+  The bounded wrapper refuses reconciliation while the matching
+  request is active; no timeout/failed network call is considered
+  evidence of non-execution. Verification is explicitly Host policy.
+- Added test SOURCE for lookup phases, conflicting replay, journal
+  reopening + verifier rejection/acceptance, in-flight capacity-
+  independent replay and packet replay. None of the test code has
+  been executed. Original source branch only; main/CI unchanged.
+- Still OPEN: complete transport response writer and auth, external
+  idempotency integration and proof signatures, retained journal
+  rotation/compaction with independent antirollback floor, .cer
+  post-await transactional codegen, production OS I/O cancellation,
+  all final Rust/LLVM/ABI/hot-unload and concurrency acceptance gates.
