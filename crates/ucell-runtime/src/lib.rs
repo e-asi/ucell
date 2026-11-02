@@ -463,6 +463,17 @@ impl<M: Send + 'static> ActorRef<M> {
             stop_reason: state.stop_reason,
         }
     }
+    /// Best-effort mailbox headroom for adaptive batching/backpressure.
+    /// This is NOT a reservation: other senders may fill the mailbox
+    /// immediately after the query. The definitive check happens in
+    /// try_send/try_send_batch under the mailbox lock.
+    pub fn available_capacity(&self)->usize{
+        if self.scheduler.is_stopped(){return 0;}
+        let state=lock(&self.mailbox.state);
+        if state.closed{0}else{
+            self.mailbox.capacity.saturating_sub(state.messages.len())
+        }
+    }
     /// Explicitly close this Actor's message ingress and discard queued
     /// messages. The already executing handler (if any) is NOT interrupted.
     /// Returns false if another stop path already closed the Actor.
@@ -664,6 +675,31 @@ mod tests {
         until(||actor.status().processed==32);
         assert_eq!(actor.status().pending,0);
         runtime.shutdown();
+    }
+    #[test]
+    fn available_capacity_is_bounded_and_not_a_reservation(){
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let (started_tx,started_rx)=mpsc::channel();
+        let (resume_tx,resume_rx)=mpsc::channel();
+        let actor=runtime.spawn(3,move |_:u64,_|{
+            started_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+            ActorDecision::Continue
+        }).unwrap();
+        assert_eq!(actor.available_capacity(),3);
+        actor.try_send(1).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(actor.available_capacity(),3);
+        actor.try_send_batch(vec![2,3]).unwrap();
+        assert_eq!(actor.available_capacity(),1);
+        actor.try_send(4).unwrap();
+        assert_eq!(actor.available_capacity(),0);
+        assert_eq!(actor.try_send(5),Err(SendError::Full(5)));
+        assert!(actor.close());
+        assert_eq!(actor.available_capacity(),0);
+        resume_tx.send(()).unwrap();
+        runtime.shutdown();
+        assert_eq!(actor.available_capacity(),0);
     }
     #[test]
     fn batch_admission_full_is_atomic_and_preserves_original_messages(){
