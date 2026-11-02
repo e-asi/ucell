@@ -392,6 +392,28 @@ mod tests{
   ));
  }
  #[test]
+ fn direct_tagged_constructor_match_emits_native_branch_and_extract(){
+  let source=r#"
+   fn selected()->Option<i64>{
+    match Some(5){
+     Some(n)=>{return Some(n+1);},
+     None=>{return None();}
+    }
+   }
+   fn rejected()->Result<i64,bool>{
+    match Err(true){
+     Ok(n)=>{return Ok(n);},
+     Err(flag)=>{return Err(flag);}
+    }
+   }
+  "#;
+  let ir=emit_ir(&parse(source).unwrap()).unwrap();
+  assert!(ir.contains("define { i8, i64 } @ucell_selected"));
+  assert!(ir.contains("define { i8, i64 } @ucell_rejected"));
+  assert!(ir.contains("icmp eq i8"));
+  assert!(ir.contains("br i1"));
+ }
+ #[test]
  fn option_and_result_match_lower_to_tag_branches_and_payload_extract(){
   let source=
    "fn choose(x:Option<i64>)->Option<i64>{ \
