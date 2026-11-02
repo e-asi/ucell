@@ -301,9 +301,21 @@ impl Writer{
    }
   }
   self.line("br label %bb0");
+  // Phi nodes in loop headers reference a later-emitted backedge.
+  // Defer their textual incoming-label resolution until all LLVM
+  // predecessor tails have been recorded by the full function pass.
+  let mut pending=Vec::<(usize,Reg,Vec<(Block,Reg)>)>::new();
   for (i,block) in function.blocks.iter().enumerate(){
    self.label(format!("bb{i}"));
-   for op in &block.operations{self.operation(function,op,all)?;}
+   for op in &block.operations{
+    if let Op::Phi{dest,sources}=op{
+     let line=self.lines.len();
+     self.lines.push(String::new());
+     pending.push((line,*dest,sources.clone()));
+    }else{
+     self.operation(function,op,all)?;
+    }
+   }
    // Capture the final LLVM label after zero or more overflow/tag
    // safety splits, BEFORE emitting the MIR terminator from it.
    let actual_tail=self.current_label.clone();
@@ -320,6 +332,19 @@ impl Writer{
     )),
    }
    self.block_tails.insert(i,actual_tail);
+  }
+  for (line,dest,sources) in pending{
+   let kind=*function.kinds.get(dest.0).ok_or_else(||
+    CodegenError("invalid LLVM Phi destination kind".into())
+   )?;
+   let incoming=sources.iter().map(|(block,source)|{
+    let label=self.block_tails.get(&block.0).ok_or_else(||
+     CodegenError("missing loop Phi predecessor LLVM tail".into())
+    )?;
+    Ok(format!("[ {}, %{} ]",reg(*source),label))
+   }).collect::<Result<Vec<_>>>()?.join(", ");
+   self.lines[line]=format!("  {} = phi {} {incoming}",
+    reg(dest),kind_ty(kind));
   }
   self.lines.push("}".into());
   Ok(())
@@ -679,6 +704,42 @@ mod tests{
   assert!(body.contains(" = phi i1 [ "));
   assert!(body.contains("call { i8, i1 } @ucell_predicate()"));
   assert!(body.matches("ret { i8, i1 }").count()>=2);
+ }
+ #[test]
+ fn while_loop_llvm_phi_resolves_forward_referenced_backedge(){
+  let ast=parse(r#"
+   fn main()->Option<i64>{
+    let i:i64=0;
+    let result:Option<i64>=None();
+    while i<4{
+     i+=1;
+     result=Some(i);
+    }
+    return result;
+   }
+  "#).unwrap();
+  let ir=emit_ir(&ast).unwrap();
+  assert!(ir.contains(" = phi i64 [ "));
+  assert!(ir.contains(" = phi { i8, i64 } [ "));
+  let phis=ir.lines().filter(|line|line.contains(" = phi ")).collect::<Vec<_>>();
+  assert_eq!(phis.len(),2);
+  assert!(phis.iter().all(|line|line.contains("%bb0")&&
+   line.contains("%tagok")),"{phis:?}");
+  assert!(!ir.contains("UCELL_PENDING"));
+ }
+ #[test]
+ fn while_loop_with_short_circuit_condition_has_backedge_phi(){
+  let ast=parse(r#"
+   fn active(i:i64)->bool{return i<4;}
+   fn main()->i64{
+    let i:i64=0;
+    while (i<3)&&active(i){i+=1;}
+    return i;
+   }
+  "#).unwrap();
+  let ir=emit_ir(&ast).unwrap();
+  assert!(ir.contains(" = phi i64 [ "));
+  assert!(ir.contains(" = phi i1 [ "));
  }
  #[test]
  fn phi_uses_real_llvm_predecessor_after_checked_arithmetic_split(){
