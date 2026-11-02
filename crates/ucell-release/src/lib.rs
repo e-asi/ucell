@@ -897,6 +897,64 @@ mod tests{
  use std::sync::atomic::{AtomicBool,Ordering};
  use ucell_schema::{Field,Kind};
  #[test]
+ fn release_accepts_only_signed_and_handler_bound_post_await_patch(){
+  use ucell_schema::{FieldPatch,PatchOp,PatchInput};
+  use ucell_arb::{Bundle,Entry,sign};
+  let signer=ed25519_dalek::SigningKey::from_bytes(&[66;32]);
+  let trust=HashMap::from([("local".into(),signer.verifying_key())]);
+  let schema=Schema{type_id:66,version:2,fields:vec![
+   Field{id:1,name:"gold".into(),kind:Kind::U64,
+    default:Some(Value::U64(0))}
+  ]};
+  let contract=AsyncActorSnapshotContract{
+   actor_type_id:66,schema_version:2,message_id:9,
+   qualified_handler:"Bank.Add".into(),
+   state_fields:vec![(1,Kind::U64)],
+   argument_types:vec![Kind::U64],
+  };
+  let signed_contract=contract.encode().unwrap();
+  let patch=AsyncStatePatchPlan{
+   actor_type_id:66,schema_version:2,message_id:9,
+   result_kind:Kind::U64,changes:vec![FieldPatch{
+    id:1,op:PatchOp::Add,input:PatchInput::AsyncResult
+   }]
+  };
+  let signed_patch=patch.encode(&schema).unwrap();
+  let bundle=|include_contract:bool,patch_bytes:Vec<u8>|{
+   let mut entries=BTreeMap::new();
+   if include_contract{
+    entries.insert("metadata/actor-async-contract.bin".into(),
+     Entry{kind:2,bytes:signed_contract.clone()});
+   }
+   entries.insert("metadata/actor-async-patch.bin".into(),
+    Entry{kind:2,bytes:patch_bytes});
+   Bundle{
+    manifest:b"test=patch".to_vec(),
+    target:"x86_64-unknown-linux-gnu".into(),abi_major:1,entries
+   }
+  };
+  let bytes=sign(&bundle(true,signed_patch.clone()),&signer,"local",1)
+   .unwrap();
+  let verified=verify(&bytes,&trust,0).unwrap();
+  assert_eq!(
+   verified_async_state_patch(&verified,&schema,Some(&signed_contract))
+    .unwrap().unwrap(),signed_patch
+  );
+  // A handler ID not bound by the SAME signed Actor manifest is
+  // refused even when its patch bytes are otherwise canonical.
+  let mut wrong=patch.clone();wrong.message_id=10;
+  let bytes=sign(&bundle(true,wrong.encode(&schema).unwrap()),
+   &signer,"local",1).unwrap();
+  let verified=verify(&bytes,&trust,0).unwrap();
+  assert!(verified_async_state_patch(&verified,&schema,
+   Some(&signed_contract)).is_err());
+  // A valid signature without the signed async Handler directory
+  // cannot authorize state mutation.
+  let bytes=sign(&bundle(false,signed_patch),&signer,"local",1).unwrap();
+  let verified=verify(&bytes,&trust,0).unwrap();
+  assert!(verified_async_state_patch(&verified,&schema,None).is_err());
+ }
+ #[test]
  fn retirement_never_runs_guest_handler_destructor_under_release_mutex(){
   struct Reenter{
    state:std::sync::Weak<Mutex<State>>,
