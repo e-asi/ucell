@@ -11,10 +11,11 @@ use ucell_async_vm::AwaitRequest;
 use ucell_effects_executor::EffectHandle;
 use ucell_runtime::Runtime;
 use ucell_timer::TimerService;
-use ucell_wire::WireEnvelope;
+use ucell_wire::{WireEnvelope,WireResponse};
 use super::{
  ActorRoutePump,RoutedActorRef,
  DurableWireGate,WireGateAdmission,WireGateError,DispatchedWireIntent,
+ ExistingWireRequest,ReconciliationContext,ReconcileError,
  Error,
 };
 
@@ -77,14 +78,45 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
   Ok(Self{actor,gate,pump,dispatched:HashMap::new()})
  }
  pub fn active(&self)->usize{self.pump.active()}
+ /// An authoritative Provider result may settle an uncertain request
+ /// only after the original Host request is no longer in flight.
+ /// The verifier must validate external evidence for this exact
+ /// Actor identity, release, request and effect idempotency key.
+ pub fn reconcile_with<E>(
+  &self,wire:&WireEnvelope,response:&WireResponse,evidence:&[u8],
+  verify:impl FnOnce(&ReconciliationContext,&[u8],&WireResponse)->Result<(),E>
+ )->Result<Vec<u8>,ReconcileError<E>>{
+  if self.pump.contains_request(wire.request_id)||
+     self.dispatched.contains_key(&wire.request_id){
+   return Err(ReconcileError::Active);
+  }
+  self.gate.reconcile_with(wire,response,evidence,verify)
+ }
  pub fn pending_reconciliation(&self)->Vec<ucell_inbox::RequestKey>{
   self.gate.pending_reconciliation()
  }
  pub fn send_wire(
   &mut self,wire:WireEnvelope
  )->Result<DurableIngress,DurableIngressReject>{
-  // Saturation occurs BEFORE a journal intent. Therefore the Host
-  // may safely retry Full; no guest/effect dispatch was attempted.
+  // A known committed response or uncertain request consumes NO Actor
+  // admission credit and needs NO current signed native CodeImage.
+  // Replaying exact committed bytes remains possible during an upgrade
+  // or while the execution queue is saturated. The Host MUST already
+  // have authenticated/authorized the stable Actor identity.
+  let existing=self.gate.lookup_existing(&wire).map_err(|e|
+   DurableIngressReject{
+    reason:DurableIngressError::Journal(e),original:wire.clone()
+   }
+  )?;
+  match existing{
+   Some(ExistingWireRequest::Committed{packet,..})=>
+    return Ok(DurableIngress::Replay(packet)),
+   Some(ExistingWireRequest::Uncertain{..})=>
+    return Ok(DurableIngress::Uncertain),
+   Some(ExistingWireRequest::Prepared{..})|None=>{}
+  }
+  // A new/Prepared request still needs Actor capacity BEFORE any
+  // irreversible intent fsync. Only then inspect live release/schema.
   if self.pump.is_full(){
    return Err(DurableIngressReject{
     reason:DurableIngressError::Full,original:wire
@@ -160,11 +192,8 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
  pub fn send_packet(
   &mut self,packet:Vec<u8>
  )->Result<DurableIngress,DurablePacketReject>{
-  if self.pump.is_full(){
-   return Err(DurablePacketReject{
-    reason:DurableIngressError::Full,original:packet
-   });
-  }
+  // Decode before checking saturation: committed responses are always
+  // replayable without taking a capacity slot.
   let wire=ucell_wire::decode(&packet).map_err(|e|
    DurablePacketReject{
     reason:DurableIngressError::Wire(e),
@@ -263,7 +292,7 @@ mod tests{
   let mut pump=DurableActorRoutePump::new(
    releases.bind_actor(&actor),gate,&runtime,
    worker.handle(),Arc::new(TimerService::start(4)),|_,_|{},
-   4,Duration::from_secs(10),4,8
+   1,Duration::from_secs(10),4,8
   ).unwrap();
   let wire=WireEnvelope{
    actor_type_id:81,schema_version:1,handler_id:2,
@@ -297,9 +326,22 @@ mod tests{
   assert_eq!(error.original,unknown);
   assert!(pump.pending_reconciliation().is_empty(),
    "invalid wire schema must not create IntentLogged journal entry");
-  let replay=pump.send_wire(wire).unwrap();
+  // Replay does not require spare execution capacity, nor may it
+  // cause a second Guest dispatch. The new in-flight entry still
+  // consumes the only available slot.
+  let pending=WireEnvelope{request_id:910,..wire.clone()};
+  assert!(matches!(pump.send_wire(pending).unwrap(),DurableIngress::Admitted));
+  assert_eq!(pump.active(),1);
+  let replay=pump.send_wire(wire.clone()).unwrap();
   let DurableIngress::Replay(bytes)=replay else{panic!("not replayed");};
   assert_eq!(bytes,committed);
+  let blocked=WireEnvelope{request_id:911,..wire.clone()};
+  assert!(matches!(pump.send_wire(blocked).err().unwrap().reason,
+   DurableIngressError::Full));
+  let packet_replay=ucell_wire::encode(&wire).unwrap();
+  let DurableIngress::Replay(raw)=pump.send_packet(packet_replay).unwrap()
+   else{panic!("packet replay lost while full");};
+  assert_eq!(raw,committed);
   let decoded=ucell_wire::response::decode(&bytes).unwrap();
   assert_eq!(decoded.status,ResponseStatus::Ok);
   assert_eq!(decoded.value,Value::U64(101));
