@@ -607,6 +607,9 @@ pub fn lower_function(function:&Function)->Result<MirFunction>{
 /// Resolve exact scalar signatures FIRST, then lower typed cross-
 /// function calls without guessing the callee's LLVM calling ABI.
 pub fn lower_functions(program:&Program)->Result<Vec<MirFunction>>{
+ if !program.imports.is_empty(){
+  return fail("unresolved imports: link project modules before MIR/LLVM");
+ }
  let expanded=monomorphize::specialize(program)
   .map_err(|e|Error{message:e.0})?;
  let program=&expanded;
@@ -668,6 +671,13 @@ pub fn verify(function:&MirFunction)->Result<()>{
 mod tests{
  use super::*;
  use ucellc_parser::{parse,Item};
+ #[test]
+ fn unresolved_imports_are_not_silently_ignored_by_native_backend(){
+  let ast=ucellc_parser::parse(
+   "module app.main; import app.math; fn main()->i64{return 0;}"
+  ).unwrap();
+  assert!(lower_functions(&ast).is_err());
+ }
  #[test]
  fn scalar_match_uses_typed_branch_chain_and_exhaustive_fallback(){
   let ast=parse("fn choose(n:i64)->i64 { match n { -1 => { return 7; }, 0 => { return 8; }, _ => { return 9; } } }").unwrap();
