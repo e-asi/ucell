@@ -274,15 +274,23 @@ pub struct VersionedCell {
 impl VersionedCell {
     pub fn new(code: Arc<CodeImage>, schema: Schema, state: Value) -> Result<Self, UpgradeError> {
         if code.state_schema != schema.version { return Err(UpgradeError::WrongVersion); }
-        schema.validate(&state)?;
+        // Host state always has a materialized canonical representation:
+        // optional defaults must not remain logically absent in RAM.
+        let state=schema.materialize(&state)?;
         Ok(Self {
             inner: Mutex::new(Inner { code, schema, state, revision: 0 }),
             identity: Arc::new(()),
         })
     }
     pub fn snapshot(&self) -> Result<(u64, Vec<u8>), UpgradeError> {
-        let inner = lock(&self.inner);
-        Ok((inner.code.version, encode(&inner.state)?))
+        // Clone canonical state while holding the Actor mutex, but do
+        // potentially costly recursive wire encoding OUTSIDE the lock.
+        // Version and data are captured in the same critical section.
+        let (version,value)={
+            let inner=lock(&self.inner);
+            (inner.code.version,inner.state.clone())
+        };
+        Ok((version,encode(&value)?))
     }
     pub fn version(&self) -> u64 { lock(&self.inner).code.version }
     pub fn revision(&self) -> u64 { lock(&self.inner).revision }
@@ -377,6 +385,48 @@ impl VersionedCell {
         drop(previous);
         drop(pin);
         Ok(result)
+    }
+
+    /// Optional optimistic Actor turn. Unlike dispatch(), user code
+    /// executes without the Actor state lock and may safely query its
+    /// own version/checkpoint; the tradeoff is StateConflict if another
+    /// handler or migration published an updated revision first.
+    ///
+    /// This method NEVER retries side-effecting user code. Only use it
+    /// when the caller understands that external effects are not undone.
+    /// The original CodeImage remains pinned across the callback.
+    pub fn dispatch_optimistic<R,F>(&self,handler:F)->Result<R,UpgradeError>
+    where F:FnOnce(&mut Value)->Result<R,UpgradeError>{
+        let original=self.checkpoint();
+        if original.revision==u64::MAX{
+            return Err(UpgradeError::RevisionExhausted);
+        }
+        let mut next=original.state.clone();
+        let outcome=catch_unwind(AssertUnwindSafe(||handler(&mut next)));
+        let value=match outcome{
+            Err(payload)=>{
+                drop(next);
+                drop(payload);
+                return Err(UpgradeError::HandlerPanicked);
+            }
+            Ok(Err(error))=>return Err(error),
+            Ok(Ok(value))=>value,
+        };
+        original.schema.validate(&next)?;
+        let mut inner=lock(&self.inner);
+        if inner.revision!=original.revision||
+           inner.code.version!=original.code.version||
+           inner.code.release_id!=original.code.release_id||
+           inner.schema!=original.schema{
+            drop(inner);
+            drop(value); // User Drop callbacks cannot execute under cell lock.
+            return Err(UpgradeError::StateConflict);
+        }
+        let old=std::mem::replace(&mut inner.state,next);
+        inner.revision+=1;
+        drop(inner);
+        drop(old);
+        Ok(value)
     }
 
     /// Adapter may be user-supplied but must be side-effect-free. Panics are
@@ -920,6 +970,64 @@ mod tests {
             ]))),
         ).unwrap();
         assert_eq!(cell.version(), 2);
+    }
+    #[test]
+    fn new_actor_state_materializes_missing_defaulted_schema_fields(){
+        let s=schema(2);
+        let cell=VersionedCell::new(Arc::new(CodeImage::new(2,[2;32],2,())),
+            s,Value::Record(BTreeMap::from([(1,Value::I64(4))]))).unwrap();
+        assert_eq!(decode(&cell.snapshot().unwrap().1).unwrap(),
+            Value::Record(BTreeMap::from([
+                (1,Value::I64(4)),(2,Value::U64(100))
+            ])));
+    }
+    #[test]
+    fn optimistic_dispatch_allows_reentrant_read_and_commits_once(){
+        let cell=VersionedCell::new(
+            Arc::new(CodeImage::new(1,[1;32],1,())),schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(4))]))
+        ).unwrap();
+        let result=cell.dispatch_optimistic(|state|{
+            assert_eq!(cell.version(),1);
+            assert_eq!(cell.revision(),0);
+            assert_eq!(cell.checkpoint().version(),1);
+            let Value::Record(fields)=state else{panic!("record")};
+            fields.insert(1,Value::I64(7));
+            Ok(17)
+        });
+        assert_eq!(result,Ok(17));
+        assert_eq!(cell.revision(),1);
+        assert_eq!(decode(&cell.snapshot().unwrap().1).unwrap(),
+            Value::Record(BTreeMap::from([(1,Value::I64(7))])));
+    }
+    #[test]
+    fn optimistic_dispatch_rejects_concurrent_update_without_overwriting_it(){
+        use std::sync::mpsc;
+        let cell=Arc::new(VersionedCell::new(
+            Arc::new(CodeImage::new(1,[1;32],1,())),schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(4))]))
+        ).unwrap());
+        let (started_tx,started_rx)=mpsc::channel();
+        let (resume_tx,resume_rx)=mpsc::channel();
+        let capture=Arc::clone(&cell);
+        let worker=std::thread::spawn(move||capture.dispatch_optimistic(|state|{
+            started_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+            let Value::Record(fields)=state else{panic!("record")};
+            fields.insert(1,Value::I64(40));
+            Ok(())
+        }));
+        started_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        cell.dispatch(|state|{
+            let Value::Record(fields)=state else{panic!("record")};
+            fields.insert(1,Value::I64(5));
+            Ok(())
+        }).unwrap();
+        resume_tx.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(),Err(UpgradeError::StateConflict));
+        assert_eq!(cell.revision(),1);
+        assert_eq!(decode(&cell.snapshot().unwrap().1).unwrap(),
+            Value::Record(BTreeMap::from([(1,Value::I64(5))])));
     }
     #[test]
     fn dispatch_panic_payload_destructor_may_query_actor_after_lock_release() {
