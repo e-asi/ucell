@@ -393,6 +393,38 @@ impl SegmentAuthority for PgAuthority{
   ).map_err(db)?;
   if rows==1{Ok(())}else{Err(Error::Fenced)}
  }
+ fn publish_reconciled_tail(
+  &self,owner:OwnerEpoch,generation:u64,
+  expected:JournalHead,updated:JournalHead,records:usize
+ )->Result<(),Error>{
+  owner.validate()?;
+  if generation==0||records<2||
+     records>ucell_inbox::tail_recovery::MAX_REVIEW_RECORDS||
+     expected.sequence.checked_add(
+      u64::try_from(records).map_err(|_|Error::Capacity)?
+     )!=Some(updated.sequence)||
+     updated.tip==[0;32]{return Err(Error::Fenced);}
+  let (id,inc)=identity(owner.actor)?;
+  let epoch=owner.epoch.to_le_bytes().to_vec();
+  let token=owner.token.to_le_bytes().to_vec();
+  let generation=generation.to_le_bytes().to_vec();
+  let before_seq=expected.sequence.to_le_bytes().to_vec();
+  let before_tip=expected.tip.to_vec();
+  let next_seq=updated.sequence.to_le_bytes().to_vec();
+  let next_tip=updated.tip.to_vec();
+  let changed=lock(&self.client).execute(
+   "UPDATE ucell_actor_authority
+    SET exact_sequence=$8,exact_tip=$9,min_sequence=$8
+    WHERE actor_id=$1 AND incarnation=$2
+      AND owner_epoch=$3 AND owner_token=$4
+      AND lease_until>clock_timestamp()
+      AND generation=$5
+      AND exact_sequence=$6 AND exact_tip=$7",
+   &[&id,&inc,&epoch,&token,&generation,&before_seq,&before_tip,
+     &next_seq,&next_tip]
+  ).map_err(db)?;
+  if changed==1{Ok(())}else{Err(Error::Fenced)}
+ }
  fn publish_head(
   &self,owner:OwnerEpoch,generation:u64,
   expected:JournalHead,updated:JournalHead
