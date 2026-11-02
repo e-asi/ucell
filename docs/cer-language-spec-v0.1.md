@@ -1,0 +1,243 @@
+# ucell `.cer` language specification — v0.1 working profile
+
+**Status:** proposed language baseline + source-implemented subset. NOT a frozen
+language standard. Branch `feature/runtime-s0`. No compilation, source tests,
+CI or target validation has been run. Parent design authority:
+`ucell_新编程语言_技术设计与开发计划书_v2.2.md` §4–5, §6.8, §22.
+A grammar rule in this document is not a claim that full code generation,
+effect safety, schema compatibility or hot-upgrade acceptance has passed.
+
+## 1. Design constraints
+
+- UTF-8 source in `.cer`, `ucellc` compiler, immutable code-release
+  publication inside a signed `.arb` bundle.
+- Strong static typing; explicitly typed public ABI, local inference.
+  `i64/u64/bool` form the native scalar compiler bootstrap profile.
+- Default no implicit null, use `Option<T>`; `Result<T,E>` and `?`
+  are **target-language** error-handling constructs, not yet supported
+  end-to-end by current parser/codegen.
+- Actor owns private mutable state; one active state handler per Actor.
+  Async Actor suspension is NOT implicit concurrent state reentrancy.
+- All Wire/State schemas use explicit stable numeric field/message
+  identities; source member names are not transport identities.
+- Hot update executes at an Actor quiescent boundary and retains old
+  CodeImage while native continuations/callbacks still reference it.
+- Local `send` means bounded queue admission, NOT completion; `call`
+  must use correlated completion, cancellation requests and a timeout.
+- All external Effects can be uncertain after crash; no implicit
+  exactly-once or automatic replay of irreversible native calls.
+
+## 2. Lexical and module syntax (implemented source subset)
+
+Identifiers are Unicode alphabetic or underscore followed by
+Unicode alphanumeric or underscore (exact normalization policy remains
+unfrozen). UTF-8 is required; byte spans are retained in diagnostics.
+Supports nested `/* ... */`, line `// ...`, decimal and `0x` integers
+within currently parsed signed i64, double-quoted strings with
+`\\n`, `\\r`, `\\t`, `\\0`, `\\\"`, `\\\\`.
+
+```cer
+module game.world.player;
+
+pub fn square(n: i64) -> i64 {
+    return n * n;
+}
+```
+
+`module` is optional in the bootstrap parser. Dotted paths are
+parsed as a single AST `String`; package imports and linking remain
+open. The source lexer accepts a larger operator vocabulary than the
+current compiler can lower; lexing an operator does not make it legal
+in every context.
+
+### Core subset EBNF (informative, as implemented)
+
+```ebnf
+program        = ["module", ident, {"." , ident}, ";"], { item } ;
+item           = {"@" attribute}, ["pub"], ["async"], "fn", fn_decl
+               | {"@" attribute}, ["pub"], "actor", actor_decl ;
+fn_decl        = ident, "(", [params], ")", ["->", type], block ;
+actor_decl     = ident, ["(", [params], ")"], "{",
+                   { state_decl | handler_decl | upgrade_decl }, "}" ;
+handler_decl   = ["async"], "on", ["@", "id", "(", uint32, ")"],
+                 ident, ["(", [params], ")"], ["->", type], block ;
+state_decl     = "state", "{",
+                 { ["@", "id", "(", uint32, ")"],
+                   ident, ":", type, "=", expr, [","|";"] }, "}" ;
+upgrade_decl   = "upgrade", "from", uint32, "to", uint32,
+                 "(", ident, ":", type, ")",
+                 ["->", type], block ;
+params         = ident, ":", type, {",", ident, ":", type} ;
+type           = ident, {"::", ident}, ["<", type, {",", type}, ">"] ;
+block          = "{", {stmt}, "}" ;
+stmt           = "let", ident, [":",type], "=", expr, ";"
+               | "return", [expr], ";"
+               | "if", expr, block, ["else", (block | stmt)]
+               | "while", expr, block
+               | "match", expr, "{", match_arm, {",",match_arm},
+                   [","], "}", [";"]
+               | block
+               | expr, [";"] ;
+match_arm      = match_pattern, "=>", block ;
+match_pattern  = "_" | "true" | "false" | ["-"], integer ;
+```
+
+This describes the bootstrap recursive-descent parser, NOT the final
+language's full `struct/enum/match` expression grammar. Attributes
+outside handler `@id` and state `@id` are currently consumed but not
+fully semantically enforced; do not treat `@state_version` as frozen
+metadata yet.
+
+### Expression precedence
+
+Highest to lowest: call/member access; unary `-`, `!`, `&` and
+prefix `await`; multiplication/division/remainder; addition/subtraction;
+integer comparisons; equality; `&&`; `||`; assignment and
+`+=`, `-=`, `*=`, `/=` (right associative). Parentheses group.
+`&&` and `||` must short-circuit; evaluation order is left-to-right.
+The scalar backend uses checked integer arithmetic and explicit
+control-flow budget markers in loops. There is no general GC contract
+or safe stack preemption of arbitrary native synchronous calls.
+
+## 3. `match` control flow: newly implemented *statement* core
+
+This release profile adds a deliberately narrow, executable
+`match` **statement** for `bool`, `i64`, `u64` scrutinees.
+It is NOT yet the full ADT destructuring, guard or value-producing
+`match` expression shown in the long-term design plan.
+
+```cer
+module example;
+
+fn status(code: i64) -> i64 {
+    match code {
+        0 => { return 200; },
+        1 => { return 404; },
+        _ => { return 500; },
+    }
+}
+
+fn enabled(flag: bool) -> i64 {
+    match flag {
+        true => { return 1; },
+        false => { return 0; }
+    }
+}
+```
+
+**Normative provisional rules for the scalar core:**
+
+1. The scrutinee evaluates **once**. Comparisons occur in source
+   order. An arm body runs only if its pattern matches.
+2. Patterns are literal `bool`, signed-i64-range integer, or
+   wildcard `_` only. An `u64` scrutinee cannot match negative
+   integer literals. Full `u64` literal range support is still open.
+3. Duplicate patterns, an arm after `_`, and type-incompatible
+   patterns must be compile errors (`UnreachablePattern`,
+   `PatternTypeMismatch`).
+4. Exhaustiveness is mandatory. `bool` may cover both values
+   without `_`; integer matches currently require a trailing
+   wildcard even if the author lists many literals
+   (`NonExhaustiveMatch`).
+5. Every arm has its own lexical block and local bindings. Move/borrow
+   analysis must conservatively merge the possible post-arm states.
+6. `await` and upgrade Effects inside ANY arm must be scanned under
+   the enclosing async/sync/migration restrictions.
+7. MIR lowering must produce explicit typed equality and branches;
+   unmatched edges of exhaustive boolean patterns cannot silently
+   fall through, and every MIR basic block must end in a terminator.
+8. Boolean and integer literal match support in native Actor handlers
+   must use canonical state values, not raw native state pointers.
+   This is still subject to the Actor state ticket and CodeImage pin
+   contracts.
+
+**Negative examples (expected diagnostic):**
+
+```cer
+fn missing(n: i64) {           // NonExhaustiveMatch
+    match n { 1 => { return; } }
+}
+fn repeated(b: bool) {        // UnreachablePattern
+    match b {
+        true => { return; },
+        true => { return; },
+        _ => { return; },
+    }
+}
+fn wrong(n: u64) {            // PatternTypeMismatch
+    match n {
+        -1 => { return; },
+        _ => { return; },
+    }
+}
+```
+
+## 4. Actor and upgrade source profile
+
+```cer
+module game;
+
+actor Counter {
+    state {
+        @id(1) count: u64 = 0,
+        @id(2) active: bool = true
+    }
+
+    on @id(1) Increment(delta: u64) -> u64 {
+        match state.active {
+            true => { state.count += delta; },
+            false => { state.count += 0; },
+        }
+        return state.count;
+    }
+}
+```
+
+The parser understands Actor declarations, handlers and upgrade
+transitions. The current native core has narrower limits: synchronous
+scalar state/parameters, no unverified FFI calls, and no general
+Actor constructor arguments. Actor async continuations, provider
+Effects, and state migrations have separate incomplete pipelines.
+The reference form `on AddGold(...) -> Result<...>` is still a
+**design example**, not the above scalar bootstrap feature.
+
+## 5. Reserved design, not yet frozen or generally compiled
+
+- Value-producing `match`, `enum` variant and `struct` declarations,
+  destructuring patterns, guarded matches and exhaustive ADT matching.
+- `let mut` / `var` mutable binding rules, const, closures, generic
+  constraints, traits, dynamic dispatch, `Option`, `Result`, `?`.
+- `spawn Player(...)`, `player.send Message`,
+  `player.call Message(...).await?`, timeout, selector `receive`,
+  supervision tree declarations and structured `scope` API.
+- `upgrade from ...` effects, committed state migration ABI,
+  schema-version enforcement and cross-release continuation safety.
+- Backend-independent lifetime semantics for borrows, allocations,
+  drop glue, migration and async cancellation.
+- Full import resolution, module/name visibility, overload rules,
+  `String`/container runtime behavior and stable public ABI.
+
+Syntax choices from the v2.2 roadmap should not silently become
+normative just because an AST shape is accepted. Every subsequent
+extension needs parser/HIR/effect/ownership/MIR/codegen coverage or
+an explicit unsupported diagnostic at a known compiler phase.
+
+## 6. Acceptance plan (not yet executed)
+
+- Tokenizer: UTF-8 modules, malformed UTF-8 source, unterminated
+  comments/strings, malformed pattern literal and integer overflow.
+- Parser: dotted modules, nested matches, trailing commas, invalid
+  arrows, invalid patterns, empty matches.
+- HIR: pattern/scrutinee type compatibility, exhaustive bool and
+  integer fallback, duplicates, unreachable arms.
+- Ownership/effects: temporary borrows and moves in each branch,
+  forbidding async suspension in synchronous/upgrade branches.
+- MIR: one scrutinee evaluation, correct left-to-right tests,
+  fail-closed unmatched edge, proper return/join terminators.
+- LLVM: typed `icmp eq`, branch target correctness, native Actor
+  payload rewrite before emitting signed guest core.
+- Functional: boundary and random input agreement with reference
+  interpreter, cross-platform ABI and hot-upgrade stress test.
+
+All validations remain OPEN until actual builds, tests, fuzz and
+runtime soak are executed at the user's final acceptance gate.
