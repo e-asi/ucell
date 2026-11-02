@@ -458,7 +458,13 @@ impl Lower<'_>{
       self.current=no_end;
      }
     }
-    Statement::Block(inner)=>self.statements(inner)?,
+    Statement::Block(inner)=>{
+     let outer=self.locals.clone();
+     self.statements(inner)?;
+     // A lexical block may return/propagate early, but never
+     // exports a local binding into its parent scope.
+     self.locals=outer;
+    }
     _=>return fail("tagged MIR only supports typed let, return and exhaustive if"),
    }
   }
@@ -764,6 +770,11 @@ mod tests{
   let funcs=lower(&ucellc_parser::parse(source).unwrap()).unwrap();
   assert!(funcs[0].blocks.iter().any(|b|
    matches!(b.exit,Some(Exit::Jump(_)))));
+ }
+ #[test]
+ fn lexical_block_local_does_not_escape_into_function_return(){
+  let src="fn main()->Option<i64>{{let x:i64=7;}return Some(x);}";
+  assert!(lower(&ucellc_parser::parse(src).unwrap()).is_err());
  }
  #[test]
  fn tagged_branch_local_must_not_escape_join(){
