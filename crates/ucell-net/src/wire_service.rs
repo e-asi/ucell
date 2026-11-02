@@ -547,4 +547,51 @@ mod tests{
   assert!(report.connections<=1);
   server.shutdown();
  }
+ #[test]
+ fn host_routed_inbox_preserves_request_fifo_across_full_queue(){
+  use std::time::Instant;
+  use crate::routed_inbox::RoutedWireInbox;
+  let runtime=Runtime::new(2,8).unwrap();
+  let inbox=Arc::new(RoutedWireInbox::new(1,ucell_wire::MAX_FRAME).unwrap());
+  let mut server=ActorWireServer::bind_routed_inbox(
+   &runtime,"127.0.0.1:0",Arc::clone(&inbox),
+   InboundLimits{
+    max_read_chunk:4096,retry_interval:Duration::from_millis(5),
+    ..InboundLimits::default()
+   }
+  ).unwrap();
+  let mut client=TcpStream::connect(server.local_addr()).unwrap();
+  let mut packet=Vec::new();
+  for id in [3001u128,3002]{
+   let wire=WireEnvelope{
+    actor_type_id:91,schema_version:1,handler_id:10,request_id:id,
+    arguments:Value::Record(BTreeMap::from([(1,Value::U64(id as u64))])),
+   };
+   packet.extend_from_slice(&wire_frames::encode(&wire).unwrap());
+  }
+  client.write_all(&packet).unwrap();
+  let deadline=Instant::now()+Duration::from_secs(3);
+  while inbox.active()!=1{
+   assert!(Instant::now()<deadline,"first message did not reach inbox");
+   std::thread::yield_now();
+  }
+  assert!(inbox.queued_bytes()>0);
+  let first=inbox.pop().expect("first request");
+  assert_eq!(first.envelope.request_id,3001);
+  assert_eq!(first.reply_port.request_id(),3001);
+  // Popping the first request wakes the shared ingress retry worker.
+  // It MUST preserve the second request; no handler/drop-on-full.
+  while inbox.active()!=1{
+   assert!(Instant::now()<deadline,"pending read never resumed");
+   std::thread::yield_now();
+  }
+  let second=inbox.pop().expect("second request");
+  assert_eq!(second.envelope.request_id,3002);
+  assert_eq!(second.reply_port.request_id(),3002);
+  assert_eq!(inbox.queued_bytes(),0);
+  server.shutdown();
+  assert!(inbox.is_closed());
+  assert!(inbox.pop().is_none());
+ }
+
 }
