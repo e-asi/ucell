@@ -22,7 +22,7 @@ const RECORD:usize=16+8+16+32+32+1+4+4;
 fn canonical(input:&[u8],require_record:bool)->bool{
  if input.len()>MAX_PAYLOAD{return false;}
  let Ok(value)=ucell_schema::decode(input) else{return false;};
- if require_record&&!matches!(value,ucell_schema::Value::Record(_)){
+ if require_record&&!matches!(&value,ucell_schema::Value::Record(_)){
   return false;
  }
  matches!(ucell_schema::encode(&value),Ok(bytes) if bytes.as_slice()==input)
