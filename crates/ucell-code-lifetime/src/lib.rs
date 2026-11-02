@@ -31,10 +31,13 @@ impl CodeImage {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum RegistryError { Duplicate, Unknown, RetentionLimit, ActiveChanged }
+pub enum RegistryError { Duplicate, Unknown, RetentionLimit, ActiveChanged, EpochExhausted }
 
 struct RegistryState {
     active: u64,
+    // Monotonically increasing publication generation. Version A -> B -> A
+    // must NOT compare equal to the original A snapshot (ABA defense).
+    epoch: u64,
     entries: BTreeMap<u64, Arc<CodeImage>>,
 }
 pub struct CodeRegistry {
@@ -47,12 +50,20 @@ impl CodeRegistry {
         let version = initial.version;
         Ok(Self { state: Mutex::new(RegistryState {
             active: version,
+            epoch: 0,
             entries: BTreeMap::from([(version, Arc::new(initial))]),
         }), max_versions })
     }
     pub fn active(&self) -> Arc<CodeImage> {
         let state = lock(&self.state);
         Arc::clone(state.entries.get(&state.active).expect("registry active invariant"))
+    }
+    /// Atomically capture the active image and its publication epoch.
+    /// A caller must keep BOTH values for ABA-resistant activation CAS.
+    pub fn snapshot_active(&self)->(Arc<CodeImage>,u64){
+        let state=lock(&self.state);
+        (Arc::clone(state.entries.get(&state.active)
+            .expect("registry active invariant")),state.epoch)
     }
     pub fn pin(&self, version: u64) -> Result<Arc<CodeImage>, RegistryError> {
         lock(&self.state).entries.get(&version).cloned().ok_or(RegistryError::Unknown)
@@ -90,9 +101,11 @@ impl CodeRegistry {
     }
     pub fn activate(&self, version: u64) -> Result<Arc<CodeImage>, RegistryError> {
         let mut state = lock(&self.state);
-        if !state.entries.contains_key(&version) { return Err(RegistryError::Unknown); }
-        state.active = version;
-        Ok(Arc::clone(state.entries.get(&version).expect("checked")))
+        let next=state.entries.get(&version).cloned().ok_or(RegistryError::Unknown)?;
+        let epoch=state.epoch.checked_add(1).ok_or(RegistryError::EpochExhausted)?;
+        state.epoch=epoch;
+        state.active=version;
+        Ok(next)
     }
     /// Compare-and-activate under ONE registry mutex. Callers coordinating
     /// hot upgrades must use this rather than a separate active()/activate()
@@ -104,8 +117,24 @@ impl CodeRegistry {
         let mut state = lock(&self.state);
         if state.active != expected_active { return Err(RegistryError::ActiveChanged); }
         let next = state.entries.get(&version).cloned().ok_or(RegistryError::Unknown)?;
+        state.epoch=state.epoch.checked_add(1).ok_or(RegistryError::EpochExhausted)?;
         state.active = version;
         Ok(next)
+    }
+    /// Compare active version AND epoch under one registry lock.
+    /// Returns the new epoch on successful activation. Use this for
+    /// coordinating staged releases and rollback across publishers.
+    pub fn activate_if_snapshot(&self,expected_active:u64,expected_epoch:u64,
+        version:u64)->Result<(Arc<CodeImage>,u64),RegistryError>{
+        let mut state=lock(&self.state);
+        if state.active!=expected_active || state.epoch!=expected_epoch{
+            return Err(RegistryError::ActiveChanged);
+        }
+        let image=state.entries.get(&version).cloned().ok_or(RegistryError::Unknown)?;
+        let epoch=state.epoch.checked_add(1).ok_or(RegistryError::EpochExhausted)?;
+        state.active=version;
+        state.epoch=epoch;
+        Ok((image,epoch))
     }
     /// Retire one inactive, unpinned image. This is useful after a
     /// release was rejected, without unloading unrelated old versions.
@@ -174,6 +203,26 @@ mod tests {
         registry.stage(image(2)).unwrap();
         drop(registry.activate(2).unwrap());
         assert_eq!(registry.reclaim(),vec![1]);
+    }
+    #[test]
+    fn publication_epoch_detects_aba_even_when_active_version_matches(){
+        let registry=CodeRegistry::new(image(1),3).unwrap();
+        registry.stage(image(2)).unwrap();
+        registry.stage(image(3)).unwrap();
+        let (initial,epoch)=registry.snapshot_active();
+        assert_eq!((initial.version,epoch),(1,0));
+        drop(registry.activate(2).unwrap());
+        drop(registry.activate(1).unwrap());
+        assert!(matches!(
+            registry.activate_if_snapshot(initial.version,epoch,3),
+            Err(RegistryError::ActiveChanged)
+        ));
+        let (current,latest)=registry.snapshot_active();
+        assert_eq!(current.version,1);
+        assert_eq!(latest,2);
+        let (third,new_epoch)=registry.activate_if_snapshot(1,latest,3).unwrap();
+        assert_eq!(third.version,3);
+        assert_eq!(new_epoch,3);
     }
     #[test]
     fn compare_and_activate_never_overwrites_a_newer_default() {
