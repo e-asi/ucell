@@ -485,6 +485,40 @@ mod tests{
  use super::*;
  use ucellc_parser::parse;
  #[test]
+ fn borrower_cannot_escape_a_shorter_lexical_owner_scope(){
+  for source in [
+   r#"fn main(){let source:String="outer";let r=&source;
+      {let temporary:String="short";r=&temporary;}
+      consume(r);}"#,
+   r#"fn main(){let source:String="outer";let r=&source;
+      while true{let temporary:String="short";r=&temporary;break;}
+      consume(r);}"#,
+   r#"fn main(){let source:String="outer";let r=&source;let i:i64=0;
+      while i<3{let temporary:String="short";r=&temporary;i+=1;continue;}
+      consume(r);}"#,
+  ]{
+   let diagnostics=check(&parse(source).unwrap());
+   assert!(diagnostics.iter().any(|d|d.code=="EscapingLocalBorrow"),
+    "dangling local reference must be rejected: {diagnostics:?}");
+  }
+ }
+ #[test]
+ fn reference_to_a_long_lived_owner_can_cross_an_inner_scope(){
+  let src=r#"
+   fn main(){
+    let source:String="stable";
+    let r=&source;
+    {
+     let temporary:String="short";
+     r=&source;
+    }
+    consume(r);
+   }
+  "#;
+  assert!(!check(&parse(src).unwrap()).iter().any(|d|
+   d.code=="EscapingLocalBorrow"));
+ }
+ #[test]
  fn a_value_consumed_in_one_iteration_is_unavailable_in_the_next(){
   for source in [
    r#"fn main(){let value:String="hello";let i:i64=0;
