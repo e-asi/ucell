@@ -140,6 +140,11 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
         })
     }
     pub fn active(&self)->usize{self.inflight.len()}
+    /// True while the original request may still complete asynchronously.
+    /// Do not perform external reconciliation against a live operation.
+    pub fn contains_request(&self,request_id:u128)->bool{
+        self.pending_ids.contains(&request_id)
+    }
     pub fn capacity(&self)->usize{self.capacity}
     pub fn is_full(&self)->bool{self.inflight.len()>=self.capacity}
     pub fn send_wire(&mut self,wire:WireEnvelope)
