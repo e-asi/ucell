@@ -148,6 +148,7 @@ struct MailboxState<M> {
     drain_requested: bool,
     pause_requested: bool,
     paused: bool,
+    pause_epoch:u64,
     exit_published: bool,
     // Exit must await all native destructor/drop paths, not only handler.
     draining: usize,
@@ -393,6 +394,40 @@ pub struct Runtime {
 }
 
 /// Typed process-local address; generation never reused in this initial runtime.
+/// An exclusive pause capability for one Actor admission epoch.
+/// It is intentionally NOT Clone. A dropped token does NOT reopen
+/// message ingress: a failed/aborted release stays frozen (fail closed)
+/// until its coordinator explicitly calls resume().
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum PauseError{Closed,AlreadyPending,RuntimeStopped,EpochExhausted}
+pub struct ActorPause<M:Send+'static>{
+    mailbox:Arc<Mailbox<M>>,
+    scheduler:SchedulerHandle,
+    id:ActorId,
+    epoch:u64,
+}
+impl<M:Send+'static> ActorPause<M>{
+    pub fn actor_id(&self)->ActorId{self.id}
+    pub fn is_quiescent(&self)->bool{
+        let state=lock(&self.mailbox.state);
+        state.pause_epoch==self.epoch&&state.paused&&
+        !state.closed&&!state.running&&!state.scheduled
+    }
+    /// Explicitly reopen admission after all code/state/ABI checks
+    /// have succeeded, or cancel a pending pause before cutover.
+    /// An older token cannot reopen a later epoch or a closed Actor.
+    pub fn resume(self)->bool{
+        if self.scheduler.is_stopped(){return false;}
+        let mut state=lock(&self.mailbox.state);
+        if state.closed||state.drain_requested||
+           !state.pause_requested||state.pause_epoch!=self.epoch{
+            return false;
+        }
+        state.pause_requested=false;
+        state.paused=false;
+        true
+    }
+}
 pub struct ActorRef<M: Send + 'static> {
     id: ActorId,
     scheduler: SchedulerHandle,
@@ -506,32 +541,27 @@ impl<M: Send + 'static> ActorRef<M> {
     /// state or switching the native code image. This is cooperative:
     /// blocking handlers and external pending async callbacks still
     /// require their own safe-point/side-effect coordination.
-    pub fn request_pause_after_drain(&self)->bool{
-        if self.scheduler.is_stopped(){return false;}
+    pub fn request_pause_after_drain(&self)
+        ->Result<ActorPause<M>,PauseError>{
+        if self.scheduler.is_stopped(){return Err(PauseError::RuntimeStopped);}
         let mut state=lock(&self.mailbox.state);
-        if state.closed||state.drain_requested||state.pause_requested{
-            return false;
+        if state.closed||state.drain_requested{
+            return Err(PauseError::Closed);
         }
+        if state.pause_requested{return Err(PauseError::AlreadyPending);}
+        let epoch=state.pause_epoch.checked_add(1)
+            .ok_or(PauseError::EpochExhausted)?;
+        state.pause_epoch=epoch;
         state.pause_requested=true;
         if !state.running&&!state.scheduled&&state.messages.is_empty(){
             state.paused=true;
         }
-        true
-    }
-    /// Restore admission after quiescence, or cancel a still-pending
-    /// pause request. If a handler terminated in the meantime this
-    /// cannot reopen the Actor; close/shutdown is irreversible.
-    /// Only the release coordinator should call this while a cutover
-    /// is in progress.
-    pub fn resume_after_pause(&self)->bool{
-        if self.scheduler.is_stopped(){return false;}
-        let mut state=lock(&self.mailbox.state);
-        if state.closed||state.drain_requested||!state.pause_requested{
-            return false;
-        }
-        state.pause_requested=false;
-        state.paused=false;
-        true
+        Ok(ActorPause{
+            mailbox:Arc::clone(&self.mailbox),
+            scheduler:self.scheduler.clone(),
+            id:self.id,
+            epoch,
+        })
     }
     /// True only after the final queued handler is completed and no
     /// Actor execution token remains. Unlike is_quiescent(), this does
@@ -659,6 +689,7 @@ impl Runtime {
                 drain_requested: false,
                 pause_requested:false,
                 paused:false,
+                pause_epoch:0,
                 exit_published: false,
                 draining: 0,
                 watchers: Vec::new(),
@@ -818,8 +849,10 @@ mod tests {
         actor.try_send(1).unwrap();
         assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)),Ok(1));
         actor.try_send_batch(vec![2,3]).unwrap();
-        assert!(actor.request_pause_after_drain());
-        assert!(!actor.request_pause_after_drain());
+        let pause=actor.request_pause_after_drain().unwrap();
+        assert_eq!(pause.actor_id(),id);
+        assert!(matches!(actor.request_pause_after_drain(),
+            Err(PauseError::AlreadyPending)));
         assert!(actor.status().pause_requested);
         assert!(!actor.is_paused());
         assert_eq!(actor.available_capacity(),0);
@@ -835,10 +868,11 @@ mod tests {
             thread::yield_now();
         }
         assert_eq!(actor.id(),id);
+        assert!(pause.is_quiescent());
         assert!(!actor.status().closed);
         assert_eq!(actor.status().processed,3);
         assert!(events.try_recv().is_err());
-        assert!(actor.resume_after_pause());
+        assert!(pause.resume());
         assert!(!actor.is_paused());
         actor.try_send(5).unwrap();
         assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)),Ok(5));
@@ -847,15 +881,30 @@ mod tests {
         runtime.shutdown();
     }
     #[test]
+    fn forgotten_pause_capability_fails_closed_until_actor_is_closed(){
+        let mut runtime=Runtime::new(1,2).unwrap();
+        let actor=runtime.spawn(2,|_:u64,_|ActorDecision::Continue).unwrap();
+        let pause=actor.request_pause_after_drain().unwrap();
+        assert!(pause.is_quiescent());
+        drop(pause);
+        assert!(actor.is_paused());
+        assert_eq!(actor.try_send(1),Err(SendError::Closed(1)));
+        assert!(matches!(actor.request_pause_after_drain(),
+            Err(PauseError::AlreadyPending)));
+        assert!(actor.close());
+        assert!(actor.is_quiescent());
+        runtime.shutdown();
+    }
+    #[test]
     fn idle_pause_is_reversible_without_scheduling_a_handler(){
         let mut runtime=Runtime::new(1,2).unwrap();
         let actor=runtime.spawn(2,|_:u64,_|ActorDecision::Continue).unwrap();
-        assert!(actor.request_pause_after_drain());
+        let pause=actor.request_pause_after_drain().unwrap();
         assert!(actor.is_paused());
         assert_eq!(actor.status().processed,0);
         assert_eq!(actor.try_send_batch(vec![1,2]),
             Err(SendBatchError::Closed(vec![1,2])));
-        assert!(actor.resume_after_pause());
+        assert!(pause.resume());
         assert!(actor.try_send(3).is_ok());
         until(||actor.status().processed==1);
         runtime.shutdown();
@@ -864,10 +913,10 @@ mod tests {
     fn close_overrides_pause_and_cannot_be_resumed(){
         let mut runtime=Runtime::new(1,2).unwrap();
         let actor=runtime.spawn(3,|_:u64,_|ActorDecision::Continue).unwrap();
-        assert!(actor.request_pause_after_drain());
+        let pause=actor.request_pause_after_drain().unwrap();
         assert!(actor.is_paused());
         assert!(actor.close());
-        assert!(!actor.resume_after_pause());
+        assert!(!pause.resume());
         assert!(!actor.is_paused());
         assert!(actor.is_quiescent());
         runtime.shutdown();
