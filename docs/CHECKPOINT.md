@@ -2495,3 +2495,41 @@ This milestone is NOT a verified or production-ready implementation.
   post-await CFG and state ticket semantics, provider-side
   cross-system epoch enforcement, safe segment retention, lease
   renewer, Windows/Linux acceptance and S0/S1/etc release gates.
+
+
+## Native Actor signed ARB packaging chain (SOURCE ONLY)
+
+- Continue one `feature/runtime-s0` branch; main untouched. User
+  requested continuous source-first work with no intermediate
+  compile/test/CI/benchmarks. NONE was executed this turn.
+- New `crates/ucellc-packager` collects only a bounded explicitly
+  provided compiled native library, message catalog, initial
+  state, async contract and either single-handler or multi-handler
+  state patch metadata. Validates generated files are regular
+  non-symlink artifacts, exact Actor schema, async/sync Handler
+  ID disjointness and patch->contract message ID bindings; rejects
+  both patch modes, stale or unsigned metadata and oversized files.
+- `NativeActorArtifacts::sign_with_expected` accepts the complete
+  expected metadata freshly regenerated from the source and
+  compares it with the actual collected IN-MEMORY Bundle before
+  Ed25519 signing. No second read after comparison (avoids a
+  metadata swap between checking and signing). Self-verifies the
+  actual signed ARB and stores native bytes+metadata in one
+  authenticated root.
+- `ucellc actor-arb-sign` CLI now supports sync/hybrid/async:Handler
+  source profile, native binary + target + explicit Ed25519 key
+  file + monotonic counter. Recomputes source expected metadata;
+  key file must contain exactly 32 raw bytes, must not reside in
+  generated project, Unix group/other permissions rejected.
+  Writes with create_new and sync_all, and Unix parent fsync.
+- Source-only tests: signed binary/conditional multi-patch
+  package roundtrip, tampering, missing contract, conflicting
+  single/multi patch formats, and schema-compatible but
+  source-mismatched patch swap rejection.
+- See `docs/ucell-native-arb-packaging.md` for CLI usage, key
+  handling and unresolved native toolchain/build provenance.
+- OPEN: actual native artifact reproducibility, signed build
+  provenance, key security on Windows, integrated ReleaseManager
+  prepared native load + StateTicket CAS, ABI/security acceptance,
+  PostgreSQL and filesystem fault injection, plus remaining
+  complete .cer Actor/async semantics.
