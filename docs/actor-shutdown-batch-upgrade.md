@@ -79,3 +79,12 @@ cargo test -p ucellc-hir -p ucellc-mir -p ucellc-llvm
 提供 `snapshot_active`、`active_ticket` 和 `activate_if_snapshot` 原子接口。世代号到达 `u64::MAX` 时拒绝继续发布，不回绕复用。老的 `activate_if_active` 保留为版本级比较接口；升级协调器使用更严格的世代 CAS。
 
 此变更消除了已经识别的同进程版本入口 ABA 窗口，但不等价于分布式共识、跨节点提交、消息副作用回滚或原生模块 ABI 验证。相关单元测试仅已提交源码，尚未运行。
+
+
+## 后继发布与回调重入安全
+
+当健康检查失败但已发生竞争发布时，`commit(false)` 返回 `ConcurrentActivation`，保持协调器处于 `Migrating`，避免错误地回退其他发布者。调用方确认自己已被更新发布覆盖后，可调用 `abandon_superseded()` 放弃本次升级的代码镜像保留引用。该接口只在 `Active/Migrating` 且当前 `(version, epoch)` 与本协调器发布 ticket 不同时有效；被放弃镜像若仍由 Actor/continuation 引用，则必须继续保留。
+
+`VersionedCell::dispatch` 的 panic payload 释放与无效返回值析构不能在 Actor 状态锁中发生，避免异常清理回调查询同一 Actor 导致死锁。本轮补充相关源码测试，尚未运行。
+
+上述流程不等同于跨 Actor 或分布式事务的全面回滚。
