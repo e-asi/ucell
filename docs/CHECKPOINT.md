@@ -349,3 +349,20 @@ Cargo workspace 是 `crates/*` 动态成员；这两个 crate 删除后不再成
   and async/Actor frame schema. Complete P1 Actor runtime,
   P2 hot reload, P3 performance, P4 stdlib as laid out in
   `docs/CORE-ROADMAP.md`.
+
+
+### Static linker Variant constructor bug fixed (SOURCE ONLY)
+
+- The first tagged-project source audit found that the old module
+  resolver treated `Some/None/Ok/Err` as ordinary unqualified
+  functions, making even `return Ok(7)` fail before reaching MIR.
+  `ucellc-project::resolve` now leaves these contextual compiler
+  intrinsics intact across all static module rewrites.
+- Public/user functions named `Some/None/Ok/Err` now fail closed
+  both in the project linker and the standalone tagged MIR
+  signature builder; they cannot shadow the compiler's tagged
+  constructors. Added source tests for successful constructor
+  resolution through the project and negative shadowing.
+- ABI scope remains one LLVM image, without cross-version,
+  external FFI or Actor hot-upgrade compatibility. No code was
+  compiled, linked or tested.
