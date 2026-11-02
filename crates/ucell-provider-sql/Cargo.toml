@@ -10,3 +10,7 @@ ucell-postgres-authority = { path = "../ucell-postgres-authority" }
 ucell-inbox = { path = "../ucell-inbox" }
 ucell-wire = { path = "../ucell-wire" }
 sha2 = "0.10"
+
+[dev-dependencies]
+ucell-schema = { path = "../ucell-schema" }
+postgres = "0.19"
