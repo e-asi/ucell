@@ -789,6 +789,60 @@ mod tests{
   std::fs::remove_file(source).unwrap();
   std::fs::remove_file(next).unwrap();
  }
+ struct RacySegmentAuthority{
+  owner:OwnerEpoch,
+  first:ActiveSegment,
+  reads:std::sync::atomic::AtomicUsize,
+ }
+ impl OwnerEpochAuthority for RacySegmentAuthority{
+  fn verify_current(&self,owner:OwnerEpoch)->Result<(),Error>{
+   if owner==self.owner{Ok(())}else{Err(Error::Fenced)}
+  }
+ }
+ impl SegmentAuthority for RacySegmentAuthority{
+  fn current_segment(&self,owner:OwnerEpoch)->Result<ActiveSegment,Error>{
+   use std::sync::atomic::Ordering;
+   self.verify_current(owner)?;
+   let read=self.reads.fetch_add(1,Ordering::SeqCst);
+   let mut segment=self.first.clone();
+   if read>=1{
+    segment.generation+=1;
+    segment.path.set_extension("different");
+   }
+   Ok(segment)
+  }
+  fn publish_rotation(&self,_:OwnerEpoch,_:JournalHead,_:&ActiveSegment)
+   ->Result<(),Error>{Err(Error::Fenced)}
+ }
+ #[test]
+ fn restart_refuses_segment_generation_change_while_parsing_disk(){
+  let source=path();let segment=path();
+  let owner=OwnerEpoch{actor:key().actor,epoch:1,token:0xabc};
+  let authority=Arc::new(TestOwnerAuthority{
+   epoch:std::sync::atomic::AtomicU64::new(1)
+  });
+  let inbox=DurableInbox::open(&source).unwrap()
+   .with_owner_fence(OwnerFence::new(owner,authority).unwrap())
+   .unwrap();
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  inbox.prepare(key(),[1;32],[2;32],&frame).unwrap();
+  let meta=inbox.rotate_online(&segment,|_,_|Ok(())).unwrap();
+  drop(inbox);
+  let unstable=Arc::new(RacySegmentAuthority{
+   owner,
+   first:ActiveSegment{
+    owner,generation:2,path:segment.clone(),anchor:meta.anchor(),
+    min_sequence:meta.source_sequence,exact_head:None
+   },
+   reads:std::sync::atomic::AtomicUsize::new(0)
+  });
+  assert!(matches!(
+   DurableInbox::open_latest_from_authority(owner,unstable),
+   Err(Error::Fenced)
+  ));
+  std::fs::remove_file(source).unwrap();
+  std::fs::remove_file(segment).unwrap();
+ }
  #[test]
  fn online_rotation_keeps_same_arc_handlers_and_uncertain_entries(){
   let source=path();let segment=path();
