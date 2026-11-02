@@ -55,7 +55,10 @@ impl TailAudit{
    self.review.len()==self.unanchored_records
  }
 }
-pub(super) fn audit(bytes:&[u8],active:&ActiveSegment)->Result<TailAudit,Error>{
+fn scan<F>(
+ bytes:&[u8],active:&ActiveSegment,mut on_transition:F
+)->Result<TailAudit,Error>
+where F:FnMut(TailTransition)->Result<(),Error>{
  active.validate()?;
  let expected=active.exact_head.ok_or(Error::UnanchoredCheckpoint)?;
  if bytes.len()>MAX_LOG{return Err(Error::Capacity);}
@@ -128,6 +131,7 @@ pub(super) fn audit(bytes:&[u8],active:&ActiveSegment)->Result<TailAudit,Error>{
    if review.len()<MAX_REVIEW_RECORDS{
     review.push(transition);
    }
+   on_transition(transition)?;
   }
   sequence=seq;tip=next;position=record_end;
  }
@@ -145,4 +149,51 @@ pub(super) fn audit(bytes:&[u8],active:&ActiveSegment)->Result<TailAudit,Error>{
   expected,local,status,
   unanchored_records:remaining,examples:tail,review
  })
+}
+
+pub(super) fn audit(bytes:&[u8],active:&ActiveSegment)->Result<TailAudit,Error>{
+ scan(bytes,active,|_|Ok(()))
+}
+
+/// Two-pass bounded-memory full review for long orphan suffixes.
+///
+/// PASS 1 authenticates the entire local hash chain, checkpoint and
+/// independently pinned prefix BEFORE invoking any operator callback.
+/// PASS 2 emits every transition in original order in bounded pages;
+/// callers must approve ALL pages before publishing ONE external CAS.
+///
+/// The caller must hold the same exclusive OS file lock across both
+/// passes, operator review and the final authoritative compare-and-swap.
+/// Any reviewer error fails closed and leaves authority unchanged.
+pub(super) fn review_paged<F>(
+ bytes:&[u8],active:&ActiveSegment,page_size:usize,mut approve:F
+)->Result<TailAudit,Error>
+where F:FnMut(&[TailTransition])->Result<(),Error>{
+ if page_size==0||page_size>MAX_REVIEW_RECORDS{
+  return Err(Error::Invalid);
+ }
+ let report=audit(bytes,active)?;
+ if report.status!=TailStatus::UnanchoredTail||
+    report.unanchored_records<=MAX_REVIEW_RECORDS{
+  return Err(Error::Unresolved);
+ }
+ let mut page=Vec::with_capacity(page_size);
+ let mut approved=0usize;
+ let second=scan(bytes,active,|record|{
+  page.push(record);
+  if page.len()==page_size{
+   approve(&page)?;
+   approved=approved.checked_add(page.len()).ok_or(Error::Capacity)?;
+   page.clear();
+  }
+  Ok(())
+ })?;
+ if !page.is_empty(){
+  approve(&page)?;
+  approved=approved.checked_add(page.len()).ok_or(Error::Capacity)?;
+ }
+ if second!=report||approved!=report.unanchored_records{
+  return Err(Error::Rollback);
+ }
+ Ok(report)
 }
