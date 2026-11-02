@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use ucell_schema::{
  AsyncStatePatchPlan,FieldPatch,PatchOp,PatchInput,Kind,Schema,Value
 };
-use ucellc_parser::{Expr,Function,Statement};
+use ucellc_parser::{Expr,Function,Statement,Pattern};
 use super::{Error,Result};
 fn error(message:&str)->Error{Error(message.into())}
 fn awaited(stmt:&Statement)->bool{
@@ -67,6 +67,45 @@ fn value(expr:&Expr,kind:Kind,result_name:&str)->Result<PatchInput>{
 ///   return result;
 /// No conditionals, borrow captures, native calls or new await inside
 /// state-patch expressions. This avoids unsound mid-suspension writes.
+/// Recognize one complete, exhaustive bool decision. Every
+/// conditional patch branch must update the SAME set of unique
+/// scalar fields in the SAME order, with the SAME operator, using
+/// literal constants only. Arbitrary CFG and nested await are rejected.
+fn decision_arms<'a>(
+ stmt:&'a Statement,result_name:&str
+)->Result<Option<(&'a [Statement],&'a [Statement])>>{
+ match stmt{
+  Statement::If{condition,then_body,else_body}=>{
+   if !matches!(condition,Expr::Variable(name) if name==result_name){
+    return Err(error("post-await patch if must test returned bool result"));
+   }
+   if then_body.is_empty()||else_body.is_empty(){
+    return Err(error("post-await conditional requires both nonempty arms"));
+   }
+   Ok(Some((then_body,else_body)))
+  }
+  Statement::Match{scrutinee,arms}=>{
+   if !matches!(scrutinee,Expr::Variable(name) if name==result_name)||
+      arms.len()!=2{
+    return Err(error("post-await match must cover returned bool exactly"));
+   }
+   let mut yes=None;let mut no=None;
+   for arm in arms{
+    match arm.pattern{
+     Pattern::Bool(true) if yes.is_none()=>yes=Some(arm.body.as_slice()),
+     Pattern::Bool(false) if no.is_none()=>no=Some(arm.body.as_slice()),
+     _=>return Err(error("post-await match needs true/false arms")),
+    }
+   }
+   match (yes,no){
+    (Some(yes),Some(no)) if !yes.is_empty()&&!no.is_empty()=>
+     Ok(Some((yes,no))),
+    _=>Err(error("nonexhaustive post-await bool match")),
+   }
+  }
+  _=>Ok(None),
+ }
+}
 pub fn split(
  handler:&Function,schema:&Schema,message_id:u32
 )->Result<(Function,Option<AsyncStatePatchPlan>)>{
@@ -75,8 +114,6 @@ pub fn split(
  let len=rewritten.body.len();
  let Some(Statement::Return(Some(Expr::Variable(result_name))))=
   rewritten.body.last() else{
-  // No trailing result binding => no patch can be committed by this
-  // limited profile, but the normal async guest is still permitted.
   return Ok((rewritten,None));
  };
  let result_name=result_name.clone();
@@ -84,33 +121,77 @@ pub fn split(
  while start>0&&field_write(&rewritten.body[start-1]).is_some(){
   start-=1;
  }
- if start==len-1{return Ok((rewritten,None));}
- if !rewritten.body[..start].iter().any(awaited){
-  return Err(error("Actor state patches must follow an await"));
+ let choice=if start==len-1&&len>=2{
+  decision_arms(&rewritten.body[len-2],&result_name)?
+ }else{None};
+ if start==len-1&&choice.is_none(){return Ok((rewritten,None));}
+ if choice.is_some(){start=len-2;}
+ // This profile requires an await in a preceding top-level statement,
+ // not merely an await buried inside a branch that might not run.
+ if !rewritten.body[..start].iter().any(|stmt|
+  matches!(stmt,Statement::Let{..}|Statement::Expr(_))&&
+  awaited(stmt)
+ ){
+  return Err(error("Actor state patches require a preceding top-level await"));
  }
  let kind=match handler.output.as_ref().map(|t|t.name.as_str()){
   Some("i64")=>Kind::I64,Some("u64")=>Kind::U64,
   Some("bool")=>Kind::Bool,
   _=>return Err(error("Actor patch requires scalar async result")),
  };
- let map=schema.fields.iter().map(|f|(f.name.as_str(),(f.id,f.kind)))
-  .collect::<HashMap<_,_>>();
+ let fields=schema.fields.iter().map(|f|
+  (f.name.as_str(),(f.id,f.kind))
+ ).collect::<HashMap<_,_>>();
  let mut patches=Vec::new();
- for stmt in &rewritten.body[start..len-1]{
-  let (name,operator,rhs)=field_write(stmt)
-   .ok_or_else(||error("invalid trailing patch"))?;
-  let (field_id,field_kind)=*map.get(name).ok_or_else(||
-   error("unknown Actor state patch field")
-  )?;
-  let op=match operator{
-   "="=>PatchOp::Set,"+="=>PatchOp::Add,"-="=>PatchOp::Subtract,
-   _=>return Err(error("Actor patch supports only = += -="))
-  };
-  let input=value(rhs,field_kind,&result_name)?;
-  if matches!(input,PatchInput::AsyncResult)&&field_kind!=kind{
-   return Err(error("Actor patch result type differs from target field"));
+ if let Some((true_arm,false_arm))=choice{
+  if kind!=Kind::Bool{
+   return Err(error("conditional post-await patch requires bool result"));
   }
-  patches.push(FieldPatch{id:field_id,op,input});
+  if true_arm.len()!=false_arm.len()||true_arm.len()>64{
+   return Err(error("conditional state patch arms must cover same fields"));
+  }
+  for (yes,no) in true_arm.iter().zip(false_arm.iter()){
+   let (name,operator,when_yes)=field_write(yes)
+    .ok_or_else(||error("conditional patch arms may contain only field writes"))?;
+   let (other,other_op,when_no)=field_write(no)
+    .ok_or_else(||error("conditional patch arms may contain only field writes"))?;
+   if name!=other||operator!=other_op{
+    return Err(error("conditional patch arms must use identical field/operator"));
+   }
+   let (id,field_kind)=*fields.get(name).ok_or_else(||
+    error("unknown Actor state patch field")
+   )?;
+   let op=match operator{
+    "="=>PatchOp::Set,"+="=>PatchOp::Add,"-="=>PatchOp::Subtract,
+    _=>return Err(error("post-await conditional supports only = += -=")),
+   };
+   let t=value(when_yes,field_kind,"__ucell_conditional_literal_only")?;
+   let f=value(when_no,field_kind,"__ucell_conditional_literal_only")?;
+   let (PatchInput::Constant(when_true),PatchInput::Constant(when_false))=
+    (t,f) else{
+    return Err(error("conditional patch operand must be a literal constant"));
+   };
+   patches.push(FieldPatch{
+    id,op,input:PatchInput::SelectBool{when_true,when_false}
+   });
+  }
+ }else{
+  for stmt in &rewritten.body[start..len-1]{
+   let (name,operator,rhs)=field_write(stmt)
+    .ok_or_else(||error("invalid trailing patch"))?;
+   let (id,field_kind)=*fields.get(name).ok_or_else(||
+    error("unknown Actor state patch field")
+   )?;
+   let op=match operator{
+    "="=>PatchOp::Set,"+="=>PatchOp::Add,"-="=>PatchOp::Subtract,
+    _=>return Err(error("Actor patch supports only = += -="))
+   };
+   let input=value(rhs,field_kind,&result_name)?;
+   if matches!(input,PatchInput::AsyncResult)&&field_kind!=kind{
+    return Err(error("Actor patch result type differs from target field"));
+   }
+   patches.push(FieldPatch{id,op,input});
+  }
  }
  let plan=AsyncStatePatchPlan{
   actor_type_id:schema.type_id,schema_version:schema.version,
@@ -119,9 +200,8 @@ pub fn split(
  plan.validate(schema).map_err(|e|Error(format!(
   "invalid signed Actor state patch: {e:?}"
  )))?;
- // Remove only the trailing patch actions. The native guest computes
- // result exactly once; no second native call/effect is performed by
- // the candidate mapper.
+ // Remove ONLY validated trailing writes. The compiled Guest returns
+ // one bool/scalar and remains incapable of direct state mutations.
  rewritten.body.drain(start..len-1);
  Ok((rewritten,Some(plan)))
 }
