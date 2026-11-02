@@ -234,3 +234,32 @@ idempotency retention policy, and independent high-availability
 failure proofs. The ignored PostgreSQL integration fixture now
 includes same-request replay, cross-epoch replay, fingerprint
 conflict and lack of callback reexecution; it has NOT been run.
+
+
+## Reviewed multi-record orphan CAS and positive-only SQL evidence
+
+`PgAuthority::publish_reconciled_tail` conditionally updates
+exact sequence+digest and the independent rollback floor in
+**one database UPDATE**, provided the full 2–256 record suffix was
+previously validated and reviewed under
+`DurableInbox::adopt_reviewed_tail_from_authority`.
+The PostgreSQL UPDATE also compares the unchanged owner token,
+generation, previous exact chain head and server-clock lease.
+No partially accepted suffix is externally visible. Local
+`IntentLogged` transitions remain uncertain even after adoption.
+
+`PgAuthority::confirmed_sql_response(owner,key,release_id,
+fingerprint)` reads the original effect outcome from the permanent
+same-PostgreSQL idempotency table through a fenced transaction.
+A matching saved response is **positive proof** that the same-DB
+business SQL committed; callers can supply this to a separate
+authenticated `DurableWireGate::reconcile_with` verifier only
+after matching original wire response identity and payload.
+`None` is NOT proof of no execution, and this API cannot attest
+payments, network calls, detached tasks or another database.
+Conflicting release/fingerprint is a hard error.
+
+Both reviewed multi-tail CAS and positive SQL lookup now have
+source-only/ignored PostgreSQL fixtures. They have not been run;
+network-partition, failover, power-loss and Windows/Linux checks
+remain open.
