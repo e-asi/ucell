@@ -39,3 +39,13 @@
 严格保持用户指定：在持续源码实现阶段不在中途运行编译、测试或 CI；完成里程碑后必须集中开展完整验收。
 
 历史提交和旧文档中的 SQL 研发记录不再作为后续开发优先级依据。
+
+
+## P0 Compiler update — native scalar generics and offline module imports (source-only)
+
+This continuation made two linked compiler milestones:
+
+- **Native scalar generic specialization:** `ucellc-parser` now retains up to 8 generic type parameters on top-level functions. `ucellc-mir::monomorphize` infers concrete `i64/u64/bool` argument types, substitutes signatures and local annotations, deduplicates up to 256 instantiated functions, rewrites recursive/nested generic call sites and feeds ordinary concrete functions to the existing typed MIR and LLVM AOT path. All unused generic signatures are structurally validated. The CLI runs specialization before HIR/effects/ownership; unspecialized HIR/standalone MIR rejects. Parser/pass/LLVM source tests cover separate boolean/integer symbols, nested calls, collisions and inference errors. It is NOT general trait/aggregate/async generic support and has NOT been compiled or run.
+- **Offline multi-file module linker:** parser now carries ordered `import` declarations. New `ucellc-project` resolves `module a.b` from `ROOT/a/b.cer`, checks exact names, canonical root-bound files, max 64 modules, file and import size bounds, DAG cycles, explicit public visibility and ambiguous/private/undeclared functions. It emits globally unique native function names and rewrites module-qualified/unqualified static calls before HIR/MIR/LLVM; generic templates remain available for later scalar specialization. CLI adds `check-project`, `emit-project-llvm`, `build-project`; standalone calls with unresolved imports fail closed. Scalar project + cross-file generic examples and positive/negative source tests added. Actor cross-module linking, incremental compilation, aggregate APIs and stable hot-upgrade module ABI remain OPEN.
+
+No PostgreSQL dependency reintroduced; no compile, test, CI, native execution or benchmark was run. See `docs/cer-language-spec-v0.1.md`, `docs/CORE-ROADMAP.md`, `examples/generic-scalar` and `examples/module-project`.
