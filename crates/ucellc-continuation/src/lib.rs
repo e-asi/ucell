@@ -2,7 +2,7 @@
 //! This compiler plan is NOT executable native guest lowering yet.
 use std::collections::{HashMap,HashSet};
 use sha2::{Digest,Sha256};
-use ucellc_parser::{Expr,Function,Statement,Type};
+use ucellc_parser::{Expr,Function,Statement,Type,Pattern};
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Error(pub String);
 type Result<T>=std::result::Result<T,Error>;
@@ -57,6 +57,8 @@ fn contains_await(statement:&Statement)->bool{
    then_body.iter().any(contains_await)||else_body.iter().any(contains_await),
   Statement::While{condition,body}=>has_await(condition)||
    body.iter().any(contains_await),
+  Statement::Match{scrutinee,arms}=>has_await(scrutinee)||
+   arms.iter().any(|arm|arm.body.iter().any(contains_await)),
  }
 }
 fn infer(expr:&Expr,known:&HashMap<String,FrameType>)->Result<FrameType>{
@@ -269,6 +271,20 @@ pub fn fingerprint(plan:&ContinuationPlan)->Result<[u8;32]>{
     Statement::While{condition,body}=>{
      hash.update([7]);expression(hash,condition,depth+1)?;
      statements(hash,body,depth+1)?;
+    }
+    Statement::Match{scrutinee,arms}=>{
+     hash.update([8]);expression(hash,scrutinee,depth+1)?;
+     count(hash,arms.len())?;
+     for arm in arms{
+      match arm.pattern{
+       Pattern::Wildcard=>hash.update([1]),
+       Pattern::Bool(value)=>hash.update([2,u8::from(value)]),
+       Pattern::Integer(value)=>{
+        hash.update([3]);hash.update(value.to_le_bytes());
+       }
+      }
+      statements(hash,&arm.body,depth+1)?;
+     }
     }
    }
   }
