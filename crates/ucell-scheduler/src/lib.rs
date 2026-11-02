@@ -87,7 +87,16 @@ impl Scheduler{
    self.handle.shared.stopped.store(true,Ordering::Release);
   }
   for handle in lock(&self.handle.shared.threads).iter(){handle.unpark();}
-  for worker in self.workers.drain(..){let _=worker.join();}
+  let current=thread::current().id();
+  for worker in self.workers.drain(..){
+   if worker.thread().id()==current{
+    // Joining the currently executing scheduler worker would panic
+    // or deadlock. Its next loop iteration observes stopped=true.
+    drop(worker);
+   }else{
+    let _=worker.join();
+   }
+  }
   // Release queued native pins even if SchedulerHandle clones remain.
   // No scheduler lock is held during a job destructor.
   loop {
@@ -196,6 +205,31 @@ mod tests{
   // A retained SenderHandle must not retain the queued native pin.
   assert_eq!(dropped.load(Ordering::SeqCst),1);
   assert!(!sender.enqueue(Arc::new(Counter(Arc::new(AtomicUsize::new(0))))));
+ }
+ struct StopFromWorker{
+  scheduler:Arc<Mutex<Option<Scheduler>>>,
+  result:std::sync::mpsc::Sender<()>,
+ }
+ impl Runnable for StopFromWorker{
+  fn run(&self,_budget:usize)->bool{
+   let mut scheduler=lock(&self.scheduler).take().expect("scheduler exists");
+   scheduler.shutdown();
+   self.result.send(()).unwrap();
+   false
+  }
+ }
+ #[test]
+ fn shutdown_from_own_worker_never_joins_itself(){
+  let scheduler=Scheduler::new(1,1);
+  let handle=scheduler.handle();
+  let holder=Arc::new(Mutex::new(Some(scheduler)));
+  let (tx,rx)=std::sync::mpsc::channel();
+  assert!(handle.enqueue(Arc::new(StopFromWorker{
+   scheduler:Arc::clone(&holder),result:tx,
+  })));
+  rx.recv_timeout(Duration::from_secs(5))
+   .expect("worker should complete self-shutdown");
+  assert!(handle.is_stopped());
  }
  #[test]
  fn distributes_jobs(){
