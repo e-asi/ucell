@@ -646,6 +646,34 @@ mod tests {
         assert_eq!(registry.versions(),vec![1,3]);
     }
     #[test]
+    fn superseded_release_unload_callback_runs_outside_coordinator_locks(){
+        struct Reenter(Arc<Mutex<Option<std::sync::Weak<UpgradeCoordinator>>>>);
+        impl Drop for Reenter{
+            fn drop(&mut self){
+                let coordinator=lock(&self.0).clone()
+                    .expect("test coordinator captured");
+                if let Some(coordinator)=coordinator.upgrade(){
+                    assert_eq!(coordinator.phase(),ReleasePhase::Aborted);
+                }
+            }
+        }
+        let registry=Arc::new(CodeRegistry::new(
+            CodeImage::new(1,[1;32],1,()),3).unwrap());
+        let coordinator=Arc::new(UpgradeCoordinator::new(Arc::clone(&registry)));
+        let callback=Arc::new(Mutex::new(None));
+        *lock(&callback)=Some(Arc::downgrade(&coordinator));
+        coordinator.prepare_verified(
+            CodeImage::new(2,[2;32],2,Reenter(callback))
+        ).unwrap();
+        coordinator.preflight(2).unwrap();
+        drop(coordinator.activate().unwrap());
+        coordinator.start_migration().unwrap();
+        registry.stage(CodeImage::new(3,[3;32],3,())).unwrap();
+        drop(registry.activate(3).unwrap());
+        coordinator.abandon_superseded().unwrap();
+        assert_eq!(registry.versions(),vec![1,3]);
+    }
+    #[test]
     fn superseded_publisher_can_release_pins_without_overwriting_successor(){
         let registry=Arc::new(CodeRegistry::new(
             CodeImage::new(1,[1;32],1,()),3).unwrap());
