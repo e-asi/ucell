@@ -243,3 +243,10 @@
 - P1 ActorRef supports `close_after_drain` plus admission-closed/drain-pending status, with exactly one terminal notification. Supervisor stable addresses expose batched enqueue and graceful administrative closure without accidental restarts.
 - P2 host upgrade executor isolates nested panic payload Drop during optimistic/serialized handler or state converter failure; no revision advancement in the failure case.
 - Pending: end-to-end quiescent code-image and mailbox atomic switch, typed Actor native ABI, cancellation and nonblocking reactor, distributed routing, public multi-node upgrade coordination and performance validation. All listed work is source-only, not compile/test accepted.
+
+
+### 2026-11-03 P1 Supervisor manual rolling restart (source-only)
+
+- Added operator-requested, budget-preflighted full-tree graceful Actor factory restart, driven by management-loop `poll`. Source code reuses the all-child quiescence barrier and stable supervised address publication; overlap is explicitly rejected.
+- Test fixtures include per-Actor backlog draining, Permanent/Temporary manual behavior and two-child no-early-publication checks. Not run.
+- Still pending for P2: schema migration and CodeImage CAS + mailbox handoff as a coordinated rollback/health-gated release. This manual restart alone is **not hot state migration**. No compilation or benchmark verification has been executed.
