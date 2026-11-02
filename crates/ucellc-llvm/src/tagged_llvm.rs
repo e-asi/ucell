@@ -127,7 +127,7 @@ impl Writer{
      .map(|(arg,kind)|format!("{} {}",kind_ty(*kind),reg(*arg)))
      .collect::<Vec<_>>().join(", ");
     self.line(format!("{} = call {} @{}({values})",
-     reg(*dest),llvm(sig.result),symbol(name)?));
+     reg(*dest),kind_ty(sig.result),symbol(name)?));
    }
    Op::Make{dest,sum,variant,payload}=>{
     let tag=variant.tag(*sum).ok_or_else(||
@@ -190,7 +190,7 @@ impl Writer{
  fn function(&mut self,function:&FunctionMir,
   all:&HashMap<String,Signature>
  )->Result<()>{
-  let output=llvm(function.signature.result);
+  let output=kind_ty(function.signature.result);
   let name=symbol(&function.name)?;
   let inputs=function.parameters.iter().zip(&function.signature.parameters)
    .map(|(r,ty)|format!("{} {}",kind_ty(*ty),reg(*r)))
@@ -249,31 +249,45 @@ pub fn emit_ir(program:&Program)->Result<String>{
   writer.function(function,&all)?;
  }
  let result=main.signature.result;
- // A successful Option/Result is PROCESS success (exit 0),
- // regardless of whether its scalar payload is zero. The typed
- // payload remains available inside native functions. Err/None
- // maps to a nonzero process status (1). This is a temporary entry
- // policy, never an externally exported tagged-value ABI.
+ // An executable may have a scalar OR tagged native main even when
+ // another function in the same module uses tagged aggregates.
+ // Scalar-main exit behavior matches the original scalar backend;
+ // tagged-main returns zero for success, one for None/Err.
  writer.lines.push("define i32 @main() {".into());
  writer.label("entry");
- writer.line(format!(
-  "%exitresult = call {} @ucell_main()",llvm(result)
- ));
- writer.line(format!(
-  "%exittag = extractvalue {} %exitresult, 0",llvm(result)
- ));
- let success=result.successful_tag();
- writer.line(format!(
-  "%exitok = icmp eq i8 %exittag, {success}"
- ));
- let bad_tag=writer.temp();
- writer.line(format!("{bad_tag} = icmp ugt i8 %exittag, 1"));
- writer.check_or_trap(&bad_tag);
- writer.line("br i1 %exitok, label %exit_success, label %exit_failure");
- writer.label("exit_success");
- writer.line("ret i32 0");
- writer.label("exit_failure");
- writer.line("ret i32 1");
+ match result{
+  Kind::Scalar(kind)=>{
+   writer.line(format!(
+    "%exitresult = call {} @ucell_main()",scalar(kind)
+   ));
+   match kind{
+    Scalar::Bool=>
+     writer.line("%exitstatus = zext i1 %exitresult to i32"),
+    Scalar::I64|Scalar::U64=>
+     writer.line("%exitstatus = trunc i64 %exitresult to i32"),
+   }
+   writer.line("ret i32 %exitstatus");
+  }
+  Kind::Sum(sum)=>{
+   writer.line(format!(
+    "%exitresult = call {} @ucell_main()",llvm(sum)
+   ));
+   writer.line(format!(
+    "%exittag = extractvalue {} %exitresult, 0",llvm(sum)
+   ));
+   writer.line(format!(
+    "%exitok = icmp eq i8 %exittag, {}",sum.successful_tag()
+   ));
+   let bad_tag=writer.temp();
+   writer.line(format!("{bad_tag} = icmp ugt i8 %exittag, 1"));
+   writer.check_or_trap(&bad_tag);
+   writer.line("br i1 %exitok, label %exit_success, label %exit_failure");
+   writer.label("exit_success");
+   writer.line("ret i32 0");
+   writer.label("exit_failure");
+   writer.line("ret i32 1");
+  }
+ }
  writer.lines.push("}".into());
  Ok(writer.lines.join("\n")+"\n")
 }
@@ -281,6 +295,29 @@ pub fn emit_ir(program:&Program)->Result<String>{
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn mixed_scalar_and_tagged_llvm_functions_share_exact_call_abi(){
+  let source=
+   "fn twice(v:i64)->i64{return v+v;} \
+    fn load()->Result<i64,bool>{return Ok(twice(21));} \
+    fn main()->Result<i64,bool>{let n:i64=load()?;return Ok(twice(n));}";
+  let ir=emit_ir(&parse(source).unwrap()).unwrap();
+  assert!(ir.contains("define i64 @ucell_twice(i64 %r0)"));
+  assert!(ir.contains("call i64 @ucell_twice(i64 %r"));
+  assert!(ir.contains("define { i8, i64 } @ucell_load()"));
+  assert!(ir.contains("call { i8, i64 } @ucell_load()"));
+ }
+ #[test]
+ fn mixed_program_with_scalar_main_keeps_original_scalar_exit_code(){
+  let source=
+   "fn helper()->Option<i64>{return Some(2);} \
+    fn main()->i64{return 5;}";
+  let ir=emit_ir(&parse(source).unwrap()).unwrap();
+  assert!(ir.contains("define { i8, i64 } @ucell_helper()"));
+  assert!(ir.contains("define i64 @ucell_main()"));
+  assert!(ir.contains("%exitresult = call i64 @ucell_main()"));
+  assert!(ir.contains("%exitstatus = trunc i64 %exitresult to i32"));
+ }
  #[test]
  fn variant_arguments_and_parameter_propagation_preserve_sum_identity(){
   let ast=parse(
