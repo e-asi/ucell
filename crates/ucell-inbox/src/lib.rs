@@ -94,6 +94,7 @@ fn admission(entry:&Entry)->Admission{
 struct JournalState{
  file:File,
  path:PathBuf,
+ generation:Option<u64>,
  entries:HashMap<RequestKey,Entry>,
  last_digest:[u8;32],
  sequence:u64,
@@ -101,7 +102,11 @@ struct JournalState{
  poisoned:bool,
  sealed:bool,
 }
-pub struct DurableInbox{inner:Mutex<JournalState>,owner_fence:Option<OwnerFence>}
+pub struct DurableInbox{
+ inner:Mutex<JournalState>,
+ owner_fence:Option<OwnerFence>,
+ segment_authority:Option<Arc<dyn SegmentAuthority>>,
+}
 impl DurableInbox{
  /// Single Runtime owner only. Another process must not share the same
  /// journal without an external OS/cluster fencing lock.
@@ -183,7 +188,9 @@ impl DurableInbox{
   if observed!=current||observed.owner!=owner{
    return Err(Error::Fenced);
   }
-  inbox.with_owner_fence(OwnerFence::new(owner,authority)?)
+  let fence=OwnerFence::new(owner,authority.clone())?;
+  inbox.with_owner_fence(fence)?
+   .with_segment_authority(authority)
  }
  fn open_internal(
   path:&Path,min_sequence:u64,
@@ -285,9 +292,10 @@ impl DurableInbox{
   }
   if sequence<min_sequence{return Err(Error::Rollback);}
   Ok(Self{inner:Mutex::new(JournalState{
-   file,path:path.to_path_buf(),entries,last_digest:previous,sequence,size:bytes.len(),
+   file,path:path.to_path_buf(),generation:None,
+   entries,last_digest:previous,sequence,size:bytes.len(),
    poisoned:false,sealed:false
-  }),owner_fence:None})
+  }),owner_fence:None,segment_authority:None})
  }
  /// Bind the instance to ONE independently verifiable Actor owner.
  /// Only call while taking ownership, before placing this inbox in
@@ -301,6 +309,28 @@ impl DurableInbox{
    }
   }
   self.owner_fence=Some(owner);
+  Ok(self)
+ }
+ /// Bind the writer to a specific externally published ACTIVE segment.
+ /// Must be called before sharing the inbox. Unlike an OwnerEpoch check,
+ /// this also rejects a same-epoch writer after another segment activates.
+ /// The authority must already have an exact final chain head to support
+ /// durable CAS after EVERY subsequent append. Never infer it locally.
+ pub fn with_segment_authority<A>(mut self,authority:Arc<A>)
+ ->Result<Self,Error>
+ where A:SegmentAuthority+'static{
+  let fence=self.owner_fence.as_ref().ok_or(Error::Fenced)?;
+  fence.verify()?;
+  let record=authority.current_segment(fence.owner)?;
+  record.validate()?;
+  let state=lock(&self.inner);
+  let head=JournalHead{sequence:state.sequence,tip:state.last_digest};
+  if record.owner!=fence.owner||record.path!=state.path||
+     record.exact_head!=Some(head){return Err(Error::Fenced);}
+  let generation=record.generation;
+  drop(state);
+  lock(&self.inner).generation=Some(generation);
+  self.segment_authority=Some(authority);
   Ok(self)
  }
  /// Verify the current external owner while holding the local journal
@@ -317,17 +347,36 @@ impl DurableInbox{
     state.sealed=true;
     return Err(Error::Fenced);
    }
+   if let Some(authority)=self.segment_authority.as_ref(){
+    let actual=authority.current_segment(fence.owner);
+    let head=JournalHead{
+     sequence:state.sequence,tip:state.last_digest
+    };
+    if !matches!(actual,Ok(ref current) if
+     current.validate().is_ok()&&
+     current.owner==fence.owner&&
+     current.path==state.path&&
+     Some(current.generation)==state.generation&&
+     current.exact_head==Some(head)){
+     state.sealed=true;
+     return Err(Error::Fenced);
+    }
+   }
   }
   Ok(())
  }
  fn append(
-  state:&mut JournalState,key:RequestKey,entry:&Entry,phase:Phase,payload:&[u8]
+  &self,state:&mut JournalState,key:RequestKey,
+  entry:&Entry,phase:Phase,payload:&[u8]
  )->Result<(),Error>{
   if state.poisoned{return Err(Error::Poisoned);}
   if state.sealed{return Err(Error::Sealed);}
   if key.request_id==0||key.actor.durable_id==0||key.actor.incarnation==0||
    payload.len()>MAX_PAYLOAD{return Err(Error::Invalid);}
   let sequence=state.sequence.checked_add(1).ok_or(Error::Capacity)?;
+  let old=JournalHead{
+   sequence:state.sequence,tip:state.last_digest
+  };
   let mut bytes=Vec::with_capacity(FIXED+payload.len()+DIGEST);
   bytes.extend_from_slice(MAGIC);
   bytes.extend_from_slice(&sequence.to_le_bytes());
@@ -348,6 +397,25 @@ impl DurableInbox{
   // state or invoking external effects. Partial writes poison the instance.
   if let Err(e)=state.file.write_all(&bytes).and_then(|_|state.file.sync_all()){
    state.poisoned=true;return Err(Error::Io(e));
+  }
+  // The write has reached the local fsync barrier, but MUST NOT be
+  // acknowledged to the Actor/Effect/client until the independently
+  // protected exact head is durably advanced. Ambiguous CAS failure
+  // leaves both local and remote logs for authoritative recovery.
+  if let Some(authority)=self.segment_authority.as_ref(){
+   let Some(fence)=self.owner_fence.as_ref() else{
+    state.poisoned=true;return Err(Error::Fenced);
+   };
+   let Some(generation)=state.generation else{
+    state.poisoned=true;return Err(Error::Fenced);
+   };
+   let newer=JournalHead{sequence,tip:hash};
+   if let Err(err)=authority.publish_head(
+    fence.owner,generation,old,newer
+   ){
+    state.poisoned=true;
+    return Err(err);
+   }
   }
   state.sequence=sequence;
   state.last_digest=hash;
@@ -375,7 +443,7 @@ impl DurableInbox{
    release_id,request_fingerprint:fingerprint,
    phase:Phase::Prepared,frame:frame.to_vec(),response:None
   };
-  Self::append(&mut journal,key,&entry,Phase::Prepared,frame)?;
+  self.append(&mut journal,key,&entry,Phase::Prepared,frame)?;
   journal.entries.insert(key,entry);
   Ok(Admission::New)
  }
@@ -386,7 +454,7 @@ impl DurableInbox{
   self.check_owner(&mut journal,Some(key.actor))?;
   let entry=journal.entries.get(&key).ok_or(Error::Invalid)?.clone();
   if entry.phase!=Phase::Prepared{return Err(Error::State);}
-  Self::append(&mut journal,key,&entry,Phase::IntentLogged,&[])?;
+  self.append(&mut journal,key,&entry,Phase::IntentLogged,&[])?;
   journal.entries.get_mut(&key).ok_or(Error::Corrupt)?.phase=Phase::IntentLogged;
   Ok(())
  }
@@ -402,7 +470,7 @@ impl DurableInbox{
    return Err(Error::Conflict);
   }
   if entry.phase!=Phase::IntentLogged{return Err(Error::State);}
-  Self::append(&mut journal,key,&entry,Phase::Committed,reply)?;
+  self.append(&mut journal,key,&entry,Phase::Committed,reply)?;
   let live=journal.entries.get_mut(&key).ok_or(Error::Corrupt)?;
   live.phase=Phase::Committed;
   live.response=Some(reply.to_vec());
