@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::fmt::Write as _;
 use std::collections::HashSet;
-use ucell_schema::AsyncActorDirectory;
+use ucell_schema::{AsyncActorDirectory,AsyncStatePatchDirectory};
 use ucellc_parser::{Item,Program};
 use ucellc_native_async::actor_llvm;
 use super::{CodegenError,GeneratedActor,llvm_guest};
@@ -16,6 +16,10 @@ pub struct HybridActor{
  pub async_llvm:String,
  pub build_script:String,
  pub async_contract:Vec<u8>,
+ /// Canonical signed metadata for only handlers that mutate Actor
+ /// state after await. Must be included in the SAME verified ARB as
+ /// the multi-handler async snapshot directory and native CodeImage.
+ pub async_patch_directory:Option<Vec<u8>>,
  pub async_handlers:Vec<String>,
 }
 pub fn generate(
@@ -50,6 +54,7 @@ pub fn generate(
  // LLVM machine symbol and continuation-local state.
  let mut projects=Vec::new();
  let mut contracts=Vec::new();
+ let mut patch_plans=Vec::new();
  let mut frame_ids=HashSet::new();
  let mut async_llvm=String::new();
  let mut native_dispatch=String::new();
@@ -113,6 +118,9 @@ mod __ucell_native_async_handlers {
   }
   contracts.push(project.contract.manifest()
    .map_err(|error|CodegenError(error.0))?);
+  if let Some(patch)=project.state_patch.as_ref(){
+   patch_plans.push(patch.clone());
+  }
   projects.push(project);
  }
  // The directory is a SINGLE authenticated ARB metadata resource,
@@ -121,6 +129,14 @@ mod __ucell_native_async_handlers {
  let async_contract=AsyncActorDirectory{handlers:contracts}
   .encode(&sync.generated.schema)
   .map_err(|e|CodegenError(format!("invalid multi-async directory: {e:?}")))?;
+ patch_plans.sort_by_key(|patch|patch.message_id);
+ let async_patch_directory=if patch_plans.is_empty(){None}else{
+  Some(AsyncStatePatchDirectory{patches:patch_plans}
+   .encode(&sync.generated.schema)
+   .map_err(|e|CodegenError(format!(
+    "invalid signed hybrid Actor patch directory: {e:?}"
+   )))?)
+ };
  // Route START by signed MethodId. Awaiting frames instead carry an
  // exact frame fingerprint from their original Handler. Neither
  // routing decision depends on a mutable code pointer or Actor state.
@@ -310,7 +326,7 @@ fn main(){
   actor_llvm:sync.llvm_ir,
   async_llvm,
   build_script,
-  async_contract,
+  async_contract,async_patch_directory,
   async_handlers:async_names,
  })
 }
