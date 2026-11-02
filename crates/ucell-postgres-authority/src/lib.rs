@@ -22,6 +22,8 @@ pub mod lease;
 pub use lease::{LeaseSupervisor,RenewableOwner};
 pub mod shared_lease_scheduler;
 pub use shared_lease_scheduler::{SharedLeaseScheduler,ScheduleError,LeasePollEvent,LeasePollOutcome};
+pub mod lease_control_plane;
+pub use lease_control_plane::{LeaseControlPlane,ControlPlaneError};
 
 pub const SCHEMA_SQL:&str=include_str!("../schema.sql");
 
