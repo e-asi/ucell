@@ -190,3 +190,22 @@ No PostgreSQL dependency reintroduced; no compile, test, CI, native execution or
 - Added mixed-native and mixed-project .cer examples and
   positive/negative MIR/LLVM/project-linker source tests.
   All remain **uncompiled and unexecuted**.
+
+
+## P0 follow-up — scalar match in tagged functions (SOURCE ONLY)
+
+- Tagged MIR now lowers scalar-pattern `match` to strict
+  forward-only typed CFG branches and supports both early
+  tagged returns and fallthrough to a verified shared join.
+  Integer scrutinees require wildcard coverage; boolean
+  matches require both literal cases or wildcard. Duplicate
+  patterns, wildcard before the last arm and mismatched
+  literal/scrutinee types fail closed.
+- The LLVM backend uses its existing typed comparison and
+  branch operations; added source tests for exhaustive
+  matching, forward joins and uninitialized branch-local
+  rejection. `examples/mixed-native/matching.cer` added.
+- The compiler does NOT yet parse or lower algebraic
+  `Some/None/Ok/Err` patterns; no full ADT ownership, Phi
+  merges or loop support. This remains a partial P0 milestone.
+  No compilation or native execution ran.
