@@ -954,6 +954,122 @@ mod tests{
    Ok(())
   }
  }
+ fn fresh_test_segment_authority(
+  path:&Path,head:JournalHead
+ )->(OwnerEpoch,Arc<TestSegmentAuthority>){
+  let owner=OwnerEpoch{actor:key().actor,epoch:1,token:0xabc};
+  let authority=Arc::new(TestSegmentAuthority{
+   epoch:std::sync::atomic::AtomicU64::new(1),
+   active:Mutex::new(ActiveSegment{
+    owner,generation:1,path:path.to_path_buf(),
+    anchor:CheckpointAnchor{
+     source_sequence:0,source_tip:[0;32],checkpoint_tip:[0;32]
+    },min_sequence:head.sequence,exact_head:Some(head),
+   }),
+   expected:Mutex::new(Some(head)),
+  });
+  (owner,authority)
+ }
+ #[test]
+ fn orphan_tail_requires_explicit_review_and_one_external_cas(){
+  let source=path();
+  let original=JournalHead{sequence:0,tip:[0;32]};
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  let writer=DurableInbox::open(&source).unwrap();
+  writer.prepare(key(),[1;32],[2;32],&frame).unwrap();
+  let local=writer.checked_head().unwrap();
+  drop(writer);
+  let (owner,authority)=fresh_test_segment_authority(&source,original);
+  let report=DurableInbox::inspect_authoritative_tail(
+   owner,authority.as_ref()
+  ).unwrap();
+  assert_eq!(report.status,TailStatus::UnanchoredTail);
+  assert_eq!(report.expected,original);
+  assert_eq!(report.local,local);
+  assert_eq!(report.unanchored_records,1);
+  assert_eq!(report.examples[0].phase,Phase::Prepared);
+  assert_eq!(report.examples[0].key,key());
+  assert!(matches!(
+   DurableInbox::adopt_single_tail_from_authority(
+    owner,authority.clone(),|_|Err(Error::Unresolved)
+   ),Err(Error::Unresolved)
+  ));
+  assert_eq!(lock(&authority.active).exact_head,Some(original));
+  let adopted=DurableInbox::adopt_single_tail_from_authority(
+   owner,authority.clone(),|audit|{
+    assert_eq!(audit.local,local);
+    assert_eq!(audit.examples[0].phase,Phase::Prepared);
+    Ok(())
+   }
+  ).unwrap();
+  assert_eq!(adopted.checked_head().unwrap(),local);
+  assert_eq!(adopted.prepare(key(),[1;32],[2;32],&frame).unwrap(),
+   Admission::Prepared);
+  assert_eq!(lock(&authority.active).min_sequence,local.sequence);
+  assert_eq!(lock(&authority.active).exact_head,Some(local));
+  drop(adopted);
+  std::fs::remove_file(source).unwrap();
+ }
+ #[test]
+ fn multi_record_orphan_tail_is_never_automatically_adopted(){
+  let source=path();
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  let writer=DurableInbox::open(&source).unwrap();
+  writer.prepare(key(),[1;32],[2;32],&frame).unwrap();
+  writer.mark_dispatched(key()).unwrap();
+  drop(writer);
+  let genesis=JournalHead{sequence:0,tip:[0;32]};
+  let (owner,authority)=fresh_test_segment_authority(&source,genesis);
+  let audit=DurableInbox::inspect_authoritative_tail(
+   owner,authority.as_ref()
+  ).unwrap();
+  assert_eq!(audit.status,TailStatus::UnanchoredTail);
+  assert_eq!(audit.unanchored_records,2);
+  assert_eq!(audit.examples[1].phase,Phase::IntentLogged);
+  let mut reviewed=false;
+  assert!(matches!(
+   DurableInbox::adopt_single_tail_from_authority(
+    owner,authority.clone(),|_|{
+     reviewed=true;Ok(())
+    }
+   ),Err(Error::Rollback)
+  ));
+  assert!(!reviewed);
+  assert_eq!(lock(&authority.active).exact_head,Some(genesis));
+  std::fs::remove_file(source).unwrap();
+ }
+ #[test]
+ fn forensic_detects_divergent_equal_sequence_and_authority_ahead(){
+  let source=path();
+  let writer=DurableInbox::open(&source).unwrap();
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  writer.prepare(key(),[1;32],[2;32],&frame).unwrap();
+  let local=writer.checked_head().unwrap();
+  drop(writer);
+  let (owner,authority)=fresh_test_segment_authority(
+   &source,JournalHead{sequence:local.sequence,tip:[99;32]}
+  );
+  assert_eq!(
+   DurableInbox::inspect_authoritative_tail(
+    owner,authority.as_ref()
+   ).unwrap().status,
+   TailStatus::Divergent
+  );
+  {
+   let mut active=lock(&authority.active);
+   active.min_sequence=local.sequence+1;
+   active.exact_head=Some(JournalHead{
+    sequence:local.sequence+1,tip:[88;32]
+   });
+  }
+  assert_eq!(
+   DurableInbox::inspect_authoritative_tail(
+    owner,authority.as_ref()
+   ).unwrap().status,
+   TailStatus::AuthorityAhead
+  );
+  std::fs::remove_file(source).unwrap();
+ }
  #[test]
  fn externally_selected_genesis_reopens_without_creating_missing_file(){
   let source=path();
