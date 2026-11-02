@@ -725,3 +725,14 @@ regression **sources**, NOT a pass report.
 - ShardedTable added per-shard clear that drops keys/values outside locks and isolates panicking destructors; atomic capacity claims are rolled back on unwind during hash insertion.
 - Not implemented: loop backedges and loop Phi, general nested/user-defined ADTs, cross-image stable ABI, complete ownership and async Actor lowering.
 - Entire change set is source-only: NO cargo check/test, CI, LLVM verification, native execution, sanitizer or benchmark has been run. Branch remains feature/runtime-s0, main untouched, no SQL/PG core dependency.
+
+
+## 2026-11-02 continued P0 compiler integration: reproducible Phi and lazy bool expressions (SOURCE ONLY)
+
+- Typed if/match Phi insertion is now sorted by the lexical local variable names rather than traversing a randomly seeded HashMap. Independent lowering/LLVM emission runs on the same .cer AST should allocate identical SSA register numbers and produce deterministic text. Added repeat-run source regressions for MIR and native LLVM IR; these were NOT run.
+- Tagged MIR now lowers `&&` and `||` using an actual short-circuit CFG. RHS is reached only on the applicable boolean branch; a bool Phi merges the skip constant with the RHS value. Nested boolean expressions remain forward SSA, and an RHS Option/Result `?` may early-return without being evaluated on the skip edge. Added MIR + LLVM regression sources.
+- Standalone function call expressions such as `f(3);` now execute without requiring a bound return value. Standalone `f()?;` propagates Option/Result failure and discards the success payload without escaping a lexical binding. Unsupported arbitrary expression statements remain explicit errors.
+- Replaced an obsolete negative regression that expected integer `+=` to fail after assignments were implemented. It now tests a genuinely unsupported aggregate compound assignment, with a positive test for integer `+=`.
+- `ShardedTable::insert` now releases its shard write lock before destroying a capacity-rejected user key, complementing existing replacement/removal and `clear` lock-safe destructors. A key whose Drop reenters its table is covered by source regression.
+- Added `examples/tagged-native/short-circuit.cer` documenting boolean short-circuiting, standalone calls and Result propagation.
+- Outstanding P0 compiler: loop backedge Phi/termination, complete generic ADT, ownership/drop, module ABI and real LLVM native validation. All changes stay on `feature/runtime-s0`, source-only with NO cargo, LLVM, CI, runtime or benchmark execution. PostgreSQL/SQL is not part of core.
