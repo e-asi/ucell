@@ -183,3 +183,60 @@ Production restrictions:
 - These source changes have NOT been compiled or exercised in real
   multi-node, network partition, Windows/Linux or crash/failover
   acceptance tests.
+
+
+## Dedicated nonblocking LEASE control plane (source-only)
+
+`LeaseControlPlane<A>::start(Arc<SharedLeaseScheduler<A>>)`
+creates **one Host-level control thread**, not one thread per Actor.
+The bounded channel accepts at most one queued lease poll command;
+when already full, new poll requests coalesce instead of allocating
+unbounded work. Poll reports have a bounded capacity of two batches.
+When telemetry is not consumed, reports can be dropped; health/fencing
+resides in the original shared `LeaseSupervisor` handles, not in
+the optional report queue.
+
+`FencedDurableTcpHost::poll_controlled(...)` sends a nonblocking
+`request_poll(max_lease_checks)` to the worker. The foreground
+Host checks only (a) that the current Actor is still bound to the
+EXACT registered Arc lease and (b) `lease.check_local()`, using a
+conservative `Instant` deadline. It does not issue an extra
+PostgreSQL SELECT just to perform lease admission.
+
+**Initial renewal is mandatory:** `LeaseSupervisor::new` now
+performs a real external `renew_owner` to establish a full TTL,
+measuring the safe local deadline from the time BEFORE the renewal
+request, not its acknowledgement. The local deadline subtracts
+a heartbeat interval as safety margin. Every successful renewal
+updates that deadline from the time before its SQL request. Read-only
+verification never extends it. A stalled/unresponsive worker, missed
+deadline, concurrent owner retirement, or disconnected worker causes
+immediate permanent LOCAL fencing. Releasing/retiring the old handle
+does not authorize a new owner; the latter must claim a higher
+epoch and recover its authoritative journal head.
+
+`LeaseControlPlane::shutdown` immediately revokes all registered
+local leases, closes the worker command channel and does not join a
+potentially blocked PostgreSQL operation. The worker can only exit
+when that operation returns, so configure finite PostgreSQL socket
+and query timeouts; server-side owner fencing at COMMIT remains
+mandatory. This prevents the shutdown path itself from blocking
+Host retirement on an unavailable DB.
+
+**Precise scope:** only the lease verification/renewal control work
+has been moved to the dedicated worker. `DurableTcpService::poll`
+still performs journal fsync, external exact-head CAS and execution
+pump operations which CAN BLOCK. `GuardedSqlActor::execute_wire_once`
+also runs synchronous PostgreSQL transactions. Do NOT advertise the
+whole Host as nonblocking or zero-pause. Real deployments need a
+dedicated durable I/O executor and backpressure for these workloads.
+
+The shared scheduler now keys concurrent `in_flight` work by the
+FULL original `OwnerEpoch`, so an old owner renewal completing
+after retirement can neither clear nor overwrite the new owner's
+in-flight marker. Registration checks conservative local expiry,
+not only the atomic sealed bit.
+
+Source tests cover local deadline expiry without a database call,
+worker poll+shutdown, exact owner retirement, and bounded control
+channels. No tests or cross-platform fault injection have run.
