@@ -337,6 +337,20 @@ pub fn emit_actor_core(ir:&MirFunction,state_fields:usize)->Result<String>{
 /// Complete scalar .cer -> AST -> typed MIR -> LLVM textual IR path.
 /// Actual native binary generation remains delegated to clang.
 pub fn emit_ir(program:&Program)->Result<String>{
+ // A compilation unit containing tagged sums uses the distinct,
+ // explicitly typed aggregate MIR/LLVM profile. Never reinterpret
+ // Option/Result as scalar register values or sentinel integers.
+ // This native bootstrap requires all functions in that unit to
+ // have one supported tagged result ABI; mixed scalar/sum ABI is
+ // deliberately rejected pending a shared type-aware dispatcher.
+ let tagged=program.items.iter().any(|item|matches!(item,
+  ucellc_parser::Item::Function(function) if
+   function.output.as_ref().is_some_and(|ty|
+    matches!(ty.name.as_str(),"Option"|"Result"))
+ ));
+ if tagged{
+  return tagged_llvm::emit_ir(program);
+ }
  let functions=lower_functions(program)
   .map_err(|error|CodegenError(error.message))?;
  let mut signatures=HashMap::new();
