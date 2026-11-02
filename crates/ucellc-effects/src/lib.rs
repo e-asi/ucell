@@ -96,6 +96,20 @@ mod tests{
  use super::*;
  use ucellc_parser::parse;
  #[test]
+ fn match_arms_cannot_hide_effects_inside_upgrade(){
+  let ast=ucellc_parser::parse(
+   "actor X { upgrade from 1 to 2 (old: State) { match true { true => { print(old); }, false => { return old; } } } }"
+  ).unwrap();
+  assert!(check(&ast).iter().any(|d|d.code=="UpgradeHasExternalEffect"));
+ }
+ #[test]
+ fn await_inside_match_requires_async_handler(){
+  let ast=ucellc_parser::parse(
+   "fn sync(flag:bool) { match flag { true => { await fetch(); }, false => { return; } } }"
+  ).unwrap();
+  assert!(check(&ast).iter().any(|d|d.code=="AwaitOutsideAsync"));
+ }
+ #[test]
  fn rejects_effectful_upgrade(){
   let source="actor X { upgrade from 1 to 2 (old: State) { print(old); } }";
   let ast=parse(source).unwrap();
