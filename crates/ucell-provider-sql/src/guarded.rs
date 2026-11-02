@@ -7,7 +7,7 @@ use postgres::Transaction;
 use sha2::{Digest,Sha256};
 use ucell_inbox::{Error as InboxError,OwnerEpoch,RequestKey};
 use ucell_postgres_authority::{
- LeaseSupervisor,PgAuthority,SqlOnceResult
+ LeaseSupervisor,SharedLeaseScheduler,PgAuthority,SqlOnceResult
 };
 use ucell_release::durable_wire_gate::{
  DurableWireGate,ExistingWireRequest
@@ -20,17 +20,36 @@ use super::{Error,reconcile_confirmed_sql,validate_response};
 /// transactions and read-only reconciliation evidence.
 pub struct GuardedSqlActor{
  authority:Arc<PgAuthority>,
- lease:LeaseSupervisor<PgAuthority>,
+ lease:Arc<LeaseSupervisor<PgAuthority>>,
 }
 impl GuardedSqlActor{
  pub fn new(
   authority:Arc<PgAuthority>,owner:OwnerEpoch,
   ttl:Duration,heartbeat:Duration
  )->Result<Self,Error>{
-  let lease=LeaseSupervisor::new(
+  let lease=Arc::new(LeaseSupervisor::new(
    authority.clone(),owner,ttl,heartbeat
-  ).map_err(Error::Provider)?;
+  ).map_err(Error::Provider)?);
   Ok(Self{authority,lease})
+ }
+ /// Register the same lease handle with a shared Host scheduler
+ /// BEFORE returning any Effect capability. The caller must drive
+ /// scheduler.poll() on an independent Host service scheduler even
+ /// while all Actor mailboxes are idle.
+ pub fn new_registered(
+  authority:Arc<PgAuthority>,
+  scheduler:&SharedLeaseScheduler<PgAuthority>,
+  owner:OwnerEpoch,ttl:Duration,heartbeat:Duration
+ )->Result<Self,Error>{
+  let guarded=Self::new(authority,owner,ttl,heartbeat)?;
+  scheduler.register(Arc::clone(&guarded.lease))
+   .map_err(Error::Schedule)?;
+  Ok(guarded)
+ }
+ /// The returned handle is registered with SharedLeaseScheduler,
+ /// and retirement permanently invalidates this SAME Host adapter.
+ pub fn lease_handle(&self)->Arc<LeaseSupervisor<PgAuthority>>{
+  Arc::clone(&self.lease)
  }
  pub fn owner(&self)->OwnerEpoch{self.lease.owner()}
  pub fn is_fenced(&self)->bool{self.lease.is_fenced()}
@@ -90,6 +109,10 @@ impl GuardedSqlActor{
   // Also check the previously committed bytes on replay: no
   // response from another signed Handler can be returned.
   validate_response(wire,result.response())?;
+  // A registered lease can be retired while the SQL transaction is
+  // in flight. SQL may have committed, but return an uncertain error
+  // rather than reporting a stale Host as current.
+  self.lease.verify_healthy().map_err(Error::Provider)?;
   Ok(result)
  }
  /// Only a matching, positively committed canonical SQL receipt
