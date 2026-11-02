@@ -148,6 +148,37 @@ impl UpgradeCoordinator {
         }
         Ok(())
     }
+    /// Give up this coordinator's ownership after a different publisher
+    /// changed the active (version, epoch) publication ticket. This does
+    /// NOT restore Actor states or undo external side effects: an operator
+    /// must separately reconcile Actors migrated by the abandoned release.
+    /// Refuses abandonment while this coordinator is still the publisher,
+    /// because its normal health-gated commit(false) must perform rollback.
+    pub fn abandon_superseded(&self)->Result<(),UpgradeError>{
+        let mut phase=lock(&self.phase);
+        if !matches!(*phase,ReleasePhase::Active|ReleasePhase::Migrating){
+            return Err(UpgradeError::InvalidPhase);
+        }
+        let target=(*lock(&self.target)).ok_or(UpgradeError::UnknownVersion)?;
+        let epoch=(*lock(&self.published_epoch))
+            .ok_or(UpgradeError::UnknownVersion)?;
+        if self.registry.active_ticket()==(target,epoch){
+            return Err(UpgradeError::StateConflict);
+        }
+        // No native destructor may run under the coordinator mutexes:
+        // the image guards are moved out before changing the phase.
+        let old=lock(&self.previous).take();
+        let staged=lock(&self.staged).take();
+        *lock(&self.target)=None;
+        *lock(&self.baseline_epoch)=None;
+        *lock(&self.published_epoch)=None;
+        *phase=ReleasePhase::Aborted;
+        drop(phase);
+        drop(staged);
+        drop(old);
+        self.registry.retire_if_unpinned(target);
+        Ok(())
+    }
     pub fn start_migration(&self) -> Result<(), UpgradeError> {
         let mut phase = lock(&self.phase);
         if *phase != ReleasePhase::Active { return Err(UpgradeError::InvalidPhase); }
@@ -613,6 +644,28 @@ mod tests {
         assert_eq!(registry.active().version,1);
         upgrade.cancel_prepared().unwrap();
         assert_eq!(registry.versions(),vec![1,3]);
+    }
+    #[test]
+    fn superseded_publisher_can_release_pins_without_overwriting_successor(){
+        let registry=Arc::new(CodeRegistry::new(
+            CodeImage::new(1,[1;32],1,()),3).unwrap());
+        let coordinator=UpgradeCoordinator::new(Arc::clone(&registry));
+        coordinator.prepare_verified(CodeImage::new(2,[2;32],2,())).unwrap();
+        coordinator.preflight(2).unwrap();
+        drop(coordinator.activate().unwrap());
+        coordinator.start_migration().unwrap();
+        assert_eq!(coordinator.abandon_superseded(),
+            Err(UpgradeError::StateConflict));
+        registry.stage(CodeImage::new(3,[3;32],3,())).unwrap();
+        drop(registry.activate(3).unwrap());
+        assert_eq!(coordinator.commit(false),
+            Err(UpgradeError::ConcurrentActivation));
+        assert_eq!(coordinator.abandon_superseded(),Ok(()));
+        assert_eq!(coordinator.phase(),ReleasePhase::Aborted);
+        assert_eq!(registry.active().version,3);
+        assert_eq!(registry.versions(),vec![1,3]);
+        assert_eq!(coordinator.abandon_superseded(),
+            Err(UpgradeError::InvalidPhase));
     }
     #[test]
     fn success_gate_refuses_to_commit_a_superseded_release(){
