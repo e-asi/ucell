@@ -22,10 +22,26 @@ pub struct ActiveSegment{
  pub exact_head:Option<JournalHead>,
 }
 impl ActiveSegment{
+ /// Only generation 1 may refer to the pre-checkpoint UCELINBX format.
+ /// Its all-zero anchor is an explicit legacy/genesis marker, NOT a
+ /// checkpoint authentication shortcut. It still requires an external
+ /// ownership epoch and externally advanced rollback sequence floor.
+ pub fn is_legacy_genesis(&self)->bool{
+  self.generation==1&&self.anchor.source_sequence==0&&
+   self.anchor.source_tip==[0;32]&&self.anchor.checkpoint_tip==[0;32]
+ }
  pub fn validate(&self)->Result<(),Error>{
   self.owner.validate()?;
   if self.generation==0||self.path.as_os_str().is_empty()||
      self.min_sequence<self.anchor.source_sequence{
+   return Err(Error::UnanchoredCheckpoint);
+  }
+  let blank=self.anchor.source_sequence==0&&
+   self.anchor.source_tip==[0;32]&&self.anchor.checkpoint_tip==[0;32];
+  if blank&&!self.is_legacy_genesis(){
+   return Err(Error::UnanchoredCheckpoint);
+  }
+  if self.generation>1&&self.anchor.checkpoint_tip==[0;32]{
    return Err(Error::UnanchoredCheckpoint);
   }
   if self.exact_head.is_some_and(|head|
