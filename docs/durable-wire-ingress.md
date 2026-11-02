@@ -242,6 +242,46 @@ saturated execution admission, malformed/conflicting request rejection
 and verified reconciliation after a journal reopen. The fixtures were
 not compiled or executed, per the source-first development policy.
 
+## Canonical TCP response writer and client decoder
+
+The existing `ucell-net::wire_routed::WireReplyPort` now has
+`send_canonical_packet(packet)` for the *exact* `UCELRESP` bytes
+returned by `DurableResult::Replied` or `DurableIngress::Replay`.
+It decodes and verifies the response, then checks the original Actor
+type, Handler ID, client schema and 128-bit request ID against the
+same-connection reply capability. A mismatch or corrupt frame is
+rejected **before** taking an outbound queue slot. Successfully
+validated bytes are prefixed with the existing 4-byte little-endian
+TCP frame length and enqueued via `ReadHandle::send`, reusing bounded
+per-socket and global outbound budgets. A cloned reply capability
+admits at most one successful send; failures before admission may
+retry the same packet.
+
+The new `ucell-net::wire_canonical_replies::CanonicalReplyDecoder`
+incrementally decodes the framed UCELRESP stream, validates payload
+and checksum, keeps only one incomplete frame, and poisons the
+connection on corrupt framing instead of attempting unsafe byte
+resynchronization. The older UCELRPLY protocol and decoder remain
+separate for compatibility.
+
+For example, from a Host-controlled event loop with a retained
+`RoutedWire::reply_port` belonging to the original connection:
+
+```rust
+let receipt = original_reply_port.send_canonical_packet(committed_packet)?;
+ // Receipt means the nonblocking writer accepted the bytes.
+ // Peer delivery is NOT confirmed until the application/transport
+ // has its own acknowledgement contract.
+```
+
+The source-level reply-port writer is **not yet automatically wired**
+to `ActorWireServer` + `DurableActorRoutePump` lifecycle; an
+application must retain and correlate reply capabilities, drive
+`poll()` and report network failures. TLS, client authentication,
+disconnect ownership, retry policy and end-to-end Host integration
+remain open. Neither socket write completion nor retry implies
+external Effect exactly-once execution.
+
 ## Limits and boundaries
 
 - A committed WireResponse does not prove the external database,
