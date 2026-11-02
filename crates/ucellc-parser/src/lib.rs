@@ -20,7 +20,11 @@ pub struct Type{pub name:String,pub arguments:Vec<Type>}
 pub struct Parameter{pub name:String,pub ty:Type}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Function{
- pub name:String,pub type_params:Vec<String>,pub is_async:bool,pub public:bool,pub message_id:Option<u32>,
+ pub name:String,pub type_params:Vec<String>,
+ /// Optional built-in scalar constraint parallel to type_params.
+ /// None permits any i64/u64/bool scalar. Integer restricts i64/u64;
+ /// Bool restricts bool. No trait dispatch or dynamic dictionary.
+ pub type_bounds:Vec<Option<String>>,pub is_async:bool,pub public:bool,pub message_id:Option<u32>,
  pub params:Vec<Parameter>,pub output:Option<Type>,pub body:Vec<Statement>,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -115,6 +119,7 @@ impl Parser{
   }else{None};
   let name=self.name()?;
   let mut type_params=Vec::new();
+  let mut type_bounds=Vec::new();
   if self.eat("<"){
    if on{return self.fail("generic Actor handlers are not yet supported");}
    if self.at(">") {return self.fail("generic declaration requires type parameters");}
@@ -124,6 +129,8 @@ impl Parser{
      return self.fail("duplicate generic type parameter");
     }
     type_params.push(parameter);
+    let bound=if self.eat(":"){Some(self.name()?)}else{None};
+    type_bounds.push(bound);
     if type_params.len()>8{return self.fail("too many generic parameters (maximum 8)");}
     if !self.eat(","){break;}
    }
@@ -133,7 +140,7 @@ impl Parser{
    else{return self.fail("expected function parameters");};
   let output=if self.eat("->"){Some(self.ty()?)}else{None};
   let body=self.block()?;
-  Ok(Function{name,type_params,is_async:async_flag,public,message_id,params,output,body})
+  Ok(Function{name,type_params,type_bounds,is_async:async_flag,public,message_id,params,output,body})
  }
  fn actor(&mut self)->Result<Actor,Diagnostic>{
   let name=self.name()?;
@@ -436,6 +443,21 @@ mod tests{
   assert_eq!(ast.imports,vec!["app.math","app.strings"]);
   assert!(parse("module app.main; import app.math; import app.math; fn f() {}").is_err());
   assert!(parse("module app.main; import app.; fn f() {}").is_err());
+ }
+ #[test]
+ fn bounded_builtin_generic_constraints_are_retained(){
+  let ast=parse(
+   "fn twice<T:Integer>(n:T)->T{return n+n;} \
+    fn id<A:Scalar,B:Bool>(a:A,b:B)->A{return a;}"
+  ).unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!("expected function");};
+  assert_eq!(f.type_params,vec!["T"]);
+  assert_eq!(f.type_bounds,vec![Some("Integer".into())]);
+  let Item::Function(g)=&ast.items[1] else{panic!("expected function");};
+  assert_eq!(g.type_bounds,vec![
+   Some("Scalar".into()),Some("Bool".into())
+  ]);
+  assert!(parse("fn bad<T:>(n:T)->T{return n;}").is_err());
  }
  #[test]
  fn generic_function_parameters_are_preserved(){
