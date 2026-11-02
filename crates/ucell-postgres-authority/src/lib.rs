@@ -464,6 +464,44 @@ impl SegmentAuthority for PgAuthority{
   ).map_err(db)?;
   if changed==1{Ok(())}else{Err(Error::Fenced)}
  }
+ fn publish_reconciled_long_tail(
+  &self,owner:OwnerEpoch,generation:u64,
+  expected:JournalHead,updated:JournalHead,records:u64
+ )->Result<(),Error>{
+  owner.validate()?;
+  // The journal is capped at 64 MiB; each UCELINBX record has a
+  // minimum of 125 header + 32 digest bytes. This independent
+  // upper bound prevents an arbitrary multi-million-record CAS.
+  const MAX_RECORDS:u64=64*1024*1024/157;
+  if generation==0||
+     records<=ucell_inbox::tail_recovery::MAX_REVIEW_RECORDS as u64||
+     records>MAX_RECORDS||
+     expected.sequence.checked_add(records)!=Some(updated.sequence)||
+     updated.tip==[0;32]{return Err(Error::Fenced);}
+  let (id,inc)=identity(owner.actor)?;
+  let epoch=owner.epoch.to_le_bytes().to_vec();
+  let token=owner.token.to_le_bytes().to_vec();
+  let generation=generation.to_le_bytes().to_vec();
+  let before_seq=expected.sequence.to_le_bytes().to_vec();
+  let before_tip=expected.tip.to_vec();
+  let next_seq=updated.sequence.to_le_bytes().to_vec();
+  let next_tip=updated.tip.to_vec();
+  // One atomic update: no page checkpoints and no intermediate
+  // adoption. A lost DB acknowledgement requires renewed review
+  // of the independently selected exact head, never blind retry.
+  let changed=lock(&self.client).execute(
+   "UPDATE ucell_actor_authority
+    SET exact_sequence=$8,exact_tip=$9,min_sequence=$8
+    WHERE actor_id=$1 AND incarnation=$2
+      AND owner_epoch=$3 AND owner_token=$4
+      AND lease_until>clock_timestamp()
+      AND generation=$5
+      AND exact_sequence=$6 AND exact_tip=$7",
+   &[&id,&inc,&epoch,&token,&generation,&before_seq,&before_tip,
+     &next_seq,&next_tip]
+  ).map_err(db)?;
+  if changed==1{Ok(())}else{Err(Error::Fenced)}
+ }
  fn publish_head(
   &self,owner:OwnerEpoch,generation:u64,
   expected:JournalHead,updated:JournalHead
