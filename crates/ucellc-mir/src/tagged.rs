@@ -1349,6 +1349,96 @@ mod tests{
    .any(|op|matches!(op,Op::Phi{..})));
  }
  #[test]
+ fn nested_while_loops_with_checked_arithmetic_preserve_ssa_dominance(){
+  let ast=parse(r#"
+   fn main()->i64{
+    let outer:i64=0;
+    let total:i64=0;
+    while outer<3{
+     let inner:i64=0;
+     while inner<2{
+      total+=outer+inner;
+      inner+=1;
+     }
+     outer+=1;
+    }
+    return total;
+   }
+  "#).unwrap();
+  let functions=lower(&ast).unwrap();
+  assert_eq!(functions.len(),1);
+  assert!(functions[0].blocks.iter().flat_map(|b|&b.operations)
+   .filter(|op|matches!(op,Op::Phi{..})).count()>=4);
+ }
+ #[test]
+ fn rejected_loop_phi_must_not_read_non_dominating_branch_value(){
+  let signature=Signature{
+   parameters:vec![],result:Kind::Scalar(Scalar::I64),
+  };
+  let mut names=HashMap::new();
+  names.insert("main".into(),signature.clone());
+  let function=FunctionMir{
+   name:"main".into(),signature,
+   kinds:vec![
+    Kind::Scalar(Scalar::I64),Kind::Scalar(Scalar::I64),
+    Kind::Scalar(Scalar::Bool),Kind::Scalar(Scalar::I64),
+    Kind::Scalar(Scalar::I64),
+   ],
+   parameters:vec![],
+   blocks:vec![
+    BasicBlock{
+     operations:vec![Op::ConstI64{dest:Reg(0),value:0}],
+     exit:Some(Exit::Jump(Block(1))),
+    },
+    BasicBlock{
+     operations:vec![
+      Op::Phi{dest:Reg(1),sources:vec![
+       (Block(0),Reg(0)),(Block(2),Reg(3))
+      ]},
+      Op::ConstBool{dest:Reg(2),value:true},
+     ],
+     exit:Some(Exit::Branch{cond:Reg(2),yes:Block(2),no:Block(3)}),
+    },
+    BasicBlock{
+     operations:vec![Op::ConstI64{dest:Reg(3),value:7}],
+     exit:Some(Exit::Jump(Block(1))),
+    },
+    BasicBlock{
+     operations:vec![Op::ConstI64{dest:Reg(4),value:9}],
+     exit:Some(Exit::Return(Reg(4))),
+    },
+   ],
+  };
+  assert!(verify(&function,&names).is_ok());
+  let mut corrupt=function.clone();
+  if let Op::Phi{sources,..}=&mut corrupt.blocks[1].operations[0]{
+   sources[1]=(Block(2),Reg(4)); // defined only in the exit block
+  }
+  assert!(verify(&corrupt,&names).is_err());
+ }
+ #[test]
+ fn unsafe_payload_tag_fact_must_not_leak_across_while_backedge(){
+  let ast=parse(r#"
+   fn main()->Option<i64>{
+    let state:Option<i64>=Some(2);
+    let i:i64=0;
+    while i<2{
+     match state{
+      Some(v)=>{state=None();},
+      None=>{state=Some(3);}
+     }
+     i+=1;
+    }
+    match state{
+     Some(n)=>{return Some(n);},
+     None=>{return None();}
+    }
+   }
+  "#).unwrap();
+  assert!(lower(&ast).is_ok(),
+   "every iteration must branch on the CURRENT variant tag");
+ }
+ #[test]
  fn while_loop_with_scalar_and_sum_locals_builds_header_backedge_phi(){
   let ast=parse(r#"
    fn main()->Option<i64>{
