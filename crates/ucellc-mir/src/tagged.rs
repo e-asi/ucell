@@ -781,7 +781,28 @@ fn verify_ssa(function:&FunctionMir)->Result<()>{
    }
    live
   };
+  let mut non_phi=false;
   for op in &block.operations{
+   if let Op::Phi{dest,sources}=op{
+    if index==0||non_phi||sources.len()!=predecessors[index].len(){
+     return fail("tagged Phi must lead a join and cover every predecessor");
+    }
+    let mut seen=HashSet::new();
+    for (block,reg) in sources{
+     if !seen.insert(block.0)||
+        !predecessors[index].contains(&block.0)||
+        !out[block.0].contains(reg){
+      return fail("tagged Phi reads undefined or duplicate incoming edge");
+     }
+    }
+    if dest.0>=function.kinds.len()||
+       !globally_defined.insert(*dest){
+     return fail("tagged Phi has invalid or duplicate destination");
+    }
+    live.insert(*dest);
+    continue;
+   }
+   non_phi=true;
    let (dest,uses):(Reg,Vec<Reg>)=match op{
     Op::ConstI64{dest,..}|Op::ConstU64{dest,..}|
     Op::ConstBool{dest,..}=>(*dest,vec![]),
@@ -796,6 +817,7 @@ fn verify_ssa(function:&FunctionMir)->Result<()>{
     Op::Make{dest,payload,..}=>(*dest,payload.iter().copied().collect()),
     Op::IsTag{dest,source,..}|Op::Payload{dest,source,..}=>
      (*dest,vec![*source]),
+    Op::Phi{..}=>unreachable!("Phi handled at block start"),
    };
    if uses.iter().any(|reg|!live.contains(reg)){
     return fail(format!(
@@ -993,6 +1015,15 @@ pub fn verify(function:&FunctionMir,signatures:&HashMap<String,Signature>)->Resu
       _=>return fail("invalid tagged variant payload"),
      }
     }
+    Op::Phi{dest,sources}=>{
+     if sources.is_empty(){return fail("empty tagged Phi");}
+     let target=kind(*dest)?;
+     for (_,source) in sources{
+      if kind(*source)?!=target{
+       return fail("tagged Phi incoming types do not match destination");
+      }
+     }
+    }
     Op::IsTag{dest,source,tag}=>{
      if kind(*dest)?!=Kind::Scalar(Scalar::Bool)||
        !matches!(kind(*source)?,Kind::Sum(_))||*tag>1{
@@ -1022,6 +1053,29 @@ pub fn verify(function:&FunctionMir,signatures:&HashMap<String,Signature>)->Resu
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn verifier_rejects_phi_with_nonpredecessor_and_missing_edges(){
+  let signature=Signature{
+   parameters:vec![],result:Kind::Scalar(Scalar::I64),
+  };
+  let mut names=HashMap::new();
+  names.insert("main".into(),signature.clone());
+  let function=FunctionMir{
+   name:"main".into(),signature,
+   kinds:vec![
+    Kind::Scalar(Scalar::I64),Kind::Scalar(Scalar::I64),
+   ],
+   parameters:vec![],
+   blocks:vec![
+    BasicBlock{operations:vec![Op::ConstI64{dest:Reg(0),value:1}],
+     exit:Some(Exit::Jump(Block(1)))},
+    BasicBlock{operations:vec![Op::Phi{
+     dest:Reg(1),sources:vec![(Block(1),Reg(0))]
+    }],exit:Some(Exit::Return(Reg(1)))},
+   ],
+  };
+  assert!(verify(&function,&names).is_err());
+ }
  #[test]
  fn typed_if_assignment_creates_phi_for_scalar_and_sum_locals(){
   let ast=parse(r#"
