@@ -305,6 +305,45 @@ impl PgAuthority{
   })
  }
 
+ /// Independently confirmed provider result for an uncertain
+ /// inbox IntentLogged request. The exact stable idempotency key,
+ /// release ID and fingerprint MUST match. This is a READ of the
+ /// original committed transaction, not a repeat of the Effect.
+ ///
+ /// None means "not present in this ledger" and is NOT proof that an
+ /// out-of-database or in-flight native Effect never happened. Only
+ /// Some(bytes) may serve as positive committed-result evidence.
+ pub fn confirmed_sql_response(
+  &self,owner:OwnerEpoch,key:RequestKey,
+  release_id:[u8;32],fingerprint:[u8;32]
+ )->Result<Option<Vec<u8>>,Error>{
+  if key.actor!=owner.actor||key.request_id==0||
+     release_id==[0;32]||fingerprint==[0;32]{
+   return Err(Error::Invalid);
+  }
+  let (actor,incarnation)=identity(key.actor)?;
+  let request=key.request_id.to_le_bytes().to_vec();
+  let release=release_id.to_vec();
+  let digest=fingerprint.to_vec();
+  self.with_fenced_sql(owner,|transaction|{
+   let row=transaction.query_opt(
+    "SELECT release_id,fingerprint,response
+     FROM ucell_actor_effect_once
+     WHERE actor_id=$1 AND incarnation=$2 AND request_id=$3",
+    &[&actor,&incarnation,&request]
+   ).map_err(db)?;
+   let Some(row)=row else{return Ok(None);};
+   let old_release:Vec<u8>=row.try_get("release_id").map_err(db)?;
+   let old_fingerprint:Vec<u8>=row.try_get("fingerprint").map_err(db)?;
+   if old_release!=release||old_fingerprint!=digest{
+    return Err(Error::Conflict);
+   }
+   let response:Vec<u8>=row.try_get("response").map_err(db)?;
+   if response.len()>1024*1024{return Err(Error::Corrupt);}
+   Ok(Some(response))
+  })
+ }
+
  /// Voluntarily expire the lease. This is NOT a substitute for
  /// provider-side fencing of native Effects already in flight.
  pub fn release(&self,owner:OwnerEpoch)->Result<(),Error>{
