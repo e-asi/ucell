@@ -130,7 +130,8 @@ pub enum RestartStrategy{
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum SupervisorError{
- RestartLimit,RestartPending,Spawn(RuntimeError),FactoryPanicked,Closed
+ RestartLimit,RestartPending,InvalidChildSelection,
+ Spawn(RuntimeError),FactoryPanicked,Closed
 }
 /// A stopped group awaits completion of ALL in-flight old handlers.
 struct RestartBatch{
@@ -193,6 +194,9 @@ impl<'a> Supervisor<'a>{
  {
   if self.stopped{return Err(SupervisorError::Closed);}
   if let Some(error)=self.terminal{return Err(error);}
+  if self.pending_batch.is_some()||self.rolling_active{
+   return Err(SupervisorError::RestartPending);
+  }
   let factory:Factory<M>=Arc::new(move||Box::new(factory()));
   // Never publish an address or child spec before both factory and
   // Runtime::spawn have completed successfully.
@@ -226,7 +230,10 @@ impl<'a> Supervisor<'a>{
   F:Fn()->H+Send+Sync+'static,
   H:FnMut(M,&ActorContext)->ActorDecision+Send+'static,
  {
-  if self.stopped||self.terminal.is_some(){return Err(RuntimeError::Shutdown);}
+  if self.stopped||self.terminal.is_some()||
+     self.pending_batch.is_some()||self.rolling_active{
+   return Err(RuntimeError::Shutdown);
+  }
   let factory:Factory<M>=Arc::new(move||Box::new(factory()));
   let actor=self.runtime.spawn(capacity,factory())?;
   actor.watch_exit(self.exit_tx.clone())
@@ -282,13 +289,32 @@ impl<'a> Supervisor<'a>{
  /// this primitive is not an all-or-nothing code-image upgrade.
  /// A return of 0 means there are no registered children.
  pub fn request_sequential_restart(&mut self)->Result<usize,SupervisorError>{
+  let all=(0..self.children.len()).collect::<Vec<_>>();
+  self.request_sequential_restart_children(&all)
+ }
+ /// Restart a selected SET of child indices one at a time in caller
+ /// order. All indexes are validated and the full restart budget is
+ /// checked BEFORE any Actor is asked to drain.
+ ///
+ /// Callers should select stable indices from the current Supervisor
+ /// snapshot; registrations are rejected until the rollout completes.
+ /// Repeated or out-of-range child indexes are rejected atomically.
+ pub fn request_sequential_restart_children(
+  &mut self,children:&[usize],
+ )->Result<usize,SupervisorError>{
   if self.stopped{return Err(SupervisorError::Closed);}
   if let Some(error)=self.terminal{return Err(error);}
   if self.pending_batch.is_some()||self.rolling_active{
    return Err(SupervisorError::RestartPending);
   }
-  let count=self.children.len();
+  let count=children.len();
   if count==0{return Ok(0);}
+  let mut unique=std::collections::HashSet::with_capacity(count);
+  if children.iter().any(|index|
+   *index>=self.children.len()||!unique.insert(*index)
+  ){
+   return Err(SupervisorError::InvalidChildSelection);
+  }
   let now=Instant::now();
   while self.history.front().is_some_and(|then|
    now.saturating_duration_since(*then)>self.window
@@ -296,12 +322,12 @@ impl<'a> Supervisor<'a>{
   if count>self.max_restarts.saturating_sub(self.history.len()){
    return Err(SupervisorError::RestartLimit);
   }
-  self.rolling_remaining=(1..count).collect();
+  self.rolling_remaining=children[1..].iter().copied().collect();
   self.rolling_active=true;
   self.pending_batch=Some(RestartBatch{
-   affected:vec![0],replace:vec![0],began:now,
+   affected:vec![children[0]],replace:vec![children[0]],began:now,
   });
-  self.children[0].close_after_drain();
+  self.children[children[0]].close_after_drain();
   Ok(count)
  }
  /// True while an explicitly requested, sequential rolling restart is
@@ -471,6 +497,54 @@ mod tests{
   assert_eq!(address.id(),original,
    "administrative graceful close must not trigger Permanent restart");
   supervisor.shutdown();
+ }
+ #[test]
+ fn selected_sequential_rollout_preserves_unselected_actor_addresses(){
+  let runtime=Runtime::new(2,1).unwrap();
+  let mut sup=Supervisor::new(&runtime,4,Duration::from_secs(10));
+  let a=sup.add(4,||move|_:u64,_:&ActorContext|ActorDecision::Continue)
+   .unwrap();
+  let b=sup.add(4,||move|_:u64,_:&ActorContext|ActorDecision::Continue)
+   .unwrap();
+  let c=sup.add(4,||move|_:u64,_:&ActorContext|ActorDecision::Continue)
+   .unwrap();
+  let original=[a.id(),b.id(),c.id()];
+  assert_eq!(sup.request_sequential_restart_children(&[2,0]),Ok(2));
+  assert_eq!(sup.try_add(4,||move|_:(),_:&ActorContext|
+   ActorDecision::Continue).err(),Some(SupervisorError::RestartPending));
+  assert_eq!(sup.request_sequential_restart_children(&[1]),
+   Err(SupervisorError::RestartPending));
+  let deadline=Instant::now()+Duration::from_secs(4);
+  let mut published=0usize;
+  while sup.sequential_restart_pending(){
+   published+=sup.poll().unwrap();
+   assert!(Instant::now()<deadline);
+   thread::yield_now();
+  }
+  assert_eq!(published,2);
+  assert_ne!(a.id(),original[0]);
+  assert_eq!(b.id(),original[1]);
+  assert_ne!(c.id(),original[2]);
+  assert!(a.try_send(1).is_ok());
+  assert!(b.try_send(1).is_ok());
+  assert!(c.try_send(1).is_ok());
+  sup.shutdown();
+ }
+ #[test]
+ fn invalid_sequential_selection_is_rejected_before_closing_ingress(){
+  let runtime=Runtime::new(1,1).unwrap();
+  let mut sup=Supervisor::new(&runtime,3,Duration::from_secs(10));
+  let actor=sup.add(4,||move|_:u64,_:&ActorContext|
+   ActorDecision::Continue).unwrap();
+  let original=actor.id();
+  assert_eq!(sup.request_sequential_restart_children(&[0,0]),
+   Err(SupervisorError::InvalidChildSelection));
+  assert_eq!(sup.request_sequential_restart_children(&[1]),
+   Err(SupervisorError::InvalidChildSelection));
+  assert_eq!(sup.request_sequential_restart_children(&[]),Ok(0));
+  assert_eq!(actor.id(),original);
+  assert!(actor.try_send(3).is_ok());
+  sup.shutdown();
  }
  #[test]
  fn sequential_restart_preserves_other_actor_admission_until_its_turn(){
