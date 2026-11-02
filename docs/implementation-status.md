@@ -17,6 +17,9 @@ Working branch: feature/runtime-s0 (one branch). Source has been committed witho
 - DIST-03 partial: immutable canonical snapshots; no durable atomic business transaction.
 - Examples: Rust Actor counter, Rust live TCP state switch, native cdylib guest and signed ARB -> verified cache -> OS-load -> Actor migration with one live TCP connection (source only).
 
+
+- JOURNAL replay hardening partial: `DurableInbox::checked_find` rejects replay inspection after append/fsync poisoning; `DurableWireGate` applies it to committed-response lookup and evidence-verified reconciliation. The legacy `find` remains for inspection only; poisoned journals require explicit repair, not an unsafe truncate. Host counters record admission, replay, uncertain, rejection, Full retry attempts and outbound queue refusals. Test fixtures are source-only, unexecuted.
+
 ## Required before claiming a language/runtime release
 
 ### Gate S0
