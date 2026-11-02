@@ -261,6 +261,15 @@ impl Parser{
    }
   };
   loop{
+   // Postfix propagation binds tighter than arithmetic and assignment.
+   // It is represented as an explicit AST operator so that HIR can
+   // validate its enclosing Option/Result return ABI before any
+   // backend attempts a lowering.
+   if self.at("?")&&30>=min_power{
+    self.advance();
+    lhs=Expr::Unary{operator:"try".into(),operand:Box::new(lhs)};
+    continue;
+   }
    if self.at("(")&&30>=min_power{
     self.advance();let mut arguments=Vec::new();
     while !self.at(")"){
@@ -443,6 +452,20 @@ mod tests{
   assert_eq!(ast.imports,vec!["app.math","app.strings"]);
   assert!(parse("module app.main; import app.math; import app.math; fn f() {}").is_err());
   assert!(parse("module app.main; import app.; fn f() {}").is_err());
+ }
+ #[test]
+ fn postfix_propagation_parses_with_correct_precedence(){
+  let ast=parse(
+   "fn get()->Result<i64,bool>{return Ok(2);}     fn run()->Result<i64,bool>{let n:i64=get()?+3;return Ok(n);}"
+  ).unwrap();
+  let Item::Function(f)=&ast.items[1] else{panic!("function");};
+  let Statement::Let{value:Expr::Binary{left,..},..}=&f.body[0]
+   else{panic!("expected plus expression");};
+  assert!(matches!(left.as_ref(),
+   Expr::Unary{operator,operand} if operator=="try"&&
+    matches!(operand.as_ref(),Expr::Call{..})
+  ));
+  assert!(parse("fn broken()->i64{return ?; }").is_err());
  }
  #[test]
  fn bounded_builtin_generic_constraints_are_retained(){
