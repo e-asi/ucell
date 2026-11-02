@@ -56,6 +56,10 @@ impl RoutedWireInbox{
    Ok(bytes)=>bytes.len(),
    Err(_)=>return Err(SendError::Closed(message)),
   };
+  // A single packet larger than the configured budget can NEVER
+  // fit, even after all earlier work drains. Close that request's
+  // connection instead of leaving its TCP read credit stuck forever.
+  if size>self.max_bytes{return Err(SendError::Closed(message));}
   let mut state=lock(&self.inner);
   if state.closed{return Err(SendError::Closed(message));}
   if state.pending.len()>=self.max_messages||
