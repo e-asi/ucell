@@ -14,7 +14,7 @@ pub struct Type{pub name:String,pub arguments:Vec<Type>}
 pub struct Parameter{pub name:String,pub ty:Type}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Function{
- pub name:String,pub is_async:bool,pub public:bool,pub message_id:Option<u32>,
+ pub name:String,pub type_params:Vec<String>,pub is_async:bool,pub public:bool,pub message_id:Option<u32>,
  pub params:Vec<Parameter>,pub output:Option<Type>,pub body:Vec<Statement>,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -108,11 +108,26 @@ impl Parser{
    let value=self.integer()?;self.expect(")")?;Some(value)
   }else{None};
   let name=self.name()?;
+  let mut type_params=Vec::new();
+  if self.eat("<"){
+   if on{return self.fail("generic Actor handlers are not yet supported");}
+   if self.at(">") {return self.fail("generic declaration requires type parameters");}
+   loop{
+    let parameter=self.name()?;
+    if type_params.iter().any(|p|p==&parameter){
+     return self.fail("duplicate generic type parameter");
+    }
+    type_params.push(parameter);
+    if type_params.len()>8{return self.fail("too many generic parameters (maximum 8)");}
+    if !self.eat(","){break;}
+   }
+   self.expect(">")?;
+  }
   let params=if self.at("("){self.params()?}else if on{Vec::new()}
    else{return self.fail("expected function parameters");};
   let output=if self.eat("->"){Some(self.ty()?)}else{None};
   let body=self.block()?;
-  Ok(Function{name,is_async:async_flag,public,message_id,params,output,body})
+  Ok(Function{name,type_params,is_async:async_flag,public,message_id,params,output,body})
  }
  fn actor(&mut self)->Result<Actor,Diagnostic>{
   let name=self.name()?;
@@ -383,6 +398,22 @@ mod tests{
   assert!(parse("fn f(x:i64) { match x { 1 { return; } } }").is_err());
   assert!(parse("fn f(x:i64) { match x { what => { return; } } }").is_err());
   assert!(parse("fn f(x:i64) { match x { } }").is_err());
+ }
+ #[test]
+ fn generic_function_parameters_are_preserved(){
+  let ast=parse("fn identity<T>(value:T)->T { return value; } fn pair<A,B>(a:A,b:B)->A { return a; }").unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!("function");};
+  assert_eq!(f.type_params,vec!["T"]);
+  assert_eq!(f.params[0].ty.name,"T");
+  let Item::Function(pair)=&ast.items[1] else{panic!("function");};
+  assert_eq!(pair.type_params,vec!["A","B"]);
+  for invalid in [
+   "fn id<T,T>(x:T)->T { return x; }",
+   "fn id<>(x:i64)->i64 { return x; }",
+   "actor A { on Run<T>(x:T) {} }",
+  ]{
+   assert!(parse(invalid).is_err(),"must reject: {invalid}");
+  }
  }
  #[test]
  fn catches_bad_syntax(){assert!(parse("fn a( {").is_err());}
