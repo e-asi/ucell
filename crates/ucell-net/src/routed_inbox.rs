@@ -48,14 +48,12 @@ impl RoutedWireInbox{
  pub fn active(&self)->usize{lock(&self.inner).pending.len()}
  pub fn queued_bytes(&self)->usize{lock(&self.inner).bytes}
  pub fn is_closed(&self)->bool{lock(&self.inner).closed}
- pub(crate) fn try_push(&self,message:RoutedWire)
+ pub(crate) fn try_push(&self,message:RoutedWire,size:usize)
  ->Result<(),SendError<RoutedWire>>{
-  // Reencode solely to measure the canonical payload bound. The
-  // upstream decoder already validated the original envelope.
-  let size=match ucell_wire::encode(&message.envelope){
-   Ok(bytes)=>bytes.len(),
-   Err(_)=>return Err(SendError::Closed(message)),
-  };
+  // WireIngress already decoded + canonically measured the envelope.
+  // Reuse those verified bytes: re-encoding a 1 MiB request on every
+  // backpressure retry would cause repeated allocations and hashing.
+  if size==0{return Err(SendError::Closed(message));}
   // A single packet larger than the configured budget can NEVER
   // fit, even after all earlier work drains. Close that request's
   // connection instead of leaving its TCP read credit stuck forever.
