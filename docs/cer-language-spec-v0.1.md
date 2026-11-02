@@ -268,3 +268,59 @@ and rejects direct state mutation. The direct Rust and LLVM async
 backends may consume this verified MIR profile; the legacy embedded
 AST interpreter still fails closed. Post-await StateTicket CAS mutation
 remains unimplemented; no build/test was run.
+
+
+## Restricted post-await Actor state commit (source milestone)
+
+A source-implemented provisional profile now recognizes **contiguous
+top-level field writes immediately before a final returned scalar**
+and only **after at least one top-level await**:
+
+```cer
+module game;
+actor Bank {
+    state { @id(1) gold: u64 = 0 }
+    async on @id(4) Credit(delta: u64) -> u64 {
+        let applied: u64 = await fetch(delta);
+        state.gold += applied;
+        return applied;
+    }
+}
+```
+
+The Actor LLVM generator strips the trailing writes from the native
+continuation, which still returns `applied` exactly once.
+`actor_post_await::split` produces a canonical typed
+`AsyncStatePatchPlan` recording Actor type ID, schema version,
+message ID, distinct target field IDs and scalar assignment rules.
+The `ucellc` Actor async LLVM command emits
+`actor-async-patch.bin`; the bundle packager must include its exact
+bytes as `metadata/actor-async-patch.bin` in the SIGNED ARB. No loose
+sidecar is runtime authority.
+
+`ReleaseManager::prepare` validates that only a verified signed
+release supplies patch metadata, that its schema matches, and that
+the target message ID is present in the same signed Actor async
+contract. `AsyncCommitSession` stores the ORIGINAL selected handler
+ID, rejects a signed patch for a different handler, and calls
+`poll_with_patch` through a single completed native result.
+`ReleaseManager::poll_actor_async_patch` retrieves the signed plan
+and submits a full candidate derived from the original ticket via
+the existing mailbox-serialized `StateTicket` CAS. Intervening Actor
+messages and hot migration cause a state conflict rather than
+overwriting newer state or retrying an external effect.
+
+Deliberately rejected until general transactional CFG codegen:
+mid-handler state writes, writes before await, nested match/if state
+writes, arbitrary RHS expressions, borrowed/native references,
+non-scalar state patches, duplicate target fields, overflow,
+multiple result expressions, and mismatched result/field kinds.
+The original `Result<T,E>` and `?` syntax is still not universally
+compiled; this is only a bounded scalar subprofile.
+
+A signed patch metadata entry does not by itself solve provider-side
+idempotency, async timeout ambiguity, multi-Actor transactions,
+production Actor mailbox admission ordering or rollback floors.
+The hybrid LLVM Actor generator has not yet adopted this patch
+profile. No code or tests have been executed in this session.
+
