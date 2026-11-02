@@ -147,12 +147,13 @@ takes over.
   after further successful fsynced transactions, the external floor
   must advance. Merely relying on the checkpoint baseline cannot
   detect rollback of those newer committed requests.
-- Optional `ActiveSegment.exact_head` enables strict final chain
-  digest comparison. It must be updated externally whenever
-  additional records are acknowledged; if it remains stuck at the
-  checkpoint digest, a legitimate post-rotation append will correctly
-  fail strict recovery. Managed rollover sets it to `None` by
-  default, requiring a separate head-attestation integration.
+- In the STRONG externally bound mode, `ActiveSegment.exact_head`
+  is mandatory: every local fsync-backed transition calls the external
+  `SegmentAuthority::publish_head` CAS before acknowledgement,
+  advancing both the exact tip and rollback floor atomically.
+  Managed rollover now publishes the checkpoint's exact tip (not
+  `None`), so subsequent append and recovery use that witness.
+  Ordinary unbound legacy inboxes do NOT gain these guarantees.
 - The 64 MiB per-file bound still applies. Rollover removes obsolete
   transitions, **not** unique request history. A full-state snapshot
   that exceeds the cap fails without discarding dedup evidence.
@@ -216,3 +217,31 @@ Source fixtures cover missing legacy path refusal, externally
 selected legacy replay and exact head, and same-epoch generation
 change during recovery. These fixtures remain unexecuted.
 
+
+
+## Concrete external authority follow-up (source-only)
+
+Added `crates/ucell-postgres-authority` with an independently
+deployed PostgreSQL-backed `OwnerEpochAuthority + SegmentAuthority`.
+See `docs/ucell-postgres-authority.md` for SQL schema, connection
+security, monotonic server-time lease claims/renewals, actor-owner
+row locking, exact-head CAS on EVERY fsync-backed append, generation
+rotation CAS and opt-in live PostgreSQL integration fixture.
+
+`DurableInbox::with_segment_authority` binds one EXACT generation,
+path, owner and attested head. Every admission/intent/commit/replay
+validates that binding. A same-Epoch old writer cannot continue after
+a newer segment is published. Failure/ambiguity of head publication
+poisons the writer after local fsync and BEFORE any acknowledgement.
+All later recovery requires independent authority confirmation; it
+never guesses a tail or silently truncates local records.
+
+The PostgreSQL implementation also has `with_fenced_sql`: operations
+run through that SAME database transaction under an owner-row lock,
+with lease verification before and after the callback. This DOES NOT
+fence arbitrary payments, network requests, other databases or
+message queues.
+
+All source tests remain unexecuted. Synchronous PostgreSQL
+replication, externally accessible durable segment storage and real
+provider-side fencing remain deployment and acceptance prerequisites.
