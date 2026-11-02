@@ -70,3 +70,12 @@ cargo test -p ucellc-hir -p ucellc-mir -p ucellc-llvm
 `cancel_prepared()` 允许取消尚未真正激活的 `Prepared/Preflight` 发布，释放新旧镜像 pin，并仅在镜像未活动、没有额外引用时回收暂存的新版本。已激活的发布不能调用该接口；需要另行执行迁移和健康检查编排。
 
 当前 Registry 条件切换按版本 ID 比较，没有携带切换世代计数，所以不应声称已防御一次切换后又回到相同版本 ID 的 ABA 情形；该功能属于后续一致性增强。所有改动仍然未运行测试。
+
+
+## 新增默认发布世代号：抵御 A→B→A ABA
+
+`CodeRegistry` 现在以单调递增的 `active_epoch` 记录默认入口每一次成功切换。预检记录 `(expected_version, expected_epoch)`；激活后的版本同时记录 `published_epoch`。失败回滚、健康通过提交均必须检查预期世代，不能仅凭“版本号看起来相同”就覆盖其他发布者。
+
+提供 `snapshot_active`、`active_ticket` 和 `activate_if_snapshot` 原子接口。世代号到达 `u64::MAX` 时拒绝继续发布，不回绕复用。老的 `activate_if_active` 保留为版本级比较接口；升级协调器使用更严格的世代 CAS。
+
+此变更消除了已经识别的同进程版本入口 ABA 窗口，但不等价于分布式共识、跨节点提交、消息副作用回滚或原生模块 ABI 验证。相关单元测试仅已提交源码，尚未运行。
