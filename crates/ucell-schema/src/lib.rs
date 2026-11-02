@@ -7,6 +7,8 @@ pub mod async_directory;
 pub use async_directory::AsyncActorDirectory;
 pub mod async_state_patch;
 pub use async_state_patch::{AsyncStatePatchPlan,FieldPatch,PatchOp,PatchInput};
+pub mod async_patch_directory;
+pub use async_patch_directory::AsyncStatePatchDirectory;
 
 pub const MAX_DEPTH: usize = 32;
 pub const MAX_FIELDS: usize = 4096;
