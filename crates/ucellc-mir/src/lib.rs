@@ -3,6 +3,7 @@
 //! and poll markers. This is NOT a suspendable continuation-frame lowering.
 use std::collections::HashMap;
 pub mod monomorphize;
+pub mod sum_layout;
 use ucellc_parser::{Expr,Function,Item,Program,Statement,Type,Pattern};
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct BlockId(pub usize);
@@ -60,6 +61,14 @@ pub struct FunctionSignature{
  pub result:Option<ValueType>,
 }
 fn scalar_type(ty:&Type)->Result<ValueType>{
+ if matches!(ty.name.as_str(),"Option"|"Result"){
+  // Validate the future native sum ABI shape, but NEVER silently
+  // lower it as one scalar register or an integer sentinel.
+  sum_layout::ValueShape::parse(ty)
+   .and_then(|shape|shape.layout().map(|_|()))
+   .map_err(|e|Error{message:e.0})?;
+  return fail("tagged Option/Result MIR/LLVM value lowering not yet implemented");
+ }
  if !ty.arguments.is_empty(){return fail("scalar calls reject generic types");}
  match ty.name.as_str(){
   "i64"=>Ok(ValueType::I64),
@@ -692,6 +701,17 @@ pub fn verify(function:&MirFunction)->Result<()>{
 mod tests{
  use super::*;
  use ucellc_parser::{parse,Item};
+ #[test]
+ fn tagged_sum_values_fail_closed_until_native_mir_abi_is_implemented(){
+  for source in [
+   "fn some()->Option<i64>{return Some(2);}",
+   "fn result()->Result<i64,bool>{return Ok(3);}",
+   "fn get()->Result<i64,bool>{return Ok(3);} fn main()->Result<i64,bool>{let n:i64=get()?;return Ok(n);}",
+  ]{
+   let ast=ucellc_parser::parse(source).unwrap();
+   assert!(lower_functions(&ast).is_err(),"sum must not become scalar: {source}");
+  }
+ }
  #[test]
  fn standalone_unit_function_call_has_void_mir_instruction(){
   let ast=ucellc_parser::parse(
