@@ -183,6 +183,52 @@ impl PgAuthority{
   if changed==1{Ok(())}else{Err(Error::Fenced)}
  }
 
+ /// Run a DATABASE-LOCAL Effect using the same PostgreSQL
+ /// transaction and locked owner row as the lease authority.
+ ///
+ /// Only mutations performed through the supplied transaction are
+ /// fenced. No network calls, payments, external queues or detached
+ /// threads are permitted inside the callback: those cannot be rolled
+ /// back if an owner expires or this transaction aborts.
+ ///
+ /// The row-level lock serializes lease claim/release/rotation and
+ /// this Effect. The second server-clock check before commit rejects
+ /// an Effect that ran past its lease deadline. Never rely on
+ /// client wall-clock time or an out-of-transaction SELECT.
+ pub fn with_fenced_sql<T,F>(
+  &self,owner:OwnerEpoch,run:F
+ )->Result<T,Error>
+ where F:FnOnce(&mut postgres::Transaction<'_>)->Result<T,Error>{
+  owner.validate()?;
+  let (id,inc)=identity(owner.actor)?;
+  let epoch=owner.epoch.to_le_bytes().to_vec();
+  let token=owner.token.to_le_bytes().to_vec();
+  let mut client=lock(&self.client);
+  let mut transaction=client.transaction().map_err(db)?;
+  let row=transaction.query_opt(
+   "SELECT lease_until FROM ucell_actor_authority
+    WHERE actor_id=$1 AND incarnation=$2
+      AND owner_epoch=$3 AND owner_token=$4
+      AND lease_until>clock_timestamp()
+    FOR UPDATE",
+   &[&id,&inc,&epoch,&token]
+  ).map_err(db)?;
+  if row.is_none(){return Err(Error::Fenced);}
+  let result=run(&mut transaction)?;
+  // Recheck AFTER all SQL mutations. No newer owner can claim this
+  // locked row until the transaction commits or rolls back.
+  let still_current:bool=transaction.query_one(
+   "SELECT lease_until>clock_timestamp() AS alive
+    FROM ucell_actor_authority
+    WHERE actor_id=$1 AND incarnation=$2
+      AND owner_epoch=$3 AND owner_token=$4",
+   &[&id,&inc,&epoch,&token]
+  ).map_err(db)?.try_get("alive").map_err(db)?;
+  if !still_current{return Err(Error::Fenced);}
+  transaction.commit().map_err(db)?;
+  Ok(result)
+ }
+
  /// Voluntarily expire the lease. This is NOT a substitute for
  /// provider-side fencing of native Effects already in flight.
  pub fn release(&self,owner:OwnerEpoch)->Result<(),Error>{
