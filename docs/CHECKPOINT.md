@@ -655,3 +655,12 @@ regression **sources**, NOT a pass report.
 - UpgradeCoordinator now owns a `staged` image pin from successful `prepare_verified` through preflight and migration commit. Aborted releases drop that pin outside coordinator locks before attempting targeted retirement.
 - Failed `prepare_verified` admission hands the rejected CodeImage back, releases its phase mutex, then runs the native keepalive destructor. Successful commit similarly moves previous and staged pins out of mutex state and drops them after releasing phase lock.
 - New regression sources test rejection callback reentry and staged image survival during concurrent reclaim. No compiler, runtime, CI, or performance validation has been executed.
+
+
+## 2026-11-02 additional source hardening: preflight baseline and abort path
+
+- Single-Actor additive migration delegates to the common optimistic batch path for consistent state revision checking and lock-free candidate construction; an identical release remains a zero-revision no-op.
+- UpgradeCoordinator now captures and pins the *expected active baseline* at preflight, rather than reading whatever is active immediately before activation. `activate_if_active` rejects external publisher changes instead of overwriting them.
+- Added `cancel_prepared` for `Prepared/Preflight` phases. It clears the target and image guards, transitions to Aborted, then attempts targeted inactive image retirement outside coordinator mutexes. It cannot cancel a published Active/Migrating release.
+- New negative regression sources cover preflight publication races, cancellation, previously staged image retirement, and one-Actor additive idempotence.
+- CAUTION: compare-and-activate currently compares active version IDs, not a monotonically increasing activation-generation counter; a complete ABA-resistant publication epoch remains a separate follow-up. No code/test/CI/bench verification was executed.
