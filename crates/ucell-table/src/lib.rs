@@ -1,6 +1,6 @@
 //! Bounded sharded shared table (ETS-inspired), without transactions/indexes.
-use std::collections::{HashMap,hash_map::DefaultHasher};
-use std::hash::{Hash,Hasher};
+use std::collections::{HashMap,hash_map::RandomState};
+use std::hash::{Hash,Hasher,BuildHasher};
 use std::sync::atomic::{AtomicUsize,Ordering};
 use std::sync::{RwLock,RwLockReadGuard,RwLockWriteGuard};
 fn read<T>(m:&RwLock<T>)->RwLockReadGuard<'_,T>{
@@ -13,16 +13,20 @@ fn write<T>(m:&RwLock<T>)->RwLockWriteGuard<'_,T>{
 pub enum TableError<V>{Full(V)}
 pub struct ShardedTable<K,V>{
  shards:Vec<RwLock<HashMap<K,V>>>,
+ // Per-table randomized sharding prevents user-chosen keys from
+ // consistently concentrating in one worker shard.
+ shard_hash:RandomState,
  size:AtomicUsize,max_entries:usize,
 }
 impl<K:Hash+Eq,V> ShardedTable<K,V>{
  pub fn new(shards:usize,max_entries:usize)->Self{
   assert!(shards>0);
   Self{shards:(0..shards).map(|_|RwLock::new(HashMap::new())).collect(),
+   shard_hash:RandomState::new(),
    size:AtomicUsize::new(0),max_entries}
  }
  fn shard<Q:Hash+?Sized>(&self,key:&Q)->usize{
-  let mut hasher=DefaultHasher::new();
+  let mut hasher=self.shard_hash.build_hasher();
   key.hash(&mut hasher);(hasher.finish() as usize)%self.shards.len()
  }
  pub fn len(&self)->usize{self.size.load(Ordering::Acquire)}
@@ -47,6 +51,14 @@ impl<K:Hash+Eq,V> ShardedTable<K,V>{
   let map=read(&self.shards[self.shard(key)]);
   f(map.get(key))
  }
+ /// Returns an owned copy without keeping a shard lock during
+ /// user processing. Prefer this to re-entering the table from with().
+ pub fn get_cloned(&self,key:&K)->Option<V> where V:Clone{
+  let map=read(&self.shards[self.shard(key)]);
+  map.get(key).cloned()
+ }
+ /// Callback executes under a shard WRITE lock. Never re-enter this
+ /// table from inside the callback or block on another Actor.
  pub fn update<R>(&self,key:&K,f:impl FnOnce(Option<&mut V>)->R)->R{
   let mut map=write(&self.shards[self.shard(key)]);
   f(map.get_mut(key))
@@ -55,6 +67,16 @@ impl<K:Hash+Eq,V> ShardedTable<K,V>{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]
+ fn cloned_reads_do_not_borrow_shards_across_user_operations(){
+  let table=ShardedTable::new(8,4);
+  table.insert("key",String::from("original")).unwrap();
+  let owned=table.get_cloned(&"key").unwrap();
+  table.update(&"key",|current|current.unwrap().push_str("-new"));
+  assert_eq!(owned,"original");
+  assert_eq!(table.get_cloned(&"key").as_deref(),Some("original-new"));
+  assert_eq!(table.get_cloned(&"absent"),None);
+ }
  #[test]
  fn bounds_and_replace(){
   let table=ShardedTable::new(4,2);
