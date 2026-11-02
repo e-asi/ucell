@@ -537,3 +537,47 @@ hot-upgrade ABI and no Unicode module path mangling. These
 profiles must be implemented and independently accepted before
 claiming a full module system. All source/tests remain uncompiled
 and unexecuted.
+
+
+### Contextual scalar generic inference extension (source only)
+
+Type specialization now uses the expected **result** type of
+`return ...;`, explicitly typed locals, and ordinary callee
+parameter types, instead of defaulting every positive integer
+literal to `i64`. Therefore `let n:u64=id(7);` and
+`fn f()->u64 { return id(id(9)); }` specialize `id<u64>`.
+The compiler binds known nonliteral generic arguments first;
+`same(7, typed_u64)` and `same(typed_u64, 7)` now choose the
+same `u64` specialization regardless of argument order.
+
+For nested calls, `same(id(7), typed_u64)` first infers the
+outer `T=u64`, then specializes the inner `id<u64>`, avoiding
+premature `id<i64>` creation. Comparison results `bool`
+are not used as an operand type hint, since `id(7)==7`
+must still select `id<i64>`. An unsafely coerced negative
+integer cannot implicitly become a `u64`.
+
+No templates are discarded while still referenced in a
+`while` condition. Template calls in async/Actor handlers
+are deliberately rejected until their ABI is implemented,
+rather than linked to missing generated code.
+
+### Ordinary unit-returning function calls
+
+`fn ping(x:i64) { ... }` may be invoked as a standalone
+`ping(5);` statement in native scalar functions. Typed MIR
+emits `CallUnit` without a destination register; LLVM emits
+`call void @ucell_ping(i64 ...)`. This also applies to
+imported `pub fn ping` across native scalar modules.
+Using a `unit` return value where `i64/u64/bool` is required
+is rejected. This is a real MIR/LLVM ABI path, not a discarded
+call or interpreter fallback.
+
+Native module symbols now use reversible length-prefixed
+segments to distinguish dotted module paths from literal
+underscores, e.g. `app.math` and `app__math`.
+This changes the experimental native symbol names; no stable
+external ABI has been declared yet.
+
+All source and positive/negative regression tests remain
+uncompiled and unexecuted.
