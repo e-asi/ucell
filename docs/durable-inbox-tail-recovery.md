@@ -142,6 +142,57 @@ head, or a divergent hash chain still requires separate incident
 investigation and recovery design. Forensic logs must not expose
 sensitive request frames or response payloads to broad telemetry.
 
+### Complete paged review for long orphan suffixes (>256 records)
+
+A new source-only API, `DurableInbox::adopt_paged_tail_from_authority`,
+permits **257 or more** valid orphan transitions to be reviewed
+through bounded batches without publishing any partial heads:
+
+```rust
+let recovered = DurableInbox::adopt_paged_tail_from_authority(
+    owner, authority.clone(), 64,
+    |audit, page| {
+        // Page contains at most 64 records and includes exact sequence,
+        // stable Actor/request ID, phase, release, fingerprint, and digest.
+        // REVIEW ALL records and check provider-side Effect evidence.
+        // Never interpret IntentLogged as proof of completion.
+        review_every_transition(audit, page)
+    },
+)?;
+```
+
+The scanner performs a complete first pass, verifying the checkpoint
+anchor, every hash-chained record, the exact independently attested
+prefix and the correct Actor identity. Only then are operator callbacks
+invoked in a second pass, with original ordering and a bounded batch
+of 1–256 entries. If ANY page is rejected, no external CAS is made.
+
+After every page is reviewed, the Host rechecks the independent
+owner epoch and active generation, then invokes exactly ONE
+`SegmentAuthority::publish_reconciled_long_tail` CAS from the
+original exact head to the entire verified local head. PostgreSQL
+implements that method as a single conditional UPDATE guarded by
+the owner token, current generation, old digest and server-clock
+lease; the rollback floor advances atomically. Other backends reject
+it unless explicitly implemented.
+
+The original OS file lock stays held throughout both passes,
+approval, fsync and CAS. No intermediate records are acknowledged,
+no logs are truncated and no Effects are replayed. If the owner lease
+expires during human review or the CAS outcome is ambiguous, the
+method returns an error rather than a reusable writer.
+
+**Remaining limitation:** the review callback is invoked under the
+journal lock; it must not call back into this DurableInbox or start
+irreversible external Effects. A Host lease renewer must continue
+maintaining the owner epoch while the audit is in progress, and
+the operator must still be prepared to restart review after faults.
+The scanner holds up to 64 MiB of source bytes in memory and is
+NOT a streaming I/O implementation despite bounded record pages.
+Only one original file is addressed; this does not establish
+multi-segment historical garbage collection or proof that a
+provider-side Effect ran successfully.
+
 ## Host-triggered managed rotation
 
 `DurableInbox::rotate_if_needed_managed(threshold,
