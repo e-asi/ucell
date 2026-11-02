@@ -5,6 +5,8 @@ pub mod async_snapshot;
 pub use async_snapshot::AsyncActorSnapshotContract;
 pub mod async_directory;
 pub use async_directory::AsyncActorDirectory;
+pub mod async_state_patch;
+pub use async_state_patch::{AsyncStatePatchPlan,FieldPatch,PatchOp,PatchInput};
 
 pub const MAX_DEPTH: usize = 32;
 pub const MAX_FIELDS: usize = 4096;
