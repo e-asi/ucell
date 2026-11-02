@@ -693,6 +693,56 @@ mod tests {
     }
 
     #[test]
+    fn graceful_drain_retains_handler_stop_reason_and_one_notification(){
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let (entered_tx,entered_rx)=mpsc::channel();
+        let (resume_tx,resume_rx)=mpsc::channel();
+        let actor=runtime.spawn(4,move |_:u64,_|{
+            entered_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+            ActorDecision::Stop
+        }).unwrap();
+        let (tx,rx)=mpsc::sync_channel(2);
+        actor.watch_exit(tx).unwrap();
+        actor.try_send(1).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        actor.try_send(2).unwrap();
+        assert!(actor.close_after_drain());
+        resume_tx.send(()).unwrap();
+        let exit=rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(exit.reason,StopReason::HandlerStopped);
+        assert!(actor.is_quiescent());
+        assert_eq!(actor.status().processed,1);
+        assert_eq!(actor.status().pending,0);
+        assert!(rx.try_recv().is_err());
+        runtime.shutdown();
+    }
+    #[test]
+    fn graceful_drain_retains_panic_reason_and_discards_remaining_backlog(){
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let (entered_tx,entered_rx)=mpsc::channel();
+        let (resume_tx,resume_rx)=mpsc::channel();
+        let actor=runtime.spawn(4,move |_:u64,_|->ActorDecision{
+            entered_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+            panic!("simulated crashing Actor handler");
+        }).unwrap();
+        let (tx,rx)=mpsc::sync_channel(2);
+        actor.watch_exit(tx).unwrap();
+        actor.try_send(1).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        actor.try_send(2).unwrap();
+        assert!(actor.close_after_drain());
+        resume_tx.send(()).unwrap();
+        let exit=rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(exit.reason,StopReason::Panicked);
+        assert!(actor.is_quiescent());
+        assert_eq!(actor.status().processed,0);
+        assert_eq!(actor.status().pending,0);
+        assert!(rx.try_recv().is_err());
+        runtime.shutdown();
+    }
+    #[test]
     fn graceful_drain_completes_admitted_messages_before_one_exit(){
         let mut runtime=Runtime::new(1,1).unwrap();
         let (started_tx,started_rx)=mpsc::channel();
