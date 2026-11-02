@@ -2410,3 +2410,31 @@ This milestone is NOT a verified or production-ready implementation.
   injection, concurrent Host multi-owner churn, Windows/Linux fsync
   and abrupt power-fail, provider-side epoch idempotency, retention
   cutoff proof, lease renewer and .cer Actor/async continuation work.
+
+
+## PostgreSQL Actor Effect request-level idempotency (SOURCE ONLY)
+
+- Continue branch `feature/runtime-s0`. No compile, tests, CI,
+  PostgreSQL integration, Linux/Windows or crash experiments executed.
+- New permanent `ucell_actor_effect_once` table keyed by stable Actor
+  identity + request_id (not owner epoch or release). Stores original
+  release ID, request fingerprint and response bytes atomically with
+  the same-PostgreSQL business SQL transaction; no automatic eviction.
+- New `PgAuthority::execute_once_sql(owner,request_key,release_id,
+  fingerprint,callback)` runs only under a current owner epoch and
+  row lock. First call applies SQL and records response in one tx;
+  subsequent matching request replays the exact original bytes and
+  never invokes the effect callback. Conflicting release/fingerprint
+  is rejected, including after a new owner takes over.
+- The operation reuses `with_fenced_sql` and its lease check before
+  commit; ambiguous DB commit is handled by checking/replaying the
+  same immutable ledger key on a later authorized attempt.
+- Ignored PostgreSQL tests now include original effect execution,
+  same-owner replay, cross-Epoch replay and conflict. Not executed.
+- HARD BOUNDARY: only same PostgreSQL transactional SQL is covered.
+  External payments, queues, file I/O and detached callbacks MUST
+  use their own provider-side fencing/idempotency and evidence.
+- See `docs/ucell-postgres-authority.md`. Still OPEN: multi-record
+  orphan reconciliation, safe evidence retention, lease renewal
+  supervision, external provider adapters, fault injection and
+  complete .cer Actor/async transactional compilation/acceptance.
