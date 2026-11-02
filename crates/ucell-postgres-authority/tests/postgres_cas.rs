@@ -12,6 +12,60 @@ use ucell_inbox::{
 use ucell_postgres_authority::PgAuthority;
 
 #[test]
+#[ignore = "requires isolated PostgreSQL; never run with production authority"]
+fn postgresql_operator_adopts_one_fsynced_orphan_without_effect_reexecution(){
+ use ucell_inbox::{TailStatus,RequestKey,Admission};
+ use ucell_schema::{Value,encode};
+ use std::collections::BTreeMap;
+ let dsn=std::env::var("UCELL_TEST_PG_DSN").expect("isolated DB required");
+ let authority=std::sync::Arc::new(PgAuthority::new(
+  Client::connect(&dsn,NoTls).unwrap()
+ ));
+ authority.migrate().unwrap();
+ let nonce=SystemTime::now().duration_since(UNIX_EPOCH)
+  .unwrap().as_nanos();
+ let actor=ActorKey{durable_id:nonce.max(1),
+  incarnation:std::process::id() as u64};
+ let path=std::env::temp_dir().join(format!(
+  "ucell-pg-orphan-{}-{nonce}.log",std::process::id()
+ ));
+ let genesis=JournalHead{sequence:0,tip:[0;32]};
+ let fresh=DurableInbox::open(&path).unwrap();
+ assert_eq!(fresh.checked_head().unwrap(),genesis);
+ drop(fresh);
+ authority.bootstrap(actor,&path,genesis).unwrap();
+ let key=RequestKey{actor,request_id:1};
+ let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+ // Simulate a successfully fsynced append whose external CAS did
+ // not happen. No Actoreffect has been executed or acknowledged.
+ let local=DurableInbox::open_existing(&path,0).unwrap();
+ local.prepare(key,[1;32],[2;32],&frame).unwrap();
+ let orphan=local.checked_head().unwrap();
+ drop(local);
+ let owner=authority.claim(actor,nonce^0x987654321,
+  Duration::from_secs(30)).unwrap();
+ let report=DurableInbox::inspect_authoritative_tail(
+  owner,authority.as_ref()
+ ).unwrap();
+ assert_eq!(report.status,TailStatus::UnanchoredTail);
+ assert_eq!(report.unanchored_records,1);
+ assert_eq!(report.local,orphan);
+ let retained=DurableInbox::adopt_single_tail_from_authority(
+  owner,authority.clone(),|audit|{
+   assert_eq!(audit.examples[0].key,key);
+   assert_eq!(audit.examples[0].phase,ucell_inbox::Phase::Prepared);
+   Ok(())
+  }
+ ).unwrap();
+ assert_eq!(retained.prepare(key,[1;32],[2;32],&frame).unwrap(),
+  Admission::Prepared);
+ assert_eq!(authority.current_segment(owner).unwrap().exact_head,
+  Some(orphan));
+ drop(retained);
+ authority.release(owner).unwrap();
+ std::fs::remove_file(path).unwrap();
+}
+#[test]
 #[ignore = "requires an isolated PostgreSQL database, UCELL_TEST_PG_DSN"]
 fn postgresql_fences_old_epoch_and_advances_exact_head_across_rotation(){
  let dsn=std::env::var("UCELL_TEST_PG_DSN")
