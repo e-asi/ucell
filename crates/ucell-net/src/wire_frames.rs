@@ -48,9 +48,7 @@ impl WireDecoder{
  /// The caller must drop the connection, not skip a malformed frame and
  /// resume parsing at an unauthenticated byte offset.
  pub fn feed(&mut self,input:&[u8])->Result<Vec<WireEnvelope>,Error>{
-  self.feed_sized(input).map(|frames|
-   frames.into_iter().map(|(message,_)|message).collect()
-  )
+  self.feed_with(input,|message,_|message)
  }
  /// The canonical byte length is obtained from the verified TCP
  /// frame rather than re-encoding a large request inside WireIngress
@@ -58,12 +56,19 @@ impl WireDecoder{
  /// noncanonical payloads before returning an envelope.
  pub fn feed_sized(&mut self,input:&[u8])
  ->Result<Vec<(WireEnvelope,usize)>,Error>{
+  self.feed_with(input,|message,size|(message,size))
+ }
+ /// Preserve one output allocation for BOTH legacy and sized decoder
+ /// variants. The conversion closure is monomorphized by the compiler.
+ fn feed_with<T>(
+  &mut self,input:&[u8],f:impl FnMut(WireEnvelope,usize)->T
+ )->Result<Vec<T>,Error>{
   if self.poisoned{return Err(Error::Poisoned);}
   if input.len()>MAX_FEED_CHUNK{
    self.poisoned=true;self.bytes.clear();self.expected=None;self.prefix_used=0;
    return Err(Error::InputChunkTooLarge);
   }
-  match self.feed_internal(input){
+  match self.feed_internal(input,f){
    Ok(value)=>Ok(value),
    Err(error)=>{
     self.poisoned=true;
@@ -74,8 +79,9 @@ impl WireDecoder{
    }
   }
  }
- fn feed_internal(&mut self,mut input:&[u8])
- ->Result<Vec<(WireEnvelope,usize)>,Error>{
+ fn feed_internal<T>(
+  &mut self,mut input:&[u8],mut f:impl FnMut(WireEnvelope,usize)->T
+ )->Result<Vec<T>,Error>{
   let mut messages=Vec::new();
   while !input.is_empty(){
    if self.expected.is_none(){
@@ -101,7 +107,7 @@ impl WireDecoder{
      return Err(Error::TooManyFrames);
     }
     let wire=ucell_wire::decode(&self.bytes).map_err(Error::InvalidWire)?;
-    messages.push((wire,expected));
+    messages.push(f(wire,expected));
     self.expected=None;
     self.bytes.clear();
    }
