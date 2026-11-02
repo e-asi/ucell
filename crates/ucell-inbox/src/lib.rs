@@ -1022,6 +1022,24 @@ mod tests{
    });
    Ok(())
   }
+  fn publish_reconciled_tail(
+   &self,owner:OwnerEpoch,generation:u64,
+   expected:JournalHead,updated:JournalHead,records:usize
+  )->Result<(),Error>{
+   self.verify_current(owner)?;
+   if records<2||records>tail_recovery::MAX_REVIEW_RECORDS||
+      expected.sequence.checked_add(records as u64)!=
+       Some(updated.sequence){return Err(Error::Fenced);}
+   let mut active=lock(&self.active);
+   let mut head=lock(&self.expected);
+   if active.owner!=owner||active.generation!=generation||
+      active.exact_head!=Some(expected)||
+      *head!=Some(expected){return Err(Error::Fenced);}
+   active.exact_head=Some(updated);
+   active.min_sequence=updated.sequence;
+   *head=Some(updated);
+   Ok(())
+  }
   fn publish_head(
    &self,owner:OwnerEpoch,generation:u64,
    expected:JournalHead,updated:JournalHead
@@ -1083,6 +1101,62 @@ mod tests{
   assert!(!next.exists());
   assert_eq!(lock(&authority.active).generation,1);
   drop(inbox);
+  std::fs::remove_file(source).unwrap();
+ }
+ #[test]
+ fn reviewed_multi_record_tail_commits_all_at_once_without_running_effects(){
+  let source=path();
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  let response=encode(&Value::U64(25)).unwrap();
+  let writer=DurableInbox::open(&source).unwrap();
+  writer.prepare(key(),[1;32],[2;32],&frame).unwrap();
+  writer.mark_dispatched(key()).unwrap();
+  writer.complete(key(),&response).unwrap();
+  let local=writer.checked_head().unwrap();
+  drop(writer);
+  let (owner,authority)=fresh_test_segment_authority(
+   &source,JournalHead{sequence:0,tip:[0;32]}
+  );
+  let mut approved=0usize;
+  let adopted=DurableInbox::adopt_reviewed_tail_from_authority(
+   owner,authority.clone(),|audit,records|{
+    assert!(audit.review_complete());
+    assert_eq!(audit.unanchored_records,3);
+    assert_eq!(records.len(),3);
+    assert_eq!(records[0].phase,Phase::Prepared);
+    assert_eq!(records[1].phase,Phase::IntentLogged);
+    assert_eq!(records[2].phase,Phase::Committed);
+    assert_eq!(records[2].record_tip,local.tip);
+    approved=records.len();
+    Ok(())
+   }
+  ).unwrap();
+  assert_eq!(approved,3);
+  assert_eq!(adopted.checked_head().unwrap(),local);
+  assert_eq!(lock(&authority.active).min_sequence,3);
+  assert_eq!(adopted.prepare(key(),[1;32],[2;32],&frame).unwrap(),
+   Admission::Committed(response));
+  drop(adopted);
+  std::fs::remove_file(source).unwrap();
+ }
+ #[test]
+ fn reviewer_denial_does_not_advance_any_orphan_record(){
+  let source=path();
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  let writer=DurableInbox::open(&source).unwrap();
+  writer.prepare(key(),[1;32],[2;32],&frame).unwrap();
+  writer.mark_dispatched(key()).unwrap();
+  drop(writer);
+  let baseline=JournalHead{sequence:0,tip:[0;32]};
+  let (owner,authority)=fresh_test_segment_authority(&source,baseline);
+  let result=DurableInbox::adopt_reviewed_tail_from_authority(
+   owner,authority.clone(),|_,records|{
+    assert_eq!(records.len(),2);
+    Err(Error::Unresolved)
+   }
+  );
+  assert!(matches!(result,Err(Error::Unresolved)));
+  assert_eq!(lock(&authority.active).exact_head,Some(baseline));
   std::fs::remove_file(source).unwrap();
  }
  #[test]
