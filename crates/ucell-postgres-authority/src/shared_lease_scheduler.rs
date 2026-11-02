@@ -8,7 +8,7 @@
 //! An owner that ever fails verification/renewal is permanently
 //! sealed in the process until explicitly retired. A newer epoch
 //! must use a new LeaseSupervisor; it cannot revive the old Arc.
-use std::collections::{HashMap,HashSet,VecDeque};
+use std::collections::{HashMap,VecDeque};
 use std::sync::{Arc,Mutex,MutexGuard};
 use ucell_inbox::{ActorKey,OwnerEpoch};
 use crate::lease::{LeaseSupervisor,RenewableOwner};
@@ -30,7 +30,7 @@ pub enum ScheduleError{
 struct Registry<A:RenewableOwner>{
  leases:HashMap<ActorKey,Arc<LeaseSupervisor<A>>>,
  ready:VecDeque<ActorKey>,
- in_flight:HashSet<ActorKey>,
+ in_flight:HashMap<ActorKey,OwnerEpoch>,
 }
 /// Round-robin, bounded in-memory supervisor registry for one
 /// independently configured PostgreSQL authority instance.
@@ -51,7 +51,7 @@ impl<A:RenewableOwner> SharedLeaseScheduler<A>{
    inner:Mutex::new(Registry{
     leases:HashMap::new(),
     ready:VecDeque::new(),
-    in_flight:HashSet::new(),
+    in_flight:HashMap::new(),
    })
   })
  }
@@ -114,7 +114,7 @@ impl<A:RenewableOwner> SharedLeaseScheduler<A>{
     while let Some(actor)=state.ready.pop_front(){
      if state.in_flight.contains(&actor){continue;}
      if let Some(lease)=state.leases.get(&actor).cloned(){
-      state.in_flight.insert(actor);
+      state.in_flight.insert(actor,lease.owner());
       candidate=Some((actor,lease));
       break;
      }
@@ -128,7 +128,11 @@ impl<A:RenewableOwner> SharedLeaseScheduler<A>{
     Err(_)=>LeasePollOutcome::Fenced,
    };
    let mut state=lock(&self.inner);
-   state.in_flight.remove(&actor);
+   // An old DB call may return after retire(old) and
+   // register(new). Never clear the new epoch's in-flight marker.
+   if state.in_flight.get(&actor)==Some(&lease.owner()){
+    state.in_flight.remove(&actor);
+   }
    if state.leases.get(&actor).is_some_and(|current|
     Arc::ptr_eq(current,&lease)
    ){
