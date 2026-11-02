@@ -231,8 +231,9 @@ impl PendingAsyncRoute{
             instance,mailbox_capacity,budget,guarded_effect
         )?;
         let session=link_parent_exit(&self.actor,session)?;
+        let handler_id=super::async_commit_message_id(&self.message)?;
         Ok(Some(AsyncCommitSession::new(
-            self.actor.clone(),ticket,session
+            self.actor.clone(),ticket,session,handler_id
         )))
     }
     /// Native Actor effect execution with enforced global/per-Actor
