@@ -1,0 +1,309 @@
+//! Executable LLVM aggregate AOT for the narrow synchronous tagged
+//! Option/Result MIR. ABI remains experimental and private to one
+//! linked source image: no C ABI, async frame or cross-image ABI.
+use std::collections::HashMap;
+use ucellc_mir::tagged::{
+ self,Block,Error as MirError,Exit,FunctionMir,Kind,Op,Reg,
+ Scalar,Signature,Sum,Variant
+};
+use ucellc_parser::Program;
+use super::{symbol,CodegenError,Result,fail};
+fn scalar(t:Scalar)->&'static str{
+ match t{Scalar::Bool=>"i1",Scalar::I64|Scalar::U64=>"i64"}
+}
+fn wide(sum:Sum)->bool{
+ match sum{
+  Sum::Option(Scalar::Bool)=>false,
+  Sum::Result(Scalar::Bool,Scalar::Bool)=>false,
+  _=>true,
+ }
+}
+fn llvm(sum:Sum)->&'static str{
+ if wide(sum){"{ i8, i64 }"}else{"{ i8, i1 }"}
+}
+fn storage(sum:Sum)->&'static str{
+ if wide(sum){"i64"}else{"i1"}
+}
+fn reg(reg:Reg)->String{format!("%r{}",reg.0)}
+struct Writer{
+ lines:Vec<String>,next:usize,
+}
+impl Writer{
+ fn new()->Self{Self{lines:Vec::new(),next:0}}
+ fn line(&mut self,line:impl Into<String>){
+  self.lines.push(format!("  {}",line.into()));
+ }
+ fn label(&mut self,name:impl Into<String>){
+  self.lines.push(format!("{}:",name.into()));
+ }
+ fn temp(&mut self)->String{
+  let id=self.next;self.next+=1;
+  format!("%sumtmp{id}")
+ }
+ fn check_or_trap(&mut self,error:&str){
+  let id=self.next;self.next+=1;
+  self.line(format!("br i1 {error}, label %tagtrap{id}, label %tagok{id}"));
+  self.label(format!("tagtrap{id}"));
+  self.line("call void @llvm.trap()");
+  self.line("unreachable");
+  self.label(format!("tagok{id}"));
+ }
+ fn checked_arithmetic(&mut self,
+  opcode:&str,dest:Reg,left:&str,right:&str
+ ){
+  let pair=self.temp();
+  self.line(format!(
+   "{pair} = call {{ i64, i1 }} @llvm.{opcode}.with.overflow.i64(i64 {left}, i64 {right})"
+  ));
+  self.line(format!("{} = extractvalue {{ i64, i1 }} {pair}, 0",reg(dest)));
+  let overflow=self.temp();
+  self.line(format!("{overflow} = extractvalue {{ i64, i1 }} {pair}, 1"));
+  self.check_or_trap(&overflow);
+ }
+ fn tag(&mut self,source:Reg,sum:Sum)->String{
+  let tag=self.temp();
+  self.line(format!("{tag} = extractvalue {} {}, 0",llvm(sum),reg(source)));
+  // An invalid tag is never silently treated as failure / None.
+  let invalid=self.temp();
+  self.line(format!("{invalid} = icmp ugt i8 {tag}, 1"));
+  self.check_or_trap(&invalid);
+  tag
+ }
+ fn operation(&mut self,function:&FunctionMir,op:&Op,
+  all:&HashMap<String,Signature>
+ )->Result<()>{
+  let kind=|r:Reg|function.kinds.get(r.0).copied().ok_or_else(||
+   CodegenError("invalid tagged LLVM register".into())
+  );
+  match op{
+   Op::ConstI64{dest,value}=>self.line(format!(
+    "{} = add i64 0, {value}",reg(*dest)
+   )),
+   Op::ConstU64{dest,value}=>self.line(format!(
+    "{} = add i64 0, {value}",reg(*dest)
+   )),
+   Op::ConstBool{dest,value}=>self.line(format!(
+    "{} = icmp eq i1 {}, true",reg(*dest),
+    if *value{"true"}else{"false"}
+   )),
+   Op::Add{dest,left,right}=>{
+    let Kind::Scalar(kind)=kind(*dest)? else{
+     return fail("tagged arithmetic destination not scalar");
+    };
+    let opcode=if kind==Scalar::U64{"uadd"}else{"sadd"};
+    self.checked_arithmetic(opcode,*dest,&reg(*left),&reg(*right));
+   }
+   Op::Neg{dest,value}=>{
+    self.checked_arithmetic("ssub",*dest,"0",&reg(*value));
+   }
+   Op::Not{dest,value}=>self.line(format!(
+    "{} = xor i1 {}, true",reg(*dest),reg(*value)
+   )),
+   Op::Call{dest,name,args}=>{
+    let sig=all.get(name).ok_or_else(||
+     CodegenError("unknown tagged callee".into())
+    )?;
+    let values=args.iter().zip(&sig.parameters)
+     .map(|(arg,kind)|format!("{} {}",scalar(*kind),reg(*arg)))
+     .collect::<Vec<_>>().join(", ");
+    self.line(format!("{} = call {} @{}({values})",
+     reg(*dest),llvm(sig.result),symbol(name)?));
+   }
+   Op::Make{dest,sum,variant,payload}=>{
+    let tag=variant.tag(*sum).ok_or_else(||
+     CodegenError("invalid tagged sum variant".into())
+    )?;
+    let head=self.temp();
+    self.line(format!(
+     "{head} = insertvalue {} undef, i8 {tag}, 0",llvm(*sum)
+    ));
+    let stored=if let Some(source)=payload{
+     let Kind::Scalar(actual)=kind(*source)? else{
+      return fail("tagged payload is not a scalar");
+     };
+     if actual==Scalar::Bool && wide(*sum){
+      let promoted=self.temp();
+      self.line(format!("{promoted} = zext i1 {} to i64",reg(*source)));
+      promoted
+     }else{reg(*source)}
+    }else{
+     // Canonicalize the inactive bytes to zero; never read them as
+     // active data based on a missing discriminant check.
+     "0".into()
+    };
+    self.line(format!("{} = insertvalue {} {head}, {} {stored}, 1",
+     reg(*dest),llvm(*sum),storage(*sum)));
+   }
+   Op::IsTag{dest,source,tag:expected}=>{
+    let Kind::Sum(sum)=kind(*source)? else{
+     return fail("tag check source not a sum");
+    };
+    let tag=self.tag(*source,sum);
+    self.line(format!(
+     "{} = icmp eq i8 {tag}, {expected}",reg(*dest)
+    ));
+   }
+   Op::Payload{dest,source,variant}=>{
+    let Kind::Sum(sum)=kind(*source)? else{
+     return fail("tagged payload source not a sum");
+    };
+    let expected=variant.tag(sum).ok_or_else(||
+     CodegenError("invalid payload variant".into())
+    )?;
+    let tag=self.tag(*source,sum);
+    let invalid=self.temp();
+    self.line(format!("{invalid} = icmp ne i8 {tag}, {expected}"));
+    self.check_or_trap(&invalid);
+    let extracted=self.temp();
+    self.line(format!("{extracted} = extractvalue {} {}, 1",
+     llvm(sum),reg(*source)));
+    if kind(*dest)?==Kind::Scalar(Scalar::Bool)&&wide(sum){
+     self.line(format!("{} = trunc i64 {extracted} to i1",reg(*dest)));
+    }else{
+     self.line(format!("{} = add {} {}, 0",
+      reg(*dest),storage(sum),extracted));
+    }
+   }
+  }
+  Ok(())
+ }
+ fn function(&mut self,function:&FunctionMir,
+  all:&HashMap<String,Signature>
+ )->Result<()>{
+  let output=llvm(function.signature.result);
+  let name=symbol(&function.name)?;
+  let inputs=function.parameters.iter().zip(&function.signature.parameters)
+   .map(|(r,ty)|format!("{} {}",scalar(*ty),reg(*r)))
+   .collect::<Vec<_>>().join(", ");
+  self.lines.push(format!("define {output} @{name}({inputs}) {{"));
+  self.label("entry");
+  self.line("br label %bb0");
+  for (i,block) in function.blocks.iter().enumerate(){
+   self.label(format!("bb{i}"));
+   for op in &block.operations{self.operation(function,op,all)?;}
+   match block.exit.as_ref().ok_or_else(||
+    CodegenError("unterminated tagged LLVM block".into())
+   )?{
+    Exit::Return(result)=>self.line(format!(
+     "ret {output} {}",reg(*result)
+    )),
+    Exit::Jump(target)=>self.line(format!("br label %bb{}",target.0)),
+    Exit::Branch{cond,yes,no}=>self.line(format!(
+     "br i1 {}, label %bb{}, label %bb{}",
+     reg(*cond),yes.0,no.0
+    )),
+   }
+  }
+  self.lines.push("}".into());
+  Ok(())
+ }
+}
+pub fn emit_ir(program:&Program)->Result<String>{
+ // No silent conversion of aggregate Option/Result to the existing
+ // scalar backend; require the whole compilation unit to use the
+ // same explicit tagged ABI profile.
+ let functions=tagged::lower(program).map_err(|e|CodegenError(e.0))?;
+ let mut all=HashMap::new();
+ for function in &functions{
+  symbol(&function.name)?;
+  all.insert(function.name.clone(),function.signature.clone());
+ }
+ let main=functions.iter().find(|f|f.name=="main").ok_or_else(||
+  CodegenError("tagged program requires main".into())
+ )?;
+ if !main.parameters.is_empty(){
+  return fail("tagged main must be parameterless");
+ }
+ let mut writer=Writer::new();
+ writer.lines.extend([
+  "; ucell native explicit-tag Option/Result bootstrap; private ABI",
+  "declare void @llvm.trap()",
+  "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64,i64)",
+  "declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64,i64)",
+  "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64,i64)",
+ ].iter().map(|line|(*line).to_string()));
+ for function in &functions{
+  writer.function(function,&all)?;
+ }
+ let result=main.signature.result;
+ // The executable entry maps a successful scalar payload to exit
+ // status, while failure/None maps to status 1. This is a *program*
+ // policy, not an exported reusable C ABI.
+ writer.lines.push("define i32 @main() {".into());
+ writer.label("entry");
+ writer.line(format!(
+  "%exitresult = call {} @ucell_main()",llvm(result)
+ ));
+ writer.line(format!(
+  "%exittag = extractvalue {} %exitresult, 0",llvm(result)
+ ));
+ let success=result.successful_tag();
+ writer.line(format!(
+  "%exitok = icmp eq i8 %exittag, {success}"
+ ));
+ let bad_tag=writer.temp();
+ writer.line(format!("{bad_tag} = icmp ugt i8 %exittag, 1"));
+ writer.check_or_trap(&bad_tag);
+ writer.line("br i1 %exitok, label %exit_success, label %exit_failure");
+ writer.label("exit_success");
+ let kind=result.success();
+ writer.line(format!(
+  "%exitpayload = extractvalue {} %exitresult, 1",llvm(result)
+ ));
+ let status=match kind{
+  Scalar::Bool if wide(result)=>{
+   writer.line("%exitflag = trunc i64 %exitpayload to i1");
+   writer.line("%exitstatus = zext i1 %exitflag to i32");
+   "%exitstatus"
+  }
+  Scalar::Bool=>{
+   writer.line("%exitstatus = zext i1 %exitpayload to i32");
+   "%exitstatus"
+  }
+  Scalar::I64|Scalar::U64=>{
+   writer.line("%exitstatus = trunc i64 %exitpayload to i32");
+   "%exitstatus"
+  }
+ };
+ writer.line(format!("ret i32 {status}"));
+ writer.label("exit_failure");
+ writer.line("ret i32 1");
+ writer.lines.push("}".into());
+ Ok(writer.lines.join("\n")+"\n")
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use ucellc_parser::parse;
+ #[test]
+ fn llvm_result_try_produces_aggregate_returns_and_early_exit(){
+  let ast=parse("fn read()->Result<i64,bool>{return Ok(7);} \
+   fn main()->Result<i64,bool>{let n:i64=read()?;return Ok(n+1);}")
+   .unwrap();
+  let ir=emit_ir(&ast).unwrap();
+  assert!(ir.contains("define { i8, i64 } @ucell_read()"));
+  assert!(ir.contains("extractvalue { i8, i64 }"));
+  assert!(ir.contains("br i1 %r"));
+  assert!(ir.contains("ret { i8, i64 }"));
+  assert!(ir.contains("@llvm.sadd.with.overflow.i64"));
+  assert!(ir.contains("define i32 @main()"));
+ }
+ #[test]
+ fn option_bool_tags_and_payload_keep_independent_bits(){
+  let ast=parse("fn main()->Option<bool>{return Some(true);}")
+   .unwrap();
+  let ir=emit_ir(&ast).unwrap();
+  assert!(ir.contains("define { i8, i1 } @ucell_main()"));
+  assert!(ir.contains("insertvalue { i8, i1 }"));
+ }
+ #[test]
+ fn result_error_payload_is_propagated_without_collapsing_to_none(){
+  let ast=parse("fn read()->Result<i64,bool>{return Err(true);} \
+   fn main()->Result<u64,bool>{let n:i64=read()?;return Ok(9);}")
+   .unwrap();
+  let ir=emit_ir(&ast).unwrap();
+  assert!(ir.contains("icmp ne i8"));
+  assert!(ir.contains("zext i1"));
+  assert!(ir.contains("extractvalue { i8, i64 }"));
+ }
+}
