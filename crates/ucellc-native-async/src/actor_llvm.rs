@@ -92,6 +92,13 @@ fn rewrite_body(body:&[Statement],fields:&HashSet<String>,depth:usize)->Result<V
    condition:rewrite_expr(condition,fields)?,
    body:rewrite_body(body,fields,depth+1)?,
   },
+  Statement::Match{scrutinee,arms}=>Statement::Match{
+   scrutinee:rewrite_expr(scrutinee,fields)?,
+   arms:arms.iter().map(|arm|Ok(ucellc_parser::MatchArm{
+    pattern:arm.pattern,
+    body:rewrite_body(&arm.body,fields,depth+1)?,
+   })).collect::<Result<Vec<_>>>()?,
+  },
  })).collect()
 }
 fn kind_matches(value:&Value,kind:Kind)->bool{
