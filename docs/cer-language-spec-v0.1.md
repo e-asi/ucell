@@ -661,7 +661,7 @@ a mismatched family or an incompatible error type is a compile
 error. `Some/None/Ok/Err` names are reserved, not user-overridable
 functions.
 
-**ABI design (not yet executable):** `ucellc-mir::sum_layout`
+**Experimental ABI design (now partially emitted as native LLVM for a restricted synchronous profile):** `ucellc-mir::sum_layout`
 defines a provisional, explicit one-byte variant discriminator
 at offset 0 and a separately aligned payload region. For
 `Option<i64>` and `Result<i64,bool>` the candidate size
@@ -671,17 +671,78 @@ No zero integer, null pointer or boolean sentinel encodes
 `None` or `Err`, so full scalar domains remain available.
 Invalid discriminants and excess nesting are rejected.
 
-**Critical implementation boundary:** the current normal
-scalar MIR/LLVM path does NOT yet lower these tagged sum
-types to executable code or implement `?` early-exit CFG
-with real payload transfer and cleanup. It validates the
-candidate shape and deliberately fails closed on sum
-signatures instead of generating incorrect scalar code.
-Actor/async HIR explicitly rejects sum/`?` until a tagged
-continuation frame and state-migration ABI is implemented.
-The next milestone must implement and test tagged MIR
-instructions, control-flow joins, LLVM aggregate ABI,
-drop/move ownership and error propagation before claiming
-full native `Option/Result` support.
+**Current native implementation boundary (new):** The
+ordinary scalar MIR still rejects tagged signatures, but the
+new, independent `ucellc-mir::tagged` and
+`ucellc-llvm::tagged_llvm` implement an actual **restricted
+synchronous aggregate LLVM path**. Tagged functions in a
+compilation unit use exact `Option<scalar>` or
+`Result<scalar,scalar>` signatures; native calls return
+`{ i8, i64 }` for wide payloads or `{ i8, i1 }` for
+bool-only payloads. A `?` compiles into a checked tag test,
+early `Return(None/Err)` branch and a success-only payload
+extraction. Malformed tags trap instead of becoming success or
+failure by accident. The compiler's source-only tests check
+the resulting typed CFG and LLVM text.
+
+This is **not** full tagged-sum support. Mixed scalar/sum
+function ABIs, nested sums, tagged arguments or local variables,
+generic tagged functions, matching Some/None/Ok/Err patterns,
+Actor/async continuation frames, dynamic imports, ownership
+drops, and cross-module/stable C ABI are not implemented.
+These profiles fail closed. Native source builds and executable
+behavior have NOT been compiled or tested.
 
 All new source-only tests are UNCOMPILED and UNEXECUTED.
+
+
+## Native tagged MIR / LLVM AOT — source-only implementation milestone
+
+Example in `examples/tagged-native/main.cer`:
+
+```cer
+fn read() -> Result<i64,bool> {
+    return Ok(7);
+}
+fn main() -> Result<i64,bool> {
+    let n:i64 = read()?;
+    return Ok(n + 5);
+}
+```
+
+The **typed** tagged MIR currently has `ConstI64/ConstU64/
+ConstBool`, checked `Add/Subtract/Multiply/Neg`, scalar
+`Equal/NotEqual`, `Not`, a typed direct tagged `Call`,
+`Make` for Some/None/Ok/Err, `IsTag`,
+`Payload` (with tag validation), and explicit
+`Branch/Return` block exits.
+
+The LLVM backend emits separate one-byte variant discriminants
+with fully stored scalar payloads in aggregate values. When
+`?` sees a failure, it returns a newly constructed None/Err
+of the enclosing function type; when successful, it extracts
+the actual typed scalar. For `Result`, the operand's E must
+exactly match the outer E even when the Ok payload types differ.
+
+An AOT executable `main` with tagged return has a **provisional
+private process-exit policy**: successful result's scalar payload
+is converted to exit status, failure/None returns 1. This is NOT
+an inter-module or public native/FFI ABI. LLVM overflow intrinsics
+guard arithmetic; invalid discriminants trap. `ucellc emit-mir`
+and `emit-llvm` now both dispatch to this profile when tagged
+return types are present.
+
+The first profile deliberately restricts a compilation unit to
+only synchronous tagged-returning functions with scalar arguments,
+explicitly typed scalar locals, direct tagged calls, variant
+returns, `?`, a limited checked expression set, and exhaustive
+returning if/else. No sum-valued arguments, sum-valued locals,
+loops, pattern matching, arbitrary CFG join, generic tagged
+functions, nested variants, mixed scalar/sum calls, async/Actor,
+or ABI-stable cross-file linking yet. Unsupported operations
+remain compiler errors, not ignored functionality.
+
+Source example: `examples/tagged-native/`. Actual Rust
+compilation, LLVM IR verification, clang execution, multiple
+platforms, malformed input fuzzing, and native ABI acceptance
+remain OPEN.
