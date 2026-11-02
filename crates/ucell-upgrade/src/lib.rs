@@ -8,6 +8,15 @@ use ucell_schema::{decode, encode, Error as SchemaError, Schema, Value};
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|err| err.into_inner())
 }
+/// Guest panic payload destruction is part of native image lifetime.
+/// A second unwind while dropping it must not escape the host's
+/// HandlerPanicked/MigrationPanicked error boundary.
+fn dispose_guest<T>(value:T){
+    if let Err(payload)=catch_unwind(AssertUnwindSafe(||drop(value))){
+        let _=catch_unwind(AssertUnwindSafe(||drop(payload)));
+    }
+}
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReleasePhase {
@@ -359,7 +368,7 @@ impl VersionedCell {
                 drop(next);
                 // Panic payload destructors may call cell APIs and must never
                 // execute under the Actor state mutex.
-                drop(payload);
+                dispose_guest(payload);
                 drop(pin);
                 return Err(UpgradeError::HandlerPanicked);
             }
@@ -406,7 +415,7 @@ impl VersionedCell {
         let value=match outcome{
             Err(payload)=>{
                 drop(next);
-                drop(payload);
+                dispose_guest(payload);
                 return Err(UpgradeError::HandlerPanicked);
             }
             Ok(Err(error))=>return Err(error),
@@ -453,8 +462,13 @@ impl VersionedCell {
         }
         if old.revision==u64::MAX {return Err(UpgradeError::RevisionExhausted);}
         let canonical=decode(&encode(&old.state)?)?;
-        let new_value=catch_unwind(AssertUnwindSafe(||converter(&canonical)))
-            .map_err(|_|UpgradeError::MigrationPanicked)??;
+        let new_value=match catch_unwind(AssertUnwindSafe(||converter(&canonical))){
+            Ok(value)=>value?,
+            Err(payload)=>{
+                dispose_guest(payload);
+                return Err(UpgradeError::MigrationPanicked);
+            }
+        };
         schema.validate(&new_value)?;
         // No user-provided code executes while the Actor mutex is held.
         let mut inner=lock(&self.inner);
@@ -1029,6 +1043,57 @@ mod tests {
         assert!(matches!(result,Err(UpgradeError::StateConflict)));
         assert_eq!(decode(&cell.snapshot().unwrap().1).unwrap(),
             Value::Record(BTreeMap::from([(1,Value::I64(12))])));
+    }
+    struct PanicTwice(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for PanicTwice{
+        fn drop(&mut self){
+            self.0.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+            panic!("guest native panic payload failed its own teardown");
+        }
+    }
+    #[test]
+    fn serialized_and_optimistic_handlers_survive_nested_panic_payload_drop(){
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        let cell=VersionedCell::new(
+            Arc::new(CodeImage::new(1,[1;32],1,())),schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(4))]))
+        ).unwrap();
+        let dropped=Arc::new(AtomicUsize::new(0));
+        let first=Arc::clone(&dropped);
+        assert_eq!(cell.dispatch(move|state|->Result<(),UpgradeError>{
+            let Value::Record(fields)=state else{panic!("record")};
+            fields.insert(1,Value::I64(90));
+            std::panic::panic_any(PanicTwice(first))
+        }),Err(UpgradeError::HandlerPanicked));
+        let second=Arc::clone(&dropped);
+        assert_eq!(cell.dispatch_optimistic(move|state|->Result<(),UpgradeError>{
+            let Value::Record(fields)=state else{panic!("record")};
+            fields.insert(1,Value::I64(91));
+            std::panic::panic_any(PanicTwice(second))
+        }),Err(UpgradeError::HandlerPanicked));
+        assert_eq!(cell.revision(),0);
+        assert_eq!(cell.snapshot().unwrap().0,1);
+        assert_eq!(dropped.load(Ordering::SeqCst),2);
+    }
+    #[test]
+    fn migration_nested_panic_payload_does_not_publish_mixed_release(){
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        let cell=VersionedCell::new(
+            Arc::new(CodeImage::new(1,[1;32],1,())),schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(4))]))
+        ).unwrap();
+        let dropped=Arc::new(AtomicUsize::new(0));
+        let pin=Arc::clone(&dropped);
+        let failure=cell.migrate(
+            Arc::new(CodeImage::new(2,[2;32],2,())),schema(2),
+            move|_|->Result<Value,UpgradeError>{
+                std::panic::panic_any(PanicTwice(pin))
+            }
+        );
+        assert_eq!(failure,Err(UpgradeError::MigrationPanicked));
+        assert_eq!(cell.version(),1);
+        assert_eq!(cell.revision(),0);
+        assert_eq!(dropped.load(Ordering::SeqCst),1);
     }
     #[test]
     fn optimistic_dispatch_panic_payload_reenters_state_safely(){
