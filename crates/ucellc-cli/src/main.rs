@@ -3,6 +3,7 @@
 use std::env;
 use std::fs;
 use std::path::{Path,PathBuf};
+use std::io::Write;
 use std::process::{self,Command};
 use ucellc_hir::check;
 use ucellc_parser::parse;
@@ -33,6 +34,8 @@ fn usage()->String{
   ucellc async-llvm-build input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
   ucellc actor-async-llvm-generate input.cer ACTOR.HANDLER VERSION OUT_DIR
   ucellc actor-async-llvm-build input.cer ACTOR.HANDLER VERSION OUT_DIR
+  ucellc actor-arb-sign INPUT.cer ACTOR VERSION PROFILE PROJECT_DIR NATIVE_FILE TARGET KEY_ID PRIVATE_KEY_FILE COUNTER OUTPUT.arb
+    PROFILE = sync | hybrid | async:HANDLER
   ucellc actor-check-upgrade OLD.cer NEW.cer ACTOR FROM_VERSION TO_VERSION
 
 Build requires clang on PATH. The LLVM async core supports a restricted i64/u64/bool profile; it is not yet a Guest ABI library."
@@ -243,12 +246,100 @@ fn actor_async_llvm_project(
   output.display());
  Ok(())
 }
+/// Sign a compiler-generated project and its native binary as ONE
+/// complete ARB including the exact verified async Handler directory
+/// and optional conditional/multi-handler Actor state patches.
+/// Never read signing keys from the generated project or print them.
+fn actor_arb_sign(args:&[String])->Result<(),String>{
+ if args.len()!=13{return Err(usage());}
+ let ast=program(Path::new(&args[2]))?;
+ let actor=&args[3];
+ let version=args[4].parse::<u32>().map_err(|e|e.to_string())?;
+ if version==0{return Err("Actor version must be positive".into());}
+ let root=Path::new(env!("CARGO_MANIFEST_DIR"))
+  .join("../..").canonicalize().map_err(|e|e.to_string())?;
+ let schema=match args[5].as_str(){
+  "sync"=>ucellc_actor::llvm_guest::generate(
+   &ast,actor,version,&root
+  ).map_err(|e|e.0)?.generated.schema,
+  "hybrid"=>ucellc_actor::hybrid_llvm::generate(
+   &ast,actor,version,&root
+  ).map_err(|e|e.0)?.generated.schema,
+  profile if profile.starts_with("async:")=>{
+   let handler=profile.strip_prefix("async:").unwrap();
+   if handler.is_empty(){return Err("missing async Handler".into());}
+   ucellc_native_async::actor_llvm::generate(
+    &ast,actor,handler,version,&root
+   ).map_err(|e|e.0)?.contract.schema
+  }
+  _=>return Err("profile must be sync, hybrid or async:HANDLER".into())
+ };
+ let project=Path::new(&args[6]);
+ let native=Path::new(&args[7]);
+ let key_path=Path::new(&args[10]);
+ let key_meta=fs::symlink_metadata(key_path).map_err(|e|e.to_string())?;
+ if !key_meta.is_file()||key_meta.file_type().is_symlink(){
+  return Err("signing key must be a regular non-symlink file".into());
+ }
+ if key_meta.len()!=32{
+  return Err("signing key file must contain exactly 32 raw secret bytes".into());
+ }
+ #[cfg(unix)]
+ {
+  use std::os::unix::fs::PermissionsExt;
+  if key_meta.permissions().mode()&0o077!=0{
+   return Err("signing key file must not grant group/other access".into());
+  }
+ }
+ let project_root=project.canonicalize().map_err(|e|e.to_string())?;
+ let key_absolute=key_path.canonicalize().map_err(|e|e.to_string())?;
+ if key_absolute.starts_with(&project_root){
+  return Err("signing key cannot reside in generated project".into());
+ }
+ let secret=fs::read(key_path).map_err(|e|e.to_string())?;
+ let seed:[u8;32]=secret.as_slice().try_into().map_err(|_|
+  "signing key file changed during read"
+ )?;
+ let signer=ed25519_dalek::SigningKey::from_bytes(&seed);
+ let counter=args[11].parse::<u64>().map_err(|e|e.to_string())?;
+ let native_name=native.file_name().and_then(|s|s.to_str())
+  .ok_or("native binary needs UTF-8 file name")?;
+ let artifacts=ucellc_packager::NativeActorArtifacts{
+  root:project_root,
+  native_file:native.to_path_buf(),
+  module_path:format!("native/{native_name}"),
+  schema,manifest:format!(
+   "actor={actor}\\nversion={version}\\nprofile={}\\n",
+   args[5]
+  ).into_bytes(),
+  target:args[8].clone()
+ };
+ let bundle=artifacts.sign(&signer,&args[9],counter)
+  .map_err(|e|format!("signed ARB packaging: {e:?}"))?;
+ // Never overwrite an already published signed release. Keep all
+ // source errors before writing, then sync the immutable result.
+ let output=Path::new(&args[12]);
+ let mut file=fs::OpenOptions::new().write(true).create_new(true)
+  .open(output).map_err(|e|format!("new ARB output: {e}"))?;
+ file.write_all(&bundle).and_then(|_|file.sync_all())
+  .map_err(|e|format!("write signed ARB: {e}"))?;
+ #[cfg(unix)]
+ if let Some(parent)=output.parent(){
+  let dir=if parent.as_os_str().is_empty(){Path::new(".")}
+   else{parent};
+  fs::File::open(dir).and_then(|f|f.sync_all())
+   .map_err(|e|format!("sync ARB directory: {e}"))?;
+ }
+ println!("wrote signed native Actor ARB {}",output.display());
+ Ok(())
+}
 fn go()->Result<(),String>{
  let args:Vec<String>=env::args().collect();
  if args.len()<3 {return Err(usage());}
  let op=args[1].as_str();
  let input=Path::new(&args[2]);
  match op{
+  "actor-arb-sign"=>actor_arb_sign(&args)?,
   "actor-check-upgrade"=>{
    if args.len()!=7{return Err(usage());}
    let previous=program(input)?;
