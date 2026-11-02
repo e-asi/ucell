@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use ucell_inbox::Error as InboxError;
 use ucell_postgres_authority::{
- LeaseSupervisor,PgAuthority,SharedLeaseScheduler
+ LeaseSupervisor,PgAuthority,SharedLeaseScheduler,LeaseControlPlane
 };
 use ucell_release::{DurableTcpService,DurableTcpEvent};
 use ucell_async_host::ReplyPort;
@@ -82,6 +82,46 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
   if self.lease.is_fenced(){
    self.shutdown();
    return Err(Error::Provider(InboxError::Fenced));
+  }
+  Ok(events)
+ }
+ /// Lease-control-plane fast path: does NOT wait for PostgreSQL
+ /// owner SELECT or lease renewal in the Actor/Network control loop.
+ /// Work is queued to one dedicated Host control worker; this method
+ /// checks the conservative local monotonic lease deadline and the
+ /// EXACT registered handle. On worker failure, missed deadline, or
+ /// local retirement, fail closed and stop further TCP admission.
+ ///
+ /// NOTE: DurableTcpService::poll itself still performs fsync,
+ /// authoritative journal CAS and provider/native work as configured;
+ /// this method makes only LEASE SUPERVISION nonblocking. Do not call
+ /// synchronous journal mutation from time-critical Actor workers.
+ pub fn poll_controlled(
+  &mut self,plane:&LeaseControlPlane<PgAuthority>,
+  max_lease_checks:usize,max_completions:usize,
+  max_admissions:usize
+ )->Result<Vec<DurableTcpEvent>,Error>{
+  if self.is_stopped(){
+   self.shutdown();
+   return Err(Error::Provider(InboxError::Fenced));
+  }
+  if plane.request_poll(max_lease_checks).is_err(){
+   self.shutdown();
+   return Err(Error::Provider(InboxError::Fenced));
+  }
+  if !plane.scheduler().lease(self.lease.owner().actor)
+    .is_some_and(|current|Arc::ptr_eq(&current,&self.lease)){
+   self.shutdown();
+   return Err(Error::Provider(InboxError::Fenced));
+  }
+  if let Err(error)=self.lease.check_local(){
+   self.shutdown();
+   return Err(Error::Provider(error));
+  }
+  let events=self.service.poll(max_completions,max_admissions);
+  if let Err(error)=self.lease.check_local(){
+   self.shutdown();
+   return Err(Error::Provider(error));
   }
   Ok(events)
  }
