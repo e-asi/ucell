@@ -284,6 +284,16 @@ mod tests{
   assert!(output.contract.make_start_frame(0,&state,&message).is_err());
  }
  #[test]
+ fn readonly_actor_snapshot_match_is_rewritten_across_await(){
+  let source="actor Bank { state { @id(1) gold:u64=10, @id(2) enabled:bool=true } async on @id(4) Fetch(n:u64)->u64 { let amount:u64=await fetch(state.gold+n); match state.enabled { true => { amount+=state.gold; }, false => { amount+=0; } } return amount; } }";
+  let program=parse(source).unwrap();
+  let generated=generate(&program,"Bank","Fetch",2,Path::new("/tmp")).unwrap();
+  assert_eq!(generated.contract.message_id,4);
+  assert!(generated.guest.llvm_ir.contains("br i1"));
+  let illegal=parse("actor Bank { state { @id(1) gold:u64=10 } async on @id(1) Bad(n:u64)->u64 { let amount:u64=await fetch(n); match true { true => { state.gold+=amount; }, false => { state.gold+=0; } } return amount; } }").unwrap();
+  assert!(generate(&illegal,"Bank","Bad",1,Path::new("/tmp")).is_err());
+ }
+ #[test]
  fn async_actor_snapshot_rejects_mutable_state_writes_and_wrong_message_id(){
   let program=parse("actor Bank { state { @id(1) gold:u64=10 } async on @id(1) Change(n:u64)->u64 { state.gold += n; return state.gold; } }").unwrap();
   assert!(generate(&program,"Bank","Change",1,Path::new("/tmp")).is_err());
