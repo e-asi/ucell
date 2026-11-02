@@ -104,7 +104,7 @@ impl UpgradeCoordinator {
     pub fn commit(&self, healthy: bool) -> Result<(), UpgradeError> {
         let mut phase = lock(&self.phase);
         if *phase != ReleasePhase::Migrating { return Err(UpgradeError::InvalidPhase); }
-        if !healthy {
+        let rejected = if !healthy {
             let old = lock(&self.previous);
             let previous = old.as_ref().ok_or(UpgradeError::UnknownVersion)?;
             let target = (*lock(&self.target)).ok_or(UpgradeError::UnknownVersion)?;
@@ -113,13 +113,20 @@ impl UpgradeCoordinator {
                     RegistryError::ActiveChanged => UpgradeError::ConcurrentActivation,
                     _ => UpgradeError::UnknownVersion,
                 })?;
-        }
+            Some(target)
+        }else{None};
         // Preserve old image guards throughout the activation transition.
-        // No versioned native destructor runs under the coordinator lock:
-        // the registry still owns the previously active image.
         *lock(&self.previous) = None;
         *lock(&self.target) = None;
         *phase = if healthy { ReleasePhase::Committed } else { ReleasePhase::Aborted };
+        drop(phase);
+        // A rejected CodeImage may own DLL unload callbacks that reenter
+        // the coordinator; never drop them under its phase mutex.
+        // If an Actor/continuation still pins the rejected image, keep
+        // it registered until an explicit later reclaim.
+        if let Some(target)=rejected{
+            self.registry.retire_if_unpinned(target);
+        }
         Ok(())
     }
 }
@@ -322,7 +329,28 @@ mod tests {
         coordinator.commit(false).unwrap();
         assert_eq!(coordinator.phase(), ReleasePhase::Aborted);
         assert_eq!(registry.active().version, 1);
-        assert_eq!(registry.reclaim(), vec![2]);
+        assert_eq!(registry.versions(), vec![1]);
+        assert!(registry.reclaim().is_empty());
+    }
+    #[test]
+    fn rejected_release_remains_available_while_old_continuation_pins_it() {
+        let registry = Arc::new(CodeRegistry::new(
+            CodeImage::new(1,[1;32],1,()),2).unwrap());
+        let coordinator = UpgradeCoordinator::new(Arc::clone(&registry));
+        coordinator.prepare_verified(CodeImage::new(2,[2;32],2,())).unwrap();
+        coordinator.preflight(2).unwrap();
+        drop(coordinator.activate().unwrap());
+        // A suspended native callback retains version 2 even after
+        // a default release rollback.
+        let pending=registry.pin(2).unwrap();
+        coordinator.start_migration().unwrap();
+        coordinator.commit(false).unwrap();
+        assert_eq!(registry.active().version,1);
+        assert_eq!(registry.versions(),vec![1,2]);
+        assert!(!registry.retire_if_unpinned(2));
+        drop(pending);
+        assert!(registry.retire_if_unpinned(2));
+        assert_eq!(registry.versions(),vec![1]);
     }
     #[test]
     fn failed_rollback_never_overwrites_concurrent_activation() {
