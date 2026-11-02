@@ -60,6 +60,16 @@ impl<A:RenewableOwner> LeaseSupervisor<A>{
   })
  }
  pub fn owner(&self)->OwnerEpoch{self.owner}
+ /// Prevent a scheduler from accidentally renewing an owner via
+ /// a different authority instance or database connection.
+ pub fn uses_authority(&self,authority:&Arc<A>)->bool{
+  Arc::ptr_eq(&self.authority,authority)
+ }
+ /// Permanent local revocation, used for retirement and shutdown.
+ /// This does not claim a confirmed database lease release.
+ pub fn revoke_local(&self){
+  self.fenced.store(true,Ordering::Release);
+ }
  pub fn is_fenced(&self)->bool{
   self.fenced.load(Ordering::Acquire)
  }
