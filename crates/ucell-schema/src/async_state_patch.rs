@@ -5,7 +5,8 @@
 use std::collections::{BTreeMap,BTreeSet};
 use crate::{Value,Kind,Schema,Error,encode,decode};
 const MAX_OPS:usize=64;
-const VERSION:u64=1;
+const VERSION_V1:u64=1;
+const VERSION_V2:u64=2;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum PatchOp{Set=1,Add=2,Subtract=3}
 impl PatchOp{
@@ -19,6 +20,10 @@ pub enum PatchInput{
  /// Exact successful result from the native awaited continuation.
  AsyncResult,
  Constant(Value),
+ /// Conditional fixed scalar operand, selected ONLY by the final
+ /// native bool result. This is not arbitrary native expression
+ /// evaluation and cannot read live Actor state after await.
+ SelectBool{when_true:Value,when_false:Value},
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct FieldPatch{
@@ -65,6 +70,14 @@ impl AsyncStatePatchPlan{
    let input_kind=match &change.input{
     PatchInput::AsyncResult=>self.result_kind,
     PatchInput::Constant(v)=>kind(v).ok_or(Error::WrongType(change.id))?,
+    PatchInput::SelectBool{when_true,when_false}=>{
+     if self.result_kind!=Kind::Bool||
+        kind(when_true)!=Some(field.kind)||
+        kind(when_false)!=Some(field.kind){
+      return Err(Error::WrongType(change.id));
+     }
+     field.kind
+    }
    };
    if input_kind!=field.kind{return Err(Error::WrongType(change.id));}
    if change.op!=PatchOp::Set&&field.kind==Kind::Bool{
@@ -91,6 +104,11 @@ impl AsyncStatePatchPlan{
    let operand=match &patch.input{
     PatchInput::AsyncResult=>native_result,
     PatchInput::Constant(value)=>value,
+    PatchInput::SelectBool{when_true,when_false}=>match native_result{
+     Value::Bool(true)=>when_true,
+     Value::Bool(false)=>when_false,
+     _=>return Err(Error::Invalid),
+    },
    };
    let updated=match (existing,operand,patch.op){
     (_,value,PatchOp::Set)=>value.clone(),
@@ -116,6 +134,11 @@ impl AsyncStatePatchPlan{
    let (input_kind,input_value)=match &patch.input{
     PatchInput::AsyncResult=>(1u64,Value::Null),
     PatchInput::Constant(value)=>(2u64,value.clone()),
+    PatchInput::SelectBool{when_true,when_false}=>(
+     3u64,Value::Record(BTreeMap::from([
+      (1,when_true.clone()),(2,when_false.clone())
+     ]))
+    ),
    };
    Value::Record(BTreeMap::from([
     (1,Value::U64(patch.id as u64)),
@@ -125,7 +148,9 @@ impl AsyncStatePatchPlan{
    ]))
   }).collect::<Vec<_>>();
   encode(&Value::Record(BTreeMap::from([
-   (1,Value::U64(VERSION)),
+   (1,Value::U64(if self.changes.iter().any(|patch|
+    matches!(patch.input,PatchInput::SelectBool{..})
+   ){VERSION_V2}else{VERSION_V1})),
    (2,Value::Bytes(self.actor_type_id.to_le_bytes().to_vec())),
    (3,Value::U64(self.schema_version as u64)),
    (4,Value::U64(self.message_id as u64)),
@@ -139,9 +164,12 @@ impl AsyncStatePatchPlan{
   let original=decode(bytes)?;
   if encode(&original)?.as_slice()!=bytes{return Err(Error::Invalid);}
   let Value::Record(fields)=original else{return Err(Error::Invalid);};
-  if fields.len()!=6||fields.get(&1)!=Some(&Value::U64(VERSION)){
-   return Err(Error::Invalid);
-  }
+  let wire_version=match fields.get(&1){
+   Some(Value::U64(VERSION_V1))=>VERSION_V1,
+   Some(Value::U64(VERSION_V2))=>VERSION_V2,
+   _=>return Err(Error::Invalid),
+  };
+  if fields.len()!=6{return Err(Error::Invalid);}
   let Value::Bytes(id)=fields.get(&2).ok_or(Error::Invalid)? else{
    return Err(Error::Invalid);
   };
@@ -174,12 +202,28 @@ impl AsyncStatePatchPlan{
    let input=match number(3)?{
     1 if v.get(&4)==Some(&Value::Null)=>PatchInput::AsyncResult,
     2=>PatchInput::Constant(v.get(&4).ok_or(Error::Invalid)?.clone()),
+    3 if wire_version==VERSION_V2=>{
+     let Some(Value::Record(choices))=v.get(&4) else{
+      return Err(Error::Invalid);
+     };
+     if choices.len()!=2{return Err(Error::Invalid);}
+     PatchInput::SelectBool{
+      when_true:choices.get(&1).ok_or(Error::Invalid)?.clone(),
+      when_false:choices.get(&2).ok_or(Error::Invalid)?.clone(),
+     }
+    }
     _=>return Err(Error::Invalid),
    };
    changes.push(FieldPatch{id,op,input});
   }
   let plan=Self{actor_type_id,schema_version,message_id,result_kind,changes};
   plan.validate(schema)?;
+  if wire_version==VERSION_V2&&
+     !plan.changes.iter().any(|patch|matches!(
+      patch.input,PatchInput::SelectBool{..}
+     )){
+   return Err(Error::Invalid);
+  }
   Ok(plan)
  }
 }
@@ -210,6 +254,32 @@ mod tests{
   assert_eq!(decode(&old).unwrap(),Value::Record(BTreeMap::from([
    (1,Value::U64(7))
   ])));
+ }
+ #[test]
+ fn conditional_bool_result_selects_numeric_patch_atomically(){
+  let schema=schema();
+  let plan=AsyncStatePatchPlan{
+   actor_type_id:27,schema_version:2,message_id:4,
+   result_kind:Kind::Bool,changes:vec![
+    FieldPatch{id:1,op:PatchOp::Add,input:PatchInput::SelectBool{
+     when_true:Value::U64(10),when_false:Value::U64(1)
+    }}
+   ]
+  };
+  let bytes=plan.encode(&schema).unwrap();
+  assert_eq!(AsyncStatePatchPlan::decode(&bytes,&schema).unwrap(),plan);
+  let original=encode(&Value::Record(BTreeMap::from([
+   (1,Value::U64(7))
+  ]))).unwrap();
+  let yes=plan.candidate(&schema,&original,&Value::Bool(true)).unwrap();
+  let no=plan.candidate(&schema,&original,&Value::Bool(false)).unwrap();
+  assert_eq!(yes,Value::Record(BTreeMap::from([
+   (1,Value::U64(17)),(2,Value::Bool(true))
+  ])));
+  assert_eq!(no,Value::Record(BTreeMap::from([
+   (1,Value::U64(8)),(2,Value::Bool(true))
+  ])));
+  assert!(plan.candidate(&schema,&original,&Value::U64(9)).is_err());
  }
  #[test]
  fn duplicate_fields_overflow_and_schema_mismatch_fail_closed(){
