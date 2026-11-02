@@ -8,7 +8,7 @@
 //! Not supported: nested sums, sum arguments/locals, aggregates,
 //! Actor/async, mutable locals, user-defined variants, match,
 //! loops, or cross-family error conversion. These fail closed.
-use std::collections::HashMap;
+use std::collections::{HashMap,HashSet};
 use ucellc_parser::{Expr,Function,Item,Program,Statement,Type};
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub enum Scalar{I64,U64,Bool}
@@ -460,7 +460,96 @@ pub fn lower(program:&Program)->Result<Vec<FunctionMir>>{
  }
  Ok(result)
 }
-/// Bounds and type safety for every instruction before LLVM emission.
+/// SSA structural verification: every register is written ONCE,
+/// every use is available from ALL incoming control-flow paths,
+/// including nested ? early exits. The tagged bootstrap only lowers
+/// acyclic forward-only CFGs, so predecessor intersections can be
+/// computed in a single block-number pass. This rejects unsafe
+/// cross-branch values without inventing default payloads or phi.
+fn verify_ssa(function:&FunctionMir)->Result<()>{
+ let mut predecessors=vec![Vec::<usize>::new();function.blocks.len()];
+ for (index,block) in function.blocks.iter().enumerate(){
+  let exit=block.exit.as_ref().ok_or_else(||
+   Error("unterminated tagged CFG in SSA verification".into())
+  )?;
+  let successors:Vec<Block>=match exit{
+   Exit::Return(_)=>Vec::new(),
+   Exit::Jump(target)=>vec![*target],
+   Exit::Branch{yes,no,..}=>vec![*yes,*no],
+  };
+  for successor in successors{
+   if successor.0<=index||successor.0>=function.blocks.len(){
+    return fail("tagged CFG must have forward reachable branches");
+   }
+   predecessors[successor.0].push(index);
+  }
+ }
+ if function.parameters.len()!=function.signature.parameters.len(){
+  return fail("tagged parameter register count mismatch");
+ }
+ let mut globally_defined=HashSet::<Reg>::new();
+ let mut initial=HashSet::<Reg>::new();
+ for (reg,expected) in function.parameters.iter()
+  .zip(function.signature.parameters.iter()){
+  if function.kinds.get(reg.0)!=Some(expected)||
+     !globally_defined.insert(*reg){
+   return fail("invalid or duplicate tagged parameter definition");
+  }
+  initial.insert(*reg);
+ }
+ let mut out=Vec::<HashSet<Reg>>::new();
+ for (index,block) in function.blocks.iter().enumerate(){
+  let mut live=if index==0{initial.clone()}else{
+   let Some((first,rest))=predecessors[index].split_first() else{
+    return fail(format!("unreachable tagged CFG block {index}"));
+   };
+   let mut live=out[*first].clone();
+   for predecessor in rest{
+    live.retain(|reg|out[*predecessor].contains(reg));
+   }
+   live
+  };
+  for op in &block.operations{
+   let (dest,uses):(Reg,Vec<Reg>)=match op{
+    Op::ConstI64{dest,..}|Op::ConstU64{dest,..}|
+    Op::ConstBool{dest,..}=>(*dest,vec![]),
+    Op::Add{dest,left,right}|Op::Subtract{dest,left,right}|
+    Op::Multiply{dest,left,right}|Op::Equal{dest,left,right}|
+    Op::NotEqual{dest,left,right}=>(*dest,vec![*left,*right]),
+    Op::Neg{dest,value}|Op::Not{dest,value}=>(*dest,vec![*value]),
+    Op::Call{dest,args,..}=>(*dest,args.clone()),
+    Op::Make{dest,payload,..}=>(*dest,payload.iter().copied().collect()),
+    Op::IsTag{dest,source,..}|Op::Payload{dest,source,..}=>
+     (*dest,vec![*source]),
+   };
+   if uses.iter().any(|reg|!live.contains(reg)){
+    return fail(format!(
+     "tagged CFG uses register before guaranteed definition in block {index}"
+    ));
+   }
+   if dest.0>=function.kinds.len()||!globally_defined.insert(dest){
+    return fail("tagged CFG register is undefined, redefined or out of bounds");
+   }
+   live.insert(dest);
+  }
+  let exit=block.exit.as_ref().expect("CFG exit checked");
+  let required=match exit{
+   Exit::Return(reg)=>Some(*reg),
+   Exit::Branch{cond,..}=>Some(*cond),
+   Exit::Jump(_)=>None,
+  };
+  if required.is_some_and(|reg|!live.contains(&reg)){
+   return fail("tagged CFG terminator uses an uninitialized register");
+  }
+  out.push(live);
+ }
+ if globally_defined.len()!=function.kinds.len(){
+  return fail("tagged MIR declares registers that have no definition");
+ }
+ Ok(())
+}
+/// Bounds, scalar kinds, aggregate tags and SSA dominance before
+/// native LLVM emission.
 pub fn verify(function:&FunctionMir,signatures:&HashMap<String,Signature>)->Result<()>{
  if function.blocks.is_empty()||function.blocks.len()>4096||
     function.kinds.len()>16384{
@@ -568,6 +657,7 @@ pub fn verify(function:&FunctionMir,signatures:&HashMap<String,Signature>)->Resu
    }
   }
  }
+ verify_ssa(function)?;
  Ok(())
 }
 #[cfg(test)]
@@ -620,6 +710,46 @@ mod tests{
  fn unreachable_code_after_exhaustive_tagged_if_is_rejected(){
   let src="fn main()->Option<i64>{if true{return Some(1);}else{return None();}return Some(2);}";
   assert!(lower(&parse(src).unwrap()).is_err());
+ }
+ #[test]
+ fn verifier_rejects_undefined_register_and_cross_branch_use(){
+  let ast=parse(
+   "fn read()->Result<i64,bool>{return Ok(7);} \
+    fn main()->Result<i64,bool>{let n:i64=read()?;return Ok(n);}"
+  ).unwrap();
+  let functions=lower(&ast).unwrap();
+  let mut sigs=HashMap::new();
+  for function in &functions{
+   sigs.insert(function.name.clone(),function.signature.clone());
+  }
+  let original=functions.iter().find(|f|f.name=="main").unwrap();
+  let mut undefined=original.clone();
+  let missing=Reg(undefined.kinds.len());
+  undefined.kinds.push(Kind::Scalar(Scalar::I64));
+  let constructor=undefined.blocks.iter_mut()
+   .flat_map(|block|block.operations.iter_mut())
+   .find(|op|matches!(op,Op::Make{variant:Variant::Ok,..}))
+   .expect("success constructor");
+  if let Op::Make{payload,..}=constructor{*payload=Some(missing);}
+  assert!(verify(&undefined,&sigs).is_err(),
+   "dangling register cannot be read by LLVM");
+
+  let mut cross_branch=original.clone();
+  let failure_reg=cross_branch.blocks.iter()
+   .flat_map(|b|b.operations.iter()).find_map(|op|match op{
+    Op::Payload{dest,variant:Variant::Err,..}=>Some(*dest),_=>None
+   }).expect("error branch payload");
+  let success=cross_branch.blocks.iter_mut().find(|b|
+   b.operations.iter().any(|op|matches!(op,Op::Make{
+    variant:Variant::Ok,..}))).unwrap();
+  let idx=success.operations.iter().position(|op|matches!(op,
+   Op::Make{variant:Variant::Ok,..})).unwrap();
+  // An error-branch-only bool value cannot be used to synthesize
+  // another value on the success branch, even if scalar kinds match.
+  let illegal=Reg(cross_branch.kinds.len());
+  cross_branch.kinds.push(Kind::Scalar(Scalar::Bool));
+  success.operations.insert(idx,Op::Not{dest:illegal,value:failure_reg});
+  assert!(verify(&cross_branch,&sigs).is_err());
  }
  #[test]
  fn verifier_rejects_wrong_tagged_call_and_variant_without_sentinel_fallback(){
