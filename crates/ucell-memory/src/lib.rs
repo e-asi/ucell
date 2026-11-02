@@ -1,6 +1,7 @@
 //! Immutable shared binaries, move-only buffers and Actor-local arenas.
 //! Neither native pointer pinning nor versioned guest drop glue is here yet.
 use std::ops::Range;
+use std::collections::BTreeMap;
 use std::sync::{Arc,Mutex};
 use bumpalo::Bump;
 #[derive(Clone,Debug)]
@@ -31,8 +32,11 @@ impl ActorArena {
 }
 impl Default for ActorArena{fn default()->Self{Self::new()}}
 struct PoolState {
- buffers:Vec<Vec<u8>>,
+ // Capacity buckets make checkout O(log number_of_capacity_classes)
+ // instead of linearly scanning every cached Vec.
+ buffers:BTreeMap<usize,Vec<Vec<u8>>>,
  cached_bytes:usize,
+ cached_buffers:usize,
 }
 pub struct BufferPool {
  state:Mutex<PoolState>,
@@ -41,7 +45,9 @@ pub struct BufferPool {
 impl BufferPool {
  pub fn new(max_buffer:usize,max_pool:usize)->Arc<Self>{
   Arc::new(Self{
-   state:Mutex::new(PoolState{buffers:Vec::new(),cached_bytes:0}),
+   state:Mutex::new(PoolState{
+    buffers:BTreeMap::new(),cached_bytes:0,cached_buffers:0,
+   }),
    max_buffer,max_pool,
   })
  }
@@ -49,18 +55,22 @@ impl BufferPool {
   self.state.lock().unwrap_or_else(|p|p.into_inner()).cached_bytes
  }
  pub fn cached_buffers(&self)->usize{
-  self.state.lock().unwrap_or_else(|p|p.into_inner()).buffers.len()
+  self.state.lock().unwrap_or_else(|p|p.into_inner()).cached_buffers
  }
  pub fn checkout(self:&Arc<Self>,len:usize)->PooledBuffer{
   // Only lookup / metadata changes require the pool lock. Heap
   // allocation, resize and zeroing must happen outside it.
   let cached={
    let mut state=self.state.lock().unwrap_or_else(|p|p.into_inner());
-   let index=state.buffers.iter().position(|b|b.capacity()>=len);
-   index.map(|i|{
-    let buf=state.buffers.swap_remove(i);
-    state.cached_bytes-=buf.capacity();
-    buf
+   let class=state.buffers.range(len..).next().map(|(&capacity,_)|capacity);
+   class.map(|capacity|{
+    let bucket=state.buffers.get_mut(&capacity)
+     .expect("capacity class selected from existing bucket");
+    let bytes=bucket.pop().expect("capacity buckets are never empty");
+    if bucket.is_empty(){state.buffers.remove(&capacity);}
+    state.cached_bytes-=bytes.capacity();
+    state.cached_buffers-=1;
+    bytes
    })
   };
   let mut bytes=cached.unwrap_or_else(||Vec::with_capacity(len));
@@ -85,14 +95,32 @@ impl Drop for PooledBuffer {
   let mut pool=self.owner.state.lock().unwrap_or_else(|p|p.into_inner());
   if pool.cached_bytes.checked_add(data.capacity())
       .is_some_and(|n|n<=self.owner.max_pool){
-   pool.cached_bytes+=data.capacity();
-   pool.buffers.push(data);
+   let capacity=data.capacity();
+   pool.cached_bytes+=capacity;
+   pool.cached_buffers+=1;
+   pool.buffers.entry(capacity).or_default().push(data);
   }
  }
 }
 #[cfg(test)]
 mod tests {
  use super::*;
+ #[test]
+ fn pool_uses_smallest_sufficient_capacity_bucket(){
+  let pool=BufferPool::new(512,1024);
+  let mut small=pool.checkout(32);
+  let large=pool.checkout(256);
+  small.as_mut_slice()[0]=13;
+  drop(small);
+  drop(large);
+  assert_eq!(pool.cached_buffers(),2);
+  let best=pool.checkout(20);
+  assert_eq!(best.as_slice(),&[0u8;20]);
+  assert_eq!(pool.cached_buffers(),1);
+  assert!(pool.cached_bytes()>=256);
+  drop(best);
+  assert_eq!(pool.cached_buffers(),2);
+ }
  #[test]
  fn pooled_buffers_keep_constant_time_capacity_accounting(){
   let pool=BufferPool::new(256,256);
