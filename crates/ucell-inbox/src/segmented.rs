@@ -1,0 +1,50 @@
+//! Externally selected durable segments. No directory scan, mtime,
+//! lexicographic filename guess or untrusted local 'current' symlink
+//! may authorize an old journal after an online cutover.
+use std::path::PathBuf;
+use super::{Error,JournalHead,CheckpointAnchor,OwnerEpoch,OwnerEpochAuthority};
+
+/// Authenticated control-plane record. The authority must persist the
+/// directory/path, generation, checkpoint anchor and rollback floor as
+/// ONE linearizable transaction while holding the owner epoch.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ActiveSegment{
+ pub owner:OwnerEpoch,
+ pub generation:u64,
+ pub path:PathBuf,
+ pub anchor:CheckpointAnchor,
+ /// Independent floor advanced beyond the checkpoint baseline as
+ /// prior successful appends are acknowledged. If stale, rollback
+ /// of later appended records is NOT fully detected.
+ pub min_sequence:u64,
+ /// Optional exact head independently attested after last append.
+ /// When set, recovery rejects same-sequence content substitutions.
+ pub exact_head:Option<JournalHead>,
+}
+impl ActiveSegment{
+ pub fn validate(&self)->Result<(),Error>{
+  self.owner.validate()?;
+  if self.generation==0||self.path.as_os_str().is_empty()||
+     self.min_sequence<self.anchor.source_sequence{
+   return Err(Error::UnanchoredCheckpoint);
+  }
+  if self.exact_head.is_some_and(|head|
+    head.sequence<self.min_sequence
+  ){return Err(Error::Rollback);}
+  Ok(())
+ }
+}
+/// Implement using a separate authoritative, authenticated CAS/lease
+/// service. An in-directory JSON manifest or newest filename is NOT
+/// an implementation of this trait.
+pub trait SegmentAuthority:OwnerEpochAuthority{
+ fn current_segment(&self,owner:OwnerEpoch)->Result<ActiveSegment,Error>;
+ /// Atomic compare-and-publish of the next segment, guarded by owner
+ /// epoch AND old fsync-backed head. The proposed record MUST bind
+ /// the checkpoint anchor and selected path; a failed/ambiguous reply
+ /// must never be interpreted as a safe old-segment continuation.
+ fn publish_rotation(
+  &self,owner:OwnerEpoch,expected:JournalHead,
+  proposed:&ActiveSegment
+ )->Result<(),Error>;
+}
