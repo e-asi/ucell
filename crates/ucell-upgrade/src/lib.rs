@@ -37,6 +37,9 @@ pub struct UpgradeCoordinator {
     registry: Arc<CodeRegistry>,
     phase: Mutex<ReleasePhase>,
     target: Mutex<Option<u64>>,
+    // Stage and pin atomically: a concurrent registry reclaim cannot
+    // remove the prepared image during preflight.
+    staged: Mutex<Option<Arc<CodeImage>>>,
     // Pin the former default until commit/rollback; registry.reclaim()
     // must not unload its native image during a pending migration.
     previous: Mutex<Option<Arc<CodeImage>>>,
@@ -44,7 +47,8 @@ pub struct UpgradeCoordinator {
 impl UpgradeCoordinator {
     pub fn new(registry: Arc<CodeRegistry>) -> Self {
         Self { registry, phase: Mutex::new(ReleasePhase::Discovered),
-            target: Mutex::new(None), previous: Mutex::new(None) }
+            target: Mutex::new(None), staged:Mutex::new(None),
+            previous: Mutex::new(None) }
     }
     pub fn phase(&self) -> ReleasePhase { *lock(&self.phase) }
     /// Verification of signed input MUST be performed by the ARB verifier
@@ -52,10 +56,14 @@ impl UpgradeCoordinator {
     pub fn prepare_verified(&self, image: CodeImage) -> Result<(), UpgradeError> {
         let mut phase = lock(&self.phase);
         if !matches!(*phase, ReleasePhase::Discovered | ReleasePhase::Committed | ReleasePhase::Aborted) {
+            drop(phase);
+            drop(image);
             return Err(UpgradeError::InvalidPhase);
         }
         let version = image.version;
-        if let Err((err,rejected))=self.registry.try_stage(image){
+        let pin=match self.registry.try_stage_pinned(image){
+            Ok(pin)=>pin,
+            Err((err,rejected))=>{
             // Failure destroys an unadmitted native CodeImage. Its
             // keepalive may call back into this coordinator; drop only
             // AFTER releasing the phase mutex, leaving phase unchanged.
@@ -67,7 +75,9 @@ impl UpgradeCoordinator {
                 RegistryError::Unknown => UpgradeError::UnknownVersion,
                 RegistryError::ActiveChanged => UpgradeError::ConcurrentActivation,
             });
-        }
+            }
+        };
+        *lock(&self.staged)=Some(pin);
         *lock(&self.target) = Some(version);
         *phase = ReleasePhase::Prepared;
         Ok(())
@@ -79,7 +89,9 @@ impl UpgradeCoordinator {
         if *lock(&self.target) != Some(version) {
             return Err(UpgradeError::WrongVersion);
         }
-        self.registry.pin(version).map_err(|_| UpgradeError::UnknownVersion)?;
+        if lock(&self.staged).as_ref().map(|pin|pin.version)!=Some(version){
+            return Err(UpgradeError::UnknownVersion);
+        }
         *phase = ReleasePhase::Preflight;
         Ok(())
     }
@@ -127,10 +139,12 @@ impl UpgradeCoordinator {
         // publication update. Do not run its last destructor while
         // either the coordinator phase or previous-image mutex is held.
         let former=lock(&self.previous).take();
+        let staged=lock(&self.staged).take();
         *lock(&self.target) = None;
         *phase = if healthy { ReleasePhase::Committed } else { ReleasePhase::Aborted };
         drop(phase);
         drop(former);
+        drop(staged);
         // A rejected CodeImage may own DLL unload callbacks that reenter
         // the coordinator; never drop them under its phase mutex.
         // If an Actor/continuation still pins the rejected image, keep
@@ -504,6 +518,21 @@ mod tests {
             fields.push(Field { id: 2, name: "energy".into(), kind: Kind::U64, default: Some(Value::U64(100)) });
         }
         Schema { type_id: 15, version, fields }
+    }
+    #[test]
+    fn prepared_image_survives_concurrent_registry_reclaim_until_commit(){
+        let registry=Arc::new(CodeRegistry::new(
+            CodeImage::new(1,[1;32],1,()),2).unwrap());
+        let coordinator=UpgradeCoordinator::new(Arc::clone(&registry));
+        coordinator.prepare_verified(CodeImage::new(2,[2;32],2,())).unwrap();
+        assert!(!registry.retire_if_unpinned(2));
+        coordinator.preflight(2).unwrap();
+        assert!(!registry.retire_if_unpinned(2));
+        drop(coordinator.activate().unwrap());
+        coordinator.start_migration().unwrap();
+        coordinator.commit(false).unwrap();
+        assert_eq!(registry.active().version,1);
+        assert_eq!(registry.versions(),vec![1]);
     }
     #[test]
     fn failed_stage_destructor_may_reenter_upgrade_phase_without_deadlocking(){
