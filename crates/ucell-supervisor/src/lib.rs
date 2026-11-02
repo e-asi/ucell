@@ -367,6 +367,8 @@ impl<'a> Supervisor<'a>{
   for index in batch.replace{
    if let Err(error)=self.children[index].restart(self.runtime,&self.exit_tx){
     self.terminal=Some(error);
+    self.rolling_remaining.clear();
+    self.rolling_active=false;
     // A partially completed restart may have published new Actors.
     // Seal every child admission on a terminal batch failure.
     for child in self.children.iter().rev(){child.close();}
