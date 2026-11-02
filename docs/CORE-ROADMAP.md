@@ -206,3 +206,6 @@
 - Propagated new node variants across project linking, monomorphization, continuation hashing, ownership/effects analysis, and unsupported async backends.
 - Added MIR/LLVM regressions for multiple continue paths, early break, aggregate loop-carried values, nested loop behavior, and checked native predecessor labels. All are source tests, not executed.
 - Next work: verify nested loop dominance and predecessor edge consistency in actual LLVM, improve path-sensitive ownership and async loop lowering, extend generic user-defined ADTs/FFI and upgrade isolation. No compile/test/CI/bench acceptance under current source-only workflow.
+
+
+- Loop-control syntax now reserves `break`/`continue` against reuse as identifiers. Generated native Actor handlers have source tests for correct loop jump statements and their existing step budget; runtime behavior is not yet compiled/verified.
