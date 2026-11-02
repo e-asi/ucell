@@ -795,7 +795,7 @@ impl Lower<'_>{
         .expect("loop header local must remain bound");
        let phi=self.blocks[header.0].operations.iter_mut()
         .find(|op|matches!(op,Op::Phi{dest:current,..}
-         if current==dest))
+         if *current==*dest))
         .expect("loop header phi must exist");
        let Op::Phi{sources,..}=phi else{unreachable!()};
        sources.push((last,source));
