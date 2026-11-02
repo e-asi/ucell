@@ -60,6 +60,12 @@ pub enum Op{
  Add{dest:Reg,left:Reg,right:Reg},
  Subtract{dest:Reg,left:Reg,right:Reg},
  Multiply{dest:Reg,left:Reg,right:Reg},
+ Divide{dest:Reg,left:Reg,right:Reg},
+ Remainder{dest:Reg,left:Reg,right:Reg},
+ Less{dest:Reg,left:Reg,right:Reg},
+ LessEqual{dest:Reg,left:Reg,right:Reg},
+ Greater{dest:Reg,left:Reg,right:Reg},
+ GreaterEqual{dest:Reg,left:Reg,right:Reg},
  Equal{dest:Reg,left:Reg,right:Reg},
  NotEqual{dest:Reg,left:Reg,right:Reg},
  Neg{dest:Reg,value:Reg},
@@ -215,8 +221,10 @@ impl Lower<'_>{
     dest
    }
    Expr::Binary{operator,left,right} if
-    matches!(operator.as_str(),"+"|"-"|"*"|"=="|"!=")=>{
-    let comparison=matches!(operator.as_str(),"=="|"!=");
+    matches!(operator.as_str(),
+     "+"|"-"|"*"|"/"|"%"|"=="|"!="|"<"|"<="|">"|">=")=>{
+    let comparison=matches!(operator.as_str(),
+     "=="|"!="|"<"|"<="|">"|">=");
     // The boolean RESULT of equality must not force either
     // operand's scalar type to bool; e.g. if 4==4 is valid i64.
     let left=self.scalar_expr(left,if comparison{None}else{expected})?;
@@ -225,14 +233,21 @@ impl Lower<'_>{
     };
     let right=self.scalar_expr(right,Some(kind))?;
     self.expect(right,Kind::Scalar(kind))?;
-    if !comparison&&kind==Scalar::Bool{
-     return fail("tagged arithmetic requires i64/u64");
+    if kind==Scalar::Bool&&
+      !matches!(operator.as_str(),"=="|"!="){
+     return fail("tagged arithmetic and ordering require i64/u64");
     }
     let dest=self.reg(Kind::Scalar(if comparison{Scalar::Bool}else{kind}));
     let instruction=match operator.as_str(){
      "+"=>Op::Add{dest,left,right},
      "-"=>Op::Subtract{dest,left,right},
      "*"=>Op::Multiply{dest,left,right},
+     "/"=>Op::Divide{dest,left,right},
+     "%"=>Op::Remainder{dest,left,right},
+     "<"=>Op::Less{dest,left,right},
+     "<="=>Op::LessEqual{dest,left,right},
+     ">"=>Op::Greater{dest,left,right},
+     ">="=>Op::GreaterEqual{dest,left,right},
      "=="=>Op::Equal{dest,left,right},
      "!="=>Op::NotEqual{dest,left,right},
      _=>unreachable!(),
@@ -644,7 +659,10 @@ fn verify_ssa(function:&FunctionMir)->Result<()>{
     Op::ConstI64{dest,..}|Op::ConstU64{dest,..}|
     Op::ConstBool{dest,..}=>(*dest,vec![]),
     Op::Add{dest,left,right}|Op::Subtract{dest,left,right}|
-    Op::Multiply{dest,left,right}|Op::Equal{dest,left,right}|
+    Op::Multiply{dest,left,right}|Op::Divide{dest,left,right}|
+    Op::Remainder{dest,left,right}|Op::Less{dest,left,right}|
+    Op::LessEqual{dest,left,right}|Op::Greater{dest,left,right}|
+    Op::GreaterEqual{dest,left,right}|Op::Equal{dest,left,right}|
     Op::NotEqual{dest,left,right}=>(*dest,vec![*left,*right]),
     Op::Neg{dest,value}|Op::Not{dest,value}=>(*dest,vec![*value]),
     Op::Call{dest,args,..}=>(*dest,args.clone()),
@@ -713,11 +731,21 @@ pub fn verify(function:&FunctionMir,signatures:&HashMap<String,Signature>)->Resu
     Op::ConstBool{dest,..} if kind(*dest)?!=Kind::Scalar(Scalar::Bool)=>
      return fail("bad tagged bool literal"),
     Op::Add{dest,left,right}|Op::Subtract{dest,left,right}|
-    Op::Multiply{dest,left,right}=>{
+    Op::Multiply{dest,left,right}|Op::Divide{dest,left,right}|
+    Op::Remainder{dest,left,right}=>{
      let ty=kind(*dest)?;
      if !matches!(ty,Kind::Scalar(Scalar::I64|Scalar::U64))||
         kind(*left)?!=ty||kind(*right)?!=ty{
       return fail("invalid tagged integer arithmetic");
+     }
+    }
+    Op::Less{dest,left,right}|Op::LessEqual{dest,left,right}|
+    Op::Greater{dest,left,right}|Op::GreaterEqual{dest,left,right}=>{
+     let ty=kind(*left)?;
+     if kind(*dest)?!=Kind::Scalar(Scalar::Bool)||
+        !matches!(ty,Kind::Scalar(Scalar::I64|Scalar::U64))||
+        kind(*right)?!=ty{
+      return fail("invalid tagged integer ordering");
      }
     }
     Op::Equal{dest,left,right}|Op::NotEqual{dest,left,right}=>{
@@ -805,6 +833,23 @@ mod tests{
    matches!(b.exit,Some(Exit::Branch{..}))));
   assert!(compute.blocks.iter().flat_map(|b|&b.operations).any(|o|
    matches!(o,Op::Payload{variant:Variant::Err,..})));
+ }
+ #[test]
+ fn signed_unsigned_division_and_integer_order_are_typed(){
+  let ast=ucellc_parser::parse(
+   "fn ratio(a:i64,b:i64)->i64{return a/b;} \
+    fn positive(a:i64,b:i64)->bool{return a>b;} \
+    fn main()->Result<i64,bool>{ \
+      if positive(8,4){return Ok(ratio(8,4));} \
+      return Err(true);}"
+  ).unwrap();
+  let mir=lower(&ast).unwrap();
+  assert!(mir.iter().flat_map(|f|&f.blocks)
+   .flat_map(|b|&b.operations).any(|op|
+    matches!(op,Op::Divide{..})));
+  assert!(mir.iter().flat_map(|f|&f.blocks)
+   .flat_map(|b|&b.operations).any(|op|
+    matches!(op,Op::Greater{..})));
  }
  #[test]
  fn checked_arithmetic_and_boolean_equality_remain_typed_before_llvm(){
