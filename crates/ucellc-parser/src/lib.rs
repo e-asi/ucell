@@ -79,8 +79,14 @@ impl Parser{
   if self.eat(s){Ok(())}else{self.fail(format!("expected {s}"))}
  }
  fn name(&mut self)->Result<String,Diagnostic>{
-  if let Kind::Ident(name)=self.current().kind.clone(){self.advance();Ok(name)}
-  else{self.fail("expected identifier")}
+  if let Kind::Ident(name)=self.current().kind.clone(){
+   // Loop control words must not be reused as function, module,
+   // variable or pattern binding identifiers.
+   if matches!(name.as_str(),"break"|"continue"){
+    return self.fail("reserved loop control keyword is not an identifier");
+   }
+   self.advance();Ok(name)
+  }else{self.fail("expected identifier")}
  }
  fn integer(&mut self)->Result<u32,Diagnostic>{
   if let Kind::Integer(value)=self.current().kind{
@@ -564,6 +570,9 @@ mod tests{
    if matches!(then_body.first(),Some(Statement::Break))));
   assert!(parse("fn main(){break}").is_err());
   assert!(parse("fn main(){continue}").is_err());
+  assert!(parse("fn break()->i64{return 1;}").is_err());
+  assert!(parse("fn continue()->i64{return 1;}").is_err());
+  assert!(parse("fn main()->i64{let break:i64=2;return 1;}").is_err());
  }
  #[test]
  fn catches_bad_syntax(){assert!(parse("fn a( {").is_err());}
