@@ -117,6 +117,22 @@ old sequence/digest, owner token and transaction atomicity.
 `open_latest_from_authority(owner,authority)` then validates the
 published segment, its checkpoint and the current owner.
 
+### Provider-side fencing propagation
+
+The optional owner identity is available as
+`DurableInbox::owner_epoch()`,
+`DurableWireGate::owner_epoch()`,
+`DispatchedWireIntent::owner_epoch()`, and
+`DurableActorRoutePump::owner_epoch()`. Host Effect callbacks may use
+that identity in their outbound idempotency/fencing contract.
+
+Reading this identity is **not** a fresh lease check, and passing it
+through a network request is not sufficient. The remote provider must
+atomically compare the epoch against its own current owner record at
+the operation's commit point and refuse old epochs; otherwise an
+already-dispatched callback can still execute after a new owner
+takes over.
+
 ## 4. Retention and recovery rules
 
 - The successor checkpoint keeps **every unique RequestKey**,
