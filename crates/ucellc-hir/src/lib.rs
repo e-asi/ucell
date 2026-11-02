@@ -258,7 +258,14 @@ fn check_fn(
 }
 fn check_actor(actor:&Actor,funcs:&HashMap<String,(Vec<Ty>,Ty)>)->Vec<Diagnostic>{
  let mut errs=Vec::new();let mut fields=HashMap::new();
+ let mut field_ids=HashSet::new();
  for field in &actor.state{
+  if let Some(id)=field.id{
+   if id==0||!field_ids.insert(id){
+    errs.push(err("InvalidStateFieldId",
+     format!("zero or duplicate state field ID {id}")));
+   }
+  }
   let ty=Ty::from_ast(&field.ty);
   if fields.insert(field.name.clone(),ty.clone()).is_some(){
    errs.push(err("DuplicateField",format!("duplicate field {}",field.name)));
@@ -271,11 +278,23 @@ fn check_actor(actor:&Actor,funcs:&HashMap<String,(Vec<Ty>,Ty)>)->Vec<Diagnostic
    errs.push(err("TypeMismatch",format!("invalid initializer for {}",field.name)));
   }
  }
- for handler in &actor.handlers{errs.extend(check_fn(handler,&fields,funcs));}
+ let mut handler_ids=HashSet::new();
+ for handler in &actor.handlers{
+  if let Some(id)=handler.message_id{
+   if id==0||!handler_ids.insert(id){
+    errs.push(err("InvalidHandlerId",
+     format!("zero or duplicate handler message ID {id}")));
+   }
+  }
+  errs.extend(check_fn(handler,&fields,funcs));
+ }
  let mut edges=HashSet::new();
  for upgrade in &actor.upgrades{
-  if upgrade.from>=upgrade.to||!edges.insert((upgrade.from,upgrade.to)){
-   errs.push(err("InvalidUpgrade",format!("invalid/duplicate upgrade {} -> {}",upgrade.from,upgrade.to)));
+  if upgrade.from==0||upgrade.from>=upgrade.to||
+     !edges.insert((upgrade.from,upgrade.to))||
+     actor.state_version.is_some_and(|version|upgrade.to>version){
+   errs.push(err("InvalidUpgrade",
+    format!("invalid, duplicate or out-of-range upgrade {} -> {} for declared {:?}",upgrade.from,upgrade.to,actor.state_version)));
   }
  }
  errs
@@ -306,6 +325,16 @@ mod tests{
  fn allows_u64_arithmetic_with_unsigned_literal(){
   let ast=parse("actor Account { state { @id(1) balance:u64 = 50 } on @id(1) Add(delta:u64)->u64 { state.balance += 1; state.balance += delta; return state.balance; } }").unwrap();
   assert!(check(&ast).is_empty());
+ }
+ #[test]
+ fn actor_versions_and_stable_ids_are_semantically_checked(){
+  let valid=parse("@state_version(2) actor A { state { @id(1) n:u64=0, @id(2) active:bool=true } on @id(3) Read()->u64 { return state.n; } upgrade from 1 to 2 (old: V1) { return old; } }").unwrap();
+  assert!(check(&valid).is_empty());
+  let duplicate=parse("@state_version(2) actor A { state { @id(1) n:u64=0, @id(1) m:u64=0 } on @id(7) Read() {} on @id(7) Write() {} upgrade from 1 to 3 (old: V1) {} }").unwrap();
+  let diagnostics=check(&duplicate);
+  assert!(diagnostics.iter().any(|d|d.code=="InvalidStateFieldId"));
+  assert!(diagnostics.iter().any(|d|d.code=="InvalidHandlerId"));
+  assert!(diagnostics.iter().any(|d|d.code=="InvalidUpgrade"));
  }
  #[test]
  fn match_exhaustiveness_type_and_unreachable_diagnostics(){
