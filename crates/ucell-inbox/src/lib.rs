@@ -119,6 +119,12 @@ impl DurableInbox{
  pub fn open_with_floor(path:&Path,min_sequence:u64)->Result<Self,Error>{
   Self::open_internal(path,min_sequence,None,true)
  }
+ /// Strict initial migration/bootstrap inspection. Unlike open(),
+ /// this NEVER creates a missing original journal and NEVER accepts
+ /// an unanchored checkpoint prefix.
+ pub fn open_existing(path:&Path,min_sequence:u64)->Result<Self,Error>{
+  Self::open_internal(path,min_sequence,None,false)
+ }
  /// Open a checkpoint ONLY if its sequence, old log chain head and
  /// checkpoint body digest match independently protected operator
  /// evidence. The caller must not read these expected values from the
