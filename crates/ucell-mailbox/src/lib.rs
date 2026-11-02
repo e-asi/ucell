@@ -6,7 +6,7 @@
 //! No messages are copied; only sequence IDs appear in tag indexes.
 //! All queue state is changed under ONE mutex, so tag/global FIFO,
 //! capacity and lost-wakeup invariants remain consistent.
-use std::collections::{HashMap,VecDeque};
+use std::collections::HashMap;
 use std::sync::{Condvar,Mutex,MutexGuard};
 use std::time::{Duration,Instant};
 
@@ -32,11 +32,20 @@ impl<M> SendBatchError<M>{
  }
 }
 struct Node<M>{
- tag:Tag,value:M,previous:Option<u64>,next:Option<u64>,
+ tag:Tag,value:M,
+ /// Intrusive global FIFO links.
+ previous:Option<u64>,next:Option<u64>,
+ /// Intrusive per-tag FIFO links. Avoid allocating a separate VecDeque
+ /// of sequence IDs for every distinct tag.
+ tag_previous:Option<u64>,tag_next:Option<u64>,
+}
+#[derive(Default)]
+struct TagList{
+ first:Option<u64>,last:Option<u64>,len:usize,
 }
 struct Queue<M>{
  nodes:HashMap<u64,Node<M>>,
- by_tag:HashMap<Tag,VecDeque<u64>>,
+ by_tag:HashMap<Tag,TagList>,
  first:Option<u64>,last:Option<u64>,
  next_sequence:u64,closed:bool,capacity:usize,
 }
@@ -62,47 +71,67 @@ impl<M> Queue<M>{
   let seq=self.next_sequence;
   self.next_sequence+=1;
   let previous=self.last;
-  let node=Node{tag,value,previous,next:None};
+  let tag_previous=self.by_tag.get(&tag).and_then(|list|list.last);
+  let node=Node{
+   tag,value,previous,next:None,
+   tag_previous,tag_next:None,
+  };
   if let Some(last)=previous{
    self.nodes.get_mut(&last).expect("global last node").next=Some(seq);
   }else{
    self.first=Some(seq);
   }
+  if let Some(last)=tag_previous{
+   self.nodes.get_mut(&last).expect("tag last node").tag_next=Some(seq);
+  }
   self.last=Some(seq);
   self.nodes.insert(seq,node);
-  self.by_tag.entry(tag).or_default().push_back(seq);
+  let list=self.by_tag.entry(tag).or_default();
+  if list.first.is_none(){list.first=Some(seq);}
+  list.last=Some(seq);
+  list.len+=1;
  }
  fn detach(&mut self,seq:u64)->Option<Node<M>>{
   let node=self.nodes.remove(&seq)?;
   if let Some(previous)=node.previous{
-   self.nodes.get_mut(&previous).expect("previous sequence exists")
+   self.nodes.get_mut(&previous).expect("previous global node")
     .next=node.next;
   }else{
    self.first=node.next;
   }
   if let Some(next)=node.next{
-   self.nodes.get_mut(&next).expect("next sequence exists")
+   self.nodes.get_mut(&next).expect("next global node")
     .previous=node.previous;
   }else{
    self.last=node.previous;
   }
+  // Unlink the same message from its tag list in O(1), without an
+  // independently allocated VecDeque and without retaining dead IDs.
+  if let Some(previous)=node.tag_previous{
+   self.nodes.get_mut(&previous).expect("previous tag node")
+    .tag_next=node.tag_next;
+  }
+  if let Some(next)=node.tag_next{
+   self.nodes.get_mut(&next).expect("next tag node")
+    .tag_previous=node.tag_previous;
+  }
+  let list=self.by_tag.get_mut(&node.tag).expect("tag list exists");
+  if list.first==Some(seq){list.first=node.tag_next;}
+  if list.last==Some(seq){list.last=node.tag_previous;}
+  list.len-=1;
+  if list.len==0{self.by_tag.remove(&node.tag);}
   Some(node)
  }
  fn pop_tag(&mut self,tag:Tag)->Option<M>{
-  let (seq,empty)={
-   let entries=self.by_tag.get_mut(&tag)?;
-   let seq=entries.pop_front()?;
-   (seq,entries.is_empty())
-  };
-  if empty{self.by_tag.remove(&tag);}
-  let node=self.detach(seq).expect("tag index links to live global node");
+  let seq=self.by_tag.get(&tag)?.first?;
+  let node=self.detach(seq).expect("tag head links to live node");
   debug_assert_eq!(node.tag,tag);
   Some(node.value)
  }
  fn pop_first(&mut self)->Option<(Tag,M)>{
   let seq=self.first?;
-  let tag=self.nodes.get(&seq).expect("global first exists").tag;
-  self.pop_tag(tag).map(|message|(tag,message))
+  let node=self.detach(seq).expect("global first links to live node");
+  Some((node.tag,node.value))
  }
 }
 impl<M> TaggedMailbox<M>{
@@ -200,7 +229,7 @@ impl<M> TaggedMailbox<M>{
  )->Result<Vec<M>,RecvError>{
   if max==0{return Ok(Vec::new());}
   let mut queue=lock(&self.state);
-  let count=queue.by_tag.get(&tag).map_or(0,VecDeque::len);
+  let count=queue.by_tag.get(&tag).map_or(0,|list|list.len);
   let mut batch=Vec::with_capacity(max.min(count).min(4096));
   for _ in 0..max{
    let Some(message)=queue.pop_tag(tag) else{break;};
@@ -297,6 +326,52 @@ mod tests{
    vec![(1,String::from("a")),(2,String::from("b"))]
   )));
   assert_eq!(q.try_send_batch(Vec::new()),Ok(()));
+ }
+ #[test]
+ fn intrusive_tag_indexes_survive_alternating_selective_and_global_removals(){
+  let q=TaggedMailbox::new(128);
+  let inserted=(0..80).map(|value|((value%7) as Tag,value))
+   .collect::<Vec<_>>();
+  q.try_send_batch(inserted.clone()).unwrap();
+  let mut remaining=inserted;
+  for step in 0..42{
+   if step%2==0{
+    let tag=(step%7) as Tag;
+    let expected=remaining.iter().position(|(t,_)|*t==tag);
+    if let Some(index)=expected{
+     let (_,value)=remaining.remove(index);
+     assert_eq!(q.try_recv_tag(tag),Ok(Some(value)));
+    }else{
+     assert_eq!(q.try_recv_tag(tag),Ok(None));
+    }
+   }else{
+    let expected=remaining.remove(0);
+    assert_eq!(q.try_recv_any(),Ok(Some(expected)));
+   }
+   let state=lock(&q.state);
+   assert_eq!(state.nodes.len(),remaining.len());
+   assert_eq!(state.by_tag.values().map(|list|list.len).sum::<usize>(),
+    remaining.len());
+   assert_eq!(state.first.is_none(),remaining.is_empty());
+  }
+  for expected in remaining{
+   assert_eq!(q.try_recv_any(),Ok(Some(expected)));
+  }
+  assert_eq!(q.len(),0);
+  assert!(lock(&q.state).by_tag.is_empty());
+ }
+ #[test]
+ fn per_tag_head_and_tail_recover_after_emptying_and_reinserting(){
+  let q=TaggedMailbox::new(5);
+  q.try_send_batch(vec![(42,1),(7,2),(42,3)]).unwrap();
+  assert_eq!(q.try_recv_tag_batch(42,2),Ok(vec![1,3]));
+  assert!(!lock(&q.state).by_tag.contains_key(&42));
+  q.try_send(42,4).unwrap();
+  q.try_send(42,5).unwrap();
+  assert_eq!(q.try_recv_any(),Ok(Some((7,2))));
+  assert_eq!(q.try_recv_tag(42),Ok(Some(4)));
+  assert_eq!(q.try_recv_any(),Ok(Some((42,5))));
+  assert!(lock(&q.state).by_tag.is_empty());
  }
  #[test]
  fn ordered_selective_receive(){
