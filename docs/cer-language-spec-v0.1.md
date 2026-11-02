@@ -737,9 +737,9 @@ The current profile restricts a compilation unit to synchronous
 tagged-returning functions with scalar OR shallow tagged arguments,
 explicitly typed scalar or shallow tagged locals, direct tagged calls, variant
 returns, `?`, a limited checked expression set, and exhaustive
-returning if/else. No sum-valued arguments, sum-valued locals,
-loops, pattern matching, arbitrary CFG join, generic tagged
-functions, nested variants, mixed scalar/sum calls, async/Actor,
+returning if/else. No sum values nested inside other sums, loops, pattern matching,
+arbitrary CFG join, generic tagged functions, nested variants,
+mixed scalar/sum return calls, async/Actor,
 or ABI-stable cross-file linking yet. Unsupported operations
 remain compiler errors, not ignored functionality.
 
