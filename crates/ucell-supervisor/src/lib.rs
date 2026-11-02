@@ -16,6 +16,7 @@ trait Child:Send{
  fn close(&self);
  fn close_after_drain(&self);
  fn is_quiescent(&self)->bool;
+ fn is_healthy(&self)->bool;
  fn restart(&mut self,rt:&Runtime,notify:&SyncSender<ActorExit>)->Result<(),SupervisorError>;
 }
 struct ChildEntry<M:Send+'static>{
@@ -60,6 +61,10 @@ impl<M:Send+'static> Child for ChildEntry<M>{
  }
  fn is_quiescent(&self)->bool{
   self.current.read().unwrap_or_else(|p|p.into_inner()).is_quiescent()
+ }
+ fn is_healthy(&self)->bool{
+  let status=self.current.read().unwrap_or_else(|p|p.into_inner()).status();
+  !status.closed&&!status.drain_requested&&status.stop_reason.is_none()
  }
  fn restart(&mut self,runtime:&Runtime,notify:&SyncSender<ActorExit>)->Result<(),SupervisorError>{
   // A user-provided factory can panic before Runtime::spawn is reached.
@@ -138,11 +143,15 @@ pub struct SequentialRestartProgress{
  pub active_child:usize,
  pub remaining_after_active:usize,
  pub awaiting_quiescence:bool,
+ /// The last replacement is published but the caller has not yet
+ /// authorized touching the next still-live child.
+ pub awaiting_approval:bool,
 }
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum SupervisorError{
  RestartLimit,RestartPending,InvalidChildSelection,
+ HealthGateNotReady,UnhealthyReplacement,
  Spawn(RuntimeError),FactoryPanicked,Closed
 }
 /// A stopped group awaits completion of ALL in-flight old handlers.
@@ -167,6 +176,9 @@ pub struct Supervisor<'a>{
  rolling_active:bool,
  rolling_total:usize,
  rolling_published:usize,
+ rolling_gate:bool,
+ rolling_waiting_approval:bool,
+ rolling_last_published:Option<usize>,
  // Once a multi-child restart partially fails, never falsely report
  // a healthy tree on future polls. Host must rebuild/stop this tree.
  terminal:Option<SupervisorError>,
@@ -185,7 +197,9 @@ impl<'a> Supervisor<'a>{
    max_restarts,window:within,strategy,terminal:None,stopped:false,
    exit_tx,exit_rx,pending_batch:None,
    rolling_remaining:VecDeque::new(),rolling_active:false,
-   rolling_total:0,rolling_published:0}
+   rolling_total:0,rolling_published:0,
+   rolling_gate:false,rolling_waiting_approval:false,
+   rolling_last_published:None}
  }
  pub fn strategy(&self)->RestartStrategy{self.strategy}
  /// Panic-isolated initial construction, with a typed supervisor error.
@@ -317,6 +331,21 @@ impl<'a> Supervisor<'a>{
  pub fn request_sequential_restart_children(
   &mut self,children:&[usize],
  )->Result<usize,SupervisorError>{
+  self.start_sequential_restart(children,false)
+ }
+ /// A sequential rollout with an explicit health gate between each
+ /// replacement. After each publication, every other selected Actor
+ /// remains online until approve_next_sequential_step() is invoked.
+ /// Approval checks the last published Actor is still accepting ingress.
+ /// It is NOT a substitute for the operator's own service health test.
+ pub fn request_sequential_restart_children_gated(
+  &mut self,children:&[usize],
+ )->Result<usize,SupervisorError>{
+  self.start_sequential_restart(children,true)
+ }
+ fn start_sequential_restart(
+  &mut self,children:&[usize],gated:bool
+ )->Result<usize,SupervisorError>{
   if self.stopped{return Err(SupervisorError::Closed);}
   if let Some(error)=self.terminal{return Err(error);}
   if self.pending_batch.is_some()||self.rolling_active{
@@ -341,11 +370,58 @@ impl<'a> Supervisor<'a>{
   self.rolling_active=true;
   self.rolling_total=count;
   self.rolling_published=0;
+  self.rolling_gate=gated;
+  self.rolling_waiting_approval=false;
+  self.rolling_last_published=None;
   self.pending_batch=Some(RestartBatch{
    affected:vec![children[0]],replace:vec![children[0]],began:now,
   });
   self.children[children[0]].close_after_drain();
   Ok(count)
+ }
+ /// Advance a health-gated rollout by exactly ONE next child.
+ /// Only the caller may certify external health; this method additionally
+ /// refuses to proceed if the last new Actor has already terminated.
+ /// A failed approval leaves all yet-unselected Actors untouched.
+ pub fn approve_next_sequential_step(&mut self)->Result<usize,SupervisorError>{
+  if self.stopped{return Err(SupervisorError::Closed);}
+  if let Some(error)=self.terminal{return Err(error);}
+  if !self.rolling_active||!self.rolling_waiting_approval{
+   return Err(SupervisorError::HealthGateNotReady);
+  }
+  let last=self.rolling_last_published
+   .ok_or(SupervisorError::HealthGateNotReady)?;
+  if !self.children[last].is_healthy(){
+   return Err(SupervisorError::UnhealthyReplacement);
+  }
+  let next=*self.rolling_remaining.front()
+   .ok_or(SupervisorError::HealthGateNotReady)?;
+  // Consume the next slot only after all health and state checks.
+  self.rolling_remaining.pop_front();
+  self.rolling_waiting_approval=false;
+  self.rolling_last_published=None;
+  self.pending_batch=Some(RestartBatch{
+   affected:vec![next],replace:vec![next],began:Instant::now()
+  });
+  self.children[next].close_after_drain();
+  Ok(next)
+ }
+ /// Cancel ONLY the yet-untouched steps of a paused gated rollout.
+ /// Already published new children are not reverted; no external
+ /// side effects or CodeImage pins are rolled back by this API.
+ pub fn cancel_sequential_remaining(&mut self)->Result<usize,SupervisorError>{
+  if !self.rolling_active||!self.rolling_waiting_approval{
+   return Err(SupervisorError::HealthGateNotReady);
+  }
+  let cancelled=self.rolling_remaining.len();
+  self.rolling_remaining.clear();
+  self.rolling_active=false;
+  self.rolling_gate=false;
+  self.rolling_waiting_approval=false;
+  self.rolling_last_published=None;
+  self.rolling_total=0;
+  self.rolling_published=0;
+  Ok(cancelled)
  }
  /// True while an explicitly requested, sequential rolling restart is
  /// in flight (including its last child's quiescence barrier).
@@ -358,16 +434,22 @@ impl<'a> Supervisor<'a>{
  pub fn sequential_restart_progress(&self)
   ->Option<SequentialRestartProgress>{
   if !self.rolling_active{return None;}
-  let batch=self.pending_batch.as_ref()?;
-  let active_child=*batch.affected.first()?;
-  let awaiting_quiescence=batch.affected.iter()
-   .any(|&id|!self.children[id].is_quiescent());
+  let (active_child,awaiting_quiescence)=
+   if self.rolling_waiting_approval{
+    (self.rolling_last_published?,false)
+   }else{
+    let batch=self.pending_batch.as_ref()?;
+    let child=*batch.affected.first()?;
+    (child,batch.affected.iter()
+     .any(|&id|!self.children[id].is_quiescent()))
+   };
   Some(SequentialRestartProgress{
    total:self.rolling_total,
    published:self.rolling_published,
    active_child,
    remaining_after_active:self.rolling_remaining.len(),
    awaiting_quiescence,
+   awaiting_approval:self.rolling_waiting_approval,
   })
  }
  /// Invoke periodically from a management loop after a restartable exit.
@@ -385,6 +467,11 @@ impl<'a> Supervisor<'a>{
  pub fn poll(&mut self)->Result<usize,SupervisorError>{
   if self.stopped{return Err(SupervisorError::Closed);}
   if let Some(error)=self.terminal{return Err(error);}
+  if self.rolling_waiting_approval{
+   // Do not restart an unrelated Actor or advance the release while
+   // the operator is evaluating the new child's external health.
+   return Ok(0);
+  }
   if self.pending_batch.is_none(){
    let failed=self.children.iter().enumerate()
     .filter_map(|(index,child)|child.needs_restart().then_some(index))
@@ -424,6 +511,7 @@ impl<'a> Supervisor<'a>{
   while self.history.front().is_some_and(|then|
    restarted_at.saturating_duration_since(*then)>self.window
   ){self.history.pop_front();}
+  let last_replaced=batch.replace.last().copied();
   let mut restarted=0;
   for index in batch.replace{
    if let Err(error)=self.children[index].restart(self.runtime,&self.exit_tx){
@@ -432,6 +520,9 @@ impl<'a> Supervisor<'a>{
     self.rolling_active=false;
     self.rolling_total=0;
     self.rolling_published=0;
+    self.rolling_gate=false;
+    self.rolling_waiting_approval=false;
+    self.rolling_last_published=None;
     // A partially completed restart may have published new Actors.
     // Seal every child admission on a terminal batch failure.
     for child in self.children.iter().rev(){child.close();}
@@ -442,7 +533,11 @@ impl<'a> Supervisor<'a>{
   }
   if self.rolling_active{
    self.rolling_published+=restarted;
-   if let Some(next)=self.rolling_remaining.pop_front(){
+   if self.rolling_gate&&!self.rolling_remaining.is_empty(){
+    // Only the operator's explicit approval may close the next Actor.
+    self.rolling_waiting_approval=true;
+    self.rolling_last_published=last_replaced;
+   }else if let Some(next)=self.rolling_remaining.pop_front(){
     // Publish step N before touching step N+1. Its still-current
     // sibling remains fully addressable until this exact point.
     self.pending_batch=Some(RestartBatch{
@@ -476,6 +571,9 @@ impl<'a> Supervisor<'a>{
   self.rolling_active=false;
   self.rolling_total=0;
   self.rolling_published=0;
+  self.rolling_gate=false;
+  self.rolling_waiting_approval=false;
+  self.rolling_last_published=None;
   for child in self.children.iter().rev(){child.close();}
  }
  pub fn is_stopped(&self)->bool{self.stopped}
@@ -563,6 +661,91 @@ mod tests{
    thread::yield_now();
   }
   assert_eq!(sup.sequential_restart_progress(),None);
+  sup.shutdown();
+ }
+ #[test]
+ fn gated_rollout_stops_between_publications_until_approved(){
+  let runtime=Runtime::new(2,1).unwrap();
+  let mut sup=Supervisor::new(&runtime,5,Duration::from_secs(10));
+  let a=sup.add(4,||move|_:u8,_:&ActorContext|ActorDecision::Continue)
+   .unwrap();
+  let b=sup.add(4,||move|_:u8,_:&ActorContext|ActorDecision::Continue)
+   .unwrap();
+  let c=sup.add(4,||move|_:u8,_:&ActorContext|ActorDecision::Continue)
+   .unwrap();
+  let originals=[a.id(),b.id(),c.id()];
+  assert_eq!(sup.request_sequential_restart_children_gated(&[2,0,1]),Ok(3));
+  assert_eq!(sup.poll(),Ok(1));
+  let progress=sup.sequential_restart_progress().unwrap();
+  assert_eq!((progress.total,progress.published,progress.active_child),
+   (3,1,2));
+  assert!(progress.awaiting_approval);
+  assert!(!progress.awaiting_quiescence);
+  assert_eq!(sup.poll(),Ok(0));
+  assert_eq!([a.id(),b.id()],[originals[0],originals[1]]);
+  assert!(a.try_send(1).is_ok());
+  assert!(b.try_send(2).is_ok());
+  assert_eq!(sup.approve_next_sequential_step(),Ok(0));
+  assert_eq!(sup.approve_next_sequential_step(),
+   Err(SupervisorError::HealthGateNotReady));
+  assert_eq!(sup.poll(),Ok(1));
+  assert_ne!(a.id(),originals[0]);
+  assert_eq!(b.id(),originals[1]);
+  assert_eq!(sup.sequential_restart_progress().unwrap().published,2);
+  assert!(sup.sequential_restart_progress().unwrap().awaiting_approval);
+  assert_eq!(sup.approve_next_sequential_step(),Ok(1));
+  assert_eq!(sup.poll(),Ok(1));
+  assert_ne!(b.id(),originals[1]);
+  assert!(!sup.sequential_restart_pending());
+  assert_eq!(sup.sequential_restart_progress(),None);
+  sup.shutdown();
+ }
+ #[test]
+ fn gated_rollout_can_cancel_untouched_children(){
+  let runtime=Runtime::new(2,1).unwrap();
+  let mut sup=Supervisor::new(&runtime,4,Duration::from_secs(10));
+  let a=sup.add(2,||move|_:u8,_:&ActorContext|ActorDecision::Continue)
+   .unwrap();
+  let b=sup.add(2,||move|_:u8,_:&ActorContext|ActorDecision::Continue)
+   .unwrap();
+  let c=sup.add(2,||move|_:u8,_:&ActorContext|ActorDecision::Continue)
+   .unwrap();
+  let old_b=b.id();let old_c=c.id();let old_a=a.id();
+  sup.request_sequential_restart_children_gated(&[0,1,2]).unwrap();
+  assert_eq!(sup.poll(),Ok(1));
+  assert_eq!(sup.cancel_sequential_remaining(),Ok(2));
+  assert!(!sup.sequential_restart_pending());
+  assert_ne!(a.id(),old_a);
+  assert_eq!(b.id(),old_b);
+  assert_eq!(c.id(),old_c);
+  assert_eq!(sup.approve_next_sequential_step(),
+   Err(SupervisorError::HealthGateNotReady));
+  assert!(b.try_send(1).is_ok());
+  assert!(c.try_send(1).is_ok());
+  sup.shutdown();
+ }
+ #[test]
+ fn gated_rollout_rejects_unhealthy_last_replacement(){
+  let runtime=Runtime::new(1,1).unwrap();
+  let mut sup=Supervisor::new(&runtime,3,Duration::from_secs(10));
+  let first=sup.add_with_policy(3,RestartPolicy::Temporary,
+   ||move|_:u8,_:&ActorContext|ActorDecision::Stop).unwrap();
+  let second=sup.add(3,||move|_:u8,_:&ActorContext|
+   ActorDecision::Continue).unwrap();
+  let previous=second.id();
+  sup.request_sequential_restart_children_gated(&[0,1]).unwrap();
+  assert_eq!(sup.poll(),Ok(1));
+  first.try_send(3).unwrap();
+  let deadline=Instant::now()+Duration::from_secs(3);
+  while !first.0.read().unwrap().is_quiescent(){
+   assert!(Instant::now()<deadline);
+   thread::yield_now();
+  }
+  assert_eq!(sup.approve_next_sequential_step(),
+   Err(SupervisorError::UnhealthyReplacement));
+  assert_eq!(second.id(),previous);
+  assert!(second.try_send(5).is_ok());
+  assert_eq!(sup.cancel_sequential_remaining(),Ok(1));
   sup.shutdown();
  }
  #[test]
