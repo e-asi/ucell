@@ -673,3 +673,12 @@ regression **sources**, NOT a pass report.
 - The healthy commit gate also requires the active ticket to match the publication that this coordinator activated. Otherwise it returns `ConcurrentActivation` without falsely claiming successful release.
 - Stage, preflight, cancellation and commit continue retaining and dropping appropriate old/new CodeImage pins outside coordinator locks.
 - New test sources cover activation ABA, rollback ABA and superseded success gate. **None were compiled or executed**. Full multi-node publication orchestration and real ABI validation remain open.
+
+
+## 2026-11-02 continuing source-only: panic-safe Actor dispatch, superseded publisher retirement and tagged payload proofs
+
+- `ucell-upgrade::VersionedCell::dispatch`: reject handler panic and invalid shadow-state result without dropping panic payloads or arbitrary handler return values under the Actor state lock. Successful publication also moves the old canonical state outside the lock before disposal. Source regressions use reentrant destructors to prove intended lock ordering; **not yet executed**.
+- `UpgradeCoordinator::abandon_superseded`: explicit escape from Active/Migrating when a later publisher has changed the (version, epoch) active ticket. It clears the superseded coordinator's version pins, marks it Aborted, and attempts targeted image retirement outside locks, without overwriting the succeeding publication. It intentionally DOES NOT roll back already migrated Actors or external side effects. Source regression covers callback reentry during native unload.
+- `ucellc-mir/tagged`: a second forward-CFG dataflow verifier now requires every `Op::Payload` to be dominated by a verified matching sum tag, either a known `Op::Make` or an `Op::IsTag` branch. Edge facts for Option/Result (exactly two tag alternatives) are intersected across all incoming CFG paths. Forged unguarded payloads and ambiguous merge-path extraction reject instead of reaching LLVM. This is a narrow shallow sum profile, not arbitrary nested ADT or Phi.
+- `ucell-code-lifetime`: source regression ensures activation returns `EpochExhausted` without modifying the active publication when the nonwrapping epoch is saturated.
+- All source changes remain on `feature/runtime-s0`. No build, cargo check/test, LLVM verification, native execution, CI or benchmark was performed, per the existing source-only development convention. Validation is an outstanding task.
