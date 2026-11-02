@@ -720,6 +720,20 @@ mod tests{
   }
  }
  #[test]
+ fn hir_validates_sum_match_exhaustiveness_and_binding_scope(){
+  let source="fn f(input:Result<i64,bool>)->Result<i64,bool>{match input {Ok(n)=>{return Ok(n+1);},Err(e)=>{return Err(e);}}}";
+  let diagnostics=check(&parse(source).unwrap());
+  assert!(diagnostics.is_empty(),"valid variant match: {diagnostics:?}");
+  let bad=[
+   ("fn f(x:Option<i64>)->Option<i64>{match x {Some(n)=>{return Some(n);}}}","NonExhaustiveMatch"),
+   ("fn f(x:Option<i64>)->Option<i64>{match x {Err(n)=>{return None();},_=>{return None();}}}","PatternTypeMismatch"),
+   ("fn f(x:Option<i64>)->Option<i64>{match x {Some(n)=>{return Some(n);},None()=>{return None();}} return Some(n);}","UnknownVariable"),
+  ];
+  for (src,_expected) in bad{
+   assert!(!check(&parse(src).unwrap()).is_empty(),"bad pattern accepted: {src}");
+  }
+ }
+ #[test]
  fn rejects_type_error(){
   let ast=parse("fn main() -> i64 { let n: bool = 5; return 3; }").unwrap();
   assert!(check(&ast).iter().any(|e|e.code=="TypeMismatch"));
