@@ -1,0 +1,179 @@
+# DurableInbox online segment rollover + independent owner epoch (working RFC)
+
+Status: **source-only prototype, uncompiled/unexecuted; NOT production safe**.
+Branch: `feature/runtime-s0`. Supersedes only the *offline-only* limitation
+of `docs/durable-inbox-maintenance.md`; does NOT eliminate its
+rollback/retention/uncertain-Effect restrictions.
+
+## 1. What changed
+
+`DurableInbox` now supports an **in-process** online rollover from
+one immutable append log segment to a new fully retained checkpoint
+segment without replacing existing `Arc<DurableInbox>` identities.
+A shared mutex serializes the full handoff against request preparation,
+fsync dispatch intent, response completion, and committed replay.
+
+`OwnerEpoch`, `OwnerEpochAuthority` and `OwnerFence` add an
+opt-in fail-closed external owner/leader verification layer.
+`ActiveSegment` and `SegmentAuthority` define the independently
+published successor path, generation, checkpoint anchor and rollback
+floor; `open_latest_from_authority` recovers that declared segment,
+**never** the most recently modified or lexicographically largest
+filename.
+
+The local OS exclusive file lock protects only one physical file
+from cooperative simultaneous writers. It is **not** a cluster-wide
+Actor owner lease: old and new segment names can coexist, and
+different hosts can write distinct files. The external authority
+MUST use linearizable CAS and monotonic owner epochs. External
+database/payment/message Effects MUST separately reject stale epochs
+at their irreversible commit point.
+
+## 2. Owner identity and fencing
+
+```rust
+use ucell_inbox::{ActorKey,OwnerEpoch,OwnerFence,OwnerEpochAuthority};
+use std::sync::Arc;
+
+let owner = OwnerEpoch {
+    actor: ActorKey { durable_id: 123, incarnation: 1 },
+    epoch: 27,
+    token: 0x12ab,  // nonzero authority-issued lease token
+};
+// `authority`: independently persisted, linearizable implementation.
+let fence = OwnerFence::new(owner, authority.clone())?;
+let inbox = ucell_inbox::DurableInbox::open(&legacy_journal)?
+    .with_owner_fence(fence)?;
+```
+
+When enabled, all existing `prepare`, `mark_dispatched`,
+`complete` and authoritative `checked_find` calls verify the
+current epoch while holding the per-journal mutex.
+A revoked owner, invalid actor identity or failed ownership
+verification seals the instance permanently, preventing new
+requests and replay. Opening the next owner requires independent
+epoch advancement and full journal recovery.
+
+**Limit:** the check and an external Effect are NOT one atomic
+distributed transaction. A previously dispatched native callback
+can continue after revocation. The external Effect provider must
+verify the same epoch, or processing is not safely fenced. A stale
+owner check returning success briefly also does not substitute
+for such provider-side validation.
+
+## 3. Online rollover ordering
+
+```text
+Host owner epoch verified (outside file, via authority)
+       |
+       v
+Acquire shared DurableInbox mutex
+       |
+       v
+Re-verify owner; snapshot ALL dedup keys and phases
+       |
+       v
+Encode deterministic UCELSNAP v1 checkpoint
+       |
+       v
+Fsync source; create_new successor with exclusive file lock
+       |
+       v
+Write successor; sync_all(successor)
+       |
+       v
+Unix: fsync parent directory
+       |
+       v
+External compare-and-publish(owner, old head -> new segment+anchor)
+       |
+       v
+Within SAME mutex: replace active OS File and hash-chain tip
+       |
+       v
+Drop old file lock; resume existing Arc<DurableInbox> requests
+```
+
+There is no fallible syscall between a successful external publish
+and the in-memory pointer swap; a crash in that window is recovered
+by reading the independent authority's newly designated successor.
+On an ambiguous publish error the previous instance is **poisoned**
+and must not resume writing either candidate. All old segments are
+left untouched. A predecessor can be reselected only when the
+external authority proves that the newer segment was never published,
+and the rollback floor permits it.
+
+`rotate_online(destination, publish)` is a low-level Host hook.
+Its `publish(old_head,metadata)` callback must atomically persist
+the successor **path, owner epoch and checkpoint anchor**, and must
+not invoke methods on the locked inbox. A no-op callback is unsafe.
+
+**Prefer** `rotate_online_managed(destination,next_generation,
+&authority)`: it checks that the externally published active
+segment matches the in-memory segment path, obtains the current owner,
+requires the next generation, and calls `SegmentAuthority::
+publish_rotation`. That implementation must enforce generation,
+old sequence/digest, owner token and transaction atomicity.
+`open_latest_from_authority(owner,authority)` then validates the
+published segment, its checkpoint and the current owner.
+
+## 4. Retention and recovery rules
+
+- The successor checkpoint keeps **every unique RequestKey**,
+  original signed release ID, canonical request frame/fingerprint,
+  phase and exact committed response. `IntentLogged` is never
+  auto-reexecuted. Existing Actor handles remain valid after cutover.
+- A normal old-segment file is not erased or truncated. Orphaned
+  unpublished candidate files must never be opened based on file
+  existence alone. Deletion/retention policy remains a separate RFC.
+- `ActiveSegment.min_sequence` must come from the external rollback
+  authority. It initially equals the checkpoint source sequence;
+  after further successful fsynced transactions, the external floor
+  must advance. Merely relying on the checkpoint baseline cannot
+  detect rollback of those newer committed requests.
+- Optional `ActiveSegment.exact_head` enables strict final chain
+  digest comparison. It must be updated externally whenever
+  additional records are acknowledged; if it remains stuck at the
+  checkpoint digest, a legitimate post-rotation append will correctly
+  fail strict recovery. Managed rollover sets it to `None` by
+  default, requiring a separate head-attestation integration.
+- The 64 MiB per-file bound still applies. Rollover removes obsolete
+  transitions, **not** unique request history. A full-state snapshot
+  that exceeds the cap fails without discarding dedup evidence.
+- On Unix parent-directory fsync is part of activation preflight.
+  On Windows `std::fs` does not provide equivalent guaranteed
+  directory durability: `publish_rotation` must independently
+  verify durable successor accessibility before acknowledging.
+- The global journal mutex pauses admission/completion while
+  serializing the entire retained state and fsyncing a new file.
+  This is **online in service-lifecycle semantics**, not lock-free
+  or a latency-bounded near-zero-pause compactor.
+
+## 5. Source-only test matrix
+
+- Existing `Arc<DurableInbox>` performs a committed replay, an
+  `IntentLogged` reconciliation and a new append across rollover.
+- Original segment is preserved; its sequence ends at the old tip.
+- Successor reload through externally recorded anchor yields the
+  expected persisted phases and exact reply bytes.
+- Owner epoch revocation blocks prepare, mark, complete and replay.
+- Ambiguous CAS/publish result poisons the writer: never keep
+  writing old log after external authority may have moved.
+- Managed CAS and restart select the external generation/path even
+  if old files remain present.
+- Async `.cer` MIR has additional typed finite match-after-await
+  source tests; there is still no general post-await Actor state
+  write contract or runtime validation.
+
+**Unexecuted.** Required before production: local Rust build/test,
+real external CAS/lease implementation, concurrent callback
+revocation stress, process kill and power-loss fault injection,
+Windows NTFS and Linux ext4/xfs acceptance, real provider idempotency
+and epoch-fencing integration, maximum-size checkpoint latency
+measurements, automated safe segment retention, rollback floor
+publication at the required durability granularity, end-to-end
+network Actor service tests, and multi-owner split-brain proof.
+
+This document is an implementation milestone, **not a declaration
+that distributed exactly-once execution or near-zero-pause hot
+compaction has been solved**.
