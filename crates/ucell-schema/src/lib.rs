@@ -99,6 +99,50 @@ fn encode_into(v: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), Error> 
     }
 }
 
+/// Compute the exact canonical wire length without allocating a
+/// serialized copy. Checks the same depth, array, field and maximum byte
+/// bounds as encode(). This is suitable for Actor migration admission.
+pub fn encoded_size(value:&Value)->Result<usize,Error>{
+    fn add(a:usize,b:usize)->Result<usize,Error>{
+        let result=a.checked_add(b).ok_or(Error::Limit)?;
+        if result>MAX_BYTES {return Err(Error::Limit);}
+        Ok(result)
+    }
+    fn walk(value:&Value,depth:usize)->Result<usize,Error>{
+        if depth>MAX_DEPTH {return Err(Error::Limit);}
+        match value {
+            Value::Null=>Ok(1),
+            Value::Bool(_)=>Ok(2),
+            Value::I64(_)|Value::U64(_)=>Ok(9),
+            Value::Text(value)=>{
+                checked_len(value.len())?;
+                add(5,value.len())
+            }
+            Value::Bytes(value)=>{
+                checked_len(value.len())?;
+                add(5,value.len())
+            }
+            Value::Array(values)=>{
+                if values.len()>MAX_FIELDS{return Err(Error::Limit);}
+                let mut size=5;
+                for value in values{
+                    size=add(size,walk(value,depth+1)?)?;
+                }
+                Ok(size)
+            }
+            Value::Record(values)=>{
+                if values.len()>MAX_FIELDS{return Err(Error::Limit);}
+                let mut size=5;
+                for value in values.values(){
+                    size=add(add(size,4)?,walk(value,depth+1)?)?;
+                }
+                Ok(size)
+            }
+        }
+    }
+    walk(value,0)
+}
+
 pub fn encode(v: &Value) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
     encode_into(v, &mut out, 0)?;
@@ -251,10 +295,14 @@ impl Schema {
         if target.version < self.version { return Err(Error::Incompatible(0)); }
         self.validate(source)?;
         let Value::Record(old) = source else { return Err(Error::Invalid); };
+        // Validate once, then build a log-time target field index.
+        // Repeated .iter().find() for every state field was quadratic.
+        target.validate_definition()?;
+        let target_fields: BTreeMap<u32,&Field> =
+            target.fields.iter().map(|field|(field.id,field)).collect();
         let mut next = BTreeMap::new();
         for (id, value) in old {
-            let field = target.fields.iter().find(|field| field.id == *id)
-                .ok_or(Error::Incompatible(*id))?;
+            let field=target_fields.get(id).ok_or(Error::Incompatible(*id))?;
             if !kind_matches(value, field.kind) { return Err(Error::Incompatible(*id)); }
             next.insert(*id, value.clone());
         }
@@ -272,6 +320,32 @@ impl Schema {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn encoded_size_matches_actual_wire_bytes_without_serializing(){
+        let cases=[
+            Value::Null, Value::Bool(true), Value::I64(-42), Value::U64(123),
+            Value::Text("中文".into()), Value::Bytes(vec![0,1,255]),
+            Value::Array(vec![Value::Null,Value::Bool(false)]),
+            Value::Record(BTreeMap::from([
+                (2,Value::Array(vec![Value::I64(5)])),
+                (8,Value::Text("hello".into()))
+            ])),
+        ];
+        for value in &cases {
+            assert_eq!(encoded_size(value).unwrap(),encode(value).unwrap().len());
+        }
+        let oversized=Value::Bytes(vec![0;MAX_BYTES]);
+        assert_eq!(encoded_size(&oversized),Err(Error::Limit));
+        assert_eq!(encode(&oversized),Err(Error::Limit));
+    }
+    #[test]
+    fn encoded_size_rejects_excess_depth_and_fields(){
+        let mut value=Value::Null;
+        for _ in 0..MAX_DEPTH+1 {value=Value::Array(vec![value]);}
+        assert_eq!(encoded_size(&value),Err(Error::Limit));
+        let too_many=Value::Array(vec![Value::Null;MAX_FIELDS+1]);
+        assert_eq!(encoded_size(&too_many),Err(Error::Limit));
+    }
     #[test]
     fn canonical_round_trip() {
         let value = Value::Record(BTreeMap::from([
