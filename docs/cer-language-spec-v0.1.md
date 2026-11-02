@@ -725,8 +725,9 @@ the actual typed scalar. For `Result`, the operand's E must
 exactly match the outer E even when the Ok payload types differ.
 
 An AOT executable `main` with tagged return has a **provisional
-private process-exit policy**: successful result's scalar payload
-is converted to exit status, failure/None returns 1. This is NOT
+private process-exit policy**: successful Some/Ok returns exit status 0, while failure/None returns 1.
+The scalar result remains available to callers within the compiled
+module; it must not be confused with the process exit code. This is NOT
 an inter-module or public native/FFI ABI. LLVM overflow intrinsics
 guard arithmetic; invalid discriminants trap. `ucellc emit-mir`
 and `emit-llvm` now both dispatch to this profile when tagged
