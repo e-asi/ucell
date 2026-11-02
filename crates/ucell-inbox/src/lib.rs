@@ -1015,6 +1015,33 @@ mod tests{
   (owner,authority)
  }
  #[test]
+ fn managed_rotation_policy_skips_small_or_nonbeneficial_logs(){
+  let source=path();let next=path();
+  let genesis=JournalHead{sequence:0,tip:[0;32]};
+  let (owner,authority)=fresh_test_segment_authority(&source,genesis);
+  let inbox=DurableInbox::open(&source).unwrap()
+   .with_owner_fence(OwnerFence::new(owner,authority.clone()).unwrap())
+   .unwrap().with_segment_authority(authority.clone()).unwrap();
+  assert!(matches!(
+   inbox.rotate_if_needed_managed(1024,&next,authority.as_ref()),
+   Ok(RotationDecision::BelowThreshold)
+  ));
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  inbox.prepare(key(),[1;32],[2;32],&frame).unwrap();
+  assert!(matches!(
+   inbox.rotate_if_needed_managed(1,&next,authority.as_ref()),
+   Ok(RotationDecision::NoSpaceBenefit)
+  ));
+  assert!(matches!(
+   inbox.rotate_if_needed_managed(0,&next,authority.as_ref()),
+   Err(Error::Invalid)
+  ));
+  assert!(!next.exists());
+  assert_eq!(lock(&authority.active).generation,1);
+  drop(inbox);
+  std::fs::remove_file(source).unwrap();
+ }
+ #[test]
  fn orphan_tail_requires_explicit_review_and_one_external_cas(){
   let source=path();
   let original=JournalHead{sequence:0,tip:[0;32]};
