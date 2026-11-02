@@ -117,6 +117,12 @@ impl<M> TaggedMailbox<M>{
  }
  pub fn len(&self)->usize{lock(&self.state).nodes.len()}
  pub fn is_empty(&self)->bool{self.len()==0}
+ /// A snapshot, NOT a capacity reservation: concurrent sends can
+ /// change this headroom immediately. Closed mailboxes report zero.
+ pub fn available_capacity(&self)->usize{
+  let queue=lock(&self.state);
+  if queue.closed{0}else{queue.capacity.saturating_sub(queue.nodes.len())}
+ }
  /// Closing rejects new sends but permits draining already enqueued
  /// messages. An empty closed mailbox wakes and returns Closed.
  pub fn close(&self){
@@ -228,6 +234,18 @@ impl<M> TaggedMailbox<M>{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]
+ fn tagged_mailbox_headroom_tracks_capacity_and_close(){
+  let q=TaggedMailbox::new(3);
+  assert_eq!(q.available_capacity(),3);
+  q.try_send_batch(vec![(1,10),(2,20)]).unwrap();
+  assert_eq!(q.available_capacity(),1);
+  assert_eq!(q.try_recv_tag(1),Ok(Some(10)));
+  assert_eq!(q.available_capacity(),2);
+  q.close();
+  assert_eq!(q.available_capacity(),0);
+  assert_eq!(q.try_recv_any(),Ok(Some((2,20))));
+ }
  #[test]
  fn atomic_tagged_batch_preserves_global_and_per_tag_fifo(){
   let q=TaggedMailbox::new(8);
