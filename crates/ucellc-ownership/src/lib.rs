@@ -459,6 +459,69 @@ mod tests{
  use super::*;
  use ucellc_parser::parse;
  #[test]
+ fn a_value_consumed_in_one_iteration_is_unavailable_in_the_next(){
+  for source in [
+   r#"fn main(){let value:String="hello";let i:i64=0;
+      while i<4{consume(value);i+=1;}}"#,
+   r#"fn main(){let value:String="hello";let i:i64=0;
+      while i<4{consume(value);i+=1;continue;}}"#,
+  ]{
+   let diagnostics=check(&parse(source).unwrap());
+   assert!(diagnostics.iter().any(|d|d.code=="UseAfterMove"),
+    "loop backedge must carry the moved state: {diagnostics:?}");
+  }
+ }
+ #[test]
+ fn reinitialization_before_each_iteration_use_is_not_a_move_error(){
+  let source=r#"
+   fn main(){
+    let value:String="start";
+    let i:i64=0;
+    while i<4{
+     value="new";
+     consume(value);
+     i+=1;
+    }
+   }
+  "#;
+  assert!(!check(&parse(source).unwrap()).iter().any(|d|
+   d.code=="UseAfterMove"));
+ }
+ #[test]
+ fn branches_that_all_reinitialize_allow_a_new_owned_value(){
+  for source in [
+   r#"fn main(flag:bool){let value:String="old";consume(value);
+      if flag{value="yes";}else{value="no";}
+      consume(value);}"#,
+   r#"fn main(flag:bool){let value:String="old";consume(value);
+      match flag{true=>{value="yes";},false=>{value="no";}}
+      consume(value);}"#,
+   r#"fn main(){let value:String="old";consume(value);
+      {value="new";}consume(value);}"#,
+  ]{
+   let diagnostics=check(&parse(source).unwrap());
+   assert!(!diagnostics.iter().any(|d|d.code=="UseAfterMove"),
+    "all live paths reinitialize their owned value: {diagnostics:?}");
+  }
+ }
+ #[test]
+ fn loop_borrow_sources_remain_visible_after_break(){
+  let source=r#"
+   fn main(flag:bool){
+    let one:String="first";
+    let two:String="second";
+    let r=&one;
+    while flag{
+     r=&two;
+     break;
+    }
+    let moved=two;
+   }
+  "#;
+  assert!(check(&parse(source).unwrap()).iter().any(|d|
+   d.code=="MoveWhileBorrowed"));
+ }
+ #[test]
  fn constant_short_circuit_does_not_move_unreachable_rhs_inputs(){
   for literal in ["false&&consume(value)","true||consume(value)"]{
    let src=format!(
