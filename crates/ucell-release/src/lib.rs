@@ -536,7 +536,6 @@ impl ReleaseManager{
  )->Result<AsyncCommitSession,Error>
  where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
   let handler_id=async_commit_message_id(message)?;
-  let handler_id=async_commit_message_id(message)?;
   let ticket=actor.snapshot_ticket().map_err(Error::Guest)?;
   let id=actor.id();
   let handle=ActorHandle{slot:id.slot,generation:id.generation};
@@ -585,6 +584,7 @@ impl ReleaseManager{
    let _keep=&permit;
    effect(request,reply);
   };
+  let handler_id=async_commit_message_id(message)?;
   let ticket=actor.snapshot_ticket().map_err(Error::Guest)?;
   let id=actor.id();
   let handle=ActorHandle{slot:id.slot,generation:id.generation};
