@@ -228,3 +228,12 @@ Cargo workspace 是 `crates/*` 动态成员；这两个 crate 删除后不再成
   additional match patterns (Some/None/Ok/Err) and ownership
   of nested aggregates. Continue generics/modules and then
   P1 Actor, P2 hot reload, P3 performance, P4 stdlib.
+
+
+### Linked native ABI gate
+
+- `ucellc-project` now rejects imported/exported tagged
+  Option/Result function signatures until the cross-module call
+  layout is fully lowered and versioned. This is a fail-closed
+  source-only safeguard; current project linker is scalar-only.
+  Negative test added, unexecuted.
