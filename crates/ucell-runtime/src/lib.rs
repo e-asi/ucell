@@ -559,6 +559,30 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
     #[test]
+    fn actor_may_initiate_own_runtime_shutdown_without_self_join() {
+        let holder=Arc::new(Mutex::new(None::<Runtime>));
+        let caller=Arc::clone(&holder);
+        let (finished_tx,finished_rx)=mpsc::channel();
+        let runtime=Runtime::new(1,1).unwrap();
+        let actor=runtime.spawn(4,move |_:(),_|{
+            let mut runtime=lock(&caller).take().expect("runtime registered");
+            runtime.shutdown();
+            finished_tx.send(()).unwrap();
+            ActorDecision::Continue
+        }).unwrap();
+        let (exit_tx,exit_rx)=mpsc::sync_channel(2);
+        actor.watch_exit(exit_tx).unwrap();
+        *lock(&holder)=Some(runtime);
+        assert!(actor.try_send(()).is_ok());
+        finished_rx.recv_timeout(Duration::from_secs(5))
+            .expect("self-shutdown must not join the running worker");
+        let exit=exit_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(exit.id,actor.id());
+        assert_eq!(exit.reason,StopReason::ExplicitClose);
+        assert!(actor.is_quiescent());
+        assert!(matches!(actor.try_send(()),Err(SendError::RuntimeStopped(()))));
+    }
+    #[test]
     fn runtime_shutdown_drops_queued_messages_outside_mailbox_lock() {
         struct Msg {
             dropped:Arc<AtomicUsize>,
