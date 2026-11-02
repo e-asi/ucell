@@ -151,6 +151,33 @@ fn finish_drain<M>(mailbox:&Mailbox<M>,id:ActorId) {
     publish_exit(notices);
 }
 
+/// A single close path shared by ActorRef::close and Runtime::shutdown.
+/// Do not destroy queued messages, native owned buffers, or exit callback
+/// captures while holding the Actor mailbox mutex.
+fn close_mailbox<M>(mailbox:&Mailbox<M>,id:ActorId)->bool{
+    let (changed,abandoned)={
+        let mut state=lock(&mailbox.state);
+        if state.closed{
+            (false,VecDeque::new())
+        }else{
+            state.closed=true;
+            state.scheduled=false;
+            state.stop_reason=Some(StopReason::ExplicitClose);
+            state.draining+=1;
+            (true,std::mem::take(&mut state.messages))
+        }
+    };
+    drop(abandoned);
+    if changed { finish_drain(mailbox,id); }
+    changed
+}
+
+/// Heterogeneous, weak shutdown handles: the Runtime must not own strong
+/// Actor references or keep otherwise-unused native handler images alive.
+trait ShutdownActor:Send+Sync{
+    fn close_for_shutdown(&self);
+}
+
 /// Unsubscribes an Actor exit callback on Drop, preventing a live
 /// parent from accumulating callbacks for already-finished children.
 /// Removal and callback dispatch are exclusive under the mailbox
@@ -172,6 +199,15 @@ struct ActorTask<M, F> {
     mailbox: Arc<Mailbox<M>>,
     handler: Mutex<F>,
     id: ActorId,
+}
+impl<M,F> ShutdownActor for ActorTask<M,F>
+where
+    M:Send+'static,
+    F:FnMut(M,&ActorContext)->ActorDecision+Send+'static,
+{
+    fn close_for_shutdown(&self){
+        close_mailbox(&self.mailbox,self.id);
+    }
 }
 
 impl<M, F> Runnable for ActorTask<M, F>
@@ -263,6 +299,9 @@ where
 pub struct Runtime {
     scheduler: Scheduler,
     next_slot: AtomicU64,
+    // Registry is weak and grows with live Actors. Compact stale entries
+    // at geometric thresholds to bound churn costs on very large systems.
+    actors: Mutex<Vec<Weak<dyn ShutdownActor>>>,
 }
 
 /// Typed process-local address; generation never reused in this initial runtime.
@@ -361,22 +400,7 @@ impl<M: Send + 'static> ActorRef<M> {
     /// messages. The already executing handler (if any) is NOT interrupted.
     /// Returns false if another stop path already closed the Actor.
     pub fn close(&self) -> bool {
-        let (changed, abandoned) = {
-            let mut state = lock(&self.mailbox.state);
-            if state.closed {
-                (false, VecDeque::new())
-            } else {
-                state.closed = true;
-                state.scheduled = false;
-                state.stop_reason = Some(StopReason::ExplicitClose);
-                state.draining+=1;
-                (true, std::mem::take(&mut state.messages))
-            }
-        };
-        // Drop queued resources before a supervisor can observe exit.
-        drop(abandoned);
-        if changed { finish_drain(&self.mailbox,self.id); }
-        changed
+        close_mailbox(&self.mailbox,self.id)
     }
     /// Admission is serialized with the mailbox lock, and scheduler queue
     /// tokens are published before unlocking the admitted message.
@@ -408,6 +432,7 @@ impl Runtime {
         Ok(Self {
             scheduler: Scheduler::new(worker_count, messages_per_turn),
             next_slot: AtomicU64::new(1),
+            actors: Mutex::new(Vec::new()),
         })
     }
     pub fn spawn<M, F>(&self, capacity: usize, handler: F) -> Result<ActorRef<M>, RuntimeError>
@@ -440,17 +465,38 @@ impl Runtime {
             }),
             capacity,
         });
-        let runner: Arc<dyn Runnable> = Arc::new(ActorTask {
+        let task=Arc::new(ActorTask {
             mailbox: Arc::clone(&mailbox),
             handler: Mutex::new(handler),
             id,
         });
+        let shutdown: Arc<dyn ShutdownActor> = task.clone();
+        let runner: Arc<dyn Runnable> = task;
+        {
+            let mut actors=lock(&self.actors);
+            if actors.len()>=65_536 && actors.len().is_power_of_two(){
+                actors.retain(|actor|actor.strong_count()>0);
+            }
+            actors.push(Arc::downgrade(&shutdown));
+        }
         Ok(ActorRef {
             id, scheduler: self.scheduler.handle(), mailbox, runner,
         })
     }
+    /// Stop admission and wait for scheduler workers, then mark ALL
+    /// remaining live Actors closed and release queued payloads. Exit
+    /// monitors observe the same ExplicitClose event as ActorRef::close.
     /// Blocking handlers can still delay shutdown until they return.
-    pub fn shutdown(&mut self) { self.scheduler.shutdown(); }
+    pub fn shutdown(&mut self) {
+        self.scheduler.shutdown();
+        let actors=std::mem::take(&mut *lock(&self.actors));
+        for actor in actors {
+            if let Some(live)=actor.upgrade(){
+                // May invoke user watchers/destructors: no registry lock held.
+                live.close_for_shutdown();
+            }
+        }
+    }
 }
 impl Drop for Runtime {
     fn drop(&mut self) { self.shutdown(); }
@@ -489,6 +535,65 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn runtime_shutdown_closes_heterogeneous_live_actors_and_exit_watchers() {
+        let mut runtime=Runtime::new(2,8).unwrap();
+        let integer=runtime.spawn(8,|_:u64,_|ActorDecision::Continue).unwrap();
+        let boolean=runtime.spawn(8,|_:bool,_|ActorDecision::Continue).unwrap();
+        let (tx,rx)=mpsc::sync_channel(4);
+        integer.watch_exit(tx.clone()).unwrap();
+        boolean.watch_exit(tx).unwrap();
+        runtime.shutdown();
+        assert!(integer.status().closed);
+        assert!(boolean.status().closed);
+        assert!(integer.is_quiescent() && boolean.is_quiescent());
+        let exits=[rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+                   rx.recv_timeout(Duration::from_secs(1)).unwrap()];
+        assert!(exits.iter().any(|x|x.id==integer.id() &&
+                    x.reason==StopReason::ExplicitClose));
+        assert!(exits.iter().any(|x|x.id==boolean.id() &&
+                    x.reason==StopReason::ExplicitClose));
+        assert!(matches!(integer.try_send(1),Err(SendError::RuntimeStopped(1))));
+        // Idempotent: no double exit publication.
+        runtime.shutdown();
+        assert!(rx.try_recv().is_err());
+    }
+    #[test]
+    fn runtime_shutdown_drops_queued_messages_outside_mailbox_lock() {
+        struct Msg {
+            dropped:Arc<AtomicUsize>,
+            query:Option<ActorRef<Msg>>,
+        }
+        impl Drop for Msg {
+            fn drop(&mut self){
+                if let Some(actor)=self.query.take(){
+                    assert!(actor.status().closed);
+                    self.dropped.fetch_add(1,Ordering::SeqCst);
+                }
+            }
+        }
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let (started_tx,started_rx)=mpsc::channel();
+        let (resume_tx,resume_rx)=mpsc::channel();
+        let actor=runtime.spawn(8,move |_:Msg,_|{
+            started_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+            ActorDecision::Continue
+        }).unwrap();
+        let dropped=Arc::new(AtomicUsize::new(0));
+        actor.try_send(Msg{dropped:Arc::clone(&dropped),query:None}).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        actor.try_send(Msg{dropped:Arc::clone(&dropped),query:Some(actor.clone())}).unwrap();
+        let thread=thread::spawn(move||{
+            runtime.shutdown();
+        });
+        // Scheduler shutdown joins the running handler, then closes
+        // the mailbox and drops the queued message.
+        resume_tx.send(()).unwrap();
+        thread.join().unwrap();
+        assert_eq!(dropped.load(Ordering::SeqCst),1);
+        assert!(actor.is_quiescent());
+    }
     #[test]
     fn actor_id_exhaustion_never_wraps_to_an_old_address() {
         let runtime = Runtime::new(1, 1).unwrap();
