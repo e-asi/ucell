@@ -2276,3 +2276,54 @@ This milestone is NOT a verified or production-ready implementation.
 - Development stayed on feature/runtime-s0; no compilation, tests,
   CI or benchmark were executed. Continue planned transactional
   .cer Actor state updates after await and complete rollover acceptance.
+
+
+## Online segment recovery + signed .cer post-await Actor StateTicket CAS (source-only)
+
+- Same branch `feature/runtime-s0`, main untouched, zero builds/tests/CI as requested.
+- `ucell-inbox`: `open_latest_from_authority` re-reads the FULL
+  externally selected ActiveSegment record AFTER disk parse/OS file
+  lock; if generation/path/owner/anchor/floor changed in the interim,
+  it refuses to serve work. Supports externally fenced first-gen
+  `UCELINBX` genesis (explicit all-zero checkpoint marker ONLY at
+  generation 1) with external monotonic floor and optional exact tip.
+  Missing authority-selected paths NEVER auto-create empty logs.
+  Source tests cover both genesis recovery and same-epoch race.
+- `ucell-schema::async_state_patch`: bounded canonical
+  `AsyncStatePatchPlan` (signed metadata) maps native final scalar
+  result / typed constants into unique stable field-ID Set/Add/Sub
+  operations. Checked arithmetic, strict schema/handler identity
+  and schema.materialize produce a COMPLETE candidate state from
+  the ORIGINAL snapshot without touching the live Actor.
+- `ucellc-native-async::actor_post_await`: deliberately limited
+  compiler lowering for TOP-LEVEL contiguous state.field = / += / -=
+  writes immediately before `return result` and strictly after a
+  top-level await. Strips these writes from native LLVM continuation;
+  rejects nested state writes, mid-handler writes, unknown fields,
+  duplicate patches, mismatched scalar types and nonresult RHS.
+- `ucellc-native-async::actor_llvm`: exports canonical patch bytes
+  alongside existing signed Actor async snapshot contract. CLI
+  `actor-async-llvm-generate` emits `actor-async-patch.bin` to be
+  bundled as signed `metadata/actor-async-patch.bin`; generated
+  loose sidecars are never authorized at runtime.
+- `ucell-release::prepare` reads patch ONLY from Ed25519 verified
+  bundle and validates Actor schema/async contract + message ID
+  before any native image loading. `signed_async_state_patch` and
+  `poll_actor_async_patch` obtain original signed CodeImage plan.
+  `AsyncCommitSession` now retains the original handler_id in
+  direct, allocated AND mailbox-ordered PendingAsyncRoute start paths,
+  refusing cross-handler signed patch reuse. `poll_with_patch`
+  produces a candidate via original StateTicket and delegates the
+  only real mutation to the existing Actor mailbox CAS; stale
+  message/hot migration means StateConflict, no Effect reexecution.
+- SOURCE unit fixtures cover parse/extraction, rejected unsafe
+  post-await writes, signed metadata linkage/handler mismatch,
+  canonical patch roundtrip/overflow/duplicate fields, stale ticket,
+  authority first-gen recovery and directory generation races.
+  NO test was executed and no successful build is claimed.
+- OPEN: signed packager automatic inclusion and signed multi-handler
+  patch directory, hybrid LLVM Actor patch support, nested/CFG async
+  transaction generation, mailbox-ordered-only production Host API,
+  external CAS/lease provider, provider-side epoch rejection, tail
+  high-watermark publication, Windows/Linux crash/power-loss acceptance,
+  automatic segment retention and full S0/S1/gates.
