@@ -49,3 +49,14 @@ The join is monotone in consumed/borrow facts. This catches a value consumed in 
 The AST checker is deliberately conservative. It does **not** yet prove a Rust-style, field-sensitive ownership system; it cannot establish full native/FFI alias provenance, nonlexical reference lifetimes, arbitrary data-structure borrows or multithreaded Send/Sync rules. Some valid programs may be rejected. An actual soundness claim requires typed MIR ownership regions, explicit drop/cleanup insertion, call/FFI effect summaries, loop worklist scaling, lexical scope IDs, native ABI testing and concurrency/fuzz validation.
 
 Most importantly, this implementation must never be described as runtime memory safety verification. The `.cer` compiler must continue to reject unlowered forms rather than permit unchecked native escapes.
+
+
+## Related migration safety
+
+Actor state upgrades may now use
+`ucell_upgrade::migrate_additive_batch_checkpointed_bounded` to receive a
+`BatchMigrationReceipt` from the same snapshots used by the successful
+migration CAS. Its all-or-nothing `rollback` validates the exact target
+release ID and every Actor revision under sorted locks. It does not
+undo external I/O or native side effects; callers must first quiesce
+handlers, prevent new ingress and coordinate CodeImage pins/callbacks.
