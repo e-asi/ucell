@@ -320,6 +320,15 @@ mod tests{
   ),"active Host work must not be settled by an external verifier");
   assert!(matches!(pump.send_wire(wire.clone()).unwrap(),
    DurableIngress::Uncertain));
+  let collision=WireEnvelope{
+   handler_id:20,..wire.clone()
+  };
+  assert!(matches!(
+   pump.send_wire(collision).err().unwrap().reason,
+   DurableIngressError::Journal(
+    WireGateError::Journal(ucell_inbox::Error::Conflict)
+   )
+  ),"an active request ID with changed body must be a conflict");
   let deadline=Instant::now()+Duration::from_secs(2);
   let committed=loop{
    if let Some(result)=pump.poll(1).into_iter().next(){
