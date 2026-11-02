@@ -185,6 +185,20 @@ impl Scanner{
     self.expr(condition,false);
     self.block(body);
    }
+   Statement::Match{scrutinee,arms}=>{
+    self.expr(scrutinee,false);
+    let original=self.bindings.clone();
+    let mut branches=Vec::with_capacity(arms.len());
+    for arm in arms{
+     self.bindings=original.clone();
+     self.block(&arm.body);
+     branches.push(self.bindings.clone());
+    }
+    self.bindings=original;
+    // Conservative union of all possible arm moves. A value moved
+    // in ONE reachable arm is considered moved after the match.
+    for branch in branches{self.merge(branch);}
+   }
   }
  }
 }
@@ -219,6 +233,11 @@ pub fn check(program:&Program)->Vec<Diagnostic>{
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn match_branches_propagate_ownership_moves(){
+  let ast=parse("fn main(flag:bool) { let value:String = \"hello\"; match flag { true => { print(value); }, false => { let taken = value; } } print(value); }").unwrap();
+  assert!(check(&ast).iter().any(|d|d.code=="UseAfterMove"));
+ }
  #[test]
  fn use_after_move(){
   let ast=parse("fn main() { let a:String = \"abc\"; let b = a; print(a); }").unwrap();
