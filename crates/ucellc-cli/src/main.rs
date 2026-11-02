@@ -627,7 +627,8 @@ fn go()->Result<(),String>{
    if scalar.items.is_empty(){return Err("no synchronous functions".into());}
    let tagged=scalar.items.iter().any(|item|matches!(item,
     ucellc_parser::Item::Function(f) if f.output.as_ref()
-     .is_some_and(|t|matches!(t.name.as_str(),"Option"|"Result"))
+     .is_some_and(|t|matches!(t.name.as_str(),"Option"|"Result"))||
+     f.params.iter().any(|p|matches!(p.ty.name.as_str(),"Option"|"Result"))
    ));
    if tagged{
     // Mirror exactly the native LLVM routing. Emit the real typed
