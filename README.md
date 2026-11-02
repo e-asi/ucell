@@ -12,7 +12,7 @@ STATUS: early prototype, not production-ready. New code has not yet been compile
 
 已删除 `ucell-postgres-authority` 与 `ucell-provider-sql` 两个 SQL 特化包（以及对应配置、测试和文档）。**ucell 语言核心、Actor 默认运行、消息传递和热更新不依赖 PostgreSQL、SQL 或远端数据库**；数据库未来只作为可选的标准库驱动。早期强持久化/日志对账实验不再阻塞核心语言开发。
 
-本次的核心源码变化包括均摊 O(1) 的带标签选择性接收邮箱、非 unit 函数全路径返回校验、checked 数字字面量解析。所有这些仍是未运行验收的源码原型。
+本次的核心源码变化包括均摊 O(1) 的带标签选择性接收邮箱、非 unit 函数全路径返回校验、checked 数字字面量解析；另外增加同步标量 `fn id<T>` 类型推断/LLVM 单态化，以及通过 `ucellc check-project`、`ucellc build-project` 构建的多文件 `module/import`。对应示例见 `examples/generic-scalar/` 和 `examples/module-project/`。所有这些仍是未运行验收的源码原型。
 
 
 
