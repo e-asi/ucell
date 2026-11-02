@@ -76,6 +76,34 @@ fn substitute(ty:&Type,bindings:&HashMap<String,String>)->Result<Type>{
  if !scalar(&name){return fail(format!("unresolved generic scalar type: {name}"));}
  Ok(typ(&name))
 }
+/// Detect references to template symbols through all supported
+/// control-flow constructs. Unsupported async/Actor code must NEVER
+/// retain a dangling call after template definitions are erased.
+fn contains_generic_call(body:&[Statement],templates:&HashMap<String,Function>)->bool{
+ fn expr(e:&Expr,templates:&HashMap<String,Function>)->bool{
+  match e{
+   Expr::Call{callee,arguments}=>{
+    matches!(callee.as_ref(),Expr::Variable(name) if templates.contains_key(name))||
+    expr(callee,templates)||arguments.iter().any(|a|expr(a,templates))
+   }
+   Expr::Binary{left,right,..}=>expr(left,templates)||expr(right,templates),
+   Expr::Unary{operand,..}|Expr::Group(operand)=>expr(operand,templates),
+   Expr::Field{base,..}=>expr(base,templates),
+   _=>false,
+  }
+ }
+ body.iter().any(|statement|match statement{
+  Statement::Let{value,..}|Statement::Expr(value)=>expr(value,templates),
+  Statement::Return(value)=>value.as_ref().is_some_and(|v|expr(v,templates)),
+  Statement::Block(body)|Statement::While{body,..}=>contains_generic_call(body,templates),
+  Statement::If{condition,then_body,else_body}=>expr(condition,templates)||
+    contains_generic_call(then_body,templates)||
+    contains_generic_call(else_body,templates),
+  Statement::Match{scrutinee,arms}=>expr(scrutinee,templates)||
+    arms.iter().any(|arm|contains_generic_call(&arm.body,templates)),
+ })
+}
+
 type Signature=(Vec<Type>,Option<Type>);
 struct State{
  templates:HashMap<String,Function>,
@@ -113,7 +141,7 @@ impl State{
   }
  }
  fn request(&mut self,name:&str,arguments:&[Expr],
-  locals:&HashMap<String,String>)->Result<String>{
+  locals:&HashMap<String,String>,expected:Option<&str>)->Result<String>{
   let function=self.templates.get(name).ok_or_else(||
    Error(format!("unknown generic function: {name}"))
   )?.clone();
@@ -121,10 +149,31 @@ impl State{
    return fail(format!("generic {name} argument count mismatch"));
   }
   let mut bindings=HashMap::<String,String>::new();
+  // The expected RETURN type constrains a type parameter in the
+  // function result, e.g. let n:u64=identity(7). This is not an
+  // implicit numeric cast; MIR still checks negative/u64 overflow.
+  if let Some(return_type)=expected{
+   if let Some(output)=&function.output{
+    if function.type_params.contains(&output.name){
+     if !scalar(return_type){return fail("non-scalar generic expected result");}
+     bindings.insert(output.name.clone(),return_type.into());
+    }else if output.name!=return_type{
+     return fail(format!("generic {name} return type does not match context"));
+    }
+   }
+  }
   for (formal,argument) in function.params.iter().zip(arguments){
-   let actual=self.infer(argument,locals).ok_or_else(||
+   let mut actual=self.infer(argument,locals).ok_or_else(||
     Error(format!("cannot infer scalar argument type for generic {name}"))
    )?;
+   // Positive integer literals are context-polymorphic between i64
+   // and u64. A nonliteral i64 expression is NEVER auto-converted.
+   if matches!(argument,Expr::Integer(n) if *n>=0) && actual=="i64"{
+    let preferred=if function.type_params.contains(&formal.ty.name){
+     bindings.get(&formal.ty.name).map(String::as_str)
+    }else{Some(formal.ty.name.as_str())};
+    if preferred==Some("u64"){actual="u64".into();}
+   }
    if !scalar(&actual){
     return fail(format!("generic {name} requires concrete scalar arguments"));
    }
@@ -167,26 +216,48 @@ impl State{
   }
   Ok(generated)
  }
- fn expr(&mut self,expr:&Expr,locals:&HashMap<String,String>)->Result<Expr>{
+ fn expr(&mut self,expr:&Expr,locals:&HashMap<String,String>,
+  expected:Option<&str>)->Result<Expr>{
   Ok(match expr{
    Expr::Unary{operator,operand}=>Expr::Unary{
-    operator:operator.clone(),operand:Box::new(self.expr(operand,locals)?)
+    operator:operator.clone(),operand:Box::new(self.expr(operand,locals,expected)?)
    },
    Expr::Binary{operator,left,right}=>Expr::Binary{
-    operator:operator.clone(),left:Box::new(self.expr(left,locals)?),
-    right:Box::new(self.expr(right,locals)?)
+    operator:operator.clone(),left:Box::new(self.expr(left,locals,expected)?),
+    right:Box::new(self.expr(right,locals,expected)?)
    },
-   Expr::Group(inner)=>Expr::Group(Box::new(self.expr(inner,locals)?)),
+   Expr::Group(inner)=>Expr::Group(Box::new(self.expr(inner,locals,expected)?)),
    Expr::Field{base,name}=>Expr::Field{
-    base:Box::new(self.expr(base,locals)?),name:name.clone()
+    base:Box::new(self.expr(base,locals,None)?),name:name.clone()
    },
    Expr::Call{callee,arguments}=>{
-    let args=arguments.iter().map(|e|self.expr(e,locals))
-     .collect::<Result<Vec<_>>>()?;
+    let call_name=match callee.as_ref(){
+     Expr::Variable(name)=>Some(name.as_str()),_=>None
+    };
+    let template=call_name.and_then(|name|self.templates.get(name)).cloned();
+    let signature=call_name.and_then(|name|self.signatures.get(name)).cloned();
+    let mut args=Vec::with_capacity(arguments.len());
+    for (index,arg) in arguments.iter().enumerate(){
+     let arg_expected=if let Some(template)=&template{
+      template.params.get(index).and_then(|p|{
+       if let Some(output)=&template.output{
+        if output.name==p.ty.name && template.type_params.contains(&p.ty.name){
+         return expected;
+        }
+       }
+       if scalar(&p.ty.name){Some(p.ty.name.as_str())}else{None}
+      })
+     }else{
+      signature.as_ref().and_then(|(parameters,_)|
+       parameters.get(index).map(|p|p.name.as_str())
+      )
+     };
+     args.push(self.expr(arg,locals,arg_expected)?);
+    }
     let rewritten_callee=match callee.as_ref(){
-     Expr::Variable(name) if self.templates.contains_key(name)=>
-      Expr::Variable(self.request(name,&args,locals)?),
-     other=>self.expr(other,locals)?,
+     Expr::Variable(name) if template.is_some()=>
+      Expr::Variable(self.request(name,&args,locals,expected)?),
+     other=>self.expr(other,locals,None)?,
     };
     Expr::Call{callee:Box::new(rewritten_callee),arguments:args}
    }
@@ -194,15 +265,15 @@ impl State{
   })
  }
  fn body(&mut self,body:&[Statement],
-  locals:&mut HashMap<String,String>)->Result<Vec<Statement>>{
+  locals:&mut HashMap<String,String>,return_type:Option<&str>
+ )->Result<Vec<Statement>>{
   let mut result=Vec::with_capacity(body.len());
   for statement in body{
    result.push(match statement{
     Statement::Let{name,ty,value}=>{
-     let value=self.expr(value,locals)?;
-     let kind=if let Some(ty)=ty{
-      type_name(ty)?
-     }else{
+     let declared=ty.as_ref().map(type_name).transpose()?;
+     let value=self.expr(value,locals,declared.as_deref())?;
+     let kind=if let Some(kind)=declared{kind}else{
       self.infer(&value,locals).ok_or_else(||
        Error(format!("cannot infer scalar local {name} in generic profile"))
       )?
@@ -213,44 +284,48 @@ impl State{
      locals.insert(name.clone(),kind);
      Statement::Let{name:name.clone(),ty:ty.clone(),value}
     }
-    Statement::Expr(expr)=>Statement::Expr(self.expr(expr,locals)?),
+    Statement::Expr(expr)=>Statement::Expr(self.expr(expr,locals,None)?),
     Statement::Return(value)=>Statement::Return(
-     value.as_ref().map(|e|self.expr(e,locals)).transpose()?
+     value.as_ref().map(|e|self.expr(e,locals,return_type)).transpose()?
     ),
     Statement::Block(inner)=>{
-     Statement::Block(self.body(inner,&mut locals.clone())?)
+     Statement::Block(self.body(inner,&mut locals.clone(),return_type)?)
     }
     Statement::If{condition,then_body,else_body}=>Statement::If{
-     condition:self.expr(condition,locals)?,
-     then_body:self.body(then_body,&mut locals.clone())?,
-     else_body:self.body(else_body,&mut locals.clone())?,
+     condition:self.expr(condition,locals,Some("bool"))?,
+     then_body:self.body(then_body,&mut locals.clone(),return_type)?,
+     else_body:self.body(else_body,&mut locals.clone(),return_type)?,
     },
     Statement::While{condition,body}=>Statement::While{
      condition:self.expr(condition,locals)?,
-     body:self.body(body,&mut locals.clone())?,
+     body:self.body(body,&mut locals.clone(),return_type)?,
     },
     Statement::Match{scrutinee,arms}=>Statement::Match{
-     scrutinee:self.expr(scrutinee,locals)?,
+     scrutinee:self.expr(scrutinee,locals,None)?,
      arms:arms.iter().map(|arm|Ok(MatchArm{
       pattern:arm.pattern,
-      body:self.body(&arm.body,&mut locals.clone())?,
+      body:self.body(&arm.body,&mut locals.clone(),return_type)?,
      })).collect::<Result<Vec<_>>>()?,
     }
    });
   }
   Ok(result)
  }
- fn rewrite_function(&mut self,mut function:Function)->Result<Function>{
+ fn rewrite_function(&mut self,mut function:Function,force:bool)->Result<Function>{
+  let references_templates=contains_generic_call(&function.body,&self.templates);
   if function.is_async{
-   // No false promise that generic calls are supported by an async
-   // backend with a different continuation ABI.
+   if references_templates{
+    return fail("generic calls from async functions require continuation ABI specialization");
+   }
    return Ok(function);
   }
+  if !references_templates && !force{return Ok(function);}
   let mut locals=HashMap::new();
   for parameter in &function.params{
    locals.insert(parameter.name.clone(),type_name(&parameter.ty)?);
   }
-  function.body=self.body(&function.body,&mut locals)?;
+  let returned=function.output.as_ref().map(|t|type_name(t)).transpose()?;
+  function.body=self.body(&function.body,&mut locals,returned.as_deref())?;
   Ok(function)
  }
 }
@@ -301,9 +376,15 @@ pub fn specialize(program:&Program)->Result<Program>{
   match item{
    Item::Function(f) if !f.type_params.is_empty()=>{},
    Item::Function(f)=>items.push(Item::Function(
-    state.rewrite_function(f.clone())?
+    state.rewrite_function(f.clone(),false)?
    )),
-   Item::Actor(actor)=>items.push(Item::Actor(actor.clone())),
+   Item::Actor(actor)=>{
+    if actor.handlers.iter().any(|h|contains_generic_call(&h.body,&state.templates))||
+       actor.upgrades.iter().any(|u|contains_generic_call(&u.body,&state.templates)){
+     return fail("generic calls from Actor handlers/upgrades need dedicated native Actor specialization");
+    }
+    items.push(Item::Actor(actor.clone()));
+   },
   }
  }
  while let Some((name,bindings,generated))=state.todo.pop_front(){
@@ -342,7 +423,7 @@ pub fn specialize(program:&Program)->Result<Program>{
    Ok(())
   }
   substitute_body_types(&mut instance.body,&bindings)?;
-  items.push(Item::Function(state.rewrite_function(instance)?));
+  items.push(Item::Function(state.rewrite_function(instance,true)?));
  }
  // Keep entry source order, and append stable specialization discovery
  // order. Never leave template declarations unresolved in LLVM input.
