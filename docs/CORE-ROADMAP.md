@@ -152,3 +152,11 @@
 - Work-stealing worker 对用户 `Runnable` 的 Rust panic 新增任务粒度 `catch_unwind`，丢弃异常任务并保留执行线程，使不相关 Actor 任务可继续处理。
 - panic payload 在锁外析构，增加析构回调重新向调度队列入队的回归测试源码。
 - 尚不支持对死循环的强行抢占，也无法捕获进程级 native 错误；需要后续实际压测与生命周期验证。
+
+
+### P0/P1/P2 源码继续完善：构造式匹配与 Actor 无锁处理（尚未验收）
+
+- **P0**：Tagged MIR 现在支持在函数返回类型明确的情况下直接对 `Some(...)`/`Err(...)` 构造值进行 `match`；补充 LLVM 输出测试源码，保持不推断未知/跨家族嵌套 ADT。
+- **P1**：新增可选的 `dispatch_optimistic`，在不持有 Actor 状态锁时执行 Handler，通过修订号 CAS 避免迁移或消息竞争覆盖。原有串行 `dispatch` 不变；业务外部副作用和冲突重试应由上层处理。运行时 shutdown 按“全部邮箱标记关闭→释放队列/通知→等待线程”执行，调度器将 Runnable/panic payload 析构再抛出的异常隔离在工作线程边界。
+- **P2**：构造 Actor 状态时物化 Schema 默认字段；序列化快照移至锁外，减少持锁时间。仍需真正的热更新 Actor 安全点与端到端验收。
+- **待完成**：泛型 ADT、完整 SSA Phi、所有权/析构规范、原生高并发 Actor、异步 I/O、跨代码镜像 ABI、标准库与性能验证。本批仅提交源码，不运行编译或 CI。
