@@ -9,6 +9,8 @@ ucell-release = { path = "../ucell-release" }
 ucell-postgres-authority = { path = "../ucell-postgres-authority" }
 ucell-inbox = { path = "../ucell-inbox" }
 ucell-wire = { path = "../ucell-wire" }
+ucell-async-host = { path = "../ucell-async-host" }
+ucell-async-vm = { path = "../ucell-async-vm" }
 sha2 = "0.10"
 postgres = "0.19"
 
