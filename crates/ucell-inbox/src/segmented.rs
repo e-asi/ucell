@@ -74,4 +74,16 @@ pub trait SegmentAuthority:OwnerEpochAuthority{
   &self,owner:OwnerEpoch,generation:u64,
   expected:JournalHead,updated:JournalHead
  )->Result<(),Error>;
+ /// Operator-approved orphan reconciliation in ONE atomic CAS.
+ /// Only call after independently verifying EVERY unanchored record,
+ /// its full chain, owner epoch, active generation and exact prefix.
+ /// Unlike publish_head this can advance >1 sequence in one commit.
+ /// Implementations MUST fail closed if unsupported; on ambiguous
+ /// replies the caller must inspect the external authority again.
+ fn publish_reconciled_tail(
+  &self,_owner:OwnerEpoch,_generation:u64,
+  _expected:JournalHead,_updated:JournalHead,_records:usize
+ )->Result<(),Error>{
+  Err(Error::Unresolved)
+ }
 }
