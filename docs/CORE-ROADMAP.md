@@ -256,3 +256,11 @@
 
 - Supplemented manual *group-barrier* restart with `request_sequential_restart()`: each child drains/publishes before the next child stops ingress. Other children remain online during preceding steps; entire rollout budget is preflighted.
 - Pending-state and terminal cleanup rules implemented; source regressions added. Distinguish this from P2 atomic CodeImage/state migration and from cluster-wide failover. No compilation or test execution performed.
+
+
+### 2026-11-03: scoped rollout + migration receipt correctness (source-only)
+
+- P1 added selected sequential Supervisor rollouts with unique/index validation and complete preflight before affecting an Actor. Manual batch plans now fence additions until committed/aborted. A read-only per-rollout progress API exposes current child, completed count and quiescence status, not ABI health.
+- P1/P4 indexed TaggedMailbox receive batches have a published 4,096-item fairness cap per call to prevent unbounded lock hold; repeated calls drain larger backlogs.
+- P2 `migrate_additive_batch_checkpointed[_bounded]` returns a receipt of exactly the Actor state/version checkpoints that were CAS-committed. Multi-Actor rollback checks all revisions and the target release ID while holding sorted Actor locks. No partial rollback is allowed if even one Actor processed a new message or switched releases.
+- Pending: typed native ABI and Actor safepoint orchestration across quiescence, state receipt, message handoff, CodeImage activation and asynchronous I/O; multi-node migration is NOT implemented. No compilation, unit tests, LLVM verifier, CI, runtime or benchmark executed.
