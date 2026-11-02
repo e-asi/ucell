@@ -2184,3 +2184,33 @@ This milestone is NOT a verified or production-ready implementation.
   Prepared/IntentLogged/Committed mixed requests. No execution.
 - This is a maintenance tool, not a license to evict unique request
   IDs or claim online hot rotation. All final gates remain OPEN.
+
+
+## .cer v0.1 syntax baseline + scalar match compilation (source-only)
+
+- Authoritative direction remains v2.2 language plan, with new scoped
+  syntax/acceptance artifact `docs/cer-language-spec-v0.1.md`. This
+  documents the parser's actual executable subset separately from
+  future enum/struct, Result/?, Actor send/call and hot-upgrade syntax.
+- `ucellc-parser`: dotted Unicode `module game.world.player;`
+  declarations; `Statement::Match` with bool, i64-range literal and
+  wildcard pattern arms with scoped block bodies; retained nonzero
+  `@state_version(N)` for Actor; rejects duplicate/unknown top-level
+  attributes and attributes applied to functions.
+- `ucellc-hir`: pattern type/exhaustiveness and unreachable/duplicate
+  coverage, stable nonzero/unique numeric state-field and handler IDs,
+  upgrade edge 0 < from < to and `to <= state_version` when provided.
+- `ucellc-effects` and `ucellc-ownership`: scan all match branches
+  for illegal await/external migration effects; conservative move-state
+  join across branches rather than dropping analysis.
+- `ucellc-mir`: lower match statements into typed equality/branch CFG;
+  enforce exhaustive bool or fallback integer match even when HIR was
+  skipped; handle native Actor state field rewriting recursively;
+  explicit trap on an unreachable final comparison edge.
+- `ucellc-llvm` source fixtures cover i1/i64 comparison and branch
+  generation. Additional parser/HIR/ownership/effects/MIR fixtures
+  added; zero tests/builds/CI were executed.
+- OPEN: match expression results, enum/struct declarations, ADT guard
+  and destructuring, full `let mut` contract, async/await and post-await
+  transactional state codegen, full Actor API grammar, stable field/handler
+  schema ABI, compiler error locations and full S0/S1/S2 gates.
