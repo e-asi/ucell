@@ -189,3 +189,42 @@ Cargo workspace 是 `crates/*` 动态成员；这两个 crate 删除后不再成
   typed construction/destructuring and `?` early-exit through HIR,
   MIR, LLVM and async safety; don't use sentinel encodings or
   claim complete generics before ownership and aggregate ABI exist.
+
+
+## P0 Option/Result/? tagged frontend and provisional value ABI — SOURCE ONLY
+
+- Continued only on `feature/runtime-s0`, main not modified.
+  No SQL/PostgreSQL features, no compilation/testing/CI/clang,
+  no actual native execution or benchmark.
+- `ucellc-parser` now recognizes high-precedence postfix `?`,
+  stores it in existing Unary AST operator `try`, tests nested
+  call/arithmetic expression precedence.
+- `ucellc-hir` expands `Ty` with distinct `Option(Box<Ty>)`
+  and `Result(Box<Ty>,Box<Ty>)` variants, validates built-in
+  type argument arities and contextual constructors `Some(value)`,
+  `None()`, `Ok(value)`, `Err(value)`; constructors are reserved
+  function names. Nested/grouped constructor expressions retain
+  context. Unconstrained None/Err cannot infer a type and fail.
+- The `?` operator checks that the enclosing function returns
+  the same sum family, and for Result the operand E matches the
+  enclosing Result E exactly; success payload types may differ.
+  It rejects non-sum operands or unsupported enclosing functions.
+  HIR source tests cover Option and Result success, nested
+  values, wrong error type and wrong argument shape.
+- New `ucellc-mir::sum_layout` has a provisional packed
+  discriminant + explicitly aligned payload description for
+  bounded nested i64/u64/bool Option/Result. It checks discriminator
+  membership/validity, no integer sentinel/null pointer overlap,
+  maximum depth 16 and value size 4096, with source tests.
+- **NOT EXECUTABLE YET:** Existing typed scalar MIR/LLVM still
+  rejects sum signatures after shape validation. Async/Actor
+  HIR explicitly rejects tagged sum/`?` until hot-updatable
+  continuation ABI is designed. Do not describe this as fully
+  implemented native `Result/Option` or `?` codegen.
+- Next P0 implementation: typed sum MIR
+  `MakeVariant/Tag/ExtractPayload`, early-return `?` CFG,
+  scoped cleanup and LLVM aggregate type/call ABI; integrate
+  ordinary function calls and error propagation, then
+  additional match patterns (Some/None/Ok/Err) and ownership
+  of nested aggregates. Continue generics/modules and then
+  P1 Actor, P2 hot reload, P3 performance, P4 stdlib.
