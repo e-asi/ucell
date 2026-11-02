@@ -41,6 +41,9 @@ pub use durable_route_pump::{
  DurableActorRoutePump,DurableIngress,DurableIngressError,
  DurableIngressReject,DurablePacketReject,DurableResult
 };
+pub mod durable_tcp_bridge;
+pub use durable_tcp_bridge::{DurableTcpBridge,TcpAdmission,TcpCompletion,
+ TcpIngressReject,TcpWrite};
 pub mod async_admission;
 pub use async_admission::{AsyncAdmission,AsyncPermit,AdmissionError,AdmissionStats};
 pub mod effect_admission;
