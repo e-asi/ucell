@@ -298,6 +298,39 @@ mod tests{
   assert!(output.guest.llvm_ir.contains("ret"));
  }
  #[test]
+ fn reordered_conditional_multi_field_writes_have_stable_sorted_ids(){
+  use ucell_schema::{AsyncStatePatchPlan,PatchOp,PatchInput};
+  let source="actor Bank { state { @id(7) bonus:u64=5, @id(2) gold:u64=10 } async on @id(4) Credit(n:u64)->bool { let approved:bool=await authorize(n); if approved { state.bonus+=10; state.gold+=3; } else { state.gold+=1; state.bonus+=0; } return approved; } }";
+  let generated=generate(&parse(source).unwrap(),
+   "Bank","Credit",2,Path::new("/tmp")).unwrap();
+  let plan=AsyncStatePatchPlan::decode(
+   generated.state_patch_bytes.as_ref().unwrap(),
+   &generated.contract.schema
+  ).unwrap();
+  assert_eq!(plan.changes.iter().map(|p|p.id).collect::<Vec<_>>(),
+   vec![2,7]);
+  assert!(plan.changes.iter().all(|p|p.op==PatchOp::Add));
+  assert_eq!(plan.changes[0].input,PatchInput::SelectBool{
+   when_true:Value::U64(3),when_false:Value::U64(1)
+  });
+  assert_eq!(plan.changes[1].input,PatchInput::SelectBool{
+   when_true:Value::U64(10),when_false:Value::U64(0)
+  });
+  let old=ucell_schema::encode(&Value::Record(BTreeMap::from([
+   (2,Value::U64(10)),(7,Value::U64(5))
+  ]))).unwrap();
+  assert_eq!(plan.candidate(
+   &generated.contract.schema,&old,&Value::Bool(true)
+  ).unwrap(),Value::Record(BTreeMap::from([
+   (2,Value::U64(13)),(7,Value::U64(15))
+  ])));
+  assert_eq!(plan.candidate(
+   &generated.contract.schema,&old,&Value::Bool(false)
+  ).unwrap(),Value::Record(BTreeMap::from([
+   (2,Value::U64(11)),(7,Value::U64(5))
+  ])));
+ }
+ #[test]
  fn bool_match_patches_must_cover_both_arms_and_matching_fields(){
   use ucell_schema::{AsyncStatePatchPlan,PatchInput};
   let good="actor Bank { state { @id(1) gold:u64=10 } async on @id(4) Credit(n:u64)->bool { let allowed:bool=await authorize(n); match allowed { true => { state.gold+=15; }, false => { state.gold+=0; } } return allowed; } }";
