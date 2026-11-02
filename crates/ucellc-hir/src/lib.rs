@@ -451,6 +451,13 @@ pub fn check(program:&Program)->Vec<Diagnostic>{
   let name=match item{Item::Function(f)=>&f.name,Item::Actor(a)=>&a.name};
   if !names.insert(name.clone()){errors.push(err("DuplicateItem",format!("duplicate item {name}")));}
   if let Item::Function(f)=item{
+   // Constructors are contextual language forms. A user function
+   // cannot shadow one and silently change the shape of a tagged sum.
+   if matches!(f.name.as_str(),"Some"|"None"|"Ok"|"Err"){
+    errors.push(err("ReservedConstructor",format!(
+     "{} is a reserved tagged variant constructor",f.name
+    )));
+   }
    functions.insert(f.name.clone(),(f.params.iter().map(|p|Ty::from_ast(&p.ty)).collect(),
     f.output.as_ref().map(Ty::from_ast).unwrap_or(Ty::Unit)));
   }
@@ -508,6 +515,13 @@ mod tests{
   ).unwrap();
   let errors=check(&valid);
   assert!(errors.is_empty(),"unexpected sum diagnostics: {errors:?}");
+ }
+ #[test]
+ fn sum_constructors_are_not_shadowable_functions(){
+  let ast=parse(
+   "fn Some(n:i64)->i64{return n;} fn main()->i64{return Some(7);}"
+  ).unwrap();
+  assert!(check(&ast).iter().any(|d|d.code=="ReservedConstructor"));
  }
  #[test]
  fn contextual_constructors_work_inside_groups_and_nested_sum_values(){
