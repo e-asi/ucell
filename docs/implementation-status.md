@@ -126,3 +126,36 @@ No PostgreSQL dependency reintroduced; no compile, test, CI, native execution or
   tagged generics, deconstruction match, complete CFG
   joins, ownership/drop, stable FFI/CodeImage ABI and Actor/async
   continuation layout. No compilation/native ABI acceptance done.
+
+
+## P0 continuation — tagged values as parameters/locals; SSA and static module linkage (SOURCE ONLY)
+
+- `ucellc-mir::tagged` now has typed `Signature.parameters:
+  Vec<Kind>`, where each argument may be a scalar or a shallow
+  tagged value. `sum_expr` accepts typed sum locals and
+  parameters, variants and typed calls; `let name:Result/...=`
+  binds a tagged value without converting to an integer.
+  `?` accepts sum locals/parameters and propagates the exact
+  failure family. All supported payloads are scalar Copy types.
+- `ucellc-llvm::tagged_llvm` now emits exact aggregate typed
+  LLVM call arguments and function declarations in addition to
+  tagged results. Native tests cover passing constructors,
+  tagged forwarding and `?` on function parameters.
+- `verify_ssa` checks registered parameter definitions,
+  unique SSA definitions and guaranteed availability on every
+  incoming forward CFG path; cross-branch/undefined reads,
+  unreachable blocks and incorrectly typed destinations fail
+  before LLVM emission. Positive and negative source tests
+  added. The profile remains acyclic and does not yet support
+  general phi/loop joins.
+- The offline `ucellc-project` linker now permits shallow
+  tagged public function calls in ONE static LLVM build and
+  checks its DAG for a consistent tagged return ABI. Mixed
+  tagged/scalar native returns, generic tagged functions and
+  async signatures fail closed. Added project example and
+  static LLVM typed-call test. This is NOT cross-image hot
+  reload ABI or native FFI stability.
+- Pending Rust/LLVM compilation, runtime and crash tests.
+  Mixed return ABI, nested sums, aggregate enum patterns,
+  generic ADTs, ownership-aware drop, Actor/async continuation
+  and compiler diagnostics remain OPEN.
