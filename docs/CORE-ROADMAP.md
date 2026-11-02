@@ -187,3 +187,13 @@
 - Tagged MIR now accepts standalone function calls and standalone Option/Result error propagation statements. Scalar integer `+=` remains supported and an old contradictory negative test was updated.
 - P4 shared table fixes the full-capacity key rejection Drop path to release the shard lock before user cleanup; existing per-shard bounded map design is unchanged.
 - Next implementation steps: while-loop header/backedge Phi, complete generic/ADT/ownership, Actor native scheduling and async I/O, release ABI and multi-node upgrade. No compilation, CI, unit tests or benchmarking has been run under the current source-only workflow.
+
+
+### 2026-11-02 P0: cyclic SSA loop Phi source implementation (not yet validated)
+
+- Completed source implementation of while-loop headers with zero-iteration and backedge Phi inputs, nested loops, condition-side short circuit and aggregate loop-carried state.
+- Switched SSA verifier from forward-only block-number simulation to reachability/dominance analysis supporting backedges. Phi operands are checked at their incoming predecessor edge rather than the destination header.
+- Tagged payload proof now performs fixed-point intersection over cyclic CFGs. A verified first-iteration tag is not assumed valid on a later iteration unless all incoming paths establish the same tag.
+- LLVM Phi emission now resolves forward-referenced backedge sources after actual native predecessor labels are known. Existing overflow/tag safety splits remain accounted for.
+- New source tests include nested loops, sum values, early returns, malformed conditions, forged backedge Phi sources and forged unsafe variant extraction.
+- Not complete: break/continue, loop scheduling/preemption, generalized ADT/ownership, stable native ABI and compiler performance tuning. Validation with Cargo, LLVM verifier, actual binary execution, race/ASan/TSan and benchmarks is intentionally deferred under the user's source-only instruction.
