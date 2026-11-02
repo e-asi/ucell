@@ -105,11 +105,42 @@ Preserved phase semantics:
 | `IntentLogged` | Uncertain; requires provider evidence, never auto-reexecute |
 | `Committed` | Committed original response bytes, never recalculate them |
 
-There is no permissive batch-adoption API. Multiple unanchored
-records, an independently attested head ahead of local storage or a
-divergent chain all require separate incident investigation and
-recovery design. Forensic logs must not expose request frames or
-sensitive response payloads to broad telemetry.
+### Explicitly reviewed atomic batch adoption (2–256 records)
+
+The follow-up API `adopt_reviewed_tail_from_authority` supports a
+bounded **complete suffix of 2–256 records**, but only with an
+explicit operator callback reviewing **every** transition. The
+forensic report provides each record's ordered sequence number,
+stable Actor+request key, phase, release ID, original request
+fingerprint, and exact original chain digest. It deliberately never
+exposes the raw request/response payload in its bounded audit.
+
+A suffix with more than 256 records is *not* partially accepted,
+even if the first 256 look valid. A missing response from review,
+any unsafe/different generation, a hash divergence, authority-ahead
+state, or unsupported provider CAS leaves the authority unchanged.
+The original file's exclusive OS lock is retained through the
+review, source fsync, independent owner+generation recheck and one
+external SQL CAS. This is **one all-or-nothing authority jump** from
+the original exact head to the complete inspected local head; it
+never publishes intermediate tail heads.
+
+`SegmentAuthority::publish_reconciled_tail` fails closed by default
+for providers that do not implement this operation.
+`PgAuthority` implements a conditional UPDATE of the exact final
+sequence, hash tip and rollback floor in the same PostgreSQL row,
+bounded by the declared record count (2–256). On an ambiguous DB
+result, no active writer is returned: the recovery operator must
+inspect authority state again. An adoption changes journal trust
+state only; it **never runs any previous Effect**, and
+`IntentLogged` remains Uncertain.
+
+The existing `adopt_single_tail_from_authority` is retained for
+one-record cases, using the normal single-step head CAS.
+A local suffix with more than 256 transitions, an authority-ahead
+head, or a divergent hash chain still requires separate incident
+investigation and recovery design. Forensic logs must not expose
+sensitive request frames or response payloads to broad telemetry.
 
 ## Host-triggered managed rotation
 
@@ -149,8 +180,9 @@ independent proof and request expiration protocol is required.
   unresolved audit states, and cannot re-execute an uncertain Effect.
 - Bound tail inspection I/O and operator approval latency under
   high concurrent load, as well as limits for retained unique keys.
-- Design a separate multi-record evidence-driven incident recovery
-  protocol; do NOT weaken this single-record guard for convenience.
+- The 2–256-record reviewed CAS is an operator-led bounded extension;
+  longer tails need a separate multi-stage evidence/recovery design,
+  not blind chunking or unconditional replay.
 
 References: `docs/durable-inbox-online-rotation.md` and
 `docs/ucell-postgres-authority.md`.
