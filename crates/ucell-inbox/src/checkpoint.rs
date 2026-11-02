@@ -150,6 +150,27 @@ pub(super) fn parse(input:&[u8])->Result<Option<ParsedCheckpoint>,Error>{
  };
  Ok(Some(ParsedCheckpoint{entries,bytes:end,metadata}))
 }
+/// Size-only maintenance preflight, no allocation or writer sealing.
+/// A full-state checkpoint can only remove obsolete transition records,
+/// not unique request history. It may still exceed MAX_LOG.
+pub(super) fn estimated_size(state:&JournalState)->Result<usize,Error>{
+ let mut bytes=HEADER;
+ for entry in state.entries.values(){
+  let response=match entry.phase{
+   Phase::Committed=>entry.response.as_ref().ok_or(Error::Invalid)?.len(),
+   Phase::Prepared|Phase::IntentLogged=>{
+    if entry.response.is_some(){return Err(Error::Invalid);}
+    0
+   }
+  };
+  bytes=bytes.checked_add(RECORD).and_then(|n|
+   n.checked_add(entry.frame.len())
+  ).and_then(|n|n.checked_add(response))
+   .ok_or(Error::Capacity)?;
+  if bytes>MAX_LOG{return Err(Error::Capacity);}
+ }
+ Ok(bytes)
+}
 /// Only called under DurableInbox's exclusive in-process mutex after
 /// sealing the source. All entries remain, including prepared and
 /// IntentLogged (which MUST still NOT be automatically rerun).
