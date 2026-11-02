@@ -60,6 +60,13 @@ impl CodeRegistry {
     }
     /// Atomically capture the active image and its publication epoch.
     /// A caller must keep BOTH values for ABA-resistant activation CAS.
+    /// Read-only publication ticket with no native image Arc handoff.
+    /// Useful for final health-gate checks that must not invoke guest
+    /// destructors while the caller owns its own coordination mutex.
+    pub fn active_ticket(&self)->(u64,u64){
+        let state=lock(&self.state);
+        (state.active,state.epoch)
+    }
     pub fn snapshot_active(&self)->(Arc<CodeImage>,u64){
         let state=lock(&self.state);
         (Arc::clone(state.entries.get(&state.active)
