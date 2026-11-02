@@ -83,6 +83,23 @@ impl CodeRegistry {
         state.active = version;
         Ok(next)
     }
+    /// Retire one inactive, unpinned image. This is useful after a
+    /// release was rejected, without unloading unrelated old versions.
+    /// Returns false when the image is active, still pinned or unknown.
+    /// Native DLL/SO destructors run AFTER releasing the registry mutex.
+    pub fn retire_if_unpinned(&self, version:u64)->bool {
+        let retired={
+            let mut state=lock(&self.state);
+            if state.active==version { return false; }
+            match state.entries.get(&version){
+                Some(image) if Arc::strong_count(image)==1=>state.entries.remove(&version),
+                _=>None,
+            }
+        };
+        let removed=retired.is_some();
+        drop(retired);
+        removed
+    }
     /// Reclaims only images whose sole remaining reference is the registry.
     /// This DOES NOT prove safety for untracked native callbacks or raw FFI
     /// pointers: callers must register all native work as pinned handles.
@@ -146,6 +163,29 @@ mod tests {
         assert_eq!(registry.active().version, 2);
         drop(registry.activate_if_active(2, 3).unwrap());
         assert_eq!(registry.active().version, 3);
+    }
+    #[test]
+    fn retire_specific_version_obeys_pins_and_unloads_outside_registry_mutex() {
+        struct Reenter(Arc<Mutex<Option<std::sync::Weak<CodeRegistry>>>>);
+        impl Drop for Reenter {
+            fn drop(&mut self){
+                let weak=self.0.lock().unwrap().clone().unwrap();
+                if let Some(registry)=weak.upgrade(){
+                    assert_eq!(registry.versions(),vec![1]);
+                }
+            }
+        }
+        let link=Arc::new(Mutex::new(None));
+        let registry=Arc::new(CodeRegistry::new(image(1),2).unwrap());
+        *link.lock().unwrap()=Some(Arc::downgrade(&registry));
+        registry.stage(CodeImage::new(2,[2;32],2,Reenter(link))).unwrap();
+        let guard=registry.pin(2).unwrap();
+        assert!(!registry.retire_if_unpinned(2));
+        assert!(!registry.retire_if_unpinned(1));
+        drop(guard);
+        assert!(registry.retire_if_unpinned(2));
+        assert!(!registry.retire_if_unpinned(2));
+        assert_eq!(registry.versions(),vec![1]);
     }
     #[test]
     fn active_and_execution_guards() {
