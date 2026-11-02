@@ -90,7 +90,10 @@ impl PooledBuffer {
 impl Drop for PooledBuffer {
  fn drop(&mut self){
   let Some(mut data)=self.data.take() else{return;};
-  if data.capacity()>self.owner.max_buffer{return;}
+  // An empty Vec has zero capacity and would consume unbounded bucket
+  // metadata while contributing zero bytes to the byte-only budget.
+  // Oversize buffers are released rather than cached.
+  if data.capacity()==0||data.capacity()>self.owner.max_buffer{return;}
   data.fill(0);data.clear();
   let mut pool=self.owner.state.lock().unwrap_or_else(|p|p.into_inner());
   if pool.cached_bytes.checked_add(data.capacity())
@@ -105,6 +108,20 @@ impl Drop for PooledBuffer {
 #[cfg(test)]
 mod tests {
  use super::*;
+ #[test]
+ fn zero_capacity_leases_cannot_fill_unbounded_pool_metadata(){
+  let pool=BufferPool::new(64,0);
+  for _ in 0..5000 {
+   drop(pool.checkout(0));
+  }
+  assert_eq!(pool.cached_bytes(),0);
+  assert_eq!(pool.cached_buffers(),0);
+  // A pool with a nonzero limit must also reject empty vectors,
+  // even when there is unused byte capacity.
+  let other=BufferPool::new(64,64);
+  for _ in 0..5000{drop(other.checkout(0));}
+  assert_eq!(other.cached_buffers(),0);
+ }
  #[test]
  fn pool_uses_smallest_sufficient_capacity_bucket(){
   let pool=BufferPool::new(512,1024);
