@@ -261,10 +261,14 @@ impl Scanner{
   let original=self.bindings.clone();
   let live=self.statements(body);
   let after=self.bindings.clone();
-  self.bindings=original;
-  // Preserve changes to preexisting locals only. Local names declared
-  // inside the block must never escape their lexical scope.
-  if live{self.merge(after);}
+  // A lexical block with a live exit carries its LATEST values,
+  // including reinitialization of a previously moved variable. Only
+  // newly declared names disappear at the block boundary.
+  self.bindings=original.into_iter().map(|(name,old)|{
+   let state=if live{after.get(&name).cloned().unwrap_or(old)}
+    else{old};
+   (name,state)
+  }).collect();
   live
  }
  fn statement(&mut self,statement:&Statement)->bool{
@@ -307,9 +311,11 @@ impl Scanner{
     self.bindings=initial.clone();
     let no_live=self.block(else_body);
     let no=self.bindings.clone();
-    self.bindings=initial;
-    if yes_live{self.merge(yes);}
-    if no_live{self.merge(no);}
+    // Only live successor branches may supply post-if state. The
+    // original pre-if state is NOT an extra CFG edge when both arms
+    // explicitly reinitialize a moved value.
+    self.bindings=if yes_live{yes}else{no.clone()};
+    if yes_live&&no_live{self.merge(no);}
     yes_live||no_live
    }
    Statement::While{condition,body}=>{
@@ -374,29 +380,16 @@ impl Scanner{
    Statement::Match{scrutinee,arms}=>{
     self.expr(scrutinee,false);
     let initial=self.bindings.clone();
-    let mut any_live=false;
-    let mut merged=initial.clone();
+    let mut live:Option<HashMap<String,Binding>>=None;
     for arm in arms{
      self.bindings=initial.clone();
      if self.block(&arm.body){
-      any_live=true;
-      let arm_state=self.bindings.clone();
-      for (name,binding) in &mut merged{
-       if let Some(other)=arm_state.get(name){
-        binding.moved|=other.moved;
-        if other.kind==Kind::Borrow{
-         binding.kind=Kind::Borrow;
-         for root in &other.borrowed_from{
-          if !binding.borrowed_from.contains(root){
-           binding.borrowed_from.push(root.clone());
-          }
-         }
-        }
-       }
-      }
+      let state=self.bindings.clone();
+      if let Some(join)=live.as_mut(){
+       Self::union(join,&state);
+      }else{live=Some(state);}
      }
     }
-    self.bindings=merged;
     // HIR separately verifies exhaustiveness. In the conservative
     // ownership scan, an unmatched scrutinee is treated as one more
     // fallthrough path unless a complete set is visible.
@@ -419,7 +412,14 @@ impl Scanner{
       arms.iter().any(|arm|matches!(
        &arm.pattern,ucellc_parser::Pattern::Variant{name,..}
         if name=="Err")));
-    any_live||!exhaustive
+    if !exhaustive{
+     if let Some(join)=live.as_mut(){
+      Self::union(join,&initial);
+     }else{live=Some(initial.clone());}
+    }
+    let continues=live.is_some();
+    self.bindings=live.unwrap_or(initial);
+    continues
    }
   }
  }
