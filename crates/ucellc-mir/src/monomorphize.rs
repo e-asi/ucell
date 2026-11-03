@@ -1,12 +1,13 @@
 //! Closed-world, deterministic scalar-variable generic specialization.
 //!
-//! Generic parameters still resolve only to i64/u64/bool. Parameter and
-//! result signatures may additionally contain one layer of Option<T>
-//! or Result<T,E>, which is fully substituted before Tagged MIR/LLVM.
-//! Every native instantiation has a concrete, non-erased calling ABI.
+//! Generic type variables still resolve only to i64/u64/bool.
+//! Source signatures can now recursively contain Option/Result
+//! constructors (bounded to depth 16). The specialization pass
+//! preserves their complete concrete Type tree; only shallow sums
+//! are accepted by the current executable Tagged MIR/LLVM ABI.
 //!
-//! This is not a general trait/ADT system: nested sums, generic
-//! Actor/async handlers, non-scalar type parameters, dynamic dictionary
+//! This is not a general trait/ADT system. Native nested-sum execution,
+//! Actor/async generics, non-scalar type variables, dynamic dictionary
 //! dispatch and cross-CodeImage generic ABIs remain unsupported.
 //! Invalid or incompletely inferred profiles fail closed.
 use std::collections::{HashMap,HashSet,VecDeque};
@@ -20,9 +21,9 @@ fn fail<T>(message:impl Into<String>)->Result<T>{Err(Error(message.into()))}
 /// Validate ALL template signatures, including unused functions.
 /// Delayed code generation is not permission to silently accept a
 /// free, unbound or unsupported type parameter in a public ABI.
-/// Type variables are scalar, but may be nested exactly one level
-/// inside Option<T> and Result<T,E>. These resolve to the already
-/// supported native tagged value ABI after monomorphization.
+/// Scalar type variables may be wrapped by recursive Option/Result
+/// constructors. This validates source specialization only; nested
+/// function ABIs remain rejected by the native tagged code generator.
 const MAX_GENERIC_TYPE_DEPTH:usize=16;
 fn validate_profile_type(
  ty:&Type,declared:&HashSet<String>,used:&mut HashSet<String>
@@ -183,8 +184,8 @@ fn substitute(ty:&Type,bindings:&HashMap<String,String>)->Result<Type>{
  type_name(&output)?; // never leak an unresolved type variable into native ABI
  Ok(output)
 }
-/// Bind scalar type parameters, including type variables wrapped by
-/// a single Option/Result constructor. Exact concrete types must agree.
+/// Bind scalar type parameters through recursive Option/Result type
+/// trees. Every concrete child and constructor must agree exactly.
 fn bind_formal(
  formal:&Type,actual:&str,variables:&HashSet<String>,
  bindings:&mut HashMap<String,String>
@@ -298,9 +299,9 @@ impl State{
    Expr::Field{..}|Expr::String(_)=>None,
   }
  }
- /// A nullary/one-payload constructor has no standalone Result error
- /// type (or Option<T> type for None). A concrete expected parameter
- /// gives it an exact shallow native ABI, validated again by HIR/MIR.
+ /// Nullary/partial constructors cannot infer all sum parameters
+ /// independently. A concrete expected recursive type supplies the
+ /// missing context, still subject to subsequent HIR/MIR validation.
  fn infer_argument(
   &self,expr:&Expr,locals:&HashMap<String,String>,expected:Option<&str>
  )->Option<String>{
@@ -489,7 +490,7 @@ impl State{
      let value=self.expr(value,locals,declared.as_deref())?;
      let kind=if let Some(kind)=declared{kind}else{
       self.infer(&value,locals).ok_or_else(||
-       Error(format!("cannot infer scalar local {name} in generic profile"))
+       Error(format!("cannot infer local {name} in generic profile"))
       )?
      };
      if locals.contains_key(name){
