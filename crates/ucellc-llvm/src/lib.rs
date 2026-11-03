@@ -442,6 +442,25 @@ mod tests{
  use super::*;
  use ucellc_parser::parse;
  #[test]
+ fn dispatcher_routes_nested_sum_parameters_and_returns_to_real_native_arrays(){
+  let source=
+   "fn pass(value:Option<Result<u64,bool>>)->Option<Result<u64,bool>>{return value;} \
+    fn main()->Option<Result<u64,bool>>{return pass(Some(Ok(7)));}";
+  let ir=emit_ir(&parse(source).unwrap()).unwrap();
+  assert!(ir.contains("define [24 x i8] @ucell_pass([24 x i8] %r0)"),"{ir}");
+  assert!(ir.contains("call [24 x i8] @ucell_pass("),"{ir}");
+  assert!(ir.contains("insertvalue [24 x i8]"),"{ir}");
+ }
+ #[test]
+ fn dispatcher_keeps_shallow_sum_native_abi_without_packing_as_byte_arrays(){
+  let ir=emit_ir(&parse(
+   "fn main()->Result<i64,bool>{return Ok(7);}"
+  ).unwrap()).unwrap();
+  assert!(ir.contains("define { i8, i64 } @ucell_main()"),"{ir}");
+  assert!(!ir.contains("define [16 x i8] @ucell_main()"),"{ir}");
+ }
+
+ #[test]
  fn max_u64_compiles_through_scalar_mir_to_native_i64_bit_pattern(){
   let ast=parse("fn main()->u64{let n:u64=18446744073709551615;match n{18446744073709551615=>{return n;},_=>{return 0;}}}").unwrap();
   let ir=emit_ir(&ast).unwrap();
