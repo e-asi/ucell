@@ -5,7 +5,7 @@
 //! the stealing scheduler never holds a mailbox lock. The token prevents
 //! double dispatch and lost wakeups. Capacity counts queued, not in-flight.
 
-use std::collections::{HashMap,VecDeque};
+use std::collections::{HashMap,HashSet,VecDeque};
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -426,6 +426,85 @@ impl<M:Send+'static> ActorPause<M>{
         state.pause_requested=false;
         state.paused=false;
         true
+    }
+}
+/// Safely acquire a homogeneous group of exclusive Actor safepoints.
+/// Acquiring an incomplete group never leaves successfully-acquired
+/// members frozen: their pause requests are explicitly canceled.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum PauseBatchError{
+    DuplicateActor,
+    Pause(PauseError),
+    NotQuiescent,
+    ResumeInterrupted{completed:usize},
+}
+pub struct ActorPauseBatch<M:Send+'static>{
+    pauses:Vec<ActorPause<M>>,
+}
+impl<M:Send+'static> ActorPauseBatch<M>{
+    /// Preflight duplicate Actor IDs BEFORE pausing anybody, and
+    /// unwind the already acquired tokens if admission later fails.
+    /// Every Actor in a batch must share the same message type M.
+    pub fn acquire(actors:&[&ActorRef<M>])->Result<Self,PauseBatchError>{
+        let mut seen=HashSet::with_capacity(actors.len());
+        if actors.iter().any(|actor|!seen.insert(actor.id())){
+            return Err(PauseBatchError::DuplicateActor);
+        }
+        let mut pauses=Vec::with_capacity(actors.len());
+        for actor in actors{
+            match actor.request_pause_after_drain(){
+                Ok(token)=>pauses.push(token),
+                Err(error)=>{
+                    // A failed multi-Actor pause is NOT a release
+                    // cutover: reopen all successfully acquired peers
+                    // rather than stranding a partially frozen group.
+                    for token in pauses{let _=token.resume();}
+                    return Err(PauseBatchError::Pause(error));
+                }
+            }
+        }
+        Ok(Self{pauses})
+    }
+    pub fn len(&self)->usize{self.pauses.len()}
+    pub fn is_empty(&self)->bool{self.pauses.is_empty()}
+    /// Reborrow tokens for the VersionedCell batch migration gate.
+    pub fn pauses(&self)->&[ActorPause<M>]{&self.pauses}
+    pub fn all_quiescent(&self)->bool{
+        self.pauses.iter().all(ActorPause::is_quiescent)
+    }
+    /// On a not-yet-drained Actor, return ownership of the whole batch
+    /// so the management loop can retry after another handler turn.
+    ///
+    /// A concurrent terminal close between preflight and release can
+    /// still cause a partial resume. Report the completed count and
+    /// retain any unconsumed tokens; no false all-Actor guarantee.
+    pub fn resume_all(mut self)
+     ->Result<usize,(PauseBatchError,Self)>{
+        if !self.all_quiescent(){
+            return Err((PauseBatchError::NotQuiescent,self));
+        }
+        let mut completed=0;
+        while !self.pauses.is_empty(){
+            let token=self.pauses.remove(0);
+            if !token.resume(){
+                return Err((PauseBatchError::ResumeInterrupted{completed},self));
+            }
+            completed+=1;
+        }
+        Ok(completed)
+    }
+    /// Cancel a release BEFORE cutover; unlike resume_all, this can
+    /// revoke pending pauses while old handlers are still running.
+    /// Finish visiting all tokens even if one Actor has terminated.
+    pub fn cancel(self)->Result<usize,PauseBatchError>{
+        let mut resumed=0;
+        let mut failures=false;
+        for token in self.pauses{
+            if token.resume(){resumed+=1;}else{failures=true;}
+        }
+        if failures{
+            Err(PauseBatchError::ResumeInterrupted{completed:resumed})
+        }else{Ok(resumed)}
     }
 }
 pub struct ActorRef<M: Send + 'static> {
@@ -878,6 +957,74 @@ mod tests {
         assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)),Ok(5));
         release_tx.send(()).unwrap();
         until(||actor.status().processed==4);
+        runtime.shutdown();
+    }
+    #[test]
+    fn pause_batch_preflights_duplicate_ids_without_freezing_any_actor(){
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let actor=runtime.spawn(4,|_:u64,_|ActorDecision::Continue).unwrap();
+        assert!(matches!(
+            ActorPauseBatch::acquire(&[&actor,&actor]),
+            Err(PauseBatchError::DuplicateActor)
+        ));
+        assert!(!actor.status().pause_requested);
+        assert!(actor.try_send(1).is_ok());
+        runtime.shutdown();
+    }
+    #[test]
+    fn pause_batch_failed_acquisition_cancels_previous_pauses(){
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let healthy=runtime.spawn(4,|_:u64,_|ActorDecision::Continue).unwrap();
+        let closed=runtime.spawn(4,|_:u64,_|ActorDecision::Continue).unwrap();
+        assert!(closed.close());
+        assert!(matches!(
+            ActorPauseBatch::acquire(&[&healthy,&closed]),
+            Err(PauseBatchError::Pause(PauseError::Closed))
+        ));
+        assert!(!healthy.status().pause_requested);
+        assert!(healthy.try_send(7).is_ok());
+        runtime.shutdown();
+    }
+    #[test]
+    fn pause_batch_retains_tokens_until_all_actors_have_drained(){
+        let mut runtime=Runtime::new(2,1).unwrap();
+        let idle=runtime.spawn(4,|_:u64,_|ActorDecision::Continue).unwrap();
+        let (entered_tx,entered_rx)=mpsc::channel();
+        let (resume_tx,resume_rx)=mpsc::channel();
+        let busy=runtime.spawn(4,move |_:u64,_|{
+            entered_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+            ActorDecision::Continue
+        }).unwrap();
+        busy.try_send(1).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let batch=ActorPauseBatch::acquire(&[&idle,&busy]).unwrap();
+        assert_eq!(batch.len(),2);
+        assert!(!batch.all_quiescent());
+        let batch=match batch.resume_all(){
+            Err((PauseBatchError::NotQuiescent,remaining))=>remaining,
+            _=>panic!("batch should remain frozen until both handlers complete"),
+        };
+        assert!(idle.status().pause_requested);
+        assert!(busy.status().pause_requested);
+        resume_tx.send(()).unwrap();
+        until(||batch.all_quiescent());
+        assert_eq!(batch.resume_all(),Ok(2));
+        assert!(idle.try_send(3).is_ok());
+        assert!(busy.try_send(4).is_ok());
+        resume_tx.send(()).unwrap();
+        runtime.shutdown();
+    }
+    #[test]
+    fn pause_batch_explicit_cancel_reopens_pending_handlers(){
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let a=runtime.spawn(2,|_:u64,_|ActorDecision::Continue).unwrap();
+        let b=runtime.spawn(2,|_:u64,_|ActorDecision::Continue).unwrap();
+        let group=ActorPauseBatch::acquire(&[&a,&b]).unwrap();
+        assert!(group.all_quiescent());
+        assert_eq!(group.cancel(),Ok(2));
+        assert!(a.try_send(1).is_ok());
+        assert!(b.try_send(2).is_ok());
         runtime.shutdown();
     }
     #[test]
