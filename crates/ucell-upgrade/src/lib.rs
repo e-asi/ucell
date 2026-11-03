@@ -5,7 +5,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use ucell_code_lifetime::{CodeImage, CodeRegistry, RegistryError, PublicationPermit};
 use ucell_runtime::ActorPause;
 mod live_release;
-pub use live_release::{LiveReleaseError,PausedReleaseSession};
+pub use live_release::{LiveReleaseError,PausedReleaseSession,PublishedActorBatch};
 mod actor_route;
 pub use actor_route::{
     VersionedActorRoute,ActorRouteError,HandlerRebindReceipt,
