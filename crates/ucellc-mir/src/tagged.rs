@@ -927,6 +927,12 @@ impl Lower<'_>{
  }
 }
 pub fn lower(program:&Program)->Result<Vec<FunctionMir>>{
+ // The Tagged MIR frontend consumes concrete functions only.
+ // Expand reachable generic calls first, including shallow Option<T>
+ // / Result<T,E> signatures, then validate their native ABI.
+ let specialized=super::monomorphize::specialize(program)
+  .map_err(|e|Error(format!("generic specialization: {}",e.0)))?;
+ let program=&specialized;
  let sigs=signatures(program)?;
  let mut result=Vec::new();
  for item in &program.items{
