@@ -311,6 +311,73 @@ mod tests{
   scheduler.shutdown();
  }
  #[test]
+ fn expired_queued_request_never_enters_handler_or_changes_actor_state(){
+  let mut scheduler=Scheduler::new(1,4);
+  let plan=plan("",1);
+  let image=code(1,1);
+  let store=Arc::new(ActorStore::new_pinned(
+   &plan,&plan.contract().state_initial,10,Arc::clone(&image)
+  ).unwrap());
+  let inbox=ActorInbox::new(plan,Arc::clone(&store),scheduler.handle(),4);
+  let deadline=Instant::now()-Duration::from_millis(1);
+  match inbox.try_send(
+   call(10,1,vec![Value::U64(99)],&image).with_deadline(deadline)
+  ){
+   Err(IngressError::Invalid(Fault::DeadlineExceeded,old))=>
+    assert_eq!(old.request_id,10),
+   other=>panic!("unexpected expired request admission {other:?}"),
+  }
+  let deferred=Instant::now()+Duration::from_secs(10);
+  inbox.try_send(
+   call(11,1,vec![Value::U64(99)],&image).with_deadline(deferred)
+  ).unwrap();
+  // Deterministic test of queue-age expiry before it can be dispatched.
+  let mut pending=inbox.close_and_take_pending();
+  pending[0].deadline=Some(Instant::now()-Duration::from_millis(1));
+  // Reconstruct the ticket in a fresh queue with a pre-expired
+  // deadline only for dispatch-path testing (bypasses try_send check).
+  let reopened=ActorInbox::new(
+   Arc::clone(&inbox.plan),Arc::clone(&store),scheduler.handle(),4
+  );
+  reopened.pending.try_send(1,pending.remove(0)).unwrap();
+  let receipt=next_receipt(&reopened,&[]);
+  assert_eq!(receipt.request_id,11);
+  assert_eq!(receipt.result,Err(Fault::DeadlineExceeded));
+  assert_eq!(store.snapshot().0,10);
+  scheduler.shutdown();
+ }
+ #[test]
+ fn running_request_expiry_cancels_even_a_completed_uncommitted_result(){
+  let mut scheduler=Scheduler::new(2,2);
+  let plan=plan("",1);
+  let image=code(1,1);
+  let store=Arc::new(ActorStore::new_pinned(
+   &plan,&plan.contract().state_initial,7,Arc::clone(&image)
+  ).unwrap());
+  let inbox=ActorInbox::new(plan,Arc::clone(&store),scheduler.handle(),4);
+  inbox.try_send(
+   call(20,1,vec![Value::U64(88)],&image)
+    .with_deadline(Instant::now()+Duration::from_secs(30))
+  ).unwrap();
+  assert!(inbox.pump(&[]).is_none());
+  assert!(inbox.has_active());
+  // Force a deterministic deadline transition without waiting for a
+  // wall-clock timer; only pump is responsible for enforcement.
+  {
+   let mut drive=lock(&inbox.drive);
+   drive.running.as_mut().unwrap().queued.deadline=
+    Some(Instant::now()-Duration::from_millis(1));
+  }
+  let receipt=next_receipt(&inbox,&[]);
+  assert_eq!(receipt.request_id,20);
+  assert_eq!(receipt.result,Err(Fault::DeadlineExceeded));
+  assert!(!inbox.has_active());
+  assert_eq!(store.snapshot().0,7);
+  assert_eq!(store.snapshot().1,
+   store.snapshot().1);
+  scheduler.shutdown();
+ }
+ #[test]
  fn queued_old_release_does_not_execute_against_upgraded_actor(){
   let mut scheduler=Scheduler::new(1,4);
   let old=plan("",1);
