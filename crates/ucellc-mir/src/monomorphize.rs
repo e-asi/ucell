@@ -207,17 +207,21 @@ fn bind_formal(
  }
  Ok(())
 }
-/// Defer positive numeric literal constructors until contextual scalar
-/// type variables have been bound by other arguments or return types.
-/// Option<T>/Result<T,E> constructors still retain their exact tagged ABI.
+/// Defer numeric and otherwise ambiguous tagged constructors until
+/// the other parameters / result context bind their generic variables.
+/// This is necessary for Some(Ok(7)), None() and Err(true), where
+/// the default inference cannot know the entire containing sum type.
 fn deferred_numeric_literal(expr:&Expr)->bool{
  match expr{
   Expr::Integer(n)=>*n>=0,
   Expr::Group(inner)=>deferred_numeric_literal(inner),
+  Expr::Call{callee,arguments} if
+    matches!(callee.as_ref(),Expr::Variable(name) if
+     matches!(name.as_str(),"None"|"Ok"|"Err"))=>
+   arguments.len()<=1,
   Expr::Call{callee,arguments} if arguments.len()==1&&
-     matches!(callee.as_ref(),Expr::Variable(name)
-      if matches!(name.as_str(),"Some"|"Ok"|"Err"))=>
-   matches!(&arguments[0],Expr::Integer(n) if *n>=0),
+     matches!(callee.as_ref(),Expr::Variable(name) if name=="Some")=>
+   deferred_numeric_literal(&arguments[0]),
   _=>false,
  }
 }
