@@ -202,6 +202,11 @@ impl<'a,M:Send+'static> PausedReleaseSession<'a,M>{
         if healthy{
             receipt.verify_published(&self.cells)?;
         }else{
+            // If another coordinator already published a different
+            // (version,epoch), do NOT restore states to the old image
+            // while leaving that newer image active. This check
+            // catches a superseded release BEFORE any state mutation.
+            self.coordinator.verify_rollback_publication()?;
             receipt.rollback(&self.cells)
                 .map_err(|_|LiveReleaseError::RollbackConflict)?;
         }
@@ -527,6 +532,32 @@ mod tests{
         assert_eq!(state.version(),1);
         assert!(matches!(pauses.resume_all(),Ok(1)));
         assert!(actor.try_send(5).is_ok());
+        runtime.shutdown();
+    }
+    #[test]
+    fn superseded_registry_release_must_not_rollback_actor_state_before_preflight(){
+        let registry=Arc::new(CodeRegistry::new(image(1),3).unwrap());
+        let manager=coordinator(Arc::clone(&registry));
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let actor=runtime.spawn(3,|_:u64,_|ActorDecision::Continue).unwrap();
+        let state=cell();
+        let mut session=PausedReleaseSession::begin(
+            &manager,&[(&actor,&state)],schema(2),4096
+        ).unwrap();
+        session.migrate_and_activate().unwrap();
+        assert_eq!(state.version(),2);
+        // A foreign publisher supersedes the target publication.
+        drop(registry.activate(1).unwrap());
+        assert_eq!(
+            session.rollback_unhealthy().err(),
+            Some(LiveReleaseError::Upgrade(UpgradeError::ConcurrentActivation))
+        );
+        assert_eq!(state.version(),2,
+            "wrong active publication must be detected BEFORE state rollback");
+        assert!(actor.is_paused());
+        assert_eq!(manager.phase(),ReleasePhase::Migrating);
+        assert_eq!(manager.abandon_superseded(),Ok(()));
+        actor.close();
         runtime.shutdown();
     }
     #[test]
