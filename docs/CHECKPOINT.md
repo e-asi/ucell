@@ -907,3 +907,12 @@ regression **sources**, NOT a pass report.
 - Added a 256-parameter upper bound to every callable parameter list, with a parser diagnostic rather than unbounded accumulation. The 256-argument profile is a provisional compiler resource limit; it is not evidence that native or Actor ABI codegen supports every size up to the cap.
 - Source-only positive and negative regression tests cover duplicate ordinary function parameters, duplicate Actor constructor/handler parameters, a valid distinct pair, and the 256-versus-257 boundary.
 - No compilation, unit tests, LLVM verifier, native execution, CI, fuzzing, sanitizers or performance benchmarks executed. This milestone is not an acceptance signoff. Continue with comprehensive typed MIR/LLVM, safe type resolution and eventual actual compiler/test gates.
+
+
+## 2026-11-03 P0: bounded recursive generic type parsing (SOURCE ONLY)
+
+- On the existing `feature/runtime-s0` branch, `ucellc-parser::ty` now uses a depth-bounded recursive implementation. It rejects type syntax requiring 32 or more nested generic wrappers around a terminal scalar (`MAX_TYPE_DEPTH=32` counting the terminal leaf) before arbitrary recursion can exhaust the compiler stack.
+- Generic type applications now explicitly reject an empty argument list and reject more than 32 arguments at each nesting level, limiting AST expansion at each recursive node. These are resource-safety parser limits, **not** a claim the type checker or LLVM backends accept every syntactically valid generic type.
+- Added source-only positive/negative boundary tests for 31 vs. 32 nested wrapper levels, 32 vs. 33 generic arguments, empty type arguments, function return types and Actor state fields.
+- This does not yet bound all parser expressions or statements, and it does not implement aggregate/trait lowering. Subsequent work must extend resource ceilings to expression depth, AST node counts and total source limits without altering correct supported program semantics.
+- NO Cargo compilation, tests, LLVM verification, native execution, fuzzing, CI or benchmarks were performed, consistent with the existing source-first instruction. `main` untouched; no SQL/PostgreSQL dependencies introduced.
