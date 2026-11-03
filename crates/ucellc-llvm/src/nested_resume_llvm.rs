@@ -187,7 +187,32 @@ impl<'a> Emitter<'a>{
     self.label(format!("{}_good",name.trim_start_matches('%')));
     self.line(format!("{name} = icmp eq i8 {byte}, 1"));
    }
-   _=>self.line(format!(
+   ValueShape::I64|ValueShape::U64=>{
+    // Read canonical little-endian scalar bytes explicitly. LLVM's
+    // native target endianness must never reinterpret persisted
+    // continuation registers differently across platforms.
+    let stem=name.trim_start_matches('%');
+    let mut acc="0".to_owned();
+    for byte in 0..8{
+     let p=format!("%{stem}_p{byte}");
+     self.line(format!("{p} = getelementptr i8, ptr {pointer}, i64 {byte}"));
+     let raw=format!("%{stem}_raw{byte}");
+     self.line(format!("{raw} = load i8, ptr {p}, align 1"));
+     let wide=format!("%{stem}_wide{byte}");
+     self.line(format!("{wide} = zext i8 {raw} to i64"));
+     let part=if byte==0{wide}else{
+      let shifted=format!("%{stem}_shift{byte}");
+      self.line(format!("{shifted} = shl i64 {wide}, {}",8*byte));
+      shifted
+     };
+     let next=if byte==7{name.to_owned()}else{
+      format!("%{stem}_acc{byte}")
+     };
+     self.line(format!("{next} = or i64 {acc}, {part}"));
+     acc=next;
+    }
+   }
+   ValueShape::Option(_)|ValueShape::Result(_,_)=>self.line(format!(
     "{name} = load {}, ptr {pointer}, align 1",nested_llvm::ty(kind)?
    )),
   }
@@ -203,7 +228,21 @@ impl<'a> Emitter<'a>{
     self.line(format!("{byte} = zext i1 {value} to i8"));
     self.line(format!("store i8 {byte}, ptr {ptr}, align 1"));
    }
-   _=>self.line(format!(
+   ValueShape::I64|ValueShape::U64=>{
+    for byte in 0..8{
+     let shifted=if byte==0{value.to_owned()}else{
+      let temp=format!("%{unique}_shift{byte}");
+      self.line(format!("{temp} = lshr i64 {value}, {}",8*byte));
+      temp
+     };
+     let narrowed=format!("%{unique}_byte{byte}");
+     self.line(format!("{narrowed} = trunc i64 {shifted} to i8"));
+     let p=format!("%{unique}_p{byte}");
+     self.line(format!("{p} = getelementptr i8, ptr {ptr}, i64 {byte}"));
+     self.line(format!("store i8 {narrowed}, ptr {p}, align 1"));
+    }
+   }
+   ValueShape::Option(_)|ValueShape::Result(_,_)=>self.line(format!(
     "store {} {value}, ptr {ptr}, align 1",nested_llvm::ty(kind)?
    )),
   }
