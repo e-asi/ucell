@@ -455,11 +455,21 @@ impl<M:Send+'static> ActorPauseBatch<M>{
             match actor.request_pause_after_drain(){
                 Ok(token)=>pauses.push(token),
                 Err(error)=>{
-                    // A failed multi-Actor pause is NOT a release
-                    // cutover: reopen all successfully acquired peers
-                    // rather than stranding a partially frozen group.
-                    for token in pauses{let _=token.resume();}
-                    return Err(PauseBatchError::Pause(error));
+                    // Abort this INCOMPLETE admission transaction.
+                    // If one previously paused Actor closed during
+                    // cleanup, report the interrupted resume rather
+                    // than falsely claiming every peer reopened.
+                    let mut reopened=0;
+                    let mut failed=false;
+                    for token in pauses{
+                        if token.resume(){reopened+=1;}
+                        else{failed=true;}
+                    }
+                    return Err(if failed{
+                        PauseBatchError::ResumeInterrupted{completed:reopened}
+                    }else{
+                        PauseBatchError::Pause(error)
+                    });
                 }
             }
         }
