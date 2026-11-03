@@ -369,6 +369,18 @@ impl ActorTypeContract{
    .map_err(|e|error(format!("Actor state additive migration: {e:?}")))?;
   newer.validate_state(&migrated)
  }
+ /// Canonical state bytes for offline Actor creation/reload.
+ pub fn initial_state_bytes(&self)->Result<Vec<u8>>{
+  let value=self.validate_state(&self.state_initial)?;
+  ucell_schema::encode(&value)
+   .map_err(|e|error(format!("Actor initial state encoding: {e:?}")))
+ }
+ /// Canonical versioned Handler catalog. The separate type directory
+ /// MUST accompany this catalog before interpreting Kind::Bytes.
+ pub fn catalog_bytes(&self)->Result<Vec<u8>>{
+  self.catalog.encode()
+   .map_err(|e|error(format!("Actor catalog encoding: {e:?}")))
+ }
  /// Register all Handler schemas once and share the returned registry
  /// with the Actor dispatcher. Type validation remains mandatory
  /// after ordinary WireRegistry::adapt_to_guest() normalization.
