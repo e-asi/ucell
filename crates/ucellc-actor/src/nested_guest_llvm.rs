@@ -288,6 +288,7 @@ fn llvm_bridge(actor:&str,handler:&str,inputs:&[ValueShape],
   .collect::<Vec<_>>();
  args.extend((0..states.len()).map(|i|format!("ptr %stateout{i}")));
  args.push("ptr %out".into());
+ args.push("ptr %fuel".into());
  let mut s=format!("define i32 @{symbol}({}) {{\nentry:\n",args.join(", "));
  let mut values=Vec::new();
  for (i,shape) in inputs.iter().enumerate(){
@@ -322,40 +323,36 @@ fn llvm_bridge(actor:&str,handler:&str,inputs:&[ValueShape],
   }
   values.push(format!("{ty} {value}"));
  }
- let arglist=values.join(", ");
- if states.is_empty(){
-  match output{
-   None=>writeln!(s,"  call void @{core}({arglist})").unwrap(),
-   Some(shape)=>{
-    writeln!(s,"  %reply = call {} @{core}({arglist})",llvm_type(shape)?).unwrap();
-    llvm_store_bytes(&mut s,shape,"%reply","%out","reply")?;
-   }
-  }
- }else{
-  let mut return_shapes=Vec::new();
-  if let Some(shape)=output{return_shapes.push(shape.clone());}
-  return_shapes.extend(states.iter().cloned());
-  let output_ty=format!("{{ {} }}",return_shapes.iter()
-   .map(llvm_type).collect::<Result<Vec<_>>>()?.join(", "));
-  writeln!(s,"  %result = call {output_ty} @{core}({arglist})").unwrap();
-  let mut index=0usize;
-  if let Some(shape)=output{
-   writeln!(s,
-    "  %reply = extractvalue {output_ty} %result, {index}"
-   ).unwrap();
-   llvm_store_bytes(&mut s,shape,"%reply","%out","reply")?;
-   index+=1;
-  }
-  for (field,shape) in states.iter().enumerate(){
-   writeln!(s,
-    "  %next{field} = extractvalue {output_ty} %result, {index}"
-   ).unwrap();
-   llvm_store_bytes(&mut s,shape,&format!("%next{field}"),
-    &format!("%stateout{field}"),&format!("state{field}"))?;
-   index+=1;
-  }
+ let mut arguments=values;
+ arguments.push("ptr %fuel".into());
+ let arglist=arguments.join(", ");
+ // All recursive Actor native functions have an outer i1 status,
+ // including handlers with no state fields and void business replies.
+ let mut results=vec!["i1".to_owned()];
+ if let Some(shape)=output{results.push(llvm_type(shape)?);}
+ results.extend(states.iter().map(llvm_type).collect::<Result<Vec<_>>>()?);
+ let output_ty=format!("{{ {} }}",results.join(", "));
+ writeln!(s,"  %result = call {output_ty} @{core}({arglist})").unwrap();
+ writeln!(s,"  %native_ok = extractvalue {output_ty} %result, 0").unwrap();
+ writeln!(s,"  br i1 %native_ok, label %native_success, label %native_error").unwrap();
+ writeln!(s,"native_success:").unwrap();
+ let mut index=1usize;
+ if let Some(shape)=output{
+  writeln!(s,"  %reply = extractvalue {output_ty} %result, {index}").unwrap();
+  llvm_store_bytes(&mut s,shape,"%reply","%out","reply")?;
+  index+=1;
  }
- s.push_str("  ret i32 0\ninvalid:\n  ret i32 1\n}\n");
+ for (field,shape) in states.iter().enumerate(){
+  writeln!(s,
+   "  %next{field} = extractvalue {output_ty} %result, {index}"
+  ).unwrap();
+  llvm_store_bytes(&mut s,shape,&format!("%next{field}"),
+   &format!("%stateout{field}"),&format!("state{field}"))?;
+  index+=1;
+ }
+ s.push_str(
+  "  ret i32 0\ninvalid:\n  ret i32 1\nnative_error:\n  ret i32 2\n}\n"
+ );
  Ok(s)
 }
 fn guest_source(
