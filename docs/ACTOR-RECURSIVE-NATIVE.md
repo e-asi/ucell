@@ -33,7 +33,9 @@ ucellc actor-nested-llvm-build examples/actor/recursive-native-transaction.cer I
 ### 暂未开放的能力
 
 - 已支持类型化简单赋值 `state.field = value`，并将新状态和回复作为一个私有多输出结果暂存、验证后交给 GuestV1 输出。**尚未实现 Host 中的持久化提交/完整回滚、复杂副作用恢复或分布式状态事务**；对 `+=` 等复合状态更新仍明确拒绝。
-- Actor Handler 算术、原生 `while`、潜在递归 helper 调用：在引入可恢复错误返回、调度预算检查/安全点之前，这些行为可能导致进程级 LLVM trap 或让一个 Actor 长时间占用调度线程，**因此现在拒绝**。一般同步函数的递归数值/循环后端不受影响。
+- **已新增受检整数运算及有预算的原生 `while`**：Actor 私有 LLVM 返回结构以 `i1` 成功状态开头，overflow、除零、`i64::MIN/-1`、非法嵌套标签、非穷尽陷阱及预算耗尽统一转为失败返回，避免 `llvm.trap()` 终止 Actor Host。C 指针桥检查状态码后，才把回复和全部新状态值写入暂存缓冲区；Guest 对失败不发布状态。这是一种可恢复失败，不是捕捉任意 CPU 崩溃或外部副作用。
+- **执行预算不是完整抢占式调度**：Guest 为每次 Handler 调用创建独立的 `u64` 预算（当前固定 16,384 单位）；LLVM 在*每个 MIR 基本块*的 Phi 后、普通指令前消耗一单位，循环回边再次经过入口也会消耗预算。耗尽后以失败状态结束整个调用，**当前不能暂停/恢复续体，也不能保证每单位墙钟时间相同**。极大基本块受静态 LLVM 指令/字节大小上限约束。后续仍需可恢复 `yield`、公平队列和线程取消机制。
+- 任意外部 helper 调用、`async/await`、外部 I/O 副作用和跨 CodeImage 动态符号调用仍拒绝，直到有严格的安全点/取消/版本 pin 规则。
 - `async/await`、Actor spawn 初始化参数、用户自定义升级块、跨 CodeImage ABI、原生 DLL/SO 卸载/长调用隔离和分布式事件。
 - **签名 ARB**：本命令生成的目录只是未签名的原生工程；目前 `actor-arb-sign` 的既有 sync/hybrid/async profile 不能为此新 profile 签名，必须增加打包器对递归类型目录的强制签名及装载端检查才能提供可信热更新。
 
@@ -41,8 +43,16 @@ ucellc actor-nested-llvm-build examples/actor/recursive-native-transaction.cer I
 
 `examples/actor/recursive-native-transaction.cer` 展示 `Save`（条件分支中状态和回复分流）、`Clear`（清空嵌套状态）和 `Toggle`（unit 返回但状态改变）。一次原生执行只产生一个多值结果，避免多次执行 Handler 造成重复工作或副作用。
 
+### 本轮受检运算和执行预算
+
+```text
+ucellc actor-nested-llvm-generate examples/actor/recursive-native-budgeted.cer Counter 1 ./out
+```
+
+`examples/actor/recursive-native-budgeted.cer` 展示 `state.step+=1`、条件短路/循环回边、`state.latest=Some(Ok(...))`、`break/continue`，以及 `Divide` 的除零可恢复失败。失败时 LLVM 原生函数返回 `{ i1=false, ... }`，C 桥返回内部非零状态，GuestV1 返回失败且保留传入的旧 Actor 状态；成功时才解码并提交整个下一状态/回复。这段调用预算目前按基本块次数计，不是实际指令计数，也不是可续跑抢占。
+
 ### 设计取舍
 
 现有 `ucell-schema` 表示和 `ucell-wire` 协议不需要直接扩展为新的通用 ADT tag；递归类型通过精确描述符绑定 Bytes，在每个状态与消息边界校验。编译器内部仍使用递归 LLVM 数组 SSA，不允许将这些数组视为稳定的跨 DLL、跨版本或跨平台 ABI。
 
-**验收状态：SRC only。** 已新增源码和回归测试用例，但没有运行 cargo check / tests / LLVM verifier / clang / 原生 GuestV1 调用，也没有 Linux/Windows 真机测量。编译通过、运行正确、热更新安全仍需后期验收。
+**验收状态：SRC only。** 本轮的 Actor 恢复路径和 fuel loop 路径仍未通过 LLVM verifier 或原生 Guest 调用，不要作为生产隔离/抢占机制使用。 已新增源码和回归测试用例，但没有运行 cargo check / tests / LLVM verifier / clang / 原生 GuestV1 调用，也没有 Linux/Windows 真机测量。编译通过、运行正确、热更新安全仍需后期验收。
