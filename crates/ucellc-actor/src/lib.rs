@@ -49,6 +49,8 @@ fn literal(expr:&Expr,kind:Scalar)->Result<(String,Value)>{
   (Scalar::I64,Expr::Integer(n))=>Ok((format!("{n}i64"),Value::I64(*n))),
   (Scalar::U64,Expr::Integer(n)) if *n>=0=>
    Ok((format!("{n}u64"),Value::U64(*n as u64))),
+  (Scalar::U64,Expr::UnsignedInteger(n))=>
+   Ok((format!("{n}u64"),Value::U64(*n))),
   (Scalar::Bool,Expr::Boolean(n))=>Ok((n.to_string(),Value::Bool(*n))),
   (Scalar::I64,Expr::Unary{operator,operand}) if operator=="-"=>{
    if let Expr::Integer(n)=operand.as_ref(){
@@ -103,6 +105,7 @@ impl<'a> Generator<'a>{
  fn expression(&self,expr:&Expr)->Result<(String,Scalar)>{
   match expr{
    Expr::Integer(n)=>Ok((format!("{n}i64"),Scalar::I64)),
+   Expr::UnsignedInteger(n)=>Ok((format!("{n}u64"),Scalar::U64)),
    Expr::Boolean(n)=>Ok((n.to_string(),Scalar::Bool)),
    Expr::Variable(_)|Expr::Field{..}=>self.place(expr),
    Expr::Group(inner)=>{
