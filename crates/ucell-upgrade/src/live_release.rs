@@ -317,6 +317,36 @@ mod tests{
         runtime.shutdown();
     }
     #[test]
+    fn healthy_commit_rejects_unrebound_old_actor_handler_without_resuming(){
+        let registry=Arc::new(CodeRegistry::new(image(1),3).unwrap());
+        let manager=coordinator(Arc::clone(&registry));
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let route=VersionedActorRoute::spawn(
+            &runtime,3,registry.pin(1).unwrap(),
+            |_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        let state=cell();
+        let mut session=PausedReleaseSession::begin(
+            &manager,&[(route.actor(),&state)],schema(2),4096
+        ).unwrap();
+        session.migrate_and_activate().unwrap();
+        assert_eq!(
+            session.finish_healthy_with_routes(&[&route],&registry),
+            Err(LiveReleaseError::Route(ActorRouteError::WrongTargetRelease))
+        );
+        assert!(route.actor().is_paused());
+        assert_eq!(manager.phase(),ReleasePhase::Migrating);
+        assert_eq!(state.version(),2);
+        assert_eq!(registry.active_ticket().0,2);
+        let paused=session.rollback_unhealthy().unwrap();
+        assert_eq!(state.version(),1);
+        assert_eq!(registry.active_ticket().0,1);
+        assert_eq!(verify_paused_routes(&paused,&[&route],&registry),Ok(()));
+        assert!(matches!(paused.resume_all(),Ok(1)));
+        assert!(route.actor().try_send(2).is_ok());
+        runtime.shutdown();
+    }
+    #[test]
     fn full_release_session_rebinds_handler_before_healthy_resume(){
         let registry=Arc::new(CodeRegistry::new(image(1),3).unwrap());
         let manager=coordinator(Arc::clone(&registry));
