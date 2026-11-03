@@ -14,6 +14,7 @@ use ucellc_mir::sum_layout::Value;
 use ucellc_parser::Program;
 use ucell_scheduler::SchedulerHandle;
 use crate::{Completed,Fault,Poll,Task};
+use crate::native::{NativeFrame,NativeTask,NativeEntrypoint};
 
 fn invalid(text:impl Into<String>)->Fault{Fault::InvalidValue(text.into())}
 #[derive(Clone)]
@@ -50,12 +51,13 @@ impl ActorPlan{
   ucellc_llvm::nested_resume_llvm::emit_function(f)
    .map_err(|e|Fault::InvalidPlan(e.0))
  }
- /// The caller supplies its monotonic Actor state revision. It must be
- /// advanced by the Host when any state mutation/upgrade publishes.
- pub fn start(
-  &self,code:Arc<CodeImage>,state:&WireValue,revision:u64,
-  handler_id:u32,args:&[Value]
- )->Result<ActorInvocation,Fault>{
+ /// Shared parameter admission, reused by interpreted and native
+ /// stackless execution. Both engines receive the EXACT SAME typed
+ /// Actor state/Handler values and private register ordering.
+ fn prepare(
+  &self,code:&CodeImage,state:&WireValue,handler_id:u32,
+  args:&[Value]
+ )->Result<(Arc<Function>,WireValue,Vec<Value>),Fault>{
   if code.state_schema!=self.contract.version{
    return Err(Fault::InvalidPlan("CodeImage state schema version differs".into()));
   }
@@ -78,15 +80,42 @@ impl ActorPlan{
     .map_err(|e|invalid(e.0))?);
   }
   for (arg,field) in args.iter().zip(&handler.arguments){
-   // Strict type check even when two recursive shapes share the
-   // same native layout size or tag byte.
    encode_typed(&field.shape,arg).map_err(|e|invalid(e.0))?;
    parameters.push(arg.clone());
   }
   let f=Arc::clone(self.functions.get(&handler_id)
    .ok_or_else(||invalid("missing Handler executable"))?);
+  Ok((f,normalized,parameters))
+ }
+ /// Start an interpreted, resumable recursive SSA Actor invocation.
+ pub fn start(
+  &self,code:Arc<CodeImage>,state:&WireValue,revision:u64,
+  handler_id:u32,args:&[Value]
+ )->Result<ActorInvocation,Fault>{
+  let (f,normalized,parameters)=self.prepare(&code,state,handler_id,args)?;
   let task=Task::new(code,f,&self.symbols,&parameters)?;
   Ok(ActorInvocation{
+   task,contract:Arc::clone(&self.contract),
+   handler_id,revision,original:normalized,
+  })
+ }
+ /// Construct a true native stackless invocation for the same typed
+ /// Handler MIR. The native step pointer MUST belong to the code image
+ /// and correspond to native_machine(handler_id). Keeping an Arc alone
+ /// does not authenticate an arbitrary symbol.
+ ///
+ /// # Safety
+ /// Caller must resolve the exact signature-matched native entrypoint
+ /// from the SAME pinned CodeImage and validate its signed metadata.
+ pub unsafe fn start_native(
+  &self,code:Arc<CodeImage>,state:&WireValue,revision:u64,
+  handler_id:u32,args:&[Value],entry:NativeEntrypoint
+ )->Result<NativeActorInvocation,Fault>{
+  let (f,normalized,parameters)=self.prepare(&code,state,handler_id,args)?;
+  let frame=NativeFrame::new(code,&f,&self.symbols,&parameters)?;
+  // Safety: caller establishes the symbol/image binding documented above.
+  let task=unsafe{NativeTask::new(frame,entry)};
+  Ok(NativeActorInvocation{
    task,contract:Arc::clone(&self.contract),
    handler_id,revision,original:normalized,
   })
