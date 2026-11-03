@@ -176,6 +176,8 @@ pub struct NativeTask{
  cancelled:AtomicBool,
  finished:AtomicBool,
  admitted:AtomicBool,
+ park_requested:AtomicBool,
+ parked:AtomicBool,
 }
 impl NativeTask{
  /// # Safety
@@ -188,6 +190,7 @@ impl NativeTask{
    inner:Mutex::new(frame),entry,
    result:Mutex::new(None),cancelled:AtomicBool::new(false),
    finished:AtomicBool::new(false),admitted:AtomicBool::new(false),
+   park_requested:AtomicBool::new(false),parked:AtomicBool::new(false),
   })
  }
  pub fn enqueue(self:&Arc<Self>,scheduler:&SchedulerHandle)->bool{
@@ -204,6 +207,28 @@ impl NativeTask{
  }
  pub fn cancel(&self){self.cancelled.store(true,Ordering::Release);}
  pub fn is_finished(&self)->bool{self.finished.load(Ordering::Acquire)}
+ /// Request scheduler detachment at the next yielded native step.
+ pub fn request_park(&self)->bool{
+  if self.finished.load(Ordering::Acquire){return false;}
+  self.park_requested.store(true,Ordering::Release);true
+ }
+ pub fn is_parked(&self)->bool{self.parked.load(Ordering::Acquire)}
+ /// Export a live CodeImage-pinned frame exactly once. An exported
+ /// native frame is never also allowed to resume in the original Task.
+ pub fn take_parked_checkpoint(&self)->Result<Vec<u8>,Fault>{
+  let mut frame=self.inner.lock().unwrap_or_else(|p|p.into_inner());
+  if !self.parked.load(Ordering::Acquire)||
+     self.finished.load(Ordering::Acquire){
+   return Err(Fault::InvalidPlan(
+    "NativeTask is not a parked unfinished continuation".into()
+   ));
+  }
+  let bytes=frame.checkpoint()?;
+  frame.terminal=true;
+  self.parked.store(false,Ordering::Release);
+  self.finished.store(true,Ordering::Release);
+  Ok(bytes)
+ }
  pub fn take_result(&self)->Option<crate::Poll>{
   self.result.lock().unwrap_or_else(|p|p.into_inner()).take()
  }
@@ -227,12 +252,21 @@ impl Runnable for NativeTask{
    self.finished.store(true,Ordering::Release);
    return false;
   }
+  if self.park_requested.load(Ordering::Acquire){
+   self.parked.store(true,Ordering::Release);
+   return false;
+  }
   // Safety: NativeTask::new is unsafe and pins the image for lifetime.
   let result=unsafe{frame.resume_with(
    self.entry,budget.min(u32::MAX as usize) as u32
   )};
   match result{
-   Ok(crate::Poll::Yielded)=>true,
+   Ok(crate::Poll::Yielded)=>{
+    if self.park_requested.load(Ordering::Acquire){
+     self.parked.store(true,Ordering::Release);
+     false
+    }else{true}
+   },
    Ok(value)=>{
     *self.result.lock().unwrap_or_else(|p|p.into_inner())=Some(value);
     self.finished.store(true,Ordering::Release);false
