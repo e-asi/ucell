@@ -13,12 +13,15 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 ///
 /// A second panicking payload is intentionally leaked rather than
 /// letting the third unwind escape the runtime maintenance thread.
-fn dispose_retired_image(image:Arc<CodeImage>){
-    if let Err(payload)=catch_unwind(AssertUnwindSafe(||drop(image))){
+fn isolate_native_drop<F:FnOnce()>(dispose:F){
+    if let Err(payload)=catch_unwind(AssertUnwindSafe(dispose)){
         if let Err(nested)=catch_unwind(AssertUnwindSafe(||drop(payload))){
             std::mem::forget(nested);
         }
     }
+}
+fn dispose_retired_image(image:Arc<CodeImage>){
+    isolate_native_drop(||drop(image));
 }
 pub struct CodeImage {
     pub version: u64,
@@ -159,7 +162,9 @@ impl CodeRegistry {
         self.try_stage(image).map_err(|(error,rejected)|{
             // try_stage released its registry lock before user-provided
             // keepalive / native destructor code is allowed to run.
-            drop(rejected);
+            // Rejected native images may own DLL/FFI teardown hooks.
+            // A panic here must not escape the registry admission API.
+            isolate_native_drop(||drop(rejected));
             error
         })
     }
@@ -291,6 +296,32 @@ mod tests {
         assert_eq!(destroyed.load(Ordering::SeqCst),3,
             "a panicking native Drop must not strand later image cleanup");
         assert_eq!(registry.reclaim(),Vec::<u64>::new());
+    }
+    #[test]
+    fn stage_rejection_contains_panicking_native_destructor(){
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        struct PanicOnDrop(Arc<AtomicUsize>);
+        impl Drop for PanicOnDrop{
+            fn drop(&mut self){
+                self.0.fetch_add(1,Ordering::SeqCst);
+                panic!("rejected native image unload");
+            }
+        }
+        let calls=Arc::new(AtomicUsize::new(0));
+        let registry=CodeRegistry::new(image(1),2).unwrap();
+        // A duplicate version is refused without retaining the image.
+        assert_eq!(registry.stage(CodeImage::new(
+            1,[8;32],1,PanicOnDrop(Arc::clone(&calls))
+        )),Err(RegistryError::Duplicate));
+        assert_eq!(calls.load(Ordering::SeqCst),1);
+        assert_eq!(registry.active_ticket(),(1,0));
+        // A full staging limit must also contain an untrusted Drop.
+        registry.stage(image(2)).unwrap();
+        assert_eq!(registry.stage(CodeImage::new(
+            3,[3;32],1,PanicOnDrop(Arc::clone(&calls))
+        )),Err(RegistryError::RetentionLimit));
+        assert_eq!(calls.load(Ordering::SeqCst),2);
+        assert_eq!(registry.versions(),vec![1,2]);
     }
     #[test]
     fn retire_if_unpinned_reports_success_even_if_native_drop_panics(){
