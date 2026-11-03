@@ -4,7 +4,7 @@
 //! Each checked extract dynamically proves the selected variant before
 //! reading any payload bytes. Unsupported nested sizes fail closed.
 use std::collections::HashMap;
-use ucellc_mir::nested::{self,Function,Signature,Op,Exit,Reg};
+use ucellc_mir::nested::{self,Function,Signature,Op,Exit,Reg,Binary,Unary};
 use ucellc_mir::sum_layout::{ValueShape,Value,SumVariant};
 use ucellc_parser::Program;
 use super::{CodegenError,Result,fail,symbol};
@@ -186,6 +186,51 @@ impl Writer{
   }
   Ok(())
  }
+ /// Checked integer arithmetic produces exactly one SSA value and
+ /// traps on signed/unsigned overflow, without exposing poison.
+ fn checked_arithmetic(&mut self,operation:&str,dest:Reg,
+  left:&str,right:&str){
+  let pair=self.temp();
+  self.line(format!(
+   "{pair} = call {{ i64, i1 }} @llvm.{operation}.with.overflow.i64(i64 {left}, i64 {right})"
+  ));
+  self.line(format!(
+   "{} = extractvalue {{ i64, i1 }} {pair}, 0",reg(dest)
+  ));
+  let overflow=self.temp();
+  self.line(format!("{overflow} = extractvalue {{ i64, i1 }} {pair}, 1"));
+  let safe=self.temp();
+  self.line(format!("{safe} = xor i1 {overflow}, true"));
+  self.check_false_traps(&safe);
+ }
+ fn integer_division(&mut self,dest:Reg,left:Reg,right:Reg,
+  signed:bool,remainder:bool){
+  let nonzero=self.temp();
+  self.line(format!("{nonzero} = icmp ne i64 {}, 0",reg(right)));
+  self.check_false_traps(&nonzero);
+  if signed{
+   let min=self.temp();
+   self.line(format!(
+    "{min} = icmp eq i64 {}, -9223372036854775808",reg(left)
+   ));
+   let minus_one=self.temp();
+   self.line(format!(
+    "{minus_one} = icmp eq i64 {}, -1",reg(right)
+   ));
+   let overflow=self.temp();
+   self.line(format!("{overflow} = and i1 {min}, {minus_one}"));
+   let safe=self.temp();
+   self.line(format!("{safe} = xor i1 {overflow}, true"));
+   self.check_false_traps(&safe);
+  }
+  let opcode=match (signed,remainder){
+   (true,false)=>"sdiv",(false,false)=>"udiv",
+   (true,true)=>"srem",(false,true)=>"urem",
+  };
+  self.line(format!(
+   "{} = {opcode} i64 {}, {}",reg(dest),reg(left),reg(right)
+  ));
+ }
  fn operation(&mut self,f:&Function,op:&Op,all:&HashMap<String,Signature>)
  ->Result<()>{
   let kind=|r:Reg|f.kinds.get(r.0).ok_or_else(||
@@ -227,6 +272,50 @@ impl Writer{
      "{} = icmp eq {lhs} {}, {}",reg(*dest),reg(*left),reg(*right)
     ));
    }
+   Op::Binary{dest,op,left,right}=>{
+    let source=kind(*left)?;
+    let signed=source==&ValueShape::I64;
+    let prefix=if signed{"s"}else{"u"};
+    match op{
+     Binary::Add|Binary::Subtract|Binary::Multiply=>{
+      let operation=match op{
+       Binary::Add=>"add",Binary::Subtract=>"sub",
+       Binary::Multiply=>"mul",_=>unreachable!()
+      };
+      self.checked_arithmetic(&format!("{prefix}{operation}"),
+       *dest,&reg(*left),&reg(*right));
+     }
+     Binary::Divide|Binary::Remainder=>{
+      self.integer_division(*dest,*left,*right,signed,
+       *op==Binary::Remainder);
+     }
+     Binary::Less|Binary::LessEqual|Binary::Greater|Binary::GreaterEqual=>{
+      let compare=match op{
+       Binary::Less=>"lt",Binary::LessEqual=>"le",
+       Binary::Greater=>"gt",Binary::GreaterEqual=>"ge",
+       _=>unreachable!()
+      };
+      self.line(format!(
+       "{} = icmp {prefix}{compare} i64 {}, {}",
+       reg(*dest),reg(*left),reg(*right)
+      ));
+     }
+     Binary::NotEqual=>{
+      self.line(format!(
+       "{} = icmp ne {} {}, {}",reg(*dest),ty(source)?,
+       reg(*left),reg(*right)
+      ));
+     }
+    }
+   }
+   Op::Unary{dest,op,value}=>match op{
+    Unary::Neg=>self.checked_arithmetic(
+     "ssub",*dest,"0",&reg(*value)
+    ),
+    Unary::Not=>self.line(format!(
+     "{} = xor i1 {}, true",reg(*dest),reg(*value)
+    )),
+   },
    Op::Call{name,args,..}|Op::CallUnit{name,args}=>{
     let sig=all.get(name).ok_or_else(||
      CodegenError("missing native recursive call signature".into())
@@ -319,6 +408,12 @@ pub fn emit_ir(program:&Program)->Result<String>{
  let mut out=vec![
   "; ucell recursive tagged value AOT, private intra-image byte-array ABI".into(),
   "declare void @llvm.trap()".into(),
+  "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64,i64)".into(),
+  "declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64,i64)".into(),
+  "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64,i64)".into(),
+  "declare { i64, i1 } @llvm.usub.with.overflow.i64(i64,i64)".into(),
+  "declare { i64, i1 } @llvm.smul.with.overflow.i64(i64,i64)".into(),
+  "declare { i64, i1 } @llvm.umul.with.overflow.i64(i64,i64)".into(),
  ];
  for f in &functions{
   out.push(Writer::new().function(f,&all)?);
