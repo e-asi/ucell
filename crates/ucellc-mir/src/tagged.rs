@@ -1126,6 +1126,23 @@ fn verify_payload_tags(function:&FunctionMir)->Result<()>{
   }
   common
  };
+ // A sum-valued Phi may inherit a proven variant only when EVERY
+ // real incoming edge proves the same tag for its own source register.
+ // Looking up a predecessor's block-wide facts is insufficient: the
+ // CFG may split into distinct successor edges with different proofs.
+ let phi_tag=|dest:usize,sources:&[(Block,Reg)],
+  edges:&[Vec<(usize,Facts)>]|->Option<u8>{
+  let mut common=None;
+  for (pred,source) in sources{
+   let incoming=edges.get(pred.0)?.iter()
+    .find(|(target,_)|*target==dest)?.1.get(source).copied()?;
+   if common.is_some_and(|previous|previous!=incoming){
+    return None;
+   }
+   common=Some(incoming);
+  }
+  common
+ };
  // Dataflow starts with zero trusted facts and may only admit facts
  // consistent across all observed incoming paths. A bounded iteration
  // count protects compiler availability from pathological user CFGs.
@@ -1141,13 +1158,21 @@ fn verify_payload_tags(function:&FunctionMir)->Result<()>{
     intersection(index,&outgoing)
    };
    for operation in &block.operations{
-    if let Op::Make{dest,sum,variant,..}=operation{
-     let tag=variant.tag(*sum).ok_or_else(||
-      Error("invalid constructed variant tag".into()))?;
-     known.insert(*dest,tag);
+    match operation{
+     Op::Make{dest,sum,variant,..}=>{
+      let tag=variant.tag(*sum).ok_or_else(||
+       Error("invalid constructed variant tag".into()))?;
+      known.insert(*dest,tag);
+     }
+     Op::Phi{dest,sources} if matches!(
+      function.kinds.get(dest.0),Some(Kind::Sum(_))
+     )=>{
+      if let Some(tag)=phi_tag(index,sources,&outgoing){
+       known.insert(*dest,tag);
+      }
+     }
+     _=>{}
     }
-    // Do not guess the tag of a sum Phi: its predecessor sources
-    // may carry different variants on different iterations.
    }
    match block.exit.as_ref().ok_or_else(||
     Error("unterminated tagged CFG in payload verifier".into())
@@ -1190,6 +1215,13 @@ fn verify_payload_tags(function:&FunctionMir)->Result<()>{
      let tag=variant.tag(*sum).ok_or_else(||
       Error("invalid constructed variant tag".into()))?;
      known.insert(*dest,tag);
+    }
+    Op::Phi{dest,sources} if matches!(
+     function.kinds.get(dest.0),Some(Kind::Sum(_))
+    )=>{
+     if let Some(tag)=phi_tag(index,sources,&outgoing){
+      known.insert(*dest,tag);
+     }
     }
     Op::Payload{source,variant,..}=>{
      let Some(Kind::Sum(sum))=function.kinds.get(source.0) else{
@@ -1363,6 +1395,52 @@ pub fn verify(function:&FunctionMir,signatures:&HashMap<String,Signature>)->Resu
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn sum_phi_inherits_tag_when_every_incoming_edge_proves_same_variant(){
+  let sum=Sum::Option(Scalar::I64);
+  let signature=Signature{
+   parameters:vec![Kind::Scalar(Scalar::Bool)],
+   result:Kind::Scalar(Scalar::I64),
+  };
+  let mut signatures=HashMap::new();
+  signatures.insert("main".into(),signature.clone());
+  let function=FunctionMir{
+   name:"main".into(),signature,
+   kinds:vec![
+    Kind::Scalar(Scalar::Bool),Kind::Scalar(Scalar::I64),
+    Kind::Sum(sum),Kind::Scalar(Scalar::I64),Kind::Sum(sum),
+    Kind::Sum(sum),Kind::Scalar(Scalar::I64),
+   ],
+   parameters:vec![Reg(0)],
+   blocks:vec![
+    BasicBlock{operations:vec![],
+     exit:Some(Exit::Branch{cond:Reg(0),yes:Block(1),no:Block(2)})},
+    BasicBlock{operations:vec![
+     Op::ConstI64{dest:Reg(1),value:3},
+     Op::Make{dest:Reg(2),sum,variant:Variant::Some,
+      payload:Some(Reg(1))},
+    ],exit:Some(Exit::Jump(Block(3)))},
+    BasicBlock{operations:vec![
+     Op::ConstI64{dest:Reg(3),value:4},
+     Op::Make{dest:Reg(4),sum,variant:Variant::Some,
+      payload:Some(Reg(3))},
+    ],exit:Some(Exit::Jump(Block(3)))},
+    BasicBlock{operations:vec![
+     Op::Phi{dest:Reg(5),sources:vec![
+      (Block(1),Reg(2)),(Block(2),Reg(4))
+     ]},
+     Op::Payload{dest:Reg(6),source:Reg(5),variant:Variant::Some},
+    ],exit:Some(Exit::Return(Reg(6)))},
+   ],
+  };
+  assert!(verify(&function,&signatures).is_ok());
+  // A single None predecessor invalidates the all-path Some proof.
+  let mut mixed=function.clone();
+  mixed.blocks[2].operations[1]=Op::Make{
+   dest:Reg(4),sum,variant:Variant::None,payload:None,
+  };
+  assert!(verify(&mixed,&signatures).is_err());
+ }
  #[test]
  fn verifier_rejects_oversized_instruction_stream_before_cfg_analysis(){
   let signature=Signature{
