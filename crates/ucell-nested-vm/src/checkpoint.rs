@@ -279,6 +279,7 @@ impl NativeFrame{
    return Err(invalid("native continuation header requires little endian"));
   }
   if body[..8]!=FRAME_MAGIC.to_le_bytes()||
+     body[20..24]!=code.state_schema.to_le_bytes()||
      body[24..32]!=code.version.to_le_bytes()||
      body[32..64]!=code.release_id||
      body[64..96]!=layout.fingerprint{
