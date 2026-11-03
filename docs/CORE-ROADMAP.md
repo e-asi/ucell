@@ -32,7 +32,7 @@
 - [x] HIR 基础类型检查、模式匹配穷尽性、所有权/effect 早期诊断
 - [x] 本次：非 unit 函数全路径 return 证明，checked 2/8/10/16 进制常量及坏字面量拒绝
 - [~] 函数级泛型：已提交 `fn id<T>(x:T)->T` 解析、闭世界 i64/u64/bool 类型实参推断、最多 256 份原生单态化函数、HIR/MIR/LLVM 贯通（源码未验收）；仍待泛型约束/trait、聚合类型与显式类型参数
-- [~] `Option<T>` / `Result<T,E>` / 后缀 `?`：受限同步 Typed Tagged MIR/LLVM 已支持浅层 Sum 参数、显式类型局部变量和 `?` 早返回；SSA 验证拒绝未定义及跨分支值；**本轮新增同一 LLVM image 内标量 i64/u64/bool 和浅层 Sum 函数混合返回/调用 ABI**，涵盖本地函数与静态多文件公开函数。**尚未编译/执行验收**。无返回值混合调用、泛型 Sum、嵌套 Sum、模式解构、跨独立代码版本/FFI、Actor/async、所有权/析构仍待做。
+- [~] `Option<T>` / `Result<T,E>` / 后缀 `?`：受限同步 Typed Tagged MIR/LLVM 已支持浅层 Sum 参数、显式类型局部变量和 `?` 早返回；SSA 验证拒绝未定义及跨分支值；**本轮新增同一 LLVM image 内标量 i64/u64/bool 和浅层 Sum 函数混合返回/调用 ABI**，涵盖本地函数与静态多文件公开函数。**尚未编译/执行验收**。**同步 unit 函数与 shallow Sum / 标量在同一 LLVM image 内的混合调用已增加源码实现**（`CallUnit`/`ReturnUnit`、`call void`/`ret void`、unit main；未执行）；泛型 Sum、嵌套 Sum、跨独立代码版本/FFI、Actor/async、所有权/析构仍待做。
 - [~] module/import：已提交同步标量模块的安全本地 DAG 解析、pub 可见性、跨文件符号改名和 `ucellc check-project / emit-project-llvm / build-project`（源码未验收）；Actor 跨模块、结构体、增量编译和版本化 ABI 待做
 - [ ] 借用/生命周期/跨 await 的严格所有权验证（当前仍是保守 AST 扫描）
 - [ ] 完整控制流 MIR、异常和错误返回、类型特化与 LLVM 原生代码生成
