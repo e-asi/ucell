@@ -1,0 +1,33 @@
+module examples.tagged_generic_sums;
+
+// Closed-world, source-only native specialization example.
+// T/E are independently instantiated as concrete i64/u64/bool;
+// Option and Result keep their explicit tags and native payloads.
+fn box_value<T:Integer>(value:T)->Option<T> {
+    return Some(value);
+}
+
+fn forward<T>(value:Option<T>)->Option<T> {
+    return value;
+}
+
+fn preserve<T,E>(value:Result<T,E>)->Result<T,E> {
+    return value;
+}
+
+fn main()->Result<u64,bool> {
+    let original:Option<u64>=box_value(18446744073709551615);
+    let retained:Option<u64>=forward(original);
+    let checked:Result<u64,bool>=preserve(Ok(7));
+    // These are different concrete instantiations and do not
+    // use a type-erased runtime generic dictionary.
+    match retained {
+        Some(value)=>{
+            let result:Result<u64,bool>=preserve(Ok(value));
+            return result;
+        },
+        None=>{
+            return checked;
+        }
+    }
+}
