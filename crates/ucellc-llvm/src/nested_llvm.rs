@@ -428,6 +428,58 @@ mod tests{
   assert!(ir.contains("call void @ucell_main()"),"{ir}");
  }
  #[test]
+ fn native_phi_uses_actual_predecessor_tail_after_tag_safety_split(){
+  use ucellc_mir::nested::{BasicBlock,Block,Reg};
+  let sum=ValueShape::Option(Box::new(ValueShape::Result(
+   Box::new(ValueShape::U64),Box::new(ValueShape::Bool)
+  )));
+  let signature=Signature{
+   parameters:vec![sum.clone(),ValueShape::Bool],
+   result:Some(ValueShape::U64),
+  };
+  let f=Function{
+   name:"phi_tail".into(),signature:signature.clone(),
+   parameters:vec![Reg(0),Reg(1)],
+   kinds:vec![sum,ValueShape::Bool,ValueShape::Bool,
+     ValueShape::U64,ValueShape::U64,ValueShape::U64,ValueShape::Bool],
+   blocks:vec![
+    BasicBlock{operations:vec![Op::Test{
+     dest:Reg(2),source:Reg(0),variant:SumVariant::Some,
+    }],exit:Some(Exit::Branch{condition:Reg(1),yes:Block(1),no:Block(2)})},
+    BasicBlock{operations:vec![
+     Op::Test{dest:Reg(6),source:Reg(0),variant:SumVariant::Some},
+     Op::Const{dest:Reg(3),value:Value::U64(11)},
+    ],exit:Some(Exit::Jump(Block(3)))},
+    BasicBlock{operations:vec![
+     Op::Const{dest:Reg(4),value:Value::U64(22)},
+    ],exit:Some(Exit::Jump(Block(3)))},
+    BasicBlock{operations:vec![
+     Op::Phi{dest:Reg(5),sources:vec![
+      (Block(1),Reg(3)),(Block(2),Reg(4))
+     ]},
+    ],exit:Some(Exit::Return(Reg(5)))},
+   ]
+  };
+  let mut all=HashMap::new();
+  all.insert("phi_tail".into(),signature);
+  nested::verify(&f,&all).unwrap();
+  let ir=Writer::new().function(&f,&all).unwrap();
+  assert!(ir.contains("phi i64 [ %r3, %nestedok"),"{ir}");
+  assert!(ir.contains("[ %r4, %bb2 ]"),"{ir}");
+  assert!(!ir.contains("__nested_tail_"),"{ir}");
+ }
+ #[test]
+ fn same_size_but_different_sum_shapes_cannot_cross_typed_calls(){
+  let source=
+   "fn accept(x:Option<u64>)->Option<u64>{return x;} \
+    fn main()->Option<Result<u64,bool>>{ \
+     let mismatched:Result<u64,bool>=Ok(7); \
+     let result:Option<u64>=accept(mismatched);return None();}";
+  let parsed=parse(source).unwrap();
+  let result=emit_ir(&parsed);
+  assert!(result.is_err(),"semantic type equality must survive array ABI erasure");
+ }
+ #[test]
  fn native_codegen_rejects_nonexhaustive_nested_match_and_wrong_payloads(){
   for source in [
    "fn main()->Option<Result<u64,bool>>{return Some(Ok(false));}",
