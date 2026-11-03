@@ -380,6 +380,73 @@ mod tests{
   assert!(small.tag_of(SumVariant::Err).is_err());
  }
  #[test]
+ fn nested_cer_constructor_is_lowered_into_canonical_typed_bytes(){
+  use ucellc_parser::{parse,Item,Statement};
+  let source=
+   "fn main()->Option<Result<u64,bool>>{ \
+     return Some(Ok(18446744073709551615));}";
+  let parsed=parse(source).unwrap();
+  let Item::Function(f)=&parsed.items[0] else{panic!("expected function");};
+  let Statement::Return(Some(expr))=&f.body[0] else{
+   panic!("expected return expression");
+  };
+  let ty=f.output.as_ref().unwrap();
+  let (descriptor,bytes)=constant_expr(ty,expr).unwrap();
+  let shape=ValueShape::parse(ty).unwrap();
+  assert_eq!(descriptor,shape.descriptor().unwrap());
+  assert_eq!(shape.decode_with_descriptor(&descriptor,&bytes).unwrap(),
+   Value::Some(Box::new(Value::Ok(Box::new(Value::U64(u64::MAX))))));
+  assert_eq!(bytes[0],1);
+  assert_eq!(bytes[8],0);
+  assert_eq!(&bytes[16..24],&u64::MAX.to_le_bytes());
+ }
+ #[test]
+ fn nested_cer_constant_type_mismatches_and_dynamic_values_are_rejected(){
+  use ucellc_parser::{parse,Item,Statement};
+  let cases=[
+   ("Option<Result<u64,bool>>","Some(Ok(false))"),
+   ("Option<Result<u64,bool>>","Some(Some(7))"),
+   ("Result<u64,Option<bool>>","Err(Some(3))"),
+   ("Option<i64>","Some(unknown)"),
+   ("Option<i64>","Some(1+2)"),
+   ("Option<i64>","Some(1,2)"),
+   ("Option<Result<u64,bool>>","Ok(7)"),
+   ("u64","-1"),
+   ("bool","1"),
+  ];
+  for (ty,value) in cases{
+   let source=format!("fn main()->{ty}{{return {value};}}");
+   let parsed=parse(&source).unwrap();
+   let Item::Function(f)=&parsed.items[0] else{panic!("function");};
+   let Statement::Return(Some(expr))=&f.body[0] else{
+    panic!("return expression");
+   };
+   assert!(constant_expr(f.output.as_ref().unwrap(),expr).is_err(),
+    "{source}");
+  }
+ }
+ #[test]
+ fn signed_minimum_and_nested_none_constants_preserve_exact_shape(){
+  use ucellc_parser::{parse,Item,Statement};
+  for (ty,expression,expected) in [
+   ("i64","-9223372036854775808",Value::I64(i64::MIN)),
+   ("Option<Result<u64,bool>>","None()",Value::None),
+   ("Option<Result<u64,bool>>","Some(Err(true))",
+    Value::Some(Box::new(Value::Err(Box::new(Value::Bool(true)))))),
+   ("Result<u64,Option<bool>>","Err(None())",
+    Value::Err(Box::new(Value::None))),
+  ]{
+   let parsed=parse(&format!("fn main()->{ty}{{return {expression};}}")).unwrap();
+   let Item::Function(f)=&parsed.items[0] else{panic!("function");};
+   let Statement::Return(Some(expr))=&f.body[0] else{
+    panic!("return expression");
+   };
+   let ty=f.output.as_ref().unwrap();
+   let (_,bytes)=constant_expr(ty,expr).unwrap();
+   assert_eq!(ValueShape::parse(ty).unwrap().decode(&bytes).unwrap(),expected);
+  }
+ }
+ #[test]
  fn nested_result_option_roundtrip_preserves_all_tags_and_scalar_bits(){
   let shape=ValueShape::parse(&ty("Option",vec![
    ty("Result",vec![
