@@ -95,13 +95,27 @@ impl Parser{
    self.advance();Ok(n)
   }else{self.fail("expected integer")}
  }
+ /// Bounded recursion keeps malformed deeply nested type expressions
+ /// from exhausting the compiler's call stack during parsing.
  fn ty(&mut self)->Result<Type,Diagnostic>{
+  self.ty_bounded(0)
+ }
+ fn ty_bounded(&mut self,depth:usize)->Result<Type,Diagnostic>{
+  const MAX_TYPE_DEPTH:usize=32;
+  const MAX_TYPE_ARGUMENTS:usize=32;
+  if depth>=MAX_TYPE_DEPTH{
+   return self.fail("type nesting exceeds maximum depth of 32");
+  }
   let mut name=self.name()?;
   while self.eat("::"){name.push_str("::");name.push_str(&self.name()?);}
   let mut arguments=Vec::new();
   if self.eat("<"){
+   if self.at(">"){return self.fail("generic type requires at least one argument");}
    loop{
-    arguments.push(self.ty()?);
+    if arguments.len()>=MAX_TYPE_ARGUMENTS{
+     return self.fail("too many generic type arguments (maximum 32)");
+    }
+    arguments.push(self.ty_bounded(depth+1)?);
     if !self.eat(","){break;}
    }
    self.expect(">")?;
@@ -455,6 +469,20 @@ mod tests{
   assert!(parse("@state_version(2) @state_version(3) actor A {}").is_err());
   assert!(parse("@unknown(1) actor A {}").is_err());
   assert!(parse("@state_version(2) fn main() {}").is_err());
+ }
+ #[test]
+ fn bounded_type_nesting_and_generic_arity(){
+  let nested=(0..31).fold("i64".to_owned(),|inner,_|format!("Option<{inner}>"));
+  assert!(parse(&format!("fn f(x:{nested}) {{ return; }}")).is_ok());
+  let excessive=format!("Option<{nested}>");
+  assert!(parse(&format!("fn f(x:{excessive}) {{ return; }}")).is_err());
+  let args=(0..32).map(|_|"i64").collect::<Vec<_>>().join(",");
+  assert!(parse(&format!("fn f(x:Tuple<{args}>) {{ return; }}")).is_ok());
+  assert!(parse(&format!("fn f(x:Tuple<{args},i64>) {{ return; }}")).is_err());
+  assert!(parse("fn f(x:Option<>) { return; }").is_err());
+  // Every parser type entrypoint must share the same depth bound.
+  assert!(parse(&format!("fn f()->{excessive} {{ return; }}")).is_err());
+  assert!(parse(&format!("actor A {{ state {{ x:{excessive}=0 }} }}")).is_err());
  }
  #[test]
  fn parameter_bindings_must_be_unique_in_every_callable(){
