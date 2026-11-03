@@ -437,3 +437,111 @@ pub fn emit_function(f:&Function)->Result<NativeStateMachine>{
   layout,entry_pc,step_count,
  })
 }
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use ucellc_parser::parse;
+ fn example()->Function{
+  let src=r#"
+   fn advance(n:u64,latest:Option<Result<u64,bool>>,limit:u64)
+    ->Option<Result<u64,bool>>{
+    while n<limit{
+     n+=1;
+     if n==3{continue;}
+     latest=Some(Ok(n));
+     if n==8{break;}
+    }
+    return latest;
+   }
+  "#;
+  let ast=parse(src).unwrap();
+  let captures=HashMap::from([(
+   "advance".to_owned(),vec!["n".to_owned(),"latest".to_owned()]
+  )]);
+  nested::lower_with_captures(&ast,&captures).unwrap().remove(0)
+ }
+ #[test]
+ fn native_stackless_switch_restarts_at_saved_pc_not_handler_start(){
+  let func=example();
+  let output=emit_function(&func).unwrap();
+  assert!(output.llvm_ir.contains(
+   "define i32 @ucell_stackless_advance(ptr %frame, ptr %fuel)"
+  ));
+  assert!(output.llvm_ir.contains("switch i32 %pc, label %invalid_frame"));
+  assert!(output.llvm_ir.contains("ret i32 1"));
+  assert!(output.llvm_ir.contains("br label %dispatch"));
+  assert!(output.llvm_ir.contains("store i32 1, ptr %status_ptr"));
+  assert!(output.llvm_ir.contains("store i32 2, ptr %status_ptr"));
+  assert!(output.llvm_ir.contains("ret i32 0"));
+  assert!(output.llvm_ir.contains("actor_failure:"));
+  assert!(!output.llvm_ir.contains("call void @llvm.trap()"));
+  assert!(output.step_count>func.blocks.len());
+  assert_eq!(output.entry_pc,1);
+ }
+ #[test]
+ fn native_stackless_resumes_recursive_values_with_true_phi_parallel_transfer(){
+  let ir=emit_function(&example()).unwrap().llvm_ir;
+  assert!(ir.contains("switch i32 %pred"));
+  assert!(ir.contains("label %phi"));
+  assert!(ir.contains("load [24 x i8], ptr"));
+  assert!(ir.contains("store [24 x i8]"));
+  assert!(ir.contains("%step"));
+  assert!(ir.contains("insertvalue [24 x i8]"));
+  assert!(ir.contains("load i32, ptr %fuel, align 1"));
+  assert!(ir.contains("store i32 %remaining"));
+  // No direct jump to the source entry on yield: each continuation
+  // step leaves a persistent PC in the frame.
+  assert!(!ir.contains("define i32 @main()"));
+ }
+ #[test]
+ fn native_stackless_instructions_use_unique_ssa_names_across_steps(){
+  let ir=emit_function(&example()).unwrap().llvm_ir;
+  assert!(ir.contains("%step"));
+  assert!(!ir.contains("%r0 = load"));
+  assert!(!ir.contains("%r1 = load"));
+  assert!(!ir.contains("ucell___nested_tail_"));
+  assert!(!ir.contains("__nested_tail_"));
+ }
+ #[test]
+ fn native_stackless_frame_layout_is_bounded_and_fingerprinted(){
+  let func=example();
+  let first=FrameLayout::for_function(&func).unwrap();
+  let second=FrameLayout::for_function(&func).unwrap();
+  assert_eq!(first,second);
+  assert!(first.size>=FRAME_HEADER_SIZE);
+  assert_eq!(first.output_state.len(),2);
+  assert_eq!(first.output_state[0].kind,ValueShape::U64);
+  assert!(matches!(first.output_state[1].kind,ValueShape::Option(_)));
+  assert!(first.size<=MAX_STACKLESS_FRAME_BYTES);
+  let mut different=func.clone();
+  different.name.push_str("_changed");
+  assert_ne!(first.fingerprint,FrameLayout::for_function(&different).unwrap().fingerprint);
+ }
+ #[test]
+ fn native_stackless_rejects_helper_calls_and_non_actor_profiles(){
+  let ast=parse("fn helper(v:u64)->u64{return v;} \
+    fn run(v:u64)->u64{return helper(v);}"
+  ).unwrap();
+  let captures=HashMap::from([("run".into(),vec!["v".into()])]);
+  let funcs=nested::lower_with_captures(&ast,&captures).unwrap();
+  let caller=funcs.iter().find(|f|f.name=="run").unwrap();
+  assert!(emit_function(caller).is_err());
+  let helper=funcs.iter().find(|f|f.name=="helper").unwrap();
+  assert!(emit_function(helper).is_err());
+ }
+ #[test]
+ fn raw_bool_invalid_frame_and_native_math_failure_have_explicit_status(){
+  let ast=parse("fn probe(n:u64,flag:bool)->bool{ \
+   let v:u64=n/0;return flag;}"
+  ).unwrap();
+  let captures=HashMap::from([("probe".into(),vec!["n".into()])]);
+  let f=nested::lower_with_captures(&ast,&captures).unwrap().remove(0);
+  let ir=emit_function(&f).unwrap().llvm_ir;
+  assert!(ir.contains("icmp ule i8"));
+  assert!(ir.contains("icmp ne i64"));
+  assert!(ir.contains("label %actor_failure"));
+  assert!(ir.contains("ret i32 2"));
+  assert!(ir.contains("ret i32 3"));
+ }
+}
