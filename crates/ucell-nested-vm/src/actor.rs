@@ -4,7 +4,7 @@
 //! NOT changed while this task yielded. The Host is responsible for
 //! serializing commits under its mailbox/revision CAS.
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc,Mutex,MutexGuard};
 use ucell_code_lifetime::CodeImage;
 use ucell_schema::Value as WireValue;
 use ucellc_actor::nested_contract::{ActorTypeContract,decode_typed,encode_typed};
@@ -79,6 +79,65 @@ impl ActorPlan{
    task,contract:Arc::clone(&self.contract),
    handler_id,revision,original:normalized,
   })
+ }
+}
+/// Process-local, revisioned Actor state publication. Each commit is
+/// performed while holding one short per-Actor mutex so the comparison
+/// and state replacement cannot be separated by another message.
+/// There is no database, distributed transaction or durable journal.
+pub struct ActorStore{
+ type_id:u128,
+ schema_version:u32,
+ directory_hash:[u8;32],
+ state:Mutex<(u64,WireValue)>,
+}
+impl ActorStore{
+ pub fn new(plan:&ActorPlan,initial:&WireValue,revision:u64)
+  ->Result<Self,Fault>{
+  if revision==u64::MAX{
+   return Err(Fault::InvalidPlan("Actor revision is exhausted".into()));
+  }
+  let initial=plan.contract.validate_state(initial)
+   .map_err(|e|invalid(e.0))?;
+  Ok(Self{
+   type_id:plan.contract.actor_type_id,
+   schema_version:plan.contract.version,
+   directory_hash:plan.contract.directory_hash,
+   state:Mutex::new((revision,initial)),
+  })
+ }
+ fn check_contract(&self,contract:&ActorTypeContract)->Result<(),Fault>{
+  if self.type_id!=contract.actor_type_id||
+     self.schema_version!=contract.version||
+     self.directory_hash!=contract.directory_hash{
+   return Err(Fault::InvalidPlan("Actor contract differs from stored state".into()));
+  }
+  Ok(())
+ }
+ pub fn snapshot(&self)->(u64,WireValue){
+  let lock=self.state.lock().unwrap_or_else(|e|e.into_inner());
+  (lock.0,lock.1.clone())
+ }
+ pub fn start(&self,plan:&ActorPlan,code:Arc<CodeImage>,
+  handler_id:u32,args:&[Value])->Result<ActorInvocation,Fault>{
+  self.check_contract(&plan.contract)?;
+  let (revision,state)=self.snapshot();
+  plan.start(code,&state,revision,handler_id,args)
+ }
+ /// Publish exactly one completed invocation. The monotonic revision
+ /// check and next-state replacement are atomic under the same lock.
+ /// Stale concurrent work fails, instead of overwriting newer state.
+ pub fn commit(&self,invocation:&ActorInvocation)
+  ->Result<Option<WireValue>,Fault>{
+  self.check_contract(&invocation.contract)?;
+  let mut guard=self.state.lock().unwrap_or_else(|e|e.into_inner());
+  let next_revision=guard.0.checked_add(1)
+   .ok_or_else(||Fault::InvalidPlan("Actor state revision overflow".into()))?;
+  let Some((next,reply))=invocation.try_finish(&guard.1,guard.0)? else{
+   return Ok(None);
+  };
+  *guard=(next_revision,next);
+  Ok(Some(reply))
  }
 }
 pub struct ActorInvocation{
@@ -250,6 +309,23 @@ mod tests{
   assert!(matches!(
    plan.start(image(),initial,4,99,&[]),Err(Fault::InvalidValue(_))
   ));
+ }
+ #[test]
+ fn actor_store_uses_real_per_actor_revision_cas_for_two_concurrent_yields(){
+  let plan=plan();
+  let store=ActorStore::new(&plan,&plan.contract().state_initial,17).unwrap();
+  let first=store.start(&plan,image(),7,&[Value::U64(8)]).unwrap();
+  let second=store.start(&plan,image(),7,&[Value::U64(9)]).unwrap();
+  // Neither invocation is published during execution. Both began at
+  // revision 17, so only one may commit under the same Actor lock.
+  complete(&first);complete(&second);
+  assert!(store.commit(&first).unwrap().is_some());
+  let (revision,next)=store.snapshot();
+  assert_eq!(revision,18);
+  assert_eq!(plan.contract().read_state_field(&next,1).unwrap(),Value::U64(6));
+  assert!(matches!(store.commit(&second),Err(Fault::InvalidPlan(_))));
+  assert_eq!(store.snapshot(),(revision,next));
+  assert_eq!(store.commit(&first).unwrap(),None);
  }
  #[test]
  fn cancelled_actor_frame_never_produces_replacement_state(){
