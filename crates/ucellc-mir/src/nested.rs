@@ -40,7 +40,11 @@ pub enum Op{
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Exit{
- Return(Reg),ReturnUnit,Jump(Block),
+ Return(Reg),ReturnUnit,
+ /// Captures the reply and every live Actor state-field register at
+ /// the same return point, for one native execution and staged commit.
+ ReturnCaptured{reply:Option<Reg>,values:Vec<Reg>},
+ Jump(Block),
  Branch{condition:Reg,yes:Block,no:Block},Trap,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -57,6 +61,8 @@ pub struct Function{
  pub parameters:Vec<Reg>,
  pub kinds:Vec<ValueShape>,
  pub blocks:Vec<BasicBlock>,
+ /// Private native ABI outputs in stable state-field ID order.
+ pub captures:Vec<ValueShape>,
 }
 fn shape(ty:&ucellc_parser::Type)->Result<ValueShape>{
  ValueShape::parse(ty).map_err(|e|Error(e.0))
@@ -105,7 +111,7 @@ struct Lower<'a>{
  name:String,signature:Signature,all:&'a HashMap<String,Signature>,
  kinds:Vec<ValueShape>,parameters:Vec<Reg>,
  blocks:Vec<BasicBlock>,current:Block,locals:HashMap<String,Reg>,
- loops:Vec<LoopFrame>,
+ loops:Vec<LoopFrame>,capture_names:Vec<String>,
 }
 impl Lower<'_>{
  fn reg(&mut self,kind:ValueShape)->Reg{
@@ -587,6 +593,20 @@ impl Lower<'_>{
   }
   Ok(())
  }
+ fn ret(&mut self,reply:Option<Reg>)->Result<()>{
+  if self.capture_names.is_empty(){
+   return self.exit(match reply{
+    Some(r)=>Exit::Return(r),None=>Exit::ReturnUnit
+   });
+  }
+  let mut values=Vec::with_capacity(self.capture_names.len());
+  for name in &self.capture_names{
+   values.push(*self.locals.get(name).ok_or_else(||
+    Error(format!("missing live Actor state register {name}"))
+   )?);
+  }
+  self.exit(Exit::ReturnCaptured{reply,values})
+ }
  fn statement(&mut self,statement:&Statement)->Result<()>{
   match statement{
    Statement::Let{name,ty:Some(ty),value}=>{
@@ -648,13 +668,13 @@ impl Lower<'_>{
      Error("unit nested function cannot return a value".into())
     )?;
     let reg=self.expr(expr,&expected)?;
-    self.exit(Exit::Return(reg))
+    self.ret(Some(reg))
    }
    Statement::Return(None)=>{
     if self.signature.result.is_some(){
      return fail("nonunit nested function must return a value");
     }
-    self.exit(Exit::ReturnUnit)
+    self.ret(None)
    }
    Statement::If{condition,then_body,else_body}=>
     self.if_statement(condition,then_body,else_body),
@@ -741,7 +761,7 @@ pub fn verify(function:&Function,all:&HashMap<String,Signature>)->Result<()>{
    Error("unterminated nested native block".into())
   )?;
   let targets=match exit{
-   Exit::Return(_)|Exit::ReturnUnit|Exit::Trap=>vec![],
+   Exit::Return(_)|Exit::ReturnUnit|Exit::ReturnCaptured{..}|Exit::Trap=>vec![],
    Exit::Jump(b)=>vec![b.0],
    Exit::Branch{yes,no,..}=>{
     if yes==no{return fail("nested branch targets must be distinct");}
@@ -951,14 +971,30 @@ pub fn verify(function:&Function,all:&HashMap<String,Signature>)->Result<()>{
   }
   match block.exit.as_ref().expect("checked terminator"){
    Exit::Return(r)=>{
-    if function.signature.result.as_ref()!=Some(kind(*r)?){
+    if !function.captures.is_empty()||
+       function.signature.result.as_ref()!=Some(kind(*r)?){
      return fail("nested function return kind mismatch");
     }
     check_use(*r,i,None)?;
    }
    Exit::ReturnUnit=>{
-    if function.signature.result.is_some(){
-     return fail("nonunit nested function returned without value");
+    if function.signature.result.is_some()||!function.captures.is_empty(){
+     return fail("invalid uncaptured unit return");
+    }
+   }
+   Exit::ReturnCaptured{reply,values}=>{
+    if function.captures.is_empty()||
+       values.len()!=function.captures.len()||
+       reply.as_ref().map(|r|kind(*r)).transpose()?!=
+        function.signature.result.as_ref(){
+     return fail("native Actor captured return signature mismatch");
+    }
+    if let Some(r)=reply{check_use(*r,i,None)?;}
+    for (r,expected) in values.iter().zip(&function.captures){
+     if kind(*r)?!=expected{
+      return fail("native Actor state capture kind mismatch");
+     }
+     check_use(*r,i,None)?;
     }
    }
    Exit::Branch{condition,..}=>{
@@ -973,6 +1009,14 @@ pub fn verify(function:&Function,all:&HashMap<String,Signature>)->Result<()>{
  Ok(())
 }
 pub fn lower(program:&Program)->Result<Vec<Function>>{
+ lower_with_captures(program,&HashMap::new())
+}
+/// Compile a synchronous, pure Actor Handler with one private native
+/// multi-result ABI. Capture names must be actual parameter bindings
+/// (no stack pointers or arbitrary locals may escape).
+pub fn lower_with_captures(
+ program:&Program,captures:&HashMap<String,Vec<String>>
+)->Result<Vec<Function>>{
  let has_templates=program.items.iter().any(|item|matches!(item,
   Item::Function(f) if !f.type_params.is_empty()
  ));
@@ -985,11 +1029,25 @@ pub fn lower(program:&Program)->Result<Vec<Function>>{
  for item in &program.items{
   let Item::Function(f)=item else{unreachable!()};
   let signature=signatures.get(&f.name).expect("indexed signature").clone();
+  let capture_names=captures.get(&f.name).cloned().unwrap_or_default();
+  if capture_names.len()>64{
+   return fail("Actor return captures exceed 64 state fields");
+  }
+  let mut seen=HashSet::new();
+  let mut captured=Vec::new();
+  for name in &capture_names{
+   if !seen.insert(name){
+    return fail("duplicate Actor state capture name");
+   }
+   let param=f.params.iter().find(|p|p.name==*name)
+    .ok_or_else(||Error(format!("Actor state capture is not a parameter: {name}")))?;
+   captured.push(shape(&param.ty)?);
+  }
   let mut builder=Lower{
    name:f.name.clone(),signature:signature.clone(),all:&signatures,
    parameters:Vec::new(),kinds:Vec::new(),
    blocks:vec![BasicBlock{operations:Vec::new(),exit:None}],
-   current:Block(0),locals:HashMap::new(),loops:Vec::new(),
+   current:Block(0),locals:HashMap::new(),loops:Vec::new(),capture_names,
   };
   for (p,ty) in f.params.iter().zip(&signature.parameters){
    let r=builder.reg(ty.clone());
@@ -1001,12 +1059,13 @@ pub fn lower(program:&Program)->Result<Vec<Function>>{
   builder.body(&f.body)?;
   if builder.blocks[builder.current.0].exit.is_none(){
    if signature.result.is_none(){
-    builder.exit(Exit::ReturnUnit)?;
+    builder.ret(None)?;
    }else{return fail("nested native function has missing return path");}
   }
   let lowered=Function{
    name:f.name.clone(),signature,
    parameters:builder.parameters,kinds:builder.kinds,blocks:builder.blocks,
+   captures:captured,
   };
   verify(&lowered,&signatures)?;
   result.push(lowered);
