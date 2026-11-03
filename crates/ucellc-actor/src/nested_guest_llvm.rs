@@ -57,6 +57,37 @@ fn check_source_name(name:&str)->Result<()>{
  }
  Ok(())
 }
+/// In-process Actor cores must not trap the entire Host due to
+/// arithmetic overflow/division or monopolize workers in native loops.
+/// Once recursive LLVM has recoverable error returns and safe points,
+/// these operations can be enabled with a stronger execution contract.
+fn guard_pure_handler_expr(expr:&Expr)->Result<()>{
+ match expr{
+  Expr::Unary{operator,operand}=>{
+   if operator=="-"{return fail("native Actor checked arithmetic requires recoverable failure ABI");}
+   guard_pure_handler_expr(operand)
+  }
+  Expr::Binary{operator,left,right}=>{
+   if matches!(operator.as_str(),"+"|"-"|"*"|"/"|"%"|"+="|"-="|"*="|"/="){
+    return fail("native Actor arithmetic requires recoverable checked operation status");
+   }
+   guard_pure_handler_expr(left)?;
+   guard_pure_handler_expr(right)
+  }
+  Expr::Call{callee,arguments}=>{
+   let Expr::Variable(name)=callee.as_ref() else{
+    return fail("recursive Actor indirect calls are unsupported");
+   };
+   if !matches!(name.as_str(),"Some"|"None"|"Ok"|"Err"){
+    return fail("recursive Actor native helper calls require bounded safe-point analysis");
+   }
+   for arg in arguments{guard_pure_handler_expr(arg)?;}
+   Ok(())
+  }
+  Expr::Group(inner)=>guard_pure_handler_expr(inner),
+  _=>Ok(())
+ }
+}
 fn rewrite_expr(expr:&Expr,fields:&HashMap<String,String>)->Result<Expr>{
  match expr{
   Expr::Field{base,name}=>{
@@ -100,28 +131,36 @@ fn rewrite_body(body:&[Statement],fields:&HashMap<String,String>,
  body.iter().map(|statement|match statement{
   Statement::Let{name,ty,value}=>{
    check_source_name(name)?;
+   guard_pure_handler_expr(value)?;
    Ok(Statement::Let{
     name:name.clone(),ty:ty.clone(),
     value:rewrite_expr(value,fields)?,
    })
   }
-  Statement::Return(expr)=>Ok(Statement::Return(
-   expr.as_ref().map(|v|rewrite_expr(v,fields)).transpose()?
-  )),
-  Statement::Expr(expr)=>Ok(Statement::Expr(rewrite_expr(expr,fields)?)),
+  Statement::Return(expr)=>{
+   if let Some(expr)=expr{guard_pure_handler_expr(expr)?;}
+   Ok(Statement::Return(
+    expr.as_ref().map(|v|rewrite_expr(v,fields)).transpose()?
+   ))
+  },
+  Statement::Expr(expr)=>{
+   guard_pure_handler_expr(expr)?;
+   Ok(Statement::Expr(rewrite_expr(expr,fields)?))
+  },
   Statement::Block(inner)=>Ok(Statement::Block(
    rewrite_body(inner,fields,depth+1)?
   )),
-  Statement::If{condition,then_body,else_body}=>Ok(Statement::If{
+  Statement::If{condition,then_body,else_body}=>{
+   guard_pure_handler_expr(condition)?;
+   Ok(Statement::If{
    condition:rewrite_expr(condition,fields)?,
    then_body:rewrite_body(then_body,fields,depth+1)?,
    else_body:rewrite_body(else_body,fields,depth+1)?,
-  }),
-  Statement::While{condition,body}=>Ok(Statement::While{
-   condition:rewrite_expr(condition,fields)?,
-   body:rewrite_body(body,fields,depth+1)?,
-  }),
-  Statement::Match{scrutinee,arms}=>Ok(Statement::Match{
+  })},
+  Statement::While{..}=>fail("recursive Actor native loop requires scheduler safe points"),
+  Statement::Match{scrutinee,arms}=>{
+   guard_pure_handler_expr(scrutinee)?;
+   Ok(Statement::Match{
    scrutinee:rewrite_expr(scrutinee,fields)?,
    arms:arms.iter().map(|arm|{
     if let ucellc_parser::Pattern::Variant{binding:Some(name),..}=&arm.pattern{
@@ -132,7 +171,7 @@ fn rewrite_body(body:&[Statement],fields:&HashMap<String,String>,
      body:rewrite_body(&arm.body,fields,depth+1)?,
     })
    }).collect::<Result<Vec<_>>>()?,
-  }),
+  })},
   Statement::Break=>Ok(Statement::Break),
   Statement::Continue=>Ok(Statement::Continue),
  }).collect()
@@ -301,8 +340,12 @@ fn guest_source(
  code.push_str("Ok(normalized)\n}\n");
  // Provide one stable C pointer signature per Handler and independent
  // native return payload. No compiler-private array ABI leaks to Rust.
- for (handler,func) in contract.handlers.iter().zip(&native.items){
-  let Item::Function(f)=func else{unreachable!()};
+ for handler in &contract.handlers{
+  let expected=format!("__ucell_actor_{}_{}",actor.name,handler.name);
+  let f=native.items.iter().find_map(|item|match item{
+   Item::Function(f) if f.name==expected=>Some(f),
+   _=>None,
+  }).ok_or_else(||CodegenError("native Handler signature not found".into()))?;
   let name=format!("ucell_actor_{}_{}_invoke",actor.name,handler.name);
   let mut ptrs=f.params.iter().enumerate()
    .map(|(i,_)|format!("arg{i}:*const u8")).collect::<Vec<_>>();
