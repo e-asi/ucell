@@ -705,6 +705,40 @@ mod tests{
   ))).is_err());
  }
  #[test]
+ fn typed_actor_state_patch_validates_every_field_before_publishing_new_state(){
+  let actor=compile(
+   "@id(2) flags:Result<Option<bool>,u64>=Ok(Some(true))",2
+  );
+  let old=actor.state_initial.clone();
+  let updated=actor.apply_state_patch(&old,&[
+   (1,InlineValue::Some(Box::new(InlineValue::Err(Box::new(
+    InlineValue::Bool(true)
+   ))))),
+   (2,InlineValue::Err(Box::new(InlineValue::U64(u64::MAX)))),
+  ]).unwrap();
+  assert_eq!(actor.read_state_field(&updated,1).unwrap(),
+   InlineValue::Some(Box::new(InlineValue::Err(Box::new(
+    InlineValue::Bool(true)
+   )))));
+  assert_eq!(actor.read_state_field(&updated,2).unwrap(),
+   InlineValue::Err(Box::new(InlineValue::U64(u64::MAX))));
+  assert_eq!(actor.read_state_field(&old,1).unwrap(),nested());
+  assert_ne!(updated,old);
+  for changes in [
+   vec![(1,InlineValue::None),(1,InlineValue::None)],
+   vec![(99,InlineValue::None)],
+   vec![(1,InlineValue::Some(Box::new(InlineValue::Ok(Box::new(
+    InlineValue::Bool(false)
+   )))))],
+  ]{
+   assert!(actor.apply_state_patch(&old,&changes).is_err());
+   // No partial update of the caller's original state.
+   assert_eq!(actor.read_state_field(&old,1).unwrap(),nested());
+  }
+  assert!(actor.read_state_field(&old,99).is_err());
+  assert_eq!(actor.apply_state_patch(&old,&[]).unwrap(),old);
+ }
+ #[test]
  fn additive_state_migration_requires_exact_shape_identity(){
   let old=compile("",1);
   let added=compile(
