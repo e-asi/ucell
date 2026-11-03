@@ -290,3 +290,12 @@
 - P2: VersionedActorRoute supplies pinned `NativeWorkLease` values that preserve the originating HandlerVersion/CodeImage and defer native completion cleanup until the lease finishes. Multiple cleanup callbacks isolate panics; no active-task pin is silently dropped during a release.
 - P2: Rollback state mutation preflights the coordinator's exact active CodeRegistry publication ticket. Still missing: a true single-writer release permit through all Actor state/route/registry steps, native IOCP/epoll/io_uring integration, cancellation ownership for every timer/FFI callback, and multi-node coordination.
 - All source-only regressions remain UNEXECUTED. Actual compilation, race stress and benchmarking must precede performance and safety acceptance.
+
+
+### 2026-11-03 P2: exclusive CodeRegistry release-publisher lease (source-only)
+
+- Added `PublicationPermit` to `ucell-code-lifetime`: every public active-code-image mutation respects a nonblocking single-writer gate while read-only operations remain independent. This prevents two in-process release coordinators from concurrently overwriting the default native image during a transaction.
+- `UpgradeCoordinator` can CAS activate/commit/rollback through the exact owned permit and verifies the preflight baseline version + publication epoch under that permit before any Actor ingress is frozen. Concurrent/adversarial releases return explicit Busy or ConcurrentActivation.
+- `PausedReleaseSession` now carries the permit across quiescence, state CAS migration, native Handler rebinding/verification and health commit; `PublishedActorBatch` carries it through the final Actor resume barrier. Incomplete publication tokens fail closed; interrupted resumes retain remaining pauses and writer ownership.
+- Source fixtures committed but NOT RUN for conflicting coordinator admission, cross-thread direct-publisher refusal, ABA preflight, permit-protected rollback, and post-commit/pre-resume writer exclusion.
+- P2 still outstanding: code-image and Actor-state mutation authority for ALL external writers, general rollback after arbitrary native side effects, strongly typed/ABI-checked callback factories, cluster-wide release leadership, actual builds, tests, sanitizers, and benchmarks.
