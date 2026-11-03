@@ -443,6 +443,20 @@ mod tests{
  use super::*;
  use ucellc_parser::parse;
  #[test]
+ fn contextual_sum_constructors_reach_monomorphized_native_calls(){
+  let source=
+   "fn forward<T>(x:Option<T>)->Option<T>{return x;} \
+    fn pass<T,E>(x:Result<T,E>)->Result<T,E>{return x;} \
+    fn a()->Option<u64>{return forward(Some(7));} \
+    fn b()->Result<u64,bool>{return pass(Ok(7));} \
+    fn main()->Result<u64,bool>{return b();}";
+  let ir=emit_ir(&parse(source).unwrap()).unwrap();
+  assert!(ir.contains("define { i8, i64 } @ucell___ucell_mono_forward__u64"),"{ir}");
+  assert!(ir.contains("define { i8, i64 } @ucell___ucell_mono_pass__u64_bool"),"{ir}");
+  assert!(ir.contains("call { i8, i64 } @ucell___ucell_mono_forward__u64"),"{ir}");
+  assert!(ir.contains("call { i8, i64 } @ucell___ucell_mono_pass__u64_bool"),"{ir}");
+ }
+ #[test]
  fn generic_option_and_result_specializations_use_concrete_native_llvm_abi(){
   let source=r#"
    fn boxed<T>(value:T)->Option<T>{return Some(value);}
