@@ -16,6 +16,16 @@ pub enum ValueShape{
  Option(Box<ValueShape>),
  Result(Box<ValueShape>,Box<ValueShape>),
 }
+/// Typed value tree for the bounded, compiler-owned inline layout.
+///
+/// No native pointers, padding aliases or sentinel integers are used.
+/// This is not a stable foreign ABI or a replacement for the LLVM
+/// aggregate lowering. Every leaf retains its full scalar bit width.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum Value{
+ I64(i64),U64(u64),Bool(bool),
+ None,Some(Box<Value>),Ok(Box<Value>),Err(Box<Value>),
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Layout{
  pub size:usize,
@@ -106,6 +116,104 @@ impl ValueShape{
    (Self::Result(_,_),1)=>Ok(SumVariant::Err),
    _=>bad("invalid sum discriminator"),
   }
+ }
+}
+impl ValueShape{
+ /// Canonical little-endian inline bytes, with explicit tag bytes
+ /// and zeroed inactive payload and alignment padding. The shape
+ /// must match the value at every level.
+ pub fn encode(&self,value:&Value)->Result<Vec<u8>>{
+  let layout=self.layout()?;
+  let mut bytes=vec![0u8;layout.size];
+  fn fill(shape:&ValueShape,value:&Value,bytes:&mut [u8])->Result<()>{
+   match (shape,value){
+    (ValueShape::I64,Value::I64(n))=>bytes.copy_from_slice(&n.to_le_bytes()),
+    (ValueShape::U64,Value::U64(n))=>bytes.copy_from_slice(&n.to_le_bytes()),
+    (ValueShape::Bool,Value::Bool(v))=>bytes[0]=u8::from(*v),
+    (ValueShape::Option(_),Value::None)=>bytes[0]=0,
+    (ValueShape::Option(child),Value::Some(value))=>{
+     bytes[0]=1;
+     place(shape,child,value,bytes)?;
+    }
+    (ValueShape::Result(ok,_),Value::Ok(value))=>{
+     bytes[0]=0;
+     place(shape,ok,value,bytes)?;
+    }
+    (ValueShape::Result(_,err),Value::Err(value))=>{
+     bytes[0]=1;
+     place(shape,err,value,bytes)?;
+    }
+    _=>return bad("value does not match the declared sum shape"),
+   }
+   Ok(())
+  }
+  fn place(
+   parent:&ValueShape,child:&ValueShape,value:&Value,bytes:&mut [u8]
+  )->Result<()>{
+   let offset=parent.layout()?.payload_offset
+    .ok_or(LayoutError("sum has no payload offset".into()))?;
+   let encoded=child.encode(value)?;
+   let end=offset.checked_add(encoded.len())
+    .ok_or(LayoutError("sum payload offset overflow".into()))?;
+   let target=bytes.get_mut(offset..end)
+    .ok_or(LayoutError("payload exceeds sum layout".into()))?;
+   target.copy_from_slice(&encoded);
+   Ok(())
+  }
+  fill(self,value,&mut bytes)?;
+  Ok(bytes)
+ }
+
+ /// Decode only exact, canonical inline bytes of the declared
+ /// type. Inactive payloads, unused variant storage and padding
+ /// must all be zero; bools must be exactly 0 or 1.
+ pub fn decode(&self,bytes:&[u8])->Result<Value>{
+  let layout=self.layout()?;
+  if bytes.len()!=layout.size{
+   return bad("incorrect inline value byte length");
+  }
+  fn payload(
+   parent:&ValueShape,child:&ValueShape,bytes:&[u8]
+  )->Result<Value>{
+   let offset=parent.layout()?.payload_offset
+    .ok_or(LayoutError("sum has no payload offset".into()))?;
+   let size=child.layout()?.size;
+   let end=offset.checked_add(size)
+    .ok_or(LayoutError("sum payload offset overflow".into()))?;
+   let slice=bytes.get(offset..end)
+    .ok_or(LayoutError("payload exceeds sum layout".into()))?;
+   child.decode(slice)
+  }
+  let decoded=match self{
+   ValueShape::I64=>{
+    let array:[u8;8]=bytes.try_into()
+     .map_err(|_|LayoutError("invalid i64 width".into()))?;
+    Value::I64(i64::from_le_bytes(array))
+   }
+   ValueShape::U64=>{
+    let array:[u8;8]=bytes.try_into()
+     .map_err(|_|LayoutError("invalid u64 width".into()))?;
+    Value::U64(u64::from_le_bytes(array))
+   }
+   ValueShape::Bool=>match bytes[0]{
+    0=>Value::Bool(false),1=>Value::Bool(true),
+    _=>return bad("invalid bool discriminant"),
+   },
+   ValueShape::Option(child)=>match bytes[0]{
+    0=>Value::None,
+    1=>Value::Some(Box::new(payload(self,child,bytes)?)),
+    _=>return bad("invalid Option discriminator"),
+   },
+   ValueShape::Result(ok,err)=>match bytes[0]{
+    0=>Value::Ok(Box::new(payload(self,ok,bytes)?)),
+    1=>Value::Err(Box::new(payload(self,err,bytes)?)),
+    _=>return bad("invalid Result discriminator"),
+   },
+  };
+  if self.encode(&decoded)?.as_slice()!=bytes{
+   return bad("noncanonical sum payload or alignment padding");
+  }
+  Ok(decoded)
  }
 }
 #[cfg(test)]
