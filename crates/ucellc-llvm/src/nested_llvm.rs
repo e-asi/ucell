@@ -350,3 +350,82 @@ pub fn emit_ir(program:&Program)->Result<String>{
  out.push("}".into());
  Ok(out.join("\n")+"\n")
 }
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use ucellc_parser::parse;
+ #[test]
+ fn nested_sum_native_ir_exposes_typed_calls_tag_checks_and_payload_extraction(){
+  let source=r#"
+   fn inspect(value:Option<Result<u64,bool>>)->u64{
+    match value{
+     Some(inner)=>{
+      match inner{
+       Ok(number)=>{return number;},
+       Err(reason)=>{return 0;}
+      }
+     },
+     None=>{return 0;}
+    }
+   }
+   fn main()->Option<Result<u64,bool>>{
+    let value:Option<Result<u64,bool>>=Some(Ok(18446744073709551615));
+    let n:u64=inspect(value);
+    return Some(Ok(n));
+   }
+  "#;
+  let ir=emit_ir(&parse(source).unwrap()).unwrap();
+  assert!(ir.contains("define i64 @ucell_inspect([24 x i8] %r0)"),"{ir}");
+  assert!(ir.contains("define [24 x i8] @ucell_main()"),"{ir}");
+  assert!(ir.contains("call i64 @ucell_inspect([24 x i8]"),"{ir}");
+  assert!(ir.contains("extractvalue [24 x i8]"),"{ir}");
+  assert!(ir.contains("extractvalue [16 x i8]"),"{ir}");
+  assert!(ir.contains("icmp ule i8"),"{ir}");
+  assert!(ir.contains("call void @llvm.trap()"),"{ir}");
+  assert!(ir.contains("insertvalue [24 x i8]"),"{ir}");
+  assert!(ir.contains("insertvalue [16 x i8]"),"{ir}");
+  assert!(ir.contains("18446744073709551615"),"{ir}");
+ }
+ #[test]
+ fn recursive_native_phi_preserves_nested_sum_type_and_predecessor_labels(){
+  let source=r#"
+   fn select(flag:bool)->Option<Result<u64,bool>>{
+    let result:Option<Result<u64,bool>>=None();
+    if flag{result=Some(Ok(7));}
+    else{result=Some(Err(true));}
+    return result;
+   }
+   fn main()->Option<Result<u64,bool>>{return select(true);}
+  "#;
+  let ir=emit_ir(&parse(source).unwrap()).unwrap();
+  assert!(ir.contains("phi [24 x i8]"),"{ir}");
+  assert!(ir.contains("call [24 x i8] @ucell_select(i1"),"{ir}");
+  assert!(!ir.contains("__nested_tail_"),"{ir}");
+  assert!(ir.contains("ret [24 x i8]"),"{ir}");
+ }
+ #[test]
+ fn nested_sum_return_and_unit_main_share_private_native_module(){
+  let source=r#"
+   fn value()->Result<Option<u64>,bool>{return Ok(Some(7));}
+   fn touch(n:Result<Option<u64>,bool>){return;}
+   fn main(){touch(value());}
+  "#;
+  let ir=emit_ir(&parse(source).unwrap()).unwrap();
+  assert!(ir.contains("define [24 x i8] @ucell_value()"),"{ir}");
+  assert!(ir.contains("define void @ucell_touch([24 x i8]"),"{ir}");
+  assert!(ir.contains("call void @ucell_touch([24 x i8]"),"{ir}");
+  assert!(ir.contains("define i32 @main()"),"{ir}");
+  assert!(ir.contains("call void @ucell_main()"),"{ir}");
+ }
+ #[test]
+ fn native_codegen_rejects_nonexhaustive_nested_match_and_wrong_payloads(){
+  for source in [
+   "fn main()->Option<Result<u64,bool>>{return Some(Ok(false));}",
+   "fn main()->Option<Result<u64,bool>>{return Some(Some(7));}",
+   "fn f(v:Option<Result<u64,bool>>)->u64{match v{Some(x)=>{return 7;}}} fn main()->u64{return 1;}",
+  ]{
+   assert!(emit_ir(&parse(source).unwrap()).is_err(),"{source}");
+  }
+ }
+}
