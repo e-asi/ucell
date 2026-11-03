@@ -20,9 +20,6 @@ pub enum LiveReleaseError{
     /// A migration committed, but state rollback encountered a
     /// concurrent Actor mutation. Retain pause tokens: FAIL CLOSED.
     RollbackConflict,
-    /// Part of the group reopened after coordinator commit; callers
-    /// must supervise recovery of the remaining frozen Actors.
-    ResumeInterrupted{completed:usize},
 }
 impl From<UpgradeError> for LiveReleaseError{
     fn from(error:UpgradeError)->Self{Self::Upgrade(error)}
@@ -140,15 +137,20 @@ impl<'a,M:Send+'static> PausedReleaseSession<'a,M>{
             .verify_published(&self.cells)?;
         Ok(())
     }
-    /// Finish a health-gated release while admission remains frozen.
+    /// Finish the state and CodeRegistry publication while ALL Actors
+    /// remain frozen, returning exclusive pause tokens to the Host.
     ///
-    /// healthy=true: verify state receipt, CAS-commit the code epoch,
-    /// then explicitly resume each Actor.
-    /// healthy=false: roll back ALL states first, then CAS-republish
-    /// the previous CodeImage, then resume old Actor handlers.
-    /// Any conflict prevents reopening admission. Neither path
-    /// rolls back network/disk side effects or untracked async/FFI.
-    pub fn finish(&mut self,healthy:bool)->Result<usize,LiveReleaseError>{
+    /// CRITICAL: A CodeRegistry default-image switch does NOT replace
+    /// the existing FnMut/FFI handler code already captured by an Actor.
+    /// The caller MUST verify its native Actor call route has been
+    /// rebound to the committed CodeImage, with pinned old frames and
+    /// async callbacks accounted for, BEFORE calling resume_all().
+    ///
+    /// healthy=false restores both previous states and CodeRegistry
+    /// default, but still returns PAUSED Actors for explicit recovery.
+    /// External network/disk side effects remain nonrollbackable.
+    pub fn finish(&mut self,healthy:bool)
+        ->Result<ActorPauseBatch<M>,LiveReleaseError>{
         if !self.all_quiescent(){return Err(LiveReleaseError::NotQuiescent);}
         let receipt=self.receipt.as_ref().ok_or(LiveReleaseError::NotMigrated)?;
         if healthy{
@@ -159,19 +161,9 @@ impl<'a,M:Send+'static> PausedReleaseSession<'a,M>{
         }
         self.coordinator.commit(healthy)?;
         self.receipt=None;
-        let pauses=self.pauses.take().ok_or(LiveReleaseError::NotMigrated)?;
-        match pauses.resume_all(){
-            Ok(count)=>Ok(count),
-            Err((error,remaining))=>{
-                self.pauses=Some(remaining);
-                match error{
-                    PauseBatchError::ResumeInterrupted{completed}=>{
-                        Err(LiveReleaseError::ResumeInterrupted{completed})
-                    }
-                    other=>Err(LiveReleaseError::Pause(other)),
-                }
-            }
-        }
+        // Returning rather than resuming the tokens forces the host to
+        // handle the as-yet-unimplemented native Handler rebind barrier.
+        self.pauses.take().ok_or(LiveReleaseError::NotMigrated)
     }
     /// Cancel an UNPUBLISHED, uncommitted release. Does not silently
     /// recover state if a migration receipt is still outstanding.
@@ -291,10 +283,15 @@ mod tests{
         assert_eq!(session.migrate_and_activate(),Ok(1));
         assert_eq!(registry.active_ticket().0,2);
         assert_eq!(session.verify_published(),Ok(()));
-        assert_eq!(session.finish(true),Ok(1));
+        let pauses=session.finish(true).unwrap();
+        assert!(actor.is_paused(),
+            "CodeImage activation alone may NOT resume old Actor handlers");
         assert_eq!(manager.phase(),ReleasePhase::Committed);
         assert_eq!(state.version(),2);
         assert_eq!(actor.id(),original);
+        // This fixture uses an unchanged host Rust handler. Production
+        // must first rebind and verify the native/FFI handler route.
+        assert!(matches!(pauses.resume_all(),Ok(1)));
         assert!(actor.try_send(3).is_ok());
         runtime.shutdown();
     }
@@ -309,10 +306,12 @@ mod tests{
             &manager,&[(&actor,&state)],schema(2),4096
         ).unwrap();
         session.migrate_and_activate().unwrap();
-        assert_eq!(session.finish(false),Ok(1));
+        let pauses=session.finish(false).unwrap();
+        assert!(actor.is_paused());
         assert_eq!(manager.phase(),ReleasePhase::Aborted);
         assert_eq!(registry.active_ticket().0,1);
         assert_eq!(state.version(),1);
+        assert!(matches!(pauses.resume_all(),Ok(1)));
         assert!(actor.try_send(5).is_ok());
         runtime.shutdown();
     }
@@ -370,7 +369,8 @@ mod tests{
             std::thread::yield_now();
         }
         assert_eq!(session.migrate_and_activate(),Ok(2));
-        assert_eq!(session.finish(true),Ok(2));
+        let pauses=session.finish(true).unwrap();
+        assert!(matches!(pauses.resume_all(),Ok(2)));
         runtime.shutdown();
     }
     #[test]
