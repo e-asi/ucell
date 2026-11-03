@@ -6,6 +6,7 @@
 //! until the owner receives the complete, validated return value.
 pub mod actor;
 pub mod native;
+pub mod checkpoint;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool,Ordering};
 use std::sync::{Arc,Mutex,MutexGuard};
@@ -59,11 +60,11 @@ pub struct Cursor{
  pub entered:bool,pub predecessor:Option<usize>,
 }
 pub struct Machine{
- code:Arc<CodeImage>,
- function:Arc<Function>,
- registers:Vec<Option<Value>>,
- cursor:Cursor,
- terminal:bool,
+ pub(crate) code:Arc<CodeImage>,
+ pub(crate) function:Arc<Function>,
+ pub(crate) registers:Vec<Option<Value>>,
+ pub(crate) cursor:Cursor,
+ pub(crate) terminal:bool,
 }
 impl Machine{
  pub fn new(
