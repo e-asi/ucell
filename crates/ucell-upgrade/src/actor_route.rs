@@ -5,7 +5,7 @@ use std::sync::{Arc,Mutex,RwLock};
 use ucell_code_lifetime::{CodeImage,CodeRegistry};
 use ucell_runtime::{
     ActorContext,ActorDecision,ActorId,ActorPause,ActorPauseBatch,
-    ActorRef,Runtime,RuntimeError,
+    ActorRef,ActorWorkGuard,ExternalWorkError,Runtime,RuntimeError,
 };
 use super::dispose_guest;
 
@@ -141,6 +141,43 @@ pub fn verify_paused_routes<M:Send+'static>(
     }
     Ok(())
 }
+/// One explicitly registered external async/FFI operation.
+///
+/// The lease pins the exact native HandlerVersion selected at its
+/// start, even if the CodeRegistry default changes. Its Actor work
+/// guard keeps the Actor out of quiescence until AFTER guest-native
+/// cleanup drops the code-image pin. No I/O executor is implied.
+#[must_use="keep this pin until native completion and teardown"]
+pub struct NativeWorkLease<M:Send+'static>{
+    image:Option<Arc<HandlerVersion<M>>>,
+    guard:Option<ActorWorkGuard<M>>,
+}
+impl<M:Send+'static> NativeWorkLease<M>{
+    pub fn actor_id(&self)->ActorId{
+        self.guard.as_ref().expect("native lease is active").actor_id()
+    }
+    pub fn release_id(&self)->[u8;32]{
+        self.image.as_ref().expect("native image remains pinned")
+            .image.as_ref().expect("versioned image").release_id
+    }
+    pub fn code_version(&self)->u64{
+        self.image.as_ref().expect("native image remains pinned")
+            .image.as_ref().expect("versioned image").version
+    }
+    /// Call only once the I/O callback and all associated native
+    /// buffers are no longer accessed by the external executor.
+    pub fn complete(self){drop(self);}
+}
+impl<M:Send+'static> Drop for NativeWorkLease<M>{
+    fn drop(&mut self){
+        // Unpin the old callback/image FIRST. Releasing the Actor work
+        // guard last is what permits a waiting upgrade safepoint to
+        // become quiescent without racing native destructor cleanup.
+        dispose_guest(self.image.take());
+        drop(self.guard.take());
+    }
+}
+
 /// A stable ActorRef backed by a replaceable handler implementation.
 ///
 /// A worker snapshots an Arc<HandlerVersion> under a short read lock,
@@ -180,6 +217,19 @@ impl<M:Send+'static> VersionedActorRoute<M>{
         Ok(Self{actor,selected})
     }
     pub fn actor(&self)->&ActorRef<M>{&self.actor}
+    /// Register a native/async operation against the Actor pause
+    /// mutex BEFORE reading the current HandlerVersion. If a pause
+    /// won the race, admission fails; otherwise the returned work
+    /// lease is counted by the pause/exit barriers and pins the exact
+    /// originating release until completion.
+    pub fn try_begin_native_work(&self)
+        ->Result<NativeWorkLease<M>,ExternalWorkError>{
+        let guard=self.actor.try_begin_external_work()?;
+        let image=Arc::clone(&*read(&self.selected));
+        Ok(NativeWorkLease{
+            image:Some(image),guard:Some(guard),
+        })
+    }
     /// Observational snapshot of the currently installed dispatch
     /// route; external code-image publishers may move independently.
     pub fn current_release(&self)->(u64,[u8;32]){
@@ -275,6 +325,59 @@ mod tests{
             assert!(Instant::now()<limit);
             std::thread::yield_now();
         }
+    }
+    #[test]
+    fn pinned_native_async_work_delays_hot_release_until_completion(){
+        let registry=CodeRegistry::new(image(1),3).unwrap();
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let route=VersionedActorRoute::spawn(
+            &runtime,4,registry.active(),|_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        let work=route.try_begin_native_work().unwrap();
+        assert_eq!((work.code_version(),work.release_id()),(1,[1;32]));
+        assert_eq!(route.actor().status().external_work,1);
+        registry.stage(image(2)).unwrap();
+        drop(registry.activate(2).unwrap());
+        let pause=route.actor().request_pause_after_drain().unwrap();
+        assert!(!pause.is_quiescent());
+        assert_eq!(route.try_begin_native_work().err(),
+            Some(ExternalWorkError::Closed));
+        assert!(matches!(
+            route.rebind(&pause,&registry,[1;32],[2;32],
+                |_:u64,_|ActorDecision::Continue),
+            Err(ActorRouteError::NotQuiescent)
+        ));
+        work.complete();
+        assert!(pause.is_quiescent());
+        let receipt=route.rebind(&pause,&registry,[1;32],[2;32],
+            |_:u64,_|ActorDecision::Continue).unwrap();
+        assert!(route.verifies_active_binding(&pause,&registry));
+        drop(receipt);
+        assert!(pause.resume());
+        runtime.shutdown();
+    }
+    #[test]
+    fn external_native_work_completion_allows_one_terminal_exit_notification(){
+        use std::sync::mpsc;
+        let registry=CodeRegistry::new(image(1),2).unwrap();
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let route=VersionedActorRoute::spawn(
+            &runtime,3,registry.active(),|_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        let (tx,rx)=mpsc::sync_channel(2);
+        route.actor().watch_exit(tx).unwrap();
+        let a=route.try_begin_native_work().unwrap();
+        let b=route.try_begin_native_work().unwrap();
+        assert!(route.actor().close());
+        assert!(!route.actor().is_quiescent());
+        a.complete();
+        assert!(rx.try_recv().is_err());
+        b.complete();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().reason,
+            ucell_runtime::StopReason::ExplicitClose);
+        assert!(rx.try_recv().is_err());
+        assert!(route.actor().is_quiescent());
+        runtime.shutdown();
     }
     #[test]
     fn grouped_gate_refuses_to_resume_mixed_handler_releases(){
