@@ -65,6 +65,7 @@ fn contains_await(statement:&Statement)->bool{
 fn infer(expr:&Expr,known:&HashMap<String,FrameType>)->Result<FrameType>{
  match expr{
   Expr::Integer(_)=>Ok(FrameType::I64),
+  Expr::UnsignedInteger(_)=>Ok(FrameType::U64),
   Expr::Boolean(_)=>Ok(FrameType::Bool),
   Expr::String(_)=>Ok(FrameType::String),
   Expr::Variable(name)=>known.get(name).copied().ok_or_else(||
@@ -216,6 +217,7 @@ pub fn fingerprint(plan:&ContinuationPlan)->Result<[u8;32]>{
   if depth>128{return fail("source plan expression nesting exceeds 128");}
   match e{
    Expr::Integer(n)=>{hash.update([1]);hash.update(n.to_le_bytes());}
+   Expr::UnsignedInteger(n)=>{hash.update([10]);hash.update(n.to_le_bytes());}
    Expr::Boolean(n)=>{hash.update([2,u8::from(*n)]);}
    Expr::String(value)=>{hash.update([3]);name(hash,value)?;}
    Expr::Variable(value)=>{hash.update([4]);name(hash,value)?;}
