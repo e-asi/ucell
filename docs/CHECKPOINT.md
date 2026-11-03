@@ -938,3 +938,12 @@ regression **sources**, NOT a pass report.
 - Instruction counting uses `checked_add` and rejects arithmetic overflow; malformed or externally transformed MIR cannot force the verifier to process unbounded repeated operations merely by reusing previously defined register references.
 - Added an unexecuted negative test containing 65,537 duplicate-destination boolean constants. It checks that the instruction-budget diagnostic occurs before the later SSA duplicate-definition check. The bound is provisional and should be benchmarked under realistic compiler workloads at final acceptance.
 - Source only on `feature/runtime-s0`; `main` unchanged. No Cargo compilation, tests, LLVM verifier, native execution, fuzzing, sanitizers, CI or benchmarks executed. SQL/PostgreSQL not introduced.
+
+
+## 2026-11-03 P0: all-edge tagged Phi variant proof (SOURCE ONLY)
+
+- Extended `ucellc-mir::tagged::verify_payload_tags` to propagate a verified Option/Result variant tag through a **sum-valued SSA Phi** only when each predecessor edge explicitly proves the same tag of that edge's incoming source register. This is an edge-sensitive must-analysis, not a guess based on the last predecessor or the Phi result type.
+- The proof participates in the existing iterative CFG fixed-point pass so cyclic backedges cannot inherit an unchecked tag based solely on the first iteration. The final payload-extraction verification uses the same all-edge proof.
+- Added a source-only MIR regression with two branches constructing `Some(i64)`, a sum Phi at their join, and a direct `Some` payload extraction; this is now provable without an extra IsTag branch. Changing either predecessor construction to `None` makes the proof fail closed.
+- This improves MIR verifier/optimization compatibility; ordinary source lowering does not yet optimize away all redundant tag checks. No new public cross-release ABI or native FFI support is implied.
+- Single branch `feature/runtime-s0`; `main` unchanged; SQL/PostgreSQL not introduced. Source and regression were committed without compiling, executing tests, invoking LLVM verifier, running CI, fuzzing, sanitizers or benchmarks.
