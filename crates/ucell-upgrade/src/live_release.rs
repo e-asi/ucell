@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use ucell_code_lifetime::CodeImage;
-use ucell_runtime::{ActorPauseBatch,ActorRef,PauseBatchError};
+use ucell_runtime::{ActorPause,ActorPauseBatch,ActorRef,PauseBatchError};
 use ucell_schema::Schema;
 use super::{
     BatchMigrationReceipt,ReleasePhase,UpgradeCoordinator,UpgradeError,
@@ -83,6 +83,12 @@ impl<'a,M:Send+'static> PausedReleaseSession<'a,M>{
         })
     }
     pub fn len(&self)->usize{self.cells.len()}
+    /// Immutable access to ALL still-held pause tokens. A release
+    /// controller can use these to rebind individual versioned
+    /// native Handler routes BEFORE committing and re-opening ingress.
+    pub fn paused_actors(&self)->Option<&[ActorPause<M>]>{
+        self.pauses.as_ref().map(ActorPauseBatch::pauses)
+    }
     pub fn all_quiescent(&self)->bool{
         self.pauses.as_ref().is_some_and(ActorPauseBatch::all_quiescent)
     }
@@ -185,6 +191,8 @@ mod tests{
     use super::*;
     use std::collections::BTreeMap;
     use std::sync::{mpsc,Arc};
+    use std::sync::atomic::{AtomicUsize,Ordering};
+    use crate::VersionedActorRoute;
     use std::time::{Duration,Instant};
     use ucell_code_lifetime::CodeRegistry;
     use ucell_runtime::{Runtime,ActorDecision};
@@ -266,6 +274,89 @@ mod tests{
         // The coordinator MUST NOT unfreeze a now-mixed release; a
         // supervising operator will close/recover this Actor.
         actor.close();
+        runtime.shutdown();
+    }
+    #[test]
+    fn full_release_session_rebinds_handler_before_healthy_resume(){
+        let registry=Arc::new(CodeRegistry::new(image(1),3).unwrap());
+        let manager=coordinator(Arc::clone(&registry));
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let previous_calls=Arc::new(AtomicUsize::new(0));
+        let old_calls=Arc::clone(&previous_calls);
+        let route=VersionedActorRoute::spawn(
+            &runtime,4,registry.pin(1).unwrap(),move |_:u64,_|{
+                old_calls.fetch_add(1,Ordering::SeqCst);
+                ActorDecision::Continue
+            }
+        ).unwrap();
+        let actor_id=route.actor().id();
+        let state=cell();
+        let mut session=PausedReleaseSession::begin(
+            &manager,&[(route.actor(),&state)],schema(2),4096
+        ).unwrap();
+        session.migrate_and_activate().unwrap();
+        assert!(route.actor().is_paused());
+        assert_eq!(route.current_release(),(1,[1;32]));
+        let latest_calls=Arc::new(AtomicUsize::new(0));
+        let new_calls=Arc::clone(&latest_calls);
+        let permit=&session.paused_actors().unwrap()[0];
+        let rebind=route.rebind(permit,&registry,[1;32],[2;32],
+            move |_:u64,_|{
+                new_calls.fetch_add(1,Ordering::SeqCst);
+                ActorDecision::Continue
+            }).unwrap();
+        assert!(route.verifies_active_binding(permit,&registry));
+        let pauses=session.finish(true).unwrap();
+        assert_eq!(manager.phase(),ReleasePhase::Committed);
+        assert!(route.actor().is_paused());
+        // The host accepted the new native route after its ABI gate.
+        // The old handler receipt is retired only while all are paused.
+        drop(rebind);
+        assert!(matches!(pauses.resume_all(),Ok(1)));
+        assert_eq!(route.actor().id(),actor_id);
+        route.actor().try_send(7).unwrap();
+        let limit=Instant::now()+Duration::from_secs(3);
+        while latest_calls.load(Ordering::SeqCst)!=1{
+            assert!(Instant::now()<limit);
+            std::thread::yield_now();
+        }
+        assert_eq!(previous_calls.load(Ordering::SeqCst),0);
+        runtime.shutdown();
+    }
+    #[test]
+    fn failed_health_gate_reverts_state_code_and_exact_handler_binding(){
+        let registry=Arc::new(CodeRegistry::new(image(1),3).unwrap());
+        let manager=coordinator(Arc::clone(&registry));
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let old_calls=Arc::new(AtomicUsize::new(0));
+        let old_count=Arc::clone(&old_calls);
+        let route=VersionedActorRoute::spawn(
+            &runtime,4,registry.pin(1).unwrap(),move |_:u64,_|{
+                old_count.fetch_add(1,Ordering::SeqCst);
+                ActorDecision::Continue
+            }
+        ).unwrap();
+        let state=cell();
+        let mut session=PausedReleaseSession::begin(
+            &manager,&[(route.actor(),&state)],schema(2),4096
+        ).unwrap();
+        session.migrate_and_activate().unwrap();
+        let rebind=route.rebind(
+            &session.paused_actors().unwrap()[0],
+            &registry,[1;32],[2;32],|_:u64,_|ActorDecision::Stop
+        ).unwrap();
+        let pauses=session.finish(false).unwrap();
+        assert_eq!(registry.active_ticket().0,1);
+        assert_eq!(state.version(),1);
+        assert!(rebind.rollback(&pauses.pauses()[0]).is_ok());
+        assert!(route.verifies_active_binding(&pauses.pauses()[0],&registry));
+        assert!(matches!(pauses.resume_all(),Ok(1)));
+        route.actor().try_send(9).unwrap();
+        let limit=Instant::now()+Duration::from_secs(3);
+        while old_calls.load(Ordering::SeqCst)!=1{
+            assert!(Instant::now()<limit);
+            std::thread::yield_now();
+        }
         runtime.shutdown();
     }
     #[test]
