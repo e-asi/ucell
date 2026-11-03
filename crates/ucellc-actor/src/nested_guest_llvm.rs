@@ -507,3 +507,162 @@ fn main(){
   directory_hash:contract.directory_hash,
  })
 }
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use ucellc_parser::parse;
+ fn fixture()->Program{
+  parse(r#"
+   module game.actor;
+   actor Inbox {
+    state {
+     @id(2) active:bool=true
+     @id(1) last:Option<Result<u64,bool>>=Some(Ok(18446744073709551615))
+    }
+    on @id(9) Read()->Option<Result<u64,bool>> {
+     return state.last;
+    }
+    on @id(7) Echo(input:Option<Result<u64,bool>>)
+      ->Option<Result<u64,bool>> {
+     return input;
+    }
+    on @id(11) Enabled(flag:bool)->bool {
+     return flag && state.active;
+    }
+   }
+  "#).unwrap()
+ }
+ #[test]
+ fn native_actor_compiles_readonly_recursive_handler_as_one_guest_code_image(){
+  let program=fixture();
+  let built=generate(&program,"Inbox",4,Path::new("/tmp/ucell")).unwrap();
+  let contract=ActorTypeContract::compile(&program,"Inbox",4).unwrap();
+  assert_eq!(built.generated.initial_state,contract.initial_state_bytes().unwrap());
+  assert_eq!(built.generated.message_catalog,contract.catalog_bytes().unwrap());
+  assert_eq!(built.directory,contract.directory);
+  assert_eq!(built.directory_hash,contract.directory_hash);
+  assert_eq!(built.generated.schema,contract.state_schema);
+  assert!(built.generated.source.contains("ucell_guest_v1"));
+  assert!(built.generated.source.contains("checked_state(&state)"));
+  assert!(built.generated.source.contains("decode_typed("));
+  assert!(built.generated.source.contains("return Ok(Value::Null)")==false);
+  assert!(built.generated.source.contains(
+   "extern \"C\" { fn ucell_actor_Inbox_Echo_invoke("
+  ));
+  assert!(built.generated.source.contains("if status!=0"));
+  assert!(built.generated.source.contains("checked_state(&migrated)"));
+  assert!(built.llvm_ir.contains(
+   "define [24 x i8] @ucell___ucell_actor_Inbox_Read("
+  ),"{}",built.llvm_ir);
+  assert!(built.llvm_ir.contains(
+   "define i32 @ucell_actor_Inbox_Read_invoke("
+  ));
+  assert!(built.llvm_ir.contains(
+   "define i32 @ucell_actor_Inbox_Echo_invoke(ptr %in0, ptr %in1, ptr %in2, ptr %out)"
+  ));
+  assert!(built.llvm_ir.contains(
+   "define i32 @ucell_actor_Inbox_Enabled_invoke("
+  ));
+  assert!(built.llvm_ir.contains(
+   "load [24 x i8], ptr %in0, align 1"
+  ));
+  assert!(built.llvm_ir.contains(
+   "store [24 x i8] %reply, ptr %out, align 1"
+  ));
+  assert!(built.llvm_ir.contains("icmp ule i8 %bool"));
+  assert!(built.llvm_ir.contains("ret i32 1"));
+  assert!(!built.llvm_ir.contains("define i32 @main()"));
+  assert!(built.generated.cargo_toml.contains("ucellc-actor"));
+  assert!(built.generated.cargo_toml.contains("build = \"build.rs\""));
+  assert!(built.build_script.contains("cargo:rustc-link-arg-cdylib"));
+ }
+ #[test]
+ fn recursive_native_handlers_retain_tagged_match_and_reply_type(){
+  let program=parse(r#"
+   actor Echo {
+    state { @id(1) fallback:Option<Result<u64,bool>>=None() }
+    on @id(7) Filter(input:Option<Result<u64,bool>>)
+      ->Option<Result<u64,bool>>{
+     match input {
+      Some(inner)=>{
+       match inner {
+        Ok(number)=>{return Some(Ok(number));},
+        Err(reason)=>{return Some(Err(reason));}
+       }
+      },
+      None=>{return state.fallback;}
+     }
+    }
+   }
+  "#).unwrap();
+  let result=generate(&program,"Echo",1,Path::new("/tmp/ucell")).unwrap();
+  assert!(result.llvm_ir.contains("extractvalue [24 x i8]"));
+  assert!(result.llvm_ir.contains("extractvalue [16 x i8]"));
+  assert!(result.llvm_ir.contains("call void @llvm.trap()"));
+  assert!(result.generated.source.contains("ValueShape::Option("));
+  assert!(result.generated.source.contains("let reply=encode_typed("));
+ }
+ #[test]
+ fn actor_ffi_bridge_keeps_full_unsigned_bits_and_exact_bool_byte(){
+  let bytes=llvm_bridge("X","Read",&[
+   ValueShape::U64,ValueShape::Bool
+  ],Some(&ValueShape::U64)).unwrap();
+  assert!(bytes.contains("load i8, ptr %p0_7, align 1"));
+  assert!(bytes.contains("shl i64 %w0_7, 56"));
+  assert!(bytes.contains("lshr i64 %reply, 56"));
+  assert!(bytes.contains("%valid1 = icmp ule i8 %bool1, 1"));
+  assert!(bytes.contains("br i1 %valid1, label %good1, label %invalid"));
+  assert!(!bytes.contains("load i64, ptr %in0"));
+  assert!(!bytes.contains("store i64 %reply"));
+  let output=llvm_bridge("X","Ok",&[ValueShape::U64],
+   Some(&ValueShape::Bool)).unwrap();
+  assert!(output.contains("zext i1 %reply to i8"));
+ }
+ #[test]
+ fn state_mutation_and_noncooperative_native_work_are_not_silently_compiled(){
+  for source in [
+   r#"actor Bad{state{@id(1) x:Option<u64>=None()}
+      on @id(1) Change()->Option<u64>{
+       state.x=Some(3);return state.x;
+      }}"#,
+   r#"actor Bad{state{@id(1) x:Option<u64>=None()}
+      on @id(1) Change()->Option<u64>{
+       state.x=Some(7);return Some(8);
+      }}"#,
+   r#"actor Bad{state{@id(1) x:Option<u64>=None()}
+      on @id(1) Unsafe(input:u64)->u64{
+       return input+1;
+      }}"#,
+   r#"actor Bad{state{@id(1) x:Option<u64>=None()}
+      on @id(1) Loop()->Option<u64>{
+       while true{return None();}
+       return state.x;
+      }}"#,
+   r#"actor Bad{state{@id(1) x:Option<u64>=None()}
+      on @id(1) Call()->Option<u64>{
+       return helper();
+      }}"#,
+   r#"actor Bad{state{@id(1) x:Option<u64>=None()}
+      async on @id(1) Work()->Option<u64>{return state.x;}}"#,
+  ]{
+   let ast=parse(source).unwrap();
+   assert!(generate(&ast,"Bad",1,Path::new("/tmp/ucell")).is_err(),
+    "{source}");
+  }
+ }
+ #[test]
+ fn native_actor_detects_mismatched_return_and_invalid_state_field(){
+  for source in [
+   r#"actor X{state{@id(1) last:Option<u64>=None()}
+     on @id(1) Reply(v:Option<u64>)->Option<Result<u64,bool>>{
+      return v;
+     }}"#,
+   r#"actor X{state{@id(1) last:Option<u64>=None()}
+     on @id(1) Reply()->Option<u64>{return state.missing;}}"#,
+  ]{
+   assert!(generate(&parse(source).unwrap(),"X",1,Path::new("/tmp"))
+    .is_err(),"{source}");
+  }
+ }
+}
