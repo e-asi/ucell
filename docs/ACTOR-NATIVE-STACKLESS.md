@@ -19,7 +19,7 @@ i32 ucell_stackless_<function>(u8* frame, u32* fuel)
 返回码：`0=Complete`、`1=Yielded`、`2=Failed`、`3=InvalidFrame`。
 
 - 只有 `CodeImage` 原始版本中与 FrameLayout 指纹**严格对应**的函数指针才能执行此接口。
-- `NativeFrame::new` 使用已通过 `nested::verify` 的 MIR 和所有参数类型创建一块 **CodeImage 固定的、非持久化**帧缓冲区。其首部占 96 字节，包含 magic（`UCELLS01`）、PC、Phi 前驱、帧状态、代码版本、32 字节 release ID、32 字节编译器私有帧指纹。
+- `NativeFrame::new` 使用已通过 `nested::verify` 的 MIR 和所有参数类型创建一块 **CodeImage 固定的、运行期私有**帧缓冲区。其首部占 96 字节，包含 magic（`UCELLS01`）、PC、Phi 前驱、帧状态、Schema 版本、代码版本、32 字节 release ID、32 字节编译器私有帧指纹。
 - 其后是按 SSA Register ID 顺序的规范化 inline LE 值槽，再后面是**单次成功返回**的 reply 槽与按 Actor 稳定字段 ID 排序的状态输出槽。
 - 新生成的 LLVM 只允许访问私有 `frame` 和 `fuel`；入口对 magic、PC 和状态做基本校验，Host 在调用前后比较 release ID、版本、布局指纹。**这仍不是防恶意原生代码的安全沙箱。**
 - Host 的代码绑定不能靠普通 SHA-256 文本摘要自证：`unsafe NativeTask::new` 与 `unsafe ActorPlan::start_native` 要求调用者从同一份已认证、已 pin 的 CodeImage 装载函数地址。签名目录校验/强制装载器还未打通。
@@ -43,7 +43,7 @@ i32 ucell_stackless_<function>(u8* frame, u32* fuel)
 ## 资源和边界
 
 - 原生帧最多 128 KiB、2048 个寄存器，每个函数最多 65536 个步骤和 35 万行新 LLVM IR；大型单个递归 Make/Extract 仍会产生多个机器指令，**这不是任意机器指令级抢占**。
-- Canonical LE **标量寄存器值**按字节读写，不依赖目标机器 endian；**但首部 PC / status 目前使用 LLVM native u32 load/store，因此本版 NativeFrame 明确拒绝 big-endian Host**。这一限制需要后续将首部也改为逐字节编码才能解除。只有同一 CodeImage 的**临时私有帧**可用于执行，不支持磁盘/网络持久恢复、不支持不同 CodeImage 间搬运 PC 或类型标签。
+- Canonical LE **标量寄存器值**按字节读写，不依赖目标机器 endian；**但首部 PC / status / state schema 目前使用 LLVM native u32 load/store，因此本版 NativeFrame 明确拒绝 big-endian Host**。这一限制需要后续将首部也改为逐字节编码才能解除。只有同一 CodeImage 的**私有帧**可用于执行。现已提供带完整性校验的 `NativeFrame::checkpoint/restore` 与 Actor 级单次所有权转移检查点，但**不等于具备可信、可防回滚的跨进程持久恢复系统**，也不支持跨不同 CodeImage 搬运 PC 或类型标签。参见 `docs/ACTOR-CHECKPOINT-HOTUPGRADE.md`。
 - 当前只接受已验证的**无外部调用** Actor Handler。未支持 `Op::Call`、FFI、异步 I/O、spawn、等待、抢占任何不配合的外部原生调用。
 - 没有自动完成 ARB 签名与 loader 认证、真正的动态库原生函数加载/运行、Windows/Linux 链接兼容验收，也没有 benchmark。有关 CodeImage 签名/回收、扩展模块和旧 Handler 提交语义仍需要端到端验证。
 
