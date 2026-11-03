@@ -1586,14 +1586,6 @@ mod tests{
  }
  #[test]
  fn generic_option_and_result_functions_are_lowered_into_concrete_tagged_mir(){
-  let ast=parse(
-   "fn wrap<T>(v:T)->Option<T>{return Some(v);} \
-    fn forward<T>(v:Option<T>)->Option<T>{return v;} \
-    fn same<T,E>(v:Result<T,E>)->Result<T,E>{return v;} \
-    fn main()->Option<u64>{let x:Option<u64>=wrap(7); \
-    let y:Option<u64>=forward(x); \
-    let z:Result<u64,bool>=same(Ok(8));return y;}"
-  ).unwrap();
   // The nested constructor needs an explicit type context for
   // generic parameter inference. A direct Ok(...) is resolved
   // against a formal typed Result<T,E> only in later profiles.
@@ -1606,7 +1598,6 @@ mod tests{
     let z:Result<u64,bool>=Ok(8); \
     let w:Result<u64,bool>=same(z);return y;}"
   ).unwrap();
-  let _=ast;
   let functions=lower(&typed).unwrap();
   let names=functions.iter().map(|f|f.name.as_str())
    .collect::<HashSet<_>>();
