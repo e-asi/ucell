@@ -1,0 +1,330 @@
+//! Host-controlled process-local Actor release transaction.
+//! Supports reversible inbox quiescence and state/CodeImage publication.
+//! This is NOT an atomic distributed or external-I/O transaction.
+use std::sync::Arc;
+use ucell_code_lifetime::CodeImage;
+use ucell_runtime::{ActorPauseBatch,ActorRef,PauseBatchError};
+use ucell_schema::Schema;
+use super::{
+    BatchMigrationReceipt,ReleasePhase,UpgradeCoordinator,UpgradeError,
+    VersionedCell,migrate_additive_paused_batch_bounded,
+};
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum LiveReleaseError{
+    Upgrade(UpgradeError),
+    Pause(PauseBatchError),
+    NotQuiescent,
+    NotMigrated,
+    /// A migration committed, but state rollback encountered a
+    /// concurrent Actor mutation. Retain pause tokens: FAIL CLOSED.
+    RollbackConflict,
+    /// Part of the group reopened after coordinator commit; callers
+    /// must supervise recovery of the remaining frozen Actors.
+    ResumeInterrupted{completed:usize},
+}
+impl From<UpgradeError> for LiveReleaseError{
+    fn from(error:UpgradeError)->Self{Self::Upgrade(error)}
+}
+impl From<PauseBatchError> for LiveReleaseError{
+    fn from(error:PauseBatchError)->Self{Self::Pause(error)}
+}
+
+/// Owns all exclusive Actor safepoints through a state-and-code-image
+/// release. A host must PREPARE and PREFLIGHT the verified CodeImage
+/// using UpgradeCoordinator before calling begin().
+///
+/// Dropping an unfinished session is deliberately fail-closed:
+/// the noncloneable ActorPause capabilities are discarded without
+/// reopening admission. Recovery requires explicit Actor supervision.
+pub struct PausedReleaseSession<'a,M:Send+'static>{
+    coordinator:&'a UpgradeCoordinator,
+    pauses:Option<ActorPauseBatch<M>>,
+    cells:Vec<&'a VersionedCell>,
+    schema:Schema,
+    max_prepared_bytes:usize,
+    receipt:Option<BatchMigrationReceipt>,
+}
+impl<'a,M:Send+'static> PausedReleaseSession<'a,M>{
+    /// Acquire all Actor pauses as one group, or revoke every newly
+    /// acquired pause if admission of a later Actor fails.
+    ///
+    /// The supplied Actor-to-state-cell association is a host contract.
+    /// Duplicate ActorIds are rejected before any pause, and duplicate
+    /// state cells are rejected before any actual migration.
+    pub fn begin(
+        coordinator:&'a UpgradeCoordinator,
+        entries:&[(&ActorRef<M>,&'a VersionedCell)],
+        schema:Schema,
+        max_prepared_bytes:usize,
+    )->Result<Self,LiveReleaseError>{
+        let image=coordinator.preflight_image()?;
+        if image.state_schema!=schema.version{
+            return Err(LiveReleaseError::Upgrade(UpgradeError::WrongVersion));
+        }
+        let actors=entries.iter().map(|(actor,_)|*actor)
+            .collect::<Vec<_>>();
+        let pauses=ActorPauseBatch::acquire(&actors)?;
+        Ok(Self{
+            coordinator,
+            pauses:Some(pauses),
+            cells:entries.iter().map(|(_,cell)|*cell).collect(),
+            schema,max_prepared_bytes,receipt:None,
+        })
+    }
+    pub fn len(&self)->usize{self.cells.len()}
+    pub fn all_quiescent(&self)->bool{
+        self.pauses.as_ref().is_some_and(ActorPauseBatch::all_quiescent)
+    }
+    pub fn migrated(&self)->bool{self.receipt.is_some()}
+    /// Migrate every quiescent state using the exact preflighted pin,
+    /// then CAS-activate that image against the saved registry epoch.
+    ///
+    /// If activation fails, attempt to restore ALL Actor states before
+    /// returning. If that rollback fails, leave the receipt and every
+    /// pause capability owned here, and return RollbackConflict.
+    pub fn migrate_and_activate(&mut self)->Result<usize,LiveReleaseError>{
+        if self.receipt.is_some(){
+            return Err(UpgradeError::InvalidPhase.into());
+        }
+        let pauses=self.pauses.as_ref().ok_or(LiveReleaseError::NotMigrated)?;
+        if !pauses.all_quiescent(){return Err(LiveReleaseError::NotQuiescent);}
+        let image=self.coordinator.preflight_image()?;
+        let entries=pauses.pauses().iter().zip(self.cells.iter())
+            .map(|(pause,cell)|(pause,*cell)).collect::<Vec<_>>();
+        let receipt=migrate_additive_paused_batch_bounded(
+            &entries,image,self.schema.clone(),self.max_prepared_bytes
+        )?;
+        // Nobody may dispatch through this Actor between the pause
+        // gate and publication, but any separate VersionedCell writer
+        // must still be detected via the CAS-bound receipt.
+        if receipt.verify_published(&self.cells).is_err(){
+            if receipt.rollback(&self.cells).is_err(){
+                self.receipt=Some(receipt);
+                return Err(LiveReleaseError::RollbackConflict);
+            }
+            return Err(UpgradeError::StateConflict.into());
+        }
+        if let Err(error)=self.coordinator.activate(){
+            if receipt.rollback(&self.cells).is_err(){
+                self.receipt=Some(receipt);
+                return Err(LiveReleaseError::RollbackConflict);
+            }
+            return Err(error.into());
+        }
+        // A second independent coordinator may still attempt to
+        // supersede this publication. Finalization rechecks the active
+        // epoch, and any conflict leaves the Actor group frozen.
+        self.receipt=Some(receipt);
+        self.coordinator.start_migration()?;
+        Ok(self.cells.len())
+    }
+    /// Require a still-valid migrated snapshot. This check makes no
+    /// reservation; Actors must remain quiescent until release finish.
+    pub fn verify_published(&self)->Result<(),LiveReleaseError>{
+        if !self.all_quiescent(){return Err(LiveReleaseError::NotQuiescent);}
+        self.receipt.as_ref().ok_or(LiveReleaseError::NotMigrated)?
+            .verify_published(&self.cells)?;
+        Ok(())
+    }
+    /// Finish a health-gated release while admission remains frozen.
+    ///
+    /// healthy=true: verify state receipt, CAS-commit the code epoch,
+    /// then explicitly resume each Actor.
+    /// healthy=false: roll back ALL states first, then CAS-republish
+    /// the previous CodeImage, then resume old Actor handlers.
+    /// Any conflict prevents reopening admission. Neither path
+    /// rolls back network/disk side effects or untracked async/FFI.
+    pub fn finish(&mut self,healthy:bool)->Result<usize,LiveReleaseError>{
+        if !self.all_quiescent(){return Err(LiveReleaseError::NotQuiescent);}
+        let receipt=self.receipt.as_ref().ok_or(LiveReleaseError::NotMigrated)?;
+        if healthy{
+            receipt.verify_published(&self.cells)?;
+        }else{
+            receipt.rollback(&self.cells)
+                .map_err(|_|LiveReleaseError::RollbackConflict)?;
+        }
+        self.coordinator.commit(healthy)?;
+        self.receipt=None;
+        let pauses=self.pauses.take().ok_or(LiveReleaseError::NotMigrated)?;
+        match pauses.resume_all(){
+            Ok(count)=>Ok(count),
+            Err((error,remaining))=>{
+                self.pauses=Some(remaining);
+                match error{
+                    PauseBatchError::ResumeInterrupted{completed}=>{
+                        Err(LiveReleaseError::ResumeInterrupted{completed})
+                    }
+                    other=>Err(LiveReleaseError::Pause(other)),
+                }
+            }
+        }
+    }
+    /// Cancel an UNPUBLISHED, uncommitted release. Does not silently
+    /// recover state if a migration receipt is still outstanding.
+    pub fn cancel_prepared(&mut self)->Result<usize,LiveReleaseError>{
+        if self.receipt.is_some(){
+            return Err(UpgradeError::InvalidPhase.into());
+        }
+        if self.coordinator.phase()!=ReleasePhase::Preflight{
+            return Err(UpgradeError::InvalidPhase.into());
+        }
+        self.coordinator.cancel_prepared()?;
+        let pauses=self.pauses.take().ok_or(LiveReleaseError::NotMigrated)?;
+        pauses.cancel().map_err(LiveReleaseError::Pause)
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::{mpsc,Arc};
+    use std::time::{Duration,Instant};
+    use ucell_code_lifetime::CodeRegistry;
+    use ucell_runtime::{Runtime,ActorDecision};
+    use ucell_schema::{Field,Kind,Value};
+
+    fn image(version:u64)->CodeImage{
+        CodeImage::new(version,[version as u8;32],version as u32,())
+    }
+    fn schema(version:u32)->Schema{
+        let mut fields=vec![Field{
+            id:1,name:"gold".into(),kind:Kind::I64,default:None
+        }];
+        if version==2{
+            fields.push(Field{
+                id:2,name:"energy".into(),kind:Kind::U64,
+                default:Some(Value::U64(10))
+            });
+        }
+        Schema{type_id:15,version,fields}
+    }
+    fn cell()->VersionedCell{
+        VersionedCell::new(
+            Arc::new(image(1)),schema(1),
+            Value::Record(BTreeMap::from([(1,Value::I64(7))]))
+        ).unwrap()
+    }
+    fn coordinator(registry:Arc<CodeRegistry>)->UpgradeCoordinator{
+        let release=UpgradeCoordinator::new(registry);
+        release.prepare_verified(image(2)).unwrap();
+        release.preflight(2).unwrap();
+        release
+    }
+    #[test]
+    fn healthy_session_migrates_and_resumes_same_actor_identity(){
+        let registry=Arc::new(CodeRegistry::new(image(1),3).unwrap());
+        let manager=coordinator(Arc::clone(&registry));
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let actor=runtime.spawn(4,|_:u64,_|ActorDecision::Continue).unwrap();
+        let original=actor.id();
+        let state=cell();
+        let mut session=PausedReleaseSession::begin(
+            &manager,&[(&actor,&state)],schema(2),4096
+        ).unwrap();
+        assert!(session.all_quiescent());
+        assert_eq!(session.migrate_and_activate(),Ok(1));
+        assert_eq!(registry.active_ticket().0,2);
+        assert_eq!(session.verify_published(),Ok(()));
+        assert_eq!(session.finish(true),Ok(1));
+        assert_eq!(manager.phase(),ReleasePhase::Committed);
+        assert_eq!(state.version(),2);
+        assert_eq!(actor.id(),original);
+        assert!(actor.try_send(3).is_ok());
+        runtime.shutdown();
+    }
+    #[test]
+    fn unhealthy_session_restores_states_and_previous_default_before_resume(){
+        let registry=Arc::new(CodeRegistry::new(image(1),3).unwrap());
+        let manager=coordinator(Arc::clone(&registry));
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let actor=runtime.spawn(4,|_:u64,_|ActorDecision::Continue).unwrap();
+        let state=cell();
+        let mut session=PausedReleaseSession::begin(
+            &manager,&[(&actor,&state)],schema(2),4096
+        ).unwrap();
+        session.migrate_and_activate().unwrap();
+        assert_eq!(session.finish(false),Ok(1));
+        assert_eq!(manager.phase(),ReleasePhase::Aborted);
+        assert_eq!(registry.active_ticket().0,1);
+        assert_eq!(state.version(),1);
+        assert!(actor.try_send(5).is_ok());
+        runtime.shutdown();
+    }
+    #[test]
+    fn external_publication_epoch_conflict_reverts_state_and_stays_frozen(){
+        let registry=Arc::new(CodeRegistry::new(image(1),3).unwrap());
+        let manager=coordinator(Arc::clone(&registry));
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let actor=runtime.spawn(4,|_:u64,_|ActorDecision::Continue).unwrap();
+        let state=cell();
+        let mut session=PausedReleaseSession::begin(
+            &manager,&[(&actor,&state)],schema(2),4096
+        ).unwrap();
+        // ABA: the same default release is republished at a NEW epoch.
+        drop(registry.activate(1).unwrap());
+        assert_eq!(
+            session.migrate_and_activate(),
+            Err(LiveReleaseError::Upgrade(UpgradeError::ConcurrentActivation))
+        );
+        assert_eq!(state.version(),1);
+        assert_eq!(registry.active_ticket().0,1);
+        assert!(actor.is_paused());
+        assert_eq!(session.cancel_prepared(),Ok(1));
+        assert!(actor.try_send(8).is_ok());
+        runtime.shutdown();
+    }
+    #[test]
+    fn session_refuses_migration_while_any_old_handler_is_running(){
+        let registry=Arc::new(CodeRegistry::new(image(1),3).unwrap());
+        let manager=coordinator(Arc::clone(&registry));
+        let mut runtime=Runtime::new(2,1).unwrap();
+        let first=runtime.spawn(4,|_:u64,_|ActorDecision::Continue).unwrap();
+        let (entered_tx,entered_rx)=mpsc::channel();
+        let (resume_tx,resume_rx)=mpsc::channel();
+        let second=runtime.spawn(4,move |_:u64,_|{
+            entered_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+            ActorDecision::Continue
+        }).unwrap();
+        second.try_send(1).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let a=cell();
+        let b=cell();
+        let mut session=PausedReleaseSession::begin(
+            &manager,&[(&first,&a),(&second,&b)],schema(2),4096
+        ).unwrap();
+        assert_eq!(session.migrate_and_activate(),
+            Err(LiveReleaseError::NotQuiescent));
+        assert_eq!((a.version(),b.version()),(1,1));
+        assert_eq!(registry.active_ticket().0,1);
+        resume_tx.send(()).unwrap();
+        let deadline=Instant::now()+Duration::from_secs(3);
+        while !session.all_quiescent(){
+            assert!(Instant::now()<deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(session.migrate_and_activate(),Ok(2));
+        assert_eq!(session.finish(true),Ok(2));
+        runtime.shutdown();
+    }
+    #[test]
+    fn session_cancel_prepared_unfreezes_every_actor_without_publication(){
+        let registry=Arc::new(CodeRegistry::new(image(1),3).unwrap());
+        let manager=coordinator(Arc::clone(&registry));
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let first=runtime.spawn(4,|_:u64,_|ActorDecision::Continue).unwrap();
+        let second=runtime.spawn(4,|_:u64,_|ActorDecision::Continue).unwrap();
+        let a=cell();let b=cell();
+        let mut session=PausedReleaseSession::begin(
+            &manager,&[(&first,&a),(&second,&b)],schema(2),4096
+        ).unwrap();
+        assert_eq!(session.cancel_prepared(),Ok(2));
+        assert_eq!(manager.phase(),ReleasePhase::Aborted);
+        assert_eq!(registry.active_ticket().0,1);
+        assert!(first.try_send(1).is_ok());
+        assert!(second.try_send(2).is_ok());
+        runtime.shutdown();
+    }
+}
