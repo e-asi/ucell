@@ -497,6 +497,35 @@ fn guest_source(
  code.push_str(&original.replace(marker,replacement));
  Ok(code)
 }
+/// Reuse the exact same Handler rewrite/type contract as native LLVM
+/// generation for the stackless MIR continuation executor. This does
+/// not emit a native image. Each returned function is recoverable and
+/// carries state captures in sorted stable state-field ID order.
+pub fn lower_actor_plan(
+ program:&Program,actor_name:&str,version:u32
+)->Result<(ActorTypeContract,Vec<ucellc_mir::nested::Function>)>{
+ let contract=ActorTypeContract::compile(program,actor_name,version)?;
+ let actor=program.items.iter().find_map(|item|match item{
+  Item::Actor(actor) if actor.name==actor_name=>Some(actor),_=>None,
+ }).ok_or_else(||CodegenError("Actor declaration missing".into()))?;
+ if contract.state.len()>64||contract.handlers.len()>128||
+   contract.handlers.iter().any(|handler|
+    contract.state.len()+handler.arguments.len()>128
+   ){
+  return fail("resumable Actor exceeds supported native schema budgets");
+ }
+ let native=source_functions(actor)?;
+ let names=contract.state.iter().map(|field|
+  format!("__ucell_actor_field_{}",field.name)
+ ).collect::<Vec<_>>();
+ let captures=contract.handlers.iter().map(|handler|(
+  format!("__ucell_actor_{}_{}",actor_name,handler.name),
+  names.clone()
+ )).collect::<HashMap<_,_>>();
+ let functions=ucellc_mir::nested::lower_with_captures(&native,&captures)
+  .map_err(|e|CodegenError(e.0))?;
+ Ok((contract,functions))
+}
 pub struct NestedActorLibrary{
  pub generated:GeneratedActor,
  pub llvm_ir:String,
