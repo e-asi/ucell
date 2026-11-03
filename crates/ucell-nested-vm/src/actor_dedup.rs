@@ -3,13 +3,13 @@
 //! CodeImage identity is rejected; it cannot be silently coalesced.
 //! This guarantees at-most-one local queue admission during retention,
 //! NOT durable exactly-once effects across process failures.
-use std::collections::HashMap;
+use std::collections::{HashMap,HashSet};
 use std::sync::{Arc,Mutex,MutexGuard};
 use std::time::{Duration,Instant};
 use sha2::{Digest,Sha256};
 use ucellc_actor::nested_contract::ActorTypeContract;
 use ucell_mailbox::{Tag,SendError};
-use crate::actor_inbox::{ActorInbox,QueuedCall,Receipt,IngressError};
+use crate::actor_inbox::{ActorInbox,QueuedCall,Receipt,IngressError,IngressBatchError};
 use crate::Fault;
 
 fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
@@ -19,6 +19,25 @@ fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
 pub enum Duplicate{Pending,Replayed(Receipt)}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Admit{Queued,Duplicate(Duplicate)}
+/// A batch is either fully admitted, or every original owned message
+/// is returned. Any existing request ID or duplicate within the batch
+/// rejects the entire batch instead of silently dropping elements.
+#[derive(Debug)]
+pub enum BatchAdmissionError{
+ Invalid(Fault,Vec<QueuedCall>),
+ Conflict(Vec<QueuedCall>),
+ Capacity(Vec<QueuedCall>),
+ Inbox(IngressBatchError),
+}
+impl BatchAdmissionError{
+ pub fn into_calls(self)->Vec<QueuedCall>{
+  match self{
+   Self::Invalid(_,calls)|Self::Conflict(calls)|Self::Capacity(calls)=>calls,
+   Self::Inbox(err)=>err.into_messages(),
+  }
+ }
+}
+
 #[derive(Debug)]
 pub enum AdmissionError{
  Invalid(Fault,QueuedCall),Conflict(QueuedCall),
@@ -122,6 +141,45 @@ impl DeduplicatedInbox{
    }
    Err(error)=>Err(AdmissionError::Inbox(error)),
   }
+ }
+ /// Atomically reserve all request IDs and admit the whole mailbox
+ /// batch. No duplicate is silently collapsed in a batch: callers
+ /// explicitly retry individual duplicate IDs for replay semantics.
+ pub fn submit_batch(
+  &self,calls:Vec<QueuedCall>
+ )->Result<(),BatchAdmissionError>{
+  if calls.is_empty(){return Ok(());}
+  let mut signatures=Vec::with_capacity(calls.len());
+  for call in &calls{
+   let signature=self.fingerprint(call)
+    .map_err(|e|BatchAdmissionError::Invalid(e,calls.iter()
+     .map(|v|QueuedCall{
+      request_id:v.request_id,handler_id:v.handler_id,
+      arguments:v.arguments.clone(),code:Arc::clone(&v.code),
+      deadline:v.deadline,
+     }).collect()
+    ))?;
+   signatures.push((call.request_id,signature));
+  }
+  let mut index=lock(&self.index);
+  Self::purge(&mut index,Instant::now());
+  let mut seen=HashSet::new();
+  if signatures.iter().any(|(id,_)|
+    !seen.insert(*id)||index.entries.contains_key(id)
+   ){
+   return Err(BatchAdmissionError::Conflict(calls));
+  }
+  if calls.len()>self.capacity.saturating_sub(index.entries.len()){
+   return Err(BatchAdmissionError::Capacity(calls));
+  }
+  self.inbox.try_send_batch(calls)
+   .map_err(BatchAdmissionError::Inbox)?;
+  for (id,fingerprint) in signatures{
+   index.entries.insert(id,Entry{
+    fingerprint,status:Status::Pending
+   });
+  }
+  Ok(())
  }
  /// On completion, store the already committed Actor receipt once.
  /// A successful reply is never synthesized before state revision CAS.
