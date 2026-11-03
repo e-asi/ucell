@@ -227,7 +227,6 @@ impl Runnable for NativeTask{
   )};
   match result{
    Ok(crate::Poll::Yielded)=>true,
-   Ok(value)|Err(value) if false=>{let _=value;false}
    Ok(value)=>{
     *self.result.lock().unwrap_or_else(|p|p.into_inner())=Some(value);
     self.finished.store(true,Ordering::Release);false
