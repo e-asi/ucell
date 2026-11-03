@@ -388,7 +388,7 @@ impl ActorTypeContract{
    return Err(error("typed Actor envelope is not a record"));
   };
 
-  if values.len()!=handler.arguments.len()+1{
+  if values.len()!=handler.arguments.len(){
    return Err(error("Actor wire contained unexpected fields"));
   }
   let mut args=Vec::new();
