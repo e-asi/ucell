@@ -49,6 +49,12 @@ impl NativeFrame{
   code:Arc<CodeImage>,function:&Function,
   signatures:&HashMap<String,Signature>,parameters:&[Value]
  )->Result<Self,Fault>{
+  // Frame header PC/status are currently emitted as unaligned native
+  // u32 loads, whereas the Host writes canonical LE. Until all header
+  // accesses become bytewise, explicitly refuse big-endian hosts.
+  if cfg!(target_endian="big"){
+   return Err(invalid("native stackless PC/status header requires little-endian Host"));
+  }
   nested::verify(function,signatures).map_err(|e|invalid(e.0))?;
   if function.blocks.iter().any(|block|block.operations.iter()
    .any(|op|matches!(op,Op::Call{..}|Op::CallUnit{..}))){
