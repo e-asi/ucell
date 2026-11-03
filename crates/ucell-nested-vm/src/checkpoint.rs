@@ -319,3 +319,113 @@ impl NativeTask{
   Ok(unsafe{NativeTask::new(frame,entry)})
  }
 }
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use ucellc_parser::parse;
+ use ucellc_mir::nested;
+ fn code()->Arc<CodeImage>{
+  Arc::new(CodeImage::new(4,[31u8;32],1,()))
+ }
+ fn function()->(Arc<Function>,HashMap<String,Signature>){
+  let source="fn inc(count:u64)->u64{\
+   while count<9{count+=1;}return count;}";
+  let ast=parse(source).unwrap();
+  let captures=HashMap::from([("inc".to_owned(),vec!["count".to_owned()])]);
+  let mut functions=nested::lower_with_captures(&ast,&captures).unwrap();
+  let f=Arc::new(functions.remove(0));
+  let sig=HashMap::from([(f.name.clone(),f.signature.clone())]);
+  (f,sig)
+ }
+ fn finish(machine:&mut Machine)->crate::Poll{
+  let mut tries=0;
+  loop{
+   let r=machine.poll(2);
+   if r!=crate::Poll::Yielded{return r;}
+   tries+=1;
+   assert!(tries<100_000);
+  }
+ }
+ #[test]
+ fn mir_checkpoint_replays_no_instructions_and_keeps_phi_loop_state(){
+  let (function,sigs)=function();
+  let mut original=Machine::new(code(),Arc::clone(&function),&sigs,
+   &[Value::U64(2)]).unwrap();
+  assert_eq!(original.poll(7),crate::Poll::Yielded);
+  let before=original.cursor();
+  let packet=original.checkpoint().unwrap();
+  let mut restored=Machine::restore(code(),function,&sigs,&packet).unwrap();
+  assert_eq!(restored.cursor(),before);
+  assert_eq!(original.poll(0),crate::Poll::Yielded);
+  assert_eq!(finish(&mut original),finish(&mut restored));
+  assert!(original.checkpoint().is_err());
+  assert!(restored.checkpoint().is_err());
+ }
+ #[test]
+ fn mir_checkpoint_rejects_corruption_wrong_image_and_wrong_function(){
+  let (function,sigs)=function();
+  let frame=Machine::new(code(),Arc::clone(&function),&sigs,
+   &[Value::U64(0)]).unwrap();
+  let packet=frame.checkpoint().unwrap();
+  let mut tampered=packet.clone();
+  *tampered.last_mut().unwrap()^=0x40;
+  assert!(Machine::restore(code(),Arc::clone(&function),&sigs,&tampered).is_err());
+  assert!(Machine::restore(
+   Arc::new(CodeImage::new(5,[31u8;32],1,())),
+   Arc::clone(&function),&sigs,&packet
+  ).is_err());
+  assert!(Machine::restore(
+   Arc::new(CodeImage::new(4,[30u8;32],1,())),
+   Arc::clone(&function),&sigs,&packet
+  ).is_err());
+  let mut other=(*function).clone();
+  other.name="other_name".into();
+  assert!(Machine::restore(code(),Arc::new(other),&sigs,&packet).is_err());
+  assert!(Machine::restore(code(),function,&sigs,&packet[..20]).is_err());
+ }
+ #[test]
+ fn native_checkpoint_is_frame_exact_and_does_not_migrate_abi(){
+  let (function,sigs)=function();
+  let frame=NativeFrame::new(code(),&function,&sigs,&[Value::U64(3)]).unwrap();
+  let packet=frame.checkpoint().unwrap();
+  let restored=NativeFrame::restore(code(),&function,&sigs,&packet).unwrap();
+  assert_eq!(restored.pc().unwrap(),frame.pc().unwrap());
+  assert_eq!(restored.layout(),frame.layout());
+  assert_eq!(restored.code_version(),4);
+  assert!(restored.frame_size()<=MAX_STACKLESS_FRAME_BYTES);
+  let mut corrupt=packet.clone();
+  corrupt[ENVELOPE_HEADER+24]^=1;
+  assert!(NativeFrame::restore(code(),&function,&sigs,&corrupt).is_err());
+  assert!(NativeFrame::restore(
+   Arc::new(CodeImage::new(4,[22u8;32],1,())),
+   &function,&sigs,&packet
+  ).is_err());
+ }
+ #[test]
+ fn native_checkpoint_restores_yielded_pc_and_rejects_invalid_positions(){
+  let (function,sigs)=function();
+  let mut frame=NativeFrame::new(code(),&function,&sigs,
+   &[Value::U64(5)]).unwrap();
+  frame.bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+  frame.bytes[16..20].copy_from_slice(&1u32.to_le_bytes());
+  let packet=frame.checkpoint().unwrap();
+  let resumed=NativeFrame::restore(code(),&function,&sigs,&packet).unwrap();
+  assert_eq!(resumed.pc().unwrap(),2);
+  let mut forged=frame;
+  forged.bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+  let packet=forged.checkpoint().unwrap();
+  assert!(NativeFrame::restore(code(),&function,&sigs,&packet).is_err());
+ }
+ #[test]
+ fn checksum_wrapper_rejects_trailing_data_wrong_magic_and_bad_length(){
+  let saved=seal(MIR_MAGIC,b"hello").unwrap();
+  assert_eq!(open(MIR_MAGIC,&saved).unwrap(),b"hello");
+  assert!(open(NATIVE_MAGIC,&saved).is_err());
+  let mut extra=saved.clone();extra.push(0);
+  assert!(open(MIR_MAGIC,&extra).is_err());
+  let mut wrong=saved;wrong[8]=0xff;
+  assert!(open(MIR_MAGIC,&wrong).is_err());
+  assert!(seal(MIR_MAGIC,&vec![0;MAX_CHECKPOINT_BYTES]).is_err());
+ }
+}
