@@ -534,6 +534,61 @@ mod tests{
  use super::*;
  use ucellc_parser::parse;
  #[test]
+ fn shallow_option_result_templates_specialize_to_concrete_native_abi(){
+  let program=parse(
+   "fn wrap<T>(value:T)->Option<T>{return Some(value);} \
+    fn forward<T>(value:Option<T>)->Option<T>{return value;} \
+    fn propagate<T,E>(value:Result<T,E>)->Result<T,E>{return value;} \
+    fn main()->Option<i64>{let value:Option<i64>=wrap(7); \
+    let next:Option<i64>=forward(value); \
+    let response:Result<i64,bool>=Ok(9); \
+    let ignored:Result<i64,bool>=propagate(response);return next;}"
+  ).unwrap();
+  let out=specialize(&program).unwrap();
+  for (name,expected) in [
+   ("__ucell_mono_wrap__i64","Option"),
+   ("__ucell_mono_forward__i64","Option"),
+   ("__ucell_mono_propagate__i64_bool","Result"),
+  ]{
+   let f=out.items.iter().find_map(|item|match item{
+    Item::Function(f) if f.name==name=>Some(f),_=>None
+   }).unwrap_or_else(||panic!("missing specialization: {name}"));
+   assert_eq!(f.output.as_ref().unwrap().name,expected);
+   assert!(f.type_params.is_empty());
+  }
+  assert!(!out.items.iter().any(|item|matches!(item,
+   Item::Function(f) if matches!(f.name.as_str(),"wrap"|"forward"|"propagate")
+  )));
+ }
+ #[test]
+ fn option_return_context_drives_u64_specialization_and_reuses_it(){
+  let out=specialize(&parse(
+   "fn box_value<T:Integer>(value:T)->Option<T>{return Some(value);} \
+    fn main()->Option<u64>{let n:Option<u64>=box_value(7);return box_value(8);}"
+  ).unwrap()).unwrap();
+  assert_eq!(out.items.iter().filter(|item|matches!(item,
+   Item::Function(f) if f.name=="__ucell_mono_box_value__u64"
+  )).count(),1);
+  assert!(!out.items.iter().any(|item|matches!(item,
+   Item::Function(f) if f.name=="__ucell_mono_box_value__i64"
+  )));
+ }
+ #[test]
+ fn generic_sum_templates_reject_nested_or_inconsistent_payloads(){
+  for invalid in [
+   "fn bad<T>(x:Option<Option<T>>)->Option<T>{return None();}",
+   "fn bad<T>(x:Vec<T>)->Option<T>{return None();}",
+   "fn bad<T>(x:Option<T>)->Option<Option<T>>{return None();}",
+   "fn only_int<T:Integer>(x:Option<T>)->Option<T>{return x;} \
+    fn main()->Option<bool>{let v:Option<bool>=Some(true);return only_int(v);}",
+   "fn equal<T>(a:Option<T>,b:Option<T>)->Option<T>{return a;} \
+    fn main()->Option<i64>{let a:Option<i64>=Some(1); \
+    let b:Option<bool>=Some(true);return equal(a,b);}",
+  ]{
+   assert!(specialize(&parse(invalid).unwrap()).is_err(),"{invalid}");
+  }
+ }
+ #[test]
  fn specializes_bool_i64_and_u64_into_distinct_real_functions(){
   let program=parse(
    "fn identity<T>(x:T)->T { return x; }\n\
