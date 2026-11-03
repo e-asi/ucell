@@ -106,10 +106,10 @@ fn rewrite_expr(expr:&Expr,fields:&HashMap<String,String>)->Result<Expr>{
    operator:operator.clone(),operand:Box::new(rewrite_expr(operand,fields)?),
   }),
   Expr::Binary{operator,left,right}=>{
-   if matches!(operator.as_str(),"="|"+="|"-="|"*="|"/=")&&
+   if matches!(operator.as_str(),"+="|"-="|"*="|"/=")&&
       matches!(left.as_ref(),Expr::Field{base,..} if
        matches!(base.as_ref(),Expr::Variable(owner) if owner=="state")){
-    return fail("recursive Actor native state mutation requires transactional write ABI");
+    return fail("compound state update requires recoverable checked arithmetic ABI");
    }
    Ok(Expr::Binary{
     operator:operator.clone(),
@@ -396,6 +396,9 @@ fn guest_source(
   let name=format!("ucell_actor_{}_{}_invoke",actor.name,handler.name);
   let mut ptrs=f.params.iter().enumerate()
    .map(|(i,_)|format!("arg{i}:*const u8")).collect::<Vec<_>>();
+  ptrs.extend((0..contract.state.len()).map(|i|
+   format!("state_out{i}:*mut u8")
+  ));
   ptrs.push("out:*mut u8".into());
   writeln!(code,"extern \"C\" {{ fn {name}({})->i32; }}",ptrs.join(",")).unwrap();
  }
@@ -428,14 +431,39 @@ fn guest_source(
   }
   let output_len=handler.output.as_ref().map(byte_width).transpose()?.unwrap_or(0);
   writeln!(code,"let mut native_out=vec![0u8;{output_len}];").unwrap();
+  for (field_index,field) in contract.state.iter().enumerate(){
+   writeln!(code,
+    "let mut scratch{field_index}=vec![0u8;{}];",
+    byte_width(&field.shape)?
+   ).unwrap();
+  }
   let symbol=format!("ucell_actor_{}_{}_invoke",actor.name,handler.name);
   let mut args=(0..index).map(|i|format!("data{i}.as_ptr()"))
    .collect::<Vec<_>>();
+  args.extend((0..contract.state.len()).map(|i|
+   format!("scratch{i}.as_mut_ptr()")
+  ));
   args.push("native_out.as_mut_ptr()".into());
   writeln!(code,
    "let status=unsafe{{{symbol}({})}};",
    args.join(",")).unwrap();
   code.push_str("if status!=0{return Err(GuestStatus::Failed as i32);}\n");
+  // All native outputs remain scratch values. First check every state
+  // field and the reply, THEN produce a new state record for GuestV1
+  // to encode together with its reply.
+  code.push_str("let mut candidate=fields.clone();\n");
+  for (field_index,field) in contract.state.iter().enumerate(){
+   let shape=shape_rust(&field.shape);
+   writeln!(code,
+    "let new{field_index}={shape}.decode(&scratch{field_index})     .map_err(|_|GuestStatus::Invalid as i32)?;"
+   ).unwrap();
+   writeln!(code,
+    "let encoded{field_index}=encode_typed(&{shape},&new{field_index})     .map_err(|_|GuestStatus::Invalid as i32)?;"
+   ).unwrap();
+   writeln!(code,
+    "candidate.insert({},encoded{field_index});",field.id
+   ).unwrap();
+  }
   match &handler.output{
    Some(shape)=>{
     let shape=shape_rust(shape);
@@ -450,7 +478,8 @@ fn guest_source(
    }
    None=>code.push_str("let reply=Value::Null;\n"),
   }
-  code.push_str("Ok((state,reply))\n}\n");
+  code.push_str("let next_state=checked_state(&Value::Record(candidate))?;\n");
+  code.push_str("Ok((next_state,reply))\n}\n");
  }
  code.push_str("_=>Err(GuestStatus::Invalid as i32),\n}\n}\n");
  // Reuse the battle-tested GuestV1 buffer/overlap handling but replace
@@ -496,7 +525,15 @@ pub fn generate(
   return fail("reserved recursive Actor compiler symbol prefix");
  }
  let native=source_functions(actor)?;
- let llvm_ir=nested_llvm::emit_library_ir(&native)
+ let mut captures=HashMap::new();
+ let ordered=contract.state.iter().map(|field|
+  format!("__ucell_actor_field_{}",field.name)
+ ).collect::<Vec<_>>();
+ for handler in &contract.handlers{
+  captures.insert(format!("__ucell_actor_{}_{}",actor.name,handler.name),
+   ordered.clone());
+ }
+ let llvm_ir=nested_llvm::emit_library_ir_captured(&native,&captures)
   .map_err(|e|CodegenError(format!("native recursive Handler LLVM: {}",e.0)))?;
  let mut bridges=String::new();
  for handler in &contract.handlers{
@@ -504,7 +541,8 @@ pub fn generate(
    .chain(handler.arguments.iter().map(|f|f.shape.clone()))
    .collect::<Vec<_>>();
   bridges.push_str(&llvm_bridge(&actor.name,&handler.name,
-   &args,handler.output.as_ref())?);
+   &args,handler.output.as_ref(),
+   &contract.state.iter().map(|field|field.shape.clone()).collect::<Vec<_>>())?);
  }
  // Backend emits a private LLVM module with intrinsic declarations.
  // The pointer-only bridge uses the generated internal functions.
