@@ -27,6 +27,18 @@ fn ty(shape:&ValueShape)->Result<String>{
   ValueShape::Option(_)|ValueShape::Result(_,_)=>format!("[{} x i8]",size(shape)?),
  })
 }
+/// Native-only aggregate of a Handler reply followed by all state
+/// versions. No pointer or struct return crosses the external C ABI.
+fn return_ty(f:&Function)->Result<String>{
+ if f.captures.is_empty(){
+  return match &f.signature.result{
+   Some(shape)=>ty(shape),None=>Ok("void".into()),
+  };
+ }
+ let kinds=f.signature.result.iter().chain(&f.captures)
+  .map(ty).collect::<Result<Vec<_>>>()?;
+ Ok(format!("{{ {} }}",kinds.join(", ")))
+}
 fn reg(r:Reg)->String{format!("%r{}",r.0)}
 struct Writer{
  lines:Vec<String>,next:usize,current_label:String,
@@ -344,9 +356,7 @@ impl Writer{
  ->Result<String>{
   self.lines.clear();self.next=0;self.tails.clear();
   let name=symbol(&f.name)?;
-  let output=match &f.signature.result{
-   Some(value)=>ty(value)?,None=>"void".into()
-  };
+  let output=return_ty(f)?;
   let args=f.signature.parameters.iter().zip(&f.parameters)
    .map(|(k,r)|Ok(format!("{} {}",ty(k)?,reg(*r))))
    .collect::<Result<Vec<_>>>()?.join(", ");
@@ -367,6 +377,23 @@ impl Writer{
      "ret {} {}",ty(&f.kinds[r.0])?,reg(*r)
     )),
     Exit::ReturnUnit=>self.line("ret void"),
+    Exit::ReturnCaptured{reply,values}=>{
+     let result_ty=return_ty(f)?;
+     let mut assembled="zeroinitializer".to_owned();
+     let mut at=0usize;
+     for value in reply.iter().chain(values.iter()){
+      let kind=f.kinds.get(value.0)
+       .ok_or_else(||CodegenError("Actor native return has invalid register".into()))?;
+      let target=self.temp();
+      self.line(format!(
+       "{target} = insertvalue {result_ty} {assembled}, {} {}, {at}",
+       ty(kind)?,reg(*value)
+      ));
+      assembled=target;
+      at+=1;
+     }
+     self.line(format!("ret {result_ty} {assembled}"));
+    }
     Exit::Jump(b)=>self.line(format!("br label %bb{}",b.0)),
     Exit::Branch{condition,yes,no}=>self.line(format!(
      "br i1 {}, label %bb{}, label %bb{}",reg(*condition),yes.0,no.0
@@ -392,7 +419,16 @@ impl Writer{
 /// This entrypoint is for same-CodeImage callers such as typed Actor
 /// bridges. The recursive array calling convention remains private.
 pub fn emit_library_ir(program:&Program)->Result<String>{
- let functions=nested::lower(program).map_err(|e|CodegenError(e.0))?;
+ emit_library_ir_captured(program,&HashMap::new())
+}
+/// Emit a private multi-output Actor module. Each captured state field
+/// is a distinct SSA value in the return aggregate; the C bridge writes
+/// the fields only to scratch buffers, never to committed Host state.
+pub fn emit_library_ir_captured(
+ program:&Program,captures:&HashMap<String,Vec<String>>
+)->Result<String>{
+ let functions=nested::lower_with_captures(program,captures)
+  .map_err(|e|CodegenError(e.0))?;
  let mut all=HashMap::new();
  for f in &functions{
   symbol(&f.name)?;
