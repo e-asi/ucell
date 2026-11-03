@@ -348,6 +348,74 @@ mod tests{
  fn image()->Arc<CodeImage>{
   Arc::new(CodeImage::new(5,[5;32],1,()))
  }
+ static NATIVE_FRAME_SIZE:std::sync::atomic::AtomicUsize=
+  std::sync::atomic::AtomicUsize::new(0);
+ static NATIVE_STATE0:std::sync::atomic::AtomicUsize=
+  std::sync::atomic::AtomicUsize::new(0);
+ static NATIVE_STATE1:std::sync::atomic::AtomicUsize=
+  std::sync::atomic::AtomicUsize::new(0);
+ unsafe extern "C" fn native_reset_stub(
+  frame:*mut u8,fuel:*mut u32
+ )->i32{
+  use std::sync::atomic::Ordering;
+  let size=NATIVE_FRAME_SIZE.load(Ordering::Acquire);
+  let output0=NATIVE_STATE0.load(Ordering::Acquire);
+  let output1=NATIVE_STATE1.load(Ordering::Acquire);
+  let bytes=unsafe{std::slice::from_raw_parts_mut(frame,size)};
+  if unsafe{*fuel}==0{return 1;}
+  unsafe{*fuel-=1;}
+  let pc=u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+  if pc==1{
+   bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+   bytes[16..20].copy_from_slice(&1u32.to_le_bytes());
+   1
+  }else if pc==2{
+   bytes[output0..output0+8].fill(0);
+   bytes[output1..output1+24].fill(0);
+   bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+   bytes[16..20].copy_from_slice(&2u32.to_le_bytes());
+   0
+  }else{3}
+ }
+ #[test]
+ fn native_actor_resumption_uses_identical_revision_cas_and_type_validation(){
+  use std::sync::atomic::Ordering;
+  let plan=plan();
+  let artifact=plan.native_machine(9).unwrap();
+  assert!(artifact.llvm_ir.contains("switch i32 %pc"));
+  assert!(artifact.llvm_ir.contains("phi")==false||
+   artifact.llvm_ir.contains("switch i32 %pred"));
+  assert_eq!(artifact.layout.output_state.len(),2);
+  NATIVE_FRAME_SIZE.store(artifact.layout.size,Ordering::Release);
+  NATIVE_STATE0.store(artifact.layout.output_state[0].offset,Ordering::Release);
+  NATIVE_STATE1.store(artifact.layout.output_state[1].offset,Ordering::Release);
+  let changed=plan.contract().apply_state_patch(
+   &plan.contract().state_initial,
+   &[
+    (1,Value::U64(99)),
+    (2,Value::Some(Box::new(Value::Ok(Box::new(Value::U64(99)))))),
+   ]
+  ).unwrap();
+  let store=ActorStore::new(&plan,&changed,100).unwrap();
+  // Safety: the local test entry uses the exact pointer/fuel signature
+  // and the specific, validated native Handler frame layout.
+  let old=unsafe{
+   store.start_native(&plan,image(),9,&[],native_reset_stub)
+  }.unwrap();
+  let stale=unsafe{
+   store.start_native(&plan,image(),9,&[],native_reset_stub)
+  }.unwrap();
+  assert!(old.run_slice(1));
+  assert!(old.run_slice(1)==false);
+  assert!(stale.run_slice(2)==false);
+  assert_eq!(store.commit_native(&old).unwrap(),Some(WireValue::Null));
+  assert_eq!(store.snapshot().0,101);
+  assert_eq!(plan.contract().read_state_field(&store.snapshot().1,1).unwrap(),
+   Value::U64(0));
+  assert_eq!(plan.contract().read_state_field(&store.snapshot().1,2).unwrap(),
+   Value::None);
+  assert!(matches!(store.commit_native(&stale),Err(Fault::InvalidPlan(_))));
+ }
  fn complete(invocation:&ActorInvocation){
   let mut iterations=0;
   while invocation.run_slice(1){
