@@ -12,6 +12,7 @@ use ucellc_parser::{Actor,Expr,Function,Item,Program,Statement,Type};
 pub mod llvm_guest;
 pub mod hybrid_llvm;
 pub mod nested_contract;
+pub mod nested_guest_llvm;
 
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct CodegenError(pub String);
