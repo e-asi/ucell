@@ -4,7 +4,7 @@
 //! Each checked extract dynamically proves the selected variant before
 //! reading any payload bytes. Unsupported nested sizes fail closed.
 use std::collections::HashMap;
-use ucellc_mir::nested::{self,Function,Signature,Op,Exit,Reg,Block};
+use ucellc_mir::nested::{self,Function,Signature,Op,Exit,Reg};
 use ucellc_mir::sum_layout::{ValueShape,Value,SumVariant};
 use ucellc_parser::Program;
 use super::{CodegenError,Result,fail,symbol};
@@ -223,7 +223,7 @@ impl Writer{
      "{} = icmp eq {lhs} {}, {}",reg(*dest),reg(*left),reg(*right)
     ));
    }
-   Op::Call{dest,name,args}|Op::CallUnit{name,args}=>{
+   Op::Call{name,args,..}|Op::CallUnit{name,args}=>{
     let sig=all.get(name).ok_or_else(||
      CodegenError("missing native recursive call signature".into())
     )?;
