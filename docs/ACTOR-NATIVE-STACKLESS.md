@@ -43,7 +43,7 @@ i32 ucell_stackless_<function>(u8* frame, u32* fuel)
 ## 资源和边界
 
 - 原生帧最多 128 KiB、2048 个寄存器，每个函数最多 65536 个步骤和 35 万行新 LLVM IR；大型单个递归 Make/Extract 仍会产生多个机器指令，**这不是任意机器指令级抢占**。
-- Canonical LE scalars 按字节读写，不依赖主机 endian；只有同一 CodeImage 的**临时私有帧**可用于执行，不支持磁盘/网络持久恢复、不支持不同 CodeImage 间搬运 PC 或类型标签。
+- Canonical LE **标量寄存器值**按字节读写，不依赖目标机器 endian；**但首部 PC / status 目前使用 LLVM native u32 load/store，因此本版 NativeFrame 明确拒绝 big-endian Host**。这一限制需要后续将首部也改为逐字节编码才能解除。只有同一 CodeImage 的**临时私有帧**可用于执行，不支持磁盘/网络持久恢复、不支持不同 CodeImage 间搬运 PC 或类型标签。
 - 当前只接受已验证的**无外部调用** Actor Handler。未支持 `Op::Call`、FFI、异步 I/O、spawn、等待、抢占任何不配合的外部原生调用。
 - 没有自动完成 ARB 签名与 loader 认证、真正的动态库原生函数加载/运行、Windows/Linux 链接兼容验收，也没有 benchmark。有关 CodeImage 签名/回收、扩展模块和旧 Handler 提交语义仍需要端到端验证。
 
@@ -56,5 +56,7 @@ crates/ucell-nested-vm/src/actor.rs
 ```
 
 编译器单元用例覆盖 native PC switch、Phi 并行转移、递归 frame layout、SSA 唯一命名与失败路径。Host 协议用例通过**本地 ABI 桩函数**检查 yield/resume、错误输出、CodeImage 固定和 ActorStore CAS；这不能替代真实 LLVM IR verifier 或 clang 原生执行。
+
+目前 `NativeTask` 的 Host 协议单元用例仅通过相同 C 入口签名的本地桩函数来验证布局、让出、结果领取和版本锁。真正的 LLVM 汇编/链接、Windows/Linux 原生动态库生命周期、CodeImage 认证加载与对照 MIR 数值结果，均尚未执行。
 
 **开发状态：SRC / 未验收。** 本轮没有运行 Cargo、clang、LLVM verifier、CI、demo 或压力测试。新模块提供可执行形式的原生 stackless *代码生成设计与源码*，不能称为已经验收的生产级原生 Actor 续体。
