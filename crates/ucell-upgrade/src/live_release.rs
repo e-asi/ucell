@@ -10,7 +10,7 @@ use super::{
     VersionedCell,migrate_additive_paused_batch_bounded,
 };
 
-#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+#[derive(Debug,Clone,PartialEq,Eq)]
 pub enum LiveReleaseError{
     Upgrade(UpgradeError),
     Pause(PauseBatchError),
