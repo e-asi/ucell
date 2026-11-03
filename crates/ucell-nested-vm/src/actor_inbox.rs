@@ -150,20 +150,26 @@ impl ActorInbox{
     active.invocation.cancel();
     if !active.invocation.is_finished(){return None;}
     let expired=drive.running.take().expect("active expired request");
-    return Some(Receipt{
+    let receipt=Receipt{
      request_id:expired.queued.request_id,
      handler_id:expired.queued.handler_id,
      result:Err(Fault::DeadlineExceeded),
-    });
+    };
+    drop(drive);
+    drop(expired);
+    return Some(receipt);
    }
    if !active.invocation.is_finished(){return None;}
   }
   if let Some(active)=drive.running.take(){
-   return Some(Receipt{
+   let receipt=Receipt{
     request_id:active.queued.request_id,
     handler_id:active.queued.handler_id,
     result:self.store.commit(&active.invocation),
-   });
+   };
+   drop(drive);
+   drop(active);
+   return Some(receipt);
   }
   let choose_preferred=!preferred.is_empty()&&
     drive.selected_streak<MAX_SELECT_BURST-1;
@@ -177,10 +183,12 @@ impl ActorInbox{
   };
   let (_,call)=next?;
   if call.deadline.is_some_and(|at|Instant::now()>=at){
-   return Some(Receipt{
+   let receipt=Receipt{
     request_id:call.request_id,handler_id:call.handler_id,
     result:Err(Fault::DeadlineExceeded),
-   });
+   };
+   drop(drive);drop(call);
+   return Some(receipt);
   }
   if preferred_hit{
    drive.selected_streak+=1;
@@ -191,20 +199,26 @@ impl ActorInbox{
   ){
    Ok(invocation)=>{
     if !invocation.enqueue(&self.scheduler){
-     return Some(Receipt{
+     let receipt=Receipt{
       request_id:call.request_id,handler_id:call.handler_id,
       result:Err(Fault::InvalidPlan(
        "Actor Scheduler refused invocation admission".into()
       )),
-     });
+     };
+     drop(drive);drop(invocation);drop(call);
+     return Some(receipt);
     }
     drive.running=Some(Active{queued:call,invocation});
     None
    }
-   Err(fault)=>Some(Receipt{
-    request_id:call.request_id,handler_id:call.handler_id,
-    result:Err(fault),
-   })
+   Err(fault)=>{
+    let receipt=Receipt{
+     request_id:call.request_id,handler_id:call.handler_id,
+     result:Err(fault),
+    };
+    drop(drive);drop(call);
+    Some(receipt)
+   }
   }
  }
 }
