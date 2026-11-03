@@ -8,3 +8,8 @@ license.workspace = true
 ucellc-mir = { path = "../ucellc-mir" }
 ucell-code-lifetime = { path = "../ucell-code-lifetime" }
 ucell-scheduler = { path = "../ucell-scheduler" }
+ucellc-actor = { path = "../ucellc-actor" }
+ucell-schema = { path = "../ucell-schema" }
+
+[dev-dependencies]
+ucellc-parser = { path = "../ucellc-parser" }
