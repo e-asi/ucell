@@ -1,0 +1,449 @@
+//! Compiler-generated *native* stackless continuation for recursive SSA.
+//!
+//! Each entrypoint performs a bounded number of original MIR instructions,
+//! saves the next program counter and all live typed values into its own
+//! frame, and returns Yielded without restarting any previous instruction.
+//! This is distinct from nested_llvm's synchronous Actor fuel/fail ABI.
+//!
+//! The ABI is private to one signed CodeImage. Native code receives only
+//! a frame pointer and a pointer to its remaining u32 instruction budget:
+//!   0 Completed, 1 Yielded, 2 Failed, 3 InvalidFrame.
+//! The frame is initialized and pinned by the Host. It is NEVER a durable
+//! checkpoint format, C struct, stable cross-image ABI or guest-provided
+//! untrusted pointer.
+use std::collections::{BTreeMap,HashMap,HashSet};
+use sha2::{Digest,Sha256};
+use ucellc_mir::nested::{self,Binary,Exit,Function,Op,Reg,Signature};
+use ucellc_mir::sum_layout::{ValueShape,Value};
+use super::{CodegenError,Result,fail,symbol};
+use super::nested_llvm::{self,Writer};
+
+pub const FRAME_MAGIC:u64=0x5543454c4c533031; // private UCELLS01
+pub const FRAME_HEADER_SIZE:usize=96;
+pub const MAX_STACKLESS_FRAME_BYTES:usize=128*1024;
+pub const MAX_STACKLESS_REGISTERS:usize=2048;
+const MAX_NATIVE_STEPS:usize=65_536;
+const MAX_NATIVE_LINES:usize=350_000;
+const PC_FINISHED:u32=u32::MAX;
+const PC_FAILED:u32=u32::MAX-1;
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Slot{
+ pub offset:usize,pub kind:ValueShape,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct FrameLayout{
+ pub registers:Vec<Slot>,
+ pub output_reply:Option<Slot>,
+ pub output_state:Vec<Slot>,
+ pub size:usize,
+ /// SHA-256 over this compiler's private function shape+CFG.
+ /// This is identity, *not* cryptographic authorization.
+ pub fingerprint:[u8;32],
+}
+#[derive(Clone,Debug)]
+pub struct NativeStateMachine{
+ pub entry_symbol:String,
+ pub llvm_ir:String,
+ pub layout:FrameLayout,
+ pub entry_pc:u32,
+ pub step_count:usize,
+}
+fn offset_slot(position:&mut usize,kind:&ValueShape)->Result<Slot>{
+ let size=nested_llvm::size(kind)?;
+ let offset=*position;
+ *position=position.checked_add(size)
+  .ok_or_else(||CodegenError("stackless frame layout overflow".into()))?;
+ if *position>MAX_STACKLESS_FRAME_BYTES{
+  return fail("stackless native frame exceeds 128 KiB");
+ }
+ Ok(Slot{offset,kind:kind.clone()})
+}
+impl FrameLayout{
+ pub fn for_function(f:&Function)->Result<Self>{
+  if !f.recoverable{
+   return fail("native resumable profile requires a recoverable Actor function");
+  }
+  if f.kinds.len()>MAX_STACKLESS_REGISTERS{
+   return fail("native resumable frame exceeds 2,048 SSA registers");
+  }
+  let mut bytes=FRAME_HEADER_SIZE;
+  let mut registers=Vec::new();
+  for kind in &f.kinds{registers.push(offset_slot(&mut bytes,kind)?);}
+  let output_reply=f.signature.result.as_ref()
+   .map(|shape|offset_slot(&mut bytes,shape)).transpose()?;
+  let output_state=f.captures.iter()
+   .map(|shape|offset_slot(&mut bytes,shape))
+   .collect::<Result<Vec<_>>>()?;
+  let mut hash=Sha256::new();
+  hash.update(b"ucell.native.stackless.frame.v1\0");
+  hash.update(format!("{:?}",f).as_bytes());
+  hash.update((bytes as u64).to_le_bytes());
+  let fingerprint:[u8;32]=hash.finalize().into();
+  Ok(Self{registers,output_reply,output_state,
+   size:bytes,fingerprint})
+ }
+}
+#[derive(Clone,Copy)]
+enum Step{Enter(usize),Op(usize,usize),Exit(usize)}
+struct Plan{
+ steps:Vec<Step>,entries:Vec<u32>,next:Vec<u32>,
+}
+fn plan(f:&Function)->Result<Plan>{
+ let mut steps=Vec::new();
+ let mut entries=Vec::new();
+ let mut next=Vec::new();
+ for (block_index,block) in f.blocks.iter().enumerate(){
+  entries.push(u32::try_from(steps.len()+1).map_err(|_|
+   CodegenError("native stackless PC overflow".into())
+  )?);
+  steps.push(Step::Enter(block_index));next.push(0);
+  for (index,op) in block.operations.iter().enumerate(){
+   if matches!(op,Op::Phi{..}){continue;}
+   steps.push(Step::Op(block_index,index));next.push(0);
+  }
+  steps.push(Step::Exit(block_index));next.push(0);
+  if steps.len()>MAX_NATIVE_STEPS{
+   return fail("native stackless instruction step limit exceeded");
+  }
+ }
+ for i in 0..steps.len(){
+  next[i]=u32::try_from(i+2).map_err(|_|
+   CodegenError("native stackless PC overflow".into())
+  )?;
+ }
+ Ok(Plan{steps,entries,next})
+}
+fn reg(r:Reg)->String{format!("%r{}",r.0)}
+fn operands(op:&Op)->Vec<Reg>{
+ match op{
+  Op::Const{..}|Op::Phi{..}=>vec![],
+  Op::Make{payload,..}=>payload.iter().copied().collect(),
+  Op::Test{source,..}|Op::Extract{source,..}=>vec![*source],
+  Op::Equal{left,right,..}|Op::Binary{left,right,..}=>vec![*left,*right],
+  Op::Unary{value,..}=>vec![*value],
+  Op::Call{args,..}|Op::CallUnit{args,..}=>args.clone(),
+ }
+}
+fn destination(op:&Op)->Option<Reg>{
+ match op{
+  Op::Const{dest,..}|Op::Make{dest,..}|Op::Test{dest,..}|
+  Op::Extract{dest,..}|Op::Equal{dest,..}|Op::Binary{dest,..}|
+  Op::Unary{dest,..}|Op::Phi{dest,..}|Op::Call{dest,..}=>Some(*dest),
+  Op::CallUnit{..}=>None,
+ }
+}
+/// Rename only complete %r<decimal> SSA register tokens so the same
+/// MIR register can be separately loaded and rewritten by many native
+/// continuation cases without violating LLVM's function-wide SSA scope.
+fn unique_registers(line:&str,step:usize)->String{
+ let mut out=String::with_capacity(line.len()+16);
+ let bytes=line.as_bytes();
+ let mut i=0;
+ while i<bytes.len(){
+  if bytes[i]==b'%'&&i+2<bytes.len()&&bytes[i+1]==b'r'&&
+    bytes[i+2].is_ascii_digit(){
+   out.push_str(&format!("%step{step}_r"));
+   i+=2;
+   while i<bytes.len()&&bytes[i].is_ascii_digit(){
+    out.push(bytes[i] as char);i+=1;
+   }
+  }else{
+   let ch=line[i..].chars().next().expect("utf8 char");
+   out.push(ch);i+=ch.len_utf8();
+  }
+ }
+ out
+}
+struct Emitter<'a>{
+ f:&'a Function,layout:&'a FrameLayout,plan:Plan,
+ writer:Writer,
+}
+impl<'a> Emitter<'a>{
+ fn new(f:&'a Function,layout:&'a FrameLayout)->Result<Self>{
+  Ok(Self{f,layout,plan:plan(f)?,writer:Writer::new()})
+ }
+ fn line(&mut self,s:impl Into<String>){self.writer.line(s);}
+ fn label(&mut self,s:impl Into<String>){self.writer.label(s);}
+ fn slot(&self,r:Reg)->Result<&Slot>{
+  self.layout.registers.get(r.0)
+   .ok_or_else(||CodegenError("native stackless SSA index out of bounds".into()))
+ }
+ fn pointer(&mut self,offset:usize,name:&str){
+  self.line(format!("{name} = getelementptr i8, ptr %frame, i64 {offset}"));
+ }
+ fn load_at(&mut self,kind:&ValueShape,offset:usize,name:&str)->Result<()>{
+  let pointer=format!("{name}_ptr");
+  self.pointer(offset,&pointer);
+  match kind{
+   ValueShape::Bool=>{
+    let byte=format!("{name}_byte");
+    self.line(format!("{byte} = load i8, ptr {pointer}, align 1"));
+    let valid=format!("{name}_valid");
+    self.line(format!("{valid} = icmp ule i8 {byte}, 1"));
+    self.line(format!(
+     "br i1 {valid}, label %{}_good, label %actor_failure",
+     name.trim_start_matches('%')
+    ));
+    self.label(format!("{}_good",name.trim_start_matches('%')));
+    self.line(format!("{name} = icmp eq i8 {byte}, 1"));
+   }
+   _=>self.line(format!(
+    "{name} = load {}, ptr {pointer}, align 1",nested_llvm::ty(kind)?
+   )),
+  }
+  Ok(())
+ }
+ fn store_at(&mut self,kind:&ValueShape,offset:usize,
+  value:&str,unique:&str)->Result<()>{
+  let ptr=format!("%{unique}_ptr");
+  self.pointer(offset,&ptr);
+  match kind{
+   ValueShape::Bool=>{
+    let byte=format!("%{unique}_byte");
+    self.line(format!("{byte} = zext i1 {value} to i8"));
+    self.line(format!("store i8 {byte}, ptr {ptr}, align 1"));
+   }
+   _=>self.line(format!(
+    "store {} {value}, ptr {ptr}, align 1",nested_llvm::ty(kind)?
+   )),
+  }
+  Ok(())
+ }
+ fn load_reg(&mut self,r:Reg,step:usize)->Result<()>{
+  let slot=self.slot(r)?.clone();
+  self.load_at(&slot.kind,slot.offset,&reg(r))?;
+  let len=self.writer.lines.len();
+  // Local load SSA names are globally unique across dispatch cases.
+  // This is done for only the newly emitted statements.
+  for line in &mut self.writer.lines[(len-1)..]{
+   *line=unique_registers(line,step);
+  }
+  Ok(())
+ }
+ fn save_reg(&mut self,r:Reg,step:usize)->Result<()>{
+  let slot=self.slot(r)?.clone();
+  self.store_at(&slot.kind,slot.offset,&reg(r),
+   &format!("save{step}_r{}",r.0))
+ }
+ fn transition(&mut self,pc:u32){
+  self.line(format!("store i32 {pc}, ptr %pc_ptr, align 1"));
+  self.line("br label %dispatch");
+ }
+ fn enter(&mut self,block:usize,step:usize,next:u32)->Result<()>{
+  let mut phis=Vec::new();
+  for op in &self.f.blocks[block].operations{
+   let Op::Phi{dest,sources}=op else{break};
+   phis.push((*dest,sources.clone()));
+  }
+  if phis.is_empty(){self.transition(next);return Ok(());}
+  self.line(format!("%pred{step} = load i32, ptr %pred_ptr, align 1"));
+  let mut incoming=BTreeMap::<usize,Vec<(Reg,Reg)>>::new();
+  for (dest,sources) in &phis{
+   for (predecessor,source) in sources{
+    incoming.entry(predecessor.0).or_default().push((*dest,*source));
+   }
+  }
+  let cases=incoming.keys().map(|p|
+   format!("i32 {p}, label %phi{step}_from{p}")
+  ).collect::<Vec<_>>().join(" ");
+  self.line(format!(
+   "switch i32 %pred{step}, label %actor_failure [ {cases} ]"
+  ));
+  for (pred,assignments) in incoming{
+   self.label(format!("phi{step}_from{pred}"));
+   // Load all old sources before changing ANY Phi destination.
+   for (dest,source) in &assignments{
+    let slot=self.slot(*source)?.clone();
+    self.load_at(&slot.kind,slot.offset,
+     &format!("%phi{step}_{pred}_old{}",dest.0))?;
+   }
+   for (dest,_) in &assignments{
+    let slot=self.slot(*dest)?.clone();
+    self.store_at(&slot.kind,slot.offset,
+     &format!("%phi{step}_{pred}_old{}",dest.0),
+     &format!("phi{step}_{pred}_save{}",dest.0))?;
+   }
+   self.transition(next);
+  }
+  Ok(())
+ }
+ fn operation(&mut self,block:usize,index:usize,step:usize,
+  next:u32)->Result<()>{
+  let op=self.f.blocks[block].operations[index].clone();
+  if matches!(op,Op::Call{..}|Op::CallUnit{..}|Op::Phi{..}){
+   return fail("native stackless does not allow calls or isolated Phi ops");
+  }
+  let operands=operands(&op);
+  let mut seen=HashSet::new();
+  let start=self.writer.lines.len();
+  for r in operands{
+   if seen.insert(r){
+    let slot=self.slot(r)?.clone();
+    self.load_at(&slot.kind,slot.offset,&reg(r))?;
+   }
+  }
+  // Reuse the exact checked arithmetic and ADT emitters from the
+  // synchronous compiler. Failure redirects to actor_failure and
+  // leaves the current PC in an unfinished state.
+  self.writer.recoverable=true;
+  let signature=HashMap::new();
+  self.writer.operation(self.f,&op,&signature)?;
+  let dest=destination(&op).ok_or_else(||
+   CodegenError("native resumable op is missing a destination".into())
+  )?;
+  self.save_reg(dest,step)?;
+  for line in &mut self.writer.lines[start..]{
+   *line=unique_registers(line,step);
+  }
+  self.transition(next);
+  Ok(())
+ }
+ fn save_exit_value(&mut self,reg:Reg,slot:&Slot,step:usize,
+  index:usize)->Result<()>{
+  let input=self.slot(reg)?.clone();
+  self.load_at(&input.kind,input.offset,
+   &format!("%exit{step}_r{}",reg.0))?;
+  self.store_at(&slot.kind,slot.offset,
+   &format!("%exit{step}_r{}",reg.0),
+   &format!("exit{step}_out{index}"))
+ }
+ fn exit(&mut self,block:usize,step:usize)->Result<()>{
+  let term=self.f.blocks[block].exit.as_ref()
+   .ok_or_else(||CodegenError("missing resumable MIR terminator".into()))?
+   .clone();
+  match term{
+   Exit::Jump(to)=>{
+    self.line(format!("store i32 {block}, ptr %pred_ptr, align 1"));
+    self.transition(self.plan.entries[to.0]);
+   }
+   Exit::Branch{condition,yes,no}=>{
+    let slot=self.slot(condition)?.clone();
+    self.load_at(&slot.kind,slot.offset,&format!("%branch{step}"))?;
+    self.line(format!("store i32 {block}, ptr %pred_ptr, align 1"));
+    let chosen=format!("%nextpc{step}");
+    self.line(format!(
+     "{chosen} = select i1 %branch{step}, i32 {}, i32 {}",
+     self.plan.entries[yes.0],self.plan.entries[no.0]
+    ));
+    self.line(format!("store i32 {chosen}, ptr %pc_ptr, align 1"));
+    self.line("br label %dispatch");
+   }
+   Exit::ReturnCaptured{reply,values}=>{
+    let mut index=0;
+    if let (Some(r),Some(slot))=(reply,self.layout.output_reply.clone()){
+     self.save_exit_value(r,&slot,step,index)?;index+=1;
+    }
+    if values.len()!=self.layout.output_state.len(){
+     return fail("native stackless return has incomplete Actor captures");
+    }
+    for (r,slot) in values.iter().zip(self.layout.output_state.iter().cloned()){
+     self.save_exit_value(*r,&slot,step,index)?;
+     index+=1;
+    }
+    self.line(format!("store i32 {PC_FINISHED}, ptr %pc_ptr, align 1"));
+    self.line("store i32 2, ptr %status_ptr, align 1");
+    self.line("ret i32 0");
+   }
+   Exit::Trap=>self.line("br label %actor_failure"),
+   Exit::Return(_)|Exit::ReturnUnit=>
+    return fail("native stackless Actor expects captured return"),
+  }
+  Ok(())
+ }
+ fn function(mut self)->Result<String>{
+  let name=format!("ucell_stackless_{}",
+   symbol(&self.f.name)?.trim_start_matches("ucell_")
+  );
+  self.writer.lines.push(format!(
+   "define i32 @{name}(ptr %frame, ptr %fuel) {{"
+  ));
+  self.label("entry");
+  // Header: magic:u64, pc:u32, predecessor:u32, status:u32.
+  self.pointer(0,"%magic_ptr");
+  self.pointer(8,"%pc_ptr");
+  self.pointer(12,"%pred_ptr");
+  self.pointer(16,"%status_ptr");
+  self.line("%magic = load i64, ptr %magic_ptr, align 1");
+  self.line(format!("%valid_magic = icmp eq i64 %magic, {FRAME_MAGIC}"));
+  self.line("br i1 %valid_magic, label %header_status, label %invalid_frame");
+  self.label("header_status");
+  self.line("%status = load i32, ptr %status_ptr, align 1");
+  self.line("%ready = icmp ule i32 %status, 1");
+  self.line("br i1 %ready, label %dispatch, label %invalid_frame");
+  self.label("dispatch");
+  self.line("%pc = load i32, ptr %pc_ptr, align 1");
+  let cases=self.plan.steps.iter().enumerate().map(|(index,_)|
+   format!("i32 {}, label %step{}",index+1,index+1)
+  ).collect::<Vec<_>>().join(" ");
+  self.line(format!(
+   "switch i32 %pc, label %invalid_frame [ {cases} ]"
+  ));
+  for i in 0..self.plan.steps.len(){
+   let step=i+1;
+   self.label(format!("step{step}"));
+   self.line(format!("%fuel{step} = load i32, ptr %fuel, align 1"));
+   self.line(format!("%hasfuel{step} = icmp ne i32 %fuel{step}, 0"));
+   self.line(format!(
+    "br i1 %hasfuel{step}, label %execute{step}, label %yield"
+   ));
+   self.label(format!("execute{step}"));
+   self.line(format!("%remaining{step} = sub i32 %fuel{step}, 1"));
+   self.line(format!("store i32 %remaining{step}, ptr %fuel, align 1"));
+   match self.plan.steps[i]{
+    Step::Enter(block)=>self.enter(block,step,self.plan.next[i])?,
+    Step::Op(block,op)=>self.operation(block,op,step,self.plan.next[i])?,
+    Step::Exit(block)=>self.exit(block,step)?,
+   }
+   if self.writer.lines.len()>MAX_NATIVE_LINES{
+    return fail("native stackless LLVM expansion exceeds instruction line budget");
+   }
+  }
+  self.label("yield");
+  self.line("store i32 1, ptr %status_ptr, align 1");
+  self.line("ret i32 1");
+  self.label("actor_failure");
+  self.line(format!("store i32 {PC_FAILED}, ptr %pc_ptr, align 1"));
+  self.line("store i32 3, ptr %status_ptr, align 1");
+  self.line("ret i32 2");
+  self.label("invalid_frame");
+  self.line("ret i32 3");
+  self.writer.lines.push("}".into());
+  Ok(self.writer.lines.join("\n"))
+ }
+}
+/// A standalone private native continuation module for one verified,
+/// call-free, recoverable Actor Handler. It owns exactly one machine
+/// entrypoint and can be linked into the same CodeImage as its metadata.
+pub fn emit_function(f:&Function)->Result<NativeStateMachine>{
+ let signature=HashMap::from([(f.name.clone(),f.signature.clone())]);
+ nested::verify(f,&signature).map_err(|e|CodegenError(e.0))?;
+ if !f.recoverable{
+  return fail("native continuation requires Actor recoverable MIR");
+ }
+ if f.blocks.iter().any(|block|block.operations.iter()
+   .any(|op|matches!(op,Op::Call{..}|Op::CallUnit{..}))){
+  return fail("native stackless cannot suspend across external calls");
+ }
+ let layout=FrameLayout::for_function(f)?;
+ let emitter=Emitter::new(f,&layout)?;
+ let entry_pc=emitter.plan.entries.first().copied()
+  .ok_or_else(||CodegenError("native stackless has no entry block".into()))?;
+ let step_count=emitter.plan.steps.len();
+ let func=emitter.function()?;
+ let mut declarations=vec![
+  "; ucell native stackless recursive MIR; frame is private and version-pinned".to_owned(),
+ ];
+ for kind in ["sadd","uadd","ssub","usub","smul","umul"]{
+  declarations.push(format!(
+   "declare {{ i64, i1 }} @llvm.{kind}.with.overflow.i64(i64,i64)"
+  ));
+ }
+ declarations.push(func);
+ let entry_symbol=format!("ucell_stackless_{}",
+  symbol(&f.name)?.trim_start_matches("ucell_")
+ );
+ Ok(NativeStateMachine{
+  entry_symbol,llvm_ir:declarations.join("\n")+"\n",
+  layout,entry_pc,step_count,
+ })
+}
