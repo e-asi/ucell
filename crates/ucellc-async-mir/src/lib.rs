@@ -166,6 +166,7 @@ fn match_actions(
   return fail("async match requires a numeric or boolean frame scalar");
  }
  let mut bools=HashSet::new();let mut numbers=HashSet::new();
+ let mut wide_numbers=HashSet::new();
  let mut choices=Vec::new();let mut otherwise=None;
  for (index,arm) in arms.iter().enumerate(){
   if otherwise.is_some(){return fail("async match arm after wildcard");}
@@ -189,6 +190,13 @@ fn match_actions(
     if subject.ty==FrameType::U64{
      Expression::U64(*n as u64)
     }else{Expression::I64(*n)}
+   }
+   Pattern::UnsignedInteger(n)=>{
+    if subject.ty!=FrameType::U64{
+     return fail("wide unsigned async match requires u64");
+    }
+    if !wide_numbers.insert(*n){return fail("duplicate wide unsigned async match pattern");}
+    Expression::U64(*n)
    }
    Pattern::Variant{..}=>{
     // Async continuation frames only encode scalar pattern matches;
