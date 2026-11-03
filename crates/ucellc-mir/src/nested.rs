@@ -64,6 +64,9 @@ pub struct Function{
  pub blocks:Vec<BasicBlock>,
  /// Private native ABI outputs in stable state-field ID order.
  pub captures:Vec<ValueShape>,
+ /// Actor-only profile: status-bearing private LLVM result, optional
+ /// state captures, and a per-invocation basic-block execution budget.
+ pub recoverable:bool,
 }
 fn shape(ty:&ucellc_parser::Type)->Result<ValueShape>{
  ValueShape::parse(ty).map_err(|e|Error(e.0))
@@ -112,7 +115,7 @@ struct Lower<'a>{
  name:String,signature:Signature,all:&'a HashMap<String,Signature>,
  kinds:Vec<ValueShape>,parameters:Vec<Reg>,
  blocks:Vec<BasicBlock>,current:Block,locals:HashMap<String,Reg>,
- loops:Vec<LoopFrame>,capture_names:Vec<String>,
+ loops:Vec<LoopFrame>,capture_names:Vec<String>,recoverable:bool,
 }
 impl Lower<'_>{
  fn reg(&mut self,kind:ValueShape)->Reg{
@@ -595,7 +598,7 @@ impl Lower<'_>{
   Ok(())
  }
  fn ret(&mut self,reply:Option<Reg>)->Result<()>{
-  if self.capture_names.is_empty(){
+  if !self.recoverable{
    return self.exit(match reply{
     Some(r)=>Exit::Return(r),None=>Exit::ReturnUnit
    });
@@ -972,19 +975,20 @@ pub fn verify(function:&Function,all:&HashMap<String,Signature>)->Result<()>{
   }
   match block.exit.as_ref().expect("checked terminator"){
    Exit::Return(r)=>{
-    if !function.captures.is_empty()||
+    if function.recoverable||!function.captures.is_empty()||
        function.signature.result.as_ref()!=Some(kind(*r)?){
      return fail("nested function return kind mismatch");
     }
     check_use(*r,i,None)?;
    }
    Exit::ReturnUnit=>{
-    if function.signature.result.is_some()||!function.captures.is_empty(){
+    if function.signature.result.is_some()||function.recoverable||
+       !function.captures.is_empty(){
      return fail("invalid uncaptured unit return");
     }
    }
    Exit::ReturnCaptured{reply,values}=>{
-    if function.captures.is_empty()||
+    if !function.recoverable||
        values.len()!=function.captures.len()||
        reply.as_ref().map(|r|kind(*r)).transpose()?!=
         function.signature.result.as_ref(){
@@ -1035,6 +1039,7 @@ pub fn lower_with_captures(
  for item in &program.items{
   let Item::Function(f)=item else{unreachable!()};
   let signature=signatures.get(&f.name).expect("indexed signature").clone();
+  let recoverable=captures.contains_key(&f.name);
   let capture_names=captures.get(&f.name).cloned().unwrap_or_default();
   if capture_names.len()>64{
    return fail("Actor return captures exceed 64 state fields");
@@ -1053,7 +1058,8 @@ pub fn lower_with_captures(
    name:f.name.clone(),signature:signature.clone(),all:&signatures,
    parameters:Vec::new(),kinds:Vec::new(),
    blocks:vec![BasicBlock{operations:Vec::new(),exit:None}],
-   current:Block(0),locals:HashMap::new(),loops:Vec::new(),capture_names,
+   current:Block(0),locals:HashMap::new(),loops:Vec::new(),
+   capture_names,recoverable,
   };
   for (p,ty) in f.params.iter().zip(&signature.parameters){
    let r=builder.reg(ty.clone());
@@ -1071,7 +1077,7 @@ pub fn lower_with_captures(
   let lowered=Function{
    name:f.name.clone(),signature,
    parameters:builder.parameters,kinds:builder.kinds,blocks:builder.blocks,
-   captures:captured,
+   captures:captured,recoverable,
   };
   verify(&lowered,&signatures)?;
   result.push(lowered);
