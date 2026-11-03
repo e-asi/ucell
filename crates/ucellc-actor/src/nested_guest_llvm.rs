@@ -3,12 +3,13 @@
 //! .cer Actor Handler bodies are lowered to the existing typed recursive
 //! SSA/LLVM compiler with state.field rewritten to private SSA locals
 //! and branch-specific state versions captured at each return.
- //! The exported C ABI is *pointer-to-validated-byte-buffer*,
+//! The exported C ABI uses pointers to validated byte buffers,
 //! never LLVM's private [N x i8] aggregate-by-value convention.
 //!
-//! This first executable profile rejects state mutation, async/await,
-//! source-level upgrades and unsupported expressions. State mutation
-//! requires a separate transactional multi-output ABI, not a fake success.
+//! The Guest stages and validates each new state field and the reply
+//! before publishing a new state record. Recoverable arithmetic errors,
+//! unbounded loops, async, source upgrades and external side effects
+//! remain unsupported in this initial native execution profile.
 use std::collections::{HashMap,HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
