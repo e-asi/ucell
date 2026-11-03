@@ -151,6 +151,20 @@ fn bind_formal(
  }
  Ok(())
 }
+/// Defer positive numeric literal constructors until contextual scalar
+/// type variables have been bound by other arguments or return types.
+/// Option<T>/Result<T,E> constructors still retain their exact tagged ABI.
+fn deferred_numeric_literal(expr:&Expr)->bool{
+ match expr{
+  Expr::Integer(n)=>*n>=0,
+  Expr::Group(inner)=>deferred_numeric_literal(inner),
+  Expr::Call{callee,arguments} if arguments.len()==1&&
+     matches!(callee.as_ref(),Expr::Variable(name)
+      if matches!(name.as_str(),"Some"|"Ok"|"Err"))=>
+   matches!(&arguments[0],Expr::Integer(n) if *n>=0),
+  _=>false,
+ }
+}
 /// Detect references to template symbols through all supported
 /// control-flow constructs. Unsupported async/Actor code must NEVER
 /// retain a dangling call after template definitions are erased.
@@ -273,7 +287,7 @@ impl State{
   // literals are context-polymorphic between i64 and u64; defer them
   // until all other arguments and expected-return hints are known.
   for (formal,argument) in function.params.iter().zip(arguments){
-   if matches!(argument,Expr::Integer(n) if *n>=0){continue;}
+   if deferred_numeric_literal(argument){continue;}
    let hint=substitute(&formal.ty,&bindings).ok()
     .and_then(|ty|type_name(&ty).ok());
    let actual=self.infer_argument(argument,locals,hint.as_deref())
@@ -373,7 +387,7 @@ impl State{
       bind_formal(output,expected,&variables,&mut hints)?;
      }
      for (parameter,arg) in template.params.iter().zip(arguments.iter()){
-      if matches!(arg,Expr::Integer(n) if *n>=0){continue;}
+      if deferred_numeric_literal(arg){continue;}
       let hint=substitute(&parameter.ty,&hints).ok()
        .and_then(|ty|type_name(&ty).ok());
       if let Some(actual)=self.infer_argument(arg,locals,hint.as_deref()){
