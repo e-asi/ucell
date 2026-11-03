@@ -4,7 +4,8 @@
 use std::sync::{Arc,Mutex,RwLock};
 use ucell_code_lifetime::{CodeImage,CodeRegistry};
 use ucell_runtime::{
-    ActorContext,ActorDecision,ActorId,ActorPause,ActorRef,Runtime,RuntimeError,
+    ActorContext,ActorDecision,ActorId,ActorPause,ActorPauseBatch,
+    ActorRef,Runtime,RuntimeError,
 };
 use super::dispose_guest;
 
@@ -44,6 +45,8 @@ pub enum ActorRouteError{
     StaleHandlerRelease,
     WrongTargetRelease,
     RebindOverwritten,
+    BatchLengthMismatch,
+    ConcurrentPublication,
 }
 
 /// Retains the PREVIOUS handler and native CodeImage pin until the
@@ -101,6 +104,43 @@ impl<M:Send+'static> Drop for HandlerRebindReceipt<M>{
     }
 }
 
+/// Read-only pre-resume gate for a complete homogeneous Actor group.
+/// Every Actor must be paused, paired with its own stable handler route,
+/// and bound to the EXACT active CodeImage Arc. The registry's active
+/// epoch is checked again after inspection (ABA-aware).
+///
+/// This does NOT hold the registry lock until ActorPauseBatch::resume_all:
+/// the host must prevent concurrent CodeRegistry publication during
+/// the final cutover window.
+pub fn verify_paused_routes<M:Send+'static>(
+    batch:&ActorPauseBatch<M>,
+    routes:&[&VersionedActorRoute<M>],
+    registry:&CodeRegistry,
+)->Result<(),ActorRouteError>{
+    if batch.len()!=routes.len(){
+        return Err(ActorRouteError::BatchLengthMismatch);
+    }
+    let (active,epoch)=registry.snapshot_active();
+    for (pause,route) in batch.pauses().iter().zip(routes.iter()){
+        if pause.actor_id()!=route.actor.id(){
+            return Err(ActorRouteError::WrongActor);
+        }
+        if !pause.is_quiescent(){
+            return Err(ActorRouteError::NotQuiescent);
+        }
+        let selected=read(&route.selected);
+        if !Arc::ptr_eq(
+            selected.image.as_ref().expect("native image remains pinned"),
+            &active
+        ){
+            return Err(ActorRouteError::WrongTargetRelease);
+        }
+    }
+    if registry.active_ticket()!=(active.version,epoch){
+        return Err(ActorRouteError::ConcurrentPublication);
+    }
+    Ok(())
+}
 /// A stable ActorRef backed by a replaceable handler implementation.
 ///
 /// A worker snapshots an Arc<HandlerVersion> under a short read lock,
@@ -235,6 +275,48 @@ mod tests{
             assert!(Instant::now()<limit);
             std::thread::yield_now();
         }
+    }
+    #[test]
+    fn grouped_gate_refuses_to_resume_mixed_handler_releases(){
+        let registry=CodeRegistry::new(image(1),4).unwrap();
+        let mut runtime=Runtime::new(2,1).unwrap();
+        let first=VersionedActorRoute::spawn(
+            &runtime,4,registry.active(),|_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        let second=VersionedActorRoute::spawn(
+            &runtime,4,registry.active(),|_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        let paused=ActorPauseBatch::acquire(
+            &[first.actor(),second.actor()]
+        ).unwrap();
+        assert!(paused.all_quiescent());
+        registry.stage(image(2)).unwrap();
+        drop(registry.activate(2).unwrap());
+        let first_receipt=first.rebind(
+            &paused.pauses()[0],&registry,[1;32],[2;32],
+            |_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        assert_eq!(
+            verify_paused_routes(&paused,&[&first,&second],&registry),
+            Err(ActorRouteError::WrongTargetRelease)
+        );
+        let second_receipt=second.rebind(
+            &paused.pauses()[1],&registry,[1;32],[2;32],
+            |_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        assert_eq!(verify_paused_routes(
+            &paused,&[&first,&second],&registry
+        ),Ok(()));
+        assert_eq!(
+            verify_paused_routes(&paused,&[&second,&first],&registry),
+            Err(ActorRouteError::WrongActor)
+        );
+        drop(first_receipt);
+        drop(second_receipt);
+        assert!(matches!(paused.resume_all(),Ok(2)));
+        assert!(first.actor().try_send(1).is_ok());
+        assert!(second.actor().try_send(2).is_ok());
+        runtime.shutdown();
     }
     #[test]
     fn paused_actor_rebinds_from_old_to_new_pinned_handler(){
