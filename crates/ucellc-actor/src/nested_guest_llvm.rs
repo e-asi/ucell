@@ -233,12 +233,56 @@ fn byte_width(shape:&ValueShape)->Result<usize>{
 }
 /// Export stable platform-C function boundaries using only ptr and i32.
 /// All signed/unsigned scalars use canonical little-endian byte buffers.
+/// Write one native register to an unaligned, bounded byte buffer.
+/// Caller allocates exactly byte_width(shape) bytes and validates it
+/// after the native invocation before publishing any actor state.
+fn llvm_store_bytes(
+ out:&mut String,shape:&ValueShape,source:&str,
+ destination:&str,prefix:&str
+)->Result<()>{
+ match shape{
+  ValueShape::Bool=>{
+   writeln!(out,"  %{prefix}_bool = zext i1 {source} to i8").unwrap();
+   writeln!(out,"  store i8 %{prefix}_bool, ptr {destination}, align 1").unwrap();
+  }
+  ValueShape::I64|ValueShape::U64=>{
+   for byte in 0..8{
+    let part=if byte==0{source.to_owned()}else{
+     writeln!(out,
+      "  %{prefix}_shift{byte} = lshr i64 {source}, {}",byte*8
+     ).unwrap();
+     format!("%{prefix}_shift{byte}")
+    };
+    writeln!(out,
+     "  %{prefix}_byte{byte} = trunc i64 {part} to i8"
+    ).unwrap();
+    writeln!(out,
+     "  %{prefix}_ptr{byte} = getelementptr i8, ptr {destination}, i64 {byte}"
+    ).unwrap();
+    writeln!(out,
+     "  store i8 %{prefix}_byte{byte}, ptr %{prefix}_ptr{byte}, align 1"
+    ).unwrap();
+   }
+  }
+  ValueShape::Option(_)|ValueShape::Result(_,_)=>{
+   writeln!(out,
+    "  store {} {source}, ptr {destination}, align 1",
+    llvm_type(shape)?
+   ).unwrap();
+  }
+ }
+ Ok(())
+}
+/// C ABI is pointers + i32 status. A private LLVM aggregate contains
+/// the user reply followed by all *new* Actor state field values.
+/// The C bridge writes into caller-owned scratch buffers only.
 fn llvm_bridge(actor:&str,handler:&str,inputs:&[ValueShape],
- output:Option<&ValueShape>)->Result<String>{
+ output:Option<&ValueShape>,states:&[ValueShape])->Result<String>{
  let symbol=format!("ucell_actor_{actor}_{handler}_invoke");
  let core=format!("ucell___ucell_actor_{actor}_{handler}");
  let mut args=(0..inputs.len()).map(|i|format!("ptr %in{i}"))
   .collect::<Vec<_>>();
+ args.extend((0..states.len()).map(|i|format!("ptr %stateout{i}")));
  args.push("ptr %out".into());
  let mut s=format!("define i32 @{symbol}({}) {{\nentry:\n",args.join(", "));
  let mut values=Vec::new();
@@ -275,33 +319,36 @@ fn llvm_bridge(actor:&str,handler:&str,inputs:&[ValueShape],
   values.push(format!("{ty} {value}"));
  }
  let arglist=values.join(", ");
- match output{
-  None=>{
-   writeln!(s,"  call void @{core}({arglist})").unwrap();
-  }
-  Some(shape)=>{
-   let ty=llvm_type(shape)?;
-   writeln!(s,"  %reply = call {ty} @{core}({arglist})").unwrap();
-   match shape{
-    ValueShape::Bool=>{
-     writeln!(s,"  %replyb = zext i1 %reply to i8").unwrap();
-     writeln!(s,"  store i8 %replyb, ptr %out, align 1").unwrap();
-    }
-    ValueShape::I64|ValueShape::U64=>{
-     for byte in 0..8{
-      let part=if byte==0{"%reply".to_string()}else{
-       writeln!(s,"  %rshift{byte} = lshr i64 %reply, {}",byte*8).unwrap();
-       format!("%rshift{byte}")
-      };
-      writeln!(s,"  %rbyte{byte} = trunc i64 {part} to i8").unwrap();
-      writeln!(s,"  %rptr{byte} = getelementptr i8, ptr %out, i64 {byte}").unwrap();
-      writeln!(s,"  store i8 %rbyte{byte}, ptr %rptr{byte}, align 1").unwrap();
-     }
-    }
-    ValueShape::Option(_)|ValueShape::Result(_,_)=>{
-     writeln!(s,"  store {ty} %reply, ptr %out, align 1").unwrap();
-    }
+ if states.is_empty(){
+  match output{
+   None=>writeln!(s,"  call void @{core}({arglist})").unwrap(),
+   Some(shape)=>{
+    writeln!(s,"  %reply = call {} @{core}({arglist})",llvm_type(shape)?).unwrap();
+    llvm_store_bytes(&mut s,shape,"%reply","%out","reply")?;
    }
+  }
+ }else{
+  let mut return_shapes=Vec::new();
+  if let Some(shape)=output{return_shapes.push(shape.clone());}
+  return_shapes.extend(states.iter().cloned());
+  let output_ty=format!("{{ {} }}",return_shapes.iter()
+   .map(llvm_type).collect::<Result<Vec<_>>>()?.join(", "));
+  writeln!(s,"  %result = call {output_ty} @{core}({arglist})").unwrap();
+  let mut index=0usize;
+  if let Some(shape)=output{
+   writeln!(s,
+    "  %reply = extractvalue {output_ty} %result, {index}"
+   ).unwrap();
+   llvm_store_bytes(&mut s,shape,"%reply","%out","reply")?;
+   index+=1;
+  }
+  for (field,shape) in states.iter().enumerate(){
+   writeln!(s,
+    "  %next{field} = extractvalue {output_ty} %result, {index}"
+   ).unwrap();
+   llvm_store_bytes(&mut s,shape,&format!("%next{field}"),
+    &format!("%stateout{field}"),&format!("state{field}"))?;
+   index+=1;
   }
  }
  s.push_str("  ret i32 0\ninvalid:\n  ret i32 1\n}\n");
