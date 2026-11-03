@@ -24,6 +24,7 @@ fn default(expr:&Expr,ty:Kind)->Result<Value>{
  match (ty,expr){
   (Kind::I64,Expr::Integer(n))=>Ok(Value::I64(*n)),
   (Kind::U64,Expr::Integer(n)) if *n>=0=>Ok(Value::U64(*n as u64)),
+  (Kind::U64,Expr::UnsignedInteger(n))=>Ok(Value::U64(*n)),
   (Kind::Bool,Expr::Boolean(b))=>Ok(Value::Bool(*b)),
   (Kind::I64,Expr::Unary{operator,operand}) if operator=="-"=>match operand.as_ref(){
    Expr::Integer(n)=>n.checked_neg().map(Value::I64)
