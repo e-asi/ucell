@@ -427,7 +427,27 @@ impl Parser{
     }else{self.fail("expected fn or actor")}
    })();
    match result{
-    Ok(item)=>items.push(item),
+    Ok(item)=>{
+     // One source module must not publish two declarations under the
+     // same name. Later lowering and project linking use name-keyed
+     // symbol tables, so silently keeping both would be ambiguous.
+     let name=match &item{
+      Item::Function(function)=>&function.name,
+      Item::Actor(actor)=>&actor.name,
+     };
+     let already_defined=items.iter().any(|previous|match previous{
+      Item::Function(function)=>&function.name==name,
+      Item::Actor(actor)=>&actor.name==name,
+     });
+     if already_defined{
+      self.diagnostics.push(Diagnostic{
+       span:self.tokens[start].span.clone(),
+       message:format!("duplicate top-level declaration: {name}"),
+      });
+     }else{
+      items.push(item);
+     }
+    },
     Err(err)=>{
      self.diagnostics.push(err);
      while !self.eof()&&!self.at("fn")&&!self.at("actor"){self.advance();}
@@ -469,6 +489,15 @@ mod tests{
   assert!(parse("@state_version(2) @state_version(3) actor A {}").is_err());
   assert!(parse("@unknown(1) actor A {}").is_err());
   assert!(parse("@state_version(2) fn main() {}").is_err());
+ }
+ #[test]
+ fn top_level_symbol_names_are_unique_across_item_kinds(){
+  assert!(parse("fn f() {} fn f(x:i64) {}").is_err());
+  assert!(parse("actor A {} actor A {}").is_err());
+  assert!(parse("fn Same() {} actor Same {}").is_err());
+  assert!(parse("actor Same {} fn Same() {}").is_err());
+  let parsed=parse("fn a() {} actor A {} fn b() {}").unwrap();
+  assert_eq!(parsed.items.len(),3);
  }
  #[test]
  fn bounded_type_nesting_and_generic_arity(){
