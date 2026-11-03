@@ -299,6 +299,8 @@ pub struct Task{
  cancelled:AtomicBool,
  finished:AtomicBool,
  admitted:AtomicBool,
+ park_requested:AtomicBool,
+ parked:AtomicBool,
 }
 impl Task{
  pub fn new(
@@ -308,13 +310,53 @@ impl Task{
   let machine=Machine::new(code,function,signatures,parameters)?;
   Ok(Arc::new(Self{machine:Mutex::new(machine),
    result:Mutex::new(None),cancelled:AtomicBool::new(false),
-   finished:AtomicBool::new(false),admitted:AtomicBool::new(false)}))
+   finished:AtomicBool::new(false),admitted:AtomicBool::new(false),
+   park_requested:AtomicBool::new(false),parked:AtomicBool::new(false)}))
  }
  /// Transfer the terminal result to one consumer at most. Caller must
  /// validate and atomically publish the returned state and reply.
  pub fn take_result(&self)->Option<Poll>{lock(&self.result).take()}
  pub fn is_finished(&self)->bool{self.finished.load(Ordering::Acquire)}
  pub fn cancel(&self){self.cancelled.store(true,Ordering::Release);}
+ /// Ask the Scheduler to stop requeuing after the current step budget.
+ /// A parked task is still resumable and holds its CodeImage pin.
+ pub fn request_park(&self)->bool{
+  if self.finished.load(Ordering::Acquire){return false;}
+  self.park_requested.store(true,Ordering::Release);
+  true
+ }
+ pub fn is_parked(&self)->bool{self.parked.load(Ordering::Acquire)}
+ /// Consume the ONLY schedulable instance of this task and export its
+ /// typed MIR state. Task remains terminal; never run both original and
+ /// restored continuations as separate Actor messages.
+ pub fn take_parked_checkpoint(&self)->Result<Vec<u8>,Fault>{
+  let mut machine=lock(&self.machine);
+  if !self.parked.load(Ordering::Acquire)||
+     self.finished.load(Ordering::Acquire){
+   return Err(Fault::InvalidPlan(
+    "Task must be parked and unfinished before checkpoint".into()
+   ));
+  }
+  let checkpoint=machine.checkpoint()?;
+  machine.terminal=true;
+  self.finished.store(true,Ordering::Release);
+  self.parked.store(false,Ordering::Release);
+  Ok(checkpoint)
+ }
+ /// Restore exactly the original verified MIR and CodeImage into a new
+ /// scheduler task. Caller must own the previously detached checkpoint.
+ pub fn restore(
+  code:Arc<CodeImage>,function:Arc<Function>,
+  signatures:&HashMap<String,Signature>,bytes:&[u8]
+ )->Result<Arc<Self>,Fault>{
+  let machine=Machine::restore(code,function,signatures,bytes)?;
+  Ok(Arc::new(Self{
+   machine:Mutex::new(machine),result:Mutex::new(None),
+   cancelled:AtomicBool::new(false),finished:AtomicBool::new(false),
+   admitted:AtomicBool::new(false),park_requested:AtomicBool::new(false),
+   parked:AtomicBool::new(false),
+  }))
+ }
  pub fn cursor(&self)->Cursor{lock(&self.machine).cursor()}
  pub fn code_image(&self)->Arc<CodeImage>{lock(&self.machine).code_image()}
  /// Exactly one enqueue owns the scheduling token for the lifetime
@@ -343,7 +385,13 @@ impl Runnable for Task{
   let mut machine=lock(&self.machine);
   if machine.is_finished(){return false;}
   let next=machine.drive(quantum,Some(&self.cancelled));
-  if next==Poll::Yielded{return true;}
+  if next==Poll::Yielded{
+   if self.park_requested.load(Ordering::Acquire){
+    self.parked.store(true,Ordering::Release);
+    return false;
+   }
+   return true;
+  }
   *lock(&self.result)=Some(next);
   self.finished.store(true,Ordering::Release);
   false
