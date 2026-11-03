@@ -126,7 +126,16 @@ fn actor_type_contract(
  let checksum=contract.directory_hash.iter().map(|byte|
   format!("{byte:02x}")
  ).collect::<String>();
- fs::create_dir_all(output).map_err(|e|e.to_string())?;
+ // Never overwrite a previously published version directory: doing
+ // so could mix old message catalogs with new recursive type metadata.
+ // Reserve the destination exclusively after preparing all artifacts.
+ let parent=output.parent().filter(|p|!p.as_os_str().is_empty())
+  .unwrap_or(Path::new("."));
+ fs::create_dir_all(parent).map_err(|e|e.to_string())?;
+ fs::create_dir(output).map_err(|e|
+  format!("new Actor type-contract output directory {}: {e}",
+   output.display())
+ )?;
  for (filename,contents) in [
   ("initial-state.bin",initial.as_slice()),
   ("message-catalog.bin",catalog.as_slice()),
