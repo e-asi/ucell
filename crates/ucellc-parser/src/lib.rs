@@ -1,5 +1,6 @@
 //! Recursive-descent .cer AST and Pratt expression parser.
 use std::ops::Range;
+use std::collections::HashSet;
 use ucellc_lexer::{tokenize,Kind,Token};
 
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -408,6 +409,10 @@ impl Parser{
    }
   }
   let mut items=Vec::new();
+  // Name uniqueness is per module, across ordinary functions and
+  // Actors. Keep an indexed set instead of rescanning every previous
+  // declaration (quadratic on large generated source files).
+  let mut item_names=HashSet::new();
   while !self.eof(){
    let start=self.pos;
    let result=(||{
@@ -435,11 +440,7 @@ impl Parser{
       Item::Function(function)=>&function.name,
       Item::Actor(actor)=>&actor.name,
      };
-     let already_defined=items.iter().any(|previous|match previous{
-      Item::Function(function)=>&function.name==name,
-      Item::Actor(actor)=>&actor.name==name,
-     });
-     if already_defined{
+     if !item_names.insert(name.clone()){
       self.diagnostics.push(Diagnostic{
        span:self.tokens[start].span.clone(),
        message:format!("duplicate top-level declaration: {name}"),
@@ -489,6 +490,17 @@ mod tests{
   assert!(parse("@state_version(2) @state_version(3) actor A {}").is_err());
   assert!(parse("@unknown(1) actor A {}").is_err());
   assert!(parse("@state_version(2) fn main() {}").is_err());
+ }
+ #[test]
+ fn top_level_symbol_index_handles_large_unique_module(){
+  let mut source=String::new();
+  for n in 0..512{
+   source.push_str(&format!("fn item_{n}() {{}}\n"));
+  }
+  let parsed=parse(&source).unwrap();
+  assert_eq!(parsed.items.len(),512);
+  source.push_str("fn item_0() {}");
+  assert!(parse(&source).is_err());
  }
  #[test]
  fn top_level_symbol_names_are_unique_across_item_kinds(){
