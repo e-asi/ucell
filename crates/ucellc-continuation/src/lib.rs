@@ -287,6 +287,9 @@ pub fn fingerprint(plan:&ContinuationPlan)->Result<[u8;32]>{
        Pattern::Integer(value)=>{
         hash.update([3]);hash.update(value.to_le_bytes());
        }
+       Pattern::UnsignedInteger(value)=>{
+        hash.update([5]);hash.update(value.to_le_bytes());
+       }
        Pattern::Variant{name:variant,binding}=>{
         // Patterns form part of the continuation schema. Include both
         // constructor and binding spelling to avoid frame reuse after
