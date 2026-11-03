@@ -1221,6 +1221,19 @@ pub fn verify(function:&FunctionMir,signatures:&HashMap<String,Signature>)->Resu
     function.kinds.len()>16384{
   return fail("invalid tagged MIR size");
  }
+ // Validate instruction budget before the quadratic CFG dominance and
+ // iterative payload-tag passes. The register ceiling alone is not a
+ // work bound: arbitrarily many operations can reuse the same SSA
+ // registers as operands, especially when MIR is supplied by a pass.
+ const MAX_TAGGED_MIR_OPERATIONS:usize=65536;
+ let mut operations=0usize;
+ for block in &function.blocks{
+  operations=operations.checked_add(block.operations.len())
+   .ok_or_else(||Error("tagged MIR instruction count overflow".into()))?;
+  if operations>MAX_TAGGED_MIR_OPERATIONS{
+   return fail("tagged MIR exceeds maximum instruction budget");
+  }
+ }
  let kind=|r:Reg|function.kinds.get(r.0).copied()
   .ok_or_else(||Error("bad tagged register".into()));
  for (i,block) in function.blocks.iter().enumerate(){
@@ -1350,6 +1363,30 @@ pub fn verify(function:&FunctionMir,signatures:&HashMap<String,Signature>)->Resu
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn verifier_rejects_oversized_instruction_stream_before_cfg_analysis(){
+  let signature=Signature{
+   parameters:vec![],result:Kind::Scalar(Scalar::Bool)
+  };
+  let mut signatures=HashMap::new();
+  signatures.insert("main".to_owned(),signature.clone());
+  // Repeating an instruction destination would ordinarily trigger
+  // SSA rejection. The resource gate must reject this malicious MIR
+  // before that expensive analysis is reached.
+  let operations=vec![
+   Op::ConstBool{dest:Reg(0),value:true};65537
+  ];
+  let function=FunctionMir{
+   name:"main".to_owned(),signature,
+   kinds:vec![Kind::Scalar(Scalar::Bool)],
+   parameters:vec![],
+   blocks:vec![BasicBlock{
+    operations,exit:Some(Exit::Return(Reg(0)))
+   }]
+  };
+  let error=verify(&function,&signatures).unwrap_err();
+  assert!(error.0.contains("instruction budget"),"{error:?}");
+ }
  #[test]
  fn verifier_requires_exact_self_signature_in_symbol_table(){
   let source="fn main(x:i64)->i64{return x;}";
