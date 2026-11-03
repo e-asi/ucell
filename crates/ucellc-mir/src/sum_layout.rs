@@ -10,7 +10,7 @@
 //! No sentinel integer represents None/Err: each tagged sum uses a
 //! separate discriminant byte and preserves full scalar payload bits.
 //! All nesting and layout sizes are explicitly bounded.
-use ucellc_parser::{Type,Expr};
+use ucellc_parser::{Type,Expr,Pattern};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum SumVariant{None,Some,Ok,Err}
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -35,6 +35,20 @@ pub struct VariantSlot<'a>{
  pub tag:u8,
  pub payload:Option<&'a ValueShape>,
  pub payload_offset:Option<usize>,
+}
+/// One pattern-bound value carries its exact recursive type with
+/// the payload. No byte pointer or erased integer is allowed to escape
+/// a successful variant match.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct TypedBinding{
+ pub name:String,
+ pub shape:ValueShape,
+ pub value:Value,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum PatternDecision{
+ NoMatch,
+ Matched(Option<TypedBinding>),
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Layout{
@@ -304,6 +318,65 @@ impl ValueShape{
    return bad("noncanonical sum payload or alignment padding");
   }
   Ok(decoded)
+ }
+}
+/// Apply one .cer pattern to validated inline data. A successful
+/// Some/Ok/Err binding retains the *child* shape, not the outer sum
+/// shape, so a subsequent match can inspect a nested tag safely.
+/// This prepares typed match lowering; it is not a dynamic SSA branch.
+pub fn match_inline_pattern(
+ shape:&ValueShape,bytes:&[u8],pattern:&Pattern
+)->Result<PatternDecision>{
+ let value=shape.decode(bytes)?;
+ match pattern{
+  Pattern::Wildcard=>Ok(PatternDecision::Matched(None)),
+  Pattern::Bool(expected)=>{
+   let ValueShape::Bool=shape else{return bad("boolean pattern on non-bool");};
+   Ok(if value==Value::Bool(*expected){
+    PatternDecision::Matched(None)
+   }else{PatternDecision::NoMatch})
+  }
+  Pattern::Integer(expected)=>{
+   let matches=match (shape,&value){
+    (ValueShape::I64,Value::I64(actual))=>actual==expected,
+    (ValueShape::U64,Value::U64(actual)) if *expected>=0=>
+     *actual==*expected as u64,
+    (ValueShape::I64|ValueShape::U64,_)=>false,
+    _=>return bad("integer pattern on non-integer value"),
+   };
+   Ok(if matches{PatternDecision::Matched(None)}
+    else{PatternDecision::NoMatch})
+  }
+  Pattern::UnsignedInteger(expected)=>{
+   let (ValueShape::U64,Value::U64(actual))=(shape,&value) else{
+    return bad("wide unsigned pattern requires u64");
+   };
+   Ok(if actual==expected{PatternDecision::Matched(None)}
+    else{PatternDecision::NoMatch})
+  }
+  Pattern::Variant{name,binding}=>{
+   let variant=match name.as_str(){
+    "Some"=>SumVariant::Some,"None"=>SumVariant::None,
+    "Ok"=>SumVariant::Ok,"Err"=>SumVariant::Err,
+    _=>return bad("unrecognized sum pattern variant"),
+   };
+   let slot=shape.variant_slot(variant)?;
+   let active=match (&value,variant){
+    (Value::Some(value),SumVariant::Some)|
+    (Value::Ok(value),SumVariant::Ok)|
+    (Value::Err(value),SumVariant::Err)=>Some(value.as_ref()),
+    (Value::None,SumVariant::None)=>None,
+    _=>return Ok(PatternDecision::NoMatch),
+   };
+   let bound=match (binding,slot.payload,active){
+    (None,_,_)=>None,
+    (Some(name),Some(shape),Some(value))=>Some(TypedBinding{
+     name:name.clone(),shape:shape.clone(),value:value.clone()
+    }),
+    _=>return bad("cannot bind a payload-less sum variant"),
+   };
+   Ok(PatternDecision::Matched(bound))
+  }
  }
 }
 /// Lower a constant .cer expression into the exact canonical inline
