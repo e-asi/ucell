@@ -428,6 +428,54 @@ mod tests{
  use super::*;
  use ucellc_parser::parse;
  #[test]
+ fn uniform_sum_phi_proof_emits_typed_native_aggregate_extract(){
+  use tagged::{BasicBlock,Exit,Op,Kind,Scalar,Sum,Variant,Block,Reg,Signature,FunctionMir};
+  let sum=Sum::Option(Scalar::I64);
+  let signature=Signature{
+   parameters:vec![Kind::Scalar(Scalar::Bool)],
+   result:Kind::Scalar(Scalar::I64),
+  };
+  let mut signatures=HashMap::new();
+  signatures.insert("checked".to_string(),signature.clone());
+  let f=FunctionMir{
+   name:"checked".to_string(),signature,
+   kinds:vec![
+    Kind::Scalar(Scalar::Bool),Kind::Scalar(Scalar::I64),
+    Kind::Sum(sum),Kind::Scalar(Scalar::I64),Kind::Sum(sum),
+    Kind::Sum(sum),Kind::Scalar(Scalar::I64)
+   ],
+   parameters:vec![Reg(0)],
+   blocks:vec![
+    BasicBlock{operations:vec![],
+     exit:Some(Exit::Branch{cond:Reg(0),yes:Block(1),no:Block(2)})},
+    BasicBlock{operations:vec![
+     Op::ConstI64{dest:Reg(1),value:3},
+     Op::Make{dest:Reg(2),sum,variant:Variant::Some,payload:Some(Reg(1))}
+    ],exit:Some(Exit::Jump(Block(3)))},
+    BasicBlock{operations:vec![
+     Op::ConstI64{dest:Reg(3),value:4},
+     Op::Make{dest:Reg(4),sum,variant:Variant::Some,payload:Some(Reg(3))}
+    ],exit:Some(Exit::Jump(Block(3)))},
+    BasicBlock{operations:vec![
+     Op::Phi{dest:Reg(5),sources:vec![
+      (Block(1),Reg(2)),(Block(2),Reg(4))
+     ]},
+     Op::Payload{dest:Reg(6),source:Reg(5),variant:Variant::Some}
+    ],exit:Some(Exit::Return(Reg(6)))}
+   ]
+  };
+  tagged::verify(&f,&signatures).unwrap();
+  let mut writer=Writer::new();
+  writer.function(&f,&signatures).unwrap();
+  let ir=writer.lines.join("\n");
+  assert!(ir.contains("%r5 = phi { i8, i64 }"),"{ir}");
+  assert!(ir.contains("%r6 = extractvalue { i8, i64 } %r5, 1"),"{ir}");
+  // Each matching predecessor must supply an aggregate, not a
+  // scalar payload or the wrong native calling convention.
+  assert!(ir.contains("[ %r2, %bb1 ]"),"{ir}");
+  assert!(ir.contains("[ %r4, %bb2 ]"),"{ir}");
+ }
+ #[test]
  fn tagged_native_entrypoint_rejects_missing_or_parameterized_main(){
   assert!(emit_ir(&parse(
    "fn helper()->Option<i64>{return Some(1);}"
