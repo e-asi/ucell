@@ -47,7 +47,7 @@ fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Fault{
  InvalidPlan(String),InvalidValue(String),Arithmetic,WrongVariant,
- ExplicitTrap,Cancelled,AlreadyFinished,
+ ExplicitTrap,Cancelled,DeadlineExceeded,AlreadyFinished,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Completed{
