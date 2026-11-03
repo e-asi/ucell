@@ -276,7 +276,7 @@ impl Lower<'_>{
     }
    }
   }
-  let exhaustive=match source_kind{
+  let exhaustive=match &source_kind{
    ValueShape::Option(_)|ValueShape::Result(_,_)=>tags.len()==2,
    ValueShape::Bool=>bools.len()==2,
    ValueShape::I64|ValueShape::U64=>false,
