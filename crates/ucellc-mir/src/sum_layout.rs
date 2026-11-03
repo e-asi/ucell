@@ -242,6 +242,93 @@ mod tests{
   assert!(small.tag_of(SumVariant::Err).is_err());
  }
  #[test]
+ fn nested_result_option_roundtrip_preserves_all_tags_and_scalar_bits(){
+  let shape=ValueShape::parse(&ty("Option",vec![
+   ty("Result",vec![
+    ty("u64",vec![]),
+    ty("Option",vec![ty("bool",vec![])]),
+   ])
+  ])).unwrap();
+  let layout=shape.layout().unwrap();
+  assert_eq!(layout.align,8);
+  assert_eq!(layout.size,24);
+  assert_eq!(layout.payload_offset,Some(8));
+  let values=[
+   Value::None,
+   Value::Some(Box::new(Value::Ok(Box::new(Value::U64(u64::MAX))))),
+   Value::Some(Box::new(Value::Err(Box::new(Value::None)))),
+   Value::Some(Box::new(Value::Err(Box::new(
+    Value::Some(Box::new(Value::Bool(true)))
+   )))),
+  ];
+  let bytes=values.iter().map(|value|{
+   let encoded=shape.encode(value).unwrap();
+   assert_eq!(encoded.len(),layout.size);
+   assert_eq!(shape.decode(&encoded).unwrap(),*value);
+   encoded
+  }).collect::<Vec<_>>();
+  assert!(bytes.windows(2).all(|pair|pair[0]!=pair[1]));
+  assert_eq!(bytes[0],vec![0u8;24]);
+  assert_eq!(bytes[1][0],1); // Some
+  assert_eq!(bytes[1][8],0); // Result::Ok
+  assert_eq!(&bytes[1][16..24],&u64::MAX.to_le_bytes());
+  assert_eq!(bytes[2][8],1); // Result::Err
+  assert_eq!(bytes[2][16],0); // inner None
+  assert_eq!(bytes[3][16],1); // inner Some
+  assert_eq!(bytes[3][17],1); // true
+ }
+ #[test]
+ fn encoded_nested_values_reject_wrong_variant_and_inactive_padding(){
+  let shape=ValueShape::parse(&ty("Result",vec![
+   ty("Option",vec![ty("u64",vec![])]),
+   ty("bool",vec![])
+  ])).unwrap();
+  for wrong in [
+   Value::None,
+   Value::Some(Box::new(Value::U64(1))),
+   Value::Err(Box::new(Value::U64(1))),
+   Value::Ok(Box::new(Value::Bool(false))),
+   Value::Ok(Box::new(Value::Some(Box::new(Value::Bool(true))))),
+  ]{
+   assert!(shape.encode(&wrong).is_err(),"{wrong:?}");
+  }
+  let good=shape.encode(&Value::Err(Box::new(Value::Bool(true)))).unwrap();
+  assert_eq!(shape.decode(&good).unwrap(),
+   Value::Err(Box::new(Value::Bool(true))));
+  let mut wrong_tag=good.clone();
+  wrong_tag[0]=2;
+  assert!(shape.decode(&wrong_tag).is_err());
+  let mut inactive=good.clone();
+  inactive[10]=42;
+  assert!(shape.decode(&inactive).is_err());
+  let mut bad_bool=good.clone();
+  bad_bool[8]=3;
+  assert!(shape.decode(&bad_bool).is_err());
+  assert!(shape.decode(&good[..good.len()-1]).is_err());
+  assert!(shape.decode(&[0;1]).is_err());
+  let mut nested=shape.encode(&Value::Ok(Box::new(
+   Value::Some(Box::new(Value::U64(7)))
+  ))).unwrap();
+  nested[8]=5;
+  assert!(shape.decode(&nested).is_err());
+ }
+ #[test]
+ fn scalar_codec_is_lossless_and_rejects_noncanonical_bool(){
+  for (shape,value) in [
+   (ValueShape::I64,Value::I64(i64::MIN)),
+   (ValueShape::I64,Value::I64(i64::MAX)),
+   (ValueShape::U64,Value::U64(u64::MAX)),
+   (ValueShape::U64,Value::U64(0)),
+   (ValueShape::Bool,Value::Bool(false)),
+   (ValueShape::Bool,Value::Bool(true)),
+  ]{
+   assert_eq!(shape.decode(&shape.encode(&value).unwrap()).unwrap(),value);
+  }
+  assert!(ValueShape::Bool.decode(&[2]).is_err());
+  assert!(ValueShape::U64.encode(&Value::I64(-1)).is_err());
+  assert!(ValueShape::I64.encode(&Value::U64(u64::MAX)).is_err());
+ }
+ #[test]
  fn invalid_arity_and_excessive_depth_are_not_valid_sum_abi(){
   assert!(ValueShape::parse(&ty("Option",vec![])).is_err());
   let mut nested=ty("bool",vec![]);
