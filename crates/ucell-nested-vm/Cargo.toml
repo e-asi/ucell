@@ -11,6 +11,7 @@ ucell-scheduler = { path = "../ucell-scheduler" }
 ucellc-actor = { path = "../ucellc-actor" }
 ucellc-llvm = { path = "../ucellc-llvm" }
 ucell-schema = { path = "../ucell-schema" }
+ucell-mailbox = { path = "../ucell-mailbox" }
 sha2 = "0.10"
 
 [dev-dependencies]
