@@ -355,6 +355,7 @@ mod tests{
    &plan,&plan.contract().state_initial,7,Arc::clone(&image)
   ).unwrap());
   let inbox=ActorInbox::new(plan,Arc::clone(&store),scheduler.handle(),4);
+  let before=store.snapshot();
   inbox.try_send(
    call(20,1,vec![Value::U64(88)],&image)
     .with_deadline(Instant::now()+Duration::from_secs(30))
@@ -372,9 +373,7 @@ mod tests{
   assert_eq!(receipt.request_id,20);
   assert_eq!(receipt.result,Err(Fault::DeadlineExceeded));
   assert!(!inbox.has_active());
-  assert_eq!(store.snapshot().0,7);
-  assert_eq!(store.snapshot().1,
-   store.snapshot().1);
+  assert_eq!(store.snapshot(),before);
   scheduler.shutdown();
  }
  #[test]
