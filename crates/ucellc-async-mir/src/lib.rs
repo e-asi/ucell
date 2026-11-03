@@ -663,6 +663,22 @@ mod tests{
  use super::*;
  use ucellc_parser::{parse,Item};
  #[test]
+ fn full_width_unsigned_match_survives_typed_async_lowering(){
+  let ast=parse(
+   "async fn Work(x:u64)->u64{let n:u64=x;match n{18446744073709551615=>{n-=1;},_=>{n+=1;}}return n;}"
+  ).unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!("function")};
+  let native=lower(f).unwrap();
+  verify(&native).unwrap();
+  assert!(native.states.iter().flat_map(|s|s.actions.iter())
+   .any(|a|matches!(a,Action::Conditional{..})));
+  let bad=parse(
+   "async fn Work(x:i64)->i64{let n:i64=x;match n{18446744073709551615=>{n+=1;},_=>{n+=2;}}return n;}"
+  ).unwrap();
+  let Item::Function(f)=&bad.items[0] else{panic!("function")};
+  assert!(lower(f).is_err());
+ }
+ #[test]
  fn async_match_before_and_after_await_lowers_into_bounded_conditional_actions(){
   let source="async fn Work(flag:bool)->i64 { let x:i64=0; match flag { true => { x+=2; }, false => { x+=3; } } let y:i64=await fetch(x); match y { 1 => { x+=10; }, _ => { x+=y; } } return x; }";
   let ast=ucellc_parser::parse(source).unwrap();
