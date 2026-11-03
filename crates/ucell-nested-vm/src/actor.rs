@@ -145,3 +145,124 @@ impl ActorInvocation{
   Ok((next,reply))
  }
 }
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use ucellc_parser::parse;
+ fn plan()->ActorPlan{
+  let source=r#"
+   module game.resumable;
+   actor Counter{
+    state{
+     @id(2) latest:Option<Result<u64,bool>>=None()
+     @id(1) count:u64=0
+    }
+    on @id(7) Advance(limit:u64)->Option<Result<u64,bool>>{
+     while state.count<limit{
+      state.count+=1;
+      if state.count==2{continue;}
+      state.latest=Some(Ok(state.count));
+      if state.count==6{break;}
+     }
+     return state.latest;
+    }
+    on @id(9) Reset(){
+     state.count=0;
+     state.latest=None();
+     return;
+    }
+   }
+  "#;
+  ActorPlan::compile(&parse(source).unwrap(),"Counter",1).unwrap()
+ }
+ fn image()->Arc<CodeImage>{
+  Arc::new(CodeImage::new(5,[5;32],1,()))
+ }
+ fn complete(invocation:&ActorInvocation){
+  let mut iterations=0;
+  while invocation.run_slice(1){
+   iterations+=1;
+   assert!(iterations<50_000,"continuation failed to finish");
+  }
+ }
+ #[test]
+ fn actor_mir_yields_then_publishes_one_staged_state_and_reply(){
+  let plan=plan();
+  let prior=plan.contract().state_initial.clone();
+  let run=plan.start(image(),&prior,20,7,&[Value::U64(9)]).unwrap();
+  assert_eq!(run.code_image().version,5);
+  assert_eq!(run.try_finish(&prior,20).unwrap(),None);
+  complete(&run);
+  let (updated,reply)=run.try_finish(&prior,20).unwrap().unwrap();
+  assert_eq!(
+   plan.contract().read_state_field(&updated,1).unwrap(),Value::U64(6)
+  );
+  let expected=Value::Some(Box::new(Value::Ok(Box::new(Value::U64(6)))));
+  assert_eq!(plan.contract().read_state_field(&updated,2).unwrap(),expected);
+  let output_shape=plan.contract().handlers[0].output.as_ref().unwrap();
+  assert_eq!(decode_typed(output_shape,&reply).unwrap(),expected);
+  assert_eq!(plan.contract().read_state_field(&prior,1).unwrap(),Value::U64(0));
+  assert_eq!(run.try_finish(&prior,20).unwrap(),None);
+ }
+ #[test]
+ fn actor_revision_fence_prevents_stale_continuation_commit(){
+  let plan=plan();
+  let original=plan.contract().state_initial.clone();
+  let invocation=plan.start(image(),&original,8,7,&[Value::U64(7)]).unwrap();
+  complete(&invocation);
+  assert!(matches!(invocation.try_finish(&original,9),
+   Err(Fault::InvalidPlan(_))
+  ));
+  assert_eq!(invocation.try_finish(&original,8).unwrap(),None);
+  let changed=plan.contract().apply_state_patch(
+   &original,&[(1,Value::U64(77))]
+  ).unwrap();
+  let other=plan.start(image(),&original,8,7,&[Value::U64(8)]).unwrap();
+  complete(&other);
+  assert!(matches!(other.try_finish(&changed,8),Err(Fault::InvalidPlan(_))));
+ }
+ #[test]
+ fn actor_unit_reply_can_commit_state_change_without_fake_value(){
+  let plan=plan();
+  let prior=plan.contract().state_initial.clone();
+  let invocation=plan.start(image(),&prior,3,9,&[]).unwrap();
+  complete(&invocation);
+  let (updated,reply)=invocation.try_finish(&prior,3).unwrap().unwrap();
+  assert_eq!(reply,WireValue::Null);
+  assert_eq!(
+   plan.contract().read_state_field(&updated,2).unwrap(),Value::None
+  );
+ }
+ #[test]
+ fn wrong_code_version_and_recursive_argument_type_are_rejected(){
+  let plan=plan();
+  let initial=&plan.contract().state_initial;
+  let mismatched=Arc::new(CodeImage::new(10,[10;32],2,()));
+  assert!(matches!(
+   plan.start(mismatched,initial,4,7,&[Value::U64(4)]),
+   Err(Fault::InvalidPlan(_))
+  ));
+  assert!(matches!(
+   plan.start(image(),initial,4,7,&[Value::I64(4)]),
+   Err(Fault::InvalidValue(_))
+  ));
+  assert!(matches!(
+   plan.start(image(),initial,4,99,&[]),Err(Fault::InvalidValue(_))
+  ));
+ }
+ #[test]
+ fn cancelled_actor_frame_never_produces_replacement_state(){
+  let plan=plan();
+  let initial=plan.contract().state_initial.clone();
+  let invocation=plan.start(image(),&initial,1,7,&[Value::U64(50)]).unwrap();
+  assert!(invocation.run_slice(2));
+  invocation.cancel();
+  assert!(!invocation.run_slice(1));
+  assert_eq!(invocation.try_finish(&initial,1),Err(Fault::Cancelled));
+  assert_eq!(
+   plan.contract().read_state_field(&initial,1).unwrap(),
+   Value::U64(0)
+  );
+ }
+}
