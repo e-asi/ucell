@@ -1,0 +1,321 @@
+//! Version-pinned, canonical continuation checkpoints for both MIR
+//! and the native stackless recursive Actor ABI.
+//!
+//! These are *integrity protected*, not AUTHENTICATED. The caller must
+//! obtain the checkpoint from a trusted source and resolve the exact
+//! signed CodeImage before restoration. A digest alone does not authorize
+//! execution, permit cross-version frame migration, or attest an unsafe
+//! native function pointer.
+use std::collections::HashMap;
+use std::sync::Arc;
+use sha2::{Digest,Sha256};
+use ucell_code_lifetime::CodeImage;
+use ucellc_mir::nested::{self,Function,Op,Signature};
+use ucellc_mir::sum_layout::Value;
+use ucellc_llvm::nested_resume_llvm::{
+ self,FRAME_MAGIC,FRAME_HEADER_SIZE,MAX_STACKLESS_FRAME_BYTES,
+};
+use crate::{Cursor,Fault,Machine};
+use crate::native::{NativeFrame,NativeEntrypoint,NativeTask};
+
+const MIR_MAGIC:&[u8;8]=b"UCELMC01";
+const NATIVE_MAGIC:&[u8;8]=b"UCELNC01";
+const MAX_CHECKPOINT_BYTES:usize=512*1024;
+const ENVELOPE_HEADER:usize=8+4+32;
+
+fn invalid(message:impl Into<String>)->Fault{
+ Fault::InvalidPlan(message.into())
+}
+/// Fixed-format, bounded integrity wrapper with a domain-separated
+/// SHA-256 checksum. No trust comes from the embedded checksum itself.
+fn seal(magic:&[u8;8],body:&[u8])->Result<Vec<u8>,Fault>{
+ if body.len()>MAX_CHECKPOINT_BYTES-ENVELOPE_HEADER{
+  return Err(invalid("continuation checkpoint exceeds maximum size"));
+ }
+ let length=u32::try_from(body.len()).map_err(|_|
+  invalid("checkpoint payload length overflow")
+ )?;
+ let len=length.to_le_bytes();
+ let mut digest=Sha256::new();
+ digest.update(b"ucell/continuation/checkpoint/v1\0");
+ digest.update(magic);
+ digest.update(len);
+ digest.update(body);
+ let digest:[u8;32]=digest.finalize().into();
+ let mut result=Vec::with_capacity(ENVELOPE_HEADER+body.len());
+ result.extend_from_slice(magic);
+ result.extend_from_slice(&len);
+ result.extend_from_slice(&digest);
+ result.extend_from_slice(body);
+ Ok(result)
+}
+fn open<'a>(magic:&[u8;8],packet:&'a [u8])->Result<&'a [u8],Fault>{
+ if packet.len()<ENVELOPE_HEADER||packet.len()>MAX_CHECKPOINT_BYTES||
+    packet.get(..8)!=Some(magic.as_slice()){
+  return Err(invalid("unknown or oversized continuation checkpoint"));
+ }
+ let length=u32::from_le_bytes(packet[8..12].try_into().map_err(|_|
+  invalid("invalid checkpoint size prefix")
+ )?) as usize;
+ if length!=packet.len()-ENVELOPE_HEADER{
+  return Err(invalid("continuation checkpoint length mismatch"));
+ }
+ let mut digest=Sha256::new();
+ digest.update(b"ucell/continuation/checkpoint/v1\0");
+ digest.update(magic);
+ digest.update(&packet[8..12]);
+ digest.update(&packet[ENVELOPE_HEADER..]);
+ if digest.finalize().as_slice()!=&packet[12..ENVELOPE_HEADER]{
+  return Err(invalid("continuation checkpoint checksum mismatch"));
+ }
+ Ok(&packet[ENVELOPE_HEADER..])
+}
+struct Reader<'a>{bytes:&'a [u8],offset:usize}
+impl<'a> Reader<'a>{
+ fn new(bytes:&'a [u8])->Self{Self{bytes,offset:0}}
+ fn take(&mut self,length:usize)->Result<&'a [u8],Fault>{
+  let end=self.offset.checked_add(length).ok_or_else(||
+   invalid("continuation checkpoint offset overflow")
+  )?;
+  let result=self.bytes.get(self.offset..end)
+   .ok_or_else(||invalid("truncated continuation checkpoint"))?;
+  self.offset=end;
+  Ok(result)
+ }
+ fn byte(&mut self)->Result<u8,Fault>{Ok(self.take(1)?[0])}
+ fn u32(&mut self)->Result<u32,Fault>{
+  Ok(u32::from_le_bytes(self.take(4)?.try_into().map_err(|_|
+   invalid("truncated u32")
+  )?))
+ }
+ fn u64(&mut self)->Result<u64,Fault>{
+  Ok(u64::from_le_bytes(self.take(8)?.try_into().map_err(|_|
+   invalid("truncated u64")
+  )?))
+ }
+ fn finish(&self)->Result<(),Fault>{
+  if self.offset!=self.bytes.len(){
+   Err(invalid("trailing bytes in continuation checkpoint"))
+  }else{Ok(())}
+ }
+}
+fn append_u32(output:&mut Vec<u8>,n:usize)->Result<(),Fault>{
+ let n=u32::try_from(n).map_err(|_|
+  invalid("continuation cursor does not fit u32")
+ )?;
+ output.extend_from_slice(&n.to_le_bytes());
+ Ok(())
+}
+fn fingerprint(function:&Function)->[u8;32]{
+ let mut digest=Sha256::new();
+ digest.update(b"ucell/recursive/mir/frame/v1\0");
+ // Intentionally compiler-build-specific: there is NO cross-code-image
+ // stable MIR or register layout ABI at this stage.
+ digest.update(format!("{function:?}").as_bytes());
+ digest.finalize().into()
+}
+fn verify_code(
+ reader:&mut Reader<'_>,code:&CodeImage
+)->Result<(),Fault>{
+ let version=reader.u64()?;
+ let release=reader.take(32)?;
+ let schema=reader.u32()?;
+ if version!=code.version||
+    release!=code.release_id.as_slice()||
+    schema!=code.state_schema{
+  return Err(invalid("checkpoint belongs to another CodeImage"));
+ }
+ Ok(())
+}
+fn encode_code(out:&mut Vec<u8>,code:&CodeImage){
+ out.extend_from_slice(&code.version.to_le_bytes());
+ out.extend_from_slice(&code.release_id);
+ out.extend_from_slice(&code.state_schema.to_le_bytes());
+}
+fn validate_cursor(function:&Function,cursor:Cursor)->Result<(),Fault>{
+ let block=function.blocks.get(cursor.block)
+  .ok_or_else(||invalid("checkpoint block outside verified MIR CFG"))?;
+ if let Some(predecessor)=cursor.predecessor{
+  if predecessor>=function.blocks.len(){
+   return Err(invalid("checkpoint Phi predecessor outside CFG"));
+  }
+ }
+ let phi_count=block.operations.iter()
+  .take_while(|op|matches!(op,Op::Phi{..})).count();
+ if cursor.entered{
+  if cursor.next_op<phi_count||cursor.next_op>block.operations.len(){
+   return Err(invalid("checkpoint operation cursor outside block"));
+  }
+ }else if cursor.next_op!=0{
+  return Err(invalid("unentered continuation block has nonzero instruction cursor"));
+ }
+ if phi_count>0{
+  let pred=cursor.predecessor.ok_or_else(||
+   invalid("Phi block checkpoint has no predecessor")
+  )?;
+  for op in &block.operations[..phi_count]{
+   let Op::Phi{sources,..}=op else{unreachable!()};
+   if !sources.iter().any(|(source,_)|source.0==pred){
+    return Err(invalid("Phi checkpoint predecessor not on an incoming edge"));
+   }
+  }
+ }
+ Ok(())
+}
+impl Machine{
+ /// Save a paused, non-terminal continuation at its exact MIR
+ /// instruction boundary. Does not consume or alter the continuation.
+ /// Caller must prevent the queued scheduler from racing this snapshot.
+ pub fn checkpoint(&self)->Result<Vec<u8>,Fault>{
+  if self.terminal{
+   return Err(Fault::AlreadyFinished);
+  }
+  validate_cursor(&self.function,self.cursor)?;
+  let mut body=Vec::new();
+  encode_code(&mut body,&self.code);
+  body.extend_from_slice(&fingerprint(&self.function));
+  append_u32(&mut body,self.cursor.block)?;
+  append_u32(&mut body,self.cursor.next_op)?;
+  append_u32(&mut body,self.cursor.predecessor.unwrap_or(u32::MAX as usize))?;
+  body.push(u8::from(self.cursor.entered));
+  append_u32(&mut body,self.registers.len())?;
+  for (value,kind) in self.registers.iter().zip(&self.function.kinds){
+   match value{
+    None=>body.push(0),
+    Some(value)=>{
+     body.push(1);
+     body.extend_from_slice(&kind.encode(value).map_err(|e|
+      Fault::InvalidValue(e.0)
+     )?);
+    }
+   }
+  }
+  seal(MIR_MAGIC,&body)
+ }
+ /// Reconstruct the exact MIR program counter and register file.
+ /// The supplied CodeImage MUST be the original trusted release;
+ /// a newer version is rejected even if its state schema is equal.
+ pub fn restore(
+  code:Arc<CodeImage>,function:Arc<Function>,
+  signatures:&HashMap<String,Signature>,packet:&[u8]
+ )->Result<Self,Fault>{
+  let mut reader=Reader::new(open(MIR_MAGIC,packet)?);
+  verify_code(&mut reader,&code)?;
+  if reader.take(32)?!=fingerprint(&function){
+   return Err(invalid("checkpoint function MIR fingerprint mismatch"));
+  }
+  let block=reader.u32()? as usize;
+  let next_op=reader.u32()? as usize;
+  let pred=reader.u32()?;
+  let cursor=Cursor{
+   block,next_op,entered:match reader.byte()?{
+    0=>false,1=>true,_=>return Err(invalid("invalid checkpoint entered bit")),
+   },
+   predecessor:if pred==u32::MAX{None}else{Some(pred as usize)},
+  };
+  let count=reader.u32()? as usize;
+  if count!=function.kinds.len(){
+   return Err(invalid("checkpoint SSA register arity mismatch"));
+  }
+  let mut registers=Vec::with_capacity(count);
+  for kind in &function.kinds{
+   registers.push(match reader.byte()?{
+    0=>None,
+    1=>{
+     let len=kind.layout().map_err(|e|invalid(e.0))?.size;
+     Some(kind.decode(reader.take(len)?).map_err(|e|
+      Fault::InvalidValue(e.0)
+     )?)
+    }
+    _=>return Err(invalid("invalid SSA register presence bit")),
+   });
+  }
+  reader.finish()?;
+  validate_cursor(&function,cursor)?;
+  let args=function.parameters.iter().map(|r|
+   registers.get(r.0).and_then(|x|x.as_ref()).cloned()
+    .ok_or_else(||invalid("missing checkpoint parameter register"))
+  ).collect::<Result<Vec<_>,Fault>>()?;
+  // Call the normal admission verifier, including max-frame budget,
+  // forbidden external calls and exact parameter types.
+  let mut restored=Self::new(code,function,signatures,&args)?;
+  restored.registers=registers;
+  restored.cursor=cursor;
+  Ok(restored)
+ }
+}
+impl NativeFrame{
+ /// Native frames can checkpoint only at the returned instruction
+ /// boundary, while they are exclusively owned by the caller.
+ pub fn checkpoint(&self)->Result<Vec<u8>,Fault>{
+  if self.terminal{return Err(Fault::AlreadyFinished);}
+  if self.bytes.len()!=self.layout.size||
+     self.bytes.get(..8)!=Some(FRAME_MAGIC.to_le_bytes().as_slice()){
+   return Err(invalid("native checkpoint contains invalid frame header"));
+  }
+  let status=u32::from_le_bytes(self.bytes[16..20].try_into()
+   .map_err(|_|invalid("invalid native frame status"))?);
+  if status>1{return Err(invalid("native frame is not paused or ready"));}
+  seal(NATIVE_MAGIC,&self.bytes)
+ }
+ /// Restore *only* the original code image, frame and native MIR.
+ /// This does not resolve a native symbol and never migrates the PC
+ /// into another CodeImage or function.
+ pub fn restore(
+  code:Arc<CodeImage>,function:&Function,
+  signatures:&HashMap<String,Signature>,packet:&[u8]
+ )->Result<Self,Fault>{
+  nested::verify(function,signatures).map_err(|e|invalid(e.0))?;
+  let body=open(NATIVE_MAGIC,packet)?;
+  let emitted=nested_resume_llvm::emit_function(function)
+   .map_err(|e|invalid(e.0))?;
+  let layout=emitted.layout;
+  if body.len()!=layout.size||
+     body.len()>MAX_STACKLESS_FRAME_BYTES||
+     body.len()<FRAME_HEADER_SIZE{
+   return Err(invalid("native continuation frame length/layout mismatch"));
+  }
+  if cfg!(target_endian="big"){
+   return Err(invalid("native continuation header requires little endian"));
+  }
+  if body[..8]!=FRAME_MAGIC.to_le_bytes()||
+     body[24..32]!=code.version.to_le_bytes()||
+     body[32..64]!=code.release_id||
+     body[64..96]!=layout.fingerprint{
+   return Err(invalid("native frame belongs to another code image or function"));
+  }
+  let pc=u32::from_le_bytes(body[8..12].try_into().map_err(|_|
+   invalid("bad native checkpoint PC")
+  )?);
+  let predecessor=u32::from_le_bytes(body[12..16].try_into().map_err(|_|
+   invalid("bad native checkpoint predecessor")
+  )?);
+  let status=u32::from_le_bytes(body[16..20].try_into().map_err(|_|
+   invalid("bad native checkpoint status")
+  )?);
+  if pc==0||pc as usize>emitted.step_count||status>1||
+     (predecessor!=u32::MAX&&predecessor as usize>=function.blocks.len()){
+   return Err(invalid("native resume PC/predecessor/status out of range"));
+  }
+  // Note: register values not yet produced have zeroed slots. They
+  // are not decoded until a completed result, when every output must
+  // have canonical bytes of its exact ValueShape.
+  Ok(Self{
+   code,layout,bytes:body.to_vec(),terminal:false,
+  })
+ }
+}
+impl NativeTask{
+ /// # Safety
+ /// A saved native frame must be reattached to an entrypoint from
+ /// the ORIGINAL authenticated and pinned CodeImage. The unsafe
+ /// caller must verify dynamic-library symbol identity.
+ pub unsafe fn restore(
+  code:Arc<CodeImage>,function:&Function,
+  signatures:&HashMap<String,Signature>,packet:&[u8],
+  entry:NativeEntrypoint
+ )->Result<Arc<Self>,Fault>{
+  let frame=NativeFrame::restore(code,function,signatures,packet)?;
+  Ok(unsafe{NativeTask::new(frame,entry)})
+ }
+}
