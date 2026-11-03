@@ -13,14 +13,14 @@ const MAX_NATIVE_INLINE_SIZE:usize=256;
 /// per inline byte. Bound the resulting LLVM text, not only the MIR
 /// operation count, to avoid adversarial compile-time memory growth.
 const MAX_NATIVE_IR_LINES:usize=250_000;
-fn size(shape:&ValueShape)->Result<usize>{
+pub(super) fn size(shape:&ValueShape)->Result<usize>{
  let size=shape.layout().map_err(|e|CodegenError(e.0))?.size;
  if size>MAX_NATIVE_INLINE_SIZE{
   return fail("recursive native inline type exceeds 256-byte codegen limit");
  }
  Ok(size)
 }
-fn ty(shape:&ValueShape)->Result<String>{
+pub(super) fn ty(shape:&ValueShape)->Result<String>{
  Ok(match shape{
   ValueShape::I64|ValueShape::U64=>"i64".into(),
   ValueShape::Bool=>"i1".into(),
@@ -41,19 +41,19 @@ fn return_ty(f:&Function)->Result<String>{
  Ok(format!("{{ {} }}",kinds.join(", ")))
 }
 fn reg(r:Reg)->String{format!("%r{}",r.0)}
-struct Writer{
- lines:Vec<String>,next:usize,current_label:String,
- tails:HashMap<usize,String>,recoverable:bool,
+pub(super) struct Writer{
+ pub(super) lines:Vec<String>,next:usize,current_label:String,
+ tails:HashMap<usize,String>,pub(super) recoverable:bool,
 }
 impl Writer{
- fn new()->Self{Self{
+ pub(super) fn new()->Self{Self{
   lines:Vec::new(),next:0,current_label:String::new(),
   tails:HashMap::new(),recoverable:false,
  }}
- fn line(&mut self,text:impl Into<String>){
+ pub(super) fn line(&mut self,text:impl Into<String>){
   self.lines.push(format!("  {}",text.into()));
  }
- fn label(&mut self,text:impl Into<String>){
+ pub(super) fn label(&mut self,text:impl Into<String>){
   let text=text.into();self.current_label=text.clone();
   self.lines.push(format!("{text}:"));
  }
@@ -266,7 +266,7 @@ impl Writer{
    "{} = {opcode} i64 {}, {}",reg(dest),reg(left),reg(right)
   ));
  }
- fn operation(&mut self,f:&Function,op:&Op,all:&HashMap<String,Signature>)
+ pub(super) fn operation(&mut self,f:&Function,op:&Op,all:&HashMap<String,Signature>)
  ->Result<()>{
   let kind=|r:Reg|f.kinds.get(r.0).ok_or_else(||
    CodegenError("nested LLVM missing register type".into())
