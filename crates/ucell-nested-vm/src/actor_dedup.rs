@@ -267,7 +267,9 @@ impl DeduplicatedInbox{
   before-index.entries.len()
  }
  pub fn tracked(&self)->usize{lock(&self.index).entries.len()}
- pub fn inbox(&self)->&ActorInbox{&self.inbox}
+ /// Observe queue depth without exposing an unguarded ingress
+ /// handle that could bypass request ID reservations.
+ pub fn mailbox_len(&self)->usize{self.inbox.len()}
 }
 
 #[cfg(test)]
@@ -325,14 +327,14 @@ mod tests{
   assert_eq!(dedup.submit(original).unwrap(),Admit::Queued);
   assert_eq!(dedup.submit(call(11,1,vec![Value::U64(5)],&code)).unwrap(),
    Admit::Duplicate(Duplicate::Pending));
-  assert_eq!(dedup.inbox().len(),1);
+  assert_eq!(dedup.mailbox_len(),1);
   let result=receipt(&dedup);
   assert_eq!(result.request_id,11);
   assert_eq!(result.result,Ok(WireValue::U64(5)));
   assert_eq!(dedup.submit(call(11,1,vec![Value::U64(5)],&code)).unwrap(),
    Admit::Duplicate(Duplicate::Replayed(result.clone())));
   assert_eq!(dedup.lookup(11),Some(Duplicate::Replayed(result)));
-  assert_eq!(dedup.inbox().len(),0);
+  assert_eq!(dedup.mailbox_len(),0);
   scheduler.shutdown();
  }
  #[test]
@@ -385,7 +387,7 @@ mod tests{
     other=>panic!("expected conflicting duplicate, got {other:?}"),
    }
   }
-  assert_eq!(dedup.inbox().len(),1);
+  assert_eq!(dedup.mailbox_len(),1);
   assert_eq!(receipt(&dedup).result,Ok(WireValue::U64(9)));
   scheduler.shutdown();
  }
@@ -417,7 +419,7 @@ mod tests{
   ];
   let err=dedup.submit_batch(duplicates).unwrap_err();
   assert!(matches!(err,BatchAdmissionError::Conflict(_)));
-  assert_eq!(dedup.inbox().len(),0);
+  assert_eq!(dedup.mailbox_len(),0);
   assert_eq!(dedup.tracked(),0);
   let mixed=vec![
    call(21,1,vec![Value::U64(3)],&code),
@@ -425,14 +427,14 @@ mod tests{
   ];
   let err=dedup.submit_batch(mixed).unwrap_err();
   assert!(matches!(err,BatchAdmissionError::Invalid(..)));
-  assert_eq!(dedup.inbox().len(),0);
+  assert_eq!(dedup.mailbox_len(),0);
   assert_eq!(dedup.tracked(),0);
   dedup.submit_batch(vec![
    call(21,1,vec![Value::U64(3)],&code),
    call(22,1,vec![Value::U64(4)],&code),
   ]).unwrap();
   assert_eq!(dedup.tracked(),2);
-  assert_eq!(dedup.inbox().len(),2);
+  assert_eq!(dedup.mailbox_len(),2);
   assert_eq!(dedup.submit(call(21,1,vec![Value::U64(3)],&code)).unwrap(),
    Admit::Duplicate(Duplicate::Pending));
   assert!(matches!(
@@ -441,7 +443,7 @@ mod tests{
     call(21,1,vec![Value::U64(3)],&code),
    ]),Err(BatchAdmissionError::Conflict(_))
   ));
-  assert_eq!(dedup.inbox().len(),2);
+  assert_eq!(dedup.mailbox_len(),2);
   assert_eq!(receipt(&dedup).result,Ok(WireValue::U64(3)));
   assert_eq!(receipt(&dedup).result,Ok(WireValue::U64(7)));
   scheduler.shutdown();
@@ -458,7 +460,7 @@ mod tests{
   assert_eq!(returned.len(),3);
   assert_eq!(returned.iter().map(|c|c.request_id).collect::<Vec<_>>(),
    vec![44,45,46]);
-  assert_eq!(dedup.inbox().len(),0);
+  assert_eq!(dedup.mailbox_len(),0);
   assert_eq!(dedup.tracked(),0);
   scheduler.shutdown();
  }
@@ -506,7 +508,7 @@ mod tests{
   assert!(decisions.iter().all(|r|matches!(
    r,Admit::Queued|Admit::Duplicate(Duplicate::Pending)
   )));
-  assert_eq!(dedup.inbox().len(),1);
+  assert_eq!(dedup.mailbox_len(),1);
   assert_eq!(receipt(&dedup).result,Ok(WireValue::U64(42)));
   scheduler.shutdown();
  }
