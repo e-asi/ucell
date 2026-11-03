@@ -572,10 +572,12 @@ mod tests{
   assert!(added.decode_message(&packet).is_err());
   assert_eq!(added.decode_previous(&old,&packet).unwrap(),
    (7,222,vec![nested()]));
+  let breaking_source=source("").replace(
+   "last:Option<Result<u64,bool>>=Some(Ok(18446744073709551615))",
+   "last:Result<Option<u64>,bool>=Ok(Some(18446744073709551615))"
+  );
   let breaking=ActorTypeContract::compile(
-   &parse(&source("").replace(
-    "Option<Result<u64,bool>>","Result<Option<u64>,bool>"
-   )).unwrap(),"Inbox",2
+   &parse(&breaking_source).unwrap(),"Inbox",2
   ).unwrap();
   assert!(old.require_additive(&breaking).is_err());
   assert!(old.migrate_state(&breaking,&old.state_initial).is_err());
