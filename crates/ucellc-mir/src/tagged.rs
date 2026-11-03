@@ -30,7 +30,7 @@ impl Sum{
  }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Kind{Scalar(Scalar),Sum(Sum)}
+pub enum Kind{Scalar(Scalar),Sum(Sum),Unit}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct Reg(pub usize);
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
@@ -75,6 +75,8 @@ pub enum Op{
  Neg{dest:Reg,value:Reg},
  Not{dest:Reg,value:Reg},
  Call{dest:Reg,name:String,args:Vec<Reg>},
+ /// Void calls do not define a register.
+ CallUnit{name:String,args:Vec<Reg>},
  Make{dest:Reg,sum:Sum,variant:Variant,payload:Option<Reg>},
  IsTag{dest:Reg,source:Reg,tag:u8},
  Payload{dest:Reg,source:Reg,variant:Variant},
@@ -84,7 +86,7 @@ pub enum Op{
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Exit{
- Return(Reg),Branch{cond:Reg,yes:Block,no:Block},Jump(Block),
+ Return(Reg),ReturnUnit,Branch{cond:Reg,yes:Block,no:Block},Jump(Block),
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct BasicBlock{
@@ -115,6 +117,7 @@ pub fn scalar(ty:&Type)->Result<Scalar>{
  }
 }
 pub fn kind(ty:&Type)->Result<Kind>{
+ if ty.name=="unit"&&ty.arguments.is_empty(){return Ok(Kind::Unit);}
  if matches!(ty.name.as_str(),"Option"|"Result"){
   Ok(Kind::Sum(sum(ty)?))
  }else{
@@ -141,13 +144,14 @@ fn signatures(program:&Program)->Result<HashMap<String,Signature>>{
   if matches!(f.name.as_str(),"Some"|"None"|"Ok"|"Err"){
    return fail("tagged variant constructor names are reserved");
   }
-  let output=f.output.as_ref().ok_or_else(||
-   Error(format!("native function {} must declare a scalar or shallow tagged result",f.name))
-  )?;
+  let parameters=f.params.iter().map(|p|kind(&p.ty))
+   .collect::<Result<Vec<_>>>()?;
+  if parameters.contains(&Kind::Unit){
+   return fail("unit is not a native parameter type");
+  }
   let signature=Signature{
-   parameters:f.params.iter().map(|p|kind(&p.ty))
-    .collect::<Result<Vec<_>>>()?,
-   result:kind(output)?,
+   parameters,
+   result:f.output.as_ref().map(kind).transpose()?.unwrap_or(Kind::Unit),
   };
   if all.insert(f.name.clone(),signature).is_some(){
    return fail("duplicate tagged function name");
@@ -317,7 +321,7 @@ impl Lower<'_>{
   }
   Ok(reg)
  }
- fn call_value(&mut self,expr:&Expr)->Result<Reg>{
+ fn call_args(&mut self,expr:&Expr)->Result<(String,Signature,Vec<Reg>)>{
   let Expr::Call{callee,arguments}=expr else{
    return fail("native call must be an explicit direct call");
   };
@@ -336,9 +340,20 @@ impl Lower<'_>{
   let args=arguments.iter().zip(sig.parameters.iter())
    .map(|(expr,ty)|self.expr_as(expr,*ty))
    .collect::<Result<Vec<_>>>()?;
+  Ok((name.clone(),sig,args))
+ }
+ fn call_value(&mut self,expr:&Expr)->Result<Reg>{
+  let (name,sig,args)=self.call_args(expr)?;
+  if sig.result==Kind::Unit{return fail("unit call cannot be used as a value");}
   let dest=self.reg(sig.result);
-  self.op(Op::Call{dest,name:name.clone(),args});
+  self.op(Op::Call{dest,name,args});
   Ok(dest)
+ }
+ fn call_unit(&mut self,expr:&Expr)->Result<()>{
+  let (name,sig,args)=self.call_args(expr)?;
+  if sig.result!=Kind::Unit{return fail("call_unit requires unit return type");}
+  self.op(Op::CallUnit{name,args});
+  Ok(())
  }
  fn call_sum(&mut self,expr:&Expr)->Result<Reg>{
   let reg=self.call_value(expr)?;
@@ -364,6 +379,7 @@ impl Lower<'_>{
   match expected{
    Kind::Scalar(t)=>self.scalar_expr(expr,Some(t)),
    Kind::Sum(sum)=>self.sum_expr(expr,sum),
+   Kind::Unit=>fail("unit has no SSA expression value"),
   }
  }
  fn sum_expr(&mut self,expr:&Expr,expected:Sum)->Result<Reg>{
@@ -424,7 +440,7 @@ impl Lower<'_>{
       matches!(name.as_str(),"Some"|"None"|"Ok"|"Err")){
      match self.sig.result{
       Kind::Sum(sum)=>self.sum_expr(expr,sum),
-      Kind::Scalar(_)=>fail("variant propagation requires a tagged return type"),
+      Kind::Scalar(_)|Kind::Unit=>fail("variant propagation requires a tagged return type"),
      }
     }else{
      self.call_sum(expr)
@@ -555,7 +571,7 @@ impl Lower<'_>{
   }
   let exhaustive=match source_kind{
    Kind::Scalar(Scalar::Bool)=>booleans.len()==2,
-   Kind::Scalar(_)=>false,
+   Kind::Scalar(_)|Kind::Unit=>false,
    Kind::Sum(_)=>variants.len()==2,
   };
   if wildcard&&exhaustive{return fail("unreachable wildcard after exhaustive match");}
