@@ -10,7 +10,7 @@
 //! No sentinel integer represents None/Err: each tagged sum uses a
 //! separate discriminant byte and preserves full scalar payload bits.
 //! All nesting and layout sizes are explicitly bounded.
-use ucellc_parser::Type;
+use ucellc_parser::{Type,Expr};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum SumVariant{None,Some,Ok,Err}
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -305,6 +305,54 @@ impl ValueShape{
   }
   Ok(decoded)
  }
+}
+/// Lower a constant .cer expression into the exact canonical inline
+/// bytes of its declared type. Only literal scalars and nested ADT
+/// constructors are accepted: variables, arbitrary calls, operators and
+/// runtime-dependent expressions must go through executable MIR.
+pub fn constant_expr(ty:&Type,expr:&Expr)->Result<(String,Vec<u8>)>{
+ let shape=ValueShape::parse(ty)?;
+ fn value(shape:&ValueShape,expr:&Expr)->Result<Value>{
+  if let Expr::Group(inner)=expr{return value(shape,inner);}
+  match (shape,expr){
+   (ValueShape::I64,Expr::Integer(n))=>Ok(Value::I64(*n)),
+   (ValueShape::I64,Expr::Unary{operator,operand}) if operator=="-"=> {
+    let Expr::Integer(n)=operand.as_ref() else{
+     return bad("signed constant requires an integer literal");
+    };
+    let negated=n.checked_neg().ok_or_else(||
+     LayoutError("signed integer constant overflow".into())
+    )?;
+    Ok(Value::I64(negated))
+   }
+   (ValueShape::U64,Expr::UnsignedInteger(n))=>Ok(Value::U64(*n)),
+   (ValueShape::U64,Expr::Integer(n)) if *n>=0=>Ok(Value::U64(*n as u64)),
+   (ValueShape::Bool,Expr::Boolean(n))=>Ok(Value::Bool(*n)),
+   (ValueShape::Option(child),Expr::Call{callee,arguments})=>{
+    let Expr::Variable(name)=callee.as_ref() else{
+     return bad("Option constant constructor must use a direct name");
+    };
+    match (name.as_str(),arguments.as_slice()){
+     ("None",[])=>Ok(Value::None),
+     ("Some",[payload])=>Ok(Value::Some(Box::new(value(child,payload)?))),
+     _=>bad("invalid Option constructor or payload count"),
+    }
+   }
+   (ValueShape::Result(ok,err),Expr::Call{callee,arguments})=>{
+    let Expr::Variable(name)=callee.as_ref() else{
+     return bad("Result constant constructor must use a direct name");
+    };
+    match (name.as_str(),arguments.as_slice()){
+     ("Ok",[payload])=>Ok(Value::Ok(Box::new(value(ok,payload)?))),
+     ("Err",[payload])=>Ok(Value::Err(Box::new(value(err,payload)?))),
+     _=>bad("invalid Result constructor or payload count"),
+    }
+   }
+   _=>bad("expression is not a constant of the declared value shape"),
+  }
+ }
+ let typed=value(&shape,expr)?;
+ shape.encode_with_descriptor(&typed)
 }
 #[cfg(test)]
 mod tests{
