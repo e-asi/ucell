@@ -652,6 +652,76 @@ mod tests{
  use super::*;
  use ucellc_parser::parse;
  #[test]
+ fn nested_generic_descriptors_round_trip_and_reject_unbalanced_types(){
+  let nested=Type{
+   name:"Option".into(),arguments:vec![Type{
+    name:"Result".into(),arguments:vec![
+     Type{name:"u64".into(),arguments:vec![]},
+     Type{
+      name:"Option".into(),
+      arguments:vec![Type{name:"bool".into(),arguments:vec![]}]
+     },
+    ]
+   }]
+  };
+  let descriptor=type_name(&nested).unwrap();
+  assert_eq!(descriptor,"Option<Result<u64,Option<bool>>>");
+  assert_eq!(concrete(&descriptor).unwrap(),nested);
+  for invalid in [
+   "Result<u64,Option<bool>",
+   "Result<u64,Option<bool>>,bool>",
+   "Result<u64>",
+   "Option<Result<u64,bool>,i64>",
+   "Option<unit>",
+   "Result<u64,,bool>",
+   "Option<Option<String>>",
+  ]{
+   assert!(concrete(invalid).is_err(),"{invalid}");
+  }
+ }
+ #[test]
+ fn nested_option_result_generics_preserve_concrete_type_tree(){
+  let program=parse(
+   "fn echo<T,E>(value:Option<Result<T,E>>)->Option<Result<T,E>>{return value;} \
+    fn swap<T,E>(value:Result<Option<T>,E>)->Result<Option<T>,E>{return value;} \
+    fn main()->Option<Result<u64,bool>>{ \
+     let value:Option<Result<u64,bool>>=Some(Ok(7)); \
+     let other:Result<Option<u64>,bool>=Ok(Some(9)); \
+     let copied:Result<Option<u64>,bool>=swap(other); \
+     return echo(value);}"
+  ).unwrap();
+  let expanded=specialize(&program).unwrap();
+  let function=expanded.items.iter().find_map(|item|match item{
+   Item::Function(f) if f.name=="__ucell_mono_echo__u64_bool"=>Some(f),
+   _=>None,
+  }).expect("nested Option<Result<T,E>> instance");
+  assert_eq!(type_name(&function.params[0].ty).unwrap(),
+   "Option<Result<u64,bool>>");
+  assert_eq!(type_name(function.output.as_ref().unwrap()).unwrap(),
+   "Option<Result<u64,bool>>");
+  assert!(expanded.items.iter().any(|item|matches!(item,
+   Item::Function(f) if f.name=="__ucell_mono_swap__u64_bool"
+  )));
+ }
+ #[test]
+ fn nested_constructor_return_context_infers_scalar_variables(){
+  let program=parse(
+   "fn echo<T,E>(value:Option<Result<T,E>>)->Option<Result<T,E>>{return value;} \
+    fn main()->Option<Result<u64,bool>>{return echo(Some(Ok(7)));}"
+  ).unwrap();
+  let expanded=specialize(&program).unwrap();
+  assert!(expanded.items.iter().any(|item|matches!(item,
+   Item::Function(f) if f.name=="__ucell_mono_echo__u64_bool"
+  )));
+ }
+ #[test]
+ fn generic_type_nesting_budget_is_explicit(){
+  let mut ty="T".to_string();
+  for _ in 0..17{ty=format!("Option<{ty}>");}
+  let source=format!("fn deep<T>(value:{ty})->i64{{return 1;}}");
+  assert!(specialize(&parse(&source).unwrap()).is_err());
+ }
+ #[test]
  fn shallow_option_result_templates_specialize_to_concrete_native_abi(){
   let program=parse(
    "fn wrap<T>(value:T)->Option<T>{return Some(value);} \
@@ -732,11 +802,12 @@ mod tests{
   }
  }
  #[test]
- fn generic_sum_templates_reject_nested_or_inconsistent_payloads(){
+ fn generic_sum_templates_reject_invalid_types_or_inconsistent_payloads(){
   for invalid in [
-   "fn bad<T>(x:Option<Option<T>>)->Option<T>{return None();}",
    "fn bad<T>(x:Vec<T>)->Option<T>{return None();}",
-   "fn bad<T>(x:Option<T>)->Option<Option<T>>{return None();}",
+   "fn bad<T>(x:Option<T,bool>)->Option<T>{return None();}",
+   "fn bad<T>(x:Result<T>)->Option<T>{return None();}",
+   "fn bad<T>(x:Option<String>)->Option<T>{return None();}",
    "fn only_int<T:Integer>(x:Option<T>)->Option<T>{return x;} \
     fn main()->Option<bool>{let v:Option<bool>=Some(true);return only_int(v);}",
    "fn equal<T>(a:Option<T>,b:Option<T>)->Option<T>{return a;} \
