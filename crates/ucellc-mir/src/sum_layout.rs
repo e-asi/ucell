@@ -459,6 +459,61 @@ mod tests{
   assert!(small.tag_of(SumVariant::Err).is_err());
  }
  #[test]
+ fn nested_sum_pattern_bindings_carry_exact_child_shape(){
+  let shape=ValueShape::Option(Box::new(ValueShape::Result(
+   Box::new(ValueShape::U64),Box::new(ValueShape::Bool)
+  )));
+  let source=Value::Some(Box::new(Value::Err(Box::new(Value::Bool(true)))));
+  let bytes=shape.encode(&source).unwrap();
+  let outer=match_inline_pattern(&shape,&bytes,&Pattern::Variant{
+   name:"Some".into(),binding:Some("inner".into())
+  }).unwrap();
+  let PatternDecision::Matched(Some(inner))=outer else{
+   panic!("expected a typed Some payload");
+  };
+  assert_eq!(inner.name,"inner");
+  assert_eq!(inner.shape,ValueShape::Result(
+   Box::new(ValueShape::U64),Box::new(ValueShape::Bool)
+  ));
+  assert_eq!(inner.value,Value::Err(Box::new(Value::Bool(true))));
+  let nested=inner.shape.encode(&inner.value).unwrap();
+  let result=match_inline_pattern(&inner.shape,&nested,&Pattern::Variant{
+   name:"Err".into(),binding:Some("reason".into())
+  }).unwrap();
+  let PatternDecision::Matched(Some(reason))=result else{
+   panic!("expected the nested Err payload");
+  };
+  assert_eq!(reason.name,"reason");
+  assert_eq!(reason.shape,ValueShape::Bool);
+  assert_eq!(reason.value,Value::Bool(true));
+  assert_eq!(match_inline_pattern(&shape,&bytes,&Pattern::Variant{
+   name:"None".into(),binding:None
+  }).unwrap(),PatternDecision::NoMatch);
+  assert_eq!(match_inline_pattern(&shape,&bytes,&Pattern::Wildcard).unwrap(),
+   PatternDecision::Matched(None));
+ }
+ #[test]
+ fn nested_pattern_reader_rejects_invalid_tag_family_or_payload_binding(){
+  let shape=ValueShape::Option(Box::new(ValueShape::U64));
+  let bytes=shape.encode(&Value::None).unwrap();
+  assert!(match_inline_pattern(&shape,&bytes,&Pattern::Variant{
+   name:"Err".into(),binding:None
+  }).is_err());
+  assert!(match_inline_pattern(&shape,&bytes,&Pattern::Variant{
+   name:"None".into(),binding:Some("invalid".into())
+  }).is_err());
+  let mut invalid_tag=bytes.clone();
+  invalid_tag[0]=3;
+  assert!(match_inline_pattern(&shape,&invalid_tag,&Pattern::Wildcard).is_err());
+  let unsigned=ValueShape::U64;
+  let val=unsigned.encode(&Value::U64(7)).unwrap();
+  assert!(match_inline_pattern(&unsigned,&val,&Pattern::Integer(-1)).is_err());
+  assert_eq!(match_inline_pattern(&unsigned,&val,&Pattern::Integer(7)).unwrap(),
+   PatternDecision::Matched(None));
+  assert_eq!(match_inline_pattern(&unsigned,&val,&Pattern::UnsignedInteger(8))
+   .unwrap(),PatternDecision::NoMatch);
+ }
+ #[test]
  fn nested_cer_constructor_is_lowered_into_canonical_typed_bytes(){
   use ucellc_parser::{parse,Item,Statement};
   let source=
