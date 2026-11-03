@@ -139,6 +139,49 @@ impl DeduplicatedInbox{
   }
   Some(receipt)
  }
+ /// Encode a finished receipt with the standard UCELRESP envelope.
+ /// Failure replies have no business payload and never expose internal
+ /// arithmetic, executor, or Actor state details.
+ pub fn wire_response(&self,receipt:&Receipt)->Result<Vec<u8>,Fault>{
+  use ucell_wire::{response,ResponseStatus,WireResponse};
+  use ucell_schema::Value as WireValue;
+  let status=match &receipt.result{
+   Ok(_)=>ResponseStatus::Ok,
+   Err(Fault::Cancelled|Fault::DeadlineExceeded)=>ResponseStatus::Cancelled,
+   Err(Fault::InvalidPlan(_)|Fault::InvalidValue(_)|Fault::WrongVariant)=>
+    ResponseStatus::Rejected,
+   Err(Fault::Arithmetic|Fault::ExplicitTrap|Fault::AlreadyFinished)=>
+    ResponseStatus::Internal,
+  };
+  let payload=match &receipt.result{
+   Ok(value)=>value.clone(),
+   Err(_)=>WireValue::Null,
+  };
+  if let Ok(value)=&receipt.result{
+   let handler=self.contract.handlers.iter()
+    .find(|h|h.id==receipt.handler_id)
+    .ok_or_else(||Fault::InvalidPlan("unknown reply Handler".into()))?;
+   match &handler.output{
+    None if value==&WireValue::Null=>{},
+    Some(shape)=>{
+     ucellc_actor::nested_contract::decode_typed(shape,value)
+      .map_err(|e|Fault::InvalidValue(e.0))?;
+    },
+    _=>return Err(Fault::InvalidValue(
+     "Actor replay success payload mismatches its return type".into()
+    )),
+   }
+  }
+  response::encode(&WireResponse{
+   actor_type_id:self.contract.actor_type_id,
+   client_schema_version:self.contract.version,
+   handler_id:receipt.handler_id,
+   request_id:receipt.request_id,
+   status,value:payload
+  }).map_err(|e|Fault::InvalidValue(format!(
+   "cannot encode canonical UCELRESP replay: {e:?}"
+  )))
+ }
  pub fn lookup(&self,id:u128)->Option<Duplicate>{
   let mut index=lock(&self.index);
   Self::purge(&mut index,Instant::now());
