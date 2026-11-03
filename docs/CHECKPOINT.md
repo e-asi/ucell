@@ -898,3 +898,12 @@ regression **sources**, NOT a pass report.
 - Added source-only regression for both duplicate staging and capacity-exhausted staging using a panic-on-drop native resource. The test asserts the destructor was invoked, the registry active ticket was preserved, and no rejected image was inserted.
 - `try_stage` and `try_stage_pinned` continue returning rejected images to their callers. Those callers retain the responsibility for isolating untrusted native teardown when dropping rejected objects.
 - No compilation, unit tests, CI, LLVM verification, native execution, sanitizers or benchmarks were executed. This is source-only; native resource destructors that abort the process rather than unwind remain outside Rust panic containment. No SQL/PostgreSQL core dependencies introduced; `main` untouched.
+
+
+## 2026-11-03 P0: callable argument binding parser hardening (SOURCE ONLY)
+
+- Continued on the sole development branch `feature/runtime-s0`; `main` untouched, and no SQL/PostgreSQL work.
+- The `.cer` parser now rejects duplicate parameter names in ordinary functions, Actor constructors and Actor handlers at their declaration boundary, before entering HIR/native lowering. Previously repeated declarations could create ambiguous parameter bindings when downstream symbol tables indexed names.
+- Added a 256-parameter upper bound to every callable parameter list, with a parser diagnostic rather than unbounded accumulation. The 256-argument profile is a provisional compiler resource limit; it is not evidence that native or Actor ABI codegen supports every size up to the cap.
+- Source-only positive and negative regression tests cover duplicate ordinary function parameters, duplicate Actor constructor/handler parameters, a valid distinct pair, and the 256-versus-257 boundary.
+- No compilation, unit tests, LLVM verifier, native execution, CI, fuzzing, sanitizers or performance benchmarks executed. This milestone is not an acceptance signoff. Continue with comprehensive typed MIR/LLVM, safe type resolution and eventual actual compiler/test gates.
