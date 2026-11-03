@@ -211,7 +211,7 @@ impl State{
    Expr::Call{callee,..}=>{
     let Expr::Variable(name)=callee.as_ref() else{return None;};
     self.signatures.get(name).and_then(|(_,output)|
-     output.as_ref().map(|t|t.name.clone())
+     output.as_ref().and_then(|t|type_name(t).ok())
     )
    }
    Expr::Field{..}|Expr::String(_)=>None,
@@ -226,66 +226,37 @@ impl State{
    return fail(format!("generic {name} argument count mismatch"));
   }
   let mut bindings=HashMap::<String,String>::new();
-  // The expected RETURN type constrains a type parameter in the
-  // function result, e.g. let n:u64=identity(7). This is not an
-  // implicit numeric cast; MIR still checks negative/u64 overflow.
-  if let Some(return_type)=expected{
-   if let Some(output)=&function.output{
-    if function.type_params.contains(&output.name){
-     if !scalar(return_type){return fail("non-scalar generic expected result");}
-     bindings.insert(output.name.clone(),return_type.into());
-    }else if output.name!=return_type{
-     return fail(format!("generic {name} return type does not match context"));
-    }
-   }
+  let variables=function.type_params.iter().cloned()
+   .collect::<HashSet<_>>();
+  // Expected result types, including Option<T> / Result<T,E>, can
+  // constrain scalar type variables before integer literal inference.
+  if let (Some(result),Some(expected))=(&function.output,expected){
+   bind_formal(result,expected,&variables,&mut bindings)?;
   }
-  // Pass one: concrete nonliteral arguments bind generic parameters.
-  // Positive integer literals are postponed to pass two so a later
-  // u64 variable can constrain an earlier "5" without order bias.
+  // First bind nonliteral arguments to concrete types. Positive i64
+  // literals are context-polymorphic between i64 and u64; defer them
+  // until all other arguments and expected-return hints are known.
   for (formal,argument) in function.params.iter().zip(arguments){
    if matches!(argument,Expr::Integer(n) if *n>=0){continue;}
    let actual=self.infer(argument,locals).ok_or_else(||
-    Error(format!("cannot infer scalar argument type for generic {name}"))
+    Error(format!("cannot infer argument type for generic {name}"))
    )?;
-   if !scalar(&actual){return fail("generic arguments must be scalar");}
-   if function.type_params.contains(&formal.ty.name){
-    match bindings.get(&formal.ty.name){
-     Some(previous) if previous!=&actual=>
-      return fail(format!("conflicting inferred types for {}",formal.ty.name)),
-     _=>{bindings.insert(formal.ty.name.clone(),actual);}
-    }
-   }
+   bind_formal(&formal.ty,&actual,&variables,&mut bindings)?;
   }
-  // Pass two: every formal type must agree with the final concrete
-  // binding (including return-context hints and deferred literals).
   for (formal,argument) in function.params.iter().zip(arguments){
    let mut actual=self.infer(argument,locals).ok_or_else(||
-    Error(format!("cannot infer scalar argument type for generic {name}"))
+    Error(format!("cannot infer argument type for generic {name}"))
    )?;
-   // Positive integer literals are context-polymorphic between i64
-   // and u64. A nonliteral i64 expression is NEVER auto-converted.
-   if matches!(argument,Expr::Integer(n) if *n>=0) && actual=="i64"{
-    let preferred=if function.type_params.contains(&formal.ty.name){
+   if matches!(argument,Expr::Integer(n) if *n>=0)&&actual=="i64"{
+    let preferred=if variables.contains(&formal.ty.name)&&
+      formal.ty.arguments.is_empty(){
      bindings.get(&formal.ty.name).map(String::as_str)
-    }else{Some(formal.ty.name.as_str())};
+    }else if formal.ty.arguments.is_empty(){
+     Some(formal.ty.name.as_str())
+    }else{None};
     if preferred==Some("u64"){actual="u64".into();}
    }
-   if !scalar(&actual){
-    return fail(format!("generic {name} requires concrete scalar arguments"));
-   }
-   if function.type_params.contains(&formal.ty.name){
-    if !formal.ty.arguments.is_empty(){
-     return fail("nested generic value arguments unsupported");
-    }
-    match bindings.get(&formal.ty.name){
-     Some(previous) if previous!=&actual=>
-      return fail(format!("conflicting inferred types for {} in {name}",
-       formal.ty.name)),
-     _=>{bindings.insert(formal.ty.name.clone(),actual);}
-    }
-   }else if type_name(&formal.ty)?!=actual{
-    return fail(format!("generic {name} argument type mismatch"));
-   }
+   bind_formal(&formal.ty,&actual,&variables,&mut bindings)?;
   }
   let mut suffix=Vec::new();
   for (index,parameter) in function.type_params.iter().enumerate(){
