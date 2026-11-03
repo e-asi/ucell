@@ -206,6 +206,14 @@ impl Lower<'_>{
  fn scalar_expr(&mut self,expr:&Expr,expected:Option<Scalar>)->Result<Reg>{
   let reg=match expr{
    Expr::Integer(n)=>self.literal(*n,expected.unwrap_or(Scalar::I64))?,
+   Expr::UnsignedInteger(value)=>{
+    if expected.is_some_and(|kind|kind!=Scalar::U64){
+     return fail("wide unsigned integer cannot be used as i64 or bool");
+    }
+    let dest=self.reg(Kind::Scalar(Scalar::U64));
+    self.op(Op::ConstU64{dest,value:*value});
+    dest
+   },
    Expr::Boolean(value)=>{
     let dest=self.reg(Kind::Scalar(Scalar::Bool));
     self.op(Op::ConstBool{dest,value:*value});dest
@@ -1481,6 +1489,19 @@ mod tests{
    dest:Reg(4),sum,variant:Variant::None,payload:None,
   };
   assert!(verify(&mixed,&signatures).is_err());
+ }
+ #[test]
+ fn full_width_u64_literal_lowers_to_typed_native_mir(){
+  let program=parse(
+   "fn max()->u64{return 18446744073709551615;}     fn main()->Result<u64,bool>{return Ok(max());}"
+  ).unwrap();
+  let functions=lower(&program).unwrap();
+  let max=functions.iter().find(|f|f.name=="max").unwrap();
+  assert!(max.blocks.iter().flat_map(|b|b.operations.iter())
+   .any(|op|matches!(op,Op::ConstU64{value:u64::MAX,..})));
+  assert!(lower(&parse(
+   "fn main()->Result<i64,bool>{return Ok(18446744073709551615);}"
+  ).unwrap()).is_err());
  }
  #[test]
  fn verifier_rejects_oversized_instruction_stream_before_cfg_analysis(){
