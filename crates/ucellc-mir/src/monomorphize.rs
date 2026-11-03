@@ -208,14 +208,48 @@ impl State{
       .or_else(||self.infer(right,locals)),
     _=>None,
    },
-   Expr::Call{callee,..}=>{
+   Expr::Call{callee,arguments}=>{
     let Expr::Variable(name)=callee.as_ref() else{return None;};
+    if name=="Some"&&arguments.len()==1{
+     return self.infer(&arguments[0],locals).and_then(|ty|
+      scalar(&ty).then(||format!("Option<{ty}>"))
+     );
+    }
     self.signatures.get(name).and_then(|(_,output)|
      output.as_ref().and_then(|t|type_name(t).ok())
     )
    }
    Expr::Field{..}|Expr::String(_)=>None,
   }
+ }
+ /// A nullary/one-payload constructor has no standalone Result error
+ /// type (or Option<T> type for None). A concrete expected parameter
+ /// gives it an exact shallow native ABI, validated again by HIR/MIR.
+ fn infer_argument(
+  &self,expr:&Expr,locals:&HashMap<String,String>,expected:Option<&str>
+ )->Option<String>{
+  if let Some(actual)=self.infer(expr,locals){return Some(actual);}
+  let expected=expected?;
+  let family=concrete(expected).ok()?;
+  let Expr::Call{callee,arguments}=expr else{return None;};
+  let Expr::Variable(name)=callee.as_ref() else{return None;};
+  let payload=match (family.name.as_str(),name.as_str(),arguments.as_slice()){
+   ("Option","None",[])=>return Some(expected.into()),
+   ("Option","Some",[value])=>value,
+   ("Result","Ok",[value])=>value,
+   ("Result","Err",[value])=>value,
+   _=>return None,
+  };
+  let wanted=if name=="Err"{family.arguments.get(1)?}
+   else{family.arguments.first()?};
+  let kind=type_name(wanted).ok()?;
+  if let Some(actual)=self.infer(payload,locals){
+   if actual!=kind&&!(actual=="i64"&&kind=="u64"&&
+    matches!(payload,Expr::Integer(value) if *value>=0)){
+    return None;
+   }
+  }
+  Some(expected.into())
  }
  fn request(&mut self,name:&str,arguments:&[Expr],
   locals:&HashMap<String,String>,expected:Option<&str>)->Result<String>{
