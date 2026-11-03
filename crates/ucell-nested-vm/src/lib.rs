@@ -4,6 +4,7 @@
 //! CodeImage Arc stays pinned across scheduler work stealing and yields.
 //! All external calls are rejected at admission; no Actor state is committed
 //! until the owner receives the complete, validated return value.
+pub mod actor;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool,Ordering};
 use std::sync::{Arc,Mutex,MutexGuard};
