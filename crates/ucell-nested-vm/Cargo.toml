@@ -9,6 +9,7 @@ ucellc-mir = { path = "../ucellc-mir" }
 ucell-code-lifetime = { path = "../ucell-code-lifetime" }
 ucell-scheduler = { path = "../ucell-scheduler" }
 ucellc-actor = { path = "../ucellc-actor" }
+ucellc-llvm = { path = "../ucellc-llvm" }
 ucell-schema = { path = "../ucell-schema" }
 
 [dev-dependencies]
