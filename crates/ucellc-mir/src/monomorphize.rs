@@ -228,17 +228,17 @@ impl State{
  fn infer_argument(
   &self,expr:&Expr,locals:&HashMap<String,String>,expected:Option<&str>
  )->Option<String>{
-  if let Some(actual)=self.infer(expr,locals){return Some(actual);}
-  let expected=expected?;
-  let family=concrete(expected).ok()?;
-  let Expr::Call{callee,arguments}=expr else{return None;};
-  let Expr::Variable(name)=callee.as_ref() else{return None;};
+  let inferred=self.infer(expr,locals);
+  let Some(expected)=expected else{return inferred;};
+  let Ok(family)=concrete(expected) else{return inferred;};
+  let Expr::Call{callee,arguments}=expr else{return inferred;};
+  let Expr::Variable(name)=callee.as_ref() else{return inferred;};
   let payload=match (family.name.as_str(),name.as_str(),arguments.as_slice()){
    ("Option","None",[])=>return Some(expected.into()),
    ("Option","Some",[value])=>value,
    ("Result","Ok",[value])=>value,
    ("Result","Err",[value])=>value,
-   _=>return None,
+   _=>return inferred,
   };
   let wanted=if name=="Err"{family.arguments.get(1)?}
    else{family.arguments.first()?};
