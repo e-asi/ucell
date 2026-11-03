@@ -148,7 +148,7 @@ impl Scanner{
    Expr::Binary{left,right,..}=>self.contains_borrow(left)||self.contains_borrow(right),
    Expr::Call{callee,arguments}=>self.contains_borrow(callee)||
     arguments.iter().any(|arg|self.contains_borrow(arg)),
-   Expr::Integer(_)|Expr::Boolean(_)|Expr::String(_)=>false,
+   Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::Boolean(_)|Expr::String(_)=>false,
   }
  }
  /// Actor state is a versioned transactional resource, not an ordinary
@@ -162,12 +162,12 @@ impl Scanner{
     Self::contains_actor_state(right),
    Expr::Call{callee,arguments}=>Self::contains_actor_state(callee)||
     arguments.iter().any(Self::contains_actor_state),
-   Expr::Integer(_)|Expr::Boolean(_)|Expr::String(_)=>false,
+   Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::Boolean(_)|Expr::String(_)=>false,
   }
  }
  fn expr(&mut self,expression:&Expr,consume:bool)->Kind{
   match expression{
-   Expr::Integer(_)|Expr::Boolean(_)=>Kind::Copy,
+   Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::Boolean(_)=>Kind::Copy,
    Expr::String(_)=>Kind::Owned,
    Expr::Variable(name)=>{
     if consume&&self.bindings.get(name).is_some_and(|binding|
