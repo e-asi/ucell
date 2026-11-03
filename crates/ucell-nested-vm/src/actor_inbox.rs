@@ -179,3 +179,134 @@ impl ActorInbox{
   }
  }
 }
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use ucell_scheduler::Scheduler;
+ use ucellc_parser::parse;
+ use std::time::{Duration,Instant};
+ fn source(extra:&str)->String{
+  format!(r#"
+   module app.mailbox;
+   actor Counter{{
+    state{{@id(1) count:u64=0 {extra}}}
+    on @id(1) Add(value:u64)->u64{{
+     state.count+=value;return state.count;
+    }}
+    on @id(2) Read()->u64{{return state.count;}}
+   }}
+  "#)
+ }
+ fn plan(extra:&str,version:u32)->Arc<ActorPlan>{
+  Arc::new(ActorPlan::compile(
+   &parse(&source(extra)).unwrap(),"Counter",version
+  ).unwrap())
+ }
+ fn code(version:u64,schema:u32)->Arc<CodeImage>{
+  Arc::new(CodeImage::new(version,[version as u8;32],schema,()))
+ }
+ fn call(id:u128,handler_id:u32,args:Vec<Value>,image:&Arc<CodeImage>)->QueuedCall{
+  QueuedCall{
+   request_id:id,handler_id,arguments:args,code:Arc::clone(image)
+  }
+ }
+ fn next_receipt(inbox:&ActorInbox,preferred:&[Tag])->Receipt{
+  let deadline=Instant::now()+Duration::from_secs(5);
+  while Instant::now()<deadline{
+   if let Some(receipt)=inbox.pump(preferred){return receipt;}
+   std::thread::sleep(Duration::from_millis(1));
+  }
+  panic!("Actor inbox did not advance within test deadline");
+ }
+ #[test]
+ fn selective_handler_fifo_has_bounded_burst_and_global_fairness(){
+  let mut scheduler=Scheduler::new(2,4);
+  let plan=plan("",1);
+  let image=code(1,1);
+  let store=Arc::new(ActorStore::new_pinned(
+   &plan,&plan.contract().state_initial,0,Arc::clone(&image)
+  ).unwrap());
+  let inbox=ActorInbox::new(plan,Arc::clone(&store),scheduler.handle(),16);
+  inbox.try_send(call(1,1,vec![Value::U64(5)],&image)).unwrap();
+  for id in 2..=9{
+   inbox.try_send(call(id,2,vec![],&image)).unwrap();
+  }
+  let mut got=Vec::new();
+  for _ in 0..9{
+   got.push(next_receipt(&inbox,&[2]));
+  }
+  assert_eq!(got.len(),9);
+  for receipt in &got[..7]{
+   assert_eq!(receipt.handler_id,2);
+   assert_eq!(receipt.result,Ok(WireValue::U64(0)));
+  }
+  assert_eq!(got[7].request_id,1);
+  assert_eq!(got[7].result,Ok(WireValue::U64(5)));
+  assert_eq!(got[8].request_id,9);
+  assert_eq!(got[8].result,Ok(WireValue::U64(5)));
+  assert_eq!(inbox.len(),0);
+  assert_eq!(store.snapshot().0,9);
+  scheduler.shutdown();
+ }
+ #[test]
+ fn inbox_backpressure_and_invalid_types_return_original_owned_messages(){
+  let mut scheduler=Scheduler::new(1,3);
+  let plan=plan("",1);
+  let image=code(1,1);
+  let store=Arc::new(ActorStore::new_pinned(
+   &plan,&plan.contract().state_initial,0,Arc::clone(&image)
+  ).unwrap());
+  let inbox=ActorInbox::new(plan,store,scheduler.handle(),1);
+  inbox.try_send(call(1,2,vec![],&image)).unwrap();
+  match inbox.try_send(call(2,1,vec![Value::U64(99)],&image)){
+   Err(IngressError::Queue(SendError::Full(pending)))=>{
+    assert_eq!(pending.request_id,2);
+    assert_eq!(pending.arguments,vec![Value::U64(99)]);
+   }
+   other=>panic!("unexpected send result {other:?}"),
+  }
+  match inbox.try_send(call(3,1,vec![Value::Bool(true)],&image)){
+   Err(IngressError::Invalid(Fault::InvalidValue(_),pending))=>
+    assert_eq!(pending.request_id,3),
+   other=>panic!("unexpected invalid result {other:?}"),
+  }
+  let drained=inbox.close_and_take_pending();
+  assert_eq!(drained.len(),1);
+  assert_eq!(drained[0].request_id,1);
+  assert!(matches!(
+   inbox.try_send(call(4,2,vec![],&image)),
+   Err(IngressError::Queue(SendError::Closed(_)))
+  ));
+  scheduler.shutdown();
+ }
+ #[test]
+ fn queued_old_release_does_not_execute_against_upgraded_actor(){
+  let mut scheduler=Scheduler::new(1,4);
+  let old=plan("",1);
+  let next=plan("@id(2) last:Option<u64>=None()",2);
+  let old_image=code(1,1);
+  let new_image=code(2,2);
+  let store=Arc::new(ActorStore::new_pinned(
+   &old,&old.contract().state_initial,3,Arc::clone(&old_image)
+  ).unwrap());
+  let inbox=ActorInbox::new(Arc::clone(&old),Arc::clone(&store),
+   scheduler.handle(),4);
+  inbox.try_send(call(11,1,vec![Value::U64(3)],&old_image)).unwrap();
+  store.upgrade_additive(&old,&next,Arc::clone(&new_image)).unwrap();
+  let receipt=next_receipt(&inbox,&[]);
+  assert_eq!(receipt.request_id,11);
+  assert!(matches!(receipt.result,Err(Fault::InvalidPlan(_))));
+  assert_eq!(store.snapshot().0,4);
+  assert!(matches!(
+   inbox.try_send(call(12,2,vec![],&old_image)),
+   Err(IngressError::Invalid(_, _))
+  ));
+  let new_inbox=ActorInbox::new(next,Arc::clone(&store),
+   scheduler.handle(),4);
+  new_inbox.try_send(call(13,1,vec![Value::U64(7)],&new_image)).unwrap();
+  assert_eq!(next_receipt(&new_inbox,&[]).result,Ok(WireValue::U64(7)));
+  assert_eq!(store.snapshot().0,5);
+  scheduler.shutdown();
+ }
+}
