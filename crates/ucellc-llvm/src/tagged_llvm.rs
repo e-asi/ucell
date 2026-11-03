@@ -443,6 +443,38 @@ mod tests{
  use super::*;
  use ucellc_parser::parse;
  #[test]
+ fn generic_option_and_result_specializations_use_concrete_native_llvm_abi(){
+  let source=r#"
+   fn boxed<T>(value:T)->Option<T>{return Some(value);}
+   fn forward<T>(value:Option<T>)->Option<T>{return value;}
+   fn pass<T,E>(value:Result<T,E>)->Result<T,E>{return value;}
+   fn main()->Option<u64>{
+    let first:Option<u64>=boxed(7);
+    let next:Option<u64>=forward(first);
+    let result:Result<u64,bool>=Ok(12);
+    let unused:Result<u64,bool>=pass(result);
+    return next;
+   }
+  "#;
+  let ir=emit_ir(&parse(source).unwrap()).unwrap();
+  assert!(ir.contains(
+   "define { i8, i64 } @ucell___ucell_mono_boxed__u64(i64 %r0)"
+  ),"{ir}");
+  assert!(ir.contains(
+   "define { i8, i64 } @ucell___ucell_mono_forward__u64({ i8, i64 } %r0)"
+  ),"{ir}");
+  assert!(ir.contains(
+   "define { i8, i64 } @ucell___ucell_mono_pass__u64_bool({ i8, i64 } %r0)"
+  ),"{ir}");
+  assert!(ir.contains("call { i8, i64 } @ucell___ucell_mono_boxed__u64("),"{ir}");
+  assert!(ir.contains("call { i8, i64 } @ucell___ucell_mono_forward__u64("),"{ir}");
+  assert!(ir.contains("call { i8, i64 } @ucell___ucell_mono_pass__u64_bool("),"{ir}");
+  // No runtime type parameter or dictionary is passed to the native ABI.
+  assert!(!ir.contains("@ucell_boxed("),"{ir}");
+  assert!(!ir.contains("@ucell_forward("),"{ir}");
+  assert!(!ir.contains("@ucell_pass("),"{ir}");
+ }
+ #[test]
  fn unit_helpers_in_tagged_program_emit_void_calls_and_returns(){
   let source=r#"
    fn consume(x:Result<i64,bool>) {
