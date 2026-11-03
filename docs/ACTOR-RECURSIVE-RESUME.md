@@ -38,7 +38,7 @@ cargo run -p ucell-actor-resume-demo
 
 ## 安全、资源和升级约束
 
-- 仅支持内存中原位续跑；**不支持**把执行游标序列化到磁盘后跨进程恢复。此后仍需要稳定程序指纹、原始 CodeImage 身份、类型化 frame 序列化及一次性恢复票据。
+- 本模块已经扩展 `Machine::checkpoint/restore`、`Task::take_parked_checkpoint` 与 Actor 级状态版本绑定 Ticket，支持将执行游标、规范化 SSA 寄存器和原 CodeImage 身份保存为有界检查点字节。**仍不具备完整可靠的跨进程恢复**：恢复依赖原版 CodeImage，缺乏存储刷盘/可信认证/防回滚以及跨版本稳定 MIR ABI。详见 `docs/ACTOR-CHECKPOINT-HOTUPGRADE.md`。
 - 函数最多允许 2,048 个 SSA 寄存器、128 KiB 的逻辑 inline frame 总布局，单工作片最多 16,384 个执行单位；并继承 MIR 验证器的 CFG、操作数和块上限。大规模 Actor 上应继续优化帧大小和寄存器活跃区间。
 - 暂不支持任意外部函数调用、FFI/I/O、异步等待、嵌套可恢复调用栈；需要这些功能时应在进入该执行路径前拒绝。普通 Rust/LLVM 同步函数不是自动可挂起的。
 - `Arc<CodeImage>` 在任务排队、执行、让出期间保持原镜像存活，避免旧库在被使用时释放。**这不等于**允许把一个旧 SSA 游标映射到新版本代码；当前不跨 CodeImage 直接迁移续体。
@@ -50,4 +50,4 @@ cargo run -p ucell-actor-resume-demo
 
 已经写入未执行的回归测试源码，涵盖：小预算多次让出与一次性执行结果相等、Phi 回边、完整 u64、嵌套 sum、溢出、取消、错误参数、非法 helper 调用、旧 CodeImage pin、Scheduler 工作窃取、并发旧状态拒绝以及 unit Handler。**状态：SRC**，没有执行 Cargo check/test、Rust 原生运行、CI、性能或故障注入验收。
 
-下一步需要：稳定帧 checkpoint、签名目录/CodeImage 身份强校验、跨版本原子迁移规则、真正的 LLVM stackless 状态机、I/O/async 续体和高并发性能优化。
+后续已新增独立 LLVM Stackless 源码生成、原 CodeImage 绑定检查点、ActorStore 增量热升级、版本 CAS 及索引邮箱协调器。仍需签名 CodeImage 身份强校验、持久化防回滚、I/O/async 续体、原生链接验收和高并发性能优化；详见 `docs/ACTOR-NATIVE-STACKLESS.md`、`docs/ACTOR-CHECKPOINT-HOTUPGRADE.md` 和 `docs/ACTOR-SELECTIVE-INBOX.md`。
