@@ -324,3 +324,145 @@ impl Runnable for Task{
   false
  }
 }
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use ucell_code_lifetime::{CodeImage,CodeRegistry};
+ use ucellc_parser::parse;
+ fn sample()->(Arc<Function>,HashMap<String,Signature>){
+  let ast=parse(r#"
+   fn advance(counter:u64,latest:Option<Result<u64,bool>>,limit:u64)
+      ->Option<Result<u64,bool>>{
+    while counter<limit{
+     counter+=1;
+     if counter==2{continue;}
+     latest=Some(Ok(counter));
+     if counter==6{break;}
+    }
+    return latest;
+   }
+  "#).unwrap();
+  let capture=HashMap::from([(
+   "advance".into(),vec!["counter".into(),"latest".into()]
+  )]);
+  let mut functions=nested::lower_with_captures(&ast,&capture).unwrap();
+  let function=Arc::new(functions.remove(0));
+  let signatures=HashMap::from([(
+   function.name.clone(),function.signature.clone()
+  )]);
+  (function,signatures)
+ }
+ fn image()->Arc<CodeImage>{
+  Arc::new(CodeImage::new(1,[42;32],1,()))
+ }
+ fn arguments()->Vec<Value>{
+  vec![Value::U64(0),Value::None,Value::U64(8)]
+ }
+ fn expected()->Completed{
+  let last=Value::Some(Box::new(Value::Ok(Box::new(Value::U64(6)))));
+  Completed{reply:Some(last.clone()),state:vec![Value::U64(6),last]}
+ }
+ #[test]
+ fn one_instruction_quantum_preserves_exact_loop_phi_and_nested_values(){
+  let (function,sigs)=sample();
+  let mut full=Machine::new(image(),Arc::clone(&function),&sigs,&arguments()).unwrap();
+  let single=full.poll(20_000);
+  assert_eq!(single,Poll::Complete(expected()));
+  let mut paused=Machine::new(image(),function,&sigs,&arguments()).unwrap();
+  assert_eq!(paused.poll(0),Poll::Yielded);
+  assert_eq!(paused.cursor(),Cursor{
+   block:0,next_op:0,entered:false,predecessor:None
+  });
+  let mut yields=0;
+  let output=loop{
+   let next=paused.poll(1);
+   match next{
+    Poll::Yielded=>{yields+=1;assert!(yields<30_000);}
+    terminal=>break terminal,
+   }
+  };
+  assert!(yields>20);
+  assert_eq!(output,single);
+  assert!(paused.is_finished());
+  assert_eq!(paused.poll(1),Poll::Failed(Fault::AlreadyFinished));
+ }
+ #[test]
+ fn checked_arithmetic_fault_is_terminal_without_state_publication(){
+  let ast=parse(
+   "fn inc(value:u64)->u64{value+=1;return value;}"
+  ).unwrap();
+  let captures=HashMap::from([("inc".into(),vec!["value".into()])]);
+  let function=Arc::new(nested::lower_with_captures(&ast,&captures)
+   .unwrap().remove(0));
+  let sig=HashMap::from([(function.name.clone(),function.signature.clone())]);
+  let mut machine=Machine::new(image(),function,&sig,&[Value::U64(u64::MAX)]).unwrap();
+  assert_eq!(machine.poll(100),Poll::Failed(Fault::Arithmetic));
+  assert_eq!(machine.poll(100),Poll::Failed(Fault::AlreadyFinished));
+ }
+ #[test]
+ fn resumable_admission_rejects_external_calls_and_type_erasure(){
+  let ast=parse(
+   "fn helper(v:u64)->u64{return v;} \
+    fn invoke(v:u64)->u64{return helper(v);}"
+  ).unwrap();
+  let captures=HashMap::from([("invoke".into(),vec!["v".into()])]);
+  let functions=nested::lower_with_captures(&ast,&captures).unwrap();
+  let sigs=functions.iter().map(|f|(f.name.clone(),f.signature.clone()))
+   .collect::<HashMap<_,_>>();
+  let invoke=Arc::new(functions.into_iter().find(|f|f.name=="invoke").unwrap());
+  assert!(matches!(
+   Machine::new(image(),Arc::clone(&invoke),&sigs,&[Value::U64(4)]),
+   Err(Fault::InvalidPlan(_))
+  ));
+  let (function,sigs)=sample();
+  assert!(matches!(
+   Machine::new(image(),function,&sigs,&[
+    Value::I64(0),Value::None,Value::U64(8)
+   ]),Err(Fault::InvalidValue(_))
+  ));
+ }
+ #[test]
+ fn cancelled_task_has_no_captured_state_or_double_completion(){
+  let (function,sigs)=sample();
+  let task=Task::new(image(),function,&sigs,&arguments()).unwrap();
+  assert!(task.run_slice(4));
+  let stopped_at=task.cursor();
+  assert!(stopped_at.entered);
+  task.cancel();
+  assert!(!task.run_slice(4));
+  assert_eq!(task.take_result(),Some(Poll::Failed(Fault::Cancelled)));
+  assert_eq!(task.take_result(),None);
+  assert!(!task.run_slice(4));
+ }
+ #[test]
+ fn old_code_image_cannot_retire_while_continuation_is_yielded(){
+  let registry=CodeRegistry::new(CodeImage::new(1,[1;32],1,()),2).unwrap();
+  registry.stage(CodeImage::new(2,[2;32],1,())).unwrap();
+  let pin=registry.pin(2).unwrap();
+  let (function,sigs)=sample();
+  let machine=Machine::new(Arc::clone(&pin),function,&sigs,&arguments()).unwrap();
+  drop(pin);
+  assert!(!registry.retire_if_unpinned(2));
+  assert_eq!(machine.code_version(),2);
+  drop(machine);
+  assert!(registry.retire_if_unpinned(2));
+ }
+ #[test]
+ fn work_stealing_scheduler_requeues_same_cursor_until_completion(){
+  use ucell_scheduler::Scheduler;
+  let mut scheduler=Scheduler::new(2,3);
+  let (function,sigs)=sample();
+  let task=Task::new(image(),function,&sigs,&arguments()).unwrap();
+  assert!(task.enqueue(&scheduler.handle()));
+  assert!(!task.enqueue(&scheduler.handle()));
+  let deadline=std::time::Instant::now()+std::time::Duration::from_secs(5);
+  while !task.is_finished()&&std::time::Instant::now()<deadline{
+   std::thread::sleep(std::time::Duration::from_millis(1));
+  }
+  assert!(task.is_finished(),"Actor continuation did not complete under work stealing");
+  assert_eq!(task.take_result(),Some(Poll::Complete(expected())));
+  assert_eq!(task.take_result(),None);
+  scheduler.shutdown();
+ }
+}
