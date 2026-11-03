@@ -266,6 +266,52 @@ mod tests{
         release
     }
     #[test]
+    fn two_runtimes_with_same_local_actor_id_have_distinct_safe_cutover(){
+        let registry=Arc::new(CodeRegistry::new(image(1),3).unwrap());
+        let manager=coordinator(Arc::clone(&registry));
+        let mut left_runtime=Runtime::new(1,1).unwrap();
+        let mut right_runtime=Runtime::new(1,1).unwrap();
+        let left=VersionedActorRoute::spawn(
+            &left_runtime,3,registry.pin(1).unwrap(),
+            |_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        let right=VersionedActorRoute::spawn(
+            &right_runtime,3,registry.pin(1).unwrap(),
+            |_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        assert_eq!(left.actor().id(),right.actor().id());
+        let first=cell();
+        let second=cell();
+        let mut session=PausedReleaseSession::begin(
+            &manager,&[(left.actor(),&first),(right.actor(),&second)],
+            schema(2),4096
+        ).unwrap();
+        assert!(session.all_quiescent());
+        assert_eq!(session.migrate_and_activate(),Ok(2));
+        let first_receipt=left.rebind(
+            &session.paused_actors().unwrap()[0],
+            &registry,[1;32],[2;32],
+            |_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        let second_receipt=right.rebind(
+            &session.paused_actors().unwrap()[1],
+            &registry,[1;32],[2;32],
+            |_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        let routes=[&left,&right];
+        assert_eq!(session.verify_handler_routes(&routes,&registry),Ok(()));
+        let pauses=session.finish_healthy_with_routes(&routes,&registry).unwrap();
+        assert_eq!(verify_paused_routes(&pauses,&routes,&registry),Ok(()));
+        drop(first_receipt);
+        drop(second_receipt);
+        assert!(matches!(pauses.resume_all(),Ok(2)));
+        assert_eq!((first.version(),second.version()),(2,2));
+        assert!(left.actor().try_send(5).is_ok());
+        assert!(right.actor().try_send(6).is_ok());
+        left_runtime.shutdown();
+        right_runtime.shutdown();
+    }
+    #[test]
     fn duplicate_state_cell_is_rejected_before_any_actor_pauses(){
         let registry=Arc::new(CodeRegistry::new(image(1),3).unwrap());
         let manager=coordinator(registry);
