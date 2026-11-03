@@ -209,17 +209,6 @@ impl<'a> Emitter<'a>{
   }
   Ok(())
  }
- fn load_reg(&mut self,r:Reg,step:usize)->Result<()>{
-  let slot=self.slot(r)?.clone();
-  self.load_at(&slot.kind,slot.offset,&reg(r))?;
-  let len=self.writer.lines.len();
-  // Local load SSA names are globally unique across dispatch cases.
-  // This is done for only the newly emitted statements.
-  for line in &mut self.writer.lines[(len-1)..]{
-   *line=unique_registers(line,step);
-  }
-  Ok(())
- }
  fn save_reg(&mut self,r:Reg,step:usize)->Result<()>{
   let slot=self.slot(r)?.clone();
   self.store_at(&slot.kind,slot.offset,&reg(r),
@@ -279,7 +268,7 @@ impl<'a> Emitter<'a>{
   for r in operands{
    if seen.insert(r){
     let slot=self.slot(r)?.clone();
-    self.load_at(&slot.kind,slot.offset,&reg(r))?;
+    self.load_at(&slot.kind,slot.offset,&format!("%step{step}_r{}",r.0))?;
    }
   }
   // Reuse the exact checked arithmetic and ADT emitters from the
@@ -302,9 +291,9 @@ impl<'a> Emitter<'a>{
   index:usize)->Result<()>{
   let input=self.slot(reg)?.clone();
   self.load_at(&input.kind,input.offset,
-   &format!("%exit{step}_r{}",reg.0))?;
+   &format!("%exit{step}_{index}_r{}",reg.0))?;
   self.store_at(&slot.kind,slot.offset,
-   &format!("%exit{step}_r{}",reg.0),
+   &format!("%exit{step}_{index}_r{}",reg.0),
    &format!("exit{step}_out{index}"))
  }
  fn exit(&mut self,block:usize,step:usize)->Result<()>{
