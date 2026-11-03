@@ -523,6 +523,72 @@ mod tests{
   assert!(ir.contains("call void @ucell_main()"),"{ir}");
  }
  #[test]
+ fn native_numeric_profile_emits_signed_unsigned_overflow_and_division_guards(){
+  let src=r#"
+   fn signed(a:i64,b:i64)->Option<Result<i64,bool>>{
+    let n:i64=a+b*2;
+    if n>=0{return Some(Ok(n/b));}
+    else{return Some(Err(true));}
+   }
+   fn unsigned(a:u64,b:u64)->Option<Result<u64,bool>>{
+    let n:u64=a*b;
+    if n<b{return Some(Err(false));}
+    else{return Some(Ok(n%b));}
+   }
+   fn main()->Option<Result<u64,bool>>{return unsigned(9,2);}
+  "#;
+  let ir=emit_ir(&parse(src).unwrap()).unwrap();
+  assert!(ir.contains("@llvm.sadd.with.overflow.i64"),"{ir}");
+  assert!(ir.contains("@llvm.smul.with.overflow.i64"),"{ir}");
+  assert!(ir.contains("@llvm.umul.with.overflow.i64"),"{ir}");
+  assert!(ir.contains("sdiv i64"),"{ir}");
+  assert!(ir.contains("urem i64"),"{ir}");
+  assert!(ir.contains("icmp ne i64"),"{ir}");
+  assert!(ir.contains("icmp sge i64"),"{ir}");
+  assert!(ir.contains("icmp ult i64"),"{ir}");
+  assert!(ir.contains("icmp eq i64"),"{ir}");
+  assert!(ir.contains("call void @llvm.trap()"),"{ir}");
+ }
+ #[test]
+ fn native_nested_while_produces_header_and_exit_phi_and_dynamic_byte_payload(){
+  let src=r#"
+   fn accumulate(limit:u64)->Option<Result<u64,bool>>{
+    let n:u64=0;
+    let result:Option<Result<u64,bool>>=None();
+    while n<limit{
+     n+=1;
+     if n==3{continue;}
+     result=Some(Ok(n));
+     if n==6{break;}
+    }
+    return result;
+   }
+   fn main()->Option<Result<u64,bool>>{return accumulate(8);}
+  "#;
+  let ir=emit_ir(&parse(src).unwrap()).unwrap();
+  assert!(ir.contains("phi i64"),"{ir}");
+  assert!(ir.contains("phi [24 x i8]"),"{ir}");
+  assert!(ir.contains("icmp ult i64"),"{ir}");
+  assert!(ir.contains("@llvm.uadd.with.overflow.i64"),"{ir}");
+  assert!(ir.contains("insertvalue [24 x i8]"),"{ir}");
+  assert!(ir.contains("br label %bb"),"{ir}");
+  assert!(!ir.contains("__nested_tail_"),"{ir}");
+ }
+ #[test]
+ fn boolean_short_circuit_uses_branch_and_phi_instead_of_eager_and(){
+  let src=r#"
+   fn both(a:bool,b:bool)->Option<Result<u64,bool>>{
+    if a&&b{return Some(Ok(7));}
+    else{return Some(Err(false));}
+   }
+   fn main()->Option<Result<u64,bool>>{return both(true,false);}
+  "#;
+  let ir=emit_ir(&parse(src).unwrap()).unwrap();
+  assert!(ir.contains("phi i1"),"{ir}");
+  assert!(ir.contains("br i1"),"{ir}");
+  assert!(!ir.contains("and i1 %r0, %r1"),"{ir}");
+ }
+ #[test]
  fn native_phi_uses_actual_predecessor_tail_after_tag_safety_split(){
   use ucellc_mir::nested::{BasicBlock,Block,Reg};
   let sum=ValueShape::Option(Box::new(ValueShape::Result(
