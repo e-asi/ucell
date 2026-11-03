@@ -272,6 +272,7 @@ pub struct Task{
  result:Mutex<Option<Poll>>,
  cancelled:AtomicBool,
  finished:AtomicBool,
+ admitted:AtomicBool,
 }
 impl Task{
  pub fn new(
@@ -281,7 +282,7 @@ impl Task{
   let machine=Machine::new(code,function,signatures,parameters)?;
   Ok(Arc::new(Self{machine:Mutex::new(machine),
    result:Mutex::new(None),cancelled:AtomicBool::new(false),
-   finished:AtomicBool::new(false)}))
+   finished:AtomicBool::new(false),admitted:AtomicBool::new(false)}))
  }
  /// Transfer the terminal result to one consumer at most. Caller must
  /// validate and atomically publish the returned state and reply.
@@ -290,8 +291,20 @@ impl Task{
  pub fn cancel(&self){self.cancelled.store(true,Ordering::Release);}
  pub fn cursor(&self)->Cursor{lock(&self.machine).cursor()}
  pub fn code_image(&self)->Arc<CodeImage>{lock(&self.machine).code_image()}
+ /// Exactly one enqueue owns the scheduling token for the lifetime
+ /// of the task. A second queue entry could otherwise race the first
+ /// and publish two terminal results after a Yield.
  pub fn enqueue(self:&Arc<Self>,scheduler:&SchedulerHandle)->bool{
-  scheduler.enqueue(Arc::clone(self) as Arc<dyn Runnable>)
+  if self.finished.load(Ordering::Acquire)||
+     self.admitted.compare_exchange(false,true,
+      Ordering::AcqRel,Ordering::Acquire).is_err(){
+   return false;
+  }
+  if scheduler.enqueue(Arc::clone(self) as Arc<dyn Runnable>){
+   true
+  }else{
+   self.admitted.store(false,Ordering::Release);false
+  }
  }
  pub fn run_slice(&self,budget:usize)->bool{
   <Self as Runnable>::run(self,budget)
@@ -301,7 +314,9 @@ impl Runnable for Task{
  fn run(&self,budget:usize)->bool{
   if self.finished.load(Ordering::Acquire){return false;}
   let quantum=budget.min(MAX_QUANTUM).min(u32::MAX as usize) as u32;
-  let next=lock(&self.machine).drive(quantum,Some(&self.cancelled));
+  let mut machine=lock(&self.machine);
+  if machine.is_finished(){return false;}
+  let next=machine.drive(quantum,Some(&self.cancelled));
   if next==Poll::Yielded{return true;}
   *lock(&self.result)=Some(next);
   self.finished.store(true,Ordering::Release);
