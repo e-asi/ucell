@@ -372,6 +372,20 @@ impl ActorTypeContract{
    .map_err(|e|error(format!("Actor state additive migration: {e:?}")))?;
   newer.validate_state(&migrated)
  }
+ /// Check an externally loaded directory against the compiler's
+ /// canonical byte identity and a digest obtained from trusted release
+ /// metadata. This does NOT authenticate the digest itself: the
+ /// CodeImage signature/Host policy must establish its provenance.
+ pub fn verify_directory(
+  &self,serialized:&[u8],trusted_digest:[u8;32]
+ )->Result<()>{
+  let actual:[u8;32]=Sha256::digest(serialized).into();
+  if actual!=trusted_digest||
+    actual!=self.directory_hash||serialized!=self.directory{
+   return Err(error("Actor type directory does not match the published CodeImage metadata"));
+  }
+  Ok(())
+ }
  /// Canonical state bytes for offline Actor creation/reload.
  pub fn initial_state_bytes(&self)->Result<Vec<u8>>{
   let value=self.validate_state(&self.state_initial)?;
@@ -562,6 +576,19 @@ mod tests{
   InlineValue::Some(Box::new(InlineValue::Ok(Box::new(
    InlineValue::U64(u64::MAX)
   ))))
+ }
+ #[test]
+ fn published_actor_type_directory_must_match_exact_compiler_metadata(){
+  let contract=compile("",1);
+  contract.verify_directory(&contract.directory,contract.directory_hash).unwrap();
+  let mut tampered=contract.directory.clone();
+  *tampered.last_mut().unwrap()^=1;
+  assert!(contract.verify_directory(&tampered,contract.directory_hash).is_err());
+  let mut forged=contract.directory_hash;
+  forged[0]^=1;
+  assert!(contract.verify_directory(&contract.directory,forged).is_err());
+  let newer=compile("",2);
+  assert!(contract.verify_directory(&newer.directory,newer.directory_hash).is_err());
  }
  #[test]
  fn actor_contract_compiles_exact_recursive_state_message_and_directory(){
