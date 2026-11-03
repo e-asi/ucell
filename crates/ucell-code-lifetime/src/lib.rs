@@ -3,8 +3,22 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::panic::{catch_unwind,AssertUnwindSafe};
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+/// Final drops of native keepalive objects are untrusted guest code.
+/// Neither a DLL/SO shutdown panic nor its panic-payload destructor
+/// should stop reclamation of the remaining retired images.
+///
+/// A second panicking payload is intentionally leaked rather than
+/// letting the third unwind escape the runtime maintenance thread.
+fn dispose_retired_image(image:Arc<CodeImage>){
+    if let Err(payload)=catch_unwind(AssertUnwindSafe(||drop(image))){
+        if let Err(nested)=catch_unwind(AssertUnwindSafe(||drop(payload))){
+            std::mem::forget(nested);
+        }
+    }
 }
 pub struct CodeImage {
     pub version: u64,
@@ -157,7 +171,9 @@ impl CodeRegistry {
             }
         };
         let removed=retired.is_some();
-        drop(retired);
+        if let Some(image)=retired{
+            dispose_retired_image(image);
+        }
         removed
     }
     /// Reclaims only images whose sole remaining reference is the registry.
@@ -175,7 +191,9 @@ impl CodeRegistry {
         // CodeImage::keepalive can own native DLL handles or guest-owned
         // finalizers. Dropping its last Arc under the registry mutex
         // could deadlock if an unload callback re-enters the registry.
-        drop(retired);
+        for image in retired{
+            dispose_retired_image(image);
+        }
         removable
     }
     pub fn blocking_guards(&self) -> Vec<(u64, usize)> {
@@ -191,6 +209,54 @@ impl CodeRegistry {
 mod tests {
     use super::*;
     fn image(v: u64) -> CodeImage { CodeImage::new(v, [v as u8; 32], 1, ()) }
+    #[test]
+    fn reclaim_continues_after_native_image_destructor_panics(){
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        struct FaultyNative(Arc<AtomicUsize>,bool);
+        impl Drop for FaultyNative{
+            fn drop(&mut self){
+                self.0.fetch_add(1,Ordering::SeqCst);
+                if self.1{panic!("native keepalive unload failure");}
+            }
+        }
+        let destroyed=Arc::new(AtomicUsize::new(0));
+        let registry=CodeRegistry::new(
+            CodeImage::new(1,[1;32],1,FaultyNative(Arc::clone(&destroyed),true)),
+            5
+        ).unwrap();
+        for version in 2u64..=4{
+            registry.stage(CodeImage::new(
+                version,[version as u8;32],1,
+                FaultyNative(Arc::clone(&destroyed),version==3)
+            )).unwrap();
+        }
+        drop(registry.activate(4).unwrap());
+        assert_eq!(registry.reclaim(),vec![1,2,3]);
+        assert_eq!(registry.versions(),vec![4]);
+        assert_eq!(destroyed.load(Ordering::SeqCst),3,
+            "a panicking native Drop must not strand later image cleanup");
+        assert_eq!(registry.reclaim(),Vec::<u64>::new());
+    }
+    #[test]
+    fn retire_if_unpinned_reports_success_even_if_native_drop_panics(){
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        struct BadUnload(Arc<AtomicUsize>);
+        impl Drop for BadUnload{
+            fn drop(&mut self){
+                self.0.fetch_add(1,Ordering::SeqCst);
+                panic!("DLL detach callback failure");
+            }
+        }
+        let released=Arc::new(AtomicUsize::new(0));
+        let registry=CodeRegistry::new(image(1),3).unwrap();
+        registry.stage(CodeImage::new(
+            2,[2;32],1,BadUnload(Arc::clone(&released))
+        )).unwrap();
+        assert!(registry.retire_if_unpinned(2));
+        assert_eq!(released.load(Ordering::SeqCst),1);
+        assert_eq!(registry.versions(),vec![1]);
+        assert!(!registry.retire_if_unpinned(2));
+    }
     #[test]
     fn reclaim_native_image_destructor_may_reenter_code_registry() {
         struct Reenter(Arc<Mutex<Option<std::sync::Weak<CodeRegistry>>>>);
