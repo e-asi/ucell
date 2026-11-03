@@ -409,6 +409,17 @@ mod tests{
  use super::*;
  use ucellc_parser::parse;
  #[test]
+ fn max_u64_compiles_through_scalar_mir_to_native_i64_bit_pattern(){
+  let ast=parse("fn main()->u64{let n:u64=18446744073709551615;match n{18446744073709551615=>{return n;},_=>{return 0;}}}").unwrap();
+  let ir=emit_ir(&ast).unwrap();
+  // Native LLVM represents both i64 and u64 as 64-bit i64 values.
+  // The scalar emitter uses the signed spelling -1 for the same
+  // 0xffff_ffff_ffff_ffff bit pattern, never truncates at parse time.
+  assert!(ir.contains("add i64 0, -1"),"{ir}");
+  assert!(ir.contains("icmp eq i64"),"{ir}");
+  assert!(ir.contains("define i32 @main()"),"{ir}");
+ }
+ #[test]
  fn match_lowering_reuses_llvm_branch_and_equality_primitives(){
   let source="fn main()->i64 { let v:i64=5; match v { 3 => { return 30; }, 5 => { return 50; }, _ => { return 0; } } }";
   let ir=emit_ir(&parse(source).unwrap()).unwrap();
