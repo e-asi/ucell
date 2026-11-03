@@ -207,7 +207,7 @@ impl ActorTypeContract{
     return Err(error("recursive Actor contract currently requires concrete sync Handlers"));
    }
    let id=handler.message_id.ok_or_else(||
-    ||error("Actor Handler requires stable on @id")
+    error("Actor Handler requires stable on @id")
    )?;
    if id==0||!ids.insert(id)||!names.insert(handler.name.clone()){
     return Err(error("duplicate or invalid Actor Handler ID/name"));
@@ -272,7 +272,8 @@ impl ActorTypeContract{
   Ok(result)
  }
  fn handler(&self,id:u32)->Result<&HandlerContract>{
-  self.handlers.iter().find(|h|h.id==id)
+  self.handlers.binary_search_by_key(&id,|h|h.id)
+   .ok().map(|index|&self.handlers[index])
    .ok_or_else(||error("unknown typed Actor Handler ID"))
  }
  /// Validate full nested type identity after schema materialization,
