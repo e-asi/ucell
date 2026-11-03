@@ -388,7 +388,10 @@ impl Writer{
   Ok(content)
  }
 }
-pub fn emit_ir(program:&Program)->Result<String>{
+/// Emit a native library module without the executable main() shim.
+/// This entrypoint is for same-CodeImage callers such as typed Actor
+/// bridges. The recursive array calling convention remains private.
+pub fn emit_library_ir(program:&Program)->Result<String>{
  let functions=nested::lower(program).map_err(|e|CodegenError(e.0))?;
  let mut all=HashMap::new();
  for f in &functions{
@@ -398,12 +401,6 @@ pub fn emit_ir(program:&Program)->Result<String>{
    size(k)?;
   }
   all.insert(f.name.clone(),f.signature.clone());
- }
- let main=functions.iter().find(|f|f.name=="main").ok_or_else(||
-  CodegenError("nested program has no main".into())
- )?;
- if !main.parameters.is_empty(){
-  return fail("nested main must not accept parameters");
  }
  let mut out=vec![
   "; ucell recursive tagged value AOT, private intra-image byte-array ABI".into(),
@@ -418,7 +415,18 @@ pub fn emit_ir(program:&Program)->Result<String>{
  for f in &functions{
   out.push(Writer::new().function(f,&all)?);
  }
- out.push("define i32 @main() {".into());
+ Ok(out.join("\n")+"\n")
+}
+pub fn emit_ir(program:&Program)->Result<String>{
+ let mut output=emit_library_ir(program)?;
+ let functions=nested::lower(program).map_err(|e|CodegenError(e.0))?;
+ let main=functions.iter().find(|f|f.name=="main").ok_or_else(||
+  CodegenError("nested program has no main".into())
+ )?;
+ if !main.parameters.is_empty(){
+  return fail("nested main must not accept parameters");
+ }
+ let mut out=vec!["define i32 @main() {".into());
  out.push("entry:".into());
  match &main.signature.result{
   None=>{
@@ -452,7 +460,9 @@ pub fn emit_ir(program:&Program)->Result<String>{
   }
  }
  out.push("}".into());
- Ok(out.join("\n")+"\n")
+ output.push_str(&out.join("\n"));
+ output.push('\n');
+ Ok(output)
 }
 
 #[cfg(test)]
@@ -521,6 +531,15 @@ mod tests{
   assert!(ir.contains("call void @ucell_touch([24 x i8]"),"{ir}");
   assert!(ir.contains("define i32 @main()"),"{ir}");
   assert!(ir.contains("call void @ucell_main()"),"{ir}");
+ }
+ #[test]
+ fn recursive_library_profile_emits_callable_functions_without_main_shim(){
+  let ir=emit_library_ir(&parse(
+   "fn echo(value:Option<Result<u64,bool>>)->Option<Result<u64,bool>>{return value;}"
+  ).unwrap()).unwrap();
+  assert!(ir.contains("define [24 x i8] @ucell_echo([24 x i8] %r0)"));
+  assert!(!ir.contains("define i32 @main()"));
+  assert!(ir.contains("declare void @llvm.trap()"));
  }
  #[test]
  fn native_numeric_profile_emits_signed_unsigned_overflow_and_division_guards(){
