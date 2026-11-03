@@ -916,3 +916,10 @@ regression **sources**, NOT a pass report.
 - Added source-only positive/negative boundary tests for 31 vs. 32 nested wrapper levels, 32 vs. 33 generic arguments, empty type arguments, function return types and Actor state fields.
 - This does not yet bound all parser expressions or statements, and it does not implement aggregate/trait lowering. Subsequent work must extend resource ceilings to expression depth, AST node counts and total source limits without altering correct supported program semantics.
 - NO Cargo compilation, tests, LLVM verification, native execution, fuzzing, CI or benchmarks were performed, consistent with the existing source-first instruction. `main` untouched; no SQL/PostgreSQL dependencies introduced.
+
+
+## 2026-11-03 P0: duplicate top-level symbol rejection (SOURCE ONLY)
+
+- The `.cer` parser now detects duplicate top-level declarations across ordinary functions and Actors, including function/function, Actor/Actor, and function/Actor collisions in both orders. Name-based downstream symbol tables cannot silently overwrite a declaration with the same module-level name.
+- Added a positive multiple-unique-item test and four negative duplicate-symbol cases. This does not introduce function overloads or establish intermodule symbol compatibility; the project linker continues to own imported symbol resolution.
+- Source-only change on `feature/runtime-s0`. No builds, tests, CI, LLVM execution, sanitizers or benchmarks executed. `main` unchanged, SQL not reintroduced.
