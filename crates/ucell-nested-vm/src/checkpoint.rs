@@ -28,7 +28,7 @@ fn invalid(message:impl Into<String>)->Fault{
 }
 /// Fixed-format, bounded integrity wrapper with a domain-separated
 /// SHA-256 checksum. No trust comes from the embedded checksum itself.
-fn seal(magic:&[u8;8],body:&[u8])->Result<Vec<u8>,Fault>{
+pub(crate) fn seal(magic:&[u8;8],body:&[u8])->Result<Vec<u8>,Fault>{
  if body.len()>MAX_CHECKPOINT_BYTES-ENVELOPE_HEADER{
   return Err(invalid("continuation checkpoint exceeds maximum size"));
  }
@@ -49,7 +49,7 @@ fn seal(magic:&[u8;8],body:&[u8])->Result<Vec<u8>,Fault>{
  result.extend_from_slice(body);
  Ok(result)
 }
-fn open<'a>(magic:&[u8;8],packet:&'a [u8])->Result<&'a [u8],Fault>{
+pub(crate) fn open<'a>(magic:&[u8;8],packet:&'a [u8])->Result<&'a [u8],Fault>{
  if packet.len()<ENVELOPE_HEADER||packet.len()>MAX_CHECKPOINT_BYTES||
     packet.get(..8)!=Some(magic.as_slice()){
   return Err(invalid("unknown or oversized continuation checkpoint"));
@@ -70,10 +70,10 @@ fn open<'a>(magic:&[u8;8],packet:&'a [u8])->Result<&'a [u8],Fault>{
  }
  Ok(&packet[ENVELOPE_HEADER..])
 }
-struct Reader<'a>{bytes:&'a [u8],offset:usize}
+pub(crate) struct Reader<'a>{bytes:&'a [u8],offset:usize}
 impl<'a> Reader<'a>{
- fn new(bytes:&'a [u8])->Self{Self{bytes,offset:0}}
- fn take(&mut self,length:usize)->Result<&'a [u8],Fault>{
+ pub(crate) fn new(bytes:&'a [u8])->Self{Self{bytes,offset:0}}
+ pub(crate) fn take(&mut self,length:usize)->Result<&'a [u8],Fault>{
   let end=self.offset.checked_add(length).ok_or_else(||
    invalid("continuation checkpoint offset overflow")
   )?;
@@ -83,17 +83,17 @@ impl<'a> Reader<'a>{
   Ok(result)
  }
  fn byte(&mut self)->Result<u8,Fault>{Ok(self.take(1)?[0])}
- fn u32(&mut self)->Result<u32,Fault>{
+ pub(crate) fn u32(&mut self)->Result<u32,Fault>{
   Ok(u32::from_le_bytes(self.take(4)?.try_into().map_err(|_|
    invalid("truncated u32")
   )?))
  }
- fn u64(&mut self)->Result<u64,Fault>{
+ pub(crate) fn u64(&mut self)->Result<u64,Fault>{
   Ok(u64::from_le_bytes(self.take(8)?.try_into().map_err(|_|
    invalid("truncated u64")
   )?))
  }
- fn finish(&self)->Result<(),Fault>{
+ pub(crate) fn finish(&self)->Result<(),Fault>{
   if self.offset!=self.bytes.len(){
    Err(invalid("trailing bytes in continuation checkpoint"))
   }else{Ok(())}
