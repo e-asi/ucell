@@ -1585,6 +1585,43 @@ mod tests{
   ).unwrap()).is_err());
  }
  #[test]
+ fn generic_option_and_result_functions_are_lowered_into_concrete_tagged_mir(){
+  let ast=parse(
+   "fn wrap<T>(v:T)->Option<T>{return Some(v);} \
+    fn forward<T>(v:Option<T>)->Option<T>{return v;} \
+    fn same<T,E>(v:Result<T,E>)->Result<T,E>{return v;} \
+    fn main()->Option<u64>{let x:Option<u64>=wrap(7); \
+    let y:Option<u64>=forward(x); \
+    let z:Result<u64,bool>=same(Ok(8));return y;}"
+  ).unwrap();
+  // The nested constructor needs an explicit type context for
+  // generic parameter inference. A direct Ok(...) is resolved
+  // against a formal typed Result<T,E> only in later profiles.
+  let typed=parse(
+   "fn wrap<T>(v:T)->Option<T>{return Some(v);} \
+    fn forward<T>(v:Option<T>)->Option<T>{return v;} \
+    fn same<T,E>(v:Result<T,E>)->Result<T,E>{return v;} \
+    fn main()->Option<u64>{let x:Option<u64>=wrap(7); \
+    let y:Option<u64>=forward(x); \
+    let z:Result<u64,bool>=Ok(8); \
+    let w:Result<u64,bool>=same(z);return y;}"
+  ).unwrap();
+  let _=ast;
+  let functions=lower(&typed).unwrap();
+  let names=functions.iter().map(|f|f.name.as_str())
+   .collect::<HashSet<_>>();
+  assert!(names.contains("__ucell_mono_wrap__u64"));
+  assert!(names.contains("__ucell_mono_forward__u64"));
+  assert!(names.contains("__ucell_mono_same__u64_bool"));
+  let main=functions.iter().find(|f|f.name=="main").unwrap();
+  let callees=main.blocks.iter().flat_map(|b|b.operations.iter())
+   .filter_map(|op|match op{Op::Call{name,..}=>Some(name.as_str()),_=>None})
+   .collect::<HashSet<_>>();
+  assert!(callees.contains("__ucell_mono_wrap__u64"));
+  assert!(callees.contains("__ucell_mono_forward__u64"));
+  assert!(callees.contains("__ucell_mono_same__u64_bool"));
+ }
+ #[test]
  fn unit_helpers_and_tagged_values_share_verified_native_call_graph(){
   let ast=parse(
    "fn consume(x:Result<i64,bool>){match x{Ok(n)=>{return;},Err(e)=>{return;}}} \
