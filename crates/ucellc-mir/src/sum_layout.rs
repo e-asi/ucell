@@ -187,6 +187,25 @@ impl ValueShape{
  }
 }
 impl ValueShape{
+ /// Pair the exact type-layout identity with canonical bytes. A caller
+ /// transferring these values across CodeImages must compare the
+ /// descriptor BEFORE decoding: distinct ADT shapes can share the
+ /// same size and even the same byte sequence (e.g. zero-filled tags).
+ pub fn encode_with_descriptor(
+  &self,value:&Value
+ )->Result<(String,Vec<u8>)>{
+  Ok((self.descriptor()?,self.encode(value)?))
+ }
+ /// Refuse stale or incompatible shape metadata before observing tags
+ /// or payloads. This is structural type identity, not authentication.
+ pub fn decode_with_descriptor(
+  &self,descriptor:&str,bytes:&[u8]
+ )->Result<Value>{
+  if descriptor!=self.descriptor()?{
+   return bad("inline value type/layout descriptor mismatch");
+  }
+  self.decode(bytes)
+ }
  /// Canonical little-endian inline bytes, with explicit tag bytes
  /// and zeroed inactive payload and alignment padding. The shape
  /// must match the value at every level.
@@ -411,6 +430,27 @@ mod tests{
   assert_eq!(ValueShape::Option(Box::new(ValueShape::Bool))
     .llvm_storage_type().unwrap(),"{ i8, [1 x i8] }");
   assert_eq!(ValueShape::I64.llvm_storage_type().unwrap(),"i64");
+ }
+ #[test]
+ fn descriptor_prevents_cross_version_same_bytes_type_confusion(){
+  let old=ValueShape::Option(Box::new(ValueShape::U64));
+  let changed=ValueShape::Result(
+   Box::new(ValueShape::U64),Box::new(ValueShape::Bool)
+  );
+  // Both have 16-byte layouts, and zero bytes are structurally
+  // ambiguous without an explicit versioned type identity.
+  assert_eq!(old.layout().unwrap(),changed.layout().unwrap());
+  let (descriptor,bytes)=old.encode_with_descriptor(&Value::None).unwrap();
+  assert_eq!(changed.decode(&bytes).unwrap(),
+   Value::Ok(Box::new(Value::U64(0))));
+  assert!(changed.decode_with_descriptor(&descriptor,&bytes).is_err());
+  assert_eq!(old.decode_with_descriptor(&descriptor,&bytes).unwrap(),
+   Value::None);
+  let (new_descriptor,new_bytes)=changed.encode_with_descriptor(
+   &Value::Ok(Box::new(Value::U64(0)))
+  ).unwrap();
+  assert_ne!(descriptor,new_descriptor);
+  assert_eq!(bytes,new_bytes);
  }
  #[test]
  fn scalar_codec_is_lossless_and_rejects_noncanonical_bool(){
