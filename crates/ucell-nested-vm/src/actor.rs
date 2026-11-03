@@ -217,31 +217,72 @@ impl ActorInvocation{
   if current!=self.original{
    return Err(Fault::InvalidPlan("Actor state differs from invocation snapshot".into()));
   }
-  self.finish_value(completed).map(Some)
+  finalize_value(&self.contract,self.handler_id,&self.original,completed)
+   .map(Some)
  }
- fn finish_value(&self,completed:Completed)
-  ->Result<(WireValue,WireValue),Fault>{
-  let handler=self.contract.handlers.iter()
-   .find(|h|h.id==self.handler_id)
-   .ok_or_else(||invalid("Handler removed"))?;
-  if completed.state.len()!=self.contract.state.len(){
-   return Err(invalid("captured Actor state field count mismatch"));
-  }
-  let mut updates=Vec::new();
-  for (value,field) in completed.state.iter().zip(&self.contract.state){
-   updates.push((field.id,value.clone()));
-  }
-  // Stage and validate BOTH value products before returning either
-  // to the Host's atomic state/reply publication path.
-  let next=self.contract.apply_state_patch(&self.original,&updates)
-   .map_err(|e|invalid(e.0))?;
-  let reply=match (&handler.output,completed.reply){
-   (None,None)=>WireValue::Null,
-   (Some(shape),Some(value))=>encode_typed(shape,&value)
-    .map_err(|e|invalid(e.0))?,
-   _=>return Err(invalid("Actor reply signature mismatch")),
+}
+
+// One transaction builder shared by MIR interpreter and native LLVM
+// continuation. Neither engine may publish a partial state or reply.
+fn finalize_value(
+ contract:&ActorTypeContract,handler_id:u32,original:&WireValue,
+ completed:Completed
+)->Result<(WireValue,WireValue),Fault>{
+ let handler=contract.handlers.iter()
+  .find(|h|h.id==handler_id)
+  .ok_or_else(||invalid("Handler removed"))?;
+ if completed.state.len()!=contract.state.len(){
+  return Err(invalid("captured Actor state field count mismatch"));
+ }
+ let updates=completed.state.into_iter().zip(&contract.state)
+  .map(|(value,field)|(field.id,value))
+  .collect::<Vec<_>>();
+ let next=contract.apply_state_patch(original,&updates)
+  .map_err(|e|invalid(e.0))?;
+ let reply=match (&handler.output,completed.reply){
+  (None,None)=>WireValue::Null,
+  (Some(shape),Some(value))=>encode_typed(shape,&value)
+   .map_err(|e|invalid(e.0))?,
+  _=>return Err(invalid("Actor reply signature mismatch")),
+ };
+ Ok((next,reply))
+}
+pub struct NativeActorInvocation{
+ task:Arc<NativeTask>,
+ contract:Arc<ActorTypeContract>,
+ handler_id:u32,
+ revision:u64,
+ original:WireValue,
+}
+impl NativeActorInvocation{
+ pub fn task(&self)->Arc<NativeTask>{Arc::clone(&self.task)}
+ pub fn enqueue(&self,scheduler:&SchedulerHandle)->bool{
+  self.task.enqueue(scheduler)
+ }
+ pub fn run_slice(&self,budget:usize)->bool{self.task.run_slice(budget)}
+ pub fn cancel(&self){self.task.cancel();}
+ pub fn code_image(&self)->Arc<CodeImage>{self.task.code_image()}
+ pub fn is_finished(&self)->bool{self.task.is_finished()}
+ /// Consume a native result once, with the same optimistic revision
+ /// fence and exact recursive output contract as the MIR interpreter.
+ pub fn try_finish(
+  &self,current:&WireValue,current_revision:u64
+ )->Result<Option<(WireValue,WireValue)>,Fault>{
+  let Some(result)=self.task.take_result() else{return Ok(None);};
+  let completed=match result{
+   Poll::Yielded=>return Err(Fault::InvalidPlan("native terminal task yielded".into())),
+   Poll::Failed(fault)=>return Err(fault),
+   Poll::Complete(done)=>done,
   };
-  Ok((next,reply))
+  if current_revision!=self.revision{
+   return Err(Fault::InvalidPlan("Actor state changed during native yield".into()));
+  }
+  let normalized=self.contract.validate_state(current).map_err(|e|invalid(e.0))?;
+  if normalized!=self.original{
+   return Err(Fault::InvalidPlan("native Actor state snapshot is stale".into()));
+  }
+  finalize_value(&self.contract,self.handler_id,&self.original,completed)
+   .map(Some)
  }
 }
 
