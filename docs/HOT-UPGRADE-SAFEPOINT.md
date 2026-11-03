@@ -66,3 +66,96 @@ The above steps are not yet implemented as a single global atomic transaction. M
 **Required before release:** compile and run all changed Rust crates, unit/integration tests across Windows and Linux, LLVM native verifier on actual .cer images, scheduler race stress, simulated shutdown/upgrade/async completion races, fault injection during rollback, sanitizer/Miri where applicable, and measured fairness/latency with increasing Actor counts.
 
 The project intentionally keeps SQL/PostgreSQL out of the core scheduling, state migration and cross-Actor coordination path.
+
+
+## 2026-11-03: PausedReleaseSession and native handler route integration
+
+### Full **process-local**, homogeneously typed flow (source-only)
+
+1. Verify the signed package and native ABI externally. Construct an
+   `UpgradeCoordinator`, call `prepare_verified(CodeImage)` and
+   `preflight(version)`. `preflight_image()` exposes the pinned exact
+   candidate only while the coordinator remains at `Preflight`.
+2. Ensure each Actor runs through `VersionedActorRoute<M>` if it will
+   continue existing in-place after the release. This wrapper snapshots
+   its HandlerVersion once per turn and holds the corresponding
+   `Arc<CodeImage>` pin through the ENTIRE callback invocation.
+3. Call `PausedReleaseSession::begin(coordinator, &[(actor,cell)], schema,
+   max_prepared_bytes)`. This rejects duplicate state cells and oversized
+   batches before acquiring any pause, while `ActorPauseBatch::acquire`
+   rejects duplicate ActorIds and cancels already acquired pauses on
+   partial admission failure. Do not share a VersionedCell across distinct
+   Actors unless the higher-level protocol explicitly supports it.
+4. Poll `session.all_quiescent()` with a bounded **management-thread**
+   deadline. No migration may begin before all Handler turns have
+   finished. The pause tokens remain exclusively held by the session;
+   a forgotten unfinished session fails closed.
+5. Call `session.migrate_and_activate()`. It runs the bounded
+   all-cell CAS migration, retains an exact rollback receipt, verifies
+   its state snapshot, and only then CAS-activates the preflighted
+   CodeImage against the saved registry publication epoch. If
+   publication fails, it tries to roll back ALL states before returning.
+   Failure to roll back leaves the group PAUSED for manual recovery.
+6. Rebind **each** `VersionedActorRoute` using its matching
+   `session.paused_actors()` token and explicit *previous* and *target*
+   Release IDs. The new Handler closure must be produced by the signed,
+   ABI-validated native adapter. Each successful rebind returns a
+   `HandlerRebindReceipt<M>` retaining the old Handler and CodeImage
+   until the release health outcome is known.
+7. Verify the entire group: `session.verify_published()` for state,
+   plus `session.verify_handler_routes(&routes, registry)` for exact
+   ActorId-to-handler and active-image pin correspondence. A single
+   stale or omitted handler blocks healthy publication.
+8. On success call
+   `session.finish_healthy_with_routes(&routes, registry)`.
+   It commits the coordinator ONLY after rechecking both gates and
+   returns `ActorPauseBatch<M>` **without resuming anything**.
+   Drop the old Handler receipts only after the deployment controller
+   accepts the release; perform a final
+   `verify_paused_routes(&pauses, &routes, registry)`, then explicitly
+   invoke `pauses.resume_all()`. The host MUST keep all competing
+   CodeRegistry publishers fenced through this last step.
+9. On health failure call `session.rollback_unhealthy()` to CAS-restore
+   the old Actor states and default CodeImage while still paused.
+   Roll back every changed Handler using
+   `HandlerRebindReceipt::rollback(&matching_pause)`, verify the
+   original routes against the restored registry, then resume old
+   Actors. If any rollback conflicts, leave the Actors frozen and use
+   supervision/manual recovery; do not silently reopen message ingress.
+
+### Native pin ownership and destructor ordering
+
+`VersionedActorRoute` publishes an immutable `Arc<HandlerVersion>`
+pointer per handler generation. Active turns snapshot that Arc under
+a short RwLock, then execute without holding the route lock. A handler
+contains both its native call closure and a pin to its associated
+CodeImage. Handler destructor cleanup is isolated and runs **before**
+the CodeImage pin is relinquished; panicking user Drop must not strand
+release maintenance. `HandlerRebindReceipt` allows restoring an exact
+old Handler and detects if an unrelated rebind replaced the installed
+new route. Both a changed previous Release ID and an unexpected target
+Release ID are rejected before the route is overwritten.
+
+`CodeRegistry::reclaim` and `retire_if_unpinned` now isolate
+panicking native keepalive destructors outside their mutexes and
+continue reclaiming other retired images. The coordinator's rejected,
+canceled and retired image drops are also isolated. These safeguards
+protect against Rust unwinds, NOT undefined native FFI behavior,
+SIGSEGV, `abort` or untracked raw code pointers.
+
+### Remaining boundaries
+
+This flow is **not** a single-lock transaction across all components.
+The registry, state cells and Actor handler slots have independent
+locks. The host must ensure ONE release publisher per process and
+prevent unrelated VersionedCell writers during the health gate.
+A rollback can fail after any outside mutation and then must not
+reopen ingress. Native async completions, network writes, FFI callbacks,
+external side effects, timer ownership and distributed routing still
+require additional explicit fencing. Different message types require
+separate homogeneous pause batches; mixed-type Actor coordination is
+still a future feature.
+
+A `VersionedActorRoute` adds a per-turn route snapshot and Handler
+mutex; no throughput or latency improvement is claimed until measured.
+All new integration and fault regressions are **unexecuted** Rust source.
