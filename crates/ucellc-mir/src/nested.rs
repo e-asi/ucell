@@ -534,7 +534,7 @@ impl Lower<'_>{
   let frame=self.loops.pop().expect("balanced nested while lowering");
   for (name,dest) in &frame.header_phis{
    let phi=self.blocks[header.0].operations.iter_mut()
-    .find(|op|matches!(op,Op::Phi{dest:r,..} if r==dest))
+    .find(|op|matches!(op,Op::Phi{dest:r,..} if *r==*dest))
     .expect("loop header Phi exists");
    let Op::Phi{sources,..}=phi else{unreachable!()};
    for (edge,locals) in &frame.continue_edges{
