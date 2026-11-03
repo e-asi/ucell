@@ -65,14 +65,8 @@ fn check_source_name(name:&str)->Result<()>{
 /// these operations can be enabled with a stronger execution contract.
 fn guard_pure_handler_expr(expr:&Expr)->Result<()>{
  match expr{
-  Expr::Unary{operator,operand}=>{
-   if operator=="-"{return fail("native Actor checked arithmetic requires recoverable failure ABI");}
-   guard_pure_handler_expr(operand)
-  }
-  Expr::Binary{operator,left,right}=>{
-   if matches!(operator.as_str(),"+"|"-"|"*"|"/"|"%"|"+="|"-="|"*="|"/="){
-    return fail("native Actor arithmetic requires recoverable checked operation status");
-   }
+  Expr::Unary{operand,..}=>guard_pure_handler_expr(operand),
+  Expr::Binary{left,right,..}=>{
    guard_pure_handler_expr(left)?;
    guard_pure_handler_expr(right)
   }
@@ -110,11 +104,6 @@ fn rewrite_expr(expr:&Expr,fields:&HashMap<String,String>)->Result<Expr>{
    operator:operator.clone(),operand:Box::new(rewrite_expr(operand,fields)?),
   }),
   Expr::Binary{operator,left,right}=>{
-   if matches!(operator.as_str(),"+="|"-="|"*="|"/=")&&
-      matches!(left.as_ref(),Expr::Field{base,..} if
-       matches!(base.as_ref(),Expr::Variable(owner) if owner=="state")){
-    return fail("compound state update requires recoverable checked arithmetic ABI");
-   }
    Ok(Expr::Binary{
     operator:operator.clone(),
     left:Box::new(rewrite_expr(left,fields)?),
@@ -161,7 +150,13 @@ fn rewrite_body(body:&[Statement],fields:&HashMap<String,String>,
    then_body:rewrite_body(then_body,fields,depth+1)?,
    else_body:rewrite_body(else_body,fields,depth+1)?,
   })},
-  Statement::While{..}=>fail("recursive Actor native loop requires scheduler safe points"),
+  Statement::While{condition,body}=>{
+   guard_pure_handler_expr(condition)?;
+   Ok(Statement::While{
+    condition:rewrite_expr(condition,fields)?,
+    body:rewrite_body(body,fields,depth+1)?,
+   })
+  },
   Statement::Match{scrutinee,arms}=>{
    guard_pure_handler_expr(scrutinee)?;
    Ok(Statement::Match{
@@ -401,6 +396,7 @@ fn guest_source(
    format!("state_out{i}:*mut u8")
   ));
   ptrs.push("out:*mut u8".into());
+  ptrs.push("fuel:*mut u64".into());
   writeln!(code,"extern \"C\" {{ fn {name}({})->i32; }}",ptrs.join(",")).unwrap();
  }
  code.push_str("fn dispatch(state:Value,message:Value)->Result<(Value,Value),i32>{\n");
@@ -445,10 +441,16 @@ fn guest_source(
    format!("scratch{i}.as_mut_ptr()")
   ));
   args.push("native_out.as_mut_ptr()".into());
+  // Each Handler gets a fresh bounded execution budget, decremented
+  // once on every MIR basic block entry, including loop backedges.
+  code.push_str("let mut fuel:u64=16_384;\n");
+  args.push("&mut fuel as *mut u64".into());
   writeln!(code,
    "let status=unsafe{{{symbol}({})}};",
    args.join(",")).unwrap();
-  code.push_str("if status!=0{return Err(GuestStatus::Failed as i32);}\n");
+  code.push_str(
+   "if status==1{return Err(GuestStatus::Invalid as i32);}\n    if status!=0{return Err(GuestStatus::Failed as i32);}\n"
+  );
   // All native outputs remain scratch values. First check every state
   // field and the reply, THEN produce a new state record for GuestV1
   // to encode together with its reply.
