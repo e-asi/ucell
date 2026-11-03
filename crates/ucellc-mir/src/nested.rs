@@ -180,7 +180,7 @@ impl Lower<'_>{
       }
       let left_kind=self.infer(left).ok();
       let right_kind=self.infer(right).ok();
-      let kind=if matches!(left.as_ref(),Expr::Integer(n) if *n>=0){
+      let kind=if Self::positive_literal(left){
        right_kind.or(left_kind)
       }else{left_kind.or(right_kind)}
        .ok_or_else(||Error("cannot infer nested comparison operands".into()))?;
@@ -275,6 +275,27 @@ impl Lower<'_>{
    _=>fail("unsupported dynamic nested expression in this native profile"),
   }
  }
+ fn positive_literal(expr:&Expr)->bool{
+  match expr{
+   Expr::Integer(n)=>*n>=0,
+   Expr::Group(inner)=>Self::positive_literal(inner),
+   _=>false,
+  }
+ }
+ /// Infer the concrete operand family without silently converting
+ /// a variable's i64 into u64. Only nonnegative literal constants
+ /// may accept the other operand's u64 type.
+ fn numeric_kind(&self,left:&Expr,right:&Expr)->Result<ValueShape>{
+  let left_kind=self.infer(left);
+  let right_kind=self.infer(right);
+  let chosen=if Self::positive_literal(left){
+   right_kind.or(left_kind)
+  }else{left_kind.or(right_kind)}?;
+  if !matches!(chosen,ValueShape::I64|ValueShape::U64){
+   return fail("numeric expression requires signed/unsigned integer");
+  }
+  Ok(chosen)
+ }
  fn infer(&self,expr:&Expr)->Result<ValueShape>{
   match expr{
    Expr::Group(inner)=>self.infer(inner),
@@ -287,7 +308,7 @@ impl Lower<'_>{
     "=="|"!="|"<"|"<="|">"|">="|"&&"|"||"=>
      Ok(ValueShape::Bool),
     "+"|"-"|"*"|"/"|"%"=>
-     self.infer(left).or_else(|_|self.infer(right)),
+     self.numeric_kind(left,right),
     _=>fail("cannot infer nested binary expression type"),
    },
    Expr::Integer(_)=>Ok(ValueShape::I64),
@@ -1128,6 +1149,22 @@ mod tests{
    matches!(op,Op::Phi{..})
   ));
   verify(func,&symbols(&functions)).unwrap();
+ }
+ #[test]
+ fn positive_integer_literals_in_comparisons_adopt_u64_variable_type(){
+  let source=r#"
+   fn test(n:u64)->Option<Result<u64,bool>>{
+    if (1+n)<10{return Some(Ok(n));}
+    else{return Some(Err(false));}
+   }
+   fn main()->Option<Result<u64,bool>>{return test(8);}
+  "#;
+  let lowered=lower(&parse(source).unwrap()).unwrap();
+  let function=lowered.iter().find(|f|f.name=="test").unwrap();
+  verify(function,&symbols(&lowered)).unwrap();
+  assert!(function.blocks.iter().flat_map(|b|b.operations.iter()).any(
+   |o|matches!(o,Op::Binary{op:Binary::Less,..})
+  ));
  }
  #[test]
  fn nested_numeric_profile_rejects_mixed_signedness_and_wrong_unary_types(){
