@@ -272,15 +272,21 @@ impl State{
   // until all other arguments and expected-return hints are known.
   for (formal,argument) in function.params.iter().zip(arguments){
    if matches!(argument,Expr::Integer(n) if *n>=0){continue;}
-   let actual=self.infer(argument,locals).ok_or_else(||
-    Error(format!("cannot infer argument type for generic {name}"))
-   )?;
+   let hint=substitute(&formal.ty,&bindings).ok()
+    .and_then(|ty|type_name(&ty).ok());
+   let actual=self.infer_argument(argument,locals,hint.as_deref())
+    .ok_or_else(||
+     Error(format!("cannot infer argument type for generic {name}"))
+    )?;
    bind_formal(&formal.ty,&actual,&variables,&mut bindings)?;
   }
   for (formal,argument) in function.params.iter().zip(arguments){
-   let mut actual=self.infer(argument,locals).ok_or_else(||
-    Error(format!("cannot infer argument type for generic {name}"))
-   )?;
+   let hint=substitute(&formal.ty,&bindings).ok()
+    .and_then(|ty|type_name(&ty).ok());
+   let mut actual=self.infer_argument(argument,locals,hint.as_deref())
+    .ok_or_else(||
+     Error(format!("cannot infer argument type for generic {name}"))
+    )?;
    if matches!(argument,Expr::Integer(n) if *n>=0)&&actual=="i64"{
     let preferred=if variables.contains(&formal.ty.name)&&
       formal.ty.arguments.is_empty(){
@@ -366,7 +372,9 @@ impl State{
      }
      for (parameter,arg) in template.params.iter().zip(arguments.iter()){
       if matches!(arg,Expr::Integer(n) if *n>=0){continue;}
-      if let Some(actual)=self.infer(arg,locals){
+      let hint=substitute(&parameter.ty,&hints).ok()
+       .and_then(|ty|type_name(&ty).ok());
+      if let Some(actual)=self.infer_argument(arg,locals,hint.as_deref()){
        bind_formal(&parameter.ty,&actual,&variables,&mut hints)?;
       }
      }
