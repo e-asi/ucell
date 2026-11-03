@@ -1579,6 +1579,56 @@ mod tests{
   ).unwrap()).is_err());
  }
  #[test]
+ fn unit_helpers_and_tagged_values_share_verified_native_call_graph(){
+  let ast=parse(
+   "fn consume(x:Result<i64,bool>){match x{Ok(n)=>{return;},Err(e)=>{return;}}} \
+    fn noop(){} \
+    fn main()->Result<i64,bool>{let value:Result<i64,bool>=Ok(5);consume(value);noop();return value;}"
+  ).unwrap();
+  let functions=lower(&ast).unwrap();
+  let main=functions.iter().find(|f|f.name=="main").unwrap();
+  let calls=main.blocks.iter().flat_map(|b|b.operations.iter())
+   .filter_map(|op|match op{Op::CallUnit{name,..}=>Some(name.as_str()),_=>None})
+   .collect::<Vec<_>>();
+  assert_eq!(calls,vec!["consume","noop"]);
+  let noop=functions.iter().find(|f|f.name=="noop").unwrap();
+  assert_eq!(noop.signature.result,Kind::Unit);
+  assert!(noop.blocks.iter().any(|b|matches!(b.exit,Some(Exit::ReturnUnit))));
+  let consume=functions.iter().find(|f|f.name=="consume").unwrap();
+  assert_eq!(consume.signature.result,Kind::Unit);
+  assert!(consume.blocks.iter().all(|b|b.exit.is_some()));
+ }
+ #[test]
+ fn void_function_not_usable_as_expression_and_wrong_return_rejected(){
+  for src in [
+   "fn noop(){} fn main()->Option<i64>{return Some(noop());}",
+   "fn noop(){} fn main()->Result<i64,bool>{let x:i64=noop();return Ok(x);}",
+   "fn main()->Result<i64,bool>{return;}",
+   "fn noop(){return 3;} fn main()->Option<i64>{return Some(1);}"
+  ]{
+   assert!(lower(&parse(src).unwrap()).is_err(),"{src}");
+  }
+ }
+ #[test]
+ fn forged_void_calls_and_returns_fail_signature_verification(){
+  let ast=parse("fn noop(){} fn main()->Result<i64,bool>{noop();return Ok(1);}")
+   .unwrap();
+  let functions=lower(&ast).unwrap();
+  let signatures=functions.iter().map(|f|(f.name.clone(),f.signature.clone()))
+   .collect::<HashMap<_,_>>();
+  let mut main=functions.iter().find(|f|f.name=="main").unwrap().clone();
+  // Deliberately forge a void call against the nonunit main symbol.
+  for block in &mut main.blocks{
+   for op in &mut block.operations{
+    if let Op::CallUnit{name,..}=op{*name="main".into();}
+   }
+  }
+  assert!(verify(&main,&signatures).is_err());
+  let mut noop=functions.iter().find(|f|f.name=="noop").unwrap().clone();
+  noop.blocks[0].exit=Some(Exit::Return(Reg(0)));
+  assert!(verify(&noop,&signatures).is_err());
+ }
+ #[test]
  fn verifier_rejects_oversized_instruction_stream_before_cfg_analysis(){
   let signature=Signature{
    parameters:vec![],result:Kind::Scalar(Scalar::Bool)
