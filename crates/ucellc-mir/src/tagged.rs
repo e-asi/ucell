@@ -507,6 +507,7 @@ impl Lower<'_>{
   let source_kind=self.kind(source)?;
   let mut booleans=HashSet::new();
   let mut integers=HashSet::new();
+  let mut wide_integers=HashSet::new();
   let mut variants=HashSet::new();
   let mut wildcard=false;
   for (index,arm) in arms.iter().enumerate(){
@@ -527,6 +528,14 @@ impl Lower<'_>{
       return fail("integer pattern requires compatible integer scrutinee");
      }
      if !integers.insert(*value){return fail("duplicate integer pattern");}
+    }
+    Pattern::UnsignedInteger(value)=>{
+     if source_kind!=Kind::Scalar(Scalar::U64){
+      return fail("wide unsigned integer match pattern requires u64");
+     }
+     if !wide_integers.insert(*value){
+      return fail("duplicate wide unsigned match pattern");
+     }
     }
     Pattern::Variant{name,binding}=>{
      let Kind::Sum(sum)=source_kind else{
@@ -569,6 +578,13 @@ impl Lower<'_>{
      Pattern::Integer(value)=>{
       let Kind::Scalar(ty)=source_kind else{unreachable!()};
       let probe=self.literal(*value,ty)?;
+      let cond=self.reg(Kind::Scalar(Scalar::Bool));
+      self.op(Op::Equal{dest:cond,left:source,right:probe});
+      cond
+     }
+     Pattern::UnsignedInteger(value)=>{
+      let probe=self.reg(Kind::Scalar(Scalar::U64));
+      self.op(Op::ConstU64{dest:probe,value:*value});
       let cond=self.reg(Kind::Scalar(Scalar::Bool));
       self.op(Op::Equal{dest:cond,left:source,right:probe});
       cond
@@ -1489,6 +1505,18 @@ mod tests{
    dest:Reg(4),sum,variant:Variant::None,payload:None,
   };
   assert!(verify(&mixed,&signatures).is_err());
+ }
+ #[test]
+ fn full_u64_match_pattern_preserves_native_integer_comparison(){
+  let ast=parse(
+   "fn main()->Result<i64,bool>{let n:u64=18446744073709551615;match n{18446744073709551615=>{return Ok(1);},_=>{return Err(true);}}}"
+  ).unwrap();
+  let lowered=lower(&ast).unwrap();
+  assert!(lowered[0].blocks.iter().flat_map(|b|b.operations.iter())
+   .any(|op|matches!(op,Op::ConstU64{value:u64::MAX,..})));
+  assert!(lower(&parse(
+   "fn main()->Result<i64,bool>{let n:i64=1;match n{18446744073709551615=>{return Ok(1);},_=>{return Err(true);}}}"
+  ).unwrap()).is_err());
  }
  #[test]
  fn full_width_u64_literal_lowers_to_typed_native_mir(){
