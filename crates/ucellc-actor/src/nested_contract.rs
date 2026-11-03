@@ -320,6 +320,13 @@ impl ActorTypeContract{
    .map_err(|e|error(format!("Actor state additive migration: {e:?}")))?;
   newer.validate_state(&migrated)
  }
+ /// Register all Handler schemas once and share the returned registry
+ /// with the Actor dispatcher. Type validation remains mandatory
+ /// after ordinary WireRegistry::adapt_to_guest() normalization.
+ pub fn wire_registry(&self)->Result<WireRegistry>{
+  WireRegistry::from_catalogs(&[self.catalog.clone()])
+   .map_err(|e|error(format!("Actor wire registry: {e:?}")))
+ }
  /// Return a verified canonical UCELWIRE envelope. The regular wire
  /// codec remains unchanged; exact nested descriptor travels INSIDE
  /// each Bytes argument, with the full type directory in CodeImage.
@@ -334,12 +341,22 @@ impl ActorTypeContract{
   for (arg,field) in args.iter().zip(&handler.arguments){
    fields.insert(field.id,encode_typed(&field.shape,arg)?);
   }
-  let registry=WireRegistry::from_catalogs(&[self.catalog.clone()])
-   .map_err(|e|error(format!("Actor wire catalog: {e:?}")))?;
-  let envelope=registry.prepare(
-   self.actor_type_id,self.version,handler_id,request_id,
-   WireValue::Record(fields)
-  ).map_err(|e|error(format!("Actor wire prepare: {e:?}")))?;
+  // Validate directly against the already compiled immutable
+  // Schema. Rebuilding a WireRegistry for every message would
+  // allocate and hash the entire handler catalog on the hot path.
+  let schema=self.catalog.messages.iter()
+   .find(|m|m.id==handler_id)
+   .ok_or_else(||error("missing registered Handler schema"))?;
+  Schema{
+   type_id:self.actor_type_id,version:self.version,
+   fields:schema.arguments.clone()
+  }.validate(&WireValue::Record(fields.clone()))
+   .map_err(|e|error(format!("typed Actor message schema: {e:?}")))?;
+  let envelope=WireEnvelope{
+   actor_type_id:self.actor_type_id,
+   schema_version:self.version,
+   handler_id,request_id,arguments:WireValue::Record(fields),
+  };
   ucell_wire::encode(&envelope)
    .map_err(|e|error(format!("Actor wire encode: {e:?}")))
  }
@@ -359,12 +376,18 @@ impl ActorTypeContract{
    return Err(error("Actor wire identity/version mismatch"));
   }
   let handler=self.handler(envelope.handler_id)?;
-  let registry=WireRegistry::from_catalogs(&[self.catalog.clone()])
-   .map_err(|e|error(format!("Actor wire catalog: {e:?}")))?;
-  let normalized=registry.adapt_to_guest(
-   envelope,self.version,self.actor_type_id
-  ).map_err(|e|error(format!("Actor wire argument validation: {e:?}")))?;
-  let WireValue::Record(values)=normalized else{unreachable!()};
+  let definitions=self.catalog.messages.iter()
+   .find(|m|m.id==envelope.handler_id)
+   .ok_or_else(||error("missing registered Handler schema"))?;
+  Schema{
+   type_id:self.actor_type_id,version:self.version,
+   fields:definitions.arguments.clone()
+  }.validate(&envelope.arguments)
+   .map_err(|e|error(format!("typed Actor message validation: {e:?}")))?;
+  let WireValue::Record(values)=&envelope.arguments else{
+   return Err(error("typed Actor envelope is not a record"));
+  };
+
   if values.len()!=handler.arguments.len()+1{
    return Err(error("Actor wire contained unexpected fields"));
   }
