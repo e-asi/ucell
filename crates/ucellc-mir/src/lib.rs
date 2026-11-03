@@ -460,6 +460,7 @@ impl Builder{
     let join=self.make_block();
     let mut seen_bool=std::collections::HashSet::new();
     let mut seen_numbers=std::collections::HashSet::new();
+    let mut seen_wide_numbers=std::collections::HashSet::new();
     let mut wildcard=false;
     let mut every_arm_terminated=true;
     for (index,arm) in arms.iter().enumerate(){
@@ -495,6 +496,25 @@ impl Builder{
          self.emit(Instruction::ConstantU64{dest:constant,value:*value as u64}),
         _=>return fail("integer match pattern has incompatible type"),
        }
+       let condition=self.reg(ValueType::Bool);
+       self.emit(Instruction::Binary{
+        dest:condition,op:BinaryOp::Equal,lhs:scrutinee,rhs:constant
+       });
+       let otherwise=self.make_block();
+       self.terminate(Terminator::Branch{
+        condition,then_block:body,else_block:otherwise
+       })?;
+       self.current=otherwise;
+      }
+      Pattern::UnsignedInteger(value)=>{
+       if kind!=ValueType::U64{
+        return fail("wide unsigned match pattern requires u64");
+       }
+       if !seen_wide_numbers.insert(*value){
+        return fail("duplicate wide unsigned match arm");
+       }
+       let constant=self.reg(ValueType::U64);
+       self.emit(Instruction::ConstantU64{dest:constant,value:*value});
        let condition=self.reg(ValueType::Bool);
        self.emit(Instruction::Binary{
         dest:condition,op:BinaryOp::Equal,lhs:scrutinee,rhs:constant
@@ -762,6 +782,15 @@ mod loop_control_regressions{
 mod tests{
  use super::*;
  use ucellc_parser::{parse,Item};
+ #[test]
+ fn wide_u64_literal_and_pattern_generate_real_scalar_mir(){
+  let ast=ucellc_parser::parse(
+   "fn main()->u64{let n:u64=18446744073709551615;match n{18446744073709551615=>{return n;},_=>{return 0;}}}"
+  ).unwrap();
+  let functions=lower_functions(&ast).unwrap();
+  assert!(functions[0].blocks.iter().flat_map(|b|b.instructions.iter())
+   .any(|op|matches!(op,Instruction::ConstantU64{value:u64::MAX,..})));
+ }
  #[test]
  fn tagged_sum_values_fail_closed_until_native_mir_abi_is_implemented(){
   for source in [
