@@ -427,3 +427,175 @@ impl ActorTypeContract{
   Ok((wire.handler_id,wire.request_id,args))
  }
 }
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use ucellc_parser::parse;
+ fn source(extra:&str)->String{
+  format!(r#"
+   module game.nested;
+   actor Inbox {{
+    state {{
+     @id(1) last:Option<Result<u64,bool>>=Some(Ok(18446744073709551615))
+     {extra}
+    }}
+    on @id(7) Echo(input:Option<Result<u64,bool>>)
+      ->Option<Result<u64,bool>> {{return input;}}
+    on @id(9) Save(count:u64)->bool {{return true;}}
+   }}
+  "#)
+ }
+ fn compile(extra:&str,version:u32)->ActorTypeContract{
+  ActorTypeContract::compile(&parse(&source(extra)).unwrap(),"Inbox",version).unwrap()
+ }
+ fn nested()->InlineValue{
+  InlineValue::Some(Box::new(InlineValue::Ok(Box::new(
+   InlineValue::U64(u64::MAX)
+  ))))
+ }
+ #[test]
+ fn actor_contract_compiles_exact_recursive_state_message_and_directory(){
+  let contract=compile("",1);
+  assert_eq!(contract.version,1);
+  assert_eq!(contract.state.len(),1);
+  assert_eq!(contract.state[0].id,1);
+  assert_eq!(contract.handlers.len(),2);
+  assert_eq!(contract.handlers[0].id,7);
+  assert_eq!(contract.catalog.messages[0].arguments[0].kind,Kind::Bytes);
+  assert_eq!(contract.catalog.messages[0].output,Some(Kind::Bytes));
+  assert_eq!(contract.catalog.messages[1].arguments[0].kind,Kind::U64);
+  assert_eq!(contract.catalog.messages[1].output,Some(Kind::Bool));
+  assert_eq!(
+   contract.state_schema.fields[0].kind,Kind::Bytes
+  );
+  let initial=contract.validate_state(&contract.state_initial).unwrap();
+  let WireValue::Record(values)=initial else{panic!("record");};
+  let restored=decode_typed(&contract.state[0].shape,values.get(&1).unwrap()).unwrap();
+  assert_eq!(restored,nested());
+  assert!(!contract.directory.is_empty());
+  assert_eq!(
+   contract.directory_hash,
+   Sha256::digest(&contract.directory).into()
+  );
+  let same=compile("",1);
+  assert_eq!(contract.directory,same.directory);
+  assert_eq!(contract.directory_hash,same.directory_hash);
+  let registry=contract.wire_registry().unwrap();
+  assert_eq!(registry.registered_count(),2);
+  assert_eq!(
+   MessageCatalog::decode(&contract.catalog.encode().unwrap()).unwrap(),
+   contract.catalog
+  );
+ }
+ #[test]
+ fn nested_actor_argument_roundtrip_uses_existing_ucellwire_envelope(){
+  let contract=compile("",1);
+  let original=nested();
+  let packet=contract.encode_message(7,123,&[original.clone()]).unwrap();
+  let raw=ucell_wire::decode(&packet).unwrap();
+  assert_eq!(raw.actor_type_id,contract.actor_type_id);
+  assert_eq!(raw.handler_id,7);
+  assert_eq!(raw.schema_version,1);
+  assert_eq!(raw.request_id,123);
+  let decoded=contract.decode_message(&packet).unwrap();
+  assert_eq!(decoded,(7,123,vec![original]));
+  let scalar=contract.encode_message(9,567,&[
+   InlineValue::U64(u64::MAX)
+  ]).unwrap();
+  assert_eq!(contract.decode_message(&scalar).unwrap(),
+   (9,567,vec![InlineValue::U64(u64::MAX)]));
+  assert!(contract.encode_message(7,123,&[
+   InlineValue::Some(Box::new(InlineValue::Err(Box::new(InlineValue::U64(7)))))
+  ]).is_err());
+  assert!(contract.encode_message(7,123,&[]).is_err());
+  assert!(contract.encode_message(999,123,&[]).is_err());
+ }
+ #[test]
+ fn carrier_descriptor_prevents_equal_size_shape_confusion(){
+  let option=ValueShape::Option(Box::new(ValueShape::U64));
+  let result=ValueShape::Result(Box::new(ValueShape::U64),
+   Box::new(ValueShape::Bool));
+  assert_eq!(option.layout().unwrap().size,result.layout().unwrap().size);
+  let wire=encode_typed(&option,&InlineValue::None).unwrap();
+  assert_eq!(decode_typed(&option,&wire).unwrap(),InlineValue::None);
+  assert!(decode_typed(&result,&wire).is_err());
+  let wire2=encode_typed(&result,&InlineValue::Ok(Box::new(
+   InlineValue::U64(0)
+  ))).unwrap();
+  assert!(decode_typed(&option,&wire2).is_err());
+ }
+ #[test]
+ fn malformed_tag_and_padding_are_rejected_even_with_valid_wire_checksum(){
+  let contract=compile("",1);
+  let original=contract.encode_message(7,321,&[nested()]).unwrap();
+  let envelope=ucell_wire::decode(&original).unwrap();
+  for corruption in [0usize,1usize]{
+   let mut copy=envelope.clone();
+   let WireValue::Record(args)=&mut copy.arguments else{panic!("args");};
+   let WireValue::Bytes(bytes)=args.get_mut(&1).unwrap() else{panic!("bytes");};
+   let dlen=u16::from_le_bytes([bytes[8],bytes[9]]) as usize;
+   let start=12+dlen;
+   if corruption==0{
+    bytes[start]=3; // invalid outer Option tag
+   }else{
+    bytes[start+1]=1; // nonzero alignment padding
+   }
+   let replay=ucell_wire::encode(&copy).unwrap();
+   // checksum and generic Kind::Bytes validation both pass; typed
+   // validation still must reject malformed nested content.
+   assert!(ucell_wire::decode(&replay).is_ok());
+   assert!(contract.decode_message(&replay).is_err());
+  }
+  let mut copy=envelope;
+  let WireValue::Record(args)=&mut copy.arguments else{panic!("args");};
+  let WireValue::Bytes(bytes)=args.get_mut(&1).unwrap() else{panic!("bytes");};
+  bytes[12]^=1; // descriptor, NOT payload
+  let replay=ucell_wire::encode(&copy).unwrap();
+  assert!(contract.decode_message(&replay).is_err());
+ }
+ #[test]
+ fn additive_state_migration_requires_exact_shape_identity(){
+  let old=compile("",1);
+  let added=compile(
+   "@id(2) flags:Result<Option<bool>,u64>=Ok(Some(true))",
+   2
+  );
+  let migrated=old.migrate_state(&added,&old.state_initial).unwrap();
+  let WireValue::Record(values)=&migrated else{panic!("migrated");};
+  assert_eq!(values.len(),2);
+  assert_eq!(decode_typed(&added.state[1].shape,values.get(&2).unwrap()).unwrap(),
+   InlineValue::Ok(Box::new(InlineValue::Some(Box::new(
+    InlineValue::Bool(true)
+   )))));
+  let packet=old.encode_message(7,222,&[nested()]).unwrap();
+  assert!(added.decode_message(&packet).is_err());
+  assert_eq!(added.decode_previous(&old,&packet).unwrap(),
+   (7,222,vec![nested()]));
+  let breaking=ActorTypeContract::compile(
+   &parse(&source("").replace(
+    "Option<Result<u64,bool>>","Result<Option<u64>,bool>"
+   )).unwrap(),"Inbox",2
+  ).unwrap();
+  assert!(old.require_additive(&breaking).is_err());
+  assert!(old.migrate_state(&breaking,&old.state_initial).is_err());
+  assert!(breaking.decode_previous(&old,&packet).is_err());
+ }
+ #[test]
+ fn invalid_actor_field_types_defaults_and_handler_signatures_fail_closed(){
+  let base=source("");
+  for bad in [
+   base.replace("Some(Ok(18446744073709551615))","Some(Ok(false))"),
+   base.replace("Option<Result<u64,bool>>","Option<Option<String>>"),
+   base.replace("@id(1) last","@id(0) last"),
+   base.replace("on @id(7)","on @id(0)"),
+   base.replace("on @id(9)","on @id(7)"),
+   base.replace("on @id(7) Echo","on Echo"),
+  ]{
+   if let Ok(ast)=parse(&bad){
+    assert!(ActorTypeContract::compile(&ast,"Inbox",1).is_err(),"{bad}");
+   }
+  }
+  assert!(ActorTypeContract::compile(&parse(&base).unwrap(),"Inbox",0).is_err());
+ }
+}
