@@ -4,6 +4,7 @@
 //! stackless budget/yield continuation ABI. Actor/async are rejected.
 use std::collections::{HashMap,HashSet};
 pub mod tagged_llvm;
+pub mod nested_llvm;
 use ucellc_mir::{
  lower_functions,verify,BinaryOp,Instruction,MirFunction,Register,
  Terminator,ValueType
@@ -337,7 +338,39 @@ pub fn emit_actor_core(ir:&MirFunction,state_fields:usize)->Result<String>{
 /// Complete scalar .cer -> AST -> typed MIR -> LLVM textual IR path.
 /// Actual native binary generation remains delegated to clang.
 pub fn emit_ir(program:&Program)->Result<String>{
- // A compilation unit containing tagged sums uses the distinct,
+ // Recursive nested sums use an explicit native value-SSA profile
+ // rather than being passed through shallow tagged or scalar ABI.
+ // Detect nested signatures AND nested local declarations before
+ // specializing templates; this keeps existing shallow cases stable.
+ fn nested_type(ty:&ucellc_parser::Type)->bool{
+  fn has_sum(ty:&ucellc_parser::Type)->bool{
+   matches!(ty.name.as_str(),"Option"|"Result")||
+    ty.arguments.iter().any(has_sum)
+  }
+  matches!(ty.name.as_str(),"Option"|"Result")&&
+   ty.arguments.iter().any(has_sum)
+ }
+ fn nested_body(body:&[ucellc_parser::Statement])->bool{
+  use ucellc_parser::Statement;
+  body.iter().any(|statement|match statement{
+   Statement::Let{ty,..}=>ty.as_ref().is_some_and(nested_type),
+   Statement::Block(body)|Statement::While{body,..}=>nested_body(body),
+   Statement::If{then_body,else_body,..}=>{
+    nested_body(then_body)||nested_body(else_body)
+   }
+   Statement::Match{arms,..}=>arms.iter().any(|a|nested_body(&a.body)),
+   _=>false,
+  })
+ }
+ let has_nested=program.items.iter().any(|item|match item{
+  ucellc_parser::Item::Function(f)=>f.output.as_ref().is_some_and(nested_type)||
+   f.params.iter().any(|p|nested_type(&p.ty))||nested_body(&f.body),
+  ucellc_parser::Item::Actor(_)=>false,
+ });
+ if has_nested{
+  return nested_llvm::emit_ir(program);
+ }
+ // A compilation unit containing shallow tagged sums uses the distinct,
  // explicitly typed aggregate MIR/LLVM profile. Never reinterpret
  // Option/Result as scalar register values or sentinel integers.
  // The tagged-native dispatcher supports concrete scalar, shallow sum
