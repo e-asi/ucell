@@ -1,6 +1,7 @@
 //! Host-controlled process-local Actor release transaction.
 //! Supports reversible inbox quiescence and state/CodeImage publication.
 //! This is NOT an atomic distributed or external-I/O transaction.
+use std::collections::HashSet;
 use std::sync::Arc;
 use ucell_code_lifetime::CodeImage;
 use ucell_runtime::{ActorPauseBatch,ActorRef,PauseBatchError};
@@ -61,6 +62,18 @@ impl<'a,M:Send+'static> PausedReleaseSession<'a,M>{
         let image=coordinator.preflight_image()?;
         if image.state_schema!=schema.version{
             return Err(LiveReleaseError::Upgrade(UpgradeError::WrongVersion));
+        }
+        // Validate the entire state-cell set BEFORE acquiring any
+        // pause capability. An oversized or aliased Actor batch cannot
+        // partially freeze an otherwise-healthy set of Actors.
+        if entries.len()>1024{
+            return Err(UpgradeError::MigrationRejected.into());
+        }
+        let mut seen=HashSet::with_capacity(entries.len());
+        if entries.iter().any(|(_,cell)|!seen.insert(
+            *cell as *const VersionedCell as usize
+        )){
+            return Err(UpgradeError::StateConflict.into());
         }
         let actors=entries.iter().map(|(actor,_)|*actor)
             .collect::<Vec<_>>();
@@ -211,6 +224,57 @@ mod tests{
         release.prepare_verified(image(2)).unwrap();
         release.preflight(2).unwrap();
         release
+    }
+    #[test]
+    fn duplicate_state_cell_is_rejected_before_any_actor_pauses(){
+        let registry=Arc::new(CodeRegistry::new(image(1),3).unwrap());
+        let manager=coordinator(registry);
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let a=runtime.spawn(3,|_:u64,_|ActorDecision::Continue).unwrap();
+        let b=runtime.spawn(3,|_:u64,_|ActorDecision::Continue).unwrap();
+        let state=cell();
+        assert!(matches!(
+            PausedReleaseSession::begin(
+                &manager,&[(&a,&state),(&b,&state)],schema(2),4096
+            ),Err(LiveReleaseError::Upgrade(UpgradeError::StateConflict))
+        ));
+        assert!(!a.status().pause_requested);
+        assert!(!b.status().pause_requested);
+        assert!(a.try_send(1).is_ok());
+        assert!(b.try_send(2).is_ok());
+        manager.cancel_prepared().unwrap();
+        runtime.shutdown();
+    }
+    #[test]
+    fn external_state_writer_after_publication_fails_closed_at_health_gate(){
+        let registry=Arc::new(CodeRegistry::new(image(1),3).unwrap());
+        let manager=coordinator(Arc::clone(&registry));
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let actor=runtime.spawn(3,|_:u64,_|ActorDecision::Continue).unwrap();
+        let state=cell();
+        let mut session=PausedReleaseSession::begin(
+            &manager,&[(&actor,&state)],schema(2),4096
+        ).unwrap();
+        session.migrate_and_activate().unwrap();
+        // An external direct VersionedCell caller bypasses Actor
+        // admission; the receipt MUST notice the revision changed.
+        state.dispatch(|value|{
+            let Value::Record(record)=value else{panic!("record")};
+            record.insert(1,Value::I64(100));
+            Ok(())
+        }).unwrap();
+        assert_eq!(session.verify_published(),
+            Err(LiveReleaseError::Upgrade(UpgradeError::StateConflict)));
+        assert_eq!(session.finish(true),
+            Err(LiveReleaseError::Upgrade(UpgradeError::StateConflict)));
+        assert_eq!(session.finish(false),Err(LiveReleaseError::RollbackConflict));
+        assert!(actor.is_paused());
+        assert_eq!(registry.active_ticket().0,2);
+        assert_eq!(actor.try_send(2),Err(ucell_runtime::SendError::Closed(2)));
+        // The coordinator MUST NOT unfreeze a now-mixed release; a
+        // supervising operator will close/recover this Actor.
+        actor.close();
+        runtime.shutdown();
     }
     #[test]
     fn healthy_session_migrates_and_resumes_same_actor_identity(){
