@@ -1,12 +1,15 @@
-//! Provisional inline tagged Option/Result value-layout planner.
+//! Bounded, compiler-owned inline Option/Result layout and value codec.
 //!
-//! This is a compiler-side ABI DESCRIPTION ONLY, not yet native
-//! Option/Result executable lowering. No sentinel value can
-//! represent None/Err: the discriminator is an explicit independent
-//! byte and both scalar payloads keep their full bit width.
+//! Nested sums have a complete shape, variant slots, canonical little-
+//! endian bytes, exact type descriptors and checked encode/decode.
+//! Native shallow-sum LLVM code generation checks this layout planner,
+//! but executable NESTED-SUM lowering, cross-platform FFI and a stable
+//! cross-CodeImage ABI remain unimplemented. Never assume this codec
+//! makes nested .cer functions native executable today.
 //!
-//! Nested generic sums are bounded to avoid arithmetic overflow
-//! or unbounded layouts from adversarial source code.
+//! No sentinel integer represents None/Err: each tagged sum uses a
+//! separate discriminant byte and preserves full scalar payload bits.
+//! All nesting and layout sizes are explicitly bounded.
 use ucellc_parser::Type;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum SumVariant{None,Some,Ok,Err}
