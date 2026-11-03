@@ -634,6 +634,40 @@ mod tests{
  use super::*;
  use ucellc_parser::parse;
  #[test]
+ fn nested_option_result_construction_and_pattern_binding_keep_types(){
+  let source=r#"
+   fn identity(x:Option<Result<u64,bool>>)->Option<Result<u64,bool>>{
+    match x {
+     Some(inner)=>{
+      match inner {
+       Ok(number)=>{return Some(Ok(number));},
+       Err(reason)=>{return Some(Err(reason));}
+      }
+     },
+     None=>{return None();}
+    }
+   }
+   fn main()->Option<Result<u64,bool>>{
+    let original:Option<Result<u64,bool>>=Some(Ok(18446744073709551615));
+    return identity(original);
+   }
+  "#;
+  let ast=parse(source).unwrap();
+  assert!(check(&ast).is_empty(),"{:?}",check(&ast));
+ }
+ #[test]
+ fn nested_sum_constructor_rejects_inner_payload_or_family_mismatch(){
+  for source in [
+   "fn main()->Option<Result<u64,bool>>{return Some(Ok(false));}",
+   "fn main()->Option<Result<u64,bool>>{return Some(Some(7));}",
+   "fn main()->Result<Option<i64>,bool>{return Err(7);}",
+   "fn main()->Option<Result<u64,bool>>{return Ok(7);}",
+  ]{
+   let ast=parse(source).unwrap();
+   assert!(!check(&ast).is_empty(),"{source}");
+  }
+ }
+ #[test]
  fn full_width_u64_match_patterns_are_typed_and_deduplicated(){
   let ok=parse("fn main(x:u64)->u64{match x{18446744073709551615=>{return 1;},_=>{return 0;}}}").unwrap();
   assert!(check(&ok).is_empty());
