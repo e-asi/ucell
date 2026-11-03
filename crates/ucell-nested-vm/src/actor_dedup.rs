@@ -274,6 +274,43 @@ mod tests{
   scheduler.shutdown();
  }
  #[test]
+ fn replay_serializes_canonical_ucelresp_and_preserves_128_bit_request_id(){
+  let (mut scheduler,code,dedup)=setup(4,Duration::from_secs(30));
+  let id=0xfedc_ba98_7654_3210_0123_4567_89ab_cdef_u128;
+  assert_eq!(dedup.submit(call(id,1,vec![Value::U64(9)],&code)).unwrap(),
+   Admit::Queued);
+  let completed=receipt(&dedup);
+  let bytes=dedup.wire_response(&completed).unwrap();
+  let decoded=ucell_wire::response::decode(&bytes).unwrap();
+  assert_eq!(decoded.request_id,id);
+  assert_eq!(decoded.handler_id,1);
+  assert_eq!(decoded.status,ucell_wire::ResponseStatus::Ok);
+  assert_eq!(decoded.value,WireValue::U64(9));
+  assert_eq!(dedup.submit(call(id,1,vec![Value::U64(9)],&code)).unwrap(),
+   Admit::Duplicate(Duplicate::Replayed(completed.clone())));
+  assert_eq!(dedup.wire_response(&completed).unwrap(),bytes);
+  scheduler.shutdown();
+ }
+ #[test]
+ fn internal_fault_reply_is_null_and_carries_no_private_state(){
+  let (mut scheduler,_image,dedup)=setup(4,Duration::from_secs(30));
+  let id=u128::MAX;
+  let fault=Receipt{
+   request_id:id,handler_id:1,result:Err(Fault::Arithmetic),
+  };
+  let bytes=dedup.wire_response(&fault).unwrap();
+  let response=ucell_wire::response::decode(&bytes).unwrap();
+  assert_eq!(response.request_id,id);
+  assert_eq!(response.status,ucell_wire::ResponseStatus::Internal);
+  assert_eq!(response.value,WireValue::Null);
+  let wrong=Receipt{
+   request_id:id,handler_id:1,
+   result:Ok(WireValue::Bool(true)),
+  };
+  assert!(dedup.wire_response(&wrong).is_err());
+  scheduler.shutdown();
+ }
+ #[test]
  fn conflict_does_not_evict_original_or_mutate_its_arguments(){
   let (mut scheduler,code,dedup)=setup(8,Duration::from_secs(30));
   dedup.submit(call(12,1,vec![Value::U64(9)],&code)).unwrap();
