@@ -9,6 +9,10 @@ use ucellc_mir::sum_layout::{ValueShape,Value,SumVariant};
 use ucellc_parser::Program;
 use super::{CodegenError,Result,fail,symbol};
 const MAX_NATIVE_INLINE_SIZE:usize=256;
+/// An individual nested Make/Extract expands into one LLVM operation
+/// per inline byte. Bound the resulting LLVM text, not only the MIR
+/// operation count, to avoid adversarial compile-time memory growth.
+const MAX_NATIVE_IR_LINES:usize=250_000;
 fn size(shape:&ValueShape)->Result<usize>{
  let size=shape.layout().map_err(|e|CodegenError(e.0))?.size;
  if size>MAX_NATIVE_INLINE_SIZE{
@@ -260,7 +264,12 @@ impl Writer{
   self.lines.push(format!("define {output} @{name}({args}) {{"));
   for (i,block) in f.blocks.iter().enumerate(){
    self.label(format!("bb{i}"));
-   for op in &block.operations{self.operation(f,op,all)?;}
+   for op in &block.operations{
+    self.operation(f,op,all)?;
+    if self.lines.len()>MAX_NATIVE_IR_LINES{
+     return fail("native recursive LLVM instruction expansion budget exceeded");
+    }
+   }
    self.tails.insert(i,self.current_label.clone());
    match block.exit.as_ref().ok_or_else(||
     CodegenError("nested LLVM block has no terminator".into())
