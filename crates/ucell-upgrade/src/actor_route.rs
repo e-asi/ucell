@@ -1,6 +1,7 @@
 //! Pinned, hot-rebindable per-Actor handler route.
 //! The runtime ActorId stays stable. Every handler turn pins its
 //! actual native CodeImage until the callback has returned.
+use std::panic::{catch_unwind,AssertUnwindSafe};
 use std::sync::{Arc,Mutex,RwLock};
 use ucell_code_lifetime::{CodeImage,CodeRegistry};
 use ucell_runtime::{
@@ -151,6 +152,7 @@ pub fn verify_paused_routes<M:Send+'static>(
 pub struct NativeWorkLease<M:Send+'static>{
     image:Option<Arc<HandlerVersion<M>>>,
     guard:Option<ActorWorkGuard<M>>,
+    cleanup:Option<Box<dyn FnOnce()+Send+'static>>,
 }
 impl<M:Send+'static> NativeWorkLease<M>{
     pub fn actor_id(&self)->ActorId{
@@ -164,8 +166,27 @@ impl<M:Send+'static> NativeWorkLease<M>{
         self.image.as_ref().expect("native image remains pinned")
             .image.as_ref().expect("versioned image").version
     }
-    /// Call only once the I/O callback and all associated native
-    /// buffers are no longer accessed by the external executor.
+    /// Register a completion/cancellation cleanup callback that must
+    /// run while this lease still pins the originating CodeImage.
+    ///
+    /// The callback executes exactly once on finish or Drop, outside
+    /// Actor mailbox/route locks. A panic is isolated and the lease
+    /// count is still released. Use a new lease for each pending
+    /// callback; do not call native symbols after the lease is dropped.
+    pub fn with_cleanup<F>(mut self,callback:F)->Self
+    where F:FnOnce()+Send+'static{
+        let prior=self.cleanup.replace(Box::new(callback));
+        // If a caller replaces a cleanup hook, run the previous one
+        // NOW while the old native image is still pinned.
+        if let Some(hook)=prior{
+            let outcome=catch_unwind(AssertUnwindSafe(||hook()));
+            if let Err(payload)=outcome{dispose_guest(payload);}
+        }
+        self
+    }
+    /// Call once the I/O executor has finished using its native
+    /// resources. The cleanup hook (if any) runs before the last pin
+    /// and Actor external-work barrier are released.
     pub fn complete(self){drop(self);}
 }
 impl<M:Send+'static> Drop for NativeWorkLease<M>{
@@ -173,6 +194,12 @@ impl<M:Send+'static> Drop for NativeWorkLease<M>{
         // Unpin the old callback/image FIRST. Releasing the Actor work
         // guard last is what permits a waiting upgrade safepoint to
         // become quiescent without racing native destructor cleanup.
+        if let Some(cleanup)=self.cleanup.take(){
+            let outcome=catch_unwind(AssertUnwindSafe(||cleanup()));
+            if let Err(payload)=outcome{
+                dispose_guest(payload);
+            }
+        }
         dispose_guest(self.image.take());
         drop(self.guard.take());
     }
@@ -227,7 +254,7 @@ impl<M:Send+'static> VersionedActorRoute<M>{
         let guard=self.actor.try_begin_external_work()?;
         let image=Arc::clone(&*read(&self.selected));
         Ok(NativeWorkLease{
-            image:Some(image),guard:Some(guard),
+            image:Some(image),guard:Some(guard),cleanup:None,
         })
     }
     /// Observational snapshot of the currently installed dispatch
@@ -325,6 +352,74 @@ mod tests{
             assert!(Instant::now()<limit);
             std::thread::yield_now();
         }
+    }
+    #[test]
+    fn native_async_cleanup_runs_before_safepoint_even_if_callback_panics(){
+        use std::sync::atomic::AtomicBool;
+        let registry=CodeRegistry::new(image(1),2).unwrap();
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let route=VersionedActorRoute::spawn(
+            &runtime,3,registry.active(),|_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        let cleaned=Arc::new(AtomicBool::new(false));
+        let cleaned_flag=Arc::clone(&cleaned);
+        let actor=route.actor().clone();
+        let lease=route.try_begin_native_work().unwrap().with_cleanup(move||{
+            assert_eq!(actor.status().external_work,1);
+            assert!(!actor.is_paused());
+            cleaned_flag.store(true,Ordering::SeqCst);
+            panic!("guest native completion cleanup failed");
+        });
+        let pause=route.actor().request_pause_after_drain().unwrap();
+        assert!(!pause.is_quiescent());
+        lease.complete();
+        assert!(cleaned.load(Ordering::SeqCst));
+        assert_eq!(route.actor().status().external_work,0);
+        assert!(pause.is_quiescent(),
+            "panic in callback cleanup cannot strand external work");
+        assert!(pause.resume());
+        runtime.shutdown();
+    }
+    #[test]
+    fn asynchronous_completion_thread_keeps_old_code_pinned_until_finished(){
+        use std::sync::{mpsc,atomic::AtomicBool};
+        let unloaded=Arc::new(AtomicBool::new(false));
+        struct Native(Arc<AtomicBool>);
+        impl Drop for Native{
+            fn drop(&mut self){self.0.store(true,Ordering::SeqCst);}
+        }
+        let registry=CodeRegistry::new(
+            CodeImage::new(1,[1;32],1,Native(Arc::clone(&unloaded))),3
+        ).unwrap();
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let route=VersionedActorRoute::spawn(
+            &runtime,3,registry.active(),|_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        let (started_tx,started_rx)=mpsc::channel();
+        let (resume_tx,resume_rx)=mpsc::channel();
+        let code_pin=route.try_begin_native_work().unwrap();
+        let worker=std::thread::spawn(move||{
+            started_tx.send(code_pin.release_id()).unwrap();
+            resume_rx.recv().unwrap();
+            code_pin.complete();
+        });
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)),Ok([1;32]));
+        registry.stage(image(2)).unwrap();
+        drop(registry.activate(2).unwrap());
+        let pause=route.actor().request_pause_after_drain().unwrap();
+        assert!(!pause.is_quiescent());
+        assert_eq!(registry.reclaim(),Vec::<u64>::new());
+        assert!(!unloaded.load(Ordering::SeqCst));
+        resume_tx.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(pause.is_quiescent());
+        let receipt=route.rebind(&pause,&registry,[1;32],[2;32],
+            |_:u64,_|ActorDecision::Continue).unwrap();
+        drop(receipt);
+        assert!(pause.resume());
+        assert_eq!(registry.reclaim(),vec![1]);
+        assert!(unloaded.load(Ordering::SeqCst));
+        runtime.shutdown();
     }
     #[test]
     fn pinned_native_async_work_delays_hot_release_until_completion(){
