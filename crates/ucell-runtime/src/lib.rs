@@ -484,9 +484,10 @@ impl<M:Send+'static> ActorPauseBatch<M>{
             return Err((PauseBatchError::NotQuiescent,self));
         }
         let mut completed=0;
-        while !self.pauses.is_empty(){
-            let token=self.pauses.remove(0);
+        let mut remaining=std::mem::take(&mut self.pauses).into_iter();
+        while let Some(token)=remaining.next(){
             if !token.resume(){
+                self.pauses=remaining.collect();
                 return Err((PauseBatchError::ResumeInterrupted{completed},self));
             }
             completed+=1;
@@ -1009,7 +1010,7 @@ mod tests {
         assert!(busy.status().pause_requested);
         resume_tx.send(()).unwrap();
         until(||batch.all_quiescent());
-        assert_eq!(batch.resume_all(),Ok(2));
+        assert!(matches!(batch.resume_all(),Ok(2)));
         assert!(idle.try_send(3).is_ok());
         assert!(busy.try_send(4).is_ok());
         resume_tx.send(()).unwrap();
