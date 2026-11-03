@@ -432,6 +432,15 @@ pub fn generate(
  program:&Program,actor_name:&str,version:u32,root:&Path
 )->Result<NestedActorLibrary>{
  let contract=ActorTypeContract::compile(program,actor_name,version)?;
+ // An Actor can declare thousands of schema fields, but a native
+ // pointer-call convention cannot safely materialize thousands of
+ // LLVM arguments for each message. Keep this first profile bounded.
+ if contract.state.len()>64||contract.handlers.len()>128||
+    contract.handlers.iter().any(|handler|
+     handler.arguments.len()+contract.state.len()>128
+    ){
+  return fail("native recursive Actor exceeds 64 state fields, 128 handlers or 128 inputs");
+ }
  let actor=program.items.iter().find_map(|item|match item{
   Item::Actor(actor) if actor.name==actor_name=>Some(actor),
   _=>None
