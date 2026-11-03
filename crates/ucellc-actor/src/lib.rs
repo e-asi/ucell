@@ -591,6 +591,19 @@ mod tests{
  use super::*;
  use ucellc_parser::parse;
  #[test]
+ fn actor_u64_max_default_preserves_all_64_bits(){
+  let ast=parse(
+   "actor Counter { state { @id(1) remaining:u64=18446744073709551615 } \
+    on @id(1) Read()->u64 { return state.remaining; } }"
+  ).unwrap();
+  let native=generate(&ast,"Counter",1,Path::new("/tmp")).unwrap();
+  assert_eq!(
+   ucell_schema::decode(&native.initial_state).unwrap(),
+   Value::Record(BTreeMap::from([(1,Value::U64(u64::MAX))]))
+  );
+  assert!(native.source.contains("18446744073709551615u64"));
+ }
+ #[test]
  fn generates_native_actor_code_and_canonical_state(){
   let ast=parse("module game; actor Player { state { @id(1) gold:i64=0 } on @id(1) Deposit(amount:i64)->i64 { state.gold += amount; return state.gold; } }").unwrap();
   let out=generate(&ast,"Player",1,Path::new("/some/ucell")).unwrap();
