@@ -94,10 +94,12 @@ impl ActorInbox{
     Fault::InvalidValue("Actor inbox argument count mismatch".into()),call
    ));
   }
-  for (argument,field) in call.arguments.iter().zip(&handler.arguments){
-   if let Err(err)=field.shape.encode(argument){
-    return Err(IngressError::Invalid(Fault::InvalidValue(err.0),call));
-   }
+  let validation=call.arguments.iter().zip(&handler.arguments)
+   .try_for_each(|(argument,field)|field.shape.encode(argument)
+    .map(|_|()).map_err(|e|Fault::InvalidValue(e.0))
+   );
+  if let Err(fault)=validation{
+   return Err(IngressError::Invalid(fault,call));
   }
   self.pending.try_send(Tag::from(call.handler_id),call)
    .map_err(IngressError::Queue)
