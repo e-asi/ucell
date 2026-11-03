@@ -146,7 +146,7 @@ impl ActorStore{
    state:Mutex::new((revision,initial)),
   })
  }
- fn check_contract(&self,contract:&ActorTypeContract)->Result<(),Fault>{
+ pub(crate) fn check_contract(&self,contract:&ActorTypeContract)->Result<(),Fault>{
   if self.type_id!=contract.actor_type_id||
      self.schema_version!=contract.version||
      self.directory_hash!=contract.directory_hash{
