@@ -19,9 +19,9 @@ use crate::native::{NativeFrame,NativeTask,NativeEntrypoint};
 fn invalid(text:impl Into<String>)->Fault{Fault::InvalidValue(text.into())}
 #[derive(Clone)]
 pub struct ActorPlan{
- contract:Arc<ActorTypeContract>,
- functions:HashMap<u32,Arc<Function>>,
- symbols:HashMap<String,Signature>,
+ pub(crate) contract:Arc<ActorTypeContract>,
+ pub(crate) functions:HashMap<u32,Arc<Function>>,
+ pub(crate) symbols:HashMap<String,Signature>,
 }
 impl ActorPlan{
  pub fn compile(program:&Program,actor:&str,version:u32)->Result<Self,Fault>{
@@ -210,11 +210,11 @@ impl ActorStore{
  }
 }
 pub struct ActorInvocation{
- task:Arc<Task>,
- contract:Arc<ActorTypeContract>,
- handler_id:u32,
- revision:u64,
- original:WireValue,
+ pub(crate) task:Arc<Task>,
+ pub(crate) contract:Arc<ActorTypeContract>,
+ pub(crate) handler_id:u32,
+ pub(crate) revision:u64,
+ pub(crate) original:WireValue,
 }
 impl ActorInvocation{
  pub fn task(&self)->Arc<Task>{Arc::clone(&self.task)}
@@ -277,11 +277,11 @@ fn finalize_value(
  Ok((next,reply))
 }
 pub struct NativeActorInvocation{
- task:Arc<NativeTask>,
- contract:Arc<ActorTypeContract>,
- handler_id:u32,
- revision:u64,
- original:WireValue,
+ pub(crate) task:Arc<NativeTask>,
+ pub(crate) contract:Arc<ActorTypeContract>,
+ pub(crate) handler_id:u32,
+ pub(crate) revision:u64,
+ pub(crate) original:WireValue,
 }
 impl NativeActorInvocation{
  pub fn task(&self)->Arc<NativeTask>{Arc::clone(&self.task)}
