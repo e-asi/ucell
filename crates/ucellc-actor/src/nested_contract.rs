@@ -123,6 +123,11 @@ pub struct HandlerContract{
 /// CodeImage and message catalog; Kind::Bytes alone is insufficient
 /// for version compatibility or safe dispatch.
 #[derive(Clone,Debug)]
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum TypedReply{
+ Success(Option<InlineValue>),
+ Failure(ucell_wire::ResponseStatus),
+}
 pub struct ActorTypeContract{
  pub actor_type_id:u128,
  pub version:u32,
@@ -398,6 +403,62 @@ impl ActorTypeContract{
    args.push(decode_typed(&field.shape,carrier)?);
   }
   Ok((envelope.handler_id,envelope.request_id,args))
+ }
+ /// Serialize a response using the SAME recursive type contract as
+ /// the request, preserving the 128-bit correlation ID. Non-success
+ /// frames carry no payload; the wire response codec enforces this.
+ pub fn encode_reply(
+  &self,handler_id:u32,request_id:u128,reply:&TypedReply
+ )->Result<Vec<u8>>{
+  use ucell_wire::{WireResponse,ResponseStatus};
+  let handler=self.handler(handler_id)?;
+  let (status,value)=match reply{
+   TypedReply::Success(payload)=>match (&handler.output,payload){
+    (Some(shape),Some(value))=>(
+     ResponseStatus::Ok,encode_typed(shape,value)?
+    ),
+    (None,None)=>(ResponseStatus::Ok,WireValue::Null),
+    _=>return Err(error("typed Actor reply value does not match Handler output")),
+   },
+   TypedReply::Failure(status)=>{
+    if *status==ResponseStatus::Ok{
+     return Err(error("failure response cannot use successful status"));
+    }
+    (*status,WireValue::Null)
+   }
+  };
+  ucell_wire::response::encode(&WireResponse{
+   actor_type_id:self.actor_type_id,
+   client_schema_version:self.version,
+   handler_id,request_id,status,value,
+  }).map_err(|e|error(format!("typed Actor response serialization: {e:?}")))
+ }
+ /// Verify the full response metadata and success payload type. A
+ /// generic UCELRESP checksum proves integrity only, not type/ABI
+ /// identity or authentication; decode_typed checks the exact shape.
+ pub fn decode_reply(
+  &self,packet:&[u8],handler_id:u32,request_id:u128
+ )->Result<TypedReply>{
+  use ucell_wire::ResponseStatus;
+  let handler=self.handler(handler_id)?;
+  let response=ucell_wire::response::decode(packet)
+   .map_err(|e|error(format!("typed Actor response decode: {e:?}")))?;
+  if response.actor_type_id!=self.actor_type_id||
+     response.client_schema_version!=self.version||
+     response.handler_id!=handler_id||
+     response.request_id!=request_id{
+   return Err(error("typed Actor response identity/correlation mismatch"));
+  }
+  if response.status!=ResponseStatus::Ok{
+   return Ok(TypedReply::Failure(response.status));
+  }
+  match &handler.output{
+   Some(shape)=>Ok(TypedReply::Success(Some(
+    decode_typed(shape,&response.value)?
+   ))),
+   None if response.value==WireValue::Null=>Ok(TypedReply::Success(None)),
+   None=>Err(error("void Actor reply must be null")),
+  }
  }
  /// Strict additive version adaptation, checked against BOTH
  /// type directories before allowing wire-schema normalization.
