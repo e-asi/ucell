@@ -284,7 +284,7 @@ impl State{
     let Expr::Variable(name)=callee.as_ref() else{return None;};
     if name=="Some"&&arguments.len()==1{
      return self.infer(&arguments[0],locals).and_then(|ty|
-      scalar(&ty).then(||format!("Option<{ty}>"))
+      concrete(&ty).ok().map(|_|format!("Option<{ty}>"))
      );
     }
     self.signatures.get(name).and_then(|(_,output)|
@@ -315,11 +315,10 @@ impl State{
   let wanted=if name=="Err"{family.arguments.get(1)?}
    else{family.arguments.first()?};
   let kind=type_name(wanted).ok()?;
-  if let Some(actual)=self.infer(payload,locals){
-   if actual!=kind&&!(actual=="i64"&&kind=="u64"&&
-    matches!(payload,Expr::Integer(value) if *value>=0)){
-    return None;
-   }
+  let actual=self.infer_argument(payload,locals,Some(&kind))?;
+  if actual!=kind&&!(actual=="i64"&&kind=="u64"&&
+   matches!(payload,Expr::Integer(value) if *value>=0)){
+   return None;
   }
   Some(expected.into())
  }
