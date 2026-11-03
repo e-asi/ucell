@@ -135,6 +135,8 @@ pub struct ActorTypeContract{
  pub catalog:MessageCatalog,
  pub state:Vec<TypedField>,
  pub handlers:Vec<HandlerContract>,
+ /// Validated once during compilation, aligned with sorted catalog.
+ handler_schemas:Vec<Schema>,
  pub directory:Vec<u8>,
  pub directory_hash:[u8;32],
 }
@@ -246,6 +248,9 @@ impl ActorTypeContract{
   handlers.sort_by_key(|h|h.id);
   messages.sort_by_key(|m|m.id);
   let catalog=MessageCatalog{actor_type_id,version,messages};
+  let handler_schemas=catalog.messages.iter().map(|m|Schema{
+   type_id:actor_type_id,version,fields:m.arguments.clone()
+  }).collect::<Vec<_>>();
   catalog.validate()
    .map_err(|e|error(format!("Actor message catalog: {e:?}")))?;
   let state_directory=state.iter().map(field_dir).collect::<Result<Vec<_>>>()?;
@@ -270,10 +275,16 @@ impl ActorTypeContract{
   let directory_hash:[u8;32]=Sha256::digest(&directory).into();
   let result=Self{
    actor_type_id,version,state_schema,state_initial,catalog,
-   state,handlers,directory,directory_hash,
+   state,handlers,handler_schemas,directory,directory_hash,
   };
   result.validate_state(&result.state_initial)?;
   Ok(result)
+ }
+ fn handler_schema(&self,id:u32)->Result<&Schema>{
+  let index=self.catalog.messages.binary_search_by_key(&id,|m|m.id)
+   .map_err(|_|error("missing registered Handler schema"))?;
+  self.handler_schemas.get(index)
+   .ok_or_else(||error("unindexed registered Handler schema"))
  }
  fn handler(&self,id:u32)->Result<&HandlerContract>{
   self.handlers.binary_search_by_key(&id,|h|h.id)
@@ -382,13 +393,7 @@ impl ActorTypeContract{
   // Validate directly against the already compiled immutable
   // Schema. Rebuilding a WireRegistry for every message would
   // allocate and hash the entire handler catalog on the hot path.
-  let schema=self.catalog.messages.iter()
-   .find(|m|m.id==handler_id)
-   .ok_or_else(||error("missing registered Handler schema"))?;
-  Schema{
-   type_id:self.actor_type_id,version:self.version,
-   fields:schema.arguments.clone()
-  }.validate(&WireValue::Record(fields.clone()))
+  self.handler_schema(handler_id)?.validate(&WireValue::Record(fields.clone()))
    .map_err(|e|error(format!("typed Actor message schema: {e:?}")))?;
   let envelope=WireEnvelope{
    actor_type_id:self.actor_type_id,
@@ -414,13 +419,7 @@ impl ActorTypeContract{
    return Err(error("Actor wire identity/version mismatch"));
   }
   let handler=self.handler(envelope.handler_id)?;
-  let definitions=self.catalog.messages.iter()
-   .find(|m|m.id==envelope.handler_id)
-   .ok_or_else(||error("missing registered Handler schema"))?;
-  Schema{
-   type_id:self.actor_type_id,version:self.version,
-   fields:definitions.arguments.clone()
-  }.validate(&envelope.arguments)
+  self.handler_schema(envelope.handler_id)?.validate(&envelope.arguments)
    .map_err(|e|error(format!("typed Actor message validation: {e:?}")))?;
   let WireValue::Record(values)=&envelope.arguments else{
    return Err(error("typed Actor envelope is not a record"));
