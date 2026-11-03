@@ -64,6 +64,7 @@ pub struct ActorExit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MonitorError { Capacity }
 const MAX_EXIT_WATCHERS: usize = 1024;
+pub const MAX_ACTOR_EXTERNAL_WORK:usize=65536;
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +82,9 @@ pub struct ActorStatus {
     pub pause_requested: bool,
     /// No scheduled or in-flight Actor turn remains; handler is alive.
     pub paused: bool,
+    /// Registered external native/async operations that still pin
+    /// this Actor's current code generation.
+    pub external_work:usize,
     pub processed: u64,
     pub stop_reason: Option<StopReason>,
 }
@@ -148,6 +152,9 @@ struct MailboxState<M> {
     drain_requested: bool,
     pause_requested: bool,
     paused: bool,
+    /// Safepoints and exit publication wait until every external
+    /// async/FFI lease finishes or is cancelled and finalized.
+    external_work:usize,
     pause_epoch:u64,
     exit_published: bool,
     // Exit must await all native destructor/drop paths, not only handler.
@@ -164,7 +171,7 @@ fn take_exit_watchers<M>(
     state: &mut MailboxState<M>, id: ActorId
 ) -> Option<ExitNotice> {
     if !state.closed || state.running || state.draining!=0 ||
-       state.exit_published { return None; }
+       state.external_work!=0 || state.exit_published { return None; }
     let reason = state.stop_reason?;
     state.exit_published = true;
     Some((ActorExit { id, reason }, std::mem::take(&mut state.watchers),
@@ -420,7 +427,8 @@ impl<M:Send+'static> ActorPause<M>{
     pub fn is_quiescent(&self)->bool{
         let state=lock(&self.mailbox.state);
         state.pause_epoch==self.epoch&&state.paused&&
-        !state.closed&&!state.running&&!state.scheduled
+        state.external_work==0&&!state.closed&&
+        !state.running&&!state.scheduled
     }
     /// Explicitly reopen admission after all code/state/ABI checks
     /// have succeeded, or cancel a pending pause before cutover.
@@ -435,6 +443,34 @@ impl<M:Send+'static> ActorPause<M>{
         state.pause_requested=false;
         state.paused=false;
         true
+    }
+}
+/// An external Actor work lease is acquired while admission is
+/// still open and MUST remain live through all old-code callback,
+/// cancellation, native teardown and message/FFI buffer destruction.
+///
+/// Dropping the final lease may publish a delayed Actor exit. All
+/// notification callbacks run AFTER releasing the mailbox mutex.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum ExternalWorkError{Closed,Full,RuntimeStopped}
+#[must_use="hold the lease through native callback completion and teardown"]
+pub struct ActorWorkGuard<M:Send+'static>{
+    mailbox:Arc<Mailbox<M>>,
+    id:ActorId,
+}
+impl<M:Send+'static> ActorWorkGuard<M>{
+    pub fn actor_id(&self)->ActorId{self.id}
+    pub fn complete(self){drop(self);}
+}
+impl<M:Send+'static> Drop for ActorWorkGuard<M>{
+    fn drop(&mut self){
+        let notices={
+            let mut state=lock(&self.mailbox.state);
+            debug_assert!(state.external_work>0);
+            state.external_work=state.external_work.saturating_sub(1);
+            take_exit_watchers(&mut state,self.id)
+        };
+        publish_exit(notices);
     }
 }
 /// Safely acquire a homogeneous group of exclusive Actor safepoints.
@@ -621,10 +657,33 @@ impl<M: Send + 'static> ActorRef<M> {
             closed: state.closed,
             drain_requested: state.drain_requested,
             pause_requested: state.pause_requested,
-            paused: state.paused,
+            paused: state.paused&&state.external_work==0,
+            external_work: state.external_work,
             processed: state.processed,
             stop_reason: state.stop_reason,
         }
+    }
+    /// Register external async/native work atomically against the
+    /// Actor's pause request. Admission and pause share ONE mailbox
+    /// mutex: no new lease may start after a pause was admitted.
+    ///
+    /// This is only a lifecycle lease, NOT an I/O executor. The
+    /// caller must also hold a CodeImage pin for the old native
+    /// callback and drop its guest resources BEFORE the lease.
+    pub fn try_begin_external_work(&self)
+        ->Result<ActorWorkGuard<M>,ExternalWorkError>{
+        if self.scheduler.is_stopped(){
+            return Err(ExternalWorkError::RuntimeStopped);
+        }
+        let mut state=lock(&self.mailbox.state);
+        if state.closed||state.drain_requested||state.pause_requested{
+            return Err(ExternalWorkError::Closed);
+        }
+        if state.external_work>=MAX_ACTOR_EXTERNAL_WORK{
+            return Err(ExternalWorkError::Full);
+        }
+        state.external_work+=1;
+        Ok(ActorWorkGuard{mailbox:Arc::clone(&self.mailbox),id:self.id})
     }
     /// Best-effort mailbox headroom for adaptive batching/backpressure.
     /// This is NOT a reservation: other senders may fill the mailbox
@@ -672,7 +731,8 @@ impl<M: Send + 'static> ActorRef<M> {
     /// NOT imply terminal exit or release of handler CodeImage pins.
     pub fn is_paused(&self)->bool{
         let state=lock(&self.mailbox.state);
-        state.paused&&!state.running&&!state.scheduled&&!state.closed
+        state.paused&&state.external_work==0&&
+        !state.running&&!state.scheduled&&!state.closed
     }
     /// Stop new ingress but run all messages already queued before
     /// publishing the one-shot ExplicitClose event.
@@ -793,6 +853,7 @@ impl Runtime {
                 drain_requested: false,
                 pause_requested:false,
                 paused:false,
+                external_work:0,
                 pause_epoch:0,
                 exit_published: false,
                 draining: 0,
@@ -1005,6 +1066,56 @@ mod tests {
         assert!(matches!(group.resume_all(),Ok(2)));
         first_runtime.shutdown();
         second_runtime.shutdown();
+    }
+    #[test]
+    fn external_work_blocks_pause_safepoint_until_finished(){
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let actor=runtime.spawn(2,|_:u64,_|ActorDecision::Continue).unwrap();
+        let lease=actor.try_begin_external_work().unwrap();
+        assert_eq!(actor.status().external_work,1);
+        let pause=actor.request_pause_after_drain().unwrap();
+        assert!(!pause.is_quiescent());
+        assert!(!actor.is_paused());
+        assert_eq!(actor.try_begin_external_work().err(),
+            Some(ExternalWorkError::Closed));
+        drop(lease);
+        assert!(pause.is_quiescent());
+        assert_eq!(actor.status().external_work,0);
+        assert!(pause.resume());
+        assert!(actor.try_send(3).is_ok());
+        runtime.shutdown();
+    }
+    #[test]
+    fn terminal_actor_exit_is_delayed_until_external_native_work_finishes(){
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let actor=runtime.spawn(2,|_:u64,_|ActorDecision::Continue).unwrap();
+        let (watch,events)=mpsc::sync_channel(1);
+        actor.watch_exit(watch).unwrap();
+        let lease=actor.try_begin_external_work().unwrap();
+        assert!(actor.close());
+        assert!(!actor.is_quiescent());
+        assert!(events.try_recv().is_err());
+        drop(lease);
+        assert_eq!(events.recv_timeout(Duration::from_secs(2)).unwrap().reason,
+            StopReason::ExplicitClose);
+        assert!(actor.is_quiescent());
+        runtime.shutdown();
+    }
+    #[test]
+    fn external_work_lease_can_complete_after_actor_shutdown(){
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let actor=runtime.spawn(1,|_:u64,_|ActorDecision::Continue).unwrap();
+        let lease=actor.try_begin_external_work().unwrap();
+        let (watch,events)=mpsc::sync_channel(1);
+        actor.watch_exit(watch).unwrap();
+        runtime.shutdown();
+        assert!(!actor.is_quiescent());
+        assert_eq!(actor.try_begin_external_work().err(),
+            Some(ExternalWorkError::RuntimeStopped));
+        lease.complete();
+        assert_eq!(events.recv_timeout(Duration::from_secs(2)).unwrap().reason,
+            StopReason::ExplicitClose);
+        assert!(actor.is_quiescent());
     }
     #[test]
     fn pause_batch_preflights_duplicate_ids_without_freezing_any_actor(){
