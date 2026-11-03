@@ -1116,9 +1116,27 @@ fn verify_payload_tags(function:&FunctionMir)->Result<()>{
  // One entry per outgoing CFG edge. Two branches can carry distinct
  // facts, and both must participate in an eventual intersection.
  let mut outgoing=vec![Vec::<(usize,Facts)>::new();blocks];
+ // The old intersection scanned EVERY outgoing CFG edge for EVERY
+ // destination on EVERY fixed-point pass (quadratic in block count).
+ // SSA verification already guarantees that successors are in range;
+ // pre-index incoming predecessor blocks once instead.
+ let mut incoming_predecessors=vec![Vec::<usize>::new();blocks];
+ for (index,block) in function.blocks.iter().enumerate(){
+  match block.exit.as_ref().ok_or_else(||
+   Error("unterminated tagged CFG in payload verifier".into())
+  )?{
+   Exit::Return(_)=>{},
+   Exit::Jump(target)=>incoming_predecessors[target.0].push(index),
+   Exit::Branch{yes,no,..}=>{
+    incoming_predecessors[yes.0].push(index);
+    incoming_predecessors[no.0].push(index);
+   }
+  }
+ }
  let intersection=|dest:usize,edges:&[Vec<(usize,Facts)>]|->Facts{
-  let mut incoming=edges.iter().flat_map(|edges|edges.iter())
-   .filter(|(target,_)|*target==dest).map(|(_,facts)|facts);
+  let mut incoming=incoming_predecessors[dest].iter()
+   .filter_map(|&pred|edges[pred].iter()
+    .find(|(target,_)|*target==dest).map(|(_,facts)|facts));
   let Some(first)=incoming.next() else{return Facts::new()};
   let mut common=first.clone();
   for facts in incoming{
@@ -1395,6 +1413,29 @@ pub fn verify(function:&FunctionMir,signatures:&HashMap<String,Signature>)->Resu
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn tag_proof_propagates_through_long_diamond_chain_without_global_edge_scan(){
+  let mut source=String::from(
+   "fn main()->Option<i64>{let value:Option<i64>=Some(5);let n:i64=0;"
+  );
+  // Each diamond contributes two predecessor edges. Verification
+  // must preserve facts through all joins and keep the final extract
+  // guarded by the exact variant's branch.
+  for i in 0..24{
+   source.push_str(&format!(
+    "if n=={i}{{n+=1;}}else{{n+=2;}}"
+   ));
+  }
+  source.push_str(
+   "match value{Some(payload)=>{return Some(payload+n);},None=>{return None();}}}"
+  );
+  let ast=parse(&source).unwrap();
+  let functions=lower(&ast).unwrap();
+  let signatures=functions.iter().map(|f|(
+   f.name.clone(),f.signature.clone()
+  )).collect::<HashMap<_,_>>();
+  assert!(verify(&functions[0],&signatures).is_ok());
+ }
  #[test]
  fn sum_phi_inherits_tag_when_every_incoming_edge_proves_same_variant(){
   let sum=Sum::Option(Scalar::I64);
