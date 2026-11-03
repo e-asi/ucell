@@ -26,6 +26,13 @@ pub enum Value{
  I64(i64),U64(u64),Bool(bool),
  None,Some(Box<Value>),Ok(Box<Value>),Err(Box<Value>),
 }
+/// Selected payload of an explicit tagged value.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct VariantSlot<'a>{
+ pub tag:u8,
+ pub payload:Option<&'a ValueShape>,
+ pub payload_offset:Option<usize>,
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Layout{
  pub size:usize,
@@ -96,6 +103,67 @@ impl ValueShape{
    })
   }
   inner(self,0)
+ }
+ /// Resolve the exact payload shape and offset of one variant.
+ /// None is deliberately payload-less even if its Option storage
+ /// reserves inactive bytes to preserve a uniform fixed layout.
+ pub fn variant_slot(&self,variant:SumVariant)->Result<VariantSlot<'_>>{
+  let tag=self.tag_of(variant)?;
+  let child=match (self,variant){
+   (Self::Option(_),SumVariant::None)=>None,
+   (Self::Option(value),SumVariant::Some)=>Some(value.as_ref()),
+   (Self::Result(ok,_),SumVariant::Ok)=>Some(ok.as_ref()),
+   (Self::Result(_,err),SumVariant::Err)=>Some(err.as_ref()),
+   _=>return bad("variant does not belong to sum type"),
+  };
+  Ok(VariantSlot{
+   tag,payload:child,
+   payload_offset:if child.is_some(){self.layout()?.payload_offset}else{None},
+  })
+ }
+ /// Canonical, collision-free TEXT descriptor for this compiler-owned
+ /// layout profile. Do not treat the version string as an established
+ /// cross-image, cross-platform or C ABI contract.
+ pub fn descriptor(&self)->Result<String>{
+  fn name(shape:&ValueShape)->String{
+   match shape{
+    ValueShape::I64=>"i64".into(),
+    ValueShape::U64=>"u64".into(),
+    ValueShape::Bool=>"bool".into(),
+    ValueShape::Option(value)=>format!("Option<{}>",name(value)),
+    ValueShape::Result(ok,error)=>format!("Result<{},{}>",name(ok),name(error)),
+   }
+  }
+  let layout=self.layout()?;
+  Ok(format!(
+   "UCELL-INLINE-LE-v1:{}:size={}:align={}",
+   name(self),layout.size,layout.align
+  ))
+ }
+ /// Explicit LLVM allocation STORAGE type for this inline layout
+ /// on targets where i64 has 8-byte ABI alignment. It deliberately
+ /// uses byte-oriented or i64-array union payload storage, NOT an
+ /// LLVM variant payload value or an executable lowering recipe.
+ /// Any actual load/extract must still prove the variant tag.
+ pub fn llvm_storage_type(&self)->Result<String>{
+  let layout=self.layout()?;
+  match self{
+   Self::I64|Self::U64=>Ok("i64".into()),
+   Self::Bool=>Ok("i8".into()),
+   Self::Option(_)|Self::Result(_,_)=>{
+    let offset=layout.payload_offset
+     .ok_or(LayoutError("missing aggregate payload offset".into()))?;
+    let payload_bytes=layout.size.checked_sub(offset)
+     .ok_or(LayoutError("invalid aggregate offset".into()))?;
+    match layout.align{
+     8 if payload_bytes%8==0=>Ok(format!(
+      "{{ i8, [{} x i64] }}",payload_bytes/8
+     )),
+     1=>Ok(format!("{{ i8, [{} x i8] }}",payload_bytes)),
+     _=>bad("unsupported LLVM inline aggregate alignment"),
+    }
+   }
+  }
  }
  pub fn tag_of(&self,variant:SumVariant)->Result<u8>{
   match (self,variant){
