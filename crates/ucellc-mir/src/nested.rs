@@ -1081,6 +1081,70 @@ mod tests{
   functions.iter().map(|f|(f.name.clone(),f.signature.clone())).collect()
  }
  #[test]
+ fn captured_actor_state_return_uses_live_ssa_versions_on_each_branch(){
+  let program=parse(
+   "fn save(current:Option<Result<u64,bool>>,active:bool,     next:Option<Result<u64,bool>>)->Option<Result<u64,bool>>{     current=next; if active {return current;}     else{return Some(Err(false));}}"
+  ).unwrap();
+  let captures=HashMap::from([(
+   "save".to_owned(),vec!["current".to_owned(),"active".to_owned()]
+  )]);
+  let f=lower_with_captures(&program,&captures).unwrap()
+   .into_iter().next().unwrap();
+  assert_eq!(f.captures,vec![
+   ValueShape::Option(Box::new(ValueShape::Result(
+    Box::new(ValueShape::U64),Box::new(ValueShape::Bool)
+   ))),
+   ValueShape::Bool
+  ]);
+  let captured=f.blocks.iter().filter_map(|block|match &block.exit{
+   Some(Exit::ReturnCaptured{reply,values})=>Some((reply,values)),
+   _=>None,
+  }).collect::<Vec<_>>();
+  assert_eq!(captured.len(),2);
+  assert!(captured.iter().all(|(reply,values)|
+   reply.is_some()&&values.len()==2
+  ));
+  assert!(captured.iter().all(|(_,values)|values[0]!=f.parameters[0]));
+  let table=HashMap::from([(f.name.clone(),f.signature.clone())]);
+  verify(&f,&table).unwrap();
+ }
+ #[test]
+ fn forged_actor_capture_returns_are_rejected(){
+  let program=parse(
+   "fn update(value:Option<u64>)->Option<u64>{return value;}"
+  ).unwrap();
+  let captures=HashMap::from([(
+   "update".into(),vec!["value".into()]
+  )]);
+  let f=lower_with_captures(&program,&captures).unwrap().remove(0);
+  let table=HashMap::from([(f.name.clone(),f.signature.clone())]);
+  let mut corrupted=f.clone();
+  for block in &mut corrupted.blocks{
+   if let Some(Exit::ReturnCaptured{values,..})=&mut block.exit{
+    values.clear();
+   }
+  }
+  assert!(verify(&corrupted,&table).is_err());
+  let mut corrupted=f.clone();
+  corrupted.captures[0]=ValueShape::Bool;
+  assert!(verify(&corrupted,&table).is_err());
+  let mut corrupted=f.clone();
+  for block in &mut corrupted.blocks{
+   if let Some(Exit::ReturnCaptured{values,..})=&mut block.exit{
+    values[0]=Reg(usize::MAX);
+   }
+  }
+  assert!(verify(&corrupted,&table).is_err());
+  let duplicate=HashMap::from([(
+   "update".into(),vec!["value".into(),"value".into()]
+  )]);
+  assert!(lower_with_captures(&program,&duplicate).is_err());
+  let missing=HashMap::from([(
+   "update".into(),vec!["undeclared".into()]
+  )]);
+  assert!(lower_with_captures(&program,&missing).is_err());
+ }
+ #[test]
  fn recursive_constructor_pattern_and_cross_function_call_lower_to_typed_ssa(){
   let source=r#"
    fn choose(v:Option<Result<u64,bool>>)->Option<Result<u64,bool>>{
