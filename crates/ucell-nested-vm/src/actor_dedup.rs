@@ -164,3 +164,154 @@ impl DeduplicatedInbox{
  pub fn tracked(&self)->usize{lock(&self.index).entries.len()}
  pub fn inbox(&self)->&ActorInbox{&self.inbox}
 }
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use std::thread;
+ use ucell_code_lifetime::CodeImage;
+ use ucellc_mir::sum_layout::Value;
+ use ucellc_parser::parse;
+ use ucell_scheduler::Scheduler;
+ use ucell_schema::Value as WireValue;
+ fn setup(capacity:usize,retention:Duration)->(
+  Scheduler,Arc<CodeImage>,DeduplicatedInbox
+ ){
+  let program=parse(
+   "actor Counter{state{@id(1) count:u64=0} \
+    on @id(1) Add(value:u64)->u64{state.count+=value;return state.count;} \
+    on @id(2) Read()->u64{return state.count;}}"
+  ).unwrap();
+  let plan=Arc::new(crate::actor::ActorPlan::compile(
+   &program,"Counter",1
+  ).unwrap());
+  let code=Arc::new(CodeImage::new(1,[7;32],1,()));
+  let store=Arc::new(crate::actor::ActorStore::new_pinned(
+   &plan,&plan.contract().state_initial,0,Arc::clone(&code)
+  ).unwrap());
+  let scheduler=Scheduler::new(2,4);
+  let inbox=Arc::new(ActorInbox::new(
+   Arc::clone(&plan),store,scheduler.handle(),16
+  ));
+  let dedup=DeduplicatedInbox::new(
+   inbox,Arc::clone(&plan.contract),capacity,retention
+  ).unwrap();
+  (scheduler,code,dedup)
+ }
+ fn call(id:u128,handler_id:u32,args:Vec<Value>,
+  code:&Arc<CodeImage>)->QueuedCall{
+  QueuedCall{
+   request_id:id,handler_id,arguments:args,code:Arc::clone(code),
+   deadline:None,
+  }
+ }
+ fn receipt(inbox:&DeduplicatedInbox)->Receipt{
+  let until=Instant::now()+Duration::from_secs(5);
+  loop{
+   if let Some(result)=inbox.pump(&[]){return result;}
+   assert!(Instant::now()<until,"dedup test Actor did not complete");
+   thread::yield_now();
+  }
+ }
+ #[test]
+ fn retries_merge_while_pending_then_replay_committed_reply(){
+  let (mut scheduler,code,dedup)=setup(8,Duration::from_secs(30));
+  let original=call(11,1,vec![Value::U64(5)],&code);
+  assert_eq!(dedup.submit(original).unwrap(),Admit::Queued);
+  assert_eq!(dedup.submit(call(11,1,vec![Value::U64(5)],&code)).unwrap(),
+   Admit::Duplicate(Duplicate::Pending));
+  assert_eq!(dedup.inbox().len(),1);
+  let result=receipt(&dedup);
+  assert_eq!(result.request_id,11);
+  assert_eq!(result.result,Ok(WireValue::U64(5)));
+  assert_eq!(dedup.submit(call(11,1,vec![Value::U64(5)],&code)).unwrap(),
+   Admit::Duplicate(Duplicate::Replayed(result.clone())));
+  assert_eq!(dedup.lookup(11),Some(Duplicate::Replayed(result)));
+  assert_eq!(dedup.inbox().len(),0);
+  scheduler.shutdown();
+ }
+ #[test]
+ fn conflict_does_not_evict_original_or_mutate_its_arguments(){
+  let (mut scheduler,code,dedup)=setup(8,Duration::from_secs(30));
+  dedup.submit(call(12,1,vec![Value::U64(9)],&code)).unwrap();
+  for altered in [
+   call(12,1,vec![Value::U64(10)],&code),
+   call(12,2,vec![],&code),
+  ]{
+   match dedup.submit(altered){
+    Err(AdmissionError::Conflict(original))=>assert_eq!(original.request_id,12),
+    other=>panic!("expected conflicting duplicate, got {other:?}"),
+   }
+  }
+  assert_eq!(dedup.inbox().len(),1);
+  assert_eq!(receipt(&dedup).result,Ok(WireValue::U64(9)));
+  scheduler.shutdown();
+ }
+ #[test]
+ fn bounded_capacity_never_evicts_pending_and_preserves_rejected_calls(){
+  let (mut scheduler,code,dedup)=setup(1,Duration::from_secs(30));
+  assert_eq!(dedup.submit(call(1,1,vec![Value::U64(1)],&code)).unwrap(),
+   Admit::Queued);
+  let err=dedup.submit(call(2,1,vec![Value::U64(2)],&code)).unwrap_err();
+  match err{
+   AdmissionError::Capacity(original)=>{
+    assert_eq!(original.request_id,2);
+    assert_eq!(original.arguments,vec![Value::U64(2)]);
+   }
+   _=>panic!("unexpected rejection"),
+  }
+  assert_eq!(dedup.tracked(),1);
+  assert_eq!(receipt(&dedup).result,Ok(WireValue::U64(1)));
+  assert_eq!(dedup.tracked(),1);
+  assert_eq!(dedup.sweep(),0);
+  scheduler.shutdown();
+ }
+ #[test]
+ fn completed_results_expire_but_expired_pending_requests_are_not_evicted(){
+  let (mut scheduler,code,dedup)=setup(1,Duration::from_millis(1));
+  dedup.submit(call(7,1,vec![Value::U64(3)],&code)).unwrap();
+  thread::sleep(Duration::from_millis(3));
+  assert_eq!(dedup.lookup(7),Some(Duplicate::Pending));
+  assert_eq!(dedup.tracked(),1);
+  receipt(&dedup);
+  thread::sleep(Duration::from_millis(3));
+  assert_eq!(dedup.sweep(),1);
+  assert_eq!(dedup.lookup(7),None);
+  scheduler.shutdown();
+ }
+ #[test]
+ fn close_returns_original_queued_requests_and_releases_only_their_ids(){
+  let (mut scheduler,code,dedup)=setup(4,Duration::from_secs(30));
+  dedup.submit(call(31,1,vec![Value::U64(5)],&code)).unwrap();
+  dedup.submit(call(32,2,vec![],&code)).unwrap();
+  let old=dedup.close_and_take_pending();
+  assert_eq!(old.len(),2);
+  assert_eq!(old[0].request_id,31);
+  assert_eq!(old[1].request_id,32);
+  assert_eq!(dedup.lookup(31),None);
+  assert_eq!(dedup.lookup(32),None);
+  scheduler.shutdown();
+ }
+ #[test]
+ fn concurrent_same_id_submit_can_only_enqueue_one_handler(){
+  let (mut scheduler,code,dedup)=setup(8,Duration::from_secs(30));
+  let dedup=Arc::new(dedup);
+  let mut joins=Vec::new();
+  for _ in 0..16{
+   let shared=Arc::clone(&dedup);
+   let image=Arc::clone(&code);
+   joins.push(thread::spawn(move||
+    shared.submit(call(987,1,vec![Value::U64(42)],&image))
+   ));
+  }
+  let decisions=joins.into_iter().map(|j|j.join().unwrap().unwrap())
+   .collect::<Vec<_>>();
+  assert_eq!(decisions.iter().filter(|r|**r==Admit::Queued).count(),1);
+  assert!(decisions.iter().all(|r|matches!(
+   r,Admit::Queued|Admit::Duplicate(Duplicate::Pending)
+  )));
+  assert_eq!(dedup.inbox().len(),1);
+  assert_eq!(receipt(&dedup).result,Ok(WireValue::U64(42)));
+  scheduler.shutdown();
+ }
+}
