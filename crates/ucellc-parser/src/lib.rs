@@ -49,7 +49,7 @@ pub enum Statement{
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Pattern{
- Wildcard,Bool(bool),Integer(i64),
+ Wildcard,Bool(bool),Integer(i64),UnsignedInteger(u64),
  /// Shallow Option/Result pattern. A payload binds an immutable scalar.
  Variant{name:String,binding:Option<String>},
 }
@@ -234,13 +234,24 @@ impl Parser{
    return Ok(Pattern::Variant{name,binding});
   }
   let negative=self.eat("-");
-  if let Kind::Integer(value)=self.current().kind{
-   self.advance();
-   let literal=if negative{value.checked_neg().ok_or_else(||
-    Diagnostic{span:self.current().span.clone(),message:"pattern integer overflow".into()}
-   )?}else{value};
-   Ok(Pattern::Integer(literal))
-  }else{self.fail("expected literal bool/integer or _ pattern")}
+  match self.current().kind{
+   Kind::Integer(value)=>{
+    self.advance();
+    let literal=if negative{value.checked_neg().ok_or_else(||
+     Diagnostic{span:self.current().span.clone(),message:"pattern integer overflow".into()}
+    )?}else{value};
+    Ok(Pattern::Integer(literal))
+   }
+   Kind::UnsignedInteger(value)=>{
+    self.advance();
+    if negative{
+     if value==i64::MAX as u64+1{
+      Ok(Pattern::Integer(i64::MIN))
+     }else{self.fail("negative pattern overflows i64")}
+    }else{Ok(Pattern::UnsignedInteger(value))}
+   }
+   _=>self.fail("expected literal bool/integer or _ pattern"),
+  }
  }
  fn match_statement(&mut self)->Result<Statement,Diagnostic>{
   let scrutinee=self.expression(0)?;
@@ -296,7 +307,15 @@ impl Parser{
   }else if self.eat("&"){
    Expr::Unary{operator:"&".into(),operand:Box::new(self.expression(25)?)}
   }else if self.eat("-"){
-   Expr::Unary{operator:"-".into(),operand:Box::new(self.expression(25)?)}
+   // Only i64::MIN has a decimal magnitude beyond i64::MAX that
+   // is representable after applying a leading minus.
+   if matches!(self.current().kind,Kind::UnsignedInteger(n)
+      if n==i64::MAX as u64+1){
+    self.advance();
+    Expr::Integer(i64::MIN)
+   }else{
+    Expr::Unary{operator:"-".into(),operand:Box::new(self.expression(25)?)}
+   }
   }else if self.eat("!"){
    Expr::Unary{operator:"!".into(),operand:Box::new(self.expression(25)?)}
   }else if self.eat("("){
@@ -511,6 +530,25 @@ mod tests{
   assert!(parse("actor Same {} fn Same() {}").is_err());
   let parsed=parse("fn a() {} actor A {} fn b() {}").unwrap();
   assert_eq!(parsed.items.len(),3);
+ }
+ #[test]
+ fn large_u64_match_patterns_and_i64_minimum_are_parsed_exactly(){
+  let ast=parse(
+   "fn main(x:u64)->u64{match x{18446744073709551615=>{return 1;},_=>{return 2;}}}"
+  ).unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!("function");};
+  let Statement::Match{arms,..}=&f.body[0] else{panic!("match");};
+  assert_eq!(arms[0].pattern,Pattern::UnsignedInteger(u64::MAX));
+  let signed=parse("fn main()->i64{return -9223372036854775808;}").unwrap();
+  let Item::Function(f)=&signed.items[0] else{panic!("function");};
+  assert!(matches!(f.body[0],Statement::Return(Some(Expr::Integer(i64::MIN)))));
+  assert!(parse("fn main()->i64{return -18446744073709551615;}").is_ok());
+  // Parsing a negative u64 magnitude is syntactically possible;
+  // semantic checking and lowering must reject its signed type.
+  let pattern=parse("fn main(x:i64)->i64{match x{-9223372036854775808=>{return 1;},_=>{return 0;}}}").unwrap();
+  let Item::Function(f)=&pattern.items[0] else{panic!("function");};
+  let Statement::Match{arms,..}=&f.body[0] else{panic!("match");};
+  assert_eq!(arms[0].pattern,Pattern::Integer(i64::MIN));
  }
  #[test]
  fn large_u64_literal_is_preserved_in_ast_without_signed_truncation(){
