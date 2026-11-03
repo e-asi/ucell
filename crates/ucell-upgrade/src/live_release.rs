@@ -115,6 +115,7 @@ impl<'a,M:Send+'static> PausedReleaseSession<'a,M>{
         // Reserve the ONE process-local writer BEFORE freezing any
         // Actor. Failed admission drops the permit automatically.
         let publication=coordinator.acquire_publication()?;
+        coordinator.verify_preflight_publication(&publication)?;
         let actors=entries.iter().map(|(actor,_)|*actor)
             .collect::<Vec<_>>();
         let pauses=ActorPauseBatch::acquire(&actors)?;
@@ -608,6 +609,32 @@ mod tests{
         assert!(matches!(group.resume_all(),Ok(1)));
         drop(registry.activate(2).unwrap());
         assert_eq!(registry.active_ticket().0,2);
+        runtime.shutdown();
+    }
+    #[test]
+    fn stale_preflight_fails_before_freezing_actor_and_releases_writer_permit(){
+        let registry=Arc::new(CodeRegistry::new(image(1),3).unwrap());
+        let manager=coordinator(Arc::clone(&registry));
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let actor=runtime.spawn(3,|_:u64,_|ActorDecision::Continue).unwrap();
+        let state=cell();
+        // A separate coordinator published after our preflight but
+        // before we acquired an exclusive writer permit.
+        drop(registry.activate(1).unwrap()); // ABA: same image, new epoch
+        assert!(matches!(
+            PausedReleaseSession::begin(
+                &manager,&[(&actor,&state)],schema(2),4096
+            ),Err(LiveReleaseError::Upgrade(UpgradeError::ConcurrentActivation))
+        ));
+        assert!(!actor.status().pause_requested);
+        assert_eq!(state.version(),1);
+        assert_eq!(registry.active_ticket(),(1,1));
+        // Rejection MUST drop the writer permit; it must not block the
+        // control plane's next external publication.
+        drop(registry.activate(1).unwrap());
+        assert_eq!(registry.active_ticket(),(1,2));
+        assert!(actor.try_send(5).is_ok());
+        manager.cancel_prepared().unwrap();
         runtime.shutdown();
     }
     #[test]
