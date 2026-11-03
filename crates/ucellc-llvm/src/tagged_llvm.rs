@@ -492,6 +492,43 @@ mod tests{
  use super::*;
  use ucellc_parser::parse;
  #[test]
+ fn nested_cer_constant_emits_exact_private_llvm_byte_globals(){
+  use ucellc_parser::{Item,Statement};
+  let program=parse(
+   "fn main()->Option<Result<u64,bool>>{return Some(Ok(18446744073709551615));}"
+  ).unwrap();
+  let Item::Function(main)=&program.items[0] else{panic!("expected function");};
+  let Statement::Return(Some(expr))=&main.body[0] else{panic!("return");};
+  let ir=emit_inline_constant("payload",main.output.as_ref().unwrap(),expr).unwrap();
+  assert!(ir.contains(
+   "@ucell_payload_inline_data = private unnamed_addr constant [24 x i8]"
+  ),"{ir}");
+  assert!(ir.contains("align 8"),"{ir}");
+  assert!(ir.contains("i8 1"),"{ir}");
+  assert!(ir.contains("i8 255"),"{ir}");
+  assert!(ir.contains("@ucell_payload_inline_type = private unnamed_addr constant"),"{ir}");
+  assert!(!ir.contains("inttoptr"),"{ir}");
+  assert!(!ir.contains("bitcast"),"{ir}");
+ }
+ #[test]
+ fn native_inline_constant_rejects_dynamic_values_and_wrong_shapes(){
+  use ucellc_parser::{Item,Statement};
+  for source in [
+   "fn main()->Option<Result<u64,bool>>{return Some(Ok(false));}",
+   "fn main()->Option<i64>{return Some(unknown);}",
+   "fn main()->Option<i64>{return Some(3+4);}",
+  ]{
+   let parsed=parse(source).unwrap();
+   let Item::Function(f)=&parsed.items[0] else{panic!("function");};
+   let Statement::Return(Some(expr))=&f.body[0] else{panic!("return");};
+   assert!(emit_inline_constant("payload",f.output.as_ref().unwrap(),expr).is_err());
+  }
+  let parsed=parse("fn main()->Option<i64>{return Some(1);}").unwrap();
+  let Item::Function(f)=&parsed.items[0] else{panic!("function");};
+  let Statement::Return(Some(expr))=&f.body[0] else{panic!("return");};
+  assert!(emit_inline_constant("unsafe$name",f.output.as_ref().unwrap(),expr).is_err());
+ }
+ #[test]
  fn contextual_sum_constructors_reach_monomorphized_native_calls(){
   let source=
    "fn forward<T>(x:Option<T>)->Option<T>{return x;} \
