@@ -1,0 +1,352 @@
+//! Executable LLVM AOT for bounded, dynamically constructed recursive
+//! Option/Result values. A private intra-image [N x i8] value ABI is
+//! used; it is NOT stable for FFI, reload across CodeImages or C calls.
+//! Each checked extract dynamically proves the selected variant before
+//! reading any payload bytes. Unsupported nested sizes fail closed.
+use std::collections::HashMap;
+use ucellc_mir::nested::{self,Function,Signature,Op,Exit,Reg,Block};
+use ucellc_mir::sum_layout::{ValueShape,Value,SumVariant};
+use ucellc_parser::Program;
+use super::{CodegenError,Result,fail,symbol};
+const MAX_NATIVE_INLINE_SIZE:usize=256;
+fn size(shape:&ValueShape)->Result<usize>{
+ let size=shape.layout().map_err(|e|CodegenError(e.0))?.size;
+ if size>MAX_NATIVE_INLINE_SIZE{
+  return fail("recursive native inline type exceeds 256-byte codegen limit");
+ }
+ Ok(size)
+}
+fn ty(shape:&ValueShape)->Result<String>{
+ Ok(match shape{
+  ValueShape::I64|ValueShape::U64=>"i64".into(),
+  ValueShape::Bool=>"i1".into(),
+  ValueShape::Option(_)|ValueShape::Result(_,_)=>format!("[{} x i8]",size(shape)?),
+ })
+}
+fn reg(r:Reg)->String{format!("%r{}",r.0)}
+struct Writer{
+ lines:Vec<String>,next:usize,current_label:String,
+ tails:HashMap<usize,String>,
+}
+impl Writer{
+ fn new()->Self{Self{
+  lines:Vec::new(),next:0,current_label:String::new(),
+  tails:HashMap::new(),
+ }}
+ fn line(&mut self,text:impl Into<String>){
+  self.lines.push(format!("  {}",text.into()));
+ }
+ fn label(&mut self,text:impl Into<String>){
+  let text=text.into();self.current_label=text.clone();
+  self.lines.push(format!("{text}:"));
+ }
+ fn temp(&mut self)->String{
+  let id=self.next;self.next+=1;
+  format!("%ntmp{id}")
+ }
+ fn check_false_traps(&mut self,condition:&str){
+  let id=self.next;self.next+=1;
+  self.line(format!("br i1 {condition}, label %nestedok{id}, label %nestedtrap{id}"));
+  self.label(format!("nestedtrap{id}"));
+  self.line("call void @llvm.trap()");
+  self.line("unreachable");
+  self.label(format!("nestedok{id}"));
+ }
+ fn tag(&mut self,shape:&ValueShape,source:Reg)->Result<String>{
+  let aggregate=ty(shape)?;
+  let tag=self.temp();
+  self.line(format!("{tag} = extractvalue {aggregate} {}, 0",reg(source)));
+  let valid=self.temp();
+  self.line(format!("{valid} = icmp ule i8 {tag}, 1"));
+  self.check_false_traps(&valid);
+  Ok(tag)
+ }
+ fn make(&mut self,shape:&ValueShape,dest:Reg,variant:SumVariant,
+  payload:Option<Reg>,kinds:&[ValueShape])->Result<()>{
+  let slot=shape.variant_slot(variant).map_err(|e|CodegenError(e.0))?;
+  let aggregate=ty(shape)?;
+  let first=if payload.is_some(){self.temp()}else{reg(dest)};
+  self.line(format!(
+   "{first} = insertvalue {aggregate} zeroinitializer, i8 {}, 0",slot.tag
+  ));
+  let Some(child)=slot.payload else{return Ok(());};
+  let payload=payload.ok_or_else(||CodegenError("missing native nested payload".into()))?;
+  if kinds.get(payload.0)!=Some(child){
+   return fail("native recursive constructor payload shape mismatch");
+  }
+  let offset=slot.payload_offset.ok_or_else(||
+   CodegenError("native recursive constructor has no payload offset".into())
+  )?;
+  let bytes=size(child)?;
+  let mut aggregate_value=first;
+  for byte in 0..bytes{
+   let encoded=match child{
+    ValueShape::I64|ValueShape::U64=>{
+     let part=if byte==0{reg(payload)}else{
+      let shifted=self.temp();
+      self.line(format!(
+       "{shifted} = lshr i64 {}, {}",reg(payload),byte*8
+      ));
+      shifted
+     };
+     let narrow=self.temp();
+     self.line(format!("{narrow} = trunc i64 {part} to i8"));
+     narrow
+    }
+    ValueShape::Bool=>{
+     let narrow=self.temp();
+     self.line(format!("{narrow} = zext i1 {} to i8",reg(payload)));
+     narrow
+    }
+    ValueShape::Option(_)|ValueShape::Result(_,_)=>{
+     let narrow=self.temp();
+     self.line(format!(
+      "{narrow} = extractvalue {} {}, {byte}",
+      ty(child)?,reg(payload)
+     ));
+     narrow
+    }
+   };
+   let target=if byte+1==bytes{reg(dest)}else{self.temp()};
+   self.line(format!(
+    "{target} = insertvalue {aggregate} {aggregate_value}, i8 {encoded}, {}",
+    offset+byte
+   ));
+   aggregate_value=target;
+  }
+  Ok(())
+ }
+ fn extract(&mut self,shape:&ValueShape,dest:Reg,source:Reg,
+  variant:SumVariant,kinds:&[ValueShape])->Result<()>{
+  let slot=shape.variant_slot(variant).map_err(|e|CodegenError(e.0))?;
+  let child=slot.payload.ok_or_else(||
+   CodegenError("cannot extract payload from None".into())
+  )?;
+  if kinds.get(dest.0)!=Some(child){
+   return fail("nested extraction target has the wrong type");
+  }
+  let tag=self.tag(shape,source)?;
+  let selected=self.temp();
+  self.line(format!("{selected} = icmp eq i8 {tag}, {}",slot.tag));
+  self.check_false_traps(&selected);
+  let offset=slot.payload_offset.ok_or_else(||
+   CodegenError("nested extraction has no offset".into())
+  )?;
+  let outer=ty(shape)?;
+  match child{
+   ValueShape::I64|ValueShape::U64=>{
+    let mut combined="0".to_string();
+    for byte in 0..8{
+     let raw=self.temp();
+     self.line(format!(
+      "{raw} = extractvalue {outer} {}, {}",reg(source),offset+byte
+     ));
+     let wide=self.temp();
+     self.line(format!("{wide} = zext i8 {raw} to i64"));
+     let part=if byte==0{wide}else{
+      let shifted=self.temp();
+      self.line(format!("{shifted} = shl i64 {wide}, {}",byte*8));
+      shifted
+     };
+     let output=if byte==7{reg(dest)}else{self.temp()};
+     self.line(format!("{output} = or i64 {combined}, {part}"));
+     combined=output;
+    }
+   }
+   ValueShape::Bool=>{
+    let raw=self.temp();
+    self.line(format!(
+     "{raw} = extractvalue {outer} {}, {offset}",reg(source)
+    ));
+    let valid=self.temp();
+    self.line(format!("{valid} = icmp ule i8 {raw}, 1"));
+    self.check_false_traps(&valid);
+    self.line(format!("{} = icmp eq i8 {raw}, 1",reg(dest)));
+   }
+   ValueShape::Option(_)|ValueShape::Result(_,_)=>{
+    let inner=ty(child)?;
+    let length=size(child)?;
+    let mut combined="zeroinitializer".to_string();
+    for byte in 0..length{
+     let part=self.temp();
+     self.line(format!(
+      "{part} = extractvalue {outer} {}, {}",reg(source),offset+byte
+     ));
+     let output=if byte+1==length{reg(dest)}else{self.temp()};
+     self.line(format!(
+      "{output} = insertvalue {inner} {combined}, i8 {part}, {byte}"
+     ));
+     combined=output;
+    }
+   }
+  }
+  Ok(())
+ }
+ fn operation(&mut self,f:&Function,op:&Op,all:&HashMap<String,Signature>)
+ ->Result<()>{
+  let kind=|r:Reg|f.kinds.get(r.0).ok_or_else(||
+   CodegenError("nested LLVM missing register type".into())
+  );
+  match op{
+   Op::Const{dest,value}=>{
+    match value{
+     Value::I64(n)=>self.line(format!(
+      "{} = add i64 0, {n}",reg(*dest)
+     )),
+     Value::U64(n)=>self.line(format!(
+      "{} = add i64 0, {n}",reg(*dest)
+     )),
+     Value::Bool(n)=>self.line(format!(
+      "{} = icmp eq i1 {}, true",reg(*dest),n
+     )),
+     _=>return fail("native nested Const expects scalar value"),
+    }
+   }
+   Op::Make{dest,variant,payload}=>{
+    self.make(kind(*dest)?,*dest,*variant,*payload,&f.kinds)?;
+   }
+   Op::Test{dest,source,variant}=>{
+    let shape=kind(*source)?;
+    let tag=self.tag(shape,*source)?;
+    let tag_value=shape.variant_slot(*variant)
+     .map_err(|e|CodegenError(e.0))?.tag;
+    self.line(format!(
+     "{} = icmp eq i8 {tag}, {tag_value}",reg(*dest)
+    ));
+   }
+   Op::Extract{dest,source,variant}=>{
+    self.extract(kind(*source)?,*dest,*source,*variant,&f.kinds)?;
+   }
+   Op::Equal{dest,left,right}=>{
+    let lhs=ty(kind(*left)?)?;
+    self.line(format!(
+     "{} = icmp eq {lhs} {}, {}",reg(*dest),reg(*left),reg(*right)
+    ));
+   }
+   Op::Call{dest,name,args}|Op::CallUnit{name,args}=>{
+    let sig=all.get(name).ok_or_else(||
+     CodegenError("missing native recursive call signature".into())
+    )?;
+    let args=args.iter().zip(&sig.parameters).map(|(arg,kind)|
+     Ok(format!("{} {}",ty(kind)?,reg(*arg)))
+    ).collect::<Result<Vec<_>>>()?.join(", ");
+    let name=symbol(name)?;
+    if let Op::Call{dest,..}=op{
+     let output=ty(kind(*dest)?)?;
+     self.line(format!("{} = call {output} @{name}({args})",reg(*dest)));
+    }else{self.line(format!("call void @{name}({args})"));}
+   }
+   Op::Phi{dest,sources}=>{
+    let incoming=sources.iter().map(|(pred,r)|format!(
+     "[ {}, %__nested_tail_{}__ ]",reg(*r),pred.0
+    )).collect::<Vec<_>>().join(", ");
+    self.line(format!(
+     "{} = phi {} {incoming}",reg(*dest),ty(kind(*dest)?)?
+    ));
+   }
+  }
+  Ok(())
+ }
+ fn function(&mut self,f:&Function,all:&HashMap<String,Signature>)
+ ->Result<String>{
+  self.lines.clear();self.next=0;self.tails.clear();
+  let name=symbol(&f.name)?;
+  let output=match &f.signature.result{
+   Some(value)=>ty(value)?,None=>"void".into()
+  };
+  let args=f.signature.parameters.iter().zip(&f.parameters)
+   .map(|(k,r)|Ok(format!("{} {}",ty(k)?,reg(*r))))
+   .collect::<Result<Vec<_>>>()?.join(", ");
+  self.lines.push(format!("define {output} @{name}({args}) {{"));
+  for (i,block) in f.blocks.iter().enumerate(){
+   self.label(format!("bb{i}"));
+   for op in &block.operations{self.operation(f,op,all)?;}
+   self.tails.insert(i,self.current_label.clone());
+   match block.exit.as_ref().ok_or_else(||
+    CodegenError("nested LLVM block has no terminator".into())
+   )?{
+    Exit::Return(r)=>self.line(format!(
+     "ret {} {}",ty(&f.kinds[r.0])?,reg(*r)
+    )),
+    Exit::ReturnUnit=>self.line("ret void"),
+    Exit::Jump(b)=>self.line(format!("br label %bb{}",b.0)),
+    Exit::Branch{condition,yes,no}=>self.line(format!(
+     "br i1 {}, label %bb{}, label %bb{}",reg(*condition),yes.0,no.0
+    )),
+    Exit::Trap=>{
+     self.line("call void @llvm.trap()");
+     self.line("unreachable");
+    }
+   }
+  }
+  self.lines.push("}".into());
+  let mut content=self.lines.join("\n");
+  for (block,tail) in &self.tails{
+   content=content.replace(&format!("__nested_tail_{block}__"),tail);
+  }
+  if content.contains("__nested_tail_"){
+   return fail("unresolved native nested phi predecessor label");
+  }
+  Ok(content)
+ }
+}
+pub fn emit_ir(program:&Program)->Result<String>{
+ let functions=nested::lower(program).map_err(|e|CodegenError(e.0))?;
+ let mut all=HashMap::new();
+ for f in &functions{
+  symbol(&f.name)?;
+  for k in f.kinds.iter().chain(f.signature.parameters.iter())
+   .chain(f.signature.result.iter()){
+   size(k)?;
+  }
+  all.insert(f.name.clone(),f.signature.clone());
+ }
+ let main=functions.iter().find(|f|f.name=="main").ok_or_else(||
+  CodegenError("nested program has no main".into())
+ )?;
+ if !main.parameters.is_empty(){
+  return fail("nested main must not accept parameters");
+ }
+ let mut out=vec![
+  "; ucell recursive tagged value AOT, private intra-image byte-array ABI".into(),
+  "declare void @llvm.trap()".into(),
+ ];
+ for f in &functions{
+  out.push(Writer::new().function(f,&all)?);
+ }
+ out.push("define i32 @main() {".into());
+ out.push("entry:".into());
+ match &main.signature.result{
+  None=>{
+   out.push("  call void @ucell_main()".into());
+   out.push("  ret i32 0".into());
+  }
+  Some(ValueShape::Bool)=>{
+   out.push("  %exit = call i1 @ucell_main()".into());
+   out.push("  %status = zext i1 %exit to i32".into());
+   out.push("  ret i32 %status".into());
+  }
+  Some(ValueShape::I64|ValueShape::U64)=>{
+   out.push("  %exit = call i64 @ucell_main()".into());
+   out.push("  %status = trunc i64 %exit to i32".into());
+   out.push("  ret i32 %status".into());
+  }
+  Some(shape @ (ValueShape::Option(_)|ValueShape::Result(_,_)))=>{
+   let result=ty(shape)?;
+   out.push(format!("  %exit = call {result} @ucell_main()"));
+   out.push(format!("  %exittag = extractvalue {result} %exit, 0"));
+   out.push("  %valid = icmp ule i8 %exittag, 1".into());
+   out.push("  br i1 %valid, label %exit_ok, label %exit_bad".into());
+   out.push("exit_bad:".into());
+   out.push("  call void @llvm.trap()".into());
+   out.push("  unreachable".into());
+   out.push("exit_ok:".into());
+   let ok=if matches!(shape,ValueShape::Option(_)){1}else{0};
+   out.push(format!("  %success = icmp eq i8 %exittag, {ok}"));
+   out.push("  %status = select i1 %success, i32 0, i32 1".into());
+   out.push("  ret i32 %status".into());
+  }
+ }
+ out.push("}".into());
+ Ok(out.join("\n")+"\n")
+}
