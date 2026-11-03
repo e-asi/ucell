@@ -22,6 +22,7 @@ pub type NativeEntrypoint=unsafe extern "C" fn(*mut u8,*mut u32)->i32;
 const STATUS_OFFSET:usize=16;
 const PC_OFFSET:usize=8;
 const PREDECESSOR_OFFSET:usize=12;
+const SCHEMA_OFFSET:usize=20;
 const VERSION_OFFSET:usize=24;
 const IMAGE_OFFSET:usize=32;
 const FINGERPRINT_OFFSET:usize=64;
@@ -72,6 +73,7 @@ impl NativeFrame{
   put_u32(&mut bytes,PC_OFFSET,1);
   put_u32(&mut bytes,PREDECESSOR_OFFSET,u32::MAX);
   put_u32(&mut bytes,STATUS_OFFSET,0);
+  put_u32(&mut bytes,SCHEMA_OFFSET,code.state_schema);
   bytes[VERSION_OFFSET..VERSION_OFFSET+8]
    .copy_from_slice(&code.version.to_le_bytes());
   bytes[IMAGE_OFFSET..IMAGE_OFFSET+32].copy_from_slice(&code.release_id);
@@ -99,6 +101,7 @@ impl NativeFrame{
   let data=&self.bytes;
   if data.len()!=self.layout.size||
      data[0..8]!=FRAME_MAGIC.to_le_bytes()||
+     data[SCHEMA_OFFSET..SCHEMA_OFFSET+4]!=self.code.state_schema.to_le_bytes()||
      data[VERSION_OFFSET..VERSION_OFFSET+8]!=self.code.version.to_le_bytes()||
      data[IMAGE_OFFSET..IMAGE_OFFSET+32]!=self.code.release_id||
      data[FINGERPRINT_OFFSET..FINGERPRINT_OFFSET+32]!=self.layout.fingerprint{
