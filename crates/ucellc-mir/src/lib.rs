@@ -183,6 +183,10 @@ impl Builder{
     let dest=self.reg(ValueType::I64);
     self.emit(Instruction::ConstantI64{dest,value:*value});Ok(dest)
    }
+   Expr::UnsignedInteger(value)=>{
+    let dest=self.reg(ValueType::U64);
+    self.emit(Instruction::ConstantU64{dest,value:*value});Ok(dest)
+   }
    Expr::Boolean(value)=>{
     let dest=self.reg(ValueType::Bool);
     self.emit(Instruction::ConstantBool{dest,value:*value});Ok(dest)
