@@ -930,9 +930,17 @@ pub fn lower(program:&Program)->Result<Vec<FunctionMir>>{
  // The Tagged MIR frontend consumes concrete functions only.
  // Expand reachable generic calls first, including shallow Option<T>
  // / Result<T,E> signatures, then validate their native ABI.
- let specialized=super::monomorphize::specialize(program)
-  .map_err(|e|Error(format!("generic specialization: {}",e.0)))?;
- let program=&specialized;
+ let has_templates=program.items.iter().any(|item|matches!(item,
+  Item::Function(f) if !f.type_params.is_empty()
+ ));
+ // CLI/project entrypoints already specialize before reaching MIR.
+ // Re-specializing a concrete image would incorrectly reject the
+ // reserved __ucell_mono_* names emitted by that first pass.
+ let specialized=if has_templates{
+  Some(super::monomorphize::specialize(program)
+   .map_err(|e|Error(format!("generic specialization: {}",e.0)))?)
+ }else{None};
+ let program=specialized.as_ref().unwrap_or(program);
  let sigs=signatures(program)?;
  let mut result=Vec::new();
  for item in &program.items{
@@ -1583,6 +1591,20 @@ mod tests{
   assert!(lower(&parse(
    "fn main()->Result<i64,bool>{return Ok(18446744073709551615);}"
   ).unwrap()).is_err());
+ }
+ #[test]
+ fn tagged_mir_accepts_generics_already_expanded_by_cli(){
+  let ast=parse(
+   "fn boxed<T>(x:T)->Option<T>{return Some(x);} \
+    fn main()->Option<u64>{return boxed(7);}"
+  ).unwrap();
+  let expanded=super::monomorphize::specialize(&ast).unwrap();
+  assert!(expanded.items.iter().any(|item|matches!(item,
+   Item::Function(f) if f.name=="__ucell_mono_boxed__u64"
+  )));
+  let direct=lower(&ast).unwrap();
+  let from_cli=lower(&expanded).unwrap();
+  assert_eq!(direct,from_cli);
  }
  #[test]
  fn generic_option_and_result_functions_are_lowered_into_concrete_tagged_mir(){
