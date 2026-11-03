@@ -6,6 +6,8 @@ use ucell_code_lifetime::{CodeImage, CodeRegistry, RegistryError};
 use ucell_runtime::ActorPause;
 mod live_release;
 pub use live_release::{LiveReleaseError,PausedReleaseSession};
+mod actor_route;
+pub use actor_route::{VersionedActorRoute,ActorRouteError};
 use ucell_schema::{decode, encode, Error as SchemaError, Schema, Value};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
