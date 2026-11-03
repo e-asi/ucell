@@ -528,6 +528,69 @@ mod tests{
   scheduler.shutdown();
  }
  #[test]
+ fn compatible_hot_upgrade_moves_pending_calls_atomically_and_rebinds_release(){
+  let mut scheduler=Scheduler::new(2,4);
+  let previous=plan("",1);
+  let newer=plan("@id(2) last:Option<u64>=None()",2);
+  let old_image=code(1,1);
+  let new_image=code(2,2);
+  let store=Arc::new(ActorStore::new_pinned(
+   &previous,&previous.contract().state_initial,6,
+   Arc::clone(&old_image)
+  ).unwrap());
+  let old_inbox=ActorInbox::new(
+   Arc::clone(&previous),Arc::clone(&store),scheduler.handle(),4
+  );
+  old_inbox.try_send(call(101,1,vec![Value::U64(3)],&old_image)).unwrap();
+  old_inbox.try_send(call(102,1,vec![Value::U64(4)],&old_image)).unwrap();
+  store.upgrade_additive(&previous,&newer,Arc::clone(&new_image)).unwrap();
+  let destination=ActorInbox::new(
+   newer,Arc::clone(&store),scheduler.handle(),8
+  );
+  assert_eq!(old_inbox.handoff_compatible_to(
+   &destination,Arc::clone(&new_image)
+  ).unwrap(),2);
+  assert_eq!(old_inbox.len(),0);
+  assert_eq!(destination.len(),2);
+  destination.try_send(call(103,2,vec![],&new_image)).unwrap();
+  let first=next_receipt(&destination,&[]);
+  let second=next_receipt(&destination,&[]);
+  let third=next_receipt(&destination,&[]);
+  assert_eq!(first.request_id,101);
+  assert_eq!(second.request_id,102);
+  assert_eq!(third.request_id,103);
+  assert_eq!(first.result,Ok(WireValue::U64(3)));
+  assert_eq!(second.result,Ok(WireValue::U64(7)));
+  assert_eq!(third.result,Ok(WireValue::U64(7)));
+  assert_eq!(store.snapshot().0,10); // 6 + upgrade + three calls
+  scheduler.shutdown();
+ }
+ #[test]
+ fn failed_handoff_leaves_source_and_target_queues_intact(){
+  let mut scheduler=Scheduler::new(2,4);
+  let previous=plan("",1);
+  let newer=plan("@id(2) last:Option<u64>=None()",2);
+  let old_image=code(1,1);
+  let new_image=code(2,2);
+  let store=Arc::new(ActorStore::new_pinned(
+   &previous,&previous.contract().state_initial,6,
+   Arc::clone(&old_image)
+  ).unwrap());
+  let source=ActorInbox::new(previous.clone(),
+   Arc::clone(&store),scheduler.handle(),4);
+  source.try_send(call(1,1,vec![Value::U64(1)],&old_image)).unwrap();
+  source.try_send(call(2,1,vec![Value::U64(2)],&old_image)).unwrap();
+  store.upgrade_additive(&previous,&newer,Arc::clone(&new_image)).unwrap();
+  let too_small=ActorInbox::new(newer,Arc::clone(&store),
+   scheduler.handle(),1);
+  assert_eq!(source.handoff_compatible_to(&too_small,new_image),
+   Err(InboxHandoffError::Mailbox(HandoffError::DestinationFull)));
+  assert_eq!(source.len(),2);
+  assert_eq!(too_small.len(),0);
+  assert_eq!(source.close_and_take_pending().len(),2);
+  scheduler.shutdown();
+ }
+ #[test]
  fn queued_old_release_does_not_execute_against_upgraded_actor(){
   let mut scheduler=Scheduler::new(1,4);
   let old=plan("",1);
