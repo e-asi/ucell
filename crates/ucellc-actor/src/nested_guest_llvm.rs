@@ -747,6 +747,59 @@ mod tests{
   }
  }
  #[test]
+ fn checked_arithmetic_and_budgeted_loop_compile_without_process_traps(){
+  let ast=parse(r#"
+   actor Counter{
+    state{
+     @id(1) count:u64=0
+     @id(2) last:Option<Result<u64,bool>>=None()
+    }
+    on @id(1) Advance(limit:u64)->Option<Result<u64,bool>>{
+     while state.count<limit{
+      state.count+=1;
+      if state.count==3{continue;}
+      state.last=Some(Ok(state.count*2));
+      if state.count==9{break;}
+     }
+     return state.last;
+    }
+    on @id(2) Divide(divisor:u64)->Option<Result<u64,bool>>{
+     state.count=state.count/divisor;
+     return Some(Ok(state.count));
+    }
+   }
+  "#).unwrap();
+  let built=generate(&ast,"Counter",1,Path::new("/tmp")).unwrap();
+  assert!(built.llvm_ir.contains("@llvm.uadd.with.overflow.i64"),"{}",built.llvm_ir);
+  assert!(built.llvm_ir.contains("@llvm.umul.with.overflow.i64"),"{}",built.llvm_ir);
+  assert!(built.llvm_ir.contains("udiv i64"),"{}",built.llvm_ir);
+  assert!(built.llvm_ir.contains("icmp ne i64"),"{}",built.llvm_ir);
+  assert!(built.llvm_ir.contains("label %actor_failure"),"{}",built.llvm_ir);
+  assert!(built.llvm_ir.contains("load i64, ptr %fuel, align 8"),"{}",built.llvm_ir);
+  assert!(!built.llvm_ir.contains("call void @llvm.trap()"),"{}",built.llvm_ir);
+  assert!(built.llvm_ir.contains("native_error:"));
+  assert!(built.llvm_ir.contains("ret i32 2"));
+  assert!(built.generated.source.contains("let mut fuel:u64=16_384"));
+  assert!(built.generated.source.contains("&mut fuel as *mut u64"));
+  assert!(built.generated.source.contains("if status==1"));
+  assert!(built.generated.source.contains("if status!=0"));
+  assert!(built.generated.source.contains("let mut candidate=fields.clone()"));
+ }
+ #[test]
+ fn actor_without_state_still_uses_recoverable_native_status(){
+  let ast=parse(
+   "actor Ping{state{} on @id(1) Check(flag:bool)->bool{return flag;}}"
+  ).unwrap();
+  let built=generate(&ast,"Ping",1,Path::new("/tmp")).unwrap();
+  assert!(built.llvm_ir.contains(
+   "define { i1, i1 } @ucell___ucell_actor_Ping_Check(i1 %r0, ptr %fuel)"
+  ),"{}",built.llvm_ir);
+  assert!(built.llvm_ir.contains(
+   "define i32 @ucell_actor_Ping_Check_invoke(ptr %in0, ptr %out, ptr %fuel)"
+  ),"{}",built.llvm_ir);
+  assert!(built.generated.source.contains("let next_state=checked_state("));
+ }
+ #[test]
  fn state_updates_and_reply_are_captured_from_one_execution(){
   let ast=parse(r#"
    actor Inbox{
