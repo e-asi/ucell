@@ -187,3 +187,110 @@ impl ActorStore{
   Ok(restored)
  }
 }
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use ucellc_parser::parse;
+ use ucellc_mir::sum_layout::Value;
+ fn plan()->ActorPlan{
+  let source=r#"
+   module app.journal;
+   actor Journal{
+    state{
+     @id(1) count:u64=0
+     @id(2) last:Option<Result<u64,bool>>=None()
+    }
+    on @id(7) Advance(value:u64)->Option<Result<u64,bool>>{
+     while state.count<value{
+      state.count+=1;
+      state.last=Some(Ok(state.count));
+     }
+     return state.last;
+    }
+   }
+  "#;
+  ActorPlan::compile(&parse(source).unwrap(),"Journal",1).unwrap()
+ }
+ fn code()->Arc<CodeImage>{
+  Arc::new(CodeImage::new(1,[33;32],1,()))
+ }
+ #[test]
+ fn actor_checkpoint_detaches_only_parked_task_and_resumes_from_old_pc(){
+  let plan=plan();
+  let store=ActorStore::new_pinned(
+   &plan,&plan.contract().state_initial,4,code()
+  ).unwrap();
+  let invocation=store.start(&plan,code(),7,&[Value::U64(7)]).unwrap();
+  assert!(invocation.take_checkpoint().is_err());
+  assert!(invocation.task().request_park());
+  assert!(!invocation.run_slice(1));
+  assert!(invocation.task().is_parked());
+  let packet=invocation.take_checkpoint().unwrap();
+  assert!(invocation.is_finished());
+  assert!(invocation.take_checkpoint().is_err());
+  let restored=store.restore_checkpoint(&plan,code(),&packet).unwrap();
+  let mut steps=0;
+  while restored.run_slice(2){
+   steps+=1;
+   assert!(steps<20_000);
+  }
+  assert_eq!(store.commit(&restored).unwrap().is_some(),true);
+  let (revision,new_state)=store.snapshot();
+  assert_eq!(revision,5);
+  assert_eq!(plan.contract().read_state_field(&new_state,1).unwrap(),
+   Value::U64(7));
+ }
+ #[test]
+ fn actor_checkpoint_denies_stale_state_wrong_handler_and_cross_codeimage(){
+  let plan=plan();
+  let initial=plan.contract().state_initial.clone();
+  let store=ActorStore::new_pinned(&plan,&initial,8,code()).unwrap();
+  let invocation=store.start(&plan,code(),7,&[Value::U64(10)]).unwrap();
+  invocation.task().request_park();
+  assert!(!invocation.run_slice(3));
+  let packet=invocation.take_checkpoint().unwrap();
+  let wrong=Arc::new(CodeImage::new(3,[33;32],1,()));
+  assert!(plan.restore_checkpoint(wrong,&packet).is_err());
+  let mut changed=packet.clone();
+  *changed.last_mut().unwrap()^=1;
+  assert!(store.restore_checkpoint(&plan,code(),&changed).is_err());
+  assert!(plan.restore_checkpoint(code(),&packet).is_ok());
+  let other=store.start(&plan,code(),7,&[Value::U64(3)]).unwrap();
+  let mut ticks=0;
+  while other.run_slice(8){
+   ticks+=1;assert!(ticks<10000);
+  }
+  store.commit(&other).unwrap();
+  assert!(store.restore_checkpoint(&plan,code(),&packet).is_err());
+ }
+ unsafe extern "C" fn unused_entry(_frame:*mut u8,_fuel:*mut u32)->i32{
+  1
+ }
+ #[test]
+ fn actor_native_checkpoint_requires_park_and_matching_frame_identity(){
+  let plan=plan();
+  let store=ActorStore::new_pinned(
+   &plan,&plan.contract().state_initial,15,code()
+  ).unwrap();
+  // The test stub supplies a valid C signature, not real LLVM code.
+  let native=unsafe{
+   store.start_native(&plan,code(),7,&[Value::U64(7)],unused_entry)
+  }.unwrap();
+  assert!(native.take_checkpoint().is_err());
+  native.task().request_park();
+  assert!(!native.run_slice(1));
+  let ticket=native.take_checkpoint().unwrap();
+  assert!(native.is_finished());
+  let restored=unsafe{
+   store.restore_native_checkpoint(&plan,code(),&ticket,unused_entry)
+  }.unwrap();
+  assert_eq!(restored.task().pc().unwrap(),1);
+  assert_eq!(restored.code_image().version,1);
+  let mut forged=ticket;
+  forged[0]=0;
+  assert!(unsafe{
+   store.restore_native_checkpoint(&plan,code(),&forged,unused_entry)
+  }.is_err());
+ }
+}
