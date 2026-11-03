@@ -3,18 +3,20 @@
 //! This is NOT an atomic distributed or external-I/O transaction.
 use std::collections::HashSet;
 use std::sync::Arc;
-use ucell_code_lifetime::CodeImage;
+use ucell_code_lifetime::{CodeImage,CodeRegistry};
 use ucell_runtime::{ActorPause,ActorPauseBatch,ActorRef,PauseBatchError};
 use ucell_schema::Schema;
 use super::{
     BatchMigrationReceipt,ReleasePhase,UpgradeCoordinator,UpgradeError,
     VersionedCell,migrate_additive_paused_batch_bounded,
+    ActorRouteError,VersionedActorRoute,verify_paused_routes,
 };
 
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub enum LiveReleaseError{
     Upgrade(UpgradeError),
     Pause(PauseBatchError),
+    Route(ActorRouteError),
     NotQuiescent,
     NotMigrated,
     /// A migration committed, but state rollback encountered a
@@ -26,6 +28,9 @@ impl From<UpgradeError> for LiveReleaseError{
 }
 impl From<PauseBatchError> for LiveReleaseError{
     fn from(error:PauseBatchError)->Self{Self::Pause(error)}
+}
+impl From<ActorRouteError> for LiveReleaseError{
+    fn from(error:ActorRouteError)->Self{Self::Route(error)}
 }
 
 /// Owns all exclusive Actor safepoints through a state-and-code-image
@@ -93,6 +98,20 @@ impl<'a,M:Send+'static> PausedReleaseSession<'a,M>{
         self.pauses.as_ref().is_some_and(ActorPauseBatch::all_quiescent)
     }
     pub fn migrated(&self)->bool{self.receipt.is_some()}
+    /// Pre-commit health-gate prerequisite for native Actor routes.
+    /// Every paused Actor must have a matching, CodeImage-pinned
+    /// VersionedActorRoute selected at the current registry default.
+    /// This is an observational consistency check; the Host must
+    /// serialize competing registry publishers through resume_all().
+    pub fn verify_handler_routes(
+        &self,routes:&[&VersionedActorRoute<M>],
+        registry:&CodeRegistry,
+    )->Result<(),LiveReleaseError>{
+        let paused=self.pauses.as_ref()
+            .ok_or(LiveReleaseError::NotMigrated)?;
+        verify_paused_routes(paused,routes,registry)?;
+        Ok(())
+    }
     /// Migrate every quiescent state using the exact preflighted pin,
     /// then CAS-activate that image against the saved registry epoch.
     ///
@@ -306,6 +325,7 @@ mod tests{
                 ActorDecision::Continue
             }).unwrap();
         assert!(route.verifies_active_binding(permit,&registry));
+        assert_eq!(session.verify_handler_routes(&[&route],&registry),Ok(()));
         let pauses=session.finish(true).unwrap();
         assert_eq!(manager.phase(),ReleasePhase::Committed);
         assert!(route.actor().is_paused());
@@ -341,6 +361,8 @@ mod tests{
             &manager,&[(route.actor(),&state)],schema(2),4096
         ).unwrap();
         session.migrate_and_activate().unwrap();
+        assert_eq!(session.verify_handler_routes(&[&route],&registry),
+            Err(LiveReleaseError::Route(ActorRouteError::WrongTargetRelease)));
         let rebind=route.rebind(
             &session.paused_actors().unwrap()[0],
             &registry,[1;32],[2;32],|_:u64,_|ActorDecision::Stop
