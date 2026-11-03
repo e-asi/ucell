@@ -159,3 +159,88 @@ still a future feature.
 A `VersionedActorRoute` adds a per-turn route snapshot and Handler
 mutex; no throughput or latency improvement is claimed until measured.
 All new integration and fault regressions are **unexecuted** Rust source.
+
+
+## 2026-11-03: native async/FFI work lease as part of safepoint
+
+`ActorPause::is_quiescent()` now requires not only zero running
+Handlers and an empty scheduled mailbox, but **zero registered external
+operations**. The runtime owns an `external_work` counter protected by the
+same mailbox mutex as the admission and pause flags.
+
+- `ActorRef<M>::try_begin_external_work()` obtains an exclusive
+  `ActorWorkGuard<M>` while ingress is open. It refuses new registration
+  if the Actor is closed, draining, paused, or its runtime is stopped.
+  Registration and pause are linearized on the same mutex. A fixed
+  `MAX_ACTOR_EXTERNAL_WORK=65536` limit prevents unbounded registered
+  operations; exceeding it yields `ExternalWorkError::Full`.
+- The `ActorWorkGuard` is non-cloneable, must be held through the
+  completion/cancellation path, and decrements the counter on Drop or
+  explicit `complete(self)`. A terminal Actor exit notification is
+  withheld until the LAST external work lease, in addition to all
+  Handler and message-destructor barriers, finishes.
+- `ActorStatus::external_work` exposes the in-flight count.
+  `ActorStatus::paused` and `ActorRef::is_paused()` only report
+  quiescence once all external work is completed.
+- `VersionedActorRoute<M>::try_begin_native_work()` is the supported
+  **pinned** adapter: it atomically acquires an Actor external work
+  lease before snapshotting an `Arc<HandlerVersion<M>>`. This
+  `NativeWorkLease<M>` ties the asynchronous work to its originating
+  CodeImage even if the global CodeRegistry default changes.
+- The lease can register one or more
+  `NativeWorkLease::with_cleanup(FnOnce + Send)` callbacks for native
+  I/O resources, canceled timers, GPU buffers or FFI-owned handles.
+  **All callbacks run at completion**, in registration order, before
+  the old HandlerVersion/CodeImage pin is released; the Actor's
+  external-work counter is released LAST. Every callback panic is
+  isolated so later cleanups and the Actor safepoint still progress.
+- The lease is a lifecycle token, **not** an I/O driver: it does not
+  implement epoll/io_uring/IOCP, wakeups, timer cancellation,
+  transport protocols or native ABI validation. The executor must
+  retain the lease until its callback and cleanup have really
+  finished. Unregistered raw native pointers, detached threads and
+  untracked system callbacks remain outside this safepoint.
+
+### Registered completion requirements
+
+For each native request:
+
+1. Acquire the `NativeWorkLease` before the actual async submission.
+   On `ExternalWorkError::Closed` or `Full`, do not submit the
+   untracked native operation.
+2. Transfer the lease with the request into the actual completion
+   or cancellation owner; no executor may clone or drop it early.
+3. On successful completion, callback failure, deadline expiry, or
+   cancellation: finish native callback execution and cleanup hooks,
+   then drop/complete the lease.
+4. The release coordinator retains `ActorPauseBatch` and waits for
+   `all_quiescent()` before migrating ANY Actor state or rebinding
+   HandlerVersion. Existing registered requests may continue to
+   completion; new ones cannot start after pause admission.
+5. A stuck native request must be cancelled or resolved by the Host.
+   An arbitrary timeout cannot safely release a lease while a native
+   function still dereferences its CodeImage or buffers.
+
+The source-only regression fixtures exercise external admission versus
+pause races, final terminal-exit delivery after multiple leases,
+asynchronous completion on a separate thread, CodeImage pin retention,
+completion cleanup panic isolation, and a full state + native Handler
+cutover blocked until outstanding work finishes. **None have been run.**
+
+### Publication conflict safety
+
+`UpgradeCoordinator::verify_rollback_publication()` now preflights
+the exact `(target version, publication epoch)` before a failed
+release restores ANY Actor state. A foreign publisher that superseded
+the target prevents even the initial rollback, leaving the Actor group
+paused for explicit recovery.
+
+This preflight is NOT a release-writer reservation. Another publisher
+can still race *after* preflight and before `commit(false)`, because
+registry publication and VersionedCell mutation use independent locks.
+A future process-wide release writer permit must serialize the
+publication epoch through all state, Handler, callback, and ingress
+steps before a stronger atomicity claim is made.
+
+No Cargo/LLVM compilation, tests, benchmark, sanitizer or native
+execution was performed during this source-only milestone.
