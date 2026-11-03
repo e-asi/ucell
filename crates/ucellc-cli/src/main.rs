@@ -24,6 +24,8 @@ fn usage()->String{
   ucellc build input.cer [output]
   ucellc run input.cer
   ucellc actor-type-contract input.cer ACTOR VERSION OUT_DIR
+  ucellc actor-nested-llvm-generate input.cer ACTOR VERSION OUT_DIR
+  ucellc actor-nested-llvm-build input.cer ACTOR VERSION OUT_DIR
   ucellc actor-generate input.cer ACTOR VERSION OUT_DIR
   ucellc actor-build input.cer ACTOR VERSION OUT_DIR
   ucellc actor-llvm-generate input.cer ACTOR VERSION OUT_DIR
@@ -105,6 +107,52 @@ fn build(input:&Path,output:&Path)->Result<(),String>{
 /// Export metadata for recursive Actor fields and typed messages.
 /// This does NOT build Handler code or claim the current scalar-only
 /// GuestV1 body compiler accepts recursive state/arguments.
+/// Generate a single native GuestV1 cdylib project. Recursive
+/// Handler IR is linked with the Rust ABI shim through a pointer-only
+/// C bridge; current profile permits synchronous read-only state.
+fn actor_nested_llvm_project(
+ input:&Path,actor:&str,version:u32,output:&Path
+)->Result<(),String>{
+ let source=fs::read_to_string(input).map_err(|e|format!("{}: {e}",input.display()))?;
+ let ast=parse(&source).map_err(|errors|errors.iter().map(|e|
+  format!("{}..{}: {}",e.span.start,e.span.end,e.message)
+ ).collect::<Vec<_>>().join("\n"))?;
+ let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+  .canonicalize().map_err(|e|format!("ucell workspace root: {e}"))?;
+ let generated=ucellc_actor::nested_guest_llvm::generate(
+  &ast,actor,version,&root
+ ).map_err(|e|e.0)?;
+ // Reserve a fresh publication directory; never overwrite an older
+ // code-image's schema/catalog/LLVM sources in place.
+ let parent=output.parent().filter(|p|!p.as_os_str().is_empty())
+  .unwrap_or(Path::new("."));
+ fs::create_dir_all(parent).map_err(|e|e.to_string())?;
+ fs::create_dir(output).map_err(|e|format!(
+  "new recursive Actor project directory {}: {e}",output.display()
+ ))?;
+ fs::create_dir(output.join("src")).map_err(|e|e.to_string())?;
+ let hash=generated.directory_hash.iter().map(|byte|
+  format!("{byte:02x}")
+ ).collect::<String>();
+ let files=[
+  ("Cargo.toml",generated.generated.cargo_toml.as_bytes()),
+  ("src/lib.rs",generated.generated.source.as_bytes()),
+  ("build.rs",generated.build_script.as_bytes()),
+  ("actor.ll",generated.llvm_ir.as_bytes()),
+  ("initial-state.bin",generated.generated.initial_state.as_slice()),
+  ("message-catalog.bin",generated.generated.message_catalog.as_slice()),
+  ("state-schema.txt",generated.generated.schema_description.as_bytes()),
+  ("actor-type-directory.bin",generated.directory.as_slice()),
+  ("actor-type-directory.sha256",hash.as_bytes()),
+ ];
+ for (name,bytes) in files{
+  fs::write(output.join(name),bytes)
+   .map_err(|e|format!("write {}: {e}",output.join(name).display()))?;
+ }
+ println!("generated recursive native read-only Actor {actor} v{version} in {}",
+  output.display());
+ Ok(())
+}
 fn actor_type_contract(
  input:&Path,actor:&str,version:u32,output:&Path
 )->Result<(),String>{
@@ -466,6 +514,20 @@ fn go()->Result<(),String>{
     }
    }
    println!("linked {} -> {}",&args[3],output.display());
+  }
+  "actor-nested-llvm-generate"|"actor-nested-llvm-build"=>{
+   if args.len()!=6{return Err(usage());}
+   let version=args[4].parse::<u32>().map_err(|e|e.to_string())?;
+   let output=Path::new(&args[5]);
+   actor_nested_llvm_project(input,&args[3],version,output)?;
+   if op=="actor-nested-llvm-build"{
+    let status=Command::new("cargo").arg("build").arg("--release")
+     .arg("--manifest-path").arg(output.join("Cargo.toml"))
+     .status().map_err(|e|format!("cannot launch cargo: {e}"))?;
+    if !status.success(){
+     return Err(format!("recursive native Actor cargo build failed: {status}"));
+    }
+   }
   }
   "actor-type-contract"=>{
    if args.len()!=6{return Err(usage());}
