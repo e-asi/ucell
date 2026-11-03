@@ -1609,6 +1609,24 @@ mod tests{
   ).unwrap()).is_err());
  }
  #[test]
+ fn nested_generic_type_specialization_does_not_silently_erase_native_sum_abi(){
+  let ast=parse(
+   "fn echo<T,E>(value:Option<Result<T,E>>)->Option<Result<T,E>>{return value;} \
+    fn main()->Option<Result<u64,bool>>{ \
+    let nested:Option<Result<u64,bool>>=Some(Ok(7));return echo(nested);}"
+  ).unwrap();
+  let expanded=crate::monomorphize::specialize(&ast).unwrap();
+  assert!(expanded.items.iter().any(|item|matches!(item,
+   Item::Function(f) if f.name=="__ucell_mono_echo__u64_bool"
+  )));
+  // The nested recursive type tree is correct, but the existing
+  // native tagged register ABI is still deliberately shallow.
+  // Until recursive Kind/Make/Payload/Call/LLVM are implemented,
+  // this must fail rather than coerce or erase nested values.
+  assert!(lower(&ast).is_err());
+  assert!(lower(&expanded).is_err());
+ }
+ #[test]
  fn tagged_mir_accepts_generics_already_expanded_by_cli(){
   let ast=parse(
    "fn boxed<T>(x:T)->Option<T>{return Some(x);} \
