@@ -39,10 +39,10 @@ fn put_u32(bytes:&mut [u8],offset:usize,value:u32){
  bytes[offset..offset+4].copy_from_slice(&value.to_le_bytes());
 }
 pub struct NativeFrame{
- code:Arc<CodeImage>,
- layout:FrameLayout,
- bytes:Vec<u8>,
- terminal:bool,
+ pub(crate) code:Arc<CodeImage>,
+ pub(crate) layout:FrameLayout,
+ pub(crate) bytes:Vec<u8>,
+ pub(crate) terminal:bool,
 }
 impl NativeFrame{
  pub fn new(
