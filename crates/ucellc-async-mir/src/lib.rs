@@ -63,6 +63,9 @@ impl Lower<'_>{
      TypedExpr{ty:FrameType::U64,expression:Expression::U64(*n as u64)}
     }else{TypedExpr{ty:FrameType::I64,expression:Expression::I64(*n)}}
    }
+   Expr::UnsignedInteger(n)=>TypedExpr{
+    ty:FrameType::U64,expression:Expression::U64(*n)
+   },
    Expr::Boolean(v)=>TypedExpr{ty:FrameType::Bool,expression:Expression::Bool(*v)},
    Expr::String(s)=>TypedExpr{ty:FrameType::String,expression:Expression::Text(s.clone())},
    Expr::Variable(name)=>{
