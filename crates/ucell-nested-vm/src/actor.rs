@@ -258,7 +258,9 @@ impl ActorStore{
    &guard.state,guard.revision
   )? else{return Ok(None);};
   guard.revision=revision;
-  guard.state=next;
+  let retired=std::mem::replace(&mut guard.state,next);
+  drop(guard);
+  drop(retired);
   Ok(Some(reply))
  }
  pub fn commit(
@@ -273,7 +275,9 @@ impl ActorStore{
    &guard.state,guard.revision
   )? else{return Ok(None);};
   guard.revision=revision;
-  guard.state=next;
+  let retired=std::mem::replace(&mut guard.state,next);
+  drop(guard);
+  drop(retired);
   Ok(Some(reply))
  }
  /// Hot-upgrade the Actor schema and canonical state in one short
@@ -302,8 +306,13 @@ impl ActorStore{
   guard.schema_version=new.contract.version;
   guard.directory_hash=new.contract.directory_hash;
   guard.revision=revision;
-  guard.state=migrated.clone();
-  guard.active_image=Some(next_image);
+  let retired_state=std::mem::replace(&mut guard.state,migrated.clone());
+  let retired_image=guard.active_image.replace(next_image);
+  // CodeImage keepalive destruction can unload native code and invoke
+  // nontrivial destructors. Never run that while holding Actor state.
+  drop(guard);
+  drop(retired_state);
+  drop(retired_image);
   Ok((revision,migrated))
  }
 }
