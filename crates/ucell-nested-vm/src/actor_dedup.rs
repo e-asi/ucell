@@ -150,16 +150,12 @@ impl DeduplicatedInbox{
  )->Result<(),BatchAdmissionError>{
   if calls.is_empty(){return Ok(());}
   let mut signatures=Vec::with_capacity(calls.len());
-  for call in &calls{
-   let signature=self.fingerprint(call)
-    .map_err(|e|BatchAdmissionError::Invalid(e,calls.iter()
-     .map(|v|QueuedCall{
-      request_id:v.request_id,handler_id:v.handler_id,
-      arguments:v.arguments.clone(),code:Arc::clone(&v.code),
-      deadline:v.deadline,
-     }).collect()
-    ))?;
-   signatures.push((call.request_id,signature));
+  for index in 0..calls.len(){
+   let signature=match self.fingerprint(&calls[index]){
+    Ok(signature)=>signature,
+    Err(fault)=>return Err(BatchAdmissionError::Invalid(fault,calls)),
+   };
+   signatures.push((calls[index].request_id,signature));
   }
   let mut index=lock(&self.index);
   Self::purge(&mut index,Instant::now());
