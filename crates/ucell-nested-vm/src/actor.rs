@@ -164,6 +164,35 @@ impl ActorStore{
   let (revision,state)=self.snapshot();
   plan.start(code,&state,revision,handler_id,args)
  }
+ /// Admit a native continuation on the current state snapshot.
+ ///
+ /// # Safety
+ /// The entrypoint must come from the SAME pinned, authenticated
+ /// CodeImage and match the generated stackless Handler layout.
+ pub unsafe fn start_native(
+  &self,plan:&ActorPlan,code:Arc<CodeImage>,
+  handler_id:u32,args:&[Value],entry:NativeEntrypoint
+ )->Result<NativeActorInvocation,Fault>{
+  self.check_contract(&plan.contract)?;
+  let (revision,state)=self.snapshot();
+  unsafe{plan.start_native(code,&state,revision,handler_id,args,entry)}
+ }
+ /// Atomically publish the validated native result only when it was
+ /// computed from the current revision. The lock covers comparison and
+ /// replacement, preventing two resumed Handlers from both committing.
+ pub fn commit_native(
+  &self,invocation:&NativeActorInvocation
+ )->Result<Option<WireValue>,Fault>{
+  self.check_contract(&invocation.contract)?;
+  let mut guard=self.state.lock().unwrap_or_else(|e|e.into_inner());
+  let revision=guard.0.checked_add(1)
+   .ok_or_else(||Fault::InvalidPlan("Actor native revision overflow".into()))?;
+  let Some((next,reply))=invocation.try_finish(&guard.1,guard.0)? else{
+   return Ok(None);
+  };
+  *guard=(revision,next);
+  Ok(Some(reply))
+ }
  /// Publish exactly one completed invocation. The monotonic revision
  /// check and next-state replacement are atomic under the same lock.
  /// Stale concurrent work fails, instead of overwriting newer state.
