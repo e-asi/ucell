@@ -5,6 +5,7 @@
 use std::collections::{HashMap,HashSet};
 pub mod tagged_llvm;
 pub mod nested_llvm;
+pub mod nested_resume_llvm;
 use ucellc_mir::{
  lower_functions,verify,BinaryOp,Instruction,MirFunction,Register,
  Terminator,ValueType
