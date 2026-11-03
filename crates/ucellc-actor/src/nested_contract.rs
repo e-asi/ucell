@@ -615,6 +615,62 @@ mod tests{
   assert!(contract.decode_message(&replay).is_err());
  }
  #[test]
+ fn recursive_actor_replies_roundtrip_over_canonical_ucelresp(){
+  use ucell_wire::{ResponseStatus,WireResponse};
+  let contract=compile("",1);
+  let original=TypedReply::Success(Some(nested()));
+  let bytes=contract.encode_reply(7,999,&original).unwrap();
+  assert_eq!(contract.decode_reply(&bytes,7,999).unwrap(),original);
+  let scalar=TypedReply::Success(Some(InlineValue::Bool(true)));
+  let bytes=contract.encode_reply(9,1000,&scalar).unwrap();
+  assert_eq!(contract.decode_reply(&bytes,9,1000).unwrap(),scalar);
+  let failed=TypedReply::Failure(ResponseStatus::Overloaded);
+  let bytes=contract.encode_reply(7,1001,&failed).unwrap();
+  assert_eq!(contract.decode_reply(&bytes,7,1001).unwrap(),failed);
+  assert!(contract.decode_reply(&bytes,7,1002).is_err());
+  assert!(contract.decode_reply(&bytes,9,1001).is_err());
+  assert!(contract.encode_reply(7,5,&TypedReply::Success(None)).is_err());
+  assert!(contract.encode_reply(9,5,&TypedReply::Success(Some(nested()))).is_err());
+  assert!(contract.encode_reply(7,5,&TypedReply::Failure(ResponseStatus::Ok)).is_err());
+  let mut forged=ucell_wire::response::decode(
+   &contract.encode_reply(7,1002,&original).unwrap()
+  ).unwrap();
+  forged.value=WireValue::Bool(true);
+  let signed=ucell_wire::response::encode(&forged).unwrap();
+  assert!(contract.decode_reply(&signed,7,1002).is_err());
+  let mut forged=WireResponse{
+   actor_type_id:contract.actor_type_id,
+   client_schema_version:2,
+   handler_id:7,
+   request_id:1004,
+   status:ResponseStatus::Ok,
+   value:encode_typed(&contract.handlers[0].output.clone().unwrap(),&nested()).unwrap(),
+  };
+  let signed=ucell_wire::response::encode(&forged).unwrap();
+  assert!(contract.decode_reply(&signed,7,1004).is_err());
+  forged.client_schema_version=1;
+  forged.handler_id=9;
+  let signed=ucell_wire::response::encode(&forged).unwrap();
+  assert!(contract.decode_reply(&signed,9,1004).is_err());
+ }
+ #[test]
+ fn void_actor_response_remains_null_and_carries_no_fake_value(){
+  let source=source("").replace(
+   "on @id(9) Save(count:u64)->bool {return true;}",
+   "on @id(9) Save(count:u64) {return;}"
+  );
+  let contract=ActorTypeContract::compile(
+   &parse(&source).unwrap(),"Inbox",1
+  ).unwrap();
+  assert_eq!(contract.handlers[1].output,None);
+  let bytes=contract.encode_reply(9,77,&TypedReply::Success(None)).unwrap();
+  assert_eq!(contract.decode_reply(&bytes,9,77).unwrap(),
+   TypedReply::Success(None));
+  assert!(contract.encode_reply(9,77,&TypedReply::Success(Some(
+   InlineValue::Bool(false)
+  ))).is_err());
+ }
+ #[test]
  fn additive_state_migration_requires_exact_shape_identity(){
   let old=compile("",1);
   let added=compile(
