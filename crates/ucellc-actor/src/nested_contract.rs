@@ -292,6 +292,40 @@ impl ActorTypeContract{
   }
   Ok(completed)
  }
+ /// Strict field lookup and canonical decode. The caller must pass
+ /// a state matching this exact Actor type/version, not raw inline bytes.
+ pub fn read_state_field(
+  &self,input:&WireValue,id:u32
+ )->Result<InlineValue>{
+  let completed=self.validate_state(input)?;
+  let field=self.state.binary_search_by_key(&id,|f|f.id)
+   .ok().and_then(|i|self.state.get(i))
+   .ok_or_else(||error("unknown typed Actor state field ID"))?;
+  let WireValue::Record(values)=completed else{unreachable!()};
+  decode_typed(&field.shape,values.get(&id)
+   .ok_or_else(||error("typed Actor state field absent"))?)
+ }
+ /// Produce a new validated state only after ALL typed updates have
+ /// passed; no caller-owned state or guest memory is modified on error.
+ /// This is a local value transaction, NOT a distributed commit.
+ pub fn apply_state_patch(
+  &self,current:&WireValue,changes:&[(u32,InlineValue)]
+ )->Result<WireValue>{
+  let source=self.validate_state(current)?;
+  let WireValue::Record(mut values)=source else{unreachable!()};
+  let mut seen=HashSet::new();
+  for (id,typed) in changes{
+   if !seen.insert(*id){
+    return Err(error("duplicate Actor state field in one patch"));
+   }
+   let field=self.state.binary_search_by_key(id,|f|f.id)
+    .ok().and_then(|i|self.state.get(i))
+    .ok_or_else(||error("unknown Actor state patch field ID"))?;
+   let value=encode_typed(&field.shape,typed)?;
+   values.insert(*id,value);
+  }
+  self.validate_state(&WireValue::Record(values))
+ }
  /// Refuse shape changes even when both native layouts have identical
  /// sizes; changing the meaning of a state/argument field requires an
  /// explicit new ID or migration, not silent reinterpretation as Bytes.
