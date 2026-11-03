@@ -156,11 +156,11 @@ fn unique_registers(line:&str,step:usize)->String{
 }
 struct Emitter<'a>{
  f:&'a Function,layout:&'a FrameLayout,plan:Plan,
- writer:Writer,
+ writer:Writer,scope:usize,
 }
 impl<'a> Emitter<'a>{
  fn new(f:&'a Function,layout:&'a FrameLayout)->Result<Self>{
-  Ok(Self{f,layout,plan:plan(f)?,writer:Writer::new()})
+  Ok(Self{f,layout,plan:plan(f)?,writer:Writer::new(),scope:0})
  }
  fn line(&mut self,s:impl Into<String>){self.writer.line(s);}
  fn label(&mut self,s:impl Into<String>){self.writer.label(s);}
@@ -180,11 +180,12 @@ impl<'a> Emitter<'a>{
     self.line(format!("{byte} = load i8, ptr {pointer}, align 1"));
     let valid=format!("{name}_valid");
     self.line(format!("{valid} = icmp ule i8 {byte}, 1"));
+    let label=format!("{}_step{}_good",
+     name.trim_start_matches('%'),self.scope);
     self.line(format!(
-     "br i1 {valid}, label %{}_good, label %actor_failure",
-     name.trim_start_matches('%')
+     "br i1 {valid}, label %{label}, label %actor_failure"
     ));
-    self.label(format!("{}_good",name.trim_start_matches('%')));
+    self.label(label);
     self.line(format!("{name} = icmp eq i8 {byte}, 1"));
    }
    ValueShape::I64|ValueShape::U64=>{
@@ -409,6 +410,7 @@ impl<'a> Emitter<'a>{
   ));
   for i in 0..self.plan.steps.len(){
    let step=i+1;
+   self.scope=step;
    self.label(format!("step{step}"));
    self.line(format!("%fuel{step} = load i32, ptr %fuel, align 1"));
    self.line(format!("%hasfuel{step} = icmp ne i32 %fuel{step}, 0"));
