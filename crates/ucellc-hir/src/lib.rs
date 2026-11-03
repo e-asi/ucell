@@ -140,7 +140,8 @@ impl Context<'_>{
  }
  fn resolve(&mut self,expr:&Expr)->Ty{
   match expr{
-   Expr::Integer(_)=>Ty::I64,Expr::Boolean(_)=>Ty::Bool,
+   Expr::Integer(_)=>Ty::I64,Expr::UnsignedInteger(_)=>Ty::U64,
+   Expr::Boolean(_)=>Ty::Bool,
    Expr::String(_)=>Ty::String,
    Expr::Variable(name)=>{
     if name=="state"{return Ty::Other("ActorState".into());}
@@ -551,7 +552,8 @@ fn check_actor(actor:&Actor,funcs:&HashMap<String,(Vec<Ty>,Ty)>)->Vec<Diagnostic
    errs.push(err("DuplicateField",format!("duplicate field {}",field.name)));
   }
   let literal_ty=match &field.initial{
-   Expr::Integer(_)=>Ty::I64,Expr::Boolean(_)=>Ty::Bool,
+   Expr::Integer(_)=>Ty::I64,Expr::UnsignedInteger(_)=>Ty::U64,
+   Expr::Boolean(_)=>Ty::Bool,
    Expr::String(_)=>Ty::String,_=>Ty::Other("<expression>".into()),
   };
   if !compatible(&ty,&literal_ty,&field.initial){
@@ -620,6 +622,14 @@ pub fn check(program:&Program)->Vec<Diagnostic>{
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn full_width_u64_is_typed_unsigned_and_rejects_signed_returns(){
+  let accepted=parse("fn main()->u64{return 18446744073709551615;}").unwrap();
+  assert!(check(&accepted).is_empty());
+  let rejected=parse("fn main()->i64{return 18446744073709551615;}").unwrap();
+  assert!(!check(&rejected).is_empty());
+ }
+
  #[test]
  fn allows_u64_arithmetic_with_unsigned_literal(){
   let ast=parse("actor Account { state { @id(1) balance:u64 = 50 } on @id(1) Add(delta:u64)->u64 { state.balance += 1; state.balance += delta; return state.balance; } }").unwrap();
