@@ -4,7 +4,7 @@
 use std::sync::{Arc,Mutex,RwLock};
 use ucell_code_lifetime::{CodeImage,CodeRegistry};
 use ucell_runtime::{
-    ActorContext,ActorDecision,ActorPause,ActorRef,Runtime,RuntimeError,
+    ActorContext,ActorDecision,ActorId,ActorPause,ActorRef,Runtime,RuntimeError,
 };
 use super::dispose_guest;
 
@@ -31,6 +31,63 @@ pub enum ActorRouteError{
     WrongActor,
     NotQuiescent,
     StaleHandlerRelease,
+    WrongTargetRelease,
+    RebindOverwritten,
+}
+
+/// Retains the PREVIOUS handler and native CodeImage pin until the
+/// health check has either accepted the new version or restored the old
+/// route. Dropping a receipt accepts the current route by releasing the
+/// old version (outside the route mutex). Never drop it prematurely
+/// while rollback of a staged release remains possible.
+#[must_use="retain the old handler until the release health gate succeeds"]
+pub struct HandlerRebindReceipt<M:Send+'static>{
+    actor_id:ActorId,
+    selected:Arc<RwLock<Arc<HandlerVersion<M>>>>,
+    previous:Option<Arc<HandlerVersion<M>>>,
+    installed:Arc<HandlerVersion<M>>,
+}
+impl<M:Send+'static> HandlerRebindReceipt<M>{
+    pub fn actor_id(&self)->ActorId{self.actor_id}
+    /// Restore the exact old handler if this receipt still describes
+    /// the currently installed route and the Actor remains quiescent.
+    /// On failure the original receipt is returned for operator
+    /// reconciliation; ingress remains frozen.
+    pub fn rollback(mut self,pause:&ActorPause<M>)
+     ->Result<(),(ActorRouteError,Self)>{
+        if pause.actor_id()!=self.actor_id{
+            return Err((ActorRouteError::WrongActor,self));
+        }
+        if !pause.is_quiescent(){
+            return Err((ActorRouteError::NotQuiescent,self));
+        }
+        let old=Arc::clone(self.previous.as_ref()
+            .expect("unconsumed handler receipt holds old version"));
+        let replaced={
+            let mut current=write(&self.selected);
+            if !Arc::ptr_eq(&*current,&self.installed){
+                None
+            }else{
+                Some(std::mem::replace(&mut *current,old))
+            }
+        };
+        match replaced{
+            Some(retired)=>{
+                // User/native Drop code executes after route unlocking.
+                dispose_guest(retired);
+                dispose_guest(self.previous.take());
+                Ok(())
+            }
+            None=>Err((ActorRouteError::RebindOverwritten,self))
+        }
+    }
+}
+impl<M:Send+'static> Drop for HandlerRebindReceipt<M>{
+    fn drop(&mut self){
+        if let Some(old)=self.previous.take(){
+            dispose_guest(old);
+        }
+    }
 }
 
 /// A stable ActorRef backed by a replaceable handler implementation.
@@ -85,8 +142,9 @@ impl<M:Send+'static> VersionedActorRoute<M>{
     /// retain all pause tokens until its final consistency check.
     pub fn rebind<F>(
         &self,pause:&ActorPause<M>,registry:&CodeRegistry,
-        expected_previous_release:[u8;32],handler:F,
-    )->Result<(),ActorRouteError>
+        expected_previous_release:[u8;32],
+        expected_target_release:[u8;32],handler:F,
+    )->Result<HandlerRebindReceipt<M>,ActorRouteError>
     where F:FnMut(M,&ActorContext)->ActorDecision+Send+'static{
         if pause.actor_id()!=self.actor.id(){
             dispose_guest(handler);
@@ -96,8 +154,13 @@ impl<M:Send+'static> VersionedActorRoute<M>{
             dispose_guest(handler);
             return Err(ActorRouteError::NotQuiescent);
         }
+        let target=registry.active();
+        if target.release_id!=expected_target_release{
+            dispose_guest(handler);
+            return Err(ActorRouteError::WrongTargetRelease);
+        }
         let next=Arc::new(HandlerVersion{
-            image:registry.active(),
+            image:target,
             callback:Mutex::new(Box::new(handler) as Handler<M>),
         });
         let previous={
@@ -109,12 +172,12 @@ impl<M:Send+'static> VersionedActorRoute<M>{
             }
         };
         match previous{
-            Some(old)=>{
-                // The old handler may run native image unload or custom
-                // user Drop code. Never execute it under route locks.
-                dispose_guest(old);
-                Ok(())
-            }
+            Some(old)=>Ok(HandlerRebindReceipt{
+                actor_id:self.actor.id(),
+                selected:Arc::clone(&self.selected),
+                previous:Some(old),
+                installed:next,
+            }),
             None=>{
                 dispose_guest(next);
                 Err(ActorRouteError::StaleHandlerRelease)
@@ -176,12 +239,14 @@ mod tests{
         assert!(!route.verifies_active_binding(&pause,&registry));
         let new=Arc::new(AtomicUsize::new(0));
         let new_count=Arc::clone(&new);
-        assert_eq!(route.rebind(&pause,&registry,[1;32],move |_:u64,_|{
-            new_count.fetch_add(1,Ordering::SeqCst);
-            ActorDecision::Continue
-        }),Ok(()));
+        let receipt=route.rebind(&pause,&registry,[1;32],[2;32],
+            move |_:u64,_|{
+                new_count.fetch_add(1,Ordering::SeqCst);
+                ActorDecision::Continue
+            }).unwrap();
         assert!(route.verifies_active_binding(&pause,&registry));
         assert_eq!(route.current_release(),(2,[2;32]));
+        drop(receipt); // health gate accepted; old route no longer needed
         assert!(pause.resume());
         route.actor().try_send(2).unwrap();
         until(||new.load(Ordering::SeqCst)==1);
@@ -199,14 +264,63 @@ mod tests{
             &runtime,3,registry.active(),|_:u64,_|ActorDecision::Continue
         ).unwrap();
         let other_pause=second.actor().request_pause_after_drain().unwrap();
-        assert_eq!(first.rebind(&other_pause,&registry,[1;32],
-            |_:u64,_|ActorDecision::Stop),Err(ActorRouteError::WrongActor));
+        assert!(matches!(
+            first.rebind(&other_pause,&registry,[1;32],[1;32],
+                |_:u64,_|ActorDecision::Stop),
+            Err(ActorRouteError::WrongActor)
+        ));
         assert!(other_pause.resume());
         let pause=first.actor().request_pause_after_drain().unwrap();
-        assert_eq!(first.rebind(&pause,&registry,[9;32],
-            |_:u64,_|ActorDecision::Stop),
-            Err(ActorRouteError::StaleHandlerRelease));
+        assert!(matches!(
+            first.rebind(&pause,&registry,[9;32],[1;32],
+                |_:u64,_|ActorDecision::Stop),
+            Err(ActorRouteError::StaleHandlerRelease)
+        ));
         assert_eq!(first.current_release(),(1,[1;32]));
+        assert!(pause.resume());
+        runtime.shutdown();
+    }
+    #[test]
+    fn handler_receipt_rolls_back_exact_previous_handler_after_rejected_release(){
+        let registry=CodeRegistry::new(image(1),3).unwrap();
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let old=Arc::new(AtomicUsize::new(0));
+        let old_handle=Arc::clone(&old);
+        let route=VersionedActorRoute::spawn(
+            &runtime,4,registry.active(),move |_:u64,_|{
+                old_handle.fetch_add(1,Ordering::SeqCst);
+                ActorDecision::Continue
+            }
+        ).unwrap();
+        registry.stage(image(2)).unwrap();
+        drop(registry.activate(2).unwrap());
+        let pause=route.actor().request_pause_after_drain().unwrap();
+        let receipt=route.rebind(&pause,&registry,[1;32],[2;32],
+            |_:u64,_|ActorDecision::Stop).unwrap();
+        assert_eq!(route.current_release(),(2,[2;32]));
+        drop(registry.activate(1).unwrap());
+        assert!(receipt.rollback(&pause).is_ok());
+        assert_eq!(route.current_release(),(1,[1;32]));
+        assert!(route.verifies_active_binding(&pause,&registry));
+        assert!(pause.resume());
+        route.actor().try_send(3).unwrap();
+        until(||old.load(Ordering::SeqCst)==1);
+        runtime.shutdown();
+    }
+    #[test]
+    fn route_rejects_wrong_target_release_without_modifying_handler(){
+        let registry=CodeRegistry::new(image(1),3).unwrap();
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let route=VersionedActorRoute::spawn(
+            &runtime,3,registry.active(),|_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        let pause=route.actor().request_pause_after_drain().unwrap();
+        assert!(matches!(
+            route.rebind(&pause,&registry,[1;32],[9;32],
+                |_:u64,_|ActorDecision::Stop),
+            Err(ActorRouteError::WrongTargetRelease)
+        ));
+        assert_eq!(route.current_release(),(1,[1;32]));
         assert!(pause.resume());
         runtime.shutdown();
     }
@@ -231,8 +345,11 @@ mod tests{
         assert_eq!(registry.reclaim(),Vec::<u64>::new());
         assert!(!unloaded.load(Ordering::SeqCst));
         let pause=route.actor().request_pause_after_drain().unwrap();
-        route.rebind(&pause,&registry,[1;32],
+        let receipt=route.rebind(&pause,&registry,[1;32],[2;32],
             |_:u64,_|ActorDecision::Continue).unwrap();
+        assert_eq!(registry.reclaim(),Vec::<u64>::new(),
+            "rollback receipt still pins the former CodeImage");
+        drop(receipt);
         assert!(pause.resume());
         assert_eq!(registry.reclaim(),vec![1]);
         assert!(unloaded.load(Ordering::SeqCst));
