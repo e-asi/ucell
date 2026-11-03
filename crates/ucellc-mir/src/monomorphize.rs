@@ -23,23 +23,32 @@ fn fail<T>(message:impl Into<String>)->Result<T>{Err(Error(message.into()))}
 /// Type variables are scalar, but may be nested exactly one level
 /// inside Option<T> and Result<T,E>. These resolve to the already
 /// supported native tagged value ABI after monomorphization.
+const MAX_GENERIC_TYPE_DEPTH:usize=16;
 fn validate_profile_type(
  ty:&Type,declared:&HashSet<String>,used:&mut HashSet<String>
 )->Result<()>{
- if ty.arguments.is_empty(){
-  if declared.contains(&ty.name){used.insert(ty.name.clone());return Ok(());}
-  if scalar(&ty.name){return Ok(());}
-  return fail(format!("unsupported type {} in generic signature",ty.name));
+ fn validate(ty:&Type,declared:&HashSet<String>,
+  used:&mut HashSet<String>,depth:usize
+ )->Result<()>{
+  if depth>MAX_GENERIC_TYPE_DEPTH{
+   return fail("generic sum type exceeds maximum nesting depth");
+  }
+  if ty.arguments.is_empty(){
+   if declared.contains(&ty.name){used.insert(ty.name.clone());return Ok(());}
+   if scalar(&ty.name){return Ok(());}
+   return fail(format!("unsupported type {} in generic signature",ty.name));
+  }
+  let count=match ty.name.as_str(){
+   "Option"=>1,"Result"=>2,
+   _=>return fail("generic profile supports only Option/Result type constructors"),
+  };
+  if ty.arguments.len()!=count{
+   return fail("generic Option/Result has invalid type arity");
+  }
+  for arg in &ty.arguments{validate(arg,declared,used,depth+1)?;}
+  Ok(())
  }
- let count=match ty.name.as_str(){
-  "Option"=>1,"Result"=>2,
-  _=>return fail("generic profile supports only shallow Option/Result types"),
- };
- if ty.arguments.len()!=count||ty.arguments.iter().any(|a|!a.arguments.is_empty()){
-  return fail("generic Option/Result requires scalar payload type arguments");
- }
- for arg in &ty.arguments{validate_profile_type(arg,declared,used)?;}
- Ok(())
+ validate(ty,declared,used,0)
 }
 /// Validate ALL template signatures, even templates not instantiated.
 fn validate_template_signature(function:&Function)->Result<()>{
