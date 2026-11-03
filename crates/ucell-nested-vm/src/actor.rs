@@ -125,12 +125,18 @@ impl ActorPlan{
 /// performed while holding one short per-Actor mutex so the comparison
 /// and state replacement cannot be separated by another message.
 /// There is no database, distributed transaction or durable journal.
-pub struct ActorStore{
+/// One lock protects the Actor's type identity, state revision,
+/// complete canonical state and active release identity. An additive
+/// hot update cannot publish half of its new schema or state.
+struct StoredActor{
  type_id:u128,
  schema_version:u32,
  directory_hash:[u8;32],
- state:Mutex<(u64,WireValue)>,
+ revision:u64,
+ state:WireValue,
+ active_image:Option<Arc<CodeImage>>,
 }
+pub struct ActorStore{state:Mutex<StoredActor>}
 impl ActorStore{
  pub fn new(plan:&ActorPlan,initial:&WireValue,revision:u64)
   ->Result<Self,Fault>{
@@ -139,74 +145,153 @@ impl ActorStore{
   }
   let initial=plan.contract.validate_state(initial)
    .map_err(|e|invalid(e.0))?;
-  Ok(Self{
+  Ok(Self{state:Mutex::new(StoredActor{
    type_id:plan.contract.actor_type_id,
    schema_version:plan.contract.version,
    directory_hash:plan.contract.directory_hash,
-   state:Mutex::new((revision,initial)),
-  })
+   revision,state:initial,active_image:None,
+  })})
  }
- pub(crate) fn check_contract(&self,contract:&ActorTypeContract)->Result<(),Fault>{
-  if self.type_id!=contract.actor_type_id||
-     self.schema_version!=contract.version||
-     self.directory_hash!=contract.directory_hash{
+ /// Create an Actor bound to one already-authenticated CodeImage.
+ /// Caller must verify release signatures before passing an image.
+ pub fn new_pinned(
+  plan:&ActorPlan,initial:&WireValue,revision:u64,
+  image:Arc<CodeImage>
+ )->Result<Self,Fault>{
+  if image.state_schema!=plan.contract.version{
+   return Err(Fault::InvalidPlan("Actor pinned image schema mismatch".into()));
+  }
+  let store=Self::new(plan,initial,revision)?;
+  store.state.lock().unwrap_or_else(|p|p.into_inner())
+   .active_image=Some(image);
+  Ok(store)
+ }
+ fn check_guard(
+  state:&StoredActor,contract:&ActorTypeContract
+ )->Result<(),Fault>{
+  if state.type_id!=contract.actor_type_id||
+     state.schema_version!=contract.version||
+     state.directory_hash!=contract.directory_hash{
    return Err(Fault::InvalidPlan("Actor contract differs from stored state".into()));
   }
   Ok(())
  }
- pub fn snapshot(&self)->(u64,WireValue){
-  let lock=self.state.lock().unwrap_or_else(|e|e.into_inner());
-  (lock.0,lock.1.clone())
+ fn check_image(state:&StoredActor,code:&CodeImage)->Result<(),Fault>{
+  if code.state_schema!=state.schema_version{
+   return Err(Fault::InvalidPlan("Actor image schema version mismatch".into()));
+  }
+  if let Some(active)=&state.active_image{
+   if active.version!=code.version||
+      active.release_id!=code.release_id{
+    return Err(Fault::InvalidPlan(
+     "Actor invocation is pinned to a different CodeImage release".into()
+    ));
+   }
+  }
+  Ok(())
  }
- pub fn start(&self,plan:&ActorPlan,code:Arc<CodeImage>,
-  handler_id:u32,args:&[Value])->Result<ActorInvocation,Fault>{
-  self.check_contract(&plan.contract)?;
-  let (revision,state)=self.snapshot();
+ pub(crate) fn check_contract(
+  &self,contract:&ActorTypeContract
+ )->Result<(),Fault>{
+  let lock=self.state.lock().unwrap_or_else(|p|p.into_inner());
+  Self::check_guard(&lock,contract)
+ }
+ pub(crate) fn check_code(&self,code:&CodeImage)->Result<(),Fault>{
+  let lock=self.state.lock().unwrap_or_else(|p|p.into_inner());
+  Self::check_image(&lock,code)
+ }
+ pub fn snapshot(&self)->(u64,WireValue){
+  let lock=self.state.lock().unwrap_or_else(|p|p.into_inner());
+  (lock.revision,lock.state.clone())
+ }
+ pub fn start(
+  &self,plan:&ActorPlan,code:Arc<CodeImage>,
+  handler_id:u32,args:&[Value]
+ )->Result<ActorInvocation,Fault>{
+  let (revision,state)={
+   let lock=self.state.lock().unwrap_or_else(|p|p.into_inner());
+   Self::check_guard(&lock,&plan.contract)?;
+   Self::check_image(&lock,&code)?;
+   (lock.revision,lock.state.clone())
+  };
   plan.start(code,&state,revision,handler_id,args)
  }
- /// Admit a native continuation on the current state snapshot.
- ///
  /// # Safety
- /// The entrypoint must come from the SAME pinned, authenticated
- /// CodeImage and match the generated stackless Handler layout.
+ /// The native entrypoint must come from the same authenticated
+ /// CodeImage as the provided and currently pinned release.
  pub unsafe fn start_native(
   &self,plan:&ActorPlan,code:Arc<CodeImage>,
   handler_id:u32,args:&[Value],entry:NativeEntrypoint
  )->Result<NativeActorInvocation,Fault>{
-  self.check_contract(&plan.contract)?;
-  let (revision,state)=self.snapshot();
+  let (revision,state)={
+   let lock=self.state.lock().unwrap_or_else(|p|p.into_inner());
+   Self::check_guard(&lock,&plan.contract)?;
+   Self::check_image(&lock,&code)?;
+   (lock.revision,lock.state.clone())
+  };
   unsafe{plan.start_native(code,&state,revision,handler_id,args,entry)}
  }
- /// Atomically publish the validated native result only when it was
- /// computed from the current revision. The lock covers comparison and
- /// replacement, preventing two resumed Handlers from both committing.
+ /// Publish the next versioned state only if Handler code and input
+ /// snapshot still match the current Actor release and revision.
  pub fn commit_native(
   &self,invocation:&NativeActorInvocation
  )->Result<Option<WireValue>,Fault>{
-  self.check_contract(&invocation.contract)?;
-  let mut guard=self.state.lock().unwrap_or_else(|e|e.into_inner());
-  let revision=guard.0.checked_add(1)
+  let mut guard=self.state.lock().unwrap_or_else(|p|p.into_inner());
+  Self::check_guard(&guard,&invocation.contract)?;
+  Self::check_image(&guard,&invocation.code_image())?;
+  let revision=guard.revision.checked_add(1)
    .ok_or_else(||Fault::InvalidPlan("Actor native revision overflow".into()))?;
-  let Some((next,reply))=invocation.try_finish(&guard.1,guard.0)? else{
-   return Ok(None);
-  };
-  *guard=(revision,next);
+  let Some((next,reply))=invocation.try_finish(
+   &guard.state,guard.revision
+  )? else{return Ok(None);};
+  guard.revision=revision;
+  guard.state=next;
   Ok(Some(reply))
  }
- /// Publish exactly one completed invocation. The monotonic revision
- /// check and next-state replacement are atomic under the same lock.
- /// Stale concurrent work fails, instead of overwriting newer state.
- pub fn commit(&self,invocation:&ActorInvocation)
-  ->Result<Option<WireValue>,Fault>{
-  self.check_contract(&invocation.contract)?;
-  let mut guard=self.state.lock().unwrap_or_else(|e|e.into_inner());
-  let next_revision=guard.0.checked_add(1)
+ pub fn commit(
+  &self,invocation:&ActorInvocation
+ )->Result<Option<WireValue>,Fault>{
+  let mut guard=self.state.lock().unwrap_or_else(|p|p.into_inner());
+  Self::check_guard(&guard,&invocation.contract)?;
+  Self::check_image(&guard,&invocation.code_image())?;
+  let revision=guard.revision.checked_add(1)
    .ok_or_else(||Fault::InvalidPlan("Actor state revision overflow".into()))?;
-  let Some((next,reply))=invocation.try_finish(&guard.1,guard.0)? else{
-   return Ok(None);
-  };
-  *guard=(next_revision,next);
+  let Some((next,reply))=invocation.try_finish(
+   &guard.state,guard.revision
+  )? else{return Ok(None);};
+  guard.revision=revision;
+  guard.state=next;
   Ok(Some(reply))
+ }
+ /// Hot-upgrade the Actor schema and canonical state in one short
+ /// transaction. Existing state fields and Handler contracts must be
+ /// additive-compatible. All old continuations remain bound to their
+ /// original CodeImage and cannot overwrite the newer schema.
+ ///
+ /// The supplied new image must be authenticated by the caller's
+ /// release loader; this method checks identity/contract consistency,
+ /// not a cryptographic signature.
+ pub fn upgrade_additive(
+  &self,old:&ActorPlan,new:&ActorPlan,
+  next_image:Arc<CodeImage>
+ )->Result<(u64,WireValue),Fault>{
+  if next_image.state_schema!=new.contract.version{
+   return Err(Fault::InvalidPlan("new Actor CodeImage schema mismatch".into()));
+  }
+  let mut guard=self.state.lock().unwrap_or_else(|p|p.into_inner());
+  Self::check_guard(&guard,&old.contract)?;
+  old.contract.require_additive(&new.contract)
+   .map_err(|e|Fault::InvalidPlan(e.0))?;
+  let migrated=old.contract.migrate_state(&new.contract,&guard.state)
+   .map_err(|e|Fault::InvalidValue(e.0))?;
+  let revision=guard.revision.checked_add(1)
+   .ok_or_else(||Fault::InvalidPlan("Actor revision exhausted on upgrade".into()))?;
+  guard.schema_version=new.contract.version;
+  guard.directory_hash=new.contract.directory_hash;
+  guard.revision=revision;
+  guard.state=migrated.clone();
+  guard.active_image=Some(next_image);
+  Ok((revision,migrated))
  }
 }
 pub struct ActorInvocation{
