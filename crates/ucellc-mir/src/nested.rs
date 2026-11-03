@@ -74,6 +74,9 @@ fn signature_table(program:&Program)->Result<HashMap<String,Signature>>{
   if f.is_async||!f.type_params.is_empty(){
    return fail("nested native profile requires concrete synchronous functions");
   }
+  if matches!(f.name.as_str(),"Some"|"None"|"Ok"|"Err"){
+   return fail("nested native constructors are reserved function names");
+  }
   let parameters=f.params.iter().map(|p|shape(&p.ty))
    .collect::<Result<Vec<_>>>()?;
   let result=f.output.as_ref().map(shape).transpose()?;
@@ -234,6 +237,8 @@ impl Lower<'_>{
   if arms.is_empty(){return fail("nested native match requires arms");}
   let mut tags=HashSet::new();
   let mut bools=HashSet::new();
+  let mut integers=HashSet::new();
+  let mut wide_integers=HashSet::new();
   let mut wildcard=false;
   for (i,arm) in arms.iter().enumerate(){
    match &arm.pattern{
@@ -254,7 +259,21 @@ impl Lower<'_>{
       return fail("invalid or duplicate nested bool pattern");
      }
     }
-    Pattern::Integer(_)|Pattern::UnsignedInteger(_)=>{}
+    Pattern::Integer(n)=>{
+     if !matches!(source_kind,ValueShape::I64|ValueShape::U64)||
+       matches!(source_kind,ValueShape::U64)&&*n<0||
+       !integers.insert(*n)||
+       matches!(source_kind,ValueShape::U64)&&
+        wide_integers.contains(&(*n as u64)){
+      return fail("invalid or duplicate nested signed integer pattern");
+     }
+    }
+    Pattern::UnsignedInteger(n)=>{
+     if source_kind!=ValueShape::U64||!wide_integers.insert(*n)||
+       *n<=i64::MAX as u64&&integers.contains(&(*n as i64)){
+      return fail("invalid or duplicate nested unsigned integer pattern");
+     }
+    }
    }
   }
   let exhaustive=match source_kind{
