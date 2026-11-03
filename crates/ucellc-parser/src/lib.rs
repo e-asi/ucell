@@ -57,7 +57,7 @@ pub enum Pattern{
 pub struct MatchArm{pub pattern:Pattern,pub body:Vec<Statement>}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Expr{
- Integer(i64),Boolean(bool),String(String),Variable(String),
+ Integer(i64),UnsignedInteger(u64),Boolean(bool),String(String),Variable(String),
  Unary{operator:String,operand:Box<Expr>},
  Binary{operator:String,left:Box<Expr>,right:Box<Expr>},
  Call{callee:Box<Expr>,arguments:Vec<Expr>},
@@ -305,6 +305,7 @@ impl Parser{
    let token=self.current().clone();self.advance();
    match token.kind{
     Kind::Integer(value)=>Expr::Integer(value),
+    Kind::UnsignedInteger(value)=>Expr::UnsignedInteger(value),
     Kind::String(value)=>Expr::String(value),
     Kind::Ident(name) if name=="true"=>Expr::Boolean(true),
     Kind::Ident(name) if name=="false"=>Expr::Boolean(false),
@@ -510,6 +511,15 @@ mod tests{
   assert!(parse("actor Same {} fn Same() {}").is_err());
   let parsed=parse("fn a() {} actor A {} fn b() {}").unwrap();
   assert_eq!(parsed.items.len(),3);
+ }
+ #[test]
+ fn large_u64_literal_is_preserved_in_ast_without_signed_truncation(){
+  let ast=parse("fn main()->u64{return 18446744073709551615;}").unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!("function");};
+  let Statement::Return(Some(Expr::UnsignedInteger(n)))=&f.body[0]
+   else{panic!("u64 literal");};
+  assert_eq!(*n,u64::MAX);
+  assert!(parse("fn main()->u64{return 18446744073709551616;}").is_err());
  }
  #[test]
  fn bounded_type_nesting_and_generic_arity(){
