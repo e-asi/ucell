@@ -9,6 +9,7 @@
 //! distributed routing, persistence and request deduplication are
 //! separate follow-up integrations.
 use std::sync::{Arc,Mutex,MutexGuard};
+use std::time::Instant;
 use ucell_code_lifetime::CodeImage;
 use ucell_mailbox::{TaggedMailbox,Tag,SendError};
 use ucell_scheduler::SchedulerHandle;
@@ -30,6 +31,15 @@ pub struct QueuedCall{
  /// If a hot update replaces it before dispatch, the call fails
  /// explicitly instead of silently executing under another image.
  pub code:Arc<CodeImage>,
+ /// Optional monotonic local deadline, not a durable wall-clock time.
+ /// Host polling is responsible for noticing expiry; this is not
+ /// an autonomous timer or reliable distributed timeout.
+ pub deadline:Option<Instant>,
+}
+impl QueuedCall{
+ pub fn with_deadline(mut self,at:Instant)->Self{
+  self.deadline=Some(at);self
+ }
 }
 #[derive(Debug)]
 pub enum IngressError{
@@ -77,6 +87,9 @@ impl ActorInbox{
  /// the currently installed Actor contract. Backpressure returns the
  /// ORIGINAL owned request, including its pinned CodeImage.
  pub fn try_send(&self,call:QueuedCall)->Result<(),IngressError>{
+  if call.deadline.is_some_and(|at|Instant::now()>=at){
+   return Err(IngressError::Invalid(Fault::DeadlineExceeded,call));
+  }
   if let Err(fault)=self.store.check_contract(self.plan.contract()){
    return Err(IngressError::Invalid(fault,call));
   }
@@ -133,6 +146,16 @@ impl ActorInbox{
  pub fn pump(&self,preferred:&[Tag])->Option<Receipt>{
   let mut drive=lock(&self.drive);
   if let Some(active)=drive.running.as_ref(){
+   if active.queued.deadline.is_some_and(|at|Instant::now()>=at){
+    active.invocation.cancel();
+    if !active.invocation.is_finished(){return None;}
+    let expired=drive.running.take().expect("active expired request");
+    return Some(Receipt{
+     request_id:expired.queued.request_id,
+     handler_id:expired.queued.handler_id,
+     result:Err(Fault::DeadlineExceeded),
+    });
+   }
    if !active.invocation.is_finished(){return None;}
   }
   if let Some(active)=drive.running.take(){
@@ -153,6 +176,12 @@ impl ActorInbox{
    (false,self.pending.try_recv_any().ok().flatten())
   };
   let (_,call)=next?;
+  if call.deadline.is_some_and(|at|Instant::now()>=at){
+   return Some(Receipt{
+    request_id:call.request_id,handler_id:call.handler_id,
+    result:Err(Fault::DeadlineExceeded),
+   });
+  }
   if preferred_hit{
    drive.selected_streak+=1;
   }else{drive.selected_streak=0;}
@@ -208,7 +237,8 @@ mod tests{
  }
  fn call(id:u128,handler_id:u32,args:Vec<Value>,image:&Arc<CodeImage>)->QueuedCall{
   QueuedCall{
-   request_id:id,handler_id,arguments:args,code:Arc::clone(image)
+   request_id:id,handler_id,arguments:args,
+   code:Arc::clone(image),deadline:None
   }
  }
  fn next_receipt(inbox:&ActorInbox,preferred:&[Tag])->Receipt{
