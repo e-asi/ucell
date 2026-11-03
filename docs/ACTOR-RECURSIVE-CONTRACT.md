@@ -20,6 +20,8 @@ ucellc actor-type-contract examples/actor/recursive-contract.cer Inbox 1 ./out
 
 本命令只生成并检查**类型契约元数据**，不会调用 `clang` / `cargo`、编译 Handler 代码，亦不把产物伪装成完整的 Guest ABI 或已签名 ARB。
 
+导出时要求 `OUT_DIR` **尚不存在**：不覆盖旧版本的目录，避免不同版本的目录、Catalog 和状态文件混合。写入失败可能留下不完整的新目录；Host 必须校验全部文件、目录内容及可信发布摘要后才能装载。
+
 ## 编码与校验约定
 
 - `i64/u64/bool` 沿用现有 `Value::I64/U64/Bool`，不会额外转换成 Bytes。
