@@ -95,10 +95,17 @@ fn signature_table(program:&Program)->Result<HashMap<String,Signature>>{
  }
  Ok(table)
 }
+struct LoopFrame{
+ header:Block,after:Block,
+ header_phis:Vec<(String,Reg)>,
+ continue_edges:Vec<(Block,HashMap<String,Reg>)>,
+ break_edges:Vec<(Block,HashMap<String,Reg>)>,
+}
 struct Lower<'a>{
  name:String,signature:Signature,all:&'a HashMap<String,Signature>,
  kinds:Vec<ValueShape>,parameters:Vec<Reg>,
  blocks:Vec<BasicBlock>,current:Block,locals:HashMap<String,Reg>,
+ loops:Vec<LoopFrame>,
 }
 impl Lower<'_>{
  fn reg(&mut self,kind:ValueShape)->Reg{
@@ -484,6 +491,81 @@ impl Lower<'_>{
   }
   Ok(())
  }
+ /// Loop-carried SSA values: the header owns one Phi for every local
+ /// visible before the loop. All ordinary and explicit continue edges
+ /// feed that Phi; normal condition-false and break edges merge at the
+ /// after-loop block. Each edge uses its own actual CFG predecessor.
+ fn while_statement(&mut self,condition:&Expr,body:&[Statement])->Result<()>{
+  let preheader=self.current;
+  let outer=self.locals.clone();
+  let header=self.block();
+  self.exit(Exit::Jump(header))?;
+  self.current=header;
+  let mut names=outer.keys().cloned().collect::<Vec<_>>();
+  names.sort();
+  let mut header_phis=Vec::new();
+  for name in &names{
+   let prior=outer[name];
+   let dest=self.reg(self.kind(prior)?.clone());
+   self.op(Op::Phi{dest,sources:vec![(preheader,prior)]});
+   self.locals.insert(name.clone(),dest);
+   header_phis.push((name.clone(),dest));
+  }
+  let cond=self.expr(condition,&ValueShape::Bool)?;
+  let body_start=self.block();
+  let after=self.block();
+  self.exit(Exit::Branch{condition:cond,yes:body_start,no:after})?;
+  let condition_end=self.current;
+  let header_locals=self.locals.clone();
+  self.loops.push(LoopFrame{
+   header,after,header_phis,
+   continue_edges:Vec::new(),break_edges:Vec::new(),
+  });
+  self.current=body_start;
+  self.locals=header_locals.clone();
+  self.body(body)?;
+  if self.blocks[self.current.0].exit.is_none(){
+   let tail=self.current;
+   let values=self.locals.clone();
+   self.exit(Exit::Jump(header))?;
+   self.loops.last_mut().expect("nested loop stack")
+    .continue_edges.push((tail,values));
+  }
+  let frame=self.loops.pop().expect("balanced nested while lowering");
+  for (name,dest) in &frame.header_phis{
+   let phi=self.blocks[header.0].operations.iter_mut()
+    .find(|op|matches!(op,Op::Phi{dest:r,..} if r==dest))
+    .expect("loop header Phi exists");
+   let Op::Phi{sources,..}=phi else{unreachable!()};
+   for (edge,locals) in &frame.continue_edges{
+    sources.push((*edge,*locals.get(name)
+     .expect("loop continue retains all incoming locals")));
+   }
+  }
+  self.current=after;
+  self.locals=header_locals.clone();
+  let mut exits=vec![(condition_end,header_locals)];
+  exits.extend(frame.break_edges);
+  for name in names{
+   let sources=exits.iter().map(|(edge,locals)|{
+    (*edge,*locals.get(&name).expect("loop exit contains outer local"))
+   }).collect::<Vec<_>>();
+   let first=sources[0].1;
+   let dest=if sources.len()==1{
+    first
+   }else{
+    let kind=self.kind(first)?.clone();
+    if sources.iter().any(|(_,r)|self.kind(*r).ok()!=Some(&kind)){
+     return fail("loop exit has incompatible nested local types");
+    }
+    let dest=self.reg(kind);
+    self.op(Op::Phi{dest,sources});
+    dest
+   };
+   self.locals.insert(name,dest);
+  }
+  Ok(())
+ }
  fn statement(&mut self,statement:&Statement)->Result<()>{
   match statement{
    Statement::Let{name,ty:Some(ty),value}=>{
@@ -556,6 +638,41 @@ impl Lower<'_>{
    Statement::If{condition,then_body,else_body}=>
     self.if_statement(condition,then_body,else_body),
    Statement::Match{scrutinee,arms}=>self.match_statement(scrutinee,arms),
+   Statement::While{condition,body}=>self.while_statement(condition,body),
+   Statement::Break=>{
+    let after=self.loops.last().map(|frame|frame.after).ok_or_else(||
+     Error("break outside nested while".into())
+    )?;
+    let edge=self.current;
+    let values=self.locals.clone();
+    self.exit(Exit::Jump(after))?;
+    self.loops.last_mut().expect("checked while")
+     .break_edges.push((edge,values));
+    Ok(())
+   }
+   Statement::Continue=>{
+    let header=self.loops.last().map(|frame|frame.header).ok_or_else(||
+     Error("continue outside nested while".into())
+    )?;
+    let edge=self.current;
+    let values=self.locals.clone();
+    self.exit(Exit::Jump(header))?;
+    self.loops.last_mut().expect("checked while")
+     .continue_edges.push((edge,values));
+    Ok(())
+   }
+   Statement::Block(statements)=>{
+    let outer=self.locals.clone();
+    self.body(statements)?;
+    let inner=self.locals.clone();
+    self.locals=outer.clone();
+    for name in outer.keys(){
+     if let Some(value)=inner.get(name){
+      self.locals.insert(name.clone(),*value);
+     }
+    }
+    Ok(())
+   }
    _=>fail("unsupported statement in nested native profile"),
   }
  }
@@ -851,7 +968,7 @@ pub fn lower(program:&Program)->Result<Vec<Function>>{
    name:f.name.clone(),signature:signature.clone(),all:&signatures,
    parameters:Vec::new(),kinds:Vec::new(),
    blocks:vec![BasicBlock{operations:Vec::new(),exit:None}],
-   current:Block(0),locals:HashMap::new(),
+   current:Block(0),locals:HashMap::new(),loops:Vec::new(),
   };
   for (p,ty) in f.params.iter().zip(&signature.parameters){
    let r=builder.reg(ty.clone());
