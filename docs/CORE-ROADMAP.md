@@ -31,8 +31,8 @@
 - [x] AST：函数、Actor、状态字段、if/while、有限标量 match、async/await（当前原型）
 - [x] HIR 基础类型检查、模式匹配穷尽性、所有权/effect 早期诊断
 - [x] 本次：非 unit 函数全路径 return 证明，checked 2/8/10/16 进制常量及坏字面量拒绝
-- [~] 函数级泛型：已提交 `fn id<T>(x:T)->T` 解析、闭世界 i64/u64/bool 类型实参推断、最多 256 份原生单态化函数、HIR/MIR/LLVM 贯通（源码未验收）；仍待泛型约束/trait、聚合类型与显式类型参数
-- [~] `Option<T>` / `Result<T,E>` / 后缀 `?`：受限同步 Typed Tagged MIR/LLVM 已支持浅层 Sum 参数、显式类型局部变量和 `?` 早返回；SSA 验证拒绝未定义及跨分支值；**本轮新增同一 LLVM image 内标量 i64/u64/bool 和浅层 Sum 函数混合返回/调用 ABI**，涵盖本地函数与静态多文件公开函数。**尚未编译/执行验收**。**同步 unit 函数与 shallow Sum / 标量在同一 LLVM image 内的混合调用已增加源码实现**（`CallUnit`/`ReturnUnit`、`call void`/`ret void`、unit main；未执行）；泛型 Sum、嵌套 Sum、跨独立代码版本/FFI、Actor/async、所有权/析构仍待做。
+- [~] 函数级泛型：已提交 `fn id<T>(x:T)->T` 解析、闭世界 i64/u64/bool 类型实参推断、最多 256 份原生单态化函数；**新增浅层泛型 `Option<T>` / `Result<T,E>` 签名、参数与返回类型递归替换，以及 `Some/None/Ok/Err` 构造器的上下文推导**。可生成独立的具体 Tagged MIR/LLVM 函数签名；保留 built-in Scalar/Integer/Bool 约束。所有改动仅 SRC，未编译验收；嵌套聚合、完整 trait/约束体系、显式泛型参数、Actor/async 泛型仍待开发
+- [~] `Option<T>` / `Result<T,E>` / 后缀 `?`：受限同步 Typed Tagged MIR/LLVM 已支持浅层 Sum 参数、显式类型局部变量和 `?` 早返回；SSA 验证拒绝未定义及跨分支值；**本轮新增同一 LLVM image 内标量 i64/u64/bool 和浅层 Sum 函数混合返回/调用 ABI**，涵盖本地函数与静态多文件公开函数。**尚未编译/执行验收**。**同步 unit 函数与 shallow Sum / 标量在同一 LLVM image 内的混合调用已增加源码实现**（`CallUnit`/`ReturnUnit`、`call void`/`ret void`、unit main；未执行）；**浅层 Sum 的闭世界单态化已提交源码**；嵌套 Sum、动态/跨独立代码版本泛型 ABI、FFI、Actor/async、所有权/析构仍待做。
 - [~] module/import：已提交同步标量模块的安全本地 DAG 解析、pub 可见性、跨文件符号改名和 `ucellc check-project / emit-project-llvm / build-project`（源码未验收）；Actor 跨模块、结构体、增量编译和版本化 ABI 待做
 - [ ] 借用/生命周期/跨 await 的严格所有权验证（当前仍是保守 AST 扫描）
 - [ ] 完整控制流 MIR、异常和错误返回、类型特化与 LLVM 原生代码生成
