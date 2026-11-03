@@ -18,6 +18,13 @@ fn fail<T>(msg:impl Into<String>)->Result<T>{Err(Error(msg.into()))}
 pub struct Reg(pub usize);
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct Block(pub usize);
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Binary{
+ Add,Subtract,Multiply,Divide,Remainder,
+ Less,LessEqual,Greater,GreaterEqual,NotEqual,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Unary{Neg,Not}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Op{
  Const{dest:Reg,value:Value},
@@ -25,6 +32,8 @@ pub enum Op{
  Test{dest:Reg,source:Reg,variant:SumVariant},
  Extract{dest:Reg,source:Reg,variant:SumVariant},
  Equal{dest:Reg,left:Reg,right:Reg},
+ Binary{dest:Reg,op:Binary,left:Reg,right:Reg},
+ Unary{dest:Reg,op:Unary,value:Reg},
  Call{dest:Reg,name:String,args:Vec<Reg>},
  CallUnit{name:String,args:Vec<Reg>},
  Phi{dest:Reg,sources:Vec<(Block,Reg)>},
@@ -112,6 +121,87 @@ impl Lower<'_>{
  fn expr(&mut self,expr:&Expr,expected:&ValueShape)->Result<Reg>{
   match expr{
    Expr::Group(inner)=>self.expr(inner,expected),
+   Expr::Unary{operator,operand}=>{
+    let op=match operator.as_str(){
+     "-" if *expected==ValueShape::I64=>Unary::Neg,
+     "!" if *expected==ValueShape::Bool=>Unary::Not,
+     _=>return fail("invalid nested unary operation or expected type"),
+    };
+    let value=self.expr(operand,expected)?;
+    let dest=self.reg(expected.clone());
+    self.op(Op::Unary{dest,op,value});
+    Ok(dest)
+   }
+   Expr::Binary{operator,left,right} if operator=="&&"||operator=="||"=>{
+    if *expected!=ValueShape::Bool{
+     return fail("boolean short circuit requires bool result");
+    }
+    let lhs=self.expr(left,&ValueShape::Bool)?;
+    let evaluate=self.block();let skip=self.block();
+    let (yes,no)=if operator=="&&"{(evaluate,skip)}else{(skip,evaluate)};
+    self.exit(Exit::Branch{condition:lhs,yes,no})?;
+    self.current=skip;
+    let skipped=self.reg(ValueShape::Bool);
+    self.op(Op::Const{dest:skipped,value:Value::Bool(operator=="||")});
+    let skip_end=self.current;
+    self.current=evaluate;
+    let rhs=self.expr(right,&ValueShape::Bool)?;
+    let eval_end=self.current;
+    let join=self.block();
+    self.current=skip_end;self.exit(Exit::Jump(join))?;
+    self.current=eval_end;self.exit(Exit::Jump(join))?;
+    self.current=join;
+    let dest=self.reg(ValueShape::Bool);
+    self.op(Op::Phi{dest,sources:vec![(skip_end,skipped),(eval_end,rhs)]});
+    Ok(dest)
+   }
+   Expr::Binary{operator,left,right}=>{
+    let (opcode,operand_kind)=match operator.as_str(){
+     "+"|"-"|"*"|"/"|"%"=>{
+      if !matches!(expected,ValueShape::I64|ValueShape::U64){
+       return fail("nested arithmetic requires integer return kind");
+      }
+      (match operator.as_str(){
+       "+"=>Binary::Add,"-"=>Binary::Subtract,
+       "*"=>Binary::Multiply,"/"=>Binary::Divide,
+       _=>Binary::Remainder
+      },expected.clone())
+     }
+     "=="|"!="|"<"|"<="|">"|">="=>{
+      if *expected!=ValueShape::Bool{
+       return fail("nested comparison must return bool");
+      }
+      let left_kind=self.infer(left).ok();
+      let right_kind=self.infer(right).ok();
+      let kind=if matches!(left.as_ref(),Expr::Integer(n) if *n>=0){
+       right_kind.or(left_kind)
+      }else{left_kind.or(right_kind)}
+       .ok_or_else(||Error("cannot infer nested comparison operands".into()))?;
+      if !matches!(kind,ValueShape::I64|ValueShape::U64|ValueShape::Bool){
+       return fail("nested comparison operands must be scalar");
+      }
+      if !matches!(operator.as_str(),"=="|"!=")&&kind==ValueShape::Bool{
+       return fail("nested ordered comparison requires integer operands");
+      }
+      (match operator.as_str(){
+       "=="=>Binary::NotEqual, // rewritten below as explicit Equal
+       "!="=>Binary::NotEqual,
+       "<"=>Binary::Less,"<="=>Binary::LessEqual,
+       ">"=>Binary::Greater,_=>Binary::GreaterEqual,
+      },kind)
+     }
+     _=>return fail("unsupported nested binary operator"),
+    };
+    let lhs=self.expr(left,&operand_kind)?;
+    let rhs=self.expr(right,&operand_kind)?;
+    let dest=self.reg(expected.clone());
+    if operator=="=="{
+     self.op(Op::Equal{dest,left:lhs,right:rhs});
+    }else{
+     self.op(Op::Binary{dest,op:opcode,left:lhs,right:rhs});
+    }
+    Ok(dest)
+   }
    Expr::Integer(n)=>match expected{
     ValueShape::I64=>{
      let dest=self.reg(expected.clone());
@@ -181,6 +271,18 @@ impl Lower<'_>{
  fn infer(&self,expr:&Expr)->Result<ValueShape>{
   match expr{
    Expr::Group(inner)=>self.infer(inner),
+   Expr::Unary{operator,operand}=>match operator.as_str(){
+    "!"=>Ok(ValueShape::Bool),
+    "-"=>self.infer(operand),
+    _=>fail("cannot infer nested unary expression"),
+   },
+   Expr::Binary{operator,left,right}=>match operator.as_str(){
+    "=="|"!="|"<"|"<="|">"|">="|"&&"|"||"=>
+     Ok(ValueShape::Bool),
+    "+"|"-"|"*"|"/"|"%"=>
+     self.infer(left).or_else(|_|self.infer(right)),
+    _=>fail("cannot infer nested binary expression type"),
+   },
    Expr::Integer(_)=>Ok(ValueShape::I64),
    Expr::UnsignedInteger(_)=>Ok(ValueShape::U64),
    Expr::Boolean(_)=>Ok(ValueShape::Bool),
@@ -393,7 +495,8 @@ impl Lower<'_>{
     self.locals.insert(name.clone(),v);Ok(())
    }
    Statement::Let{ty:None,..}=>fail("nested native local requires explicit type"),
-   Statement::Expr(Expr::Binary{operator,left,right}) if operator=="="=>{
+   Statement::Expr(Expr::Binary{operator,left,right})
+      if matches!(operator.as_str(),"="|"+="|"-="|"*="|"/=")=>{
     let Expr::Variable(name)=left.as_ref() else{
      return fail("nested native assignment target must be a local");
     };
@@ -401,8 +504,21 @@ impl Lower<'_>{
      Error(format!("undeclared nested native assignment {name}"))
     )?;
     let expected=self.kind(old)?.clone();
-    let new=self.expr(right,&expected)?;
-    self.locals.insert(name.clone(),new);
+    let rhs=self.expr(right,&expected)?;
+    let updated=if operator=="="{rhs}else{
+     if !matches!(expected,ValueShape::I64|ValueShape::U64){
+      return fail("nested compound assignment requires integer local");
+     }
+     let opcode=match operator.as_str(){
+      "+="=>Binary::Add,"-="=>Binary::Subtract,
+      "*="=>Binary::Multiply,"/="=>Binary::Divide,
+      _=>unreachable!(),
+     };
+     let dest=self.reg(expected);
+     self.op(Op::Binary{dest,op:opcode,left:old,right:rhs});
+     dest
+    };
+    self.locals.insert(name.clone(),updated);
     Ok(())
    }
    Statement::Expr(Expr::Call{callee,arguments})=>{
@@ -528,6 +644,7 @@ pub fn verify(function:&Function,all:&HashMap<String,Signature>)->Result<()>{
    let dest=match op{
     Op::Const{dest,..}|Op::Make{dest,..}|Op::Test{dest,..}|
     Op::Extract{dest,..}|Op::Equal{dest,..}|
+    Op::Binary{dest,..}|Op::Unary{dest,..}|
     Op::Call{dest,..}|Op::Phi{dest,..}=>Some(*dest),
     Op::CallUnit{..}=>None,
    };
@@ -616,6 +733,43 @@ pub fn verify(function:&Function,all:&HashMap<String,Signature>)->Result<()>{
       return fail("nested equality requires matching scalar types");
      }
      used.extend([*left,*right]);
+    }
+    Op::Binary{dest,op,left,right}=>{
+     let lhs=kind(*left)?;
+     let rhs=kind(*right)?;
+     if lhs!=rhs{return fail("nested binary arguments have different types");}
+     let result=kind(*dest)?;
+     match op{
+      Binary::Add|Binary::Subtract|Binary::Multiply|
+      Binary::Divide|Binary::Remainder=>{
+       if !matches!(lhs,ValueShape::I64|ValueShape::U64)||result!=lhs{
+        return fail("nested arithmetic must preserve integer type");
+       }
+      }
+      Binary::Less|Binary::LessEqual|Binary::Greater|Binary::GreaterEqual=>{
+       if !matches!(lhs,ValueShape::I64|ValueShape::U64)||
+          result!=&ValueShape::Bool{
+        return fail("nested ordering requires same-type integer operands");
+       }
+      }
+      Binary::NotEqual=>{
+       if !matches!(lhs,ValueShape::I64|ValueShape::U64|ValueShape::Bool)||
+          result!=&ValueShape::Bool{
+        return fail("nested inequality requires same-type scalars");
+       }
+      }
+     }
+     used.extend([*left,*right]);
+    }
+    Op::Unary{dest,op,value}=>{
+     let input=kind(*value)?;
+     let output=kind(*dest)?;
+     match op{
+      Unary::Neg if input==&ValueShape::I64&&output==input=>{},
+      Unary::Not if input==&ValueShape::Bool&&output==input=>{},
+      _=>return fail("invalid nested unary operation types"),
+     }
+     used.push(*value);
     }
     Op::Call{name,args,..}|Op::CallUnit{name,args}=>{
      let sig=all.get(name).ok_or_else(||
