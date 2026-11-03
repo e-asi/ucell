@@ -633,6 +633,23 @@ mod tests{
   )));
  }
  #[test]
+ fn constructor_literals_are_not_biased_by_generic_argument_order(){
+  let source=
+   "fn choose<T>(a:Option<T>,b:T)->Option<T>{return a;} \
+    fn choose_reverse<T>(b:T,a:Option<T>)->Option<T>{return a;} \
+    fn main(){let upper:u64=18446744073709551615; \
+    choose(Some(7),upper);choose_reverse(upper,Some(7));}";
+  let expanded=specialize(&parse(source).unwrap()).unwrap();
+  for name in ["__ucell_mono_choose__u64","__ucell_mono_choose_reverse__u64"]{
+   assert!(expanded.items.iter().any(|item|matches!(item,
+    Item::Function(f) if f.name==name
+   )),"missing specialization: {name}");
+  }
+  assert!(!expanded.items.iter().any(|item|matches!(item,
+   Item::Function(f) if f.name=="__ucell_mono_choose__i64"
+  )));
+ }
+ #[test]
  fn shallow_sum_constructors_infer_from_context_without_temp_locals(){
   let source=
    "fn forward<T>(x:Option<T>)->Option<T>{return x;} \
