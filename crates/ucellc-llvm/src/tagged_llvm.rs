@@ -12,7 +12,7 @@ fn scalar(t:Scalar)->&'static str{
  match t{Scalar::Bool=>"i1",Scalar::I64|Scalar::U64=>"i64"}
 }
 fn kind_ty(kind:Kind)->&'static str{
- match kind{Kind::Scalar(t)=>scalar(t),Kind::Sum(s)=>llvm(s)}
+ match kind{Kind::Scalar(t)=>scalar(t),Kind::Sum(s)=>llvm(s),Kind::Unit=>"void"}
 }
 fn wide(sum:Sum)->bool{
  match sum{
@@ -202,6 +202,16 @@ impl Writer{
    Op::Not{dest,value}=>self.line(format!(
     "{} = xor i1 {}, true",reg(*dest),reg(*value)
    )),
+   Op::CallUnit{name,args}=>{
+    let sig=all.get(name).ok_or_else(||
+     CodegenError("unknown unit callee".into())
+    )?;
+    if sig.result!=Kind::Unit{return fail("unit call requires void callee");}
+    let values=args.iter().zip(&sig.parameters)
+     .map(|(arg,kind)|format!("{} {}",kind_ty(*kind),reg(*arg)))
+     .collect::<Vec<_>>().join(", ");
+    self.line(format!("call void @{}({values})",symbol(name)?));
+   }
    Op::Call{dest,name,args}=>{
     let sig=all.get(name).ok_or_else(||
      CodegenError("unknown tagged callee".into())
@@ -325,6 +335,7 @@ impl Writer{
     Exit::Return(result)=>self.line(format!(
      "ret {output} {}",reg(*result)
     )),
+    Exit::ReturnUnit=>self.line("ret void"),
     Exit::Jump(target)=>self.line(format!("br label %bb{}",target.0)),
     Exit::Branch{cond,yes,no}=>self.line(format!(
      "br i1 {}, label %bb{}, label %bb{}",
@@ -388,6 +399,10 @@ pub fn emit_ir(program:&Program)->Result<String>{
  writer.lines.push("define i32 @main() {".into());
  writer.label("entry");
  match result{
+  Kind::Unit=>{
+   writer.line("call void @ucell_main()");
+   writer.line("ret i32 0");
+  }
   Kind::Scalar(kind)=>{
    writer.line(format!(
     "%exitresult = call {} @ucell_main()",scalar(kind)
