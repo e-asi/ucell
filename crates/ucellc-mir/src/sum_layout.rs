@@ -381,6 +381,38 @@ mod tests{
   assert!(shape.decode(&nested).is_err());
  }
  #[test]
+ fn nested_variant_slots_and_abi_descriptors_are_exact(){
+  let inner=ValueShape::Option(Box::new(ValueShape::U64));
+  let shape=ValueShape::Result(
+   Box::new(inner.clone()),Box::new(ValueShape::Bool)
+  );
+  let ok=shape.variant_slot(SumVariant::Ok).unwrap();
+  let err=shape.variant_slot(SumVariant::Err).unwrap();
+  assert_eq!(ok.tag,0);
+  assert_eq!(err.tag,1);
+  assert_eq!(ok.payload,Some(&inner));
+  assert_eq!(ok.payload_offset,Some(8));
+  assert_eq!(err.payload,Some(&ValueShape::Bool));
+  assert_eq!(err.payload_offset,Some(8));
+  assert!(shape.variant_slot(SumVariant::Some).is_err());
+  let no=inner.variant_slot(SumVariant::None).unwrap();
+  assert_eq!(no.tag,0);
+  assert!(no.payload.is_none());
+  assert_eq!(no.payload_offset,None);
+  assert_eq!(inner.variant_slot(SumVariant::Some).unwrap().payload_offset,Some(8));
+  let d=shape.descriptor().unwrap();
+  assert_eq!(d,"UCELL-INLINE-LE-v1:Result<Option<u64>,bool>:size=24:align=8");
+  assert_ne!(d,ValueShape::Result(Box::new(ValueShape::Bool),
+    Box::new(inner)).descriptor().unwrap());
+  assert_ne!(ValueShape::Option(Box::new(ValueShape::I64))
+    .descriptor().unwrap(),ValueShape::Option(Box::new(ValueShape::U64))
+    .descriptor().unwrap());
+  assert_eq!(shape.llvm_storage_type().unwrap(),"{ i8, [2 x i64] }");
+  assert_eq!(ValueShape::Option(Box::new(ValueShape::Bool))
+    .llvm_storage_type().unwrap(),"{ i8, [1 x i8] }");
+  assert_eq!(ValueShape::I64.llvm_storage_type().unwrap(),"i64");
+ }
+ #[test]
  fn scalar_codec_is_lossless_and_rejects_noncanonical_bool(){
   for (shape,value) in [
    (ValueShape::I64,Value::I64(i64::MIN)),
