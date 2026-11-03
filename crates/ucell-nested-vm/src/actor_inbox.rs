@@ -11,7 +11,7 @@
 use std::sync::{Arc,Mutex,MutexGuard};
 use std::time::Instant;
 use ucell_code_lifetime::CodeImage;
-use ucell_mailbox::{TaggedMailbox,Tag,SendError,HandoffError};
+use ucell_mailbox::{TaggedMailbox,Tag,SendError,SendBatchError,HandoffError};
 use ucell_scheduler::SchedulerHandle;
 use ucell_schema::Value as WireValue;
 use ucellc_mir::sum_layout::Value;
@@ -45,6 +45,23 @@ impl QueuedCall{
 pub enum IngressError{
  Invalid(Fault,QueuedCall),
  Queue(SendError<QueuedCall>),
+}
+/// All-or-nothing typed ingress batch: callers always recover the
+/// ORIGINAL message objects on any validation or capacity failure.
+#[derive(Debug)]
+pub enum IngressBatchError{
+ Invalid(Fault,Vec<QueuedCall>),
+ Full(Vec<QueuedCall>),
+ Closed(Vec<QueuedCall>),
+ SequenceExhausted(Vec<QueuedCall>),
+}
+impl IngressBatchError{
+ pub fn into_messages(self)->Vec<QueuedCall>{
+  match self{
+   Self::Invalid(_,calls)|Self::Full(calls)|
+   Self::Closed(calls)|Self::SequenceExhausted(calls)=>calls,
+  }
+ }
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Receipt{
@@ -155,6 +172,76 @@ impl ActorInbox{
   match self.pending.try_send(Tag::from(call.handler_id),call){
    Ok(())=>{*release=Some(incoming);Ok(())}
    Err(err)=>Err(IngressError::Queue(err)),
+  }
+ }
+ /// Type-check and enqueue a homogeneous release-bound batch under
+ /// one mailbox lock. Failure is atomic and returns all owned calls.
+ /// The queue's order is unchanged by any rejected batch.
+ pub fn try_send_batch(
+  &self,calls:Vec<QueuedCall>
+ )->Result<(),IngressBatchError>{
+  if calls.is_empty(){return Ok(());}
+  if calls.len()>ucell_mailbox::MAX_RECEIVE_BATCH{
+   return Err(IngressBatchError::Invalid(
+    Fault::InvalidPlan("Actor ingress batch exceeds 4096 messages".into()),
+    calls
+   ));
+  }
+  let release=(calls[0].code.version,calls[0].code.release_id);
+  let preflight=calls.iter().try_for_each(|call|->Result<(),Fault>{
+   if (call.code.version,call.code.release_id)!=release{
+    return Err(Fault::InvalidPlan(
+     "Actor batch mixes CodeImage releases".into()
+    ));
+   }
+   if call.deadline.is_some_and(|at|Instant::now()>=at){
+    return Err(Fault::DeadlineExceeded);
+   }
+   let handler=self.plan.contract().handlers.iter()
+    .find(|handler|handler.id==call.handler_id)
+    .ok_or_else(||Fault::InvalidPlan("unknown batched Handler".into()))?;
+   if handler.arguments.len()!=call.arguments.len(){
+    return Err(Fault::InvalidValue("Actor batched argument arity mismatch".into()));
+   }
+   for (field,value) in handler.arguments.iter().zip(&call.arguments){
+    field.shape.encode(value).map_err(|e|Fault::InvalidValue(e.0))?;
+   }
+   Ok(())
+  });
+  if let Err(fault)=preflight{
+   return Err(IngressBatchError::Invalid(fault,calls));
+  }
+  let _admission=lock(&self.admission);
+  if let Err(fault)=self.store.check_contract(self.plan.contract()){
+   return Err(IngressBatchError::Invalid(fault,calls));
+  }
+  if let Err(fault)=self.store.check_code(&calls[0].code){
+   return Err(IngressBatchError::Invalid(fault,calls));
+  }
+  let mut installed=lock(&self.ingress_release);
+  if installed.is_some_and(|old|old!=release){
+   return Err(IngressBatchError::Invalid(
+    Fault::InvalidPlan("Actor mailbox release mismatch".into()),calls
+   ));
+  }
+  let batch=calls.into_iter().map(|call|(
+   Tag::from(call.handler_id),call
+  )).collect::<Vec<_>>();
+  match self.pending.try_send_batch(batch){
+   Ok(())=>{
+    *installed=Some(release);
+    Ok(())
+   }
+   Err(error)=>{
+    let strip=|items:Vec<(Tag,QueuedCall)>|
+     items.into_iter().map(|(_,call)|call).collect();
+    Err(match error{
+     SendBatchError::Full(items)=>IngressBatchError::Full(strip(items)),
+     SendBatchError::Closed(items)=>IngressBatchError::Closed(strip(items)),
+     SendBatchError::SequenceExhausted(items)=>
+      IngressBatchError::SequenceExhausted(strip(items)),
+    })
+   }
   }
  }
  /// Stop new admissions; existing pending and in-flight calls may
