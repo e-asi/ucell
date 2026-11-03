@@ -118,6 +118,10 @@ impl ActorInbox{
    ingress_release:Mutex::new(None),
   }
  }
+ /// The immutable Actor type contract used for all inbox admissions.
+ pub fn contract(&self)->&ucellc_actor::nested_contract::ActorTypeContract{
+  self.plan.contract()
+ }
  pub fn len(&self)->usize{self.pending.len()}
  pub fn available_capacity(&self)->usize{
   self.pending.available_capacity()
