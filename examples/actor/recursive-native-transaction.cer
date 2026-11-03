@@ -1,0 +1,38 @@
+module examples.actor.recursive_transaction;
+
+// Experimental native Actor transactional state output profile.
+// Every Handler invocation produces the reply and ALL state fields
+// in one private LLVM aggregate. GuestV1 validates each output first;
+// Host only receives the new state after the whole result is valid.
+//
+// ucellc actor-nested-llvm-generate recursive-native-transaction.cer Inbox 1 ./out
+
+actor Inbox {
+    state {
+        @id(1) last:Option<Result<u64,bool>>=None()
+        @id(2) enabled:bool=false
+    }
+
+    on @id(7) Save(message:Option<Result<u64,bool>>,active:bool)
+        ->Option<Result<u64,bool>> {
+        state.last=message;
+        state.enabled=active;
+
+        if active {
+            return state.last;
+        } else {
+            return Some(Err(false));
+        }
+    }
+
+    on @id(9) Clear()->Option<Result<u64,bool>> {
+        state.last=None();
+        state.enabled=false;
+        return state.last;
+    }
+
+    on @id(11) Toggle(flag:bool) {
+        state.enabled=flag;
+        return;
+    }
+}
