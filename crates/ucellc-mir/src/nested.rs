@@ -3,9 +3,10 @@
 //! This is a separate opt-in native profile, preserving the old shallow
 //! tagged ABI. Every register carries an exact ValueShape. Extraction
 //! is always checked at the native instruction before reading payloads.
-//! The current source profile supports typed let, immutable values,
-//! variable assignments, returning if/match arms and synchronous calls;
-//! loops, arithmetic, ownership and async/Actor are not yet lowered.
+//! The synchronous source profile supports typed locals, scalar
+//! arithmetic, loops, match and private Actor state captures at every
+//! return. Captured fields form a private multi-value native ABI;
+//! async continuations, ownership and cross-CodeImage ABI are separate.
 use std::collections::{HashMap,HashSet};
 use ucellc_parser::{Program,Item,Expr,Statement,Pattern,MatchArm};
 use crate::sum_layout::{ValueShape,Value,SumVariant};
