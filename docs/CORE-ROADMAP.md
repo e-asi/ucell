@@ -53,6 +53,7 @@
 - [ ] Actor 分层优先级与公平调度、选择性接收的编译器模式规则、减少邮箱锁竞争
 - [ ] 运行时抢占/预算检查、长原生调用隔离、suspend/resume 与取消的资源清理
 - [ ] 事件驱动异步 I/O：Windows IOCP / Linux io_uring 或 epoll，背压与 socket 所有权
+- [~] **Actor 检查点、兼容热更新、按 Handler 索引邮箱（SRC）**：新增 `Machine/NativeFrame` 的带类型与 CodeImage 版本身份的有界检查点导出恢复；`Task/NativeTask` 支持停靠、一次性导出，`ActorInvocation` 的 Ticket 绑定 Handler、Actor 状态快照和 revision；`ActorStore::upgrade_additive` 在同一锁内原子迁移 Schema/状态/类型目录及当前 CodeImage，并拒绝旧任务提交；`ActorStore::export_snapshot/restore_snapshot` 持久化已提交状态的规范版本化字节。消息运行时新增 `ActorInbox`，复用已有 `ucell-mailbox` 索引队列实现选择性接收、公平连续处理上限、容量背压、串行 Handler/原子提交、请求 deadline/取消及热更新旧消息拒绝。实现与限制见 `docs/ACTOR-CHECKPOINT-HOTUPGRADE.md`、`docs/ACTOR-SELECTIVE-INBOX.md`。**仍为 SRC 未运行验收；快照 SHA-256 不提供认证、持久可靠防回滚和跨 CodeImage 迁移仍未完成。**
 - [ ] Arena/对象池/region/引用共享消息、跨 Actor 所有权和内存安全的完整保证
 - [ ] 监督树规模化与 actor 生命周期、内存泄漏/竞态的可重复并发测试
 
@@ -65,7 +66,7 @@
 - [ ] 明确定义单文件构建：本机原生 code + schema + stdlib 元数据 + 资源的完整签名包
 - [ ] 常量时间新入口选择与旧帧留存，禁止悬挂函数地址和未结束回调提前释放
 - [ ] Shadow state 验证→切换→回退的事务化时序；已启动 continuation 的安全生命周期
-- [ ] Actor 状态升级、兼容规则和热迁移失败回退；迁移期间消息有序性
+- [~] Actor 状态升级、兼容规则和热迁移失败回退；已新增 `ActorStore::upgrade_additive` 的单锁 Schema/状态/修订版本/CodeImage pin 原子提交，失败保留旧状态，旧续体不能覆盖新版本；迁移期间严格消息顺序、签名装载和跨节点一致性仍待完成。
 - [ ] Windows DLL 占用缓存、Linux dlopen/dlmopen 限制与依赖库隔离的跨平台验收
 
 验收：不中断其他 Actor 热升级；保留旧执行帧，卸载时无悬挂指针；迁移失败不损坏旧状态。
