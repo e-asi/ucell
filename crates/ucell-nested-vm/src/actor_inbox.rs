@@ -85,6 +85,7 @@ pub struct ActorInbox{
  drive:Mutex<Drive>,
  admission:Mutex<()>,
  compatible:Mutex<Option<CompatibleRoute>>,
+ ingress_release:Mutex<Option<(u64,[u8;32])>>,
 }
 impl ActorInbox{
  pub fn new(
@@ -97,6 +98,7 @@ impl ActorInbox{
    drive:Mutex::new(Drive{running:None,selected_streak:0}),
    admission:Mutex::new(()),
    compatible:Mutex::new(None),
+   ingress_release:Mutex::new(None),
   }
  }
  pub fn len(&self)->usize{self.pending.len()}
@@ -142,8 +144,18 @@ impl ActorInbox{
   if let Err(fault)=self.store.check_code(&call.code){
    return Err(IngressError::Invalid(fault,call));
   }
-  self.pending.try_send(Tag::from(call.handler_id),call)
-   .map_err(IngressError::Queue)
+  let incoming=(call.code.version,call.code.release_id);
+  let mut release=lock(&self.ingress_release);
+  if release.is_some_and(|expected|expected!=incoming){
+   return Err(IngressError::Invalid(
+    Fault::InvalidPlan("Actor inbox cannot mix CodeImage releases".into()),
+    call
+   ));
+  }
+  match self.pending.try_send(Tag::from(call.handler_id),call){
+   Ok(())=>{*release=Some(incoming);Ok(())}
+   Err(err)=>Err(IngressError::Queue(err)),
+  }
  }
  /// Stop new admissions; existing pending and in-flight calls may
  /// still finish. A closed empty queue yields no further results.
