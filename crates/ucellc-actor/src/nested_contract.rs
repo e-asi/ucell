@@ -122,7 +122,6 @@ pub struct HandlerContract{
 /// Exact per-Actor type table. Keep this artifact with the signed
 /// CodeImage and message catalog; Kind::Bytes alone is insufficient
 /// for version compatibility or safe dispatch.
-#[derive(Clone,Debug)]
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum TypedReply{
  Success(Option<InlineValue>),
