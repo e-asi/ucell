@@ -24,6 +24,7 @@ fn usage()->String{
   ucellc build input.cer [output]
   ucellc run input.cer
   ucellc actor-type-contract input.cer ACTOR VERSION OUT_DIR
+  ucellc actor-stackless-llvm-generate input.cer ACTOR VERSION OUT_DIR
   ucellc actor-nested-llvm-generate input.cer ACTOR VERSION OUT_DIR
   ucellc actor-nested-llvm-build input.cer ACTOR VERSION OUT_DIR
   ucellc actor-generate input.cer ACTOR VERSION OUT_DIR
@@ -110,6 +111,84 @@ fn build(input:&Path,output:&Path)->Result<(),String>{
 /// Generate a single native GuestV1 cdylib project. Recursive
 /// Handler IR is linked through a pointer-only C bridge. Each Handler
 /// stages reply and all updated state fields for type-checked commit.
+/// Emit one independently typechecked, native *resumable* SSA
+/// machine per Actor Handler. The generated .ll files have the stable
+/// pointer-only (frame, fuel) C ABI but require CodeImage-owned frame
+/// initialization and a trusted release loader before execution.
+fn actor_stackless_llvm_project(
+ input:&Path,actor:&str,version:u32,output:&Path
+)->Result<(),String>{
+ let source=fs::read_to_string(input).map_err(|e|
+  format!("{}: {e}",input.display())
+ )?;
+ let ast=parse(&source).map_err(|errors|errors.iter().map(|e|
+  format!("{}..{}: {}",e.span.start,e.span.end,e.message)
+ ).collect::<Vec<_>>().join("\n"))?;
+ let (contract,functions)=ucellc_actor::nested_guest_llvm::lower_actor_plan(
+  &ast,actor,version
+ ).map_err(|e|e.0)?;
+ let mut files=Vec::<(String,Vec<u8>)>::new();
+ let mut manifest=format!(
+  "profile=recursive-actor-stackless-native-v1\nactor={actor}\nversion={version}\n   type_id={}\nframe_abi=ptr_frame_ptr_u32_fuel\n   frame_magic=UCELLS01\nframe_header_bytes=96\n   codeimage=must_pin_original_signed_release\n",
+  contract.actor_type_id
+ );
+ for handler in &contract.handlers{
+  let name=format!("__ucell_actor_{}_{}",actor,handler.name);
+  let function=functions.iter().find(|f|f.name==name)
+   .ok_or_else(||format!("missing recursive Actor Handler native MIR: {name}"))?;
+  let native=ucellc_llvm::nested_resume_llvm::emit_function(function)
+   .map_err(|e|e.0)?;
+  let fingerprint=native.layout.fingerprint.iter()
+   .map(|b|format!("{b:02x}")).collect::<String>();
+  manifest.push_str(&format!(
+   "\nhandler={}\nname={}\nentry={}\nentry_pc={}\n    step_count={}\nframe_bytes={}\nframe_fingerprint={}\n",
+   handler.id,handler.name,native.entry_symbol,native.entry_pc,
+   native.step_count,native.layout.size,fingerprint
+  ));
+  for (i,slot) in native.layout.registers.iter().enumerate(){
+   manifest.push_str(&format!(
+    "reg.{i}=offset:{},type:{:?}\n",slot.offset,slot.kind
+   ));
+  }
+  if let Some(slot)=&native.layout.output_reply{
+   manifest.push_str(&format!(
+    "reply=offset:{},type:{:?}\n",slot.offset,slot.kind
+   ));
+  }else{manifest.push_str("reply=unit\n");}
+  for (i,slot) in native.layout.output_state.iter().enumerate(){
+   manifest.push_str(&format!(
+    "state.{i}=id:{},offset:{},type:{:?}\n",
+    contract.state[i].id,slot.offset,slot.kind
+   ));
+  }
+  files.push((format!("handler-{}.ll",handler.id),
+   native.llvm_ir.into_bytes()));
+ }
+ let initial=contract.initial_state_bytes().map_err(|e|e.0)?;
+ let catalog=contract.catalog_bytes().map_err(|e|e.0)?;
+ let dir_hash=contract.directory_hash.iter().map(|b|
+  format!("{b:02x}")
+ ).collect::<String>();
+ files.push(("initial-state.bin".into(),initial));
+ files.push(("message-catalog.bin".into(),catalog));
+ files.push(("actor-type-directory.bin".into(),contract.directory));
+ files.push(("actor-type-directory.sha256".into(),dir_hash.into_bytes()));
+ files.push(("native-frame-layout.txt".into(),manifest.into_bytes()));
+ let parent=output.parent().filter(|p|!p.as_os_str().is_empty())
+  .unwrap_or(Path::new("."));
+ fs::create_dir_all(parent).map_err(|e|e.to_string())?;
+ fs::create_dir(output).map_err(|e|format!(
+  "new Actor stackless output directory {}: {e}",output.display()
+ ))?;
+ for (filename,bytes) in files{
+  fs::write(output.join(&filename),bytes).map_err(|e|format!(
+   "write {}: {e}",output.join(&filename).display()
+  ))?;
+ }
+ println!("generated {actor} v{version} recursive stackless LLVM artifacts in {} (SRC only)",
+  output.display());
+ Ok(())
+}
 fn actor_nested_llvm_project(
  input:&Path,actor:&str,version:u32,output:&Path
 )->Result<(),String>{
@@ -514,6 +593,11 @@ fn go()->Result<(),String>{
     }
    }
    println!("linked {} -> {}",&args[3],output.display());
+  }
+  "actor-stackless-llvm-generate"=>{
+   if args.len()!=6{return Err(usage());}
+   let version=args[4].parse::<u32>().map_err(|e|e.to_string())?;
+   actor_stackless_llvm_project(input,&args[3],version,Path::new(&args[5]))?;
   }
   "actor-nested-llvm-generate"|"actor-nested-llvm-build"=>{
    if args.len()!=6{return Err(usage());}
