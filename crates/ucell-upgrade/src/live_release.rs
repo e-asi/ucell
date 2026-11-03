@@ -537,6 +537,72 @@ mod tests{
         runtime.shutdown();
     }
     #[test]
+    fn healthy_commit_keeps_writer_fenced_until_final_paused_actor_resumes(){
+        use ucell_code_lifetime::RegistryError;
+        let registry=Arc::new(CodeRegistry::new(image(1),3).unwrap());
+        let manager=coordinator(Arc::clone(&registry));
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let route=VersionedActorRoute::spawn(
+            &runtime,3,registry.pin(1).unwrap(),
+            |_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        let state=cell();
+        let mut session=PausedReleaseSession::begin(
+            &manager,&[(route.actor(),&state)],schema(2),4096
+        ).unwrap();
+        assert!(matches!(registry.activate(1),Err(RegistryError::PublicationBusy)));
+        session.migrate_and_activate().unwrap();
+        let handler=route.rebind(
+            &session.paused_actors().unwrap()[0],
+            &registry,[1;32],[2;32],
+            |_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        let group=session.finish_healthy_with_routes(&[&route],&registry).unwrap();
+        assert_eq!(manager.phase(),ReleasePhase::Committed);
+        assert!(route.actor().is_paused());
+        assert!(matches!(registry.activate(1),
+            Err(RegistryError::PublicationBusy)),
+            "published but still paused Actors must retain writer ownership");
+        assert_eq!(verify_paused_routes(&group,&[&route],&registry),Ok(()));
+        drop(handler);
+        assert!(matches!(group.resume_all(),Ok(1)));
+        drop(registry.activate(1).unwrap());
+        assert_eq!(registry.active_ticket().0,1);
+        runtime.shutdown();
+    }
+    #[test]
+    fn dropping_published_pause_group_releases_writer_but_keeps_actor_frozen(){
+        let registry=Arc::new(CodeRegistry::new(image(1),3).unwrap());
+        let manager=coordinator(Arc::clone(&registry));
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let route=VersionedActorRoute::spawn(
+            &runtime,3,registry.pin(1).unwrap(),
+            |_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        let state=cell();
+        let mut session=PausedReleaseSession::begin(
+            &manager,&[(route.actor(),&state)],schema(2),4096
+        ).unwrap();
+        session.migrate_and_activate().unwrap();
+        let handler=route.rebind(
+            &session.paused_actors().unwrap()[0],
+            &registry,[1;32],[2;32],
+            |_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        let group=session.finish_healthy_with_routes(&[&route],&registry).unwrap();
+        assert!(route.actor().is_paused());
+        drop(handler);
+        drop(group); // unexpected host exit: fail closed
+        assert!(route.actor().is_paused());
+        assert!(matches!(route.actor().try_send(4),
+            Err(ucell_runtime::SendError::Closed(4))));
+        // Publisher ownership is not leaked forever. A supervising
+        // recovery controller must close/restart the frozen Actor.
+        drop(registry.activate(1).unwrap());
+        assert!(route.actor().close());
+        runtime.shutdown();
+    }
+    #[test]
     fn healthy_session_migrates_and_resumes_same_actor_identity(){
         let registry=Arc::new(CodeRegistry::new(image(1),3).unwrap());
         let manager=coordinator(Arc::clone(&registry));
