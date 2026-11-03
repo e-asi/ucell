@@ -282,3 +282,11 @@
 - Added `VersionedActorRoute<M>` with per-turn pinned CodeImage/Handler snapshots and pause-gated, Release-ID-checked Handler rebind. `HandlerRebindReceipt` retains the exact old callable for health-failure restoration; `verify_paused_routes` rejects mixed generations before ingress reopens. Native unload cleanup is panic-isolated with Handler destruction before CodeImage unpin.
 - Source fixtures now cover successful/rejected three-component release paths, rollback conflicts, wrong Runtime actor identity and native lifetime ordering. See `docs/HOT-UPGRADE-SAFEPOINT.md`.
 - **Outstanding acceptance/engineering:** compile and execute all tests, establish verified native ABI symbols and safe replacement adapter, non-Actor async/FFI/timer callback quiescence, exclusive release publisher fencing through final resume, distributed/side-effect-aware compensation, and measured performance of additional Handler routing locks. No compilation, tests, CI or benchmarks executed in this source-only iteration.
+
+
+### 2026-11-03: registered external work as a native Actor safepoint prerequisite
+
+- P1: Actor mailbox now tracks registered external async/FFI operations with bounded single-owner leases. Pause quiescence and terminal exit wait for BOTH all Handler turns and all registered external work, with atomic admission/pause linearization under the mailbox mutex.
+- P2: VersionedActorRoute supplies pinned `NativeWorkLease` values that preserve the originating HandlerVersion/CodeImage and defer native completion cleanup until the lease finishes. Multiple cleanup callbacks isolate panics; no active-task pin is silently dropped during a release.
+- P2: Rollback state mutation preflights the coordinator's exact active CodeRegistry publication ticket. Still missing: a true single-writer release permit through all Actor state/route/registry steps, native IOCP/epoll/io_uring integration, cancellation ownership for every timer/FFI callback, and multi-node coordination.
+- All source-only regressions remain UNEXECUTED. Actual compilation, race stress and benchmarking must precede performance and safety acceptance.
