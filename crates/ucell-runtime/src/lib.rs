@@ -1086,6 +1086,41 @@ mod tests {
         runtime.shutdown();
     }
     #[test]
+    fn concurrent_external_admission_and_pause_have_one_linearization_order(){
+        use std::sync::Barrier;
+        let mut runtime=Runtime::new(2,1).unwrap();
+        let actor=runtime.spawn(3,|_:u64,_|ActorDecision::Continue).unwrap();
+        for _ in 0..64{
+            let start=Arc::new(Barrier::new(2));
+            let gate=Arc::clone(&start);
+            let producer=actor.clone();
+            let worker=thread::spawn(move||{
+                gate.wait();
+                producer.try_begin_external_work()
+            });
+            start.wait();
+            let pause=actor.request_pause_after_drain().unwrap();
+            match worker.join().unwrap(){
+                Ok(lease)=>{
+                    // The lease won the inbox mutex, so the pause
+                    // MUST wait until that old async operation ends.
+                    assert_eq!(actor.status().external_work,1);
+                    assert!(!pause.is_quiescent());
+                    lease.complete();
+                }
+                Err(ExternalWorkError::Closed)=>{
+                    // The pause won: no new work may enter it.
+                    assert_eq!(actor.status().external_work,0);
+                }
+                Err(error)=>panic!("unexpected external admission error: {error:?}"),
+            }
+            assert!(pause.is_quiescent());
+            assert!(pause.resume());
+        }
+        assert_eq!(actor.status().external_work,0);
+        runtime.shutdown();
+    }
+    #[test]
     fn terminal_actor_exit_is_delayed_until_external_native_work_finishes(){
         let mut runtime=Runtime::new(1,1).unwrap();
         let actor=runtime.spawn(2,|_:u64,_|ActorDecision::Continue).unwrap();
