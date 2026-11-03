@@ -23,6 +23,7 @@ fn usage()->String{
   ucellc emit-async-llvm input.cer FN_OR_ACTOR_HANDLER OUTPUT.ll
   ucellc build input.cer [output]
   ucellc run input.cer
+  ucellc actor-type-contract input.cer ACTOR VERSION OUT_DIR
   ucellc actor-generate input.cer ACTOR VERSION OUT_DIR
   ucellc actor-build input.cer ACTOR VERSION OUT_DIR
   ucellc actor-llvm-generate input.cer ACTOR VERSION OUT_DIR
@@ -99,6 +100,44 @@ fn build(input:&Path,output:&Path)->Result<(),String>{
   .status().map_err(|e|format!("clang not installed or failed to launch: {e}"))?;
  if !status.success(){return Err(format!("clang exited with {status}"));}
  println!("compiled {}",output.display());
+ Ok(())
+}
+/// Export metadata for recursive Actor fields and typed messages.
+/// This does NOT build Handler code or claim the current scalar-only
+/// GuestV1 body compiler accepts recursive state/arguments.
+fn actor_type_contract(
+ input:&Path,actor:&str,version:u32,output:&Path
+)->Result<(),String>{
+ let source=fs::read_to_string(input)
+  .map_err(|e|format!("{}: {e}",input.display()))?;
+ let ast=parse(&source).map_err(|errors|errors.iter().map(|e|
+  format!("{}..{}: {}",e.span.start,e.span.end,e.message)
+ ).collect::<Vec<_>>().join("\n"))?;
+ if !ast.imports.is_empty(){
+  return Err("Actor type contract does not resolve imports; use a linked source".into());
+ }
+ let contract=ucellc_actor::nested_contract::ActorTypeContract::compile(
+  &ast,actor,version
+ ).map_err(|e|e.0)?;
+ // Compute the complete byte artifacts BEFORE creating any output.
+ let initial=contract.initial_state_bytes().map_err(|e|e.0)?;
+ let catalog=contract.catalog_bytes().map_err(|e|e.0)?;
+ let directory=contract.directory;
+ let checksum=contract.directory_hash.iter().map(|byte|
+  format!("{byte:02x}")
+ ).collect::<String>();
+ fs::create_dir_all(output).map_err(|e|e.to_string())?;
+ for (filename,contents) in [
+  ("initial-state.bin",initial.as_slice()),
+  ("message-catalog.bin",catalog.as_slice()),
+  ("actor-type-directory.bin",directory.as_slice()),
+  ("actor-type-directory.sha256",checksum.as_bytes()),
+ ]{
+  fs::write(output.join(filename),contents)
+   .map_err(|e|format!("{}: {e}",output.join(filename).display()))?;
+ }
+ println!("generated recursive Actor type contract {} v{} at {} (metadata only)",
+  actor,version,output.display());
  Ok(())
 }
 fn actor_project(input:&Path,actor:&str,version:u32,output:&Path)->Result<(),String>{
@@ -418,6 +457,11 @@ fn go()->Result<(),String>{
     }
    }
    println!("linked {} -> {}",&args[3],output.display());
+  }
+  "actor-type-contract"=>{
+   if args.len()!=6{return Err(usage());}
+   let version=args[4].parse::<u32>().map_err(|e|e.to_string())?;
+   actor_type_contract(input,&args[3],version,Path::new(&args[5]))?;
   }
   "actor-arb-sign"=>actor_arb_sign(&args)?,
   "actor-check-upgrade"=>{
