@@ -54,7 +54,9 @@ fn validate_template_signature(function:&Function)->Result<()>{
  }
  let mut declared=HashSet::new();
  for name in &function.type_params{
-  if !symbol(name)||scalar(name)||!declared.insert(name.clone()){
+  if !symbol(name)||scalar(name)||
+     matches!(name.as_str(),"Option"|"Result"|"unit"|"String")||
+     !declared.insert(name.clone()){
    return fail(format!("invalid generic type parameter: {name}"));
   }
  }
@@ -87,7 +89,7 @@ fn bound_allows(bound:Option<&str>,kind:&str)->bool{
 }
 fn type_name(ty:&Type)->Result<String>{
  match (ty.name.as_str(),ty.arguments.as_slice()){
-  (name,[]) if scalar(name)=>Ok(name.into()),
+  (name,[]) if scalar(name)||matches!(name,"unit"|"String")=>Ok(name.into()),
   ("Option",[t]) if t.arguments.is_empty()&&scalar(&t.name)=>
    Ok(format!("Option<{}>",t.name)),
   ("Result",[t,e]) if t.arguments.is_empty()&&e.arguments.is_empty()&&
@@ -497,7 +499,8 @@ pub fn specialize(program:&Program)->Result<Program>{
       return fail("generic async functions or too many type parameters unsupported");
      }
      if !symbol(&function.name)||function.type_params.iter().any(|p|
-      !symbol(p)||scalar(p)
+      !symbol(p)||scalar(p)||
+      matches!(p.as_str(),"Option"|"Result"|"unit"|"String")
      ){
       return fail("generic type parameters require distinct non-scalar identifiers");
      }
