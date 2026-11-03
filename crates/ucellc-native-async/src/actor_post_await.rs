@@ -50,6 +50,7 @@ fn value(expr:&Expr,kind:Kind,result_name:&str)->Result<PatchInput>{
   (Kind::Bool,Expr::Boolean(v))=>Value::Bool(*v),
   (Kind::I64,Expr::Integer(n))=>Value::I64(*n),
   (Kind::U64,Expr::Integer(n)) if *n>=0=>Value::U64(*n as u64),
+  (Kind::U64,Expr::UnsignedInteger(n))=>Value::U64(*n),
   (Kind::I64,Expr::Unary{operator,operand}) if operator=="-"=>match operand.as_ref(){
    Expr::Integer(n)=>Value::I64(n.checked_neg()
     .ok_or_else(||error("post-await literal overflow"))?),
