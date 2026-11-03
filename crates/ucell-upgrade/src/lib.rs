@@ -151,6 +151,29 @@ impl UpgradeCoordinator {
         *phase = ReleasePhase::Preflight;
         Ok(())
     }
+    /// Recheck a preflight baseline AFTER winning the exclusive writer
+    /// fence, BEFORE stopping ingress to any Actor. A foreign default
+    /// change between preflight and begin must fail without freezing
+    /// unrelated Actors or preparing their state.
+    pub fn verify_preflight_publication(
+        &self,permit:&PublicationPermit<'_>
+    )->Result<(),UpgradeError>{
+        if !permit.belongs_to(&self.registry){
+            return Err(UpgradeError::ConcurrentActivation);
+        }
+        let phase=lock(&self.phase);
+        if *phase!=ReleasePhase::Preflight{
+            return Err(UpgradeError::InvalidPhase);
+        }
+        let baseline=lock(&self.previous);
+        let previous=baseline.as_ref().ok_or(UpgradeError::UnknownVersion)?;
+        let epoch=(*lock(&self.baseline_epoch))
+            .ok_or(UpgradeError::UnknownVersion)?;
+        if self.registry.active_ticket()!=(previous.version,epoch){
+            return Err(UpgradeError::ConcurrentActivation);
+        }
+        Ok(())
+    }
     pub fn acquire_publication(&self)->Result<PublicationPermit<'_>,UpgradeError>{
         self.registry.try_publication_permit().map_err(|error|match error{
             RegistryError::PublicationBusy=>UpgradeError::PublicationBusy,
