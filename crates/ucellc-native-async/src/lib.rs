@@ -27,7 +27,7 @@ pub struct Generated{
 }
 fn validate_expr(expr:&Expr)->Result<()>{
  match expr{
-  Expr::Integer(_)|Expr::Boolean(_)|Expr::String(_)|Expr::Variable(_)=>Ok(()),
+  Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::Boolean(_)|Expr::String(_)|Expr::Variable(_)=>Ok(()),
   Expr::Group(value)=>validate_expr(value),
   Expr::Unary{operator,operand} if operator=="-"||operator=="!"=>
    validate_expr(operand),
