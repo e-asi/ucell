@@ -153,6 +153,9 @@ impl ActorTypeContract{
  /// claimed here: the current scalar/LLVM guest compiler rejects it.
  pub fn compile(program:&Program,name:&str,version:u32)->Result<Self>{
   if version==0{return Err(error("Actor contract version must be nonzero"));}
+  if !program.imports.is_empty(){
+   return Err(error("Actor contract requires a fully linked program"));
+  }
   let actor=program.items.iter().find_map(|item|match item{
    Item::Actor(a) if a.name==name=>Some(a),_=>None,
   }).ok_or_else(||error(format!("Actor {name} does not exist")))?;
