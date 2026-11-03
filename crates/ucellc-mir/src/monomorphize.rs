@@ -616,6 +616,29 @@ mod tests{
   )));
  }
  #[test]
+ fn shallow_sum_constructors_infer_from_context_without_temp_locals(){
+  let source=
+   "fn forward<T>(x:Option<T>)->Option<T>{return x;} \
+    fn pass<T,E>(x:Result<T,E>)->Result<T,E>{return x;} \
+    fn a()->Option<i64>{return forward(Some(7));} \
+    fn b()->Option<u64>{return forward(Some(7));} \
+    fn c()->Option<bool>{return forward(None());} \
+    fn d()->Result<u64,bool>{return pass(Ok(7));} \
+    fn e()->Result<i64,bool>{return pass(Err(true));}";
+  let output=specialize(&parse(source).unwrap()).unwrap();
+  for name in [
+   "__ucell_mono_forward__i64",
+   "__ucell_mono_forward__u64",
+   "__ucell_mono_forward__bool",
+   "__ucell_mono_pass__u64_bool",
+   "__ucell_mono_pass__i64_bool",
+  ]{
+   assert!(output.items.iter().any(|item|matches!(item,
+    Item::Function(f) if f.name==name
+   )),"missing contextual constructor specialization: {name}");
+  }
+ }
+ #[test]
  fn generic_sum_templates_reject_nested_or_inconsistent_payloads(){
   for invalid in [
    "fn bad<T>(x:Option<Option<T>>)->Option<T>{return None();}",
