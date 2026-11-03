@@ -6,7 +6,8 @@ use ucellc_mir::tagged::{
  self,Block,Error as MirError,Exit,FunctionMir,Kind,Op,Reg,
  Scalar,Signature,Sum,Variant
 };
-use ucellc_parser::Program;
+use ucellc_parser::{Program,Type,Expr};
+use ucellc_mir::sum_layout::{constant_expr,ValueShape};
 use super::{symbol,CodegenError,Result,fail};
 fn scalar(t:Scalar)->&'static str{
  match t{Scalar::Bool=>"i1",Scalar::I64|Scalar::U64=>"i64"}
@@ -456,6 +457,35 @@ pub fn emit_ir(program:&Program)->Result<String>{
  }
  writer.lines.push("}".into());
  Ok(writer.lines.join("\n")+"\n")
+}
+/// Emit a compiler-private, type-checked nested constant as native
+/// LLVM global byte storage, together with its structural type identity.
+///
+/// This is a concrete AST -> canonical layout -> native data bridge.
+/// It is NOT executable nested SSA lowering: no unchecked aggregate
+/// extraction or cross-CodeImage pointer escape is permitted here.
+/// The result can be inserted into a linked LLVM module with a
+/// collision-free symbol name supplied by the caller.
+pub fn emit_inline_constant(name:&str,ty:&Type,expr:&Expr)->Result<String>{
+ let prefix=symbol(name)?;
+ let shape=ValueShape::parse(ty)
+  .map_err(|e|CodegenError(format!("inline constant shape: {}",e.0)))?;
+ let layout=shape.layout()
+  .map_err(|e|CodegenError(format!("inline constant layout: {}",e.0)))?;
+ let (descriptor,bytes)=constant_expr(ty,expr)
+  .map_err(|e|CodegenError(format!("inline constant expression: {}",e.0)))?;
+ if bytes.len()!=layout.size{
+  return fail("inline constant bytes do not match declared layout");
+ }
+ let format_bytes=|bytes:&[u8]|bytes.iter()
+  .map(|value|format!("i8 {value}")).collect::<Vec<_>>().join(", ");
+ let type_bytes=descriptor.as_bytes();
+ Ok(format!(
+  "@{prefix}_inline_data = private unnamed_addr constant [{size} x i8] [{data}], align {align}\n\
+   @{prefix}_inline_type = private unnamed_addr constant [{type_size} x i8] [{types}], align 1\n",
+  size=bytes.len(),data=format_bytes(&bytes),align=layout.align,
+  type_size=type_bytes.len(),types=format_bytes(type_bytes)
+ ))
 }
 #[cfg(test)]
 mod tests{
