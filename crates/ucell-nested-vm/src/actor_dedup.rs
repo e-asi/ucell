@@ -409,6 +409,60 @@ mod tests{
   scheduler.shutdown();
  }
  #[test]
+ fn batch_reservation_is_atomic_and_rejects_duplicate_ids_in_batch(){
+  let (mut scheduler,code,dedup)=setup(8,Duration::from_secs(30));
+  let duplicates=vec![
+   call(20,1,vec![Value::U64(1)],&code),
+   call(20,1,vec![Value::U64(2)],&code),
+  ];
+  let err=dedup.submit_batch(duplicates).unwrap_err();
+  assert!(matches!(err,BatchAdmissionError::Conflict(_)));
+  assert_eq!(dedup.inbox().len(),0);
+  assert_eq!(dedup.tracked(),0);
+  let mixed=vec![
+   call(21,1,vec![Value::U64(3)],&code),
+   call(22,1,vec![Value::Bool(true)],&code),
+  ];
+  let err=dedup.submit_batch(mixed).unwrap_err();
+  assert!(matches!(err,BatchAdmissionError::Invalid(..)));
+  assert_eq!(dedup.inbox().len(),0);
+  assert_eq!(dedup.tracked(),0);
+  dedup.submit_batch(vec![
+   call(21,1,vec![Value::U64(3)],&code),
+   call(22,1,vec![Value::U64(4)],&code),
+  ]).unwrap();
+  assert_eq!(dedup.tracked(),2);
+  assert_eq!(dedup.inbox().len(),2);
+  assert_eq!(dedup.submit(call(21,1,vec![Value::U64(3)],&code)).unwrap(),
+   Admit::Duplicate(Duplicate::Pending));
+  assert!(matches!(
+   dedup.submit_batch(vec![
+    call(23,1,vec![Value::U64(5)],&code),
+    call(21,1,vec![Value::U64(3)],&code),
+   ]),Err(BatchAdmissionError::Conflict(_))
+  ));
+  assert_eq!(dedup.inbox().len(),2);
+  assert_eq!(receipt(&dedup).result,Ok(WireValue::U64(3)));
+  assert_eq!(receipt(&dedup).result,Ok(WireValue::U64(7)));
+  scheduler.shutdown();
+ }
+ #[test]
+ fn batch_capacity_failure_returns_all_original_messages_without_admission(){
+  let (mut scheduler,code,dedup)=setup(2,Duration::from_secs(30));
+  let original=vec![
+   call(44,1,vec![Value::U64(10)],&code),
+   call(45,1,vec![Value::U64(20)],&code),
+   call(46,1,vec![Value::U64(30)],&code),
+  ];
+  let returned=dedup.submit_batch(original).unwrap_err().into_calls();
+  assert_eq!(returned.len(),3);
+  assert_eq!(returned.iter().map(|c|c.request_id).collect::<Vec<_>>(),
+   vec![44,45,46]);
+  assert_eq!(dedup.inbox().len(),0);
+  assert_eq!(dedup.tracked(),0);
+  scheduler.shutdown();
+ }
+ #[test]
  fn completed_results_expire_but_expired_pending_requests_are_not_evicted(){
   let (mut scheduler,code,dedup)=setup(1,Duration::from_millis(1));
   dedup.submit(call(7,1,vec![Value::U64(3)],&code)).unwrap();
