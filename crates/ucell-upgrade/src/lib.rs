@@ -16,7 +16,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// HandlerPanicked/MigrationPanicked error boundary.
 fn dispose_guest<T>(value:T){
     if let Err(payload)=catch_unwind(AssertUnwindSafe(||drop(value))){
-        let _=catch_unwind(AssertUnwindSafe(||drop(payload)));
+        if let Err(nested)=catch_unwind(AssertUnwindSafe(||drop(payload))){
+            // A malicious native destructor may unwind while dropping
+            // its OWN panic payload. Leak that nested payload rather
+            // than risk a third unwind aborting release maintenance.
+            std::mem::forget(nested);
+        }
     }
 }
 
@@ -93,7 +98,7 @@ impl UpgradeCoordinator {
         let mut phase = lock(&self.phase);
         if !matches!(*phase, ReleasePhase::Discovered | ReleasePhase::Committed | ReleasePhase::Aborted) {
             drop(phase);
-            drop(image);
+            dispose_guest(image);
             return Err(UpgradeError::InvalidPhase);
         }
         let version = image.version;
@@ -104,7 +109,7 @@ impl UpgradeCoordinator {
             // keepalive may call back into this coordinator; drop only
             // AFTER releasing the phase mutex, leaving phase unchanged.
             drop(phase);
-            drop(rejected);
+            dispose_guest(rejected);
             return Err(match err{
                 RegistryError::Duplicate => UpgradeError::DuplicateVersion,
                 RegistryError::RetentionLimit => UpgradeError::RetentionLimit,
@@ -173,8 +178,8 @@ impl UpgradeCoordinator {
         *lock(&self.published_epoch)=None;
         *phase=ReleasePhase::Aborted;
         drop(phase);
-        drop(pin);
-        drop(baseline);
+        dispose_guest(pin);
+        dispose_guest(baseline);
         if let Some(version)=target {
             self.registry.retire_if_unpinned(version);
         }
@@ -206,8 +211,8 @@ impl UpgradeCoordinator {
         *lock(&self.published_epoch)=None;
         *phase=ReleasePhase::Aborted;
         drop(phase);
-        drop(staged);
-        drop(old);
+        dispose_guest(staged);
+        dispose_guest(old);
         self.registry.retire_if_unpinned(target);
         Ok(())
     }
@@ -260,8 +265,8 @@ impl UpgradeCoordinator {
         *lock(&self.published_epoch)=None;
         *phase = if healthy { ReleasePhase::Committed } else { ReleasePhase::Aborted };
         drop(phase);
-        drop(former);
-        drop(staged);
+        dispose_guest(former);
+        dispose_guest(staged);
         // A rejected CodeImage may own DLL unload callbacks that reenter
         // the coordinator; never drop them under its phase mutex.
         // If an Actor/continuation still pins the rejected image, keep
@@ -392,13 +397,13 @@ impl VersionedCell {
                 // Panic payload destructors may call cell APIs and must never
                 // execute under the Actor state mutex.
                 dispose_guest(payload);
-                drop(pin);
+                dispose_guest(pin);
                 return Err(UpgradeError::HandlerPanicked);
             }
             Ok(Err(error)) => {
                 drop(inner);
                 drop(next);
-                drop(pin);
+                dispose_guest(pin);
                 return Err(error);
             }
             Ok(Ok(result)) => result,
@@ -406,8 +411,8 @@ impl VersionedCell {
         if let Err(error)=inner.schema.validate(&next) {
             drop(inner);
             drop(next);
-            drop(result);
-            drop(pin);
+            dispose_guest(result);
+            dispose_guest(pin);
             return Err(UpgradeError::Schema(error));
         }
         // Publish a complete shadow value only after validation.
@@ -415,7 +420,7 @@ impl VersionedCell {
         inner.revision+=1;
         drop(inner);
         drop(previous);
-        drop(pin);
+        dispose_guest(pin);
         Ok(result)
     }
 
@@ -457,7 +462,7 @@ impl VersionedCell {
         let old=std::mem::replace(&mut inner.state,next);
         inner.revision+=1;
         drop(inner);
-        drop(old);
+        dispose_guest(old);
         Ok(value)
     }
 
@@ -616,7 +621,7 @@ fn restore_batch_checked_release(
         retired.push((old_code,old_state));
     }
     drop(guards);
-    drop(retired); // Release native DLL handles outside Actor locks.
+    dispose_guest(retired); // Release native DLL handles outside Actor locks.
     Ok(entries.len())
 }
 
@@ -854,7 +859,7 @@ pub fn migrate_additive_batch_checkpointed_bounded(
         retired.push((old_code,old_state));
     }
     drop(guards);
-    drop(retired); // Native release destructor/FFI cleanup outside ALL locks.
+    dispose_guest(retired); // Native release destructor/FFI cleanup outside ALL locks.
     Ok(BatchMigrationReceipt{
         previous:snapshots,target_version:target.version,
         target_release_id:target.release_id,
@@ -1169,6 +1174,49 @@ mod tests {
         assert_eq!(upgrade.phase(),ReleasePhase::Aborted);
         assert_eq!(registry.active().version,3);
         assert_eq!(registry.versions(),vec![1,3]);
+    }
+    struct NativeDropFailure(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for NativeDropFailure{
+        fn drop(&mut self){
+            self.0.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+            panic!("native library close hook failed");
+        }
+    }
+    #[test]
+    fn cancel_prepared_does_not_unwind_on_native_image_unload_failure(){
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        let drops=Arc::new(AtomicUsize::new(0));
+        let registry=Arc::new(CodeRegistry::new(
+            CodeImage::new(1,[1;32],1,()),2
+        ).unwrap());
+        let coordinator=UpgradeCoordinator::new(Arc::clone(&registry));
+        coordinator.prepare_verified(CodeImage::new(
+            2,[2;32],2,NativeDropFailure(Arc::clone(&drops))
+        )).unwrap();
+        coordinator.preflight(2).unwrap();
+        assert_eq!(coordinator.cancel_prepared(),Ok(()));
+        assert_eq!(coordinator.phase(),ReleasePhase::Aborted);
+        assert_eq!(registry.versions(),vec![1]);
+        assert_eq!(drops.load(Ordering::SeqCst),1);
+    }
+    #[test]
+    fn aborting_a_published_native_image_survives_unload_panic(){
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        let drops=Arc::new(AtomicUsize::new(0));
+        let registry=Arc::new(CodeRegistry::new(
+            CodeImage::new(1,[1;32],1,()),2
+        ).unwrap());
+        let coordinator=UpgradeCoordinator::new(Arc::clone(&registry));
+        coordinator.prepare_verified(CodeImage::new(
+            2,[2;32],2,NativeDropFailure(Arc::clone(&drops))
+        )).unwrap();
+        coordinator.preflight(2).unwrap();
+        drop(coordinator.activate().unwrap());
+        coordinator.start_migration().unwrap();
+        assert_eq!(coordinator.commit(false),Ok(()));
+        assert_eq!(registry.active_ticket().0,1);
+        assert_eq!(coordinator.phase(),ReleasePhase::Aborted);
+        assert_eq!(drops.load(Ordering::SeqCst),1);
     }
     #[test]
     fn prepared_release_can_be_cancelled_without_running_migration(){
