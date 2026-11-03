@@ -649,15 +649,17 @@ mod tests{
    "extern \"C\" { fn ucell_actor_Inbox_Echo_invoke("
   ));
   assert!(built.generated.source.contains("if status!=0"));
+  assert!(built.generated.source.contains("let mut fuel:u64=16_384"));
+  assert!(built.generated.source.contains("&mut fuel as *mut u64"));
   assert!(built.generated.source.contains("checked_state(&migrated)"));
   assert!(built.llvm_ir.contains(
-   "define { [24 x i8], [24 x i8], i1 } @ucell___ucell_actor_Inbox_Read("
+   "define { i1, [24 x i8], [24 x i8], i1 } @ucell___ucell_actor_Inbox_Read("
   ),"{}",built.llvm_ir);
   assert!(built.llvm_ir.contains(
    "define i32 @ucell_actor_Inbox_Read_invoke("
   ));
   assert!(built.llvm_ir.contains(
-   "define i32 @ucell_actor_Inbox_Echo_invoke(ptr %in0, ptr %in1, ptr %in2, ptr %stateout0, ptr %stateout1, ptr %out)"
+   "define i32 @ucell_actor_Inbox_Echo_invoke(ptr %in0, ptr %in1, ptr %in2, ptr %stateout0, ptr %stateout1, ptr %out, ptr %fuel)"
   ));
   assert!(built.llvm_ir.contains(
    "define i32 @ucell_actor_Inbox_Enabled_invoke("
@@ -702,7 +704,9 @@ mod tests{
   let result=generate(&program,"Echo",1,Path::new("/tmp/ucell")).unwrap();
   assert!(result.llvm_ir.contains("extractvalue [24 x i8]"));
   assert!(result.llvm_ir.contains("extractvalue [16 x i8]"));
-  assert!(result.llvm_ir.contains("call void @llvm.trap()"));
+  assert!(!result.llvm_ir.contains("call void @llvm.trap()"));
+  assert!(result.llvm_ir.contains("actor_failure:"));
+  assert!(result.llvm_ir.contains("ret { i1, [24 x i8], [24 x i8] } zeroinitializer"));
   assert!(result.generated.source.contains("ValueShape::Option("));
   assert!(result.generated.source.contains("let reply=encode_typed("));
  }
@@ -729,15 +733,7 @@ mod tests{
       on @id(1) Unsafe(input:u64)->u64{
        return __ucell_actor_field_x;
       }}"#,
-   r#"actor Bad{state{@id(1) x:Option<u64>=None()}
-      on @id(1) Unsafe(input:u64)->u64{
-       return input+1;
-      }}"#,
-   r#"actor Bad{state{@id(1) x:Option<u64>=None()}
-      on @id(1) Loop()->Option<u64>{
-       while true{return None();}
-       return state.x;
-      }}"#,
+
    r#"actor Bad{state{@id(1) x:Option<u64>=None()}
       on @id(1) Call()->Option<u64>{
        return helper();
@@ -773,12 +769,12 @@ mod tests{
   "#).unwrap();
   let built=generate(&ast,"Inbox",3,Path::new("/tmp")).unwrap();
   assert!(built.llvm_ir.contains(
-   "define { [24 x i8], [24 x i8], i1 } @ucell___ucell_actor_Inbox_Save("
+   "define { i1, [24 x i8], [24 x i8], i1 } @ucell___ucell_actor_Inbox_Save("
   ));
-  assert!(built.llvm_ir.contains("insertvalue { [24 x i8], [24 x i8], i1 }"));
-  assert!(built.llvm_ir.contains("extractvalue { [24 x i8], [24 x i8], i1 } %result, 0"));
-  assert!(built.llvm_ir.contains("extractvalue { [24 x i8], [24 x i8], i1 } %result, 1"));
-  assert!(built.llvm_ir.contains("extractvalue { [24 x i8], [24 x i8], i1 } %result, 2"));
+  assert!(built.llvm_ir.contains("insertvalue { i1, [24 x i8], [24 x i8], i1 }"));
+  assert!(built.llvm_ir.contains("extractvalue { i1, [24 x i8], [24 x i8], i1 } %result, 1"));
+  assert!(built.llvm_ir.contains("extractvalue { i1, [24 x i8], [24 x i8], i1 } %result, 2"));
+  assert!(built.llvm_ir.contains("extractvalue { i1, [24 x i8], [24 x i8], i1 } %result, 3"));
   assert!(built.generated.source.contains("scratch0.as_mut_ptr()"));
   assert!(built.generated.source.contains("scratch1.as_mut_ptr()"));
   assert!(built.generated.source.contains("candidate.insert(1,encoded0)"));
@@ -799,10 +795,10 @@ mod tests{
   "#).unwrap();
   let output=generate(&ast,"Flag",1,Path::new("/tmp")).unwrap();
   assert!(output.llvm_ir.contains(
-   "define { i1 } @ucell___ucell_actor_Flag_Set(i1 %r0, i1 %r1)"
+   "define { i1, i1 } @ucell___ucell_actor_Flag_Set(i1 %r0, i1 %r1, ptr %fuel)"
   ),"{}",output.llvm_ir);
   assert!(output.llvm_ir.contains(
-   "extractvalue { i1 } %result, 0"
+   "extractvalue { i1, i1 } %result, 1"
   ));
   assert!(output.generated.source.contains("let reply=Value::Null"));
   assert!(output.generated.source.contains("scratch0.as_mut_ptr()"));
