@@ -583,7 +583,8 @@ mod tests{
         runtime.shutdown();
     }
     #[test]
-    fn superseded_registry_release_must_not_rollback_actor_state_before_preflight(){
+    fn foreign_writer_cannot_supersede_release_during_state_rollback(){
+        use ucell_code_lifetime::RegistryError;
         let registry=Arc::new(CodeRegistry::new(image(1),3).unwrap());
         let manager=coordinator(Arc::clone(&registry));
         let mut runtime=Runtime::new(1,1).unwrap();
@@ -594,41 +595,51 @@ mod tests{
         ).unwrap();
         session.migrate_and_activate().unwrap();
         assert_eq!(state.version(),2);
-        // A foreign publisher supersedes the target publication.
-        drop(registry.activate(1).unwrap());
-        assert_eq!(
-            session.rollback_unhealthy().err(),
-            Some(LiveReleaseError::Upgrade(UpgradeError::ConcurrentActivation))
-        );
-        assert_eq!(state.version(),2,
-            "wrong active publication must be detected BEFORE state rollback");
-        assert!(actor.is_paused());
-        assert_eq!(manager.phase(),ReleasePhase::Migrating);
-        assert_eq!(manager.abandon_superseded(),Ok(()));
-        actor.close();
+        assert!(matches!(registry.activate(1),
+            Err(RegistryError::PublicationBusy)));
+        // No outside publisher can move the registry epoch while
+        // state receipt rollback and coordinator commit(false) run.
+        let group=session.rollback_unhealthy().unwrap();
+        assert_eq!(state.version(),1);
+        assert_eq!(registry.active_ticket().0,1);
+        assert!(matches!(registry.activate(2),
+            Err(RegistryError::PublicationBusy)),
+            "writer lock must remain held until Actor resume");
+        assert!(matches!(group.resume_all(),Ok(1)));
+        drop(registry.activate(2).unwrap());
+        assert_eq!(registry.active_ticket().0,2);
         runtime.shutdown();
     }
     #[test]
-    fn external_publication_epoch_conflict_reverts_state_and_stays_frozen(){
+    fn publication_admission_refuses_overlapping_live_sessions_before_pause(){
         let registry=Arc::new(CodeRegistry::new(image(1),3).unwrap());
-        let manager=coordinator(Arc::clone(&registry));
-        let mut runtime=Runtime::new(1,1).unwrap();
-        let actor=runtime.spawn(4,|_:u64,_|ActorDecision::Continue).unwrap();
-        let state=cell();
+        let primary=coordinator(Arc::clone(&registry));
+        let secondary=UpgradeCoordinator::new(Arc::clone(&registry));
+        secondary.prepare_verified(CodeImage::new(3,[3;32],2,())).unwrap();
+        secondary.preflight(3).unwrap();
+        let mut runtime=Runtime::new(2,1).unwrap();
+        let first=runtime.spawn(3,|_:u64,_|ActorDecision::Continue).unwrap();
+        let second=runtime.spawn(3,|_:u64,_|ActorDecision::Continue).unwrap();
+        let first_cell=cell();
+        let second_cell=cell();
         let mut session=PausedReleaseSession::begin(
-            &manager,&[(&actor,&state)],schema(2),4096
+            &primary,&[(&first,&first_cell)],schema(2),4096
         ).unwrap();
-        // ABA: the same default release is republished at a NEW epoch.
-        drop(registry.activate(1).unwrap());
-        assert_eq!(
-            session.migrate_and_activate(),
-            Err(LiveReleaseError::Upgrade(UpgradeError::ConcurrentActivation))
-        );
-        assert_eq!(state.version(),1);
-        assert_eq!(registry.active_ticket().0,1);
-        assert!(actor.is_paused());
+        assert!(matches!(
+            PausedReleaseSession::begin(
+                &secondary,&[(&second,&second_cell)],schema(2),4096
+            ),Err(LiveReleaseError::Upgrade(UpgradeError::PublicationBusy))
+        ));
+        assert!(!second.status().pause_requested,
+            "losing coordinator must NOT freeze any Actors");
         assert_eq!(session.cancel_prepared(),Ok(1));
-        assert!(actor.try_send(8).is_ok());
+        let mut next=PausedReleaseSession::begin(
+            &secondary,&[(&second,&second_cell)],schema(2),4096
+        ).unwrap();
+        assert!(next.all_quiescent());
+        assert_eq!(next.cancel_prepared(),Ok(1));
+        assert!(first.try_send(1).is_ok());
+        assert!(second.try_send(2).is_ok());
         runtime.shutdown();
     }
     #[test]
