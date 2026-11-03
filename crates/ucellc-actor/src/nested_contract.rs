@@ -408,12 +408,13 @@ impl ActorTypeContract{
   // Validate directly against the already compiled immutable
   // Schema. Rebuilding a WireRegistry for every message would
   // allocate and hash the entire handler catalog on the hot path.
-  self.handler_schema(handler_id)?.validate(&WireValue::Record(fields.clone()))
+  let arguments=WireValue::Record(fields);
+  self.handler_schema(handler_id)?.validate(&arguments)
    .map_err(|e|error(format!("typed Actor message schema: {e:?}")))?;
   let envelope=WireEnvelope{
    actor_type_id:self.actor_type_id,
    schema_version:self.version,
-   handler_id,request_id,arguments:WireValue::Record(fields),
+   handler_id,request_id,arguments,
   };
   ucell_wire::encode(&envelope)
    .map_err(|e|error(format!("Actor wire encode: {e:?}")))
