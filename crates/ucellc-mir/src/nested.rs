@@ -1059,6 +1059,89 @@ mod tests{
   verify(select,&symbols(&lowered)).unwrap();
  }
  #[test]
+ fn checked_math_and_short_circuit_bool_lower_to_typed_ssa(){
+  let src=r#"
+   fn evaluate(x:i64,y:i64)->Option<Result<i64,bool>>{
+    let total:i64=x+y*2;
+    if total>=0 && !(x==y){
+     return Some(Ok(total/2));
+    }else{
+     return Some(Err(false));
+    }
+   }
+   fn main()->Option<Result<i64,bool>>{return evaluate(9,1);}
+  "#;
+  let functions=lower(&parse(src).unwrap()).unwrap();
+  let evaluate=functions.iter().find(|f|f.name=="evaluate").unwrap();
+  let ops=evaluate.blocks.iter().flat_map(|b|b.operations.iter())
+   .collect::<Vec<_>>();
+  assert!(ops.iter().any(|o|matches!(o,Op::Binary{op:Binary::Multiply,..})));
+  assert!(ops.iter().any(|o|matches!(o,Op::Binary{op:Binary::Add,..})));
+  assert!(ops.iter().any(|o|matches!(o,Op::Binary{op:Binary::GreaterEqual,..})));
+  assert!(ops.iter().any(|o|matches!(o,Op::Binary{op:Binary::Divide,..})));
+  assert!(ops.iter().any(|o|matches!(o,Op::Unary{op:Unary::Not,..})));
+  assert!(ops.iter().any(|o|matches!(o,Op::Phi{..})));
+  verify(evaluate,&symbols(&functions)).unwrap();
+ }
+ #[test]
+ fn nested_while_break_continue_keep_loop_carried_scalar_and_sum_versions(){
+  let src=r#"
+   fn iterate(limit:u64)->Option<Result<u64,bool>>{
+    let counter:u64=0;
+    let value:Option<Result<u64,bool>>=None();
+    while counter<limit{
+     counter+=1;
+     if counter==2{continue;}
+     value=Some(Ok(counter));
+     if counter==5{break;}
+    }
+    return value;
+   }
+   fn main()->Option<Result<u64,bool>>{return iterate(9);}
+  "#;
+  let functions=lower(&parse(src).unwrap()).unwrap();
+  let func=functions.iter().find(|f|f.name=="iterate").unwrap();
+  let phis=func.blocks.iter().flat_map(|b|b.operations.iter())
+   .filter(|op|matches!(op,Op::Phi{..})).count();
+  assert!(phis>=4,"loop header/exit must merge scalar and sum versions");
+  assert!(func.blocks.iter().flat_map(|b|b.operations.iter()).any(|op|
+   matches!(op,Op::Binary{op:Binary::Less,..})
+  ));
+  verify(func,&symbols(&functions)).unwrap();
+ }
+ #[test]
+ fn nested_while_supports_condition_with_short_circuit_and_early_return(){
+  let src=r#"
+   fn run(limit:u64)->Option<Result<u64,bool>>{
+    let index:u64=0;
+    while index<limit && index<10{
+     if index==4{return Some(Err(true));}
+     index+=1;
+    }
+    return Some(Ok(index));
+   }
+   fn main()->Option<Result<u64,bool>>{return run(8);}
+  "#;
+  let functions=lower(&parse(src).unwrap()).unwrap();
+  let func=functions.iter().find(|f|f.name=="run").unwrap();
+  assert!(func.blocks.iter().flat_map(|b|b.operations.iter()).any(|op|
+   matches!(op,Op::Phi{..})
+  ));
+  verify(func,&symbols(&functions)).unwrap();
+ }
+ #[test]
+ fn nested_numeric_profile_rejects_mixed_signedness_and_wrong_unary_types(){
+  for source in [
+   "fn main()->Option<Result<u64,bool>>{let x:u64=7;let y:i64=-1;let z:u64=x+y;return Some(Ok(z));}",
+   "fn main()->Option<Result<u64,bool>>{let x:u64=7;let z:u64=-x;return Some(Ok(z));}",
+   "fn main()->Option<Result<u64,bool>>{let x:bool=true;let z:bool=x<false;return Some(Ok(7));}",
+   "fn main()->Option<Result<u64,bool>>{break;return Some(Ok(7));}",
+   "fn main()->Option<Result<u64,bool>>{continue;return Some(Ok(7));}",
+  ]{
+   assert!(lower(&parse(source).unwrap()).is_err(),"{source}");
+  }
+ }
+ #[test]
  fn forged_recursive_abi_and_ssa_are_rejected(){
   let functions=lower(&parse(
    "fn main()->Option<Result<u64,bool>>{return Some(Ok(7));}"
