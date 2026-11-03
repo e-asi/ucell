@@ -320,44 +320,36 @@ impl State{
     };
     let template=call_name.and_then(|name|self.templates.get(name)).cloned();
     let signature=call_name.and_then(|name|self.signatures.get(name)).cloned();
-    // Collect all known concrete scalar bindings before recursively
-    // instantiating nested calls. Otherwise same(id(7), u64_value)
-    // eagerly commits id<i64> before discovering T is u64.
+    // Gather constraints before recursively specializing child calls.
+    // This also propagates Option<T>/Result<T,E> contextual arguments
+    // into an inner generic call, without guessing an erased ABI.
     let mut hints=HashMap::<String,String>::new();
     if let Some(template)=&template{
+     let variables=template.type_params.iter().cloned()
+      .collect::<HashSet<_>>();
      if let (Some(expected),Some(output))=(expected,&template.output){
-      if template.type_params.contains(&output.name){
-       hints.insert(output.name.clone(),expected.into());
-      }
+      bind_formal(output,expected,&variables,&mut hints)?;
      }
      for (parameter,arg) in template.params.iter().zip(arguments.iter()){
       if matches!(arg,Expr::Integer(n) if *n>=0){continue;}
-      if template.type_params.contains(&parameter.ty.name){
-       if let Some(known)=self.infer(arg,locals){
-        if let Some(old)=hints.insert(parameter.ty.name.clone(),known.clone()){
-         if old!=known{return fail(format!(
-          "conflicting contextual type for generic parameter {}",parameter.ty.name
-         ));}
-        }
-       }
+      if let Some(actual)=self.infer(arg,locals){
+       bind_formal(&parameter.ty,&actual,&variables,&mut hints)?;
       }
      }
     }
     let mut args=Vec::with_capacity(arguments.len());
     for (index,arg) in arguments.iter().enumerate(){
      let arg_expected=if let Some(template)=&template{
-      template.params.get(index).and_then(|p|{
-       if template.type_params.contains(&p.ty.name){
-        return hints.get(&p.ty.name).map(String::as_str);
-       }
-       if scalar(&p.ty.name){Some(p.ty.name.as_str())}else{None}
-      })
+      template.params.get(index).and_then(|p|
+       substitute(&p.ty,&hints).ok()
+        .and_then(|ty|type_name(&ty).ok())
+      )
      }else{
       signature.as_ref().and_then(|(parameters,_)|
-       parameters.get(index).map(|p|p.name.as_str())
+       parameters.get(index).and_then(|p|type_name(p).ok())
       )
      };
-     args.push(self.expr(arg,locals,arg_expected)?);
+     args.push(self.expr(arg,locals,arg_expected.as_deref())?);
     }
     let rewritten_callee=match callee.as_ref(){
      Expr::Variable(name) if template.is_some()=>
