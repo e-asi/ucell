@@ -27,6 +27,21 @@ fn llvm(sum:Sum)->&'static str{
 fn storage(sum:Sum)->&'static str{
  if wide(sum){"i64"}else{"i1"}
 }
+/// Confirm that the existing shallow register ABI and the recursive
+/// inline layout planner agree before emitting aggregate native code.
+/// Nested payloads still require their own LLVM lowering and cannot
+/// enter the shallow tagged register ABI through this check.
+fn validate_sum_layout(sum:Sum)->Result<()>{
+ let layout=sum.value_shape().layout().map_err(|e|
+  CodegenError(format!("native sum layout: {}",e.0))
+ )?;
+ let (size,align,offset)=if wide(sum){(16,8,8)}else{(2,1,1)};
+ if layout.size!=size||layout.align!=align||
+    layout.tag_offset!=Some(0)||layout.payload_offset!=Some(offset){
+  return fail("tagged LLVM aggregate ABI disagrees with value layout");
+ }
+ Ok(())
+}
 fn reg(reg:Reg)->String{format!("%r{}",reg.0)}
 struct Writer{
  lines:Vec<String>,next:usize,
@@ -369,6 +384,10 @@ pub fn emit_ir(program:&Program)->Result<String>{
  let mut all=HashMap::new();
  for function in &functions{
   symbol(&function.name)?;
+  for kind in function.kinds.iter().chain(function.signature.parameters.iter())
+   .chain(std::iter::once(&function.signature.result)){
+   if let Kind::Sum(sum)=kind{validate_sum_layout(*sum)?;}
+  }
   all.insert(function.name.clone(),function.signature.clone());
  }
  let main=functions.iter().find(|f|f.name=="main").ok_or_else(||
@@ -455,6 +474,23 @@ mod tests{
   assert!(ir.contains("define { i8, i64 } @ucell___ucell_mono_pass__u64_bool"),"{ir}");
   assert!(ir.contains("call { i8, i64 } @ucell___ucell_mono_forward__u64"),"{ir}");
   assert!(ir.contains("call { i8, i64 } @ucell___ucell_mono_pass__u64_bool"),"{ir}");
+ }
+ #[test]
+ fn native_shallow_sum_abi_agrees_with_recursive_nested_layout_planner(){
+  for sum in [
+   Sum::Option(Scalar::Bool),Sum::Option(Scalar::I64),
+   Sum::Option(Scalar::U64),
+   Sum::Result(Scalar::Bool,Scalar::Bool),
+   Sum::Result(Scalar::I64,Scalar::Bool),
+   Sum::Result(Scalar::Bool,Scalar::U64),
+   Sum::Result(Scalar::U64,Scalar::I64),
+  ]{
+   validate_sum_layout(sum).unwrap();
+   let shape=sum.value_shape();
+   let layout=shape.layout().unwrap();
+   assert_eq!(layout.payload_offset,Some(if wide(sum){8}else{1}));
+   assert_eq!(layout.size,if wide(sum){16}else{2});
+  }
  }
  #[test]
  fn generic_option_and_result_specializations_use_concrete_native_llvm_abi(){
