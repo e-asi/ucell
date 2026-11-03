@@ -9,7 +9,7 @@ pub use live_release::{LiveReleaseError,PausedReleaseSession};
 mod actor_route;
 pub use actor_route::{
     VersionedActorRoute,ActorRouteError,HandlerRebindReceipt,
-    verify_paused_routes,
+    NativeWorkLease,verify_paused_routes,
 };
 use ucell_schema::{decode, encode, Error as SchemaError, Schema, Value};
 
