@@ -2,7 +2,7 @@
 //! a CodeImage Arc; only closure-scoped native symbol use is permitted later.
 use std::any::Any;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::panic::{catch_unwind,AssertUnwindSafe};
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -45,7 +45,7 @@ impl CodeImage {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum RegistryError { Duplicate, Unknown, RetentionLimit, ActiveChanged, EpochExhausted }
+pub enum RegistryError { Duplicate, Unknown, RetentionLimit, ActiveChanged, EpochExhausted, PublicationBusy }
 
 struct RegistryState {
     active: u64,
@@ -55,14 +55,57 @@ struct RegistryState {
     entries: BTreeMap<u64, Arc<CodeImage>>,
 }
 pub struct CodeRegistry {
+    // One process-local publication writer through migration, handler
+    // rebinding and final Actor resume. Readers and pinned callbacks
+    // do not acquire it. All activation paths MUST respect this fence.
+    publication: Mutex<()>,
     state: Mutex<RegistryState>,
     max_versions: usize,
+}
+/// Exclusive process-local publisher lease. Hold it across Actor pause,
+/// CodeRegistry publication, state/Handler migration and final resume.
+///
+/// It is intentionally NOT Clone; ordinary activate() APIs fail with
+/// PublicationBusy while this guard exists, instead of silently
+/// overwriting a half-migrated release. Actor callbacks and read-only
+/// registry queries remain independent of this lock.
+#[must_use="keep publication ownership until all paused Actors are resumed"]
+pub struct PublicationPermit<'a>{
+    registry:&'a CodeRegistry,
+    _guard:MutexGuard<'a,()>,
+}
+impl<'a> PublicationPermit<'a>{
+    pub fn belongs_to(&self,registry:&CodeRegistry)->bool{
+        std::ptr::eq(self.registry,registry)
+    }
+    /// Acquire a long-lived exclusive release-publisher capability.
+    /// Never block scheduler/Actor threads waiting for this control
+    /// lock; another publisher receives PublicationBusy immediately.
+    pub fn try_publication_permit(&self)->Result<PublicationPermit<'_>,RegistryError>{
+        let guard=match self.publication.try_lock(){
+            Ok(guard)=>guard,
+            Err(TryLockError::Poisoned(poisoned))=>poisoned.into_inner(),
+            Err(TryLockError::WouldBlock)=>return Err(RegistryError::PublicationBusy),
+        };
+        Ok(PublicationPermit{registry:self,_guard:guard})
+    }
+    pub fn snapshot_active(&self)->(Arc<CodeImage>,u64){
+        self.registry.snapshot_active()
+    }
+    pub fn activate_if_snapshot(
+        &self,expected_active:u64,expected_epoch:u64,version:u64
+    )->Result<(Arc<CodeImage>,u64),RegistryError>{
+        self.registry.activate_if_snapshot_inner(expected_active,expected_epoch,version)
+    }
+    pub fn activate(&self,version:u64)->Result<Arc<CodeImage>,RegistryError>{
+        self.registry.activate_inner(version)
+    }
 }
 impl CodeRegistry {
     pub fn new(initial: CodeImage, max_versions: usize) -> Result<Self, RegistryError> {
         if max_versions == 0 { return Err(RegistryError::RetentionLimit); }
         let version = initial.version;
-        Ok(Self { state: Mutex::new(RegistryState {
+        Ok(Self { publication:Mutex::new(()), state: Mutex::new(RegistryState {
             active: version,
             epoch: 0,
             entries: BTreeMap::from([(version, Arc::new(initial))]),
@@ -120,7 +163,13 @@ impl CodeRegistry {
             error
         })
     }
+    /// Fallible nonblocking single-shot publication. During a managed
+    /// release, PublicationBusy prevents competing direct publishers.
     pub fn activate(&self, version: u64) -> Result<Arc<CodeImage>, RegistryError> {
+        let _permit=self.try_publication_permit()?;
+        self.activate_inner(version)
+    }
+    fn activate_inner(&self,version:u64)->Result<Arc<CodeImage>,RegistryError>{
         let mut state = lock(&self.state);
         let next=state.entries.get(&version).cloned().ok_or(RegistryError::Unknown)?;
         let epoch=state.epoch.checked_add(1).ok_or(RegistryError::EpochExhausted)?;
@@ -135,6 +184,7 @@ impl CodeRegistry {
     pub fn activate_if_active(
         &self, expected_active: u64, version: u64,
     ) -> Result<Arc<CodeImage>, RegistryError> {
+        let _permit=self.try_publication_permit()?;
         let mut state = lock(&self.state);
         if state.active != expected_active { return Err(RegistryError::ActiveChanged); }
         let next = state.entries.get(&version).cloned().ok_or(RegistryError::Unknown)?;
@@ -146,6 +196,11 @@ impl CodeRegistry {
     /// Returns the new epoch on successful activation. Use this for
     /// coordinating staged releases and rollback across publishers.
     pub fn activate_if_snapshot(&self,expected_active:u64,expected_epoch:u64,
+        version:u64)->Result<(Arc<CodeImage>,u64),RegistryError>{
+        let _permit=self.try_publication_permit()?;
+        self.activate_if_snapshot_inner(expected_active,expected_epoch,version)
+    }
+    fn activate_if_snapshot_inner(&self,expected_active:u64,expected_epoch:u64,
         version:u64)->Result<(Arc<CodeImage>,u64),RegistryError>{
         let mut state=lock(&self.state);
         if state.active!=expected_active || state.epoch!=expected_epoch{
@@ -276,6 +331,48 @@ mod tests {
         registry.stage(image(2)).unwrap();
         drop(registry.activate(2).unwrap());
         assert_eq!(registry.reclaim(),vec![1]);
+    }
+    #[test]
+    fn exclusive_publisher_blocks_all_unguarded_activation_variants(){
+        let registry=CodeRegistry::new(image(1),3).unwrap();
+        registry.stage(image(2)).unwrap();
+        let lease=registry.try_publication_permit().unwrap();
+        assert!(matches!(registry.try_publication_permit(),
+            Err(RegistryError::PublicationBusy)));
+        assert!(matches!(registry.activate(2),
+            Err(RegistryError::PublicationBusy)));
+        assert!(matches!(registry.activate_if_active(1,2),
+            Err(RegistryError::PublicationBusy)));
+        assert!(matches!(registry.activate_if_snapshot(1,0,2),
+            Err(RegistryError::PublicationBusy)));
+        assert_eq!(registry.active_ticket(),(1,0));
+        assert_eq!(lease.activate_if_snapshot(1,0,2).unwrap().1,1);
+        assert_eq!(registry.active_ticket(),(2,1));
+        drop(lease);
+        drop(registry.activate(1).unwrap());
+        assert_eq!(registry.active_ticket(),(1,2));
+    }
+    #[test]
+    fn publication_permit_fences_concurrent_writers_without_blocking_readers(){
+        use std::sync::mpsc;
+        use std::thread;
+        let registry=Arc::new(CodeRegistry::new(image(1),3).unwrap());
+        registry.stage(image(2)).unwrap();
+        let lease=registry.try_publication_permit().unwrap();
+        let (tx,rx)=mpsc::channel();
+        let concurrent=Arc::clone(&registry);
+        let worker=thread::spawn(move||{
+            tx.send((concurrent.active_ticket(),
+                concurrent.activate(2).err())).unwrap();
+        });
+        let (ticket,rejection)=rx.recv().unwrap();
+        assert_eq!(ticket,(1,0));
+        assert_eq!(rejection,Some(RegistryError::PublicationBusy));
+        worker.join().unwrap();
+        assert_eq!(registry.active_ticket(),(1,0));
+        drop(lease);
+        drop(registry.activate(2).unwrap());
+        assert_eq!(registry.active_ticket(),(2,1));
     }
     #[test]
     fn exhausted_publication_epoch_does_not_mutate_active_default(){
