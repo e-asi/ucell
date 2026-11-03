@@ -3,7 +3,8 @@
 //! This is NOT an atomic distributed or external-I/O transaction.
 use std::collections::HashSet;
 use std::sync::Arc;
-use ucell_code_lifetime::{CodeImage,CodeRegistry};
+use std::ops::Deref;
+use ucell_code_lifetime::{CodeImage,CodeRegistry,PublicationPermit};
 use ucell_runtime::{ActorPause,ActorPauseBatch,ActorRef,PauseBatchError};
 use ucell_schema::Schema;
 use super::{
@@ -33,6 +34,39 @@ impl From<ActorRouteError> for LiveReleaseError{
     fn from(error:ActorRouteError)->Self{Self::Route(error)}
 }
 
+/// Final paused Actor group with the SAME exclusive CodeRegistry
+/// writer permit as its release transaction. Keep this group alive
+/// through final native callback/Handler verification AND resume.
+/// Dropping without resume fails Actor admission closed, but naturally
+/// releases the registry writer permit to allow supervised recovery.
+#[must_use="verify native Handler routes, then resume Actors before releasing publisher ownership"]
+pub struct PublishedActorBatch<'a,M:Send+'static>{
+    paused:Option<ActorPauseBatch<M>>,
+    publication:PublicationPermit<'a>,
+}
+impl<'a,M:Send+'static> Deref for PublishedActorBatch<'a,M>{
+    type Target=ActorPauseBatch<M>;
+    fn deref(&self)->&Self::Target{
+        self.paused.as_ref().expect("published Actor pauses remain held")
+    }
+}
+impl<'a,M:Send+'static> PublishedActorBatch<'a,M>{
+    pub fn publication(&self)->&PublicationPermit<'a>{&self.publication}
+    /// Release Actor ingress while the publication writer is still
+    /// exclusively owned by this token group. If a shutdown interrupts
+    /// partial resume, retain this permit with all remaining pauses.
+    pub fn resume_all(mut self)
+        ->Result<usize,(PauseBatchError,Self)>{
+        let paused=self.paused.take().expect("paused release group exists");
+        match paused.resume_all(){
+            Ok(completed)=>Ok(completed),
+            Err((error,remaining))=>{
+                self.paused=Some(remaining);
+                Err((error,self))
+            }
+        }
+    }
+}
 /// Owns all exclusive Actor safepoints through a state-and-code-image
 /// release. A host must PREPARE and PREFLIGHT the verified CodeImage
 /// using UpgradeCoordinator before calling begin().
@@ -42,6 +76,7 @@ impl From<ActorRouteError> for LiveReleaseError{
 /// reopening admission. Recovery requires explicit Actor supervision.
 pub struct PausedReleaseSession<'a,M:Send+'static>{
     coordinator:&'a UpgradeCoordinator,
+    publication:Option<PublicationPermit<'a>>,
     pauses:Option<ActorPauseBatch<M>>,
     cells:Vec<&'a VersionedCell>,
     schema:Schema,
@@ -77,11 +112,15 @@ impl<'a,M:Send+'static> PausedReleaseSession<'a,M>{
         )){
             return Err(UpgradeError::StateConflict.into());
         }
+        // Reserve the ONE process-local writer BEFORE freezing any
+        // Actor. Failed admission drops the permit automatically.
+        let publication=coordinator.acquire_publication()?;
         let actors=entries.iter().map(|(actor,_)|*actor)
             .collect::<Vec<_>>();
         let pauses=ActorPauseBatch::acquire(&actors)?;
         Ok(Self{
             coordinator,
+            publication:Some(publication),
             pauses:Some(pauses),
             cells:entries.iter().map(|(_,cell)|*cell).collect(),
             schema,max_prepared_bytes,receipt:None,
@@ -140,7 +179,9 @@ impl<'a,M:Send+'static> PausedReleaseSession<'a,M>{
             }
             return Err(UpgradeError::StateConflict.into());
         }
-        if let Err(error)=self.coordinator.activate(){
+        let publication=self.publication.as_ref()
+            .ok_or(LiveReleaseError::NotMigrated)?;
+        if let Err(error)=self.coordinator.activate_permitted(publication){
             if receipt.rollback(&self.cells).is_err(){
                 self.receipt=Some(receipt);
                 return Err(LiveReleaseError::RollbackConflict);
@@ -171,7 +212,7 @@ impl<'a,M:Send+'static> PausedReleaseSession<'a,M>{
     pub fn finish_healthy_with_routes(
         &mut self,routes:&[&VersionedActorRoute<M>],
         registry:&CodeRegistry,
-    )->Result<ActorPauseBatch<M>,LiveReleaseError>{
+    )->Result<PublishedActorBatch<'a,M>,LiveReleaseError>{
         self.verify_published()?;
         self.verify_handler_routes(routes,registry)?;
         self.finish(true)
@@ -180,7 +221,7 @@ impl<'a,M:Send+'static> PausedReleaseSession<'a,M>{
     /// The host must use HandlerRebindReceipt::rollback for EACH
     /// changed handler before releasing this returned pause group.
     pub fn rollback_unhealthy(&mut self)
-        ->Result<ActorPauseBatch<M>,LiveReleaseError>{
+        ->Result<PublishedActorBatch<'a,M>,LiveReleaseError>{
         self.finish(false)
     }
     /// Finish the state and CodeRegistry publication while ALL Actors
@@ -196,7 +237,7 @@ impl<'a,M:Send+'static> PausedReleaseSession<'a,M>{
     /// default, but still returns PAUSED Actors for explicit recovery.
     /// External network/disk side effects remain nonrollbackable.
     fn finish(&mut self,healthy:bool)
-        ->Result<ActorPauseBatch<M>,LiveReleaseError>{
+        ->Result<PublishedActorBatch<'a,M>,LiveReleaseError>{
         if !self.all_quiescent(){return Err(LiveReleaseError::NotQuiescent);}
         let receipt=self.receipt.as_ref().ok_or(LiveReleaseError::NotMigrated)?;
         if healthy{
@@ -210,11 +251,16 @@ impl<'a,M:Send+'static> PausedReleaseSession<'a,M>{
             receipt.rollback(&self.cells)
                 .map_err(|_|LiveReleaseError::RollbackConflict)?;
         }
-        self.coordinator.commit(healthy)?;
+        let publisher=self.publication.as_ref()
+            .ok_or(LiveReleaseError::NotMigrated)?;
+        self.coordinator.commit_permitted(healthy,publisher)?;
         self.receipt=None;
-        // Returning rather than resuming the tokens forces the host to
-        // handle the as-yet-unimplemented native Handler rebind barrier.
-        self.pauses.take().ok_or(LiveReleaseError::NotMigrated)
+        // Carry the SAME writer permit into the final Actor resume:
+        // competing direct CodeRegistry activations remain fenced.
+        let paused=self.pauses.take().ok_or(LiveReleaseError::NotMigrated)?;
+        let publication=self.publication.take()
+            .ok_or(LiveReleaseError::NotMigrated)?;
+        Ok(PublishedActorBatch{paused:Some(paused),publication})
     }
     /// Cancel an UNPUBLISHED, uncommitted release. Does not silently
     /// recover state if a migration receipt is still outstanding.
@@ -227,7 +273,9 @@ impl<'a,M:Send+'static> PausedReleaseSession<'a,M>{
         }
         self.coordinator.cancel_prepared()?;
         let pauses=self.pauses.take().ok_or(LiveReleaseError::NotMigrated)?;
-        pauses.cancel().map_err(LiveReleaseError::Pause)
+        let outcome=pauses.cancel().map_err(LiveReleaseError::Pause);
+        self.publication.take();
+        outcome
     }
 }
 
