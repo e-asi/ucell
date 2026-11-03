@@ -39,6 +39,17 @@ impl ActorPlan{
   Ok(Self{contract:Arc::new(contract),functions:by_id,symbols})
  }
  pub fn contract(&self)->&ActorTypeContract{&self.contract}
+ /// Compile the exact same Handler MIR that runs in the interpreted
+ /// continuation into a separate native stackless entrypoint. The
+ /// returned frame layout/fingerprint belongs to this original image.
+ pub fn native_machine(
+  &self,handler_id:u32
+ )->Result<ucellc_llvm::nested_resume_llvm::NativeStateMachine,Fault>{
+  let f=self.functions.get(&handler_id)
+   .ok_or_else(||invalid("unknown native Actor Handler"))?;
+  ucellc_llvm::nested_resume_llvm::emit_function(f)
+   .map_err(|e|Fault::InvalidPlan(e.0))
+ }
  /// The caller supplies its monotonic Actor state revision. It must be
  /// advanced by the Host when any state mutation/upgrade publishes.
  pub fn start(
