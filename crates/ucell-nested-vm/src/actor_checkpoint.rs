@@ -162,6 +162,7 @@ impl ActorStore{
  )->Result<ActorInvocation,Fault>{
   let restored=plan.restore_checkpoint(code,packet)?;
   self.check_contract(&restored.contract)?;
+  self.check_code(&restored.code_image())?;
   let (revision,state)=self.snapshot();
   if revision!=restored.revision||state!=restored.original{
    return Err(bad("Actor checkpoint is stale against current state"));
@@ -178,6 +179,7 @@ impl ActorStore{
    plan.restore_native_checkpoint(code,packet,entry)?
   };
   self.check_contract(&restored.contract)?;
+  self.check_code(&restored.code_image())?;
   let (revision,state)=self.snapshot();
   if revision!=restored.revision||state!=restored.original{
    return Err(bad("native Actor checkpoint is stale against current state"));
