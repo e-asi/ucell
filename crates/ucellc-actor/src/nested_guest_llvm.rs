@@ -788,6 +788,28 @@ mod tests{
   assert!(built.generated.source.contains("Ok((next_state,reply))"));
  }
  #[test]
+ fn unit_handler_can_write_state_without_fabricating_reply_payload(){
+  let ast=parse(r#"
+   actor Flag {
+    state{@id(1) enabled:bool=false}
+    on @id(9) Set(value:bool){
+     state.enabled=value;
+     return;
+    }
+   }
+  "#).unwrap();
+  let output=generate(&ast,"Flag",1,Path::new("/tmp")).unwrap();
+  assert!(output.llvm_ir.contains(
+   "define { i1 } @ucell___ucell_actor_Flag_Set(i1 %r0, i1 %r1)"
+  ),"{}",output.llvm_ir);
+  assert!(output.llvm_ir.contains(
+   "extractvalue { i1 } %result, 0"
+  ));
+  assert!(output.generated.source.contains("let reply=Value::Null"));
+  assert!(output.generated.source.contains("scratch0.as_mut_ptr()"));
+  assert!(output.generated.source.contains("candidate.insert(1,encoded0)"));
+ }
+ #[test]
  fn native_actor_detects_mismatched_return_and_invalid_state_field(){
   for source in [
    r#"actor X{state{@id(1) last:Option<u64>=None()}
