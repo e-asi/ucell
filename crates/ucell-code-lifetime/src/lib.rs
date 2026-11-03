@@ -78,17 +78,6 @@ impl<'a> PublicationPermit<'a>{
     pub fn belongs_to(&self,registry:&CodeRegistry)->bool{
         std::ptr::eq(self.registry,registry)
     }
-    /// Acquire a long-lived exclusive release-publisher capability.
-    /// Never block scheduler/Actor threads waiting for this control
-    /// lock; another publisher receives PublicationBusy immediately.
-    pub fn try_publication_permit(&self)->Result<PublicationPermit<'_>,RegistryError>{
-        let guard=match self.publication.try_lock(){
-            Ok(guard)=>guard,
-            Err(TryLockError::Poisoned(poisoned))=>poisoned.into_inner(),
-            Err(TryLockError::WouldBlock)=>return Err(RegistryError::PublicationBusy),
-        };
-        Ok(PublicationPermit{registry:self,_guard:guard})
-    }
     pub fn snapshot_active(&self)->(Arc<CodeImage>,u64){
         self.registry.snapshot_active()
     }
@@ -102,6 +91,17 @@ impl<'a> PublicationPermit<'a>{
     }
 }
 impl CodeRegistry {
+    /// Acquire a long-lived exclusive release-publisher capability.
+    /// Never block scheduler/Actor threads waiting for this control
+    /// lock; another publisher receives PublicationBusy immediately.
+    pub fn try_publication_permit(&self)->Result<PublicationPermit<'_>,RegistryError>{
+        let guard=match self.publication.try_lock(){
+            Ok(guard)=>guard,
+            Err(TryLockError::Poisoned(poisoned))=>poisoned.into_inner(),
+            Err(TryLockError::WouldBlock)=>return Err(RegistryError::PublicationBusy),
+        };
+        Ok(PublicationPermit{registry:self,_guard:guard})
+    }
     pub fn new(initial: CodeImage, max_versions: usize) -> Result<Self, RegistryError> {
         if max_versions == 0 { return Err(RegistryError::RetentionLimit); }
         let version = initial.version;
