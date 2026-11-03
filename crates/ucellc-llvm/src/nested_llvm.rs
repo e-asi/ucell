@@ -654,7 +654,7 @@ mod tests{
    result:Some(ValueShape::U64),
   };
   let f=Function{
-   name:"phi_tail".into(),signature:signature.clone(),
+   name:"phi_tail".into(),signature:signature.clone(),captures:Vec::new(),
    parameters:vec![Reg(0),Reg(1)],
    kinds:vec![sum,ValueShape::Bool,ValueShape::Bool,
      ValueShape::U64,ValueShape::U64,ValueShape::U64,ValueShape::Bool],
