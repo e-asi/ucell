@@ -351,9 +351,13 @@ mod tests{
         }).unwrap();
         assert_eq!(session.verify_published(),
             Err(LiveReleaseError::Upgrade(UpgradeError::StateConflict)));
-        assert_eq!(session.finish(true),
-            Err(LiveReleaseError::Upgrade(UpgradeError::StateConflict)));
-        assert_eq!(session.finish(false),Err(LiveReleaseError::RollbackConflict));
+        assert!(matches!(
+            session.finish(true),
+            Err(LiveReleaseError::Upgrade(UpgradeError::StateConflict))
+        ));
+        assert!(matches!(
+            session.finish(false),Err(LiveReleaseError::RollbackConflict)
+        ));
         assert!(actor.is_paused());
         assert_eq!(registry.active_ticket().0,2);
         assert_eq!(actor.try_send(2),Err(ucell_runtime::SendError::Closed(2)));
@@ -376,10 +380,10 @@ mod tests{
             &manager,&[(route.actor(),&state)],schema(2),4096
         ).unwrap();
         session.migrate_and_activate().unwrap();
-        assert_eq!(
+        assert!(matches!(
             session.finish_healthy_with_routes(&[&route],&registry),
             Err(LiveReleaseError::Route(ActorRouteError::WrongTargetRelease))
-        );
+        ));
         assert!(route.actor().is_paused());
         assert_eq!(manager.phase(),ReleasePhase::Migrating);
         assert_eq!(state.version(),2);
