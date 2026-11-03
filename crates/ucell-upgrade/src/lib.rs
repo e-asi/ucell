@@ -232,6 +232,29 @@ impl UpgradeCoordinator {
     /// NOT automatically rolled back; callers must coordinate their own
     /// shadow-state migration barrier before declaring a release healthy.
     /// External side effects are never rolled back by this method.
+    /// Validate the exact (release version, publication epoch) this
+    /// coordinator activated, BEFORE a caller attempts to roll back
+    /// any Actor states. Refuse state rollback if another publisher
+    /// has already superseded our release.
+    ///
+    /// This preflight is NOT an exclusive cross-component lock:
+    /// external registry writers must still be fenced across state
+    /// rollback and commit(false), otherwise a later race can fail
+    /// closed with the Actor group still paused.
+    pub fn verify_rollback_publication(&self)->Result<(),UpgradeError>{
+        let phase=lock(&self.phase);
+        if *phase!=ReleasePhase::Migrating{
+            return Err(UpgradeError::InvalidPhase);
+        }
+        let target=(*lock(&self.target))
+            .ok_or(UpgradeError::UnknownVersion)?;
+        let epoch=(*lock(&self.published_epoch))
+            .ok_or(UpgradeError::UnknownVersion)?;
+        if self.registry.active_ticket()!=(target,epoch){
+            return Err(UpgradeError::ConcurrentActivation);
+        }
+        Ok(())
+    }
     pub fn commit(&self, healthy: bool) -> Result<(), UpgradeError> {
         let mut phase = lock(&self.phase);
         if *phase != ReleasePhase::Migrating { return Err(UpgradeError::InvalidPhase); }
