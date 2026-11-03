@@ -930,3 +930,11 @@ regression **sources**, NOT a pass report.
 - In `ucellc-mir::tagged::verify`, require each `FunctionMir` definition to match the corresponding function name and exact `Signature` registered in the passed symbol table before SSA/tag proofs. Previously the verifier could accept a self-definition with an absent, stale or incompatible symbol-table ABI, even though direct call checks consulted that table.
 - Added positive regression for an exact function signature, and negative cases for a missing self symbol, mismatched parameter type and mismatched return type. This closes a verifier boundary for future standalone MIR optimization/linking passes; it does not establish a stable external C/FFI ABI.
 - Only `feature/runtime-s0` modified; `main` untouched, no PostgreSQL/SQL core changes. No compilation, EUnit/Cargo tests, LLVM verifier, native execution, CI, fuzzing, sanitizers or benchmarks were executed. Test source is committed but unexecuted.
+
+
+## 2026-11-03 P0: bounded tagged MIR instruction validation (SOURCE ONLY)
+
+- The public `ucellc-mir::tagged::verify` now rejects more than 65,536 total MIR operations across all basic blocks before SSA dominance construction and iterative tagged payload analysis. This is an explicit per-function resource budget in addition to existing 4,096-block and 16,384-register limits.
+- Instruction counting uses `checked_add` and rejects arithmetic overflow; malformed or externally transformed MIR cannot force the verifier to process unbounded repeated operations merely by reusing previously defined register references.
+- Added an unexecuted negative test containing 65,537 duplicate-destination boolean constants. It checks that the instruction-budget diagnostic occurs before the later SSA duplicate-definition check. The bound is provisional and should be benchmarked under realistic compiler workloads at final acceptance.
+- Source only on `feature/runtime-s0`; `main` unchanged. No Cargo compilation, tests, LLVM verifier, native execution, fuzzing, sanitizers, CI or benchmarks executed. SQL/PostgreSQL not introduced.
