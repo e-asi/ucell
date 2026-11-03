@@ -11,10 +11,21 @@ use super::dispose_guest;
 type Handler<M>=Box<dyn FnMut(M,&ActorContext)->ActorDecision+Send+'static>;
 
 struct HandlerVersion<M:Send+'static>{
-    /// The code image is pinned for the ENTIRE handler call, not just
-    /// for the moment the registry default is read.
-    image:Arc<CodeImage>,
-    callback:Mutex<Handler<M>>,
+    /// Guest/native handler closures are destroyed FIRST.
+    callback:Mutex<Option<Handler<M>>>,
+    /// Native module remains pinned until handler destructor has run.
+    image:Option<Arc<CodeImage>>,
+}
+impl<M:Send+'static> Drop for HandlerVersion<M>{
+    fn drop(&mut self){
+        // A Rust or FFI callback may execute native unload-sensitive
+        // destructors. Run it before dropping the native image pin,
+        // and isolate a panic in either destructor independently.
+        let handler=self.callback.get_mut()
+            .unwrap_or_else(|poisoned|poisoned.into_inner()).take();
+        dispose_guest(handler);
+        dispose_guest(self.image.take());
+    }
 }
 fn read<T>(lock:&RwLock<T>)->std::sync::RwLockReadGuard<'_,T>{
     lock.read().unwrap_or_else(|poisoned|poisoned.into_inner())
@@ -113,7 +124,8 @@ impl<M:Send+'static> VersionedActorRoute<M>{
     )->Result<Self,RuntimeError>
     where F:FnMut(M,&ActorContext)->ActorDecision+Send+'static{
         let initial=Arc::new(HandlerVersion{
-            image,callback:Mutex::new(Box::new(handler) as Handler<M>),
+            image:Some(image),
+            callback:Mutex::new(Some(Box::new(handler) as Handler<M>)),
         });
         let selected=Arc::new(RwLock::new(initial));
         let route=Arc::clone(&selected);
@@ -122,7 +134,8 @@ impl<M:Send+'static> VersionedActorRoute<M>{
             // route lock while native user code executes.
             let invocation=Arc::clone(&*read(&route));
             let mut callback=guard(&invocation.callback);
-            (*callback)(message,ctx)
+            (callback.as_mut().expect("installed native Handler remains live"))
+                (message,ctx)
         })?;
         Ok(Self{actor,selected})
     }
@@ -131,7 +144,8 @@ impl<M:Send+'static> VersionedActorRoute<M>{
     /// route; external code-image publishers may move independently.
     pub fn current_release(&self)->(u64,[u8;32]){
         let snapshot=read(&self.selected);
-        (snapshot.image.version,snapshot.image.release_id)
+        let image=snapshot.image.as_ref().expect("native CodeImage pin exists");
+        (image.version,image.release_id)
     }
     /// Rebind to the currently ACTIVE CodeRegistry image. No handler
     /// is replaced if the ActorPause is for another Actor, is not
@@ -160,12 +174,13 @@ impl<M:Send+'static> VersionedActorRoute<M>{
             return Err(ActorRouteError::WrongTargetRelease);
         }
         let next=Arc::new(HandlerVersion{
-            image:target,
-            callback:Mutex::new(Box::new(handler) as Handler<M>),
+            image:Some(target),
+            callback:Mutex::new(Some(Box::new(handler) as Handler<M>)),
         });
         let previous={
             let mut current=write(&self.selected);
-            if current.image.release_id!=expected_previous_release{
+            if current.image.as_ref().expect("image pin").release_id
+                !=expected_previous_release{
                 None
             }else{
                 Some(std::mem::replace(&mut *current,Arc::clone(&next)))
@@ -198,7 +213,10 @@ impl<M:Send+'static> VersionedActorRoute<M>{
         }
         let published=registry.active();
         let selected=read(&self.selected);
-        Arc::ptr_eq(&selected.image,&published)
+        Arc::ptr_eq(
+            selected.image.as_ref().expect("native image pin exists"),
+            &published
+        )
     }
 }
 
@@ -277,6 +295,47 @@ mod tests{
             Err(ActorRouteError::StaleHandlerRelease)
         ));
         assert_eq!(first.current_release(),(1,[1;32]));
+        assert!(pause.resume());
+        runtime.shutdown();
+    }
+    #[test]
+    fn handler_destructor_runs_while_native_image_is_still_pinned(){
+        use std::sync::atomic::AtomicBool;
+        struct NativeModule(Arc<AtomicBool>);
+        impl Drop for NativeModule{
+            fn drop(&mut self){
+                self.0.store(true,Ordering::SeqCst);
+            }
+        }
+        struct HandlerCapture(Arc<AtomicBool>,Arc<AtomicUsize>);
+        impl Drop for HandlerCapture{
+            fn drop(&mut self){
+                assert!(!self.0.load(Ordering::SeqCst),
+                    "handler destructor must run BEFORE native CodeImage unload");
+                self.1.fetch_add(1,Ordering::SeqCst);
+            }
+        }
+        let unloaded=Arc::new(AtomicBool::new(false));
+        let destroyed=Arc::new(AtomicUsize::new(0));
+        let old=Arc::new(CodeImage::new(1,[1;32],1,
+            NativeModule(Arc::clone(&unloaded))));
+        let image=Arc::clone(&old);
+        let capture=HandlerCapture(
+            Arc::clone(&unloaded),Arc::clone(&destroyed));
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let route=VersionedActorRoute::spawn(&runtime,3,image,
+            move |_:u64,_|{
+                let _keep_alive=&capture;
+                ActorDecision::Continue
+            }).unwrap();
+        let registry=CodeRegistry::new(image(2),2).unwrap();
+        let pause=route.actor().request_pause_after_drain().unwrap();
+        let receipt=route.rebind(&pause,&registry,[1;32],[2;32],
+            |_:u64,_|ActorDecision::Continue).unwrap();
+        drop(old);
+        drop(receipt);
+        assert_eq!(destroyed.load(Ordering::SeqCst),1);
+        assert!(unloaded.load(Ordering::SeqCst));
         assert!(pause.resume());
         runtime.shutdown();
     }
