@@ -1,0 +1,10 @@
+[package]
+name = "ucell-nested-vm"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ucellc-mir = { path = "../ucellc-mir" }
+ucell-code-lifetime = { path = "../ucell-code-lifetime" }
+ucell-scheduler = { path = "../ucell-scheduler" }
