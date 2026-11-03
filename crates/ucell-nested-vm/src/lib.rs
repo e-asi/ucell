@@ -7,6 +7,7 @@
 pub mod actor;
 pub mod native;
 pub mod checkpoint;
+pub mod actor_checkpoint;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool,Ordering};
 use std::sync::{Arc,Mutex,MutexGuard};
@@ -384,6 +385,10 @@ impl Runnable for Task{
   let quantum=budget.min(MAX_QUANTUM).min(u32::MAX as usize) as u32;
   let mut machine=lock(&self.machine);
   if machine.is_finished(){return false;}
+  if self.park_requested.load(Ordering::Acquire){
+   self.parked.store(true,Ordering::Release);
+   return false;
+  }
   let next=machine.drive(quantum,Some(&self.cancelled));
   if next==Poll::Yielded{
    if self.park_requested.load(Ordering::Acquire){
