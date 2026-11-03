@@ -20,6 +20,28 @@ fn fail<T>(message:impl Into<String>)->Result<T>{Err(Error(message.into()))}
 /// Validate ALL template signatures, including unused functions.
 /// Delayed code generation is not permission to silently accept a
 /// free, unbound or unsupported type parameter in a public ABI.
+/// Type variables are scalar, but may be nested exactly one level
+/// inside Option<T> and Result<T,E>. These resolve to the already
+/// supported native tagged value ABI after monomorphization.
+fn validate_profile_type(
+ ty:&Type,declared:&HashSet<String>,used:&mut HashSet<String>
+)->Result<()>{
+ if ty.arguments.is_empty(){
+  if declared.contains(&ty.name){used.insert(ty.name.clone());return Ok(());}
+  if scalar(&ty.name){return Ok(());}
+  return fail(format!("unsupported type {} in generic signature",ty.name));
+ }
+ let count=match ty.name.as_str(){
+  "Option"=>1,"Result"=>2,
+  _=>return fail("generic profile supports only shallow Option/Result types"),
+ };
+ if ty.arguments.len()!=count||ty.arguments.iter().any(|a|!a.arguments.is_empty()){
+  return fail("generic Option/Result requires scalar payload type arguments");
+ }
+ for arg in &ty.arguments{validate_profile_type(arg,declared,used)?;}
+ Ok(())
+}
+/// Validate ALL template signatures, even templates not instantiated.
 fn validate_template_signature(function:&Function)->Result<()>{
  if function.type_bounds.len()!=function.type_params.len(){
   return fail("generic constraints must match declared type parameters");
@@ -38,20 +60,10 @@ fn validate_template_signature(function:&Function)->Result<()>{
  }
  let mut used=HashSet::new();
  for parameter in &function.params{
-  let ty=&parameter.ty;
-  if !ty.arguments.is_empty(){
-   return fail("generic scalar signature rejects aggregate parameters");
-  }
-  if declared.contains(&ty.name){used.insert(ty.name.clone());}
-  else if !scalar(&ty.name){
-   return fail(format!("unknown type {} in generic signature",ty.name));
-  }
+  validate_profile_type(&parameter.ty,&declared,&mut used)?;
  }
  if let Some(result)=&function.output{
-  if !result.arguments.is_empty()||
-    (!scalar(&result.name)&&!declared.contains(&result.name)){
-   return fail("generic scalar function has unsupported return type");
-  }
+  validate_profile_type(result,&declared,&mut HashSet::new())?;
  }
  for generic in &function.type_params{
   if !used.contains(generic){
@@ -74,24 +86,68 @@ fn bound_allows(bound:Option<&str>,kind:&str)->bool{
  }
 }
 fn type_name(ty:&Type)->Result<String>{
- if !ty.arguments.is_empty()||!scalar(&ty.name){
-  return fail(format!("generic scalar profile rejects type {}",ty.name));
+ match (ty.name.as_str(),ty.arguments.as_slice()){
+  (name,[]) if scalar(name)=>Ok(name.into()),
+  ("Option",[t]) if t.arguments.is_empty()&&scalar(&t.name)=>
+   Ok(format!("Option<{}>",t.name)),
+  ("Result",[t,e]) if t.arguments.is_empty()&&e.arguments.is_empty()&&
+      scalar(&t.name)&&scalar(&e.name)=>
+   Ok(format!("Result<{},{}>",t.name,e.name)),
+  _=>fail(format!("generic profile rejects unsupported type {}",ty.name)),
  }
- Ok(ty.name.clone())
 }
 fn typ(name:&str)->Type{Type{name:name.into(),arguments:Vec::new()}}
+fn concrete(name:&str)->Result<Type>{
+ if scalar(name){return Ok(typ(name));}
+ if let Some(inner)=name.strip_prefix("Option<").and_then(|s|s.strip_suffix('>')){
+  if !scalar(inner){return fail("invalid Option concrete payload");}
+  return Ok(Type{name:"Option".into(),arguments:vec![typ(inner)]});
+ }
+ if let Some(inner)=name.strip_prefix("Result<").and_then(|s|s.strip_suffix('>')){
+  let Some((ok,err))=inner.split_once(',') else{
+   return fail("invalid Result concrete signature");
+  };
+  if !scalar(ok)||!scalar(err){return fail("invalid Result concrete payload");}
+  return Ok(Type{name:"Result".into(),arguments:vec![typ(ok),typ(err)]});
+ }
+ fail(format!("unknown concrete generic type {name}"))
+}
 fn symbol(name:&str)->bool{
  let mut chars=name.bytes();
  chars.next().is_some_and(|c|c.is_ascii_alphabetic()||c==b'_')&&
  chars.all(|c|c.is_ascii_alphanumeric()||c==b'_')
 }
 fn substitute(ty:&Type,bindings:&HashMap<String,String>)->Result<Type>{
- if !ty.arguments.is_empty(){
-  return fail("generic scalar profile does not support aggregate type arguments");
- }
  let name=bindings.get(&ty.name).cloned().unwrap_or_else(||ty.name.clone());
- if !scalar(&name){return fail(format!("unresolved generic scalar type: {name}"));}
- Ok(typ(&name))
+ let arguments=ty.arguments.iter().map(|a|substitute(a,bindings))
+  .collect::<Result<Vec<_>>>()?;
+ let output=Type{name,arguments};
+ type_name(&output)?; // never leak an unresolved type variable into native ABI
+ Ok(output)
+}
+/// Bind scalar type parameters, including type variables wrapped by
+/// a single Option/Result constructor. Exact concrete types must agree.
+fn bind_formal(
+ formal:&Type,actual:&str,variables:&HashSet<String>,
+ bindings:&mut HashMap<String,String>
+)->Result<()>{
+ if formal.arguments.is_empty()&&variables.contains(&formal.name){
+  if !scalar(actual){return fail("generic type variable must resolve to a scalar");}
+  match bindings.get(&formal.name){
+   Some(bound) if bound!=actual=>
+    return fail(format!("conflicting inferred types for {}",formal.name)),
+   _=>{bindings.insert(formal.name.clone(),actual.into());}
+  }
+  return Ok(());
+ }
+ let actual=concrete(actual)?;
+ if formal.name!=actual.name||formal.arguments.len()!=actual.arguments.len(){
+  return fail("generic argument or return type mismatch");
+ }
+ for (a,b) in formal.arguments.iter().zip(actual.arguments.iter()){
+  bind_formal(a,&type_name(b)?,variables,bindings)?;
+ }
+ Ok(())
 }
 /// Detect references to template symbols through all supported
 /// control-flow constructs. Unsupported async/Actor code must NEVER
