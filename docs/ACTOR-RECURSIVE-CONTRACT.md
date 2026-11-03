@@ -38,6 +38,7 @@ ucellc actor-type-contract examples/actor/recursive-contract.cer Inbox 1 ./out
 - `encode_reply` / `decode_reply`：按 Handler 输出类型验证成功回复，失败回复不得包含业务载荷；校验 Actor/版本/Handler/请求 ID。
 - `validate_state` / `read_state_field` / `apply_state_patch`：严格检查递归状态；补丁先验证每项更改，全部成功后才**返回新状态值**，不会修改输入引用。这是本地值事务，不涉及 Actor 邮箱锁、持久化或跨 Actor 提交。
 - `require_additive` / `migrate_state` / `decode_previous`：增量兼容规则，不允许已有字段 ID、字段名、递归类型或 Handler 参数/返回值隐式变更。新状态字段使用显式默认值；不兼容变化必须进入未来的显式迁移机制。
+- `verify_directory`：装载目录时同时比较规范字节、内部摘要和外部声明的可信摘要。外部摘要必须由 CodeImage 签名/Host 策略建立信任，不能只信任旁边的纯文本 SHA-256 文件。
 
 目录中所有状态字段按 ID 排序，所有 Handler 按 ID 排序。对外导出的 Catalog 仍使用 `Kind::Bytes`，所以任何消费者都必须**同时加载并校验类型目录**，不能只根据 `Kind::Bytes` 进行升级判断。
 
