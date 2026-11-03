@@ -18,7 +18,7 @@ use ucellc_mir::sum_layout::{ValueShape,Value};
 use super::{CodegenError,Result,fail,symbol};
 use super::nested_llvm::{self,Writer};
 
-pub const FRAME_MAGIC:u64=0x5543454c4c533031; // private UCELLS01
+pub const FRAME_MAGIC:u64=u64::from_le_bytes(*b"UCELLS01");
 pub const FRAME_HEADER_SIZE:usize=96;
 pub const MAX_STACKLESS_FRAME_BYTES:usize=128*1024;
 pub const MAX_STACKLESS_REGISTERS:usize=2048;
