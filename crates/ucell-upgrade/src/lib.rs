@@ -748,7 +748,7 @@ pub fn migrate_additive_paused_batch_bounded<M:Send+'static>(
     // underlying mailbox identity instead of slot/generation numbers.
     let mut unique=Vec::<&ActorPause<M>>::with_capacity(entries.len());
     for (pause,_) in entries{
-        if unique.iter().any(|earlier|pause.same_target(earlier)){
+        if unique.iter().any(|earlier|pause.same_target(*earlier)){
             return Err(UpgradeError::StateConflict);
         }
         unique.push(*pause);
