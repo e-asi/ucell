@@ -5,6 +5,8 @@ use std::ops::Range;
 pub enum Kind {
     Ident(String),
     Integer(i64),
+    /// Positive literal larger than i64::MAX, still representable by u64.
+    UnsignedInteger(u64),
     String(String),
     Symbol(&'static str),
     Eof,
@@ -74,11 +76,12 @@ pub fn tokenize(input:&str)->Result<Vec<Token>,Vec<LexError>>{
     continue;
    }
    let digits=literal.replace('_',"");
-   match i64::from_str_radix(&digits,radix){
-    Ok(value)=>Kind::Integer(value),
+   match u64::from_str_radix(&digits,radix){
+    Ok(value) if value<=i64::MAX as u64=>Kind::Integer(value as i64),
+    Ok(value)=>Kind::UnsignedInteger(value),
     Err(_)=>{
      errors.push(LexError{
-      span:start..pos,message:"integer overflow".into()
+      span:start..pos,message:"integer overflow (exceeds u64)".into()
      });continue;
     }
    }
@@ -129,6 +132,16 @@ mod tests{
   let ts=tokenize("module 游戏; /* nested /* ok */ */ fn main() { 0x2a }").unwrap();
   assert_eq!(ts[1].kind,Kind::Ident("游戏".into()));
   assert!(ts.iter().any(|t|t.kind==Kind::Integer(42)));
+ }
+ #[test]
+ fn accepts_full_u64_literal_range_without_sign_wrap(){
+  let tokens=tokenize("9223372036854775807 9223372036854775808 18446744073709551615 0xffff_ffff_ffff_ffff").unwrap();
+  assert_eq!(tokens[0].kind,Kind::Integer(i64::MAX));
+  assert_eq!(tokens[1].kind,Kind::UnsignedInteger((i64::MAX as u64)+1));
+  assert_eq!(tokens[2].kind,Kind::UnsignedInteger(u64::MAX));
+  assert_eq!(tokens[3].kind,Kind::UnsignedInteger(u64::MAX));
+  assert!(tokenize("18446744073709551616").is_err());
+  assert!(tokenize("0x1_0000_0000_0000_0000").is_err());
  }
  #[test]
  fn checked_binary_octal_hex_decimal_with_separators(){
