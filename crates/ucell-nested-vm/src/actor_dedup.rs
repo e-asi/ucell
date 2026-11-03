@@ -78,6 +78,14 @@ impl DeduplicatedInbox{
     "request deduplication needs bounded capacity and nonzero retention".into()
    ));
   }
+  let target=inbox.contract();
+  if target.actor_type_id!=contract.actor_type_id||
+     target.version!=contract.version||
+     target.directory_hash!=contract.directory_hash{
+   return Err(Fault::InvalidPlan(
+    "dedup cache type directory does not match the target ActorInbox".into()
+   ));
+  }
   Ok(Self{
    inbox,contract,index:Mutex::new(Index{entries:HashMap::new()}),
    capacity,retention,
