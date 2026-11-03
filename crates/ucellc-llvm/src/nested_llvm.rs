@@ -30,24 +30,25 @@ fn ty(shape:&ValueShape)->Result<String>{
 /// Native-only aggregate of a Handler reply followed by all state
 /// versions. No pointer or struct return crosses the external C ABI.
 fn return_ty(f:&Function)->Result<String>{
- if f.captures.is_empty(){
+ if !f.recoverable{
   return match &f.signature.result{
    Some(shape)=>ty(shape),None=>Ok("void".into()),
   };
  }
- let kinds=f.signature.result.iter().chain(&f.captures)
-  .map(ty).collect::<Result<Vec<_>>>()?;
+ let mut kinds=vec!["i1".to_string()];
+ kinds.extend(f.signature.result.iter().chain(&f.captures)
+  .map(ty).collect::<Result<Vec<_>>>()?);
  Ok(format!("{{ {} }}",kinds.join(", ")))
 }
 fn reg(r:Reg)->String{format!("%r{}",r.0)}
 struct Writer{
  lines:Vec<String>,next:usize,current_label:String,
- tails:HashMap<usize,String>,
+ tails:HashMap<usize,String>,recoverable:bool,
 }
 impl Writer{
  fn new()->Self{Self{
   lines:Vec::new(),next:0,current_label:String::new(),
-  tails:HashMap::new(),
+  tails:HashMap::new(),recoverable:false,
  }}
  fn line(&mut self,text:impl Into<String>){
   self.lines.push(format!("  {}",text.into()));
@@ -62,11 +63,33 @@ impl Writer{
  }
  fn check_false_traps(&mut self,condition:&str){
   let id=self.next;self.next+=1;
-  self.line(format!("br i1 {condition}, label %nestedok{id}, label %nestedtrap{id}"));
-  self.label(format!("nestedtrap{id}"));
-  self.line("call void @llvm.trap()");
-  self.line("unreachable");
+  if self.recoverable{
+   self.line(format!(
+    "br i1 {condition}, label %nestedok{id}, label %actor_failure"
+   ));
+  }else{
+   self.line(format!(
+    "br i1 {condition}, label %nestedok{id}, label %nestedtrap{id}"
+   ));
+   self.label(format!("nestedtrap{id}"));
+   self.line("call void @llvm.trap()");
+   self.line("unreachable");
+  }
   self.label(format!("nestedok{id}"));
+ }
+ /// Cooperative Actor execution budget. Every entered MIR basic block
+ /// consumes one fuel unit, including loop headers and short-circuit
+ /// subexpressions. Exhaustion returns failure; it never traps or
+ /// publishes state. Phi instructions must remain before this tick.
+ fn budget_tick(&mut self){
+  let current=self.temp();
+  self.line(format!("{current} = load i64, ptr %fuel, align 8"));
+  let positive=self.temp();
+  self.line(format!("{positive} = icmp ne i64 {current}, 0"));
+  self.check_false_traps(&positive);
+  let next=self.temp();
+  self.line(format!("{next} = sub i64 {current}, 1"));
+  self.line(format!("store i64 {next}, ptr %fuel, align 8"));
  }
  fn tag(&mut self,shape:&ValueShape,source:Reg)->Result<String>{
   let aggregate=ty(shape)?;
@@ -355,15 +378,21 @@ impl Writer{
  fn function(&mut self,f:&Function,all:&HashMap<String,Signature>)
  ->Result<String>{
   self.lines.clear();self.next=0;self.tails.clear();
+  self.recoverable=f.recoverable;
   let name=symbol(&f.name)?;
   let output=return_ty(f)?;
-  let args=f.signature.parameters.iter().zip(&f.parameters)
+  let mut args=f.signature.parameters.iter().zip(&f.parameters)
    .map(|(k,r)|Ok(format!("{} {}",ty(k)?,reg(*r))))
-   .collect::<Result<Vec<_>>>()?.join(", ");
-  self.lines.push(format!("define {output} @{name}({args}) {{"));
+   .collect::<Result<Vec<_>>>()?;
+  if f.recoverable{args.push("ptr %fuel".into());}
+  self.lines.push(format!("define {output} @{name}({}) {{",args.join(", ")));
   for (i,block) in f.blocks.iter().enumerate(){
    self.label(format!("bb{i}"));
-   for op in &block.operations{
+   for op in block.operations.iter().take_while(|op|matches!(op,Op::Phi{..})){
+    self.operation(f,op,all)?;
+   }
+   if f.recoverable{self.budget_tick();}
+   for op in block.operations.iter().skip_while(|op|matches!(op,Op::Phi{..})){
     self.operation(f,op,all)?;
     if self.lines.len()>MAX_NATIVE_IR_LINES{
      return fail("native recursive LLVM instruction expansion budget exceeded");
@@ -379,8 +408,12 @@ impl Writer{
     Exit::ReturnUnit=>self.line("ret void"),
     Exit::ReturnCaptured{reply,values}=>{
      let result_ty=return_ty(f)?;
-     let mut assembled="zeroinitializer".to_owned();
-     let mut at=0usize;
+     let status=self.temp();
+     self.line(format!(
+      "{status} = insertvalue {result_ty} zeroinitializer, i1 true, 0"
+     ));
+     let mut assembled=status;
+     let mut at=1usize;
      for value in reply.iter().chain(values.iter()){
       let kind=f.kinds.get(value.0)
        .ok_or_else(||CodegenError("Actor native return has invalid register".into()))?;
@@ -399,10 +432,18 @@ impl Writer{
      "br i1 {}, label %bb{}, label %bb{}",reg(*condition),yes.0,no.0
     )),
     Exit::Trap=>{
-     self.line("call void @llvm.trap()");
-     self.line("unreachable");
+     if f.recoverable{
+      self.line("br label %actor_failure");
+     }else{
+      self.line("call void @llvm.trap()");
+      self.line("unreachable");
+     }
     }
    }
+  }
+  if f.recoverable{
+   self.label("actor_failure");
+   self.line(format!("ret {output} zeroinitializer"));
   }
   self.lines.push("}".into());
   let mut content=self.lines.join("\n");
@@ -674,7 +715,8 @@ mod tests{
    result:Some(ValueShape::U64),
   };
   let f=Function{
-   name:"phi_tail".into(),signature:signature.clone(),captures:Vec::new(),
+   name:"phi_tail".into(),signature:signature.clone(),
+   captures:Vec::new(),recoverable:false,
    parameters:vec![Reg(0),Reg(1)],
    kinds:vec![sum,ValueShape::Bool,ValueShape::Bool,
      ValueShape::U64,ValueShape::U64,ValueShape::U64,ValueShape::Bool],
