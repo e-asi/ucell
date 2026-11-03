@@ -46,6 +46,7 @@
 - [x] M:N work-stealing 线程调度、每 Actor 唯一执行 token、bounded mailbox
 - [x] 监督策略、退出监视、tag-indexed selective receive（现为源码原型）
 - [x] 本次：`ucell-mailbox` 从全局 BTreeMap 改为双链全局 FIFO + 标签索引，常见发送/按标签/按最早接收预期 O(1)，并增加非阻塞选择性接收与单锁批量出队
+- [~] **递归 Actor 状态与消息类型契约（SRC）**：新增 `ucellc-actor::nested_contract`，从 .cer Actor 的稳定 @id 生成确定性的状态 Schema、消息 Catalog、完整递归类型目录与 SHA-256 摘要；嵌套 Option/Result 通过带精确类型身份的规范字节载荷接入 UCELWIRE/UCELRESP，验证请求/响应 ID、非法标签和同大小异型载荷；支持类型化状态读取、整体校验后返回新状态补丁、严格同类型的增量迁移与旧消息适配。CLI 新增 `actor-type-contract` 元数据导出，示例与协议说明见 `docs/ACTOR-RECURSIVE-CONTRACT.md`。**尚未接入同步/异步 Handler 原生执行或 CodeImage 强制签名绑定，不属于完整 Actor 原生消息 ABI；没有执行验收。**
 - [ ] Actor 分层优先级与公平调度、选择性接收的编译器模式规则、减少邮箱锁竞争
 - [ ] 运行时抢占/预算检查、长原生调用隔离、suspend/resume 与取消的资源清理
 - [ ] 事件驱动异步 I/O：Windows IOCP / Linux io_uring 或 epoll，背压与 socket 所有权
