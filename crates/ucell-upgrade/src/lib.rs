@@ -743,9 +743,15 @@ pub fn migrate_additive_paused_batch_bounded<M:Send+'static>(
     if entries.iter().any(|(pause,_)|!pause.is_quiescent()){
         return Err(UpgradeError::StateConflict);
     }
-    let mut actor_ids=HashSet::with_capacity(entries.len());
-    if entries.iter().any(|(pause,_)|!actor_ids.insert(pause.actor_id())){
-        return Err(UpgradeError::StateConflict);
+    // ActorId values are only unique WITHIN one Runtime. Paused
+    // Actors may come from multiple Runtime instances; compare the
+    // underlying mailbox identity instead of slot/generation numbers.
+    let mut unique=Vec::<&ActorPause<M>>::with_capacity(entries.len());
+    for (pause,_) in entries{
+        if unique.iter().any(|earlier|pause.same_target(earlier)){
+            return Err(UpgradeError::StateConflict);
+        }
+        unique.push(*pause);
     }
     let cells=entries.iter().map(|(_,cell)|*cell).collect::<Vec<_>>();
     migrate_additive_batch_checkpointed_bounded(
