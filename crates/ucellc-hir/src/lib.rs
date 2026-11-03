@@ -343,6 +343,7 @@ impl Context<'_>{
     let scrutinee_ty=self.resolve_expected(scrutinee,expected.as_ref());
     let mut bool_seen=HashSet::new();
     let mut integers=HashSet::new();
+    let mut wide_integers=HashSet::new();
     let mut wildcard=false;
     let mut variants=HashSet::new();
     let original=self.locals.clone();
@@ -381,6 +382,16 @@ impl Context<'_>{
        if !integers.insert(*value){
         self.diagnostics.push(err("UnreachablePattern",
          format!("duplicate integer pattern {value}")));
+       }
+      }
+      Pattern::UnsignedInteger(value)=>{
+       if scrutinee_ty!=Ty::U64{
+        self.diagnostics.push(err("PatternTypeMismatch",
+         format!("unsigned integer pattern {value} for {scrutinee_ty:?}")));
+       }
+       if !wide_integers.insert(*value){
+        self.diagnostics.push(err("UnreachablePattern",
+         format!("duplicate unsigned integer pattern {value}")));
        }
       }
       Pattern::Variant{name,binding}=>{
@@ -622,6 +633,15 @@ pub fn check(program:&Program)->Vec<Diagnostic>{
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn full_width_u64_match_patterns_are_typed_and_deduplicated(){
+  let ok=parse("fn main(x:u64)->u64{match x{18446744073709551615=>{return 1;},_=>{return 0;}}}").unwrap();
+  assert!(check(&ok).is_empty());
+  let bad=parse("fn main(x:i64)->i64{match x{18446744073709551615=>{return 1;},_=>{return 0;}}}").unwrap();
+  assert!(!check(&bad).is_empty());
+  let dupe=parse("fn main(x:u64)->u64{match x{18446744073709551615=>{return 1;},18446744073709551615=>{return 2;},_=>{return 0;}}}").unwrap();
+  assert!(!check(&dupe).is_empty());
+ }
  #[test]
  fn full_width_u64_is_typed_unsigned_and_rejects_signed_returns(){
   let accepted=parse("fn main()->u64{return 18446744073709551615;}").unwrap();
