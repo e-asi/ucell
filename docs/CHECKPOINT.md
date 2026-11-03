@@ -890,3 +890,11 @@ regression **sources**, NOT a pass report.
 - Updated existing intentionally-racy tests: a foreign `registry.activate` must now return PublicationBusy while any release session/final pause group owns the writer; rollback succeeds under its own permit, and a second coordinator fails before pausing unrelated Actors. Added stale preflight epoch test, same-code-image ABA test, cross-thread competing writers, final healthy-resume protection, and fail-closed dropped-group source tests.
 - Explicit limits: this is a process-local writer fence for **CodeRegistry publication**, not a global lock on direct VersionedCell writes, external I/O, raw FFI pointers, arbitrary bypassing native callbacks or multiple independent CodeRegistry instances. Native ABI verification, callback safety and distributed release remain unimplemented acceptance gates.
 - No compilation, unit-test execution, LLVM, sanitizers, CI or performance benchmarks were run. Only `feature/runtime-s0` was changed; `main` and SQL/PG core remain untouched.
+
+
+## 2026-11-03 P2: rejected CodeImage teardown panic containment (SOURCE ONLY)
+
+- On the sole development branch `feature/runtime-s0`, changed `ucell-code-lifetime::CodeRegistry::stage` so native keepalive destructors from rejected images are isolated with the same nested-panic-safe cleanup policy already used for retired CodeImages. A duplicate-version or full-capacity staging error now returns its original `RegistryError` even if native image teardown panics.
+- Added source-only regression for both duplicate staging and capacity-exhausted staging using a panic-on-drop native resource. The test asserts the destructor was invoked, the registry active ticket was preserved, and no rejected image was inserted.
+- `try_stage` and `try_stage_pinned` continue returning rejected images to their callers. Those callers retain the responsibility for isolating untrusted native teardown when dropping rejected objects.
+- No compilation, unit tests, CI, LLVM verification, native execution, sanitizers or benchmarks were executed. This is source-only; native resource destructors that abort the process rather than unwind remain outside Rust panic containment. No SQL/PostgreSQL core dependencies introduced; `main` untouched.
