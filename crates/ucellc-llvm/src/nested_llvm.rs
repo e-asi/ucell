@@ -619,15 +619,65 @@ mod tests{
   )]);
   let ir=emit_library_ir_captured(&program,&capture).unwrap();
   assert!(ir.contains(
-   "define { [24 x i8], [24 x i8], i1 } @ucell_save("
+   "define { i1, [24 x i8], [24 x i8], i1 } @ucell_save("
   ),"{ir}");
   assert!(ir.contains(
-   "insertvalue { [24 x i8], [24 x i8], i1 } zeroinitializer"
+   "insertvalue { i1, [24 x i8], [24 x i8], i1 } zeroinitializer, i1 true, 0"
   ),"{ir}");
-  assert!(ir.contains("ret { [24 x i8], [24 x i8], i1 }"),"{ir}");
+  assert!(ir.contains("ret { i1, [24 x i8], [24 x i8], i1 }"),"{ir}");
+  assert!(ir.contains("ptr %fuel"),"{ir}");
+  assert!(ir.contains("actor_failure:"),"{ir}");
+  assert!(ir.contains("ret { i1, [24 x i8], [24 x i8], i1 } zeroinitializer"),"{ir}");
+  assert!(!ir.contains("call void @llvm.trap()"),"{ir}");
   assert!(!ir.contains("define i32 @main()"),"{ir}");
   let plain=emit_library_ir(&program).unwrap();
   assert!(plain.contains("define [24 x i8] @ucell_save("),"{plain}");
+ }
+ #[test]
+ fn recoverable_native_math_failure_returns_status_instead_of_trapping(){
+  let ast=parse(
+   "fn calculate(n:u64,scale:u64)->Option<Result<u64,bool>>{ \
+    let value:u64=n*scale; let result:u64=value/scale; \
+    return Some(Ok(result)); }"
+  ).unwrap();
+  let captured=HashMap::from([(
+   "calculate".to_owned(),vec!["n".to_owned()]
+  )]);
+  let ir=emit_library_ir_captured(&ast,&captured).unwrap();
+  assert!(ir.contains("@llvm.umul.with.overflow.i64"),"{ir}");
+  assert!(ir.contains("udiv i64"),"{ir}");
+  assert!(ir.contains("icmp ne i64"),"{ir}");
+  assert!(ir.contains("label %actor_failure"),"{ir}");
+  assert!(!ir.contains("call void @llvm.trap()"),"{ir}");
+  assert!(ir.contains("ret { i1, [24 x i8], i64 } zeroinitializer"),"{ir}");
+ }
+ #[test]
+ fn actor_budget_check_follows_phi_and_runs_at_every_cfg_block_entry(){
+  let ast=parse(
+   "fn loop(n:u64)->Option<u64>{let step:u64=0; \
+    while step<n{step+=1;if step==5{break;}}return Some(step);}"
+  ).unwrap();
+  let captured=HashMap::from([(
+   "loop".to_owned(),vec!["n".to_owned()]
+  )]);
+  let ir=emit_library_ir_captured(&ast,&captured).unwrap();
+  assert!(ir.contains("ptr %fuel"),"{ir}");
+  assert!(ir.contains("load i64, ptr %fuel, align 8"),"{ir}");
+  assert!(ir.contains("store i64"),"{ir}");
+  assert!(ir.contains("ptr %fuel, align 8"),"{ir}");
+  assert!(ir.contains("phi i64"),"{ir}");
+  let header=ir.find("bb1:").unwrap();
+  let segment=&ir[header..ir[header..].find("nestedok").unwrap()+header];
+  assert!(segment.find("phi i64").unwrap()<segment.find("load i64, ptr %fuel").unwrap(),"{ir}");
+  assert!(!ir.contains("call void @llvm.trap()"),"{ir}");
+ }
+ #[test]
+ fn actor_profile_without_state_fields_still_returns_recoverable_status(){
+  let ast=parse("fn echo(v:bool)->bool{return v;}").unwrap();
+  let captured=HashMap::from([("echo".into(),vec![])]);
+  let ir=emit_library_ir_captured(&ast,&captured).unwrap();
+  assert!(ir.contains("define { i1, i1 } @ucell_echo(i1 %r0, ptr %fuel)"),"{ir}");
+  assert!(ir.contains("ret { i1, i1 } zeroinitializer"),"{ir}");
  }
  #[test]
  fn recursive_library_profile_emits_callable_functions_without_main_shim(){
