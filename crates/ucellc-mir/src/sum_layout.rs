@@ -459,6 +459,49 @@ mod tests{
   assert!(small.tag_of(SumVariant::Err).is_err());
  }
  #[test]
+ fn parsed_nested_match_arms_preserve_binding_type_through_two_levels(){
+  use ucellc_parser::{parse,Item,Statement};
+  let source=r#"
+   fn choose(v:Option<Result<u64,bool>>)->u64{
+    match v{
+     Some(inner)=>{
+      match inner{
+       Ok(number)=>{return number;},
+       Err(reason)=>{return 0;}
+      }
+     },
+     None=>{return 0;}
+    }
+   }
+  "#;
+  let parsed=parse(source).unwrap();
+  let Item::Function(f)=&parsed.items[0] else{panic!("function");};
+  let Statement::Match{arms,..}=&f.body[0] else{panic!("outer match");};
+  let shape=ValueShape::Option(Box::new(ValueShape::Result(
+   Box::new(ValueShape::U64),Box::new(ValueShape::Bool)
+  )));
+  let bytes=shape.encode(&Value::Some(Box::new(
+   Value::Ok(Box::new(Value::U64(u64::MAX)))
+  ))).unwrap();
+  let matched=match_inline_pattern(&shape,&bytes,&arms[0].pattern).unwrap();
+  let PatternDecision::Matched(Some(inner))=matched else{
+   panic!("outer arm should bind typed inner sum");
+  };
+  assert_eq!(inner.name,"inner");
+  let Statement::Match{arms:inner_arms,..}=&arms[0].body[0] else{
+   panic!("nested match");
+  };
+  let inner_bytes=inner.shape.encode(&inner.value).unwrap();
+  let second=match_inline_pattern(&inner.shape,&inner_bytes,
+   &inner_arms[0].pattern).unwrap();
+  let PatternDecision::Matched(Some(number))=second else{
+   panic!("inner arm should bind the u64 value");
+  };
+  assert_eq!(number.name,"number");
+  assert_eq!(number.shape,ValueShape::U64);
+  assert_eq!(number.value,Value::U64(u64::MAX));
+ }
+ #[test]
  fn nested_sum_pattern_bindings_carry_exact_child_shape(){
   let shape=ValueShape::Option(Box::new(ValueShape::Result(
    Box::new(ValueShape::U64),Box::new(ValueShape::Bool)
