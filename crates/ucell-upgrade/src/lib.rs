@@ -2,7 +2,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use ucell_code_lifetime::{CodeImage, CodeRegistry, RegistryError};
+use ucell_code_lifetime::{CodeImage, CodeRegistry, RegistryError, PublicationPermit};
 use ucell_runtime::ActorPause;
 mod live_release;
 pub use live_release::{LiveReleaseError,PausedReleaseSession};
@@ -45,6 +45,7 @@ pub enum UpgradeError {
     DuplicateVersion,
     RetentionLimit,
     ConcurrentActivation,
+    PublicationBusy,
     PublicationEpochExhausted,
     StateConflict,
     RevisionExhausted,
@@ -121,6 +122,7 @@ impl UpgradeCoordinator {
                 RegistryError::Unknown => UpgradeError::UnknownVersion,
                 RegistryError::ActiveChanged => UpgradeError::ConcurrentActivation,
                 RegistryError::EpochExhausted => UpgradeError::PublicationEpochExhausted,
+                RegistryError::PublicationBusy => UpgradeError::PublicationBusy,
             });
             }
         };
@@ -149,7 +151,31 @@ impl UpgradeCoordinator {
         *phase = ReleasePhase::Preflight;
         Ok(())
     }
+    pub fn acquire_publication(&self)->Result<PublicationPermit<'_>,UpgradeError>{
+        self.registry.try_publication_permit().map_err(|error|match error{
+            RegistryError::PublicationBusy=>UpgradeError::PublicationBusy,
+            _=>UpgradeError::ConcurrentActivation,
+        })
+    }
     pub fn activate(&self) -> Result<Arc<CodeImage>, UpgradeError> {
+        self.activate_using(|previous,epoch,target|
+            self.registry.activate_if_snapshot(previous,epoch,target))
+    }
+    /// A long-lived release session must use the exact same registry
+    /// permit for activation and rollback while it holds Actor pauses.
+    pub fn activate_permitted(
+        &self,permit:&PublicationPermit<'_>
+    )->Result<Arc<CodeImage>,UpgradeError>{
+        if !permit.belongs_to(&self.registry){
+            return Err(UpgradeError::ConcurrentActivation);
+        }
+        self.activate_using(|previous,epoch,target|
+            permit.activate_if_snapshot(previous,epoch,target))
+    }
+    fn activate_using(
+        &self,publish:impl FnOnce(u64,u64,u64)
+            ->Result<(Arc<CodeImage>,u64),RegistryError>
+    )->Result<Arc<CodeImage>,UpgradeError>{
         let mut phase = lock(&self.phase);
         if *phase != ReleasePhase::Preflight { return Err(UpgradeError::InvalidPhase); }
         let version = (*lock(&self.target)).ok_or(UpgradeError::UnknownVersion)?;
@@ -157,11 +183,12 @@ impl UpgradeCoordinator {
             .cloned().ok_or(UpgradeError::UnknownVersion)?;
         let epoch=(*lock(&self.baseline_epoch))
             .ok_or(UpgradeError::UnknownVersion)?;
-        let (current,new_epoch)=self.registry.activate_if_snapshot(
+        let (current,new_epoch)=publish(
             expected.version,epoch,version
         ).map_err(|err| match err{
             RegistryError::ActiveChanged=>UpgradeError::ConcurrentActivation,
             RegistryError::EpochExhausted=>UpgradeError::PublicationEpochExhausted,
+            RegistryError::PublicationBusy=>UpgradeError::PublicationBusy,
             _=>UpgradeError::UnknownVersion,
         })?;
         *lock(&self.published_epoch)=Some(new_epoch);
@@ -256,6 +283,23 @@ impl UpgradeCoordinator {
         Ok(())
     }
     pub fn commit(&self, healthy: bool) -> Result<(), UpgradeError> {
+        self.commit_using(healthy,|target,epoch,previous|
+            self.registry.activate_if_snapshot(target,epoch,previous))
+    }
+    pub fn commit_permitted(
+        &self,healthy:bool,permit:&PublicationPermit<'_>
+    )->Result<(),UpgradeError>{
+        if !permit.belongs_to(&self.registry){
+            return Err(UpgradeError::ConcurrentActivation);
+        }
+        self.commit_using(healthy,|target,epoch,previous|
+            permit.activate_if_snapshot(target,epoch,previous))
+    }
+    fn commit_using(
+        &self,healthy:bool,
+        restore:impl FnOnce(u64,u64,u64)
+            ->Result<(Arc<CodeImage>,u64),RegistryError>
+    )->Result<(),UpgradeError>{
         let mut phase = lock(&self.phase);
         if *phase != ReleasePhase::Migrating { return Err(UpgradeError::InvalidPhase); }
         // A successful health gate may only commit the release that
@@ -275,10 +319,11 @@ impl UpgradeCoordinator {
             let target = (*lock(&self.target)).ok_or(UpgradeError::UnknownVersion)?;
             let epoch=(*lock(&self.published_epoch))
                 .ok_or(UpgradeError::UnknownVersion)?;
-            self.registry.activate_if_snapshot(target,epoch,previous.version)
+            restore(target,epoch,previous.version)
                 .map_err(|err| match err{
                     RegistryError::ActiveChanged=>UpgradeError::ConcurrentActivation,
                     RegistryError::EpochExhausted=>UpgradeError::PublicationEpochExhausted,
+                    RegistryError::PublicationBusy=>UpgradeError::PublicationBusy,
                     _=>UpgradeError::UnknownVersion,
                 })?;
             Some(target)
