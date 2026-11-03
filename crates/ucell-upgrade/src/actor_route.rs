@@ -152,7 +152,7 @@ pub fn verify_paused_routes<M:Send+'static>(
 pub struct NativeWorkLease<M:Send+'static>{
     image:Option<Arc<HandlerVersion<M>>>,
     guard:Option<ActorWorkGuard<M>>,
-    cleanup:Option<Box<dyn FnOnce()+Send+'static>>,
+    cleanup:Vec<Box<dyn FnOnce()+Send+'static>>,
 }
 impl<M:Send+'static> NativeWorkLease<M>{
     pub fn actor_id(&self)->ActorId{
@@ -169,19 +169,15 @@ impl<M:Send+'static> NativeWorkLease<M>{
     /// Register a completion/cancellation cleanup callback that must
     /// run while this lease still pins the originating CodeImage.
     ///
-    /// The callback executes exactly once on finish or Drop, outside
-    /// Actor mailbox/route locks. A panic is isolated and the lease
-    /// count is still released. Use a new lease for each pending
-    /// callback; do not call native symbols after the lease is dropped.
+    /// Every callback executes exactly once on finish/Drop, in the
+    /// registration order, and OUTSIDE Actor mailbox/route locks.
+    /// Multiple callbacks are deferred together; registering another
+    /// one never prematurely frees a previous native resource.
+    /// One callback's panic is isolated from all later callbacks,
+    /// and does not prevent the Actor work counter from releasing.
     pub fn with_cleanup<F>(mut self,callback:F)->Self
     where F:FnOnce()+Send+'static{
-        let prior=self.cleanup.replace(Box::new(callback));
-        // If a caller replaces a cleanup hook, run the previous one
-        // NOW while the old native image is still pinned.
-        if let Some(hook)=prior{
-            let outcome=catch_unwind(AssertUnwindSafe(||hook()));
-            if let Err(payload)=outcome{dispose_guest(payload);}
-        }
+        self.cleanup.push(Box::new(callback));
         self
     }
     /// Call once the I/O executor has finished using its native
@@ -194,7 +190,7 @@ impl<M:Send+'static> Drop for NativeWorkLease<M>{
         // Unpin the old callback/image FIRST. Releasing the Actor work
         // guard last is what permits a waiting upgrade safepoint to
         // become quiescent without racing native destructor cleanup.
-        if let Some(cleanup)=self.cleanup.take(){
+        for cleanup in self.cleanup.drain(..){
             let outcome=catch_unwind(AssertUnwindSafe(||cleanup()));
             if let Err(payload)=outcome{
                 dispose_guest(payload);
@@ -254,7 +250,7 @@ impl<M:Send+'static> VersionedActorRoute<M>{
         let guard=self.actor.try_begin_external_work()?;
         let image=Arc::clone(&*read(&self.selected));
         Ok(NativeWorkLease{
-            image:Some(image),guard:Some(guard),cleanup:None,
+            image:Some(image),guard:Some(guard),cleanup:Vec::new(),
         })
     }
     /// Observational snapshot of the currently installed dispatch
@@ -352,6 +348,34 @@ mod tests{
             assert!(Instant::now()<limit);
             std::thread::yield_now();
         }
+    }
+    #[test]
+    fn async_native_cleanup_hooks_do_not_run_before_completion(){
+        let registry=CodeRegistry::new(image(1),2).unwrap();
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let route=VersionedActorRoute::spawn(
+            &runtime,3,registry.active(),|_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        let finished=Arc::new(AtomicUsize::new(0));
+        let first=Arc::clone(&finished);
+        let second=Arc::clone(&finished);
+        let lease=route.try_begin_native_work().unwrap()
+            .with_cleanup(move||{
+                assert_eq!(first.fetch_add(1,Ordering::SeqCst),0);
+                panic!("first native cleanup failed");
+            })
+            .with_cleanup(move||{
+                assert_eq!(second.fetch_add(1,Ordering::SeqCst),1);
+            });
+        assert_eq!(finished.load(Ordering::SeqCst),0,
+            "registering a second cleanup may not free the first");
+        let pause=route.actor().request_pause_after_drain().unwrap();
+        assert!(!pause.is_quiescent());
+        lease.complete();
+        assert_eq!(finished.load(Ordering::SeqCst),2);
+        assert!(pause.is_quiescent());
+        assert!(pause.resume());
+        runtime.shutdown();
     }
     #[test]
     fn native_async_cleanup_runs_before_safepoint_even_if_callback_panics(){
