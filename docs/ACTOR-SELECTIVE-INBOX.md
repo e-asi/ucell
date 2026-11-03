@@ -6,7 +6,7 @@
 
 已有 `TaggedMailbox` 已实现全局 FIFO、按 Tag 的常数级索引、选择性接收、批处理、容量限制和无消息载荷复制的队列转移。本模块直接复用它，不另建链表或增加 SQL/存储依赖。
 
-每条 `QueuedCall` 包含 128 位 request ID、稳定 Handler ID、类型化参数和 **入队时的 CodeImage Arc**。发送时，`try_send` 先检查当前 Actor 版本、发布 ID、Handler 参数数量与递归 `ValueShape`，再写入有容量上限的 mailbox；失败通过 `IngressError` 把**原有请求所有权**交还调用者。
+每条 `QueuedCall` 包含 128 位 request ID、稳定 Handler ID、类型化参数、**入队时的 CodeImage Arc** 和可选的本地单调 `Instant` 截止时间。发送时，`try_send` 先检查当前 Actor 版本、发布 ID、Handler 参数数量与递归 `ValueShape`，再写入有容量上限的 mailbox；失败通过 `IngressError` 把**原有请求所有权**交还调用者。
 
 ## 非阻塞调度
 
@@ -31,8 +31,8 @@
 
 - 入站和完成端都是 Host 轮询/驱动接口，暂未实现消息到达/Handler 完成时自动激活 Actor 驱动任务；避免永久自旋占用 Scheduler。
 - 适用于当前 `ActorPlan` 的递归 MIR 续跑路径；原生 Stackless Handler 的同类自动派发还需绑定可信原生入口符号与签名发布元数据。
-- `request_id` 原样返回但未实现请求去重、客户端重发控制、超时清理或分布式投递确认。
+- `request_id` 原样返回，已支持入队前、出队前及 Handler 完成前的截止时间检查；超时的运行中 Handler 会被请求取消，其结果**不允许提交状态**。但没有后台时间轮/自动唤醒，逾期发现依赖 Host 持续调用 `pump`；请求去重、客户端重发控制、跨节点超时恢复和分布式投递确认仍未实现。
 - 入站类型校验基于编译器形状，尚未连接完整 UCELWIRE 网络 ingress 的授权、解码、限速与框架级重试策略。
 - 未运行编译、单测、并发竞态模拟、压力测试或故障注入。本阶段是 **SRC**，不能宣称已经完成大规模生产验收。
 
-新增回归源码覆盖：按 Handler ID 优先选择与全局公平上限、队列满返回原消息、递归参数类型错误、旧版本排队消息在升级后拒绝、新版本消息正常入队、单 Actor 串行处理与状态 revision 增长。
+新增回归源码覆盖：超时入队拒绝、积压消息过期、运行中超时不提交状态、按 Handler ID 优先选择与全局公平上限、队列满返回原消息、递归参数类型错误、旧版本排队消息在升级后拒绝、新版本消息正常入队、单 Actor 串行处理与状态 revision 增长。
