@@ -4,6 +4,8 @@ use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use ucell_code_lifetime::{CodeImage, CodeRegistry, RegistryError};
 use ucell_runtime::ActorPause;
+mod live_release;
+pub use live_release::{LiveReleaseError,PausedReleaseSession};
 use ucell_schema::{decode, encode, Error as SchemaError, Schema, Value};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -65,6 +67,26 @@ impl UpgradeCoordinator {
             previous: Mutex::new(None) }
     }
     pub fn phase(&self) -> ReleasePhase { *lock(&self.phase) }
+    /// Return the pinned image belonging to this coordinator's
+    /// current, fully-preflighted transaction. The version and
+    /// baseline publication epoch are checked again by activate().
+    /// This is a native keepalive pin, NOT an arbitrary executable
+    /// callback or a signed-bundle verifier.
+    pub fn preflight_image(&self)->Result<Arc<CodeImage>,UpgradeError>{
+        let phase=lock(&self.phase);
+        if *phase!=ReleasePhase::Preflight{
+            return Err(UpgradeError::InvalidPhase);
+        }
+        let version=lock(&self.target).as_ref().copied()
+            .ok_or(UpgradeError::UnknownVersion)?;
+        let image=lock(&self.staged).as_ref().cloned()
+            .ok_or(UpgradeError::UnknownVersion)?;
+        if image.version!=version{
+            return Err(UpgradeError::WrongVersion);
+        }
+        drop(phase);
+        Ok(image)
+    }
     /// Verification of signed input MUST be performed by the ARB verifier
     /// prior to calling this function; this does not itself verify a package.
     pub fn prepare_verified(&self, image: CodeImage) -> Result<(), UpgradeError> {
