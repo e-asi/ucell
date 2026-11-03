@@ -19,6 +19,22 @@ pub enum Scalar{I64,U64,Bool}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub enum Sum{Option(Scalar),Result(Scalar,Scalar)}
 impl Sum{
+ /// The native shallow sum uses the same canonical inline layout
+ /// planner as recursively nested types. No ABI-by-sentinel shortcuts.
+ pub fn value_shape(self)->super::sum_layout::ValueShape{
+  use super::sum_layout::ValueShape;
+  let scalar=|value:Scalar|match value{
+   Scalar::I64=>ValueShape::I64,
+   Scalar::U64=>ValueShape::U64,
+   Scalar::Bool=>ValueShape::Bool,
+  };
+  match self{
+   Sum::Option(value)=>ValueShape::Option(Box::new(scalar(value))),
+   Sum::Result(ok,err)=>ValueShape::Result(
+    Box::new(scalar(ok)),Box::new(scalar(err))
+   ),
+  }
+ }
  pub fn success(self)->Scalar{
   match self{Self::Option(t)|Self::Result(t,_)=>t}
  }
