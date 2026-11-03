@@ -273,3 +273,12 @@
 - P2 release preparation can create an epoch-bound, non-cloneable ActorPause capability while a live Actor processes its already queued turns. Quiescent pause differs from terminal close: no ActorId replacement or exit event, and an explicit consuming resume is mandatory.
 - P2 `migrate_additive_paused_batch` requires ALL ActorPause capabilities quiescent before any VersionedCell migration commit, and returns an exact CAS rollback receipt. Receipt verification checks target release, Actor identity and revision before re-enabling ingress.
 - P2 **still outstanding**: single atomic controller combining verified CodeImage publication, state receipt, native async callback pin retirement, external effect fencing, rollback and message gateway swap. See `docs/HOT-UPGRADE-SAFEPOINT.md`. No source builds/tests or runtime benchmarks executed.
+
+
+### 2026-11-03 P2 source milestone: paused state + native Handler cutover with rollback receipts
+
+- Implemented `ActorPauseBatch` as a fail-closed group safepoint capability, with preflight and aborted-acquisition cleanup. Duplicate identity now relies on actual mailbox Arc, not an ActorId that can collide across separate Runtime instances.
+- Added `PausedReleaseSession` connecting explicit process-local Actor quiescence, bounded VersionedCell migration, receipt verification, CodeRegistry CAS activation/health commit and rollback. The PUBLIC healthy finalization method requires a complete group of correct native Handler route bindings. Finalization never automatically resumes old handlers.
+- Added `VersionedActorRoute<M>` with per-turn pinned CodeImage/Handler snapshots and pause-gated, Release-ID-checked Handler rebind. `HandlerRebindReceipt` retains the exact old callable for health-failure restoration; `verify_paused_routes` rejects mixed generations before ingress reopens. Native unload cleanup is panic-isolated with Handler destruction before CodeImage unpin.
+- Source fixtures now cover successful/rejected three-component release paths, rollback conflicts, wrong Runtime actor identity and native lifetime ordering. See `docs/HOT-UPGRADE-SAFEPOINT.md`.
+- **Outstanding acceptance/engineering:** compile and execute all tests, establish verified native ABI symbols and safe replacement adapter, non-Actor async/FFI/timer callback quiescence, exclusive release publisher fencing through final resume, distributed/side-effect-aware compensation, and measured performance of additional Handler routing locks. No compilation, tests, CI or benchmarks executed in this source-only iteration.
