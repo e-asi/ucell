@@ -1,0 +1,466 @@
+//! Read-only recursive Actor native GuestV1 bridge.
+//!
+//! .cer Actor Handler bodies are lowered to the existing typed recursive
+//! SSA/LLVM compiler with state.field rewritten to explicit immutable
+//! parameters. The exported C ABI is *pointer-to-validated-byte-buffer*,
+//! never LLVM's private [N x i8] aggregate-by-value convention.
+//!
+//! This first executable profile rejects state mutation, async/await,
+//! source-level upgrades and unsupported expressions. State mutation
+//! requires a separate transactional multi-output ABI, not a fake success.
+use std::collections::{HashMap,HashSet};
+use std::fmt::Write as _;
+use std::path::Path;
+use ucell_schema::{Kind,Value};
+use ucellc_parser::{Actor,Program,Item,Expr,Statement,Function,Parameter,MatchArm};
+use ucellc_mir::sum_layout::ValueShape;
+use ucellc_llvm::nested_llvm;
+use super::{CodegenError,GeneratedActor,nested_contract::ActorTypeContract};
+
+type Result<T>=std::result::Result<T,CodegenError>;
+fn fail<T>(reason:impl Into<String>)->Result<T>{
+ Err(CodegenError(reason.into()))
+}
+fn shape_rust(shape:&ValueShape)->String{
+ match shape{
+  ValueShape::I64=>"ValueShape::I64".into(),
+  ValueShape::U64=>"ValueShape::U64".into(),
+  ValueShape::Bool=>"ValueShape::Bool".into(),
+  ValueShape::Option(child)=>format!(
+   "ValueShape::Option(Box::new({}))",shape_rust(child)
+  ),
+  ValueShape::Result(ok,err)=>format!(
+   "ValueShape::Result(Box::new({}),Box::new({}))",
+   shape_rust(ok),shape_rust(err)
+  ),
+ }
+}
+fn value_rust(value:&Value)->Result<String>{
+ Ok(match value{
+  Value::I64(n)=>format!("Value::I64({n}i64)"),
+  Value::U64(n)=>format!("Value::U64({n}u64)"),
+  Value::Bool(b)=>format!("Value::Bool({b})"),
+  Value::Bytes(bytes)=>format!("Value::Bytes(vec!{bytes:?})"),
+  _=>return fail("unsupported recursive Actor default carrier"),
+ })
+}
+fn kind_rust(kind:Kind)->Result<&'static str>{
+ Ok(match kind{
+  Kind::I64=>"Kind::I64",Kind::U64=>"Kind::U64",
+  Kind::Bool=>"Kind::Bool",Kind::Bytes=>"Kind::Bytes",
+  _=>return fail("Actor recursive Guest supports only scalar/sum schema kinds"),
+ })
+}
+fn check_source_name(name:&str)->Result<()>{
+ if name.starts_with("__ucell_actor_")||name=="state"{
+  return fail("Actor handler reserves state and __ucell_actor_ local names");
+ }
+ Ok(())
+}
+fn rewrite_expr(expr:&Expr,fields:&HashMap<String,String>)->Result<Expr>{
+ match expr{
+  Expr::Field{base,name}=>{
+   if !matches!(base.as_ref(),Expr::Variable(owner) if owner=="state"){
+    return fail("recursive Actor native profile only supports state.field access");
+   }
+   let name=fields.get(name).ok_or_else(||
+    CodegenError(format!("unknown recursive Actor state field: {name}"))
+   )?;
+   Ok(Expr::Variable(name.clone()))
+  }
+  Expr::Variable(name) if name=="state"=>
+   fail("Actor state must be accessed through a declared field"),
+  Expr::Group(inner)=>Ok(Expr::Group(Box::new(rewrite_expr(inner,fields)?))),
+  Expr::Unary{operator,operand}=>Ok(Expr::Unary{
+   operator:operator.clone(),operand:Box::new(rewrite_expr(operand,fields)?),
+  }),
+  Expr::Binary{operator,left,right}=>{
+   if matches!(operator.as_str(),"="|"+="|"-="|"*="|"/=")&&
+      matches!(left.as_ref(),Expr::Field{base,..} if
+       matches!(base.as_ref(),Expr::Variable(owner) if owner=="state")){
+    return fail("recursive Actor native state mutation requires transactional write ABI");
+   }
+   Ok(Expr::Binary{
+    operator:operator.clone(),
+    left:Box::new(rewrite_expr(left,fields)?),
+    right:Box::new(rewrite_expr(right,fields)?),
+   })
+  }
+  Expr::Call{callee,arguments}=>Ok(Expr::Call{
+   callee:Box::new(rewrite_expr(callee,fields)?),
+   arguments:arguments.iter().map(|e|rewrite_expr(e,fields))
+    .collect::<Result<Vec<_>>>()?,
+  }),
+  _=>Ok(expr.clone()),
+ }
+}
+fn rewrite_body(body:&[Statement],fields:&HashMap<String,String>,
+ depth:usize)->Result<Vec<Statement>>{
+ if depth>32{return fail("recursive Actor handler nesting exceeds 32");}
+ body.iter().map(|statement|match statement{
+  Statement::Let{name,ty,value}=>{
+   check_source_name(name)?;
+   Ok(Statement::Let{
+    name:name.clone(),ty:ty.clone(),
+    value:rewrite_expr(value,fields)?,
+   })
+  }
+  Statement::Return(expr)=>Ok(Statement::Return(
+   expr.as_ref().map(|v|rewrite_expr(v,fields)).transpose()?
+  )),
+  Statement::Expr(expr)=>Ok(Statement::Expr(rewrite_expr(expr,fields)?)),
+  Statement::Block(inner)=>Ok(Statement::Block(
+   rewrite_body(inner,fields,depth+1)?
+  )),
+  Statement::If{condition,then_body,else_body}=>Ok(Statement::If{
+   condition:rewrite_expr(condition,fields)?,
+   then_body:rewrite_body(then_body,fields,depth+1)?,
+   else_body:rewrite_body(else_body,fields,depth+1)?,
+  }),
+  Statement::While{condition,body}=>Ok(Statement::While{
+   condition:rewrite_expr(condition,fields)?,
+   body:rewrite_body(body,fields,depth+1)?,
+  }),
+  Statement::Match{scrutinee,arms}=>Ok(Statement::Match{
+   scrutinee:rewrite_expr(scrutinee,fields)?,
+   arms:arms.iter().map(|arm|{
+    if let ucellc_parser::Pattern::Variant{binding:Some(name),..}=&arm.pattern{
+     check_source_name(name)?;
+    }
+    Ok(MatchArm{
+     pattern:arm.pattern.clone(),
+     body:rewrite_body(&arm.body,fields,depth+1)?,
+    })
+   }).collect::<Result<Vec<_>>>()?,
+  }),
+  Statement::Break=>Ok(Statement::Break),
+  Statement::Continue=>Ok(Statement::Continue),
+ }).collect()
+}
+fn source_functions(actor:&Actor)->Result<Program>{
+ let mut fields=HashMap::new();
+ let mut ordered=actor.state.iter().collect::<Vec<_>>();
+ ordered.sort_by_key(|field|field.id);
+ let mut params=Vec::new();
+ for field in ordered{
+  let name=format!("__ucell_actor_field_{}",field.name);
+  if fields.insert(field.name.clone(),name.clone()).is_some(){
+   return fail("duplicate recursive Actor state field name");
+  }
+  params.push(Parameter{name,ty:field.ty.clone()});
+ }
+ let mut functions=Vec::new();
+ for handler in &actor.handlers{
+  if handler.is_async||!handler.type_params.is_empty(){
+   return fail("recursive native Actor requires concrete synchronous Handlers");
+  }
+  let mut names=HashSet::new();
+  let mut arguments=params.clone();
+  for param in &handler.params{
+   check_source_name(&param.name)?;
+   if fields.contains_key(&param.name)||!names.insert(&param.name){
+    return fail("recursive Handler parameter shadows a state field or another parameter");
+   }
+   arguments.push(param.clone());
+  }
+  let name=format!("__ucell_actor_{}_{}",actor.name,handler.name);
+  functions.push(Item::Function(Function{
+   name,type_params:vec![],type_bounds:vec![],
+   is_async:false,public:false,message_id:None,
+   params:arguments,output:handler.output.clone(),
+   body:rewrite_body(&handler.body,&fields,0)?,
+  }));
+ }
+ if functions.is_empty(){
+  return fail("recursive native Actor requires at least one Handler");
+ }
+ Ok(Program{module:None,imports:Vec::new(),items:functions})
+}
+fn llvm_type(shape:&ValueShape)->Result<String>{
+ match shape{
+  ValueShape::I64|ValueShape::U64=>Ok("i64".into()),
+  ValueShape::Bool=>Ok("i1".into()),
+  ValueShape::Option(_)|ValueShape::Result(_,_)=>{
+   let size=shape.layout().map_err(|e|CodegenError(e.0))?.size;
+   if size>256{return fail("recursive native aggregate exceeds 256 bytes");}
+   Ok(format!("[{size} x i8]"))
+  }
+ }
+}
+fn byte_width(shape:&ValueShape)->Result<usize>{
+ let size=shape.layout().map_err(|e|CodegenError(e.0))?.size;
+ if size>256{return fail("recursive native Actor argument exceeds 256 bytes");}
+ Ok(size)
+}
+/// Export stable platform-C function boundaries using only ptr and i32.
+/// All signed/unsigned scalars use canonical little-endian byte buffers.
+fn llvm_bridge(actor:&str,handler:&str,inputs:&[ValueShape],
+ output:Option<&ValueShape>)->Result<String>{
+ let symbol=format!("ucell_actor_{actor}_{handler}_invoke");
+ let core=format!("ucell___ucell_actor_{actor}_{handler}");
+ let mut args=(0..inputs.len()).map(|i|format!("ptr %in{i}"))
+  .collect::<Vec<_>>();
+ args.push("ptr %out".into());
+ let mut s=format!("define i32 @{symbol}({}) {{\nentry:\n",args.join(", "));
+ let mut values=Vec::new();
+ for (i,shape) in inputs.iter().enumerate(){
+  let ty=llvm_type(shape)?;
+  let value=format!("%value{i}");
+  match shape{
+   ValueShape::Bool=>{
+    writeln!(s,"  %bool{i} = load i8, ptr %in{i}, align 1").unwrap();
+    writeln!(s,"  %valid{i} = icmp ule i8 %bool{i}, 1").unwrap();
+    writeln!(s,"  br i1 %valid{i}, label %good{i}, label %invalid").unwrap();
+    writeln!(s,"good{i}:").unwrap();
+    writeln!(s,"  {value} = icmp eq i8 %bool{i}, 1").unwrap();
+   }
+   ValueShape::I64|ValueShape::U64=>{
+    let mut accumulator="0".to_string();
+    for byte in 0..8{
+     writeln!(s,"  %p{i}_{byte} = getelementptr i8, ptr %in{i}, i64 {byte}").unwrap();
+     writeln!(s,"  %b{i}_{byte} = load i8, ptr %p{i}_{byte}, align 1").unwrap();
+     writeln!(s,"  %w{i}_{byte} = zext i8 %b{i}_{byte} to i64").unwrap();
+     let part=if byte==0{format!("%w{i}_{byte}")}else{
+      writeln!(s,"  %sh{i}_{byte} = shl i64 %w{i}_{byte}, {}",byte*8).unwrap();
+      format!("%sh{i}_{byte}")
+     };
+     let acc=if byte==7{value.clone()}else{format!("%acc{i}_{byte}")};
+     writeln!(s,"  {acc} = or i64 {accumulator}, {part}").unwrap();
+     accumulator=acc;
+    }
+   }
+   ValueShape::Option(_)|ValueShape::Result(_,_)=>{
+    writeln!(s,"  {value} = load {ty}, ptr %in{i}, align 1").unwrap();
+   }
+  }
+  values.push(format!("{ty} {value}"));
+ }
+ let arglist=values.join(", ");
+ match output{
+  None=>{
+   writeln!(s,"  call void @{core}({arglist})").unwrap();
+  }
+  Some(shape)=>{
+   let ty=llvm_type(shape)?;
+   writeln!(s,"  %reply = call {ty} @{core}({arglist})").unwrap();
+   match shape{
+    ValueShape::Bool=>{
+     writeln!(s,"  %replyb = zext i1 %reply to i8").unwrap();
+     writeln!(s,"  store i8 %replyb, ptr %out, align 1").unwrap();
+    }
+    ValueShape::I64|ValueShape::U64=>{
+     for byte in 0..8{
+      let part=if byte==0{"%reply".to_string()}else{
+       writeln!(s,"  %rshift{byte} = lshr i64 %reply, {}",byte*8).unwrap();
+       format!("%rshift{byte}")
+      };
+      writeln!(s,"  %rbyte{byte} = trunc i64 {part} to i8").unwrap();
+      writeln!(s,"  %rptr{byte} = getelementptr i8, ptr %out, i64 {byte}").unwrap();
+      writeln!(s,"  store i8 %rbyte{byte}, ptr %rptr{byte}, align 1").unwrap();
+     }
+    }
+    ValueShape::Option(_)|ValueShape::Result(_,_)=>{
+     writeln!(s,"  store {ty} %reply, ptr %out, align 1").unwrap();
+    }
+   }
+  }
+ }
+ s.push_str("  ret i32 0\ninvalid:\n  ret i32 1\n}\n");
+ Ok(s)
+}
+fn guest_source(
+ contract:&ActorTypeContract,actor:&Actor,
+ native:&Program
+)->Result<String>{
+ let mut code=super::GUEST_PREFIX.to_string();
+ let id=contract.actor_type_id;
+ let version=contract.version;
+ writeln!(code,"const STATE_VERSION:u32={version};").unwrap();
+ writeln!(code,"const TYPE_ID:u128={id}u128;").unwrap();
+ code.push_str("use ucellc_mir::sum_layout::ValueShape;\n");
+ code.push_str("use ucellc_actor::nested_contract::{encode_typed,decode_typed};\n");
+ code.push_str("fn schema()->Schema{Schema{type_id:TYPE_ID,version:STATE_VERSION,fields:vec![\n");
+ for field in &contract.state_schema.fields{
+  let default=value_rust(field.default.as_ref().ok_or_else(||
+   CodegenError("recursive Actor state field has no default".into())
+  )?)?;
+  writeln!(code,"Field{{id:{},name:{:?}.into(),kind:{},default:Some({default})}},",
+   field.id,field.name,kind_rust(field.kind)?).unwrap();
+ }
+ code.push_str("]}}\n");
+ code.push_str("fn checked_state(state:&Value)->Result<Value,i32>{\n");
+ code.push_str("let normalized=schema().materialize(state).map_err(|_|GuestStatus::Invalid as i32)?;\n");
+ code.push_str("let Value::Record(fields)=&normalized else{return Err(GuestStatus::Invalid as i32);};\n");
+ for field in &contract.state{
+  writeln!(code,
+   "decode_typed(&{},fields.get(&{}).ok_or(GuestStatus::Invalid as i32)?)\
+    .map_err(|_|GuestStatus::Invalid as i32)?;",
+   shape_rust(&field.shape),field.id
+  ).unwrap();
+ }
+ code.push_str("Ok(normalized)\n}\n");
+ // Provide one stable C pointer signature per Handler and independent
+ // native return payload. No compiler-private array ABI leaks to Rust.
+ for (handler,func) in contract.handlers.iter().zip(&native.items){
+  let Item::Function(f)=func else{unreachable!()};
+  let name=format!("ucell_actor_{}_{}_invoke",actor.name,handler.name);
+  let mut ptrs=f.params.iter().enumerate()
+   .map(|(i,_)|format!("arg{i}:*const u8")).collect::<Vec<_>>();
+  ptrs.push("out:*mut u8".into());
+  writeln!(code,"extern \"C\" {{ fn {name}({})->i32; }}",ptrs.join(",")).unwrap();
+ }
+ code.push_str("fn dispatch(state:Value,message:Value)->Result<(Value,Value),i32>{\n");
+ code.push_str("let state=checked_state(&state)?;\n");
+ code.push_str("let Value::Record(fields)=&state else{return Err(GuestStatus::Invalid as i32);};\n");
+ code.push_str("let Value::Record(message)=message else{return Err(GuestStatus::Invalid as i32);};\n");
+ code.push_str("let Some(Value::U64(method))=message.get(&0) else{return Err(GuestStatus::Invalid as i32);};\n");
+ code.push_str("match *method{\n");
+ for handler in &contract.handlers{
+  writeln!(code,"{}=>{{",handler.id).unwrap();
+  writeln!(code,"if message.len()!={}{{return Err(GuestStatus::Invalid as i32);}}",
+   handler.arguments.len()+1).unwrap();
+  let mut index=0usize;
+  for state_field in &contract.state{
+   let shape=shape_rust(&state_field.shape);
+   writeln!(code,"let data{index}={shape}.encode(&decode_typed(&{shape},\
+    fields.get(&{}).ok_or(GuestStatus::Invalid as i32)?)\
+    .map_err(|_|GuestStatus::Invalid as i32)?)\
+    .map_err(|_|GuestStatus::Invalid as i32)?;",state_field.id).unwrap();
+   index+=1;
+  }
+  for arg in &handler.arguments{
+   let shape=shape_rust(&arg.shape);
+   writeln!(code,"let data{index}={shape}.encode(&decode_typed(&{shape},\
+    message.get(&{}).ok_or(GuestStatus::Invalid as i32)?)\
+    .map_err(|_|GuestStatus::Invalid as i32)?)\
+    .map_err(|_|GuestStatus::Invalid as i32)?;",arg.id).unwrap();
+   index+=1;
+  }
+  let output_len=handler.output.as_ref().map(byte_width).transpose()?.unwrap_or(0);
+  writeln!(code,"let mut native_out=vec![0u8;{output_len}];").unwrap();
+  let symbol=format!("ucell_actor_{}_{}_invoke",actor.name,handler.name);
+  let mut args=(0..index).map(|i|format!("data{i}.as_ptr()"))
+   .collect::<Vec<_>>();
+  args.push("native_out.as_mut_ptr()".into());
+  writeln!(code,
+   "let status=unsafe{{{symbol}({})}};",
+   args.join(",")).unwrap();
+  code.push_str("if status!=0{return Err(GuestStatus::Failed as i32);}\n");
+  match &handler.output{
+   Some(shape)=>{
+    let shape=shape_rust(shape);
+    writeln!(code,
+     "let native_value={shape}.decode(&native_out)\
+      .map_err(|_|GuestStatus::Invalid as i32)?;"
+    ).unwrap();
+    writeln!(code,
+     "let reply=encode_typed(&{shape},&native_value)\
+      .map_err(|_|GuestStatus::Invalid as i32)?;"
+    ).unwrap();
+   }
+   None=>code.push_str("let reply=Value::Null;\n"),
+  }
+  code.push_str("Ok((state,reply))\n}\n");
+ }
+ code.push_str("_=>Err(GuestStatus::Invalid as i32),\n}\n}\n");
+ // Reuse the battle-tested GuestV1 buffer/overlap handling but replace
+ // generic additive migration with strict typed state validation.
+ let original=super::GUEST_SUFFIX;
+ let marker="if target.validate(&migrated).is_err(){return GuestStatus::Invalid as i32;}";
+ if !original.contains(marker){
+  return fail("existing GuestV1 migration template changed unexpectedly");
+ }
+ let replacement="if target.validate(&migrated).is_err()||\
+  checked_state(&migrated).is_err(){return GuestStatus::Invalid as i32;}";
+ code.push_str(&original.replace(marker,replacement));
+ Ok(code)
+}
+pub struct NestedActorLibrary{
+ pub generated:GeneratedActor,
+ pub llvm_ir:String,
+ pub build_script:String,
+ pub directory:Vec<u8>,
+ pub directory_hash:[u8;32],
+}
+/// Generate a GuestV1 native library whose read-only Handler bodies
+/// execute as recursive SSA LLVM machine code. Any mutation/async body
+/// fails compilation, with no interpreter or misleading no-op write.
+pub fn generate(
+ program:&Program,actor_name:&str,version:u32,root:&Path
+)->Result<NestedActorLibrary>{
+ let contract=ActorTypeContract::compile(program,actor_name,version)?;
+ let actor=program.items.iter().find_map(|item|match item{
+  Item::Actor(actor) if actor.name==actor_name=>Some(actor),
+  _=>None
+ }).ok_or_else(||CodegenError("Actor declaration missing".into()))?;
+ if actor.name.starts_with("__ucell_actor_"){
+  return fail("reserved recursive Actor compiler symbol prefix");
+ }
+ let native=source_functions(actor)?;
+ let llvm_ir=nested_llvm::emit_library_ir(&native)
+  .map_err(|e|CodegenError(format!("native recursive Handler LLVM: {}",e.0)))?;
+ let mut bridges=String::new();
+ for handler in &contract.handlers{
+  let args=contract.state.iter().map(|f|f.shape.clone())
+   .chain(handler.arguments.iter().map(|f|f.shape.clone()))
+   .collect::<Vec<_>>();
+  bridges.push_str(&llvm_bridge(&actor.name,&handler.name,
+   &args,handler.output.as_ref())?);
+ }
+ // Backend emits a private LLVM module with intrinsic declarations.
+ // The pointer-only bridge uses the generated internal functions.
+ let llvm_ir=llvm_ir+&bridges;
+ let source=guest_source(&contract,actor,&native)?;
+ let abi=root.join("crates/ucell-abi").to_string_lossy().to_string();
+ let schema=root.join("crates/ucell-schema").to_string_lossy().to_string();
+ let mir=root.join("crates/ucellc-mir").to_string_lossy().to_string();
+ let actor_crate=root.join("crates/ucellc-actor").to_string_lossy().to_string();
+ let cargo_toml=format!(
+  "[package]\nname = {:?}\nversion = \"0.0.1\"\nedition = \"2021\"\n\
+   build = \"build.rs\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[workspace]\n\n\
+   [dependencies]\nucell-abi = {{ path = {abi:?} }}\n\
+   ucell-schema = {{ path = {schema:?} }}\n\
+   ucellc-mir = {{ path = {mir:?} }}\n\
+   ucellc-actor = {{ path = {actor_crate:?} }}\n",
+  format!("ucell_actor_nested_{}",actor.name.to_ascii_lowercase())
+ );
+ let build_script=r###"
+use std::{env,path::PathBuf,process::Command};
+fn main(){
+ println!("cargo:rerun-if-changed=actor.ll");
+ println!("cargo:rerun-if-env-changed=UCELL_CLANG");
+ let root=PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest"));
+ let out=PathBuf::from(env::var_os("OUT_DIR").expect("output"));
+ let target=env::var("TARGET").expect("target");
+ let object=out.join(if target.contains("-windows-"){"actor.obj"}else{"actor.o"});
+ let clang=env::var("UCELL_CLANG").unwrap_or_else(|_|"clang".into());
+ let mut command=Command::new(&clang);
+ command.arg(format!("--target={target}")).arg("-O2");
+ if !target.contains("-windows-"){command.arg("-fPIC");}
+ let status=command.arg("-c").arg("-x").arg("ir")
+  .arg(root.join("actor.ll")).arg("-o").arg(&object)
+  .status().unwrap_or_else(|e|panic!("cannot launch clang {clang}: {e}"));
+ if !status.success(){panic!("recursive Actor LLVM compilation failed: {status}");}
+ println!("cargo:rustc-link-arg-cdylib={}",object.display());
+}
+"###.to_string();
+ let message_catalog=contract.catalog_bytes()?;
+ let initial_state=contract.initial_state_bytes()?;
+ let schema_description=format!(
+  "actor={actor_name}\ntype_id={}\nversion={version}\n\
+   profile=nested-readonly-native\n\
+   type_directory_sha256={}\n",
+  contract.actor_type_id,
+  contract.directory_hash.iter().map(|b|format!("{b:02x}")).collect::<String>()
+ );
+ let generated=GeneratedActor{
+  source,cargo_toml,initial_state,message_catalog,
+  schema:contract.state_schema,
+  schema_description,
+ };
+ Ok(NestedActorLibrary{
+  generated,llvm_ir,build_script,
+  directory:contract.directory,
+  directory_hash:contract.directory_hash,
+ })
+}
