@@ -725,10 +725,10 @@ impl Lower<'_>{
      };
      self.locals.insert(name.clone(),updated);
     }
-    Statement::Expr(expr @ Expr::Call{..})=>{
-     // A call used for its side effects still emits a fully typed
-     // call register. The result may be deliberately discarded.
-     self.call_value(expr)?;
+    Statement::Expr(expr @ Expr::Call{callee,..})=>{
+     let is_unit=matches!(callee.as_ref(),Expr::Variable(name)
+      if self.all.get(name).is_some_and(|sig|sig.result==Kind::Unit));
+     if is_unit{self.call_unit(expr)?;}else{self.call_value(expr)?;}
     }
     Statement::Expr(Expr::Unary{operator,operand}) if operator=="try"=>{
      // A standalone 'f()?;' propagates the failure side of the
@@ -738,6 +738,12 @@ impl Lower<'_>{
     Statement::Return(Some(value))=>{
      let result=self.expr_as(value,self.sig.result)?;
      self.exit(Exit::Return(result))?;
+    }
+    Statement::Return(None)=>{
+     if self.sig.result!=Kind::Unit{
+      return fail("nonunit tagged function must return a value");
+     }
+     self.exit(Exit::ReturnUnit)?;
     }
     Statement::If{condition,then_body,else_body}=>{
      let cond=self.scalar_expr(condition,Some(Scalar::Bool))?;
@@ -941,6 +947,10 @@ pub fn lower(program:&Program)->Result<Vec<FunctionMir>>{
    builder.parameters.push(reg);
   }
   builder.statements(&f.body)?;
+  if signature.result==Kind::Unit &&
+     builder.blocks[builder.current.0].exit.is_none(){
+   builder.exit(Exit::ReturnUnit)?;
+  }
   if builder.blocks.iter().any(|b|b.exit.is_none()){
    return fail("tagged MIR requires explicit return on every path");
   }
@@ -972,7 +982,7 @@ fn verify_ssa(function:&FunctionMir)->Result<()>{
    Error("unterminated tagged CFG in SSA verification".into())
   )?;
   let destinations:Vec<usize>=match exit{
-   Exit::Return(_)=>Vec::new(),
+   Exit::Return(_)|Exit::ReturnUnit=>Vec::new(),
    Exit::Jump(target)=>vec![target.0],
    Exit::Branch{yes,no,..}=>{
     if yes==no{return fail("duplicate tagged CFG branch target");}
@@ -1107,7 +1117,7 @@ fn verify_ssa(function:&FunctionMir)->Result<()>{
     Op::GreaterEqual{left,right,..}|Op::Equal{left,right,..}|
     Op::NotEqual{left,right,..}=>vec![*left,*right],
     Op::Neg{value,..}|Op::Not{value,..}=>vec![*value],
-    Op::Call{args,..}=>args.clone(),
+    Op::Call{args,..}|Op::CallUnit{args,..}=>args.clone(),
     Op::Make{payload,..}=>payload.iter().copied().collect(),
     Op::IsTag{source,..}|Op::Payload{source,..}=>vec![*source],
     Op::Phi{..}=>unreachable!(),
@@ -1122,7 +1132,7 @@ fn verify_ssa(function:&FunctionMir)->Result<()>{
   let required=match exit{
    Exit::Return(value)=>Some(*value),
    Exit::Branch{cond,..}=>Some(*cond),
-   Exit::Jump(_)=>None,
+   Exit::Jump(_)|Exit::ReturnUnit=>None,
   };
   if required.is_some_and(|reg|!available(reg,index,None)){
    return fail("tagged terminator uses register without dominance");
@@ -1165,7 +1175,7 @@ fn verify_payload_tags(function:&FunctionMir)->Result<()>{
   match block.exit.as_ref().ok_or_else(||
    Error("unterminated tagged CFG in payload verifier".into())
   )?{
-   Exit::Return(_)=>{},
+   Exit::Return(_)|Exit::ReturnUnit=>{},
    Exit::Jump(target)=>incoming_predecessors[target.0].push(index),
    Exit::Branch{yes,no,..}=>{
     incoming_predecessors[yes.0].push(index);
@@ -1235,7 +1245,7 @@ fn verify_payload_tags(function:&FunctionMir)->Result<()>{
    match block.exit.as_ref().ok_or_else(||
     Error("unterminated tagged CFG in payload verifier".into())
    )?{
-    Exit::Return(_)=>{},
+    Exit::Return(_)|Exit::ReturnUnit=>{},
     Exit::Jump(dest)=>next[index].push((dest.0,known)),
     Exit::Branch{cond,yes,no}=>{
      if let Some(&(source,tag))=tests.get(cond){
@@ -1331,8 +1341,11 @@ pub fn verify(function:&FunctionMir,signatures:&HashMap<String,Signature>)->Resu
    Error(format!("unterminated tagged block {i}"))
   )?;
   match exit{
-   Exit::Return(reg) if kind(*reg)?!=function.signature.result=>
+   Exit::Return(reg) if function.signature.result==Kind::Unit||
+     kind(*reg)?!=function.signature.result=>
     return fail("wrong tagged return kind"),
+   Exit::ReturnUnit if function.signature.result!=Kind::Unit=>
+    return fail("nonunit function returned without a value"),
    Exit::Branch{cond,yes,no}=>{
     if kind(*cond)?!=Kind::Scalar(Scalar::Bool)||
        yes.0>=function.blocks.len()||no.0>=function.blocks.len(){
@@ -1392,7 +1405,7 @@ pub fn verify(function:&FunctionMir,signatures:&HashMap<String,Signature>)->Resu
      let sig=signatures.get(name).ok_or_else(||
       Error("unknown tagged MIR callee".into())
      )?;
-     if args.len()!=sig.parameters.len()||
+     if sig.result==Kind::Unit||args.len()!=sig.parameters.len()||
         kind(*dest)?!=sig.result{
       return fail("tagged MIR call signature mismatch");
      }
