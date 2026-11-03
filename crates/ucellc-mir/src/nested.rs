@@ -702,3 +702,131 @@ pub fn lower(program:&Program)->Result<Vec<Function>>{
  }
  Ok(result)
 }
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use ucellc_parser::parse;
+ fn symbols(functions:&[Function])->HashMap<String,Signature>{
+  functions.iter().map(|f|(f.name.clone(),f.signature.clone())).collect()
+ }
+ #[test]
+ fn recursive_constructor_pattern_and_cross_function_call_lower_to_typed_ssa(){
+  let source=r#"
+   fn choose(v:Option<Result<u64,bool>>)->Option<Result<u64,bool>>{
+    match v{
+     Some(inner)=>{
+      match inner{
+       Ok(number)=>{return Some(Ok(number));},
+       Err(reason)=>{return Some(Err(reason));}
+      }
+     },
+     None=>{return None();}
+    }
+   }
+   fn main()->Option<Result<u64,bool>>{
+    let value:Option<Result<u64,bool>>=Some(Ok(18446744073709551615));
+    return choose(value);
+   }
+  "#;
+  let lowered=lower(&parse(source).unwrap()).unwrap();
+  let signatures=symbols(&lowered);
+  for f in &lowered{verify(f,&signatures).unwrap();}
+  let choose=lowered.iter().find(|f|f.name=="choose").unwrap();
+  assert_eq!(choose.signature.parameters[0],choose.signature.result.clone().unwrap());
+  assert!(choose.blocks.iter().flat_map(|b|b.operations.iter())
+   .any(|o|matches!(o,Op::Extract{..})));
+  let main=lowered.iter().find(|f|f.name=="main").unwrap();
+  assert!(main.blocks.iter().flat_map(|b|b.operations.iter())
+   .any(|o|matches!(o,Op::Call{name,..} if name=="choose")));
+  assert!(main.blocks.iter().flat_map(|b|b.operations.iter())
+   .any(|o|matches!(o,Op::Make{..})));
+ }
+ #[test]
+ fn if_merge_creates_real_phi_for_recursive_sum_registers(){
+  let source=r#"
+   fn select(flag:bool)->Option<Result<u64,bool>>{
+    let value:Option<Result<u64,bool>>=None();
+    if flag{
+     value=Some(Ok(7));
+    }else{
+     value=Some(Err(true));
+    }
+    return value;
+   }
+   fn main()->Option<Result<u64,bool>>{return select(true);}
+  "#;
+  let lowered=lower(&parse(source).unwrap()).unwrap();
+  let select=lowered.iter().find(|f|f.name=="select").unwrap();
+  let phi=select.blocks.iter().flat_map(|b|b.operations.iter())
+   .find_map(|o|match o{Op::Phi{dest,sources}=>Some((*dest,sources)),_=>None})
+   .expect("nested sum needs a real typed phi");
+  assert_eq!(phi.1.len(),2);
+  assert_eq!(select.kinds[phi.0.0],
+   ValueShape::Option(Box::new(ValueShape::Result(
+    Box::new(ValueShape::U64),Box::new(ValueShape::Bool)
+   ))));
+  verify(select,&symbols(&lowered)).unwrap();
+ }
+ #[test]
+ fn forged_recursive_abi_and_ssa_are_rejected(){
+  let functions=lower(&parse(
+   "fn main()->Option<Result<u64,bool>>{return Some(Ok(7));}"
+  ).unwrap()).unwrap();
+  let table=symbols(&functions);
+  let mut forged=functions[0].clone();
+  forged.signature.result=Some(ValueShape::Option(
+   Box::new(ValueShape::U64)
+  ));
+  assert!(verify(&forged,&table).is_err());
+  let mut forged=functions[0].clone();
+  forged.blocks[0].operations.push(Op::Extract{
+   dest:Reg(0),source:Reg(0),variant:SumVariant::Some
+  });
+  assert!(verify(&forged,&table).is_err());
+  let mut forged=functions[0].clone();
+  forged.blocks[0].exit=Some(Exit::Return(Reg(usize::MAX)));
+  assert!(verify(&forged,&table).is_err());
+ }
+ #[test]
+ fn nested_profile_fails_closed_on_bad_signatures_or_paths(){
+  for source in [
+   "fn main()->Option<Result<u64,bool>>{return Some(Ok(false));}",
+   "fn main()->Option<Result<u64,bool>>{return Some(Err(7));}",
+   "fn main()->Option<Result<u64,bool>>{return None(7);}",
+   "fn main()->Option<Result<u64,bool>>{let x:Option<Result<u64,bool>>=None();return x;}",
+  ]{
+   let parsed=parse(source).unwrap();
+   if source.contains("let x:"){
+    assert!(lower(&parsed).is_ok());continue;
+   }
+   assert!(lower(&parsed).is_err(),"{source}");
+  }
+  assert!(lower(&parse(
+   "fn f(value:Option<Result<u64,bool>>)->u64{match value{Some(inner)=>{return 1;}}}"
+  ).unwrap()).is_err());
+  assert!(lower(&parse(
+   "fn f(value:Option<Result<u64,bool>>)->u64{match value{None=>{return 0;},Some(inner)=>{return 1;},_=>{return 2;}}}"
+  ).unwrap()).is_err());
+ }
+ #[test]
+ fn unit_helpers_are_not_represented_as_fake_ssa_values(){
+  let source=r#"
+   fn touch(x:Option<Result<u64,bool>>){
+    match x{
+     Some(inner)=>{return;},
+     None=>{return;}
+    }
+   }
+   fn main(){
+    let value:Option<Result<u64,bool>>=Some(Ok(7));
+    touch(value);
+   }
+  "#;
+  let functions=lower(&parse(source).unwrap()).unwrap();
+  let main=functions.iter().find(|f|f.name=="main").unwrap();
+  assert!(main.blocks.iter().flat_map(|b|b.operations.iter())
+   .any(|o|matches!(o,Op::CallUnit{name,..} if name=="touch")));
+  assert!(main.blocks.iter().any(|b|b.exit==Some(Exit::ReturnUnit)));
+ }
+}
