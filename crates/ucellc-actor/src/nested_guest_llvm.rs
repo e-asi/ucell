@@ -101,6 +101,8 @@ fn rewrite_expr(expr:&Expr,fields:&HashMap<String,String>)->Result<Expr>{
   }
   Expr::Variable(name) if name=="state"=>
    fail("Actor state must be accessed through a declared field"),
+  Expr::Variable(name) if name.starts_with("__ucell_actor_")=>
+   fail("Actor native compiler-generated state local is not a user-visible identifier"),
   Expr::Group(inner)=>Ok(Expr::Group(Box::new(rewrite_expr(inner,fields)?))),
   Expr::Unary{operator,operand}=>Ok(Expr::Unary{
    operator:operator.clone(),operand:Box::new(rewrite_expr(operand,fields)?),
@@ -721,6 +723,10 @@ mod tests{
  #[test]
  fn noncooperative_native_work_is_rejected_without_partial_commit(){
   for source in [
+   r#"actor Bad{state{@id(1) x:Option<u64>=None()}
+      on @id(1) Unsafe(input:u64)->u64{
+       return __ucell_actor_field_x;
+      }}"#,
    r#"actor Bad{state{@id(1) x:Option<u64>=None()}
       on @id(1) Unsafe(input:u64)->u64{
        return input+1;
