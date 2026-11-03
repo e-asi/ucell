@@ -260,10 +260,10 @@ impl Lower<'_>{
      }
     }
     Pattern::Integer(n)=>{
-     if !matches!(source_kind,ValueShape::I64|ValueShape::U64)||
-       matches!(source_kind,ValueShape::U64)&&*n<0||
+     if !matches!(&source_kind,ValueShape::I64|ValueShape::U64)||
+       matches!(&source_kind,ValueShape::U64)&&*n<0||
        !integers.insert(*n)||
-       matches!(source_kind,ValueShape::U64)&&
+       matches!(&source_kind,ValueShape::U64)&&
         wide_integers.contains(&(*n as u64)){
       return fail("invalid or duplicate nested signed integer pattern");
      }
