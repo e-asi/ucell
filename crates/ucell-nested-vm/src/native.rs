@@ -239,3 +239,139 @@ impl Runnable for NativeTask{
   }
  }
 }
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use ucellc_parser::parse;
+ use ucellc_mir::nested;
+ use ucell_scheduler::Scheduler;
+ use ucell_code_lifetime::CodeRegistry;
+ fn example()->(Function,HashMap<String,Signature>){
+  let ast=parse(
+   "fn echo(value:u64)->u64{return value;}"
+  ).unwrap();
+  let captures=HashMap::from([("echo".into(),vec!["value".into()])]);
+  let f=nested::lower_with_captures(&ast,&captures).unwrap().remove(0);
+  let sig=HashMap::from([(f.name.clone(),f.signature.clone())]);
+  (f,sig)
+ }
+ fn image()->Arc<CodeImage>{
+  Arc::new(CodeImage::new(1,[9;32],1,()))
+ }
+ // Simulates the native step ABI for host protocol tests only.
+ // The actual compiler-generated LLVM step logic is tested separately.
+ unsafe extern "C" fn test_entry(frame:*mut u8,fuel:*mut u32)->i32{
+  let header=unsafe{std::slice::from_raw_parts_mut(frame,120)};
+  let budget=unsafe{&mut *fuel};
+  if *budget==0{return 1;}
+  *budget-=1;
+  let pc=word(header,PC_OFFSET).expect("pc");
+  if pc==1{
+   put_u32(header,PC_OFFSET,2);
+   put_u32(header,STATUS_OFFSET,1);
+   1
+  }else if pc==2{
+   let old=header[96..104].to_vec();
+   header[104..112].copy_from_slice(&old);
+   header[112..120].copy_from_slice(&old);
+   put_u32(header,PC_OFFSET,COMPLETE_PC);
+   put_u32(header,STATUS_OFFSET,2);
+   0
+  }else{3}
+ }
+ unsafe extern "C" fn invalid_output(frame:*mut u8,_fuel:*mut u32)->i32{
+  // The layout for the flag->flag fixture is:
+  // header 96 + bool parameter 1 + bool reply 1 + bool capture 1.
+  let data=unsafe{std::slice::from_raw_parts_mut(frame,99)};
+  data[97]=4; // deliberately non-canonical boolean value
+  put_u32(data,PC_OFFSET,COMPLETE_PC);
+  put_u32(data,STATUS_OFFSET,2);
+  0
+ }
+ #[test]
+ fn host_frame_preserves_code_pin_and_parameter_full_bits(){
+  let (func,sigs)=example();
+  let frame=NativeFrame::new(image(),&func,&sigs,&[Value::U64(u64::MAX)])
+   .unwrap();
+  assert_eq!(frame.frame_size(),120);
+  assert_eq!(frame.code_version(),1);
+  assert_eq!(frame.pc().unwrap(),1);
+  assert_eq!(
+   u64::from_le_bytes(frame.bytes[96..104].try_into().unwrap()),
+   u64::MAX
+  );
+  assert_eq!(&frame.bytes[32..64],&[9;32]);
+  assert_eq!(&frame.bytes[64..96],&frame.layout.fingerprint);
+ }
+ #[test]
+ fn host_frame_yields_and_completes_without_reexecuting_initial_step(){
+  let (func,sigs)=example();
+  let mut frame=NativeFrame::new(image(),&func,&sigs,
+   &[Value::U64(u64::MAX)]).unwrap();
+  assert_eq!(unsafe{frame.resume_with(test_entry,0)}.unwrap(),crate::Poll::Yielded);
+  assert_eq!(frame.pc().unwrap(),1);
+  assert_eq!(unsafe{frame.resume_with(test_entry,1)}.unwrap(),crate::Poll::Yielded);
+  assert_eq!(frame.pc().unwrap(),2);
+  assert_eq!(unsafe{frame.resume_with(test_entry,1)}.unwrap(),
+   crate::Poll::Complete(Completed{
+    reply:Some(Value::U64(u64::MAX)),
+    state:vec![Value::U64(u64::MAX)],
+   }));
+  assert_eq!(frame.pc().unwrap(),COMPLETE_PC);
+  assert!(matches!(unsafe{frame.resume_with(test_entry,1)},Err(Fault::AlreadyFinished)));
+ }
+ #[test]
+ fn wrong_code_image_identity_fails_before_native_invocation(){
+  let (func,sigs)=example();
+  let mut frame=NativeFrame::new(image(),&func,&sigs,&[Value::U64(7)]).unwrap();
+  frame.bytes[IMAGE_OFFSET]^=1;
+  assert!(matches!(
+   unsafe{frame.resume_with(test_entry,1)},Err(Fault::InvalidPlan(_))
+  ));
+  frame.bytes[IMAGE_OFFSET]^=1;
+  frame.bytes[FINGERPRINT_OFFSET]^=1;
+  assert!(matches!(
+   unsafe{frame.resume_with(test_entry,1)},Err(Fault::InvalidPlan(_))
+  ));
+ }
+ #[test]
+ fn invalid_native_output_fails_without_exposing_any_completed_state(){
+  let ast=parse("fn copy(flag:bool)->bool{return flag;}").unwrap();
+  let captures=HashMap::from([("copy".into(),vec!["flag".into()])]);
+  let f=nested::lower_with_captures(&ast,&captures).unwrap().remove(0);
+  let sig=HashMap::from([(f.name.clone(),f.signature.clone())]);
+  let mut frame=NativeFrame::new(image(),&f,&sig,&[Value::Bool(true)]).unwrap();
+  assert_eq!(unsafe{frame.resume_with(invalid_output,1)}.unwrap(),
+   crate::Poll::Failed(Fault::InvalidValue(
+    "invalid bool discriminant".into()
+   )));
+  assert!(frame.is_terminal());
+ }
+ #[test]
+ fn scheduler_requeues_native_frame_and_owns_original_image_pin(){
+  let mut scheduler=Scheduler::new(2,1);
+  let registry=CodeRegistry::new(CodeImage::new(1,[9;32],1,()),2).unwrap();
+  registry.stage(CodeImage::new(2,[9;32],1,())).unwrap();
+  let image=registry.pin(2).unwrap();
+  let (func,sigs)=example();
+  let frame=NativeFrame::new(image,&func,&sigs,&[Value::U64(8)]).unwrap();
+  // Safety: test_entry is a local ABI-compatible stub, not an unloaded DLL.
+  let task=unsafe{NativeTask::new(frame,test_entry)};
+  assert!(task.enqueue(&scheduler.handle()));
+  assert!(!task.enqueue(&scheduler.handle()));
+  assert!(!registry.retire_if_unpinned(2));
+  let deadline=std::time::Instant::now()+std::time::Duration::from_secs(5);
+  while !task.is_finished()&&std::time::Instant::now()<deadline{
+   std::thread::sleep(std::time::Duration::from_millis(1));
+  }
+  assert!(task.is_finished());
+  assert_eq!(task.take_result(),Some(crate::Poll::Complete(Completed{
+   reply:Some(Value::U64(8)),state:vec![Value::U64(8)]
+  })));
+  assert_eq!(task.take_result(),None);
+  scheduler.shutdown();
+  drop(task);
+  assert!(registry.retire_if_unpinned(2));
+ }
+}
