@@ -42,7 +42,7 @@ fn inspect_expr(expr:&Expr,context:Context,diags:&mut Vec<Diagnostic>){
    for argument in arguments{inspect_expr(argument,context,diags);}
   }
   Expr::Field{base,..}|Expr::Group(base)=>inspect_expr(base,context,diags),
-  Expr::Integer(_)|Expr::Boolean(_)|Expr::String(_)|Expr::Variable(_)=>{}
+  Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::Boolean(_)|Expr::String(_)|Expr::Variable(_)=>{}
  }
 }
 fn inspect_stmt(stmt:&Statement,context:Context,diags:&mut Vec<Diagnostic>){
