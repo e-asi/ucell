@@ -244,3 +244,64 @@ steps before a stronger atomicity claim is made.
 
 No Cargo/LLVM compilation, tests, benchmark, sanitizer or native
 execution was performed during this source-only milestone.
+
+
+## 2026-11-03: process-local exclusive CodeRegistry publisher
+
+A CodeRegistry has an independent long-lived **publication mutex**, distinct
+from its short-lived image map mutex. All three public image activation
+operations (`activate`, `activate_if_active`,
+`activate_if_snapshot`) now first try to obtain the exclusive publisher
+gate. If a `PublicationPermit` is already held they return
+`RegistryError::PublicationBusy` immediately. They do not block Actor
+scheduler threads or silently overwrite a partially migrated release.
+Read-only image pins, active snapshots, and registered native callback
+execution do not acquire this gate.
+
+The coordinator provides `acquire_publication()`,
+`verify_preflight_publication(&permit)`, `activate_permitted(&permit)`
+and `commit_permitted(healthy,&permit)` so a single transaction can
+perform its own CAS publications without deadlocking on its own gate.
+The permit identifies the exact CodeRegistry instance: a permit from
+another registry is never valid for this coordinator.
+
+`PausedReleaseSession::begin()` performs these steps in order:
+
+1. Validate the target preflight image, schema and Actor-to-state
+   bindings; reject duplicate state cells or an oversized batch.
+2. Acquire one exclusive publication permit BEFORE freezing any Actor.
+   A competing coordinator fails with `UpgradeError::PublicationBusy`
+   and leaves every candidate Actor unchanged.
+3. Recheck the preflight baseline version **and epoch** while owning
+   that permit. A baseline changed even to the same version (ABA)
+   fails with `ConcurrentActivation` before pausing any Actor.
+4. Only then acquire the ActorPauseBatch and wait for full quiescence.
+   Calls to migrate/activate and rollback/commit use the SAME permit.
+5. On successful or failed health finalization, return a
+   `PublishedActorBatch` containing BOTH remaining Actor pauses and
+   the same exclusive CodeRegistry permit. The management host verifies
+   the exact current Handler bindings, then calls
+   `PublishedActorBatch::resume_all()`. Only after successful resume
+   is the writer permit released.
+6. On partial Actor resume failure, the result returns the remaining
+   pause group PLUS the publication permit to support supervised
+   recovery. Dropping an unresumed group releases the writer permit,
+   but its Actor pause tokens do **not** reopen ingress (fail closed).
+7. Cancelling a still-preflighted release explicitly resumes all
+   acquired Actor pauses before dropping its writer permit.
+
+**Scope and limits:** this serializes registry **publications** inside
+one process and makes earlier registry-epoch ABA conflicts observable
+before any Actor is frozen. It does NOT lock arbitrary external
+VersionedCell writers, guarantee a simultaneous multi-Actor resume,
+prevent raw native pointer use, or coordinate independent CodeRegistry
+instances in different processes/nodes. The process-level release Host
+must still validate signed native ABI, associated HandlerRebindReceipts,
+async callback leases and side-effect-safe recovery.
+
+New **unexecuted** Rust regression fixtures cover overlapping
+coordinators, stale preflight ABA, all public direct-activation paths,
+cross-thread busy rejection with read-only progress, rollback while
+a competing publisher is rejected, success publication keeping the
+permit through final Actor resume, and an unresumed group failing closed.
+No compilation, execution, CI, race sanitizer or benchmark was run.
