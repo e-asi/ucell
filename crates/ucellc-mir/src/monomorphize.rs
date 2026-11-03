@@ -137,6 +137,7 @@ impl State{
  fn infer(&self,expr:&Expr,locals:&HashMap<String,String>)->Option<String>{
   match expr{
    Expr::Integer(_)=>Some("i64".into()),
+   Expr::UnsignedInteger(_)=>Some("u64".into()),
    Expr::Boolean(_)=>Some("bool".into()),
    Expr::Variable(name)=>locals.get(name).cloned(),
    Expr::Group(inner)=>self.infer(inner,locals),
