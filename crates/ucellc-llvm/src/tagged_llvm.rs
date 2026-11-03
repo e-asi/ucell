@@ -489,6 +489,19 @@ mod tests{
   ).unwrap()).is_ok());
  }
  #[test]
+ fn full_width_u64_survives_mixed_scalar_and_tagged_native_calls(){
+  let ast=parse(
+   "fn max()->u64{return 18446744073709551615;} \
+    fn main()->Result<u64,bool>{let n:u64=max();match n{18446744073709551615=>{return Ok(n);},_=>{return Err(true);}}}"
+  ).unwrap();
+  let ir=emit_ir(&ast).unwrap();
+  assert!(ir.contains("define i64 @ucell_max()"),"{ir}");
+  assert!(ir.contains("18446744073709551615"),"{ir}");
+  assert!(ir.contains("icmp eq i64"),"{ir}");
+  assert!(ir.contains("define { i8, i64 } @ucell_main()"),"{ir}");
+  assert!(ir.contains("call i64 @ucell_max()"),"{ir}");
+ }
+ #[test]
  fn guarded_division_and_remainder_emit_preconditions_before_llvm_ops(){
   let src=
    "fn div(a:i64,b:i64)->i64{return a/b;} \
