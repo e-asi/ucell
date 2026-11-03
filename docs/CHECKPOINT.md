@@ -923,3 +923,10 @@ regression **sources**, NOT a pass report.
 - The `.cer` parser now detects duplicate top-level declarations across ordinary functions and Actors, including function/function, Actor/Actor, and function/Actor collisions in both orders. Name-based downstream symbol tables cannot silently overwrite a declaration with the same module-level name.
 - Added a positive multiple-unique-item test and four negative duplicate-symbol cases. This does not introduce function overloads or establish intermodule symbol compatibility; the project linker continues to own imported symbol resolution.
 - Source-only change on `feature/runtime-s0`. No builds, tests, CI, LLVM execution, sanitizers or benchmarks executed. `main` unchanged, SQL not reintroduced.
+
+
+## 2026-11-03 P0: tagged MIR symbol ABI validation (SOURCE ONLY)
+
+- In `ucellc-mir::tagged::verify`, require each `FunctionMir` definition to match the corresponding function name and exact `Signature` registered in the passed symbol table before SSA/tag proofs. Previously the verifier could accept a self-definition with an absent, stale or incompatible symbol-table ABI, even though direct call checks consulted that table.
+- Added positive regression for an exact function signature, and negative cases for a missing self symbol, mismatched parameter type and mismatched return type. This closes a verifier boundary for future standalone MIR optimization/linking passes; it does not establish a stable external C/FFI ABI.
+- Only `feature/runtime-s0` modified; `main` untouched, no PostgreSQL/SQL core changes. No compilation, EUnit/Cargo tests, LLVM verifier, native execution, CI, fuzzing, sanitizers or benchmarks were executed. Test source is committed but unexecuted.
