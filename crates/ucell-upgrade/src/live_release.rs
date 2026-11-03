@@ -553,6 +553,40 @@ mod tests{
         runtime.shutdown();
     }
     #[test]
+    fn pending_native_work_blocks_full_release_until_old_callback_finishes(){
+        let registry=Arc::new(CodeRegistry::new(image(1),3).unwrap());
+        let manager=coordinator(Arc::clone(&registry));
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let route=VersionedActorRoute::spawn(
+            &runtime,3,registry.pin(1).unwrap(),
+            |_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        let work=route.try_begin_native_work().unwrap();
+        assert_eq!(work.release_id(),[1;32]);
+        let state=cell();
+        let mut session=PausedReleaseSession::begin(
+            &manager,&[(route.actor(),&state)],schema(2),4096
+        ).unwrap();
+        assert!(!session.all_quiescent());
+        assert_eq!(session.migrate_and_activate(),
+            Err(LiveReleaseError::NotQuiescent));
+        assert_eq!((state.version(),registry.active_ticket().0),(1,1));
+        work.complete();
+        assert!(session.all_quiescent());
+        assert_eq!(session.migrate_and_activate(),Ok(1));
+        let next=route.rebind(
+            &session.paused_actors().unwrap()[0],
+            &registry,[1;32],[2;32],
+            |_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        let pauses=session.finish_healthy_with_routes(&[&route],&registry)
+            .unwrap();
+        drop(next);
+        assert!(matches!(pauses.resume_all(),Ok(1)));
+        assert!(route.actor().try_send(8).is_ok());
+        runtime.shutdown();
+    }
+    #[test]
     fn session_refuses_migration_while_any_old_handler_is_running(){
         let registry=Arc::new(CodeRegistry::new(image(1),3).unwrap());
         let manager=coordinator(Arc::clone(&registry));
