@@ -443,6 +443,45 @@ mod tests{
  use super::*;
  use ucellc_parser::parse;
  #[test]
+ fn unit_helpers_in_tagged_program_emit_void_calls_and_returns(){
+  let source=r#"
+   fn consume(x:Result<i64,bool>) {
+    match x {
+     Ok(n)=>{return;},
+     Err(e)=>{return;}
+    }
+   }
+   fn noop(){}
+   fn main()->Result<i64,bool>{
+    let value:Result<i64,bool>=Ok(5);
+    consume(value);
+    noop();
+    return value;
+   }
+  "#;
+  let ir=emit_ir(&parse(source).unwrap()).unwrap();
+  assert!(ir.contains("define void @ucell_consume({ i8, i64 } %r0)"),"{ir}");
+  assert!(ir.contains("define void @ucell_noop()"),"{ir}");
+  assert!(ir.contains("call void @ucell_consume({ i8, i64 } %r"),"{ir}");
+  assert!(ir.contains("call void @ucell_noop()"),"{ir}");
+  assert!(ir.contains("ret void"),"{ir}");
+  assert!(ir.contains("define { i8, i64 } @ucell_main()"),"{ir}");
+ }
+ #[test]
+ fn unit_main_can_share_llvm_module_with_option_result_functions(){
+  let source=
+   "fn producer()->Result<i64,bool>{return Ok(7);} \
+    fn consume(x:Result<i64,bool>){match x{Ok(v)=>{return;},Err(e)=>{return;}}} \
+    fn main(){consume(producer());}";
+  let ir=emit_ir(&parse(source).unwrap()).unwrap();
+  assert!(ir.contains("define void @ucell_main()"),"{ir}");
+  assert!(ir.contains("call { i8, i64 } @ucell_producer()"),"{ir}");
+  assert!(ir.contains("call void @ucell_consume({ i8, i64 } %r"),"{ir}");
+  assert!(ir.contains("define i32 @main()"),"{ir}");
+  assert!(ir.contains("call void @ucell_main()"),"{ir}");
+  assert!(ir.contains("ret i32 0"),"{ir}");
+ }
+ #[test]
  fn uniform_sum_phi_proof_emits_typed_native_aggregate_extract(){
   use tagged::{BasicBlock,Exit,Op,Kind,Scalar,Sum,Variant,Block,Reg,Signature,FunctionMir};
   let sum=Sum::Option(Scalar::I64);
