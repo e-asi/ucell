@@ -408,6 +408,15 @@ pub struct ActorPause<M:Send+'static>{
 }
 impl<M:Send+'static> ActorPause<M>{
     pub fn actor_id(&self)->ActorId{self.id}
+    /// A numerical ActorId is only scoped to one Runtime. Verify the
+    /// actual mailbox Arc identity before using this pause token to
+    /// rebind a native handler or migrate an Actor's state.
+    pub fn belongs_to(&self,actor:&ActorRef<M>)->bool{
+        self.id==actor.id()&&Arc::ptr_eq(&self.mailbox,&actor.mailbox)
+    }
+    pub fn same_target(&self,other:&Self)->bool{
+        Arc::ptr_eq(&self.mailbox,&other.mailbox)
+    }
     pub fn is_quiescent(&self)->bool{
         let state=lock(&self.mailbox.state);
         state.pause_epoch==self.epoch&&state.paused&&
@@ -447,7 +456,12 @@ impl<M:Send+'static> ActorPauseBatch<M>{
     /// Every Actor in a batch must share the same message type M.
     pub fn acquire(actors:&[&ActorRef<M>])->Result<Self,PauseBatchError>{
         let mut seen=HashSet::with_capacity(actors.len());
-        if actors.iter().any(|actor|!seen.insert(actor.id())){
+        // ActorId slot/generation can repeat in an independent
+        // Runtime; only the concrete mailbox identity is process
+        // unique while these ActorRefs remain alive.
+        if actors.iter().any(|actor|!seen.insert(
+            Arc::as_ptr(&actor.mailbox) as usize
+        )){
             return Err(PauseBatchError::DuplicateActor);
         }
         let mut pauses=Vec::with_capacity(actors.len());
@@ -969,6 +983,28 @@ mod tests {
         release_tx.send(()).unwrap();
         until(||actor.status().processed==4);
         runtime.shutdown();
+    }
+    #[test]
+    fn pause_tokens_reject_numerically_equal_ids_from_other_runtimes(){
+        let mut first_runtime=Runtime::new(1,1).unwrap();
+        let mut second_runtime=Runtime::new(1,1).unwrap();
+        let first=first_runtime.spawn(
+            3,|_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        let second=second_runtime.spawn(
+            3,|_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        assert_eq!(first.id(),second.id());
+        let token=second.request_pause_after_drain().unwrap();
+        assert!(token.belongs_to(&second));
+        assert!(!token.belongs_to(&first));
+        assert!(token.resume());
+        let group=ActorPauseBatch::acquire(&[&first,&second]).unwrap();
+        assert_eq!(group.len(),2);
+        assert!(group.all_quiescent());
+        assert!(matches!(group.resume_all(),Ok(2)));
+        first_runtime.shutdown();
+        second_runtime.shutdown();
     }
     #[test]
     fn pause_batch_preflights_duplicate_ids_without_freezing_any_actor(){
