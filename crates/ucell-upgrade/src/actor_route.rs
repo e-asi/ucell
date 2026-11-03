@@ -56,20 +56,20 @@ pub enum ActorRouteError{
 /// while rollback of a staged release remains possible.
 #[must_use="retain the old handler until the release health gate succeeds"]
 pub struct HandlerRebindReceipt<M:Send+'static>{
-    actor_id:ActorId,
+    actor:ActorRef<M>,
     selected:Arc<RwLock<Arc<HandlerVersion<M>>>>,
     previous:Option<Arc<HandlerVersion<M>>>,
     installed:Arc<HandlerVersion<M>>,
 }
 impl<M:Send+'static> HandlerRebindReceipt<M>{
-    pub fn actor_id(&self)->ActorId{self.actor_id}
+    pub fn actor_id(&self)->ActorId{self.actor.id()}
     /// Restore the exact old handler if this receipt still describes
     /// the currently installed route and the Actor remains quiescent.
     /// On failure the original receipt is returned for operator
     /// reconciliation; ingress remains frozen.
     pub fn rollback(mut self,pause:&ActorPause<M>)
      ->Result<(),(ActorRouteError,Self)>{
-        if pause.actor_id()!=self.actor_id{
+        if !pause.belongs_to(&self.actor){
             return Err((ActorRouteError::WrongActor,self));
         }
         if !pause.is_quiescent(){
@@ -122,7 +122,7 @@ pub fn verify_paused_routes<M:Send+'static>(
     }
     let (active,epoch)=registry.snapshot_active();
     for (pause,route) in batch.pauses().iter().zip(routes.iter()){
-        if pause.actor_id()!=route.actor.id(){
+        if !pause.belongs_to(&route.actor){
             return Err(ActorRouteError::WrongActor);
         }
         if !pause.is_quiescent(){
@@ -200,7 +200,7 @@ impl<M:Send+'static> VersionedActorRoute<M>{
         expected_target_release:[u8;32],handler:F,
     )->Result<HandlerRebindReceipt<M>,ActorRouteError>
     where F:FnMut(M,&ActorContext)->ActorDecision+Send+'static{
-        if pause.actor_id()!=self.actor.id(){
+        if !pause.belongs_to(&self.actor){
             dispose_guest(handler);
             return Err(ActorRouteError::WrongActor);
         }
@@ -228,7 +228,7 @@ impl<M:Send+'static> VersionedActorRoute<M>{
         };
         match previous{
             Some(old)=>Ok(HandlerRebindReceipt{
-                actor_id:self.actor.id(),
+                actor:self.actor.clone(),
                 selected:Arc::clone(&self.selected),
                 previous:Some(old),
                 installed:next,
@@ -248,7 +248,7 @@ impl<M:Send+'static> VersionedActorRoute<M>{
     pub fn verifies_active_binding(
         &self,pause:&ActorPause<M>,registry:&CodeRegistry,
     )->bool{
-        if pause.actor_id()!=self.actor.id()||!pause.is_quiescent(){
+        if !pause.belongs_to(&self.actor)||!pause.is_quiescent(){
             return false;
         }
         let published=registry.active();
@@ -352,6 +352,33 @@ mod tests{
         until(||new.load(Ordering::SeqCst)==1);
         assert_eq!(old.load(Ordering::SeqCst),1);
         runtime.shutdown();
+    }
+    #[test]
+    fn native_route_rejects_foreign_runtime_actor_even_with_equal_numeric_id(){
+        let registry=CodeRegistry::new(image(1),3).unwrap();
+        let mut left_runtime=Runtime::new(1,1).unwrap();
+        let mut right_runtime=Runtime::new(1,1).unwrap();
+        let left=VersionedActorRoute::spawn(
+            &left_runtime,3,registry.active(),
+            |_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        let right=VersionedActorRoute::spawn(
+            &right_runtime,3,registry.active(),
+            |_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        assert_eq!(left.actor().id(),right.actor().id(),
+            "independent runtimes may reuse the same local ActorId");
+        let token=right.actor().request_pause_after_drain().unwrap();
+        assert!(matches!(
+            left.rebind(&token,&registry,[1;32],[1;32],
+                |_:u64,_|ActorDecision::Stop),
+            Err(ActorRouteError::WrongActor)
+        ));
+        assert!(!left.verifies_active_binding(&token,&registry));
+        assert_eq!(left.current_release(),(1,[1;32]));
+        assert!(token.resume());
+        left_runtime.shutdown();
+        right_runtime.shutdown();
     }
     #[test]
     fn route_rejects_wrong_actor_pause_and_stale_previous_release(){
