@@ -569,6 +569,26 @@ mod tests{
   assert!(ir.contains("call void @ucell_main()"),"{ir}");
  }
  #[test]
+ fn private_actor_native_abi_returns_reply_and_state_atomically(){
+  let program=parse(
+   "fn save(value:Option<Result<u64,bool>>,enabled:bool,     next:Option<Result<u64,bool>>)->Option<Result<u64,bool>>{     value=next; if enabled{return value;}     else{return Some(Err(true));}}"
+  ).unwrap();
+  let capture=HashMap::from([(
+   "save".to_owned(),vec!["value".to_owned(),"enabled".to_owned()]
+  )]);
+  let ir=emit_library_ir_captured(&program,&capture).unwrap();
+  assert!(ir.contains(
+   "define { [24 x i8], [24 x i8], i1 } @ucell_save("
+  ),"{ir}");
+  assert!(ir.contains(
+   "insertvalue { [24 x i8], [24 x i8], i1 } zeroinitializer"
+  ),"{ir}");
+  assert!(ir.contains("ret { [24 x i8], [24 x i8], i1 }"),"{ir}");
+  assert!(!ir.contains("define i32 @main()"),"{ir}");
+  let plain=emit_library_ir(&program).unwrap();
+  assert!(plain.contains("define [24 x i8] @ucell_save("),"{plain}");
+ }
+ #[test]
  fn recursive_library_profile_emits_callable_functions_without_main_shim(){
   let ir=emit_library_ir(&parse(
    "fn echo(value:Option<Result<u64,bool>>)->Option<Result<u64,bool>>{return value;}"
