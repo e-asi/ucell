@@ -470,6 +470,22 @@ pub fn emit_library_ir_captured(
 )->Result<String>{
  let functions=nested::lower_with_captures(program,captures)
   .map_err(|e|CodegenError(e.0))?;
+ // The native Actor ABI has an implicit per-invocation fuel pointer.
+ // Calls crossing this boundary without forwarding that pointer would
+ // produce incorrect LLVM signatures and evade execution accounting.
+ // Until fuel-aware private helper calls are implemented, reject them.
+ let fallible=functions.iter().filter(|f|f.recoverable)
+  .map(|f|f.name.as_str()).collect::<std::collections::HashSet<_>>();
+ for f in &functions{
+  for op in f.blocks.iter().flat_map(|block|&block.operations){
+   match op{
+    Op::Call{name,..}|Op::CallUnit{name,..}
+      if f.recoverable||fallible.contains(name.as_str())=>
+       return fail("native Actor calls require explicit fuel-aware helper ABI"),
+    _=>{}
+   }
+  }
+ }
  let mut all=HashMap::new();
  for f in &functions{
   symbol(&f.name)?;
@@ -670,6 +686,18 @@ mod tests{
   let segment=&ir[header..ir[header..].find("nestedok").unwrap()+header];
   assert!(segment.find("phi i64").unwrap()<segment.find("load i64, ptr %fuel").unwrap(),"{ir}");
   assert!(!ir.contains("call void @llvm.trap()"),"{ir}");
+ }
+ #[test]
+ fn native_actor_rejects_unaccounted_calls_across_fuel_abi(){
+  let ast=parse(
+   "fn helper(v:u64)->u64{return v;} \
+    fn main(v:u64)->u64{return helper(v);}"
+  ).unwrap();
+  let only_main=HashMap::from([("main".into(),vec!["v".into()])]);
+  assert!(emit_library_ir_captured(&ast,&only_main).is_err());
+  let only_helper=HashMap::from([("helper".into(),vec!["v".into()])]);
+  assert!(emit_library_ir_captured(&ast,&only_helper).is_err());
+  assert!(emit_library_ir(&ast).is_ok());
  }
  #[test]
  fn actor_profile_without_state_fields_still_returns_recoverable_status(){
