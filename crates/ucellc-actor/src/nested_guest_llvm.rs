@@ -647,13 +647,13 @@ mod tests{
   assert!(built.generated.source.contains("if status!=0"));
   assert!(built.generated.source.contains("checked_state(&migrated)"));
   assert!(built.llvm_ir.contains(
-   "define [24 x i8] @ucell___ucell_actor_Inbox_Read("
+   "define { [24 x i8], [24 x i8], i1 } @ucell___ucell_actor_Inbox_Read("
   ),"{}",built.llvm_ir);
   assert!(built.llvm_ir.contains(
    "define i32 @ucell_actor_Inbox_Read_invoke("
   ));
   assert!(built.llvm_ir.contains(
-   "define i32 @ucell_actor_Inbox_Echo_invoke(ptr %in0, ptr %in1, ptr %in2, ptr %out)"
+   "define i32 @ucell_actor_Inbox_Echo_invoke(ptr %in0, ptr %in1, ptr %in2, ptr %stateout0, ptr %stateout1, ptr %out)"
   ));
   assert!(built.llvm_ir.contains(
    "define i32 @ucell_actor_Inbox_Enabled_invoke("
@@ -664,6 +664,11 @@ mod tests{
   assert!(built.llvm_ir.contains(
    "store [24 x i8] %reply, ptr %out, align 1"
   ));
+  assert!(built.llvm_ir.contains(
+   "store [24 x i8] %next0, ptr %stateout0, align 1"
+  ));
+  assert!(built.generated.source.contains("let mut candidate=fields.clone()"));
+  assert!(built.generated.source.contains("let next_state=checked_state("));
   assert!(built.llvm_ir.contains("icmp ule i8 %bool"));
   assert!(built.llvm_ir.contains("ret i32 1"));
   assert!(!built.llvm_ir.contains("define i32 @main()"));
@@ -701,7 +706,7 @@ mod tests{
  fn actor_ffi_bridge_keeps_full_unsigned_bits_and_exact_bool_byte(){
   let bytes=llvm_bridge("X","Read",&[
    ValueShape::U64,ValueShape::Bool
-  ],Some(&ValueShape::U64)).unwrap();
+  ],Some(&ValueShape::U64),&[]).unwrap();
   assert!(bytes.contains("load i8, ptr %p0_7, align 1"));
   assert!(bytes.contains("shl i64 %w0_7, 56"));
   assert!(bytes.contains("lshr i64 %reply, 56"));
@@ -710,20 +715,12 @@ mod tests{
   assert!(!bytes.contains("load i64, ptr %in0"));
   assert!(!bytes.contains("store i64 %reply"));
   let output=llvm_bridge("X","Ok",&[ValueShape::U64],
-   Some(&ValueShape::Bool)).unwrap();
+   Some(&ValueShape::Bool),&[]).unwrap();
   assert!(output.contains("zext i1 %reply to i8"));
  }
  #[test]
- fn state_mutation_and_noncooperative_native_work_are_not_silently_compiled(){
+ fn noncooperative_native_work_is_rejected_without_partial_commit(){
   for source in [
-   r#"actor Bad{state{@id(1) x:Option<u64>=None()}
-      on @id(1) Change()->Option<u64>{
-       state.x=Some(3);return state.x;
-      }}"#,
-   r#"actor Bad{state{@id(1) x:Option<u64>=None()}
-      on @id(1) Change()->Option<u64>{
-       state.x=Some(7);return Some(8);
-      }}"#,
    r#"actor Bad{state{@id(1) x:Option<u64>=None()}
       on @id(1) Unsafe(input:u64)->u64{
        return input+1;
@@ -744,6 +741,42 @@ mod tests{
    assert!(generate(&ast,"Bad",1,Path::new("/tmp/ucell")).is_err(),
     "{source}");
   }
+ }
+ #[test]
+ fn state_updates_and_reply_are_captured_from_one_execution(){
+  let ast=parse(r#"
+   actor Inbox{
+    state{
+     @id(2) flag:bool=false
+     @id(1) current:Option<Result<u64,bool>>=None()
+    }
+    on @id(7) Save(next:Option<Result<u64,bool>>,enabled:bool)
+     ->Option<Result<u64,bool>>{
+     state.current=next;
+     if enabled{
+      state.flag=true;
+      return state.current;
+     }else{
+      state.flag=false;
+      return Some(Err(false));
+     }
+    }
+   }
+  "#).unwrap();
+  let built=generate(&ast,"Inbox",3,Path::new("/tmp")).unwrap();
+  assert!(built.llvm_ir.contains(
+   "define { [24 x i8], [24 x i8], i1 } @ucell___ucell_actor_Inbox_Save("
+  ));
+  assert!(built.llvm_ir.contains("insertvalue { [24 x i8], [24 x i8], i1 }"));
+  assert!(built.llvm_ir.contains("extractvalue { [24 x i8], [24 x i8], i1 } %result, 0"));
+  assert!(built.llvm_ir.contains("extractvalue { [24 x i8], [24 x i8], i1 } %result, 1"));
+  assert!(built.llvm_ir.contains("extractvalue { [24 x i8], [24 x i8], i1 } %result, 2"));
+  assert!(built.generated.source.contains("scratch0.as_mut_ptr()"));
+  assert!(built.generated.source.contains("scratch1.as_mut_ptr()"));
+  assert!(built.generated.source.contains("candidate.insert(1,encoded0)"));
+  assert!(built.generated.source.contains("candidate.insert(2,encoded1)"));
+  assert!(built.generated.source.contains("let next_state=checked_state("));
+  assert!(built.generated.source.contains("Ok((next_state,reply))"));
  }
  #[test]
  fn native_actor_detects_mismatched_return_and_invalid_state_field(){
