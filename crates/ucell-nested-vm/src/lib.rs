@@ -9,6 +9,7 @@ pub mod native;
 pub mod checkpoint;
 pub mod actor_checkpoint;
 pub mod actor_inbox;
+pub mod actor_snapshot;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool,Ordering};
 use std::sync::{Arc,Mutex,MutexGuard};
