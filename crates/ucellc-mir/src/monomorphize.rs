@@ -97,31 +97,78 @@ fn bound_allows(bound:Option<&str>,kind:&str)->bool{
  }
 }
 fn type_name(ty:&Type)->Result<String>{
- match (ty.name.as_str(),ty.arguments.as_slice()){
-  (name,[]) if scalar(name)||matches!(name,"unit"|"String")=>Ok(name.into()),
-  ("Option",[t]) if t.arguments.is_empty()&&scalar(&t.name)=>
-   Ok(format!("Option<{}>",t.name)),
-  ("Result",[t,e]) if t.arguments.is_empty()&&e.arguments.is_empty()&&
-      scalar(&t.name)&&scalar(&e.name)=>
-   Ok(format!("Result<{},{}>",t.name,e.name)),
-  _=>fail(format!("generic profile rejects unsupported type {}",ty.name)),
+ fn canonical(ty:&Type,depth:usize)->Result<String>{
+  if depth>MAX_GENERIC_TYPE_DEPTH{
+   return fail("concrete generic type exceeds maximum depth");
+  }
+  match (ty.name.as_str(),ty.arguments.as_slice()){
+   (name,[]) if scalar(name)=>Ok(name.into()),
+   (name,[]) if depth==0&&matches!(name,"unit"|"String")=>Ok(name.into()),
+   ("Option",[value])=>Ok(format!(
+    "Option<{}>",canonical(value,depth+1)?
+   )),
+   ("Result",[ok,err])=>Ok(format!(
+    "Result<{},{}>",canonical(ok,depth+1)?,canonical(err,depth+1)?
+   )),
+   _=>fail(format!("invalid concrete generic type {}",ty.name)),
+  }
  }
+ canonical(ty,0)
 }
 fn typ(name:&str)->Type{Type{name:name.into(),arguments:Vec::new()}}
+/// Parse our own canonical type spellings, including nested Result
+/// commas. This is NOT the source lexer/parser: it receives only
+/// internal signatures produced by type_name().
 fn concrete(name:&str)->Result<Type>{
- if scalar(name){return Ok(typ(name));}
- if let Some(inner)=name.strip_prefix("Option<").and_then(|s|s.strip_suffix('>')){
-  if !scalar(inner){return fail("invalid Option concrete payload");}
-  return Ok(Type{name:"Option".into(),arguments:vec![typ(inner)]});
+ if name.len()>1024{
+  return fail("concrete generic type descriptor too long");
  }
- if let Some(inner)=name.strip_prefix("Result<").and_then(|s|s.strip_suffix('>')){
-  let Some((ok,err))=inner.split_once(',') else{
-   return fail("invalid Result concrete signature");
-  };
-  if !scalar(ok)||!scalar(err){return fail("invalid Result concrete payload");}
-  return Ok(Type{name:"Result".into(),arguments:vec![typ(ok),typ(err)]});
+ fn parse(name:&str,depth:usize)->Result<Type>{
+  if depth>MAX_GENERIC_TYPE_DEPTH{
+   return fail("concrete generic type exceeds maximum depth");
+  }
+  if scalar(name){return Ok(typ(name));}
+  if depth==0&&matches!(name,"unit"|"String"){return Ok(typ(name));}
+  if let Some(inner)=name.strip_prefix("Option<")
+    .and_then(|s|s.strip_suffix('>')){
+   let child=parse(inner,depth+1)?;
+   return Ok(Type{name:"Option".into(),arguments:vec![child]});
+  }
+  if let Some(inner)=name.strip_prefix("Result<")
+    .and_then(|s|s.strip_suffix('>')){
+   let mut nesting=0usize;
+   let mut separator=None;
+   for (i,c) in inner.char_indices(){
+    match c{
+     '<'=>nesting+=1,
+     '>'=>nesting=nesting.checked_sub(1).ok_or_else(||
+      Error("unbalanced Result generic descriptor".into())
+     )?,
+     ',' if nesting==0=>{
+      if separator.replace(i).is_some(){
+       return fail("Result must have exactly two type arguments");
+      }
+     }
+     _=>{},
+    }
+   }
+   if nesting!=0{return fail("unbalanced Result generic descriptor");}
+   let i=separator.ok_or_else(||
+    Error("Result descriptor requires two types".into())
+   )?;
+   return Ok(Type{
+    name:"Result".into(),
+    arguments:vec![parse(&inner[..i],depth+1)?,
+                   parse(&inner[i+1..],depth+1)?],
+   });
+  }
+  fail(format!("invalid concrete generic type {name}"))
  }
- fail(format!("unknown concrete generic type {name}"))
+ let parsed=parse(name,0)?;
+ if type_name(&parsed)?!=name{
+  return fail("noncanonical generic type descriptor");
+ }
+ Ok(parsed)
 }
 fn symbol(name:&str)->bool{
  let mut chars=name.bytes();
