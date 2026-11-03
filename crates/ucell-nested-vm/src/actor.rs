@@ -204,6 +204,19 @@ impl ActorStore{
   let lock=self.state.lock().unwrap_or_else(|p|p.into_inner());
   (lock.revision,lock.state.clone())
  }
+ /// Get the state, revision and pinned CodeImage from ONE lock turn,
+ /// for atomic state snapshot serialization during hot update.
+ pub(crate) fn snapshot_release(
+  &self,contract:&ActorTypeContract
+ )->Result<(u64,WireValue,Arc<CodeImage>),Fault>{
+  let lock=self.state.lock().unwrap_or_else(|p|p.into_inner());
+  Self::check_guard(&lock,contract)?;
+  let image=lock.active_image.as_ref().ok_or_else(||
+   Fault::InvalidPlan("Actor state snapshot requires a pinned CodeImage".into())
+  )?;
+  Self::check_image(&lock,image)?;
+  Ok((lock.revision,lock.state.clone(),Arc::clone(image)))
+ }
  pub fn start(
   &self,plan:&ActorPlan,code:Arc<CodeImage>,
   handler_id:u32,args:&[Value]
