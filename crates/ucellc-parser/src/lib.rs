@@ -110,8 +110,16 @@ impl Parser{
  }
  fn params(&mut self)->Result<Vec<Parameter>,Diagnostic>{
   self.expect("(")?;let mut out=Vec::new();
+  let mut seen=std::collections::HashSet::new();
   while !self.at(")"){
-   let name=self.name()?;self.expect(":")?;let ty=self.ty()?;
+   let name=self.name()?;
+   if !seen.insert(name.clone()){
+    return self.fail(format!("duplicate parameter name: {name}"));
+   }
+   if out.len()>=256{
+    return self.fail("too many parameters (maximum 256)");
+   }
+   self.expect(":")?;let ty=self.ty()?;
    out.push(Parameter{name,ty});
    if !self.eat(","){break;}
   }
@@ -447,6 +455,25 @@ mod tests{
   assert!(parse("@state_version(2) @state_version(3) actor A {}").is_err());
   assert!(parse("@unknown(1) actor A {}").is_err());
   assert!(parse("@state_version(2) fn main() {}").is_err());
+ }
+ #[test]
+ fn parameter_bindings_must_be_unique_in_every_callable(){
+  assert!(parse("fn duplicate(x:i64,x:u64)->i64 { return 1; }").is_err());
+  assert!(parse("actor A(x:i64,x:i64) {}").is_err());
+  assert!(parse("actor A { on Ping(x:i64,x:i64) { return; } }").is_err());
+  let accepted=parse("fn valid(x:i64,y:i64)->i64 { return x; }").unwrap();
+  let Item::Function(function)=&accepted.items[0] else{panic!("function");};
+  assert_eq!(function.params.len(),2);
+ }
+ #[test]
+ fn callable_parameter_count_is_bounded(){
+  let arguments=(0..257).map(|i|format!("p{i}:i64"))
+   .collect::<Vec<_>>().join(",");
+  let oversized=format!("fn f({arguments}) {{ return; }}");
+  assert!(parse(&oversized).is_err());
+  let valid=(0..256).map(|i|format!("p{i}:i64"))
+   .collect::<Vec<_>>().join(",");
+  assert!(parse(&format!("fn f({valid}) {{ return; }}")).is_ok());
  }
  #[test]
  fn actor_state_and_upgrade(){
