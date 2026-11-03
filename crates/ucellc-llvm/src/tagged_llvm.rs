@@ -428,6 +428,19 @@ mod tests{
  use super::*;
  use ucellc_parser::parse;
  #[test]
+ fn tagged_native_entrypoint_rejects_missing_or_parameterized_main(){
+  assert!(emit_ir(&parse(
+   "fn helper()->Option<i64>{return Some(1);}"
+  ).unwrap()).is_err());
+  assert!(emit_ir(&parse(
+   "fn main(value:i64)->Option<i64>{return Some(value);}"
+  ).unwrap()).is_err());
+  assert!(emit_ir(&parse(
+   "fn helper()->Option<i64>{return Some(1);} \
+    fn main()->Option<i64>{return helper();}"
+  ).unwrap()).is_ok());
+ }
+ #[test]
  fn guarded_division_and_remainder_emit_preconditions_before_llvm_ops(){
   let src=
    "fn div(a:i64,b:i64)->i64{return a/b;} \
@@ -481,6 +494,7 @@ mod tests{
      Err(flag)=>{return Err(flag);}
     }
    }
+   fn main()->Option<i64>{return selected();}
   "#;
   let ir=emit_ir(&parse(source).unwrap()).unwrap();
   assert!(ir.contains("define { i8, i64 } @ucell_selected"));
@@ -676,6 +690,7 @@ mod tests{
    fn touch()->bool{return true;}
    fn both(flag:bool)->bool{return flag&&touch();}
    fn either(flag:bool)->bool{return flag||touch();}
+   fn main()->bool{return either(false);}
   "#).unwrap();
   let ir=emit_ir(&ast).unwrap();
   for name in ["both","either"]{
@@ -693,12 +708,13 @@ mod tests{
  fn short_circuit_try_propagation_has_separate_result_early_return(){
   let ast=parse(r#"
    fn predicate()->Result<bool,bool>{return Ok(true);}
-   fn main(flag:bool)->Result<bool,bool>{
+   fn evaluate(flag:bool)->Result<bool,bool>{
     return Ok(flag&&predicate()?);
    }
+   fn main()->Result<bool,bool>{return evaluate(true);}
   "#).unwrap();
   let ir=emit_ir(&ast).unwrap();
-  let start=ir.find("define { i8, i1 } @ucell_main(").unwrap();
+  let start=ir.find("define { i8, i1 } @ucell_evaluate(").unwrap();
   let stop=ir[start..].find("\n}\n").unwrap()+start;
   let body=&ir[start..stop];
   assert!(body.contains(" = phi i1 [ "));
