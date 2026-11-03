@@ -1210,6 +1210,13 @@ fn verify_payload_tags(function:&FunctionMir)->Result<()>{
 /// Bounds, scalar kinds, aggregate tags and SSA dominance before
 /// native LLVM emission.
 pub fn verify(function:&FunctionMir,signatures:&HashMap<String,Signature>)->Result<()>{
+ // The public symbol table and definition must agree before any
+ // call or native LLVM declaration can trust this function's ABI.
+ // A standalone MIR verifier must not silently accept a definition
+ // under an absent or stale external signature.
+ if signatures.get(&function.name)!=Some(&function.signature){
+  return fail("tagged function definition disagrees with symbol signature");
+ }
  if function.blocks.is_empty()||function.blocks.len()>4096||
     function.kinds.len()>16384{
   return fail("invalid tagged MIR size");
@@ -1343,6 +1350,26 @@ pub fn verify(function:&FunctionMir,signatures:&HashMap<String,Signature>)->Resu
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn verifier_requires_exact_self_signature_in_symbol_table(){
+  let source="fn main(x:i64)->i64{return x;}";
+  let functions=lower(&parse(source).unwrap()).unwrap();
+  let function=&functions[0];
+  let mut signatures=HashMap::new();
+  signatures.insert(function.name.clone(),function.signature.clone());
+  assert!(verify(function,&signatures).is_ok());
+  let mut absent=signatures.clone();
+  absent.remove(&function.name);
+  assert!(verify(function,&absent).is_err());
+  let mut wrong_parameter=signatures.clone();
+  wrong_parameter.get_mut(&function.name).unwrap().parameters=
+   vec![Kind::Scalar(Scalar::U64)];
+  assert!(verify(function,&wrong_parameter).is_err());
+  let mut wrong_result=signatures;
+  wrong_result.get_mut(&function.name).unwrap().result=
+   Kind::Scalar(Scalar::Bool);
+  assert!(verify(function,&wrong_result).is_err());
+ }
  #[test]
  fn verifier_rejects_phi_with_nonpredecessor_and_missing_edges(){
   let signature=Signature{
