@@ -176,6 +176,93 @@ impl ActorInbox{
   self.pending.close_and_take_pending()
    .into_iter().map(|(_,message)|message).collect()
  }
+ /// Move all pending messages to a newer *additive-compatible*
+ /// Actor inbox without copying payloads or changing their FIFO order.
+ /// Both inboxes must have no running Handler; the destination must
+ /// be empty. Transfer is atomic inside the existing TaggedMailbox's
+ /// two-queue lock, with a deterministic outer admission lock order.
+ ///
+ /// Call only AFTER the ActorStore publishes the new release and
+ /// quiesces/commits the previous active Handler. The permit binds the
+ /// source's unique accepted release to the specified new CodeImage;
+ /// it does not authorize arbitrary old-release incoming messages.
+ pub fn handoff_compatible_to(
+  &self,destination:&Self,new_image:Arc<CodeImage>
+ )->Result<usize,InboxHandoffError>{
+  if std::ptr::eq(self,destination){
+   return Err(InboxHandoffError::SameInbox);
+  }
+  self.plan.contract().require_additive(destination.plan.contract())
+   .map_err(|e|InboxHandoffError::Incompatible(
+    Fault::InvalidPlan(e.0)
+   ))?;
+  let own=self as *const Self as usize;
+  let other=destination as *const Self as usize;
+  // No sender can race the source-close/target-append interval.
+  let (_source_gate,_target_gate)=if own<other{
+   (lock(&self.admission),lock(&destination.admission))
+  }else{
+   let target=lock(&destination.admission);
+   let source=lock(&self.admission);
+   (source,target)
+  };
+  // The same deterministic lock ordering prevents opposite-direction
+  // inbox migrations from deadlocking with another migration.
+  let (source_drive,target_drive)=if own<other{
+   (lock(&self.drive),lock(&destination.drive))
+  }else{
+   let target=lock(&destination.drive);
+   let source=lock(&self.drive);
+   (source,target)
+  };
+  if source_drive.running.is_some(){
+   return Err(InboxHandoffError::SourceActive);
+  }
+  if target_drive.running.is_some(){
+   return Err(InboxHandoffError::TargetActive);
+  }
+  if !destination.pending.is_empty(){
+   return Err(InboxHandoffError::TargetNotEmpty);
+  }
+  destination.store.check_contract(destination.plan.contract())
+   .map_err(InboxHandoffError::Incompatible)?;
+  destination.store.check_code(&new_image)
+   .map_err(InboxHandoffError::Incompatible)?;
+  let source_release=*lock(&self.ingress_release);
+  let mut target_release=lock(&destination.ingress_release);
+  if target_release.is_some_and(|r|
+   r!=(new_image.version,new_image.release_id)
+  ){
+   return Err(InboxHandoffError::Incompatible(
+    Fault::InvalidPlan("target inbox is pinned to another release".into())
+   ));
+  }
+  if self.pending.len()>0&&lock(&self.compatible).is_some(){
+   return Err(InboxHandoffError::Incompatible(
+    Fault::InvalidPlan("multi-hop compatible handoff requires revalidation".into())
+   ));
+  }
+  if self.pending.len()>0&&source_release.is_none(){
+   return Err(InboxHandoffError::Incompatible(
+    Fault::InvalidPlan("source inbox release is not established".into())
+   ));
+  }
+  let mut permit=lock(&destination.compatible);
+  let count=self.pending.try_handoff_to(&destination.pending)
+   .map_err(InboxHandoffError::Mailbox)?;
+  if count>0{
+   let (old_version,old_release)=source_release
+    .expect("nonempty source inbox has established release");
+   *permit=Some(CompatibleRoute{
+    old_version,old_release,
+    new_image:Arc::clone(&new_image)
+   });
+   // Migration logically installs the destination release even before
+   // the next fresh sender arrives; it must not accept an old image.
+   *target_release=Some((new_image.version,new_image.release_id));
+  }
+  Ok(count)
+ }
  /// Drive at most ONE completion or start at most ONE new execution.
  /// The operation never waits for a Handler or Scheduler thread.
  ///
