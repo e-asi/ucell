@@ -337,6 +337,9 @@ pub fn match_inline_pattern(
    }else{PatternDecision::NoMatch})
   }
   Pattern::Integer(expected)=>{
+   if matches!(shape,ValueShape::U64)&&*expected<0{
+    return bad("negative integer pattern is invalid for u64");
+   }
    let matches=match (shape,&value){
     (ValueShape::I64,Value::I64(actual))=>actual==expected,
     (ValueShape::U64,Value::U64(actual)) if *expected>=0=>
@@ -361,6 +364,9 @@ pub fn match_inline_pattern(
     _=>return bad("unrecognized sum pattern variant"),
    };
    let slot=shape.variant_slot(variant)?;
+   if binding.is_some()&&slot.payload.is_none(){
+    return bad("cannot bind a payload-less sum variant");
+   }
    let active=match (&value,variant){
     (Value::Some(value),SumVariant::Some)|
     (Value::Ok(value),SumVariant::Ok)|
