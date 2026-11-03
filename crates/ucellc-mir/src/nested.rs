@@ -434,6 +434,233 @@ impl Lower<'_>{
   Ok(())
  }
 }
+/// Enforce closed-world signatures, typed SSA, reachability and
+/// predecessor-edge dominance. Extract is a CHECKED operation: native
+/// code must trap if the requested tag is not active before reading
+/// payloads, so static must-tag reasoning is not required for safety.
+pub fn verify(function:&Function,all:&HashMap<String,Signature>)->Result<()>{
+ if all.get(&function.name)!=Some(&function.signature){
+  return fail("nested native function signature differs from symbol table");
+ }
+ const MAX_BLOCKS:usize=4096;
+ const MAX_REGS:usize=16384;
+ const MAX_OPS:usize=65536;
+ let len=function.blocks.len();
+ if len==0||len>MAX_BLOCKS||function.kinds.len()>MAX_REGS{
+  return fail("invalid nested native MIR size");
+ }
+ let mut count=0usize;
+ for block in &function.blocks{
+  count=count.checked_add(block.operations.len())
+   .ok_or_else(||Error("nested MIR instruction overflow".into()))?;
+  if count>MAX_OPS{return fail("nested MIR instruction budget exceeded");}
+ }
+ if function.parameters.len()!=function.signature.parameters.len(){
+  return fail("nested function parameter count mismatch");
+ }
+ let kind=|r:Reg|function.kinds.get(r.0).ok_or_else(||
+  Error(format!("nested register {} out of bounds",r.0))
+ );
+ let mut preds=vec![Vec::<usize>::new();len];
+ let mut successors=vec![Vec::<usize>::new();len];
+ for (i,block) in function.blocks.iter().enumerate(){
+  let exit=block.exit.as_ref().ok_or_else(||
+   Error("unterminated nested native block".into())
+  )?;
+  let targets=match exit{
+   Exit::Return(_)|Exit::ReturnUnit|Exit::Trap=>vec![],
+   Exit::Jump(b)=>vec![b.0],
+   Exit::Branch{yes,no,..}=>{
+    if yes==no{return fail("nested branch targets must be distinct");}
+    vec![yes.0,no.0]
+   }
+  };
+  for j in targets{
+   if j>=len{return fail("nested branch target out of bounds");}
+   successors[i].push(j);preds[j].push(i);
+  }
+ }
+ let mut reachable=vec![false;len];
+ let mut work=vec![0usize];reachable[0]=true;
+ while let Some(i)=work.pop(){
+  for &j in &successors[i]{
+   if !reachable[j]{reachable[j]=true;work.push(j);}
+  }
+ }
+ if reachable.iter().any(|b|!*b){
+  return fail("unreachable nested native basic block");
+ }
+ // All parameter registers are definitions in the entry block;
+ // no instruction is permitted to redefine them.
+ let mut definitions=vec![None::<(usize,Option<usize>)>;function.kinds.len()];
+ for (index,(&reg,expected)) in function.parameters.iter()
+  .zip(&function.signature.parameters).enumerate(){
+  if reg.0!=index||kind(reg)?!=expected{
+   return fail("nested function parameter order or type mismatch");
+  }
+  definitions[reg.0]=Some((0,None));
+ }
+ for (i,block) in function.blocks.iter().enumerate(){
+  let mut seen_non_phi=false;
+  for (pos,op) in block.operations.iter().enumerate(){
+   if matches!(op,Op::Phi{..}){
+    if seen_non_phi{return fail("nested SSA phi must precede ordinary operations");}
+   }else{seen_non_phi=true;}
+   let dest=match op{
+    Op::Const{dest,..}|Op::Make{dest,..}|Op::Test{dest,..}|
+    Op::Extract{dest,..}|Op::Equal{dest,..}|
+    Op::Call{dest,..}|Op::Phi{dest,..}=>Some(*dest),
+    Op::CallUnit{..}=>None,
+   };
+   if let Some(r)=dest{
+    let entry=definitions.get_mut(r.0).ok_or_else(||
+     Error("nested SSA definition destination out of range".into())
+    )?;
+    if entry.is_some(){return fail("nested SSA register defined multiple times");}
+    *entry=Some((i,Some(pos)));
+   }
+  }
+ }
+ if definitions.iter().any(|d|d.is_none()){
+  return fail("nested SSA register has no definition");
+ }
+ // Standard iterative dominance. Source CFG uses no arbitrary goto,
+ // but this also verifies externally built MIR containing backedges.
+ let mut dom=vec![vec![true;len];len];
+ dom[0]=vec![false;len];dom[0][0]=true;
+ let mut changed=true;
+ while changed{
+  changed=false;
+  for i in 1..len{
+   let first=*preds[i].first().ok_or_else(||
+    Error("reachable nested block is missing predecessors".into())
+   )?;
+   let mut next=dom[first].clone();
+   for &p in &preds[i][1..]{
+    for (a,b) in next.iter_mut().zip(&dom[p]){*a &= *b;}
+   }
+   next[i]=true;
+   if next!=dom[i]{dom[i]=next;changed=true;}
+  }
+ }
+ let check_use=|r:Reg,block:usize,pos:Option<usize>|->Result<()>{
+  let (where_defined,at)=definitions.get(r.0).and_then(|d|*d)
+   .ok_or_else(||Error("nested SSA use has no definition".into()))?;
+  if !dom[block][where_defined]{
+   return fail("nested SSA use not dominated by definition");
+  }
+  if where_defined==block&&at.is_some_and(|p|
+   pos.is_some_and(|limit|p>=limit)
+  ){
+   return fail("nested SSA use precedes same-block definition");
+  }
+  Ok(())
+ };
+ for (i,block) in function.blocks.iter().enumerate(){
+  for (pos,op) in block.operations.iter().enumerate(){
+   let mut used=Vec::new();
+   match op{
+    Op::Const{dest,value}=>{
+     let expected=kind(*dest)?;
+     if !matches!(value,Value::I64(_)|Value::U64(_)|Value::Bool(_))||
+        expected.encode(value).is_err(){
+      return fail("nested constant has wrong scalar register type");
+     }
+    }
+    Op::Make{dest,variant,payload}=>{
+     let child=slot(kind(*dest)?,*variant)?;
+     if child.is_some()!=payload.is_some(){
+      return fail("nested constructor payload arity mismatch");
+     }
+     if let (Some(child),Some(reg))=(child,payload){
+      if kind(*reg)?!=&child{return fail("nested constructor payload type mismatch");}
+      used.push(*reg);
+     }
+    }
+    Op::Test{dest,source,variant}=>{
+     if kind(*dest)?!=&ValueShape::Bool{
+      return fail("nested tag test must return bool");
+     }
+     slot(kind(*source)?,*variant)?;
+     used.push(*source);
+    }
+    Op::Extract{dest,source,variant}=>{
+     let expected=slot(kind(*source)?,*variant)?.ok_or_else(||
+      Error("nested extraction requires a payload-bearing variant".into())
+     )?;
+     if kind(*dest)?!=&expected{return fail("nested extraction type mismatch");}
+     used.push(*source);
+    }
+    Op::Equal{dest,left,right}=>{
+     if kind(*dest)?!=&ValueShape::Bool||kind(*left)?!=kind(*right)?||
+       !matches!(kind(*left)?,ValueShape::I64|ValueShape::U64|ValueShape::Bool){
+      return fail("nested equality requires matching scalar types");
+     }
+     used.extend([*left,*right]);
+    }
+    Op::Call{name,args,..}|Op::CallUnit{name,args}=>{
+     let sig=all.get(name).ok_or_else(||
+      Error("unknown nested call signature".into())
+     )?;
+     if args.len()!=sig.parameters.len(){
+      return fail("nested call argument count mismatch");
+     }
+     match op{
+      Op::Call{dest,..} if sig.result.as_ref()!=Some(kind(*dest)?)=>
+       return fail("nested call return type mismatch"),
+      Op::CallUnit{..} if sig.result.is_some()=>
+       return fail("nested unit call has a value return"),
+      _=>{}
+     }
+     for (&arg,expected) in args.iter().zip(&sig.parameters){
+      if kind(arg)?!=expected{
+       return fail("nested call argument type mismatch");
+      }
+      used.push(arg);
+     }
+    }
+    Op::Phi{dest,sources}=>{
+     let mut received=HashSet::new();
+     if sources.len()!=preds[i].len()||sources.is_empty(){
+      return fail("nested phi must cover each predecessor exactly once");
+     }
+     for &(predecessor,value) in sources{
+      if !preds[i].contains(&predecessor.0)||
+         !received.insert(predecessor.0){
+       return fail("nested phi incoming predecessor mismatch");
+      }
+      if kind(value)?!=kind(*dest)?{
+       return fail("nested phi incoming type mismatch");
+      }
+      check_use(value,predecessor.0,None)?;
+     }
+    }
+   }
+   for reg in used{check_use(reg,i,Some(pos))?;}
+  }
+  match block.exit.as_ref().expect("checked terminator"){
+   Exit::Return(r)=>{
+    if function.signature.result.as_ref()!=Some(kind(*r)?){
+     return fail("nested function return kind mismatch");
+    }
+    check_use(*r,i,None)?;
+   }
+   Exit::ReturnUnit=>{
+    if function.signature.result.is_some(){
+     return fail("nonunit nested function returned without value");
+    }
+   }
+   Exit::Branch{condition,..}=>{
+    if kind(*condition)?!=&ValueShape::Bool{
+     return fail("nested branch condition must be bool");
+    }
+    check_use(*condition,i,None)?;
+   }
+   Exit::Jump(_)|Exit::Trap=>{}
+  }
+ }
+ Ok(())
+}
 pub fn lower(program:&Program)->Result<Vec<Function>>{
  let has_templates=program.items.iter().any(|item|matches!(item,
   Item::Function(f) if !f.type_params.is_empty()
