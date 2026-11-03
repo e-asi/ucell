@@ -325,8 +325,9 @@ impl<'a> Emitter<'a>{
     if values.len()!=self.layout.output_state.len(){
      return fail("native stackless return has incomplete Actor captures");
     }
-    for (r,slot) in values.iter().zip(self.layout.output_state.iter().cloned()){
-     self.save_exit_value(*r,&slot,step,index)?;
+    let outputs=self.layout.output_state.clone();
+    for (r,slot) in values.iter().zip(outputs.iter()){
+     self.save_exit_value(*r,slot,step,index)?;
      index+=1;
     }
     self.line(format!("store i32 {PC_FINISHED}, ptr %pc_ptr, align 1"));
