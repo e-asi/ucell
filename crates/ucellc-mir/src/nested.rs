@@ -1025,6 +1025,11 @@ pub fn lower_with_captures(
  }else{None};
  let program=expanded.as_ref().unwrap_or(program);
  let signatures=signature_table(program)?;
+ for name in captures.keys(){
+  if !signatures.contains_key(name){
+   return fail(format!("capture table names unknown native function {name}"));
+  }
+ }
  let mut result=Vec::new();
  for item in &program.items{
   let Item::Function(f)=item else{unreachable!()};
@@ -1143,6 +1148,10 @@ mod tests{
    "update".into(),vec!["undeclared".into()]
   )]);
   assert!(lower_with_captures(&program,&missing).is_err());
+  let unknown=HashMap::from([(
+   "nonexistent".into(),vec!["value".into()]
+  )]);
+  assert!(lower_with_captures(&program,&unknown).is_err());
  }
  #[test]
  fn recursive_constructor_pattern_and_cross_function_call_lower_to_typed_ssa(){
