@@ -1,14 +1,14 @@
-//! Closed-world, deterministic scalar generic function specialization.
+//! Closed-world, deterministic scalar-variable generic specialization.
 //!
-//! The source compiler accepts `fn f<T>(arg:T)->T` and infers T from
-//! concrete value arguments. Each distinct scalar instantiation emits
-//! a separate ordinary Function, then existing typed MIR and LLVM
-//! compile the specialized code without an interpreter/dictionary ABI.
+//! Generic parameters still resolve only to i64/u64/bool. Parameter and
+//! result signatures may additionally contain one layer of Option<T>
+//! or Result<T,E>, which is fully substituted before Tagged MIR/LLVM.
+//! Every native instantiation has a concrete, non-erased calling ABI.
 //!
-//! This is intentionally not a general-purpose trait/ADT system:
-//! i64/u64/bool only, no generic Actor handlers/async functions,
-//! no partially inferred type parameters and no aggregate types.
-//! All unsupported profiles fail closed; never silently erase T.
+//! This is not a general trait/ADT system: nested sums, generic
+//! Actor/async handlers, non-scalar type parameters, dynamic dictionary
+//! dispatch and cross-CodeImage generic ABIs remain unsupported.
+//! Invalid or incompletely inferred profiles fail closed.
 use std::collections::{HashMap,HashSet,VecDeque};
 use ucellc_parser::{Program,Item,Function,Statement,Expr,Type,MatchArm};
 
