@@ -162,6 +162,27 @@ impl<'a,M:Send+'static> PausedReleaseSession<'a,M>{
             .verify_published(&self.cells)?;
         Ok(())
     }
+    /// Public healthy publication requires EVERY native Actor route
+    /// to be pinned to the exact active CodeImage before commit.
+    /// Ordinary, non-versioned ActorRef handlers CANNOT be declared
+    /// healthy through this API without registering a native route.
+    /// The host must still fence other registry publishers, native ABI,
+    /// async callbacks and external effects through the final resume.
+    pub fn finish_healthy_with_routes(
+        &mut self,routes:&[&VersionedActorRoute<M>],
+        registry:&CodeRegistry,
+    )->Result<ActorPauseBatch<M>,LiveReleaseError>{
+        self.verify_published()?;
+        self.verify_handler_routes(routes,registry)?;
+        self.finish(true)
+    }
+    /// Public rollback of unhealthy code/state while still paused.
+    /// The host must use HandlerRebindReceipt::rollback for EACH
+    /// changed handler before releasing this returned pause group.
+    pub fn rollback_unhealthy(&mut self)
+        ->Result<ActorPauseBatch<M>,LiveReleaseError>{
+        self.finish(false)
+    }
     /// Finish the state and CodeRegistry publication while ALL Actors
     /// remain frozen, returning exclusive pause tokens to the Host.
     ///
@@ -174,7 +195,7 @@ impl<'a,M:Send+'static> PausedReleaseSession<'a,M>{
     /// healthy=false restores both previous states and CodeRegistry
     /// default, but still returns PAUSED Actors for explicit recovery.
     /// External network/disk side effects remain nonrollbackable.
-    pub fn finish(&mut self,healthy:bool)
+    fn finish(&mut self,healthy:bool)
         ->Result<ActorPauseBatch<M>,LiveReleaseError>{
         if !self.all_quiescent(){return Err(LiveReleaseError::NotQuiescent);}
         let receipt=self.receipt.as_ref().ok_or(LiveReleaseError::NotMigrated)?;
@@ -326,7 +347,7 @@ mod tests{
             }).unwrap();
         assert!(route.verifies_active_binding(permit,&registry));
         assert_eq!(session.verify_handler_routes(&[&route],&registry),Ok(()));
-        let pauses=session.finish(true).unwrap();
+        let pauses=session.finish_healthy_with_routes(&[&route],&registry).unwrap();
         assert_eq!(manager.phase(),ReleasePhase::Committed);
         assert!(route.actor().is_paused());
         // The host accepted the new native route after its ABI gate.
@@ -367,7 +388,7 @@ mod tests{
             &session.paused_actors().unwrap()[0],
             &registry,[1;32],[2;32],|_:u64,_|ActorDecision::Stop
         ).unwrap();
-        let pauses=session.finish(false).unwrap();
+        let pauses=session.rollback_unhealthy().unwrap();
         assert_eq!(registry.active_ticket().0,1);
         assert_eq!(state.version(),1);
         assert!(rebind.rollback(&pauses.pauses()[0]).is_ok());
