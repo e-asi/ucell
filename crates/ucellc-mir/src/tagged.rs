@@ -1598,7 +1598,7 @@ mod tests{
    "fn boxed<T>(x:T)->Option<T>{return Some(x);} \
     fn main()->Option<u64>{return boxed(7);}"
   ).unwrap();
-  let expanded=super::monomorphize::specialize(&ast).unwrap();
+  let expanded=crate::monomorphize::specialize(&ast).unwrap();
   assert!(expanded.items.iter().any(|item|matches!(item,
    Item::Function(f) if f.name=="__ucell_mono_boxed__u64"
   )));
