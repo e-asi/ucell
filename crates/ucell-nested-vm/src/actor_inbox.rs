@@ -11,7 +11,7 @@
 use std::sync::{Arc,Mutex,MutexGuard};
 use std::time::Instant;
 use ucell_code_lifetime::CodeImage;
-use ucell_mailbox::{TaggedMailbox,Tag,SendError};
+use ucell_mailbox::{TaggedMailbox,Tag,SendError,HandoffError};
 use ucell_scheduler::SchedulerHandle;
 use ucell_schema::Value as WireValue;
 use ucellc_mir::sum_layout::Value;
@@ -60,12 +60,31 @@ struct Drive{
  running:Option<Active>,
  selected_streak:usize,
 }
+/// This permit is installed ONLY by an explicit additive-compatible
+/// mailbox handoff, never by ordinary ingress. It rebinds specific
+/// pending old-release messages to the authenticated target release.
+struct CompatibleRoute{
+ old_version:u64,
+ old_release:[u8;32],
+ new_image:Arc<CodeImage>,
+}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub enum InboxHandoffError{
+ SameInbox,
+ SourceActive,
+ TargetActive,
+ TargetNotEmpty,
+ Incompatible(Fault),
+ Mailbox(HandoffError),
+}
 pub struct ActorInbox{
  plan:Arc<ActorPlan>,
  store:Arc<ActorStore>,
  scheduler:SchedulerHandle,
  pending:TaggedMailbox<QueuedCall>,
  drive:Mutex<Drive>,
+ admission:Mutex<()>,
+ compatible:Mutex<Option<CompatibleRoute>>,
 }
 impl ActorInbox{
  pub fn new(
@@ -76,6 +95,8 @@ impl ActorInbox{
    plan,store,scheduler,
    pending:TaggedMailbox::new(capacity),
    drive:Mutex::new(Drive{running:None,selected_streak:0}),
+   admission:Mutex::new(()),
+   compatible:Mutex::new(None),
   }
  }
  pub fn len(&self)->usize{self.pending.len()}
@@ -114,6 +135,13 @@ impl ActorInbox{
   if let Err(fault)=validation{
    return Err(IngressError::Invalid(fault,call));
   }
+  let _admission=lock(&self.admission);
+  if let Err(fault)=self.store.check_contract(self.plan.contract()){
+   return Err(IngressError::Invalid(fault,call));
+  }
+  if let Err(fault)=self.store.check_code(&call.code){
+   return Err(IngressError::Invalid(fault,call));
+  }
   self.pending.try_send(Tag::from(call.handler_id),call)
    .map_err(IngressError::Queue)
  }
@@ -132,6 +160,7 @@ impl ActorInbox{
  /// Stop admission and return pending requests without dropping their
  /// CodeImage pins or original payloads inside a mailbox lock.
  pub fn close_and_take_pending(&self)->Vec<QueuedCall>{
+  let _admission=lock(&self.admission);
   self.pending.close_and_take_pending()
    .into_iter().map(|(_,message)|message).collect()
  }
@@ -193,8 +222,17 @@ impl ActorInbox{
   if preferred_hit{
    drive.selected_streak+=1;
   }else{drive.selected_streak=0;}
+  let execution_image={
+   let compatible=lock(&self.compatible);
+   if let Some(route)=compatible.as_ref(){
+    if call.code.version==route.old_version&&
+       call.code.release_id==route.old_release{
+     Arc::clone(&route.new_image)
+    }else{Arc::clone(&call.code)}
+   }else{Arc::clone(&call.code)}
+  };
   match self.store.start(
-   &self.plan,Arc::clone(&call.code),
+   &self.plan,execution_image,
    call.handler_id,&call.arguments
   ){
    Ok(invocation)=>{
