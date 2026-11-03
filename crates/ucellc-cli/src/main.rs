@@ -108,8 +108,8 @@ fn build(input:&Path,output:&Path)->Result<(),String>{
 /// This does NOT build Handler code or claim the current scalar-only
 /// GuestV1 body compiler accepts recursive state/arguments.
 /// Generate a single native GuestV1 cdylib project. Recursive
-/// Handler IR is linked with the Rust ABI shim through a pointer-only
-/// C bridge; current profile permits synchronous read-only state.
+/// Handler IR is linked through a pointer-only C bridge. Each Handler
+/// stages reply and all updated state fields for type-checked commit.
 fn actor_nested_llvm_project(
  input:&Path,actor:&str,version:u32,output:&Path
 )->Result<(),String>{
@@ -149,7 +149,7 @@ fn actor_nested_llvm_project(
   fs::write(output.join(name),bytes)
    .map_err(|e|format!("write {}: {e}",output.join(name).display()))?;
  }
- println!("generated recursive native read-only Actor {actor} v{version} in {}",
+ println!("generated recursive native transactional Actor {actor} v{version} in {}",
   output.display());
  Ok(())
 }
