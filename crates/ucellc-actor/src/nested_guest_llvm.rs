@@ -1,8 +1,9 @@
-//! Read-only recursive Actor native GuestV1 bridge.
+//! Transactional recursive Actor native GuestV1 bridge.
 //!
 //! .cer Actor Handler bodies are lowered to the existing typed recursive
-//! SSA/LLVM compiler with state.field rewritten to explicit immutable
-//! parameters. The exported C ABI is *pointer-to-validated-byte-buffer*,
+//! SSA/LLVM compiler with state.field rewritten to private SSA locals
+//! and branch-specific state versions captured at each return.
+ //! The exported C ABI is *pointer-to-validated-byte-buffer*,
 //! never LLVM's private [N x i8] aggregate-by-value convention.
 //!
 //! This first executable profile rejects state mutation, async/await,
@@ -503,9 +504,10 @@ pub struct NestedActorLibrary{
  pub directory:Vec<u8>,
  pub directory_hash:[u8;32],
 }
-/// Generate a GuestV1 native library whose read-only Handler bodies
-/// execute as recursive SSA LLVM machine code. Any mutation/async body
-/// fails compilation, with no interpreter or misleading no-op write.
+/// Generate a GuestV1 library with one native execution per synchronous
+/// Handler, returning its typed reply and all state SSA versions.
+/// Guest staging rejects malformed output before local state publication.
+ /// Nonrecoverable arithmetic/async/loop paths remain unavailable.
 pub fn generate(
  program:&Program,actor_name:&str,version:u32,root:&Path
 )->Result<NestedActorLibrary>{
