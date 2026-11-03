@@ -319,11 +319,11 @@ mod tests{
         let destroyed=Arc::new(AtomicUsize::new(0));
         let old=Arc::new(CodeImage::new(1,[1;32],1,
             NativeModule(Arc::clone(&unloaded))));
-        let image=Arc::clone(&old);
+        let image_pin=Arc::clone(&old);
         let capture=HandlerCapture(
             Arc::clone(&unloaded),Arc::clone(&destroyed));
         let mut runtime=Runtime::new(1,1).unwrap();
-        let route=VersionedActorRoute::spawn(&runtime,3,image,
+        let route=VersionedActorRoute::spawn(&runtime,3,image_pin,
             move |_:u64,_|{
                 let _keep_alive=&capture;
                 ActorDecision::Continue
