@@ -14,6 +14,28 @@ use ucellc_mir::nested::{self,Binary,Exit,Function,Op,Reg,Signature,Unary};
 use ucellc_mir::sum_layout::{SumVariant,Value,ValueShape};
 
 const MAX_QUANTUM:usize=16_384;
+const MAX_FRAME_REGISTERS:usize=2_048;
+const MAX_FRAME_LOGICAL_BYTES:usize=128*1024;
+/// Enforce a per-suspension register/layout budget BEFORE allocating
+/// the frame. High Actor concurrency must not turn a valid 16K-register
+/// compiler function into hundreds of megabytes of parked register
+/// files per task.
+fn frame_budget(kinds:&[ValueShape])->Result<usize,Fault>{
+ if kinds.len()>MAX_FRAME_REGISTERS{
+  return Err(Fault::InvalidPlan("resumable frame has too many registers".into()));
+ }
+ let mut bytes=0usize;
+ for kind in kinds{
+  let size=kind.layout().map_err(|e|Fault::InvalidPlan(e.0))?.size;
+  bytes=bytes.checked_add(size).ok_or_else(||
+   Fault::InvalidPlan("resumable frame size overflow".into())
+  )?;
+  if bytes>MAX_FRAME_LOGICAL_BYTES{
+   return Err(Fault::InvalidPlan("resumable frame byte budget exceeded".into()));
+  }
+ }
+ Ok(bytes)
+}
 fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
  m.lock().unwrap_or_else(|p|p.into_inner())
 }
@@ -55,6 +77,7 @@ impl Machine{
   if parameters.len()!=function.parameters.len(){
    return Err(Fault::InvalidValue("Actor parameter count mismatch".into()));
   }
+  frame_budget(&function.kinds)?;
   for block in &function.blocks{
    if block.operations.iter().any(|op|matches!(op,Op::Call{..}|Op::CallUnit{..})){
     return Err(Fault::InvalidPlan(
@@ -362,6 +385,15 @@ mod tests{
  fn expected()->Completed{
   let last=Value::Some(Box::new(Value::Ok(Box::new(Value::U64(6)))));
   Completed{reply:Some(last.clone()),state:vec![Value::U64(6),last]}
+ }
+ #[test]
+ fn parked_frames_have_explicit_register_and_inline_byte_limits(){
+  assert!(frame_budget(&vec![ValueShape::I64;2_049]).is_err());
+  let deep=ValueShape::Option(Box::new(ValueShape::Result(
+   Box::new(ValueShape::U64),Box::new(ValueShape::Bool)
+  )));
+  assert!(frame_budget(&vec![deep;2_049]).is_err());
+  assert_eq!(frame_budget(&[ValueShape::U64,ValueShape::Bool]).unwrap(),9);
  }
  #[test]
  fn one_instruction_quantum_preserves_exact_loop_phi_and_nested_values(){
