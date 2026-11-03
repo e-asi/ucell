@@ -1057,7 +1057,8 @@ fn verify_ssa(function:&FunctionMir)->Result<()>{
     Op::Neg{dest,..}|Op::Not{dest,..}|
     Op::Call{dest,..}|Op::Make{dest,..}|
     Op::IsTag{dest,..}|Op::Payload{dest,..}|
-    Op::Phi{dest,..}=>*dest,
+    Op::Phi{dest,..}=>Some(*dest),
+    Op::CallUnit{..}=>None,
    };
    if let Op::Phi{sources,..}=op{
     if block_index==0||seen_non_phi||
@@ -1071,6 +1072,7 @@ fn verify_ssa(function:&FunctionMir)->Result<()>{
      return fail("tagged Phi has duplicate or nonexistent incoming edge");
     }
    }else{seen_non_phi=true;}
+   let Some(dest)=dest else{continue;};
    let Some(slot)=definitions.get_mut(dest.0) else{
     return fail("tagged definition register out of bounds");
    };
@@ -1336,6 +1338,9 @@ pub fn verify(function:&FunctionMir,signatures:&HashMap<String,Signature>)->Resu
  }
  let kind=|r:Reg|function.kinds.get(r.0).copied()
   .ok_or_else(||Error("bad tagged register".into()));
+ if function.kinds.contains(&Kind::Unit){
+  return fail("unit cannot occupy a tagged SSA register");
+ }
  for (i,block) in function.blocks.iter().enumerate(){
   let exit=block.exit.as_ref().ok_or_else(||
    Error(format!("unterminated tagged block {i}"))
@@ -1399,6 +1404,19 @@ pub fn verify(function:&FunctionMir,signatures:&HashMap<String,Signature>)->Resu
      if kind(*dest)?!=Kind::Scalar(Scalar::Bool)||
         kind(*value)?!=Kind::Scalar(Scalar::Bool){
       return fail("invalid tagged logical not");
+     }
+    }
+    Op::CallUnit{name,args}=>{
+     let sig=signatures.get(name).ok_or_else(||
+      Error("unknown tagged unit MIR callee".into())
+     )?;
+     if sig.result!=Kind::Unit||args.len()!=sig.parameters.len(){
+      return fail("tagged unit call signature mismatch");
+     }
+     for (arg,expected) in args.iter().zip(sig.parameters.iter()){
+      if kind(*arg)?!=*expected{
+       return fail("tagged unit call argument mismatch");
+      }
      }
     }
     Op::Call{dest,name,args}=>{
