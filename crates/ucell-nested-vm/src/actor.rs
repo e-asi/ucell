@@ -591,6 +591,79 @@ mod tests{
   assert_eq!(store.commit(&first).unwrap(),None);
  }
  #[test]
+ fn additive_hot_upgrade_is_atomic_and_invalidates_old_code_image_tasks(){
+  let previous=r#"
+   module app.upgrade;
+   actor Counter{
+    state{
+     @id(1) count:u64=0
+    }
+    on @id(7) Put(next:u64)->u64{
+     state.count=next;return state.count;
+    }
+   }
+  "#;
+  let newer=previous.replace(
+   "@id(1) count:u64=0",
+   "@id(1) count:u64=0 @id(2) last:Option<Result<u64,bool>>=None()"
+  );
+  let old=ActorPlan::compile(&parse(previous).unwrap(),"Counter",1).unwrap();
+  let next=ActorPlan::compile(&parse(&newer).unwrap(),"Counter",2).unwrap();
+  let old_image=Arc::new(CodeImage::new(10,[10;32],1,()));
+  let new_image=Arc::new(CodeImage::new(11,[11;32],2,()));
+  let store=ActorStore::new_pinned(
+   &old,&old.contract().state_initial,25,Arc::clone(&old_image)
+  ).unwrap();
+  let old_task=store.start(&old,Arc::clone(&old_image),7,&[Value::U64(9)])
+   .unwrap();
+  complete(&old_task);
+  let (revision,migrated)=store.upgrade_additive(
+   &old,&next,Arc::clone(&new_image)
+  ).unwrap();
+  assert_eq!(revision,26);
+  assert_eq!(store.snapshot(),(revision,migrated.clone()));
+  assert_eq!(next.contract().read_state_field(&migrated,1).unwrap(),
+   Value::U64(0));
+  assert_eq!(next.contract().read_state_field(&migrated,2).unwrap(),
+   Value::None);
+  assert!(matches!(store.commit(&old_task),Err(Fault::InvalidPlan(_))));
+  assert!(store.start(&old,Arc::clone(&old_image),7,&[Value::U64(5)]).is_err());
+  assert!(store.start(&next,Arc::clone(&old_image),7,&[Value::U64(5)]).is_err());
+  let new_task=store.start(&next,new_image,7,&[Value::U64(17)]).unwrap();
+  complete(&new_task);
+  assert_eq!(store.commit(&new_task).unwrap(),Some(WireValue::U64(17)));
+  assert_eq!(store.snapshot().0,27);
+  assert_eq!(next.contract().read_state_field(&store.snapshot().1,1).unwrap(),
+   Value::U64(17));
+ }
+ #[test]
+ fn incompatible_hot_update_is_rejected_without_partial_schema_switch(){
+  let source=r#"
+   actor Store{
+    state{@id(1) current:u64=0}
+    on @id(1) Echo(v:u64)->u64{return v;}
+   }
+  "#;
+  let incompatible=source.replace(
+   "current:u64=0","current:bool=false"
+  );
+  let old=ActorPlan::compile(&parse(source).unwrap(),"Store",1).unwrap();
+  let wrong=ActorPlan::compile(&parse(&incompatible).unwrap(),"Store",2).unwrap();
+  let original_image=Arc::new(CodeImage::new(4,[4;32],1,()));
+  let store=ActorStore::new_pinned(
+   &old,&old.contract().state_initial,5,Arc::clone(&original_image)
+  ).unwrap();
+  let before=store.snapshot();
+  assert!(store.upgrade_additive(
+   &old,&wrong,Arc::new(CodeImage::new(5,[5;32],2,()))
+  ).is_err());
+  assert_eq!(store.snapshot(),before);
+  let old_task=store.start(&old,original_image,1,&[Value::U64(10)]).unwrap();
+  complete(&old_task);
+  assert_eq!(store.commit(&old_task).unwrap(),Some(WireValue::U64(10)));
+  assert_eq!(store.snapshot().0,6);
+ }
+ #[test]
  fn cancelled_actor_frame_never_produces_replacement_state(){
   let plan=plan();
   let initial=plan.contract().state_initial.clone();
