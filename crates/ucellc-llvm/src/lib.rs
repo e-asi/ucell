@@ -373,9 +373,10 @@ pub fn emit_ir(program:&Program)->Result<String>{
  // A compilation unit containing shallow tagged sums uses the distinct,
  // explicitly typed aggregate MIR/LLVM profile. Never reinterpret
  // Option/Result as scalar register values or sentinel integers.
- // The tagged-native dispatcher supports concrete scalar, shallow sum
- // and unit returns in one source image. Async, Actor, nested ADTs and
- // unconstrained generics remain outside this ABI profile.
+ // The original tagged-native dispatcher still owns shallow
+ // scalar/sum/unit calls. Recursive sums now use their own private
+ // byte-array SSA/LLVM profile; neither backend supports Actor/async,
+ // foreign ABIs or cross-CodeImage aggregate layouts yet.
  let tagged=program.items.iter().any(|item|matches!(item,
   ucellc_parser::Item::Function(function) if
    function.output.as_ref().is_some_and(|ty|
