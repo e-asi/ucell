@@ -103,9 +103,7 @@ mod tests{
         let ticket=registry.register(WaitSource::Rpc(id),
             Arc::new(CodeImage::new(1,[1;32],1,())),
             runnable,None).unwrap();
-        CompletedEffectReply{
-            registry:Arc::clone(registry),ticket,correlation_id:id,bytes,
-        }
+        CompletedEffectReply::new(Arc::clone(registry),ticket,id,bytes)
     }
 
     #[test]
