@@ -10,7 +10,7 @@ use std::collections::{BinaryHeap,HashMap};
 use std::sync::{Arc,Mutex,MutexGuard};
 use std::time::Instant;
 use ucell_code_lifetime::CodeImage;
-use ucell_io::{IoResult,OpToken};
+use ucell_io::{ConfirmedCompletion,IoResult,OpToken};
 use ucell_scheduler::{Runnable,SchedulerHandle};
 
 const MAX_CAPACITY:usize=65_536;
@@ -28,6 +28,7 @@ pub enum WaitEvent{Io(IoResult),Rpc(Vec<u8>),Timer,Deadline,Cancelled}
 pub enum WaitError{
  InvalidCapacity,Full,Closed,DuplicateSource,UnknownSource,
  UnknownTicket,AlreadySignalled,PayloadTooLarge,SequenceExhausted,
+ WrongImage,CallbackFailed,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Wake{Scheduled,Deferred}
@@ -127,8 +128,38 @@ impl WaitRegistry{
   }
   self.schedule(ticket)
  }
+ /// Unpinned completion shortcut; use only after the OS has ACKed
+ /// the operation and the caller already owns/verified its image pin.
+ /// Native OperationTable consumers should prefer complete_confirmed_io.
  pub fn complete_io(&self,op:OpToken,result:IoResult)->Result<Wake,WaitError>{
   self.signal(self.ticket_for(WaitSource::Io(op))?,WaitEvent::Io(result))
+ }
+ /// Consume a kernel-confirmed operation outcome while retaining its
+ /// original native callback pin during the entire wake operation.
+ /// Exact CodeImage version AND release ID must match the waiting task.
+ /// Cancellation of a submitted operation is acknowledged only after
+ /// the OS confirms its buffer is no longer in use.
+ pub fn complete_confirmed_io(
+  &self,op:OpToken,confirmed:ConfirmedCompletion
+ )->Result<Wake,WaitError>{
+  let ticket=self.ticket_for(WaitSource::Io(op))?;
+  {
+   let state=lock(&self.state);
+   let entry=state.entries.get(&ticket).ok_or(WaitError::UnknownTicket)?;
+   if entry.code.version!=confirmed.image_version()||
+      entry.code.release_id!=confirmed.image_release_id(){
+    return Err(WaitError::WrongImage);
+   }
+  }
+  let guarded=confirmed.dispatch(|outcome|{
+   let event=if outcome.cancel_requested{
+    WaitEvent::Cancelled
+   }else{
+    WaitEvent::Io(outcome.result)
+   };
+   self.signal(ticket,event)
+  }).map_err(|_|WaitError::CallbackFailed)?;
+  *guarded.get()
  }
  pub fn complete_rpc(&self,id:u128,data:Vec<u8>)->Result<Wake,WaitError>{
   if data.len()>MAX_RPC_BYTES{return Err(WaitError::PayloadTooLarge);}
