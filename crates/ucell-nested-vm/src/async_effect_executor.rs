@@ -18,6 +18,12 @@ pub struct CompletedEffectReply{
     bytes:Vec<u8>,
 }
 impl CompletedEffectReply{
+    /// Construct an owned completed result inside the Host runtime.
+    pub(crate) fn new(registry:Arc<WaitRegistry>,
+        ticket:crate::wait_registry::WaitTicket,
+        correlation_id:u128,bytes:Vec<u8>)->Self{
+        Self{registry,ticket,correlation_id,bytes}
+    }
     pub fn ticket(&self)->crate::wait_registry::WaitTicket{self.ticket}
     pub fn correlation_id(&self)->u128{self.correlation_id}
     pub fn bytes(&self)->&[u8]{&self.bytes}
@@ -116,12 +122,10 @@ where
         let outcome=catch_unwind(AssertUnwindSafe(||execute(effect.request)));
         match outcome {
             Ok(bytes)=>{
-                on_reply(CompletedEffectReply{
-                    registry:Arc::clone(&queued.registry),
-                    ticket:effect.ticket,
-                    correlation_id:effect.correlation_id,
-                    bytes,
-                });
+                on_reply(CompletedEffectReply::new(
+                    Arc::clone(&queued.registry),
+                    effect.ticket,effect.correlation_id,bytes,
+                ));
             }
             Err(panic)=>{
                 // The external outcome after submission may be uncertain.
