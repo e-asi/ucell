@@ -10,7 +10,7 @@ use std::collections::{BinaryHeap,HashMap};
 use std::sync::{Arc,Mutex,MutexGuard};
 use std::time::Instant;
 use ucell_code_lifetime::CodeImage;
-use ucell_io::{ConfirmedCompletion,IoResult,OpToken};
+use ucell_io::{ConfirmedCompletion,IoResult,OpToken,OperationTable};
 use ucell_scheduler::{Runnable,SchedulerHandle};
 
 const MAX_CAPACITY:usize=65_536;
@@ -184,6 +184,24 @@ impl WaitRegistry{
    self.signal(ticket,event)
   }).map_err(|_|WaitError::CallbackFailed)?;
   *guarded.get()
+ }
+ /// Nonblocking reactor completion dispatch. Claims ONLY OS-finally-
+ /// acknowledged events from OperationTable; it does not poll kernel
+ /// state, wait for IOCP/epoll, or execute guest code on this thread.
+ /// The caller sees a result for every claimed token, including
+ /// unregistered/stale/wrong-release completions. A per-turn limit
+ /// prevents one busy socket from starving other reactor work.
+ pub fn drain_confirmed_io(
+  &self,operations:&OperationTable,max:usize
+ )->Vec<(OpToken,Result<Wake,WaitError>)>{
+  let mut delivered=Vec::new();
+  for _ in 0..max.min(4096){
+   let Some((token,completion))=operations.try_take_ready_async() else{
+    break;
+   };
+   delivered.push((token,self.complete_confirmed_io(token,completion)));
+  }
+  delivered
  }
  pub fn complete_rpc(&self,id:u128,data:Vec<u8>)->Result<Wake,WaitError>{
   if data.len()>MAX_RPC_BYTES{return Err(WaitError::PayloadTooLarge);}
