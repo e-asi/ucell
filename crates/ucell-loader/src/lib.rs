@@ -39,6 +39,26 @@ fn sha256_file(path: &Path) -> Result<[u8; 32], std::io::Error> {
     Ok(digest.finalize().into())
 }
 
+/// Reject a symlink at the supplied image path *before* canonicalization.
+/// canonicalize() alone erases that evidence. An intermediate directory
+/// symlink or a concurrent path substitution still requires a private,
+/// immutable staging directory controlled by the caller.
+fn canonical_trusted_file(path: &Path) -> Result<PathBuf, LoadError> {
+    let supplied = std::fs::symlink_metadata(path)?;
+    if supplied.file_type().is_symlink() || !supplied.file_type().is_file() {
+        return Err(LoadError::InvalidPath);
+    }
+    let canonical = path.canonicalize()?;
+    if !canonical.is_absolute() {
+        return Err(LoadError::InvalidPath);
+    }
+    let target = std::fs::symlink_metadata(&canonical)?;
+    if target.file_type().is_symlink() || !target.file_type().is_file() {
+        return Err(LoadError::InvalidPath);
+    }
+    Ok(canonical)
+}
+
 pub struct NativeCode {
     _library: Library,
     path: PathBuf,
@@ -51,10 +71,7 @@ impl NativeCode {
     /// for any callback, continuation, timer or destructor using guest code.
     /// A malicious native image can corrupt the entire host process.
     pub unsafe fn open_trusted(path: &Path, expected_sha256: [u8; 32]) -> Result<Self, LoadError> {
-        let path = path.canonicalize()?;
-        if !path.is_absolute() || !path.is_file() || path.symlink_metadata()?.file_type().is_symlink() {
-            return Err(LoadError::InvalidPath);
-        }
+        let path = canonical_trusted_file(path)?;
         let actual = sha256_file(&path)?;
         if actual != expected_sha256 { return Err(LoadError::HashMismatch); }
         // SAFETY: Caller establishes immutable trusted path/dependencies. This
@@ -177,6 +194,39 @@ mod tests {
         ));
         let file = OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
         TempHashFile { path, file: Some(file) }
+    }
+
+    #[test]
+    fn trusted_image_path_rejects_directory_and_accepts_regular_file() {
+        let mut file = tempfile_path(0);
+        file.write_all(b"valid image bytes").unwrap();
+        file.flush().unwrap();
+        assert_eq!(canonical_trusted_file(&file.path).unwrap(),
+            file.path.canonicalize().unwrap());
+        assert!(matches!(canonical_trusted_file(&std::env::temp_dir()),
+            Err(LoadError::InvalidPath)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trusted_image_path_refuses_symlink_before_resolution() {
+        use std::os::unix::fs::symlink;
+        let source = tempfile_path(0);
+        let link = source.path.with_extension("link");
+        symlink(&source.path, &link).unwrap();
+        assert!(matches!(canonical_trusted_file(&link),
+            Err(LoadError::InvalidPath)));
+        std::fs::remove_file(&link).unwrap();
+    }
+
+    #[test]
+    fn streaming_hash_detects_same_length_payload_replacement() {
+        let mut file = tempfile_path(0);
+        file.write_all(b"before").unwrap();
+        file.flush().unwrap();
+        let original = sha256_file(&file.path).unwrap();
+        std::fs::write(&file.path, b"after!").unwrap();
+        assert_ne!(original, sha256_file(&file.path).unwrap());
     }
 
     #[test]
