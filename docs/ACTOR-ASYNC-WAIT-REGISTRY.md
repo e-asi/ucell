@@ -39,6 +39,12 @@ let delivery = waits.take_ready(ticket);
 
 简化的 `complete_io` 只适用于外部代码已经完成 OS 确认和版本验证的场景；真实异步内核路径应优先使用 `complete_confirmed_io`。事件表只持有调度和状态引用，不接管 `OperationTable` 底层 buffer 所有权。
 
+## Reactor 批量转发入口
+
+`WaitRegistry::drain_confirmed_io(&operation_table, max)` 可由 I/O 完成管理线程周期性调用。它使用 `OperationTable::try_take_ready_async` **只领取已有 OS 最终 ACK** 的 Token 与对应 `ConfirmedCompletion`，每次最多处理 `min(max,4096)` 个事件，逐条执行 CodeImage identity 检查和 Scheduler 唤醒。返回原始 `Vec<(OpToken,Result<Wake,WaitError>)>`，保留所有不匹配/关闭/错误 release/调度失败的结果供 Host 记录和修复；它不在 Actor worker 上阻塞等待内核 I/O。
+
+这层不会提交操作系统 I/O，不负责分配、释放仍在内核使用的缓冲区，也不隐式丢弃未确认结果。确认事件的原 NativeIo 回调 pin 保留到处理完成并交接等待表的 CodeImage 引用；未注册/错误版本的 ACK 仍作为显式错误报告。
+
 ## 尚未完成
 
 1. `.cer await` → Actor 递归 Typed MIR 的 `Await/Resume` 指令和参数恢复绑定。
