@@ -27,7 +27,7 @@ let delivery = waits.take_ready(ticket);
 - 同一个 Source 在消费完成事件前只能有一个注册。重复完成、超时、取消或 RPC 回包采用先到先得的终结竞争规则；已经产生事件的等待不会再次入队。
 - 等待注册及完成事件在短锁内确定状态，**Scheduler 的 enqueue 在锁外调用**。若 Scheduler 停止或拒绝任务，事件保留在 Ready 状态，可通过 `retry_wake` 重试或手动 `take_ready` 消费。
 - 带截止时间的等待由最小堆驱动 `expire_due(now,limit)`；每个 Host poll turn 最多处理 limit 条，过期但已完成的堆节点忽略。大量长期过期节点通过有界比例触发重建，不随重复注册无限累积。
-- 等待表容量限制为 1–65,536；RPC 完成载荷最多 1 MiB。达到上限时背压，不能驱逐未完成等待。
+- 等待表容量限制为 1–65,536；单条 RPC 完成载荷最多 1 MiB。**同时限制全部尚未领取的 RPC 结果缓存总字节数**：默认 8 MiB，可通过 `WaitRegistry::with_reply_budget` 调整，最高 64 MiB。达到上限时返回 `WaitError::BufferFull`，该票据仍处于 Pending，调用者可在内存释放后重新提交结果；不会隐式驱逐其他未完成等待。成功 `take_ready` 会准确回收全局字节计数。
 - `WaitRegistry::close` 拒绝新注册，将尚未完成的等待唤醒为 Cancelled，但不覆盖已提交的结果。
 - 事件唤醒只负责将可运行任务交给调度器；**任务必须在注册前处于暂停、未入队状态**，不能同时由其他路径将同一 Runnable 排入调度队列。该层尚未实现解释执行器的 `await` 操作码与自动绑定。
 
