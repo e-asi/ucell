@@ -142,6 +142,34 @@ mod tests{
     }
 
     #[test]
+    fn reply_can_be_admitted_after_earlier_ready_bytes_are_consumed(){
+        let mut scheduler=Scheduler::new(1,2);
+        let waits=Arc::new(WaitRegistry::with_reply_budget(
+            scheduler.handle(),2,3).unwrap());
+        let queue=RetainedReplyQueue::new(2,10).unwrap();
+        let first=receipt(&waits,100,vec![1,2,3]);
+        let first_ticket=first.ticket();
+        let second=receipt(&waits,101,vec![4,5]);
+        let second_ticket=second.ticket();
+        assert_eq!(first.try_deliver().ok(),Some(Wake::Scheduled));
+        let (error,second)=match second.try_deliver(){
+            Err(failure)=>failure,Ok(_)=>panic!("second reply must be backpressured"),
+        };
+        assert_eq!(error,WaitError::BufferFull);
+        queue.try_store(second).unwrap_or_else(|_|panic!());
+        assert_eq!(queue.stats().bytes,2);
+        assert!(matches!(waits.take_ready(first_ticket),
+            Some(delivery) if delivery.event==crate::wait_registry::WaitEvent::Rpc(vec![1,2,3])));
+        assert_eq!(queue.try_deliver_oldest().and_then(Result::ok),
+            Some(Wake::Scheduled));
+        assert!(matches!(waits.take_ready(second_ticket),
+            Some(delivery) if delivery.event==crate::wait_registry::WaitEvent::Rpc(vec![4,5])));
+        assert_eq!(queue.stats().entries,0);
+        assert_eq!(waits.stats().reply_bytes,0);
+        scheduler.shutdown();
+    }
+
+    #[test]
     fn explicit_stale_drain_never_disposes_reply_implicitly(){
         let mut scheduler=Scheduler::new(1,2);
         let waits=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
