@@ -220,15 +220,15 @@ impl WaitRegistry{
   if data.len()>MAX_RPC_BYTES{
    return Err((WaitError::PayloadTooLarge,data));
   }
-  let ticket=match self.ticket_for(WaitSource::Rpc(id)){
-   Ok(ticket)=>ticket,
-   Err(error)=>return Err((error,data)),
-  };
-  // Commit the deadline decision and the original reply under ONE lock.
-  // A slow expiry sweep must never let an already-expired RPC win.
+  // Resolve the correlation and commit the reply under the SAME lock.
+  // Resolving a ticket under a separate lock can race with removal and
+  // re-registration of the same source, even when the old ticket was valid.
   let mut payload=Some(data);
-  let expired={
+  let (ticket,expired)={
    let mut state=lock(&self.state);
+   let Some(&ticket)=state.sources.get(&WaitSource::Rpc(id)) else{
+    return Err((WaitError::UnknownSource,payload.take().unwrap()));
+   };
    let Some(existing)=state.entries.get(&ticket) else{
     return Err((WaitError::UnknownTicket,payload.take().unwrap()));
    };
@@ -250,7 +250,8 @@ impl WaitRegistry{
      .phase=Phase::Ready{event:WaitEvent::Rpc(payload.take().unwrap()),notified:false};
     state.reply_bytes=updated;
     false
-   }
+   };
+   (ticket,expired)
   };
   if expired{
    // Keep the rejected payload owned by the caller. The wake event
@@ -582,6 +583,29 @@ mod tests{
   assert_eq!(registry.stats().registered,0);
   scheduler.shutdown();
  }
+ #[test]
+ fn reused_rpc_source_only_delivers_to_current_registration(){
+  let mut scheduler=Scheduler::new(1,2);
+  let registry=WaitRegistry::new(scheduler.handle(),2).unwrap();
+  let job=CountJob::new();
+  let source=WaitSource::Rpc(0x12345);
+  let previous=registry.register(source,image(),job.clone(),None).unwrap();
+  assert_eq!(registry.cancel(previous),Ok(Wake::Scheduled));
+  wait_count(&job,1);
+  assert_eq!(registry.take_ready(previous).unwrap().event,
+   WaitEvent::Cancelled);
+  let current=registry.register(source,image(),job.clone(),None).unwrap();
+  assert_ne!(previous,current);
+  assert_eq!(registry.try_complete_rpc_owned(0x12345,vec![4,5]),
+   Ok(Wake::Scheduled));
+  wait_count(&job,2);
+  assert_eq!(registry.take_ready(current).unwrap().event,
+   WaitEvent::Rpc(vec![4,5]));
+  assert!(registry.take_ready(previous).is_none());
+  assert_eq!(registry.stats().registered,0);
+  scheduler.shutdown();
+ }
+
  #[test]
  fn rpc_effect_claim_is_exactly_once_and_scoped_to_pending_ticket(){
   let mut scheduler=Scheduler::new(1,2);
