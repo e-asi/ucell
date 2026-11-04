@@ -222,23 +222,39 @@ impl WaitRegistry{
    Ok(ticket)=>ticket,
    Err(error)=>return Err((error,data)),
   };
-  {
+  // Commit the deadline decision and the original reply under ONE lock.
+  // A slow expiry sweep must never let an already-expired RPC win.
+  let mut payload=Some(data);
+  let expired={
    let mut state=lock(&self.state);
    let Some(existing)=state.entries.get(&ticket) else{
-    return Err((WaitError::UnknownTicket,data));
+    return Err((WaitError::UnknownTicket,payload.take().unwrap()));
    };
    if !matches!(&existing.phase,Phase::Pending){
-    return Err((WaitError::AlreadySignalled,data));
+    return Err((WaitError::AlreadySignalled,payload.take().unwrap()));
    }
-   let Some(updated)=state.reply_bytes.checked_add(data.len()) else{
-    return Err((WaitError::BufferFull,data));
-   };
-   if updated>self.reply_budget{
-    return Err((WaitError::BufferFull,data));
+   if existing.deadline.is_some_and(|deadline| Instant::now()>=deadline){
+    state.entries.get_mut(&ticket).expect("registered RPC wait")
+     .phase=Phase::Ready{event:WaitEvent::Deadline,notified:false};
+    true
+   }else{
+    let Some(updated)=state.reply_bytes.checked_add(data.len()) else{
+     return Err((WaitError::BufferFull,payload.take().unwrap()));
+    };
+    if updated>self.reply_budget{
+     return Err((WaitError::BufferFull,data));
+    }
+    state.entries.get_mut(&ticket).expect("registered RPC wait")
+     .phase=Phase::Ready{event:WaitEvent::Rpc(payload.take().unwrap()),notified:false};
+    state.reply_bytes=updated;
+    false
    }
-   state.entries.get_mut(&ticket).expect("registered RPC wait")
-    .phase=Phase::Ready{event:WaitEvent::Rpc(data),notified:false};
-   state.reply_bytes=updated;
+  };
+  if expired{
+   // Keep the rejected payload owned by the caller. The wake event
+   // remains in Ready even if the scheduler is closed (retry_wake).
+   let _=self.schedule(ticket);
+   return Err((WaitError::AlreadySignalled,payload.take().unwrap()));
   }
   // The reply is committed to the registry: its bytes are now owned
   // by the ready event, even if another consumer has taken it before
@@ -538,6 +554,24 @@ mod tests{
   assert_eq!(registry.stats().registered,0);
   scheduler.shutdown();
  }
+ #[test]
+ fn late_rpc_is_rejected_even_before_deadline_heap_sweep(){
+  let mut scheduler=Scheduler::new(1,2);
+  let registry=WaitRegistry::new(scheduler.handle(),2).unwrap();
+  let job=CountJob::new();
+  let deadline=Instant::now();
+  let ticket=registry.register(WaitSource::Rpc(500),image(),
+   job.clone(),Some(deadline)).unwrap();
+  let reply=vec![42;64];
+  assert_eq!(registry.try_complete_rpc_owned(500,reply.clone()),
+   Err((WaitError::AlreadySignalled,reply)));
+  wait_count(&job,1);
+  assert_eq!(registry.take_ready(ticket).unwrap().event,WaitEvent::Deadline);
+  assert_eq!(registry.stats().reply_bytes,0);
+  assert_eq!(registry.expire_due(Instant::now(),2),0);
+  scheduler.shutdown();
+ }
+
  #[test]
  fn owned_rpc_completion_returns_original_bytes_on_aggregate_backpressure(){
   let mut scheduler=Scheduler::new(1,2);
