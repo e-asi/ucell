@@ -16,3 +16,24 @@ This protects only code pointers registered via these APIs. Arbitrary
 native pointers or untracked FFI callbacks still violate the native
 Guest contract; complete no-UAF verification remains a P0 gate.
 No intermediate code execution or tests have been performed.
+
+
+## Trusted loader staging and path identity (source-only)
+
+`ucell-loader::NativeCode::open_trusted` now streams SHA-256 through a
+fixed 64-KiB buffer and validates the supplied image path **before**
+canonicalization. A direct file symlink and directory are rejected; the
+canonical resolved object is rechecked as a regular file.
+
+Security boundary: these checks do **not** make an attacker-writable path safe.
+A parent-directory symlink, filesystem replacement between metadata/hash/load,
+or native dependency/DLL search manipulation still breaks the precondition.
+The release publisher MUST extract a verified signed ARB to a private
+immutable version-specific cache, authenticate its native dependency closure,
+and prevent modification/reuse during all live CodeImage pins. The loader
+must not be used to execute untrusted native objects within the host process.
+
+Source regression fixtures cover empty/multi-chunk hash inputs, modified bytes
+with unchanged length, missing paths, directories, and direct symlink inputs
+(on Unix). As with the current development phase, compilation and execution
+of these tests is pending and **not** an acceptance claim.
