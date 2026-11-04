@@ -15,6 +15,7 @@ ucell-mailbox = { path = "../ucell-mailbox" }
 ucell-io = { path = "../ucell-io" }
 ucell-coro = { path = "../ucell-coro" }
 ucell-async-vm = { path = "../ucell-async-vm" }
+ucell-effects-executor = { path = "../ucell-effects-executor" }
 ucellc-continuation = { path = "../ucellc-continuation" }
 ucell-wire = { path = "../ucell-wire" }
 sha2 = "0.10"
