@@ -81,6 +81,11 @@ impl WaitRegistry{
    deadlines:BinaryHeap::new(),reply_bytes:0,closed:false,
   })})
  }
+ /// Schedule the initial slice using the SAME scheduler as subsequent
+ /// wakeups. The caller must provide its own single-admission token.
+ pub fn enqueue_initial(&self,task:Arc<dyn Runnable>)->bool{
+  self.scheduler.enqueue(task)
+ }
  pub fn register(
   &self,source:WaitSource,code:Arc<CodeImage>,
   runnable:Arc<dyn Runnable>,deadline:Option<Instant>
