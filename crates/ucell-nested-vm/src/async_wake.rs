@@ -29,6 +29,20 @@ pub struct PendingEffect{
  pub correlation_id:u128,
  pub ticket:WaitTicket,
 }
+impl PendingEffect{
+ /// The Host must successfully pass this gate immediately before its
+ /// first transport submission. Repeated attempts and expired/cancelled
+ /// tickets are rejected. A true result does NOT imply remote execution.
+ pub fn begin_submission(&self,registry:&WaitRegistry)->bool{
+  registry.begin_rpc_effect_submission(self.ticket,self.correlation_id)
+ }
+ /// Abandon an intent that has not yet entered transport submission.
+ /// Returns false if another thread started submission or if the wait
+ /// has already been completed, cancelled or removed.
+ pub fn cancel_before_submission(&self,registry:&WaitRegistry)->bool{
+  registry.cancel_unsubmitted_rpc_effect(self.ticket,self.correlation_id)
+ }
+}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum AsyncWakeError{
  InvalidNamespace,InvalidTimeout,WrongCodeImage,
@@ -423,6 +437,42 @@ mod tests{
    thread::yield_now();
   }
  }
+ #[test]
+ fn handed_off_source_effect_honors_pre_submission_cancellation(){
+  let mut scheduler=Scheduler::new(1,2);
+  let waits=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
+  let task=AsyncWakeTask::new(&waits,code(),plan(
+   "async fn q()->i64{let n:i64=await fetch();return n;}"
+  ),1,vec![],196,Duration::from_secs(30)).unwrap();
+  task.start().unwrap();
+  let effect=next(&task);
+  assert!(effect.cancel_before_submission(&waits));
+  assert!(!effect.begin_submission(&waits));
+  assert_eq!(finished(&task),AsyncOutcome::Failed(AsyncWakeError::Cancelled));
+  assert_eq!(waits.stats().registered,0);
+  scheduler.shutdown();
+ }
+
+ #[test]
+ fn source_effect_submission_gate_cannot_be_reused(){
+  let mut scheduler=Scheduler::new(1,2);
+  let waits=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
+  let task=AsyncWakeTask::new(&waits,code(),plan(
+   "async fn q()->i64{let n:i64=await fetch();return n;}"
+  ),1,vec![],197,Duration::from_secs(30)).unwrap();
+  task.start().unwrap();
+  let effect=next(&task);
+  assert!(effect.begin_submission(&waits));
+  assert!(!effect.begin_submission(&waits));
+  assert!(!effect.cancel_before_submission(&waits));
+  assert_eq!(waits.try_complete_rpc_ticket_owned(
+   effect.ticket,effect.correlation_id,encode(&Value::I64(17)).unwrap()),
+   Ok(crate::wait_registry::Wake::Scheduled));
+  let AsyncOutcome::Complete(body)=finished(&task) else{panic!();};
+  assert_eq!(decode(&body).unwrap(),Value::I64(17));
+  scheduler.shutdown();
+ }
+
  #[test]
  fn source_effect_claim_is_unique_across_concurrent_consumers(){
   let mut scheduler=Scheduler::new(2,2);
