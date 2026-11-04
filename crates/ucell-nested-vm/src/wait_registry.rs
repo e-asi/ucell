@@ -46,10 +46,12 @@ pub struct WaitDelivery{
  pub code:Arc<CodeImage>,
 }
 enum Phase{Pending,Ready{event:WaitEvent,notified:bool}}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum RpcEffectPhase{Unclaimed,Claimed,Submitting}
 struct Registration{
  source:WaitSource,code:Arc<CodeImage>,
  runnable:Arc<dyn Runnable>,deadline:Option<Instant>,phase:Phase,
- rpc_dispatch_claimed:bool,
+ rpc_effect:RpcEffectPhase,
 }
 struct State{
  next:u64,
@@ -100,7 +102,7 @@ impl WaitRegistry{
   s.sources.insert(source,ticket);
   s.entries.insert(ticket,Registration{
    source,code,runnable,deadline,phase:Phase::Pending,
-   rpc_dispatch_claimed:false,
+   rpc_effect:RpcEffectPhase::Unclaimed,
   });
   if let Some(at)=deadline{s.deadlines.push(Reverse((at,ticket)));}
   if s.deadlines.len()>self.capacity.saturating_mul(4){
@@ -313,11 +315,47 @@ impl WaitRegistry{
   let Some(entry)=state.entries.get_mut(&ticket) else{return false;};
   if entry.source!=WaitSource::Rpc(id) ||
      !matches!(&entry.phase,Phase::Pending) ||
-     entry.rpc_dispatch_claimed ||
+     entry.rpc_effect!=RpcEffectPhase::Unclaimed ||
      entry.deadline.is_some_and(|at|Instant::now()>=at){
    return false;
   }
-  entry.rpc_dispatch_claimed=true;
+  entry.rpc_effect=RpcEffectPhase::Claimed;
+  true
+ }
+ /// Begin transport submission for a previously handed-off RPC intent.
+ /// This is the last registry-side admission gate before the Host attempts
+ /// a write; only the exact Claimed ticket can enter Submitting once.
+ /// The Host must call it immediately before initiating I/O, and treat an
+ /// accepted submission as potentially externally executed even if a
+ /// later cancellation wins or the transport reports an uncertain error.
+ pub fn begin_rpc_effect_submission(&self,ticket:WaitTicket,id:u128)->bool{
+  let mut state=lock(&self.state);
+  let Some(entry)=state.entries.get_mut(&ticket) else{return false;};
+  if entry.source!=WaitSource::Rpc(id) ||
+     !matches!(&entry.phase,Phase::Pending) ||
+     entry.rpc_effect!=RpcEffectPhase::Claimed ||
+     entry.deadline.is_some_and(|at|Instant::now()>=at){
+   return false;
+  }
+  entry.rpc_effect=RpcEffectPhase::Submitting;
+  true
+ }
+ /// Cancel an intent that was handed off but has NOT entered transport
+ /// submission. Claims and cancellation share the registry mutex, so
+ /// exactly one transition wins. The caller must discard the unsent intent.
+ /// Once Submitting, this returns false: remote execution is uncertain.
+ pub fn cancel_unsubmitted_rpc_effect(&self,ticket:WaitTicket,id:u128)->bool{
+  {
+   let mut state=lock(&self.state);
+   let Some(entry)=state.entries.get_mut(&ticket) else{return false;};
+   if entry.source!=WaitSource::Rpc(id) ||
+      !matches!(&entry.phase,Phase::Pending) ||
+      entry.rpc_effect!=RpcEffectPhase::Claimed{
+    return false;
+   }
+   entry.phase=Phase::Ready{event:WaitEvent::Cancelled,notified:false};
+  }
+  let _=self.schedule(ticket);
   true
  }
  /// Query whether a ticket is still eligible for first effect
@@ -646,6 +684,49 @@ mod tests{
    WaitEvent::Rpc(vec![4,5]));
   assert!(registry.take_ready(previous).is_none());
   assert_eq!(registry.stats().registered,0);
+  scheduler.shutdown();
+ }
+
+ #[test]
+ fn rpc_submission_gate_is_one_shot_and_cancel_before_submission_wins(){
+  let mut scheduler=Scheduler::new(1,2);
+  let registry=WaitRegistry::new(scheduler.handle(),2).unwrap();
+  let job=CountJob::new();
+  let first=registry.register(WaitSource::Rpc(3001),image(),job.clone(),None)
+   .unwrap();
+  assert!(!registry.begin_rpc_effect_submission(first,3001));
+  assert!(registry.claim_rpc_effect(first,3001));
+  assert!(!registry.begin_rpc_effect_submission(first,3002));
+  assert!(registry.cancel_unsubmitted_rpc_effect(first,3001));
+  assert!(!registry.begin_rpc_effect_submission(first,3001));
+  wait_count(&job,1);
+  assert_eq!(registry.take_ready(first).unwrap().event,WaitEvent::Cancelled);
+
+  let second=registry.register(WaitSource::Rpc(3002),image(),job.clone(),None)
+   .unwrap();
+  assert!(registry.claim_rpc_effect(second,3002));
+  assert!(registry.begin_rpc_effect_submission(second,3002));
+  assert!(!registry.begin_rpc_effect_submission(second,3002));
+  assert!(!registry.cancel_unsubmitted_rpc_effect(second,3002));
+  assert_eq!(registry.complete_rpc(3002,vec![2]),Ok(Wake::Scheduled));
+  wait_count(&job,2);
+  assert_eq!(registry.take_ready(second).unwrap().event,WaitEvent::Rpc(vec![2]));
+  scheduler.shutdown();
+ }
+
+ #[test]
+ fn deadline_prevents_submission_after_handoff_without_timer_sweep(){
+  let mut scheduler=Scheduler::new(1,1);
+  let registry=WaitRegistry::new(scheduler.handle(),1).unwrap();
+  let job=CountJob::new();
+  let ticket=registry.register(WaitSource::Rpc(3003),image(),job.clone(),
+   Some(Instant::now()+Duration::from_millis(10))).unwrap();
+  assert!(registry.claim_rpc_effect(ticket,3003));
+  thread::sleep(Duration::from_millis(20));
+  assert!(!registry.begin_rpc_effect_submission(ticket,3003));
+  assert_eq!(registry.expire_due(Instant::now(),1),1);
+  wait_count(&job,1);
+  assert_eq!(registry.take_ready(ticket).unwrap().event,WaitEvent::Deadline);
   scheduler.shutdown();
  }
 
