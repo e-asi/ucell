@@ -2,6 +2,7 @@
 //! the verified PlanMachine, and the event-driven Actor wait registry.
 //! A waiter consumes no worker thread. A reply resumes the exact Frame
 //! instead of replaying source code before the await expression.
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool,Ordering};
 use std::sync::{Arc,Mutex,MutexGuard,Weak};
 use std::time::{Duration,Instant};
@@ -10,7 +11,7 @@ use ucell_code_lifetime::CodeImage;
 use ucell_coro::{Event,Frame,ResumeError,Step};
 use ucell_scheduler::Runnable;
 use ucellc_continuation::ContinuationPlan;
-use ucell_schema::Value;
+use ucell_schema::{Value,encode,decode};
 use crate::wait_registry::{
  WaitDelivery,WaitError,WaitEvent,WaitRegistry,WaitSource,WaitTicket,
 };
@@ -19,6 +20,7 @@ fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
  m.lock().unwrap_or_else(|e|e.into_inner())
 }
 const MAX_SLICE:u32=16_384;
+const CHECKPOINT_ENVELOPE:u64=1;
 
 /// Owned effect intent. The caller must submit it only once.
 pub struct PendingEffect{
@@ -90,8 +92,21 @@ impl AsyncWakeTask{
  /// DuplicateSource, preventing two jobs from owning the same reply ID.
  pub fn snapshot_waiting(&self)->Option<Vec<u8>>{
   let state=lock(&self.state);
-  if state.finished||state.awaiting.is_none(){return None;}
-  self.frame.checkpoint_waiting()
+  if state.finished{return None;}
+  let awaiting=state.awaiting?;
+  let inner=self.frame.checkpoint_waiting()?;
+  let code=self.frame.code_image();
+  // The canonical envelope binds the serialized PlanMachine snapshot
+  // to the original Actor namespace, release and pending correlation.
+  // It is not a signed release authorization by itself.
+  encode(&Value::Record(BTreeMap::from([
+   (1,Value::U64(CHECKPOINT_ENVELOPE)),
+   (2,Value::U64(code.version)),
+   (3,Value::Bytes(code.release_id.to_vec())),
+   (4,Value::U64(self.namespace)),
+   (5,Value::U64(awaiting.request_id)),
+   (6,Value::Bytes(inner)),
+  ]))).ok()
  }
  /// Reattach a previous WAITING PlanMachine after an explicit
  /// recovery decision. The caller supplies the original CodeImage
@@ -113,11 +128,35 @@ impl AsyncWakeTask{
   if code.version!=original_version||code.release_id!=original_release{
    return Err(AsyncWakeError::WrongCodeImage);
   }
-  let (machine,outbox)=PlanMachine::restore(plan,checkpoint)
+  // Verify the outer source/release/namespace binding BEFORE
+  // asking PlanMachine to deserialize or allocate any frame values.
+  let envelope=decode(checkpoint)
+   .map_err(|e|AsyncWakeError::Plan(format!(
+    "invalid async recovery envelope: {e:?}"
+   )))?;
+  let Value::Record(fields)=envelope else{
+   return Err(AsyncWakeError::Plan("recovery envelope must be a record".into()));
+  };
+  if fields.len()!=6||
+     fields.get(&1)!=Some(&Value::U64(CHECKPOINT_ENVELOPE))||
+     fields.get(&2)!=Some(&Value::U64(original_version))||
+     fields.get(&3)!=Some(&Value::Bytes(original_release.to_vec()))||
+     fields.get(&4)!=Some(&Value::U64(namespace)){
+   return Err(AsyncWakeError::WrongCodeImage);
+  }
+  let request_id=match fields.get(&5){
+   Some(Value::U64(id)) if *id!=0=>*id,
+   _=>return Err(AsyncWakeError::Plan("invalid pending request ID".into())),
+  };
+  let payload=match fields.get(&6){
+   Some(Value::Bytes(bytes))=>bytes,
+   _=>return Err(AsyncWakeError::Plan("missing canonical async frame".into())),
+  };
+  let (machine,outbox)=PlanMachine::restore(plan,payload)
    .map_err(AsyncWakeError::Plan)?;
-  let request_id=machine.pending_request_id().ok_or_else(||
-   AsyncWakeError::Plan("checkpoint does not contain an awaited RPC".into())
-  )?;
+  if machine.pending_request_id()!=Some(request_id){
+   return Err(AsyncWakeError::RequestMismatch);
+  }
   let frame=Frame::from_waiting(code,machine,request_id)
    .map_err(AsyncWakeError::Frame)?;
   let task=Arc::new_cyclic(|weak|Self{
