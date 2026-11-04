@@ -15,6 +15,8 @@ use ucell_scheduler::{Runnable,SchedulerHandle};
 
 const MAX_CAPACITY:usize=65_536;
 const MAX_RPC_BYTES:usize=1024*1024;
+const DEFAULT_READY_BYTES:usize=8*1024*1024;
+const MAX_READY_BYTES:usize=64*1024*1024;
 fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
  m.lock().unwrap_or_else(|e|e.into_inner())
 }
@@ -28,7 +30,7 @@ pub enum WaitEvent{Io(IoResult),Rpc(Vec<u8>),Timer,Deadline,Cancelled}
 pub enum WaitError{
  InvalidCapacity,Full,Closed,DuplicateSource,UnknownSource,
  UnknownTicket,AlreadySignalled,PayloadTooLarge,SequenceExhausted,
- WrongImage,CallbackFailed,
+ WrongImage,CallbackFailed,BufferFull,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Wake{Scheduled,Deferred}
@@ -36,6 +38,7 @@ pub enum Wake{Scheduled,Deferred}
 pub struct WaitStats{
  pub registered:usize,pub pending:usize,pub ready:usize,
  pub deadline_entries:usize,pub closed:bool,
+ pub reply_bytes:usize,pub reply_budget:usize,
 }
 pub struct WaitDelivery{
  pub ticket:WaitTicket,pub source:WaitSource,pub event:WaitEvent,
@@ -52,17 +55,30 @@ struct State{
  entries:HashMap<WaitTicket,Registration>,
  sources:HashMap<WaitSource,WaitTicket>,
  deadlines:BinaryHeap<Reverse<(Instant,WaitTicket)>>,
+ reply_bytes:usize,
  closed:bool,
 }
 pub struct WaitRegistry{
- scheduler:SchedulerHandle,capacity:usize,state:Mutex<State>,
+ scheduler:SchedulerHandle,capacity:usize,
+ reply_budget:usize,state:Mutex<State>,
 }
 impl WaitRegistry{
  pub fn new(scheduler:SchedulerHandle,capacity:usize)->Result<Self,WaitError>{
-  if capacity==0||capacity>MAX_CAPACITY{return Err(WaitError::InvalidCapacity);}
-  Ok(Self{scheduler,capacity,state:Mutex::new(State{
+  Self::with_reply_budget(scheduler,capacity,DEFAULT_READY_BYTES)
+ }
+ /// The aggregate cap covers ALL retained RPC completions, not only
+ /// individual payloads. A task that has not consumed its completion
+ /// cannot grow an unbounded backlog of large immutable replies.
+ pub fn with_reply_budget(
+  scheduler:SchedulerHandle,capacity:usize,reply_budget:usize
+ )->Result<Self,WaitError>{
+  if capacity==0||capacity>MAX_CAPACITY||
+     reply_budget==0||reply_budget>MAX_READY_BYTES{
+   return Err(WaitError::InvalidCapacity);
+  }
+  Ok(Self{scheduler,capacity,reply_budget,state:Mutex::new(State{
    next:1,entries:HashMap::new(),sources:HashMap::new(),
-   deadlines:BinaryHeap::new(),closed:false,
+   deadlines:BinaryHeap::new(),reply_bytes:0,closed:false,
   })})
  }
  pub fn register(
@@ -124,7 +140,14 @@ impl WaitRegistry{
    if !matches!(&e.phase,Phase::Pending){
     return Err(WaitError::AlreadySignalled);
    }
+   let incoming=match &event{
+    WaitEvent::Rpc(data)=>data.len(),_=>0,
+   };
+   let updated=s.reply_bytes.checked_add(incoming)
+    .ok_or(WaitError::BufferFull)?;
+   if updated>self.reply_budget{return Err(WaitError::BufferFull);}
    e.phase=Phase::Ready{event,notified:false};
+   s.reply_bytes=updated;
   }
   self.schedule(ticket)
  }
@@ -211,6 +234,9 @@ impl WaitRegistry{
    }
    let entry=s.entries.remove(&ticket)?;
    s.sources.remove(&entry.source);
+   if let Phase::Ready{event:WaitEvent::Rpc(data),..}=&entry.phase{
+    s.reply_bytes-=data.len();
+   }
    entry
   };
   let Registration{source,code,phase,..}=entry;
@@ -241,6 +267,7 @@ impl WaitRegistry{
   WaitStats{
    registered:s.entries.len(),pending,ready:s.entries.len()-pending,
    deadline_entries:s.deadlines.len(),closed:s.closed,
+   reply_bytes:s.reply_bytes,reply_budget:self.reply_budget,
   }
  }
 }
