@@ -238,11 +238,11 @@ impl WaitRegistry{
      .phase=Phase::Ready{event:WaitEvent::Deadline,notified:false};
     true
    }else{
-    let Some(updated)=state.reply_bytes.checked_add(data.len()) else{
+    let Some(updated)=state.reply_bytes.checked_add(payload.as_ref().unwrap().len()) else{
      return Err((WaitError::BufferFull,payload.take().unwrap()));
     };
     if updated>self.reply_budget{
-     return Err((WaitError::BufferFull,data));
+     return Err((WaitError::BufferFull,payload.take().unwrap()));
     }
     state.entries.get_mut(&ticket).expect("registered RPC wait")
      .phase=Phase::Ready{event:WaitEvent::Rpc(payload.take().unwrap()),notified:false};
