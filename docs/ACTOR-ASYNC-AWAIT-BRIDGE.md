@@ -137,3 +137,35 @@ New source tests cover cancel-before-send, one-shot begin, wrong ticket/ID,
 deadline rejection without an expiry sweep, and response after submission.
 The source-level demo executes the same gate before each simulated reply.
 All tests remain unexecuted under the current source-only milestone.
+
+
+## Bounded Host effect execution bridge (source-only, 2026-11-04)
+
+`ucell-nested-vm::async_effect_executor::try_submit_source_effect`
+connects an already-claimed `PendingEffect` to
+`ucell-effects-executor::EffectHandle` rather than invoking a provider
+callback on a scheduler worker.
+
+The bounded worker invokes `PendingEffect::begin_submission`
+immediately before the provider callback. A source task cancelled or
+expired while waiting in the worker queue cannot start that callback.
+An owned `QueuedIntent` guard calls `cancel_before_submission` if
+the queue rejects or abandons the still-unsent closure. Provider
+panics request local wait cancellation and are rethrown for the pool's
+panic containment. They are NOT evidence that remote side effects
+never occurred.
+
+After provider return, the bridge routes result bytes through
+`try_complete_rpc_ticket_owned(ticket,correlation_id,bytes)`.
+The caller's `on_reply` callback receives the complete owned
+admission result, including rejected payload on backpressure. It
+must retain/reconcile an already-produced result, not invoke the
+provider a second time. The bridge does **not** persist rejected
+replies, authenticate a network peer, or provide durable idempotency.
+
+The `actor-async-wake-demo` now sends both source-level awaits
+through the real bounded Host worker pool (with local fake provider
+callbacks); no real network call is made. Source tests cover provider
+execution, pool-closed admission failure, and queued cancellation
+before worker pickup. Tests and demo remain unexecuted under this
+source-first milestone.
