@@ -217,6 +217,20 @@ impl WaitRegistry{
  pub fn try_complete_rpc_owned(
   &self,id:u128,data:Vec<u8>
  )->Result<Wake,(WaitError,Vec<u8>)>{
+  self.complete_rpc_checked(None,id,data)
+ }
+ /// For sources whose Host retained the original WaitTicket, require
+ /// BOTH the correlation ID and the exact registration generation.
+ /// This prevents a delayed completion from an older locally reused
+ /// correlation from satisfying a newly registered wait.
+ pub fn try_complete_rpc_ticket_owned(
+  &self,ticket:WaitTicket,id:u128,data:Vec<u8>
+ )->Result<Wake,(WaitError,Vec<u8>)>{
+  self.complete_rpc_checked(Some(ticket),id,data)
+ }
+ fn complete_rpc_checked(
+  &self,expected_ticket:Option<WaitTicket>,id:u128,data:Vec<u8>
+ )->Result<Wake,(WaitError,Vec<u8>)>{
   if data.len()>MAX_RPC_BYTES{
    return Err((WaitError::PayloadTooLarge,data));
   }
@@ -229,6 +243,9 @@ impl WaitRegistry{
    let Some(&ticket)=state.sources.get(&WaitSource::Rpc(id)) else{
     return Err((WaitError::UnknownSource,payload.take().unwrap()));
    };
+   if expected_ticket.is_some_and(|expected|expected!=ticket){
+    return Err((WaitError::UnknownTicket,payload.take().unwrap()));
+   }
    let Some(existing)=state.entries.get(&ticket) else{
     return Err((WaitError::UnknownTicket,payload.take().unwrap()));
    };
@@ -583,6 +600,32 @@ mod tests{
   assert_eq!(registry.stats().registered,0);
   scheduler.shutdown();
  }
+ #[test]
+ fn ticket_bound_rpc_reply_rejects_old_generation_without_consuming_bytes(){
+  let mut scheduler=Scheduler::new(1,2);
+  let registry=WaitRegistry::new(scheduler.handle(),2).unwrap();
+  let job=CountJob::new();
+  let old=registry.register(WaitSource::Rpc(0x55),image(),job.clone(),None)
+   .unwrap();
+  registry.cancel(old).unwrap();
+  wait_count(&job,1);
+  registry.take_ready(old).unwrap();
+  let current=registry.register(WaitSource::Rpc(0x55),image(),
+   job.clone(),None).unwrap();
+  let payload=vec![8,9,10];
+  assert_eq!(registry.try_complete_rpc_ticket_owned(old,0x55,payload.clone()),
+   Err((WaitError::UnknownTicket,payload.clone())));
+  assert!(registry.is_pending(current));
+  assert_eq!(registry.stats().reply_bytes,0);
+  assert_eq!(registry.try_complete_rpc_ticket_owned(current,0x56,payload.clone()),
+   Err((WaitError::UnknownSource,payload.clone())));
+  assert_eq!(registry.try_complete_rpc_ticket_owned(current,0x55,payload.clone()),
+   Ok(Wake::Scheduled));
+  wait_count(&job,2);
+  assert_eq!(registry.take_ready(current).unwrap().event,WaitEvent::Rpc(payload));
+  scheduler.shutdown();
+ }
+
  #[test]
  fn reused_rpc_source_only_delivers_to_current_registration(){
   let mut scheduler=Scheduler::new(1,2);
