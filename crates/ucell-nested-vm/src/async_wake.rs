@@ -92,7 +92,9 @@ impl AsyncWakeTask{
  /// DuplicateSource, preventing two jobs from owning the same reply ID.
  pub fn snapshot_waiting(&self)->Option<Vec<u8>>{
   let state=lock(&self.state);
-  if state.finished{return None;}
+  // A snapshot must not strand an effect still held in this task's
+  // local outbox. Recovery deliberately never reissues it.
+  if state.finished||state.effect.is_some(){return None;}
   let awaiting=state.awaiting?;
   let inner=self.frame.checkpoint_waiting()?;
   let code=self.frame.code_image();
@@ -197,6 +199,14 @@ impl AsyncWakeTask{
  pub fn take_effect(&self)->Option<PendingEffect>{
   let mut s=lock(&self.state);
   if s.finished||self.cancel_requested.load(Ordering::Acquire){
+   return None;
+  }
+  // If timeout, cancellation or an early callback already won,
+  // a late outbox consumer must not start the effect afterward.
+  let Some(wait)=s.awaiting else{return None;};
+  let Some(registry)=self.registry.upgrade() else{return None;};
+  if !registry.is_pending(wait.ticket){
+   s.effect=None;
    return None;
   }
   s.effect.take()
