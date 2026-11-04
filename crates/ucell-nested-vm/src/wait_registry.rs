@@ -539,6 +539,36 @@ mod tests{
   scheduler.shutdown();
  }
  #[test]
+ fn owned_rpc_completion_returns_original_bytes_on_aggregate_backpressure(){
+  let mut scheduler=Scheduler::new(1,2);
+  let registry=WaitRegistry::with_reply_budget(
+   scheduler.handle(),2,128
+  ).unwrap();
+  let first=CountJob::new();let second=CountJob::new();
+  let a=registry.register(WaitSource::Rpc(1),image(),first.clone(),None)
+   .unwrap();
+  let b=registry.register(WaitSource::Rpc(2),image(),second.clone(),None)
+   .unwrap();
+  assert_eq!(registry.try_complete_rpc_owned(1,vec![3;100]),
+   Ok(Wake::Scheduled));
+  let original=vec![7;64];
+  let (error,returned)=registry.try_complete_rpc_owned(2,original.clone())
+   .unwrap_err();
+  assert_eq!(error,WaitError::BufferFull);
+  assert_eq!(returned,original);
+  assert!(registry.is_pending(b));
+  wait_count(&first,1);
+  registry.take_ready(a).unwrap();
+  assert_eq!(registry.stats().reply_bytes,0);
+  assert_eq!(registry.try_complete_rpc_owned(2,returned),
+   Ok(Wake::Scheduled));
+  wait_count(&second,1);
+  assert_eq!(registry.take_ready(b).unwrap().event,
+   WaitEvent::Rpc(vec![7;64]));
+  assert_eq!(registry.stats().reply_bytes,0);
+  scheduler.shutdown();
+ }
+ #[test]
  fn reactor_drains_confirmed_tokens_in_bounded_turns_without_blocking_actor(){
   use ucell_io::OperationTable;
   use ucell_lifecycle::{ResidencyRegistry,RetainReason};
