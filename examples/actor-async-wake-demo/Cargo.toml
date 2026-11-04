@@ -11,3 +11,4 @@ ucell-code-lifetime = { path = "../../crates/ucell-code-lifetime" }
 ucell-schema = { path = "../../crates/ucell-schema" }
 ucellc-parser = { path = "../../crates/ucellc-parser" }
 ucellc-continuation = { path = "../../crates/ucellc-continuation" }
+ucell-effects-executor = { path = "../../crates/ucell-effects-executor" }
