@@ -103,3 +103,37 @@ protocol or proof that a network peer supplied a legitimate response.
 
 No Cargo compilation, test execution, actual network traffic or LLVM
 verification was performed for this source change.
+
+
+## RPC intent handoff / transport submission gate (source-only, 2026-11-04)
+
+The WaitRegistry now tracks source-level RPC intent as
+`Unclaimed -> Claimed -> Submitting`, separately from the
+`Pending -> Ready` wait completion phase.
+
+- `AsyncWakeTask::take_effect()` makes the unique `Claimed` transition
+  and transfers the owned request to the Host.
+- `PendingEffect::begin_submission(&waits)` is the one-time
+  `Claimed -> Submitting` admission gate, verifying the exact wait ticket,
+  correlation ID, unexpired deadline and Pending state under one mutex.
+  A Host must invoke this directly before attempting its first transport
+  submission; if false it MUST NOT send the request.
+- `PendingEffect::cancel_before_submission(&waits)` atomically changes a
+  still-Claimed request into a Cancelled wake event and returns true.
+  After Submitting it returns false because external execution may be
+  uncertain. An ordinary task cancellation can still stop local continuation
+  execution but cannot revoke a committed network side effect.
+- `AsyncWakeTask` maps an explicit Cancel wake event to a terminal
+  `AsyncWakeError::Cancelled`.
+
+This tracks process-local *admission*, not delivery acknowledgement.
+A successful `begin_submission` cannot guarantee the bytes reached a
+peer, nor does it fence an arbitrary delay **after** the method returns
+and before a Host transport call. Full transport atomicity requires a
+Host-owned submission fence/queue plus an idempotent remote protocol.
+Never automatically resend a possibly submitted effect on restart.
+
+New source tests cover cancel-before-send, one-shot begin, wrong ticket/ID,
+deadline rejection without an expiry sweep, and response after submission.
+The source-level demo executes the same gate before each simulated reply.
+All tests remain unexecuted under the current source-only milestone.
