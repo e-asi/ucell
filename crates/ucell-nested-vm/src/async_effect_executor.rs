@@ -135,6 +135,38 @@ mod tests{
         scheduler.shutdown();
     }
     #[test]
+    fn cancelled_queued_intent_is_never_executed_after_worker_pickup(){
+        use std::sync::mpsc;
+        let mut scheduler=Scheduler::new(1,2);
+        let waits=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
+        let mut pool=EffectExecutor::new(1,2).unwrap();
+        let (entered_tx,entered_rx)=mpsc::sync_channel(1);
+        let (release_tx,release_rx)=mpsc::sync_channel(1);
+        pool.handle().try_submit(move||{
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        }).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let job=task(&waits,472);
+        job.start().unwrap();
+        let effect=claim(&job);
+        let called=Arc::new(AtomicBool::new(false));
+        let marker=Arc::clone(&called);
+        try_submit_source_effect(&pool.handle(),Arc::clone(&waits),effect,
+            move|_|{
+                marker.store(true,Ordering::Release);
+                encode(&Value::I64(123)).unwrap()
+            },|_|panic!("cancelled effect must not deliver a reply")).unwrap();
+        job.cancel();
+        release_tx.send(()).unwrap();
+        pool.shutdown();
+        assert_eq!(finished(&job),
+            AsyncOutcome::Failed(AsyncWakeError::Cancelled));
+        assert!(!called.load(Ordering::Acquire));
+        assert_eq!(waits.stats().registered,0);
+        scheduler.shutdown();
+    }
+    #[test]
     fn closed_pool_rejection_cancels_claimed_request_without_provider_call(){
         let mut scheduler=Scheduler::new(1,2);
         let waits=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
