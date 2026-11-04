@@ -155,6 +155,14 @@ impl AsyncWakeTask{
   let mut s=lock(&self.state);
   if s.finished{return false;}
   if self.cancel_requested.load(Ordering::Acquire){
+   // A cancelled waiting task may already have been scheduled by its
+   // ticket. Reclaim that exact ready entry before finishing; otherwise
+   // the registry would retain a strong Arc to a terminal task forever.
+   if let Some(wait)=s.awaiting.take(){
+    if let Some(registry)=self.registry.upgrade(){
+     let _=registry.take_ready(wait.ticket);
+    }
+   }
    let _=self.frame.resume(Event::Cancel,1);
    self.finish(&mut s,AsyncOutcome::Failed(AsyncWakeError::Cancelled));
    return false;
