@@ -7,7 +7,7 @@ use std::thread;
 use ucell_code_lifetime::CodeImage;
 use ucell_nested_vm::async_wake::{AsyncOutcome,AsyncWakeTask,PendingEffect};
 use ucell_nested_vm::wait_registry::{WaitRegistry,Wake};
-use ucell_nested_vm::async_effect_executor::try_submit_source_effect;
+use ucell_nested_vm::async_effect_executor::try_submit_source_effect_retained;
 use ucell_effects_executor::EffectExecutor;
 use ucell_scheduler::Scheduler;
 use ucell_schema::{decode,encode,Value};
@@ -44,24 +44,30 @@ fn main(){
  assert_eq!(fetched.request.arguments,vec![Value::I64(4)]);
  assert_eq!(fetched.correlation_id>>64,42);
  let first_id=fetched.correlation_id;
- try_submit_source_effect(&effects.handle(),Arc::clone(&waits),fetched,
+ try_submit_source_effect_retained(&effects.handle(),Arc::clone(&waits),fetched,
   |request|{
    assert_eq!(request.callee,"fetch");
    encode(&Value::I64(10)).unwrap()
   },
-  |result|assert_eq!(result,Ok(Wake::Scheduled))
+  |reply|match reply.try_deliver(){
+   Ok(wake)=>assert_eq!(wake,Wake::Scheduled),
+   Err((error,_retained))=>panic!("demo reply requires reconciliation: {error:?}"),
+  }
  ).expect("first effect admitted");
 
  let second=next_request(&task);
  assert_eq!(second.request.callee,"multiply");
  assert_eq!(second.request.arguments,vec![Value::I64(10)]);
  assert_ne!(second.correlation_id,first_id);
- try_submit_source_effect(&effects.handle(),Arc::clone(&waits),second,
+ try_submit_source_effect_retained(&effects.handle(),Arc::clone(&waits),second,
   |request|{
    assert_eq!(request.callee,"multiply");
    encode(&Value::I64(30)).unwrap()
   },
-  |result|assert_eq!(result,Ok(Wake::Scheduled))
+  |reply|match reply.try_deliver(){
+   Ok(wake)=>assert_eq!(wake,Wake::Scheduled),
+   Err((error,_retained))=>panic!("demo reply requires reconciliation: {error:?}"),
+  }
  ).expect("second effect admitted");
 
  let until=Instant::now()+Duration::from_secs(5);
