@@ -408,6 +408,92 @@ mod tests{
   scheduler.shutdown();
  }
  #[test]
+ fn confirmed_os_io_wake_preserves_callback_pin_until_dispatch(){
+  use ucell_io::OperationTable;
+  use ucell_lifecycle::{ResidencyRegistry,RetainReason};
+  let mut scheduler=Scheduler::new(1,2);
+  let code=image();
+  let registry=WaitRegistry::new(scheduler.handle(),2).unwrap();
+  let residency=ResidencyRegistry::new();
+  residency.register(Arc::clone(&code)).unwrap();
+  let operations=OperationTable::new(2);
+  let op=operations.begin_async_pinned(vec![1,2,3],
+   residency.pin([77;32],RetainReason::NativeIo).unwrap()).unwrap();
+  operations.arm_async(op).unwrap();
+  let job=CountJob::new();
+  let ticket=registry.register(WaitSource::Io(op),Arc::clone(&code),
+   job.clone(),None).unwrap();
+  assert!(residency.pins([77;32]).unwrap()>0);
+  // Safety: this source-only fixture models the final OS acknowledgement
+  // without submitting the buffer to a real kernel operation.
+  unsafe{operations.acknowledge_async(op,IoResult::Bytes(3)).unwrap();}
+  let (ack_op,ack)=operations.try_take_ready_async().unwrap();
+  assert_eq!(ack_op,op);
+  assert_eq!(ack.image_version(),77);
+  assert_eq!(ack.image_release_id(),[77;32]);
+  assert_eq!(registry.complete_confirmed_io(ack_op,ack),
+   Ok(Wake::Scheduled));
+  wait_count(&job,1);
+  assert_eq!(registry.take_ready(ticket).unwrap().event,
+   WaitEvent::Io(IoResult::Bytes(3)));
+  assert_eq!(residency.pins([77;32]).unwrap(),0);
+  scheduler.shutdown();
+ }
+ #[test]
+ fn cancelled_kernel_operation_never_turns_into_success_reply(){
+  use ucell_io::OperationTable;
+  use ucell_lifecycle::{ResidencyRegistry,RetainReason};
+  let mut scheduler=Scheduler::new(1,1);
+  let code=image();
+  let registry=WaitRegistry::new(scheduler.handle(),1).unwrap();
+  let residency=ResidencyRegistry::new();
+  residency.register(Arc::clone(&code)).unwrap();
+  let operations=OperationTable::new(1);
+  let op=operations.begin_async_pinned(vec![0;16],
+   residency.pin([77;32],RetainReason::NativeIo).unwrap()).unwrap();
+  operations.arm_async(op).unwrap();
+  let job=CountJob::new();
+  let ticket=registry.register(WaitSource::Io(op),code,job.clone(),None)
+   .unwrap();
+  assert!(operations.cancel(op).unwrap());
+  assert_eq!(operations.active(),1);
+  unsafe{operations.acknowledge_async(op,IoResult::Bytes(16)).unwrap();}
+  let (op,ack)=operations.try_take_ready_async().unwrap();
+  assert_eq!(registry.complete_confirmed_io(op,ack),Ok(Wake::Scheduled));
+  wait_count(&job,1);
+  assert_eq!(registry.take_ready(ticket).unwrap().event,WaitEvent::Cancelled);
+  assert_eq!(operations.active(),0);
+  scheduler.shutdown();
+ }
+ #[test]
+ fn confirmed_io_rejects_different_codeimage_release_without_consuming_wait(){
+  use ucell_io::OperationTable;
+  use ucell_lifecycle::{ResidencyRegistry,RetainReason};
+  let mut scheduler=Scheduler::new(1,1);
+  let registered=image();
+  let different=Arc::new(CodeImage::new(77,[78;32],1,()));
+  let registry=WaitRegistry::new(scheduler.handle(),1).unwrap();
+  let residency=ResidencyRegistry::new();
+  residency.register(Arc::clone(&registered)).unwrap();
+  let operations=OperationTable::new(1);
+  let op=operations.begin_async_pinned(vec![1],
+   residency.pin([77;32],RetainReason::NativeIo).unwrap()).unwrap();
+  operations.arm_async(op).unwrap();
+  let job=CountJob::new();
+  let ticket=registry.register(WaitSource::Io(op),different,job.clone(),None)
+   .unwrap();
+  unsafe{operations.acknowledge_async(op,IoResult::Bytes(1)).unwrap();}
+  let (_,ack)=operations.try_take_ready_async().unwrap();
+  assert_eq!(registry.complete_confirmed_io(op,ack),
+   Err(WaitError::WrongImage));
+  assert_eq!(registry.stats().pending,1);
+  assert_eq!(job.count(),0);
+  assert_eq!(registry.cancel(ticket),Ok(Wake::Scheduled));
+  wait_count(&job,1);
+  assert_eq!(registry.take_ready(ticket).unwrap().event,WaitEvent::Cancelled);
+  scheduler.shutdown();
+ }
+ #[test]
  fn rpc_payload_limit_is_enforced_before_signalling(){
   let mut scheduler=Scheduler::new(1,1);
   let registry=WaitRegistry::new(scheduler.handle(),1).unwrap();
