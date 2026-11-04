@@ -136,8 +136,8 @@ impl WaitRegistry{
  fn signal(&self,ticket:WaitTicket,event:WaitEvent)->Result<Wake,WaitError>{
   {
    let mut s=lock(&self.state);
-   let e=s.entries.get_mut(&ticket).ok_or(WaitError::UnknownTicket)?;
-   if !matches!(&e.phase,Phase::Pending){
+   let existing=s.entries.get(&ticket).ok_or(WaitError::UnknownTicket)?;
+   if !matches!(&existing.phase,Phase::Pending){
     return Err(WaitError::AlreadySignalled);
    }
    let incoming=match &event{
@@ -146,7 +146,8 @@ impl WaitRegistry{
    let updated=s.reply_bytes.checked_add(incoming)
     .ok_or(WaitError::BufferFull)?;
    if updated>self.reply_budget{return Err(WaitError::BufferFull);}
-   e.phase=Phase::Ready{event,notified:false};
+   s.entries.get_mut(&ticket).expect("validated live registration")
+    .phase=Phase::Ready{event,notified:false};
    s.reply_bytes=updated;
   }
   self.schedule(ticket)
