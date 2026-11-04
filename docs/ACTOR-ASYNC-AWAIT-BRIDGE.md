@@ -55,3 +55,26 @@ cargo run -p ucell-actor-async-wake-demo
 已新增不执行的测试源码，覆盖：两个连续 await 的参数传递/恢复、不重放首次效果、128-bit 关联 ID 的 Actor namespace 区分、错误关联 ID、截止时间、取消释放等待票据和 CodeImage 引用、单次初始入队、等待快照复用及恢复后拒绝重新 Start、错误发布身份和修改过的计划指纹，以及对同一等待请求的重复恢复拒绝。
 
 **验收状态：SRC only。** 本轮没有运行 Cargo、单元测试、demo、LLVM verifier、真实操作系统 I/O 或 CI。代码仍保持 `feature/runtime-s0` 单分支，不增加 SQL/PostgreSQL 核心依赖。
+
+
+## RPC effect intent claim (source-only)
+
+`AsyncWakeTask::take_effect` now uses
+`WaitRegistry::claim_rpc_effect(ticket, correlation_id)` under the registry
+mutex. The claim checks source identity, Pending phase, non-expired deadline,
+and a per-registration one-time claim bit. Competing consumers cannot both
+take the same dispatchable source request. This closes the former read-only
+`is_pending` check versus claim race and keeps the checkpoint rule:
+an effect which has been handed off must never be replayed by restore.
+
+**Important boundary:** claiming is an irreversible transfer of an *intent*
+to the Host, not proof of OS or remote submission. A cancel/timeout can
+happen after the claim and before the transport writes; the Host MUST treat
+the intent as potentially dispatched and use a correlation/idempotency
+protocol to reconcile an unknown external outcome. It MUST NOT blindly
+retry the original effect after recovery. This phase does not provide
+distributed Exactly-Once semantics.
+
+Source tests cover two concurrent consumers of the same task, cross-ID
+rejection, expired waits, already signalled waits and non-replay recovery.
+Cargo/LLVM/runtime execution remain deferred to the acceptance phase.
