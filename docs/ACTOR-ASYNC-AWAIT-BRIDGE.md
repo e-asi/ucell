@@ -169,3 +169,27 @@ callbacks); no real network call is made. Source tests cover provider
 execution, pool-closed admission failure, and queued cancellation
 before worker pickup. Tests and demo remain unexecuted under this
 source-first milestone.
+
+
+## Retained completed effect results (source-only)
+
+The bounded Host bridge now also exposes
+`try_submit_source_effect_retained`. A provider result is packaged as an
+owned `CompletedEffectReply` with the original WaitTicket, correlation
+ID and canonical reply bytes. Calling `try_deliver(self)` attempts
+single-reply admission without re-running the provider. When the
+WaitRegistry refuses an already-executed result (e.g. aggregate reply
+backpressure), the exact owned receipt is returned with the error.
+`into_parts()` allows a Host reconciliation journal to take ownership
+of all three fields. The legacy `try_submit_source_effect` remains
+as a compatibility wrapper around this mechanism.
+
+The two-await example now uses retained replies. A source test forces
+`BufferFull` with a deliberately tiny reply budget and checks that
+the original result survives, while the provider executes exactly once.
+
+**Remaining limits:** these receipts live in process memory until a
+Host callback preserves them. This does not implement durable storage,
+remote acknowledgement, retry scheduling or provider idempotency;
+the Host must persist/reconcile a completed result before it is dropped.
+Compilation and runtime tests remain deferred.
