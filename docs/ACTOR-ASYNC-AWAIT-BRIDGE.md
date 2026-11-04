@@ -78,3 +78,28 @@ distributed Exactly-Once semantics.
 Source tests cover two concurrent consumers of the same task, cross-ID
 rejection, expired waits, already signalled waits and non-replay recovery.
 Cargo/LLVM/runtime execution remain deferred to the acceptance phase.
+
+
+## Generation-bound RPC reply admission (source-only)
+
+The reply path now resolves `WaitSource::Rpc(correlation_id)` and commits
+the result under **one registry mutex**, rather than looking up a ticket
+under one lock and committing under a later lock.
+
+For a Host that owns the original `PendingEffect`, prefer
+`try_complete_rpc_ticket_owned(effect.ticket, effect.correlation_id, bytes)`.
+It rejects a stale ticket even when the same correlation identifier has
+been re-registered by a replacement task. The original reply buffer is
+returned on rejection; it must not be assigned to the replacement task.
+The one-argument correlation-only `complete_rpc` API remains available for
+compatibility but cannot distinguish two *different generations* that
+intentionally reuse an identical correlation ID.
+
+The source-level two-await demo now uses the ticket-bound admission
+for both replies. Tests cover sequential reuse, stale ticket rejection,
+wrong correlation ID, preserved reply bytes and successful delivery to
+the current registration. This is not a durable external idempotency
+protocol or proof that a network peer supplied a legitimate response.
+
+No Cargo compilation, test execution, actual network traffic or LLVM
+verification was performed for this source change.
