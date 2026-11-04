@@ -257,7 +257,7 @@ mod tests{
                 let (error,rejected)=reply.try_deliver().unwrap_err();
                 assert_eq!(error,WaitError::BufferFull);
                 assert_eq!(rejected.bytes(),original.as_slice());
-                tx.send(rejected).unwrap();
+                assert!(tx.send(rejected).is_ok());
             },
         ).unwrap();
         let rejected=rx.recv_timeout(Duration::from_secs(5)).unwrap();
