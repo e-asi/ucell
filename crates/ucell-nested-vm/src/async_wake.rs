@@ -160,6 +160,9 @@ impl AsyncWakeTask{
    // the registry would retain a strong Arc to a terminal task forever.
    if let Some(wait)=s.awaiting.take(){
     if let Some(registry)=self.registry.upgrade(){
+     // cancel() can race after storing the atomic flag but before
+     // signalling the ticket. Force Pending -> Ready here if needed.
+     let _=registry.cancel(wait.ticket);
      let _=registry.take_ready(wait.ticket);
     }
    }
