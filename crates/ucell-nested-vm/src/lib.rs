@@ -13,6 +13,7 @@ pub mod actor_snapshot;
 pub mod actor_dedup;
 pub mod wait_registry;
 pub mod async_wake;
+pub mod async_effect_executor;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool,Ordering};
 use std::sync::{Arc,Mutex,MutexGuard};
