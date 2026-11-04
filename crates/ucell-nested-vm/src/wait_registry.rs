@@ -483,6 +483,51 @@ mod tests{
   scheduler.shutdown();
  }
  #[test]
+ fn reactor_drains_confirmed_tokens_in_bounded_turns_without_blocking_actor(){
+  use ucell_io::OperationTable;
+  use ucell_lifecycle::{ResidencyRegistry,RetainReason};
+  let mut scheduler=Scheduler::new(2,2);
+  let code=image();
+  let residency=ResidencyRegistry::new();
+  residency.register(Arc::clone(&code)).unwrap();
+  let operations=OperationTable::new(3);
+  let waits=WaitRegistry::new(scheduler.handle(),3).unwrap();
+  let mut tokens=Vec::new();
+  for _ in 0..3{
+   let token=operations.begin_async_pinned(vec![0;2],
+    residency.pin([77;32],RetainReason::NativeIo).unwrap()).unwrap();
+   operations.arm_async(token).unwrap();
+   tokens.push(token);
+  }
+  let a=CountJob::new();let b=CountJob::new();
+  let first=waits.register(
+   WaitSource::Io(tokens[0]),Arc::clone(&code),a.clone(),None
+  ).unwrap();
+  let second=waits.register(
+   WaitSource::Io(tokens[1]),Arc::clone(&code),b.clone(),None
+  ).unwrap();
+  for token in &tokens{
+   // Safety: fixture simulates OS final acknowledgement without
+   // submitting to a real kernel socket or freeing a live OS buffer.
+   unsafe{operations.acknowledge_async(*token,IoResult::Bytes(2)).unwrap();}
+  }
+  let first_batch=waits.drain_confirmed_io(&operations,2);
+  assert_eq!(first_batch.len(),2);
+  assert!(first_batch.iter().all(|(_,r)|*r==Ok(Wake::Scheduled)));
+  assert_eq!(operations.active(),1);
+  let second_batch=waits.drain_confirmed_io(&operations,2);
+  assert_eq!(second_batch,vec![(tokens[2],Err(WaitError::UnknownSource))]);
+  assert_eq!(operations.active(),0);
+  assert!(waits.drain_confirmed_io(&operations,10).is_empty());
+  wait_count(&a,1);wait_count(&b,1);
+  assert_eq!(waits.take_ready(first).unwrap().event,
+   WaitEvent::Io(IoResult::Bytes(2)));
+  assert_eq!(waits.take_ready(second).unwrap().event,
+   WaitEvent::Io(IoResult::Bytes(2)));
+  assert_eq!(residency.pins([77;32]).unwrap(),0);
+  scheduler.shutdown();
+ }
+ #[test]
  fn confirmed_os_io_wake_preserves_callback_pin_until_dispatch(){
   use ucell_io::OperationTable;
   use ucell_lifecycle::{ResidencyRegistry,RetainReason};
