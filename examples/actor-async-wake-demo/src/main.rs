@@ -40,6 +40,8 @@ fn main(){
  assert_eq!(fetched.request.callee,"fetch");
  assert_eq!(fetched.request.arguments,vec![Value::I64(4)]);
  assert_eq!(fetched.correlation_id>>64,42);
+ assert!(fetched.begin_submission(&waits), "first transport handoff must succeed");
+ assert!(!fetched.begin_submission(&waits), "second transport handoff must fail");
  assert_eq!(waits.try_complete_rpc_ticket_owned(fetched.ticket,fetched.correlation_id,
   encode(&Value::I64(10)).unwrap()),Ok(Wake::Scheduled));
 
@@ -47,6 +49,8 @@ fn main(){
  assert_eq!(second.request.callee,"multiply");
  assert_eq!(second.request.arguments,vec![Value::I64(10)]);
  assert_ne!(second.correlation_id,fetched.correlation_id);
+ assert!(second.begin_submission(&waits), "first transport handoff must succeed");
+ assert!(!second.begin_submission(&waits), "second transport handoff must fail");
  assert_eq!(waits.try_complete_rpc_ticket_owned(second.ticket,second.correlation_id,
   encode(&Value::I64(30)).unwrap()),Ok(Wake::Scheduled));
 
