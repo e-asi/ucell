@@ -7,6 +7,8 @@ use std::thread;
 use ucell_code_lifetime::CodeImage;
 use ucell_nested_vm::async_wake::{AsyncOutcome,AsyncWakeTask,PendingEffect};
 use ucell_nested_vm::wait_registry::{WaitRegistry,Wake};
+use ucell_nested_vm::async_effect_executor::try_submit_source_effect;
+use ucell_effects_executor::EffectExecutor;
 use ucell_scheduler::Scheduler;
 use ucell_schema::{decode,encode,Value};
 use ucellc_parser::{parse,Item};
@@ -30,6 +32,7 @@ fn main(){
  let mut scheduler=Scheduler::new(2,3);
  let waits=Arc::new(WaitRegistry::new(scheduler.handle(),8)
   .expect("bounded wait registry"));
+ let mut effects=EffectExecutor::new(2,8).expect("bounded Host pool");
  let image=Arc::new(CodeImage::new(1,[7;32],1,()));
  let task=AsyncWakeTask::new(&waits,image,plan,1,
   vec![Value::I64(4)],42,Duration::from_secs(5))
@@ -40,19 +43,26 @@ fn main(){
  assert_eq!(fetched.request.callee,"fetch");
  assert_eq!(fetched.request.arguments,vec![Value::I64(4)]);
  assert_eq!(fetched.correlation_id>>64,42);
- assert!(fetched.begin_submission(&waits), "first transport handoff must succeed");
- assert!(!fetched.begin_submission(&waits), "second transport handoff must fail");
- assert_eq!(waits.try_complete_rpc_ticket_owned(fetched.ticket,fetched.correlation_id,
-  encode(&Value::I64(10)).unwrap()),Ok(Wake::Scheduled));
+ let first_id=fetched.correlation_id;
+ try_submit_source_effect(&effects.handle(),Arc::clone(&waits),fetched,
+  |request|{
+   assert_eq!(request.callee,"fetch");
+   encode(&Value::I64(10)).unwrap()
+  },
+  |result|assert_eq!(result,Ok(Wake::Scheduled))
+ ).expect("first effect admitted");
 
  let second=next_request(&task);
  assert_eq!(second.request.callee,"multiply");
  assert_eq!(second.request.arguments,vec![Value::I64(10)]);
- assert_ne!(second.correlation_id,fetched.correlation_id);
- assert!(second.begin_submission(&waits), "first transport handoff must succeed");
- assert!(!second.begin_submission(&waits), "second transport handoff must fail");
- assert_eq!(waits.try_complete_rpc_ticket_owned(second.ticket,second.correlation_id,
-  encode(&Value::I64(30)).unwrap()),Ok(Wake::Scheduled));
+ assert_ne!(second.correlation_id,first_id);
+ try_submit_source_effect(&effects.handle(),Arc::clone(&waits),second,
+  |request|{
+   assert_eq!(request.callee,"multiply");
+   encode(&Value::I64(30)).unwrap()
+  },
+  |result|assert_eq!(result,Ok(Wake::Scheduled))
+ ).expect("second effect admitted");
 
  let until=Instant::now()+Duration::from_secs(5);
  while !task.is_finished(){
@@ -63,6 +73,7 @@ fn main(){
   panic!("async continuation must finish normally");
  };
  assert_eq!(decode(&bytes).unwrap(),Value::I64(31));
+ effects.shutdown();
  assert_eq!(waits.stats().registered,0);
  scheduler.shutdown();
  println!("async .cer continuation: 2 awaits, 2 wakeups, final=31");
