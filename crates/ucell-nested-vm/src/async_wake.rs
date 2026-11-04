@@ -484,6 +484,31 @@ mod tests{
   scheduler.shutdown();
  }
  #[test]
+ fn undispatched_wait_cannot_be_checkpointed_or_sent_after_timeout(){
+  let mut scheduler=Scheduler::new(1,2);
+  let waits=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
+  let task=AsyncWakeTask::new(&waits,code(),plan(
+   "async fn q()->i64{let n:i64=await fetch();return n;}"
+  ),1,vec![],9,Duration::from_secs(1)).unwrap();
+  task.start().unwrap();
+  let end=Instant::now()+Duration::from_secs(5);
+  while !task.is_waiting(){
+   assert!(Instant::now()<end,"async wait registration missing");
+   thread::yield_now();
+  }
+  assert!(task.snapshot_waiting().is_none(),
+   "undispatched effect checkpoint must not strand the request");
+  assert_eq!(waits.expire_due(
+   Instant::now()+Duration::from_secs(5),1
+  ),1);
+  assert!(task.take_effect().is_none(),
+   "expired request must never be handed to a late effect submitter");
+  assert_eq!(finished(&task),
+   AsyncOutcome::Failed(AsyncWakeError::Deadline));
+  assert_eq!(waits.stats().registered,0);
+  scheduler.shutdown();
+ }
+ #[test]
  fn timeout_delivers_matching_event_and_prevents_effect_replay(){
   let mut scheduler=Scheduler::new(1,2);
   let waits=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
