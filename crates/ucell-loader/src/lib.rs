@@ -4,6 +4,7 @@
 use libloading::{Library, Symbol};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::io::Read;
 use std::sync::Arc;
 use ucell_abi::{EntryPoint, GuestV1, UCELL_ABI_MAGIC, UCELL_ABI_MAJOR, UCELL_ABI_MINOR,
     AsyncEntryPoint, GuestAsyncV1, UCELL_ASYNC_MAGIC, UCELL_ASYNC_MAJOR, UCELL_ASYNC_MINOR};
@@ -22,6 +23,22 @@ impl From<libloading::Error> for LoadError {
     fn from(value: libloading::Error) -> Self { Self::Library(value) }
 }
 
+
+/// Hash a staged native image with fixed memory use. This verifies content
+/// integrity only: the caller must still prevent replacement between hashing
+/// and dynamic loading (and must authenticate native dependencies).
+fn sha256_file(path: &Path) -> Result<[u8; 32], std::io::Error> {
+    let mut file = std::fs::File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut chunk = [0_u8; 64 * 1024];
+    loop {
+        let bytes = file.read(&mut chunk)?;
+        if bytes == 0 { break; }
+        digest.update(&chunk[..bytes]);
+    }
+    Ok(digest.finalize().into())
+}
+
 pub struct NativeCode {
     _library: Library,
     path: PathBuf,
@@ -38,7 +55,7 @@ impl NativeCode {
         if !path.is_absolute() || !path.is_file() || path.symlink_metadata()?.file_type().is_symlink() {
             return Err(LoadError::InvalidPath);
         }
-        let actual: [u8; 32] = Sha256::digest(std::fs::read(&path)?).into();
+        let actual = sha256_file(&path)?;
         if actual != expected_sha256 { return Err(LoadError::HashMismatch); }
         // SAFETY: Caller establishes immutable trusted path/dependencies. This
         // check by itself is NOT a full solution for TOCTOU or DLL search paths.
@@ -104,4 +121,67 @@ pub unsafe fn image_from_trusted_native(
         } else { Ok(()) }
     })? }?;
     Ok(Arc::new(CodeImage::new(version, release, schema, library)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn streaming_hash_matches_contiguous_hash_at_chunk_boundaries() {
+        for size in [0, 1, 65535, 65536, 65537, 131073] {
+            let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let mut file = tempfile_path(size);
+            file.write_all(&payload).unwrap();
+            file.flush().unwrap();
+            assert_eq!(
+                sha256_file(&file.path).unwrap(),
+                <[u8; 32]>::from(Sha256::digest(&payload)),
+                "size {size}"
+            );
+        }
+    }
+
+    struct TempHashFile {
+        path: PathBuf,
+        file: std::fs::File,
+    }
+
+    impl TempHashFile {
+        fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            self.file.write_all(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.file.flush()
+        }
+    }
+
+    impl Drop for TempHashFile {
+        fn drop(&mut self) { let _ = std::fs::remove_file(&self.path); }
+    }
+
+    fn tempfile_path(size: usize) -> TempHashFile {
+        use std::fs::OpenOptions;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "ucell-loader-hash-{}-{nonce}-{serial}-{size}.bin", std::process::id()
+        ));
+        let file = OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        TempHashFile { path, file }
+    }
+
+    #[test]
+    fn streaming_hash_rejects_missing_files() {
+        let missing = std::env::temp_dir().join(format!(
+            "ucell-loader-missing-{}-{}.bin",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        assert!(sha256_file(&missing).is_err());
+    }
 }
