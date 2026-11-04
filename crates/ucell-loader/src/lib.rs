@@ -146,20 +146,24 @@ mod tests {
 
     struct TempHashFile {
         path: PathBuf,
-        file: std::fs::File,
+        file: Option<std::fs::File>,
     }
 
     impl TempHashFile {
         fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-            self.file.write_all(bytes)
+            self.file.as_mut().unwrap().write_all(bytes)
         }
         fn flush(&mut self) -> std::io::Result<()> {
-            self.file.flush()
+            self.file.as_mut().unwrap().flush()
         }
     }
 
     impl Drop for TempHashFile {
-        fn drop(&mut self) { let _ = std::fs::remove_file(&self.path); }
+        fn drop(&mut self) {
+            // Windows cannot unlink an open file: close the handle first.
+            drop(self.file.take());
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 
     fn tempfile_path(size: usize) -> TempHashFile {
@@ -172,7 +176,7 @@ mod tests {
             "ucell-loader-hash-{}-{nonce}-{serial}-{size}.bin", std::process::id()
         ));
         let file = OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
-        TempHashFile { path, file }
+        TempHashFile { path, file: Some(file) }
     }
 
     #[test]
