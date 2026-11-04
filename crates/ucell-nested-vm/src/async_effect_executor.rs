@@ -46,6 +46,45 @@ impl CompletedEffectReply{
     }
 }
 
+/// Failure of automatic admission and in-process custody.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum CustodyError{
+    Delivery(WaitError),
+    Store(crate::retained_reply_queue::StoreError),
+}
+
+/// Submit an already claimed source effect and automatically hold a reply
+/// when the registry's retained reply-byte budget is temporarily full.
+/// Other errors (stale ticket, cancellation, deadline) and custody capacity
+/// failures return the original receipt to `on_unstored` for reconciliation.
+///
+/// This queue is volatile. An operator must explicitly drain it to durable
+/// storage before shutdown if completed results cannot be lost.
+pub fn try_submit_source_effect_custodied<F,R>(
+    handle:&EffectHandle,registry:Arc<WaitRegistry>,effect:PendingEffect,
+    custody:Arc<crate::retained_reply_queue::RetainedReplyQueue>,
+    execute:F,on_unstored:R
+)->Result<(),SubmitError>
+where
+    F:FnOnce(AwaitRequest)->Vec<u8>+Send+'static,
+    R:FnOnce(CustodyError,CompletedEffectReply)+Send+'static,
+{
+    try_submit_source_effect_retained(handle,registry,effect,execute,
+        move|reply|{
+            match reply.try_deliver(){
+                Ok(_)=>{},
+                Err((WaitError::BufferFull,reply))=>{
+                    if let Err((error,reply))=custody.try_store(reply){
+                        on_unstored(CustodyError::Store(error),reply);
+                    }
+                },
+                Err((error,reply))=>
+                    on_unstored(CustodyError::Delivery(error),reply),
+            }
+        },
+    )
+}
+
 /// A queued request still belongs to the host but has not entered a
 /// transport. If the bounded queue rejects it (or a queued closure is
 /// discarded), Drop wins the pre-submission cancel transition.
@@ -232,6 +271,38 @@ mod tests{
         assert_eq!(waits.stats().registered,0);
         scheduler.shutdown();
     }
+    #[test]
+    fn custodied_executor_retains_backpressured_reply_for_manual_reconciliation(){
+        use std::sync::mpsc;
+        use crate::retained_reply_queue::RetainedReplyQueue;
+        let mut scheduler=Scheduler::new(1,2);
+        let waits=Arc::new(WaitRegistry::with_reply_budget(
+            scheduler.handle(),2,1).unwrap());
+        let custody=Arc::new(RetainedReplyQueue::new(2,1024).unwrap());
+        let mut pool=EffectExecutor::new(1,2).unwrap();
+        let job=task(&waits,474);
+        job.start().unwrap();
+        let effect=claim(&job);
+        let expected=effect.correlation_id;
+        let (notify_tx,notify_rx)=mpsc::sync_channel(1);
+        try_submit_source_effect_custodied(
+            &pool.handle(),Arc::clone(&waits),effect,Arc::clone(&custody),
+            |_|encode(&Value::I64(44)).unwrap(),
+            |_,_|panic!("custody has ample budget; receipt must be stored"),
+        ).unwrap();
+        pool.shutdown();
+        assert_eq!(custody.stats().entries,1);
+        let receipt=custody.take_oldest().unwrap();
+        assert_eq!(receipt.correlation_id(),expected);
+        assert_eq!(decode(receipt.bytes()).unwrap(),Value::I64(44));
+        assert_eq!(custody.stats().bytes,0);
+        let _=notify_tx.send(());
+        let _=notify_rx.recv();
+        job.cancel();
+        assert_eq!(finished(&job),AsyncOutcome::Failed(AsyncWakeError::Cancelled));
+        scheduler.shutdown();
+    }
+
     #[test]
     fn retained_reply_preserves_bytes_after_backpressure_without_reexecution(){
         use std::sync::mpsc;
