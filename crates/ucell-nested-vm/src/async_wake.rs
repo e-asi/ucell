@@ -29,7 +29,8 @@ pub struct PendingEffect{
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum AsyncWakeError{
- InvalidNamespace,InvalidTimeout,Plan(String),Frame(ResumeError),
+ InvalidNamespace,InvalidTimeout,WrongCodeImage,
+ Plan(String),Frame(ResumeError),
  Wait(WaitError),MissingRegistry,MissingRequest,RequestMismatch,
  UnexpectedEvent,Cancelled,Deadline,
 }
@@ -82,6 +83,70 @@ impl AsyncWakeTask{
    admitted:AtomicBool::new(false),
    cancel_requested:AtomicBool::new(false),
   }))
+ }
+ /// A read-only canonical snapshot of an *awaiting* source frame.
+ /// This does NOT detach or invalidate the original execution.
+ /// Restoring it concurrently in the same WaitRegistry will fail with
+ /// DuplicateSource, preventing two jobs from owning the same reply ID.
+ pub fn snapshot_waiting(&self)->Option<Vec<u8>>{
+  let state=lock(&self.state);
+  if state.finished||state.awaiting.is_none(){return None;}
+  self.frame.checkpoint_waiting()
+ }
+ /// Reattach a previous WAITING PlanMachine after an explicit
+ /// recovery decision. The caller supplies the original CodeImage
+ /// release identity recorded with the checkpoint; this constructor
+ /// never reissues an external effect.
+ ///
+ /// A source-level RPC can already have been dispatched before the
+ /// crash, so automatic re-dispatch would duplicate external effects.
+ /// The owner must arrange an existing outcome or report uncertainty.
+ /// The restored Frame cannot start or re-run statements preceding await.
+ pub fn restore_waiting(
+  registry:&Arc<WaitRegistry>,code:Arc<CodeImage>,
+  plan:Arc<ContinuationPlan>,checkpoint:&[u8],
+  original_version:u64,original_release:[u8;32],
+  namespace:u64,await_timeout:Duration,
+ )->Result<Arc<Self>,AsyncWakeError>{
+  if namespace==0{return Err(AsyncWakeError::InvalidNamespace);}
+  if await_timeout.is_zero(){return Err(AsyncWakeError::InvalidTimeout);}
+  if code.version!=original_version||code.release_id!=original_release{
+   return Err(AsyncWakeError::WrongCodeImage);
+  }
+  let (machine,outbox)=PlanMachine::restore(plan,checkpoint)
+   .map_err(AsyncWakeError::Plan)?;
+  let request_id=machine.pending_request_id().ok_or_else(||
+   AsyncWakeError::Plan("checkpoint does not contain an awaited RPC".into())
+  )?;
+  let frame=Frame::from_waiting(code,machine,request_id)
+   .map_err(AsyncWakeError::Frame)?;
+  let task=Arc::new_cyclic(|weak|Self{
+   frame,outbox,registry:Arc::downgrade(registry),
+   myself:weak.clone(),namespace,await_timeout,
+   state:Mutex::new(TaskState{
+    started:true,awaiting:None,effect:None,
+    finished:false,result:None,
+   }),
+   // A restored waiting task is not eligible for initial admission;
+   // it may only be woken by its exact registered correlation event.
+   admitted:AtomicBool::new(true),
+   cancel_requested:AtomicBool::new(false),
+  });
+  let correlation_id=((namespace as u128)<<64)|(request_id as u128);
+  let Some(deadline)=Instant::now().checked_add(await_timeout) else{
+   return Err(AsyncWakeError::InvalidTimeout);
+  };
+  let runnable:Arc<dyn Runnable>=task.clone();
+  // Hold the task mutex across registration so an immediate reply
+  // cannot schedule the task before Awaiting receives its ticket.
+  {
+   let mut state=lock(&task.state);
+   let ticket=registry.register(WaitSource::Rpc(correlation_id),
+    task.frame.code_image(),runnable,Some(deadline))
+    .map_err(AsyncWakeError::Wait)?;
+   state.awaiting=Some(Awaiting{ticket,request_id,correlation_id});
+  }
+  Ok(task)
  }
  pub fn code_image(&self)->Arc<CodeImage>{self.frame.code_image()}
  pub fn is_finished(&self)->bool{lock(&self.state).finished}
