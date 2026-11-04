@@ -12,6 +12,7 @@ ucellc-actor = { path = "../ucellc-actor" }
 ucellc-llvm = { path = "../ucellc-llvm" }
 ucell-schema = { path = "../ucell-schema" }
 ucell-mailbox = { path = "../ucell-mailbox" }
+ucell-io = { path = "../ucell-io" }
 ucell-wire = { path = "../ucell-wire" }
 sha2 = "0.10"
 
