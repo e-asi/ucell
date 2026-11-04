@@ -49,6 +49,7 @@ enum Phase{Pending,Ready{event:WaitEvent,notified:bool}}
 struct Registration{
  source:WaitSource,code:Arc<CodeImage>,
  runnable:Arc<dyn Runnable>,deadline:Option<Instant>,phase:Phase,
+ rpc_dispatch_claimed:bool,
 }
 struct State{
  next:u64,
@@ -99,6 +100,7 @@ impl WaitRegistry{
   s.sources.insert(source,ticket);
   s.entries.insert(ticket,Registration{
    source,code,runnable,deadline,phase:Phase::Pending,
+   rpc_dispatch_claimed:false,
   });
   if let Some(at)=deadline{s.deadlines.push(Reverse((at,ticket)));}
   if s.deadlines.len()>self.capacity.saturating_mul(4){
@@ -281,6 +283,24 @@ impl WaitRegistry{
  }
  pub fn retry_wake(&self,ticket:WaitTicket)->Result<Wake,WaitError>{
   self.schedule(ticket)
+ }
+ /// One-time source-level RPC effect handoff admission.
+ /// The exact ticket, correlation ID, pending state and wall-clock deadline
+ /// are checked under the registry lock. At most one consumer can claim.
+ /// This is the linearization point for handing an *intent* to the host;
+ /// it is NOT proof that a remote side effect has been transmitted, nor
+ /// does it make a subsequent cancellation revoke an already-owned intent.
+ pub fn claim_rpc_effect(&self,ticket:WaitTicket,id:u128)->bool{
+  let mut state=lock(&self.state);
+  let Some(entry)=state.entries.get_mut(&ticket) else{return false;};
+  if entry.source!=WaitSource::Rpc(id) ||
+     !matches!(&entry.phase,Phase::Pending) ||
+     entry.rpc_dispatch_claimed ||
+     entry.deadline.is_some_and(|at|Instant::now()>=at){
+   return false;
+  }
+  entry.rpc_dispatch_claimed=true;
+  true
  }
  /// Query whether a ticket is still eligible for first effect
  /// submission. A timeout, cancellation or reply that has already
@@ -562,6 +582,31 @@ mod tests{
   assert_eq!(registry.stats().registered,0);
   scheduler.shutdown();
  }
+ #[test]
+ fn rpc_effect_claim_is_exactly_once_and_scoped_to_pending_ticket(){
+  let mut scheduler=Scheduler::new(1,2);
+  let registry=WaitRegistry::new(scheduler.handle(),2).unwrap();
+  let job=CountJob::new();
+  let ticket=registry.register(WaitSource::Rpc(1001),image(),
+   job.clone(),Some(Instant::now()+Duration::from_secs(30))).unwrap();
+  assert!(!registry.claim_rpc_effect(ticket,1002));
+  assert!(registry.claim_rpc_effect(ticket,1001));
+  assert!(!registry.claim_rpc_effect(ticket,1001));
+  assert_eq!(registry.complete_rpc(1001,vec![7]),Ok(Wake::Scheduled));
+  assert!(!registry.claim_rpc_effect(ticket,1001));
+  wait_count(&job,1);
+  assert_eq!(registry.take_ready(ticket).unwrap().event,WaitEvent::Rpc(vec![7]));
+  assert!(!registry.claim_rpc_effect(ticket,1001));
+
+  let expired=registry.register(WaitSource::Rpc(1003),image(),
+   job.clone(),Some(Instant::now())).unwrap();
+  assert!(!registry.claim_rpc_effect(expired,1003));
+  assert_eq!(registry.expire_due(Instant::now(),2),1);
+  wait_count(&job,2);
+  assert_eq!(registry.take_ready(expired).unwrap().event,WaitEvent::Deadline);
+  scheduler.shutdown();
+ }
+
  #[test]
  fn expired_pending_ticket_cannot_authorize_effect_dispatch(){
   let mut scheduler=Scheduler::new(1,1);
