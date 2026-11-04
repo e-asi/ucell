@@ -288,7 +288,8 @@ impl WaitRegistry{
  pub fn is_pending(&self,ticket:WaitTicket)->bool{
   let state=lock(&self.state);
   matches!(state.entries.get(&ticket),
-   Some(Registration{phase:Phase::Pending,..}))
+   Some(Registration{phase:Phase::Pending,deadline,..})
+    if deadline.is_none_or(|at| Instant::now()<at))
  }
  /// Expire at most limit due registrations in one bounded sweep.
  /// A stale entry from a previously completed wait is ignored.
@@ -561,6 +562,25 @@ mod tests{
   assert_eq!(registry.stats().registered,0);
   scheduler.shutdown();
  }
+ #[test]
+ fn expired_pending_ticket_cannot_authorize_effect_dispatch(){
+  let mut scheduler=Scheduler::new(1,1);
+  let registry=WaitRegistry::new(scheduler.handle(),1).unwrap();
+  let job=CountJob::new();
+  let deadline=Instant::now();
+  let ticket=registry.register(WaitSource::Rpc(901),image(),
+   job.clone(),Some(deadline)).unwrap();
+  assert!(!registry.is_pending(ticket),
+   "deadline elapsed even though heap sweep has not run");
+  assert_eq!(registry.stats().pending,1,
+   "the read-only predicate must not mutate registry state");
+  assert_eq!(registry.expire_due(Instant::now(),1),1);
+  wait_count(&job,1);
+  assert_eq!(registry.take_ready(ticket).unwrap().event,WaitEvent::Deadline);
+  assert!(!registry.is_pending(ticket));
+  scheduler.shutdown();
+ }
+
  #[test]
  fn deadline_sweep_claims_bounded_winners_and_preserves_ready_reply(){
   let mut scheduler=Scheduler::new(1,4);
