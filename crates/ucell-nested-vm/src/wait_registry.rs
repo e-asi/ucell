@@ -208,9 +208,52 @@ impl WaitRegistry{
   }
   delivered
  }
+ /// Ownership-preserving RPC completion admission. On backpressure,
+ /// stale correlation or invalid payload, return the ORIGINAL payload
+ /// so the network/EffectExecutor layer can retry without reissuing
+ /// the already-performed effect or copying its result.
+ pub fn try_complete_rpc_owned(
+  &self,id:u128,data:Vec<u8>
+ )->Result<Wake,(WaitError,Vec<u8>)>{
+  if data.len()>MAX_RPC_BYTES{
+   return Err((WaitError::PayloadTooLarge,data));
+  }
+  let ticket=match self.ticket_for(WaitSource::Rpc(id)){
+   Ok(ticket)=>ticket,
+   Err(error)=>return Err((error,data)),
+  };
+  {
+   let mut state=lock(&self.state);
+   let Some(existing)=state.entries.get(&ticket) else{
+    return Err((WaitError::UnknownTicket,data));
+   };
+   if !matches!(&existing.phase,Phase::Pending){
+    return Err((WaitError::AlreadySignalled,data));
+   }
+   let Some(updated)=state.reply_bytes.checked_add(data.len()) else{
+    return Err((WaitError::BufferFull,data));
+   };
+   if updated>self.reply_budget{
+    return Err((WaitError::BufferFull,data));
+   }
+   state.entries.get_mut(&ticket).expect("registered RPC wait")
+    .phase=Phase::Ready{event:WaitEvent::Rpc(data),notified:false};
+   state.reply_bytes=updated;
+  }
+  // The reply is committed to the registry: its bytes are now owned
+  // by the ready event, even if another consumer has taken it before
+  // schedule() observes the same ticket. Never return it for replay.
+  match self.schedule(ticket){
+   Ok(wake)=>Ok(wake),
+   Err(WaitError::AlreadySignalled|WaitError::UnknownTicket)=>
+    Ok(Wake::Scheduled),
+   Err(_)=>Ok(Wake::Deferred),
+  }
+ }
+ /// Compatibility API; callers requiring lossless backpressure should
+ /// use try_complete_rpc_owned instead so they retain rejected bytes.
  pub fn complete_rpc(&self,id:u128,data:Vec<u8>)->Result<Wake,WaitError>{
-  if data.len()>MAX_RPC_BYTES{return Err(WaitError::PayloadTooLarge);}
-  self.signal(self.ticket_for(WaitSource::Rpc(id))?,WaitEvent::Rpc(data))
+  self.try_complete_rpc_owned(id,data).map_err(|(error,_)|error)
  }
  pub fn fire_timer(&self,id:u64)->Result<Wake,WaitError>{
   self.signal(self.ticket_for(WaitSource::Timer(id))?,WaitEvent::Timer)
