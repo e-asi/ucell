@@ -273,7 +273,6 @@ mod tests{
     }
     #[test]
     fn custodied_executor_retains_backpressured_reply_for_manual_reconciliation(){
-        use std::sync::mpsc;
         use crate::retained_reply_queue::RetainedReplyQueue;
         let mut scheduler=Scheduler::new(1,2);
         let waits=Arc::new(WaitRegistry::with_reply_budget(
@@ -284,7 +283,6 @@ mod tests{
         job.start().unwrap();
         let effect=claim(&job);
         let expected=effect.correlation_id;
-        let (notify_tx,notify_rx)=mpsc::sync_channel(1);
         try_submit_source_effect_custodied(
             &pool.handle(),Arc::clone(&waits),effect,Arc::clone(&custody),
             |_|encode(&Value::I64(44)).unwrap(),
@@ -296,8 +294,6 @@ mod tests{
         assert_eq!(receipt.correlation_id(),expected);
         assert_eq!(decode(receipt.bytes()).unwrap(),Value::I64(44));
         assert_eq!(custody.stats().bytes,0);
-        let _=notify_tx.send(());
-        let _=notify_rx.recv();
         job.cancel();
         assert_eq!(finished(&job),AsyncOutcome::Failed(AsyncWakeError::Cancelled));
         scheduler.shutdown();
