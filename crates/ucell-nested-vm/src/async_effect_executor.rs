@@ -8,6 +8,38 @@ use ucell_effects_executor::{EffectHandle,SubmitError};
 use crate::async_wake::PendingEffect;
 use crate::wait_registry::{WaitError,WaitRegistry,Wake};
 
+/// Owned result of an external effect that has ALREADY executed.
+/// Moving this receipt or retrying admission never invokes the provider.
+/// On backpressure, the caller retains the exact original reply bytes.
+pub struct CompletedEffectReply{
+    registry:Arc<WaitRegistry>,
+    ticket:crate::wait_registry::WaitTicket,
+    correlation_id:u128,
+    bytes:Vec<u8>,
+}
+impl CompletedEffectReply{
+    pub fn ticket(&self)->crate::wait_registry::WaitTicket{self.ticket}
+    pub fn correlation_id(&self)->u128{self.correlation_id}
+    pub fn bytes(&self)->&[u8]{&self.bytes}
+    /// Successful admission transfers the reply bytes into WaitRegistry.
+    /// Any failure returns the same receipt for retry or reconciliation.
+    /// UnknownTicket/AlreadySignalled are NOT safe to retry indefinitely.
+    pub fn try_deliver(self)->Result<Wake,(WaitError,Self)>{
+        let Self{registry,ticket,correlation_id,bytes}=self;
+        match registry.try_complete_rpc_ticket_owned(ticket,correlation_id,bytes){
+            Ok(wake)=>Ok(wake),
+            Err((error,bytes))=>Err((error,Self{
+                registry,ticket,correlation_id,bytes,
+            })),
+        }
+    }
+    /// Transfer ownership to a durable Host result journal. A consumer
+    /// must preserve ticket, correlation ID AND original result together.
+    pub fn into_parts(self)->(crate::wait_registry::WaitTicket,u128,Vec<u8>){
+        (self.ticket,self.correlation_id,self.bytes)
+    }
+}
+
 /// A queued request still belongs to the host but has not entered a
 /// transport. If the bounded queue rejects it (or a queued closure is
 /// discarded), Drop wins the pre-submission cancel transition.
@@ -46,6 +78,33 @@ where
     F:FnOnce(AwaitRequest)->Vec<u8>+Send+'static,
     R:FnOnce(Result<Wake,(WaitError,Vec<u8>)>)+Send+'static,
 {
+    // Compatibility path: the callback receives the raw result. Prefer
+    // the retained-reply API when the Host can journal deferred results.
+    try_submit_source_effect_retained(
+        handle,registry,effect,execute,move|receipt|{
+            match receipt.try_deliver(){
+                Ok(wake)=>on_reply(Ok(wake)),
+                Err((error,receipt))=>{
+                    let (_,_,bytes)=receipt.into_parts();
+                    on_reply(Err((error,bytes)));
+                }
+            }
+        },
+    )
+}
+
+/// Prefer this adapter when replies may meet bounded-registry backpressure.
+/// The worker hands off a CompletedEffectReply, not an already-attempted
+/// completion: the Host decides whether to admit, journal or reconcile it.
+/// The callback MUST take ownership and preserve undelivered results.
+pub fn try_submit_source_effect_retained<F,R>(
+    handle:&EffectHandle, registry:Arc<WaitRegistry>, effect:PendingEffect,
+    execute:F, on_reply:R
+)->Result<(),SubmitError>
+where
+    F:FnOnce(AwaitRequest)->Vec<u8>+Send+'static,
+    R:FnOnce(CompletedEffectReply)+Send+'static,
+{
     let mut queued=QueuedIntent{registry,effect:Some(effect)};
     handle.try_submit(move||{
         let Some(intent)=queued.effect.as_ref() else{return;};
@@ -57,13 +116,16 @@ where
         let outcome=catch_unwind(AssertUnwindSafe(||execute(effect.request)));
         match outcome {
             Ok(bytes)=>{
-                let delivered=queued.registry.try_complete_rpc_ticket_owned(
-                    effect.ticket,effect.correlation_id,bytes);
-                on_reply(delivered);
+                on_reply(CompletedEffectReply{
+                    registry:Arc::clone(&queued.registry),
+                    ticket:effect.ticket,
+                    correlation_id:effect.correlation_id,
+                    bytes,
+                });
             }
             Err(panic)=>{
-                // A provider error after the gate is an uncertain external
-                // outcome: cancel only the local continuation, never retry.
+                // The external outcome after submission may be uncertain.
+                // Cancel only the local waiter; never replay this effect.
                 let _=queued.registry.cancel(effect.ticket);
                 resume_unwind(panic);
             }
@@ -166,6 +228,52 @@ mod tests{
         assert_eq!(waits.stats().registered,0);
         scheduler.shutdown();
     }
+    #[test]
+    fn retained_reply_preserves_bytes_after_backpressure_without_reexecution(){
+        use std::sync::mpsc;
+        let mut scheduler=Scheduler::new(1,2);
+        // Small aggregate reply budget intentionally rejects the encoded i64.
+        let waits=Arc::new(WaitRegistry::with_reply_budget(
+            scheduler.handle(),2,1).unwrap());
+        let mut pool=EffectExecutor::new(1,2).unwrap();
+        let job=task(&waits,473);
+        job.start().unwrap();
+        let effect=claim(&job);
+        let original_ticket=effect.ticket;
+        let original_id=effect.correlation_id;
+        let provider_calls=Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls=Arc::clone(&provider_calls);
+        let (tx,rx)=mpsc::sync_channel(1);
+        try_submit_source_effect_retained(
+            &pool.handle(),Arc::clone(&waits),effect,
+            move|_|{
+                calls.fetch_add(1,Ordering::SeqCst);
+                encode(&Value::I64(123)).unwrap()
+            },
+            move|reply|{
+                assert_eq!(reply.ticket(),original_ticket);
+                assert_eq!(reply.correlation_id(),original_id);
+                let original=reply.bytes().to_vec();
+                let (error,rejected)=reply.try_deliver().unwrap_err();
+                assert_eq!(error,WaitError::BufferFull);
+                assert_eq!(rejected.bytes(),original.as_slice());
+                tx.send(rejected).unwrap();
+            },
+        ).unwrap();
+        let rejected=rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(provider_calls.load(Ordering::SeqCst),1);
+        let (ticket,id,bytes)=rejected.into_parts();
+        assert_eq!((ticket,id),(original_ticket,original_id));
+        assert_eq!(decode(&bytes).unwrap(),Value::I64(123));
+        // Explicitly abort the source wait; the completed result cannot
+        // be delivered under the intentionally impossible byte budget.
+        job.cancel();
+        assert_eq!(finished(&job),AsyncOutcome::Failed(AsyncWakeError::Cancelled));
+        pool.shutdown();
+        assert_eq!(provider_calls.load(Ordering::SeqCst),1);
+        scheduler.shutdown();
+    }
+
     #[test]
     fn closed_pool_rejection_cancels_claimed_request_without_provider_call(){
         let mut scheduler=Scheduler::new(1,2);
