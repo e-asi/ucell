@@ -40,14 +40,14 @@ fn main(){
  assert_eq!(fetched.request.callee,"fetch");
  assert_eq!(fetched.request.arguments,vec![Value::I64(4)]);
  assert_eq!(fetched.correlation_id>>64,42);
- assert_eq!(waits.complete_rpc(fetched.correlation_id,
+ assert_eq!(waits.try_complete_rpc_ticket_owned(fetched.ticket,fetched.correlation_id,
   encode(&Value::I64(10)).unwrap()),Ok(Wake::Scheduled));
 
  let second=next_request(&task);
  assert_eq!(second.request.callee,"multiply");
  assert_eq!(second.request.arguments,vec![Value::I64(10)]);
  assert_ne!(second.correlation_id,fetched.correlation_id);
- assert_eq!(waits.complete_rpc(second.correlation_id,
+ assert_eq!(waits.try_complete_rpc_ticket_owned(second.ticket,second.correlation_id,
   encode(&Value::I64(30)).unwrap()),Ok(Wake::Scheduled));
 
  let until=Instant::now()+Duration::from_secs(5);
