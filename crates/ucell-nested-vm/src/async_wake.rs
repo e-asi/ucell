@@ -275,7 +275,6 @@ impl Runnable for AsyncWakeTask{
 mod tests{
  use super::*;
  use std::thread;
- use ucell_coro::Status;
  use ucell_scheduler::Scheduler;
  use ucell_schema::{encode,decode};
  use ucellc_parser::{parse,Item};
