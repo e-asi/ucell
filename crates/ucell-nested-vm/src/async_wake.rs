@@ -501,6 +501,84 @@ mod tests{
   scheduler.shutdown();
  }
  #[test]
+ fn waiting_checkpoint_restores_reply_without_reissuing_original_effect(){
+  let mut scheduler=Scheduler::new(2,2);
+  let previous=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
+  let resumed=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
+  let image=code();
+  let source=plan(
+   "async fn q(n:i64)->i64{let v:i64=await fetch(n);return v+1;}"
+  );
+  let original=AsyncWakeTask::new(&previous,Arc::clone(&image),
+   Arc::clone(&source),11,vec![Value::I64(4)],88,
+   Duration::from_secs(10)).unwrap();
+  original.start().unwrap();
+  let dispatched=next(&original);
+  assert_eq!(dispatched.request.arguments,vec![Value::I64(4)]);
+  let checkpoint=original.snapshot_waiting().unwrap();
+  assert!(!checkpoint.is_empty());
+  let restored=AsyncWakeTask::restore_waiting(
+   &resumed,Arc::clone(&image),source,&checkpoint,
+   image.version,image.release_id,88,Duration::from_secs(10)
+  ).unwrap();
+  assert!(restored.is_waiting());
+  assert!(restored.take_effect().is_none());
+  assert!(restored.start().is_err());
+  assert_eq!(resumed.complete_rpc(dispatched.correlation_id,
+   encode(&Value::I64(25)).unwrap()).unwrap(),
+   crate::wait_registry::Wake::Scheduled);
+  let AsyncOutcome::Complete(bytes)=finished(&restored) else{panic!();};
+  assert_eq!(decode(&bytes).unwrap(),Value::I64(26));
+  assert_eq!(restored.snapshot_waiting(),None);
+  assert_eq!(resumed.stats().registered,0);
+  // In a real crash the original instance is gone; here explicitly
+  // cancel the old instance rather than leaving a second live wait.
+  original.cancel();
+  assert_eq!(finished(&original),
+   AsyncOutcome::Failed(AsyncWakeError::Cancelled));
+  assert_eq!(previous.stats().registered,0);
+  scheduler.shutdown();
+ }
+ #[test]
+ fn checkpoint_recovery_refuses_concurrent_same_request_and_changed_image(){
+  let mut scheduler=Scheduler::new(1,1);
+  let waits=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
+  let src=plan(
+   "async fn q()->i64{let v:i64=await fetch();return v;}"
+  );
+  let image=code();
+  let original=AsyncWakeTask::new(&waits,Arc::clone(&image),
+   Arc::clone(&src),7,vec![],4,Duration::from_secs(5)).unwrap();
+  original.start().unwrap();
+  let issued=next(&original);
+  let checkpoint=original.snapshot_waiting().unwrap();
+  assert!(matches!(AsyncWakeTask::restore_waiting(
+   &waits,Arc::clone(&image),Arc::clone(&src),&checkpoint,
+   image.version,image.release_id,4,Duration::from_secs(5)
+  ),Err(AsyncWakeError::Wait(WaitError::DuplicateSource))));
+  let changed=Arc::new(CodeImage::new(32,[32;32],1,()));
+  assert!(matches!(AsyncWakeTask::restore_waiting(
+   &waits,changed,Arc::clone(&src),&checkpoint,
+   image.version,image.release_id,4,Duration::from_secs(5)
+  ),Err(AsyncWakeError::WrongCodeImage)));
+  let modified=plan(
+   "async fn q()->i64{let v:i64=await fetch();return v+2;}"
+  );
+  let other_registry=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
+  assert!(matches!(AsyncWakeTask::restore_waiting(
+   &other_registry,Arc::clone(&image),modified,&checkpoint,
+   image.version,image.release_id,4,Duration::from_secs(5)
+  ),Err(AsyncWakeError::Plan(_))));
+  assert_eq!(waits.stats().registered,1);
+  assert!(original.is_waiting());
+  assert_eq!(waits.complete_rpc(issued.correlation_id,
+   encode(&Value::I64(6)).unwrap()).unwrap(),
+   crate::wait_registry::Wake::Scheduled);
+  let AsyncOutcome::Complete(data)=finished(&original) else{panic!();};
+  assert_eq!(decode(&data).unwrap(),Value::I64(6));
+  scheduler.shutdown();
+ }
+ #[test]
  fn startup_is_single_admission_and_invalid_namespace_is_rejected(){
   let mut scheduler=Scheduler::new(1,2);
   let waits=Arc::new(WaitRegistry::new(scheduler.handle(),1).unwrap());
