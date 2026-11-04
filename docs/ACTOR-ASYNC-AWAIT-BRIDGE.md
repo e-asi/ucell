@@ -193,3 +193,39 @@ Host callback preserves them. This does not implement durable storage,
 remote acknowledgement, retry scheduling or provider idempotency;
 the Host must persist/reconcile a completed result before it is dropped.
 Compilation and runtime tests remain deferred.
+
+
+## Bounded in-process result custody and retry (source-only, 2026-11-05)
+
+`ucell-nested-vm::retained_reply_queue::RetainedReplyQueue` is a
+thread-safe, **volatile** holding area for already-executed RPC replies.
+It enforces independent maximum reply count and aggregate byte budget;
+`try_store` never drops or evicts a rejected receipt, and returns the
+original `CompletedEffectReply` on full/oversized admission.
+
+`try_deliver_oldest` takes one receipt out of the queue before calling
+the WaitRegistry, avoiding scheduler/provider execution while holding the
+queue mutex. If reply admission still fails, the exact receipt is returned
+to the caller to requeue or reconcile; it is **not silently retried**.
+`take_older_than(now,age,limit)` similarly returns aged receipts to
+an external journal/supervisor without silently deleting completed
+effects. Hosts should call it to transfer unresolved results before
+shutting down or releasing an old CodeImage.
+
+`try_submit_source_effect_custodied` is a convenience Host adapter:
+it attempts immediate ticket-bound reply delivery after provider execution,
+stores only `BufferFull` replies in the bounded custody queue, and passes
+stale/cancelled/unstoreable results with their exact ownership to the
+`on_unstored` reconciliation callback.
+
+This work does **not** persist to disk, survive a process crash, or
+provide provider-side Exactly-Once semantics. A Host must supply its own
+durable intent/result journal and idempotency protocol where required.
+The custody queue cannot transparently make a full WaitRegistry accept
+a reply; it only prevents unnecessary provider re-execution and gives
+the Host explicit control of already-produced bytes.
+
+Source tests cover byte/count limits, rejection with original data,
+stale receipt extraction, executor backpressure handoff, and successful
+reply retry after older ready bytes are consumed. Cargo compilation,
+integration execution and performance measurements are still pending.
