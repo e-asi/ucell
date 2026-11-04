@@ -294,6 +294,10 @@ impl WaitRegistry{
  /// A stale entry from a previously completed wait is ignored.
  pub fn expire_due(&self,now:Instant,limit:usize)->usize{
   if limit==0{return 0;}
+  // Claim deadline winners under the same lock as RPC completion and
+  // cancellation. Previously popping the heap then signalling outside
+  // the lock left a window where an already-due RPC could win instead.
+  // Never enqueue scheduler work while holding the registry mutex.
   let due={
    let mut s=lock(&self.state);
    let mut ids=Vec::new();
@@ -301,17 +305,20 @@ impl WaitRegistry{
     let Some(Reverse((at,ticket)))=s.deadlines.peek().copied() else{break};
     if at>now{break;}
     s.deadlines.pop();
-    if matches!(s.entries.get(&ticket),
-     Some(Registration{deadline:Some(deadline),phase:Phase::Pending,..})
-       if *deadline==at){
-     ids.push(ticket);
+    if let Some(entry)=s.entries.get_mut(&ticket){
+     if entry.deadline==Some(at) && matches!(&entry.phase,Phase::Pending){
+      entry.phase=Phase::Ready{event:WaitEvent::Deadline,notified:false};
+      ids.push(ticket);
+     }
     }
    }
    ids
   };
-  let mut notified=0;
+  let notified=due.len();
   for ticket in due{
-   if self.signal(ticket,WaitEvent::Deadline).is_ok(){notified+=1;}
+   // A closed scheduler retains the Ready event for explicit retry.
+   // Another thread may consume the event before this notification.
+   let _=self.schedule(ticket);
   }
   notified
  }
@@ -554,6 +561,43 @@ mod tests{
   assert_eq!(registry.stats().registered,0);
   scheduler.shutdown();
  }
+ #[test]
+ fn deadline_sweep_claims_bounded_winners_and_preserves_ready_reply(){
+  let mut scheduler=Scheduler::new(1,4);
+  let registry=WaitRegistry::new(scheduler.handle(),4).unwrap();
+  let job=CountJob::new();
+  let at=Instant::now();
+  let a=registry.register(WaitSource::Rpc(701),image(),
+   job.clone(),Some(at)).unwrap();
+  let b=registry.register(WaitSource::Rpc(702),image(),
+   job.clone(),Some(at)).unwrap();
+  let c=registry.register(WaitSource::Rpc(703),image(),
+   job.clone(),Some(at)).unwrap();
+  // An already-committed reply remains the winner even if its
+  // deadline heap entry is later encountered.
+  let future=at+Duration::from_secs(60);
+  let d=registry.register(WaitSource::Rpc(704),image(),
+   job.clone(),Some(future)).unwrap();
+  assert_eq!(registry.try_complete_rpc_owned(704,vec![9]),
+   Ok(Wake::Scheduled));
+  assert_eq!(registry.expire_due(at,1),1);
+  assert_eq!(registry.stats().ready,2);
+  assert_eq!(registry.expire_due(at,1),1);
+  assert_eq!(registry.expire_due(at,1),1);
+  assert_eq!(registry.expire_due(at,1),0);
+  assert_eq!(registry.stats().ready,4);
+  assert_eq!(registry.try_complete_rpc_owned(701,vec![1]),
+   Err((WaitError::AlreadySignalled,vec![1])));
+  wait_count(&job,4);
+  for ticket in [a,b,c]{
+   assert_eq!(registry.take_ready(ticket).unwrap().event,WaitEvent::Deadline);
+  }
+  assert_eq!(registry.take_ready(d).unwrap().event,WaitEvent::Rpc(vec![9]));
+  assert_eq!(registry.stats().reply_bytes,0);
+  assert_eq!(registry.stats().registered,0);
+  scheduler.shutdown();
+ }
+
  #[test]
  fn late_rpc_is_rejected_even_before_deadline_heap_sweep(){
   let mut scheduler=Scheduler::new(1,2);
