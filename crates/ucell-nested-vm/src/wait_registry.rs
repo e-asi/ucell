@@ -266,6 +266,14 @@ impl WaitRegistry{
  pub fn retry_wake(&self,ticket:WaitTicket)->Result<Wake,WaitError>{
   self.schedule(ticket)
  }
+ /// Query whether a ticket is still eligible for first effect
+ /// submission. A timeout, cancellation or reply that has already
+ /// won the registry race must not cause a late Host send.
+ pub fn is_pending(&self,ticket:WaitTicket)->bool{
+  let state=lock(&self.state);
+  matches!(state.entries.get(&ticket),
+   Some(Registration{phase:Phase::Pending,..}))
+ }
  /// Expire at most limit due registrations in one bounded sweep.
  /// A stale entry from a previously completed wait is ignored.
  pub fn expire_due(&self,now:Instant,limit:usize)->usize{
