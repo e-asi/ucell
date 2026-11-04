@@ -80,11 +80,12 @@ impl WaitRegistry{
   });
   if let Some(at)=deadline{s.deadlines.push(Reverse((at,ticket)));}
   if s.deadlines.len()>self.capacity.saturating_mul(4){
-   s.deadlines=s.entries.iter().filter_map(|(ticket,entry)|
-    if matches!(entry.phase,Phase::Pending){
+   let compacted=s.entries.iter().filter_map(|(ticket,entry)|
+    if matches!(&entry.phase,Phase::Pending){
      entry.deadline.map(|at|Reverse((at,*ticket)))
     }else{None}
    ).collect();
+   s.deadlines=compacted;
   }
   Ok(ticket)
  }
@@ -119,7 +120,7 @@ impl WaitRegistry{
   {
    let mut s=lock(&self.state);
    let e=s.entries.get_mut(&ticket).ok_or(WaitError::UnknownTicket)?;
-   if !matches!(e.phase,Phase::Pending){
+   if !matches!(&e.phase,Phase::Pending){
     return Err(WaitError::AlreadySignalled);
    }
    e.phase=Phase::Ready{event,notified:false};
@@ -174,7 +175,7 @@ impl WaitRegistry{
  pub fn take_ready(&self,ticket:WaitTicket)->Option<WaitDelivery>{
   let entry={
    let mut s=lock(&self.state);
-   if !matches!(s.entries.get(&ticket)?.phase,Phase::Ready{..}){
+   if !matches!(&s.entries.get(&ticket)?.phase,Phase::Ready{..}){
     return None;
    }
    let entry=s.entries.remove(&ticket)?;
@@ -192,7 +193,7 @@ impl WaitRegistry{
    if s.closed{return 0;}
    s.closed=true;
    s.entries.iter().filter_map(|(id,e)|
-    matches!(e.phase,Phase::Pending).then_some(*id)
+    matches!(&e.phase,Phase::Pending).then_some(*id)
    ).collect::<Vec<_>>()
   };
   let mut notified=0;
@@ -204,11 +205,191 @@ impl WaitRegistry{
  pub fn stats(&self)->WaitStats{
   let s=lock(&self.state);
   let pending=s.entries.values().filter(|e|
-   matches!(e.phase,Phase::Pending)
+   matches!(&e.phase,Phase::Pending)
   ).count();
   WaitStats{
    registered:s.entries.len(),pending,ready:s.entries.len()-pending,
    deadline_entries:s.deadlines.len(),closed:s.closed,
   }
+ }
+}
+
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use std::sync::atomic::{AtomicUsize,Ordering};
+ use std::thread;
+ use std::time::Duration;
+ use ucell_scheduler::Scheduler;
+ struct CountJob(AtomicUsize);
+ impl CountJob{
+  fn new()->Arc<Self>{Arc::new(Self(AtomicUsize::new(0)))}
+  fn count(&self)->usize{self.0.load(Ordering::Acquire)}
+ }
+ impl Runnable for CountJob{
+  fn run(&self,_budget:usize)->bool{
+   self.0.fetch_add(1,Ordering::AcqRel);
+   false
+  }
+ }
+ fn image()->Arc<CodeImage>{
+  Arc::new(CodeImage::new(77,[77;32],1,()))
+ }
+ fn wait_count(job:&CountJob,expected:usize){
+  let end=Instant::now()+Duration::from_secs(5);
+  while job.count()<expected{
+   assert!(Instant::now()<end,"scheduler did not dispatch signal");
+   thread::yield_now();
+  }
+ }
+ #[test]
+ fn io_completion_wakes_once_and_rejects_stale_generation(){
+  let mut scheduler=Scheduler::new(2,4);
+  let registry=WaitRegistry::new(scheduler.handle(),4).unwrap();
+  let code=image();
+  let job=CountJob::new();
+  let source=WaitSource::Io(OpToken{slot:5,generation:17});
+  let runnable:Arc<dyn Runnable>=job.clone();
+  let ticket=registry.register(source,Arc::clone(&code),runnable,None).unwrap();
+  assert_eq!(registry.stats().pending,1);
+  assert_eq!(registry.complete_io(OpToken{slot:5,generation:16},IoResult::Bytes(8)),
+   Err(WaitError::UnknownSource));
+  assert_eq!(registry.complete_io(OpToken{slot:5,generation:17},IoResult::Bytes(8)),
+   Ok(Wake::Scheduled));
+  wait_count(&job,1);
+  assert_eq!(registry.complete_io(OpToken{slot:5,generation:17},IoResult::Bytes(9)),
+   Err(WaitError::AlreadySignalled));
+  let delivered=registry.take_ready(ticket).unwrap();
+  assert_eq!(delivered.source,source);
+  assert_eq!(delivered.event,WaitEvent::Io(IoResult::Bytes(8)));
+  assert_eq!(delivered.code.version,77);
+  assert!(registry.take_ready(ticket).is_none());
+  assert_eq!(registry.stats().registered,0);
+  assert_eq!(job.count(),1);
+  scheduler.shutdown();
+ }
+ #[test]
+ fn concurrent_reply_and_cancel_wins_once_without_double_enqueue(){
+  let mut scheduler=Scheduler::new(2,1);
+  let registry=Arc::new(WaitRegistry::new(scheduler.handle(),4).unwrap());
+  let job=CountJob::new();
+  let ticket=registry.register(WaitSource::Rpc(43),image(),job.clone(),None)
+   .unwrap();
+  let a=Arc::clone(&registry);
+  let b=Arc::clone(&registry);
+  let one=thread::spawn(move||a.complete_rpc(43,vec![1,2,3]));
+  let two=thread::spawn(move||b.cancel(ticket));
+  let x=one.join().unwrap();let y=two.join().unwrap();
+  assert!(matches!(x,Ok(Wake::Scheduled)|Err(WaitError::AlreadySignalled)));
+  assert!(matches!(y,Ok(Wake::Scheduled)|Err(WaitError::AlreadySignalled)));
+  assert_eq!(x.is_ok() as usize+y.is_ok() as usize,1);
+  wait_count(&job,1);
+  let event=registry.take_ready(ticket).unwrap().event;
+  assert!(matches!(event,WaitEvent::Cancelled|WaitEvent::Rpc(_)));
+  assert_eq!(job.count(),1);
+  scheduler.shutdown();
+ }
+ #[test]
+ fn deadline_expiry_is_bounded_and_stale_timer_does_not_override_io(){
+  let mut scheduler=Scheduler::new(1,2);
+  let registry=WaitRegistry::new(scheduler.handle(),4).unwrap();
+  let job=CountJob::new();
+  let now=Instant::now();
+  let mut ids=Vec::new();
+  for i in 0..3u64{
+   ids.push(registry.register(WaitSource::Timer(100+i),
+    image(),job.clone(),Some(now)).unwrap());
+  }
+  assert_eq!(registry.expire_due(now,1),1);
+  assert_eq!(registry.stats().ready,1);
+  assert_eq!(registry.expire_due(now,1),1);
+  assert_eq!(registry.expire_due(now,1),1);
+  assert_eq!(registry.expire_due(now,1),0);
+  wait_count(&job,3);
+  for id in ids{
+   assert_eq!(registry.take_ready(id).unwrap().event,WaitEvent::Deadline);
+  }
+  assert_eq!(registry.stats().registered,0);
+  scheduler.shutdown();
+ }
+ #[test]
+ fn scheduler_shutdown_defers_delivery_without_losing_event_or_pin(){
+  let mut scheduler=Scheduler::new(1,1);
+  let registry=WaitRegistry::new(scheduler.handle(),2).unwrap();
+  let code=image();
+  let job=CountJob::new();
+  let ticket=registry.register(WaitSource::Rpc(u128::MAX),
+   Arc::clone(&code),job.clone(),None).unwrap();
+  assert!(Arc::strong_count(&code)>=2);
+  scheduler.shutdown();
+  assert_eq!(registry.complete_rpc(u128::MAX,vec![5,6]),
+   Ok(Wake::Deferred));
+  assert_eq!(registry.retry_wake(ticket),Ok(Wake::Deferred));
+  assert_eq!(registry.stats().ready,1);
+  let delivery=registry.take_ready(ticket).unwrap();
+  assert_eq!(delivery.event,WaitEvent::Rpc(vec![5,6]));
+  assert_eq!(delivery.code.release_id,[77;32]);
+  assert_eq!(job.count(),0);
+  drop(delivery);
+  assert_eq!(Arc::strong_count(&code),1);
+ }
+ #[test]
+ fn capacity_and_source_namespace_are_strict_but_ids_never_reuse(){
+  let mut scheduler=Scheduler::new(1,1);
+  let registry=WaitRegistry::new(scheduler.handle(),1).unwrap();
+  let job=CountJob::new();
+  let first=registry.register(WaitSource::Timer(10),image(),job.clone(),None)
+   .unwrap();
+  assert_eq!(registry.register(WaitSource::Timer(10),image(),job.clone(),None),
+   Err(WaitError::DuplicateSource));
+  assert_eq!(registry.register(WaitSource::Timer(11),image(),job.clone(),None),
+   Err(WaitError::Full));
+  registry.fire_timer(10).unwrap();
+  wait_count(&job,1);
+  registry.take_ready(first).unwrap();
+  let second=registry.register(WaitSource::Timer(10),image(),job.clone(),None)
+   .unwrap();
+  assert!(second.0>first.0);
+  assert_eq!(registry.cancel(second),Ok(Wake::Scheduled));
+  wait_count(&job,2);
+  assert_eq!(registry.take_ready(second).unwrap().event,WaitEvent::Cancelled);
+  scheduler.shutdown();
+ }
+ #[test]
+ fn close_cancels_only_pending_and_blocks_new_admission(){
+  let mut scheduler=Scheduler::new(1,1);
+  let registry=WaitRegistry::new(scheduler.handle(),3).unwrap();
+  let job=CountJob::new();
+  let t1=registry.register(WaitSource::Rpc(1),image(),job.clone(),None)
+   .unwrap();
+  let t2=registry.register(WaitSource::Rpc(2),image(),job.clone(),None)
+   .unwrap();
+  registry.complete_rpc(1,vec![9]).unwrap();
+  assert_eq!(registry.close(),1);
+  assert_eq!(registry.close(),0);
+  assert_eq!(registry.register(WaitSource::Rpc(3),image(),job.clone(),None),
+   Err(WaitError::Closed));
+  wait_count(&job,2);
+  assert_eq!(registry.take_ready(t1).unwrap().event,WaitEvent::Rpc(vec![9]));
+  assert_eq!(registry.take_ready(t2).unwrap().event,WaitEvent::Cancelled);
+  assert!(registry.stats().closed);
+  scheduler.shutdown();
+ }
+ #[test]
+ fn rpc_payload_limit_is_enforced_before_signalling(){
+  let mut scheduler=Scheduler::new(1,1);
+  let registry=WaitRegistry::new(scheduler.handle(),1).unwrap();
+  let job=CountJob::new();
+  let t=registry.register(WaitSource::Rpc(99),image(),job.clone(),None)
+   .unwrap();
+  assert_eq!(registry.complete_rpc(99,vec![0;MAX_RPC_BYTES+1]),
+   Err(WaitError::PayloadTooLarge));
+  assert_eq!(registry.stats().pending,1);
+  registry.complete_rpc(99,vec![0;MAX_RPC_BYTES]).unwrap();
+  wait_count(&job,1);
+  assert_eq!(registry.take_ready(t).unwrap().event,
+   WaitEvent::Rpc(vec![0;MAX_RPC_BYTES]));
+  scheduler.shutdown();
  }
 }
