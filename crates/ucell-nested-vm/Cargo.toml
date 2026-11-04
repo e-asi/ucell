@@ -18,3 +18,4 @@ sha2 = "0.10"
 
 [dev-dependencies]
 ucellc-parser = { path = "../ucellc-parser" }
+ucell-lifecycle = { path = "../ucell-lifecycle" }
