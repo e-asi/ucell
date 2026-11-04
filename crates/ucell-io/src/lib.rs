@@ -37,6 +37,7 @@ pub struct ConfirmedCompletion{
 }
 impl ConfirmedCompletion{
  pub fn image_version(&self)->u64{self.callback_pin.code().version}
+ pub fn image_release_id(&self)->[u8;32]{self.callback_pin.code().release_id}
  /// Map completion into a guest-owned result. The result is pinned as
  /// well: returning a native callback/pointer wrapper cannot release
  /// its original code image until the returned resource is dropped.
