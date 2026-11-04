@@ -269,3 +269,188 @@ impl Runnable for AsyncWakeTask{
   self.run_slice(budget.min(u32::MAX as usize) as u32)
  }
 }
+
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use std::thread;
+ use ucell_coro::Status;
+ use ucell_scheduler::Scheduler;
+ use ucell_schema::{encode,decode};
+ use ucellc_parser::{parse,Item};
+ use ucellc_continuation::lower;
+
+ fn plan(source:&str)->Arc<ContinuationPlan>{
+  let ast=parse(source).unwrap();
+  let Item::Function(function)=&ast.items[0] else{panic!("expected fn");};
+  Arc::new(lower(function).unwrap())
+ }
+ fn code()->Arc<CodeImage>{
+  Arc::new(CodeImage::new(31,[31;32],1,()))
+ }
+ fn next(task:&AsyncWakeTask)->PendingEffect{
+  let deadline=Instant::now()+Duration::from_secs(5);
+  loop{
+   if let Some(effect)=task.take_effect(){return effect;}
+   assert!(!task.is_finished(),"async frame finished before await request");
+   assert!(Instant::now()<deadline,"async task did not issue await");
+   thread::yield_now();
+  }
+ }
+ fn finished(task:&AsyncWakeTask)->AsyncOutcome{
+  let deadline=Instant::now()+Duration::from_secs(5);
+  loop{
+   if task.is_finished(){return task.take_result().unwrap();}
+   assert!(Instant::now()<deadline,"async task never completed");
+   thread::yield_now();
+  }
+ }
+ #[test]
+ fn two_real_source_awaits_resume_from_reply_without_replaying_first_effect(){
+  let mut scheduler=Scheduler::new(2,2);
+  let waits=Arc::new(WaitRegistry::new(scheduler.handle(),8).unwrap());
+  let ast=plan(
+   "async fn query(id:i64)->i64{let n:i64=await fetch(id); \
+    let m:i64=await enrich(n);return m+1;}"
+  );
+  let task=AsyncWakeTask::new(&waits,code(),ast,1,
+   vec![Value::I64(7)],15,Duration::from_secs(30)).unwrap();
+  task.start().unwrap();
+  let first=next(&task);
+  assert_eq!(first.request.callee,"fetch");
+  assert_eq!(first.request.arguments,vec![Value::I64(7)]);
+  assert_eq!(first.correlation_id>>64,15);
+  assert!(task.is_waiting());
+  assert!(task.take_effect().is_none());
+  assert_eq!(waits.complete_rpc(first.correlation_id,
+   encode(&Value::I64(13)).unwrap()).unwrap(),
+   crate::wait_registry::Wake::Scheduled);
+  let second=next(&task);
+  assert_eq!(second.request.callee,"enrich");
+  assert_eq!(second.request.arguments,vec![Value::I64(13)]);
+  assert_ne!(second.correlation_id,first.correlation_id);
+  assert_eq!(waits.complete_rpc(second.correlation_id,
+   encode(&Value::I64(40)).unwrap()).unwrap(),
+   crate::wait_registry::Wake::Scheduled);
+  let outcome=finished(&task);
+  let AsyncOutcome::Complete(bytes)=outcome else{panic!("unexpected async fault");};
+  assert_eq!(decode(&bytes).unwrap(),Value::I64(41));
+  assert_eq!(waits.stats().registered,0);
+  assert_eq!(task.take_result(),None);
+  assert!(task.take_effect().is_none());
+  scheduler.shutdown();
+ }
+ #[test]
+ fn namespace_scopes_identical_continuation_request_ids_across_actors(){
+  let mut scheduler=Scheduler::new(2,4);
+  let waits=Arc::new(WaitRegistry::new(scheduler.handle(),4).unwrap());
+  let ast=plan(
+   "async fn query()->i64{let n:i64=await fetch();return n;}"
+  );
+  let a=AsyncWakeTask::new(&waits,code(),Arc::clone(&ast),1,
+   vec![],101,Duration::from_secs(10)).unwrap();
+  let b=AsyncWakeTask::new(&waits,code(),ast,1,
+   vec![],102,Duration::from_secs(10)).unwrap();
+  a.start().unwrap();b.start().unwrap();
+  let ea=next(&a);let eb=next(&b);
+  assert_eq!(ea.request.request_id,eb.request.request_id);
+  assert_ne!(ea.correlation_id,eb.correlation_id);
+  assert_eq!(ea.correlation_id>>64,101);
+  assert_eq!(eb.correlation_id>>64,102);
+  assert_eq!(waits.complete_rpc(ea.correlation_id,
+   encode(&Value::I64(5)).unwrap()).unwrap(),
+   crate::wait_registry::Wake::Scheduled);
+  assert_eq!(waits.complete_rpc(eb.correlation_id,
+   encode(&Value::I64(6)).unwrap()).unwrap(),
+   crate::wait_registry::Wake::Scheduled);
+  let AsyncOutcome::Complete(one)=finished(&a) else{panic!();};
+  let AsyncOutcome::Complete(two)=finished(&b) else{panic!();};
+  assert_eq!(decode(&one).unwrap(),Value::I64(5));
+  assert_eq!(decode(&two).unwrap(),Value::I64(6));
+  scheduler.shutdown();
+ }
+ #[test]
+ fn timeout_delivers_matching_event_and_prevents_effect_replay(){
+  let mut scheduler=Scheduler::new(1,2);
+  let waits=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
+  let ast=plan(
+   "async fn q()->i64{let n:i64=await fetch();return n;}"
+  );
+  let task=AsyncWakeTask::new(&waits,code(),ast,1,
+   vec![],7,Duration::from_millis(10)).unwrap();
+  task.start().unwrap();
+  let effect=next(&task);
+  assert_eq!(waits.expire_due(
+   Instant::now()+Duration::from_secs(1),1
+  ),1);
+  assert_eq!(finished(&task),
+   AsyncOutcome::Failed(AsyncWakeError::Deadline));
+  assert_eq!(waits.stats().registered,0);
+  assert_eq!(waits.complete_rpc(effect.correlation_id,
+   encode(&Value::I64(9)).unwrap()),
+   Err(WaitError::UnknownSource));
+  assert!(task.take_effect().is_none());
+  scheduler.shutdown();
+ }
+ #[test]
+ fn cancel_while_waiting_wakes_once_reclaims_ticket_and_pinned_image(){
+  let mut scheduler=Scheduler::new(1,1);
+  let waits=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
+  let image=code();
+  let ast=plan(
+   "async fn q()->i64{let n:i64=await fetch();return n;}"
+  );
+  let task=AsyncWakeTask::new(&waits,Arc::clone(&image),ast,1,
+   vec![],2,Duration::from_secs(10)).unwrap();
+  task.start().unwrap();
+  let pending=next(&task);
+  assert!(Arc::strong_count(&image)>1);
+  task.cancel();
+  assert_eq!(finished(&task),AsyncOutcome::Failed(AsyncWakeError::Cancelled));
+  assert_eq!(waits.stats().registered,0);
+  assert!(task.take_effect().is_none());
+  assert_eq!(waits.complete_rpc(pending.correlation_id,vec![]),
+   Err(WaitError::UnknownSource));
+  drop(task);drop(waits);
+  assert_eq!(Arc::strong_count(&image),1);
+  scheduler.shutdown();
+ }
+ #[test]
+ fn wrong_rpc_key_cannot_unblock_frame_or_replay_start(){
+  let mut scheduler=Scheduler::new(1,2);
+  let waits=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
+  let ast=plan(
+   "async fn q()->i64{let n:i64=await fetch();return n;}"
+  );
+  let task=AsyncWakeTask::new(&waits,code(),ast,1,
+   vec![],3,Duration::from_secs(10)).unwrap();
+  task.start().unwrap();
+  let pending=next(&task);
+  assert_eq!(waits.complete_rpc(pending.correlation_id+1,vec![]),
+   Err(WaitError::UnknownSource));
+  assert!(task.is_waiting());
+  assert!(task.take_effect().is_none());
+  assert!(!task.is_finished());
+  task.cancel();
+  assert_eq!(finished(&task),AsyncOutcome::Failed(AsyncWakeError::Cancelled));
+  scheduler.shutdown();
+ }
+ #[test]
+ fn startup_is_single_admission_and_invalid_namespace_is_rejected(){
+  let mut scheduler=Scheduler::new(1,2);
+  let waits=Arc::new(WaitRegistry::new(scheduler.handle(),1).unwrap());
+  let ast=plan("async fn answer()->i64{return 12;}");
+  assert!(matches!(AsyncWakeTask::new(&waits,code(),Arc::clone(&ast),
+   1,vec![],0,Duration::from_secs(5)),
+   Err(AsyncWakeError::InvalidNamespace)));
+  let task=AsyncWakeTask::new(&waits,code(),ast,1,
+   vec![],4,Duration::from_secs(5)).unwrap();
+  task.start().unwrap();
+  assert!(task.start().is_err());
+  let AsyncOutcome::Complete(bytes)=finished(&task) else{panic!();};
+  assert_eq!(decode(&bytes).unwrap(),Value::I64(12));
+  assert!(!task.is_waiting());
+  scheduler.shutdown();
+ }
+}
