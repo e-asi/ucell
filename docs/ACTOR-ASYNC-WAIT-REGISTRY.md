@@ -45,6 +45,14 @@ let delivery = waits.take_ready(ticket);
 
 这层不会提交操作系统 I/O，不负责分配、释放仍在内核使用的缓冲区，也不隐式丢弃未确认结果。确认事件的原 NativeIo 回调 pin 保留到处理完成并交接等待表的 CodeImage 引用；未注册/错误版本的 ACK 仍作为显式错误报告。
 
+## 源级 `.cer await` 连接层（本轮补充）
+
+已有 `WaitRegistry` 现在通过 `ucell-nested-vm::async_wake::AsyncWakeTask` 接到 `ucellc-continuation`、`ucell-async-vm::PlanMachine` 和 `ucell-coro::Frame`。`AsyncWakeTask` 的首次入队与后续唤醒使用此注册表的同一个 Scheduler；收到 `Step::Waiting` 后注册 RPC Source，释放工作线程；Host 通过 `take_effect` 领取已注册的单次效果意图，`complete_rpc` 将规范化响应准确送回原 Frame。多个 `await` 可顺序执行，不需要重复执行前序计算。
+
+RPC 结果发送者需要在背压时保留原 payload，因此额外新增 `try_complete_rpc_owned(id,Vec<u8>)`；在 `BufferFull`、不存在的请求 ID、错误长度和重复完成时将**原始 Vec** 与错误一起返回，避免外部效果成功后因队列容量失去响应。老接口 `complete_rpc` 保持不变供无需保留原 Vec 的调用方使用。
+
+`AsyncWakeTask::snapshot_waiting` 只允许在效果意图已被 Host 领取后生成带 CodeImage / Actor namespace / request ID 的规范化快照信封；`restore_waiting` 以 `Frame::from_waiting` 恢复原 RPC 等待而**不自动重发外部效果**。详见 [`ACTOR-ASYNC-AWAIT-BRIDGE.md`](ACTOR-ASYNC-AWAIT-BRIDGE.md)。
+
 ## 尚未完成
 
 1. `.cer await` → Actor 递归 Typed MIR 的 `Await/Resume` 指令和参数恢复绑定。
