@@ -323,17 +323,24 @@ impl AsyncWakeTask{
   }else if s.started{Event::Continue}else{
    s.started=true;Event::Start
   };
+  let cancelled_event=matches!(&event,Event::Cancel);
   let next=self.frame.resume(event,budget.min(MAX_SLICE));
   match next{
+   Ok(Step::Yield) if cancelled_event=>{
+    self.finish(&mut s,AsyncOutcome::Failed(AsyncWakeError::Cancelled));
+    false
+   }
    Ok(Step::Yield)=>true,
    Ok(Step::Complete(bytes))=>{
-    let outcome=if self.cancel_requested.load(Ordering::Acquire){
+    let outcome=if cancelled_event||
+      self.cancel_requested.load(Ordering::Acquire){
      AsyncOutcome::Failed(AsyncWakeError::Cancelled)
     }else{AsyncOutcome::Complete(bytes)};
     self.finish(&mut s,outcome);false
    }
    Ok(Step::Failed(reason))=>{
-    let error=if self.cancel_requested.load(Ordering::Acquire){
+    let error=if cancelled_event||
+      self.cancel_requested.load(Ordering::Acquire){
      AsyncWakeError::Cancelled
     }else if reason=="await timeout"{
      AsyncWakeError::Deadline
@@ -343,7 +350,9 @@ impl AsyncWakeTask{
     self.finish(&mut s,AsyncOutcome::Failed(error));false
    }
    Err(err)=>{
-    self.finish(&mut s,AsyncOutcome::Failed(AsyncWakeError::Frame(err)));
+    let error=if cancelled_event{AsyncWakeError::Cancelled}
+     else{AsyncWakeError::Frame(err)};
+    self.finish(&mut s,AsyncOutcome::Failed(error));
     false
    }
    Ok(Step::Waiting{request_id})=>{
