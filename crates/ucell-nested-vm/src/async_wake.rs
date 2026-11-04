@@ -595,6 +595,12 @@ mod tests{
    &waits,Arc::clone(&image),Arc::clone(&src),&checkpoint,
    image.version,image.release_id,4,Duration::from_secs(5)
   ),Err(AsyncWakeError::Wait(WaitError::DuplicateSource))));
+  // Same release but wrong Actor namespace must also fail closed.
+  let alternate=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
+  assert!(matches!(AsyncWakeTask::restore_waiting(
+   &alternate,Arc::clone(&image),Arc::clone(&src),&checkpoint,
+   image.version,image.release_id,5,Duration::from_secs(5)
+  ),Err(AsyncWakeError::WrongCodeImage)));
   let changed=Arc::new(CodeImage::new(32,[32;32],1,()));
   assert!(matches!(AsyncWakeTask::restore_waiting(
    &waits,changed,Arc::clone(&src),&checkpoint,
