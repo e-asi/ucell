@@ -436,6 +436,35 @@ mod tests{
   scheduler.shutdown();
  }
  #[test]
+ fn total_retained_rpc_reply_bytes_are_bounded_across_multiple_waiters(){
+  let mut scheduler=Scheduler::new(1,1);
+  let registry=WaitRegistry::with_reply_budget(
+   scheduler.handle(),4,1024
+  ).unwrap();
+  let first=CountJob::new();let second=CountJob::new();
+  let t1=registry.register(WaitSource::Rpc(1),image(),first.clone(),None)
+   .unwrap();
+  let t2=registry.register(WaitSource::Rpc(2),image(),second.clone(),None)
+   .unwrap();
+  assert_eq!(registry.complete_rpc(1,vec![1;800]),Ok(Wake::Scheduled));
+  assert_eq!(registry.stats().reply_bytes,800);
+  assert_eq!(registry.complete_rpc(2,vec![2;300]),
+   Err(WaitError::BufferFull));
+  assert_eq!(registry.stats().pending,1);
+  assert_eq!(registry.stats().reply_bytes,800);
+  wait_count(&first,1);
+  assert_eq!(registry.take_ready(t1).unwrap().event,
+   WaitEvent::Rpc(vec![1;800]));
+  assert_eq!(registry.stats().reply_bytes,0);
+  assert_eq!(registry.complete_rpc(2,vec![2;300]),Ok(Wake::Scheduled));
+  wait_count(&second,1);
+  assert_eq!(registry.take_ready(t2).unwrap().event,
+   WaitEvent::Rpc(vec![2;300]));
+  assert_eq!(registry.stats().reply_bytes,0);
+  assert_eq!(registry.stats().registered,0);
+  scheduler.shutdown();
+ }
+ #[test]
  fn confirmed_os_io_wake_preserves_callback_pin_until_dispatch(){
   use ucell_io::OperationTable;
   use ucell_lifecycle::{ResidencyRegistry,RetainReason};
