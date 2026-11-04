@@ -205,7 +205,11 @@ impl AsyncWakeTask{
   // a late outbox consumer must not start the effect afterward.
   let Some(wait)=s.awaiting else{return None;};
   let Some(registry)=self.registry.upgrade() else{return None;};
-  if !registry.is_pending(wait.ticket){
+  // Atomically claim this exact RPC ticket before transferring ownership.
+  // Another dispatcher cannot claim it again, even if the first caller
+  // is slow to begin I/O. Cancellation after this handoff is best-effort.
+  if s.effect.is_none() ||
+     !registry.claim_rpc_effect(wait.ticket,wait.correlation_id){
    s.effect=None;
    return None;
   }
@@ -419,6 +423,37 @@ mod tests{
    thread::yield_now();
   }
  }
+ #[test]
+ fn source_effect_claim_is_unique_across_concurrent_consumers(){
+  let mut scheduler=Scheduler::new(2,2);
+  let waits=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
+  let task=AsyncWakeTask::new(&waits,code(),plan(
+   "async fn q()->i64{let n:i64=await fetch();return n;}"
+  ),1,vec![],95,Duration::from_secs(30)).unwrap();
+  task.start().unwrap();
+  let until=Instant::now()+Duration::from_secs(5);
+  while !task.is_waiting(){
+   assert!(Instant::now()<until);
+   thread::yield_now();
+  }
+  let a=Arc::clone(&task);
+  let b=Arc::clone(&task);
+  let first=thread::spawn(move||a.take_effect());
+  let second=thread::spawn(move||b.take_effect());
+  let owned=[first.join().unwrap(),second.join().unwrap()];
+  assert_eq!(owned.iter().filter(|item|item.is_some()).count(),1);
+  let effect=owned.into_iter().flatten().next().unwrap();
+  assert!(!waits.claim_rpc_effect(effect.ticket,effect.correlation_id));
+  assert!(task.snapshot_waiting().is_some(),
+   "a handed-off intent can only recover as waiting, never replay");
+  assert_eq!(waits.complete_rpc(effect.correlation_id,
+   encode(&Value::I64(8)).unwrap()).unwrap(),
+   crate::wait_registry::Wake::Scheduled);
+  let AsyncOutcome::Complete(bytes)=finished(&task) else{panic!();};
+  assert_eq!(decode(&bytes).unwrap(),Value::I64(8));
+  scheduler.shutdown();
+ }
+
  #[test]
  fn two_real_source_awaits_resume_from_reply_without_replaying_first_effect(){
   let mut scheduler=Scheduler::new(2,2);
