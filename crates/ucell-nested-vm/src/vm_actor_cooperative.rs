@@ -299,6 +299,14 @@ mod tests{
         let bridge=CooperativeVmActor::spawn(&vm,4,Arc::clone(&plan),
             image,plan.contract().state_initial.clone(),1).unwrap();
         let result=bridge.try_call(7,vec![Value::U64(99)]).unwrap();
+        // First ensure the admitted Handler has acquired its external
+        // work lease. A pause racing BEFORE dispatch may legitimately
+        // reject that call instead of pretending it was already active.
+        let started=std::time::Instant::now()+Duration::from_secs(5);
+        while bridge.executed_slices()==0{
+            assert!(std::time::Instant::now()<started);
+            std::thread::yield_now();
+        }
         let pause=bridge.actor().request_pause_after_drain().unwrap();
         assert_eq!(result.recv_timeout(Duration::from_secs(5)).unwrap(),
             Ok(WireValue::U64(99)));
