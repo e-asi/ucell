@@ -59,6 +59,14 @@
 - 增加锁排他回归测试源码：持有校验 fence 时 `try_write` 应失败，释放后应成功；原有成功发布与校验失败后保留暂停令牌的测试继续适用。
 - 注意：旧 `resume_all` 方法仍为兼容保留，但不自行验证路由；新 VM 发布流程应调用 `resume_verified`。本轮未执行编译、测试或性能基准；不涉及持久化崩溃恢复。
 
+## 2026-11-05 源级 Actor Handler 进入 VM 邮箱（SRC）
+
+- 新增 `ucell-nested-vm::vm_actor_bridge::VmActorBridge`：一个真实的 `ucell-runtime::Vm` ActorRef，处理带 `handler_id`、Typed MIR 参数和一次性回复通道的请求；每次调用均以绑定的 `ActorPlan`、`ActorStore`、`CodeImage` 执行并通过 ActorStore revision 锁原子发布完整状态。调用方使用 `try_call` 非阻塞地向有界邮箱提交，容量不足、暂停或关闭时返回原始请求所有权。
+- 同一桥支持解释型 Typed MIR Handler 与不安全原生 `NativeEntrypoint` 两种模式。原生入口必须由外层已验证 CodeImage 的签名/ABI 元数据解析，桥本身不认证原生函数地址；暂不支持在执行中替换此桥的代码镜像。
+- 每条消息最多执行指定数量的 MIR/native 指令预算。预算内未完成则取消本次调用并**不提交部分状态**，避免无限占用 VM Scheduler 线程。此版本是**受限同步单消息 Handler 桥**，不声称实现多调度片续体或完整异步 Actor Handler。
+- 补充 Actor 邮箱顺序执行/状态递增、未知 Handler、执行预算取消、热更新暂停中请求拒绝与恢复后重试等测试源码。仍遵守暂不编译/测试的开发阶段约定。
+- 与既定方向一致，不实现磁盘日志或崩溃持久化恢复。下一步是为大计算量 Handler 增加真正的独立续体与跨调度片公平执行。
+
 ## 约束与架构边界
 
 1. **语言核心绝不依赖 SQL / PostgreSQL / 远端数据库 / 外部权威租约。**
