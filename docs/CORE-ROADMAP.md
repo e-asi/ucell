@@ -74,6 +74,15 @@
 - 此示例使用 Typed MIR 的进程内执行路径。LLVM 原生路径已有 `unsafe VmActorBridge::spawn_native` 接口，但实际加载、认证 native `entry` 和 CodeImage 元数据仍需要后续编译/加载器集成。
 - 现阶段单条消息采取有上限的同步执行预算；超出预算**拒绝提交状态**，不是跨调度片可续跑的完整 Actor Handler。后续以独立续体保存、优先级/公平调度、异步完成投递替换此执行策略。
 
+## 2026-11-05 真实 VM Actor 跨调度时间片续跑（SRC）
+
+- `ucell-runtime::Vm::scheduler_handle()` 对执行器开放统一 VM Scheduler 的任务准入句柄，不需要创建第二套 worker。
+- 新增 `ucell-nested-vm::vm_actor_cooperative::CooperativeVmActor`。Actor 邮箱本身只负责高效接收请求；真正执行在同一 VM Scheduler 上由单独的 `Runnable` 按 `quantum` 推进。每条 Handler 续体保留原始 `ActorInvocation` 或 `NativeActorInvocation`，预算耗尽时**继续下个时间片**，而不是取消/重复启动。一个 Actor 仅允许一条活动续体，按 FIFO 顺序提交各消息的最终状态。
+- 独立有限 `inflight` 预算约束已从邮箱取出的续体数量；内部排队满时回复明确错误。每条已准入的续体持有 `ActorWorkGuard`，在所有执行、状态 CAS 与资源清理结束之前阻止热更新安全点过早成立。CodeImage 被执行器持有，原生函数必须通过 `unsafe spawn_native(handler_id,entry)` 预先正确认证并绑定 Handler ID。
+- `examples/vm-actor-bridge` 已切换使用 `CooperativeVmActor`、每片 1 指令的演示，并断言实际执行时间片数超过 2；新增 FIFO 两次调用与暂停屏障的回归测试源码。
+- **仍有限制**：当前仅为进程内 Actor Handler 调度，不是完整 await/网络 Reactor；VM 正常关闭时排队任务的统一取消/回包，以及原生代码装载器和热更新切换至新代码的桥接仍需继续开发。所有源码未经过 Cargo 编译和单元测试验收。
+- 不开发持久化崩溃恢复功能。
+
 ## 约束与架构边界
 
 1. **语言核心绝不依赖 SQL / PostgreSQL / 远端数据库 / 外部权威租约。**
