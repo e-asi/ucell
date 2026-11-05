@@ -92,6 +92,14 @@
 - 新增 VM Hook 关闭顺序、单次执行、异常隔离以及排队/停驻 Handler 自动取消的回归测试源码。
 - **边界**：尚未进入协作执行器的普通 VM Actor Mailbox 消息由原 Actor 关闭逻辑释放，其 reply channel 可能表现为断开而非 `Fault::Cancelled`；后续如需统一明确取消事件，应在邮箱撤销接口上建立一次性回包协议。仍为源码阶段，尚未执行 Cargo 编译/测试。
 
+## 2026-11-05 VM Actor 邮箱请求取消回包统一（SRC）
+
+- 原 `VmActorCall` 直接持有 `mpsc::Sender`，VM 关闭时尚未转交执行器的邮箱消息被销毁只会导致接收端断开。现引入 `VmActorReply` 一次性回复所有者：正常 Handler 或协作续体通过 `send` 完成一次结果投递；请求若未执行就被 Actor 关闭丢弃，`Drop` 自动投递 `Err(Fault::Cancelled)`。
+- 一次性完成标记保证：正常回包之后销毁消息不会追加虚假取消，重复 `send` 返回错误；即使上层 reply receiver 已断开，仍不会重复尝试。该保护为进程内所有权语义，不涉及持久化恢复。
+- `VmActorCall::new(handler_id,arguments,reply)` 接受常规 `mpsc::Sender` 并封装一次性回复；同步 VM Actor Bridge 和协作式 Bridge 均改用同一消息构造方式。直接创建 `VmActorCall` 时 `reply` 类型现为 `VmActorReply`，外部调用方应迁移到 `new`。
+- 新增 VM 关闭竞态源码回归：一个 Handler 正在执行、另一个请求在 Actor 邮箱未被处理时，后者应立即收到 `Cancelled`，前者允许完成当前调用；另检查正常回包不会触发额外取消。
+- 此外已有协作执行器内部待运行/停驻续体的取消路径继续使用同一个回复所有者。当前仅提交源码，**尚未运行 Cargo 编译、单元测试和性能基准**。
+
 ## 约束与架构边界
 
 1. **语言核心绝不依赖 SQL / PostgreSQL / 远端数据库 / 外部权威租约。**
