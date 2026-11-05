@@ -5,7 +5,7 @@
 //! No durable checkpointing or process crash recovery is involved.
 use std::collections::VecDeque;
 use std::sync::{Arc,Mutex,MutexGuard,Weak,mpsc};
-use std::sync::atomic::{AtomicUsize,Ordering};
+use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
 use ucell_code_lifetime::CodeImage;
 use ucell_runtime::{ActorContext,ActorDecision,ActorRef,ActorWorkGuard,SendError,Vm};
 use ucell_scheduler::{Runnable,SchedulerHandle};
@@ -63,6 +63,7 @@ struct Driver{
     actor:Mutex<Weak<ActorRef<VmActorCall>>>,
     inner:Mutex<Inner>,
     slices:AtomicUsize,
+    closing:AtomicBool,
 }
 fn lock<T>(mutex:&Mutex<T>)->MutexGuard<'_,T>{
     mutex.lock().unwrap_or_else(|p|p.into_inner())
@@ -85,6 +86,11 @@ impl Driver{
             }
         };
         let mut inner=lock(&self.inner);
+        if self.closing.load(Ordering::Acquire){
+            drop(inner);
+            let _=call.reply.send(Err(Fault::Cancelled));
+            return;
+        }
         if inner.inflight>=self.capacity{
             drop(inner);
             Self::fail(call,"VM Actor continuation admission is full");
@@ -100,7 +106,9 @@ impl Driver{
                 inner.inflight=0;
                 drop(inner);
                 for queued in rejected{
-                    Self::fail(queued.call,"VM scheduler has stopped");
+                    let Queued{call,_lease}=queued;
+                    Self::fail(call,"VM scheduler has stopped");
+                    drop(_lease);
                 }
             }
         }
@@ -134,17 +142,25 @@ impl Driver{
     /// The current in-flight Handler may finish its already-started turn,
     /// matching the VM Actor close contract.
     fn cancel_queued(&self)->usize{
-        let pending={
+        self.closing.store(true,Ordering::Release);
+        let (pending,parked)={
             let mut state=lock(&self.inner);
             let pending=state.queue.drain(..).collect::<Vec<_>>();
-            state.inflight-=pending.len();
-            pending
+            let parked=state.current.take();
+            state.inflight-=pending.len()+usize::from(parked.is_some());
+            (pending,parked)
         };
-        let count=pending.len();
+        let count=pending.len()+usize::from(parked.is_some());
         for queued in pending{
-            let _=queued.call.reply.send(Err(Fault::Cancelled));
-            // Lease release and CodeImage destructor are outside locks.
-            drop(queued);
+            let Queued{call,_lease}=queued;
+            let _=call.reply.send(Err(Fault::Cancelled));
+            drop(_lease);
+        }
+        if let Some(Active{invocation,queued})=parked{
+            let Queued{call,_lease}=queued;
+            let _=call.reply.send(Err(Fault::Cancelled));
+            drop(invocation);
+            drop(_lease);
         }
         count
     }
@@ -168,8 +184,9 @@ impl Runnable for Driver{
                         Ok(active)=>Some(active),
                         Err((queued,error))=>{
                             drop(inner);
-                            let _=queued.call.reply.send(Err(error));
-                            drop(queued);
+                            let Queued{call,_lease}=queued;
+                            let _=call.reply.send(Err(error));
+                            drop(_lease);
                             self.finish_slot();
                             let mut inner=lock(&self.inner);
                             if inner.queue.is_empty(){
@@ -189,17 +206,41 @@ impl Runnable for Driver{
         let Some(active)=active else{return false;};
         self.slices.fetch_add(1,Ordering::Relaxed);
         let quantum=self.quantum.min(budget.max(1));
-        if active.invocation.slice(quantum){
+        let yielded=active.invocation.slice(quantum);
+        // Shutdown cancels a yielded or just-finished invocation before
+        // publishing any new state. A running native call may execute its
+        // current bounded slice, but cannot be rescheduled indefinitely.
+        if self.closing.load(Ordering::Acquire){
+            let Active{invocation,queued}=active;
+            let Queued{call,_lease}=queued;
+            let _=call.reply.send(Err(Fault::Cancelled));
+            drop(invocation);
+            drop(_lease);
+            self.finish_slot();
+            return false;
+        }
+        if yielded{
             let mut inner=lock(&self.inner);
-            inner.current=Some(active);
-            return true;
+            // Closing is also checked under the queue lock so a
+            // concurrent shutdown sweep cannot miss this parked frame.
+            if !self.closing.load(Ordering::Acquire){
+                inner.current=Some(active);
+                return true;
+            }
+            drop(inner);
+            let Active{invocation,queued}=active;
+            let Queued{call,_lease}=queued;
+            let _=call.reply.send(Err(Fault::Cancelled));
+            drop(invocation);
+            drop(_lease);
+            self.finish_slot();
+            return false;
         }
         let Active{invocation,queued}=active;
         let result=invocation.commit(&self.store);
-        let _=queued.call.reply.send(result);
-        // Dispose guest resources and release the Actor work lease
-        // BEFORE publishing an upgrade safepoint.
-        drop(queued);
+        let Queued{call,_lease}=queued;
+        let _=call.reply.send(result);
+        drop(_lease);
         self.finish_slot();
         let mut inner=lock(&self.inner);
         if inner.queue.is_empty(){
@@ -253,6 +294,7 @@ impl CooperativeVmActor{
                 scheduled:false,inflight:0,
             }),
             slices:AtomicUsize::new(0),
+            closing:AtomicBool::new(false),
         });
         let task=Arc::clone(&driver);
         let actor=Arc::new(vm.spawn(capacity,
@@ -262,6 +304,12 @@ impl CooperativeVmActor{
             }
         ).map_err(VmActorBridgeError::Runtime)?);
         *lock(&driver.actor)=Arc::downgrade(&actor);
+        let shutdown=Arc::downgrade(&driver);
+        vm.register_shutdown_hook(move||{
+            if let Some(driver)=shutdown.upgrade(){
+                driver.cancel_queued();
+            }
+        }).map_err(VmActorBridgeError::Runtime)?;
         Ok(Self{actor,driver})
     }
     pub fn actor(&self)->&ActorRef<VmActorCall>{&self.actor}
