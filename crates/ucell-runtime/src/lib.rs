@@ -417,6 +417,8 @@ pub struct Runtime {
     // Registry is weak and grows with live Actors. Compact stale entries
     // at geometric thresholds to bound churn costs on very large systems.
     actors: Mutex<Vec<Weak<dyn ShutdownActor>>>,
+    shutdown_hooks: Mutex<Vec<Box<dyn FnOnce()+Send+'static>>>,
+
 }
 
 /// Typed process-local address; generation never reused in this initial runtime.
@@ -838,6 +840,20 @@ impl<M: Send + 'static> ActorRef<M> {
     }
 }
 impl Runtime {
+    /// Register process-local cleanup that runs after all Actor mailboxes
+    /// have been marked closed, but before scheduler workers are joined.
+    /// Registration and shutdown seal are ordered by the actor registry lock.
+    /// Hooks must not block on VM scheduler work or panic out of shutdown.
+    pub fn register_shutdown_hook<F>(&self,callback:F)->Result<(),RuntimeError>
+    where F:FnOnce()+Send+'static{
+        let _registry=lock(&self.actors);
+        if self.shutdown_requested.load(Ordering::Acquire) ||
+            self.scheduler.handle().is_stopped(){
+            return Err(RuntimeError::Shutdown);
+        }
+        lock(&self.shutdown_hooks).push(Box::new(callback));
+        Ok(())
+    }
     /// Share VM scheduling admission with cooperative Actor continuations.
     /// The handle cannot stop workers or mutate VM lifecycle ownership.
     pub fn scheduler_handle(&self)->SchedulerHandle{
@@ -851,6 +867,7 @@ impl Runtime {
             shutdown_requested: std::sync::atomic::AtomicBool::new(false),
             next_slot: AtomicU64::new(1),
             actors: Mutex::new(Vec::new()),
+            shutdown_hooks: Mutex::new(Vec::new()),
         })
     }
     pub fn spawn<M, F>(&self, capacity: usize, handler: F) -> Result<ActorRef<M>, RuntimeError>
@@ -942,12 +959,21 @@ impl Runtime {
                 live.push(actor);
             }
         }
-        // Phase 2: release abandoned messages and publish terminal
+        // Phase 2: run registered VM resource cleanup after every Actor
+        // has been sealed, before waiting for worker threads. Guest hooks
+        // and their panic payloads are destroyed outside internal locks.
+        let hooks=std::mem::take(&mut *lock(&self.shutdown_hooks));
+        for hook in hooks{
+            if let Err(payload)=catch_unwind(AssertUnwindSafe(hook)){
+                discard_untrusted(payload);
+            }
+        }
+        // Phase 3: release abandoned messages and publish terminal
         // notifications. Even reentrant callbacks now observe every
         // sibling Actor as closed.
         for finalize in finish {finalize();}
         drop(live);
-        // Phase 3: wait for already executing handler turns to finish.
+        // Phase 4: wait for already executing handler turns to finish.
         self.scheduler.shutdown();
     }
 }
