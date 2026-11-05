@@ -59,6 +59,12 @@ fn canonical_trusted_file(path: &Path) -> Result<PathBuf, LoadError> {
     Ok(canonical)
 }
 
+fn valid_stackless_symbol_name(name:&str)->bool{
+    name.len()<=256 && name.len()>"ucell_stackless_".len() &&
+    name.starts_with("ucell_stackless_") &&
+    name.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'_')
+}
+
 pub struct NativeCode {
     _library: Library,
     path: PathBuf,
@@ -92,8 +98,7 @@ impl NativeCode {
     pub unsafe fn resolve_stackless_entry(
         &self,name:&str
     )->Result<unsafe extern "C" fn(*mut u8,*mut u32)->i32,LoadError>{
-        if name.len()>256 || !name.starts_with("ucell_stackless_") ||
-           !name.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'_'){
+        if !valid_stackless_symbol_name(name){
             return Err(LoadError::InvalidSymbol);
         }
         let symbol:Symbol<'_,unsafe extern "C" fn(*mut u8,*mut u32)->i32>=
@@ -143,6 +148,22 @@ impl NativeCode {
     }
 }
 
+/// Load a compiler-generated stackless Actor library without requiring
+/// the unrelated GuestV1 table. The library stays owned by CodeImage.
+///
+/// # Safety
+/// Only use with an immutable authenticated native artifact and trusted
+/// complete dependency closure. The caller must separately check the
+/// signed Handler symbol/ABI/fingerprint manifest before executing it.
+/// This loader verifies only the staged file's SHA-256 and path boundary.
+pub unsafe fn image_from_trusted_stackless_native(
+    version:u64,release:[u8;32],schema:u32,
+    path:&Path,expected_sha256:[u8;32],
+)->Result<Arc<CodeImage>,LoadError>{
+    let library=unsafe{NativeCode::open_trusted(path,expected_sha256)?};
+    Ok(Arc::new(CodeImage::new(version,release,schema,library)))
+}
+
 /// The CodeImage is the lifetime root for native code. All native user work
 /// must clone this guard BEFORE acquiring any function pointer, not after.
 pub unsafe fn image_from_trusted_native(
@@ -165,6 +186,19 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn compiler_stackless_symbol_names_reject_injection_and_empty_suffix(){
+        assert!(valid_stackless_symbol_name("ucell_stackless_actor_counter"));
+        for name in ["", "ucell_stackless_", "ucell_guest_v1",
+            "ucell_stackless_/tmp", "ucell_stackless_foo\\0bar",
+            "ucell_stackless_actor-name"]{
+            assert!(!valid_stackless_symbol_name(name));
+        }
+        assert!(!valid_stackless_symbol_name(
+            &format!("ucell_stackless_{}", "a".repeat(300))
+        ));
+    }
 
     #[test]
     fn streaming_hash_matches_contiguous_hash_at_chunk_boundaries() {
