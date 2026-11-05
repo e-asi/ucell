@@ -2,6 +2,14 @@
 
 分支：`feature/runtime-s0`。目标：实现一门具备 Erlang 式轻量 Actor、高并发、监督、代码热更新能力，并拥有现代静态类型和 LLVM 原生编译的新语言。
 
+## 2026-11-05 范围与命名决议（覆盖此前恢复相关规划）
+
+- **统一对外命名为 VM（ucell VM / 虚拟机运行时）**：Actor Scheduler、Mailbox、EffectExecutor、CodeImage、模块加载与热更新属于 VM 内部组件。此前架构描述中的通用“Host Runtime / Host”应理解并逐步改写为“VM”；已有 `HostV1`、`GuestV1`、`Host` callback 等 ABI 标识暂时保持，避免无意义的二进制兼容破坏。
+- **不做进程或机器崩溃后的业务状态恢复**：不开发 WAL、持久化 effect journal、结果落盘、断电重放、跨进程 checkpoint 恢复、分布式 Exactly-Once 或作为语言内核前提的数据库恢复逻辑。旧文档中这些内容均退出核心开发计划。
+- **保留正常运行所必需的能力**：Actor 监督与重启、进程内 await 的暂停/继续、取消/超时、有限背压缓冲、CodeImage 版本隔离、热更新时 Actor 状态迁移以及失败时不破坏正在运行的旧版本。这些不是崩溃后的持久化恢复。
+- **简化后续研发优先级**：优先贯通 `.cer → 类型检查/Typed MIR → LLVM → 原生 Actor Handler → VM Scheduler/异步 I/O → 热更新`。现有内存型 `RetainedReplyQueue` 可服务当前运行的背压，但不继续扩展为持久化恢复框架。
+- 过往带有“恢复”“journal”“Host”的历史文档描述仅作设计过程记录，与以上决议冲突时，以本节为准。
+
 ## 约束与架构边界
 
 1. **语言核心绝不依赖 SQL / PostgreSQL / 远端数据库 / 外部权威租约。**
