@@ -372,6 +372,30 @@ mod tests{
         }
     }
     #[test]
+    fn verified_route_fence_excludes_rebind_writers_until_released(){
+        let registry=CodeRegistry::new(image(1),3).unwrap();
+        let mut vm=Runtime::new(1,1).unwrap();
+        let route=VersionedActorRoute::spawn(
+            &vm,3,registry.active(),
+            |_:u64,_|ActorDecision::Continue,
+        ).unwrap();
+        let pauses=ActorPauseBatch::acquire(&[route.actor()]).unwrap();
+        assert!(pauses.all_quiescent());
+        // The final gate holds an actual read guard, not merely a
+        // snapshot which a competing route writer could invalidate.
+        let routes=[&route];
+        let fence=fence_paused_routes(&pauses,&routes,&registry).unwrap();
+        assert!(route.selected.try_write().is_err(),
+            "no route writer may slip across the verification boundary");
+        drop(fence);
+        assert!(route.selected.try_write().is_ok(),
+            "the final fence must release its read guards");
+        assert!(matches!(pauses.resume_all(),Ok(1)));
+        assert!(route.actor().try_send(1).is_ok());
+        vm.shutdown();
+    }
+
+    #[test]
     fn async_native_cleanup_hooks_do_not_run_before_completion(){
         let registry=CodeRegistry::new(image(1),2).unwrap();
         let mut runtime=Runtime::new(1,1).unwrap();
