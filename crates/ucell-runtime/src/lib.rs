@@ -392,6 +392,12 @@ where
 /// Primary Actor runtime with M:N work-stealing scheduling.
 /// Actor mailbox admission is serialized by its own mutex; each Actor holds
 /// only one scheduling token while queued/running, preventing parallel handlers.
+/// Public entry point for the ucell virtual machine.
+/// `Runtime` remains an alias-compatible implementation name for existing
+/// integrations; new applications should prefer `Vm`.
+pub type Vm = Runtime;
+pub type VmError = RuntimeError;
+
 pub struct Runtime {
     scheduler: Scheduler,
     next_slot: AtomicU64,
@@ -929,6 +935,21 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out waiting for actor state");
             thread::yield_now();
         }
+    }
+
+    #[test]
+    fn vm_public_entry_point_runs_actor_messages(){
+        let mut vm=Vm::new(2,8).unwrap();
+        let processed=Arc::new(AtomicUsize::new(0));
+        let seen=Arc::clone(&processed);
+        let actor=vm.spawn(16,move |_:u32,_|{
+            seen.fetch_add(1,Ordering::SeqCst);
+            ActorDecision::Continue
+        }).unwrap();
+        for i in 0..12{actor.send(i).unwrap();}
+        until(||processed.load(Ordering::SeqCst)==12);
+        assert_eq!(actor.status().processed,12);
+        vm.shutdown();
     }
 
     #[test]
