@@ -297,6 +297,23 @@ impl ActorStore{
   }
   let mut guard=self.state.lock().unwrap_or_else(|p|p.into_inner());
   Self::check_guard(&guard,&old.contract)?;
+  // A hot update is a forward-only transition between authenticated
+  // release images. The old release must be pinned before cutover.
+  // Reject rollback/same-version replacement without mutating state.
+  let previous=guard.active_image.as_ref().ok_or_else(||
+   Fault::InvalidPlan("Actor hot update requires an active CodeImage".into())
+  )?;
+  Self::check_image(&guard,previous)?;
+  if next_image.version<=previous.version{
+   return Err(Fault::InvalidPlan(
+    "Actor hot update must increase CodeImage version".into()
+   ));
+  }
+  if next_image.release_id==previous.release_id{
+   return Err(Fault::InvalidPlan(
+    "Actor hot update must use a distinct release identity".into()
+   ));
+  }
   old.contract.require_additive(&new.contract)
    .map_err(|e|Fault::InvalidPlan(e.0))?;
   let migrated=old.contract.migrate_state(&new.contract,&guard.state)
@@ -658,6 +675,47 @@ mod tests{
   assert_eq!(next.contract().read_state_field(&store.snapshot().1,1).unwrap(),
    Value::U64(17));
  }
+ #[test]
+ fn hot_update_rejects_rollback_duplicate_release_and_unpinned_actor(){
+  let previous=r#"
+   actor Counter{
+    state{@id(1) count:u64=0}
+    on @id(7) Put(next:u64)->u64{
+     state.count=next;return state.count;
+    }
+   }
+  "#;
+  let next_source=previous.replace(
+   "@id(1) count:u64=0",
+   "@id(1) count:u64=0 @id(2) total:u64=0"
+  );
+  let old=ActorPlan::compile(&parse(previous).unwrap(),"Counter",1).unwrap();
+  let next=ActorPlan::compile(&parse(&next_source).unwrap(),"Counter",2).unwrap();
+  let original=Arc::new(CodeImage::new(10,[10;32],1,()));
+  let store=ActorStore::new_pinned(&old,&old.contract().state_initial,5,
+   Arc::clone(&original)).unwrap();
+  let before=store.snapshot();
+  for invalid in [
+   Arc::new(CodeImage::new(9,[11;32],2,())),
+   Arc::new(CodeImage::new(10,[11;32],2,())),
+   Arc::new(CodeImage::new(11,[10;32],2,())),
+  ]{
+   assert!(matches!(store.upgrade_additive(&old,&next,invalid),
+    Err(Fault::InvalidPlan(_))));
+   assert_eq!(store.snapshot(),before);
+   assert_eq!(store.check_code(&original),Ok(()));
+  }
+  let unpinned=ActorStore::new(&old,&old.contract().state_initial,5).unwrap();
+  assert!(matches!(unpinned.upgrade_additive(&old,&next,
+   Arc::new(CodeImage::new(11,[11;32],2,()))),
+   Err(Fault::InvalidPlan(_))));
+  assert_eq!(unpinned.snapshot(),before);
+  // A valid forward release still migrates after rejected attempts.
+  assert!(store.upgrade_additive(&old,&next,
+   Arc::new(CodeImage::new(11,[11;32],2,()))).is_ok());
+  assert_eq!(store.snapshot().0,6);
+ }
+
  #[test]
  fn incompatible_hot_update_is_rejected_without_partial_schema_switch(){
   let source=r#"
