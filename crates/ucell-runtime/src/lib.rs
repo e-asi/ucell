@@ -382,6 +382,15 @@ where
         let mut state = lock(&self.mailbox.state);
         if state.messages.is_empty() || state.closed || state.paused {
             state.scheduled = false;
+            // A pause request may race the FINAL turn's epilogue:
+            // the request sees scheduled=true, but the epilogue can
+            // subsequently clear that token. Commit paused in the
+            // same critical section as clearing scheduled; otherwise
+            // no runnable remains to publish this safepoint.
+            if state.pause_requested && !state.closed &&
+               !state.running && state.messages.is_empty(){
+                state.paused=true;
+            }
             false
         } else {
             true
@@ -1126,6 +1135,36 @@ mod tests {
         until(||actor.status().processed==4);
         runtime.shutdown();
     }
+    #[test]
+    fn budget_exhaustion_publishes_pause_after_last_queued_message(){
+        let mut vm=Vm::new(1,1).unwrap();
+        let (entered_tx,entered_rx)=mpsc::channel();
+        let (finish_tx,finish_rx)=mpsc::channel();
+        let actor=vm.spawn(2,move|_:u8,_|{
+            entered_tx.send(()).unwrap();
+            finish_rx.recv().unwrap();
+            ActorDecision::Continue
+        }).unwrap();
+        actor.try_send(1).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let pause=actor.request_pause_after_drain().unwrap();
+        assert!(!pause.is_quiescent());
+        finish_tx.send(()).unwrap();
+        until(||pause.is_quiescent());
+        let status=actor.status();
+        assert_eq!(status.pending,0);
+        assert_eq!(status.processed,1);
+        assert!(!status.scheduled);
+        assert!(status.paused);
+        assert_eq!(actor.try_send(2),Err(SendError::Closed(2)));
+        assert!(pause.resume());
+        actor.try_send(3).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        finish_tx.send(()).unwrap();
+        until(||actor.status().processed==2);
+        vm.shutdown();
+    }
+
     #[test]
     fn pause_tokens_reject_numerically_equal_ids_from_other_runtimes(){
         let mut first_runtime=Runtime::new(1,1).unwrap();
