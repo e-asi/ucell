@@ -180,6 +180,29 @@ mod tests{
         vm.shutdown();
     }
     #[test]
+    fn paused_vm_actor_rejects_calls_without_losing_request_ownership(){
+        let mut vm=Vm::new(1,2).unwrap();
+        let (plan,image)=fixture();
+        let bridge=VmActorBridge::spawn(&vm,2,Arc::clone(&plan),
+            image,plan.contract().state_initial.clone(),1024).unwrap();
+        let pause=bridge.actor().request_pause_after_drain().unwrap();
+        assert!(pause.is_quiescent());
+        let rejected=bridge.try_call(7,vec![Value::U64(13)]);
+        let Err(SendError::Closed(call))=rejected else{
+            panic!("paused Actor must reject a new VM Handler request")
+        };
+        assert_eq!(call.handler_id,7);
+        assert_eq!(call.arguments,vec![Value::U64(13)]);
+        assert_eq!(bridge.store().snapshot().0,0);
+        assert!(pause.resume());
+        let received=bridge.try_call(call.handler_id,call.arguments).unwrap();
+        assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Ok(WireValue::U64(13)));
+        assert_eq!(bridge.store().snapshot().0,1);
+        vm.shutdown();
+    }
+
+    #[test]
     fn vm_actor_budget_failure_does_not_publish_partial_state(){
         let mut vm=Vm::new(1,1).unwrap();
         let (plan,image)=fixture();
