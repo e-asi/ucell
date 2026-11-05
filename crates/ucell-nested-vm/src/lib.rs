@@ -6,6 +6,7 @@
 //! until the owner receives the complete, validated return value.
 pub mod actor;
 pub mod vm_actor_bridge;
+pub mod vm_actor_cooperative;
 pub mod native;
 pub mod checkpoint;
 pub mod actor_checkpoint;
