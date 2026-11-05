@@ -1383,7 +1383,7 @@ mod tests {
     #[test]
     fn preflight_rejects_downgrade_and_reused_release_identity(){
         let registry=Arc::new(CodeRegistry::new(
-            CodeImage::new(10,[10;32],1,()),3).unwrap());
+            CodeImage::new(10,[10;32],1,()),4).unwrap());
         let downgrade=UpgradeCoordinator::new(Arc::clone(&registry));
         downgrade.prepare_verified(CodeImage::new(9,[9;32],1,())).unwrap();
         assert_eq!(downgrade.preflight(9),Err(UpgradeError::WrongVersion));
