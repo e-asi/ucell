@@ -84,6 +84,14 @@
 - **仍有限制**：当前仅为进程内 Actor Handler 调度，不是完整 await/网络 Reactor；VM 统一关停回包、原生代码装载器和热更新切换至新代码的桥接仍需继续开发。所有源码未经过 Cargo 编译和单元测试验收。
 - 不开发持久化崩溃恢复功能。
 
+## 2026-11-05 VM 统一关闭协作式 Actor 续体（SRC）
+
+- `ucell-runtime::Vm::register_shutdown_hook` 现在在 VM Actor 注册表的互斥边界登记关闭清理函数，确保关闭准入后不再接纳新 Hook；所有邮箱被标记关闭后、Scheduler worker join 前调用。Hook 的执行和失败清理均在 VM 内部锁之外进行，且捕获各自 panic，防止一个原生清理回调妨碍剩余资源释放。
+- `CooperativeVmActor` 注册弱引用关闭 Hook，VM shutdown 无须外部手动调用 `bridge.close()` 即会设置关闭标志、取消已进入执行器内部队列和尚处于跨调度片停驻状态的 Handler，并给等待的请求回复 `Fault::Cancelled`。取消处理在 mutex 外释放 `ActorWorkGuard` 和 CodeImage pin，不保留暂停/退出屏障的计数。
+- 正在运行中的单次 VM 调度时间片不会被强行抢占：时间片结束时观察关闭标志；如 VM 正在关闭，则不再入队后续续体，也不提交已被取消的部分状态。关闭与停驻续体交错通过同一内部队列锁协调，避免漏掉重新停驻的帧。
+- 新增 VM Hook 关闭顺序、单次执行、异常隔离以及排队/停驻 Handler 自动取消的回归测试源码。
+- **边界**：尚未进入协作执行器的普通 VM Actor Mailbox 消息由原 Actor 关闭逻辑释放，其 reply channel 可能表现为断开而非 `Fault::Cancelled`；后续如需统一明确取消事件，应在邮箱撤销接口上建立一次性回包协议。仍为源码阶段，尚未执行 Cargo 编译/测试。
+
 ## 约束与架构边界
 
 1. **语言核心绝不依赖 SQL / PostgreSQL / 远端数据库 / 外部权威租约。**
