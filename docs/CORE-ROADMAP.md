@@ -38,6 +38,13 @@
 - 补充版本回退、重复发布身份、未固定旧版、拒绝后继续合法升级，以及两个发布版本竞争同一 Actor 的回归测试源码。
 - 当前全部仍为 SRC，未运行 Cargo、LLVM verifier 或热更新集成测试。范围不包括崩溃后的持久化恢复。
 
+## 2026-11-05 VM 热更新安全点与全局发布预检
+
+- 修复 `ucell-runtime::ActorTask` 的预算耗尽收尾路径：如果热更新暂停请求在最后一条消息处理完成和 `scheduled` 令牌释放之间到达，VM 现在在同一邮箱锁内发布 `paused=true`，不会留下永远无法达到的安全点。
+- 将令牌释放/暂停状态统一抽为 `settle_actor_slice`；增加确定性竞争回归测试与真实调度时间片测试，覆盖空邮箱、有暂停请求、最终消息处理完毕、恢复后继续收消息。测试尚未执行。
+- `ucell-upgrade::UpgradeCoordinator::preflight` 现在要求待激活 CodeImage 版本**严格大于**当前 CodeRegistry 默认版本，且 `release_id` 不得复用。避免 VM 全局预检允许一个在单 Actor `upgrade_additive` 层会被拒绝的回退/重复发布身份。失败健康检查的专门 rollback 路径不受影响。
+- 补充全局发布回退、重复 release ID、合法前向版本预检的源码回归。保持单分支、SRC-only；不加入持久化恢复，也不宣称 Cargo/LLVM/运行测试已通过。
+
 ## 约束与架构边界
 
 1. **语言核心绝不依赖 SQL / PostgreSQL / 远端数据库 / 外部权威租约。**
