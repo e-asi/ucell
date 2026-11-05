@@ -998,6 +998,38 @@ mod tests {
     }
 
     #[test]
+    fn vm_shutdown_hook_sees_closed_actor_and_runs_exactly_once(){
+        let mut vm=Vm::new(1,1).unwrap();
+        let actor=vm.spawn(2,|_:u8,_|ActorDecision::Continue).unwrap();
+        let seen=Arc::new(AtomicUsize::new(0));
+        let seen_by_hook=Arc::clone(&seen);
+        let watcher=actor.clone();
+        vm.register_shutdown_hook(move||{
+            assert!(watcher.status().closed,
+                "VM hooks run after the Actor close sweep");
+            seen_by_hook.fetch_add(1,Ordering::SeqCst);
+        }).unwrap();
+        vm.shutdown();
+        vm.shutdown();
+        assert_eq!(seen.load(Ordering::SeqCst),1);
+        assert!(matches!(
+            vm.register_shutdown_hook(||{}),Err(RuntimeError::Shutdown)
+        ));
+    }
+    #[test]
+    fn vm_shutdown_hook_panic_does_not_skip_later_cleanup(){
+        let mut vm=Vm::new(1,1).unwrap();
+        let seen=Arc::new(AtomicUsize::new(0));
+        vm.register_shutdown_hook(||panic!("guest cleanup failed")).unwrap();
+        let later=Arc::clone(&seen);
+        vm.register_shutdown_hook(move||{
+            later.fetch_add(1,Ordering::SeqCst);
+        }).unwrap();
+        vm.shutdown();
+        assert_eq!(seen.load(Ordering::SeqCst),1);
+    }
+
+    #[test]
     fn vm_public_entry_point_runs_actor_messages(){
         let mut vm=Vm::new(2,8).unwrap();
         let processed=Arc::new(AtomicUsize::new(0));
