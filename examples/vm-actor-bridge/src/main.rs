@@ -1,10 +1,10 @@
 //! Source .cer Actor -> typed MIR -> VM Actor mailbox -> atomic state commit.
-//! This is a bounded synchronous Handler demonstration, not LLVM/JIT.
+//! Cooperative, version-pinned MIR Handler demonstration, not LLVM/JIT.
 use std::sync::Arc;
 use std::time::Duration;
 use ucell_code_lifetime::CodeImage;
 use ucell_nested_vm::actor::ActorPlan;
-use ucell_nested_vm::vm_actor_bridge::VmActorBridge;
+use ucell_nested_vm::vm_actor_cooperative::CooperativeVmActor;
 use ucell_runtime::Vm;
 use ucell_schema::Value as WireValue;
 use ucellc_mir::sum_layout::Value;
@@ -16,9 +16,9 @@ fn main(){
         .expect("typed Actor Handler"));
     let image=Arc::new(CodeImage::new(1,[1;32],1,()));
     let mut vm=Vm::new(2,16).expect("VM scheduler");
-    let actor=VmActorBridge::spawn(
+    let actor=CooperativeVmActor::spawn(
         &vm,8,Arc::clone(&plan),image,
-        plan.contract().state_initial.clone(),1024,
+        plan.contract().state_initial.clone(),1,
     ).expect("VM mailbox-bound Actor");
     let first=actor.try_call(7,vec![Value::U64(5)])
         .expect("first mailbox admission");
@@ -32,6 +32,8 @@ fn main(){
     assert_eq!(revision,2);
     assert_eq!(plan.contract().read_state_field(&stored,1).unwrap(),
         Value::U64(9));
-    println!("ucell VM Actor: revision={revision} state.count=9");
+    assert!(actor.executed_slices()>2);
+    println!("ucell VM Actor: revision={revision} state.count=9 slices={}",
+        actor.executed_slices());
     vm.shutdown();
 }
