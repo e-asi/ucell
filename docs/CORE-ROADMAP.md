@@ -10,6 +10,13 @@
 - **简化后续研发优先级**：优先贯通 `.cer → 类型检查/Typed MIR → LLVM → 原生 Actor Handler → VM Scheduler/异步 I/O → 热更新`。现有内存型 `RetainedReplyQueue` 可服务当前运行的背压，但不继续扩展为持久化恢复框架。
 - 过往带有“恢复”“journal”“Host”的历史文档描述仅作设计过程记录，与以上决议冲突时，以本节为准。
 
+## 2026-11-05 VM 开发记录：Scheduler 竞争路径
+
+- `ucell-scheduler::try_steal` 原来遇到任意一个 `Steal::Retry` 就返回空闲，遗漏后续队列中的可运行任务。现在在固定上限（3 轮）内继续检查全局 injector 和其它 peer，发生竞争时轮换起点。这是减少空转/不必要 park 的调度性能改动，**尚未基准测量**。
+- `ucell-runtime` 对外增加 `Vm` / `VmError` 兼容别名，保留 `Runtime` 实现及旧调用方的源码兼容。新应用采用 `Vm::new`，编译器、Actor、Scheduler 和热更新仍是下一阶段主要研发对象。
+- 新增并发入队/工作窃取、通过 Vm 处理 Actor 消息的测试源码，当前遵守源码优先原则，**未运行 Cargo 或验收**。
+- 继续执行不开发持久化崩溃恢复的范围决定；临时内存队列仍仅作为运行期背压组件。
+
 ## 约束与架构边界
 
 1. **语言核心绝不依赖 SQL / PostgreSQL / 远端数据库 / 外部权威租约。**
