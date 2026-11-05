@@ -838,6 +838,11 @@ impl<M: Send + 'static> ActorRef<M> {
     }
 }
 impl Runtime {
+    /// Share VM scheduling admission with cooperative Actor continuations.
+    /// The handle cannot stop workers or mutate VM lifecycle ownership.
+    pub fn scheduler_handle(&self)->SchedulerHandle{
+        self.scheduler.handle()
+    }
     pub fn new(worker_count: usize, messages_per_turn: usize) -> Result<Self, RuntimeError> {
         if worker_count == 0 { return Err(RuntimeError::InvalidWorkerCount); }
         if messages_per_turn == 0 { return Err(RuntimeError::InvalidBudget); }
