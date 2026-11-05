@@ -10,12 +10,43 @@ use crate::Fault;
 use crate::actor::{ActorPlan,ActorStore};
 use crate::native::NativeEntrypoint;
 
-/// The reply channel is single-consumer and does not block a VM worker.
+/// Sends exactly one terminal result. If a queued Actor message is
+/// discarded during VM shutdown before its Handler runs, dropping this
+/// owner sends Cancelled instead of silently disconnecting the receiver.
+/// No mailbox/scheduler lock is held during destruction.
+#[derive(Debug)]
+pub struct VmActorReply{
+    sender:mpsc::Sender<Result<WireValue,Fault>>,
+    completed:std::cell::Cell<bool>,
+}
+impl From<mpsc::Sender<Result<WireValue,Fault>>> for VmActorReply{
+    fn from(sender:mpsc::Sender<Result<WireValue,Fault>>)->Self{
+        Self{sender,completed:std::cell::Cell::new(false)}
+    }
+}
+impl VmActorReply{
+    pub fn send(&self,value:Result<WireValue,Fault>)
+      ->Result<(),mpsc::SendError<Result<WireValue,Fault>>>{
+        if self.completed.replace(true){
+            return Err(mpsc::SendError(value));
+        }
+        self.sender.send(value)
+    }
+}
+impl Drop for VmActorReply{
+    fn drop(&mut self){
+        if !self.completed.replace(true){
+            let _=self.sender.send(Err(Fault::Cancelled));
+        }
+    }
+}
+/// VM Actor requests own a one-shot reply. Dropped mailbox items
+/// report cancellation even when they never reached the Handler.
 #[derive(Debug)]
 pub struct VmActorCall{
     pub handler_id:u32,
     pub arguments:Vec<Value>,
-    pub reply:mpsc::Sender<Result<WireValue,Fault>>,
+    pub reply:VmActorReply,
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub enum VmActorBridgeError{
@@ -93,7 +124,7 @@ impl VmActorBridge{
         &self,handler_id:u32,arguments:Vec<Value>
     )->Result<mpsc::Receiver<Result<WireValue,Fault>>,SendError<VmActorCall>>{
         let (reply,rx)=mpsc::channel();
-        self.actor.try_send(VmActorCall{handler_id,arguments,reply})?;
+        self.actor.try_send(VmActorCall{handler_id,arguments,reply:reply.into()})?;
         Ok(rx)
     }
 }
@@ -148,6 +179,31 @@ mod tests{
         (Arc::new(ActorPlan::compile(&program,"Counter",1).unwrap()),
          Arc::new(CodeImage::new(1,[1;32],1,())))
     }
+    #[test]
+    fn discarded_vm_mailbox_request_reports_cancelled_once(){
+        let (reply,receiver)=mpsc::channel();
+        let request=VmActorCall{
+            handler_id:7,arguments:vec![Value::U64(1)],
+            reply:reply.into(),
+        };
+        drop(request);
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Err(Fault::Cancelled));
+        assert!(receiver.try_recv().is_err());
+    }
+    #[test]
+    fn completed_vm_actor_reply_does_not_emit_spurious_cancellation(){
+        let (sender,receiver)=mpsc::channel();
+        let reply=VmActorReply::from(sender);
+        assert_eq!(reply.send(Ok(WireValue::U64(8))),Ok(()));
+        assert_eq!(reply.send(Ok(WireValue::U64(9))),
+            Err(mpsc::SendError(Ok(WireValue::U64(9)))));
+        drop(reply);
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Ok(WireValue::U64(8)));
+        assert!(receiver.try_recv().is_err());
+    }
+
     #[test]
     fn vm_mailbox_runs_typed_handler_and_atomically_commits(){
         let mut vm=Vm::new(2,4).unwrap();
