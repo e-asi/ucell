@@ -122,22 +122,34 @@ impl Scheduler{
  }
 }
 impl Drop for Scheduler{fn drop(&mut self){self.shutdown();}}
+/// Work stealing is inherently contended. A single transient Retry does
+/// not mean the VM is idle: probe other workers and allow a small bounded
+/// retry round before parking. No spin loop is unbounded.
 fn try_steal(
  current:usize,local:&Worker<Job>,peers:&[Stealer<Job>],shared:&Shared
 )->Option<Job>{
  if let Some(task)=local.pop(){return Some(task);}
- match shared.injector.steal_batch_and_pop(local){
-  Steal::Success(task)=>return Some(task),
-  Steal::Retry=>return None,
-  Steal::Empty=>{},
- }
- for (index,peer) in peers.iter().enumerate(){
-  if index==current{continue;}
-  match peer.steal(){
+ const MAX_RETRY_ROUNDS:usize=3;
+ for round in 0..MAX_RETRY_ROUNDS{
+  let mut contested=false;
+  match shared.injector.steal_batch_and_pop(local){
    Steal::Success(task)=>return Some(task),
-   Steal::Retry=>return None,
+   Steal::Retry=>contested=true,
    Steal::Empty=>{},
   }
+  // Start after the current worker and rotate the peer priority on a
+  // contested retry. An unrelated contended peer must not mask ready
+  // tasks in later stealers.
+  for offset in 1..peers.len(){
+   let index=(current+round+offset)%peers.len();
+   if index==current{continue;}
+   match peers[index].steal(){
+    Steal::Success(task)=>return Some(task),
+    Steal::Retry=>contested=true,
+    Steal::Empty=>{},
+   }
+  }
+  if !contested{break;}
  }
  None
 }
@@ -383,6 +395,30 @@ mod tests{
   scheduler.shutdown();
   assert_eq!(total.load(Ordering::Relaxed),33);
  }
+ #[test]
+ fn contended_work_stealing_drains_all_jobs_without_losing_them(){
+  let mut scheduler=Scheduler::new(8,1);
+  let handle=scheduler.handle();
+  let total=Arc::new(AtomicUsize::new(0));
+  let producers:Vec<_>=(0..4).map(|_|{
+   let handle=handle.clone();
+   let count=Arc::clone(&total);
+   thread::spawn(move||{
+    for _ in 0..500{
+     assert!(handle.enqueue(Arc::new(Counter(Arc::clone(&count)))));
+    }
+   })
+  }).collect();
+  for producer in producers{producer.join().unwrap();}
+  let until=Instant::now()+Duration::from_secs(5);
+  while total.load(Ordering::SeqCst)!=2000{
+   assert!(Instant::now()<until,"VM work stealing stranded jobs");
+   thread::yield_now();
+  }
+  scheduler.shutdown();
+  assert_eq!(total.load(Ordering::SeqCst),2000);
+ }
+
  #[test]
  fn distributes_jobs(){
   let mut scheduler=Scheduler::new(4,64);
