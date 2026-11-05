@@ -130,6 +130,24 @@ impl Driver{
             Err(fault)=>Err((queued,fault)),
         }
     }
+    /// Explicit VM lifecycle close: withdraw work that has not started.
+    /// The current in-flight Handler may finish its already-started turn,
+    /// matching the VM Actor close contract.
+    fn cancel_queued(&self)->usize{
+        let pending={
+            let mut state=lock(&self.inner);
+            let pending=state.queue.drain(..).collect::<Vec<_>>();
+            state.inflight-=pending.len();
+            pending
+        };
+        let count=pending.len();
+        for queued in pending{
+            let _=queued.call.reply.send(Err(Fault::Cancelled));
+            // Lease release and CodeImage destructor are outside locks.
+            drop(queued);
+        }
+        count
+    }
     fn finish_slot(&self){
         let mut state=lock(&self.inner);
         debug_assert!(state.inflight>0);
@@ -247,6 +265,13 @@ impl CooperativeVmActor{
         Ok(Self{actor,driver})
     }
     pub fn actor(&self)->&ActorRef<VmActorCall>{&self.actor}
+    /// Close message ingress and cancel only queued, not-yet-started
+    /// continuations. A Handler already executing a slice may still
+    /// complete, like any ordinary VM Actor in-flight turn.
+    pub fn close(&self)->usize{
+        self.actor.close();
+        self.driver.cancel_queued()
+    }
     pub fn store(&self)->&Arc<ActorStore>{&self.driver.store}
     pub fn executed_slices(&self)->usize{
         self.driver.slices.load(Ordering::Acquire)
