@@ -947,8 +947,8 @@ mod tests {
             ActorDecision::Continue
         }).unwrap();
         for i in 0..12{actor.send(i).unwrap();}
-        until(||processed.load(Ordering::SeqCst)==12);
-        assert_eq!(actor.status().processed,12);
+        until(||actor.status().processed==12);
+        assert_eq!(processed.load(Ordering::SeqCst),12);
         vm.shutdown();
     }
 
