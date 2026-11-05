@@ -113,15 +113,24 @@ impl<M:Send+'static> Drop for HandlerRebindReceipt<M>{
 /// This does NOT hold the registry lock until ActorPauseBatch::resume_all:
 /// the host must prevent concurrent CodeRegistry publication during
 /// the final cutover window.
-pub fn verify_paused_routes<M:Send+'static>(
+/// Borrowed read fences pin the exact selected HandlerVersions and
+/// exclude concurrent route rebind / rollback writers until released.
+/// These locks are short-lived and never cover native callback execution.
+pub(crate) struct VerifiedRouteFence<'a,M:Send+'static>{
+    _guards:Vec<std::sync::RwLockReadGuard<'a,Arc<HandlerVersion<M>>>>,
+}
+/// Acquire every route read fence before checking any binding. The
+/// resulting token can be held across the Actor pause release boundary.
+pub(crate) fn fence_paused_routes<'a,M:Send+'static>(
     batch:&ActorPauseBatch<M>,
-    routes:&[&VersionedActorRoute<M>],
+    routes:&'a [&'a VersionedActorRoute<M>],
     registry:&CodeRegistry,
-)->Result<(),ActorRouteError>{
+)->Result<VerifiedRouteFence<'a,M>,ActorRouteError>{
     if batch.len()!=routes.len(){
         return Err(ActorRouteError::BatchLengthMismatch);
     }
     let (active,epoch)=registry.snapshot_active();
+    let mut guards=Vec::with_capacity(routes.len());
     for (pause,route) in batch.pauses().iter().zip(routes.iter()){
         if !pause.belongs_to(&route.actor){
             return Err(ActorRouteError::WrongActor);
@@ -136,12 +145,25 @@ pub fn verify_paused_routes<M:Send+'static>(
         ){
             return Err(ActorRouteError::WrongTargetRelease);
         }
+        guards.push(selected);
     }
     if registry.active_ticket()!=(active.version,epoch){
         return Err(ActorRouteError::ConcurrentPublication);
     }
+    Ok(VerifiedRouteFence{_guards:guards})
+}
+/// Read-only check that releases every per-route read fence immediately.
+/// The final VM resume path uses fence_paused_routes and keeps the guards
+/// live while it releases Actor admission, closing check-versus-rebind.
+pub fn verify_paused_routes<M:Send+'static>(
+    batch:&ActorPauseBatch<M>,
+    routes:&[&VersionedActorRoute<M>],
+    registry:&CodeRegistry,
+)->Result<(),ActorRouteError>{
+    let _fence=fence_paused_routes(batch,routes,registry)?;
     Ok(())
 }
+
 /// One explicitly registered external async/FFI operation.
 ///
 /// The lease pins the exact native HandlerVersion selected at its
