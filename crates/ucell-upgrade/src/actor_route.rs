@@ -372,6 +372,34 @@ mod tests{
         }
     }
     #[test]
+    fn failed_multi_actor_route_verification_releases_previously_held_fences(){
+        let registry=CodeRegistry::new(image(1),3).unwrap();
+        let mut vm=Runtime::new(2,1).unwrap();
+        let first=VersionedActorRoute::spawn(
+            &vm,2,registry.active(),|_:u64,_|ActorDecision::Continue,
+        ).unwrap();
+        let second=VersionedActorRoute::spawn(
+            &vm,2,registry.active(),|_:u64,_|ActorDecision::Continue,
+        ).unwrap();
+        let pauses=ActorPauseBatch::acquire(&[first.actor(),second.actor()]).unwrap();
+        assert!(pauses.all_quiescent());
+        let mismatched=[&first,&first];
+        assert!(matches!(
+            fence_paused_routes(&pauses,&mismatched,&registry),
+            Err(ActorRouteError::WrongActor)
+        ));
+        assert!(first.selected.try_write().is_ok(),
+            "failed batch verification must release earlier read fences");
+        let correct=[&first,&second];
+        let fence=fence_paused_routes(&pauses,&correct,&registry).unwrap();
+        assert!(first.selected.try_write().is_err());
+        assert!(second.selected.try_write().is_err());
+        drop(fence);
+        assert!(matches!(pauses.resume_all(),Ok(2)));
+        vm.shutdown();
+    }
+
+    #[test]
     fn verified_route_fence_excludes_rebind_writers_until_released(){
         let registry=CodeRegistry::new(image(1),3).unwrap();
         let mut vm=Runtime::new(1,1).unwrap();
