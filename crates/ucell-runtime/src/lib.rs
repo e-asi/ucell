@@ -965,7 +965,7 @@ mod tests {
             seen.fetch_add(1,Ordering::SeqCst);
             ActorDecision::Continue
         }).unwrap();
-        for i in 0..12{actor.send(i).unwrap();}
+        for i in 0..12{actor.try_send(i).unwrap();}
         until(||actor.status().processed==12);
         assert_eq!(processed.load(Ordering::SeqCst),12);
         vm.shutdown();
