@@ -400,6 +400,9 @@ pub type VmError = RuntimeError;
 
 pub struct Runtime {
     scheduler: Scheduler,
+    // Actor registration and VM shutdown are fenced by the actors mutex.
+    // This flag is written under that mutex and checked again at insertion.
+    shutdown_requested: std::sync::atomic::AtomicBool,
     next_slot: AtomicU64,
     // Registry is weak and grows with live Actors. Compact stale entries
     // at geometric thresholds to bound churn costs on very large systems.
@@ -830,6 +833,7 @@ impl Runtime {
         if messages_per_turn == 0 { return Err(RuntimeError::InvalidBudget); }
         Ok(Self {
             scheduler: Scheduler::new(worker_count, messages_per_turn),
+            shutdown_requested: std::sync::atomic::AtomicBool::new(false),
             next_slot: AtomicU64::new(1),
             actors: Mutex::new(Vec::new()),
         })
@@ -840,7 +844,10 @@ impl Runtime {
         F: FnMut(M, &ActorContext) -> ActorDecision + Send + 'static,
     {
         if capacity == 0 { return Err(RuntimeError::InvalidMailboxCapacity); }
-        if self.scheduler.handle().is_stopped() { return Err(RuntimeError::Shutdown); }
+        if self.shutdown_requested.load(Ordering::Acquire) ||
+           self.scheduler.handle().is_stopped(){
+            return Err(RuntimeError::Shutdown);
+        }
         let id = ActorId {
             slot: self.next_slot.fetch_update(
                 Ordering::Relaxed, Ordering::Relaxed,
@@ -878,6 +885,13 @@ impl Runtime {
         let runner: Arc<dyn Runnable> = task;
         {
             let mut actors=lock(&self.actors);
+            // Shutdown takes this same mutex before draining the registry.
+            // A spawn that raced past the initial fast check must still
+            // fail rather than register an Actor after the shutdown sweep.
+            if self.shutdown_requested.load(Ordering::Acquire) ||
+               self.scheduler.handle().is_stopped(){
+                return Err(RuntimeError::Shutdown);
+            }
             if actors.len()>=65_536 && actors.len().is_power_of_two(){
                 actors.retain(|actor|actor.strong_count()>0);
             }
@@ -894,8 +908,13 @@ impl Runtime {
     /// currently executing handler finishes.
     ///
     /// This does not forcibly interrupt a blocking native handler.
+    fn seal_actor_admission(&self)->Vec<Weak<dyn ShutdownActor>>{
+        let mut actors=lock(&self.actors);
+        self.shutdown_requested.store(true,Ordering::Release);
+        std::mem::take(&mut *actors)
+    }
     pub fn shutdown(&mut self) {
-        let actors=std::mem::take(&mut *lock(&self.actors));
+        let actors=self.seal_actor_admission();
         let mut live=Vec::new();
         let mut finish=Vec::new();
         // Phase 1: mark ALL mailboxes closed. No queued payload Drop or
@@ -949,6 +968,47 @@ mod tests {
         for i in 0..12{actor.send(i).unwrap();}
         until(||actor.status().processed==12);
         assert_eq!(processed.load(Ordering::SeqCst),12);
+        vm.shutdown();
+    }
+
+    #[test]
+    fn vm_shutdown_seal_prevents_actor_registration_after_registry_drain(){
+        let mut vm=Vm::new(2,1).unwrap();
+        let actor=vm.spawn(4,|_:u8,_|ActorDecision::Continue).unwrap();
+        let drained=vm.seal_actor_admission();
+        assert_eq!(drained.len(),1);
+        assert!(matches!(vm.spawn(4,|_:u8,_|ActorDecision::Continue),
+            Err(RuntimeError::Shutdown)));
+        // Simulate the remainder of shutdown, closing all Actors from
+        // the snapshot. No post-seal Actor may escape the closed set.
+        for entry in drained{
+            if let Some(handle)=entry.upgrade(){
+                if let Some(finalize)=handle.begin_shutdown(){finalize();}
+            }
+        }
+        assert!(actor.status().closed);
+        vm.shutdown();
+    }
+
+    #[test]
+    fn concurrent_vm_spawn_cannot_escape_shutdown_admission_fence(){
+        let vm=Arc::new(Vm::new(2,1).unwrap());
+        let registration=Arc::clone(&vm);
+        // Force the spawn to wait for the same registry mutex that
+        // shutdown uses, then seal registration while it is contended.
+        let held=lock(&vm.actors);
+        let (ready_tx,ready_rx)=mpsc::channel();
+        let worker=thread::spawn(move||{
+            ready_tx.send(()).unwrap();
+            registration.spawn(4,|_:u8,_|ActorDecision::Continue)
+        });
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // The worker may still pass the early check but must recheck
+        // shutdown_requested after it acquires actors mutex.
+        vm.shutdown_requested.store(true,Ordering::Release);
+        drop(held);
+        assert!(matches!(worker.join().unwrap(),Err(RuntimeError::Shutdown)));
+        let mut vm=match Arc::try_unwrap(vm){Ok(vm)=>vm,Err(_)=>panic!("VM leaked")};
         vm.shutdown();
     }
 
