@@ -419,20 +419,30 @@ impl WaitRegistry{
   Some(WaitDelivery{ticket,source,event,code})
  }
  /// Notify pending waits of shutdown without erasing completed events.
+ /// Atomically seal registration AND cancel every still-pending wait.
+ /// A reply cannot win after this method seals the registry, because
+ /// close and reply admission update the same state under one mutex.
+ /// Scheduler notification happens outside that mutex.
  pub fn close(&self)->usize{
   let ids={
    let mut s=lock(&self.state);
    if s.closed{return 0;}
    s.closed=true;
-   s.entries.iter().filter_map(|(id,e)|
-    matches!(&e.phase,Phase::Pending).then_some(*id)
-   ).collect::<Vec<_>>()
+   let mut ids=Vec::new();
+   for (id,entry) in &mut s.entries{
+    if matches!(&entry.phase,Phase::Pending){
+     entry.phase=Phase::Ready{event:WaitEvent::Cancelled,notified:false};
+     ids.push(*id);
+    }
+   }
+   ids
   };
-  let mut notified=0;
+  let transitioned=ids.len();
   for id in ids{
-   if self.cancel(id).is_ok(){notified+=1;}
+   // A failed enqueue retains the cancelled Ready event for retry.
+   let _=self.schedule(id);
   }
-  notified
+  transitioned
  }
  pub fn stats(&self)->WaitStats{
   let s=lock(&self.state);
@@ -727,6 +737,35 @@ mod tests{
   assert_eq!(registry.expire_due(Instant::now(),1),1);
   wait_count(&job,1);
   assert_eq!(registry.take_ready(ticket).unwrap().event,WaitEvent::Deadline);
+  scheduler.shutdown();
+ }
+
+ #[test]
+ fn closing_registry_atomically_cancels_pending_without_overwriting_completed(){
+  let mut scheduler=Scheduler::new(1,4);
+  let registry=WaitRegistry::new(scheduler.handle(),4).unwrap();
+  let job=CountJob::new();
+  let completed=registry.register(WaitSource::Rpc(610),image(),
+   job.clone(),None).unwrap();
+  let pending=registry.register(WaitSource::Rpc(611),image(),
+   job.clone(),None).unwrap();
+  let claimed=registry.register(WaitSource::Rpc(612),image(),
+   job.clone(),None).unwrap();
+  assert!(registry.claim_rpc_effect(claimed,612));
+  assert_eq!(registry.complete_rpc(610,vec![3]),Ok(Wake::Scheduled));
+  assert_eq!(registry.close(),2);
+  assert_eq!(registry.close(),0);
+  assert_eq!(registry.stats().pending,0);
+  assert!(registry.stats().closed);
+  assert_eq!(registry.try_complete_rpc_ticket_owned(
+   pending,611,vec![5]),Err((WaitError::AlreadySignalled,vec![5])));
+  assert!(!registry.begin_rpc_effect_submission(claimed,612));
+  wait_count(&job,3);
+  assert_eq!(registry.take_ready(completed).unwrap().event,WaitEvent::Rpc(vec![3]));
+  assert_eq!(registry.take_ready(pending).unwrap().event,WaitEvent::Cancelled);
+  assert_eq!(registry.take_ready(claimed).unwrap().event,WaitEvent::Cancelled);
+  assert_eq!(registry.stats().reply_bytes,0);
+  assert_eq!(registry.stats().registered,0);
   scheduler.shutdown();
  }
 
