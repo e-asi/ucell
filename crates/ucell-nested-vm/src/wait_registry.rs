@@ -741,6 +741,49 @@ mod tests{
  }
 
  #[test]
+ fn concurrent_reply_and_close_choose_one_terminal_event(){
+  use std::sync::Barrier;
+  for round in 0..32u128{
+   let mut scheduler=Scheduler::new(1,2);
+   let registry=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
+   let job=CountJob::new();
+   let id=8000+round;
+   let ticket=registry.register(WaitSource::Rpc(id),image(),
+    job.clone(),None).unwrap();
+   let barrier=Arc::new(Barrier::new(3));
+   let reply_waits=Arc::clone(&registry);
+   let reply_barrier=Arc::clone(&barrier);
+   let reply=thread::spawn(move||{
+    reply_barrier.wait();
+    reply_waits.try_complete_rpc_ticket_owned(ticket,id,vec![7])
+   });
+   let close_waits=Arc::clone(&registry);
+   let close_barrier=Arc::clone(&barrier);
+   let close=thread::spawn(move||{
+    close_barrier.wait();
+    close_waits.close()
+   });
+   barrier.wait();
+   let reply_result=reply.join().unwrap();
+   let cancelled=close.join().unwrap();
+   wait_count(&job,1);
+   let delivered=registry.take_ready(ticket).unwrap().event;
+   match (cancelled,delivered){
+    (1,WaitEvent::Cancelled)=>{
+     assert_eq!(reply_result,Err((WaitError::AlreadySignalled,vec![7])));
+    }
+    (0,WaitEvent::Rpc(bytes))=>{
+     assert_eq!(bytes,vec![7]);
+     assert!(matches!(reply_result,Ok(_)));
+    }
+    _=>panic!("close and reply must have one linearized winner"),
+   }
+   assert_eq!(registry.stats().registered,0);
+   scheduler.shutdown();
+  }
+ }
+
+ #[test]
  fn closing_registry_atomically_cancels_pending_without_overwriting_completed(){
   let mut scheduler=Scheduler::new(1,4);
   let registry=WaitRegistry::new(scheduler.handle(),4).unwrap();
