@@ -371,6 +371,63 @@ mod tests{
         vm.shutdown();
     }
     #[test]
+    fn vm_shutdown_cancels_pending_driver_queue_without_explicit_bridge_close(){
+        let mut vm=Vm::new(1,1).unwrap();
+        let (plan,image)=sample();
+        let bridge=CooperativeVmActor::spawn(&vm,4,Arc::clone(&plan),
+            image,plan.contract().state_initial.clone(),1).unwrap();
+        let (reply,receiver)=mpsc::channel();
+        let lease=bridge.actor().try_begin_external_work().unwrap();
+        {
+            let mut inner=lock(&bridge.driver.inner);
+            inner.queue.push_back(Queued{
+                call:VmActorCall{
+                    handler_id:7,arguments:vec![Value::U64(17)],reply,
+                },
+                _lease:lease,
+            });
+            inner.inflight+=1;
+        }
+        assert_eq!(bridge.actor().status().external_work,1);
+        // No CooperativeVmActor::close invocation: the VM owns cleanup.
+        vm.shutdown();
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(3)).unwrap(),
+            Err(Fault::Cancelled));
+        assert_eq!(bridge.actor().status().external_work,0);
+        assert_eq!(bridge.driver.inner.lock().unwrap().inflight,0);
+    }
+
+    #[test]
+    fn vm_shutdown_cancels_parked_handler_without_losing_code_pin(){
+        let mut vm=Vm::new(1,1).unwrap();
+        let (plan,image)=sample();
+        let bridge=CooperativeVmActor::spawn(&vm,4,Arc::clone(&plan),
+            image,plan.contract().state_initial.clone(),1).unwrap();
+        let (reply,receiver)=mpsc::channel();
+        let lease=bridge.actor().try_begin_external_work().unwrap();
+        let queued=Queued{
+            call:VmActorCall{
+                handler_id:7,arguments:vec![Value::U64(23)],reply,
+            },
+            _lease:lease,
+        };
+        let active=bridge.driver.prepare(queued).ok().unwrap();
+        assert!(active.invocation.slice(1),
+            "the Handler must yield with one-instruction budget");
+        {
+            let mut inner=lock(&bridge.driver.inner);
+            inner.current=Some(active);
+            inner.inflight+=1;
+        }
+        vm.shutdown();
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(3)).unwrap(),
+            Err(Fault::Cancelled));
+        assert_eq!(bridge.actor().status().external_work,0);
+        assert_eq!(bridge.store().snapshot().0,0,
+            "shutdown must not publish a partially evaluated state");
+    }
+
+    #[test]
     fn rejected_handler_does_not_stall_following_cooperative_requests(){
         let mut vm=Vm::new(2,1).unwrap();
         let (plan,image)=sample();
