@@ -17,7 +17,7 @@ use crate::native::NativeEntrypoint;
 use crate::vm_actor_bridge::{VmActorCall,VmActorBridgeError};
 
 #[derive(Clone,Copy)]
-enum Mode{Mir,Native(NativeEntrypoint)}
+enum Mode{Mir,Native{handler_id:u32,entry:NativeEntrypoint}}
 struct Queued{
     call:VmActorCall,
     // Hold a VM external-work lease through all subsequent yield slices.
@@ -111,12 +111,17 @@ impl Driver{
                 &self.plan,Arc::clone(&self.image),
                 queued.call.handler_id,&queued.call.arguments,
             ).map(Invocation::Mir),
-            Mode::Native(entry)=>{
+            Mode::Native{handler_id,entry}=>{
+                if queued.call.handler_id!=handler_id{
+                    return Err((queued,Fault::InvalidValue(
+                        "native VM Actor entrypoint does not match Handler ID".into()
+                    )));
+                }
                 // Safety: the caller of spawn_native must supply an
-                // authenticated function with the exact frame ABI.
+                // authenticated function for this Handler and exact ABI.
                 unsafe{self.store.start_native(
                     &self.plan,Arc::clone(&self.image),
-                    queued.call.handler_id,&queued.call.arguments,entry,
+                    handler_id,&queued.call.arguments,entry,
                 )}.map(Invocation::Native)
             }
         };
@@ -207,10 +212,10 @@ impl CooperativeVmActor{
     pub unsafe fn spawn_native(
         vm:&Vm,capacity:usize,plan:Arc<ActorPlan>,
         image:Arc<CodeImage>,initial:WireValue,
-        quantum:usize,entry:NativeEntrypoint,
+        quantum:usize,handler_id:u32,entry:NativeEntrypoint,
     )->Result<Self,VmActorBridgeError>{
         Self::start(vm,capacity,plan,image,initial,quantum,
-            Mode::Native(entry))
+            Mode::Native{handler_id,entry})
     }
     fn start(
         vm:&Vm,capacity:usize,plan:Arc<ActorPlan>,
