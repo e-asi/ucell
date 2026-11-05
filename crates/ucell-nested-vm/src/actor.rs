@@ -1,7 +1,7 @@
 //! Actor admission and state-commit fence for resumable nested SSA.
 //! An invocation pins the original CodeImage and source state revision.
 //! The result can be published at most once and only if Host state has
-//! NOT changed while this task yielded. The Host is responsible for
+//! NOT changed while this task yielded. The VM is responsible for
 //! serializing commits under its mailbox/revision CAS.
 use std::collections::HashMap;
 use std::sync::{Arc,Mutex,MutexGuard};
@@ -287,7 +287,10 @@ impl ActorStore{
  ///
  /// The supplied new image must be authenticated by the caller's
  /// release loader; this method checks identity/contract consistency,
- /// not a cryptographic signature.
+ /// not a cryptographic signature. Only forward CodeImage versions
+ /// with distinct release IDs may replace an already pinned image.
+ /// An active VM safepoint must be coordinated by the caller; this
+ /// method provides the atomic Actor state/identity cutover only.
  pub fn upgrade_additive(
   &self,old:&ActorPlan,new:&ActorPlan,
   next_image:Arc<CodeImage>
@@ -352,7 +355,7 @@ impl ActorInvocation{
  /// A single-consumer handoff of a terminal result. The Host MUST
  /// protect the read-revision/write-revision boundary with its Actor
  /// mailbox lock or atomic CAS. This check alone is not a distributed
- /// transaction and cannot protect against a concurrent Host commit
+ /// transaction and cannot protect against a concurrent VM commit
  /// between this call and its actual publication.
  pub fn try_finish(
   &self,current:&WireValue,current_revision:u64
