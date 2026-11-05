@@ -323,6 +323,37 @@ mod tests{
         vm.shutdown();
     }
     #[test]
+    fn explicit_close_cancels_unstarted_work_and_releases_actor_lease(){
+        let mut vm=Vm::new(1,1).unwrap();
+        let (plan,image)=sample();
+        let bridge=CooperativeVmActor::spawn(&vm,4,Arc::clone(&plan),
+            image,plan.contract().state_initial.clone(),1).unwrap();
+        // Inject one admitted, not-yet-started continuation while the
+        // Driver is quiescent. The test deliberately avoids timing races
+        // with worker scheduling to prove exact cancellation ownership.
+        let lease=bridge.actor().try_begin_external_work().unwrap();
+        let (reply,receiver)=mpsc::channel();
+        {
+            let mut inner=lock(&bridge.driver.inner);
+            inner.queue.push_back(Queued{
+                call:VmActorCall{
+                    handler_id:7,arguments:vec![Value::U64(8)],reply,
+                },
+                _lease:lease,
+            });
+            inner.inflight+=1;
+        }
+        assert_eq!(bridge.actor().status().external_work,1);
+        assert_eq!(bridge.close(),1);
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(3)).unwrap(),
+            Err(Fault::Cancelled));
+        assert_eq!(bridge.actor().status().external_work,0);
+        assert_eq!(bridge.store().snapshot().0,0);
+        assert_eq!(bridge.close(),0);
+        vm.shutdown();
+    }
+
+    #[test]
     fn cooperative_handler_keeps_pause_barrier_until_all_slices_finish(){
         let mut vm=Vm::new(1,1).unwrap();
         let (plan,image)=sample();
