@@ -52,6 +52,27 @@ impl<'a,M:Send+'static> Deref for PublishedActorBatch<'a,M>{
 }
 impl<'a,M:Send+'static> PublishedActorBatch<'a,M>{
     pub fn publication(&self)->&PublicationPermit<'a>{&self.publication}
+    /// Revalidate all installed native routes immediately before allowing
+    /// another Actor message. On failure, keep BOTH the publication writer
+    /// permit and every pending pause token under caller ownership.
+    ///
+    /// The caller must serialize external handler rebinders separately:
+    /// this gate holds the CodeRegistry publication permit, but not the
+    /// independent per-route write locks across the subsequent resume.
+    pub fn resume_verified(
+        self,routes:&[&VersionedActorRoute<M>],registry:&CodeRegistry
+    )->Result<usize,(LiveReleaseError,Self)>{
+        let Some(paused)=self.paused.as_ref() else{
+            return Err((LiveReleaseError::NotMigrated,self));
+        };
+        if let Err(error)=verify_paused_routes(paused,routes,registry){
+            return Err((LiveReleaseError::Route(error),self));
+        }
+        match self.resume_all(){
+            Ok(count)=>Ok(count),
+            Err((error,held))=>Err((LiveReleaseError::Pause(error),held)),
+        }
+    }
     /// Release Actor ingress while the publication writer is still
     /// exclusively owned by this token group. If a shutdown interrupts
     /// partial resume, retain this permit with all remaining pauses.
@@ -365,6 +386,47 @@ mod tests{
         left_runtime.shutdown();
         right_runtime.shutdown();
     }
+    #[test]
+    fn final_resume_gate_rejects_mismatched_routes_and_keeps_actors_paused(){
+        let registry=Arc::new(CodeRegistry::new(image(1),3).unwrap());
+        let manager=coordinator(Arc::clone(&registry));
+        let mut runtime=Runtime::new(1,1).unwrap();
+        let route=VersionedActorRoute::spawn(
+            &runtime,3,registry.pin(1).unwrap(),
+            |_:u64,_|ActorDecision::Continue
+        ).unwrap();
+        let state=cell();
+        let mut session=PausedReleaseSession::begin(
+            &manager,&[(route.actor(),&state)],schema(2),4096
+        ).unwrap();
+        assert!(session.all_quiescent());
+        assert_eq!(session.migrate_and_activate(),Ok(1));
+        let receipt=route.rebind(
+            &session.paused_actors().unwrap()[0],
+            &registry,[1;32],[2;32],
+            |_:u64,_|ActorDecision::Continue,
+        ).unwrap();
+        let routes=[&route];
+        let batch=session.finish_healthy_with_routes(&routes,&registry).unwrap();
+        assert!(route.actor().is_paused());
+        // A final gate is allowed to refuse a mismatched route set;
+        // importantly it must return the original pause/permit owner.
+        let (error,batch)=match batch.resume_verified(&[],&registry){
+            Ok(_)=>panic!("mismatched route count must not reopen ingress"),
+            Err(error)=>error,
+        };
+        assert_eq!(error,LiveReleaseError::Route(
+            ActorRouteError::BatchLengthMismatch));
+        assert!(route.actor().is_paused());
+        assert_eq!(route.actor().try_send(9),
+            Err(ucell_runtime::SendError::Closed(9)));
+        assert_eq!(verify_paused_routes(&batch,&routes,&registry),Ok(()));
+        drop(receipt);
+        assert_eq!(batch.resume_verified(&routes,&registry).ok(),Some(1));
+        assert!(route.actor().try_send(10).is_ok());
+        runtime.shutdown();
+    }
+
     #[test]
     fn duplicate_state_cell_is_rejected_before_any_actor_pauses(){
         let registry=Arc::new(CodeRegistry::new(image(1),3).unwrap());
