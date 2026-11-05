@@ -294,6 +294,22 @@ where
     }
 }
 
+/// Finalize a cooperative budget slice under the same mailbox lock
+/// used by pause admission, so no pause can be stranded between
+/// checking the queue and releasing the scheduling token.
+fn settle_actor_slice<M>(mailbox:&Mailbox<M>)->bool{
+    let mut state=lock(&mailbox.state);
+    if state.messages.is_empty() || state.closed || state.paused{
+        state.scheduled=false;
+        if state.pause_requested && !state.closed &&
+           !state.running && state.messages.is_empty(){
+            state.paused=true;
+        }
+        false
+    }else{
+        true
+    }
+}
 impl<M, F> Runnable for ActorTask<M, F>
 where
     M: Send + 'static,
@@ -379,22 +395,7 @@ where
             // quiescent but NOT exited. No ready token is republished.
             if paused{return false;}
         }
-        let mut state = lock(&self.mailbox.state);
-        if state.messages.is_empty() || state.closed || state.paused {
-            state.scheduled = false;
-            // A pause request may race the FINAL turn's epilogue:
-            // the request sees scheduled=true, but the epilogue can
-            // subsequently clear that token. Commit paused in the
-            // same critical section as clearing scheduled; otherwise
-            // no runnable remains to publish this safepoint.
-            if state.pause_requested && !state.closed &&
-               !state.running && state.messages.is_empty(){
-                state.paused=true;
-            }
-            false
-        } else {
-            true
-        }
+        settle_actor_slice(&self.mailbox)
     }
 }
 
@@ -1135,6 +1136,26 @@ mod tests {
         until(||actor.status().processed==4);
         runtime.shutdown();
     }
+    #[test]
+    fn final_slice_token_release_cannot_strand_pending_pause(){
+        let mut vm=Vm::new(1,1).unwrap();
+        let actor=vm.spawn(2,|_:u8,_|ActorDecision::Continue).unwrap();
+        // Model precisely the race: pause admission observes a queued
+        // scheduling token even though the last message was consumed,
+        // then the final budget epilogue releases that token.
+        {
+            let mut state=lock(&actor.mailbox.state);
+            state.scheduled=true;
+        }
+        let pause=actor.request_pause_after_drain().unwrap();
+        assert!(!pause.is_quiescent());
+        assert!(!settle_actor_slice(&actor.mailbox));
+        assert!(pause.is_quiescent());
+        assert!(pause.resume());
+        assert!(!actor.status().pause_requested);
+        vm.shutdown();
+    }
+
     #[test]
     fn budget_exhaustion_publishes_pause_after_last_queued_message(){
         let mut vm=Vm::new(1,1).unwrap();
