@@ -327,7 +327,7 @@ impl CooperativeVmActor{
     pub fn try_call(&self,handler_id:u32,arguments:Vec<Value>)
         ->Result<mpsc::Receiver<Result<WireValue,Fault>>,SendError<VmActorCall>>{
         let (reply,rx)=mpsc::channel();
-        self.actor.try_send(VmActorCall{handler_id,arguments,reply})?;
+        self.actor.try_send(VmActorCall{handler_id,arguments,reply:reply.into()})?;
         Ok(rx)
     }
 }
@@ -382,7 +382,7 @@ mod tests{
             let mut inner=lock(&bridge.driver.inner);
             inner.queue.push_back(Queued{
                 call:VmActorCall{
-                    handler_id:7,arguments:vec![Value::U64(17)],reply,
+                    handler_id:7,arguments:vec![Value::U64(17)],reply:reply.into(),
                 },
                 _lease:lease,
             });
@@ -407,7 +407,7 @@ mod tests{
         let lease=bridge.actor().try_begin_external_work().unwrap();
         let queued=Queued{
             call:VmActorCall{
-                handler_id:7,arguments:vec![Value::U64(23)],reply,
+                handler_id:7,arguments:vec![Value::U64(23)],reply:reply.into(),
             },
             _lease:lease,
         };
@@ -460,7 +460,7 @@ mod tests{
             let mut inner=lock(&bridge.driver.inner);
             inner.queue.push_back(Queued{
                 call:VmActorCall{
-                    handler_id:7,arguments:vec![Value::U64(8)],reply,
+                    handler_id:7,arguments:vec![Value::U64(8)],reply:reply.into(),
                 },
                 _lease:lease,
             });
