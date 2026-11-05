@@ -1,0 +1,195 @@
+//! Process-local bridge from the ucell VM Actor mailbox to a typed,
+//! CodeImage-pinned recursive Actor Handler. This is a deliberately
+//! bounded synchronous-turn bridge, not the async continuation dispatcher.
+use std::sync::{Arc,mpsc};
+use ucell_code_lifetime::CodeImage;
+use ucell_runtime::{ActorContext,ActorDecision,ActorRef,RuntimeError,SendError,Vm};
+use ucell_schema::Value as WireValue;
+use ucellc_mir::sum_layout::Value;
+use crate::Fault;
+use crate::actor::{ActorPlan,ActorStore};
+use crate::native::NativeEntrypoint;
+
+/// The reply channel is single-consumer and does not block a VM worker.
+pub struct VmActorCall{
+    pub handler_id:u32,
+    pub arguments:Vec<Value>,
+    pub reply:mpsc::Sender<Result<WireValue,Fault>>,
+}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub enum VmActorBridgeError{
+    Invalid(Fault),
+    Runtime(RuntimeError),
+    InvalidBudget,
+}
+enum Engine{Mir,Native(NativeEntrypoint)}
+pub struct VmActorBridge{
+    actor:ActorRef<VmActorCall>,
+    store:Arc<ActorStore>,
+}
+impl VmActorBridge{
+    /// A short, bounded MIR Actor turn; every message is serialized by the
+    /// VM Actor token and published with the ActorStore revision fence.
+    pub fn spawn(
+        vm:&Vm,mailbox_capacity:usize,plan:Arc<ActorPlan>,
+        image:Arc<CodeImage>,initial:WireValue,
+        max_steps:usize,
+    )->Result<Self,VmActorBridgeError>{
+        Self::start(vm,mailbox_capacity,plan,image,initial,max_steps,Engine::Mir)
+    }
+    /// Bind a machine-code Handler entrypoint to the exact pinned image.
+    ///
+    /// # Safety
+    /// The caller must resolve `entry` from the authenticated CodeImage
+    /// with the exact generated frame/step ABI. A mismatched function
+    /// pointer may cause undefined behavior; an Arc alone cannot verify it.
+    pub unsafe fn spawn_native(
+        vm:&Vm,mailbox_capacity:usize,plan:Arc<ActorPlan>,
+        image:Arc<CodeImage>,initial:WireValue,
+        max_steps:usize,entry:NativeEntrypoint,
+    )->Result<Self,VmActorBridgeError>{
+        Self::start(vm,mailbox_capacity,plan,image,initial,max_steps,
+            Engine::Native(entry))
+    }
+    fn start(
+        vm:&Vm,mailbox_capacity:usize,plan:Arc<ActorPlan>,
+        image:Arc<CodeImage>,initial:WireValue,
+        max_steps:usize,engine:Engine,
+    )->Result<Self,VmActorBridgeError>{
+        if max_steps==0{return Err(VmActorBridgeError::InvalidBudget);}
+        let store=Arc::new(ActorStore::new_pinned(
+            &plan,&initial,0,Arc::clone(&image)
+        ).map_err(VmActorBridgeError::Invalid)?);
+        let handler_store=Arc::clone(&store);
+        let actor=vm.spawn(mailbox_capacity,
+            move|call:VmActorCall,_context:&ActorContext|{
+                // No ActorStore mutex is held during guest execution.
+                let result=match engine{
+                    Engine::Mir=>execute_mir(
+                        &handler_store,&plan,Arc::clone(&image),
+                        &call,max_steps,
+                    ),
+                    Engine::Native(entry)=>execute_native(
+                        &handler_store,&plan,Arc::clone(&image),
+                        &call,max_steps,entry,
+                    ),
+                };
+                // Reply delivery is nonblocking even when the receiver
+                // disconnected. No scheduler lock is held here.
+                let _=call.reply.send(result);
+                ActorDecision::Continue
+            }
+        ).map_err(VmActorBridgeError::Runtime)?;
+        Ok(Self{actor,store})
+    }
+    pub fn actor(&self)->&ActorRef<VmActorCall>{&self.actor}
+    pub fn store(&self)->&Arc<ActorStore>{&self.store}
+    /// Returns the owned rejected message if the VM mailbox is full,
+    /// paused, closing or stopped. No user-visible request is silently
+    /// dropped and no synchronous waiting takes place in this API.
+    pub fn try_call(
+        &self,handler_id:u32,arguments:Vec<Value>
+    )->Result<mpsc::Receiver<Result<WireValue,Fault>>,SendError<VmActorCall>>{
+        let (reply,rx)=mpsc::channel();
+        self.actor.try_send(VmActorCall{handler_id,arguments,reply})?;
+        Ok(rx)
+    }
+}
+fn execute_mir(
+    store:&ActorStore,plan:&ActorPlan,image:Arc<CodeImage>,
+    call:&VmActorCall,max_steps:usize,
+)->Result<WireValue,Fault>{
+    let invocation=store.start(plan,image,call.handler_id,&call.arguments)?;
+    if invocation.run_slice(max_steps){
+        invocation.cancel();
+        // Never commit a partial Actor state after exceeding the turn.
+        return Err(Fault::InvalidPlan(
+            "VM Actor Handler exceeded synchronous turn budget".into()
+        ));
+    }
+    store.commit(&invocation)?.ok_or_else(||
+        Fault::InvalidPlan("VM Actor Handler has no terminal result".into()))
+}
+fn execute_native(
+    store:&ActorStore,plan:&ActorPlan,image:Arc<CodeImage>,
+    call:&VmActorCall,max_steps:usize,entry:NativeEntrypoint,
+)->Result<WireValue,Fault>{
+    // Safety: spawn_native requires a validated pointer belonging to
+    // this exact image, and it remains pinned during the whole turn.
+    let invocation=unsafe{store.start_native(
+        plan,image,call.handler_id,&call.arguments,entry
+    )}?;
+    if invocation.run_slice(max_steps){
+        invocation.cancel();
+        return Err(Fault::InvalidPlan(
+            "native VM Actor Handler exceeded synchronous turn budget".into()
+        ));
+    }
+    store.commit_native(&invocation)?.ok_or_else(||
+        Fault::InvalidPlan("native VM Actor Handler has no terminal result".into()))
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use std::time::Duration;
+    use ucellc_parser::parse;
+    fn fixture()->(Arc<ActorPlan>,Arc<CodeImage>){
+        let program=parse(r#"
+            actor Counter{
+                state{@id(1) count:u64=0}
+                on @id(7) Put(next:u64)->u64{
+                    state.count=next;
+                    return state.count;
+                }
+            }
+        "#).unwrap();
+        (Arc::new(ActorPlan::compile(&program,"Counter",1).unwrap()),
+         Arc::new(CodeImage::new(1,[1;32],1,())))
+    }
+    #[test]
+    fn vm_mailbox_runs_typed_handler_and_atomically_commits(){
+        let mut vm=Vm::new(2,4).unwrap();
+        let (plan,image)=fixture();
+        let bridge=VmActorBridge::spawn(&vm,8,Arc::clone(&plan),
+            image,plan.contract().state_initial.clone(),1024).unwrap();
+        let a=bridge.try_call(7,vec![Value::U64(4)]).unwrap();
+        let b=bridge.try_call(7,vec![Value::U64(8)]).unwrap();
+        assert_eq!(a.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Ok(WireValue::U64(4)));
+        assert_eq!(b.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Ok(WireValue::U64(8)));
+        let (revision,state)=bridge.store().snapshot();
+        assert_eq!(revision,2);
+        assert_eq!(plan.contract().read_state_field(&state,1).unwrap(),
+            Value::U64(8));
+        vm.shutdown();
+    }
+    #[test]
+    fn vm_rejects_invalid_handler_before_committing_any_state(){
+        let mut vm=Vm::new(1,4).unwrap();
+        let (plan,image)=fixture();
+        let bridge=VmActorBridge::spawn(&vm,4,Arc::clone(&plan),
+            image,plan.contract().state_initial.clone(),1024).unwrap();
+        let wrong=bridge.try_call(999,vec![]).unwrap();
+        assert!(matches!(
+            wrong.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(Fault::InvalidValue(_))
+        ));
+        assert_eq!(bridge.store().snapshot().0,0);
+        vm.shutdown();
+    }
+    #[test]
+    fn vm_actor_budget_failure_does_not_publish_partial_state(){
+        let mut vm=Vm::new(1,1).unwrap();
+        let (plan,image)=fixture();
+        let bridge=VmActorBridge::spawn(&vm,4,Arc::clone(&plan),
+            image,plan.contract().state_initial.clone(),1).unwrap();
+        let response=bridge.try_call(7,vec![Value::U64(42)]).unwrap();
+        assert!(matches!(
+            response.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(Fault::InvalidPlan(_))
+        ));
+        assert_eq!(bridge.store().snapshot().0,0);
+        vm.shutdown();
+    }
+}
