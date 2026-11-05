@@ -62,6 +62,11 @@ impl<'a,M:Send+'static> PublishedActorBatch<'a,M>{
     pub fn resume_verified(
         self,routes:&[&VersionedActorRoute<M>],registry:&CodeRegistry
     )->Result<usize,(LiveReleaseError,Self)>{
+        if !self.publication.belongs_to(registry){
+            return Err((LiveReleaseError::Route(
+                ActorRouteError::ConcurrentPublication
+            ),self));
+        }
         let Some(paused)=self.paused.as_ref() else{
             return Err((LiveReleaseError::NotMigrated,self));
         };
