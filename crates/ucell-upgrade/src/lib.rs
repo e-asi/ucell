@@ -145,7 +145,19 @@ impl UpgradeCoordinator {
         // external publisher change default before activate and then
         // silently become our rollback target.
         let (baseline,epoch)=self.registry.snapshot_active();
-        if baseline.version==version {return Err(UpgradeError::WrongVersion);}
+        // New activation is forward-only. A failed health check has its
+        // own rollback transaction; staging an older release as "new"
+        // must not bypass ActorStore's monotonic CodeImage boundary.
+        if version<=baseline.version{
+            return Err(UpgradeError::WrongVersion);
+        }
+        let staged=lock(&self.staged);
+        if staged.as_ref().is_some_and(|image|
+            image.release_id==baseline.release_id
+        ){
+            return Err(UpgradeError::WrongVersion);
+        }
+        drop(staged);
         *lock(&self.previous)=Some(baseline);
         *lock(&self.baseline_epoch)=Some(epoch);
         *phase = ReleasePhase::Preflight;
@@ -1368,6 +1380,27 @@ mod tests {
             Err(UpgradeError::RetentionLimit));
         assert_eq!(coordinator.phase(),ReleasePhase::Discovered);
     }
+    #[test]
+    fn preflight_rejects_downgrade_and_reused_release_identity(){
+        let registry=Arc::new(CodeRegistry::new(
+            CodeImage::new(10,[10;32],1,()),3).unwrap());
+        let downgrade=UpgradeCoordinator::new(Arc::clone(&registry));
+        downgrade.prepare_verified(CodeImage::new(9,[9;32],1,())).unwrap();
+        assert_eq!(downgrade.preflight(9),Err(UpgradeError::WrongVersion));
+        assert_eq!(downgrade.phase(),ReleasePhase::Prepared);
+        assert_eq!(registry.active().version,10);
+        let same_identity=UpgradeCoordinator::new(Arc::clone(&registry));
+        same_identity.prepare_verified(CodeImage::new(11,[10;32],1,())).unwrap();
+        assert_eq!(same_identity.preflight(11),Err(UpgradeError::WrongVersion));
+        assert_eq!(registry.active().version,10);
+        // A distinct forward release remains eligible for activation
+        // without modifying the active version during preflight.
+        let forward=UpgradeCoordinator::new(Arc::clone(&registry));
+        forward.prepare_verified(CodeImage::new(12,[12;32],1,())).unwrap();
+        assert_eq!(forward.preflight(12),Ok(()));
+        assert_eq!(registry.active().version,10);
+    }
+
     #[test]
     fn failed_health_check_restores_previous_default_and_keeps_version_pinned() {
         let registry = Arc::new(CodeRegistry::new(
