@@ -48,6 +48,17 @@ pub struct VmActorCall{
     pub arguments:Vec<Value>,
     pub reply:VmActorReply,
 }
+impl VmActorCall{
+    /// Convert a plain channel into the VM's one-shot completion owner.
+    /// Once admitted, even a dropped, unexecuted mailbox request will
+    /// deliver an explicit cancellation to its waiting caller.
+    pub fn new(
+        handler_id:u32,arguments:Vec<Value>,
+        reply:mpsc::Sender<Result<WireValue,Fault>>,
+    )->Self{
+        Self{handler_id,arguments,reply:reply.into()}
+    }
+}
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub enum VmActorBridgeError{
     Invalid(Fault),
@@ -124,7 +135,7 @@ impl VmActorBridge{
         &self,handler_id:u32,arguments:Vec<Value>
     )->Result<mpsc::Receiver<Result<WireValue,Fault>>,SendError<VmActorCall>>{
         let (reply,rx)=mpsc::channel();
-        self.actor.try_send(VmActorCall{handler_id,arguments,reply:reply.into()})?;
+        self.actor.try_send(VmActorCall::new(handler_id,arguments,reply))?;
         Ok(rx)
     }
 }
