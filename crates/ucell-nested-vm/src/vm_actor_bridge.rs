@@ -11,6 +11,7 @@ use crate::actor::{ActorPlan,ActorStore};
 use crate::native::NativeEntrypoint;
 
 /// The reply channel is single-consumer and does not block a VM worker.
+#[derive(Debug)]
 pub struct VmActorCall{
     pub handler_id:u32,
     pub arguments:Vec<Value>,
