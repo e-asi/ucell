@@ -45,6 +45,13 @@
 - `ucell-upgrade::UpgradeCoordinator::preflight` 现在要求待激活 CodeImage 版本**严格大于**当前 CodeRegistry 默认版本，且 `release_id` 不得复用。避免 VM 全局预检允许一个在单 Actor `upgrade_additive` 层会被拒绝的回退/重复发布身份。失败健康检查的专门 rollback 路径不受影响。
 - 补充全局发布回退、重复 release ID、合法前向版本预检的源码回归。保持单分支、SRC-only；不加入持久化恢复，也不宣称 Cargo/LLVM/运行测试已通过。
 
+## 2026-11-05 VM 热更新发布后的最终放行门槛
+
+- `ucell-upgrade::PublishedActorBatch::resume_verified` 新增最后放行检查：以**同一 CodeRegistry 发布锁**确认注册表身份，并对全部仍持有暂停令牌的 Actor 重新验证 Handler 路由与活动 CodeImage 的确切 Arc 身份，然后才调用 `resume_all`。
+- 如果路由集合长度错误、指向旧发布版本、非当前暂停 Actor 或来自其他 CodeRegistry，返回 `(LiveReleaseError, PublishedActorBatch)`；暂停令牌与独占发布锁继续归调用方所有，VM 不会错误重新开放消息入口。
+- 成功升级流程的源码测试已改用 `resume_verified`，并增加路由数量不匹配、外来 CodeRegistry 的失败回归。**此接口未锁住单独的 Handler route 写锁**，调用方仍须串行化外部 rebind；不宣称跨组件原子事务。
+- 本轮源码未编译、未运行测试；与既定方针一致，不扩展崩溃后的持久化恢复。
+
 ## 约束与架构边界
 
 1. **语言核心绝不依赖 SQL / PostgreSQL / 远端数据库 / 外部权威租约。**
