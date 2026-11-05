@@ -800,6 +800,8 @@ mod tests{
   assert_eq!(registry.close(),0);
   assert_eq!(registry.stats().pending,0);
   assert!(registry.stats().closed);
+  assert_eq!(registry.register(WaitSource::Rpc(613),image(),
+   job.clone(),None),Err(WaitError::Closed));
   assert_eq!(registry.try_complete_rpc_ticket_owned(
    pending,611,vec![5]),Err((WaitError::AlreadySignalled,vec![5])));
   assert!(!registry.begin_rpc_effect_submission(claimed,612));
