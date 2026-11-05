@@ -1,0 +1,314 @@
+//! Cooperative VM Actor execution: mailbox admission is separate from
+//! resumable MIR/native Handler work. A single scheduler token advances
+//! one Handler quantum at a time without blocking the Actor mailbox.
+//! State publication remains ordered and atomic per ActorStore revision.
+//! No durable checkpointing or process crash recovery is involved.
+use std::collections::VecDeque;
+use std::sync::{Arc,Mutex,MutexGuard,Weak,mpsc};
+use std::sync::atomic::{AtomicUsize,Ordering};
+use ucell_code_lifetime::CodeImage;
+use ucell_runtime::{ActorContext,ActorDecision,ActorRef,ActorWorkGuard,SendError,Vm};
+use ucell_scheduler::{Runnable,SchedulerHandle};
+use ucell_schema::Value as WireValue;
+use ucellc_mir::sum_layout::Value;
+use crate::Fault;
+use crate::actor::{ActorInvocation,ActorPlan,ActorStore,NativeActorInvocation};
+use crate::native::NativeEntrypoint;
+use crate::vm_actor_bridge::{VmActorCall,VmActorBridgeError};
+
+#[derive(Clone,Copy)]
+enum Mode{Mir,Native(NativeEntrypoint)}
+struct Queued{
+    call:VmActorCall,
+    // Hold a VM external-work lease through all subsequent yield slices.
+    // A CodeImage upgrade cannot pass the Actor pause barrier prematurely.
+    _lease:ActorWorkGuard<VmActorCall>,
+}
+enum Invocation{
+    Mir(ActorInvocation),
+    Native(NativeActorInvocation),
+}
+impl Invocation{
+    fn slice(&self,quantum:usize)->bool{
+        match self{
+            Self::Mir(i)=>i.run_slice(quantum),
+            Self::Native(i)=>i.run_slice(quantum),
+        }
+    }
+    fn commit(self,store:&ActorStore)->Result<WireValue,Fault>{
+        let done=match self{
+            Self::Mir(i)=>store.commit(&i)?,
+            Self::Native(i)=>store.commit_native(&i)?,
+        };
+        done.ok_or_else(||Fault::InvalidPlan(
+            "VM Actor continuation ended without a terminal result".into()
+        ))
+    }
+}
+struct Active{invocation:Invocation,queued:Queued}
+struct Inner{
+    queue:VecDeque<Queued>,
+    current:Option<Active>,
+    scheduled:bool,
+    inflight:usize,
+}
+struct Driver{
+    scheduler:SchedulerHandle,
+    plan:Arc<ActorPlan>,
+    image:Arc<CodeImage>,
+    store:Arc<ActorStore>,
+    mode:Mode,
+    quantum:usize,
+    capacity:usize,
+    actor:Mutex<Weak<ActorRef<VmActorCall>>>,
+    inner:Mutex<Inner>,
+    slices:AtomicUsize,
+}
+fn lock<T>(mutex:&Mutex<T>)->MutexGuard<'_,T>{
+    mutex.lock().unwrap_or_else(|p|p.into_inner())
+}
+impl Driver{
+    fn fail(call:VmActorCall,reason:&str){
+        let _=call.reply.send(Err(Fault::InvalidPlan(reason.into())));
+    }
+    fn accept(self:&Arc<Self>,call:VmActorCall){
+        let actor=lock(&self.actor).upgrade();
+        let Some(actor)=actor else{
+            Self::fail(call,"VM Actor has no active mailbox");
+            return;
+        };
+        let lease=match actor.try_begin_external_work(){
+            Ok(lease)=>lease,
+            Err(_)=>{
+                Self::fail(call,"VM Actor is paused, closed, or stopped");
+                return;
+            }
+        };
+        let mut inner=lock(&self.inner);
+        if inner.inflight>=self.capacity{
+            drop(inner);
+            Self::fail(call,"VM Actor continuation admission is full");
+            return;
+        }
+        inner.queue.push_back(Queued{call,_lease:lease});
+        inner.inflight+=1;
+        if !inner.scheduled{
+            inner.scheduled=true;
+            if !self.scheduler.enqueue(Arc::clone(self) as Arc<dyn Runnable>){
+                inner.scheduled=false;
+                let rejected=inner.queue.drain(..).collect::<Vec<_>>();
+                inner.inflight=0;
+                drop(inner);
+                for queued in rejected{
+                    Self::fail(queued.call,"VM scheduler has stopped");
+                }
+            }
+        }
+    }
+    fn prepare(&self,queued:Queued)->Result<Active,(Queued,Fault)>{
+        let invocation=match self.mode{
+            Mode::Mir=>self.store.start(
+                &self.plan,Arc::clone(&self.image),
+                queued.call.handler_id,&queued.call.arguments,
+            ).map(Invocation::Mir),
+            Mode::Native(entry)=>{
+                // Safety: the caller of spawn_native must supply an
+                // authenticated function with the exact frame ABI.
+                unsafe{self.store.start_native(
+                    &self.plan,Arc::clone(&self.image),
+                    queued.call.handler_id,&queued.call.arguments,entry,
+                )}.map(Invocation::Native)
+            }
+        };
+        match invocation{
+            Ok(invocation)=>Ok(Active{invocation,queued}),
+            Err(fault)=>Err((queued,fault)),
+        }
+    }
+    fn finish_slot(&self){
+        let mut state=lock(&self.inner);
+        debug_assert!(state.inflight>0);
+        state.inflight-=1;
+    }
+}
+impl Runnable for Driver{
+    fn run(&self,budget:usize)->bool{
+        // Exactly one scheduler token exists for the driver. A queued
+        // message cannot overtake a running, yielded invocation.
+        let active={
+            let mut inner=lock(&self.inner);
+            if let Some(active)=inner.current.take(){
+                Some(active)
+            }else{
+                match inner.queue.pop_front(){
+                    Some(queued)=>match self.prepare(queued){
+                        Ok(active)=>Some(active),
+                        Err((queued,error))=>{
+                            drop(inner);
+                            let _=queued.call.reply.send(Err(error));
+                            drop(queued);
+                            self.finish_slot();
+                            let mut inner=lock(&self.inner);
+                            if inner.queue.is_empty(){
+                                inner.scheduled=false;
+                                return false;
+                            }
+                            return true;
+                        }
+                    },
+                    None=>{
+                        inner.scheduled=false;
+                        return false;
+                    }
+                }
+            }
+        };
+        let Some(active)=active else{return false;};
+        self.slices.fetch_add(1,Ordering::Relaxed);
+        let quantum=self.quantum.min(budget.max(1));
+        if active.invocation.slice(quantum){
+            let mut inner=lock(&self.inner);
+            inner.current=Some(active);
+            return true;
+        }
+        let Active{invocation,queued}=active;
+        let result=invocation.commit(&self.store);
+        let _=queued.call.reply.send(result);
+        // Dispose guest resources and release the Actor work lease
+        // BEFORE publishing an upgrade safepoint.
+        drop(queued);
+        self.finish_slot();
+        let mut inner=lock(&self.inner);
+        if inner.queue.is_empty(){
+            inner.scheduled=false;
+            false
+        }else{
+            true
+        }
+    }
+}
+/// A bounded cooperative VM Actor with exactly one active Handler
+/// continuation, FIFO message admission and fair scheduler yields.
+/// Large calls no longer fail merely because one time slice ends.
+pub struct CooperativeVmActor{
+    actor:Arc<ActorRef<VmActorCall>>,
+    driver:Arc<Driver>,
+}
+impl CooperativeVmActor{
+    pub fn spawn(
+        vm:&Vm,capacity:usize,plan:Arc<ActorPlan>,
+        image:Arc<CodeImage>,initial:WireValue,quantum:usize,
+    )->Result<Self,VmActorBridgeError>{
+        Self::start(vm,capacity,plan,image,initial,quantum,Mode::Mir)
+    }
+    /// # Safety
+    /// The provided native step function MUST be resolved from the
+    /// authenticated, pinned CodeImage with the generated exact C ABI.
+    pub unsafe fn spawn_native(
+        vm:&Vm,capacity:usize,plan:Arc<ActorPlan>,
+        image:Arc<CodeImage>,initial:WireValue,
+        quantum:usize,entry:NativeEntrypoint,
+    )->Result<Self,VmActorBridgeError>{
+        Self::start(vm,capacity,plan,image,initial,quantum,
+            Mode::Native(entry))
+    }
+    fn start(
+        vm:&Vm,capacity:usize,plan:Arc<ActorPlan>,
+        image:Arc<CodeImage>,initial:WireValue,
+        quantum:usize,mode:Mode,
+    )->Result<Self,VmActorBridgeError>{
+        if quantum==0{return Err(VmActorBridgeError::InvalidBudget);}
+        let store=Arc::new(ActorStore::new_pinned(
+            &plan,&initial,0,Arc::clone(&image),
+        ).map_err(VmActorBridgeError::Invalid)?);
+        let driver=Arc::new(Driver{
+            scheduler:vm.scheduler_handle(),
+            plan,image,store,mode,quantum,capacity,
+            actor:Mutex::new(Weak::new()),
+            inner:Mutex::new(Inner{
+                queue:VecDeque::new(),current:None,
+                scheduled:false,inflight:0,
+            }),
+            slices:AtomicUsize::new(0),
+        });
+        let task=Arc::clone(&driver);
+        let actor=Arc::new(vm.spawn(capacity,
+            move|call:VmActorCall,_:&ActorContext|{
+                task.accept(call);
+                ActorDecision::Continue
+            }
+        ).map_err(VmActorBridgeError::Runtime)?);
+        *lock(&driver.actor)=Arc::downgrade(&actor);
+        Ok(Self{actor,driver})
+    }
+    pub fn actor(&self)->&ActorRef<VmActorCall>{&self.actor}
+    pub fn store(&self)->&Arc<ActorStore>{&self.driver.store}
+    pub fn executed_slices(&self)->usize{
+        self.driver.slices.load(Ordering::Acquire)
+    }
+    pub fn try_call(&self,handler_id:u32,arguments:Vec<Value>)
+        ->Result<mpsc::Receiver<Result<WireValue,Fault>>,SendError<VmActorCall>>{
+        let (reply,rx)=mpsc::channel();
+        self.actor.try_send(VmActorCall{handler_id,arguments,reply})?;
+        Ok(rx)
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use std::time::Duration;
+    use ucellc_parser::parse;
+    fn sample()->(Arc<ActorPlan>,Arc<CodeImage>){
+        let program=parse(r#"
+            actor Counter{
+                state{@id(1) count:u64=0}
+                on @id(7) Put(next:u64)->u64{
+                    state.count=next;
+                    return state.count;
+                }
+            }
+        "#).unwrap();
+        (Arc::new(ActorPlan::compile(&program,"Counter",1).unwrap()),
+         Arc::new(CodeImage::new(1,[1;32],1,())))
+    }
+    #[test]
+    fn cooperative_slices_preserve_fifo_and_commit_each_handler_once(){
+        let mut vm=Vm::new(2,1).unwrap();
+        let (plan,image)=sample();
+        let bridge=CooperativeVmActor::spawn(&vm,8,Arc::clone(&plan),
+            image,plan.contract().state_initial.clone(),1).unwrap();
+        let first=bridge.try_call(7,vec![Value::U64(13)]).unwrap();
+        let second=bridge.try_call(7,vec![Value::U64(21)]).unwrap();
+        assert_eq!(first.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Ok(WireValue::U64(13)));
+        assert_eq!(second.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Ok(WireValue::U64(21)));
+        assert!(bridge.executed_slices()>2,
+            "each Handler must yield across more than one scheduling slice");
+        let (revision,state)=bridge.store().snapshot();
+        assert_eq!(revision,2);
+        assert_eq!(plan.contract().read_state_field(&state,1).unwrap(),
+            Value::U64(21));
+        vm.shutdown();
+    }
+    #[test]
+    fn cooperative_handler_keeps_pause_barrier_until_all_slices_finish(){
+        let mut vm=Vm::new(1,1).unwrap();
+        let (plan,image)=sample();
+        let bridge=CooperativeVmActor::spawn(&vm,4,Arc::clone(&plan),
+            image,plan.contract().state_initial.clone(),1).unwrap();
+        let result=bridge.try_call(7,vec![Value::U64(99)]).unwrap();
+        let pause=bridge.actor().request_pause_after_drain().unwrap();
+        assert_eq!(result.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Ok(WireValue::U64(99)));
+        let deadline=std::time::Instant::now()+Duration::from_secs(5);
+        while !pause.is_quiescent(){
+            assert!(std::time::Instant::now()<deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(bridge.store().snapshot().0,1);
+        assert!(pause.resume());
+        vm.shutdown();
+    }
+}
