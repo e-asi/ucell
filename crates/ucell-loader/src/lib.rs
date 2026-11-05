@@ -14,7 +14,7 @@ use ucell_code_lifetime::CodeImage;
 pub enum LoadError {
     Io(std::io::Error),
     Library(libloading::Error),
-    InvalidPath, HashMismatch, AbiMismatch, MissingEntry,
+    InvalidPath, HashMismatch, AbiMismatch, MissingEntry, InvalidSymbol,
 }
 impl From<std::io::Error> for LoadError {
     fn from(value: std::io::Error) -> Self { Self::Io(value) }
@@ -80,6 +80,26 @@ impl NativeCode {
         Ok(Self { _library: library, path })
     }
     pub fn path(&self) -> &Path { &self.path }
+
+    /// Resolve a compiler-generated private stackless Actor entry symbol.
+    ///
+    /// # Safety
+    /// The caller must validate the release's signed function-to-symbol
+    /// manifest AND frame-layout fingerprint, and hold the SAME CodeImage
+    /// that owns this library for the lifetime of every NativeTask.
+    /// A matching symbol name alone does not attest the ABI. This only
+    /// prevents arbitrary symbol-name injection or accidental lookup.
+    pub unsafe fn resolve_stackless_entry(
+        &self,name:&str
+    )->Result<unsafe extern "C" fn(*mut u8,*mut u32)->i32,LoadError>{
+        if name.len()>256 || !name.starts_with("ucell_stackless_") ||
+           !name.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'_'){
+            return Err(LoadError::InvalidSymbol);
+        }
+        let symbol:Symbol<'_,unsafe extern "C" fn(*mut u8,*mut u32)->i32>=
+            unsafe{self._library.get(name.as_bytes())?};
+        Ok(*symbol)
+    }
 
     /// Loads the optional *separate* async ABI entry point. The native image
     /// is retained by the caller's CodeImage Arc; no native table/function
