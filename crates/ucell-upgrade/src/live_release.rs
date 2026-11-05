@@ -384,7 +384,7 @@ mod tests{
         assert_eq!(verify_paused_routes(&pauses,&routes,&registry),Ok(()));
         drop(first_receipt);
         drop(second_receipt);
-        assert!(matches!(pauses.resume_all(),Ok(2)));
+        assert!(matches!(pauses.resume_verified(&routes,&registry),Ok(2)));
         assert_eq!((first.version(),second.version()),(2,2));
         assert!(left.actor().try_send(5).is_ok());
         assert!(right.actor().try_send(6).is_ok());
@@ -426,6 +426,16 @@ mod tests{
         assert_eq!(route.actor().try_send(9),
             Err(ucell_runtime::SendError::Closed(9)));
         assert_eq!(verify_paused_routes(&batch,&routes,&registry),Ok(()));
+        // A permit from another CodeRegistry is NOT authorization to
+        // release this batch, even when versions happen to match.
+        let foreign=CodeRegistry::new(image(2),2).unwrap();
+        let (wrong,batch)=match batch.resume_verified(&routes,&foreign){
+            Ok(_)=>panic!("foreign registry cannot authorize resume"),
+            Err(result)=>result,
+        };
+        assert_eq!(wrong,LiveReleaseError::Route(
+            ActorRouteError::ConcurrentPublication));
+        assert!(route.actor().is_paused());
         drop(receipt);
         assert_eq!(batch.resume_verified(&routes,&registry).ok(),Some(1));
         assert!(route.actor().try_send(10).is_ok());
