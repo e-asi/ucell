@@ -31,6 +31,13 @@
 - 新增终止事件竞争回归源码、已有回复保留、取消已领取 effect、关闭后的注册拒绝等检查。**目前仅提交源码，未执行测试和性能测量。**
 - 此项是 VM 正常运行期的安全关闭，不实现崩溃持久化恢复。
 
+## 2026-11-05 VM Actor 热更新发布身份校验
+
+- `ActorStore::upgrade_additive` 现要求当前 Actor 已绑定活动 CodeImage，新的 CodeImage `version` 必须严格大于当前版本，同时 `release_id` 不得相同。拒绝回退、同版本覆盖及无原始发布身份的热更新；拒绝时不修改 Actor revision/state/活动代码。
+- Actor 的 Schema/Handler additive 兼容验证与状态迁移仍在同一 ActorStore mutex 临界区完成。新版发布身份检查只负责单 Actor 的原子切换；**VM 仍需在外层获得 Actor pause safepoint 并处理外部工作租约**，不得把本方法当作完整集群或多 Actor 原子热更新。
+- 补充版本回退、重复发布身份、未固定旧版、拒绝后继续合法升级，以及两个发布版本竞争同一 Actor 的回归测试源码。
+- 当前全部仍为 SRC，未运行 Cargo、LLVM verifier 或热更新集成测试。范围不包括崩溃后的持久化恢复。
+
 ## 约束与架构边界
 
 1. **语言核心绝不依赖 SQL / PostgreSQL / 远端数据库 / 外部权威租约。**
