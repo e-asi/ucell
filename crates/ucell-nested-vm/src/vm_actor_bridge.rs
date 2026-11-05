@@ -22,6 +22,7 @@ pub enum VmActorBridgeError{
     Runtime(RuntimeError),
     InvalidBudget,
 }
+#[derive(Clone,Copy)]
 enum Engine{Mir,Native(NativeEntrypoint)}
 pub struct VmActorBridge{
     actor:ActorRef<VmActorCall>,
