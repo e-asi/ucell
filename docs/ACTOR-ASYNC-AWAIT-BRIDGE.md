@@ -1,5 +1,8 @@
 # ucell 源级 async/await 与 Actor 等待票据调度贯通（SRC）
 
+> **2026-11-05 架构更新：**对外统一称 **ucell VM**（虚拟机运行时）。下文历史描述的 Host 执行层即 VM 内部执行层；`Host`/ `Guest` ABI 符号保持兼容。已取消崩溃后持久化恢复、WAL、durable effect journal、结果跨进程重放等规划。仅保留进程内异步续体、背压和热更新状态迁移。下文涉及持久化恢复的内容为历史讨论，不再是开发目标。详见 `docs/CORE-ROADMAP.md`。
+
+
 本次在 `ucell-nested-vm` 新增 `async_wake::AsyncWakeTask`：直接复用已有 `ucellc-continuation::lower`、`ucell-async-vm::PlanMachine` 和 `ucell-coro::Frame`，通过前一阶段的 `wait_registry::WaitRegistry` 实现 **受限 `.cer async fn` 到一次性等待、唤醒和恢复执行的完整进程内路径**。
 
 这不是新的语言级 `await` 解析器，也不会将普通同步/递归 `Option/Result` Actor Handler 自动转换为异步函数。原先的 async 降级规则（显式局部类型、顶层有限 await、标量 frame、有限控制流）仍然适用。
