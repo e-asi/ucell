@@ -11,6 +11,7 @@ use super::{
     BatchMigrationReceipt,ReleasePhase,UpgradeCoordinator,UpgradeError,
     VersionedCell,migrate_additive_paused_batch_bounded,
     ActorRouteError,VersionedActorRoute,verify_paused_routes,
+    actor_route::fence_paused_routes,
 };
 
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -56,9 +57,10 @@ impl<'a,M:Send+'static> PublishedActorBatch<'a,M>{
     /// another Actor message. On failure, keep BOTH the publication writer
     /// permit and every pending pause token under caller ownership.
     ///
-    /// The caller must serialize external handler rebinders separately:
-    /// this gate holds the CodeRegistry publication permit, but not the
-    /// independent per-route write locks across the subsequent resume.
+    /// The gate holds the CodeRegistry publication permit AND each
+    /// native route's read lock through the actual Actor resume. This
+    /// prevents an independent rebind/rollback writer from invalidating
+    /// the verification just before ingress reopens.
     pub fn resume_verified(
         self,routes:&[&VersionedActorRoute<M>],registry:&CodeRegistry
     )->Result<usize,(LiveReleaseError,Self)>{
@@ -70,13 +72,19 @@ impl<'a,M:Send+'static> PublishedActorBatch<'a,M>{
         let Some(paused)=self.paused.as_ref() else{
             return Err((LiveReleaseError::NotMigrated,self));
         };
-        if let Err(error)=verify_paused_routes(paused,routes,registry){
-            return Err((LiveReleaseError::Route(error),self));
-        }
-        match self.resume_all(){
+        // Hold every route read guard until the Actor admissions are
+        // reopened. A concurrent rebind/rollback writer cannot slip
+        // between our final image check and the resume transition.
+        let fence=match fence_paused_routes(paused,routes,registry){
+            Ok(fence)=>fence,
+            Err(error)=>return Err((LiveReleaseError::Route(error),self)),
+        };
+        let result=match self.resume_all(){
             Ok(count)=>Ok(count),
             Err((error,held))=>Err((LiveReleaseError::Pause(error),held)),
-        }
+        };
+        drop(fence);
+        result
     }
     /// Release Actor ingress while the publication writer is still
     /// exclusively owned by this token group. If a shutdown interrupts
