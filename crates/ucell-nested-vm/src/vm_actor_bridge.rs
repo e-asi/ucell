@@ -205,6 +205,36 @@ mod tests{
     }
 
     #[test]
+    fn vm_shutdown_reports_cancelled_to_calls_not_yet_dispatched(){
+        use std::thread;
+        let mut vm=Vm::new(1,1).unwrap();
+        let (entered_tx,entered_rx)=mpsc::channel();
+        let (release_tx,release_rx)=mpsc::channel();
+        let actor=vm.spawn(4,move|call:VmActorCall,_|{
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            let _=call.reply.send(Ok(WireValue::U64(1)));
+            ActorDecision::Continue
+        }).unwrap();
+        let (reply_first,first_rx)=mpsc::channel();
+        actor.try_send(VmActorCall{
+            handler_id:7,arguments:vec![],reply:reply_first.into(),
+        }).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (reply_queued,queued_rx)=mpsc::channel();
+        actor.try_send(VmActorCall{
+            handler_id:7,arguments:vec![],reply:reply_queued.into(),
+        }).unwrap();
+        let closing=thread::spawn(move||vm.shutdown());
+        assert_eq!(queued_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            Err(Fault::Cancelled));
+        release_tx.send(()).unwrap();
+        assert_eq!(first_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            Ok(WireValue::U64(1)));
+        closing.join().unwrap();
+    }
+
+    #[test]
     fn vm_mailbox_runs_typed_handler_and_atomically_commits(){
         let mut vm=Vm::new(2,4).unwrap();
         let (plan,image)=fixture();
