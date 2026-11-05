@@ -67,6 +67,13 @@
 - 补充 Actor 邮箱顺序执行/状态递增、未知 Handler、执行预算取消、热更新暂停中请求拒绝与恢复后重试等测试源码。仍遵守暂不编译/测试的开发阶段约定。
 - 与既定方向一致，不实现磁盘日志或崩溃持久化恢复。下一步是为大计算量 Handler 增加真正的独立续体与跨调度片公平执行。
 
+## 2026-11-05 VM Actor Handler 端到端示例与后续边界
+
+- 新增 `examples/vm-actor-bridge` 并加入 Cargo workspace。示例使用 `program.cer` 定义带 `@id` 的 Actor Counter，运行期执行 parse → ActorPlan::compile → CodeImage → VmActorBridge::spawn → ActorRef 有界邮箱 → 2 次 typed Handler 调用 → ActorStore 原子状态提交，最终断言 `revision=2` 且 `state.count=9`。
+- 验收阶段可运行 `cargo run -p ucell-vm-actor-bridge-demo`；**此阶段尚未执行命令**。
+- 此示例使用 Typed MIR 的进程内执行路径。LLVM 原生路径已有 `unsafe VmActorBridge::spawn_native` 接口，但实际加载、认证 native `entry` 和 CodeImage 元数据仍需要后续编译/加载器集成。
+- 现阶段单条消息采取有上限的同步执行预算；超出预算**拒绝提交状态**，不是跨调度片可续跑的完整 Actor Handler。后续以独立续体保存、优先级/公平调度、异步完成投递替换此执行策略。
+
 ## 约束与架构边界
 
 1. **语言核心绝不依赖 SQL / PostgreSQL / 远端数据库 / 外部权威租约。**
