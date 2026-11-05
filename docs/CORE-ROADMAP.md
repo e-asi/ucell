@@ -52,6 +52,13 @@
 - 成功升级流程的源码测试已改用 `resume_verified`，并增加路由数量不匹配、外来 CodeRegistry 的失败回归。**此接口未锁住单独的 Handler route 写锁**，调用方仍须串行化外部 rebind；不宣称跨组件原子事务。
 - 本轮源码未编译、未运行测试；与既定方针一致，不扩展崩溃后的持久化恢复。
 
+## 2026-11-05 VM Handler 路由校验与消息恢复的并发封闭
+
+- `ucell-upgrade::actor_route::fence_paused_routes` 在最终校验时保留**全部** Actor 的 Handler 路由读锁，确认每个暂停令牌、Handler 当前 CodeImage 的精确 Arc 身份及 CodeRegistry 活动发布 epoch。多个 route 的锁由返回的 `VerifiedRouteFence` 统一持有。
+- `PublishedActorBatch::resume_verified` 在 `resume_all` 结束前持续持有上述读锁与已有 CodeRegistry 独占发布许可，防止并发的 Handler `rebind` / `HandlerRebindReceipt::rollback` 在最终检查与恢复 Actor 消息入口之间插入修改。读锁在放行后释放，不覆盖实际原生 Handler 调用。
+- 增加锁排他回归测试源码：持有校验 fence 时 `try_write` 应失败，释放后应成功；原有成功发布与校验失败后保留暂停令牌的测试继续适用。
+- 注意：旧 `resume_all` 方法仍为兼容保留，但不自行验证路由；新 VM 发布流程应调用 `resume_verified`。本轮未执行编译、测试或性能基准；不涉及持久化崩溃恢复。
+
 ## 约束与架构边界
 
 1. **语言核心绝不依赖 SQL / PostgreSQL / 远端数据库 / 外部权威租约。**
