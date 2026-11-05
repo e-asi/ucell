@@ -323,6 +323,24 @@ mod tests{
         vm.shutdown();
     }
     #[test]
+    fn rejected_handler_does_not_stall_following_cooperative_requests(){
+        let mut vm=Vm::new(2,1).unwrap();
+        let (plan,image)=sample();
+        let bridge=CooperativeVmActor::spawn(&vm,4,Arc::clone(&plan),
+            image,plan.contract().state_initial.clone(),1).unwrap();
+        let invalid=bridge.try_call(999,vec![]).unwrap();
+        let valid=bridge.try_call(7,vec![Value::U64(31)]).unwrap();
+        assert!(matches!(
+            invalid.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(Fault::InvalidValue(_))
+        ));
+        assert_eq!(valid.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Ok(WireValue::U64(31)));
+        assert_eq!(bridge.store().snapshot().0,1);
+        vm.shutdown();
+    }
+
+    #[test]
     fn explicit_close_cancels_unstarted_work_and_releases_actor_lease(){
         let mut vm=Vm::new(1,1).unwrap();
         let (plan,image)=sample();
