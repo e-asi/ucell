@@ -106,7 +106,7 @@
 - `NativeCode::resolve_stackless_entry` 只允许有界的、由编译器生成的 `ucell_stackless_...` 符号命名空间，解析私有的 `unsafe extern "C" fn(*mut u8,*mut u32)->i32` 续体 ABI。
 - `CooperativeVmActor::spawn_loaded_native` 从同一 ActorPlan 的 Typed MIR 产生 Handler ID 对应的 `NativeStateMachine.entry_symbol`，在当前 CodeImage 绑定的 NativeCode 中解析函数入口，并绑定协作式 VM Scheduler 的原生续体执行器；缺少 native library 和不存在的 Handler 会在 spawn 前拒绝。
 - **安全边界未消除**：入口符号存在不代表其机器码具有正确帧布局。实际执行前仍须由上层校验已签名的 Handler/ABI/fingerprint 清单；新 API 特意标注 `unsafe`，不是完整的安全原生装载器或沙箱。
-- 添加原生符号命名空间校验、缺失 native image/Handler 的负向测试源码；暂未运行 Cargo、单元测试、LLVM verifier 或真实 SO/DLL 示例。
+- 添加原生符号命名空间校验、缺失 native image/Handler 的负向测试源码，以及 `examples/vm-actor-bridge/src/bin/emit_native.rs`：在以后验收阶段运行 `cargo run -p ucell-vm-actor-bridge-demo --bin emit_native -- ./counter.ll`，由实例 Counter 的 `.cer` 源直接生成带命名入口和帧指纹的 stackless LLVM IR，供外部 LLVM/Clang 编译实验。原先 `cargo run -p ucell-vm-actor-bridge-demo` 的默认入口已通过 `default-run` 保留。**暂未运行任何 Cargo、LLVM verifier 或真实 SO/DLL 测试**。
 
 ## 约束与架构边界
 
