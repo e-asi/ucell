@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc,Mutex,MutexGuard,Weak,mpsc};
 use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
 use ucell_code_lifetime::CodeImage;
+use ucell_loader::NativeCode;
 use ucell_runtime::{ActorContext,ActorDecision,ActorRef,ActorWorkGuard,SendError,Vm};
 use ucell_scheduler::{Runnable,SchedulerHandle};
 use ucell_schema::Value as WireValue;
@@ -265,6 +266,41 @@ impl CooperativeVmActor{
     )->Result<Self,VmActorBridgeError>{
         Self::start(vm,capacity,plan,image,initial,quantum,Mode::Mir)
     }
+    /// Resolve a compiler-generated stackless entry from the library
+    /// already pinned by the supplied CodeImage, then bind it to a
+    /// single Handler ID. Both MIR shape and symbol naming come from
+    /// the same ActorPlan used for NativeFrame construction.
+    ///
+    /// # Safety
+    /// The caller MUST authenticate the loaded library, its dependencies,
+    /// and the signed Handler/ABI/frame-fingerprint manifest before
+    /// passing the image. This interface checks symbol presence and
+    /// expected name, not the actual native implementation's ABI.
+    pub unsafe fn spawn_loaded_native(
+        vm:&Vm,capacity:usize,plan:Arc<ActorPlan>,
+        image:Arc<CodeImage>,initial:WireValue,
+        quantum:usize,handler_id:u32,
+    )->Result<Self,VmActorBridgeError>{
+        let machine=plan.native_machine(handler_id)
+            .map_err(VmActorBridgeError::Invalid)?;
+        let library=image.resource::<NativeCode>().ok_or_else(||
+            VmActorBridgeError::Invalid(Fault::InvalidPlan(
+                "CodeImage does not hold a native library".into()
+            ))
+        )?;
+        let entry=unsafe{library.resolve_stackless_entry(
+            &machine.entry_symbol
+        )}.map_err(|error|VmActorBridgeError::Invalid(
+            Fault::InvalidPlan(format!(
+                "native Actor entrypoint resolution failed: {error:?}"
+            ))
+        ))?;
+        // Safety: the caller guarantees the exact signed native manifest;
+        // the keepalive library remains pinned by the Driver's CodeImage.
+        unsafe{Self::spawn_native(
+            vm,capacity,plan,image,initial,quantum,handler_id,entry
+        )}
+    }
     /// # Safety
     /// The provided native step function MUST be resolved from the
     /// authenticated, pinned CodeImage with the generated exact C ABI.
@@ -350,6 +386,31 @@ mod tests{
         (Arc::new(ActorPlan::compile(&program,"Counter",1).unwrap()),
          Arc::new(CodeImage::new(1,[1;32],1,())))
     }
+    #[test]
+    fn loaded_native_bridge_rejects_images_without_library_before_spawn(){
+        let vm=Vm::new(1,1).unwrap();
+        let (plan,image)=sample();
+        // Safety: no external pointer is called; image lacks native
+        // library and must be rejected before symbol resolution.
+        let failure=unsafe{CooperativeVmActor::spawn_loaded_native(
+            &vm,4,Arc::clone(&plan),image,
+            plan.contract().state_initial.clone(),1,7
+        )};
+        assert!(matches!(failure,Err(VmActorBridgeError::Invalid(
+            Fault::InvalidPlan(_)
+        ))));
+    }
+    #[test]
+    fn loaded_native_bridge_rejects_unknown_handler_before_symbol_lookup(){
+        let vm=Vm::new(1,1).unwrap();
+        let (plan,image)=sample();
+        let failure=unsafe{CooperativeVmActor::spawn_loaded_native(
+            &vm,4,Arc::clone(&plan),image,
+            plan.contract().state_initial.clone(),1,999
+        )};
+        assert!(matches!(failure,Err(VmActorBridgeError::Invalid(_))));
+    }
+
     #[test]
     fn cooperative_slices_preserve_fifo_and_commit_each_handler_once(){
         let mut vm=Vm::new(2,1).unwrap();
