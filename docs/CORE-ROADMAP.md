@@ -80,7 +80,8 @@
 - 新增 `ucell-nested-vm::vm_actor_cooperative::CooperativeVmActor`。Actor 邮箱本身只负责高效接收请求；真正执行在同一 VM Scheduler 上由单独的 `Runnable` 按 `quantum` 推进。每条 Handler 续体保留原始 `ActorInvocation` 或 `NativeActorInvocation`，预算耗尽时**继续下个时间片**，而不是取消/重复启动。一个 Actor 仅允许一条活动续体，按 FIFO 顺序提交各消息的最终状态。
 - 独立有限 `inflight` 预算约束已从邮箱取出的续体数量；内部排队满时回复明确错误。每条已准入的续体持有 `ActorWorkGuard`，在所有执行、状态 CAS 与资源清理结束之前阻止热更新安全点过早成立。CodeImage 被执行器持有，原生函数必须通过 `unsafe spawn_native(handler_id,entry)` 预先正确认证并绑定 Handler ID。
 - `examples/vm-actor-bridge` 已切换使用 `CooperativeVmActor`、每片 1 指令的演示，并断言实际执行时间片数超过 2；新增 FIFO 两次调用与暂停屏障的回归测试源码。
-- **仍有限制**：当前仅为进程内 Actor Handler 调度，不是完整 await/网络 Reactor；VM 正常关闭时排队任务的统一取消/回包，以及原生代码装载器和热更新切换至新代码的桥接仍需继续开发。所有源码未经过 Cargo 编译和单元测试验收。
+- 新增显式 `CooperativeVmActor::close()`：关闭 Actor 消息入口，并将已经转交执行器、但尚未开始的内部续体队列逐项取消，给等待方返回 `Fault::Cancelled`，在锁外释放 ActorWorkGuard；已经执行中的 Handler 仍允许完成当前调用。补充取消与失败 Handler 不阻塞后续请求的测试源码。**注意：直接调用 `Vm::shutdown()` 尚未自动执行该桥的逐条取消回包**，后续需完成 VM 关停钩子衔接。
+- **仍有限制**：当前仅为进程内 Actor Handler 调度，不是完整 await/网络 Reactor；VM 统一关停回包、原生代码装载器和热更新切换至新代码的桥接仍需继续开发。所有源码未经过 Cargo 编译和单元测试验收。
 - 不开发持久化崩溃恢复功能。
 
 ## 约束与架构边界
