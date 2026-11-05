@@ -327,7 +327,7 @@ impl CooperativeVmActor{
     pub fn try_call(&self,handler_id:u32,arguments:Vec<Value>)
         ->Result<mpsc::Receiver<Result<WireValue,Fault>>,SendError<VmActorCall>>{
         let (reply,rx)=mpsc::channel();
-        self.actor.try_send(VmActorCall{handler_id,arguments,reply:reply.into()})?;
+        self.actor.try_send(VmActorCall::new(handler_id,arguments,reply))?;
         Ok(rx)
     }
 }
