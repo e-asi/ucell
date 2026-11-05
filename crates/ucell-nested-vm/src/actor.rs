@@ -720,6 +720,60 @@ mod tests{
  }
 
  #[test]
+ fn competing_codeimage_upgrades_have_one_atomic_winner(){
+  use std::sync::{Barrier,Arc};
+  use std::thread;
+  let base=r#"
+   actor Counter{
+    state{@id(1) count:u64=0}
+    on @id(7) Put(next:u64)->u64{
+     state.count=next;return state.count;
+    }
+   }
+  "#;
+  let expanded=base.replace(
+   "@id(1) count:u64=0",
+   "@id(1) count:u64=0 @id(2) extra:u64=0"
+  );
+  let old=Arc::new(ActorPlan::compile(&parse(base).unwrap(),"Counter",1).unwrap());
+  let new=Arc::new(ActorPlan::compile(
+   &parse(&expanded).unwrap(),"Counter",2).unwrap());
+  let pinned=Arc::new(CodeImage::new(7,[7;32],1,()));
+  let store=Arc::new(ActorStore::new_pinned(
+   &old,&old.contract().state_initial,12,pinned
+  ).unwrap());
+  let rendezvous=Arc::new(Barrier::new(3));
+  let attempts:Vec<_>=(0..2u8).map(|index|{
+   let old=Arc::clone(&old);
+   let new=Arc::clone(&new);
+   let store=Arc::clone(&store);
+   let rendezvous=Arc::clone(&rendezvous);
+   thread::spawn(move||{
+    let release=Arc::new(CodeImage::new(
+     8+index as u64,[8+index;32],2,()
+    ));
+    rendezvous.wait();
+    let result=store.upgrade_additive(&old,&new,Arc::clone(&release));
+    (release,result.is_ok())
+   })
+  }).collect();
+  rendezvous.wait();
+  let outcomes:Vec<_>=attempts.into_iter()
+   .map(|worker|worker.join().unwrap()).collect();
+  assert_eq!(outcomes.iter().filter(|(_,ok)|*ok).count(),1);
+  let (revision,state)=store.snapshot();
+  assert_eq!(revision,13);
+  assert_eq!(new.contract().read_state_field(&state,1).unwrap(),
+   Value::U64(0));
+  assert_eq!(new.contract().read_state_field(&state,2).unwrap(),
+   Value::U64(0));
+  for (release,success) in outcomes{
+   if success{assert_eq!(store.check_code(&release),Ok(()));}
+   else{assert!(store.check_code(&release).is_err());}
+  }
+ }
+
+ #[test]
  fn incompatible_hot_update_is_rejected_without_partial_schema_switch(){
   let source=r#"
    actor Store{
