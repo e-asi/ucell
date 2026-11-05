@@ -100,6 +100,14 @@
 - 新增 VM 关闭竞态源码回归：一个 Handler 正在执行、另一个请求在 Actor 邮箱未被处理时，后者应立即收到 `Cancelled`，前者允许完成当前调用；另检查正常回包不会触发额外取消。
 - 此外已有协作执行器内部待运行/停驻续体的取消路径继续使用同一个回复所有者。当前仅提交源码，**尚未运行 Cargo 编译、单元测试和性能基准**。
 
+## 2026-11-06 LLVM stackless Actor 原生装载入口（SRC）
+
+- `ucell-loader::image_from_trusted_stackless_native` 新增独立 CodeImage 装载入口，用已验证 SHA-256 的可信原生动态库构造 CodeImage，**不再强迫 stackless Actor 使用互不相干的 GuestV1 回调表**。要求调用方提供受信任的不可变暂存目录、完整依赖闭包及额外的发布签名验证；文件哈希本身不能消除 TOCTOU 或验证恶意本地代码。
+- `NativeCode::resolve_stackless_entry` 只允许有界的、由编译器生成的 `ucell_stackless_...` 符号命名空间，解析私有的 `unsafe extern "C" fn(*mut u8,*mut u32)->i32` 续体 ABI。
+- `CooperativeVmActor::spawn_loaded_native` 从同一 ActorPlan 的 Typed MIR 产生 Handler ID 对应的 `NativeStateMachine.entry_symbol`，在当前 CodeImage 绑定的 NativeCode 中解析函数入口，并绑定协作式 VM Scheduler 的原生续体执行器；缺少 native library 和不存在的 Handler 会在 spawn 前拒绝。
+- **安全边界未消除**：入口符号存在不代表其机器码具有正确帧布局。实际执行前仍须由上层校验已签名的 Handler/ABI/fingerprint 清单；新 API 特意标注 `unsafe`，不是完整的安全原生装载器或沙箱。
+- 添加原生符号命名空间校验、缺失 native image/Handler 的负向测试源码；暂未运行 Cargo、单元测试、LLVM verifier 或真实 SO/DLL 示例。
+
 ## 约束与架构边界
 
 1. **语言核心绝不依赖 SQL / PostgreSQL / 远端数据库 / 外部权威租约。**
