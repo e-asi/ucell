@@ -8,7 +8,7 @@ use ucell_runtime::{ActorPauseBatch,PauseBatchError};
 use ucell_schema::Value as WireValue;
 use crate::actor::ActorPlan;
 use crate::vm_actor_bridge::VmActorCall;
-use crate::vm_actor_cooperative::CooperativeVmActor;
+use crate::vm_actor_cooperative::{CooperativeVmActor,MirRollbackReceipt};
 use crate::Fault;
 
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -20,6 +20,7 @@ pub enum CooperativeBatchError{
     /// Some Actors have already switched. Ingress stays frozen:
     /// do not interpret this as automatic rollback.
     Partial{completed:usize,cause:Fault},
+    RollbackConflict{remaining:usize,cause:Fault},
 }
 impl From<PauseBatchError> for CooperativeBatchError{
     fn from(error:PauseBatchError)->Self{Self::Pause(error)}
@@ -32,6 +33,7 @@ pub struct PausedCooperativeUpgradeBatch<'a>{
     pauses:Option<ActorPauseBatch<VmActorCall>>,
     applied:usize,
     target:Option<(u64,[u8;32])>,
+    receipts:Vec<(usize,MirRollbackReceipt)>,
 }
 impl<'a> PausedCooperativeUpgradeBatch<'a>{
     /// Duplicate Actor mailboxes are rejected before any pause is taken.
@@ -45,7 +47,7 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
         let pauses=ActorPauseBatch::acquire(&addresses)?;
         Ok(Self{
             actors:actors.to_vec(),pauses:Some(pauses),
-            applied:0,target:None,
+            applied:0,target:None,receipts:Vec::new(),
         })
     }
     pub fn len(&self)->usize{self.actors.len()}
@@ -80,14 +82,28 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
                 return Err(CooperativeBatchError::Partial{completed:0,cause});
             }
         }
-        let mut updates=Vec::with_capacity(self.actors.len());
+        // Snapshot every pre-cutover binding while ALL peers are paused.
+        // The receipts permit reversal of already committed actors if a
+        // later authoritative CAS fails after successful preflight.
+        let mut prepared=Vec::with_capacity(self.actors.len());
         for (actor,pause) in self.actors.iter().zip(pauses.pauses()){
+            let receipt=actor.prepare_mir_rollback(pause)
+                .map_err(|cause|CooperativeBatchError::Partial{
+                    completed:0,cause,
+                })?;
+            prepared.push(receipt);
+        }
+        let mut updates=Vec::with_capacity(self.actors.len());
+        for (index,((actor,pause),mut receipt)) in self.actors.iter()
+            .zip(pauses.pauses()).zip(prepared).enumerate(){
             match actor.upgrade_mir_paused(
                 pause,Arc::clone(&next_plan),Arc::clone(&next_image)
             ){
-                Ok(changed)=>{
+                Ok((revision,state))=>{
+                    receipt.mark_installed(Arc::clone(&next_image),revision);
+                    self.receipts.push((index,receipt));
                     self.applied+=1;
-                    updates.push(changed);
+                    updates.push((revision,state));
                 },
                 Err(cause)=>return Err(CooperativeBatchError::Partial{
                     completed:self.applied,cause,
@@ -96,6 +112,37 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
         }
         self.target=Some((next_image.version,next_image.release_id));
         Ok(updates)
+    }
+    /// Reverse successful MIR migrations in reverse order while every
+    /// Actor remains paused. The ActorStore checks the exact installed
+    /// revision AND image, so outside writes cause a fail-closed error.
+    ///
+    /// Successfully rolled-back Actors retain monotonic revisions:
+    /// upgrade r->r+1 and rollback r+1->r+2. The original state and
+    /// Handler release are restored; no old revision is reused.
+    pub fn rollback_all(&mut self)->Result<usize,CooperativeBatchError>{
+        if !self.all_quiescent(){
+            return Err(CooperativeBatchError::NotQuiescent);
+        }
+        let pauses=self.pauses.as_ref()
+            .ok_or(CooperativeBatchError::NotApplied)?;
+        let mut restored=0;
+        while let Some((index,receipt))=self.receipts.last(){
+            match self.actors[*index].rollback_mir_paused(
+                &pauses.pauses()[*index],receipt
+            ){
+                Ok(_)=>{
+                    self.receipts.pop();
+                    self.applied-=1;
+                    restored+=1;
+                },
+                Err(cause)=>return Err(CooperativeBatchError::RollbackConflict{
+                    remaining:self.receipts.len(),cause,
+                }),
+            }
+        }
+        self.target=None;
+        Ok(restored)
     }
     /// Resume only a fully upgraded batch whose every active CodeImage
     /// matches the target. On failure, preserve all remaining tokens
