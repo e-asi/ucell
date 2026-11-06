@@ -4,13 +4,14 @@
 //! External RPC submission remains owned by the Host effect executor.
 use std::collections::{HashMap,HashSet};
 use std::sync::{Arc,Mutex,MutexGuard,Weak};
-use std::time::Duration;
+use std::time::{Duration,Instant};
+use ucell_io::{OpToken,OperationTable};
 use ucell_code_lifetime::CodeImage;
 use ucell_runtime::{Vm,RuntimeError};
 use ucell_schema::Value;
 use ucellc_continuation::ContinuationPlan;
 use crate::async_wake::{AsyncWakeTask,AsyncWakeError,AsyncOutcome,PendingEffect};
-use crate::wait_registry::{WaitRegistry,WaitError,WaitTicket,WaitStats};
+use crate::wait_registry::{WaitRegistry,WaitError,WaitTicket,WaitStats,Wake};
 
 fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
     m.lock().unwrap_or_else(|p|p.into_inner())
@@ -43,6 +44,14 @@ impl Owner{
         tasks.len()
     }
 }
+/// Results of a single nonblocking Host reactor sweep. Each result
+/// corresponds to an OS-confirmed I/O completion; rejection is explicit
+/// and never causes an unsafe replay of the completed kernel operation.
+#[derive(Debug)]
+pub struct ReactorPoll{
+    pub completions:Vec<(OpToken,Result<Wake,WaitError>)>,
+    pub expired:usize,
+}
 /// Namespace-scoped tasks are registered before initial scheduling.
 /// VM shutdown first closes admission, then requests cancellation and
 /// closes pending tickets before stopping Scheduler workers.
@@ -70,6 +79,35 @@ impl VmAsyncService{
     }
     pub fn registry(&self)->Arc<WaitRegistry>{
         Arc::clone(&self.owner.waits)
+    }
+    /// Drain authoritative OS completions and signal elapsed deadlines.
+    /// Does not block, poll an OS descriptor, or perform I/O itself.
+    /// The platform IOCP/epoll/kqueue adapter must submit and complete
+    /// OperationTable operations before calling this method.
+    pub fn poll_reactor(
+        &self,operations:&OperationTable,now:Instant,max:usize
+    )->ReactorPoll{
+        let limit=max.min(4096);
+        ReactorPoll{
+            completions:self.owner.waits.drain_confirmed_io(operations,limit),
+            expired:self.owner.waits.expire_due(now,limit),
+        }
+    }
+    /// Complete an owned source-level effect using its exact ticket
+    /// and namespace. On backpressure the same bytes are returned for
+    /// journaling/retry; never reissue the external provider operation.
+    pub fn try_complete_effect(
+        &self,effect:&PendingEffect,bytes:Vec<u8>,
+    )->Result<Wake,(WaitError,Vec<u8>)>{
+        let namespace=(effect.correlation_id>>64) as u64;
+        let registered=lock(&self.owner.state).tasks.get(&namespace)
+            .is_some_and(|task|task.current_ticket()==Some(effect.ticket));
+        if !registered{
+            return Err((WaitError::UnknownTicket,bytes));
+        }
+        self.owner.waits.try_complete_rpc_ticket_owned(
+            effect.ticket,effect.correlation_id,bytes
+        )
     }
     pub fn stats(&self)->WaitStats{self.owner.waits.stats()}
     pub fn active(&self)->usize{lock(&self.owner.state).tasks.len()}
@@ -174,8 +212,8 @@ mod tests{
         until(||task.is_waiting());
         let effect=service.take_effect(9).unwrap();
         assert_eq!(effect.correlation_id>>64,9);
-        assert_eq!(service.registry().complete_rpc(
-            effect.correlation_id,encode(&Value::I64(41)).unwrap()
+        assert_eq!(service.try_complete_effect(
+            &effect,encode(&Value::I64(41)).unwrap()
         ),Ok(crate::wait_registry::Wake::Scheduled));
         until(||task.is_finished());
         let AsyncOutcome::Complete(result)=service.take_finished(9).unwrap()
