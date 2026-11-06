@@ -1,0 +1,249 @@
+//! Signed ARB -> compiler-checked native stackless CodeImage.
+//!
+//! This intentionally bypasses GuestV1: stackless Handler entrypoints
+//! have the (frame, fuel) ABI and never export a GuestV1 dispatch table.
+//! The caller must protect the private ImageCache and authenticate the
+//! complete OS native dependency closure before loading arbitrary code.
+use std::collections::{BTreeMap,HashMap};
+use std::sync::Arc;
+use ed25519_dalek::VerifyingKey;
+use sha2::{Digest,Sha256};
+use ucell_arb::{verify,VerifiedBundle};
+use ucell_cache::ImageCache;
+use ucell_code_lifetime::CodeImage;
+use ucell_nested_vm::actor::{ActorPlan,NativeHandlerDescriptor};
+
+#[derive(Debug)]
+pub enum StacklessReleaseError{
+    Signature(ucell_arb::Error),
+    Cache(ucell_cache::Error),
+    Native(ucell_loader::LoadError),
+    Invalid(&'static str),
+    Compiler(String),
+}
+impl From<ucell_arb::Error> for StacklessReleaseError{
+    fn from(v:ucell_arb::Error)->Self{Self::Signature(v)}
+}
+impl From<ucell_cache::Error> for StacklessReleaseError{
+    fn from(v:ucell_cache::Error)->Self{Self::Cache(v)}
+}
+impl From<ucell_loader::LoadError> for StacklessReleaseError{
+    fn from(v:ucell_loader::LoadError)->Self{Self::Native(v)}
+}
+fn invalid<T>(reason:&'static str)->Result<T,StacklessReleaseError>{
+    Err(StacklessReleaseError::Invalid(reason))
+}
+/// Fully checked metadata bound to the signed native image. Handles are
+/// returned only after *every* expected symbol has been resolved.
+pub struct PreparedStacklessRelease{
+    pub image:Arc<CodeImage>,
+    pub descriptors:BTreeMap<u32,NativeHandlerDescriptor>,
+    pub release_counter:u64,
+    pub key_id:String,
+}
+fn signed_metadata<'a>(
+    verified:&'a VerifiedBundle,path:&str
+)->Result<&'a [u8],StacklessReleaseError>{
+    let Some(entry)=verified.bundle().entries.get(path) else{
+        return invalid("signed stackless metadata entry missing");
+    };
+    if entry.kind!=2{return invalid("invalid signed stackless metadata kind");}
+    Ok(&entry.bytes)
+}
+fn signed_text<'a>(
+    verified:&'a VerifiedBundle,path:&str
+)->Result<&'a str,StacklessReleaseError>{
+    std::str::from_utf8(signed_metadata(verified,path)?)
+        .map_err(|_|StacklessReleaseError::Invalid("invalid UTF8 signed manifest"))
+}
+fn hex(bytes:&[u8])->String{
+    bytes.iter().map(|b|format!("{b:02x}")).collect()
+}
+/// Parse a strict *subset* of the signed compiler manifest: all Actor
+/// and per-Handler ABI identity fields must match compiled MIR. Extra
+/// register-layout lines remain signed but are not consulted for code
+/// execution; their full shape is recomputed from ActorPlan.
+fn check_frame_manifest(
+    text:&str,actor:&str,plan:&ActorPlan,image:&CodeImage
+)->Result<BTreeMap<u32,NativeHandlerDescriptor>,StacklessReleaseError>{
+    let mut header=BTreeMap::<String,String>::new();
+    let mut handlers=BTreeMap::<u32,BTreeMap<String,String>>::new();
+    let mut current=None;
+    for line in text.lines(){
+        let line=line.trim();
+        if line.is_empty(){continue;}
+        let Some((name,value))=line.split_once('=') else{
+            return invalid("malformed stackless manifest line");
+        };
+        if name=="handler"{
+            let id=value.parse::<u32>().map_err(|_|
+                StacklessReleaseError::Invalid("invalid signed Handler ID")
+            )?;
+            if id==0||handlers.insert(id,BTreeMap::new()).is_some(){
+                return invalid("duplicate or zero signed Handler ID");
+            }
+            current=Some(id);
+            continue;
+        }
+        // The compiler's first Handler begins after all header fields.
+        let table=match current{
+            Some(id)=>handlers.get_mut(&id).expect("inserted"),
+            None=>&mut header,
+        };
+        if table.insert(name.into(),value.into()).is_some(){
+            return invalid("duplicate signed stackless manifest field");
+        }
+    }
+    for (name,value) in [
+        ("profile","recursive-actor-stackless-native-v1"),
+        ("frame_abi","ptr_frame_ptr_u32_fuel"),
+        ("frame_magic","UCELLS01"),
+        ("frame_header_bytes","96"),
+        ("codeimage","must_pin_original_signed_release"),
+        ("actor",actor),
+    ]{
+        if header.get(name).map(String::as_str)!=Some(value){
+            return invalid("stackless signed manifest header mismatch");
+        }
+    }
+    if header.get("version").map(String::as_str)
+        !=Some(image.state_schema.to_string().as_str())||
+       header.get("type_id").map(String::as_str)
+        !=Some(plan.contract().actor_type_id.to_string().as_str()){
+        return invalid("stackless Actor schema identity mismatch");
+    }
+    if handlers.len()!=plan.contract().handlers.len(){
+        return invalid("stackless signed Handler count mismatch");
+    }
+    let mut verified=BTreeMap::new();
+    for handler in &plan.contract().handlers{
+        let Some(fields)=handlers.get(&handler.id) else{
+            return invalid("stackless signed Handler missing");
+        };
+        let desc=plan.native_descriptor(handler.id,image)
+            .map_err(|e|StacklessReleaseError::Compiler(format!("{e:?}")))?;
+        let machine=plan.native_machine(handler.id)
+            .map_err(|e|StacklessReleaseError::Compiler(format!("{e:?}")))?;
+        for (name,value) in [
+            ("name",handler.name.clone()),
+            ("entry",desc.symbol.clone()),
+            ("entry_pc",machine.entry_pc.to_string()),
+            ("step_count",machine.step_count.to_string()),
+            ("frame_bytes",desc.frame_size.to_string()),
+            ("frame_fingerprint",hex(&desc.frame_fingerprint)),
+        ]{
+            if fields.get(name).map(String::as_str)!=Some(value.as_str()){
+                return invalid("signed Handler frame ABI differs from compiler");
+            }
+        }
+        verified.insert(handler.id,desc);
+    }
+    Ok(verified)
+}
+/// Authentication and trusted staging precede OS dynamic loading.
+/// The returned CodeImage retains the native DLL/SO until all users
+/// release their own Arc pins.
+///
+/// # Safety
+/// The signers, private cache ownership, platform target, native
+/// dependencies and compiler-produced machine-code ABI must be trusted.
+/// OS dynamic library constructors may execute during loading.
+pub unsafe fn prepare_signed_stackless(
+    bytes:&[u8],keys:&HashMap<String,VerifyingKey>,
+    minimum_counter:u64,expected_target:&str,
+    module_path:&str,code_version:u64,
+    actor_name:&str,plan:&ActorPlan,
+    cache:&ImageCache,
+)->Result<PreparedStacklessRelease,StacklessReleaseError>{
+    let verified=verify(bytes,keys,minimum_counter)?;
+    if verified.bundle().target!=expected_target||
+       verified.bundle().abi_major!=1{
+        return invalid("signed stackless release target or ABI mismatch");
+    }
+    if !module_path.starts_with("native/")||
+       ![".so",".dll",".dylib"].iter().any(|s|module_path.ends_with(s)){
+        return invalid("invalid signed native module name");
+    }
+    if verified.bundle().entries.iter().filter(|(path,entry)|
+        path.starts_with("native/")&&entry.kind==1
+    ).count()!=1{
+        return invalid("signed stackless release must have one native image");
+    }
+    let directory=signed_metadata(&verified,"metadata/actor-type-directory.bin")?;
+    if directory!=plan.contract().directory.as_slice(){
+        return invalid("signed Actor type directory differs from MIR");
+    }
+    let hash=signed_text(&verified,"metadata/actor-type-directory.sha256")?;
+    let actual: [u8;32]=Sha256::digest(directory).into();
+    if hash!=hex(&actual){
+        return invalid("signed Actor directory hash mismatch");
+    }
+    for (path,expected) in [
+        ("metadata/message-catalog.bin",plan.contract().catalog_bytes()
+            .map_err(|e|StacklessReleaseError::Compiler(format!("{e:?}")))?),
+        ("metadata/initial-state.bin",plan.contract().initial_state_bytes()
+            .map_err(|e|StacklessReleaseError::Compiler(format!("{e:?}")))?),
+    ]{
+        if signed_metadata(&verified,path)?!=expected.as_slice(){
+            return invalid("signed Actor metadata differs from MIR");
+        }
+    }
+    let provisional=CodeImage::new(
+        code_version,verified.release_id(),plan.contract().version,()
+    );
+    let manifest=signed_text(&verified,"metadata/native-frame-layout.txt")?;
+    let descriptors=check_frame_manifest(
+        manifest,actor_name,plan,&provisional
+    )?;
+    // Every ABI comparison and signature check happens BEFORE
+    // executing any operating-system dynamic-loader constructors.
+    let staged=cache.stage(&verified,module_path,expected_target)?;
+    let image=unsafe{
+        ucell_loader::image_from_trusted_stackless_native(
+            code_version,verified.release_id(),
+            plan.contract().version,&staged.path,staged.sha256
+        )
+    }?;
+    let native=image.resource::<ucell_loader::NativeCode>()
+        .ok_or(StacklessReleaseError::Invalid("loaded image lacks NativeCode"))?;
+    for descriptor in descriptors.values(){
+        unsafe{native.resolve_stackless_entry(&descriptor.symbol)}?;
+    }
+    Ok(PreparedStacklessRelease{
+        image,descriptors,
+        release_counter:verified.release_counter(),
+        key_id:verified.key_id().into(),
+    })
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use ucellc_parser::parse;
+    #[test]
+    fn signed_frame_manifest_rejects_missing_handler_duplicate_or_wrong_fingerprint(){
+        let ast=parse(r#"actor Counter{
+            state{@id(1) count:u64=0}
+            on @id(7) Put(next:u64)->u64{
+                state.count=next;
+                return state.count;
+            }
+        }"#).unwrap();
+        let plan=ActorPlan::compile(&ast,"Counter",1).unwrap();
+        let image=CodeImage::new(1,[1;32],1,());
+        let native=plan.native_machine(7).unwrap();
+        let base=format!(
+            "profile=recursive-actor-stackless-native-v1\nactor=Counter\nversion=1\ntype_id={}\nframe_abi=ptr_frame_ptr_u32_fuel\nframe_magic=UCELLS01\nframe_header_bytes=96\ncodeimage=must_pin_original_signed_release\nhandler=7\nname=Put\nentry={}\nentry_pc={}\nstep_count={}\nframe_bytes={}\nframe_fingerprint={}\n",
+            plan.contract().actor_type_id,native.entry_symbol,
+            native.entry_pc,native.step_count,
+            native.layout.size,hex(&native.layout.fingerprint),
+        );
+        assert_eq!(check_frame_manifest(&base,"Counter",&plan,&image)
+            .unwrap().len(),1);
+        assert!(check_frame_manifest(&base.replace("handler=7","handler=8"),
+            "Counter",&plan,&image).is_err());
+        assert!(check_frame_manifest(&base.replace("frame_bytes=","frame_bytes=0"),
+            "Counter",&plan,&image).is_err());
+        assert!(check_frame_manifest(&format!("{base}handler=7\n"),
+            "Counter",&plan,&image).is_err());
+    }
+}
