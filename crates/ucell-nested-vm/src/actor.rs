@@ -328,6 +328,49 @@ impl ActorStore{
  /// with distinct release IDs may replace an already pinned image.
  /// An active VM safepoint must be coordinated by the caller; this
  /// method provides the atomic Actor state/identity cutover only.
+ /// Restore a previous MIR release after a failed *paused* group
+ /// cutover. Only the exact migration revision and CodeImage may be
+ /// reverted. Rollback increases the revision again, rather than
+ /// reusing an already published revision (ABA defence).
+ ///
+ /// This is not an unrestricted downgrade entrypoint: the caller must
+ /// own an unresumed ActorPause and retain the original snapshot.
+ pub(crate) fn rollback_paused_upgrade(
+  &self,old:&ActorPlan,new:&ActorPlan,
+  expected_revision:u64,expected_image:&Arc<CodeImage>,
+  original_revision:u64,original_state:&WireValue,
+  original_image:Arc<CodeImage>,
+ )->Result<u64,Fault>{
+  let restored=old.contract.validate_state(original_state)
+   .map_err(|e|invalid(e.0))?;
+  let mut guard=self.state.lock().unwrap_or_else(|p|p.into_inner());
+  Self::check_guard(&guard,&new.contract)?;
+  if guard.revision!=expected_revision||
+     original_revision.checked_add(1)!=Some(expected_revision)||
+     !guard.active_image.as_ref().is_some_and(|image|
+      Arc::ptr_eq(image,expected_image)){
+   return Err(Fault::InvalidPlan(
+    "Actor rollback rejected: state revision or CodeImage changed".into()
+   ));
+  }
+  if original_image.state_schema!=old.contract.version{
+   return Err(Fault::InvalidPlan(
+    "Actor rollback original image schema mismatch".into()
+   ));
+  }
+  let revision=guard.revision.checked_add(1)
+   .ok_or_else(||Fault::InvalidPlan("Actor rollback revision exhausted".into()))?;
+  guard.type_id=old.contract.actor_type_id;
+  guard.schema_version=old.contract.version;
+  guard.directory_hash=old.contract.directory_hash;
+  guard.revision=revision;
+  let retired=std::mem::replace(&mut guard.state,restored);
+  let retired_image=guard.active_image.replace(original_image);
+  drop(guard);
+  drop(retired);
+  drop(retired_image);
+  Ok(revision)
+ }
  pub fn upgrade_additive(
   &self,old:&ActorPlan,new:&ActorPlan,
   next_image:Arc<CodeImage>
