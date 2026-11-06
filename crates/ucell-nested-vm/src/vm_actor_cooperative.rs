@@ -452,6 +452,14 @@ impl CooperativeVmActor{
         let (revision,state,image)=self.driver.store.snapshot_release(
             binding.plan.contract()
         )?;
+        // One revision for migration, another for a possible rollback.
+        // Never accept a transaction that can commit but cannot reverse
+        // solely because the u64 revision counter has been exhausted.
+        if revision>u64::MAX-2{
+            return Err(Fault::InvalidPlan(
+                "Actor hot-upgrade cannot reserve rollback revision".into()
+            ));
+        }
         if !Arc::ptr_eq(&image,&binding.image){
             return Err(Fault::InvalidPlan("Actor rollback snapshot image mismatch".into()));
         }
@@ -540,9 +548,14 @@ impl CooperativeVmActor{
                 "Actor upgrade release identity or mode invalid".into()
             ));
         }
-        let (_,state,pinned)=self.driver.store.snapshot_release(
+        let (revision,state,pinned)=self.driver.store.snapshot_release(
             binding.plan.contract()
         )?;
+        if revision>u64::MAX-2{
+            return Err(Fault::InvalidPlan(
+                "Actor upgrade has insufficient revision headroom for rollback".into()
+            ));
+        }
         if pinned.version!=binding.image.version ||
            pinned.release_id!=binding.image.release_id{
             return Err(Fault::InvalidPlan(
