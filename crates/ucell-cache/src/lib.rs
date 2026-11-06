@@ -52,7 +52,9 @@ impl ImageCache{
   let entry=bundle.bundle().entries.get(name).ok_or(Error::Missing)?;
   if entry.kind!=1{return Err(Error::WrongKind);}
   let extension=if name.ends_with(".dll"){"dll"}
-   else if name.ends_with(".so"){"so"}else{return Err(Error::WrongKind);};
+   else if name.ends_with(".so"){"so"}
+   else if name.ends_with(".dylib"){"dylib"}
+   else{return Err(Error::WrongKind);};
   let release=bundle.release_id();
   let codehash=sha(&entry.bytes);
   let directory=self.root.join(hex(&release));
