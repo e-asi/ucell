@@ -68,6 +68,14 @@ pub(crate) struct MirRollbackReceipt{
     installed_image:Arc<CodeImage>,
     installed_revision:u64,
 }
+impl MirRollbackReceipt{
+    pub(crate) fn mark_installed(
+        &mut self,image:Arc<CodeImage>,revision:u64
+    ){
+        self.installed_image=image;
+        self.installed_revision=revision;
+    }
+}
 struct Driver{
     scheduler:SchedulerHandle,
     code:Mutex<CodeBinding>,
@@ -458,7 +466,7 @@ impl CooperativeVmActor{
     /// Reverse one completed MIR cutover without reopening the Actor.
     /// The ActorStore CAS rejects any outside mutation since migration.
     pub(crate) fn rollback_mir_paused(
-        &self,pause:&ActorPause<VmActorCall>,receipt:MirRollbackReceipt
+        &self,pause:&ActorPause<VmActorCall>,receipt:&MirRollbackReceipt
     )->Result<u64,Fault>{
         if !pause.belongs_to(&self.actor)||!pause.is_quiescent(){
             return Err(Fault::InvalidPlan("Actor rollback requires own pause".into()));
@@ -484,7 +492,8 @@ impl CooperativeVmActor{
             Arc::clone(&receipt.previous_image)
         )?;
         let retired=std::mem::replace(&mut *binding,CodeBinding{
-            plan:receipt.previous_plan,image:receipt.previous_image,
+            plan:Arc::clone(&receipt.previous_plan),
+            image:Arc::clone(&receipt.previous_image),
             mode:Mode::Mir,
         });
         drop(binding);
