@@ -256,6 +256,26 @@ impl AsyncWakeTask{
    let _=registry.cancel(ticket);
   }
  }
+ /// Synchronously terminate a source async frame when its owning VM
+ /// is shutting down. No scheduler requeue is required for an awaiting
+ /// Frame to reach a terminal result. A slice already executing may
+ /// finish first; the state mutex serializes the outcome.
+ ///
+ /// This does not roll back an external effect whose transport
+ /// submission already started. The guest does not run cancel glue.
+ pub fn abort_on_vm_shutdown(&self)->bool{
+  self.cancel_requested.store(true,Ordering::Release);
+  let mut state=lock(&self.state);
+  if state.finished{return false;}
+  if let Some(waiting)=state.awaiting.take(){
+   if let Some(registry)=self.registry.upgrade(){
+    let _=registry.cancel(waiting.ticket);
+    let _=registry.take_ready(waiting.ticket);
+   }
+  }
+  self.finish(&mut state,AsyncOutcome::Failed(AsyncWakeError::Cancelled));
+  true
+ }
  fn finish(&self,state:&mut TaskState,outcome:AsyncOutcome){
   state.awaiting=None;
   state.effect=None;
