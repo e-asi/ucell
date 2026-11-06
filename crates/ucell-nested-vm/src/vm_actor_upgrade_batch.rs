@@ -1,0 +1,244 @@
+//! A process-local group safepoint for cooperative VM Actors.
+//! A batch is *not* a distributed or transactional multi-Actor commit.
+//! Any mid-batch failure retains the entire pause capability set so an
+//! operator can reconcile partial migrations before opening ingress.
+use std::sync::Arc;
+use ucell_code_lifetime::CodeImage;
+use ucell_runtime::{ActorPauseBatch,PauseBatchError};
+use ucell_schema::Value as WireValue;
+use crate::actor::ActorPlan;
+use crate::vm_actor_bridge::VmActorCall;
+use crate::vm_actor_cooperative::CooperativeVmActor;
+use crate::Fault;
+
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub enum CooperativeBatchError{
+    Pause(PauseBatchError),
+    NotQuiescent,
+    AlreadyApplied,
+    NotApplied,
+    /// Some Actors have already switched. Ingress stays frozen:
+    /// do not interpret this as automatic rollback.
+    Partial{completed:usize,cause:Fault},
+}
+impl From<PauseBatchError> for CooperativeBatchError{
+    fn from(error:PauseBatchError)->Self{Self::Pause(error)}
+}
+/// Holds every Actor's noncloneable pause token throughout a release.
+/// Dropping an unfinished batch deliberately does NOT resume ingress.
+#[must_use="complete or explicitly cancel the group pause"]
+pub struct PausedCooperativeUpgradeBatch<'a>{
+    actors:Vec<&'a CooperativeVmActor>,
+    pauses:Option<ActorPauseBatch<VmActorCall>>,
+    applied:usize,
+    target:Option<(u64,[u8;32])>,
+}
+impl<'a> PausedCooperativeUpgradeBatch<'a>{
+    /// Duplicate Actor mailboxes are rejected before any pause is taken.
+    /// If a later pause fails, the underlying admission routine attempts
+    /// to release all earlier tokens and reports interrupted recovery.
+    pub fn acquire(
+        actors:&[&'a CooperativeVmActor]
+    )->Result<Self,CooperativeBatchError>{
+        let addresses=actors.iter().map(|actor|actor.actor())
+            .collect::<Vec<_>>();
+        let pauses=ActorPauseBatch::acquire(&addresses)?;
+        Ok(Self{
+            actors:actors.to_vec(),pauses:Some(pauses),
+            applied:0,target:None,
+        })
+    }
+    pub fn len(&self)->usize{self.actors.len()}
+    pub fn all_quiescent(&self)->bool{
+        self.pauses.as_ref().is_some_and(|p|p.all_quiescent())
+    }
+    pub fn completed(&self)->usize{self.applied}
+    /// Switch every paused Actor to the same typed MIR release.
+    /// The caller owns both the new release's trusted CodeImage and
+    /// the full pause set; no ingress opens until resume_all().
+    ///
+    /// This is a sequential, fail-closed group cutover, NOT an atomic
+    /// group transaction. A partial failure keeps all Actors paused.
+    pub fn upgrade_all_mir(
+        &mut self,next_plan:Arc<ActorPlan>,next_image:Arc<CodeImage>
+    )->Result<Vec<(u64,WireValue)>,CooperativeBatchError>{
+        if self.target.is_some() || self.applied!=0{
+            return Err(CooperativeBatchError::AlreadyApplied);
+        }
+        let pauses=self.pauses.as_ref()
+            .ok_or(CooperativeBatchError::NotApplied)?;
+        if !pauses.all_quiescent(){
+            return Err(CooperativeBatchError::NotQuiescent);
+        }
+        let mut updates=Vec::with_capacity(self.actors.len());
+        for (actor,pause) in self.actors.iter().zip(pauses.pauses()){
+            match actor.upgrade_mir_paused(
+                pause,Arc::clone(&next_plan),Arc::clone(&next_image)
+            ){
+                Ok(changed)=>{
+                    self.applied+=1;
+                    updates.push(changed);
+                },
+                Err(cause)=>return Err(CooperativeBatchError::Partial{
+                    completed:self.applied,cause,
+                }),
+            }
+        }
+        self.target=Some((next_image.version,next_image.release_id));
+        Ok(updates)
+    }
+    /// Resume only a fully upgraded batch whose every active CodeImage
+    /// matches the target. On failure, preserve all remaining tokens
+    /// for explicit recovery; never silently unfreeze a mixed release.
+    pub fn resume_all(mut self)
+      ->Result<usize,(CooperativeBatchError,Self)>{
+        if self.target.is_none() || self.applied!=self.actors.len(){
+            return Err((CooperativeBatchError::NotApplied,self));
+        }
+        if !self.all_quiescent(){
+            return Err((CooperativeBatchError::NotQuiescent,self));
+        }
+        let target=self.target.expect("checked target");
+        if self.actors.iter().any(|actor|{
+            let image=actor.current_code_image();
+            (image.version,image.release_id)!=target
+        }){
+            return Err((CooperativeBatchError::NotApplied,self));
+        }
+        let paused=self.pauses.take().expect("pause tokens held");
+        match paused.resume_all(){
+            Ok(count)=>Ok(count),
+            Err((error,remaining))=>{
+                self.pauses=Some(remaining);
+                Err((CooperativeBatchError::Pause(error),self))
+            }
+        }
+    }
+    /// Reopen a group WITHOUT migrating (for cancelled preflight).
+    /// Disallowed after any Actor switched to a new release.
+    pub fn cancel(mut self)
+      ->Result<usize,(CooperativeBatchError,Self)>{
+        if self.applied!=0{
+            return Err((CooperativeBatchError::AlreadyApplied,self));
+        }
+        let pauses=self.pauses.take().expect("owned group pauses");
+        pauses.cancel().map_err(|error|(
+            CooperativeBatchError::Pause(error),self
+        ))
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use std::time::{Duration,Instant};
+    use ucell_code_lifetime::CodeImage;
+    use ucell_runtime::Vm;
+    use ucellc_parser::parse;
+    use ucellc_mir::sum_layout::Value;
+    fn version(version:u32)->(Arc<ActorPlan>,Arc<CodeImage>){
+        let source=if version==1{
+            r#"actor Counter{
+                state{@id(1) count:u64=0}
+                on @id(7) Put(value:u64)->u64{
+                    state.count=value;
+                    return state.count;
+                }
+            }"#
+        }else{
+            r#"actor Counter{
+                state{@id(1) count:u64=0 @id(2) previous:u64=99}
+                on @id(7) Put(value:u64)->u64{
+                    state.previous=state.count;
+                    state.count=value;
+                    return state.previous;
+                }
+            }"#
+        };
+        let plan=Arc::new(ActorPlan::compile(
+            &parse(source).unwrap(),"Counter",version,
+        ).unwrap());
+        (plan,Arc::new(CodeImage::new(
+            version as u64,[version as u8;32],version,(),
+        )))
+    }
+    fn until(mut done:impl FnMut()->bool){
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while !done(){
+            assert!(Instant::now()<deadline,"group safepoint timeout");
+            std::thread::yield_now();
+        }
+    }
+    #[test]
+    fn group_pauses_and_resumes_two_actors_only_after_both_upgrade(){
+        let mut vm=Vm::new(2,1).unwrap();
+        let (old,image)=version(1);
+        let left=CooperativeVmActor::spawn(
+            &vm,4,Arc::clone(&old),Arc::clone(&image),
+            old.contract().state_initial.clone(),1,
+        ).unwrap();
+        let right=CooperativeVmActor::spawn(
+            &vm,4,Arc::clone(&old),image,
+            old.contract().state_initial.clone(),1,
+        ).unwrap();
+        for (actor,value) in [(&left,11),(&right,19)]{
+            assert_eq!(actor.try_call(7,vec![Value::U64(value)])
+                .unwrap().recv_timeout(Duration::from_secs(5)).unwrap(),
+                Ok(WireValue::U64(value)));
+        }
+        let mut batch=PausedCooperativeUpgradeBatch::acquire(
+            &[&left,&right]
+        ).unwrap();
+        until(||batch.all_quiescent());
+        let (next,image)=version(2);
+        assert_eq!(batch.upgrade_all_mir(
+            Arc::clone(&next),Arc::clone(&image)
+        ).unwrap().len(),2);
+        assert_eq!(batch.completed(),2);
+        assert_eq!(batch.resume_all().ok(),Some(2));
+        assert_eq!(left.try_call(7,vec![Value::U64(23)])
+            .unwrap().recv_timeout(Duration::from_secs(5)).unwrap(),
+            Ok(WireValue::U64(11)));
+        assert_eq!(right.try_call(7,vec![Value::U64(29)])
+            .unwrap().recv_timeout(Duration::from_secs(5)).unwrap(),
+            Ok(WireValue::U64(19)));
+        assert_eq!(left.current_code_image().version,2);
+        assert_eq!(right.current_code_image().version,2);
+        vm.shutdown();
+    }
+    #[test]
+    fn group_rejects_resume_before_every_actor_has_migrated(){
+        let mut vm=Vm::new(1,1).unwrap();
+        let (old,image)=version(1);
+        let actor=CooperativeVmActor::spawn(
+            &vm,4,Arc::clone(&old),image,
+            old.contract().state_initial.clone(),1,
+        ).unwrap();
+        let batch=PausedCooperativeUpgradeBatch::acquire(&[&actor]).unwrap();
+        assert!(batch.all_quiescent());
+        let (error,batch)=match batch.resume_all(){
+            Ok(_)=>panic!("unmigrated group must stay frozen"),
+            Err(error)=>error,
+        };
+        assert_eq!(error,CooperativeBatchError::NotApplied);
+        assert!(actor.actor().is_paused());
+        assert_eq!(batch.cancel().ok(),Some(1));
+        vm.shutdown();
+    }
+    #[test]
+    fn duplicate_actor_fails_before_acquiring_any_pause(){
+        let mut vm=Vm::new(1,1).unwrap();
+        let (old,image)=version(1);
+        let actor=CooperativeVmActor::spawn(
+            &vm,4,Arc::clone(&old),image,
+            old.contract().state_initial.clone(),1,
+        ).unwrap();
+        assert!(matches!(
+            PausedCooperativeUpgradeBatch::acquire(&[&actor,&actor]),
+            Err(CooperativeBatchError::Pause(
+                PauseBatchError::DuplicateActor
+            ))
+        ));
+        assert!(!actor.actor().status().pause_requested);
+        vm.shutdown();
+    }
+}
