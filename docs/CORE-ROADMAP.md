@@ -110,8 +110,8 @@
 
 ## 2026-11-06 原生 Actor Handler 的发布描述符校验（SRC）
 
-- `ActorPlan::native_descriptor(handler_id,&CodeImage)` 从实际验证过的 Typed MIR/LLVM `NativeStateMachine` 派生 `NativeHandlerDescriptor`，包含 Handler ID、CodeImage 版本和 release ID、状态 Schema、ABI major、编译器生成的符号名、帧大小和布局指纹。该结构供可信发布链签名的原始清单使用，**它本身不提供密码学验证**。
-- 新增 `CooperativeVmActor::spawn_manifest_native(...,&NativeHandlerDescriptor)`：在符号解析、VM Actor 注册以及任何原生代码执行前，将来自已认证发布链的完整描述符与当前 ActorPlan/CodeImage 派生结果逐字段对比。不匹配则拒绝，包括 frame fingerprint、size、version、release ID、Schema、ABI 以及 symbol。
+- `ActorPlan::native_descriptor(handler_id,&CodeImage)` 从实际验证过的 Typed MIR/LLVM `NativeStateMachine` 派生 `NativeHandlerDescriptor`，包含 Handler ID、CodeImage 版本和 release ID、状态 Schema、Actor type ID、Handler 目录哈希、ABI major、编译器生成的符号名、帧大小和布局指纹。该结构供可信发布链签名的原始清单使用，**它本身不提供密码学验证**。
+- 新增 `CooperativeVmActor::spawn_manifest_native(...,&NativeHandlerDescriptor)`：在符号解析、VM Actor 注册以及任何原生代码执行前，将来自已认证发布链的完整描述符与当前 ActorPlan/CodeImage 派生结果逐字段对比。不匹配则拒绝，包括 frame fingerprint、size、version、release ID、Schema、Actor type ID、Handler 目录哈希、ABI 以及 symbol。
 - 原 `unsafe spawn_loaded_native` 暂留作低层接口；业务加载器应优先使用经过外部签名验证的描述符 + `spawn_manifest_native`。不能仅依赖原生符号名或编译器指纹证明 DLL/SO 内容可信；进一步需要编译产物、清单和签名的同一构建链绑定。
 - `examples/vm-actor-bridge/src/bin/emit_native.rs` 现额外输出 `.handler.txt` 描述符，每字段一行，明确标识 **UNSIGNED** 示例数据；后续验收可用它与 DLL/SO 符号表、发布清单核对。
 - 已新增错误 release ID/version、Schema、帧大小/指纹、ABI major、符号的拒绝测试源码；尚未执行 Cargo、LLVM verifier、签名认证或原生库集成测试。
