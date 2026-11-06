@@ -131,6 +131,15 @@
 - 新增 `examples/vm-actor-bridge/src/bin/hot_upgrade.rs`，演示从 v1 `Counter` 源码构建 ActorPlan，VM Scheduler 接收首条消息并提交状态，取得同一 Actor 的 pause safepoint，执行 v2 additive 状态迁移及新 MIR Handler/CodeImage 切换，显式 resume，再向**相同 ActorId**投递新版消息并检查返回语义、旧状态迁移值、revision 连续性。
 - 验收阶段执行 `cargo run -p ucell-vm-actor-bridge-demo --bin hot_upgrade`。本阶段仍未实际编译执行；示例仅覆盖同进程 MIR 热更新，不代表跨多个 Actor 的整体发布原子性或 DLL/SO 原生热加载已获验收。
 
+## 2026-11-06 协作式 Actor 分组暂停与热更新协调（SRC）
+
+- `CooperativeVmActor::switch_paused` 在持有内部队列锁与 CodeBinding 锁时重新验证 `ActorPause::is_quiescent` 和 shutdown seal，防止最初安全点检查与最终状态切换之间出现 VM 关闭竞态。
+- 新增 `ucell-nested-vm::vm_actor_upgrade_batch::PausedCooperativeUpgradeBatch`：一次性获取同质 Actor 的整组 `ActorPauseBatch`（包括跨 Runtime 的真实 mailbox 身份去重），等待所有 Actor 进入安全点，通过 `upgrade_all_mir` 执行前向变更；全部切换成功并再次核对 CodeImage 后，才允许 `resume_all` 重新开放 ingress。
+- 批量热更新先对所有 Actor 执行无副作用预检，检查 release 版本/身份、模式、状态 Schema、添加式迁移兼容性与无未完成续体，尽早在迁移第一个 Actor 之前拒绝已知错误。实际逐个 CAS 提交仍可能遇到并发外部写入：若中途失败，会报告 `Partial{completed,cause}` 并保留所有暂停令牌，**不声称自动回滚、多 Actor 原子事务或分布式一致性**。
+- `cancel` 仅用于尚未升级的批次；底层 `ActorPauseBatch::cancel` 消耗所有令牌，失败时通过已成功恢复的数量报告，不错误地返回已消耗的令牌。丢弃未完成 Batch 保持 fail closed。
+- 增加双 Actor 版本切换、未升级禁止恢复、重复 Actor 预检拒绝、错误 Schema 在第一个 Actor 提交前拒绝的回归测试源码。此阶段尚未编译或执行测试。
+- **下一阶段**：进一步加入 group prepared state 的完整可逆事务/失败回滚、真正的已认证原生 batch 切换、锁与版本生命周期验证，以及 async/await + Reactor 运行期贯通。
+
 ## 约束与架构边界
 
 1. **语言核心绝不依赖 SQL / PostgreSQL / 远端数据库 / 外部权威租约。**
