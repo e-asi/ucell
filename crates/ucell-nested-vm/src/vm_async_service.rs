@@ -424,6 +424,63 @@ mod tests{
         vm.shutdown();
     }
     #[test]
+    fn paused_actor_revokes_old_await_then_installs_v2_handler_in_place(){
+        use crate::actor::ActorPlan;
+        use crate::vm_actor_cooperative::CooperativeVmActor;
+        use ucellc_mir::sum_layout::Value as MirValue;
+        let old=parse(r#"actor Counter{
+            state{@id(1) count:u64=0}
+            on @id(7) Put(next:u64)->u64{
+                state.count=next;return state.count;
+            }
+        }"#).unwrap();
+        let upgraded=parse(r#"actor Counter{
+            state{@id(1) count:u64=0 @id(2) previous:u64=99}
+            on @id(7) Put(next:u64)->u64{
+                state.previous=state.count;
+                state.count=next;
+                return state.previous;
+            }
+        }"#).unwrap();
+        let old_plan=Arc::new(ActorPlan::compile(
+            &old,"Counter",1
+        ).unwrap());
+        let new_plan=Arc::new(ActorPlan::compile(
+            &upgraded,"Counter",2
+        ).unwrap());
+        let mut vm=Vm::new(2,2).unwrap();
+        let image=code();
+        let actor=CooperativeVmActor::spawn(
+            &vm,4,Arc::clone(&old_plan),Arc::clone(&image),
+            old_plan.contract().state_initial.clone(),1
+        ).unwrap();
+        let service=VmAsyncService::attach(&vm,2).unwrap();
+        let waiting=service.start_for_actor(
+            &actor,plan(),1,vec![],120,Duration::from_secs(30)
+        ).unwrap();
+        until(||waiting.is_waiting());
+        let pause=actor.actor().request_pause_after_drain().unwrap();
+        assert!(!pause.is_quiescent());
+        let cancelled=service.revoke_paused_actor_waits(&actor,&pause)
+            .unwrap();
+        assert_eq!(cancelled,vec![(
+            120,Ok(AsyncOutcome::Failed(AsyncWakeError::Cancelled))
+        )]);
+        until(||pause.is_quiescent());
+        let (revision,_)=actor.upgrade_mir_paused(
+            &pause,Arc::clone(&new_plan),
+            Arc::new(CodeImage::new(2,[2;32],2,()))
+        ).unwrap();
+        assert_eq!(revision,1);
+        assert_eq!(actor.current_code_image().version,2);
+        assert!(pause.resume());
+        let reply=actor.try_call(7,vec![MirValue::U64(27)]).unwrap();
+        assert_eq!(reply.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Ok(Value::U64(0)));
+        assert_eq!(actor.store().snapshot().0,2);
+        vm.shutdown();
+    }
+    #[test]
     fn paused_actor_bulk_revoke_does_not_cancel_other_actor_waits(){
         use crate::actor::ActorPlan;
         use crate::vm_actor_cooperative::CooperativeVmActor;
