@@ -6,7 +6,7 @@ use std::sync::Arc;
 use ucell_code_lifetime::CodeImage;
 use ucell_runtime::{ActorPauseBatch,PauseBatchError};
 use ucell_schema::Value as WireValue;
-use crate::actor::ActorPlan;
+use crate::actor::{ActorPlan,NativeHandlerDescriptor};
 use crate::vm_actor_bridge::VmActorCall;
 use crate::vm_actor_cooperative::{CooperativeVmActor,MirRollbackReceipt};
 use crate::Fault;
@@ -127,6 +127,103 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
         }
         self.target=Some(Arc::clone(&next_image));
         Ok(updates)
+    }
+    /// Switch every paused MIR Actor in this group to an authenticated
+    /// stackless native Handler using ONE target CodeImage and descriptor.
+    /// All ABI, symbol and schema checks precede the first state change.
+    /// Failed authoritative commits preserve pauses and rollback receipts.
+    ///
+    /// # Safety
+    /// The native release signature, transitive library dependencies and
+    /// C ABI/frame manifest MUST be authenticated by the caller.
+    /// This method cannot attest the native machine code itself.
+    pub unsafe fn upgrade_all_native_manifest(
+        &mut self,next_plan:Arc<ActorPlan>,next_image:Arc<CodeImage>,
+        signed:&NativeHandlerDescriptor,
+    )->Result<Vec<(u64,WireValue)>,CooperativeBatchError>{
+        self.upgrade_all_native_manifest_inner(
+            next_plan,next_image,signed,|_|Ok(())
+        )
+    }
+    unsafe fn upgrade_all_native_manifest_inner(
+        &mut self,next_plan:Arc<ActorPlan>,next_image:Arc<CodeImage>,
+        signed:&NativeHandlerDescriptor,
+        mut before_commit:impl FnMut(usize)->Result<(),Fault>,
+    )->Result<Vec<(u64,WireValue)>,CooperativeBatchError>{
+        if self.target.is_some()||self.applied!=0{
+            return Err(CooperativeBatchError::AlreadyApplied);
+        }
+        let pauses=self.pauses.as_ref()
+            .ok_or(CooperativeBatchError::NotApplied)?;
+        if !pauses.all_quiescent(){
+            return Err(CooperativeBatchError::NotQuiescent);
+        }
+        // Every native entrypoint and typed state migration is checked
+        // before the first release is installed.
+        let mut prepared=Vec::with_capacity(self.actors.len());
+        for (actor,pause) in self.actors.iter().zip(pauses.pauses()){
+            unsafe{actor.preflight_native_manifest_paused(
+                pause,&next_plan,&next_image,signed
+            )}.map_err(|cause|CooperativeBatchError::Partial{
+                completed:0,cause,
+            })?;
+            prepared.push(actor.prepare_mir_rollback(pause)
+                .map_err(|cause|CooperativeBatchError::Partial{
+                    completed:0,cause,
+                })?);
+        }
+        let mut updates=Vec::with_capacity(self.actors.len());
+        for (index,((actor,pause),mut receipt)) in self.actors.iter()
+            .zip(pauses.pauses()).zip(prepared).enumerate(){
+            if let Err(cause)=before_commit(index){
+                return Err(CooperativeBatchError::Partial{
+                    completed:self.applied,cause,
+                });
+            }
+            match unsafe{actor.upgrade_native_manifest_paused(
+                pause,Arc::clone(&next_plan),
+                Arc::clone(&next_image),signed
+            )}{
+                Ok((revision,state))=>{
+                    receipt.mark_installed(Arc::clone(&next_image),revision);
+                    self.receipts.push((index,receipt));
+                    self.applied+=1;
+                    updates.push((revision,state));
+                },
+                Err(cause)=>return Err(CooperativeBatchError::Partial{
+                    completed:self.applied,cause,
+                }),
+            }
+        }
+        self.target=Some(Arc::clone(&next_image));
+        Ok(updates)
+    }
+    /// Like upgrade_all_mir_or_rollback, but for a verified native
+    /// target. Rollback restores the original MIR Handler binding.
+    /// A failed reversal retains every pause for supervised recovery.
+    ///
+    /// # Safety
+    /// Caller must authenticate the signed release, native dependencies
+    /// and generated frame ABI before invoking this function.
+    pub unsafe fn upgrade_all_native_manifest_or_rollback(
+        &mut self,next_plan:Arc<ActorPlan>,next_image:Arc<CodeImage>,
+        signed:&NativeHandlerDescriptor,
+    )->Result<Vec<(u64,WireValue)>,CooperativeBatchError>{
+        match unsafe{self.upgrade_all_native_manifest(
+            next_plan,next_image,signed
+        )}{
+            Ok(updates)=>Ok(updates),
+            Err(CooperativeBatchError::Partial{completed,cause})
+                if completed>0=>{
+                match self.rollback_all(){
+                    Ok(rolled_back)=>Err(CooperativeBatchError::Reverted{
+                        rolled_back,cause,
+                    }),
+                    Err(error)=>Err(error),
+                }
+            },
+            Err(error)=>Err(error),
+        }
     }
     /// Attempt a full batch release; on a mid-cutover error, reverse
     /// every completed migration while retaining all pause tokens.
