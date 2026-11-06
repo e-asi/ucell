@@ -6,6 +6,7 @@ use std::collections::{BTreeMap,HashMap,HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path,PathBuf};
+use sha2::{Digest,Sha256};
 use ed25519_dalek::SigningKey;
 use ucell_arb::{Bundle,Entry};
 use ucell_schema::{
@@ -65,6 +66,9 @@ pub struct ExpectedGeneratedMetadata{
  pub async_contract:Option<Vec<u8>>,
  pub async_patch:Option<Vec<u8>>,
  pub async_patches:Option<Vec<u8>>,
+ pub actor_directory:Option<Vec<u8>>,
+ pub actor_directory_hash:Option<Vec<u8>>,
+ pub native_frame_layout:Option<Vec<u8>>,
 }
 impl ExpectedGeneratedMetadata{
  pub fn verify_bundle(&self,bundle:&Bundle)->Result<(),Error>{
@@ -77,6 +81,9 @@ impl ExpectedGeneratedMetadata{
    ("metadata/actor-async-contract.bin",&self.async_contract),
    ("metadata/actor-async-patch.bin",&self.async_patch),
    ("metadata/actor-async-patches.bin",&self.async_patches),
+   ("metadata/actor-type-directory.bin",&self.actor_directory),
+   ("metadata/actor-type-directory.sha256",&self.actor_directory_hash),
+   ("metadata/native-frame-layout.txt",&self.native_frame_layout),
   ]{
    let actual=bundle.entries.get(entry_path).map(|entry|&entry.bytes);
    if actual!=expected.as_ref(){
@@ -114,6 +121,33 @@ impl NativeActorArtifacts{
   entries.insert(self.module_path.clone(),Entry{
    kind:1,bytes:read_regular(&self.native_file,MAX_BINARY)?
   });
+  // Stackless native releases include exactly the typed directory
+  // and private frame ABI manifest emitted by this compiler. Directory
+  // hash is an integrity check; signing the Bundle authenticates it.
+  let directory=maybe_file(&self.root,"actor-type-directory.bin")?;
+  let directory_hash=maybe_file(&self.root,"actor-type-directory.sha256")?;
+  let frame_layout=maybe_file(&self.root,"native-frame-layout.txt")?;
+  if directory.is_some()||directory_hash.is_some()||frame_layout.is_some(){
+   let (Some(directory),Some(directory_hash),Some(frame_layout))=
+    (directory,directory_hash,frame_layout) else{
+    return Err(invalid("stackless release needs directory, hash and frame layout together"));
+   };
+   if frame_layout.is_empty()||frame_layout.len()>MAX_META{
+    return Err(invalid("invalid native frame layout manifest"));
+   }
+   let expected=Sha256::digest(&directory);
+   let actual=expected.iter().map(|v|format!("{v:02x}"))
+    .collect::<String>();
+   if directory_hash!=actual.as_bytes(){
+    return Err(invalid("native Actor type directory SHA-256 mismatch"));
+   }
+   entries.insert("metadata/actor-type-directory.bin".into(),
+    Entry{kind:2,bytes:directory});
+   entries.insert("metadata/actor-type-directory.sha256".into(),
+    Entry{kind:2,bytes:directory_hash});
+   entries.insert("metadata/native-frame-layout.txt".into(),
+    Entry{kind:2,bytes:frame_layout});
+  }
   let catalog=maybe_file(&self.root,"message-catalog.bin")?;
   if let Some(bytes)=&catalog{
    let decoded=MessageCatalog::decode(bytes)
