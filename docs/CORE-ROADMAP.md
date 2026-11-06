@@ -209,6 +209,14 @@
 - 新增源级 await 阻止暂停安全点、终态回收后放开、Service close 释放并保留 Cancelled 结果、错误 VM Scheduler 拒绝并无租约泄漏、namespace=0 快速拒绝等测试源码。
 - **仍需完善**：Native LLVM 续体的 syscall/await lowering 和真实 epoll/kqueue/IOCP 提交尚未完备；现有接入实现的是 `AsyncWakeTask` 源级 continuation 与 Actor 生命周期之间的租约隔离，不等于 Native Handler 的 I/O await 已端到端通过。尚未执行 Cargo 编译和回归测试。
 
+## 2026-11-07 可撤销 Actor Await 与热更新安全点（SRC）
+
+- `VmAsyncService::revoke_and_reap(namespace)` 提供独立于 Scheduler 的**同步撤销**：与已运行时间片串行化，主动结束指定源级 Frame 为 `Failed(Cancelled)`，收回其 WaitTicket、终态结果与对应的 ActorWorkGuard；Actor 工作租约一律在 Service 状态锁外析构。它不会、也不能撤回已开始提交的第三方 RPC 副作用，宿主必须用原始 correlation ID 单独处理不确定结果。
+- `revoke_paused_actor_waits(actor,&ActorPause)` 只接受属于目标 Actor 同一 mailbox 的有效暂停令牌，限定相同 Scheduler 域；先在 VM Service 状态锁内快照该 Actor 所属所有 namespace，再在锁外逐个同步撤销并返回每一项结果，不影响同一 VM 内其他 Actor 的独立源级等待。暂停入口阻断后续 `try_begin_external_work`，避免撤销期间新的 Actor await 被接纳。
+- 已添加**两个并行旧 Frame**分别阻止 Actor 安全点的测试：撤销一个后仍不能升级，全部撤销后才能到达 quiescent。补充错误 pause token、另一 Actor 未受影响、晚到已提交 RPC 被拒绝的回归测试；增加完整 V1 Actor await → 暂停 → 撤销 → V2 MIR 状态迁移与 Handler 切换 → 同一 Actor 恢复收件的集成测试源码。
+- `take_finished` 仍是非破坏性完成路径（等待中的 Frame 不可误回收）；计划中要继续对接真实 OS I/O cancellation ACK 与 LLVM native Frame 的原生 await/wake，不能把源级 RPC await 的完成当作已完成平台 IOCP/epoll/kqueue 实现。
+- **验证状态**：只提交代码与测试源码，尚未执行 Cargo 构建或测试。跨进程、分布式的异步效果恢复及 crash durability 不在当前进程内运行时保证内。
+
 ## 约束与架构边界
 
 1. **语言核心绝不依赖 SQL / PostgreSQL / 远端数据库 / 外部权威租约。**
