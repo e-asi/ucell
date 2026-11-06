@@ -9,3 +9,4 @@ ucell-arb = { path = "../ucell-arb" }
 ucell-schema = { path = "../ucell-schema" }
 ucell-wire = { path = "../ucell-wire" }
 ed25519-dalek = "2"
+sha2 = "0.10"
