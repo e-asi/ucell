@@ -122,7 +122,9 @@
 - `Driver` 的执行版本由固定不可变字段转成 `Mutex<CodeBinding>`；每个新 Handler 续体读取同一组 plan/image/mode。版本切换时与旧执行器 prepare 采用一致锁序（内部 queue → code binding → ActorStore），避免把新 Schema 状态与旧的 Handler 配对。旧 CodeImage Arc 在内部锁释放之后销毁，便于安全执行资源清理。
 - 初步热切换只支持 **MIR→MIR**；Native Handler 的热切换仍必须先完成新发布的签名、符号、ABI、frame fingerprint 与运行期绑定校验，不允许悄然退回或把旧 native 函数指针延续到新 CodeImage。新 `current_code_image()` 只读接口可返回当前发行版本的强引用 pin。
 - 增加从版本 1 的 Counter 执行 → quiescent → 新增字段并迁移 → 更换版本 2 的 Handler → 恢复同一 Actor 接收消息 → 校验新版回复及状态的源码回归；额外覆盖其他 Actor 的错误暂停令牌、版本回退被拒且不改变旧状态。
-- **待继续**：VM 原生 Handler 经认证后的原子版本切换、batch 原子回滚、原生进程内调用的 end-to-end 验收与 async/await 完整化。全部仍是源码实现，尚未进行 Cargo 编译/单测。
+- `unsafe upgrade_native_manifest_paused` 进一步接通同一个安全点的原生切换：先派生并比对新 Handler 的 `NativeHandlerDescriptor`，确认当前 CodeImage 真实持有 NativeCode、解析新 stackless 原生符号；这些准备工作全部成功后才在内部队列锁和 `CodeBinding` 锁下迁移 ActorStore 并替换新的原生函数入口。错误指纹、无原生库等全部在迁移前失败。旧版原生 Handler 被新版 MIR 替换须拒绝无认证的 `upgrade_mir_paused`。
+- 增补真实 Actor 工作租约未释放前拒绝切换、租约释放后允许前向切换的回归；旧 CodeImage 被保留至锁外销毁，新版本身份可通过 `current_code_image()` 检查。
+- **待继续**：已经通过可信发布链认证的新原生 DLL/SO 的实际 end-to-end 执行测试、批量 Actor 升级的原子回滚、热更新跨 Actor 的总发布控制、async/await 与 Reactor 完整化。所有功能仍为源码实现，尚未运行 Cargo 编译/单测。
 
 ## 约束与架构边界
 
