@@ -309,6 +309,51 @@ mod tests{
         vm.shutdown();
     }
     #[test]
+    fn mid_batch_failure_auto_reverts_prior_actor_and_keeps_group_paused(){
+        let mut vm=Vm::new(2,1).unwrap();
+        let (old,image)=version(1);
+        let first=CooperativeVmActor::spawn(
+            &vm,4,Arc::clone(&old),Arc::clone(&image),
+            old.contract().state_initial.clone(),1
+        ).unwrap();
+        let second=CooperativeVmActor::spawn(
+            &vm,4,Arc::clone(&old),image,
+            old.contract().state_initial.clone(),1
+        ).unwrap();
+        let mut batch=PausedCooperativeUpgradeBatch::acquire(
+            &[&first,&second]
+        ).unwrap();
+        until(||batch.all_quiescent());
+        let (next,image)=version(2);
+        let result=batch.upgrade_all_mir_or_rollback_inner(
+            next,image,|index|{
+                if index==1{
+                    Err(Fault::InvalidPlan(
+                        "injected second Actor commit failure".into()
+                    ))
+                }else{Ok(())}
+            }
+        );
+        assert!(matches!(result,
+            Err(CooperativeBatchError::Reverted{
+                rolled_back:1,cause:Fault::InvalidPlan(_)
+            })
+        ));
+        assert_eq!(batch.completed(),0);
+        assert_eq!(first.current_code_image().version,1);
+        assert_eq!(second.current_code_image().version,1);
+        assert_eq!(first.store().snapshot().0,2);
+        assert_eq!(second.store().snapshot().0,0);
+        assert!(first.actor().is_paused());
+        assert!(second.actor().is_paused());
+        assert_eq!(batch.cancel(),Ok(2));
+        let result=first.try_call(7,vec![Value::U64(18)]).unwrap();
+        assert_eq!(result.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Ok(WireValue::U64(18)));
+        vm.shutdown();
+    }
+
+    #[test]
     fn group_rollback_restores_two_actor_states_without_reusing_revisions(){
         let mut vm=Vm::new(2,1).unwrap();
         let (old,image)=version(1);
