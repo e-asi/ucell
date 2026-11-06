@@ -7,7 +7,7 @@ use std::sync::{Arc,Mutex,MutexGuard,Weak};
 use std::time::{Duration,Instant};
 use ucell_io::{OpToken,OperationTable};
 use ucell_code_lifetime::CodeImage;
-use ucell_runtime::{Vm,RuntimeError,ExternalWorkError};
+use ucell_runtime::{Vm,RuntimeError,ExternalWorkError,ActorPause};
 use ucell_scheduler::SchedulerHandle;
 use crate::vm_actor_cooperative::CooperativeVmActor;
 use ucell_schema::Value;
@@ -22,7 +22,7 @@ fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
 pub enum VmAsyncError{
     InvalidCapacity,InvalidNamespace,Closed,Full,DuplicateNamespace,UnknownNamespace,
     Registry(WaitError),Runtime(RuntimeError),Task(AsyncWakeError),
-    Actor(ExternalWorkError),WrongScheduler,
+    Actor(ExternalWorkError),WrongScheduler,InvalidPause,
 }
 struct TaskEntry{
     task:Arc<AsyncWakeTask>,
@@ -266,6 +266,40 @@ impl VmAsyncService{
         drop(removed); // Actor exit hooks run outside the service mutex.
         Ok(outcome)
     }
+    /// Revoke async tasks held by exactly one paused cooperative Actor.
+    /// The ActorPause token MUST belong to that mailbox. Once a pause
+    /// is requested, try_begin_external_work cannot admit new bound
+    /// tasks, so this snapshot covers all its currently registered
+    /// source-level awaits. Other Actors and standalone tasks are left
+    /// untouched.
+    ///
+    /// Results are individually retained, including any unexpected
+    /// admission/removal conflict. Do not silently discard outcomes
+    /// when planning a hot upgrade.
+    pub fn revoke_paused_actor_waits(
+        &self,actor:&CooperativeVmActor,
+        pause:&ActorPause<crate::vm_actor_bridge::VmActorCall>,
+    )->Result<Vec<(u64,Result<AsyncOutcome,VmAsyncError>)>,VmAsyncError>{
+        if !pause.belongs_to(actor.actor()){
+            return Err(VmAsyncError::InvalidPause);
+        }
+        if !actor.uses_scheduler(&self.owner.scheduler){
+            return Err(VmAsyncError::WrongScheduler);
+        }
+        let actor_id=actor.actor().id();
+        let mut namespaces={
+            let state=lock(&self.owner.state);
+            state.tasks.iter().filter_map(|(namespace,entry)|{
+                entry.actor_lease.as_ref()
+                    .filter(|lease|lease.actor_id()==actor_id)
+                    .map(|_|*namespace)
+            }).collect::<Vec<_>>()
+        };
+        namespaces.sort_unstable();
+        Ok(namespaces.into_iter().map(|namespace|{
+            (namespace,self.revoke_and_reap(namespace))
+        }).collect())
+    }
     /// Reap only a terminal task; never remove a suspended Frame,
     /// since it owns the CodeImage/WaitTicket lifecycle.
     pub fn take_finished(&self,namespace:u64)->Option<AsyncOutcome>{
@@ -387,6 +421,53 @@ mod tests{
             Some(AsyncOutcome::Complete(_))));
         assert!(!first.is_finished());
         service.cancel(41).unwrap();
+        vm.shutdown();
+    }
+    #[test]
+    fn paused_actor_bulk_revoke_does_not_cancel_other_actor_waits(){
+        use crate::actor::ActorPlan;
+        use crate::vm_actor_cooperative::CooperativeVmActor;
+        let ast=parse(r#"actor Counter{
+            state{@id(1) count:u64=0}
+            on @id(7) Put(next:u64)->u64{
+                state.count=next;return state.count;
+            }
+        }"#).unwrap();
+        let typed=Arc::new(ActorPlan::compile(
+            &ast,"Counter",1
+        ).unwrap());
+        let mut vm=Vm::new(2,2).unwrap();
+        let one=CooperativeVmActor::spawn(
+            &vm,4,Arc::clone(&typed),code(),
+            typed.contract().state_initial.clone(),1
+        ).unwrap();
+        let two=CooperativeVmActor::spawn(
+            &vm,4,Arc::clone(&typed),code(),
+            typed.contract().state_initial.clone(),1
+        ).unwrap();
+        let service=VmAsyncService::attach(&vm,4).unwrap();
+        let a=service.start_for_actor(&one,plan(),1,vec![],110,
+            Duration::from_secs(30)).unwrap();
+        let b=service.start_for_actor(&two,plan(),1,vec![],111,
+            Duration::from_secs(30)).unwrap();
+        until(||a.is_waiting()&&b.is_waiting());
+        let wrong=two.actor().request_pause_after_drain().unwrap();
+        assert!(matches!(
+            service.revoke_paused_actor_waits(&one,&wrong),
+            Err(VmAsyncError::InvalidPause)
+        ));
+        let pause=one.actor().request_pause_after_drain().unwrap();
+        let revoked=service.revoke_paused_actor_waits(&one,&pause).unwrap();
+        assert_eq!(revoked,vec![(
+            110,Ok(AsyncOutcome::Failed(AsyncWakeError::Cancelled))
+        )]);
+        assert_eq!(service.active(),1);
+        assert_eq!(service.stats().registered,1);
+        assert!(b.is_waiting());
+        until(||pause.is_quiescent());
+        assert!(pause.resume());
+        assert!(wrong.resume());
+        service.revoke_and_reap(111).unwrap();
         vm.shutdown();
     }
     #[test]
