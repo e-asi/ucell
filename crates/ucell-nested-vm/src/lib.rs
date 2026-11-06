@@ -7,6 +7,7 @@
 pub mod actor;
 pub mod vm_actor_bridge;
 pub mod vm_actor_cooperative;
+pub mod vm_actor_upgrade_batch;
 pub mod native;
 pub mod checkpoint;
 pub mod actor_checkpoint;
