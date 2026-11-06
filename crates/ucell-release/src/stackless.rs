@@ -131,6 +131,9 @@ fn check_frame_manifest(
             return invalid("duplicate signed stackless manifest field");
         }
     }
+    if header.len()!=8{
+        return invalid("unexpected signed stackless header field");
+    }
     for (name,value) in [
         ("profile","recursive-actor-stackless-native-v1"),
         ("frame_abi","ptr_frame_ptr_u32_fuel"),
