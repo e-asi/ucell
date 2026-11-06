@@ -16,6 +16,7 @@ pub mod actor_snapshot;
 pub mod actor_dedup;
 pub mod wait_registry;
 pub mod async_wake;
+pub mod vm_async_service;
 pub mod async_effect_executor;
 pub mod retained_reply_queue;
 use std::collections::HashMap;
