@@ -33,7 +33,7 @@ pub struct PausedCooperativeUpgradeBatch<'a>{
     actors:Vec<&'a CooperativeVmActor>,
     pauses:Option<ActorPauseBatch<VmActorCall>>,
     applied:usize,
-    target:Option<(u64,[u8;32])>,
+    target:Option<Arc<CodeImage>>,
     receipts:Vec<(usize,MirRollbackReceipt)>,
 }
 impl<'a> PausedCooperativeUpgradeBatch<'a>{
@@ -111,7 +111,7 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
                 }),
             }
         }
-        self.target=Some((next_image.version,next_image.release_id));
+        self.target=Some(Arc::clone(&next_image));
         Ok(updates)
     }
     /// Attempt a full batch release; on a mid-cutover error, reverse
@@ -177,11 +177,11 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
         if !self.all_quiescent(){
             return Err((CooperativeBatchError::NotQuiescent,self));
         }
-        let target=self.target.expect("checked target");
+        let target=self.target.as_ref().expect("checked target");
         let pauses=self.pauses.as_ref().expect("pause tokens held");
         if self.actors.iter().zip(pauses.pauses()).any(|(actor,pause)|{
             let image=actor.current_code_image();
-            (image.version,image.release_id)!=target ||
+            !Arc::ptr_eq(&image,target) ||
             !actor.verify_paused_binding(pause)
         }){
             return Err((CooperativeBatchError::NotApplied,self));
