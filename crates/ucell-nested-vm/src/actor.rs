@@ -808,6 +808,46 @@ mod tests{
  }
 
  #[test]
+ fn actor_store_requires_two_revision_slots_before_forward_upgrade(){
+  let previous=r#"
+   actor Counter{
+    state{@id(1) count:u64=0}
+    on @id(7) Put(next:u64)->u64{
+     state.count=next;return state.count;
+    }
+   }
+  "#;
+  let updated=previous.replace(
+   "@id(1) count:u64=0",
+   "@id(1) count:u64=0 @id(2) total:u64=0"
+  );
+  let old=ActorPlan::compile(&parse(previous).unwrap(),"Counter",1).unwrap();
+  let next=ActorPlan::compile(&parse(&updated).unwrap(),"Counter",2).unwrap();
+  for revision in [u64::MAX-1,u64::MAX-2]{
+   let pinned=Arc::new(CodeImage::new(10,[10;32],1,()));
+   let store=ActorStore::new_pinned(
+    &old,&old.contract().state_initial,revision,pinned
+   ).unwrap();
+   let target=Arc::new(CodeImage::new(11,[11;32],2,()));
+   let result=store.upgrade_additive(&old,&next,Arc::clone(&target));
+   if revision==u64::MAX-1{
+    assert!(matches!(result,Err(Fault::InvalidPlan(_))));
+    assert_eq!(store.snapshot().0,revision);
+   }else{
+    let (installed,_) = result.unwrap();
+    assert_eq!(installed,u64::MAX-1);
+    assert_eq!(store.rollback_paused_upgrade(
+     &old,&next,installed,&target,revision,
+     &old.contract().state_initial,
+     Arc::new(CodeImage::new(10,[10;32],1,()))
+    ).unwrap(),u64::MAX);
+    assert_eq!(store.snapshot().0,u64::MAX);
+    assert_eq!(store.snapshot().1,old.contract().state_initial);
+   }
+  }
+ }
+
+ #[test]
  fn competing_codeimage_upgrades_have_one_atomic_winner(){
   use std::sync::{Barrier,Arc};
   use std::thread;
