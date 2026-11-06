@@ -2,7 +2,7 @@
 //! Reuses Vm's scheduler and WaitRegistry, never starts a worker thread.
 //! A waiting task retains its exact CodeImage but consumes no worker.
 //! External RPC submission remains owned by the Host effect executor.
-use std::collections::{HashMap,HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc,Mutex,MutexGuard,Weak};
 use std::time::{Duration,Instant};
 use ucell_io::{OpToken,OperationTable};
@@ -24,7 +24,7 @@ pub enum VmAsyncError{
 struct State{
     closed:bool,
     tasks:HashMap<u64,Arc<AsyncWakeTask>>,
-    issued:HashSet<u64>,
+    highest_namespace:u64,
 }
 struct Owner{
     waits:Arc<WaitRegistry>,
@@ -68,7 +68,7 @@ impl VmAsyncService{
         ).map_err(VmAsyncError::Registry)?);
         let owner=Arc::new(Owner{
             waits,capacity,state:Mutex::new(State{
-                closed:false,tasks:HashMap::new(),issued:HashSet::new(),
+                closed:false,tasks:HashMap::new(),highest_namespace:0,
             }),
         });
         let weak:Weak<Owner>=Arc::downgrade(&owner);
@@ -112,10 +112,10 @@ impl VmAsyncService{
     pub fn stats(&self)->WaitStats{self.owner.waits.stats()}
     pub fn active(&self)->usize{lock(&self.owner.state).tasks.len()}
     pub fn is_closed(&self)->bool{lock(&self.owner.state).closed}
-    /// One logical instance per namespace over the ENTIRE service
-    /// lifetime. Even after reaping, its namespace remains reserved:
-    /// an external provider may deliver a very late original reply.
-    /// Use unique, monotonically allocated namespaces in production.
+    /// Monotonically increasing namespace admission. O(1) anti-ABA:
+    /// the Host never reuses an old correlation namespace, even after
+    /// the corresponding task is reaped, without accumulating an
+    /// unbounded historical HashSet in a long-lived VM.
     pub fn start(
         &self,code:Arc<CodeImage>,plan:Arc<ContinuationPlan>,
         instance:u32,parameters:Vec<Value>,namespace:u64,
@@ -123,7 +123,7 @@ impl VmAsyncService{
     )->Result<Arc<AsyncWakeTask>,VmAsyncError>{
         let mut state=lock(&self.owner.state);
         if state.closed{return Err(VmAsyncError::Closed);}
-        if state.issued.contains(&namespace){
+        if namespace!=0 && namespace<=state.highest_namespace{
             return Err(VmAsyncError::DuplicateNamespace);
         }
         if state.tasks.len()>=self.owner.capacity{
@@ -136,7 +136,7 @@ impl VmAsyncService{
         // Publish the exact task before Scheduler can run its first
         // slice. Shutdown must not miss a newly admitted task.
         state.tasks.insert(namespace,Arc::clone(&task));
-        state.issued.insert(namespace);
+        state.highest_namespace=namespace;
         if let Err(error)=task.start(){
             state.tasks.remove(&namespace);
             return Err(VmAsyncError::Task(error));
@@ -221,6 +221,8 @@ mod tests{
         assert_eq!(decode(&result).unwrap(),Value::I64(42));
         assert_eq!(service.active(),0);
         assert!(matches!(service.start(code(),plan(),1,vec![],9,
+            Duration::from_secs(30)),Err(VmAsyncError::DuplicateNamespace)));
+        assert!(matches!(service.start(code(),plan(),1,vec![],8,
             Duration::from_secs(30)),Err(VmAsyncError::DuplicateNamespace)));
         vm.shutdown();
     }
