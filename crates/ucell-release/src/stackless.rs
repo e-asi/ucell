@@ -374,12 +374,29 @@ mod tests{
         let plan=ActorPlan::compile(&ast,"Counter",1).unwrap();
         let image=CodeImage::new(1,[1;32],1,());
         let native=plan.native_machine(7).unwrap();
-        let base=format!(
+        let mut base=format!(
             "profile=recursive-actor-stackless-native-v1\nactor=Counter\nversion=1\ntype_id={}\nframe_abi=ptr_frame_ptr_u32_fuel\nframe_magic=UCELLS01\nframe_header_bytes=96\ncodeimage=must_pin_original_signed_release\nhandler=7\nname=Put\nentry={}\nentry_pc={}\nstep_count={}\nframe_bytes={}\nframe_fingerprint={}\n",
             plan.contract().actor_type_id,native.entry_symbol,
             native.entry_pc,native.step_count,
             native.layout.size,hex(&native.layout.fingerprint),
         );
+                for (index,slot) in native.layout.registers.iter().enumerate(){
+            base.push_str(&format!(
+                "reg.{index}=offset:{},type:{:?}\n",slot.offset,slot.kind
+            ));
+        }
+        match &native.layout.output_reply{
+            Some(slot)=>base.push_str(&format!(
+                "reply=offset:{},type:{:?}\n",slot.offset,slot.kind
+            )),
+            None=>base.push_str("reply=unit\n"),
+        }
+        for (index,slot) in native.layout.output_state.iter().enumerate(){
+            base.push_str(&format!(
+                "state.{index}=id:{},offset:{},type:{:?}\n",
+                plan.contract().state[index].id,slot.offset,slot.kind
+            ));
+        }
         assert_eq!(check_frame_manifest(&base,"Counter",&plan,&image)
             .unwrap().len(),1);
         assert!(check_frame_manifest(&base.replace("handler=7","handler=8"),
