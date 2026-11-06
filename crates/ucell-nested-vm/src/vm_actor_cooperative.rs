@@ -669,6 +669,32 @@ mod tests{
         vm.shutdown();
     }
     #[test]
+    fn upgrade_refuses_unfinished_external_work_before_state_cutover(){
+        let mut vm=Vm::new(1,1).unwrap();
+        let (plan,image)=sample();
+        let bridge=CooperativeVmActor::spawn(&vm,4,Arc::clone(&plan),
+            image,plan.contract().state_initial.clone(),1).unwrap();
+        let lease=bridge.actor().try_begin_external_work().unwrap();
+        let pause=bridge.actor().request_pause_after_drain().unwrap();
+        assert!(!pause.is_quiescent());
+        let next_image=Arc::new(CodeImage::new(2,[2;32],1,()));
+        assert!(bridge.upgrade_mir_paused(
+            &pause,Arc::clone(&plan),next_image
+        ).is_err());
+        assert_eq!(bridge.current_code_image().version,1);
+        assert_eq!(bridge.store().snapshot().0,0);
+        drop(lease);
+        assert!(pause.is_quiescent());
+        let next_image=Arc::new(CodeImage::new(2,[2;32],1,()));
+        assert!(bridge.upgrade_mir_paused(
+            &pause,Arc::clone(&plan),next_image
+        ).is_ok());
+        assert_eq!(bridge.store().snapshot().0,1);
+        assert!(pause.resume());
+        vm.shutdown();
+    }
+
+    #[test]
     fn mir_upgrade_fails_closed_on_wrong_actor_or_stale_release(){
         let mut vm=Vm::new(1,1).unwrap();
         let (old,image)=sample();
