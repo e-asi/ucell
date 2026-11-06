@@ -39,7 +39,11 @@ impl Owner{
             state.closed=true;
             state.tasks.values().cloned().collect::<Vec<_>>()
         };
-        for task in &tasks{task.cancel();}
+        // VM shutdown may stop Scheduler before a queued cancellation
+        // slice runs. Complete waiting frames synchronously so their
+        // terminal outcome and WaitTicket cleanup do not depend on
+        // any later worker scheduling.
+        for task in &tasks{task.abort_on_vm_shutdown();}
         self.waits.close();
         tasks.len()
     }
@@ -283,7 +287,11 @@ mod tests{
         assert!(service.is_closed());
         assert!(matches!(service.start(code(),plan(),1,vec![],11,
             Duration::from_secs(30)),Err(VmAsyncError::Closed)));
-        assert!(task.is_finished() || task.current_ticket().is_some());
+        assert!(task.is_finished());
+        assert_eq!(task.current_ticket(),None);
+        assert_eq!(service.take_finished(10),
+            Some(AsyncOutcome::Failed(AsyncWakeError::Cancelled)));
+        assert_eq!(service.stats().registered,0);
         assert!(service.stats().closed);
     }
     #[test]
