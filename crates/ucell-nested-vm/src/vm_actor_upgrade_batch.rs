@@ -21,6 +21,7 @@ pub enum CooperativeBatchError{
     /// do not interpret this as automatic rollback.
     Partial{completed:usize,cause:Fault},
     RollbackConflict{remaining:usize,cause:Fault},
+    Reverted{rolled_back:usize,cause:Fault},
 }
 impl From<PauseBatchError> for CooperativeBatchError{
     fn from(error:PauseBatchError)->Self{Self::Pause(error)}
@@ -112,6 +113,27 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
         }
         self.target=Some((next_image.version,next_image.release_id));
         Ok(updates)
+    }
+    /// Attempt a full batch release; on a mid-cutover error, reverse
+    /// every completed migration while retaining all pause tokens.
+    /// A failed rollback is returned explicitly and leaves ingress
+    /// frozen for supervised reconciliation.
+    pub fn upgrade_all_mir_or_rollback(
+        &mut self,next_plan:Arc<ActorPlan>,next_image:Arc<CodeImage>
+    )->Result<Vec<(u64,WireValue)>,CooperativeBatchError>{
+        match self.upgrade_all_mir(next_plan,next_image){
+            Ok(results)=>Ok(results),
+            Err(CooperativeBatchError::Partial{completed,cause})
+                if completed>0=>{
+                match self.rollback_all(){
+                    Ok(rolled_back)=>Err(CooperativeBatchError::Reverted{
+                        rolled_back,cause,
+                    }),
+                    Err(error)=>Err(error),
+                }
+            },
+            Err(error)=>Err(error),
+        }
     }
     /// Reverse successful MIR migrations in reverse order while every
     /// Actor remains paused. The ActorStore checks the exact installed
