@@ -257,6 +257,73 @@ mod tests{
     use super::*;
     use ucellc_parser::parse;
     #[test]
+    fn valid_signature_does_not_authorize_a_mismatched_frame_layout(){
+        use ucell_arb::{Bundle,Entry,sign};
+        use ed25519_dalek::SigningKey;
+        use std::time::{SystemTime,UNIX_EPOCH};
+        let ast=parse(r#"actor Counter{
+            state{@id(1) count:u64=0}
+            on @id(7) Put(next:u64)->u64{
+                state.count=next;
+                return state.count;
+            }
+        }"#).unwrap();
+        let plan=ActorPlan::compile(&ast,"Counter",1).unwrap();
+        let native=plan.native_machine(7).unwrap();
+        let frame=format!(
+            "profile=recursive-actor-stackless-native-v1\nactor=Counter\nversion=1\ntype_id={}\nframe_abi=ptr_frame_ptr_u32_fuel\nframe_magic=UCELLS01\nframe_header_bytes=96\ncodeimage=must_pin_original_signed_release\nhandler=7\nname=Put\nentry={}\nentry_pc={}\nstep_count={}\nframe_bytes={}\nframe_fingerprint={}\n",
+            plan.contract().actor_type_id,native.entry_symbol,
+            native.entry_pc,native.step_count,native.layout.size+1,
+            hex(&native.layout.fingerprint),
+        );
+        let mut entries=BTreeMap::new();
+        for (name,bytes) in [
+            ("metadata/actor-type-directory.bin",
+                plan.contract().directory.clone()),
+            ("metadata/actor-type-directory.sha256",
+                hex(&plan.contract().directory_hash).into_bytes()),
+            ("metadata/message-catalog.bin",
+                plan.contract().catalog_bytes().unwrap()),
+            ("metadata/initial-state.bin",
+                plan.contract().initial_state_bytes().unwrap()),
+            ("metadata/native-frame-layout.txt",frame.into_bytes()),
+        ]{
+            entries.insert(name.into(),Entry{kind:2,bytes});
+        }
+        // Deliberately not a DLL: negative verification must run
+        // before either staging or executing library constructors.
+        entries.insert("native/actor-stackless.so".into(),
+            Entry{kind:1,bytes:b"not-an-executable".to_vec()});
+        let bundle=Bundle{
+            manifest:b"profile=stackless".to_vec(),
+            target:"unit-test-target".into(),abi_major:1,entries,
+        };
+        let signer=SigningKey::from_bytes(&[61;32]);
+        let encoded=sign(&bundle,&signer,"unit-test",5).unwrap();
+        let trusted=HashMap::from([(
+            "unit-test".into(),signer.verifying_key()
+        )]);
+        let tick=SystemTime::now().duration_since(UNIX_EPOCH)
+            .unwrap().as_nanos();
+        let dir=std::env::temp_dir().join(format!(
+            "ucell-signed-stackless-{}-{tick}",std::process::id()
+        ));
+        let cache=ImageCache::open(&dir).unwrap();
+        // Safety: the invalid frame metadata must be rejected
+        // before a native image can be loaded.
+        let result=unsafe{prepare_signed_stackless(
+            &encoded,&trusted,5,"unit-test-target",
+            "native/actor-stackless.so",2,"Counter",&plan,&cache,
+        )};
+        assert!(matches!(result,
+            Err(StacklessReleaseError::Invalid(
+                "signed Handler frame ABI differs from compiler"
+            ))
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn signed_frame_manifest_rejects_missing_handler_duplicate_or_wrong_fingerprint(){
         let ast=parse(r#"actor Counter{
             state{@id(1) count:u64=0}
