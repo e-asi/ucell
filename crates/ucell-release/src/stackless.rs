@@ -336,6 +336,52 @@ mod tests{
     use super::*;
     use ucellc_parser::parse;
     #[test]
+    fn verified_release_batch_rejects_handler_not_in_signed_directory(){
+        use ucell_nested_vm::vm_actor_cooperative::CooperativeVmActor;
+        use ucell_nested_vm::vm_actor_upgrade_batch::{
+            CooperativeBatchError,PausedCooperativeUpgradeBatch
+        };
+        use ucell_runtime::Vm;
+        let old=parse(r#"actor Counter{
+            state{@id(1) count:u64=0}
+            on @id(7) Put(next:u64)->u64{
+                state.count=next;
+                return state.count;
+            }
+        }"#).unwrap();
+        let plan=Arc::new(ActorPlan::compile(&old,"Counter",1).unwrap());
+        let mut vm=Vm::new(1,1).unwrap();
+        let image=Arc::new(CodeImage::new(1,[1;32],1,()));
+        let actor=CooperativeVmActor::spawn(
+            &vm,4,Arc::clone(&plan),image,
+            plan.contract().state_initial.clone(),1
+        ).unwrap();
+        let mut batch=PausedCooperativeUpgradeBatch::acquire(&[&actor])
+            .unwrap();
+        assert!(batch.all_quiescent());
+        // A fixture of an already-prepared handle with no approved
+        // Handler 999 proves that callers cannot inject another
+        // Handler ID through the group upgrade wrapper.
+        let verified=PreparedStacklessRelease{
+            image:Arc::new(CodeImage::new(2,[2;32],2,())),
+            descriptors:BTreeMap::new(),
+            release_counter:2,
+            key_id:"fixture".into(),
+        };
+        // Safety: the unknown ID is refused before native lookup.
+        let result=unsafe{verified.upgrade_paused_group(
+            &mut batch,Arc::clone(&plan),999
+        )};
+        assert!(matches!(result,Err(CooperativeBatchError::Partial{
+            completed:0,..
+        })));
+        assert_eq!(actor.current_code_image().version,1);
+        assert_eq!(actor.store().snapshot().0,0);
+        assert!(actor.actor().is_paused());
+        assert_eq!(batch.cancel(),Ok(1));
+        vm.shutdown();
+    }
+    #[test]
     fn valid_signature_does_not_authorize_a_mismatched_frame_layout(){
         use ucell_arb::{Bundle,Entry,sign};
         use ed25519_dalek::SigningKey;
