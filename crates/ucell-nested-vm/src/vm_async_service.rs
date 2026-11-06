@@ -54,6 +54,16 @@ impl Owner{
         // any later worker scheduling.
         for task in &tasks{task.abort_on_vm_shutdown();}
         self.waits.close();
+        // A closed service has no executable work left. Release Actor
+        // leases without discarding terminal results. Do not drop work
+        // guards under the service mutex (Actor exit callbacks can run).
+        let leases={
+            let mut state=lock(&self.state);
+            state.tasks.values_mut()
+                .filter_map(|entry|entry.actor_lease.take())
+                .collect::<Vec<_>>()
+        };
+        drop(leases);
         tasks.len()
     }
 }
@@ -153,7 +163,9 @@ impl VmAsyncService{
         });
         state.highest_namespace=namespace;
         if let Err(error)=task.start(){
-            state.tasks.remove(&namespace);
+            let removed=state.tasks.remove(&namespace);
+            drop(state);
+            drop(removed);
             return Err(VmAsyncError::Task(error));
         }
         Ok(task)
@@ -199,8 +211,9 @@ impl VmAsyncService{
         Ok(task)
     }
     pub fn take_effect(&self,namespace:u64)->Option<PendingEffect>{
-        let task=lock(&self.owner.state).tasks.get(&namespace).cloned();
-        task.and_then(|entry|entry.task.take_effect())
+        let task=lock(&self.owner.state).tasks.get(&namespace)
+            .map(|entry|Arc::clone(&entry.task));
+        task.and_then(|task|task.take_effect())
     }
     pub fn cancel(&self,namespace:u64)->Result<(),VmAsyncError>{
         let task=lock(&self.owner.state).tasks.get(&namespace)
@@ -330,6 +343,80 @@ mod tests{
             Some(AsyncOutcome::Complete(_))));
         assert!(!first.is_finished());
         service.cancel(41).unwrap();
+        vm.shutdown();
+    }
+    #[test]
+    fn actor_scoped_await_prevents_hot_update_until_result_reaped(){
+        use crate::actor::ActorPlan;
+        use crate::vm_actor_cooperative::CooperativeVmActor;
+        let source=parse(r#"actor Counter{
+            state{@id(1) count:u64=0}
+            on @id(7) Put(next:u64)->u64{
+                state.count=next;return state.count;
+            }
+        }"#).unwrap();
+        let actor_plan=Arc::new(ActorPlan::compile(
+            &source,"Counter",1
+        ).unwrap());
+        let mut vm=Vm::new(2,2).unwrap();
+        let image=code();
+        let actor=CooperativeVmActor::spawn(
+            &vm,4,Arc::clone(&actor_plan),Arc::clone(&image),
+            actor_plan.contract().state_initial.clone(),1,
+        ).unwrap();
+        let service=VmAsyncService::attach(&vm,4).unwrap();
+        let task=service.start_for_actor(
+            &actor,plan(),1,vec![],91,Duration::from_secs(30)
+        ).unwrap();
+        assert!(Arc::ptr_eq(&task.code_image(),&image));
+        until(||task.is_waiting());
+        let pause=actor.actor().request_pause_after_drain().unwrap();
+        assert!(!pause.is_quiescent(),
+            "suspended source await must retain ActorWorkGuard");
+        let pending=service.take_effect(91).unwrap();
+        assert_eq!(service.try_complete_effect(
+            &pending,encode(&Value::I64(5)).unwrap()
+        ),Ok(Wake::Scheduled));
+        until(||task.is_finished());
+        // Terminal task still owns its lease until the Host reaps it.
+        assert!(!pause.is_quiescent());
+        let AsyncOutcome::Complete(bytes)=service.take_finished(91).unwrap()
+            else{panic!("expected terminal source await");};
+        assert_eq!(decode(&bytes).unwrap(),Value::I64(6));
+        until(||pause.is_quiescent());
+        assert!(pause.resume());
+        vm.shutdown();
+    }
+    #[test]
+    fn closing_service_releases_actor_await_lease_and_keeps_cancelled_result(){
+        use crate::actor::ActorPlan;
+        use crate::vm_actor_cooperative::CooperativeVmActor;
+        let source=parse(r#"actor Counter{
+            state{@id(1) count:u64=0}
+            on @id(7) Put(next:u64)->u64{
+                state.count=next;return state.count;
+            }
+        }"#).unwrap();
+        let plan_actor=Arc::new(ActorPlan::compile(
+            &source,"Counter",1
+        ).unwrap());
+        let mut vm=Vm::new(1,2).unwrap();
+        let actor=CooperativeVmActor::spawn(
+            &vm,4,Arc::clone(&plan_actor),code(),
+            plan_actor.contract().state_initial.clone(),1
+        ).unwrap();
+        let service=VmAsyncService::attach(&vm,2).unwrap();
+        let task=service.start_for_actor(
+            &actor,plan(),1,vec![],92,Duration::from_secs(30)
+        ).unwrap();
+        until(||task.is_waiting());
+        let pause=actor.actor().request_pause_after_drain().unwrap();
+        assert!(!pause.is_quiescent());
+        assert_eq!(service.close(),1);
+        until(||pause.is_quiescent());
+        assert_eq!(service.take_finished(92),
+            Some(AsyncOutcome::Failed(AsyncWakeError::Cancelled)));
+        assert!(pause.resume());
         vm.shutdown();
     }
     #[test]
