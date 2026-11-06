@@ -20,7 +20,7 @@ fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum VmAsyncError{
-    InvalidCapacity,Closed,Full,DuplicateNamespace,UnknownNamespace,
+    InvalidCapacity,InvalidNamespace,Closed,Full,DuplicateNamespace,UnknownNamespace,
     Registry(WaitError),Runtime(RuntimeError),Task(AsyncWakeError),
     Actor(ExternalWorkError),WrongScheduler,
 }
@@ -147,6 +147,7 @@ impl VmAsyncService{
         instance:u32,parameters:Vec<Value>,namespace:u64,
         timeout:Duration,
     )->Result<Arc<AsyncWakeTask>,VmAsyncError>{
+        if namespace==0{return Err(VmAsyncError::InvalidNamespace);}
         let mut state=lock(&self.owner.state);
         if state.closed{return Err(VmAsyncError::Closed);}
         if namespace!=0 && namespace<=state.highest_namespace{
@@ -192,6 +193,7 @@ impl VmAsyncService{
             return Err(VmAsyncError::WrongScheduler);
         }
         let code=actor.current_code_image();
+        if namespace==0{return Err(VmAsyncError::InvalidNamespace);}
         let mut state=lock(&self.owner.state);
         if state.closed{return Err(VmAsyncError::Closed);}
         if namespace!=0 && namespace<=state.highest_namespace{
@@ -391,6 +393,39 @@ mod tests{
         assert_eq!(decode(&bytes).unwrap(),Value::I64(6));
         until(||pause.is_quiescent());
         assert!(pause.resume());
+        vm.shutdown();
+    }
+    #[test]
+    fn zero_namespace_is_rejected_before_registering_an_actor_lease(){
+        use crate::actor::ActorPlan;
+        use crate::vm_actor_cooperative::CooperativeVmActor;
+        let ast=parse(r#"actor Counter{
+            state{@id(1) count:u64=0}
+            on @id(7) Put(next:u64)->u64{
+                state.count=next;return state.count;
+            }
+        }"#).unwrap();
+        let plan_actor=Arc::new(ActorPlan::compile(
+            &ast,"Counter",1
+        ).unwrap());
+        let mut vm=Vm::new(1,2).unwrap();
+        let actor=CooperativeVmActor::spawn(
+            &vm,4,Arc::clone(&plan_actor),code(),
+            plan_actor.contract().state_initial.clone(),1
+        ).unwrap();
+        let service=VmAsyncService::attach(&vm,2).unwrap();
+        assert!(matches!(
+            service.start_for_actor(
+                &actor,plan(),1,vec![],0,Duration::from_secs(30)
+            ),Err(VmAsyncError::InvalidNamespace)
+        ));
+        assert!(matches!(
+            service.start(code(),plan(),1,vec![],0,
+                Duration::from_secs(30)
+            ),Err(VmAsyncError::InvalidNamespace)
+        ));
+        assert_eq!(actor.actor().status().external_work,0);
+        assert_eq!(service.active(),0);
         vm.shutdown();
     }
     #[test]
