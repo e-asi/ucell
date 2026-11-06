@@ -265,6 +265,72 @@ mod tests{
         vm.shutdown();
     }
     #[test]
+    fn group_rollback_restores_two_actor_states_without_reusing_revisions(){
+        let mut vm=Vm::new(2,1).unwrap();
+        let (old,image)=version(1);
+        let first=CooperativeVmActor::spawn(
+            &vm,4,Arc::clone(&old),Arc::clone(&image),
+            old.contract().state_initial.clone(),1
+        ).unwrap();
+        let second=CooperativeVmActor::spawn(
+            &vm,4,Arc::clone(&old),image,
+            old.contract().state_initial.clone(),1
+        ).unwrap();
+        for (actor,value) in [(&first,11),(&second,22)]{
+            assert_eq!(actor.try_call(7,vec![Value::U64(value)])
+                .unwrap().recv_timeout(Duration::from_secs(5)).unwrap(),
+                Ok(WireValue::U64(value)));
+        }
+        let mut batch=PausedCooperativeUpgradeBatch::acquire(
+            &[&first,&second]
+        ).unwrap();
+        until(||batch.all_quiescent());
+        let (next,image)=version(2);
+        assert_eq!(batch.upgrade_all_mir(next,image).unwrap().len(),2);
+        assert_eq!(batch.completed(),2);
+        assert_eq!(batch.rollback_all(),Ok(2));
+        assert_eq!(batch.completed(),0);
+        for (actor,value) in [(&first,11),(&second,22)]{
+            assert_eq!(actor.current_code_image().version,1);
+            let (revision,state)=actor.store().snapshot();
+            assert_eq!(revision,3);
+            assert_eq!(old.contract().read_state_field(&state,1).unwrap(),
+                Value::U64(value));
+            assert!(actor.actor().is_paused());
+        }
+        assert_eq!(batch.cancel(),Ok(2));
+        assert_eq!(first.try_call(7,vec![Value::U64(31)]).unwrap()
+            .recv_timeout(Duration::from_secs(5)).unwrap(),
+            Ok(WireValue::U64(31)));
+        vm.shutdown();
+    }
+    #[test]
+    fn group_rollback_detects_outside_store_mutation_and_retains_pauses(){
+        let mut vm=Vm::new(1,1).unwrap();
+        let (old,image)=version(1);
+        let actor=CooperativeVmActor::spawn(
+            &vm,4,Arc::clone(&old),image,
+            old.contract().state_initial.clone(),1
+        ).unwrap();
+        let mut batch=PausedCooperativeUpgradeBatch::acquire(&[&actor])
+            .unwrap();
+        until(||batch.all_quiescent());
+        let (next,image)=version(2);
+        assert_eq!(batch.upgrade_all_mir(
+            Arc::clone(&next),image
+        ).unwrap().len(),1);
+        let (third,image3)=version(3);
+        actor.store().upgrade_additive(&next,&third,image3).unwrap();
+        assert!(matches!(batch.rollback_all(),
+            Err(CooperativeBatchError::RollbackConflict{remaining:1,..})
+        ));
+        assert!(actor.actor().is_paused());
+        assert_eq!(batch.completed(),1);
+        drop(batch);
+        vm.shutdown();
+    }
+
+    #[test]
     fn group_rejects_resume_before_every_actor_has_migrated(){
         let mut vm=Vm::new(1,1).unwrap();
         let (old,image)=version(1);
