@@ -989,6 +989,33 @@ mod stackless_build_tests{
   path
  }
  #[test]
+ fn stackless_compiler_artifacts_reproduce_exact_typed_actor_metadata(){
+  let source=r#"actor Counter {
+   state { @id(1) count:u64=0 }
+   on @id(7) Put(next:u64)->u64 {
+    state.count=next;
+    return state.count;
+   }
+  }"#;
+  let ast=parse(source).unwrap();
+  let (contract,files)=stackless_artifacts(&ast,"Counter",1).unwrap();
+  let get=|name:&str|files.iter()
+   .find(|(filename,_)|filename==name).unwrap().1.clone();
+  assert_eq!(get("actor-type-directory.bin"),contract.directory);
+  assert_eq!(get("initial-state.bin"),
+   contract.initial_state_bytes().unwrap());
+  assert_eq!(get("message-catalog.bin"),
+   contract.catalog_bytes().unwrap());
+  let description=String::from_utf8(
+   get("native-frame-layout.txt")
+  ).unwrap();
+  assert!(description.contains("handler=7"));
+  assert!(description.contains("frame_abi=ptr_frame_ptr_u32_fuel"));
+  let (again,second)=stackless_artifacts(&ast,"Counter",1).unwrap();
+  assert_eq!(contract.directory_hash,again.directory_hash);
+  assert_eq!(files,second);
+ }
+ #[test]
  fn stackless_build_collects_handlers_in_numeric_id_order(){
   let root=scratch();
   fs::write(root.join("handler-22.ll"),b"define i32 @a(){ret i32 0}").unwrap();
