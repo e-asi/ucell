@@ -159,6 +159,14 @@
 - 新增确定性注入第二个 Actor 提交失败的回归测试，验证第一位 Actor 已切换后自动恢复旧镜像、旧 Handler 和旧状态，revision 继续单调递增；补充原生库缺失、指纹错误在首个提交前被拒绝，以及模拟已安装 native 绑定后恢复原 MIR Handler 的测试源码。同步修正已有测试中旧 ActorPlan/Schema 与新 CodeImage 版本不匹配的问题。
 - **认证边界**：这些 `unsafe` API **不会替上层验证发布签名、完整 DLL/SO 依赖树以及函数指针实际 ABI**。原生装载的阳性端到端用例尚未运行；Cargo 编译、单元测试及性能验收依照开发阶段约定暂缓。
 
+## 2026-11-06 Stackless Actor 原生编译和 ARB 签名流水线（SRC）
+
+- `ucellc actor-stackless-llvm-build INPUT.cer ACTOR VERSION OUT_DIR`：复用原有 recursive Actor lowering + 每个 Handler 的 LLVM stackless IR 生成，按数字 Handler ID 稳定排序后通过 Clang `-shared -O2`（非 Windows 加 `-fPIC`）直接链接一个平台相关动态库 `actor-stackless.dll/.so/.dylib`。每个 release 输出目录必须是新目录，不能覆盖以前已经发布的 CodeImage。生成的帧头、寄存器布局和 Actor 类型目录继续随产物保留。构建依赖用户环境提供 clang；当前未执行。
+- `ucellc actor-arb-sign INPUT.cer ACTOR VERSION stackless PROJECT_DIR NATIVE_FILE TARGET KEY_ID PRIVATE_KEY_FILE COUNTER OUTPUT.arb`：新增 stackless profile；签名前**重新从相同 .cer 源码编译** ActorTypeContract、Handler 帧清单、初始状态、消息目录与类型目录，并与生成目录内的实际字节逐一核对。复用原有 Ed25519 ARB 签名，不另造容器格式。
+- `ucellc-packager` 将 `native-frame-layout.txt`、`actor-type-directory.bin`、`actor-type-directory.sha256` 成对收纳为已签名元数据，强制目录 SHA-256 与文件内容一致；文件夹中缺失配套文件、文件被改写、类型清单与重新编译结果不一致均拒绝签名。ARB 同时签署原生动态库字节。
+- 测试源码新增按数字 Handler ID 收集 LLVM 文件、拒绝空文件及超限 IR、签名后检查元数据条目、改写帧布局后拒绝源对照、篡改目录哈希后拒绝打包。
+- **限制**：这些步骤并不自动完成 release manager 对 ARB 的信任根验证、全动态依赖闭包安全检查或 Frame ABI 的机器码证明；真实 DLL/SO 端到端调用、跨 Windows/Linux 构建兼容以及 Cargo/Clang 验收依约暂缓。
+
 ## 约束与架构边界
 
 1. **语言核心绝不依赖 SQL / PostgreSQL / 远端数据库 / 外部权威租约。**
