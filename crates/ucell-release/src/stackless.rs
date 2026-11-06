@@ -197,6 +197,13 @@ pub unsafe fn prepare_signed_stackless(
        verified.bundle().abi_major!=1{
         return invalid("signed stackless release target or ABI mismatch");
     }
+    let expected_manifest=format!(
+        "actor={actor_name}\nversion={}\nprofile=stackless\n",
+        plan.contract().version
+    );
+    if verified.bundle().manifest.as_slice()!=expected_manifest.as_bytes(){
+        return invalid("signed stackless release profile or Actor identity mismatch");
+    }
     if !module_path.starts_with("native/")||
        ![".so",".dll",".dylib"].iter().any(|s|module_path.ends_with(s)){
         return invalid("invalid signed native module name");
@@ -295,7 +302,7 @@ mod tests{
         entries.insert("native/actor-stackless.so".into(),
             Entry{kind:1,bytes:b"not-an-executable".to_vec()});
         let bundle=Bundle{
-            manifest:b"profile=stackless".to_vec(),
+            manifest:b"actor=Counter\nversion=1\nprofile=stackless\n".to_vec(),
             target:"unit-test-target".into(),abi_major:1,entries,
         };
         let signer=SigningKey::from_bytes(&[61;32]);
