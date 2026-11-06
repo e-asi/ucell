@@ -382,6 +382,12 @@ impl CooperativeVmActor{
         Ok(Self{actor,driver})
     }
     pub fn actor(&self)->&ActorRef<VmActorCall>{&self.actor}
+    /// Observe the exact CodeImage currently used for NEW Handler turns.
+    /// The returned Arc keeps that release alive even if a later
+    /// additive upgrade changes the dispatch binding.
+    pub fn current_code_image(&self)->Arc<CodeImage>{
+        Arc::clone(&lock(&self.driver.code).image)
+    }
     /// Commit an additive state-schema and MIR Handler upgrade at an
     /// authentic, quiescent VM Actor safepoint. The token is retained by
     /// the caller: resume it ONLY after the complete cutover succeeds.
@@ -582,6 +588,8 @@ mod tests{
             Value::U64(17));
         assert_eq!(upgraded.contract().read_state_field(&migrated,2).unwrap(),
             Value::U64(99));
+        assert_eq!(bridge.current_code_image().version,2);
+        assert_eq!(bridge.current_code_image().release_id,[2;32]);
         assert!(pause.resume());
         let after=bridge.try_call(7,vec![Value::U64(25)]).unwrap();
         assert_eq!(after.recv_timeout(Duration::from_secs(5)).unwrap(),
