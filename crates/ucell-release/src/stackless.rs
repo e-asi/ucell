@@ -36,10 +36,47 @@ fn invalid<T>(reason:&'static str)->Result<T,StacklessReleaseError>{
 /// Fully checked metadata bound to the signed native image. Handles are
 /// returned only after *every* expected symbol has been resolved.
 pub struct PreparedStacklessRelease{
-    pub image:Arc<CodeImage>,
-    pub descriptors:BTreeMap<u32,NativeHandlerDescriptor>,
-    pub release_counter:u64,
-    pub key_id:String,
+    image:Arc<CodeImage>,
+    descriptors:BTreeMap<u32,NativeHandlerDescriptor>,
+    release_counter:u64,
+    key_id:String,
+}
+impl PreparedStacklessRelease{
+    pub fn image(&self)->Arc<CodeImage>{Arc::clone(&self.image)}
+    pub fn descriptor(&self,handler_id:u32)->Option<&NativeHandlerDescriptor>{
+        self.descriptors.get(&handler_id)
+    }
+    pub fn release_counter(&self)->u64{self.release_counter}
+    pub fn key_id(&self)->&str{&self.key_id}
+    /// Spawn only a Handler whose ABI and symbol were checked against
+    /// a verified ARB and whose native library is still CodeImage-pinned.
+    ///
+    /// # Safety
+    /// The operating-system dynamic loader and full native dependency
+    /// closure must be trusted. A signed release can still contain
+    /// malicious native machine code from a compromised publisher.
+    pub unsafe fn spawn_actor(
+        &self,vm:&ucell_runtime::Vm,capacity:usize,
+        plan:Arc<ActorPlan>,initial:ucell_schema::Value,
+        quantum:usize,handler_id:u32,
+    )->Result<ucell_nested_vm::vm_actor_cooperative::CooperativeVmActor,
+              StacklessSpawnError>{
+        let descriptor=self.descriptor(handler_id).ok_or(
+            StacklessSpawnError::UnknownHandler
+        )?;
+        unsafe{
+            ucell_nested_vm::vm_actor_cooperative::CooperativeVmActor::
+                spawn_manifest_native(
+                    vm,capacity,plan,Arc::clone(&self.image),
+                    initial,quantum,descriptor
+                )
+        }.map_err(StacklessSpawnError::Runtime)
+    }
+}
+#[derive(Debug)]
+pub enum StacklessSpawnError{
+    UnknownHandler,
+    Runtime(ucell_nested_vm::vm_actor_bridge::VmActorBridgeError),
 }
 fn signed_metadata<'a>(
     verified:&'a VerifiedBundle,path:&str
