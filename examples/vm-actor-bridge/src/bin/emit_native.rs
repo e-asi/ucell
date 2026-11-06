@@ -29,7 +29,7 @@ fn main(){
         bytes.iter().map(|byte|format!("{byte:02x}")).collect()
     };
     std::fs::write(&manifest,format!(
-        "handler_id={}\\ncode_version={}\\nrelease_id={}\\nstate_schema={}\\nabi_major={}\\nsymbol={}\\nframe_size={}\\nframe_fingerprint={}\\n",
+        "handler_id={}\ncode_version={}\nrelease_id={}\nstate_schema={}\nabi_major={}\nsymbol={}\nframe_size={}\nframe_fingerprint={}\n",
         desc.handler_id,desc.code_version,hex(&desc.release_id),
         desc.state_schema,desc.abi_major,desc.symbol,desc.frame_size,
         hex(&desc.frame_fingerprint),
