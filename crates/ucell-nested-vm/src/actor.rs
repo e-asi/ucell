@@ -26,6 +26,8 @@ pub struct NativeHandlerDescriptor{
  pub code_version:u64,
  pub release_id:[u8;32],
  pub state_schema:u32,
+ pub actor_type_id:u128,
+ pub handler_directory_hash:[u8;32],
  pub symbol:String,
  pub frame_fingerprint:[u8;32],
  pub frame_size:usize,
@@ -67,6 +69,8 @@ impl ActorPlan{
   Ok(NativeHandlerDescriptor{
    handler_id,code_version:image.version,
    release_id:image.release_id,state_schema:image.state_schema,
+   actor_type_id:self.contract.actor_type_id,
+   handler_directory_hash:self.contract.directory_hash,
    symbol:machine.entry_symbol,
    frame_fingerprint:machine.layout.fingerprint,
    frame_size:machine.layout.size,
