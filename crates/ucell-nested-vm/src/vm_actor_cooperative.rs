@@ -430,6 +430,10 @@ mod tests{
         variants.push(wrong);
         let mut wrong=original.clone();wrong.state_schema+=1;
         variants.push(wrong);
+        let mut wrong=original.clone();wrong.actor_type_id^=1;
+        variants.push(wrong);
+        let mut wrong=original.clone();wrong.handler_directory_hash[0]^=1;
+        variants.push(wrong);
         let mut wrong=original.clone();wrong.abi_major+=1;
         variants.push(wrong);
         let mut wrong=original.clone();wrong.symbol.push('x');
