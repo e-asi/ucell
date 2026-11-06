@@ -398,6 +398,55 @@ impl CooperativeVmActor{
     ///
     /// This first cutover supports MIR-to-MIR upgrades. Native changes
     /// additionally require release signature/symbol/ABI verification.
+    /// Pure preflight for a group release. This does not reserve the
+    /// ActorStore revision, so the actual cutover still performs the
+    /// authoritative CAS and may fail closed on concurrent mutation.
+    pub(crate) fn preflight_mir_paused(
+        &self,pause:&ActorPause<VmActorCall>,
+        next_plan:&ActorPlan,next_image:&CodeImage,
+    )->Result<(),Fault>{
+        if !pause.belongs_to(&self.actor) || !pause.is_quiescent(){
+            return Err(Fault::InvalidPlan(
+                "Actor preflight requires its own quiescent pause".into()
+            ));
+        }
+        let pending=lock(&self.driver.inner);
+        if self.driver.closing.load(Ordering::Acquire) ||
+           pending.inflight!=0 || pending.current.is_some() ||
+           !pending.queue.is_empty(){
+            return Err(Fault::InvalidPlan(
+                "Actor preflight requires no outstanding VM work".into()
+            ));
+        }
+        let binding=lock(&self.driver.code);
+        if !matches!(binding.mode,Mode::Mir) ||
+           next_image.state_schema!=next_plan.contract().version ||
+           next_image.version<=binding.image.version ||
+           next_image.release_id==binding.image.release_id{
+            return Err(Fault::InvalidPlan(
+                "Actor upgrade release identity or mode invalid".into()
+            ));
+        }
+        let (_,state,pinned)=self.driver.store.snapshot_release(
+            binding.plan.contract()
+        )?;
+        if pinned.version!=binding.image.version ||
+           pinned.release_id!=binding.image.release_id{
+            return Err(Fault::InvalidPlan(
+                "Actor state and executable CodeImage differ".into()
+            ));
+        }
+        binding.plan.contract().require_additive(next_plan.contract())
+            .map_err(|e|Fault::InvalidPlan(e.0))?;
+        binding.plan.contract().migrate_state(next_plan.contract(),&state)
+            .map_err(|e|Fault::InvalidValue(e.0))?;
+        // Repeat the safepoint observation under the VM coordination
+        // locks to reject a shutdown that started during preflight.
+        if !pause.is_quiescent(){
+            return Err(Fault::Cancelled);
+        }
+        Ok(())
+    }
     pub fn upgrade_mir_paused(
         &self,pause:&ActorPause<VmActorCall>,
         next_plan:Arc<ActorPlan>,next_image:Arc<CodeImage>,
