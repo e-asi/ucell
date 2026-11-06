@@ -401,6 +401,14 @@ impl ActorStore{
    .map_err(|e|Fault::InvalidPlan(e.0))?;
   let migrated=old.contract.migrate_state(&new.contract,&guard.state)
    .map_err(|e|Fault::InvalidValue(e.0))?;
+  // The paused group protocol must be able to reverse an upgrade
+  // without reusing the old revision. Reserve the second increment
+  // here too, so direct ActorStore callers cannot bypass preflight.
+  if guard.revision>u64::MAX-2{
+   return Err(Fault::InvalidPlan(
+    "Actor upgrade requires revision headroom for rollback".into()
+   ));
+  }
   let revision=guard.revision.checked_add(1)
    .ok_or_else(||Fault::InvalidPlan("Actor revision exhausted on upgrade".into()))?;
   guard.schema_version=new.contract.version;
