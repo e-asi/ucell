@@ -65,6 +65,15 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
     pub fn upgrade_all_mir(
         &mut self,next_plan:Arc<ActorPlan>,next_image:Arc<CodeImage>
     )->Result<Vec<(u64,WireValue)>,CooperativeBatchError>{
+        self.upgrade_all_mir_inner(next_plan,next_image,|_|Ok(()))
+    }
+    /// A private commit boundary used to exercise deterministic
+    /// mid-batch failures in tests. Production always supplies a
+    /// no-op; no untrusted callback is part of the release API.
+    fn upgrade_all_mir_inner(
+        &mut self,next_plan:Arc<ActorPlan>,next_image:Arc<CodeImage>,
+        mut before_commit:impl FnMut(usize)->Result<(),Fault>,
+    )->Result<Vec<(u64,WireValue)>,CooperativeBatchError>{
         if self.target.is_some() || self.applied!=0{
             return Err(CooperativeBatchError::AlreadyApplied);
         }
@@ -97,6 +106,11 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
         let mut updates=Vec::with_capacity(self.actors.len());
         for (index,((actor,pause),mut receipt)) in self.actors.iter()
             .zip(pauses.pauses()).zip(prepared).enumerate(){
+            if let Err(cause)=before_commit(index){
+                return Err(CooperativeBatchError::Partial{
+                    completed:self.applied,cause,
+                });
+            }
             match actor.upgrade_mir_paused(
                 pause,Arc::clone(&next_plan),Arc::clone(&next_image)
             ){
@@ -121,7 +135,15 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
     pub fn upgrade_all_mir_or_rollback(
         &mut self,next_plan:Arc<ActorPlan>,next_image:Arc<CodeImage>
     )->Result<Vec<(u64,WireValue)>,CooperativeBatchError>{
-        match self.upgrade_all_mir(next_plan,next_image){
+        self.upgrade_all_mir_or_rollback_inner(
+            next_plan,next_image,|_|Ok(())
+        )
+    }
+    fn upgrade_all_mir_or_rollback_inner(
+        &mut self,next_plan:Arc<ActorPlan>,next_image:Arc<CodeImage>,
+        before_commit:impl FnMut(usize)->Result<(),Fault>,
+    )->Result<Vec<(u64,WireValue)>,CooperativeBatchError>{
+        match self.upgrade_all_mir_inner(next_plan,next_image,before_commit){
             Ok(results)=>Ok(results),
             Err(CooperativeBatchError::Partial{completed,cause})
                 if completed>0=>{
