@@ -8,7 +8,7 @@ use std::sync::{Arc,Mutex,MutexGuard,Weak,mpsc};
 use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
 use ucell_code_lifetime::CodeImage;
 use ucell_loader::NativeCode;
-use ucell_runtime::{ActorContext,ActorDecision,ActorRef,ActorWorkGuard,SendError,Vm};
+use ucell_runtime::{ActorContext,ActorDecision,ActorPause,ActorRef,ActorWorkGuard,SendError,Vm};
 use ucell_scheduler::{Runnable,SchedulerHandle};
 use ucell_schema::Value as WireValue;
 use ucellc_mir::sum_layout::Value;
@@ -53,12 +53,15 @@ struct Inner{
     scheduled:bool,
     inflight:usize,
 }
-struct Driver{
-    scheduler:SchedulerHandle,
+struct CodeBinding{
     plan:Arc<ActorPlan>,
     image:Arc<CodeImage>,
-    store:Arc<ActorStore>,
     mode:Mode,
+}
+struct Driver{
+    scheduler:SchedulerHandle,
+    code:Mutex<CodeBinding>,
+    store:Arc<ActorStore>,
     quantum:usize,
     capacity:usize,
     actor:Mutex<Weak<ActorRef<VmActorCall>>>,
@@ -115,9 +118,10 @@ impl Driver{
         }
     }
     fn prepare(&self,queued:Queued)->Result<Active,(Queued,Fault)>{
-        let invocation=match self.mode{
+        let code=lock(&self.code);
+        let invocation=match code.mode{
             Mode::Mir=>self.store.start(
-                &self.plan,Arc::clone(&self.image),
+                &code.plan,Arc::clone(&code.image),
                 queued.call.handler_id,&queued.call.arguments,
             ).map(Invocation::Mir),
             Mode::Native{handler_id,entry}=>{
@@ -129,7 +133,7 @@ impl Driver{
                 // Safety: the caller of spawn_native must supply an
                 // authenticated function for this Handler and exact ABI.
                 unsafe{self.store.start_native(
-                    &self.plan,Arc::clone(&self.image),
+                    &code.plan,Arc::clone(&code.image),
                     handler_id,&queued.call.arguments,entry,
                 )}.map(Invocation::Native)
             }
@@ -351,7 +355,8 @@ impl CooperativeVmActor{
         ).map_err(VmActorBridgeError::Invalid)?);
         let driver=Arc::new(Driver{
             scheduler:vm.scheduler_handle(),
-            plan,image,store,mode,quantum,capacity,
+            code:Mutex::new(CodeBinding{plan,image,mode}),
+            store,quantum,capacity,
             actor:Mutex::new(Weak::new()),
             inner:Mutex::new(Inner{
                 queue:VecDeque::new(),current:None,
@@ -377,6 +382,57 @@ impl CooperativeVmActor{
         Ok(Self{actor,driver})
     }
     pub fn actor(&self)->&ActorRef<VmActorCall>{&self.actor}
+    /// Commit an additive state-schema and MIR Handler upgrade at an
+    /// authentic, quiescent VM Actor safepoint. The token is retained by
+    /// the caller: resume it ONLY after the complete cutover succeeds.
+    ///
+    /// No request admitted after the pause boundary can use the old
+    /// Handler: the serialized Driver binding and ActorStore revision
+    /// transition are both completed before the pause token resumes.
+    ///
+    /// This first cutover supports MIR-to-MIR upgrades. Native changes
+    /// additionally require release signature/symbol/ABI verification.
+    pub fn upgrade_mir_paused(
+        &self,pause:&ActorPause<VmActorCall>,
+        next_plan:Arc<ActorPlan>,next_image:Arc<CodeImage>,
+    )->Result<(u64,WireValue),Fault>{
+        if !pause.belongs_to(&self.actor)||!pause.is_quiescent(){
+            return Err(Fault::InvalidPlan(
+                "VM Actor upgrade requires its own quiescent pause".into()
+            ));
+        }
+        if self.driver.closing.load(Ordering::Acquire){
+            return Err(Fault::Cancelled);
+        }
+        // Lock order matches Driver::run preparation: queue then code.
+        // External work leases guarantee an invocation cannot remain
+        // active when the pause is truly quiescent.
+        let pending=lock(&self.driver.inner);
+        if pending.inflight!=0||pending.current.is_some()||
+           !pending.queue.is_empty(){
+            return Err(Fault::InvalidPlan(
+                "VM Actor has unfinished Handler continuations".into()
+            ));
+        }
+        let mut binding=lock(&self.driver.code);
+        if !matches!(binding.mode,Mode::Mir){
+            return Err(Fault::InvalidPlan(
+                "native Handler upgrade requires verified native binding".into()
+            ));
+        }
+        let migrated=self.driver.store.upgrade_additive(
+            &binding.plan,&next_plan,Arc::clone(&next_image)
+        )?;
+        let previous=std::mem::replace(&mut *binding,CodeBinding{
+            plan:next_plan,image:next_image,mode:Mode::Mir,
+        });
+        drop(binding);
+        drop(pending);
+        // Destructors for the retired CodeImage must never run while
+        // holding Driver queue/route locks.
+        drop(previous);
+        Ok(migrated)
+    }
     /// Close message ingress and cancel only queued, not-yet-started
     /// continuations. A Handler already executing a slice may still
     /// complete, like any ordinary VM Actor in-flight turn.
