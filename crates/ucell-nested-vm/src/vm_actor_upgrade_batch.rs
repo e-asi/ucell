@@ -109,9 +109,11 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
             return Err((CooperativeBatchError::NotQuiescent,self));
         }
         let target=self.target.expect("checked target");
-        if self.actors.iter().any(|actor|{
+        let pauses=self.pauses.as_ref().expect("pause tokens held");
+        if self.actors.iter().zip(pauses.pauses()).any(|(actor,pause)|{
             let image=actor.current_code_image();
-            (image.version,image.release_id)!=target
+            (image.version,image.release_id)!=target ||
+            !actor.verify_paused_binding(pause)
         }){
             return Err((CooperativeBatchError::NotApplied,self));
         }
@@ -263,6 +265,43 @@ mod tests{
         assert!(left.actor().is_paused());
         assert!(right.actor().is_paused());
         assert_eq!(batch.cancel().ok(),Some(2));
+        vm.shutdown();
+    }
+
+    #[test]
+    fn group_resume_rejects_external_state_code_binding_divergence(){
+        let mut vm=Vm::new(1,1).unwrap();
+        let (old,image)=version(1);
+        let actor=CooperativeVmActor::spawn(
+            &vm,4,Arc::clone(&old),image,
+            old.contract().state_initial.clone(),1,
+        ).unwrap();
+        let mut batch=PausedCooperativeUpgradeBatch::acquire(&[&actor])
+            .unwrap();
+        let (next,new_image)=version(2);
+        assert_eq!(batch.upgrade_all_mir(
+            Arc::clone(&next),Arc::clone(&new_image)
+        ).unwrap().len(),1);
+        // Simulate an out-of-band state/code writer bypassing the VM's
+        // CodeBinding lock while the Actor remains paused. The group
+        // must NOT unfreeze an ActorStore/handler release mismatch.
+        let (third,image3)=version(3);
+        assert!(actor.store().upgrade_additive(
+            &next,&third,image3
+        ).is_err(),
+            "incompatible schema change must not bypass validation");
+        // Instead force another valid forward image with same schema.
+        let newer=Arc::new(CodeImage::new(3,[3;32],2,()));
+        actor.store().upgrade_additive(
+            &next,&next,newer
+        ).unwrap();
+        let (error,held)=match batch.resume_all(){
+            Ok(_)=>panic!("divergent stored CodeImage must fail closed"),
+            Err(error)=>error,
+        };
+        assert_eq!(error,CooperativeBatchError::NotApplied);
+        assert!(actor.actor().is_paused());
+        drop(held); // requires supervised reconciliation
         vm.shutdown();
     }
 
