@@ -227,6 +227,52 @@ mod tests{
         vm.shutdown();
     }
     #[test]
+    fn reactor_deadline_sweep_resumes_exact_awaiting_source_frame(){
+        let mut vm=Vm::new(1,2).unwrap();
+        let service=VmAsyncService::attach(&vm,2).unwrap();
+        let task=service.start(code(),plan(),1,vec![],33,
+            Duration::from_millis(1)).unwrap();
+        until(||task.is_waiting()||task.is_finished());
+        let operations=OperationTable::new(4);
+        let swept=service.poll_reactor(
+            &operations,Instant::now()+Duration::from_secs(2),4
+        );
+        assert!(swept.completions.is_empty());
+        assert!(swept.expired<=1);
+        until(||task.is_finished());
+        assert!(matches!(service.take_finished(33),
+            Some(AsyncOutcome::Failed(AsyncWakeError::Deadline))));
+        assert_eq!(service.stats().registered,0);
+        vm.shutdown();
+    }
+    #[test]
+    fn wrong_effect_ticket_never_consumes_another_frame_reply(){
+        let mut vm=Vm::new(1,2).unwrap();
+        let service=VmAsyncService::attach(&vm,3).unwrap();
+        let first=service.start(code(),plan(),1,vec![],41,
+            Duration::from_secs(10)).unwrap();
+        let second=service.start(code(),plan(),2,vec![],42,
+            Duration::from_secs(10)).unwrap();
+        until(||first.is_waiting()&&second.is_waiting());
+        let first_effect=service.take_effect(41).unwrap();
+        let second_effect=service.take_effect(42).unwrap();
+        let payload=encode(&Value::I64(19)).unwrap();
+        let mut forged=first_effect;
+        forged.ticket=second_effect.ticket;
+        assert_eq!(service.try_complete_effect(&forged,payload.clone()),
+            Err((WaitError::UnknownTicket,payload.clone())));
+        // Deliver to the real source; the other task is unaffected.
+        assert_eq!(service.try_complete_effect(
+            &second_effect,payload
+        ),Ok(Wake::Scheduled));
+        until(||second.is_finished());
+        assert!(matches!(service.take_finished(42),
+            Some(AsyncOutcome::Complete(_))));
+        assert!(!first.is_finished());
+        service.cancel(41).unwrap();
+        vm.shutdown();
+    }
+    #[test]
     fn vm_shutdown_cancels_waiting_frames_and_seals_new_admission(){
         let mut vm=Vm::new(1,2).unwrap();
         let service=VmAsyncService::attach(&vm,2).unwrap();
