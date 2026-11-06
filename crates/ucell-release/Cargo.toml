@@ -27,3 +27,6 @@ ucell-timer = { path = "../ucell-timer" }
 ucell-net = { path = "../ucell-net" }
 sha2 = "0.10"
 ucell-nested-vm = { path = "../ucell-nested-vm" }
+
+[dev-dependencies]
+ucellc-parser = { path = "../ucellc-parser" }
