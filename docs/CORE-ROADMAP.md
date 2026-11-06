@@ -116,6 +116,14 @@
 - `examples/vm-actor-bridge/src/bin/emit_native.rs` 现额外输出 `.handler.txt` 描述符，每字段一行，明确标识 **UNSIGNED** 示例数据；后续验收可用它与 DLL/SO 符号表、发布清单核对。
 - 已新增错误 release ID/version、Schema、帧大小/指纹、ABI major、符号的拒绝测试源码；尚未执行 Cargo、LLVM verifier、签名认证或原生库集成测试。
 
+## 2026-11-06 协作式 VM Actor 实际在线热切换（SRC）
+
+- `CooperativeVmActor::upgrade_mir_paused` 将原先独立的 `ActorStore::upgrade_additive` 接入真实协作式 Actor 执行器：检查暂停令牌属于正确 Actor 且达到真正 quiescent，确认内部没有待提交续体/队列，再在同一个执行器代码绑定锁下迁移状态并切换后续 Handler 的 `ActorPlan` 与 `CodeImage`。必须由调用方成功升级后显式 `pause.resume()`，失败保持暂停，可重新审查或取消。
+- `Driver` 的执行版本由固定不可变字段转成 `Mutex<CodeBinding>`；每个新 Handler 续体读取同一组 plan/image/mode。版本切换时与旧执行器 prepare 采用一致锁序（内部 queue → code binding → ActorStore），避免把新 Schema 状态与旧的 Handler 配对。旧 CodeImage Arc 在内部锁释放之后销毁，便于安全执行资源清理。
+- 初步热切换只支持 **MIR→MIR**；Native Handler 的热切换仍必须先完成新发布的签名、符号、ABI、frame fingerprint 与运行期绑定校验，不允许悄然退回或把旧 native 函数指针延续到新 CodeImage。新 `current_code_image()` 只读接口可返回当前发行版本的强引用 pin。
+- 增加从版本 1 的 Counter 执行 → quiescent → 新增字段并迁移 → 更换版本 2 的 Handler → 恢复同一 Actor 接收消息 → 校验新版回复及状态的源码回归；额外覆盖其他 Actor 的错误暂停令牌、版本回退被拒且不改变旧状态。
+- **待继续**：VM 原生 Handler 经认证后的原子版本切换、batch 原子回滚、原生进程内调用的 end-to-end 验收与 async/await 完整化。全部仍是源码实现，尚未进行 Cargo 编译/单测。
+
 ## 约束与架构边界
 
 1. **语言核心绝不依赖 SQL / PostgreSQL / 远端数据库 / 外部权威租约。**
