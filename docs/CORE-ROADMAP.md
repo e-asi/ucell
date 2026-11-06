@@ -188,6 +188,7 @@
 - 在整个暂停批次中，原生升级沿用完整的 ABI、符号、Schema、CodeImage 和发行身份预检；在部分提交失败后尝试逆序恢复旧 MIR 状态与执行入口。只要回滚发生冲突，就保留整个批次的暂停令牌，不自动开放邮箱。
 - `prepare_signed_stackless` 新增拒绝 `code_version=0` 与 `release_counter=0`，避免不具备正向发布身份的原生 CodeImage 进入动态加载。旧 Actor 的单调版本比较依然由 `CooperativeVmActor` 升级预检/ActorStore 最终 CAS 维护。
 - 新增经过验签发布对象封装后仍拒绝未知 Handler 的负向测试；断言原 Actor CodeImage、状态 revision 不变化且可取消整组暂停。
+- 新增 `examples/vm-actor-bridge/src/bin/signed_stackless.rs`：明确读取用户提供的 **32 字节 Ed25519 公钥**、签名 ARB、目标平台与本地 `.cer`，在受保护的 `ImageCache` 中验证装载，然后利用 `PreparedStacklessRelease::spawn_actor` 在 VM 上执行示例 `Counter.Put(u64)`。示例不内置私钥或测试用公钥。后续可用 `cargo run -p ucell-vm-actor-bridge-demo --bin signed_stackless -- SOURCE.cer Counter VERSION RELEASE.arb PUBKEY_RAW_32 KEY_ID TARGET native/actor-stackless.so CACHE_DIR 7` 进行端到端验收（目前没有执行）。
 - **重要限制**：本轮仍是源码开发，尚未运行 Cargo 编译、单元测试或实际原生 SO/DLL 端到端验收。实际运维调用仍需保证 Ed25519 信任根、目标平台、最低 release counter、所有动态依赖的可信来源及受保护加载路径。该机制是进程内分组协调，并非跨节点原子事务。
 
 ## 约束与架构边界
