@@ -304,6 +304,9 @@ pub unsafe fn prepare_signed_stackless(
             return invalid("signed Actor metadata differs from MIR");
         }
     }
+    if code_version==0 || verified.release_counter()==0{
+        return invalid("signed stackless release version or counter must be positive");
+    }
     let provisional=CodeImage::new(
         code_version,verified.release_id(),plan.contract().version,()
     );
