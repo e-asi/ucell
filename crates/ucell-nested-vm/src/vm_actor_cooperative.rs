@@ -388,6 +388,30 @@ impl CooperativeVmActor{
     pub fn current_code_image(&self)->Arc<CodeImage>{
         Arc::clone(&lock(&self.driver.code).image)
     }
+    /// Final process-local group release check. The ActorStore's actual
+    /// pinned image must be the SAME Arc as the cooperative executable
+    /// binding. A revisioned state publication cannot silently substitute
+    /// a different release while the Actor remains frozen.
+    pub(crate) fn verify_paused_binding(
+        &self,pause:&ActorPause<VmActorCall>
+    )->bool{
+        if !pause.belongs_to(&self.actor)||!pause.is_quiescent(){
+            return false;
+        }
+        let queue=lock(&self.driver.inner);
+        if self.driver.closing.load(Ordering::Acquire) ||
+           queue.inflight!=0 || queue.current.is_some() ||
+           !queue.queue.is_empty(){
+            return false;
+        }
+        let binding=lock(&self.driver.code);
+        let pinned=self.driver.store.snapshot_release(
+            binding.plan.contract()
+        );
+        let valid=matches!(pinned,Ok((_,_,ref image))
+            if Arc::ptr_eq(image,&binding.image));
+        valid && pause.is_quiescent()
+    }
     /// Commit an additive state-schema and MIR Handler upgrade at an
     /// authentic, quiescent VM Actor safepoint. The token is retained by
     /// the caller: resume it ONLY after the complete cutover succeeds.
