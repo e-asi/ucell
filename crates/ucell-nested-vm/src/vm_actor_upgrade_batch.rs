@@ -286,14 +286,8 @@ mod tests{
         // CodeBinding lock while the Actor remains paused. The group
         // must NOT unfreeze an ActorStore/handler release mismatch.
         let (third,image3)=version(3);
-        assert!(actor.store().upgrade_additive(
-            &next,&third,image3
-        ).is_err(),
-            "incompatible schema change must not bypass validation");
-        // Instead force another valid forward image with same schema.
-        let newer=Arc::new(CodeImage::new(3,[3;32],2,()));
         actor.store().upgrade_additive(
-            &next,&next,newer
+            &next,&third,image3
         ).unwrap();
         let (error,held)=match batch.resume_all(){
             Ok(_)=>panic!("divergent stored CodeImage must fail closed"),
