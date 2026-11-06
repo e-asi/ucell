@@ -7,7 +7,8 @@ use std::sync::{Arc,Mutex,MutexGuard,Weak};
 use std::time::{Duration,Instant};
 use ucell_io::{OpToken,OperationTable};
 use ucell_code_lifetime::CodeImage;
-use ucell_runtime::{Vm,RuntimeError};
+use ucell_runtime::{Vm,RuntimeError,ExternalWorkError};
+use crate::vm_actor_cooperative::CooperativeVmActor;
 use ucell_schema::Value;
 use ucellc_continuation::ContinuationPlan;
 use crate::async_wake::{AsyncWakeTask,AsyncWakeError,AsyncOutcome,PendingEffect};
@@ -20,10 +21,17 @@ fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
 pub enum VmAsyncError{
     InvalidCapacity,Closed,Full,DuplicateNamespace,UnknownNamespace,
     Registry(WaitError),Runtime(RuntimeError),Task(AsyncWakeError),
+    Actor(ExternalWorkError),WrongCodeImage,
+}
+struct TaskEntry{
+    task:Arc<AsyncWakeTask>,
+    // Keep the Actor pause barrier closed for the entire await lifetime.
+    // The guard must be released only after terminal result or VM close.
+    actor_lease:Option<ucell_runtime::ActorWorkGuard<crate::vm_actor_bridge::VmActorCall>>,
 }
 struct State{
     closed:bool,
-    tasks:HashMap<u64,Arc<AsyncWakeTask>>,
+    tasks:HashMap<u64,TaskEntry>,
     highest_namespace:u64,
 }
 struct Owner{
@@ -37,7 +45,8 @@ impl Owner{
             let mut state=lock(&self.state);
             if state.closed{return 0;}
             state.closed=true;
-            state.tasks.values().cloned().collect::<Vec<_>>()
+            state.tasks.values().map(|entry|Arc::clone(&entry.task))
+                .collect::<Vec<_>>()
         };
         // VM shutdown may stop Scheduler before a queued cancellation
         // slice runs. Complete waiting frames synchronously so their
@@ -105,7 +114,7 @@ impl VmAsyncService{
     )->Result<Wake,(WaitError,Vec<u8>)>{
         let namespace=(effect.correlation_id>>64) as u64;
         let registered=lock(&self.owner.state).tasks.get(&namespace)
-            .is_some_and(|task|task.current_ticket()==Some(effect.ticket));
+            .is_some_and(|entry|entry.task.current_ticket()==Some(effect.ticket));
         if !registered{
             return Err((WaitError::UnknownTicket,bytes));
         }
@@ -139,7 +148,9 @@ impl VmAsyncService{
         ).map_err(VmAsyncError::Task)?;
         // Publish the exact task before Scheduler can run its first
         // slice. Shutdown must not miss a newly admitted task.
-        state.tasks.insert(namespace,Arc::clone(&task));
+        state.tasks.insert(namespace,TaskEntry{
+            task:Arc::clone(&task),actor_lease:None,
+        });
         state.highest_namespace=namespace;
         if let Err(error)=task.start(){
             state.tasks.remove(&namespace);
@@ -147,12 +158,53 @@ impl VmAsyncService{
         }
         Ok(task)
     }
+    /// Start a source-level await that belongs to a cooperative Actor.
+    /// An external-work guard prevents the Actor from reaching a hot
+    /// update safepoint while the original Frame is suspended.
+    ///
+    /// Admission obtains the lease FIRST, then captures the exact
+    /// CodeImage; a concurrent pause cannot switch code between those
+    /// two operations. The caller must not pass a separately constructed
+    /// or unsigned CodeImage.
+    pub fn start_for_actor(
+        &self,actor:&CooperativeVmActor,plan:Arc<ContinuationPlan>,
+        instance:u32,parameters:Vec<Value>,namespace:u64,
+        timeout:Duration,
+    )->Result<Arc<AsyncWakeTask>,VmAsyncError>{
+        let lease=actor.actor().try_begin_external_work()
+            .map_err(VmAsyncError::Actor)?;
+        let code=actor.current_code_image();
+        let mut state=lock(&self.owner.state);
+        if state.closed{return Err(VmAsyncError::Closed);}
+        if namespace!=0 && namespace<=state.highest_namespace{
+            return Err(VmAsyncError::DuplicateNamespace);
+        }
+        if state.tasks.len()>=self.owner.capacity{
+            return Err(VmAsyncError::Full);
+        }
+        let task=AsyncWakeTask::new(
+            &self.owner.waits,code,plan,instance,parameters,
+            namespace,timeout
+        ).map_err(VmAsyncError::Task)?;
+        state.tasks.insert(namespace,TaskEntry{
+            task:Arc::clone(&task),actor_lease:Some(lease),
+        });
+        state.highest_namespace=namespace;
+        if let Err(error)=task.start(){
+            let removed=state.tasks.remove(&namespace);
+            drop(state);
+            drop(removed); // release Actor work after unlocking state
+            return Err(VmAsyncError::Task(error));
+        }
+        Ok(task)
+    }
     pub fn take_effect(&self,namespace:u64)->Option<PendingEffect>{
         let task=lock(&self.owner.state).tasks.get(&namespace).cloned();
-        task.and_then(|task|task.take_effect())
+        task.and_then(|entry|entry.task.take_effect())
     }
     pub fn cancel(&self,namespace:u64)->Result<(),VmAsyncError>{
-        let task=lock(&self.owner.state).tasks.get(&namespace).cloned()
+        let task=lock(&self.owner.state).tasks.get(&namespace)
+            .map(|entry|Arc::clone(&entry.task))
             .ok_or(VmAsyncError::UnknownNamespace)?;
         task.cancel();
         Ok(())
@@ -163,14 +215,18 @@ impl VmAsyncService{
         let task={
             let mut state=lock(&self.owner.state);
             let task=state.tasks.get(&namespace)?;
-            if !task.is_finished(){return None;}
+            if !task.task.is_finished(){return None;}
             state.tasks.remove(&namespace)?
         };
-        task.take_result()
+        let outcome=task.task.take_result();
+        // Drop the ActorWorkGuard OUTSIDE the service state lock:
+        // releasing a guard may publish Actor exit notifications.
+        drop(task);
+        outcome
     }
     pub fn finish_ticket(&self,namespace:u64)->Option<WaitTicket>{
         lock(&self.owner.state).tasks.get(&namespace)
-            .and_then(|task|task.current_ticket())
+            .and_then(|entry|entry.task.current_ticket())
     }
     /// Closing the service requests cancellation but never claims that
     /// an already submitted external RPC has been rolled back.
