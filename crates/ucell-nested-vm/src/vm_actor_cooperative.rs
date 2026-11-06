@@ -728,6 +728,18 @@ mod tests{
         (Arc::new(ActorPlan::compile(&program,"Counter",1).unwrap()),
          Arc::new(CodeImage::new(1,[1;32],1,())))
     }
+    fn next_compatible_plan()->Arc<ActorPlan>{
+        let updated=parse(r#"
+            actor Counter{
+                state{@id(1) count:u64=0}
+                on @id(7) Put(next:u64)->u64{
+                    state.count=next;
+                    return state.count;
+                }
+            }
+        "#).unwrap();
+        Arc::new(ActorPlan::compile(&updated,"Counter",2).unwrap())
+    }
     #[test]
     fn manifest_native_rejects_release_fingerprint_and_abi_mismatches(){
         let vm=Vm::new(1,1).unwrap();
@@ -820,9 +832,10 @@ mod tests{
         let pause=bridge.actor().request_pause_after_drain().unwrap();
         assert!(pause.is_quiescent());
         let mut receipt=bridge.prepare_mir_rollback(&pause).unwrap();
-        let next_image=Arc::new(CodeImage::new(2,[2;32],1,()));
+        let next_plan=next_compatible_plan();
+        let next_image=Arc::new(CodeImage::new(2,[2;32],2,()));
         let (revision,_)=bridge.switch_paused(
-            &pause,Arc::clone(&plan),Arc::clone(&next_image),
+            &pause,next_plan,Arc::clone(&next_image),
             Mode::Native{handler_id:7,entry:rollback_binding_stub},true
         ).unwrap();
         receipt.mark_installed(next_image,revision);
@@ -925,17 +938,18 @@ mod tests{
         let lease=bridge.actor().try_begin_external_work().unwrap();
         let pause=bridge.actor().request_pause_after_drain().unwrap();
         assert!(!pause.is_quiescent());
-        let next_image=Arc::new(CodeImage::new(2,[2;32],1,()));
+        let upgraded=next_compatible_plan();
+        let next_image=Arc::new(CodeImage::new(2,[2;32],2,()));
         assert!(bridge.upgrade_mir_paused(
-            &pause,Arc::clone(&plan),next_image
+            &pause,Arc::clone(&upgraded),next_image
         ).is_err());
         assert_eq!(bridge.current_code_image().version,1);
         assert_eq!(bridge.store().snapshot().0,0);
         drop(lease);
         assert!(pause.is_quiescent());
-        let next_image=Arc::new(CodeImage::new(2,[2;32],1,()));
+        let next_image=Arc::new(CodeImage::new(2,[2;32],2,()));
         assert!(bridge.upgrade_mir_paused(
-            &pause,Arc::clone(&plan),next_image
+            &pause,upgraded,next_image
         ).is_ok());
         assert_eq!(bridge.store().snapshot().0,1);
         assert!(pause.resume());
