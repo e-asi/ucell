@@ -38,6 +38,11 @@ struct Shared{
 #[derive(Clone)]
 pub struct SchedulerHandle{shared:Arc<Shared>}
 impl SchedulerHandle{
+ /// Scheduler identity is the shared scheduling domain, not the number
+ /// of worker threads or an Actor ID (which can overlap across VMs).
+ pub fn same_scheduler(&self,other:&SchedulerHandle)->bool{
+  Arc::ptr_eq(&self.shared,&other.shared)
+ }
  /// Admission is not a durability guarantee. Shutdown may drop queued work.
  pub fn enqueue(&self,job:Job)->bool{
   let admission=lock(&self.shared.admission);
