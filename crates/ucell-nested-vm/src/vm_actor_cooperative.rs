@@ -400,6 +400,11 @@ impl CooperativeVmActor{
         Ok(Self{actor,driver})
     }
     pub fn actor(&self)->&ActorRef<VmActorCall>{&self.actor}
+    /// Ensure an async waiter and this Actor use the SAME VM Scheduler.
+    /// Actor IDs from two VMs are not globally unique.
+    pub(crate) fn uses_scheduler(&self,handle:&SchedulerHandle)->bool{
+        self.driver.scheduler.same_scheduler(handle)
+    }
     /// Observe the exact CodeImage currently used for NEW Handler turns.
     /// The returned Arc keeps that release alive even if a later
     /// additive upgrade changes the dispatch binding.
