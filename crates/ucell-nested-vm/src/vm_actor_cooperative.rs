@@ -486,8 +486,10 @@ impl CooperativeVmActor{
             return Err(Fault::InvalidPlan("Actor rollback has active work".into()));
         }
         let mut binding=lock(&self.driver.code);
-        if !matches!(binding.mode,Mode::Mir) ||
-           !Arc::ptr_eq(&binding.image,&receipt.installed_image){
+        // The installed release may be MIR or native; what matters
+        // for a safe reversal is the EXACT installed CodeImage Arc,
+        // its revision and the original, verified MIR receipt.
+        if !Arc::ptr_eq(&binding.image,&receipt.installed_image){
             return Err(Fault::InvalidPlan("Actor rollback installed image changed".into()));
         }
         if !pause.is_quiescent(){
@@ -571,6 +573,36 @@ impl CooperativeVmActor{
         if !pause.is_quiescent(){
             return Err(Fault::Cancelled);
         }
+        Ok(())
+    }
+    /// Prepare a MIR-to-native group cutover without modifying state.
+    /// Caller must authenticate the complete native release and the
+    /// signed descriptor; this checks its identity and resolves its
+    /// symbol before any Actor in the group can be switched.
+    ///
+    /// # Safety
+    /// Native library and its transitive dependencies MUST already be
+    /// authenticated and immutable. Symbol lookup is not a C ABI proof.
+    pub(crate) unsafe fn preflight_native_manifest_paused(
+        &self,pause:&ActorPause<VmActorCall>,
+        next_plan:&ActorPlan,next_image:&CodeImage,
+        signed:&NativeHandlerDescriptor,
+    )->Result<(),Fault>{
+        self.preflight_mir_paused(pause,next_plan,next_image)?;
+        let descriptor=next_plan.native_descriptor(signed.handler_id,next_image)?;
+        if *signed!=descriptor{
+            return Err(Fault::InvalidPlan(
+                "native group manifest differs from typed release".into()
+            ));
+        }
+        let library=next_image.resource::<NativeCode>().ok_or_else(||
+            Fault::InvalidPlan("native group target has no library".into())
+        )?;
+        let _entry=unsafe{library.resolve_stackless_entry(
+            &descriptor.symbol
+        )}.map_err(|e|Fault::InvalidPlan(
+            format!("native group entrypoint missing: {e:?}")
+        ))?;
         Ok(())
     }
     pub fn upgrade_mir_paused(
