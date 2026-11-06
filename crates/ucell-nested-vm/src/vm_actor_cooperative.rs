@@ -402,6 +402,43 @@ impl CooperativeVmActor{
         &self,pause:&ActorPause<VmActorCall>,
         next_plan:Arc<ActorPlan>,next_image:Arc<CodeImage>,
     )->Result<(u64,WireValue),Fault>{
+        self.switch_paused(pause,next_plan,next_image,Mode::Mir,false)
+    }
+    /// Perform a fully prepared native Handler cutover while admission
+    /// remains paused. The descriptor MUST originate in the authenticated
+    /// signed release; this method cannot verify the signature by itself.
+    /// All symbol/ABI checks precede the state migration, so failure
+    /// leaves the original Handler and ActorStore unchanged.
+    ///
+    /// # Safety
+    /// NativeCode and its dependencies must be trusted, immutable and
+    /// authenticated. An exported symbol is not proof of machine-code ABI.
+    pub unsafe fn upgrade_native_manifest_paused(
+        &self,pause:&ActorPause<VmActorCall>,
+        next_plan:Arc<ActorPlan>,next_image:Arc<CodeImage>,
+        signed:&NativeHandlerDescriptor,
+    )->Result<(u64,WireValue),Fault>{
+        let expected=next_plan.native_descriptor(signed.handler_id,&next_image)?;
+        if *signed!=expected{
+            return Err(Fault::InvalidPlan(
+                "native upgrade manifest differs from next Actor release".into()
+            ));
+        }
+        let native=next_image.resource::<NativeCode>().ok_or_else(||
+            Fault::InvalidPlan("native upgrade CodeImage has no library".into())
+        )?;
+        let entry=unsafe{native.resolve_stackless_entry(&expected.symbol)}
+            .map_err(|error|Fault::InvalidPlan(format!(
+                "native upgrade symbol resolution failed: {error:?}"
+            )))?;
+        self.switch_paused(pause,next_plan,next_image,
+            Mode::Native{handler_id:signed.handler_id,entry},true)
+    }
+    fn switch_paused(
+        &self,pause:&ActorPause<VmActorCall>,
+        next_plan:Arc<ActorPlan>,next_image:Arc<CodeImage>,
+        next_mode:Mode,native_verified:bool,
+    )->Result<(u64,WireValue),Fault>{
         if !pause.belongs_to(&self.actor)||!pause.is_quiescent(){
             return Err(Fault::InvalidPlan(
                 "VM Actor upgrade requires its own quiescent pause".into()
@@ -421,7 +458,7 @@ impl CooperativeVmActor{
             ));
         }
         let mut binding=lock(&self.driver.code);
-        if !matches!(binding.mode,Mode::Mir){
+        if !native_verified && !matches!(binding.mode,Mode::Mir){
             return Err(Fault::InvalidPlan(
                 "native Handler upgrade requires verified native binding".into()
             ));
@@ -430,7 +467,7 @@ impl CooperativeVmActor{
             &binding.plan,&next_plan,Arc::clone(&next_image)
         )?;
         let previous=std::mem::replace(&mut *binding,CodeBinding{
-            plan:next_plan,image:next_image,mode:Mode::Mir,
+            plan:next_plan,image:next_image,mode:next_mode,
         });
         drop(binding);
         drop(pending);
@@ -552,6 +589,35 @@ mod tests{
         assert!(matches!(failure,Err(VmActorBridgeError::Invalid(_))));
     }
 
+    #[test]
+    fn native_upgrade_rejects_unbound_descriptor_without_touching_actor(){
+        let mut vm=Vm::new(1,1).unwrap();
+        let (plan,image)=sample();
+        let actor=CooperativeVmActor::spawn(&vm,4,Arc::clone(&plan),
+            image,plan.contract().state_initial.clone(),1).unwrap();
+        let next_image=Arc::new(CodeImage::new(2,[2;32],1,()));
+        let descriptor=plan.native_descriptor(7,&next_image).unwrap();
+        let mut invalid=descriptor.clone();
+        invalid.frame_fingerprint[0]^=1;
+        let pause=actor.actor().request_pause_after_drain().unwrap();
+        assert!(pause.is_quiescent());
+        // Safety: a wrong descriptor is refused before native lookup.
+        let outcome=unsafe{actor.upgrade_native_manifest_paused(
+            &pause,Arc::clone(&plan),Arc::clone(&next_image),&invalid
+        )};
+        assert!(matches!(outcome,Err(Fault::InvalidPlan(_))));
+        assert_eq!(actor.current_code_image().version,1);
+        assert_eq!(actor.store().snapshot().0,0);
+        // Even a matching descriptor cannot make an image lacking the
+        // authenticated native library load an arbitrary entry pointer.
+        let outcome=unsafe{actor.upgrade_native_manifest_paused(
+            &pause,Arc::clone(&plan),next_image,&descriptor
+        )};
+        assert!(matches!(outcome,Err(Fault::InvalidPlan(_))));
+        assert_eq!(actor.current_code_image().version,1);
+        assert!(pause.resume());
+        vm.shutdown();
+    }
     #[test]
     fn paused_actor_migrates_state_and_dispatches_next_message_on_new_code(){
         let mut vm=Vm::new(2,1).unwrap();
