@@ -29,9 +29,10 @@ fn main(){
         bytes.iter().map(|byte|format!("{byte:02x}")).collect()
     };
     std::fs::write(&manifest,format!(
-        "handler_id={}\ncode_version={}\nrelease_id={}\nstate_schema={}\nabi_major={}\nsymbol={}\nframe_size={}\nframe_fingerprint={}\n",
+        "handler_id={}\ncode_version={}\nrelease_id={}\nstate_schema={}\nactor_type_id={}\nhandler_directory_hash={}\nabi_major={}\nsymbol={}\nframe_size={}\nframe_fingerprint={}\n",
         desc.handler_id,desc.code_version,hex(&desc.release_id),
-        desc.state_schema,desc.abi_major,desc.symbol,desc.frame_size,
+        desc.state_schema,desc.actor_type_id,
+        hex(&desc.handler_directory_hash),desc.abi_major,desc.symbol,desc.frame_size,
         hex(&desc.frame_fingerprint),
     )).expect("descriptor output path writable");
     println!("LLVM IR: {}",output.display());
