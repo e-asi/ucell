@@ -406,6 +406,73 @@ mod tests{
         vm.shutdown();
     }
     #[test]
+    fn native_group_preflight_rejects_missing_library_before_any_cutover(){
+        let mut vm=Vm::new(2,1).unwrap();
+        let (old,image)=version(1);
+        let first=CooperativeVmActor::spawn(
+            &vm,4,Arc::clone(&old),Arc::clone(&image),
+            old.contract().state_initial.clone(),1
+        ).unwrap();
+        let second=CooperativeVmActor::spawn(
+            &vm,4,Arc::clone(&old),image,
+            old.contract().state_initial.clone(),1
+        ).unwrap();
+        let mut batch=PausedCooperativeUpgradeBatch::acquire(
+            &[&first,&second]
+        ).unwrap();
+        until(||batch.all_quiescent());
+        let (plan,next_image)=version(2);
+        let descriptor=plan.native_descriptor(7,&next_image).unwrap();
+        // Safety: the test image contains no NativeCode, so the
+        // preflight fails before any native pointer can be invoked.
+        let result=unsafe{batch.upgrade_all_native_manifest_or_rollback(
+            plan,next_image,&descriptor
+        )};
+        assert!(matches!(
+            result,Err(CooperativeBatchError::Partial{
+                completed:0,cause:Fault::InvalidPlan(_)
+            })
+        ));
+        assert_eq!(batch.completed(),0);
+        for actor in [&first,&second]{
+            assert!(actor.actor().is_paused());
+            assert_eq!(actor.current_code_image().version,1);
+            assert_eq!(actor.store().snapshot().0,0);
+        }
+        assert_eq!(batch.cancel(),Ok(2));
+        vm.shutdown();
+    }
+    #[test]
+    fn native_group_rejects_tampered_release_descriptor_before_symbol_lookup(){
+        let mut vm=Vm::new(1,1).unwrap();
+        let (old,image)=version(1);
+        let actor=CooperativeVmActor::spawn(
+            &vm,4,Arc::clone(&old),image,
+            old.contract().state_initial.clone(),1
+        ).unwrap();
+        let mut batch=PausedCooperativeUpgradeBatch::acquire(
+            &[&actor]
+        ).unwrap();
+        until(||batch.all_quiescent());
+        let (plan,next_image)=version(2);
+        let mut descriptor=plan.native_descriptor(7,&next_image).unwrap();
+        descriptor.frame_fingerprint[0]^=0x80;
+        // Safety: tampering is detected before any library access.
+        let result=unsafe{batch.upgrade_all_native_manifest(
+            plan,next_image,&descriptor
+        )};
+        assert!(matches!(
+            result,Err(CooperativeBatchError::Partial{
+                completed:0,cause:Fault::InvalidPlan(_)
+            })
+        ));
+        assert_eq!(actor.current_code_image().version,1);
+        assert_eq!(batch.completed(),0);
+        assert_eq!(batch.cancel(),Ok(1));
+        vm.shutdown();
+    }
+
+    #[test]
     fn mid_batch_failure_auto_reverts_prior_actor_and_keeps_group_paused(){
         let mut vm=Vm::new(2,1).unwrap();
         let (old,image)=version(1);
