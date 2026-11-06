@@ -8,6 +8,7 @@ use std::time::{Duration,Instant};
 use ucell_io::{OpToken,OperationTable};
 use ucell_code_lifetime::CodeImage;
 use ucell_runtime::{Vm,RuntimeError,ExternalWorkError};
+use ucell_scheduler::SchedulerHandle;
 use crate::vm_actor_cooperative::CooperativeVmActor;
 use ucell_schema::Value;
 use ucellc_continuation::ContinuationPlan;
@@ -21,7 +22,7 @@ fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
 pub enum VmAsyncError{
     InvalidCapacity,Closed,Full,DuplicateNamespace,UnknownNamespace,
     Registry(WaitError),Runtime(RuntimeError),Task(AsyncWakeError),
-    Actor(ExternalWorkError),WrongCodeImage,
+    Actor(ExternalWorkError),WrongScheduler,
 }
 struct TaskEntry{
     task:Arc<AsyncWakeTask>,
@@ -36,6 +37,7 @@ struct State{
 }
 struct Owner{
     waits:Arc<WaitRegistry>,
+    scheduler:SchedulerHandle,
     capacity:usize,
     state:Mutex<State>,
 }
@@ -86,11 +88,12 @@ impl VmAsyncService{
         if capacity==0||capacity>65_536{
             return Err(VmAsyncError::InvalidCapacity);
         }
+        let scheduler=vm.scheduler_handle();
         let waits=Arc::new(WaitRegistry::new(
-            vm.scheduler_handle(),capacity
+            scheduler.clone(),capacity
         ).map_err(VmAsyncError::Registry)?);
         let owner=Arc::new(Owner{
-            waits,capacity,state:Mutex::new(State{
+            waits,scheduler,capacity,state:Mutex::new(State{
                 closed:false,tasks:HashMap::new(),highest_namespace:0,
             }),
         });
@@ -185,6 +188,9 @@ impl VmAsyncService{
     )->Result<Arc<AsyncWakeTask>,VmAsyncError>{
         let lease=actor.actor().try_begin_external_work()
             .map_err(VmAsyncError::Actor)?;
+        if !actor.uses_scheduler(&self.owner.scheduler){
+            return Err(VmAsyncError::WrongScheduler);
+        }
         let code=actor.current_code_image();
         let mut state=lock(&self.owner.state);
         if state.closed{return Err(VmAsyncError::Closed);}
@@ -386,6 +392,36 @@ mod tests{
         until(||pause.is_quiescent());
         assert!(pause.resume());
         vm.shutdown();
+    }
+    #[test]
+    fn actor_async_rejects_cross_vm_scheduler_before_task_registration(){
+        use crate::actor::ActorPlan;
+        use crate::vm_actor_cooperative::CooperativeVmActor;
+        let ast=parse(r#"actor Counter{
+            state{@id(1) count:u64=0}
+            on @id(7) Put(next:u64)->u64{
+                state.count=next;return state.count;
+            }
+        }"#).unwrap();
+        let plan_actor=Arc::new(ActorPlan::compile(
+            &ast,"Counter",1
+        ).unwrap());
+        let mut first_vm=Vm::new(1,2).unwrap();
+        let mut second_vm=Vm::new(1,2).unwrap();
+        let actor=CooperativeVmActor::spawn(
+            &second_vm,4,Arc::clone(&plan_actor),code(),
+            plan_actor.contract().state_initial.clone(),1
+        ).unwrap();
+        let service=VmAsyncService::attach(&first_vm,2).unwrap();
+        assert!(matches!(
+            service.start_for_actor(
+                &actor,plan(),1,vec![],77,Duration::from_secs(30)
+            ),Err(VmAsyncError::WrongScheduler)
+        ));
+        assert_eq!(service.active(),0);
+        assert_eq!(actor.actor().status().external_work,0);
+        first_vm.shutdown();
+        second_vm.shutdown();
     }
     #[test]
     fn closing_service_releases_actor_await_lease_and_keeps_cancelled_result(){
