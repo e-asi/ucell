@@ -1,0 +1,208 @@
+//! VM-owned source-level async await admission and lifecycle.
+//! Reuses Vm's scheduler and WaitRegistry, never starts a worker thread.
+//! A waiting task retains its exact CodeImage but consumes no worker.
+//! External RPC submission remains owned by the Host effect executor.
+use std::collections::HashMap;
+use std::sync::{Arc,Mutex,MutexGuard,Weak};
+use std::time::Duration;
+use ucell_code_lifetime::CodeImage;
+use ucell_runtime::{Vm,RuntimeError};
+use ucell_schema::Value;
+use ucellc_continuation::ContinuationPlan;
+use crate::async_wake::{AsyncWakeTask,AsyncWakeError,AsyncOutcome,PendingEffect};
+use crate::wait_registry::{WaitRegistry,WaitError,WaitTicket,WaitStats};
+
+fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
+    m.lock().unwrap_or_else(|p|p.into_inner())
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum VmAsyncError{
+    InvalidCapacity,Closed,Full,DuplicateNamespace,UnknownNamespace,
+    Registry(WaitError),Runtime(RuntimeError),Task(AsyncWakeError),
+}
+struct State{
+    closed:bool,
+    tasks:HashMap<u64,Arc<AsyncWakeTask>>,
+}
+struct Owner{
+    waits:Arc<WaitRegistry>,
+    capacity:usize,
+    state:Mutex<State>,
+}
+impl Owner{
+    fn close(&self)->usize{
+        let tasks={
+            let mut state=lock(&self.state);
+            if state.closed{return 0;}
+            state.closed=true;
+            state.tasks.values().cloned().collect::<Vec<_>>()
+        };
+        for task in &tasks{task.cancel();}
+        self.waits.close();
+        tasks.len()
+    }
+}
+/// Namespace-scoped tasks are registered before initial scheduling.
+/// VM shutdown first closes admission, then requests cancellation and
+/// closes pending tickets before stopping Scheduler workers.
+pub struct VmAsyncService{
+    owner:Arc<Owner>,
+}
+impl VmAsyncService{
+    pub fn attach(vm:&Vm,capacity:usize)->Result<Self,VmAsyncError>{
+        if capacity==0||capacity>65_536{
+            return Err(VmAsyncError::InvalidCapacity);
+        }
+        let waits=Arc::new(WaitRegistry::new(
+            vm.scheduler_handle(),capacity
+        ).map_err(VmAsyncError::Registry)?);
+        let owner=Arc::new(Owner{
+            waits,capacity,state:Mutex::new(State{
+                closed:false,tasks:HashMap::new(),
+            }),
+        });
+        let weak:Weak<Owner>=Arc::downgrade(&owner);
+        vm.register_shutdown_hook(move||{
+            if let Some(owner)=weak.upgrade(){owner.close();}
+        }).map_err(VmAsyncError::Runtime)?;
+        Ok(Self{owner})
+    }
+    pub fn registry(&self)->Arc<WaitRegistry>{
+        Arc::clone(&self.owner.waits)
+    }
+    pub fn stats(&self)->WaitStats{self.owner.waits.stats()}
+    pub fn active(&self)->usize{lock(&self.owner.state).tasks.len()}
+    pub fn is_closed(&self)->bool{lock(&self.owner.state).closed}
+    /// One logical instance per namespace. The namespace remains
+    /// reserved until the Host explicitly reaps its terminal outcome,
+    /// preventing ABA correlation-ID reuse while a reply is pending.
+    pub fn start(
+        &self,code:Arc<CodeImage>,plan:Arc<ContinuationPlan>,
+        instance:u32,parameters:Vec<Value>,namespace:u64,
+        timeout:Duration,
+    )->Result<Arc<AsyncWakeTask>,VmAsyncError>{
+        let mut state=lock(&self.owner.state);
+        if state.closed{return Err(VmAsyncError::Closed);}
+        if state.tasks.contains_key(&namespace){
+            return Err(VmAsyncError::DuplicateNamespace);
+        }
+        if state.tasks.len()>=self.owner.capacity{
+            return Err(VmAsyncError::Full);
+        }
+        let task=AsyncWakeTask::new(
+            &self.owner.waits,code,plan,instance,parameters,
+            namespace,timeout
+        ).map_err(VmAsyncError::Task)?;
+        // Publish the exact task before Scheduler can run its first
+        // slice. Shutdown must not miss a newly admitted task.
+        state.tasks.insert(namespace,Arc::clone(&task));
+        if let Err(error)=task.start(){
+            state.tasks.remove(&namespace);
+            return Err(VmAsyncError::Task(error));
+        }
+        Ok(task)
+    }
+    pub fn take_effect(&self,namespace:u64)->Option<PendingEffect>{
+        let task=lock(&self.owner.state).tasks.get(&namespace).cloned();
+        task.and_then(|task|task.take_effect())
+    }
+    pub fn cancel(&self,namespace:u64)->Result<(),VmAsyncError>{
+        let task=lock(&self.owner.state).tasks.get(&namespace).cloned()
+            .ok_or(VmAsyncError::UnknownNamespace)?;
+        task.cancel();
+        Ok(())
+    }
+    /// Reap only a terminal task; never remove a suspended Frame,
+    /// since it owns the CodeImage/WaitTicket lifecycle.
+    pub fn take_finished(&self,namespace:u64)->Option<AsyncOutcome>{
+        let task={
+            let mut state=lock(&self.owner.state);
+            let task=state.tasks.get(&namespace)?;
+            if !task.is_finished(){return None;}
+            state.tasks.remove(&namespace)?
+        };
+        task.take_result()
+    }
+    pub fn finish_ticket(&self,namespace:u64)->Option<WaitTicket>{
+        lock(&self.owner.state).tasks.get(&namespace)
+            .and_then(|task|task.current_ticket())
+    }
+    /// Closing the service requests cancellation but never claims that
+    /// an already submitted external RPC has been rolled back.
+    pub fn close(&self)->usize{self.owner.close()}
+}
+impl Drop for VmAsyncService{
+    fn drop(&mut self){self.owner.close();}
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use std::time::{Instant,Duration};
+    use ucell_runtime::Vm;
+    use ucellc_parser::{parse,Item};
+    use ucellc_continuation::lower;
+    use ucell_schema::{encode,decode};
+    fn plan()->Arc<ContinuationPlan>{
+        let program=parse(
+            "async fn query()->i64{let n:i64=await fetch();return n+1;}"
+        ).unwrap();
+        let Item::Function(function)=&program.items[0] else{panic!();};
+        Arc::new(lower(function).unwrap())
+    }
+    fn code()->Arc<CodeImage>{
+        Arc::new(CodeImage::new(1,[1;32],1,()))
+    }
+    fn until(mut predicate:impl FnMut()->bool){
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while !predicate(){
+            assert!(Instant::now()<deadline,"async service timeout");
+            std::thread::yield_now();
+        }
+    }
+    #[test]
+    fn vm_owned_await_releases_worker_and_wakes_exact_frame(){
+        let mut vm=Vm::new(1,2).unwrap();
+        let service=VmAsyncService::attach(&vm,2).unwrap();
+        let task=service.start(code(),plan(),1,vec![],9,
+            Duration::from_secs(30)).unwrap();
+        assert!(matches!(service.start(code(),plan(),1,vec![],9,
+            Duration::from_secs(30)),Err(VmAsyncError::DuplicateNamespace)));
+        until(||task.is_waiting());
+        let effect=service.take_effect(9).unwrap();
+        assert_eq!(effect.correlation_id>>64,9);
+        assert_eq!(service.registry().complete_rpc(
+            effect.correlation_id,encode(&Value::I64(41)).unwrap()
+        ),Ok(crate::wait_registry::Wake::Scheduled));
+        until(||task.is_finished());
+        let AsyncOutcome::Complete(result)=service.take_finished(9).unwrap()
+            else{panic!("expected completed source await");};
+        assert_eq!(decode(&result).unwrap(),Value::I64(42));
+        assert_eq!(service.active(),0);
+        vm.shutdown();
+    }
+    #[test]
+    fn vm_shutdown_cancels_waiting_frames_and_seals_new_admission(){
+        let mut vm=Vm::new(1,2).unwrap();
+        let service=VmAsyncService::attach(&vm,2).unwrap();
+        let task=service.start(code(),plan(),1,vec![],10,
+            Duration::from_secs(30)).unwrap();
+        until(||task.is_waiting());
+        vm.shutdown();
+        assert!(service.is_closed());
+        assert!(matches!(service.start(code(),plan(),1,vec![],11,
+            Duration::from_secs(30)),Err(VmAsyncError::Closed)));
+        assert!(task.is_finished() || task.current_ticket().is_some());
+        assert!(service.stats().closed);
+    }
+    #[test]
+    fn close_prevents_new_task_and_repeated_close_is_idempotent(){
+        let mut vm=Vm::new(1,2).unwrap();
+        let service=VmAsyncService::attach(&vm,1).unwrap();
+        assert_eq!(service.close(),0);
+        assert_eq!(service.close(),0);
+        assert!(matches!(service.start(code(),plan(),1,vec![],5,
+            Duration::from_secs(1)),Err(VmAsyncError::Closed)));
+        vm.shutdown();
+    }
+}
