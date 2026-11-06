@@ -230,6 +230,42 @@ impl VmAsyncService{
         task.cancel();
         Ok(())
     }
+    /// Explicitly revoke one outstanding source await and collect its
+    /// terminal outcome. Unlike best-effort cancel(), this waits for a
+    /// currently executing Frame slice to exit, then synchronously
+    /// detaches its WaitTicket before releasing the ActorWorkGuard.
+    ///
+    /// This is useful for planned Actor hot upgrades: after this call
+    /// succeeds, the lease held by THIS async task no longer obstructs
+    /// the pause barrier. Other async tasks / mailbox turns may still
+    /// hold separate leases.
+    ///
+    /// IMPORTANT: the Host must reconcile any already submitted
+    /// external effect by its original correlation ID. Revocation
+    /// NEVER reverses side effects that reached the external service.
+    pub fn revoke_and_reap(
+        &self,namespace:u64
+    )->Result<AsyncOutcome,VmAsyncError>{
+        let task={
+            let state=lock(&self.owner.state);
+            state.tasks.get(&namespace).map(|entry|Arc::clone(&entry.task))
+                .ok_or(VmAsyncError::UnknownNamespace)?
+        };
+        // Do not hold the service mutex while waiting for a running
+        // continuation slice. The task state mutex serializes terminal
+        // publication with Scheduler::run.
+        task.abort_on_vm_shutdown();
+        let removed={
+            let mut state=lock(&self.owner.state);
+            state.tasks.remove(&namespace)
+                .ok_or(VmAsyncError::UnknownNamespace)?
+        };
+        let outcome=removed.task.take_result().ok_or_else(||
+            VmAsyncError::Task(AsyncWakeError::Cancelled)
+        )?;
+        drop(removed); // Actor exit hooks run outside the service mutex.
+        Ok(outcome)
+    }
     /// Reap only a terminal task; never remove a suspended Frame,
     /// since it owns the CodeImage/WaitTicket lifecycle.
     pub fn take_finished(&self,namespace:u64)->Option<AsyncOutcome>{
@@ -351,6 +387,63 @@ mod tests{
             Some(AsyncOutcome::Complete(_))));
         assert!(!first.is_finished());
         service.cancel(41).unwrap();
+        vm.shutdown();
+    }
+    #[test]
+    fn targeted_revoke_releases_only_selected_actor_await_lease(){
+        use crate::actor::ActorPlan;
+        use crate::vm_actor_cooperative::CooperativeVmActor;
+        let source=parse(r#"actor Counter{
+            state{@id(1) count:u64=0}
+            on @id(7) Put(next:u64)->u64{
+                state.count=next;return state.count;
+            }
+        }"#).unwrap();
+        let plan_actor=Arc::new(ActorPlan::compile(
+            &source,"Counter",1
+        ).unwrap());
+        let mut vm=Vm::new(2,2).unwrap();
+        let actor=CooperativeVmActor::spawn(
+            &vm,4,Arc::clone(&plan_actor),code(),
+            plan_actor.contract().state_initial.clone(),1
+        ).unwrap();
+        let service=VmAsyncService::attach(&vm,4).unwrap();
+        let left=service.start_for_actor(&actor,plan(),1,vec![],101,
+            Duration::from_secs(30)).unwrap();
+        let right=service.start_for_actor(&actor,plan(),2,vec![],102,
+            Duration::from_secs(30)).unwrap();
+        until(||left.is_waiting()&&right.is_waiting());
+        let pause=actor.actor().request_pause_after_drain().unwrap();
+        assert!(!pause.is_quiescent());
+        assert_eq!(service.revoke_and_reap(101),
+            Ok(AsyncOutcome::Failed(AsyncWakeError::Cancelled)));
+        assert_eq!(service.active(),1);
+        assert!(!pause.is_quiescent(),
+            "second awaiting task must still block Actor upgrade");
+        assert_eq!(service.stats().registered,1);
+        assert_eq!(service.revoke_and_reap(102),
+            Ok(AsyncOutcome::Failed(AsyncWakeError::Cancelled)));
+        assert_eq!(service.stats().registered,0);
+        until(||pause.is_quiescent());
+        assert!(pause.resume());
+        vm.shutdown();
+    }
+    #[test]
+    fn revoke_prevents_late_provider_reply_after_work_lease_release(){
+        let mut vm=Vm::new(1,2).unwrap();
+        let service=VmAsyncService::attach(&vm,2).unwrap();
+        let task=service.start(code(),plan(),1,vec![],103,
+            Duration::from_secs(30)).unwrap();
+        until(||task.is_waiting());
+        let effect=service.take_effect(103).unwrap();
+        assert!(effect.begin_submission(&service.registry()));
+        assert_eq!(service.revoke_and_reap(103),
+            Ok(AsyncOutcome::Failed(AsyncWakeError::Cancelled)));
+        let payload=encode(&Value::I64(12)).unwrap();
+        assert_eq!(service.try_complete_effect(&effect,payload.clone()),
+            Err((WaitError::UnknownTicket,payload)));
+        assert!(matches!(service.revoke_and_reap(103),
+            Err(VmAsyncError::UnknownNamespace)));
         vm.shutdown();
     }
     #[test]
