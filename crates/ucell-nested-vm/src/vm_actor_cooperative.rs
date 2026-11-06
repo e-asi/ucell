@@ -547,6 +547,82 @@ mod tests{
     }
 
     #[test]
+    fn paused_actor_migrates_state_and_dispatches_next_message_on_new_code(){
+        let mut vm=Vm::new(2,1).unwrap();
+        let (old,image)=sample();
+        let bridge=CooperativeVmActor::spawn(&vm,8,Arc::clone(&old),
+            Arc::clone(&image),old.contract().state_initial.clone(),1).unwrap();
+        let first=bridge.try_call(7,vec![Value::U64(17)]).unwrap();
+        assert_eq!(first.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Ok(WireValue::U64(17)));
+        let source=r#"
+            actor Counter{
+                state{@id(1) count:u64=0 @id(2) previous:u64=99}
+                on @id(7) Put(next:u64)->u64{
+                    state.previous=state.count;
+                    state.count=next;
+                    return state.previous;
+                }
+            }
+        "#;
+        let upgraded=Arc::new(ActorPlan::compile(
+            &parse(source).unwrap(),"Counter",2).unwrap());
+        let next_image=Arc::new(CodeImage::new(2,[2;32],2,()));
+        let pause=bridge.actor().request_pause_after_drain().unwrap();
+        let deadline=std::time::Instant::now()+Duration::from_secs(5);
+        while !pause.is_quiescent(){
+            assert!(std::time::Instant::now()<deadline);
+            std::thread::yield_now();
+        }
+        let (revision,migrated)=bridge.upgrade_mir_paused(
+            &pause,Arc::clone(&upgraded),Arc::clone(&next_image)
+        ).unwrap();
+        assert_eq!(revision,2);
+        assert_eq!(upgraded.contract().read_state_field(&migrated,1).unwrap(),
+            Value::U64(17));
+        assert_eq!(upgraded.contract().read_state_field(&migrated,2).unwrap(),
+            Value::U64(99));
+        assert!(pause.resume());
+        let after=bridge.try_call(7,vec![Value::U64(25)]).unwrap();
+        assert_eq!(after.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Ok(WireValue::U64(17)));
+        let (revision,state)=bridge.store().snapshot();
+        assert_eq!(revision,3);
+        assert_eq!(upgraded.contract().read_state_field(&state,1).unwrap(),
+            Value::U64(25));
+        assert_eq!(upgraded.contract().read_state_field(&state,2).unwrap(),
+            Value::U64(17));
+        vm.shutdown();
+    }
+    #[test]
+    fn mir_upgrade_fails_closed_on_wrong_actor_or_stale_release(){
+        let mut vm=Vm::new(1,1).unwrap();
+        let (old,image)=sample();
+        let first=CooperativeVmActor::spawn(&vm,4,Arc::clone(&old),
+            Arc::clone(&image),old.contract().state_initial.clone(),1).unwrap();
+        let other=CooperativeVmActor::spawn(&vm,4,Arc::clone(&old),
+            image,old.contract().state_initial.clone(),1).unwrap();
+        let wrong=other.actor().request_pause_after_drain().unwrap();
+        let next=Arc::new(CodeImage::new(2,[2;32],1,()));
+        assert!(first.upgrade_mir_paused(
+            &wrong,Arc::clone(&old),Arc::clone(&next)
+        ).is_err());
+        assert_eq!(first.store().snapshot().0,0);
+        assert!(wrong.resume());
+        let pause=first.actor().request_pause_after_drain().unwrap();
+        assert!(pause.is_quiescent());
+        assert!(first.upgrade_mir_paused(
+            &pause,Arc::clone(&old),
+            Arc::new(CodeImage::new(1,[3;32],1,()))
+        ).is_err());
+        assert_eq!(first.store().snapshot().0,0);
+        assert!(pause.resume());
+        let call=first.try_call(7,vec![Value::U64(4)]).unwrap();
+        assert_eq!(call.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Ok(WireValue::U64(4)));
+        vm.shutdown();
+    }
+    #[test]
     fn cooperative_slices_preserve_fifo_and_commit_each_handler_once(){
         let mut vm=Vm::new(2,1).unwrap();
         let (plan,image)=sample();
