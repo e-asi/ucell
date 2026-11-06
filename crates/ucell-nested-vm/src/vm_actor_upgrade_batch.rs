@@ -126,15 +126,15 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
     }
     /// Reopen a group WITHOUT migrating (for cancelled preflight).
     /// Disallowed after any Actor switched to a new release.
-    pub fn cancel(mut self)
-      ->Result<usize,(CooperativeBatchError,Self)>{
+    pub fn cancel(self)->Result<usize,CooperativeBatchError>{
         if self.applied!=0{
-            return Err((CooperativeBatchError::AlreadyApplied,self));
+            return Err(CooperativeBatchError::AlreadyApplied);
         }
-        let pauses=self.pauses.take().expect("owned group pauses");
-        pauses.cancel().map_err(|error|(
-            CooperativeBatchError::Pause(error),self
-        ))
+        // ActorPauseBatch::cancel consumes all capabilities while
+        // attempting every resume. It reports the number of completed
+        // releases on interruption; no consumed token can be returned.
+        let pauses=self.pauses.expect("owned group pauses");
+        pauses.cancel().map_err(CooperativeBatchError::Pause)
     }
 }
 #[cfg(test)]
