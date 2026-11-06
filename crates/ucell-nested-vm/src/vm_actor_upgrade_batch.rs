@@ -70,6 +70,16 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
         if !pauses.all_quiescent(){
             return Err(CooperativeBatchError::NotQuiescent);
         }
+        // Reject predictable schema, image and Handler incompatibility
+        // across the WHOLE batch before changing even the first Actor.
+        // ActorStore CAS still remains authoritative at final switch.
+        for (actor,pause) in self.actors.iter().zip(pauses.pauses()){
+            if let Err(cause)=actor.preflight_mir_paused(
+                pause,&next_plan,&next_image
+            ){
+                return Err(CooperativeBatchError::Partial{completed:0,cause});
+            }
+        }
         let mut updates=Vec::with_capacity(self.actors.len());
         for (actor,pause) in self.actors.iter().zip(pauses.pauses()){
             match actor.upgrade_mir_paused(
@@ -224,6 +234,38 @@ mod tests{
         assert_eq!(batch.cancel().ok(),Some(1));
         vm.shutdown();
     }
+    #[test]
+    fn batch_preflight_rejects_incompatible_actor_before_first_cutover(){
+        let mut vm=Vm::new(1,1).unwrap();
+        let (old,image)=version(1);
+        let left=CooperativeVmActor::spawn(
+            &vm,4,Arc::clone(&old),Arc::clone(&image),
+            old.contract().state_initial.clone(),1,
+        ).unwrap();
+        let right=CooperativeVmActor::spawn(
+            &vm,4,Arc::clone(&old),image,
+            old.contract().state_initial.clone(),1,
+        ).unwrap();
+        let mut batch=PausedCooperativeUpgradeBatch::acquire(
+            &[&left,&right]
+        ).unwrap();
+        assert!(batch.all_quiescent());
+        let (next,_)=version(2);
+        let wrong_image=Arc::new(CodeImage::new(2,[2;32],1,()));
+        assert!(matches!(
+            batch.upgrade_all_mir(next,wrong_image),
+            Err(CooperativeBatchError::Partial{completed:0,..})
+        ));
+        assert_eq!(left.current_code_image().version,1);
+        assert_eq!(right.current_code_image().version,1);
+        assert_eq!(left.store().snapshot().0,0);
+        assert_eq!(right.store().snapshot().0,0);
+        assert!(left.actor().is_paused());
+        assert!(right.actor().is_paused());
+        assert_eq!(batch.cancel().ok(),Some(2));
+        vm.shutdown();
+    }
+
     #[test]
     fn duplicate_actor_fails_before_acquiring_any_pause(){
         let mut vm=Vm::new(1,1).unwrap();
