@@ -639,10 +639,13 @@ fn actor_arb_sign(args:&[String])->Result<(),String>{
   root:project_root,
   native_file:native.to_path_buf(),
   module_path:format!("native/{native_name}"),
-  schema,manifest:format!(
-   "actor={actor}\\nversion={version}\\nprofile={}\\n",
-   args[5]
-  ).into_bytes(),
+  schema,manifest:if args[5]=="stackless"{
+   format!("actor={actor}\nversion={version}\nprofile=stackless\n").into_bytes()
+  }else{
+   format!(
+    "actor={actor}\\nversion={version}\\nprofile={}\\n",args[5]
+   ).into_bytes()
+  },
   target:args[8].clone()
  };
  let bundle=artifacts.sign_with_expected(&expected,&signer,&args[9],counter)
