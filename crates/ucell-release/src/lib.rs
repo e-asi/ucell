@@ -26,7 +26,7 @@ use ucell_effects_executor::EffectHandle;
 use ucell_wire::{MessageCatalog,WireRegistry};
 
 pub mod stackless;
-pub use stackless::{prepare_signed_stackless,PreparedStacklessRelease,StacklessReleaseError};
+pub use stackless::{prepare_signed_stackless,PreparedStacklessRelease,StacklessReleaseError,StacklessSpawnError};
 pub mod actor_async_commit;
 pub use actor_async_commit::{AsyncCommitSession,AsyncCommitError,CommitProgress};
 pub mod actor_router;
