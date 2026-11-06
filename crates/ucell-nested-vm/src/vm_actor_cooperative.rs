@@ -458,6 +458,14 @@ impl CooperativeVmActor{
             ));
         }
         let mut binding=lock(&self.driver.code);
+        // The first pause check happened before acquiring the Driver
+        // coordination locks. Shutdown may have closed the mailbox in
+        // between; revalidate the original non-cloneable capability at
+        // the actual state/code cutover boundary.
+        if self.driver.closing.load(Ordering::Acquire)||
+           !pause.is_quiescent(){
+            return Err(Fault::Cancelled);
+        }
         if !native_verified && !matches!(binding.mode,Mode::Mir){
             return Err(Fault::InvalidPlan(
                 "native Handler upgrade requires verified native binding".into()
