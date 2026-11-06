@@ -146,7 +146,7 @@
 - `ActorStore::rollback_paused_upgrade` 新增针对**准确迁移 revision + 当前 CodeImage Arc**的 CAS 回退，恢复旧 Actor contract/schema、原始状态及旧 CodeImage。不会把 revision 倒退或重用：升级 `r→r+1` 后回滚产生 `r+2`，防止旧续体 ABA 提交。原生代码资源析构在状态锁外执行；接口仅供持有暂停令牌的 VM 执行器使用。
 - `CooperativeVmActor::prepare_mir_rollback` 在暂停且没有任何续体/外部工作的情况下捕获旧 MIR plan、状态、版本和 CodeImage pin；`rollback_mir_paused` 使用同一组内部队列/代码绑定锁，确认未关闭、原生模式未混入、CodeImage 和 revision 未被其他写入替换，然后同步回退 Store 与未来 Handler 绑定。
 - `PausedCooperativeUpgradeBatch::upgrade_all_mir` 在整组预检完成后，为**所有 Actor**捕获回滚凭据才开始逐个提交。新 `rollback_all()` 对已成功提交的 Actor 逆序回滚，失败时返回 `RollbackConflict{remaining,cause}` 且保留整组暂停令牌；成功后允许通过 `cancel()` 安全恢复原版消息入口。
-- `upgrade_all_mir_or_rollback()` 为部分提交失败提供自动尝试逆序回滚的入口；能回滚时返回 `Reverted{rolled_back,cause}`，存在外部状态写入或安全点丢失时直接返回冲突且**绝不主动恢复 ingress**。此方案是内存内批次恢复，不包含崩溃后的磁盘日志、集群原子提交或跨 VM 事务。
+- `upgrade_all_mir_or_rollback()` 为部分提交失败提供自动尝试逆序回滚的入口；能回滚时返回 `Reverted{rolled_back,cause}`，存在外部状态写入或安全点丢失时直接返回冲突且**绝不主动恢复 ingress**。批次同时持有目标 CodeImage 强引用，`resume_all()` 以 `Arc::ptr_eq` 验证每个执行器绑定的确实是同一个发布对象，而非仅比较版本号和 release ID。此方案是内存内批次恢复，不包含崩溃后的磁盘日志、集群原子提交或跨 VM 事务。
 - 新增双 Actor 完整升级后逆序回滚、revision 单调前进及原始消息逻辑恢复，以及 Store 被外部升级后回滚 CAS 失败仍保持暂停的回归测试源码。
 - **状态**：本轮全部是 GitHub 源码提交，尚未运行 Cargo 编译/单测；真实原生 DLL/SO 完整升级和 async/await Reactor 集成仍待后续开发。
 
