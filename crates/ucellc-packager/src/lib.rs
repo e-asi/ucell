@@ -320,6 +320,46 @@ mod tests{
   (root,artifacts)
  }
  #[test]
+ fn stackless_manifest_and_type_directory_are_part_of_signed_release(){
+  let (root,project)=make_project();
+  let directory=b"typed-Actor-v3-directory".to_vec();
+  let hash=Sha256::digest(&directory).iter()
+   .map(|v|format!("{v:02x}")).collect::<String>();
+  let layout=b"profile=recursive-actor-stackless-native-v1\nframe_magic=UCELLS01\n";
+  fs::write(root.join("actor-type-directory.bin"),&directory).unwrap();
+  fs::write(root.join("actor-type-directory.sha256"),&hash).unwrap();
+  fs::write(root.join("native-frame-layout.txt"),layout).unwrap();
+  let expected=ExpectedGeneratedMetadata{
+   actor_directory:Some(directory.clone()),
+   actor_directory_hash:Some(hash.as_bytes().to_vec()),
+   native_frame_layout:Some(layout.to_vec()),
+   async_contract:Some(fs::read(
+    root.join("actor-async-contract.bin")
+   ).unwrap()),
+   async_patches:Some(fs::read(
+    root.join("actor-async-patches.bin")
+   ).unwrap()),
+   ..Default::default()
+  };
+  let signer=SigningKey::from_bytes(&[83;32]);
+  let bytes=project.sign_with_expected(&expected,&signer,"stackless",5)
+   .unwrap();
+  let trusted=HashMap::from([(
+   "stackless".to_string(),signer.verifying_key()
+  )]);
+  let bundle=ucell_arb::verify(&bytes,&trusted,5).unwrap();
+  assert_eq!(bundle.bundle().entries[
+   "metadata/actor-type-directory.bin"].bytes,directory);
+  assert_eq!(bundle.bundle().entries[
+   "metadata/native-frame-layout.txt"].bytes,layout);
+  fs::write(root.join("native-frame-layout.txt"),b"changed-frame").unwrap();
+  assert!(project.sign_with_expected(&expected,&signer,"stackless",6).is_err());
+  fs::write(root.join("native-frame-layout.txt"),layout).unwrap();
+  fs::write(root.join("actor-type-directory.sha256"),b"f".repeat(64)).unwrap();
+  assert!(project.collect().is_err());
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
  fn signed_native_binary_and_v2_multi_patch_are_covered_by_one_root(){
   let (root,project)=make_project();
   let signing=SigningKey::from_bytes(&[77;32]);
