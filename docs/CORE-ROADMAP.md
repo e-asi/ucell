@@ -200,6 +200,15 @@
 - 新增跨 VM Scheduler 的 source-level await/reply/恢复测试，VM shutdown 拒绝新任务、namespace 重放拒绝、Timer deadline 唤醒、两个不同来源错误 ticket 回包隔离。仍然是源码回归用例，**本阶段未运行 Cargo/单元测试**。
 - **待推进**：`ucell-io` 的 OS epoll/kqueue/IOCP 专用完成后端要继续适配并确认最终完成 ACK；`AsyncWakeTask` 目前主要实现源级 RPC await，通用 I/O wait 与 native LLVM Frame 的 await/wake 尚需同一个生命周期协议承接；持久化外部结果/崩溃恢复不能由本进程内 Service 独自保证。
 
+## 2026-11-07 Actor-scoped async/await 的热更新隔离（SRC）
+
+- 新增 `VmAsyncService::start_for_actor(&CooperativeVmActor, ...)`：在建立 `AsyncWakeTask` 前先取得**对应 Actor 的 `ActorWorkGuard`**，再捕获该 Actor 当前 `CodeImage` 并作为 Frame 原始版本的 pin。由服务自身的 `TaskEntry` 持有租约，避免异步任务停在 `await` 时，单 Actor / 分组 CodeImage 热更新误判为真正静止。
+- 严格语义：源级 Frame 完成后仍保留 Actor 租约，直到 Host `take_finished` 回收其终态结果；宿主不得先允许旧异步状态写入新版本 Actor。手动 Service close / VM Shutdown 会同步取消 Frame 并在服务内部锁外释放全部 Actor 租约，允许 Actor 正常进入结束/安全点流程。结果在 Service 关闭后仍可通过 `take_finished` 读取。
+- `ucell-scheduler::SchedulerHandle::same_scheduler` 比较底层 `Arc<Shared>` 身份。Actor-scoped await 在申请租约后核对 Actor Driver Scheduler 与 Service 所属 VM 相同，否则以 `WrongScheduler` 拒绝；仅比较 Actor ID、worker 数或版本号不能保证同一 VM。零 namespace 在申请工作租约之前直接拒绝。
+- `VmAsyncService` 内部任务表由 `Arc<AsyncWakeTask>` 扩展为 `TaskEntry{task,actor_lease}`，原有不绑定 Actor 的 `start` 保持兼容。启动失败、终态结果回收、关闭时的外部工作租约均在 service mutex **外**析构，避免 Actor exit 通知回调重入导致死锁。
+- 新增源级 await 阻止暂停安全点、终态回收后放开、Service close 释放并保留 Cancelled 结果、错误 VM Scheduler 拒绝并无租约泄漏、namespace=0 快速拒绝等测试源码。
+- **仍需完善**：Native LLVM 续体的 syscall/await lowering 和真实 epoll/kqueue/IOCP 提交尚未完备；现有接入实现的是 `AsyncWakeTask` 源级 continuation 与 Actor 生命周期之间的租约隔离，不等于 Native Handler 的 I/O await 已端到端通过。尚未执行 Cargo 编译和回归测试。
+
 ## 约束与架构边界
 
 1. **语言核心绝不依赖 SQL / PostgreSQL / 远端数据库 / 外部权威租约。**
