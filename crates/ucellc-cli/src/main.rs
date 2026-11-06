@@ -25,6 +25,7 @@ fn usage()->String{
   ucellc run input.cer
   ucellc actor-type-contract input.cer ACTOR VERSION OUT_DIR
   ucellc actor-stackless-llvm-generate input.cer ACTOR VERSION OUT_DIR
+  ucellc actor-stackless-llvm-build input.cer ACTOR VERSION OUT_DIR
   ucellc actor-nested-llvm-generate input.cer ACTOR VERSION OUT_DIR
   ucellc actor-nested-llvm-build input.cer ACTOR VERSION OUT_DIR
   ucellc actor-generate input.cer ACTOR VERSION OUT_DIR
@@ -188,6 +189,59 @@ fn actor_stackless_llvm_project(
  println!("generated {actor} v{version} recursive stackless LLVM artifacts in {} (SRC only)",
   output.display());
  Ok(())
+}
+/// Compile the generated, verified LLVM Handler modules into ONE
+/// dynamic library. The build never embeds runtime state or signing
+/// secrets and never reuses an already existing publication directory.
+///
+/// A shared object here is only a compiler artifact: the signed release
+/// loader still authenticates the binary and the exact frame manifest.
+fn build_stackless_library(output:&Path)->Result<PathBuf,String>{
+ let mut units=Vec::new();
+ for entry in fs::read_dir(output).map_err(|e|
+  format!("read stackless build directory: {e}")
+ )?{
+  let entry=entry.map_err(|e|e.to_string())?;
+  let path=entry.path();
+  let basename=path.file_name().and_then(|s|s.to_str())
+   .ok_or("non-UTF8 generated LLVM filename")?;
+  if basename.starts_with("handler-")&&basename.ends_with(".ll"){
+   let id=basename.strip_prefix("handler-")
+    .and_then(|s|s.strip_suffix(".ll"))
+    .ok_or("invalid generated LLVM Handler name")?;
+   if id.is_empty()||!id.bytes().all(|b|b.is_ascii_digit()){
+    return Err(format!("invalid generated Handler ID: {basename}"));
+   }
+   units.push((id.parse::<u32>().map_err(|e|
+    format!("invalid Handler ID in {basename}: {e}"))?,path));
+  }
+ }
+ units.sort_unstable_by_key(|unit|unit.0);
+ if units.is_empty(){return Err("stackless library has no Handler IR".into());}
+ if units.windows(2).any(|pair|pair[0].0==pair[1].0){
+  return Err("duplicate Handler ID in stackless compilation".into());
+ }
+ let extension=std::env::consts::DLL_EXTENSION;
+ let library=output.join(format!("actor-stackless.{extension}"));
+ let mut command=Command::new("clang");
+ command.arg("-shared").arg("-O2");
+ if !cfg!(target_os="windows"){command.arg("-fPIC");}
+ for (_,unit) in &units{command.arg("-x").arg("ir").arg(unit);}
+ command.arg("-o").arg(&library);
+ let status=command.status().map_err(|e|
+  format!("cannot run clang to build Actor stackless image: {e}")
+ )?;
+ if !status.success(){
+  // Never leave a misleading candidate for publication.
+  let _=fs::remove_file(&library);
+  return Err(format!("stackless Actor clang/link failed: {status}"));
+ }
+ let metadata=fs::metadata(&library).map_err(|e|e.to_string())?;
+ if !metadata.is_file()||metadata.len()==0{
+  return Err("clang produced no native Actor dynamic library".into());
+ }
+ println!("built {} Handler(s) into {}",units.len(),library.display());
+ Ok(library)
 }
 fn actor_nested_llvm_project(
  input:&Path,actor:&str,version:u32,output:&Path
@@ -594,10 +648,14 @@ fn go()->Result<(),String>{
    }
    println!("linked {} -> {}",&args[3],output.display());
   }
-  "actor-stackless-llvm-generate"=>{
+  "actor-stackless-llvm-generate"|"actor-stackless-llvm-build"=>{
    if args.len()!=6{return Err(usage());}
    let version=args[4].parse::<u32>().map_err(|e|e.to_string())?;
-   actor_stackless_llvm_project(input,&args[3],version,Path::new(&args[5]))?;
+   let out=Path::new(&args[5]);
+   actor_stackless_llvm_project(input,&args[3],version,out)?;
+   if op=="actor-stackless-llvm-build"{
+    build_stackless_library(out)?;
+   }
   }
   "actor-nested-llvm-generate"|"actor-nested-llvm-build"=>{
    if args.len()!=6{return Err(usage());}
