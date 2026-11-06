@@ -17,6 +17,21 @@ use crate::{Completed,Fault,Poll,Task};
 use crate::native::{NativeFrame,NativeTask,NativeEntrypoint};
 
 fn invalid(text:impl Into<String>)->Fault{Fault::InvalidValue(text.into())}
+/// Signed-release metadata EXPECTED by the compiler for exactly one
+/// stackless native Handler. This record is not a signature or
+/// authorization by itself: the caller must authenticate its provenance.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct NativeHandlerDescriptor{
+ pub handler_id:u32,
+ pub code_version:u64,
+ pub release_id:[u8;32],
+ pub state_schema:u32,
+ pub symbol:String,
+ pub frame_fingerprint:[u8;32],
+ pub frame_size:usize,
+ pub abi_major:u16,
+}
+pub const STACKLESS_ABI_MAJOR:u16=1;
 #[derive(Clone)]
 pub struct ActorPlan{
  pub(crate) contract:Arc<ActorTypeContract>,
@@ -40,6 +55,24 @@ impl ActorPlan{
   Ok(Self{contract:Arc::new(contract),functions:by_id,symbols})
  }
  pub fn contract(&self)->&ActorTypeContract{&self.contract}
+ /// Construct the metadata the verified release manifest must carry.
+ /// Caller MUST authenticate its signed counterpart independently.
+ pub fn native_descriptor(
+  &self,handler_id:u32,image:&CodeImage
+ )->Result<NativeHandlerDescriptor,Fault>{
+  if image.state_schema!=self.contract.version{
+   return Err(Fault::InvalidPlan("native release schema mismatch".into()));
+  }
+  let machine=self.native_machine(handler_id)?;
+  Ok(NativeHandlerDescriptor{
+   handler_id,code_version:image.version,
+   release_id:image.release_id,state_schema:image.state_schema,
+   symbol:machine.entry_symbol,
+   frame_fingerprint:machine.layout.fingerprint,
+   frame_size:machine.layout.size,
+   abi_major:STACKLESS_ABI_MAJOR,
+  })
+ }
  /// Compile the exact same Handler MIR that runs in the interpreted
  /// continuation into a separate native stackless entrypoint. The
  /// returned frame layout/fingerprint belongs to this original image.
