@@ -295,6 +295,27 @@ mod tests{
         assert!(service.stats().closed);
     }
     #[test]
+    fn vm_shutdown_rejects_late_rpc_even_if_effect_was_claimed(){
+        let mut vm=Vm::new(1,2).unwrap();
+        let service=VmAsyncService::attach(&vm,2).unwrap();
+        let task=service.start(code(),plan(),1,vec![],70,
+            Duration::from_secs(30)).unwrap();
+        until(||task.is_waiting());
+        let effect=service.take_effect(70).unwrap();
+        assert!(effect.begin_submission(&service.registry()));
+        // The external side effect may have already happened; shutdown
+        // must not accept its late completion into an obsolete frame.
+        vm.shutdown();
+        assert_eq!(service.try_complete_effect(&effect,
+            encode(&Value::I64(5)).unwrap()
+        ),Err((WaitError::UnknownTicket,
+            encode(&Value::I64(5)).unwrap())));
+        assert_eq!(service.take_finished(70),
+            Some(AsyncOutcome::Failed(AsyncWakeError::Cancelled)));
+        assert_eq!(service.stats().registered,0);
+    }
+
+    #[test]
     fn close_prevents_new_task_and_repeated_close_is_idempotent(){
         let mut vm=Vm::new(1,2).unwrap();
         let service=VmAsyncService::attach(&vm,1).unwrap();
