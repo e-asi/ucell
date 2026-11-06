@@ -167,6 +167,21 @@
 - 测试源码新增按数字 Handler ID 收集 LLVM 文件、拒绝空文件及超限 IR、签名后检查元数据条目、改写帧布局后拒绝源对照、篡改目录哈希后拒绝打包。
 - **限制**：这些步骤并不自动完成 release manager 对 ARB 的信任根验证、全动态依赖闭包安全检查或 Frame ABI 的机器码证明；真实 DLL/SO 端到端调用、跨 Windows/Linux 构建兼容以及 Cargo/Clang 验收依约暂缓。
 
+## 2026-11-06 ARB 验签到原生 Stackless VM Actor 装载桥（SRC）
+
+- `ucell-release::stackless::prepare_signed_stackless` **独立于 GuestV1**：复用既有 ARB Ed25519 验签（keyring + 最低 release counter）、固定 target/ABI 检查和 `ImageCache::stage`；严格要求 `actor=... / version=... / profile=stackless` 的已签名顶层 manifest。
+- 运行时用 Typed MIR `ActorPlan` **重新派生** 类型目录、消息目录、初始状态，以及每个 Handler 的原生函数符号、frame entry PC、step count、frame size/fingerprint、register slot、reply slot、state slot。逐字节比对签名元数据；拒绝重复 Handler ID、缺失字段、未知字段和越界/不一致布局。不能只相信 ARB 内签过名但与当前编译器不同的帧清单。
+- 仅全部签名/类型/ABI 检查通过后才将 ARB 中的**唯一**原生代码条目暂存于受保护 ImageCache，并调用 `image_from_trusted_stackless_native` 创建 CodeImage；依次解析全部预期 `ucell_stackless_...` 符号。返回的 `PreparedStacklessRelease` 持有 CodeImage pin 和不可外部伪造的 Handler 描述符；其 `unsafe spawn_actor` 将已验证 Handler ID 与原生入口绑定到同一 VM Scheduler 的 `CooperativeVmActor`。
+- `ucell-cache` 增加 macOS `.dylib` 签名原生条目的受保护暂存支持（原有 Windows `.dll` / Linux `.so` 保持）。
+- 用户后续验收流程（命令格式示意，不代表已经执行）：
+  ```bash
+  ucellc actor-stackless-llvm-build counter.cer Counter 1 ./build/counter-v1
+  ucellc actor-arb-sign counter.cer Counter 1 stackless ./build/counter-v1 ./build/counter-v1/actor-stackless.so x86_64-unknown-linux-gnu my-key /secure/signing-key.seed 1 counter-v1.arb
+  ```
+  运行端从受信任的 Ed25519 keyring、明确的最低 release counter、目标平台、ActorPlan 和受保护缓存调用 `prepare_signed_stackless`，再通过返回的 `PreparedStacklessRelease::spawn_actor` 启动 Actor。运行时不要直接载入项目目录内任意未验签的 DLL/SO。
+- 补充签名有效但 Handler frame size 被改写仍拒绝加载的测试，以及完整帧槽布局比对的测试源码。
+- **仍需验收与加固**：系统动态链接器在装载时可能执行构造器；ARB 签名仅确认证书授权的内容，不能自动认证 DLL/SO 的间接系统依赖或保证原生代码内存安全。目标目录和所有父目录必须对非受信任写者不可写；实际 Linux/Windows/macOS 动态库加载、跨版本 schema 热迁移与端到端性能测试尚未执行。进程内方案不引入 SQL、数据库事务或运行时 WAL。
+
 ## 约束与架构边界
 
 1. **语言核心绝不依赖 SQL / PostgreSQL / 远端数据库 / 外部权威租约。**
