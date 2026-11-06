@@ -108,6 +108,14 @@
 - **安全边界未消除**：入口符号存在不代表其机器码具有正确帧布局。实际执行前仍须由上层校验已签名的 Handler/ABI/fingerprint 清单；新 API 特意标注 `unsafe`，不是完整的安全原生装载器或沙箱。
 - 添加原生符号命名空间校验、缺失 native image/Handler 的负向测试源码，以及 `examples/vm-actor-bridge/src/bin/emit_native.rs`：在以后验收阶段运行 `cargo run -p ucell-vm-actor-bridge-demo --bin emit_native -- ./counter.ll`，由实例 Counter 的 `.cer` 源直接生成带命名入口和帧指纹的 stackless LLVM IR，供外部 LLVM/Clang 编译实验。原先 `cargo run -p ucell-vm-actor-bridge-demo` 的默认入口已通过 `default-run` 保留。**暂未运行任何 Cargo、LLVM verifier 或真实 SO/DLL 测试**。
 
+## 2026-11-06 原生 Actor Handler 的发布描述符校验（SRC）
+
+- `ActorPlan::native_descriptor(handler_id,&CodeImage)` 从实际验证过的 Typed MIR/LLVM `NativeStateMachine` 派生 `NativeHandlerDescriptor`，包含 Handler ID、CodeImage 版本和 release ID、状态 Schema、ABI major、编译器生成的符号名、帧大小和布局指纹。该结构供可信发布链签名的原始清单使用，**它本身不提供密码学验证**。
+- 新增 `CooperativeVmActor::spawn_manifest_native(...,&NativeHandlerDescriptor)`：在符号解析、VM Actor 注册以及任何原生代码执行前，将来自已认证发布链的完整描述符与当前 ActorPlan/CodeImage 派生结果逐字段对比。不匹配则拒绝，包括 frame fingerprint、size、version、release ID、Schema、ABI 以及 symbol。
+- 原 `unsafe spawn_loaded_native` 暂留作低层接口；业务加载器应优先使用经过外部签名验证的描述符 + `spawn_manifest_native`。不能仅依赖原生符号名或编译器指纹证明 DLL/SO 内容可信；进一步需要编译产物、清单和签名的同一构建链绑定。
+- `examples/vm-actor-bridge/src/bin/emit_native.rs` 现额外输出 `.handler.txt` 描述符，每字段一行，明确标识 **UNSIGNED** 示例数据；后续验收可用它与 DLL/SO 符号表、发布清单核对。
+- 已新增错误 release ID/version、Schema、帧大小/指纹、ABI major、符号的拒绝测试源码；尚未执行 Cargo、LLVM verifier、签名认证或原生库集成测试。
+
 ## 约束与架构边界
 
 1. **语言核心绝不依赖 SQL / PostgreSQL / 远端数据库 / 外部权威租约。**
