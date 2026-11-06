@@ -173,6 +173,38 @@ fn check_frame_manifest(
                 return invalid("signed Handler frame ABI differs from compiler");
             }
         }
+        // Register and output-state slot offsets are part of the
+        // canonical signed ABI, not optional display metadata. Verify
+        // every slot against the compiler's actual native frame layout.
+        let expected_count=6+machine.layout.registers.len()+
+            machine.layout.output_state.len()+1;
+        if fields.len()!=expected_count{
+            return invalid("unexpected signed Handler frame layout field");
+        }
+        for (index,slot) in machine.layout.registers.iter().enumerate(){
+            let key=format!("reg.{index}");
+            let value=format!("offset:{},type:{:?}",slot.offset,slot.kind);
+            if fields.get(&key)!=Some(&value){
+                return invalid("signed Handler register slot mismatch");
+            }
+        }
+        let reply=match &machine.layout.output_reply{
+            Some(slot)=>format!("offset:{},type:{:?}",slot.offset,slot.kind),
+            None=>"unit".into(),
+        };
+        if fields.get("reply")!=Some(&reply){
+            return invalid("signed Handler reply slot mismatch");
+        }
+        for (index,slot) in machine.layout.output_state.iter().enumerate(){
+            let key=format!("state.{index}");
+            let value=format!(
+                "id:{},offset:{},type:{:?}",
+                plan.contract().state[index].id,slot.offset,slot.kind
+            );
+            if fields.get(&key)!=Some(&value){
+                return invalid("signed Handler output state slot mismatch");
+            }
+        }
         verified.insert(handler.id,desc);
     }
     Ok(verified)
@@ -354,6 +386,9 @@ mod tests{
             "Counter",&plan,&image).is_err());
         assert!(check_frame_manifest(&base.replace("frame_bytes=","frame_bytes=0"),
             "Counter",&plan,&image).is_err());
+        // The complete compiler manifest includes state/register/reply
+        // offset entries; a signature over only the headline metadata
+        // is deliberately insufficient for production admission.
         assert!(check_frame_manifest(&format!("{base}handler=7\n"),
             "Counter",&plan,&image).is_err());
     }
