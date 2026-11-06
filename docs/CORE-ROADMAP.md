@@ -194,7 +194,7 @@
 ## 2026-11-06 VM-owned source async/await 与 I/O Reactor 接入（SRC）
 
 - 新增 `crates/ucell-nested-vm/src/vm_async_service.rs`，`VmAsyncService::attach(&Vm,capacity)` 使用 **当前 VM 的 SchedulerHandle** 创建容量受限的 `WaitRegistry`，由统一 Service 持有 `AsyncWakeTask` 的强引用和原始 CodeImage pin，**不产生新线程**，等待 RPC/IO 时不占用 Scheduler worker。
-- Service 通过 `Vm::register_shutdown_hook` 挂接真实 VM 生命周期：在 Scheduler 停止前先关任务准入、对全部待完成任务请求取消、关闭 WaitRegistry，阻止 shutdown 后继续提交新任务。手动 `close()` 幂等；尚已进入外部传输的 RPC 只发出取消请求，不宣称回滚外部副作用。
+- Service 通过 `Vm::register_shutdown_hook` 挂接真实 VM 生命周期：在 Scheduler 停止前先关任务准入，调用 `AsyncWakeTask::abort_on_vm_shutdown` **同步**将等待中的 Frame 完成为 `Failed(Cancelled)` 并清理 WaitTicket，最后关闭 WaitRegistry。不能仅依靠向 Scheduler 排队取消事件，因为 VM 紧接着会停止 worker。对于正在执行当前时间片的 Frame，该操作通过状态锁串行化完成。手动 `close()` 幂等；已进入外部传输的 RPC 不能保证回滚副作用，不运行 Guest cancel glue。
 - `start(code,plan,instance,parameters,namespace,timeout)` 为所有源级 Async Frame 提供统一的 Host Admission。使用容量上限和严格递增的 u64 namespace（单一 high-water mark，O(1) 内存），避免等待任务完成后快速复用 namespace，从而误接外部晚到 RPC 的 ABA。提供 `take_effect`、`cancel`、`take_finished` 显式转移异步效果与终态结果；**不得提前销毁 WAITING 帧**。
 - `poll_reactor(&OperationTable,Instant,max)` 非阻塞地提取 **已由 OS 确认完成** 的 I/O 结果，并调用 WaitRegistry 的 Deadline 过期扫描；`try_complete_effect` 通过 namespace 与真实 WaitTicket 双重匹配再调用 `try_complete_rpc_ticket_owned`。背压时按原始字节返回拒绝结果给 Host 保管/持久化，**禁止重跑已提交外部 RPC**。
 - 新增跨 VM Scheduler 的 source-level await/reply/恢复测试，VM shutdown 拒绝新任务、namespace 重放拒绝、Timer deadline 唤醒、两个不同来源错误 ticket 回包隔离。仍然是源码回归用例，**本阶段未运行 Cargo/单元测试**。
