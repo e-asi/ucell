@@ -43,7 +43,7 @@ fn usage()->String{
   ucellc actor-async-llvm-generate input.cer ACTOR.HANDLER VERSION OUT_DIR
   ucellc actor-async-llvm-build input.cer ACTOR.HANDLER VERSION OUT_DIR
   ucellc actor-arb-sign INPUT.cer ACTOR VERSION PROFILE PROJECT_DIR NATIVE_FILE TARGET KEY_ID PRIVATE_KEY_FILE COUNTER OUTPUT.arb
-    PROFILE = sync | hybrid | async:HANDLER
+    PROFILE = sync | hybrid | stackless | async:HANDLER
   ucellc actor-check-upgrade OLD.cer NEW.cer ACTOR FROM_VERSION TO_VERSION
 
 Build requires clang on PATH. The LLVM async core supports a restricted i64/u64/bool profile; it is not yet a Guest ABI library."
@@ -116,17 +116,12 @@ fn build(input:&Path,output:&Path)->Result<(),String>{
 /// machine per Actor Handler. The generated .ll files have the stable
 /// pointer-only (frame, fuel) C ABI but require CodeImage-owned frame
 /// initialization and a trusted release loader before execution.
-fn actor_stackless_llvm_project(
- input:&Path,actor:&str,version:u32,output:&Path
-)->Result<(),String>{
- let source=fs::read_to_string(input).map_err(|e|
-  format!("{}: {e}",input.display())
- )?;
- let ast=parse(&source).map_err(|errors|errors.iter().map(|e|
-  format!("{}..{}: {}",e.span.start,e.span.end,e.message)
- ).collect::<Vec<_>>().join("\n"))?;
+fn stackless_artifacts(
+ ast:&ucellc_parser::Program,actor:&str,version:u32
+)->Result<(ucellc_actor::nested_contract::ActorTypeContract,
+ Vec<(String,Vec<u8>)>),String>{
  let (contract,functions)=ucellc_actor::nested_guest_llvm::lower_actor_plan(
-  &ast,actor,version
+  ast,actor,version
  ).map_err(|e|e.0)?;
  let mut files=Vec::<(String,Vec<u8>)>::new();
  let mut manifest=format!(
@@ -172,9 +167,21 @@ fn actor_stackless_llvm_project(
  ).collect::<String>();
  files.push(("initial-state.bin".into(),initial));
  files.push(("message-catalog.bin".into(),catalog));
- files.push(("actor-type-directory.bin".into(),contract.directory));
+ files.push(("actor-type-directory.bin".into(),contract.directory.clone()));
  files.push(("actor-type-directory.sha256".into(),dir_hash.into_bytes()));
  files.push(("native-frame-layout.txt".into(),manifest.into_bytes()));
+ Ok((contract,files))
+}
+fn actor_stackless_llvm_project(
+ input:&Path,actor:&str,version:u32,output:&Path
+)->Result<(),String>{
+ let source=fs::read_to_string(input).map_err(|e|
+  format!("{}: {e}",input.display())
+ )?;
+ let ast=parse(&source).map_err(|errors|errors.iter().map(|e|
+  format!("{}..{}: {}",e.span.start,e.span.end,e.message)
+ ).collect::<Vec<_>>().join("\n"))?;
+ let (_contract,files)=stackless_artifacts(&ast,actor,version)?;
  let parent=output.parent().filter(|p|!p.as_os_str().is_empty())
   .unwrap_or(Path::new("."));
  fs::create_dir_all(parent).map_err(|e|e.to_string())?;
@@ -539,6 +546,23 @@ fn actor_arb_sign(args:&[String])->Result<(),String>{
    };
    (result.generated.schema,expected)
   }
+  "stackless"=>{
+   let (contract,files)=stackless_artifacts(&ast,actor,version)?;
+   let file=|name:&str|->Result<Vec<u8>,String>{
+    files.iter().find(|(path,_)|path==name)
+     .map(|(_,bytes)|bytes.clone())
+     .ok_or_else(||format!("missing regenerated stackless artifact {name}"))
+   };
+   let expected=ucellc_packager::ExpectedGeneratedMetadata{
+    message_catalog:Some(file("message-catalog.bin")?),
+    initial_state:Some(file("initial-state.bin")?),
+    actor_directory:Some(file("actor-type-directory.bin")?),
+    actor_directory_hash:Some(file("actor-type-directory.sha256")?),
+    native_frame_layout:Some(file("native-frame-layout.txt")?),
+    ..Default::default()
+   };
+   (contract.state_schema,expected)
+  }
   "hybrid"=>{
    let result=ucellc_actor::hybrid_llvm::generate(
     &ast,actor,version,&root
@@ -565,7 +589,7 @@ fn actor_arb_sign(args:&[String])->Result<(),String>{
    };
    (result.contract.schema,expected)
   }
-  _=>return Err("profile must be sync, hybrid or async:HANDLER".into())
+  _=>return Err("profile must be sync, hybrid, stackless or async:HANDLER".into())
  };
  let project=Path::new(&args[6]);
  let native=Path::new(&args[7]);
