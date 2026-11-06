@@ -526,7 +526,21 @@ fn actor_async_llvm_project(
 /// Never read signing keys from the generated project or print them.
 fn actor_arb_sign(args:&[String])->Result<(),String>{
  if args.len()!=13{return Err(usage());}
- let ast=program(Path::new(&args[2]))?;
+ // Stackless recursive Actor lowering has its own type/profile checks.
+ // Do not route it through the scalar-only HIR/ownership checker:
+ // signing must recompute exactly the same artifacts as generation.
+ let ast=if args[5]=="stackless"{
+  let path=Path::new(&args[2]);
+  let source=fs::read_to_string(path)
+   .map_err(|e|format!("{}: {e}",path.display()))?;
+  let parsed=parse(&source).map_err(|errors|errors.iter().map(|e|
+   format!("{}..{}: {}",e.span.start,e.span.end,e.message)
+  ).collect::<Vec<_>>().join("\n"))?;
+  if !parsed.imports.is_empty(){
+   return Err("stackless Actor signing requires a linked source without imports".into());
+  }
+  parsed
+ }else{program(Path::new(&args[2]))?};
  let actor=&args[3];
  let version=args[4].parse::<u32>().map_err(|e|e.to_string())?;
  if version==0{return Err("Actor version must be positive".into());}
