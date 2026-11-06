@@ -150,6 +150,15 @@
 - 新增双 Actor 完整升级后逆序回滚、revision 单调前进及原始消息逻辑恢复，以及 Store 被外部升级后回滚 CAS 失败仍保持暂停的回归测试源码。
 - **状态**：本轮全部是 GitHub 源码提交，尚未运行 Cargo 编译/单测；真实原生 DLL/SO 完整升级和 async/await Reactor 集成仍待后续开发。
 
+## 2026-11-06 原生批量发布与失败逆向恢复（SRC）
+
+- `PausedCooperativeUpgradeBatch` 新增 `unsafe upgrade_all_native_manifest` 与 `unsafe upgrade_all_native_manifest_or_rollback`：在同一组 Actor 暂停令牌下，对全部旧 MIR Actor 预验证新发布的 ActorPlan/CodeImage、添加式 Schema、签名描述符字段、`NativeCode` 存在性及原生 stackless symbol；只有全组预检通过才逐 Actor 切换到同一个 CodeImage 与原生 Handler 指针。各提交仍使用 ActorStore revision CAS，失败则继续持有整组暂停令牌。
+- `rollback_mir_paused` 允许从已安装的原生 CodeImage 恢复到回滚凭据中记录的**旧 MIR** Handler：通过准确 installed CodeImage Arc、revision 及原 Actor 状态 CAS 检查；原生资源的释放在执行器锁外进行。不能把此能力理解成对任意原生旧版本的自动逆向更新。
+- 自动尝试回滚路径在部分原生批次提交失败时恢复已切换的 Actor；如有外部变更，则 `RollbackConflict` 拒绝恢复 ingress。当前是内存进程内的批次恢复，不是跨节点一致性协议。
+- 在 `CooperativeVmActor` 预检与 ActorStore 最终迁移提交处**同时**保留一个额外 revision 槽供回滚：当 revision 达到 `u64::MAX-1` 时禁止热更新，避免前向迁移成功但回滚计数溢出。
+- 新增确定性注入第二个 Actor 提交失败的回归测试，验证第一位 Actor 已切换后自动恢复旧镜像、旧 Handler 和旧状态，revision 继续单调递增；补充原生库缺失、指纹错误在首个提交前被拒绝，以及模拟已安装 native 绑定后恢复原 MIR Handler 的测试源码。同步修正已有测试中旧 ActorPlan/Schema 与新 CodeImage 版本不匹配的问题。
+- **认证边界**：这些 `unsafe` API **不会替上层验证发布签名、完整 DLL/SO 依赖树以及函数指针实际 ABI**。原生装载的阳性端到端用例尚未运行；Cargo 编译、单元测试及性能验收依照开发阶段约定暂缓。
+
 ## 约束与架构边界
 
 1. **语言核心绝不依赖 SQL / PostgreSQL / 远端数据库 / 外部权威租约。**
