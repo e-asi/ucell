@@ -13,7 +13,7 @@ use ucell_scheduler::{Runnable,SchedulerHandle};
 use ucell_schema::Value as WireValue;
 use ucellc_mir::sum_layout::Value;
 use crate::Fault;
-use crate::actor::{ActorInvocation,ActorPlan,ActorStore,NativeActorInvocation};
+use crate::actor::{ActorInvocation,ActorPlan,ActorStore,NativeActorInvocation,NativeHandlerDescriptor};
 use crate::native::NativeEntrypoint;
 use crate::vm_actor_bridge::{VmActorCall,VmActorBridgeError};
 
@@ -301,6 +301,34 @@ impl CooperativeVmActor{
             vm,capacity,plan,image,initial,quantum,handler_id,entry
         )}
     }
+    /// Match authenticated release manifest metadata to the exact
+    /// compiler-emitted Handler BEFORE attempting native symbol lookup.
+    /// No VM Actor is admitted and no native code executes if any byte
+    /// of the release/ABI/frame binding differs.
+    ///
+    /// # Safety
+    /// The caller MUST verify the supplied descriptor came from the
+    /// authenticated release and its DLL/SO is immutable with all
+    /// dependencies trusted. Descriptor equality cannot attest machine
+    /// code behavior, so this remains an unsafe native-code operation.
+    pub unsafe fn spawn_manifest_native(
+        vm:&Vm,capacity:usize,plan:Arc<ActorPlan>,
+        image:Arc<CodeImage>,initial:WireValue,quantum:usize,
+        signed:&NativeHandlerDescriptor,
+    )->Result<Self,VmActorBridgeError>{
+        let expected=plan.native_descriptor(signed.handler_id,&image)
+            .map_err(VmActorBridgeError::Invalid)?;
+        if *signed!=expected{
+            return Err(VmActorBridgeError::Invalid(Fault::InvalidPlan(
+                "native Actor signed descriptor differs from MIR/CodeImage".into()
+            )));
+        }
+        // Safety: descriptor was supplied and authenticated by caller;
+        // symbol lookup is still confined to this pinned CodeImage.
+        unsafe{Self::spawn_loaded_native(
+            vm,capacity,plan,image,initial,quantum,signed.handler_id
+        )}
+    }
     /// # Safety
     /// The provided native step function MUST be resolved from the
     /// authenticated, pinned CodeImage with the generated exact C ABI.
@@ -386,6 +414,53 @@ mod tests{
         (Arc::new(ActorPlan::compile(&program,"Counter",1).unwrap()),
          Arc::new(CodeImage::new(1,[1;32],1,())))
     }
+    #[test]
+    fn manifest_native_rejects_release_fingerprint_and_abi_mismatches(){
+        let vm=Vm::new(1,1).unwrap();
+        let (plan,image)=sample();
+        let original=plan.native_descriptor(7,&image).unwrap();
+        let mut variants=Vec::new();
+        let mut wrong=original.clone();wrong.frame_fingerprint[0]^=1;
+        variants.push(wrong);
+        let mut wrong=original.clone();wrong.frame_size+=1;
+        variants.push(wrong);
+        let mut wrong=original.clone();wrong.code_version+=1;
+        variants.push(wrong);
+        let mut wrong=original.clone();wrong.release_id[0]^=1;
+        variants.push(wrong);
+        let mut wrong=original.clone();wrong.state_schema+=1;
+        variants.push(wrong);
+        let mut wrong=original.clone();wrong.abi_major+=1;
+        variants.push(wrong);
+        let mut wrong=original.clone();wrong.symbol.push('x');
+        variants.push(wrong);
+        for descriptor in variants{
+            // Safety: validation fails before reaching native lookup.
+            let result=unsafe{CooperativeVmActor::spawn_manifest_native(
+                &vm,4,Arc::clone(&plan),Arc::clone(&image),
+                plan.contract().state_initial.clone(),1,&descriptor
+            )};
+            assert!(matches!(result,Err(VmActorBridgeError::Invalid(
+                Fault::InvalidPlan(_)
+            ))));
+        }
+        assert_eq!(vm.scheduler_handle().is_stopped(),false);
+    }
+    #[test]
+    fn manifest_native_requires_loaded_code_after_correct_identity(){
+        let vm=Vm::new(1,1).unwrap();
+        let (plan,image)=sample();
+        let descriptor=plan.native_descriptor(7,&image).unwrap();
+        // Safety: no native pointer is reached with this fixture.
+        let result=unsafe{CooperativeVmActor::spawn_manifest_native(
+            &vm,4,Arc::clone(&plan),Arc::clone(&image),
+            plan.contract().state_initial.clone(),1,&descriptor
+        )};
+        assert!(matches!(result,Err(VmActorBridgeError::Invalid(
+            Fault::InvalidPlan(_)
+        ))));
+    }
+
     #[test]
     fn loaded_native_bridge_rejects_images_without_library_before_spawn(){
         let vm=Vm::new(1,1).unwrap();
