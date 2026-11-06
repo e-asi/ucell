@@ -48,6 +48,43 @@ impl PreparedStacklessRelease{
     }
     pub fn release_counter(&self)->u64{self.release_counter}
     pub fn key_id(&self)->&str{&self.key_id}
+    /// Upgrade a paused group using ONLY the descriptor admitted from
+    /// this signed ARB. Callers cannot mix arbitrary CodeImage and
+    /// unverified frame metadata in this entrypoint.
+    ///
+    /// This is a process-local, sequential batch cutover, not a
+    /// cross-process transaction. On partial failure the underlying
+    /// coordinator attempts reverse MIR migration and keeps the group
+    /// paused for explicit reconciliation.
+    ///
+    /// # Safety
+    /// The signed DLL/SO's complete native dependency closure and the
+    /// operating-system loader environment MUST be trusted.
+    pub unsafe fn upgrade_paused_group(
+        &self,
+        batch:&mut ucell_nested_vm::vm_actor_upgrade_batch::
+            PausedCooperativeUpgradeBatch<'_>,
+        next_plan:Arc<ActorPlan>,
+        handler_id:u32,
+    )->Result<Vec<(u64,ucell_schema::Value)>,
+              ucell_nested_vm::vm_actor_upgrade_batch::CooperativeBatchError>{
+        use ucell_nested_vm::vm_actor_upgrade_batch::CooperativeBatchError;
+        use ucell_nested_vm::Fault;
+        let descriptor=self.descriptor(handler_id).ok_or_else(||
+            CooperativeBatchError::Partial{
+                completed:0,
+                cause:Fault::InvalidPlan(format!(
+                    "signed Stackless ARB has no Handler ID {handler_id}"
+                )),
+            }
+        )?;
+        // Safety: the descriptor and Arc are both sourced from the
+        // same authenticated PreparedStacklessRelease instance.
+        unsafe{batch.upgrade_all_native_manifest_or_rollback(
+            next_plan,Arc::clone(&self.image),descriptor
+        )}
+    }
+
     /// Spawn only a Handler whose ABI and symbol were checked against
     /// a verified ARB and whose native library is still CodeImage-pinned.
     ///
