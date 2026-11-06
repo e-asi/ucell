@@ -58,6 +58,16 @@ struct CodeBinding{
     image:Arc<CodeImage>,
     mode:Mode,
 }
+/// Pre-migration snapshot for an exact, revision-fenced reverse cutover.
+/// Never expose this as an unrestricted ActorStore downgrade.
+pub(crate) struct MirRollbackReceipt{
+    previous_plan:Arc<ActorPlan>,
+    previous_image:Arc<CodeImage>,
+    previous_state:WireValue,
+    previous_revision:u64,
+    installed_image:Arc<CodeImage>,
+    installed_revision:u64,
+}
 struct Driver{
     scheduler:SchedulerHandle,
     code:Mutex<CodeBinding>,
@@ -411,6 +421,76 @@ impl CooperativeVmActor{
         let valid=matches!(pinned,Ok((_,_,ref image))
             if Arc::ptr_eq(image,&binding.image));
         valid && pause.is_quiescent()
+    }
+    /// Capture the exact original release under the same pause and
+    /// binding locks used for migration. A batch owns this receipt
+    /// until either all releases pass, or a rollback is requested.
+    pub(crate) fn prepare_mir_rollback(
+        &self,pause:&ActorPause<VmActorCall>
+    )->Result<MirRollbackReceipt,Fault>{
+        if !pause.belongs_to(&self.actor)||!pause.is_quiescent(){
+            return Err(Fault::InvalidPlan("Actor rollback snapshot requires pause".into()));
+        }
+        let queue=lock(&self.driver.inner);
+        if self.driver.closing.load(Ordering::Acquire) ||
+           queue.inflight!=0 || queue.current.is_some() ||
+           !queue.queue.is_empty(){
+            return Err(Fault::InvalidPlan("Actor rollback snapshot has active work".into()));
+        }
+        let binding=lock(&self.driver.code);
+        if !matches!(binding.mode,Mode::Mir){
+            return Err(Fault::InvalidPlan("Actor rollback snapshot requires MIR".into()));
+        }
+        let (revision,state,image)=self.driver.store.snapshot_release(
+            binding.plan.contract()
+        )?;
+        if !Arc::ptr_eq(&image,&binding.image){
+            return Err(Fault::InvalidPlan("Actor rollback snapshot image mismatch".into()));
+        }
+        Ok(MirRollbackReceipt{
+            previous_plan:Arc::clone(&binding.plan),
+            previous_image:image,previous_state:state,
+            previous_revision:revision,
+            installed_image:Arc::clone(&binding.image),
+            installed_revision:revision,
+        })
+    }
+    /// Reverse one completed MIR cutover without reopening the Actor.
+    /// The ActorStore CAS rejects any outside mutation since migration.
+    pub(crate) fn rollback_mir_paused(
+        &self,pause:&ActorPause<VmActorCall>,receipt:MirRollbackReceipt
+    )->Result<u64,Fault>{
+        if !pause.belongs_to(&self.actor)||!pause.is_quiescent(){
+            return Err(Fault::InvalidPlan("Actor rollback requires own pause".into()));
+        }
+        let queue=lock(&self.driver.inner);
+        if self.driver.closing.load(Ordering::Acquire) ||
+           queue.inflight!=0 || queue.current.is_some() ||
+           !queue.queue.is_empty(){
+            return Err(Fault::InvalidPlan("Actor rollback has active work".into()));
+        }
+        let mut binding=lock(&self.driver.code);
+        if !matches!(binding.mode,Mode::Mir) ||
+           !Arc::ptr_eq(&binding.image,&receipt.installed_image){
+            return Err(Fault::InvalidPlan("Actor rollback installed image changed".into()));
+        }
+        if !pause.is_quiescent(){
+            return Err(Fault::Cancelled);
+        }
+        let revision=self.driver.store.rollback_paused_upgrade(
+            &receipt.previous_plan,&binding.plan,
+            receipt.installed_revision,&receipt.installed_image,
+            receipt.previous_revision,&receipt.previous_state,
+            Arc::clone(&receipt.previous_image)
+        )?;
+        let retired=std::mem::replace(&mut *binding,CodeBinding{
+            plan:receipt.previous_plan,image:receipt.previous_image,
+            mode:Mode::Mir,
+        });
+        drop(binding);
+        drop(queue);
+        drop(retired);
+        Ok(revision)
     }
     /// Commit an additive state-schema and MIR Handler upgrade at an
     /// authentic, quiescent VM Actor safepoint. The token is retained by
