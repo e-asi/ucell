@@ -804,6 +804,39 @@ mod tests{
         assert!(matches!(failure,Err(VmActorBridgeError::Invalid(_))));
     }
 
+    // Never actually called: validates the code-binding transition and
+    // rollback identity without executing unauthenticated native code.
+    unsafe extern "C" fn rollback_binding_stub(
+        _frame:*mut u8,_fuel:*mut u32
+    )->i32{2}
+    #[test]
+    fn native_installed_binding_can_reverse_to_original_mir_while_paused(){
+        let mut vm=Vm::new(1,1).unwrap();
+        let (plan,image)=sample();
+        let bridge=CooperativeVmActor::spawn(
+            &vm,4,Arc::clone(&plan),image,
+            plan.contract().state_initial.clone(),1
+        ).unwrap();
+        let pause=bridge.actor().request_pause_after_drain().unwrap();
+        assert!(pause.is_quiescent());
+        let mut receipt=bridge.prepare_mir_rollback(&pause).unwrap();
+        let next_image=Arc::new(CodeImage::new(2,[2;32],1,()));
+        let (revision,_)=bridge.switch_paused(
+            &pause,Arc::clone(&plan),Arc::clone(&next_image),
+            Mode::Native{handler_id:7,entry:rollback_binding_stub},true
+        ).unwrap();
+        receipt.mark_installed(next_image,revision);
+        assert_eq!(bridge.current_code_image().version,2);
+        assert_eq!(bridge.rollback_mir_paused(&pause,&receipt).unwrap(),2);
+        assert_eq!(bridge.current_code_image().version,1);
+        assert_eq!(bridge.store().snapshot().0,2);
+        assert!(pause.resume());
+        let result=bridge.try_call(7,vec![Value::U64(42)]).unwrap();
+        assert_eq!(result.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Ok(WireValue::U64(42)));
+        vm.shutdown();
+    }
+
     #[test]
     fn native_upgrade_rejects_unbound_descriptor_without_touching_actor(){
         let mut vm=Vm::new(1,1).unwrap();
