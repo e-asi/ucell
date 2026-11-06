@@ -196,7 +196,7 @@ fn actor_stackless_llvm_project(
 ///
 /// A shared object here is only a compiler artifact: the signed release
 /// loader still authenticates the binary and the exact frame manifest.
-fn build_stackless_library(output:&Path)->Result<PathBuf,String>{
+fn collect_stackless_units(output:&Path)->Result<Vec<(u32,PathBuf)>,String>{
  let mut units=Vec::new();
  for entry in fs::read_dir(output).map_err(|e|
   format!("read stackless build directory: {e}")
@@ -212,8 +212,14 @@ fn build_stackless_library(output:&Path)->Result<PathBuf,String>{
    if id.is_empty()||!id.bytes().all(|b|b.is_ascii_digit()){
     return Err(format!("invalid generated Handler ID: {basename}"));
    }
-   units.push((id.parse::<u32>().map_err(|e|
-    format!("invalid Handler ID in {basename}: {e}"))?,path));
+   let id=id.parse::<u32>().map_err(|e|
+    format!("invalid Handler ID in {basename}: {e}"))?;
+   let meta=fs::symlink_metadata(&path).map_err(|e|e.to_string())?;
+   if !meta.is_file()||meta.file_type().is_symlink()||
+      meta.len()==0||meta.len()>8*1024*1024{
+    return Err(format!("invalid generated LLVM Handler file: {basename}"));
+   }
+   units.push((id,path));
   }
  }
  units.sort_unstable_by_key(|unit|unit.0);
@@ -221,6 +227,10 @@ fn build_stackless_library(output:&Path)->Result<PathBuf,String>{
  if units.windows(2).any(|pair|pair[0].0==pair[1].0){
   return Err("duplicate Handler ID in stackless compilation".into());
  }
+ Ok(units)
+}
+fn build_stackless_library(output:&Path)->Result<PathBuf,String>{
+ let units=collect_stackless_units(output)?;
  let extension=std::env::consts::DLL_EXTENSION;
  let library=output.join(format!("actor-stackless.{extension}"));
  let mut command=Command::new("clang");
@@ -926,5 +936,38 @@ fn go()->Result<(),String>{
   _=>return Err(usage()),
  }
  Ok(())
+}
+#[cfg(test)]
+mod stackless_build_tests{
+ use super::*;
+ use std::time::{SystemTime,UNIX_EPOCH};
+ fn scratch()->PathBuf{
+  let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap()
+   .as_nanos();
+  let path=env::temp_dir().join(format!(
+   "ucell-stackless-collect-{}-{nonce}",process::id()
+  ));
+  fs::create_dir(&path).unwrap();
+  path
+ }
+ #[test]
+ fn stackless_build_collects_handlers_in_numeric_id_order(){
+  let root=scratch();
+  fs::write(root.join("handler-22.ll"),b"define i32 @a(){ret i32 0}").unwrap();
+  fs::write(root.join("handler-4.ll"),b"define i32 @b(){ret i32 0}").unwrap();
+  fs::write(root.join("native-frame-layout.txt"),b"metadata").unwrap();
+  let items=collect_stackless_units(&root).unwrap();
+  assert_eq!(items.iter().map(|(id,_)|*id).collect::<Vec<_>>(),
+   vec![4,22]);
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn stackless_build_rejects_empty_or_invalid_handler_source(){
+  let root=scratch();
+  assert!(collect_stackless_units(&root).is_err());
+  fs::write(root.join("handler-1.ll"),b"").unwrap();
+  assert!(collect_stackless_units(&root).is_err());
+  fs::remove_dir_all(root).unwrap();
+ }
 }
 fn main(){if let Err(err)=go(){eprintln!("{err}");process::exit(1);}}
