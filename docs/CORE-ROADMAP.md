@@ -182,6 +182,14 @@
 - 补充签名有效但 Handler frame size 被改写仍拒绝加载的测试，以及完整帧槽布局比对的测试源码。
 - **仍需验收与加固**：系统动态链接器在装载时可能执行构造器；ARB 签名仅确认证书授权的内容，不能自动认证 DLL/SO 的间接系统依赖或保证原生代码内存安全。目标目录和所有父目录必须对非受信任写者不可写；实际 Linux/Windows/macOS 动态库加载、跨版本 schema 热迁移与端到端性能测试尚未执行。进程内方案不引入 SQL、数据库事务或运行时 WAL。
 
+## 2026-11-06 已验签 Stackless 原生发布与多 Actor 热更新的直接衔接（SRC）
+
+- `PreparedStacklessRelease::upgrade_paused_group(&mut PausedCooperativeUpgradeBatch, Arc<ActorPlan>, handler_id)` 将**从同一份已验签 ARB** 生成的 CodeImage 和 Handler 描述符直接交给底层原生分组升级器。调用方无需、也无法通过此封装混搭另一个动态库 CodeImage 与其他发布的 frame descriptor；未知 Handler ID 在开始任何提交之前拒绝。
+- 在整个暂停批次中，原生升级沿用完整的 ABI、符号、Schema、CodeImage 和发行身份预检；在部分提交失败后尝试逆序恢复旧 MIR 状态与执行入口。只要回滚发生冲突，就保留整个批次的暂停令牌，不自动开放邮箱。
+- `prepare_signed_stackless` 新增拒绝 `code_version=0` 与 `release_counter=0`，避免不具备正向发布身份的原生 CodeImage 进入动态加载。旧 Actor 的单调版本比较依然由 `CooperativeVmActor` 升级预检/ActorStore 最终 CAS 维护。
+- 新增经过验签发布对象封装后仍拒绝未知 Handler 的负向测试；断言原 Actor CodeImage、状态 revision 不变化且可取消整组暂停。
+- **重要限制**：本轮仍是源码开发，尚未运行 Cargo 编译、单元测试或实际原生 SO/DLL 端到端验收。实际运维调用仍需保证 Ed25519 信任根、目标平台、最低 release counter、所有动态依赖的可信来源及受保护加载路径。该机制是进程内分组协调，并非跨节点原子事务。
+
 ## 约束与架构边界
 
 1. **语言核心绝不依赖 SQL / PostgreSQL / 远端数据库 / 外部权威租约。**
