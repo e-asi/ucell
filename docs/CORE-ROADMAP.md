@@ -126,6 +126,11 @@
 - 增补真实 Actor 工作租约未释放前拒绝切换、租约释放后允许前向切换的回归；旧 CodeImage 被保留至锁外销毁，新版本身份可通过 `current_code_image()` 检查。
 - **待继续**：已经通过可信发布链认证的新原生 DLL/SO 的实际 end-to-end 执行测试、批量 Actor 升级的原子回滚、热更新跨 Actor 的总发布控制、async/await 与 Reactor 完整化。所有功能仍为源码实现，尚未运行 Cargo 编译/单测。
 
+## 2026-11-06 同一 Actor 地址在线热升级示例（SRC）
+
+- 新增 `examples/vm-actor-bridge/src/bin/hot_upgrade.rs`，演示从 v1 `Counter` 源码构建 ActorPlan，VM Scheduler 接收首条消息并提交状态，取得同一 Actor 的 pause safepoint，执行 v2 additive 状态迁移及新 MIR Handler/CodeImage 切换，显式 resume，再向**相同 ActorId**投递新版消息并检查返回语义、旧状态迁移值、revision 连续性。
+- 验收阶段执行 `cargo run -p ucell-vm-actor-bridge-demo --bin hot_upgrade`。本阶段仍未实际编译执行；示例仅覆盖同进程 MIR 热更新，不代表跨多个 Actor 的整体发布原子性或 DLL/SO 原生热加载已获验收。
+
 ## 约束与架构边界
 
 1. **语言核心绝不依赖 SQL / PostgreSQL / 远端数据库 / 外部权威租约。**
