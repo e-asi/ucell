@@ -25,6 +25,9 @@ fn effect(callee:&str,args:Vec<Value>)->Vec<u8>{
   (2,Value::Array(args)),
  ]))).expect("small canonical development effect")
 }
+// Mirrors the GuestAsyncV1 out-parameter shape: three writable spans plus
+// outcome, kind and request id. Splitting it would diverge from the ABI.
+#[allow(clippy::too_many_arguments)]
 fn produce(
  next:Vec<u8>,effect:Vec<u8>,result:Vec<u8>,
  next_ptr:*mut MutableByteSpan,effect_ptr:*mut MutableByteSpan,

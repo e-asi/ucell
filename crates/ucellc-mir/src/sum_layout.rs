@@ -407,6 +407,9 @@ pub fn constant_expr(ty:&Type,expr:&Expr)->Result<(String,Vec<u8>)>{
    (ValueShape::U64,Expr::UnsignedInteger(n))=>Ok(Value::U64(*n)),
    (ValueShape::U64,Expr::Integer(n)) if *n>=0=>Ok(Value::U64(*n as u64)),
    (ValueShape::Bool,Expr::Boolean(n))=>Ok(Value::Bool(*n)),
+   // A nullary Option needs no argument list: `None` and `None()`
+   // denote the same constant in every position that expects Option.
+   (ValueShape::Option(_),Expr::Variable(name)) if name=="None"=>Ok(Value::None),
    (ValueShape::Option(child),Expr::Call{callee,arguments})=>{
     let Expr::Variable(name)=callee.as_ref() else{
      return bad("Option constant constructor must use a direct name");

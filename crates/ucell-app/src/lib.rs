@@ -141,6 +141,8 @@ impl ProgramCell{
   cell.revision=revision;
   Ok(revision)
  }
+ /// Convenience wrapper used by tests only: drop the schema version.
+ #[cfg(test)]
  fn dispatch(&self,actor:ActorId,inbound:&Inbound)->Result<Value,GuestError>{
   self.dispatch_with_version(actor,inbound).map(|(_,value)|value)
  }
@@ -289,10 +291,15 @@ enum Inbound{
  /// Only the Actor worker receives this command, outside guest dispatch.
  Snapshot(mpsc::SyncSender<Result<StateTicket,GuestError>>),
 }
+/// Result of a dispatch that also yields the schema version it ran under.
+type VersionedReply=Result<(u32,Value),GuestError>;
+/// Reply delivered only after the state turn committed, carrying the
+/// execution schema version so a concurrent migration cannot relabel it.
+type VersionedCallback=Box<dyn FnOnce(VersionedReply)+Send+'static>;
 enum ReplySink{
  Channel(mpsc::SyncSender<Result<Value,GuestError>>),
  Callback(Box<dyn FnOnce(Result<Value,GuestError>)+Send+'static>),
- VersionedCallback(Box<dyn FnOnce(Result<(u32,Value),GuestError>)+Send+'static>),
+ VersionedCallback(VersionedCallback),
 }
 impl ReplySink{
  fn deliver(self,result:Result<Value,GuestError>){

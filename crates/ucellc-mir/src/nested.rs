@@ -112,7 +112,7 @@ struct LoopFrame{
  break_edges:Vec<(Block,HashMap<String,Reg>)>,
 }
 struct Lower<'a>{
- name:String,signature:Signature,all:&'a HashMap<String,Signature>,
+ signature:Signature,all:&'a HashMap<String,Signature>,
  kinds:Vec<ValueShape>,parameters:Vec<Reg>,
  blocks:Vec<BasicBlock>,current:Block,locals:HashMap<String,Reg>,
  loops:Vec<LoopFrame>,capture_names:Vec<String>,recoverable:bool,
@@ -1055,7 +1055,7 @@ pub fn lower_with_captures(
    captured.push(shape(&param.ty)?);
   }
   let mut builder=Lower{
-   name:f.name.clone(),signature:signature.clone(),all:&signatures,
+   signature:signature.clone(),all:&signatures,
    parameters:Vec::new(),kinds:Vec::new(),
    blocks:vec![BasicBlock{operations:Vec::new(),exit:None}],
    current:Block(0),locals:HashMap::new(),loops:Vec::new(),

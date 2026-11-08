@@ -247,6 +247,9 @@ impl<'a> Generator<'a>{
       "break;\n"
      }else{"continue;\n"});
     }
+    Statement::Match{..}=>return reject(
+     "match is unsupported in the bootstrap Actor backend; use the LLVM Actor backend"
+    ),
    }
   }
   self.locals=previous;
@@ -649,6 +652,16 @@ mod tests{
  fn refuses_unlowered_async_and_unknown_state(){
   let ast=parse("actor X { state { @id(1) n:i64=0 } async on @id(1) Run()->i64 { return 3; } }").unwrap();
   assert!(generate(&ast,"X",1,Path::new("/some/ucell")).is_err());
+ }
+ #[test]
+ fn bootstrap_actor_rejects_unlowered_match_with_a_diagnostic(){
+  let ast=parse("actor X{state{@id(1) n:i64=0}
+   on @id(1) Read()->i64{match true{true=>{return 1;},false=>{return 0;}}}}")
+   .unwrap();
+  let error=match generate(&ast,"X",1,Path::new("/tmp")){
+   Err(error)=>error,Ok(_)=>panic!("bootstrap match must fail closed"),
+  };
+  assert!(error.0.contains("match is unsupported"),"{error:?}");
  }
 
  #[test]

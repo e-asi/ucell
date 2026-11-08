@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind,AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64,Ordering};
-use std::sync::{Arc,Mutex,MutexGuard,Weak};
+use std::sync::{Arc,Mutex,MutexGuard};
 use crate::{ImagePin,PinnedResource,RetainReason};
 
 static NEXT_REGISTRY:AtomicU64=AtomicU64::new(1);
@@ -145,6 +145,7 @@ impl<F>Drop for CallbackRegistry<F>{
 mod tests{
  use super::*;
  use crate::ResidencyRegistry;
+ use std::sync::Weak;
  use std::sync::atomic::{AtomicBool,Ordering};
  use ucell_code_lifetime::CodeImage;
 

@@ -4,6 +4,11 @@
 //! CodeImage Arc stays pinned across scheduler work stealing and yields.
 //! All external calls are rejected at admission; no Actor state is committed
 //! until the owner receives the complete, validated return value.
+// Function signatures here mirror Typed MIR continuation-state shapes and
+// GuestV1/GuestAsyncV1 parameter order. Grouping them into ad-hoc structs
+// would decouple the interpreter from the ABI it has to reproduce, so the
+// argument-count lint is allowed for this crate only.
+#![allow(clippy::too_many_arguments)]
 pub mod actor;
 pub mod vm_actor_bridge;
 pub mod vm_actor_cooperative;

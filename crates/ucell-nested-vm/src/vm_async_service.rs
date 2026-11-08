@@ -18,6 +18,8 @@ use crate::wait_registry::{WaitRegistry,WaitError,WaitTicket,WaitStats,Wake};
 fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
     m.lock().unwrap_or_else(|p|p.into_inner())
 }
+/// Waits revoked from one paused Actor, each paired with its settlement.
+type RevokedWaits=Vec<(u64,Result<AsyncOutcome,VmAsyncError>)>;
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum VmAsyncError{
     InvalidCapacity,InvalidNamespace,Closed,Full,DuplicateNamespace,UnknownNamespace,
@@ -260,7 +262,7 @@ impl VmAsyncService{
             state.tasks.remove(&namespace)
                 .ok_or(VmAsyncError::UnknownNamespace)?
         };
-        let outcome=removed.task.take_result().ok_or_else(||
+        let outcome=removed.task.take_result().ok_or(
             VmAsyncError::Task(AsyncWakeError::Cancelled)
         )?;
         drop(removed); // Actor exit hooks run outside the service mutex.
@@ -279,7 +281,7 @@ impl VmAsyncService{
     pub fn revoke_paused_actor_waits(
         &self,actor:&CooperativeVmActor,
         pause:&ActorPause<crate::vm_actor_bridge::VmActorCall>,
-    )->Result<Vec<(u64,Result<AsyncOutcome,VmAsyncError>)>,VmAsyncError>{
+    )->Result<RevokedWaits,VmAsyncError>{
         if !pause.belongs_to(actor.actor()){
             return Err(VmAsyncError::InvalidPause);
         }

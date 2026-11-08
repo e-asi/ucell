@@ -32,7 +32,7 @@ fn awaited(stmt:&Statement)->bool{
   Statement::Return(None)|Statement::Break|Statement::Continue=>false,
  }
 }
-fn field_write<'a>(stmt:&'a Statement)->Option<(&'a str,&'a str,&'a Expr)>{
+fn field_write(stmt:&Statement)->Option<(&str,&str,&Expr)>{
  let Statement::Expr(Expr::Binary{operator,left,right})=stmt else{
   return None;
  };

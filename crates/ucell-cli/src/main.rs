@@ -41,9 +41,10 @@ fn files(dir:&Path,root:&Path,output:&mut BTreeMap<String,Entry>)->Result<(),Str
   if relative==PathBuf::from("ucell.toml"){continue;}
   let name=relative.components().map(|c|c.as_os_str().to_string_lossy())
    .collect::<Vec<_>>().join("/");
-  let ext=item.path().extension().and_then(|e|e.to_str()).unwrap_or("");
+  let path=item.path();
+  let ext=path.extension().and_then(|e|e.to_str()).unwrap_or("");
   let kind=match ext{"so"|"dll"=>1,"schema"=>3,_=>2};
-  let bytes=fs::read(item.path()).map_err(|e|e.to_string())?;
+  let bytes=fs::read(&path).map_err(|e|e.to_string())?;
   if output.insert(name,Entry{kind,bytes}).is_some(){return Err("duplicate path".into());}
  }
  Ok(())

@@ -673,7 +673,7 @@ mod tests{
   assert!(built.generated.source.contains("ucell_guest_v1"));
   assert!(built.generated.source.contains("checked_state(&state)"));
   assert!(built.generated.source.contains("decode_typed("));
-  assert!(built.generated.source.contains("return Ok(Value::Null)")==false);
+  assert!(!built.generated.source.contains("return Ok(Value::Null)"));
   assert!(built.generated.source.contains(
    "extern \"C\" { fn ucell_actor_Inbox_Echo_invoke("
   ));

@@ -1589,9 +1589,9 @@ mod tests {
             ActorDecision::Continue
         }).unwrap();
         let released=Arc::new(AtomicUsize::new(0));
-        actor.try_send(Msg(Arc::clone(&released))).unwrap();
+        assert!(actor.try_send(Msg(Arc::clone(&released))).is_ok());
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        actor.try_send(Msg(Arc::clone(&released))).unwrap();
+        assert!(actor.try_send(Msg(Arc::clone(&released))).is_ok());
         assert!(actor.close_after_drain());
         assert!(actor.close());
         assert_eq!(released.load(Ordering::SeqCst),1);
@@ -1691,9 +1691,9 @@ mod tests {
             ActorDecision::Continue
         }).unwrap();
         let dropped=Arc::new(AtomicUsize::new(0));
-        actor.try_send(Reenter{owner:None,dropped:Arc::clone(&dropped)}).unwrap();
+        assert!(actor.try_send(Reenter{owner:None,dropped:Arc::clone(&dropped)}).is_ok());
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        actor.try_send(Reenter{owner:None,dropped:Arc::clone(&dropped)}).unwrap();
+        assert!(actor.try_send(Reenter{owner:None,dropped:Arc::clone(&dropped)}).is_ok());
         let batch=vec![
             Reenter{owner:Some(actor.clone()),dropped:Arc::clone(&dropped)},
             Reenter{owner:Some(actor.clone()),dropped:Arc::clone(&dropped)},
@@ -1974,7 +1974,9 @@ mod tests {
     #[test]
     fn explicit_close_drops_pending_messages_outside_the_mailbox_lock() {
         struct ReenterOnDrop(ActorRef<GuardedMessage>);
-        struct GuardedMessage(Option<Box<ReenterOnDrop>>);
+        // The payload exists only to be DROPPED outside the mailbox lock;
+        // reading it would defeat the point of the test.
+        struct GuardedMessage(#[allow(dead_code)] Option<Box<ReenterOnDrop>>);
         impl Drop for ReenterOnDrop {
             fn drop(&mut self) {
                 // Deadlocks if the abandoned message is destroyed while
@@ -1990,9 +1992,9 @@ mod tests {
             release_rx.recv().unwrap();
             ActorDecision::Continue
         }).unwrap();
-        actor.try_send(GuardedMessage(None)).unwrap();
+        assert!(actor.try_send(GuardedMessage(None)).is_ok());
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        actor.try_send(GuardedMessage(Some(Box::new(ReenterOnDrop(actor.clone()))))).unwrap();
+        assert!(actor.try_send(GuardedMessage(Some(Box::new(ReenterOnDrop(actor.clone()))))).is_ok());
         assert!(actor.close());
         assert!(!actor.close());
         assert_eq!(actor.status().stop_reason, Some(StopReason::ExplicitClose));
@@ -2131,8 +2133,6 @@ mod tests {
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),
             ActorExit{id:actor.id(),reason:StopReason::Panicked});
         assert!(actor.is_quiescent());
-        // Break the test fixture's cell -> ActorRef -> handler -> cell cycle.
-        *lock(&cell)=None;
     }
 
     #[test]
@@ -2207,7 +2207,7 @@ mod tests {
         let actor=runtime.spawn(2,|_:SlowDrop,_|ActorDecision::Continue).unwrap();
         let started=Arc::new(AtomicBool::new(false));
         let release=Arc::new(AtomicBool::new(false));
-        actor.try_send(SlowDrop(Arc::clone(&started),Arc::clone(&release))).unwrap();
+        assert!(actor.try_send(SlowDrop(Arc::clone(&started),Arc::clone(&release))).is_ok());
         let (event_tx,event_rx)=mpsc::sync_channel(1);
         actor.watch_exit(event_tx).unwrap();
         let other=actor.clone();

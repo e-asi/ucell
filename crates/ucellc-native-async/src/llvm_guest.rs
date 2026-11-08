@@ -72,7 +72,7 @@ pub fn generate(
    .unwrap_or_else(||"None".into())).unwrap();
  writeln!(source,"extern \"C\" {{\n #[link_name={:?}]\n fn run_scalar_machine(state:u32,slots:*mut u64,result:*mut u64,effects:*mut u64,next:*mut u32,ordinal:*mut u32,argc:*mut u32)->i32;\n}}",module.symbol).unwrap();
  source.push_str(BRIDGE_TEMPLATE);
- let package=format!("ucell_llvm_async_{}",qualified.to_ascii_lowercase().replace('.','_'));
+ let package=format!("ucell_llvm_async_{}",qualified.to_ascii_lowercase().replace('.',"_"));
  if package.bytes().any(|x|!x.is_ascii_alphanumeric()&&x!=b'_'){
   return Err(Error("invalid LLVM generated package name".into()));
  }

@@ -2,11 +2,27 @@
 
 An experimental native Actor language, signed single-file packaging and versioned hot-upgrade runtime. Design authority: the v2.2 Chinese plan in the repository root.
 
-STATUS: early prototype, not production-ready. New code has not yet been compiled/tested, per development workflow request.
+STATUS: early prototype, not production-ready. On 2026-11-08 the workspace passes `cargo test --workspace --all-features` with 1060 tests and 0 failures, `cargo clippy --workspace --all-targets --all-features -- -D warnings` is clean, and — with clang 23.1.4 on Windows — the native path runs: `compiler-native-windows.ps1` executes 25 cases at O0/O2, all 26 `main` examples and 3 multi-file projects build and run, and every one of the 9 verification scripts exits 0, including signed native Actor V1->V2 upgrade over the same TCP connection and native GuestAsyncV1 await/resume (result 43). The language emits real output for the first time: `String`, `print`, `print_i64`, `print_u64` and `print_bool` lower to module-level NUL-terminated constants and libc `printf` ([记录](工程记录/文本输出实施-2026-11-08.md)). Linux, benchmarks, TLS, user-defined `struct`/`enum` and full VM acceptance remain pending. Historical source-only notes below describe earlier checkpoints.
+
+手动复验：`./scripts/gate-windows.ps1` 一键跑完 CI 的全部内容（`-SkipNative` 只跑测试与 lint，不需要 clang）。
+CI 现在在 push/PR 时自动执行测试、`clippy -D warnings` 与 8 个原生脚本，见 `.github/workflows/runtime-s0.yml`。
+改动与验证边界见 [本轮 workspace + 原生验证记录](工程记录/工作区验证-2026-11-08.md) 与 [编译器验证记录](工程记录/编译器验证-2026-11-08.md)。
+
+## 文档结构
+
+文档按性质分三处，全部使用中文文件名：
+
+| 目录 | 内容 | 入口 |
+|---|---|---|
+| `docs/` | **语言设计**：语法、类型系统、编译器与 MIR、LLVM 代码生成、异步与续延、Actor 运行时、热升级、原生 ABI 与打包 | [文档索引](docs/README.md) |
+| `工程记录/` | 开发进度、验证结果、代码审查与单次实施记录（不作为设计依据） | [工程记录](工程记录/README.md) |
+| `基础设施实现/` | 与语言语义无关的实现细节：通信协议与传输、平台 IO 驱动、持久化归档 | [基础设施实现](基础设施实现/README.md) |
+
+上层设计依据仍是仓库根目录的 `ucell_新编程语言_技术设计与开发计划书_v2.2.md`。
 
 ## 当前开发方向：编程语言本体优先（2026-11-02）
 
-**开发路线：[docs/CORE-ROADMAP.md](docs/CORE-ROADMAP.md)**
+**开发路线：[工程记录/核心路线图.md](工程记录/核心路线图.md)**
 
 当前按顺序推进：**.cer 编译器（语法、泛型、类型系统、错误处理、LLVM）→ Actor 运行时与高并发 → 单文件热更新 → 系统性能优化 → 标准库生态**。
 
@@ -39,7 +55,7 @@ Native clang build example:
     cargo run -p ucellc -- build examples/hello/main.cer
     cargo run -p ucellc -- run examples/hello/main.cer
 
-Pending: work stealing, async, supervision, native callback lifecycle, complete official ARB v1, secure staging, IOCP/epoll, full Actor codegen, wire adapters, distributed runtime, fuzz and benchmark gates. See docs/compiler-status.md and docs/adr/0001-runtime-spike.md. All work remains on feature/runtime-s0 until verified.
+Pending: work stealing, async, supervision, native callback lifecycle, complete official ARB v1, secure staging, IOCP/epoll, full Actor codegen, wire adapters, distributed runtime, fuzz and benchmark gates. See 工程记录/编译器状态.md and docs/架构决策-0001-运行时原型.md. All work remains on feature/runtime-s0 until verified.
 
 ## Native hot upgrade S0 prototype
 
@@ -54,7 +70,7 @@ Compiler partial MIR tool:
 
     cargo run -p ucellc -- emit-mir examples/hello/main.cer
 
-See docs/CHECKPOINT.md for exact implementation boundaries and remaining P0 work. Automated CI runs have been deferred to manual triggering at the final verification gate.
+See 工程记录/开发检查点.md for exact implementation boundaries and remaining P0 work. Automated CI runs have been deferred to manual triggering at the final verification gate.
 
 ## Native .cer Actor bootstrap (source-only)
 
@@ -74,8 +90,8 @@ conversion. Intended scripts:
     ./scripts/cer-native-spike-windows.ps1
 
 No compiled binaries or tests were executed at this checkpoint. Generated code,
-the ABI and the ARB file layout remain provisional. See docs/actor-compat.md,
-docs/actor-wire.md, docs/native-abi-v1.md and docs/counter-journal.md.
+the ABI and the ARB file layout remain provisional. See docs/Actor兼容性.md,
+基础设施实现/网络通信/Actor通信-总览.md, docs/原生ABI-v1.md and 基础设施实现/持久化归档/计数器日志.md.
 
 ## Versioned messages and async continuation (experimental)
 
@@ -106,7 +122,7 @@ Source-only examples and intended commands:
 The above commands have not been run or validated. The async executor
 is not a native GuestV1 async backend; true stackless Actor scheduling,
 direct LLVM async lowering and supported I/O completion are still pending.
-The source-level implementation checkpoint is in docs/CHECKPOINT.md.
+The source-level implementation checkpoint is in 工程记录/开发检查点.md.
 
 ## New native async milestone (experimental)
 
@@ -137,7 +153,7 @@ real OS IOCP/epoll integration and complete async Actor state migration
 are not yet implemented. Tests, compiles and benchmarks are deferred.
 
 Provisional C/C++ native guest interop is available in
-`include/ucell_guest_abi.h`; see `docs/native-abi-c-interop.md`.
+`include/ucell_guest_abi.h`; see `docs/原生ABI-C互操作.md`.
 The header has not been conformance-tested across toolchains.
 
 
@@ -185,7 +201,7 @@ Final-gate example scripts only (NOT executed):
     bash scripts/cer-llvm-async-linux.sh
     ./scripts/cer-llvm-async-windows.ps1
 
-See docs/llvm-async-native-guest.md. This restricted backend still lacks
+See docs/LLVM异步原生访客.md. This restricted backend still lacks
 full language/ABI conformance and production performance validation.
 
 
@@ -270,10 +286,10 @@ Final acceptance only (NOT EXECUTED):
 
     cargo test -p ucell-net -p ucell-app -p ucell-wire
 
-Relevant notes are in docs/host-actor-wire-server.md,
-docs/actor-wire-memory-budgets.md,
-docs/actor-wire-incomplete-budget.md and
-docs/reactor-stop-admission-fence.md.
+Relevant notes are in 基础设施实现/网络通信/宿主Actor通信服务端.md,
+基础设施实现/网络通信/Actor通信-内存预算.md,
+基础设施实现/网络通信/Actor通信-不完整预算.md and
+基础设施实现/平台IO/反应器停止准入栅栏.md.
 
 
 ## Recent source work: connection lifetimes, Actor shutdown, LLVM frame v2
@@ -321,7 +337,7 @@ Source: crates/ucell-net/src/read_reactor.rs,
 crates/ucell-net/src/wire_routed.rs,
 crates/ucell-net/src/wire_replies.rs,
 crates/ucell-net/src/wire_calls.rs,
-docs/wire-reply-v1.md.
+基础设施实现/网络通信/通信-回复v1.md.
 
 This remains a plaintext-loopback-by-default prototype; native
 Windows IOCP, authenticated TLS/QUIC, complete async client transport,
@@ -346,10 +362,10 @@ Final-only validation commands (NOT EXECUTED):
     cargo test -p ucell-net -p ucell-app -p ucell-wire
     cargo test -p ucell-runtime
 
-See docs/mio-async-rpc-client.md,
-docs/versioned-actor-tcp-reply-bridge.md,
-docs/wire-rpc-live-actor-upgrade.md,
-docs/tcp-fin-half-close-reply.md.
+See 基础设施实现/网络通信/mio-异步RPC客户端.md,
+基础设施实现/网络通信/版本化Actor-TCP回复桥.md,
+基础设施实现/网络通信/通信-RPC运行中Actor升级.md,
+基础设施实现/网络通信/tcp-FIN半关闭回复.md.
 
 No real IOCP, TLS authentication or benchmarked throughput yet.
 
@@ -370,7 +386,7 @@ virtual backlog bypass Poll indefinitely.
 Final-only acceptance cases (NOT RUN):
     cargo test -p ucell-net -p ucell-app -p ucell-wire
 
-See docs/wire-rpc-session-namespace.md,
-docs/mio-rpc-cancel-safe.md,
-docs/mio-poll-fairness.md,
-docs/wire-rpc-multiclient-cancellation-tests.md.
+See 基础设施实现/网络通信/通信-RPC会话命名空间.md,
+基础设施实现/网络通信/mio-RPC取消安全.md,
+基础设施实现/网络通信/mio-poll公平性.md,
+基础设施实现/网络通信/通信-RPC多客户端取消测试.md.

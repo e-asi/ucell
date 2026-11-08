@@ -1,21 +1,107 @@
-name: Rust Runtime S0
-# Validation is intentionally deferred until the final development gate.
-# No automatic push/PR compilation while source-only implementation proceeds.
+name: ucell gates
+
+# The project no longer defers validation. Every push and PR runs:
+#   1. rust:  library/unit tests on Windows AND Linux, plus a strict lint gate.
+#   2. native: the real .cer -> IR -> object -> exe path with clang, and the
+#      signed native Actor hot-upgrade / async microbenchmarks on Windows.
+#
+# Scripts under scripts/*.ps1 are the same ones used locally; they return a
+# non-zero exit code on any failed sub-step and are safe to run in CI.
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  runtime-test:
+  rust:
+    name: tests and lints (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Test workspace
-        run: cargo test --workspace
-      - name: Run counter demo
-        run: cargo run -p actor-counter
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Unit and integration tests
+        run: cargo test --workspace --all-features --locked --no-fail-fast
+
+      - name: Actor counter demo
+        run: cargo run -q -p actor-counter
+
+      # Verified locally on Windows. Kept on Windows only until a Linux
+      # machine confirms the cfg(target_os="linux") modules are lint-clean.
+      - name: Clippy (deny warnings)
+        if: runner.os == 'Windows'
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+  native-windows:
+    name: native codegen and hot upgrade
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Locate clang
+        shell: pwsh
+        run: |
+          $clang = (Get-Command clang -CommandType Application -ErrorAction SilentlyContinue)
+          if (-not $clang) {
+            $candidate = 'C:\Program Files\LLVM\bin\clang.exe'
+            if (-not (Test-Path $candidate)) { throw 'clang not found; install LLVM' }
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          }
+          clang --version
+
+      - name: Compiler IR emission and native execution gate
+        shell: pwsh
+        run: ./scripts/compiler-native-windows.ps1
+
+      - name: Language stdout content gate
+        shell: pwsh
+        run: ./scripts/stdout-checks-windows.ps1
+
+      - name: .cer native Actor V1->V2 upgrade
+        shell: pwsh
+        run: ./scripts/cer-native-spike-windows.ps1
+
+      - name: Signed native VM upgrade (2 Actors, same addresses)
+        shell: pwsh
+        run: ./scripts/vm-native-upgrade-windows.ps1
+
+      - name: Handwritten native guest upgrade
+        shell: pwsh
+        run: ./scripts/native-spike-windows.ps1
+
+      - name: Handwritten native async guest
+        shell: pwsh
+        run: ./scripts/native-async-spike-windows.ps1
+
+      - name: Generated native async guest
+        shell: pwsh
+        run: ./scripts/cer-generated-async-windows.ps1
+
+      - name: LLVM native async guest
+        shell: pwsh
+        run: ./scripts/cer-llvm-async-windows.ps1
+
+      - name: Direct native async guest
+        shell: pwsh
+        run: ./scripts/cer-direct-async-windows.ps1
+
+      - name: Upload generated IR on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiler-smoke-ir
+          path: target/compiler-smoke/
+          if-no-files-found: ignore

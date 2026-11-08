@@ -189,9 +189,8 @@ impl NativeActorArtifacts{
   if single.is_some()&&multiple.is_some(){
    return Err(invalid("single and multi patches cannot be signed together"));
   }
-  if single.is_some()||multiple.is_some(){
-   if contract.is_none(){return Err(invalid("patch lacks signed async contract"));}
-  }
+  if (single.is_some()||multiple.is_some())
+   && contract.is_none(){return Err(invalid("patch lacks signed async contract"));}
   if let Some(bytes)=single{
    let patch=AsyncStatePatchPlan::decode(&bytes,&self.schema)?;
    if !async_handlers.contains(&patch.message_id){

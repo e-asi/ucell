@@ -4,7 +4,7 @@
 //! NOT changed while this task yielded. The VM is responsible for
 //! serializing commits under its mailbox/revision CAS.
 use std::collections::HashMap;
-use std::sync::{Arc,Mutex,MutexGuard};
+use std::sync::{Arc,Mutex};
 use ucell_code_lifetime::CodeImage;
 use ucell_schema::Value as WireValue;
 use ucellc_actor::nested_contract::{ActorTypeContract,decode_typed,encode_typed};
@@ -598,7 +598,7 @@ mod tests{
   let plan=plan();
   let artifact=plan.native_machine(9).unwrap();
   assert!(artifact.llvm_ir.contains("switch i32 %pc"));
-  assert!(artifact.llvm_ir.contains("phi")==false||
+  assert!(!artifact.llvm_ir.contains("phi")||
    artifact.llvm_ir.contains("switch i32 %pred"));
   assert_eq!(artifact.layout.output_state.len(),2);
   NATIVE_FRAME_SIZE.store(artifact.layout.size,Ordering::Release);
@@ -621,8 +621,10 @@ mod tests{
    store.start_native(&plan,image(),9,&[],native_reset_stub)
   }.unwrap();
   assert!(old.run_slice(1));
-  assert!(old.run_slice(1)==false);
-  assert!(stale.run_slice(2)==false);
+  assert!(!old.run_slice(1));
+  // The stub deliberately yields at pc=1 even with leftover fuel.
+  assert!(stale.run_slice(2));
+  assert!(!stale.run_slice(1));
   assert_eq!(store.commit_native(&old).unwrap(),Some(WireValue::Null));
   assert_eq!(store.snapshot().0,101);
   assert_eq!(plan.contract().read_state_field(&store.snapshot().1,1).unwrap(),

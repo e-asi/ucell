@@ -39,7 +39,7 @@ pub fn generate(
             let start=native.find("define i32 @").ok_or_else(||CodegenError(
                 "LLVM Actor body has no defined native symbol".into()
             ))?;
-            llvm_ir.push_str("\n");
+            llvm_ir.push('\n');
             llvm_ir.push_str(&native[start..]);
         }
     }

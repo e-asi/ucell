@@ -333,8 +333,8 @@ fn run(
    partial_deadline_delay(partial_write_started,now,partial_write_timeout)
    .is_some_and(|delay|delay.is_zero())||
    partial_deadline_delay(stalled_write_started,now,write_stall_timeout)
-   .is_some_and(|delay|delay.is_zero())
-  ){fatal=true;break;}
+    .is_some_and(|delay|delay.is_zero())
+   {break;}
   if shared.book.expire(now)>0{
    shared.prune_epoch.fetch_add(1,Ordering::Release);
   }
@@ -366,12 +366,13 @@ fn run(
     Err(TryRecvError::Empty|TryRecvError::Disconnected)=>break,
    }
   }
-  if connected&&writable!=!pending.is_empty(){
-   writable=!pending.is_empty();
+  let want_writable=!pending.is_empty();
+  if connected&&writable!=want_writable{
+   writable=want_writable;
    let interest=if writable{Interest::READABLE|Interest::WRITABLE}
     else{Interest::READABLE};
    if poll.registry().reregister(&mut socket,SOCKET,interest).is_err(){
-    fatal=true;break;
+    break;
    }
   }
   if connected&&write_ready{
@@ -498,7 +499,7 @@ fn run(
       let _=ready_tx.send(Ok(()));
       read_ready=event.is_readable();
       write_blocked=false;
-      write_ready=!pending.is_empty();
+      write_ready = !pending.is_empty();
      }
      Err(error) if error.kind()==io::ErrorKind::NotConnected=>{},
      Err(error)=>{
@@ -510,7 +511,7 @@ fn run(
     if event.is_readable()||event.is_read_closed(){read_ready=true;}
     if event.is_writable(){
      write_blocked=false;
-     write_ready=!pending.is_empty();
+     write_ready = !pending.is_empty();
     }
     if event.is_error()||event.is_write_closed(){fatal=true;}
    }

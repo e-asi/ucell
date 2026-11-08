@@ -21,6 +21,9 @@ const EVENT_BATCH:usize=1024;
 const MAX_CHUNK:usize=64*1024;
 const PER_SOCKET_TURN:usize=256*1024;
 const MAX_ACCEPT_PER_TURN:usize=128;
+// The accept budget must stay finite and small: a turn that accepts
+// unbounded peers starves read and write work on the same poll thread.
+const _:()=assert!(MAX_ACCEPT_PER_TURN>0&&MAX_ACCEPT_PER_TURN<=1024);
 const MAX_SEND_BYTES:usize=ucell_wire::MAX_FRAME+4;
 const MAX_OUTBOUND_BYTES:usize=32*1024*1024;
 const MAX_PER_CONNECTION_OUTBOUND:usize=4*1024*1024;
@@ -188,7 +191,6 @@ impl ReadHandle{
   drop(sender);
   let _=self.shared.waker.wake();
  }
- pub fn is_stopped(&self)->bool{self.shared.stopped.load(Ordering::Acquire)}
 }
 pub struct StartReceipt(Receiver<io::Result<()>>);
 impl StartReceipt{
@@ -851,8 +853,7 @@ mod tests{
  }
  #[test]
  fn accept_batch_quota_is_finite_and_peer_limit_does_not_overflow(){
-  assert!(MAX_ACCEPT_PER_TURN>0);
-  assert!(MAX_ACCEPT_PER_TURN<=1024);
+  // The budget bounds themselves are enforced at compile time above.
   let runtime=Runtime::new(2,8).unwrap();
   let (tx,rx)=mpsc::sync_channel(8);
   let actor=runtime.spawn(16,move|message:ReadEvent,_|{

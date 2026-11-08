@@ -1,0 +1,40 @@
+fn identity<T>(value:T)->T{return value;}
+fn pick(flag:bool)->Option<Result<u64,bool>>{
+    let result:Option<Result<u64,bool>>=None();
+    if flag{result=Some(Ok(18446744073709551615));}
+    else{result=Some(Err(true));}
+    return result;
+}
+fn inspect(value:Option<Result<u64,bool>>)->i64{
+    match value{
+        Some(inner)=>{
+            match inner{
+                Ok(number)=>{
+                    let copy:u64=identity(number);
+                    if copy==18446744073709551615{return 0;}
+                    return 31;
+                },
+                Err(reason)=>{if reason{return 1;}return 32;}
+            }
+        },
+        None=>{return 2;}
+    }
+}
+fn main()->i64{
+    if inspect(pick(true))!=0{return 33;}
+    if inspect(pick(false))!=1{return 34;}
+    if inspect(None())!=2{return 35;}
+    let step:u64=0;
+    let latest:Option<Result<u64,bool>>=None();
+    while step<4{
+        step+=1;
+        latest=Some(Ok(step));
+    }
+    match latest{
+        Some(inner)=>{match inner{
+            Ok(number)=>{if number==4{return 0;}return 36;},
+            Err(reason)=>{return 37;}
+        }},
+        None=>{return 38;}
+    }
+}

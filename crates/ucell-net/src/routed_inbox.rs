@@ -48,6 +48,9 @@ impl RoutedWireInbox{
  pub fn active(&self)->usize{lock(&self.inner).pending.len()}
  pub fn queued_bytes(&self)->usize{lock(&self.inner).bytes}
  pub fn is_closed(&self)->bool{lock(&self.inner).closed}
+ /// The reject variant hands the exact routed wire back so the caller can
+ /// retry it without re-decoding; boxing would allocate per full mailbox.
+ #[allow(clippy::result_large_err)]
  pub(crate) fn try_push(&self,message:RoutedWire,size:usize)
  ->Result<(),SendError<RoutedWire>>{
   // WireIngress already decoded + canonically measured the envelope.

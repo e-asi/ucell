@@ -518,6 +518,7 @@ mod tests{
  fn handoff_moves_native_owned_payloads_without_copy_or_drop(){
   use std::sync::Arc;
   use std::sync::atomic::{AtomicUsize,Ordering};
+  #[derive(Debug)]
   struct Owned(Arc<AtomicUsize>);
   impl Drop for Owned{
    fn drop(&mut self){self.0.fetch_add(1,Ordering::SeqCst);}
@@ -643,12 +644,15 @@ mod tests{
   }
   let q=Arc::new(TaggedMailbox::new(4));
   for tag in 1..=3{
-   q.try_send(tag,Reenter{mailbox:Arc::downgrade(&q)}).unwrap();
+   // Reenter holds a Weak back to this mailbox, so the error type is not
+   // formattable without a recursive Debug impl; assert success only.
+   assert!(q.try_send(tag,Reenter{mailbox:Arc::downgrade(&q)}).is_ok(),
+    "admission must succeed while the queue has capacity");
   }
   let messages=q.close_and_take_pending();
   assert_eq!(messages.len(),3);
   drop(messages);
-  assert_eq!(q.try_recv_any(),Err(RecvError::Closed));
+  assert!(matches!(q.try_recv_any(),Err(RecvError::Closed)));
  }
  #[test]
  fn close_and_take_pending_wakes_selective_waiter(){

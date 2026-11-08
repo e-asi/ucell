@@ -3,11 +3,11 @@ module game;
 @state_version(1)
 actor Player(id: u64) {
     state { gold: i64 = 0 }
-    on Deposit(amount: i64) -> i64 {
+    Deposit(amount: i64) -> i64 {
         state.gold += amount;
         return state.gold;
     }
-    on GetGold -> i64 {
+    GetGold -> i64 {
         return state.gold;
     }
 }

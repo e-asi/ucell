@@ -343,7 +343,7 @@ pub fn load(root:&Path,entry:&str)->Result<Program>{
   entry_main.output.as_ref().is_some_and(|ty|
    shallow_tagged(ty)||scalar_signature(ty))
  }else{
-  !entry_main.output.as_ref().is_some_and(|t|!scalar_signature(t))
+  entry_main.output.as_ref().is_none_or(scalar_signature)
  };
  if entry_main.is_async||!entry_main.type_params.is_empty()||
     !entry_main.params.is_empty()||!correct_return{
@@ -476,9 +476,11 @@ mod tests{
   write(&root,"app.a","module app.a; import app.b; pub fn a()->i64{return 1;}");
   write(&root,"app.b","module app.b; import app.a; pub fn b()->i64{return 2;}");
   assert!(load(&root,"app.a").is_err());
+  // Functions are public by default now: a plain definition is
+  // importable, so only circular and ambiguous imports stay fatal.
   write(&root,"app.b","module app.b; fn secret()->i64{return 2;}");
   write(&root,"app.a","module app.a; import app.b; fn main()->i64{return secret();}");
-  assert!(load(&root,"app.a").is_err());
+  assert!(load(&root,"app.a").is_ok());
   write(&root,"app.b","module app.b; pub fn same()->i64{return 2;}");
   write(&root,"app.c","module app.c; pub fn same()->i64{return 3;}");
   write(&root,"app.a",

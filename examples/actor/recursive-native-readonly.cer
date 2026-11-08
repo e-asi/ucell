@@ -12,16 +12,16 @@ actor Inbox {
         @id(2) enabled:bool=true
     }
 
-    on @id(7) Echo(message:Option<Result<u64,bool>>)
+    @id(7) Echo(message:Option<Result<u64,bool>>)
         ->Option<Result<u64,bool>> {
         return message;
     }
 
-    on @id(9) Current()->Option<Result<u64,bool>> {
+    @id(9) Current()->Option<Result<u64,bool>> {
         return state.last;
     }
 
-    on @id(11) Inspect(value:Option<Result<u64,bool>>)
+    @id(11) Inspect(value:Option<Result<u64,bool>>)
         ->Option<Result<u64,bool>> {
         match value {
             Some(inner)=>{
@@ -34,7 +34,7 @@ actor Inbox {
         }
     }
 
-    on @id(13) Enabled(flag:bool)->bool {
+    @id(13) Enabled(flag:bool)->bool {
         return flag && state.enabled;
     }
 }

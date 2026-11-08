@@ -60,15 +60,16 @@ struct CodeBinding{
 }
 /// Pre-migration snapshot for an exact, revision-fenced reverse cutover.
 /// Never expose this as an unrestricted ActorStore downgrade.
-pub(crate) struct MirRollbackReceipt{
+pub(crate) struct BindingRollbackReceipt{
     previous_plan:Arc<ActorPlan>,
     previous_image:Arc<CodeImage>,
     previous_state:WireValue,
     previous_revision:u64,
+    previous_mode:Mode,
     installed_image:Arc<CodeImage>,
     installed_revision:u64,
 }
-impl MirRollbackReceipt{
+impl BindingRollbackReceipt{
     pub(crate) fn mark_installed(
         &mut self,image:Arc<CodeImage>,revision:u64
     ){
@@ -438,9 +439,9 @@ impl CooperativeVmActor{
     /// Capture the exact original release under the same pause and
     /// binding locks used for migration. A batch owns this receipt
     /// until either all releases pass, or a rollback is requested.
-    pub(crate) fn prepare_mir_rollback(
+    pub(crate) fn prepare_rollback(
         &self,pause:&ActorPause<VmActorCall>
-    )->Result<MirRollbackReceipt,Fault>{
+    )->Result<BindingRollbackReceipt,Fault>{
         if !pause.belongs_to(&self.actor)||!pause.is_quiescent(){
             return Err(Fault::InvalidPlan("Actor rollback snapshot requires pause".into()));
         }
@@ -451,9 +452,6 @@ impl CooperativeVmActor{
             return Err(Fault::InvalidPlan("Actor rollback snapshot has active work".into()));
         }
         let binding=lock(&self.driver.code);
-        if !matches!(binding.mode,Mode::Mir){
-            return Err(Fault::InvalidPlan("Actor rollback snapshot requires MIR".into()));
-        }
         let (revision,state,image)=self.driver.store.snapshot_release(
             binding.plan.contract()
         )?;
@@ -468,18 +466,19 @@ impl CooperativeVmActor{
         if !Arc::ptr_eq(&image,&binding.image){
             return Err(Fault::InvalidPlan("Actor rollback snapshot image mismatch".into()));
         }
-        Ok(MirRollbackReceipt{
+        Ok(BindingRollbackReceipt{
             previous_plan:Arc::clone(&binding.plan),
             previous_image:image,previous_state:state,
             previous_revision:revision,
+            previous_mode:binding.mode,
             installed_image:Arc::clone(&binding.image),
             installed_revision:revision,
         })
     }
-    /// Reverse one completed MIR cutover without reopening the Actor.
+    /// Reverse one completed cutover without reopening the Actor.
     /// The ActorStore CAS rejects any outside mutation since migration.
-    pub(crate) fn rollback_mir_paused(
-        &self,pause:&ActorPause<VmActorCall>,receipt:&MirRollbackReceipt
+    pub(crate) fn rollback_paused(
+        &self,pause:&ActorPause<VmActorCall>,receipt:&BindingRollbackReceipt
     )->Result<u64,Fault>{
         if !pause.belongs_to(&self.actor)||!pause.is_quiescent(){
             return Err(Fault::InvalidPlan("Actor rollback requires own pause".into()));
@@ -493,7 +492,7 @@ impl CooperativeVmActor{
         let mut binding=lock(&self.driver.code);
         // The installed release may be MIR or native; what matters
         // for a safe reversal is the EXACT installed CodeImage Arc,
-        // its revision and the original, verified MIR receipt.
+        // its revision and the original pinned execution binding.
         if !Arc::ptr_eq(&binding.image,&receipt.installed_image){
             return Err(Fault::InvalidPlan("Actor rollback installed image changed".into()));
         }
@@ -509,7 +508,7 @@ impl CooperativeVmActor{
         let retired=std::mem::replace(&mut *binding,CodeBinding{
             plan:Arc::clone(&receipt.previous_plan),
             image:Arc::clone(&receipt.previous_image),
-            mode:Mode::Mir,
+            mode:receipt.previous_mode,
         });
         drop(binding);
         drop(queue);
@@ -533,6 +532,12 @@ impl CooperativeVmActor{
         &self,pause:&ActorPause<VmActorCall>,
         next_plan:&ActorPlan,next_image:&CodeImage,
     )->Result<(),Fault>{
+        self.preflight_release_paused(pause,next_plan,next_image,false)
+    }
+    fn preflight_release_paused(
+        &self,pause:&ActorPause<VmActorCall>,
+        next_plan:&ActorPlan,next_image:&CodeImage,allow_native:bool,
+    )->Result<(),Fault>{
         if !pause.belongs_to(&self.actor) || !pause.is_quiescent(){
             return Err(Fault::InvalidPlan(
                 "Actor preflight requires its own quiescent pause".into()
@@ -547,7 +552,7 @@ impl CooperativeVmActor{
             ));
         }
         let binding=lock(&self.driver.code);
-        if !matches!(binding.mode,Mode::Mir) ||
+        if (!allow_native && !matches!(binding.mode,Mode::Mir)) ||
            next_image.state_schema!=next_plan.contract().version ||
            next_image.version<=binding.image.version ||
            next_image.release_id==binding.image.release_id{
@@ -580,7 +585,7 @@ impl CooperativeVmActor{
         }
         Ok(())
     }
-    /// Prepare a MIR-to-native group cutover without modifying state.
+    /// Prepare a MIR/native-to-native group cutover without modifying state.
     /// Caller must authenticate the complete native release and the
     /// signed descriptor; this checks its identity and resolves its
     /// symbol before any Actor in the group can be switched.
@@ -593,7 +598,7 @@ impl CooperativeVmActor{
         next_plan:&ActorPlan,next_image:&CodeImage,
         signed:&NativeHandlerDescriptor,
     )->Result<(),Fault>{
-        self.preflight_mir_paused(pause,next_plan,next_image)?;
+        self.preflight_release_paused(pause,next_plan,next_image,true)?;
         let descriptor=next_plan.native_descriptor(signed.handler_id,next_image)?;
         if *signed!=descriptor{
             return Err(Fault::InvalidPlan(
@@ -779,7 +784,7 @@ mod tests{
                 Fault::InvalidPlan(_)
             ))));
         }
-        assert_eq!(vm.scheduler_handle().is_stopped(),false);
+        assert!(!vm.scheduler_handle().is_stopped());
     }
     #[test]
     fn manifest_native_requires_loaded_code_after_correct_identity(){
@@ -827,6 +832,38 @@ mod tests{
         _frame:*mut u8,_fuel:*mut u32
     )->i32{2}
     #[test]
+    fn native_rollback_retains_exact_original_entrypoint_and_code_pin(){
+        let mut vm=Vm::new(1,1).unwrap();
+        let (plan,image)=sample();
+        // SAFETY: no Handler is invoked; this stub only tests paused bindings.
+        let bridge=unsafe{CooperativeVmActor::spawn_native(
+            &vm,4,Arc::clone(&plan),Arc::clone(&image),
+            plan.contract().state_initial.clone(),1,7,rollback_binding_stub
+        )}.unwrap();
+        let pause=bridge.actor().request_pause_after_drain().unwrap();
+        assert!(pause.is_quiescent());
+        let next=next_compatible_plan();
+        let next_image=Arc::new(CodeImage::new(2,[2;32],2,()));
+        // A safe MIR-only release must still reject an old native binding.
+        assert!(bridge.preflight_mir_paused(&pause,&next,&next_image).is_err());
+        assert!(bridge.preflight_release_paused(&pause,&next,&next_image,true).is_ok());
+        let mut receipt=bridge.prepare_rollback(&pause).unwrap();
+        let (revision,_)=bridge.switch_paused(
+            &pause,next,Arc::clone(&next_image),
+            Mode::Native{handler_id:9,entry:rollback_binding_stub},true
+        ).unwrap();
+        receipt.mark_installed(next_image,revision);
+        assert_eq!(bridge.rollback_paused(&pause,&receipt).unwrap(),2);
+        let binding=lock(&bridge.driver.code);
+        assert!(Arc::ptr_eq(&binding.image,&image));
+        assert!(matches!(binding.mode,Mode::Native{handler_id:7,entry}
+            if std::ptr::fn_addr_eq(entry,rollback_binding_stub as NativeEntrypoint)));
+        drop(binding);
+        assert!(pause.is_quiescent());
+        assert_eq!(bridge.store().snapshot().1,plan.contract().state_initial);
+        vm.shutdown();
+    }
+    #[test]
     fn native_installed_binding_can_reverse_to_original_mir_while_paused(){
         let mut vm=Vm::new(1,1).unwrap();
         let (plan,image)=sample();
@@ -836,7 +873,7 @@ mod tests{
         ).unwrap();
         let pause=bridge.actor().request_pause_after_drain().unwrap();
         assert!(pause.is_quiescent());
-        let mut receipt=bridge.prepare_mir_rollback(&pause).unwrap();
+        let mut receipt=bridge.prepare_rollback(&pause).unwrap();
         let next_plan=next_compatible_plan();
         let next_image=Arc::new(CodeImage::new(2,[2;32],2,()));
         let (revision,_)=bridge.switch_paused(
@@ -845,7 +882,7 @@ mod tests{
         ).unwrap();
         receipt.mark_installed(next_image,revision);
         assert_eq!(bridge.current_code_image().version,2);
-        assert_eq!(bridge.rollback_mir_paused(&pause,&receipt).unwrap(),2);
+        assert_eq!(bridge.rollback_paused(&pause,&receipt).unwrap(),2);
         assert_eq!(bridge.current_code_image().version,1);
         assert_eq!(bridge.store().snapshot().0,2);
         assert!(pause.resume());

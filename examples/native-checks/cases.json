@@ -1,0 +1,8 @@
+[
+  { "source": "scalars.cer", "exit": 0 },
+  { "source": "tagged-control.cer", "exit": 0 },
+  { "source": "nested-values.cer", "exit": 0 },
+  { "source": "propagate-error.cer", "exit": 1 },
+  { "source": "propagate-none.cer", "exit": 1 },
+  { "source": "bool-status.cer", "exit": 1 }
+]

@@ -56,6 +56,7 @@ impl ConfirmedCompletion{
     Err(OpError::CallbackPanicked)
    }
   }
+ }
 }
 /// Legacy Mio synchronous nonblocking writes and strict kernel-async
 /// operations have DIFFERENT lifetime rules. An async operation must
@@ -118,6 +119,10 @@ struct BufferLease<'a>{
  table:&'a OperationTable,
  token:OpToken,
  bytes:Arc<[u8]>,
+ // Held ONLY for its Drop pin: it must outlive the synchronous syscall
+ // and must be destroyed AFTER the table mutex is released, which is why
+ // it stays the last field. Never read directly.
+ #[allow(dead_code)]
  image:Option<ImagePin>,
 }
 impl Drop for BufferLease<'_>{
@@ -209,7 +214,7 @@ impl OperationTable{
   table.active+=1;
   Ok(OpToken{slot:slot as u64,generation})
  }
- fn get<'a>(table:&'a mut Table,token:OpToken)->Result<&'a mut Slot,OpError>{
+ fn get(table:&mut Table,token:OpToken)->Result<&mut Slot,OpError>{
   let index=usize::try_from(token.slot).map_err(|_|OpError::InvalidToken)?;
   let slot=table.slots.get_mut(index).ok_or(OpError::InvalidToken)?;
   if slot.generation!=token.generation{return Err(OpError::Stale);}
@@ -665,7 +670,7 @@ mod tests{
    registry.pin(id,RetainReason::NativeIo).unwrap()).unwrap();
   let drops=Arc::new(AtomicUsize::new(0));
   let capture=Arc::clone(&drops);
-  let returned=ops.with_buffer(token,move|_|->(){
+  let returned=ops.with_buffer(token,move|_|{
    std::panic::panic_any(NestedDrop(capture));
   });
   assert_eq!(returned,Err(OpError::CallbackPanicked));
@@ -701,7 +706,7 @@ mod tests{
   let observed=Arc::new(AtomicBool::new(false));
   let watcher=Arc::clone(&registry);
   let complete=Arc::clone(&observed);
-  let result=ops.with_buffer(token,move|_bytes|->(){
+  let result=ops.with_buffer(token,move|_bytes|{
    std::panic::panic_any(PanicDrop{registry:watcher,id,dropped:complete});
   });
   assert_eq!(result,Err(OpError::CallbackPanicked));
@@ -864,7 +869,7 @@ mod tests{
   let dropped=Arc::new(AtomicBool::new(false));
   let live=Arc::clone(&registry);
   let done=Arc::clone(&dropped);
-  let response=completion.dispatch(move|_|->(){
+  let response=completion.dispatch(move|_|{
    std::panic::panic_any(NativePanic{live,id,dropped:done});
   });
   assert!(matches!(response,Err(OpError::CallbackPanicked)));
@@ -902,7 +907,7 @@ mod tests{
    Err(OpError::CompletionPending));
   assert_eq!(ops.cancel(token),Err(OpError::CompletionPending));
   assert_eq!(ops.with_buffer(token,|_|()),Err(OpError::CompletionPending));
-  assert_eq!(ops.try_take_ready_async().is_some(),false);
+  assert!(ops.try_take_ready_async().is_none());
   assert_eq!(registry.pins(id),Ok(2));
   let snapshot=ops.shutdown();
   assert_eq!(snapshot.armed,vec![token]);

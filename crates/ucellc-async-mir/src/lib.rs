@@ -89,20 +89,20 @@ impl Lower<'_>{
      operator:operator.clone(),operand:Box::new(arg.expression)
     }}
    }
-   Expr::Binary{operator,left,right}=>{
+   Expr::Binary{operator,left:source_left,right:source_right}=>{
     if matches!(operator.as_str(),"="|"+="|"-="|"*="|"/="){
      return fail("nested assignment is unsupported in typed async expressions");
     }
-    let mut left=self.expr(left,None)?;
-    let mut right=self.expr(right,None)?;
+    let mut left=self.expr(source_left,None)?;
+    let mut right=self.expr(source_right,None)?;
     // Coerce ONLY a nonnegative literal; never re-evaluate an expression.
     if left.ty!=right.ty{
      if left.ty==FrameType::U64&&
       matches!(&right.expression,Expression::I64(n) if *n>=0){
-      right=self.expr(right,Some(FrameType::U64))?;
+      right=self.expr(source_right,Some(FrameType::U64))?;
      }else if right.ty==FrameType::U64&&
       matches!(&left.expression,Expression::I64(n) if *n>=0){
-      left=self.expr(left,Some(FrameType::U64))?;
+      left=self.expr(source_left,Some(FrameType::U64))?;
      }
     }
     if left.ty!=right.ty{return fail("typed async binary operand mismatch");}
@@ -203,7 +203,6 @@ fn match_actions(
     // never accept a tagged payload binding without its frame ABI.
     return fail("async tagged variant match needs typed sum frame lowering");
    }
-  }
   };
   let condition=TypedExpr{ty:FrameType::Bool,
    expression:Expression::Binary{

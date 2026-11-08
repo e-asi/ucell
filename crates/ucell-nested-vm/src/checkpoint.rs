@@ -11,7 +11,6 @@ use std::sync::Arc;
 use sha2::{Digest,Sha256};
 use ucell_code_lifetime::CodeImage;
 use ucellc_mir::nested::{self,Function,Op,Signature};
-use ucellc_mir::sum_layout::Value;
 use ucellc_llvm::nested_resume_llvm::{
  self,FRAME_MAGIC,FRAME_HEADER_SIZE,MAX_STACKLESS_FRAME_BYTES,
 };
@@ -326,6 +325,7 @@ mod tests{
  use super::*;
  use ucellc_parser::parse;
  use ucellc_mir::nested;
+ use ucellc_mir::sum_layout::Value;
  fn code()->Arc<CodeImage>{
   Arc::new(CodeImage::new(4,[31u8;32],1,()))
  }

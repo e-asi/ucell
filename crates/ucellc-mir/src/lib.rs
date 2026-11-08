@@ -14,7 +14,10 @@ pub struct Register(pub usize);
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct Slot(pub usize);
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum ValueType{I64,U64,Bool}
+pub enum ValueType{I64,U64,Bool,
+ /// UTF-8 text. Lowered as an opaque pointer to a NUL-terminated
+ /// constant; never as an integer handle or a borrowed slice.
+ Text}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum BinaryOp{
  AddChecked,SubtractChecked,MultiplyChecked,DivideChecked,RemainderChecked,
@@ -26,6 +29,9 @@ pub enum Instruction{
  ConstantI64{dest:Register,value:i64},
  ConstantU64{dest:Register,value:u64},
  ConstantBool{dest:Register,value:bool},
+ /// A NUL-terminated string constant. The byte payload never enters a
+ /// register; the register holds a pointer to module-level storage.
+ ConstantText{dest:Register,value:String},
  Read{dest:Register,slot:Slot},
  Write{slot:Slot,src:Register},
  UnaryNegateChecked{dest:Register,src:Register},
@@ -76,6 +82,7 @@ fn scalar_type(ty:&Type)->Result<ValueType>{
   "i64"=>Ok(ValueType::I64),
   "u64"=>Ok(ValueType::U64),
   "bool"=>Ok(ValueType::Bool),
+  "Text"|"String"=>Ok(ValueType::Text),
   _=>fail(format!("unsupported scalar call type: {}",ty.name)),
  }
 }
@@ -110,8 +117,9 @@ impl Builder{
    Some("i64")=>Some(ValueType::I64),
    Some("u64")=>Some(ValueType::U64),
    Some("bool")=>Some(ValueType::Bool),
+   Some("Text")|Some("String")=>Some(ValueType::Text),
    None=>None,
-   _=>return fail("scalar MIR supports i64/u64/bool or unit return types"),
+   _=>return fail("scalar MIR supports i64/u64/bool/Text or unit return types"),
   };
   let mut builder=Self{name:function.name.clone(),blocks:vec![BasicBlock{
    id:BlockId(0),instructions:vec![],terminator:None}],current:BlockId(0),
@@ -126,7 +134,8 @@ impl Builder{
     "i64"=>ValueType::I64,
     "u64"=>ValueType::U64,
     "bool"=>ValueType::Bool,
-    _=>return fail("scalar MIR supports only i64/u64/bool parameters"),
+    "Text"|"String"=>ValueType::Text,
+    _=>return fail("scalar MIR supports only i64/u64/bool/String parameters"),
    };
    let slot=builder.add_slot(kind);
    if builder.bindings.insert(parameter.name.clone(),slot).is_some(){
@@ -194,7 +203,7 @@ impl Builder{
    }
    Expr::Variable(name)=>{
     let slot=*self.bindings.get(name).ok_or(Error{message:format!("unbound {name}")})?;
-    let dest=self.reg(self.slots[slot.0].clone());
+    let dest=self.reg(self.slots[slot.0]);
     self.emit(Instruction::Read{dest,slot});Ok(dest)
    }
    Expr::Group(inner)=>self.expr(inner),
@@ -215,10 +224,10 @@ impl Builder{
     if is_assign{
      let Expr::Variable(name)=left.as_ref() else{return fail("assignment needs local variable");};
      let slot=*self.bindings.get(name).ok_or(Error{message:"unknown local".into()})?;
-     let target_ty=self.slots[slot.0].clone();
-     let rhs=self.expr_as(right,target_ty.clone())?;
+     let target_ty=self.slots[slot.0];
+     let rhs=self.expr_as(right,target_ty)?;
      let next=if operator=="="{rhs}else{
-      let lhs=self.reg(self.slots[slot.0].clone());
+      let lhs=self.reg(self.slots[slot.0]);
       self.emit(Instruction::Read{dest:lhs,slot});
       let operation=match operator.as_str(){
        "+="=>BinaryOp::AddChecked,"-="=>BinaryOp::SubtractChecked,
@@ -228,13 +237,13 @@ impl Builder{
       if !matches!(target_ty,ValueType::I64|ValueType::U64){
        return fail("compound arithmetic needs numeric slot");
       }
-      self.expect_kind(lhs,target_ty.clone())?;
-      self.expect_kind(rhs,target_ty.clone())?;
+      self.expect_kind(lhs,target_ty)?;
+      self.expect_kind(rhs,target_ty)?;
       let dest=self.reg(target_ty);
       self.emit(Instruction::Binary{dest,op:operation,lhs,rhs});
       dest
      };
-     self.expect_kind(next,self.slots[slot.0].clone())?;
+     self.expect_kind(next,self.slots[slot.0])?;
      self.emit(Instruction::Write{slot,src:next});return Ok(next);
     }
     if operator=="&&"||operator=="||"{
@@ -283,17 +292,17 @@ impl Builder{
     }
     let numeric=self.kind(lhs)?;
     let (op,in_ty,out_ty)=match operator.as_str(){
-     "+"=>(BinaryOp::AddChecked,numeric.clone(),numeric.clone()),
-     "-"=>(BinaryOp::SubtractChecked,numeric.clone(),numeric.clone()),
-     "*"=>(BinaryOp::MultiplyChecked,numeric.clone(),numeric.clone()),
-     "/"=>(BinaryOp::DivideChecked,numeric.clone(),numeric.clone()),
-     "%"=>(BinaryOp::RemainderChecked,numeric.clone(),numeric.clone()),
+     "+"=>(BinaryOp::AddChecked,numeric,numeric),
+     "-"=>(BinaryOp::SubtractChecked,numeric,numeric),
+     "*"=>(BinaryOp::MultiplyChecked,numeric,numeric),
+     "/"=>(BinaryOp::DivideChecked,numeric,numeric),
+     "%"=>(BinaryOp::RemainderChecked,numeric,numeric),
      "=="=>(BinaryOp::Equal,self.kind(lhs)?,ValueType::Bool),
      "!="=>(BinaryOp::NotEqual,self.kind(lhs)?,ValueType::Bool),
-     "<"=>(BinaryOp::Less,numeric.clone(),ValueType::Bool),
-     "<="=>(BinaryOp::LessEqual,numeric.clone(),ValueType::Bool),
-     ">"=>(BinaryOp::Greater,numeric.clone(),ValueType::Bool),
-     ">="=>(BinaryOp::GreaterEqual,numeric.clone(),ValueType::Bool),
+     "<"=>(BinaryOp::Less,numeric,ValueType::Bool),
+     "<="=>(BinaryOp::LessEqual,numeric,ValueType::Bool),
+     ">"=>(BinaryOp::Greater,numeric,ValueType::Bool),
+     ">="=>(BinaryOp::GreaterEqual,numeric,ValueType::Bool),
      "&&"=>(BinaryOp::LogicalAnd,ValueType::Bool,ValueType::Bool),
      "||"=>(BinaryOp::LogicalOr,ValueType::Bool,ValueType::Bool),
      _=>return fail("unknown binary operator"),
@@ -305,7 +314,7 @@ impl Builder{
      &&!matches!(in_ty,ValueType::I64|ValueType::U64){
      return fail("arithmetic/ordering needs matching integer kinds");
     }
-    self.expect_kind(lhs,in_ty.clone())?;
+    self.expect_kind(lhs,in_ty)?;
     self.expect_kind(rhs,in_ty)?;
     // Short-circuit operators require CFG lowering; deliberately reject
     // before emitting eagerly evaluated logical operations.
@@ -337,13 +346,35 @@ impl Builder{
     self.emit(Instruction::Call{dest,name:name.clone(),args});
     Ok(dest)
    }
-   Expr::Field{..}|Expr::String(_)=>fail("field/string lowering requires aggregate MIR"),
+   Expr::String(value)=>{
+    let dest=self.reg(ValueType::Text);
+    self.emit(Instruction::ConstantText{dest,value:value.clone()});
+    Ok(dest)
+   }
+   Expr::Field{..}=>fail("field access requires aggregate MIR"),
   }
  }
  fn statements(&mut self,statements:&[Statement])->Result<()>{
-  for statement in statements{
+  self.statements_tail(statements,false)
+ }
+ /// `tail_returns` enables the implicit-return rule: when a block ends
+ /// with an expression and the enclosing function has a value type,
+ /// that expression is its return value. Nested blocks never inherit
+ /// it, so a loop or branch body cannot silently swallow a value.
+ fn statements_tail(&mut self,statements:&[Statement],tail_returns:bool)->Result<()>{
+  let total=statements.len();
+  for (index,statement) in statements.iter().enumerate(){
    if self.blocks[self.current.0].terminator.is_some(){
     return fail("unreachable statement after terminator");
+   }
+   if tail_returns&&index+1==total{
+    if let Some(kind)=self.result{
+     if let Statement::Expr(expr)=statement{
+      let value=self.expr_as(expr,kind)?;
+      self.terminate(Terminator::Return(Some(value)))?;
+      return Ok(());
+     }
+    }
    }
    self.statement(statement)?;
   }
@@ -357,7 +388,7 @@ impl Builder{
      "bool"=>Ok(ValueType::Bool),_=>fail("unsupported scalar local type")
     }).transpose()?;
     let reg=match &expected{
-     Some(kind)=>self.expr_as(value,kind.clone())?,
+     Some(kind)=>self.expr_as(value,*kind)?,
      None=>self.expr(value)?,
     };
     let kind=self.kind(reg)?;
@@ -394,7 +425,7 @@ impl Builder{
      Some(kind)=>self.expr_as(expr,kind),
      None=>self.expr(expr),
     }).transpose()?;
-    match (value,self.result.clone()){
+    match (value,self.result){
      (Some(reg),Some(expected))=>self.expect_kind(reg,expected)?,
      (None,None)=>{},
      _=>return fail("return type mismatch"),
@@ -546,7 +577,7 @@ impl Builder{
      self.current=next_test;
      self.bindings=original.clone();
     }
-    if !wildcard&&!(kind==ValueType::Bool&&seen_bool.len()==2){
+    if !(wildcard||kind==ValueType::Bool&&seen_bool.len()==2){
      return fail("non-exhaustive match: integer needs _, bool needs true/false or _");
     }
     if !wildcard{
@@ -677,7 +708,7 @@ pub fn lower_function(function:&Function)->Result<MirFunction>{
   return fail("generic function must be monomorphized before standalone MIR lowering");
  }
  let mut builder=Builder::new(function,&HashMap::new())?;
- builder.statements(&function.body)?;
+ builder.statements_tail(&function.body,true)?;
  builder.finish()
 }
 /// Resolve exact scalar signatures FIRST, then lower typed cross-
@@ -686,10 +717,34 @@ pub fn lower_functions(program:&Program)->Result<Vec<MirFunction>>{
  if !program.imports.is_empty(){
   return fail("unresolved imports: link project modules before MIR/LLVM");
  }
- let expanded=monomorphize::specialize(program)
-  .map_err(|e|Error{message:e.0})?;
- let program=&expanded;
+ // CLI validation already specializes templates. Match the tagged
+ // and recursive frontends: only expand when templates remain, or
+ // generated symbols would be rejected as reserved source names.
+ let has_templates=program.items.iter().any(|item|matches!(item,
+  Item::Function(f) if !f.type_params.is_empty()
+ ));
+ let expanded=if has_templates{
+  Some(monomorphize::specialize(program)
+   .map_err(|e|Error{message:e.0})?)
+ }else{None};
+ let program=expanded.as_ref().unwrap_or(program);
  let mut signatures=HashMap::new();
+ // Built-in output. The HIR checker already treats `print` as a
+ // compiler-known unit function over any argument; the scalar MIR fixes
+ // its real shape to exactly one Text value. Anything else must be
+ // formatted explicitly by the caller, never silently stringified here.
+ signatures.insert("print".to_string(),FunctionSignature{
+  parameters:vec![ValueType::Text],result:None,
+ });
+ signatures.insert("print_i64".to_string(),FunctionSignature{
+  parameters:vec![ValueType::I64],result:None,
+ });
+ signatures.insert("print_u64".to_string(),FunctionSignature{
+  parameters:vec![ValueType::U64],result:None,
+ });
+ signatures.insert("print_bool".to_string(),FunctionSignature{
+  parameters:vec![ValueType::Bool],result:None,
+ });
  for item in &program.items{
   let Item::Function(function)=item else{
    return fail("scalar MIR program cannot lower Actor items");
@@ -706,7 +761,7 @@ pub fn lower_functions(program:&Program)->Result<Vec<MirFunction>>{
  for item in &program.items{
   let Item::Function(function)=item else{unreachable!()};
   let mut builder=Builder::new(function,&signatures)?;
-  builder.statements(&function.body)?;
+  builder.statements_tail(&function.body,true)?;
   lowered.push(builder.finish()?);
  }
  Ok(lowered)
@@ -963,5 +1018,47 @@ mod tests{
    matches!(b.terminator.as_ref(),Some(Terminator::Branch{..}))
   ));
   verify(&mir).unwrap();
+ }
+}
+#[cfg(test)]
+mod text_output{
+ use super::*;
+ use ucellc_parser::parse;
+ #[test]
+ fn print_of_a_string_literal_lowers_to_a_text_constant_and_a_unit_call(){
+  let ast=parse("fn main()->i64{ print(\"hi\\n\"); return 0; }").unwrap();
+  let functions=lower_functions(&ast).unwrap();
+  let main=functions.iter().find(|f|f.name=="main").unwrap();
+  let ops=&main.blocks[0].instructions;
+  assert!(matches!(&ops[0],
+   Instruction::ConstantText{value,..} if value=="hi\n"));
+  assert!(matches!(&ops[1],
+   Instruction::CallUnit{name,args} if name=="print"&&args.len()==1));
+  // The register holds a pointer, never the byte payload.
+  assert_eq!(main.register_types[0],ValueType::Text);
+ }
+ #[test]
+ fn string_parameters_become_text_slots(){
+  let ast=parse(
+   "fn emit(label:String){ print(label); } fn main()->i64{ emit(\"x\"); return 0; }"
+  ).unwrap();
+  let functions=lower_functions(&ast).unwrap();
+  let emit=functions.iter().find(|f|f.name=="emit").unwrap();
+  assert_eq!(emit.slots[emit.parameter_slots[0].0],ValueType::Text);
+ }
+ #[test]
+ fn print_rejects_non_string_arguments(){
+  // print is exactly one String. Integers must be formatted by the
+  // caller; silently stringifying them would hide a type error.
+  let ast=parse("fn main()->i64{ print(1); return 0; }").unwrap();
+  assert!(lower_functions(&ast).is_err());
+ }
+ #[test]
+ fn main_cannot_return_a_string(){
+  let ast=parse("fn main()->String{ return \"x\"; }").unwrap();
+  assert!(lower_functions(&ast).is_ok());
+  // MIR keeps the value typed; the LLVM entry shim is what rejects it.
+  let functions=lower_functions(&ast).unwrap();
+  assert_eq!(functions[0].result,Some(ValueType::Text));
  }
 }

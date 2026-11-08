@@ -2,15 +2,15 @@ module app.api;
 
 // All linked functions return shallow tagged results in the
 // restricted static native LLVM aggregate ABI profile.
-pub fn read() -> Result<i64,bool> {
+fn read() -> Result<i64,bool> {
     return Ok(40);
 }
 
-pub fn forward(value:Result<i64,bool>) -> Result<i64,bool> {
+fn forward(value:Result<i64,bool>) -> Result<i64,bool> {
     return value;
 }
 
-pub fn increase(value:Result<i64,bool>) -> Result<i64,bool> {
+fn increase(value:Result<i64,bool>) -> Result<i64,bool> {
     let n:i64 = value?;
     return Ok(n + 2);
 }

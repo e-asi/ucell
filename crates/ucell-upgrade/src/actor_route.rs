@@ -213,7 +213,7 @@ impl<M:Send+'static> Drop for NativeWorkLease<M>{
         // guard last is what permits a waiting upgrade safepoint to
         // become quiescent without racing native destructor cleanup.
         for cleanup in self.cleanup.drain(..){
-            let outcome=catch_unwind(AssertUnwindSafe(||cleanup()));
+            let outcome=catch_unwind(AssertUnwindSafe(cleanup));
             if let Err(payload)=outcome{
                 dispose_guest(payload);
             }

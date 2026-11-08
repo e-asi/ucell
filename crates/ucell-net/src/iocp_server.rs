@@ -4,7 +4,6 @@
 //! It keeps a bounded accept backlog, serializes handoff, and RETAINS an
 //! accepted socket if the transport has no free capacity. No Guest-owned
 //! callback is invoked under the listener or transport state locks.
-#![cfg(windows)]
 
 use std::io;
 use std::net::SocketAddr;

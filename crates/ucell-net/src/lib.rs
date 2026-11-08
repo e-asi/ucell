@@ -2,6 +2,11 @@
 //! The readiness-based server remains Mio-driven. Windows also exposes
 //! a separate low-level, full-duplex IOCP overlapped send/receive
 //! transport; it is not yet the default EchoServer/Wire backend.
+// Reactor and IOCP entry points take the full transport context (socket,
+// buffers, token, deadline, budgets) in ABI order. Passing it as one struct
+// would hide which limit applies to which syscall, so the argument-count
+// lint is allowed for this crate only.
+#![allow(clippy::too_many_arguments)]
 use mio::net::{TcpListener,TcpStream};
 use mio::{Events,Interest,Poll,Token,Waker};
 use std::collections::{HashMap,VecDeque};

@@ -32,7 +32,7 @@ fn execute(
   let status=unsafe{native.with_v1(|api|{
    if migrate{
     match api.migrate{
-     Some(func)=>unsafe{func(api.context,span(&state_bytes),&mut state_out)},
+     Some(func)=>func(api.context,span(&state_bytes),&mut state_out),
      None=>GuestStatus::Failed as i32,
     }
    }else{
@@ -40,8 +40,8 @@ fn execute(
      Some(func)=>{
       let actor=actor.ok_or(GuestError::Version);
       match actor {
-       Ok(actor)=>unsafe{func(api.context,ActorHandle{slot:actor.slot,generation:actor.generation},
-        span(&state_bytes),span(&message_bytes),&mut state_out,&mut reply_out)},
+       Ok(actor)=>func(api.context,ActorHandle{slot:actor.slot,generation:actor.generation},
+        span(&state_bytes),span(&message_bytes),&mut state_out,&mut reply_out),
        Err(_)=>GuestStatus::Invalid as i32,
       }
      },

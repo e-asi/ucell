@@ -25,7 +25,30 @@ fn symbol(name:&str)->Result<String>{
  Ok(format!("ucell_{name}"))
 }
 fn ty(kind:&ValueType)->&'static str{
- match kind{ValueType::I64|ValueType::U64=>"i64",ValueType::Bool=>"i1"}
+ match kind{
+  ValueType::I64|ValueType::U64=>"i64",
+  ValueType::Bool=>"i1",
+  // NUL-terminated UTF-8 constant storage. Opaque pointer: the byte
+  // payload never enters an integer register or a struct layout.
+  ValueType::Text=>"ptr",
+ }
+}
+/// Renders a UTF-8 payload as an LLVM `c"..."` constant. Printable ASCII
+/// passes through; quotes, backslashes and every non-ASCII byte are
+/// escaped so the payload can never terminate the constant early or
+/// introduce a raw NUL. The terminating NUL is appended here.
+fn llvm_c_string(value:&str)->String{
+ let mut out=String::from("c\"");
+ for byte in value.as_bytes(){
+  match byte{
+   b'\\'=>out.push_str("\\5C"),
+   b'"'=>out.push_str("\\22"),
+   0x20..=0x7e=>out.push(*byte as char),
+   _=>out.push_str(&format!("\\{byte:02X}")),
+  }
+ }
+ out.push_str("\\00\"");
+ out
 }
 #[derive(Clone,Debug)]
 struct Signature{
@@ -36,9 +59,16 @@ struct Emitter{
  lines:Vec<String>,
  next:usize,
  actor_state:Option<usize>,
+ /// Module-level NUL-terminated text constants, in emission order.
+ /// Registers hold only a pointer into this storage.
+ strings:Vec<String>,
+ /// LLVM symbol of the function currently being emitted. Text constant
+ /// names are derived from it so two functions can never collide.
+ string_prefix:String,
 }
 impl Emitter{
- fn new()->Self{Self{lines:Vec::new(),next:0,actor_state:None}}
+ fn new()->Self{Self{lines:Vec::new(),next:0,actor_state:None,
+  strings:Vec::new(),string_prefix:String::new()}}
  fn line(&mut self,line:impl Into<String>){
   self.lines.push(format!("  {}",line.into()));
  }
@@ -137,6 +167,14 @@ impl Emitter{
     self.line(format!("{} = icmp eq i1 {}, 1",
      Self::register(*dest),if *value{1}else{0}));
    }
+   Instruction::ConstantText{dest,value}=>{
+    let id=self.strings.len();
+    self.strings.push(value.clone());
+    let bytes=value.len()+1;
+    self.line(format!(
+     "{} = getelementptr inbounds [{} x i8], ptr @{}.str{id}, i64 0, i64 0",
+     Self::register(*dest),bytes,self.string_prefix));
+   }
    Instruction::Read{dest,slot}=>{
     self.line(format!("{} = load {}, ptr {}",Self::register(*dest),
      ty(&ir.slots[slot.0]),Self::slot(slot.0)));
@@ -195,6 +233,28 @@ impl Emitter{
     let values=args.iter().zip(signature.params.iter())
      .map(|(reg,kind)|format!("{} {}",ty(kind),Self::register(*reg)))
      .collect::<Vec<_>>().join(", ");
+    // Built-in output. `print` lowers to printf("%s") so no newline is
+    // implied. Numeric intrinsics use C variadic promotions: i64/u64
+    // pass as %lld/%llu, and bool widens to i32 for %d.
+    let (format,operand)=match name.as_str(){
+     "print"=>("%s",values.clone()),
+     "print_i64"=>("%lld",values.clone()),
+     "print_u64"=>("%llu",values.clone()),
+     "print_bool"=>{
+      let wide=self.temporary();
+      self.line(format!("{wide} = zext i1 {} to i32",Self::register(args[0])));
+      ("%d",format!("i32 {wide}"))
+     }
+     _=>("",String::new()),
+    };
+    if !format.is_empty(){
+     let slot=self.strings.len();
+     self.strings.push(format.to_string());
+     self.line(format!(
+      "call i32 (ptr, ...) @printf(ptr @{}.str{slot}, {operand})",
+      self.string_prefix));
+     return Ok(());
+    }
     self.line(format!("call void @{}({values})",symbol(name)?));
    }
    Instruction::PollBudget=>{
@@ -230,6 +290,7 @@ impl Emitter{
    }
   }
   let params=params.join(", ");
+  self.string_prefix=name.clone();
   self.lines.push(format!("define {output} @{name}({params}) {{"));
   for block in &ir.blocks{
    self.label(format!("bb{}",block.id.0));
@@ -305,7 +366,15 @@ impl Emitter{
    }
   }
   self.lines.push("}".into());
-  Ok(self.lines.join("\n"))
+  // Text constants are module-level, so they must precede the body.
+  let mut module=String::new();
+  for (id,value) in self.strings.iter().enumerate(){
+   module.push_str(&format!(
+    "@{}.str{id} = private unnamed_addr constant [{} x i8] {}\n",
+    self.string_prefix,value.len()+1,llvm_c_string(value)));
+  }
+  module.push_str(&self.lines.join("\n"));
+  Ok(module)
  }
 }
 
@@ -392,6 +461,20 @@ pub fn emit_ir(program:&Program)->Result<String>{
   .map_err(|error|CodegenError(error.message))?;
  let mut signatures=HashMap::new();
  let mut unique=HashSet::new();
+ // Built-in output, mirrored from scalar MIR. It has no ucell_ symbol;
+ // CallUnit lowers it to libc printf instead of a generated definition.
+ signatures.insert("print".to_string(),Signature{
+  params:vec![ValueType::Text],result:None,
+ });
+ signatures.insert("print_i64".to_string(),Signature{
+  params:vec![ValueType::I64],result:None,
+ });
+ signatures.insert("print_u64".to_string(),Signature{
+  params:vec![ValueType::U64],result:None,
+ });
+ signatures.insert("print_bool".to_string(),Signature{
+  params:vec![ValueType::Bool],result:None,
+ });
  for function in &functions{
   if !unique.insert(function.name.clone()){return fail("duplicate function");}
   symbol(&function.name)?;
@@ -414,6 +497,7 @@ pub fn emit_ir(program:&Program)->Result<String>{
   "declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64,i64)".into(),
   "declare { i64, i1 } @llvm.usub.with.overflow.i64(i64,i64)".into(),
   "declare { i64, i1 } @llvm.umul.with.overflow.i64(i64,i64)".into(),
+  "declare i32 @printf(ptr, ...)".into(),
  ];
  for function in &functions{
   out.push(Emitter::new().function(function,&signatures)?);
@@ -424,6 +508,9 @@ pub fn emit_ir(program:&Program)->Result<String>{
   None=>{
    out.push("  call void @ucell_main()".into());
    out.push("  ret i32 0".into());
+  }
+  Some(ValueType::Text)=>{
+   return fail("main cannot return Text: process exit status must be an integer");
   }
   Some(ValueType::Bool)=>{
    out.push("  %result = call i1 @ucell_main()".into());
@@ -598,5 +685,30 @@ mod tests{
   assert!(core.contains("ret i32 0"));
   assert!(core.contains("icmp ne i64 %arg1, 0"));
   assert!(!core.contains("call void @llvm.trap()"));
+ }
+ #[test]
+ fn text_output_uses_nul_terminated_module_constants_and_printf(){
+  let ir=emit_ir(&parse(
+   "fn main()->i64{ print(\"hi\"); return 0; }"
+  ).unwrap()).unwrap();
+  // The payload carries its own terminator; no length is passed.
+  assert!(ir.contains(
+   "@ucell_main.str0 = private unnamed_addr constant [3 x i8] c\"hi\\00\""
+  ),"{ir}");
+  assert!(ir.contains("call i32 (ptr, ...) @printf"),"{ir}");
+ }
+ #[test]
+ fn text_constants_never_collide_between_functions(){
+  let ir=emit_ir(&parse(
+   "fn a(){ print(\"one\"); } fn b(){ print(\"two\"); } \
+    fn main()->i64{ a(); b(); return 0; }"
+  ).unwrap()).unwrap();
+  assert!(ir.contains("@ucell_a.str0"),"{ir}");
+  assert!(ir.contains("@ucell_b.str0"),"{ir}");
+ }
+ #[test]
+ fn main_returning_text_is_rejected_by_the_entry_shim(){
+  let err=emit_ir(&parse("fn main()->String{ return \"x\"; }").unwrap()).unwrap_err();
+  assert!(err.0.contains("main cannot return Text"),"{err:?}");
  }
 }

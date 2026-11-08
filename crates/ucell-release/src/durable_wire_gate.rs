@@ -397,7 +397,7 @@ mod tests{
    Arc::new(DurableInbox::open(&path).unwrap()),actor
   ).unwrap();
   let request=packet(5011);
-  assert!(matches!(gate.lookup_existing(&request).unwrap(),None));
+  assert!(gate.lookup_existing(&request).unwrap().is_none());
   let WireGateAdmission::New(intent)=gate.admit([8;32],&request).unwrap()
    else{panic!("first admission")};
   assert!(matches!(gate.lookup_existing(&request).unwrap(),

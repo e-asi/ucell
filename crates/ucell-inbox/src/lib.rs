@@ -341,7 +341,7 @@ impl DurableInbox{
  )->Result<Self,Error>
  where A:SegmentAuthority+'static,
        F:FnOnce(&TailAudit)->Result<(),Error>{
-  let (mut source,record,report)=
+  let (source,record,report)=
    Self::forensic_source(owner,authority.as_ref())?;
   match report.status{
    TailStatus::Aligned=>{
@@ -358,7 +358,7 @@ impl DurableInbox{
   // CAS success and returning a freshly reopened, bound writer.
   // A failed/ambiguous CAS never authorizes the orphan locally.
   {
-   let mut state=lock(&source.inner);
+   let state=lock(&source.inner);
    state.file.sync_all()?;
   }
   authority.verify_current(owner)?;
@@ -853,7 +853,7 @@ impl DurableInbox{
   if let Err(e)=journal.file.sync_all(){
    journal.poisoned=true;return Err(Error::Io(e));
   }
-  let mut target=OpenOptions::new().read(true).write(true)
+  let mut target=OpenOptions::new().read(true)
    .append(true).create_new(true).open(destination)?;
   if let Err(e)=target.try_lock_exclusive(){
    return Err(if e.kind()==io::ErrorKind::WouldBlock{
@@ -1116,7 +1116,7 @@ mod tests{
    expected:JournalHead,updated:JournalHead,records:usize
   )->Result<(),Error>{
    self.verify_current(owner)?;
-   if records<2||records>tail_recovery::MAX_REVIEW_RECORDS||
+   if !(2..=tail_recovery::MAX_REVIEW_RECORDS).contains(&records)||
       expected.sequence.checked_add(records as u64)!=
        Some(updated.sequence){return Err(Error::Fenced);}
    let mut active=lock(&self.active);
@@ -1581,21 +1581,28 @@ mod tests{
   inbox.prepare(request,[1;32],[2;32],&frame).unwrap();
   inbox.mark_dispatched(request).unwrap();
   inbox.complete(request,&reply).unwrap();
-  assert_eq!(*lock(&authority.expected),Some(inbox.checked_head().unwrap()));
+  // Snapshot the inbox head BEFORE locking the authority. checked_head()
+  // re-enters SegmentAuthority::current_segment, which takes the same
+  // authority mutex; a guard held across it would self-deadlock.
+  let head=inbox.checked_head().unwrap();
+  assert_eq!(*lock(&authority.expected),Some(head));
   let meta=inbox.rotate_online_managed(&next,2,authority.as_ref()).unwrap();
   assert_eq!(inbox.active_segment_path().unwrap(),next);
-  assert_eq!(lock(&authority.active).anchor,meta.anchor());
-  assert_eq!(lock(&authority.active).generation,2);
+  let (anchor,generation)={
+   let active=lock(&authority.active);
+   (active.anchor,active.generation)
+  };
+  assert_eq!(anchor,meta.anchor());
+  assert_eq!(generation,2);
   let later=RequestKey{request_id:88,..key()};
   inbox.prepare(later,[1;32],[2;32],&frame).unwrap();
-  assert_eq!(
-   lock(&authority.active).exact_head,
-   Some(inbox.checked_head().unwrap())
-  );
-  assert_eq!(
-   lock(&authority.active).min_sequence,
-   meta.source_sequence+1
-  );
+  let head=inbox.checked_head().unwrap();
+  let (exact_head,min_sequence)={
+   let active=lock(&authority.active);
+   (active.exact_head,active.min_sequence)
+  };
+  assert_eq!(exact_head,Some(head));
+  assert_eq!(min_sequence,meta.source_sequence+1);
   drop(inbox);
   let restored=DurableInbox::open_latest_from_authority(
    owner,Arc::clone(&authority)
@@ -1892,7 +1899,7 @@ mod tests{
    assert_eq!(Some(metadata.bytes),before.estimated_checkpoint_bytes);
    assert_eq!(metadata.bytes as u64,
     std::fs::metadata(&destination).unwrap().len());
-   assert!(metadata.bytes as u64<original_size,
+   assert!((metadata.bytes as u64)<original_size,
     "the full-state checkpoint should eliminate old transitions");
    trusted=metadata.anchor();
    assert!(inbox.is_sealed());

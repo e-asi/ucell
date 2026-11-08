@@ -8,7 +8,7 @@ use ucell_runtime::{ActorPauseBatch,PauseBatchError};
 use ucell_schema::Value as WireValue;
 use crate::actor::{ActorPlan,NativeHandlerDescriptor};
 use crate::vm_actor_bridge::VmActorCall;
-use crate::vm_actor_cooperative::{CooperativeVmActor,MirRollbackReceipt};
+use crate::vm_actor_cooperative::{CooperativeVmActor,BindingRollbackReceipt};
 use crate::Fault;
 
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -34,7 +34,7 @@ pub struct PausedCooperativeUpgradeBatch<'a>{
     pauses:Option<ActorPauseBatch<VmActorCall>>,
     applied:usize,
     target:Option<Arc<CodeImage>>,
-    receipts:Vec<(usize,MirRollbackReceipt)>,
+    receipts:Vec<(usize,BindingRollbackReceipt)>,
 }
 impl<'a> PausedCooperativeUpgradeBatch<'a>{
     /// Duplicate Actor mailboxes are rejected before any pause is taken.
@@ -52,6 +52,7 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
         })
     }
     pub fn len(&self)->usize{self.actors.len()}
+    pub fn is_empty(&self)->bool{self.actors.is_empty()}
     pub fn all_quiescent(&self)->bool{
         self.pauses.as_ref().is_some_and(|p|p.all_quiescent())
     }
@@ -97,7 +98,7 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
         // later authoritative CAS fails after successful preflight.
         let mut prepared=Vec::with_capacity(self.actors.len());
         for (actor,pause) in self.actors.iter().zip(pauses.pauses()){
-            let receipt=actor.prepare_mir_rollback(pause)
+            let receipt=actor.prepare_rollback(pause)
                 .map_err(|cause|CooperativeBatchError::Partial{
                     completed:0,cause,
                 })?;
@@ -128,7 +129,7 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
         self.target=Some(Arc::clone(&next_image));
         Ok(updates)
     }
-    /// Switch every paused MIR Actor in this group to an authenticated
+    /// Switch every paused MIR/native Actor in this group to an authenticated
     /// stackless native Handler using ONE target CodeImage and descriptor.
     /// All ABI, symbol and schema checks precede the first state change.
     /// Failed authoritative commits preserve pauses and rollback receipts.
@@ -167,7 +168,7 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
             )}.map_err(|cause|CooperativeBatchError::Partial{
                 completed:0,cause,
             })?;
-            prepared.push(actor.prepare_mir_rollback(pause)
+            prepared.push(actor.prepare_rollback(pause)
                 .map_err(|cause|CooperativeBatchError::Partial{
                     completed:0,cause,
                 })?);
@@ -199,7 +200,8 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
         Ok(updates)
     }
     /// Like upgrade_all_mir_or_rollback, but for a verified native
-    /// target. Rollback restores the original MIR Handler binding.
+    /// target. Rollback restores the exact original MIR/native binding
+    /// while its original CodeImage remains pinned by the receipt.
     /// A failed reversal retains every pause for supervised recovery.
     ///
     /// # Safety
@@ -254,7 +256,7 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
             Err(error)=>Err(error),
         }
     }
-    /// Reverse successful MIR migrations in reverse order while every
+    /// Reverse successful migrations in reverse order while every
     /// Actor remains paused. The ActorStore checks the exact installed
     /// revision AND image, so outside writes cause a fail-closed error.
     ///
@@ -269,7 +271,7 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
             .ok_or(CooperativeBatchError::NotApplied)?;
         let mut restored=0;
         while let Some((index,receipt))=self.receipts.last(){
-            match self.actors[*index].rollback_mir_paused(
+            match self.actors[*index].rollback_paused(
                 &pauses.pauses()[*index],receipt
             ){
                 Ok(_)=>{
@@ -288,6 +290,9 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
     /// Resume only a fully upgraded batch whose every active CodeImage
     /// matches the target. On failure, preserve all remaining tokens
     /// for explicit recovery; never silently unfreeze a mixed release.
+    // The Err variant deliberately carries the batch back so the caller
+    // can retry or unwind it; boxing would lose that in-place recovery.
+    #[allow(clippy::result_large_err)]
     pub fn resume_all(mut self)
       ->Result<usize,(CooperativeBatchError,Self)>{
         if self.target.is_none() || self.applied!=self.actors.len(){

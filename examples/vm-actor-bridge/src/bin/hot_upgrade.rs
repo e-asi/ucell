@@ -12,7 +12,7 @@ use ucellc_mir::sum_layout::Value;
 use ucellc_parser::parse;
 
 fn main(){
-    let previous=parse(include_str!("../program.cer"))
+    let previous=parse(include_str!("../../program.cer"))
         .expect("Counter v1 .cer source");
     let old=Arc::new(ActorPlan::compile(&previous,"Counter",1)
         .expect("v1 typed MIR"));

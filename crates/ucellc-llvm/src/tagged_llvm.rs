@@ -3,8 +3,8 @@
 //! linked source image: no C ABI, async frame or cross-image ABI.
 use std::collections::HashMap;
 use ucellc_mir::tagged::{
- self,Block,Error as MirError,Exit,FunctionMir,Kind,Op,Reg,
- Scalar,Signature,Sum,Variant
+  self,Block,Exit,FunctionMir,Kind,Op,Reg,
+  Scalar,Signature,Sum
 };
 use ucellc_parser::{Program,Type,Expr};
 use ucellc_mir::sum_layout::{constant_expr,ValueShape};
@@ -16,11 +16,7 @@ fn kind_ty(kind:Kind)->&'static str{
  match kind{Kind::Scalar(t)=>scalar(t),Kind::Sum(s)=>llvm(s),Kind::Unit=>"void"}
 }
 fn wide(sum:Sum)->bool{
- match sum{
-  Sum::Option(Scalar::Bool)=>false,
-  Sum::Result(Scalar::Bool,Scalar::Bool)=>false,
-  _=>true,
- }
+ !matches!(sum,Sum::Option(Scalar::Bool)|Sum::Result(Scalar::Bool,Scalar::Bool))
 }
 fn llvm(sum:Sum)->&'static str{
  if wide(sum){"{ i8, i64 }"}else{"{ i8, i1 }"}
@@ -992,7 +988,8 @@ mod tests{
     let count:i64=1;
     while count<10{
      count+=2;
-     if count>=5{break;}
+     if count>=5{count+=1;break;}
+     count+=1;
     }
     return Some(count);
    }
@@ -1012,8 +1009,9 @@ mod tests{
     let i:i64=0;
     while i<5{
      i+=1;
-     if i==2{continue;}
-     if i==4{continue;}
+     if i==2{i+=1;continue;}
+     if i==4{i+=1;continue;}
+     i+=1;
     }
     return i;
    }

@@ -14,7 +14,7 @@ use ucellc_mir::sum_layout::Value;
 use ucellc_parser::parse;
 
 fn main(){
-    let v1=parse(include_str!("../program.cer"))
+    let v1=parse(include_str!("../../program.cer"))
         .expect("Counter v1 syntax");
     let old=Arc::new(ActorPlan::compile(&v1,"Counter",1)
         .expect("Counter v1 contract"));

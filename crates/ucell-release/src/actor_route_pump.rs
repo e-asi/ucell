@@ -88,6 +88,9 @@ pub struct EncodedRouteCompletion{
     pub request_id:u128,
     pub encoded:Result<Vec<u8>,ResponseError>,
 }
+// Kept inline for the same reason as RoutedActorMessage: one value per
+// in-flight request, and boxing would allocate on every admission.
+#[allow(clippy::large_enum_variant)]
 enum InFlightState{
     Sync(BoundCallReceipt),
     Admission(PendingAsyncRoute),
@@ -346,7 +349,7 @@ mod tests{
             state.images.insert(id,Prepared{
                 info:ReleaseInfo{release_id:id,version:188,
                     release_counter:1,state_schema:1,active:true},
-                code,program,async_contract:Some(directory)
+                code,program,async_contract:Some(directory),async_patch:None
             });
         }
         let mut executor=EffectExecutor::new(1,2).unwrap();

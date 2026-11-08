@@ -11,7 +11,7 @@
 //! dispatch and cross-CodeImage generic ABIs remain unsupported.
 //! Invalid or incompletely inferred profiles fail closed.
 use std::collections::{HashMap,HashSet,VecDeque};
-use ucellc_parser::{Program,Item,Function,Statement,Expr,Type,MatchArm};
+use ucellc_parser::{Program,Item,Function,Statement,Expr,Type,MatchArm,Pattern};
 
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Error(pub String);
@@ -264,7 +264,6 @@ struct State{
  used_names:HashSet<String>,
  seen:HashSet<String>,
  todo:VecDeque<(String,HashMap<String,String>,String)>,
- generated:Vec<Item>,
 }
 impl State{
  fn infer(&self,expr:&Expr,locals:&HashMap<String,String>)->Option<String>{
@@ -517,12 +516,32 @@ impl State{
     },
     Statement::Break=>Statement::Break,
     Statement::Continue=>Statement::Continue,
-    Statement::Match{scrutinee,arms}=>Statement::Match{
-     scrutinee:self.expr(scrutinee,locals,None)?,
-     arms:arms.iter().map(|arm|Ok(MatchArm{
-      pattern:arm.pattern.clone(),
-      body:self.body(&arm.body,&mut locals.clone(),return_type)?,
-     })).collect::<Result<Vec<_>>>()?,
+    Statement::Match{scrutinee,arms}=>{
+     let scrutinee=self.expr(scrutinee,locals,None)?;
+     let shape=self.infer(&scrutinee,locals)
+      .and_then(|ty|concrete(&ty).ok());
+     let arms=arms.iter().map(|arm|{
+      let mut arm_locals=locals.clone();
+      if let (Some(shape),Pattern::Variant{name,binding:Some(binding)})=
+       (&shape,&arm.pattern){
+       let payload=match (shape.name.as_str(),name.as_str()){
+        ("Option","Some")|("Result","Ok")=>shape.arguments.first(),
+        ("Result","Err")=>shape.arguments.get(1),
+        _=>None,
+       };
+       if let Some(payload)=payload{
+        if binding!="_"{
+         if arm_locals.contains_key(binding){
+          return fail(format!("generic pattern binding shadows local {binding}"));
+         }
+         arm_locals.insert(binding.clone(),type_name(payload)?);
+        }
+       }
+      }
+      Ok(MatchArm{pattern:arm.pattern.clone(),
+       body:self.body(&arm.body,&mut arm_locals,return_type)?})
+     }).collect::<Result<Vec<_>>>()?;
+     Statement::Match{scrutinee,arms}
     }
    });
   }
@@ -541,7 +560,7 @@ impl State{
   for parameter in &function.params{
    locals.insert(parameter.name.clone(),type_name(&parameter.ty)?);
   }
-  let returned=function.output.as_ref().map(|t|type_name(t)).transpose()?;
+  let returned=function.output.as_ref().map(type_name).transpose()?;
   function.body=self.body(&function.body,&mut locals,returned.as_deref())?;
   Ok(function)
  }
@@ -552,7 +571,7 @@ pub fn specialize(program:&Program)->Result<Program>{
  let mut state=State{
   templates:HashMap::new(),signatures:HashMap::new(),
   used_names:HashSet::new(),seen:HashSet::new(),
-  todo:VecDeque::new(),generated:Vec::new(),
+  todo:VecDeque::new(),
  };
  for item in &program.items{
   match item{
@@ -624,9 +643,9 @@ pub fn specialize(program:&Program)->Result<Program>{
   )->Result<()>{
    for stmt in body{
     match stmt{
-     Statement::Let{ty,..}=>{
-      if let Some(t)=ty{*t=substitute(t,bindings)?;}
-     }
+      Statement::Let{ty:Some(t),..}=>{
+       *t=substitute(t,bindings)?;
+      }
      Statement::Block(body)|Statement::While{body,..}=>
       substitute_body_types(body,bindings)?,
      Statement::If{then_body,else_body,..}=>{
@@ -778,6 +797,45 @@ mod tests{
   assert!(!expanded.items.iter().any(|item|matches!(item,
    Item::Function(f) if f.name=="__ucell_mono_choose__i64"
   )));
+ }
+ #[test]
+ fn variant_bindings_supply_concrete_generic_arguments_per_arm(){
+  let ast=parse("fn identity<T>(value:T)->T{return value;}
+   fn read(value:Result<u64,bool>)->u64{
+    match value{
+     Ok(payload)=>{return identity(payload);},
+     Err(payload)=>{let flag:bool=identity(payload);return 0;}
+    }
+   }
+   fn optional(value:Option<u64>)->u64{
+    match value{Some(payload)=>{return identity(payload);},None=>{return 0;}}
+   }").unwrap();
+  let output=specialize(&ast).unwrap();
+  for name in ["__ucell_mono_identity__u64","__ucell_mono_identity__bool"]{
+   assert_eq!(output.items.iter().filter(|item|matches!(item,
+    Item::Function(f) if f.name==name)).count(),1);
+  }
+  crate::tagged::lower(&output).unwrap();
+ }
+ #[test]
+ fn nested_variant_bindings_preserve_payload_types_without_leaking_scope(){
+  let ast=parse("fn identity<T>(value:T)->T{return value;}
+   fn read(value:Option<Result<u64,bool>>)->u64{
+    match value{
+     Some(inner)=>{match inner{
+      Ok(number)=>{return identity(number);},
+      Err(reason)=>{let flag:bool=identity(reason);return 0;}
+     }},None=>{return 0;}
+    }
+   }").unwrap();
+  let output=specialize(&ast).unwrap();
+  crate::nested::lower(&output).unwrap();
+  let invalid=parse("fn identity<T>(value:T)->T{return value;}
+   fn read(value:Option<u64>)->u64{
+    match value{Some(payload)=>{identity(payload);},None=>{}}
+    return identity(payload);
+   }").unwrap();
+  assert!(specialize(&invalid).is_err(),"arm binding must not escape");
  }
  #[test]
  fn shallow_sum_constructors_infer_from_context_without_temp_locals(){

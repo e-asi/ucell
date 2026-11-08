@@ -1,7 +1,6 @@
 //! Windows AcceptEx -> attached IOCP socket -> pinned Actor delivery.
 //! Never invoke Guest code or block in GQCS while holding an Actor
 //! mailbox or an IOCP driver mutex.
-#![cfg(windows)]
 
 use std::io;
 use std::panic::{catch_unwind,AssertUnwindSafe};

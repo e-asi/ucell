@@ -3,7 +3,6 @@
 //! Native CodeImage remains pinned across OS completion, conversion,
 //! mailbox queuing, handler execution, and guest message destructor.
 //! This intentionally does not run blocking GQCS on Actor scheduler threads.
-#![cfg(windows)]
 use ucell_io::windows_iocp::{IoDirection,IocpWriter};
 use ucell_io::{Completion,OpError,OpToken};
 use ucell_lifecycle::PinnedResource;

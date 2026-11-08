@@ -123,6 +123,7 @@ impl ActorInbox{
   self.plan.contract()
  }
  pub fn len(&self)->usize{self.pending.len()}
+ pub fn is_empty(&self)->bool{self.pending.is_empty()}
  pub fn available_capacity(&self)->usize{
   self.pending.available_capacity()
  }
@@ -328,12 +329,12 @@ impl ActorInbox{
     Fault::InvalidPlan("target inbox is pinned to another release".into())
    ));
   }
-  if self.pending.len()>0&&lock(&self.compatible).is_some(){
+  if !self.pending.is_empty()&&lock(&self.compatible).is_some(){
    return Err(InboxHandoffError::Incompatible(
     Fault::InvalidPlan("multi-hop compatible handoff requires revalidation".into())
    ));
   }
-  if self.pending.len()>0&&source_release.is_none(){
+  if !self.pending.is_empty()&&source_release.is_none(){
    return Err(InboxHandoffError::Incompatible(
     Fault::InvalidPlan("source inbox release is not established".into())
    ));
@@ -384,7 +385,10 @@ impl ActorInbox{
    let receipt=Receipt{
     request_id:active.queued.request_id,
     handler_id:active.queued.handler_id,
-    result:self.store.commit(&active.invocation),
+    result:self.store.commit(&active.invocation).and_then(|reply|
+     reply.ok_or_else(||Fault::InvalidPlan(
+      "finished Actor invocation has no terminal result".into()
+     ))),
    };
    drop(drive);
    drop(active);

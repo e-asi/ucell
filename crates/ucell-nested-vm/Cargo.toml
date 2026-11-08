@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ucellc-parser = { path = "../ucellc-parser" }
 ucellc-mir = { path = "../ucellc-mir" }
 ucell-code-lifetime = { path = "../ucell-code-lifetime" }
 ucell-scheduler = { path = "../ucell-scheduler" }
@@ -23,5 +24,4 @@ ucell-wire = { path = "../ucell-wire" }
 sha2 = "0.10"
 
 [dev-dependencies]
-ucellc-parser = { path = "../ucellc-parser" }
 ucell-lifecycle = { path = "../ucell-lifecycle" }

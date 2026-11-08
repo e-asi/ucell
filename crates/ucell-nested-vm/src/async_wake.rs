@@ -217,8 +217,8 @@ impl AsyncWakeTask{
   }
   // If timeout, cancellation or an early callback already won,
   // a late outbox consumer must not start the effect afterward.
-  let Some(wait)=s.awaiting else{return None;};
-  let Some(registry)=self.registry.upgrade() else{return None;};
+  let wait=s.awaiting?;
+  let registry=self.registry.upgrade()?;
   // Atomically claim this exact RPC ticket before transferring ownership.
   // Another dispatcher cannot claim it again, even if the first caller
   // is slow to begin I/O. Cancellation after this handoff is best-effort.

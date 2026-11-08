@@ -941,7 +941,7 @@ pub fn migrate_additive_batch_checkpointed_bounded(
     }
     // Phase 2: acquire locks by stable process-local address so
     // concurrent batches never invert their Actor lock ordering.
-    let mut order:(Vec<usize>)=(0..cells.len()).collect();
+    let mut order:Vec<usize>=(0..cells.len()).collect();
     order.sort_unstable_by_key(|&i|cells[i] as *const VersionedCell as usize);
     let mut guards=Vec::with_capacity(cells.len());
     for index in order{

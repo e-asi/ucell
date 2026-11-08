@@ -18,3 +18,6 @@ ucell-timer = { path = "../ucell-timer" }
 ucell-inbox = { path = "../ucell-inbox" }
 sha2 = "0.10"
 ucell-effects-executor = { path = "../ucell-effects-executor" }
+
+[dev-dependencies]
+ucellc-parser = { path = "../ucellc-parser" }

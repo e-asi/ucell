@@ -132,13 +132,13 @@ impl NativeMachine{
    let mut outcome=NativeAsyncOutcome::default();
    // SAFETY: NativeCode was opened from a trusted signed image with a pinned
    // CodeImage; the ABI forbids retaining any pointer after this call.
-   let status=unsafe{native.with_async_v1(|api|{
-    let resume=api.resume.expect("loader validated native async entry");
-    unsafe{resume(
-     api.context,self.actor,span(&self.frame),event,
-     &mut next_out,&mut effect_out,&mut result_out,&mut outcome
-    )}
-   })}.map_err(|e|format!("native async dispatch: {e:?}"))?;
+    let status=unsafe{native.with_async_v1(|api|{
+     let resume=api.resume.expect("loader validated native async entry");
+     resume(
+      api.context,self.actor,span(&self.frame),event,
+      &mut next_out,&mut effect_out,&mut result_out,&mut outcome
+     )
+    })}.map_err(|e|format!("native async dispatch: {e:?}"))?;
    if status==GuestStatus::BufferTooSmall as i32{
     let next_frame_cap=next_capacity(frame_cap,next_out.written)?;
     let next_effect_cap=next_capacity(effect_cap,effect_out.written)?;

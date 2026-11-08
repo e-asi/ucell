@@ -93,12 +93,16 @@ fn project_program(root:&Path,entry:&str)->Result<ucellc_parser::Program,String>
 fn output_path(input:&Path,explicit:Option<&String>,extension:&str)->PathBuf{
  explicit.map(PathBuf::from).unwrap_or_else(||input.with_extension(extension))
 }
+fn clang_command()->Command{
+ Command::new(env::var_os("UCELL_CLANG")
+  .unwrap_or_else(||"clang".into()))
+}
 fn build(input:&Path,output:&Path)->Result<(),String>{
  let ast=program(input)?;
  let ir=emit_ir(&ast).map_err(|e|e.0)?;
  let ll=output.with_extension("ll");
  fs::write(&ll,ir).map_err(|e|e.to_string())?;
- let status=Command::new("clang")
+ let status=clang_command()
   .arg("-x").arg("ir").arg("-O2")
   .arg(&ll).arg("-o").arg(output)
   .status().map_err(|e|format!("clang not installed or failed to launch: {e}"))?;
@@ -116,14 +120,17 @@ fn build(input:&Path,output:&Path)->Result<(),String>{
 /// machine per Actor Handler. The generated .ll files have the stable
 /// pointer-only (frame, fuel) C ABI but require CodeImage-owned frame
 /// initialization and a trusted release loader before execution.
+/// Actor contract plus the handler units a native stackless build emits.
+type StacklessArtifacts=(ucellc_actor::nested_contract::ActorTypeContract,
+ Vec<(String,Vec<u8>)>);
 fn stackless_artifacts(
  ast:&ucellc_parser::Program,actor:&str,version:u32
-)->Result<(ucellc_actor::nested_contract::ActorTypeContract,
- Vec<(String,Vec<u8>)>),String>{
+)->Result<StacklessArtifacts,String>{
  let (contract,functions)=ucellc_actor::nested_guest_llvm::lower_actor_plan(
   ast,actor,version
  ).map_err(|e|e.0)?;
  let mut files=Vec::<(String,Vec<u8>)>::new();
+ let mut exports=String::from("LIBRARY actor-stackless\nEXPORTS\n");
  let mut manifest=format!(
   "profile=recursive-actor-stackless-native-v1\nactor={actor}\nversion={version}\n   type_id={}\nframe_abi=ptr_frame_ptr_u32_fuel\n   frame_magic=UCELLS01\nframe_header_bytes=96\n   codeimage=must_pin_original_signed_release\n",
   contract.actor_type_id
@@ -134,6 +141,7 @@ fn stackless_artifacts(
    .ok_or_else(||format!("missing recursive Actor Handler native MIR: {name}"))?;
   let native=ucellc_llvm::nested_resume_llvm::emit_function(function)
    .map_err(|e|e.0)?;
+  exports.push_str(&format!(" {}\n",native.entry_symbol));
   let fingerprint=native.layout.fingerprint.iter()
    .map(|b|format!("{b:02x}")).collect::<String>();
   manifest.push_str(&format!(
@@ -170,6 +178,7 @@ fn stackless_artifacts(
  files.push(("actor-type-directory.bin".into(),contract.directory.clone()));
  files.push(("actor-type-directory.sha256".into(),dir_hash.into_bytes()));
  files.push(("native-frame-layout.txt".into(),manifest.into_bytes()));
+ files.push(("actor-stackless.def".into(),exports.into_bytes()));
  Ok((contract,files))
 }
 fn actor_stackless_llvm_project(
@@ -240,8 +249,15 @@ fn build_stackless_library(output:&Path)->Result<PathBuf,String>{
  let units=collect_stackless_units(output)?;
  let extension=std::env::consts::DLL_EXTENSION;
  let library=output.join(format!("actor-stackless.{extension}"));
- let mut command=Command::new("clang");
+ let mut command=clang_command();
  command.arg("-shared").arg("-O2");
+ if cfg!(target_os="windows"){
+  // LLVM entrypoints need explicit PE exports. A successfully linked
+  // DLL with no export table cannot be loaded by the VM's symbol resolver.
+  command.arg("-Xlinker").arg(format!(
+   "/DEF:{}",output.join("actor-stackless.def").display()
+  ));
+ }
  if !cfg!(target_os="windows"){command.arg("-fPIC");}
  for (_,unit) in &units{command.arg("-x").arg("ir").arg(unit);}
  command.arg("-o").arg(&library);
@@ -689,7 +705,7 @@ fn go()->Result<(),String>{
    }else{
     let ll=output.with_extension("ll");
     fs::write(&ll,ir).map_err(|e|e.to_string())?;
-    let status=Command::new("clang")
+    let status=clang_command()
      .arg("-x").arg("ir").arg("-O2")
      .arg(&ll).arg("-o").arg(output)
      .status().map_err(|e|format!("clang: {e}"))?;
@@ -978,6 +994,7 @@ fn go()->Result<(),String>{
  }
  Ok(())
 }
+fn main(){if let Err(err)=go(){eprintln!("{err}");process::exit(1);}}
 #[cfg(test)]
 mod stackless_build_tests{
  use super::*;
@@ -990,6 +1007,52 @@ mod stackless_build_tests{
   ));
   fs::create_dir(&path).unwrap();
   path
+ }
+ #[test]
+ fn frontend_rejects_optional_owned_reinitialization_after_move(){
+  let root=scratch();
+  let path=root.join("ownership.cer");
+  for operator in ["&&","||"]{
+   fs::write(&path,format!(r#"
+    fn consume(value:String)->bool{{return true;}}
+    fn evaluate(flag:bool)->bool{{
+     let value:String="old";consume(value);
+     let ready=flag{operator}((value="new")=="new");
+     consume(value);return ready;
+    }}
+   "#)).unwrap();
+   let error=program(&path).unwrap_err();
+   assert!(error.contains("UseAfterMove"),"{error}");
+   assert!(!error.contains("TypeMismatch"),"{error}");
+  }
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn frontend_scalar_generics_reach_llvm_after_validation(){
+  let ast=program(Path::new(concat!(env!("CARGO_MANIFEST_DIR"),
+   "/../../examples/generic-scalar/main.cer"))).unwrap();
+  let ir=emit_ir(&ast).unwrap();
+  assert!(ir.contains("@ucell___ucell_mono_"),"{ir}");
+ }
+ #[test]
+ fn frontend_generic_sum_match_bindings_reach_llvm(){
+  let ast=program(Path::new(concat!(env!("CARGO_MANIFEST_DIR"),
+   "/../../examples/tagged-native/generic-sums.cer"))).unwrap();
+  let ir=emit_ir(&ast).unwrap();
+  assert!(ir.contains("@ucell___ucell_mono_preserve__u64_bool"),"{ir}");
+ }
+ #[test]
+ fn frontend_emits_llvm_for_compact_nested_type_assignments(){
+  let root=scratch();
+  let path=root.join("nested.cer");
+  fs::write(&path,"fn main()->Option<Result<u64,bool>>{
+   let value:Option<Result<u64,bool>>=Some(Ok(7));return value;}")
+   .unwrap();
+  let ast=program(&path).unwrap();
+  let ir=emit_ir(&ast).unwrap();
+  assert!(ir.contains("define [24 x i8] @ucell_main("),"{ir}");
+  assert!(ir.contains("define i32 @main()"),"{ir}");
+  fs::remove_dir_all(root).unwrap();
  }
  #[test]
  fn stackless_compiler_artifacts_reproduce_exact_typed_actor_metadata(){
@@ -1014,6 +1077,10 @@ mod stackless_build_tests{
   ).unwrap();
   assert!(description.contains("handler=7"));
   assert!(description.contains("frame_abi=ptr_frame_ptr_u32_fuel"));
+  let exports=String::from_utf8(get("actor-stackless.def")).unwrap();
+  let entry=description.lines().find_map(|line|line.strip_prefix("entry="))
+   .unwrap();
+  assert_eq!(exports,format!("LIBRARY actor-stackless\nEXPORTS\n {entry}\n"));
   let (again,second)=stackless_artifacts(&ast,"Counter",1).unwrap();
   assert_eq!(contract.directory_hash,again.directory_hash);
   assert_eq!(files,second);
@@ -1038,4 +1105,3 @@ mod stackless_build_tests{
   fs::remove_dir_all(root).unwrap();
  }
 }
-fn main(){if let Err(err)=go(){eprintln!("{err}");process::exit(1);}}

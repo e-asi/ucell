@@ -245,10 +245,10 @@ pub fn fingerprint(plan:&ContinuationPlan)->Result<[u8;32]>{
   }
   Ok(())
  }
- fn statements(hash:&mut Sha256,statements:&[Statement],depth:usize)->Result<()>{
+ fn statements(hash:&mut Sha256,body:&[Statement],depth:usize)->Result<()>{
   if depth>128{return fail("source plan statement nesting exceeds 128");}
-  count(hash,statements.len())?;
-  for statement in statements{
+  count(hash,body.len())?;
+  for statement in body{
    match statement{
     Statement::Let{name:local,ty,value}=>{
      hash.update([1]);name(hash,local)?;

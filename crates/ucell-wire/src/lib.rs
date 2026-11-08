@@ -176,9 +176,9 @@ fn fill_defaults(schema:&Schema,value:&Value)->Result<Value,Error>{
  let Value::Record(record)=value else{return Err(Error::InvalidArguments);};
  let mut completed=record.clone();
  for field in &schema.fields{
-  if !completed.contains_key(&field.id){
+  if let std::collections::btree_map::Entry::Vacant(e) = completed.entry(field.id) {
    let Some(default)=&field.default else{return Err(Error::InvalidArguments);};
-   completed.insert(field.id,default.clone());
+   e.insert(default.clone());
   }
  }
  let normalized=Value::Record(completed);
@@ -441,7 +441,7 @@ mod catalog_tests{
   let c2=MessageCatalog{actor_type_id:19,version:2,messages:vec![
    MessageDescriptor{id:2,name:"Hello".into(),arguments:vec![],output:None}
   ]};
-  let live=WireRegistry::from_catalogs(&[c1.clone()]).unwrap();
+  let live=WireRegistry::from_catalogs(std::slice::from_ref(&c1)).unwrap();
   let next=WireRegistry::from_catalogs(&[c1,c2]).unwrap();
   live.install_prevalidated(next);
   assert_eq!(live.registered_count(),2);

@@ -72,6 +72,16 @@ impl Context<'_>{
   if let Expr::Group(inner)=expr{
    return self.resolve_expected(inner,expected);
   }
+  // A bare `None` denotes the same nullary constructor as `None()`;
+  // it takes its type from the enclosing expected type.
+  if matches!(expr,Expr::Variable(name) if name=="None"){
+   if let Some(option@Ty::Option(_))=expected{
+    return option.clone();
+   }
+   self.diagnostics.push(err("UnknownName",
+    "bare None requires an Option context; write None() here"));
+   return Ty::Other("<error>".into());
+  }
   if let Expr::Call{callee,arguments}=expr{
    if let Expr::Variable(name)=callee.as_ref(){
     let payload=match (name.as_str(),expected){
@@ -145,6 +155,13 @@ impl Context<'_>{
    Expr::String(_)=>Ty::String,
    Expr::Variable(name)=>{
     if name=="state"{return Ty::Other("ActorState".into());}
+    // Bare None with no expected type: report the missing context
+    // instead of a confusing "undefined variable: None".
+    if name=="None"{
+     self.diagnostics.push(err("UnknownName",
+      "bare None requires an annotation, e.g. let x: Option<i64> = None;"));
+     return Ty::Option(Box::new(Ty::Other("<error>".into())));
+    }
     self.locals.get(name).cloned().unwrap_or_else(||{
      self.diagnostics.push(err("UnknownName",format!("undefined variable: {name}")));
      Ty::Other("<error>".into())
@@ -187,6 +204,25 @@ impl Context<'_>{
      self.diagnostics.push(err("InvalidCall","call target must be a function name"));return Ty::Other("<error>".into());
     };
     if name=="print"{for arg in arguments{self.resolve(arg);}return Ty::Unit;}
+    // Typed numeric output. Overloading `print` on the static argument
+    // type would need name resolution after inference; separate
+    // intrinsic names keep every call unambiguously typed.
+    if matches!(name.as_str(),"print_i64"|"print_u64"|"print_bool"){
+     let expected=match name.as_str(){
+      "print_i64"=>Ty::I64,"print_u64"=>Ty::U64,_=>Ty::Bool,
+     };
+     if arguments.len()!=1{
+      self.diagnostics.push(err("ArgumentCount",format!("{name} expects one argument")));
+     }
+     for arg in arguments{
+      let actual=self.resolve(arg);
+      if actual!=expected{
+       self.diagnostics.push(err("TypeMismatch",
+        format!("{name} expects {expected:?}, got {actual:?}")));
+      }
+     }
+     return Ty::Unit;
+    }
     if name=="assert"{
      if arguments.len()!=1{self.diagnostics.push(err("ArgumentCount","assert expects one argument"));}
      for arg in arguments{
@@ -437,7 +473,7 @@ impl Context<'_>{
      Ty::Result(_,_)=>variants.contains("Ok")&&variants.contains("Err"),
      _=>false,
     };
-    if !wildcard&&!(scrutinee_ty==Ty::Bool&&bool_seen.len()==2)&&!sum_complete{
+    if !(wildcard||sum_complete||scrutinee_ty==Ty::Bool&&bool_seen.len()==2){
      self.diagnostics.push(err("NonExhaustiveMatch",
       "match requires exhaustive patterns or a final wildcard"));
     }
@@ -521,9 +557,6 @@ fn check_fn(
   diagnostics.push(err("SumBackendUnsupported",
    "Option/Result and ? are not yet supported in Actor/async code generation"));
  }
- if f.public&&f.output.is_none(){
-  diagnostics.push(err("PublicSignature",format!("public fn {} requires return type",f.name)));
- }
  let mut locals=HashMap::new();
  for param in &f.params{
   validate_type(&param.ty,&mut diagnostics);
@@ -535,12 +568,33 @@ fn check_fn(
  let mut ctx=Context{locals,fields:fields.clone(),functions,diagnostics,
   return_ty:f.output.as_ref().map(Ty::from_ast).unwrap_or(Ty::Unit),
   loop_depth:0};
- for stmt in &f.body{ctx.stmt(stmt);}
+ // The final expression of a value-returning function is an implicit
+ // return, so it is checked against the declared return type instead
+ // of being resolved without context. Without this, `None` and `Some`
+ // in tail position could not infer their payload type.
+ let total=f.body.len();
+ for (index,stmt) in f.body.iter().enumerate(){
+  if index+1==total&&f.output.is_some(){
+   if let Statement::Expr(expr)=stmt{
+    let expected=ctx.return_ty.clone();
+    let actual=ctx.resolve_expected(expr,Some(&expected));
+    if !compatible(&expected,&actual,expr){
+     ctx.diagnostics.push(err("ReturnType",format!(
+      "implicit return of {actual:?} cannot satisfy {expected:?}")));
+    }
+    continue;
+   }
+  }
+  ctx.stmt(stmt);
+ }
  // A non-unit function must return on EVERY reachable control-flow
  // path. Previously a branch-only return could fall through the
  // native LLVM function, which is an ABI and type-safety hazard.
+ // A trailing expression is the implicit return value, so it counts
+ // as a return path here; its type is enforced during MIR lowering.
+ let tail_returns=matches!(f.body.last(),Some(Statement::Expr(_)));
  if f.output.is_some()&&ctx.return_ty!=Ty::Unit&&
-    !block_returns(&f.body){
+    !block_returns(&f.body)&&!tail_returns{
   ctx.diagnostics.push(err("MissingReturn",format!(
    "function {} can fall through without returning {:?}",f.name,ctx.return_ty
   )));

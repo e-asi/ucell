@@ -235,7 +235,7 @@ mod tests{
    steps+=1;
    assert!(steps<20_000);
   }
-  assert_eq!(store.commit(&restored).unwrap().is_some(),true);
+  assert!(store.commit(&restored).unwrap().is_some());
   let (revision,new_state)=store.snapshot();
   assert_eq!(revision,5);
   assert_eq!(plan.contract().read_state_field(&new_state,1).unwrap(),

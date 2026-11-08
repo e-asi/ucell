@@ -254,7 +254,7 @@ impl WaitRegistry{
    if !matches!(&existing.phase,Phase::Pending){
     return Err((WaitError::AlreadySignalled,payload.take().unwrap()));
    }
-   if existing.deadline.is_some_and(|deadline| Instant::now()>=deadline){
+   let expired=if existing.deadline.is_some_and(|deadline| Instant::now()>=deadline){
     state.entries.get_mut(&ticket).expect("registered RPC wait")
      .phase=Phase::Ready{event:WaitEvent::Deadline,notified:false};
     true
@@ -774,7 +774,7 @@ mod tests{
     }
     (0,WaitEvent::Rpc(bytes))=>{
      assert_eq!(bytes,vec![7]);
-     assert!(matches!(reply_result,Ok(_)));
+     assert!(reply_result.is_ok());
     }
     _=>panic!("close and reply must have one linearized winner"),
    }

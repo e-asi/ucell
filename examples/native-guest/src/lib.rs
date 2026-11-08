@@ -77,6 +77,9 @@ unsafe extern "C" fn migrate(
  _context:*mut c_void,old_state:ByteSpan,next:*mut MutableByteSpan
 )->i32{
  catch_unwind(AssertUnwindSafe(||{
+  // `fields` is mutated only under `state-v2`; the default build cannot
+  // see that, so keep the binding mutable and silence unused_mut here.
+  #[allow(unused_mut)]
   let Ok(Value::Record(mut fields))=parse(old_state) else{
    return GuestStatus::Invalid as i32;
   };

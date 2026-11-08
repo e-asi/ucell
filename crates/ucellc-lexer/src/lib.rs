@@ -51,11 +51,11 @@ pub fn tokenize(input:&str)->Result<Vec<Token>,Vec<LexError>>{
    // Explicit binary/octal/hex and decimal literals share checked
    // parsing and underscore validation. A malformed token must not
    // silently split into two identifiers or wrap an i64.
-   let (radix,offset)=if (input[start..].starts_with("0x")||input[start..].starts_with("0X")){
+   let (radix,offset)=if input[start..].starts_with("0x")||input[start..].starts_with("0X"){
     (16u32,2usize)
-   }else if (input[start..].starts_with("0b")||input[start..].starts_with("0B")){
+   }else if input[start..].starts_with("0b")||input[start..].starts_with("0B"){
     (2u32,2usize)
-   }else if (input[start..].starts_with("0o")||input[start..].starts_with("0O")){
+   }else if input[start..].starts_with("0o")||input[start..].starts_with("0O"){
     (8u32,2usize)
    }else{(10u32,0usize)};
    pos=start+offset;
@@ -67,7 +67,7 @@ pub fn tokenize(input:&str)->Result<Vec<Token>,Vec<LexError>>{
    let valid=!literal.is_empty()&&
     !literal.starts_with('_')&&!literal.ends_with('_')&&
     !literal.contains("__")&&literal.bytes().all(|byte|
-     byte==b'_'||char::from(byte).to_digit(radix).is_some()
+     byte==b'_'||char::from(byte).is_digit(radix)
     );
    if !valid{
     errors.push(LexError{
@@ -155,8 +155,8 @@ mod tests{
  fn rejects_malformed_numeric_literals_without_silent_token_splits(){
   for source in [
    "0x","0b","0o","0b102","0o98","0xGG",
-   "0x_FF","123_","1__0","9223372036854775808",
-   "0xFFFFFFFFFFFFFFFF","123foo"
+   "0x_FF","123_","1__0","18446744073709551616",
+   "0x10000000000000000","123foo"
   ]{
    let diagnostics=tokenize(source).unwrap_err();
    assert!(!diagnostics.is_empty(),"bad literal accepted: {source}");

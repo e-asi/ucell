@@ -1,6 +1,6 @@
 //! Bounded sharded shared table (ETS-inspired), without transactions/indexes.
 use std::collections::{HashMap,hash_map::RandomState};
-use std::hash::{Hash,Hasher,BuildHasher};
+use std::hash::{Hash,BuildHasher};
 use std::sync::atomic::{AtomicUsize,Ordering};
 use std::sync::{RwLock,RwLockReadGuard,RwLockWriteGuard};
 fn read<T>(m:&RwLock<T>)->RwLockReadGuard<'_,T>{
@@ -49,10 +49,11 @@ impl<K:Hash+Eq,V> ShardedTable<K,V>{
    size:AtomicUsize::new(0),max_entries}
  }
  fn shard<Q:Hash+?Sized>(&self,key:&Q)->usize{
-  let mut hasher=self.shard_hash.build_hasher();
-  key.hash(&mut hasher);(hasher.finish() as usize)%self.shards.len()
+  
+  (self.shard_hash.hash_one(key) as usize)%self.shards.len()
  }
  pub fn len(&self)->usize{self.size.load(Ordering::Acquire)}
+ pub fn is_empty(&self)->bool{self.len()==0}
  pub fn insert(&self,key:K,value:V)->Result<Option<V>,TableError<V>>{
   let mut map=write(&self.shards[self.shard(&key)]);
   if let Some(existing)=map.get_mut(&key){
@@ -142,6 +143,7 @@ impl<K:Hash+Eq,V> ShardedTable<K,V>{
 #[cfg(test)]
 mod tests{
  use super::*;
+ use std::hash::Hasher;
  use std::sync::Arc;
  struct LockProbeKey {
   id:u64,

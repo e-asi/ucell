@@ -2,6 +2,10 @@
 //! awaited operation: each resume is a short mailbox turn with a fixed budget.
 //! This HOST runs the restricted ucell-async-vm plan; it is not the eventual
 //! LLVM-generated native continuation ABI.
+// Spawn/resume helpers mirror the GuestAsyncV1 frame and effect parameters
+// one-to-one so a native guest and a source plan stay interchangeable; the
+// argument-count lint is allowed for this crate only.
+#![allow(clippy::too_many_arguments)]
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::collections::HashMap;

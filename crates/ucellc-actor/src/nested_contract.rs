@@ -67,11 +67,11 @@ pub fn encode_typed(shape:&ValueShape,value:&InlineValue)->Result<WireValue>{
 /// This is structural type checking, not authentication or a MAC.
 pub fn decode_typed(shape:&ValueShape,carrier:&WireValue)->Result<InlineValue>{
  match (shape,carrier){
-  (ValueShape::I64,WireValue::I64(n))=>return Ok(InlineValue::I64(*n)),
-  (ValueShape::U64,WireValue::U64(n))=>return Ok(InlineValue::U64(*n)),
-  (ValueShape::Bool,WireValue::Bool(b))=>return Ok(InlineValue::Bool(*b)),
+  (ValueShape::I64,WireValue::I64(n))=>Ok(InlineValue::I64(*n)),
+  (ValueShape::U64,WireValue::U64(n))=>Ok(InlineValue::U64(*n)),
+  (ValueShape::Bool,WireValue::Bool(b))=>Ok(InlineValue::Bool(*b)),
   (ValueShape::I64|ValueShape::U64|ValueShape::Bool,_)=>{
-   return Err(error("Actor scalar carrier kind mismatch"));
+   Err(error("Actor scalar carrier kind mismatch"))
   }
   (_,WireValue::Bytes(bytes))=>{
    if bytes.len()<12||bytes.len()>MAX_TYPED_BYTES||&bytes[..8]!=MAGIC{
@@ -302,7 +302,7 @@ impl ActorTypeContract{
   let WireValue::Record(values)=&completed else{unreachable!()};
   for field in &self.state{
    decode_typed(&field.shape,values.get(&field.id)
-    .ok_or_else(||error("Actor state field missing")))?;
+    .ok_or_else(||error("Actor state field missing"))?)?;
   }
   Ok(completed)
  }
@@ -402,7 +402,7 @@ impl ActorTypeContract{
  /// with the Actor dispatcher. Type validation remains mandatory
  /// after ordinary WireRegistry::adapt_to_guest() normalization.
  pub fn wire_registry(&self)->Result<WireRegistry>{
-  WireRegistry::from_catalogs(&[self.catalog.clone()])
+  WireRegistry::from_catalogs(std::slice::from_ref(&self.catalog))
    .map_err(|e|error(format!("Actor wire registry: {e:?}")))
  }
  /// Return a verified canonical UCELWIRE envelope. The regular wire
@@ -612,7 +612,7 @@ mod tests{
   assert!(!contract.directory.is_empty());
   assert_eq!(
    contract.directory_hash,
-   Sha256::digest(&contract.directory).into()
+   <[u8;32]>::from(Sha256::digest(&contract.directory))
   );
   let same=compile("",1);
   assert_eq!(contract.directory,same.directory);
@@ -628,7 +628,7 @@ mod tests{
  fn nested_actor_argument_roundtrip_uses_existing_ucellwire_envelope(){
   let contract=compile("",1);
   let original=nested();
-  let packet=contract.encode_message(7,123,&[original.clone()]).unwrap();
+  let packet=contract.encode_message(7,123,std::slice::from_ref(&original)).unwrap();
   let raw=ucell_wire::decode(&packet).unwrap();
   assert_eq!(raw.actor_type_id,contract.actor_type_id);
   assert_eq!(raw.handler_id,7);
@@ -818,12 +818,16 @@ mod tests{
    base.replace("@id(1) last","@id(0) last"),
    base.replace("on @id(7)","on @id(0)"),
    base.replace("on @id(9)","on @id(7)"),
-   base.replace("on @id(7) Echo","on Echo"),
   ]{
    if let Ok(ast)=parse(&bad){
     assert!(ActorTypeContract::compile(&ast,"Inbox",1).is_err(),"{bad}");
    }
   }
+  // Omitting @id is no longer an error: ids are assigned in declaration
+  // order, and only an explicit duplicate or zero stays rejected.
+  let auto=base.replace("on @id(7) Echo","on Echo");
+  let compiled=ActorTypeContract::compile(&parse(&auto).unwrap(),"Inbox",1);
+  assert!(compiled.is_ok(),"omitted @id should auto-assign: {auto}");
   assert!(ActorTypeContract::compile(&parse(&base).unwrap(),"Inbox",0).is_err());
- }
+}
 }

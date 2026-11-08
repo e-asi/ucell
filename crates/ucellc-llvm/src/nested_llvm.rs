@@ -519,7 +519,7 @@ pub fn emit_ir(program:&Program)->Result<String>{
  if !main.parameters.is_empty(){
   return fail("nested main must not accept parameters");
  }
- let mut out=vec!["define i32 @main() {".into());
+ let mut out=vec!["define i32 @main() {".into()];
  out.push("entry:".into());
  match &main.signature.result{
   None=>{
@@ -682,9 +682,17 @@ mod tests{
   assert!(ir.contains("store i64"),"{ir}");
   assert!(ir.contains("ptr %fuel, align 8"),"{ir}");
   assert!(ir.contains("phi i64"),"{ir}");
-  let header=ir.find("bb1:").unwrap();
-  let segment=&ir[header..ir[header..].find("nestedok").unwrap()+header];
-  assert!(segment.find("phi i64").unwrap()<segment.find("load i64, ptr %fuel").unwrap(),"{ir}");
+  let lines=ir.lines().collect::<Vec<_>>();
+  let mut blocks=0;
+  for (index,line) in lines.iter().enumerate(){
+   if !line.starts_with("bb")||!line.ends_with(':'){continue;}
+   blocks+=1;
+   let entry=&lines[index+1..];
+   let phis=entry.iter().take_while(|line|line.contains(" = phi ")).count();
+   assert!(entry[phis].contains(" = load i64, ptr %fuel, align 8"),
+    "every block must tick immediately after its Phi nodes: {line}\n{ir}");
+  }
+  assert!(blocks>=4,"expected loop and break CFG blocks: {ir}");
   assert!(!ir.contains("call void @llvm.trap()"),"{ir}");
  }
  #[test]

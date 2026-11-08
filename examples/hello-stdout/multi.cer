@@ -1,0 +1,17 @@
+module text_multi;
+
+fn banner() {
+    print("[ucell] ");
+}
+
+fn tail(label: String) {
+    print(label);
+    print("!\n");
+}
+
+fn main() -> i64 {
+    banner();
+    print("multiple ");
+    tail("strings");
+    return 0;
+}

@@ -3,6 +3,11 @@
 //! This manages an active DEFAULT program; existing Actors remain bound to
 //! their previous snapshot until migrate_actor() succeeds at a dispatch boundary.
 //! It deliberately does NOT promise transactional rollback of I/O side effects.
+// Release prepare/activate entry points take the full signed-bundle context
+// (catalog, schema, contract, pins, deadlines) in ABI order. Bundling those
+// into a struct would hide which field is actually verified; the
+// argument-count lint is allowed for this crate only.
+#![allow(clippy::too_many_arguments)]
 use std::collections::{BTreeMap,HashMap};
 use std::path::Path;
 use std::sync::{Arc,Mutex,MutexGuard};
@@ -956,7 +961,7 @@ mod tests{
    id:1,name:"balance".into(),kind:Kind::U64,
    default:Some(Value::U64(1))
   }]};
-  let handler=|id,qualified|{
+  let handler=|id,qualified:&str|{
    AsyncActorSnapshotContract{
     actor_type_id:91,schema_version:2,message_id:id,
     qualified_handler:qualified.to_owned(),

@@ -2,9 +2,8 @@
 //! Supports reversible inbox quiescence and state/CodeImage publication.
 //! This is NOT an atomic distributed or external-I/O transaction.
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::ops::Deref;
-use ucell_code_lifetime::{CodeImage,CodeRegistry,PublicationPermit};
+use ucell_code_lifetime::{CodeRegistry,PublicationPermit};
 use ucell_runtime::{ActorPause,ActorPauseBatch,ActorRef,PauseBatchError};
 use ucell_schema::Schema;
 use super::{
@@ -162,6 +161,7 @@ impl<'a,M:Send+'static> PausedReleaseSession<'a,M>{
         })
     }
     pub fn len(&self)->usize{self.cells.len()}
+    pub fn is_empty(&self)->bool{self.cells.is_empty()}
     /// Immutable access to ALL still-held pause tokens. A release
     /// controller can use these to rebind individual versioned
     /// native Handler routes BEFORE committing and re-opening ingress.
@@ -322,7 +322,7 @@ mod tests{
     use std::sync::atomic::{AtomicUsize,Ordering};
     use crate::VersionedActorRoute;
     use std::time::{Duration,Instant};
-    use ucell_code_lifetime::CodeRegistry;
+    use ucell_code_lifetime::{CodeImage,CodeRegistry};
     use ucell_runtime::{Runtime,ActorDecision};
     use ucell_schema::{Field,Kind,Value};
 
@@ -758,6 +758,14 @@ mod tests{
             Err(RegistryError::PublicationBusy)),
             "writer lock must remain held until Actor resume");
         assert!(matches!(group.resume_all(),Ok(1)));
+        // commit_using(healthy=false) retires the rejected target as soon
+        // as it is unpinned. The rejected v2 therefore no longer exists in
+        // the registry, and a later publisher must re-stage it.
+        // Reaching Unknown (not PublicationBusy) already proves the writer
+        // permit was released only after Actor resume.
+        assert!(matches!(registry.activate(2),Err(RegistryError::Unknown)),
+            "a rejected CodeImage is retired instead of silently revived");
+        registry.stage(image(2)).unwrap();
         drop(registry.activate(2).unwrap());
         assert_eq!(registry.active_ticket().0,2);
         runtime.shutdown();

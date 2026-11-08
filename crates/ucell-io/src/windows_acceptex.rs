@@ -5,7 +5,6 @@
 //! with a different IOCP; register_owned() performs that one-time handoff.
 //! An accepted socket NEVER becomes Guest/native-owned without a separate
 //! Callback-classified CodeImage pin at the Actor boundary.
-#![cfg(windows)]
 
 use std::cell::UnsafeCell;
 use std::collections::{HashMap,VecDeque};
@@ -19,7 +18,7 @@ use std::sync::{Arc,Mutex,MutexGuard};
 use std::time::{Duration,Instant};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
-    CloseHandle,GetLastError,HANDLE,INVALID_HANDLE_VALUE,
+    CloseHandle,GetLastError,HANDLE,
 };
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET,AF_INET6,IPPROTO_TCP,SOCK_STREAM,SOL_SOCKET,
@@ -81,13 +80,13 @@ fn lookup_accept_ex(listener:&TcpListener)->io::Result<AcceptExFn>{
 fn new_accept_socket(ipv6:bool)->io::Result<TcpStream>{
     let family=if ipv6{AF_INET6 as i32}else{AF_INET as i32};
     let handle=unsafe{
-        WSASocketW(family,SOCK_STREAM as i32,IPPROTO_TCP as i32,
+        WSASocketW(family,SOCK_STREAM,IPPROTO_TCP,
                    ptr::null(),0,WSA_FLAG_OVERLAPPED)
     };
     if handle==INVALID_SOCKET{return Err(winsock_error());}
     // SAFETY: owns a new unbound WinSock socket not aliased elsewhere.
     // AcceptEx will turn it into a connected stream before handing it off.
-    Ok(unsafe{TcpStream::from_raw_socket(handle as usize)})
+    Ok(unsafe{TcpStream::from_raw_socket(handle as std::os::windows::io::RawSocket)})
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
@@ -322,7 +321,7 @@ impl IocpAcceptor{
             GetQueuedCompletionStatus(self.port,&mut transferred,
                                       &mut key,&mut overlapped,millis)
         };
-        let error=if status==0{unsafe{GetLastError()} as i32}else{0};
+        let error=if status==0{(unsafe{GetLastError()}) as i32}else{0};
         if overlapped.is_null(){
             return if error==WAIT_TIMEOUT{Ok(false)}
                    else{Err(io::Error::from_raw_os_error(error))};
@@ -346,8 +345,8 @@ impl IocpAcceptor{
                 let listener_socket=context.listener.as_raw_socket() as usize;
                 let updated=unsafe{
                     setsockopt(
-                        stream.as_raw_socket() as usize,SOL_SOCKET as i32,
-                        SO_UPDATE_ACCEPT_CONTEXT as i32,
+                        stream.as_raw_socket() as usize,SOL_SOCKET,
+                        SO_UPDATE_ACCEPT_CONTEXT,
                         &listener_socket as *const usize as *const u8,
                         size_of::<usize>() as i32,
                     )
@@ -415,7 +414,7 @@ impl Drop for IocpAcceptor{
 #[cfg(test)]
 mod tests{
     use super::*;
-    use std::io::{Read,Write};
+    use std::io::Write;
     use std::net::{IpAddr,Ipv4Addr};
     use crate::windows_iocp::IoDirection;
     use crate::{IoResult};
@@ -513,7 +512,7 @@ mod tests{
         assert!(drained);
         assert_eq!(results.len(),1);
         assert_eq!(results[0].token,token);
-        assert!(matches!(results[0].result,Err(_)));
+        assert!(results[0].result.is_err());
         assert_eq!(acceptor.stats().posted,0);
     }
 

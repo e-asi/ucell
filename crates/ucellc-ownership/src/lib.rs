@@ -271,10 +271,10 @@ impl Scanner{
      return rhs;
     }
     if operator=="&&"||operator=="||"{
-     // Constant LHS determines reachability for true short-circuit
-     // evaluation. Do not claim a move happened inside an RHS that
-     // cannot execute. Dynamic LHS is conservatively assumed to run
-     // the RHS, preserving safe move diagnostics.
+     // The LHS always executes. A dynamic LHS has two successors:
+     // skip RHS, or evaluate RHS. Preserve facts from BOTH paths:
+     // an optional reinitialization cannot clear a prior move, and
+     // an optional borrow rebind cannot release the previous root.
      fn constant(expr:&Expr)->Option<bool>{
       match expr{
        Expr::Boolean(value)=>Some(*value),
@@ -283,9 +283,16 @@ impl Scanner{
       }
      }
      self.expr(left,false);
-     let skipped=matches!(constant(left),Some(false))&&operator=="&&"||
-      matches!(constant(left),Some(true))&&operator=="||";
-     if !skipped{self.expr(right,false);}
+     match constant(left){
+      Some(value)=>{
+       if value==(operator=="&&"){self.expr(right,false);}
+      }
+      None=>{
+       let skipped=self.bindings.clone();
+       self.expr(right,false);
+       self.merge(skipped);
+      }
+     }
      return Kind::Copy;
     }
     let lhs=self.expr(left,false);
@@ -767,6 +774,69 @@ mod tests{
    let ast=parse(&src).unwrap();
    assert!(check(&ast).iter().any(|d|d.code=="UseAfterMove"),
     "RHS is reachable: {literal}");
+  }
+ }
+ #[test]
+ fn optional_short_circuit_reinitialization_does_not_clear_a_move(){
+  for expression in [
+   "flag&&((value=\"new\")==\"new\")",
+   "flag||((value=\"new\")==\"new\")",
+   "flag&&(true&&((value=\"new\")==\"new\"))",
+  ]{
+   let source=format!("fn main(flag:bool){{let value:String=\"old\";
+    consume(value);let ready={expression};consume(value);}}");
+   let diagnostics=check(&parse(&source).unwrap());
+   assert!(diagnostics.iter().any(|d|d.code=="UseAfterMove"),
+    "skipped RHS cannot reinitialize value: {expression}: {diagnostics:?}");
+  }
+ }
+ #[test]
+ fn optional_short_circuit_borrow_rebinding_preserves_both_roots(){
+  for operator in ["&&","||"]{
+   for root in ["left","right"]{
+    let source=format!("fn main(flag:bool){{
+     let left:String=\"left\";let right:String=\"right\";let r=&left;
+     let ready=flag{operator}((r=&right)==r);consume({root});}}");
+    let diagnostics=check(&parse(&source).unwrap());
+    assert!(diagnostics.iter().any(|d|d.code=="MoveWhileBorrowed"),
+     "either RHS path may retain {root}: {diagnostics:?}");
+   }
+  }
+ }
+ #[test]
+ fn mandatory_short_circuit_rhs_can_reinitialize_moved_values(){
+  for expression in [
+   "true&&((value=\"new\")==\"new\")",
+   "false||((value=\"new\")==\"new\")",
+  ]{
+   let source=format!("fn main(){{let value:String=\"old\";
+    consume(value);let ready={expression};consume(value);}}");
+   let diagnostics=check(&parse(&source).unwrap());
+   assert!(diagnostics.is_empty(),"{expression}: {diagnostics:?}");
+  }
+ }
+ #[test]
+ fn short_circuit_join_starts_after_unconditional_lhs_effects(){
+  let source=r#"fn main(flag:bool){let value:String="old";consume(value);
+   let ready=((value="new")=="new")&&flag;consume(value);}"#;
+  let diagnostics=check(&parse(source).unwrap());
+  assert!(diagnostics.is_empty(),"{diagnostics:?}");
+ }
+ #[test]
+ fn optional_short_circuit_rhs_moves_still_reach_following_statements(){
+  for operator in ["&&","||"]{
+   let source=format!("fn main(flag:bool){{let value:String=\"old\";
+    let ready=flag{operator}consume(value);consume(value);}}");
+   assert!(check(&parse(&source).unwrap()).iter().any(|d|d.code=="UseAfterMove"));
+  }
+ }
+ #[test]
+ fn mandatory_short_circuit_borrow_rebinding_releases_previous_root(){
+  for expression in ["true&&((r=&right)==r)","false||((r=&right)==r)"]{
+   let source=format!("fn main(){{let left:String=\"left\";
+    let right:String=\"right\";let r=&left;let ready={expression};consume(left);}}");
+   let diagnostics=check(&parse(&source).unwrap());
+   assert!(diagnostics.is_empty(),"{expression}: {diagnostics:?}");
   }
  }
  #[test]

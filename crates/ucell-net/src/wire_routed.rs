@@ -78,6 +78,7 @@ impl WireReplyPort{
  /// Legacy UCELRPLY path. Success means Mio outbound queue admission,
  /// NOT that the peer acknowledged receipt.
  pub fn send(&self,status:ReplyStatus,body:Value)->Result<SendReceipt,ReplyError>{
+  if self.request_id==0{return Err(ReplyError::Uncorrelated);}
   let reply=WireReply{
    actor_type_id:self.actor_type_id,schema_version:self.schema_version,
    request_id:self.request_id,status,body,

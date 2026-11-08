@@ -64,6 +64,9 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
  /// Accept a decoded, same-connection RoutedWire ONLY after Host
  /// authentication and authorization have bound the stable ActorKey.
  /// This helper does not automatically start a TCP listener or TLS.
+ // The reject variant returns the routed wire unchanged for correlation;
+ // boxing it would allocate on every rejected admission.
+ #[allow(clippy::result_large_err)]
  pub fn admit(&mut self,routed:RoutedWire)
  ->Result<TcpAdmission,TcpIngressReject>{
   let request_id=routed.envelope.request_id;

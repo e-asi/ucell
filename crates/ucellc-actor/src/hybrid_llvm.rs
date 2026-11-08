@@ -113,7 +113,7 @@ mod __ucell_native_async_handlers {
    let def=llvm.find("define i32 @").ok_or_else(||CodegenError(
     "async LLVM module has no machine function".into()
    ))?;
-   async_llvm.push_str("\n");
+   async_llvm.push('\n');
    async_llvm.push_str(&llvm[def..]);
   }
   contracts.push(project.contract.manifest()
@@ -340,14 +340,16 @@ mod tests{
   let code="module sample; actor Bank { state { @id(1) funds:u64=7 } on @id(1) Deposit(n:u64)->u64 { state.funds += n; return state.funds; } async on @id(2) Quote(extra:u64)->u64 { let n:u64=await pricing(state.funds+extra); return n; } }";
   let program=parse(code).unwrap();
   let output=generate(&program,"Bank",4,Path::new("/tmp/ucell")).unwrap();
+  let source=output.generated.source.lines().map(str::trim_start)
+   .collect::<Vec<_>>().join("\n");
   assert!(output.generated.source.contains(
    "pub extern \"C\" fn ucell_guest_v1"));
   assert!(output.generated.source.contains(
    "pub extern \"C\" fn ucell_guest_async_v1"));
-  assert_eq!(output.generated.source.matches(
+  assert_eq!(source.matches(
    "#[no_mangle]\npub extern \"C\" fn ucell_guest_v1"
   ).count(),1);
-  assert_eq!(output.generated.source.matches(
+  assert_eq!(source.matches(
    "#[no_mangle]\npub extern \"C\" fn ucell_guest_async_v1"
   ).count(),1);
   assert!(output.actor_llvm.contains("define i32 @ucell_actor_Bank_Deposit_core"));
@@ -371,10 +373,12 @@ mod tests{
   let program=parse(code).unwrap();
   let output=generate(&program,"Bank",4,Path::new("/tmp/ucell")).unwrap();
   assert_eq!(output.async_handlers,vec!["Quote","Audit"]);
-  assert_eq!(output.generated.source.matches(
+  let source=output.generated.source.lines().map(str::trim_start)
+   .collect::<Vec<_>>().join("\n");
+  assert_eq!(source.matches(
    "#[no_mangle]\npub extern \"C\" fn ucell_guest_async_v1"
   ).count(),1);
-  assert_eq!(output.generated.source.matches(
+  assert_eq!(source.matches(
    "#[no_mangle]\npub extern \"C\" fn ucell_guest_v1"
   ).count(),1);
   assert!(output.generated.source.contains("handler_0::FRAME_ID"));

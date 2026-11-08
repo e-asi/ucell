@@ -65,7 +65,7 @@ fn typed_expr(ir:&TypedExpr,slots:&[(u32,String,FrameType,u32)])->Result<String>
     let l=lower(left,slots)?;
     let r=lower(right,slots)?;
     match operator.as_str(){
-     "+"|"-"|"*"|"/"|"%":{
+     "+"|"-"|"*"|"/"|"%"=>{
       let operation=match operator.as_str(){
        "+"=>"checked_add","-"=>"checked_sub","*"=>"checked_mul",
        "/"=>"checked_div",_=>"checked_rem",
@@ -219,8 +219,10 @@ pub fn generate(
    Exit::Await{callee,arguments,request_ordinal,next_state,..}=>{
     let args=arguments.iter().map(|arg|value_expr(arg,&mir.slots)).collect::<Result<Vec<_>>>()?;
     writeln!(code,"let request_id=((instance as u64)<<32)|{request_ordinal}u64;").unwrap();
-    writeln!(code,"let next=Value::Record(BTreeMap::from([(1,Value::U64(instance as u64)),(2,Value::U64({next_state}u64)),(3,Value::Record(slots)),(4,Value::U64(request_id)),(5,Value::Bytes(FRAME_ID.to_vec()))]));").unwrap();
+    // Build the effect BEFORE the saved frame moves `slots`: await
+    // arguments may still borrow frame slots through slot_* helpers.
     writeln!(code,"let effect=Value::Record(BTreeMap::from([(1,Value::Text({callee:?}.into())),(2,Value::Array(vec![{}]))]));",args.join(",")).unwrap();
+    writeln!(code,"let next=Value::Record(BTreeMap::from([(1,Value::U64(instance as u64)),(2,Value::U64({next_state}u64)),(3,Value::Record(slots)),(4,Value::U64(request_id)),(5,Value::Bytes(FRAME_ID.to_vec()))]));").unwrap();
     code.push_str("return Ok(Outcome::waiting(encode(&next).map_err(|e|format!(\"{e:?}\"))?,encode(&effect).map_err(|e|format!(\"{e:?}\"))?,request_id));\n");
    }
    Exit::Complete=>{
@@ -233,7 +235,7 @@ pub fn generate(
  }
  code.push_str("_=>Err(\"invalid native continuation state\".into()),\n}\n}\n");
  code.push_str(DIRECT_SUFFIX);
- let package=format!("ucell_direct_async_{}",qualified.to_ascii_lowercase().replace('.','_'));
+ let package=format!("ucell_direct_async_{}",qualified.to_ascii_lowercase().replace('.',"_"));
  if !is_slot(&package){return Err(Error("invalid generated native package".into()));}
  let dependency=|name:&str|root.join("crates").join(name).to_string_lossy().to_string();
  let cargo_toml=format!(

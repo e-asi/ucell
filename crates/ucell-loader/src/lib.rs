@@ -166,6 +166,15 @@ pub unsafe fn image_from_trusted_stackless_native(
 
 /// The CodeImage is the lifetime root for native code. All native user work
 /// must clone this guard BEFORE acquiring any function pointer, not after.
+///
+/// # Safety
+///
+/// The caller must ensure `path` names a native library built against the
+/// same GuestV1 ABI and that `expected_sha256` was obtained from a trusted
+/// source. Loading executes the library's initializers, so an unverified
+/// path lets arbitrary code run in this process. The returned `Arc` must
+/// stay alive for every function pointer taken from it; dropping the last
+/// clone may unload the library.
 pub unsafe fn image_from_trusted_native(
     version: u64, release: [u8; 32], schema: u32, type_id: u128,
     path: &Path, expected_sha256: [u8; 32],

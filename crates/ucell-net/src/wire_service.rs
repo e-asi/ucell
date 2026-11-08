@@ -180,7 +180,7 @@ impl ActorWireServer{
   }).map_err(|error|io::Error::other(format!("cannot spawn inbound Actor: {error:?}")))?;
   // Two-phase startup: an external peer cannot be accepted until the
   // route, RetryDriver and backpressure policy have been published.
-  let mut reactor=TcpReadReactor::bind_credit_controlled_paused_with_peer_limit(
+  let reactor=TcpReadReactor::bind_credit_controlled_paused_with_peer_limit(
    bind_addr,reader.clone(),limits.max_connections,limits.max_connections_per_ip,
    limits.max_read_chunk,limits.reactor_commands
   )?;

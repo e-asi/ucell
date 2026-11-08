@@ -36,10 +36,12 @@ pub enum DurableIngressError{
  /// retry this request; investigate possible mailbox/Effect execution.
  DispatchUncertain(Error),
 }
+#[derive(Debug)]
 pub struct DurableIngressReject{
  pub reason:DurableIngressError,
  pub original:WireEnvelope,
 }
+#[derive(Debug)]
 pub struct DurablePacketReject{
  pub reason:DurableIngressError,
  pub original:Vec<u8>,
@@ -107,6 +109,10 @@ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
  )->Vec<ReconciliationContext>{
   self.gate.pending_reconciliation_page(after_request_id,limit)
  }
+ // The reject variant carries the full envelope back so the Host can
+ // retry or fail the exact request; boxing would add an allocation per
+ // rejected durable ingress.
+ #[allow(clippy::result_large_err)]
  pub fn send_wire(
   &mut self,wire:WireEnvelope
  )->Result<DurableIngress,DurableIngressReject>{

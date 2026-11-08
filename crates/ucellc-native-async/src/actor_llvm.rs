@@ -1,7 +1,7 @@
 //! Version-fenced, read-only Actor snapshots for native LLVM async
 //! handlers. No Actor state pointer, mutable reference, or native
 //! function pointer is serialized across an await.
-use std::collections::{BTreeMap,HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 use sha2::{Digest,Sha256};
 use ucell_schema::{AsyncActorSnapshotContract,AsyncStatePatchPlan,Field,Kind,Schema,Value};
@@ -62,11 +62,10 @@ fn rewrite_expr(expr:&Expr,fields:&HashSet<String>)->Result<Expr>{
    operator:operator.clone(),operand:Box::new(rewrite_expr(operand,fields)?)
   },
   Expr::Binary{operator,left,right}=>{
-   if matches!(operator.as_str(),"="|"+="|"-="|"*="|"/="|"%="){
-    if state_assignment_target(left){
+   if matches!(operator.as_str(),"="|"+="|"-="|"*="|"/="|"%=")
+    && state_assignment_target(left){
      return fail("async Actor cannot mutate grouped or direct state snapshot");
     }
-   }
    Expr::Binary{operator:operator.clone(),
     left:Box::new(rewrite_expr(left,fields)?),
     right:Box::new(rewrite_expr(right,fields)?),
@@ -113,11 +112,6 @@ fn rewrite_body(body:&[Statement],fields:&HashSet<String>,depth:usize)->Result<V
    })).collect::<Result<Vec<_>>>()?,
   },
  })).collect()
-}
-fn kind_matches(value:&Value,kind:Kind)->bool{
- matches!((value,kind),
-  (Value::I64(_),Kind::I64)|(Value::U64(_),Kind::U64)|
-  (Value::Bool(_),Kind::Bool))
 }
 /// A declared Host admission protocol. No state/message native pointer
 /// can enter an async frame. This is deliberately an IMMUTABLE snapshot;
@@ -285,6 +279,7 @@ fn make(program:&Program,actor:&Actor,handler_name:&str,version:u32,root:&Path)
 #[cfg(test)]
 mod tests{
  use super::*;
+ use std::collections::BTreeMap;
  use ucell_schema::decode;
  use ucellc_parser::parse;
  #[test]

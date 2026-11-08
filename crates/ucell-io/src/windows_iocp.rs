@@ -4,7 +4,6 @@
 //! block in poll_kernel(); a dedicated I/O completion thread owns that wait.
 //! No pre-completion buffer, OVERLAPPED context or native CodeImage may
 //! be destroyed on CancelIoEx or a shutdown request alone.
-#![cfg(windows)]
 
 use std::cell::UnsafeCell;
 use std::collections::{HashMap,HashSet};
@@ -421,7 +420,7 @@ impl IocpWriter{
         let submitted=unsafe{
             let ctx=state.inflight.get_mut(&key).expect("inserted");
             let socket=ctx.socket.as_raw_socket() as usize;
-            WSARecv(socket,&mut ctx.wsabuf,1,ptr::null_mut(),
+            WSARecv(socket,&ctx.wsabuf,1,ptr::null_mut(),
                     ctx.flags.get(),ctx.overlapped.get(),None)
         };
         if submitted==0{return Ok(token);}
@@ -473,7 +472,7 @@ impl IocpWriter{
             GetQueuedCompletionStatus(self.port,&mut bytes,
                 &mut completion_key,&mut overlapped,millis)
         };
-        let error=if success==0{unsafe{GetLastError()} as i32}else{0};
+        let error=if success==0{(unsafe{GetLastError()}) as i32}else{0};
         if overlapped.is_null(){
             return if error==WAIT_TIMEOUT{Ok(false)}
                 else{Err(io::Error::from_raw_os_error(error))};

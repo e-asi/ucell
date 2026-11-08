@@ -29,11 +29,9 @@ impl<M:Send+'static> Child for ChildEntry<M>{
  fn needs_restart(&self)->bool{
   let reason=self.current.read().unwrap_or_else(|p|p.into_inner())
    .status().stop_reason;
-  match (self.policy,reason){
-   (RestartPolicy::Permanent,Some(StopReason::Panicked|StopReason::HandlerStopped))=>true,
-   (RestartPolicy::Transient,Some(StopReason::Panicked))=>true,
-   _=>false,
-  }
+  matches!((self.policy,reason),
+   (RestartPolicy::Permanent,Some(StopReason::Panicked|StopReason::HandlerStopped))|
+   (RestartPolicy::Transient,Some(StopReason::Panicked)))
  }
  fn restart_on_group(&self)->bool{
   // Temporary children are never revived, even when a sibling fails.
@@ -41,12 +39,10 @@ impl<M:Send+'static> Child for ChildEntry<M>{
   // subsequent unrelated group failure.
   let reason=self.current.read().unwrap_or_else(|p|p.into_inner())
    .status().stop_reason;
-  match (self.policy,reason){
-   (RestartPolicy::Temporary,_)=>false,
-   (_,Some(StopReason::ExplicitClose))=>false,
-   (RestartPolicy::Transient,Some(StopReason::HandlerStopped))=>false,
-   _=>true,
-  }
+  !matches!((self.policy,reason),
+   (RestartPolicy::Temporary,_)|
+   (_,Some(StopReason::ExplicitClose))|
+   (RestartPolicy::Transient,Some(StopReason::HandlerStopped)))
  }
  fn close(&self){
   // The close() path may drop queued messages and invoke arbitrary
@@ -612,6 +608,20 @@ impl Drop for Supervisor<'_>{
 mod tests{
  use super::*;
  use std::{sync::atomic::{AtomicUsize,Ordering},thread};
+ /// poll() is deliberately NON-blocking: a drain-closed old Actor only
+ /// becomes quiescent after a scheduler worker finishes its queued
+ /// messages. A test must therefore await publication with a bounded
+ /// retry instead of assuming one poll() publishes immediately.
+ fn poll_until_published(sup:&mut Supervisor<'_>)->usize{
+  for _ in 0..400{
+   match sup.poll(){
+    Ok(0)=>thread::sleep(Duration::from_millis(5)),
+    Ok(n)=>return n,
+    Err(error)=>panic!("supervisor poll failed: {error:?}"),
+   }
+  }
+  0
+ }
  #[test]
  fn supervised_address_batches_and_admin_drain_do_not_autorestart(){
   use std::sync::mpsc;
@@ -727,13 +737,15 @@ mod tests{
   assert_eq!(sup.approve_next_sequential_step(),Ok(0));
   assert_eq!(sup.approve_next_sequential_step(),
    Err(SupervisorError::HealthGateNotReady));
-  assert_eq!(sup.poll(),Ok(1));
+  let published=poll_until_published(&mut sup);
+  assert_eq!(published,1,
+   "approving step 0 must publish exactly the next gated child");
   assert_ne!(a.id(),originals[0]);
   assert_eq!(b.id(),originals[1]);
   assert_eq!(sup.sequential_restart_progress().unwrap().published,2);
   assert!(sup.sequential_restart_progress().unwrap().awaiting_approval);
   assert_eq!(sup.approve_next_sequential_step(),Ok(1));
-  assert_eq!(sup.poll(),Ok(1));
+  assert_eq!(poll_until_published(&mut sup),1);
   assert_ne!(b.id(),originals[1]);
   assert!(!sup.sequential_restart_pending());
   assert_eq!(sup.sequential_restart_progress(),None);

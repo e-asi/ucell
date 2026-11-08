@@ -13,7 +13,7 @@ actor Inbox {
         @id(2) enabled:bool=false
     }
 
-    on @id(7) Save(message:Option<Result<u64,bool>>,active:bool)
+    @id(7) Save(message:Option<Result<u64,bool>>,active:bool)
         ->Option<Result<u64,bool>> {
         state.last=message;
         state.enabled=active;
@@ -25,13 +25,13 @@ actor Inbox {
         }
     }
 
-    on @id(9) Clear()->Option<Result<u64,bool>> {
+    @id(9) Clear()->Option<Result<u64,bool>> {
         state.last=None();
         state.enabled=false;
         return state.last;
     }
 
-    on @id(11) Toggle(flag:bool) {
+    @id(11) Toggle(flag:bool) {
         state.enabled=flag;
         return;
     }

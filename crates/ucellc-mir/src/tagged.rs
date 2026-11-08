@@ -13,7 +13,7 @@
 //! conversion. Loops now use typed header/backedge Phi; arbitrary
 //! irreducible CFG is still beyond the source-lowering profile.
 use std::collections::{HashMap,HashSet};
-use ucellc_parser::{Expr,Function,Item,Program,Statement,Type,MatchArm,Pattern};
+use ucellc_parser::{Expr,Item,Program,Statement,Type,MatchArm,Pattern};
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub enum Scalar{I64,U64,Bool}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
@@ -182,7 +182,6 @@ struct LoopFrame{
  continue_edges:Vec<(Block,HashMap<String,Reg>)>,
 }
 struct Lower<'a>{
- name:String,
  sig:Signature,
  all:&'a HashMap<String,Signature>,
  kinds:Vec<Kind>,blocks:Vec<BasicBlock>,current:Block,
@@ -401,6 +400,10 @@ impl Lower<'_>{
  fn sum_expr(&mut self,expr:&Expr,expected:Sum)->Result<Reg>{
   let reg=match expr{
    Expr::Group(inner)=>self.sum_expr(inner,expected)?,
+   // A bare nullary constructor: `None` and `None()` denote the same
+   // constant, so the argument list is optional here.
+   Expr::Variable(name) if name=="None"=>
+    self.make(Variant::None,None,expected)?,
    Expr::Variable(name)=>*self.locals.get(name).ok_or_else(||
     Error(format!("unbound tagged sum local: {name}"))
    )?,
@@ -664,7 +667,7 @@ impl Lower<'_>{
   if open.is_empty(){return Ok(());}
   let join=self.block();
   for (predecessor,_) in &open{
-   self.current=*predecessor;
+   self.current = *predecessor;
    self.exit(Exit::Jump(join))?;
   }
   self.current=join;
@@ -699,9 +702,22 @@ impl Lower<'_>{
   }
  }
  fn statements(&mut self,body:&[Statement])->Result<()>{
-  for statement in body{
+  self.statements_tail(body,false)
+ }
+ fn statements_tail(&mut self,body:&[Statement],tail_returns:bool)->Result<()>{
+  let total=body.len();
+  for (index,statement) in body.iter().enumerate(){
    if self.blocks[self.current.0].exit.is_some(){
     return fail("unreachable tagged statement");
+   }
+   // A trailing expression in a value-returning function is its
+   // implicit return value.
+   if tail_returns&&index+1==total&&self.sig.result!=Kind::Unit{
+    if let Statement::Expr(expr)=statement{
+     let result=self.expr_as(expr,self.sig.result)?;
+     self.exit(Exit::Return(result))?;
+     continue;
+    }
    }
    match statement{
     Statement::Let{name,ty,value}=>{
@@ -963,7 +979,7 @@ pub fn lower(program:&Program)->Result<Vec<FunctionMir>>{
   let Item::Function(f)=item else{unreachable!()};
   let signature=sigs.get(&f.name).expect("indexed").clone();
   let mut builder=Lower{
-   name:f.name.clone(),sig:signature.clone(),all:&sigs,
+   sig:signature.clone(),all:&sigs,
    kinds:Vec::new(),
    blocks:vec![BasicBlock{operations:Vec::new(),exit:None}],
    current:Block(0),locals:HashMap::new(),parameters:Vec::new(),
@@ -976,7 +992,7 @@ pub fn lower(program:&Program)->Result<Vec<FunctionMir>>{
    }
    builder.parameters.push(reg);
   }
-  builder.statements(&f.body)?;
+  builder.statements_tail(&f.body,true)?;
   if signature.result==Kind::Unit &&
      builder.blocks[builder.current.0].exit.is_none(){
    builder.exit(Exit::ReturnUnit)?;

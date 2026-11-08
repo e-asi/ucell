@@ -3,7 +3,7 @@
 //! This pool is a transitional blocking-I/O offload; real IOCP/epoll and
 //! dedicated async drivers should normally handle high-rate operations.
 use std::panic::{catch_unwind,AssertUnwindSafe};
-use std::sync::{Arc,Mutex,mpsc::{self,SyncSender,Receiver,TrySendError}};
+use std::sync::{Arc,Mutex,mpsc::{self,SyncSender,TrySendError}};
 use std::sync::atomic::{AtomicUsize,Ordering};
 use std::thread::{self,JoinHandle};
 
@@ -111,7 +111,7 @@ impl Drop for EffectExecutor{fn drop(&mut self){self.shutdown();}}
 mod tests{
  use super::*;
  use std::sync::atomic::AtomicBool;
- use std::time::{Instant,Duration};
+ use std::time::Duration;
  #[test]
  fn accepted_tasks_run_without_using_the_actor_scheduler(){
   let mut pool=EffectExecutor::new(2,8).unwrap();

@@ -7,7 +7,7 @@
 //! This prevents a preceding sync message from being skipped when
 //! starting an asynchronous continuation.
 use ucell_app::{
-    BoundCallReceipt,CallError,SnapshotReceipt,StateTicket,VersionedActorRef
+    BoundCallReceipt,SnapshotReceipt,StateTicket,VersionedActorRef
 };
 use ucell_async_host::{AsyncSession,ReplyPort};
 use ucell_async_vm::AwaitRequest;
@@ -50,6 +50,10 @@ impl std::fmt::Debug for RouteReject{
             .field("original",&self.original).finish()
     }
 }
+// Variants differ by ~272 bytes because the synchronous path carries the
+// bound receipt inline. Boxing it would add an allocation on the per-message
+// hot path; the router keeps one enum value per in-flight message only.
+#[allow(clippy::large_enum_variant)]
 pub enum RoutedActorMessage{
     /// Actor executes the synchronous handler in its mailbox turn.
     Synchronous(BoundCallReceipt),

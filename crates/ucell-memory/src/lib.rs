@@ -147,7 +147,7 @@ mod tests {
   drop(first);
   assert_eq!(pool.cached_buffers(),1);
   let footprint=pool.cached_bytes();
-  assert!(footprint>=64&&footprint<=256);
+  assert!((64..=256).contains(&footprint));
   drop(second);
   assert_eq!(pool.cached_bytes(),footprint*2);
   let reused=pool.checkout(20);

@@ -216,6 +216,7 @@ impl PlanMachine{
  fn eval(&mut self,expr:&Expr)->Result<Value,String>{
   match expr{
    Expr::Integer(n)=>Ok(Value::I64(*n)),
+   Expr::UnsignedInteger(n)=>Ok(Value::U64(*n)),
    Expr::Boolean(v)=>Ok(Value::Bool(*v)),
    Expr::String(v)=>Ok(Value::Text(v.clone())),
    Expr::Variable(name)=>self.locals.get(name).cloned().ok_or_else(||
@@ -323,47 +324,45 @@ impl PlanMachine{
   }
  }
  fn advance(&mut self,budget:&mut Budget)->Step{
-  loop{
-   if self.state>=self.plan.states.len(){
-    return Step::Failed("continuation state out of range".into());
-   }
-   let count=self.plan.states[self.state].statements.len();
-   while self.offset<count{
-    if !budget.poll(){return Step::Yield;}
-    let statement=self.plan.states[self.state].statements[self.offset].clone();
-    match self.statement(&statement){
-     Ok(Some(result))=>return match encode(&result){
-      Ok(bytes)=>Step::Complete(bytes),Err(err)=>Step::Failed(format!("{err:?}")),
-     },
-     Ok(None)=>self.offset+=1,
-     Err(err)=>return Step::Failed(err),
-    }
-   }
-   if !budget.poll(){return Step::Yield;}
-   let site=self.plan.states[self.state].wait.clone();
-   let Some(site)=site else{
-    if self.plan.result.is_some(){
-     return Step::Failed("missing explicit async return".into());
-    }
-    return match encode(&Value::Null){
-     Ok(bytes)=>Step::Complete(bytes),Err(err)=>Step::Failed(format!("{err:?}")),
-    };
-   };
-   let mut arguments=Vec::new();
-   for arg in &site.arguments{
-    match self.eval(arg){
-     Ok(value)=>arguments.push(value),
-     Err(err)=>return Step::Failed(err),
-    }
-   }
-   let request_id=((self.instance as u64)<<32)|(site.ordinal as u64);
-   let request=AwaitRequest{request_id,callee:site.callee,arguments};
-   // One outstanding effect per continuation. The Host MUST drain this
-   // outbox after resume() returns and schedule any result asynchronously.
-   *lock(&self.outbox.0)=Some(request);
-   self.pending=Some((request_id,site.result_slot));
-   return Step::Waiting{request_id};
+  if self.state>=self.plan.states.len(){
+   return Step::Failed("continuation state out of range".into());
   }
+  let count=self.plan.states[self.state].statements.len();
+  while self.offset<count{
+   if !budget.poll(){return Step::Yield;}
+   let statement=self.plan.states[self.state].statements[self.offset].clone();
+   match self.statement(&statement){
+    Ok(Some(result))=>return match encode(&result){
+     Ok(bytes)=>Step::Complete(bytes),Err(err)=>Step::Failed(format!("{err:?}")),
+    },
+    Ok(None)=>self.offset+=1,
+    Err(err)=>return Step::Failed(err),
+   }
+  }
+  if !budget.poll(){return Step::Yield;}
+  let site=self.plan.states[self.state].wait.clone();
+  let Some(site)=site else{
+   if self.plan.result.is_some(){
+    return Step::Failed("missing explicit async return".into());
+   }
+   return match encode(&Value::Null){
+    Ok(bytes)=>Step::Complete(bytes),Err(err)=>Step::Failed(format!("{err:?}")),
+   };
+  };
+  let mut arguments=Vec::new();
+  for arg in &site.arguments{
+   match self.eval(arg){
+    Ok(value)=>arguments.push(value),
+    Err(err)=>return Step::Failed(err),
+   }
+  }
+  let request_id=((self.instance as u64)<<32)|(site.ordinal as u64);
+  let request=AwaitRequest{request_id,callee:site.callee,arguments};
+  // One outstanding effect per continuation. The Host MUST drain this
+  // outbox after resume() returns and schedule any result asynchronously.
+  *lock(&self.outbox.0)=Some(request);
+  self.pending=Some((request_id,site.result_slot));
+  Step::Waiting{request_id}
  }
 }
 impl Continuation for PlanMachine{
@@ -420,6 +419,15 @@ mod tests{
  use ucellc_continuation::lower;
  use ucell_code_lifetime::CodeImage;
  use ucell_coro::Frame;
+ #[test]
+ fn full_width_unsigned_literal_survives_async_vm_execution(){
+  let ast=parse("async fn work()->u64{return 18446744073709551615;}").unwrap();
+  let Item::Function(function)=&ast.items[0] else{panic!();};
+  let plan=Arc::new(lower(function).unwrap());
+  let (mut machine,_)=PlanMachine::new(plan,1,vec![]).unwrap();
+  assert_eq!(machine.resume(Event::Start,&mut Budget::new(16)),
+   Step::Complete(encode(&Value::U64(u64::MAX)).unwrap()));
+ }
  #[test]
  fn unsigned_frame_literals_are_coerced_only_when_nonnegative(){
   let ast=parse("async fn work(balance:u64)->u64 { let result:u64=balance+1; return result; }").unwrap();

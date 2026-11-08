@@ -13,8 +13,8 @@
 //! untrusted pointer.
 use std::collections::{BTreeMap,HashMap,HashSet};
 use sha2::{Digest,Sha256};
-use ucellc_mir::nested::{self,Binary,Exit,Function,Op,Reg,Signature};
-use ucellc_mir::sum_layout::{ValueShape,Value};
+use ucellc_mir::nested::{self,Exit,Function,Op,Reg};
+use ucellc_mir::sum_layout::ValueShape;
 use super::{CodegenError,Result,fail,symbol};
 use super::nested_llvm::{self,Writer};
 
@@ -106,8 +106,8 @@ fn plan(f:&Function)->Result<Plan>{
    return fail("native stackless instruction step limit exceeded");
   }
  }
- for i in 0..steps.len(){
-  next[i]=u32::try_from(i+2).map_err(|_|
+ for (i,slot) in next.iter_mut().enumerate(){
+  *slot=u32::try_from(i+2).map_err(|_|
    CodegenError("native stackless PC overflow".into())
   )?;
  }

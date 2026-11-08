@@ -12,12 +12,12 @@ actor Inbox {
         @id(2) flags:Result<Option<bool>,u64>=Ok(Some(true))
     }
 
-    on @id(7) Echo(input:Option<Result<u64,bool>>)
+    @id(7) Echo(input:Option<Result<u64,bool>>)
         ->Option<Result<u64,bool>> {
         return input;
     }
 
-    on @id(9) ReadFlags()->Result<Option<bool>,u64> {
+    @id(9) ReadFlags()->Result<Option<bool>,u64> {
         return state.flags;
     }
 }

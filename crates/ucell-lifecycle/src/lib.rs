@@ -355,7 +355,7 @@ mod tests{
   let owner=Arc::clone(&registry);
   let mark=Arc::clone(&done);
   let callback=PinnedCallback::new(
-   move||->(){std::panic::panic_any(NativePanic{
+   move||{std::panic::panic_any(NativePanic{
     registry:Arc::clone(&owner),id,observed:Arc::clone(&mark)
    });},
    registry.pin(id,RetainReason::Callback).unwrap()
@@ -390,7 +390,7 @@ mod tests{
   let owner=Arc::clone(&registry);
   let mark=Arc::clone(&done);
   let callback=PinnedCallback::new(
-   move||->(){std::panic::panic_any(NativePanic{
+   move||{std::panic::panic_any(NativePanic{
     registry:Arc::clone(&owner),id,observed:Arc::clone(&mark)
    });},
    registry.pin(id,RetainReason::Callback).unwrap()

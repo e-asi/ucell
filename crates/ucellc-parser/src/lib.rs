@@ -79,6 +79,17 @@ impl Parser{
  fn expect(&mut self,s:&str)->Result<(),Diagnostic>{
   if self.eat(s){Ok(())}else{self.fail(format!("expected {s}"))}
  }
+ /// In a type, the first byte of >= closes the argument list.
+ /// Leave the assignment token (and its exact byte span) for the
+ /// caller. Expression parsing still sees the original >= operator.
+ fn type_close(&mut self)->Result<(),Diagnostic>{
+  if self.at(">="){
+   let token=&mut self.tokens[self.pos];
+   token.kind=Kind::Symbol("=");
+   token.span.start+=1;
+   Ok(())
+  }else{self.expect(">")}
+ }
  fn name(&mut self)->Result<String,Diagnostic>{
   if let Kind::Ident(name)=self.current().kind.clone(){
    // Loop control words must not be reused as function, module,
@@ -119,7 +130,7 @@ impl Parser{
     arguments.push(self.ty_bounded(depth+1)?);
     if !self.eat(","){break;}
    }
-   self.expect(">")?;
+   self.type_close()?;
   }
   Ok(Type{name,arguments})
  }
@@ -176,6 +187,28 @@ impl Parser{
   let body=self.block()?;
   Ok(Function{name,type_params,type_bounds,is_async:async_flag,public,message_id,params,output,body})
  }
+/// Fills in missing ids in declaration order and rejects duplicates.
+/// An explicit id always wins, so a frozen wire id survives reordering
+/// while new members can simply omit the annotation.
+fn assign_ids<T>(
+ items:&mut [T],
+ get:impl Fn(&T)->Option<u32>,
+ set:impl Fn(&mut T,u32),
+){
+ // Only fills gaps. A duplicate explicit id stays a later-stage
+ // diagnostic so there is a single error channel for that case.
+ let mut used:std::collections::HashSet<u32>=
+  items.iter().filter_map(&get).collect();
+ let mut next=1u32;
+ for item in items.iter_mut(){
+  if get(item).is_none(){
+   while used.contains(&next){next+=1;}
+   set(item,next);
+   used.insert(next);
+   next+=1;
+  }
+ }
+}
  fn actor(&mut self)->Result<Actor,Diagnostic>{
   let name=self.name()?;
   let params=if self.at("("){self.params()?}else{Vec::new()};
@@ -195,22 +228,36 @@ impl Parser{
      if !self.eat(","){self.eat(";");}
     }
     self.expect("}")?;
-   }else if self.eat("on"){
-    handlers.push(self.function(false,false,true)?);
    }else if self.eat("async"){
-    self.expect("on")?;
+    // Tolerate the retired `on` keyword so pre-v2 sources still parse.
+    let _=self.eat("on");
     handlers.push(self.function(false,true,true)?);
    }else if self.eat("upgrade"){
     self.expect("from")?;let from=self.integer()?;
-    self.expect("to")?;let to=self.integer()?;
-    self.expect("(")?;let old_parameter=self.name()?;self.expect(":")?;
-    let _old_ty=self.ty()?;self.expect(")")?;
+    // `upgrade from 1 { ... }` is the canonical form: the target
+    // version is derived from the actor's @state_version, and the old
+    // state binds implicitly as `old`. The legacy `to N (old: Type)`
+    // spelling still parses but its parameter type was always dropped.
+    let to=if self.eat("to"){self.integer()?}else{0};
+    let old_parameter=if self.eat("("){
+     let name=self.name()?;self.expect(":")?;
+     let _old_ty=self.ty()?;self.expect(")")?;
+     name
+    }else{"old".to_string()};
     if self.eat("->"){let _return_type=self.ty()?;}
     let body=self.block()?;
     upgrades.push(UpgradeDecl{from,to,old_parameter,body});
-   }else{return self.fail("expected state, on or upgrade inside actor");}
+   }else{
+    // Anything that is not state/async/upgrade is a message handler.
+    // `on` used to be mandatory here but carried no disambiguation;
+    // it is still accepted so pre-v2 sources keep parsing.
+    let _=self.eat("on");
+    handlers.push(self.function(false,false,true)?);
+   }
   }
   self.expect("}")?;
+  Self::assign_ids(&mut state,|f|f.id,|f,id|f.id=Some(id));
+  Self::assign_ids(&mut handlers,|h|h.message_id,|h,id|h.message_id=Some(id));
   Ok(Actor{name,state_version:None,params,state,handlers,upgrades})
  }
  fn match_pattern(&mut self)->Result<Pattern,Diagnostic>{
@@ -437,19 +484,39 @@ impl Parser{
    let start=self.pos;
    let result=(||{
     let state_version=self.attributes()?;
-    let public=self.eat("pub");
+    // `pub` was removed from the surface language. It is still consumed
+    // and ignored so pre-v2 sources keep parsing: single-file
+    // compilation never consulted it, and multi-file projects derive
+    // visibility from the module graph rather than this flag.
+    let _=self.eat("pub");
     let async_flag=self.eat("async");
+    // `fn` is optional: a bare identifier followed by a parameter list
+    // is a function declaration. The keyword is still accepted for
+    // readability, and `actor` keeps its keyword because a bare name
+    // followed by `{` would be ambiguous with a future struct/enum.
     if self.eat("fn"){
      if state_version.is_some(){
       return self.fail("@state_version applies to actor only");
      }
-     Ok(Item::Function(self.function(public,async_flag,false)?))
+     Ok(Item::Function(self.function(true,async_flag,false)?))
     }else if self.eat("actor"){
      if async_flag{return self.fail("actor cannot be async");}
      let mut actor=self.actor()?;
      actor.state_version=state_version;
+     // A derived upgrade target must match the version this file
+     // declares; without one, assume a single-step advance.
+     for upgrade in &mut actor.upgrades{
+      if upgrade.to==0{
+       upgrade.to=state_version.unwrap_or(upgrade.from+1);
+      }
+     }
      Ok(Item::Actor(actor))
-    }else{self.fail("expected fn or actor")}
+    }else if matches!(self.current().kind,Kind::Ident(_)){
+     if state_version.is_some(){
+      return self.fail("@state_version applies to actor only");
+     }
+     Ok(Item::Function(self.function(true,async_flag,false)?))
+    }else{self.fail("expected function or actor")}
    })();
    match result{
     Ok(item)=>{
@@ -488,6 +555,30 @@ pub fn parse(source:&str)->Result<Program,Vec<Diagnostic>>{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]
+ fn generic_type_closers_do_not_require_space_before_assignment(){
+  for ty in ["Option<i64>","Option<Result<u64,bool>>"]{
+   let compact=parse(&format!("fn main(){{let value:{ty}=None();}}")).unwrap();
+   let spaced=parse(&format!("fn main(){{let value:{ty} = None();}}")).unwrap();
+   assert_eq!(compact,spaced);
+  }
+  let compact=parse("actor A{state{x:Option<i64>=None()}}").unwrap();
+  let spaced=parse("actor A{state{x:Option<i64> = None()}}").unwrap();
+  assert_eq!(compact,spaced);
+ }
+ #[test]
+ fn type_closer_splitting_preserves_comparison_operators(){
+  let ast=parse("fn main(n:i64)->bool{let x:Option<i64>=None();return n>=2;}").unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!("function");};
+  assert!(matches!(&f.body[1],Statement::Return(Some(Expr::Binary{operator,..})) if operator==">="));
+ }
+ #[test]
+ fn type_closer_splitting_preserves_error_byte_spans(){
+  let source="fn main(){let 值:Option<i64>=;}";
+  let errors=parse(source).unwrap_err();
+  let start=source.find(';').unwrap();
+  assert_eq!(errors[0].span,start..start+1);
+ }
  #[test]
  fn dotted_utf8_module_names_are_parsed_as_full_paths(){
   let parsed=parse("module game.玩家.math; pub fn add(n:i64)->i64 { return n; }").unwrap();

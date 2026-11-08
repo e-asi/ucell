@@ -144,7 +144,7 @@ impl Drop for WireRetryDriver{
 #[cfg(test)]
 mod tests{
  use super::*;
- use std::sync::mpsc;
+ 
  use ucell_runtime::{Runtime,ActorDecision};
  use crate::read_reactor::{ReadEvent,TcpReadReactor};
  use ucell_wire::WireEnvelope;

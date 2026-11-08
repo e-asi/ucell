@@ -55,7 +55,7 @@ pub fn parse_http1(input:&[u8],limits:&Limits)->Result<Option<(Request,usize)>,E
  let encoding=headers.get("transfer-encoding");
  if length.is_some()&&encoding.is_some(){return Err(Error::Smuggling);}
  let (body,consumed)=if let Some(encoding)=encoding{
-  if encoding.to_ascii_lowercase()!="chunked"{return Err(Error::Unsupported);}
+  if !encoding.eq_ignore_ascii_case("chunked"){return Err(Error::Unsupported);}
   match chunks(&input[end..],limits.max_body)?{
    Some((data,count))=>(data,end+count),
    None=>return Ok(None),
