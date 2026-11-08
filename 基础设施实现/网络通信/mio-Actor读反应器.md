@@ -1,28 +1,21 @@
-# Bounded Mio accept/read Actor transport (source prototype)
+# 有界 Mio accept/read Actor 传输（源码原型）
 
-ucell-net::read_reactor owns a real nonblocking listening socket and a
-Mio Poll loop for multiple TCP client connections. New connections and
-received data are delivered as typed ReadEvent messages to a specified
-ActorRef<ReadEvent>, with no worker thread per client.
+`ucell-net::read_reactor` 自己持有真实的非阻塞监听套接字，以及面向多条 TCP 客户端
+连接的 Mio Poll 循环。新连接与收到的数据都以类型化 `ReadEvent` 消息投递给指定的
+`ActorRef<ReadEvent>`，**每个客户端都不占一个 worker 线程**。
 
-Key safety and load-control properties:
-- max_connections bounds accepted sockets; the listener deregisters
-  while full and resumes when capacity is available.
-- Each individual read chunk is limited to at most 64 KiB and each
-  connection receives at most 256 KiB of processing per reactor turn.
-- If ActorRef::try_send returns Full, the Reactor retains ONE pending
-  event for that connection, deregisters its readable interest and
-  retries delivery on a bounded 20ms interval. This prevents runaway
-  socket buffers from flooding a slow Actor mailbox.
-- If the Actor has stopped, the reader terminates instead of silently
-  collecting unlimited undeliverable messages.
-- Closed events preserve per-connection ordering behind earlier Data.
-  User-initiated explicit Close does not synthesize an extra event.
+关键的安全与负载控制属性：
+- `max_connections` 限制已接受套接字数量；满时监听器注销，容量恢复后重新注册。
+- 单次读块最多 64 KiB，每条连接在**一个**反应器回合内最多被处理 256 KiB。
+- 如果 `ActorRef::try_send` 返回 `Full`，反应器会为该连接**只保留一个**待投递事件，
+  注销其可读关注，并以有界的 20ms 间隔重试投递。这样避免失控的套接字缓冲区
+  灌满一个慢速 Actor 邮箱。
+- 如果 Actor 已停止，读取器直接终止，而不是静默积攒无限量的不可投递消息。
+- `Closed` 事件保持每连接顺序，排在先前的 `Data` 之后。用户主动发起的显式
+  `Close` 不会额外合成一个事件。
 
-The socket is OS-owned in the Host; no raw native guest pointers are
-retained in a reactor. Higher-level Actor message decoders and signed
-guest version pinning must be integrated at the transport boundary.
-This Mio readiness design is not a native IOCP overlapped receive driver.
+套接字由 Host 侧的操作系统持有；反应器里不保留任何裸原生 guest 指针。
+更高层的 Actor 消息解码器与已签名 guest 版本的钉住必须在传输边界上另外集成。
+这个 Mio 就绪通知设计**不是**原生 IOCP overlapped 接收驱动。
 
-No compilation, test, sanitizer, stress or throughput benchmarking
-was executed in the source-first development phase.
+在源码优先的开发阶段，**未执行**编译、测试、sanitizer、压力测试或吞吐基准。

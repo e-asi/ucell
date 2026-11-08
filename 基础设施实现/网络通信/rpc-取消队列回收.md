@@ -1,21 +1,14 @@
-# Reclaim cancelled/expired unsent RPC frames behind blocked writes
+# 回收被阻塞写后面的已取消/已过期 RPC 帧
 
-A TCP client must preserve any partially transmitted Wire frame.
-Previously a cancelled/expired request behind such a frame stayed in
-the bounded FIFO until the first frame progressed. If the peer
-stopped reading, those cancelled requests could retain significant
-memory until socket teardown.
+TCP 客户端必须保住任何**已部分发送**的 Wire 帧。此前，排在这种帧后面的
+已取消/已过期请求会一直留在有界 FIFO 里，直到第一个帧有进展。如果对端
+停止读取，这些已取消请求就可能一直占着可观的内存，直到套接字被拆掉。
 
-The worker now maintains a coalesced cancellation/timeout generation
-(prune_epoch). On generation changes it scans the bounded pending
-FIFO and immediately discards ANY obsolete command whose offset is
-zero, regardless of its position. A partially transmitted command
-is always retained and must finish or fail when the connection ends.
-The worker also skips newly dequeued commands that expired/cancelled
-before command admission.
+现在 worker 维护一个合并式的取消/超时代数（`prune_epoch`）。代数变化时，
+它扫描有界待发送 FIFO，**立即丢弃**任何 offset 为零的废弃命令 —— 不管它排在第几位。
+已部分发送的命令则一律保留，必须在连接结束时完成或失败。worker 还会跳过那些
+在命令准入**之前**就已过期/取消的新出队命令。
 
-This recovers exact byte reservations without compromising TCP frame
-boundaries. A regression constructs one partially written command
-followed by a cancelled unsent command, requiring only the latter to
-be reclaimed. Best-effort cancellation still cannot undo remote
-effects. No compilation or runtime tests performed.
+这样就能在不破坏 TCP 帧边界的前提下，精确回收字节预留。一个回归用例构造了
+"一条已部分写入的命令 + 其后的已取消未发送命令"，要求只回收后者。
+尽力而为的取消仍然无法撤销远端副作用。**未做编译或运行时测试。**

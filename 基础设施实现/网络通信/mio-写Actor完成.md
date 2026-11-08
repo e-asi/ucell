@@ -1,22 +1,15 @@
-# Native pinned TCP writes delivered directly to Actor mailboxes
+# 原生钉住的 TCP 写直接投递到 Actor 邮箱
 
-WriteHandle::send_to_actor accepts a connected socket ID, owned bytes,
-a NativeIo ImagePin, an ActorRef<M> and a typed completion mapper.
-It registers a generation-tagged OpToken, submits the write through
-the bounded Mio command queue, and reports completion using
-ActorRef::try_send, with NO per-request thread or blocking receiver.
+`WriteHandle::send_to_actor` 接收：一个已连接套接字 ID、自有字节、一个
+`NativeIo` `ImagePin`、一个 `ActorRef<M>`，以及一个带类型的完成映射器。
+它注册一个带代数标记的 `OpToken`，通过有界的 Mio 命令队列提交这次写，
+并用 `ActorRef::try_send` 上报完成 —— **没有**每请求线程，也没有阻塞式接收方。
 
-A second Callback-classified pin protects the completion mapper and
-its native capture destructor separately from the NativeIo pin.
-Completion mapping is isolated against panics so it cannot kill the
-I/O reactor.
+第二个归类为 Callback 的 pin 单独保护完成映射器及其原生捕获析构器，
+与 `NativeIo` 的 pin 分开。完成映射被隔离以防止 panic，因此它不会打死 I/O 反应器。
 
-Rejected commands release their potentially native-owned captures
-outside the admission mutex to avoid destructor reentrancy deadlocks.
-A Waker failure after successful admission is not misreported as an
-unsubmitted operation.
+被拒绝的命令会在准入互斥锁**之外**释放它们可能由原生持有的捕获，以避免析构器
+重入死锁。成功准入之后的 `Waker` 失败不会被误报成"操作未提交"。
 
-On Actor mailbox overload or shutdown, delivery is best-effort and
-may fail without retry. Production must integrate an explicit
-bounded retry/backpressure policy and application acknowledgement.
-Signed ABI, stress and platform verification remain pending.
+在 Actor 邮箱过载或关闭时，投递是尽力而为的，可能失败且不重试。生产环境必须
+接入显式的有界重试/背压策略与应用层确认。签名 ABI、压力测试与平台验证仍待完成。

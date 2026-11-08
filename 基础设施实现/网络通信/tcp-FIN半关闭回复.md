@@ -1,21 +1,16 @@
-# TCP FIN half-close and bounded reply drain
+# TCP FIN 半关闭与有界回复排空
 
-Receiving TCP EOF means the client closed its WRITE direction, not
-necessarily that it refuses to READ the server's response. The
-full-duplex Mio reader now emits ReadEvent::Closed while preserving the
-accepted socket's WRITE half for an absolute 2-second grace interval.
-Actor handlers can still enqueue a correlated response against the
-original connection ID during this window.
+收到 TCP EOF 只意味着客户端关闭了它的**写**方向，并不等于它拒绝**读**服务端的响应。
+全双工的 Mio 读取器现在会在发出 `ReadEvent::Closed` 的同时，保留已接受套接字的
+**写**半边，给一个固定的 2 秒宽限窗口。Actor handler 在这段时间内仍然可以针对
+原始连接 ID 投递一条带关联 ID 的响应。
 
-The connection no longer receives new READABLE interest. Pending
-writes progress independently via WRITABLE; after the deadline
-the socket is closed regardless of further queued bytes to avoid
-unbounded memory retention if a peer never drains its read side.
-All unfinished send receipts are terminated and budget is refunded.
+该连接不再接受新的 READABLE 关注。挂起的写在 WRITABLE 上独立推进；到达截止时间后，
+无论还有多少排队字节，套接字都会被关闭 —— 以防对端永不排空读侧造成无界内存滞留。
+所有未完成的发送回执都会被终止，配额被退还。
 
-Fatal read errors do not receive the FIN grace. A loopback regression
-test exercises client shutdown(Write) -> Actor Closed event ->
-same-socket response -> client read of the reply.
+致命读错误**不享受** FIN 宽限。一个 loopback 回归测试覆盖了如下链路：
+客户端 `shutdown(Write)` → Actor Closed 事件 → 同套接字回复 → 客户端读到该回复。
 
-This is SOURCE ONLY, not a tested OS-level guarantee. True graceful
-drain also requires a configurable policy and close acknowledgements.
+这些是**仅源码**结论，不是经过验证的操作系统级保证。真正做到优雅排空还需要
+可配置策略与关闭确认。

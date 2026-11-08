@@ -1,33 +1,26 @@
-# Bounded RPC deadline index in WireCallBook
+# WireCallBook 中的有界 RPC 截止时间索引
 
-The Mio client previously recalculated its next timeout by scanning every
-entry in `WireCallBook.pending` on each event-loop turn. With high RPC
-concurrency, that read path was O(pending_calls), including turns where
-no deadline expired.
+此前 Mio 客户端在每个事件循环回合都扫描 `WireCallBook.pending` 里的每一项
+来重算下一次超时。在高 RPC 并发下，这条读路径是 O(pending_calls) ——
+连"这一轮没有任何截止时间到期"的回合也要付这个代价。
 
-The call book now maintains TWO coordinated structures under the same
-mutex:
+现在调用簿在同一把互斥锁下维护**两个协同**的结构：
 
-- `HashMap<request_id, Pending>` for response matching and cancellation.
-- `BTreeSet<(Instant, request_id)>` for ordered absolute deadlines.
-  Request ID is a deterministic tie-breaker for identical Instant values.
+- `HashMap<request_id, Pending>`：用于响应匹配与取消。
+- `BTreeSet<(Instant, request_id)>`：用于有序的绝对截止时间。
+  `Instant` 相同时用请求 ID 作确定性的次序区分。
 
-Registration inserts both entries. Reply completion (including expired
-reply completion), caller cancellation, and CallReceipt drop remove
-both indices atomically under the mutex. Book close clears deadlines and
-drains all pending receipts. Expiration repeatedly pops the oldest
-indexed entry while its deadline is <= now, without inspecting later
-calls.
+注册时同时插入两项。回复完成（包括过期回复的完成）、调用方取消、
+`CallReceipt` 析构，都会在这把互斥锁下原子地移除两个索引。
+调用簿关闭时清空所有截止时间并排空全部挂起回执。过期处理反复弹出
+最旧的索引项，只要其截止时间 <= 当前时刻，**不会**去检查后面的调用。
 
-The index is EAGERLY cleaned: it contains no lazy/stale heap tombstones
-and its size cannot exceed `max_pending_calls`. Earliest-deadline
-lookup is O(1) for the first ordered item (plus mutex acquisition).
-Registration/removal cost O(log n) for the secondary index; expiring
-k calls costs O(k log n), compared with repeated O(n) full scans.
-The added ordered index has a modest per-call memory and write cost;
-actual throughput gains have NOT been measured.
+该索引是**急切清理**的：里面没有惰性/残留的堆墓碑，其大小不会超过
+`max_pending_calls`。最早截止时间的查询对第一个有序项是 O(1)（加上取锁开销）。
+注册/移除对二级索引是 O(log n)；让 k 个调用过期是 O(k log n)，
+而不再是反复的 O(n) 全量扫描。新增的有序索引带来一点每调用内存与写入开销；
+**实际吞吐提升尚未测量**。
 
-A source-only regression checks equal deadlines, cancellation, receipt
-drop, valid completion, expiration and book shutdown, including the
-index/pending size invariant. No build/tests/benchmarks have been
-executed under the ongoing development policy.
+一个仅源码的回归用例检查了相同截止时间、取消、回执析构、正常完成、过期
+与调用簿关闭，包括"索引与挂起集大小"这一不变式。按当前开发策略，
+**未执行**构建、测试或基准。

@@ -1,21 +1,17 @@
-# Immutable I/O send buffers: lock-free use after token snapshot
+# 不可变 I/O 发送缓冲区：令牌快照之后的无锁使用
 
-OperationTable now owns immutable Arc<[u8]> send buffers rather than
-Pin<Box<[u8]>>. The Arc allocation's byte address remains stable while
-referenced. A generation-tagged token lookup grabs an Arc copy AND a
-cloned NativeIo ImagePin under the short operation-table lock; the
-inspection/writing closure then runs OUTSIDE that mutex.
+`OperationTable` 现在持有不可变的 `Arc<[u8]>` 发送缓冲区，而不再用 `Pin<Box<[u8]>>`。
+`Arc` 分配的字节地址在被引用期间保持稳定。带代数标记（generation-tagged）的令牌查找
+会在**短**操作表锁内抓取一份 `Arc` 拷贝**和**一份克隆出来的 `NativeIo` `ImagePin`；
+随后的检查/写入闭包则在这把互斥锁**之外**执行。
 
-This prevents one slow nonblocking write or arbitrary user-supplied
-inspection closure from blocking unrelated operations or deadlocking
-when it reenters cancel/complete. If a completion races with an active
-inspection, the borrowed immutable bytes and original native CodeImage
-stay alive until the inspection returns.
+这样就避免了一次慢速的非阻塞写、或任意用户提供的检查闭包，去阻塞无关操作，
+或在它重入 cancel/complete 时造成死锁。如果某个完成事件与正在进行的检查发生竞争，
+被借用的不可变字节与原始原生 CodeImage 都会存活到检查返回为止。
 
-The buffer is READ-ONLY. A future Windows overlapped read/receive API
-must have a separate exclusive mutable-buffer lease with kernel final
-completion fencing; this API MUST NOT be used for kernel writes into
-these immutable buffers.
+该缓冲区是**只读**的。未来 Windows 的 overlapped 读/接收 API 必须另建一套独占的
+可变缓冲区租约，并配以内核最终完成事件的 fencing；本 API **绝不可**用于让内核
+写入这些不可变缓冲区。
 
-Regression cases cover reentrant completion and native pin survival.
-No code was compiled or tested in this source-first phase.
+回归用例覆盖了重入完成与原生 pin 存活两种情况。
+在当前的源码优先阶段，**没有任何代码被编译或测试过**。

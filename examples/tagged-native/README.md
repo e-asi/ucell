@@ -1,8 +1,7 @@
-# Native Option / Result and ? (restricted AOT profile)
+# 原生 Option / Result 与 ?（受限 AOT 剖面）
 
-This is an experimental **source-only** `.cer` compiler milestone.
-It is not a stable Actor/FFI/hot-upgrade ABI and has not been
-built, linked or executed.
+这是一个实验性的、**仅源码**的 `.cer` 编译器里程碑。
+它不是稳定的 Actor/FFI/热升级 ABI，也**尚未**构建、链接或执行。
 
 ```sh
 ucellc check examples/tagged-native/main.cer
@@ -10,34 +9,26 @@ ucellc emit-llvm examples/tagged-native/main.cer tagged.ll
 ucellc build examples/tagged-native/main.cer tagged
 ```
 
-The compiler routes a compilation unit with tagged return
-types through `ucellc-mir::tagged` and
-`ucellc-llvm::tagged_llvm`, not scalar MIR.
+编译器会把带 tagged 返回类型的编译单元路由到 `ucellc-mir::tagged` 与
+`ucellc-llvm::tagged_llvm`，而不是标量 MIR。
 
-The private native ABI uses an explicit 1-byte discriminant plus
-independent aligned scalar payload (LLVM `{i8,i64}` for a wide
-scalar, `{i8,i1}` for bool-only payloads). `?` emits a tagged
-test, a failure branch that returns the exact failure family,
-and a success branch that extracts the payload. Invalid tags trap;
-checked integer arithmetic also traps on overflow.
+私有原生 ABI 使用显式的 1 字节判别位加独立对齐的标量负载
+（宽标量用 LLVM `{i8,i64}`，纯 bool 负载用 `{i8,i1}`）。
+`?` 会生成一个 tagged 测试、一个返回精确失败族（failure family）的失败分支，
+以及一个提取负载的成功分支。非法 tag 会触发 trap；
+带检查的整数算术在溢出时同样 trap。
 
-For the example, `Result<i64,bool>` uses `Ok(7)`, then calls
-`read()?` and `process()?`; the internal native result is
-`Ok(12)`. The executable entry exits with status **0 on Some/Ok**
-and **1 on None/Err**. `option.cer`
-illustrates `Some/None` with a two-armed if and optional
-propagation.
+对本例，`Result<i64,bool>` 先 `Ok(7)`，然后调用 `read()?` 与 `process()?`；
+内部原生结果是 `Ok(12)`。可执行入口在 **Some/Ok 时退出码为 0**，
+在 **None/Err 时为 1**。`option.cer` 演示 `Some/None`、
+双分支 if 与可选传播。
 
-Limitations: one compiled unit must use tagged result functions
-exclusively; synchronous scalar or shallow tagged parameters, shallow
-`Option<scalar>` or `Result<scalar,scalar>`, explicit typed
-scalar or shallow tagged locals, variant return, direct tagged
-calls, checked `+/-/*`, equality and exhaustive returning if.
-No nested sums, generic tagged functions, loops, match
-destructuring, async Actor frames, sum-to-C ABI, stable cross-image
-ABI, drop semantics or mixed scalar/sum calls. Unsupported code
-must fail closed. The old scalar MIR keeps its separate path.
+限制：一个编译单元必须只使用 tagged 返回函数；支持同步标量或浅层 tagged 参数、
+浅层 `Option<标量>` 或 `Result<标量,标量>`、显式类型化的标量或浅层 tagged 局部变量、
+变体返回、直接 tagged 调用、带检查的 `+/-/*`、相等比较与穷尽返回的 if。
+**不**支持嵌套 sum、泛型 tagged 函数、循环、match 解构、async Actor 帧、
+sum 到 C ABI、稳定的跨镜像 ABI、drop 语义或标量/求和混用调用。
+不支持的代码必须失败关闭。旧的标量 MIR 保持它的独立路径。
 
-Acceptance is pending: actual Rust compilation, emitting LLVM IR
-through clang, runtime checks, cross-platform ABI, fuzzing and
-native tests. Nothing has been executed yet.
+验收仍待进行：真正的 Rust 编译、经 clang 产出 LLVM IR、运行时检查、
+跨平台 ABI、模糊测试与原生测试。**至今未执行任何东西。**

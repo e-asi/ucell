@@ -1,37 +1,28 @@
-# Bounded outbound TCP write lifetime (source-only)
+# 有界出站 TCP 写生命周期（仅源码）
 
-The Mio WireClient uses one bounded TCP write queue for calls and
-one-way notifications. Pending calls have absolute RPC deadlines and
-may be removed while wholly unsent. A partially transmitted frame may
-NOT be truncated in-place: doing so corrupts every later length-prefixed
-frame on the same TCP stream.
+Mio `WireClient` 用**一个**有界 TCP 写队列承载调用与单向通知。挂起调用带绝对 RPC
+截止时间，在**完全未发送**时可以被移除。已部分发送的帧**不得**就地截断 ——
+那会破坏同一 TCP 流上之后每一个带长度前缀的帧。
 
-Two independent transport deadlines protect different failure modes:
+两个独立的传输层截止时间，防护的是不同的失败模式：
 
-- `ClientLimits.partial_write_timeout` (30 seconds by default)
-  begins on the FIRST successful partial write of a given frame.
-  Further progress does **not** extend it. Completing that frame
-  resets the clock; a subsequent incomplete frame gets its own.
-  Expiry closes the entire transport (never discards a partial tail).
-- `ClientLimits.write_stall_timeout` (30 seconds by default)
-  begins when outbound work is first queued. It resets on actual
-  successful socket write progress, not on more enqueues, cancellation
-  wakeups or spurious OS writability. It protects entirely unwritten
-  `notify` frames, for which no CallBook deadline exists.
+- `ClientLimits.partial_write_timeout`（默认 30 秒）
+  从某个帧**第一次**成功部分写入时开始计时。后续有进展**不会**延长它。
+  该帧写完则时钟复位；下一个不完整帧另起计时。
+  到期即关闭整条传输（**绝不**丢弃部分尾巴）。
+- `ClientLimits.write_stall_timeout`（默认 30 秒）
+  从出站工作**第一次**入队时开始计时。它在套接字实际写入有进展时复位，
+  而不是在更多入队、取消唤醒或虚假的操作系统可写通知时复位。
+  它保护的是完全未写出的 `notify` 帧 —— 这类帧没有 `CallBook` 截止时间。
 
-The same Mio worker selects the earliest of call, incoming partial
-reply, outgoing partial frame, and no-progress write deadlines.
-Timeout handling goes through the established terminal shutdown path:
-seal new command admission, release all queued byte reservations,
-drop uncompleted frames and close unsettled RPC receipts.
+同一个 Mio worker 会在调用截止时间、入站部分回复截止时间、出站部分帧截止时间
+与无进展写截止时间之间选取最早的那个。超时处理走既定的终止性关闭路径：
+封闭新命令准入、释放所有已排队的字节预留、丢弃未完成的帧、终止未结的 RPC 回执。
 
-Tradeoff: a very slow but valid TCP peer can be disconnected instead
-of permitted to hold scarce per-client resources indefinitely.
-A successful send is NOT proof of Actor execution; neither timeout is
-a transactional rollback or an authenticated network protocol.
+权衡：一个非常慢但仍然合法的 TCP 对端可能被断开，而不是允许它无限期占用
+稀缺的每客户端资源。发送成功**不是** Actor 已执行的证据；两个超时都**不是**
+事务回滚，也不是带认证的网络协议。
 
-New source-only regressions exercise deadline rollover, absolute
-write clocks, no-progress clock semantics and zero deadline rejection.
-No compilation, tests, sanitizers or benchmarks have been run at
-this checkpoint. Production Windows IOCP/TLS/cluster correctness is
-still outside this implementation.
+新增的仅源码回归用例覆盖截止时间滚动、绝对写时钟、无进展时钟语义
+与零截止时间拒绝。到本检查点为止，**未运行**编译、测试、sanitizer 或基准。
+生产级 Windows IOCP/TLS/集群正确性仍在本次实现范围之外。
