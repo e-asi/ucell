@@ -1,0 +1,16 @@
+[package]
+name = "ucell-native-guest"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = []
+state-v2 = []
+
+[dependencies]
+ucell-abi = { path = "../../crates/ucell-abi" }
+ucell-schema = { path = "../../crates/ucell-schema" }

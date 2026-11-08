@@ -1,0 +1,13 @@
+[package]
+name = "async-frame-demo"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ucell-async-vm = { path = "../../crates/ucell-async-vm" }
+ucellc-continuation = { path = "../../crates/ucellc-continuation" }
+ucellc-parser = { path = "../../crates/ucellc-parser" }
+ucell-coro = { path = "../../crates/ucell-coro" }
+ucell-code-lifetime = { path = "../../crates/ucell-code-lifetime" }
+ucell-schema = { path = "../../crates/ucell-schema" }

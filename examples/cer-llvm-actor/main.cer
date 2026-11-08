@@ -1,0 +1,19 @@
+module wallet;
+
+actor Wallet {
+    state {
+        @id(1) balance:u64 = 100;
+        @id(2) enabled:bool = true;
+    }
+
+    on @id(1) Deposit(amount:u64) -> u64 {
+        if state.enabled {
+            state.balance += amount;
+        }
+        return state.balance;
+    }
+
+    on @id(2) Query() -> u64 {
+        return state.balance;
+    }
+}

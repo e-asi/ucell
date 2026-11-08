@@ -1,0 +1,12 @@
+[package]
+name = "native-async-guest"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ucell-abi = { path = "../../crates/ucell-abi" }
+ucell-schema = { path = "../../crates/ucell-schema" }

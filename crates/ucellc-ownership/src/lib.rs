@@ -1,0 +1,911 @@
+//! Conservative v0.1 ownership checks for source AST.
+//! A fully sound borrow checker requires typed MIR region/liveness analysis;
+//! this pass MUST NOT be advertised as a Rust-equivalent ownership proof.
+use std::collections::{HashMap,HashSet};
+use std::sync::Arc;
+use ucellc_parser::{Actor,Expr,Function,Item,Parameter,Program,Statement,Type};
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct Diagnostic{pub code:&'static str,pub message:String}
+#[derive(Debug,Copy,Clone,PartialEq,Eq)]
+enum Kind{Copy,Owned,Borrow}
+#[derive(Clone,PartialEq,Eq)]
+struct Binding{
+ kind:Kind,moved:bool,
+ /// Conservative roots of live local borrows. A branch may borrow
+ /// different values, so their union is retained until scope exit.
+ borrowed_from:Vec<String>,
+}
+struct LoopExits{
+ visible:HashSet<String>,
+ breaks:Vec<HashMap<String,Binding>>,
+ continues:Vec<HashMap<String,Binding>>,
+}
+struct Scanner{
+ bindings:HashMap<String,Binding>,
+ errors:Vec<Diagnostic>,
+ loops:Vec<LoopExits>,
+ /// Functions are already specialized by the CLI; only declarations
+ /// from this program may supply a Copy result classification.
+ returns:Arc<HashMap<String,Kind>>,
+ /// Shared recursive/fixed-point budget. A per-loop cap alone would
+ /// permit exponential scans of maliciously nested while loops.
+ fuel:usize,
+}
+impl Scanner{
+ fn new()->Self{Self{
+  bindings:HashMap::new(),errors:Vec::new(),loops:Vec::new(),
+  returns:Arc::new(HashMap::new()),fuel:100_000
+ }}
+ fn with_returns(returns:&Arc<HashMap<String,Kind>>)->Self{
+  let mut scanner=Self::new();
+  scanner.returns=Arc::clone(returns);
+  scanner
+ }
+ fn diagnose(&mut self,code:&'static str,message:impl Into<String>){
+  let message=message.into();
+  // Loop fixed-point analysis revisits the same source locations.
+  // Without spans, repeated identical diagnostics add no information.
+  if !self.errors.iter().any(|error|error.code==code&&error.message==message){
+   self.errors.push(Diagnostic{code,message});
+  }
+ }
+ fn ty(ty:&Type)->Kind{
+  match ty.name.as_str(){
+   "bool"|"i8"|"i16"|"i32"|"i64"|"u8"|"u16"|"u32"|"u64"|
+   "f32"|"f64" if ty.arguments.is_empty()=>Kind::Copy,
+   // Tagged sum values may be copied only when ALL possible
+   // payloads are Copy. In particular, Result<i64,String> is Owned
+   // because a failing branch can carry an owned String.
+   "Option" if ty.arguments.len()==1&&
+    Self::ty(&ty.arguments[0])==Kind::Copy=>Kind::Copy,
+   "Result" if ty.arguments.len()==2&&
+    ty.arguments.iter().all(|arg|Self::ty(arg)==Kind::Copy)=>Kind::Copy,
+   name if name.starts_with('&')=>Kind::Borrow,
+   _=>Kind::Owned,
+  }
+ }
+ fn parameters(&mut self,params:&[Parameter]){
+  for parameter in params{
+   self.bindings.insert(parameter.name.clone(),
+    Binding{kind:Self::ty(&parameter.ty),moved:false,
+    borrowed_from:Vec::new()});
+  }
+ }
+ /// Resolve local borrow provenance, including alias bindings and
+ /// grouped field borrows. We track the enclosing owned root instead
+ /// of pretending field-level aliasing is already fully understood.
+ fn borrow_roots(&self,expr:&Expr)->Vec<String>{
+  match expr{
+   Expr::Unary{operator,operand} if operator=="&"=>{
+    fn root(expr:&Expr)->Option<&str>{
+     match expr{
+      Expr::Variable(name)=>Some(name),
+      Expr::Group(inner)|Expr::Field{base:inner,..}=>root(inner),
+      _=>None,
+     }
+    }
+    if let Some(name)=root(operand){
+     if let Some(binding)=self.bindings.get(name){
+      if binding.kind==Kind::Borrow{
+       return binding.borrowed_from.clone();
+      }
+     }
+     return vec![name.to_owned()];
+    }
+    self.borrow_roots(operand)
+   }
+   Expr::Variable(name)=>self.bindings.get(name)
+    .map(|binding|binding.borrowed_from.clone()).unwrap_or_default(),
+   Expr::Group(inner)=>self.borrow_roots(inner),
+   _=>Vec::new(),
+  }
+ }
+ fn warn_escaping_roots(&mut self,
+  state:&HashMap<String,Binding>,visible:&HashSet<String>
+ ){
+  // Only bindings that survive the scope boundary can carry dangling
+  // aliases into the successor. Origins of references that stay
+  // strictly local are irrelevant after their scope ends.
+  for (name,binding) in state{
+   if !visible.contains(name)||binding.kind!=Kind::Borrow||binding.moved{
+    continue;
+   }
+   for root in &binding.borrowed_from{
+    if !visible.contains(root){
+     self.diagnose("EscapingLocalBorrow",format!(
+      "reference {name} borrows local {root} beyond its lexical scope"
+     ));
+    }
+   }
+  }
+ }
+ /// Only named lexical roots have a lifetime that this AST pass
+ /// can conservatively bound. References to expression temporaries,
+ /// arbitrary call results and nested allocations are prohibited
+ /// until typed MIR materializes an owned temporary + region.
+ fn borrowed_root(expr:&Expr)->Option<&str>{
+  match expr{
+   Expr::Variable(name)=>Some(name.as_str()),
+   Expr::Group(inner)|Expr::Field{base:inner,..}=>Self::borrowed_root(inner),
+   _=>None,
+  }
+ }
+ fn live_borrow_of(&self,name:&str)->bool{
+  self.bindings.iter().any(|(owner,binding)|
+   owner!=name&&binding.kind==Kind::Borrow&&!binding.moved&&
+   binding.borrowed_from.iter().any(|root|root==name)
+  )
+ }
+ /// Detect a temporary or pre-existing borrow passed into a suspended
+ /// await call. Earlier checks only noticed already-bound &locals and
+ /// missed newly created await send(&local) arguments.
+ fn contains_borrow(&self,expr:&Expr)->bool{
+  match expr{
+   Expr::Variable(name)=>self.bindings.get(name)
+    .is_some_and(|binding|binding.kind==Kind::Borrow&&!binding.moved),
+   Expr::Unary{operator,operand}=>operator=="&"||self.contains_borrow(operand),
+   Expr::Group(inner)|Expr::Field{base:inner,..}=>self.contains_borrow(inner),
+   Expr::Binary{left,right,..}=>self.contains_borrow(left)||self.contains_borrow(right),
+   Expr::Call{callee,arguments}=>self.contains_borrow(callee)||
+    arguments.iter().any(|arg|self.contains_borrow(arg)),
+   Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::Boolean(_)|Expr::String(_)=>false,
+  }
+ }
+ /// Actor state is a versioned transactional resource, not an ordinary
+ /// serializable parameter to an arbitrary external async operation.
+ fn contains_actor_state(expr:&Expr)->bool{
+  match expr{
+   Expr::Variable(name)=>name=="state",
+   Expr::Unary{operand,..}|Expr::Group(operand)|
+   Expr::Field{base:operand,..}=>Self::contains_actor_state(operand),
+   Expr::Binary{left,right,..}=>Self::contains_actor_state(left)||
+    Self::contains_actor_state(right),
+   Expr::Call{callee,arguments}=>Self::contains_actor_state(callee)||
+    arguments.iter().any(Self::contains_actor_state),
+   Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::Boolean(_)|Expr::String(_)=>false,
+  }
+ }
+ fn expr(&mut self,expression:&Expr,consume:bool)->Kind{
+  match expression{
+   Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::Boolean(_)=>Kind::Copy,
+   Expr::String(_)=>Kind::Owned,
+   Expr::Variable(name)=>{
+    if consume&&self.bindings.get(name).is_some_and(|binding|
+      binding.kind==Kind::Owned&&!binding.moved)&&
+      self.live_borrow_of(name){
+     self.diagnose("MoveWhileBorrowed",
+      format!("cannot move {name} while a live local reference borrows it"));
+    }
+    let Some(binding)=self.bindings.get_mut(name) else{
+     // Names resolved by the HIR checker (including builtins).
+     return Kind::Owned;
+    };
+    if binding.moved{
+     self.diagnose("UseAfterMove",format!("use of moved value: {name}"));
+     return Kind::Owned;
+    }
+    let kind=binding.kind;
+    if consume&&kind==Kind::Owned{binding.moved=true;}
+    kind
+   }
+   Expr::Field{base,..}=>{
+    // Field-level move/borrow analysis remains a typed MIR task.
+    self.expr(base,false);Kind::Owned
+   }
+   Expr::Group(inner)=>self.expr(inner,consume),
+   Expr::Unary{operator,operand}=>{
+    match operator.as_str(){
+     "&"=>{
+      match Self::borrowed_root(operand){
+       None=>self.diagnose("BorrowTemporary",
+        "cannot borrow a temporary expression before typed MIR lifetime lowering"),
+       Some(name) if !self.bindings.contains_key(name)&&name!="state"=>
+        self.diagnose("BorrowUnknownRoot",
+         format!("cannot establish a lexical lifetime for borrow of {name}")),
+       Some("state")=>self.diagnose("BorrowActorState",
+        "versioned Actor state cannot be referenced outside an owned snapshot"),
+       _=>{}
+      }
+      self.expr(operand,false);
+      Kind::Borrow
+     }
+     "await"=>{
+      if self.bindings.values().any(|value|value.kind==Kind::Borrow&&!value.moved){
+       self.diagnose("BorrowAcrossSuspend",
+        "borrowed references cannot survive an await suspension");
+      }
+      if self.contains_borrow(operand){
+       self.diagnose("BorrowIntoAwait",
+        "await effect arguments cannot retain temporary or captured references");
+      }
+      if Self::contains_actor_state(operand){
+       self.diagnose("ActorStateAcrossSuspend",
+        "Actor state must be read into canonical owned values before await");
+      }
+      self.expr(operand,true);Kind::Owned
+     }
+     _=>{self.expr(operand,false);Kind::Copy}
+    }
+   }
+   Expr::Call{callee,arguments}=>{
+    let unsafe_send=matches!(callee.as_ref(),
+     Expr::Variable(name) if name=="send"||name=="spawn");
+    if !matches!(callee.as_ref(),Expr::Variable(_)){self.expr(callee,false);}
+    for argument in arguments{
+     let kind=self.expr(argument,true);
+     if unsafe_send&&kind==Kind::Borrow{
+      self.diagnose("NotSend","borrowed references cannot cross an Actor boundary");
+     }
+    }
+    if let Expr::Variable(name)=callee.as_ref(){
+     // Unknown calls remain Owned (never assume external/native/FFI
+     // output is trivially Copy). Builtins return unit, whereas
+     // user-declared functions carry their explicit concrete result.
+     if matches!(name.as_str(),"print"|"assert"){return Kind::Copy;}
+     if let Some(kind)=self.returns.get(name){return *kind;}
+    }
+    Kind::Owned
+   }
+   Expr::Binary{operator,left,right}=>{
+    if matches!(operator.as_str(),"="|"+="|"-="|"*="|"/="){
+     let roots=self.borrow_roots(right);
+     let rhs=self.expr(right,true);
+     if let Expr::Variable(name)=left.as_ref(){
+      if self.live_borrow_of(name){
+       self.diagnose("AssignWhileBorrowed",
+        format!("cannot reassign {name} while a local reference borrows it"));
+      }
+      if let Some(existing)=self.bindings.get_mut(name){
+       if operator!="="&&existing.moved{
+        self.diagnose("UseAfterMove",
+         format!("compound assignment to moved value {name}"));
+       }else{
+        existing.kind=rhs;
+        existing.moved=false;
+        existing.borrowed_from=if rhs==Kind::Borrow{
+         roots
+        }else{Vec::new()};
+       }
+      }
+     }else{self.expr(left,false);}
+     return rhs;
+    }
+    if operator=="&&"||operator=="||"{
+     // Constant LHS determines reachability for true short-circuit
+     // evaluation. Do not claim a move happened inside an RHS that
+     // cannot execute. Dynamic LHS is conservatively assumed to run
+     // the RHS, preserving safe move diagnostics.
+     fn constant(expr:&Expr)->Option<bool>{
+      match expr{
+       Expr::Boolean(value)=>Some(*value),
+       Expr::Group(inner)=>constant(inner),
+       _=>None,
+      }
+     }
+     self.expr(left,false);
+     let skipped=matches!(constant(left),Some(false))&&operator=="&&"||
+      matches!(constant(left),Some(true))&&operator=="||";
+     if !skipped{self.expr(right,false);}
+     return Kind::Copy;
+    }
+    let lhs=self.expr(left,false);
+    let rhs=self.expr(right,false);
+    if matches!(operator.as_str(),"=="|"!="|"<"|">"|"<="|">=")||
+       lhs==Kind::Copy&&rhs==Kind::Copy{
+     Kind::Copy
+    }else{Kind::Owned}
+   }
+  }
+ }
+ fn union(target:&mut HashMap<String,Binding>,
+  other:&HashMap<String,Binding>
+ ){
+  for (name,binding) in target{
+   if let Some(after)=other.get(name){
+    binding.moved|=after.moved;
+    if after.kind==Kind::Borrow{
+     binding.kind=Kind::Borrow;
+     for root in &after.borrowed_from{
+      if !binding.borrowed_from.contains(root){
+       binding.borrowed_from.push(root.clone());
+      }
+     }
+    }
+   }
+  }
+ }
+ fn merge(&mut self,other:HashMap<String,Binding>){
+  Self::union(&mut self.bindings,&other);
+ }
+
+ /// Track whether a source branch still has a normally executing
+ /// successor. A returning, breaking or continuing branch contributes
+ /// no bindings to statements after its exit; loop exits are saved
+ /// separately and conservatively merged at the enclosing loop exit.
+ fn statements(&mut self,body:&[Statement])->bool{
+  for statement in body{
+   if self.fuel==0{
+    self.diagnose("OwnershipAnalysisLimit",
+     "ownership CFG traversal exceeded the per-function safety budget");
+    return false;
+   }
+   self.fuel-=1;
+   if !self.statement(statement){return false;}
+  }
+  true
+ }
+ fn block(&mut self,body:&[Statement])->bool{
+  let original=self.bindings.clone();
+  let live=self.statements(body);
+  let after=self.bindings.clone();
+  if live{
+   let visible=original.keys().cloned().collect::<HashSet<_>>();
+   self.warn_escaping_roots(&after,&visible);
+  }
+  // A lexical block with a live exit carries its LATEST values,
+  // including reinitialization of a previously moved variable. Only
+  // newly declared names disappear at the block boundary.
+  self.bindings=original.into_iter().map(|(name,old)|{
+   let state=if live{after.get(&name).cloned().unwrap_or(old)}
+    else{old};
+   (name,state)
+  }).collect();
+  live
+ }
+ fn statement(&mut self,statement:&Statement)->bool{
+  match statement{
+   Statement::Let{name,ty,value}=>{
+    let roots=self.borrow_roots(value);
+    let inferred=self.expr(value,true);
+    let declared=ty.as_ref().map(Self::ty).unwrap_or(inferred);
+    let kind=if inferred==Kind::Borrow{Kind::Borrow}else{declared};
+    if self.bindings.contains_key(name){
+     self.diagnose("DuplicateBinding",
+      format!("shadowing requires an explicit scope: {name}"));
+    }
+    self.bindings.insert(name.clone(),Binding{
+     kind,moved:false,
+     borrowed_from:if kind==Kind::Borrow{roots}else{Vec::new()}
+    });
+    true
+   }
+   Statement::Return(value)=>{
+    if let Some(value)=value{
+     let kind=self.expr(value,true);
+     if kind==Kind::Borrow{
+      self.diagnose("EscapingBorrow",
+       "cannot return an Actor-local borrowed reference");
+     }
+    }
+    false
+   }
+   Statement::Expr(expression)=>{
+    self.expr(expression,false);
+    true
+   }
+   Statement::Block(body)=>self.block(body),
+   Statement::If{condition,then_body,else_body}=>{
+    self.expr(condition,false);
+    let initial=self.bindings.clone();
+    let yes_live=self.block(then_body);
+    let yes=self.bindings.clone();
+    self.bindings=initial.clone();
+    let no_live=self.block(else_body);
+    let no=self.bindings.clone();
+    // Only live successor branches may supply post-if state. The
+    // original pre-if state is NOT an extra CFG edge when both arms
+    // explicitly reinitialize a moved value.
+    self.bindings=if yes_live{yes}else{no.clone()};
+    if yes_live&&no_live{self.merge(no);}
+    yes_live||no_live
+   }
+   Statement::While{condition,body}=>{
+    let initial=self.bindings.clone();
+    let mut header=initial.clone();
+    let mut exit:Option<HashMap<String,Binding>>=None;
+    // A loop may execute arbitrarily many times. Compute a MUST-safe
+    // conservative union of move/borrow facts across zero or more
+    // iterations. The domain is finite: each binding can only add
+    // a moved bit, borrowed kind or another tracked borrow root.
+    let max_passes=initial.len().saturating_mul(
+     initial.len().saturating_add(3)
+    ).saturating_add(4).min(256);
+    let mut converged=false;
+    for _ in 0..max_passes{
+     self.bindings=header.clone();
+     self.expr(condition,false);
+     let after_condition=self.bindings.clone();
+     if let Some(existing)=exit.as_mut(){
+      Self::union(existing,&after_condition);
+     }else{exit=Some(after_condition.clone());}
+     self.loops.push(LoopExits{
+      visible:after_condition.keys().cloned().collect(),
+      breaks:Vec::new(),continues:Vec::new()
+     });
+     let body_live=self.block(body);
+     let body_exit=self.bindings.clone();
+     let frame=self.loops.pop().expect("ownership loop frame balanced");
+     let mut next=initial.clone();
+     if body_live{Self::union(&mut next,&body_exit);}
+     for state in &frame.continues{Self::union(&mut next,state);}
+     let exit_state=exit.as_mut().expect("loop has an exit state");
+     for state in &frame.breaks{Self::union(exit_state,state);}
+     if next==header{
+      converged=true;
+      break;
+     }
+     header=next;
+    }
+    if !converged{
+     self.diagnose("OwnershipLoopAnalysisLimit",
+      "loop move/borrow analysis did not converge within its safety budget");
+    }
+    self.bindings=exit.unwrap_or(initial);
+    true // while condition may fail before the first body iteration
+   }
+   Statement::Break|Statement::Continue=>{
+    let Some(visible)=self.loops.last().map(|frame|frame.visible.clone())
+    else{
+     self.diagnose("LoopControlOutsideLoop",
+      "break/continue outside while loop");
+     return false;
+    };
+    let current=self.bindings.clone();
+    self.warn_escaping_roots(&current,&visible);
+    let frame=self.loops.last_mut().expect("enclosing loop exists");
+    if matches!(statement,Statement::Break){
+     frame.breaks.push(current);
+    }else{
+     frame.continues.push(current);
+    }
+    false
+   }
+   Statement::Match{scrutinee,arms}=>{
+    self.expr(scrutinee,false);
+    let initial=self.bindings.clone();
+    let mut live:Option<HashMap<String,Binding>>=None;
+    for arm in arms{
+     self.bindings=initial.clone();
+     if self.block(&arm.body){
+      let state=self.bindings.clone();
+      if let Some(join)=live.as_mut(){
+       Self::union(join,&state);
+      }else{live=Some(state);}
+     }
+    }
+    // HIR separately verifies exhaustiveness. In the conservative
+    // ownership scan, an unmatched scrutinee is treated as one more
+    // fallthrough path unless a complete set is visible.
+    let wildcard=arms.iter().any(|arm|matches!(
+     &arm.pattern,ucellc_parser::Pattern::Wildcard));
+    let exhaustive=wildcard||
+     (arms.iter().any(|arm|matches!(
+       &arm.pattern,ucellc_parser::Pattern::Bool(true)))&&
+      arms.iter().any(|arm|matches!(
+       &arm.pattern,ucellc_parser::Pattern::Bool(false))))||
+     (arms.iter().any(|arm|matches!(
+       &arm.pattern,ucellc_parser::Pattern::Variant{name,..}
+        if name=="Some"))&&
+      arms.iter().any(|arm|matches!(
+       &arm.pattern,ucellc_parser::Pattern::Variant{name,..}
+        if name=="None")))||
+     (arms.iter().any(|arm|matches!(
+       &arm.pattern,ucellc_parser::Pattern::Variant{name,..}
+        if name=="Ok"))&&
+      arms.iter().any(|arm|matches!(
+       &arm.pattern,ucellc_parser::Pattern::Variant{name,..}
+        if name=="Err")));
+    if !exhaustive{
+     if let Some(join)=live.as_mut(){
+      Self::union(join,&initial);
+     }else{live=Some(initial.clone());}
+    }
+    let continues=live.is_some();
+    self.bindings=live.unwrap_or(initial);
+    continues
+   }
+  }
+ }
+
+}
+fn scan_fn(f:&Function,returns:&Arc<HashMap<String,Kind>>)->Vec<Diagnostic>{
+ let mut scanner=Scanner::with_returns(returns);
+ scanner.parameters(&f.params);
+ scanner.statements(&f.body);
+ scanner.errors
+}
+fn scan_actor(actor:&Actor,global:&Arc<HashMap<String,Kind>>)->Vec<Diagnostic>{
+ let mut outputs=global.as_ref().clone();
+ for handler in &actor.handlers{
+  outputs.insert(handler.name.clone(),handler.output.as_ref()
+   .map(Scanner::ty).unwrap_or(Kind::Copy));
+ }
+ let returns=Arc::new(outputs);
+ let mut result=Vec::new();
+ for handler in &actor.handlers{result.extend(scan_fn(handler,&returns));}
+ for upgrade in &actor.upgrades{
+  let mut scanner=Scanner::with_returns(&returns);
+  scanner.bindings.insert(upgrade.old_parameter.clone(),Binding{
+   kind:Kind::Owned,moved:false,borrowed_from:Vec::new()
+  });
+  scanner.statements(&upgrade.body);
+  result.extend(scanner.errors);
+ }
+ result
+}
+pub fn check(program:&Program)->Vec<Diagnostic>{
+ let mut returns=HashMap::new();
+ for item in &program.items{
+  if let Item::Function(function)=item{
+   returns.insert(function.name.clone(),
+    function.output.as_ref().map(Scanner::ty).unwrap_or(Kind::Copy));
+  }
+ }
+ let returns=Arc::new(returns);
+ let mut result=Vec::new();
+ for item in &program.items{
+  match item{
+   Item::Function(function)=>result.extend(scan_fn(function,&returns)),
+   Item::Actor(actor)=>result.extend(scan_actor(actor,&returns)),
+  }
+ }
+ result
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use ucellc_parser::parse;
+ #[test]
+ fn nested_ownership_analysis_budget_fails_closed(){
+  let ast=parse(r#"
+   fn main(){
+    let value:String="hello";
+    let n:i64=0;
+    while n<2{
+     while n<3{
+      consume(value);
+      n+=1;
+     }
+     n+=1;
+    }
+   }
+  "#).unwrap();
+  let Item::Function(function)=&ast.items[0] else{panic!("fn")};
+  let mut scanner=Scanner::new();
+  scanner.fuel=3;
+  scanner.statements(&function.body);
+  assert!(scanner.errors.iter().any(|d|
+   d.code=="OwnershipAnalysisLimit"));
+ }
+ #[test]
+ fn borrowing_temporaries_and_unmanaged_state_is_rejected(){
+  for source in [
+   r#"fn main(){let r=&("temporary");}"#,
+   r#"fn main(){let r=&(1+2);}"#,
+   r#"fn main(){let r=&create();}"#,
+  ]{
+   let diagnostics=check(&parse(source).unwrap());
+   assert!(diagnostics.iter().any(|d|d.code=="BorrowTemporary"),
+    "borrow of temporary needs a stable owned root: {diagnostics:?}");
+  }
+  let ast=parse(r#"fn main(){let r=&state.value;}"#).unwrap();
+  assert!(check(&ast).iter().any(|d|d.code=="BorrowActorState"));
+ }
+ #[test]
+ fn borrowing_a_live_local_is_allowed_before_it_expires(){
+  let ast=parse(r#"fn main(){let s:String="abc";let r=&s;consume(r);}"#)
+   .unwrap();
+  assert!(!check(&ast).iter().any(|d|
+   matches!(d.code,"BorrowTemporary"|"BorrowUnknownRoot"|"BorrowActorState")));
+ }
+ #[test]
+ fn known_scalar_and_copy_sum_function_results_remain_copy(){
+  let ast=parse(r#"
+   fn scalar()->i64{return 7;}
+   fn flag()->bool{return true;}
+   fn opt()->Option<i64>{return Some(7);}
+   fn main(){
+    let n=scalar();
+    let a=n;
+    let b=n;
+    let ok=flag();
+    let first=ok;
+    let second=ok;
+    let result=opt();
+    let copy=result;
+    let again=result;
+   }
+  "#).unwrap();
+  assert!(!check(&ast).iter().any(|d|d.code=="UseAfterMove"));
+ }
+ #[test]
+ fn known_owned_function_results_remain_move_only(){
+  let ast=parse(r#"
+   fn text()->String{return "owned";}
+   fn possible()->Option<String>{return Some("owned");}
+   fn main(){
+    let a=text();
+    let taken=a;
+    let again=a;
+    let b=possible();
+    let first=b;
+    let second=b;
+   }
+  "#).unwrap();
+  assert!(check(&ast).iter().filter(|d|d.code=="UseAfterMove").count()>=2);
+ }
+ #[test]
+ fn shallow_option_and_result_are_copy_only_for_copy_payloads(){
+  let copy=parse(r#"
+   fn main(a:Option<i64>,b:Result<bool,i64>){
+    let one=a;
+    let two=a;
+    let yes=b;
+    let no=b;
+   }
+  "#).unwrap();
+  assert!(!check(&copy).iter().any(|d|d.code=="UseAfterMove"));
+  let owned=parse(r#"
+   fn main(a:Option<String>,b:Result<i64,String>){
+    let one=a;
+    let two=a;
+    let yes=b;
+    let no=b;
+   }
+  "#).unwrap();
+  assert!(check(&owned).iter().filter(|d|d.code=="UseAfterMove").count()>=2);
+ }
+ #[test]
+ fn borrower_cannot_escape_a_shorter_lexical_owner_scope(){
+  for source in [
+   r#"fn main(){let source:String="outer";let r=&source;
+      {let temporary:String="short";r=&temporary;}
+      consume(r);}"#,
+   r#"fn main(){let source:String="outer";let r=&source;
+      while true{let temporary:String="short";r=&temporary;break;}
+      consume(r);}"#,
+   r#"fn main(){let source:String="outer";let r=&source;let i:i64=0;
+      while i<3{let temporary:String="short";r=&temporary;i+=1;continue;}
+      consume(r);}"#,
+  ]{
+   let diagnostics=check(&parse(source).unwrap());
+   assert!(diagnostics.iter().any(|d|d.code=="EscapingLocalBorrow"),
+    "dangling local reference must be rejected: {diagnostics:?}");
+  }
+ }
+ #[test]
+ fn reference_to_a_long_lived_owner_can_cross_an_inner_scope(){
+  let src=r#"
+   fn main(){
+    let source:String="stable";
+    let r=&source;
+    {
+     let temporary:String="short";
+     r=&source;
+    }
+    consume(r);
+   }
+  "#;
+  assert!(!check(&parse(src).unwrap()).iter().any(|d|
+   d.code=="EscapingLocalBorrow"));
+ }
+ #[test]
+ fn a_value_consumed_in_one_iteration_is_unavailable_in_the_next(){
+  for source in [
+   r#"fn main(){let value:String="hello";let i:i64=0;
+      while i<4{consume(value);i+=1;}}"#,
+   r#"fn main(){let value:String="hello";let i:i64=0;
+      while i<4{consume(value);i+=1;continue;}}"#,
+  ]{
+   let diagnostics=check(&parse(source).unwrap());
+   assert!(diagnostics.iter().any(|d|d.code=="UseAfterMove"),
+    "loop backedge must carry the moved state: {diagnostics:?}");
+  }
+ }
+ #[test]
+ fn reinitialization_before_each_iteration_use_is_not_a_move_error(){
+  let source=r#"
+   fn main(){
+    let value:String="start";
+    let i:i64=0;
+    while i<4{
+     value="new";
+     consume(value);
+     i+=1;
+    }
+   }
+  "#;
+  assert!(!check(&parse(source).unwrap()).iter().any(|d|
+   d.code=="UseAfterMove"));
+ }
+ #[test]
+ fn branches_that_all_reinitialize_allow_a_new_owned_value(){
+  for source in [
+   r#"fn main(flag:bool){let value:String="old";consume(value);
+      if flag{value="yes";}else{value="no";}
+      consume(value);}"#,
+   r#"fn main(flag:bool){let value:String="old";consume(value);
+      match flag{true=>{value="yes";},false=>{value="no";}}
+      consume(value);}"#,
+   r#"fn main(){let value:String="old";consume(value);
+      {value="new";}consume(value);}"#,
+  ]{
+   let diagnostics=check(&parse(source).unwrap());
+   assert!(!diagnostics.iter().any(|d|d.code=="UseAfterMove"),
+    "all live paths reinitialize their owned value: {diagnostics:?}");
+  }
+ }
+ #[test]
+ fn loop_borrow_sources_remain_visible_after_break(){
+  let source=r#"
+   fn main(flag:bool){
+    let one:String="first";
+    let two:String="second";
+    let r=&one;
+    while flag{
+     r=&two;
+     break;
+    }
+    let moved=two;
+   }
+  "#;
+  assert!(check(&parse(source).unwrap()).iter().any(|d|
+   d.code=="MoveWhileBorrowed"));
+ }
+ #[test]
+ fn constant_short_circuit_does_not_move_unreachable_rhs_inputs(){
+  for literal in ["false&&consume(value)","true||consume(value)"]{
+   let src=format!(
+    "fn main(){{let value:String=\"hello\";let ready:bool={literal};consume(value);}}");
+   let ast=parse(&src).unwrap();
+   assert!(!check(&ast).iter().any(|d|d.code=="UseAfterMove"),
+    "RHS is unreachable: {literal}");
+  }
+  for literal in ["true&&consume(value)","false||consume(value)"]{
+   let src=format!(
+    "fn main(){{let value:String=\"hello\";let ready:bool={literal};consume(value);}}");
+   let ast=parse(&src).unwrap();
+   assert!(check(&ast).iter().any(|d|d.code=="UseAfterMove"),
+    "RHS is reachable: {literal}");
+  }
+ }
+ #[test]
+ fn scalar_binary_expressions_remain_copy_values(){
+  let ast=parse(r#"fn main(){let total=1+2;consume(total);consume(total);}"#)
+   .unwrap();
+  assert!(!check(&ast).iter().any(|d|d.code=="UseAfterMove"));
+ }
+ #[test]
+ fn cannot_move_or_replace_local_while_a_live_reference_borrows_it(){
+  for source in [
+   r#"fn main(){let value:String="hello";let r=&value;let taken=value;}"#,
+   r#"fn main(){let value:String="hello";let r=&value;value="other";}"#,
+   r#"fn main(){let value:String="hello";let r=&value;value+="other";}"#,
+  ]{
+   let diagnostics=check(&parse(source).unwrap());
+   assert!(diagnostics.iter().any(|d|matches!(d.code,
+    "MoveWhileBorrowed"|"AssignWhileBorrowed")),
+    "{diagnostics:?}");
+  }
+ }
+ #[test]
+ fn transitive_borrow_aliases_keep_the_original_root_live(){
+  let source=r#"
+   fn main(){
+    let value:String="hello";
+    let first=&value;
+    let second=first;
+    let taken=value;
+   }
+  "#;
+  assert!(check(&parse(source).unwrap()).iter().any(|d|
+   d.code=="MoveWhileBorrowed"));
+ }
+ #[test]
+ fn finished_inner_borrow_scope_no_longer_blocks_owner_move(){
+  let source=r#"
+   fn main(){
+    let value:String="hello";
+    {let r=&value;}
+    let taken=value;
+   }
+  "#;
+  assert!(!check(&parse(source).unwrap()).iter().any(|d|
+   d.code=="MoveWhileBorrowed"));
+ }
+ #[test]
+ fn conditional_borrow_sources_are_conservatively_unioned(){
+  let source=r#"
+   fn main(flag:bool){
+    let left:String="left";
+    let right:String="right";
+    let borrowed=&left;
+    if flag{borrowed=&right;}
+    let taken=right;
+   }
+  "#;
+  assert!(check(&parse(source).unwrap()).iter().any(|d|
+   d.code=="MoveWhileBorrowed"),
+   "a possible borrowed root must not disappear at an if-join");
+ }
+ #[test]
+ fn returning_arm_cannot_poison_live_branch_ownership(){
+  let source=r#"
+   fn main(flag:bool){
+    let value:String="hello";
+    if flag{
+     print(value);
+     return;
+    }
+    print(value);
+   }
+  "#;
+  assert!(!check(&parse(source).unwrap()).iter().any(|d|
+   d.code=="UseAfterMove"),
+   "an early-return branch must not poison its live sibling");
+ }
+ #[test]
+ fn unreachable_statements_after_return_break_continue_are_not_scanned(){
+  for source in [
+   r#"fn main(){let value:String="hello";return;print(value);print(value);}"#,
+   r#"fn main(){let value:String="hello";while true{break;print(value);print(value);}}"#,
+   r#"fn main(){let value:String="hello";while true{continue;print(value);print(value);}}"#,
+  ]{
+   assert!(!check(&parse(source).unwrap()).iter().any(|d|
+    d.code=="UseAfterMove"),"{source}");
+  }
+ }
+ #[test]
+ fn break_and_continue_moves_propagate_to_loop_successor(){
+  for source in [
+   r#"fn main(){let value:String="hello";while true{print(value);break;}print(value);}"#,
+   r#"fn main(){let value:String="hello";while true{print(value);continue;}print(value);}"#,
+   r#"fn main(flag:bool){let value:String="hello";while true{
+       if flag{print(value);break;}else{continue;}
+      }print(value);}"#,
+   r#"fn main(){let value:String="hello";while true{
+       while true{print(value);break;}break;
+      }print(value);}"#,
+  ]{
+   assert!(check(&parse(source).unwrap()).iter().any(|d|
+    d.code=="UseAfterMove"),"{source}");
+  }
+ }
+ #[test]
+ fn returning_exhaustive_match_arm_does_not_poison_following_path(){
+  let source=r#"
+   fn main(flag:bool){
+    let value:String="hello";
+    match flag{
+     true=>{print(value);return;},
+     false=>{}
+    }
+    print(value);
+   }
+  "#;
+  assert!(!check(&parse(source).unwrap()).iter().any(|d|
+   d.code=="UseAfterMove"));
+ }
+ #[test]
+ fn match_branches_propagate_ownership_moves(){
+  let ast=parse("fn main(flag:bool) { let value:String = \"hello\"; match flag { true => { print(value); }, false => { let taken = value; } } print(value); }").unwrap();
+  assert!(check(&ast).iter().any(|d|d.code=="UseAfterMove"));
+ }
+ #[test]
+ fn use_after_move(){
+  let ast=parse("fn main() { let a:String = \"abc\"; let b = a; print(a); }").unwrap();
+  assert!(check(&ast).iter().any(|error|error.code=="UseAfterMove"));
+ }
+ #[test]
+ fn rejects_temporaries_and_actor_state_captured_during_await(){
+  let borrowed=parse("async fn main() { let a:String=\"abc\"; await write(&a); }").unwrap();
+  assert!(check(&borrowed).iter().any(|e|e.code=="BorrowIntoAwait"));
+  let state=parse("async fn main() { await update(state.count); }").unwrap();
+  assert!(check(&state).iter().any(|e|e.code=="ActorStateAcrossSuspend"));
+ }
+ #[test]
+ fn borrow_across_await(){
+  let ast=parse("async fn main() { let a:String = \"abc\"; let r = &a; await other(); }").unwrap();
+  assert!(check(&ast).iter().any(|error|error.code=="BorrowAcrossSuspend"));
+ }
+}

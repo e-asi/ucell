@@ -1,0 +1,13 @@
+module examples.tagged_option;
+
+fn available(flag:bool) -> Option<i64> {
+    if flag {
+        return Some(8);
+    } else {
+        return None();
+    }
+}
+fn main() -> Option<i64> {
+    let value:i64 = available(true)?;
+    return Some(value + 1);
+}

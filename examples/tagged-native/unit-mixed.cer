@@ -1,0 +1,32 @@
+module examples.tagged_unit_mixed;
+
+// Source-only example of the private, synchronous mixed native ABI.
+// A single LLVM image may contain unit, scalar and shallow tagged
+// functions without encoding unit as an integer or allocating an SSA
+// result register for a void call.
+
+fn inspect(value:Result<i64,bool>) {
+    match value {
+        Ok(n) => { return; },
+        Err(reason) => { return; }
+    }
+}
+
+fn arithmetic(base:i64) -> i64 {
+    return base + 5;
+}
+
+fn no_result() {
+    let count:i64 = 1;
+    if count > 0 {
+        return;
+    }
+}
+
+fn main() -> Result<i64,bool> {
+    let current:Result<i64,bool> = Ok(arithmetic(7));
+    inspect(current);
+    no_result();
+    let number:i64 = current?;
+    return Ok(number);
+}

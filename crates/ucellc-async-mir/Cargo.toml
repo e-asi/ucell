@@ -1,0 +1,10 @@
+[package]
+name = "ucellc-async-mir"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ucellc-parser = { path = "../ucellc-parser" }
+ucellc-continuation = { path = "../ucellc-continuation" }
+sha2 = "0.10"

@@ -1,0 +1,1041 @@
+//! ucellc scalar LLVM AOT plus experimental native Actor and async codegen commands.
+//! Scalar build/emit-llvm remain separate from GuestV1/GuestAsyncV1 generation.
+use std::env;
+use std::fs;
+use std::path::{Path,PathBuf};
+use std::io::Write;
+use std::process::{self,Command};
+use ucellc_hir::check;
+use ucellc_parser::parse;
+use ucellc_llvm::emit_ir;
+
+fn usage()->String{
+ "Usage:
+  ucellc check-project ROOT_DIR ENTRY_MODULE
+  ucellc emit-project-llvm ROOT_DIR ENTRY_MODULE OUTPUT.ll
+  ucellc build-project ROOT_DIR ENTRY_MODULE OUTPUT
+  ucellc check input.cer
+  ucellc tokens input.cer
+  ucellc emit-llvm input.cer [output.ll]
+  ucellc emit-mir input.cer
+  ucellc emit-async input.cer
+  ucellc emit-async-mir input.cer
+  ucellc emit-async-llvm input.cer FN_OR_ACTOR_HANDLER OUTPUT.ll
+  ucellc build input.cer [output]
+  ucellc run input.cer
+  ucellc actor-type-contract input.cer ACTOR VERSION OUT_DIR
+  ucellc actor-stackless-llvm-generate input.cer ACTOR VERSION OUT_DIR
+  ucellc actor-stackless-llvm-build input.cer ACTOR VERSION OUT_DIR
+  ucellc actor-nested-llvm-generate input.cer ACTOR VERSION OUT_DIR
+  ucellc actor-nested-llvm-build input.cer ACTOR VERSION OUT_DIR
+  ucellc actor-generate input.cer ACTOR VERSION OUT_DIR
+  ucellc actor-build input.cer ACTOR VERSION OUT_DIR
+  ucellc actor-llvm-generate input.cer ACTOR VERSION OUT_DIR
+  ucellc actor-llvm-build input.cer ACTOR VERSION OUT_DIR
+  ucellc actor-hybrid-llvm-generate input.cer ACTOR VERSION OUT_DIR
+  ucellc actor-hybrid-llvm-build input.cer ACTOR VERSION OUT_DIR
+  ucellc async-generate input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
+  ucellc async-build input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
+  ucellc async-direct-generate input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
+  ucellc async-direct-build input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
+  ucellc async-llvm-generate input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
+  ucellc async-llvm-build input.cer FN_OR_ACTOR_HANDLER VERSION OUT_DIR
+  ucellc actor-async-llvm-generate input.cer ACTOR.HANDLER VERSION OUT_DIR
+  ucellc actor-async-llvm-build input.cer ACTOR.HANDLER VERSION OUT_DIR
+  ucellc actor-arb-sign INPUT.cer ACTOR VERSION PROFILE PROJECT_DIR NATIVE_FILE TARGET KEY_ID PRIVATE_KEY_FILE COUNTER OUTPUT.arb
+    PROFILE = sync | hybrid | stackless | async:HANDLER
+  ucellc actor-check-upgrade OLD.cer NEW.cer ACTOR FROM_VERSION TO_VERSION
+
+Build requires clang on PATH. The LLVM async core supports a restricted i64/u64/bool profile; it is not yet a Guest ABI library."
+ .into()
+}
+fn program(path:&Path)->Result<ucellc_parser::Program,String>{
+ let source=fs::read_to_string(path).map_err(|e|format!("{}: {e}",path.display()))?;
+ let parsed=parse(&source).map_err(|errors|errors.iter().map(|e|
+  format!("{}..{}: {}",e.span.start,e.span.end,e.message))
+  .collect::<Vec<_>>().join("\n"))?;
+ // Monomorphize reachable scalar generic calls BEFORE HIR, effects
+ // analysis and the MIR/LLVM compiler. Each specialization retains
+ // concrete signatures, so no generic ABI leaks into native calls.
+ if !parsed.imports.is_empty(){
+  return Err("this source imports modules: use check-project / build-project / emit-project-llvm with ROOT_DIR and ENTRY_MODULE".into());
+ }
+ let ast=ucellc_mir::monomorphize::specialize(&parsed)
+  .map_err(|error|format!("generic specialization: {}",error.0))?;
+ let mut diagnostics:Vec<String>=check(&ast).into_iter()
+  .map(|d|format!("{}: {}",d.code,d.message)).collect();
+ diagnostics.extend(ucellc_effects::check(&ast).into_iter()
+  .map(|d|format!("{}: {}",d.code,d.message)));
+ diagnostics.extend(ucellc_ownership::check(&ast).into_iter()
+  .map(|d|format!("{}: {}",d.code,d.message)));
+ if !diagnostics.is_empty(){
+  return Err(diagnostics.join("\n"));
+ }
+ Ok(ast)
+}
+/// Offline multi-file import/link. Every source is confined to
+/// ROOT_DIR; linker enforces module DAG, exact declaration, public
+/// cross-module symbols and deterministic native link names.
+fn project_program(root:&Path,entry:&str)->Result<ucellc_parser::Program,String>{
+ let linked=ucellc_project::load(root,entry)
+  .map_err(|e|format!("module import/link: {}",e.0))?;
+ let ast=ucellc_mir::monomorphize::specialize(&linked)
+  .map_err(|e|format!("generic specialization: {}",e.0))?;
+ let mut errors=ucellc_hir::check(&ast).into_iter()
+  .map(|d|format!("{}: {}",d.code,d.message))
+  .collect::<Vec<_>>();
+ errors.extend(ucellc_effects::check(&ast).into_iter()
+  .map(|d|format!("{}: {}",d.code,d.message)));
+ errors.extend(ucellc_ownership::check(&ast).into_iter()
+  .map(|d|format!("{}: {}",d.code,d.message)));
+ if errors.is_empty(){Ok(ast)}else{Err(errors.join("\n"))}
+}
+fn output_path(input:&Path,explicit:Option<&String>,extension:&str)->PathBuf{
+ explicit.map(PathBuf::from).unwrap_or_else(||input.with_extension(extension))
+}
+fn build(input:&Path,output:&Path)->Result<(),String>{
+ let ast=program(input)?;
+ let ir=emit_ir(&ast).map_err(|e|e.0)?;
+ let ll=output.with_extension("ll");
+ fs::write(&ll,ir).map_err(|e|e.to_string())?;
+ let status=Command::new("clang")
+  .arg("-x").arg("ir").arg("-O2")
+  .arg(&ll).arg("-o").arg(output)
+  .status().map_err(|e|format!("clang not installed or failed to launch: {e}"))?;
+ if !status.success(){return Err(format!("clang exited with {status}"));}
+ println!("compiled {}",output.display());
+ Ok(())
+}
+/// Export metadata for recursive Actor fields and typed messages.
+/// This does NOT build Handler code or claim the current scalar-only
+/// GuestV1 body compiler accepts recursive state/arguments.
+/// Generate a single native GuestV1 cdylib project. Recursive
+/// Handler IR is linked through a pointer-only C bridge. Each Handler
+/// stages reply and all updated state fields for type-checked commit.
+/// Emit one independently typechecked, native *resumable* SSA
+/// machine per Actor Handler. The generated .ll files have the stable
+/// pointer-only (frame, fuel) C ABI but require CodeImage-owned frame
+/// initialization and a trusted release loader before execution.
+fn stackless_artifacts(
+ ast:&ucellc_parser::Program,actor:&str,version:u32
+)->Result<(ucellc_actor::nested_contract::ActorTypeContract,
+ Vec<(String,Vec<u8>)>),String>{
+ let (contract,functions)=ucellc_actor::nested_guest_llvm::lower_actor_plan(
+  ast,actor,version
+ ).map_err(|e|e.0)?;
+ let mut files=Vec::<(String,Vec<u8>)>::new();
+ let mut manifest=format!(
+  "profile=recursive-actor-stackless-native-v1\nactor={actor}\nversion={version}\n   type_id={}\nframe_abi=ptr_frame_ptr_u32_fuel\n   frame_magic=UCELLS01\nframe_header_bytes=96\n   codeimage=must_pin_original_signed_release\n",
+  contract.actor_type_id
+ );
+ for handler in &contract.handlers{
+  let name=format!("__ucell_actor_{}_{}",actor,handler.name);
+  let function=functions.iter().find(|f|f.name==name)
+   .ok_or_else(||format!("missing recursive Actor Handler native MIR: {name}"))?;
+  let native=ucellc_llvm::nested_resume_llvm::emit_function(function)
+   .map_err(|e|e.0)?;
+  let fingerprint=native.layout.fingerprint.iter()
+   .map(|b|format!("{b:02x}")).collect::<String>();
+  manifest.push_str(&format!(
+   "\nhandler={}\nname={}\nentry={}\nentry_pc={}\n    step_count={}\nframe_bytes={}\nframe_fingerprint={}\n",
+   handler.id,handler.name,native.entry_symbol,native.entry_pc,
+   native.step_count,native.layout.size,fingerprint
+  ));
+  for (i,slot) in native.layout.registers.iter().enumerate(){
+   manifest.push_str(&format!(
+    "reg.{i}=offset:{},type:{:?}\n",slot.offset,slot.kind
+   ));
+  }
+  if let Some(slot)=&native.layout.output_reply{
+   manifest.push_str(&format!(
+    "reply=offset:{},type:{:?}\n",slot.offset,slot.kind
+   ));
+  }else{manifest.push_str("reply=unit\n");}
+  for (i,slot) in native.layout.output_state.iter().enumerate(){
+   manifest.push_str(&format!(
+    "state.{i}=id:{},offset:{},type:{:?}\n",
+    contract.state[i].id,slot.offset,slot.kind
+   ));
+  }
+  files.push((format!("handler-{}.ll",handler.id),
+   native.llvm_ir.into_bytes()));
+ }
+ let initial=contract.initial_state_bytes().map_err(|e|e.0)?;
+ let catalog=contract.catalog_bytes().map_err(|e|e.0)?;
+ let dir_hash=contract.directory_hash.iter().map(|b|
+  format!("{b:02x}")
+ ).collect::<String>();
+ files.push(("initial-state.bin".into(),initial));
+ files.push(("message-catalog.bin".into(),catalog));
+ files.push(("actor-type-directory.bin".into(),contract.directory.clone()));
+ files.push(("actor-type-directory.sha256".into(),dir_hash.into_bytes()));
+ files.push(("native-frame-layout.txt".into(),manifest.into_bytes()));
+ Ok((contract,files))
+}
+fn actor_stackless_llvm_project(
+ input:&Path,actor:&str,version:u32,output:&Path
+)->Result<(),String>{
+ let source=fs::read_to_string(input).map_err(|e|
+  format!("{}: {e}",input.display())
+ )?;
+ let ast=parse(&source).map_err(|errors|errors.iter().map(|e|
+  format!("{}..{}: {}",e.span.start,e.span.end,e.message)
+ ).collect::<Vec<_>>().join("\n"))?;
+ let (_contract,files)=stackless_artifacts(&ast,actor,version)?;
+ let parent=output.parent().filter(|p|!p.as_os_str().is_empty())
+  .unwrap_or(Path::new("."));
+ fs::create_dir_all(parent).map_err(|e|e.to_string())?;
+ fs::create_dir(output).map_err(|e|format!(
+  "new Actor stackless output directory {}: {e}",output.display()
+ ))?;
+ for (filename,bytes) in files{
+  fs::write(output.join(&filename),bytes).map_err(|e|format!(
+   "write {}: {e}",output.join(&filename).display()
+  ))?;
+ }
+ println!("generated {actor} v{version} recursive stackless LLVM artifacts in {} (SRC only)",
+  output.display());
+ Ok(())
+}
+/// Compile the generated, verified LLVM Handler modules into ONE
+/// dynamic library. The build never embeds runtime state or signing
+/// secrets and never reuses an already existing publication directory.
+///
+/// A shared object here is only a compiler artifact: the signed release
+/// loader still authenticates the binary and the exact frame manifest.
+fn collect_stackless_units(output:&Path)->Result<Vec<(u32,PathBuf)>,String>{
+ let mut units=Vec::new();
+ for entry in fs::read_dir(output).map_err(|e|
+  format!("read stackless build directory: {e}")
+ )?{
+  let entry=entry.map_err(|e|e.to_string())?;
+  let path=entry.path();
+  let basename=path.file_name().and_then(|s|s.to_str())
+   .ok_or("non-UTF8 generated LLVM filename")?;
+  if basename.starts_with("handler-")&&basename.ends_with(".ll"){
+   let id=basename.strip_prefix("handler-")
+    .and_then(|s|s.strip_suffix(".ll"))
+    .ok_or("invalid generated LLVM Handler name")?;
+   if id.is_empty()||!id.bytes().all(|b|b.is_ascii_digit()){
+    return Err(format!("invalid generated Handler ID: {basename}"));
+   }
+   let id=id.parse::<u32>().map_err(|e|
+    format!("invalid Handler ID in {basename}: {e}"))?;
+   let meta=fs::symlink_metadata(&path).map_err(|e|e.to_string())?;
+   if !meta.is_file()||meta.file_type().is_symlink()||
+      meta.len()==0||meta.len()>8*1024*1024{
+    return Err(format!("invalid generated LLVM Handler file: {basename}"));
+   }
+   units.push((id,path));
+  }
+ }
+ units.sort_unstable_by_key(|unit|unit.0);
+ if units.is_empty(){return Err("stackless library has no Handler IR".into());}
+ if units.windows(2).any(|pair|pair[0].0==pair[1].0){
+  return Err("duplicate Handler ID in stackless compilation".into());
+ }
+ Ok(units)
+}
+fn build_stackless_library(output:&Path)->Result<PathBuf,String>{
+ let units=collect_stackless_units(output)?;
+ let extension=std::env::consts::DLL_EXTENSION;
+ let library=output.join(format!("actor-stackless.{extension}"));
+ let mut command=Command::new("clang");
+ command.arg("-shared").arg("-O2");
+ if !cfg!(target_os="windows"){command.arg("-fPIC");}
+ for (_,unit) in &units{command.arg("-x").arg("ir").arg(unit);}
+ command.arg("-o").arg(&library);
+ let status=command.status().map_err(|e|
+  format!("cannot run clang to build Actor stackless image: {e}")
+ )?;
+ if !status.success(){
+  // Never leave a misleading candidate for publication.
+  let _=fs::remove_file(&library);
+  return Err(format!("stackless Actor clang/link failed: {status}"));
+ }
+ let metadata=fs::metadata(&library).map_err(|e|e.to_string())?;
+ if !metadata.is_file()||metadata.len()==0{
+  return Err("clang produced no native Actor dynamic library".into());
+ }
+ println!("built {} Handler(s) into {}",units.len(),library.display());
+ Ok(library)
+}
+fn actor_nested_llvm_project(
+ input:&Path,actor:&str,version:u32,output:&Path
+)->Result<(),String>{
+ let source=fs::read_to_string(input).map_err(|e|format!("{}: {e}",input.display()))?;
+ let ast=parse(&source).map_err(|errors|errors.iter().map(|e|
+  format!("{}..{}: {}",e.span.start,e.span.end,e.message)
+ ).collect::<Vec<_>>().join("\n"))?;
+ let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+  .canonicalize().map_err(|e|format!("ucell workspace root: {e}"))?;
+ let generated=ucellc_actor::nested_guest_llvm::generate(
+  &ast,actor,version,&root
+ ).map_err(|e|e.0)?;
+ // Reserve a fresh publication directory; never overwrite an older
+ // code-image's schema/catalog/LLVM sources in place.
+ let parent=output.parent().filter(|p|!p.as_os_str().is_empty())
+  .unwrap_or(Path::new("."));
+ fs::create_dir_all(parent).map_err(|e|e.to_string())?;
+ fs::create_dir(output).map_err(|e|format!(
+  "new recursive Actor project directory {}: {e}",output.display()
+ ))?;
+ fs::create_dir(output.join("src")).map_err(|e|e.to_string())?;
+ let hash=generated.directory_hash.iter().map(|byte|
+  format!("{byte:02x}")
+ ).collect::<String>();
+ let files=[
+  ("Cargo.toml",generated.generated.cargo_toml.as_bytes()),
+  ("src/lib.rs",generated.generated.source.as_bytes()),
+  ("build.rs",generated.build_script.as_bytes()),
+  ("actor.ll",generated.llvm_ir.as_bytes()),
+  ("initial-state.bin",generated.generated.initial_state.as_slice()),
+  ("message-catalog.bin",generated.generated.message_catalog.as_slice()),
+  ("state-schema.txt",generated.generated.schema_description.as_bytes()),
+  ("actor-type-directory.bin",generated.directory.as_slice()),
+  ("actor-type-directory.sha256",hash.as_bytes()),
+ ];
+ for (name,bytes) in files{
+  fs::write(output.join(name),bytes)
+   .map_err(|e|format!("write {}: {e}",output.join(name).display()))?;
+ }
+ println!("generated recursive native transactional Actor {actor} v{version} in {}",
+  output.display());
+ Ok(())
+}
+fn actor_type_contract(
+ input:&Path,actor:&str,version:u32,output:&Path
+)->Result<(),String>{
+ let source=fs::read_to_string(input)
+  .map_err(|e|format!("{}: {e}",input.display()))?;
+ let ast=parse(&source).map_err(|errors|errors.iter().map(|e|
+  format!("{}..{}: {}",e.span.start,e.span.end,e.message)
+ ).collect::<Vec<_>>().join("\n"))?;
+ if !ast.imports.is_empty(){
+  return Err("Actor type contract does not resolve imports; use a linked source".into());
+ }
+ let contract=ucellc_actor::nested_contract::ActorTypeContract::compile(
+  &ast,actor,version
+ ).map_err(|e|e.0)?;
+ // Compute the complete byte artifacts BEFORE creating any output.
+ let initial=contract.initial_state_bytes().map_err(|e|e.0)?;
+ let catalog=contract.catalog_bytes().map_err(|e|e.0)?;
+ let directory=contract.directory;
+ let checksum=contract.directory_hash.iter().map(|byte|
+  format!("{byte:02x}")
+ ).collect::<String>();
+ // Never overwrite a previously published version directory: doing
+ // so could mix old message catalogs with new recursive type metadata.
+ // Reserve the destination exclusively after preparing all artifacts.
+ let parent=output.parent().filter(|p|!p.as_os_str().is_empty())
+  .unwrap_or(Path::new("."));
+ fs::create_dir_all(parent).map_err(|e|e.to_string())?;
+ fs::create_dir(output).map_err(|e|
+  format!("new Actor type-contract output directory {}: {e}",
+   output.display())
+ )?;
+ for (filename,contents) in [
+  ("initial-state.bin",initial.as_slice()),
+  ("message-catalog.bin",catalog.as_slice()),
+  ("actor-type-directory.bin",directory.as_slice()),
+  ("actor-type-directory.sha256",checksum.as_bytes()),
+ ]{
+  fs::write(output.join(filename),contents)
+   .map_err(|e|format!("{}: {e}",output.join(filename).display()))?;
+ }
+ println!("generated recursive Actor type contract {} v{} at {} (metadata only)",
+  actor,version,output.display());
+ Ok(())
+}
+fn actor_project(input:&Path,actor:&str,version:u32,output:&Path)->Result<(),String>{
+ let ast=program(input)?;
+ let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize()
+  .map_err(|e|format!("ucell workspace root: {e}"))?;
+ let generated=ucellc_actor::generate(&ast,actor,version,&root)
+  .map_err(|e|e.0)?;
+ fs::create_dir_all(output.join("src")).map_err(|e|e.to_string())?;
+ fs::write(output.join("Cargo.toml"),generated.cargo_toml)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("src/lib.rs"),generated.source)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("initial-state.bin"),generated.initial_state)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("state-schema.txt"),generated.schema_description)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("message-catalog.bin"),generated.message_catalog)
+  .map_err(|e|e.to_string())?;
+ println!("generated {} guest ABI source for Actor {} v{}",
+  output.display(),actor,version);
+ Ok(())
+}
+/// Generate both the canonical GuestV1 Rust shim and native LLVM
+/// handler machine code. All object files join the SAME cdylib;
+/// CodeImage cannot unload one without the other.
+fn actor_llvm_project(
+ input:&Path,actor:&str,version:u32,output:&Path
+)->Result<(),String>{
+ let ast=program(input)?;
+ let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize()
+  .map_err(|e|format!("ucell workspace root: {e}"))?;
+ let generated=ucellc_actor::llvm_guest::generate(&ast,actor,version,&root)
+  .map_err(|error|error.0)?;
+ fs::create_dir_all(output.join("src")).map_err(|e|e.to_string())?;
+ fs::write(output.join("Cargo.toml"),generated.generated.cargo_toml)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("src/lib.rs"),generated.generated.source)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("actor.ll"),generated.llvm_ir)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("build.rs"),generated.build_script)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("initial-state.bin"),generated.generated.initial_state)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("state-schema.txt"),generated.generated.schema_description)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("message-catalog.bin"),generated.generated.message_catalog)
+  .map_err(|e|e.to_string())?;
+ println!("generated LLVM-native Actor {} v{} in {}",
+  actor,version,output.display());
+ Ok(())
+}
+fn async_project(input:&Path,qualified:&str,version:u32,output:&Path,direct:bool)->Result<(),String>{
+ let source=fs::read_to_string(input).map_err(|e|format!("{}: {e}",input.display()))?;
+ let ast=program(input)?;
+ let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize()
+  .map_err(|e|format!("ucell workspace root: {e}"))?;
+ let generated=if direct{
+  ucellc_native_async::generate_direct(&ast,qualified,version,&root)
+ }else{
+  ucellc_native_async::generate(&ast,&source,qualified,version,&root)
+ }.map_err(|e|e.0)?;
+ fs::create_dir_all(output.join("src")).map_err(|e|e.to_string())?;
+ fs::write(output.join("Cargo.toml"),generated.cargo_toml)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("src/lib.rs"),generated.source)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("async-schema.txt"),generated.description)
+  .map_err(|e|e.to_string())?;
+ println!("generated async native guest {} v{} in {}",
+  qualified,version,output.display());
+ Ok(())
+}
+/// Emit a complete experimental native GuestAsyncV1 cdylib project: direct
+/// LLVM native execution core, C ABI Rust bridge and clang link script.
+fn llvm_guest_project(input:&Path,qualified:&str,version:u32,output:&Path)->Result<(),String>{
+ let ast=program(input)?;
+ let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize()
+  .map_err(|e|format!("ucell workspace root: {e}"))?;
+ let project=ucellc_native_async::generate_llvm_guest(&ast,qualified,version,&root)
+  .map_err(|e|e.0)?;
+ fs::create_dir_all(output.join("src")).map_err(|e|e.to_string())?;
+ fs::write(output.join("Cargo.toml"),project.generated.cargo_toml)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("src/lib.rs"),project.generated.source)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("build.rs"),project.build_script)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("machine.ll"),project.llvm_ir)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("async-schema.txt"),project.generated.description)
+  .map_err(|e|e.to_string())?;
+ println!("generated direct LLVM asynchronous Guest project: {}",output.display());
+ Ok(())
+}
+/// Generate the stable read-only Actor state snapshot contract AND
+/// native LLVM GuestAsyncV1 machine. No native Actor state pointer crosses
+/// the await; the Host must pin the specific signed CodeImage through
+/// every continuation and pending reply.
+/// One signed CodeImage with both GuestV1 and GuestAsyncV1 entry
+/// points, a sync Actor LLVM core and one native async Handler core.
+fn actor_hybrid_llvm_project(
+ input:&Path,actor:&str,version:u32,output:&Path
+)->Result<(),String>{
+ let ast=program(input)?;
+ let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize()
+  .map_err(|e|format!("ucell workspace root: {e}"))?;
+ let generated=ucellc_actor::hybrid_llvm::generate(&ast,actor,version,&root)
+  .map_err(|e|e.0)?;
+ fs::create_dir_all(output.join("src")).map_err(|e|e.to_string())?;
+ fs::write(output.join("Cargo.toml"),generated.generated.cargo_toml)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("src/lib.rs"),generated.generated.source)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("actor.ll"),generated.actor_llvm)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("machine.ll"),generated.async_llvm)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("build.rs"),generated.build_script)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("initial-state.bin"),generated.generated.initial_state)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("state-schema.txt"),generated.generated.schema_description)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("message-catalog.bin"),generated.generated.message_catalog)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("actor-async-contract.bin"),generated.async_contract)
+  .map_err(|e|e.to_string())?;
+ if let Some(bytes)=generated.async_patch_directory{
+  // Only a verified, signed ARB metadata entry authorizes CAS at Host:
+  // metadata/actor-async-patches.bin
+  fs::write(output.join("actor-async-patches.bin"),bytes)
+   .map_err(|e|e.to_string())?;
+ }
+ println!("generated hybrid LLVM Actor with one async Handler in {}",
+  output.display());
+ Ok(())
+}
+fn actor_async_llvm_project(
+ input:&Path,qualified:&str,version:u32,output:&Path
+)->Result<(),String>{
+ let (actor,handler)=qualified.split_once('.').ok_or_else(||
+  "Actor async LLVM entry must be ACTOR.HANDLER".to_string()
+ )?;
+ let ast=program(input)?;
+ let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize()
+  .map_err(|e|format!("ucell workspace root: {e}"))?;
+ let project=ucellc_native_async::actor_llvm::generate(
+  &ast,actor,handler,version,&root
+ ).map_err(|error|error.0)?;
+ fs::create_dir_all(output.join("src")).map_err(|e|e.to_string())?;
+ fs::write(output.join("Cargo.toml"),project.guest.generated.cargo_toml)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("src/lib.rs"),project.guest.generated.source)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("build.rs"),project.guest.build_script)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("machine.ll"),project.guest.llvm_ir)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("async-schema.txt"),project.guest.generated.description)
+  .map_err(|e|e.to_string())?;
+ fs::write(output.join("actor-async-contract.bin"),project.contract_bytes)
+  .map_err(|e|e.to_string())?;
+ if let Some(bytes)=project.state_patch_bytes{
+  // The ARB packager MUST include these exact canonical bytes as
+  // metadata/actor-async-patch.bin in the signed release entry set.
+  // A generated sidecar by itself NEVER authorizes state mutation.
+  fs::write(output.join("actor-async-patch.bin"),bytes)
+   .map_err(|e|e.to_string())?;
+ }
+ println!("generated native LLVM Actor async snapshot: {}",
+  output.display());
+ Ok(())
+}
+/// Sign a compiler-generated project and its native binary as ONE
+/// complete ARB including the exact verified async Handler directory
+/// and optional conditional/multi-handler Actor state patches.
+/// Never read signing keys from the generated project or print them.
+fn actor_arb_sign(args:&[String])->Result<(),String>{
+ if args.len()!=13{return Err(usage());}
+ // Stackless recursive Actor lowering has its own type/profile checks.
+ // Do not route it through the scalar-only HIR/ownership checker:
+ // signing must recompute exactly the same artifacts as generation.
+ let ast=if args[5]=="stackless"{
+  let path=Path::new(&args[2]);
+  let source=fs::read_to_string(path)
+   .map_err(|e|format!("{}: {e}",path.display()))?;
+  let parsed=parse(&source).map_err(|errors|errors.iter().map(|e|
+   format!("{}..{}: {}",e.span.start,e.span.end,e.message)
+  ).collect::<Vec<_>>().join("\n"))?;
+  if !parsed.imports.is_empty(){
+   return Err("stackless Actor signing requires a linked source without imports".into());
+  }
+  parsed
+ }else{program(Path::new(&args[2]))?};
+ let actor=&args[3];
+ let version=args[4].parse::<u32>().map_err(|e|e.to_string())?;
+ if version==0{return Err("Actor version must be positive".into());}
+ let root=Path::new(env!("CARGO_MANIFEST_DIR"))
+  .join("../..").canonicalize().map_err(|e|e.to_string())?;
+ // Recompute the authoritative compiler metadata from EXACT source,
+ // not from potentially stale or swapped generated sidecars.
+ let (schema,expected)=match args[5].as_str(){
+  "sync"=>{
+   let result=ucellc_actor::llvm_guest::generate(
+    &ast,actor,version,&root
+   ).map_err(|e|e.0)?;
+   let expected=ucellc_packager::ExpectedGeneratedMetadata{
+    message_catalog:Some(result.generated.message_catalog),
+    initial_state:Some(result.generated.initial_state),
+    ..Default::default()
+   };
+   (result.generated.schema,expected)
+  }
+  "stackless"=>{
+   let (contract,files)=stackless_artifacts(&ast,actor,version)?;
+   let file=|name:&str|->Result<Vec<u8>,String>{
+    files.iter().find(|(path,_)|path==name)
+     .map(|(_,bytes)|bytes.clone())
+     .ok_or_else(||format!("missing regenerated stackless artifact {name}"))
+   };
+   let expected=ucellc_packager::ExpectedGeneratedMetadata{
+    message_catalog:Some(file("message-catalog.bin")?),
+    initial_state:Some(file("initial-state.bin")?),
+    actor_directory:Some(file("actor-type-directory.bin")?),
+    actor_directory_hash:Some(file("actor-type-directory.sha256")?),
+    native_frame_layout:Some(file("native-frame-layout.txt")?),
+    ..Default::default()
+   };
+   (contract.state_schema,expected)
+  }
+  "hybrid"=>{
+   let result=ucellc_actor::hybrid_llvm::generate(
+    &ast,actor,version,&root
+   ).map_err(|e|e.0)?;
+   let expected=ucellc_packager::ExpectedGeneratedMetadata{
+    message_catalog:Some(result.generated.message_catalog),
+    initial_state:Some(result.generated.initial_state),
+    async_contract:Some(result.async_contract),
+    async_patches:result.async_patch_directory,
+    ..Default::default()
+   };
+   (result.generated.schema,expected)
+  }
+  profile if profile.starts_with("async:")=>{
+   let handler=profile.strip_prefix("async:").unwrap();
+   if handler.is_empty(){return Err("missing async Handler".into());}
+   let result=ucellc_native_async::actor_llvm::generate(
+    &ast,actor,handler,version,&root
+   ).map_err(|e|e.0)?;
+   let expected=ucellc_packager::ExpectedGeneratedMetadata{
+    async_contract:Some(result.contract_bytes),
+    async_patch:result.state_patch_bytes,
+    ..Default::default()
+   };
+   (result.contract.schema,expected)
+  }
+  _=>return Err("profile must be sync, hybrid, stackless or async:HANDLER".into())
+ };
+ let project=Path::new(&args[6]);
+ let native=Path::new(&args[7]);
+ let key_path=Path::new(&args[10]);
+ let key_meta=fs::symlink_metadata(key_path).map_err(|e|e.to_string())?;
+ if !key_meta.is_file()||key_meta.file_type().is_symlink(){
+  return Err("signing key must be a regular non-symlink file".into());
+ }
+ if key_meta.len()!=32{
+  return Err("signing key file must contain exactly 32 raw secret bytes".into());
+ }
+ #[cfg(unix)]
+ {
+  use std::os::unix::fs::PermissionsExt;
+  if key_meta.permissions().mode()&0o077!=0{
+   return Err("signing key file must not grant group/other access".into());
+  }
+ }
+ let project_root=project.canonicalize().map_err(|e|e.to_string())?;
+ let key_absolute=key_path.canonicalize().map_err(|e|e.to_string())?;
+ if key_absolute.starts_with(&project_root){
+  return Err("signing key cannot reside in generated project".into());
+ }
+ let secret=fs::read(key_path).map_err(|e|e.to_string())?;
+ let seed:[u8;32]=secret.as_slice().try_into().map_err(|_|
+  "signing key file changed during read"
+ )?;
+ let signer=ed25519_dalek::SigningKey::from_bytes(&seed);
+ let counter=args[11].parse::<u64>().map_err(|e|e.to_string())?;
+ let native_name=native.file_name().and_then(|s|s.to_str())
+  .ok_or("native binary needs UTF-8 file name")?;
+ let artifacts=ucellc_packager::NativeActorArtifacts{
+  root:project_root,
+  native_file:native.to_path_buf(),
+  module_path:format!("native/{native_name}"),
+  schema,manifest:if args[5]=="stackless"{
+   format!("actor={actor}\nversion={version}\nprofile=stackless\n").into_bytes()
+  }else{
+   format!(
+    "actor={actor}\\nversion={version}\\nprofile={}\\n",args[5]
+   ).into_bytes()
+  },
+  target:args[8].clone()
+ };
+ let bundle=artifacts.sign_with_expected(&expected,&signer,&args[9],counter)
+  .map_err(|e|format!("signed ARB packaging: {e:?}"))?;
+ // Never overwrite an already published signed release. Keep all
+ // source errors before writing, then sync the immutable result.
+ let output=Path::new(&args[12]);
+ let mut file=fs::OpenOptions::new().write(true).create_new(true)
+  .open(output).map_err(|e|format!("new ARB output: {e}"))?;
+ file.write_all(&bundle).and_then(|_|file.sync_all())
+  .map_err(|e|format!("write signed ARB: {e}"))?;
+ #[cfg(unix)]
+ if let Some(parent)=output.parent(){
+  let dir=if parent.as_os_str().is_empty(){Path::new(".")}
+   else{parent};
+  fs::File::open(dir).and_then(|f|f.sync_all())
+   .map_err(|e|format!("sync ARB directory: {e}"))?;
+ }
+ println!("wrote signed native Actor ARB {}",output.display());
+ Ok(())
+}
+fn go()->Result<(),String>{
+ let args:Vec<String>=env::args().collect();
+ if args.len()<3 {return Err(usage());}
+ let op=args[1].as_str();
+ let input=Path::new(&args[2]);
+ match op{
+  "check-project"=>{
+   if args.len()!=4{return Err(usage());}
+   let ast=project_program(input,&args[3])?;
+   println!("project {}: {} linked functions passed source checks",
+    &args[3],ast.items.len());
+  }
+  "emit-project-llvm"|"build-project"=>{
+   if args.len()!=5{return Err(usage());}
+   let ast=project_program(input,&args[3])?;
+   let output=Path::new(&args[4]);
+   let ir=emit_ir(&ast).map_err(|e|e.0)?;
+   if op=="emit-project-llvm"{
+    fs::write(output,ir).map_err(|e|e.to_string())?;
+   }else{
+    let ll=output.with_extension("ll");
+    fs::write(&ll,ir).map_err(|e|e.to_string())?;
+    let status=Command::new("clang")
+     .arg("-x").arg("ir").arg("-O2")
+     .arg(&ll).arg("-o").arg(output)
+     .status().map_err(|e|format!("clang: {e}"))?;
+    if !status.success(){
+     return Err(format!("native project clang exit: {status}"));
+    }
+   }
+   println!("linked {} -> {}",&args[3],output.display());
+  }
+  "actor-stackless-llvm-generate"|"actor-stackless-llvm-build"=>{
+   if args.len()!=6{return Err(usage());}
+   let version=args[4].parse::<u32>().map_err(|e|e.to_string())?;
+   let out=Path::new(&args[5]);
+   actor_stackless_llvm_project(input,&args[3],version,out)?;
+   if op=="actor-stackless-llvm-build"{
+    build_stackless_library(out)?;
+   }
+  }
+  "actor-nested-llvm-generate"|"actor-nested-llvm-build"=>{
+   if args.len()!=6{return Err(usage());}
+   let version=args[4].parse::<u32>().map_err(|e|e.to_string())?;
+   let output=Path::new(&args[5]);
+   actor_nested_llvm_project(input,&args[3],version,output)?;
+   if op=="actor-nested-llvm-build"{
+    let status=Command::new("cargo").arg("build").arg("--release")
+     .arg("--manifest-path").arg(output.join("Cargo.toml"))
+     .status().map_err(|e|format!("cannot launch cargo: {e}"))?;
+    if !status.success(){
+     return Err(format!("recursive native Actor cargo build failed: {status}"));
+    }
+   }
+  }
+  "actor-type-contract"=>{
+   if args.len()!=6{return Err(usage());}
+   let version=args[4].parse::<u32>().map_err(|e|e.to_string())?;
+   actor_type_contract(input,&args[3],version,Path::new(&args[5]))?;
+  }
+  "actor-arb-sign"=>actor_arb_sign(&args)?,
+  "actor-check-upgrade"=>{
+   if args.len()!=7{return Err(usage());}
+   let previous=program(input)?;
+   let next=program(Path::new(&args[3]))?;
+   let from=args[5].parse::<u32>().map_err(|e|e.to_string())?;
+   let to=args[6].parse::<u32>().map_err(|e|e.to_string())?;
+   let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize()
+    .map_err(|e|e.to_string())?;
+   let result=ucellc_compat::check(&previous,&next,&args[4],from,to,&root)
+    .map_err(|errors|errors.into_iter()
+     .map(|e|format!("{}: {}",e.code,e.message))
+     .collect::<Vec<_>>().join("\n"))?;
+   println!("compatible upgrade {} -> {}",result.old_version,result.new_version);
+   for (id,name) in result.added_fields{println!("added field #{id}: {name}");}
+   for name in result.added_handlers{println!("added handler: {name}");}
+  }
+  "actor-hybrid-llvm-generate"|"actor-hybrid-llvm-build"=>{
+   if args.len()!=6{return Err(usage());}
+   let version=args[4].parse::<u32>().map_err(|e|e.to_string())?;
+   let output=Path::new(&args[5]);
+   actor_hybrid_llvm_project(input,&args[3],version,output)?;
+   if op=="actor-hybrid-llvm-build"{
+    let status=Command::new("cargo").arg("build").arg("--release")
+     .arg("--manifest-path").arg(output.join("Cargo.toml"))
+     .status().map_err(|e|format!("cannot launch cargo: {e}"))?;
+    if !status.success(){
+     return Err(format!("hybrid native Actor build failed: {status}"));
+    }
+   }
+  }
+  "actor-async-llvm-generate"|"actor-async-llvm-build"=>{
+   if args.len()!=6{return Err(usage());}
+   let version=args[4].parse::<u32>().map_err(|e|e.to_string())?;
+   let output=Path::new(&args[5]);
+   actor_async_llvm_project(input,&args[3],version,output)?;
+   if op=="actor-async-llvm-build"{
+    let status=Command::new("cargo").arg("build").arg("--release")
+     .arg("--manifest-path").arg(output.join("Cargo.toml"))
+     .status().map_err(|e|format!("cannot launch cargo: {e}"))?;
+    if !status.success(){
+     return Err(format!("native async Actor LLVM build failed: {status}"));
+    }
+   }
+  }
+  "async-llvm-generate"|"async-llvm-build"=>{
+   if args.len()!=6{return Err(usage());}
+   let version=args[4].parse::<u32>().map_err(|e|e.to_string())?;
+   let output=Path::new(&args[5]);
+   llvm_guest_project(input,&args[3],version,output)?;
+   if op=="async-llvm-build"{
+    let status=Command::new("cargo").arg("build").arg("--release")
+     .arg("--manifest-path").arg(output.join("Cargo.toml"))
+     .status().map_err(|e|format!("cannot launch cargo: {e}"))?;
+    if !status.success(){return Err(format!("LLVM native Guest build failed: {status}"));}
+    println!("LLVM native Guest built in {}/target/release",output.display());
+   }
+  }
+  "async-generate"|"async-build"|"async-direct-generate"|"async-direct-build"=>{
+   if args.len()!=6{return Err(usage());}
+   let version=args[4].parse::<u32>().map_err(|e|e.to_string())?;
+   let output=Path::new(&args[5]);
+   let direct=op.starts_with("async-direct-");
+   async_project(input,&args[3],version,output,direct)?;
+   if op=="async-build"||op=="async-direct-build"{
+    let status=Command::new("cargo").arg("build").arg("--release")
+     .arg("--manifest-path").arg(output.join("Cargo.toml"))
+     .status().map_err(|e|format!("cannot launch cargo: {e}"))?;
+    if !status.success(){return Err(format!("native async guest cargo failed: {status}"));}
+    println!("async native guest built in {}/target/release",output.display());
+   }
+  }
+  "actor-llvm-generate"|"actor-llvm-build"=>{
+   if args.len()!=6{return Err(usage());}
+   let version=args[4].parse::<u32>().map_err(|e|e.to_string())?;
+   let output=Path::new(&args[5]);
+   actor_llvm_project(input,&args[3],version,output)?;
+   if op=="actor-llvm-build"{
+    let status=Command::new("cargo").arg("build").arg("--release")
+     .arg("--manifest-path").arg(output.join("Cargo.toml"))
+     .status().map_err(|e|format!("cannot launch cargo: {e}"))?;
+    if !status.success(){
+     return Err(format!("LLVM native Actor build failed: {status}"));
+    }
+    println!("native Actor GuestV1 built in {}/target/release",
+     output.display());
+   }
+  }
+  "actor-generate"|"actor-build"=>{
+   if args.len()!=6{return Err(usage());}
+   let version=args[4].parse::<u32>().map_err(|e|e.to_string())?;
+   let output=Path::new(&args[5]);
+   actor_project(input,&args[3],version,output)?;
+   if op=="actor-build"{
+    let status=Command::new("cargo").arg("build").arg("--release")
+     .arg("--manifest-path").arg(output.join("Cargo.toml"))
+     .status().map_err(|e|format!("cannot launch cargo: {e}"))?;
+    if !status.success(){return Err(format!("guest cargo build failed: {status}"));}
+    println!("native guest built under {}/target/release",output.display());
+   }
+  }
+  "tokens"=>{
+   let src=fs::read_to_string(input).map_err(|e|e.to_string())?;
+   let tokens=ucellc_lexer::tokenize(&src).map_err(|diagnostics|
+    diagnostics.iter().map(|d|format!("{:?}: {}",d.span,d.message)).collect::<Vec<_>>().join("\n"))?;
+   for token in tokens{println!("{:?} @ {:?}",token.kind,token.span);}
+  }
+  "check"=>{
+   let ast=program(input)?;
+   println!("OK: {} items",ast.items.len());
+  }
+  "emit-async-llvm"=>{
+   if args.len()!=5{return Err(usage());}
+   let ast=program(input)?;
+   let (actor_name,function_name)=match args[3].split_once('.'){
+    Some((owner,name))=>(Some(owner),name),
+    None=>(None,args[3].as_str()),
+   };
+   let function=match actor_name{
+    Some(owner)=>ast.items.iter().find_map(|item|match item{
+     ucellc_parser::Item::Actor(a) if a.name==owner=>
+      a.handlers.iter().find(|f|f.name==function_name&&f.is_async),
+     _=>None,
+    }),
+    None=>ast.items.iter().find_map(|item|match item{
+     ucellc_parser::Item::Function(f) if f.name==function_name&&f.is_async=>Some(f),
+     _=>None,
+    }),
+   }.ok_or_else(||format!("unknown async function {}",args[3]))?;
+   let mir=ucellc_async_mir::lower(function).map_err(|e|e.0)?;
+   let module=ucellc_async_llvm::emit(&mir).map_err(|e|e.0)?;
+   let output=Path::new(&args[4]);
+   fs::write(output,&module.llvm_ir).map_err(|e|e.to_string())?;
+   let schema=format!(
+    "symbol={}\nresult={:?}\nslots={:?}\neffects={:#?}\n",
+    module.symbol,module.result,module.slots,module.effects
+   );
+   fs::write(output.with_extension("async-meta.txt"),schema)
+    .map_err(|e|e.to_string())?;
+   println!("emitted typed async LLVM core {}",output.display());
+  }
+  "emit-async-mir"=>{
+   let ast=program(input)?;
+   let mut count=0usize;
+   for item in &ast.items{
+    match item{
+     ucellc_parser::Item::Function(f) if f.is_async=>{
+      let ir=ucellc_async_mir::lower(f)
+       .map_err(|e|format!("async fn {}: {}",f.name,e.0))?;
+      println!("{ir:#?}");
+      count+=1;
+     }
+     ucellc_parser::Item::Actor(actor)=>{
+      for handler in &actor.handlers{
+       if handler.is_async{
+        let ir=ucellc_async_mir::lower(handler)
+         .map_err(|e|format!("async {}.{}: {}",actor.name,handler.name,e.0))?;
+        println!("{ir:#?}");
+        count+=1;
+       }
+      }
+     }
+     _=>{},
+    }
+   }
+   if count==0{return Err("no async functions or handlers".into());}
+  }
+  "emit-async"=>{
+   let ast=program(input)?;
+   let mut count=0usize;
+   for item in &ast.items{
+    match item{
+     ucellc_parser::Item::Function(f) if f.is_async=>{
+      let plan=ucellc_continuation::lower(f)
+       .map_err(|e|format!("async fn {}: {}",f.name,e.0))?;
+      println!("{plan:#?}");
+      count+=1;
+     }
+     ucellc_parser::Item::Actor(actor)=>{
+      for handler in &actor.handlers{
+       if handler.is_async{
+        let plan=ucellc_continuation::lower(handler)
+         .map_err(|e|format!("async on {}.{}: {}",actor.name,handler.name,e.0))?;
+        println!("{plan:#?}");
+        count+=1;
+       }
+      }
+     }
+     _=>{},
+    }
+   }
+   if count==0{return Err("no async functions or handlers in module".into());}
+  }
+  "emit-mir"=>{
+   let ast=program(input)?;
+   // Scalar MIR linking needs the FULL module signature table before
+   // any function body is lowered. Actor/async entries are routed
+   // through their separate typed codegen paths.
+   let scalar=ucellc_parser::Program{
+    module:ast.module.clone(),
+    imports:ast.imports.clone(),
+    items:ast.items.iter().filter(|item|
+     matches!(item,ucellc_parser::Item::Function(f) if !f.is_async)
+    ).cloned().collect(),
+   };
+   if scalar.items.is_empty(){return Err("no synchronous functions".into());}
+   let tagged=scalar.items.iter().any(|item|matches!(item,
+    ucellc_parser::Item::Function(f) if f.output.as_ref()
+     .is_some_and(|t|matches!(t.name.as_str(),"Option"|"Result"))||
+     f.params.iter().any(|p|matches!(p.ty.name.as_str(),"Option"|"Result"))
+   ));
+   if tagged{
+    // Mirror exactly the native LLVM routing. Emit the real typed
+    // tagged CFG rather than rejecting Option/Result in scalar MIR.
+    for mir in ucellc_mir::tagged::lower(&scalar)
+     .map_err(|err|err.0)?{
+     println!("{mir:#?}");
+    }
+   }else{
+    for mir in ucellc_mir::lower_functions(&scalar)
+     .map_err(|err|err.message)?{
+     println!("{mir:#?}");
+    }
+   }
+  }
+  "emit-llvm"=>{
+   let output=output_path(input,args.get(3),"ll");
+   fs::write(&output,emit_ir(&program(input)?).map_err(|e|e.0)?)
+    .map_err(|e|e.to_string())?;
+   println!("{}",output.display());
+  }
+  "build"=>{
+   let ext=if cfg!(windows){"exe"}else{"out"};
+   let output=output_path(input,args.get(3),ext);
+   build(input,&output)?;
+  }
+  "run"=>{
+   let mut output=env::temp_dir();
+   let exe=if cfg!(windows){format!("ucell-run-{}.exe",process::id())}
+    else{format!("ucell-run-{}",process::id())};
+   output.push(exe);
+   build(input,&output)?;
+   let status=Command::new(&output).status().map_err(|e|e.to_string())?;
+   let _=fs::remove_file(&output);
+   let _=fs::remove_file(output.with_extension("ll"));
+   if !status.success(){return Err(format!("program exited with {status}"));}
+  }
+  _=>return Err(usage()),
+ }
+ Ok(())
+}
+#[cfg(test)]
+mod stackless_build_tests{
+ use super::*;
+ use std::time::{SystemTime,UNIX_EPOCH};
+ fn scratch()->PathBuf{
+  let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap()
+   .as_nanos();
+  let path=env::temp_dir().join(format!(
+   "ucell-stackless-collect-{}-{nonce}",process::id()
+  ));
+  fs::create_dir(&path).unwrap();
+  path
+ }
+ #[test]
+ fn stackless_compiler_artifacts_reproduce_exact_typed_actor_metadata(){
+  let source=r#"actor Counter {
+   state { @id(1) count:u64=0 }
+   on @id(7) Put(next:u64)->u64 {
+    state.count=next;
+    return state.count;
+   }
+  }"#;
+  let ast=parse(source).unwrap();
+  let (contract,files)=stackless_artifacts(&ast,"Counter",1).unwrap();
+  let get=|name:&str|files.iter()
+   .find(|(filename,_)|filename==name).unwrap().1.clone();
+  assert_eq!(get("actor-type-directory.bin"),contract.directory);
+  assert_eq!(get("initial-state.bin"),
+   contract.initial_state_bytes().unwrap());
+  assert_eq!(get("message-catalog.bin"),
+   contract.catalog_bytes().unwrap());
+  let description=String::from_utf8(
+   get("native-frame-layout.txt")
+  ).unwrap();
+  assert!(description.contains("handler=7"));
+  assert!(description.contains("frame_abi=ptr_frame_ptr_u32_fuel"));
+  let (again,second)=stackless_artifacts(&ast,"Counter",1).unwrap();
+  assert_eq!(contract.directory_hash,again.directory_hash);
+  assert_eq!(files,second);
+ }
+ #[test]
+ fn stackless_build_collects_handlers_in_numeric_id_order(){
+  let root=scratch();
+  fs::write(root.join("handler-22.ll"),b"define i32 @a(){ret i32 0}").unwrap();
+  fs::write(root.join("handler-4.ll"),b"define i32 @b(){ret i32 0}").unwrap();
+  fs::write(root.join("native-frame-layout.txt"),b"metadata").unwrap();
+  let items=collect_stackless_units(&root).unwrap();
+  assert_eq!(items.iter().map(|(id,_)|*id).collect::<Vec<_>>(),
+   vec![4,22]);
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn stackless_build_rejects_empty_or_invalid_handler_source(){
+  let root=scratch();
+  assert!(collect_stackless_units(&root).is_err());
+  fs::write(root.join("handler-1.ll"),b"").unwrap();
+  assert!(collect_stackless_units(&root).is_err());
+  fs::remove_dir_all(root).unwrap();
+ }
+}
+fn main(){if let Err(err)=go(){eprintln!("{err}");process::exit(1);}}

@@ -1,0 +1,18 @@
+module game;
+// Release v2: append new stable field, retain v1 field order and identity.
+actor Player {
+    state {
+        @id(1) gold: i64 = 0,
+        @id(2) energy: u64 = 100
+    }
+    on @id(1) Deposit(amount: i64) -> i64 {
+        state.gold += amount;
+        return state.gold;
+    }
+    on @id(2) GetGold -> i64 {
+        return state.gold;
+    }
+    on @id(3) GetEnergy -> u64 {
+        return state.energy;
+    }
+}

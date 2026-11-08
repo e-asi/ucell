@@ -1,0 +1,723 @@
+//! Recursive-descent .cer AST and Pratt expression parser.
+use std::ops::Range;
+use std::collections::HashSet;
+use ucellc_lexer::{tokenize,Kind,Token};
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Diagnostic{pub span:Range<usize>,pub message:String}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Program{
+ pub module:Option<String>,
+ /// Explicit dotted module dependencies, resolved only by the
+ /// bounded multi-file project linker (never network-loaded).
+ pub imports:Vec<String>,
+ pub items:Vec<Item>,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum Item{Function(Function),Actor(Actor)}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Type{pub name:String,pub arguments:Vec<Type>}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Parameter{pub name:String,pub ty:Type}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Function{
+ pub name:String,pub type_params:Vec<String>,
+ /// Optional built-in scalar constraint parallel to type_params.
+ /// None permits any i64/u64/bool scalar. Integer restricts i64/u64;
+ /// Bool restricts bool. No trait dispatch or dynamic dictionary.
+ pub type_bounds:Vec<Option<String>>,pub is_async:bool,pub public:bool,pub message_id:Option<u32>,
+ pub params:Vec<Parameter>,pub output:Option<Type>,pub body:Vec<Statement>,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Actor{
+ pub name:String,pub state_version:Option<u32>,
+ pub params:Vec<Parameter>,pub state:Vec<StateField>,
+ pub handlers:Vec<Function>,pub upgrades:Vec<UpgradeDecl>,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct StateField{pub id:Option<u32>,pub name:String,pub ty:Type,pub initial:Expr}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct UpgradeDecl{pub from:u32,pub to:u32,pub old_parameter:String,pub body:Vec<Statement>}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum Statement{
+ Let{name:String,ty:Option<Type>,value:Expr},
+ Return(Option<Expr>),Expr(Expr),Block(Vec<Statement>),
+ Match{scrutinee:Expr,arms:Vec<MatchArm>},
+ If{condition:Expr,then_body:Vec<Statement>,else_body:Vec<Statement>},
+ While{condition:Expr,body:Vec<Statement>},
+ Break,Continue,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum Pattern{
+ Wildcard,Bool(bool),Integer(i64),UnsignedInteger(u64),
+ /// Shallow Option/Result pattern. A payload binds an immutable scalar.
+ Variant{name:String,binding:Option<String>},
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct MatchArm{pub pattern:Pattern,pub body:Vec<Statement>}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum Expr{
+ Integer(i64),UnsignedInteger(u64),Boolean(bool),String(String),Variable(String),
+ Unary{operator:String,operand:Box<Expr>},
+ Binary{operator:String,left:Box<Expr>,right:Box<Expr>},
+ Call{callee:Box<Expr>,arguments:Vec<Expr>},
+ Field{base:Box<Expr>,name:String},
+ Group(Box<Expr>),
+}
+struct Parser{tokens:Vec<Token>,pos:usize,diagnostics:Vec<Diagnostic>}
+impl Parser{
+ fn at(&self,s:&str)->bool{
+  match &self.current().kind{Kind::Ident(v)=>v==s,Kind::Symbol(v)=>*v==s,_=>false}
+ }
+ fn current(&self)->&Token{&self.tokens[self.pos.min(self.tokens.len()-1)]}
+ fn eof(&self)->bool{matches!(self.current().kind,Kind::Eof)}
+ fn advance(&mut self){if !self.eof(){self.pos+=1;}}
+ fn eat(&mut self,s:&str)->bool{if self.at(s){self.advance();true}else{false}}
+ fn fail<T>(&self,message:impl Into<String>)->Result<T,Diagnostic>{
+  Err(Diagnostic{span:self.current().span.clone(),message:message.into()})
+ }
+ fn expect(&mut self,s:&str)->Result<(),Diagnostic>{
+  if self.eat(s){Ok(())}else{self.fail(format!("expected {s}"))}
+ }
+ fn name(&mut self)->Result<String,Diagnostic>{
+  if let Kind::Ident(name)=self.current().kind.clone(){
+   // Loop control words must not be reused as function, module,
+   // variable or pattern binding identifiers.
+   if matches!(name.as_str(),"break"|"continue"){
+    return self.fail("reserved loop control keyword is not an identifier");
+   }
+   self.advance();Ok(name)
+  }else{self.fail("expected identifier")}
+ }
+ fn integer(&mut self)->Result<u32,Diagnostic>{
+  if let Kind::Integer(value)=self.current().kind{
+   let n=u32::try_from(value).map_err(|_|Diagnostic{
+    span:self.current().span.clone(),message:"expected non-negative u32".into()})?;
+   self.advance();Ok(n)
+  }else{self.fail("expected integer")}
+ }
+ /// Bounded recursion keeps malformed deeply nested type expressions
+ /// from exhausting the compiler's call stack during parsing.
+ fn ty(&mut self)->Result<Type,Diagnostic>{
+  self.ty_bounded(0)
+ }
+ fn ty_bounded(&mut self,depth:usize)->Result<Type,Diagnostic>{
+  const MAX_TYPE_DEPTH:usize=32;
+  const MAX_TYPE_ARGUMENTS:usize=32;
+  if depth>=MAX_TYPE_DEPTH{
+   return self.fail("type nesting exceeds maximum depth of 32");
+  }
+  let mut name=self.name()?;
+  while self.eat("::"){name.push_str("::");name.push_str(&self.name()?);}
+  let mut arguments=Vec::new();
+  if self.eat("<"){
+   if self.at(">"){return self.fail("generic type requires at least one argument");}
+   loop{
+    if arguments.len()>=MAX_TYPE_ARGUMENTS{
+     return self.fail("too many generic type arguments (maximum 32)");
+    }
+    arguments.push(self.ty_bounded(depth+1)?);
+    if !self.eat(","){break;}
+   }
+   self.expect(">")?;
+  }
+  Ok(Type{name,arguments})
+ }
+ fn params(&mut self)->Result<Vec<Parameter>,Diagnostic>{
+  self.expect("(")?;let mut out=Vec::new();
+  let mut seen=std::collections::HashSet::new();
+  while !self.at(")"){
+   let name=self.name()?;
+   if !seen.insert(name.clone()){
+    return self.fail(format!("duplicate parameter name: {name}"));
+   }
+   if out.len()>=256{
+    return self.fail("too many parameters (maximum 256)");
+   }
+   self.expect(":")?;let ty=self.ty()?;
+   out.push(Parameter{name,ty});
+   if !self.eat(","){break;}
+  }
+  self.expect(")")?;Ok(out)
+ }
+ fn block(&mut self)->Result<Vec<Statement>,Diagnostic>{
+  self.expect("{")?;
+  let mut statements=Vec::new();
+  while !self.at("}")&&!self.eof(){statements.push(self.statement()?);}
+  self.expect("}")?;Ok(statements)
+ }
+ fn function(&mut self,public:bool,async_flag:bool,on:bool)->Result<Function,Diagnostic>{
+  let message_id=if on&&self.eat("@"){
+   self.expect("id")?;self.expect("(")?;
+   let value=self.integer()?;self.expect(")")?;Some(value)
+  }else{None};
+  let name=self.name()?;
+  let mut type_params=Vec::new();
+  let mut type_bounds=Vec::new();
+  if self.eat("<"){
+   if on{return self.fail("generic Actor handlers are not yet supported");}
+   if self.at(">") {return self.fail("generic declaration requires type parameters");}
+   loop{
+    let parameter=self.name()?;
+    if type_params.iter().any(|p|p==&parameter){
+     return self.fail("duplicate generic type parameter");
+    }
+    type_params.push(parameter);
+    let bound=if self.eat(":"){Some(self.name()?)}else{None};
+    type_bounds.push(bound);
+    if type_params.len()>8{return self.fail("too many generic parameters (maximum 8)");}
+    if !self.eat(","){break;}
+   }
+   self.expect(">")?;
+  }
+  let params=if self.at("("){self.params()?}else if on{Vec::new()}
+   else{return self.fail("expected function parameters");};
+  let output=if self.eat("->"){Some(self.ty()?)}else{None};
+  let body=self.block()?;
+  Ok(Function{name,type_params,type_bounds,is_async:async_flag,public,message_id,params,output,body})
+ }
+ fn actor(&mut self)->Result<Actor,Diagnostic>{
+  let name=self.name()?;
+  let params=if self.at("("){self.params()?}else{Vec::new()};
+  self.expect("{")?;
+  let mut state=Vec::new();let mut handlers=Vec::new();let mut upgrades=Vec::new();
+  while !self.at("}")&&!self.eof(){
+   if self.eat("state"){
+    self.expect("{")?;
+    while !self.at("}")&&!self.eof(){
+     let id=if self.eat("@"){
+      self.expect("id")?;self.expect("(")?;
+      let id=self.integer()?;self.expect(")")?;Some(id)
+     }else{None};
+     let name=self.name()?;self.expect(":")?;let ty=self.ty()?;
+     self.expect("=")?;let initial=self.expression(0)?;
+     state.push(StateField{id,name,ty,initial});
+     if !self.eat(","){self.eat(";");}
+    }
+    self.expect("}")?;
+   }else if self.eat("on"){
+    handlers.push(self.function(false,false,true)?);
+   }else if self.eat("async"){
+    self.expect("on")?;
+    handlers.push(self.function(false,true,true)?);
+   }else if self.eat("upgrade"){
+    self.expect("from")?;let from=self.integer()?;
+    self.expect("to")?;let to=self.integer()?;
+    self.expect("(")?;let old_parameter=self.name()?;self.expect(":")?;
+    let _old_ty=self.ty()?;self.expect(")")?;
+    if self.eat("->"){let _return_type=self.ty()?;}
+    let body=self.block()?;
+    upgrades.push(UpgradeDecl{from,to,old_parameter,body});
+   }else{return self.fail("expected state, on or upgrade inside actor");}
+  }
+  self.expect("}")?;
+  Ok(Actor{name,state_version:None,params,state,handlers,upgrades})
+ }
+ fn match_pattern(&mut self)->Result<Pattern,Diagnostic>{
+  if self.eat("_"){return Ok(Pattern::Wildcard);}
+  if self.eat("true"){return Ok(Pattern::Bool(true));}
+  if self.eat("false"){return Ok(Pattern::Bool(false));}
+  if matches!(self.current().kind,Kind::Ident(ref name) if
+    matches!(name.as_str(),"Some"|"None"|"Ok"|"Err")){
+   let name=self.name()?;
+   // A nullary variant is a valid standalone pattern. Keep None()
+   // for compatibility with the existing constructor spelling.
+   if name=="None"&&!self.at("("){
+    return Ok(Pattern::Variant{name,binding:None});
+   }
+   self.expect("(")?;
+   let binding=if self.at(")"){None}else{Some(self.name()?)};
+   self.expect(")")?;
+   if (name=="None")!=binding.is_none(){
+    return self.fail("Some/Ok/Err require one binding; None requires none");
+   }
+   return Ok(Pattern::Variant{name,binding});
+  }
+  let negative=self.eat("-");
+  match self.current().kind{
+   Kind::Integer(value)=>{
+    self.advance();
+    let literal=if negative{value.checked_neg().ok_or_else(||
+     Diagnostic{span:self.current().span.clone(),message:"pattern integer overflow".into()}
+    )?}else{value};
+    Ok(Pattern::Integer(literal))
+   }
+   Kind::UnsignedInteger(value)=>{
+    self.advance();
+    if negative{
+     if value==i64::MAX as u64+1{
+      Ok(Pattern::Integer(i64::MIN))
+     }else{self.fail("negative pattern overflows i64")}
+    }else{Ok(Pattern::UnsignedInteger(value))}
+   }
+   _=>self.fail("expected literal bool/integer or _ pattern"),
+  }
+ }
+ fn match_statement(&mut self)->Result<Statement,Diagnostic>{
+  let scrutinee=self.expression(0)?;
+  self.expect("{")?;
+  let mut arms=Vec::new();
+  while !self.at("}")&&!self.eof(){
+   let pattern=self.match_pattern()?;
+   self.expect("=>")?;
+   let body=self.block()?;
+   arms.push(MatchArm{pattern,body});
+   if !self.eat(",")&&!self.at("}"){return self.fail("expected comma after match arm");}
+  }
+  self.expect("}")?;
+  if arms.is_empty(){return self.fail("match requires at least one arm");}
+  self.eat(";");
+  Ok(Statement::Match{scrutinee,arms})
+ }
+ fn statement(&mut self)->Result<Statement,Diagnostic>{
+  if self.eat("match"){return self.match_statement();}
+  if self.eat("let"){
+   let name=self.name()?;
+   let ty=if self.eat(":"){Some(self.ty()?)}else{None};
+   self.expect("=")?;let value=self.expression(0)?;
+   self.expect(";")?;return Ok(Statement::Let{name,ty,value});
+  }
+  if self.eat("return"){
+   if self.eat(";"){return Ok(Statement::Return(None));}
+   let value=self.expression(0)?;self.expect(";")?;
+   return Ok(Statement::Return(Some(value)));
+  }
+  if self.eat("if"){
+   let condition=self.expression(0)?;
+   let then_body=self.block()?;
+   let else_body=if self.eat("else"){
+    if self.at("if"){vec![self.statement()?]}else{self.block()?}
+   }else{Vec::new()};
+   return Ok(Statement::If{condition,then_body,else_body});
+  }
+  if self.eat("while"){
+   let condition=self.expression(0)?;let body=self.block()?;
+   return Ok(Statement::While{condition,body});
+  }
+  if self.eat("break"){self.expect(";")?;return Ok(Statement::Break);}
+  if self.eat("continue"){self.expect(";")?;return Ok(Statement::Continue);}
+  if self.at("{"){return Ok(Statement::Block(self.block()?));}
+  let expression=self.expression(0)?;
+  if !self.eat(";")&&!self.at("}"){return self.fail("expected semicolon");}
+  Ok(Statement::Expr(expression))
+ }
+ fn expression(&mut self,min_power:u8)->Result<Expr,Diagnostic>{
+  let mut lhs=if self.eat("await"){
+   Expr::Unary{operator:"await".into(),operand:Box::new(self.expression(25)?)}
+  }else if self.eat("&"){
+   Expr::Unary{operator:"&".into(),operand:Box::new(self.expression(25)?)}
+  }else if self.eat("-"){
+   // Only i64::MIN has a decimal magnitude beyond i64::MAX that
+   // is representable after applying a leading minus.
+   if matches!(self.current().kind,Kind::UnsignedInteger(n)
+      if n==i64::MAX as u64+1){
+    self.advance();
+    Expr::Integer(i64::MIN)
+   }else{
+    Expr::Unary{operator:"-".into(),operand:Box::new(self.expression(25)?)}
+   }
+  }else if self.eat("!"){
+   Expr::Unary{operator:"!".into(),operand:Box::new(self.expression(25)?)}
+  }else if self.eat("("){
+   let value=self.expression(0)?;self.expect(")")?;Expr::Group(Box::new(value))
+  }else{
+   let token=self.current().clone();self.advance();
+   match token.kind{
+    Kind::Integer(value)=>Expr::Integer(value),
+    Kind::UnsignedInteger(value)=>Expr::UnsignedInteger(value),
+    Kind::String(value)=>Expr::String(value),
+    Kind::Ident(name) if name=="true"=>Expr::Boolean(true),
+    Kind::Ident(name) if name=="false"=>Expr::Boolean(false),
+    Kind::Ident(name)=>Expr::Variable(name),
+    _=>return Err(Diagnostic{span:token.span,message:"expected expression".into()}),
+   }
+  };
+  loop{
+   // Postfix propagation binds tighter than arithmetic and assignment.
+   // It is represented as an explicit AST operator so that HIR can
+   // validate its enclosing Option/Result return ABI before any
+   // backend attempts a lowering.
+   if self.at("?")&&30>=min_power{
+    self.advance();
+    lhs=Expr::Unary{operator:"try".into(),operand:Box::new(lhs)};
+    continue;
+   }
+   if self.at("(")&&30>=min_power{
+    self.advance();let mut arguments=Vec::new();
+    while !self.at(")"){
+     arguments.push(self.expression(0)?);
+     if !self.eat(","){break;}
+    }
+    self.expect(")")?;
+    lhs=Expr::Call{callee:Box::new(lhs),arguments};continue;
+   }
+   if self.at(".")&&30>=min_power{
+    self.advance();let name=self.name()?;
+    lhs=Expr::Field{base:Box::new(lhs),name};continue;
+   }
+   let (l,r,op)=match &self.current().kind{
+    Kind::Symbol(op)=>match *op{
+     "="|"+="|"-="|"*="|"/="=>(1,1,*op),
+     "||"=>(2,3,*op),"&&"=>(4,5,*op),
+     "=="|"!="=>(6,7,*op),
+     "<"|"<="|">"|">="=>(8,9,*op),
+     "+"|"-"=>(10,11,*op),
+     "*"|"/"|"%"=>(12,13,*op),
+     _=>break,
+    },
+    _=>break,
+   };
+   if l<min_power{break;}
+   self.advance();
+   let rhs=self.expression(r)?;
+   lhs=Expr::Binary{operator:op.into(),left:Box::new(lhs),right:Box::new(rhs)};
+  }
+  Ok(lhs)
+ }
+ /// Top-level attributes are semantic metadata, NEVER discard them
+ /// without checking. Version identity must survive into the HIR.
+ fn attributes(&mut self)->Result<Option<u32>,Diagnostic>{
+  let mut state_version=None;
+  while self.eat("@"){
+   let name=self.name()?;
+   match name.as_str(){
+    "state_version"=>{
+     self.expect("(")?;
+     let value=self.integer()?;
+     if value==0{return self.fail("state_version must be positive");}
+     self.expect(")")?;
+     if state_version.replace(value).is_some(){
+      return self.fail("duplicate @state_version");
+     }
+    }
+    _=>return self.fail(format!("unknown item attribute @{name}")),
+   }
+  }
+  Ok(state_version)
+ }
+ fn program(&mut self)->Result<Program,Vec<Diagnostic>>{
+  let module=if self.eat("module"){
+   let mut name=match self.name(){Ok(name)=>name,Err(e)=>return Err(vec![e])};
+   while self.eat("."){
+    let segment=match self.name(){Ok(n)=>n,Err(e)=>return Err(vec![e])};
+    name.push('.');name.push_str(&segment);
+   }
+   if let Err(e)=self.expect(";"){return Err(vec![e]);}
+   Some(name)
+  }else{None};
+  let mut imports=Vec::new();
+  while self.eat("import"){
+   let path=(||->Result<String,Diagnostic>{
+    let mut path=self.name()?;
+    while self.eat("."){
+     path.push('.');path.push_str(&self.name()?);
+    }
+    self.expect(";")?;
+    Ok(path)
+   })();
+   let path=match path{Ok(name)=>name,Err(e)=>return Err(vec![e])};
+   if imports.contains(&path){
+    return Err(vec![Diagnostic{
+     span:self.current().span.clone(),message:"duplicate module import".into()
+    }]);
+   }
+   imports.push(path);
+   if imports.len()>128{
+    return Err(vec![Diagnostic{
+     span:self.current().span.clone(),message:"too many module imports".into()
+    }]);
+   }
+  }
+  let mut items=Vec::new();
+  // Name uniqueness is per module, across ordinary functions and
+  // Actors. Keep an indexed set instead of rescanning every previous
+  // declaration (quadratic on large generated source files).
+  let mut item_names=HashSet::new();
+  while !self.eof(){
+   let start=self.pos;
+   let result=(||{
+    let state_version=self.attributes()?;
+    let public=self.eat("pub");
+    let async_flag=self.eat("async");
+    if self.eat("fn"){
+     if state_version.is_some(){
+      return self.fail("@state_version applies to actor only");
+     }
+     Ok(Item::Function(self.function(public,async_flag,false)?))
+    }else if self.eat("actor"){
+     if async_flag{return self.fail("actor cannot be async");}
+     let mut actor=self.actor()?;
+     actor.state_version=state_version;
+     Ok(Item::Actor(actor))
+    }else{self.fail("expected fn or actor")}
+   })();
+   match result{
+    Ok(item)=>{
+     // One source module must not publish two declarations under the
+     // same name. Later lowering and project linking use name-keyed
+     // symbol tables, so silently keeping both would be ambiguous.
+     let name=match &item{
+      Item::Function(function)=>&function.name,
+      Item::Actor(actor)=>&actor.name,
+     };
+     if !item_names.insert(name.clone()){
+      self.diagnostics.push(Diagnostic{
+       span:self.tokens[start].span.clone(),
+       message:format!("duplicate top-level declaration: {name}"),
+      });
+     }else{
+      items.push(item);
+     }
+    },
+    Err(err)=>{
+     self.diagnostics.push(err);
+     while !self.eof()&&!self.at("fn")&&!self.at("actor"){self.advance();}
+     if self.pos==start&&!self.eof(){self.advance();}
+    }
+   }
+  }
+  if self.diagnostics.is_empty(){Ok(Program{module,imports,items})}
+  else{Err(std::mem::take(&mut self.diagnostics))}
+ }
+}
+pub fn parse(source:&str)->Result<Program,Vec<Diagnostic>>{
+ let tokens=tokenize(source).map_err(|errors|errors.into_iter()
+    .map(|e|Diagnostic{span:e.span,message:e.message}).collect::<Vec<_>>())?;
+ Parser{tokens,pos:0,diagnostics:Vec::new()}.program()
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ #[test]
+ fn dotted_utf8_module_names_are_parsed_as_full_paths(){
+  let parsed=parse("module game.玩家.math; pub fn add(n:i64)->i64 { return n; }").unwrap();
+  assert_eq!(parsed.module,Some("game.玩家.math".into()));
+  assert!(parse("module game.; fn main() {}").is_err());
+ }
+ #[test]
+ fn function_precedence(){
+  let p=parse("module m; fn main() -> i64 { let x = 1 + 2 * 3; return x; }").unwrap();
+  assert_eq!(p.module,Some("m".into()));
+  let Item::Function(f)=&p.items[0] else{panic!("function expected");};
+  assert!(matches!(f.body[0],Statement::Let{..}));
+ }
+ #[test]
+ fn actor_state_version_is_retained_and_unknown_attributes_fail_closed(){
+  let ast=parse("@state_version(2) pub actor User { state { count:u64=0 } upgrade from 1 to 2 (old: UserV1) { return old; } }").unwrap();
+  let Item::Actor(actor)=&ast.items[0] else{panic!("actor");};
+  assert_eq!(actor.state_version,Some(2));
+  assert!(parse("@state_version(0) actor A {}").is_err());
+  assert!(parse("@state_version(2) @state_version(3) actor A {}").is_err());
+  assert!(parse("@unknown(1) actor A {}").is_err());
+  assert!(parse("@state_version(2) fn main() {}").is_err());
+ }
+ #[test]
+ fn top_level_symbol_index_handles_large_unique_module(){
+  let mut source=String::new();
+  for n in 0..512{
+   source.push_str(&format!("fn item_{n}() {{}}\n"));
+  }
+  let parsed=parse(&source).unwrap();
+  assert_eq!(parsed.items.len(),512);
+  source.push_str("fn item_0() {}");
+  assert!(parse(&source).is_err());
+ }
+ #[test]
+ fn top_level_symbol_names_are_unique_across_item_kinds(){
+  assert!(parse("fn f() {} fn f(x:i64) {}").is_err());
+  assert!(parse("actor A {} actor A {}").is_err());
+  assert!(parse("fn Same() {} actor Same {}").is_err());
+  assert!(parse("actor Same {} fn Same() {}").is_err());
+  let parsed=parse("fn a() {} actor A {} fn b() {}").unwrap();
+  assert_eq!(parsed.items.len(),3);
+ }
+ #[test]
+ fn large_u64_match_patterns_and_i64_minimum_are_parsed_exactly(){
+  let ast=parse(
+   "fn main(x:u64)->u64{match x{18446744073709551615=>{return 1;},_=>{return 2;}}}"
+  ).unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!("function");};
+  let Statement::Match{arms,..}=&f.body[0] else{panic!("match");};
+  assert_eq!(arms[0].pattern,Pattern::UnsignedInteger(u64::MAX));
+  let signed=parse("fn main()->i64{return -9223372036854775808;}").unwrap();
+  let Item::Function(f)=&signed.items[0] else{panic!("function");};
+  assert!(matches!(f.body[0],Statement::Return(Some(Expr::Integer(i64::MIN)))));
+  assert!(parse("fn main()->i64{return -18446744073709551615;}").is_ok());
+  // Parsing a negative u64 magnitude is syntactically possible;
+  // semantic checking and lowering must reject its signed type.
+  let pattern=parse("fn main(x:i64)->i64{match x{-9223372036854775808=>{return 1;},_=>{return 0;}}}").unwrap();
+  let Item::Function(f)=&pattern.items[0] else{panic!("function");};
+  let Statement::Match{arms,..}=&f.body[0] else{panic!("match");};
+  assert_eq!(arms[0].pattern,Pattern::Integer(i64::MIN));
+ }
+ #[test]
+ fn large_u64_literal_is_preserved_in_ast_without_signed_truncation(){
+  let ast=parse("fn main()->u64{return 18446744073709551615;}").unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!("function");};
+  let Statement::Return(Some(Expr::UnsignedInteger(n)))=&f.body[0]
+   else{panic!("u64 literal");};
+  assert_eq!(*n,u64::MAX);
+  assert!(parse("fn main()->u64{return 18446744073709551616;}").is_err());
+ }
+ #[test]
+ fn bounded_type_nesting_and_generic_arity(){
+  let nested=(0..31).fold("i64".to_owned(),|inner,_|format!("Option<{inner}>"));
+  assert!(parse(&format!("fn f(x:{nested}) {{ return; }}")).is_ok());
+  let excessive=format!("Option<{nested}>");
+  assert!(parse(&format!("fn f(x:{excessive}) {{ return; }}")).is_err());
+  let args=(0..32).map(|_|"i64").collect::<Vec<_>>().join(",");
+  assert!(parse(&format!("fn f(x:Tuple<{args}>) {{ return; }}")).is_ok());
+  assert!(parse(&format!("fn f(x:Tuple<{args},i64>) {{ return; }}")).is_err());
+  assert!(parse("fn f(x:Option<>) { return; }").is_err());
+  // Every parser type entrypoint must share the same depth bound.
+  assert!(parse(&format!("fn f()->{excessive} {{ return; }}")).is_err());
+  assert!(parse(&format!("actor A {{ state {{ x:{excessive}=0 }} }}")).is_err());
+ }
+ #[test]
+ fn parameter_bindings_must_be_unique_in_every_callable(){
+  assert!(parse("fn duplicate(x:i64,x:u64)->i64 { return 1; }").is_err());
+  assert!(parse("actor A(x:i64,x:i64) {}").is_err());
+  assert!(parse("actor A { on Ping(x:i64,x:i64) { return; } }").is_err());
+  let accepted=parse("fn valid(x:i64,y:i64)->i64 { return x; }").unwrap();
+  let Item::Function(function)=&accepted.items[0] else{panic!("function");};
+  assert_eq!(function.params.len(),2);
+ }
+ #[test]
+ fn callable_parameter_count_is_bounded(){
+  let arguments=(0..257).map(|i|format!("p{i}:i64"))
+   .collect::<Vec<_>>().join(",");
+  let oversized=format!("fn f({arguments}) {{ return; }}");
+  assert!(parse(&oversized).is_err());
+  let valid=(0..256).map(|i|format!("p{i}:i64"))
+   .collect::<Vec<_>>().join(",");
+  assert!(parse(&format!("fn f({valid}) {{ return; }}")).is_ok());
+ }
+ #[test]
+ fn actor_state_and_upgrade(){
+  let p=parse("actor Player(id: u64) { state { gold: i64 = 0, energy: u64 = 100 } on Deposit(amount: i64) -> i64 { state.gold += amount; return state.gold; } upgrade from 1 to 2 (old: PlayerV1) -> PlayerV2 { return old; } }").unwrap();
+  let Item::Actor(actor)=&p.items[0] else{panic!("actor expected");};
+  assert_eq!(actor.state.len(),2);
+  assert_eq!(actor.handlers.len(),1);
+  assert_eq!(actor.upgrades.len(),1);
+ }
+ #[test]
+ fn match_literal_patterns_and_nested_arms_are_preserved(){
+  let source="fn pick(n:i64)->i64 { match n { -5 => { return 1; }, 0 => { return 2; }, _ => { if true { return 3; } else { return 4; } }, } }";
+  let parsed=parse(source).unwrap();
+  let Item::Function(function)=&parsed.items[0] else{panic!("function");};
+  let Statement::Match{arms,..}=&function.body[0] else{panic!("match");};
+  assert_eq!(arms.len(),3);
+  assert_eq!(arms[0].pattern,Pattern::Integer(-5));
+  assert_eq!(arms[1].pattern,Pattern::Integer(0));
+  assert_eq!(arms[2].pattern,Pattern::Wildcard);
+ }
+ #[test]
+ fn rejects_match_missing_arrow_or_bad_pattern(){
+  assert!(parse("fn f(x:i64) { match x { 1 { return; } } }").is_err());
+  assert!(parse("fn f(x:i64) { match x { what => { return; } } }").is_err());
+  assert!(parse("fn f(x:i64) { match x { } }").is_err());
+ }
+ #[test]
+ fn dotted_imports_are_preserved_and_duplicate_imports_fail(){
+  let ast=parse(
+   "module app.main; import app.math; import app.strings; fn main()->i64{return 1;}"
+  ).unwrap();
+  assert_eq!(ast.imports,vec!["app.math","app.strings"]);
+  assert!(parse("module app.main; import app.math; import app.math; fn f() {}").is_err());
+  assert!(parse("module app.main; import app.; fn f() {}").is_err());
+ }
+ #[test]
+ fn postfix_propagation_parses_with_correct_precedence(){
+  let ast=parse(
+   "fn get()->Result<i64,bool>{return Ok(2);}     fn run()->Result<i64,bool>{let n:i64=get()?+3;return Ok(n);}"
+  ).unwrap();
+  let Item::Function(f)=&ast.items[1] else{panic!("function");};
+  let Statement::Let{value:Expr::Binary{left,..},..}=&f.body[0]
+   else{panic!("expected plus expression");};
+  assert!(matches!(left.as_ref(),
+   Expr::Unary{operator,operand} if operator=="try"&&
+    matches!(operand.as_ref(),Expr::Call{..})
+  ));
+  assert!(parse("fn broken()->i64{return ?; }").is_err());
+ }
+ #[test]
+ fn bounded_builtin_generic_constraints_are_retained(){
+  let ast=parse(
+   "fn twice<T:Integer>(n:T)->T{return n+n;} \
+    fn id<A:Scalar,B:Bool>(a:A,b:B)->A{return a;}"
+  ).unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!("expected function");};
+  assert_eq!(f.type_params,vec!["T"]);
+  assert_eq!(f.type_bounds,vec![Some("Integer".into())]);
+  let Item::Function(g)=&ast.items[1] else{panic!("expected function");};
+  assert_eq!(g.type_bounds,vec![
+   Some("Scalar".into()),Some("Bool".into())
+  ]);
+  assert!(parse("fn bad<T:>(n:T)->T{return n;}").is_err());
+ }
+ #[test]
+ fn generic_function_parameters_are_preserved(){
+  let ast=parse("fn identity<T>(value:T)->T { return value; } fn pair<A,B>(a:A,b:B)->A { return a; }").unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!("function");};
+  assert_eq!(f.type_params,vec!["T"]);
+  assert_eq!(f.params[0].ty.name,"T");
+  let Item::Function(pair)=&ast.items[1] else{panic!("function");};
+  assert_eq!(pair.type_params,vec!["A","B"]);
+  for invalid in [
+   "fn id<T,T>(x:T)->T { return x; }",
+   "fn id<>(x:i64)->i64 { return x; }",
+   "actor A { on Run<T>(x:T) {} }",
+  ]{
+   assert!(parse(invalid).is_err(),"must reject: {invalid}");
+  }
+ }
+ #[test]
+ fn bare_none_pattern_is_nullary_but_some_requires_payload(){
+  let source="fn f(x:Option<i64>)->Option<i64>{match x{Some(n)=>{return Some(n);},None=>{return None();}}}";
+  let program=parse(source).unwrap();
+  let Item::Function(f)=&program.items[0] else{panic!("function")};
+  let Statement::Match{arms,..}=&f.body[0] else{panic!("match")};
+  assert_eq!(arms[1].pattern,Pattern::Variant{name:"None".into(),binding:None});
+  assert!(parse("fn f(x:Option<i64>){match x{Some=>{}}}").is_err());
+ }
+ #[test]
+ fn parses_sum_match_and_rejects_invalid_variant_arity(){
+  let ast=parse("fn f(x:Option<i64>)->Option<i64>{match x {Some(value)=>{return Some(value);},None()=>{return None();}}}").unwrap();
+  let Item::Function(f)=&ast.items[0] else{panic!("function")};
+  let Statement::Match{arms,..}=&f.body[0] else{panic!("match")};
+  assert_eq!(arms[0].pattern,Pattern::Variant{name:"Some".into(),binding:Some("value".into())});
+  assert_eq!(arms[1].pattern,Pattern::Variant{name:"None".into(),binding:None});
+  for source in [
+   "fn f(x:Option<i64>){match x {Some()=>{}}}",
+   "fn f(x:Option<i64>){match x {None(n)=>{}}}",
+   "fn f(x:Result<i64,bool>){match x {Err()=>{}}}",
+  ]{assert!(parse(source).is_err(),"invalid arity: {source}");}
+ }
+ #[test]
+ fn parses_break_continue_as_explicit_control_flow_statements(){
+  let parsed=parse(r#"
+   fn main()->i64{
+    let i:i64=0;
+    while i<10{
+     i+=1;
+     if i==3{continue;}
+     if i==9{break;}
+    }
+    return i;
+   }
+  "#).unwrap();
+  let Item::Function(function)=&parsed.items[0] else{panic!("fn")};
+  let Statement::While{body,..}=&function.body[1] else{panic!("while")};
+  assert!(matches!(&body[1],Statement::If{then_body,..}
+   if matches!(then_body.first(),Some(Statement::Continue))));
+  assert!(matches!(&body[2],Statement::If{then_body,..}
+   if matches!(then_body.first(),Some(Statement::Break))));
+  assert!(parse("fn main(){break}").is_err());
+  assert!(parse("fn main(){continue}").is_err());
+  assert!(parse("fn break()->i64{return 1;}").is_err());
+  assert!(parse("fn continue()->i64{return 1;}").is_err());
+  assert!(parse("fn main()->i64{let break:i64=2;return 1;}").is_err());
+ }
+ #[test]
+ fn catches_bad_syntax(){assert!(parse("fn a( {").is_err());}
+}

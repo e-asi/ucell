@@ -1,0 +1,14 @@
+module game;
+// Release v1. Message envelope = Record({0: Text(handler), 1..N: args}).
+actor Player {
+    state {
+        @id(1) gold: i64 = 0
+    }
+    on @id(1) Deposit(amount: i64) -> i64 {
+        state.gold += amount;
+        return state.gold;
+    }
+    on @id(2) GetGold -> i64 {
+        return state.gold;
+    }
+}

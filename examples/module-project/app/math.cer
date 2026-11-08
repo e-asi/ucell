@@ -1,0 +1,14 @@
+module app.math;
+
+// Exported scalar helper. Other modules may import this explicitly.
+pub fn twice<T>(value: T) -> T {
+    return value + value;
+}
+
+fn internal_offset(value: i64) -> i64 {
+    return value + 3;
+}
+
+pub fn shifted(value: i64) -> i64 {
+    return internal_offset(value);
+}

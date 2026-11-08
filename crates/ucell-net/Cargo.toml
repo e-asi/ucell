@@ -1,0 +1,22 @@
+[package]
+name = "ucell-net"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mio = { version = "1", features = ["os-poll", "net"] }
+ucell-io = { path = "../ucell-io" }
+ucell-lifecycle = { path = "../ucell-lifecycle" }
+ucell-runtime = { path = "../ucell-runtime" }
+ucell-wire = { path = "../ucell-wire" }
+ucell-app = { path = "../ucell-app" }
+ucell-schema = { path = "../ucell-schema" }
+sha2 = "0.10"
+getrandom = "0.3"
+
+[dev-dependencies]
+ucell-code-lifetime = { path = "../ucell-code-lifetime" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

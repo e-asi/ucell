@@ -1,0 +1,27 @@
+[package]
+name = "ucell-nested-vm"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ucellc-mir = { path = "../ucellc-mir" }
+ucell-code-lifetime = { path = "../ucell-code-lifetime" }
+ucell-scheduler = { path = "../ucell-scheduler" }
+ucell-runtime = { path = "../ucell-runtime" }
+ucell-loader = { path = "../ucell-loader" }
+ucellc-actor = { path = "../ucellc-actor" }
+ucellc-llvm = { path = "../ucellc-llvm" }
+ucell-schema = { path = "../ucell-schema" }
+ucell-mailbox = { path = "../ucell-mailbox" }
+ucell-io = { path = "../ucell-io" }
+ucell-coro = { path = "../ucell-coro" }
+ucell-async-vm = { path = "../ucell-async-vm" }
+ucell-effects-executor = { path = "../ucell-effects-executor" }
+ucellc-continuation = { path = "../ucellc-continuation" }
+ucell-wire = { path = "../ucell-wire" }
+sha2 = "0.10"
+
+[dev-dependencies]
+ucellc-parser = { path = "../ucellc-parser" }
+ucell-lifecycle = { path = "../ucell-lifecycle" }

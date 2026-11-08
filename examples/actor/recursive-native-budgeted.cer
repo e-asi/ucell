@@ -1,0 +1,41 @@
+module examples.actor.recursive_budgeted;
+
+// Experimental SRC-only Actor native LLVM profile:
+// - checked u64 arithmetic and division (recoverable failure)
+// - explicit per-invocation 16,384 basic-block fuel budget
+// - loop-carried recursive Option/Result state
+// - no Guest/Host state publication on native failure.
+//
+// ucellc actor-nested-llvm-generate recursive-native-budgeted.cer Counter 1 ./out
+
+actor Counter {
+    state {
+        @id(1) step:u64=0
+        @id(2) latest:Option<Result<u64,bool>>=None()
+    }
+
+    on @id(7) Advance(limit:u64)->Option<Result<u64,bool>> {
+        while state.step<limit {
+            state.step+=1;
+            if state.step==3 {
+                continue;
+            }
+            state.latest=Some(Ok(state.step*2));
+            if state.step==9 {
+                break;
+            }
+        }
+        return state.latest;
+    }
+
+    on @id(9) Divide(value:u64)->Option<Result<u64,bool>> {
+        state.step=state.step/value;
+        state.latest=Some(Ok(state.step));
+        return state.latest;
+    }
+
+    on @id(11) Negate(value:i64)->bool {
+        let negated:i64=-value;
+        return negated<0;
+    }
+}

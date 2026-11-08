@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "examples/actor-counter", "examples/hot-upgrade-game", "examples/native-guest", "examples/native-hot-upgrade", "examples/async-frame-demo", "examples/native-async-guest", "examples/native-async-demo", "examples/async-ticket-demo", "examples/actor-resume-demo", "examples/actor-async-wake-demo", "examples/vm-actor-bridge"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
