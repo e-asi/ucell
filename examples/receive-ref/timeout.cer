@@ -1,0 +1,21 @@
+struct Observed {
+    poll:Result<Option<i64>,String>,
+    reply:Result<Option<i64>,String>
+}
+
+fn main()->Observed {
+    let worker=spawn(Worker);
+    let reference=request(worker,Worker::Slow());
+    let poll=receive(reference,Worker::Slow,0);
+    let reply=receive(reference,Worker::Slow,1000);
+    return Observed{poll:poll,reply:reply};
+}
+
+actor Worker {
+    state {}
+    on @id(1) Slow()->i64 {
+        let timer=make_ref();
+        receive(timer,Worker::Slow,30);
+        return 9;
+    }
+}

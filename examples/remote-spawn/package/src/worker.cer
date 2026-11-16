@@ -1,0 +1,10 @@
+actor Worker {
+    state { @id(1) total:u64=0 }
+    on @id(1) Init(start:u64)->Result<bool,String> {
+        if start>1000000 { return Err("initial value exceeds limit"); }
+        state.total=start;
+        return Ok(true);
+    }
+    on @id(2) Add(value:u64)->u64 { state.total+=value;return state.total; }
+    on @id(3) Total()->u64 { return state.total; }
+}

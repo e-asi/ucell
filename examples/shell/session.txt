@@ -1,0 +1,30 @@
+let count:i64=2;
+count += 3;
+count
+let values:Vec<i64>=vec_new();
+vec_push(values,count);
+values
+fn twice(value:i64)->i64 { return value*2; }
+twice(count)
+:begin
+struct Note {
+    title:String,
+    count:i64
+}
+:end
+let note:Note=Note { title:"ucell",count:count };
+note.count += 1;
+note.count
+fn identity(value:String)->String { return value; }
+let label:String="session";
+identity(clone(label))
+label
+:bindings
+:definitions
+:drop note
+:drop count
+let count:String="new binding type";
+count
+:reset
+:bindings
+:quit

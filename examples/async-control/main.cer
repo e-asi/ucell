@@ -1,0 +1,59 @@
+async fn step(value:i64)->i64 {
+    if value<0 { return value; }
+    await std::time::sleep_ms(0);
+    return value+1;
+}
+
+async fn choose(flag:bool)->i64 {
+    if flag {
+        let value=await step(3);
+        return value;
+    } else {
+        let value=await step(7);
+        return value;
+    }
+}
+
+async fn accumulate(limit:i64)->i64 {
+    let count=0;
+    let total=0;
+    while count<limit {
+        count+=1;
+        if count==2 { continue; }
+        let value=await choose(count<3);
+        total+=value;
+        if total>10 { break; }
+    }
+    return total;
+}
+
+async fn main()->String {
+    let total=await accumulate(5);
+    let extra=await sum(vec_from([1,2]));
+    if total+extra>0 {
+        let label="branch";
+        await std::time::sleep_ms(0);
+        return str_concat(label,"!");
+    }
+    return "zero";
+}
+
+async fn sum(values:Vec<i64>)->i64 {
+    let total=0;
+    for value in values {
+        let next=await step(value);
+        total+=next;
+    }
+    return total;
+}
+
+actor Counter {
+    state { @id(1) total:i64=0 }
+    async on @id(1) Run(limit:i64)->i64 {
+        if limit<0 { return state.total; }
+        let before=state.total;
+        let next=await accumulate(limit);
+        state.total=before+next;
+        return state.total;
+    }
+}

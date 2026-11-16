@@ -1,0 +1,203 @@
+use super::*;
+use std::net::TcpStream as Peer;
+fn wait(reactor:&mut Reactor,id:u64)->io::Result<Value>{let until=Instant::now()+Duration::from_secs(2);loop{for done in reactor.poll(Duration::from_millis(5)).unwrap(){assert_eq!(done.id,id);return done.result;}assert!(Instant::now()<until);}}
+fn request(reactor:&mut Reactor,id:u64,request:Request)->io::Result<Value>{reactor.submit(id,request,Instant::now()+Duration::from_secs(2)).unwrap();wait(reactor,id)}
+fn handle(value:Value)->u64{let Value::Handle(value)=value else{panic!("handle expected")};value}
+fn listen(reactor:&mut Reactor)->(u64,SocketAddr){let listener=handle(request(reactor,1,Request::Listen("127.0.0.1:0".parse().unwrap())).unwrap());(listener,reactor.address(listener,false).unwrap())}
+#[test]
+fn service_lifecycle_shutdown_preserves_completed_packets_and_active_writes(){
+ let mut reactor=Reactor::new(8,8).unwrap();let(listener,address)=listen(&mut reactor);
+ let deadline=Instant::now()+Duration::from_secs(2);
+ reactor.submit(2,Request::Accept(listener),deadline).unwrap();assert!(!reactor.is_idle(listener));
+ assert!(reactor.interrupt_for_shutdown(2));assert!(reactor.contains(listener));assert!(reactor.is_idle(listener));
+ let mut peer=Peer::connect(address).unwrap();let socket=handle(request(&mut reactor,3,Request::Accept(listener)).unwrap());
+ reactor.submit(4,Request::ReadFrame(socket,64),deadline).unwrap();peer.write_all(&[0,0,0,2,b'o',b'k']).unwrap();
+ // Stage a completion without publishing it to the caller.
+ while reactor.ids.contains_key(&4){reactor.service(socket);assert!(Instant::now()<deadline);std::thread::yield_now();}
+ assert!(!reactor.interrupt_for_shutdown(4));
+ assert!(matches!(wait(&mut reactor,4).unwrap(),Value::Frame(Some(bytes))if bytes==b"ok"));
+ reactor.submit(5,Request::ReadFrame(socket,64),deadline).unwrap();
+ reactor.submit(6,Request::Write(socket,vec![1;32]),deadline).unwrap();
+ assert!(!reactor.interrupt_for_shutdown(5),"shutdown must not truncate an active write");
+ assert!(matches!(wait(&mut reactor,6).unwrap(),Value::Count(32)));
+ assert!(reactor.interrupt_for_shutdown(5));assert!(!reactor.contains(socket));
+ assert!(reactor.poll(Duration::ZERO).unwrap().is_empty());
+}
+#[test]
+fn persistent_tcp_accept_pool_fragmented_exact_read_and_full_duplex(){
+ let mut reactor=Reactor::new(8,8).unwrap();let(listener,address)=listen(&mut reactor);let deadline=Instant::now()+Duration::from_secs(2);
+ reactor.submit(2,Request::Accept(listener),deadline).unwrap();reactor.submit(3,Request::Accept(listener),deadline).unwrap();
+ assert!(reactor.poll(Duration::ZERO).unwrap().is_empty());assert!(reactor.dirty.is_empty(),"idle acceptors must not spin");
+ let mut a=Peer::connect(address).unwrap();let b=Peer::connect(address).unwrap();let mut accepted=vec![];
+ while accepted.len()<2{accepted.extend(reactor.poll(Duration::from_millis(5)).unwrap());assert!(Instant::now()<deadline);}
+ accepted.sort_by_key(|done|done.id);let first=handle(accepted.remove(0).result.unwrap());let second=handle(accepted.remove(0).result.unwrap());assert_ne!(first,second);
+ reactor.submit(4,Request::ReadExact(first,4),deadline).unwrap();a.write_all(&[1,2]).unwrap();
+ assert!(reactor.poll(Duration::from_millis(5)).unwrap().is_empty());assert!(reactor.dirty.is_empty(),"partial read waiting for peer must not spin");
+ a.write_all(&[3,4]).unwrap();assert!(matches!(wait(&mut reactor,4).unwrap(),Value::Bytes(bytes)if bytes==vec![1,2,3,4]));
+ let payload=vec![9;70000];let expected=payload.clone();let reader=std::thread::spawn(move||{a.set_read_timeout(Some(Duration::from_secs(2))).unwrap();let mut bytes=vec![0;70000];a.read_exact(&mut bytes).unwrap();assert_eq!(bytes,expected);a.write_all(&[8,7]).unwrap();});
+ reactor.submit(5,Request::ReadExact(first,2),deadline).unwrap();reactor.submit(6,Request::Write(first,payload),deadline).unwrap();let mut results=vec![];
+ while results.len()<2{results.extend(reactor.poll(Duration::from_millis(5)).unwrap());assert!(Instant::now()<deadline);}
+ assert!(results.iter().any(|done|done.id==6&&matches!(&done.result,Ok(Value::Count(70000)))));assert!(results.iter().any(|done|done.id==5&&matches!(&done.result,Ok(Value::Bytes(bytes))if bytes==&[8,7])));
+ reader.join().unwrap();assert!(reactor.close(first));assert_eq!(reactor.resources(),2);drop(b);assert!(reactor.close(second));assert!(reactor.close(listener));assert_eq!(reactor.resources(),0);
+}
+#[test]
+fn persistent_tcp_capacity_stale_handles_and_cancelled_accept_do_not_leak(){
+ let mut reactor=Reactor::new(2,8).unwrap();let(listener,address)=listen(&mut reactor);let deadline=Instant::now()+Duration::from_secs(2);
+ reactor.submit(2,Request::Accept(listener),deadline).unwrap();assert!(reactor.cancel(2));assert!(reactor.poll(Duration::ZERO).unwrap().is_empty());assert_eq!(reactor.resources(),1);
+ let mut peer=Peer::connect(address).unwrap();let socket=handle(request(&mut reactor,3,Request::Accept(listener)).unwrap());let _queued=Peer::connect(address).unwrap();
+ assert!(request(&mut reactor,4,Request::Accept(listener)).is_err());assert_eq!(reactor.resources(),2);
+ reactor.submit(5,Request::Read(socket,16),deadline).unwrap();reactor.poll(Duration::ZERO).unwrap();assert!(reactor.cancel(5));assert_eq!(reactor.resources(),1);
+ peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();assert_eq!(peer.read(&mut [0;1]).unwrap(),0);
+ assert!(reactor.submit(6,Request::Read(socket,1),deadline).is_err());let fresh=handle(request(&mut reactor,7,Request::Accept(listener)).unwrap());assert_ne!(fresh,socket);
+ let mut other=Reactor::new(2,2).unwrap();assert!(other.submit(1,Request::Read(fresh,1),deadline).is_err());
+ assert!(matches!(request(&mut reactor,8,Request::Close(fresh)).unwrap(),Value::Closed(true)));assert!(matches!(request(&mut reactor,9,Request::Close(fresh)).unwrap(),Value::Closed(false)));
+}
+#[test]
+fn persistent_tcp_deadlines_and_unclaimed_created_handles_retire_resources(){
+ let mut reactor=Reactor::new(4,8).unwrap();reactor.submit(1,Request::Listen("127.0.0.1:0".parse().unwrap()),Instant::now()+Duration::from_secs(1)).unwrap();assert_eq!(reactor.resources(),1);assert!(reactor.cancel(1));assert_eq!(reactor.resources(),0);
+ let(listener,address)=listen(&mut reactor);reactor.submit(2,Request::Accept(listener),Instant::now()+Duration::from_millis(2)).unwrap();std::thread::sleep(Duration::from_millis(3));assert!(wait(&mut reactor,2).is_err());assert_eq!(reactor.resources(),1);
+ let mut peer=Peer::connect(address).unwrap();let socket=handle(request(&mut reactor,3,Request::Accept(listener)).unwrap());peer.write_all(&[1]).unwrap();
+ reactor.submit(4,Request::ReadExact(socket,2),Instant::now()+Duration::from_millis(10)).unwrap();assert!(wait(&mut reactor,4).is_err());assert_eq!(reactor.resources(),1);assert!(reactor.ids.is_empty());
+ reactor.close(listener);assert_eq!(reactor.resources(),0);
+}
+#[test]
+fn service_frame_fragmented_headers_coalesced_empty_frames_and_mode_switch_preserve_bytes(){
+ let mut reactor=Reactor::new(4,8).unwrap();let(listener,address)=listen(&mut reactor);let mut peer=Peer::connect(address).unwrap();let socket=handle(request(&mut reactor,2,Request::Accept(listener)).unwrap());
+ reactor.submit(3,Request::ReadFrame(socket,8),Instant::now()+Duration::from_secs(1)).unwrap();peer.write_all(&[0,0]).unwrap();assert!(reactor.poll(Duration::ZERO).unwrap().is_empty());assert!(reactor.dirty.is_empty());
+ peer.write_all(&[0,3,1,2,3,0,0,0,0,b'a',b'\n',b'b',b'\n']).unwrap();assert!(matches!(wait(&mut reactor,3).unwrap(),Value::Frame(Some(bytes))if bytes==vec![1,2,3]));
+ assert!(matches!(request(&mut reactor,4,Request::ReadFrame(socket,8)).unwrap(),Value::Frame(Some(bytes))if bytes.is_empty()));
+ for(id,expected)in [(5,b"a".to_vec()),(6,b"b".to_vec())]{assert!(matches!(request(&mut reactor,id,Request::ReadLine(socket,8)).unwrap(),Value::Frame(Some(bytes))if bytes==expected));}
+ peer.shutdown(std::net::Shutdown::Write).unwrap();assert!(matches!(request(&mut reactor,7,Request::ReadFrame(socket,8)).unwrap(),Value::Frame(None)));
+ assert!(matches!(request(&mut reactor,8,Request::WriteFrame(socket,vec![7,8])).unwrap(),Value::Count(2)));let mut framed=[0;6];peer.read_exact(&mut framed).unwrap();assert_eq!(framed,[0,0,0,2,7,8]);
+ assert!(matches!(request(&mut reactor,9,Request::WriteLine(socket,b"ok".to_vec())).unwrap(),Value::Count(2)));let mut line=[0;3];peer.read_exact(&mut line).unwrap();assert_eq!(&line,b"ok\n");
+ assert!(reactor.submit(10,Request::WriteLine(socket,b"bad\nline".to_vec()),Instant::now()+Duration::from_secs(1)).is_err());assert!(reactor.contains(socket));
+}
+#[test]
+fn service_frame_oversize_and_mid_packet_eof_close_the_stream(){
+ for(mode,payload)in [(0,vec![0,0,0,9]),(0,vec![0,0]),(0,vec![0,0,0,3,1]),(1,b"without-newline".to_vec()),(1,b"ninebytes\n".to_vec())]{
+  let mut reactor=Reactor::new(4,8).unwrap();let(listener,address)=listen(&mut reactor);let mut peer=Peer::connect(address).unwrap();let socket=handle(request(&mut reactor,2,Request::Accept(listener)).unwrap());peer.write_all(&payload).unwrap();peer.shutdown(std::net::Shutdown::Write).unwrap();
+  let operation=if mode==0{Request::ReadFrame(socket,8)}else{Request::ReadLine(socket,8)};assert!(request(&mut reactor,3,operation).is_err());assert!(!reactor.contains(socket));assert!(reactor.contains(listener));
+ }
+}
+#[test]
+fn delimiter_reads_stop_at_terminator_and_keep_the_remainder(){
+ let mut reactor=Reactor::new(4,8).unwrap();let(listener,address)=listen(&mut reactor);let mut peer=Peer::connect(address).unwrap();
+ let socket=handle(request(&mut reactor,2,Request::Accept(listener)).unwrap());let deadline=Instant::now()+Duration::from_secs(1);
+ reactor.submit(3,Request::ReadUntil(socket,64,b"\r\n\r\n".to_vec()),deadline).unwrap();
+ peer.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+ assert!(reactor.poll(Duration::from_millis(5)).unwrap().is_empty(),"a partial delimiter must wait instead of returning early");
+ peer.write_all(b"\r\nBODY").unwrap();
+ assert!(matches!(wait(&mut reactor,3).unwrap(),Value::Frame(Some(bytes))if bytes==b"GET / HTTP/1.1\r\n\r\n"));
+ assert!(matches!(request(&mut reactor,4,Request::Read(socket,16)).unwrap(),Value::Bytes(bytes)if bytes==b"BODY".to_vec()));
+ assert!(reactor.submit(5,Request::ReadUntil(socket,4,b"0123456789".to_vec()),deadline).is_err());
+ assert!(reactor.submit(6,Request::ReadUntil(socket,4,Vec::new()),deadline).is_err());
+ peer.shutdown(std::net::Shutdown::Write).unwrap();
+ assert!(matches!(request(&mut reactor,7,Request::ReadUntil(socket,64,b"\r\n\r\n".to_vec())).unwrap(),Value::Frame(None)));
+}
+#[test]
+fn delimiter_reads_fail_closed_on_overflow_and_mid_terminator_eof(){
+ for(limit,payload)in [(4,b"0123456789\r\n\r\n".to_vec()),(8,b"no-terminator".to_vec())]{
+  let mut reactor=Reactor::new(4,8).unwrap();let(listener,address)=listen(&mut reactor);let mut peer=Peer::connect(address).unwrap();
+  let socket=handle(request(&mut reactor,2,Request::Accept(listener)).unwrap());peer.write_all(&payload).unwrap();peer.shutdown(std::net::Shutdown::Write).unwrap();
+  assert!(request(&mut reactor,3,Request::ReadUntil(socket,limit,b"\r\n\r\n".to_vec())).is_err());assert!(!reactor.contains(socket));assert!(reactor.contains(listener));
+ }
+}
+const CERT:&str=include_str!("../../../examples/http-service/tls/cert.pem");
+const KEY:&str=include_str!("../../../examples/http-service/tls/key.pem");
+const CA:&str=include_str!("../../../examples/http-service/tls/ca.pem");
+fn tls_listener(reactor:&mut Reactor)->(u64,SocketAddr){
+ let listener=handle(request(reactor,1,Request::TlsListen("127.0.0.1:0".parse().unwrap(),CERT.into(),KEY.into())).unwrap());
+ (listener,reactor.address(listener,false).unwrap())
+}
+/// Collects completions until every wanted id arrives, keeping the others so a
+/// test can still inspect a completion that landed earlier than expected.
+fn pump(reactor:&mut Reactor,wanted:&[u64],deadline:Instant)->Vec<(u64,io::Result<Value>)>{
+ let mut got:Vec<(u64,io::Result<Value>)>=vec![];
+ loop{
+  if wanted.iter().all(|id|got.iter().any(|(done,_)|done==id)){return got;}
+  for done in reactor.poll(Duration::from_millis(10)).unwrap(){got.push((done.id,done.result));}
+  assert!(Instant::now()<deadline,"timed out waiting for {:?}, got {:?}",wanted,got);
+ }
+}
+fn take(got:&mut Vec<(u64,io::Result<Value>)>,id:u64)->io::Result<Value>{
+ let index=got.iter().position(|(done,_)|*done==id).unwrap_or_else(||panic!("completion {id} missing"));
+ got.remove(index).1
+}
+/// Accept, hand the server socket a read, and only then finish the client
+/// connect: the server side handshakes lazily, so a peer that never reads
+/// cannot complete a client handshake.
+fn handshake(reactor:&mut Reactor,deadline:Instant)->(u64,u64,u64){
+ let(listener,address)=tls_listener(reactor);
+ reactor.submit(2,Request::Accept(listener),deadline).unwrap();
+ reactor.submit(3,Request::TlsConnect(address,"localhost".into(),Some(CA.into())),deadline).unwrap();
+ let mut events=pump(reactor,&[2],deadline);
+ let server=handle(take(&mut events,2).unwrap());
+ reactor.submit(4,Request::ReadExact(server,4),deadline).unwrap();
+ events.append(&mut pump(reactor,&[3],deadline));
+ let client=handle(take(&mut events,3).unwrap_or_else(|_|panic!("connect result missing: {events:?}")));
+ (listener,client,server)
+}
+#[test]
+fn tls_client_connect_means_the_handshake_already_finished(){
+ let mut reactor=Reactor::new(8,8).unwrap();let deadline=Instant::now()+Duration::from_secs(10);
+ let(listener,client,server)=handshake(&mut reactor,deadline);
+ assert_ne!(client,server);
+ // No plaintext has been exchanged yet, but the session is established.
+ reactor.submit(5,Request::Write(client,b"ping".to_vec()),deadline).unwrap();
+ let mut results=pump(&mut reactor,&[4,5],deadline);
+ let received=take(&mut results,4);let wrote=take(&mut results,5);
+ assert!(matches!(&received,Ok(Value::Bytes(bytes))if bytes==b"ping"),"server got {received:?}, client write was {wrote:?}");
+ assert!(matches!(wrote,Ok(Value::Count(4))),"client must report four accepted bytes, got {wrote:?}");
+ reactor.submit(6,Request::Write(server,b"pong".to_vec()),deadline).unwrap();
+ reactor.submit(7,Request::ReadExact(client,4),deadline).unwrap();
+ let mut results=pump(&mut reactor,&[6,7],deadline);
+ assert!(matches!(take(&mut results,7),Ok(Value::Bytes(bytes))if bytes==b"pong"),"client must receive the decrypted response");
+ assert!(matches!(request(&mut reactor,8,Request::PeerAddr(client)).unwrap(),Value::Address(_)));
+ assert!(reactor.close(client));assert!(reactor.close(server));assert!(reactor.close(listener));
+}
+#[test]
+fn tls_client_rejects_a_certificate_for_another_name(){
+ let mut reactor=Reactor::new(4,8).unwrap();let(listener,address)=tls_listener(&mut reactor);let deadline=Instant::now()+Duration::from_secs(10);
+ reactor.submit(2,Request::Accept(listener),deadline).unwrap();
+ reactor.submit(3,Request::TlsConnect(address,"not-the-owner.test".into(),Some(CA.into())),deadline).unwrap();
+ let mut events=pump(&mut reactor,&[2],deadline);
+ let server=handle(take(&mut events,2).unwrap());
+ // Without a pending read the server never answers the ClientHello, so the
+ // client could not even learn which certificate to reject.
+ reactor.submit(4,Request::ReadExact(server,64),deadline).unwrap();
+ // The rejection now happens on connect, not on the first write: "connected"
+ // must mean the handshake verified the peer.
+ events.append(&mut pump(&mut reactor,&[3],deadline));
+ let failed=take(&mut events,3);
+ assert!(matches!(failed,Err(ref error)if matches!(error.kind(),io::ErrorKind::InvalidData)),"expected a certificate error, got {failed:?}");
+ assert_eq!(reactor.resources(),2,"only the listener and the accepted stream may remain");
+}
+#[test]
+fn a_stalled_tls_handshake_is_closed_when_the_window_expires(){
+ let mut reactor=Reactor::new(4,8).unwrap().with_handshake_timeout(Duration::from_millis(150));
+ let(listener,address)=tls_listener(&mut reactor);let deadline=Instant::now()+Duration::from_secs(5);
+ reactor.submit(2,Request::Accept(listener),deadline).unwrap();
+ let peer=Peer::connect(address).unwrap();
+ let mut opened=pump(&mut reactor,&[2],deadline);
+ let server=handle(take(&mut opened,2).unwrap());
+ assert!(reactor.contains(server));
+ let until=Instant::now()+Duration::from_secs(3);
+ while reactor.contains(server){
+  assert!(Instant::now()<until,"a stalled handshake must not outlive its window");
+  let _=reactor.poll(Duration::from_millis(40)).unwrap();
+ }
+ assert!(reactor.contains(listener),"the listener itself must stay usable");
+ drop(peer);
+}
+#[test]
+fn an_established_tls_connection_outlives_the_handshake_window(){
+ let mut reactor=Reactor::new(8,8).unwrap().with_handshake_timeout(Duration::from_millis(300));
+ let deadline=Instant::now()+Duration::from_secs(10);
+ let(listener,client,server)=handshake(&mut reactor,deadline);
+ // The window is far shorter than this idle stretch: once the handshake is
+ // done the clock must stop, or every quiet keep-alive would be reaped.
+ let idle=Instant::now()+Duration::from_millis(700);
+ while Instant::now()<idle{let _=reactor.poll(Duration::from_millis(50)).unwrap();}
+ assert!(reactor.contains(client)&&reactor.contains(server),"an established connection was reaped by the handshake window");
+ assert!(reactor.close(client));assert!(reactor.close(server));assert!(reactor.close(listener));
+}

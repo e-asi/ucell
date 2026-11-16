@@ -1,0 +1,53 @@
+// Source-first development example; runtime debugging is deferred.
+struct Document { title:String, tags:Vec<String> }
+enum Outcome { Empty, Loaded(Document), Failed(String) }
+
+fn document()->Document {
+    let tags:Vec<String>=vec_new();
+    vec_push(tags,"language");
+    Document{title:"ucell",tags:tags}
+}
+fn describe(outcome:Outcome) {
+    match outcome {
+        Outcome::Empty=>{print("empty\n");},
+        Outcome::Loaded(item)=>{
+            print(item.title);
+            print("; tags=");
+            print_u64(len(item.tags));
+            print("\n");
+        },
+        Outcome::Failed(message)=>{print(message);print("\n");}
+    }
+}
+fn main()->i64 {
+    let doc=document();
+    doc.title=str_concat(doc.title," development");
+    vec_push(doc.tags,"heap values");
+    let backup=clone(doc);
+
+    let library:Vec<Document>=vec_new();
+    vec_push(library,doc);
+    vec_push(library[0].tags,"ownership");
+    vec_extend(library,library);
+    vec_reverse(library);
+    vec_swap(library,0,1);
+    vec_truncate(library,1);
+    let popped:Option<Document>=vec_pop(library);
+    match popped {
+        Some(item)=>{describe(Outcome::Loaded(item));},
+        None=>{describe(Outcome::Empty);}
+    }
+    describe(Outcome::Loaded(backup));
+
+    let batches:Vec<Vec<String>>=vec_new();
+    let row:Vec<String>=vec_new();
+    vec_push(row,"nested");
+    vec_push(batches,row);
+    vec_push(batches[0],"updated");
+    print_u64(len(batches[0]));
+    print("\n");
+    print_bool(vec_is_empty(library));
+    print("\n");
+    describe(Outcome::Failed("finished"));
+    return 0;
+}

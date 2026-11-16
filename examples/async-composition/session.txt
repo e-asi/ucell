@@ -1,0 +1,3 @@
+async fn flag(label:String,value:bool)->bool{print(label);await std::time::sleep_ms(0);return value;}
+let accepted=await flag("a",true)&&!await flag("b",false);
+accepted||await flag("skip",false)

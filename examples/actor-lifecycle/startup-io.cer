@@ -1,0 +1,17 @@
+actor Document {
+    state { @id(1) text:String="" }
+    on @id(1) Init(path:String)->Result<bool,String> {
+        let content=await std::fs::read_text(path,4096);
+        match content {
+            Ok(text)=>{ state.text=text;return Ok(true); },
+            Err(error)=>{ return Err(error); },
+        }
+    }
+    on @id(2) Read()->String { return state.text; }
+}
+actor Host {
+    on @id(1) Open(path:String)->Result<Option<ActorRef<Document>>,String> {
+        let spec=supervise_start(Document::Init(path),"temporary",4,1000,1000);
+        return child_ready(spec,Document,2000);
+    }
+}

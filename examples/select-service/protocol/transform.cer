@@ -1,0 +1,18 @@
+module protocol.transform;
+
+pub fn parse(text:String)->Result<Json,String>{
+    std::time::sleep_ms(0);
+    return std::json::parse(text);
+}
+pub fn encode(document:Json)->Binary{
+    std::time::sleep_ms(0);
+    return std::text::encode_utf8(std::json::stringify(document));
+}
+pub fn parser()->Fn<String,Result<Json,String>>{
+    std::time::sleep_ms(0);
+    return fn_ref(parse);
+}
+pub fn configured_encode(prefix:String,document:Json)->Binary{
+    std::time::sleep_ms(0);
+    return std::text::encode_utf8(str_concat(prefix,std::json::stringify(document)));
+}

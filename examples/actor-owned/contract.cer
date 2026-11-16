@@ -1,0 +1,27 @@
+// Portable contract/default-value example. Handler execution uses the VM
+// Actor profile; these values are never native-pointer ABI payloads.
+struct Document { title:String, bytes:Binary }
+enum Selection { Empty, Pick(Document) }
+
+actor Library {
+ state {
+  @id(1) documents:Vec<Document>=vec_new()
+  @id(2) by_title:Map<String,Document>=#{}
+  @id(3) last:Selection=Selection::Pick(Document{title:"boot",bytes:<<0,255>>})
+  @id(4) label:String="图书库"
+  @id(5) payload:Binary=<<0,255>>
+  @id(6) counts:Vec<i64>=vec_from([1,2])
+ }
+
+ on @id(1) Echo(document:Document)->Selection {
+  return Selection::Pick(document);
+ }
+
+ on @id(2) Label(value:String)->String { return value; }
+ on @id(3) Bytes(value:Binary)->Binary { return value; }
+
+ on @id(4) Nested(value:Option<Result<Map<String,Vec<Document>>,String>>)
+   ->Option<Result<Map<String,Vec<Document>>,String>> {
+  return value;
+ }
+}

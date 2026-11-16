@@ -1,0 +1,36 @@
+module app;
+import service.server;
+
+actor ShutdownTimer {
+    async on @id(1) After(milliseconds:u64){await std::time::sleep_ms(milliseconds);await std::process::request_shutdown();}
+}
+async fn main()->Result<u64,String> {
+    let arguments:Vec<String>=await std::env::args();
+    if len(arguments)>3{return Err("usage: ADDRESS [length|line] [stop-after-ms]");}
+    let address:String="127.0.0.1:4051";
+    let lines:bool=false;
+    let stop_after:u64=0;
+    if len(arguments)>0{address=clone(arguments)[0];}
+    if len(arguments)>1{
+        if str_eq(clone(arguments)[1],"line"){lines=true;}
+        else{if !str_eq(clone(arguments)[1],"length"){return Err("protocol must be length or line");}}
+    }
+    if len(arguments)>2{
+        match std::json::parse(clone(arguments)[2]){
+            Ok(value)=>{match std::json::as_u64(value){Some(ms)=>{stop_after=ms;},None=>{return Err("stop-after-ms must be an unsigned integer");}}},
+            Err(error)=>{return Err(error);},
+        }
+        if stop_after>600000{return Err("stop-after-ms exceeds 10 minutes");}
+    }
+    let server:ActorRef<Server>=await spawn(Server);
+    match await call(server,Server::Start(address,lines)){Ok(started)=>{},Err(error)=>{return Err(error);}}
+    let timer:Option<ActorRef<ShutdownTimer>>=None;
+    if stop_after>0{
+        let clock:ActorRef<ShutdownTimer>=await spawn(ShutdownTimer);timer=Some(clock);
+        await send(clock,ShutdownTimer::After(stop_after));
+    }
+    await std::process::wait_shutdown();
+    let total:u64=await call(server,Server::Stop());await stop(server,Server);
+    match timer{Some(clock)=>{await stop(clock,ShutdownTimer);},None=>{}}
+    return Ok(total);
+}

@@ -1,0 +1,40 @@
+actor Worker {
+    state { @id(1) total:u64=0 }
+    on @id(1) Add(value:u64)->u64 { state.total+=value;return state.total; }
+    on @id(2) Crash(divisor:u64)->u64 { return state.total/divisor; }
+}
+actor Gateway {
+    state { @id(1) children:Vec<ChildRef<Worker>>=vec_new() }
+    async on @id(1) Create(policy:String)->u64 {
+        let spec:ChildRef<Worker>=await supervise(Worker,policy,3,1000);
+        vec_push(state.children,spec);
+        return len(state.children);
+    }
+    async on @id(2) Add(index:u64,value:u64)->u64 {
+        let spec:ChildRef<Worker>=state.children[index];
+        let worker:ActorRef<Worker>=await child(spec,Worker);
+        let total:u64=await call(worker,Worker::Add(value));
+        return total;
+    }
+    async on @id(3) Crash(index:u64)->ActorExit {
+        let spec:ChildRef<Worker>=state.children[index];
+        let worker:ActorRef<Worker>=await child(spec,Worker);
+        let watch:MonitorRef<Worker>=await monitor(worker,Worker);
+        await send(worker,Worker::Crash(0));
+        let reason:ActorExit=await down(watch,Worker);
+        return reason;
+    }
+    async on @id(4) Stop(index:u64)->ActorExit {
+        let spec:ChildRef<Worker>=state.children[index];
+        let worker:ActorRef<Worker>=await child(spec,Worker);
+        let watch:MonitorRef<Worker>=await monitor(worker,Worker);
+        await stop(worker,Worker);
+        let reason:ActorExit=await down(watch,Worker);
+        return reason;
+    }
+    async on @id(5) Remove(index:u64) {
+        let spec:ChildRef<Worker>=state.children[index];
+        await unsupervise(spec,Worker);
+        vec_remove(state.children,index);
+    }
+}

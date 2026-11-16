@@ -1,0 +1,7 @@
+Add(5)
+:upgrade
+Add(7)
+Label()
+:upgrade
+Total()
+:quit

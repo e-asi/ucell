@@ -1,0 +1,29 @@
+actor Worker {
+    state { @id(1) total:u64=0 }
+    on @id(1) Add(value:u64)->u64 { state.total+=value;return state.total; }
+}
+actor Registry {
+    state { @id(1) workers:Vec<ActorRef<Worker>>=vec_new() }
+    async on @id(1) Create(name:String)->bool {
+        let worker:ActorRef<Worker>=await spawn(Worker);
+        vec_push(state.workers,worker);
+        let registered:bool=await register(worker,Worker,name);
+        return registered;
+    }
+    async on @id(2) Find(name:String)->Option<ActorRef<Worker>> {
+        let found:Option<ActorRef<Worker>>=await whereis(Worker,name);
+        return found;
+    }
+    async on @id(3) Add(index:u64,value:u64)->u64 {
+        let worker:ActorRef<Worker>=state.workers[index];
+        let total:u64=await call(worker,Worker::Add(value));
+        return total;
+    }
+    async on @id(4) Remove(index:u64,name:String)->bool {
+        let worker:ActorRef<Worker>=state.workers[index];
+        let removed:bool=await unregister(worker,Worker,name);
+        await stop(worker,Worker);
+        vec_remove(state.workers,index);
+        return removed;
+    }
+}

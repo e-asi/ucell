@@ -1,0 +1,19 @@
+struct Document { title:String,bytes:Binary }
+async fn hold()->i64 { return 0; }
+
+actor Store {
+    state {
+        @id(1) label:String="changed default"
+        @id(2) items:Vec<i64>=vec_from([9])
+        @id(3) lookup:Map<i64,i64>=#{9=>9}
+        @id(4) blob:Binary=<<9>>
+        @id(5) total:i64=0
+        @id(6) document:Document=Document{title:"changed default",bytes:<<9>>}
+        @id(7) added:String="new field"
+    }
+    async on @id(1) Add(value:i64)->i64 {
+        let token=await hold();
+        state.total+=value+100;
+        return state.total;
+    }
+}

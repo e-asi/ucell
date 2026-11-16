@@ -1,0 +1,8 @@
+module codec;
+fn document(text:String)->Result<Json,String> {
+    let bytes:Binary=std::text::encode_utf8(text);
+    match std::text::decode_utf8(bytes) {
+        Ok(decoded)=>{return std::json::parse(decoded);},
+        Err(error)=>{return Err(error);},
+    }
+}

@@ -1,0 +1,3 @@
+actor Worker {
+    on @id(1) Ping(value:u64)->u64 { return value+1; }
+}

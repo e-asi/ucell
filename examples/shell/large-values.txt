@@ -1,0 +1,45 @@
+let full:[i64;32]=[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31];
+full
+let window:[i64]=full[0..32];
+window
+let original:[i64;32]=full;
+full[31]=99;
+full[31]
+original[31]
+window[31]
+let index:i64=0;
+while index<4 { full[index]+=1; index+=1; }
+full
+fn sum(values:[i64])->i64 { let total:i64=0; for value in values { total+=value; } return total; }
+sum(window)
+let title:String="retained";
+str_push(title," values");
+title
+let numbers:Vec<i64>=vec_from([2,3,5]);
+vec_push(numbers,7);
+numbers[0]+=10;
+numbers
+let labels:Map<i64,String>=#{1=>"one",2=>"two"};
+map_put(labels,3,"three");
+labels
+let bytes:Binary=<<0,1,255>>;
+binary_push(bytes,42);
+bytes
+struct Document { title:String, numbers:Vec<i64> }
+let document:Document=Document { title:clone(title), numbers:clone(numbers) };
+str_push(document.title,"!");
+vec_push(document.numbers,11);
+document
+enum Message { Empty, Ready(Document), Failed(String) }
+let message:Message=Message::Ready(clone(document));
+message
+fn item_count(message:Message)->u64 { match message { Message::Empty=>{return 0;}, Message::Ready(document)=>{return len(document.numbers);}, Message::Failed(reason)=>{return str_len(reason);} } }
+item_count(clone(message))
+let documents:Vec<Document>=vec_new();
+vec_push(documents,clone(document));
+documents[0].numbers[0]+=1;
+documents
+document
+:bindings
+:definitions
+:quit

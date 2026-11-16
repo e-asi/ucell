@@ -1,0 +1,12 @@
+actor Files {
+    state {}
+    async on @id(1) Load(path:String)->Result<String,String> {
+        let text:Result<String,String>=await std::fs::read_text(path,4096);
+        return text;
+    }
+}
+async fn main()->Result<String,String> {
+    let files:ActorRef<Files>=await spawn(Files);
+    let text:Result<String,String>=await call(files,Files::Load("message.txt"));
+    return text;
+}

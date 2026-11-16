@@ -1,0 +1,42 @@
+// Tail expressions must work in the recursive native backend too.
+fn identity<T>(value:T)->T {
+    value
+}
+fn inferred()->u64 {
+    identity(identity(7))
+}
+fn wrap(value:u64)->Option<Result<u64,bool>> {
+    Some(Ok(value))
+}
+fn forward(value:u64)->Option<Result<u64,bool>> {
+    wrap(value)
+}
+fn difference(value:u64)->u64 {
+    value-7
+}
+fn empty()->Option<Result<u64,bool>> {
+    None
+}
+fn empty_status()->i64 {
+    match empty() {
+        Some(inner)=>{return 45;},
+        None=>{return 0;}
+    }
+}
+fn main()->i64 {
+    if inferred()!=7 {return 47;}
+    if empty_status()!=0 {return 46;}
+    match forward(18446744073709551615) {
+        Some(inner)=>{
+            match inner {
+                Ok(number)=>{
+                    if number!=18446744073709551615 {return 41;}
+                    if difference(12)!=5 {return 42;}
+                    return 0;
+                },
+                Err(reason)=>{return 43;}
+            }
+        },
+        None=>{return 44;}
+    }
+}

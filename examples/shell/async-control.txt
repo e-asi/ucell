@@ -1,0 +1,34 @@
+let count:i64=0;
+let text:String="kept";
+async fn step(value:i64)->i64 { if value<0 {return value;} await std::time::sleep_ms(0); return value+1; }
+:begin
+while count<4 {
+    count+=1;
+    if count==2 {continue;}
+    let next=await step(count);
+    if next>3 {break;}
+    str_push(text,"!");
+}
+count
+:end
+text
+:begin
+if count>0 {
+    let suffix="branch";
+    await std::time::sleep_ms(0);
+    str_push(text,suffix);
+} else {
+    await std::time::sleep_ms(0);
+    count=1;
+}
+text
+:end
+:begin
+for item in [1,2,3] {
+    let next=await step(item);
+    count+=next;
+}
+count
+:end
+:bindings
+:quit

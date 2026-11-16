@@ -1,0 +1,38 @@
+fn log(text:String) { print(text); }
+fn finish(text:String)->String {
+    log("sync;");
+    return str_concat(text,"done");
+}
+async fn suffix(text:String)->String {
+    log("leaf;");
+    await std::time::sleep_ms(1);
+    print_bool(true);
+    return str_concat(text,"!");
+}
+async fn relay(text:String)->String {
+    print("relay=");
+    print(text);
+    print(";");
+    let result:String=await suffix(text);
+    print_u64(7);
+    return result;
+}
+async fn pause() {
+    print("unit;");
+    await std::time::sleep_ms(1);
+}
+async fn main()->String {
+    print_i64(-3);
+    let result:String=await relay("hello");
+    await pause();
+    return finish(result);
+}
+actor Trace {
+    state { @id(1) value:String="" }
+    async on @id(1) Run(text:String)->String {
+        state.value="pending";
+        let result:String=await relay(text);
+        state.value=result;
+        return state.value;
+    }
+}

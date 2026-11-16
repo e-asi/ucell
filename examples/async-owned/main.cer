@@ -1,0 +1,22 @@
+// Process-local Owned async VM profile. Await intents are handled explicitly
+// by the host; these declarations do not automatically perform network I/O.
+async fn enrich(input:String)->String {
+    return str_concat(input, "!");
+}
+fn append(text:String,tail:String)->String { return str_concat(text,tail); }
+
+async fn workflow(seed:String)->String {
+    let values:Vec<String>=[str_concat(seed, "-") || n <- [1, 2], n > 0];
+    let combined:String="";
+    for item in values {
+        str_push(combined, item);
+    }
+    let first:String=await enrich(combined);
+    let count:i64=0;
+    while count < 2 {
+        str_push(first, "x");
+        count += 1;
+    }
+    let second:String=await enrich(first);
+    return append(second, seed);
+}

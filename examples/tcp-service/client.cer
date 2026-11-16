@@ -1,0 +1,16 @@
+actor Client {
+    async on @id(1) Run(address:String)->Result<Binary,String> {
+        let socket:u64=0;
+        match await std::net::tcp_connect(address) {
+            Ok(value)=>{socket=value;},
+            Err(error)=>{return Err(error);},
+        }
+        match await std::net::tcp_write(socket,<<1>>) {
+            Ok(count)=>{},
+            Err(error)=>{await std::net::tcp_close(socket);return Err(error);},
+        }
+        let response:Result<Binary,String>=await std::net::tcp_read_exact(socket,8);
+        await std::net::tcp_close(socket);
+        return response;
+    }
+}

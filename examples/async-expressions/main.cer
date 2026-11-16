@@ -1,0 +1,11 @@
+fn mark(label:String,value:i64)->i64{print(label);return value;}
+fn pair(a:i64,b:i64)->i64{return a*10+b;}
+async fn number(label:String,value:i64)->i64{print(label);await std::time::sleep_ms(0);return value;}
+async fn main()->i64{
+ let value=mark("a",2)+await number("b",3)*await number("c",4);
+ value+=await number("d",1);
+ let nested=await number("g",pair(mark("e",1),await number("f",2)));
+ if await number("h",value)>10&&pair(await number("i",1),2)==12{
+  return value+nested+pair(mark("j",2),await number("k",3));
+ }return 0;
+}

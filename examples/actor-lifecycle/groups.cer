@@ -1,0 +1,53 @@
+actor Worker {
+    state { @id(1) total:u64=0 }
+    on @id(1) Add(value:u64)->u64 { state.total+=value;return state.total; }
+    on @id(2) Read()->u64 { return state.total; }
+    on @id(3) Crash(divisor:u64)->u64 { return state.total/divisor; }
+}
+actor Fleet {
+    state { @id(1) members:Vec<ChildRef<Worker>>=vec_new() }
+    on @id(1) Configure(strategy:String,limit:u64) { supervision(Fleet,strategy,limit,1000); }
+    on @id(2) Create(policy:String)->u64 {
+        let spec=supervise(Worker,policy,32,1000);
+        vec_push(state.members,spec);
+        return len(state.members);
+    }
+    on @id(3) Add(index:u64,value:u64)->Result<Option<u64>,String> {
+        let spec:ChildRef<Worker>=state.members[index];
+        let worker=child(spec,Worker);
+        let reply=request(worker,Worker::Add(value));
+        return receive(reply,Worker::Add,1000);
+    }
+    on @id(4) Read(index:u64)->Result<Option<u64>,String> {
+        let spec:ChildRef<Worker>=state.members[index];
+        let worker=child(spec,Worker);
+        let reply=request(worker,Worker::Read());
+        return receive(reply,Worker::Read,1000);
+    }
+    on @id(5) Crash(index:u64)->ActorExit {
+        let spec:ChildRef<Worker>=state.members[index];
+        let worker=child(spec,Worker);
+        let watch=monitor(worker,Worker);
+        let reply=request(worker,Worker::Crash(0));
+        let completion=receive(reply,Worker::Crash,1000);
+        return down(watch,Worker);
+    }
+    on @id(6) Status(index:u64)->Option<ActorRef<Worker>> {
+        let spec:ChildRef<Worker>=state.members[index];
+        return child_status(spec,Worker);
+    }
+    on @id(7) Terminate(index:u64)->bool {
+        let spec:ChildRef<Worker>=state.members[index];
+        return terminate_child(spec,Worker);
+    }
+    on @id(8) Restart(index:u64)->ActorRef<Worker> {
+        let spec:ChildRef<Worker>=state.members[index];
+        return restart_child(spec,Worker);
+    }
+    on @id(9) Remove(index:u64) {
+        let spec:ChildRef<Worker>=state.members[index];
+        unsupervise(spec,Worker);
+        vec_remove(state.members,index);
+    }
+    on @id(10) Info()->SupervisionInfo { return supervision_info(Fleet); }
+}

@@ -1,0 +1,101 @@
+module net.pool;
+import net.connection;
+
+struct Lease{pool:Ref,index:u64,token:u64,worker:ActorRef<Connection>}
+actor Pool {
+    state {
+        @id(1) slots:Vec<Option<ChildRef<Connection>>>=vec_new()
+        @id(2) busy:Vec<bool>=vec_new()
+        @id(3) tokens:Vec<u64>=vec_new()
+        @id(4) touched:Vec<u64>=vec_new()
+        @id(5) identity:Option<Ref>=None
+        @id(6) next:u64=1
+        @id(7) closing:bool=false
+        @id(8) address:String=""
+        @id(9) connect_ms:u64=500
+        @id(10) idle_ms:u64=1000
+    }
+    async on @id(1) Init(address:String,capacity:u64,connect_ms:u64,idle_ms:u64)->Result<bool,String> {
+        if state.closing || len(state.slots)!=0{return Err("pool already initialized or closing");}
+        if capacity==0 || capacity>16 || connect_ms==0 || connect_ms>2000 || idle_ms==0{return Err("invalid pool bounds");}
+        await supervision(Pool,"one_for_one",16,10000);
+        await supervision_backoff(Pool,5,100,0,1000);
+        let identity:Ref=await make_ref();state.identity=Some(identity);state.address=address;state.connect_ms=connect_ms;state.idle_ms=idle_ms;
+        let index:u64=0;
+        while index<capacity{
+            let empty:Option<ChildRef<Connection>>=None;vec_push(state.slots,empty);vec_push(state.busy,false);vec_push(state.tokens,0);vec_push(state.touched,0);index+=1;
+        }
+        return Ok(true);
+    }
+    async on @id(2) Checkout()->Result<Lease,String> {
+        if state.closing{return Err("pool is draining");}
+        let index:u64=0;
+        while index<len(state.slots){
+            if !state.busy[index]{
+                let spec:Option<ChildRef<Connection>>=state.slots[index];
+                match spec{Some(value)=>{},None=>{
+                    let child=await supervise_start(Connection::Init(clone(state.address),state.connect_ms),"permanent",8,10000,3000);
+                    let filled:Option<ChildRef<Connection>>=Some(child);state.slots[index]=filled;spec=Some(child);
+                }}
+                match spec{Some(child)=>{
+                    let worker:Option<ActorRef<Connection>>=None;
+                    match await child_ready(child,Connection,3500){
+                        Ok(value)=>{worker=value;},Err(error)=>{await unsupervise(child,Connection);let empty:Option<ChildRef<Connection>>=None;state.slots[index]=empty;return Err(error);},
+                    }
+                    match worker{Some(target)=>{
+                        let token:u64=state.next;state.next+=1;
+                        match await try_request(target,Connection::Grant(token)){
+                            Ok(reply)=>{match await receive(reply,Connection::Grant,3500){
+                                Ok(value)=>{match value{Some(granted)=>{match granted{
+                                    Ok(changed)=>{state.busy[index]=true;state.tokens[index]=token;
+                                        match state.identity{Some(identity)=>{return Ok(Lease{pool:identity,index:index,token:token,worker:target});},None=>{return Err("pool is uninitialized");}}
+                                    },Err(error)=>{return Err(error);},
+                                }},None=>{await cancel_request(reply);return Err("lease grant timed out");}}},
+                                Err(error)=>{return Err(error);},
+                            }},Err(error)=>{return Err(error);},
+                        }
+                    },None=>{return Err("connection is recovering");}}
+                },None=>{return Err("missing child specification");}}
+            }
+            index+=1;
+        }
+        return Err("pool exhausted");
+    }
+    async on @id(3) Checkin(lease:Lease)->Result<bool,String> {
+        let index:u64=lease.index;
+        if index>=len(state.slots){return Err("invalid lease index");}
+        match state.identity{Some(identity)=>{if !await ref_eq(identity,lease.pool){return Err("lease belongs to another pool");}},None=>{return Err("pool is uninitialized");}}
+        if !state.busy[index] || state.tokens[index]!=lease.token{return Err("stale lease");}
+        match state.slots[index]{Some(child)=>{
+            match await child_status(child,Connection){Some(worker)=>{
+                match await try_request(worker,Connection::Release(lease.token)){
+                    Ok(reply)=>{match await receive(reply,Connection::Release,3500){
+                        Ok(value)=>{match value{Some(released)=>{},None=>{await cancel_request(reply);return Err("release timed out");}}},
+                        Err(error)=>{},
+                    }},Err(error)=>{},
+                }
+            },None=>{}}
+        },None=>{}}
+        state.busy[index]=false;let touched:u64=await std::time::monotonic_ms();state.touched[index]=touched;return Ok(true);
+    }
+    async on @id(4) ReapIdle()->u64 {
+        let now:u64=await std::time::monotonic_ms();let index:u64=0;let count:u64=0;
+        while index<len(state.slots){
+            if !state.busy[index] && now-state.touched[index]>=state.idle_ms{
+                match state.slots[index]{Some(child)=>{await unsupervise(child,Connection);let empty:Option<ChildRef<Connection>>=None;state.slots[index]=empty;count+=1;},None=>{}}
+            }
+            index+=1;
+        }
+        return count;
+    }
+    async on @id(5) Drain()->u64 {
+        state.closing=true;await supervision_drain(Pool);
+        let count:u64=0;for busy in state.busy{if busy{count+=1;}}return count;
+    }
+    async on @id(6) Close()->Result<bool,String> {
+        if !state.closing{return Err("drain pool before closing");}
+        for busy in state.busy{if busy{return Err("pool still has checked-out leases");}}
+        for slot in state.slots{match slot{Some(child)=>{await unsupervise(child,Connection);},None=>{}}}
+        vec_clear(state.slots);return Ok(true);
+    }
+}

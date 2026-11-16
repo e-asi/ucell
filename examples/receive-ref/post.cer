@@ -1,0 +1,26 @@
+fn main()->Result<Option<i64>,String> {
+    let peer=spawn(Peer);
+    let identity=make_ref();
+    let result=request(peer,Peer::Protocol(identity));
+    return receive(result,Peer::Protocol,1000);
+}
+
+actor Peer {
+    state { @id(1) count:i64=0 }
+    on @id(1) Payload(value:i64)->i64 { return value; }
+    on @id(2) Protocol(identity:Ref)->i64 {
+        let me=self(Peer);
+        post(me,identity,Peer::Payload(7));
+        post(me,identity,Peer::Payload(8));
+        let first=receive(identity,Peer::Payload,0);
+        let second=receive(identity,Peer::Payload,0);
+        return unpack(first)*10+unpack(second);
+    }
+}
+
+fn unpack(value:Result<Option<i64>,String>)->i64 {
+    match value {
+        Ok(item)=>{match item {Some(number)=>{return number;},None=>{return 0;}}},
+        Err(error)=>{return -1;}
+    }
+}

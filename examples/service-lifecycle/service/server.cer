@@ -1,0 +1,42 @@
+module service.server;
+import service.acceptor;
+import service.worker;
+import domain.counter;
+
+actor Server {
+    state {
+        @id(1) listener:Option<u64>=None
+        @id(2) acceptor:Option<ActorRef<Acceptor>>=None
+        @id(3) counter:Option<ActorRef<Counter>>=None
+        @id(4) workers:Vec<ActorRef<Worker>>=vec_new()
+    }
+    async on @id(1) Start(address:String,lines:bool)->Result<bool,String> {
+        match state.listener{Some(value)=>{return Err("service already started");},None=>{}}
+        let listener:u64=0;
+        match await std::net::tcp_listen(address){Ok(value)=>{listener=value;},Err(error)=>{return Err(error);}}
+        let counter:ActorRef<Counter>=await spawn(Counter);
+        let acceptor:ActorRef<Acceptor>=await spawn(Acceptor);
+        match await controlling_process(acceptor,Acceptor,listener) {
+            Ok(changed)=>{},Err(error)=>{
+                await std::net::tcp_close(listener);
+                await stop(acceptor,Acceptor);await stop(counter,Counter);return Err(error);
+            },
+        }
+        let index:u64=0;
+        while index<2{let worker:ActorRef<Worker>=await spawn(Worker);vec_push(state.workers,worker);index+=1;}
+        state.listener=Some(listener);state.acceptor=Some(acceptor);state.counter=Some(counter);
+        await send(acceptor,Acceptor::Run(listener,clone(state.workers),counter,lines));
+        return Ok(true);
+    }
+    async on @id(2) Stop()->u64 {
+        // First stop admission, then wait at mailbox barriers. No Actor is
+        // killed while its current request is still running.
+        match state.listener{Some(listener)=>{await std::net::tcp_close(listener);state.listener=None;},None=>{}}
+        match clone(state.acceptor){Some(acceptor)=>{await call(acceptor,Acceptor::Done());await stop(acceptor,Acceptor);state.acceptor=None;},None=>{}}
+        for worker in state.workers{await call(worker,Worker::Done());await stop(worker,Worker);}
+        vec_clear(state.workers);
+        let total:u64=0;
+        match clone(state.counter){Some(counter)=>{total=await call(counter,Counter::Total());await stop(counter,Counter);state.counter=None;},None=>{}}
+        return total;
+    }
+}

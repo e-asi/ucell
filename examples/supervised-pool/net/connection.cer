@@ -1,0 +1,43 @@
+module net.connection;
+
+actor Connection {
+    state {
+        @id(1) address:String=""
+        @id(2) socket:Option<u64>=None
+        @id(3) lease:u64=0
+        @id(4) connect_ms:u64=500
+    }
+    async on @id(1) Init(address:String,timeout:u64)->Result<bool,String> {
+        state.address=address;state.connect_ms=timeout;
+        match await std::net::tcp_connect_timeout(clone(state.address),timeout){
+            Ok(socket)=>{state.socket=Some(socket);return Ok(true);},Err(error)=>{return Err(error);},
+        }
+    }
+    async on @id(2) Grant(token:u64)->Result<bool,String> {
+        if state.lease!=0{return Err("connection is leased");}
+        match state.socket{Some(socket)=>{},None=>{
+            match await std::net::tcp_connect_timeout(clone(state.address),state.connect_ms){
+                Ok(socket)=>{state.socket=Some(socket);},Err(error)=>{return Err(error);},
+            }
+        }}
+        state.lease=token;return Ok(true);
+    }
+    async on @id(3) Exchange(token:u64,packet:Binary,timeout:u64)->Result<Binary,String> {
+        if token==0 || state.lease!=token{return Err("stale connection lease");}
+        let socket:u64=0;
+        match state.socket{Some(value)=>{socket=value;},None=>{return Err("connection is closed");}}
+        match await std::net::tcp_write_frame_timeout(socket,packet,timeout){
+            Ok(count)=>{},Err(error)=>{await std::net::tcp_close(socket);state.socket=None;return Err(error);},
+        }
+        match await std::net::tcp_read_frame_timeout(socket,4096,timeout){
+            Ok(value)=>{match value{Some(bytes)=>{return Ok(bytes);},None=>{}}},
+            Err(error)=>{await std::net::tcp_close(socket);state.socket=None;return Err(error);},
+        }
+        await std::net::tcp_close(socket);state.socket=None;return Err("peer closed");
+    }
+    on @id(4) Release(token:u64)->bool {
+        if state.lease!=token{return false;}state.lease=0;return true;
+    }
+    // Deliberate failure entry used only by this development example.
+    on @id(5) Crash(divisor:u64)->u64{return 1/divisor;}
+}

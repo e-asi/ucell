@@ -1,0 +1,2 @@
+fn inspect(peer:String)->Option<NodeInfo> { return node_info(peer); }
+fn main()->Option<NodeInfo> { return inspect("beta@host-b"); }

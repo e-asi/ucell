@@ -1,0 +1,2 @@
+module app.refs;
+fn issue()->Ref { return make_ref(); }

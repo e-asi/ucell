@@ -1,0 +1,6 @@
+:load app.async_math
+let total=await sum_steps(vec_from([1,2,3]));
+total
+:reload
+await sum_steps(vec_from([4,5]))
+:quit

@@ -1,0 +1,28 @@
+module app;
+import service.session;
+fn open(address:String)->Result<u64,String>{return std::net::tcp_listen(address);}
+fn give_up()->Result<u64,String>{std::time::sleep_ms(1000);return Err("listener startup timed out");}
+fn serve(session:ActorRef<Session>,listener:u64)->Result<u64,String>{
+    let pending:Ref=request(session,Session::Serve(listener));
+    match receive(pending,Session::Serve,5000){
+        Ok(reply)=>{match reply{Some(result)=>{return result;},None=>{cancel_request(pending);return Err("session receive timeout");}}},
+        Err(error)=>{return Err(error);},
+    }
+}
+fn main()->Result<u64,String>{
+    let args:Vec<String>=std::env::args();if len(args)!=1{return Err("pass listener IP:port after --");}
+    let listener:u64=0;
+    // The winner's new listener must survive cleanup of its scoped task.
+    match select(open(clone(args)[0]),give_up()){Ok(value)=>{listener=value;},Err(error)=>{return Err(error);}}
+    let session:ActorRef<Session>=spawn(Session);let index:u64=0;let handled:u64=0;
+    while index<2{
+        match serve(session,listener){Ok(count)=>{handled+=count;},Err(error)=>{std::net::tcp_close(listener);return Err(error);}}
+        index+=1;
+    }
+    let count:Ref=request(session,Session::Count());
+    let refs:Vec<Ref>=vec_from([count]);
+    match select(refs,1000){Ok(ready)=>{match ready{Some(chosen)=>{assert(chosen==0);},None=>{assert(false);}}},Err(error)=>{assert(false);}}
+    match receive(count,Session::Count,0){Ok(reply)=>{match reply{Some(total)=>{assert(total==1);},None=>{assert(false);}}},Err(error)=>{assert(false);}}
+    print("select service complete");
+    stop(session,Session);std::net::tcp_close(listener);return Ok(handled);
+}

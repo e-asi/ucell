@@ -75,7 +75,7 @@ try {
         @{ File = 'examples/user-types/field-order.cer'; Expect = '21' },
         @{ File = 'examples/collections/main.cer'; Expect = "sum=8; $([char]0x4f60)$([char]0x597d)`r`n" },
         @{ File = 'examples/collections/evaluation-order.cer'; Expect = "12i:11`r`n" },
-        @{ File = 'examples/collections/nul.cer'; Expect = "A`0B" }
+        @{ File = 'examples/collections/embedded-nul.cer'; Expect = "A`0B" }
     )
     $failed = 0
     foreach ($case in $cases) {

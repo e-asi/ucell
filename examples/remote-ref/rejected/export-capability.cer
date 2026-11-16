@@ -1,0 +1,4 @@
+// Static rejection: an export cannot return a runtime-local capability.
+actor Leaky {
+    on @id(1) Leak()->Ref { return make_ref(); }
+}

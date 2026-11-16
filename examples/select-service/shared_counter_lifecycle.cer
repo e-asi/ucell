@@ -1,0 +1,19 @@
+module shared_counter_lifecycle;
+import service.shared_counter;
+
+fn finish(counter:Result<Shared<u64>,String>)->Result<bool,String>{
+    // ? in a unit-returning suspending call must not create a unit value slot.
+    close_counter(counter?);
+    return Ok(true);
+}
+fn main()->Result<u64,String>{
+    let counter:Shared<u64>=new_counter(10)?;
+    let read=fn[counter:Shared<u64>]()->Result<u64,String>{return counter_value(counter);};
+    assert(increment(counter,2)?==12);
+    let value:u64=read()?;
+    finish(Ok(counter))?;
+    match read(){
+        Ok(unexpected)=>{return Err("closed alias unexpectedly succeeded");},
+        Err(error)=>{return Ok(value);}
+    }
+}

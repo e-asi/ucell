@@ -1,0 +1,62 @@
+// Interpreter-only Actor profile. Native stackless images remain separate.
+struct Document { title:String, bytes:Binary }
+enum Selection { Empty, Pick(Document) }
+
+actor Library {
+    state {
+        @id(1) documents:Vec<Document>=vec_new()
+        @id(2) by_title:Map<String,Document>=#{}
+        @id(3) last:Selection=Selection::Empty
+        @id(4) label:String=""
+        @id(5) payload:Binary=<<>>
+    }
+
+    on @id(1) Add(title:String,bytes:Binary)->u64 {
+        let document=Document{title:clone(title),bytes:clone(bytes)};
+        vec_push(state.documents,clone(document));
+        map_put(state.by_title,title,clone(document));
+        state.last=Selection::Pick(document);
+        state.label=title;
+        state.payload=binary_concat(state.payload,bytes);
+        return len(state.documents);
+    }
+
+    on @id(2) Snapshot()->Vec<Document> {
+        return state.documents;
+    }
+
+    on @id(3) Titles()->Vec<String> {
+        return [document.title || document <- state.documents];
+    }
+
+    on @id(4) Remove(title:String)->Option<Document> {
+        let removed=map_remove(state.by_title,title);
+        return removed;
+    }
+
+    on @id(5) Reset()->Binary {
+        let previous=state.payload;
+        vec_clear(state.documents);
+        map_clear(state.by_title);
+        binary_clear(state.payload);
+        state.last=Selection::Empty;
+        state.label="";
+        return previous;
+    }
+
+    on @id(6) TagAll(suffix:String)->u64 {
+        let count=len(state.documents);
+        let index:u64=0;
+        while index<count {
+            str_push(state.documents[index].title,suffix);
+            index+=1;
+        }
+        let total:u64=0;
+        for document in state.documents {
+            total+=len(document.bytes);
+        }
+        return total;
+    }
+
+    on @id(7) Last()->Selection { return state.last; }
+}

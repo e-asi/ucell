@@ -1,0 +1,45 @@
+// HTTP/1.1 protocol library smoke: parse a request, emit a response.
+fn main() -> i64 {
+    let wire: Binary = std::text::encode_utf8("POST /counter/inc HTTP/1.1\r\nHost: demo\r\nContent-Length: 2\r\n\r\nhi");
+    let request: Json = std::json::null();
+    match std::http::parse_request(wire) {
+        Ok(value) => { request = value; },
+        Err(error) => { return 1; },
+    }
+    let method: String = std::config::string(clone(request), "method", "");
+    let target: String = std::config::string(clone(request), "target", "");
+    let host: String = "";
+    match std::http::header(clone(request), "HOST") {
+        Some(value) => { host = value; },
+        None => { return 2; },
+    }
+    let payload: Binary = std::text::encode_utf8("");
+    match std::binary::hex_decode(std::config::string(clone(request), "body", "")) {
+        Ok(value) => { payload = value; },
+        Err(error) => { return 3; },
+    }
+    assert(str_eq(std::binary::hex_encode(clone(payload)), "6869"));
+    let headers: Json = std::json::null();
+    match std::json::parse("{\"Content-Type\":\"application/json\"}") {
+        Ok(value) => { headers = value; },
+        Err(error) => { return 4; },
+    }
+    let response: Binary = std::text::encode_utf8("");
+    match std::http::build_response(200, headers, payload) {
+        Ok(value) => { response = value; },
+        Err(error) => { return 5; },
+    }
+    let text: String = "";
+    match std::text::decode_utf8(response) {
+        Ok(value) => { text = value; },
+        Err(error) => { return 6; },
+    }
+    assert(str_eq(method, "POST"));
+    assert(str_eq(target, "/counter/inc"));
+    assert(str_eq(host, "demo"));
+    assert(str_starts_with(text, "HTTP/1.1 200 OK\r\n"));
+    assert(str_contains(text, "content-length: 2\r\n"));
+    assert(str_contains(text, "content-type: application/json\r\n"));
+    assert(str_ends_with(text, "\r\n\r\nhi"));
+    return 0;
+}

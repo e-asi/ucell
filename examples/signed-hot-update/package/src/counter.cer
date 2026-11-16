@@ -1,0 +1,6 @@
+actor Counter{
+ state{@id(1) total:i64=0 @id(2) label:String="changed" @id(3) added:String="new field"}
+ on @id(1) Add(value:i64)->i64{state.total+=value+100;return state.total;}
+ on @id(2) Total()->i64{return state.total;}
+ on @id(3) Label()->String{return clone(state.label);}
+}

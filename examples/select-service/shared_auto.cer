@@ -1,0 +1,33 @@
+// Resident Shared service: implicit suspension and request/receive.
+// Cells are reclaimed automatically after their last state/frame/reply root.
+
+actor Maker{on @id(1) Create()->Result<Shared<u64>,String>{return shared_new(7);}}
+fn finish(pending:Ref)->Result<Shared<u64>,String>{match receive(pending,Maker::Create,1000)?{Some(result)=>{return result;},None=>{return Err("timeout");}}}
+fn finish_read(pending:Ref)->Result<u64,String>{match receive(pending,Holder::Read,1000)?{Some(result)=>{return result;},None=>{return Err("timeout");}}}
+fn finish_clear(pending:Ref)->bool{match receive(pending,Holder::Clear,1000){Ok(response)=>{match response{Some(done)=>{return done;},None=>{return false;}}},Err(error)=>{return false;}}}
+actor Holder{
+ state{cell:Option<Shared<u64>>=None;}
+ on @id(1) Put(cell:Shared<u64>){state.cell=Some(cell);}
+ on @id(2) Read()->Result<u64,String>{match state.cell{Some(cell)=>{return shared_get(cell);},None=>{return Err("empty");}}}
+ on @id(3) Clear()->bool{state.cell=None;return true;}
+}
+actor Root{
+ state{first:Option<ActorRef<Holder>>=None;second:Option<ActorRef<Holder>>=None;}
+ on @id(1) Init()->Result<u64,String>{
+  let maker:ActorRef<Maker>=spawn(Maker);let pending=request(maker,Maker::Create());
+  let cell:Shared<u64>=finish(pending)?;
+  let first:ActorRef<Holder>=spawn(Holder);let second:ActorRef<Holder>=spawn(Holder);
+  send(first,Holder::Put(cell));send(second,Holder::Put(cell));
+  state.first=Some(first);state.second=Some(second);stop(maker,Maker);return shared_get(cell);
+ }
+ on @id(2) ClearFirst()->bool{match state.first{Some(first)=>{return finish_clear(request(first,Holder::Clear()));},None=>{return false;}}}
+ on @id(3) ReadSecond()->Result<u64,String>{match state.second{Some(second)=>{return finish_read(request(second,Holder::Read()));},None=>{return Err("missing");}}}
+ on @id(4) StopSecond()->bool{match state.second{Some(second)=>{stop(second,Holder);},None=>{}}return true;}
+ on @id(5) Orphan()->Result<bool,String>{let unused:Shared<u64>=shared_new(1)?;return Ok(true);}
+ on @id(6) Fail()->Result<bool,String>{let unused:Shared<u64>=shared_new(2)?;assert(false);return Ok(true);}
+ on @id(7) Expire()->Result<bool,String>{let unused:Shared<u64>=shared_new(3)?;std::time::sleep_ms(1000);return Ok(true);}
+ on @id(9) Sweep(count:u64)->Result<u64,String>{let i:u64=0;while i<count{discard_shared()?;std::time::sleep_ms(2);i+=1;}return Ok(i);}
+ on @id(8) Reject()->Result<bool,String>{let unused:Shared<u64>=shared_new(4)?;return Err("rejected");}
+}
+
+fn discard_shared()->Result<bool,String>{let cell:Shared<u64>=shared_new(1)?;return Ok(true);}

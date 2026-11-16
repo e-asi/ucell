@@ -1,0 +1,9 @@
+async fn load(path:String)->Result<String,String> {
+    print("load;");
+    let result:Result<String,String>=await std::fs::read_text(path,4096);
+    return result;
+}
+async fn main()->Result<String,String> {
+    let result:Result<String,String>=await load("message.txt");
+    return result;
+}

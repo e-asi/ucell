@@ -1,0 +1,68 @@
+//! Per-service startup arguments and cooperative shutdown notifications.
+//! The existing timer thread sweeps waits; no worker blocks on a signal.
+use std::{collections::VecDeque,fmt,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}};
+use ucellc_async_mir::builtins;
+use ucellc_mir::sum_layout::{Value,ValueShape};
+use crate::{Fault,scheduled_actor::{Effect,Reply},wait_registry::WaitError};
+
+enum Pending{Wait(Effect),Ready(Reply)}
+struct Inner{start:std::time::Instant,arguments:Vec<String>,shutdown:Arc<AtomicBool>,signal:Option<Arc<AtomicBool>>,pending:Mutex<VecDeque<Pending>>}
+#[derive(Clone)]
+pub struct Context(Arc<Inner>);
+impl fmt::Debug for Context{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.debug_struct("ProcessContext").field("argument_count",&self.0.arguments.len()).field("shutdown",&self.requested()).finish()}}
+impl Default for Context{fn default()->Self{Self::new(Vec::new(),Arc::new(AtomicBool::new(false))).unwrap()}}
+impl Context{
+ pub fn new(arguments:Vec<String>,shutdown:Arc<AtomicBool>)->Result<Self,String>{
+  if arguments.len()>128||arguments.iter().any(|s|s.len()>4096||s.contains('\0'))||arguments.iter().map(String::len).sum::<usize>()>65536{return Err("startup arguments require at most 128 values, 4096 bytes each and 64 KiB total, without NUL".into());}
+  Ok(Self(Arc::new(Inner{start:std::time::Instant::now(),arguments,shutdown,signal:None,pending:Mutex::new(VecDeque::new())})))
+ }
+ /// Construct a fresh service context with an additional host notification.
+ /// Startup data and the original host shutdown flag are preserved.
+ pub fn with_shutdown_signal(&self,signal:Arc<AtomicBool>)->Self{
+  Self(Arc::new(Inner{start:self.0.start,arguments:self.0.arguments.clone(),shutdown:Arc::clone(&self.0.shutdown),signal:Some(signal),pending:Mutex::new(VecDeque::new())}))
+ }
+ pub fn arguments(&self)->&[String]{&self.0.arguments}
+ pub fn requested(&self)->bool{self.0.shutdown.load(Ordering::Acquire)||self.0.signal.as_ref().is_some_and(|flag|flag.load(Ordering::Acquire))}
+ pub fn request_shutdown(&self)->bool{let requested=self.requested();let previous=self.0.shutdown.swap(true,Ordering::AcqRel);!requested&&!previous}
+ pub(crate) fn submit(&self,mut effect:Effect)->Result<(),Fault>{
+  let request=effect.request();
+  let output=match request.callee.as_str(){
+   builtins::MONOTONIC_MS=>Some(ValueShape::U64),
+   builtins::PROCESS_ARGS=>Some(ValueShape::Vector(Box::new(ValueShape::HeapText))),
+   builtins::SHUTDOWN_REQUESTED|builtins::REQUEST_SHUTDOWN=>Some(ValueShape::Bool),
+   builtins::WAIT_SHUTDOWN=>None,_=>return Err(Fault::InvalidValue("unknown process operation".into())),
+  };
+  if !request.arguments.is_empty()||request.result_shape!=output{return Err(Fault::InvalidValue("process operation signature mismatch".into()));}
+  let mut pending=crate::lock(&self.0.pending);
+  if pending.len()>=4096{return Err(Fault::InvalidValue("process wait capacity reached".into()));}
+  if !effect.begin_submission(){return Err(Fault::Cancelled);}
+  let value=match effect.request().callee.as_str(){
+   builtins::MONOTONIC_MS=>Some(Value::U64(self.0.start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)),
+   builtins::WAIT_SHUTDOWN if !self.requested()=>{pending.push_back(Pending::Wait(effect));return Ok(());},
+   builtins::WAIT_SHUTDOWN=>None,
+   builtins::REQUEST_SHUTDOWN=>Some(Value::Bool(self.request_shutdown())),
+   builtins::SHUTDOWN_REQUESTED=>Some(Value::Bool(self.requested())),
+   _=>Some(Value::Vector{elements:self.0.arguments.iter().cloned().map(Value::Text).collect(),capacity:self.0.arguments.len()}),
+  };
+  match effect.encode_result(value){
+   Ok(reply)=>pending.push_back(Pending::Ready(reply)),
+   Err((fault,effect,_))=>{effect.fail(fault.clone());return Err(fault);},
+  }
+  Ok(())
+ }
+ pub(crate) fn poll(&self){
+  let mut pending=crate::lock(&self.0.pending);
+  for _ in 0..pending.len(){
+   let entry=pending.pop_front().unwrap();
+   let reply=match entry{
+    Pending::Wait(effect)=>{
+     if !effect.is_pending(){continue;}
+     if !self.requested(){pending.push_back(Pending::Wait(effect));continue;}
+     match effect.encode_result(None){Ok(reply)=>reply,Err((fault,effect,_))=>{effect.fail(fault);continue;} }
+    },
+    Pending::Ready(reply)=>reply,
+   };
+   match reply.try_deliver(){Ok(_)=>{},Err((WaitError::BufferFull,reply))=>pending.push_back(Pending::Ready(reply)),Err((_,_))=>{}}
+  }
+ }
+}

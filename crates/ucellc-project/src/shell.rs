@@ -1,0 +1,382 @@
+//! Immutable, bounded ordinary module graphs for Shell sessions.
+//!
+//! Loading reads and links a complete graph without requiring `main`. Linking
+//! Shell definitions afterward uses only this snapshot, including after files
+//! on disk change. The caller checks the complete candidate's types, effects,
+//! ownership and retained value shapes before publishing a replacement.
+use super::*;
+use std::io::Read;
+
+const MAX_SOURCE_BYTES: u64 = 64 * 1024;
+const MAX_GRAPH_BYTES: usize = 1024 * 1024;
+const SHELL_MODULE: &str = "<shell>";
+const SHELL_ENTRY: &str = "__ucell_shell_entry";
+
+fn shell_identifier(name: &str) -> bool {
+    let mut characters = name.chars();
+    characters.next().is_some_and(|character| character == '_' || character.is_alphabetic()) &&
+        characters.all(|character| character == '_' || character.is_alphabetic() || character.is_numeric())
+}
+
+/// An owned module graph. Transitive dependencies remain private to their
+/// importers; only `imports()` participate in Shell name resolution.
+#[derive(Clone)]
+pub struct Snapshot {
+    root: PathBuf,
+    imports: Vec<String>,
+    modules: Vec<Module>,
+    functions: Exports,
+    types: TypeExports,
+    linked: Program,
+    trusted_types: HashMap<String, TypeExport>,
+    display_types: HashMap<String, String>,
+}
+
+struct SnapshotLoader<'a> {
+    root: &'a Path,
+    validate_source: &'a dyn Fn(&str) -> std::result::Result<(), String>,
+    visiting: HashSet<String>,
+    loaded: HashSet<String>,
+    modules: Vec<Module>,
+    source_bytes: usize,
+}
+
+impl SnapshotLoader<'_> {
+    fn visit(&mut self, module: &str) -> Result<()> {
+        if self.loaded.contains(module) { return Ok(()); }
+        if self.visiting.contains(module) {
+            return fail(format!("cyclic .cer import detected at {module}"));
+        }
+        if self.loaded.len() + self.visiting.len() >= MAX_MODULES {
+            return fail("Shell module count exceeds 64");
+        }
+        let target = filename(self.root, module)?;
+        let metadata = fs::symlink_metadata(&target)
+            .map_err(|error| Error(format!("cannot stat module {module}: {error}")))?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > MAX_SOURCE_BYTES {
+            return fail(format!("module {module} is not a regular file bounded to 64 KiB"));
+        }
+        let actual = target.canonicalize()
+            .map_err(|error| Error(format!("module canonicalization failed: {error}")))?;
+        if !actual.starts_with(self.root) {
+            return fail("module attempts to escape project source root");
+        }
+        let mut source = String::new();
+        fs::File::open(&actual)
+            .and_then(|file| file.take(MAX_SOURCE_BYTES + 1).read_to_string(&mut source))
+            .map_err(|error| Error(format!("cannot read module {module}: {error}")))?;
+        if source.len() as u64 > MAX_SOURCE_BYTES {
+            return fail(format!("module {module} grew past 64 KiB limit"));
+        }
+        self.source_bytes += source.len();
+        if self.source_bytes > MAX_GRAPH_BYTES {
+            return fail("Shell module graph source exceeds 1 MiB");
+        }
+        (self.validate_source)(&source)
+            .map_err(|error| Error(format!("module {module}: {error}")))?;
+        let program = ucellc_parser::parse(&source).map_err(|errors| Error(errors.into_iter()
+            .map(|error| format!("{module}:{}..{}: {}", error.span.start, error.span.end, error.message))
+            .collect::<Vec<_>>().join("\n")))?;
+        if program.module.as_deref() != Some(module) {
+            return fail(format!("module declaration does not match path: expected {module}, found {:?}", program.module));
+        }
+        if program.items.iter().any(|item| matches!(item, Item::Actor(_))) {
+            return fail(format!("module {module} contains Actor; Shell modules support ordinary functions and types"));
+        }
+        self.visiting.insert(module.into());
+        for dependency in &program.imports {
+            if dependency == module { return fail("module cannot import itself"); }
+            self.visit(dependency)?;
+        }
+        self.visiting.remove(module);
+        self.loaded.insert(module.into());
+        self.modules.push(Module { name: module.into(), program });
+        Ok(())
+    }
+}
+
+impl Snapshot {
+    /// Read an offline graph rooted in explicitly imported modules. The source
+    /// validator runs before parsing every file and can apply the Shell's input
+    /// depth, token and reserved-name limits.
+    pub fn load(root: &Path, imports: &[String], validate_source: &dyn Fn(&str) -> std::result::Result<(), String>) -> Result<Self> {
+        if imports.len() > MAX_MODULES { return fail("Shell direct import count exceeds 64"); }
+        let mut unique = HashSet::new();
+        for module in imports {
+            if !valid_module(module) { return fail("unsafe or invalid module name"); }
+            if !unique.insert(module) { return fail(format!("duplicate Shell import {module}")); }
+        }
+        let root = root.canonicalize()
+            .map_err(|error| Error(format!("cannot canonicalize project root: {error}")))?;
+        if !root.is_dir() { return fail("project root must be a directory"); }
+        let mut loader = SnapshotLoader { root: &root, validate_source, visiting: HashSet::new(),
+            loaded: HashSet::new(), modules: Vec::new(), source_bytes: 0 };
+        for module in imports { loader.visit(module)?; }
+        let modules = loader.modules;
+        // No module is an executable entry: even a function called main keeps
+        // its distinct module symbol and has no special return signature.
+        let (functions, types) = exports_for(&modules, "", false)?;
+        let (declarations, items) = rewrite_modules(&modules, &functions, &types, true)?;
+        check_public_interfaces(&declarations, &items)?;
+        let mut trusted_types = HashMap::new();
+        let mut display_types = HashMap::new();
+        for (module, table) in &types {
+            for (name, export) in table {
+                trusted_types.insert(export.symbol.clone(), export.clone());
+                display_types.insert(export.symbol.clone(), format!("{}::{name}", module.replace('.', "::")));
+            }
+        }
+        let linked = Program { module: None, imports: Vec::new(), types: declarations, items };
+        Ok(Self { root, imports: imports.to_vec(), modules, functions, types, linked, trusted_types, display_types })
+    }
+
+    /// Resolve compiler-owned Shell AST against this immutable graph. User
+    /// input must already have rejected `__ucell_` identifiers. The one generated
+    /// entry definition and exact retained nominal type symbols are supported;
+    /// arbitrary compiler-prefixed definitions and function references are not.
+    pub fn link_shell(&self, program: &Program) -> Result<Program> {
+        if program.module.is_some() || !program.imports.is_empty() {
+            return fail("Shell AST cannot declare a module or imports");
+        }
+        let mut functions = self.functions.clone();
+        let mut types = self.types.clone();
+        let mut local_names = HashSet::new();
+        let mut function_table = HashMap::new();
+        let mut type_table = HashMap::new();
+        for declaration in &program.types {
+            let (name, public) = declaration_name(declaration);
+            if !shell_identifier(name) || reserved_linker(name) || builtin(name) || builtin_type(name) {
+                return fail("Shell type uses an invalid or reserved compiler name");
+            }
+            if !local_names.insert(name.to_owned()) { return fail(format!("duplicate Shell declaration {name}")); }
+            let variants = match declaration {
+                TypeDecl::Struct(_) => None,
+                TypeDecl::Enum(declaration) => Some(declaration.variants.iter().map(|variant| variant.name.clone()).collect()),
+            };
+            type_table.insert(name.to_owned(), TypeExport { symbol: name.to_owned(), public, variants, actor: false });
+        }
+        for item in &program.items {
+            let Item::Function(function) = item else { return fail("Shell does not support Actor declarations"); };
+            if !shell_identifier(&function.name) ||
+                (reserved_linker(&function.name) && function.name != SHELL_ENTRY && !ucellc_parser::is_anonymous_name(&function.name)) ||
+                function.type_params.iter().any(|name| reserved_linker(name)) || builtin(&function.name) {
+                return fail("Shell function or generic parameter uses an invalid or reserved compiler name");
+            }
+            if !local_names.insert(function.name.clone()) { return fail(format!("duplicate Shell declaration {}", function.name)); }
+            function_table.insert(function.name.clone(), Export { symbol: function.name.clone(), public: function.public });
+        }
+        functions.insert(SHELL_MODULE.into(), function_table);
+        types.insert(SHELL_MODULE.into(), type_table);
+        let mut shell_program = program.clone();
+        shell_program.imports = self.imports.clone();
+        let module = Module { name: SHELL_MODULE.into(), program: shell_program };
+        let resolver = Resolver { module: &module, functions: &functions, types: &types,
+            allow_async: true, trusted_types: Some(&self.trusted_types), locals: HashSet::new() };
+        let mut linked = self.linked.clone();
+        for declaration in &program.types { linked.types.push(rewrite_declaration(declaration, &resolver)?); }
+        for item in &program.items {
+            let Item::Function(function) = item else { unreachable!("validated Shell function"); };
+            let mut emitted = function.clone();
+            for parameter in &mut emitted.params { parameter.ty = resolver.ty(&parameter.ty, &function.type_params)?; }
+            emitted.output = function.output.as_ref().map(|ty| resolver.ty(ty, &function.type_params)).transpose()?;
+            emitted.body = rewrite_function_body(function, &resolver)?;
+            linked.items.push(Item::Function(emitted));
+        }
+        check_public_interfaces(&linked.types, &linked.items)?;
+        Ok(linked)
+    }
+
+    pub fn imports(&self) -> &[String] { &self.imports }
+
+    pub fn modules(&self) -> Vec<&str> {
+        let mut modules = self.modules.iter().map(|module| module.name.as_str()).collect::<Vec<_>>();
+        modules.sort_unstable();
+        modules
+    }
+
+    pub fn root(&self) -> &Path { &self.root }
+
+    pub fn display_type(&self, linked: &str) -> Option<String> { self.display_types.get(linked).cloned() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Sources(PathBuf);
+    impl Sources {
+        fn new() -> Self {
+            let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let root = std::env::temp_dir().join(format!("ucell-shell-modules-{}-{stamp}", std::process::id()));
+            fs::create_dir_all(&root).unwrap();
+            Self(root)
+        }
+        fn write(&self, module: &str, source: &str) {
+            let path = filename(&self.0, module).unwrap();
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, source).unwrap();
+        }
+        fn load(&self, imports: &[&str]) -> Result<Snapshot> {
+            Snapshot::load(&self.0, &imports.iter().map(|name| (*name).into()).collect::<Vec<_>>(), &|_| Ok(()))
+        }
+    }
+    impl Drop for Sources {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+    fn parse(source: &str) -> Program { ucellc_parser::parse(source).unwrap() }
+    fn function<'a>(program: &'a Program, name: &str) -> &'a Function {
+        program.items.iter().find_map(|item| match item {
+            Item::Function(function) if function.name == name => Some(function), _ => None,
+        }).unwrap()
+    }
+    fn failure<T>(result: Result<T>) -> String {
+        match result { Err(error) => error.0, Ok(_) => panic!("expected an error") }
+    }
+
+    #[test]
+    fn no_main_required_and_linking_does_not_read_changed_sources() {
+        let source = Sources::new();
+        source.write("app.math", "module app.math; fn twice(value:i64)->i64{return value*2;}");
+        let snapshot = source.load(&["app.math"]).unwrap();
+        source.write("app.math", "invalid replacement source");
+        let linked = snapshot.link_shell(&parse("fn call()->i64{return twice(21);}")).unwrap();
+        assert!(function(&linked, "call").body.iter().any(|statement| matches!(statement,
+            Statement::Return(Some(Expr::Call { callee, .. })) if
+                **callee == Expr::Variable("__ucell_mod_3_app_4_math__twice".into()))));
+        assert!(source.load(&["app.math"]).is_err());
+        assert_eq!(snapshot.imports(), &["app.math"]);
+        assert_eq!(snapshot.modules(), vec!["app.math"]);
+        assert_eq!(snapshot.root(), source.0.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn transitive_modules_are_linked_but_are_not_shell_imports() {
+        let source = Sources::new();
+        source.write("app.hidden", "module app.hidden; fn secret()->i64{return 3;}");
+        source.write("app.api", "module app.api; import app.hidden; fn value()->i64{return secret();}");
+        let snapshot = source.load(&["app.api"]).unwrap();
+        assert_eq!(snapshot.modules(), vec!["app.api", "app.hidden"]);
+        assert!(snapshot.link_shell(&parse("fn call()->i64{return value();}")).is_ok());
+        assert!(snapshot.link_shell(&parse("fn call()->i64{return secret();}")).is_err());
+        assert!(snapshot.link_shell(&parse("fn call()->i64{return app::hidden::secret();}")).is_err());
+        assert!(source.load(&["app.api", "app.hidden"]).unwrap()
+            .link_shell(&parse("fn call()->i64{return app::hidden::secret();}")).is_ok());
+    }
+
+    #[test]
+    fn shell_names_shadow_imports_and_generic_parameters_remain_local() {
+        let source = Sources::new();
+        source.write("app.api", "module app.api; struct Point{x:i64} fn value()->i64{return 3;}");
+        let snapshot = source.load(&["app.api"]).unwrap();
+        let linked = snapshot.link_shell(&parse("struct Point{y:bool} fn value()->i64{return 7;} fn own(p:Point)->i64{return value();} fn id<T>(value:T)->T{return value;}" )).unwrap();
+        assert_eq!(function(&linked, "own").params[0].ty.name, "Point");
+        assert!(matches!(&function(&linked, "own").body[0],
+            Statement::Return(Some(Expr::Call { callee, .. })) if **callee == Expr::Variable("value".into())));
+        assert_eq!(function(&linked, "id").params[0].ty.name, "T");
+        assert_eq!(function(&linked, "id").output.as_ref().unwrap().name, "T");
+        assert_eq!(linked.types.len(), 2);
+        assert!(linked.types.iter().any(|declaration| declaration_name(declaration).0 == "Point"));
+    }
+
+    #[test]
+    fn loading_modules_preserves_unicode_shell_identifiers() {
+        let source = Sources::new();
+        source.write("app.api", "module app.api; fn value()->i64{return 3;}");
+        let snapshot = source.load(&["app.api"]).unwrap();
+        let linked = snapshot.link_shell(&parse("struct 点{x:i64} fn 值()->i64{return value();} fn read(p:点)->i64{return 值();}")).unwrap();
+        assert_eq!(function(&linked, "read").params[0].ty.name, "点");
+        assert!(matches!(&function(&linked, "read").body[0],
+            Statement::Return(Some(Expr::Call { callee, .. })) if **callee == Expr::Variable("值".into())));
+    }
+
+    #[test]
+    fn retained_nominal_types_require_an_exact_snapshot_symbol() {
+        let source = Sources::new();
+        source.write("app.model", "module app.model; struct Thing{value:i64}");
+        let snapshot = source.load(&["app.model"]).unwrap();
+        let symbol = mangle_type("app.model", "Thing").unwrap();
+        assert_eq!(snapshot.display_type(&symbol).as_deref(), Some("app::model::Thing"));
+        let mut program = parse("fn input(value:Thing){}");
+        let Item::Function(entry) = &mut program.items[0] else { unreachable!() };
+        entry.name = SHELL_ENTRY.into();
+        entry.public = false;
+        entry.params[0].ty.name = symbol.clone();
+        let linked = snapshot.link_shell(&program).unwrap();
+        assert_eq!(function(&linked, SHELL_ENTRY).params[0].ty.name, symbol);
+        let Item::Function(entry) = &mut program.items[0] else { unreachable!() };
+        entry.params[0].ty.name = "__ucell_type_forged".into();
+        assert!(failure(snapshot.link_shell(&program)).contains("reserved type reference"));
+        assert!(failure(snapshot.link_shell(&parse("fn __ucell_shell_other(){}"))).contains("reserved compiler name"));
+        assert!(snapshot.link_shell(&parse("fn call(){__ucell_mod_3_app_5_model__forged();}")).is_err());
+    }
+
+    #[test]
+    fn imported_nominal_types_and_variants_resolve_qualified_and_unqualified() {
+        let source = Sources::new();
+        source.write("app.model", "module app.model; struct Point{x:i64} enum Choice{Empty,Value(i64)}");
+        let snapshot = source.load(&["app.model"]).unwrap();
+        let linked = snapshot.link_shell(&parse("fn point()->Point{return app::model::Point{x:1};} fn choice()->app::model::Choice{return Choice::Value(3);}")).unwrap();
+        assert_eq!(function(&linked, "point").output.as_ref().unwrap().name, mangle_type("app.model", "Point").unwrap());
+        assert_eq!(function(&linked, "choice").output.as_ref().unwrap().name, mangle_type("app.model", "Choice").unwrap());
+    }
+
+    #[test]
+    fn validation_precedes_parsing_and_actor_and_cycles_are_rejected() {
+        let source = Sources::new();
+        source.write("app.bad", "not valid syntax");
+        let calls = Cell::new(0);
+        let error = failure(Snapshot::load(&source.0, &["app.bad".into()], &|_| {
+            calls.set(calls.get() + 1);
+            Err("source validator rejected input".into())
+        }));
+        assert_eq!(calls.get(), 1);
+        assert!(error.contains("source validator rejected input"));
+        source.write("app.bad", "module app.bad; actor Worker { state {} on @id(1) Ping() {} }");
+        assert!(failure(source.load(&["app.bad"])).contains("Actor"));
+        source.write("app.bad", "module app.bad; import app.other;");
+        source.write("app.other", "module app.other; import app.bad;");
+        assert!(failure(source.load(&["app.bad"])).contains("cyclic"));
+    }
+
+    #[test]
+    fn async_module_and_shell_functions_preserve_builtin_awaits() {
+        let source = Sources::new();
+        source.write("app.waiter", "module app.waiter; async fn delayed(value:i64)->i64 { await std::time::sleep_ms(1); return value; }");
+        let snapshot = source.load(&["app.waiter"]).unwrap();
+        let linked = snapshot.link_shell(&parse("async fn relay(value:i64)->i64 { return await app.waiter.delayed(value); }")).unwrap();
+        let delayed_name = mangle("app.waiter", "delayed", "").unwrap();
+        let delayed = function(&linked, &delayed_name);
+        assert!(delayed.is_async);
+        assert!(matches!(&delayed.body[0], Statement::Expr(Expr::Unary { operator, operand })
+            if operator == "await" && matches!(operand.as_ref(), Expr::Call { callee, .. }
+                if **callee == Expr::Variable("std::time::sleep_ms".into()))));
+        let relay = function(&linked, "relay");
+        assert!(relay.is_async);
+        assert!(matches!(&relay.body[0], Statement::Return(Some(Expr::Unary { operator, operand }))
+            if operator == "await" && matches!(operand.as_ref(), Expr::Call { callee, .. }
+                if **callee == Expr::Variable(delayed_name))));
+    }
+
+    #[test]
+    fn source_graph_and_module_count_budgets_apply_before_parsing_excess() {
+        let source = Sources::new();
+        source.write("app.large", &" ".repeat(MAX_SOURCE_BYTES as usize + 1));
+        assert!(failure(source.load(&["app.large"])).contains("64 KiB"));
+        let mut imports = Vec::new();
+        for index in 0..17 {
+            let name = format!("app.m{index}");
+            let mut contents = format!("module {name};");
+            contents.push_str(&" ".repeat(MAX_SOURCE_BYTES as usize - contents.len()));
+            source.write(&name, &contents);
+            imports.push(name);
+        }
+        assert!(failure(Snapshot::load(&source.0, &imports, &|_| Ok(()))).contains("1 MiB"));
+        for index in 0..65 {
+            source.write(&format!("app.m{index}"), &format!("module app.m{index}; {}",
+                if index < 64 { format!("import app.m{};", index + 1) } else { String::new() }));
+        }
+        assert!(failure(source.load(&["app.m0"])).contains("count exceeds 64"));
+    }
+}

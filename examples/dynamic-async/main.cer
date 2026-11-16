@@ -1,0 +1,6 @@
+fn decorate(text:String)->String { return str_concat(text,"!"); }
+async fn main()->String {
+    let text:String="ready";
+    await std::time::sleep_ms(1);
+    return decorate(text);
+}

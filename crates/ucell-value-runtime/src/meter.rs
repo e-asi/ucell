@@ -1,0 +1,43 @@
+use super::*;
+use std::{cell::RefCell,collections::HashMap};
+type Charge=unsafe extern "C" fn(*mut c_void,u64)->u32;
+type Emit=unsafe extern "C" fn(*mut c_void,*const u8,u64)->u32;
+struct Meter{charge:Charge,emit:Emit,context:*mut c_void,limit:usize,used:usize,peak:usize,allocations:HashMap<usize,usize>,depth:usize,max_depth:usize,error:u32}
+thread_local!{static ACTIVE:RefCell<Option<Meter>>=const{RefCell::new(None)};}
+pub(super) fn charge(amount:u64)->bool{ACTIVE.with(|active|{let mut active=active.borrow_mut();let Some(m)=active.as_mut()else{return true;};if m.error!=0{return false;}if unsafe{(m.charge)(m.context,amount)}!=0{m.error=1;false}else{true}})}
+pub(super) unsafe fn allocate(size:usize)->*mut c_void{
+ let allowed=ACTIVE.with(|active|{let mut a=active.borrow_mut();let Some(m)=a.as_mut()else{return true;};if m.error!=0||m.used.checked_add(size).is_none_or(|n|n>m.limit){m.error=2;false}else{true}});
+ if !allowed{return ptr::null_mut();}let p=system_malloc(size);
+ ACTIVE.with(|active|{if let Some(m)=active.borrow_mut().as_mut(){if p.is_null(){m.error=2;}else{m.used+=size;m.peak=m.peak.max(m.used);m.allocations.insert(p as usize,size);}}});p
+}
+pub(super) unsafe fn release(pointer:*mut c_void){ACTIVE.with(|active|{if let Some(m)=active.borrow_mut().as_mut(){if let Some(size)=m.allocations.remove(&(pointer as usize)){m.used-=size;}}});system_free(pointer);}
+pub(super) struct Scratch(usize);
+pub(super) fn scratch(size:usize)->Result<Scratch>{ACTIVE.with(|active|{if let Some(m)=active.borrow_mut().as_mut(){if m.used.checked_add(size).is_none_or(|n|n>m.limit){m.error=2;return Err(());}m.used+=size;m.peak=m.peak.max(m.used);}Ok(Scratch(size))})}
+impl Drop for Scratch{fn drop(&mut self){ACTIVE.with(|active|{if let Some(m)=active.borrow_mut().as_mut(){m.used-=self.0;}})}}
+/// # Safety
+/// Callback/context remain live and synchronous until end; one scope per thread.
+#[no_mangle]pub unsafe extern "C" fn ucell_native_begin_v2(charge:Charge,emit:Emit,context:*mut c_void,limit:u64,used:u64,depth:u64)->u32{ACTIVE.with(|active|{let mut active=active.borrow_mut();if active.is_some()||used>limit{return 2;}*active=Some(Meter{charge,emit,context,limit:limit as usize,used:used as usize,peak:used as usize,allocations:HashMap::new(),depth:0,max_depth:depth as usize,error:0});0})}
+/// # Safety
+/// data points to length initialized bytes in the current native invocation.
+#[no_mangle]pub unsafe extern "C" fn ucell_native_output_v1(data:*const u8,length:u64)->bool{
+ if !charge(1+length/64){return false;}
+ ACTIVE.with(|active|{let mut a=active.borrow_mut();let Some(m)=a.as_mut()else{return false;};
+  let Ok(length)=usize::try_from(length)else{m.error=2;return false;};
+  let Some(used)=m.used.checked_add(length).filter(|used|*used<=m.limit)else{m.error=2;return false;};
+  if (m.emit)(m.context,data,length as u64)!=0{m.error=1;return false;}
+  m.used=used;m.peak=m.peak.max(used);true
+ })
+}
+#[no_mangle]pub extern "C" fn ucell_native_number_v1(kind:u32,value:u64)->bool{
+ let Ok(_scratch)=scratch(32)else{return false;};
+ let text=match kind{0=>(value as i64).to_string(),1=>value.to_string(),2=>if value==0{"0".into()}else{"1".into()},_=>return false};
+ unsafe{ucell_native_output_v1(text.as_ptr(),text.len() as u64)}
+}
+#[no_mangle]pub extern "C" fn ucell_native_tick_v1(amount:u64)->bool{charge(amount)}
+#[no_mangle]pub extern "C" fn ucell_native_enter_v1()->bool{ACTIVE.with(|active|{let mut active=active.borrow_mut();let Some(m)=active.as_mut()else{return false;};if m.depth>=m.max_depth{m.error=3;false}else{m.depth+=1;true}})}
+#[no_mangle]pub extern "C" fn ucell_native_leave_v1(){ACTIVE.with(|active|{if let Some(m)=active.borrow_mut().as_mut(){m.depth=m.depth.saturating_sub(1);}})}
+#[no_mangle]pub unsafe extern "C" fn ucell_native_alloc_v1(size:u64)->*mut c_void{allocate(size as usize)}
+#[no_mangle]pub unsafe extern "C" fn ucell_native_free_v1(pointer:*mut c_void){release(pointer)}
+/// # Safety
+/// peak is a writable u64; returned allocations remain owned by the caller.
+#[no_mangle]pub unsafe extern "C" fn ucell_native_end_v1(success:u32,peak:*mut u64)->u32{ACTIVE.with(|active|{match active.borrow_mut().take(){Some(m)=>{if !peak.is_null(){*peak=m.peak as u64;}if success==0||m.error!=0{for p in m.allocations.keys(){system_free((*p as *mut u8).cast());}}m.error},None=>4}})}

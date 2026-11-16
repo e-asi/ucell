@@ -1,0 +1,2 @@
+UCELL-SOURCE-SPAWN-1
+counter|src/counter.cer|Counter|1|Add,Total,Label|no-io|-

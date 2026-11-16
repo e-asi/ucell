@@ -1,0 +1,50 @@
+-module(compare_gen_server).
+-behaviour(gen_server).
+-export([local/0,remote/0,init/1,handle_call/3,handle_cast/2]).
+init([])->{ok,0}.
+handle_call({add,Value},_From,Total)->Next=Total+Value,{reply,Next,Next}.
+handle_cast(_,State)->{noreply,State}.
+option(Key,Default)->
+    case lists:dropwhile(fun(X)->X=/=Key end,init:get_plain_arguments()) of
+        [_,Value|_]->list_to_integer(Value);_->Default
+    end.
+phase(Pid,Milliseconds,Expected)->
+    Until=os:perf_counter(nanosecond)+Milliseconds*1000000,
+    loop(Pid,Until,Expected,0,[]).
+loop(Pid,Until,Expected,Count,Samples)->
+    case os:perf_counter(nanosecond)<Until of
+        false->{Expected,Count,Samples};
+        true->
+            Start=os:perf_counter(nanosecond),Next=Expected+1,
+            Next=gen_server:call(Pid,{add,1},10000),
+            Elapsed=os:perf_counter(nanosecond)-Start,
+            loop(Pid,Until,Next,Count+1,[Elapsed|Samples])
+    end.
+quantile(Sorted,Count,Percent)->lists:nth(max(1,(Count*Percent+99)div 100),Sorted)/1000.
+trial(Pid,Kind,Trial)->
+    {Expected,_,_}=phase(Pid,option("--warmup-ms",300),0),
+    Start=os:perf_counter(nanosecond),
+    {_,Count,Samples}=phase(Pid,option("--duration-ms",2000),Expected),
+    Seconds=(os:perf_counter(nanosecond)-Start)/1000000000,Sorted=lists:sort(Samples),
+    io:format("{\"kind\":\"actor\",\"language\":\"erlang\",\"case\":\"~s\",\"trial\":~B,\"window\":1,\"completed\":~B,\"wall_seconds\":~.6f,\"rpc_per_second\":~.3f,\"p50_us\":~.3f,\"p95_us\":~.3f,\"p99_us\":~.3f,\"otp\":\"~s\",\"emu\":\"~s\"}~n",
+        [Kind,Trial,Count,Seconds,Count/Seconds,quantile(Sorted,Count,50),quantile(Sorted,Count,95),quantile(Sorted,Count,99),
+         erlang:system_info(otp_release),erlang:system_info(emu_flavor)]).
+local()->
+    lists:foreach(fun(Trial)->
+        {ok,Pid}=gen_server:start_link(?MODULE,[],[]),
+        trial(Pid,"local-gen-server",Trial),gen_server:stop(Pid)
+    end,lists:seq(1,option("--trials",3))),
+    halt(0).
+remote()->
+    BeamDir=filename:dirname(code:which(?MODULE)),
+    {ok,Peer,Node}=peer:start_link(#{name=>peer:random_name("ucell_gen_compare"),
+        host=>"127.0.0.1",longnames=>true,connection=>standard_io,
+        args=>["-setcookie","ucell_comparison_only","-pa",BeamDir],wait_boot=>20000}),
+    try
+        true=net_kernel:connect_node(Node),
+        lists:foreach(fun(Trial)->
+            {ok,Pid}=peer:call(Peer,gen_server,start,[?MODULE,[],[]]),
+            trial(Pid,"remote-gen-server",Trial),gen_server:stop(Pid)
+        end,lists:seq(1,option("--trials",3)))
+    after peer:stop(Peer) end,
+    halt(0).

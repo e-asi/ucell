@@ -1,0 +1,18 @@
+fn sum(value:u64)->u64 {
+    if value==0 { return 0; }
+    return value+sum(value-1);
+}
+fn decorate(text:String)->String { return str_concat(text,"!"); }
+async fn fetch(key:String)->String { return key; }
+
+actor Cache {
+    state { @id(1) value:String="" @id(2) total:u64=0 }
+    async on @id(1) Load(key:String)->String {
+        state.value="pending";
+        let fetched:String=await fetch(key);
+        state.value=decorate(fetched);
+        state.total+=sum(4);
+        return state.value;
+    }
+    on @id(2) Peek()->String { return state.value; }
+}

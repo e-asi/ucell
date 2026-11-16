@@ -1,0 +1,55 @@
+// Inline structs/enums use nominal types and copy their scalar payloads.
+struct Point { x:i64, y:u64, active:bool }
+struct Pair { left:Point, right:Point }
+enum Event { Idle, Move(Point), Count(u64), Failed(bool) }
+
+fn make(x:i64)->Point {
+    Point { active:true, y:18446744073709551615, x:x }
+}
+fn wrap(value:Point)->Option<Point> {
+    Some(value)
+}
+fn measure(event:Event)->i64 {
+    let score:i64=0;
+    match event {
+        Event::Idle=>{score=1;},
+        Event::Move(point)=>{score=point.x;},
+        Event::Count(count)=>{if count==18446744073709551615 {score=3;} else {score=4;}},
+        Event::Failed(reason)=>{if reason {score=5;} else {score=6;}}
+    }
+    score
+}
+fn wrapped_score(value:Option<Point>)->i64 {
+    match value {
+        Some(point)=>{return point.x;},
+        None=>{return -1;}
+    }
+}
+fn result_score(value:Result<Point,Event>)->i64 {
+    match value {
+        Ok(point)=>{return point.x;},
+        Err(event)=>{return measure(event);}
+    }
+}
+fn main()->i64 {
+    let point:Point=make(4);
+    let saved:Point=point;
+    point.x+=3;
+    if saved.x!=4 || point.x!=7 {return 51;}
+    let pair:Pair=Pair{right:point,left:saved};
+    pair.left.x=8;
+    let i:i64=0;
+    while i<3 {
+        pair.right.x+=1;
+        i+=1;
+    }
+    if pair.left.x!=8 || pair.right.x!=10 {return 52;}
+    if pair.left.y!=18446744073709551615 || !pair.right.active {return 53;}
+    if measure(Event::Move(pair.left))!=8 {return 54;}
+    if measure(Event::Count(18446744073709551615))!=3 {return 55;}
+    if measure(Event::Failed(true))!=5 || measure(Event::Idle)!=1 {return 56;}
+    if wrapped_score(wrap(saved))!=4 {return 57;}
+    if result_score(Ok(pair.right))!=10 {return 58;}
+    if result_score(Err(Event::Failed(false)))!=6 {return 59;}
+    return 0;
+}

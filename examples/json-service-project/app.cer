@@ -1,0 +1,7 @@
+module app;
+import service.server;
+
+async fn main()->Result<u64,String> {
+    let server:ActorRef<service::server::Server>=await spawn(service::server::Server);
+    return await call(server,service::server::Server::Run("127.0.0.1:4051",0,false));
+}

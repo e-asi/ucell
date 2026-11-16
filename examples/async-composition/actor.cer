@@ -1,0 +1,13 @@
+async fn flag(label:String,value:bool)->bool {
+    print(label);
+    await std::time::sleep_ms(0);
+    return value;
+}
+
+actor Gate {
+    state { @id(1) count:i64=0 }
+    async on @id(1) Check()->bool {
+        if await flag("a",true) && !await flag("b",false) { state.count+=1; }
+        return state.count==1 || await flag("skip",false);
+    }
+}

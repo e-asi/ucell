@@ -1,0 +1,8 @@
+actor Item { on @id(1) Ping()->bool { return true; } }
+actor Worker {
+    on @id(1) Init(item:ActorRef<Item>)->Result<bool,String> { return Ok(true); }
+}
+fn main()->Result<RemoteRef<Worker>,String> {
+    let item=spawn(Item);
+    return remote_spawn_start(Worker::Init(item),"beta@host-b","worker","1111111111111111111111111111111111111111111111111111111111111111");
+}

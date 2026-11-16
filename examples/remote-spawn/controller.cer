@@ -1,0 +1,55 @@
+// This declaration must keep the signed worker's complete wire contract.
+actor Worker {
+    state { @id(1) total:u64=0 }
+    on @id(1) Init(start:u64)->Result<bool,String> {
+        if start>1000000 { return Err("initial value exceeds limit"); }
+        state.total=start;
+        return Ok(true);
+    }
+    on @id(2) Add(value:u64)->u64 { state.total+=value;return state.total; }
+    on @id(3) Total()->u64 { return state.total; }
+}
+fn targets(result:Result<RemoteRef<Worker>,String>)->Vec<RemoteRef<Worker>> {
+    let out:Vec<RemoteRef<Worker>>=vec_new();
+    match result { Ok(target)=>{vec_push(out,target);},Err(reason)=>{print(reason);} }
+    return out;
+}
+fn members(result:Result<Vec<RemoteRef<Worker>>,String>)->Vec<RemoteRef<Worker>> {
+    match result { Ok(found)=>{return found;},Err(reason)=>{print(reason);return vec_new();} }
+}
+actor Controller {
+    state { @id(1) workers:Vec<RemoteRef<Worker>>=vec_new() }
+    on @id(1) Launch(peer:String,release:String,start:u64)->Result<Option<u64>,String> {
+        let created=remote_spawn_start(Worker::Init(start),peer,"worker",release);
+        let found=targets(created);
+        if len(found)==0 { return Err("creation failed"); }
+        let worker:RemoteRef<Worker>=found[0];
+        vec_push(state.workers,worker);
+        let joined=remote_group_join(worker,Worker,"workers");
+        let request=remote_request(worker,Worker::Add(7));
+        return receive(request,Worker::Add,1000);
+    }
+    on @id(2) Plain(peer:String,release:String)->u64 {
+        let created=remote_spawn(Worker,peer,"plain",release);
+        let found=targets(created);
+        for worker in found { vec_push(state.workers,worker); }
+        return len(found);
+    }
+    on @id(3) Discover(peer:String)->u64 {
+        let result=remote_group_members(Worker,clone(peer),"$spawn:worker");
+        state.workers=members(result);
+        let defaults=remote_group_members(Worker,peer,"$spawn:plain");
+        let plain=members(defaults);
+        for worker in plain { vec_push(state.workers,worker); }
+        return len(state.workers);
+    }
+    on @id(4) StopAll()->u64 {
+        let count=len(state.workers);
+        for worker in state.workers {
+            let left=remote_group_leave(worker,Worker,"workers");
+            let stopped=remote_stop(worker,Worker);
+        }
+        state.workers=vec_new();
+        return count;
+    }
+}

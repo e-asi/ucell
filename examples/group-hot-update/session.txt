@@ -1,0 +1,5 @@
+Add(5)
+:upgrade
+Add(7)
+Total()
+:quit

@@ -1,0 +1,34 @@
+actor Counter {
+    state { @id(1) total:u64=0 }
+    on @id(1) Add(value:u64) {
+        state.total+=value;
+        print("add;");
+    }
+    on @id(2) Get()->u64 { return state.total; }
+    async on @id(3) Slow(value:u64)->u64 {
+        await std::time::sleep_ms(1);
+        state.total+=value;
+        return state.total;
+    }
+}
+actor Forward {
+    state {}
+    async on @id(1) Read(target:ActorRef<Counter>)->u64 {
+        let result:u64=await call(target,Counter::Get());
+        return result;
+    }
+}
+async fn scenario()->u64 {
+    let counter:ActorRef<Counter>=await spawn(Counter);
+    await send(counter,Counter::Add(5));
+    let forwarder:ActorRef<Forward>=await spawn(Forward);
+    let count:u64=await call(counter,Counter::Slow(2));
+    let result:u64=await call(forwarder,Forward::Read(counter));
+    print_u64(count);
+    return result;
+}
+actor Launcher {
+    state {}
+    async on @id(1) Run()->u64 { return await scenario(); }
+}
+async fn main()->u64 { return await scenario(); }

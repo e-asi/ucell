@@ -1,0 +1,58 @@
+module app;
+import net.pool;
+import net.connection;
+
+async fn main()->Result<u64,String> {
+    let args:Vec<String>=await std::env::args();
+    if len(args)!=1{return Err("pass echo peer IP:port after --");}
+    let pool:ActorRef<Pool>=await spawn(Pool);
+    match await call(pool,Pool::Init(clone(args)[0],2,500,30)){Ok(value)=>{},Err(error)=>{return Err(error);}}
+    match await call(pool,Pool::Checkout()){Ok(first)=>{
+    match await call(pool,Pool::Checkout()){Ok(second)=>{
+    match await call(pool,Pool::Checkout()){Ok(lease)=>{assert(false);},Err(error)=>{assert(str_contains(error,"exhausted"));}}
+    let a:Ref=await make_ref();match await try_request(first.worker,Connection::Exchange(first.token,std::text::encode_utf8("slow"),1000)){Ok(value)=>{a=value;},Err(error)=>{return Err(error);}}
+    let b:Ref=await make_ref();match await try_request(second.worker,Connection::Exchange(second.token,std::text::encode_utf8("fast"),1000)){Ok(value)=>{b=value;},Err(error)=>{return Err(error);}}
+    let refs:Vec<Ref>=vec_from([a,b]);let winner:u64=99;
+    match await wait_any(refs,2000){Ok(value)=>{match value{Some(index)=>{winner=index;},None=>{assert(false);}}},Err(error)=>{return Err(error);}}
+    assert(winner==1);
+    match await receive(b,Connection::Exchange,0){Ok(value)=>{match value{Some(reply)=>{match reply{Ok(bytes)=>{assert(str_eq(std::binary::hex_encode(bytes),"66617374"));},Err(error)=>{return Err(error);}}},None=>{assert(false);}}},Err(error)=>{return Err(error);}}
+    match await receive(a,Connection::Exchange,2000){Ok(value)=>{match value{Some(reply)=>{match reply{Ok(bytes)=>{},Err(error)=>{return Err(error);}}},None=>{assert(false);}}},Err(error)=>{return Err(error);}}
+    match await call(pool,Pool::Checkin(first)){Ok(value)=>{},Err(error)=>{return Err(error);}}
+    match await call(pool,Pool::Checkin(second)){Ok(value)=>{},Err(error)=>{return Err(error);}}
+    match await call(pool,Pool::Checkin(first)){Ok(changed)=>{assert(false);},Err(error)=>{assert(str_contains(error,"stale"));}}
+    match await call(first.worker,Connection::Exchange(first.token,std::text::encode_utf8("stale"),100)){
+        Ok(bytes)=>{assert(false);},Err(error)=>{assert(str_contains(error,"stale"));},
+    }
+    // Evict only unleased children; checkout later lazily builds fresh ones.
+    await std::time::sleep_ms(50);assert(await call(pool,Pool::ReapIdle())==2);
+    match await call(pool,Pool::Checkout()){Ok(before)=>{
+    let crash:Ref=await make_ref();match await try_request(before.worker,Connection::Crash(0)){Ok(value)=>{crash=value;},Err(error)=>{return Err(error);}}
+    match await receive(crash,Connection::Crash,1000){Ok(value)=>{assert(false);},Err(error)=>{}}
+    match await call(pool,Pool::Checkin(before)){Ok(value)=>{},Err(error)=>{return Err(error);}}
+    match await call(pool,Pool::Checkout()){Ok(after)=>{
+    // The old worker address is fenced after restart, without faulting caller.
+    match await try_request(before.worker,Connection::Crash(1)){Ok(reply)=>{assert(false);},Err(error)=>{}}
+    // Operation timeout invalidates this stream; the next grant reconnects.
+    match await call(after.worker,Connection::Exchange(after.token,std::text::encode_utf8("late"),20)){
+        Ok(bytes)=>{assert(false);},Err(error)=>{},
+    }
+    match await call(pool,Pool::Checkin(after)){Ok(value)=>{},Err(error)=>{return Err(error);}}
+    match await call(pool,Pool::Checkout()){Ok(final)=>{
+    match await call(final.worker,Connection::Exchange(final.token,std::text::encode_utf8("fresh"),500)){
+        Ok(bytes)=>{assert(str_eq(std::binary::hex_encode(bytes),"6672657368"));},Err(error)=>{return Err(error);},
+    }
+    assert(await call(pool,Pool::Drain())==1);
+    match await call(pool,Pool::Checkout()){Ok(lease)=>{assert(false);},Err(error)=>{}}
+    match await call(pool,Pool::Close()){Ok(changed)=>{assert(false);},Err(error)=>{}}
+    // Even permanent children must not restart during the drain phase.
+    let crash_after_drain:Ref=await make_ref();match await try_request(final.worker,Connection::Crash(0)){Ok(value)=>{crash_after_drain=value;},Err(error)=>{return Err(error);}}
+    match await receive(crash_after_drain,Connection::Crash,1000){Ok(value)=>{assert(false);},Err(error)=>{}}
+    match await call(pool,Pool::Checkin(final)){Ok(value)=>{},Err(error)=>{return Err(error);}}
+    match await call(pool,Pool::Close()){Ok(value)=>{},Err(error)=>{return Err(error);}}
+    await stop(pool,Pool);return Ok(1);
+    },Err(error)=>{return Err(error);}}
+    },Err(error)=>{return Err(error);}}
+    },Err(error)=>{return Err(error);}}
+    },Err(error)=>{return Err(error);}}
+    },Err(error)=>{return Err(error);}}
+}

@@ -1,0 +1,28 @@
+fn suffix()->String {
+    let local:String="你好ucell";
+    local[6..]
+}
+fn repeat(text:String,count:i64)->String {
+    let result:String="";
+    let i:i64=0;
+    while i<count {
+        result=str_concat(result,text);
+        i+=1;
+    }
+    result
+}
+fn main()->i64 {
+    let greeting:String="你好";
+    if len(greeting)!=6 || str_len(greeting)!=6 {return 71;}
+    let joined=str_concat(greeting," ucell");
+    if !str_eq(joined,"你好 ucell") || joined!="你好 ucell" {return 72;}
+    if joined=="你好" {return 73;}
+    if joined[0..6]!=greeting || str_slice(joined,0,3)!="你" {return 74;}
+    if suffix()!="ucell" || joined[..]!="你好 ucell" {return 75;}
+    if joined[6..6]!="" || ""[..]!="" {return 76;}
+    let embedded="a\0b";
+    if len(embedded)!=3 || embedded=="a" {return 77;}
+    let maximum=repeat("x",240);
+    if len(maximum)!=240 || maximum[239..]!="x" {return 78;}
+    return 0;
+}

@@ -1,0 +1,5 @@
+actor Worker { on @id(1) Ping()->bool { return true; } }
+fn main()->Result<bool,String> {
+    let worker=spawn(Worker);
+    return remote_stop(worker,Worker);
+}

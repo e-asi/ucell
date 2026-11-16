@@ -1,0 +1,7 @@
+module app.steps;
+
+async fn advance(value:i64)->i64 {
+    if value<0 { return value; }
+    await std::time::sleep_ms(0);
+    return value+1;
+}

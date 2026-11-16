@@ -1,0 +1,35 @@
+module service.session;
+import protocol.event;
+
+fn process(socket:u64,input:Result<Option<Binary>,String>,count:u64)->Result<Option<Json>,String>{
+    match input?{
+        Some(bytes)=>{
+            let document:Json=std::json::parse(std::text::decode_utf8(bytes)?)?;
+            let fields:Map<String,Json>=#{"count"=>std::json::unsigned(count),"echo"=>clone(document)};
+            let reply:Binary=std::text::encode_utf8(std::json::stringify(std::json::object(fields)));
+            std::net::tcp_write_frame_timeout(socket,reply,1000)?;
+            return Ok(Some(document));
+        },
+        None=>{return Ok(None);},
+    }
+}
+actor Session {
+    state{@id(1) total:u64=0 @id(2) last:Option<Json>=None}
+    on @id(1) Serve(listener:u64)->Result<u64,String>{
+        let socket:u64=std::net::tcp_accept_timeout(listener,3000)?;
+        let event:Event=select(packet(socket),deadline(200));
+        match event{
+            Event::Timeout(ms)=>{std::net::tcp_close(socket);return Ok(0);},
+            Event::Packet(input)=>{
+                let result:Result<Option<Json>,String>=process(socket,input,state.total+1);
+                // Close before propagating a business error from process.
+                std::net::tcp_close(socket);
+                match result?{
+                    Some(document)=>{state.total+=1;state.last=Some(document);return Ok(1);},
+                    None=>{return Ok(0);},
+                }
+            },
+        }
+    }
+    on @id(2) Count()->u64{return state.total;}
+}

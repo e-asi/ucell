@@ -1,0 +1,42 @@
+// Source-first comprehensions example; runtime debugging is deferred.
+struct Document { title:String }
+
+fn main()->i64 {
+    let source=[1,2,3,4];
+    let doubled=[x*2 || x <- source, x>2];
+    let pairs=[x+y || x <- source, y <- [10,20], y>10];
+    for value in doubled { print_i64(value);print(" "); }
+    print("\n");
+    for value in pairs { print_i64(value);print(" "); }
+    print("\n");
+
+    let names:Map<i64,String>=#{key => "value" || key <- source, key>1};
+    let decorated=#{key => str_concat(value,"!") || key := value <- names, key!=3};
+    let picked:Option<String>=map_get(decorated,2);
+    match picked {
+        Some(value)=>{print(value);},
+        None=>{print("missing");}
+    }
+    print("; entries=");print_u64(len(decorated));print("\n");
+    let duplicates:Map<i64,String>=#{1 => "first",1 => "last"};
+    print_bool(map_has(duplicates,1));print("\n");
+
+    let bytes=<<0,1,2,255>>;
+    let increased=<<byte+1 || <<byte>> <= bytes, byte<255>>;
+    let unpacked=[byte || <<byte>> <= increased];
+    for byte in unpacked { print_u64(byte);print(" "); }
+    print("\n");
+    let binary_map:Map<u64,u64>=#{byte => byte+1 || <<byte>> <= bytes, byte<255};
+    print_u64(len(binary_map));print("\n");
+
+    let docs:Vec<Document>=vec_new();
+    vec_push(docs,Document{title:"owned"});
+    let titles=[str_concat(doc.title," item") || doc <- docs];
+    for title in titles { print(title);print("\n"); }
+    print(docs[0].title);print("\n");
+
+    let once=[7 || true];
+    let never=[9 || false];
+    print_u64(len(once));print_u64(len(never));print("\n");
+    return 0;
+}

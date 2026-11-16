@@ -1,0 +1,17 @@
+// Static rejection: capabilities cannot be serialized as remote arguments.
+actor Worker {
+    state { @id(1) value:u64=0 }
+    on @id(1) Use(peer:ActorRef<Worker>)->u64 { return state.value; }
+}
+fn targets(lookup:Result<RemoteRef<Worker>,String>)->Vec<RemoteRef<Worker>> {
+    let found:Vec<RemoteRef<Worker>>=vec_new();
+    match lookup { Ok(target)=>{vec_push(found,target);},Err(reason)=>{} }
+    return found;
+}
+fn main()->Ref {
+    let lookup=remote(Worker,"beta@127.0.0.1","worker");
+    let found=targets(lookup);
+    let target:RemoteRef<Worker>=found[0];
+    let local=spawn(Worker);
+    return remote_request(target,Worker::Use(local));
+}

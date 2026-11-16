@@ -1,0 +1,14 @@
+module service.shared_counter;
+
+// Reusable ordinary helpers: callable from a .cer service or a live Shell.
+// The Shared operations suspend implicitly through private cell Actors.
+pub fn new_counter(initial:u64)->Result<Shared<u64>,String>{
+    return shared_new(initial);
+}
+pub fn increment(counter:Shared<u64>,delta:u64)->Result<u64,String>{
+    return shared_add(counter,delta);
+}
+pub fn counter_value(counter:Shared<u64>)->Result<u64,String>{
+    return shared_get(counter);
+}
+pub fn close_counter(counter:Shared<u64>){shared_close(counter);}

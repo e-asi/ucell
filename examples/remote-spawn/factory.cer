@@ -1,0 +1,3 @@
+actor Factory {
+    on @id(1) Health()->bool { return true; }
+}

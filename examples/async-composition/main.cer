@@ -1,0 +1,14 @@
+async fn flag(label:String,value:bool)->bool {
+    print(label);
+    await std::time::sleep_ms(0);
+    return value;
+}
+
+async fn main()->bool {
+    let accepted=false && await flag("skip1",true);
+    accepted=await flag("a",true) && !await flag("b",false);
+    if accepted || await flag("skip2",false) {}
+    let count=0;
+    while count<2 && await flag("c",true) { count+=1;continue; }
+    return await flag("d",false) || await flag("e",true);
+}

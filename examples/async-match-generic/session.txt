@@ -1,0 +1,2 @@
+async fn echo<T>(value:T)->T{await std::time::sleep_ms(0);return value;}
+let total:i64=0;let choice:Option<i64>=Some(7);match await echo(choice){Some(item)=>{total=await echo(item);},None=>{total=-1;}}total

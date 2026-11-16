@@ -1,0 +1,499 @@
+//! Shared direct-execution commands for ucell and ucellc.
+use std::io::{self,Read,Write};
+use std::path::Path;
+use std::time::{Duration,Instant};
+use crate::{Diagnostic,Execution,Mode,Options,Runtime,ActorEntry,MAX_SOURCE_BYTES};
+use ucellc_mir::sum_layout::{Value,ValueShape};
+#[path="resident_cli.rs"]
+mod resident;
+#[path="shell_cli.rs"]
+mod shell;
+#[path="node_cli.rs"]
+mod node;
+#[path="publication_cli.rs"]
+mod publication;
+#[path="publish_cli.rs"]
+mod publish;
+
+pub const USAGE:&str="Direct source execution (no clang):
+  ucell run FILE.cer [--json] [--fuel N] [--timeout-ms N] [--grace-ms N] [-- APP_ARGS...]
+  ucell run - [--json]
+  ucell eval CODE [--json] [--fuel N] [--timeout-ms N]
+  ucell eval --stdin [--program] [--json]
+  ucell run-project ROOT_DIR ENTRY_MODULE [--json] [--grace-ms N] [-- APP_ARGS...]
+  ucell serve FILE.cer --actor NAME [--check] [--request 'Handler(constants)']
+  ucell serve-node FILE.cer --actor NAME --export NAME --export-handler HANDLER ...
+  ucell publish --help      multi-entry services and coordinated node batches
+  ucell shell [--module-root DIR] [--json] [--check] [--timeout-ms N]
+Options: --memory-bytes N --output-bytes N --max-depth N
+  --max-actors N --mailbox-capacity N   local Actor group limits (64/64)
+  --async                  legacy explicit snippet mode (suspension is inferred)
+  --actor NAME --handler NAME_OR_ID [--arg CONSTANT]...
+  --allow-io [--io-root DIR] enable async files and TCP listen/connect/stream I/O
+  --check                  compile/verify only, without starting the VM
+  --grace-ms N             managed shutdown grace, 1..600000 (default 5000)
+  --native-segments DIR    opt-in LLVM Owned async/Actor segments (Windows x64)
+  -- APP_ARGS...           startup strings for run/run-project/serve/serve-node
+  --node NAME --connect PEER | --accept PEER
+  --discovery IP:PORT       local registration registry (default 127.0.0.1:45369)
+  --peer-discovery IP:PORT  peer host registry for lookup (defaults to --discovery)
+  --node-listen IP:PORT     distribution listener (default 127.0.0.1:0)
+  --node-advertise IP:PORT  concrete published endpoint; port 0 inherits bound port
+  --local-dev | --cookie-env VAR   explicit node admission policy
+  --node-timeout-ms N       setup timeout, 1..60000 (default 30000)
+  --node-heartbeat-ms N     heartbeat interval, 250..10000 (default 5000)
+  --node-dead-ms N          liveness timeout, >=3 intervals (default 20000)
+  --node-reg-retry-ms N     local discovery recovery delay (default 100)
+  --node-reg-retry-max-ms N maximum recovery delay (default 5000)
+  --no-node-reconnect      stop serve-node when its peer disconnects
+  --node-reconnect-ms N    initial reconnect delay (default 100)
+  --node-reconnect-max-ms N maximum reconnect delay (default 5000)
+  --node-reconnect-attempt-ms N per-attempt deadline (default 500)
+  --node-credit-frames N   receive credit, 1..64 (default 64)
+  --node-credit-bytes N    receive byte credit, 1..8 MiB (default 4 MiB)
+  --node-batch-messages N  gather-write bound, 1..32 (default 8)
+  --node-batch-bytes N     gather-write bound, 1..8 MiB (default 1 MiB)
+  --max-requests N          serve-node exits after N remote requests
+  --spawn-bundle FILE.arb   preinstalled signed source package (repeatable)
+  --spawn-trust ID=PUBFILE  trusted Ed25519 public key (repeatable)
+  --spawn-allow ENTRY       explicitly permitted signed entry (repeatable)
+  --spawn-min-counter N     signed release counter floor (default 1)
+  --spawn-capacity N        total live spawned roots, 1..64 (default 32)
+  --upgrade-bundle FILE.arb signed replacement; serve :upgrade / serve-node watch
+  --upgrade-trust ID=PUBFILE trusted publisher Ed25519 key (repeatable)
+  --upgrade-entry ENTRY     selected signed source entry
+  --upgrade-min-counter N   publisher counter floor (default 1)
+  --schema-version N        serve/serve-node contract schema (default 1)
+  --upgrade-spawn           upgrade the selected installed spawn entry's pool
+eval returns the final expression; --program expects parameterless main.
+async main is detected automatically. run/eval Actor calls use fresh state.
+serve retains Actor state; input is one Handler(constants) per line, output is NDJSON.
+serve --check accepts repeated --request checks and never starts a VM.
+shell retains bindings/functions/types and captured callbacks across commands; suspension is implicit.
+shell --module-root DIR resolves :load modules from DIR (default: .).
+:load and :reload check modules before replacement; neither runs module initialization.
+Async calls and Shell submissions have a 30s default deadline; FFI is pending.";
+pub fn recognizes(command:&str)->bool{matches!(command,"run"|"eval"|"run-project"|"serve"|"serve-node"|"shell"|"publish")}
+struct Arguments{
+ command:String,input:Vec<String>,stdin:bool,program:bool,json:bool,options:Options,
+ runtime:Runtime,
+ serve_actor:Option<String>,timeout_ms:Option<u64>,request_checks:Vec<String>,module_root:Option<std::path::PathBuf>,
+ export:Option<String>,export_handlers:Vec<String>,max_requests:Option<u64>,
+ spawn:crate::spawn::Options,
+ upgrade:Option<crate::spawn::Options>,
+ schema_version:u32,
+ upgrade_spawn:bool,
+}
+fn arguments(args:&[String])->std::result::Result<Arguments,String>{
+ let command=args.first().filter(|command|recognizes(command)).ok_or(USAGE)?.clone();
+ let mut result=Arguments{command,input:Vec::new(),stdin:false,program:false,json:false,options:Options::default(),runtime:Runtime::default(),serve_actor:None,timeout_ms:None,request_checks:Vec::new(),module_root:None,export:None,export_handlers:vec![],max_requests:None,spawn:Default::default(),upgrade:None,schema_version:1,upgrade_spawn:false};
+ let mut actor=None;let mut handler=None;let mut call_args=Vec::new();let mut io_root=None;let mut allow_io=false;
+ let mut node_name=None;let mut peer=None;let mut accepting=false;let mut discovery=None;let mut cookie_env=None;let mut local_dev=false;let mut node_timeout=None;
+ let mut node_listen=None;let mut node_advertise=None;let mut peer_discovery=None;
+ let mut heartbeat=None;let mut node_dead=None;
+ let mut reg_retry=None;let mut reg_retry_max=None;
+ let mut no_reconnect=false;let mut reconnect=None;let mut reconnect_max=None;let mut reconnect_attempt=None;
+ let mut credit_frames=None;let mut credit_bytes=None;let mut batch_messages=None;let mut batch_bytes=None;
+ let mut spawn_requested=false;let mut spawn_counter_set=false;let mut spawn_capacity_set=false;
+ let mut upgrade_counter_set=false;
+ let mut schema_set=false;
+ let mut index=1;let mut positional=false;let mut startup=Vec::new();let mut grace_set=false;
+ while index<args.len(){
+  let value=&args[index];
+  if !positional&&value=="--"{
+   let required=if result.command=="run-project"{2}else{1};
+   if matches!(result.command.as_str(),"run"|"run-project"|"serve"|"serve-node")&&result.input.len()==required{
+    startup.extend_from_slice(&args[index+1..]);break;
+   }
+   positional=true;index+=1;continue;
+  }
+  if !positional&&value.starts_with("--"){
+   match value.as_str(){
+    "--json"=>result.json=true,"--stdin"=>result.stdin=true,"--program"=>result.program=true,
+    "--async"=>result.runtime.async_snippet=true,"--allow-io"=>allow_io=true,"--check"=>result.runtime.check_only=true,
+    "--native-segments"=>{
+     if result.runtime.native.is_some(){return Err("duplicate --native-segments".into());}index+=1;
+     let directory=args.get(index).ok_or("--native-segments requires an output directory")?;
+     result.runtime.native=Some(ucell_nested_vm::native_segments::Config::new(directory.into()));
+    },
+    "--grace-ms"=>{
+     if grace_set{return Err("duplicate --grace-ms".into());}grace_set=true;index+=1;
+     let number=args.get(index).ok_or("--grace-ms requires 1..600000")?.parse::<u64>().map_err(|_|"invalid shutdown grace")?;
+     if number==0||number>600000{return Err("--grace-ms requires 1..600000".into());}
+     result.runtime.shutdown_grace=Duration::from_millis(number);
+    },
+    "--local-dev"=>{if local_dev{return Err("duplicate --local-dev".into());}local_dev=true;},
+    "--no-node-reconnect"=>{if no_reconnect{return Err("duplicate --no-node-reconnect".into());}no_reconnect=true;},
+    "--upgrade-spawn"=>{if result.upgrade_spawn{return Err("duplicate --upgrade-spawn".into());}result.upgrade_spawn=true;},
+    "--schema-version"=>{
+     if schema_set{return Err("duplicate --schema-version".into());}schema_set=true;index+=1;
+     result.schema_version=args.get(index).ok_or("--schema-version requires a positive u32")?.parse().map_err(|_|"invalid Schema version")?;
+     if result.schema_version==0{return Err("Schema version must be positive".into());}
+    },
+    "--upgrade-bundle"|"--upgrade-trust"|"--upgrade-entry"|"--upgrade-min-counter"=>{
+     index+=1;let argument=args.get(index).ok_or_else(||format!("{value} requires a value"))?;
+     let upgrade=result.upgrade.get_or_insert_with(Default::default);
+     match value.as_str(){
+      "--upgrade-bundle"=>{if !upgrade.bundles.is_empty(){return Err("duplicate --upgrade-bundle".into());}upgrade.bundles.push(argument.into());},
+      "--upgrade-entry"=>{if !upgrade.allow.is_empty(){return Err("duplicate --upgrade-entry".into());}upgrade.allow.insert(argument.clone());},
+      "--upgrade-trust"=>{let(id,path)=argument.split_once('=').ok_or("--upgrade-trust requires ID=PUBLIC_KEY_FILE")?;upgrade.trusted.push((id.into(),path.into()));if upgrade.trusted.len()>16{return Err("too many publisher trust keys".into());}},
+      _=>{if upgrade_counter_set{return Err("duplicate --upgrade-min-counter".into());}upgrade_counter_set=true;upgrade.minimum_counter=argument.parse().map_err(|_|"invalid publisher counter floor")?;},
+     }
+    },
+    "--spawn-bundle"|"--spawn-trust"|"--spawn-allow"=>{
+     spawn_requested=true;index+=1;let argument=args.get(index).ok_or_else(||format!("{value} requires a value"))?;
+     match value.as_str(){
+      "--spawn-bundle"=>{result.spawn.bundles.push(argument.into());if result.spawn.bundles.len()>16{return Err("too many spawn bundles".into());}},
+      "--spawn-allow"=>{if !result.spawn.allow.insert(argument.clone()){return Err("duplicate allowed spawn entry".into());}},
+      _=>{let(key,path)=argument.split_once('=').ok_or("--spawn-trust requires KEY_ID=PUBLIC_KEY_FILE")?;
+       result.spawn.trusted.push((key.into(),path.into()));if result.spawn.trusted.len()>16{return Err("too many spawn trust keys".into());}},
+     }
+    },
+    "--spawn-min-counter"|"--spawn-capacity"=>{
+     spawn_requested=true;index+=1;let number=args.get(index).ok_or_else(||format!("{value} requires an integer"))?.parse::<u64>().map_err(|_|format!("invalid {value}"))?;
+     if value=="--spawn-min-counter"{if spawn_counter_set{return Err(format!("duplicate {value}"));}spawn_counter_set=true;result.spawn.minimum_counter=number;}
+     else{if spawn_capacity_set{return Err(format!("duplicate {value}"));}spawn_capacity_set=true;result.spawn.capacity=usize::try_from(number).map_err(|_|"spawn capacity is too large")?;}
+    },
+    "--node"|"--connect"|"--accept"|"--discovery"|"--peer-discovery"|"--node-listen"|"--node-advertise"|"--cookie-env"|"--export"|"--export-handler"=>{
+     index+=1;let argument=args.get(index).ok_or_else(||format!("{value} requires a value"))?.clone();
+     match value.as_str(){
+      "--node"=>if node_name.replace(argument).is_some(){return Err("duplicate --node".into());},
+      "--connect"|"--accept"=>{if peer.replace(argument).is_some(){return Err("select one --connect or --accept peer".into());}accepting=value=="--accept";},
+      "--discovery"=>if discovery.replace(argument).is_some(){return Err("duplicate --discovery".into());},
+      "--peer-discovery"=>if peer_discovery.replace(argument).is_some(){return Err("duplicate --peer-discovery".into());},
+      "--node-listen"=>if node_listen.replace(argument).is_some(){return Err("duplicate --node-listen".into());},
+      "--node-advertise"=>if node_advertise.replace(argument).is_some(){return Err("duplicate --node-advertise".into());},
+      "--cookie-env"=>if cookie_env.replace(argument).is_some(){return Err("duplicate --cookie-env".into());},
+      "--export"=>if result.export.replace(argument).is_some(){return Err("duplicate --export".into());},
+      "--export-handler"=>{result.export_handlers.push(argument);if result.export_handlers.len()>128{return Err("too many exported Handlers".into());}},
+      _=>unreachable!(),
+     }
+    },
+    "--actor"|"--handler"|"--arg"|"--io-root"|"--request"|"--module-root"=>{
+     index+=1;let argument=args.get(index).ok_or_else(||format!("{value} requires a value"))?.clone();
+     match value.as_str(){
+      "--actor"=>{if actor.replace(argument).is_some(){return Err("duplicate --actor".into());}},
+      "--handler"=>{if handler.replace(argument).is_some(){return Err("duplicate --handler".into());}},
+      "--arg"=>{call_args.push(argument);if call_args.len()>64{return Err("too many --arg values".into());}},
+      "--io-root"=>io_root=Some(std::path::PathBuf::from(argument)),
+      "--module-root"=>{if result.module_root.replace(std::path::PathBuf::from(argument)).is_some(){return Err("duplicate --module-root".into());}},
+      "--request"=>{result.request_checks.push(argument);if result.request_checks.len()>64{return Err("too many request checks".into());}},
+      _=>unreachable!(),
+     }
+    },
+    "--fuel"|"--timeout-ms"|"--memory-bytes"|"--output-bytes"|"--max-depth"|"--max-actors"|"--mailbox-capacity"|"--node-timeout-ms"|"--node-heartbeat-ms"|"--node-dead-ms"|"--node-reg-retry-ms"|"--node-reg-retry-max-ms"|"--max-requests"|"--node-reconnect-ms"|"--node-reconnect-max-ms"|"--node-reconnect-attempt-ms"|"--node-credit-frames"|"--node-credit-bytes"|"--node-batch-messages"|"--node-batch-bytes"=>{
+     index+=1;
+     let number=args.get(index).ok_or_else(||format!("{value} requires a positive integer"))?
+      .parse::<u64>().map_err(|_|format!("{value} requires a positive integer"))?;
+     if number==0{return Err(format!("{value} requires a positive integer"));}
+     match value.as_str(){
+      "--fuel"=>result.options.fuel=number,
+      "--timeout-ms"=>{
+       result.timeout_ms=Some(number);
+       if !matches!(result.command.as_str(),"serve"|"serve-node"|"shell"){result.options.deadline=Some(Instant::now().checked_add(Duration::from_millis(number)).ok_or("timeout is too large")?);}
+      },
+      "--memory-bytes"=>result.options.max_memory_bytes=usize::try_from(number).map_err(|_|"memory limit is too large")?,
+      "--output-bytes"=>result.options.max_output_bytes=usize::try_from(number).map_err(|_|"output limit is too large")?,
+      "--max-depth"=>result.options.max_depth=usize::try_from(number).map_err(|_|"depth limit is too large")?,
+      "--max-actors"=>result.runtime.max_actors=usize::try_from(number).map_err(|_|"Actor limit is too large")?,
+      "--mailbox-capacity"=>result.runtime.mailbox_capacity=usize::try_from(number).map_err(|_|"mailbox limit is too large")?,
+      "--node-timeout-ms"=>node_timeout=Some(number),
+      "--node-heartbeat-ms"=>heartbeat=Some(number),
+      "--node-dead-ms"=>node_dead=Some(number),
+      "--node-reg-retry-ms"=>reg_retry=Some(number),
+      "--node-reg-retry-max-ms"=>reg_retry_max=Some(number),
+      "--node-reconnect-ms"=>if reconnect.replace(number).is_some(){return Err(format!("duplicate {value}"));},
+      "--node-reconnect-max-ms"=>if reconnect_max.replace(number).is_some(){return Err(format!("duplicate {value}"));},
+      "--node-reconnect-attempt-ms"=>if reconnect_attempt.replace(number).is_some(){return Err(format!("duplicate {value}"));},
+      "--node-credit-frames"=>if credit_frames.replace(number).is_some(){return Err(format!("duplicate {value}"));},
+      "--node-credit-bytes"=>if credit_bytes.replace(number).is_some(){return Err(format!("duplicate {value}"));},
+      "--node-batch-messages"=>if batch_messages.replace(number).is_some(){return Err(format!("duplicate {value}"));},
+      "--node-batch-bytes"=>if batch_bytes.replace(number).is_some(){return Err(format!("duplicate {value}"));},
+      "--max-requests"=>result.max_requests=Some(number),
+      _=>unreachable!(),
+     }
+    },
+    "--help"=>return Err(USAGE.into()),_=>return Err(format!("unknown option {value}\n{USAGE}")),
+   }
+  }else{result.input.push(value.clone());}
+  index+=1;
+ }
+ let valid=match result.command.as_str(){
+  "run"=>result.input.len()==1&&!result.stdin&&!result.program,
+  "eval"=>(result.stdin&&result.input.is_empty())||(!result.stdin&&result.input.len()==1),
+  "run-project"=>result.input.len()==2&&!result.stdin&&!result.program,
+  "serve"|"serve-node"=>result.input.len()==1&&result.input[0]!="-"&&!result.stdin&&!result.program&&!result.runtime.async_snippet,
+  "shell"=>result.input.is_empty()&&!result.stdin&&!result.program&&!result.runtime.async_snippet,
+  _=>false,
+ };
+ if !valid{return Err(USAGE.into());}
+ if result.runtime.native.is_some()&&(!matches!(result.command.as_str(),"run"|"run-project"|"eval"|"serve")||result.upgrade.is_some()){return Err("--native-segments supports run, run-project, eval or local serve without upgrades".into());}
+ if grace_set&&!matches!(result.command.as_str(),"run"|"run-project"|"eval"){return Err("--grace-ms applies to managed run, run-project or eval".into());}
+ result.runtime.process=ucell_nested_vm::process::Context::new(startup,std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)))?;
+ result.runtime.handle_signals=matches!(result.command.as_str(),"run"|"run-project"|"eval");
+ if result.upgrade_spawn&&(result.command!="serve-node"||result.upgrade.as_ref().is_none_or(|upgrade|upgrade.allow.first().is_none_or(|entry|!result.spawn.allow.contains(entry)))){return Err("--upgrade-spawn requires serve-node, complete upgrade options and an installed allowed entry".into());}
+ if schema_set&&!matches!(result.command.as_str(),"serve"|"serve-node"){return Err("--schema-version requires serve or serve-node".into());}
+ if let Some(upgrade)=&result.upgrade{
+  if !matches!(result.command.as_str(),"serve"|"serve-node"){return Err("upgrade options require serve or serve-node".into());}
+  upgrade.validate().map_err(|errors|errors[0].message.clone())?;
+ }
+ if spawn_requested{
+  if result.command!="serve-node"{return Err("spawn package options require serve-node".into());}
+  result.spawn.validate().map_err(|errors|errors[0].message.clone())?;
+ }
+ if result.module_root.is_some()&&result.command!="shell"{return Err("--module-root is only available with shell".into());}
+ if result.command=="shell"&&(actor.is_some()||handler.is_some()||!call_args.is_empty()||allow_io||io_root.is_some()||!result.request_checks.is_empty()||
+    args.iter().any(|arg|matches!(arg.as_str(),"--max-actors"|"--mailbox-capacity"))){
+  return Err("shell infers suspension automatically; Actor and I/O options require run or serve".into());
+ }
+ if let Some(name)=node_name{
+  if matches!(result.command.as_str(),"shell"|"run-project"){return Err("node options require run, eval --program, serve or serve-node".into());}
+  let config=ucell_distributed::rpc_node::Config{name,peer:peer.ok_or("--node requires --connect PEER or --accept PEER")?,accept:accepting,
+   discovery:discovery.as_deref().unwrap_or("127.0.0.1:45369").parse().map_err(|_|"invalid discovery IP:PORT")?,
+   local_dev,cookie_env,setup_timeout:Duration::from_millis(node_timeout.unwrap_or(30_000)),
+   listen:node_listen.as_deref().unwrap_or("127.0.0.1:0").parse().map_err(|_|"invalid node listen IP:PORT")?,
+   advertise:node_advertise.as_deref().map(str::parse).transpose().map_err(|_|"invalid node advertise IP:PORT")?,
+   peer_discovery:peer_discovery.as_deref().map(str::parse).transpose().map_err(|_|"invalid peer discovery IP:PORT")?,
+   liveness:ucell_distributed::rpc::LivenessConfig{interval:Duration::from_millis(heartbeat.unwrap_or(5000)),timeout:Duration::from_millis(node_dead.unwrap_or(20000))},
+   discovery_recovery:ucell_distributed::rpc_node::DiscoveryRecovery{initial:Duration::from_millis(reg_retry.unwrap_or(100)),maximum:Duration::from_millis(reg_retry_max.unwrap_or(5000))},
+   reconnect:ucell_distributed::rpc_node::ReconnectConfig{enabled:!no_reconnect,initial:Duration::from_millis(reconnect.unwrap_or(100)),maximum:Duration::from_millis(reconnect_max.unwrap_or(5000)),attempt_timeout:Duration::from_millis(reconnect_attempt.unwrap_or(500))},
+   credit:ucell_distributed::rpc::CreditConfig{frames:credit_frames.unwrap_or(64),bytes:credit_bytes.unwrap_or(4*1024*1024)},
+   batch:ucell_distributed::rpc::BatchConfig{messages:usize::try_from(batch_messages.unwrap_or(8)).map_err(|_|"batch count is too large")?,bytes:usize::try_from(batch_bytes.unwrap_or(1024*1024)).map_err(|_|"batch bytes are too large")?}};
+  config.validate()?;result.runtime.node=Some(config);
+ }else if peer.is_some()||discovery.is_some()||cookie_env.is_some()||local_dev||node_timeout.is_some()||node_listen.is_some()||node_advertise.is_some()||peer_discovery.is_some()||heartbeat.is_some()||node_dead.is_some()||reg_retry.is_some()||reg_retry_max.is_some()||no_reconnect||reconnect.is_some()||reconnect_max.is_some()||reconnect_attempt.is_some()||credit_frames.is_some()||credit_bytes.is_some()||batch_messages.is_some()||batch_bytes.is_some(){return Err("node options require --node NAME".into());}
+ if result.command=="serve-node"{
+  if result.runtime.node.is_none()||result.export.is_none()||result.export_handlers.is_empty(){return Err("serve-node requires --node, --export NAME and explicit --export-handler selections".into());}
+  let export=result.export.as_ref().unwrap();if export.is_empty()||export.len()>128||export.chars().any(char::is_control){return Err("invalid export name".into());}
+ }else if result.export.is_some()||!result.export_handlers.is_empty()||result.max_requests.is_some(){return Err("export options and --max-requests require serve-node".into());}
+ if result.upgrade.is_some()&&result.command=="serve"&&result.runtime.node.is_some(){return Err("node-attached publication requires serve-node".into());}
+ if matches!(result.command.as_str(),"serve"|"serve-node"){
+  if handler.is_some()||!call_args.is_empty(){return Err("serve selects an Actor; each input line selects a Handler and its constants".into());}
+  result.serve_actor=Some(actor.ok_or("serve requires --actor NAME")?);result.json=true;
+  if !result.request_checks.is_empty()&&!result.runtime.check_only{return Err("--request is only available with serve --check".into());}
+ }else if actor.is_some()||handler.is_some()||!call_args.is_empty(){
+  result.runtime.actor=Some(ActorEntry{actor:actor.ok_or("--handler/--arg requires --actor")?,
+   handler:handler.ok_or("--actor requires --handler")?,arguments:call_args});
+ }
+ if !result.request_checks.is_empty()&&(result.command!="serve"||result.request_checks.iter().map(String::len).sum::<usize>()>MAX_SOURCE_BYTES){return Err("request checks require serve and at most 64 KiB total source".into());}
+ if result.runtime.async_snippet&&(result.command!="eval"||result.program||result.runtime.actor.is_some()){
+  return Err("--async requires eval snippet mode".into());
+ }
+ if result.runtime.actor.is_some()&&(result.command=="run-project"||result.command=="eval"&&!result.program){
+  return Err("Actor selection requires run or eval --program; start project Actors from async main".into());
+ }
+ if io_root.is_some()&&!allow_io{return Err("--io-root requires --allow-io".into());}
+ if result.runtime.max_actors>128||result.runtime.mailbox_capacity>4096{return Err("--max-actors must be <=128 and --mailbox-capacity <=4096".into());}
+ if allow_io{result.runtime.io=Some(ucell_nested_vm::std_io::Config{root:io_root.unwrap_or_else(||".".into()),..Default::default()});}
+ Ok(result)
+}
+fn read_source(mut input:impl Read)->std::result::Result<String,String>{
+ let mut bytes=Vec::new();
+ input.by_ref().take((MAX_SOURCE_BYTES+1) as u64).read_to_end(&mut bytes).map_err(|error|error.to_string())?;
+ if bytes.len()>MAX_SOURCE_BYTES{return Err("dynamic source exceeds 64 KiB".into());}
+ String::from_utf8(bytes).map_err(|_|"source must be UTF-8".into())
+}
+/// Dispatch a recognized direct-execution command and return its process
+/// status. All diagnostics, including invalid options, use JSON when asked.
+pub fn run(args:&[String])->i32{
+ if args.first().is_some_and(|command|command=="publish"){return publish::run(&args[1..]);}
+ if args.len()==2&&args[1]=="--help"{println!("{USAGE}");return 0;}
+ let json_requested=args.first().is_some_and(|command|matches!(command.as_str(),"serve"|"serve-node"))||args.iter().take_while(|arg|arg.as_str()!="--").any(|arg|arg=="--json");
+ let parsed=match arguments(args){
+  Ok(parsed)=>parsed,Err(error)=>{
+   return render(Err(vec![Diagnostic::new("arguments","E_ARGUMENTS",error)]),json_requested);
+  }
+ };
+ if parsed.command=="serve"{return resident::run(parsed);}
+ if parsed.command=="serve-node"{return node::run(parsed);}
+ if parsed.command=="shell"{return shell::run(parsed);}
+ let evaluation=if parsed.command=="run-project"{
+  crate::evaluate_project_with_runtime(Path::new(&parsed.input[0]),&parsed.input[1],parsed.options,parsed.runtime)
+ }else{
+  let source=if parsed.stdin||parsed.command=="run"&&parsed.input[0]=="-"{
+   read_source(io::stdin().lock())
+  }else if parsed.command=="run"{
+   std::fs::File::open(&parsed.input[0]).map_err(|error|error.to_string()).and_then(read_source)
+  }else{Ok(parsed.input[0].clone())};
+  source.map_err(|error|vec![Diagnostic::new("input","E_INPUT",error)]).and_then(|source|{
+   let mode=if parsed.command=="run"||parsed.program{Mode::Program}else{Mode::Snippet};
+   crate::evaluate_with_runtime(&source,mode,parsed.options,parsed.runtime)
+  })
+ };
+ render(evaluation,parsed.json)
+}
+fn render(result:std::result::Result<Execution,Vec<Diagnostic>>,json:bool)->i32{
+ let status=match &result{Ok(execution) if execution.outcome.error.is_none()=>0,_=>1};
+ if json{
+  let (encoded,rendered_status)=match encode_report(&result){
+   Ok(encoded)=>(encoded,status),Err(())=>(String::from(
+    "{\"ok\":false,\"exitCode\":1,\"result\":null,\"stdout\":\"\",\"diagnostics\":[{\"stage\":\"output\",\"code\":\"E_JSON_LIMIT\",\"message\":\"structured result exceeds 8 MiB\"}],\"checkedOnly\":false,\"resultType\":null,\"stats\":null}"),1),
+  };
+  if writeln!(io::stdout().lock(),"{encoded}").is_err(){return 1;}
+  return rendered_status;
+ }
+ match result{
+  Ok(execution)=>{
+   if execution.checked_only{
+    println!("checked: {}",execution.result_type.as_ref().map(type_name).unwrap_or_else(||"unit".into()));return status;
+   }
+   if io::stdout().lock().write_all(&execution.outcome.output).is_err(){return 1;}
+   if let Some(error)=execution.outcome.error{eprintln!("{}: {error}",error.code());}
+   else if let (Some(shape),Some(value))=(execution.result_type,execution.outcome.reply){
+    match &value{
+     Value::I64(number)=>println!("{number}"),Value::U64(number)=>println!("{number}"),
+     Value::Bool(value)=>println!("{value}"),
+     _=>{
+      let mut writer=Json::new();
+      if writer.value(&shape,&value).is_err(){eprintln!("E_JSON_LIMIT: result exceeds display limit");return 1;}
+      println!("{}",writer.text);
+     },
+    }
+   }
+  },
+  Err(errors)=>for error in errors{
+   if let Some(location)=error.location{eprintln!("{}:{}: {}: {}",location.line,location.column,error.code,error.message);}
+   else{eprintln!("{}: {}",error.code,error.message);}
+  },
+ }
+ status
+}
+const MAX_JSON_BYTES:usize=8*1024*1024;
+struct Json{text:String}
+impl Json{
+ fn new()->Self{Self{text:String::new()}}
+ fn raw(&mut self,value:&str)->std::result::Result<(),()>{
+  if self.text.len().checked_add(value.len()).is_none_or(|length|length>MAX_JSON_BYTES){return Err(());}
+  self.text.push_str(value);Ok(())
+ }
+ fn string(&mut self,value:&str)->std::result::Result<(),()>{
+  self.raw("\"")?;
+  for character in value.chars(){
+   match character{
+    '"'=>self.raw("\\\"")?,'\\'=>self.raw("\\\\")?,'\n'=>self.raw("\\n")?,
+    '\r'=>self.raw("\\r")?,'\t'=>self.raw("\\t")?,
+    c if (c as u32)<32=>self.raw(&format!("\\u{:04x}",c as u32))?,
+    c=>{let mut bytes=[0;4];self.raw(c.encode_utf8(&mut bytes))?;},
+   }
+  }
+  self.raw("\"")
+ }
+ fn value(&mut self,shape:&ValueShape,value:&Value)->std::result::Result<(),()>{
+  match (shape,value){
+   (ValueShape::I64,Value::I64(number))=>self.string(&number.to_string()),
+   (ValueShape::U64,Value::U64(number))=>self.string(&number.to_string()),
+   (ValueShape::Bool,Value::Bool(value))=>self.raw(if *value{"true"}else{"false"}),
+   (ValueShape::HeapText|ValueShape::Text,Value::Text(text))=>self.string(text),
+   (ValueShape::Binary,Value::Bytes(bytes))=>{
+    self.raw("{\"encoding\":\"hex\",\"data\":\"")?;
+    for byte in bytes{self.raw(&format!("{byte:02x}"))?;}self.raw("\"}")
+   },
+   (ValueShape::Array(element,_)|ValueShape::Slice(element)|ValueShape::Vector(element),
+    Value::Array(values)|Value::Slice(values)|Value::Vector{elements:values,..})=>{
+    self.raw("[")?;for (index,value) in values.iter().enumerate(){
+     if index!=0{self.raw(",")?;}self.value(element,value)?;
+    }self.raw("]")
+   },
+   (ValueShape::Map(_),Value::Map(entries))=>{
+    let (key,value)=shape.map_parts().map_err(|_|())?;
+    self.raw("[")?;for (index,(entry_key,entry_value)) in entries.iter().enumerate(){
+     if index!=0{self.raw(",")?;}self.raw("{\"key\":")?;self.value(key,entry_key)?;
+     self.raw(",\"value\":")?;self.value(value,entry_value)?;self.raw("}")?;
+    }self.raw("]")
+   },
+   (ValueShape::Struct{name,..},Value::Record(values)) if ucellc_actor::local_actor::reference_info(name).is_some()=>{
+    let (kind,actor)=ucellc_actor::local_actor::reference_info(name).unwrap();
+    if kind=="Ref"{
+     let [Value::U64(high),Value::U64(low),Value::U64(serial)]=values.as_slice() else{return Err(());};
+     self.raw("{\"kind\":\"Ref\",\"id\":")?;self.string(&format!("{high:016x}{low:016x}:{serial:016x}"))?;return self.raw("}");
+    }
+    let [Value::U64(_),Value::U64(slot)]=values.as_slice() else{return Err(());};
+    if actor.is_empty(){self.raw("{\"kind\":")?;self.string(kind)?;self.raw(",\"id\":")?;self.string(&slot.to_string())?;return self.raw("}");}
+    self.raw("{\"actor\":")?;self.string(actor)?;self.raw(",\"id\":")?;self.string(&slot.to_string())?;
+    if kind!="ActorRef"{self.raw(",\"kind\":")?;self.string(kind)?;}self.raw("}")
+   },
+   (ValueShape::Struct{name,..},value) if name=="Json"=>self.raw(&ucellc_mir::codecs::json_text(value).map_err(|_|())?),
+   (ValueShape::Struct{fields,..},Value::Record(values))=>{
+    self.raw("{")?;for (index,((name,shape),value)) in fields.iter().zip(values).enumerate(){
+     if index!=0{self.raw(",")?;}self.string(name)?;self.raw(":")?;self.value(shape,value)?;
+    }self.raw("}")
+   },
+   (ValueShape::Option(_),Value::None)=>self.raw("{\"variant\":\"None\"}"),
+   (ValueShape::Option(inner),Value::Some(value))=>self.variant("Some",Some((inner,value))),
+   (ValueShape::Result(ok,_),Value::Ok(value))=>self.variant("Ok",Some((ok,value))),
+   (ValueShape::Result(_,error),Value::Err(value))=>self.variant("Err",Some((error,value))),
+   (ValueShape::Enum{name,..},Value::Variant{..})if name.starts_with("Fn<")||name.starts_with("__ucell_callable_")&&!name.ends_with("_env")=>self.string("<function>"),
+   (ValueShape::Enum{variants,..},Value::Variant{tag,payload})=>{
+    let (name,shape)=variants.get(usize::from(*tag)).ok_or(())?;
+    self.variant(name,shape.as_ref().zip(payload.as_deref()))
+   },
+   _=>Err(()),
+  }
+ }
+ fn variant(&mut self,name:&str,payload:Option<(&ValueShape,&Value)>)->std::result::Result<(),()>{
+  self.raw("{\"variant\":")?;self.string(name)?;
+  if let Some((shape,value))=payload{self.raw(",\"value\":")?;self.value(shape,value)?;}
+  self.raw("}")
+ }
+}
+fn type_name(shape:&ValueShape)->String{
+ match shape{
+  ValueShape::I64=>"i64".into(),ValueShape::U64=>"u64".into(),ValueShape::Bool=>"bool".into(),
+  ValueShape::HeapText|ValueShape::Text=>"String".into(),ValueShape::Binary=>"Binary".into(),
+  ValueShape::Vector(element)=>format!("Vec<{}>",type_name(element)),
+  ValueShape::Array(element,length)=>format!("Array<{};{length}>",type_name(element)),
+  ValueShape::Slice(element)=>format!("Slice<{}>",type_name(element)),
+  ValueShape::Option(element)=>format!("Option<{}>",type_name(element)),
+  ValueShape::Result(ok,error)=>format!("Result<{},{}>",type_name(ok),type_name(error)),
+  ValueShape::Struct{name,..}|ValueShape::Enum{name,..}=>ucellc_actor::local_actor::reference_info(name).map(|(kind,actor)|if actor.is_empty(){kind.into()}else{format!("{kind}<{actor}>")}).unwrap_or_else(||name.clone()),
+  ValueShape::Map(_)=>shape.map_parts().map(|(key,value)|format!("Map<{},{}>",type_name(key),type_name(value)))
+   .unwrap_or_else(|_|"<invalid>".into()),
+ }
+}
+fn diagnostic(writer:&mut Json,error:&Diagnostic)->std::result::Result<(),()>{
+ writer.raw("{\"stage\":")?;writer.string(error.stage)?;writer.raw(",\"code\":")?;
+ writer.string(&error.code)?;writer.raw(",\"message\":")?;writer.string(&error.message)?;
+ writer.raw(",\"location\":")?;
+ if let Some(location)=&error.location{
+  writer.raw(&format!("{{\"start\":{},\"end\":{},\"line\":{},\"column\":{}}}",
+   location.start,location.end,location.line,location.column))?;
+ }else{writer.raw("null")?;}writer.raw("}")
+}
+fn encode_report(result:&std::result::Result<Execution,Vec<Diagnostic>>)->std::result::Result<String,()>{
+ let mut writer=Json::new();
+ let (success,output)=match result{
+  Ok(execution)=>(execution.outcome.error.is_none(),execution.outcome.output.as_slice()),
+  Err(_)=>(false,&[][..]),
+ };
+ writer.raw(if success{"{\"ok\":true,\"exitCode\":0,\"result\":"}else{"{\"ok\":false,\"exitCode\":1,\"result\":"})?;
+ if let Ok(execution)=result{
+  if execution.checked_only{writer.raw("null")?;}
+  else if success{
+   if let (Some(shape),Some(value))=(&execution.result_type,&execution.outcome.reply){
+    writer.raw("{\"type\":")?;writer.string(&type_name(shape))?;writer.raw(",\"value\":")?;
+    writer.value(shape,value)?;writer.raw("}")?;
+   }else{writer.raw("{\"type\":\"unit\",\"value\":null}")?;}
+  }else{writer.raw("null")?;}
+ }else{writer.raw("null")?;}
+ writer.raw(",\"stdout\":")?;writer.string(std::str::from_utf8(output).map_err(|_|())?)?;
+ writer.raw(",\"diagnostics\":[")?;
+ match result{
+  Err(errors)=>for (index,error) in errors.iter().enumerate(){
+   if index!=0{writer.raw(",")?;}diagnostic(&mut writer,error)?;
+  },
+  Ok(execution)=>if let Some(error)=&execution.outcome.error{
+   diagnostic(&mut writer,&Diagnostic::new("runtime",error.code(),error.to_string()))?;
+  },
+ }
+ writer.raw("],\"checkedOnly\":")?;
+ writer.raw(if result.as_ref().is_ok_and(|execution|execution.checked_only){"true"}else{"false"})?;
+ writer.raw(",\"resultType\":")?;
+ if let Ok(execution)=result{writer.string(&execution.result_type.as_ref().map(type_name).unwrap_or_else(||"unit".into()))?;}else{writer.raw("null")?;}
+ writer.raw(",\"stats\":")?;
+ if let Ok(execution)=result{
+  if execution.checked_only{writer.raw("null")?;writer.raw("}")?;return Ok(writer.text);}
+  let stats=&execution.outcome.stats;
+  writer.raw(&format!("{{\"fuelUsed\":{},\"steps\":{},\"maxDepth\":{},\"peakLogicalMemoryBytes\":{}}}",
+   stats.fuel_used,stats.steps,stats.max_depth,stats.peak_memory_bytes))?;
+ }else{writer.raw("null")?;}
+ writer.raw("}")?;Ok(writer.text)
+}

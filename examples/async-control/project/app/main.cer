@@ -1,0 +1,11 @@
+module app.main;
+import app.steps;
+
+async fn main()->i64 {
+    let total=0;
+    for item in [1,2,3] {
+        let next=await advance(item);
+        total+=next;
+    }
+    return total;
+}

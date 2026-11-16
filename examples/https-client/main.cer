@@ -1,0 +1,122 @@
+// A pure .cer HTTPS client: TLS handshake, one HTTP/1.1 exchange, decoded body.
+// The trust anchor comes from a file, so the example never depends on a public
+// CA and the negative case can prove certificate checking is really enabled.
+//
+// String building and JSON field access live in synchronous helpers: the async
+// profile only allows those operations in ordinary functions.
+
+fn build_request(server_name: String, target: String) -> Binary {
+    let text: String = "GET ";
+    text = str_concat(text, target);
+    text = str_concat(text, " HTTP/1.1\r\nHost: ");
+    text = str_concat(text, server_name);
+    text = str_concat(text, "\r\nConnection: close\r\n\r\n");
+    return std::text::encode_utf8(text);
+}
+
+fn status_of(response: Json) -> u64 {
+    match std::json::get(response, "status") {
+        Some(value) => {
+            match std::json::as_u64(value) {
+                Some(number) => { return number; },
+                None => { return 0; },
+            }
+        },
+        None => { return 0; },
+    }
+}
+
+fn length_of(response: Json) -> u64 {
+    match std::json::get(response, "content_length") {
+        Some(value) => {
+            match std::json::as_u64(value) {
+                Some(number) => { return number; },
+                None => { return 0; },
+            }
+        },
+        None => { return 0; },
+    }
+}
+
+// One request on one TLS connection, closed once the response is complete.
+async fn fetch(address: String, server_name: String, ca_path: String, target: String) -> Result<String,String> {
+    let ca: String = "";
+    match await std::fs::read_text(ca_path, 65536) {
+        Ok(value) => { ca = value; },
+        Err(error) => { return Err(error); },
+    }
+    let payload: Binary = build_request(str_clone(server_name), target);
+    let socket: u64 = 0;
+    match await std::net::tls_connect_with_ca(address, server_name, ca) {
+        Ok(value) => { socket = value; },
+        Err(error) => { return Err(error); },
+    }
+    match await std::net::tcp_write(socket, payload) {
+        Ok(written) => { },
+        Err(error) => { return Err(error); },
+    }
+    let head: Binary = <<>>;
+    match await std::net::tcp_read_until(socket, <<13, 10, 13, 10>>, 16384) {
+        Ok(value) => {
+            match value {
+                Some(bytes) => { head = bytes; },
+                None => { return Err("connection closed before the response head"); },
+            }
+        },
+        Err(error) => { return Err(error); },
+    }
+    let response: Json = std::json::null();
+    match std::http::parse_response_head(head) {
+        Ok(value) => { response = value; },
+        Err(error) => { return Err(error); },
+    }
+    let status: u64 = status_of(clone(response));
+    if status != 200 {
+        await std::net::tcp_close(socket);
+        return Err("unexpected status");
+    }
+    let length: u64 = length_of(response);
+    let body: Binary = <<>>;
+    if length > 0 {
+        match await std::net::tcp_read_exact(socket, length) {
+            Ok(value) => { body = value; },
+            Err(error) => { return Err(error); },
+        }
+    }
+    await std::net::tcp_close(socket);
+    return std::text::decode_utf8(body);
+}
+
+async fn main() -> Result<u64,String> {
+    let ca_path: String = "examples/http-service/tls/ca.pem";
+    let first: String = "";
+    match await fetch("127.0.0.1:4050", "localhost", str_clone(ca_path), "/") {
+        Ok(value) => { first = value; },
+        Err(error) => { return Err(error); },
+    }
+    print(first);
+    if !str_eq(first, "ucell http service\n") {
+        return Err("root body did not match the served text");
+    }
+    let second: String = "";
+    match await fetch("127.0.0.1:4050", "localhost", str_clone(ca_path), "/health") {
+        Ok(value) => { second = value; },
+        Err(error) => { return Err(error); },
+    }
+    print(second);
+    if !str_eq(second, "{\"ok\":true}\n") {
+        return Err("health body did not match the served text");
+    }
+    // A name the certificate was not issued for must be rejected. That is what
+    // proves the two successful requests above were genuinely verified.
+    let rejected: bool = false;
+    match await fetch("127.0.0.1:4050", "not-the-owner.test", str_clone(ca_path), "/") {
+        Ok(value) => { },
+        Err(error) => { rejected = true; },
+    }
+    if !rejected {
+        return Err("a certificate for another name was accepted");
+    }
+    print("certificate mismatch rejected");
+    return Ok(0);
+}

@@ -1,0 +1,21 @@
+// Direct execution development source; native/VM execution deferred.
+fn keep<T>(value:T)->T { return value; }
+
+fn factorial(value:u64)->u64 {
+    if value<=1 { return 1; }
+    return value*factorial(value-1);
+}
+
+struct Document { title:String, tags:Vec<String>, bytes:Binary }
+
+fn main()->Map<String,u64> {
+    let tags:Vec<String>=vec_new();
+    vec_push(tags,keep("alpha"));
+    vec_push(tags,keep("beta"));
+    let document=Document{title:keep("Typed MIR execution"),tags:tags,bytes:<<0,255,42>>};
+    print(document.title);print("\n");
+    let moved=keep(document);
+    let results:Map<String,u64>=#{"factorial"=>factorial(6),"tags"=>len(moved.tags)};
+    map_put(results,"bytes",len(binary_concat(moved.bytes,<<10>>)));
+    return results;
+}

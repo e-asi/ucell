@@ -1,0 +1,6 @@
+fn crop(values:[i64],start:u64,end:u64)->[i64] { values[start..end] }
+fn main()->i64 {
+    let values=[1,2,3];
+    let result=crop(values[..],2,1);
+    return 99;
+}

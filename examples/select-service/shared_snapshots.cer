@@ -1,0 +1,18 @@
+fn main()->Result<String,String>{
+    let cell:Shared<String>=shared_new("before")?;
+    let read=fn[cell:Shared<String>]()->Result<String,String>{
+        std::time::sleep_ms(0);return shared_get(cell);
+    };
+    let old:String=shared_swap(cell,"after")?;
+    let current:String=read()?;
+    let snapshot:String=read()?;str_push(snapshot," changed");
+    assert(str_eq(read()?,"after"));shared_close(cell);
+    match read(){Ok(value)=>{return Err("closed cell unexpectedly readable");},Err(error)=>{}}
+    let counter:Shared<u64>=shared_new(18446744073709551615)?;
+    match shared_add(counter,1){Ok(value)=>{return Err("overflow unexpectedly succeeded");},Err(error)=>{}}
+    assert(shared_get(counter)?==18446744073709551615);shared_close(counter);
+    let signed:Shared<i64>=shared_new(-9223372036854775808)?;
+    match shared_add(signed,-1){Ok(value)=>{return Err("signed overflow unexpectedly succeeded");},Err(error)=>{}}
+    assert(shared_get(signed)?==(-9223372036854775808));shared_close(signed);
+    return Ok(str_concat(old,current));
+}

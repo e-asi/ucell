@@ -1,0 +1,73 @@
+// Fixed Actor acceptor pool; all listener/socket work is written in .cer.
+// One request is one unsigned byte; reply is the shared sum as 8 LE bytes.
+actor Counter {
+    state { @id(1) total:u64=0 }
+    on @id(1) Add(value:u64)->u64 { state.total+=value;return state.total; }
+    on @id(2) Total()->u64 { return state.total; }
+}
+actor Worker {
+    state { @id(1) requests:u64=0 }
+    async on @id(1) Run(listener:u64,counter:ActorRef<Counter>,connections:u64) {
+        let accepted:u64=0;
+        while connections==0 || accepted<connections {
+            let socket:u64=0;
+            match await std::net::tcp_accept(listener) {
+                Ok(value)=>{socket=value;},
+                Err(error)=>{print(error);return;},
+            }
+            accepted+=1;
+            while true {
+                let packet:Binary=<<>>;
+                match await std::net::tcp_read(socket,1) {
+                    Ok(bytes)=>{packet=bytes;},
+                    Err(error)=>{print(error);break;},
+                }
+                if len(packet)==0 { break; }
+                let total:u64=await call(counter,Counter::Add(packet[0]));
+                let reply:Binary=<<>>;
+                let index:u64=0;
+                while index<8 {
+                    binary_push(reply,total%256);
+                    total=total/256;
+                    index+=1;
+                }
+                match await std::net::tcp_write(socket,reply) {
+                    Ok(written)=>{state.requests+=1;},
+                    Err(error)=>{print(error);break;},
+                }
+            }
+            await std::net::tcp_close(socket);
+        }
+    }
+    on @id(2) Done()->u64 { return state.requests; }
+}
+actor Server {
+    async on @id(1) Run(address:String,connections_per_worker:u64)->Result<u64,String> {
+        let listener:u64=0;
+        match await std::net::tcp_listen(address) {
+            Ok(value)=>{listener=value;},
+            Err(error)=>{return Err(error);},
+        }
+        let counter:ActorRef<Counter>=await spawn(Counter);
+        let workers:Vec<ActorRef<Worker>>=vec_new();
+        let index:u64=0;
+        while index<2 {
+            let worker:ActorRef<Worker>=await spawn(Worker);
+            vec_push(workers,worker);
+            await send(worker,Worker::Run(listener,counter,connections_per_worker));
+            index+=1;
+        }
+        for worker in workers {
+            await call(worker,Worker::Done());
+            await stop(worker,Worker);
+        }
+        await std::net::tcp_close(listener);
+        let total:u64=await call(counter,Counter::Total());
+        await stop(counter,Counter);
+        return Ok(total);
+    }
+}
+async fn main()->Result<u64,String> {
+    let server:ActorRef<Server>=await spawn(Server);
+    return await call(server,Server::Run("127.0.0.1:4050",0));
+}
