@@ -143,12 +143,26 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
         signed:&NativeHandlerDescriptor,
     )->Result<Vec<(u64,WireValue)>,CooperativeBatchError>{
         self.upgrade_all_native_manifest_inner(
-            next_plan,next_image,signed,|_|Ok(())
+            next_plan,next_image,std::slice::from_ref(signed),false,|_|Ok(())
         )
+    }
+    /// Switch the entire authenticated Handler directory for every Actor.
+    /// Reject incomplete or duplicate tables before changing any state.
+    ///
+    /// # Safety
+    /// The full descriptor set, native image and dependencies must be
+    /// authenticated together and match the compiler-generated frame ABI.
+    pub unsafe fn upgrade_all_native_manifests(
+        &mut self,next_plan:Arc<ActorPlan>,next_image:Arc<CodeImage>,
+        signed:&[NativeHandlerDescriptor],
+    )->Result<Vec<(u64,WireValue)>,CooperativeBatchError>{
+        unsafe{self.upgrade_all_native_manifest_inner(
+            next_plan,next_image,signed,true,|_|Ok(())
+        )}
     }
     unsafe fn upgrade_all_native_manifest_inner(
         &mut self,next_plan:Arc<ActorPlan>,next_image:Arc<CodeImage>,
-        signed:&NativeHandlerDescriptor,
+        signed:&[NativeHandlerDescriptor],complete:bool,
         mut before_commit:impl FnMut(usize)->Result<(),Fault>,
     )->Result<Vec<(u64,WireValue)>,CooperativeBatchError>{
         if self.target.is_some()||self.applied!=0{
@@ -163,9 +177,16 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
         // before the first release is installed.
         let mut prepared=Vec::with_capacity(self.actors.len());
         for (actor,pause) in self.actors.iter().zip(pauses.pauses()){
-            unsafe{actor.preflight_native_manifest_paused(
-                pause,&next_plan,&next_image,signed
-            )}.map_err(|cause|CooperativeBatchError::Partial{
+            let checked=if complete{
+                unsafe{actor.preflight_native_manifest_set_paused(
+                    pause,&next_plan,&next_image,signed,true
+                )}
+            }else{
+                unsafe{actor.preflight_native_manifest_paused(
+                    pause,&next_plan,&next_image,&signed[0]
+                )}
+            };
+            checked.map_err(|cause|CooperativeBatchError::Partial{
                 completed:0,cause,
             })?;
             prepared.push(actor.prepare_rollback(pause)
@@ -181,9 +202,9 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
                     completed:self.applied,cause,
                 });
             }
-            match unsafe{actor.upgrade_native_manifest_paused(
+            match unsafe{actor.upgrade_native_manifest_set_paused(
                 pause,Arc::clone(&next_plan),
-                Arc::clone(&next_image),signed
+                Arc::clone(&next_image),signed,complete
             )}{
                 Ok((revision,state))=>{
                     receipt.mark_installed(Arc::clone(&next_image),revision);
@@ -212,6 +233,32 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
         signed:&NativeHandlerDescriptor,
     )->Result<Vec<(u64,WireValue)>,CooperativeBatchError>{
         match unsafe{self.upgrade_all_native_manifest(
+            next_plan,next_image,signed
+        )}{
+            Ok(updates)=>Ok(updates),
+            Err(CooperativeBatchError::Partial{completed,cause})
+                if completed>0=>{
+                match self.rollback_all(){
+                    Ok(rolled_back)=>Err(CooperativeBatchError::Reverted{
+                        rolled_back,cause,
+                    }),
+                    Err(error)=>Err(error),
+                }
+            },
+            Err(error)=>Err(error),
+        }
+    }
+    /// Complete-directory equivalent of the legacy single-Handler upgrade.
+    /// A failed partial cutover restores each Actor's original full table.
+    ///
+    /// # Safety
+    /// Every descriptor, native dependency and frame ABI must be trusted
+    /// as part of the same authenticated release.
+    pub unsafe fn upgrade_all_native_manifests_or_rollback(
+        &mut self,next_plan:Arc<ActorPlan>,next_image:Arc<CodeImage>,
+        signed:&[NativeHandlerDescriptor],
+    )->Result<Vec<(u64,WireValue)>,CooperativeBatchError>{
+        match unsafe{self.upgrade_all_native_manifests(
             next_plan,next_image,signed
         )}{
             Ok(updates)=>Ok(updates),

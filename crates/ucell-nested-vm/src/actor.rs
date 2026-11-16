@@ -39,11 +39,23 @@ pub struct ActorPlan{
  pub(crate) contract:Arc<ActorTypeContract>,
  pub(crate) functions:HashMap<u32,Arc<Function>>,
  pub(crate) symbols:HashMap<String,Signature>,
+ pub(crate) native_compatible:bool,
+ pub(crate) call_program:Arc<HashMap<String,Arc<Function>>>,
 }
 impl ActorPlan{
  pub fn compile(program:&Program,actor:&str,version:u32)->Result<Self,Fault>{
   let (contract,functions)=lower_actor_plan(program,actor,version)
    .map_err(|e|Fault::InvalidPlan(e.0))?;
+  Self::assemble(contract,functions,actor,true)
+ }
+ /// Owned state/messages and collection control flow use the interpreted
+ /// VM profile, separately from the existing signed native frame ABI.
+ pub fn compile_vm(program:&Program,actor:&str,version:u32)->Result<Self,Fault>{
+  let (contract,functions)=ucellc_actor::owned_actor::lower_actor_vm_plan(program,actor,version)
+   .map_err(|error|Fault::InvalidPlan(error.0))?;
+  Self::assemble(contract,functions,actor,false)
+ }
+ fn assemble(contract:ActorTypeContract,functions:Vec<Function>,actor:&str,native_compatible:bool)->Result<Self,Fault>{
   let symbols=functions.iter().map(|f|
    (f.name.clone(),f.signature.clone())
   ).collect::<HashMap<_,_>>();
@@ -54,9 +66,20 @@ impl ActorPlan{
     .ok_or_else(||Fault::InvalidPlan("Handler MIR missing".into()))?;
    by_id.insert(handler.id,Arc::new(f.clone()));
   }
-  Ok(Self{contract:Arc::new(contract),functions:by_id,symbols})
+  let call_program=Arc::new(functions.into_iter().map(|function|(function.name.clone(),Arc::new(function))).collect());
+  Ok(Self{contract:Arc::new(contract),functions:by_id,symbols,native_compatible,call_program})
  }
  pub fn contract(&self)->&ActorTypeContract{&self.contract}
+ pub fn handler_mir(&self,id:u32)->Option<&Function>{self.functions.get(&id).map(AsRef::as_ref)}
+ pub fn helper_functions(&self)->Vec<&Function>{
+  let mut helpers=self.call_program.values().filter(|function|!function.recoverable)
+   .map(AsRef::as_ref).collect::<Vec<_>>();
+  helpers.sort_by(|left,right|left.name.cmp(&right.name));helpers
+ }
+ pub(crate) fn require_native_profile(&self)->Result<(),Fault>{
+  if self.native_compatible{Ok(())}else{Err(Fault::InvalidPlan(
+   "interpreted Actor VM plans are separate from the native release ABI".into()))}
+ }
  /// Construct the metadata the verified release manifest must carry.
  /// Caller MUST authenticate its signed counterpart independently.
  pub fn native_descriptor(
@@ -83,6 +106,7 @@ impl ActorPlan{
  pub fn native_machine(
   &self,handler_id:u32
  )->Result<ucellc_llvm::nested_resume_llvm::NativeStateMachine,Fault>{
+  self.require_native_profile()?;
   let f=self.functions.get(&handler_id)
    .ok_or_else(||invalid("unknown native Actor Handler"))?;
   ucellc_llvm::nested_resume_llvm::emit_function(f)
@@ -130,7 +154,8 @@ impl ActorPlan{
   handler_id:u32,args:&[Value]
  )->Result<ActorInvocation,Fault>{
   let (f,normalized,parameters)=self.prepare(&code,state,handler_id,args)?;
-  let task=Task::new(code,f,&self.symbols,&parameters)?;
+  let task=if self.native_compatible{Task::new(code,f,&self.symbols,&parameters)?}
+   else{Task::with_functions(code,f,Arc::clone(&self.call_program),&parameters)?};
   Ok(ActorInvocation{
    task,contract:Arc::clone(&self.contract),
    handler_id,revision,original:normalized,
@@ -148,6 +173,7 @@ impl ActorPlan{
   &self,code:Arc<CodeImage>,state:&WireValue,revision:u64,
   handler_id:u32,args:&[Value],entry:NativeEntrypoint
  )->Result<NativeActorInvocation,Fault>{
+  self.require_native_profile()?;
   let (f,normalized,parameters)=self.prepare(&code,state,handler_id,args)?;
   let frame=NativeFrame::new(code,&f,&self.symbols,&parameters)?;
   // Safety: caller establishes the symbol/image binding documented above.
@@ -175,6 +201,37 @@ struct StoredActor{
 }
 pub struct ActorStore{state:Mutex<StoredActor>}
 impl ActorStore{
+ /// Prepare an independent replacement while the caller owns the Actor's
+ /// execution lock. No live state changes until the group swaps all stores.
+ pub(crate) fn fork_upgrade(&self,old:&ActorTypeContract,new:&ActorTypeContract,image:Arc<CodeImage>)->Result<(Self,usize,u64),Fault>{
+  let guard=crate::lock(&self.state);Self::check_guard(&guard,old)?;
+  let previous=guard.active_image.as_ref().ok_or_else(||invalid("upgrade requires a pinned image"))?;
+  Self::check_image(&guard,previous)?;
+  if image.state_schema!=new.version||image.version<=previous.version||image.release_id==previous.release_id||guard.revision>u64::MAX-2{return Err(invalid("invalid group upgrade version or revision headroom"));}
+  old.require_additive(new).map_err(|error|invalid(error.0))?;
+  let state=old.migrate_state(new,&guard.state).map_err(|error|invalid(error.0))?;
+  let bytes=ucell_schema::encode(&state).map_err(|error|invalid(format!("group state encoding: {error:?}")))?.len();
+  let revision=guard.revision+1;
+  Ok((Self{state:Mutex::new(StoredActor{type_id:new.actor_type_id,schema_version:new.version,directory_hash:new.directory_hash,revision,state,active_image:Some(image)})},bytes,revision))
+ }
+ pub(crate) fn new_async(contract:&ActorTypeContract,image:Arc<CodeImage>)->Result<Self,Fault>{
+  if image.state_schema!=contract.version{return Err(invalid("async Actor image schema differs"));}
+  let state=contract.validate_state(&contract.state_initial).map_err(|error|invalid(error.0))?;
+  Ok(Self{state:Mutex::new(StoredActor{type_id:contract.actor_type_id,schema_version:contract.version,
+   directory_hash:contract.directory_hash,revision:0,state,active_image:Some(image)})})
+ }
+ pub(crate) fn commit_async(
+  &self,contract:&ActorTypeContract,image:&CodeImage,handler:u32,
+  revision:u64,original:&WireValue,completed:Completed,
+ )->Result<WireValue,Fault>{
+  let mut guard=self.state.lock().unwrap_or_else(|error|error.into_inner());
+  Self::check_guard(&guard,contract)?;Self::check_image(&guard,image)?;
+  if guard.revision!=revision||&guard.state!=original{return Err(invalid("async Actor state/revision changed while waiting"));}
+  let next_revision=revision.checked_add(1).ok_or_else(||invalid("async Actor revision exhausted"))?;
+  let (next,reply)=finalize_value(contract,handler,original,completed)?;
+  guard.revision=next_revision;
+  let old=std::mem::replace(&mut guard.state,next);drop(guard);drop(old);Ok(reply)
+ }
  pub fn new(plan:&ActorPlan,initial:&WireValue,revision:u64)
   ->Result<Self,Fault>{
   if revision==u64::MAX{
@@ -375,11 +432,16 @@ impl ActorStore{
   &self,old:&ActorPlan,new:&ActorPlan,
   next_image:Arc<CodeImage>
  )->Result<(u64,WireValue),Fault>{
-  if next_image.state_schema!=new.contract.version{
+  self.upgrade_contracts(&old.contract,&new.contract,next_image)
+ }
+ pub(crate) fn upgrade_contracts(
+  &self,old:&ActorTypeContract,new:&ActorTypeContract,next_image:Arc<CodeImage>
+ )->Result<(u64,WireValue),Fault>{
+  if next_image.state_schema!=new.version{
    return Err(Fault::InvalidPlan("new Actor CodeImage schema mismatch".into()));
   }
   let mut guard=self.state.lock().unwrap_or_else(|p|p.into_inner());
-  Self::check_guard(&guard,&old.contract)?;
+  Self::check_guard(&guard,old)?;
   // A hot update is a forward-only transition between authenticated
   // release images. The old release must be pinned before cutover.
   // Reject rollback/same-version replacement without mutating state.
@@ -397,9 +459,9 @@ impl ActorStore{
     "Actor hot update must use a distinct release identity".into()
    ));
   }
-  old.contract.require_additive(&new.contract)
+  old.require_additive(new)
    .map_err(|e|Fault::InvalidPlan(e.0))?;
-  let migrated=old.contract.migrate_state(&new.contract,&guard.state)
+  let migrated=old.migrate_state(new,&guard.state)
    .map_err(|e|Fault::InvalidValue(e.0))?;
   // The paused group protocol must be able to reverse an upgrade
   // without reusing the old revision. Reserve the second increment
@@ -411,8 +473,8 @@ impl ActorStore{
   }
   let revision=guard.revision.checked_add(1)
    .ok_or_else(||Fault::InvalidPlan("Actor revision exhausted on upgrade".into()))?;
-  guard.schema_version=new.contract.version;
-  guard.directory_hash=new.contract.directory_hash;
+  guard.schema_version=new.version;
+  guard.directory_hash=new.directory_hash;
   guard.revision=revision;
   let retired_state=std::mem::replace(&mut guard.state,migrated.clone());
   let retired_image=guard.active_image.replace(next_image);
@@ -478,11 +540,17 @@ fn finalize_value(
  if completed.state.len()!=contract.state.len(){
   return Err(invalid("captured Actor state field count mismatch"));
  }
- let updates=completed.state.into_iter().zip(&contract.state)
-  .map(|(value,field)|(field.id,value))
-  .collect::<Vec<_>>();
- let next=contract.apply_state_patch(original,&updates)
-  .map_err(|e|invalid(e.0))?;
+ // A small state patch needs no temporary heap-owned update list. Move every
+ // value into staging; the contract still validates the whole transaction.
+ let count=completed.state.len();
+ let next=if count<=4{
+  let mut updates=[const{(0,Value::Bool(false))};4];
+  for ((slot,value),field) in updates.iter_mut().zip(completed.state).zip(&contract.state){*slot=(field.id,value);}
+  contract.apply_state_patch(original,&updates[..count])
+ }else{
+  let updates=completed.state.into_iter().zip(&contract.state).map(|(value,field)|(field.id,value)).collect::<Vec<_>>();
+  contract.apply_state_patch(original,&updates)
+ }.map_err(|e|invalid(e.0))?;
  let reply=match (&handler.output,completed.reply){
   (None,None)=>WireValue::Null,
   (Some(shape),Some(value))=>encode_typed(shape,&value)
@@ -562,6 +630,18 @@ mod tests{
  }
  fn image()->Arc<CodeImage>{
   Arc::new(CodeImage::new(5,[5;32],1,()))
+ }
+ #[test]
+ fn state_commit_staging_preserves_small_and_large_transactions(){
+  for count in [0,1,4,5]{
+   let fields=(1..=count).map(|id|format!("@id({id}) f{id}:u64=0")).collect::<Vec<_>>().join(" ");
+   let source=format!("actor Sample {{ state {{ {fields} }} on @id(1) Read()->u64{{return 1;}} }}");
+   let plan=ActorPlan::compile(&parse(&source).unwrap(),"Sample",1).unwrap();let contract=plan.contract();
+   let completed=Completed{reply:Some(Value::U64(7)),state:(1..=count).map(|id|Value::U64(id as u64)).collect()};
+   let(next,reply)=finalize_value(contract,1,&contract.state_initial,completed).unwrap();assert_eq!(reply,WireValue::U64(7));
+   for id in 1..=count{assert_eq!(contract.read_state_field(&next,id).unwrap(),Value::U64(id as u64));}
+   assert!(finalize_value(contract,1,&contract.state_initial,Completed{reply:Some(Value::Bool(false)),state:(0..count).map(|_|Value::U64(0)).collect()}).is_err());
+  }
  }
  static NATIVE_FRAME_SIZE:std::sync::atomic::AtomicUsize=
   std::sync::atomic::AtomicUsize::new(0);

@@ -1024,10 +1024,34 @@ mod tests{
  use super::*;
  use ucell_schema::{encode,Value};
  use std::collections::BTreeMap;
- use std::time::{SystemTime,UNIX_EPOCH};
+ use std::sync::atomic::{AtomicU64,Ordering};
  fn path()->std::path::PathBuf{
-  let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-  std::env::temp_dir().join(format!("ucell-inbox-{}-{nonce}",std::process::id()))
+  // The run prefix avoids stale paths after PID reuse; the atomic
+  // sequence keeps parallel tests unique even within one clock tick.
+  static RUN_NONCE:std::sync::LazyLock<u128>=std::sync::LazyLock::new(||{
+   std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+    .unwrap().as_nanos()
+  });
+  static NEXT_PATH:AtomicU64=AtomicU64::new(0);
+  let nonce=NEXT_PATH.fetch_add(1,Ordering::Relaxed);
+  std::env::temp_dir().join(format!(
+   "ucell-inbox-{}-{}-{nonce}",std::process::id(),*RUN_NONCE
+  ))
+ }
+ #[test]
+ fn parallel_test_paths_are_unique(){
+  let start=Arc::new(std::sync::Barrier::new(8));
+  let workers=(0..8).map(|_|{
+   let start=Arc::clone(&start);
+   std::thread::spawn(move||{
+    start.wait();
+    (0..128).map(|_|path()).collect::<Vec<_>>()
+   })
+  }).collect::<Vec<_>>();
+  let paths=workers.into_iter()
+   .flat_map(|worker|worker.join().unwrap())
+   .collect::<std::collections::HashSet<_>>();
+  assert_eq!(paths.len(),8*128);
  }
  fn key()->RequestKey{RequestKey{actor:ActorKey{durable_id:0x2001,incarnation:1},request_id:37}}
  struct TestOwnerAuthority{

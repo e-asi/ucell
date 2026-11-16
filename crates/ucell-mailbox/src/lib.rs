@@ -8,6 +8,14 @@
 //! capacity and lost-wakeup invariants remain consistent.
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap,HashMap,HashSet};
+use std::hash::Hash;
+use std::sync::Arc;
+pub mod reference;
+pub use reference::{Reference,RefError};
+pub type RefMailbox<M> = TaggedMailbox<M,Reference>;
+#[cfg(test)]
+#[path="ref_tests.rs"]
+mod ref_tests;
 use std::sync::{Condvar,Mutex,MutexGuard};
 use std::time::{Duration,Instant};
 
@@ -23,10 +31,10 @@ pub enum SendError<M>{Full(M),Closed(M),SequenceExhausted(M)}
 /// A tagged batch is admitted as ONE transaction. Failure returns the
 /// original ordered (tag, payload) vector with no copied messages.
 #[derive(Debug,PartialEq,Eq)]
-pub enum SendBatchError<M>{
- Full(Vec<(Tag,M)>),
- Closed(Vec<(Tag,M)>),
- SequenceExhausted(Vec<(Tag,M)>),
+pub enum SendBatchError<M,K=Tag>{
+ Full(Vec<(K,M)>),
+ Closed(Vec<(K,M)>),
+ SequenceExhausted(Vec<(K,M)>),
 }
 /// Atomic pending-message migration between same-type mailboxes.
 /// No messages or native pins are taken on any failure.
@@ -37,17 +45,18 @@ pub enum HandoffError {
  DestinationFull,
  SequenceExhausted,
  Allocation,
+ Busy,
 }
-impl<M> SendBatchError<M>{
- pub fn into_messages(self)->Vec<(Tag,M)>{
+impl<M,K> SendBatchError<M,K>{
+ pub fn into_messages(self)->Vec<(K,M)>{
   match self{
    Self::Full(items)|Self::Closed(items)|
    Self::SequenceExhausted(items)=>items,
   }
  }
 }
-struct Node<M>{
- tag:Tag,value:M,
+struct Node<M,K>{
+ tag:K,value:Option<M>,
  /// Intrusive global FIFO links.
  previous:Option<u64>,next:Option<u64>,
  /// Intrusive per-tag FIFO links. Avoid allocating a separate VecDeque
@@ -58,20 +67,48 @@ struct Node<M>{
 struct TagList{
  first:Option<u64>,last:Option<u64>,len:usize,
 }
-struct Queue<M>{
- nodes:HashMap<u64,Node<M>>,
- by_tag:HashMap<Tag,TagList>,
+struct Queue<M,K>{
+ nodes:HashMap<u64,Node<M,K>>,
+ by_tag:HashMap<K,TagList>,
  first:Option<u64>,last:Option<u64>,
- next_sequence:u64,closed:bool,capacity:usize,
+ next_sequence:u64,closed:bool,capacity:usize,claimed:usize,
 }
-pub struct TaggedMailbox<M>{
- state:Mutex<Queue<M>>,wake:Condvar,
+pub struct TaggedMailbox<M,K=Tag> where K:Copy+Eq+Hash+Ord{
+ state:Mutex<Queue<M,K>>,wake:Condvar,
+}
+/// A reserved message keeps its ORIGINAL queue links and capacity slot until
+/// commit. Dropping the receipt restores the value at precisely that position.
+/// No user payload is cloned or destroyed while holding the queue mutex.
+pub struct ReceiveClaim<M,K=Tag> where K:Copy+Eq+Hash+Ord{
+ mailbox:Arc<TaggedMailbox<M,K>>,sequence:u64,key:K,value:Option<M>,
+}
+impl<M,K:Copy+Eq+Hash+Ord> ReceiveClaim<M,K>{
+ pub fn key(&self)->K{self.key}
+ pub fn value(&self)->&M{self.value.as_ref().expect("live receive claim")}
+ pub fn sequence(&self)->u64{self.sequence}
+ pub fn commit(mut self)->M{
+  let retired={let mut state=lock(&self.mailbox.state);state.detach(self.sequence)};
+  drop(retired);self.mailbox.wake.notify_all();self.value.take().expect("live receive claim")
+ }
+}
+impl<M,K:Copy+Eq+Hash+Ord> Drop for ReceiveClaim<M,K>{
+ fn drop(&mut self){
+  let Some(value)=self.value.take() else{return;};
+  let mut value=Some(value);
+  {
+   let mut state=lock(&self.mailbox.state);
+   if let Some(node)=state.nodes.get_mut(&self.sequence){
+    debug_assert!(node.value.is_none());node.value=value.take();state.claimed-=1;
+   }
+  }
+  self.mailbox.wake.notify_all();drop(value);
+ }
 }
 fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
  m.lock().unwrap_or_else(|p|p.into_inner())
 }
-impl<M> Queue<M>{
- fn append(&mut self,tag:Tag,value:M)->Result<(),SendError<M>>{
+impl<M,K:Copy+Eq+Hash+Ord> Queue<M,K>{
+ fn append(&mut self,tag:K,value:M)->Result<(),SendError<M>>{
   if self.closed{return Err(SendError::Closed(value));}
   if self.nodes.len()>=self.capacity{return Err(SendError::Full(value));}
   if self.next_sequence==u64::MAX{
@@ -82,13 +119,13 @@ impl<M> Queue<M>{
  }
  /// Caller already owns the queue lock and has reserved BOTH slot
  /// capacity and the entire sequence number range.
- fn append_unchecked(&mut self,tag:Tag,value:M){
+ fn append_unchecked(&mut self,tag:K,value:M){
   let seq=self.next_sequence;
   self.next_sequence+=1;
   let previous=self.last;
   let tag_previous=self.by_tag.get(&tag).and_then(|list|list.last);
   let node=Node{
-   tag,value,previous,next:None,
+   tag,value:Some(value),previous,next:None,
    tag_previous,tag_next:None,
   };
   if let Some(last)=previous{
@@ -106,8 +143,9 @@ impl<M> Queue<M>{
   list.last=Some(seq);
   list.len+=1;
  }
- fn detach(&mut self,seq:u64)->Option<Node<M>>{
+ fn detach(&mut self,seq:u64)->Option<Node<M,K>>{
   let node=self.nodes.remove(&seq)?;
+  if node.value.is_none(){self.claimed-=1;}
   if let Some(previous)=node.previous{
    self.nodes.get_mut(&previous).expect("previous global node")
     .next=node.next;
@@ -137,34 +175,37 @@ impl<M> Queue<M>{
   if list.len==0{self.by_tag.remove(&node.tag);}
   Some(node)
  }
- fn pop_tag(&mut self,tag:Tag)->Option<M>{
+ fn pop_tag(&mut self,tag:K)->Option<M>{
   let seq=self.by_tag.get(&tag)?.first?;
+  self.nodes.get(&seq)?.value.as_ref()?;
   let node=self.detach(seq).expect("tag head links to live node");
-  debug_assert_eq!(node.tag,tag);
-  Some(node.value)
+  debug_assert!(node.tag==tag);
+  node.value
  }
- fn pop_first(&mut self)->Option<(Tag,M)>{
+ fn pop_first(&mut self)->Option<(K,M)>{
   let seq=self.first?;
+  self.nodes.get(&seq)?.value.as_ref()?;
   let node=self.detach(seq).expect("global first links to live node");
-  Some((node.tag,node.value))
+  Some((node.tag,node.value.expect("unclaimed node")))
  }
  /// Return the OLDEST global message matching any of the supplied tags.
  /// Only per-tag head sequences need inspection (O(tag_count), not
  /// O(mailbox_size)); each list is ordered by its sequence number.
  /// Repeated/absent tags do not change ordering or correctness.
- fn pop_select(&mut self,tags:&[Tag])->Option<(Tag,M)>{
+ fn pop_select(&mut self,tags:&[K])->Option<(K,M)>{
   let seq=tags.iter()
    .filter_map(|tag|self.by_tag.get(tag).and_then(|list|list.first))
+   .filter(|seq|self.nodes.get(seq).is_some_and(|node|node.value.is_some()))
    .min()?;
   let node=self.detach(seq).expect("selected tag head remains indexed");
-  Some((node.tag,node.value))
+  Some((node.tag,node.value.expect("unclaimed node")))
  }
  /// Merge each selected per-tag FIFO by global sequence, without
  /// rescanning every tag after every message. A min-heap holds at most
  /// one current head for each DISTINCT selected and present tag.
  /// This is O(unique tags + extracted * log(unique tags)) instead
  /// of O(extracted * tags.len()) in a large selective batch.
- fn pop_select_batch(&mut self,tags:&[Tag],max:usize)->Vec<(Tag,M)>{
+ fn pop_select_batch(&mut self,tags:&[K],max:usize)->Vec<(K,M)>{
   let limit=max.min(self.nodes.len()).min(MAX_RECEIVE_BATCH);
   let mut result=Vec::with_capacity(limit);
   if limit==0||tags.is_empty(){return result;}
@@ -173,7 +214,7 @@ impl<M> Queue<M>{
   for &tag in tags{
    if seen.insert(tag){
     if let Some(seq)=self.by_tag.get(&tag).and_then(|list|list.first){
-     candidates.push(Reverse((seq,tag)));
+     if self.nodes.get(&seq).is_some_and(|node|node.value.is_some()){candidates.push(Reverse((seq,tag)));}
     }
    }
   }
@@ -185,25 +226,46 @@ impl<M> Queue<M>{
     "selective heap head must be current"
    );
    let node=self.detach(seq).expect("heap head links to live node");
-   result.push((tag,node.value));
+   result.push((tag,node.value.expect("unclaimed node")));
    if let Some(next)=self.by_tag.get(&tag).and_then(|list|list.first){
-    candidates.push(Reverse((next,tag)));
+    if self.nodes.get(&next).is_some_and(|node|node.value.is_some()){candidates.push(Reverse((next,tag)));}
    }
   }
   result
  }
 }
-impl<M> TaggedMailbox<M>{
+impl<M,K:Copy+Eq+Hash+Ord> TaggedMailbox<M,K>{
  pub fn new(capacity:usize)->Self{
   Self{
    state:Mutex::new(Queue{
     nodes:HashMap::new(),by_tag:HashMap::new(),
     first:None,last:None,next_sequence:1,
-    closed:false,capacity,
+    closed:false,capacity,claimed:0,
    }),wake:Condvar::new(),
   }
  }
  pub fn len(&self)->usize{lock(&self.state).nodes.len()}
+ /// Includes a value currently held by a claim until that claim commits.
+ pub fn contains_tag(&self,key:K)->bool{lock(&self.state).by_tag.contains_key(&key)}
+ pub fn claimed(&self)->usize{lock(&self.state).claimed}
+ /// O(1) exact-key claim. An earlier in-flight receive for the same key
+ /// blocks that key's next value until commit/release, preserving key FIFO.
+ pub fn try_claim(self:&Arc<Self>,key:K)->Result<Option<ReceiveClaim<M,K>>,RecvError>{
+  self.try_claim_select(std::slice::from_ref(&key))
+ }
+ /// O(number of selected keys), independent of unmatched mailbox length.
+ /// Selection always chooses the minimum global insertion sequence.
+ pub fn try_claim_select(self:&Arc<Self>,keys:&[K])->Result<Option<ReceiveClaim<M,K>>,RecvError>{
+  let mut state=lock(&self.state);
+  let candidate=keys.iter().filter_map(|key|state.by_tag.get(key).and_then(|list|list.first))
+   .filter(|sequence|state.nodes.get(sequence).is_some_and(|node|node.value.is_some())).min();
+  if let Some(sequence)=candidate{
+   let node=state.nodes.get_mut(&sequence).expect("indexed claim");
+   let key=node.tag;let value=node.value.take();state.claimed+=1;
+   return Ok(Some(ReceiveClaim{mailbox:Arc::clone(self),sequence,key,value}));
+  }
+  if state.closed&&state.claimed==0{Err(RecvError::Closed)}else{Ok(None)}
+ }
  pub fn is_empty(&self)->bool{self.len()==0}
  /// A snapshot, NOT a capacity reservation: concurrent sends can
  /// change this headroom immediately. Closed mailboxes report zero.
@@ -230,13 +292,14 @@ impl<M> TaggedMailbox<M>{
  /// releases and deserialization MUST happen OUTSIDE this lock.
  /// Concurrent receivers may have already taken earlier messages.
  /// Repeated calls return an empty vector.
- pub fn close_and_take_pending(&self)->Vec<(Tag,M)>{
+ pub fn close_and_take_pending(&self)->Vec<(K,M)>{
   let (mut pending,head)={
    let mut queue=lock(&self.state);
    queue.closed=true;
    let head=queue.first.take();
    queue.last=None;
    queue.by_tag.clear();
+   queue.claimed=0;
    (std::mem::take(&mut queue.nodes),head)
   };
   self.wake.notify_all();
@@ -245,12 +308,12 @@ impl<M> TaggedMailbox<M>{
   while let Some(seq)=next{
    let node=pending.remove(&seq).expect("global FIFO chain is intact");
    next=node.next;
-   messages.push((node.tag,node.value));
+   if let Some(value)=node.value{messages.push((node.tag,value));}
   }
   debug_assert!(pending.is_empty());
   messages
  }
- pub fn try_send(&self,tag:Tag,message:M)->Result<(),SendError<M>>{
+ pub fn try_send(&self,tag:K,message:M)->Result<(),SendError<M>>{
   let mut state=lock(&self.state);
   state.append(tag,message)?;
   drop(state);
@@ -263,8 +326,8 @@ impl<M> TaggedMailbox<M>{
  /// The entire sequence range is preflighted before the first write.
  /// Empty batches are no-ops, including after close.
  pub fn try_send_batch(
-  &self,messages:Vec<(Tag,M)>
- )->Result<(),SendBatchError<M>>{
+  &self,messages:Vec<(K,M)>
+ )->Result<(),SendBatchError<M,K>>{
   if messages.is_empty(){return Ok(());}
   let mut state=lock(&self.state);
   if state.closed{return Err(SendBatchError::Closed(messages));}
@@ -319,9 +382,10 @@ impl<M> TaggedMailbox<M>{
   }
   outcome
  }
- fn handoff_locked(source:&mut Queue<M>,target:&mut Queue<M>)
+ fn handoff_locked(source:&mut Queue<M,K>,target:&mut Queue<M,K>)
   ->Result<usize,HandoffError>{
   if target.closed{return Err(HandoffError::DestinationClosed);}
+  if source.claimed!=0||target.claimed!=0{return Err(HandoffError::Busy);}
   let count=source.nodes.len();
   if count>target.capacity.saturating_sub(target.nodes.len()){
    return Err(HandoffError::DestinationFull);
@@ -351,17 +415,17 @@ impl<M> TaggedMailbox<M>{
  /// Nonblocking tagged receive for Actor schedulers. Open and empty
  /// returns Ok(None); closed and empty returns Closed. The original
  /// message is moved without cloning or waiting on an OS condvar.
- pub fn try_recv_tag(&self,tag:Tag)->Result<Option<M>,RecvError>{
+ pub fn try_recv_tag(&self,tag:K)->Result<Option<M>,RecvError>{
   let mut queue=lock(&self.state);
   if let Some(value)=queue.pop_tag(tag){return Ok(Some(value));}
-  if queue.closed{Err(RecvError::Closed)}else{Ok(None)}
+  if queue.closed&&queue.claimed==0{Err(RecvError::Closed)}else{Ok(None)}
  }
  /// Nonblocking global oldest receive; retains stable FIFO order
  /// even if earlier messages from other tags were selectively removed.
- pub fn try_recv_any(&self)->Result<Option<(Tag,M)>,RecvError>{
+ pub fn try_recv_any(&self)->Result<Option<(K,M)>,RecvError>{
   let mut queue=lock(&self.state);
   if let Some(value)=queue.pop_first(){return Ok(Some(value));}
-  if queue.closed{Err(RecvError::Closed)}else{Ok(None)}
+  if queue.closed&&queue.claimed==0{Err(RecvError::Closed)}else{Ok(None)}
  }
  /// Nonblocking receive matching ANY tag in the supplied set.
  /// Of all eligible messages, returns the one with the earliest
@@ -369,22 +433,22 @@ impl<M> TaggedMailbox<M>{
  /// Complexity O(tags.len()) regardless of unmatched mailbox depth.
  /// An empty tag slice never matches; on an open mailbox it returns
  /// Ok(None). Closed and drained mailboxes return Closed.
- pub fn try_recv_select(&self,tags:&[Tag])
-  ->Result<Option<(Tag,M)>,RecvError>{
+ pub fn try_recv_select(&self,tags:&[K])
+  ->Result<Option<(K,M)>,RecvError>{
   let mut queue=lock(&self.state);
   if let Some(message)=queue.pop_select(tags){return Ok(Some(message));}
-  if queue.closed{Err(RecvError::Closed)}else{Ok(None)}
+  if queue.closed&&queue.claimed==0{Err(RecvError::Closed)}else{Ok(None)}
  }
  /// Bounded nonblocking receive of the oldest messages matching
  /// ANY selected tag. Order is GLOBAL FIFO among matching messages;
  /// unselected messages are left in place.
  /// Duplicate tags are accepted but waste lookup work.
- pub fn try_recv_select_batch(&self,tags:&[Tag],max:usize)
-  ->Result<Vec<(Tag,M)>,RecvError>{
+ pub fn try_recv_select_batch(&self,tags:&[K],max:usize)
+  ->Result<Vec<(K,M)>,RecvError>{
   if max==0{return Ok(Vec::new());}
   let mut queue=lock(&self.state);
   let batch=queue.pop_select_batch(tags,max);
-  if batch.is_empty()&&queue.closed{Err(RecvError::Closed)}
+  if batch.is_empty()&&queue.closed&&queue.claimed==0{Err(RecvError::Closed)}
   else{Ok(batch)}
  }
  /// Drain a bounded consecutive batch under ONE mailbox lock,
@@ -392,7 +456,7 @@ impl<M> TaggedMailbox<M>{
  /// pumps. A batch does not change ordering or bypass backpressure.
  pub fn try_recv_any_batch(
   &self,max:usize
- )->Result<Vec<(Tag,M)>,RecvError>{
+ )->Result<Vec<(K,M)>,RecvError>{
   if max==0{return Ok(Vec::new());}
   let mut queue=lock(&self.state);
   let count=max.min(queue.nodes.len()).min(MAX_RECEIVE_BATCH);
@@ -401,13 +465,13 @@ impl<M> TaggedMailbox<M>{
    let Some(message)=queue.pop_first() else{break;};
    batch.push(message);
   }
-  if batch.is_empty()&&queue.closed{Err(RecvError::Closed)}
+  if batch.is_empty()&&queue.closed&&queue.claimed==0{Err(RecvError::Closed)}
   else{Ok(batch)}
  }
  /// Bounded per-tag batch, preserving that tag's FIFO while leaving
  /// unrelated messages' global order unmodified.
  pub fn try_recv_tag_batch(
-  &self,tag:Tag,max:usize
+  &self,tag:K,max:usize
  )->Result<Vec<M>,RecvError>{
   if max==0{return Ok(Vec::new());}
   let mut queue=lock(&self.state);
@@ -418,18 +482,18 @@ impl<M> TaggedMailbox<M>{
    let Some(message)=queue.pop_tag(tag) else{break;};
    batch.push(message);
   }
-  if batch.is_empty()&&queue.closed{Err(RecvError::Closed)}
+  if batch.is_empty()&&queue.closed&&queue.claimed==0{Err(RecvError::Closed)}
   else{Ok(batch)}
  }
  fn wait_until<R>(
-  &self,timeout:Duration,mut take:impl FnMut(&mut Queue<M>)->Option<R>
+  &self,timeout:Duration,mut take:impl FnMut(&mut Queue<M,K>)->Option<R>
  )->Result<R,RecvError>{
   let deadline=Instant::now().checked_add(timeout)
    .ok_or(RecvError::Timeout)?;
   let mut state=lock(&self.state);
   loop{
    if let Some(value)=take(&mut state){return Ok(value);}
-   if state.closed{return Err(RecvError::Closed);}
+   if state.closed&&state.claimed==0{return Err(RecvError::Closed);}
    let now=Instant::now();
    if now>=deadline{return Err(RecvError::Timeout);}
    state=self.wake.wait_timeout(state,deadline.duration_since(now))
@@ -440,15 +504,15 @@ impl<M> TaggedMailbox<M>{
  /// tags. The unmatched mailbox can grow without affecting lookup
  /// complexity. Empty selection immediately returns Timeout rather
  /// than blocking on an impossible predicate.
- pub fn recv_select(&self,tags:&[Tag],timeout:Duration)
-  ->Result<(Tag,M),RecvError>{
+ pub fn recv_select(&self,tags:&[K],timeout:Duration)
+  ->Result<(K,M),RecvError>{
   if tags.is_empty(){return Err(RecvError::Timeout);}
   self.wait_until(timeout,|queue|queue.pop_select(tags))
  }
- pub fn recv_tag(&self,tag:Tag,timeout:Duration)->Result<M,RecvError>{
+ pub fn recv_tag(&self,tag:K,timeout:Duration)->Result<M,RecvError>{
   self.wait_until(timeout,|queue|queue.pop_tag(tag))
  }
- pub fn recv_any(&self,timeout:Duration)->Result<(Tag,M),RecvError>{
+ pub fn recv_any(&self,timeout:Duration)->Result<(K,M),RecvError>{
   self.wait_until(timeout,Queue::pop_first)
  }
 }
@@ -901,7 +965,7 @@ mod tests{
    if let Some(first)=reference.first(){
     let sequence=state.first.unwrap();
     let node=state.nodes.get(&sequence).unwrap();
-    assert_eq!((node.tag,node.value),*first);
+    assert_eq!((node.tag,node.value.as_ref().copied().unwrap()),*first);
    }
   }
   for expected in reference{

@@ -3,7 +3,7 @@ name: ucell gates
 # The project no longer defers validation. Every push and PR runs:
 #   1. rust:  library/unit tests on Windows AND Linux, plus a strict lint gate.
 #   2. native: the real .cer -> IR -> object -> exe path with clang, and the
-#      signed native Actor hot-upgrade / async microbenchmarks on Windows.
+#      signed native Actor hot-upgrade / async functional gates on Windows.
 #
 # Scripts under scripts/*.ps1 are the same ones used locally; they return a
 # non-zero exit code on any failed sub-step and are safe to run in CI.
@@ -69,6 +69,10 @@ jobs:
       - name: Language stdout content gate
         shell: pwsh
         run: ./scripts/stdout-checks-windows.ps1
+
+      - name: Dynamic values, async, Ref, Shell and resident Actor gate
+        shell: pwsh
+        run: ./scripts/dynamic-checks-windows.ps1
 
       - name: .cer native Actor V1->V2 upgrade
         shell: pwsh

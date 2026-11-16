@@ -3,7 +3,7 @@
 //! one Handler quantum at a time without blocking the Actor mailbox.
 //! State publication remains ordered and atomic per ActorStore revision.
 //! No durable checkpointing or process crash recovery is involved.
-use std::collections::VecDeque;
+use std::collections::{BTreeMap,VecDeque};
 use std::sync::{Arc,Mutex,MutexGuard,Weak,mpsc};
 use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
 use ucell_code_lifetime::CodeImage;
@@ -17,8 +17,13 @@ use crate::actor::{ActorInvocation,ActorPlan,ActorStore,NativeActorInvocation,Na
 use crate::native::NativeEntrypoint;
 use crate::vm_actor_bridge::{VmActorCall,VmActorBridgeError};
 
-#[derive(Clone,Copy)]
-enum Mode{Mir,Native{handler_id:u32,entry:NativeEntrypoint}}
+#[derive(Clone)]
+enum Mode{Mir,Native{entries:Arc<BTreeMap<u32,NativeEntrypoint>>}}
+impl Mode{
+    fn native(handler_id:u32,entry:NativeEntrypoint)->Self{
+        Self::Native{entries:Arc::new(BTreeMap::from([(handler_id,entry)]))}
+    }
+}
 struct Queued{
     call:VmActorCall,
     // Hold a VM external-work lease through all subsequent yield slices.
@@ -138,17 +143,18 @@ impl Driver{
     }
     fn prepare(&self,queued:Queued)->Result<Active,(Queued,Fault)>{
         let code=lock(&self.code);
-        let invocation=match code.mode{
+        let invocation=match &code.mode{
             Mode::Mir=>self.store.start(
                 &code.plan,Arc::clone(&code.image),
                 queued.call.handler_id,&queued.call.arguments,
             ).map(Invocation::Mir),
-            Mode::Native{handler_id,entry}=>{
-                if queued.call.handler_id!=handler_id{
+            Mode::Native{entries}=>{
+                let handler_id=queued.call.handler_id;
+                let Some(&entry)=entries.get(&handler_id) else{
                     return Err((queued,Fault::InvalidValue(
                         "native VM Actor entrypoint does not match Handler ID".into()
                     )));
-                }
+                };
                 // Safety: the caller of spawn_native must supply an
                 // authenticated function for this Handler and exact ABI.
                 unsafe{self.store.start_native(
@@ -352,6 +358,56 @@ impl CooperativeVmActor{
             vm,capacity,plan,image,initial,quantum,signed.handler_id
         )}
     }
+    /// Bind every Handler in an authenticated Actor release to the same
+    /// mailbox. Missing, duplicate or mismatched descriptors are rejected
+    /// before an Actor is registered; every symbol must resolve first.
+    ///
+    /// # Safety
+    /// Every descriptor must originate in the authenticated image's signed
+    /// manifest. The immutable native image and all dependencies are trusted.
+    pub unsafe fn spawn_manifest_native_all(
+        vm:&Vm,capacity:usize,plan:Arc<ActorPlan>,
+        image:Arc<CodeImage>,initial:WireValue,quantum:usize,
+        signed:&[NativeHandlerDescriptor],
+    )->Result<Self,VmActorBridgeError>{
+        let entries=unsafe{Self::resolve_manifest_entries(
+            &plan,&image,signed,true
+        )}.map_err(VmActorBridgeError::Invalid)?;
+        Self::start(vm,capacity,plan,image,initial,quantum,
+            Mode::Native{entries:Arc::new(entries)})
+    }
+    /// Authenticate the complete requested table before resolving symbols.
+    /// `complete` distinguishes the all-Handler release API from the legacy
+    /// single-Handler API, which intentionally admits a restricted binding.
+    unsafe fn resolve_manifest_entries(
+        plan:&ActorPlan,image:&CodeImage,
+        signed:&[NativeHandlerDescriptor],complete:bool,
+    )->Result<BTreeMap<u32,NativeEntrypoint>,Fault>{
+        if signed.is_empty() || (complete && signed.len()!=plan.contract().handlers.len()){
+            return Err(Fault::InvalidPlan(
+                "native Actor manifest must contain every Handler exactly once".into()
+            ));
+        }
+        let mut descriptors=BTreeMap::new();
+        for descriptor in signed{
+            let expected=plan.native_descriptor(descriptor.handler_id,image)?;
+            if *descriptor!=expected ||
+               descriptors.insert(descriptor.handler_id,descriptor).is_some(){
+                return Err(Fault::InvalidPlan(
+                    "native Actor manifest has duplicate or mismatched Handler metadata".into()
+                ));
+            }
+        }
+        let library=image.resource::<NativeCode>().ok_or_else(||
+            Fault::InvalidPlan("native Actor release has no library".into())
+        )?;
+        descriptors.into_iter().map(|(id,descriptor)|{
+            unsafe{library.resolve_stackless_entry(&descriptor.symbol)}
+                .map(|entry|(id,entry)).map_err(|error|Fault::InvalidPlan(
+                    format!("native Actor entrypoint missing: {error:?}")
+                ))
+        }).collect()
+    }
     /// # Safety
     /// The provided native step function MUST be resolved from the
     /// authenticated, pinned CodeImage with the generated exact C ABI.
@@ -361,7 +417,7 @@ impl CooperativeVmActor{
         quantum:usize,handler_id:u32,entry:NativeEntrypoint,
     )->Result<Self,VmActorBridgeError>{
         Self::start(vm,capacity,plan,image,initial,quantum,
-            Mode::Native{handler_id,entry})
+            Mode::native(handler_id,entry))
     }
     fn start(
         vm:&Vm,capacity:usize,plan:Arc<ActorPlan>,
@@ -470,7 +526,7 @@ impl CooperativeVmActor{
             previous_plan:Arc::clone(&binding.plan),
             previous_image:image,previous_state:state,
             previous_revision:revision,
-            previous_mode:binding.mode,
+            previous_mode:binding.mode.clone(),
             installed_image:Arc::clone(&binding.image),
             installed_revision:revision,
         })
@@ -508,7 +564,7 @@ impl CooperativeVmActor{
         let retired=std::mem::replace(&mut *binding,CodeBinding{
             plan:Arc::clone(&receipt.previous_plan),
             image:Arc::clone(&receipt.previous_image),
-            mode:receipt.previous_mode,
+            mode:receipt.previous_mode.clone(),
         });
         drop(binding);
         drop(queue);
@@ -598,21 +654,17 @@ impl CooperativeVmActor{
         next_plan:&ActorPlan,next_image:&CodeImage,
         signed:&NativeHandlerDescriptor,
     )->Result<(),Fault>{
+        unsafe{self.preflight_native_manifest_set_paused(
+            pause,next_plan,next_image,std::slice::from_ref(signed),false
+        )}
+    }
+    pub(crate) unsafe fn preflight_native_manifest_set_paused(
+        &self,pause:&ActorPause<VmActorCall>,
+        next_plan:&ActorPlan,next_image:&CodeImage,
+        signed:&[NativeHandlerDescriptor],complete:bool,
+    )->Result<(),Fault>{
         self.preflight_release_paused(pause,next_plan,next_image,true)?;
-        let descriptor=next_plan.native_descriptor(signed.handler_id,next_image)?;
-        if *signed!=descriptor{
-            return Err(Fault::InvalidPlan(
-                "native group manifest differs from typed release".into()
-            ));
-        }
-        let library=next_image.resource::<NativeCode>().ok_or_else(||
-            Fault::InvalidPlan("native group target has no library".into())
-        )?;
-        let _entry=unsafe{library.resolve_stackless_entry(
-            &descriptor.symbol
-        )}.map_err(|e|Fault::InvalidPlan(
-            format!("native group entrypoint missing: {e:?}")
-        ))?;
+        unsafe{Self::resolve_manifest_entries(next_plan,next_image,signed,complete)}?;
         Ok(())
     }
     pub fn upgrade_mir_paused(
@@ -635,21 +687,35 @@ impl CooperativeVmActor{
         next_plan:Arc<ActorPlan>,next_image:Arc<CodeImage>,
         signed:&NativeHandlerDescriptor,
     )->Result<(u64,WireValue),Fault>{
-        let expected=next_plan.native_descriptor(signed.handler_id,&next_image)?;
-        if *signed!=expected{
-            return Err(Fault::InvalidPlan(
-                "native upgrade manifest differs from next Actor release".into()
-            ));
-        }
-        let native=next_image.resource::<NativeCode>().ok_or_else(||
-            Fault::InvalidPlan("native upgrade CodeImage has no library".into())
-        )?;
-        let entry=unsafe{native.resolve_stackless_entry(&expected.symbol)}
-            .map_err(|error|Fault::InvalidPlan(format!(
-                "native upgrade symbol resolution failed: {error:?}"
-            )))?;
+        unsafe{self.upgrade_native_manifest_set_paused(
+            pause,next_plan,next_image,std::slice::from_ref(signed),false
+        )}
+    }
+    /// Replace the complete native dispatch table and state while paused.
+    /// The old table remains CodeImage-pinned in any rollback receipt.
+    ///
+    /// # Safety
+    /// All descriptors, the immutable image and its dependencies must be
+    /// authenticated together before this method is called.
+    pub unsafe fn upgrade_native_manifest_all_paused(
+        &self,pause:&ActorPause<VmActorCall>,
+        next_plan:Arc<ActorPlan>,next_image:Arc<CodeImage>,
+        signed:&[NativeHandlerDescriptor],
+    )->Result<(u64,WireValue),Fault>{
+        unsafe{self.upgrade_native_manifest_set_paused(
+            pause,next_plan,next_image,signed,true
+        )}
+    }
+    pub(crate) unsafe fn upgrade_native_manifest_set_paused(
+        &self,pause:&ActorPause<VmActorCall>,
+        next_plan:Arc<ActorPlan>,next_image:Arc<CodeImage>,
+        signed:&[NativeHandlerDescriptor],complete:bool,
+    )->Result<(u64,WireValue),Fault>{
+        let entries=unsafe{Self::resolve_manifest_entries(
+            &next_plan,&next_image,signed,complete
+        )}?;
         self.switch_paused(pause,next_plan,next_image,
-            Mode::Native{handler_id:signed.handler_id,entry},true)
+            Mode::Native{entries:Arc::new(entries)},true)
     }
     fn switch_paused(
         &self,pause:&ActorPause<VmActorCall>,
@@ -750,6 +816,61 @@ mod tests{
         "#).unwrap();
         Arc::new(ActorPlan::compile(&updated,"Counter",2).unwrap())
     }
+    fn multi_handler_plan(version:u32)->Arc<ActorPlan>{
+        let ast=parse(r#"actor Counter{
+            state{@id(1) count:u64=0}
+            @id(7) Put(next:u64)->u64{
+                state.count=next;
+                return state.count;
+            }
+            @id(8) Get()->u64{return state.count;}
+        }"#).unwrap();
+        Arc::new(ActorPlan::compile(&ast,"Counter",version).unwrap())
+    }
+    #[test]
+    fn complete_native_manifest_rejects_missing_duplicate_or_changed_handler_before_cutover(){
+        let mut vm=Vm::new(1,1).unwrap();
+        let (old,image)=sample();
+        let bridge=CooperativeVmActor::spawn(
+            &vm,4,Arc::clone(&old),Arc::clone(&image),
+            old.contract().state_initial.clone(),1
+        ).unwrap();
+        let pause=bridge.actor().request_pause_after_drain().unwrap();
+        assert!(pause.is_quiescent());
+        let next=multi_handler_plan(2);
+        let target=Arc::new(CodeImage::new(2,[2;32],2,()));
+        let put=next.native_descriptor(7,&target).unwrap();
+        let get=next.native_descriptor(8,&target).unwrap();
+        let mut variants=vec![vec![],vec![put.clone()],vec![put.clone(),put.clone()]];
+        let mut wrong=get.clone();wrong.code_version+=1;
+        variants.push(vec![put.clone(),wrong]);
+        let mut wrong=get.clone();wrong.symbol.push('x');
+        variants.push(vec![put.clone(),wrong]);
+        let mut wrong=get;wrong.release_id[0]^=1;
+        variants.push(vec![put,wrong]);
+        for descriptors in variants{
+            // No fixture image has native code. Metadata rejection must
+            // precede even the missing-library lookup and Actor admission.
+            let spawn=unsafe{CooperativeVmActor::spawn_manifest_native_all(
+                &vm,4,Arc::clone(&next),Arc::clone(&target),
+                next.contract().state_initial.clone(),1,&descriptors
+            )};
+            let reason=match spawn{
+                Err(VmActorBridgeError::Invalid(Fault::InvalidPlan(reason)))=>reason,
+                _=>panic!("invalid complete manifest must fail before spawn"),
+            };
+            assert_ne!(reason,"native Actor release has no library");
+            let result=unsafe{bridge.upgrade_native_manifest_all_paused(
+                &pause,Arc::clone(&next),Arc::clone(&target),&descriptors
+            )};
+            assert_eq!(result,Err(Fault::InvalidPlan(reason)));
+            assert_eq!(bridge.store().snapshot(),(0,old.contract().state_initial.clone()));
+            assert!(Arc::ptr_eq(&bridge.current_code_image(),&image));
+            assert!(pause.is_quiescent());
+        }
+        assert!(pause.resume());
+        vm.shutdown();
+    }
     #[test]
     fn manifest_native_rejects_release_fingerprint_and_abi_mismatches(){
         let vm=Vm::new(1,1).unwrap();
@@ -831,18 +952,27 @@ mod tests{
     unsafe extern "C" fn rollback_binding_stub(
         _frame:*mut u8,_fuel:*mut u32
     )->i32{2}
+    unsafe extern "C" fn rollback_second_binding_stub(
+        _frame:*mut u8,_fuel:*mut u32
+    )->i32{1}
     #[test]
     fn native_rollback_retains_exact_original_entrypoint_and_code_pin(){
         let mut vm=Vm::new(1,1).unwrap();
-        let (plan,image)=sample();
+        let plan=multi_handler_plan(1);
+        let image=Arc::new(CodeImage::new(1,[1;32],1,()));
         // SAFETY: no Handler is invoked; this stub only tests paused bindings.
-        let bridge=unsafe{CooperativeVmActor::spawn_native(
+        let original_entries=Arc::new(BTreeMap::from([
+            (7,rollback_binding_stub as NativeEntrypoint),
+            (8,rollback_second_binding_stub as NativeEntrypoint),
+        ]));
+        let bridge=CooperativeVmActor::start(
             &vm,4,Arc::clone(&plan),Arc::clone(&image),
-            plan.contract().state_initial.clone(),1,7,rollback_binding_stub
-        )}.unwrap();
+            plan.contract().state_initial.clone(),1,
+            Mode::Native{entries:Arc::clone(&original_entries)}
+        ).unwrap();
         let pause=bridge.actor().request_pause_after_drain().unwrap();
         assert!(pause.is_quiescent());
-        let next=next_compatible_plan();
+        let next=multi_handler_plan(2);
         let next_image=Arc::new(CodeImage::new(2,[2;32],2,()));
         // A safe MIR-only release must still reject an old native binding.
         assert!(bridge.preflight_mir_paused(&pause,&next,&next_image).is_err());
@@ -850,14 +980,20 @@ mod tests{
         let mut receipt=bridge.prepare_rollback(&pause).unwrap();
         let (revision,_)=bridge.switch_paused(
             &pause,next,Arc::clone(&next_image),
-            Mode::Native{handler_id:9,entry:rollback_binding_stub},true
+            Mode::Native{entries:Arc::new(BTreeMap::from([
+                (7,rollback_second_binding_stub as NativeEntrypoint),
+                (8,rollback_binding_stub as NativeEntrypoint),
+            ]))},true
         ).unwrap();
         receipt.mark_installed(next_image,revision);
         assert_eq!(bridge.rollback_paused(&pause,&receipt).unwrap(),2);
         let binding=lock(&bridge.driver.code);
         assert!(Arc::ptr_eq(&binding.image,&image));
-        assert!(matches!(binding.mode,Mode::Native{handler_id:7,entry}
-            if std::ptr::fn_addr_eq(entry,rollback_binding_stub as NativeEntrypoint)));
+        assert!(matches!(&binding.mode,Mode::Native{entries}
+            if Arc::ptr_eq(entries,&original_entries)));
+        let Mode::Native{entries}=&binding.mode else{panic!("native table lost")};
+        assert!(std::ptr::fn_addr_eq(entries[&7],rollback_binding_stub as NativeEntrypoint));
+        assert!(std::ptr::fn_addr_eq(entries[&8],rollback_second_binding_stub as NativeEntrypoint));
         drop(binding);
         assert!(pause.is_quiescent());
         assert_eq!(bridge.store().snapshot().1,plan.contract().state_initial);
@@ -878,7 +1014,7 @@ mod tests{
         let next_image=Arc::new(CodeImage::new(2,[2;32],2,()));
         let (revision,_)=bridge.switch_paused(
             &pause,next_plan,Arc::clone(&next_image),
-            Mode::Native{handler_id:7,entry:rollback_binding_stub},true
+            Mode::native(7,rollback_binding_stub),true
         ).unwrap();
         receipt.mark_installed(next_image,revision);
         assert_eq!(bridge.current_code_image().version,2);

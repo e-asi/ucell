@@ -43,9 +43,9 @@ pub fn encode(envelope:&WireEnvelope)->Result<Vec<u8>,Error>{
  if !matches!(envelope.arguments,Value::Record(_)){
   return Err(Error::InvalidArguments);
  }
- let payload=encode_value(&envelope.arguments)?;
- if payload.len()>MAX_FRAME.saturating_sub(HEADER){return Err(Error::TooLarge);}
- let mut out=Vec::with_capacity(HEADER+payload.len());
+ let size=ucell_schema::encoded_size(&envelope.arguments)?;
+ if size>MAX_FRAME.saturating_sub(HEADER){return Err(Error::TooLarge);}
+ let mut out=Vec::with_capacity(HEADER+size);
  out.extend_from_slice(MAGIC);
  out.extend_from_slice(&WIRE_MAJOR.to_le_bytes());
  out.extend_from_slice(&0u16.to_le_bytes());
@@ -53,11 +53,12 @@ pub fn encode(envelope:&WireEnvelope)->Result<Vec<u8>,Error>{
  out.extend_from_slice(&envelope.schema_version.to_le_bytes());
  out.extend_from_slice(&envelope.handler_id.to_le_bytes());
  out.extend_from_slice(&envelope.request_id.to_le_bytes());
- out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+ out.extend_from_slice(&(size as u32).to_le_bytes());
  debug_assert_eq!(out.len(),HEADER_WITHOUT_DIGEST);
- let checksum=hash(&[&out,&payload]);
- out.extend_from_slice(&checksum);
- out.extend_from_slice(&payload);
+ out.resize(HEADER,0);
+ ucell_schema::append_encoded(&envelope.arguments,&mut out)?;
+ let checksum=hash(&[&out[..HEADER_WITHOUT_DIGEST],&out[HEADER..]]);
+ out[HEADER_WITHOUT_DIGEST..HEADER].copy_from_slice(&checksum);
  Ok(out)
 }
 pub fn decode(bytes:&[u8])->Result<WireEnvelope,Error>{
@@ -85,12 +86,9 @@ pub fn decode(bytes:&[u8])->Result<WireEnvelope,Error>{
  let decoded=WireEnvelope{
   actor_type_id,schema_version,handler_id,request_id,arguments
  };
- // A checksum alone does NOT make alternative byte encodings safe.
- // Enforce ONE canonical representation for durable request IDs and
- // fingerprints, or two wire forms could share a decoded request and
- // bypass the intended replay-conflict semantics. This single encode
- // replaces downstream per-message canonical sizing/re-encoding.
- if encode(&decoded)?.as_slice()!=bytes{return Err(Error::NonCanonical);}
+ // The schema reader enforces canonical bytes recursively. All header fields
+ // above have one fixed-width representation, with exact length/flags/version
+ // and checksum checks. Re-encoding would only allocate and hash them again.
  Ok(decoded)
 }
 fn read<T>(lock:&RwLock<T>)->RwLockReadGuard<'_,T>{
@@ -189,6 +187,14 @@ fn fill_defaults(schema:&Schema,value:&Value)->Result<Value,Error>{
 mod tests{
  use super::*;
  use ucell_schema::{Field,Kind};
+ #[test]
+ fn checksummed_noncanonical_nested_request_is_still_rejected(){
+  let payload=[7,1,0,0,0,1,0,0,0,6,1,0,0,0,7,2,0,0,0,2,0,0,0,0,1,0,0,0,0];
+  let mut data=encode(&WireEnvelope{actor_type_id:42,schema_version:1,handler_id:1,request_id:9,arguments:Value::Record(BTreeMap::new())}).unwrap();
+  data.truncate(HEADER);data[52..56].copy_from_slice(&(payload.len()as u32).to_le_bytes());data.extend_from_slice(&payload);
+  let digest=hash(&[&data[..HEADER_WITHOUT_DIGEST],&payload]);data[HEADER_WITHOUT_DIGEST..HEADER].copy_from_slice(&digest);
+  assert_eq!(decode(&data),Err(Error::Schema(ucell_schema::Error::Invalid)));
+ }
  fn schema(version:u32)->Schema{
   let mut fields=vec![Field{id:1,name:"amount".into(),kind:Kind::I64,default:None}];
   if version==2{

@@ -27,8 +27,27 @@ pub struct Generated{
 }
 fn validate_expr(expr:&Expr)->Result<()>{
  match expr{
+  Expr::MapLiteral(..)|Expr::BinaryLiteral(..)|Expr::Comprehension{..}=>
+   fail("Map/Binary/comprehensions require synchronous collection MIR"),
   Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::Boolean(_)|Expr::String(_)|Expr::Variable(_)=>Ok(()),
   Expr::Group(value)=>validate_expr(value),
+  Expr::Array(values)=>{
+   for value in values{validate_expr(value)?;}
+   fail("native async does not support array/slice values")
+  }
+  Expr::Index{base,index}=>{
+   validate_expr(base)?;validate_expr(index)?;
+   fail("native async does not support array/string indexing")
+  }
+  Expr::Slice{base,start,end}=>{
+   validate_expr(base)?;
+   for bound in start.iter().chain(end){validate_expr(bound)?;}
+   fail("native async does not support array/string slicing")
+  }
+  Expr::Record{fields,..}=>{
+   for (_,value) in fields{validate_expr(value)?;}
+   fail("native async does not support struct/enum values")
+  }
   Expr::Unary{operator,operand} if operator=="-"||operator=="!"=>
    validate_expr(operand),
   Expr::Binary{operator,left,right}=>{
@@ -52,6 +71,7 @@ fn validate_plan(plan:&ContinuationPlan)->Result<()>{
     Statement::Let{value,..}|Statement::Expr(value)=>validate_expr(value)?,
     Statement::Return(Some(value))=>validate_expr(value)?,
     Statement::Return(None)=>{},
+    Statement::For{..}=>return fail("for traversal is not supported by the native async profile"),
     _=>return fail("native async bootstrap rejects nested blocks, loops and conditions"),
    }
   }
@@ -80,6 +100,7 @@ fn generate_baseline(
  program:&Program,original_source:&str,qualified:&str,
  version:u32,root:&Path,compiled_only:bool
 )->Result<Generated>{
+ if !program.types.is_empty(){return fail("native async does not support struct/enum declarations");}
  if version==0{return fail("async guest schema version must be nonzero");}
  let (owner,name)=match qualified.split_once('.') {
   Some((actor,handler))=>(Some(actor),handler),
@@ -331,6 +352,40 @@ pub extern "C" fn ucell_guest_async_v1()->*const GuestAsyncV1{&ASYNC.0}
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn native_async_backends_reject_user_type_declarations(){
+  let source="struct Point{x:i64} actor Work{state{count:i64=0} async Run()->i64{return 1;}}";
+  let program=parse(source).unwrap();
+  let root=Path::new("/tmp/ucell");
+  for result in [
+   generate(&program,source,"Work.Run",1,root).map(|_|()),
+   generate_direct(&program,"Work.Run",1,root).map(|_|()),
+   generate_llvm_guest(&program,"Work.Run",1,root).map(|_|()),
+   actor_llvm::generate(&program,"Work","Run",1,root).map(|_|()),
+  ]{
+   let error=match result{
+    Err(error)=>error,
+    Ok(_)=>panic!("async aggregate profile must be rejected"),
+   };
+   assert!(error.0.contains("struct/enum declarations"),"{error:?}");
+  }
+ }
+ #[test]
+ fn native_async_backends_reject_array_and_slice_expressions(){
+  for expression in ["[1][0]","[1][..]","\"abc\"[0..1]"]{
+   let source=format!("async fn Work()->i64{{return {expression};}}");
+   let program=parse(&source).unwrap();
+   let root=Path::new("/tmp/ucell");
+   for result in [
+    generate(&program,&source,"Work",1,root).map(|_|()),
+    generate_direct(&program,"Work",1,root).map(|_|()),
+    generate_llvm_guest(&program,"Work",1,root).map(|_|()),
+   ]{
+    let error=result.expect_err("new native async sequence profile must be rejected");
+    assert!(error.0.contains("array/")||error.0.contains("slicing"),"{error:?}");
+   }
+  }
+ }
  #[test]
  fn finite_match_is_supported_by_direct_and_llvm_but_not_legacy_interpreter(){
   let source="async fn Work(flag:bool)->i64 { let n:i64=1; match flag { true => { n+=2; }, false => { n+=3; } } let r:i64=await fetch(n); match r { 0 => { n+=10; }, _ => { n+=r; } } return n; }";

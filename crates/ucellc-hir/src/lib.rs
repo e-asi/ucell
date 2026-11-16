@@ -1,25 +1,51 @@
 //! Early semantic checking. Not yet full ownership/effect/borrow checking.
 use std::collections::{HashMap,HashSet};
-use ucellc_parser::{Actor,Expr,Function,Item,Program,Statement,Type,Pattern};
+use ucellc_parser::{Actor,Expr,Function,Item,Program,Statement,Type,Parameter,Pattern,ComprehensionOutput,Qualifier};
+pub mod aggregates;
+use aggregates::AggregateTypes;
 
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub enum Ty{
  I64,U64,Bool,String,Unit,
  Option(Box<Ty>),Result(Box<Ty>,Box<Ty>),
+ Array(Box<Ty>,usize),Slice(Box<Ty>),Vec(Box<Ty>),
+ Map(Box<Ty>,Box<Ty>),Binary,
  Other(String)
 }
 impl Ty{
  pub fn from_ast(t:&Type)->Self{
   match t.name.as_str(){
    "i64"=>Self::I64,"u64"=>Self::U64,"bool"=>Self::Bool,
-   "String"|"string"=>Self::String,"unit"=>Self::Unit,
+   "String"|"string"|"Text"=>Self::String,"unit"=>Self::Unit,
    "Option" if t.arguments.len()==1=>
     Self::Option(Box::new(Self::from_ast(&t.arguments[0]))),
    "Result" if t.arguments.len()==2=>
     Self::Result(Box::new(Self::from_ast(&t.arguments[0])),
       Box::new(Self::from_ast(&t.arguments[1]))),
+   "Array" if t.arguments.len()==2=>t.arguments[1].name.parse::<usize>()
+    .map(|count|Self::Array(Box::new(Self::from_ast(&t.arguments[0])),count))
+    .unwrap_or_else(|_|Self::Other("<error>".into())),
+   "Slice" if t.arguments.len()==1=>Self::Slice(Box::new(Self::from_ast(&t.arguments[0]))),
+   "Vec" if t.arguments.len()==1=>Self::Vec(Box::new(Self::from_ast(&t.arguments[0]))),
+   "Map" if t.arguments.len()==2=>Self::Map(Box::new(Self::from_ast(&t.arguments[0])),Box::new(Self::from_ast(&t.arguments[1]))),
+   "Binary" if t.arguments.is_empty()=>Self::Binary,
    name=>Self::Other(name.into()),
   }
+ }
+ pub fn to_ast(&self)->Type{
+  let (name,arguments)=match self{
+   Self::I64=>("i64".into(),Vec::new()),Self::U64=>("u64".into(),Vec::new()),
+   Self::Bool=>("bool".into(),Vec::new()),Self::String=>("String".into(),Vec::new()),
+   Self::Unit=>("unit".into(),Vec::new()),Self::Other(name)=>(name.clone(),Vec::new()),
+   Self::Option(inner)=>("Option".into(),vec![inner.to_ast()]),
+   Self::Result(ok,error)=>("Result".into(),vec![ok.to_ast(),error.to_ast()]),
+   Self::Array(inner,count)=>("Array".into(),vec![inner.to_ast(),Type{name:count.to_string(),arguments:Vec::new()}]),
+   Self::Slice(inner)=>("Slice".into(),vec![inner.to_ast()]),
+   Self::Vec(inner)=>("Vec".into(),vec![inner.to_ast()]),
+   Self::Map(key,value)=>("Map".into(),vec![key.to_ast(),value.to_ast()]),
+   Self::Binary=>("Binary".into(),Vec::new()),
+  };
+  Type{name,arguments}
  }
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -27,14 +53,37 @@ pub struct Diagnostic{pub code:&'static str,pub message:String}
 fn err(code:&'static str,message:impl Into<String>)->Diagnostic{
  Diagnostic{code,message:message.into()}
 }
+const STRING_HEAP_LIMIT:usize=16*1024*1024;
+// Constant text facts are an optimization, not a language capacity limit.
+// Keep large heap strings as length facts instead of cloning compiler data.
+const TRACKED_TEXT_LIMIT:usize=4096;
+fn is_vec_intrinsic(name:&str)->bool{
+ matches!(name,"vec_new"|"vec_with_capacity"|"vec_from"|"vec_clone"|
+  "vec_capacity"|"vec_push"|"vec_insert"|"vec_reserve"|"vec_clear"|"vec_pop"|"vec_remove")
+  ||matches!(name,"vec_extend"|"vec_truncate"|"vec_reverse"|"vec_swap"|"vec_is_empty")
+}
+fn is_string_mutation(name:&str)->bool{
+ matches!(name,"str_push"|"str_insert"|"str_remove_range"|"str_replace_range"|"str_truncate"|"str_clear")
+}
+fn is_string_query(name:&str)->bool{
+ matches!(name,"str_contains"|"str_starts_with"|"str_ends_with"|"str_find"|"str_is_empty")
+}
+fn is_collection_intrinsic(name:&str)->bool{
+ matches!(name,"map_new"|"map_put"|"map_get"|"map_has"|"map_remove"|"map_clear"|"map_is_empty"|
+  "binary_new"|"binary_push"|"binary_concat"|"binary_slice"|"binary_extend"|"binary_clear")
+}
 /// Parse-time generic syntax is not sufficient to prove a valid
 /// built-in sum type. Reject naked/incorrectly parameterized types
 /// during semantic checking rather than silently erasing their ABI.
-fn validate_type(ty:&Type,errors:&mut Vec<Diagnostic>){
+fn validate_type(ty:&Type,types:&AggregateTypes,errors:&mut Vec<Diagnostic>){
  let count=match ty.name.as_str(){
-  "Option"=>Some(1),"Result"=>Some(2),
-  "i64"|"u64"|"bool"|"String"|"string"|"unit"=>Some(0),
-  _=>None,
+  "Option"|"Slice"|"Vec"=>Some(1),"Result"|"Array"|"Map"=>Some(2),
+  "i64"|"u64"|"bool"|"String"|"string"|"Text"|"unit"|"Binary"=>Some(0),
+  name if types.contains(name)=>Some(0),
+  _=>{
+   errors.push(err("UnknownType",format!("unknown type {}",ty.name)));
+   None
+  },
  };
  if let Some(expected)=count{
   if ty.arguments.len()!=expected{
@@ -44,7 +93,40 @@ fn validate_type(ty:&Type,errors:&mut Vec<Diagnostic>){
    )));
   }
  }
- for arg in &ty.arguments{validate_type(arg,errors);}
+ for (index,arg) in ty.arguments.iter().enumerate(){
+  if ty.name=="Array"&&index==1{
+   if !arg.arguments.is_empty()||arg.name.parse::<usize>().ok().is_none_or(|n|n>32){
+    errors.push(err("ArrayLength","array length must be an integer in 0..32"));
+   }
+  }else{validate_type(arg,types,errors);}
+ }
+ let limit=if ty.name=="Slice"{264}else{256};
+ let resolved=Ty::from_ast(ty);
+ if let Ty::Vec(element)=&resolved{
+  if types.value_layout(&element.to_ast()).is_none_or(|layout|layout.size==0||layout.size>256){
+   errors.push(err("VectorElementType","Vec elements require supported nonzero values of at most 256 bytes"));
+  }
+  if types.value_layout(ty).is_none(){
+   errors.push(err("InvalidValueLayout","Vec element graph exceeds the native value depth/layout limits"));
+  }
+ }
+ if matches!(resolved,Ty::Map(_,_)|Ty::Binary)&&types.value_layout(ty).is_none(){
+  errors.push(err("MapBinaryLayout","Map requires primitive/String keys and 1..256-byte aligned entries; Binary has no type arguments"));
+ }
+ if matches!(ty.name.as_str(),"Option"|"Result")&&types.value_layout(ty)
+    .is_none_or(|layout|layout.size>512){
+  errors.push(err("InvalidValueLayout","Option/Result values require depth at most 16 and at most 512 native bytes"));
+ }
+ let inline=match &resolved{
+  Ty::Array(..)|Ty::Slice(_)=>types.copy_layout(ty),
+  Ty::Other(name) if types.contains(name)=>types.value_layout(ty),
+  _=>return,
+ };
+ if inline.is_none_or(|layout|layout.size>limit){
+  errors.push(err("InvalidAggregateType",format!(
+   "{} does not have a valid bounded value layout",ty.name
+  )));
+ }
 }
 fn compatible(expected:&Ty,actual:&Ty,expr:&Expr)->bool{
  expected==actual||
@@ -60,15 +142,461 @@ struct Context<'a>{
  locals:HashMap<String,Ty>,
  fields:HashMap<String,Ty>,
  functions:&'a HashMap<String,(Vec<Ty>,Ty)>,
+ types:&'a AggregateTypes,
+ restricted_aggregates:bool,
+ in_actor:bool,
  diagnostics:Vec<Diagnostic>,
  return_ty:Ty,
  loop_depth:usize,
+ known:HashMap<String,KnownValue>,
+ inferred_types:Option<Vec<Type>>,
+}
+#[derive(Clone)]
+enum KnownValue{Length(usize),Text(String)}
+fn constant_integer(expr:&Expr)->Option<i128>{
+ match expr{
+  Expr::Integer(n)=>Some(i128::from(*n)),Expr::UnsignedInteger(n)=>Some(i128::from(*n)),
+  Expr::Group(inner)=>constant_integer(inner),
+  Expr::Unary{operator,operand} if operator=="-"=>constant_integer(operand)?.checked_neg(),
+  _=>None,
+ }
 }
 impl Context<'_>{
+ fn known_text(&self,expr:&Expr)->Option<String>{
+  match expr{
+   Expr::String(value) if value.len()<=TRACKED_TEXT_LIMIT=>Some(value.clone()),
+   Expr::Variable(name)=>match self.known.get(name)?{KnownValue::Text(value)=>Some(value.clone()),_=>None},
+   Expr::Group(inner)=>self.known_text(inner),
+   Expr::Call{callee,arguments} if matches!(callee.as_ref(),Expr::Variable(name) if name=="str_concat")&&arguments.len()==2=>{
+    let left=self.known_text(&arguments[0])?;let right=self.known_text(&arguments[1])?;
+    if left.len()+right.len()>TRACKED_TEXT_LIMIT{return None;}
+    Some(left+&right)
+   }
+   Expr::Binary{operator,left,right} if operator=="+"=>{
+    let left=self.known_text(left)?;let right=self.known_text(right)?;
+    if left.len()+right.len()>TRACKED_TEXT_LIMIT{return None;}
+    Some(left+&right)
+   }
+   Expr::Call{callee,arguments} if matches!(callee.as_ref(),Expr::Variable(name) if matches!(name.as_str(),"str_clone"|"clone"))&&arguments.len()==1=>
+    self.known_text(&arguments[0]),
+   Expr::Slice{base,start,end}=>self.known_text_slice(base,start.as_deref(),end.as_deref()),
+   Expr::Call{callee,arguments} if matches!(callee.as_ref(),Expr::Variable(name) if name=="str_slice")&&arguments.len()==3=>
+    self.known_text_slice(&arguments[0],Some(&arguments[1]),Some(&arguments[2])),
+   _=>None,
+  }
+ }
+ fn known_text_slice(&self,base:&Expr,start:Option<&Expr>,end:Option<&Expr>)->Option<String>{
+  let text=self.known_text(base)?;
+  let begin=match start{Some(value)=>usize::try_from(constant_integer(value)?).ok()?,None=>0};
+  let end=match end{Some(value)=>usize::try_from(constant_integer(value)?).ok()?,None=>text.len()};
+  text.get(begin..end).map(str::to_owned)
+ }
+ fn known_length(&self,expr:&Expr)->Option<usize>{
+  if let Some(text)=self.known_text(expr){return Some(text.len());}
+  match expr{
+   Expr::String(value)=>Some(value.len()),
+   Expr::Array(values)|Expr::BinaryLiteral(values)=>Some(values.len()),
+   Expr::Variable(name)=>self.known.get(name).map(|value|match value{
+    KnownValue::Length(n)=>*n,KnownValue::Text(value)=>value.len(),
+   }).or_else(||match self.locals.get(name){Some(Ty::Array(_,n))=>Some(*n),_=>None}),
+   Expr::Group(inner)=>self.known_length(inner),
+   Expr::Call{callee,arguments} if matches!(callee.as_ref(),Expr::Variable(name) if matches!(name.as_str(),"str_clone"|"vec_clone"|"vec_from"|"clone"))&&arguments.len()==1=>
+    self.known_length(&arguments[0]),
+   Expr::Call{callee,arguments} if matches!(callee.as_ref(),Expr::Variable(name) if name=="vec_new")&&arguments.is_empty()=>Some(0),
+   Expr::Call{callee,arguments} if matches!(callee.as_ref(),Expr::Variable(name) if matches!(name.as_str(),"map_new"|"binary_new"))&&arguments.is_empty()=>Some(0),
+   Expr::Call{callee,arguments} if matches!(callee.as_ref(),Expr::Variable(name) if name=="vec_with_capacity")&&arguments.len()==1=>Some(0),
+   Expr::Call{callee,arguments} if matches!(callee.as_ref(),Expr::Variable(name) if name=="str_concat")&&arguments.len()==2=>
+    self.known_length(&arguments[0])?.checked_add(self.known_length(&arguments[1])?),
+   Expr::Binary{operator,left,right} if operator=="+"=>
+    self.known_length(left)?.checked_add(self.known_length(right)?),
+   Expr::Slice{base,start,end}=>{
+    let begin=match start{Some(value)=>usize::try_from(constant_integer(value)?).ok()?,None=>0};
+    let end=match end{Some(value)=>usize::try_from(constant_integer(value)?).ok()?,None=>self.known_length(base)?};
+    end.checked_sub(begin)
+   }
+   _=>None,
+  }
+ }
+ fn sequence_type(&mut self,ty:&Ty){
+  if matches!(ty,Ty::Map(_,_)|Ty::Binary)&&self.types.value_layout(&ty.to_ast()).is_none(){
+   self.diagnostics.push(err("MapBinaryLayout","Map requires primitive/String keys and 1..256-byte aligned entries"));
+  }
+  if let Ty::Vec(element)=ty{
+   if self.types.value_layout(&element.to_ast()).is_none_or(|layout|layout.size==0||layout.size>256){
+    self.diagnostics.push(err("VectorElementType","Vec elements require supported nonzero values of at most 256 bytes"));
+   }
+   if self.types.value_layout(&ty.to_ast()).is_none(){
+    self.diagnostics.push(err("InvalidValueLayout","Vec element graph exceeds the native value depth/layout limits"));
+   }
+  }
+  if matches!(ty,Ty::Array(..)|Ty::Slice(_))&&self.types.copy_layout(&ty.to_ast()).is_none(){
+   self.diagnostics.push(err("SequenceLayout",
+    "arrays/slices need 1..256-byte Copy elements, arrays of length 0..32 and at most 256 array bytes"));
+  }
+ }
+ fn array_value(&mut self,values:&[Expr],expected:Option<&Ty>)->Ty{
+  let context=match expected{Some(Ty::Array(inner,n))=>Some((inner.as_ref().clone(),*n)),_=>None};
+  if let Some((_,n))=&context{
+   if *n!=values.len(){self.diagnostics.push(err("ArrayLengthMismatch",format!("expected {n} array elements, got {}",values.len())));}
+  }
+  let mut element=context.map(|(element,_)|element);
+  for value in values{
+   let actual=self.resolve_expected(value,element.as_ref());
+   if let Some(expected)=&element{
+    if !compatible(expected,&actual,value){self.diagnostics.push(err("TypeMismatch",format!("array element expects {expected:?}, got {actual:?}")));}
+   }else{element=Some(actual);}
+  }
+  let element=element.unwrap_or_else(||{
+   self.diagnostics.push(err("ArrayContext","empty array literals require an explicit array element type"));
+   Ty::Other("<error>".into())
+  });
+  let ty=Ty::Array(Box::new(element),values.len());
+  self.sequence_type(&ty);self.reject_restricted_aggregate(&ty);
+  ty
+ }
+ fn contextual_value(&mut self,expr:&Expr,expected:Option<&Ty>)->Ty{
+  let actual=self.resolve_expected(expr,expected);
+  if let Some(expected)=expected{
+   if !compatible(expected,&actual,expr){
+    self.diagnostics.push(err("TypeMismatch",format!("expected {expected:?}, got {actual:?}")));
+   }
+   expected.clone()
+  }else{actual}
+ }
+ fn byte_value(&mut self,expr:&Expr){
+  let actual=self.resolve_expected(expr,Some(&Ty::U64));
+  if !matches!(actual,Ty::I64|Ty::U64){
+   self.diagnostics.push(err("BinaryByteType","Binary byte expressions must be i64 or u64"));
+  }
+  if constant_integer(expr).is_some_and(|value|!(0..=255).contains(&value)){
+   self.diagnostics.push(err("BinaryByteRange","Binary bytes must be in 0..255"));
+  }
+ }
+ fn map_value(&mut self,entries:&[(Expr,Expr)],expected:Option<&Ty>)->Ty{
+  let (mut key_type,mut value_type)=match expected{
+   Some(Ty::Map(key,value))=>(Some(key.as_ref().clone()),Some(value.as_ref().clone())),
+   _=>(None,None),
+  };
+  for (key,value) in entries{
+   let key=self.contextual_value(key,key_type.as_ref());
+   let value=self.contextual_value(value,value_type.as_ref());
+   if key_type.is_none(){key_type=Some(key);}
+   if value_type.is_none(){value_type=Some(value);}
+  }
+  let missing=||Ty::Other("<error>".into());
+  if key_type.is_none()||value_type.is_none(){
+   self.diagnostics.push(err("MapContext","empty Map literals require an expected Map<K,V> type"));
+  }
+  let result=Ty::Map(Box::new(key_type.unwrap_or_else(missing)),Box::new(value_type.unwrap_or_else(missing)));
+  self.sequence_type(&result);self.reject_restricted_aggregate(&result);result
+ }
+ fn bind_qualifier(&mut self,name:&str,ty:Ty){
+  if name=="_"{return;}
+  if self.locals.contains_key(name){
+   self.diagnostics.push(err("DuplicateBinding",format!("comprehension binding shadows existing local {name}")));
+  }else{self.locals.insert(name.to_owned(),ty);}
+ }
+ fn comprehension(&mut self,output:&ComprehensionOutput,qualifiers:&[Qualifier],expected:Option<&Ty>)->Ty{
+  if self.restricted_aggregates{
+   self.diagnostics.push(err("ComprehensionBackendUnsupported","comprehensions require synchronous non-Actor functions"));
+  }
+  let original=self.locals.clone();self.known.clear();
+  for qualifier in qualifiers{
+   match qualifier{
+    Qualifier::Generate{name,iterable}=>{
+     let source=self.resolve(iterable);
+     let element=match source{
+      Ty::Array(element,_)|Ty::Slice(element)|Ty::Vec(element)=>*element,
+      _=>{
+       self.diagnostics.push(err("GeneratorType","sequence generators require Array, Slice or Vec"));
+       Ty::Other("<error>".into())
+      }
+     };
+     self.bind_qualifier(name,element);
+    }
+    Qualifier::MapGenerate{key,value,iterable}=>{
+     let source=self.resolve(iterable);
+     let (key_type,value_type)=match source{
+      Ty::Map(key,value)=>(*key,*value),
+      _=>{
+       self.diagnostics.push(err("GeneratorType","map generators require Map<K,V>"));
+       (Ty::Other("<error>".into()),Ty::Other("<error>".into()))
+      }
+     };
+     self.bind_qualifier(key,key_type);self.bind_qualifier(value,value_type);
+    }
+    Qualifier::BinaryGenerate{name,iterable}=>{
+     if self.resolve(iterable)!=Ty::Binary{self.diagnostics.push(err("GeneratorType","binary generators require Binary"));}
+     self.bind_qualifier(name,Ty::U64);
+    }
+    Qualifier::Filter(condition)=>{
+     if self.resolve(condition)!=Ty::Bool{self.diagnostics.push(err("ComprehensionFilterType","comprehension filters must be bool"));}
+    }
+   }
+  }
+  let result=match output{
+   ComprehensionOutput::List(head)=>{
+    let hint=match expected{Some(Ty::Vec(element))=>Some(element.as_ref()),_=>None};
+    Ty::Vec(Box::new(self.contextual_value(head,hint)))
+   }
+   ComprehensionOutput::Map{key,value}=>{
+    let (key_hint,value_hint)=match expected{
+     Some(Ty::Map(key,value))=>(Some(key.as_ref()),Some(value.as_ref())),_ =>(None,None),
+    };
+    let key=self.contextual_value(key,key_hint);let value=self.contextual_value(value,value_hint);
+    Ty::Map(Box::new(key),Box::new(value))
+   }
+   ComprehensionOutput::Binary(bytes)=>{
+    for byte in bytes{self.byte_value(byte);}
+    Ty::Binary
+   }
+  };
+  self.locals=original;self.known.clear();
+  self.sequence_type(&result);self.reject_restricted_aggregate(&result);result
+ }
+ fn collection_call(&mut self,name:&str,arguments:&[Expr],expected:Option<&Ty>)->Ty{
+  if self.restricted_aggregates{self.diagnostics.push(err("SequenceBackendUnsupported","Map/Binary intrinsics require synchronous non-Actor functions"));}
+  let count=match name{"map_new"|"binary_new"=>0,"map_put"|"binary_slice"=>3,
+   "map_clear"|"map_is_empty"|"binary_clear"=>1,_=>2};
+  if arguments.len()!=count{self.diagnostics.push(err("ArgumentCount",format!("{name} expects {count} arguments")));}
+  let result=match name{
+   "map_new"=>{
+    for argument in arguments{self.resolve(argument);}
+    if let Some(map@Ty::Map(_,_))=expected{map.clone()}else{
+     self.diagnostics.push(err("MapContext","map_new requires an expected Map<K,V> type"));Ty::Other("<error>".into())
+    }
+   }
+   "binary_new"=>{for argument in arguments{self.resolve(argument);}Ty::Binary}
+   "binary_push"=>{
+    if arguments.first().map(|value|self.resolve(value))!=Some(Ty::Binary){self.diagnostics.push(err("TypeMismatch","binary_push requires a Binary receiver"));}
+    if !arguments.first().is_some_and(|value|self.is_place(value)){self.diagnostics.push(err("CollectionMutationReceiver","Binary mutation requires a stable local place"));}
+    for (index,argument) in arguments.iter().enumerate().skip(1){if index==1{self.byte_value(argument);}else{self.resolve(argument);}}
+    self.known.clear();Ty::Unit
+   }
+   "binary_concat"|"binary_slice"|"binary_extend"|"binary_clear"=>{
+    if arguments.first().map(|value|self.resolve(value))!=Some(Ty::Binary){
+     self.diagnostics.push(err("TypeMismatch",format!("{name} requires a Binary receiver")));
+    }
+    let mutation=matches!(name,"binary_extend"|"binary_clear");
+    if mutation&&!arguments.first().is_some_and(|value|self.is_place(value)){
+     self.diagnostics.push(err("CollectionMutationReceiver","Binary mutation requires a stable local place"));
+    }
+    for argument in arguments.iter().skip(1){
+     if name=="binary_slice"{self.bound(argument,None,true);}else if self.resolve(argument)!=Ty::Binary{
+      self.diagnostics.push(err("TypeMismatch",format!("{name} requires Binary arguments")));
+     }
+    }
+    if name=="binary_slice"{
+     if let (Some(start),Some(end))=(arguments.get(1).and_then(constant_integer),arguments.get(2).and_then(constant_integer)){
+      if start>end{self.diagnostics.push(err("IndexOutOfBounds","binary slice start exceeds end"));}
+     }
+    }
+    if mutation{self.known.clear();Ty::Unit}else{Ty::Binary}
+   }
+   _=>{
+    let source=arguments.first().map(|value|self.resolve(value));
+    let (key,value)=match source{
+     Some(Ty::Map(key,value))=>(Some(*key),Some(*value)),
+     _=>{self.diagnostics.push(err("TypeMismatch",format!("{name} requires Map<K,V>")));(None,None)}
+    };
+    if matches!(name,"map_put"|"map_remove"|"map_clear")&&!arguments.first().is_some_and(|value|self.is_place(value)){
+     self.diagnostics.push(err("CollectionMutationReceiver","Map mutation requires a stable local place"));
+    }
+    for (index,argument) in arguments.iter().enumerate().skip(1){
+     let expected=match index{1=>key.as_ref(),2 if name=="map_put"=>value.as_ref(),_=>None};
+     self.contextual_value(argument,expected);
+    }
+    match name{
+     "map_put"|"map_clear"=>{self.known.clear();Ty::Unit},"map_has"|"map_is_empty"=>Ty::Bool,
+     "map_remove"=>{self.known.clear();Ty::Option(Box::new(value.unwrap_or(Ty::Other("<error>".into()))))},
+     _=>Ty::Option(Box::new(value.unwrap_or(Ty::Other("<error>".into())))),
+    }
+   }
+  };
+  self.sequence_type(&result);self.reject_restricted_aggregate(&result);result
+ }
+ fn bound(&mut self,expr:&Expr,maximum:Option<usize>,endpoint:bool)->Option<usize>{
+  let actual=self.resolve(expr);
+  if !matches!(actual,Ty::I64|Ty::U64){self.diagnostics.push(err("IndexType","indices and range bounds must be i64 or u64"));}
+  let value=constant_integer(expr)?;
+  let Ok(value)=usize::try_from(value) else{
+   self.diagnostics.push(err("IndexOutOfBounds","index/range bound is negative or too large"));return None;
+  };
+  if maximum.is_some_and(|length|if endpoint{value>length}else{value>=length}){
+   self.diagnostics.push(err("IndexOutOfBounds",format!("index/range bound {value} exceeds the known length")));
+  }
+  Some(value)
+ }
+ fn range(&mut self,base:&Expr,start:Option<&Expr>,end:Option<&Expr>,length:Option<usize>,string:bool){
+  let begin=start.map(|value|self.bound(value,length,true)).unwrap_or(Some(0));
+  let end=end.map(|value|self.bound(value,length,true)).unwrap_or(length);
+  if let (Some(begin),Some(end))=(begin,end){
+   if begin>end{self.diagnostics.push(err("InvalidSliceRange","slice start must not exceed its end"));}
+  }
+  if string{
+   if let Some(text)=self.known_text(base){
+    if begin.is_some_and(|n|n<=text.len()&&!text.is_char_boundary(n))||
+       end.is_some_and(|n|n<=text.len()&&!text.is_char_boundary(n)){
+     self.diagnostics.push(err("StringBoundary","String ranges must start and end at UTF-8 character boundaries"));
+    }
+   }
+  }
+ }
+ fn vector_call(&mut self,name:&str,arguments:&[Expr],expected:Option<&Ty>)->Ty{
+  if self.restricted_aggregates{
+   self.diagnostics.push(err("SequenceBackendUnsupported","Vec operations require synchronous non-Actor functions"));
+  }
+  let count=match name{
+   "vec_new"=>0,"vec_push"|"vec_remove"|"vec_reserve"|"vec_extend"|"vec_truncate"=>2,
+   "vec_insert"|"vec_swap"=>3,_=>1,
+  };
+  if arguments.len()!=count{
+   self.diagnostics.push(err("ArgumentCount",format!("{name} expects {count} arguments")));
+  }
+  let result=match name{
+   "vec_new"|"vec_with_capacity"=>{
+    for (index,argument) in arguments.iter().enumerate(){
+     if name=="vec_with_capacity"&&index==0{self.bound(argument,None,true);}
+     else{self.resolve(argument);}
+    }
+    if let Some(vector@Ty::Vec(_))=expected{vector.clone()}else{
+     self.diagnostics.push(err("VectorContext",format!("{name} requires an expected Vec<T> element type")));
+     Ty::Other("<error>".into())
+    }
+   }
+   "vec_from"=>{
+    let mut source=None;
+    for (index,argument) in arguments.iter().enumerate(){
+     let actual=self.resolve(argument);
+     if index==0{source=Some(actual);}
+    }
+    match source{
+     Some(Ty::Array(element,_)|Ty::Slice(element))=>Ty::Vec(element),
+     _=>{
+      self.diagnostics.push(err("TypeMismatch","vec_from requires an array or inline snapshot slice; use vec_clone for a Vec"));
+      Ty::Other("<error>".into())
+     }
+    }
+   }
+   _=>{
+    let receiver=arguments.first().map(|argument|self.resolve(argument));
+    let element=match receiver{Some(Ty::Vec(element))=>Some(*element),_=>None};
+    if element.is_none(){self.diagnostics.push(err("TypeMismatch",format!("{name} requires a Vec receiver")));}
+    let mutating=!matches!(name,"vec_clone"|"vec_capacity"|"vec_is_empty");
+    if mutating&&!arguments.first().is_some_and(|receiver|self.is_place(receiver)){
+     self.diagnostics.push(err("VectorMutationReceiver","Vec mutation requires a stable local Variable/Field/Index place"));
+    }
+    let length=arguments.first().and_then(|argument|self.known_length(argument));
+    for (index,argument) in arguments.iter().enumerate().skip(1){
+     let payload=match name{"vec_push"=>index==1,"vec_insert"=>index==2,_=>false};
+     if payload{
+      let actual=self.resolve_expected(argument,element.as_ref());
+      if let Some(expected)=&element{
+       if !compatible(expected,&actual,argument){self.diagnostics.push(err("TypeMismatch",format!("{name} payload expects {expected:?}, got {actual:?}")));}
+      }
+     }else if name=="vec_extend"&&index==1{
+      let actual=self.resolve(argument);
+      let source=match actual{Ty::Array(source,_)|Ty::Slice(source)|Ty::Vec(source)=>Some(*source),_=>None};
+      if source.as_ref()!=element.as_ref(){self.diagnostics.push(err("TypeMismatch","vec_extend requires an array, slice or Vec with exactly the receiver's element type"));}
+     }else if name=="vec_swap"&&index<=2{
+      self.bound(argument,length,false);
+     }else if index==1&&matches!(name,"vec_insert"|"vec_remove"){
+      self.bound(argument,length,name=="vec_insert");
+     }else if index==1&&matches!(name,"vec_reserve"|"vec_truncate"){
+      self.bound(argument,None,true);
+     }else{self.resolve(argument);}
+    }
+    if mutating{self.known.clear();}
+    let element=element.unwrap_or(Ty::Other("<error>".into()));
+    match name{
+     "vec_clone"=>Ty::Vec(Box::new(element)),"vec_capacity"=>Ty::U64,"vec_is_empty"=>Ty::Bool,
+     "vec_pop"=>Ty::Option(Box::new(element)),"vec_remove"=>element,_=>Ty::Unit,
+    }
+   }
+  };
+  self.sequence_type(&result);
+  self.reject_restricted_aggregate(&result);
+  result
+ }
+ fn clone_call(&mut self,arguments:&[Expr],expected:Option<&Ty>)->Ty{
+  if self.restricted_aggregates{
+   self.diagnostics.push(err("SequenceBackendUnsupported","clone requires the synchronous value profile"));
+  }
+  if arguments.len()!=1{self.diagnostics.push(err("ArgumentCount","clone expects one argument"));}
+  let hint=if arguments.len()==1{expected}else{None};
+  let mut result=Ty::Other("<error>".into());
+  for (index,argument) in arguments.iter().enumerate(){
+   let actual=self.resolve_expected(argument,hint);
+   if index==0{
+    // A contextual integer literal has the enclosing concrete type,
+    // whereas an already typed i64 variable cannot widen to u64.
+    let mut literal=argument;
+    while let Expr::Group(inner)=literal{literal=inner;}
+    result=hint.filter(|expected|compatible(expected,&actual,literal))
+     .cloned().unwrap_or(actual);
+   }
+  }
+  if self.types.value_layout(&result.to_ast()).is_none_or(|layout|layout.size>512){
+   self.diagnostics.push(err("CloneValueType","clone requires a supported value type"));
+  }
+  result
+ }
+ fn string_mutation_call(&mut self,name:&str,arguments:&[Expr])->Ty{
+  if self.restricted_aggregates{
+   self.diagnostics.push(err("SequenceBackendUnsupported","String mutation requires the synchronous heap-value profile"));
+  }
+  let count=match name{
+   "str_clear"=>1,"str_push"|"str_truncate"=>2,
+   "str_insert"|"str_remove_range"=>3,_=>4,
+  };
+  if arguments.len()!=count{self.diagnostics.push(err("ArgumentCount",format!("{name} expects {count} arguments")));}
+  let receiver=arguments.first();
+  if receiver.map(|value|self.resolve(value))!=Some(Ty::String){
+   self.diagnostics.push(err("TypeMismatch",format!("{name} requires a String receiver")));
+  }
+  if !receiver.is_some_and(|value|self.is_place(value)){
+   self.diagnostics.push(err("StringMutationReceiver","String mutation requires a stable local Variable/Field/Index place"));
+  }
+  if arguments.len()==count{
+   let receiver=&arguments[0];
+   let length=self.known_length(receiver);
+   match name{
+    "str_insert"|"str_truncate"=>{
+     // Truncating beyond the end is a no-op; insertion is bounded by
+     // the actual length. Evaluate this single bound only once.
+     let maximum=if name=="str_insert"{length}else{None};
+     let index=self.bound(&arguments[1],maximum,true);
+     if let (Some(index),Some(text))=(index,self.known_text(receiver)){
+      let active=if name=="str_truncate"{index<text.len()}else{index<=text.len()};
+      if active&&!text.is_char_boundary(index){
+       self.diagnostics.push(err("StringBoundary","String mutation must use a UTF-8 character boundary"));
+      }
+     }
+    }
+    "str_remove_range"|"str_replace_range"=>{
+     self.range(receiver,Some(&arguments[1]),Some(&arguments[2]),length,true);
+    }
+    _=>{}
+   }
+   let text_index=match name{"str_push"=>Some(1),"str_insert"=>Some(2),"str_replace_range"=>Some(3),_=>None};
+   if let Some(index)=text_index{
+    if self.resolve(&arguments[index])!=Ty::String{
+     self.diagnostics.push(err("TypeMismatch",format!("{name} requires a String text argument")));
+    }
+   }
+  }else{
+   for argument in arguments.iter().skip(1){self.resolve(argument);}
+  }
+  self.known.clear();
+  if name=="str_remove_range"{Ty::String}else{Ty::Unit}
+ }
  /// Context-directed construction of algebraic values. Option and
  /// Result tags are semantically distinct; their inactive payloads
  /// can NEVER stand in for a successful value.
  fn resolve_expected(&mut self,expr:&Expr,expected:Option<&Ty>)->Ty{
+  if let Expr::Array(values)=expr{return self.array_value(values,expected);}
+  if let Expr::MapLiteral(entries)=expr{return self.map_value(entries,expected);}
+  if let Expr::Comprehension{output,qualifiers}=expr{return self.comprehension(output,qualifiers,expected);}
   if let Expr::Group(inner)=expr{
    return self.resolve_expected(inner,expected);
   }
@@ -84,6 +612,9 @@ impl Context<'_>{
   }
   if let Expr::Call{callee,arguments}=expr{
    if let Expr::Variable(name)=callee.as_ref(){
+    if is_vec_intrinsic(name){return self.vector_call(name,arguments,expected);}
+    if is_collection_intrinsic(name){return self.collection_call(name,arguments,expected);}
+    if name=="clone"{return self.clone_call(arguments,expected);}
     let payload=match (name.as_str(),expected){
      ("Some",Some(Ty::Option(value)))=>Some((Some(value.as_ref()),0usize)),
      ("None",Some(Ty::Option(_)))=>Some((None,0usize)),
@@ -148,13 +679,77 @@ impl Context<'_>{
   }
   self.resolve(expr)
  }
+ fn reject_restricted_aggregate(&mut self,ty:&Ty){
+  if self.restricted_aggregates&&self.types.contains_aggregate(ty){
+   self.diagnostics.push(err("AggregateBackendUnsupported",
+    "user-defined aggregates are only supported in synchronous non-Actor functions"));
+  }
+ }
+ fn is_place(&self,expr:&Expr)->bool{
+  match expr{
+   Expr::Variable(name)=>self.in_actor&&name=="state"||self.locals.contains_key(name),
+   Expr::Field{base,..}|Expr::Group(base)=>self.is_place(base),
+   Expr::Index{base,..}=>self.is_place(base)&&!matches!(self.place_type(base),Some(Ty::Binary|Ty::Map(_,_))),
+   _=>false,
+  }
+ }
+ fn place_type(&self,expr:&Expr)->Option<Ty>{
+  match expr{
+   Expr::Variable(name)=>self.locals.get(name).cloned(),
+   Expr::Group(inner)=>self.place_type(inner),
+   Expr::Field{base,name} if self.in_actor&&matches!(base.as_ref(),Expr::Variable(value) if value=="state")=>self.fields.get(name).cloned(),
+   Expr::Field{base,name}=>{
+    let Ty::Other(owner)=self.place_type(base)? else{return None;};
+    if owner=="Json"{return None;}
+    self.types.field_type(&owner,name).map(Ty::from_ast)
+   }
+   Expr::Index{base,..}=>match self.place_type(base)?{
+    Ty::Array(element,_)|Ty::Slice(element)|Ty::Vec(element)=>Some(*element),Ty::Binary=>Some(Ty::U64),_=>None,
+   },
+   _=>None,
+  }
+ }
  fn resolve(&mut self,expr:&Expr)->Ty{
+  let ty=self.resolve_inner(expr);
+  self.sequence_type(&ty);
+  self.reject_restricted_aggregate(&ty);
+  ty
+ }
+ fn resolve_inner(&mut self,expr:&Expr)->Ty{
   match expr{
    Expr::Integer(_)=>Ty::I64,Expr::UnsignedInteger(_)=>Ty::U64,
    Expr::Boolean(_)=>Ty::Bool,
-   Expr::String(_)=>Ty::String,
+   Expr::String(value)=>{
+    if value.len()>STRING_HEAP_LIMIT{self.diagnostics.push(err("StringCapacity","String literal exceeds the 16 MiB heap resource limit"));}
+    Ty::String
+   }
+   Expr::Array(values)=>self.array_value(values,None),
+   Expr::MapLiteral(entries)=>self.map_value(entries,None),
+   Expr::BinaryLiteral(bytes)=>{for byte in bytes{self.byte_value(byte);}Ty::Binary},
+   Expr::Comprehension{output,qualifiers}=>self.comprehension(output,qualifiers,None),
+   Expr::Index{base,index}=>{
+    let base_ty=self.resolve(base);
+    let length=self.known_length(base).or(match &base_ty{Ty::Array(_,n)=>Some(*n),_=>None});
+    self.bound(index,length,false);
+    match base_ty{
+     Ty::Array(inner,_)|Ty::Slice(inner)|Ty::Vec(inner)=>*inner,
+     Ty::Binary=>Ty::U64,
+     Ty::String=>{self.diagnostics.push(err("StringIndexUnsupported","String supports byte ranges, not single-element indexing"));Ty::Other("<error>".into())},
+     _=>{self.diagnostics.push(err("NotIndexable","indexing requires an array, snapshot slice or Vec"));Ty::Other("<error>".into())},
+    }
+   }
+   Expr::Slice{base,start,end}=>{
+    let base_ty=self.resolve(base);
+    let length=self.known_length(base).or(match &base_ty{Ty::Array(_,n)=>Some(*n),_=>None});
+    self.range(base,start.as_deref(),end.as_deref(),length,base_ty==Ty::String);
+    match base_ty{
+     Ty::Array(inner,_)|Ty::Slice(inner)=>Ty::Slice(inner),Ty::String=>Ty::String,
+     Ty::Vec(inner)=>Ty::Vec(inner),Ty::Binary=>Ty::Binary,
+     _=>{self.diagnostics.push(err("NotSliceable","ranges require an array, snapshot slice, Vec, Binary or String"));Ty::Other("<error>".into())},
+    }
+   }
    Expr::Variable(name)=>{
-    if name=="state"{return Ty::Other("ActorState".into());}
+    if self.in_actor&&name=="state"{return Ty::Other("ActorState".into());}
     // Bare None with no expected type: report the missing context
     // instead of a confusing "undefined variable: None".
     if name=="None"{
@@ -162,21 +757,70 @@ impl Context<'_>{
       "bare None requires an annotation, e.g. let x: Option<i64> = None;"));
      return Ty::Option(Box::new(Ty::Other("<error>".into())));
     }
+    if let Some(variant)=self.types.constructor(name){
+     if variant.payload.is_some(){
+      self.diagnostics.push(err("VariantArity",format!("{name} requires one payload argument")));
+     }
+     return Ty::Other(variant.enum_name.to_owned());
+    }
+    if name.rsplit_once("::").is_some_and(|(owner,_)|self.types.contains(owner)){
+     self.diagnostics.push(err("UnknownVariant",format!("unknown enum constructor {name}")));
+     return Ty::Other("<error>".into());
+    }
     self.locals.get(name).cloned().unwrap_or_else(||{
      self.diagnostics.push(err("UnknownName",format!("undefined variable: {name}")));
      Ty::Other("<error>".into())
     })
    }
    Expr::Field{base,name}=>{
-    if matches!(base.as_ref(),Expr::Variable(s) if s=="state"){
+    if self.in_actor&&matches!(base.as_ref(),Expr::Variable(s) if s=="state"){
      self.fields.get(name).cloned().unwrap_or_else(||{
       self.diagnostics.push(err("UnknownField",format!("unknown Actor field: {name}")));
       Ty::Other("<error>".into())
      })
+    }else if let Ty::Other(record)=self.resolve(base){
+     if record=="Json"{self.diagnostics.push(err("PrivateField","Json representation is private; use std::json functions"));return Ty::Other("<error>".into());}
+     self.types.struct_fields(&record).and_then(|fields|fields.iter()
+      .find(|field|field.name==*name)).map(|field|Ty::from_ast(&field.ty))
+      .unwrap_or_else(||{
+       self.diagnostics.push(err("UnknownField",format!("unknown field {record}.{name}")));
+       Ty::Other("<error>".into())
+      })
     }else{
-     self.diagnostics.push(err("UnsupportedField","arbitrary record member access is not yet typed"));
+     self.diagnostics.push(err("UnsupportedField","field access requires a declared struct value"));
      Ty::Other("<error>".into())
     }
+   }
+   Expr::Record{name,fields}=>{
+    if name=="Json"{self.diagnostics.push(err("ReservedType","construct Json through std::json functions"));return Ty::Other("<error>".into());}
+    let declared=self.types.struct_fields(name).map(|fields|fields.to_vec());
+    let mut seen=HashSet::new();
+    if declared.is_none(){
+     self.diagnostics.push(err("UnknownStruct",format!("unknown or invalid struct {name}")));
+    }
+    for (key,value) in fields{
+     if !seen.insert(key.as_str()){
+      self.diagnostics.push(err("DuplicateField",format!("duplicate initializer {name}.{key}")));
+     }
+     let expected=declared.as_ref().and_then(|fields|fields.iter()
+      .find(|field|field.name==*key)).map(|field|Ty::from_ast(&field.ty));
+     let actual=self.resolve_expected(value,expected.as_ref());
+     if let Some(expected)=expected{
+      if !compatible(&expected,&actual,value){
+       self.diagnostics.push(err("TypeMismatch",format!("field {name}.{key} expects {expected:?}, got {actual:?}")));
+      }
+     }else{
+      self.diagnostics.push(err("UnknownField",format!("unknown initializer {name}.{key}")));
+     }
+    }
+    if let Some(declared)=declared{
+     for field in declared{
+      if !seen.contains(field.name.as_str()){
+       self.diagnostics.push(err("MissingField",format!("missing initializer {name}.{}",field.name)));
+      }
+     }
+     Ty::Other(name.clone())
+    }else{Ty::Other("<error>".into())}
    }
    Expr::Group(inner)=>self.resolve_expected(inner,None),
    Expr::Unary{operator,operand}=>{
@@ -189,6 +833,10 @@ impl Context<'_>{
      return value;
     }
     if operator=="&"{
+     if self.types.contains_aggregate(&value){
+      self.diagnostics.push(err("UnsupportedAggregateReference",
+       "references to inline user-defined aggregates are not supported"));
+     }
      return Ty::Other("<borrowed-reference>".into());
     }
     let expected=if operator=="!"{Ty::Bool}else{Ty::I64};
@@ -203,20 +851,77 @@ impl Context<'_>{
     let Expr::Variable(name)=callee.as_ref() else{
      self.diagnostics.push(err("InvalidCall","call target must be a function name"));return Ty::Other("<error>".into());
     };
-    if name=="print"{for arg in arguments{self.resolve(arg);}return Ty::Unit;}
-    // Typed numeric output. Overloading `print` on the static argument
+    if is_vec_intrinsic(name){return self.vector_call(name,arguments,None);}
+    if is_collection_intrinsic(name){return self.collection_call(name,arguments,None);}
+    if is_string_mutation(name){return self.string_mutation_call(name,arguments);}
+    if name=="clone"{return self.clone_call(arguments,None);}
+    if is_string_query(name)||matches!(name.as_str(),"len"|"str_len"|"str_eq"|"str_concat"|"str_slice"|"str_clone"){
+     if self.restricted_aggregates{
+      self.diagnostics.push(err("SequenceBackendUnsupported","sequence/String operations are only supported in synchronous non-Actor functions"));
+     }
+     let count=match name.as_str(){
+      "str_eq"|"str_concat"|"str_contains"|"str_starts_with"|"str_ends_with"|"str_find"=>2,
+      "str_slice"=>3,_=>1,
+     };
+     if arguments.len()!=count{self.diagnostics.push(err("ArgumentCount",format!("{name} expects {count} arguments")));}
+     for (index,argument) in arguments.iter().enumerate(){
+      // str_slice bounds are resolved once by range() below.
+      if name=="str_slice"&&arguments.len()==3&&index>0{continue;}
+      let actual=self.resolve(argument);
+      let valid=if name=="len"{matches!(actual,Ty::Array(..)|Ty::Slice(_)|Ty::Vec(_)|Ty::Map(_,_)|Ty::Binary|Ty::String)}
+       else if name=="str_slice"&&index>0{matches!(actual,Ty::I64|Ty::U64)}
+       else{actual==Ty::String};
+      if !valid{self.diagnostics.push(err("TypeMismatch",format!("invalid argument {index} for {name}")));}
+     }
+     if name=="str_slice"&&arguments.len()==3{
+      let length=self.known_length(&arguments[0]);
+      self.range(&arguments[0],Some(&arguments[1]),Some(&arguments[2]),length,true);
+     }
+     if name=="str_concat"&&arguments.len()==2{
+      if let (Some(left),Some(right))=(self.known_length(&arguments[0]),self.known_length(&arguments[1])){
+       if left.checked_add(right).is_none_or(|length|length>STRING_HEAP_LIMIT){self.diagnostics.push(err("StringCapacity","str_concat exceeds the 16 MiB heap resource limit"));}
+      }
+     }
+     return match name.as_str(){
+      "str_eq"|"str_contains"|"str_starts_with"|"str_ends_with"|"str_is_empty"=>Ty::Bool,
+      "str_find"=>Ty::Option(Box::new(Ty::U64)),
+      "str_concat"|"str_slice"|"str_clone"=>Ty::String,_=>Ty::U64,
+     };
+    }
+    if let Some(variant)=self.types.constructor(name){
+     let result=Ty::Other(variant.enum_name.to_owned());
+     let expected=variant.payload.map(Ty::from_ast);
+     if arguments.len()!=usize::from(expected.is_some()){
+      self.diagnostics.push(err("VariantArity",format!("wrong payload argument count for {name}")));
+     }
+     for argument in arguments{
+      let actual=self.resolve_expected(argument,expected.as_ref());
+      if let Some(expected)=&expected{
+       if !compatible(expected,&actual,argument){
+        self.diagnostics.push(err("TypeMismatch",format!("{name} expects {expected:?}, got {actual:?}")));
+       }
+      }
+     }
+     return result;
+    }
+    if name.rsplit_once("::").is_some_and(|(owner,_)|self.types.contains(owner)){
+     self.diagnostics.push(err("UnknownVariant",format!("unknown enum constructor {name}")));
+     for argument in arguments{self.resolve(argument);}
+     return Ty::Other("<error>".into());
+    }
+    // Typed output. Overloading `print` on the static argument
     // type would need name resolution after inference; separate
     // intrinsic names keep every call unambiguously typed.
-    if matches!(name.as_str(),"print_i64"|"print_u64"|"print_bool"){
+    if matches!(name.as_str(),"print"|"print_i64"|"print_u64"|"print_bool"){
      let expected=match name.as_str(){
-      "print_i64"=>Ty::I64,"print_u64"=>Ty::U64,_=>Ty::Bool,
+      "print"=>Ty::String,"print_i64"=>Ty::I64,"print_u64"=>Ty::U64,_=>Ty::Bool,
      };
      if arguments.len()!=1{
       self.diagnostics.push(err("ArgumentCount",format!("{name} expects one argument")));
      }
      for arg in arguments{
-      let actual=self.resolve(arg);
-      if actual!=expected{
+      let actual=self.resolve_expected(arg,Some(&expected));
+      if !compatible(&expected,&actual,arg){
        self.diagnostics.push(err("TypeMismatch",
         format!("{name} expects {expected:?}, got {actual:?}")));
       }
@@ -230,7 +935,7 @@ impl Context<'_>{
      }
      return Ty::Unit;
     }
-    let Some((params,return_ty))=self.functions.get(name) else{
+    let Some((params,return_ty))=self.functions.get(name).cloned().or_else(||ucellc_parser::value_builtins::signature(name).map(|(params,result)|(params.iter().map(Ty::from_ast).collect(),Ty::from_ast(&result)))) else{
      self.diagnostics.push(err("UnknownFunction",format!("unknown function: {name}")));
      return Ty::Other("<error>".into());
     };
@@ -251,7 +956,8 @@ impl Context<'_>{
    }
    Expr::Binary{operator,left,right}=>{
     if matches!(operator.as_str(),"="|"+="|"-="|"*="|"/="){
-     if !matches!(left.as_ref(),Expr::Variable(_)|Expr::Field{..}){
+     self.known.clear();
+     if !self.is_place(left){
       self.diagnostics.push(err("InvalidAssignment","assignment target is not a place"));
      }
      let lhs=self.resolve(left);
@@ -271,6 +977,13 @@ impl Context<'_>{
     let left_ty=self.resolve(left);let right_ty=self.resolve(right);
     match operator.as_str(){
      "+"|"-"|"*"|"/"|"%"=>{
+      if operator=="+"&&left_ty==Ty::String&&right_ty==Ty::String{
+       if self.restricted_aggregates{self.diagnostics.push(err("SequenceBackendUnsupported","String concatenation requires the synchronous heap-value profile"));}
+       if self.known_length(expr).is_some_and(|length|length>STRING_HEAP_LIMIT){
+        self.diagnostics.push(err("StringCapacity","String concatenation exceeds the 16 MiB heap resource limit"));
+       }
+       return Ty::String;
+      }
       if let Some(ty)=numeric_pair(&left_ty,&right_ty,left,right){ty}
       else{
        self.diagnostics.push(err("TypeMismatch",
@@ -279,6 +992,13 @@ impl Context<'_>{
       }
      }
      "=="|"!="=>{
+      if self.restricted_aggregates&&(left_ty==Ty::String||right_ty==Ty::String){
+       self.diagnostics.push(err("SequenceBackendUnsupported","String comparisons are only supported in synchronous non-Actor functions"));
+      }
+      if self.types.contains_aggregate(&left_ty)||self.types.contains_aggregate(&right_ty){
+       self.diagnostics.push(err("UnsupportedAggregateEquality",
+        "aggregate equality is not supported in the inline Copy profile"));
+      }
       if left_ty!=right_ty&&numeric_pair(&left_ty,&right_ty,left,right).is_none(){
        self.diagnostics.push(err("TypeMismatch","comparison requires compatible types"));
       }
@@ -304,16 +1024,23 @@ impl Context<'_>{
  fn stmt(&mut self,s:&Statement){
   match s{
    Statement::Let{name,ty,value}=>{
-    if let Some(ty)=ty{validate_type(ty,&mut self.diagnostics);}
+    if let Some(ty)=ty{
+     validate_type(ty,self.types,&mut self.diagnostics);
+     self.reject_restricted_aggregate(&Ty::from_ast(ty));
+    }
     let expected=ty.as_ref().map(Ty::from_ast);
     let actual=self.resolve_expected(value,expected.as_ref());
     let selected=expected.unwrap_or_else(||actual.clone());
+    if let Some(inferred)=&mut self.inferred_types{inferred.push(selected.to_ast());}
     if !compatible(&selected,&actual,value){
      self.diagnostics.push(err("TypeMismatch",format!("let {name}: {selected:?} cannot hold {actual:?}")));
     }
     if self.locals.insert(name.clone(),selected).is_some(){
      self.diagnostics.push(err("DuplicateBinding",format!("duplicate binding {name}")));
     }
+    let known=self.known_text(value).map(KnownValue::Text)
+     .or_else(||self.known_length(value).map(KnownValue::Length));
+    if let Some(known)=known{self.known.insert(name.clone(),known);}
    }
    Statement::Return(expr)=>{
     let result_type=self.return_ty.clone();
@@ -327,34 +1054,68 @@ impl Context<'_>{
    }
    Statement::Expr(expr)=>{self.resolve(expr);}
    Statement::Block(body)=>{
+    self.known.clear();
     let original=self.locals.clone();
     for s in body{self.stmt(s);}
     self.locals=original;
+    self.known.clear();
    }
    Statement::If{condition,then_body,else_body}=>{
     if self.resolve(condition)!=Ty::Bool{
      self.diagnostics.push(err("TypeMismatch","if condition must be bool"));
     }
     let original=self.locals.clone();
+    self.known.clear();
     for s in then_body{self.stmt(s);}
     self.locals=original.clone();
+    self.known.clear();
     for s in else_body{self.stmt(s);}
     self.locals=original;
+    self.known.clear();
    }
    Statement::While{condition,body}=>{
     if self.resolve(condition)!=Ty::Bool{
      self.diagnostics.push(err("TypeMismatch","while condition must be bool"));
     }
     let original=self.locals.clone();
+    self.known.clear();
     self.loop_depth+=1;
     for s in body{self.stmt(s);}
     self.loop_depth-=1;
     self.locals=original;
+    self.known.clear();
+   }
+   Statement::For{name,iterable,body}=>{
+    if self.restricted_aggregates{
+     self.diagnostics.push(err("ForBackendUnsupported","collection for loops require synchronous non-Actor functions"));
+    }
+    // The iterable is evaluated once into an independent snapshot;
+    // the loop variable has the actual element type, never a borrow.
+    let source=self.resolve(iterable);
+    let element=match source{
+     Ty::Array(element,_)|Ty::Slice(element)|Ty::Vec(element)=>*element,
+     _=>{
+      self.diagnostics.push(err("ForIterableType","for requires an Array, Slice or Vec; String and ranges are not iterable"));
+      Ty::Other("<error>".into())
+     }
+    };
+    let original=self.locals.clone();
+    self.known.clear();
+    if name!="_"{
+     if self.locals.contains_key(name){
+      self.diagnostics.push(err("DuplicateBinding",format!("for binding shadows existing local {name}")));
+     }else{self.locals.insert(name.clone(),element);}
+    }
+    self.loop_depth+=1;
+    for statement in body{self.stmt(statement);}
+    self.loop_depth-=1;
+    self.locals=original;
+    self.known.clear();
    }
    Statement::Break|Statement::Continue=>{
     if self.loop_depth==0{
      self.diagnostics.push(err("LoopControlOutsideLoop",
-      "break and continue are only permitted inside while loops"));
+      "break and continue are only permitted inside while or for loops"));
     }
    }
    Statement::Match{scrutinee,arms}=>{
@@ -383,12 +1144,16 @@ impl Context<'_>{
     let mut wildcard=false;
     let mut variants=HashSet::new();
     let original=self.locals.clone();
+    self.known.clear();
     for (index,arm) in arms.iter().enumerate(){
      self.locals=original.clone();
+     self.known.clear();
      let already_complete=match &scrutinee_ty{
       Ty::Bool=>bool_seen.len()==2,
       Ty::Option(_)=>variants.contains("Some")&&variants.contains("None"),
       Ty::Result(_,_)=>variants.contains("Ok")&&variants.contains("Err"),
+      Ty::Other(name)=>self.types.enum_variants(name).is_some_and(|all|
+       all.iter().all(|variant|variants.contains(&format!("{name}::{}",variant.name)))),
       _=>false,
      };
      if wildcard||already_complete{
@@ -436,6 +1201,9 @@ impl Context<'_>{
         (Ty::Option(_),"None")=>Some(None),
         (Ty::Result(t,_),"Ok")=>Some(Some((**t).clone())),
         (Ty::Result(_,e),"Err")=>Some(Some((**e).clone())),
+        (Ty::Other(owner),qualified)=>self.types.constructor(qualified)
+         .filter(|variant|variant.enum_name==owner)
+         .map(|variant|variant.payload.map(Ty::from_ast)),
         _=>None,
        };
        if let Some(payload)=payload{
@@ -467,10 +1235,13 @@ impl Context<'_>{
      }
      for stmt in &arm.body{self.stmt(stmt);}
      self.locals=original.clone();
+     self.known.clear();
     }
     let sum_complete=match &scrutinee_ty{
      Ty::Option(_)=>variants.contains("Some")&&variants.contains("None"),
      Ty::Result(_,_)=>variants.contains("Ok")&&variants.contains("Err"),
+     Ty::Other(name)=>self.types.enum_variants(name).is_some_and(|all|
+      all.iter().all(|variant|variants.contains(&format!("{name}::{}",variant.name)))),
      _=>false,
     };
     if !(wildcard||sum_complete||scrutinee_ty==Ty::Bool&&bool_seen.len()==2){
@@ -486,18 +1257,18 @@ impl Context<'_>{
 /// by the scalar and Actor frontends. A while loop never proves a
 /// return (its condition might be false), and a nonexhaustive integer
 /// match cannot prove a value even if all listed arms return.
-fn block_returns(body:&[Statement])->bool{
+fn block_returns(body:&[Statement],types:&AggregateTypes)->bool{
  for statement in body{
-  if statement_returns(statement){return true;}
+  if statement_returns(statement,types){return true;}
  }
  false
 }
-fn statement_returns(statement:&Statement)->bool{
+fn statement_returns(statement:&Statement,types:&AggregateTypes)->bool{
  match statement{
   Statement::Return(_)=>true,
-  Statement::Block(body)=>block_returns(body),
+  Statement::Block(body)=>block_returns(body,types),
   Statement::If{then_body,else_body,..}=>!else_body.is_empty()&&
-   block_returns(then_body)&&block_returns(else_body),
+   block_returns(then_body,types)&&block_returns(else_body,types),
   Statement::Match{arms,..}=>{
    let exhaustive=arms.iter().any(|arm|matches!(&arm.pattern,Pattern::Wildcard))||
     (arms.iter().any(|arm|matches!(&arm.pattern,Pattern::Bool(true)))&&
@@ -505,10 +1276,13 @@ fn statement_returns(statement:&Statement)->bool{
     (arms.iter().any(|arm|matches!(&arm.pattern,Pattern::Variant{name,..} if name=="Some"))&&
      arms.iter().any(|arm|matches!(&arm.pattern,Pattern::Variant{name,..} if name=="None")))||
     (arms.iter().any(|arm|matches!(&arm.pattern,Pattern::Variant{name,..} if name=="Ok"))&&
-     arms.iter().any(|arm|matches!(&arm.pattern,Pattern::Variant{name,..} if name=="Err")));
-   exhaustive&&!arms.is_empty()&&arms.iter().all(|arm|block_returns(&arm.body))
+     arms.iter().any(|arm|matches!(&arm.pattern,Pattern::Variant{name,..} if name=="Err")))||
+    types.enum_patterns_complete(arms.iter().filter_map(|arm|match &arm.pattern{
+     Pattern::Variant{name,..}=>Some(name.as_str()),_=>None,
+    }));
+   exhaustive&&!arms.is_empty()&&arms.iter().all(|arm|block_returns(&arm.body,types))
   }
-  Statement::Let{..}|Statement::Expr(_)|Statement::While{..}|
+  Statement::Let{..}|Statement::Expr(_)|Statement::While{..}|Statement::For{..}|
   Statement::Break|Statement::Continue=>false,
  }
 }
@@ -519,6 +1293,24 @@ fn has_try_expr(expr:&Expr)->bool{
   Expr::Group(inner)|Expr::Field{base:inner,..}=>has_try_expr(inner),
   Expr::Call{callee,arguments}=>has_try_expr(callee)||
    arguments.iter().any(has_try_expr),
+  Expr::Record{fields,..}=>fields.iter().any(|(_,value)|has_try_expr(value)),
+  Expr::Array(values)=>values.iter().any(has_try_expr),
+  Expr::MapLiteral(entries)=>entries.iter().any(|(key,value)|has_try_expr(key)||has_try_expr(value)),
+  Expr::BinaryLiteral(values)=>values.iter().any(has_try_expr),
+  Expr::Comprehension{output,qualifiers}=>{
+   let output=match output{
+    ComprehensionOutput::List(head)=>has_try_expr(head),
+    ComprehensionOutput::Map{key,value}=>has_try_expr(key)||has_try_expr(value),
+    ComprehensionOutput::Binary(bytes)=>bytes.iter().any(has_try_expr),
+   };
+   output||qualifiers.iter().any(|qualifier|match qualifier{
+    Qualifier::Generate{iterable,..}|Qualifier::MapGenerate{iterable,..}|Qualifier::BinaryGenerate{iterable,..}=>has_try_expr(iterable),
+    Qualifier::Filter(condition)=>has_try_expr(condition),
+   })
+  }
+  Expr::Index{base,index}=>has_try_expr(base)||has_try_expr(index),
+  Expr::Slice{base,start,end}=>has_try_expr(base)||start.as_deref().is_some_and(has_try_expr)||
+   end.as_deref().is_some_and(has_try_expr),
   _=>false,
  }
 }
@@ -531,6 +1323,7 @@ fn has_try_statements(body:&[Statement])->bool{
    has_try_statements(then_body)||has_try_statements(else_body),
   Statement::While{condition,body}=>has_try_expr(condition)||
    has_try_statements(body),
+  Statement::For{iterable,body,..}=>has_try_expr(iterable)||has_try_statements(body),
   Statement::Break|Statement::Continue=>false,
   Statement::Match{scrutinee,arms}=>has_try_expr(scrutinee)||
    arms.iter().any(|arm|has_try_statements(&arm.body)),
@@ -540,16 +1333,81 @@ fn is_sum_type(ty:&Type)->bool{
  matches!(ty.name.as_str(),"Option"|"Result")||
  ty.arguments.iter().any(is_sum_type)
 }
+fn has_aggregate_expr(expr:&Expr,types:&AggregateTypes,
+ functions:&HashMap<String,(Vec<Ty>,Ty)>
+)->bool{
+ match expr{
+  Expr::Record{..}|Expr::Array(_)|Expr::Slice{..}|Expr::MapLiteral(_)|Expr::BinaryLiteral(_)|Expr::Comprehension{..}=>true,
+  Expr::Index{base,index}=>has_aggregate_expr(base,types,functions)||has_aggregate_expr(index,types,functions),
+  Expr::Variable(name)=>types.constructor(name).is_some(),
+  Expr::Group(inner)|Expr::Field{base:inner,..}|Expr::Unary{operand:inner,..}=>
+   has_aggregate_expr(inner,types,functions),
+  Expr::Binary{left,right,..}=>has_aggregate_expr(left,types,functions)||
+   has_aggregate_expr(right,types,functions),
+  Expr::Call{callee,arguments}=>matches!(callee.as_ref(),Expr::Variable(name) if
+    is_vec_intrinsic(name)||is_string_mutation(name)||is_string_query(name)||is_collection_intrinsic(name)||
+    matches!(name.as_str(),"len"|"str_len"|"str_eq"|"str_concat"|"str_slice"|"str_clone"|"clone"))||
+   has_aggregate_expr(callee,types,functions)||
+   matches!(callee.as_ref(),Expr::Variable(name) if functions.get(name)
+    .is_some_and(|(_,result)|types.contains_aggregate(result)))||
+   arguments.iter().any(|arg|has_aggregate_expr(arg,types,functions)),
+  _=>false,
+ }
+}
+fn has_aggregate_statements(body:&[Statement],types:&AggregateTypes,
+ functions:&HashMap<String,(Vec<Ty>,Ty)>
+)->bool{
+ body.iter().any(|statement|match statement{
+  Statement::Let{ty,value,..}=>ty.as_ref().is_some_and(|ty|
+   types.contains_aggregate(&Ty::from_ast(ty)))||has_aggregate_expr(value,types,functions),
+  Statement::Expr(value)=>has_aggregate_expr(value,types,functions),
+  Statement::Return(value)=>value.as_ref().is_some_and(|expr|has_aggregate_expr(expr,types,functions)),
+  Statement::Block(body)=>has_aggregate_statements(body,types,functions),
+  Statement::If{condition,then_body,else_body}=>has_aggregate_expr(condition,types,functions)||
+   has_aggregate_statements(then_body,types,functions)||has_aggregate_statements(else_body,types,functions),
+  Statement::While{condition,body}=>has_aggregate_expr(condition,types,functions)||
+   has_aggregate_statements(body,types,functions),
+  // Iteration itself belongs to the collection-value profile, even if
+  // its source/body do not contain another explicit collection form.
+  Statement::For{..}=>true,
+  Statement::Match{scrutinee,arms}=>has_aggregate_expr(scrutinee,types,functions)||
+   arms.iter().any(|arm|has_aggregate_statements(&arm.body,types,functions)),
+  Statement::Break|Statement::Continue=>false,
+ })
+}
 fn check_fn(
  f:&Function, fields:&HashMap<String,Ty>,
- functions:&HashMap<String,(Vec<Ty>,Ty)>,in_actor:bool
+ functions:&HashMap<String,(Vec<Ty>,Ty)>,types:&AggregateTypes,in_actor:bool,native_entry:bool,managed_vm:bool
 )->Vec<Diagnostic>{
+ check_fn_locals(f,fields,functions,types,CheckMode{in_actor,native_entry,managed_vm},None)
+}
+enum LocalInference<'a>{Roots(&'a mut Vec<(usize,Type)>),All(&'a mut Vec<Type>)}
+struct CheckMode{in_actor:bool,native_entry:bool,managed_vm:bool}
+fn check_fn_locals(
+ f:&Function, fields:&HashMap<String,Ty>,
+ functions:&HashMap<String,(Vec<Ty>,Ty)>,types:&AggregateTypes,mode:CheckMode,
+ mut inferred:Option<LocalInference<'_>>
+)->Vec<Diagnostic>{
+ let CheckMode{in_actor,native_entry,managed_vm}=mode;
  let mut diagnostics=Vec::new();
+ let has_aggregate_signature=f.params.iter().any(|parameter|
+  types.contains_aggregate(&Ty::from_ast(&parameter.ty)))||
+  f.output.as_ref().is_some_and(|ty|types.contains_aggregate(&Ty::from_ast(ty)));
+ if (f.is_async||in_actor)&&!managed_vm&&(has_aggregate_signature||
+    has_aggregate_statements(&f.body,types,functions)){
+  diagnostics.push(err("AggregateBackendUnsupported",
+   "user-defined aggregates are only supported in synchronous non-Actor functions"));
+ }
+ if native_entry&&f.name=="main"&&f.output.as_ref().is_some_and(|ty|
+  matches!(Ty::from_ast(ty),Ty::Array(..)|Ty::Slice(_)|Ty::Vec(_)|Ty::Map(_,_)|Ty::Binary|Ty::String)||
+  matches!(Ty::from_ast(ty),Ty::Other(ref name) if types.contains(name))){
+  diagnostics.push(err("MainAggregateReturn","main cannot directly return an aggregate, array, slice or String"));
+ }
  // Native Actor continuations and async functions do not yet have
  // a tagged value frame ABI or rollback-safe ? early-return lowering.
  // Reject explicitly at HIR instead of accepting and silently
  // generating a scalar/old-frame continuation.
- if (f.is_async||in_actor)&&(
+ if (f.is_async||in_actor)&&!managed_vm&&(
   has_try_statements(&f.body)||
   f.output.as_ref().is_some_and(is_sum_type)||
   f.params.iter().any(|parameter|is_sum_type(&parameter.ty))
@@ -559,15 +1417,17 @@ fn check_fn(
  }
  let mut locals=HashMap::new();
  for param in &f.params{
-  validate_type(&param.ty,&mut diagnostics);
+  validate_type(&param.ty,types,&mut diagnostics);
   if locals.insert(param.name.clone(),Ty::from_ast(&param.ty)).is_some(){
    diagnostics.push(err("DuplicateParameter",format!("duplicate parameter {}",param.name)));
   }
  }
- if let Some(output)=&f.output{validate_type(output,&mut diagnostics);}
- let mut ctx=Context{locals,fields:fields.clone(),functions,diagnostics,
+ if let Some(output)=&f.output{validate_type(output,types,&mut diagnostics);}
+ let mut ctx=Context{locals,fields:fields.clone(),functions,types,diagnostics,
+  restricted_aggregates:(f.is_async||in_actor)&&!managed_vm,in_actor,
   return_ty:f.output.as_ref().map(Ty::from_ast).unwrap_or(Ty::Unit),
-  loop_depth:0};
+  loop_depth:0,known:HashMap::new(),
+  inferred_types:if matches!(&inferred,Some(LocalInference::All(_))){Some(Vec::new())}else{None}};
  // The final expression of a value-returning function is an implicit
  // return, so it is checked against the declared return type instead
  // of being resolved without context. Without this, `None` and `Some`
@@ -586,6 +1446,9 @@ fn check_fn(
    }
   }
   ctx.stmt(stmt);
+  if let (Some(LocalInference::Roots(inferred)),Statement::Let{name,ty:None,..})=(inferred.as_mut(),stmt){
+   if let Some(ty)=ctx.locals.get(name){inferred.push((index,ty.to_ast()));}
+  }
  }
  // A non-unit function must return on EVERY reachable control-flow
  // path. Previously a branch-only return could fall through the
@@ -594,15 +1457,25 @@ fn check_fn(
  // as a return path here; its type is enforced during MIR lowering.
  let tail_returns=matches!(f.body.last(),Some(Statement::Expr(_)));
  if f.output.is_some()&&ctx.return_ty!=Ty::Unit&&
-    !block_returns(&f.body)&&!tail_returns{
+    !block_returns(&f.body,types)&&!tail_returns{
   ctx.diagnostics.push(err("MissingReturn",format!(
    "function {} can fall through without returning {:?}",f.name,ctx.return_ty
   )));
  }
+ if let Some(LocalInference::All(inferred))=inferred{*inferred=ctx.inferred_types.take().unwrap_or_default();}
  ctx.diagnostics
 }
-fn check_actor(actor:&Actor,funcs:&HashMap<String,(Vec<Ty>,Ty)>)->Vec<Diagnostic>{
+fn check_actor(actor:&Actor,funcs:&HashMap<String,(Vec<Ty>,Ty)>,types:&AggregateTypes,actor_vm:bool)->Vec<Diagnostic>{
  let mut errs=Vec::new();let mut fields=HashMap::new();
+ if actor_vm&&(!actor.params.is_empty()||!actor.upgrades.is_empty()){
+  errs.push(err("ActorVmProfileUnsupported","Actor VM constructor parameters and source upgrade blocks are not supported"));
+ }
+ for parameter in &actor.params{
+  validate_type(&parameter.ty,types,&mut errs);
+  if !actor_vm&&types.contains_aggregate(&Ty::from_ast(&parameter.ty)){
+   errs.push(err("AggregateBackendUnsupported","Actor constructor parameters cannot contain user-defined aggregates"));
+  }
+ }
  let mut field_ids=HashSet::new();
  for field in &actor.state{
   if let Some(id)=field.id{
@@ -611,16 +1484,25 @@ fn check_actor(actor:&Actor,funcs:&HashMap<String,(Vec<Ty>,Ty)>)->Vec<Diagnostic
      format!("zero or duplicate state field ID {id}")));
    }
   }
-  validate_type(&field.ty,&mut errs);
+  validate_type(&field.ty,types,&mut errs);
   let ty=Ty::from_ast(&field.ty);
+  if !actor_vm&&types.contains_aggregate(&ty){
+   errs.push(err("AggregateBackendUnsupported","Actor state cannot contain user-defined aggregates"));
+  }
   if fields.insert(field.name.clone(),ty.clone()).is_some(){
    errs.push(err("DuplicateField",format!("duplicate field {}",field.name)));
   }
-  let literal_ty=match &field.initial{
+  let literal_ty=if actor_vm{
+   let mut initial=Context{locals:HashMap::new(),fields:HashMap::new(),functions:funcs,types,
+    diagnostics:Vec::new(),restricted_aggregates:false,in_actor:false,return_ty:Ty::Unit,
+    loop_depth:0,known:HashMap::new(),inferred_types:None};
+   let actual=initial.resolve_expected(&field.initial,Some(&ty));
+   errs.extend(initial.diagnostics);actual
+  }else{match &field.initial{
    Expr::Integer(_)=>Ty::I64,Expr::UnsignedInteger(_)=>Ty::U64,
    Expr::Boolean(_)=>Ty::Bool,
    Expr::String(_)=>Ty::String,_=>Ty::Other("<expression>".into()),
-  };
+  }};
   if !compatible(&ty,&literal_ty,&field.initial){
    errs.push(err("TypeMismatch",format!("invalid initializer for {}",field.name)));
   }
@@ -633,10 +1515,16 @@ fn check_actor(actor:&Actor,funcs:&HashMap<String,(Vec<Ty>,Ty)>)->Vec<Diagnostic
      format!("zero or duplicate handler message ID {id}")));
    }
   }
-  errs.extend(check_fn(handler,&fields,funcs,true));
+  if actor_vm&&handler.is_async{
+   errs.push(err("ActorVmAsyncUnsupported","Owned Actor VM handlers must be synchronous; async uses a separate frame profile"));
+  }
+  errs.extend(check_fn(handler,&fields,funcs,types,true,!actor_vm,actor_vm&&!handler.is_async));
  }
  let mut edges=HashSet::new();
  for upgrade in &actor.upgrades{
+  if has_aggregate_statements(&upgrade.body,types,funcs){
+   errs.push(err("AggregateBackendUnsupported","Actor upgrades cannot contain user-defined aggregates"));
+  }
   if upgrade.from==0||upgrade.from>=upgrade.to||
      !edges.insert((upgrade.from,upgrade.to))||
      actor.state_version.is_some_and(|version|upgrade.to>version){
@@ -646,8 +1534,183 @@ fn check_actor(actor:&Actor,funcs:&HashMap<String,(Vec<Ty>,Ty)>)->Vec<Diagnostic
  }
  errs
 }
-pub fn check(program:&Program)->Vec<Diagnostic>{
- let mut errors=Vec::new();let mut functions=HashMap::new();let mut names=HashSet::new();
+/// Infer a concrete, parameterless snippet's final expression before its
+/// normal full semantic check. Call after generic specialization. This is
+/// the same Context used for ordinary functions, not a second type system.
+pub fn infer_tail(program:&Program,name:&str)->Result<Option<Type>,Vec<Diagnostic>>{
+ infer_tail_profile(program,name,false)
+}
+/// Infer a parameterless snippet using the same Context while permitting
+/// its async declaration; full Owned async validation follows separately.
+pub fn infer_async_tail(program:&Program,name:&str)->Result<Option<Type>,Vec<Diagnostic>>{
+ infer_tail_profile(program,name,true)
+}
+/// Annotate root-scope lets in a concrete ordinary async function using the
+/// same checking context and declared return type as normal HIR validation.
+/// Nested scopes remain unchanged; they cannot become carried frame locals.
+/// Link and specialize first, and inject any host/builtin signatures. Full
+/// program, effect and ownership validation is still required by the caller.
+pub fn infer_async_locals(program:&Program,name:&str)->Result<Function,Vec<Diagnostic>>{
+ infer_async_function(program,name,false)
+}
+/// Annotate lets in every lexical scope for structured async control flow.
+/// Types are recorded by the normal scoped checker in source traversal order.
+pub fn infer_async_body(program:&Program,name:&str)->Result<Function,Vec<Diagnostic>>{
+ infer_async_function(program,name,true)
+}
+fn infer_async_function(program:&Program,name:&str,all:bool)->Result<Function,Vec<Diagnostic>>{
+ if !program.imports.is_empty(){
+  return Err(vec![err("UnlinkedImports","link async imports before inferring locals")]);
+ }
+ let (types,mut errors)=AggregateTypes::build(program);
+ let mut functions=HashMap::new();
+ for item in &program.items{
+  if let Item::Function(function)=item{
+   if functions.insert(function.name.clone(),(function.params.iter().map(|p|Ty::from_ast(&p.ty)).collect(),
+    function.output.as_ref().map(Ty::from_ast).unwrap_or(Ty::Unit))).is_some(){
+    errors.push(err("DuplicateItem",format!("duplicate function {}",function.name)));
+   }
+  }
+ }
+ if !errors.is_empty(){return Err(errors);}
+ let Some(function)=program.items.iter().find_map(|item|match item{
+  Item::Function(function) if function.name==name=>Some(function),_=>None,
+ })else{return Err(vec![err("AsyncEntry","unknown async function")]);};
+ if !function.is_async||!function.type_params.is_empty(){
+  return Err(vec![err("AsyncEntry","async local inference requires a concrete async function")]);
+ }
+ let mut inferred=Vec::new();
+ let mut all_types=Vec::new();
+ let collector=if all{LocalInference::All(&mut all_types)}else{LocalInference::Roots(&mut inferred)};
+ let diagnostics=check_fn_locals(function,&HashMap::new(),&functions,&types,
+  CheckMode{in_actor:false,native_entry:false,managed_vm:true},Some(collector));
+ if !diagnostics.is_empty(){return Err(diagnostics);}
+ let mut function=function.clone();
+ fn annotate(body:&mut [Statement],types:&mut impl Iterator<Item=Type>){
+  for statement in body{
+   match statement{
+    Statement::Let{ty,..}=>{let inferred=types.next().expect("checked local traversal");if ty.is_none(){*ty=Some(inferred);}},
+    Statement::Block(body)|Statement::While{body,..}|Statement::For{body,..}=>annotate(body,types),
+    Statement::If{then_body,else_body,..}=>{annotate(then_body,types);annotate(else_body,types);},
+    Statement::Match{arms,..}=>for arm in arms{annotate(&mut arm.body,types);},
+    _=>{},
+   }
+  }
+ }
+ if all{annotate(&mut function.body,&mut all_types.into_iter());}
+ for (index,ty) in inferred{
+  if let Statement::Let{ty:annotation,..}=&mut function.body[index]{*annotation=Some(ty);}
+ }
+ Ok(function)
+}
+/// Infer one concrete synchronous Shell entry and its final root-scope
+/// bindings. Existing session values are ordinary typed parameters; new
+/// root-level lets follow them in declaration order. Nested scopes do not
+/// escape. A trailing assignment is a unit statement, not a returned value.
+/// Call after specialization, then run the full semantic/effect/
+/// ownership checks with the inferred output before executing or committing
+/// bindings. This helper does not validate moves or waive duplicate bindings.
+pub fn infer_shell(program:&Program,name:&str)->Result<(Option<Type>,Vec<Parameter>),Vec<Diagnostic>>{
+ infer_shell_profile(program,name,false)
+}
+/// Infer an async Shell entry with typed session parameters and retained root
+/// bindings. Inject standard-library signatures before this call; complete
+/// Owned async type/effect/ownership checks must follow output inference.
+pub fn infer_async_shell(program:&Program,name:&str)->Result<(Option<Type>,Vec<Parameter>),Vec<Diagnostic>>{
+ infer_shell_profile(program,name,true)
+}
+fn infer_shell_profile(program:&Program,name:&str,allow_async:bool)->Result<(Option<Type>,Vec<Parameter>),Vec<Diagnostic>>{
+ let (types,errors)=AggregateTypes::build(program);
+ if !errors.is_empty(){return Err(errors);}
+ let Some(function)=program.items.iter().find_map(|item|match item{
+  Item::Function(function) if function.name==name=>Some(function),_=>None,
+ })else{return Err(vec![err("EvalEntry","unknown Shell entry")]);};
+ if !function.type_params.is_empty()||function.is_async&&!allow_async{
+  return Err(vec![err("EvalEntry",if allow_async{"Shell entry must be concrete"}else{"Shell entry must be concrete and synchronous"})]);
+ }
+ let functions=program.items.iter().filter_map(|item|match item{
+  Item::Function(f)=>Some((f.name.clone(),(f.params.iter().map(|p|Ty::from_ast(&p.ty)).collect(),
+   f.output.as_ref().map(Ty::from_ast).unwrap_or(Ty::Unit)))),_=>None,
+ }).collect();
+ let mut context=Context{locals:HashMap::new(),fields:HashMap::new(),functions:&functions,
+  types:&types,restricted_aggregates:false,in_actor:false,diagnostics:Vec::new(),
+  return_ty:Ty::Unit,loop_depth:0,known:HashMap::new(),inferred_types:None};
+ let mut ordered=Vec::new();let mut seen=HashSet::new();
+ for parameter in &function.params{
+  context.locals.insert(parameter.name.clone(),Ty::from_ast(&parameter.ty));
+  if seen.insert(parameter.name.clone()){ordered.push(parameter.name.clone());}
+ }
+ let tail=function.body.last().and_then(|statement|match statement{
+  Statement::Expr(expr)|Statement::Return(Some(expr))=>Some(expr),_=>None,
+ });
+ let prefix=if tail.is_some(){function.body.len().saturating_sub(1)}else{function.body.len()};
+ for statement in &function.body[..prefix]{
+  context.stmt(statement);
+  if let Statement::Let{name,..}=statement{
+   if seen.insert(name.clone()){ordered.push(name.clone());}
+  }
+ }
+ // As with infer_tail, the return context is not known until inference
+ // finishes. Full checking must revisit the original body, including all
+ // parameter and prefix diagnostics, before synthesizing a state return.
+ context.diagnostics.clear();
+ fn assignment(expr:&Expr)->bool{match expr{
+  Expr::Group(inner)=>assignment(inner),
+  Expr::Binary{operator,..}=>matches!(operator.as_str(),"="|"+="|"-="|"*="|"/="),
+  _=>false,
+ }}
+ let result=match function.body.last(){
+  Some(statement @ Statement::Expr(expr)) if assignment(expr)=>{context.stmt(statement);Ty::Unit},
+  _=>tail.map(|expr|context.resolve(expr)).unwrap_or(Ty::Unit),
+ };
+ if !context.diagnostics.is_empty(){return Err(context.diagnostics);}
+ let bindings=ordered.into_iter().filter_map(|name|context.locals.get(&name)
+  .map(|ty|Parameter{name,ty:ty.to_ast()})).collect();
+ Ok((if result==Ty::Unit{None}else{Some(result.to_ast())},bindings))
+}
+fn infer_tail_profile(program:&Program,name:&str,allow_async:bool)->Result<Option<Type>,Vec<Diagnostic>>{
+ let (types,errors)=AggregateTypes::build(program);
+ if !errors.is_empty(){return Err(errors);}
+ let Some(function)=program.items.iter().find_map(|item|match item{
+  Item::Function(function) if function.name==name=>Some(function),_=>None,
+ })else{return Err(vec![err("EvalEntry","unknown snippet entry")]);};
+ if !function.params.is_empty()||!function.type_params.is_empty()||function.is_async&&!allow_async{
+  return Err(vec![err("EvalEntry","snippet entry must be concrete, synchronous and parameterless")]);
+ }
+ let functions=program.items.iter().filter_map(|item|match item{
+  Item::Function(f)=>Some((f.name.clone(),(f.params.iter().map(|p|Ty::from_ast(&p.ty)).collect(),
+   f.output.as_ref().map(Ty::from_ast).unwrap_or(Ty::Unit)))),_=>None,
+ }).collect();
+ let mut context=Context{locals:HashMap::new(),fields:HashMap::new(),functions:&functions,
+  types:&types,restricted_aggregates:false,in_actor:false,diagnostics:Vec::new(),
+  return_ty:Ty::Unit,loop_depth:0,known:HashMap::new(),inferred_types:None};
+ let tail=function.body.last().and_then(|statement|match statement{
+  Statement::Expr(expr)|Statement::Return(Some(expr))=>Some(expr),_=>None,
+ });
+ let prefix=if tail.is_some(){function.body.len().saturating_sub(1)}else{function.body.len()};
+ for statement in &function.body[..prefix]{context.stmt(statement);}
+ // Prefix checking builds the lexical environment, but its return context
+ // is not known yet. Full check_dynamic runs again with the inferred result
+ // and reports ALL prefix diagnostics, including invalid early returns.
+ context.diagnostics.clear();
+ let result=tail.map(|expr|context.resolve(expr)).unwrap_or(Ty::Unit);
+ if !context.diagnostics.is_empty(){return Err(context.diagnostics);}
+ Ok(if result==Ty::Unit{None}else{Some(result.to_ast())})
+}
+pub fn check(program:&Program)->Vec<Diagnostic>{check_profile(program,true,false,false)}
+/// The dynamic entry returns a typed value rather than a C process status.
+/// All ordinary type/effect/ownership and Actor/async restrictions remain.
+pub fn check_dynamic(program:&Program)->Vec<Diagnostic>{check_profile(program,false,false,false)}
+/// Rich synchronous Actor values for the managed MIR interpreter only.
+/// Native Actor and async entry points keep their previous restrictions.
+pub fn check_actor_vm(program:&Program)->Vec<Diagnostic>{check_profile(program,false,true,false)}
+/// Rich ordinary async values for the explicitly managed async interpreter.
+/// Actor handlers keep their existing native/async restrictions.
+pub fn check_owned_async_vm(program:&Program)->Vec<Diagnostic>{check_profile(program,false,false,true)}
+fn check_profile(program:&Program,native_entry:bool,actor_vm:bool,owned_async_vm:bool)->Vec<Diagnostic>{
+ let (types,mut errors)=AggregateTypes::build(program);
+ let mut functions=HashMap::new();let mut names=HashSet::new();
+ for name in ucellc_parser::value_builtins::NAMES{let(params,result)=ucellc_parser::value_builtins::signature(name).unwrap();functions.insert((*name).to_owned(),(params.iter().map(Ty::from_ast).collect(),Ty::from_ast(&result)));names.insert((*name).to_owned());}
  if !program.imports.is_empty(){
   errors.push(err("UnlinkedImports",
    "module imports must be resolved with the project linker before HIR"));
@@ -663,6 +1726,11 @@ pub fn check(program:&Program)->Vec<Diagnostic>{
      "{} is a reserved tagged variant constructor",f.name
     )));
    }
+   if is_vec_intrinsic(&f.name)||is_string_mutation(&f.name)||is_string_query(&f.name)||is_collection_intrinsic(&f.name)||
+    matches!(f.name.as_str(),"len"|"str_len"|"str_eq"|"str_concat"|"str_slice"|"str_clone"|"clone"|
+    "print"|"print_i64"|"print_u64"|"print_bool"|"assert"){
+    errors.push(err("ReservedIntrinsic",format!("{} is a reserved intrinsic",f.name)));
+   }
    functions.insert(f.name.clone(),(f.params.iter().map(|p|Ty::from_ast(&p.ty)).collect(),
     f.output.as_ref().map(Ty::from_ast).unwrap_or(Ty::Unit)));
   }
@@ -675,10 +1743,10 @@ pub fn check(program:&Program)->Vec<Diagnostic>{
       "function {} must be specialized before HIR type checking",f.name
      )));
     }else{
-     errors.extend(check_fn(f,&HashMap::new(),&functions,false));
+     errors.extend(check_fn(f,&HashMap::new(),&functions,&types,false,native_entry,owned_async_vm&&f.is_async));
     }
    },
-   Item::Actor(actor)=>errors.extend(check_actor(actor,&functions)),
+   Item::Actor(actor)=>errors.extend(check_actor(actor,&functions,&types,actor_vm)),
   }
  }
  errors
@@ -687,6 +1755,288 @@ pub fn check(program:&Program)->Vec<Diagnostic>{
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn arrays_snapshot_slices_and_nested_field_index_assignments_are_typed(){
+  let source=r#"
+   struct Point{x:i64}
+   struct Grid{rows:[[Point;2];2],flags:[bool]}
+   fn edit(mutator:Grid)->i64{
+    mutator.rows[1][0].x += 4;
+    mutator.flags[0]=false;
+    return mutator.rows[1][0].x;
+   }
+   fn count(values:[i64])->u64{return len(values);}
+   fn run()->u64{
+    let values=[1,2,3];
+    values[1]+=2;
+    let part=values[1..];
+    part[0]=9;
+    let nested:[[i64;2];2]=[[1,2],[3,4]];
+    nested[1][0]=7;
+    let empty:[i64;0]=[];
+    let sums:[Option<i64>;2]=[Some(1),None];
+    return len(empty)+len(sums)+count(part);
+   }
+  "#;
+  let errors=check(&parse(source).unwrap());
+  assert!(errors.is_empty(),"{errors:?}");
+ }
+ #[test]
+ fn arrays_need_copy_elements_homogeneous_types_and_empty_context(){
+  for (body,code) in [
+   ("let a=[];","ArrayContext"),
+   ("let a:[i64;2]=[1];","ArrayLengthMismatch"),
+   ("let a=[1,true];","TypeMismatch"),
+   ("let a=[\"x\"];","SequenceLayout"),
+   ("let a:[String;1]=[\"x\"];","InvalidAggregateType"),
+   ("let a:[[i64;0];1]=[[]];","InvalidAggregateType"),
+   ("let a:[i64]=[1,2];","TypeMismatch"),
+  ]{
+   let source=format!("fn f(){{{body}}}");
+   let errors=check(&parse(&source).unwrap());
+   assert!(errors.iter().any(|e|e.code==code),"{source}: {errors:?}");
+  }
+  assert!(check(&parse("fn f(a:[[i64;2];17]){}").unwrap()).iter().any(|e|e.code=="InvalidAggregateType"));
+ }
+ #[test]
+ fn constant_indices_and_ranges_reject_bounds_types_and_invalid_utf8_boundaries(){
+  for (body,code) in [
+   ("let a=[1,2];let x=a[-1];","IndexOutOfBounds"),
+   ("let a=[1,2];let x=a[2];","IndexOutOfBounds"),
+   ("let a=[1,2];let x=a[true];","IndexType"),
+   ("let a=[1,2];let x=a[0..3];","IndexOutOfBounds"),
+   ("let a=[1,2];let x=a[2..1];","InvalidSliceRange"),
+   ("let a:[i64;0]=[];let x=a[0];","IndexOutOfBounds"),
+   ("let a=[1,2];let s=a[0..1];let x=s[1];","IndexOutOfBounds"),
+   ("let s=\"你好\";let x=s[0];","StringIndexUnsupported"),
+   ("let s=\"你好\";let x=s[1..3];","StringBoundary"),
+   ("let s=\"你好\";let x=str_slice(s,0,4);","StringBoundary"),
+   ("let x=str_slice(\"x\",-1,1);","IndexOutOfBounds"),
+  ]{
+   let source=format!("fn f(){{{body}}}");
+   let errors=check(&parse(&source).unwrap());
+   assert!(errors.iter().any(|e|e.code==code),"{source}: {errors:?}");
+  }
+  let valid=r#"fn f(index:u64){let a=[1,2];let x=a[index];let text="你好";let first=text[..3];let tail=str_slice(text,3,6);}"#;
+  assert!(check(&parse(valid).unwrap()).is_empty());
+ }
+ #[test]
+ fn strings_and_sequence_intrinsics_have_exact_argument_and_result_types(){
+  let good=r#"
+   fn text()->String{
+    let source="你好";
+    let length:u64=len(source)+str_len(source);
+    let equal:bool=str_eq(source,"你好")&&(source=="你好")&&(source!="other");
+    let result:String=str_concat(source,str_slice(source,0,3));
+    print(result);
+    return result;
+   }
+  "#;
+  assert!(check(&parse(good).unwrap()).is_empty());
+  for body in ["len(1);","str_len(true);","str_eq(\"x\");",
+   "str_eq(\"x\",1);","str_concat(\"x\",false);","str_slice(\"x\",true,1);",
+   "str_slice(\"x\",0);","len(\"x\",\"y\");"]{
+   assert!(!check(&parse(&format!("fn f(){{{body}}}")).unwrap()).is_empty(),"{body}");
+  }
+  for name in ["len","str_len","str_eq","str_concat","str_slice","print","print_i64"]{
+   let source=format!("fn {name}(){{}}");
+   assert!(check(&parse(&source).unwrap()).iter().any(|e|e.code=="ReservedIntrinsic"));
+  }
+ }
+ #[test]
+ fn heap_strings_accept_utf8_values_beyond_the_former_inline_limit(){
+  let formerly_at_limit="你".repeat(80);
+  assert!(check(&parse(&format!("fn f(){{let s=\"{formerly_at_limit}\";}}")).unwrap()).is_empty());
+  let formerly_over_limit="你".repeat(81);
+  assert!(check(&parse(&format!("fn f(){{let s=\"{formerly_over_limit}\";}}")).unwrap()).is_empty());
+  let source=format!("fn f(){{let s=\"{formerly_at_limit}\";let extra=str_concat(s,\"x\");}}");
+  assert!(check(&parse(&source).unwrap()).is_empty());
+ }
+ #[test]
+ fn sequence_layouts_keep_snapshot_headers_and_element_storage_bounded(){
+  let program=parse("struct Flags{values:[bool]} struct Data{values:[i64;32]}").unwrap();
+  let (types,errors)=AggregateTypes::build(&program);
+  assert!(errors.is_empty(),"{errors:?}");
+  let ty=|source:&str|{
+   let p=parse(&format!("fn f(value:{source}){{}}")).unwrap();
+   let Item::Function(f)=&p.items[0] else{panic!()};f.params[0].ty.clone()
+  };
+  assert_eq!(types.copy_layout(&ty("[i64]")).unwrap().size,264);
+  assert_eq!(types.copy_layout(&ty("[bool]")).unwrap().size,40);
+  assert_eq!(types.copy_layout(&ty("[i64;0]")).unwrap().size,0);
+  assert!(types.copy_layout(&ty("[[i64;0]]")).is_none());
+  assert!(types.copy_layout(&ty("[[i64];1]")).is_none());
+  assert!(check(&parse("struct TooLarge{values:[i64]}").unwrap()).iter().any(|e|e.code=="AggregateSize"));
+  assert!(check(&parse("struct Owned{values:[String]}").unwrap()).iter().any(|e|e.code=="NonCopySequenceElement"));
+  assert!(check(&parse("struct Owned{values:Vec<String>}").unwrap()).is_empty());
+ }
+ #[test]
+ fn sequence_profiles_reject_actor_async_and_direct_main_returns(){
+  for source in [
+   "async fn f(a:[i64;2]){}",
+   "async fn f(){let a=[1,2];}",
+   "async fn f(s:String){let n=str_len(s);}",
+   "actor A{state{} on @id(1) F(a:[bool]){}}",
+   "actor A{state{@id(1) a:[i64;1]=[1]}}",
+   "fn main()->[i64;1]{return [1];}",
+   "fn main()->[bool]{let a=[true];return a[..];}",
+   "fn main()->String{return \"text\";}",
+  ]{
+   let errors=check(&parse(source).unwrap());
+   assert!(errors.iter().any(|e|matches!(e.code,"AggregateBackendUnsupported"|"SequenceBackendUnsupported"|"MainAggregateReturn")),"{source}: {errors:?}");
+  }
+ }
+ #[test]
+ fn assignments_and_branches_invalidate_static_slice_length_facts(){
+  let source=r#"
+   fn f(flag:bool){
+    let a=[1,2,3];let s=a[..1];s=a[..];let x=s[2];
+    let text="x";text="long";let part=text[0..4];
+    let t=a[..1];if flag{t=a[..];}let value=t[2];
+   }
+  "#;
+  let errors=check(&parse(source).unwrap());
+  assert!(errors.is_empty(),"{errors:?}");
+ }
+ #[test]
+ fn inline_structs_enums_and_nested_sums_keep_nominal_field_types(){
+  let source=r#"
+   struct Point { x:i64, active:bool }
+   struct Packet { point:Point, count:Option<Result<u64,bool>> }
+   enum Choice { Empty, Value(Packet), Failed(bool) }
+   fn forward(value:Choice)->Choice { return value; }
+   fn run()->u64 {
+    let point=Point { active:true, x:4 };
+    point.x += 1;
+    let packet=Packet { point:point, count:Some(Ok(9)) };
+    packet.point.x = 7;
+    let selected=forward(Choice::Value(packet));
+    match selected {
+     Choice::Empty => { return 0; },
+     Choice::Value(value) => {
+      match value.count {
+       Some(sum) => { match sum { Ok(n) => { return n; }, Err(e) => { return 1; } } },
+       None => { return 2; }
+      }
+     },
+     Choice::Failed(reason) => { return 3; }
+    }
+   }
+  "#;
+  let errors=check(&parse(source).unwrap());
+  assert!(errors.is_empty(),"{errors:?}");
+  assert!(check(&parse("struct P{x:i64} fn f(state:P)->i64{return state.x;}").unwrap()).is_empty());
+ }
+ #[test]
+ fn struct_initializers_access_and_assignment_reject_invalid_fields(){
+  for (body,code) in [
+   ("let p=Point{x:1};","MissingField"),
+   ("let p=Point{x:1,enabled:true,other:2};","UnknownField"),
+   ("let p=Point{x:true,enabled:true};","TypeMismatch"),
+   ("let p=Point{x:1,enabled:true};p.missing=2;","UnknownField"),
+   ("let p=Point{x:1,enabled:true};p.enabled=2;","TypeMismatch"),
+   ("Point{x:1,enabled:true}.x=2;","InvalidAssignment"),
+   ("let p=Missing{x:1};","UnknownStruct"),
+  ]{
+   let source=format!("struct Point{{x:i64,enabled:bool}} fn f(){{{body}}}");
+   let errors=check(&parse(&source).unwrap());
+   assert!(errors.iter().any(|e|e.code==code),"{source}: {errors:?}");
+  }
+  // Exercise semantic duplicate checks even for a programmatically built AST.
+  let mut program=parse("struct Point{x:i64} fn f(){let p=Point{x:1};}").unwrap();
+  let Item::Function(f)=&mut program.items[0] else{panic!()};
+  let Statement::Let{value:Expr::Record{fields,..},..}=&mut f.body[0] else{panic!()};
+  fields.push(fields[0].clone());
+  assert!(check(&program).iter().any(|e|e.code=="DuplicateField"));
+ }
+ #[test]
+ fn declared_aggregate_names_are_nominal_and_unknown_types_are_rejected(){
+  for source in [
+   "struct A{x:i64} struct B{x:i64} fn f(value:A)->B{return value;}",
+   "fn f(value:Missing){}",
+   "fn f()->Missing{return 1;}",
+   "fn f(){let value:Missing=1;}",
+   "struct A{x:i64} fn f(value:A<i64>){}",
+  ]{
+   let errors=check(&parse(source).unwrap());
+   assert!(!errors.is_empty(),"invalid nominal type admitted: {source}");
+  }
+ }
+ #[test]
+ fn enum_constructor_and_match_validation_is_exhaustive(){
+  for (body,code) in [
+   ("let c=Choice::Value;","VariantArity"),
+   ("let c=Choice::Value();","VariantArity"),
+   ("let c=Choice::Empty(1);","VariantArity"),
+   ("let c=Choice::Value(true);","TypeMismatch"),
+   ("let c=Choice::Missing;","UnknownVariant"),
+   ("let c=Choice::Missing(1);","UnknownVariant"),
+   ("match c{Choice::Empty=>{},}","NonExhaustiveMatch"),
+   ("match c{Choice::Empty=>{},Choice::Value(n)=>{},Choice::Value(m)=>{},}","UnreachablePattern"),
+   ("match c{Other::Value(n)=>{},_=>{},}","PatternTypeMismatch"),
+   ("match c{Choice::Value=>{},Choice::Empty=>{},}","PatternTypeMismatch"),
+   ("match c{Choice::Empty(n)=>{},Choice::Value(v)=>{},}","PatternTypeMismatch"),
+  ]{
+   let source=format!("enum Choice{{Empty,Value(i64)}} enum Other{{Value(i64)}} fn f(c:Choice){{{body}}}");
+   let errors=check(&parse(&source).unwrap());
+   assert!(errors.iter().any(|e|e.code==code),"{source}: {errors:?}");
+  }
+  let valid=parse("enum E{Empty,Value(i64)} fn f(e:E)->i64{match e{E::Empty=>{return 0;},E::Value(n)=>{return n;}}}").unwrap();
+  assert!(check(&valid).is_empty());
+ }
+ #[test]
+ fn aggregate_declarations_accept_owned_and_reject_invalid_payloads(){
+  for source in ["struct A{x:String}","enum A{Value(Result<i64,String>)}"]{
+   assert!(check(&parse(source).unwrap()).is_empty(),"{source}");
+  }
+  for (source,code) in [
+   ("struct A{x:unit}","UnsupportedAggregateField"),
+   ("struct A{x:Missing}","UnknownType"),
+   ("struct A{x:A}","RecursiveAggregate"),
+   ("struct A{x:B} enum B{Value(Option<A>)}","RecursiveAggregate"),
+   ("struct A{x:i64<bool>}","TypeArity"),
+  ]{
+   let errors=check(&parse(source).unwrap());
+   assert!(errors.iter().any(|e|e.code==code),"{source}: {errors:?}");
+  }
+ }
+ #[test]
+ fn aggregate_layout_limits_include_transitive_fields_and_sum_wrappers(){
+  let fields=|count:usize|(0..count).map(|i|format!("f{i}:i64")).collect::<Vec<_>>().join(",");
+  let valid=parse(&format!("struct Fits{{{}}}",fields(32))).unwrap();
+  let (types,errors)=AggregateTypes::build(&valid);
+  assert!(errors.is_empty(),"{errors:?}");
+  assert_eq!(types.layout("Fits").unwrap().size,256);
+  let oversized=parse(&format!("struct Large{{{}}}",fields(33))).unwrap();
+  assert!(check(&oversized).iter().any(|e|e.code=="AggregateSize"));
+  let wrapped=parse(&format!("struct Fits{{{}}} fn f(x:Option<Fits>){{}}",fields(32))).unwrap();
+  // A built-in sum may add its tag to a 256-byte Copy payload.
+  assert!(check(&wrapped).is_empty());
+  let mut source=String::from("struct N0{x:i64}");
+  for i in 1..16{source.push_str(&format!("struct N{i}{{x:N{}}}",i-1));}
+  assert!(check(&parse(&source).unwrap()).is_empty());
+  source.push_str("struct N16{x:N15}");
+  assert!(check(&parse(&source).unwrap()).iter().any(|e|e.code=="AggregateDepth"));
+ }
+ #[test]
+ fn aggregate_async_actor_equality_and_direct_main_returns_fail_explicitly(){
+  for (body,code) in [
+   ("async fn f(p:P){}","AggregateBackendUnsupported"),
+   ("async fn f(){let p=P{x:1};}","AggregateBackendUnsupported"),
+   ("actor A(p:P){state{}}","AggregateBackendUnsupported"),
+   ("actor A{state{@id(1) p:P=P{x:1}}}","AggregateBackendUnsupported"),
+   ("actor A{state{} on @id(1) F(p:P){}}","AggregateBackendUnsupported"),
+   ("actor A{state{} upgrade from 1 to 2(old:V1){let p=P{x:1};return old;}}","AggregateBackendUnsupported"),
+   ("fn f(p:P,q:P)->bool{return p==q;}","UnsupportedAggregateEquality"),
+   ("fn f(p:P){let borrowed=&p;}","UnsupportedAggregateReference"),
+   ("fn main()->P{return P{x:1};}","MainAggregateReturn"),
+  ]{
+   let source=format!("struct P{{x:i64}} {body}");
+   let errors=check(&parse(&source).unwrap());
+   assert!(errors.iter().any(|e|e.code==code),"{source}: {errors:?}");
+  }
+  assert!(check(&parse("struct P{x:i64} fn main()->Option<P>{return Some(P{x:1});}").unwrap()).is_empty());
+ }
  #[test]
  fn nested_option_result_construction_and_pattern_binding_keep_types(){
   let source=r#"
@@ -1007,6 +2357,129 @@ mod tests{
   "#).unwrap();
   assert!(!check(&valid).iter().any(|diagnostic|
    diagnostic.code=="LoopControlOutsideLoop"));
+ }
+ #[test]
+ fn print_accepts_one_string_literal_or_typed_value(){
+  let ast=parse(r#"
+   fn emit(value:String){print(value);}
+   fn text()->String{return "returned";}
+   fn main(){print("literal");emit("forwarded");print(text());}
+  "#).unwrap();
+  let diagnostics=check(&ast);
+  assert!(diagnostics.is_empty(),"valid print calls: {diagnostics:?}");
+ }
+ #[test]
+ fn print_rejects_missing_or_extra_arguments(){
+  for source in [
+   "fn main(){print();}",
+   "fn main(){print(\"first\",\"second\");}",
+  ]{
+   let diagnostics=check(&parse(source).unwrap());
+   assert!(diagnostics.iter().any(|d|d.code=="ArgumentCount"),
+    "invalid print arity accepted: {source}: {diagnostics:?}");
+  }
+ }
+ #[test]
+ fn print_rejects_non_string_literals_and_parameters(){
+  for source in [
+   "fn main(){print(1);}",
+   "fn main(){print(true);}",
+   "fn emit(value:u64){print(value);}",
+   "fn emit(value:Option<i64>){print(value);}",
+  ]{
+   let diagnostics=check(&parse(source).unwrap());
+   assert!(diagnostics.iter().any(|d|d.code=="TypeMismatch"),
+    "invalid print type accepted: {source}: {diagnostics:?}");
+  }
+ }
+ #[test]
+ fn invalid_print_arity_still_checks_every_argument(){
+  let diagnostics=check(&parse(
+   "fn main(){print(\"first\",missing);}"
+  ).unwrap());
+  assert!(diagnostics.iter().any(|d|d.code=="ArgumentCount"),
+   "missing print arity diagnostic: {diagnostics:?}");
+  assert!(diagnostics.iter().any(|d|d.code=="UnknownName"),
+   "extra print argument was not resolved: {diagnostics:?}");
+ }
+ #[test]
+ fn async_shell_inference_keeps_parameters_and_root_await_bindings() {
+  let ast=parse("async fn advance(value:i64)->i64{return value+1;} async fn entry(saved:i64){let next=await advance(saved); {let hidden:i64=9;} next}").unwrap();
+  assert!(infer_shell(&ast,"entry").is_err());
+  let (result,bindings)=infer_async_shell(&ast,"entry").unwrap();
+  assert_eq!(result.unwrap().name,"i64");
+  assert_eq!(bindings.iter().map(|binding|binding.name.as_str()).collect::<Vec<_>>(),vec!["saved","next"]);
+  assert!(bindings.iter().all(|binding|binding.ty.name=="i64"));
+ }
+ #[test]
+ fn async_shell_inference_handles_unit_await_and_rejects_generic_entry() {
+  let ast=parse("async fn pause(){} async fn entry(saved:String){await pause();}").unwrap();
+  let (result,bindings)=infer_async_shell(&ast,"entry").unwrap();
+  assert!(result.is_none());
+  assert_eq!(bindings.len(),1);
+  assert_eq!(bindings[0].name,"saved");
+  assert_eq!(bindings[0].ty.name,"String");
+  let generic=parse("async fn entry<T>(saved:T){saved}").unwrap();
+  assert!(infer_async_shell(&generic,"entry").is_err());
+ }
+ #[test]
+ fn async_local_inference_preserves_types_scopes_and_original_source() {
+  let ast=parse(r#"
+   struct Message { text:String }
+   async fn get()->Result<Message,String>{return Err("unavailable");}
+   async fn entry(value:u64)->Result<Message,String>{
+    let count=value+1;
+    let explicit:Option<u64>=Some(count);
+    {let hidden=true;}
+    let answer=await get();
+    return answer;
+   }
+  "#).unwrap();
+  let inferred=infer_async_locals(&ast,"entry").unwrap();
+  let Statement::Let{ty:Some(count),..}=&inferred.body[0] else{panic!()};
+  assert_eq!(count.name,"u64");
+  let Statement::Let{ty:Some(answer),..}=&inferred.body[3] else{panic!()};
+  assert_eq!(answer.name,"Result");
+  assert_eq!(answer.arguments[0].name,"Message");
+  let Statement::Block(nested)=&inferred.body[2] else{panic!()};
+  assert!(matches!(&nested[0],Statement::Let{ty:None,..}));
+  let Item::Function(original)=&ast.items[1] else{panic!()};
+  assert!(matches!(&original.body[0],Statement::Let{ty:None,..}));
+  let mut annotated=ast.clone();
+  annotated.items[1]=Item::Function(inferred.clone());
+  assert_eq!(infer_async_locals(&annotated,"entry").unwrap(),inferred);
+ }
+ #[test]
+ fn structured_async_inference_keeps_sibling_scopes_independent(){
+  let ast=parse(r#"async fn entry(flag:bool)->i64{
+   let answer=0;
+   if flag{let local=1;answer=local;}else{let local="text";print(local);}
+   for item in [1,2]{let nested=item+1;answer+=nested;}
+   return answer;
+  }"#).unwrap();
+  let inferred=infer_async_body(&ast,"entry").unwrap();
+  let Statement::If{then_body,else_body,..}=&inferred.body[1] else{panic!()};
+  let Statement::Let{ty:Some(yes),..}=&then_body[0] else{panic!()};
+  let Statement::Let{ty:Some(no),..}=&else_body[0] else{panic!()};
+  assert_eq!(yes.name,"i64");assert_eq!(no.name,"String");
+  let Statement::For{body,..}=&inferred.body[2] else{panic!()};
+  assert!(matches!(&body[0],Statement::Let{ty:Some(ty),..} if ty.name=="i64"));
+ }
+ #[test]
+ fn async_local_inference_keeps_prefix_return_and_scope_errors() {
+  for source in [
+   "async fn entry()->i64{let broken=missing;return 1;}",
+   "async fn entry()->i64{let broken:bool=1;return 1;}",
+   "async fn entry(value:i64)->i64{let value=2;return value;}",
+   "async fn entry()->i64{if true{return false;}return 1;}",
+   "async fn entry()->i64{{let hidden=1;}return hidden;}",
+   "async fn entry()->i64{let contextual=None();return 1;}",
+   "async fn entry()->i64{let value=1;}",
+   "fn entry()->i64{1}",
+   "async fn entry<T>(value:T)->T{value}",
+  ]{
+   assert!(infer_async_locals(&parse(source).unwrap(),"entry").is_err(),"{source}");
+  }
  }
  #[test]
  fn rejects_type_error(){

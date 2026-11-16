@@ -8,15 +8,18 @@ use ucellc_mir::nested::{self,Function,Signature,Op,Exit,Reg,Binary,Unary};
 use ucellc_mir::sum_layout::{ValueShape,Value,SumVariant};
 use ucellc_parser::Program;
 use super::{CodegenError,Result,fail,symbol};
-const MAX_NATIVE_INLINE_SIZE:usize=256;
+#[path="native_checkpoints.rs"]
+pub mod checkpoints;
+const MAX_NATIVE_INLINE_SIZE:usize=512;
 /// An individual nested Make/Extract expands into one LLVM operation
 /// per inline byte. Bound the resulting LLVM text, not only the MIR
 /// operation count, to avoid adversarial compile-time memory growth.
 const MAX_NATIVE_IR_LINES:usize=250_000;
 pub(super) fn size(shape:&ValueShape)->Result<usize>{
  let size=shape.layout().map_err(|e|CodegenError(e.0))?.size;
- if size>MAX_NATIVE_INLINE_SIZE{
-  return fail("recursive native inline type exceeds 256-byte codegen limit");
+ let limit=if matches!(shape,ValueShape::Struct{..}|ValueShape::Enum{..}){256}else{MAX_NATIVE_INLINE_SIZE};
+ if size>limit{
+  return fail(format!("recursive native inline type exceeds {limit}-byte codegen limit"));
  }
  Ok(size)
 }
@@ -24,7 +27,10 @@ pub(super) fn ty(shape:&ValueShape)->Result<String>{
  Ok(match shape{
   ValueShape::I64|ValueShape::U64=>"i64".into(),
   ValueShape::Bool=>"i1".into(),
-  ValueShape::Option(_)|ValueShape::Result(_,_)=>format!("[{} x i8]",size(shape)?),
+  ValueShape::HeapText|ValueShape::Vector(_)|ValueShape::Map(_)|ValueShape::Binary=>"ptr".into(),
+  ValueShape::Option(_)|ValueShape::Result(_,_)|
+  ValueShape::Struct{..}|ValueShape::Enum{..}|ValueShape::Text|
+  ValueShape::Array(_,_)|ValueShape::Slice(_)=>format!("[{} x i8]",size(shape)?),
  })
 }
 /// Native-only aggregate of a Handler reply followed by all state
@@ -41,14 +47,130 @@ fn return_ty(f:&Function)->Result<String>{
  Ok(format!("{{ {} }}",kinds.join(", ")))
 }
 fn reg(r:Reg)->String{format!("%r{}",r.0)}
+/// Private process-local buffers. Payload capacity is bounded separately
+/// from the 24-byte reference-count/length/capacity header.
+fn heap_runtime()->&'static str{r#"
+declare ptr @malloc(i64)
+declare void @free(ptr)
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)
+define internal ptr @.ucell.heap.alloc(i64 %len, i64 %cap, i64 %stride, i64 %limit) {
+entry:
+  %pair = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %cap, i64 %stride)
+  %bytes = extractvalue { i64, i1 } %pair, 0
+  %overflow = extractvalue { i64, i1 } %pair, 1
+  %nooverflow = xor i1 %overflow, true
+  %byteok = icmp ule i64 %bytes, 16777216
+  %itemok = icmp ule i64 %cap, %limit
+  %lenok = icmp ule i64 %len, %cap
+  %stridepositive = icmp ugt i64 %stride, 0
+  %stridesmall = icmp ule i64 %stride, 256
+  %a = and i1 %nooverflow, %byteok
+  %b = and i1 %itemok, %lenok
+  %c = and i1 %stridepositive, %stridesmall
+  %ab = and i1 %a, %b
+  %valid = and i1 %ab, %c
+  br i1 %valid, label %allocate, label %bad
+allocate:
+  %total = add i64 %bytes, 24
+  %memory = call ptr @malloc(i64 %total)
+  %allocated = icmp ne ptr %memory, null
+  br i1 %allocated, label %initialize, label %bad
+initialize:
+  store i64 1, ptr %memory, align 8
+  %lenptr = getelementptr i8, ptr %memory, i64 8
+  store i64 %len, ptr %lenptr, align 8
+  %capptr = getelementptr i8, ptr %memory, i64 16
+  store i64 %cap, ptr %capptr, align 8
+  %data = getelementptr i8, ptr %memory, i64 24
+  call void @llvm.memset.p0.i64(ptr align 1 %data, i8 0, i64 %bytes, i1 false)
+  ret ptr %memory
+bad:
+  call void @llvm.trap()
+  unreachable
+}
+define internal i64 @.ucell.heap.length(ptr %memory, i64 %stride, i64 %limit) {
+entry:
+  %nonnull = icmp ne ptr %memory, null
+  br i1 %nonnull, label %header, label %bad
+header:
+  %lenptr = getelementptr i8, ptr %memory, i64 8
+  %len = load i64, ptr %lenptr, align 8
+  %capptr = getelementptr i8, ptr %memory, i64 16
+  %cap = load i64, ptr %capptr, align 8
+  %pair = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %cap, i64 %stride)
+  %bytes = extractvalue { i64, i1 } %pair, 0
+  %overflow = extractvalue { i64, i1 } %pair, 1
+  %nooverflow = xor i1 %overflow, true
+  %byteok = icmp ule i64 %bytes, 16777216
+  %itemok = icmp ule i64 %cap, %limit
+  %lenok = icmp ule i64 %len, %cap
+  %a = and i1 %nooverflow, %byteok
+  %b = and i1 %itemok, %lenok
+  %valid = and i1 %a, %b
+  br i1 %valid, label %done, label %bad
+done:
+  ret i64 %len
+bad:
+  call void @llvm.trap()
+  unreachable
+}
+define internal void @.ucell.heap.retain(ptr %memory) {
+entry:
+  %isnull = icmp eq ptr %memory, null
+  br i1 %isnull, label %done, label %retain
+retain:
+  %rc = load i64, ptr %memory, align 8
+  %positive = icmp ugt i64 %rc, 0
+  %room = icmp ult i64 %rc, 18446744073709551615
+  %valid = and i1 %positive, %room
+  br i1 %valid, label %write, label %bad
+write:
+  %next = add i64 %rc, 1
+  store i64 %next, ptr %memory, align 8
+  br label %done
+done:
+  ret void
+bad:
+  call void @llvm.trap()
+  unreachable
+}
+define internal void @.ucell.heap.release(ptr %memory) {
+entry:
+  %isnull = icmp eq ptr %memory, null
+  br i1 %isnull, label %done, label %release
+release:
+  %rc = load i64, ptr %memory, align 8
+  %positive = icmp ugt i64 %rc, 0
+  br i1 %positive, label %write, label %bad
+write:
+  %next = sub i64 %rc, 1
+  store i64 %next, ptr %memory, align 8
+  %last = icmp eq i64 %next, 0
+  br i1 %last, label %destroy, label %done
+destroy:
+  call void @free(ptr %memory)
+  br label %done
+done:
+  ret void
+bad:
+  call void @llvm.trap()
+  unreachable
+}
+"#}
 pub(super) struct Writer{
  pub(super) lines:Vec<String>,next:usize,current_label:String,
  tails:HashMap<usize,String>,pub(super) recoverable:bool,
+ allocas:Vec<String>,
+ literals:Vec<String>,literal_prefix:String,
+ managed:Vec<(Reg,ValueShape,String)>,
+ native_profile:bool,
 }
 impl Writer{
  pub(super) fn new()->Self{Self{
   lines:Vec::new(),next:0,current_label:String::new(),
-  tails:HashMap::new(),recoverable:false,
+  tails:HashMap::new(),recoverable:false,allocas:Vec::new(),
+  literals:Vec::new(),literal_prefix:String::new(),
+  managed:Vec::new(),native_profile:false,
  }}
  pub(super) fn line(&mut self,text:impl Into<String>){
   self.lines.push(format!("  {}",text.into()));
@@ -60,6 +182,669 @@ impl Writer{
  fn temp(&mut self)->String{
   let id=self.next;self.next+=1;
   format!("%ntmp{id}")
+ }
+ fn stack_value(&mut self,shape:&ValueShape,value:&str)->Result<String>{
+  let pointer=self.temp();let value_ty=ty(shape)?;
+  self.allocas.push(format!("  {pointer} = alloca {value_ty}, align 8"));
+  self.line(format!("store {value_ty} {value}, ptr {pointer}, align 8"));
+  Ok(pointer)
+ }
+ fn value_codec(&mut self,f:&Function,dest:Reg,name:&str,args:&[Reg])->Result<()>{
+  let operation=ucellc_parser::value_builtins::NAMES.iter().position(|candidate|*candidate==name)
+   .ok_or_else(||CodegenError("unknown native value intrinsic".into()))?;
+  let inputs=self.temp();let count=args.len();
+  // Scratch storage lives in the entry block, including calls in loops.
+  self.allocas.push(format!("  {inputs} = alloca [{} x ptr], align 8",count.max(1)));
+  for (index,arg) in args.iter().enumerate(){
+   let source=if f.kinds[arg.0]==ValueShape::Bool{
+    // The C ABI reads a canonical byte, not LLVM i1 padding bits.
+    let source=self.temp();let byte=self.temp();
+    self.allocas.push(format!("  {source} = alloca i8, align 8"));
+    self.line(format!("{byte} = zext i1 {} to i8",reg(*arg)));
+    self.line(format!("store i8 {byte}, ptr {source}, align 8"));source
+   }else{self.stack_value(&f.kinds[arg.0],&reg(*arg))?};
+   let slot=self.byte_pointer(&inputs,&(index*8).to_string());
+   self.line(format!("store ptr {source}, ptr {slot}, align 8"));
+  }
+  let output=self.temp();let output_ty=ty(&f.kinds[dest.0])?;
+  self.allocas.push(format!("  {output} = alloca {output_ty}, align 8"));
+  let status=self.temp();
+  self.line(format!("{status} = call i32 @ucell_value_codec_v1(i32 {operation}, i32 {count}, ptr {inputs}, ptr {output})"));
+  let valid=self.temp();self.line(format!("{valid} = icmp eq i32 {status}, 0"));
+  self.check_false_traps(&valid);
+  self.line(format!("{} = load {output_ty}, ptr {output}, align 8",reg(dest)));
+  Ok(())
+ }
+ fn byte_pointer(&mut self,pointer:&str,offset:&str)->String{
+  let result=self.temp();
+  self.line(format!("{result} = getelementptr i8, ptr {pointer}, i64 {offset}"));result
+ }
+ fn heap(shape:&ValueShape)->bool{matches!(shape,ValueShape::HeapText|ValueShape::Vector(_)|ValueShape::Map(_)|ValueShape::Binary)}
+ fn data_offset(shape:&ValueShape)->usize{
+  match shape{ValueShape::HeapText|ValueShape::Vector(_)|ValueShape::Map(_)|ValueShape::Binary=>24,
+   ValueShape::Slice(_)|ValueShape::Text=>8,_=>0}
+ }
+ fn sequence_pointer(&mut self,shape:&ValueShape,source:Reg)->Result<String>{
+  if Self::heap(shape){Ok(reg(source))}else{self.stack_value(shape,&reg(source))}
+ }
+ fn heap_stride(shape:&ValueShape)->Result<(usize,usize)>{
+  match shape{
+   ValueShape::HeapText|ValueShape::Binary=>Ok((1,16*1024*1024)),
+   ValueShape::Vector(child)=>Ok((size(child)?,1_048_576)),
+   ValueShape::Map(child)=>{
+    shape.map_parts().map_err(|e|CodegenError(e.0))?;
+    Ok((size(child)?,1_048_576))
+   }
+   _=>fail("native operation requires a heap String or Vec"),
+  }
+ }
+ fn allocate_heap(&mut self,shape:&ValueShape,length:&str,capacity:&str)->Result<String>{
+  let (stride,limit)=Self::heap_stride(shape)?;let result=self.temp();
+  self.line(format!("{result} = call ptr @.ucell.heap.alloc(i64 {length}, i64 {capacity}, i64 {stride}, i64 {limit})"));
+  if self.native_profile{let valid=self.temp();self.line(format!("{valid} = icmp ne ptr {result}, null"));self.check_false_traps(&valid);}
+  Ok(result)
+ }
+ fn checked_sum(&mut self,left:&str,right:&str)->String{
+  let pair=self.temp();self.line(format!("{pair} = call {{ i64, i1 }} @llvm.uadd.with.overflow.i64(i64 {left}, i64 {right})"));
+  let value=self.temp();self.line(format!("{value} = extractvalue {{ i64, i1 }} {pair}, 0"));
+  let overflow=self.temp();self.line(format!("{overflow} = extractvalue {{ i64, i1 }} {pair}, 1"));
+  let valid=self.temp();self.line(format!("{valid} = xor i1 {overflow}, true"));self.check_false_traps(&valid);value
+ }
+ fn snapshot_heap(&mut self,source_shape:&ValueShape,pointer:&str,
+  output:&ValueShape,length:&str,capacity:&str)->Result<String>{
+  let target=self.allocate_heap(output,length,capacity)?;
+  let source=self.byte_pointer(pointer,&Self::data_offset(source_shape).to_string());
+  let destination=self.byte_pointer(&target,"24");
+  let (stride,_)=Self::heap_stride(output)?;
+  let bytes=self.temp();self.line(format!("{bytes} = mul i64 {length}, {stride}"));
+  self.copy_bytes(&destination,&source,&bytes);
+  self.manage_elements(output,&target,length,true)?;
+  Ok(target)
+ }
+ fn maximum(&mut self,left:&str,right:&str)->String{
+  let larger=self.temp();self.line(format!("{larger} = icmp ugt i64 {left}, {right}"));
+  let result=self.temp();self.line(format!("{result} = select i1 {larger}, i64 {left}, i64 {right}"));result
+ }
+ fn map_key_equal(&mut self,shape:&ValueShape,stored:&str,key:Reg)->Result<String>{
+  match shape{
+   ValueShape::I64|ValueShape::U64=>{
+    let value=self.temp();self.line(format!("{value} = load i64, ptr {stored}, align 1"));
+    let result=self.temp();self.line(format!("{result} = icmp eq i64 {value}, {}",reg(key)));Ok(result)
+   }
+   ValueShape::Bool=>{
+    let value=self.temp();self.line(format!("{value} = load i8, ptr {stored}, align 1"));
+    let valid=self.temp();self.line(format!("{valid} = icmp ule i8 {value}, 1"));self.check_false_traps(&valid);
+    let supplied=self.temp();self.line(format!("{supplied} = zext i1 {} to i8",reg(key)));
+    let result=self.temp();self.line(format!("{result} = icmp eq i8 {value}, {supplied}"));Ok(result)
+   }
+   ValueShape::HeapText=>{
+    let value=self.temp();self.line(format!("{value} = load ptr, ptr {stored}, align 1"));
+    let query=reg(key);let length=self.checked_length(shape,&value)?;
+    let query_length=self.checked_length(shape,&query)?;
+    let same_length=self.temp();self.line(format!("{same_length} = icmp eq i64 {length}, {query_length}"));
+    let count=self.temp();self.line(format!("{count} = select i1 {same_length}, i64 {length}, i64 0"));
+    let left=self.byte_pointer(&value,"24");let right=self.byte_pointer(&query,"24");
+    let compared=self.temp();self.line(format!("{compared} = call i32 @memcmp(ptr {left}, ptr {right}, i64 {count})"));
+    let same_bytes=self.temp();self.line(format!("{same_bytes} = icmp eq i32 {compared}, 0"));
+    let result=self.temp();self.line(format!("{result} = and i1 {same_length}, {same_bytes}"));Ok(result)
+   }
+   _=>fail("Map key requires a scalar or heap String"),
+  }
+ }
+ /// Return (length, first matching index or length, found). Linear search
+ /// preserves insertion order and compares complete String bytes, not ptrs.
+ fn map_lookup(&mut self,shape:&ValueShape,pointer:&str,key:Reg)->Result<(String,String,String)>{
+  let (key_shape,_)=shape.map_parts().map_err(|e|CodegenError(e.0))?;
+  let entry=shape.sequence_element().map_err(|e|CodegenError(e.0))?;
+  let (key_offset,_)=entry.field_slot(0).map_err(|e|CodegenError(e.0))?;
+  let stride=size(entry)?;let length=self.checked_length(shape,pointer)?;
+  let result=self.stack_value(&ValueShape::U64,&length)?;
+  let data=self.byte_pointer(pointer,"24");let id=self.next;self.next+=1;
+  let entry_label=self.current_label.clone();let cursor=self.temp();let next=self.temp();
+  self.line(format!("br label %maplookuploop{id}"));self.label(format!("maplookuploop{id}"));
+  self.line(format!("{cursor} = phi i64 [ 0, %{entry_label} ], [ {next}, %maplookupnext{id} ]"));
+  let active=self.temp();self.line(format!("{active} = icmp ult i64 {cursor}, {length}"));
+  self.line(format!("br i1 {active}, label %maplookupentry{id}, label %maplookupdone{id}"));self.label(format!("maplookupentry{id}"));
+  let offset=self.temp();self.line(format!("{offset} = mul i64 {cursor}, {stride}"));
+  let entry_pointer=self.byte_pointer(&data,&offset);
+  let key_pointer=self.byte_pointer(&entry_pointer,&key_offset.to_string());
+  let equal=self.map_key_equal(key_shape,&key_pointer,key)?;
+  self.line(format!("br i1 {equal}, label %maplookupfound{id}, label %maplookupnext{id}"));
+  self.label(format!("maplookupfound{id}"));self.line(format!("store i64 {cursor}, ptr {result}, align 8"));
+  self.line(format!("br label %maplookupdone{id}"));self.label(format!("maplookupnext{id}"));
+  self.line(format!("{next} = add i64 {cursor}, 1"));self.line(format!("br label %maplookuploop{id}"));
+  self.label(format!("maplookupdone{id}"));
+  let index=self.temp();self.line(format!("{index} = load i64, ptr {result}, align 8"));
+  let found=self.temp();self.line(format!("{found} = icmp ult i64 {index}, {length}"));
+  Ok((length,index,found))
+ }
+ fn map_binary_operation(&mut self,f:&Function,op:&Op)->Result<bool>{
+  let kind=|r:Reg|f.kinds.get(r.0).ok_or_else(||CodegenError("collection operation register missing".into()));
+  match op{
+   Op::MapNew{dest}|Op::BinaryNew{dest}=>{
+    let pointer=self.allocate_heap(kind(*dest)?,"0","0")?;self.finish_pointer(*dest,&pointer);
+   }
+   Op::MapPut{dest,source,key,value}=>{
+    let shape=kind(*source)?;let pointer=reg(*source);
+    let (key_shape,value_shape)=shape.map_parts().map_err(|e|CodegenError(e.0))?;
+    let entry=shape.sequence_element().map_err(|e|CodegenError(e.0))?;let stride=size(entry)?;
+    let (key_offset,_)=entry.field_slot(0).map_err(|e|CodegenError(e.0))?;
+    let (value_offset,_)=entry.field_slot(1).map_err(|e|CodegenError(e.0))?;
+    let (length,index,found)=self.map_lookup(shape,&pointer,*key)?;
+    let incremented=self.checked_sum(&length,"1");let newlen=self.temp();
+    self.line(format!("{newlen} = select i1 {found}, i64 {length}, i64 {incremented}"));
+    let oldcap=self.heap_capacity(shape,&pointer)?;let capacity=self.maximum(&oldcap,&newlen);
+    let target=self.allocate_heap(kind(*dest)?,&newlen,&capacity)?;
+    let data=self.byte_pointer(&pointer,"24");let output=self.byte_pointer(&target,"24");
+    let bytes=self.temp();self.line(format!("{bytes} = mul i64 {length}, {stride}"));self.copy_bytes(&output,&data,&bytes);
+    let offset=self.temp();self.line(format!("{offset} = mul i64 {index}, {stride}"));
+    let entry_pointer=self.byte_pointer(&output,&offset);let id=self.next;self.next+=1;
+    // A duplicate keeps its original key object and insertion position.
+    // The copied buffer has not acquired child references yet, so the
+    // overwritten old value needs no release before the final retain pass.
+    self.line(format!("br i1 {found}, label %mapputvalue{id}, label %mapputkey{id}"));self.label(format!("mapputkey{id}"));
+    let key_pointer=self.byte_pointer(&entry_pointer,&key_offset.to_string());self.write_pointer(key_shape,&key_pointer,*key)?;
+    self.line(format!("br label %mapputvalue{id}"));self.label(format!("mapputvalue{id}"));
+    let value_pointer=self.byte_pointer(&entry_pointer,&value_offset.to_string());self.write_pointer(value_shape,&value_pointer,*value)?;
+    self.manage_elements(kind(*dest)?,&target,&newlen,true)?;
+    self.finish_pointer(*dest,&target);
+   }
+   Op::MapGet{dest,source,key}=>{
+    let shape=kind(*source)?;let pointer=reg(*source);
+    let (_,value_shape)=shape.map_parts().map_err(|e|CodegenError(e.0))?;
+    let entry=shape.sequence_element().map_err(|e|CodegenError(e.0))?;let stride=size(entry)?;
+    let (value_offset,_)=entry.field_slot(1).map_err(|e|CodegenError(e.0))?;
+    let (_,index,found)=self.map_lookup(shape,&pointer,*key)?;
+    let output=kind(*dest)?;let result=self.stack_value(output,"zeroinitializer")?;
+    let id=self.next;self.next+=1;
+    self.line(format!("br i1 {found}, label %mapgetfound{id}, label %mapgetdone{id}"));self.label(format!("mapgetfound{id}"));
+    let slot=output.variant_slot(SumVariant::Some).map_err(|e|CodegenError(e.0))?;
+    self.line(format!("store i8 {}, ptr {result}, align 1",slot.tag));
+    let data=self.byte_pointer(&pointer,"24");let offset=self.temp();self.line(format!("{offset} = mul i64 {index}, {stride}"));
+    let entry_pointer=self.byte_pointer(&data,&offset);let value_pointer=self.byte_pointer(&entry_pointer,&value_offset.to_string());
+    let target=self.byte_pointer(&result,&slot.payload_offset.ok_or_else(||CodegenError("Map get requires Option payload storage".into()))?.to_string());
+    self.copy_bytes(&target,&value_pointer,&size(value_shape)?.to_string());
+    self.line(format!("br label %mapgetdone{id}"));self.label(format!("mapgetdone{id}"));
+    self.line(format!("{} = load {}, ptr {result}, align 8",reg(*dest),ty(output)?));
+   }
+   Op::MapRemove{dest,updated,source,key}=>{
+    let shape=kind(*source)?;let pointer=reg(*source);
+    let (_,value_shape)=shape.map_parts().map_err(|e|CodegenError(e.0))?;
+    let entry=shape.sequence_element().map_err(|e|CodegenError(e.0))?;let stride=size(entry)?;
+    let (value_offset,_)=entry.field_slot(1).map_err(|e|CodegenError(e.0))?;
+    let (length,index,found)=self.map_lookup(shape,&pointer,*key)?;
+    let capacity=self.heap_capacity(shape,&pointer)?;
+    let removed=self.temp();self.line(format!("{removed} = zext i1 {found} to i64"));
+    let newlen=self.temp();self.line(format!("{newlen} = sub i64 {length}, {removed}"));
+    let target=self.allocate_heap(kind(*updated)?,&newlen,&capacity)?;
+    let option=kind(*dest)?;let result=self.stack_value(option,"zeroinitializer")?;
+    let data=self.byte_pointer(&pointer,"24");let output=self.byte_pointer(&target,"24");
+    let id=self.next;self.next+=1;
+    self.line(format!("br i1 {found}, label %mapremovefound{id}, label %mapremovemissing{id}"));
+    self.label(format!("mapremovefound{id}"));
+    let prefix=self.temp();self.line(format!("{prefix} = mul i64 {index}, {stride}"));
+    self.copy_bytes(&output,&data,&prefix);
+    let old_entry=self.byte_pointer(&data,&prefix);
+    let value=self.byte_pointer(&old_entry,&value_offset.to_string());
+    let slot=option.variant_slot(SumVariant::Some).map_err(|e|CodegenError(e.0))?;
+    self.line(format!("store i8 {}, ptr {result}, align 1",slot.tag));
+    let payload=self.byte_pointer(&result,&slot.payload_offset.ok_or_else(||CodegenError("MapRemove requires Option payload storage".into()))?.to_string());
+    self.copy_bytes(&payload,&value,&size(value_shape)?.to_string());
+    let suffix=self.byte_pointer(&old_entry,&stride.to_string());let destination=self.byte_pointer(&output,&prefix);
+    let rest=self.temp();self.line(format!("{rest} = sub i64 {newlen}, {index}"));
+    let bytes=self.temp();self.line(format!("{bytes} = mul i64 {rest}, {stride}"));
+    self.copy_bytes(&destination,&suffix,&bytes);
+    self.line(format!("br label %mapremovedone{id}"));self.label(format!("mapremovemissing{id}"));
+    let bytes=self.temp();self.line(format!("{bytes} = mul i64 {length}, {stride}"));
+    self.copy_bytes(&output,&data,&bytes);
+    self.line(format!("br label %mapremovedone{id}"));self.label(format!("mapremovedone{id}"));
+    // Only retained entries belong to the new buffer. The removed payload
+    // borrows source until the managed Option result is retained at commit.
+    self.manage_elements(kind(*updated)?,&target,&newlen,true)?;
+    self.line(format!("{} = load {}, ptr {result}, align 8",reg(*dest),ty(option)?));
+    self.finish_pointer(*updated,&target);
+   }
+   Op::BinaryConcat{dest,left,right}=>{
+    let shape=kind(*dest)?;let left=reg(*left);let right=reg(*right);
+    let left_len=self.checked_length(shape,&left)?;let right_len=self.checked_length(shape,&right)?;
+    let length=self.checked_sum(&left_len,&right_len);
+    let target=self.allocate_heap(shape,&length,&length)?;
+    let output=self.byte_pointer(&target,"24");let left_data=self.byte_pointer(&left,"24");
+    self.copy_bytes(&output,&left_data,&left_len);
+    let next=self.byte_pointer(&output,&left_len);let right_data=self.byte_pointer(&right,"24");
+    self.copy_bytes(&next,&right_data,&right_len);self.finish_pointer(*dest,&target);
+   }
+   Op::BinaryPush{dest,source,value}=>{
+    let shape=kind(*source)?;let pointer=reg(*source);
+    let length=self.checked_length(shape,&pointer)?;let capacity=self.heap_capacity(shape,&pointer)?;
+    self.nonnegative(*value,kind(*value)?);
+    let valid=self.temp();self.line(format!("{valid} = icmp ule i64 {}, 255",reg(*value)));self.check_false_traps(&valid);
+    let newlen=self.checked_sum(&length,"1");let capacity=self.maximum(&capacity,&newlen);
+    let target=self.allocate_heap(kind(*dest)?,&newlen,&capacity)?;
+    let data=self.byte_pointer(&pointer,"24");let output=self.byte_pointer(&target,"24");self.copy_bytes(&output,&data,&length);
+    let last=self.byte_pointer(&output,&length);let byte=self.temp();self.line(format!("{byte} = trunc i64 {} to i8",reg(*value)));
+    self.line(format!("store i8 {byte}, ptr {last}, align 1"));self.finish_pointer(*dest,&target);
+   }
+   _=>return Ok(false),
+  }
+  Ok(true)
+ }
+ fn swap_elements(&mut self,shape:&ValueShape,pointer:&str,left:&str,right:&str)->Result<()>{
+  let child=shape.sequence_element().map_err(|e|CodegenError(e.0))?;
+  let stride=size(child)?.to_string();let id=self.next;self.next+=1;
+  let same=self.temp();self.line(format!("{same} = icmp eq i64 {left}, {right}"));
+  self.line(format!("br i1 {same}, label %vecswapdone{id}, label %vecswap{id}"));self.label(format!("vecswap{id}"));
+  let bytes=self.byte_pointer(pointer,"24");
+  let left_offset=self.temp();self.line(format!("{left_offset} = mul i64 {left}, {stride}"));
+  let right_offset=self.temp();self.line(format!("{right_offset} = mul i64 {right}, {stride}"));
+  let left=self.byte_pointer(&bytes,&left_offset);let right=self.byte_pointer(&bytes,&right_offset);
+  let temporary=self.stack_value(child,"zeroinitializer")?;
+  // Bitwise permutation transfers existing child ownership. It neither
+  // creates nor destroys a reference, and equal slots never reach memcpy.
+  self.copy_bytes(&temporary,&left,&stride);self.copy_bytes(&left,&right,&stride);self.copy_bytes(&right,&temporary,&stride);
+  self.line(format!("br label %vecswapdone{id}"));self.label(format!("vecswapdone{id}"));Ok(())
+ }
+ fn vector_operation(&mut self,f:&Function,op:&Op)->Result<bool>{
+  let kind=|r:Reg|f.kinds.get(r.0).ok_or_else(||CodegenError("Vec operation register missing".into()));
+  match op{
+   Op::VecNew{dest,capacity}=>{
+    self.nonnegative(*capacity,kind(*capacity)?);
+    let pointer=self.allocate_heap(kind(*dest)?,"0",&reg(*capacity))?;
+    self.finish_pointer(*dest,&pointer);
+   }
+   Op::VecFrom{dest,source}|Op::VecClone{dest,source}|Op::VecClear{dest,source}=>{
+    let source_shape=kind(*source)?;let pointer=self.sequence_pointer(source_shape,*source)?;
+    if matches!(op,Op::VecFrom{..})&&!matches!(source_shape,ValueShape::Array(_,_)|ValueShape::Slice(_)){
+     return fail("native Vec conversion requires an inline array or slice");
+    }
+    let length=self.checked_length(source_shape,&pointer)?;
+    let capacity=if Self::heap(source_shape){self.heap_capacity(source_shape,&pointer)?}else{length.clone()};
+    let length=if matches!(op,Op::VecClear{..}){"0".to_string()}else{length};
+    let target=self.snapshot_heap(source_shape,&pointer,kind(*dest)?,&length,&capacity)?;
+    self.finish_pointer(*dest,&target);
+   }
+   Op::Capacity{dest,source}=>{
+    let shape=kind(*source)?;let pointer=self.sequence_pointer(shape,*source)?;
+    let capacity=self.heap_capacity(shape,&pointer)?;
+    self.line(format!("{} = add i64 0, {capacity}",reg(*dest)));
+   }
+   Op::VecReserve{dest,source,additional}=>{
+    let shape=kind(*source)?;let pointer=reg(*source);
+    let length=self.checked_length(shape,&pointer)?;let capacity=self.heap_capacity(shape,&pointer)?;
+    self.nonnegative(*additional,kind(*additional)?);
+    let required=self.checked_sum(&length,&reg(*additional));let capacity=self.maximum(&capacity,&required);
+    let target=self.snapshot_heap(shape,&pointer,kind(*dest)?,&length,&capacity)?;
+    self.finish_pointer(*dest,&target);
+   }
+   Op::VecExtend{dest,source,other}=>{
+    let shape=kind(*source)?;let other_shape=kind(*other)?;
+    let pointer=reg(*source);let other_pointer=self.sequence_pointer(other_shape,*other)?;
+    let length=self.checked_length(shape,&pointer)?;
+    let other_length=self.checked_length(other_shape,&other_pointer)?;
+    let newlen=self.checked_sum(&length,&other_length);
+    let oldcap=self.heap_capacity(shape,&pointer)?;let capacity=self.maximum(&oldcap,&newlen);
+    let target=self.allocate_heap(kind(*dest)?,&newlen,&capacity)?;
+    let (stride,_)=Self::heap_stride(shape)?;
+    let bytes=self.temp();self.line(format!("{bytes} = mul i64 {length}, {stride}"));
+    let data=self.byte_pointer(&pointer,"24");let destination=self.byte_pointer(&target,"24");
+    self.copy_bytes(&destination,&data,&bytes);
+    let other_data=self.byte_pointer(&other_pointer,&Self::data_offset(other_shape).to_string());
+    let suffix=self.byte_pointer(&destination,&bytes);
+    let other_bytes=self.temp();self.line(format!("{other_bytes} = mul i64 {other_length}, {stride}"));
+    self.copy_bytes(&suffix,&other_data,&other_bytes);
+    self.manage_elements(kind(*dest)?,&target,&newlen,true)?;
+    self.finish_pointer(*dest,&target);
+   }
+   Op::VecTruncate{dest,source,length:requested}=>{
+    let shape=kind(*source)?;let pointer=reg(*source);
+    let length=self.checked_length(shape,&pointer)?;let capacity=self.heap_capacity(shape,&pointer)?;
+    self.nonnegative(*requested,kind(*requested)?);
+    let shorter=self.temp();self.line(format!("{shorter} = icmp ult i64 {}, {length}",reg(*requested)));
+    let selected=self.temp();self.line(format!("{selected} = select i1 {shorter}, i64 {}, i64 {length}",reg(*requested)));
+    let target=self.snapshot_heap(shape,&pointer,kind(*dest)?,&selected,&capacity)?;
+    self.finish_pointer(*dest,&target);
+   }
+   Op::VecReverse{dest,source}=>{
+    let shape=kind(*source)?;let pointer=reg(*source);
+    let length=self.checked_length(shape,&pointer)?;let capacity=self.heap_capacity(shape,&pointer)?;
+    let target=self.snapshot_heap(shape,&pointer,kind(*dest)?,&length,&capacity)?;
+    let half=self.temp();self.line(format!("{half} = udiv i64 {length}, 2"));
+    let entry=self.current_label.clone();let id=self.next;self.next+=1;
+    let cursor=self.temp();let next=self.temp();
+    self.line(format!("br label %vecreverse{id}"));self.label(format!("vecreverse{id}"));
+    self.line(format!("{cursor} = phi i64 [ 0, %{entry} ], [ {next}, %vecreversenext{id} ]"));
+    let active=self.temp();self.line(format!("{active} = icmp ult i64 {cursor}, {half}"));
+    self.line(format!("br i1 {active}, label %vecreversebody{id}, label %vecreversedone{id}"));self.label(format!("vecreversebody{id}"));
+    let last=self.temp();self.line(format!("{last} = sub i64 {length}, 1"));
+    let other=self.temp();self.line(format!("{other} = sub i64 {last}, {cursor}"));
+    self.swap_elements(shape,&target,&cursor,&other)?;
+    self.line(format!("br label %vecreversenext{id}"));self.label(format!("vecreversenext{id}"));
+    self.line(format!("{next} = add i64 {cursor}, 1"));self.line(format!("br label %vecreverse{id}"));self.label(format!("vecreversedone{id}"));
+    self.finish_pointer(*dest,&target);
+   }
+   Op::VecSwap{dest,source,left,right}=>{
+    let shape=kind(*source)?;let pointer=reg(*source);
+    let length=self.checked_length(shape,&pointer)?;let capacity=self.heap_capacity(shape,&pointer)?;
+    for index in [*left,*right]{
+     self.nonnegative(index,kind(index)?);
+     let valid=self.temp();self.line(format!("{valid} = icmp ult i64 {}, {length}",reg(index)));self.check_false_traps(&valid);
+    }
+    let target=self.snapshot_heap(shape,&pointer,kind(*dest)?,&length,&capacity)?;
+    self.swap_elements(shape,&target,&reg(*left),&reg(*right))?;
+    self.finish_pointer(*dest,&target);
+   }
+   Op::VecPush{dest,source,value}|Op::VecInsert{dest,source,value,..}=>{
+    let shape=kind(*source)?;let pointer=reg(*source);
+    let child=shape.sequence_element().map_err(|e|CodegenError(e.0))?;let stride=size(child)?;
+    let length=self.checked_length(shape,&pointer)?;let capacity=self.heap_capacity(shape,&pointer)?;
+    let index=if let Op::VecInsert{index,..}=op{
+     self.nonnegative(*index,kind(*index)?);
+     let valid=self.temp();self.line(format!("{valid} = icmp ule i64 {}, {length}",reg(*index)));self.check_false_traps(&valid);
+     reg(*index)
+    }else{length.clone()};
+    let newlen=self.checked_sum(&length,"1");let capacity=self.maximum(&capacity,&newlen);
+    let target=self.allocate_heap(kind(*dest)?,&newlen,&capacity)?;
+    let bytes=self.temp();self.line(format!("{bytes} = mul i64 {index}, {stride}"));
+    let data=self.byte_pointer(&pointer,"24");let destination=self.byte_pointer(&target,"24");
+    self.copy_bytes(&destination,&data,&bytes);
+    let source=self.byte_pointer(&data,&bytes);
+    let insertion=self.byte_pointer(&destination,&bytes);self.write_pointer(child,&insertion,*value)?;
+    let destination=self.byte_pointer(&insertion,&stride.to_string());
+    let rest=self.temp();self.line(format!("{rest} = sub i64 {length}, {index}"));
+    let count=self.temp();self.line(format!("{count} = mul i64 {rest}, {stride}"));self.copy_bytes(&destination,&source,&count);
+    self.manage_elements(kind(*dest)?,&target,&newlen,true)?;
+    self.finish_pointer(*dest,&target);
+   }
+   Op::VecRemove{dest,updated,source,index}=>{
+    let shape=kind(*source)?;let pointer=reg(*source);
+    let child=shape.sequence_element().map_err(|e|CodegenError(e.0))?;let stride=size(child)?;
+    let length=self.checked_length(shape,&pointer)?;let capacity=self.heap_capacity(shape,&pointer)?;
+    self.nonnegative(*index,kind(*index)?);
+    let valid=self.temp();self.line(format!("{valid} = icmp ult i64 {}, {length}",reg(*index)));self.check_false_traps(&valid);
+    let newlen=self.temp();self.line(format!("{newlen} = sub i64 {length}, 1"));
+    let target=self.allocate_heap(kind(*updated)?,&newlen,&capacity)?;
+    let bytes=self.temp();self.line(format!("{bytes} = mul i64 {}, {stride}",reg(*index)));
+    let data=self.byte_pointer(&pointer,"24");let destination=self.byte_pointer(&target,"24");
+    self.copy_bytes(&destination,&data,&bytes);
+    let removed=self.byte_pointer(&data,&bytes);self.read_pointer(child,&removed,*dest)?;
+    let source=self.byte_pointer(&removed,&stride.to_string());let destination=self.byte_pointer(&destination,&bytes);
+    let rest=self.temp();self.line(format!("{rest} = sub i64 {newlen}, {}",reg(*index)));
+    let count=self.temp();self.line(format!("{count} = mul i64 {rest}, {stride}"));self.copy_bytes(&destination,&source,&count);
+    self.manage_elements(kind(*updated)?,&target,&newlen,true)?;
+    self.finish_pointer(*updated,&target);
+   }
+   Op::VecPop{dest,updated,source}=>{
+    let shape=kind(*source)?;let pointer=reg(*source);
+    let child=shape.sequence_element().map_err(|e|CodegenError(e.0))?;let stride=size(child)?;
+    let length=self.checked_length(shape,&pointer)?;let capacity=self.heap_capacity(shape,&pointer)?;
+    let nonempty=self.temp();self.line(format!("{nonempty} = icmp ugt i64 {length}, 0"));
+    let shorter=self.temp();self.line(format!("{shorter} = sub i64 {length}, 1"));
+    let newlen=self.temp();self.line(format!("{newlen} = select i1 {nonempty}, i64 {shorter}, i64 0"));
+    let target=self.snapshot_heap(shape,&pointer,kind(*updated)?,&newlen,&capacity)?;
+    let option=kind(*dest)?;let result=self.stack_value(option,"zeroinitializer")?;
+    let id=self.next;self.next+=1;
+    self.line(format!("br i1 {nonempty}, label %vecpopped{id}, label %vecpopdone{id}"));self.label(format!("vecpopped{id}"));
+    self.line(format!("store i8 1, ptr {result}, align 1"));
+    let bytes=self.temp();self.line(format!("{bytes} = mul i64 {newlen}, {stride}"));
+    let data=self.byte_pointer(&pointer,"24");let source=self.byte_pointer(&data,&bytes);
+    let offset=option.variant_slot(SumVariant::Some).map_err(|e|CodegenError(e.0))?.payload_offset.unwrap();
+    let destination=self.byte_pointer(&result,&offset.to_string());self.copy_bytes(&destination,&source,&stride.to_string());
+    self.line(format!("br label %vecpopdone{id}"));self.label(format!("vecpopdone{id}"));
+    self.line(format!("{} = load {}, ptr {result}, align 8",reg(*dest),ty(option)?));
+    self.finish_pointer(*updated,&target);
+   }
+   _=>return Ok(false),
+  }
+  Ok(true)
+ }
+ fn heap_capacity(&mut self,shape:&ValueShape,pointer:&str)->Result<String>{
+  self.checked_length(shape,pointer)?;
+  let address=self.byte_pointer(pointer,"16");let result=self.temp();
+  self.line(format!("{result} = load i64, ptr {address}, align 8"));Ok(result)
+ }
+ fn finish_pointer(&mut self,dest:Reg,pointer:&str){
+  self.line(format!("{} = getelementptr i8, ptr {pointer}, i64 0",reg(dest)));
+ }
+ /// A buffer owns references only for its active prefix. Capacity bytes
+ /// and temporary byte-swaps carry no independent ownership obligation.
+ fn manage_elements(&mut self,shape:&ValueShape,pointer:&str,length:&str,retain:bool)->Result<()>{
+  let child=match shape{ValueShape::Vector(child)|ValueShape::Map(child)=>child,_=>return Ok(())};
+  if !child.contains_heap(){return Ok(());}
+  let stride=size(child)?;let id=self.next;self.next+=1;
+  let entry=self.current_label.clone();let cursor=self.temp();let next=self.temp();
+  self.line(format!("br label %vecelements{id}"));self.label(format!("vecelements{id}"));
+  self.line(format!("{cursor} = phi i64 [ 0, %{entry} ], [ {next}, %vecelementnext{id} ]"));
+  let active=self.temp();self.line(format!("{active} = icmp ult i64 {cursor}, {length}"));
+  self.line(format!("br i1 {active}, label %vecelement{id}, label %vecelementsdone{id}"));
+  self.label(format!("vecelement{id}"));
+  let relative=self.temp();self.line(format!("{relative} = mul i64 {cursor}, {stride}"));
+  let offset=self.temp();self.line(format!("{offset} = add i64 {relative}, 24"));
+  let address=self.byte_pointer(pointer,&offset);let value=self.temp();
+  self.line(format!("{value} = load {}, ptr {address}, align 1",ty(child)?));
+  self.manage_value(child,&value,retain)?;
+  self.line(format!("br label %vecelementnext{id}"));self.label(format!("vecelementnext{id}"));
+  self.line(format!("{next} = add i64 {cursor}, 1"));self.line(format!("br label %vecelements{id}"));
+  self.label(format!("vecelementsdone{id}"));Ok(())
+ }
+ fn manage_value(&mut self,shape:&ValueShape,value:&str,retain:bool)->Result<()>{
+  if !shape.contains_heap(){return Ok(());}
+  if let ValueShape::Vector(child)|ValueShape::Map(child)=shape{
+   if !retain && child.contains_heap(){
+    // Shared headers share the same child references. Only the final
+    // owner destroys elements, immediately before freeing the buffer.
+    let id=self.next;self.next+=1;
+    let isnull=self.temp();self.line(format!("{isnull} = icmp eq ptr {value}, null"));
+    self.line(format!("br i1 {isnull}, label %vecrelease{id}, label %vecrc{id}"));self.label(format!("vecrc{id}"));
+    let rc=self.temp();self.line(format!("{rc} = load i64, ptr {value}, align 8"));
+    let last=self.temp();self.line(format!("{last} = icmp eq i64 {rc}, 1"));
+    self.line(format!("br i1 {last}, label %vecdestroy{id}, label %vecrelease{id}"));self.label(format!("vecdestroy{id}"));
+    let length=self.checked_length(shape,value)?;
+    self.manage_elements(shape,value,&length,false)?;
+    self.line(format!("br label %vecrelease{id}"));self.label(format!("vecrelease{id}"));
+    self.line(format!("call void @.ucell.heap.release(ptr {value})"));return Ok(());
+   }
+  }
+  if Self::heap(shape){
+   let action=if retain{"retain"}else{"release"};
+   self.line(format!("call void @.ucell.heap.{action}(ptr {value})"));return Ok(());
+  }
+  let pointer=self.stack_value(shape,value)?;
+  match shape{
+   ValueShape::Option(_)|ValueShape::Result(_,_)|ValueShape::Enum{..}=>{
+    let variants=match shape{
+     ValueShape::Option(_)=>vec![SumVariant::None,SumVariant::Some],
+     ValueShape::Result(_,_)=>vec![SumVariant::Ok,SumVariant::Err],
+     ValueShape::Enum{variants,..}=>(0..variants.len()).map(|n|SumVariant::Named(n as u8)).collect(),
+     _=>unreachable!(),
+    };
+    let tag=self.temp();self.line(format!("{tag} = load i8, ptr {pointer}, align 1"));
+    for variant in variants{
+     let slot=shape.variant_slot(variant).map_err(|e|CodegenError(e.0))?;
+     let Some(child)=slot.payload.filter(|child|child.contains_heap())else{continue;};
+     let id=self.next;self.next+=1;
+     let active=self.temp();self.line(format!("{active} = icmp eq i8 {tag}, {}",slot.tag));
+     self.line(format!("br i1 {active}, label %managedchild{id}, label %managednext{id}"));
+     self.label(format!("managedchild{id}"));
+     let address=self.byte_pointer(&pointer,&slot.payload_offset.unwrap().to_string());
+     let selected=self.temp();self.line(format!("{selected} = load {}, ptr {address}, align 1",ty(child)?));
+     self.manage_value(child,&selected,retain)?;
+     self.line(format!("br label %managednext{id}"));self.label(format!("managednext{id}"));
+    }
+   }
+   ValueShape::Struct{fields,..}=>{
+    for (index,(_,child)) in fields.iter().enumerate().filter(|(_,(_,child))|child.contains_heap()){
+     let (offset,_)=shape.field_slot(index).map_err(|e|CodegenError(e.0))?;
+     let address=self.byte_pointer(&pointer,&offset.to_string());let selected=self.temp();
+     self.line(format!("{selected} = load {}, ptr {address}, align 1",ty(child)?));
+     self.manage_value(child,&selected,retain)?;
+    }
+   }
+   _=>return fail("unsupported managed aggregate layout"),
+  }
+  Ok(())
+ }
+ fn register_managed(&mut self,definitions:&[ucellc_mir::heap_ownership::ManagedDefinition])->Result<()>{
+  use ucellc_mir::heap_ownership::DefinitionMode;
+  // Phi assignments are parallel: retain every incoming reference before
+  // releasing any overwritten slot, including cross-swapped loop values.
+  for definition in definitions{
+   if matches!(definition.mode,DefinitionMode::Retain){
+    let (_,shape,_)=self.managed.iter().find(|(r,_,_)|*r==definition.register)
+     .ok_or_else(||CodegenError("managed SSA destination has no slot".into()))?.clone();
+    self.manage_value(&shape,&reg(definition.register),true)?;
+   }
+  }
+  for definition in definitions{
+   let (_,shape,pointer)=self.managed.iter().find(|(r,_,_)|*r==definition.register)
+    .ok_or_else(||CodegenError("managed SSA destination has no slot".into()))?.clone();
+   let old=self.temp();self.line(format!("{old} = load {}, ptr {pointer}, align 8",ty(&shape)?));
+   self.manage_value(&shape,&old,false)?;
+   self.line(format!("store {} {}, ptr {pointer}, align 8",ty(&shape)?,reg(definition.register)));
+  }
+  Ok(())
+ }
+ fn cleanup_managed(&mut self)->Result<()>{
+  for (_,shape,pointer) in self.managed.clone(){
+   let old=self.temp();self.line(format!("{old} = load {}, ptr {pointer}, align 8",ty(&shape)?));
+   self.manage_value(&shape,&old,false)?;
+   self.line(format!("store {} zeroinitializer, ptr {pointer}, align 8",ty(&shape)?));
+  }
+  Ok(())
+ }
+ fn checked_length(&mut self,shape:&ValueShape,pointer:&str)->Result<String>{
+  if Self::heap(shape){
+   let (stride,limit)=Self::heap_stride(shape)?;let result=self.temp();
+   self.line(format!("{result} = call i64 @.ucell.heap.length(ptr {pointer}, i64 {stride}, i64 {limit})"));
+   return Ok(result);
+  }
+  if let ValueShape::Array(_,count)=shape{return Ok(count.to_string());}
+  let capacity=shape.sequence_capacity().map_err(|e|CodegenError(e.0))?;
+  let length=self.temp();self.line(format!("{length} = load i64, ptr {pointer}, align 8"));
+  let valid=self.temp();self.line(format!("{valid} = icmp ule i64 {length}, {capacity}"));
+  self.check_false_traps(&valid);Ok(length)
+ }
+ fn nonnegative(&mut self,index:Reg,shape:&ValueShape){
+  if *shape==ValueShape::I64{
+   let valid=self.temp();self.line(format!("{valid} = icmp sge i64 {}, 0",reg(index)));
+   self.check_false_traps(&valid);
+  }
+ }
+ fn read_pointer(&mut self,shape:&ValueShape,pointer:&str,dest:Reg)->Result<()>{
+  if *shape==ValueShape::Bool{
+   let byte=self.temp();self.line(format!("{byte} = load i8, ptr {pointer}, align 1"));
+   let valid=self.temp();self.line(format!("{valid} = icmp ule i8 {byte}, 1"));
+   self.check_false_traps(&valid);
+   self.line(format!("{} = icmp eq i8 {byte}, 1",reg(dest)));
+  }else{self.line(format!("{} = load {}, ptr {pointer}, align 1",reg(dest),ty(shape)?));}
+  Ok(())
+ }
+ fn write_pointer(&mut self,shape:&ValueShape,pointer:&str,value:Reg)->Result<()>{
+  if *shape==ValueShape::Bool{
+   let byte=self.temp();self.line(format!("{byte} = zext i1 {} to i8",reg(value)));
+   self.line(format!("store i8 {byte}, ptr {pointer}, align 1"));
+  }else{self.line(format!("store {} {}, ptr {pointer}, align 1",ty(shape)?,reg(value)));}
+  Ok(())
+ }
+ fn copy_bytes(&mut self,dest:&str,source:&str,length:&str){
+  if self.native_profile{let cost=self.temp();self.line(format!("{cost} = udiv i64 {length}, 64"));self.native_tick(&cost);}
+  self.line(format!("call void @llvm.memcpy.p0.p0.i64(ptr align 1 {dest}, ptr align 1 {source}, i64 {length}, i1 false)"));
+ }
+ fn text_boundary(&mut self,pointer:&str,length:&str,index:&str,data_offset:usize){
+  let at_end=self.temp();self.line(format!("{at_end} = icmp eq i64 {index}, {length}"));
+  let id=self.next;self.next+=1;
+  self.line(format!("br i1 {at_end}, label %textboundary{id}, label %textcheck{id}"));
+  self.label(format!("textcheck{id}"));
+  let offset=self.temp();self.line(format!("{offset} = add i64 {index}, {data_offset}"));
+  let address=self.byte_pointer(pointer,&offset);
+  let byte=self.temp();self.line(format!("{byte} = load i8, ptr {address}, align 1"));
+  let bits=self.temp();self.line(format!("{bits} = and i8 {byte}, 192"));
+  let valid=self.temp();self.line(format!("{valid} = icmp ne i8 {bits}, 128"));
+  self.check_false_traps(&valid);
+  self.line(format!("br label %textboundary{id}"));self.label(format!("textboundary{id}"));
+ }
+ fn text_equal(&mut self,shape:&ValueShape,left:Reg,right:Reg,dest:Reg,negated:bool)->Result<()>{
+  let lhs=self.sequence_pointer(shape,left)?;let rhs=self.sequence_pointer(shape,right)?;
+  let llen=self.checked_length(shape,&lhs)?;let rlen=self.checked_length(shape,&rhs)?;
+  let offset=Self::data_offset(shape).to_string();
+  let lbytes=self.byte_pointer(&lhs,&offset);let rbytes=self.byte_pointer(&rhs,&offset);
+  let samelen=self.temp();self.line(format!("{samelen} = icmp eq i64 {llen}, {rlen}"));
+  // Heap buffers have independent capacities. Never read the left length
+  // from a shorter right allocation when lengths differ.
+  let compared_len=self.temp();self.line(format!("{compared_len} = select i1 {samelen}, i64 {llen}, i64 0"));
+  let compared=self.temp();self.line(format!("{compared} = call i32 @memcmp(ptr {lbytes}, ptr {rbytes}, i64 {compared_len})"));
+  let samebytes=self.temp();self.line(format!("{samebytes} = icmp eq i32 {compared}, 0"));
+  let equal=if negated{self.temp()}else{reg(dest)};
+  self.line(format!("{equal} = and i1 {samebytes}, {samelen}"));
+  if negated{self.line(format!("{} = xor i1 {equal}, true",reg(dest)));}Ok(())
+ }
+ fn print_text(&mut self,shape:&ValueShape,source:Reg)->Result<()>{
+  let pointer=self.sequence_pointer(shape,source)?;
+  let length=self.checked_length(shape,&pointer)?;
+  let entry=self.current_label.clone();let id=self.next;self.next+=1;
+  let cursor=self.temp();let next=self.temp();
+  self.line(format!("br label %textprint{id}"));self.label(format!("textprint{id}"));
+  self.line(format!("{cursor} = phi i64 [ 0, %{entry} ], [ {next}, %textbyte{id} ]"));
+  let more=self.temp();self.line(format!("{more} = icmp ult i64 {cursor}, {length}"));
+  self.line(format!("br i1 {more}, label %textbyte{id}, label %textprinted{id}"));
+  self.label(format!("textbyte{id}"));
+  let offset=self.temp();self.line(format!("{offset} = add i64 {cursor}, {}",Self::data_offset(shape)));
+  let address=self.byte_pointer(&pointer,&offset);
+  let byte=self.temp();self.line(format!("{byte} = load i8, ptr {address}, align 1"));
+  let wide=self.temp();self.line(format!("{wide} = zext i8 {byte} to i32"));
+  self.line(format!("call i32 @putchar(i32 {wide})"));
+  self.line(format!("{next} = add i64 {cursor}, 1"));
+  self.line(format!("br label %textprint{id}"));self.label(format!("textprinted{id}"));Ok(())
+ }
+ fn text_query(&mut self,output:&ValueShape,dest:Reg,source:Reg,needle:Reg,
+  query:&nested::TextQuery)->Result<()>{
+  use nested::TextQuery;
+  let source=reg(source);let needle=reg(needle);
+  let length=self.checked_length(&ValueShape::HeapText,&source)?;
+  let needle_length=self.checked_length(&ValueShape::HeapText,&needle)?;
+  let data=self.byte_pointer(&source,"24");let pattern=self.byte_pointer(&needle,"24");
+  let result=self.stack_value(output,"zeroinitializer")?;
+  let id=self.next;self.next+=1;
+  let enough=self.temp();self.line(format!("{enough} = icmp ule i64 {needle_length}, {length}"));
+  self.line(format!("br i1 {enough}, label %textqueryentry{id}, label %textquerydone{id}"));
+  self.label(format!("textqueryentry{id}"));
+  let position=match query{
+   TextQuery::StartsWith|TextQuery::EndsWith=>{
+    let offset=if matches!(query,TextQuery::EndsWith){
+     let offset=self.temp();self.line(format!("{offset} = sub i64 {length}, {needle_length}"));offset
+    }else{"0".to_string()};
+    let candidate=self.byte_pointer(&data,&offset);
+    let compared=self.temp();self.line(format!("{compared} = call i32 @memcmp(ptr {candidate}, ptr {pattern}, i64 {needle_length})"));
+    let matches=self.temp();self.line(format!("{matches} = icmp eq i32 {compared}, 0"));
+    self.line(format!("br i1 {matches}, label %textqueryfound{id}, label %textquerydone{id}"));
+    offset
+   }
+   TextQuery::Contains|TextQuery::Find=>{
+    // Subtract only after proving the needle fits. Every candidate then
+    // has needle_length initialized bytes remaining in the source.
+    let last=self.temp();self.line(format!("{last} = sub i64 {length}, {needle_length}"));
+    let cursor=self.temp();let next=self.temp();
+    self.line(format!("br label %textqueryloop{id}"));self.label(format!("textqueryloop{id}"));
+    self.line(format!("{cursor} = phi i64 [ 0, %textqueryentry{id} ], [ {next}, %textquerynext{id} ]"));
+    let candidate=self.byte_pointer(&data,&cursor);
+    let compared=self.temp();self.line(format!("{compared} = call i32 @memcmp(ptr {candidate}, ptr {pattern}, i64 {needle_length})"));
+    let matches=self.temp();self.line(format!("{matches} = icmp eq i32 {compared}, 0"));
+    self.line(format!("br i1 {matches}, label %textqueryfound{id}, label %textqueryadvance{id}"));
+    self.label(format!("textqueryadvance{id}"));
+    let final_candidate=self.temp();self.line(format!("{final_candidate} = icmp eq i64 {cursor}, {last}"));
+    self.line(format!("br i1 {final_candidate}, label %textquerydone{id}, label %textquerynext{id}"));
+    self.label(format!("textquerynext{id}"));self.line(format!("{next} = add i64 {cursor}, 1"));
+    self.line(format!("br label %textqueryloop{id}"));cursor
+   }
+  };
+  self.label(format!("textqueryfound{id}"));
+  if matches!(query,TextQuery::Find){
+   let slot=output.variant_slot(SumVariant::Some).map_err(|e|CodegenError(e.0))?;
+   self.line(format!("store i8 {}, ptr {result}, align 1",slot.tag));
+   let payload=self.byte_pointer(&result,&slot.payload_offset.ok_or_else(||CodegenError("String find requires Option<u64>".into()))?.to_string());
+   self.line(format!("store i64 {position}, ptr {payload}, align 1"));
+  }else{self.line(format!("store i1 true, ptr {result}, align 1"));}
+  self.line(format!("br label %textquerydone{id}"));self.label(format!("textquerydone{id}"));
+  self.line(format!("{} = load {}, ptr {result}, align 8",reg(dest),ty(output)?));Ok(())
  }
  fn check_false_traps(&mut self,condition:&str){
   let id=self.next;self.next+=1;
@@ -82,6 +867,7 @@ impl Writer{
  /// subexpressions. Exhaustion returns failure; it never traps or
  /// publishes state. Phi instructions must remain before this tick.
  fn budget_tick(&mut self){
+  if self.native_profile{self.native_tick("1");return;}
   let current=self.temp();
   self.line(format!("{current} = load i64, ptr %fuel, align 8"));
   let positive=self.temp();
@@ -91,14 +877,49 @@ impl Writer{
   self.line(format!("{next} = sub i64 {current}, 1"));
   self.line(format!("store i64 {next}, ptr %fuel, align 8"));
  }
+ fn native_tick(&mut self,cost:&str){let valid=self.temp();self.line(format!("{valid} = call i1 @ucell_native_tick_v1(i64 {cost})"));self.check_false_traps(&valid);}
  fn tag(&mut self,shape:&ValueShape,source:Reg)->Result<String>{
+  let max=match shape{
+   ValueShape::Option(_)|ValueShape::Result(_,_)=>1,
+   ValueShape::Enum{variants,..} if !variants.is_empty()=>variants.len()-1,
+   _=>return fail("native tag test requires a nonempty enum or sum"),
+  };
   let aggregate=ty(shape)?;
   let tag=self.temp();
   self.line(format!("{tag} = extractvalue {aggregate} {}, 0",reg(source)));
   let valid=self.temp();
-  self.line(format!("{valid} = icmp ule i8 {tag}, 1"));
+  self.line(format!("{valid} = icmp ule i8 {tag}, {max}"));
   self.check_false_traps(&valid);
   Ok(tag)
+ }
+ fn value_byte(&mut self,shape:&ValueShape,source:Reg,byte:usize)->Result<String>{
+  Ok(match shape{
+   ValueShape::I64|ValueShape::U64=>{
+    let part=if byte==0{reg(source)}else{
+     let shifted=self.temp();
+     self.line(format!("{shifted} = lshr i64 {}, {}",reg(source),byte*8));
+     shifted
+    };
+    let narrow=self.temp();
+    self.line(format!("{narrow} = trunc i64 {part} to i8"));narrow
+   }
+   ValueShape::Bool=>{
+    let narrow=self.temp();
+    self.line(format!("{narrow} = zext i1 {} to i8",reg(source)));narrow
+   }
+   ValueShape::HeapText|ValueShape::Vector(_)|ValueShape::Map(_)|ValueShape::Binary=>{
+    let bits=self.temp();self.line(format!("{bits} = ptrtoint ptr {} to i64",reg(source)));
+    let shifted=if byte==0{bits}else{
+     let shifted=self.temp();self.line(format!("{shifted} = lshr i64 {bits}, {}",byte*8));shifted
+    };
+    let narrow=self.temp();self.line(format!("{narrow} = trunc i64 {shifted} to i8"));narrow
+   }
+   _=>{
+    let narrow=self.temp();
+    self.line(format!("{narrow} = extractvalue {} {}, {byte}",ty(shape)?,reg(source)));
+    narrow
+   }
+  })
  }
  fn make(&mut self,shape:&ValueShape,dest:Reg,variant:SumVariant,
   payload:Option<Reg>,kinds:&[ValueShape])->Result<()>{
@@ -117,35 +938,14 @@ impl Writer{
    CodegenError("native recursive constructor has no payload offset".into())
   )?;
   let bytes=size(child)?;
+  if bytes==0{
+   let pointer=self.stack_value(shape,&first)?;
+   self.line(format!("{} = load {aggregate}, ptr {pointer}, align 8",reg(dest)));
+   return Ok(());
+  }
   let mut aggregate_value=first;
   for byte in 0..bytes{
-   let encoded=match child{
-    ValueShape::I64|ValueShape::U64=>{
-     let part=if byte==0{reg(payload)}else{
-      let shifted=self.temp();
-      self.line(format!(
-       "{shifted} = lshr i64 {}, {}",reg(payload),byte*8
-      ));
-      shifted
-     };
-     let narrow=self.temp();
-     self.line(format!("{narrow} = trunc i64 {part} to i8"));
-     narrow
-    }
-    ValueShape::Bool=>{
-     let narrow=self.temp();
-     self.line(format!("{narrow} = zext i1 {} to i8",reg(payload)));
-     narrow
-    }
-    ValueShape::Option(_)|ValueShape::Result(_,_)=>{
-     let narrow=self.temp();
-     self.line(format!(
-      "{narrow} = extractvalue {} {}, {byte}",
-      ty(child)?,reg(payload)
-     ));
-     narrow
-    }
-   };
+   let encoded=self.value_byte(child,payload,byte)?;
    let target=if byte+1==bytes{reg(dest)}else{self.temp()};
    self.line(format!(
     "{target} = insertvalue {aggregate} {aggregate_value}, i8 {encoded}, {}",
@@ -171,8 +971,24 @@ impl Writer{
   let offset=slot.payload_offset.ok_or_else(||
    CodegenError("nested extraction has no offset".into())
   )?;
+  self.read_value(shape,source,child,offset,dest)
+ }
+ fn read_value(&mut self,shape:&ValueShape,source:Reg,child:&ValueShape,
+  offset:usize,dest:Reg)->Result<()>{
   let outer=ty(shape)?;
   match child{
+   ValueShape::HeapText|ValueShape::Vector(_)|ValueShape::Map(_)|ValueShape::Binary=>{
+    let mut combined="0".to_string();
+    for byte in 0..8{
+     let raw=self.temp();self.line(format!("{raw} = extractvalue {outer} {}, {}",reg(source),offset+byte));
+     let wide=self.temp();self.line(format!("{wide} = zext i8 {raw} to i64"));
+     let part=if byte==0{wide}else{
+      let shifted=self.temp();self.line(format!("{shifted} = shl i64 {wide}, {}",byte*8));shifted
+     };
+     let next=self.temp();self.line(format!("{next} = or i64 {combined}, {part}"));combined=next;
+    }
+    self.line(format!("{} = inttoptr i64 {combined} to ptr",reg(dest)));
+   }
    ValueShape::I64|ValueShape::U64=>{
     let mut combined="0".to_string();
     for byte in 0..8{
@@ -202,9 +1018,16 @@ impl Writer{
     self.check_false_traps(&valid);
     self.line(format!("{} = icmp eq i8 {raw}, 1",reg(dest)));
    }
-   ValueShape::Option(_)|ValueShape::Result(_,_)=>{
+   ValueShape::Option(_)|ValueShape::Result(_,_)|
+   ValueShape::Struct{..}|ValueShape::Enum{..}|ValueShape::Text|
+   ValueShape::Array(_,_)|ValueShape::Slice(_)=>{
     let inner=ty(child)?;
     let length=size(child)?;
+    if length==0{
+     let pointer=self.stack_value(child,"zeroinitializer")?;
+     self.line(format!("{} = load {inner}, ptr {pointer}, align 8",reg(dest)));
+     return Ok(());
+    }
     let mut combined="zeroinitializer".to_string();
     for byte in 0..length{
      let part=self.temp();
@@ -268,11 +1091,22 @@ impl Writer{
  }
  pub(super) fn operation(&mut self,f:&Function,op:&Op,all:&HashMap<String,Signature>)
  ->Result<()>{
+  if self.map_binary_operation(f,op)?{return Ok(());}
+  if self.vector_operation(f,op)?{return Ok(());}
   let kind=|r:Reg|f.kinds.get(r.0).ok_or_else(||
    CodegenError("nested LLVM missing register type".into())
   );
   match op{
    Op::Const{dest,value}=>{
+    if *kind(*dest)?==ValueShape::HeapText{
+     let Value::Text(text)=value else{return fail("heap String constant requires text value");};
+     let length=text.len().to_string();
+     let pointer=self.allocate_heap(&ValueShape::HeapText,&length,&length)?;
+     let literal=format!("@.{}.{}",self.literal_prefix,self.literals.len());
+     self.literals.push(format!("{literal} = private unnamed_addr constant [{} x i8] {}",text.len()+1,super::llvm_c_string(text)));
+     let destination=self.byte_pointer(&pointer,"24");self.copy_bytes(&destination,&literal,&length);
+     self.finish_pointer(*dest,&pointer);return Ok(());
+    }
     match value{
      Value::I64(n)=>self.line(format!(
       "{} = add i64 0, {n}",reg(*dest)
@@ -283,7 +1117,215 @@ impl Writer{
      Value::Bool(n)=>self.line(format!(
       "{} = icmp eq i1 {}, true",reg(*dest),n
      )),
+     Value::Text(text)=>{
+      let encoded=ValueShape::Text.encode(&Value::Text(text.clone())).map_err(|e|CodegenError(e.0))?;
+      let mut bytes=encoded.iter().enumerate().filter(|(_,byte)|**byte!=0).collect::<Vec<_>>();
+      if bytes.is_empty(){bytes.push((0,&encoded[0]));}
+      let mut prior="zeroinitializer".to_string();
+      for (index,(offset,byte)) in bytes.iter().enumerate(){
+       let target=if index+1==bytes.len(){reg(*dest)}else{self.temp()};
+       self.line(format!("{target} = insertvalue {} {prior}, i8 {byte}, {offset}",ty(&ValueShape::Text)?));
+       prior=target;
+      }
+     }
      _=>return fail("native nested Const expects scalar value"),
+    }
+   }
+   Op::Array{dest,elements}=>{
+    let shape=kind(*dest)?;let pointer=self.stack_value(shape,"zeroinitializer")?;
+    for (index,value) in elements.iter().enumerate(){
+     let (offset,child)=shape.element_slot(index).map_err(|e|CodegenError(e.0))?;
+     let address=self.byte_pointer(&pointer,&offset.to_string());
+     self.write_pointer(child,&address,*value)?;
+    }
+    self.line(format!("{} = load {}, ptr {pointer}, align 8",reg(*dest),ty(shape)?));
+   }
+   Op::Clone{dest,source}=>{
+    // Bitwise value copy; the ownership plan retains its managed fields
+    // after definition. Vec buffers remain shared until a snapshot write.
+    let shape=kind(*source)?;let pointer=self.stack_value(shape,&reg(*source))?;
+    self.line(format!("{} = load {}, ptr {pointer}, align 8",reg(*dest),ty(shape)?));
+   }
+   Op::Index{dest,source,index}|Op::WithIndex{dest,source,index,..}=>{
+    let shape=kind(*source)?;
+    if matches!(op,Op::WithIndex{..})&&matches!(shape,ValueShape::Map(_)|ValueShape::Binary){
+     return fail("native Map/Binary index assignment is not supported");
+    }
+    let child=shape.sequence_element().map_err(|e|CodegenError(e.0))?;
+    let pointer=self.sequence_pointer(shape,*source)?;
+    let length=self.checked_length(shape,&pointer)?;
+    self.nonnegative(*index,kind(*index)?);
+    let valid=self.temp();self.line(format!("{valid} = icmp ult i64 {}, {length}",reg(*index)));
+    self.check_false_traps(&valid);
+    let stride=if *shape==ValueShape::Binary{1}else{size(child)?};
+    let offset=self.temp();self.line(format!("{offset} = mul i64 {}, {stride}",reg(*index)));
+    let offset=if Self::data_offset(shape)!=0{
+     let result=self.temp();self.line(format!("{result} = add i64 {offset}, {}",Self::data_offset(shape)));result
+    }else{offset};
+    if let Op::WithIndex{value,..}=op{
+     let pointer=if matches!(shape,ValueShape::Vector(_)){
+      let capacity=self.heap_capacity(shape,&pointer)?;
+      self.snapshot_heap(shape,&pointer,shape,&length,&capacity)?
+     }else{pointer};
+     let address=self.byte_pointer(&pointer,&offset);
+     if matches!(shape,ValueShape::Vector(_)) && child.contains_heap(){
+      // The cloned buffer already owns its copied element. Protect the
+      // replacement before dropping that reference, even for aliases.
+      self.manage_value(child,&reg(*value),true)?;
+      let previous=self.temp();self.line(format!("{previous} = load {}, ptr {address}, align 1",ty(child)?));
+      self.manage_value(child,&previous,false)?;
+     }
+     self.write_pointer(child,&address,*value)?;
+     if Self::heap(shape){self.finish_pointer(*dest,&pointer);}else{
+      self.line(format!("{} = load {}, ptr {pointer}, align 8",reg(*dest),ty(shape)?));
+     }
+    }else{
+     let address=self.byte_pointer(&pointer,&offset);
+     if *shape==ValueShape::Binary{
+      let byte=self.temp();self.line(format!("{byte} = load i8, ptr {address}, align 1"));
+      self.line(format!("{} = zext i8 {byte} to i64",reg(*dest)));
+     }else{self.read_pointer(child,&address,*dest)?;}
+    }
+   }
+   Op::Len{dest,source}=>{
+    let shape=kind(*source)?;let pointer=self.sequence_pointer(shape,*source)?;
+    let length=self.checked_length(shape,&pointer)?;
+    self.line(format!("{} = add i64 0, {length}",reg(*dest)));
+   }
+   Op::Slice{dest,source,start,end}=>{
+    let shape=kind(*source)?;let output=kind(*dest)?;
+    if matches!(shape,ValueShape::Map(_)){return fail("native Map slicing is not supported");}
+    let pointer=self.sequence_pointer(shape,*source)?;
+    let length=self.checked_length(shape,&pointer)?;
+    self.nonnegative(*start,kind(*start)?);self.nonnegative(*end,kind(*end)?);
+    let ordered=self.temp();self.line(format!("{ordered} = icmp ule i64 {}, {}",reg(*start),reg(*end)));
+    self.check_false_traps(&ordered);
+    let within=self.temp();self.line(format!("{within} = icmp ule i64 {}, {length}",reg(*end)));
+    self.check_false_traps(&within);
+    let stride=if matches!(shape,ValueShape::Text|ValueShape::HeapText){
+     self.text_boundary(&pointer,&length,&reg(*start),Self::data_offset(shape));
+     self.text_boundary(&pointer,&length,&reg(*end),Self::data_offset(shape));1
+    }else if *shape==ValueShape::Binary{1}else{size(shape.sequence_element().map_err(|e|CodegenError(e.0))?)?};
+    let count=self.temp();self.line(format!("{count} = sub i64 {}, {}",reg(*end),reg(*start)));
+    let destination=if Self::heap(output){self.allocate_heap(output,&count,&count)?}else{
+     let destination=self.stack_value(output,"zeroinitializer")?;
+     self.line(format!("store i64 {count}, ptr {destination}, align 8"));destination
+    };
+    let offset=self.temp();self.line(format!("{offset} = mul i64 {}, {stride}",reg(*start)));
+    let offset=if Self::data_offset(shape)!=0{
+     let next=self.temp();self.line(format!("{next} = add i64 {offset}, {}",Self::data_offset(shape)));next
+    }else{offset};
+    let bytes=self.temp();self.line(format!("{bytes} = mul i64 {count}, {stride}"));
+    let source=self.byte_pointer(&pointer,&offset);let target=self.byte_pointer(&destination,&Self::data_offset(output).to_string());
+    self.copy_bytes(&target,&source,&bytes);
+    self.manage_elements(output,&destination,&count,true)?;
+    if Self::heap(output){self.finish_pointer(*dest,&destination);}else{
+     self.line(format!("{} = load {}, ptr {destination}, align 8",reg(*dest),ty(output)?));
+    }
+   }
+   Op::TextClone{dest,source}=>{
+    let shape=kind(*source)?;let pointer=self.sequence_pointer(shape,*source)?;
+    let length=self.checked_length(shape,&pointer)?;
+    if Self::heap(shape){
+     let target=self.snapshot_heap(shape,&pointer,kind(*dest)?,&length,&length)?;
+     self.finish_pointer(*dest,&target);
+    }else{
+     self.line(format!("{} = load {}, ptr {pointer}, align 8",reg(*dest),ty(shape)?));
+    }
+   }
+   Op::TextSplice{dest,source,start,end,replacement}=>{
+    let shape=kind(*source)?;let pointer=reg(*source);let replacement=reg(*replacement);
+    let length=self.checked_length(shape,&pointer)?;
+    let replacement_length=self.checked_length(shape,&replacement)?;
+    self.nonnegative(*start,kind(*start)?);self.nonnegative(*end,kind(*end)?);
+    let ordered=self.temp();self.line(format!("{ordered} = icmp ule i64 {}, {}",reg(*start),reg(*end)));
+    self.check_false_traps(&ordered);
+    let within=self.temp();self.line(format!("{within} = icmp ule i64 {}, {length}",reg(*end)));
+    self.check_false_traps(&within);
+    self.text_boundary(&pointer,&length,&reg(*start),24);
+    self.text_boundary(&pointer,&length,&reg(*end),24);
+    let removed=self.temp();self.line(format!("{removed} = sub i64 {}, {}",reg(*end),reg(*start)));
+    let kept=self.temp();self.line(format!("{kept} = sub i64 {length}, {removed}"));
+    let newlen=self.checked_sum(&kept,&replacement_length);
+    let destination=self.allocate_heap(kind(*dest)?,&newlen,&newlen)?;
+    let data=self.byte_pointer(&pointer,"24");let output=self.byte_pointer(&destination,"24");
+    self.copy_bytes(&output,&data,&reg(*start));
+    let middle=self.byte_pointer(&output,&reg(*start));let replacement_data=self.byte_pointer(&replacement,"24");
+    self.copy_bytes(&middle,&replacement_data,&replacement_length);
+    let suffix_source=self.byte_pointer(&data,&reg(*end));
+    let suffix_offset=self.checked_sum(&reg(*start),&replacement_length);
+    let suffix_destination=self.byte_pointer(&output,&suffix_offset);
+    let suffix_length=self.temp();self.line(format!("{suffix_length} = sub i64 {length}, {}",reg(*end)));
+    self.copy_bytes(&suffix_destination,&suffix_source,&suffix_length);
+    self.finish_pointer(*dest,&destination);
+   }
+   Op::TextTruncate{dest,source,length:requested}=>{
+    let shape=kind(*source)?;let pointer=reg(*source);
+    let length=self.checked_length(shape,&pointer)?;
+    self.nonnegative(*requested,kind(*requested)?);
+    let shorter=self.temp();self.line(format!("{shorter} = icmp ult i64 {}, {length}",reg(*requested)));
+    let selected=self.temp();self.line(format!("{selected} = select i1 {shorter}, i64 {}, i64 {length}",reg(*requested)));
+    self.text_boundary(&pointer,&length,&selected,24);
+    let destination=self.snapshot_heap(shape,&pointer,kind(*dest)?,&selected,&selected)?;
+    self.finish_pointer(*dest,&destination);
+   }
+   Op::TextQuery{dest,source,needle,query}=>{
+    self.text_query(kind(*dest)?,*dest,*source,*needle,query)?;
+   }
+   Op::TextConcat{dest,left,right}=>{
+    let shape=kind(*dest)?;
+    let lhs=self.sequence_pointer(shape,*left)?;let rhs=self.sequence_pointer(shape,*right)?;
+    let llen=self.checked_length(shape,&lhs)?;let rlen=self.checked_length(shape,&rhs)?;
+    let total=self.checked_sum(&llen,&rlen);
+    let destination=if Self::heap(shape){self.allocate_heap(shape,&total,&total)?}else{
+     let valid=self.temp();self.line(format!("{valid} = icmp ule i64 {total}, 240"));self.check_false_traps(&valid);
+     let destination=self.stack_value(shape,"zeroinitializer")?;
+     self.line(format!("store i64 {total}, ptr {destination}, align 8"));destination
+    };
+    let data_offset=Self::data_offset(shape).to_string();
+    let target=self.byte_pointer(&destination,&data_offset);let source=self.byte_pointer(&lhs,&data_offset);
+    self.copy_bytes(&target,&source,&llen);
+    let offset=self.temp();self.line(format!("{offset} = add i64 {llen}, {data_offset}"));
+    let target=self.byte_pointer(&destination,&offset);let source=self.byte_pointer(&rhs,&data_offset);
+    self.copy_bytes(&target,&source,&rlen);
+    if Self::heap(shape){self.finish_pointer(*dest,&destination);}else{
+     self.line(format!("{} = load {}, ptr {destination}, align 8",reg(*dest),ty(shape)?));
+    }
+   }
+   Op::Record{dest,fields}=>{
+    let shape=kind(*dest)?;
+    let aggregate=ty(shape)?;
+    let pointer=self.stack_value(shape,"zeroinitializer")?;
+    for (index,source) in fields.iter().enumerate(){
+     let (offset,child)=shape.field_slot(index).map_err(|e|CodegenError(e.0))?;
+     let address=self.byte_pointer(&pointer,&offset.to_string());
+     self.write_pointer(child,&address,*source)?;
+    }
+    self.line(format!("{} = load {aggregate}, ptr {pointer}, align 8",reg(*dest)));
+   }
+   Op::Field{dest,source,index}=>{
+    let shape=kind(*source)?;
+    let (offset,child)=shape.field_slot(*index).map_err(|e|CodegenError(e.0))?;
+    self.read_value(shape,*source,child,offset,*dest)?;
+   }
+   Op::WithField{dest,source,index,value}=>{
+    let shape=kind(*source)?;
+    let (offset,child)=shape.field_slot(*index).map_err(|e|CodegenError(e.0))?;
+    let aggregate=ty(shape)?;
+    let bytes=size(child)?;
+    if bytes==0{
+     let pointer=self.stack_value(shape,&reg(*source))?;
+     self.line(format!("{} = load {aggregate}, ptr {pointer}, align 8",reg(*dest)));
+     return Ok(());
+    }
+    let mut combined=reg(*source);
+    for byte in 0..bytes{
+     let encoded=self.value_byte(child,*value,byte)?;
+     let output=if byte+1==bytes{reg(*dest)}else{self.temp()};
+     self.line(format!(
+      "{output} = insertvalue {aggregate} {combined}, i8 {encoded}, {}",offset+byte
+     ));
+     combined=output;
     }
    }
    Op::Make{dest,variant,payload}=>{
@@ -302,6 +1344,7 @@ impl Writer{
     self.extract(kind(*source)?,*dest,*source,*variant,&f.kinds)?;
    }
    Op::Equal{dest,left,right}=>{
+    if matches!(kind(*left)?,ValueShape::Text|ValueShape::HeapText){return self.text_equal(kind(*left)?,*left,*right,*dest,false);}
     let lhs=ty(kind(*left)?)?;
     self.line(format!(
      "{} = icmp eq {lhs} {}, {}",reg(*dest),reg(*left),reg(*right)
@@ -336,6 +1379,7 @@ impl Writer{
       ));
      }
      Binary::NotEqual=>{
+      if matches!(source,ValueShape::Text|ValueShape::HeapText){return self.text_equal(source,*left,*right,*dest,true);}
       self.line(format!(
        "{} = icmp ne {} {}, {}",reg(*dest),ty(source)?,
        reg(*left),reg(*right)
@@ -352,9 +1396,49 @@ impl Writer{
     )),
    },
    Op::Call{name,args,..}|Op::CallUnit{name,args}=>{
+    if ucellc_mir::codecs::is_builtin(name){
+     let Op::Call{dest,..}=op else{return fail("native value intrinsic requires a result");};
+     return self.value_codec(f,*dest,name,args);
+    }
     let sig=all.get(name).ok_or_else(||
      CodegenError("missing native recursive call signature".into())
     )?;
+    if self.native_profile{
+     if matches!(name.as_str(),"print"|"print_i64"|"print_u64"|"print_bool"){
+      let [arg]=args.as_slice()else{return fail("native print requires one argument");};let valid=self.temp();
+      if name=="print"{
+       let shape=kind(*arg)?;let pointer=self.sequence_pointer(shape,*arg)?;let length=self.checked_length(shape,&pointer)?;let data=self.byte_pointer(&pointer,&Self::data_offset(shape).to_string());
+       self.line(format!("{valid} = call i1 @ucell_native_output_v1(ptr {data}, i64 {length})"));
+      }else{
+       let(value,tag)=match name.as_str(){"print_i64"=>(reg(*arg),0),"print_u64"=>(reg(*arg),1),_=>{let value=self.temp();self.line(format!("{value} = zext i1 {} to i64",reg(*arg)));(value,2)}};
+       self.line(format!("{valid} = call i1 @ucell_native_number_v1(i32 {tag}, i64 {value})"));
+      }
+      self.check_false_traps(&valid);return Ok(());
+     }
+     let arguments=args.iter().zip(&sig.parameters).map(|(arg,shape)|Ok(format!("{} {}",ty(shape)?,reg(*arg)))).collect::<Result<Vec<_>>>()?.join(", ");
+     let result=match &sig.result{Some(shape)=>format!("{{ i1, {} }}",ty(shape)?),None=>"{ i1 }".into()};
+     let answer=self.temp();self.line(format!("{answer} = call {result} @{}({}ptr %fuel)",symbol(name)?,if arguments.is_empty(){String::new()}else{format!("{arguments}, ")}));
+     let valid=self.temp();self.line(format!("{valid} = extractvalue {result} {answer}, 0"));self.check_false_traps(&valid);
+     if let Op::Call{dest,..}=op{self.line(format!("{} = extractvalue {result} {answer}, 1",reg(*dest)));}return Ok(());
+    }
+    if let Op::CallUnit{..}=op{
+     if name=="print"{return self.print_text(kind(args[0])?,args[0]);}
+     let format=match name.as_str(){
+      "print_i64"=>Some("i64"),"print_u64"=>Some("u64"),
+      "print_bool"=>Some("bool"),_=>None,
+     };
+     if let Some(format)=format{
+      let value=if name=="print_bool"{
+       let widened=self.temp();
+       self.line(format!("{widened} = zext i1 {} to i32",reg(args[0])));
+       format!("i32 {widened}")
+      }else{format!("i64 {}",reg(args[0]))};
+      self.line(format!(
+       "call i32 (ptr, ...) @printf(ptr @.ucell.nested.format.{format}, {value})"
+      ));
+      return Ok(());
+     }
+    }
     let args=args.iter().zip(&sig.parameters).map(|(arg,kind)|
      Ok(format!("{} {}",ty(kind)?,reg(*arg)))
     ).collect::<Result<Vec<_>>>()?.join(", ");
@@ -372,14 +1456,30 @@ impl Writer{
      "{} = phi {} {incoming}",reg(*dest),ty(kind(*dest)?)?
     ));
    }
+   _=>return fail("unsupported native MIR operation"),
   }
   Ok(())
  }
  fn function(&mut self,f:&Function,all:&HashMap<String,Signature>)
  ->Result<String>{
-  self.lines.clear();self.next=0;self.tails.clear();
+  self.lines.clear();self.next=0;self.tails.clear();self.allocas.clear();self.managed.clear();self.literals.clear();
   self.recoverable=f.recoverable;
+  if f.recoverable && !self.native_profile && f.kinds.iter().chain(&f.captures).any(ValueShape::contains_heap){
+   return fail("native Actor frames cannot contain heap String or Vec values");
+  }
+  let ownership=ucellc_mir::heap_ownership::plan(f).map_err(|e|CodegenError(e.0))?;
+  let obligations=ownership.operations.iter().map(|op|
+   ((op.block.0,op.operation),op.definitions.clone())
+  ).collect::<HashMap<_,_>>();
+  for &register in &ownership.managed{
+   let shape=f.kinds[register.0].clone();let pointer=format!("%managed_r{}",register.0);
+   let native_ty=ty(&shape)?;
+   self.allocas.push(format!("  {pointer} = alloca {native_ty}, align 8"));
+   self.allocas.push(format!("  store {native_ty} zeroinitializer, ptr {pointer}, align 8"));
+   self.managed.push((register,shape,pointer));
+  }
   let name=symbol(&f.name)?;
+  self.literal_prefix=format!("{name}.heapliteral");
   let output=return_ty(f)?;
   let mut args=f.signature.parameters.iter().zip(&f.parameters)
    .map(|(k,r)|Ok(format!("{} {}",ty(k)?,reg(*r))))
@@ -388,12 +1488,28 @@ impl Writer{
   self.lines.push(format!("define {output} @{name}({}) {{",args.join(", ")));
   for (i,block) in f.blocks.iter().enumerate(){
    self.label(format!("bb{i}"));
-   for op in block.operations.iter().take_while(|op|matches!(op,Op::Phi{..})){
+   let phi_count=block.operations.iter().take_while(|op|matches!(op,Op::Phi{..})).count();
+   let mut phi_definitions=Vec::new();
+   for (index,op) in block.operations.iter().take(phi_count).enumerate(){
     self.operation(f,op,all)?;
+    if let Some(definitions)=obligations.get(&(i,index)){phi_definitions.extend(definitions.iter().cloned());}
    }
-   if f.recoverable{self.budget_tick();}
-   for op in block.operations.iter().skip_while(|op|matches!(op,Op::Phi{..})){
+   if i==0{
+    if self.native_profile{
+     let entered=self.temp();self.line(format!("{entered} = call i1 @ucell_native_enter_v1()"));self.line(format!("br i1 {entered}, label %native_entered, label %native_entry_failure"));self.label("native_entered");
+    }
+    let parameters=ownership.parameters.iter().map(|register|
+     ucellc_mir::heap_ownership::ManagedDefinition{
+      register:*register,mode:ucellc_mir::heap_ownership::DefinitionMode::Retain,
+     }
+    ).collect::<Vec<_>>();
+    self.register_managed(&parameters)?;
+   }
+   self.register_managed(&phi_definitions)?;
+   if self.native_profile{self.native_tick(&(block.operations.len()+1).to_string());}else if f.recoverable{self.budget_tick();}
+   for (index,op) in block.operations.iter().enumerate().skip(phi_count){
     self.operation(f,op,all)?;
+    if let Some(definitions)=obligations.get(&(i,index)){self.register_managed(definitions)?;}
     if self.lines.len()>MAX_NATIVE_IR_LINES{
      return fail("native recursive LLVM instruction expansion budget exceeded");
     }
@@ -402,11 +1518,17 @@ impl Writer{
    match block.exit.as_ref().ok_or_else(||
     CodegenError("nested LLVM block has no terminator".into())
    )?{
-    Exit::Return(r)=>self.line(format!(
-     "ret {} {}",ty(&f.kinds[r.0])?,reg(*r)
-    )),
-    Exit::ReturnUnit=>self.line("ret void"),
+    Exit::Return(r)=>{
+     self.manage_value(&f.kinds[r.0],&reg(*r),true)?;
+     self.cleanup_managed()?;
+     self.line(format!("ret {} {}",ty(&f.kinds[r.0])?,reg(*r)));
+    }
+    Exit::ReturnUnit=>{self.cleanup_managed()?;self.line("ret void");},
     Exit::ReturnCaptured{reply,values}=>{
+     if self.native_profile{
+      for value in reply.iter().chain(values){self.manage_value(&f.kinds[value.0],&reg(*value),true)?;}
+      self.cleanup_managed()?;self.line("call void @ucell_native_leave_v1()");
+     }
      let result_ty=return_ty(f)?;
      let status=self.temp();
      self.line(format!(
@@ -432,6 +1554,7 @@ impl Writer{
      "br i1 {}, label %bb{}, label %bb{}",reg(*condition),yes.0,no.0
     )),
     Exit::Trap=>{
+     self.cleanup_managed()?;
      if f.recoverable{
       self.line("br label %actor_failure");
      }else{
@@ -443,9 +1566,16 @@ impl Writer{
   }
   if f.recoverable{
    self.label("actor_failure");
+   if self.native_profile{self.cleanup_managed()?;self.line("call void @ucell_native_leave_v1()");}
    self.line(format!("ret {output} zeroinitializer"));
+   if self.native_profile{self.label("native_entry_failure");self.line(format!("ret {output} zeroinitializer"));}
   }
   self.lines.push("}".into());
+  // Allocate each scratch object once per invocation. Placing alloca at
+  // the source operation would grow the stack on every loop iteration.
+  let entry=self.lines.iter().position(|line|line=="bb0:")
+   .ok_or_else(||CodegenError("native function has no entry block".into()))?+1;
+  self.lines.splice(entry..entry,self.allocas.iter().cloned());
   let mut content=self.lines.join("\n");
   for (block,tail) in &self.tails{
    content=content.replace(&format!("__nested_tail_{block}__"),tail);
@@ -453,7 +1583,8 @@ impl Writer{
   if content.contains("__nested_tail_"){
    return fail("unresolved native nested phi predecessor label");
   }
-  Ok(content)
+  if self.lines.len()>MAX_NATIVE_IR_LINES{return fail("managed LLVM expansion budget exceeded");}
+  Ok(if self.literals.is_empty(){content}else{format!("{}\n{content}",self.literals.join("\n"))})
  }
 }
 /// Emit a native library module without the executable main() shim.
@@ -470,24 +1601,30 @@ pub fn emit_library_ir_captured(
 )->Result<String>{
  let functions=nested::lower_with_captures(program,captures)
   .map_err(|e|CodegenError(e.0))?;
+ emit_functions(&functions)
+}
+fn emit_functions(functions:&[Function])->Result<String>{
+ emit_functions_profile(functions,false)
+}
+fn emit_functions_profile(functions:&[Function],native_profile:bool)->Result<String>{
  // The native Actor ABI has an implicit per-invocation fuel pointer.
  // Calls crossing this boundary without forwarding that pointer would
  // produce incorrect LLVM signatures and evade execution accounting.
  // Until fuel-aware private helper calls are implemented, reject them.
  let fallible=functions.iter().filter(|f|f.recoverable)
   .map(|f|f.name.as_str()).collect::<std::collections::HashSet<_>>();
- for f in &functions{
+ for f in functions{
   for op in f.blocks.iter().flat_map(|block|&block.operations){
    match op{
     Op::Call{name,..}|Op::CallUnit{name,..}
-      if f.recoverable||fallible.contains(name.as_str())=>
+      if !native_profile&&(f.recoverable||fallible.contains(name.as_str()))=>
        return fail("native Actor calls require explicit fuel-aware helper ABI"),
     _=>{}
    }
   }
  }
- let mut all=HashMap::new();
- for f in &functions{
+ let mut all=nested::intrinsic_signatures();
+ for f in functions{
   symbol(&f.name)?;
   for k in f.kinds.iter().chain(f.signature.parameters.iter())
    .chain(f.signature.result.iter()){
@@ -498,6 +1635,13 @@ pub fn emit_library_ir_captured(
  let mut out=vec![
   "; ucell recursive tagged value AOT, private intra-image byte-array ABI".into(),
   "declare void @llvm.trap()".into(),
+  "declare i32 @printf(ptr, ...)".into(),
+  "declare i32 @putchar(i32)".into(),
+  "declare i32 @memcmp(ptr, ptr, i64)".into(),
+  "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)".into(),
+  "@.ucell.nested.format.i64 = private unnamed_addr constant [5 x i8] c\"%lld\\00\"".into(),
+  "@.ucell.nested.format.u64 = private unnamed_addr constant [5 x i8] c\"%llu\\00\"".into(),
+  "@.ucell.nested.format.bool = private unnamed_addr constant [3 x i8] c\"%d\\00\"".into(),
   "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64,i64)".into(),
   "declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64,i64)".into(),
   "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64,i64)".into(),
@@ -505,14 +1649,25 @@ pub fn emit_library_ir_captured(
   "declare { i64, i1 } @llvm.smul.with.overflow.i64(i64,i64)".into(),
   "declare { i64, i1 } @llvm.umul.with.overflow.i64(i64,i64)".into(),
  ];
- for f in &functions{
-  out.push(Writer::new().function(f,&all)?);
+ if native_profile{out.extend(["declare i1 @ucell_native_tick_v1(i64)","declare i1 @ucell_native_enter_v1()","declare void @ucell_native_leave_v1()","declare ptr @ucell_native_alloc_v1(i64)","declare void @ucell_native_free_v1(ptr)","declare i1 @ucell_native_output_v1(ptr, i64)","declare i1 @ucell_native_number_v1(i32, i64)"].map(str::to_owned));}
+ if functions.iter().flat_map(|f|&f.blocks).flat_map(|b|&b.operations)
+  .any(|op|matches!(op,Op::Call{name,..} if ucellc_mir::codecs::is_builtin(name))){
+  out.push("declare i32 @ucell_value_codec_v1(i32, i32, ptr, ptr)".into());
+ }
+ // Copy-only modules never call the heap helpers. Keep their output
+ // small and their recoverable Actor ABI free of unrelated fatal traps.
+ if functions.iter().any(|f|f.kinds.iter().any(ValueShape::contains_heap)){
+  let heap=if native_profile{heap_runtime().replace("call ptr @malloc(i64 %total)","call ptr @ucell_native_alloc_v1(i64 %total)").replace("call void @free(ptr %memory)","call void @ucell_native_free_v1(ptr %memory)").replacen("bad:\n  call void @llvm.trap()\n  unreachable\n}","bad:\n  ret ptr null\n}",1)}else{heap_runtime().into()};out.push(heap);
+ }
+ for f in functions{
+  let mut writer=Writer::new();writer.native_profile=native_profile;out.push(writer.function(f,&all)?);
  }
  Ok(out.join("\n")+"\n")
 }
 pub fn emit_ir(program:&Program)->Result<String>{
- let mut output=emit_library_ir(program)?;
  let functions=nested::lower(program).map_err(|e|CodegenError(e.0))?;
+ // Reuse the same verified MIR for the library and executable wrapper.
+ let mut output=emit_functions(&functions)?;
  let main=functions.iter().find(|f|f.name=="main").ok_or_else(||
   CodegenError("nested program has no main".into())
  )?;
@@ -549,7 +1704,19 @@ pub fn emit_ir(program:&Program)->Result<String>{
    let ok=if matches!(shape,ValueShape::Option(_)){1}else{0};
    out.push(format!("  %success = icmp eq i8 %exittag, {ok}"));
    out.push("  %status = select i1 %success, i32 0, i32 1".into());
+   if shape.contains_heap(){
+    // ucell_main returns one owned aggregate reference to this C shim.
+    // Consume it even though the shim only uses its success tag.
+    let mut dropper=Writer::new();dropper.current_label="exit_ok".into();
+    dropper.manage_value(shape,"%exit",false)?;
+    out.extend(dropper.lines);
+    out.splice(2..2,dropper.allocas);
+   }
    out.push("  ret i32 %status".into());
+  }
+  Some(ValueShape::Struct{..}|ValueShape::Enum{..}|ValueShape::Text|ValueShape::HeapText|
+       ValueShape::Array(_,_)|ValueShape::Slice(_)|ValueShape::Vector(_)|ValueShape::Map(_)|ValueShape::Binary)=>{
+   return fail("native main cannot return String, Vec, Map, Binary, array, slice, struct or enum; return a scalar or unit");
   }
  }
  out.push("}".into());
@@ -558,10 +1725,179 @@ pub fn emit_ir(program:&Program)->Result<String>{
  Ok(output)
 }
 
+/// Compile ordinary Owned MIR segments to recoverable native entries. The host
+/// supplies validated native buffers and a bounded metering context; every
+/// entry consumes/produces logical values before it can suspend again.
+pub fn emit_owned_segments(functions:&[Function],entries:&[String])->Result<String>{
+ let mut converted=functions.to_vec();
+ let names=functions.iter().map(|f|f.name.as_str()).collect::<std::collections::HashSet<_>>();
+ if names.len()!=functions.len(){return fail("duplicate native segment/helper name");}
+ for function in &mut converted{
+  if function.recoverable||!function.captures.is_empty(){return fail("native segment input must be ordinary MIR");}
+  for operation in function.blocks.iter().flat_map(|b|&b.operations){if let Op::Call{name,..}|Op::CallUnit{name,..}=operation{
+   if !names.contains(name.as_str())&&!ucellc_mir::codecs::is_builtin(name)&&!matches!(name.as_str(),"print"|"print_i64"|"print_u64"|"print_bool"){return fail(format!("native segment unsupported external call: {name}"));}
+  }}
+  function.recoverable=true;
+  for block in &mut function.blocks{block.exit=block.exit.take().map(|exit|match exit{Exit::Return(value)=>Exit::ReturnCaptured{reply:Some(value),values:vec![]},Exit::ReturnUnit=>Exit::ReturnCaptured{reply:None,values:vec![]},other=>other});}
+ }
+ let mut output=emit_functions_profile(&converted,true)?;
+ for(index,name)in entries.iter().enumerate(){
+  let function=converted.iter().find(|f|&f.name==name).ok_or_else(||CodegenError("missing native segment entry".into()))?;
+  let mut lines=vec![format!("define {}i32 @ucell_native_segment_{index}(ptr %inputs, ptr %output, ptr %fuel) {{",if cfg!(windows){"dllexport "}else{""}.to_owned()),"entry:".into()];
+  let mut args=Vec::new();
+  for(i,shape)in function.signature.parameters.iter().enumerate(){let t=ty(shape)?;
+   lines.extend([format!("  %slot{i} = getelementptr ptr, ptr %inputs, i64 {i}"),format!("  %input{i} = load ptr, ptr %slot{i}, align 8"),format!("  %value{i} = load {t}, ptr %input{i}, align 1")]);args.push(format!("{t} %value{i}"));
+  }
+  args.push("ptr %fuel".into());let result=return_ty(function)?;
+  lines.push(format!("  %result = call {result} @{}({})",symbol(name)?,args.join(", ")));
+  lines.extend([format!("  %ok = extractvalue {result} %result, 0"),"  br i1 %ok, label %success, label %failure".into(),"success:".into()]);
+  if let Some(shape)=&function.signature.result{let t=ty(shape)?;lines.extend([format!("  %reply = extractvalue {result} %result, 1"),format!("  store {t} %reply, ptr %output, align 1")]);}
+  lines.extend(["  ret i32 0".into(),"failure:".into(),"  ret i32 1".into(),"}".into()]);output.push_str(&lines.join("\n"));output.push('\n');
+ }
+ Ok(output)
+}
+
 #[cfg(test)]
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn heap_helpers_are_emitted_only_for_modules_with_heap_values(){
+  let copy=parse("fn forward(value:Option<i64>)->Option<i64>{return value;}").unwrap();
+  let copy_ir=emit_library_ir(&copy).unwrap();
+  assert!(!copy_ir.contains("@.ucell.heap."),"{copy_ir}");
+  let owned=parse("fn forward(value:String)->String{return value;}").unwrap();
+  let owned_ir=emit_library_ir(&owned).unwrap();
+  assert!(owned_ir.contains("define internal ptr @.ucell.heap.alloc"),"{owned_ir}");
+  assert!(owned_ir.contains("define ptr @ucell_forward(ptr %r0)"),"{owned_ir}");
+ }
+ #[test]
+ fn sequences_and_strings_return_inline_snapshots_with_checked_dynamic_access(){
+  let program=parse(r#"
+   fn returned()->[u64]{let values:[u64;3]=[7,8,9];return values[1..];}
+   fn text(value:String)->String{return str_concat(value,"\0中");}
+   fn main(){
+    let values:[u64]=returned();let index:i64=0;
+    while index<2{print_u64(values[index]);index+=1;}
+    let message:String=text("你");
+    print(message);
+    print_bool(str_eq(str_slice(message,0,3),"你"));
+    print_bool(message!="");
+   }
+  "#).unwrap();
+  let ir=super::super::emit_ir(&program).unwrap();
+  assert!(ir.contains("define [264 x i8] @ucell_returned()"),"{ir}");
+  assert!(ir.contains("define ptr @ucell_text(ptr %r0)"),"{ir}");
+  for opcode in ["icmp sge i64","icmp ult i64","getelementptr i8",
+   "call void @llvm.memcpy.p0.p0.i64","call i32 @putchar","call i32 @memcmp",
+   "textboundary"," = and i8 "]{
+   assert!(ir.contains(opcode),"missing {opcode}: {ir}");
+  }
+  for function in ir.split("define ").skip(1){
+   if let Some(branch)=function.find("  br "){
+    assert!(function.match_indices(" = alloca ").all(|(at,_)|at<branch),
+     "scratch arrays must be allocated before loop/control-flow entry: {function}");
+   }
+  }
+ }
+ #[test]
+ fn empty_arrays_and_zero_sized_record_fields_define_real_native_ssa_values(){
+  let program=parse(r#"
+   struct Empty{array:[u64;0]}
+   enum EmptyChoice{Nothing,Value([u64;0])}
+   fn empty()->[u64;0]{let value:[u64;0]=[];return value;}
+   fn record()->Empty{let value:Empty=Empty{array:empty()};value.array=empty();return value;}
+   fn main()->u64{
+    let value:Empty=record();let choice:EmptyChoice=EmptyChoice::Value(value.array);
+    match choice{EmptyChoice::Nothing=>{return 0;},EmptyChoice::Value(array)=>{return len(array);}}
+   }
+  "#).unwrap();
+  let ir=super::super::emit_ir(&program).unwrap();
+  assert!(ir.contains("define [0 x i8] @ucell_empty()"),"{ir}");
+  assert!(ir.contains(" = load [0 x i8]"),"{ir}");
+ }
+ #[test]
+ fn text_bytes_preserve_embedded_nul_and_main_rejects_sequence_returns(){
+  let ir=super::super::emit_ir(&parse(r#"fn main(){print("a\0b");print("");}"#).unwrap()).unwrap();
+  assert!(ir.contains("@.ucell.heap.alloc(i64 3, i64 3,"),"String length includes embedded NUL: {ir}");
+  assert!(ir.contains("[4 x i8] c\"a\\00b\\00\""),"{ir}");
+  assert!(ir.contains("call i32 @putchar"),"{ir}");
+  for source in [
+   "fn main()->[i64;1]{return [1];}",
+   "fn main()->[i64]{let value:[i64;1]=[1];return value[..];}",
+   "fn main()->String{return \"abc\";}",
+  ]{assert!(super::super::emit_ir(&parse(source).unwrap()).unwrap_err().0.contains("main cannot return"));}
+ }
+ #[test]
+ fn named_structs_and_three_variant_enum_emit_canonical_byte_abi(){
+  let program=parse(r#"
+   struct Point{x:u64,active:bool}
+   struct Boxed{point:Point,label:u64}
+   enum Choice{Empty,Point(Boxed),Count(u64)}
+   fn build(value:u64)->Choice{
+    let item:Boxed=Boxed{label:9,point:Point{active:true,x:value}};
+    item.point.x+=2;
+    return Choice::Point(item);
+   }
+   fn empty()->Choice{return Choice::Empty;}
+   fn number()->Choice{return Choice::Count(5);}
+   fn inspect(value:Choice)->u64{
+    match value{
+     Choice::Empty=>{return 0;},
+     Choice::Point(item)=>{return item.point.x;},
+     Choice::Count(n)=>{return n;}
+    }
+   }
+   fn main()->u64{return inspect(build(7));}
+  "#).unwrap();
+  let ir=super::super::emit_ir(&program).unwrap();
+  assert!(ir.contains("define [32 x i8] @ucell_build(i64 %r0)"),"{ir}");
+  assert!(ir.contains("define i64 @ucell_inspect([32 x i8] %r0)"),"{ir}");
+  assert!(ir.lines().any(|line|line.contains("icmp ule i8")&&line.ends_with(", 2")),"{ir}");
+  assert!(ir.contains("insertvalue [32 x i8] zeroinitializer, i8 0, 0"),"{ir}");
+  assert!(ir.contains("extractvalue [24 x i8]"),"{ir}");
+  assert!(ir.contains("llvm.uadd.with.overflow.i64"),"{ir}");
+ }
+ #[test]
+ fn user_defined_aggregates_keep_native_size_and_main_return_limits(){
+  for source in [
+   "struct Point{x:u64} fn main()->Point{return Point{x:1};}",
+   "enum Choice{Empty,Value(u64)} fn main()->Choice{return Choice::Empty;}",
+  ]{
+   assert!(super::super::emit_ir(&parse(source).unwrap()).unwrap_err().0
+    .contains("main cannot return"));
+  }
+  let fields=(0..33).map(|n|format!("x{n}:u64")).collect::<Vec<_>>().join(",");
+  let source=format!("struct Large{{{fields}}} fn use_large(value:Large)->u64{{return value.x0;}} fn main()->u64{{return 0;}}");
+  assert!(super::super::emit_ir(&parse(&source).unwrap()).unwrap_err().0
+   .contains("256-byte"));
+ }
+ #[test]
+ fn enum_match_joins_use_real_llvm_tails_and_numeric_output_uses_printf(){
+  let program=parse(r#"
+   struct Point{x:i64,flag:bool}
+   enum Choice{Empty,Value(i64)}
+   fn show(choice:Choice){
+    let point:Point=Point{x:0,flag:false};
+    match choice{
+     Choice::Empty=>{point.x=-3;},
+     Choice::Value(number)=>{point.x=number;point.flag=true;}
+    }
+    print_i64(point.x);
+    print_bool(point.flag);
+    print_u64(18446744073709551615);
+   }
+   fn main(){show(Choice::Value(9));}
+  "#).unwrap();
+  let ir=super::super::emit_ir(&program).unwrap();
+  assert!(ir.contains("phi [16 x i8]"),"{ir}");
+  assert!(!ir.contains("__nested_tail_"),"{ir}");
+  for name in ["i64","u64","bool"]{
+   assert!(ir.contains(&format!("@printf(ptr @.ucell.nested.format.{name},")),"{ir}");
+  }
+  assert!(ir.contains(" = zext i1 "),"{ir}");
+  assert!(!ir.contains("@ucell_print_"),"{ir}");
+ }
  #[test]
  fn nested_sum_native_ir_exposes_typed_calls_tag_checks_and_payload_extraction(){
   let source=r#"

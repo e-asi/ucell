@@ -210,7 +210,7 @@ impl DeduplicatedInbox{
   let status=match &receipt.result{
    Ok(_)=>ResponseStatus::Ok,
    Err(Fault::Cancelled|Fault::DeadlineExceeded)=>ResponseStatus::Cancelled,
-   Err(Fault::InvalidPlan(_)|Fault::InvalidValue(_)|Fault::WrongVariant)=>
+   Err(Fault::InvalidPlan(_)|Fault::InvalidValue(_)|Fault::WrongVariant|Fault::FuelExceeded|Fault::DepthExceeded|Fault::MemoryExceeded|Fault::OutputExceeded)=>
     ResponseStatus::Rejected,
    Err(Fault::Arithmetic|Fault::ExplicitTrap|Fault::AlreadyFinished)=>
     ResponseStatus::Internal,

@@ -12,3 +12,7 @@ ucell-wire = { path = "../ucell-wire" }
 ucellc-mir = { path = "../ucellc-mir" }
 ucellc-llvm = { path = "../ucellc-llvm" }
 ucellc-native-async = { path = "../ucellc-native-async" }
+ucellc-hir = { path = "../ucellc-hir" }
+ucellc-effects = { path = "../ucellc-effects" }
+ucellc-ownership = { path = "../ucellc-ownership" }
+ucellc-async-mir = { path = "../ucellc-async-mir" }

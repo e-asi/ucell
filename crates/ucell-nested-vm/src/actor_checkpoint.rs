@@ -137,6 +137,7 @@ impl ActorPlan{
   &self,code:Arc<CodeImage>,packet:&[u8],
   entry:NativeEntrypoint
  )->Result<NativeActorInvocation,Fault>{
+  self.require_native_profile()?;
   let ticket=unpack(NATIVE_ACTOR_MAGIC,self,packet)?;
   if code.state_schema!=self.contract.version{
    return Err(bad("CodeImage schema does not match Actor native ticket"));

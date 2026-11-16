@@ -40,10 +40,17 @@ pub struct ContinuationPlan{
 }
 fn has_await(value:&Expr)->bool{
  match value{
+  Expr::MapLiteral(..)|Expr::BinaryLiteral(..)|Expr::Comprehension{..}=>
+   ucellc_parser::comprehension::children(value).into_iter().any(has_await),
   Expr::Unary{operator,operand}=>operator=="await"||has_await(operand),
   Expr::Binary{left,right,..}=>has_await(left)||has_await(right),
   Expr::Call{callee,arguments}=>has_await(callee)||arguments.iter().any(has_await),
   Expr::Field{base,..}|Expr::Group(base)=>has_await(base),
+  Expr::Record{fields,..}=>fields.iter().any(|(_,value)|has_await(value)),
+  Expr::Array(values)=>values.iter().any(has_await),
+  Expr::Index{base,index}=>has_await(base)||has_await(index),
+  Expr::Slice{base,start,end}=>has_await(base)||
+   start.iter().chain(end).any(|bound|has_await(bound)),
   _=>false,
  }
 }
@@ -57,10 +64,72 @@ fn contains_await(statement:&Statement)->bool{
    then_body.iter().any(contains_await)||else_body.iter().any(contains_await),
   Statement::While{condition,body}=>has_await(condition)||
    body.iter().any(contains_await),
+  Statement::For{iterable,body,..}=>has_await(iterable)||body.iter().any(contains_await),
   Statement::Break|Statement::Continue=>false,
   Statement::Match{scrutinee,arms}=>has_await(scrutinee)||
    arms.iter().any(|arm|arm.body.iter().any(contains_await)),
  }
+}
+fn scalar_expr_profile(expr:&Expr)->Result<()>{
+ match expr{
+  Expr::MapLiteral(..)|Expr::BinaryLiteral(..)|Expr::Comprehension{..}=>
+   fail("Map/Binary/comprehensions require synchronous collection MIR"),
+  Expr::Array(values)=>{
+   for value in values{scalar_expr_profile(value)?;}
+   fail("async continuations do not support array/slice values")
+  }
+  Expr::Index{base,index}=>{
+   scalar_expr_profile(base)?;scalar_expr_profile(index)?;
+   fail("async continuations do not support array/string indexing")
+  }
+  Expr::Slice{base,start,end}=>{
+   scalar_expr_profile(base)?;
+   for bound in start.iter().chain(end){scalar_expr_profile(bound)?;}
+   fail("async continuations do not support array/string slicing")
+  }
+  Expr::Record{fields,..}=>{
+   for (_,value) in fields{scalar_expr_profile(value)?;}
+   fail("async continuations do not support struct/enum values")
+  }
+  Expr::Variable(name) if name.contains("::")=>
+   fail("async continuations do not support qualified enum variants"),
+  Expr::Unary{operand,..}|Expr::Group(operand)|Expr::Field{base:operand,..}=>
+   scalar_expr_profile(operand),
+  Expr::Binary{left,right,..}=>{scalar_expr_profile(left)?;scalar_expr_profile(right)},
+  Expr::Call{callee,arguments}=>{
+   scalar_expr_profile(callee)?;
+   for argument in arguments{scalar_expr_profile(argument)?;}
+   Ok(())
+  }
+  _=>Ok(()),
+ }
+}
+fn scalar_statement_profile(statement:&Statement)->Result<()>{
+ match statement{
+  Statement::Let{value,..}|Statement::Expr(value)|Statement::Return(Some(value))=>
+   scalar_expr_profile(value),
+  Statement::Block(body)=>scalar_body_profile(body),
+  Statement::If{condition,then_body,else_body}=>{
+   scalar_expr_profile(condition)?;scalar_body_profile(then_body)?;scalar_body_profile(else_body)
+  }
+  Statement::While{condition,body}=>{scalar_expr_profile(condition)?;scalar_body_profile(body)},
+  Statement::For{..}=>fail("for traversal is not supported in async continuations"),
+  Statement::Match{scrutinee,arms}=>{
+   scalar_expr_profile(scrutinee)?;
+   for arm in arms{
+    if matches!(&arm.pattern,Pattern::Variant{name,..} if name.contains("::")){
+     return fail("async continuations do not support qualified enum patterns");
+    }
+    scalar_body_profile(&arm.body)?;
+   }
+   Ok(())
+  }
+  _=>Ok(()),
+ }
+}
+fn scalar_body_profile(body:&[Statement])->Result<()>{
+ for statement in body{scalar_statement_profile(statement)?;}
+ Ok(())
 }
 fn infer(expr:&Expr,known:&HashMap<String,FrameType>)->Result<FrameType>{
  match expr{
@@ -91,6 +160,7 @@ fn await_target(expr:&Expr)->Result<(String,Vec<Expr>)>{
 /// bound to the old CodeImage until the frame has reached a terminal state.
 pub fn lower(function:&Function)->Result<ContinuationPlan>{
  if !function.is_async{return fail("expected async function/handler");}
+ scalar_body_profile(&function.body)?;
  let result=function.output.as_ref().map(FrameType::from_type).transpose()?;
  let mut names=HashMap::new();
  let mut slots=Vec::new();
@@ -168,9 +238,11 @@ pub fn verify(plan:&ContinuationPlan)->Result<()>{
   }
  }
  for (i,state) in plan.states.iter().enumerate(){
+  scalar_body_profile(&state.statements)?;
   if state.id as usize!=i{return fail("noncanonical resume order");}
   match &state.wait{
    Some(site)=>{
+    for argument in &site.arguments{scalar_expr_profile(argument)?;}
     if i+1>=plan.states.len()||site.ordinal!=state.id+1{
      return fail("await site must resume in next state");
     }
@@ -216,6 +288,8 @@ pub fn fingerprint(plan:&ContinuationPlan)->Result<[u8;32]>{
  fn expression(hash:&mut Sha256,e:&Expr,depth:usize)->Result<()>{
   if depth>128{return fail("source plan expression nesting exceeds 128");}
   match e{
+   Expr::MapLiteral(..)|Expr::BinaryLiteral(..)|Expr::Comprehension{..}=>
+    return fail("collection comprehensions cannot enter continuation fingerprints"),
    Expr::Integer(n)=>{hash.update([1]);hash.update(n.to_le_bytes());}
    Expr::UnsignedInteger(n)=>{hash.update([10]);hash.update(n.to_le_bytes());}
    Expr::Boolean(n)=>{hash.update([2,u8::from(*n)]);}
@@ -241,6 +315,27 @@ pub fn fingerprint(plan:&ContinuationPlan)->Result<[u8;32]>{
    }
    Expr::Group(value)=>{
     hash.update([9]);expression(hash,value,depth+1)?;
+   }
+   Expr::Record{name:record,fields}=>{
+    hash.update([11]);name(hash,record)?;count(hash,fields.len())?;
+    for (field,value) in fields{
+     name(hash,field)?;expression(hash,value,depth+1)?;
+    }
+   }
+   Expr::Array(values)=>{
+    hash.update([12]);count(hash,values.len())?;
+    for value in values{expression(hash,value,depth+1)?;}
+   }
+   Expr::Index{base,index}=>{
+    hash.update([13]);expression(hash,base,depth+1)?;
+    expression(hash,index,depth+1)?;
+   }
+   Expr::Slice{base,start,end}=>{
+    hash.update([14]);expression(hash,base,depth+1)?;
+    for bound in [start,end]{
+     hash.update([u8::from(bound.is_some())]);
+     if let Some(bound)=bound{expression(hash,bound,depth+1)?;}
+    }
    }
   }
   Ok(())
@@ -274,6 +369,10 @@ pub fn fingerprint(plan:&ContinuationPlan)->Result<[u8;32]>{
     Statement::While{condition,body}=>{
      hash.update([7]);expression(hash,condition,depth+1)?;
      statements(hash,body,depth+1)?;
+    }
+    Statement::For{name:binding,iterable,body}=>{
+     hash.update([11]);name(hash,binding)?;
+     expression(hash,iterable,depth+1)?;statements(hash,body,depth+1)?;
     }
     Statement::Break=>hash.update([9]),
     Statement::Continue=>hash.update([10]),
@@ -348,6 +447,44 @@ pub fn fingerprint(plan:&ContinuationPlan)->Result<[u8;32]>{
 mod tests{
  use super::*;
  use ucellc_parser::{parse,Item};
+ #[test]
+ fn async_profile_rejects_records_and_qualified_enum_values(){
+  for source in [
+   "async fn run(){let value=Wrap{first:0,second:Inner{value:await fetch()}};}",
+   "async fn run(){await send(Wrap{value:7});}",
+   "async fn run(){Choice::Empty;}",
+   "async fn run(value:i64){match value{Choice::Empty=>{return;},_=>{return;}}}",
+  ]{
+   let ast=parse(source).unwrap();
+   let Item::Function(function)=&ast.items[0] else{panic!("async function")};
+   assert!(lower(function).is_err(),"unsupported aggregate admitted: {source}");
+  }
+  let ast=parse("async fn run(){let value=Outer{field:Inner{field:await fetch()}};}").unwrap();
+  let Item::Function(function)=&ast.items[0] else{panic!("async function")};
+  assert!(contains_await(&function.body[0]),"record fields must be searched for await");
+ }
+ #[test]
+ fn async_array_slice_profile_rejects_values_and_detects_nested_await(){
+  for expression in ["[]","[1,2]","values[0]","values[..]","\"abc\"[1..2]"]{
+   let source=format!("async fn run(){{let value={expression};}}");
+   let ast=parse(&source).unwrap();
+   let Item::Function(function)=&ast.items[0] else{panic!("async function")};
+   assert!(lower(function).is_err(),"unsupported sequence admitted: {source}");
+  }
+  for expression in [
+   "[0,await get()]","values[await index()]","(await data())[0]",
+   "values[await low()..high]","values[low..await high()]","(await data())[..]",
+  ]{
+   let source=format!("async fn run(){{let value={expression};}}");
+   let ast=parse(&source).unwrap();
+   let Item::Function(function)=&ast.items[0] else{panic!("async function")};
+   assert!(contains_await(&function.body[0]),"hidden sequence await: {source}");
+   assert!(lower(function).is_err(),"unsupported sequence admitted: {source}");
+  }
+  let ast=parse("async fn text()->String{return \"legacy\";}").unwrap();
+  let Item::Function(function)=&ast.items[0] else{panic!("async function")};
+  assert!(lower(function).is_ok(),"existing source-level String frame remains supported");
+ }
  #[test]
  fn splits_async_into_resume_sites(){
   let ast=parse("async fn work(id:i64)->i64 { let n:i64 = await fetch(id); let x:i64=n; await flush(x); return x; }").unwrap();

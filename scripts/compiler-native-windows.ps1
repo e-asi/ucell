@@ -4,8 +4,24 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $previousClang = $env:UCELL_CLANG
+$previousErrorMode = $null
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
+    # Expected llvm.trap cases must terminate without Windows crash dialogs
+    # or WER interaction. The child inherits this process error mode.
+    if (-not ('UcellNativeGate.ErrorMode' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+namespace UcellNativeGate {
+    public static class ErrorMode {
+        [DllImport("kernel32.dll")]
+        public static extern uint SetErrorMode(uint mode);
+    }
+}
+'@
+    }
+    $previousErrorMode = [UcellNativeGate.ErrorMode]::SetErrorMode(2)
+    [void][UcellNativeGate.ErrorMode]::SetErrorMode($previousErrorMode -bor 2)
     if ([string]::IsNullOrWhiteSpace($Clang)) { $Clang = 'clang' }
     $clangPath = (Get-Command $Clang -CommandType Application -ErrorAction Stop).Source
     $env:UCELL_CLANG = $clangPath
@@ -67,6 +83,7 @@ try {
     Write-Output "Native compiler gate passed: $($cases.Count) cases, $($results.Count) executions at O0/O2"
 }
 finally {
+    if ($null -ne $previousErrorMode) { [void][UcellNativeGate.ErrorMode]::SetErrorMode($previousErrorMode) }
     $env:UCELL_CLANG = $previousClang
     Pop-Location
 }

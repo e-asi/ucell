@@ -1,6 +1,12 @@
 //! Typed stackless async MIR for the first directly compiled .cer subset.
 //! No native code pointers, borrowed references or Actor state handles can
 //! become frame operands. Unsupported syntax is rejected before codegen.
+pub mod owned;
+pub mod session;
+pub mod builtins;
+pub mod control;
+pub mod callables;
+pub mod shared;
 use std::collections::{HashMap,HashSet};
 use sha2::{Digest,Sha256};
 use ucellc_parser::{Expr,Function,Statement,MatchArm,Pattern};
@@ -57,6 +63,8 @@ struct Lower<'a>{
 impl Lower<'_>{
  fn expr(&self,expr:&Expr,expected:Option<FrameType>)->Result<TypedExpr>{
   let output=match expr{
+   Expr::MapLiteral(..)|Expr::BinaryLiteral(..)|Expr::Comprehension{..}=>
+    return fail("Map/Binary/comprehensions require synchronous collection MIR"),
    Expr::Integer(n)=>{
     if expected==Some(FrameType::U64){
      if *n<0{return fail("negative literal cannot convert to u64");}
@@ -251,6 +259,7 @@ fn branch_actions(lower:&Lower<'_>,body:&[Statement],depth:usize)->Result<Vec<Ac
     });
    }
    Statement::Block(body)=>out.extend(branch_actions(lower,body,depth+1)?),
+   Statement::For{..}=>return fail("for traversal is not supported by async MIR"),
    Statement::Match{scrutinee,arms}=>out.extend(
     match_actions(lower,scrutinee,arms,depth+1)?
    ),
@@ -315,6 +324,7 @@ pub fn lower_plan(plan:&ContinuationPlan)->Result<FunctionMir>{
      });
     }
     Statement::Block(body)=>actions.extend(branch_actions(&lower,body,1)?),
+    Statement::For{..}=>return fail("for traversal is not supported by async MIR"),
     Statement::Match{scrutinee,arms}=>actions.extend(
      match_actions(&lower,scrutinee,arms,1)?
     ),

@@ -49,6 +49,16 @@ pub struct NativeStateMachine{
  pub step_count:usize,
 }
 fn offset_slot(position:&mut usize,kind:&ValueShape)->Result<Slot>{
+ fn named(shape:&ValueShape)->bool{
+  match shape{
+   ValueShape::Struct{..}|ValueShape::Enum{..}=>true,
+   ValueShape::Text|ValueShape::HeapText|ValueShape::Vector(_)|ValueShape::Array(_,_)|ValueShape::Slice(_)|ValueShape::Map(_)|ValueShape::Binary=>true,
+   ValueShape::Option(value)=>named(value),
+   ValueShape::Result(ok,error)=>named(ok)||named(error),
+   _=>false,
+  }
+ }
+ if named(kind){return fail("native Actor continuation does not support struct/enum frames or array/slice/text frames");}
  let size=nested_llvm::size(kind)?;
  let offset=*position;
  *position=position.checked_add(size)
@@ -116,19 +126,57 @@ fn plan(f:&Function)->Result<Plan>{
 fn reg(r:Reg)->String{format!("%r{}",r.0)}
 fn operands(op:&Op)->Vec<Reg>{
  match op{
-  Op::Const{..}|Op::Phi{..}=>vec![],
+  Op::Const{..}|Op::Phi{..}|Op::MapNew{..}|Op::BinaryNew{..}=>vec![],
   Op::Make{payload,..}=>payload.iter().copied().collect(),
   Op::Test{source,..}|Op::Extract{source,..}=>vec![*source],
   Op::Equal{left,right,..}|Op::Binary{left,right,..}=>vec![*left,*right],
   Op::Unary{value,..}=>vec![*value],
   Op::Call{args,..}|Op::CallUnit{args,..}=>args.clone(),
+  Op::Record{fields,..}=>fields.clone(),
+  Op::Field{source,..}=>vec![*source],
+  Op::WithField{source,value,..}=>vec![*source,*value],
+  Op::Array{elements,..}=>elements.clone(),
+  Op::Index{source,index,..}=>vec![*source,*index],
+  Op::WithIndex{source,index,value,..}=>vec![*source,*index,*value],
+  Op::Slice{source,start,end,..}=>vec![*source,*start,*end],
+  Op::Len{source,..}=>vec![*source],
+  Op::TextConcat{left,right,..}|Op::BinaryConcat{left,right,..}=>vec![*left,*right],
+  Op::TextSplice{source,start,end,replacement,..}=>vec![*source,*start,*end,*replacement],
+  Op::TextTruncate{source,length,..}=>vec![*source,*length],
+  Op::TextQuery{source,needle,..}=>vec![*source,*needle],
+  Op::Clone{source,..}|Op::TextClone{source,..}|Op::VecFrom{source,..}|Op::VecClone{source,..}|
+  Op::VecReverse{source,..}|
+  Op::VecClear{source,..}|Op::VecPop{source,..}|Op::Capacity{source,..}=>vec![*source],
+  Op::VecNew{capacity,..}=>vec![*capacity],
+  Op::VecPush{source,value,..}=>vec![*source,*value],
+  Op::VecInsert{source,index,value,..}=>vec![*source,*index,*value],
+  Op::VecReserve{source,additional,..}=>vec![*source,*additional],
+  Op::VecRemove{source,index,..}=>vec![*source,*index],
+  Op::VecExtend{source,other,..}=>vec![*source,*other],
+  Op::VecTruncate{source,length,..}=>vec![*source,*length],
+  Op::VecSwap{source,left,right,..}=>vec![*source,*left,*right],
+  Op::MapPut{source,key,value,..}=>vec![*source,*key,*value],
+  Op::MapGet{source,key,..}|Op::MapRemove{source,key,..}=>vec![*source,*key],
+  Op::BinaryPush{source,value,..}=>vec![*source,*value],
  }
 }
 fn destination(op:&Op)->Option<Reg>{
  match op{
   Op::Const{dest,..}|Op::Make{dest,..}|Op::Test{dest,..}|
   Op::Extract{dest,..}|Op::Equal{dest,..}|Op::Binary{dest,..}|
-  Op::Unary{dest,..}|Op::Phi{dest,..}|Op::Call{dest,..}=>Some(*dest),
+  Op::Unary{dest,..}|Op::Phi{dest,..}|Op::Call{dest,..}|
+  Op::Record{dest,..}|Op::Field{dest,..}|Op::WithField{dest,..}=>Some(*dest),
+  Op::Array{dest,..}|Op::Index{dest,..}|Op::WithIndex{dest,..}|
+  Op::Slice{dest,..}|Op::Len{dest,..}|Op::TextConcat{dest,..}=>Some(*dest),
+  Op::Clone{dest,..}|Op::TextClone{dest,..}|Op::VecNew{dest,..}|Op::VecFrom{dest,..}|
+  Op::VecPush{dest,..}|Op::VecInsert{dest,..}|Op::VecReserve{dest,..}|
+  Op::VecClear{dest,..}|Op::VecClone{dest,..}|Op::Capacity{dest,..}|
+  Op::VecExtend{dest,..}|Op::VecTruncate{dest,..}|Op::VecReverse{dest,..}|
+  Op::VecSwap{dest,..}|Op::TextSplice{dest,..}|Op::TextTruncate{dest,..}|
+  Op::TextQuery{dest,..}|Op::MapNew{dest,..}|Op::MapPut{dest,..}|Op::MapGet{dest,..}|
+  Op::BinaryNew{dest,..}|Op::BinaryPush{dest,..}|Op::BinaryConcat{dest,..}=>Some(*dest),
+  // These operations have two outputs and are rejected before frame planning.
+  Op::VecPop{..}|Op::VecRemove{..}|Op::MapRemove{..}=>None,
   Op::CallUnit{..}=>None,
  }
 }
@@ -175,6 +223,8 @@ impl<'a> Emitter<'a>{
   let pointer=format!("{name}_ptr");
   self.pointer(offset,&pointer);
   match kind{
+   ValueShape::Text|ValueShape::HeapText|ValueShape::Vector(_)|ValueShape::Array(_,_)|ValueShape::Slice(_)|ValueShape::Map(_)|ValueShape::Binary=>return fail("native Actor continuation does not support array/slice/text/owned frames"),
+   ValueShape::Struct{..}|ValueShape::Enum{..}=>return fail("native Actor continuation does not support struct/enum frames"),
    ValueShape::Bool=>{
     let byte=format!("{name}_byte");
     self.line(format!("{byte} = load i8, ptr {pointer}, align 1"));
@@ -224,6 +274,8 @@ impl<'a> Emitter<'a>{
   let ptr=format!("%{unique}_ptr");
   self.pointer(offset,&ptr);
   match kind{
+   ValueShape::Text|ValueShape::HeapText|ValueShape::Vector(_)|ValueShape::Array(_,_)|ValueShape::Slice(_)|ValueShape::Map(_)|ValueShape::Binary=>return fail("native Actor continuation does not support array/slice/text/owned frames"),
+   ValueShape::Struct{..}|ValueShape::Enum{..}=>return fail("native Actor continuation does not support struct/enum frames"),
    ValueShape::Bool=>{
     let byte=format!("%{unique}_byte");
     self.line(format!("{byte} = zext i1 {value} to i8"));
@@ -299,6 +351,19 @@ impl<'a> Emitter<'a>{
  fn operation(&mut self,block:usize,index:usize,step:usize,
   next:u32)->Result<()>{
   let op=self.f.blocks[block].operations[index].clone();
+  if matches!(op,Op::Array{..}|Op::Index{..}|Op::WithIndex{..}|
+     Op::Slice{..}|Op::Len{..}|Op::TextConcat{..}|Op::TextClone{..}|
+     Op::VecNew{..}|Op::VecFrom{..}|Op::VecPush{..}|Op::VecInsert{..}|
+     Op::VecReserve{..}|Op::VecClear{..}|Op::VecClone{..}|Op::VecPop{..}|
+     Op::VecRemove{..}|Op::Capacity{..}|Op::Clone{..}|Op::VecExtend{..}|
+     Op::VecTruncate{..}|Op::VecReverse{..}|Op::VecSwap{..}|Op::TextSplice{..}|
+     Op::TextTruncate{..}|Op::TextQuery{..}|Op::MapNew{..}|Op::MapPut{..}|Op::MapGet{..}|
+     Op::BinaryNew{..}|Op::BinaryPush{..}|Op::MapRemove{..}|Op::BinaryConcat{..}){
+   return fail("native Actor continuation does not support array/slice/text operations");
+  }
+  if matches!(op,Op::Record{..}|Op::Field{..}|Op::WithField{..}){
+   return fail("native Actor continuation does not support struct field operations");
+  }
   if matches!(op,Op::Call{..}|Op::CallUnit{..}|Op::Phi{..}){
    return fail("native stackless does not allow calls or isolated Phi ops");
   }
@@ -452,6 +517,21 @@ pub fn emit_function(f:&Function)->Result<NativeStateMachine>{
   return fail("native continuation requires Actor recoverable MIR");
  }
  if f.blocks.iter().any(|block|block.operations.iter()
+   .any(|op|matches!(op,Op::Array{..}|Op::Index{..}|Op::WithIndex{..}|
+     Op::Slice{..}|Op::Len{..}|Op::TextConcat{..}|Op::TextClone{..}|
+     Op::VecNew{..}|Op::VecFrom{..}|Op::VecPush{..}|Op::VecInsert{..}|
+     Op::VecReserve{..}|Op::VecClear{..}|Op::VecClone{..}|Op::VecPop{..}|
+     Op::VecRemove{..}|Op::Capacity{..}|Op::Clone{..}|Op::VecExtend{..}|
+     Op::VecTruncate{..}|Op::VecReverse{..}|Op::VecSwap{..}|Op::TextSplice{..}|
+     Op::TextTruncate{..}|Op::TextQuery{..}|Op::MapNew{..}|Op::MapPut{..}|Op::MapGet{..}|
+     Op::BinaryNew{..}|Op::BinaryPush{..}|Op::MapRemove{..}|Op::BinaryConcat{..}))){
+  return fail("native Actor continuation does not support array/slice/text operations");
+ }
+ if f.blocks.iter().any(|block|block.operations.iter()
+   .any(|op|matches!(op,Op::Record{..}|Op::Field{..}|Op::WithField{..}))){
+  return fail("native Actor continuation does not support struct field operations");
+ }
+ if f.blocks.iter().any(|block|block.operations.iter()
    .any(|op|matches!(op,Op::Call{..}|Op::CallUnit{..}))){
   return fail("native stackless cannot suspend across external calls");
  }
@@ -483,6 +563,30 @@ pub fn emit_function(f:&Function)->Result<NativeStateMachine>{
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn actor_continuation_layout_rejects_nominal_aggregate_frames(){
+  let mut function=example();
+  let record=ValueShape::Struct{
+   name:"Point".into(),fields:vec![("x".into(),ValueShape::U64)],
+  };
+  for shape in [record.clone(),ValueShape::Enum{
+    name:"Choice".into(),variants:vec![("Value".into(),Some(record.clone()))],
+   },ValueShape::Option(Box::new(record))]{
+   function.kinds[0]=shape;
+   let error=FrameLayout::for_function(&function).unwrap_err();
+   assert!(error.0.contains("does not support struct/enum frames"),"{error:?}");
+  }
+ }
+ #[test]
+ fn actor_continuation_layout_rejects_array_slice_and_text_frames(){
+  let mut function=example();
+  for shape in [ValueShape::Text,ValueShape::Array(Box::new(ValueShape::U64),0),
+    ValueShape::Slice(Box::new(ValueShape::Bool)),ValueShape::Option(Box::new(ValueShape::Text))]{
+   function.kinds[0]=shape;
+   let error=FrameLayout::for_function(&function).unwrap_err();
+   assert!(error.0.contains("array/slice/text frames"),"{error:?}");
+  }
+ }
  fn example()->Function{
   let src=r#"
    fn advance(n:u64,latest:Option<Result<u64,bool>>,limit:u64)

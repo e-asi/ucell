@@ -12,6 +12,7 @@ use ucellc_llvm::emit_ir;
 fn usage()->String{
  "Usage:
   ucellc check-project ROOT_DIR ENTRY_MODULE
+  ucellc emit-project-mir ROOT_DIR ENTRY_MODULE [OUTPUT.mir]
   ucellc emit-project-llvm ROOT_DIR ENTRY_MODULE OUTPUT.ll
   ucellc build-project ROOT_DIR ENTRY_MODULE OUTPUT
   ucellc check input.cer
@@ -23,7 +24,17 @@ fn usage()->String{
   ucellc emit-async-llvm input.cer FN_OR_ACTOR_HANDLER OUTPUT.ll
   ucellc build input.cer [output]
   ucellc run input.cer
+  ucellc run-native input.cer
+  ucellc eval CODE [--json]
+  ucellc eval --stdin [--program] [--json]
+  ucellc run-project ROOT_DIR ENTRY_MODULE [--json]
   ucellc actor-type-contract input.cer ACTOR VERSION OUT_DIR
+  ucellc actor-vm-check input.cer ACTOR VERSION
+  ucellc actor-vm-mir input.cer ACTOR VERSION [OUTPUT.mir]
+  ucellc actor-async-vm-check input.cer ACTOR VERSION
+  ucellc actor-async-vm-mir input.cer ACTOR VERSION [OUTPUT.mir]
+  ucellc owned-async-check input.cer FUNCTION
+  ucellc emit-owned-async-mir input.cer FUNCTION [OUTPUT.mir]
   ucellc actor-stackless-llvm-generate input.cer ACTOR VERSION OUT_DIR
   ucellc actor-stackless-llvm-build input.cer ACTOR VERSION OUT_DIR
   ucellc actor-nested-llvm-generate input.cer ACTOR VERSION OUT_DIR
@@ -46,7 +57,9 @@ fn usage()->String{
     PROFILE = sync | hybrid | stackless | async:HANDLER
   ucellc actor-check-upgrade OLD.cer NEW.cer ACTOR FROM_VERSION TO_VERSION
 
-Build requires clang on PATH. The LLVM async core supports a restricted i64/u64/bool profile; it is not yet a Guest ABI library."
+Build/run-native require clang on PATH. Source run/eval use Typed MIR for sync,
+async main and one-shot Actors without clang. The LLVM async core supports a restricted
+i64/u64/bool profile; it is not yet a Guest ABI library."
  .into()
 }
 fn program(path:&Path)->Result<ucellc_parser::Program,String>{
@@ -73,6 +86,13 @@ fn program(path:&Path)->Result<ucellc_parser::Program,String>{
  }
  Ok(ast)
 }
+/// Source parsing without selecting the legacy native semantic profile.
+/// Each explicit VM profile performs its own complete semantic checks.
+fn parsed_program(path:&Path)->Result<ucellc_parser::Program,String>{
+ let source=fs::read_to_string(path).map_err(|error|format!("{}: {error}",path.display()))?;
+ parse(&source).map_err(|errors|errors.iter().map(|error|
+  format!("{}..{}: {}",error.span.start,error.span.end,error.message)).collect::<Vec<_>>().join("\n"))
+}
 /// Offline multi-file import/link. Every source is confined to
 /// ROOT_DIR; linker enforces module DAG, exact declaration, public
 /// cross-module symbols and deterministic native link names.
@@ -90,9 +110,37 @@ fn project_program(root:&Path,entry:&str)->Result<ucellc_parser::Program,String>
   .map(|d|format!("{}: {}",d.code,d.message)));
  if errors.is_empty(){Ok(ast)}else{Err(errors.join("\n"))}
 }
+/// Show the same typed synchronous compilation unit selected by LLVM.
+/// Shared by single-file and fully linked project MIR inspection.
+fn synchronous_mir(ast:&ucellc_parser::Program)->Result<String,String>{
+ let scalar=ucellc_parser::Program{
+  types:ast.types.clone(),module:ast.module.clone(),imports:ast.imports.clone(),
+  items:ast.items.iter().filter(|item|
+   matches!(item,ucellc_parser::Item::Function(f) if !f.is_async)
+  ).cloned().collect(),
+ };
+ if scalar.items.is_empty(){return Err("no synchronous functions".into());}
+ if ucellc_mir::needs_recursive_values(&scalar){
+  return ucellc_mir::nested::lower(&scalar).map_err(|e|e.0)
+   .map(|functions|functions.iter().map(|f|format!("{f:#?}\n")).collect::<String>());
+ }
+ let tagged=scalar.items.iter().any(|item|matches!(item,
+  ucellc_parser::Item::Function(f) if f.output.as_ref()
+   .is_some_and(|t|matches!(t.name.as_str(),"Option"|"Result"))||
+   f.params.iter().any(|p|matches!(p.ty.name.as_str(),"Option"|"Result"))
+ ));
+ if tagged{
+  ucellc_mir::tagged::lower(&scalar).map_err(|e|e.0)
+   .map(|functions|functions.iter().map(|f|format!("{f:#?}\n")).collect::<String>())
+ }else{
+  ucellc_mir::lower_functions(&scalar).map_err(|e|e.message)
+   .map(|functions|functions.iter().map(|f|format!("{f:#?}\n")).collect::<String>())
+ }
+}
 fn output_path(input:&Path,explicit:Option<&String>,extension:&str)->PathBuf{
  explicit.map(PathBuf::from).unwrap_or_else(||input.with_extension(extension))
 }
+mod native_link;
 fn clang_command()->Command{
  Command::new(env::var_os("UCELL_CLANG")
   .unwrap_or_else(||"clang".into()))
@@ -101,12 +149,7 @@ fn build(input:&Path,output:&Path)->Result<(),String>{
  let ast=program(input)?;
  let ir=emit_ir(&ast).map_err(|e|e.0)?;
  let ll=output.with_extension("ll");
- fs::write(&ll,ir).map_err(|e|e.to_string())?;
- let status=clang_command()
-  .arg("-x").arg("ir").arg("-O2")
-  .arg(&ll).arg("-o").arg(output)
-  .status().map_err(|e|format!("clang not installed or failed to launch: {e}"))?;
- if !status.success(){return Err(format!("clang exited with {status}"));}
+ native_link::build(&ir,&ll,output)?;
  println!("compiled {}",output.display());
  Ok(())
 }
@@ -685,15 +728,74 @@ fn actor_arb_sign(args:&[String])->Result<(),String>{
 }
 fn go()->Result<(),String>{
  let args:Vec<String>=env::args().collect();
+ if args.get(1).is_some_and(|command|ucell_eval::cli::recognizes(command)){
+  process::exit(ucell_eval::cli::run(&args[1..]));
+ }
+ if args.len()==2&&args[1]=="--help"{
+  println!("{}\n\n{}",usage(),ucell_eval::cli::USAGE);return Ok(());
+ }
  if args.len()<3 {return Err(usage());}
  let op=args[1].as_str();
  let input=Path::new(&args[2]);
  match op{
+  "actor-async-vm-check"|"actor-async-vm-mir"=>{
+   if if op=="actor-async-vm-check"{args.len()!=5}else{!(5..=6).contains(&args.len())}{return Err(usage());}
+   let version=args[4].parse::<u32>().map_err(|error|error.to_string())?;
+   let ast=parsed_program(input)?;
+   let local=ucellc_actor::local_actor::prepare(&ast).map_err(|error|error.0)?;
+   let plan=ucell_nested_vm::async_actor::Plan::compile(local.program(),&args[3],version)
+    .map_err(|error|format!("async Actor VM profile: {error:?}"))?;
+   if op=="actor-async-vm-check"{println!("async Actor {} v{}: {} Handlers lowered with async call programs",args[3],version,plan.contract().handlers.len());}
+   else{
+    let mut output=String::new();
+    for handler in &plan.contract().handlers{
+     let body=plan.handler_program(handler.id).ok_or("missing async Handler program")?;
+     output.push_str(&format!("handler @id({}) {}\n{body:#?}\n",handler.id,handler.name));
+    }
+    if let Some(path)=args.get(5){fs::write(path,output).map_err(|error|error.to_string())?;}else{print!("{output}");}
+   }
+  }
+  "actor-vm-check"|"actor-vm-mir"=>{
+   if if op=="actor-vm-check"{args.len()!=5}else{!(5..=6).contains(&args.len())}{return Err(usage());}
+   let version=args[4].parse::<u32>().map_err(|error|error.to_string())?;
+   let ast=parsed_program(input)?;
+   let plan=ucell_nested_vm::actor::ActorPlan::compile_vm(&ast,&args[3],version)
+    .map_err(|error|format!("Actor VM profile: {error:?}"))?;
+   if op=="actor-vm-check"{
+    println!("Actor {} v{}: {} state fields, {} typed Handlers lowered for interpreted VM",
+     args[3],version,plan.contract().state.len(),plan.contract().handlers.len());
+   }else{
+    let mut output=String::new();
+    for handler in &plan.contract().handlers{
+     let function=plan.handler_mir(handler.id).ok_or("missing verified Handler MIR")?;
+     output.push_str(&format!("handler @id({}) {}\n{function:#?}\n",handler.id,handler.name));
+    }
+    for function in plan.helper_functions(){output.push_str(&format!("helper {}\n{function:#?}\n",function.name));}
+    if let Some(path)=args.get(5){fs::write(path,output).map_err(|error|error.to_string())?;}
+    else{print!("{output}");}
+   }
+  }
+  "owned-async-check"|"emit-owned-async-mir"=>{
+   if if op=="owned-async-check"{args.len()!=4}else{!(4..=5).contains(&args.len())}{return Err(usage());}
+   let ast=parsed_program(input)?;
+   let plan=ucellc_async_mir::owned::lower_program(&ast,&args[3]).map_err(|error|format!("Owned async profile: {}",error.0))?;
+   let output=format!("{plan:#?}\n");
+   if op=="owned-async-check"{println!("async {}: {} reachable async functions lowered for interpreted VM",args[3],plan.functions().len());}
+   else if let Some(path)=args.get(4){fs::write(path,output).map_err(|error|error.to_string())?;}
+   else{print!("{output}");}
+  }
   "check-project"=>{
    if args.len()!=4{return Err(usage());}
    let ast=project_program(input,&args[3])?;
-   println!("project {}: {} linked functions passed source checks",
-    &args[3],ast.items.len());
+   println!("project {}: {} linked functions and {} types passed source checks",
+    &args[3],ast.items.len(),ast.types.len());
+  }
+  "emit-project-mir"=>{
+   if !(4..=5).contains(&args.len()){return Err(usage());}
+   let ast=project_program(input,&args[3])?;
+   let mir=synchronous_mir(&ast)?;
+   if let Some(output)=args.get(4){fs::write(output,mir).map_err(|e|e.to_string())?;}
+   else{print!("{mir}");}
   }
   "emit-project-llvm"|"build-project"=>{
    if args.len()!=5{return Err(usage());}
@@ -704,14 +806,7 @@ fn go()->Result<(),String>{
     fs::write(output,ir).map_err(|e|e.to_string())?;
    }else{
     let ll=output.with_extension("ll");
-    fs::write(&ll,ir).map_err(|e|e.to_string())?;
-    let status=clang_command()
-     .arg("-x").arg("ir").arg("-O2")
-     .arg(&ll).arg("-o").arg(output)
-     .status().map_err(|e|format!("clang: {e}"))?;
-    if !status.success(){
-     return Err(format!("native project clang exit: {status}"));
-    }
+    native_link::build(&ir,&ll,output)?;
    }
    println!("linked {} -> {}",&args[3],output.display());
   }
@@ -938,35 +1033,7 @@ fn go()->Result<(),String>{
   }
   "emit-mir"=>{
    let ast=program(input)?;
-   // Scalar MIR linking needs the FULL module signature table before
-   // any function body is lowered. Actor/async entries are routed
-   // through their separate typed codegen paths.
-   let scalar=ucellc_parser::Program{
-    module:ast.module.clone(),
-    imports:ast.imports.clone(),
-    items:ast.items.iter().filter(|item|
-     matches!(item,ucellc_parser::Item::Function(f) if !f.is_async)
-    ).cloned().collect(),
-   };
-   if scalar.items.is_empty(){return Err("no synchronous functions".into());}
-   let tagged=scalar.items.iter().any(|item|matches!(item,
-    ucellc_parser::Item::Function(f) if f.output.as_ref()
-     .is_some_and(|t|matches!(t.name.as_str(),"Option"|"Result"))||
-     f.params.iter().any(|p|matches!(p.ty.name.as_str(),"Option"|"Result"))
-   ));
-   if tagged{
-    // Mirror exactly the native LLVM routing. Emit the real typed
-    // tagged CFG rather than rejecting Option/Result in scalar MIR.
-    for mir in ucellc_mir::tagged::lower(&scalar)
-     .map_err(|err|err.0)?{
-     println!("{mir:#?}");
-    }
-   }else{
-    for mir in ucellc_mir::lower_functions(&scalar)
-     .map_err(|err|err.message)?{
-     println!("{mir:#?}");
-    }
-   }
+   print!("{}",synchronous_mir(&ast)?);
   }
   "emit-llvm"=>{
    let output=output_path(input,args.get(3),"ll");
@@ -979,7 +1046,7 @@ fn go()->Result<(),String>{
    let output=output_path(input,args.get(3),ext);
    build(input,&output)?;
   }
-  "run"=>{
+  "run-native"=>{
    let mut output=env::temp_dir();
    let exe=if cfg!(windows){format!("ucell-run-{}.exe",process::id())}
     else{format!("ucell-run-{}",process::id())};
@@ -1000,13 +1067,58 @@ mod stackless_build_tests{
  use super::*;
  use std::time::{SystemTime,UNIX_EPOCH};
  fn scratch()->PathBuf{
+  static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+  let serial=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
   let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap()
    .as_nanos();
   let path=env::temp_dir().join(format!(
-   "ucell-stackless-collect-{}-{nonce}",process::id()
+   "ucell-stackless-collect-{}-{nonce}-{serial}",process::id()
   ));
   fs::create_dir(&path).unwrap();
   path
+ }
+ #[test]
+ fn frontend_rejects_invalid_print_before_codegen(){
+  let root=scratch();
+  let path=root.join("print.cer");
+  for (source,code) in [
+   ("fn main(){print(1);}","TypeMismatch"),
+   ("fn main(){print();}","ArgumentCount"),
+   ("fn main(){print(\"a\",\"b\");}","ArgumentCount"),
+  ]{
+   fs::write(&path,source).unwrap();
+   assert!(program(&path).unwrap_err().contains(code),"accepted {source}");
+  }
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn frontend_nested_tail_expressions_reach_native_codegen(){
+  let ast=program(Path::new(concat!(env!("CARGO_MANIFEST_DIR"),
+   "/../../examples/native-checks/nested-tail.cer"))).unwrap();
+  emit_ir(&ast).unwrap();
+ }
+ #[test]
+ fn frontend_nominal_data_types_reach_native_codegen(){
+  for source in ["/../../examples/native-checks/user-types.cer",
+                 "/../../examples/user-types/main.cer",
+                 "/../../examples/user-types/field-order.cer"]{
+   let path=PathBuf::from(format!("{}{source}",env!("CARGO_MANIFEST_DIR")));
+   let ast=program(&path).unwrap();
+   assert!(!ast.types.is_empty());
+   emit_ir(&ast).unwrap();
+  }
+ }
+ #[test]
+ fn frontend_sequences_and_text_share_the_recursive_native_abi(){
+  for source in ["/../../examples/native-checks/sequences.cer",
+                 "/../../examples/native-checks/strings.cer",
+                 "/../../examples/collections/main.cer"]{
+   let path=PathBuf::from(format!("{}{source}",env!("CARGO_MANIFEST_DIR")));
+   let ast=program(&path).unwrap();
+   assert!(ucellc_mir::needs_recursive_values(&ast));
+   ucellc_mir::nested::lower(&ast).unwrap();
+   emit_ir(&ast).unwrap();
+  }
  }
  #[test]
  fn frontend_rejects_optional_owned_reinitialization_after_move(){

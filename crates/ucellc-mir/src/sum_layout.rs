@@ -1,23 +1,32 @@
-//! Bounded, compiler-owned inline Option/Result layout and value codec.
+//! Bounded, compiler-owned inline scalar, struct and enum layout/codec.
 //!
 //! Nested sums have a complete shape, variant slots, canonical little-
 //! endian bytes, exact type descriptors and checked encode/decode.
-//! Native shallow-sum LLVM code generation checks this layout planner,
-//! but executable NESTED-SUM lowering, cross-platform FFI and a stable
-//! cross-CodeImage ABI remain unimplemented. Never assume this codec
-//! makes nested .cer functions native executable today.
+//! Native recursive-value LLVM code generation checks this layout planner.
+//! These private layouts do not establish a stable FFI or CodeImage ABI.
 //!
 //! No sentinel integer represents None/Err: each tagged sum uses a
 //! separate discriminant byte and preserves full scalar payload bits.
 //! All nesting and layout sizes are explicitly bounded.
-use ucellc_parser::{Type,Expr,Pattern};
+use ucellc_parser::{Type,TypeDecl,Expr,Pattern};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum SumVariant{None,Some,Ok,Err}
+pub enum SumVariant{None,Some,Ok,Err,Named(u8)}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum ValueShape{
  I64,U64,Bool,
+ Text,
+ /// A process-local owned reference. Native bytes contain a heap pointer,
+ /// so this shape is deliberately excluded from the portable inline codec.
+ HeapText,
+ Vector(Box<ValueShape>),
+ Map(Box<ValueShape>),
+ Binary,
+ Array(Box<ValueShape>,usize),
+ Slice(Box<ValueShape>),
  Option(Box<ValueShape>),
  Result(Box<ValueShape>,Box<ValueShape>),
+ Struct{name:String,fields:Vec<(String,ValueShape)>},
+ Enum{name:String,variants:Vec<(String,Option<ValueShape>)>},
 }
 /// Typed value tree for the bounded, compiler-owned inline layout.
 ///
@@ -27,7 +36,12 @@ pub enum ValueShape{
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Value{
  I64(i64),U64(u64),Bool(bool),
+ Text(String),Array(Vec<Value>),Slice(Vec<Value>),
+ Vector{elements:Vec<Value>,capacity:usize},
+ Map(Vec<(Value,Value)>),Bytes(Vec<u8>),
  None,Some(Box<Value>),Ok(Box<Value>),Err(Box<Value>),
+ Record(Vec<Value>),
+ Variant{tag:u8,payload:Option<Box<Value>>},
 }
 /// Selected payload of an explicit tagged value.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -63,31 +77,105 @@ type Result<T>=std::result::Result<T,LayoutError>;
 fn bad<T>(message:&str)->Result<T>{Err(LayoutError(message.into()))}
 const MAX_DEPTH:usize=16;
 const MAX_VALUE_SIZE:usize=4096;
+pub const MAX_TEXT_BYTES:usize=240;
+pub const MAX_ARRAY_LEN:usize=32;
+pub const MAX_ARRAY_BYTES:usize=256;
+pub const MAX_HEAP_BYTES:usize=16*1024*1024;
+pub const MAX_VECTOR_ITEMS:usize=1_048_576;
+static BINARY_ELEMENT:ValueShape=ValueShape::U64;
+#[derive(PartialEq,Eq,Hash)]
+enum MapKey<'a>{I64(i64),U64(u64),Bool(bool),Text(&'a str)}
+fn map_key(value:&Value)->Result<MapKey<'_>>{
+ match value{
+  Value::I64(n)=>Ok(MapKey::I64(*n)),Value::U64(n)=>Ok(MapKey::U64(*n)),
+  Value::Bool(v)=>Ok(MapKey::Bool(*v)),Value::Text(text)=>Ok(MapKey::Text(text)),
+  _=>bad("Map key must be i64, u64, bool or String"),
+ }
+}
 fn round_up(value:usize,align:usize)->Result<usize>{
  let extra=align.checked_sub(1)
   .ok_or(LayoutError("invalid alignment".into()))?;
  value.checked_add(extra).map(|total|total&!extra)
   .ok_or(LayoutError("layout size overflow".into()))
 }
+fn members<'a>(name:&str,names:impl Iterator<Item=&'a String>+Clone,count:usize)->Result<()>{
+ if name.is_empty()||!(1..=64).contains(&count){
+  return bad("inline types require a name and 1..64 members");
+ }
+ if count<=16{
+  for(index,name)in names.clone().enumerate(){
+   if name.is_empty()||names.clone().take(index).any(|previous|previous==name){return bad("inline type has empty or duplicate member names");}
+  }
+  return Ok(());
+ }
+ let mut unique=std::collections::HashSet::new();
+ if names.into_iter().any(|name|name.is_empty()||!unique.insert(name)){
+  return bad("inline type has empty or duplicate member names");
+ }
+ Ok(())
+}
 impl ValueShape{
  pub fn parse(ty:&Type)->Result<Self>{
-  fn inner(ty:&Type,depth:usize)->Result<ValueShape>{
+  Self::parse_with_defs(ty,&[])
+ }
+ /// Resolve nominal, inline-only types with bounded graph expansion.
+ /// Recursive values require indirection and are rejected by this profile.
+ pub fn parse_with_defs(ty:&Type,defs:&[TypeDecl])->Result<Self>{
+  fn inner(ty:&Type,defs:&[TypeDecl],stack:&mut Vec<String>,
+   depth:usize,fuel:&mut usize)->Result<ValueShape>{
    if depth>MAX_DEPTH{return bad("sum type nesting exceeds 16");}
-   match (ty.name.as_str(),ty.arguments.as_slice()){
+   *fuel=fuel.checked_sub(1).ok_or(LayoutError("inline type graph exceeds 4096 nodes".into()))?;
+   let result=match (ty.name.as_str(),ty.arguments.as_slice()){
     ("i64",[])=>Ok(ValueShape::I64),
     ("u64",[])=>Ok(ValueShape::U64),
     ("bool",[])=>Ok(ValueShape::Bool),
+    ("String"|"string"|"Text",[])=>Ok(ValueShape::HeapText),
+    ("Vec",[element])=>Ok(ValueShape::Vector(Box::new(inner(element,defs,stack,depth+1,fuel)?))),
+    ("Map",[key,value])=>Ok(ValueShape::Map(Box::new(ValueShape::Struct{
+     name:"__ucell_map_entry".into(),fields:vec![
+      ("key".into(),inner(key,defs,stack,depth+1,fuel)?),
+      ("value".into(),inner(value,defs,stack,depth+1,fuel)?),
+     ],
+    }))),
+    ("Binary",[])=>Ok(ValueShape::Binary),
+    ("Json",[])=>Ok(ValueShape::Struct{name:"Json".into(),fields:vec![("__encoded_json".into(),ValueShape::HeapText)]}),
+    ("Array",[element,length]) if length.arguments.is_empty()=>{
+     let length=length.name.parse::<usize>().map_err(|_|LayoutError("array length must be a nonnegative integer".into()))?;
+     Ok(ValueShape::Array(Box::new(inner(element,defs,stack,depth+1,fuel)?),length))
+    },
+    ("Slice",[element])=>Ok(ValueShape::Slice(Box::new(inner(element,defs,stack,depth+1,fuel)?))),
     ("Option",[inner_ty])=>Ok(ValueShape::Option(
-     Box::new(inner(inner_ty,depth+1)?)
+     Box::new(inner(inner_ty,defs,stack,depth+1,fuel)?)
     )),
     ("Result",[ok,error])=>Ok(ValueShape::Result(
-     Box::new(inner(ok,depth+1)?),
-     Box::new(inner(error,depth+1)?)
+     Box::new(inner(ok,defs,stack,depth+1,fuel)?),
+     Box::new(inner(error,defs,stack,depth+1,fuel)?)
     )),
-    _=>bad("unsupported scalar/sum value type or generic arity"),
-   }
+    (name,[])=>{
+     if stack.iter().any(|active|active==name){return bad("recursive inline type is unsupported");}
+     let declaration=defs.iter().find(|d|match d{
+      TypeDecl::Struct(s)=>s.name==name,TypeDecl::Enum(e)=>e.name==name,
+     }).ok_or_else(||LayoutError(format!("unknown inline value type: {name}")))?;
+     stack.push(name.to_owned());
+     let result=match declaration{
+      TypeDecl::Struct(s)=>ValueShape::Struct{name:s.name.clone(),
+       fields:s.fields.iter().map(|f|Ok((f.name.clone(),
+        inner(&f.ty,defs,stack,depth+1,fuel)?
+       ))).collect::<Result<Vec<_>>>()?},
+      TypeDecl::Enum(e)=>ValueShape::Enum{name:e.name.clone(),
+       variants:e.variants.iter().map(|v|Ok((v.name.clone(),
+        v.payload.as_ref().map(|t|inner(t,defs,stack,depth+1,fuel)).transpose()?
+       ))).collect::<Result<Vec<_>>>()?},
+     };
+     stack.pop();
+     Ok(result)
+    },
+    _=>bad("unsupported inline value type or generic arity"),
+   }?;
+   result.layout()?;
+   Ok(result)
   }
-  inner(ty,0)
+  inner(ty,defs,&mut Vec::new(),0,&mut 4096)
  }
  pub fn layout(&self)->Result<Layout>{
   fn inner(shape:&ValueShape,depth:usize)->Result<Layout>{
@@ -99,17 +187,63 @@ impl ValueShape{
     ValueShape::Bool=>Ok(Layout{
      size:1,align:1,tag_offset:None,payload_offset:None
     }),
+    ValueShape::Text=>Ok(Layout{size:8+MAX_TEXT_BYTES,align:8,tag_offset:None,payload_offset:Some(8)}),
+    ValueShape::HeapText|ValueShape::Binary=>Ok(Layout{size:8,align:8,tag_offset:None,payload_offset:None}),
+    ValueShape::Map(entry)=>{
+     shape.map_parts()?;
+     let child=inner(entry,depth+1)?;
+     if child.size==0||child.size>MAX_ARRAY_BYTES{return bad("Map entry requires a native layout of 1..256 bytes");}
+     Ok(Layout{size:8,align:8,tag_offset:None,payload_offset:None})
+    },
+    ValueShape::Vector(element)=>{
+     let child=inner(element,depth+1)?;
+     if child.size==0||child.size>MAX_ARRAY_BYTES{
+      return bad("Vec elements require a native value layout of 1..256 bytes");
+     }
+     Ok(Layout{size:8,align:8,tag_offset:None,payload_offset:None})
+    },
+    ValueShape::Array(element,length)=>{
+     let child=inner(element,depth+1)?;
+     sequence_element_layout(element,child)?;
+     let size=child.size.checked_mul(*length).ok_or(LayoutError("array layout overflow".into()))?;
+     if *length>MAX_ARRAY_LEN||size>MAX_ARRAY_BYTES{return bad("array exceeds 32 elements or 256 bytes");}
+     Ok(Layout{size,align:child.align,tag_offset:None,payload_offset:None})
+    },
+    ValueShape::Slice(element)=>{
+     let child=inner(element,depth+1)?;
+     sequence_element_layout(element,child)?;
+     let capacity=MAX_ARRAY_LEN.min(MAX_ARRAY_BYTES/child.size);
+     Ok(Layout{size:round_up(8+capacity*child.size,8)?,align:8,tag_offset:None,payload_offset:Some(8)})
+    },
     ValueShape::Option(value)=>{
-     tagged(&[inner(value,depth+1)?])
+     tagged(std::iter::once(inner(value,depth+1)))
     }
     ValueShape::Result(ok,error)=>{
-     tagged(&[inner(ok,depth+1)?,inner(error,depth+1)?])
+     tagged(std::iter::once_with(||inner(ok,depth+1)).chain(std::iter::once_with(||inner(error,depth+1))))
+    }
+    ValueShape::Struct{name,fields}=>{
+     members(name,fields.iter().map(|(name,_)|name),fields.len())?;
+     let mut end=0usize;let mut align=1;
+     for (_,field) in fields{
+      let layout=inner(field,depth+1)?;
+      align=align.max(layout.align);
+      end=round_up(end,layout.align)?.checked_add(layout.size)
+       .ok_or(LayoutError("struct layout overflow".into()))?;
+      if end>MAX_VALUE_SIZE{return bad("inline struct exceeds 4096 byte limit");}
+     }
+     let size=round_up(end,align)?;
+     if size>MAX_VALUE_SIZE{return bad("inline struct exceeds 4096 byte limit");}
+     Ok(Layout{size,align,tag_offset:None,payload_offset:None})
+    }
+    ValueShape::Enum{name,variants}=>{
+     members(name,variants.iter().map(|(name,_)|name),variants.len())?;
+     tagged(variants.iter().filter_map(|(_,p)|p.as_ref()).map(|p|inner(p,depth+1)))
     }
    }
   }
-  fn tagged(payloads:&[Layout])->Result<Layout>{
-   let align=payloads.iter().map(|p|p.align).max().unwrap_or(1);
-   let payload_size=payloads.iter().map(|p|p.size).max().unwrap_or(0);
+  fn tagged(payloads:impl Iterator<Item=Result<Layout>>)->Result<Layout>{
+   let(mut align,mut payload_size)=(1,0);
+   for payload in payloads{let payload=payload?;align=align.max(payload.align);payload_size=payload_size.max(payload.size);}
    let payload_offset=round_up(1,align)?;
    let end=payload_offset.checked_add(payload_size)
     .ok_or(LayoutError("sum value layout overflow".into()))?;
@@ -119,7 +253,187 @@ impl ValueShape{
     size,align,tag_offset:Some(0),payload_offset:Some(payload_offset)
    })
   }
+  fn sequence_element_layout(element:&ValueShape,layout:Layout)->Result<()>{
+   if !element.is_copy_value()||layout.size==0||layout.size>MAX_ARRAY_BYTES{
+    return bad("array/slice elements require Copy values of 1..256 bytes");
+   }
+   Ok(())
+  }
   inner(self,0)
+ }
+ pub fn is_copy_value(&self)->bool{
+  match self{
+   Self::Text|Self::HeapText|Self::Vector(_)|Self::Map(_)|Self::Binary=>false,
+   Self::I64|Self::U64|Self::Bool=>true,
+   Self::Option(child)|Self::Array(child,_)|Self::Slice(child)=>child.is_copy_value(),
+   Self::Result(a,b)=>a.is_copy_value()&&b.is_copy_value(),
+   Self::Struct{fields,..}=>fields.iter().all(|(_,s)|s.is_copy_value()),
+   Self::Enum{variants,..}=>variants.iter().all(|(_,s)|s.as_ref().is_none_or(Self::is_copy_value)),
+  }
+ }
+ pub fn contains_heap(&self)->bool{
+  match self{
+   Self::HeapText|Self::Vector(_)|Self::Map(_)|Self::Binary=>true,
+   Self::Option(s)|Self::Array(s,_)|Self::Slice(s)=>s.contains_heap(),
+   Self::Result(a,b)=>a.contains_heap()||b.contains_heap(),
+   Self::Struct{fields,..}=>fields.iter().any(|(_,s)|s.contains_heap()),
+   Self::Enum{variants,..}=>variants.iter().any(|(_,s)|s.as_ref().is_some_and(Self::contains_heap)),
+   _=>false,
+  }
+ }
+ /// Logical validation for interpreter values. Heap handles must never be
+ /// confused with canonical inline bytes or persisted as native pointers.
+ pub fn validate_value(&self,value:&Value)->Result<()>{
+  // Scalar layouts are intrinsically valid. Validate the logical tag directly
+  // instead of allocating canonical bytes at every interpreter register write.
+  if matches!((self,value),(Self::I64,Value::I64(_))|(Self::U64,Value::U64(_))|(Self::Bool,Value::Bool(_))){return Ok(());}
+  self.layout()?;
+  if !self.contains_heap(){return self.validate_inline_value(value);}
+  match (self,value){
+   (Self::HeapText,Value::Text(text)) if text.len()<=MAX_HEAP_BYTES=>Ok(()),
+   (Self::Vector(element),Value::Vector{elements:values,capacity})=>{
+    if values.len()>*capacity||*capacity>MAX_VECTOR_ITEMS||capacity.checked_mul(element.layout()?.size)
+       .is_none_or(|bytes|bytes>MAX_HEAP_BYTES){return bad("Vec exceeds its item or byte quota");}
+    for value in values{element.validate_value(value)?;}
+    Ok(())
+   },
+   (Self::Map(entry),Value::Map(entries))=>{
+    let (key_shape,value_shape)=self.map_parts()?;
+    if entries.len()>MAX_VECTOR_ITEMS||entries.len().checked_mul(entry.layout()?.size)
+      .is_none_or(|bytes|bytes>MAX_HEAP_BYTES){return bad("Map exceeds its item or byte quota");}
+    let mut seen=std::collections::HashSet::new();
+    for (key,value) in entries{
+     key_shape.validate_value(key)?;value_shape.validate_value(value)?;
+     if !seen.insert(map_key(key)?){return bad("Map logical value contains duplicate keys");}
+    }
+    Ok(())
+   },
+   (Self::Binary,Value::Bytes(bytes)) if bytes.len()<=MAX_HEAP_BYTES=>Ok(()),
+   (Self::Option(_),Value::None)=>Ok(()),
+   (Self::Option(child),Value::Some(value))=>child.validate_value(value),
+   (Self::Result(child,_),Value::Ok(value))|
+   (Self::Result(_,child),Value::Err(value))=>child.validate_value(value),
+   (Self::Struct{fields,..},Value::Record(values)) if fields.len()==values.len()=>{
+    for ((_,shape),value) in fields.iter().zip(values){shape.validate_value(value)?;}
+    Ok(())
+   },
+   (Self::Enum{..},Value::Variant{tag,payload})=>{
+    let slot=self.variant_slot(self.variant_for_tag(*tag)?)?;
+    match (slot.payload,payload){
+     (None,None)=>Ok(()),(Some(shape),Some(value))=>shape.validate_value(value),
+     _=>bad("heap enum payload differs from active variant"),
+    }
+   },
+   _=>bad("value does not match its heap-owned shape or quota"),
+  }
+ }
+ /// Logical inline values have no padding or inactive storage to validate.
+ /// layout() above checks the complete public shape, including inactive arms;
+ /// walk tags and lengths without constructing canonical byte buffers.
+ fn validate_inline_value(&self,value:&Value)->Result<()>{
+  match(self,value){
+   (Self::I64,Value::I64(_))|(Self::U64,Value::U64(_))|(Self::Bool,Value::Bool(_))=>Ok(()),
+   (Self::Text,Value::Text(text))=>if text.len()<=MAX_TEXT_BYTES{Ok(())}else{bad("String exceeds 240 UTF-8 bytes")},
+   (Self::Array(child,length),Value::Array(values))=>{
+    if *length!=values.len(){return bad("array value length mismatch");}
+    for value in values{child.validate_inline_value(value)?;}Ok(())
+   },
+   (Self::Slice(child),Value::Slice(values))=>{
+    if values.len()>self.sequence_capacity()?{return bad("slice value exceeds capacity");}
+    for value in values{child.validate_inline_value(value)?;}Ok(())
+   },
+   (Self::Option(_),Value::None)=>Ok(()),
+   (Self::Option(child),Value::Some(value))|(Self::Result(child,_),Value::Ok(value))|(Self::Result(_,child),Value::Err(value))=>child.validate_inline_value(value),
+   (Self::Struct{fields,..},Value::Record(values))=>{
+    if fields.len()!=values.len(){return bad("struct value field count mismatch");}
+    for((_,shape),value)in fields.iter().zip(values){shape.validate_inline_value(value)?;}Ok(())
+   },
+   (Self::Enum{variants,..},Value::Variant{tag,payload})=>{
+    let(_,shape)=variants.get(usize::from(*tag)).ok_or(LayoutError("invalid sum discriminator".into()))?;
+    match(shape,payload){(None,None)=>Ok(()),(Some(shape),Some(value))=>shape.validate_inline_value(value),_=>bad("enum value payload does not match variant")}
+   },
+   _=>bad("value does not match the declared sum shape"),
+  }
+ }
+ pub fn sequence_element(&self)->Result<&ValueShape>{
+  match self{
+   Self::Array(element,_)|Self::Slice(element)|Self::Vector(element)|Self::Map(element)=>Ok(element),
+   Self::Binary=>Ok(&BINARY_ELEMENT),
+   _=>bad("indexing requires an array, slice, Vec, Map or Binary"),
+  }
+ }
+ /// Private, exact key/value fields used by Map lookup and iteration.
+ /// This does not recurse into layout, so layout validation can call it.
+ pub fn map_parts(&self)->Result<(&ValueShape,&ValueShape)>{
+  let Self::Map(entry)=self else{return bad("expected Map shape");};
+  let Self::Struct{name,fields}=entry.as_ref()else{return bad("Map entry must be its compiler-owned record");};
+  let [(key_name,key),(value_name,value)]=fields.as_slice()else{return bad("Map entry must have key/value fields");};
+  if name!="__ucell_map_entry"||key_name!="key"||value_name!="value"{
+   return bad("Map entry has a different nominal identity or field directory");
+  }
+  if !matches!(key,Self::I64|Self::U64|Self::Bool|Self::HeapText){
+   return bad("Map key must be i64, u64, bool or String");
+  }
+  Ok((key,value))
+ }
+ pub fn sequence_capacity(&self)->Result<usize>{
+  self.layout()?;
+  match self{
+   Self::Array(_,length)=>Ok(*length),
+   Self::Slice(element)=>Ok(MAX_ARRAY_LEN.min(MAX_ARRAY_BYTES/element.layout()?.size)),
+   Self::Text=>Ok(MAX_TEXT_BYTES),
+   Self::HeapText=>Ok(MAX_HEAP_BYTES),
+   Self::Vector(element)=>Ok(MAX_VECTOR_ITEMS.min(MAX_HEAP_BYTES/element.layout()?.size)),
+   Self::Map(entry)=>Ok(MAX_VECTOR_ITEMS.min(MAX_HEAP_BYTES/entry.layout()?.size)),
+   Self::Binary=>Ok(MAX_HEAP_BYTES),
+   _=>bad("sequence capacity requires an array, slice or String"),
+  }
+ }
+ pub fn element_slot(&self,index:usize)->Result<(usize,&ValueShape)>{
+  if !matches!(self,Self::Array(_,_)|Self::Slice(_)){
+   return bad("only inline arrays/slices have canonical element offsets");
+  }
+  if index>=self.sequence_capacity()?{return bad("sequence element index exceeds capacity");}
+  let element=self.sequence_element()?;
+  let offset=if matches!(self,Self::Slice(_)){8}else{0};
+  Ok((offset+index*element.layout()?.size,element))
+ }
+ /// Exact field offset in the canonical byte aggregate, in declaration order.
+ pub fn field_slot(&self,index:usize)->Result<(usize,&ValueShape)>{
+  let Self::Struct{fields,..}=self else{return bad("field access requires a struct");};
+  self.layout()?;
+  let mut offset=0usize;
+  for (at,(_,field)) in fields.iter().enumerate(){
+   let layout=field.layout()?;
+   offset=round_up(offset,layout.align)?;
+   if at==index{return Ok((offset,field));}
+   offset=offset.checked_add(layout.size).ok_or(LayoutError("struct offset overflow".into()))?;
+  }
+  bad("unknown struct field index")
+ }
+ pub fn named_variant(&self,variant:&str)->Result<SumVariant>{
+  self.layout()?;
+  match self{
+   Self::Enum{name,variants}=>{
+    let member=match variant.split_once("::"){
+     Some((owner,member)) if owner==name=>member,
+     Some(_)=>return bad("enum constructor belongs to a different type"),
+     None=>variant,
+    };
+    variants.iter().position(|(name,_)|name==member)
+     .map(|i|SumVariant::Named(i as u8))
+     .ok_or_else(||LayoutError(format!("unknown enum variant: {variant}")))
+   },
+   Self::Option(_)=>match variant{
+    "None"=>Ok(SumVariant::None),"Some"=>Ok(SumVariant::Some),
+    _=>bad("variant does not belong to Option"),
+   },
+   Self::Result(_,_)=>match variant{
+    "Ok"=>Ok(SumVariant::Ok),"Err"=>Ok(SumVariant::Err),
+    _=>bad("variant does not belong to Result"),
+   },
+   _=>bad("variant requires an enum or sum type"),
+  }
  }
  /// Resolve the exact payload shape and offset of one variant.
  /// None is deliberately payload-less even if its Option storage
@@ -131,6 +445,8 @@ impl ValueShape{
    (Self::Option(value),SumVariant::Some)=>Some(value.as_ref()),
    (Self::Result(ok,_),SumVariant::Ok)=>Some(ok.as_ref()),
    (Self::Result(_,err),SumVariant::Err)=>Some(err.as_ref()),
+   (Self::Enum{variants,..},SumVariant::Named(tag))=>variants.get(tag as usize)
+    .ok_or_else(||LayoutError("invalid enum variant".into()))?.1.as_ref(),
    _=>return bad("variant does not belong to sum type"),
   };
   Ok(VariantSlot{
@@ -147,8 +463,20 @@ impl ValueShape{
     ValueShape::I64=>"i64".into(),
     ValueShape::U64=>"u64".into(),
     ValueShape::Bool=>"bool".into(),
+    ValueShape::Text=>format!("String<{}>",MAX_TEXT_BYTES),
+    ValueShape::HeapText=>"OwnedString<heap-v1>".into(),
+    ValueShape::Vector(element)=>format!("Vec<{};heap-v1>",name(element)),
+    ValueShape::Map(entry)=>format!("Map<{};heap-v1>",name(entry)),
+    ValueShape::Binary=>"Binary<heap-v1>".into(),
+    ValueShape::Array(element,length)=>format!("Array<{};{length}>",name(element)),
+    ValueShape::Slice(element)=>format!("Slice<{}>",name(element)),
     ValueShape::Option(value)=>format!("Option<{}>",name(value)),
     ValueShape::Result(ok,error)=>format!("Result<{},{}>",name(ok),name(error)),
+    ValueShape::Struct{name:n,fields}=>format!("Struct<{}:{n};{}>",n.len(),
+     fields.iter().map(|(n,s)|format!("{}:{n}={}",n.len(),name(s))).collect::<Vec<_>>().join(";")),
+    ValueShape::Enum{name:n,variants}=>format!("Enum<{}:{n};{}>",n.len(),
+     variants.iter().map(|(n,s)|format!("{}:{n}={}",n.len(),s.as_ref().map(name).unwrap_or_else(||"unit".into())))
+      .collect::<Vec<_>>().join(";")),
    }
   }
   let layout=self.layout()?;
@@ -167,6 +495,8 @@ impl ValueShape{
   match self{
    Self::I64|Self::U64=>Ok("i64".into()),
    Self::Bool=>Ok("i8".into()),
+   Self::HeapText|Self::Vector(_)|Self::Map(_)|Self::Binary=>Ok("ptr".into()),
+   Self::Struct{..}|Self::Enum{..}|Self::Text|Self::Array(_,_)|Self::Slice(_)=>Ok(format!("[{} x i8]",layout.size)),
    Self::Option(_)|Self::Result(_,_)=>{
     let offset=layout.payload_offset
      .ok_or(LayoutError("missing aggregate payload offset".into()))?;
@@ -188,6 +518,7 @@ impl ValueShape{
    (Self::Option(_),SumVariant::Some)=>Ok(1),
    (Self::Result(_,_),SumVariant::Ok)=>Ok(0),
    (Self::Result(_,_),SumVariant::Err)=>Ok(1),
+   (Self::Enum{variants,..},SumVariant::Named(tag)) if (tag as usize)<variants.len()=>Ok(tag),
    _=>bad("variant does not belong to sum type"),
   }
  }
@@ -199,6 +530,7 @@ impl ValueShape{
    (Self::Option(_),1)=>Ok(SumVariant::Some),
    (Self::Result(_,_),0)=>Ok(SumVariant::Ok),
    (Self::Result(_,_),1)=>Ok(SumVariant::Err),
+   (Self::Enum{variants,..},tag) if (tag as usize)<variants.len()=>Ok(SumVariant::Named(tag)),
    _=>bad("invalid sum discriminator"),
   }
  }
@@ -227,6 +559,7 @@ impl ValueShape{
  /// and zeroed inactive payload and alignment padding. The shape
  /// must match the value at every level.
  pub fn encode(&self,value:&Value)->Result<Vec<u8>>{
+  if self.contains_heap(){return bad("heap-owned values cannot use the inline byte codec");}
   let layout=self.layout()?;
   let mut bytes=vec![0u8;layout.size];
   fn fill(shape:&ValueShape,value:&Value,bytes:&mut [u8])->Result<()>{
@@ -234,6 +567,28 @@ impl ValueShape{
     (ValueShape::I64,Value::I64(n))=>bytes.copy_from_slice(&n.to_le_bytes()),
     (ValueShape::U64,Value::U64(n))=>bytes.copy_from_slice(&n.to_le_bytes()),
     (ValueShape::Bool,Value::Bool(v))=>bytes[0]=u8::from(*v),
+    (ValueShape::Text,Value::Text(value))=>{
+     if value.len()>MAX_TEXT_BYTES{return bad("String exceeds 240 UTF-8 bytes");}
+     bytes[..8].copy_from_slice(&(value.len() as u64).to_le_bytes());
+     bytes[8..8+value.len()].copy_from_slice(value.as_bytes());
+    },
+    (ValueShape::Array(_,length),Value::Array(values))=>{
+     if values.len()!=*length{return bad("array value length mismatch");}
+     for (index,value) in values.iter().enumerate(){
+      let (offset,child)=shape.element_slot(index)?;
+      let encoded=child.encode(value)?;
+      bytes[offset..offset+encoded.len()].copy_from_slice(&encoded);
+     }
+    },
+    (ValueShape::Slice(_),Value::Slice(values))=>{
+     if values.len()>shape.sequence_capacity()?{return bad("slice value exceeds capacity");}
+     bytes[..8].copy_from_slice(&(values.len() as u64).to_le_bytes());
+     for (index,value) in values.iter().enumerate(){
+      let (offset,child)=shape.element_slot(index)?;
+      let encoded=child.encode(value)?;
+      bytes[offset..offset+encoded.len()].copy_from_slice(&encoded);
+     }
+    },
     (ValueShape::Option(_),Value::None)=>bytes[0]=0,
     (ValueShape::Option(child),Value::Some(value))=>{
      bytes[0]=1;
@@ -246,6 +601,24 @@ impl ValueShape{
     (ValueShape::Result(_,err),Value::Err(value))=>{
      bytes[0]=1;
      place(shape,err,value,bytes)?;
+    }
+    (ValueShape::Struct{fields,..},Value::Record(values))=>{
+     if fields.len()!=values.len(){return bad("struct value field count mismatch");}
+     for (index,value) in values.iter().enumerate(){
+      let (offset,child)=shape.field_slot(index)?;
+      let encoded=child.encode(value)?;
+      bytes[offset..offset+encoded.len()].copy_from_slice(&encoded);
+     }
+    }
+    (ValueShape::Enum{..},Value::Variant{tag,payload})=>{
+     let selected=shape.variant_for_tag(*tag)?;
+     let slot=shape.variant_slot(selected)?;
+     bytes[0] = *tag;
+     match (slot.payload,payload){
+      (Some(child),Some(value))=>place(shape,child,value,bytes)?,
+      (None,None)=>{},
+      _=>return bad("enum value payload does not match variant"),
+     }
     }
     _=>return bad("value does not match the declared sum shape"),
    }
@@ -272,6 +645,7 @@ impl ValueShape{
  /// type. Inactive payloads, unused variant storage and padding
  /// must all be zero; bools must be exactly 0 or 1.
  pub fn decode(&self,bytes:&[u8])->Result<Value>{
+  if self.contains_heap(){return bad("heap-owned values cannot use the inline byte codec");}
   let layout=self.layout()?;
   if bytes.len()!=layout.size{
    return bad("incorrect inline value byte length");
@@ -303,6 +677,33 @@ impl ValueShape{
     0=>Value::Bool(false),1=>Value::Bool(true),
     _=>return bad("invalid bool discriminant"),
    },
+   ValueShape::Text=>{
+    let len=u64::from_le_bytes(bytes[..8].try_into().map_err(|_|LayoutError("invalid String length header".into()))?);
+    let len=usize::try_from(len).map_err(|_|LayoutError("String length exceeds address space".into()))?;
+    if len>MAX_TEXT_BYTES{return bad("String length exceeds capacity");}
+    let text=std::str::from_utf8(&bytes[8..8+len]).map_err(|_|LayoutError("String contains invalid UTF-8".into()))?;
+    Value::Text(text.to_owned())
+   },
+   ValueShape::HeapText|ValueShape::Vector(_)|ValueShape::Map(_)|ValueShape::Binary=>return bad("heap-owned values cannot use the inline byte codec"),
+   ValueShape::Array(_,length)=>{
+    let mut values=Vec::with_capacity(*length);
+    for index in 0..*length{
+     let (offset,child)=self.element_slot(index)?;
+     values.push(child.decode(&bytes[offset..offset+child.layout()?.size])?);
+    }
+    Value::Array(values)
+   },
+   ValueShape::Slice(_)=>{
+    let len=u64::from_le_bytes(bytes[..8].try_into().map_err(|_|LayoutError("invalid slice length header".into()))?);
+    let len=usize::try_from(len).map_err(|_|LayoutError("slice length exceeds address space".into()))?;
+    if len>self.sequence_capacity()?{return bad("slice length exceeds capacity");}
+    let mut values=Vec::with_capacity(len);
+    for index in 0..len{
+     let (offset,child)=self.element_slot(index)?;
+     values.push(child.decode(&bytes[offset..offset+child.layout()?.size])?);
+    }
+    Value::Slice(values)
+   },
    ValueShape::Option(child)=>match bytes[0]{
     0=>Value::None,
     1=>Value::Some(Box::new(payload(self,child,bytes)?)),
@@ -313,6 +714,21 @@ impl ValueShape{
     1=>Value::Err(Box::new(payload(self,err,bytes)?)),
     _=>return bad("invalid Result discriminator"),
    },
+   ValueShape::Struct{fields,..}=>{
+    let mut values=Vec::with_capacity(fields.len());
+    for index in 0..fields.len(){
+     let (offset,child)=self.field_slot(index)?;
+     let size=child.layout()?.size;
+     values.push(child.decode(&bytes[offset..offset+size])?);
+    }
+    Value::Record(values)
+   }
+   ValueShape::Enum{..}=>{
+    let selected=self.variant_for_tag(bytes[0])?;
+    let slot=self.variant_slot(selected)?;
+    Value::Variant{tag:slot.tag,payload:slot.payload
+     .map(|child|payload(self,child,bytes).map(Box::new)).transpose()?}
+   }
   };
   if self.encode(&decoded)?.as_slice()!=bytes{
    return bad("noncanonical sum payload or alignment padding");
@@ -358,11 +774,7 @@ pub fn match_inline_pattern(
     else{PatternDecision::NoMatch})
   }
   Pattern::Variant{name,binding}=>{
-   let variant=match name.as_str(){
-    "Some"=>SumVariant::Some,"None"=>SumVariant::None,
-    "Ok"=>SumVariant::Ok,"Err"=>SumVariant::Err,
-    _=>return bad("unrecognized sum pattern variant"),
-   };
+   let variant=shape.named_variant(name)?;
    let slot=shape.variant_slot(variant)?;
    if binding.is_some()&&slot.payload.is_none(){
     return bad("cannot bind a payload-less sum variant");
@@ -372,6 +784,7 @@ pub fn match_inline_pattern(
     (Value::Ok(value),SumVariant::Ok)|
     (Value::Err(value),SumVariant::Err)=>Some(value.as_ref()),
     (Value::None,SumVariant::None)=>None,
+    (Value::Variant{tag,payload},SumVariant::Named(expected)) if *tag==expected=>payload.as_deref(),
     _=>return Ok(PatternDecision::NoMatch),
    };
    let bound=match (binding,slot.payload,active){
@@ -390,7 +803,10 @@ pub fn match_inline_pattern(
 /// constructors are accepted: variables, arbitrary calls, operators and
 /// runtime-dependent expressions must go through executable MIR.
 pub fn constant_expr(ty:&Type,expr:&Expr)->Result<(String,Vec<u8>)>{
- let shape=ValueShape::parse(ty)?;
+ constant_expr_with_defs(ty,expr,&[])
+}
+pub fn constant_expr_with_defs(ty:&Type,expr:&Expr,defs:&[TypeDecl])->Result<(String,Vec<u8>)>{
+ let shape=ValueShape::parse_with_defs(ty,defs)?;
  fn value(shape:&ValueShape,expr:&Expr)->Result<Value>{
   if let Expr::Group(inner)=expr{return value(shape,inner);}
   match (shape,expr){
@@ -407,6 +823,41 @@ pub fn constant_expr(ty:&Type,expr:&Expr)->Result<(String,Vec<u8>)>{
    (ValueShape::U64,Expr::UnsignedInteger(n))=>Ok(Value::U64(*n)),
    (ValueShape::U64,Expr::Integer(n)) if *n>=0=>Ok(Value::U64(*n as u64)),
    (ValueShape::Bool,Expr::Boolean(n))=>Ok(Value::Bool(*n)),
+   (ValueShape::Text,Expr::String(text))=>Ok(Value::Text(text.clone())),
+   (ValueShape::Array(element,length),Expr::Array(values))=>{
+    if values.len()!=*length{return bad("constant array length mismatch");}
+    Ok(Value::Array(values.iter().map(|expr|value(element,expr)).collect::<Result<Vec<_>>>()?))
+   },
+   (ValueShape::Struct{name,fields},Expr::Record{name:actual,fields:values})=>{
+    if name!=actual||fields.len()!=values.len(){return bad("invalid constant struct constructor");}
+    let mut used=std::collections::HashSet::new();
+    for (field,_) in values{
+     if !used.insert(field)||!fields.iter().any(|(name,_)|name==field){
+      return bad("duplicate or unknown constant struct field");
+     }
+    }
+    Ok(Value::Record(fields.iter().map(|(name,shape)|{
+     let (_,expr)=values.iter().find(|(field,_)|field==name)
+      .ok_or(LayoutError("missing constant struct field".into()))?;
+     value(shape,expr)
+    }).collect::<Result<Vec<_>>>()?))
+   }
+   (ValueShape::Enum{..},_)=>{
+    let (name,args)=match expr{
+     Expr::Variable(name)=>(name,[][..].as_ref()),
+     Expr::Call{callee,arguments}=>{
+      let Expr::Variable(name)=callee.as_ref() else{return bad("enum constructor requires a static name");};
+      (name,arguments.as_slice())
+     },
+     _=>return bad("invalid constant enum constructor"),
+    };
+    let slot=shape.variant_slot(shape.named_variant(name)?)?;
+    let payload=match (slot.payload,args){
+     (None,[])=>None,(Some(child),[expr])=>Some(Box::new(value(child,expr)?)),
+     _=>return bad("constant enum payload arity mismatch"),
+    };
+    Ok(Value::Variant{tag:slot.tag,payload})
+   }
    // A nullary Option needs no argument list: `None` and `None()`
    // denote the same constant in every position that expects Option.
    (ValueShape::Option(_),Expr::Variable(name)) if name=="None"=>Ok(Value::None),
@@ -439,8 +890,168 @@ pub fn constant_expr(ty:&Type,expr:&Expr)->Result<(String,Vec<u8>)>{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]
+ fn logical_inline_validation_agrees_with_canonical_encoder(){
+  let pair=ValueShape::Struct{name:"Pair".into(),fields:vec![("n".into(),ValueShape::U64),("flag".into(),ValueShape::Bool)]};
+  let shapes=vec![ValueShape::I64,ValueShape::U64,ValueShape::Bool,ValueShape::Text,
+   ValueShape::Option(Box::new(pair.clone())),ValueShape::Result(Box::new(ValueShape::U64),Box::new(ValueShape::Bool)),
+   ValueShape::Array(Box::new(ValueShape::U64),2),ValueShape::Array(Box::new(ValueShape::Bool),0),
+   ValueShape::Slice(Box::new(pair.clone())),pair.clone(),
+   ValueShape::Enum{name:"Choice".into(),variants:vec![("Empty".into(),None),("Pair".into(),Some(pair.clone()))]},
+   ValueShape::Array(Box::new(ValueShape::Option(Box::new(ValueShape::U64))),2)];
+  let pair_value=Value::Record(vec![Value::U64(u64::MAX),Value::Bool(true)]);
+  let values=vec![Value::U64(u64::MAX),Value::I64(i64::MIN),Value::Bool(false),Value::Text("界".repeat(80)),Value::Text("界".repeat(81)),
+   Value::None,Value::Some(Box::new(pair_value.clone())),Value::Some(Box::new(Value::Bool(true))),
+   Value::Ok(Box::new(Value::U64(7))),Value::Err(Box::new(Value::Bool(false))),Value::Err(Box::new(Value::I64(7))),
+   pair_value.clone(),Value::Record(vec![]),Value::Record(vec![Value::U64(1),Value::U64(1)]),
+   Value::Array(vec![]),Value::Array(vec![Value::U64(0),Value::U64(1)]),Value::Array(vec![Value::U64(0)]),
+   Value::Array(vec![Value::None,Value::Some(Box::new(Value::U64(1)))]),
+   Value::Slice(vec![]),Value::Slice(vec![pair_value.clone();16]),Value::Slice(vec![pair_value.clone();17]),
+   Value::Variant{tag:0,payload:None},Value::Variant{tag:0,payload:Some(Box::new(Value::U64(1)))},
+   Value::Variant{tag:1,payload:Some(Box::new(pair_value))},Value::Variant{tag:1,payload:None},Value::Variant{tag:255,payload:None}];
+  for shape in shapes{for value in &values{
+   assert_eq!(shape.validate_value(value).is_ok(),shape.encode(value).is_ok(),"{shape:?}, {value:?}");
+  }}
+ }
+ #[test]
+ fn logical_validation_still_checks_large_members_and_inactive_shapes(){
+  for count in [16,17,64,65]{
+   let mut fields=(0..count).map(|n|(format!("f{n}"),ValueShape::U64)).collect::<Vec<_>>();
+   let value=Value::Record(vec![Value::U64(0);count]);
+   let shape=ValueShape::Struct{name:"Wide".into(),fields:fields.clone()};assert_eq!(shape.validate_value(&value).is_ok(),count<=64);
+   fields[count-1].0=fields[0].0.clone();
+   assert!(ValueShape::Struct{name:"Duplicate".into(),fields:fields.clone()}.validate_value(&value).is_err());
+   fields[count-1].0=String::new();assert!(ValueShape::Struct{name:"Empty".into(),fields}.validate_value(&value).is_err());
+  }
+  let mut invalid=ValueShape::Bool;for _ in 0..17{invalid=ValueShape::Option(Box::new(invalid));}
+  assert!(invalid.validate_value(&Value::None).is_err());
+  let shape=ValueShape::Enum{name:"Inactive".into(),variants:vec![("Empty".into(),None),("Invalid".into(),Some(invalid))]};
+  assert!(shape.validate_value(&Value::Variant{tag:0,payload:None}).is_err());
+ }
  fn ty(name:&str,args:Vec<Type>)->Type{
   Type{name:name.into(),arguments:args}
+ }
+ #[test]
+ fn arrays_and_snapshot_slices_have_exact_lengths_and_canonical_unused_bytes(){
+  let array=ValueShape::Array(Box::new(ValueShape::I64),3);
+  let value=Value::Array(vec![Value::I64(-7),Value::I64(0),Value::I64(9)]);
+  assert_eq!(array.layout().unwrap().size,24);
+  assert_eq!(array.decode(&array.encode(&value).unwrap()).unwrap(),value);
+  assert!(array.encode(&Value::Array(vec![])).is_err());
+  let slice=ValueShape::Slice(Box::new(ValueShape::I64));
+  assert_eq!(slice.sequence_capacity().unwrap(),32);
+  assert_eq!(slice.layout().unwrap().size,264);
+  let value=Value::Slice(vec![Value::I64(-7),Value::I64(9)]);
+  let mut bytes=slice.encode(&value).unwrap();
+  assert_eq!(slice.decode(&bytes).unwrap(),value);
+  bytes[24]=1;
+  assert!(slice.decode(&bytes).is_err(),"unused slice storage must be canonical zero");
+  bytes.fill(0);bytes[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+  assert!(slice.decode(&bytes).is_err());
+  let empty=ValueShape::Array(Box::new(ValueShape::Bool),0);
+  assert_eq!(empty.decode(&[]).unwrap(),Value::Array(vec![]));
+ }
+ #[test]
+ fn bounded_strings_preserve_utf8_and_embedded_nul_without_c_string_semantics(){
+  let shape=ValueShape::Text;
+  let value=Value::Text("你好\0ucell".into());
+  let mut bytes=shape.encode(&value).unwrap();
+  assert_eq!(shape.decode(&bytes).unwrap(),value);
+  assert_eq!(u64::from_le_bytes(bytes[..8].try_into().unwrap()),12);
+  bytes[8]=0xff;
+  assert!(shape.decode(&bytes).is_err());
+  assert!(shape.encode(&Value::Text("x".repeat(241))).is_err());
+  let mut bytes=shape.encode(&Value::Text(String::new())).unwrap();
+  bytes[8]=1;
+  assert!(shape.decode(&bytes).is_err());
+ }
+ #[test]
+ fn sequence_shapes_reject_invalid_elements_lengths_and_oversized_arrays(){
+  for shape in [
+   ValueShape::Array(Box::new(ValueShape::I64),33),
+   ValueShape::Array(Box::new(ValueShape::Text),1),
+   ValueShape::Slice(Box::new(ValueShape::Text)),
+   ValueShape::Slice(Box::new(ValueShape::Array(Box::new(ValueShape::Bool),0))),
+   ValueShape::Slice(Box::new(ValueShape::Slice(Box::new(ValueShape::I64)))),
+  ]{assert!(shape.layout().is_err(),"{shape:?}");}
+  let odd=ValueShape::Struct{name:"Nine".into(),fields:(0..9).map(|i|(format!("f{i}"),ValueShape::Bool)).collect()};
+  let slice=ValueShape::Slice(Box::new(odd));
+  assert_eq!(slice.sequence_capacity().unwrap(),28);
+  assert_eq!(slice.layout().unwrap().size,264);
+ }
+ #[test]
+ fn structs_keep_nominal_identity_and_canonical_aligned_fields(){
+  let program=ucellc_parser::parse(
+   "struct Point{ready:bool,value:u64} struct Other{ready:bool,value:u64}"
+  ).unwrap();
+  let shape=ValueShape::parse_with_defs(&ty("Point",vec![]),&program.types).unwrap();
+  let other=ValueShape::parse_with_defs(&ty("Other",vec![]),&program.types).unwrap();
+  assert_eq!(shape.layout().unwrap().size,16);
+  assert_eq!(shape.field_slot(1).unwrap(),(8,&ValueShape::U64));
+  let value=Value::Record(vec![Value::Bool(true),Value::U64(u64::MAX)]);
+  let (descriptor,mut bytes)=shape.encode_with_descriptor(&value).unwrap();
+  assert_eq!(shape.decode(&bytes).unwrap(),value);
+  assert!(other.decode_with_descriptor(&descriptor,&bytes).is_err());
+  bytes[1]=1;
+  assert!(shape.decode(&bytes).is_err(),"nonzero field padding must be rejected");
+  assert!(shape.encode(&Value::Record(vec![Value::Bool(true)])).is_err());
+ }
+ #[test]
+ fn named_enums_support_more_than_two_tags_and_typed_struct_payloads(){
+  let program=ucellc_parser::parse(
+   "struct Point{x:i64,y:bool} enum Choice{Empty,Point(Point),Count(u64)}"
+  ).unwrap();
+  let shape=ValueShape::parse_with_defs(&ty("Choice",vec![]),&program.types).unwrap();
+  assert_eq!(shape.named_variant("Choice::Count"),Ok(SumVariant::Named(2)));
+  assert!(shape.named_variant("Other::Count").is_err());
+  for value in [
+   Value::Variant{tag:0,payload:None},
+   Value::Variant{tag:1,payload:Some(Box::new(Value::Record(vec![Value::I64(-7),Value::Bool(true)])))},
+   Value::Variant{tag:2,payload:Some(Box::new(Value::U64(u64::MAX)))},
+  ]{
+   let bytes=shape.encode(&value).unwrap();
+   assert_eq!(shape.decode(&bytes).unwrap(),value);
+  }
+  let bytes=shape.encode(&Value::Variant{tag:2,payload:Some(Box::new(Value::U64(9)))}).unwrap();
+  assert_eq!(match_inline_pattern(&shape,&bytes,&Pattern::Variant{
+   name:"Choice::Count".into(),binding:Some("n".into())
+  }).unwrap(),PatternDecision::Matched(Some(TypedBinding{
+   name:"n".into(),shape:ValueShape::U64,value:Value::U64(9),
+  })));
+  let mut invalid=bytes;invalid[0]=3;
+  assert!(shape.decode(&invalid).is_err());
+  assert!(shape.encode(&Value::Variant{tag:0,payload:Some(Box::new(Value::U64(1)))}).is_err());
+ }
+ #[test]
+ fn named_type_resolution_rejects_cycles_noninline_fields_and_oversized_layouts(){
+  for source in [
+   "struct Node{next:Node}",
+   "struct Node{next:Option<Node>}",
+   "struct Node{next:Other} enum Other{Link(Node)}",
+   "struct Node{value:Missing}",
+  ]{
+   let program=ucellc_parser::parse(source).unwrap();
+   assert!(ValueShape::parse_with_defs(&ty("Node",vec![]),&program.types).is_err(),"{source}");
+  }
+  let wide=ValueShape::Struct{name:"Wide".into(),fields:(0..64).map(|i|
+   (format!("f{i}"),ValueShape::U64)).collect()};
+  let too_wide=ValueShape::Struct{name:"TooWide".into(),fields:(0..64).map(|i|
+   (format!("f{i}"),wide.clone())).collect()};
+  assert!(too_wide.layout().is_err());
+ }
+ #[test]
+ fn named_constant_constructors_obey_declared_field_order(){
+  let program=ucellc_parser::parse(
+   "struct Point{x:u64,ready:bool} enum Choice{Empty,Value(Point)} \
+    fn make()->Choice{return Choice::Value(Point{ready:true,x:18446744073709551615});}"
+  ).unwrap();
+  let ucellc_parser::Item::Function(f)=&program.items[0] else{panic!("function")};
+  let ucellc_parser::Statement::Return(Some(expr))=&f.body[0] else{panic!("return")};
+  let (_,bytes)=constant_expr_with_defs(f.output.as_ref().unwrap(),expr,&program.types).unwrap();
+  let shape=ValueShape::parse_with_defs(f.output.as_ref().unwrap(),&program.types).unwrap();
+  assert_eq!(shape.decode(&bytes).unwrap(),Value::Variant{tag:1,payload:Some(Box::new(
+   Value::Record(vec![Value::U64(u64::MAX),Value::Bool(true)])
+  ))});
  }
  #[test]
  fn sum_layout_keeps_explicit_tag_and_full_integer_payload_bits(){
@@ -760,11 +1371,16 @@ mod tests{
    (ValueShape::Bool,Value::Bool(false)),
    (ValueShape::Bool,Value::Bool(true)),
   ]{
+   assert!(shape.validate_value(&value).is_ok());
    assert_eq!(shape.decode(&shape.encode(&value).unwrap()).unwrap(),value);
   }
   assert!(ValueShape::Bool.decode(&[2]).is_err());
   assert!(ValueShape::U64.encode(&Value::I64(-1)).is_err());
   assert!(ValueShape::I64.encode(&Value::U64(u64::MAX)).is_err());
+  assert!(ValueShape::U64.validate_value(&Value::I64(-1)).is_err());
+  assert!(ValueShape::Bool.validate_value(&Value::U64(1)).is_err());
+  let record=ValueShape::Struct{name:"Pair".into(),fields:vec![("n".into(),ValueShape::U64),("ok".into(),ValueShape::Bool)]};
+  assert!(record.validate_value(&Value::Record(vec![Value::U64(1),Value::U64(1)])).is_err());
  }
  #[test]
  fn invalid_arity_and_excessive_depth_are_not_valid_sum_abi(){

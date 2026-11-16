@@ -12,6 +12,8 @@ ucell-code-lifetime = { path = "../../crates/ucell-code-lifetime" }
 ucell-schema = { path = "../../crates/ucell-schema" }
 ucellc-parser = { path = "../../crates/ucellc-parser" }
 ucellc-mir = { path = "../../crates/ucellc-mir" }
+ucellc-actor = { path = "../../crates/ucellc-actor" }
+ucellc-async-mir = { path = "../../crates/ucellc-async-mir" }
 
 ucell-release = { path = "../../crates/ucell-release" }
 

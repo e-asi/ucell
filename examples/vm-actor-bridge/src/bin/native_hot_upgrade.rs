@@ -81,16 +81,22 @@ fn main()->Result<(),String>{
     let mut vm=Vm::new(2,1).map_err(|e|format!("{e:?}"))?;
     // SAFETY: PreparedStacklessRelease checked the signatures, source
     // contracts, frame fingerprints and every entrypoint before spawn.
-    let first=unsafe{previous.spawn_actor(
-        &vm,8,Arc::clone(&old),old.contract().state_initial.clone(),1,7,
+    let first=unsafe{previous.spawn_actor_all(
+        &vm,8,Arc::clone(&old),old.contract().state_initial.clone(),1,
     )}.map_err(|e|format!("{e:?}"))?;
-    let second=unsafe{previous.spawn_actor(
-        &vm,8,Arc::clone(&old),old.contract().state_initial.clone(),1,7,
+    let second=unsafe{previous.spawn_actor_all(
+        &vm,8,Arc::clone(&old),old.contract().state_initial.clone(),1,
     )}.map_err(|e|format!("{e:?}"))?;
     let identities=[first.actor().id(),second.actor().id()];
     for (actor,value) in [(&first,17),(&second,28)]{
         let rx=actor.try_call(7,vec![Value::U64(value)]).map_err(|e|format!("{e:?}"))?;
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(),Ok(WireValue::U64(value)));
+        let rx=actor.try_call(8,vec![]).map_err(|e|format!("{e:?}"))?;
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(),Ok(WireValue::U64(value)));
+        let revision=actor.store().snapshot().0;
+        let rejected=actor.try_call(999,vec![]).map_err(|e|format!("{e:?}"))?;
+        assert!(rejected.recv_timeout(Duration::from_secs(5)).unwrap().is_err());
+        assert_eq!(actor.store().snapshot().0,revision);
     }
     let mut batch=PausedCooperativeUpgradeBatch::acquire(&[&first,&second])
         .map_err(|e|format!("{e:?}"))?;
@@ -102,7 +108,7 @@ fn main()->Result<(),String>{
     assert!(first.try_call(7,vec![Value::U64(99)]).is_err());
     // SAFETY: the target's descriptor and native CodeImage come from
     // the same authenticated, locally built v2 release.
-    let migrated=unsafe{updated.upgrade_paused_group(&mut batch,Arc::clone(&next),7)}
+    let migrated=unsafe{updated.upgrade_paused_group_all(&mut batch,Arc::clone(&next))}
         .map_err(|e|format!("native group cutover: {e:?}"))?;
     assert_eq!(migrated.len(),2);
     // Revert before publication, then actually invoke the old native
@@ -113,7 +119,9 @@ fn main()->Result<(),String>{
         assert_eq!(actor.current_code_image().version,1);
         let rx=actor.try_call(7,vec![Value::U64(value)]).map_err(|e|format!("{e:?}"))?;
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(),Ok(WireValue::U64(value)));
-        assert_eq!(actor.store().snapshot().0,4);
+        let rx=actor.try_call(8,vec![]).map_err(|e|format!("{e:?}"))?;
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(),Ok(WireValue::U64(value)));
+        assert_eq!(actor.store().snapshot().0,6);
     }
     let mut batch=PausedCooperativeUpgradeBatch::acquire(&[&first,&second])
         .map_err(|e|format!("{e:?}"))?;
@@ -123,7 +131,7 @@ fn main()->Result<(),String>{
         std::thread::yield_now();
     }
     // SAFETY: retry the same authenticated v2 release after rollback.
-    assert_eq!(unsafe{updated.upgrade_paused_group(&mut batch,Arc::clone(&next),7)}
+    assert_eq!(unsafe{updated.upgrade_paused_group_all(&mut batch,Arc::clone(&next))}
         .map_err(|e|format!("retry cutover: {e:?}"))?.len(),2);
     assert_eq!(batch.resume_all().map_err(|(e,_)|format!("resume: {e:?}"))?,2);
     drop(previous);
@@ -133,13 +141,15 @@ fn main()->Result<(),String>{
         assert_eq!(actor.current_code_image().version,2);
         let rx=actor.try_call(7,vec![Value::U64(value)]).map_err(|e|format!("{e:?}"))?;
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(),Ok(WireValue::U64(old_value)));
+        let rx=actor.try_call(8,vec![]).map_err(|e|format!("{e:?}"))?;
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(),Ok(WireValue::U64(old_value)));
         let (revision,state)=actor.store().snapshot();
-        assert_eq!(revision,6);
+        assert_eq!(revision,9);
         assert_eq!(next.contract().read_state_field(&state,1).unwrap(),Value::U64(value));
         assert_eq!(next.contract().read_state_field(&state,2).unwrap(),Value::U64(old_value));
         assert!(actor.executed_slices()>2,"native execution must span multiple quanta");
     }
     vm.shutdown();
-    println!("native v1 -> v2: 2 Actors, rollback/retry, same addresses, migrated state, old CodeImage released");
+    println!("native v1 -> v2: 2 Actors x 2 Handlers, rollback/retry, same addresses, migrated state, old CodeImage released");
     Ok(())
 }

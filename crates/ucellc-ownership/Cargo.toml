@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 ucellc-parser = { path = "../ucellc-parser" }
+ucellc-hir = { path = "../ucellc-hir" }

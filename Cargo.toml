@@ -5,3 +5,10 @@ members = ["crates/*", "examples/actor-counter", "examples/hot-upgrade-game", "e
 [workspace.package]
 edition = "2021"
 license = "MIT OR Apache-2.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[workspace.dependencies]
+mimalloc = { version = "=0.1.52", default-features = false, features = ["v2"] }

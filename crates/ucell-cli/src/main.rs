@@ -1,5 +1,8 @@
-//! Offline ARB pack/sign/verify CLI. No executable loading or extraction.
+//! ARB administration, node discovery and direct Typed MIR source execution.
 //! key-file: 32 raw private key bytes or 64 ASCII hex chars; keep it offline.
+#[cfg(feature="fast-alloc")]
+#[global_allocator]
+static ALLOCATOR:ucell_allocator::RuntimeAllocator=ucell_allocator::RuntimeAllocator;
 use std::collections::{BTreeMap,HashMap};
 use std::env;
 use std::fs;
@@ -12,9 +15,18 @@ fn usage()->String{
  "Usage:
   ucell bundle sign DIR TARGET KEY_FILE KEY_ID COUNTER OUTPUT.arb
   ucell bundle verify FILE.arb KEY_ID PUBLIC_KEY_FILE MIN_COUNTER
+  ucell node names DISCOVERY_IP:PORT [LIMIT]
+  ucell node lookup DISCOVERY_IP:PORT NAME@HOST
+  ucell run FILE.cer [--json]
+  ucell eval CODE [--json]
+  ucell eval --stdin [--program] [--json]
+  ucell run-project ROOT_DIR ENTRY_MODULE [--json]
+  ucell publish serve NODE.conf [--check]
+  ucell publish apply BATCH.conf [--check]
 
 Sign input directory must include ucell.toml. Executables are .so/.dll.
-No package content is executed by these commands."
+Bundle/node commands do not execute package content. Source run/eval execute
+checked sync/async entries and one-shot Actors without clang; use --help for limits."
  .into()
 }
 fn decode_hex(text:&str)->Result<Vec<u8>,String>{
@@ -93,6 +105,7 @@ fn inspect(args:&[String])->Result<(),String>{
 }
 fn go()->Result<(),String>{
  let args:Vec<String>=env::args().skip(1).collect();
+ if args.first().map(String::as_str)==Some("node"){return node_admin(&args);}
  if args.first().map(String::as_str)!=Some("bundle"){return Err(usage());}
  // Convert to a stable vector layout: args[1] is subcommand.
  match args.get(1).map(String::as_str){
@@ -101,4 +114,40 @@ fn go()->Result<(),String>{
   _=>Err(usage()),
  }
 }
-fn main(){if let Err(e)=go(){eprintln!("{e}");process::exit(1);}}
+fn node_admin(args:&[String])->Result<(),String>{
+ use ucell_distributed::discovery::DiscoveryClient;
+ use ucell_distributed::node::NodeName;
+ let address=args.get(2).ok_or_else(usage)?.parse::<std::net::SocketAddr>()
+  .map_err(|e|format!("invalid discovery address: {e}"))?;
+ let client=DiscoveryClient::for_queries(address,std::time::Duration::from_secs(5)).map_err(|e|e.to_string())?;
+ let print_entry=|entry:ucell_distributed::discovery::DiscoveryEntry|{
+  let id=entry.identity.id.0.iter().map(|byte|format!("{byte:02x}")).collect::<String>();
+  println!("{} {} id={} incarnation={} lease={}",entry.identity.name.as_str(),
+   entry.address,id,entry.identity.incarnation,entry.generation);
+ };
+ match args.get(1).map(String::as_str){
+  Some("names") if (3..=4).contains(&args.len())=>{
+   let limit=args.get(3).map(|value|value.parse::<usize>()).transpose()
+    .map_err(|e|format!("invalid node limit: {e}"))?.unwrap_or(128);
+   for entry in client.list(limit).map_err(|e|e.to_string())?{print_entry(entry);}
+   Ok(())
+  }
+  Some("lookup") if args.len()==4=>{
+   let name=NodeName::parse(&args[3]).map_err(|e|e.to_string())?;
+   let entry=client.lookup(&name).map_err(|e|e.to_string())?
+    .ok_or_else(||format!("node not registered: {}",name.as_str()))?;
+   print_entry(entry);Ok(())
+  }
+  _=>Err(usage()),
+ }
+}
+fn main(){
+ let args:Vec<String>=env::args().skip(1).collect();
+ if args.first().is_some_and(|command|ucell_eval::cli::recognizes(command)){
+  process::exit(ucell_eval::cli::run(&args));
+ }
+ if args.len()==1&&args[0]=="--help"{
+  println!("{}\n\n{}",usage(),ucell_eval::cli::USAGE);return;
+ }
+ if let Err(e)=go(){eprintln!("{e}");process::exit(1);}
+}

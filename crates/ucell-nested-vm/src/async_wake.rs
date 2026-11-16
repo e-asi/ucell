@@ -300,7 +300,7 @@ impl AsyncWakeTask{
     request_id:awaiting.request_id,
    }),
    WaitEvent::Cancelled=>Ok(Event::Cancel),
-   WaitEvent::Io(_)|WaitEvent::Timer=>Err(AsyncWakeError::UnexpectedEvent),
+   WaitEvent::Io(_)|WaitEvent::Timer|WaitEvent::Failed(_)=>Err(AsyncWakeError::UnexpectedEvent),
   }
  }
  fn run_slice(&self,budget:u32)->bool{

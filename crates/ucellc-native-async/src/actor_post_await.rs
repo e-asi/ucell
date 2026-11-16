@@ -13,10 +13,16 @@ fn error(message:&str)->Error{Error(message.into())}
 fn awaited(stmt:&Statement)->bool{
  fn has(expr:&Expr)->bool{
   match expr{
+   Expr::MapLiteral(..)|Expr::BinaryLiteral(..)|Expr::Comprehension{..}=>
+    ucellc_parser::comprehension::children(expr).into_iter().any(has),
    Expr::Unary{operator,operand}=>operator=="await"||has(operand),
    Expr::Binary{left,right,..}=>has(left)||has(right),
    Expr::Call{callee,arguments}=>has(callee)||arguments.iter().any(has),
    Expr::Field{base,..}|Expr::Group(base)=>has(base),
+   Expr::Record{fields,..}=>fields.iter().any(|(_,value)|has(value)),
+   Expr::Array(values)=>values.iter().any(has),
+   Expr::Index{base,index}=>has(base)||has(index),
+   Expr::Slice{base,start,end}=>has(base)||start.iter().chain(end).any(|bound|has(bound)),
    _=>false
   }
  }
@@ -26,6 +32,7 @@ fn awaited(stmt:&Statement)->bool{
   Statement::If{condition,then_body,else_body}=>has(condition)||
    then_body.iter().any(awaited)||else_body.iter().any(awaited),
   Statement::While{condition,body}=>has(condition)||body.iter().any(awaited),
+  Statement::For{iterable,body,..}=>has(iterable)||body.iter().any(awaited),
   Statement::Match{scrutinee,arms}=>has(scrutinee)||
    arms.iter().any(|arm|arm.body.iter().any(awaited)),
   Statement::Block(body)=>body.iter().any(awaited),
@@ -115,10 +122,23 @@ fn decision_arms<'a>(
   _=>Ok(None),
  }
 }
+fn reject_for(body:&[Statement])->Result<()>{
+ for statement in body{
+  match statement{
+   Statement::For{..}=>return Err(error("for traversal is not supported by post-await Actor patches")),
+   Statement::Block(body)|Statement::While{body,..}=>reject_for(body)?,
+   Statement::If{then_body,else_body,..}=>{reject_for(then_body)?;reject_for(else_body)?;},
+   Statement::Match{arms,..}=>for arm in arms{reject_for(&arm.body)?;},
+   _=>{},
+  }
+ }
+ Ok(())
+}
 pub fn split(
  handler:&Function,schema:&Schema,message_id:u32
 )->Result<(Function,Option<AsyncStatePatchPlan>)>{
  if !handler.is_async{return Err(error("post-await patch requires async Actor handler"));}
+ reject_for(&handler.body)?;
  let mut rewritten=handler.clone();
  let len=rewritten.body.len();
  let Some(Statement::Return(Some(Expr::Variable(result_name))))=

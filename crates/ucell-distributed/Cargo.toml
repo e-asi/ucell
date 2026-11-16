@@ -4,5 +4,19 @@ version = "0.0.1"
 edition.workspace = true
 license.workspace = true
 
+[features]
+handoff-profile = []
+system-allocator = []
+
 [dependencies]
 sha2 = "0.10"
+hmac = "0.12"
+subtle = "2.6"
+getrandom = "0.3"
+mio = { version = "1", features = ["os-poll", "net"] }
+ucell-runtime = { path = "../ucell-runtime" }
+ucell-wire = { path = "../ucell-wire" }
+ucell-mailbox = { path = "../ucell-mailbox" }
+
+[dev-dependencies]
+ucell-allocator = { path = "../ucell-allocator" }

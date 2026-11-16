@@ -98,6 +98,14 @@ impl EffectExecutor{
   Ok(Self{handle:EffectHandle{inner},workers})
  }
  pub fn handle(&self)->EffectHandle{self.handle.clone()}
+ /// Seal admission and detach workers. Accepted closures retain all their
+ /// own buffers until return. Use only when the embedding can cancel its
+ /// waiters independently and does not require a synchronous drain. Blocking
+ /// OS calls cannot be forcibly interrupted by detaching their Rust thread.
+ pub fn shutdown_detached(mut self){
+  self.handle.inner.sender.lock().unwrap_or_else(|p|p.into_inner()).take();
+  self.workers.clear();
+ }
  /// Stop admissions and join the workers. If an external API never
  /// returns, shutdown is allowed to wait indefinitely; the caller must
  /// arrange separate I/O timeouts or external cancellation.

@@ -8,21 +8,29 @@ use std::collections::{BTreeMap,HashSet};
 use sha2::{Sha256,Digest};
 use ucell_schema::{Field,Kind,Schema,Value as WireValue};
 use ucell_wire::{MessageCatalog,MessageDescriptor,WireEnvelope,WireRegistry};
-use ucellc_parser::{Actor,Program,Item,Type,Expr};
-use ucellc_mir::sum_layout::{self,ValueShape,Value as InlineValue};
+use ucellc_parser::{Actor,Program,Item,Type,TypeDecl,Expr};
+use ucellc_mir::sum_layout::{ValueShape,Value as InlineValue};
+use ucellc_mir::value_wire;
 use super::{CodegenError,Result};
 
 const MAGIC:&[u8;8]=b"UCELSUM1";
 const MAX_TYPED_BYTES:usize=8192;
 fn error(message:impl Into<String>)->CodegenError{CodegenError(message.into())}
-fn type_shape(ty:&Type)->Result<ValueShape>{
- ValueShape::parse(ty).map_err(|e|error(format!("Actor recursive field type: {}",e.0)))
+fn type_shape(ty:&Type,definitions:&[TypeDecl])->Result<ValueShape>{
+ let shape=ValueShape::parse_with_defs(ty,definitions).map_err(|e|error(format!("Actor recursive field type: {}",e.0)))?;
+ require_actor_shape(&shape)?;
+ Ok(shape)
+}
+fn require_actor_shape(shape:&ValueShape)->Result<()>{
+ shape.layout().map(|_|()).map_err(|failure|error(failure.0))
 }
 fn kind(shape:&ValueShape)->Kind{
  match shape{
   ValueShape::I64=>Kind::I64,ValueShape::U64=>Kind::U64,
   ValueShape::Bool=>Kind::Bool,
-  ValueShape::Option(_)|ValueShape::Result(_,_)=>Kind::Bytes,
+  ValueShape::Option(_)|ValueShape::Result(_,_)|
+  ValueShape::Struct{..}|ValueShape::Enum{..}|
+  ValueShape::Text|ValueShape::HeapText|ValueShape::Vector(_)|ValueShape::Array(_,_)|ValueShape::Slice(_)|ValueShape::Map(_)|ValueShape::Binary=>Kind::Bytes,
  }
 }
 fn scoped_name(name:&str)->Result<()>{
@@ -34,11 +42,25 @@ fn scoped_name(name:&str)->Result<()>{
  Ok(())
 }
 fn shape_descriptor(shape:&ValueShape)->Result<String>{
- shape.descriptor().map_err(|e|error(e.0))
+ let descriptor=if shape.contains_heap(){value_wire::descriptor(shape).map_err(|e|error(e.0))?}
+ else{shape.descriptor().map_err(|e|error(e.0))?};
+ let limit=if shape.contains_heap(){value_wire::MAX_DESCRIPTOR_BYTES}else{MAX_TYPED_BYTES-12};
+ if descriptor.len()>limit{return Err(error("Actor type descriptor exceeds its carrier limit"));}Ok(descriptor)
+}
+fn admit_metadata(name:&str,shape:Option<&ValueShape>,bytes:&mut usize)->Result<()>{
+ let shape_bytes=shape.map(shape_descriptor).transpose()?.map_or(0,|descriptor|descriptor.len());
+ *bytes=bytes.checked_add(name.len()).and_then(|size|size.checked_add(shape_bytes))
+  .and_then(|size|size.checked_add(64)).ok_or_else(||error("Actor type directory size overflow"))?;
+ if *bytes>ucell_schema::MAX_BYTES{return Err(error("Actor type directory exceeds schema byte limit"));}Ok(())
 }
 /// A carrier that cannot be interpreted as a different shape merely
 /// because its native inline bytes have the same length.
 pub fn encode_typed(shape:&ValueShape,value:&InlineValue)->Result<WireValue>{
+ require_actor_shape(shape)?;
+ if shape.contains_heap(){
+  return value_wire::encode(shape,value).map(WireValue::Bytes)
+   .map_err(|e|error(format!("Actor portable encoding: {}",e.0)));
+ }
  if matches!(shape,ValueShape::I64|ValueShape::U64|ValueShape::Bool){
   return match (shape,value){
    (ValueShape::I64,InlineValue::I64(n))=>Ok(WireValue::I64(*n)),
@@ -66,6 +88,11 @@ pub fn encode_typed(shape:&ValueShape,value:&InlineValue)->Result<WireValue>{
 /// including all inner discriminants and zeroed inactive payloads.
 /// This is structural type checking, not authentication or a MAC.
 pub fn decode_typed(shape:&ValueShape,carrier:&WireValue)->Result<InlineValue>{
+ require_actor_shape(shape)?;
+ if shape.contains_heap(){
+  let WireValue::Bytes(bytes)=carrier else{return Err(error("Actor Owned carrier must use portable bytes"));};
+  return value_wire::decode(shape,bytes).map_err(|e|error(format!("Actor portable payload rejected: {}",e.0)));
+ }
  match (shape,carrier){
   (ValueShape::I64,WireValue::I64(n))=>Ok(InlineValue::I64(*n)),
   (ValueShape::U64,WireValue::U64(n))=>Ok(InlineValue::U64(*n)),
@@ -91,23 +118,7 @@ pub fn decode_typed(shape:&ValueShape,carrier:&WireValue)->Result<InlineValue>{
  }
 }
 fn from_expr(shape:&ValueShape,expr:&Expr)->Result<InlineValue>{
- // Reuse MIR's strict compile-time constructor evaluator; never
- // execute arbitrary Actor initialization code as a compile-time call.
- let ty=to_type(shape);
- let (_,bytes)=sum_layout::constant_expr(&ty,expr)
-  .map_err(|e|error(format!("Actor state initializer: {}",e.0)))?;
- shape.decode(&bytes).map_err(|e|error(e.0))
-}
-fn to_type(shape:&ValueShape)->Type{
- match shape{
-  ValueShape::I64=>Type{name:"i64".into(),arguments:vec![]},
-  ValueShape::U64=>Type{name:"u64".into(),arguments:vec![]},
-  ValueShape::Bool=>Type{name:"bool".into(),arguments:vec![]},
-  ValueShape::Option(child)=>Type{name:"Option".into(),arguments:vec![to_type(child)]},
-  ValueShape::Result(ok,err)=>Type{
-   name:"Result".into(),arguments:vec![to_type(ok),to_type(err)]
-  },
- }
+ value_wire::constant_value(shape,expr).map_err(|e|error(format!("Actor state initializer: {}",e.0)))
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct TypedField{
@@ -152,6 +163,20 @@ impl ActorTypeContract{
  /// Handler execution for recursive payloads is intentionally not
  /// claimed here: the current scalar/LLVM guest compiler rejects it.
  pub fn compile(program:&Program,name:&str,version:u32)->Result<Self>{
+  Self::compile_profile(program,name,version,false)
+ }
+ /// Metadata for the explicitly managed async Actor driver. No native
+ /// execution or automatic effect submission follows from this contract.
+ pub fn compile_async_vm(program:&Program,name:&str,version:u32)->Result<Self>{
+  Self::compile_profile(program,name,version,true)
+ }
+ fn compile_profile(program:&Program,name:&str,version:u32,allow_async:bool)->Result<Self>{
+  let mut declarations=HashSet::new();
+  for definition in &program.types{
+   let name=match definition{TypeDecl::Struct(value)=>&value.name,TypeDecl::Enum(value)=>&value.name};
+   if !declarations.insert(name){return Err(error("duplicate Actor contract type declaration"));}
+   type_shape(&Type{name:name.clone(),arguments:Vec::new()},&program.types)?;
+  }
   if version==0{return Err(error("Actor contract version must be nonzero"));}
   if !program.imports.is_empty(){
    return Err(error("Actor contract requires a fully linked program"));
@@ -159,9 +184,9 @@ impl ActorTypeContract{
   let actor=program.items.iter().find_map(|item|match item{
    Item::Actor(a) if a.name==name=>Some(a),_=>None,
   }).ok_or_else(||error(format!("Actor {name} does not exist")))?;
-  Self::from_actor(program,actor,version)
+  Self::from_actor(program,actor,version,allow_async)
  }
- fn from_actor(program:&Program,actor:&Actor,version:u32)->Result<Self>{
+ fn from_actor(program:&Program,actor:&Actor,version:u32,allow_async:bool)->Result<Self>{
   scoped_name(&actor.name)?;
   if !actor.params.is_empty()||!actor.upgrades.is_empty(){
    return Err(error("recursive Actor contract requires no constructor or upgrade block yet"));
@@ -181,6 +206,8 @@ impl ActorTypeContract{
   let mut defaults=BTreeMap::new();
   let mut state_ids=HashSet::new();
   let mut state_names=HashSet::new();
+  let mut metadata_bytes=0usize;admit_metadata(&actor.name,None,&mut metadata_bytes)?;
+  let mut initial_bytes=5usize;
   for field in &actor.state{
    scoped_name(&field.name)?;
    if !state_names.insert(field.name.clone()){
@@ -190,9 +217,14 @@ impl ActorTypeContract{
    if id==0||!state_ids.insert(id){
     return Err(error("Actor state IDs must be unique and nonzero"));
    }
-   let shape=type_shape(&field.ty)?;
+   let shape=type_shape(&field.ty,&program.types)?;
+   admit_metadata(&field.name,Some(&shape),&mut metadata_bytes)?;
    let value=from_expr(&shape,&field.initial)?;
    let default=encode_typed(&shape,&value)?;
+   let size=ucell_schema::encode(&default).map_err(|e|error(format!("Actor default encoding: {e:?}")))?.len();
+   initial_bytes=initial_bytes.checked_add(4).and_then(|bytes|bytes.checked_add(size))
+    .ok_or_else(||error("Actor state default size overflow"))?;
+   if initial_bytes>ucell_schema::MAX_BYTES{return Err(error("Actor state defaults exceed schema byte limit"));}
    defaults.insert(id,default.clone());
    fields.push(Field{
     id,name:field.name.clone(),kind:kind(&shape),
@@ -212,7 +244,8 @@ impl ActorTypeContract{
   let mut ids=HashSet::new();
   for handler in &actor.handlers{
    scoped_name(&handler.name)?;
-   if handler.is_async||!handler.type_params.is_empty(){
+   admit_metadata(&handler.name,None,&mut metadata_bytes)?;
+   if handler.is_async&&!allow_async||!handler.type_params.is_empty(){
     return Err(error("recursive Actor contract currently requires concrete sync Handlers"));
    }
    let id=handler.message_id.ok_or_else(||
@@ -232,14 +265,16 @@ impl ActorTypeContract{
     if param.name=="state"||!param_names.insert(param.name.clone()){
      return Err(error("invalid or duplicate Handler parameter"));
     }
-    let shape=type_shape(&param.ty)?;
+    let shape=type_shape(&param.ty,&program.types)?;
+    admit_metadata(&param.name,Some(&shape),&mut metadata_bytes)?;
     let id=u32::try_from(i+1).map_err(|_|error("too many Handler arguments"))?;
     wire_args.push(Field{
      id,name:param.name.clone(),kind:kind(&shape),default:None
     });
     params.push(TypedField{id,name:param.name.clone(),shape});
    }
-   let output=handler.output.as_ref().map(type_shape).transpose()?;
+   let output=handler.output.as_ref().map(|ty|type_shape(ty,&program.types)).transpose()?;
+   if let Some(shape)=&output{admit_metadata("",Some(shape),&mut metadata_bytes)?;}
    messages.push(MessageDescriptor{
     id,name:handler.name.clone(),arguments:wire_args,
     output:output.as_ref().map(kind),
@@ -299,6 +334,9 @@ impl ActorTypeContract{
  pub fn validate_state(&self,input:&WireValue)->Result<WireValue>{
   let completed=self.state_schema.materialize(input)
    .map_err(|e|error(format!("Actor state schema invalid: {e:?}")))?;
+  self.validate_materialized_state(completed)
+ }
+ fn validate_materialized_state(&self,completed:WireValue)->Result<WireValue>{
   let WireValue::Record(values)=&completed else{unreachable!()};
   for field in &self.state{
    decode_typed(&field.shape,values.get(&field.id)
@@ -328,8 +366,9 @@ impl ActorTypeContract{
   let source=self.validate_state(current)?;
   let WireValue::Record(mut values)=source else{unreachable!()};
   let mut seen=HashSet::new();
-  for (id,typed) in changes{
-   if !seen.insert(*id){
+  for (index,(id,typed)) in changes.iter().enumerate(){
+   let duplicate=if changes.len()<=16{changes[..index].iter().any(|(previous,_)|previous==id)}else{!seen.insert(*id)};
+   if duplicate{
     return Err(error("duplicate Actor state field in one patch"));
    }
    let field=self.state.binary_search_by_key(id,|f|f.id)
@@ -338,7 +377,9 @@ impl ActorTypeContract{
    let value=encode_typed(&field.shape,typed)?;
    values.insert(*id,value);
   }
-  self.validate_state(&WireValue::Record(values))
+  let completed=self.state_schema.materialize_owned(WireValue::Record(values))
+   .map_err(|e|error(format!("Actor state schema invalid: {e:?}")))?;
+  self.validate_materialized_state(completed)
  }
  /// Refuse shape changes even when both native layouts have identical
  /// sizes; changing the meaning of a state/argument field requires an
@@ -555,6 +596,25 @@ impl ActorTypeContract{
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn actor_contract_accepts_user_defined_type_declarations(){
+  let program=parse("struct Point{x:i64} actor Counter{state{count:i64=0} Get()->i64{return state.count;}}").unwrap();
+  assert!(ActorTypeContract::compile(&program,"Counter",1).is_ok());
+ }
+ #[test]
+ fn actor_contract_and_carriers_reject_wrong_sequence_text_values(){
+  for ty in ["[u64;2]","[u64]","String","Option<[u64;2]>","Option<String>"]{
+   let source=format!("actor Counter{{state{{value:{ty}=0}} Get()->u64{{return 0;}}}}");
+   let program=parse(&source).unwrap();
+   let error=ActorTypeContract::compile(&program,"Counter",1).err().expect("unsupported Actor field");
+   assert!(error.0.contains("state initializer"),"{error:?}");
+  }
+  for shape in [ValueShape::Text,ValueShape::Array(Box::new(ValueShape::U64),0),
+    ValueShape::Slice(Box::new(ValueShape::Bool)),ValueShape::Option(Box::new(ValueShape::Text))]{
+   assert!(encode_typed(&shape,&InlineValue::U64(0)).is_err());
+   assert!(decode_typed(&shape,&WireValue::U64(0)).is_err());
+  }
+ }
  fn source(extra:&str)->String{
   format!(r#"
    module game.nested;

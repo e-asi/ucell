@@ -74,7 +74,7 @@ impl PlanMachine{
   // Reject them up front instead of silently dropping or replaying effects.
   for state in &plan.states{
    for statement in &state.statements{
-    if matches!(statement,Statement::Block(_)|Statement::If{..}|Statement::While{..}){
+    if matches!(statement,Statement::Block(_)|Statement::If{..}|Statement::While{..}|Statement::For{..}){
      return Err("nested async control flow needs CFG continuation lowering".into());
     }
    }
@@ -219,6 +219,8 @@ impl PlanMachine{
    Expr::UnsignedInteger(n)=>Ok(Value::U64(*n)),
    Expr::Boolean(v)=>Ok(Value::Bool(*v)),
    Expr::String(v)=>Ok(Value::Text(v.clone())),
+   Expr::Record{..}|Expr::Array(_)|Expr::Index{..}|Expr::Slice{..}|
+   Expr::MapLiteral(..)|Expr::BinaryLiteral(..)|Expr::Comprehension{..}=>Err("aggregate/sequence values require typed continuation frames".into()),
    Expr::Variable(name)=>self.locals.get(name).cloned().ok_or_else(||
     format!("unknown local {name}")),
    Expr::Group(inner)=>self.eval(inner),
@@ -299,6 +301,7 @@ impl PlanMachine{
  }
  fn statement(&mut self,stmt:&Statement)->Result<Option<Value>,String>{
   match stmt{
+   Statement::For{..}=>Err("for traversal is not supported by async continuation frames".into()),
    Statement::Let{name,ty:_,value}=>{
     let expected=self.plan.slots.iter().find(|slot|slot.name==*name)
      .ok_or_else(||format!("unknown frame slot {name}"))?.ty;

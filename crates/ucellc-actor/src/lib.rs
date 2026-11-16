@@ -13,6 +13,10 @@ pub mod llvm_guest;
 pub mod hybrid_llvm;
 pub mod nested_contract;
 pub mod nested_guest_llvm;
+pub mod owned_actor;
+pub mod async_actor;
+pub mod local_actor;
+pub mod select;
 
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct CodegenError(pub String);
@@ -106,6 +110,8 @@ impl<'a> Generator<'a>{
  }
  fn expression(&self,expr:&Expr)->Result<(String,Scalar)>{
   match expr{
+   Expr::MapLiteral(..)|Expr::BinaryLiteral(..)|Expr::Comprehension{..}=>
+    reject("Map/Binary/comprehensions require ordinary synchronous functions"),
    Expr::Integer(n)=>Ok((format!("{n}i64"),Scalar::I64)),
    Expr::UnsignedInteger(n)=>Ok((format!("{n}u64"),Scalar::U64)),
    Expr::Boolean(n)=>Ok((n.to_string(),Scalar::Bool)),
@@ -155,6 +161,23 @@ impl<'a> Generator<'a>{
     }
    }
    Expr::String(_)|Expr::Call{..}=>reject("string and calls not yet supported by native Actor compiler"),
+   Expr::Record{fields,..}=>{
+    for (_,value) in fields{self.expression(value)?;}
+    reject("native Actor compiler does not support struct/enum values")
+   }
+   Expr::Array(values)=>{
+    for value in values{self.expression(value)?;}
+    reject("native Actor compiler does not support array/slice values")
+   }
+   Expr::Index{base,index}=>{
+    self.expression(base)?;self.expression(index)?;
+    reject("native Actor compiler does not support array/string indexing")
+   }
+   Expr::Slice{base,start,end}=>{
+    self.expression(base)?;
+    for bound in start.iter().chain(end){self.expression(bound)?;}
+    reject("native Actor compiler does not support array/string slicing")
+   }
   }
  }
  fn assignment(&self,operator:&str,left:&Expr,right:&Expr)->Result<String>{
@@ -241,6 +264,7 @@ impl<'a> Generator<'a>{
      result?;
      out.push_str("}\n");
     }
+    Statement::For{..}=>return reject("for traversal is not supported by the native Actor profile"),
     Statement::Break|Statement::Continue=>{
      if self.loop_depth==0{return reject("break/continue outside loop");}
      out.push_str(if matches!(stmt,Statement::Break){
@@ -282,10 +306,58 @@ pub(crate) fn generate_llvm_base(
  }).ok_or_else(||CodegenError(format!("Actor not found: {actor_name}")))?;
  generate_actor(program,actor,version,workspace_root,true)
 }
+// The LLVM wrapper generator skips the bootstrap expression emitter.
+// Check unsupported sequence syntax before either backend can emit glue.
+fn reject_sequence_body(body:&[Statement])->Result<()>{
+ fn expression(expr:&Expr)->Result<()>{
+  match expr{
+   Expr::MapLiteral(..)|Expr::BinaryLiteral(..)|Expr::Comprehension{..}=>
+    reject("Map/Binary/comprehensions require ordinary synchronous functions"),
+   Expr::Array(values)=>{
+    for value in values{expression(value)?;}
+    reject("native Actor compiler does not support array/slice values")
+   }
+   Expr::Index{base,index}=>{
+    expression(base)?;expression(index)?;
+    reject("native Actor compiler does not support array/string indexing")
+   }
+   Expr::Slice{base,start,end}=>{
+    expression(base)?;
+    for bound in start.iter().chain(end){expression(bound)?;}
+    reject("native Actor compiler does not support array/string slicing")
+   }
+   Expr::Unary{operand,..}|Expr::Group(operand)|Expr::Field{base:operand,..}=>expression(operand),
+   Expr::Binary{left,right,..}=>{expression(left)?;expression(right)},
+   Expr::Call{callee,arguments}=>{
+    expression(callee)?;for argument in arguments{expression(argument)?;}Ok(())
+   }
+   Expr::Record{fields,..}=>{for (_,value) in fields{expression(value)?;}Ok(())},
+   _=>Ok(()),
+  }
+ }
+ for statement in body{
+  match statement{
+   Statement::Let{value,..}|Statement::Expr(value)|Statement::Return(Some(value))=>expression(value)?,
+   Statement::Block(body)=>reject_sequence_body(body)?,
+   Statement::If{condition,then_body,else_body}=>{
+    expression(condition)?;reject_sequence_body(then_body)?;reject_sequence_body(else_body)?;
+   }
+   Statement::While{condition,body}=>{expression(condition)?;reject_sequence_body(body)?;},
+   Statement::For{..}=>return reject("for traversal is not supported by the native Actor profile"),
+   Statement::Match{scrutinee,arms}=>{
+    expression(scrutinee)?;for arm in arms{reject_sequence_body(&arm.body)?;}
+   }
+   _=>{},
+  }
+ }
+ Ok(())
+}
 fn generate_actor(
  program:&Program,actor:&Actor,version:u32,workspace_root:&Path,
  llvm_core:bool
 )->Result<GeneratedActor>{
+ if !program.types.is_empty(){return reject("native Actor compiler does not support struct/enum declarations");}
+ for handler in &actor.handlers{reject_sequence_body(&handler.body)?;}
  ident(&actor.name)?;
  if !actor.params.is_empty(){return reject("Actor constructor parameters not supported until spawn ABI is implemented");}
  if !actor.upgrades.is_empty(){
@@ -594,6 +666,22 @@ pub extern "C" fn ucell_guest_v1()->*const GuestV1{&ENTRY.0}
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]
+ fn native_actor_backends_reject_array_index_and_slice_expressions(){
+  for expression in ["[state.count][0]","[state.count][..]","state.count[0..1]"]{
+   let source=format!("actor Counter{{state{{count:u64=0}} Get()->u64{{return {expression};}}}}");
+   let program=ucellc_parser::parse(&source).unwrap();
+   let root=Path::new("/tmp/ucell");
+   for result in [
+    generate(&program,"Counter",1,root).map(|_|()),
+    generate_llvm_base(&program,"Counter",1,root).map(|_|()),
+    nested_guest_llvm::generate(&program,"Counter",1,root).map(|_|()),
+   ]{
+    let error=result.expect_err("Actor sequence expressions must be rejected");
+    assert!(error.0.contains("array/")||error.0.contains("slicing"),"{error:?}");
+   }
+  }
+ }
  use ucellc_parser::parse;
  #[test]
  fn actor_u64_max_default_preserves_all_64_bits(){

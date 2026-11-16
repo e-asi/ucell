@@ -48,9 +48,8 @@ impl PreparedStacklessRelease{
     }
     pub fn release_counter(&self)->u64{self.release_counter}
     pub fn key_id(&self)->&str{&self.key_id}
-    /// Upgrade a paused group using ONLY the descriptor admitted from
-    /// this signed ARB. Callers cannot mix arbitrary CodeImage and
-    /// unverified frame metadata in this entrypoint.
+    /// Upgrade a paused group using only the requested signed Handler.
+    /// Use upgrade_paused_group_all to install the complete directory.
     ///
     /// This is a process-local, sequential batch cutover, not a
     /// cross-process transaction. On partial failure the underlying
@@ -78,15 +77,31 @@ impl PreparedStacklessRelease{
                 )),
             }
         )?;
-        // Safety: the descriptor and Arc are both sourced from the
-        // same authenticated PreparedStacklessRelease instance.
         unsafe{batch.upgrade_all_native_manifest_or_rollback(
             next_plan,Arc::clone(&self.image),descriptor
         )}
     }
-
-    /// Spawn only a Handler whose ABI and symbol were checked against
-    /// a verified ARB and whose native library is still CodeImage-pinned.
+    /// Install all authenticated Handlers without a compatibility ID.
+    /// Partial failure rolls back the complete previous dispatch tables.
+    ///
+    /// # Safety
+    /// The operating-system loader and native dependency closure are trusted.
+    pub unsafe fn upgrade_paused_group_all(
+        &self,
+        batch:&mut ucell_nested_vm::vm_actor_upgrade_batch::
+            PausedCooperativeUpgradeBatch<'_>,
+        next_plan:Arc<ActorPlan>,
+    )->Result<Vec<(u64,ucell_schema::Value)>,
+              ucell_nested_vm::vm_actor_upgrade_batch::CooperativeBatchError>{
+        let descriptors=self.descriptors.values().cloned().collect::<Vec<_>>();
+        // Safety: the entire table and image originate in this one
+        // authenticated release; the VM checks completeness against the plan.
+        unsafe{batch.upgrade_all_native_manifests_or_rollback(
+            next_plan,Arc::clone(&self.image),&descriptors
+        )}
+    }
+    /// Spawn only the requested signed Handler, preserving the original
+    /// restricted binding. Use spawn_actor_all for the complete directory.
     ///
     /// # Safety
     /// The operating-system dynamic loader and full native dependency
@@ -106,6 +121,25 @@ impl PreparedStacklessRelease{
                 spawn_manifest_native(
                     vm,capacity,plan,Arc::clone(&self.image),
                     initial,quantum,descriptor
+                )
+        }.map_err(StacklessSpawnError::Runtime)
+    }
+    /// Spawn a complete authenticated native Actor dispatch table.
+    ///
+    /// # Safety
+    /// The immutable native library, all dependencies and the operating-
+    /// system loader environment must be trusted.
+    pub unsafe fn spawn_actor_all(
+        &self,vm:&ucell_runtime::Vm,capacity:usize,
+        plan:Arc<ActorPlan>,initial:ucell_schema::Value,quantum:usize,
+    )->Result<ucell_nested_vm::vm_actor_cooperative::CooperativeVmActor,
+              StacklessSpawnError>{
+        let descriptors=self.descriptors.values().cloned().collect::<Vec<_>>();
+        unsafe{
+            ucell_nested_vm::vm_actor_cooperative::CooperativeVmActor::
+                spawn_manifest_native_all(
+                    vm,capacity,plan,Arc::clone(&self.image),
+                    initial,quantum,&descriptors
                 )
         }.map_err(StacklessSpawnError::Runtime)
     }

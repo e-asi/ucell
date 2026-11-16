@@ -408,6 +408,8 @@ pub fn emit_actor_core(ir:&MirFunction,state_fields:usize)->Result<String>{
 /// Complete scalar .cer -> AST -> typed MIR -> LLVM textual IR path.
 /// Actual native binary generation remains delegated to clang.
 pub fn emit_ir(program:&Program)->Result<String>{
+ if ucellc_mir::needs_recursive_values(program){return nested_llvm::emit_ir(program);}
+ if !program.types.is_empty(){return nested_llvm::emit_ir(program);}
  // Recursive nested sums use an explicit native value-SSA profile
  // rather than being passed through shallow tagged or scalar ABI.
  // Detect nested signatures AND nested local declarations before
@@ -425,6 +427,7 @@ pub fn emit_ir(program:&Program)->Result<String>{
   body.iter().any(|statement|match statement{
    Statement::Let{ty,..}=>ty.as_ref().is_some_and(nested_type),
    Statement::Block(body)|Statement::While{body,..}=>nested_body(body),
+   Statement::For{..}=>true,
    Statement::If{then_body,else_body,..}=>{
     nested_body(then_body)||nested_body(else_body)
    }
@@ -687,15 +690,12 @@ mod tests{
   assert!(!core.contains("call void @llvm.trap()"));
  }
  #[test]
- fn text_output_uses_nul_terminated_module_constants_and_printf(){
+ fn text_output_uses_owned_heap_length_and_preserves_zero_bytes(){
   let ir=emit_ir(&parse(
    "fn main()->i64{ print(\"hi\"); return 0; }"
   ).unwrap()).unwrap();
-  // The payload carries its own terminator; no length is passed.
-  assert!(ir.contains(
-   "@ucell_main.str0 = private unnamed_addr constant [3 x i8] c\"hi\\00\""
-  ),"{ir}");
-  assert!(ir.contains("call i32 (ptr, ...) @printf"),"{ir}");
+  assert!(ir.contains("@.ucell.heap.alloc(i64 2, i64 2,"),"{ir}");
+  assert!(ir.contains("call i32 @putchar"),"{ir}");
  }
  #[test]
  fn text_constants_never_collide_between_functions(){
@@ -703,12 +703,13 @@ mod tests{
    "fn a(){ print(\"one\"); } fn b(){ print(\"two\"); } \
     fn main()->i64{ a(); b(); return 0; }"
   ).unwrap()).unwrap();
-  assert!(ir.contains("@ucell_a.str0"),"{ir}");
-  assert!(ir.contains("@ucell_b.str0"),"{ir}");
+  assert!(ir.contains("define void @ucell_a()"),"{ir}");
+  assert!(ir.contains("define void @ucell_b()"),"{ir}");
+  assert_eq!(ir.matches("call i32 @putchar").count(),2,"{ir}");
  }
  #[test]
  fn main_returning_text_is_rejected_by_the_entry_shim(){
   let err=emit_ir(&parse("fn main()->String{ return \"x\"; }").unwrap()).unwrap_err();
-  assert!(err.0.contains("main cannot return Text"),"{err:?}");
+  assert!(err.0.contains("main cannot return String"),"{err:?}");
  }
 }

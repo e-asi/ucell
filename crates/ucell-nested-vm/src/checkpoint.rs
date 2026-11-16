@@ -11,6 +11,7 @@ use std::sync::Arc;
 use sha2::{Digest,Sha256};
 use ucell_code_lifetime::CodeImage;
 use ucellc_mir::nested::{self,Function,Op,Signature};
+use ucellc_mir::sum_layout::Value;
 use ucellc_llvm::nested_resume_llvm::{
  self,FRAME_MAGIC,FRAME_HEADER_SIZE,MAX_STACKLESS_FRAME_BYTES,
 };
@@ -18,6 +19,7 @@ use crate::{Cursor,Fault,Machine};
 use crate::native::{NativeFrame,NativeEntrypoint,NativeTask};
 
 const MIR_MAGIC:&[u8;8]=b"UCELMC01";
+const MIR_OWNED_MAGIC:&[u8;8]=b"UCELMC02";
 const NATIVE_MAGIC:&[u8;8]=b"UCELNC01";
 const MAX_CHECKPOINT_BYTES:usize=512*1024;
 const ENVELOPE_HEADER:usize=8+4+32;
@@ -105,6 +107,51 @@ fn append_u32(output:&mut Vec<u8>,n:usize)->Result<(),Fault>{
  output.extend_from_slice(&n.to_le_bytes());
  Ok(())
 }
+// Message codecs intentionally normalize Vec capacity. An exact paused frame
+// also preserves this observable logical property in a bounded sidecar;
+// actual Rust buffer capacity and native pointers are never serialized.
+fn encode_capacities(value:&Value,bytes:&mut Vec<u8>,depth:usize)->Result<(),Fault>{
+ if depth>32{return Err(invalid("frame capacity nesting exceeds 32"));}
+ match value{
+  Value::Vector{elements,capacity}=>{
+   if bytes.len()>MAX_CHECKPOINT_BYTES-8{return Err(invalid("frame capacity data exceeds limit"));}
+   let capacity=u64::try_from(*capacity).map_err(|_|invalid("frame capacity overflow"))?;
+   bytes.extend_from_slice(&capacity.to_le_bytes());
+   for value in elements{encode_capacities(value,bytes,depth+1)?;}
+  }
+  Value::Array(values)|Value::Slice(values)|Value::Record(values)=>{
+   for value in values{encode_capacities(value,bytes,depth+1)?;}
+  }
+  Value::Map(entries)=>for (key,value) in entries{
+   encode_capacities(key,bytes,depth+1)?;encode_capacities(value,bytes,depth+1)?;
+  },
+  Value::Some(value)|Value::Ok(value)|Value::Err(value)|Value::Variant{payload:Some(value),..}=>{
+   encode_capacities(value,bytes,depth+1)?;
+  }
+  _=>{},
+ }
+ Ok(())
+}
+fn decode_capacities(value:&mut Value,reader:&mut Reader<'_>,depth:usize)->Result<(),Fault>{
+ if depth>32{return Err(invalid("frame capacity nesting exceeds 32"));}
+ match value{
+  Value::Vector{elements,capacity}=>{
+   *capacity=usize::try_from(reader.u64()?).map_err(|_|invalid("frame capacity exceeds address space"))?;
+   for value in elements{decode_capacities(value,reader,depth+1)?;}
+  }
+  Value::Array(values)|Value::Slice(values)|Value::Record(values)=>{
+   for value in values{decode_capacities(value,reader,depth+1)?;}
+  }
+  Value::Map(entries)=>for (key,value) in entries{
+   decode_capacities(key,reader,depth+1)?;decode_capacities(value,reader,depth+1)?;
+  },
+  Value::Some(value)|Value::Ok(value)|Value::Err(value)|Value::Variant{payload:Some(value),..}=>{
+   decode_capacities(value,reader,depth+1)?;
+  }
+  _=>{},
+ }
+ Ok(())
+}
 fn fingerprint(function:&Function)->[u8;32]{
  let mut digest=Sha256::new();
  digest.update(b"ucell/recursive/mir/frame/v1\0");
@@ -169,7 +216,11 @@ impl Machine{
   if self.terminal{
    return Err(Fault::AlreadyFinished);
   }
+  if self.calls.is_some(){
+   return Err(invalid("parked helper call-stack serialization is not yet supported"));
+  }
   validate_cursor(&self.function,self.cursor)?;
+  let owned=self.function.kinds.iter().any(|shape|shape.contains_heap());
   let mut body=Vec::new();
   encode_code(&mut body,&self.code);
   body.extend_from_slice(&fingerprint(&self.function));
@@ -183,13 +234,24 @@ impl Machine{
     None=>body.push(0),
     Some(value)=>{
      body.push(1);
-     body.extend_from_slice(&kind.encode(value).map_err(|e|
-      Fault::InvalidValue(e.0)
-     )?);
+     if owned{
+      let encoded=ucellc_mir::value_wire::encode(kind,value)
+       .map_err(|error|Fault::InvalidValue(error.0))?;
+      let mut capacities=Vec::new();encode_capacities(value,&mut capacities,0)?;
+      if body.len().checked_add(8).and_then(|length|length.checked_add(encoded.len()))
+        .and_then(|length|length.checked_add(capacities.len()))
+        .is_none_or(|length|length>MAX_CHECKPOINT_BYTES-ENVELOPE_HEADER){
+       return Err(invalid("Owned continuation checkpoint exceeds maximum size"));
+      }
+      append_u32(&mut body,encoded.len())?;body.extend_from_slice(&encoded);
+      append_u32(&mut body,capacities.len())?;body.extend_from_slice(&capacities);
+     }else{
+      body.extend_from_slice(&kind.encode(value).map_err(|e|Fault::InvalidValue(e.0))?);
+     }
     }
    }
   }
-  seal(MIR_MAGIC,&body)
+  seal(if owned{MIR_OWNED_MAGIC}else{MIR_MAGIC},&body)
  }
  /// Reconstruct the exact MIR program counter and register file.
  /// The supplied CodeImage MUST be the original trusted release;
@@ -198,7 +260,8 @@ impl Machine{
   code:Arc<CodeImage>,function:Arc<Function>,
   signatures:&HashMap<String,Signature>,packet:&[u8]
  )->Result<Self,Fault>{
-  let mut reader=Reader::new(open(MIR_MAGIC,packet)?);
+  let owned=function.kinds.iter().any(|shape|shape.contains_heap());
+  let mut reader=Reader::new(open(if owned{MIR_OWNED_MAGIC}else{MIR_MAGIC},packet)?);
   verify_code(&mut reader,&code)?;
   if reader.take(32)?!=fingerprint(&function){
    return Err(invalid("checkpoint function MIR fingerprint mismatch"));
@@ -221,10 +284,19 @@ impl Machine{
    registers.push(match reader.byte()?{
     0=>None,
     1=>{
-     let len=kind.layout().map_err(|e|invalid(e.0))?.size;
-     Some(kind.decode(reader.take(len)?).map_err(|e|
-      Fault::InvalidValue(e.0)
-     )?)
+     if owned{
+      let length=reader.u32()? as usize;
+      let mut value=ucellc_mir::value_wire::decode(kind,reader.take(length)?)
+       .map_err(|error|Fault::InvalidValue(error.0))?;
+      let capacity_length=reader.u32()? as usize;
+      let mut capacities=Reader::new(reader.take(capacity_length)?);
+      decode_capacities(&mut value,&mut capacities,0)?;capacities.finish()?;
+      kind.validate_value(&value).map_err(|error|Fault::InvalidValue(error.0))?;
+      Some(value)
+     }else{
+      let len=kind.layout().map_err(|e|invalid(e.0))?.size;
+      Some(kind.decode(reader.take(len)?).map_err(|e|Fault::InvalidValue(e.0))?)
+     }
     }
     _=>return Err(invalid("invalid SSA register presence bit")),
    });
@@ -239,6 +311,7 @@ impl Machine{
   // forbidden external calls and exact parameter types.
   let mut restored=Self::new(code,function,signatures,&args)?;
   restored.registers=registers;
+  restored.rebudget()?;
   restored.cursor=cursor;
   Ok(restored)
  }

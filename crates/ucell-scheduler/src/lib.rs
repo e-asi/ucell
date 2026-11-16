@@ -131,8 +131,16 @@ impl Drop for Scheduler{fn drop(&mut self){self.shutdown();}}
 /// not mean the VM is idle: probe other workers and allow a small bounded
 /// retry round before parking. No spin loop is unbounded.
 fn try_steal(
- current:usize,local:&Worker<Job>,peers:&[Stealer<Job>],shared:&Shared
+ current:usize,local:&Worker<Job>,peers:&[Stealer<Job>],shared:&Shared,
+ poll_external:bool,
 )->Option<Job>{
+ // A continuously yielding local job must not hide new admissions in the
+ // injector. Keep local FIFO throughput, but bound consecutive local slices.
+ if poll_external{
+  for _ in 0..3{match shared.injector.steal_batch_and_pop(local){
+   Steal::Success(task)=>return Some(task),Steal::Retry=>continue,Steal::Empty=>break,
+  }}
+ }
  if let Some(task)=local.pop(){return Some(task);}
  const MAX_RETRY_ROUNDS:usize=3;
  for round in 0..MAX_RETRY_ROUNDS{
@@ -162,8 +170,11 @@ fn worker_loop(
  index:usize,local:Worker<Job>,peers:Arc<Vec<Stealer<Job>>>,
  shared:Arc<Shared>,budget:usize
 ){
+ let mut local_slices=0usize;
  while !shared.stopped.load(Ordering::Acquire){
-  if let Some(task)=try_steal(index,&local,&peers,&shared){
+  let poll_external=local_slices>=8;if poll_external{local_slices=0;}
+  if let Some(task)=try_steal(index,&local,&peers,&shared,poll_external){
+   local_slices+=1;
    // One bad native Runnable must not permanently kill a scheduler
    // worker and strand unrelated Actors in the ready queue.
    let outcome=catch_unwind(AssertUnwindSafe(||task.run(budget)));
@@ -203,6 +214,21 @@ mod tests{
  use super::*;
  use std::sync::atomic::{AtomicUsize,Ordering};
  use std::time::Instant;
+ #[test]
+ fn yielding_local_job_cannot_starve_later_injector_admission(){
+  use std::sync::mpsc;
+  struct Hot{runs:Arc<AtomicUsize>,started:mpsc::Sender<()>,gate:Mutex<mpsc::Receiver<()>>}
+  impl Runnable for Hot{fn run(&self,_:usize)->bool{let n=self.runs.fetch_add(1,Ordering::SeqCst)+1;if n==1{self.started.send(()).unwrap();lock(&self.gate).recv().unwrap();}n<1000}}
+  struct Fresh{runs:Arc<AtomicUsize>,done:mpsc::Sender<usize>}
+  impl Runnable for Fresh{fn run(&self,_:usize)->bool{self.done.send(self.runs.load(Ordering::SeqCst)).unwrap();false}}
+  let mut scheduler=Scheduler::new(1,1);let runs=Arc::new(AtomicUsize::new(0));
+  let(started,ready)=mpsc::channel();let(release,gate)=mpsc::channel();let(done,received)=mpsc::channel();
+  assert!(scheduler.handle().enqueue(Arc::new(Hot{runs:Arc::clone(&runs),started,gate:Mutex::new(gate)})));
+  ready.recv_timeout(Duration::from_secs(2)).unwrap();
+  assert!(scheduler.handle().enqueue(Arc::new(Fresh{runs,done})));release.send(()).unwrap();
+  let observed=received.recv_timeout(Duration::from_secs(2)).unwrap();scheduler.shutdown();
+  assert!(observed<=8,"new admission waited for {observed} hot-job slices");
+ }
  struct Counter(Arc<AtomicUsize>);
  impl Runnable for Counter{
   fn run(&self,_budget:usize)->bool{

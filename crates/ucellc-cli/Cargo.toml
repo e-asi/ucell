@@ -21,3 +21,5 @@ ucellc-async-mir = { path = "../ucellc-async-mir" }
 ucellc-async-llvm = { path = "../ucellc-async-llvm" }
 ucellc-packager = { path = "../ucellc-packager" }
 ed25519-dalek = "2"
+ucell-eval = { path = "../ucell-eval" }
+ucell-nested-vm = { path = "../ucell-nested-vm" }

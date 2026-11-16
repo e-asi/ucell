@@ -55,6 +55,8 @@ pub use linux_epoll::{
 };
 pub mod write_reactor;
 pub mod read_reactor;
+pub mod exchange;
+pub mod sockets;
 pub mod wire_frames;
 pub mod wire_replies;
 pub mod wire_canonical_replies;

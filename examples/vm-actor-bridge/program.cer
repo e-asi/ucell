@@ -4,4 +4,7 @@ actor Counter {
         state.count=next;
         return state.count;
     }
+    @id(8) Get()->u64 {
+        return state.count;
+    }
 }

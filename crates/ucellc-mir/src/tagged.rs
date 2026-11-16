@@ -941,6 +941,7 @@ impl Lower<'_>{
     Statement::Match{scrutinee,arms}=>{
      self.match_arms(scrutinee,arms)?;
     }
+    Statement::For{..}=>return fail("for traversal requires the recursive-value MIR profile"),
     Statement::Block(inner)=>{
      let outer=self.locals.clone();
      self.statements(inner)?;

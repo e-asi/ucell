@@ -4,9 +4,53 @@
 use std::collections::HashMap;
 pub mod monomorphize;
 pub mod sum_layout;
+pub mod codecs;
+pub mod http;
+pub mod value_wire;
+pub mod helpers;
 pub mod tagged;
 pub mod nested;
+pub mod heap_ownership;
 use ucellc_parser::{Expr,Function,Item,Program,Statement,Type,Pattern};
+/// One routing decision shared by CLI MIR inspection and LLVM emission.
+/// Text and sequences use the recursive by-value ABI throughout a module.
+pub fn needs_recursive_values(program:&Program)->bool{
+ fn ty(t:&Type)->bool{
+  matches!(t.name.as_str(),"String"|"string"|"Text"|"Array"|"Slice"|"Vec"|"Map"|"Binary"|"Json")||
+   t.arguments.iter().any(|arg|matches!(arg.name.as_str(),"Option"|"Result")||ty(arg))
+ }
+ fn expr(e:&Expr)->bool{
+  match e{
+   Expr::String(_)|Expr::Array(_)|Expr::Index{..}|Expr::Slice{..}|Expr::Record{..}|
+   Expr::MapLiteral(..)|Expr::BinaryLiteral(..)|Expr::Comprehension{..}=>true,
+   Expr::Call{callee,arguments}=>matches!(callee.as_ref(),Expr::Variable(n) if
+    matches!(n.as_str(),"assert"|"clone"|"len"|"str_len"|"str_eq"|"str_concat"|"str_slice"|"str_clone"|
+     "str_push"|"str_insert"|"str_remove_range"|"str_replace_range"|"str_truncate"|"str_clear"|
+     "str_contains"|"str_starts_with"|"str_ends_with"|"str_find"|"str_is_empty"|
+     "map_new"|"map_put"|"map_get"|"map_has"|"map_remove"|"map_clear"|"map_is_empty"|
+     "binary_new"|"binary_push"|"binary_concat"|"binary_slice"|"binary_extend"|"binary_clear")||n.starts_with("vec_"))||
+     expr(callee)||arguments.iter().any(expr),
+   Expr::Unary{operand,..}|Expr::Group(operand)|Expr::Field{base:operand,..}=>expr(operand),
+   Expr::Binary{left,right,..}=>expr(left)||expr(right),
+   _=>false,
+  }
+ }
+ fn body(statements:&[Statement])->bool{
+  statements.iter().any(|s|match s{
+   Statement::Let{ty:kind,value,..}=>kind.as_ref().is_some_and(ty)||expr(value),
+   Statement::Expr(e)|Statement::Return(Some(e))=>expr(e),
+   Statement::Block(b)=>body(b),
+   Statement::If{condition,then_body,else_body}=>expr(condition)||body(then_body)||body(else_body),
+   Statement::While{condition,body:b}=>expr(condition)||body(b),
+   Statement::For{..}=>true,
+   Statement::Match{scrutinee,arms}=>expr(scrutinee)||arms.iter().any(|a|body(&a.body)),
+   _=>false,
+  })
+ }
+ !program.types.is_empty()||program.items.iter().any(|item|matches!(item,
+  Item::Function(f) if f.output.as_ref().is_some_and(ty)||f.params.iter().any(|p|ty(&p.ty))||body(&f.body)
+ ))
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct BlockId(pub usize);
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
@@ -189,6 +233,8 @@ impl Builder{
  }
  fn expr(&mut self,expr:&Expr)->Result<Register>{
   match expr{
+   Expr::MapLiteral(..)|Expr::BinaryLiteral(..)|Expr::Comprehension{..}=>
+    fail("Map/Binary/comprehensions require recursive collection MIR"),
    Expr::Integer(value)=>{
     let dest=self.reg(ValueType::I64);
     self.emit(Instruction::ConstantI64{dest,value:*value});Ok(dest)
@@ -351,7 +397,7 @@ impl Builder{
     self.emit(Instruction::ConstantText{dest,value:value.clone()});
     Ok(dest)
    }
-   Expr::Field{..}=>fail("field access requires aggregate MIR"),
+   Expr::Field{..}|Expr::Record{..}|Expr::Array(_)|Expr::Index{..}|Expr::Slice{..}=>fail("field/sequence access requires recursive aggregate MIR"),
   }
  }
  fn statements(&mut self,statements:&[Statement])->Result<()>{
@@ -474,6 +520,7 @@ impl Builder{
     }
     self.bindings=original;self.current=end;
    }
+   Statement::For{..}=>return fail("for loops require the recursive collection MIR profile"),
    Statement::Break|Statement::Continue=>{
     let &(header,end)=self.loops.last().ok_or_else(||
      Error{message:"break/continue outside while".into()}
@@ -611,6 +658,8 @@ impl Builder{
 /// read by the native Guest shim after successful execution.
 fn actor_expression(expr:&Expr,state:&std::collections::HashSet<String>)->Result<Expr>{
  Ok(match expr{
+  Expr::MapLiteral(..)|Expr::BinaryLiteral(..)|Expr::Comprehension{..}=>
+   return fail("Map/Binary/comprehensions require synchronous non-Actor functions"),
   Expr::Field{base,name} if matches!(base.as_ref(),Expr::Variable(s) if s=="state")=>{
    if !state.contains(name){return fail(format!("unknown Actor state field: {name}"));}
    Expr::Variable(format!("__ucell_state_{name}"))
@@ -659,6 +708,7 @@ fn actor_statements(
    condition:actor_expression(condition,state)?,
    body:actor_statements(body,state,depth+1)?,
   },
+  Statement::For{..}=>return fail("collection for loops require synchronous non-Actor functions"),
   Statement::Break=>Statement::Break,
   Statement::Continue=>Statement::Continue,
   Statement::Match{scrutinee,arms}=>Statement::Match{

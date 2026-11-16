@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 ucellc-parser = { path = "../ucellc-parser" }
+serde_json = { version = "=1.0.151", features = ["arbitrary_precision"] }

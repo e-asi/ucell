@@ -2,7 +2,8 @@
 //! Stackless, in-memory SSA interpreter, NOT a saved native LLVM stack.
 //! Each yield retains block, operation cursor, Phi predecessor and registers.
 //! CodeImage Arc stays pinned across scheduler work stealing and yields.
-//! All external calls are rejected at admission; no Actor state is committed
+//! External calls are rejected; admitted helpers use explicit SSA call frames.
+//! No Actor state is committed
 //! until the owner receives the complete, validated return value.
 // Function signatures here mirror Typed MIR continuation-state shapes and
 // GuestV1/GuestAsyncV1 parameter order. Grouping them into ad-hoc structs
@@ -10,10 +11,12 @@
 // argument-count lint is allowed for this crate only.
 #![allow(clippy::too_many_arguments)]
 pub mod actor;
+pub mod perf;
 pub mod vm_actor_bridge;
 pub mod vm_actor_cooperative;
 pub mod vm_actor_upgrade_batch;
 pub mod native;
+pub mod native_segments;
 pub mod checkpoint;
 pub mod actor_checkpoint;
 pub mod actor_inbox;
@@ -24,17 +27,34 @@ pub mod async_wake;
 pub mod vm_async_service;
 pub mod async_effect_executor;
 pub mod retained_reply_queue;
+/// Ordinary synchronous Typed MIR execution; independent of Actor admission.
+pub mod eval;
+/// Serial async Shell submissions with independently retained typed bindings.
+pub mod async_session;
+pub mod shared_session;
+pub mod shared_resources;
+pub mod owned_async;
+pub mod call_stack;
+pub mod async_actor;
+pub mod wait_timer;
+pub mod scheduled_actor;
+pub mod std_io;
+pub mod process;
+pub mod local_actor;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool,Ordering};
 use std::sync::{Arc,Mutex,MutexGuard};
 use ucell_code_lifetime::CodeImage;
 use ucell_scheduler::{Runnable,SchedulerHandle};
-use ucellc_mir::nested::{self,Binary,Exit,Function,Op,Reg,Signature,Unary};
+use ucellc_mir::nested::{self,Binary,Exit,Function,Op,Reg,Signature,TextQuery,Unary};
 use ucellc_mir::sum_layout::{SumVariant,Value,ValueShape};
 
 const MAX_QUANTUM:usize=16_384;
 const MAX_FRAME_REGISTERS:usize=2_048;
 const MAX_FRAME_LOGICAL_BYTES:usize=128*1024;
+/// Logical live register values only; operation scratch and allocator/RSS
+/// are separate. Large individual operations still obey their own quotas.
+pub(crate) const MAX_MANAGED_FRAME_BYTES:usize=64*1024*1024;
 /// Enforce a per-suspension register/layout budget BEFORE allocating
 /// the frame. High Actor concurrency must not turn a valid 16K-register
 /// compiler function into hundreds of megabytes of parked register
@@ -62,6 +82,8 @@ fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
 pub enum Fault{
  InvalidPlan(String),InvalidValue(String),Arithmetic,WrongVariant,
  ExplicitTrap,Cancelled,DeadlineExceeded,AlreadyFinished,
+ FuelExceeded,DepthExceeded,MemoryExceeded,
+ OutputExceeded,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Completed{
@@ -82,52 +104,107 @@ pub struct Machine{
  pub(crate) registers:Vec<Option<Value>>,
  pub(crate) cursor:Cursor,
  pub(crate) terminal:bool,
+ memory:Option<RegisterBudget>,
+ calls:Option<call_stack::State>,
 }
+struct RegisterBudget{costs:Vec<usize>,live:usize}
 impl Machine{
  pub fn new(
   code:Arc<CodeImage>,function:Arc<Function>,
   signatures:&HashMap<String,Signature>,parameters:&[Value]
  )->Result<Self,Fault>{
-  nested::verify(&function,signatures)
-   .map_err(|e|Fault::InvalidPlan(e.0))?;
-  if !function.recoverable{
-   return Err(Fault::InvalidPlan("resumable Actor requires recoverable MIR".into()));
+  Self::frame(code,function,signatures,parameters,true,false)
+ }
+ fn frame(
+  code:Arc<CodeImage>,function:Arc<Function>,
+  signatures:&HashMap<String,Signature>,parameters:&[Value],actor:bool,allow_calls:bool
+ )->Result<Self,Fault>{
+  // Call programs were verified as a closed immutable set at admission.
+  // Rechecking a whole function on every recursive call would consume an
+  // unmetered amount of work inside one scheduler instruction.
+  if !allow_calls{nested::verify(&function,signatures)
+   .map_err(|e|Fault::InvalidPlan(e.0))?;}
+  if function.recoverable!=actor||!actor&&!function.captures.is_empty(){
+   return Err(Fault::InvalidPlan("MIR function does not match its Actor/ordinary frame profile".into()));
   }
   if parameters.len()!=function.parameters.len(){
    return Err(Fault::InvalidValue("Actor parameter count mismatch".into()));
   }
-  frame_budget(&function.kinds)?;
+  if !allow_calls{frame_budget(&function.kinds)?;}
   for block in &function.blocks{
-   if block.operations.iter().any(|op|matches!(op,Op::Call{..}|Op::CallUnit{..})){
+   if !allow_calls&&block.operations.iter().any(|op|matches!(op,Op::Call{..}|Op::CallUnit{..})){
     return Err(Fault::InvalidPlan(
      "effectful/native helper calls require resumable call frames".into()
     ));
    }
   }
   let mut registers=vec![None;function.kinds.len()];
+  let mut memory=RegisterBudget{costs:vec![0;function.kinds.len()],live:0};
   for ((&r,value),shape) in function.parameters.iter().zip(parameters)
    .zip(&function.signature.parameters){
-   shape.encode(value).map_err(|e|Fault::InvalidValue(e.0))?;
+   shape.validate_value(value).map_err(|e|Fault::InvalidValue(e.0))?;
+   let cost=eval::logical_value_bytes(value)?;
+   memory.live=memory.live.checked_add(cost).filter(|total|*total<=MAX_MANAGED_FRAME_BYTES)
+    .ok_or_else(||Fault::InvalidValue("managed frame exceeds 64 MiB logical value budget".into()))?;
+   memory.costs[r.0]=cost;
    registers[r.0]=Some(value.clone());
   }
   Ok(Self{code,function,registers,
    cursor:Cursor{block:0,next_op:0,entered:false,predecessor:None},
-   terminal:false})
+   terminal:false,memory:Some(memory),calls:None})
  }
  pub fn cursor(&self)->Cursor{self.cursor}
  pub fn code_version(&self)->u64{self.code.version}
  pub fn code_image(&self)->Arc<CodeImage>{Arc::clone(&self.code)}
  pub fn is_finished(&self)->bool{self.terminal}
+ /// Release retained values at a terminal boundary without releasing the
+ /// CodeImage pin before the task owner has consumed its terminal result.
+ pub(crate) fn clear_values(&mut self){
+  self.registers.clear();
+  if let Some(calls)=&mut self.calls{calls.clear();}
+  if let Some(memory)=&mut self.memory{memory.costs.clear();memory.live=0;}
+ }
+ pub(crate) fn rebudget(&mut self)->Result<(),Fault>{
+  if self.memory.is_none(){return Ok(());}
+  let mut costs=Vec::with_capacity(self.registers.len());let mut live=0usize;
+  for value in &self.registers{
+   let cost=value.as_ref().map(eval::logical_value_bytes).transpose()?.unwrap_or(0);
+   live=live.checked_add(cost).filter(|total|*total<=MAX_MANAGED_FRAME_BYTES)
+    .ok_or_else(||Fault::InvalidValue("managed frame exceeds 64 MiB logical value budget".into()))?;
+   costs.push(cost);
+  }
+  self.memory=Some(RegisterBudget{costs,live});Ok(())
+ }
  fn kind(&self,r:Reg)->Result<&ValueShape,Fault>{
   self.function.kinds.get(r.0)
    .ok_or_else(||Fault::InvalidPlan("unknown typed register".into()))
  }
- fn read(&self,r:Reg)->Result<Value,Fault>{
-  self.registers.get(r.0).and_then(|v|v.as_ref()).cloned()
+ fn read_ref(&self,r:Reg)->Result<&Value,Fault>{
+  self.registers.get(r.0).and_then(|v|v.as_ref())
    .ok_or_else(||Fault::InvalidPlan(format!("SSA register {} unavailable",r.0)))
  }
+ fn read(&self,r:Reg)->Result<Value,Fault>{self.read_ref(r).cloned()}
+ /// An ordinary return retires this register frame. Transfer its value rather
+ /// than copying an aggregate that would immediately be dropped with it.
+ fn take_return(&mut self,r:Reg)->Result<Value,Fault>{
+  let value=self.registers.get_mut(r.0).and_then(Option::take)
+   .ok_or_else(||Fault::InvalidPlan(format!("SSA register {} unavailable",r.0)))?;
+  if let Some(memory)=&mut self.memory{
+   let cost=memory.costs.get_mut(r.0).ok_or_else(||Fault::InvalidPlan("missing register budget".into()))?;
+   memory.live=memory.live.checked_sub(*cost).ok_or(Fault::MemoryExceeded)?;*cost=0;
+  }
+  Ok(value)
+ }
  fn write(&mut self,r:Reg,value:Value)->Result<(),Fault>{
-  self.kind(r)?.encode(&value).map_err(|e|Fault::InvalidValue(e.0))?;
+  self.kind(r)?.validate_value(&value).map_err(|e|Fault::InvalidValue(e.0))?;
+  if let Some(memory)=&mut self.memory{
+   let cost=eval::logical_value_bytes(&value)?;
+   let previous=memory.costs.get_mut(r.0).ok_or_else(||Fault::InvalidPlan("missing register budget".into()))?;
+   let live=memory.live.checked_sub(*previous).and_then(|live|live.checked_add(cost))
+    .filter(|total|total.checked_add(self.calls.as_ref().map_or(0,|calls|calls.bytes())).is_some_and(|sum|sum<=MAX_MANAGED_FRAME_BYTES))
+    .ok_or_else(||Fault::InvalidValue("managed frame exceeds 64 MiB logical value budget".into()))?;
+   memory.live=live;*previous=cost;
+  }
   let dest=self.registers.get_mut(r.0)
    .ok_or_else(||Fault::InvalidPlan("SSA destination out of bounds".into()))?;
   *dest=Some(value);
@@ -138,6 +215,21 @@ impl Machine{
  fn enter(&mut self)->Result<(),Fault>{
   let block=self.function.blocks.get(self.cursor.block)
    .ok_or_else(||Fault::InvalidPlan("resume block out of range".into()))?;
+  let count=block.operations.iter().take_while(|op|matches!(op,Op::Phi{..})).count();
+  if count==0{self.cursor.next_op=0;self.cursor.entered=true;return Ok(());}
+  if count<=4{
+   // Common loop/branch merges need only a few parallel transfers. Stage
+   // every source before writing any destination, without a heap allocation.
+   let mut staged:[Option<(Reg,Value)>;4]=[const{None};4];
+   for (slot,op) in staged.iter_mut().zip(block.operations.iter().take(count)){
+    let Op::Phi{dest,sources}=op else{unreachable!()};
+    let predecessor=self.cursor.predecessor.ok_or_else(||Fault::InvalidPlan("Phi has no predecessor".into()))?;
+    let (_,source)=sources.iter().find(|(p,_)|p.0==predecessor).ok_or_else(||Fault::InvalidPlan("missing Phi predecessor".into()))?;
+    *slot=Some((*dest,self.read(*source)?));
+   }
+   for (dest,value) in staged.into_iter().flatten(){self.write(dest,value)?;}
+   self.cursor.next_op=count;self.cursor.entered=true;return Ok(());
+  }
   let mut writes=Vec::new();
   for op in &block.operations{
    let Op::Phi{dest,sources}=op else{break};
@@ -162,6 +254,7 @@ impl Machine{
    Value::Some(v)=>(SumVariant::Some,Some(*v)),
    Value::Ok(v)=>(SumVariant::Ok,Some(*v)),
    Value::Err(v)=>(SumVariant::Err,Some(*v)),
+   Value::Variant{tag,payload}=>(SumVariant::Named(tag),payload.map(|p|*p)),
    _=>return Err(Fault::InvalidValue("non-sum tag operand".into())),
   };
   Ok((actual==which,payload))
@@ -169,6 +262,269 @@ impl Machine{
  fn operation(&mut self,op:&Op)->Result<(),Fault>{
   match op{
    Op::Const{dest,value}=>self.write(*dest,value.clone()),
+   Op::Array{dest,elements}=>{
+    let values=elements.iter().map(|r|self.read(*r)).collect::<Result<Vec<_>,_>>()?;
+    self.write(*dest,Value::Array(values))
+   }
+   Op::Len{dest,source}=>{
+    let len=match self.read_ref(*source)?{
+     Value::Array(v)|Value::Slice(v)=>v.len(),Value::Vector{elements,..}=>elements.len(),Value::Text(v)=>v.len(),
+     Value::Map(entries)=>entries.len(),Value::Bytes(bytes)=>bytes.len(),
+     _=>return Err(Fault::InvalidPlan("length requires a sequence".into())),
+    };
+    self.write(*dest,Value::U64(len as u64))
+   }
+   Op::Capacity{dest,source}=>{
+    let (_,capacity)=self.vector(*source)?;
+    self.write(*dest,Value::U64(capacity as u64))
+   }
+   Op::VecNew{dest,capacity}=>{
+    let capacity=self.sequence_index(*capacity)?;
+    self.write(*dest,Value::Vector{elements:vec![],capacity})
+   }
+   Op::VecFrom{dest,source}=>{
+    let elements=match self.read(*source)?{
+     Value::Array(values)|Value::Slice(values)=>values,
+     _=>return Err(Fault::InvalidPlan("vec_from requires an array or slice".into())),
+    };
+    let capacity=elements.len();self.write(*dest,Value::Vector{elements,capacity})
+   }
+   Op::Clone{dest,source}|Op::VecClone{dest,source}=>self.write(*dest,self.read(*source)?),
+   Op::MapNew{dest}=>self.write(*dest,Value::Map(Vec::new())),
+   Op::MapPut{dest,source,key,value}=>{
+    let Value::Map(mut entries)=self.read(*source)? else{
+     return Err(Fault::InvalidPlan("map update requires Map".into()));
+    };
+    let key=self.read(*key)?;let value=self.read(*value)?;
+    if let Some((_,old))=entries.iter_mut().find(|(candidate,_)|candidate==&key){*old=value;}
+    else{entries.push((key,value));}
+    self.write(*dest,Value::Map(entries))
+   }
+   Op::MapGet{dest,source,key}=>{
+    let Value::Map(entries)=self.read_ref(*source)? else{
+     return Err(Fault::InvalidPlan("map lookup requires Map".into()));
+    };
+    let key=self.read_ref(*key)?;
+    let value=entries.iter().find(|(candidate,_)|candidate==key)
+     .map(|(_,value)|Value::Some(Box::new(value.clone()))).unwrap_or(Value::None);
+    self.write(*dest,value)
+   }
+   Op::MapRemove{dest,updated,source,key}=>{
+    let Value::Map(mut entries)=self.read(*source)? else{
+     return Err(Fault::InvalidPlan("map removal requires Map".into()));
+    };
+    let key=self.read(*key)?;
+    let removed=entries.iter().position(|(candidate,_)|candidate==&key)
+     .map(|index|Value::Some(Box::new(entries.remove(index).1))).unwrap_or(Value::None);
+    self.write(*dest,removed)?;self.write(*updated,Value::Map(entries))
+   }
+   Op::BinaryNew{dest}=>self.write(*dest,Value::Bytes(Vec::new())),
+   Op::BinaryConcat{dest,left,right}=>{
+    let (Value::Bytes(mut left),Value::Bytes(right))=(self.read(*left)?,self.read(*right)?) else{
+     return Err(Fault::InvalidPlan("binary concatenation requires Binary operands".into()));
+    };
+    if left.len().checked_add(right.len()).is_none_or(|length|length>ucellc_mir::sum_layout::MAX_HEAP_BYTES){
+     return Err(Fault::InvalidValue("Binary concatenation exceeds its allocation quota".into()));
+    }
+    left.extend_from_slice(&right);self.write(*dest,Value::Bytes(left))
+   }
+   Op::BinaryPush{dest,source,value}=>{
+    let Value::Bytes(mut bytes)=self.read(*source)? else{
+     return Err(Fault::InvalidPlan("binary append requires Binary".into()));
+    };
+    let byte=u8::try_from(self.sequence_index(*value)?)
+     .map_err(|_|Fault::InvalidValue("binary byte must be in 0..255".into()))?;
+    if bytes.len()>=ucellc_mir::sum_layout::MAX_HEAP_BYTES{
+     return Err(Fault::InvalidValue("Binary exceeds its allocation quota".into()));
+    }
+    bytes.push(byte);self.write(*dest,Value::Bytes(bytes))
+   }
+   Op::VecPush{dest,source,value}=>{
+    let (mut elements,capacity)=self.vector(*source)?;
+    let capacity=self.grown_capacity(*source,capacity,elements.len()+1)?;
+    elements.push(self.read(*value)?);
+    self.write(*dest,Value::Vector{elements,capacity})
+   }
+   Op::VecInsert{dest,source,index,value}=>{
+    let (mut elements,capacity)=self.vector(*source)?;
+    let index=self.sequence_index(*index)?;
+    if index>elements.len(){return Err(Fault::InvalidValue("Vec insertion index out of bounds".into()));}
+    let capacity=self.grown_capacity(*source,capacity,elements.len()+1)?;
+    elements.insert(index,self.read(*value)?);
+    self.write(*dest,Value::Vector{elements,capacity})
+   }
+   Op::VecReserve{dest,source,additional}=>{
+    let (elements,capacity)=self.vector(*source)?;
+    let needed=elements.len().checked_add(self.sequence_index(*additional)?)
+     .ok_or_else(||Fault::InvalidValue("Vec reservation overflow".into()))?;
+    let capacity=self.grown_capacity(*source,capacity,needed)?;
+    self.write(*dest,Value::Vector{elements,capacity})
+   }
+   Op::VecClear{dest,source}=>{
+    let (_,capacity)=self.vector(*source)?;
+    self.write(*dest,Value::Vector{elements:vec![],capacity})
+   }
+   Op::VecExtend{dest,source,other}=>{
+    let (mut elements,capacity)=self.vector(*source)?;
+    let added=match self.read(*other)?{
+     Value::Array(values)|Value::Slice(values)=>values,
+     Value::Vector{elements,..}=>elements,
+     _=>return Err(Fault::InvalidPlan("Vec extension requires a sequence".into())),
+    };
+    let needed=elements.len().checked_add(added.len())
+     .ok_or_else(||Fault::InvalidValue("Vec extension overflow".into()))?;
+    let capacity=self.grown_capacity(*source,capacity,needed)?;
+    elements.extend(added);
+    self.write(*dest,Value::Vector{elements,capacity})
+   }
+   Op::VecTruncate{dest,source,length}=>{
+    let (mut elements,capacity)=self.vector(*source)?;
+    elements.truncate(self.sequence_index(*length)?);
+    self.write(*dest,Value::Vector{elements,capacity})
+   }
+   Op::VecReverse{dest,source}=>{
+    let (mut elements,capacity)=self.vector(*source)?;elements.reverse();
+    self.write(*dest,Value::Vector{elements,capacity})
+   }
+   Op::VecSwap{dest,source,left,right}=>{
+    let (mut elements,capacity)=self.vector(*source)?;
+    let left=self.sequence_index(*left)?;let right=self.sequence_index(*right)?;
+    if left>=elements.len()||right>=elements.len(){
+     return Err(Fault::InvalidValue("Vec swap index out of bounds".into()));
+    }
+    elements.swap(left,right);
+    self.write(*dest,Value::Vector{elements,capacity})
+   }
+   Op::VecPop{dest,updated,source}=>{
+    let (mut elements,capacity)=self.vector(*source)?;
+    let value=elements.pop().map(|v|Value::Some(Box::new(v))).unwrap_or(Value::None);
+    self.write(*updated,Value::Vector{elements,capacity})?;
+    self.write(*dest,value)
+   }
+   Op::VecRemove{dest,updated,source,index}=>{
+    let (mut elements,capacity)=self.vector(*source)?;
+    let index=self.sequence_index(*index)?;
+    if index>=elements.len(){return Err(Fault::InvalidValue("Vec removal index out of bounds".into()));}
+    let value=elements.remove(index);
+    self.write(*updated,Value::Vector{elements,capacity})?;
+    self.write(*dest,value)
+   }
+   Op::Index{dest,source,index}=>{
+    let index=self.sequence_index(*index)?;
+    match self.read_ref(*source)?{
+     Value::Bytes(bytes)=>return self.write(*dest,Value::U64(u64::from(*bytes.get(index)
+      .ok_or_else(||Fault::InvalidValue("binary index out of bounds".into()))?))),
+     Value::Map(entries)=>{
+      let (key,value)=entries.get(index).cloned()
+       .ok_or_else(||Fault::InvalidValue("map generator index out of bounds".into()))?;
+      return self.write(*dest,Value::Record(vec![key,value]));
+     },
+     _=>{},
+    }
+    let values=match self.read_ref(*source)?{
+     Value::Array(v)|Value::Slice(v)=>v,Value::Vector{elements,..}=>elements,
+     _=>return Err(Fault::InvalidPlan("index requires an array or slice".into())),
+    };
+    let value=values.get(index).cloned().ok_or_else(||Fault::InvalidValue("sequence index out of bounds".into()))?;
+    self.write(*dest,value)
+   }
+   Op::WithIndex{dest,source,index,value}=>{
+    let index=self.sequence_index(*index)?;
+    let (mut values,capacity)=match self.read(*source)?{
+     Value::Array(v)|Value::Slice(v)=>(v,None),
+     Value::Vector{elements,capacity}=>(elements,Some(capacity)),
+     _=>return Err(Fault::InvalidPlan("index update requires an array or slice".into())),
+    };
+    let target=values.get_mut(index).ok_or_else(||Fault::InvalidValue("sequence index out of bounds".into()))?;
+    *target=self.read(*value)?;
+    let value=match capacity{
+     Some(capacity)=>Value::Vector{elements:values,capacity},
+     None if matches!(self.kind(*source)?,ValueShape::Array(_, _))=>Value::Array(values),
+     None=>Value::Slice(values),
+    };
+    self.write(*dest,value)
+   }
+   Op::Slice{dest,source,start,end}=>{
+    let start=self.sequence_index(*start)?;let end=self.sequence_index(*end)?;
+    let value=match self.read(*source)?{
+     Value::Array(v)|Value::Slice(v)=>Value::Slice(v.get(start..end)
+      .ok_or_else(||Fault::InvalidValue("slice range out of bounds".into()))?.to_vec()),
+     Value::Text(v)=>Value::Text(v.get(start..end)
+      .ok_or_else(||Fault::InvalidValue("String range exceeds bounds or UTF-8 boundaries".into()))?.to_owned()),
+     Value::Bytes(v)=>Value::Bytes(v.get(start..end)
+      .ok_or_else(||Fault::InvalidValue("Binary range out of bounds".into()))?.to_vec()),
+     Value::Vector{elements,..}=>{
+      let elements=elements.get(start..end).ok_or_else(||Fault::InvalidValue("Vec range out of bounds".into()))?.to_vec();
+      let capacity=elements.len();Value::Vector{elements,capacity}
+     },
+     _=>return Err(Fault::InvalidPlan("slice requires a sequence".into())),
+    };
+    self.write(*dest,value)
+   }
+   Op::TextConcat{dest,left,right}=>{
+    let (Value::Text(left),Value::Text(right))=(self.read(*left)?,self.read(*right)?) else{
+     return Err(Fault::InvalidPlan("String concatenation requires String operands".into()));
+    };
+    let limit=if *self.kind(*dest)?==ValueShape::Text{ucellc_mir::sum_layout::MAX_TEXT_BYTES}else{ucellc_mir::sum_layout::MAX_HEAP_BYTES};
+    if left.len()+right.len()>limit{
+     return Err(Fault::InvalidValue("String concatenation exceeds its allocation quota".into()));
+    }
+    self.write(*dest,Value::Text(left+&right))
+   }
+   Op::TextClone{dest,source}=>self.write(*dest,self.read(*source)?),
+   Op::TextSplice{dest,source,start,end,replacement}=>{
+    let text=self.text(*source)?;let replacement=self.text(*replacement)?;
+    let start=self.sequence_index(*start)?;let end=self.sequence_index(*end)?;
+    if text.get(start..end).is_none(){
+     return Err(Fault::InvalidValue("String edit exceeds bounds or UTF-8 boundaries".into()));
+    }
+    let length=text.len().checked_sub(end-start).and_then(|n|n.checked_add(replacement.len()))
+     .filter(|n|*n<=ucellc_mir::sum_layout::MAX_HEAP_BYTES)
+     .ok_or_else(||Fault::InvalidValue("String edit exceeds its allocation quota".into()))?;
+    let mut result=String::with_capacity(length);
+    result.push_str(&text[..start]);result.push_str(&replacement);result.push_str(&text[end..]);
+    self.write(*dest,Value::Text(result))
+   }
+   Op::TextTruncate{dest,source,length}=>{
+    let text=self.text(*source)?;
+    let length=self.sequence_index(*length)?.min(text.len());
+    let prefix=text.get(..length)
+     .ok_or_else(||Fault::InvalidValue("String truncation splits a UTF-8 character".into()))?;
+    self.write(*dest,Value::Text(prefix.to_owned()))
+   }
+   Op::TextQuery{dest,source,needle,query}=>{
+    let text=self.text(*source)?;let needle=self.text(*needle)?;
+    let result=match query{
+     TextQuery::Contains=>Value::Bool(text.contains(&needle)),
+     TextQuery::StartsWith=>Value::Bool(text.starts_with(&needle)),
+     TextQuery::EndsWith=>Value::Bool(text.ends_with(&needle)),
+     TextQuery::Find=>text.find(&needle).map(|at|Value::Some(Box::new(Value::U64(at as u64))))
+      .unwrap_or(Value::None),
+    };
+    self.write(*dest,result)
+   }
+   Op::Record{dest,fields}=>{
+    let values=fields.iter().map(|r|self.read(*r)).collect::<Result<Vec<_>,_>>()?;
+    self.write(*dest,Value::Record(values))
+   }
+   Op::Field{dest,source,index}=>{
+    let Value::Record(values)=self.read_ref(*source)? else{
+     return Err(Fault::InvalidPlan("field read requires a struct".into()));
+    };
+    self.write(*dest,values.get(*index).cloned().ok_or_else(||
+     Fault::InvalidPlan("struct field index out of bounds".into())
+    )?)
+   }
+   Op::WithField{dest,source,index,value}=>{
+    let Value::Record(mut values)=self.read(*source)? else{
+     return Err(Fault::InvalidPlan("field update requires a struct".into()));
+    };
+    let target=values.get_mut(*index).ok_or_else(||
+     Fault::InvalidPlan("struct field index out of bounds".into())
+    )?;
+    *target=self.read(*value)?;
+    self.write(*dest,Value::Record(values))
+   }
    Op::Make{dest,variant,payload}=>{
     let inner=match payload{Some(r)=>Some(Box::new(self.read(*r)?)),None=>None};
     let value=match (variant,inner){
@@ -176,6 +532,7 @@ impl Machine{
      (SumVariant::Some,Some(v))=>Value::Some(v),
      (SumVariant::Ok,Some(v))=>Value::Ok(v),
      (SumVariant::Err,Some(v))=>Value::Err(v),
+     (SumVariant::Named(tag),payload)=>Value::Variant{tag:*tag,payload},
      _=>return Err(Fault::InvalidPlan("constructor arity mismatch".into())),
     };
     self.write(*dest,value)
@@ -202,13 +559,37 @@ impl Machine{
     self.write(*dest,output)
    }
    Op::Binary{dest,op,left,right}=>{
-    let out=binary(*op,self.read(*left)?,self.read(*right)?)?;
+    let out=binary(*op,self.read_ref(*left)?,self.read_ref(*right)?)?;
     self.write(*dest,out)
    }
    Op::Phi{..}=>Err(Fault::InvalidPlan("Phi executed outside block entry".into())),
    Op::Call{..}|Op::CallUnit{..}=>Err(Fault::InvalidPlan(
     "unhandled call in resumable MIR".into()
    )),
+  }
+ }
+ fn text(&self,source:Reg)->Result<String,Fault>{
+  match self.read(source)?{
+   Value::Text(text)=>Ok(text),
+   _=>Err(Fault::InvalidPlan("String operation requires String operands".into())),
+  }
+ }
+ fn vector(&self,source:Reg)->Result<(Vec<Value>,usize),Fault>{
+  match self.read(source)?{
+   Value::Vector{elements,capacity}=>Ok((elements,capacity)),
+   _=>Err(Fault::InvalidPlan("operation requires Vec".into())),
+  }
+ }
+ fn grown_capacity(&self,source:Reg,capacity:usize,needed:usize)->Result<usize,Fault>{
+  let maximum=self.kind(source)?.sequence_capacity().map_err(|e|Fault::InvalidPlan(e.0))?;
+  if needed>maximum{return Err(Fault::InvalidValue("Vec capacity exceeds its allocation quota".into()));}
+  Ok(if needed<=capacity{capacity}else{capacity.saturating_mul(2).max(4).max(needed).min(maximum)})
+ }
+ fn sequence_index(&self,index:Reg)->Result<usize,Fault>{
+  match self.read(index)?{
+   Value::I64(n)=>usize::try_from(n).map_err(|_|Fault::InvalidValue("sequence index must be nonnegative".into())),
+   Value::U64(n)=>usize::try_from(n).map_err(|_|Fault::InvalidValue("sequence index exceeds address space".into())),
+   _=>Err(Fault::InvalidPlan("sequence index requires an integer".into())),
   }
  }
  fn jump(&mut self,to:usize)->Result<(),Fault>{
@@ -235,16 +616,18 @@ impl Machine{
     let state=values.iter().map(|r|self.read(*r))
      .collect::<Result<Vec<_>,Fault>>()?;
     if let (Some(shape),Some(value))=(&self.function.signature.result,&reply){
-     shape.encode(value).map_err(|e|Fault::InvalidValue(e.0))?;
+     shape.validate_value(value).map_err(|e|Fault::InvalidValue(e.0))?;
     }
     for (shape,value) in self.function.captures.iter().zip(&state){
-     shape.encode(value).map_err(|e|Fault::InvalidValue(e.0))?;
+     shape.validate_value(value).map_err(|e|Fault::InvalidValue(e.0))?;
     }
     Ok(Some(Completed{reply,state}))
    }
-   Exit::Return(_)|Exit::ReturnUnit=>Err(Fault::InvalidPlan(
-    "unrecoverable return in Actor frame".into()
-   )),
+   Exit::Return(reg) if !self.function.recoverable=>{
+    let value=self.take_return(*reg)?;self.return_ordinary(Some(value))
+   },
+   Exit::ReturnUnit if !self.function.recoverable=>self.return_ordinary(None),
+   Exit::Return(_)|Exit::ReturnUnit=>Err(Fault::InvalidPlan("ordinary return in captured Actor entry".into())),
    Exit::Trap=>Err(Fault::ExplicitTrap),
   }
  }
@@ -256,34 +639,20 @@ impl Machine{
   if self.terminal{return Poll::Failed(Fault::AlreadyFinished);}
   loop{
    if cancel.is_some_and(|flag|flag.load(Ordering::Acquire)){
-    self.terminal=true;return Poll::Failed(Fault::Cancelled);
+    self.terminal=true;self.clear_values();return Poll::Failed(Fault::Cancelled);
    }
    if fuel==0{return Poll::Yielded;}
    fuel-=1;
-   let result=(||->Result<Option<Completed>,Fault>{
-    if !self.cursor.entered{self.enter()?;return Ok(None);}
-    let block=self.function.blocks.get(self.cursor.block)
-     .ok_or_else(||Fault::InvalidPlan("unknown block".into()))?;
-    if let Some(op)=block.operations.get(self.cursor.next_op).cloned(){
-     self.operation(&op)?;
-     self.cursor.next_op+=1;
-     Ok(None)
-    }else{
-     let exit=block.exit.clone().ok_or_else(||
-      Fault::InvalidPlan("unterminated block".into())
-     )?;
-     self.exit(&exit)
-    }
-   })();
+   let result=self.step();
    match result{
     Ok(None)=>{},
-    Ok(Some(out))=>{self.terminal=true;return Poll::Complete(out);}
-    Err(e)=>{self.terminal=true;return Poll::Failed(e);}
+    Ok(Some(out))=>{self.terminal=true;self.clear_values();return Poll::Complete(out);}
+    Err(e)=>{self.terminal=true;self.clear_values();return Poll::Failed(e);}
    }
   }
  }
 }
-fn binary(op:Binary,left:Value,right:Value)->Result<Value,Fault>{
+fn binary(op:Binary,left:&Value,right:&Value)->Result<Value,Fault>{
  macro_rules! calculate{
   ($a:expr,$b:expr,$wrap:path)=>{
    match op{
@@ -301,10 +670,11 @@ fn binary(op:Binary,left:Value,right:Value)->Result<Value,Fault>{
   }
  }
  match (left,right){
-  (Value::I64(a),Value::I64(b))=>Ok(calculate!(a,b,Value::I64)),
-  (Value::U64(a),Value::U64(b))=>Ok(calculate!(a,b,Value::U64)),
+  (Value::I64(a),Value::I64(b))=>Ok(calculate!(*a,*b,Value::I64)),
+  (Value::U64(a),Value::U64(b))=>Ok(calculate!(*a,*b,Value::U64)),
   (Value::Bool(a),Value::Bool(b)) if op==Binary::NotEqual=>
    Ok(Value::Bool(a!=b)),
+  (Value::Text(a),Value::Text(b)) if op==Binary::NotEqual=>Ok(Value::Bool(a!=b)),
   _=>Err(Fault::InvalidPlan("invalid binary operands".into())),
  }
 }
@@ -320,6 +690,16 @@ pub struct Task{
  parked:AtomicBool,
 }
 impl Task{
+ pub(crate) fn with_functions(
+  code:Arc<CodeImage>,function:Arc<Function>,
+  functions:Arc<HashMap<String,Arc<Function>>>,parameters:&[Value]
+ )->Result<Arc<Self>,Fault>{
+  let machine=Machine::with_functions(code,function,functions,parameters)?;
+  Ok(Arc::new(Self{machine:Mutex::new(machine),
+   result:Mutex::new(None),cancelled:AtomicBool::new(false),
+   finished:AtomicBool::new(false),admitted:AtomicBool::new(false),
+   park_requested:AtomicBool::new(false),parked:AtomicBool::new(false)}))
+ }
  pub fn new(
   code:Arc<CodeImage>,function:Arc<Function>,
   signatures:&HashMap<String,Signature>,parameters:&[Value]
@@ -334,7 +714,21 @@ impl Task{
  /// validate and atomically publish the returned state and reply.
  pub fn take_result(&self)->Option<Poll>{lock(&self.result).take()}
  pub fn is_finished(&self)->bool{self.finished.load(Ordering::Acquire)}
- pub fn cancel(&self){self.cancelled.store(true,Ordering::Release);}
+ pub fn cancel(&self){
+  // These two atomics participate in a store/load handshake with parking.
+  // SeqCst prevents both sides from observing the other's old false value.
+  self.cancelled.store(true,Ordering::SeqCst);
+  // A parked task has no future scheduler turn to observe cancellation.
+  // Its machine lock is only contended by park completion/checkpoint work.
+  if self.parked.load(Ordering::SeqCst){
+   let mut machine=lock(&self.machine);
+   if !self.finished.load(Ordering::Acquire){
+    machine.terminal=true;machine.clear_values();
+    *lock(&self.result)=Some(Poll::Failed(Fault::Cancelled));
+    self.finished.store(true,Ordering::Release);self.parked.store(false,Ordering::Release);
+   }
+  }
+ }
  /// Ask the Scheduler to stop requeuing after the current step budget.
  /// A parked task is still resumable and holds its CodeImage pin.
  pub fn request_park(&self)->bool{
@@ -356,6 +750,7 @@ impl Task{
   }
   let checkpoint=machine.checkpoint()?;
   machine.terminal=true;
+  machine.clear_values();
   self.finished.store(true,Ordering::Release);
   self.parked.store(false,Ordering::Release);
   Ok(checkpoint)
@@ -402,14 +797,18 @@ impl Runnable for Task{
   let mut machine=lock(&self.machine);
   if machine.is_finished(){return false;}
   if self.park_requested.load(Ordering::Acquire){
-   self.parked.store(true,Ordering::Release);
-   return false;
+   self.parked.store(true,Ordering::SeqCst);
+   if !self.cancelled.load(Ordering::SeqCst){return false;}
+   self.parked.store(false,Ordering::Release);
   }
   let next=machine.drive(quantum,Some(&self.cancelled));
   if next==Poll::Yielded{
    if self.park_requested.load(Ordering::Acquire){
-    self.parked.store(true,Ordering::Release);
-    return false;
+    self.parked.store(true,Ordering::SeqCst);
+    if !self.cancelled.load(Ordering::SeqCst){return false;}
+    self.parked.store(false,Ordering::Release);
+    let cancelled=machine.drive(0,Some(&self.cancelled));
+    *lock(&self.result)=Some(cancelled);self.finished.store(true,Ordering::Release);return false;
    }
    return true;
   }
@@ -465,6 +864,74 @@ mod tests{
   )));
   assert!(frame_budget(&vec![deep;2_049]).is_err());
   assert_eq!(frame_budget(&[ValueShape::U64,ValueShape::Bool]).unwrap(),9);
+ }
+ fn execute_sequence_source(source:&str,parameters:&[Value])->Poll{
+  let ast=parse(source).unwrap();
+  let captures=HashMap::from([("work".into(),Vec::new())]);
+  let function=Arc::new(nested::lower_with_captures(&ast,&captures).unwrap().remove(0));
+  let signatures=HashMap::from([(function.name.clone(),function.signature.clone())]);
+  let mut machine=Machine::new(image(),function,&signatures,parameters).unwrap();
+  for _ in 0..1000{
+   let result=machine.poll(1);
+   if result!=Poll::Yielded{return result;}
+  }
+  panic!("sequence test did not terminate")
+ }
+ #[test]
+ fn snapshot_slice_yields_keep_values_and_reject_dynamic_bounds(){
+  let source="fn work(values:[i64;3],start:i64,end:i64)->[i64]{let part=values[start..end];part[0]+=10;part}";
+  let array=Value::Array(vec![Value::I64(1),Value::I64(2),Value::I64(3)]);
+  assert_eq!(execute_sequence_source(source,&[array.clone(),Value::I64(1),Value::I64(3)]),
+   Poll::Complete(Completed{reply:Some(Value::Slice(vec![Value::I64(12),Value::I64(3)])),state:vec![]}));
+  for (start,end) in [(-1,2),(2,1),(0,4),(1,1)]{
+   assert!(matches!(execute_sequence_source(source,&[array.clone(),Value::I64(start),Value::I64(end)]),
+    Poll::Failed(Fault::InvalidValue(_))));
+  }
+ }
+ #[test]
+ fn text_ranges_check_utf8_boundaries_and_concat_capacity(){
+  let source="fn work(text:String,start:i64,end:i64)->String{str_slice(text,start,end)}";
+  let text=Value::Text("你好\0".into());
+  assert_eq!(execute_sequence_source(source,&[text.clone(),Value::I64(0),Value::I64(7)]),
+   Poll::Complete(Completed{reply:Some(text.clone()),state:vec![]}));
+  for (start,end) in [(1,3),(-1,3),(0,8),(6,2)]{
+   assert!(matches!(execute_sequence_source(source,&[text.clone(),Value::I64(start),Value::I64(end)]),
+    Poll::Failed(Fault::InvalidValue(_))));
+  }
+  let concat="fn work(a:String,b:String)->String{str_concat(a,b)}";
+  assert_eq!(execute_sequence_source(concat,&[Value::Text("x".repeat(240)),Value::Text("y".into())]),
+   Poll::Complete(Completed{reply:Some(Value::Text(format!("{}y","x".repeat(240)))),state:vec![]}));
+ }
+ #[test]
+ fn aggregate_operations_and_named_tags_survive_single_instruction_yields(){
+  let ast=parse(r#"
+   struct Point{x:i64,y:i64}
+   enum Action{Idle,Reset,Set(Point)}
+   fn update(state:Point)->i64{
+    let action:Action=Action::Set(Point{y:state.y,x:state.x+1});
+    match action{
+     Action::Idle=>{state.x=0;},
+     Action::Reset=>{state.y=0;},
+     Action::Set(next)=>{state=next;}
+    }
+    state.y+=1;
+    state.x+state.y
+   }
+  "#).unwrap();
+  let captures=HashMap::from([("update".into(),vec!["state".into()])]);
+  let function=Arc::new(nested::lower_with_captures(&ast,&captures).unwrap().remove(0));
+  let signatures=HashMap::from([(function.name.clone(),function.signature.clone())]);
+  let parameters=[Value::Record(vec![Value::I64(2),Value::I64(5)])];
+  let mut machine=Machine::new(image(),function,&signatures,&parameters).unwrap();
+  let mut terminal=Poll::Yielded;
+  for _ in 0..1000{
+   terminal=machine.poll(1);
+   if terminal!=Poll::Yielded{break;}
+  }
+  assert_eq!(terminal,Poll::Complete(Completed{
+   reply:Some(Value::I64(9)),
+   state:vec![Value::Record(vec![Value::I64(3),Value::I64(6)])],
+  }));
  }
  #[test]
  fn one_instruction_quantum_preserves_exact_loop_phi_and_nested_values(){

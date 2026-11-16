@@ -144,12 +144,20 @@ pub fn encoded_size(value:&Value)->Result<usize,Error>{
 }
 
 pub fn encode(v: &Value) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(encoded_size(v)?);
     encode_into(v, &mut out, 0)?;
     Ok(out)
 }
 
-struct Reader<'a> { input: &'a [u8], offset: usize }
+/// Append canonical bytes without a temporary payload allocation. The total
+/// output (including its prefix) stays bounded; errors restore its old length.
+pub fn append_encoded(value:&Value,out:&mut Vec<u8>)->Result<(),Error>{
+    let start=out.len();
+    if let Err(error)=encode_into(value,out,0){out.truncate(start);return Err(error);}
+    Ok(())
+}
+
+struct Reader<'a> { input: &'a [u8], offset: usize, canonical: bool }
 impl<'a> Reader<'a> {
     fn take(&mut self, count: usize) -> Result<&'a [u8], Error> {
         let end = self.offset.checked_add(count).ok_or(Error::Limit)?;
@@ -193,9 +201,12 @@ impl<'a> Reader<'a> {
                 let len = self.u32()? as usize;
                 if len > MAX_FIELDS { return Err(Error::Limit); }
                 let mut result = BTreeMap::new();
+                let mut previous = None;
                 for _ in 0..len {
                     let id = self.u32()?;
                     if result.contains_key(&id) { return Err(Error::DuplicateField(id)); }
+                    if previous.is_some_and(|last|id<=last) {self.canonical=false;}
+                    previous=Some(id);
                     result.insert(id, self.value(depth + 1)?);
                 }
                 Ok(Value::Record(result))
@@ -207,11 +218,13 @@ impl<'a> Reader<'a> {
 
 pub fn decode(bytes: &[u8]) -> Result<Value, Error> {
     if bytes.len() > MAX_BYTES { return Err(Error::Limit); }
-    let mut reader = Reader { input: bytes, offset: 0 };
+    let mut reader = Reader { input: bytes, offset: 0, canonical: true };
     let value = reader.value(0)?;
     if reader.offset != bytes.len() { return Err(Error::TrailingData); }
-    // Canonical input: enforce strictly ascending record field ids by re-encoding.
-    if encode(&value)? != bytes { return Err(Error::Invalid); }
+    // Tags, bools, fixed-width lengths/numbers, UTF-8 and full consumption
+    // were checked while reading. Strict record order is the remaining
+    // canonicality condition, including records nested in arrays/records.
+    if !reader.canonical { return Err(Error::Invalid); }
     Ok(value)
 }
 
@@ -232,6 +245,20 @@ impl Schema {
     pub fn validate_definition(&self) -> Result<(), Error> {
         if self.version == 0 || self.type_id == 0 { return Err(Error::Invalid); }
         if self.fields.len() > MAX_FIELDS { return Err(Error::Limit); }
+        if self.fields.len() <= 16 {
+            // Small message/state schemas are common. Preserve declaration
+            // order and error precedence without allocating an index twice.
+            for (index,field) in self.fields.iter().enumerate() {
+                if field.id == 0 { return Err(Error::Invalid); }
+                if self.fields[..index].iter().any(|previous|previous.id==field.id) {
+                    return Err(Error::DuplicateField(field.id));
+                }
+                if field.default.as_ref().is_some_and(|value|!kind_matches(value,field.kind)) {
+                    return Err(Error::WrongType(field.id));
+                }
+            }
+            return Ok(());
+        }
         let mut definitions = BTreeMap::new();
         for field in &self.fields {
             if field.id == 0 { return Err(Error::Invalid); }
@@ -250,7 +277,7 @@ impl Schema {
         self.validate_definition()?;
         let Value::Record(record) = value else { return Err(Error::Invalid); };
         let mut definitions = BTreeMap::new();
-        for field in &self.fields { definitions.insert(field.id, field); }
+        if self.fields.len()>16 {for field in &self.fields { definitions.insert(field.id, field); }}
         for field in &self.fields {
             match record.get(&field.id) {
                 Some(value) if kind_matches(value, field.kind) => {},
@@ -260,7 +287,8 @@ impl Schema {
             }
         }
         for id in record.keys() {
-            if !definitions.contains_key(id) { return Err(Error::Incompatible(*id)); }
+            let known=if self.fields.len()<=16 {self.fields.iter().any(|field|field.id==*id)}else{definitions.contains_key(id)};
+            if !known { return Err(Error::Incompatible(*id)); }
         }
         Ok(())
     }
@@ -284,8 +312,23 @@ impl Schema {
             }
         }
         let output = Value::Record(completed);
-        self.validate(&output)?;
+        // validate(input) checked every definition, provided field, unknown
+        // ID and default kind. Only missing, validated defaults were inserted.
         Ok(output)
+    }
+
+    /// Materialize a caller-owned record without cloning its existing fields.
+    /// Definitions and all provided values are checked before inserting defaults.
+    pub fn materialize_owned(&self, input: Value) -> Result<Value, Error> {
+        self.validate(&input)?;
+        let Value::Record(mut record) = input else { return Err(Error::Invalid); };
+        for field in &self.fields {
+            if let std::collections::btree_map::Entry::Vacant(entry) = record.entry(field.id) {
+                let Some(default) = &field.default else { return Err(Error::MissingField(field.id)); };
+                entry.insert(default.clone());
+            }
+        }
+        Ok(Value::Record(record))
     }
 
     /// Strict, explicit field-number-preserving translation. Removed fields are
@@ -320,6 +363,47 @@ impl Schema {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn small_and_large_mutable_schemas_keep_defaults_and_error_precedence(){
+        for count in [1u32,16,17,48] {
+            let fields=(1..=count).rev().map(|id|Field{id,name:format!("f{id}"),kind:Kind::U64,default:Some(Value::U64(u64::from(id)))}).collect();
+            let mut schema=Schema{type_id:1,version:1,fields};
+            let input=Value::Record(BTreeMap::new());let output=schema.materialize(&input).unwrap();schema.validate(&output).unwrap();
+            let Value::Record(values)=output else{panic!("record")};assert_eq!(values.len(),count as usize);
+            for id in 1..=count{assert_eq!(values.get(&id),Some(&Value::U64(u64::from(id))));}
+            assert_eq!(schema.validate(&Value::Record(BTreeMap::from([(count+1,Value::U64(0))]))),Err(Error::Incompatible(count+1)));
+            schema.fields[0].default=None;
+            assert_eq!(schema.materialize(&input),Err(Error::MissingField(count)));
+            schema.fields[0].default=Some(Value::Bool(false));
+            assert_eq!(schema.materialize(&input),Err(Error::WrongType(count)));
+            schema.fields[0].default=Some(Value::U64(0));let duplicate=schema.fields[0].clone();schema.fields.push(duplicate);
+            assert_eq!(schema.validate(&input),Err(Error::DuplicateField(count)));
+        }
+    }
+    #[test]
+    fn append_encoding_matches_payload_and_rolls_back_partial_failure(){
+        let value=Value::Record(BTreeMap::from([(1,Value::Array(vec![Value::U64(u64::MAX),Value::Text("中\0文".into())]))]));
+        let mut out=vec![99,42];append_encoded(&value,&mut out).unwrap();
+        assert_eq!(&out[..2],&[99,42]);assert_eq!(&out[2..],encode(&value).unwrap());
+        let original=out.clone();let mut deep=Value::Null;
+        for _ in 0..MAX_DEPTH+1{deep=Value::Array(vec![deep]);}
+        assert_eq!(append_encoded(&deep,&mut out),Err(Error::Limit));assert_eq!(out,original);
+    }
+    #[test]
+    fn canonical_reader_rejects_nested_order_duplicates_and_bad_scalar_bytes(){
+        let unsorted=[7,2,0,0,0,2,0,0,0,0,1,0,0,0,0];
+        for prefix in [vec![],vec![6,1,0,0,0],vec![7,1,0,0,0,0,0,0,0]] {
+            let mut data=prefix;data.extend_from_slice(&unsorted);
+            assert_eq!(decode(&data),Err(Error::Invalid));
+        }
+        let duplicate=[7,2,0,0,0,1,0,0,0,0,1,0,0,0,0];
+        assert_eq!(decode(&duplicate),Err(Error::DuplicateField(1)));
+        assert_eq!(decode(&[1,2]),Err(Error::Invalid));
+        assert_eq!(decode(&[4,1,0,0,0,255]),Err(Error::Invalid));
+        assert_eq!(decode(&[0,0]),Err(Error::TrailingData));
+        let values=Value::Array(vec![Value::I64(i64::MIN),Value::U64(u64::MAX),Value::Bool(false),Value::Text("中\0文".into()),Value::Bytes(vec![0,255]),Value::Record(BTreeMap::from([(0,Value::Null),(u32::MAX,Value::Bool(true))]))]);
+        let bytes=encode(&values).unwrap();assert_eq!(decode(&bytes).unwrap(),values);
+    }
     #[test]
     fn encoded_size_matches_actual_wire_bytes_without_serializing(){
         let cases=[
@@ -370,6 +454,26 @@ mod tests {
             Value::Record(BTreeMap::from([
                 (1,Value::I64(5)), (2,Value::U64(100))
             ])));
+    }
+    #[test]
+    fn owned_materialization_retains_buffers_and_matches_borrowed_validation() {
+        let schema = Schema { type_id: 7, version: 1, fields: vec![
+            Field { id: 1, name: "payload".into(), kind: Kind::Bytes, default: None },
+            Field { id: 2, name: "count".into(), kind: Kind::U64, default: Some(Value::U64(9)) },
+        ] };
+        let bytes = vec![0xa5; 4096]; let allocation = bytes.as_ptr();
+        let input = Value::Record(BTreeMap::from([(1, Value::Bytes(bytes))]));
+        let expected = schema.materialize(&input).unwrap();
+        let result = schema.materialize_owned(input).unwrap(); assert_eq!(result, expected);
+        let Value::Record(record) = result else { panic!("record") };
+        let Value::Bytes(bytes) = &record[&1] else { panic!("bytes") }; assert_eq!(bytes.as_ptr(), allocation);
+        for invalid in [Value::Null, Value::Record(BTreeMap::new()),
+            Value::Record(BTreeMap::from([(1, Value::U64(1))])),
+            Value::Record(BTreeMap::from([(1, Value::Bytes(vec![])), (99, Value::Bool(true))]))] {
+            assert_eq!(schema.materialize_owned(invalid.clone()), schema.materialize(&invalid));
+        }
+        let bad_default = Schema { fields: vec![Field { id: 1, name: "bad".into(), kind: Kind::U64, default: Some(Value::Bool(true)) }], ..schema };
+        assert!(bad_default.materialize_owned(Value::Record(BTreeMap::new())).is_err());
     }
     #[test]
     fn additive_defaults_without_loss() {

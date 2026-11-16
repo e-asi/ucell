@@ -631,7 +631,9 @@ mod tests{
         registry.stage(image(2)).unwrap();
         drop(registry.activate(2).unwrap());
         let pause=route.actor().request_pause_after_drain().unwrap();
-        assert!(pause.is_quiescent());
+        // The handler increments old_count before its complete turn
+        // returns to the scheduler and publishes the pause safepoint.
+        until(||pause.is_quiescent());
         assert!(!route.verifies_active_binding(&pause,&registry));
         let new=Arc::new(AtomicUsize::new(0));
         let new_count=Arc::clone(&new);

@@ -50,6 +50,8 @@ fn state_assignment_target(expr:&Expr)->bool{
 }
 fn rewrite_expr(expr:&Expr,fields:&HashSet<String>)->Result<Expr>{
  Ok(match expr{
+  Expr::MapLiteral(..)|Expr::BinaryLiteral(..)|Expr::Comprehension{..}=>
+   return fail("Map/Binary/comprehensions are not supported in async Actor snapshots"),
   Expr::Field{base,name} if matches!(base.as_ref(),Expr::Variable(v) if v=="state")=>{
    if !fields.contains(name){return fail(format!("unknown async Actor state field: {name}"));}
    Expr::Variable(snapshot_name(name))
@@ -75,6 +77,23 @@ fn rewrite_expr(expr:&Expr,fields:&HashSet<String>)->Result<Expr>{
    callee:Box::new(rewrite_expr(callee,fields)?),
    arguments:arguments.iter().map(|a|rewrite_expr(a,fields)).collect::<Result<_>>()?,
   },
+  Expr::Record{fields:values,..}=>{
+   for (_,value) in values{rewrite_expr(value,fields)?;}
+   return fail("async Actor does not support struct/enum values");
+  }
+  Expr::Array(values)=>{
+   for value in values{rewrite_expr(value,fields)?;}
+   return fail("async Actor does not support array/slice values");
+  }
+  Expr::Index{base,index}=>{
+   rewrite_expr(base,fields)?;rewrite_expr(index,fields)?;
+   return fail("async Actor does not support array/string indexing");
+  }
+  Expr::Slice{base,start,end}=>{
+   rewrite_expr(base,fields)?;
+   for bound in start.iter().chain(end){rewrite_expr(bound,fields)?;}
+   return fail("async Actor does not support array/string slicing");
+  }
   other=>other.clone(),
  })
 }
@@ -102,6 +121,7 @@ fn rewrite_body(body:&[Statement],fields:&HashSet<String>,depth:usize)->Result<V
    condition:rewrite_expr(condition,fields)?,
    body:rewrite_body(body,fields,depth+1)?,
   },
+  Statement::For{..}=>return fail("for traversal is not supported by async Actor handlers"),
   Statement::Break=>Statement::Break,
   Statement::Continue=>Statement::Continue,
   Statement::Match{scrutinee,arms}=>Statement::Match{
@@ -169,6 +189,7 @@ pub fn generate(
  program:&Program,actor_name:&str,handler_name:&str,
  version:u32,root:&Path
 )->Result<LlvmActorAsync>{
+ if !program.types.is_empty(){return fail("async Actor does not support struct/enum declarations");}
  if version==0{return fail("async Actor schema version must be nonzero");}
  if !valid(actor_name)||!valid(handler_name){
   return fail("async Actor requires ASCII identifiers");

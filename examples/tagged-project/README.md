@@ -20,10 +20,7 @@ ucellc build-project examples/tagged-project app.main tagged-app
 不支持把已编译的独立模块、DLL、热更新 CodeImage、
 跨版本 Actor 状态或 FFI 通过这个约定互操作。
 
-为防止静默 ABI 混用，当前 Tagged 项目中的所有函数都必须
-同步、非泛型，并且有浅层 Tagged 返回类型；
-输入参数可以是标量或浅层 Tagged 类型。否则在链接阶段报错。
-复杂嵌套 Sum/模式匹配/所有权/析构留待后续完成。
+2026-11-12 源码扩展：同步静态项目已允许混合具体类型函数、scalar 泛型及更丰富的类型。含用户聚合、String、Vec 或递归 Sum 的项目由共享路由进入递归 Typed MIR/LLVM；本例的浅层 Tagged 路径仍保留。新类型示例见 `examples/owned-project/`，本批未执行运行验收。
 
 源码及测试已经提交，未运行 Rust 编译、LLVM 校验、clang
 或跨平台测试。

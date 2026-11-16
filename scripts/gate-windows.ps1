@@ -6,7 +6,7 @@ param(
 # green run means the push gate is green too.
 # Usage:
 #   ./scripts/gate-windows.ps1                 # rust + clippy + all native
-#   ./scripts/gate-windows.ps1 -SkipNative     # rust + clippy only
+#   ./scripts/gate-windows.ps1 -SkipNative     # rust + clippy + dynamic execution
 $ErrorActionPreference = 'Stop'
 $previousClang = $env:UCELL_CLANG
 Push-Location (Split-Path -Parent $PSScriptRoot)
@@ -31,9 +31,10 @@ try {
     Step 'cargo clippy -D warnings' {
         cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
     }
+    Step 'dynamic language and Actor execution' { ./scripts/dynamic-checks-windows.ps1 }
     if (-not $SkipNative) {
         Step 'actor-counter demo' { cargo run -q -p actor-counter }
-        Step 'compiler-native (IR + 50 native executions)' { ./scripts/compiler-native-windows.ps1 }
+        Step 'compiler-native (IR + O0/O2 executions)' { ./scripts/compiler-native-windows.ps1 }
         Step 'stdout content checks' { ./scripts/stdout-checks-windows.ps1 }
         Step 'cer native upgrade' { ./scripts/cer-native-spike-windows.ps1 }
         Step 'vm native upgrade' { ./scripts/vm-native-upgrade-windows.ps1 }

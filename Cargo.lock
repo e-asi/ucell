@@ -54,6 +54,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 
 [[package]]
+name = "cc"
+version = "1.11.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33ef9e3e8154a45c7a95cff4c1299702106ad94062d7bb85fdc5d3a5afd91d45"
+dependencies = [
+ "find-msvc-tools",
+ "shlex",
+]
+
+[[package]]
 name = "cer-native-upgrade"
 version = "0.0.1"
 dependencies = [
@@ -168,6 +178,7 @@ checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
  "block-buffer",
  "crypto-common",
+ "subtle",
 ]
 
 [[package]]
@@ -199,6 +210,12 @@ name = "fiat-crypto"
 version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
+
+[[package]]
+name = "find-msvc-tools"
+version = "0.1.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
 name = "fs2"
@@ -244,6 +261,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hmac"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
+dependencies = [
+ "digest",
+]
+
+[[package]]
 name = "hot-upgrade-game"
 version = "0.0.1"
 dependencies = [
@@ -251,6 +277,12 @@ dependencies = [
  "ucell-schema",
  "ucell-upgrade",
 ]
+
+[[package]]
+name = "itoa"
+version = "1.0.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "libc"
@@ -269,10 +301,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "memchr"
+version = "2.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
+]
 
 [[package]]
 name = "mio"
@@ -283,7 +339,7 @@ dependencies = [
  "libc",
  "log",
  "wasi",
- "windows-sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -317,6 +373,12 @@ dependencies = [
  "ucell-runtime",
  "ucell-schema",
 ]
+
+[[package]]
+name = "once_cell"
+version = "1.21.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "pkcs8"
@@ -362,12 +424,69 @@ dependencies = [
 ]
 
 [[package]]
+name = "ring"
+version = "0.17.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7"
+dependencies = [
+ "cc",
+ "cfg-if",
+ "getrandom 0.2.17",
+ "libc",
+ "untrusted",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
 name = "rustc_version"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 dependencies = [
  "semver",
+]
+
+[[package]]
+name = "rustls"
+version = "0.23.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+dependencies = [
+ "once_cell",
+ "ring",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "rustls-pemfile"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dce314e5fee3f39953d46bb63bb8a46d40c2f8fb7cc5a3b6cab2bde9721d6e50"
+dependencies = [
+ "rustls-pki-types",
+]
+
+[[package]]
+name = "rustls-pki-types"
+version = "1.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb"
+dependencies = [
+ "zeroize",
+]
+
+[[package]]
+name = "rustls-webpki"
+version = "0.103.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
+dependencies = [
+ "ring",
+ "rustls-pki-types",
+ "untrusted",
 ]
 
 [[package]]
@@ -406,6 +525,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_json"
+version = "1.0.151"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
+]
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -415,6 +547,12 @@ dependencies = [
  "cpufeatures",
  "digest",
 ]
+
+[[package]]
+name = "shlex"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "signature"
@@ -474,7 +612,10 @@ name = "ucell"
 version = "0.0.1"
 dependencies = [
  "ed25519-dalek",
+ "ucell-allocator",
  "ucell-arb",
+ "ucell-distributed",
+ "ucell-eval",
 ]
 
 [[package]]
@@ -503,6 +644,13 @@ dependencies = [
  "ucell-scheduler",
  "ucellc-mir",
  "ucellc-parser",
+]
+
+[[package]]
+name = "ucell-allocator"
+version = "0.0.1"
+dependencies = [
+ "mimalloc",
 ]
 
 [[package]]
@@ -585,12 +733,44 @@ dependencies = [
 name = "ucell-distributed"
 version = "0.0.1"
 dependencies = [
+ "getrandom 0.3.4",
+ "hmac",
+ "mio",
  "sha2",
+ "subtle",
+ "ucell-allocator",
+ "ucell-mailbox",
+ "ucell-runtime",
+ "ucell-wire",
 ]
 
 [[package]]
 name = "ucell-effects-executor"
 version = "0.0.1"
+
+[[package]]
+name = "ucell-eval"
+version = "0.0.1"
+dependencies = [
+ "ed25519-dalek",
+ "ucell-allocator",
+ "ucell-arb",
+ "ucell-code-lifetime",
+ "ucell-distributed",
+ "ucell-mailbox",
+ "ucell-nested-vm",
+ "ucell-runtime",
+ "ucell-wire",
+ "ucellc-actor",
+ "ucellc-async-mir",
+ "ucellc-effects",
+ "ucellc-hir",
+ "ucellc-lexer",
+ "ucellc-mir",
+ "ucellc-ownership",
+ "ucellc-parser",
+ "ucellc-project",
+]
 
 [[package]]
 name = "ucell-inbox"
@@ -607,7 +787,7 @@ version = "0.0.1"
 dependencies = [
  "ucell-code-lifetime",
  "ucell-lifecycle",
- "windows-sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -630,6 +810,9 @@ dependencies = [
 [[package]]
 name = "ucell-mailbox"
 version = "0.0.1"
+dependencies = [
+ "getrandom 0.3.4",
+]
 
 [[package]]
 name = "ucell-memory"
@@ -674,20 +857,25 @@ dependencies = [
 name = "ucell-nested-vm"
 version = "0.0.1"
 dependencies = [
+ "libloading",
  "sha2",
  "ucell-async-vm",
  "ucell-code-lifetime",
  "ucell-coro",
+ "ucell-distributed",
  "ucell-effects-executor",
  "ucell-io",
  "ucell-lifecycle",
  "ucell-loader",
  "ucell-mailbox",
+ "ucell-net",
  "ucell-runtime",
  "ucell-scheduler",
  "ucell-schema",
+ "ucell-value-runtime",
  "ucell-wire",
  "ucellc-actor",
+ "ucellc-async-mir",
  "ucellc-continuation",
  "ucellc-llvm",
  "ucellc-mir",
@@ -708,7 +896,15 @@ dependencies = [
  "ucell-lifecycle",
  "ucell-runtime",
  "ucell-schema",
+ "ucell-tls",
  "ucell-wire",
+]
+
+[[package]]
+name = "ucell-noded"
+version = "0.0.1"
+dependencies = [
+ "ucell-distributed",
 ]
 
 [[package]]
@@ -798,12 +994,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "ucell-tls"
+version = "0.0.1"
+dependencies = [
+ "rustls",
+ "rustls-pemfile",
+ "webpki-roots",
+]
+
+[[package]]
 name = "ucell-upgrade"
 version = "0.0.1"
 dependencies = [
  "ucell-code-lifetime",
  "ucell-runtime",
  "ucell-schema",
+]
+
+[[package]]
+name = "ucell-value-runtime"
+version = "0.0.1"
+dependencies = [
+ "ucellc-mir",
+ "ucellc-parser",
 ]
 
 [[package]]
@@ -817,6 +1030,8 @@ dependencies = [
  "ucell-release",
  "ucell-runtime",
  "ucell-schema",
+ "ucellc-actor",
+ "ucellc-async-mir",
  "ucellc-mir",
  "ucellc-parser",
 ]
@@ -834,6 +1049,8 @@ name = "ucellc"
 version = "0.0.1"
 dependencies = [
  "ed25519-dalek",
+ "ucell-eval",
+ "ucell-nested-vm",
  "ucellc-actor",
  "ucellc-async-llvm",
  "ucellc-async-mir",
@@ -858,9 +1075,13 @@ dependencies = [
  "sha2",
  "ucell-schema",
  "ucell-wire",
+ "ucellc-async-mir",
+ "ucellc-effects",
+ "ucellc-hir",
  "ucellc-llvm",
  "ucellc-mir",
  "ucellc-native-async",
+ "ucellc-ownership",
  "ucellc-parser",
 ]
 
@@ -879,6 +1100,10 @@ version = "0.0.1"
 dependencies = [
  "sha2",
  "ucellc-continuation",
+ "ucellc-effects",
+ "ucellc-hir",
+ "ucellc-mir",
+ "ucellc-ownership",
  "ucellc-parser",
 ]
 
@@ -930,6 +1155,7 @@ dependencies = [
 name = "ucellc-mir"
 version = "0.0.1"
 dependencies = [
+ "serde_json",
  "ucellc-parser",
 ]
 
@@ -949,6 +1175,7 @@ dependencies = [
 name = "ucellc-ownership"
 version = "0.0.1"
 dependencies = [
+ "ucellc-hir",
  "ucellc-parser",
 ]
 
@@ -974,6 +1201,7 @@ dependencies = [
 name = "ucellc-project"
 version = "0.0.1"
 dependencies = [
+ "ucellc-async-mir",
  "ucellc-llvm",
  "ucellc-parser",
 ]
@@ -983,6 +1211,12 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "untrusted"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "version_check"
@@ -1003,6 +1237,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
 dependencies = [
  "wit-bindgen",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]
@@ -1035,12 +1278,85 @@ checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
 name = "windows-sys"
+version = "0.52.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
+dependencies = [
+ "windows-targets",
+]
+
+[[package]]
+name = "windows-sys"
 version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link",
 ]
+
+[[package]]
+name = "windows-targets"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b724f72796e036ab90c1021d4780d4d3d648aca59e491e6b98e725b84e99973"
+dependencies = [
+ "windows_aarch64_gnullvm",
+ "windows_aarch64_msvc",
+ "windows_i686_gnu",
+ "windows_i686_gnullvm",
+ "windows_i686_msvc",
+ "windows_x86_64_gnu",
+ "windows_x86_64_gnullvm",
+ "windows_x86_64_msvc",
+]
+
+[[package]]
+name = "windows_aarch64_gnullvm"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a4622180e7a0ec044bb555404c800bc9fd9ec262ec147edd5989ccd0c02cd3"
+
+[[package]]
+name = "windows_aarch64_msvc"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09ec2a7bb152e2252b53fa7803150007879548bc709c039df7627cabbd05d469"
+
+[[package]]
+name = "windows_i686_gnu"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e9b5ad5ab802e97eb8e295ac6720e509ee4c243f69d781394014ebfe8bbfa0b"
+
+[[package]]
+name = "windows_i686_gnullvm"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0eee52d38c090b3caa76c563b86c3a4bd71ef1a819287c19d586d7334ae8ed66"
+
+[[package]]
+name = "windows_i686_msvc"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "240948bc05c5e7c6dabba28bf89d89ffce3e303022809e73deaefe4f6ec56c66"
+
+[[package]]
+name = "windows_x86_64_gnu"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "147a5c80aabfbf0c7d901cb5895d1de30ef2907eb21fbbab29ca94c5b08b1a78"
+
+[[package]]
+name = "windows_x86_64_gnullvm"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "24d5b23dc417412679681396f2b49f3de8c1473deb516bd34410872eff51ed0d"
+
+[[package]]
+name = "windows_x86_64_msvc"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "wit-bindgen"
@@ -1053,3 +1369,9 @@ name = "zeroize"
 version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"

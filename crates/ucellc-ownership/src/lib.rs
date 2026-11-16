@@ -3,11 +3,25 @@
 //! this pass MUST NOT be advertised as a Rust-equivalent ownership proof.
 use std::collections::{HashMap,HashSet};
 use std::sync::Arc;
-use ucellc_parser::{Actor,Expr,Function,Item,Parameter,Program,Statement,Type};
+use ucellc_parser::{Actor,Expr,Function,Item,Parameter,Program,Statement,Type,ComprehensionOutput,Qualifier};
+use ucellc_hir::aggregates::AggregateTypes;
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Diagnostic{pub code:&'static str,pub message:String}
-#[derive(Debug,Copy,Clone,PartialEq,Eq)]
-enum Kind{Copy,Owned,Borrow}
+#[derive(Debug,Clone,PartialEq,Eq)]
+enum Kind{Copy,Owned,Borrow,Vector(Box<Kind>),Map(Box<Kind>,Box<Kind>),Bytes,Nominal(String),Option(Box<Kind>),Result(Box<Kind>,Box<Kind>)}
+impl Kind{
+ fn is_owned(&self)->bool{!matches!(self,Self::Copy|Self::Borrow)}
+ fn payload(&self,name:&str,types:&AggregateTypes)->Self{
+  match (self,name){
+   (Self::Copy,_)=>Self::Copy,
+   (Self::Option(value),"Some")|(Self::Result(value,_),"Ok")|
+   (Self::Result(_,value),"Err")=>value.as_ref().clone(),
+   (Self::Nominal(nominal),qualified)=>types.variant_payload(nominal,qualified)
+    .flatten().map(|ty|Scanner::ty(ty,types)).unwrap_or(Self::Owned),
+   _=>Self::Owned,
+  }
+ }
+}
 #[derive(Clone,PartialEq,Eq)]
 struct Binding{
  kind:Kind,moved:bool,
@@ -27,18 +41,33 @@ struct Scanner{
  /// Functions are already specialized by the CLI; only declarations
  /// from this program may supply a Copy result classification.
  returns:Arc<HashMap<String,Kind>>,
+ types:Arc<AggregateTypes>,
+ reserved_mutations:HashSet<String>,
  /// Shared recursive/fixed-point budget. A per-loop cap alone would
  /// permit exponential scans of maliciously nested while loops.
  fuel:usize,
 }
+fn comprehension_any(output:&ComprehensionOutput,qualifiers:&[Qualifier],mut test:impl FnMut(&Expr)->bool)->bool{
+ let head=match output{
+  ComprehensionOutput::List(value)=>test(value),
+  ComprehensionOutput::Map{key,value}=>test(key)||test(value),
+  ComprehensionOutput::Binary(values)=>values.iter().any(&mut test),
+ };
+ head||qualifiers.iter().any(|qualifier|match qualifier{
+  Qualifier::Generate{iterable,..}|Qualifier::MapGenerate{iterable,..}|Qualifier::BinaryGenerate{iterable,..}=>test(iterable),
+  Qualifier::Filter(condition)=>test(condition),
+ })
+}
 impl Scanner{
  fn new()->Self{Self{
   bindings:HashMap::new(),errors:Vec::new(),loops:Vec::new(),
-  returns:Arc::new(HashMap::new()),fuel:100_000
+  returns:Arc::new(HashMap::new()),types:Arc::new(AggregateTypes::default()),
+  reserved_mutations:HashSet::new(),fuel:100_000
  }}
- fn with_returns(returns:&Arc<HashMap<String,Kind>>)->Self{
+ fn with_returns(returns:&Arc<HashMap<String,Kind>>,types:&Arc<AggregateTypes>)->Self{
   let mut scanner=Self::new();
   scanner.returns=Arc::clone(returns);
+  scanner.types=Arc::clone(types);
   scanner
  }
  fn diagnose(&mut self,code:&'static str,message:impl Into<String>){
@@ -49,17 +78,30 @@ impl Scanner{
    self.errors.push(Diagnostic{code,message});
   }
  }
- fn ty(ty:&Type)->Kind{
+ fn ty(ty:&Type,types:&AggregateTypes)->Kind{
   match ty.name.as_str(){
    "bool"|"i8"|"i16"|"i32"|"i64"|"u8"|"u16"|"u32"|"u64"|
    "f32"|"f64" if ty.arguments.is_empty()=>Kind::Copy,
    // Tagged sum values may be copied only when ALL possible
    // payloads are Copy. In particular, Result<i64,String> is Owned
    // because a failing branch can carry an owned String.
-   "Option" if ty.arguments.len()==1&&
-    Self::ty(&ty.arguments[0])==Kind::Copy=>Kind::Copy,
-   "Result" if ty.arguments.len()==2&&
-    ty.arguments.iter().all(|arg|Self::ty(arg)==Kind::Copy)=>Kind::Copy,
+   "Option" if ty.arguments.len()==1=>{
+    let inner=Self::ty(&ty.arguments[0],types);
+    if inner==Kind::Copy{Kind::Copy}else{Kind::Option(Box::new(inner))}
+   }
+   "Result" if ty.arguments.len()==2=>{
+    let ok=Self::ty(&ty.arguments[0],types);let error=Self::ty(&ty.arguments[1],types);
+    if ok==Kind::Copy&&error==Kind::Copy{Kind::Copy}else{Kind::Result(Box::new(ok),Box::new(error))}
+   }
+   "Vec" if ty.arguments.len()==1&&types.value_layout(&ty.arguments[0])
+    .is_some_and(|layout|layout.size>0&&layout.size<=256)=>
+     Kind::Vector(Box::new(Self::ty(&ty.arguments[0],types))),
+   "Map" if ty.arguments.len()==2&&types.value_layout(ty).is_some()=>
+    Kind::Map(Box::new(Self::ty(&ty.arguments[0],types)),Box::new(Self::ty(&ty.arguments[1],types))),
+   "Binary" if ty.arguments.is_empty()=>Kind::Bytes,
+   "Array"|"Slice" if types.is_copy_type(ty)=>Kind::Copy,
+   name if ty.arguments.is_empty()&&types.is_copy_nominal(name)=>Kind::Copy,
+   name if ty.arguments.is_empty()&&types.is_valid_nominal(name)=>Kind::Nominal(name.to_owned()),
    name if name.starts_with('&')=>Kind::Borrow,
    _=>Kind::Owned,
   }
@@ -67,7 +109,7 @@ impl Scanner{
  fn parameters(&mut self,params:&[Parameter]){
   for parameter in params{
    self.bindings.insert(parameter.name.clone(),
-    Binding{kind:Self::ty(&parameter.ty),moved:false,
+    Binding{kind:Self::ty(&parameter.ty,&self.types),moved:false,
     borrowed_from:Vec::new()});
   }
  }
@@ -80,7 +122,7 @@ impl Scanner{
     fn root(expr:&Expr)->Option<&str>{
      match expr{
       Expr::Variable(name)=>Some(name),
-      Expr::Group(inner)|Expr::Field{base:inner,..}=>root(inner),
+      Expr::Group(inner)|Expr::Field{base:inner,..}|Expr::Index{base:inner,..}=>root(inner),
       _=>None,
      }
     }
@@ -126,8 +168,170 @@ impl Scanner{
  fn borrowed_root(expr:&Expr)->Option<&str>{
   match expr{
    Expr::Variable(name)=>Some(name.as_str()),
-   Expr::Group(inner)|Expr::Field{base:inner,..}=>Self::borrowed_root(inner),
+   Expr::Group(inner)|Expr::Field{base:inner,..}|Expr::Index{base:inner,..}=>Self::borrowed_root(inner),
    _=>None,
+  }
+ }
+ fn assigned_local(expr:&Expr)->Option<&str>{
+  match expr{Expr::Variable(name)=>Some(name),Expr::Group(inner)=>Self::assigned_local(inner),_=>None}
+ }
+ fn nominal_kind(&self,name:&str)->Kind{
+  if self.types.is_copy_nominal(name){Kind::Copy}
+  else if self.types.is_valid_nominal(name){Kind::Nominal(name.to_owned())}
+  else{Kind::Owned}
+ }
+ fn field_kind(&self,base:&Kind,name:&str)->Kind{
+  match base{
+   Kind::Copy=>Kind::Copy,
+   Kind::Nominal(nominal)=>self.types.field_type(nominal,name)
+    .map(|ty|Self::ty(ty,&self.types)).unwrap_or(Kind::Owned),
+   _=>Kind::Owned,
+  }
+ }
+ fn inferred_kind(&self,expr:&Expr,locals:&HashMap<String,Kind>)->Kind{
+  match expr{
+   Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::Boolean(_)=>Kind::Copy,
+   Expr::String(_)=>Kind::Owned,Expr::BinaryLiteral(_)=>Kind::Bytes,
+   Expr::Variable(name)=>locals.get(name).cloned().unwrap_or_else(||
+    self.types.constructor(name).map(|variant|self.nominal_kind(variant.enum_name)).unwrap_or(Kind::Owned)),
+   Expr::Group(inner)=>self.inferred_kind(inner,locals),
+   Expr::Record{name,..}=>self.nominal_kind(name),
+   Expr::Field{base,name}=>self.field_kind(&self.inferred_kind(base,locals),name),
+   Expr::Index{base,..}=>match self.inferred_kind(base,locals){
+    Kind::Copy|Kind::Bytes=>Kind::Copy,Kind::Vector(element)=>*element,_=>Kind::Owned,
+   },
+   Expr::Slice{base,..}=>match self.inferred_kind(base,locals){
+    Kind::Copy=>Kind::Copy,Kind::Vector(element)=>Kind::Vector(element),Kind::Bytes=>Kind::Bytes,_=>Kind::Owned,
+   },
+   Expr::Array(values)=>if values.iter().all(|value|self.inferred_kind(value,locals)==Kind::Copy){Kind::Copy}else{Kind::Owned},
+   Expr::MapLiteral(entries)=>entries.first().map(|(key,value)|Kind::Map(
+    Box::new(self.inferred_kind(key,locals)),Box::new(self.inferred_kind(value,locals))
+   )).unwrap_or(Kind::Map(Box::new(Kind::Owned),Box::new(Kind::Owned))),
+   Expr::Comprehension{output,qualifiers}=>self.comprehension_kind(output,qualifiers,locals),
+   Expr::Unary{operator,operand}=>match operator.as_str(){
+    "await"=>self.inferred_kind(operand,locals),
+    "&"=>Kind::Borrow,
+    "try"=>match self.inferred_kind(operand,locals){
+     Kind::Copy=>Kind::Copy,Kind::Option(value)|Kind::Result(value,_)=>*value,_=>Kind::Owned,
+    },_=>Kind::Copy,
+   },
+   Expr::Binary{operator,left,right}=>{
+    if matches!(operator.as_str(),"="|"+="|"-="|"*="|"/="){return self.inferred_kind(left,locals);}
+    if matches!(operator.as_str(),"=="|"!="|"<"|">"|"<="|">="|"&&"|"||")||
+     self.inferred_kind(left,locals)==Kind::Copy&&self.inferred_kind(right,locals)==Kind::Copy{Kind::Copy}else{Kind::Owned}
+   }
+   Expr::Call{callee,arguments}=>{
+    let Expr::Variable(name)=callee.as_ref() else{return Kind::Owned;};
+    if let Some((_,result))=ucellc_parser::value_builtins::signature(name){return Self::ty(&result,&self.types);}
+    if let Some(variant)=self.types.constructor(name){return self.nominal_kind(variant.enum_name);}
+    let first=||arguments.first().map(|value|self.inferred_kind(value,locals)).unwrap_or(Kind::Owned);
+    match name.as_str(){
+     "clone"=>first(),"str_concat"|"str_slice"|"str_clone"|"str_remove_range"=>Kind::Owned,
+     "vec_new"|"vec_with_capacity"=>Kind::Vector(Box::new(Kind::Owned)),
+     "vec_from"=>Kind::Vector(Box::new(Kind::Copy)),"vec_clone"=>first(),
+     "vec_pop"|"vec_remove"=>{
+      let element=match first(){Kind::Vector(element)=>*element,_=>Kind::Owned};
+      if name=="vec_remove"{element}else if element==Kind::Copy{Kind::Copy}else{Kind::Option(Box::new(element))}
+     }
+     "map_new"=>Kind::Map(Box::new(Kind::Owned),Box::new(Kind::Owned)),
+     "map_get"|"map_remove"=>{
+      let value=match first(){Kind::Map(_,value)=>*value,_=>Kind::Owned};
+      if value==Kind::Copy{Kind::Copy}else{Kind::Option(Box::new(value))}
+     }
+     "binary_new"|"binary_concat"|"binary_slice"=>Kind::Bytes,
+     "Some"=>{let value=first();if value==Kind::Copy{Kind::Copy}else{Kind::Option(Box::new(value))}},
+     "Ok"=>Kind::Result(Box::new(first()),Box::new(Kind::Owned)),
+     "Err"=>Kind::Result(Box::new(Kind::Owned),Box::new(first())),
+     "print"|"print_i64"|"print_u64"|"print_bool"|"assert"|"len"|"str_len"|"str_eq"|
+     "str_contains"|"str_starts_with"|"str_ends_with"|"str_find"|"str_is_empty"|
+     "vec_capacity"|"vec_is_empty"|"map_has"|"map_is_empty"|"map_put"|"map_clear"|"binary_push"|"binary_extend"|"binary_clear"|
+     "vec_push"|"vec_insert"|"vec_reserve"|"vec_clear"|"vec_extend"|"vec_truncate"|"vec_reverse"|"vec_swap"|
+     "str_push"|"str_insert"|"str_replace_range"|"str_truncate"|"str_clear"=>Kind::Copy,
+     _=>self.returns.get(name).cloned().unwrap_or(Kind::Owned),
+    }
+   }
+  }
+ }
+ fn qualifier_bindings(&self,qualifier:&Qualifier,source:Kind)->Vec<(String,Kind)>{
+  match qualifier{
+   Qualifier::Generate{name,..}=>vec![(name.clone(),match source{Kind::Copy=>Kind::Copy,Kind::Vector(element)=>*element,_=>Kind::Owned})],
+   Qualifier::MapGenerate{key,value,..}=>{
+    let (key_kind,value_kind)=match source{Kind::Map(key,value)=>(*key,*value),_=>(Kind::Owned,Kind::Owned)};
+    vec![(key.clone(),key_kind),(value.clone(),value_kind)]
+   }
+   Qualifier::BinaryGenerate{name,..}=>vec![(name.clone(),Kind::Copy)],Qualifier::Filter(_)=>Vec::new(),
+  }
+ }
+ fn comprehension_kind(&self,output:&ComprehensionOutput,qualifiers:&[Qualifier],locals:&HashMap<String,Kind>)->Kind{
+  let mut locals=locals.clone();
+  for qualifier in qualifiers{
+   let source=match qualifier{
+    Qualifier::Generate{iterable,..}|Qualifier::MapGenerate{iterable,..}|Qualifier::BinaryGenerate{iterable,..}=>self.inferred_kind(iterable,&locals),
+    Qualifier::Filter(_)=>continue,
+   };
+   for (name,kind) in self.qualifier_bindings(qualifier,source){
+    if name!="_"&&!locals.contains_key(&name){locals.insert(name,kind);}
+   }
+  }
+  match output{
+   ComprehensionOutput::List(value)=>Kind::Vector(Box::new(self.inferred_kind(value,&locals))),
+   ComprehensionOutput::Map{key,value}=>Kind::Map(Box::new(self.inferred_kind(key,&locals)),Box::new(self.inferred_kind(value,&locals))),
+   ComprehensionOutput::Binary(_)=>Kind::Bytes,
+  }
+ }
+ fn scan_comprehension(&mut self,output:&ComprehensionOutput,qualifiers:&[Qualifier],index:usize){
+  if self.fuel==0{self.diagnose("OwnershipAnalysisLimit","comprehension ownership traversal exceeded its safety budget");return;}
+  self.fuel-=1;
+  let Some(qualifier)=qualifiers.get(index) else{
+   match output{
+    ComprehensionOutput::List(value)=>{self.expr(value,true);}
+    ComprehensionOutput::Map{key,value}=>{self.expr(key,false);self.expr(value,true);}
+    ComprehensionOutput::Binary(values)=>for value in values{self.expr(value,true);},
+   }
+   return;
+  };
+  if let Qualifier::Filter(condition)=qualifier{
+   self.expr(condition,false);
+   fn boolean(expr:&Expr)->Option<bool>{match expr{Expr::Boolean(value)=>Some(*value),Expr::Group(inner)=>boolean(inner),_=>None}}
+   match boolean(condition){
+    Some(false)=>{},Some(true)=>self.scan_comprehension(output,qualifiers,index+1),
+    None=>{let skipped=self.bindings.clone();self.scan_comprehension(output,qualifiers,index+1);self.merge(skipped);}
+   }
+   return;
+  }
+  let iterable=match qualifier{
+   Qualifier::Generate{iterable,..}|Qualifier::MapGenerate{iterable,..}|Qualifier::BinaryGenerate{iterable,..}=>iterable,
+   Qualifier::Filter(_)=>unreachable!(),
+  };
+  // This source is evaluated once for each enclosing combination. Its
+  // snapshot owns the iteration lifetime without borrowing the source.
+  let source=self.expr(iterable,false);
+  let initial=self.bindings.clone();let visible=initial.keys().cloned().collect::<HashSet<_>>();
+  let mut fresh=Vec::new();let mut names=visible.clone();
+  for (name,kind) in self.qualifier_bindings(qualifier,source){
+   if name=="_"{continue;}
+   if !names.insert(name.clone()){self.diagnose("DuplicateBinding",format!("comprehension binding shadows existing local {name}"));}
+   else{fresh.push((name,kind));}
+  }
+  let mut header=initial.clone();let mut exit=initial.clone();
+  let max_passes=initial.len().saturating_mul(initial.len().saturating_add(3)).saturating_add(4).min(256);
+  let mut converged=false;
+  for _ in 0..max_passes{
+   self.bindings=header.clone();Self::union(&mut exit,&header);
+   for (name,kind) in &fresh{self.bindings.insert(name.clone(),Binding{kind:kind.clone(),moved:false,borrowed_from:Vec::new()});}
+   self.scan_comprehension(output,qualifiers,index+1);
+   let after=self.bindings.clone();self.warn_escaping_roots(&after,&visible);
+   let mut next=initial.clone();Self::union(&mut next,&after);
+   if next==header{converged=true;break;}header=next;
+  }
+  if !converged{self.diagnose("OwnershipLoopAnalysisLimit","comprehension move/borrow analysis did not converge within its safety budget");}
+  self.bindings=exit;
+ }
+ fn finish_projection(&mut self,place:&Expr,kind:&Kind,consume:bool){
+  if let Some(root)=Self::borrowed_root(place){
+   // A field/index evaluation may itself move the root. Copy reads
+   // still require a live root; Owned extraction moves the whole root.
+   self.expr(&Expr::Variable(root.to_owned()),consume&&kind.is_owned());
   }
  }
  fn live_borrow_of(&self,name:&str)->bool{
@@ -148,6 +352,15 @@ impl Scanner{
    Expr::Binary{left,right,..}=>self.contains_borrow(left)||self.contains_borrow(right),
    Expr::Call{callee,arguments}=>self.contains_borrow(callee)||
     arguments.iter().any(|arg|self.contains_borrow(arg)),
+   Expr::Record{fields,..}=>fields.iter().any(|(_,value)|self.contains_borrow(value)),
+   Expr::Array(values)=>values.iter().any(|value|self.contains_borrow(value)),
+   Expr::MapLiteral(entries)=>entries.iter().any(|(key,value)|self.contains_borrow(key)||self.contains_borrow(value)),
+   Expr::BinaryLiteral(values)=>values.iter().any(|value|self.contains_borrow(value)),
+   Expr::Comprehension{output,qualifiers}=>comprehension_any(output,qualifiers,|value|self.contains_borrow(value)),
+   Expr::Index{base,index}=>self.contains_borrow(base)||self.contains_borrow(index),
+   Expr::Slice{base,start,end}=>self.contains_borrow(base)||
+    start.as_deref().is_some_and(|value|self.contains_borrow(value))||
+    end.as_deref().is_some_and(|value|self.contains_borrow(value)),
    Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::Boolean(_)|Expr::String(_)=>false,
   }
  }
@@ -162,17 +375,120 @@ impl Scanner{
     Self::contains_actor_state(right),
    Expr::Call{callee,arguments}=>Self::contains_actor_state(callee)||
     arguments.iter().any(Self::contains_actor_state),
+   Expr::Record{fields,..}=>fields.iter().any(|(_,value)|Self::contains_actor_state(value)),
+   Expr::Array(values)=>values.iter().any(Self::contains_actor_state),
+   Expr::MapLiteral(entries)=>entries.iter().any(|(key,value)|Self::contains_actor_state(key)||Self::contains_actor_state(value)),
+   Expr::BinaryLiteral(values)=>values.iter().any(Self::contains_actor_state),
+   Expr::Comprehension{output,qualifiers}=>comprehension_any(output,qualifiers,Self::contains_actor_state),
+   Expr::Index{base,index}=>Self::contains_actor_state(base)||Self::contains_actor_state(index),
+   Expr::Slice{base,start,end}=>Self::contains_actor_state(base)||
+    start.as_deref().is_some_and(Self::contains_actor_state)||
+    end.as_deref().is_some_and(Self::contains_actor_state),
    Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::Boolean(_)|Expr::String(_)=>false,
+  }
+ }
+ fn begin_vector_mutation(&mut self,name:&str)->bool{
+  if self.live_borrow_of(name){self.diagnose("AssignWhileBorrowed",
+   format!("cannot mutate {name} while a local reference borrows it"));}
+  let fresh=self.reserved_mutations.insert(name.to_owned());
+  if !fresh{self.diagnose("ConflictingVectorMutation",
+   format!("nested mutation of {name} must be split into separate statements"));}
+  fresh
+ }
+ fn vector_mutation(&mut self,name:&str,arguments:&[Expr])->Kind{
+  let receiver=match arguments.first().and_then(Self::borrowed_root){
+   Some(name) if self.bindings.contains_key(name)=>Some(name.to_owned()),
+   _=>{
+    if name.starts_with("str_"){
+     self.diagnose("StringMutationReceiver","String mutation requires a stable local Variable/Field/Index place");
+    }else if name.starts_with("map_")||name.starts_with("binary_"){
+     self.diagnose("CollectionMutationReceiver","Map/Binary mutation requires a stable local Variable/Field/Index place");
+    }else{
+     self.diagnose("VectorMutationReceiver","Vec mutation requires a stable local Variable/Field/Index place");
+    }
+    None
+   }
+  };
+  let reserved=receiver.as_ref().is_some_and(|name|self.begin_vector_mutation(name));
+  let receiver_kind=arguments.first().map(|first|self.expr(first,false));
+  let map_value=match &receiver_kind{Some(Kind::Map(_,value))=>(**value).clone(),_=>Kind::Owned};
+  let element=match receiver_kind{Some(Kind::Vector(element))=>*element,_=>Kind::Owned};
+  for (index,argument) in arguments.iter().enumerate().skip(1){
+    let readonly=matches!(name,"vec_extend"|"map_put"|"map_remove"|"binary_extend"|"str_push")&&index==1||
+     name=="str_insert"&&index==2||
+    name=="str_replace_range"&&index==3;
+   self.expr(argument,!readonly);
+  }
+  if let Some(name)=receiver{
+   // Argument evaluation may move the receiver or create another live
+   // alias; verify the actual state immediately before the mutation.
+   self.expr(&Expr::Variable(name.clone()),false);
+   if self.live_borrow_of(&name){self.diagnose("AssignWhileBorrowed",
+    format!("cannot mutate {name} while a local reference borrows it"));}
+   if reserved{self.reserved_mutations.remove(&name);}
+  }
+  match name{
+   "map_remove"=>if map_value==Kind::Copy{Kind::Copy}else{Kind::Option(Box::new(map_value))},
+   "vec_pop"=>if element==Kind::Copy{Kind::Copy}else{Kind::Option(Box::new(element))},
+   "vec_remove"=>element,"str_remove_range"=>Kind::Owned,_=>Kind::Copy,
   }
  }
  fn expr(&mut self,expression:&Expr,consume:bool)->Kind{
   match expression{
    Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::Boolean(_)=>Kind::Copy,
    Expr::String(_)=>Kind::Owned,
+   Expr::Array(values)=>{
+    let mut copy=true;
+    for value in values{copy&=self.expr(value,true)==Kind::Copy;}
+    if copy{Kind::Copy}else{Kind::Owned}
+   }
+   Expr::MapLiteral(entries)=>{
+    let mut pair=None;
+    for (key,value) in entries{
+     let key=self.expr(key,false);let value=self.expr(value,true);
+     if pair.is_none(){pair=Some((key,value));}
+    }
+    let (key,value)=pair.unwrap_or((Kind::Owned,Kind::Owned));
+    Kind::Map(Box::new(key),Box::new(value))
+   }
+   Expr::BinaryLiteral(values)=>{
+    for value in values{self.expr(value,true);}
+    Kind::Bytes
+   }
+   Expr::Comprehension{output,qualifiers}=>{
+    let locals=self.bindings.iter().map(|(name,binding)|(name.clone(),binding.kind.clone())).collect();
+    let result=self.comprehension_kind(output,qualifiers,&locals);
+    self.scan_comprehension(output,qualifiers,0);
+    result
+   }
+   Expr::Index{base,index}=>{
+    let kind=self.expr(base,false);
+    self.expr(index,false);
+    let element=match kind{Kind::Copy|Kind::Bytes=>Kind::Copy,Kind::Vector(element)=>*element,_=>Kind::Owned};
+    self.finish_projection(expression,&element,consume);
+    element
+   }
+   Expr::Slice{base,start,end}=>{
+    let kind=self.expr(base,false);
+    if let Some(start)=start{self.expr(start,false);}
+    if let Some(end)=end{self.expr(end,false);}
+    // Array slices are owned Copy snapshots. String slices own their
+    // new String and never retain a borrow of the source buffer.
+    match kind{Kind::Copy=>Kind::Copy,Kind::Vector(element)=>Kind::Vector(element),Kind::Bytes=>Kind::Bytes,_=>Kind::Owned}
+   }
+   Expr::Record{name,fields}=>{
+    // Consume every initializer, including invalid/unknown fields. HIR
+    // checks their types; only a fully checked declaration supplies Copy.
+    for (_,value) in fields{self.expr(value,true);}
+    self.nominal_kind(name)
+   }
    Expr::Variable(name)=>{
+    if let Some(variant)=self.types.constructor(name).filter(|variant|variant.payload.is_none()){
+     return self.nominal_kind(variant.enum_name);
+    }
     if consume&&self.bindings.get(name).is_some_and(|binding|
-      binding.kind==Kind::Owned&&!binding.moved)&&
-      self.live_borrow_of(name){
+      binding.kind.is_owned()&&!binding.moved)&&
+      (self.live_borrow_of(name)||self.reserved_mutations.contains(name)){
      self.diagnose("MoveWhileBorrowed",
       format!("cannot move {name} while a live local reference borrows it"));
     }
@@ -184,13 +500,15 @@ impl Scanner{
      self.diagnose("UseAfterMove",format!("use of moved value: {name}"));
      return Kind::Owned;
     }
-    let kind=binding.kind;
-    if consume&&kind==Kind::Owned{binding.moved=true;}
+    let kind=binding.kind.clone();
+    if consume&&kind.is_owned(){binding.moved=true;}
     kind
    }
-   Expr::Field{base,..}=>{
-    // Field-level move/borrow analysis remains a typed MIR task.
-    self.expr(base,false);Kind::Owned
+   Expr::Field{base,name}=>{
+    let parent=self.expr(base,false);
+    let kind=self.field_kind(&parent,name);
+    self.finish_projection(expression,&kind,consume);
+    kind
    }
    Expr::Group(inner)=>self.expr(inner,consume),
    Expr::Unary{operator,operand}=>{
@@ -222,36 +540,91 @@ impl Scanner{
        self.diagnose("ActorStateAcrossSuspend",
         "Actor state must be read into canonical owned values before await");
       }
-      self.expr(operand,true);Kind::Owned
+      // Await produces the callee's declared result. Preserve its complete
+      // kind: scalars remain Copy, containers retain their element kinds,
+      // and undeclared calls still conservatively produce Owned values.
+      self.expr(operand,true)
      }
+     "try"=>match self.expr(operand,true){
+      Kind::Copy=>Kind::Copy,Kind::Option(value)|Kind::Result(value,_)=>*value,_=>Kind::Owned,
+     },
      _=>{self.expr(operand,false);Kind::Copy}
     }
    }
    Expr::Call{callee,arguments}=>{
+    if let Expr::Variable(name)=callee.as_ref(){
+     if matches!(name.as_str(),"vec_push"|"vec_insert"|"vec_reserve"|"vec_clear"|"vec_pop"|"vec_remove"|
+      "vec_extend"|"vec_truncate"|"vec_reverse"|"vec_swap"|
+      "str_push"|"str_insert"|"str_remove_range"|"str_replace_range"|"str_truncate"|"str_clear"|
+      "map_put"|"map_remove"|"map_clear"|"binary_push"|"binary_extend"|"binary_clear"){
+      return self.vector_mutation(name,arguments);
+     }
+    }
     let unsafe_send=matches!(callee.as_ref(),
      Expr::Variable(name) if name=="send"||name=="spawn");
+    let readonly=matches!(callee.as_ref(),Expr::Variable(name) if ucellc_parser::value_builtins::signature(name).is_some()||matches!(name.as_str(),
+     "print"|"print_i64"|"print_u64"|"print_bool"|"assert"|
+     "len"|"str_len"|"str_eq"|"str_concat"|"str_slice"|"str_clone"|
+     "vec_clone"|"vec_capacity"|"vec_from"|"vec_is_empty"|"clone"|
+     "map_get"|"map_has"|"map_is_empty"|"binary_concat"|"binary_slice"|
+     "str_contains"|"str_starts_with"|"str_ends_with"|"str_find"|"str_is_empty"));
     if !matches!(callee.as_ref(),Expr::Variable(_)){self.expr(callee,false);}
+    let mut kinds=Vec::new();
     for argument in arguments{
-     let kind=self.expr(argument,true);
+     let kind=self.expr(argument,!readonly);
      if unsafe_send&&kind==Kind::Borrow{
       self.diagnose("NotSend","borrowed references cannot cross an Actor boundary");
      }
+     kinds.push(kind);
     }
     if let Expr::Variable(name)=callee.as_ref(){
+     if let Some(variant)=self.types.constructor(name){
+      if arguments.len()==usize::from(variant.payload.is_some()){
+       return self.nominal_kind(variant.enum_name);
+      }
+      return Kind::Owned;
+     }
      // Unknown calls remain Owned (never assume external/native/FFI
      // output is trivially Copy). Builtins return unit, whereas
      // user-declared functions carry their explicit concrete result.
-     if matches!(name.as_str(),"print"|"assert"){return Kind::Copy;}
-     if let Some(kind)=self.returns.get(name){return *kind;}
+     if matches!(name.as_str(),"str_concat"|"str_slice"|"str_clone"){return Kind::Owned;}
+     if name=="map_new"{return Kind::Map(Box::new(Kind::Owned),Box::new(Kind::Owned));}
+     if matches!(name.as_str(),"binary_new"|"binary_concat"|"binary_slice"){return Kind::Bytes;}
+     if name=="map_get"{
+      let value=match kinds.into_iter().next(){Some(Kind::Map(_,value))=>*value,_=>Kind::Owned};
+      return if value==Kind::Copy{Kind::Copy}else{Kind::Option(Box::new(value))};
+     }
+     if name=="clone"{return kinds.into_iter().next().unwrap_or(Kind::Owned);}
+     if name=="vec_clone"{
+      return kinds.into_iter().next().filter(|kind|matches!(kind,Kind::Vector(_)))
+       .unwrap_or(Kind::Vector(Box::new(Kind::Owned)));
+     }
+     if name=="vec_from"{return Kind::Vector(Box::new(Kind::Copy));}
+     if matches!(name.as_str(),"vec_new"|"vec_with_capacity"){return Kind::Vector(Box::new(Kind::Owned));}
+     if name=="Some"&&kinds.len()==1{
+      let value=kinds.remove(0);return if value==Kind::Copy{Kind::Copy}else{Kind::Option(Box::new(value))};
+     }
+     if matches!(name.as_str(),"Ok"|"Err")&&kinds.len()==1{
+      let value=kinds.remove(0);
+      return if name=="Ok"{Kind::Result(Box::new(value),Box::new(Kind::Owned))}
+       else{Kind::Result(Box::new(Kind::Owned),Box::new(value))};
+     }
+     if let Some((_,result))=ucellc_parser::value_builtins::signature(name){return Self::ty(&result,&self.types);}
+     if readonly{return Kind::Copy;}
+     if let Some(kind)=self.returns.get(name){return kind.clone();}
     }
     Kind::Owned
    }
    Expr::Binary{operator,left,right}=>{
     if matches!(operator.as_str(),"="|"+="|"-="|"*="|"/="){
+     let vector_root=if Self::assigned_local(left).is_none(){
+      Self::borrowed_root(left).filter(|name|self.bindings.contains_key(*name)).map(str::to_owned)
+     }else{None};
+     let reserved=vector_root.as_ref().is_some_and(|name|self.begin_vector_mutation(name));
      let roots=self.borrow_roots(right);
      let rhs=self.expr(right,true);
-     if let Expr::Variable(name)=left.as_ref(){
-      if self.live_borrow_of(name){
+     if let Some(name)=Self::assigned_local(left){
+      if self.live_borrow_of(name)||self.reserved_mutations.contains(name){
        self.diagnose("AssignWhileBorrowed",
         format!("cannot reassign {name} while a local reference borrows it"));
       }
@@ -260,14 +633,30 @@ impl Scanner{
         self.diagnose("UseAfterMove",
          format!("compound assignment to moved value {name}"));
        }else{
-        existing.kind=rhs;
+        // Contextual constructors do not always expose the complete
+        // declared shape (e.g. None or vec_new). Reinitialization keeps
+        // nominal/element metadata while clearing only the moved bit.
+        if rhs==Kind::Borrow||!matches!(existing.kind,
+         Kind::Option(_)|Kind::Result(_,_)|Kind::Vector(_)|Kind::Map(_,_)|Kind::Nominal(_)){
+         existing.kind=rhs.clone();
+        }
         existing.moved=false;
         existing.borrowed_from=if rhs==Kind::Borrow{
          roots
         }else{Vec::new()};
        }
       }
-     }else{self.expr(left,false);}
+     }else{
+      if let Some(root)=Self::borrowed_root(left){
+       if self.live_borrow_of(root){self.diagnose("AssignWhileBorrowed",
+        format!("cannot mutate {root} while a local reference borrows it"));}
+      }
+      self.expr(left,false);
+     }
+     if let Some(name)=vector_root{
+      self.expr(&Expr::Variable(name.clone()),false);
+      if reserved{self.reserved_mutations.remove(&name);}
+     }
      return rhs;
     }
     if operator=="&&"||operator=="||"{
@@ -364,14 +753,15 @@ impl Scanner{
    Statement::Let{name,ty,value}=>{
     let roots=self.borrow_roots(value);
     let inferred=self.expr(value,true);
-    let declared=ty.as_ref().map(Self::ty).unwrap_or(inferred);
-    let kind=if inferred==Kind::Borrow{Kind::Borrow}else{declared};
+    let borrowed=inferred==Kind::Borrow;
+    let declared=ty.as_ref().map(|ty|Self::ty(ty,&self.types)).unwrap_or(inferred);
+    let kind=if borrowed{Kind::Borrow}else{declared};
     if self.bindings.contains_key(name){
      self.diagnose("DuplicateBinding",
       format!("shadowing requires an explicit scope: {name}"));
     }
     self.bindings.insert(name.clone(),Binding{
-     kind,moved:false,
+     kind:kind.clone(),moved:false,
      borrowed_from:if kind==Kind::Borrow{roots}else{Vec::new()}
     });
     true
@@ -450,11 +840,63 @@ impl Scanner{
     self.bindings=exit.unwrap_or(initial);
     true // while condition may fail before the first body iteration
    }
+   Statement::For{name,iterable,body}=>{
+    // Read the source exactly once. A Vec/Owned projection is not moved
+    // and does not install a borrow or reserve its root for the body.
+    // Ordinary calls nested in the source still consume their own args.
+    let source=self.expr(iterable,false);
+    let element=match source{
+     Kind::Copy=>Kind::Copy,Kind::Vector(element)=>*element,_=>Kind::Owned,
+    };
+    let initial=self.bindings.clone();
+    let visible=initial.keys().cloned().collect::<HashSet<_>>();
+    let bind_item=name!="_"&&!initial.contains_key(name);
+    if name!="_"&&!bind_item{
+     self.diagnose("DuplicateBinding",format!("for binding shadows existing local {name}"));
+    }
+    let mut header=initial.clone();
+    let mut exit=initial.clone(); // The snapshot can contain zero items.
+    let max_passes=initial.len().saturating_mul(
+     initial.len().saturating_add(3)
+    ).saturating_add(4).min(256);
+    let mut converged=false;
+    for _ in 0..max_passes{
+     self.bindings=header.clone();
+     // Exhaustion is an exit from every reached header. The per-item
+     // binding is fresh each iteration and is excluded from this state.
+     Self::union(&mut exit,&header);
+     self.loops.push(LoopExits{
+      visible:visible.clone(),breaks:Vec::new(),continues:Vec::new(),
+     });
+     if bind_item{
+      self.bindings.insert(name.clone(),Binding{
+       kind:element.clone(),moved:false,borrowed_from:Vec::new(),
+      });
+     }
+     let body_live=self.block(body);
+     let body_exit=self.bindings.clone();
+     if body_live{self.warn_escaping_roots(&body_exit,&visible);}
+     let frame=self.loops.pop().expect("ownership for loop frame balanced");
+     let mut next=initial.clone();
+     if body_live{Self::union(&mut next,&body_exit);}
+     for state in &frame.continues{Self::union(&mut next,state);}
+     for state in &frame.breaks{Self::union(&mut exit,state);}
+     if next==header{converged=true;break;}
+     header=next;
+    }
+    if !converged{
+     self.diagnose("OwnershipLoopAnalysisLimit",
+      "for loop move/borrow analysis did not converge within its safety budget");
+    }
+    // No item binding, nor its moved bit, escapes to the successor.
+    self.bindings=exit;
+    true
+   }
    Statement::Break|Statement::Continue=>{
     let Some(visible)=self.loops.last().map(|frame|frame.visible.clone())
     else{
      self.diagnose("LoopControlOutsideLoop",
-      "break/continue outside while loop");
+      "break/continue outside while or for loop");
      return false;
     };
     let current=self.bindings.clone();
@@ -468,12 +910,21 @@ impl Scanner{
     false
    }
    Statement::Match{scrutinee,arms}=>{
-    self.expr(scrutinee,false);
+    let scrutinee_kind=self.expr(scrutinee,true);
     let initial=self.bindings.clone();
     let mut live:Option<HashMap<String,Binding>>=None;
     for arm in arms{
      self.bindings=initial.clone();
+     if let ucellc_parser::Pattern::Variant{name,binding:Some(binding)}=&arm.pattern{
+      if binding!="_"{
+       self.bindings.insert(binding.clone(),Binding{
+        kind:scrutinee_kind.payload(name,&self.types),
+        moved:false,borrowed_from:Vec::new(),
+       });
+      }
+     }
      if self.block(&arm.body){
+      self.bindings.retain(|name,_|initial.contains_key(name));
       let state=self.bindings.clone();
       if let Some(join)=live.as_mut(){
        Self::union(join,&state);
@@ -501,7 +952,10 @@ impl Scanner{
         if name=="Ok"))&&
       arms.iter().any(|arm|matches!(
        &arm.pattern,ucellc_parser::Pattern::Variant{name,..}
-        if name=="Err")));
+        if name=="Err")))||self.types.enum_patterns_complete(
+       arms.iter().filter_map(|arm|match &arm.pattern{
+        ucellc_parser::Pattern::Variant{name,..}=>Some(name.as_str()),_=>None,
+       }));
     if !exhaustive{
      if let Some(join)=live.as_mut(){
       Self::union(join,&initial);
@@ -515,23 +969,23 @@ impl Scanner{
  }
 
 }
-fn scan_fn(f:&Function,returns:&Arc<HashMap<String,Kind>>)->Vec<Diagnostic>{
- let mut scanner=Scanner::with_returns(returns);
+fn scan_fn(f:&Function,returns:&Arc<HashMap<String,Kind>>,types:&Arc<AggregateTypes>)->Vec<Diagnostic>{
+ let mut scanner=Scanner::with_returns(returns,types);
  scanner.parameters(&f.params);
  scanner.statements(&f.body);
  scanner.errors
 }
-fn scan_actor(actor:&Actor,global:&Arc<HashMap<String,Kind>>)->Vec<Diagnostic>{
+fn scan_actor(actor:&Actor,global:&Arc<HashMap<String,Kind>>,types:&Arc<AggregateTypes>)->Vec<Diagnostic>{
  let mut outputs=global.as_ref().clone();
  for handler in &actor.handlers{
   outputs.insert(handler.name.clone(),handler.output.as_ref()
-   .map(Scanner::ty).unwrap_or(Kind::Copy));
+   .map(|ty|Scanner::ty(ty,types)).unwrap_or(Kind::Copy));
  }
  let returns=Arc::new(outputs);
  let mut result=Vec::new();
- for handler in &actor.handlers{result.extend(scan_fn(handler,&returns));}
+ for handler in &actor.handlers{result.extend(scan_fn(handler,&returns,types));}
  for upgrade in &actor.upgrades{
-  let mut scanner=Scanner::with_returns(&returns);
+  let mut scanner=Scanner::with_returns(&returns,types);
   scanner.bindings.insert(upgrade.old_parameter.clone(),Binding{
    kind:Kind::Owned,moved:false,borrowed_from:Vec::new()
   });
@@ -541,19 +995,23 @@ fn scan_actor(actor:&Actor,global:&Arc<HashMap<String,Kind>>)->Vec<Diagnostic>{
  result
 }
 pub fn check(program:&Program)->Vec<Diagnostic>{
+ let (types,type_errors)=AggregateTypes::build(program);
+ let types=Arc::new(types);
  let mut returns=HashMap::new();
  for item in &program.items{
   if let Item::Function(function)=item{
    returns.insert(function.name.clone(),
-    function.output.as_ref().map(Scanner::ty).unwrap_or(Kind::Copy));
+    function.output.as_ref().map(|ty|Scanner::ty(ty,&types)).unwrap_or(Kind::Copy));
   }
  }
  let returns=Arc::new(returns);
- let mut result=Vec::new();
+ let mut result=type_errors.into_iter().map(|error|Diagnostic{
+  code:error.code,message:error.message,
+ }).collect::<Vec<_>>();
  for item in &program.items{
   match item{
-   Item::Function(function)=>result.extend(scan_fn(function,&returns)),
-   Item::Actor(actor)=>result.extend(scan_actor(actor,&returns)),
+   Item::Function(function)=>result.extend(scan_fn(function,&returns,&types)),
+   Item::Actor(actor)=>result.extend(scan_actor(actor,&returns,&types)),
   }
  }
  result
@@ -562,6 +1020,158 @@ pub fn check(program:&Program)->Vec<Diagnostic>{
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn string_intrinsics_and_comparisons_read_without_moving_the_source(){
+  let source=r#"
+   fn f()->String{
+    let text:String="你好";
+    print(text);print(text);
+    let n=len(text);let a=n;let b=n;
+    let n2=str_len(text);let c=n2;let d=n2;
+    let equal=str_eq(text,text);let e=equal;let f=equal;
+    let compare=text==text;let compare2=text!=text;
+    let joined=str_concat(text,text);
+    let sliced=str_slice(text,0,3);
+    let ranged=text[..3];
+    print(text);print(joined);print(joined);print(sliced);print(ranged);
+    return ranged;
+   }
+  "#;
+  let program=parse(source).unwrap();
+  assert!(ucellc_hir::check(&program).is_empty());
+  let errors=check(&program);
+  assert!(errors.is_empty(),"{errors:?}");
+ }
+ #[test]
+ fn readonly_string_uses_still_reject_previously_moved_values(){
+  for use_site in ["print(text);","len(text);","str_len(text);","str_eq(text,\"x\");",
+   "str_concat(text,\"x\");","str_slice(text,0,1);","text[..];","text==\"x\";","text!=\"x\";"]{
+   let source=format!("fn f(){{let text:String=\"x\";let moved=text;{use_site}}}");
+   let errors=check(&parse(&source).unwrap());
+   assert!(errors.iter().any(|e|e.code=="UseAfterMove"),"{source}: {errors:?}");
+  }
+ }
+ #[test]
+ fn string_concat_and_slice_results_are_owned_and_normal_calls_consume_them(){
+  for expression in ["str_concat(text,\"x\")","str_slice(text,0,1)","text[..1]"]{
+   let source=format!("fn f(){{let text:String=\"x\";let value={expression};let first=value;let second=value;}}");
+   assert!(check(&parse(&source).unwrap()).iter().any(|e|e.code=="UseAfterMove"),"{source}");
+  }
+  let program=parse(r#"fn consume(value:String){} fn f(){let text:String="x";consume(text);print(text);}"#).unwrap();
+  assert!(check(&program).iter().any(|e|e.code=="UseAfterMove"));
+ }
+ #[test]
+ fn arrays_and_snapshot_slices_are_copy_and_indexed_updates_scan_all_children(){
+  let source=r#"
+   struct P{x:i64}
+   fn f(){
+    let values=[P{x:1},P{x:2}];
+    let first=values;let second=values;
+    let snapshot=values[..];
+    let a=snapshot;let b=snapshot;
+    snapshot[0].x+=1;values[1].x=3;
+    let item=snapshot[0];let c=item;let d=item;
+    let count=len(snapshot);let e=count;let f=count;
+   }
+  "#;
+  let program=parse(source).unwrap();
+  assert!(ucellc_hir::check(&program).is_empty());
+  let errors=check(&program);
+  assert!(errors.is_empty(),"{errors:?}");
+  for use_site in ["let invalid=[text];","let invalid=values[consume(text)];",
+   "let invalid=values[consume(text)..];","values[consume(text)]=1;"]{
+   let source=format!("fn consume(value:String)->i64{{return 0;}}fn f(){{let values=[1,2];let text:String=\"x\";{use_site}print(text);}}");
+   assert!(check(&parse(&source).unwrap()).iter().any(|e|e.code=="UseAfterMove"),"{source}");
+  }
+ }
+ #[test]
+ fn new_expression_children_keep_borrow_and_actor_state_provenance(){
+  for operand in ["write([&text])","write(values[read(&text)])", "write(values[read(&text)..])"]{
+   let source=format!("async fn f(){{let values=[1,2];let text:String=\"x\";await {operand};}}");
+   assert!(check(&parse(&source).unwrap()).iter().any(|e|e.code=="BorrowIntoAwait"),"{source}");
+  }
+  let actor=parse("async fn f(){await write([state.count]);}").unwrap();
+  assert!(check(&actor).iter().any(|e|e.code=="ActorStateAcrossSuspend"));
+  let borrowed=parse("fn f(){let values=[1,2];let reference=&values[0];values[0]=3;}").unwrap();
+  assert!(check(&borrowed).iter().any(|e|e.code=="AssignWhileBorrowed"));
+ }
+ #[test]
+ fn validated_inline_aggregates_copy_through_fields_calls_sums_and_patterns(){
+  let source=r#"
+   struct Point{x:i64,enabled:bool}
+   struct Packet{point:Point,value:Option<Result<u64,bool>>}
+   enum Choice{Empty,Value(Packet)}
+   fn identity(value:Choice)->Choice{return value;}
+   fn run(){
+    let point=Point{x:1,enabled:true};
+    let other=point;
+    let again=point;
+    let n=point.x;
+    let n2=n;
+    let n3=n;
+    let packet=Packet{point:point,value:Some(Ok(7))};
+    let copy=packet;
+    let again_packet=packet;
+    let selected=identity(Choice::Value(packet));
+    let selected_copy=selected;
+    let selected_again=selected;
+    match selected{
+     Choice::Empty=>{},
+     Choice::Value(value)=>{
+      let local=value;
+      let first=local;
+      let second=local;
+     }
+    }
+   }
+  "#;
+  let program=parse(source).unwrap();
+  assert!(ucellc_hir::check(&program).is_empty());
+  let errors=check(&program);
+  assert!(errors.is_empty(),"{errors:?}");
+ }
+ #[test]
+ fn owned_aggregate_definitions_never_grant_copy_to_owned_values(){
+  let program=parse(r#"
+   struct Bad{text:String}
+   fn f(value:Bad){let first=value;let second=value;}
+  "#).unwrap();
+  let errors=check(&program);
+  assert!(ucellc_hir::check(&program).is_empty());
+  assert!(errors.iter().any(|e|e.code=="UseAfterMove"),"{errors:?}");
+  for declaration in ["struct Bad{x:Missing}","struct Bad{x:Bad}",
+    "enum Bad{Owned(Option<String>)}"]{
+   let source=format!("{declaration} fn f(value:Bad){{let first=value;let second=value;}}");
+   assert!(check(&parse(&source).unwrap()).iter().any(|e|e.code=="UseAfterMove"));
+  }
+ }
+ #[test]
+ fn record_scanning_consumes_all_owned_initializers_and_keeps_string_move_rules(){
+  for source in [
+   r#"struct Bad{first:String,second:String} fn f(){let text:String="x";let bad=Bad{first:text,second:text};}"#,
+   r#"struct Good{value:i64} fn f(){let text:String="x";let bad=Good{unknown:text};let again=text;}"#,
+   r#"struct Good{value:i64} fn f(){let good=Good{value:1};let text:String="x";let first=text;let second=text;}"#,
+  ]{
+   let errors=check(&parse(source).unwrap());
+   assert!(errors.iter().any(|e|e.code=="UseAfterMove"),"{source}: {errors:?}");
+  }
+ }
+ #[test]
+ fn enum_pattern_copy_bindings_do_not_escape_their_arm(){
+  let program=parse(r#"
+   enum Choice{Empty,Value(i64)}
+   fn f(c:Choice){
+    match c{Choice::Value(n)=>{let a=n;let b=a;let d=a;},Choice::Empty=>{}}
+    let text:String="x";
+    let n=text;
+    let moved=n;
+    let again=n;
+   }
+  "#).unwrap();
+  let errors=check(&program);
+  assert!(!errors.iter().any(|e|e.code=="DuplicateBinding"),"{errors:?}");
+  assert!(errors.iter().any(|e|e.code=="UseAfterMove"),"{errors:?}");
+ }
  #[test]
  fn nested_ownership_analysis_budget_fails_closed(){
   let ast=parse(r#"
@@ -927,17 +1537,19 @@ mod tests{
  }
  #[test]
  fn break_and_continue_moves_propagate_to_loop_successor(){
+  // print is read-only; an ordinary call still consumes a String.
   for source in [
-   r#"fn main(){let value:String="hello";while true{print(value);break;}print(value);}"#,
-   r#"fn main(){let value:String="hello";while true{print(value);continue;}print(value);}"#,
+   r#"fn main(){let value:String="hello";while true{consume(value);break;}print(value);}"#,
+   r#"fn main(){let value:String="hello";while true{consume(value);continue;}print(value);}"#,
    r#"fn main(flag:bool){let value:String="hello";while true{
-       if flag{print(value);break;}else{continue;}
+       if flag{consume(value);break;}else{continue;}
       }print(value);}"#,
    r#"fn main(){let value:String="hello";while true{
-       while true{print(value);break;}break;
+       while true{consume(value);break;}break;
       }print(value);}"#,
   ]{
-   assert!(check(&parse(source).unwrap()).iter().any(|d|
+   let source=format!("fn consume(value:String){{}}{source}");
+   assert!(check(&parse(&source).unwrap()).iter().any(|d|
     d.code=="UseAfterMove"),"{source}");
   }
  }
@@ -977,5 +1589,40 @@ mod tests{
  fn borrow_across_await(){
   let ast=parse("async fn main() { let a:String = \"abc\"; let r = &a; await other(); }").unwrap();
   assert!(check(&ast).iter().any(|error|error.code=="BorrowAcrossSuspend"));
+ }
+ #[test]
+ fn awaited_copy_results_can_be_reused_without_annotations(){
+  let ast=parse(r#"
+   struct Point { value:u64 }
+   async fn get()->Point{return Point{value:1};}
+   async fn option()->Option<u64>{return Some(1);}
+   async fn main(){
+    let point=await get();let copy=point;print_u64(point.value);
+    let result=await option();let second=result;let third=result;
+   }
+  "#).unwrap();
+  assert!(check(&ast).is_empty());
+ }
+ #[test]
+ fn awaited_owned_results_and_arguments_still_move(){
+  for source in [
+   "async fn get()->String{\"x\"} async fn main(){let text=await get();let moved=text;print(text);}",
+   "async fn get()->Result<u64,String>{Ok(1)} async fn main(){let result=await get();let moved=result;let again=result;}",
+   "async fn take(text:String)->u64{1} async fn main(){let text=\"x\";let result=await take(text);print(text);}",
+   "async fn main(){let value=await unknown();let moved=value;let again=value;}",
+  ]{
+   assert!(check(&parse(source).unwrap()).iter().any(|error|error.code=="UseAfterMove"),"{source}");
+  }
+ }
+ #[test]
+ fn awaited_containers_keep_owned_element_kinds_in_loop_analysis(){
+  let ast=parse(r#"
+   async fn get()->Vec<String>{return vec_new();}
+   async fn main(flag:bool){
+    let values=await get();
+    while flag{let item=vec_remove(values,0);let moved=item;print(item);}
+   }
+  "#).unwrap();
+  assert!(check(&ast).iter().any(|error|error.code=="UseAfterMove"));
  }
 }

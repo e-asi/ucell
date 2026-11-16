@@ -5,7 +5,7 @@
 //! SHA-256 is an integrity checksum, NOT authentication or replay
 //! protection. Status codes intentionally reveal no internal errors.
 use sha2::{Digest,Sha256};
-use ucell_schema::{Value,encode as encode_value,decode as decode_value};
+use ucell_schema::{Value,decode as decode_value};
 use super::MAX_FRAME;
 
 const MAGIC:&[u8;8]=b"UCELRESP";
@@ -66,11 +66,11 @@ fn valid(response:&WireResponse)->Result<(),ResponseError>{
 }
 pub fn encode(response:&WireResponse)->Result<Vec<u8>,ResponseError>{
  valid(response)?;
- let payload=encode_value(&response.value)?;
- if payload.len()>MAX_FRAME.saturating_sub(HEADER){
+ let size=ucell_schema::encoded_size(&response.value)?;
+ if size>MAX_FRAME.saturating_sub(HEADER){
   return Err(ResponseError::TooLarge);
  }
- let mut out=Vec::with_capacity(HEADER+payload.len());
+ let mut out=Vec::with_capacity(HEADER+size);
  out.extend_from_slice(MAGIC);
  out.extend_from_slice(&MAJOR.to_le_bytes());
  out.extend_from_slice(&0u16.to_le_bytes());
@@ -79,13 +79,14 @@ pub fn encode(response:&WireResponse)->Result<Vec<u8>,ResponseError>{
  out.extend_from_slice(&response.handler_id.to_le_bytes());
  out.extend_from_slice(&response.request_id.to_le_bytes());
  out.extend_from_slice(&(response.status as u16).to_le_bytes());
- out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+ out.extend_from_slice(&(size as u32).to_le_bytes());
  debug_assert_eq!(out.len(),HEADER_WITHOUT_DIGEST);
+ out.resize(HEADER,0);
+ ucell_schema::append_encoded(&response.value,&mut out)?;
  let mut digest=Sha256::new();
- digest.update(&out);
- digest.update(&payload);
- out.extend_from_slice(&digest.finalize());
- out.extend_from_slice(&payload);
+ digest.update(&out[..HEADER_WITHOUT_DIGEST]);
+ digest.update(&out[HEADER..]);
+ out[HEADER_WITHOUT_DIGEST..HEADER].copy_from_slice(&digest.finalize());
  Ok(out)
 }
 pub fn decode(bytes:&[u8])->Result<WireResponse,ResponseError>{
@@ -123,16 +124,21 @@ pub fn decode(bytes:&[u8])->Result<WireResponse,ResponseError>{
   status,value
  };
  valid(&response)?;
- // Reject payloads that are decodable but not canonical. A mismatch
- // means ambiguous bytes that could defeat request dedup/replay.
- if encode_value(&response.value)?.as_slice()!=&bytes[HEADER..]{
-  return Err(ResponseError::NonCanonical);
- }
+ // decode_value already checks canonical record order, tags and lengths
+ // recursively; metadata and checksum were checked above.
  Ok(response)
 }
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]
+ fn checksummed_noncanonical_response_is_still_rejected(){
+  let payload=[7,2,0,0,0,2,0,0,0,0,1,0,0,0,0];
+  let mut data=encode(&WireResponse{actor_type_id:42,client_schema_version:1,handler_id:1,request_id:9,status:ResponseStatus::Ok,value:Value::Null}).unwrap();
+  data.truncate(HEADER);data[54..58].copy_from_slice(&(payload.len()as u32).to_le_bytes());data.extend_from_slice(&payload);
+  let mut digest=Sha256::new();digest.update(&data[..HEADER_WITHOUT_DIGEST]);digest.update(payload);data[HEADER_WITHOUT_DIGEST..HEADER].copy_from_slice(&digest.finalize());
+  assert_eq!(decode(&data),Err(ResponseError::Schema(ucell_schema::Error::Invalid)));
+ }
  #[test]
  fn successful_wire_response_roundtrips_exact_u128_correlation(){
   let input=WireResponse{

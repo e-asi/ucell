@@ -3,8 +3,8 @@
 //! Registers generation-tagged I/O operations, RPC requests and timers.
 //! Waits retain their original CodeImage without occupying a scheduler
 //! worker. A terminal event schedules the associated task only once.
-//! This is a host scheduling bridge, not native I/O submission or a
-//! complete .cer await lowering path.
+//! This is a host scheduling bridge, not native I/O submission. Owned .cer
+//! Actor integration is provided by scheduled_actor.
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap,HashMap};
 use std::sync::{Arc,Mutex,MutexGuard};
@@ -25,7 +25,7 @@ pub struct WaitTicket(pub u64);
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub enum WaitSource{Io(OpToken),Rpc(u128),Timer(u64)}
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub enum WaitEvent{Io(IoResult),Rpc(Vec<u8>),Timer,Deadline,Cancelled}
+pub enum WaitEvent{Io(IoResult),Rpc(Vec<u8>),Timer,Deadline,Cancelled,Failed(crate::Fault)}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum WaitError{
  InvalidCapacity,Full,Closed,DuplicateSource,UnknownSource,
@@ -37,6 +37,7 @@ pub enum Wake{Scheduled,Deferred}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct WaitStats{
  pub registered:usize,pub pending:usize,pub ready:usize,
+ /// Heap slots for deadlines and clock timers, including stale slots.
  pub deadline_entries:usize,pub closed:bool,
  pub reply_bytes:usize,pub reply_budget:usize,
 }
@@ -50,7 +51,7 @@ enum Phase{Pending,Ready{event:WaitEvent,notified:bool}}
 enum RpcEffectPhase{Unclaimed,Claimed,Submitting}
 struct Registration{
  source:WaitSource,code:Arc<CodeImage>,
- runnable:Arc<dyn Runnable>,deadline:Option<Instant>,phase:Phase,
+ runnable:Arc<dyn Runnable>,deadline:Option<Instant>,timer_at:Option<Instant>,phase:Phase,
  rpc_effect:RpcEffectPhase,
 }
 struct State{
@@ -58,6 +59,7 @@ struct State{
  entries:HashMap<WaitTicket,Registration>,
  sources:HashMap<WaitSource,WaitTicket>,
  deadlines:BinaryHeap<Reverse<(Instant,WaitTicket)>>,
+ timers:BinaryHeap<Reverse<(Instant,WaitTicket)>>,
  reply_bytes:usize,
  closed:bool,
 }
@@ -81,7 +83,7 @@ impl WaitRegistry{
   }
   Ok(Self{scheduler,capacity,reply_budget,state:Mutex::new(State{
    next:1,entries:HashMap::new(),sources:HashMap::new(),
-   deadlines:BinaryHeap::new(),reply_bytes:0,closed:false,
+   deadlines:BinaryHeap::new(),timers:BinaryHeap::new(),reply_bytes:0,closed:false,
   })})
  }
  /// Schedule the initial slice using the SAME scheduler as subsequent
@@ -93,6 +95,12 @@ impl WaitRegistry{
   &self,source:WaitSource,code:Arc<CodeImage>,
   runnable:Arc<dyn Runnable>,deadline:Option<Instant>
  )->Result<WaitTicket,WaitError>{
+  self.register_at(source,code,runnable,deadline,None)
+ }
+ fn register_at(
+  &self,source:WaitSource,code:Arc<CodeImage>,runnable:Arc<dyn Runnable>,
+  deadline:Option<Instant>,timer_at:Option<Instant>
+ )->Result<WaitTicket,WaitError>{
   let mut s=lock(&self.state);
   if s.closed{return Err(WaitError::Closed);}
   if s.sources.contains_key(&source){return Err(WaitError::DuplicateSource);}
@@ -101,10 +109,11 @@ impl WaitRegistry{
   s.next=s.next.checked_add(1).ok_or(WaitError::SequenceExhausted)?;
   s.sources.insert(source,ticket);
   s.entries.insert(ticket,Registration{
-   source,code,runnable,deadline,phase:Phase::Pending,
+   source,code,runnable,deadline,timer_at,phase:Phase::Pending,
    rpc_effect:RpcEffectPhase::Unclaimed,
   });
   if let Some(at)=deadline{s.deadlines.push(Reverse((at,ticket)));}
+  if let Some(at)=timer_at{s.timers.push(Reverse((at,ticket)));}
   if s.deadlines.len()>self.capacity.saturating_mul(4){
    let compacted=s.entries.iter().filter_map(|(ticket,entry)|
     if matches!(&entry.phase,Phase::Pending){
@@ -113,7 +122,31 @@ impl WaitRegistry{
    ).collect();
    s.deadlines=compacted;
   }
+  if s.timers.len()>self.capacity.saturating_mul(4){
+   s.timers=s.entries.iter().filter_map(|(ticket,entry)|
+    if matches!(&entry.phase,Phase::Pending){entry.timer_at.map(|at|Reverse((at,*ticket)))}else{None}
+   ).collect();
+  }
   Ok(ticket)
+ }
+ /// Register a clock-driven timer. A deadline at the same instant wins.
+ pub fn register_timer(
+  &self,id:u64,code:Arc<CodeImage>,runnable:Arc<dyn Runnable>,
+  at:Instant,deadline:Option<Instant>
+ )->Result<WaitTicket,WaitError>{
+  self.register_at(WaitSource::Timer(id),code,runnable,deadline,Some(at))
+ }
+ /// Retire an owner's wait without enqueueing work. Drop code/task pins
+ /// outside the registry lock. Exact tickets cannot affect replacement waits.
+ pub fn discard(&self,ticket:WaitTicket)->bool{
+  let removed={
+   let mut s=lock(&self.state);
+   let Some(entry)=s.entries.remove(&ticket) else{return false;};
+   s.sources.remove(&entry.source);
+   if let Phase::Ready{event:WaitEvent::Rpc(bytes),..}=&entry.phase{s.reply_bytes-=bytes.len();}
+   entry
+  };
+  drop(removed);true
  }
  fn ticket_for(&self,source:WaitSource)->Result<WaitTicket,WaitError>{
   lock(&self.state).sources.get(&source).copied()
@@ -293,6 +326,16 @@ impl WaitRegistry{
  pub fn complete_rpc(&self,id:u128,data:Vec<u8>)->Result<Wake,WaitError>{
   self.try_complete_rpc_owned(id,data).map_err(|(error,_)|error)
  }
+ pub(crate) fn fail_rpc(&self,ticket:WaitTicket,id:u128,fault:crate::Fault)->Result<Wake,WaitError>{
+  {
+   let mut state=lock(&self.state);let entry=state.entries.get_mut(&ticket).ok_or(WaitError::UnknownTicket)?;
+   if entry.source!=WaitSource::Rpc(id){return Err(WaitError::UnknownSource);}
+   if !matches!(&entry.phase,Phase::Pending){return Err(WaitError::AlreadySignalled);}
+   let event=if entry.deadline.is_some_and(|at|Instant::now()>=at){WaitEvent::Deadline}else{WaitEvent::Failed(fault)};
+   entry.phase=Phase::Ready{event,notified:false};
+  }
+  self.schedule(ticket)
+ }
  pub fn fire_timer(&self,id:u64)->Result<Wake,WaitError>{
   self.signal(self.ticket_for(WaitSource::Timer(id))?,WaitEvent::Timer)
  }
@@ -300,6 +343,18 @@ impl WaitRegistry{
  /// Cancelling a registry wait does not release in-flight kernel I/O.
  pub fn cancel(&self,ticket:WaitTicket)->Result<Wake,WaitError>{
   self.signal(ticket,WaitEvent::Cancelled)
+ }
+ /// Host cleanup must preserve an already-elapsed deadline even if the
+ /// periodic clock has not visited its heap slot yet.
+ pub(crate) fn cancel_or_expire(&self,ticket:WaitTicket)->Result<Wake,WaitError>{
+  {
+   let mut state=lock(&self.state);
+   let entry=state.entries.get_mut(&ticket).ok_or(WaitError::UnknownTicket)?;
+   if !matches!(&entry.phase,Phase::Pending){return Err(WaitError::AlreadySignalled);}
+   let event=if entry.deadline.is_some_and(|at|Instant::now()>=at){WaitEvent::Deadline}else{WaitEvent::Cancelled};
+   entry.phase=Phase::Ready{event,notified:false};
+  }
+  self.schedule(ticket)
  }
  pub fn retry_wake(&self,ticket:WaitTicket)->Result<Wake,WaitError>{
   self.schedule(ticket)
@@ -353,7 +408,8 @@ impl WaitRegistry{
       entry.rpc_effect!=RpcEffectPhase::Claimed{
     return false;
    }
-   entry.phase=Phase::Ready{event:WaitEvent::Cancelled,notified:false};
+   let event=if entry.deadline.is_some_and(|at|Instant::now()>=at){WaitEvent::Deadline}else{WaitEvent::Cancelled};
+   entry.phase=Phase::Ready{event,notified:false};
   }
   let _=self.schedule(ticket);
   true
@@ -367,8 +423,9 @@ impl WaitRegistry{
    Some(Registration{phase:Phase::Pending,deadline,..})
     if deadline.is_none_or(|at| Instant::now()<at))
  }
- /// Expire at most limit due registrations in one bounded sweep.
- /// A stale entry from a previously completed wait is ignored.
+ pub(crate) fn deadline(&self,ticket:WaitTicket)->Option<Instant>{lock(&self.state).entries.get(&ticket).and_then(|entry|entry.deadline)}
+ /// Examine at most limit due heap slots in one bounded sweep; return the
+ /// number of waits transitioned. Stale slots count toward the work limit.
  pub fn expire_due(&self,now:Instant,limit:usize)->usize{
   if limit==0{return 0;}
   // Claim deadline winners under the same lock as RPC completion and
@@ -378,13 +435,22 @@ impl WaitRegistry{
   let due={
    let mut s=lock(&self.state);
    let mut ids=Vec::new();
-   while ids.len()<limit{
-    let Some(Reverse((at,ticket)))=s.deadlines.peek().copied() else{break};
+   for _ in 0..limit{
+    let deadline=s.deadlines.peek().map(|Reverse(pair)|*pair);
+    let timer=s.timers.peek().map(|Reverse(pair)|*pair);
+    let (at,ticket,is_deadline)=match (deadline,timer){
+     (Some((at,ticket)),Some((timer_at,_))) if at<=timer_at=>(at,ticket,true),
+     (_,Some((at,ticket)))=>(at,ticket,false),
+     (Some((at,ticket)),None)=>(at,ticket,true),
+     (None,None)=>break,
+    };
     if at>now{break;}
-    s.deadlines.pop();
+    if is_deadline{s.deadlines.pop();}else{s.timers.pop();}
     if let Some(entry)=s.entries.get_mut(&ticket){
-     if entry.deadline==Some(at) && matches!(&entry.phase,Phase::Pending){
-      entry.phase=Phase::Ready{event:WaitEvent::Deadline,notified:false};
+     let expected=if is_deadline{entry.deadline}else{entry.timer_at};
+     if expected==Some(at) && matches!(&entry.phase,Phase::Pending){
+      let event=if is_deadline{WaitEvent::Deadline}else{WaitEvent::Timer};
+      entry.phase=Phase::Ready{event,notified:false};
       ids.push(ticket);
      }
     }
@@ -451,7 +517,7 @@ impl WaitRegistry{
   ).count();
   WaitStats{
    registered:s.entries.len(),pending,ready:s.entries.len()-pending,
-   deadline_entries:s.deadlines.len(),closed:s.closed,
+   deadline_entries:s.deadlines.len()+s.timers.len(),closed:s.closed,
    reply_bytes:s.reply_bytes,reply_budget:self.reply_budget,
   }
  }

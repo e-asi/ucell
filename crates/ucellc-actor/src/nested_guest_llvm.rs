@@ -25,6 +25,13 @@ fn fail<T>(reason:impl Into<String>)->Result<T>{
 }
 fn shape_rust(shape:&ValueShape)->String{
  match shape{
+  ValueShape::Text=>"ValueShape::Text".into(),
+  ValueShape::HeapText=>"ValueShape::HeapText".into(),
+  ValueShape::Vector(child)=>format!("ValueShape::Vector(Box::new({}))",shape_rust(child)),
+  ValueShape::Map(child)=>format!("ValueShape::Map(Box::new({}))",shape_rust(child)),
+  ValueShape::Binary=>"ValueShape::Binary".into(),
+  ValueShape::Array(child,length)=>format!("ValueShape::Array(Box::new({}),{length})",shape_rust(child)),
+  ValueShape::Slice(child)=>format!("ValueShape::Slice(Box::new({}))",shape_rust(child)),
   ValueShape::I64=>"ValueShape::I64".into(),
   ValueShape::U64=>"ValueShape::U64".into(),
   ValueShape::Bool=>"ValueShape::Bool".into(),
@@ -34,6 +41,18 @@ fn shape_rust(shape:&ValueShape)->String{
   ValueShape::Result(ok,err)=>format!(
    "ValueShape::Result(Box::new({}),Box::new({}))",
    shape_rust(ok),shape_rust(err)
+  ),
+  ValueShape::Struct{name,fields}=>format!(
+   "ValueShape::Struct{{name:{name:?}.into(),fields:vec![{}]}}",
+   fields.iter().map(|(name,shape)|format!("({name:?}.into(),{})",shape_rust(shape)))
+    .collect::<Vec<_>>().join(",")
+  ),
+  ValueShape::Enum{name,variants}=>format!(
+   "ValueShape::Enum{{name:{name:?}.into(),variants:vec![{}]}}",
+   variants.iter().map(|(name,shape)|format!("({name:?}.into(),{})",
+    shape.as_ref().map(|shape|format!("Some({})",shape_rust(shape)))
+     .unwrap_or_else(||"None".into())))
+    .collect::<Vec<_>>().join(",")
   ),
  }
 }
@@ -65,6 +84,21 @@ fn check_source_name(name:&str)->Result<()>{
 /// these operations can be enabled with a stronger execution contract.
 fn guard_pure_handler_expr(expr:&Expr)->Result<()>{
  match expr{
+  Expr::MapLiteral(..)|Expr::BinaryLiteral(..)|Expr::Comprehension{..}=>
+   fail("Map/Binary/comprehensions are not supported by the Actor carrier ABI"),
+  Expr::Array(values)=>{
+   for value in values{guard_pure_handler_expr(value)?;}
+   fail("recursive Actor does not support array/slice values")
+  }
+  Expr::Index{base,index}=>{
+   guard_pure_handler_expr(base)?;guard_pure_handler_expr(index)?;
+   fail("recursive Actor does not support array/string indexing")
+  }
+  Expr::Slice{base,start,end}=>{
+   guard_pure_handler_expr(base)?;
+   for bound in start.iter().chain(end){guard_pure_handler_expr(bound)?;}
+   fail("recursive Actor does not support array/string slicing")
+  }
   Expr::Unary{operand,..}=>guard_pure_handler_expr(operand),
   Expr::Binary{left,right,..}=>{
    guard_pure_handler_expr(left)?;
@@ -81,11 +115,30 @@ fn guard_pure_handler_expr(expr:&Expr)->Result<()>{
    Ok(())
   }
   Expr::Group(inner)=>guard_pure_handler_expr(inner),
+  Expr::Record{fields,..}=>{
+   for (_,value) in fields{guard_pure_handler_expr(value)?;}
+   fail("recursive Actor does not support struct/enum values")
+  }
   _=>Ok(())
  }
 }
 fn rewrite_expr(expr:&Expr,fields:&HashMap<String,String>)->Result<Expr>{
  match expr{
+  Expr::MapLiteral(..)|Expr::BinaryLiteral(..)|Expr::Comprehension{..}=>
+   fail("Map/Binary/comprehensions are not supported by the Actor carrier ABI"),
+  Expr::Array(values)=>{
+   for value in values{rewrite_expr(value,fields)?;}
+   fail("recursive Actor does not support array/slice values")
+  }
+  Expr::Index{base,index}=>{
+   rewrite_expr(base,fields)?;rewrite_expr(index,fields)?;
+   fail("recursive Actor does not support array/string indexing")
+  }
+  Expr::Slice{base,start,end}=>{
+   rewrite_expr(base,fields)?;
+   for bound in start.iter().chain(end){rewrite_expr(bound,fields)?;}
+   fail("recursive Actor does not support array/string slicing")
+  }
   Expr::Field{base,name}=>{
    if !matches!(base.as_ref(),Expr::Variable(owner) if owner=="state"){
     return fail("recursive Actor native profile only supports state.field access");
@@ -115,6 +168,10 @@ fn rewrite_expr(expr:&Expr,fields:&HashMap<String,String>)->Result<Expr>{
    arguments:arguments.iter().map(|e|rewrite_expr(e,fields))
     .collect::<Result<Vec<_>>>()?,
   }),
+  Expr::Record{fields:values,..}=>{
+   for (_,value) in values{rewrite_expr(value,fields)?;}
+   fail("recursive Actor does not support struct/enum values")
+  }
   _=>Ok(expr.clone()),
  }
 }
@@ -157,6 +214,7 @@ fn rewrite_body(body:&[Statement],fields:&HashMap<String,String>,
     body:rewrite_body(body,fields,depth+1)?,
    })
   },
+  Statement::For{..}=>fail("for traversal is not supported by recursive Actor handlers"),
   Statement::Match{scrutinee,arms}=>{
    guard_pure_handler_expr(scrutinee)?;
    Ok(Statement::Match{
@@ -212,10 +270,12 @@ fn source_functions(actor:&Actor)->Result<Program>{
  if functions.is_empty(){
   return fail("recursive native Actor requires at least one Handler");
  }
- Ok(Program{module:None,imports:Vec::new(),items:functions})
+ Ok(Program{module:None,imports:Vec::new(),types:Vec::new(),items:functions})
 }
 fn llvm_type(shape:&ValueShape)->Result<String>{
  match shape{
+  ValueShape::Text|ValueShape::HeapText|ValueShape::Vector(_)|ValueShape::Array(_,_)|ValueShape::Slice(_)|ValueShape::Map(_)|ValueShape::Binary=>fail("Actor native ABI does not support array/slice/text/owned values"),
+  ValueShape::Struct{..}|ValueShape::Enum{..}=>fail("Actor native ABI does not support struct/enum values"),
   ValueShape::I64|ValueShape::U64=>Ok("i64".into()),
   ValueShape::Bool=>Ok("i1".into()),
   ValueShape::Option(_)|ValueShape::Result(_,_)=>{
@@ -240,6 +300,8 @@ fn llvm_store_bytes(
  destination:&str,prefix:&str
 )->Result<()>{
  match shape{
+  ValueShape::Text|ValueShape::HeapText|ValueShape::Vector(_)|ValueShape::Array(_,_)|ValueShape::Slice(_)|ValueShape::Map(_)|ValueShape::Binary=>return fail("Actor native ABI does not support array/slice/text/owned values"),
+  ValueShape::Struct{..}|ValueShape::Enum{..}=>return fail("Actor native ABI does not support struct/enum values"),
   ValueShape::Bool=>{
    writeln!(out,"  %{prefix}_bool = zext i1 {source} to i8").unwrap();
    writeln!(out,"  store i8 %{prefix}_bool, ptr {destination}, align 1").unwrap();
@@ -290,6 +352,8 @@ fn llvm_bridge(actor:&str,handler:&str,inputs:&[ValueShape],
   let ty=llvm_type(shape)?;
   let value=format!("%value{i}");
   match shape{
+   ValueShape::Text|ValueShape::HeapText|ValueShape::Vector(_)|ValueShape::Array(_,_)|ValueShape::Slice(_)|ValueShape::Map(_)|ValueShape::Binary=>return fail("Actor native ABI does not support array/slice/text/owned values"),
+   ValueShape::Struct{..}|ValueShape::Enum{..}=>return fail("Actor native ABI does not support struct/enum values"),
    ValueShape::Bool=>{
     writeln!(s,"  %bool{i} = load i8, ptr %in{i}, align 1").unwrap();
     writeln!(s,"  %valid{i} = icmp ule i8 %bool{i}, 1").unwrap();
