@@ -1,16 +1,37 @@
-struct Document{title:String}
-async fn echo<T>(value:T)->T{await std::time::sleep_ms(0);return value;}
-async fn twice<T:Integer>(value:T)->T{await std::time::sleep_ms(0);return value+value;}
-async fn choose<T>(value:Option<T>,fallback:T)->T{
- match value{Some(item)=>{return await echo(item);},None=>{return await echo(fallback);}}
+struct Document { title: String }
+
+fn echo<T>(value: T) -> T {
+    std::time::sleep_ms(0);
+    value
 }
-async fn main()->i64{
- let document=await choose(Some(Document{title:"kept"}),Document{title:"skip"});print(document.title);
- let bytes=await echo(<<1,2>>);let table=await echo(#{1=>2});
- if len(bytes)!=2||len(table)!=1{return -2;}
- let result:Result<Vec<i64>,String>=Ok(vec_from([2,3]));
- match await echo(result){
-  Ok(items)=>{let total=0;for item in items{total+=await echo(item);}return await twice(total);},
-  Err(message)=>{print(message);return -1;}
- }
+
+fn twice<T: Integer>(value: T) -> T {
+    std::time::sleep_ms(0);
+    value + value
+}
+
+fn choose<T>(value: Option<T>, fallback: T) -> T {
+    case value of
+        Some(item) -> echo(item);
+        None -> echo(fallback)
+    end
+}
+
+fn main() -> i64 {
+    document = choose(Some(Document { title: "kept" }), Document { title: "skip" });
+    print(document.title);
+    bytes = echo(<<1, 2>>);
+    table = echo(#{1 => 2});
+    if len(bytes) != 2 orelse len(table) != 1 -> return -2; end
+    result: Result<Vec<i64>, String> = Ok(vec_from([2, 3]));
+    case echo(result) of
+        Ok(items) -> begin
+            total = 0;
+            for item in items {
+                total += echo(item);
+            }
+            twice(total)
+        end;
+        Err(message) -> print(message), -1
+    end
 }

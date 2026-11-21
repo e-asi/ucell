@@ -1,7 +1,7 @@
 module domain.counter;
 
 actor Counter {
-    state { @id(1) total:u64=0 @id(2) last:Option<Json>=None }
-    on @id(1) Add(value:u64,document:Json)->u64 { state.total+=value;state.last=Some(document);return state.total; }
-    on @id(2) Total()->u64 { return state.total; }
+    state { total:u64=0 last:Option<Json>=None }
+    on Add(value:u64,document:Json)->u64 { state.total+=value;state.last=Some(document);return state.total; }
+    on Total()->u64 { return state.total; }
 }

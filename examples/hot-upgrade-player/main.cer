@@ -1,7 +1,6 @@
 module game;
 // Syntax example; Actor codegen/runtime integration is not finished.
-@state_version(1)
-actor Player(id: u64) {
+actor Player(id: u64) version 1 {
     state { gold: i64 = 0 }
     Deposit(amount: i64) -> i64 {
         state.gold += amount;

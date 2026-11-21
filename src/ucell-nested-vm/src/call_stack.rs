@@ -1,0 +1,221 @@
+//! Resumable, closed-world calls shared by Actor and async MIR machines.
+//! Parent SSA frames remain pinned to the same CodeImage across yields.
+use std::collections::HashMap;
+use std::sync::Arc;
+use ucell_code_lifetime::CodeImage;
+use ucellc_mir::nested::{self,Function,Op,Reg,Signature};
+use ucellc_mir::sum_layout::Value;
+use crate::{Completed,Cursor,Fault,Machine,RegisterBudget,MAX_MANAGED_FRAME_BYTES};
+
+pub const MAX_CALL_DEPTH:usize=128;
+pub(crate) struct Parent{
+ function:Arc<Function>,registers:Vec<Option<Value>>,cursor:Cursor,
+ memory:Option<RegisterBudget>,destination:Option<Reg>,
+}
+pub(crate) struct State{
+ functions:Arc<HashMap<String,Arc<Function>>>,parents:Vec<Parent>,bytes:usize,
+}
+/// Immutable, closed-world call metadata. Construction performs validation;
+/// invocation still validates parameters and owns fresh registers/budgets.
+#[derive(Clone)]
+pub(crate) struct Prepared{
+ function:Arc<Function>,functions:Arc<HashMap<String,Arc<Function>>>,needs_calls:bool,
+}
+fn invalid(message:impl Into<String>)->Fault{Fault::InvalidPlan(message.into())}
+impl State{
+ pub(crate) fn trace_shared(&self,domain:u64,roots:&mut crate::shared_resources::Edges){
+  for parent in &self.parents{for(shape,value)in parent.function.kinds.iter().zip(&parent.registers){if let Some(value)=value{crate::shared_resources::trace(shape,value,domain,&mut roots.cells);crate::shared_resources::trace_refs(shape,value,&mut roots.refs);}}}
+ }
+ pub(crate) fn bytes(&self)->usize{self.bytes}
+ pub(crate) fn clear(&mut self){self.parents.clear();self.bytes=0;}
+}
+impl Machine{
+ pub(crate) fn diagnostic_locations(&self)->Vec<(String,usize,usize)>{
+  let mut locations=Vec::new();
+  if let Some(calls)=&self.calls{for parent in calls.parents.iter().skip(calls.parents.len().saturating_sub(63)){locations.push((crate::service_events::clipped(&parent.function.name,512),parent.cursor.block,parent.cursor.next_op));}}
+  locations.push((crate::service_events::clipped(&self.function.name,512),self.cursor.block,self.cursor.next_op));locations
+ }
+ pub(crate) fn trace_shared(&self,domain:u64,roots:&mut crate::shared_resources::Edges){
+  for(shape,value)in self.function.kinds.iter().zip(&self.registers){if let Some(value)=value{crate::shared_resources::trace(shape,value,domain,&mut roots.cells);crate::shared_resources::trace_refs(shape,value,&mut roots.refs);}}
+  if let Some(calls)=&self.calls{calls.trace_shared(domain,roots);}
+ }
+ /// Only continuation bookkeeping is allowed here. Computational operations
+ /// must have a compiled checkpoint; there is no interpreter fallback.
+ pub(crate) fn native_control_step(&mut self)->Result<Option<Completed>,Fault>{
+  if !self.cursor.entered{self.enter()?;return Ok(None);}
+  let function=Arc::clone(&self.function);let block=&function.blocks[self.cursor.block];
+  match block.operations.get(self.cursor.next_op){
+   Some(Op::Call{dest,name,args}) if ucellc_llvm::nested_llvm::checkpoints::host_call(&block.operations[self.cursor.next_op])=>{self.begin_call(name,args,Some(*dest))?;Ok(None)},
+   Some(Op::CallUnit{name,args}) if ucellc_llvm::nested_llvm::checkpoints::host_call(&block.operations[self.cursor.next_op])=>{self.begin_call(name,args,None)?;Ok(None)},
+   Some(_)=>Err(invalid("native computation checkpoint missing; fallback disabled")),
+   None=>self.exit(block.exit.as_ref().ok_or_else(||invalid("native block has no terminator"))?),
+  }
+ }
+ pub(crate) fn native_install(&mut self,registers:&[Reg],values:Vec<Value>,count:usize)->Result<(),Fault>{
+  if registers.len()!=values.len(){return Err(invalid("native checkpoint result count differs"));}
+  for(reg,value)in registers.iter().zip(values){self.write(*reg,value)?;}
+  self.cursor.next_op=self.cursor.next_op.checked_add(count).ok_or_else(||invalid("native cursor overflow"))?;Ok(())
+ }
+ pub(crate) fn live_register_bytes(&self)->Result<usize,Fault>{
+  self.memory.as_ref().map(|memory|memory.live).ok_or_else(||invalid("missing register memory accounting"))
+ }
+ pub(crate) fn register_bytes(&self,reg:Reg)->Result<usize,Fault>{
+  if self.registers.get(reg.0).is_none_or(Option::is_none){return Err(invalid("unavailable budget operand"));}
+  self.memory.as_ref().and_then(|memory|memory.costs.get(reg.0)).copied()
+   .ok_or_else(||invalid("missing register memory accounting"))
+ }
+ pub(crate) fn managed_memory_bytes(&self)->Result<usize,Fault>{
+  let storage=|registers:usize|registers.checked_mul(std::mem::size_of::<Option<Value>>()+std::mem::size_of::<usize>());
+  let mut bytes=self.memory.as_ref().map_or(0,|memory|memory.live)
+   .checked_add(storage(self.registers.len()).ok_or(Fault::MemoryExceeded)?).ok_or(Fault::MemoryExceeded)?;
+  if let Some(calls)=&self.calls{
+   bytes=bytes.checked_add(calls.bytes).ok_or(Fault::MemoryExceeded)?;
+   for parent in &calls.parents{bytes=bytes.checked_add(storage(parent.registers.len()).ok_or(Fault::MemoryExceeded)?).ok_or(Fault::MemoryExceeded)?;}
+  }
+  Ok(bytes)
+ }
+ pub(crate) fn with_functions(
+  code:Arc<CodeImage>,function:Arc<Function>,
+  functions:Arc<HashMap<String,Arc<Function>>>,parameters:&[Value],
+ )->Result<Self,Fault>{
+  Self::with_functions_profile(code,function,functions,parameters,false)
+ }
+ pub(crate) fn with_output_functions(code:Arc<CodeImage>,function:Arc<Function>,functions:Arc<HashMap<String,Arc<Function>>>,parameters:&[Value])->Result<Self,Fault>{
+  Self::with_functions_profile(code,function,functions,parameters,true)
+ }
+ fn with_functions_profile(code:Arc<CodeImage>,function:Arc<Function>,functions:Arc<HashMap<String,Arc<Function>>>,parameters:&[Value],output:bool)->Result<Self,Fault>{
+  let prepared=Self::prepare_functions(function,functions,output)?;
+  Self::with_prepared_functions(code,&prepared,parameters)
+ }
+ pub(crate) fn prepare_functions(function:Arc<Function>,functions:Arc<HashMap<String,Arc<Function>>>,output:bool)->Result<Prepared,Fault>{
+  let _profile=crate::perf::Span::new(crate::perf::Stage::MachineVerify);
+  if functions.is_empty()||functions.len()>1024{return Err(invalid("call program exceeds 1..=1024 functions"));}
+  if functions.get(&function.name).is_none_or(|registered|registered.as_ref()!=function.as_ref()){
+   return Err(invalid("call entry differs from its registered function"));
+  }
+  let reserved=nested::intrinsic_signatures();
+  let mut signatures:HashMap<String,Signature>=if output{reserved.clone()}else{nested::value_intrinsic_signatures()};
+  signatures.extend(functions.iter().map(|(name,function)|(name.clone(),function.signature.clone())));
+  for (name,body) in functions.iter(){
+   if name!=&body.name||reserved.contains_key(name){return Err(invalid("invalid/reserved call function name"));}
+   crate::frame_budget(&body.kinds)?;
+   nested::verify(body,&signatures).map_err(|error|invalid(error.0))?;
+   for operation in body.blocks.iter().flat_map(|block|&block.operations){
+    if let Op::Call{name,..}|Op::CallUnit{name,..}=operation{
+     if output&&ucellc_async_mir::owned::is_print(name)||ucellc_mir::codecs::is_builtin(name){continue;}
+     let callee=functions.get(name).ok_or_else(||invalid(format!("unresolved helper {name}")))?;
+     if callee.recoverable||!callee.captures.is_empty(){
+      return Err(invalid("ordinary helpers cannot invoke an Actor capture entry"));
+     }
+    }
+   }
+  }
+  let needs_calls=function.blocks.iter().flat_map(|block|&block.operations)
+   .any(|operation|matches!(operation,Op::Call{..}|Op::CallUnit{..}));
+  Ok(Prepared{function,functions,needs_calls})
+ }
+ pub(crate) fn with_prepared_functions(code:Arc<CodeImage>,prepared:&Prepared,parameters:&[Value])->Result<Self,Fault>{
+  let mut machine=Self::frame(code,Arc::clone(&prepared.function),&HashMap::new(),parameters,prepared.function.recoverable,true)?;
+  if prepared.needs_calls{machine.calls=Some(State{functions:Arc::clone(&prepared.functions),parents:Vec::new(),bytes:0});}
+  Ok(machine)
+ }
+ pub fn call_depth(&self)->usize{1+self.calls.as_ref().map_or(0,|calls|calls.parents.len())}
+ pub(crate) fn begin_call(&mut self,name:&str,args:&[Reg],destination:Option<Reg>)->Result<(),Fault>{
+  if ucellc_mir::codecs::is_builtin(name){return self.value_builtin(name,args,destination);}
+  let calls=self.calls.as_ref().ok_or_else(||invalid("helper calls need an admitted call program"))?;
+  if calls.parents.len()+1>=MAX_CALL_DEPTH{return Err(Fault::InvalidValue("resumable call depth exceeds 128".into()));}
+  let function=Arc::clone(calls.functions.get(name).ok_or_else(||invalid("helper is not registered"))?);
+  if function.recoverable||!function.captures.is_empty(){return Err(invalid("helper must have ordinary returns"));}
+  let mut bytes=calls.bytes.checked_add(self.memory.as_ref().map_or(0,|memory|memory.live))
+   .ok_or_else(||invalid("call stack memory overflow"))?;
+  // Check the complete child copy before cloning any argument.
+  for reg in args{
+   let value=self.registers.get(reg.0).and_then(Option::as_ref).ok_or_else(||invalid("call argument unavailable"))?;
+   bytes=bytes.checked_add(crate::eval::logical_value_bytes(value)?)
+    .filter(|total|*total<=MAX_MANAGED_FRAME_BYTES).ok_or_else(||invalid("call stack exceeds 64 MiB logical values"))?;
+  }
+  let values=args.iter().map(|reg|self.read(*reg)).collect::<Result<Vec<_>,_>>()?;
+  let child=Self::frame(Arc::clone(&self.code),function,&HashMap::new(),&values,false,true)?;
+  self.cursor.next_op+=1;
+  let parent=Parent{
+   function:std::mem::replace(&mut self.function,child.function),
+   registers:std::mem::replace(&mut self.registers,child.registers),
+   cursor:std::mem::replace(&mut self.cursor,child.cursor),
+   memory:std::mem::replace(&mut self.memory,child.memory),destination,
+  };
+  let calls=self.calls.as_mut().unwrap();
+  calls.bytes+=parent.memory.as_ref().map_or(0,|memory|memory.live);
+  calls.parents.push(parent);Ok(())
+ }
+ pub(crate) fn value_builtin(&mut self,name:&str,args:&[Reg],destination:Option<Reg>)->Result<(),Fault>{
+  let signature=nested::value_intrinsic_signature(name).ok_or_else(||invalid("unknown value intrinsic"))?;
+  let destination=destination.ok_or_else(||invalid("value intrinsic needs a result"))?;
+  if signature.result.as_ref()!=self.function.kinds.get(destination.0)||args.len()!=signature.parameters.len(){return Err(invalid("value intrinsic signature mismatch"));}
+  let values=args.iter().map(|reg|self.read_ref(*reg)).collect::<Result<Vec<_>,_>>()?;
+  for(value,shape)in values.iter().zip(&signature.parameters){shape.validate_value(value).map_err(|error|invalid(error.0))?;}
+  let value=ucellc_mir::codecs::execute(name,&values).map_err(Fault::InvalidValue)?;
+  self.write(destination,value)?;self.cursor.next_op+=1;Ok(())
+ }
+ pub(crate) fn return_ordinary(&mut self,value:Option<Value>)->Result<Option<Completed>,Fault>{
+  match (&self.function.signature.result,&value){
+   (None,None)=>{},(Some(shape),Some(value))=>shape.validate_value(value).map_err(|error|invalid(error.0))?,
+   _=>return Err(invalid("ordinary return does not match its signature")),
+  }
+  let parent=self.calls.as_mut().and_then(|calls|{
+   let parent=calls.parents.pop()?;
+   calls.bytes-=parent.memory.as_ref().map_or(0,|memory|memory.live);Some(parent)
+  });
+  let Some(parent)=parent else{return Ok(Some(Completed{reply:value,state:Vec::new()}));};
+  // Drop child values before installing the caller and its result.
+  self.registers.clear();
+  self.function=parent.function;self.registers=parent.registers;
+  self.cursor=parent.cursor;self.memory=parent.memory;
+  match (parent.destination,value){
+   (Some(destination),Some(value))=>self.write(destination,value)?,
+   (None,None)=>{},
+   _=>return Err(invalid("helper call/return presence mismatch")),
+  }
+  Ok(None)
+ }
+ /// One block entry, instruction, call, return or terminator. A call never
+ /// recursively executes the callee on the Rust stack.
+ pub(crate) fn step(&mut self)->Result<Option<Completed>,Fault>{
+  let function=Arc::clone(&self.function);self.step_pinned(&function)
+ }
+ pub(crate) fn step_pinned(&mut self,function:&Arc<Function>)->Result<Option<Completed>,Fault>{
+  if !Arc::ptr_eq(function,&self.function){return Err(invalid("instruction pin differs from active function"));}
+  if !self.cursor.entered{self.enter()?;return Ok(None);}
+  // Pin immutable code while registers/call frames change. Borrowing the Op
+  // avoids cloning its variadic operands, names and aggregate constants at
+  // every interpreter step (the operation still owns any result copies).
+  let block=function.blocks.get(self.cursor.block).ok_or_else(||invalid("unknown call block"))?;
+  if let Some(operation)=block.operations.get(self.cursor.next_op){
+   match operation{
+    Op::Call{dest,name,args}=>self.begin_call(name,args,Some(*dest))?,
+    Op::CallUnit{name,args}=>self.begin_call(name,args,None)?,
+    other=>{self.operation(other)?;self.cursor.next_op+=1;},
+   }
+   Ok(None)
+  }else{
+   let exit=block.exit.as_ref().ok_or_else(||invalid("unterminated call block"))?;
+   self.exit(exit)
+  }
+ }
+}
+
+#[cfg(test)]
+mod admission_tests {
+ use super::*;
+ #[test]
+ fn preparation_rejects_register_layouts_before_creating_frames(){
+  let ast=ucellc_parser::parse("fn entry(value:i64)->i64{return value;}").unwrap();
+  let mut functions=nested::lower_with_captures(&ast,&HashMap::new()).unwrap();
+  let mut body=functions.remove(0);let first=body.kinds.len();body.kinds.resize(2049,ucellc_mir::sum_layout::ValueShape::I64);
+  for index in first..body.kinds.len(){body.blocks[0].operations.push(Op::Const{dest:Reg(index),value:Value::I64(0)});}
+  let function=Arc::new(body);let signatures=HashMap::from([(function.name.clone(),function.signature.clone())]);
+  nested::verify(&function,&signatures).unwrap();
+  let functions=Arc::new(HashMap::from([(function.name.clone(),Arc::clone(&function))]));
+  let failure=Machine::prepare_functions(function,functions,false).err();
+  assert!(matches!(&failure,Some(Fault::InvalidPlan(message)) if message.contains("too many registers")),"{failure:?}");
+ }
+}

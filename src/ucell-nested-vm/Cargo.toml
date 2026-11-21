@@ -1,0 +1,36 @@
+[package]
+name = "ucell-nested-vm"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[features]
+actor-profile = []
+native-memory-audit = ["ucell-value-runtime/native-memory-audit"]
+
+[dependencies]
+ucellc-parser = { path = "../ucellc-parser" }
+ucellc-mir = { path = "../ucellc-mir" }
+ucell-code-lifetime = { path = "../ucell-code-lifetime" }
+ucell-scheduler = { path = "../ucell-scheduler" }
+ucell-runtime = { path = "../ucell-runtime" }
+ucell-loader = { path = "../ucell-loader" }
+ucellc-actor = { path = "../ucellc-actor" }
+ucellc-llvm = { path = "../ucellc-llvm" }
+ucell-schema = { path = "../ucell-schema" }
+ucell-mailbox = { path = "../ucell-mailbox" }
+ucell-io = { path = "../ucell-io" }
+ucell-net = { path = "../ucell-net" }
+ucell-coro = { path = "../ucell-coro" }
+ucell-async-vm = { path = "../ucell-async-vm" }
+ucell-effects-executor = { path = "../ucell-effects-executor" }
+ucellc-continuation = { path = "../ucellc-continuation" }
+ucellc-async-mir = { path = "../ucellc-async-mir" }
+ucell-wire = { path = "../ucell-wire" }
+ucell-distributed = { path = "../ucell-distributed" }
+sha2 = "0.10"
+libloading = "=0.8.9"
+ucell-value-runtime = { path = "../ucell-value-runtime" }
+
+[dev-dependencies]
+ucell-lifecycle = { path = "../ucell-lifecycle" }

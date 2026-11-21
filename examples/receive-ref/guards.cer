@@ -1,0 +1,40 @@
+module guards;
+
+actor Worker {
+    state { total: i64 = 0 }
+
+    Reply(value: i64) -> Option<i64> {
+        Some(value)
+    }
+
+    Delayed(value: i64, delay: u64) -> Option<i64> {
+        std::time::sleep_ms(delay);
+        Some(value)
+    }
+
+    Add(value: i64) -> Option<i64> {
+        state.total += value;
+        Some(state.total)
+    }
+}
+
+fn check(label: String, accepted: bool) -> bool {
+    print(label);
+    accepted
+}
+
+fn main() -> i64 {
+    worker = spawn(Worker);
+    reference = request(worker, Worker::Reply(42));
+    answer = receive reference of
+        None when check("wrong-pattern;", true) -> 0;
+        Some(n) when check("first;", n < 0) -> 0;
+        Some(n) when check("second;", n > 0) -> n;
+        _ -> -1;
+        Err(reason) -> -2
+    after 1000 ->
+        -3
+    end;
+    stop(worker, Worker);
+    answer
+}

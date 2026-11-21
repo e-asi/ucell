@@ -1,11 +1,11 @@
 module app;
 import codec;
 fn main()->Result<Json,String> {
-    let value:Json=std::json::null();
-    match codec::document("{\"text\":\"你好\",\"number\":18446744073709551615}") {
-        Ok(document)=>{value=document;},
-        Err(error)=>{return Err(error);},
-    }
+    value:Json=std::json::null();
+    case codec::document("{\"text\":\"你好\",\"number\":18446744073709551615}") of
+        Ok(document) -> begin value=document; end;
+        Err(error) -> begin return Err(error); end
+    end
     print(std::json::stringify(value));
     return Ok(value);
 }

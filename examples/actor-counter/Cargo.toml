@@ -5,4 +5,4 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-ucell-runtime = { path = "../../crates/ucell-runtime" }
+ucell-runtime = { path = "../../src/ucell-runtime" }

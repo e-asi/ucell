@@ -6,9 +6,9 @@ fn fetch(id: i64) -> i64 { return id; }
 fn notify(id: i64) -> i64 { return id; }
 
 actor Worker {
-    state { @id(1) processed: i64 = 0 }
-    async @id(1) Run(id: i64) -> i64 {
-        let result: i64 = await fetch(id);
+    state { processed: i64 = 0 }
+    async Run(id: i64) -> i64 {
+        result: i64 = await fetch(id);
         await notify(result);
         return result;
     }

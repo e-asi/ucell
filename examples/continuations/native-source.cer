@@ -2,7 +2,7 @@ module native_async;
 fn double(n:i64)->i64 { return n * 2; }
 fn plus(a:i64,b:i64)->i64 { return a + b; }
 async fn Work()->i64 {
-    let doubled:i64 = await double(21);
-    let answer:i64 = await plus(doubled,1);
+    doubled:i64 = await double(21);
+    answer:i64 = await plus(doubled,1);
     return answer;
 }

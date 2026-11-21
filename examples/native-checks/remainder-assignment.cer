@@ -1,0 +1,31 @@
+struct Counter {
+    value: u64,
+    values: Vec<u64>
+}
+
+index(): u64 -> print("i"), 0.
+divisor(): u64 -> print("r"), 16.
+
+main(): u64 ->
+    signed: i64 = -17,
+    signed %= 5,
+    assert(signed == -2),
+    narrow: i8 = -17,
+    narrow %= 5,
+    assert(narrow == -2),
+    wide: u128 = 0x10000000000000000,
+    wide %= 3,
+    assert(wide == 1),
+    fraction: f32 = 10.5,
+    fraction %= 4.0,
+    assert(fraction == 2.5),
+    counts: Vec<u64> = vec_new(),
+    vec_push(counts, 30),
+    counter = Counter { value: 29, values: counts },
+    counter.value %= 10,
+    counter.values[index()] %= divisor(),
+    numbers: [u64; 2] = [7, 99],
+    numbers[1] %= 20,
+    answer = counter.value + counter.values[0] + numbers[1],
+    print_u64(answer),
+    answer.

@@ -2,30 +2,30 @@
 struct Message { text:String }
 
 async fn advance(value:u64)->u64 {
-    let next=value+1;
+    next=value+1;
     await std::time::sleep_ms(0);
     return next;
 }
 
 async fn prepare(value:u64)->Result<Message,String> {
-    let label=Message{text:"inferred"};
-    let next=await advance(value);
+    label=Message{text:"inferred"};
+    next=await advance(value);
     print_u64(next);
     return Ok(label);
 }
 
 async fn main()->Result<Message,String> {
-    let seed:u64=4;
-    let answer=await prepare(seed);
+    seed:u64=4;
+    answer=await prepare(seed);
     await std::time::sleep_ms(0);
     return answer;
 }
 
 actor Counter {
-    state { @id(1) value:u64=0 }
-    async on @id(1) Next()->u64 {
-        let current=state.value;
-        let next=await advance(current);
+    state { value:u64=0 }
+    async on Next()->u64 {
+        current=state.value;
+        next=await advance(current);
         state.value=next;
         return next;
     }

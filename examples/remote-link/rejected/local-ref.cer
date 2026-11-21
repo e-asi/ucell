@@ -1,7 +1,7 @@
-actor Worker { on @id(1) Ping()->u64 { return 1; } }
+actor Worker { on Ping()->u64 { return 1; } }
 actor Controller {
-    on @id(1) Link()->bool {
-        let local=spawn(Worker);
+    on Link()->bool {
+        local=spawn(Worker);
         return link_remote(local,Worker);
     }
 }

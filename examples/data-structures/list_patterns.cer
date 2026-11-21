@@ -1,0 +1,44 @@
+module list_patterns;
+import std.list;
+
+fn length<T>(items: List<T>) -> u64 {
+    case items of
+        [] -> 0;
+        [_ | tail] -> 1 + length(tail)
+    end
+}
+
+fn take_head(items: List<String>) -> String {
+    return case items of
+        [head | _] -> head;
+        [] -> ""
+    end;
+}
+
+fn is_empty(items: List<String>) -> bool {
+    case items of
+        [] -> true;
+        [_ | _] -> false
+    end
+}
+
+fn main() -> Result<String, String> {
+    empty: List<String> = std.list.new();
+    assert(is_empty(clone(empty)));
+    one = std.list.cons("tail", empty)?;
+    two = std.list.cons("head", one)?;
+    assert(not is_empty(clone(two)));
+    assert(length(clone(two)) == 2);
+    assert(str_eq(take_head(clone(two)), "head"));
+    result = case two of
+        [head | tail] -> begin
+            rest = case tail of
+                [next | _] -> next;
+                [] -> ""
+            end;
+            str_concat(head, rest)
+        end;
+        [] -> ""
+    end;
+    Ok(result)
+}

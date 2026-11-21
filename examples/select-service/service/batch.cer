@@ -8,18 +8,18 @@ fn parse_all<T>(parse:Fn<String,Result<T,String>>,texts:Vec<String>)->Result<Vec
     return Ok([parse(text)?||text<-texts]);
 }
 actor BatchStore{
-    state{@id(1) documents:Vec<Json>=vec_new() @id(2) render:Fn<Json,Binary>=fn_ref(encode)}
-    on @id(1) Add(texts:Vec<String>)->Result<Json,String>{
-        let route:Route=Route{decode:parser()};
+    state{documents:Vec<Json>=vec_new() render:Fn<Json,Binary>=fn_ref(encode)}
+    on Add(texts:Vec<String>)->Result<Json,String>{
+        route:Route=Route{decode:parser()};
         // Collect successfully before publishing the batch to Actor state.
-        let documents:Vec<Json>=parse_all(route.decode,texts)?;
+        documents:Vec<Json>=parse_all(route.decode,texts)?;
         vec_extend(state.documents,documents);
         return Ok(std::json::array(clone(state.documents)));
     }
-    on @id(2) Snapshot()->Json{return std::json::array(clone(state.documents));}
-    on @id(3) Export()->Binary{
-        let snapshot:Vec<Json>=clone(state.documents);
+    on Snapshot()->Json{return std::json::array(clone(state.documents));}
+    on Export()->Binary{
+        snapshot:Vec<Json>=clone(state.documents);
         return <<byte||document<-snapshot,<<byte>><=state.render(document)>>;
     }
-    on @id(4) Configure(prefix:String)->bool{state.render=fn_ref(configured_encode,prefix);return true;}
+    on Configure(prefix:String)->bool{state.render=fn_ref(configured_encode,prefix);return true;}
 }

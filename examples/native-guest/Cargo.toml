@@ -12,5 +12,5 @@ default = []
 state-v2 = []
 
 [dependencies]
-ucell-abi = { path = "../../crates/ucell-abi" }
-ucell-schema = { path = "../../crates/ucell-schema" }
+ucell-abi = { path = "../../src/ucell-abi" }
+ucell-schema = { path = "../../src/ucell-schema" }

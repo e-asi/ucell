@@ -1,0 +1,24 @@
+module service.typed_records;
+import protocol.typed_codec;
+
+pub actor Records<C:Decode+CodecInfo>{
+    state{codec:Option<C>=None;last:Option<C::Item>=None;}
+    on Configure(codec:C)->bool{state.codec=Some(codec);return true;}
+    on Handle(text:String)->Result<String,String>{
+        case clone(state.codec) of
+            Some(codec) -> begin
+                decoded:Decoded<C>=Decoded::Item(decode_request(codec,text)?);
+                case decoded of Decoded::Item(value) -> begin
+                    response=Encode::encode(clone(value));
+                    state.last=Some(value);
+                    return Ok(response);
+                end end
+            end; None -> begin return Err("codec not configured"); end
+        end
+    }
+    on Snapshot()->Option<C::Item>{return clone(state.last);}
+    on Json()->Result<String,String>{
+        case clone(state.last) of Some(value) -> begin return Ok(Encode::encode(value)); end; None -> begin return Err("no record"); end end
+    }
+    on Clear()->bool{state.last=None;return true;}
+}

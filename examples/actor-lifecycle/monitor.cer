@@ -1,56 +1,56 @@
 actor Worker {
-    on @id(1) Crash(divisor:u64)->u64 { return 1/divisor; }
-    async on @id(2) Connect(peer:ActorRef<Worker>) { await link(peer,Worker); }
-    async on @id(3) Disconnect(peer:ActorRef<Worker>)->bool {
-        let removed:bool=await unlink(peer,Worker);
+    on Crash(divisor:u64)->u64 { return 1/divisor; }
+    async on Connect(peer:ActorRef<Worker>) { await link(peer,Worker); }
+    async on Disconnect(peer:ActorRef<Worker>)->bool {
+        removed:bool=await unlink(peer,Worker);
         return removed;
     }
 }
 actor Observer {
-    async on @id(1) Normal()->ActorExit {
-        let worker:ActorRef<Worker>=await spawn(Worker);
-        let watch:MonitorRef<Worker>=await monitor(worker,Worker);
+    async on Normal()->ActorExit {
+        worker:ActorRef<Worker>=await spawn(Worker);
+        watch:MonitorRef<Worker>=await monitor(worker,Worker);
         await stop(worker,Worker);
-        let reason:ActorExit=await down(watch,Worker);
+        reason:ActorExit=await down(watch,Worker);
         return reason;
     }
-    async on @id(2) Fault()->ActorExit {
-        let worker:ActorRef<Worker>=await spawn(Worker);
-        let watch:MonitorRef<Worker>=await monitor(worker,Worker);
+    async on Fault()->ActorExit {
+        worker:ActorRef<Worker>=await spawn(Worker);
+        watch:MonitorRef<Worker>=await monitor(worker,Worker);
         await send(worker,Worker::Crash(0));
-        let reason:ActorExit=await down(watch,Worker);
+        reason:ActorExit=await down(watch,Worker);
         return reason;
     }
-    async on @id(3) CancelWatch()->bool {
-        let worker:ActorRef<Worker>=await spawn(Worker);
-        let watch:MonitorRef<Worker>=await monitor(worker,Worker);
-        let removed:bool=await demonitor(watch,Worker);
+    async on CancelWatch()->bool {
+        worker:ActorRef<Worker>=await spawn(Worker);
+        watch:MonitorRef<Worker>=await monitor(worker,Worker);
+        removed:bool=await demonitor(watch,Worker);
         await stop(worker,Worker);
         return removed;
     }
-    async on @id(4) Linked()->ActorExit {
-        let left:ActorRef<Worker>=await spawn(Worker);
-        let right:ActorRef<Worker>=await spawn(Worker);
-        let watch:MonitorRef<Worker>=await monitor(right,Worker);
+    async on Linked()->ActorExit {
+        left:ActorRef<Worker>=await spawn(Worker);
+        right:ActorRef<Worker>=await spawn(Worker);
+        watch:MonitorRef<Worker>=await monitor(right,Worker);
         await call(left,Worker::Connect(right));
         await exit(left,Worker,"linked example failure");
-        let reason:ActorExit=await down(watch,Worker);
+        reason:ActorExit=await down(watch,Worker);
         return reason;
     }
-    async on @id(5) Unlinked()->bool {
-        let left:ActorRef<Worker>=await spawn(Worker);
-        let right:ActorRef<Worker>=await spawn(Worker);
+    async on Unlinked()->bool {
+        left:ActorRef<Worker>=await spawn(Worker);
+        right:ActorRef<Worker>=await spawn(Worker);
         await call(left,Worker::Connect(right));
-        let removed:bool=await call(left,Worker::Disconnect(right));
+        removed:bool=await call(left,Worker::Disconnect(right));
         await stop(left,Worker);
         await stop(right,Worker);
         return removed;
     }
-    async on @id(6) Missing()->ActorExit {
-        let worker:ActorRef<Worker>=await spawn(Worker);
+    async on Missing()->ActorExit {
+        worker:ActorRef<Worker>=await spawn(Worker);
         await stop(worker,Worker);
-        let watch:MonitorRef<Worker>=await monitor(worker,Worker);
-        let reason:ActorExit=await down(watch,Worker);
+        watch:MonitorRef<Worker>=await monitor(worker,Worker);
+        reason:ActorExit=await down(watch,Worker);
         return reason;
     }
 }

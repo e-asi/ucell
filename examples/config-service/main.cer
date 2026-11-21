@@ -1,50 +1,50 @@
 // Configuration library smoke: parse, merge layering, typed reads.
 // Returns 0 on success; asserts fire with a diagnostic otherwise.
 fn main() -> i64 {
-    let defaults: Json = std::json::null();
-    match std::config::parse("[server]\nport=8080\nhost=0.0.0.0\n[log]\nlevel=info\n") {
-        Ok(value) => { defaults = value; },
-        Err(error) => { return 1; },
-    }
-    let overlay: Json = std::json::null();
-    match std::config::parse("# production\n[server]\nport=9090\n") {
-        Ok(value) => { overlay = value; },
-        Err(error) => { return 2; },
-    }
-    let config: Json = std::json::null();
-    match std::config::merge(defaults, overlay) {
-        Ok(value) => { config = value; },
-        Err(error) => { return 3; },
-    }
-    let port: i64 = 0;
-    match std::config::integer(clone(config), "server.port", 0) {
-        Ok(value) => { port = value; },
-        Err(error) => { return 4; },
-    }
-    let host: String = "";
-    match std::config::required(clone(config), "server.host") {
-        Ok(value) => { host = value; },
-        Err(error) => { return 5; },
-    }
-    let debug: bool = false;
-    match std::config::boolean(clone(config), "log.debug", false) {
-        Ok(value) => { debug = value; },
-        Err(error) => { return 6; },
-    }
-    let level: String = std::config::string(clone(config), "log.level", "warn");
-    let direct: String = std::config::string(clone(config), "server.missing", "fallback");
+    defaults: Json = std::json::null();
+    case std::config::parse("[server]\nport=8080\nhost=0.0.0.0\n[log]\nlevel=info\n") of
+        Ok(value) -> begin defaults = value; end;
+        Err(error) -> begin return 1; end
+    end
+    overlay: Json = std::json::null();
+    case std::config::parse("# production\n[server]\nport=9090\n") of
+        Ok(value) -> begin overlay = value; end;
+        Err(error) -> begin return 2; end
+    end
+    config: Json = std::json::null();
+    case std::config::merge(defaults, overlay) of
+        Ok(value) -> begin config = value; end;
+        Err(error) -> begin return 3; end
+    end
+    port: i64 = 0;
+    case std::config::integer(clone(config), "server.port", 0) of
+        Ok(value) -> begin port = value; end;
+        Err(error) -> begin return 4; end
+    end
+    host: String = "";
+    case std::config::required(clone(config), "server.host") of
+        Ok(value) -> begin host = value; end;
+        Err(error) -> begin return 5; end
+    end
+    debug: bool = false;
+    case std::config::boolean(clone(config), "log.debug", false) of
+        Ok(value) -> begin debug = value; end;
+        Err(error) -> begin return 6; end
+    end
+    level: String = std::config::string(clone(config), "log.level", "warn");
+    direct: String = std::config::string(clone(config), "server.missing", "fallback");
     assert(port == 9090);
     assert(str_eq(host, "0.0.0.0"));
     assert(str_eq(level, "info"));
     assert(str_eq(direct, "fallback"));
     assert(debug == false);
-    match std::config::get(clone(config), "server.port") {
-        Some(value) => { },
-        None => { return 7; },
-    }
-    match std::config::get(clone(config), "server.absent") {
-        Some(value) => { return 8; },
-        None => { },
-    }
+    case std::config::get(clone(config), "server.port") of
+        Some(value) -> begin end;
+        None -> begin return 7; end
+    end
+    case std::config::get(clone(config), "server.absent") of
+        Some(value) -> begin return 8; end;
+        None -> begin end
+    end
     return 0;
 }

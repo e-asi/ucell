@@ -7,13 +7,13 @@ const cases=[
  actor Store{state{@id(1) items:Vec<Json>=vec_new()}
  on @id(1) Fill()->Json{state.items=append(clone(state.items),"first");std::time::sleep_ms(1);return std::json::array(clone(state.items));}
  on @id(2) Fail(index:u64)->Json{vec_push(state.items,std::json::string("scratch"));return state.items[index];}
- on @id(3) Big()->u64{let items:Vec<u64>=vec_with_capacity(1000000);return len(items);}}
- fn main()->String{let store=spawn(Store);let filling=request(store,Store::Fill());let value:Json=std::json::null();match receive(filling,Store::Fill,1000){Ok(reply)=>{match reply{Some(result)=>{value=result;},None=>{assert(false);}}},Err(error)=>{assert(false);}}let failed=request(store,Store::Fail(999));
- match receive(failed,Store::Fail,1000){Ok(result)=>{assert(false);},Err(error)=>{}}
- let another=spawn(Store);let large=request(another,Store::Big());match receive(large,Store::Big,1000){Ok(result)=>{assert(false);},Err(error)=>{}}
+ on @id(3) Big()->u64{items:Vec<u64>=vec_with_capacity(1000000);return len(items);}}
+ fn main()->String{store=spawn(Store);filling=request(store,Store::Fill());value:Json=std::json::null();case receive(filling,Store::Fill,1000) of Ok(reply) -> begin case reply of Some(result) -> begin value=result; end; None -> begin assert(false); end end end; Err(error) -> begin assert(false); end end failed=request(store,Store::Fail(999));
+ case receive(failed,Store::Fail,1000) of Ok(result) -> begin assert(false); end; Err(error) -> begin end end
+ another=spawn(Store);large=request(another,Store::Big());case receive(large,Store::Big,1000) of Ok(result) -> begin assert(false); end; Err(error) -> begin end end
  stop(another,Store);return std::json::stringify(value);}`,['--memory-bytes','200000'],0,'["first"]'],
- ['fuel',`fn work(n:u64)->u64{let done:u64=0;while done<n{done+=1;}return done;}fn main()->u64{std::time::sleep_ms(0);return work(10000000);}`,[],1,'E_FUEL'],
- ['depth',`fn rec(n:u64)->u64{if n==0{return 0;}return rec(n-1);}fn main()->u64{std::time::sleep_ms(0);return rec(100);}`,['--max-depth','8'],1,'E_DEPTH'],
+ ['fuel',`fn work(n:u64)->u64{done:u64=0;while done<n{done+=1;}return done;}fn main()->u64{std::time::sleep_ms(0);return work(10000000);}`,[],1,'E_FUEL'],
+ ['depth',`fn rec(n:u64)->u64{if n==0 -> begin return 0; end end return rec(n-1);}fn main()->u64{std::time::sleep_ms(0);return rec(100);}`,['--max-depth','8'],1,'E_DEPTH'],
  ['native-check-only',`fn main(){print("captured by native profile");}`,['--check'],0,undefined],
  ['output',`fn log(){print("你好\\0");print_i64(-9223372036854775807-1);print("|");print_u64(18446744073709551615);print_bool(true);print_bool(false);}
  fn main()->u64{log();std::time::sleep_ms(0);print("done");return 1;}`,[],0,'1'],

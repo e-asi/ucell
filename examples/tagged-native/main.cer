@@ -7,13 +7,13 @@ fn read() -> Result<i64,bool> {
 }
 
 fn process() -> Result<i64,bool> {
-    let value:i64 = read()?;
+    value:i64 = read()?;
     return Ok(value + 5);
 }
 
 // Native executable result policy: Ok(value) -> truncated i32 exit
 // status; Err(_) -> status 1. This is NOT the cross-image ABI.
 fn main() -> Result<i64,bool> {
-    let next:i64 = process()?;
+    next:i64 = process()?;
     return Ok(next);
 }

@@ -1,0 +1,4 @@
+main(): i8 ->
+    value: i8 = -128,
+    value %= -1,
+    value.

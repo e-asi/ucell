@@ -5,27 +5,30 @@ use std::collections::HashMap;
 use std::path::{Path,PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::mpsc::{TryRecvError,sync_channel};
 use std::time::{Duration,Instant};
 use ed25519_dalek::SigningKey;
 use ucell_cache::ImageCache;
 use ucell_nested_vm::actor::ActorPlan;
-use ucell_nested_vm::vm_actor_upgrade_batch::PausedCooperativeUpgradeBatch;
+use ucell_nested_vm::vm_actor_cooperative::CooperativeVmActor;
+use ucell_nested_vm::vm_actor_upgrade_batch::{CooperativeBatchError,PausedCooperativeUpgradeBatch};
 use ucell_release::{prepare_signed_stackless,PreparedStacklessRelease};
-use ucell_runtime::Vm;
+use ucell_runtime::{ActorDecision,Vm};
 use ucell_schema::Value as WireValue;
 use ucellc_mir::sum_layout::Value;
 use ucellc_parser::parse;
 
 const KEY_ID:&str="LOCAL-NATIVE-TEST-ONLY";
 const MODULE:&str="native/actor-stackless.dll";
+const TIMEOUT:Duration=Duration::from_secs(5);
 
 fn signed_release(
-    compiler:&Path,project:&Path,run:&Path,version:u32,
+    compiler:&Path,build:(&str,&Path),run:&Path,version:u32,
     target:&str,plan:&ActorPlan,cache:&ImageCache,
 )->Result<PreparedStacklessRelease,String>{
-    let source=Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(if version==1{"program.cer"}else{"program-v2.cer"});
-    let package=run.join(format!("counter-v{version}.arb"));
+    let (filename,project)=build;
+    let source=Path::new(env!("CARGO_MANIFEST_DIR")).join(filename);
+    let package=run.join(Path::new(filename).with_extension("arb"));
     let status=Command::new(compiler).arg("actor-arb-sign")
         .arg(source).arg("Counter").arg(version.to_string())
         .arg("stackless").arg(project).arg(project.join("actor-stackless.dll"))
@@ -55,8 +58,8 @@ fn signed_release(
 fn main()->Result<(),String>{
     if !cfg!(windows){return Err("this integration gate expects Windows DLLs".into());}
     let args=std::env::args_os().skip(1).map(PathBuf::from).collect::<Vec<_>>();
-    if args.len()!=4{
-        return Err("usage: native_hot_upgrade UCELLC V1_PROJECT V2_PROJECT NEW_RUN_DIR".into());
+    if !(4..=5).contains(&args.len()){
+        return Err("usage: native_hot_upgrade UCELLC V1_PROJECT V2_PROJECT NEW_RUN_DIR [CODE_CHANGE_PROJECT]".into());
     }
     let compiler=args[0].canonicalize().map_err(|e|e.to_string())?;
     let v1=args[1].canonicalize().map_err(|e|e.to_string())?;
@@ -75,8 +78,17 @@ fn main()->Result<(),String>{
     ).map_err(|e|format!("{e:?}"))?);
     let cache=ImageCache::open(&run.join("cache")).map_err(|e|format!("{e:?}"))?;
     let target="x86_64-pc-windows-msvc";
-    let previous=signed_release(&compiler,&v1,&run,1,target,&old,&cache)?;
-    let updated=signed_release(&compiler,&v2,&run,2,target,&next,&cache)?;
+    let previous=signed_release(&compiler,("program.cer",&v1),&run,1,target,&old,&cache)?;
+    let updated=signed_release(&compiler,("program-v2.cer",&v2),&run,2,target,&next,&cache)?;
+    if let Some(migration)=args.get(4){
+        let migration=migration.canonicalize().map_err(|e|e.to_string())?;
+        let source=include_str!("../../program-code-change.cer");
+        let caller_source=source.replace("old.count >= 50","old.count >= 0");
+        let caller_plan=Arc::new(ActorPlan::compile_source(&caller_source,"caller.cer","Counter",2)
+            .map_err(|e|format!("compile caller plan: {e:?}"))?);
+        let migrated=signed_release(&compiler,("program-code-change.cer",&migration),&run,2,target,&caller_plan,&cache)?;
+        verify_code_change(&previous,&migrated,&old,&caller_plan)?;
+    }
     let old_pin=Arc::downgrade(&previous.image());
     let mut vm=Vm::new(2,1).map_err(|e|format!("{e:?}"))?;
     // SAFETY: PreparedStacklessRelease checked the signatures, source
@@ -89,9 +101,9 @@ fn main()->Result<(),String>{
     )}.map_err(|e|format!("{e:?}"))?;
     let identities=[first.actor().id(),second.actor().id()];
     for (actor,value) in [(&first,17),(&second,28)]{
-        let rx=actor.try_call(7,vec![Value::U64(value)]).map_err(|e|format!("{e:?}"))?;
+        let rx=actor.try_call(1,vec![Value::U64(value)]).map_err(|e|format!("{e:?}"))?;
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(),Ok(WireValue::U64(value)));
-        let rx=actor.try_call(8,vec![]).map_err(|e|format!("{e:?}"))?;
+        let rx=actor.try_call(2,vec![]).map_err(|e|format!("{e:?}"))?;
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(),Ok(WireValue::U64(value)));
         let revision=actor.store().snapshot().0;
         let rejected=actor.try_call(999,vec![]).map_err(|e|format!("{e:?}"))?;
@@ -105,7 +117,7 @@ fn main()->Result<(),String>{
         if Instant::now()>=deadline{return Err("native Actor safepoint timeout".into());}
         std::thread::yield_now();
     }
-    assert!(first.try_call(7,vec![Value::U64(99)]).is_err());
+    assert!(first.try_call(1,vec![Value::U64(99)]).is_err());
     // SAFETY: the target's descriptor and native CodeImage come from
     // the same authenticated, locally built v2 release.
     let migrated=unsafe{updated.upgrade_paused_group_all(&mut batch,Arc::clone(&next))}
@@ -117,9 +129,9 @@ fn main()->Result<(),String>{
     assert_eq!(batch.cancel().map_err(|e|format!("cancel pause: {e:?}"))?,2);
     for (actor,value) in [(&first,25),(&second,56)]{
         assert_eq!(actor.current_code_image().version,1);
-        let rx=actor.try_call(7,vec![Value::U64(value)]).map_err(|e|format!("{e:?}"))?;
+        let rx=actor.try_call(1,vec![Value::U64(value)]).map_err(|e|format!("{e:?}"))?;
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(),Ok(WireValue::U64(value)));
-        let rx=actor.try_call(8,vec![]).map_err(|e|format!("{e:?}"))?;
+        let rx=actor.try_call(2,vec![]).map_err(|e|format!("{e:?}"))?;
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(),Ok(WireValue::U64(value)));
         assert_eq!(actor.store().snapshot().0,6);
     }
@@ -139,9 +151,9 @@ fn main()->Result<(),String>{
     for (index,actor,value,old_value) in [(0,&first,33,25),(1,&second,70,56)]{
         assert_eq!(actor.actor().id(),identities[index]);
         assert_eq!(actor.current_code_image().version,2);
-        let rx=actor.try_call(7,vec![Value::U64(value)]).map_err(|e|format!("{e:?}"))?;
+        let rx=actor.try_call(1,vec![Value::U64(value)]).map_err(|e|format!("{e:?}"))?;
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(),Ok(WireValue::U64(old_value)));
-        let rx=actor.try_call(8,vec![]).map_err(|e|format!("{e:?}"))?;
+        let rx=actor.try_call(2,vec![]).map_err(|e|format!("{e:?}"))?;
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(),Ok(WireValue::U64(old_value)));
         let (revision,state)=actor.store().snapshot();
         assert_eq!(revision,9);
@@ -151,5 +163,99 @@ fn main()->Result<(),String>{
     }
     vm.shutdown();
     println!("native v1 -> v2: 2 Actors x 2 Handlers, rollback/retry, same addresses, migrated state, old CodeImage released");
+    Ok(())
+}
+
+fn await_boundary(batch:&PausedCooperativeUpgradeBatch<'_>)->Result<(),String>{
+    let deadline=Instant::now()+TIMEOUT;
+    while !batch.all_quiescent(){
+        if Instant::now()>=deadline{return Err("native Actor safepoint timeout".into());}
+        std::thread::yield_now();
+    }
+    Ok(())
+}
+
+fn with_worker_blocked<T>(vm:&Vm,action:impl FnOnce()->T)->T{
+    let (entered,ready)=sync_channel(0);
+    let (release,wait)=sync_channel(0);
+    let blocker=vm.spawn(1,move |(),_|{
+        entered.send(()).unwrap();
+        wait.recv_timeout(TIMEOUT).unwrap();
+        ActorDecision::Continue
+    }).unwrap();
+    blocker.try_send(()).unwrap();
+    ready.recv_timeout(TIMEOUT).unwrap();
+    let result=action();
+    release.send(()).unwrap();
+    result
+}
+
+fn verify_code_change(
+    previous:&PreparedStacklessRelease,updated:&PreparedStacklessRelease,
+    old:&Arc<ActorPlan>,caller_plan:&Arc<ActorPlan>,
+)->Result<(),String>{
+    let mut vm=Vm::new(1,1).map_err(|e|format!("migration VM: {e:?}"))?;
+    let spawn=||{
+        // SAFETY: only the fixture's authenticated DLL and full manifest are loaded.
+        unsafe{previous.spawn_actor_all(&vm,8,Arc::clone(old),old.contract().state_initial.clone(),1)}
+            .map_err(|e|format!("spawn Counter: {e:?}"))
+    };
+    let first=spawn()?;
+    let second=spawn()?;
+    let identities=[first.actor().id(),second.actor().id()];
+    let put=|actor:&CooperativeVmActor,value|actor.try_call(1,vec![Value::U64(value)]).unwrap();
+    let get=|actor:&CooperativeVmActor|actor.try_call(2,vec![]).unwrap();
+    assert_eq!(put(&first,17).recv_timeout(TIMEOUT).unwrap(),Ok(WireValue::U64(17)));
+    assert_eq!(put(&second,99).recv_timeout(TIMEOUT).unwrap(),Ok(WireValue::U64(99)));
+    let pending_reply=get(&first);
+    assert_eq!(get(&first).recv_timeout(TIMEOUT).unwrap(),Ok(WireValue::U64(17)));
+    let original=[first.store().snapshot(),second.store().snapshot()];
+    let (mut batch,queued_put,queued_get)=with_worker_blocked(&vm,||{
+        let replies=(put(&first,19),get(&first));
+        (PausedCooperativeUpgradeBatch::acquire_preserving_mailboxes(&[&first,&second]).unwrap(),replies.0,replies.1)
+    });
+    await_boundary(&batch)?;
+    assert_eq!(first.actor().status().pending,2);
+    // SAFETY: signed DLL, validated native entrypoints and authenticated migration source.
+    let result=unsafe{updated.upgrade_paused_group_all(&mut batch,Arc::clone(caller_plan))};
+    let Err(CooperativeBatchError::Partial{completed:0,cause})=result else{
+        panic!("second Counter's code_change must fail before cutover: {result:?}");
+    };
+    assert!(format!("{cause:?}").contains("count rejected"),"{cause:?}");
+    assert_eq!(batch.completed(),0);
+    assert_eq!([first.store().snapshot(),second.store().snapshot()],original);
+    assert_eq!(first.current_code_image().version,1);
+    assert_eq!(second.current_code_image().version,1);
+    assert_eq!(queued_put.try_recv(),Err(TryRecvError::Empty));
+    assert_eq!(queued_get.try_recv(),Err(TryRecvError::Empty));
+    assert_eq!(batch.cancel().unwrap(),2);
+    assert_eq!(queued_put.recv_timeout(TIMEOUT).unwrap(),Ok(WireValue::U64(19)));
+    assert_eq!(queued_get.recv_timeout(TIMEOUT).unwrap(),Ok(WireValue::U64(19)));
+    assert_eq!(put(&second,5).recv_timeout(TIMEOUT).unwrap(),Ok(WireValue::U64(5)));
+
+    let (mut batch,queued_put,queued_get)=with_worker_blocked(&vm,||{
+        let replies=(put(&first,30),get(&first));
+        (PausedCooperativeUpgradeBatch::acquire_preserving_mailboxes(&[&first,&second]).unwrap(),replies.0,replies.1)
+    });
+    await_boundary(&batch)?;
+    assert_eq!(first.actor().status().pending,2);
+    // The caller's plan would reject all inputs. Only the ARB's signed hook may run.
+    let updates=unsafe{updated.upgrade_paused_group_all(&mut batch,Arc::clone(caller_plan))}
+        .map_err(|e|format!("signed code_change retry: {e:?}"))?;
+    assert_eq!(updates.len(),2);
+    assert_eq!(queued_put.try_recv(),Err(TryRecvError::Empty));
+    assert_eq!(queued_get.try_recv(),Err(TryRecvError::Empty));
+    assert_eq!(batch.resume_all().map_err(|(e,_)|format!("resume: {e:?}"))?,2);
+    assert_eq!(queued_put.recv_timeout(TIMEOUT).unwrap(),Ok(WireValue::U64(19)));
+    assert_eq!(queued_get.recv_timeout(TIMEOUT).unwrap(),Ok(WireValue::U64(30)));
+    assert_eq!(pending_reply.recv_timeout(TIMEOUT).unwrap(),Ok(WireValue::U64(17)));
+    for (index,actor,value) in [(0,&first,30),(1,&second,5)]{
+        assert_eq!(actor.actor().id(),identities[index]);
+        assert_eq!(actor.current_code_image().version,2);
+        let (_,state)=actor.store().snapshot();
+        assert_eq!(caller_plan.contract().read_state_field(&state,1).unwrap(),Value::Some(Box::new(Value::U64(value))));
+    }
+    vm.shutdown();
+    println!("signed stackless code_change: rename and type change, group rollback/retry, FIFO and unread replies preserved");
     Ok(())
 }

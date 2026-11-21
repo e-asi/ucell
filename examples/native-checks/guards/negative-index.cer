@@ -1,7 +1,7 @@
 // Windows x64 LLVM trap: a negative dynamic index must not read memory.
 fn read(values:[i64],index:i64)->i64 { values[index] }
 fn main()->i64 {
-    let values=[1,2];
-    let result=read(values[..],-1);
+    values=[1,2];
+    result=read(values[..],-1);
     return 99;
 }

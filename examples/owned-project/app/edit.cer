@@ -11,7 +11,7 @@ fn forward(value:Option<Result<Document,String>>)->Option<Result<Document,String
     value
 }
 fn title_bytes(values:Vec<Document>)->u64 {
-    let total:u64=0;
+    total:u64=0;
     for doc in values { total+=len(doc.title); }
     total
 }

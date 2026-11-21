@@ -1,0 +1,25 @@
+module service.inherited_gateway;
+import protocol.typed_codec;
+import protocol.json_record;
+import protocol.service_codec;
+
+pub actor InheritedGateway<C:ServiceCodec>{
+    state{codec:Option<C>=None;last:Option<C::Item>=None;}
+    on Configure(codec:C)->bool{state.codec=Some(codec);return true;}
+    on Handle(text:String)->Result<String,String>{
+        case clone(state.codec) of Some(codec) -> begin
+            value:C::Item=read_record(clone(codec),text)?;
+            accepted:Accepted<C>=Accepted::Record(ServiceRecord{codec:codec,value:value});
+            case accepted of Accepted::Record(record) -> begin
+                response=Encode::encode(clone(record.value));
+                state.last=Some(record.value);
+                return Ok(response);
+            end end
+        end; None -> begin return Err("codec not configured"); end end
+    }
+    on Snapshot()->Option<Record>{return clone(state.last);}
+    on Count()->Result<u64,String>{
+        case clone(state.last) of Some(value) -> begin return Ok(value.count); end; None -> begin return Err("no record"); end end
+    }
+    on Clear()->bool{state.last=None;return true;}
+}

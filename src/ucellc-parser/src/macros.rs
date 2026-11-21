@@ -1,0 +1,385 @@
+use super::*;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+const MAX_DEFINITIONS: usize = 128;
+const MAX_PARAMETERS: usize = 32;
+const MAX_DEPTH: usize = 32;
+const MAX_NESTING: usize = 64;
+const MAX_TOKENS: usize = 65_536;
+const MAX_EXPANSION_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Debug, Default)]
+pub struct MacroDefinitions(BTreeMap<(String, Option<usize>), Arc<Definition>>);
+
+impl MacroDefinitions {
+    pub(super) fn defined_names(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().map(|(name, _)| name.as_str())
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.values().map(|definition| definition.label.as_str())
+    }
+
+    pub fn source_bytes(&self) -> usize {
+        self.0.values().map(|definition| definition.source_bytes).sum()
+    }
+}
+
+#[derive(Debug)]
+struct Definition {
+    label: String,
+    parameters: Vec<String>,
+    body: Vec<Lexeme>,
+    source_bytes: usize,
+}
+
+#[derive(Clone, Debug)]
+struct Lexeme {
+    token: Token,
+    spelling: Arc<str>,
+    closes_type: bool,
+    opens_return_block: bool,
+}
+
+pub struct SourceContext<'a> {
+    pub file: &'a str,
+    pub synthetic_prefix_bytes: usize,
+    pub snippet: bool,
+}
+
+pub fn source_file_name(path: &Path) -> &str {
+    path.file_name().and_then(|name| name.to_str()).unwrap_or("<source>")
+}
+
+#[derive(Default)]
+pub(super) struct State<'a> {
+    pub definitions: MacroDefinitions,
+    pub source: &'a str,
+    pub file: &'a str,
+    pub source_start: usize,
+    pub line_starts: Vec<usize>,
+    pub module: Option<String>,
+    pub function: Option<(String, usize)>,
+    pub expression_depth: usize,
+    spellings: Option<Vec<Arc<str>>>,
+    depth: usize,
+    expanded_tokens: usize,
+    expanded_bytes: usize,
+    temporary: usize,
+}
+
+impl State<'_> {
+    pub fn expanding(&self) -> bool { self.depth != 0 }
+}
+
+pub fn starts_definition(tokens: &[Token]) -> bool {
+    matches!(tokens, [
+        Token { kind: Kind::Symbol("-"), .. },
+        Token { kind: Kind::Ident(name), .. },
+        ..
+    ] if name == "define")
+}
+
+pub(super) fn definition_name(tokens: &[Token]) -> Option<&str> {
+    if !starts_definition(tokens) { return None; }
+    match tokens.get(2..) {
+        Some([ Token { kind: Kind::Symbol("("), .. }, Token { kind: Kind::Ident(name), .. }, .. ]) => Some(name),
+        _ => None,
+    }
+}
+
+pub(super) fn builtin(name: &str) -> bool {
+    matches!(name, "LINE" | "FUNC_NAME" | "FUNC_ARITY" | "MODULE" | "MODULE_STRING" | "FILE")
+}
+
+fn symbol(kind: &Kind, expected: &str) -> bool {
+    matches!(kind, Kind::Symbol(value) if *value == expected)
+}
+
+fn span_error(span: Range<usize>, message: impl Into<String>) -> Diagnostic {
+    Diagnostic { span, message: message.into() }
+}
+
+fn stringifies(body: &[Lexeme], index: usize, parameters: &[String]) -> bool {
+    if !symbol(&body[index].token.kind, "??") { return false; }
+    let Some(previous) = index.checked_sub(1).and_then(|i| body.get(i)) else { return true; };
+    // A token that completes the left operand makes this the infix
+    // operator. In particular, a formal on the right of it is substituted
+    // normally, even when there is no whitespace around the operator.
+    match &previous.token.kind {
+        Kind::Ident(name) if !parameters.contains(name) => {
+            let before = index.checked_sub(2).and_then(|i| body.get(i));
+            let before_kind = before.map(|t| &t.token.kind);
+            if matches!(before_kind, Some(Kind::Symbol("." | "::" | "?"))) { return false; }
+            match name.as_str() {
+                "await" | "in" => true,
+                // Commas in macro expression bodies can introduce another
+                // operand. A braced return statement requires a semicolon.
+                "return" => matches!(before_kind, Some(Kind::Keyword("begin") | Kind::Symbol(";" | "->"))) ||
+                    before.is_some_and(|token| token.opens_return_block),
+                "after" => body[..index - 1].iter().any(|token|
+                    matches!(&token.token.kind, Kind::Ident(keyword) if keyword == "receive")),
+                _ => false,
+            }
+        }
+        Kind::Ident(_) | Kind::Integer(_) | Kind::UnsignedInteger(_) | Kind::WideInteger(_) |
+        Kind::Float(_) | Kind::String(_) | Kind::Atom(_) | Kind::Char(_) |
+        Kind::Keyword("end") | Kind::Symbol(")" | "]" | "}" | ">>" | "?") => false,
+        Kind::Symbol(">") => !previous.closes_type,
+        _ => true,
+    }
+}
+
+impl Parser<'_> {
+    fn lexeme(&self) -> Lexeme {
+        let token = self.current().clone();
+        let spelling = self.macros.spellings.as_ref().map_or_else(
+            || self.macros.source.get(token.span.clone()).unwrap_or("").into(),
+            |spellings| Arc::clone(&spellings[self.pos]),
+        );
+        Lexeme { token, spelling, closes_type: false, opens_return_block: false }
+    }
+
+    // Capture complete token trees before parsing expressions. The original
+    // spellings are needed even when an argument is only stringified.
+    fn macro_tokens(&mut self, stop_at_comma: bool) -> Result<Vec<Lexeme>, Diagnostic> {
+        let mut closers = Vec::new();
+        let mut tokens = Vec::new();
+        while !self.eof() {
+            let kind = &self.current().kind;
+            if closers.is_empty() && (symbol(kind, ")") || stop_at_comma && symbol(kind, ",")) {
+                break;
+            }
+            let previous = self.pos.checked_sub(1).map(|index| &self.tokens[index].kind);
+            let closes_type = symbol(kind, ">") && closers.last() == Some(&">");
+            match kind {
+                Kind::Symbol("(") => closers.push(")"),
+                Kind::Symbol("[") => closers.push("]"),
+                Kind::Symbol("{") => closers.push("}"),
+                Kind::Symbol("<<") => closers.push(">>"),
+                Kind::Symbol("<") if closers.last() == Some(&">") ||
+                    previous.is_some_and(|kind| symbol(kind, "::")) => closers.push(">"),
+                Kind::Symbol(">>") if closers.last() == Some(&">") => {
+                    closers.pop();
+                    if closers.last() == Some(&">") { closers.pop(); }
+                }
+                Kind::Symbol(">" | ">=") if closers.last() == Some(&">") => { closers.pop(); }
+                Kind::Keyword("case" | "if" | "begin") => closers.push("end"),
+                Kind::Ident(name) if name == "receive" && starts_receive_block(&self.tokens[self.pos..]) =>
+                    closers.push("end"),
+                Kind::Symbol(">>") if closers.last() == Some(&">>") => { closers.pop(); }
+                Kind::Symbol(close @ (")" | "]" | "}")) | Kind::Keyword(close @ "end") => {
+                    if closers.pop() != Some(*close) { return self.fail("unbalanced delimiters in macro"); }
+                }
+                _ => {}
+            }
+            if closers.len() > MAX_NESTING || tokens.len() == MAX_TOKENS {
+                return self.fail("macro token or delimiter limit exceeded");
+            }
+            let mut lexeme = self.lexeme();
+            lexeme.closes_type = closes_type;
+            if symbol(kind, "{") && matches!(&self.tokens[self.pos + 1..], [
+                Token { kind: Kind::Ident(name), .. },
+                Token { kind: Kind::Symbol("??"), .. },
+                ..
+            ] if name == "return") {
+                lexeme.opens_return_block = self.first_brace_separator() == Some(";");
+            }
+            tokens.push(lexeme);
+            self.advance();
+        }
+        if !closers.is_empty() { return self.fail("unclosed delimiter in macro"); }
+        if tokens.is_empty() { return self.fail("expected macro expression"); }
+        Ok(tokens)
+    }
+
+    pub(super) fn macro_definition(&mut self) -> Result<(), Diagnostic> {
+        let start = self.current().span.start;
+        self.expect("-")?;
+        self.expect("define")?;
+        self.expect("(")?;
+        let name = self.name()?;
+        if builtin(&name) { return self.fail(format!("system macro ?{name} is reserved")); }
+        let mut parameters = Vec::new();
+        let arity = if self.eat("(") {
+            if !self.at(")") {
+                loop {
+                    if parameters.len() >= MAX_PARAMETERS { return self.fail("too many macro parameters"); }
+                    let parameter = self.name()?;
+                    if parameters.contains(&parameter) {
+                        return self.fail(format!("duplicate macro parameter {parameter}"));
+                    }
+                    parameters.push(parameter);
+                    if !self.eat(",") { break; }
+                }
+            }
+            self.expect(")")?;
+            Some(parameters.len())
+        } else { None };
+        self.expect(",")?;
+        let body = self.macro_tokens(false)?;
+        self.expect(")")?;
+        let end = self.current().span.end;
+        self.expect(".")?;
+        for (index, lexeme) in body.iter().enumerate() {
+            if stringifies(&body, index, &parameters) &&
+                !matches!(body.get(index + 1).map(|next| &next.token.kind),
+                    Some(Kind::Ident(parameter)) if parameters.contains(parameter))
+            {
+                return Err(span_error(lexeme.token.span.clone(), "?? requires a parameter of this macro"));
+            }
+        }
+        let label = match arity {
+            Some(count) => format!("macro {name}/{count}"),
+            None => format!("macro {name}"),
+        };
+        let key = (name, arity);
+        if self.macros.definitions.0.contains_key(&key) {
+            return Err(span_error(start..end, format!("duplicate {label}")));
+        }
+        if self.macros.definitions.0.len() == MAX_DEFINITIONS {
+            return Err(span_error(start..end, "too many macro definitions"));
+        }
+        self.macros.definitions.0.insert(key, Arc::new(Definition {
+            label, parameters, body, source_bytes: end - start,
+        }));
+        Ok(())
+    }
+
+    fn system_macro(&self, name: &str, call: &Range<usize>) -> Result<Expr, Diagnostic> {
+        let file = self.macros.file;
+        let module = || self.macros.module.as_deref().unwrap_or_else(||
+            file.strip_prefix('<').and_then(|value| value.strip_suffix('>'))
+                .or_else(|| Path::new(file).file_stem().and_then(|stem| stem.to_str()))
+                .unwrap_or("source"));
+        let function = || self.macros.function.as_ref()
+            .ok_or_else(|| span_error(call.clone(), format!("?{name} requires an enclosing named function or Actor handler")));
+        let atom = |value: &str| {
+            if value.len() > MAX_ATOM_BYTES {
+                return Err(span_error(call.clone(), format!("?{name} exceeds the {MAX_ATOM_BYTES}-byte atom limit")));
+            }
+            Ok(Expr::Atom(value.to_owned()))
+        };
+        match name {
+            "LINE" => Ok(Expr::Integer(self.macros.line_starts.partition_point(|start| *start <= call.start) as i64)),
+            "FILE" => Ok(Expr::String(file.to_owned())),
+            "MODULE" => atom(module()),
+            "MODULE_STRING" => Ok(Expr::String(module().to_owned())),
+            "FUNC_NAME" => atom(&function()?.0),
+            "FUNC_ARITY" => Ok(Expr::Integer(function()?.1 as i64)),
+            _ => unreachable!("system macro name checked before expansion"),
+        }
+    }
+
+    pub(super) fn macro_expression(&mut self) -> Result<Expr, Diagnostic> {
+        let call = self.current().span.clone();
+        if self.eat("??") {
+            return Err(span_error(call, "?? requires a macro parameter inside its definition"));
+        }
+        self.expect("?")?;
+        let name = self.name()?;
+        let mut arguments = Vec::new();
+        let arity = if self.eat("(") {
+            if !self.at(")") {
+                loop {
+                    if arguments.len() == MAX_PARAMETERS { return self.fail("too many macro arguments"); }
+                    arguments.push(self.macro_tokens(true)?);
+                    if !self.eat(",") { break; }
+                }
+            }
+            self.expect(")")?;
+            Some(arguments.len())
+        } else { None };
+        if builtin(&name) {
+            if arity.is_some() { return Err(span_error(call, format!("system macro ?{name} takes no parentheses"))); }
+            return self.system_macro(&name, &call);
+        }
+        let Some(definition) = self.macros.definitions.0.get(&(name.clone(), arity)).cloned() else {
+            let suffix = arity.map_or_else(String::new, |count| format!("/{count}"));
+            return Err(span_error(call, format!("undefined macro ?{name}{suffix}")));
+        };
+        if self.macros.depth == MAX_DEPTH {
+            return Err(span_error(call, format!("macro expansion of ?{name} exceeds {MAX_DEPTH} nested calls")));
+        }
+        let mut expanded = Vec::new();
+        let remaining = MAX_TOKENS - self.macros.expanded_tokens;
+        let remaining_bytes = MAX_EXPANSION_BYTES - self.macros.expanded_bytes;
+        let mut bytes = 0;
+        let mut body = definition.body.iter().enumerate().peekable();
+        while let Some((index, lexeme)) = body.next() {
+            let parameter = |kind: &Kind| match kind {
+                Kind::Ident(name) => definition.parameters.iter().position(|parameter| parameter == name),
+                _ => None,
+            };
+            let generated = |kind, spelling| Lexeme {
+                token: Token { kind, span: call.clone() }, spelling, closes_type: false, opens_return_block: false,
+            };
+            let previous_len = expanded.len();
+            if stringifies(&definition.body, index, &definition.parameters) {
+                let (_, formal) = body.next().expect("validated stringification");
+                let index = parameter(&formal.token.kind).expect("validated macro parameter");
+                let parts = arguments[index].iter().filter_map(|token|
+                    (!token.spelling.is_empty()).then_some(token.spelling.as_ref())).collect::<Vec<_>>();
+                if parts.iter().map(|part| part.len() + 1).sum::<usize>() > remaining_bytes - bytes {
+                    return Err(span_error(call, "macro stringification exceeds byte limit"));
+                }
+                let text = parts.join(" ");
+                let spelling = format!("{text:?}").into();
+                expanded.push(generated(Kind::String(text), spelling));
+            } else if symbol(&lexeme.token.kind, "?") &&
+                body.peek().is_some_and(|(_, next)| matches!(next.token.kind, Kind::Ident(_)))
+            {
+                // A macro selector is distinct from an expression parameter.
+                expanded.push(generated(lexeme.token.kind.clone(), Arc::clone(&lexeme.spelling)));
+                let (_, selector) = body.next().expect("peeked macro selector");
+                expanded.push(generated(selector.token.kind.clone(), Arc::clone(&selector.spelling)));
+            } else if let Some(index) = parameter(&lexeme.token.kind) {
+                if expanded.len() + arguments[index].len() + 2 > remaining {
+                    return Err(span_error(call, "macro expansion exceeds token limit"));
+                }
+                if arguments[index].iter().map(|token| token.spelling.len()).sum::<usize>() > remaining_bytes - bytes {
+                    return Err(span_error(call, "macro expansion exceeds byte limit"));
+                }
+                expanded.push(generated(Kind::Symbol("("), "".into()));
+                expanded.extend(arguments[index].iter().cloned());
+                expanded.push(generated(Kind::Symbol(")"), "".into()));
+            } else {
+                expanded.push(generated(lexeme.token.kind.clone(), Arc::clone(&lexeme.spelling)));
+            }
+            if expanded.len() > remaining { return Err(span_error(call, "macro expansion exceeds token limit")); }
+            bytes += expanded[previous_len..].iter().map(|token| token.spelling.len()).sum::<usize>();
+            if bytes > remaining_bytes { return Err(span_error(call, "macro expansion exceeds byte limit")); }
+        }
+        self.macros.expanded_tokens += expanded.len();
+        self.macros.expanded_bytes += bytes;
+        expanded.push(Lexeme {
+            token: Token { kind: Kind::Eof, span: call }, spelling: "".into(), closes_type: false, opens_return_block: false,
+        });
+        let (tokens, spellings) = expanded.into_iter().map(|lexeme| (lexeme.token, lexeme.spelling)).unzip();
+        let previous_tokens = std::mem::replace(&mut self.tokens, tokens);
+        let previous_pos = std::mem::replace(&mut self.pos, 0);
+        let previous_spellings = self.macros.spellings.replace(spellings);
+        self.macros.depth += 1;
+        let result = self.expression(0).and_then(|value| {
+            if self.eof() { Ok(value) } else { self.fail("macro body must expand to one expression") }
+        });
+        self.macros.depth -= 1;
+        self.macros.spellings = previous_spellings;
+        self.pos = previous_pos;
+        self.tokens = previous_tokens;
+        result
+    }
+
+    pub(super) fn synthetic_macro_group(&self) -> bool {
+        self.macros.spellings.as_ref().is_some_and(|spellings| spellings[self.pos].is_empty())
+    }
+
+    pub(super) fn binding_id(&mut self) -> String {
+        let offset = self.current().span.start;
+        if self.macros.depth == 0 { return offset.to_string(); }
+        self.macros.temporary += 1;
+        format!("{offset}_macro_{}", self.macros.temporary)
+    }
+}

@@ -1,0 +1,7 @@
+module main;
+import limits;
+
+fn main() -> u16 {
+    {number, enabled} = limits.keep({limits.ANSWER, true});
+    if enabled -> number; _ -> 0 end
+}

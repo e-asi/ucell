@@ -1,5 +1,5 @@
 fn main()->bool {
-    let monitor=monitor_node("beta@host-b");
-    let event=node_down(monitor,0);
+    monitor=monitor_node("beta@host-b");
+    event=node_down(monitor,0);
     return demonitor_node(monitor);
 }

@@ -11,4 +11,4 @@ ucellc emit-owned-async-mir examples/async-owned/main.cer workflow
 
 Rust 嵌入示例位于 `examples/vm-actor-bridge/src/bin/owned_async.rs`。Frame 每次 poll 有限指令，等待后只接纳匹配的一次性票据与类型化结果，不重放前段。该示例仅提供模拟 enrich 的回复，本批没有运行任何程序或 I/O。
 
-边界限制与编码语义见[Actor 与异步 Owned 值](../../docs/Actor与异步Owned值.md)。后续已加入具体同步 helper 和显式 async Actor driver，见[可暂停调用与异步 Actor](../../docs/可暂停调用与异步Actor.md)；自动 Reactor 提交与原生 Owned continuation ABI 仍待开发。
+边界限制与编码语义见[Actor 与异步 Owned 值](../../docs/architecture/runtime/Actor与异步Owned值.md)。后续已加入具体同步 helper 和显式 async Actor driver，见[可暂停调用与异步 Actor](../../docs/architecture/runtime/可暂停调用与异步Actor.md)；自动 Reactor 提交与原生 Owned continuation ABI 仍待开发。

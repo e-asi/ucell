@@ -1,51 +1,51 @@
 actor Worker {
-    on @id(1) Ping(value:u64)->u64 { return value+1; }
+    on Ping(value:u64)->u64 { return value+1; }
 }
 fn targets(lookup:Result<RemoteRef<Worker>,String>)->Vec<RemoteRef<Worker>> {
-    let found:Vec<RemoteRef<Worker>>=vec_new();
-    match lookup {
-        Ok(target)=>{vec_push(found,target);},
-        Err(reason)=>{print(reason);}
-    }
+    found:Vec<RemoteRef<Worker>>=vec_new();
+    case lookup of
+        Ok(target) -> begin vec_push(found,target); end;
+        Err(reason) -> begin print(reason); end
+    end
     return found;
 }
 fn saved(candidate:Option<RemoteRef<Worker>>)->Vec<RemoteRef<Worker>> {
-    let found:Vec<RemoteRef<Worker>>=vec_new();
-    match candidate {
-        Some(target)=>{vec_push(found,target);},
-        None=>{}
-    }
+    found:Vec<RemoteRef<Worker>>=vec_new();
+    case candidate of
+        Some(target) -> begin vec_push(found,target); end;
+        None -> begin end
+    end
     return found;
 }
 actor Controller {
-    state { @id(1) target:Option<RemoteRef<Worker>>=None }
-    on @id(1) Connect(node:String)->bool {
-        let previous=trap_exit(Controller,true);
-        let lookup=remote(Worker,node,"worker");
-        let found=targets(lookup);
-        if len(found)==0 { return false; }
+    state { target:Option<RemoteRef<Worker>>=None }
+    on Connect(node:String)->bool {
+        previous=trap_exit(Controller,true);
+        lookup=remote(Worker,node,"worker");
+        found=targets(lookup);
+        if len(found)==0  -> begin  return false;  end end
         state.target=Some(found[0]);
         return link_remote(found[0],Worker);
     }
-    on @id(2) Poll(timeout:u64)->Option<RemoteActorDown> {
+    on Poll(timeout:u64)->Option<RemoteActorDown> {
         return receive_remote_exit(Controller,timeout);
     }
-    on @id(3) Unlink()->bool {
-        let found=saved(state.target);
+    on Unlink()->bool {
+        found=saved(state.target);
         state.target=None;
-        if len(found)==0 { return false; }
+        if len(found)==0  -> begin  return false;  end end
         return unlink_remote(found[0],Worker);
     }
-    on @id(4) Probe(node:String)->Option<RemoteActorDown> {
-        let previous=trap_exit(Controller,true);
-        let lookup=remote(Worker,node,"worker");
-        let found=targets(lookup);
-        if len(found)==0 { return None; }
+    on Probe(node:String)->Option<RemoteActorDown> {
+        previous=trap_exit(Controller,true);
+        lookup=remote(Worker,node,"worker");
+        found=targets(lookup);
+        if len(found)==0  -> begin  return None;  end end
         state.target=Some(found[0]);
-        let linked=link_remote(found[0],Worker);
-        let reference=remote_request(found[0],Worker::Ping(7));
-        let reply=receive(reference,Worker::Ping,1000);
+        linked=link_remote(found[0],Worker);
+        reference=remote_request(found[0],Worker::Ping(7));
+        reply=receive(reference,Worker::Ping,1000);
         return receive_remote_exit(Controller,2000);
     }
-    on @id(5) Crash(divisor:i64)->i64 { return 100/divisor; }
+    on Crash(divisor:i64)->i64 { return 100/divisor; }
 }

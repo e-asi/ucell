@@ -1,0 +1,91 @@
+module main;
+import std.bigint;
+import std.decimal;
+import std.list;
+import std.queue;
+import std.set;
+import std.stack;
+import std.tree;
+
+fn main() -> Result<String, String> {
+    queue: std::queue::Queue<u64> = std.queue.new();
+    queue = std.queue.push(queue, 1);
+    queue = std.queue.push(queue, 2);
+    {next_queue, first} = std.queue.pop(queue);
+    next_queue = std.queue.push(next_queue, 3);
+    {last_queue, second} = std.queue.pop(next_queue);
+    {empty_queue, third} = std.queue.pop(last_queue);
+    assert(case first of Some(value) -> value == 1; None -> false end);
+    assert(case second of Some(value) -> value == 2; None -> false end);
+    assert(case third of Some(value) -> value == 3; None -> false end);
+    assert(std.queue.size(clone(empty_queue)) == 0);
+    {same_queue, absent} = std.queue.pop(empty_queue);
+    assert(case absent of None -> true; Some(_) -> false end);
+
+    stack: std::stack::Stack<atom> = std.stack.new();
+    stack = std.stack.push(stack, 'first');
+    stack = std.stack.push(stack, 'second');
+    {next_stack, top} = std.stack.pop(stack);
+    assert(case top of Some(value) -> value == 'second'; None -> false end);
+    assert(std.stack.size(next_stack) == 1);
+
+    set: std::set::Set<atom> = std.set.new();
+    set = std.set.insert(set, 'ready');
+    set = std.set.insert(set, 'ready');
+    assert(std.set.size(clone(set)) == 1);
+    assert(std.set.contains(clone(set), 'ready'));
+    set = std.set.remove(set, 'ready');
+    assert(std.set.size(set) == 0);
+
+    empty_list: std::list::List<char> = std.list.new();
+    list = std.list.cons(c'λ', empty_list)?;
+    first_link = std.list.uncons(list)?;
+    case first_link of
+        Some(pair) -> begin
+            {head, tail} = pair;
+            assert(head == c'λ');
+            rest = std.list.uncons(tail)?;
+            assert(case rest of None -> true; Some(_) -> false end);
+        end;
+        None -> return Err("expected a list element");
+    end
+
+    empty_tree: std::tree::Tree<u64> = std.tree.new();
+    leaf = std.tree.node(2, clone(empty_tree), clone(empty_tree))?;
+    tree = std.tree.node(1, leaf, empty_tree)?;
+    assert(std.tree.size(clone(tree))? == 2);
+    root = std.tree.split(tree)?;
+    case root of
+        Some(parts) -> begin
+            {value, left, right} = parts;
+            assert(value == 1);
+            assert(std.tree.size(left)? == 1);
+            assert(std.tree.size(right)? == 0);
+        end;
+        None -> return Err("expected a tree node");
+    end
+
+    negative = std.bigint.parse("-340282366920938463463374607431768211456")?;
+    ten = std.bigint.from_u64(10);
+    product = std.bigint.multiply(negative, ten);
+    assert(std.bigint.format(product)? == "-3402823669209384634633746074317682114560");
+    difference = std.bigint.subtract(std.bigint.from_u64(2), std.bigint.from_u64(5));
+    assert(std.bigint.compare(difference, std.bigint.parse("-3")?) == 0);
+    {quotient, rest} = std.bigint.divmod(std.bigint.parse("-999")?, std.bigint.from_u64(10))?;
+    assert(std.bigint.format(quotient)? == "-99");
+    assert(std.bigint.format(rest)? == "-9");
+    zero_division = std.bigint.divmod(std.bigint.from_u64(1), std.bigint.from_u64(0));
+    assert(case zero_division of Err(_) -> true; Ok(_) -> false end);
+
+    a = std.decimal.parse("0.1")?;
+    b = std.decimal.parse("0.20")?;
+    sum = std.decimal.add(a, b);
+    factor = std.decimal.parse("-0.50")?;
+    exact = std.decimal.multiply(sum, factor)?;
+    assert(std.decimal.format(std.decimal.round(std.decimal.parse("2.345")?, 2)?)? == "2.34");
+    assert(std.decimal.format(std.decimal.round(std.decimal.parse("-2.355")?, 2)?)? == "-2.36");
+    assert(std.decimal.format(std.decimal.divide(std.decimal.parse("1")?, std.decimal.parse("3")?, 4)?)? == "0.3333");
+    bad_sign = std.decimal.parse(".-3");
+    assert(case bad_sign of Err(_) -> true; Ok(_) -> false end);
+    std.decimal.format(exact)
+}

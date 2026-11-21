@@ -3,8 +3,8 @@
 
 // Sum locals and integer scalars both carry SSA values across loop backedges.
 fn collect(limit:i64)->Option<i64>{
-    let i:i64=0;
-    let last:Option<i64>=None();
+    i:i64=0;
+    last:Option<i64>=None();
     while i<limit{
         i+=1;
         last=Some(i);
@@ -12,23 +12,23 @@ fn collect(limit:i64)->Option<i64>{
     return last;
 }
 
-// Loop conditions may use lazy && and typed function calls.
+// Loop conditions may use andalso and typed function calls.
 fn below_limit(x:i64)->bool{
     return x<6;
 }
 
 fn nested()->Result<i64,bool>{
-    let outer:i64=0;
-    let sum:i64=0;
+    outer:i64=0;
+    sum:i64=0;
     while outer<3{
-        let inner:i64=0;
+        inner:i64=0;
         while inner<2{
             sum+=outer+inner;
             inner+=1;
         }
         outer+=1;
     }
-    while (sum<20)&&below_limit(sum){
+    while (sum<20) andalso below_limit(sum){
         sum+=1;
     }
     return Ok(sum);

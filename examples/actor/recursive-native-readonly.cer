@@ -8,33 +8,33 @@ module examples.actor.recursive_native;
 // ucellc actor-nested-llvm-build recursive-native-readonly.cer Inbox 1 ./out-build
 actor Inbox {
     state {
-        @id(1) last:Option<Result<u64,bool>>=Some(Ok(18446744073709551615))
-        @id(2) enabled:bool=true
+        last:Option<Result<u64,bool>>=Some(Ok(18446744073709551615))
+        enabled:bool=true
     }
 
-    @id(7) Echo(message:Option<Result<u64,bool>>)
+    Echo(message:Option<Result<u64,bool>>)
         ->Option<Result<u64,bool>> {
         return message;
     }
 
-    @id(9) Current()->Option<Result<u64,bool>> {
+    Current()->Option<Result<u64,bool>> {
         return state.last;
     }
 
-    @id(11) Inspect(value:Option<Result<u64,bool>>)
+    Inspect(value:Option<Result<u64,bool>>)
         ->Option<Result<u64,bool>> {
-        match value {
-            Some(inner)=>{
-                match inner {
-                    Ok(number)=>{return Some(Ok(number));},
-                    Err(reason)=>{return Some(Err(reason));}
-                }
-            },
-            None=>{return state.last;}
-        }
+        case value of
+            Some(inner) -> begin
+                case inner of
+                    Ok(number) -> begin return Some(Ok(number)); end;
+                    Err(reason) -> begin return Some(Err(reason)); end
+                end
+            end;
+            None -> begin return state.last; end
+        end
     }
 
-    @id(13) Enabled(flag:bool)->bool {
-        return flag && state.enabled;
+    Enabled(flag:bool)->bool {
+        return flag andalso state.enabled;
     }
 }

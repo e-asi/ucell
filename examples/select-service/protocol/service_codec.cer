@@ -1,0 +1,37 @@
+module protocol.service_codec;
+import protocol.typed_codec;
+import protocol.json_record;
+
+trait RecordSource:Decode<Item=Record>{}
+trait AuditedSource:Decode<Item=Record>+CodecInfo{}
+trait ServiceCodec:RecordSource+AuditedSource
+where Self::Item:Validate+Encode{
+    fn read(codec:Self,text:String)->Result<Self::Item,String>{
+        assert(len(ServiceCodec::name(clone(codec)))>0);
+        return ServiceCodec::checked(codec,text);
+    }
+    fn callback(codec:Self)->Fn<String,Result<Self::Item,String>>{
+        return fn[codec:Self](text:String)->Result<Self::Item,String>{return ServiceCodec::read(codec,text);};
+    }
+}
+impl RecordSource for JsonRecordCodec{}
+impl AuditedSource for JsonRecordCodec{}
+impl ServiceCodec for JsonRecordCodec{}
+
+pub struct Traced<C>{inner:C}
+impl<T:ServiceCodec> Decode for Traced<T>{
+    type Item=T::Item;
+    fn decode(codec:Self,text:String)->Result<Self::Item,String>{return ServiceCodec::decode(codec.inner,text);}
+}
+impl<T:ServiceCodec> CodecInfo for Traced<T>{
+    fn name(codec:Self)->String{return ServiceCodec::name(codec.inner);}
+}
+impl<C:ServiceCodec> RecordSource for Traced<C>{}
+impl<C:ServiceCodec> AuditedSource for Traced<C>{}
+impl<C:ServiceCodec> ServiceCodec for Traced<C>{}
+
+pub struct ServiceRecord<C:ServiceCodec>{codec:C,value:C::Item}
+pub enum Accepted<C:ServiceCodec>{Record(ServiceRecord<C>)}
+pub fn read_record<C:ServiceCodec>(codec:C,text:String)->Result<C::Item,String>{
+    return ServiceCodec::read(codec,text);
+}

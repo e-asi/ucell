@@ -1,0 +1,34 @@
+-define(prefer(value, fallback), value ?? fallback).
+-define(trace(value, fallback), {??fallback, value??fallback}).
+-define(trace_return(fallback), {return ?? fallback, ??fallback, return??fallback}).
+-define(spell(value), ??value).
+-define(default_number, None ?? 7).
+
+present(): Option<u64> -> print("s"), Some(20).
+absent(): Option<u64> -> print("n"), None.
+fallback(): u64 -> print("f"), 22.
+skipped(): u64 -> print("unexpected"), 0.
+
+choose(return: Option<i64>): i64 ->
+    {first, source, last} = ?trace_return(6 * 7),
+    assert(str_eq(source, "6 * 7")),
+    assert(first == last),
+    last.
+
+direct_return(return: Option<u64>): u64 -> return ?? 42.
+
+main(): u64 ->
+    {source, first} = ?trace(present(), skipped()),
+    assert(str_eq(source, "skipped ( )")),
+    assert(str_eq(?spell(present() ?? skipped()), "present ( ) ?? skipped ( )")),
+    second = ?prefer(absent(), None() ?? fallback()),
+    direct: u64 = Some(42) ?? skipped(),
+    assert(direct == 42),
+    assert(?default_number == 7),
+    assert(choose(None) == 42),
+    assert(choose(Some(20)) == 20),
+    assert(direct_return(None) == 42),
+    assert(direct_return(Some(20)) == 20),
+    answer = first + second,
+    print_u64(answer),
+    answer.

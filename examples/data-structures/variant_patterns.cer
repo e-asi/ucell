@@ -1,0 +1,25 @@
+module variant_patterns;
+import std.list;
+
+enum Event { Data(Map<atom, List<i64>>), Idle }
+struct Point { x: i64 }
+
+fn input() -> Event {
+    print("once");
+    Event::Data(#{'items' => [42, 42]})
+}
+
+fn main() -> i64 {
+    event = input();
+    selected = case clone(event) of
+        Event::Data(#{'missing' := [a, a]}) -> 0;
+        Event::Data(#{'items' := [a, a]}) -> a;
+        _ -> 0
+    end;
+
+    n = 0;
+    Event::Data(#{'items' := [n, n]}) = event;
+    Ok(Point {x}): Result<Point, String> = Ok(Point {x: selected});
+    Some({n, n}) = Some({n, x});
+    n
+}

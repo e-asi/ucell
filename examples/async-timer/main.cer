@@ -1,11 +1,11 @@
 actor Clock {
-    state { @id(1) value:String="" @id(2) ticks:u64=0 }
-    async on @id(1) After(text:String,milliseconds:u64)->String {
+    state { value:String="" ticks:u64=0 }
+    async on After(text:String,milliseconds:u64)->String {
         state.value="waiting";
         await std::time::sleep_ms(milliseconds);
         state.value=text;
         state.ticks+=1;
         return state.value;
     }
-    on @id(2) Peek()->String { return state.value; }
+    on Peek()->String { return state.value; }
 }

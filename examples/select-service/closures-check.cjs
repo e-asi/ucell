@@ -11,11 +11,11 @@ for(const native of [false,true]){
 }
 const transcript=[
  'fn id<T>(value:T)->T{std::time::sleep_ms(0);return value;}fn capture()->String{print("created");std::time::sleep_ms(0);return "saved:";}fn render(prefix:String,n:u64)->String{std::time::sleep_ms(0);return str_concat(prefix,std::json::stringify(std::json::unsigned(n)));}',
- 'let callback:Fn<u64,String>=fn_ref(render,capture());','callback(1)',
- 'let identity:Fn<u64,u64>=fn_ref(id);','identity(7)',
+ 'callback:Fn<u64,String>=fn_ref(render,capture());','callback(1)',
+ 'identity:Fn<u64,u64>=fn_ref(id);','identity(7)',
  'fn render(prefix:String,n:u64)->String{std::time::sleep_ms(0);return str_concat(prefix,str_concat("v2:",std::json::stringify(std::json::unsigned(n))));}',
  'callback(2)','fn render(prefix:u64,n:u64)->String{return "invalid";}','callback(3)',
- 'let lost:Fn<u64,String>=fn_ref(render,"discarded:");assert(false);',':bindings',':quit',
+ 'lost:Fn<u64,String>=fn_ref(render,"discarded:");assert(false);',':bindings',':quit',
 ].join('\n')+'\n';fs.writeFileSync(path.join(work,'shell.input.txt'),transcript);
 const lines=execute('shell',['shell','--json'],transcript).trim().split(/\r?\n/).map(JSON.parse),replies=lines.filter(r=>r.requestId);
 assert.equal(replies.length,10);for(const i of [0,1,2,3,4,5,6,8])assert(replies[i].ok,JSON.stringify(replies[i]));

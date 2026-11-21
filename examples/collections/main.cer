@@ -1,13 +1,13 @@
 fn window()->[i64] {
-    let values=[2,3,5,7];
+    values=[2,3,5,7];
     values[1..3]
 }
 fn main()->i64 {
-    let values=window();
+    values=window();
     print("sum=");
     print_i64(values[0]+values[1]);
     print("; ");
-    let greeting=str_concat("你","好");
+    greeting=str_concat("你","好");
     print(greeting);
     print("\n");
     return 0;

@@ -5,17 +5,17 @@ module examples.nested_loop;
 // Internal native ABI only; not a stable cross-CodeImage wire format.
 
 fn iterate(limit:u64)->Option<Result<u64,bool>>{
-    let step:u64=0;
-    let latest:Option<Result<u64,bool>>=None();
-    while step<limit && step<10{
+    step:u64=0;
+    latest:Option<Result<u64,bool>>=None();
+    while step<limit andalso step<10{
         step+=1;
-        if step==2{
+        if step==2 -> begin
             continue;
-        }
+         end end
         latest=Some(Ok(step*2));
-        if step==6{
+        if step==6 -> begin
             break;
-        }
+         end end
     }
     return latest;
 }

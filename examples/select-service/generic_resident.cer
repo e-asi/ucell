@@ -1,0 +1,17 @@
+// Local service: generic cells, typed messages and implicit suspension.
+struct Envelope<T>{value:T}
+actor Holder<T>{
+ state{cell:Option<Shared<Envelope<T>>>=None;}
+ on Put(value:T)->Result<bool,String>{cell:Shared<Envelope<T>>=shared_new(Envelope{value:value})?;state.cell=Some(cell);return Ok(true);}
+ on Read()->Result<T,String>{case state.cell of Some(cell) -> begin item:Envelope<T>=shared_get(cell)?;return Ok(item.value); end; None -> begin return Err("empty"); end end}
+}
+actor Root{
+ state{holder:Option<ActorRef<Holder<String>>>=None;}
+ on Init(value:String)->Result<bool,String>{
+  case state.holder of Some(old) -> begin return Err("already initialized"); end; None -> begin end end
+  holder=spawn(Holder::<String>);pending=request(holder,Holder::<String>::Put(value));
+  case receive(pending,Holder::<String>::Put,1000)? of Some(result) -> begin result?;state.holder=Some(holder);return Ok(true); end; None -> begin stop(holder,Holder::<String>);return Err("put timeout"); end end
+ }
+ on Read()->Result<String,String>{case state.holder of Some(holder) -> begin pending=request(holder,Holder::<String>::Read());case receive(pending,Holder::<String>::Read,1000)? of Some(result) -> begin return result; end; None -> begin return Err("read timeout"); end end end; None -> begin return Err("missing"); end end}
+ on Clear(){case state.holder of Some(holder) -> begin stop(holder,Holder::<String>);state.holder=None; end; None -> begin end end}
+}

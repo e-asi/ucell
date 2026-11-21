@@ -1,0 +1,29 @@
+module composite_patterns;
+import std.list;
+
+struct Reading { value: i64, source: atom }
+
+fn input() -> {Reading, Map<atom, List<i64>>} {
+    print("once");
+    readings: List<i64> = [42, 42];
+    {Reading { value: 42, source: 'sensor' }, #{'samples' => readings}}
+}
+
+fn main() -> i64 {
+    first = case input() of
+        {Reading {value: n}, #{'missing' := [n, n]}} -> 0;
+        {Reading {value: n, source: 'sensor'}, #{'samples' := [n | [n]]}} -> n;
+        _ -> 0
+    end;
+    assert(first == 42);
+    assert(case [[20, 3], [22, 3]] of
+        [[a | rest], [b | rest]] -> a + b == 42;
+        _ -> false
+    end);
+    assert(case [1, 2] of
+        [n, n] -> false;
+        [_, _] -> true;
+        _ -> false
+    end);
+    first
+}

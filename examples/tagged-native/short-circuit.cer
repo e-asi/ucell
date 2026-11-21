@@ -8,8 +8,8 @@ fn ready()->Result<bool,bool>{
 fn allow(flag:bool)->Result<bool,bool>{
     // ready() executes only if flag is true. An Err propagates
     // out of allow() without evaluating the remaining expression.
-    let both:bool = flag && ready()?;
-    return Ok(both || false);
+    both:bool = flag andalso ready()?;
+    return Ok(both orelse false);
 }
 
 fn observe(n:i64)->i64{

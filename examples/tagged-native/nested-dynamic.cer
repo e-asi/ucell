@@ -4,28 +4,28 @@ module examples.nested_dynamic;
 // SSA profile. All values are live SSA aggregates, not folded constants.
 // The native result shape is Option<Result<u64,bool>> ([24 x i8]).
 fn choose(value:Option<Result<u64,bool>>)->Option<Result<u64,bool>>{
-    match value{
-        Some(inner)=>{
-            match inner{
-                Ok(number)=>{return Some(Ok(number));},
-                Err(reason)=>{return Some(Err(reason));}
-            }
-        },
-        None=>{return None();}
-    }
+    case value of
+        Some(inner) -> begin
+            case inner of
+                Ok(number) -> begin return Some(Ok(number)); end;
+                Err(reason) -> begin return Some(Err(reason)); end
+            end
+        end;
+        None -> begin return None(); end
+    end
 }
 
-fn select(flag:bool)->Option<Result<u64,bool>>{
-    let selected:Option<Result<u64,bool>>=None();
-    if flag{
+fn build_result(flag:bool)->Option<Result<u64,bool>>{
+    selected:Option<Result<u64,bool>>=None();
+    if flag -> begin
         selected=Some(Ok(18446744073709551615));
-    }else{
+     end; _ -> begin
         selected=Some(Err(true));
-    }
+     end end
     return selected;
 }
 
 fn main()->Option<Result<u64,bool>>{
-    let value:Option<Result<u64,bool>>=select(true);
+    value:Option<Result<u64,bool>>=build_result(true);
     return choose(value);
 }

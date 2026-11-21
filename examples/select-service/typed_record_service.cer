@@ -1,0 +1,18 @@
+module typed_record_service;
+import protocol.typed_codec;
+import protocol.json_record;
+import service.typed_records;
+
+fn main()->Result<String,String>{
+    text:String="{\"name\":\"demo\",\"count\":3}";
+    args=std::env::args();if len(args)>0 -> begin text=clone(args[0]); end end
+    records=spawn(Records::<JsonRecordCodec>);
+    configure=request(records,Records::<JsonRecordCodec>::Configure(JsonRecordCodec{limit:100}));
+    case receive(configure,Records::<JsonRecordCodec>::Configure,1000)? of
+        Some(done) -> begin assert(done); end; None -> begin stop(records,Records::<JsonRecordCodec>);return Err("configure timeout"); end
+    end
+    pending=request(records,Records::<JsonRecordCodec>::Handle(text));
+    reply=receive(pending,Records::<JsonRecordCodec>::Handle,1000);
+    stop(records,Records::<JsonRecordCodec>);
+    case reply? of Some(value) -> begin return value; end; None -> begin return Err("handle timeout"); end end
+}

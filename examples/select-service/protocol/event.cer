@@ -1,7 +1,7 @@
 module protocol.event;
 enum Event{Packet(Result<Option<Binary>,String>),Timeout(u64)}
 fn packet(socket:u64)->Event {
-    let result:Result<Option<Binary>,String>=std::net::tcp_read_frame(socket,4096);
+    result:Result<Option<Binary>,String>=std::net::tcp_read_frame(socket,4096);
     return Event::Packet(result);
 }
 fn deadline(milliseconds:u64)->Event {

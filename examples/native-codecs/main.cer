@@ -1,51 +1,51 @@
 // Exercises all text/JSON primitives in an LLVM executable.
 fn roundtrip(text:String)->Result<String,String> {
-    let bytes:Binary=std::text::encode_utf8(text);
-    let hex:String=std::binary::hex_encode(bytes);
-    match std::binary::hex_decode(hex) {
-        Ok(decoded)=>{return std::text::decode_utf8(decoded);},
-        Err(error)=>{return Err(error);},
-    }
+    bytes:Binary=std::text::encode_utf8(text);
+    hex:String=std::binary::hex_encode(bytes);
+    case std::binary::hex_decode(hex) of
+        Ok(decoded) -> begin return std::text::decode_utf8(decoded); end;
+        Err(error) -> begin return Err(error); end
+    end
 }
 fn main()->u64 {
-    let text:String="你好 🌍\n";
-    match roundtrip(clone(text)) {Ok(value)=>{assert(str_eq(value,text));},Err(error)=>{assert(false);}}
+    text:String="你好 🌍\n";
+    case roundtrip(clone(text)) of Ok(value) -> begin assert(str_eq(value,text)); end; Err(error) -> begin assert(false); end end
     assert(str_eq(std::binary::hex_encode(std::text::encode_utf8("")),""));
-    match std::text::decode_utf8(<<255>>) {Ok(value)=>{assert(false);},Err(error)=>{assert(str_contains(error,"UTF-8"));}}
-    match std::binary::hex_decode("abc") {Ok(value)=>{assert(false);},Err(error)=>{}}
-    match std::binary::hex_decode("zz") {Ok(value)=>{assert(false);},Err(error)=>{}}
-    let values:Vec<Json>=vec_new();
+    case std::text::decode_utf8(<<255>>) of Ok(value) -> begin assert(false); end; Err(error) -> begin assert(str_contains(error,"UTF-8")); end end
+    case std::binary::hex_decode("abc") of Ok(value) -> begin assert(false); end; Err(error) -> begin end end
+    case std::binary::hex_decode("zz") of Ok(value) -> begin assert(false); end; Err(error) -> begin end end
+    values:Vec<Json>=vec_new();
     vec_push(values,std::json::null());
     vec_push(values,std::json::boolean(true));
     vec_push(values,std::json::integer(-42));
     vec_push(values,std::json::unsigned(18446744073709551615));
     vec_push(values,std::json::string(text));
-    let array:Json=std::json::array(values);
-    match std::json::len(array) {Some(n)=>{assert(n==5);},None=>{assert(false);}}
-    match std::json::at(array,0) {Some(v)=>{assert(std::json::is_null(v));},None=>{assert(false);}}
-    match std::json::at(array,1) {Some(v)=>{match std::json::as_bool(v){Some(b)=>{assert(b);},None=>{assert(false);}}},None=>{assert(false);}}
-    match std::json::at(array,2) {Some(v)=>{match std::json::as_i64(v){Some(n)=>{assert(n == -42);},None=>{assert(false);}}},None=>{assert(false);}}
-    match std::json::at(array,3) {Some(v)=>{match std::json::as_u64(v){Some(n)=>{assert(n==18446744073709551615);},None=>{assert(false);}}},None=>{assert(false);}}
-    match std::json::at(array,4) {Some(v)=>{match std::json::as_string(v){Some(s)=>{assert(str_eq(s,text));},None=>{assert(false);}}},None=>{assert(false);}}
-    match std::json::at(array,99) {Some(v)=>{assert(false);},None=>{}}
-    match std::json::as_string(std::json::null()) {Some(v)=>{assert(false);},None=>{}}
-    match std::json::len(std::json::integer(1)) {Some(v)=>{assert(false);},None=>{}}
-    let fields:Map<String,Json>=map_new();
+    array:Json=std::json::array(values);
+    case std::json::len(array) of Some(n) -> begin assert(n==5); end; None -> begin assert(false); end end
+    case std::json::at(array,0) of Some(v) -> begin assert(std::json::is_null(v)); end; None -> begin assert(false); end end
+    case std::json::at(array,1) of Some(v) -> begin case std::json::as_bool(v) of Some(b) -> begin assert(b); end; None -> begin assert(false); end end end; None -> begin assert(false); end end
+    case std::json::at(array,2) of Some(v) -> begin case std::json::as_i64(v) of Some(n) -> begin assert(n == -42); end; None -> begin assert(false); end end end; None -> begin assert(false); end end
+    case std::json::at(array,3) of Some(v) -> begin case std::json::as_u64(v) of Some(n) -> begin assert(n==18446744073709551615); end; None -> begin assert(false); end end end; None -> begin assert(false); end end
+    case std::json::at(array,4) of Some(v) -> begin case std::json::as_string(v) of Some(s) -> begin assert(str_eq(s,text)); end; None -> begin assert(false); end end end; None -> begin assert(false); end end
+    case std::json::at(array,99) of Some(v) -> begin assert(false); end; None -> begin end end
+    case std::json::as_string(std::json::null()) of Some(v) -> begin assert(false); end; None -> begin end end
+    case std::json::len(std::json::integer(1)) of Some(v) -> begin assert(false); end; None -> begin end end
+    fields:Map<String,Json>=map_new();
     map_put(fields,"array",clone(array));
     map_put(fields,"$serde_json::private::Number",std::json::string("1"));
-    let object:Json=std::json::object(fields);
-    match std::json::get(object,"array") {Some(v)=>{assert(str_eq(std::json::stringify(v),std::json::stringify(array)));},None=>{assert(false);}}
-    match std::json::get(object,"missing") {Some(v)=>{assert(false);},None=>{}}
-    let exact:String="123456789012345678901234567890.01234567890123456789";
-    match std::json::parse(exact) {Ok(v)=>{assert(str_eq(std::json::stringify(v),exact));},Err(error)=>{assert(false);}}
-    match std::json::parse("{\"a\":1,\"\\u0061\":2}") {Ok(v)=>{assert(false);},Err(error)=>{assert(str_contains(error,"duplicate"));}}
-    match std::json::parse("true false") {Ok(v)=>{assert(false);},Err(error)=>{}}
-    let index:u64=0;
+    object:Json=std::json::object(fields);
+    case std::json::get(object,"array") of Some(v) -> begin assert(str_eq(std::json::stringify(v),std::json::stringify(array))); end; None -> begin assert(false); end end
+    case std::json::get(object,"missing") of Some(v) -> begin assert(false); end; None -> begin end end
+    exact:String="123456789012345678901234567890.01234567890123456789";
+    case std::json::parse(exact) of Ok(v) -> begin assert(str_eq(std::json::stringify(v),exact)); end; Err(error) -> begin assert(false); end end
+    case std::json::parse("{\"a\":1,\"\\u0061\":2}") of Ok(v) -> begin assert(false); end; Err(error) -> begin assert(str_contains(error,"duplicate")); end end
+    case std::json::parse("true false") of Ok(v) -> begin assert(false); end; Err(error) -> begin end end
+    index:u64=0;
     while index<32 {
-        match std::json::parse(std::json::stringify(object)) {
-            Ok(value)=>{assert(str_eq(std::json::stringify(value),std::json::stringify(object)));},
-            Err(error)=>{assert(false);},
-        }
+        case std::json::parse(std::json::stringify(object)) of
+            Ok(value) -> begin assert(str_eq(std::json::stringify(value),std::json::stringify(object))); end;
+            Err(error) -> begin assert(false); end
+        end
         index+=1;
     }
     print("native codecs ok");

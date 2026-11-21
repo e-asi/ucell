@@ -9,9 +9,9 @@ fn tail(label: String) {
     print("!\n");
 }
 
-fn main() -> i64 {
+fn main() -> void {
     banner();
     print("multiple ");
     tail("strings");
-    return 0;
+    return;
 }

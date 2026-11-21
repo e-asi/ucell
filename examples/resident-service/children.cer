@@ -1,21 +1,21 @@
 actor Worker {
-    state { @id(1) total:u64=0 }
-    on @id(1) Add(value:u64)->u64 { state.total+=value;return state.total; }
+    state { total:u64=0 }
+    on Add(value:u64)->u64 { state.total+=value;return state.total; }
 }
 actor Gateway {
-    state { @id(1) workers:Vec<ActorRef<Worker>>=vec_new() }
-    async on @id(1) Create()->u64 {
-        let worker:ActorRef<Worker>=await spawn(Worker);
+    state { workers:Vec<ActorRef<Worker>>=vec_new() }
+    async on Create()->u64 {
+        worker:ActorRef<Worker>=await spawn(Worker);
         vec_push(state.workers,worker);
         return len(state.workers);
     }
-    async on @id(2) Add(index:u64,value:u64)->u64 {
-        let worker:ActorRef<Worker>=state.workers[index];
-        let total:u64=await call(worker,Worker::Add(value));
+    async on Add(index:u64,value:u64)->u64 {
+        worker:ActorRef<Worker>=state.workers[index];
+        total:u64=await call(worker,Worker::Add(value));
         return total;
     }
-    async on @id(3) Remove(index:u64) {
-        let worker:ActorRef<Worker>=state.workers[index];
+    async on Remove(index:u64) {
+        worker:ActorRef<Worker>=state.workers[index];
         await stop(worker,Worker);
         vec_remove(state.workers,index);
     }

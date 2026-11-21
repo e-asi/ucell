@@ -7,14 +7,14 @@ fn decorate(note:Note)->Note {
     note
 }
 fn main()->i64 {
-    let notes:Vec<Note>=vec_new();
+    notes:Vec<Note>=vec_new();
     vec_push(notes,Note{text:"你好 world"});
-    let original=clone(notes);
+    original=clone(notes);
 
     str_insert(notes[0].text,6,",");
     str_replace_range(notes[0].text,8,13,"ucell");
     str_push(notes[0].text,"!");
-    let removed=str_remove_range(notes[0].text,6,8);
+    removed=str_remove_range(notes[0].text,6,8);
     print("removed=");
     print(removed);
     print("; edited=");
@@ -23,11 +23,11 @@ fn main()->i64 {
     print(original[0].text);
     print("\n");
 
-    let found:Option<u64>=str_find(notes[0].text,"ucell");
-    match found {
-        Some(position)=>{print_u64(position);},
-        None=>{print("missing");}
-    }
+    found:Option<u64>=str_find(notes[0].text,"ucell");
+    case found of
+        Some(position) -> begin print_u64(position); end;
+        None -> begin print("missing"); end
+    end
     print("\n");
     print_bool(str_starts_with(notes[0].text,"你好"));
     print_bool(str_ends_with(notes[0].text,"!"));
@@ -41,10 +41,10 @@ fn main()->i64 {
     print_bool(str_is_empty(notes[0].text));
     print("\n");
 
-    let bytes="A\0B";
+    bytes="A\0B";
     print_bool(str_contains(bytes,"\0"));
     print("\n");
-    let label=decorate(Note{text:"heap string"});
+    label=decorate(Note{text:"heap string"});
     print(label.text);
     print("\n");
     return 0;

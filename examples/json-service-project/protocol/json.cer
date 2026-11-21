@@ -2,36 +2,36 @@ module protocol.json;
 import domain.counter;
 
 fn failure(message:String)->Binary {
-    let fields:Map<String,Json>=map_new();
+    fields:Map<String,Json>=map_new();
     map_put(fields,"error",std::json::string(message));
     return std::text::encode_utf8(std::json::stringify(std::json::object(fields)));
 }
 async fn respond(packet:Binary,counter:ActorRef<Counter>)->Binary {
-    let text:String="";
-    match std::text::decode_utf8(packet) {
-        Ok(value)=>{text=value;},
-        Err(error)=>{return failure(error);},
-    }
-    let document:Json=std::json::null();
-    match std::json::parse(text) {
-        Ok(value)=>{document=value;},
-        Err(error)=>{return failure(error);},
-    }
-    let delta:u64=0;
-    match std::json::get(document,"add") {
-        Some(value)=>{match std::json::as_u64(value) {
-            Some(number)=>{delta=number;},
-            None=>{return failure("add must be an unsigned integer");},
-        }},
-        None=>{return failure("missing add");},
-    }
-    if delta>1000000 { return failure("add exceeds request limit"); }
-    let total:u64=await call(counter,Counter::Add(delta,clone(document)));
-    let fields:Map<String,Json>=map_new();
+    text:String="";
+    case std::text::decode_utf8(packet) of
+        Ok(value) -> begin text=value; end;
+        Err(error) -> begin return failure(error); end
+    end
+    document:Json=std::json::null();
+    case std::json::parse(text) of
+        Ok(value) -> begin document=value; end;
+        Err(error) -> begin return failure(error); end
+    end
+    delta:u64=0;
+    case std::json::get(document,"add") of
+        Some(value) -> begin case std::json::as_u64(value) of
+            Some(number) -> begin delta=number; end;
+            None -> begin return failure("add must be an unsigned integer"); end
+        end end;
+        None -> begin return failure("missing add"); end
+    end
+    if delta>1000000  -> begin  return failure("add exceeds request limit");  end end
+    total:u64=await call(counter,Counter::Add(delta,clone(document)));
+    fields:Map<String,Json>=map_new();
     map_put(fields,"total",std::json::unsigned(total));
-    match std::json::get(document,"echo") {
-        Some(value)=>{map_put(fields,"echo",value);},
-        None=>{map_put(fields,"echo",std::json::null());},
-    }
+    case std::json::get(document,"echo") of
+        Some(value) -> begin map_put(fields,"echo",value); end;
+        None -> begin map_put(fields,"echo",std::json::null()); end
+    end
     return std::text::encode_utf8(std::json::stringify(std::json::object(fields)));
 }

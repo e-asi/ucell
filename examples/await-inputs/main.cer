@@ -11,14 +11,14 @@ async fn load()->Vec<i64> {
 }
 
 async fn main()->i64 {
-    let count=0;
-    let total=0;
+    count=0;
+    total=0;
     while await ready(count) {
         count+=1;
-        if count==2 { continue; }
+        if count==2  -> begin  continue;  end end
         total+=count;
     }
-    if await ready(0) { total+=10; }
+    if await ready(0)  -> begin  total+=10;  end end
     for value in await load() { total+=value; }
     return total;
 }

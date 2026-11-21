@@ -2,14 +2,14 @@ struct Point { x:i64, y:i64 }
 enum Reading { Missing, Position(Point), Count(i64) }
 
 fn total(reading:Reading)->i64 {
-    match reading {
-        Reading::Missing=>{return 0;},
-        Reading::Position(point)=>{return point.x+point.y;},
-        Reading::Count(value)=>{return value;}
-    }
+    case reading of
+        Reading::Missing -> begin return 0; end;
+        Reading::Position(point) -> begin return point.x+point.y; end;
+        Reading::Count(value) -> begin return value; end
+    end
 }
 fn main()->i64 {
-    let point:Point=Point{x:19,y:20};
+    point:Point=Point{x:19,y:20};
     point.y+=3;
     print_i64(total(Reading::Position(point)));
     return 0;

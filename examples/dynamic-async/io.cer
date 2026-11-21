@@ -1,4 +1,4 @@
 async fn main()->Result<String,String> {
-    let text:Result<String,String>=await std::fs::read_text("message.txt",4096);
+    text:Result<String,String>=await std::fs::read_text("message.txt",4096);
     return text;
 }

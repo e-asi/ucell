@@ -1,12 +1,12 @@
 :load service.shared_counter
-let counter:Result<Shared<u64>,String>=new_counter(10);
-let add=fn[counter:Result<Shared<u64>,String>=clone(counter)](delta:u64)->Result<u64,String>{return increment(counter?,delta);};
-let read=fn[counter:Result<Shared<u64>,String>=clone(counter)]()->Result<u64,String>{return counter_value(counter?);};
+counter:Result<Shared<u64>,String>=new_counter(10);
+add=fn[counter:Result<Shared<u64>,String>=clone(counter)](delta:u64)->Result<u64,String>{return increment(counter?,delta);};
+read=fn[counter:Result<Shared<u64>,String>=clone(counter)]()->Result<u64,String>{return counter_value(counter?);};
 add(2)
 :drop counter
 add(3)
 read()
-let orphan:Result<Shared<u64>,String>=new_counter(99);assert(false);
+orphan:Result<Shared<u64>,String>=new_counter(99);assert(false);
 read()
 :drop add
 read()

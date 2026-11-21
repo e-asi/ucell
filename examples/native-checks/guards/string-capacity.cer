@@ -1,6 +1,6 @@
 fn grow(count:i64)->String {
-    let text:String="x";
-    let i:i64=0;
+    text:String="x";
+    i:i64=0;
     while i<count {
         text=str_concat(text,text);
         i+=1;
@@ -9,6 +9,6 @@ fn grow(count:i64)->String {
 }
 fn main()->i64 {
     // Dynamic strings double to the allocation quota, then reject 32 MiB.
-    let result=grow(25);
+    result=grow(25);
     return 99;
 }

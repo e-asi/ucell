@@ -3,7 +3,7 @@
 普通动态 async、Actor Handler、Shell 现在可以在算式、比较和命名调用参数里等待：
 
 ```text
-let total=add(await number(2),await number(3))*2;
+total=add(await number(2),await number(3))*2;
 total+=await number(await number(1));
 if await number(4)>3 { return total+await number(1); }
 ```
@@ -18,4 +18,4 @@ Get-Content examples/async-expressions/session.txt -Raw | target/debug/ucell.exe
 
 main 返回 50，输出 `abcdefghijk`；Actor 首次返回 6（常驻连续调用为 6、11）；Shell 最终返回 11，仅保留用户绑定 total。
 
-后续已支持 [match await 与 async 函数泛型](../async-match-generic/README.md)。聚合字面量/字段/索引表达式内部的 await、复杂左值和函数值间接调用仍待开发。原有类型、所有权、执行预算及取消限制保持，跨段临时值计入布局和内存预算。详见[异步控制流](../../docs/异步控制流.md)。
+其他用法见 [case 与泛型函数](../async-match-generic/README.md)、[聚合与错误传播](../../docs/language/错误传播与复杂挂起表达式.md)和[函数值调用](../../docs/language/挂起推导式与函数值.md)。跨段临时值仍计入帧布局和内存预算。

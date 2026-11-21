@@ -37,4 +37,4 @@ node examples/json-service/smoke.cjs
 
 脚本使用临时回环端口和有限连接，两种协议分别验证拆包、粘包、空消息、错误 UTF-8/JSON 后恢复、大数精确回传、纯 .cer DNS 客户端以及 Actor 状态保留。最后清理自建进程，不采样性能或跑全量测试。
 
-程序：[服务](main.cer)、[客户端](client.cer)。[接口与边界](../../docs/文本帧JSON与DNS.md)、[开发记录](../../工程记录/文本帧JSON与DNS-2026-11-15.md)。
+程序：[服务](main.cer)、[客户端](client.cer)。[接口与边界](../../docs/architecture/services/文本帧JSON与DNS.md)、[开发记录](../../docs/工程记录/文本帧JSON与DNS-2026-11-15.md)。

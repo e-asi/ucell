@@ -1,8 +1,8 @@
 module numbers;
 
 fn sum(n: i64) -> i64 {
-    let total: i64 = 0;
-    let i: i64 = 0;
+    total: i64 = 0;
+    i: i64 = 0;
     while i < n {
         total += i;
         i += 1;

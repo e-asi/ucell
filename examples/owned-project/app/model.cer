@@ -5,7 +5,7 @@ enum Event { Empty, Loaded(Document), Failed(String) }
 
 fn initial_tag()->String { "created" }
 fn document(title:String)->Document {
-    let tags:Vec<String>=vec_new();
+    tags:Vec<String>=vec_new();
     vec_push(tags,initial_tag());
     Document{title:title,tags:tags}
 }

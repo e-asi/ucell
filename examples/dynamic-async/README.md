@@ -13,4 +13,4 @@ ucell run examples/dynamic-async/io.cer --allow-io --io-root DATA_DIR --json
 
 完整程序/stdin 自动识别 async main。Actor 使用 `--actor NAME --handler NAME_OR_ID` 与重复 `--arg CONSTANT`，示例可选已有 `examples/async-timer/main.cer` 的 Clock.After 或 `examples/async-io/main.cer` 的 IoService.LoadText。每次调用从默认状态开始，命令间不保留 Actor。
 
-本批只用 `--check --json` 检查这些入口，并编译 Rust 实现，未执行程序、定时器或 I/O。只编译时 result/stats 为 null，resultType 为推导/声明类型。详细限制和参数见[动态异步与 Actor 调用](../../docs/动态异步与Actor调用.md)。
+本批只用 `--check --json` 检查这些入口，并编译 Rust 实现，未执行程序、定时器或 I/O。只编译时 result/stats 为 null，resultType 为推导/声明类型。详细限制和参数见[动态异步与 Actor 调用](../../docs/architecture/runtime/动态异步与Actor调用.md)。

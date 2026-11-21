@@ -7,7 +7,7 @@ async fn delayed_twice(value:i64)->i64 {
 }
 
 async fn relay(value:i64)->i64 {
-    let answer=await delayed_twice(value);
+    answer=await delayed_twice(value);
     return answer+1;
 }
 
@@ -18,9 +18,9 @@ async fn delayed_counter(counter:Counter)->Counter {
 }
 
 async fn sum_steps(values:Vec<i64>)->i64 {
-    let total=0;
+    total=0;
     for value in values {
-        let next=await delayed_twice(value);
+        next=await delayed_twice(value);
         total+=next;
     }
     return total;

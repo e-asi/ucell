@@ -1,0 +1,24 @@
+type Id = u64;
+type Items<T> = Vec<T>;
+type Pending<T> = Option<Items<T>>;
+
+const ANSWER: Id = 42;
+
+struct Batch { values: Items<Id> }
+
+ids(value: Id): Items<Id> ->
+    items: Items<Id> = vec_new(),
+    vec_push(items, value),
+    items.
+
+first<T>(items: Items<T>): T -> items[0].
+
+main(): Id ->
+    batch = Batch { values: ids(ANSWER) },
+    pending: Pending<Id> = Some(batch.values),
+    answer: Id = case pending of
+        Some(items) -> first(items);
+        None -> 0
+    end,
+    print_u64(answer),
+    answer.

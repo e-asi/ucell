@@ -1,0 +1,26 @@
+module protocol.typed_codec;
+
+trait Validate{
+    fn validate(value:Self)->Result<bool,String>;
+}
+trait Encode{
+    fn encode(value:Self)->String;
+}
+trait Decode{
+    type Item:Validate+Encode;
+    fn decode(codec:Self,text:String)->Result<Self::Item,String>;
+    fn checked(codec:Self,text:String)->Result<Self::Item,String>{
+        value=Decode::decode(codec,text)?;
+        if not Validate::validate(clone(value))? -> begin return Err("validation rejected"); end end
+        return Ok(value);
+    }
+}
+trait CodecInfo{
+    fn name(codec:Self)->String;
+}
+pub enum Decoded<C:Decode+CodecInfo>{Item(C::Item)}
+
+pub fn decode_request<C:Decode+CodecInfo>(codec:C,text:String)->Result<C::Item,String>{
+    assert(len(CodecInfo::name(clone(codec)))>0);
+    return Decode::checked(codec,text);
+}

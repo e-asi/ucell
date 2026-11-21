@@ -1,0 +1,18 @@
+trait Extract{type Item;fn extract(value:Self)->Self::Item;}
+trait Check{fn check(value:Self)->bool;}
+trait Left:Extract<Item=u64>{}
+trait Right:Extract+Check{}
+trait Service:Left+Right where Self::Item:Integer{
+    fn checked(value:Self)->Self::Item{
+        assert(Service::check(clone(value)));
+        return Service::extract(value);
+    }
+}
+struct Pair{left:u64,right:u64}
+impl Extract for Pair{type Item=u64;fn extract(value:Self)->Self::Item{return value.left+value.right;}}
+impl Check for Pair{fn check(value:Self)->bool{return value.left<100 andalso value.right<100;}}
+impl Left for Pair{}
+impl Right for Pair{}
+impl Service for Pair{}
+fn checked<T:Service>(value:T)->T::Item{return Service::checked(value);}
+fn main()->u64{assert(checked(Pair{left:7,right:8})==15);return 0;}

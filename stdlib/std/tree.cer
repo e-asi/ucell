@@ -1,0 +1,37 @@
+module std.tree;
+
+pub enum Tree<T> { Empty, Node(Branch<T>) }
+pub struct Branch<T> { value: T, left: Heap<Tree<T>>, right: Heap<Tree<T>> }
+
+pub fn new<T>() -> Tree<T> {
+    Tree::Empty
+}
+
+pub fn node<T>(value: T, left: Tree<T>, right: Tree<T>) -> Result<Tree<T>, String> {
+    left_storage: Heap<Tree<T>> = heap_new(left)?;
+    right_storage: Heap<Tree<T>> = heap_new(right)?;
+    Ok(Tree::Node(Branch { value: value, left: left_storage, right: right_storage }))
+}
+
+pub fn split<T>(tree: Tree<T>) -> Result<Option<{T, Tree<T>, Tree<T>}>, String> {
+    case tree of
+        Tree::Empty -> Ok(None);
+        Tree::Node(branch) -> begin
+            value = clone(branch.value);
+            left: Tree<T> = heap_unbox(clone(branch.left))?;
+            right: Tree<T> = heap_unbox(branch.right)?;
+            Ok(Some({value, left, right}))
+        end
+    end
+}
+
+pub fn size<T>(tree: Tree<T>) -> Result<u64, String> {
+    case tree of
+        Tree::Empty -> Ok(0);
+        Tree::Node(branch) -> begin
+            left: Tree<T> = heap_unbox(clone(branch.left))?;
+            right: Tree<T> = heap_unbox(branch.right)?;
+            Ok(1 + size(left)? + size(right)?)
+        end
+    end
+}

@@ -1,287 +1,245 @@
-// A real HTTP/1.1 service: configuration file -> listener -> routed responses.
-// All protocol work is the standard library; this file only routes.
-
-// Reads one CRLF-terminated line, keeping the terminator.
-async fn read_line(socket: u64, limit: u64) -> Result<Binary,String> {
-    match await std::net::tcp_read_until_or_shutdown(socket, <<13, 10>>, limit) {
-        Ok(value) => {
-            match value {
-                Some(bytes) => { return Ok(bytes); },
-                None => { return Err("connection closed in the middle of a chunked body"); },
+// Frozen 1.0 reference service. Ordinary fn/on, request/receive and implicit suspension.
+fn remaining(deadline:u64)->Result<u64,String>{
+    now=std::time::monotonic_ms();
+    if now>=deadline -> begin return Err("request deadline elapsed"); end end
+    return Ok(deadline-now);
+}
+fn read_line(socket:u64,limit:u64,deadline:u64)->Result<Binary,String>{
+    case std::net::tcp_read_until_or_shutdown_timeout(socket,<<13,10>>,limit,remaining(deadline)?)? of
+        Some(line) -> begin return Ok(line); end; None -> begin return Err("incomplete chunked body"); end
+    end
+}
+fn append_wire(wire:Binary,part:Binary)->Result<Binary,String>{
+    if len(wire)+len(part)>98304 -> begin return Err("chunked wire budget exceeded"); end end
+    return std::binary::concat(wire,part);
+}
+fn read_chunked(socket:u64,deadline:u64)->Result<Binary,String>{
+    wire:Binary=<<>>;decoded:u64=0;chunks:u64=0;done:bool=false;
+    while not done{
+        header=read_line(socket,256,deadline)?;
+        size=std::http::chunk_size(clone(header))?;
+        wire=append_wire(wire,header)?;
+        if size==0 -> begin
+            trailers:u64=0;blank:bool=false;
+            while not blank{
+                line=read_line(socket,4096,deadline)?;
+                blank=len(line)==2;wire=append_wire(wire,line)?;
+                if not blank -> begin trailers+=1;if trailers>100 -> begin return Err("too many chunk trailers"); end end  end end
             }
-        },
-        Err(error) => { return Err(error); },
+            done=true;
+         end; _ -> begin
+            chunks+=1;if chunks>1024 orelse size>65536-decoded -> begin return Err("chunked body exceeds limits"); end end
+            decoded+=size;
+            data=std::net::tcp_read_exact_or_shutdown_timeout(socket,size,remaining(deadline)?)?;
+            tail=std::net::tcp_read_exact_or_shutdown_timeout(socket,2,remaining(deadline)?)?;
+            if tail[0]!=13 orelse tail[1]!=10 -> begin return Err("chunk data needs CRLF"); end end
+            wire=append_wire(append_wire(wire,data)?,tail)?;
+         end end
+    }
+    return std::http::decode_chunked(wire,65536);
+}
+fn response(status:u64,kind:String,body:Binary,close:bool)->Result<Binary,String>{
+    policy:String="keep-alive";if close -> begin policy="close"; end end
+    headers:Map<String,Json>=#{"Content-Type"=>std::json::string(kind),"Connection"=>std::json::string(policy)};
+    return std::http::build_response(status,std::json::object(headers),body);
+}
+fn text_response(status:u64,text:String,close:bool)->Result<Binary,String>{
+    return response(status,"text/plain; charset=utf-8",std::text::encode_utf8(text),close);
+}
+fn json_response(status:u64,value:Json,close:bool)->Result<Binary,String>{
+    return response(status,"application/json; charset=utf-8",std::text::encode_utf8(std::json::stringify(value)),close);
+}
+actor Records{
+    state{last:Option<Json>=None;requests:u64=0;}
+    on Handle(method:String,target:String,body:Binary,close:bool)->Result<Binary,String>{
+        state.requests+=1;
+        if str_eq(target,"/record") -> begin
+            if str_eq(method,"PUT") -> begin
+                parsed=std::text::decode_utf8(body);
+                case parsed of
+                    Ok(text) -> begin case std::json::parse(text) of
+                        Ok(value) -> begin reply=json_response(200,clone(value),close)?;state.last=Some(value);return Ok(reply); end;
+                        Err(error) -> begin return text_response(400,"invalid JSON\n",close); end
+                    end end; Err(error) -> begin return text_response(400,"invalid UTF-8\n",close); end
+                end
+             end end
+            if str_eq(method,"GET") -> begin
+                case clone(state.last) of Some(value) -> begin return json_response(200,value,close); end; None -> begin return text_response(404,"no record\n",close); end end
+             end end
+            if str_eq(method,"DELETE") -> begin state.last=None;return text_response(200,"cleared\n",close); end end
+            return text_response(405,"method not allowed\n",close);
+         end end
+        if str_eq(target,"/echo") -> begin
+            if str_eq(method,"POST") -> begin return response(200,"application/octet-stream",body,close); end end
+            return text_response(405,"method not allowed\n",close);
+         end end
+        if str_eq(target,"/shutdown") -> begin
+            if str_eq(method,"POST") -> begin return text_response(200,"shutting down\n",true); end end
+            return text_response(405,"method not allowed\n",close);
+         end end
+        if not str_eq(method,"GET") -> begin return text_response(405,"method not allowed\n",close); end end
+        if str_eq(target,"/") -> begin return text_response(200,"ucell http service\n",close); end end
+        if str_eq(target,"/health") -> begin return json_response(200,std::json::object(#{"ok"=>std::json::boolean(true)}),close); end end
+        if str_eq(target,"/stats") -> begin
+            present:bool=false;case clone(state.last) of Some(value) -> begin present=true; end; None -> begin end end
+            return json_response(200,std::json::object(#{"requests"=>std::json::unsigned(state.requests),"record"=>std::json::boolean(present)}),close);
+         end end
+        return text_response(404,"not found\n",close);
     }
 }
-
-// Consumes a complete chunked body, including trailers, and returns the
-// decoded bytes. Fails closed on any protocol or size problem.
-async fn read_chunked(socket: u64, max: u64) -> Result<Binary,String> {
-    let body: Binary = <<>>;
-    let done: bool = false;
-    while !done {
-        let header: Binary = <<>>;
-        match await read_line(socket, 256) {
-            Ok(value) => { header = value; },
-            Err(error) => { return Err(error); },
+fn send_close(socket:u64,status:u64,text:String,write_ms:u64)->Result<bool,String>{
+    std::net::tcp_write_timeout(socket,text_response(status,text,true)?,write_ms)?;
+    return Ok(false);
+}
+// Resolve remote references for each request. Connection generations and
+// contract revisions must never turn a stale reference into a new delivery.
+fn record_request(records:ActorRef<Records>,node:String,export:String,method:String,target:String,body:Binary,close:bool)->Result<Ref,String>{
+    if len(node)==0 -> begin return Ok(request(records,Records::Handle(method,target,body,close))); end end
+    remote_records=remote(Records,node,export)?;
+    return Ok(remote_request(remote_records,Records::Handle(method,target,body,close)));
+}
+fn record_reply(attempt:Result<Ref,String>,deadline:u64)->Result<Binary,String>{
+    case attempt of
+        Ok(pending) -> begin
+            wait_ms:u64=0;
+            case remaining(deadline) of Ok(ms) -> begin wait_ms=ms; end; Err(error) -> begin cancel_request(pending);return Err(error); end end
+            case receive(pending,Records::Handle,wait_ms) of
+                Ok(result) -> begin case result of Some(value) -> begin return value; end; None -> begin cancel_request(pending);return Err("record handler timed out"); end end end;
+                Err(error) -> begin cancel_request(pending);return Err(error); end
+            end
+        end; Err(error) -> begin return Err(error); end
+    end
+}
+fn serve_one(socket:u64,records:ActorRef<Records>,node:String,export:String,request_ms:u64,write_ms:u64)->Result<bool,String>{
+    deadline=std::time::monotonic_ms()+request_ms;
+    head:Binary=<<>>;
+    case std::net::tcp_read_until_or_shutdown_timeout(socket,<<13,10,13,10>>,16384,remaining(deadline)?)? of
+        Some(bytes) -> begin head=bytes; end; None -> begin return Ok(false); end
+    end
+    message:Json=std::json::null();
+    case std::http::parse_head(head) of Ok(value) -> begin message=value; end; Err(error) -> begin return send_close(socket,400,"bad request\n",write_ms); end end
+    method=std::config::string(clone(message),"method","");
+    target=std::config::string(clone(message),"target","");
+    keep=std::config::boolean(clone(message),"keep_alive",false)?;
+    length:u64=0;
+    case std::json::get(clone(message),"content_length") of Some(field) -> begin case std::json::as_u64(field) of Some(n) -> begin length=n; end; None -> begin end end end; None -> begin end end
+    if length>65536 -> begin return send_close(socket,413,"request body is too large\n",write_ms); end end
+    case std::http::header(clone(message),"expect") of Some(value) -> begin if len(value)>0 -> begin return send_close(socket,417,"expectation not supported\n",write_ms); end end end; None -> begin end end
+    body:Binary=<<>>;
+    encoding=std::config::string(message,"transfer_encoding","");
+    if not str_eq(encoding,"") -> begin
+        case read_chunked(socket,deadline) of Ok(bytes) -> begin body=bytes; end; Err(error) -> begin return send_close(socket,400,"malformed request body\n",write_ms); end end
+     end; _ -> begin
+        if length>0 -> begin body=std::net::tcp_read_exact_or_shutdown_timeout(socket,length,remaining(deadline)?)?; end end
+     end end
+    stop=str_eq(method,"POST") andalso str_eq(target,"/shutdown");
+    // Process control must survive an unavailable or incompatible backend.
+    if stop -> begin
+        std::net::tcp_write_timeout(socket,text_response(200,"shutting down\n",true)?,write_ms)?;
+        std::process::request_shutdown();return Ok(false);
+     end end
+    remaining(deadline)?;
+    reply:Binary=<<>>;
+    case record_reply(record_request(records,node,export,method,target,body,not keep orelse stop),deadline) of
+        Ok(bytes) -> begin reply=bytes; end; Err(error) -> begin return send_close(socket,503,"records unavailable\n",write_ms); end
+    end
+    std::net::tcp_write_timeout(socket,reply,write_ms)?;
+    return Ok(keep andalso not stop);
+}
+actor Worker{
+    on Run(listener:u64,records:ActorRef<Records>,node:String,export:String,request_ms:u64,write_ms:u64)->Result<u64,String>{
+        count:u64=0;
+        while not std::process::shutdown_requested(){
+            socket:u64=0;
+            case std::net::tcp_accept_or_shutdown(listener) of Ok(value) -> begin socket=value; end; Err(error) -> begin
+                if std::process::shutdown_requested() -> begin return Ok(count); end end
+                std::process::request_shutdown();return Err(str_concat("accept failed: ",error));
+            end end
+            open:bool=true;
+            while open{
+                case serve_one(socket,records,clone(node),clone(export),request_ms,write_ms) of Ok(keep) -> begin open=keep;count+=1; end; Err(error) -> begin open=false; end end
+            }
+            std::net::tcp_close(socket);
         }
-        let size: u64 = 0;
-        match std::http::chunk_size(header) {
-            Ok(value) => { size = value; },
-            Err(error) => { return Err(error); },
-        }
-        if size == 0 {
-            let blank: bool = false;
-            while !blank {
-                let trailer: Binary = <<>>;
-                match await read_line(socket, 256) {
-                    Ok(value) => { trailer = value; },
-                    Err(error) => { return Err(error); },
-                }
-                if len(trailer) <= 2 {
-                    blank = true;
-                }
-            }
-            done = true;
-        } else {
-            if len(body) + size > max {
-                return Err("chunked body exceeds the limit");
-            }
-            let data: Binary = <<>>;
-            match await std::net::tcp_read_exact(socket, size) {
-                Ok(value) => { data = value; },
-                Err(error) => { return Err(error); },
-            }
-            let tail: Binary = <<>>;
-            match await std::net::tcp_read_exact(socket, 2) {
-                Ok(value) => { tail = value; },
-                Err(error) => { return Err(error); },
-            }
-            match std::binary::concat(body, data) {
-                Ok(value) => { body = value; },
-                Err(error) => { return Err(error); },
-            }
-        }
-    }
-    return Ok(body);
-}
-
-fn response_with(status: u64, headers: Json, body: Binary) -> Binary {
-    match std::http::build_response(status, headers, body) {
-        Ok(value) => { return value; },
-        Err(error) => { return <<>>; },
-    }
-}
-
-fn text_response(status: u64, text: String) -> Binary {
-    let headers: Json = std::json::null();
-    match std::json::parse("{\"Content-Type\":\"text/plain; charset=utf-8\"}") {
-        Ok(value) => { headers = value; },
-        Err(error) => { return <<>>; },
-    }
-    return response_with(status, headers, std::text::encode_utf8(text));
-}
-
-fn binary_response(status: u64, body: Binary) -> Binary {
-    let headers: Json = std::json::null();
-    match std::json::parse("{\"Content-Type\":\"application/octet-stream\"}") {
-        Ok(value) => { headers = value; },
-        Err(error) => { return <<>>; },
-    }
-    return response_with(status, headers, body);
-}
-
-fn content_length(request: Json) -> u64 {
-    match std::json::get(request, "content_length") {
-        Some(value) => {
-            match std::json::as_u64(value) {
-                Some(length) => { return length; },
-                None => { return 0; },
-            }
-        },
-        None => { return 0; },
+        return Ok(count);
     }
 }
-
-fn handle(request: Json, body: Binary) -> Binary {
-    let target: String = std::config::string(clone(request), "target", "/");
-    if str_eq(target, "/") {
-        return text_response(200, "ucell http service\n");
-    } else {
-        if str_eq(target, "/health") {
-            return text_response(200, "{\"ok\":true}\n");
-        } else {
-            if str_eq(target, "/echo") {
-                return binary_response(200, body);
-            } else {
-                if str_eq(target, "/shutdown") {
-                    return text_response(200, "shutting down\n");
-                } else {
-                    return text_response(404, "not found\n");
-                }
-            }
+actor Server{
+    on Run(address:String,secure:bool,certificate:String,key:String,workers:u64,request_ms:u64,write_ms:u64,node:String,export:String)->Result<u64,String>{
+        listener:u64=0;
+        if secure -> begin listener=std::net::tls_listen(address,certificate,key)?; end; _ -> begin listener=std::net::tcp_listen(address)?; end end
+        print(std::net::tcp_local_addr(listener)?);
+        supervision(Server,"one_for_one",16,10000);
+        records=spawn_scoped(Records);pool:Vec<ActorRef<Worker>>=vec_new();requests:Vec<Ref>=vec_new();members:Vec<ChildRef<Worker>>=vec_new();index:u64=0;
+        while index<workers{
+            spec=supervise(Worker,"transient",8,10000);worker=child(spec,Worker);vec_push(members,spec);vec_push(pool,worker);
+            vec_push(requests,request(worker,Worker::Run(listener,records,clone(node),clone(export),request_ms,write_ms)));index+=1;
         }
+        waiting:bool=true;
+        while waiting{
+            case wait_any_or_shutdown(clone(requests),60000) of
+                Ok(value) -> begin case value of Some(worker_index) -> begin
+                    if std::process::shutdown_requested() -> begin waiting=false; end; _ -> begin
+                        case child_ready(members[worker_index],Worker,2000) of
+                            Ok(ready) -> begin case ready of Some(replacement) -> begin
+                                receive(requests[worker_index],Worker::Run,0);
+                                pool[worker_index]=replacement;
+                                requests[worker_index]=request(replacement,Worker::Run(listener,records,clone(node),clone(export),request_ms,write_ms));
+                            end; None -> begin std::process::request_shutdown();waiting=false; end end end;
+                            Err(error) -> begin std::process::request_shutdown();waiting=false; end
+                        end
+                     end end
+                end; None -> begin waiting=not std::process::shutdown_requested(); end end end;
+                Err(error) -> begin std::process::request_shutdown();waiting=false; end
+            end
+        }
+        supervision_drain(Server);std::net::tcp_close(listener);
+        failure:String="";
+        for pending in requests{
+            case receive(pending,Worker::Run,5000) of
+                Ok(value) -> begin case value of Some(result) -> begin case result of Ok(count) -> begin end; Err(error) -> begin failure=error; end end end; None -> begin cancel_request(pending);failure="worker drain timeout"; end end end;
+                Err(error) -> begin failure=error; end
+            end
+        }
+        for worker in pool{stop(worker,Worker);}for spec in members{unsupervise(spec,Worker);}stop(records,Records);
+        if len(failure)>0 -> begin return Err(failure); end end return Ok(0);
     }
 }
-
-actor Worker {
-    state { @id(1) requests:u64=0 }
-    async on @id(1) Run(listener:u64, connections:u64) {
-        let accepted: u64 = 0;
-        while connections == 0 || accepted < connections {
-            let socket: u64 = 0;
-            // Shutdown-aware accept: returns an error instead of blocking forever.
-            match await std::net::tcp_accept_or_shutdown(listener) {
-                Ok(value) => { socket = value; },
-                Err(error) => { return; },
-            }
-            accepted += 1;
-            let open: bool = true;
-            while open {
-                let head: Binary = <<>>;
-                match await std::net::tcp_read_until_or_shutdown(socket, <<13, 10, 13, 10>>, 16384) {
-                    Ok(value) => {
-                        match value {
-                            Some(bytes) => { head = bytes; },
-                            None => { open = false; },
-                        }
-                    },
-                    Err(error) => { open = false; },
-                }
-                if open {
-                    let request: Json = std::json::null();
-                    let parsed: bool = false;
-                    let target: String = "";
-                    match std::http::parse_head(head) {
-                        Ok(value) => { request = value; parsed = true; },
-                        Err(error) => { },
-                    }
-                    let response: Binary = <<>>;
-                    if parsed {
-                        target = std::config::string(clone(request), "target", "");
-                        let length: u64 = content_length(clone(request));
-                        let encoding: String = std::config::string(clone(request), "transfer_encoding", "");
-                        if length > 65536 {
-                            response = text_response(413, "request body is too large\n");
-                            open = false;
-                        } else {
-                            let body: Binary = <<>>;
-                            let whole: bool = true;
-                            if !str_eq(encoding, "") {
-                                match await read_chunked(socket, 65536) {
-                                    Ok(value) => { body = value; },
-                                    Err(error) => { whole = false; },
-                                }
-                            } else {
-                                if length > 0 {
-                                    match await std::net::tcp_read_exact(socket, length) {
-                                        Ok(value) => { body = value; },
-                                        Err(error) => { whole = false; },
-                                    }
-                                }
-                            }
-                            if whole {
-                                response = handle(clone(request), body);
-                            } else {
-                                response = text_response(400, "malformed request body\n");
-                                open = false;
-                            }
-                        }
-                    } else {
-                        response = text_response(400, "bad request\n");
-                    }
-                    match await std::net::tcp_write(socket, response) {
-                        Ok(written) => { state.requests += 1; },
-                        Err(error) => { open = false; },
-                    }
-                    // A cooperative stop request: this response is flushed first,
-                    // then the whole service drains through the shutdown-aware
-                    // accept/read paths.
-                    if str_eq(target, "/shutdown") {
-                        await std::process::request_shutdown();
-                        open = false;
-                    }
-                }
-            }
-            await std::net::tcp_close(socket);
-        }
-    }
-    on @id(2) Done() -> u64 { return state.requests; }
+fn setting(config:Json,name:String,fallback:String,max:u64)->Result<u64,String>{
+    text=std::config::string(config,clone(name),fallback);
+    parsed:Json=std::json::null();
+    case std::json::parse(text) of Ok(value) -> begin parsed=value; end; Err(error) -> begin return Err(str_concat("invalid service setting: ",name)); end end
+    case std::json::as_u64(parsed) of Some(n) -> begin if n>0 andalso n<=max -> begin return Ok(n); end end end; None -> begin end end
+    return Err(str_concat("invalid service setting: ",name));
 }
-
-actor Server {
-    async on @id(1) Run(address:String, secure:bool, certificate:String, key:String) -> Result<u64,String> {
-        let listener: u64 = 0;
-        if secure {
-            match await std::net::tls_listen(address, certificate, key) {
-                Ok(value) => { listener = value; },
-                Err(error) => { return Err(error); },
-            }
-        } else {
-            match await std::net::tcp_listen(address) {
-                Ok(value) => { listener = value; },
-                Err(error) => { return Err(error); },
-            }
-        }
-        let workers: Vec<ActorRef<Worker>> = vec_new();
-        let index: u64 = 0;
-        while index < 2 {
-            let worker: ActorRef<Worker> = await spawn(Worker);
-            vec_push(workers, worker);
-            await send(worker, Worker::Run(listener, 0));
-            index += 1;
-        }
-        for worker in workers {
-            await call(worker, Worker::Done());
-            await stop(worker, Worker);
-        }
-        await std::net::tcp_close(listener);
-        return Ok(0);
+fn run()->Result<u64,String>{
+    path:String="examples/http-service/service.conf";args=std::env::args();
+    if len(args)>1 -> begin return Err("expected at most one configuration path"); end end if len(args)==1 -> begin path=clone(args[0]); end end
+    config=std::config::parse(std::fs::read_text(path,4096)?)?;
+    host=std::config::string(clone(config),"server.host","127.0.0.1");
+    port=std::config::string(clone(config),"server.port","4050");
+    address=str_concat(str_concat(host,":"),port);
+    workers=setting(clone(config),"service.workers","2",8)?;
+    request_ms=setting(clone(config),"service.request_ms","5000",60000)?;
+    write_ms=setting(clone(config),"service.write_ms","1000",5000)?;
+    secure=std::config::boolean(clone(config),"server.tls",false)?;
+    node=std::config::string(clone(config),"records.node","");
+    export=std::config::string(clone(config),"records.export","records");
+    certificate:String="";key:String="";
+    if secure -> begin
+        certificate=std::fs::read_text(std::config::required(clone(config),"server.cert")?,65536)?;
+        key=std::fs::read_text(std::config::required(config,"server.key")?,65536)?;
+     end end
+    server=spawn(Server);pending=request(server,Server::Run(address,secure,certificate,key,workers,request_ms,write_ms,node,export));
+    waiting:bool=true;result:Result<u64,String>=Ok(0);
+    while waiting{
+        case receive(pending,Server::Run,60000) of
+            Ok(value) -> begin case value of Some(reply) -> begin result=reply;waiting=false; end; None -> begin end end end;
+            Err(error) -> begin cancel_request(pending);result=Err(error);waiting=false; end
+        end
     }
+    stop(server,Server);return result;
 }
-
-async fn main() -> Result<u64,String> {
-    let text: String = "";
-    match await std::fs::read_text("examples/http-service/service.conf", 4096) {
-        Ok(value) => { text = value; },
-        Err(error) => { return Err(error); },
-    }
-    let config: Json = std::json::null();
-    match std::config::parse(text) {
-        Ok(value) => { config = value; },
-        Err(error) => { return Err(error); },
-    }
-    let host: String = std::config::string(clone(config), "server.host", "127.0.0.1");
-    let port: String = std::config::string(clone(config), "server.port", "4050");
-    let address: String = str_concat(str_concat(host, ":"), port);
-    let secure: bool = false;
-    match std::config::boolean(clone(config), "server.tls", false) {
-        Ok(value) => { secure = value; },
-        Err(error) => { return Err(error); },
-    }
-    let certificate: String = "";
-    let key: String = "";
-    if secure {
-        let cert_path: String = "";
-        match std::config::required(clone(config), "server.cert") {
-            Ok(value) => { cert_path = value; },
-            Err(error) => { return Err(error); },
-        }
-        let key_path: String = "";
-        match std::config::required(clone(config), "server.key") {
-            Ok(value) => { key_path = value; },
-            Err(error) => { return Err(error); },
-        }
-        match await std::fs::read_text(cert_path, 65536) {
-            Ok(value) => { certificate = value; },
-            Err(error) => { return Err(error); },
-        }
-        match await std::fs::read_text(key_path, 65536) {
-            Ok(value) => { key = value; },
-            Err(error) => { return Err(error); },
-        }
-    }
-    print(address);
-    let server: ActorRef<Server> = await spawn(Server);
-    return await call(server, Server::Run(address, secure, certificate, key));
+fn main()->u64{
+    case run() of Ok(code) -> begin return code; end; Err(error) -> begin print(str_concat("service failed: ",error));assert(false);return 1; end end
 }

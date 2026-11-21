@@ -1,0 +1,15 @@
+walk(n: u64, left: u64, right: u64): u64 ->
+    if n == 0 -> left;
+       _ -> rotate(n - 1, right, left, true)
+    end.
+
+rotate(n: u64, left: u64, right: u64, ready: bool): u64 ->
+    case n of
+        0 when ready -> left;
+        _ -> walk(n - 1, right, left)
+    end.
+
+main(): u64 ->
+    answer = walk(50001, 7, 42),
+    print_u64(answer),
+    answer.

@@ -1,0 +1,9 @@
+walk(n: u64, left: u64, right: u64): u64 ->
+    if n == 0 -> left;
+       _ -> walk(n - 1, right, left)
+    end.
+
+main(): i64 ->
+    if walk(1000001, 7, 42) == 42 -> 42;
+       _ -> 0
+    end.

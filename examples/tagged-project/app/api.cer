@@ -11,6 +11,6 @@ fn forward(value:Result<i64,bool>) -> Result<i64,bool> {
 }
 
 fn increase(value:Result<i64,bool>) -> Result<i64,bool> {
-    let n:i64 = value?;
+    n:i64 = value?;
     return Ok(n + 2);
 }

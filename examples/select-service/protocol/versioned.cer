@@ -1,0 +1,5 @@
+module protocol.versioned;
+
+pub struct Versioned<T>{value:T,revision:u64}
+pub enum Lookup<T>{Found(Versioned<T>),Missing}
+pub fn versioned<T>(value:T,revision:u64)->Versioned<T>{return Versioned{value:value,revision:revision};}

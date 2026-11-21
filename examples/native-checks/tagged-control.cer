@@ -1,26 +1,26 @@
 fn hazard(n:i64)->bool{return 1/n==0;}
-fn both(flag:bool)->bool{return flag&&hazard(0);}
-fn either(flag:bool)->bool{return flag||hazard(0);}
+fn both(flag:bool)->bool{return flag andalso hazard(0);}
+fn either(flag:bool)->bool{return flag orelse hazard(0);}
 fn collect()->Option<i64>{
-    let n:i64=0;
-    let total:i64=0;
-    let latest:Option<i64>=None();
+    n:i64=0;
+    total:i64=0;
+    latest:Option<i64>=None();
     while n<8{
         n+=1;
-        if n==2{continue;}
-        if n==6{break;}
+        if n==2 -> begin continue; end end
+        if n==6 -> begin break; end end
         total+=n;
         latest=Some(total);
     }
     return latest;
 }
 fn main()->i64{
-    if both(false){return 21;}
-    if !either(true){return 22;}
-    let answer:i64=0;
-    match collect(){
-        Some(value)=>{answer=value;},
-        None=>{return 23;}
-    }
+    if both(false) -> begin return 21; end end
+    if not either(true) -> begin return 22; end end
+    answer:i64=0;
+    case collect() of
+        Some(value) -> begin answer=value; end;
+        None -> begin return 23; end
+    end
     return answer-13;
 }

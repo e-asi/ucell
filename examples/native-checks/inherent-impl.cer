@@ -1,0 +1,20 @@
+struct Point { x: u64 }
+struct Gauge<T> { value: T }
+
+impl Point {
+    get(self): u64 -> self.x.
+    plus(self: Self, delta: u64): Self -> Point { x: self.x + delta }.
+}
+
+impl<T> Gauge<T> {
+    get(self): T -> self.value.
+}
+
+make_point(value: u64): Point -> Point { x: value }.
+
+main(): u64 ->
+    value = make_point(19).plus(2).get(),
+    gauge: Gauge<u64> = Gauge { value: value },
+    answer = gauge.get() * 2,
+    print_u64(answer),
+    answer.

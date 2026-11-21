@@ -1,1 +1,1 @@
-actor Factory{state{} on @id(1) Health()->bool{return true;}}
+actor Factory{state{} on Health()->bool{return true;}}

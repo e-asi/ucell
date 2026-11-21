@@ -1,0 +1,14 @@
+main(): u64 ->
+    escaped = "\x41\xFF\u{1F600}",
+    raw = r"C:\tmp\new\u{41}",
+    multi = """row "1"
+row 2: \x42 \u{03BB}""",
+    assert(str_eq(escaped, "Aÿ😀")),
+    assert(str_eq(raw, "C:\\tmp\\new\\u{41}")),
+    assert(str_eq(multi, "row \"1\"\nrow 2: B λ")),
+    print(escaped),
+    print("|"),
+    print(raw),
+    print("|"),
+    print(multi),
+    42.

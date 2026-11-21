@@ -1,0 +1,11 @@
+module service.heap_report;
+import protocol.metric;
+
+pub actor Report<T:Metric>{
+    state{value:Option<T>=None;}
+    on Put(value:T)->bool{state.value=Some(value);return true;}
+    on Score()->Result<u64,String>{
+        case clone(state.value) of Some(value) -> begin return Metric::checked(value); end; None -> begin return Err("empty report"); end end
+    }
+    on Clear()->bool{state.value=None;return true;}
+}

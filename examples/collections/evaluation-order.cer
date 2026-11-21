@@ -7,7 +7,7 @@ fn index()->u64 {
     0
 }
 fn main()->i64 {
-    let values=[mark(1),mark(2)];
+    values=[mark(1),mark(2)];
     values[index()]+=10;
     print(":");
     print_i64(values[0]);

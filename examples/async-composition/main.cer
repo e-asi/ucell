@@ -5,10 +5,10 @@ async fn flag(label:String,value:bool)->bool {
 }
 
 async fn main()->bool {
-    let accepted=false && await flag("skip1",true);
-    accepted=await flag("a",true) && !await flag("b",false);
-    if accepted || await flag("skip2",false) {}
-    let count=0;
-    while count<2 && await flag("c",true) { count+=1;continue; }
-    return await flag("d",false) || await flag("e",true);
+    accepted=false andalso await flag("skip1",true);
+    accepted=await flag("a",true) andalso not await flag("b",false);
+    if accepted orelse await flag("skip2",false)  -> begin  end end
+    count=0;
+    while count<2 andalso await flag("c",true) { count+=1;continue; }
+    return await flag("d",false) orelse await flag("e",true);
 }

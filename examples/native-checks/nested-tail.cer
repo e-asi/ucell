@@ -18,25 +18,25 @@ fn empty()->Option<Result<u64,bool>> {
     None
 }
 fn empty_status()->i64 {
-    match empty() {
-        Some(inner)=>{return 45;},
-        None=>{return 0;}
-    }
+    case empty() of
+        Some(inner) -> begin return 45; end;
+        None -> begin return 0; end
+    end
 }
 fn main()->i64 {
-    if inferred()!=7 {return 47;}
-    if empty_status()!=0 {return 46;}
-    match forward(18446744073709551615) {
-        Some(inner)=>{
-            match inner {
-                Ok(number)=>{
-                    if number!=18446744073709551615 {return 41;}
-                    if difference(12)!=5 {return 42;}
+    if inferred()!=7  -> begin return 47; end end
+    if empty_status()!=0  -> begin return 46; end end
+    case forward(18446744073709551615) of
+        Some(inner) -> begin
+            case inner of
+                Ok(number) -> begin
+                    if number!=18446744073709551615  -> begin return 41; end end
+                    if difference(12)!=5  -> begin return 42; end end
                     return 0;
-                },
-                Err(reason)=>{return 43;}
-            }
-        },
-        None=>{return 44;}
-    }
+                end;
+                Err(reason) -> begin return 43; end
+            end
+        end;
+        None -> begin return 44; end
+    end
 }

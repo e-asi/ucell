@@ -5,8 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-ucell-nested-vm = { path = "../../crates/ucell-nested-vm" }
-ucell-code-lifetime = { path = "../../crates/ucell-code-lifetime" }
-ucell-scheduler = { path = "../../crates/ucell-scheduler" }
-ucellc-parser = { path = "../../crates/ucellc-parser" }
-ucellc-mir = { path = "../../crates/ucellc-mir" }
+ucell-nested-vm = { path = "../../src/ucell-nested-vm" }
+ucell-code-lifetime = { path = "../../src/ucell-code-lifetime" }
+ucell-scheduler = { path = "../../src/ucell-scheduler" }
+ucellc-parser = { path = "../../src/ucellc-parser" }
+ucellc-mir = { path = "../../src/ucellc-mir" }

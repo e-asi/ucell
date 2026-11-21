@@ -1,0 +1,92 @@
+fn build_map(count: i64) -> Map<i64, String> {
+    result: Map<i64, String> = #{};
+    i = 0;
+    while i < count {
+        map_put(result, i, "original");
+        i += 1;
+    }
+    return result;
+}
+
+fn has_text(option: Option<String>, expected: String) -> bool {
+    case option of Some(text) -> text == expected; None -> false end
+}
+
+fn has_number(option: Option<i64>, expected: i64) -> bool {
+    case option of Some(number) -> number == expected; None -> false end
+}
+
+fn main() -> i64 {
+    table = build_map(64);
+    snapshot = clone(table);
+    assert(has_text(map_get(table, 17), "original"));
+    assert(has_text(map_remove(table, 0), "original"));
+    assert(has_text(map_remove(table, 17), "original"));
+    assert(has_text(map_remove(table, 63), "original"));
+    assert(case map_remove(table, 63) of None -> true; _ -> false end);
+    sparse = [key || key := value <- table];
+    assert(len(sparse) == 61);
+    assert(sparse[0] == 1 andalso sparse[15] == 16 andalso sparse[16] == 18 andalso sparse[60] == 62);
+    map_put(table, 1, "updated");
+    map_put(table, 17, "reinserted");
+    keys = [key || key := value <- table];
+    assert(len(keys) == 62);
+    assert(keys[0] == 1 andalso keys[15] == 16 andalso keys[16] == 18);
+    assert(keys[60] == 62 andalso keys[61] == 17);
+    assert(has_text(map_get(table, 1), "updated"));
+    assert(has_text(map_get(table, 17), "reinserted"));
+    assert(len(snapshot) == 64 andalso has_text(map_get(snapshot, 17), "original"));
+
+    strings: Map<String, i64> = #{
+        "a" => 42,
+        "b" => 42,
+        "c" => 42,
+        "d" => 42,
+        "e" => 42,
+        "f" => 42,
+        "g" => 42,
+        "h" => 42,
+        "i" => 42,
+        "j" => 42,
+        "k" => 42,
+        "l" => 42,
+        "m" => 42,
+        "n" => 42,
+        "o" => 42,
+        "p" => 42,
+        "q" => 42,
+        "r" => 42,
+        "中文" => 42,
+        "嵌\0入" => 42,
+    };
+    assert(has_number(map_get(strings, str_concat("中", "文")), 42));
+    assert(has_number(map_remove(strings, "嵌\0入"), 42));
+    assert(not map_has(strings, "嵌\0入") andalso len(strings) == 19);
+
+    indexed: Map<atom, i64> = #{
+        'a' => 7,
+        'b' => 7,
+        'c' => 7,
+        'd' => 7,
+        'e' => 7,
+        'f' => 7,
+        'g' => 7,
+        'h' => 7,
+        'i' => 7,
+        'j' => 7,
+        'k' => 7,
+        'l' => 7,
+        'm' => 7,
+        'n' => 7,
+        'o' => 7,
+        'p' => 7,
+        'q' => 7,
+        'r' => 7,
+        's' => 7,
+        't' => 7,
+    };
+    assert(has_number(map_get(indexed, 't'), 7));
+    assert(has_number(map_remove(indexed, 'q'), 7));
+    assert(not map_has(indexed, 'q'));
+    return 0;
+}

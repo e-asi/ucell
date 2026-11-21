@@ -6,7 +6,7 @@ fn mark(value:i64)->i64 {
 }
 fn main()->i64 {
     // Evaluation follows source order even though layout follows declaration order.
-    let pair:Pair=Pair{second:mark(2),first:mark(1)};
-    if pair.first!=1 || pair.second!=2 {return 1;}
+    pair:Pair=Pair{second:mark(2),first:mark(1)};
+    if pair.first!=1 orelse pair.second!=2  -> begin return 1; end end
     return 0;
 }

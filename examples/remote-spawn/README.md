@@ -1,6 +1,6 @@
 # 签名远程创建
 
-[接口、权限及生命周期](../../docs/签名远程创建与进程组.md)。UCELRPC5；节点继续 Cookie 明文 TCP。下面 CER 多进程命令供后续集中调试，本批做了等价入口静态检查和进程内定向执行，没有启动这些服务。
+[接口、权限及生命周期](../../docs/architecture/network/签名远程创建与进程组.md)。UCELRPC5；节点继续 Cookie 明文 TCP。下面 CER 多进程命令供后续集中调试，本批做了等价入口静态检查和进程内定向执行，没有启动这些服务。
 
 package 是可签名资源目录；worker 有 Init，plain 使用相同 Actor 的初始状态。Init 不对业务公开。controller 提供 Launch、Plain、Discover 和 StopAll，保存 RemoteRef 并使用进程组。两端 Worker 完整契约必须相同。
 

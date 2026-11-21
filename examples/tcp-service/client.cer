@@ -1,15 +1,15 @@
 actor Client {
-    async on @id(1) Run(address:String)->Result<Binary,String> {
-        let socket:u64=0;
-        match await std::net::tcp_connect(address) {
-            Ok(value)=>{socket=value;},
-            Err(error)=>{return Err(error);},
-        }
-        match await std::net::tcp_write(socket,<<1>>) {
-            Ok(count)=>{},
-            Err(error)=>{await std::net::tcp_close(socket);return Err(error);},
-        }
-        let response:Result<Binary,String>=await std::net::tcp_read_exact(socket,8);
+    async on Run(address:String)->Result<Binary,String> {
+        socket:u64=0;
+        case await std::net::tcp_connect(address) of
+            Ok(value) -> begin socket=value; end;
+            Err(error) -> begin return Err(error); end
+        end
+        case await std::net::tcp_write(socket,<<1>>) of
+            Ok(count) -> begin end;
+            Err(error) -> begin await std::net::tcp_close(socket);return Err(error); end
+        end
+        response:Result<Binary,String>=await std::net::tcp_read_exact(socket,8);
         await std::net::tcp_close(socket);
         return response;
     }

@@ -19,10 +19,10 @@ fn main(){
     let updated=parse(r#"
         actor Counter {
             state {
-                @id(1) count:u64=0
-                @id(2) previous:u64=99
+                count:u64=0
+                previous:u64=99
             }
-            on @id(7) Put(next:u64)->u64 {
+            on Put(next:u64)->u64 {
                 state.previous=state.count;
                 state.count=next;
                 return state.previous;
@@ -38,7 +38,7 @@ fn main(){
         old.contract().state_initial.clone(),1,
     ).expect("v1 VM Actor");
     let actor_id=actor.actor().id();
-    let result=actor.try_call(7,vec![Value::U64(17)])
+    let result=actor.try_call(1,vec![Value::U64(17)])
         .expect("v1 mailbox admission");
     assert_eq!(result.recv_timeout(Duration::from_secs(5)).unwrap(),
         Ok(WireValue::U64(17)));
@@ -56,7 +56,7 @@ fn main(){
     assert_eq!(revision,2);
     assert_eq!(actor.current_code_image().version,2);
     assert!(pause.resume());
-    let answer=actor.try_call(7,vec![Value::U64(25)])
+    let answer=actor.try_call(1,vec![Value::U64(25)])
         .expect("v2 mailbox admission");
     assert_eq!(answer.recv_timeout(Duration::from_secs(5)).unwrap(),
         Ok(WireValue::U64(17)));

@@ -5,7 +5,7 @@ name: ucell gates
 #   2. native: the real .cer -> IR -> object -> exe path with clang, and the
 #      signed native Actor hot-upgrade / async functional gates on Windows.
 #
-# Scripts under scripts/*.ps1 are the same ones used locally; they return a
+# Scripts under tests/integration/*.ps1 are the same ones used locally; they return a
 # non-zero exit code on any failed sub-step and are safe to run in CI.
 on:
   push:
@@ -32,7 +32,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Unit and integration tests
-        run: cargo test --workspace --all-features --locked --no-fail-fast
+        run: cargo test --workspace --all-features --locked --no-fail-fast -- --test-threads=1
 
       - name: Actor counter demo
         run: cargo run -q -p actor-counter
@@ -64,43 +64,47 @@ jobs:
 
       - name: Compiler IR emission and native execution gate
         shell: pwsh
-        run: ./scripts/compiler-native-windows.ps1
+        run: ./tests/integration/compiler-native-windows.ps1
 
       - name: Language stdout content gate
         shell: pwsh
-        run: ./scripts/stdout-checks-windows.ps1
+        run: ./tests/integration/stdout-checks-windows.ps1
 
       - name: Dynamic values, async, Ref, Shell and resident Actor gate
         shell: pwsh
-        run: ./scripts/dynamic-checks-windows.ps1
+        run: ./tests/integration/dynamic-checks-windows.ps1
 
       - name: .cer native Actor V1->V2 upgrade
         shell: pwsh
-        run: ./scripts/cer-native-spike-windows.ps1
+        run: ./tests/integration/cer-native-spike-windows.ps1
+
+      - name: Signed GuestV1 group code_change
+        shell: pwsh
+        run: ./tests/integration/guest-native-code-change-windows.ps1
 
       - name: Signed native VM upgrade (2 Actors, same addresses)
         shell: pwsh
-        run: ./scripts/vm-native-upgrade-windows.ps1
+        run: ./tests/integration/vm-native-upgrade-windows.ps1
 
       - name: Handwritten native guest upgrade
         shell: pwsh
-        run: ./scripts/native-spike-windows.ps1
+        run: ./tests/integration/native-spike-windows.ps1
 
       - name: Handwritten native async guest
         shell: pwsh
-        run: ./scripts/native-async-spike-windows.ps1
+        run: ./tests/integration/native-async-spike-windows.ps1
 
       - name: Generated native async guest
         shell: pwsh
-        run: ./scripts/cer-generated-async-windows.ps1
+        run: ./tests/integration/cer-generated-async-windows.ps1
 
       - name: LLVM native async guest
         shell: pwsh
-        run: ./scripts/cer-llvm-async-windows.ps1
+        run: ./tests/integration/cer-llvm-async-windows.ps1
 
       - name: Direct native async guest
         shell: pwsh
-        run: ./scripts/cer-direct-async-windows.ps1
+        run: ./tests/integration/cer-direct-async-windows.ps1
 
       - name: Upload generated IR on failure
         if: failure()

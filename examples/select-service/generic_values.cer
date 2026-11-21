@@ -1,0 +1,22 @@
+module generic_values;
+import protocol.versioned;
+import service.shared_values;
+
+struct Task<T>{run:Fn<Result<T,String>>}
+fn task<T>(value:T)->Result<Task<T>,String>{
+    cell:Shared<Versioned<T>>=store(versioned(value,1))?;
+    return Ok(Task{run:fn[cell:Shared<Versioned<T>>]()->Result<T,String>{
+        std::time::sleep_ms(0);
+        item:Versioned<T>=snapshot(cell)?;
+        return Ok(item.value);
+    }});
+}
+fn main()->Result<String,String>{
+    values:Vec<String>=vec_new();vec_push(values,"one");
+    cell:Shared<Versioned<Vec<String>>>=store(versioned(values,1))?;
+    copied:Versioned<Vec<String>>=snapshot(cell)?;vec_push(copied.value,"two");
+    original:Versioned<Vec<String>>=snapshot(cell)?;assert(len(original.value)==1);assert(len(copied.value)==2);close_value(cell);
+    missing:Lookup<String>=Lookup::<String>::Missing;
+    case missing of Lookup::Missing -> begin end; Lookup::Found(item) -> begin return Err(item.value); end end
+    job:Task<String>=task("job")?;callback=job.run;return callback();
+}

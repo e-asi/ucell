@@ -1,10 +1,10 @@
 actor Counter {
-    state { @id(1) count:u64=0 }
-    @id(7) Put(next:u64)->u64 {
+    state { count:u64=0 }
+    Put(next:u64)->u64 {
         state.count=next;
         return state.count;
     }
-    @id(8) Get()->u64 {
+    Get()->u64 {
         return state.count;
     }
 }

@@ -9,29 +9,29 @@ module examples.actor.recursive_transaction;
 
 actor Inbox {
     state {
-        @id(1) last:Option<Result<u64,bool>>=None()
-        @id(2) enabled:bool=false
+        last:Option<Result<u64,bool>>=None()
+        enabled:bool=false
     }
 
-    @id(7) Save(message:Option<Result<u64,bool>>,active:bool)
+    Save(message:Option<Result<u64,bool>>,active:bool)
         ->Option<Result<u64,bool>> {
         state.last=message;
         state.enabled=active;
 
-        if active {
+        if active  -> begin
             return state.last;
-        } else {
+         end;   _ -> begin
             return Some(Err(false));
-        }
+         end end
     }
 
-    @id(9) Clear()->Option<Result<u64,bool>> {
+    Clear()->Option<Result<u64,bool>> {
         state.last=None();
         state.enabled=false;
         return state.last;
     }
 
-    @id(11) Toggle(flag:bool) {
+    Toggle(flag:bool) {
         state.enabled=flag;
         return;
     }

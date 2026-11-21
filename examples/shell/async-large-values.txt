@@ -1,8 +1,8 @@
-let full:[i64;32]=[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31];
-let window:[i64]=full[0..32];
-let title:String="across await";
-let labels:Map<i64,String>=#{1=>"one",2=>"two"};
-let numbers:Vec<i64>=vec_from([2,3,5]);
+full:[i64;32]=[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31];
+window:[i64]=full[0..32];
+title:String="across await";
+labels:Map<i64,String>=#{1=>"one",2=>"two"};
+numbers:Vec<i64>=vec_from([2,3,5]);
 await std::time::sleep_ms(1);
 full
 window
@@ -10,13 +10,13 @@ title
 labels
 numbers
 async fn keep(values:[i64])->[i64] { await std::time::sleep_ms(1); return values; }
-let returned:[i64]=await keep(window);
+returned:[i64]=await keep(window);
 returned
 window
 full[31]=99;
 await std::time::sleep_ms(1);
 full[31]
 window[31]
-:bindings
-:reset
-:quit
+bindings()
+reset()
+quit()

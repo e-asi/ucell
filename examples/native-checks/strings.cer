@@ -1,10 +1,16 @@
 fn suffix()->String {
-    let local:String="你好ucell";
+    local:String="你好ucell";
     local[6..]
 }
+fn returned_literal()->String {
+    "owned"
+}
+fn found_at(text:String,needle:String,offset:u64)->bool {
+    case str_find(text,needle) of Some(index) -> index==offset; None -> false end
+}
 fn repeat(text:String,count:i64)->String {
-    let result:String="";
-    let i:i64=0;
+    result:String="";
+    i:i64=0;
     while i<count {
         result=str_concat(result,text);
         i+=1;
@@ -12,17 +18,29 @@ fn repeat(text:String,count:i64)->String {
     result
 }
 fn main()->i64 {
-    let greeting:String="你好";
-    if len(greeting)!=6 || str_len(greeting)!=6 {return 71;}
-    let joined=str_concat(greeting," ucell");
-    if !str_eq(joined,"你好 ucell") || joined!="你好 ucell" {return 72;}
-    if joined=="你好" {return 73;}
-    if joined[0..6]!=greeting || str_slice(joined,0,3)!="你" {return 74;}
-    if suffix()!="ucell" || joined[..]!="你好 ucell" {return 75;}
-    if joined[6..6]!="" || ""[..]!="" {return 76;}
-    let embedded="a\0b";
-    if len(embedded)!=3 || embedded=="a" {return 77;}
-    let maximum=repeat("x",240);
-    if len(maximum)!=240 || maximum[239..]!="x" {return 78;}
+    greeting:String="你好";
+    if len(greeting)!=6 orelse str_len(greeting)!=6  -> begin return 71; end end
+    joined=str_concat(greeting," ucell");
+    if not str_eq(joined,"你好 ucell") orelse joined!="你好 ucell"  -> begin return 72; end end
+    if joined=="你好"  -> begin return 73; end end
+    if joined[0..6]!=greeting orelse str_slice(joined,0,3)!="你"  -> begin return 74; end end
+    if suffix()!="ucell" orelse joined[..]!="你好 ucell"  -> begin return 75; end end
+    if joined[6..6]!="" orelse ""[..]!=""  -> begin return 76; end end
+    embedded="a\0b";
+    if len(embedded)!=3 orelse embedded=="a"  -> begin return 77; end end
+    maximum=repeat("x",240);
+    if len(maximum)!=240 orelse maximum[239..]!="x"  -> begin return 78; end end
+    assert(found_at("", "", 0));
+    assert(found_at("aaab", "aab", 1));
+    assert(found_at("你好\0u", "好\0", 3));
+    assert(found_at("ab\0", "\0", 2));
+    assert(found_at("abc", "abc", 0));
+    assert(not str_contains("abc", "abcd"));
+    assert(not str_contains("aaa", "ab"));
+    assert(str_starts_with("你好\0u", "你") andalso str_ends_with("你好\0u", "\0u"));
+    returned=returned_literal();
+    snapshot=clone(returned);
+    returned=str_concat(returned, "!");
+    assert(returned=="owned!" andalso snapshot=="owned");
     return 0;
 }

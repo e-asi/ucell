@@ -8,16 +8,16 @@ module examples.actor.nested_contract;
 // stable field IDs, typed wire arguments and recursive reply shapes.
 actor Inbox {
     state {
-        @id(1) last:Option<Result<u64,bool>>=Some(Ok(18446744073709551615))
-        @id(2) flags:Result<Option<bool>,u64>=Ok(Some(true))
+        last:Option<Result<u64,bool>>=Some(Ok(18446744073709551615))
+        flags:Result<Option<bool>,u64>=Ok(Some(true))
     }
 
-    @id(7) Echo(input:Option<Result<u64,bool>>)
+    Echo(input:Option<Result<u64,bool>>)
         ->Option<Result<u64,bool>> {
         return input;
     }
 
-    @id(9) ReadFlags()->Result<Option<bool>,u64> {
+    ReadFlags()->Result<Option<bool>,u64> {
         return state.flags;
     }
 }

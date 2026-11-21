@@ -1,0 +1,17 @@
+add(left: u64, right: u64): u64 -> left + right.
+
+apply(step: Fn<u64, u64>, value: u64): u64 -> step(value).
+
+make_adder(base: u64): Fn<u64, u64> ->
+    fn[base: u64](value: u64): u64 -> base + value end.
+
+main(): u64 ->
+    partial = fn_ref(add, 3),
+    first = apply(partial, 4),
+    second = apply(make_adder(15), first),
+    third = apply(fn (value) -> value + 10 end, second),
+    label = "0123456789",
+    add_length = fn[label: String](value: u64): u64 -> value + len(label) end,
+    result = apply(add_length, third),
+    print_u64(result),
+    result.

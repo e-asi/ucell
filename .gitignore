@@ -3,8 +3,5 @@
 .DS_Store
 .idea
 .workbuddy/*
-Cargo.lock
-Cargo.toml
-!/crates/ucell-noded/Cargo.toml
-!/crates/ucell-eval/Cargo.toml
-工程记录/
+/artifacts/
+/docs/工程记录/*/

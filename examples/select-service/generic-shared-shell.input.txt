@@ -1,0 +1,13 @@
+:load service.shared_values
+cell:Result<Shared<String>,String>=store("kept");
+read=fn[cell:Result<Shared<String>,String>=clone(cell)]()->Result<String,String>{return snapshot(cell?);};
+read()
+:drop cell
+:reload
+read()
+lost:Result<Shared<String>,String>=store("discarded");assert(false);
+read()
+:drop read
+:bindings
+:reset
+:quit

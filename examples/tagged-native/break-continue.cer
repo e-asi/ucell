@@ -1,46 +1,46 @@
 // Tagged SSA break/continue source fixture.
 // Compiler source is committed; LLVM/native acceptance is not yet run.
 
-fn select(limit:i64)->Option<i64>{
-    let n:i64=0;
-    let last:Option<i64>=None();
+fn last_before_break(limit:i64)->Option<i64>{
+    n:i64=0;
+    last:Option<i64>=None();
 
     while n<limit{
         n+=1;
-        if n==2{
+        if n==2 -> begin
             continue;
-        }
-        if n>=7{
+         end end
+        if n>=7 -> begin
             break;
-        }
+         end end
         last=Some(n);
     }
     return last;
 }
 
 fn nested()->Result<i64,bool>{
-    let outer:i64=0;
-    let total:i64=0;
+    outer:i64=0;
+    total:i64=0;
     while outer<4{
-        let inner:i64=0;
+        inner:i64=0;
         while inner<6{
             inner+=1;
-            if inner==2{
+            if inner==2 -> begin
                 continue;
-            }
-            if inner==5{
+             end end
+            if inner==5 -> begin
                 break;
-            }
+             end end
             total+=inner;
         }
         outer+=1;
-        if total>=30{
+        if total>=30 -> begin
             break;
-        }
+         end end
     }
     return Ok(total);
 }
 
 fn main()->Option<i64>{
-    return select(10);
+    return last_before_break(10);
 }

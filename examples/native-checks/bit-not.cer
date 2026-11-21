@@ -1,0 +1,11 @@
+const MASK: u16 = bnot 0;
+
+invert_byte(value: u8): u8 -> bnot value.
+invert_signed(value: i8): i8 -> bnot value.
+invert_wide(value: u128): u128 -> bnot value.
+
+main(): i64 ->
+    if invert_byte(0) == 255 andalso invert_signed(-128) == 127 andalso MASK == 65535 andalso
+       invert_wide(1) == 340282366920938463463374607431768211454 -> 42;
+       _ -> 0
+    end.

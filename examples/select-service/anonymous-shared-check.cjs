@@ -11,11 +11,11 @@ for(const native of [false,true])for(const snapshot of [false,true]){
  scenarios.push({backend,case:snapshot?'owned-snapshots':'cross-actor-shared-captures',anonymousSyntax:true,implicitSuspension:true,closedAliasesFail:true,...(snapshot?{readIsolation:true,swap:true,checkedSignedUnsignedOverflow:true}:{creatorStoppedBeforeUse:true,twoConcurrentWorkers:true,atomicIncrements:7,requestReceive:true})});
 }
 const input=[
- 'let prefix:String="saved:";let callback:Fn<u64,String>=fn[prefix:String=clone(prefix)](n:u64)->String{std::time::sleep_ms(0);return str_concat(prefix,std::json::stringify(std::json::unsigned(n)));};',
+ 'prefix:String="saved:";callback:Fn<u64,String>=fn[prefix:String=clone(prefix)](n:u64)->String{std::time::sleep_ms(0);return str_concat(prefix,std::json::stringify(std::json::unsigned(n)));};',
  'str_push(prefix," changed");','callback(1)','callback(2)',
  'fn make<T>(saved:T)->Fn<T,T>{return fn[saved:T](value:T)->T{std::time::sleep_ms(0);return saved;};}',
- 'let generic:Fn<String,String>=make("kept");','generic("ignored")',
- 'let failed=fn(n:u64)->u64{return n+1;};assert(false);',':bindings',':definitions',':quit',
+ 'generic:Fn<String,String>=make("kept");','generic("ignored")',
+ 'failed=fn(n:u64)->u64{return n+1;};assert(false);',':bindings',':definitions',':quit',
 ].join('\n')+'\n';fs.writeFileSync(path.join(work,'shell.input.txt'),input);
 const lines=execute('shell',['shell','--json'],input).trim().split(/\r?\n/).map(JSON.parse),replies=lines.filter(r=>r.requestId);assert.equal(replies.length,8);
 for(let i=0;i<7;i++)assert(replies[i].ok,JSON.stringify(replies[i]));assert.equal(replies[2].result.value,'saved:1');assert.equal(replies[3].result.value,'saved:2');assert.equal(replies[6].result.value,'kept');assert.equal(replies[7].ok,false);

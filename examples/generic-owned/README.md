@@ -6,7 +6,7 @@
 
 函数在调用点单态化，完整类型树会替换函数签名和局部类型；每个具体函数继续接受普通类型与所有权检查。传递 Owned 实参会移动该实参，泛型调用不会替调用者隐式 clone。示例在需要保留来源时显式使用 `clone`；`copy_items` 也显式克隆每个元素。
 
-仅在返回类型出现的参数可以从上下文推断，例如 `let values:Vec<String>=empty();`。缺少上下文的 `empty()` 仍不能猜出元素类型。数组、Map、推导式输出和 Some/None/Ok/Err 的上下文会向内传递，已有 i64 变量不会被当作 u64 隐式转换。
+仅在返回类型出现的参数可以从上下文推断，例如 `values:Vec<String>=empty();`。缺少上下文的 `empty()` 仍不能猜出元素类型。数组、Map、推导式输出和 Some/None/Ok/Err 的上下文会向内传递，已有 i64 变量不会被当作 u64 隐式转换。
 
 ```text
 ucellc check examples/generic-owned/main.cer

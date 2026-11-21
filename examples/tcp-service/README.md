@@ -33,4 +33,4 @@ node examples/tcp-service/smoke.cjs
 
 脚本只运行少量功能调用并清理自建子进程，没有性能采样或全量测试。
 
-当前示例保留最小二进制协议。后续已补文本转换、行/长度帧、JSON 与 DNS，可直接运行[JSON 服务示例](../json-service/README.md)。模块化 Actor 服务和更完整的监督/停机流程继续推进。[接口与资源语义](../../docs/持久TCP与cer服务.md)、[核心缺口与本批记录](../../工程记录/cer服务核心能力与持久TCP-2026-11-15.md)。
+当前示例保留最小二进制协议。后续已补文本转换、行/长度帧、JSON 与 DNS，可直接运行[JSON 服务示例](../json-service/README.md)。模块化 Actor 服务和更完整的监督/停机流程继续推进。[接口与资源语义](../../docs/architecture/services/持久TCP与cer服务.md)、[核心缺口与本批记录](../../docs/工程记录/cer服务核心能力与持久TCP-2026-11-15.md)。

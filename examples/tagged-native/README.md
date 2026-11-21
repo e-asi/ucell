@@ -26,7 +26,7 @@ ucellc build examples/tagged-native/main.cer tagged
 限制：一个编译单元必须只使用 tagged 返回函数；支持同步标量或浅层 tagged 参数、
 浅层 `Option<标量>` 或 `Result<标量,标量>`、显式类型化的标量或浅层 tagged 局部变量、
 变体返回、直接 tagged 调用、带检查的 `+/-/*`、相等比较与穷尽返回的 if。
-**不**支持嵌套 sum、泛型 tagged 函数、循环、match 解构、async Actor 帧、
+该批次的原生夹具范围为同步带标签结果。受管模式分支使用 `case`，见[语言参考](../../docs/language/语言参考.md)。历史原生边界包括嵌套 sum、泛型 tagged 函数、循环、模式解构、async Actor 帧、
 sum 到 C ABI、稳定的跨镜像 ABI、drop 语义或标量/求和混用调用。
 不支持的代码必须失败关闭。旧的标量 MIR 保持它的独立路径。
 

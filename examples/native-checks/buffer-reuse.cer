@@ -1,0 +1,41 @@
+struct Snapshot {
+    items: Vec<String>,
+    text: String,
+    bytes: Binary,
+}
+
+fn main() -> i64 {
+    items: Vec<String> = vec_with_capacity(3);
+    vec_push(items, "first");
+    vec_push(items, "second");
+    text: String = "你好";
+    bytes: Binary = <<>>;
+    binary_push(bytes, 255);
+    snapshot = Snapshot {items: clone(items), text: clone(text), bytes: clone(bytes)};
+
+    items[0] = clone(items[1]);
+    text = str_concat(text, "x");
+    binary_push(bytes, 0);
+    for byte in [1, 2, 3, 4, 5, 6, 7, 8] begin
+        items[1] = clone(items[0]);
+        text = str_concat(text, "\0");
+        binary_push(bytes, byte);
+    end
+    text = str_concat(text, text);
+
+    if snapshot.items[0] != "first" orelse snapshot.text != "你好"
+        orelse len(snapshot.bytes) != 1 orelse snapshot.bytes[0] != 255 ->
+        begin return 1; end
+    end
+    if vec_capacity(items) != 3 orelse items[0] != "second" orelse items[1] != "second" ->
+        begin return 2; end
+    end
+    if len(text) != 30 orelse text[0..7] != "你好x" orelse text[15..22] != "你好x"
+        orelse text[29..] != "\0" ->
+        begin return 3; end
+    end
+    if len(bytes) != 10 orelse bytes[0] != 255 orelse bytes[1] != 0 orelse bytes[9] != 8 ->
+        begin return 4; end
+    end
+    return 0;
+}

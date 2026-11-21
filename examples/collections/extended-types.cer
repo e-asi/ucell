@@ -1,0 +1,27 @@
+const FIRST: char = c'λ';
+const HALF: i128 = -85070591730234615865843651857942052864;
+const LIMIT: i128 = HALF * 2;
+const MAX: u128 = 340282366920938463463374607431768211455;
+
+fn divide(value: i128, denominator: i128) -> i128 { value / denominator }
+fn remainder(value: u128, denominator: u128) -> u128 { value % denominator }
+fn multiply(value: u128, factor: u128) -> u128 { value * factor }
+fn signed_product(value: i128, factor: i128) -> i128 { value * factor }
+
+fn main() -> i64 {
+    entries: Map<atom, u64> = #{'ready' => 7};
+    map_put(entries, 'ready', 42);
+    assert(map_has(entries, 'ready'));
+    assert(len(entries) == 1);
+    value = map_get(entries, 'ready');
+    assert(case value of Some(number) -> number == 42; None -> false end);
+    map_remove(entries, 'ready');
+    assert(not map_has(entries, 'ready'));
+    assert(FIRST > c'a' andalso c'😀' > FIRST);
+    assert(divide(LIMIT, 2) == HALF);
+    assert(remainder(MAX, 10) == 5);
+    assert(remainder(MAX, 170141183460469231731687303715884105728) == 170141183460469231731687303715884105727);
+    assert(multiply(18446744073709551616, 2) == 36893488147419103232);
+    assert(signed_product(-18446744073709551616, 2) == -36893488147419103232);
+    42
+}

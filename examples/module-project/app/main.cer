@@ -3,7 +3,7 @@ import app.math;
 
 // Unqualified imports are unambiguous and only pub functions link.
 fn main() -> i64 {
-    let increased: i64 = shifted(18);
-    let answer: i64 = twice(increased);
+    increased: i64 = shifted(18);
+    answer: i64 = twice(increased);
     return answer - 42;
 }

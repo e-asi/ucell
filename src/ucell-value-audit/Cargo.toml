@@ -1,0 +1,12 @@
+[package]
+name = "ucell-value-audit"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+ucell-value-runtime = { path = "../ucell-value-runtime", features = ["native-memory-audit"] }

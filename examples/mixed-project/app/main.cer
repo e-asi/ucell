@@ -6,6 +6,6 @@ fn load()->Result<i64,bool> {
 }
 
 fn main()->Result<i64,bool> {
-    let source:i64 = load()?;
+    source:i64 = load()?;
     return Ok(plus_one(source));
 }

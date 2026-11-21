@@ -1,0 +1,5 @@
+actor Checkpoint version 1 {
+    state { count: u64 = 0, touched: bool = false }
+    Set(value: u64) -> u64 { state.count = value; return value; }
+    Read() -> u64 { return state.count; }
+}

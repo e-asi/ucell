@@ -5,18 +5,22 @@ version = "0.0.1"
 edition.workspace = true
 license.workspace = true
 
+[[example]]
+name = "actor-host-bench"
+path = "../../tests/performance/hosted/worker.rs"
+
 [dependencies]
-ucell-nested-vm = { path = "../../crates/ucell-nested-vm" }
-ucell-runtime = { path = "../../crates/ucell-runtime" }
-ucell-code-lifetime = { path = "../../crates/ucell-code-lifetime" }
-ucell-schema = { path = "../../crates/ucell-schema" }
-ucellc-parser = { path = "../../crates/ucellc-parser" }
-ucellc-mir = { path = "../../crates/ucellc-mir" }
-ucellc-actor = { path = "../../crates/ucellc-actor" }
-ucellc-async-mir = { path = "../../crates/ucellc-async-mir" }
+ucell-nested-vm = { path = "../../src/ucell-nested-vm" }
+ucell-runtime = { path = "../../src/ucell-runtime" }
+ucell-code-lifetime = { path = "../../src/ucell-code-lifetime" }
+ucell-schema = { path = "../../src/ucell-schema" }
+ucellc-parser = { path = "../../src/ucellc-parser" }
+ucellc-mir = { path = "../../src/ucellc-mir" }
+ucellc-actor = { path = "../../src/ucellc-actor" }
+ucellc-async-mir = { path = "../../src/ucellc-async-mir" }
 
-ucell-release = { path = "../../crates/ucell-release" }
+ucell-release = { path = "../../src/ucell-release" }
 
-ucell-cache = { path = "../../crates/ucell-cache" }
+ucell-cache = { path = "../../src/ucell-cache" }
 
 ed25519-dalek = "2"

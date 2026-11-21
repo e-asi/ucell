@@ -1,6 +1,6 @@
 module examples.matching;
 
-// Scalar match may now appear inside a tagged-returning function.
+// A scalar case in a function that returns a tagged value.
 // Integer matches require an exhaustive '_' arm; bool matches
 // may enumerate both true and false.
 fn square(x:i64)->i64 {
@@ -8,20 +8,20 @@ fn square(x:i64)->i64 {
 }
 
 fn safe_square(x:i64)->Result<i64,bool> {
-    match x {
-        0 => { return Ok(0); },
-        1 => { return Ok(1); },
-        _ => {
-            let number:i64 = square(x);
+    case x of
+        0 -> begin return Ok(0); end;
+        1 -> begin return Ok(1); end;
+        _ -> begin
+            number:i64 = square(x);
             return Ok(number);
-        }
-    }
+        end
+    end
 }
 
 fn main()->Result<i64,bool> {
-    let base:i64 = safe_square(3)?;
-    match base {
-        9 => { return Ok(base); },
-        _ => { return Err(true); }
-    }
+    base:i64 = safe_square(3)?;
+    case base of
+        9 -> begin return Ok(base); end;
+        _ -> begin return Err(true); end
+    end
 }

@@ -1,0 +1,14 @@
+module generic_repository;
+import service.repository;
+import protocol.versioned;
+
+fn main()->Result<String,String>{
+    document:Json=std::json::parse("{\"title\":\"kept\",\"tags\":[\"cer\",\"actor\"]}")?;
+    documents=open_repository("document",document)?;
+    numbers:ActorRef<Repository<u64>>=open_repository("count",7)?;
+    number:Lookup<u64>=lookup(numbers,"count")?;
+    case number of Lookup::Found(item) -> begin assert(item.value==7);assert(item.revision==1); end; Lookup::Missing -> begin return Err("missing count"); end end
+    response:Lookup<Json>=lookup(documents,"document")?;
+    close_repository(numbers);close_repository(documents);
+    case response of Lookup::Found(item) -> begin return Ok(std::json::stringify(item.value)); end; Lookup::Missing -> begin return Err("missing document"); end end
+}

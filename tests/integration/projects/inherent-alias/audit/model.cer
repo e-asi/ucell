@@ -1,0 +1,10 @@
+module audit.model;
+
+struct Point { x: u64 }
+type Alias = Point;
+
+impl Alias {
+    get(self): u64 -> self.x.
+}
+
+make(x: u64): Alias -> Point { x: x }.

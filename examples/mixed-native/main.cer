@@ -11,6 +11,6 @@ fn read()->Result<i64,bool> {
 }
 
 fn main()->Result<i64,bool> {
-    let answer:i64 = read()?;
+    answer:i64 = read()?;
     return Ok(twice(answer));
 }

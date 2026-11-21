@@ -1,5 +1,5 @@
-actor Worker { on @id(1) Ping()->u64 { return 1; } }
+actor Worker { on Ping()->u64 { return 1; } }
 fn main()->bool {
-    let monitor=monitor_node("beta@host-b");
+    monitor=monitor_node("beta@host-b");
     return link_remote(monitor,Worker);
 }

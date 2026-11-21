@@ -3,19 +3,19 @@ import domain.counter;
 import service.worker;
 
 actor Server {
-    async on @id(1) Run(address:String,connections:u64,lines:bool)->Result<u64,String> {
-        let listener:u64=0;
-        match await std::net::tcp_listen(address) {Ok(value)=>{listener=value;},Err(error)=>{return Err(error);}}
-        let counter:ActorRef<Counter>=await spawn(domain::counter::Counter);
-        let workers:Vec<ActorRef<Worker>>=vec_new();
-        let index:u64=0;
+    async on Run(address:String,connections:u64,lines:bool)->Result<u64,String> {
+        listener:u64=0;
+        case await std::net::tcp_listen(address) of Ok(value) -> begin listener=value; end; Err(error) -> begin return Err(error); end end
+        counter:ActorRef<Counter>=await spawn(domain::counter::Counter);
+        workers:Vec<ActorRef<Worker>>=vec_new();
+        index:u64=0;
         while index<2 {
-            let worker:ActorRef<Worker>=await spawn(Worker);vec_push(workers,worker);
+            worker:ActorRef<Worker>=await spawn(Worker);vec_push(workers,worker);
             await send(worker,Worker::Run(listener,counter,connections,lines));index+=1;
         }
         for worker in workers {await call(worker,Worker::Done());await stop(worker,Worker);}
         await std::net::tcp_close(listener);
-        let total:u64=await call(counter,domain::counter::Counter::Total());await stop(counter,Counter);
+        total:u64=await call(counter,domain::counter::Counter::Total());await stop(counter,Counter);
         return Ok(total);
     }
 }

@@ -2,17 +2,17 @@ module batch;
 import service.batch;
 
 fn main()->Result<String,String>{
-    let store:ActorRef<BatchStore>=spawn(BatchStore);
-    let input:Vec<String>=vec_new();vec_push(input,"{\"name\":\"你好\"}");vec_push(input,"7");
-    let added:Ref=request(store,BatchStore::Add(input));
-    match receive(added,BatchStore::Add,1000)?{Some(result)=>{result?;},None=>{return Err("batch timeout");}}
-    let broken:Vec<String>=vec_new();vec_push(broken,"99");vec_push(broken,"{");
-    let rejected:Ref=request(store,BatchStore::Add(broken));
-    match receive(rejected,BatchStore::Add,1000)?{Some(result)=>{match result{Ok(value)=>{assert(false);},Err(error)=>{print("rejected|");}}},None=>{return Err("batch timeout");}}
-    let snapshot:Ref=request(store,BatchStore::Snapshot());
-    match receive(snapshot,BatchStore::Snapshot,1000)?{Some(value)=>{print(std::json::stringify(value));},None=>{return Err("snapshot timeout");}}
-    let exported:Ref=request(store,BatchStore::Export());
-    let result=receive(exported,BatchStore::Export,1000);
+    store:ActorRef<BatchStore>=spawn(BatchStore);
+    input:Vec<String>=vec_new();vec_push(input,"{\"name\":\"你好\"}");vec_push(input,"7");
+    added:Ref=request(store,BatchStore::Add(input));
+    case receive(added,BatchStore::Add,1000)? of Some(result) -> begin result?; end; None -> begin return Err("batch timeout"); end end
+    broken:Vec<String>=vec_new();vec_push(broken,"99");vec_push(broken,"{");
+    rejected:Ref=request(store,BatchStore::Add(broken));
+    case receive(rejected,BatchStore::Add,1000)? of Some(result) -> begin case result of Ok(value) -> begin assert(false); end; Err(error) -> begin print("rejected|"); end end end; None -> begin return Err("batch timeout"); end end
+    snapshot:Ref=request(store,BatchStore::Snapshot());
+    case receive(snapshot,BatchStore::Snapshot,1000)? of Some(value) -> begin print(std::json::stringify(value)); end; None -> begin return Err("snapshot timeout"); end end
+    exported:Ref=request(store,BatchStore::Export());
+    result=receive(exported,BatchStore::Export,1000);
     stop(store,BatchStore);
-    match result?{Some(bytes)=>{return std::text::decode_utf8(bytes);},None=>{return Err("export timeout");}}
+    case result? of Some(bytes) -> begin return std::text::decode_utf8(bytes); end; None -> begin return Err("export timeout"); end end
 }

@@ -1,0 +1,1283 @@
+use super::*;
+use std::collections::HashMap;
+mod bytes;
+use bytes::{BinaryCoverage, BinaryPattern};
+
+pub const PREFIX: &str = "__ucell_list_pattern";
+pub const MATCH_EQUAL: &str = "__ucell_list_pattern_equal";
+pub const MATCH_SHAPE: &str = "__ucell_list_pattern_shape";
+pub const MATCH_UNWRAP: &str = "__ucell_list_pattern_unwrap";
+pub const MATCH_INDEXED_ITEM: &str = "__ucell_list_pattern_indexed_item";
+pub const MATCH_INDEXED_TAIL: &str = "__ucell_list_pattern_indexed_tail";
+pub(super) const MATCH_BIND: &str = "__ucell_list_pattern_bind";
+pub const MATCH_SUBJECT: &str = "__ucell_list_pattern_subject";
+pub const VARIANT_PROBE: &str = "__ucell_list_pattern_variant_probe";
+pub const SCAN: &str = "__ucell_list_pattern_scan";
+pub const SEQUENCE_INPUT: &str = "__ucell_list_pattern_input";
+pub const SEQUENCE_LEN: &str = "__ucell_list_pattern_length";
+pub const SEQUENCE_ITEM: &str = "__ucell_list_pattern_item";
+pub const SEQUENCE_TAIL: &str = "__ucell_list_pattern_rest";
+pub const SEQUENCE_COVERAGE: &str = "__ucell_list_pattern_coverage";
+pub const SKIP_HELPER: &str = "skip_pattern_prefix";
+pub const SCAN_HELPER: &str = "scan_pattern_prefix";
+pub const CONSTRUCT: &str = "__ucell_list_pattern_construct";
+pub const MODULE: &str = "std.list";
+pub const BUILD_HELPER: &str = "build_literal_link";
+pub const LINKED_LIST: &str = "__ucell_type_3_std_4_list_4_List";
+pub const LINKED_BUILD: &str = "__ucell_mod_3_std_4_list__build_literal_link";
+pub const LINKED_SKIP: &str = "__ucell_mod_3_std_4_list__skip_pattern_prefix";
+pub const LINKED_SCAN: &str = "__ucell_mod_3_std_4_list__scan_pattern_prefix";
+const MAX_PREFIX_ELEMENTS: usize = 32;
+const MAX_PATTERN_DEPTH: usize = 32;
+// The final bit also represents lengths above the maximum fixed prefix.
+const ALL_PREFIX_LENGTHS: u64 = (1 << (MAX_PREFIX_ELEMENTS + 2)) - 1;
+
+pub fn indexed_pattern_type(source: &Type, tail: bool) -> Option<Type> {
+    match (source.name.as_str(), tail) {
+        ("Binary", true) | ("Vec" | "Slice", true) => Some(source.clone()),
+        ("Binary", false) => Some(Type { name: "u64".into(), arguments: vec![] }),
+        ("Array", true) => Some(Type { name: "Slice".into(), arguments: vec![source.arguments.first()?.clone()] }),
+        ("Array" | "Vec" | "Slice", false) => source.arguments.first().cloned(),
+        _ => None,
+    }
+}
+
+pub fn unwrap_arguments(arguments: &[Expr]) -> Option<(&Expr, &str)> {
+    match arguments {
+        [value] => Some((value, "Some")),
+        [value, Expr::String(variant)] => Some((value, variant)),
+        _ => None,
+    }
+}
+
+pub fn prepend(helper: &str, head: Expr, tail: Expr) -> Expr {
+    call(helper, vec![head, tail])
+}
+
+fn call(name: &str, arguments: Vec<Expr>) -> Expr {
+    Expr::Call { callee: Box::new(Expr::Variable(name.into())), arguments }
+}
+
+fn binding(name: String, value: Expr) -> Statement {
+    Statement::Let { name, ty: None, value }
+}
+
+fn field(base: &str, name: String) -> Expr {
+    Expr::Field { base: Box::new(Expr::Variable(base.into())), name }
+}
+
+fn binary(operator: &str, left: Expr, right: Expr) -> Expr {
+    Expr::Binary { operator: operator.into(), left: Box::new(left), right: Box::new(right) }
+}
+
+fn head_at(heads: &str, index: usize) -> Expr {
+    call(SEQUENCE_ITEM, vec![Expr::Variable(heads.into()), Expr::UnsignedInteger(index as u64)])
+}
+
+pub(super) enum ListElement {
+    Binding(String),
+    Literal(Pattern),
+    String(String),
+    Char(char),
+    Binary(BinaryPattern),
+    Nested(ListPattern),
+    Record(RecordPattern),
+    Map(MapPattern),
+    Variant(VariantPattern),
+}
+
+pub(super) enum CasePattern {
+    Ordinary(Pattern),
+    List(ListPattern),
+    Aggregate(ListElement),
+}
+
+pub(super) struct CaseArm {
+    pub(super) pattern: CasePattern,
+    pub(super) guard: Option<Expr>,
+    pub(super) body: Vec<Statement>,
+}
+
+impl CaseArm {
+    pub(super) fn is_catch_all(&self) -> bool {
+        self.guard.is_none() && matches!(self.pattern, CasePattern::Ordinary(Pattern::Wildcard))
+    }
+
+    pub(super) fn bind_reply(&mut self, name: String, reply: &str) {
+        if let Some(guard) = self.guard.take() {
+            self.guard = Some(scoped(vec![binding(name.clone(), call("clone", vec![Expr::Variable(reply.into())]))], guard));
+        }
+        self.body.insert(0, binding(name, Expr::Variable(reply.into())));
+    }
+}
+
+pub(super) struct RecordPattern { name: String, fields: Vec<(String, ListElement)>, id: String }
+pub(super) struct MapPattern { entries: Vec<(Expr, ListElement)>, id: String }
+pub(super) struct VariantPattern { name: String, payload: Option<Box<ListElement>>, id: String }
+
+type VariantChoice<'a> = (usize, &'a VariantPattern, Option<&'a Expr>);
+
+struct VariantDispatch<'a> {
+    choice: &'a Expr,
+    unmatched: u64,
+    fallback: bool,
+    wildcards: &'a [(usize, &'a Expr)],
+}
+
+impl VariantDispatch<'_> {
+    fn remaining(&self) -> Expr {
+        binary("==", self.choice.clone(), Expr::UnsignedInteger(self.unmatched))
+    }
+
+    fn wildcard_guards(&self, body: &mut Vec<Statement>, next: &mut usize, before: usize) {
+        while let Some(&(index, guard)) = self.wildcards.get(*next).filter(|(index, _)| *index < before) {
+            select_arm(body, self.choice, binary("&&", self.remaining(), guard.clone()), index);
+            *next += 1;
+        }
+    }
+}
+
+pub(super) struct ListPattern {
+    heads: Vec<ListElement>,
+    tail: Option<String>,
+    id: String,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum ElementTest<'a> {
+    Literal(&'a Pattern),
+    String(&'a str),
+    Char(char),
+    Binary { bytes: Vec<Option<u8>>, exact: bool },
+    List { length: usize, exact: bool, tests: Vec<(usize, ElementTest<'a>)> },
+    Record(&'a str, Vec<(&'a str, Option<ElementTest<'a>>)>),
+    Map(Vec<(String, Option<ElementTest<'a>>)>),
+    Variant(&'a str, Option<Box<ElementTest<'a>>>),
+}
+
+impl ListElement {
+    fn is_plain_tuple_member(&self) -> bool {
+        match self {
+            Self::Binding(_) => true,
+            Self::Record(record) if record.name == TUPLE_TYPE =>
+                record.fields.iter().all(|(_, pattern)| pattern.is_plain_tuple_member()),
+            _ => false,
+        }
+    }
+
+    fn constrained(&self) -> bool {
+        match self {
+            Self::Binding(_) => false,
+            Self::Record(record) => record.fields.iter().any(|(_, value)| value.constrained()),
+            Self::Map(map) => !map.entries.is_empty(),
+            Self::Binary(binary) => binary.constrained(),
+            _ => true,
+        }
+    }
+
+    fn binds(&self) -> bool {
+        match self {
+            Self::Binding(name) => name != "_",
+            Self::Nested(list) => list.binds(),
+            Self::Record(record) => record.fields.iter().any(|(_, value)| value.binds()),
+            Self::Map(map) => map.entries.iter().any(|(_, value)| value.binds()),
+            Self::Variant(variant) => variant.payload.as_deref().is_some_and(Self::binds),
+            Self::Binary(binary) => binary.binds(),
+            Self::Literal(_) | Self::String(_) | Self::Char(_) => false,
+        }
+    }
+
+    fn visit_bindings<'a>(&'a self, visit: &mut (impl FnMut(&'a str) + ?Sized)) {
+        match self {
+            Self::Binding(name) => visit(name),
+            Self::Binary(binary) => binary.visit_bindings(visit),
+            Self::Nested(list) => list.visit_bindings(visit),
+            Self::Record(record) => for (_, value) in &record.fields { value.visit_bindings(visit); },
+            Self::Map(map) => for (_, value) in &map.entries { value.visit_bindings(visit); },
+            Self::Variant(variant) => {
+                if let Some(value) = &variant.payload { value.visit_bindings(visit); }
+            }
+            _ => {}
+        }
+    }
+
+    fn test_key(&self) -> Option<ElementTest<'_>> {
+        Some(match self {
+            Self::Binding(_) => return None,
+            Self::Literal(pattern) => ElementTest::Literal(pattern),
+            Self::String(text) => ElementTest::String(text),
+            Self::Char(character) => ElementTest::Char(*character),
+            Self::Binary(binary) => binary.test_key(),
+            Self::Nested(pattern) => pattern.test_key(),
+            Self::Record(record) => ElementTest::Record(&record.name, record.fields.iter().map(|(field, value)|
+                (field.as_str(), value.test_key())).collect()),
+            Self::Map(map) => ElementTest::Map(map.entries.iter().map(|(key, value)|
+                (format!("{key:?}"), value.test_key())).collect()),
+            Self::Variant(variant) => ElementTest::Variant(&variant.name,
+                variant.payload.as_deref().and_then(Self::test_key).map(Box::new)),
+        })
+    }
+
+    fn probe(&self, subject: Expr) -> Expr {
+        match self {
+            Self::Binary(_) | Self::String(_) | Self::Char(_) => subject,
+            _ => call("clone", vec![subject]),
+        }
+    }
+
+    fn subject(&self, value: Expr) -> Expr {
+        if let Expr::Group(inner) = value {
+            return Expr::Group(Box::new(self.subject(*inner)));
+        }
+        match (self, value) {
+            (Self::Nested(list), value) => list.subject(value),
+            (Self::Record(record), Expr::Record { name, fields }) if record.name == name => {
+                let fields = fields.into_iter().map(|(name, value)| {
+                    let value = match record.fields.iter().find(|(field, _)| *field == name) {
+                        Some((_, pattern)) => pattern.subject(value),
+                        None => value,
+                    };
+                    (name, value)
+                }).collect();
+                Expr::Record { name, fields }
+            }
+            (Self::Variant(variant), Expr::Call { callee, mut arguments })
+                if matches!(callee.as_ref(), Expr::Variable(name) if *name == variant.name) && arguments.len() == 1 =>
+            {
+                if let Some(payload) = &variant.payload {
+                    let value = arguments.pop().expect("one constructor argument");
+                    arguments.push(payload.subject(value));
+                }
+                Expr::Call { callee, arguments }
+            }
+            (Self::Map(map), Expr::MapLiteral(entries)) => Expr::MapLiteral(entries.into_iter().map(|(key, value)| {
+                let normalized = literal_key(key.clone());
+                let value = match map.entries.iter().find(|(key, _)| Some(key) == normalized.as_ref()) {
+                    Some((_, pattern)) => pattern.subject(value),
+                    None => value,
+                };
+                (key, value)
+            }).collect()),
+            (_, value) => value,
+        }
+    }
+}
+
+impl ListPattern {
+    fn subject(&self, value: Expr) -> Expr {
+        match value {
+            value @ Expr::Array(_) => call(SEQUENCE_INPUT, vec![value, Expr::UnsignedInteger(self.depth() as u64)]),
+            Expr::Group(inner) => Expr::Group(Box::new(self.subject(*inner))),
+            Expr::Call { callee, mut arguments } if matches!(callee.as_ref(), Expr::Variable(name) if name == SEQUENCE_INPUT) => {
+                if let Some(Expr::UnsignedInteger(depth)) = arguments.get_mut(1) {
+                    *depth = (*depth).max(self.depth() as u64);
+                }
+                Expr::Call { callee, arguments }
+            }
+            other => other,
+        }
+    }
+
+    fn matches_length(&self, length: usize) -> bool {
+        if self.tail.is_some() { length >= self.heads.len() } else { length == self.heads.len() }
+    }
+
+    fn length_mask(&self) -> u64 {
+        if self.tail.is_some() { ALL_PREFIX_LENGTHS & (u64::MAX << self.heads.len()) }
+        else { 1 << self.heads.len() }
+    }
+
+    fn constrained(&self) -> bool {
+        self.heads.iter().any(|head| !matches!(head, ListElement::Binding(_)))
+    }
+
+    fn cutoff(&self) -> usize {
+        self.heads.len() + usize::from(self.tail.is_none())
+    }
+
+    fn depth(&self) -> usize {
+        1 + self.heads.iter().filter_map(|head| match head {
+            ListElement::Nested(pattern) => Some(pattern.depth()),
+            _ => None,
+        }).max().unwrap_or(0)
+    }
+
+    fn binds(&self) -> bool {
+        self.tail.as_ref().is_some_and(|name| name != "_") || self.heads.iter().any(ListElement::binds)
+    }
+
+    fn visit_bindings<'a>(&'a self, visit: &mut (impl FnMut(&'a str) + ?Sized)) {
+        for head in &self.heads { head.visit_bindings(visit); }
+        if let Some(tail) = &self.tail { visit(tail); }
+    }
+
+    fn test_key(&self) -> ElementTest<'_> {
+        let tests = self.heads.iter().enumerate().filter_map(|(index, head)|
+            head.test_key().map(|test| (index, test))).collect();
+        ElementTest::List { length: self.heads.len(), exact: self.tail.is_none(), tests }
+    }
+}
+
+impl CasePattern {
+    fn visit_bindings<'a>(&'a self, mut visit: impl FnMut(&'a str)) {
+        match self {
+            Self::List(list) => list.visit_bindings(&mut visit),
+            Self::Aggregate(value) => value.visit_bindings(&mut visit),
+            Self::Ordinary(_) => {}
+        }
+    }
+
+    fn repeated(&self) -> HashSet<&str> {
+        Self::repeated_names(|visit| self.visit_bindings(visit))
+    }
+
+    fn repeated_names<'a>(visit: impl FnOnce(&mut dyn FnMut(&'a str))) -> HashSet<&'a str> {
+        let mut seen = HashSet::new();
+        let mut repeats = HashSet::new();
+        visit(&mut |name| {
+            if name != "_" && !seen.insert(name) { repeats.insert(name); }
+        });
+        repeats
+    }
+
+    fn repetition_key(&self) -> Vec<(usize, usize)> {
+        let mut seen = HashMap::new();
+        let mut repeats = Vec::new();
+        let mut index = 0;
+        self.visit_bindings(|name| {
+            if name != "_" {
+                let first = *seen.entry(name).or_insert(index);
+                if first != index { repeats.push((first, index)); }
+            }
+            index += 1;
+        });
+        repeats
+    }
+}
+
+fn literal_key(expr: Expr) -> Option<Expr> {
+    match expr {
+        Expr::Boolean(_) | Expr::Atom(_) | Expr::String(_) => Some(expr),
+        Expr::Group(inner) => literal_key(*inner),
+        _ => {
+            let value = narrow::integer_literal(&expr)?;
+            i64::try_from(value).map(Expr::Integer).ok()
+                .or_else(|| u64::try_from(value).map(Expr::UnsignedInteger).ok())
+        }
+    }
+}
+
+fn scoped(mut body: Vec<Statement>, result: Expr) -> Expr {
+    body.push(Statement::Expr(result));
+    Expr::Case { scrutinee: Box::new(Expr::Boolean(true)), arms: vec![MatchArm { pattern: Pattern::Wildcard, body }] }
+}
+
+impl VariantPattern {
+    fn shallow(&self) -> Option<Pattern> {
+        let binding = match self.payload.as_deref() {
+            None => None,
+            Some(ListElement::Binding(name)) => Some(name.clone()),
+            Some(_) => return None,
+        };
+        Some(Pattern::Variant { name: self.name.clone(), binding })
+    }
+
+    fn branch(&self, binding: String) -> Pattern {
+        Pattern::Variant { name: self.name.clone(), binding: self.payload.as_ref().map(|_| binding) }
+    }
+}
+
+impl Parser<'_> {
+    pub(super) fn case_pattern(&mut self) -> Result<CasePattern, Diagnostic> {
+        if self.at("[") { return self.parse_list_pattern(1).map(CasePattern::List); }
+        if self.starts_member_pattern() || self.starts_variant_pattern() || self.at("<<")
+            || matches!(self.current().kind, Kind::String(_) | Kind::Char(_))
+        {
+            return self.list_element_pattern(0).map(CasePattern::Aggregate);
+        }
+        self.match_pattern().map(CasePattern::Ordinary)
+    }
+
+    pub(super) fn receive_reply_pattern(&mut self) -> Result<(CasePattern, Option<String>), Diagnostic> {
+        if matches!(&self.current().kind, Kind::Ident(name) if name != "_")
+            && !self.starts_variant_pattern() && !self.starts_member_pattern()
+        {
+            return Ok((CasePattern::Ordinary(Pattern::Wildcard), Some(self.binding_name()?)));
+        }
+        Ok((self.case_pattern()?, None))
+    }
+
+    fn starts_variant_pattern(&self) -> bool {
+        matches!(&self.current().kind, Kind::Ident(name)
+            if matches!(name.as_str(), "Some" | "None" | "Ok" | "Err")
+            || self.tokens.get(self.pos + 1).is_some_and(|token| token.kind == Kind::Symbol("::")))
+    }
+
+    fn variant_pattern(&mut self, depth: usize) -> Result<VariantPattern, Diagnostic> {
+        let id = self.binding_id();
+        let name = self.qualified_name()?;
+        let payload = if self.eat("(") {
+            if self.eat(")") { None } else {
+                let child = self.list_element_pattern(depth + 1)?;
+                self.expect(")")?;
+                Some(Box::new(child))
+            }
+        } else { None };
+        if (matches!(name.as_str(), "Some" | "Ok" | "Err") && payload.is_none())
+            || (name == "None" && payload.is_some())
+        {
+            return self.fail("Some/Ok/Err require one pattern; None requires none");
+        }
+        Ok(VariantPattern { name, payload, id })
+    }
+
+    pub(super) fn shallow_variant_pattern(&mut self) -> Result<Pattern, Diagnostic> {
+        let variant = self.variant_pattern(0)?;
+        variant.shallow().ok_or_else(|| Diagnostic {
+            span: self.current().span.clone(),
+            message: "receive error branch requires a single binding".into(),
+        })
+    }
+
+    fn starts_pattern_literal(&self) -> bool {
+        self.at("true") || self.at("false") || matches!(self.current().kind,
+            Kind::Integer(_) | Kind::UnsignedInteger(_) | Kind::Atom(_) | Kind::Symbol("-"))
+    }
+
+    pub(super) fn starts_pattern_assignment(&self) -> bool {
+        if let [Token { kind: Kind::Ident(_), .. }, Token { kind: Kind::Symbol("=" | ":"), .. }, ..] =
+            &self.tokens[self.pos..]
+        {
+            return true;
+        }
+        if !(self.at("[") || self.at("<<") || self.starts_member_pattern() || self.starts_variant_pattern()
+            || self.starts_pattern_literal() || matches!(self.current().kind, Kind::String(_) | Kind::Char(_)))
+        {
+            return false;
+        }
+        let mut tokens = &self.tokens[self.pos..];
+        if self.at("#") || self.at("-") { tokens = &tokens[1..]; }
+        if !matches!(tokens.first().map(|token| &token.kind), Some(Kind::Symbol("{" | "[" | "<<"))) {
+            tokens = &tokens[1..];
+            while let [Token { kind: Kind::Symbol("::"), .. }, Token { kind: Kind::Ident(_), .. }, rest @ ..] = tokens {
+                tokens = rest;
+            }
+        }
+        let assignment = |index| matches!(tokens.get(index), Some(Token { kind: Kind::Symbol("=" | ":"), .. }));
+        if !matches!(tokens.first().map(|token| &token.kind), Some(Kind::Symbol("{" | "[" | "(" | "<<"))) {
+            return assignment(0);
+        }
+        let mut depth = 0usize;
+        for (index, token) in tokens.iter().enumerate() {
+            match token.kind {
+                Kind::Symbol("{" | "(" | "[" | "<<") => depth += 1,
+                Kind::Symbol("}" | ")" | "]" | ">>") => {
+                    depth -= 1;
+                    if depth == 0 { return assignment(index + 1); }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    pub(super) fn pattern_bindings(&mut self) -> Result<Vec<Statement>, Diagnostic> {
+        let id = self.binding_id();
+        let pattern = self.list_element_pattern(0)?;
+        let ty = if self.eat(":") { Some(self.ty()?) } else { None };
+        self.expect("=")?;
+        let value = pattern.subject(self.expression(0)?);
+        if let ListElement::Binding(name) = &pattern {
+            if name != "_" {
+                return Ok(vec![Statement::Let { name: name.clone(), ty, value: call(MATCH_BIND, vec![value]) }]);
+            }
+        }
+        let temporary = format!("{TUPLE_BINDING_PREFIX}pattern_{id}");
+        let subject = || pattern.probe(Expr::Variable(temporary.clone()));
+        let repeated = CasePattern::repeated_names(|visit| pattern.visit_bindings(visit));
+        let mut body = vec![Statement::Let {
+            name: temporary.clone(), ty, value: call(MATCH_SUBJECT, vec![value]),
+        }];
+        let mut capture = Capture::bindings();
+        capture.assign = true;
+        // Tuple field names encode their arity. Plain destructuring can
+        // move those fields directly, including tuples larger than clone's limit.
+        if let ListElement::Record(record) = &pattern {
+            if repeated.is_empty() && pattern.is_plain_tuple_member() {
+                capture.tuple_fields(record, &temporary);
+                body.extend(capture.body);
+                return Ok(body);
+            }
+        }
+        let test = test_element(&pattern, subject()).unwrap_or(Expr::Boolean(true));
+        let condition = with_repeated(test, repeated, |capture| capture.element(&pattern, subject()));
+        capture.element(&pattern, Expr::Variable(temporary));
+        if condition != Expr::Boolean(true) {
+            body.push(Statement::Expr(call("assert", vec![condition])));
+        }
+        body.extend(capture.body);
+        Ok(body)
+    }
+
+    fn starts_member_pattern(&self) -> bool {
+        if self.at("{") || self.at("#") { return true; }
+        let mut rest = &self.tokens[self.pos..];
+        while let [Token { kind: Kind::Ident(_), .. }, Token { kind: Kind::Symbol("::"), .. }, next @ ..] = rest {
+            rest = next;
+        }
+        matches!(rest, [Token { kind: Kind::Ident(_), .. }, Token { kind: Kind::Symbol("{"), .. }, ..])
+    }
+
+    fn list_element_pattern(&mut self, depth: usize) -> Result<ListElement, Diagnostic> {
+        if depth >= MAX_PATTERN_DEPTH { return self.fail("pattern exceeds 32 nesting levels"); }
+        if self.at("[") {
+            return self.parse_list_pattern(depth + 1).map(ListElement::Nested);
+        }
+        if self.at("<<") {
+            return self.binary_pattern().map(ListElement::Binary);
+        }
+        match &self.current().kind {
+            Kind::String(text) => {
+                let value = ListElement::String(text.clone());
+                self.advance();
+                return Ok(value);
+            }
+            Kind::Char(character) => {
+                let value = ListElement::Char(*character);
+                self.advance();
+                return Ok(value);
+            }
+            _ => {}
+        }
+        if self.eat("#") {
+            let id = self.binding_id();
+            self.expect("{")?;
+            let mut entries = Vec::new();
+            while !self.eat("}") {
+                let Some(key) = literal_key(self.expression(3)?) else {
+                    return self.fail("Map pattern key must be a literal");
+                };
+                if entries.iter().any(|(old, _)| old == &key) { return self.fail("duplicate Map pattern key"); }
+                self.expect(":=")?;
+                entries.push((key, self.list_element_pattern(depth + 1)?));
+                if !self.eat(",") { self.expect("}")?; break; }
+            }
+            return Ok(ListElement::Map(MapPattern { entries, id }));
+        }
+        if self.starts_member_pattern() {
+            let id = self.binding_id();
+            let tuple = self.at("{");
+            let name = if tuple { TUPLE_TYPE.into() } else { self.qualified_name()? };
+            self.expect("{")?;
+            let mut fields = Vec::new();
+            while !self.eat("}") {
+                if tuple {
+                    if fields.len() == MAX_TUPLE_FIELDS { return self.fail("tuple pattern exceeds 32 fields"); }
+                    fields.push((String::new(), self.list_element_pattern(depth + 1)?));
+                } else {
+                    let field = self.name()?;
+                    if fields.iter().any(|(old, _)| old == &field) { return self.fail("duplicate struct pattern field"); }
+                    let value = if self.eat(":") {
+                        self.list_element_pattern(depth + 1)?
+                    } else {
+                        self.check_binding_name(&field)?;
+                        ListElement::Binding(field.clone())
+                    };
+                    fields.push((field, value));
+                }
+                if !self.eat(",") { self.expect("}")?; break; }
+            }
+            if tuple {
+                if fields.is_empty() { return self.fail("tuple pattern requires at least one field"); }
+                let count = fields.len();
+                for (index, (field, _)) in fields.iter_mut().enumerate() { *field = tuple_field(count,index); }
+            }
+            return Ok(ListElement::Record(RecordPattern { name, fields, id }));
+        }
+        if self.starts_variant_pattern() {
+            return self.variant_pattern(depth).map(ListElement::Variant);
+        }
+        if self.starts_pattern_literal() {
+            return self.match_pattern().map(ListElement::Literal);
+        }
+        self.binding_name().map(ListElement::Binding)
+    }
+
+    fn parse_list_pattern(&mut self, depth: usize) -> Result<ListPattern, Diagnostic> {
+        if depth > MAX_PATTERN_DEPTH {
+            return self.fail("list pattern exceeds 32 nesting levels");
+        }
+        let id = self.binding_id();
+        self.expect("[")?;
+        if self.eat("]") {
+            return Ok(ListPattern { heads: Vec::new(), tail: None, id });
+        }
+        let mut heads = vec![self.list_element_pattern(depth)?];
+        while self.eat(",") {
+            if heads.len() >= MAX_PREFIX_ELEMENTS {
+                return self.fail("list pattern exceeds 32 prefix elements");
+            }
+            heads.push(self.list_element_pattern(depth)?);
+        }
+        let tail = if self.eat("|") {
+            if self.at("[") {
+                // Both prefixes match the same spine. Flatten them so that
+                // length checks, bindings and reachability share one pattern.
+                let suffix = self.parse_list_pattern(depth + 1)?;
+                if heads.len() + suffix.heads.len() > MAX_PREFIX_ELEMENTS {
+                    return self.fail("list pattern exceeds 32 prefix elements");
+                }
+                heads.extend(suffix.heads);
+                suffix.tail
+            } else {
+                Some(self.binding_name()?)
+            }
+        } else {
+            None
+        };
+        self.expect("]")?;
+        Ok(ListPattern { heads, tail, id })
+    }
+
+    pub(super) fn lower_list_case(
+        &self, scrutinee: Expr, arms: Vec<CaseArm>, id: &str,
+    ) -> Result<Expr, Diagnostic> {
+        let guarded = arms.iter().any(|arm| arm.guard.is_some());
+        if arms.iter().any(|arm| matches!(&arm.pattern, CasePattern::Aggregate(ListElement::Variant(variant))
+            if guarded || variant.shallow().is_none()))
+        {
+            return self.lower_variant_case(scrutinee, arms, id);
+        }
+        if arms.iter().any(|arm| matches!(&arm.pattern, CasePattern::Aggregate(value) if !matches!(value, ListElement::Variant(_)))) {
+            return self.lower_member_case(scrutinee, arms, id);
+        }
+        if arms.iter().any(|arm| matches!(&arm.pattern, CasePattern::List(_))) {
+            return self.lower_list_prefixes(scrutinee, arms, id);
+        }
+        if guarded {
+            return self.lower_member_case(scrutinee, arms, id);
+        }
+        let arms = arms.into_iter().map(|arm| simple_arm(arm.pattern, arm.body)).collect();
+        Ok(Expr::Case { scrutinee: Box::new(scrutinee), arms })
+    }
+
+    fn lower_variant_case(
+        &self, scrutinee: Expr, mut arms: Vec<CaseArm>, id: &str,
+    ) -> Result<Expr, Diagnostic> {
+        let original = format!("{PREFIX}_{id}_value");
+        let choice_name = format!("{PREFIX}_{id}_choice");
+        let choice = Expr::Variable(choice_name.clone());
+        let unmatched = arms.len() as u64;
+        let mut variants = Vec::new();
+        let mut wildcards = Vec::new();
+        let mut fallback = false;
+        let mut scrutinee = scrutinee;
+        let mut selected = Vec::new();
+        for (index, CaseArm { pattern, guard, body }) in arms.iter_mut().enumerate() {
+            let mut captures = Capture::bindings();
+            match &*pattern {
+                CasePattern::Aggregate(value @ ListElement::Variant(variant)) => {
+                    scrutinee = value.subject(scrutinee);
+                    variants.push((index, variant, guard.as_ref()));
+                    captures.element(value, call("clone", vec![Expr::Variable(original.clone())]));
+                }
+                CasePattern::Ordinary(Pattern::Wildcard) if guard.is_some() => {
+                    wildcards.push((index, guard.as_ref().expect("guarded wildcard")));
+                }
+                CasePattern::Ordinary(Pattern::Wildcard) if index as u64 + 1 == unmatched => {
+                    fallback = true;
+                }
+                _ => return self.fail("variant cases require variant patterns or a final wildcard"),
+            }
+            captures.body.append(body);
+            selected.push(MatchArm {
+                pattern: if index as u64 + 1 == unmatched { Pattern::Wildcard } else { Pattern::UnsignedInteger(index as u64) },
+                body: captures.body,
+            });
+        }
+        let body = vec![
+            binding(original.clone(), call(MATCH_SUBJECT, vec![scrutinee])),
+            binding(choice_name, Expr::UnsignedInteger(unmatched)),
+            self.variant_dispatch(&variants, call("clone", vec![Expr::Variable(original)]),
+                &VariantDispatch { choice: &choice, unmatched, fallback, wildcards: &wildcards })?,
+        ];
+        Ok(scoped(body, Expr::Case { scrutinee: Box::new(choice), arms: selected }))
+    }
+
+    fn variant_dispatch(
+        &self, variants: &[VariantChoice<'_>], subject: Expr, dispatch: &VariantDispatch<'_>,
+    ) -> Result<Statement, Diagnostic> {
+        let mut groups: Vec<Vec<VariantChoice<'_>>> = Vec::new();
+        for &(index, variant, guard) in variants {
+            if let Some(group) = groups.iter_mut().find(|group| group[0].1.name == variant.name) {
+                group.push((index, variant, guard));
+            } else {
+                groups.push(vec![(index, variant, guard)]);
+            }
+        }
+        let mut arms = Vec::new();
+        let mut complete_payloads = true;
+        for group in groups {
+            let first = group[0].1;
+            let binding = format!("{PREFIX}_{}_variant", first.id);
+            let payload = || call("clone", vec![Expr::Variable(binding.clone())]);
+            let mut body = Vec::new();
+            let mut complete = false;
+            let mut bools = HashSet::new();
+            let mut literals = HashSet::new();
+            let mut binary_coverage = BinaryCoverage::default();
+            let mut bracket_coverage = 0u64;
+            let mut wildcard_index = 0;
+            for &(index, variant, guard) in &group {
+                dispatch.wildcard_guards(&mut body, &mut wildcard_index, index);
+                if complete { return self.fail(format!("case branch {} is unreachable", index + 1)); }
+                if first.payload.is_some() != variant.payload.is_some() {
+                    return self.fail(format!("inconsistent payload arity for {}", first.name));
+                }
+                let remaining = dispatch.remaining();
+                let guarded = guard.is_some();
+                let condition = if let Some(pattern) = &variant.payload {
+                    let repeated = CasePattern::repeated_names(|visit| pattern.visit_bindings(visit));
+                    complete = !guarded && !pattern.constrained() && repeated.is_empty();
+                    if let ListElement::Literal(Pattern::Bool(value)) = pattern.as_ref() {
+                        if bools.contains(value) { return self.fail(format!("case branch {} is unreachable", index + 1)); }
+                        if !guarded { bools.insert(*value); }
+                        complete = bools.len() == 2;
+                    }
+                    if matches!(pattern.as_ref(), ListElement::String(_) | ListElement::Char(_)) {
+                        let key = pattern.test_key();
+                        if literals.contains(&key) { return self.fail(format!("case branch {} is unreachable", index + 1)); }
+                        if !guarded { literals.insert(key); }
+                    }
+                    if let ListElement::Binary(bytes) = pattern.as_ref() {
+                        if !binary_coverage.add(bytes, guarded || !repeated.is_empty()) {
+                            return self.fail(format!("case branch {} is unreachable", index + 1));
+                        }
+                        complete = binary_coverage.complete();
+                    }
+                    if let ListElement::Nested(list) = pattern.as_ref() {
+                        let lengths = list.length_mask();
+                        if lengths & !bracket_coverage == 0 {
+                            return self.fail(format!("case branch {} is unreachable", index + 1));
+                        }
+                        if !guarded && !list.constrained() && repeated.is_empty() { bracket_coverage |= lengths; }
+                        complete = bracket_coverage == ALL_PREFIX_LENGTHS;
+                    }
+                    let subject = || pattern.probe(Expr::Variable(binding.clone()));
+                    let test = test_element(pattern, subject()).unwrap_or(Expr::Boolean(true));
+                    let condition = with_repeated(binary("&&", remaining, test), repeated,
+                        |capture| capture.element(pattern, subject()));
+                    with_guard(condition, guard, || {
+                        let mut captures = Capture::bindings();
+                        captures.element(pattern, subject());
+                        captures.body
+                    })
+                } else {
+                    complete = !guarded;
+                    with_guard(remaining, guard, Vec::new)
+                };
+                select_arm(&mut body, dispatch.choice, condition, index);
+            }
+            dispatch.wildcard_guards(&mut body, &mut wildcard_index, usize::MAX);
+            if !complete && !dispatch.fallback {
+                if group.iter().all(|(_, variant, _)| matches!(variant.payload.as_deref(), Some(ListElement::Nested(_)))) {
+                    // The concrete array length can finish proving coverage.
+                    // The compiler replaces this arm with a wildcard only
+                    // when every value of the typed payload is covered.
+                    let selection = call(SEQUENCE_COVERAGE, vec![
+                        Expr::UnsignedInteger(0), Expr::Variable(binding.clone()), Expr::UnsignedInteger(bracket_coverage),
+                    ]);
+                    body.push(Statement::Match { scrutinee: selection, arms: vec![
+                        MatchArm { pattern: Pattern::UnsignedInteger(0), body: Vec::new() },
+                    ] });
+                } else {
+                    // The inner dispatch can prove coverage for a sum payload.
+                    let nested = group.iter().map(|&(index, variant, guard)| match variant.payload.as_deref() {
+                        Some(ListElement::Variant(child)) => Some((index, child, guard)),
+                        _ => None,
+                    }).collect::<Option<Vec<_>>>();
+                    let Some(nested) = nested else {
+                        return self.fail(format!("refutable payload patterns for {} require a covering branch or a final _", first.name));
+                    };
+                    body = vec![self.variant_dispatch(&nested, payload(), dispatch)?];
+                }
+            }
+            complete_payloads &= complete;
+            arms.push(MatchArm { pattern: first.branch(binding), body });
+        }
+        let subject = if dispatch.fallback {
+            let mut body = Vec::new();
+            let mut wildcard_index = 0;
+            dispatch.wildcard_guards(&mut body, &mut wildcard_index, usize::MAX);
+            arms.push(MatchArm { pattern: Pattern::Wildcard, body });
+            if complete_payloads { subject } else { call(VARIANT_PROBE, vec![subject]) }
+        } else { subject };
+        Ok(Statement::Match { scrutinee: subject, arms })
+    }
+
+    fn lower_member_case(
+        &self, scrutinee: Expr, mut arms: Vec<CaseArm>, id: &str,
+    ) -> Result<Expr, Diagnostic> {
+        let original = format!("{PREFIX}_{id}_value");
+        let choice = Expr::Variable(format!("{PREFIX}_{id}_choice"));
+        let unmatched = arms.len() as u64;
+        let scrutinee = arms.iter().fold(scrutinee, |subject, arm| match &arm.pattern {
+            CasePattern::Aggregate(pattern) => pattern.subject(subject),
+            _ => subject,
+        });
+        let mut body = vec![
+            binding(original.clone(), call(MATCH_SUBJECT, vec![scrutinee])),
+            binding(format!("{PREFIX}_{id}_choice"), Expr::UnsignedInteger(unmatched)),
+        ];
+        let mut selected = Vec::new();
+        let mut exhaustive = false;
+        let mut binary_coverage = BinaryCoverage::default();
+        let mut distinct = HashSet::new();
+        let mut scalar_patterns = HashSet::new();
+        for (index, CaseArm { pattern, guard, body: arm_body }) in arms.iter_mut().enumerate() {
+            if exhaustive { return self.fail(format!("case branch {} is unreachable", index + 1)); }
+            let repeated = pattern.repeated();
+            let remaining = binary("==", choice.clone(), Expr::UnsignedInteger(unmatched));
+            let mut captures = Capture::bindings();
+            let condition = match &*pattern {
+                CasePattern::Ordinary(Pattern::Wildcard) => { exhaustive = guard.is_none(); remaining }
+                CasePattern::Ordinary(literal) => {
+                    if scalar_patterns.contains(literal) { return self.fail(format!("case branch {} is unreachable", index + 1)); }
+                    if guard.is_none() { scalar_patterns.insert(literal.clone()); }
+                    exhaustive = scalar_patterns.contains(&Pattern::Bool(true))
+                        && scalar_patterns.contains(&Pattern::Bool(false));
+                    binary("&&", remaining, variant_check(Expr::Variable(original.clone()), literal.clone(),
+                        Expr::Boolean(true), Expr::Boolean(false)))
+                }
+                CasePattern::Aggregate(value) => {
+                    if matches!(value, ListElement::Binary(_) | ListElement::String(_) | ListElement::Char(_)) {
+                        let key = (value.test_key(), pattern.repetition_key());
+                        if distinct.contains(&key) { return self.fail(format!("case branch {} is unreachable", index + 1)); }
+                        if guard.is_none() { distinct.insert(key); }
+                    }
+                    exhaustive = guard.is_none() && !value.constrained() && repeated.is_empty();
+                    if let ListElement::Binary(bytes) = value {
+                        if !binary_coverage.add(bytes, guard.is_some() || !repeated.is_empty()) {
+                            return self.fail(format!("case branch {} is unreachable", index + 1));
+                        }
+                        exhaustive = binary_coverage.complete();
+                    }
+                    let subject = value.probe(Expr::Variable(original.clone()));
+                    let condition = binary("&&", remaining, test_element(value, subject.clone()).expect("aggregate test"));
+                    let condition = with_repeated(condition, repeated, |capture| capture.element(value, subject.clone()));
+                    captures.element(value, subject);
+                    condition
+                }
+                _ => return self.fail("case requires patterns of the same subject type or a wildcard"),
+            };
+            let condition = with_guard(condition, guard.as_ref(), || captures.body.clone());
+            select_arm(&mut body, &choice, condition, index);
+            captures.body.append(arm_body);
+            selected.push(MatchArm {
+                pattern: if exhaustive { Pattern::Wildcard } else { Pattern::UnsignedInteger(index as u64) },
+                body: captures.body,
+            });
+        }
+        Ok(scoped(body, Expr::Case { scrutinee: Box::new(choice), arms: selected }))
+    }
+
+    fn lower_list_prefixes(
+        &self, scrutinee: Expr, arms: Vec<CaseArm>, id: &str,
+    ) -> Result<Expr, Diagnostic> {
+        // Lengths at or above the cutoff satisfy the same length tests.
+        // Select an arm before binding its variables or running its body.
+        let mut cutoff = 0;
+        let mut has_tests = false;
+        for arm in &arms {
+            has_tests |= arm.guard.is_some();
+            match &arm.pattern {
+                CasePattern::List(list) => {
+                    cutoff = cutoff.max(list.cutoff());
+                    has_tests |= list.constrained() || !arm.pattern.repeated().is_empty();
+                }
+                CasePattern::Ordinary(Pattern::Wildcard) => {}
+                _ => return self.fail("bracket cases use sequence patterns and a wildcard"),
+            }
+        }
+        let mut selections = vec![None; cutoff + 1];
+        let mut constrained_cases = HashSet::new();
+        for (index, CaseArm { pattern, guard, .. }) in arms.iter().enumerate() {
+            let list = match pattern { CasePattern::List(list) => Some(list), _ => None };
+            let repetitions = pattern.repetition_key();
+            let constrained = guard.is_some() || list.is_some_and(ListPattern::constrained) || !repetitions.is_empty();
+            if let Some(list) = list.filter(|_| constrained) {
+                let key = (list.test_key(), repetitions);
+                if constrained_cases.contains(&key) {
+                    return self.fail(format!("list pattern branch {} is unreachable", index + 1));
+                }
+                if guard.is_none() { constrained_cases.insert(key); }
+            }
+            let mut reachable = false;
+            for (length, selected) in selections.iter_mut().enumerate() {
+                if selected.is_none() && list.is_none_or(|list| list.matches_length(length)) {
+                    reachable = true;
+                    // A constrained element can fail even at a matching length.
+                    if !constrained {
+                        *selected = Some(index as u64);
+                    }
+                }
+            }
+            if !reachable {
+                return self.fail(format!("list pattern branch {} is unreachable", index + 1));
+            }
+        }
+        let exhaustive = selections.iter().all(Option::is_some);
+        let unmatched = arms.len() as u64;
+        let scanned = format!("{PREFIX}_{id}_sequence");
+        let scrutinee = arms.iter().fold(scrutinee, |subject, arm| match &arm.pattern {
+            CasePattern::List(list) => list.subject(subject),
+            _ => subject,
+        });
+        let mut body = vec![
+            binding(scanned.clone(), call(SCAN, vec![scrutinee, Expr::UnsignedInteger(cutoff as u64)])),
+        ];
+        let coverage = (0..=MAX_PREFIX_ELEMENTS).fold(0u64, |mask, length|
+            mask | (u64::from(selections[length.min(cutoff)].is_some()) << length));
+        let choice = if has_tests {
+            select_constrained_arm(&mut body, &arms, &scanned, id)
+        } else {
+            let choices = selections.into_iter().enumerate().map(|(length, selected)| MatchArm {
+                pattern: if length == cutoff { Pattern::Wildcard } else { Pattern::UnsignedInteger(length as u64) },
+                body: vec![Statement::Expr(Expr::UnsignedInteger(selected.unwrap_or(unmatched)))],
+            }).collect();
+            Expr::Case {
+                scrutinee: Box::new(call(SEQUENCE_LEN, vec![Expr::Variable(scanned.clone())])),
+                arms: choices,
+            }
+        };
+        let choice = if exhaustive { choice } else {
+            call(SEQUENCE_COVERAGE, vec![choice, Expr::Variable(scanned.clone()), Expr::UnsignedInteger(coverage)])
+        };
+        let last_arm = arms.len() - 1;
+        let selected_arms = arms.into_iter().enumerate().map(|(index, CaseArm { pattern, body, .. })| {
+            let mut bindings = Vec::new();
+            if let CasePattern::List(list) = pattern {
+                let mut capture = Capture::bindings();
+                capture.list(&list, &scanned);
+                bindings = capture.body;
+            }
+            bindings.extend(body);
+            MatchArm {
+                pattern: if exhaustive && index == last_arm { Pattern::Wildcard } else { Pattern::UnsignedInteger(index as u64) },
+                body: bindings,
+            }
+        }).collect();
+        body.push(Statement::Expr(Expr::Case { scrutinee: Box::new(choice), arms: selected_arms }));
+        Ok(Expr::Case {
+            scrutinee: Box::new(Expr::Boolean(true)),
+            arms: vec![MatchArm { pattern: Pattern::Wildcard, body }],
+        })
+    }
+}
+
+fn select_constrained_arm(
+    body: &mut Vec<Statement>, arms: &[CaseArm], scanned: &str, id: &str,
+) -> Expr {
+    let unmatched = arms.len() as u64;
+    let choice_name = format!("{PREFIX}_{id}_choice");
+    let length_name = format!("{PREFIX}_{id}_length");
+    let choice = Expr::Variable(choice_name.clone());
+    let length = Expr::Variable(length_name.clone());
+    body.push(binding(choice_name, Expr::UnsignedInteger(unmatched)));
+    body.push(binding(length_name, call(SEQUENCE_LEN, vec![Expr::Variable(scanned.into())])));
+    for (index, CaseArm { pattern, guard, .. }) in arms.iter().enumerate() {
+        let mut condition = binary("==", choice.clone(), Expr::UnsignedInteger(unmatched));
+        if let CasePattern::List(list) = pattern {
+            condition = binary("&&", condition, test_list(list, scanned, length.clone()));
+            condition = with_repeated(condition, pattern.repeated(), |capture| capture.list(list, scanned));
+            condition = with_guard(condition, guard.as_ref(), || {
+                let mut captures = Capture::bindings();
+                captures.list(list, scanned);
+                captures.body
+            });
+        } else {
+            condition = with_guard(condition, guard.as_ref(), Vec::new);
+        }
+        select_arm(body, &choice, condition, index);
+    }
+    choice
+}
+
+fn select_arm(body: &mut Vec<Statement>, choice: &Expr, condition: Expr, index: usize) {
+    body.push(Statement::If {
+        condition,
+        then_body: vec![Statement::Expr(binary("=", choice.clone(), Expr::UnsignedInteger(index as u64)))],
+        else_body: Vec::new(),
+    });
+}
+
+fn test_list(list: &ListPattern, heads: &str, length: Expr) -> Expr {
+    // Short circuit each length check before indexing its prefix.
+    let mut condition = binary(
+        if list.tail.is_some() { ">=" } else { "==" },
+        length, Expr::UnsignedInteger(list.heads.len() as u64),
+    );
+    for (position, element) in list.heads.iter().enumerate() {
+        if let Some(test) = test_element(element, head_at(heads, position)) {
+            condition = binary("&&", condition, test);
+        }
+    }
+    condition
+}
+
+fn map_value(key: &Expr, map: &str) -> Expr {
+    call("map_get", vec![Expr::Variable(map.into()), key.clone()])
+}
+
+fn variant_check(subject: Expr, pattern: Pattern, success: Expr, failure: Expr) -> Expr {
+    let subject = if matches!(pattern, Pattern::Variant { .. }) { call(VARIANT_PROBE, vec![subject]) } else { subject };
+    Expr::Case { scrutinee: Box::new(subject), arms: vec![
+        MatchArm { pattern, body: vec![Statement::Expr(success)] },
+        MatchArm { pattern: Pattern::Wildcard, body: vec![Statement::Expr(failure)] },
+    ] }
+}
+
+fn with_guard(condition: Expr, guard: Option<&Expr>, bindings: impl FnOnce() -> Vec<Statement>) -> Expr {
+    let Some(guard) = guard else { return condition; };
+    let bindings = bindings();
+    let guard = if bindings.is_empty() { guard.clone() } else { scoped(bindings, guard.clone()) };
+    binary("&&", condition, guard)
+}
+
+fn test_element(element: &ListElement, subject: Expr) -> Option<Expr> {
+    Some(match element {
+            ListElement::Binding(_) => return None,
+            ListElement::String(text) => call("str_eq", vec![subject, Expr::String(text.clone())]),
+            ListElement::Char(character) => binary("==", subject, Expr::Char(*character)),
+            ListElement::Binary(bytes) => bytes.test(subject),
+            ListElement::Literal(literal) => Expr::Case {
+                scrutinee: Box::new(subject),
+                arms: vec![
+                    MatchArm { pattern: literal.clone(), body: vec![Statement::Expr(Expr::Boolean(true))] },
+                    MatchArm { pattern: Pattern::Wildcard, body: vec![Statement::Expr(Expr::Boolean(false))] },
+                ],
+            },
+            ListElement::Nested(nested) => {
+                let scanned = format!("{PREFIX}_{}_test_sequence", nested.id);
+                let length = call(SEQUENCE_LEN, vec![Expr::Variable(scanned.clone())]);
+                let body = vec![
+                    binding(scanned.clone(), call(SCAN, vec![subject, Expr::UnsignedInteger(nested.cutoff() as u64)])),
+                ];
+                scoped(body, test_list(nested, &scanned, length))
+            }
+            ListElement::Record(record) => {
+                let name = format!("{PREFIX}_{}_test_record", record.id);
+                let shape = Expr::Record { name: record.name.clone(), fields: record.fields.iter()
+                    .map(|(field, _)| (field.clone(), Expr::Boolean(true))).collect() };
+                let body = vec![binding(name.clone(), call(MATCH_SHAPE, vec![subject, shape]))];
+                let mut result = Expr::Boolean(true);
+                for (member, test) in &record.fields {
+                    if let Some(test) = test_element(test, call("clone", vec![field(&name, member.clone())])) {
+                        result = binary("&&", result, test);
+                    }
+                }
+                scoped(body, result)
+            }
+            ListElement::Map(map) => {
+                let name = format!("{PREFIX}_{}_test_map", map.id);
+                let body = vec![binding(name.clone(), call(MATCH_SHAPE, vec![subject, Expr::String("Map".into())]))];
+                let mut result = Expr::Boolean(true);
+                for (index, (key, pattern)) in map.entries.iter().enumerate() {
+                    let payload = format!("{PREFIX}_{}_map_value_{index}", map.id);
+                    let test = if let Some(test) = test_element(pattern, Expr::Variable(payload.clone())) {
+                        Expr::Case { scrutinee: Box::new(map_value(key, &name)), arms: vec![
+                            MatchArm { pattern: Pattern::Variant { name: "Some".into(), binding: Some(payload) },
+                                body: vec![Statement::Expr(test)] },
+                            MatchArm { pattern: Pattern::Variant { name: "None".into(), binding: None },
+                                body: vec![Statement::Expr(Expr::Boolean(false))] },
+                        ] }
+                    } else {
+                        call("map_has", vec![Expr::Variable(name.clone()), key.clone()])
+                    };
+                    result = binary("&&", result, test);
+                }
+                scoped(body, result)
+            }
+            ListElement::Variant(variant) => {
+                let name = format!("{PREFIX}_{}_test_payload", variant.id);
+                let test = variant.payload.as_deref().and_then(|payload|
+                    test_element(payload, Expr::Variable(name.clone())));
+                let binding = if test.is_some() { name } else { "_".into() };
+                variant_check(subject, variant.branch(binding), test.unwrap_or(Expr::Boolean(true)), Expr::Boolean(false))
+            }
+        })
+}
+
+fn with_repeated<'a>(condition: Expr, repeated: HashSet<&'a str>, collect: impl FnOnce(&mut Capture<'a>)) -> Expr {
+    if repeated.is_empty() { return condition; }
+    let mut capture = Capture { repeated: Some(repeated), ..Capture::bindings() };
+    collect(&mut capture);
+    let test = capture.tests.into_iter().reduce(|left, right| binary("&&", left, right))
+        .expect("repeated bindings have equality tests");
+    binary("&&", condition, scoped(capture.body, test))
+}
+
+struct Capture<'a> {
+    body: Vec<Statement>,
+    tests: Vec<Expr>,
+    seen: HashMap<&'a str, String>,
+    repeated: Option<HashSet<&'a str>>,
+    assign: bool,
+}
+
+impl<'a> Capture<'a> {
+    fn bindings() -> Self {
+        Self { body: Vec::new(), tests: Vec::new(), seen: HashMap::new(), repeated: None, assign: false }
+    }
+
+    fn needed(&self, name: &str) -> bool {
+        name != "_" && self.repeated.as_ref().is_none_or(|names| names.contains(name))
+    }
+
+    fn capture(&mut self, name: &'a str, value: Expr) {
+        if !self.needed(name) { return; }
+        if let Some(first) = self.seen.get(name) {
+            if self.repeated.is_some() {
+                self.tests.push(call(MATCH_EQUAL, vec![call("clone", vec![Expr::Variable(first.clone())]), value]));
+            }
+            return;
+        }
+        let local = if self.repeated.is_some() { format!("{PREFIX}_repeat_{}",self.seen.len()) } else { name.into() };
+        let value = if self.assign { call(MATCH_BIND, vec![value]) } else { value };
+        self.body.push(binding(local.clone(), value));
+        self.seen.insert(name, local);
+    }
+
+    fn tuple_fields(&mut self, tuple: &'a RecordPattern, subject: &str) {
+        for (index, (member, pattern)) in tuple.fields.iter().enumerate() {
+            let value = field(subject, member.clone());
+            let temporary = || format!("{TUPLE_BINDING_PREFIX}member_{}_{index}", tuple.id);
+            match pattern {
+                ListElement::Binding(name) if name == "_" => self.body.push(binding(temporary(), value)),
+                ListElement::Binding(name) => self.capture(name, value),
+                ListElement::Record(nested) => {
+                    let name = temporary();
+                    self.body.push(binding(name.clone(), value));
+                    self.tuple_fields(nested, &name);
+                }
+                _ => unreachable!("plain tuples have only nested tuple and binding patterns"),
+            }
+        }
+    }
+
+    fn list(&mut self, list: &'a ListPattern, scanned: &str) {
+        for (index, element) in list.heads.iter().enumerate() { self.element(element, head_at(scanned, index)); }
+        if let Some(tail) = &list.tail {
+            self.capture(tail, call(SEQUENCE_TAIL, vec![Expr::Variable(scanned.into()), Expr::UnsignedInteger(list.heads.len() as u64)]));
+        }
+    }
+
+    fn element(&mut self, element: &'a ListElement, subject: Expr) {
+        if !element.binds() { return; }
+        let phase = if self.repeated.is_some() { "repeat" } else { "bind" };
+        match element {
+            ListElement::Binding(name) => self.capture(name, subject),
+            ListElement::Nested(nested) => {
+                let scanned = format!("{PREFIX}_{}_{phase}_sequence", nested.id);
+                self.body.push(binding(scanned.clone(), call(SCAN, vec![
+                    subject, Expr::UnsignedInteger(nested.heads.len() as u64),
+                ])));
+                self.list(nested, &scanned);
+            }
+            ListElement::Record(record) => {
+                let name = format!("{PREFIX}_{}_{phase}_record", record.id);
+                self.body.push(binding(name.clone(), subject));
+                for (member, pattern) in &record.fields {
+                    self.element(pattern, call("clone", vec![field(&name, member.clone())]));
+                }
+            }
+            ListElement::Map(map) => {
+                let name = format!("{PREFIX}_{}_{phase}_map", map.id);
+                self.body.push(binding(name.clone(), subject));
+                for (key, pattern) in &map.entries {
+                    self.element(pattern, call(MATCH_UNWRAP, vec![map_value(key, &name)]));
+                }
+            }
+            ListElement::Variant(variant) => {
+                if let Some(payload) = &variant.payload {
+                    let (_, name) = variant.name.rsplit_once("::").unwrap_or(("", &variant.name));
+                    self.element(payload, call(MATCH_UNWRAP, vec![subject, Expr::String(name.into())]));
+                }
+            }
+            ListElement::Binary(bytes) => bytes.capture(self, subject, phase),
+            ListElement::Literal(_) | ListElement::String(_) | ListElement::Char(_) => {}
+        }
+    }
+}
+
+fn simple_arm(pattern: CasePattern, mut body: Vec<Statement>) -> MatchArm {
+    let (pattern, mut bindings) = match pattern {
+        CasePattern::Ordinary(pattern) => (pattern, Vec::new()),
+        CasePattern::Aggregate(ListElement::Variant(variant)) =>
+            (variant.shallow().expect("shallow case variant"), Vec::new()),
+        CasePattern::Aggregate(_) => unreachable!("aggregate has its own lowering"),
+        CasePattern::List(_) => unreachable!("bracket patterns use sequence lowering"),
+    };
+    bindings.append(&mut body);
+    MatchArm { pattern, body: bindings }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_when_guards_after_patterns() {
+        assert!(parse("fn f(xs: [i64; 1]) -> i64 {
+            case xs of [head | rest] when head > 0 andalso len(rest) == 0 -> head; _ -> 0 end
+        }").is_ok());
+        assert!(parse("fn f(x: i64) -> i64 { case x of _ when -> 0; _ -> 1 end }").is_err());
+        assert!(parse("fn f(when: i64) -> i64 { 1 }").is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_list_patterns_and_reserved_bindings() {
+        for pattern in ["[head,]", "[head | tail | more]", "[head | 1]", "[head | [tail]",
+            "{a, b", "Point {x: a, x: b}", "#{'key' := a, 'key' := b}", "#{1 := a, (1) := b}",
+            "#{key := a}", "#{'key' => a}"] {
+            let source = format!("fn main()->i64 {{ case items of {pattern} -> 1; _ -> 0 end }}");
+            assert!(parse(&source).is_err(), "accepted {pattern}");
+        }
+        assert!(parse("fn main()->i64 { __ucell_list_pattern_tail = 1; 0 }").is_err());
+        assert!(parse("const x: i64 = 1; fn main()->i64 { case point of Point {x} -> x end }").is_err());
+    }
+
+    #[test]
+    fn accepts_repeated_bindings_and_composite_patterns() {
+        for pattern in ["[a, a]", "[[a], [a]]", "[a | [a]]", "Point {x: a, y: a}",
+            "{Point {x: a}, #{'key' := a}}", "#{true := {a, a}}"] {
+            let source = format!("fn main()->i64 {{ case items of {pattern} -> 1; _ -> 0 end }}");
+            assert!(parse(&source).is_ok(), "rejected {pattern}");
+        }
+    }
+
+    #[test]
+    fn parses_binary_segments_and_rejects_invalid_tail_positions() {
+        for source in [
+            r#"fn main(){ <<1, "λ", byte, rest/binary>> = value; }"#,
+            r#"fn main(){ {"ready", c'λ', <<>>} = value; }"#,
+            "fn main(){ case value of <<>> -> 0; <<_, _/binary>> -> 1 end }",
+        ] {
+            assert!(parse(source).is_ok(), "{source}");
+        }
+        for pattern in ["<<-1>>", "<<256>>", "<<true>>", "<<0/binary>>", "<<tail/bytes>>",
+            "<<tail/binary, x>>", "<<_, tail/binary, _/binary>>", "<<c'x'>>"] {
+            let source = format!("fn main(){{ {pattern} = value; }}");
+            assert!(parse(&source).is_err(), "accepted {source}");
+        }
+    }
+
+    #[test]
+    fn tail_patterns_share_the_prefix_limit() {
+        let prefix = vec!["_"; MAX_PREFIX_ELEMENTS - 1].join(", ");
+        let source = |suffix: &str| format!("fn main()->i64 {{ case items of [{prefix} | {suffix}] -> 1; _ -> 0 end }}");
+        assert!(parse(&source("[_]")).is_ok());
+        let Err(errors) = parse(&source("[_, _]")) else { panic!("accepted more than 32 prefix elements"); };
+        assert!(errors.iter().any(|error| error.message == "list pattern exceeds 32 prefix elements"));
+    }
+}

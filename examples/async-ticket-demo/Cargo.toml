@@ -5,8 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-ucell-app = { path = "../../crates/ucell-app" }
-ucell-runtime = { path = "../../crates/ucell-runtime" }
-ucell-schema = { path = "../../crates/ucell-schema" }
-ucell-code-lifetime = { path = "../../crates/ucell-code-lifetime" }
-ucell-effects-executor = { path = "../../crates/ucell-effects-executor" }
+ucell-app = { path = "../../src/ucell-app" }
+ucell-runtime = { path = "../../src/ucell-runtime" }
+ucell-schema = { path = "../../src/ucell-schema" }
+ucell-code-lifetime = { path = "../../src/ucell-code-lifetime" }
+ucell-effects-executor = { path = "../../src/ucell-effects-executor" }

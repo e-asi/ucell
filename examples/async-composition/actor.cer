@@ -5,9 +5,9 @@ async fn flag(label:String,value:bool)->bool {
 }
 
 actor Gate {
-    state { @id(1) count:i64=0 }
-    async on @id(1) Check()->bool {
-        if await flag("a",true) && !await flag("b",false) { state.count+=1; }
-        return state.count==1 || await flag("skip",false);
+    state { count:i64=0 }
+    async on Check()->bool {
+        if await flag("a",true) andalso not await flag("b",false)  -> begin  state.count+=1;  end end
+        return state.count==1 orelse await flag("skip",false);
     }
 }

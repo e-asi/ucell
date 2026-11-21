@@ -1,8 +1,18 @@
-async fn echo<T>(value:T)->T{await std::time::sleep_ms(0);return value;}
-actor Counter{
- state{@id(1) total:i64=0}
- async on @id(1) Add(value:i64)->i64{
-  let choice:Option<i64>=Some(value);
-  match await echo(choice){Some(item)=>{state.total+=await echo(item);return state.total;},None=>{return -1;}}
- }
+fn echo<T>(value: T) -> T {
+    std::time::sleep_ms(0);
+    value
+}
+
+actor Counter {
+    state { total: i64 = 0 }
+    Add(value: i64) -> i64 {
+        choice: Option<i64> = Some(value);
+        case echo(choice) of
+            Some(item) -> begin
+                state.total += echo(item);
+                state.total
+            end;
+            None -> -1
+        end
+    }
 }

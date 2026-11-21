@@ -13,14 +13,14 @@ fn main(){
         .expect("valid Counter Actor source");
     let plan=ActorPlan::compile(&ast,"Counter",1)
         .expect("typed Counter Handler plan");
-    let machine=plan.native_machine(7)
+    let machine=plan.native_machine(1)
         .expect("native LLVM stackless Handler");
     std::fs::write(&output,&machine.llvm_ir)
         .expect("LLVM IR output path writable");
     // Example-only identity, NOT a real authenticated release.
     // Production must use release_id from the signed build artifact.
     let demo=CodeImage::new(1,[1;32],1,());
-    let desc=plan.native_descriptor(7,&demo)
+    let desc=plan.native_descriptor(1,&demo)
         .expect("compile native release descriptor");
     assert_eq!(machine.entry_symbol,desc.symbol);
     assert_eq!(machine.layout.fingerprint,desc.frame_fingerprint);

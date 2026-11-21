@@ -15,4 +15,4 @@ target/config-native.exe
 - `log.level` 来自默认段，`log.debug` 缺失时回落到 `false`
 - `std::config::get` 命中整键，缺失键返回 `None`
 
-接口与边界见[配置库与 HTTP 协议](../../docs/服务配置与HTTP协议.md)。
+接口与边界见[配置库与 HTTP 协议](../../docs/architecture/services/服务配置与HTTP协议.md)。

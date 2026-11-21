@@ -1,0 +1,800 @@
+[
+  {
+    "id": "01",
+    "group": "语句",
+    "title": "break",
+    "detail": "while 内提前跳出",
+    "source": "fn main() -> u64 {\n    i: u64 = 0;\n    while i < 10 {\n        if i == 3 -> begin break; end end\n        i += 1;\n    }\n    return i;\n}"
+  },
+  {
+    "id": "02",
+    "group": "语句",
+    "title": "continue",
+    "detail": "while 内跳过本轮回合",
+    "source": "fn main() -> u64 {\n    total: u64 = 0;\n    i: u64 = 0;\n    while i < 10 {\n        i += 1;\n        if i % 2 == 0 -> begin continue; end end\n        total += i;\n    }\n    return total;\n}"
+  },
+  {
+    "id": "03",
+    "group": "语句",
+    "title": "loop",
+    "detail": "无限循环关键字",
+    "source": "fn main() -> u64 {\n    loop { break; }\n    return 0;\n}"
+  },
+  {
+    "id": "04",
+    "group": "语句",
+    "title": "if 多分支 + _ 兜底",
+    "detail": "代替 else 的写法",
+    "source": "fn main() -> u64 {\n    x: u64 = 5;\n    return if x > 3 -> 1; _ -> 0 end;\n}"
+  },
+  {
+    "id": "05",
+    "group": "语句",
+    "title": "if else 关键字",
+    "detail": "常见语言的 else",
+    "source": "fn main() -> u64 {\n    x: u64 = 5;\n    if x > 3 -> begin return 1; end else begin return 0; end\n}"
+  },
+  {
+    "id": "06",
+    "group": "语句",
+    "title": "match 关键字",
+    "detail": "常见语言的 match",
+    "source": "fn main() -> u64 {\n    x: u64 = 1;\n    return match x { 1 -> 1; _ -> 0 };\n}"
+  },
+  {
+    "id": "07",
+    "group": "语句",
+    "title": "for 范围迭代",
+    "detail": "for i in 0..n",
+    "source": "fn main() -> u64 {\n    total: u64 = 0;\n    for i in 0..10 { total += i; }\n    return total;\n}"
+  },
+  {
+    "id": "08",
+    "group": "语句",
+    "title": "嵌套函数",
+    "detail": "函数体内定义函数",
+    "source": "fn main() -> u64 {\n    fn helper() -> u64 { return 1; }\n    return helper();\n}"
+  },
+  {
+    "id": "09",
+    "group": "表达式",
+    "title": "自由函数 get(point)",
+    "detail": "普通调用对照",
+    "source": "struct Point { x: u64 }\nfn get(point: Point) -> u64 { return point.x; }\nfn main() -> u64 {\n    point = Point { x: 7 };\n    return get(point);\n}"
+  },
+  {
+    "id": "10",
+    "group": "类型",
+    "title": "类型别名 type",
+    "detail": "type Id = u64",
+    "source": "type Id = u64;\nfn main() -> Id { return 1; }"
+  },
+  {
+    "id": "11",
+    "group": "类型",
+    "title": "固有 impl",
+    "detail": "实际调用已声明的方法",
+    "source": "struct Point { x: u64 } impl Point { fn get(self) -> u64 { return self.x; } } main():u64 -> point=Point{x:7}, point.get()."
+  },
+  {
+    "id": "12",
+    "group": "类型",
+    "title": "const 项",
+    "detail": "模块级常量",
+    "source": "const LIMIT: u64 = 10;\nfn main() -> u64 { return LIMIT; }"
+  },
+  {
+    "id": "13",
+    "group": "类型",
+    "title": "const 语句",
+    "detail": "函数内常量",
+    "source": "fn main() -> u64 { const LIMIT = 10; return LIMIT; }"
+  },
+  {
+    "id": "14",
+    "group": "类型",
+    "title": "static 全局变量",
+    "detail": "模块级可变状态",
+    "source": "static COUNT: u64 = 0;\nfn main() -> u64 { return COUNT; }"
+  },
+  {
+    "id": "15",
+    "group": "类型",
+    "title": "pub(crate) 粒度",
+    "detail": "受限可见性",
+    "source": "pub(crate) fn helper() -> u64 { return 1; }\nfn main() -> u64 { return helper(); }"
+  },
+  {
+    "id": "16",
+    "group": "运算符",
+    "title": "bnot 前缀",
+    "detail": "bnot a",
+    "source": "fn main() -> u64 { a: u64 = 1; return bnot a; }"
+  },
+  {
+    "id": "17",
+    "group": "运算符",
+    "title": "bnot 后缀",
+    "detail": "a bnot",
+    "source": "fn main() -> u64 { a: u64 = 1; return a bnot; }"
+  },
+  {
+    "id": "18",
+    "group": "运算符",
+    "title": "%= 复合赋值",
+    "detail": "取模赋值",
+    "source": "fn main() -> u64 { x: u64 = 10; x %= 3; return x; }"
+  },
+  {
+    "id": "19",
+    "group": "运算符",
+    "title": "** 幂运算",
+    "detail": "乘方",
+    "source": "fn main() -> u64 { return 2 ** 8; }"
+  },
+  {
+    "id": "20",
+    "group": "运算符",
+    "title": "..= 闭区间",
+    "detail": "包含上界",
+    "source": "fn main() -> u64 { values = [1, 2, 3, 4]; return len(values[1..=2]); }"
+  },
+  {
+    "id": "21",
+    "group": "字面量",
+    "title": "\\xNN 十六进制转义",
+    "detail": "字节转义",
+    "source": "fn main() -> u64 { text: String = \"\\x41\"; return len(text); }"
+  },
+  {
+    "id": "22",
+    "group": "字面量",
+    "title": "\\u{...} Unicode 转义",
+    "detail": "码点转义",
+    "source": "fn main() -> u64 { text: String = \"\\u{41}\"; return len(text); }"
+  },
+  {
+    "id": "23",
+    "group": "字面量",
+    "title": "原始字符串 r\"...\"",
+    "detail": "免转义字符串",
+    "source": "fn main() -> u64 { text: String = r\"a\\b\"; return len(text); }"
+  },
+  {
+    "id": "24",
+    "group": "字面量",
+    "title": "三引号多行字符串",
+    "detail": "含实际换行和双引号",
+    "source": "main():u64 -> text = \"\"\"a\n\"b\"\nc\"\"\", len(text)."
+  },
+  {
+    "id": "25",
+    "group": "注释",
+    "title": "/// 文档注释",
+    "detail": "rustdoc 风格",
+    "source": "/// 说明\nfn main() -> u64 { return 1; }"
+  },
+  {
+    "id": "26",
+    "group": "注释",
+    "title": "/** */ 文档注释",
+    "detail": "块文档注释",
+    "source": "/** 说明 */\nfn main() -> u64 { return 1; }"
+  },
+  {
+    "id": "27",
+    "group": "方法调用",
+    "title": "字段读取 point.x",
+    "detail": "字段访问对照",
+    "source": "struct Point { x: u64 }\nfn main() -> u64 {\n    point = Point { x: 7 };\n    return point.x;\n}"
+  },
+  {
+    "id": "28",
+    "group": "方法调用",
+    "title": "未声明方法 point.get()",
+    "detail": "类型中没有该方法的负例",
+    "source": "struct Point { x: u64 }\nfn main() -> u64 {\n    point = Point { x: 7 };\n    return point.get();\n}"
+  },
+  {
+    "id": "29",
+    "group": "模式",
+    "title": "struct 模式",
+    "detail": "Point { x: 0, y: n }",
+    "source": "struct Point { x: u64, y: u64 }\nfn main() -> u64 {\n    point = Point { x: 1, y: 2 };\n    return case point of Point { x: 0, y: 2 } -> 1; _ -> 0 end;\n}"
+  },
+  {
+    "id": "30",
+    "group": "模式",
+    "title": "元组模式",
+    "detail": "统一 u64 类型",
+    "source": "main():u64 -> pair:{u64,u64}={1,2}, case pair of {a,b} -> a+b end."
+  },
+  {
+    "id": "31",
+    "group": "模式",
+    "title": "or 模式",
+    "detail": "1 | 2 -> ...",
+    "source": "fn main() -> u64 {\n    x: u64 = 2;\n    return case x of 1 | 2 -> 9; _ -> 0 end;\n}"
+  },
+  {
+    "id": "32",
+    "group": "模式",
+    "title": "@ 绑定",
+    "detail": "n @ 1 -> n",
+    "source": "fn main() -> u64 {\n    x: u64 = 1;\n    return case x of n @ 1 -> n; _ -> 0 end;\n}"
+  },
+  {
+    "id": "33",
+    "group": "模式",
+    "title": "范围模式",
+    "detail": "0..9 -> ...",
+    "source": "fn main() -> u64 {\n    x: u64 = 5;\n    return case x of 0..9 -> 1; _ -> 0 end;\n}"
+  },
+  {
+    "id": "34",
+    "group": "模式",
+    "title": "binary 模式",
+    "detail": "<<a, b>>",
+    "source": "fn main() -> u64 {\n    data: Binary = <<1, 2>>;\n    return case data of <<a, b>> -> 10; _ -> 0 end;\n}"
+  },
+  {
+    "id": "35",
+    "group": "模式",
+    "title": "元组解构赋值",
+    "detail": "统一 u64 类型",
+    "source": "main():u64 -> pair:{u64,u64}={1,2}, {a,b}=pair, a+b."
+  },
+  {
+    "id": "36",
+    "group": "运算符",
+    "title": "?? 空值合并",
+    "detail": "Option 取值兜底",
+    "source": "fn main() -> u64 {\n    value: Option<u64> = Some(1);\n    return value ?? 0;\n}"
+  },
+  {
+    "id": "37",
+    "group": "运算符",
+    "title": "?. 可选链",
+    "detail": "实测 Option 字段访问",
+    "source": "struct Point { x: u64 } main():u64 -> p:Option<Point>=Some(Point{x:1}), p?.x."
+  },
+  {
+    "id": "38",
+    "group": "运算符",
+    "title": "位运算优先级",
+    "detail": "a + b band c 混合",
+    "source": "fn main() -> u64 {\n    a: u64 = 6;\n    b: u64 = 3;\n    return a + b band 3;\n}"
+  },
+  {
+    "id": "39",
+    "group": "运算符",
+    "title": "位运算与比较混合",
+    "detail": "a band b == c",
+    "source": "fn main() -> u64 {\n    a: u64 = 6;\n    b: u64 = 3;\n    if a band b == 2 -> begin return 1; end end\n    return 0;\n}"
+  },
+  {
+    "id": "40",
+    "group": "算子",
+    "title": "数组重复字面量",
+    "detail": "[0; 10]",
+    "source": "fn main() -> u64 {\n    values = [0; 10];\n    return len(values);\n}"
+  },
+  {
+    "id": "41",
+    "group": "算子",
+    "title": "范围作为值",
+    "detail": "let r = 0..10",
+    "source": "fn main() -> u64 {\n    range = 0..10;\n    return 1;\n}"
+  },
+  {
+    "id": "42",
+    "group": "函数",
+    "title": "命名参数",
+    "detail": "f(x: 1)",
+    "source": "fn add(a: u64, b: u64) -> u64 { return a + b; }\nfn main() -> u64 {\n    return add(a: 1, b: 2);\n}"
+  },
+  {
+    "id": "43",
+    "group": "函数",
+    "title": "可变参数",
+    "detail": "fn f(args: ...)",
+    "source": "fn count(values: u64...) -> u64 { return 0; }\nfn main() -> u64 { return 1; }"
+  },
+  {
+    "id": "44",
+    "group": "函数",
+    "title": "无捕获匿名函数",
+    "detail": "fn (x) -> x * 2 end",
+    "source": "fn main() -> u64 {\n    double: Fn<u64, u64> = fn (x) -> x * 2 end;\n    return double(21);\n}"
+  },
+  {
+    "id": "45",
+    "group": "赋值",
+    "title": "切片赋值",
+    "detail": "实测区间左值",
+    "source": "main():u64 -> xs:[u64;3]=[1,2,3], xs[1..3]=[4,5], xs[1]."
+  },
+  {
+    "id": "46",
+    "group": "赋值",
+    "title": "多重赋值",
+    "detail": "a, b = 1, 2",
+    "source": "fn main() -> u64 {\n    a: u64 = 0;\n    b: u64 = 0;\n    a, b = 1, 2;\n    return a + b;\n}"
+  },
+  {
+    "id": "47",
+    "group": "复核",
+    "title": "元组模式（无兜底）",
+    "detail": "穷尽匹配",
+    "source": "fn main() -> u64 {\n    pair: {u64, u64} = {1, 2};\n    return case pair of {a, b} -> a + b end;\n}"
+  },
+  {
+    "id": "48",
+    "group": "复核",
+    "title": "元组解构（显式类型）",
+    "detail": "{a, b} = pair",
+    "source": "fn main() -> u64 {\n    pair: {u64, u64} = {1, 2};\n    {a, b} = pair;\n    return a + b;\n}"
+  },
+  {
+    "id": "49",
+    "group": "复核",
+    "title": "索引赋值原探针的 Vec 类型",
+    "detail": "不改原探针，分辨初始化的整数宽度与索引赋值",
+    "source": "fn main() -> u64 {\n    values: Vec<u64> = vec_from([1, 2, 3, 4]);\n    values[0] = 9;\n    return values[0];\n}"
+  },
+  {
+    "id": "50",
+    "group": "位运算",
+    "title": "括号分组 band",
+    "detail": "(a band b) + 1",
+    "source": "fn main() -> u64 {\n    a: u64 = 6;\n    b: u64 = 3;\n    return (a band b) + 1;\n}"
+  },
+  {
+    "id": "51",
+    "group": "位运算",
+    "title": "a + (b band 3)",
+    "detail": "括号右侧",
+    "source": "fn main() -> u64 {\n    a: u64 = 6;\n    b: u64 = 3;\n    return a + (b band 3);\n}"
+  },
+  {
+    "id": "52",
+    "group": "位运算",
+    "title": "a band b 单独",
+    "detail": "仅位运算",
+    "source": "fn main() -> u64 {\n    a: u64 = 6;\n    b: u64 = 3;\n    return a band b;\n}"
+  },
+  {
+    "id": "53",
+    "group": "位运算",
+    "title": "bsl 移位",
+    "detail": "a bsl 2",
+    "source": "fn main() -> u64 {\n    a: u64 = 6;\n    return a bsl 2;\n}"
+  },
+  {
+    "id": "54",
+    "group": "位运算",
+    "title": "bxor 异或",
+    "detail": "a bxor b",
+    "source": "fn main() -> u64 {\n    a: u64 = 6;\n    b: u64 = 3;\n    return a bxor b;\n}"
+  },
+  {
+    "id": "55",
+    "group": "类型",
+    "title": "Fn 作为参数类型",
+    "detail": "实际调用 Fn<A,R>",
+    "source": "fn apply(f: Fn<u64,u64>, x:u64)->u64{return f(x);} main():u64 -> apply(fn(n) -> n+1 end, 41)."
+  },
+  {
+    "id": "56",
+    "group": "类型",
+    "title": "Fn 三参数形式",
+    "detail": "实际调用 Fn<A,B,R>",
+    "source": "fn apply(f: Fn<u64,u64,u64>, x:u64, y:u64)->u64{return f(x,y);} main():u64 -> apply(fn(a,b) -> a+b end,20,22)."
+  },
+  {
+    "id": "57",
+    "group": "类型",
+    "title": "fn_ref 取函数值",
+    "detail": "fn_ref(name)",
+    "source": "fn double(n: u64) -> u64 { return n * 2; }\nfn main() -> u64 {\n    f = fn_ref(double);\n    return f(21);\n}"
+  },
+  {
+    "id": "58",
+    "group": "类型",
+    "title": "无捕获匿名函数（推断上下文）",
+    "detail": "fn (x) -> x * 2 end",
+    "source": "fn apply(f: Fn<u64, u64>, x: u64) -> u64 { return f(x); }\nfn main() -> u64 {\n    return apply(fn (x) -> x * 2 end, 21);\n}"
+  },
+  {
+    "id": "59",
+    "group": "现行",
+    "title": "andalso / orelse / not",
+    "detail": "关键字布尔运算",
+    "source": "main(): bool -> false andalso (1 / 0 == 0) orelse not false."
+  },
+  {
+    "id": "60",
+    "group": "现行",
+    "title": "旧前缀 !",
+    "detail": "普通表达式拒绝",
+    "source": "main(): bool -> !false."
+  },
+  {
+    "id": "61",
+    "group": "现行",
+    "title": "旧逻辑 &&",
+    "detail": "普通表达式拒绝",
+    "source": "main(): bool -> true && false."
+  },
+  {
+    "id": "62",
+    "group": "现行",
+    "title": "旧逻辑 ||",
+    "detail": "普通表达式拒绝",
+    "source": "main(): bool -> true || false."
+  },
+  {
+    "id": "63",
+    "group": "现行",
+    "title": "保留 || 分隔符和 orelse 结果",
+    "detail": "列表推导式",
+    "source": "main(): u64 -> len([false orelse true || _ <- [1, 2]])."
+  },
+  {
+    "id": "64",
+    "group": "现行",
+    "title": "固有方法链",
+    "detail": "实际调用已声明的实例方法",
+    "source": "struct Point { x:u64 } impl Point { get(self):u64 -> self.x. next(self):Self -> Point{x:self.x+1}. } main():u64 -> point=Point{x:40}, point.next().next().get()."
+  },
+  {
+    "id": "65",
+    "group": "现行",
+    "title": "标准库 import std.queue",
+    "detail": "普通文件显式导入",
+    "file": "examples/data-structures/queue_demo.cer"
+  },
+  {
+    "id": "66",
+    "group": "现行",
+    "title": "std::time::sleep_ms",
+    "detail": "受管效果",
+    "source": "main(): u64 -> std::time::sleep_ms(0), 7."
+  },
+  {
+    "id": "67",
+    "group": "现行",
+    "title": "std::fs::read_text",
+    "detail": "有明确文件权限的受管读文件",
+    "source": "main():u64 -> case std::fs::read_text(\"audit-input.txt\",128) of Ok(text) -> len(text); Err(_) -> 0 end.",
+    "io": true
+  },
+  {
+    "id": "68",
+    "group": "现行",
+    "title": "可达的 Fn 参数与 fn_ref",
+    "detail": "受管函数值",
+    "source": "inc(n:u64):u64 -> n+1. apply(f:Fn<u64,u64>, n:u64):u64 -> f(n). main():u64 -> apply(fn_ref(inc),6)."
+  },
+  {
+    "id": "69",
+    "group": "现行",
+    "title": "ActorRef",
+    "detail": "带本地 Actor 和异步引用",
+    "file": "examples/local-actors/main.cer"
+  },
+  {
+    "id": "70",
+    "group": "现行",
+    "title": "用户自定义聚合 Actor 状态",
+    "detail": "状态字段使用 struct",
+    "source": "struct Payload { n:u64 } actor Store { state { payload:Payload=Payload{n:7} } on Read()->u64 {return state.payload.n;} } main():u64 -> store=spawn(Store), call(store,Store::Read())."
+  },
+  {
+    "id": "71",
+    "group": "现行",
+    "title": "受管 async Option/Result",
+    "detail": "泛型、聚合与返回值",
+    "file": "examples/async-match-generic/main.cer"
+  },
+  {
+    "id": "72",
+    "group": "现行",
+    "title": "有返回值的直接尾递归",
+    "detail": "深度测试另见专项",
+    "file": "examples/native-checks/tail-recursion.cer"
+  },
+  {
+    "id": "73",
+    "group": "现行",
+    "title": "直接尾递归 void",
+    "detail": "末尾条件里的递归",
+    "source": "countdown(n: u64) -> if n > 0 -> countdown(n - 1) end. main() -> countdown(100000)."
+  },
+  {
+    "id": "74",
+    "group": "补充",
+    "title": "闭包和 Fn 端到端",
+    "detail": "使用现有原生验证示例",
+    "file": "examples/native-checks/callables.cer"
+  },
+  {
+    "id": "75",
+    "group": "补充",
+    "title": "字符串端到端",
+    "detail": "使用现有原生验证示例",
+    "file": "examples/native-checks/string-literals.cer"
+  },
+  {
+    "id": "76",
+    "group": "补充",
+    "title": "泛型类型别名端到端",
+    "detail": "使用现有原生验证示例",
+    "file": "examples/native-checks/type-aliases.cer"
+  },
+  {
+    "id": "77",
+    "group": "补充",
+    "title": "固有方法端到端",
+    "detail": "使用现有原生验证示例",
+    "file": "examples/native-checks/inherent-impl.cer"
+  },
+  {
+    "id": "78",
+    "group": "补充",
+    "title": "多种左值的 %=",
+    "detail": "使用现有原生验证示例",
+    "file": "examples/native-checks/remainder-assignment.cer"
+  },
+  {
+    "id": "79",
+    "group": "补充",
+    "title": "宏内外的 ?? 短路",
+    "detail": "使用现有原生验证示例",
+    "file": "examples/native-checks/coalesce.cer"
+  },
+  {
+    "id": "80",
+    "group": "补充",
+    "title": "while 花括号歧义",
+    "detail": "循环条件末尾的名字后紧接字段形状",
+    "source": "main():u64 -> running=true, count:u64=0, while running { item:u64=42; count=item; running=false; }, count."
+  },
+  {
+    "id": "81",
+    "group": "补充",
+    "title": "while begin 消歧",
+    "detail": "对应的可运行对照",
+    "source": "main():u64 -> running=true, count:u64=0, while running begin item:u64=42; count=item; running=false; end, count."
+  },
+  {
+    "id": "82",
+    "group": "补充",
+    "title": "非尾递归 1024 层",
+    "detail": "观察默认栈深限制",
+    "source": "depth(n:u64):u64 -> if n==0 -> 0; _ -> 1+depth(n-1) end. main():u64 -> depth(1024)."
+  },
+  {
+    "id": "83",
+    "group": "补充",
+    "title": "互相尾调用 1024 层",
+    "detail": "验证两函数相互尾调用可越过默认栈深上限",
+    "source": "even(n:u64):bool -> if n==0 -> true; _ -> odd(n-1) end. odd(n:u64):bool -> if n==0 -> false; _ -> even(n-1) end. main():u64 -> if even(1024) -> 42; _ -> 0 end."
+  },
+  {
+    "id": "84",
+    "group": "补充",
+    "title": "浮点 main 返回值",
+    "detail": "区分语法与原生进程退出约定",
+    "file": "tests/integration/native-main-float.cer"
+  },
+  {
+    "id": "85",
+    "group": "补充",
+    "title": "字符串 main 返回值",
+    "detail": "区分语法与原生进程退出约定",
+    "source": "main():String -> \"answer\"."
+  },
+  {
+    "id": "86",
+    "group": "补充",
+    "title": "混合泛型别名、固有方法",
+    "detail": "检查别名类型上的点号调用",
+    "source": "struct Box<T>{item:T} type Cell<T>=Box<T>; impl<T> Box<T>{get(self):T -> self.item.} main():u64 -> value:Cell<u64>=Box{item:42}, value.get()."
+  },
+  {
+    "id": "87",
+    "group": "补充",
+    "title": "别名 void",
+    "detail": "观察别名目标对无返回值类型的限制",
+    "source": "type Done = void; main():Done -> print(\"done\")."
+  },
+  {
+    "id": "88",
+    "group": "补充",
+    "title": "在别名上定义固有实现",
+    "detail": "核对单文件与 Shell 的透明性",
+    "source": "struct Point{x:u64} type Alias=Point; impl Alias {get(self):u64 -> self.x.} main():u64 -> point:Alias=Point{x:42}, point.get()."
+  },
+  {
+    "id": "89",
+    "group": "补充",
+    "title": "宏中 return 标识符作 ?? 左操作数",
+    "detail": "在元组表达式中复测宏歧义",
+    "source": "-define(pick(fallback), {0, return ?? fallback}). choose(return:Option<u64>):u64 -> {_, n}=?pick(42), n. main():u64 -> n:Option<u64>=None, choose(n)."
+  },
+  {
+    "id": "90",
+    "group": "补充",
+    "title": "普通表达式中 return 标识符作 ?? 左操作数",
+    "detail": "上项的非宏对照",
+    "source": "choose(return:Option<u64>):u64 -> {_,n}={0, return ?? 42}, n. main():u64 -> n:Option<u64>=None, choose(n)."
+  },
+  {
+    "id": "91",
+    "group": "补充",
+    "title": "Shell 直接表达式与宏混用",
+    "detail": "跨提交和续行，与文件版本交叉验证",
+    "source": "-define(pick(value, fallback), {??fallback, value ?? fallback}). main():i64 -> {text, answer}=?pick(None, 42), assert(str_eq(text,\"42\")), answer.",
+    "shell": "-define(pick(value, fallback), {??fallback, value ?? fallback}).\n{source, answer} = ?pick(None, 42);\nassert(str_eq(source, \"42\"));\noption: Option<i64> = Some(answer);\noption ??\n  0\nquit()\n"
+  },
+  {
+    "id": "92",
+    "group": "补充",
+    "title": "Shell 绑定跨提交后 %=",
+    "detail": "直接提交类型、字段和数组下标赋值",
+    "source": "struct Counter {x:u64} main():u64 -> c=Counter{x:89}, c.x%=47, a:[u64;1]=[86], a[0]%=44, assert(c.x==42), a[0].",
+    "shell": "struct Counter {x:u64}\nc=Counter{x:89};\nc.x%=47;\na:[u64;1]=[86];\na[0]%=44;\nassert(c.x==42);\na[0]\nquit()\n"
+  },
+  {
+    "id": "93",
+    "group": "补充",
+    "title": "Shell 直接三引号多行字符串",
+    "detail": "直接跨行输入含空白的字符串",
+    "source": "main():u64 -> len(\"\"\"line 1\n  line 2\n\"\"\").",
+    "shell": "text = \"\"\"line 1\n  line 2\n\"\"\"\nlen(text)\nquit()\n"
+  },
+  {
+    "id": "94",
+    "group": "对照",
+    "title": "索引赋值的正确类型对照",
+    "detail": "由已标注数组构造 Vec<u64>",
+    "source": "main():u64 -> array:[u64;3]=[1,2,3], values:Vec<u64>=vec_from(array), values[0]=42, values[0]."
+  },
+  {
+    "id": "95",
+    "group": "对照",
+    "title": "集合 for 遍历",
+    "detail": "范围语法的对应对照",
+    "source": "main():u64 -> total:u64=0, values:[u64;2]=[20,22], for n in values begin total+=n; end, total."
+  },
+  {
+    "id": "96",
+    "group": "对照",
+    "title": "? 传播后接字段读取",
+    "detail": "同样的 ?. 字符序列在 Option 返回函数中按两个操作解释",
+    "source": "struct Point {x:u64} read(value:Option<Point>):Option<u64> -> Some(value?.x). main():u64 -> x:Option<Point>=None, read(x) ?? 42."
+  },
+  {
+    "id": "97",
+    "group": "对照",
+    "title": "本地 ActorRef 无计时器",
+    "detail": "隔离 Actor 能力和 std.time",
+    "source": "actor Store { state { value:u64=42 } on Read()->u64 { return state.value; } } main():u64 -> store:ActorRef<Store>=spawn(Store), call(store,Store::Read())."
+  },
+  {
+    "id": "98",
+    "group": "对照",
+    "title": "异步 Result / ? 无计时器",
+    "detail": "单独验证带 Result 的挂起函数与传播",
+    "source": "async fn read(input:Result<u64,bool>)->Result<u64,bool> { n=input?; return Ok(n+2); } async fn main()->u64 { case await read(Ok(40)) of Ok(n) -> n; Err(_) -> 0 end }"
+  },
+  {
+    "id": "99",
+    "group": "对照",
+    "title": "直接尾递归提高燃料",
+    "detail": "沿用原样例，把最大调用深度设为 8",
+    "file": "examples/native-checks/tail-recursion.cer",
+    "flags": [
+      "--fuel",
+      "100000000",
+      "--max-depth",
+      "8"
+    ]
+  },
+  {
+    "id": "100",
+    "group": "对照",
+    "title": "普通模块声明默认导出",
+    "detail": "跨模块使用省略 pub 的函数和类型别名",
+    "project": {
+      "entry": "audit.main",
+      "files": {
+        "audit/provider.cer": "module audit.provider; type Id=u64; answer():Id -> 42.",
+        "audit/main.cer": "module audit.main; import audit.provider; main():audit::provider::Id -> audit.provider.answer()."
+      }
+    }
+  },
+  {
+    "id": "101",
+    "group": "对照",
+    "title": "多模块在别名上定义固有实现",
+    "detail": "与单文件别名目标对照",
+    "project": {
+      "root": "tests/integration/projects/inherent-alias",
+      "entry": "audit.main"
+    }
+  },
+  {
+    "id": "102",
+    "group": "对照",
+    "title": "花括号 if/else",
+    "detail": "实测完整旧式分支而非混合箭头写法",
+    "source": "fn main()->u64 { flag=true; if flag { return 42; } else { return 0; } }"
+  },
+  {
+    "id": "103",
+    "group": "对照",
+    "title": "tagged-native break-continue",
+    "detail": "示例两条检查路径差异对照",
+    "file": "examples/tagged-native/break-continue.cer"
+  },
+  {
+    "id": "104",
+    "group": "对照",
+    "title": "tagged-native nested-dynamic",
+    "detail": "示例两条检查路径差异对照",
+    "file": "examples/tagged-native/nested-dynamic.cer"
+  },
+  {
+    "id": "105",
+    "group": "对照",
+    "title": "名为 select 的普通函数",
+    "source": "select(n:u64):u64 -> n. main():u64 -> select(42)."
+  },
+  {
+    "id": "106",
+    "group": "对照",
+    "title": "普通函数 select 的改名对照",
+    "source": "pick(n:u64):u64 -> n. main():u64 -> pick(42)."
+  },
+  {
+    "id": "107",
+    "group": "对照",
+    "title": "表达式开头的 return ?? fallback",
+    "detail": "文件箭头函数体和 Shell 独立提交都读取名为 return 的绑定",
+    "source": "pick(return:Option<u64>):u64 -> return ?? 0. main():u64 -> pick(Some(42)).",
+    "shell": "return: Option<u64> = Some(42);\nreturn ?? 0\nquit()\n"
+  },
+  {
+    "id": "108",
+    "group": "对照",
+    "title": "名为 select 的变量",
+    "detail": "文件中的类型标注赋值和 Shell 独立提交都拒绝保留关键字",
+    "source": "main():u64 -> select:u64=42, 42.",
+    "shell": "select: u64 = 42;\nquit()\n"
+  },
+  {
+    "id": "109",
+    "group": "对照",
+    "title": "Shell 独立提交 select 任务竞争",
+    "detail": "两条定义分别提交，再执行 select，和同一源码中的 .cer 入口比较返回值与输出",
+    "source": "first():u64 -> print(\"first\"), 42. later():u64 -> std::time::sleep_ms(1000), print(\"late\"), 0. main():u64 -> select(first(),later()).",
+    "shell": "first():u64 -> print(\"first\"), 42.\nlater():u64 -> std::time::sleep_ms(1000), print(\"late\"), 0.\nselect(first(),later())\nquit()\n"
+  },
+  {
+    "id": "110",
+    "group": "对照",
+    "title": "花括号循环体内的类型标注及条件中的结构体构造",
+    "detail": "验证 while、for、泛型标注及条件表达式中的结构体构造",
+    "file": "tests/integration/loop-braces.cer"
+  },
+  {
+    "id": "111",
+    "group": "对照",
+    "title": "不同参数签名的互相尾调用 50001 次",
+    "detail": "以深度上限 3 比较 .cer、Shell 与原生结果，Shell 审计通过一次额外的 main 调用进入",
+    "file": "tests/integration/mutual-tail.cer",
+    "flags": ["--max-depth", "3"]
+  }
+]

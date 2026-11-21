@@ -1,0 +1,13 @@
+module queue_demo;
+import std.queue;
+
+main(): u64 ->
+    queue: std::queue::Queue<u64> = std.queue.new(),
+    queue = std.queue.push(queue, 4),
+    queue = std.queue.push(queue, 2),
+    {queue, first} = std.queue.pop(queue),
+    {queue, second} = std.queue.pop(queue),
+    case {first, second} of
+        {Some(tens), Some(ones)} -> tens * 10 + ones;
+        _ -> 0
+    end.

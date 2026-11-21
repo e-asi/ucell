@@ -1,50 +1,50 @@
 // Local resident Actor: compile once, keep Owned state across requests.
 fn sum_work(n:u64)->u64{
-    let i:u64=0;let total:u64=0;
+    i:u64=0;total:u64=0;
     while i<n{total+=i;i+=1;}
     return total;
 }
-actor Summer {on @id(1) Sum(n:u64)->u64{return sum_work(n);}}
-actor Probe {on @id(1) Ping()->u64{return 7;}}
+actor Summer {on Sum(n:u64)->u64{return sum_work(n);}}
+actor Probe {on Ping()->u64{return 7;}}
 actor Decoder {
-    on @id(1) Parse(text:String)->Result<Json,String>{
+    on Parse(text:String)->Result<Json,String>{
         std::time::sleep_ms(0);return std::json::parse(text);
     }
 }
 struct Decoded{document:Json,label:Option<String>}
 fn decode_reply(pending:Ref)->Result<Json,String>{
-    match receive(pending,Decoder::Parse,1000)?{
-        Some(result)=>{return result;},
-        None=>{cancel_request(pending);return Err("decoder timeout");},
-    }
+    case receive(pending,Decoder::Parse,1000)? of
+        Some(result) -> begin return result; end;
+        None -> begin cancel_request(pending);return Err("decoder timeout"); end
+    end
 }
 fn label()->String{std::time::sleep_ms(0);return "stored";}
 fn maybe_document(value:Json)->Option<Json>{std::time::sleep_ms(0);return Some(value);}
 actor Store {
-    state{@id(1) values:Vec<Json>=vec_new()}
-    on @id(1) Add(text:String)->Result<Json,String>{
-        let decoder:ActorRef<Decoder>=spawn(Decoder);
-        let result:Result<Json,String>=decode_reply(request(decoder,Decoder::Parse(text)));
+    state{values:Vec<Json>=vec_new()}
+    on Add(text:String)->Result<Json,String>{
+        decoder:ActorRef<Decoder>=spawn(Decoder);
+        result:Result<Json,String>=decode_reply(request(decoder,Decoder::Parse(text)));
         stop(decoder,Decoder);
-        let decoded:Decoded=Decoded{document:result?,label:Some(label())};
-        match clone(decoded).label{Some(note)=>{print(note);},None=>{}}
+        decoded:Decoded=Decoded{document:result?,label:Some(label())};
+        case clone(decoded).label of Some(note) -> begin print(note); end; None -> begin end end
         vec_push(state.values,decoded.document);
         return Ok(std::json::array(clone(state.values)));
     }
-    on @id(2) Snapshot()->Json{return std::json::array(clone(state.values));}
-    on @id(3) Log(text:String)->u64{let size:u64=len(text);print(text);return size;}
-    on @id(5) Lookup(index:u64)->Option<String>{
-        let value:Json=std::json::at(std::json::array(clone(state.values)),index)?;
+    on Snapshot()->Json{return std::json::array(clone(state.values));}
+    on Log(text:String)->u64{size:u64=len(text);print(text);return size;}
+    on Lookup(index:u64)->Option<String>{
+        value:Json=std::json::at(std::json::array(clone(state.values)),index)?;
         return Some(std::json::stringify(maybe_document(value)?));
     }
-    on @id(4) Fair(n:u64)->u64{
-        let summer:ActorRef<Summer>=spawn(Summer);let probe:ActorRef<Probe>=spawn(Probe);
-        print("start|");let fast:Ref=request(probe,Probe::Ping());let slow:Ref=request(summer,Summer::Sum(n));
-        let pending:Vec<Ref>=vec_from([slow,fast]);
-        match select(pending,10000){Ok(ready)=>{match ready{Some(chosen)=>{assert(chosen==1);},None=>{assert(false);}}},Err(error)=>{assert(false);}}
-        match receive(fast,Probe::Ping,0){Ok(reply)=>{match reply{Some(value)=>{assert(value==7);},None=>{assert(false);}}},Err(error)=>{assert(false);}}
-        let total:u64=0;
-        match receive(slow,Summer::Sum,10000){Ok(reply)=>{match reply{Some(value)=>{total=value;},None=>{assert(false);}}},Err(error)=>{assert(false);}}
+    on Fair(n:u64)->u64{
+        summer:ActorRef<Summer>=spawn(Summer);probe:ActorRef<Probe>=spawn(Probe);
+        print("start|");fast:Ref=request(probe,Probe::Ping());slow:Ref=request(summer,Summer::Sum(n));
+        pending:Vec<Ref>=vec_from([slow,fast]);
+        case select(pending,10000) of Ok(ready) -> begin case ready of Some(chosen) -> begin assert(chosen==1); end; None -> begin assert(false); end end end; Err(error) -> begin assert(false); end end
+        case receive(fast,Probe::Ping,0) of Ok(reply) -> begin case reply of Some(value) -> begin assert(value==7); end; None -> begin assert(false); end end end; Err(error) -> begin assert(false); end end
+        total:u64=0;
+        case receive(slow,Summer::Sum,10000) of Ok(reply) -> begin case reply of Some(value) -> begin total=value; end; None -> begin assert(false); end end end; Err(error) -> begin assert(false); end end
         stop(probe,Probe);stop(summer,Summer);vec_push(state.values,std::json::unsigned(total));print("done");return total;
     }
 }

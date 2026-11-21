@@ -1,0 +1,25 @@
+module std.set;
+
+pub struct Set<T> { entries: Map<T, bool> }
+
+pub fn new<T>() -> Set<T> {
+    Set { entries: map_new() }
+}
+
+pub fn size<T>(set: Set<T>) -> u64 {
+    len(set.entries)
+}
+
+pub fn contains<T>(set: Set<T>, value: T) -> bool {
+    map_has(set.entries, value)
+}
+
+pub fn insert<T>(set: Set<T>, value: T) -> Set<T> {
+    map_put(set.entries, value, true);
+    set
+}
+
+pub fn remove<T>(set: Set<T>, value: T) -> Set<T> {
+    map_remove(set.entries, value);
+    set
+}

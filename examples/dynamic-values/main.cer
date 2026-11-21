@@ -1,8 +1,8 @@
 // Development example: dynamic values and automatic native ownership cleanup.
 // This milestone is source-first; runtime debugging is deferred.
 fn build()->Vec<i64> {
-    let values:Vec<i64>=vec_with_capacity(4);
-    let i:i64=0;
+    values:Vec<i64>=vec_with_capacity(4);
+    i:i64=0;
     while i<20 {
         vec_push(values,i*2);
         i+=1;
@@ -11,8 +11,8 @@ fn build()->Vec<i64> {
     values
 }
 fn long_text()->String {
-    let text:String="ucell";
-    let i:i64=0;
+    text:String="ucell";
+    i:i64=0;
     while i<8 {
         text=text+text;
         i+=1;
@@ -20,23 +20,23 @@ fn long_text()->String {
     text
 }
 fn main()->i64 {
-    let values=build();
-    let independent=vec_clone(values);
+    values=build();
+    independent=vec_clone(values);
     vec_reserve(values,64);
-    let removed=vec_remove(values,1);
-    let last:Option<i64>=vec_pop(values);
+    removed=vec_remove(values,1);
+    last:Option<i64>=vec_pop(values);
     print("removed=");
     print_i64(removed);
     print("; last=");
-    match last {
-        Some(value)=>{print_i64(value);},
-        None=>{print("empty");}
-    }
+    case last of
+        Some(value) -> begin print_i64(value); end;
+        None -> begin print("empty"); end
+    end
     vec_clear(values);
     print("; clone length=");
     print_u64(len(independent));
-    let text=long_text();
-    let copy=str_clone(text);
+    text=long_text();
+    copy=str_clone(text);
     print("; heap string bytes=");
     print_u64(len(copy));
     print("\n");

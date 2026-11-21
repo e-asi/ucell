@@ -1,0 +1,22 @@
+actor Worker {
+    Next(packet: {atom, i64}) -> {atom, i64} {
+        {tag, value} = packet;
+        case tag of
+            'ready' -> {'状态', value + 1};
+            _ -> {'unknown', 0}
+        end
+    }
+}
+
+fn main() -> {atom, i64} {
+    worker = spawn(Worker);
+    reference = request(worker, Worker::Next({'ready', 41}));
+    answer = receive reference of
+        value -> value;
+        Err(reason) -> {'error', 0}
+    after 1000 ->
+        {'timeout', 0}
+    end;
+    stop(worker, Worker);
+    answer
+}

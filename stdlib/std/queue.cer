@@ -1,0 +1,26 @@
+module std.queue;
+
+pub struct Queue<T> { incoming: Vec<T>, outgoing: Vec<T> }
+
+pub fn new<T>() -> Queue<T> {
+    Queue { incoming: vec_new(), outgoing: vec_new() }
+}
+
+pub fn size<T>(queue: Queue<T>) -> u64 {
+    len(queue.incoming) + len(queue.outgoing)
+}
+
+pub fn push<T>(queue: Queue<T>, value: T) -> Queue<T> {
+    vec_push(queue.incoming, value);
+    queue
+}
+
+pub fn pop<T>(queue: Queue<T>) -> {Queue<T>, Option<T>} {
+    if len(queue.outgoing) == 0 -> begin
+        queue.outgoing = clone(queue.incoming);
+        queue.incoming = vec_new();
+        vec_reverse(queue.outgoing);
+    end end
+    value = vec_pop(queue.outgoing);
+    {queue, value}
+}

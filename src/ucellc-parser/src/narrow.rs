@@ -1,0 +1,67 @@
+use crate::Expr;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NarrowInt {
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+}
+
+impl NarrowInt {
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "i8" => Self::I8,
+            "u8" => Self::U8,
+            "i16" => Self::I16,
+            "u16" => Self::U16,
+            "i32" => Self::I32,
+            "u32" => Self::U32,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::I8 => "i8",
+            Self::U8 => "u8",
+            Self::I16 => "i16",
+            Self::U16 => "u16",
+            Self::I32 => "i32",
+            Self::U32 => "u32",
+        }
+    }
+
+    pub fn bits(self) -> u32 {
+        match self {
+            Self::I8 | Self::U8 => 8,
+            Self::I16 | Self::U16 => 16,
+            Self::I32 | Self::U32 => 32,
+        }
+    }
+
+    pub fn signed(self) -> bool {
+        matches!(self, Self::I8 | Self::I16 | Self::I32)
+    }
+
+    pub fn contains(self, value: i128) -> bool {
+        if self.signed() {
+            let limit = 1i128 << (self.bits() - 1);
+            (-limit..limit).contains(&value)
+        } else {
+            (0..(1i128 << self.bits())).contains(&value)
+        }
+    }
+}
+
+pub fn integer_literal(expr: &Expr) -> Option<i128> {
+    match expr {
+        Expr::Integer(value) => Some(i128::from(*value)),
+        Expr::UnsignedInteger(value) => Some(i128::from(*value)),
+        Expr::Unary { operator, operand } if operator == "-" => integer_literal(operand)?.checked_neg(),
+        Expr::Group(inner) => integer_literal(inner),
+        _ => None,
+    }
+}

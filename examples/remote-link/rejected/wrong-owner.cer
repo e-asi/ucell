@@ -1,6 +1,6 @@
-actor Worker { on @id(1) Ping()->u64 { return 1; } }
+actor Worker { on Ping()->u64 { return 1; } }
 actor Controller {
-    on @id(1) Poll()->Option<RemoteActorDown> {
+    on Poll()->Option<RemoteActorDown> {
         return receive_remote_exit(Worker,0);
     }
 }

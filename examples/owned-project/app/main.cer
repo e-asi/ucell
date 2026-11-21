@@ -6,43 +6,43 @@ import app.shadow;
 import app.util;
 
 fn main()->i64 {
-    let marker:app::shadow::Document=app::shadow::Document{code:7};
+    marker:app::shadow::Document=app::shadow::Document{code:7};
     marker.code=app.util.identity(8);
     print_u64(marker.code);
     print("\n");
 
-    let doc:app::model::Document=app.model.document("ucell");
-    let saved=clone(doc);
-    let revised=app::edit::revise(doc);
-    let library:Vec<app::model::Document>=vec_new();
+    doc:app::model::Document=app.model.document("ucell");
+    saved=clone(doc);
+    revised=app::edit::revise(doc);
+    library:Vec<app::model::Document>=vec_new();
     vec_push(library,revised);
     str_push(library[0].title," project");
     print_u64(app.edit.title_bytes(clone(library)));
     print("\n");
-    let event:app::model::Event=app.edit.finish(vec_remove(library,0));
-    match event {
-        app::model::Event::Empty=>{print("empty\n");},
-        app::model::Event::Loaded(item)=>{
+    event:app::model::Event=app.edit.finish(vec_remove(library,0));
+    case event of
+        app::model::Event::Empty -> begin print("empty\n"); end;
+        app::model::Event::Loaded(item) -> begin
             print(item.title);print("; tags=");print_u64(len(item.tags));print("\n");
-        },
-        app::model::Event::Failed(message)=>{print(message);print("\n");}
-    }
+        end;
+        app::model::Event::Failed(message) -> begin print(message);print("\n"); end
+    end
     print(saved.title);
     print("\n");
 
-    let nested:Option<Result<app::model::Document,String>>=Some(Ok(app.model.document("nested")));
-    let returned=app.edit.forward(nested);
-    match returned {
-        Some(result)=>{
-            match result {
-                Ok(item)=>{print(item.title);},
-                Err(message)=>{print(message);}
-            }
-        },
-        None=>{print("missing");}
-    }
+    nested:Option<Result<app::model::Document,String>>=Some(Ok(app.model.document("nested")));
+    returned=app.edit.forward(nested);
+    case returned of
+        Some(result) -> begin
+            case result of
+                Ok(item) -> begin print(item.title); end;
+                Err(message) -> begin print(message); end
+            end
+        end;
+        None -> begin print("missing"); end
+    end
     print("\n");
-    let part=app.util.window([2,3,5]);
+    part=app.util.window([2,3,5]);
     print_i64(part[0]+part[1]);
     print("\n");
     return 0;

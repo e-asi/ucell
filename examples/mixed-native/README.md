@@ -14,7 +14,7 @@ ucellc build examples/mixed-native/main.cer mixed
 
 这条路径**只**接受同步函数，且返回类型必须是显式标量或浅层 `Option/Result`。
 它拒绝隐式的 sum 到标量解包、从标量返回函数里使用 `?`、
-不支持的泛型/Actor/async/FFI 签名，以及异构 tagged 编译单元里的 unit 返回函数。
+不支持的泛型/Actor/async/FFI 签名，以及异构 tagged 编译单元里的 `void` 返回函数。
 
 这些都只是已提交但**未编译/未执行**的编译器源码、测试与演示文件，
 不是经过验证的二进制发布。

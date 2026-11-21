@@ -7,13 +7,13 @@ fn finish(counter:Result<Shared<u64>,String>)->Result<bool,String>{
     return Ok(true);
 }
 fn main()->Result<u64,String>{
-    let counter:Shared<u64>=new_counter(10)?;
-    let read=fn[counter:Shared<u64>]()->Result<u64,String>{return counter_value(counter);};
+    counter:Shared<u64>=new_counter(10)?;
+    read=fn[counter:Shared<u64>]()->Result<u64,String>{return counter_value(counter);};
     assert(increment(counter,2)?==12);
-    let value:u64=read()?;
+    value:u64=read()?;
     finish(Ok(counter))?;
-    match read(){
-        Ok(unexpected)=>{return Err("closed alias unexpectedly succeeded");},
-        Err(error)=>{return Ok(value);}
-    }
+    case read() of
+        Ok(unexpected) -> begin return Err("closed alias unexpectedly succeeded"); end;
+        Err(error) -> begin return Ok(value); end
+    end
 }

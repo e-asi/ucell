@@ -3,20 +3,20 @@ import service.worker;
 import domain.counter;
 
 actor Acceptor {
-    async on @id(1) Run(listener:u64,workers:Vec<ActorRef<Worker>>,counter:ActorRef<Counter>,lines:bool) {
-        let next:u64=0;
+    async on Run(listener:u64,workers:Vec<ActorRef<Worker>>,counter:ActorRef<Counter>,lines:bool) {
+        next:u64=0;
         while true {
-            let socket:u64=0;
-            match await std::net::tcp_accept_or_shutdown(listener) {
-                Ok(value)=>{socket=value;},Err(error)=>{break;},
-            }
-            let worker:ActorRef<Worker>=workers[next];
+            socket:u64=0;
+            case await std::net::tcp_accept_or_shutdown(listener) of
+                Ok(value) -> begin socket=value; end; Err(error) -> begin break; end
+            end
+            worker:ActorRef<Worker>=workers[next];
             next=(next+1)%len(workers);
-            match await controlling_process(worker,Worker,socket) {
-                Ok(changed)=>{await send(worker,Worker::Run(socket,counter,lines));},
-                Err(error)=>{await std::net::tcp_close(socket);},
-            }
+            case await controlling_process(worker,Worker,socket) of
+                Ok(changed) -> begin await send(worker,Worker::Run(socket,counter,lines)); end;
+                Err(error) -> begin await std::net::tcp_close(socket); end
+            end
         }
     }
-    on @id(2) Done() {}
+    on Done() {}
 }

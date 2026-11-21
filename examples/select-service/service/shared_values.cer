@@ -1,0 +1,13 @@
+module service.shared_values;
+
+// Generic library: concrete cells retain normal ownership and suspension rules.
+pub fn store<T>(value:T)->Result<Shared<T>,String>{return shared_new(value);}
+pub fn snapshot<T>(cell:Shared<T>)->Result<T,String>{return shared_get(cell);}
+pub fn overwrite<T>(cell:Shared<T>,value:T)->Result<bool,String>{return shared_set(cell,value);}
+pub fn swap_value<T>(cell:Shared<T>,value:T)->Result<T,String>{return shared_swap(cell,value);}
+pub fn close_value<T>(cell:Shared<T>){shared_close(cell);}
+pub fn reader<T>(cell:Shared<T>)->Fn<Result<T,String>>{return fn_ref(snapshot,cell);}
+pub fn map_payload<T,U>(cell:Shared<T>,convert:Fn<T,U>)->Result<Shared<U>,String>{
+    value:T=snapshot(cell)?;
+    return store(convert(value));
+}

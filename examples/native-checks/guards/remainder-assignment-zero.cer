@@ -1,0 +1,4 @@
+main(): u64 ->
+    values: [u64; 1] = [42],
+    values[0] %= 0,
+    values[0].

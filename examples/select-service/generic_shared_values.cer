@@ -1,0 +1,24 @@
+module generic_shared_values;
+import service.shared_values;
+
+struct Item{label:String,count:u64}
+enum Status{Item(Item),Empty}
+fn render(value:u64)->String{std::time::sleep_ms(0);return std::json::stringify(std::json::unsigned(value));}
+fn main()->Result<String,String>{
+    count:Shared<u64>=store(7)?;
+    mapped:Shared<String>=map_payload(count,fn_ref(render))?;
+    assert(swap_value(mapped,"updated")?=="7");assert(overwrite(mapped,"final")?);
+    items:Vec<String>=vec_new();vec_push(items,"one");sequence=store(items)?;
+    copied:Vec<String>=snapshot(sequence)?;vec_push(copied,"two");assert(len(snapshot(sequence)?)==1);
+    nested=store(sequence)?;assert(len(snapshot(snapshot(nested)?)?)==1);
+    values:Map<String,u64>=map_new();map_put(values,"value",3);dict=store(values)?;
+    copy:Map<String,u64>=snapshot(dict)?;map_put(copy,"value",9);
+    case map_get(snapshot(dict)?,"value") of Some(value) -> begin assert(value==3); end; None -> begin return Err("missing"); end end
+    bytes=store(<<0,255,7>>)?;assert(len(snapshot(bytes)?)==3);
+    item=store(Status::Item(Item{label:"kept",count:4}))?;
+    case snapshot(item)? of Status::Item(value) -> begin assert(value.count==4); end; Status::Empty -> begin return Err("empty"); end end
+    array:Shared<[u64;3]>=store([1,2,3])?;numbers:[u64;3]=snapshot(array)?;assert(numbers[1]==2);
+    result:String=snapshot(mapped)?;
+    close_value(array);close_value(item);close_value(bytes);close_value(dict);
+    close_value(nested);close_value(sequence);close_value(mapped);close_value(count);return Ok(result);
+}

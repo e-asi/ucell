@@ -2,29 +2,29 @@ module shared_callbacks;
 import service.shared_callbacks;
 
 fn finish(pending:Ref)->Result<u64,String>{
-    match receive(pending,Worker::Run,3000)?{
-        Some(result)=>{return result;},
-        None=>{cancel_request(pending);return Err("worker timeout");}
-    }
+    case receive(pending,Worker::Run,3000)? of
+        Some(result) -> begin return result; end;
+        None -> begin cancel_request(pending);return Err("worker timeout"); end
+    end
 }
 fn main()->Result<u64,String>{
-    let creator:ActorRef<Creator>=spawn(Creator);
-    let pending:Ref=request(creator,Creator::Create(0));
-    let response:Result<Option<Result<Actions,String>>,String>=receive(pending,Creator::Create,1000);
+    creator:ActorRef<Creator>=spawn(Creator);
+    pending:Ref=request(creator,Creator::Create(0));
+    response:Result<Option<Result<Actions,String>>,String>=receive(pending,Creator::Create,1000);
     stop(creator,Creator);
-    match response?{
-        Some(result)=>{
-            let actions:Actions=result?;
-            let first:ActorRef<Worker>=spawn(Worker);let second:ActorRef<Worker>=spawn(Worker);
-            let a:Ref=request(first,Worker::Run(actions.add,3));
-            let b:Ref=request(second,Worker::Run(actions.add,4));
-            let count_a:u64=finish(a)?;let count_b:u64=finish(b)?;
-            let total:u64=actions.read()?;
+    case response? of
+        Some(result) -> begin
+            actions:Actions=result?;
+            first:ActorRef<Worker>=spawn(Worker);second:ActorRef<Worker>=spawn(Worker);
+            a:Ref=request(first,Worker::Run(actions.add,3));
+            b:Ref=request(second,Worker::Run(actions.add,4));
+            count_a:u64=finish(a)?;count_b:u64=finish(b)?;
+            total:u64=actions.read()?;
             stop(first,Worker);stop(second,Worker);
             assert(count_a+count_b==7);assert(total==7);
             shared_close(actions.cell);
-            match actions.read(){Ok(value)=>{return Err("closed cell unexpectedly readable");},Err(error)=>{print("shared callbacks complete");return Ok(total);}}
-        },
-        None=>{cancel_request(pending);return Err("creator timeout");}
-    }
+            case actions.read() of Ok(value) -> begin return Err("closed cell unexpectedly readable"); end; Err(error) -> begin print("shared callbacks complete");return Ok(total); end end
+        end;
+        None -> begin cancel_request(pending);return Err("creator timeout"); end
+    end
 }

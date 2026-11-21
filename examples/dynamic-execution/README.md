@@ -6,7 +6,7 @@
 
 ```text
 ucell eval "1 + 2" --json
-ucell eval "let values=[1,2,3]; [x*2 || x <- values, x>1]" --json
+ucell eval "values=[1,2,3]; [x*2 || x <- values, x>1]" --json
 ucell eval --stdin --json
 ucell run examples/dynamic-execution/main.cer --json
 ucell run-project examples/owned-project app.main --json

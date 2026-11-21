@@ -1,0 +1,3 @@
+LIBRARY actor-stackless
+EXPORTS
+ ucell_stackless___ucell_actor_Worker_Work

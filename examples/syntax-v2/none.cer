@@ -9,7 +9,7 @@ zero() -> Option<i64> {
 }
 
 main() -> i64 {
-    let blank: Option<i64> = None;
-    let known: Option<i64> = Some(5);
+    blank: Option<i64> = None;
+    known: Option<i64> = Some(5);
     return 0;
 }

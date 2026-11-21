@@ -1,39 +1,39 @@
 // HTTP/1.1 protocol library smoke: parse a request, emit a response.
 fn main() -> i64 {
-    let wire: Binary = std::text::encode_utf8("POST /counter/inc HTTP/1.1\r\nHost: demo\r\nContent-Length: 2\r\n\r\nhi");
-    let request: Json = std::json::null();
-    match std::http::parse_request(wire) {
-        Ok(value) => { request = value; },
-        Err(error) => { return 1; },
-    }
-    let method: String = std::config::string(clone(request), "method", "");
-    let target: String = std::config::string(clone(request), "target", "");
-    let host: String = "";
-    match std::http::header(clone(request), "HOST") {
-        Some(value) => { host = value; },
-        None => { return 2; },
-    }
-    let payload: Binary = std::text::encode_utf8("");
-    match std::binary::hex_decode(std::config::string(clone(request), "body", "")) {
-        Ok(value) => { payload = value; },
-        Err(error) => { return 3; },
-    }
+    wire: Binary = std::text::encode_utf8("POST /counter/inc HTTP/1.1\r\nHost: demo\r\nContent-Length: 2\r\n\r\nhi");
+    request: Json = std::json::null();
+    case std::http::parse_request(wire) of
+        Ok(value) -> begin request = value; end;
+        Err(error) -> begin return 1; end
+    end
+    method: String = std::config::string(clone(request), "method", "");
+    target: String = std::config::string(clone(request), "target", "");
+    host: String = "";
+    case std::http::header(clone(request), "HOST") of
+        Some(value) -> begin host = value; end;
+        None -> begin return 2; end
+    end
+    payload: Binary = std::text::encode_utf8("");
+    case std::binary::hex_decode(std::config::string(clone(request), "body", "")) of
+        Ok(value) -> begin payload = value; end;
+        Err(error) -> begin return 3; end
+    end
     assert(str_eq(std::binary::hex_encode(clone(payload)), "6869"));
-    let headers: Json = std::json::null();
-    match std::json::parse("{\"Content-Type\":\"application/json\"}") {
-        Ok(value) => { headers = value; },
-        Err(error) => { return 4; },
-    }
-    let response: Binary = std::text::encode_utf8("");
-    match std::http::build_response(200, headers, payload) {
-        Ok(value) => { response = value; },
-        Err(error) => { return 5; },
-    }
-    let text: String = "";
-    match std::text::decode_utf8(response) {
-        Ok(value) => { text = value; },
-        Err(error) => { return 6; },
-    }
+    headers: Json = std::json::null();
+    case std::json::parse("{\"Content-Type\":\"application/json\"}") of
+        Ok(value) -> begin headers = value; end;
+        Err(error) -> begin return 4; end
+    end
+    response: Binary = std::text::encode_utf8("");
+    case std::http::build_response(200, headers, payload) of
+        Ok(value) -> begin response = value; end;
+        Err(error) -> begin return 5; end
+    end
+    text: String = "";
+    case std::text::decode_utf8(response) of
+        Ok(value) -> begin text = value; end;
+        Err(error) -> begin return 6; end
+    end
     assert(str_eq(method, "POST"));
     assert(str_eq(target, "/counter/inc"));
     assert(str_eq(host, "demo"));

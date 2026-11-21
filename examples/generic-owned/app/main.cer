@@ -3,11 +3,11 @@ import app.model;
 import app.helpers;
 
 fn main()->u64 {
- let document:app::model::Document=app.helpers.relay(app::model::Document{
+ document:app::model::Document=app.helpers.relay(app::model::Document{
   title:"module-owned generics",bytes:<<1,2,3>>
  });
- let event:app::model::Event=identity(app::model::Event::Loaded(document));
- let values:Vec<app::model::Event>=empty();
+ event:app::model::Event=identity(app::model::Event::Loaded(document));
+ values:Vec<app::model::Event>=empty();
  vec_push(values,event);
  len(values)
 }

@@ -1,22 +1,22 @@
 actor Counter {
-    state { @id(1) total:u64=0 }
-    on @id(1) Add(value:u64)->u64 {
+    state { total:u64=0 }
+    on Add(value:u64)->u64 {
         state.total+=value;
         print_u64(state.total);
         return state.total;
     }
-    on @id(2) Get()->u64 { return state.total; }
-    async on @id(3) Delayed(value:u64)->u64 {
+    on Get()->u64 { return state.total; }
+    async on Delayed(value:u64)->u64 {
         await std::time::sleep_ms(1);
         state.total+=value;
         return state.total;
     }
-    async on @id(4) Identity()->ActorRef<Counter> {
-        let me:ActorRef<Counter>=await self(Counter);
+    async on Identity()->ActorRef<Counter> {
+        me:ActorRef<Counter>=await self(Counter);
         return me;
     }
-    async on @id(5) Quit() {
-        let me:ActorRef<Counter>=await self(Counter);
+    async on Quit() -> void {
+        me:ActorRef<Counter>=await self(Counter);
         await stop(me,Counter);
     }
 }

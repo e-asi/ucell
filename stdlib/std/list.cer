@@ -1,0 +1,80 @@
+module std.list;
+
+pub enum List<T> { Empty, Cons(Link<T>) }
+pub struct Link<T> { head: T, tail: Heap<List<T>> }
+
+pub fn new<T>() -> List<T> {
+    List::Empty
+}
+
+pub fn cons<T>(head: T, tail: List<T>) -> Result<List<T>, String> {
+    saved: Heap<List<T>> = heap_new(tail)?;
+    Ok(List::Cons(Link { head: head, tail: saved }))
+}
+
+pub fn uncons<T>(list: List<T>) -> Result<Option<{T, List<T>}>, String> {
+    case list of
+        List::Empty -> Ok(None);
+        List::Cons(link) -> begin
+            tail: List<T> = heap_unbox(clone(link.tail))?;
+            Ok(Some({link.head, tail}))
+        end
+    end
+}
+
+// Private linker target for the compiler-generated tail binding.
+fn read_pattern_tail<T>(storage: Heap<List<T>>) -> List<T> {
+    decoded: Result<List<T>, String> = heap_unbox(storage);
+    case decoded of
+        Ok(tail) -> tail;
+        Err(_) -> begin
+            assert(false);
+            List::Empty
+        end
+    end
+}
+
+fn scan_pattern_prefix<T>(list: List<T>, limit: u64) -> {List<T>, Vec<T>} {
+    rest = clone(list);
+    heads: Vec<T> = vec_new();
+    while len(heads) < limit {
+        case rest of
+            List::Empty -> return {list, heads};
+            List::Cons(link) -> begin
+                if len(heads) + 1 == limit -> begin
+                    vec_push(heads, link.head);
+                    return {list, heads};
+                end end
+                next = read_pattern_tail(clone(link.tail));
+                vec_push(heads, link.head);
+                rest = next;
+            end
+        end
+    }
+    {list, heads}
+}
+
+fn skip_pattern_prefix<T>(list: List<T>, count: u64) -> List<T> {
+    rest = list;
+    remaining = count;
+    while remaining > 0 {
+        case rest of
+            List::Empty -> return List::Empty;
+            List::Cons(link) -> rest = read_pattern_tail(link.tail)
+        end
+        remaining = remaining - 1;
+    }
+    rest
+}
+
+// Private constructor used by list literals, which produce a List<T> directly.
+fn build_literal_link<T>(head: T, tail: List<T>) -> List<T> {
+    built: Result<List<T>, String> = cons(head, tail);
+    case built of
+        Ok(list) -> list;
+        Err(_) -> begin
+            assert(false);
+            List::Empty
+        end
+    end
+}

@@ -1,0 +1,21 @@
+module std.stack;
+
+pub struct Stack<T> { values: Vec<T> }
+
+pub fn new<T>() -> Stack<T> {
+    Stack { values: vec_new() }
+}
+
+pub fn size<T>(stack: Stack<T>) -> u64 {
+    len(stack.values)
+}
+
+pub fn push<T>(stack: Stack<T>, value: T) -> Stack<T> {
+    vec_push(stack.values, value);
+    stack
+}
+
+pub fn pop<T>(stack: Stack<T>) -> {Stack<T>, Option<T>} {
+    value = vec_pop(stack.values);
+    {stack, value}
+}

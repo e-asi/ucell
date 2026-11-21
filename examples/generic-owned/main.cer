@@ -6,7 +6,7 @@ fn relay<T>(value:T)->T { identity(value) }
 fn optional<T>(value:T)->Option<T> { Some(relay(value)) }
 
 fn singleton<T>(value:T)->Vec<T> {
- let values:Vec<T>=vec_new();
+ values:Vec<T>=vec_new();
  vec_push(values,value);
  values
 }
@@ -20,27 +20,27 @@ fn copy_items<T>(values:Vec<T>)->Vec<T> {
 
 fn increment<T:Integer>(value:T)->T { value+1 }
 fn scalar_identity<T:Scalar>(value:T)->T { value }
-fn invert<T:Bool>(value:T)->T { !value }
+fn invert<T:Bool>(value:T)->T { not value }
 
 fn main()->u64 {
- let title:String=relay("owned generics\n");
+ title:String=relay("owned generics\n");
  print(title);
- let words:Vec<String>=singleton(clone(title));
- let copied:Vec<String>=copy_items(clone(words));
- let blank:Vec<String>=empty();
+ words:Vec<String>=singleton(clone(title));
+ copied:Vec<String>=copy_items(clone(words));
+ blank:Vec<String>=empty();
 
- let dictionary:Map<String,Vec<String>>=identity(#{clone(title)=>clone(copied)});
- let owned_map=relay(clone(dictionary));
- let bytes:Binary=relay(<<0,127,255>>);
- let prefix:Binary=binary_slice(bytes,0,2);
+ dictionary:Map<String,Vec<String>>=identity(#{clone(title)=>clone(copied)});
+ owned_map=relay(clone(dictionary));
+ bytes:Binary=relay(<<0,127,255>>);
+ prefix:Binary=binary_slice(bytes,0,2);
 
- let document:Document=relay(Document{title:clone(title),words:clone(copied)});
- let envelope:Envelope=relay(Envelope::Loaded(document));
- let maybe:Option<Envelope>=optional(envelope);
- let nested:Option<Result<Map<String,Vec<String>>,String>>=identity(Some(Ok(owned_map)));
+ document:Document=relay(Document{title:clone(title),words:clone(copied)});
+ envelope:Envelope=relay(Envelope::Loaded(document));
+ maybe:Option<Envelope>=optional(envelope);
+ nested:Option<Result<Map<String,Vec<String>>,String>>=identity(Some(Ok(owned_map)));
 
- let selected:Vec<u64>=identity([identity(7) || _ <- [0,1]]);
- let flags:bool=scalar_identity(invert(false));
- if flags { print_bool(flags); }
+ selected:Vec<u64>=identity([identity(7) || _ <- [0,1]]);
+ flags:bool=scalar_identity(invert(false));
+ if flags  -> begin  print_bool(flags);  end end
  increment(len(copied)+len(dictionary)+len(bytes)+len(prefix)+len(blank)+len(selected))
 }

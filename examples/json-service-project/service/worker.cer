@@ -3,31 +3,31 @@ import domain.counter;
 import protocol.json;
 
 actor Worker {
-    async on @id(1) Run(listener:u64,counter:ActorRef<Counter>,connections:u64,lines:bool) {
-        let accepted:u64=0;
-        while connections==0 || accepted<connections {
-            let socket:u64=0;
-            match await std::net::tcp_accept(listener) {
-                Ok(value)=>{socket=value;},Err(error)=>{return;},
-            }
+    async on Run(listener:u64,counter:ActorRef<Counter>,connections:u64,lines:bool) {
+        accepted:u64=0;
+        while connections==0 orelse accepted<connections begin
+            socket:u64=0;
+            case await std::net::tcp_accept(listener) of
+                Ok(value) -> begin socket=value; end; Err(error) -> begin return; end
+            end
             accepted+=1;
             while true {
-                let incoming:Result<Option<Binary>,String>=Ok(None);
-                if lines { incoming=await std::net::tcp_read_line(socket,4096); }
-                else { incoming=await std::net::tcp_read_frame(socket,4096); }
-                let packet:Binary=<<>>;
-                match incoming {
-                    Ok(value)=>{match value {Some(bytes)=>{packet=bytes;},None=>{break;}}},
-                    Err(error)=>{break;},
-                }
-                let reply:Binary=await protocol::json::respond(packet,counter);
-                let sent:Result<u64,String>=Ok(0);
-                if lines { sent=await std::net::tcp_write_line(socket,reply); }
-                else { sent=await std::net::tcp_write_frame(socket,reply); }
-                match sent {Ok(count)=>{},Err(error)=>{break;}}
+                incoming:Result<Option<Binary>,String>=Ok(None);
+                if lines  -> begin  incoming=await std::net::tcp_read_line(socket,4096);  end;
+                  _ -> begin  incoming=await std::net::tcp_read_frame(socket,4096);  end end
+                packet:Binary=<<>>;
+                case incoming of
+                    Ok(value) -> begin case value of Some(bytes) -> begin packet=bytes; end; None -> begin break; end end end;
+                    Err(error) -> begin break; end
+                end
+                reply:Binary=await protocol::json::respond(packet,counter);
+                sent:Result<u64,String>=Ok(0);
+                if lines  -> begin  sent=await std::net::tcp_write_line(socket,reply);  end;
+                  _ -> begin  sent=await std::net::tcp_write_frame(socket,reply);  end end
+                case sent of Ok(count) -> begin end; Err(error) -> begin break; end end
             }
             await std::net::tcp_close(socket);
-        }
+        end
     }
-    on @id(2) Done() {}
+    on Done() {}
 }

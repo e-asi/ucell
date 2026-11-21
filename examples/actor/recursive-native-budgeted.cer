@@ -10,32 +10,32 @@ module examples.actor.recursive_budgeted;
 
 actor Counter {
     state {
-        @id(1) step:u64=0
-        @id(2) latest:Option<Result<u64,bool>>=None()
+        step:u64=0
+        latest:Option<Result<u64,bool>>=None()
     }
 
-    @id(7) Advance(limit:u64)->Option<Result<u64,bool>> {
+    Advance(limit:u64)->Option<Result<u64,bool>> {
         while state.step<limit {
             state.step+=1;
-            if state.step==3 {
+            if state.step==3  -> begin
                 continue;
-            }
+             end end
             state.latest=Some(Ok(state.step*2));
-            if state.step==9 {
+            if state.step==9  -> begin
                 break;
-            }
+             end end
         }
         return state.latest;
     }
 
-    @id(9) Divide(value:u64)->Option<Result<u64,bool>> {
+    Divide(value:u64)->Option<Result<u64,bool>> {
         state.step=state.step/value;
         state.latest=Some(Ok(state.step));
         return state.latest;
     }
 
-    @id(11) Negate(value:i64)->bool {
-        let negated:i64=-value;
+    Negate(value:i64)->bool {
+        negated:i64=-value;
         return negated<0;
     }
 }

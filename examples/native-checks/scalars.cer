@@ -1,17 +1,17 @@
 // Native self-checks: success is exactly exit 0.
 fn identity<T>(value:T)->T{return value;}
 fn main()->i64{
-    let maximum:u64=identity(18446744073709551615);
-    if maximum/3!=6148914691236517205{return 11;}
-    if maximum%3!=0{return 12;}
-    if -17/5!=-3{return 13;}
-    if -17%5!=-2{return 14;}
-    let n:i64=0;
-    let total:i64=0;
+    maximum:u64=identity(18446744073709551615);
+    if maximum/3!=6148914691236517205 -> begin return 11; end end
+    if maximum%3!=0 -> begin return 12; end end
+    if -17/5!=-3 -> begin return 13; end end
+    if -17%5!=-2 -> begin return 14; end end
+    n:i64=0;
+    total:i64=0;
     while n<8{
         n+=1;
-        if n==2{continue;}
-        if n==6{break;}
+        if n==2 -> begin continue; end end
+        if n==6 -> begin break; end end
         total+=n;
     }
     return total-13;

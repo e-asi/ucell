@@ -1,0 +1,13 @@
+module conditional;
+
+-define(DEBUG, false).
+
+-ifdef(DEBUG).
+fn main() -> i64 { 42 }
+-else.
+fn main() -> i64 { ?UNDEFINED }
+-endif.
+
+-ifndef(DEBUG).
+import missing;
+-endif.

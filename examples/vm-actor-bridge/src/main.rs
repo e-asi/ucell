@@ -20,9 +20,9 @@ fn main(){
         &vm,8,Arc::clone(&plan),image,
         plan.contract().state_initial.clone(),1,
     ).expect("VM mailbox-bound Actor");
-    let first=actor.try_call(7,vec![Value::U64(5)])
+    let first=actor.try_call(1,vec![Value::U64(5)])
         .expect("first mailbox admission");
-    let second=actor.try_call(7,vec![Value::U64(9)])
+    let second=actor.try_call(1,vec![Value::U64(9)])
         .expect("second mailbox admission");
     assert_eq!(first.recv_timeout(Duration::from_secs(5)).unwrap(),
         Ok(WireValue::U64(5)));

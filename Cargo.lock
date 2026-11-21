@@ -609,13 +609,14 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "ucell"
-version = "0.0.1"
+version = "1.0.0-rc.1"
 dependencies = [
  "ed25519-dalek",
  "ucell-allocator",
  "ucell-arb",
  "ucell-distributed",
  "ucell-eval",
+ "ucellc",
 ]
 
 [[package]]
@@ -902,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "ucell-noded"
-version = "0.0.1"
+version = "1.0.0-rc.1"
 dependencies = [
  "ucell-distributed",
 ]
@@ -1012,6 +1013,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ucell-value-audit"
+version = "0.0.1"
+dependencies = [
+ "ucell-value-runtime",
+]
+
+[[package]]
 name = "ucell-value-runtime"
 version = "0.0.1"
 dependencies = [
@@ -1046,7 +1054,7 @@ dependencies = [
 
 [[package]]
 name = "ucellc"
-version = "0.0.1"
+version = "1.0.0-rc.1"
 dependencies = [
  "ed25519-dalek",
  "ucell-eval",

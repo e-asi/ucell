@@ -1,13 +1,13 @@
 module examples.tagged_option;
 
 fn available(flag:bool) -> Option<i64> {
-    if flag {
+    if flag  -> begin
         return Some(8);
-    } else {
+     end;   _ -> begin
         return None();
-    }
+     end end
 }
 fn main() -> Option<i64> {
-    let value:i64 = available(true)?;
+    value:i64 = available(true)?;
     return Some(value + 1);
 }

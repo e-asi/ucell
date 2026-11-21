@@ -1,0 +1,990 @@
+use super::{evaluate, evaluate_project, Execution, Mode, Options};
+use crate::shell::{Config, Session};
+use ucellc_mir::sum_layout::{Value, ValueShape, NarrowInt};
+
+fn run(source: &str) -> Execution {
+    evaluate(source, Mode::Program, Options::default()).unwrap()
+}
+
+#[test]
+fn remainder_assignment_uses_remainder_faults_and_keeps_failed_shell_bindings() {
+    use ucell_nested_vm::{Fault, eval::Error};
+    for source in [
+        include_str!("../../../examples/native-checks/guards/remainder-assignment-zero.cer"),
+        include_str!("../../../examples/native-checks/guards/remainder-assignment-overflow.cer"),
+    ] {
+        assert_eq!(run(source).outcome.error, Some(Error::Runtime(Fault::Arithmetic)));
+    }
+    let mut shell = Session::new(Config::default()).unwrap();
+    shell.submit("numbers: [u64; 1] = [42];").unwrap();
+    assert!(shell.submit("numbers[0] %= false;").is_err());
+    let failed = shell.submit("numbers[0] %= 0;").unwrap();
+    assert_eq!(failed.outcome.error, Some(Error::Runtime(Fault::Arithmetic)));
+    assert_eq!(shell.submit("numbers[0]").unwrap().outcome.reply, Some(Value::U64(42)));
+}
+
+#[test]
+fn list_patterns_require_bundled_list_and_exhaustive_arms() {
+    let mut shell = Session::new(Config::default()).unwrap();
+    shell.load_module("std.list").unwrap();
+    shell.submit("empty: List<u64> = std.list.new();").unwrap();
+
+    for (source, code) in [
+        ("case clone(empty) of [] -> 0 end", "NonExhaustiveMatch"),
+        ("case clone(empty) of [] -> 0; [] -> 1; _ -> 2 end", "E_PARSE"),
+    ] {
+        let diagnostics = shell.submit(source).err().unwrap_or_else(|| panic!("accepted {source}"));
+        assert!(diagnostics.iter().any(|diagnostic| diagnostic.code == code), "{diagnostics:?}");
+    }
+
+    let result = shell.submit("array: [u64; 0] = []; len(array)").unwrap();
+    assert_eq!(result.outcome.reply, Some(Value::U64(0)));
+    let result = shell.submit("case clone(empty) of [_ | _] -> 1; _ -> 42 end").unwrap();
+    assert_eq!(result.outcome.reply, Some(Value::I64(42)));
+}
+
+#[test]
+fn list_literals_keep_array_defaults_and_reject_invalid_tails() {
+    let mut shell = Session::new(Config::default()).unwrap();
+    shell.load_module("std.list").unwrap();
+    shell.submit("array = [1, 2];").unwrap();
+    for source in [
+        "bad: List<u8> = [1, 256];",
+        "bad: List<i64> = [1, true];",
+        "bad: [i64; 2] = [1 | [2]];",
+        "bad = [1 | clone(array)];",
+        "bad = [1 | 2];",
+    ] {
+        assert!(shell.submit(source).is_err(), "accepted {source}");
+    }
+    let result = shell.submit("array[1]").unwrap();
+    assert_eq!(result.outcome.reply, Some(Value::I64(2)));
+}
+
+#[test]
+fn list_prefix_patterns_cover_all_lengths() {
+    let mut shell = Session::new(Config::default()).unwrap();
+    shell.load_module("std.list").unwrap();
+    for source in [
+        "case [1, 2] of [] -> 0; [a, b | _] -> a + b end",
+        "case [1, 2] of [a | _] -> a; [b, c] -> b + c; _ -> 0 end",
+        "case [1, 2] of [a, b | b] -> a; _ -> 0 end",
+    ] {
+        assert!(shell.submit(source).is_err(), "accepted {source}");
+    }
+
+    let execution = shell.submit("case [1, 2, 3] of [a, b] -> a + b; _ -> 42 end").unwrap();
+    assert_eq!(execution.outcome.reply, Some(Value::I64(42)));
+}
+
+#[test]
+fn list_literal_patterns_use_scalar_pattern_types_and_detect_unreachable_arms() {
+    let mut shell = Session::new(Config::default()).unwrap();
+    shell.load_module("std.list").unwrap();
+    shell.submit("bytes: List<u8> = [1, 2];").unwrap();
+    for source in [
+        "case clone(bytes) of [-1, _] -> 0; _ -> 1 end",
+        "case clone(bytes) of [256, _] -> 0; _ -> 1 end",
+        "case clone(bytes) of ['ready' | _] -> 0; _ -> 1 end",
+        "case clone(bytes) of [1, a] -> a; [1, b] -> b; _ -> 0 end",
+        "case clone(bytes) of [] -> 0; [1 | _] -> 1 end",
+    ] {
+        assert!(shell.submit(source).is_err(), "accepted {source}");
+    }
+    let execution = shell.submit(
+        "case [18446744073709551615] of [18446744073709551615] -> 42; _ -> 0 end"
+    ).unwrap();
+    assert_eq!(execution.outcome.reply, Some(Value::I64(42)));
+}
+
+#[test]
+fn nested_bracket_patterns_follow_types_and_scope_bindings_to_the_selected_branch() {
+    let mut shell = Session::new(Config::default()).unwrap();
+    shell.load_module("std.list").unwrap();
+    shell.submit("arrays: List<[i64; 2]> = [[1, 2]];").unwrap();
+    for source in [
+        "case [[1, 2]] of [[1, x] | x] -> x; _ -> 0 end",
+        "case [[1, 2]] of [[1, x]] -> x; _ -> x end",
+        "case [[1, 2]] of [[1, x] | _] -> x; [[1, y] | _] -> y; _ -> 0 end",
+        "case [[1, 2]] of [[1, x]] -> x end",
+    ] {
+        assert!(shell.submit(source).is_err(), "accepted {source}");
+    }
+    let execution = shell.submit(
+        "case [[2], [1, 42]] of [[1, b] | _] -> b; [[2], [1, b]] -> b; _ -> 0 end"
+    ).unwrap();
+    assert_eq!(execution.outcome.reply, Some(Value::I64(42)));
+    let nested = shell.submit("case clone(arrays) of [[1, b] | _] -> b; _ -> 0 end").unwrap();
+    assert_eq!(nested.outcome.reply, Some(Value::I64(2)));
+}
+
+#[test]
+fn bracket_patterns_match_arrays_vecs_and_slices_without_list_modules() {
+    let execution = run(r#"
+        fn sum(xs: [u64; 2]) -> u64 { case xs of [a, b] -> a + b end }
+        fn main() -> u64 {
+            []: [u64; 0] = [];
+            xs: [u64; 2] = [20, 22];
+            [head | rest] = xs;
+            assert(rest[0] == 22);
+            [from_slice | empty_slice] = rest;
+            [] = empty_slice;
+            vec: Vec<u64> = vec_from(xs);
+            [from_vec | remaining] = clone(vec);
+            vec_push(remaining, 1);
+            assert(len(remaining) == 2);
+            assert(from_vec == head);
+            [a, b] = vec;
+            assert(a + b == head + from_slice);
+            sum(xs)
+        }
+    "#);
+    assert_eq!(execution.outcome.reply, Some(Value::U64(42)), "{:?}", execution.outcome.error);
+    let mut shell = Session::new(Config::default()).unwrap();
+    for source in [
+        "case [10, 32] of [a, b] -> a + b end",
+        "case Some([10, 32]) of Some([a, b]) -> a + b; None -> 0 end",
+        "case [42] of [0, x] -> x; [x] -> x end",
+        "case vec_from([42]) of [] -> 0; [head | _] -> head end",
+        "case vec_from([2, 3]) of [a, a] -> 0; [_, _] -> 42; _ -> 0 end",
+        "case [1, 2, 42][1..] of [1, x] -> x; [2 | rest] -> rest[0]; _ -> 0 end",
+        "case [[1, 20], [2, 22]] of [[1, a], [2, b]] -> a + b; _ -> 0 end",
+    ] {
+        let result = shell.submit(source).unwrap_or_else(|error| panic!("{source}: {error:?}"));
+        assert_eq!(result.outcome.reply, Some(Value::I64(42)), "{source}: {:?}", result.outcome.error);
+    }
+    shell.submit("owned: Vec<String> = vec_new(); vec_push(owned, \"ready\"); vec_push(owned, \"tail\");").unwrap();
+    let result = shell.submit(r#"["ready" | rest] = clone(owned); [word] = clone(rest); word"#).unwrap();
+    assert_eq!(result.outcome.reply, Some(Value::Text("tail".into())));
+    assert_eq!(shell.bindings().iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["owned", "rest", "word"]);
+    let failed = shell.submit("[word, pending] = clone(rest)").unwrap();
+    assert!(failed.outcome.error.is_some());
+    assert_eq!(shell.bindings().iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["owned", "rest", "word"]);
+    for source in [
+        "case vec_from([1, 2]) of [a, b] -> a + b end",
+        "case Some(vec_from([1, 2])) of Some([a, b]) -> a + b; None -> 0 end",
+        "case [1, 2][..] of [a, b] -> a + b end",
+        "case [1, 2] of [a] -> a end",
+        "case <<42>> of [a] -> a; _ -> 0 end",
+    ] {
+        assert!(shell.submit(source).is_err(), "accepted {source}");
+    }
+}
+
+#[test]
+fn bracket_patterns_use_typed_sequences_with_std_list_and_after_await() {
+    let mut shell = Session::new(Config::default()).unwrap();
+    shell.load_module("std.list").unwrap();
+    shell.submit("xs: {Option<[i64; 2]>, List<i64>} = {Some([20, 22]), [42]};").unwrap();
+    let result = shell.submit("case clone(xs) of {Some([a, b]), [sum]} -> a + b == sum; _ -> false end").unwrap();
+    assert_eq!(result.outcome.reply, Some(Value::Bool(true)));
+    let result = shell.submit("[first, last]: [i64; 2] = [20, 22]; first + last").unwrap();
+    assert_eq!(result.outcome.reply, Some(Value::I64(42)));
+
+    let execution = run(r#"
+        async fn input() -> Vec<u64> {
+            std::time::sleep_ms(0);
+            data: Vec<u64> = vec_from([20, 22]);
+            data
+        }
+        async fn main() -> u64 {
+            [head | rest] = await input();
+            case rest of [last] -> head + last; _ -> 0 end
+        }
+    "#);
+    assert_eq!(execution.outcome.reply, Some(Value::U64(42)), "{:?}", execution.outcome.error);
+}
+
+#[test]
+fn list_tail_patterns_normalize_lengths_reachability_and_bindings() {
+    let mut shell = Session::new(Config::default()).unwrap();
+    shell.load_module("std.list").unwrap();
+    for source in [
+        "case [1, 2] of [a | [b]] -> a + b; [c, d] -> c + d; _ -> 0 end",
+        "case [1, 2] of [a | [1]] -> a; [b, 1] -> b; _ -> 0 end",
+        "case [1] of [] -> 0; [a | []] -> a end",
+        "case [1, 2] of [a | [b]] -> a + b; _ -> b end",
+    ] {
+        assert!(shell.submit(source).is_err(), "accepted {source}");
+    }
+    let execution = shell.submit(
+        "case [20, 22] of [] -> 0; [a | []] -> a; [a | [b | _]] -> a + b end"
+    ).unwrap();
+    assert_eq!(execution.outcome.reply, Some(Value::I64(42)));
+}
+
+#[test]
+fn repeated_bindings_compare_lists_across_heads_and_tails() {
+    let mut shell = Session::new(Config::default()).unwrap();
+    shell.load_module("std.list").unwrap();
+    shell.submit("struct Point { x: i64, y: i64 }").unwrap();
+    for source in [
+        "case [42, 42] of [a, a] -> a; _ -> 0 end",
+        "case [1, 2] of [a | [a]] -> 0; [_, _] -> 42; _ -> 0 end",
+        "case [42, 42] of [a | [a]] -> a; _ -> 0 end",
+        "case [[20, 3], [22, 3]] of [[a | t], [b | t]] -> a + b; _ -> 0 end",
+        "case [[1, 2], [1, 3]] of [row, row] -> 0; _ -> 42 end",
+        "case [[1, 2], [1, 2]] of [row, row] -> 42; _ -> 0 end",
+        "case [1, 42, 1] of [_, a, a] -> 0; [a, b, a] -> b; _ -> 0 end",
+        "case [Point {x: 1, y: 21}, Point {x: 2, y: 21}] of
+            [Point {x: a, y: b}, Point {x: a, y: c}] -> a + b + c;
+            [Point {y: a, x: b}, Point {y: a, x: c}] -> a + a;
+            _ -> 0 end",
+    ] {
+        let result = shell.submit(source).unwrap_or_else(|error| panic!("{source}: {error:?}"));
+        assert_eq!(result.outcome.reply, Some(Value::I64(42)), "{source}");
+    }
+    for source in [
+        "case [1, 2] of [a | a] -> 1; _ -> 0 end",
+        "case [1, 2] of [a, a] -> a; _ -> a end",
+        "case [1, 2] of [a, a] -> a; [b, b] -> b; _ -> 0 end",
+    ] {
+        assert!(shell.submit(source).is_err(), "accepted {source}");
+    }
+}
+
+#[test]
+fn structural_patterns_work_without_standard_modules() {
+    let program = run("
+        struct Point { x: i64, y: i64 }
+        fn main() -> i64 {
+            value = {Point { x: 42, y: 0 }, #{'reading' => 42, 'ignored' => 1}};
+            case value of
+                {Point { x: n }, #{'reading' := n}} -> n;
+                _ -> 0
+            end
+        }
+    ");
+    assert_eq!(program.outcome.reply, Some(Value::I64(42)));
+
+    let mut shell = Session::new(Config::default()).unwrap();
+    shell.submit("struct Point { x: i64, y: i64 }").unwrap();
+    shell.submit("struct Other { x: i64, y: i64 }").unwrap();
+    for source in [
+        "case Point { x: 20, y: 22 } of Point {x, y} -> x + y end",
+        "case Point { x: 42, y: 0 } of Point {x: n, y: n} -> 0; Point {x} -> x end",
+        "case {1, {20, 22}} of {1, {a, b}} -> a + b; _ -> 0 end",
+        "case #{'status' => 1, 'n' => 42} of #{'missing' := _} -> 0; #{'n' := n} -> n; #{} -> 0 end",
+        "case #{'n' => 1} of #{'n' := 0} -> 0; #{} -> 42 end",
+        "case {#{'a' => 1, 'b' => 2}, #{'b' => 2, 'a' => 1}} of {m, m} -> 42; _ -> 0 end",
+        "case {#{'a' => 1, 'b' => 2}, #{'b' => 2, 'c' => 1}} of {m, m} -> 0; _ -> 42 end",
+    ] {
+        let result = shell.submit(source).unwrap_or_else(|error| panic!("{source}: {error:?}"));
+        assert_eq!(result.outcome.reply, Some(Value::I64(42)), "{source}");
+    }
+    for source in [
+        "case {1, 2} of {a} -> a; _ -> 0 end",
+        "case {1, true} of {a, a} -> 1; _ -> 0 end",
+        "case Point {x: 1, y: 2} of Other {x: _} -> 1; _ -> 0 end",
+        "case Point {x: 1, y: 2} of Point {missing: _} -> 1; _ -> 0 end",
+        "case #{'n' => 1} of #{1 := _} -> 0; _ -> 1 end",
+    ] {
+        assert!(shell.submit(source).is_err(), "accepted {source}");
+    }
+}
+
+#[test]
+fn narrow_integer_widths_and_checked_arithmetic() {
+    for (kind, low, high) in [
+        (NarrowInt::I8, "-128", "127"),
+        (NarrowInt::U8, "0", "255"),
+        (NarrowInt::I16, "-32768", "32767"),
+        (NarrowInt::U16, "0", "65535"),
+        (NarrowInt::I32, "-2147483648", "2147483647"),
+        (NarrowInt::U32, "0", "4294967295"),
+    ] {
+        let name = kind.name();
+        let limits = run(&format!(
+            "fn main() -> {{{name}, {name}}} {{ low: {name} = {low}; {{low, {high}}} }}"
+        ));
+        let Some(ValueShape::Struct { fields, .. }) = limits.result_type else { panic!("expected tuple") };
+        let shape = &fields[0].1;
+        assert_eq!(shape, &ValueShape::Narrow(kind));
+        assert_eq!(shape.layout().unwrap().size, (kind.bits() / 8) as usize);
+        let value = if kind.signed() {
+            Value::I64(low.parse().unwrap())
+        } else {
+            Value::U64(low.parse().unwrap())
+        };
+        assert_eq!(shape.decode(&shape.encode(&value).unwrap()).unwrap(), value);
+        assert!(limits.outcome.error.is_none(), "{name}");
+
+        let result = run(&format!("fn main() -> {name} {{ x: {name} = {high}; x + 1 }}"));
+        assert!(result.outcome.error.is_some(), "{name} overflow");
+        assert!(evaluate(&format!("fn main() -> {name} {{ 4294967296 }}"),
+            Mode::Program, Options::default()).is_err(), "{name} literal range");
+    }
+    let result = run("fn main()->i8 { x:i8=-128; case x of -128 -> 42; _ -> 0 end }");
+    assert_eq!(result.outcome.reply, Some(Value::I64(42)));
+}
+
+#[test]
+fn erlang_bitwise_operators_run_in_files_and_shell() {
+    let result = run(r#"
+        const HIGH: u64 = 1 bsl 63;
+        mask(n: u64): u64 -> (n bsr 63) bor (42 band 62) bxor 1.
+        main(): u64 -> mask(HIGH).
+    "#);
+    assert_eq!(result.outcome.reply, Some(Value::U64(42)), "{:?}", result.outcome.error);
+
+    let mut shell = Session::new(Config::default()).unwrap();
+    shell.submit("flags: u16 = 0b1010;").unwrap();
+    for (source, expected) in [
+        ("flags band 6", Value::U64(2)),
+        ("flags bor 5", Value::U64(15)),
+        ("flags bxor 3", Value::U64(9)),
+        ("flags bsl 2", Value::U64(40)),
+        ("flags bsr 2", Value::U64(2)),
+        ("2 + 6 band 3 bsl 2", Value::I64(16)),
+        ("x: i8 = 1 bsl 7; x bsr 7", Value::I64(-1)),
+        ("y: u8 = 255 bsl 1; y", Value::U64(254)),
+        ("case <<1 bsl 3, 10 bxor 3>> of <<8, n>> -> n; _ -> 0 end", Value::U64(9)),
+    ] {
+        let outcome = shell.submit(source).unwrap().outcome;
+        assert_eq!(outcome.reply, Some(expected), "{source}: {:?}", outcome.error);
+    }
+    for source in ["true band false", "1.5 bsl 2", "band = 1", "1 << 2", "1 ^ 2"] {
+        assert!(shell.submit(source).is_err(), "accepted {source}");
+    }
+    for source in ["flags bsl 16", "1 bsr -1", "1 bsl 64"] {
+        let outcome = shell.submit(source).unwrap().outcome;
+        assert!(outcome.error.is_some(), "accepted out-of-range shift {source}");
+    }
+    let wide = run("const TOP: u128 = 1 bsl 127; main(): u128 -> TOP bsr 127.");
+    assert_eq!(wide.outcome.reply, Some(Value::Wide(ucellc_mir::sum_layout::WideValue::U128(1))));
+    let suspended = run("main(): i64 -> std::time::sleep_ms(1), (5 bsl 3) bor 2.");
+    assert_eq!(suspended.outcome.reply, Some(Value::I64(42)), "{:?}", suspended.outcome.error);
+}
+
+#[test]
+fn erlang_boolean_operators_short_circuit_in_files_and_shell() {
+    let file = run(r#"
+        fn hazard() -> bool { print("hazard"); return 1 / 0 == 0; }
+        main(): bool ->
+            false andalso hazard() orelse (not false orelse hazard()).
+    "#);
+    assert_eq!(file.outcome.reply, Some(Value::Bool(true)), "{:?}", file.outcome.error);
+    assert!(file.outcome.output.is_empty());
+
+    let mut shell = Session::new(Config::default()).unwrap();
+    for (source, value) in [
+        ("false andalso (1 / 0 == 0)", false),
+        ("true orelse (1 / 0 == 0)", true),
+        ("true orelse false andalso false", true),
+        ("not true andalso false", false),
+        ("false orelse not false", true),
+        ("[true orelse false][0]", true),
+    ] {
+        let outcome = shell.submit(source).unwrap().outcome;
+        assert_eq!(outcome.reply, Some(Value::Bool(value)), "{source}: {:?}", outcome.error);
+    }
+    assert_eq!(shell.submit("len([n || n <- [1, 2, 3], n == 1 orelse n == 3])")
+        .unwrap().outcome.reply, Some(Value::U64(2)));
+    for source in ["true && false", "true || false", "!false", "not 0"] {
+        assert!(shell.submit(source).is_err(), "accepted {source}");
+    }
+}
+
+#[test]
+fn direct_tail_recursion_reuses_the_frame_and_keeps_call_argument_order() {
+    use ucell_nested_vm::eval::Error;
+    let source = r#"
+        walk(n: u64, left: u64, right: u64): u64 ->
+            case n of 0 -> left; _ -> walk(n - 1, right, left) end.
+        main(): u64 -> walk(100001, 7, 42).
+    "#;
+    let options = Options { max_depth: 2, ..Options::default() };
+    let execution = evaluate(source, Mode::Program, options.clone()).unwrap();
+    assert_eq!(execution.outcome.reply, Some(Value::U64(42)), "{:?}", execution.outcome.error);
+    assert_eq!(execution.outcome.stats.max_depth, 2);
+    let short = evaluate(&source.replace("100001", "11"), Mode::Program, options.clone()).unwrap();
+    assert_eq!(execution.outcome.stats.peak_memory_bytes, short.outcome.stats.peak_memory_bytes);
+    let limited = evaluate(source, Mode::Program, Options { fuel: 100, ..options.clone() }).unwrap();
+    assert_eq!(limited.outcome.error, Some(Error::FuelExceeded));
+
+    let non_tail = evaluate(r#"
+        count(n: u64): u64 -> if n == 0 -> 0; _ -> 1 + count(n - 1) end.
+        main(): u64 -> count(10).
+    "#, Mode::Program, options.clone()).unwrap();
+    assert_eq!(non_tail.outcome.error, Some(Error::DepthExceeded));
+
+    let void = evaluate(r#"
+        countdown(n: u64) -> if n > 0 -> countdown(n - 1) end.
+        main() -> countdown(100000).
+    "#, Mode::Program, options.clone()).unwrap();
+    assert!(void.outcome.error.is_none(), "{:?}", void.outcome.error);
+    assert_eq!(void.outcome.stats.max_depth, 2);
+
+    let mut shell = Session::new(Config { options, ..Config::default() }).unwrap();
+    shell.submit("sum(n: u64, total: u64): u64 -> if n == 0 -> total; _ -> sum(n - 1, total + n) end.").unwrap();
+    let outcome = shell.submit("sum(100000, 0)").unwrap().outcome;
+    assert_eq!(outcome.reply, Some(Value::U64(5_000_050_000)), "{:?}", outcome.error);
+    assert_eq!(outcome.stats.max_depth, 2);
+}
+
+#[test]
+fn mutual_tail_calls_reuse_the_frame_in_vm_and_shell(){
+    use ucell_nested_vm::eval::Error;
+    let source=include_str!("../../../tests/integration/mutual-tail.cer");
+    let options=Options{max_depth:2,..Options::default()};
+    let result=evaluate(source,Mode::Program,options.clone()).unwrap().outcome;
+    assert_eq!(result.reply,Some(Value::U64(42)),"{:?}",result.error);
+    assert_eq!(result.output,b"42");
+    assert_eq!(result.stats.max_depth,2);
+    let other_entry=evaluate(&source.replace("walk(50001, 7, 42)","rotate(50001, 7, 42, true)"),
+        Mode::Program,options.clone()).unwrap().outcome;
+    assert_eq!(other_entry.reply,Some(Value::U64(42)),"{:?}",other_entry.error);
+    let limited=evaluate(source,Mode::Program,Options{fuel:100,..options.clone()}).unwrap().outcome;
+    assert_eq!(limited.error,Some(Error::FuelExceeded));
+
+    let mut shell=Session::new(Config{options:options.clone(),..Config::default()}).unwrap();
+    shell.submit(source).unwrap();
+    let result=shell.submit("walk(50001, 7, 42)").unwrap().outcome;
+    assert_eq!(result.reply,Some(Value::U64(42)),"{:?}",result.error);
+    assert_eq!(result.stats.max_depth,2);
+
+    let ordinary=r#"
+        first(n: u64): u64 -> if n == 0 -> 0; _ -> second(n - 1) end.
+        second(n: u64): u64 -> if n == 0 -> 0; _ -> 1 + first(n - 1) end.
+        main(): u64 -> first(1024).
+    "#;
+    let result=evaluate(ordinary,Mode::Program,options).unwrap().outcome;
+    assert_eq!(result.error,Some(Error::DepthExceeded));
+    let mut shell=Session::new(Config::default()).unwrap();
+    shell.submit(ordinary).unwrap();
+    assert_eq!(shell.submit("first(1024)").unwrap().outcome.error,Some(Error::DepthExceeded));
+}
+
+#[test]
+fn bit_not_preserves_integer_width_across_files_and_shell() {
+    use ucellc_mir::sum_layout::WideValue;
+
+    let file = run(r#"
+        const MASK: u8 = bnot 1;
+        main(): u8 ->
+            input: u8 = bnot 0,
+            std::time::sleep_ms(1),
+            bnot (input bxor MASK).
+    "#);
+    assert_eq!(file.result_type, Some(ValueShape::Narrow(NarrowInt::U8)));
+    assert_eq!(file.outcome.reply, Some(Value::U64(254)), "{:?}", file.outcome.error);
+
+    let mut shell = Session::new(Config::default()).unwrap();
+    for (kind, expected) in [
+        ("u8", Value::U64(u8::MAX.into())),
+        ("u16", Value::U64(u16::MAX.into())),
+        ("u32", Value::U64(u32::MAX.into())),
+        ("u64", Value::U64(u64::MAX)),
+        ("u128", Value::Wide(WideValue::U128(u128::MAX))),
+        ("i8", Value::I64(-1)), ("i16", Value::I64(-1)),
+        ("i32", Value::I64(-1)), ("i64", Value::I64(-1)),
+        ("i128", Value::Wide(WideValue::I128(-1))),
+    ] {
+        shell.submit(&format!("{kind}zero: {kind} = 0;")).unwrap();
+        let outcome = shell.submit(&format!("bnot {kind}zero")).unwrap().outcome;
+        assert_eq!(outcome.reply, Some(expected), "{kind}: {:?}", outcome.error);
+    }
+    for (source, expected) in [
+        ("bnot 1 band 7", Value::I64(6)),
+        ("bnot bnot -42", Value::I64(-42)),
+        ("mask: u64 = bnot (0); mask", Value::U64(u64::MAX)),
+        ("signed: i8 = bnot -128; signed", Value::I64(127)),
+    ] {
+        let outcome = shell.submit(source).unwrap().outcome;
+        assert_eq!(outcome.reply, Some(expected), "{source}: {:?}", outcome.error);
+    }
+    for source in ["bnot true", "bnot 1.5", "bnot 'flag'", "bnot = 1", "const FLAG = bnot true;"] {
+        assert!(shell.submit(source).is_err(), "accepted {source}");
+    }
+}
+
+#[test]
+fn constants_and_nested_tuple_bindings_survive_suspension() {
+    let result = run(r#"
+        const BASE: u16 = 40;
+        const ANSWER: u16 = BASE + 2;
+        fn packet() -> {u16, {String, bool}} { {ANSWER, {"ready", true}} }
+        fn main() -> {u16, String} {
+            {answer, {label, _}} = packet();
+            std::time::sleep_ms(1);
+            {answer, label}
+        }
+    "#);
+    assert_eq!(result.outcome.reply, Some(Value::Record(vec![Value::U64(42), Value::Text("ready".into())])));
+    let array = run("const COUNT = 1 + 1; fn main()->i64 {xs: [i64; COUNT] = [21, 42]; xs[1]}");
+    assert_eq!(array.outcome.reply, Some(Value::I64(42)));
+    for source in [
+        "const N = 1 / 0; fn main(){}",
+        "const N = std::time::sleep_ms(1); fn main(){}",
+        "const N = 1; fn main(){ N = 2; }",
+        "fn main(){ {a, b} = {1, 2, 3}; }",
+    ] {
+        assert!(evaluate(source, Mode::Program, Options::default()).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn assignment_declares_once_and_updates_visible_bindings() {
+    let execution = run("
+        fn adjust(initial: u64) -> u64 {
+            initial = initial + 1;
+            n: u64 = initial;
+            begin n = n + 10; block_local = 0; end
+            if true -> n: u64 = n + 10 end
+            for step in [1, 2] { loop_local = step; n += 1; }
+            {n, other}: {u64, u64} = {n, 7};
+            n
+        }
+        fn main() -> u64 { adjust(19) }
+    ");
+    assert_eq!(execution.outcome.reply, Some(Value::U64(42)), "{:?}", execution.outcome.error);
+    for source in [
+        "fn main() { let n = 0; }",
+        "fn main() { n = n + 1; }",
+        "fn main() { n += 1; }",
+        "fn main() { n: u64 = 0; n: bool = true; }",
+        "fn main() -> i64 { begin local = 42; end local }",
+        "fn main() -> i64 { if true -> local = 42 end local }",
+    ] {
+        assert!(evaluate(source, Mode::Program, Options::default()).is_err(), "accepted {source}");
+    }
+
+    let mut shell = Session::new(Config::default()).unwrap();
+    shell.submit("n: u64 = 40").unwrap();
+    shell.submit("n = n + 2").unwrap();
+    assert!(shell.submit("let old = 0").is_err());
+    assert!(shell.submit("n: bool = true").is_err());
+    let failure = shell.submit("n = 1; new_name = 2; assert(false);").unwrap();
+    assert!(failure.outcome.error.is_some());
+    let result = shell.submit("n").unwrap();
+    assert_eq!(result.outcome.reply, Some(Value::U64(42)));
+    assert_eq!(shell.bindings().iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["n"]);
+}
+
+#[test]
+fn string_and_char_literal_patterns_work_in_cases_and_assignments() {
+    let program = run(r#"
+        fn main() -> i64 {
+            "ready\0" = "ready\0";
+            c'\n' = c'\n';
+            {"ready", c'λ', answer} = {"ready", c'λ', 42};
+            case "你好\0" of
+                "你好" -> 0;
+                "你好\0" -> case c'λ' of c'你' -> 0; c'λ' -> answer; _ -> 0 end;
+                _ -> 0
+            end
+        }
+    "#);
+    assert_eq!(program.outcome.reply, Some(Value::I64(42)), "{:?}", program.outcome.error);
+
+    let mut shell = Session::new(Config::default()).unwrap();
+    shell.load_module("std.list").unwrap();
+    shell.submit(r#"{"ready", c'你', value} = {"ready", c'你', 42}"#).unwrap();
+    for source in [
+        r#"case "你好\0" of "你好" -> 0; "你好\0" -> 42; _ -> 0 end"#,
+        "case Some(c'😀') of Some(c'λ') -> 0; Some(c'😀') -> 42; _ -> 0 end",
+        r#"case ["wait", "ready"] of ["ready", _] -> 0; ["wait", "ready"] -> 42; _ -> 0 end"#,
+        "case #{'letter' => c'你'} of #{'letter' := c'你'} -> 42; _ -> 0 end",
+    ] {
+        let result = shell.submit(source).unwrap_or_else(|error| panic!("{source}: {error:?}"));
+        assert_eq!(result.outcome.reply, Some(Value::I64(42)), "{source}: {:?}", result.outcome.error);
+    }
+    let failed = shell.submit(r#"{"ready", c'你', value, pending} = {"ready", c'λ', 0, 1}"#).unwrap();
+    assert!(failed.outcome.error.is_some());
+    assert_eq!(shell.bindings().iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["value"]);
+    assert_eq!(shell.submit("value").unwrap().outcome.reply, Some(Value::I64(42)));
+    for source in [
+        r#"case 'ready' of "ready" -> 1; _ -> 0 end"#,
+        "case 42 of c'x' -> 1; _ -> 0 end",
+        r#"case "ready" of "ready" -> 1; "ready" -> 2; _ -> 0 end"#,
+        "case c'x' of c'x' -> 1 end",
+    ] {
+        assert!(shell.submit(source).is_err(), "accepted {source}");
+    }
+}
+
+#[test]
+fn binary_patterns_guard_bounds_and_bind_prefixes_and_tails() {
+    let program = run(r#"
+        fn input() -> Binary {
+            print("once");
+            <<206, 187, 20, 22>>
+        }
+        fn main() -> u64 {
+            result: u64 = case input() of
+                <<"λ", a, a>> -> 0;
+                <<"λ", a, b, rest/binary>> -> a + b;
+                _ -> 0
+            end;
+            <<20, last, empty/binary>> = <<20, 22>>;
+            <<>> = empty;
+            assert(last == 22);
+            result
+        }
+    "#);
+    assert_eq!(program.outcome.reply, Some(Value::U64(42)), "{:?}", program.outcome.error);
+    assert_eq!(program.outcome.output, b"once");
+    let mut shell = Session::new(Config::default()).unwrap();
+    for source in [
+        "case <<1>> of <<1, 2, _/binary>> -> 0; <<_, _/binary>> -> 42; <<>> -> 0 end",
+        "case <<1, 2>> of <<x, x>> -> 0; <<_, _>> -> 42; _ -> 0 end",
+        "case <<7, 7, 42>> of <<x, x, value>> -> value; _ -> 0 end",
+        "case Some(<<42>>) of Some(<<value, _/binary>>) -> value; Some(<<>>) -> 0; None -> 0 end",
+        "case {<<20, 3>>, <<22, 3>>} of {<<x, rest/binary>>, <<y, rest/binary>>} -> x + y; _ -> 0 end",
+        "case {<<20, 3>>, <<22, 4>>} of {<<x, rest/binary>>, <<y, rest/binary>>} -> x + y; _ -> 42 end",
+        r#"case <<206, 187, 42>> of <<"λ", value>> -> value; _ -> 0 end"#,
+        "case <<>> of <<whole/binary>> -> if len(whole) == 0 -> 42; _ -> 0 end end",
+    ] {
+        let result = shell.submit(source).unwrap_or_else(|error| panic!("{source}: {error:?}"));
+        assert!(matches!(result.outcome.reply, Some(Value::I64(42) | Value::U64(42))),
+            "{source}: {:?}", result.outcome);
+    }
+    let binding = shell.submit("<<first, rest/binary>> = <<42, 0, 255>>; {first, clone(rest)}").unwrap();
+    assert_eq!(binding.outcome.reply, Some(Value::Record(vec![Value::U64(42), Value::Bytes(vec![0, 255])])));
+    for source in [
+        "<<pending, first, _/binary>> = <<1>>",
+        "<<first, 255, pending/binary>> = <<0, 2>>",
+        "<<first, first, pending/binary>> = <<0, 2>>",
+    ] {
+        let failure = shell.submit(source).unwrap();
+        assert!(failure.outcome.error.is_some(), "{source}");
+    }
+    assert_eq!(shell.bindings().iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["first", "rest"]);
+    assert_eq!(shell.submit("first").unwrap().outcome.reply, Some(Value::U64(42)));
+    for source in [
+        "case [1] of <<byte, _/binary>> -> byte; _ -> 0 end",
+        "case <<0>> of <<0, _/binary>> -> 1 end",
+        "case <<0>> of <<byte, byte/binary>> -> 1; _ -> 0 end",
+        "case <<1>> of <<_/binary>> -> 1; <<>> -> 0 end",
+        "case <<1>> of <<byte>> -> byte; <<1>> -> 1; _ -> 0 end",
+    ] {
+        assert!(shell.submit(source).is_err(), "accepted {source}");
+    }
+}
+
+#[test]
+fn binary_patterns_work_in_async_code_and_actor_handlers() {
+    let async_result = run(r#"
+        async fn input() -> Binary { std::time::sleep_ms(0); <<42, 0, 255>> }
+        async fn main() -> u64 {
+            packet = await input();
+            Some(<<head, body/binary>>) = Some(packet);
+            case Some(body) of Some(<<0, 255>>) -> head; Some(_) -> 0; None -> 0 end
+        }
+    "#);
+    assert_eq!(async_result.outcome.reply, Some(Value::U64(42)), "{:?}", async_result.outcome.error);
+    let actor_result = run(r#"
+        actor Decoder {
+            on Read(packet: Binary) -> u64 {
+                case packet of <<word, word, value>> -> value; _ -> 0 end
+            }
+        }
+        fn main() -> u64 {
+            decoder = spawn(Decoder);
+            reference = request(decoder, Decoder::Read(<<7, 7, 42>>));
+            case receive(reference, Decoder::Read, 1000) of
+                Ok(Some(value)) -> value;
+                _ -> 0
+            end
+        }
+    "#);
+    assert_eq!(actor_result.outcome.reply, Some(Value::U64(42)), "{:?}", actor_result.outcome.error);
+}
+
+#[test]
+fn case_guards_use_bindings_and_run_only_after_the_pattern_matches() {
+    let execution = run(r#"
+        fn input() -> [i64; 2] {
+            print("input;");
+            [-3, 42]
+        }
+        fn check(label: String, accepted: bool) -> bool {
+            print(label);
+            accepted
+        }
+        fn main() -> i64 {
+            case input() of
+                [0 | _] when check("literal;", true) -> 0;
+                [n, n] when check("repeat;", true) -> 0;
+                [head | rest] when check("false;", head > 0) -> rest[0];
+                [head | rest] when check("true;", head < 0 andalso len(rest) == 1) -> rest[0];
+                [_, n] -> n
+            end
+        }
+    "#);
+    assert_eq!(execution.outcome.reply, Some(Value::I64(42)), "{:?}", execution.outcome.error);
+    assert_eq!(execution.outcome.output, b"input;false;true;");
+
+    let mut shell = Session::new(Config::default()).unwrap();
+    shell.submit("struct Point { x: i64 }").unwrap();
+    shell.submit("enum Event { Data({i64, i64}) }").unwrap();
+    for source in [
+        "case true of true when false -> 0; true -> 42; false -> 0 end",
+        "case 1 of 1 when false -> 0; 1 when true -> 42; _ -> 0 end",
+        "case 'ready' of _ when false -> 0; 'ready' when true -> 42; _ -> 0 end",
+        r#"case "ready" of "ready" when false -> 0; "ready" -> 42; _ -> 0 end"#,
+        "case c'λ' of c'λ' when false -> 0; c'λ' -> 42; _ -> 0 end",
+        "case {20, 22} of {a, b} when a > b -> 0; {a, b} when a < b -> a + b; _ -> 0 end",
+        "case Point {x: 42} of Point {x} when x > 0 -> x; _ -> 0 end",
+        "case #{'item' => 42} of #{'item' := value} when value > 0 -> value; _ -> 0 end",
+        "case <<0, 42>> of <<a, _/binary>> when a > 0 -> 0; <<_, last>> when last == 42 -> 42; _ -> 0 end",
+        "case vec_from([-1, 42]) of [head | rest] when head > 0 -> 0; [_, last] -> last; _ -> 0 end",
+        "case Event::Data({20, 22}) of Event::Data({a, b}) when a < b -> a + b; _ -> 0 end",
+        "case Some(42) of Some(n) when n < 0 -> 0; None -> 0; _ when true -> 42; _ -> 0 end",
+        "case Some(Some(42)) of Some(Some(n)) when n > 0 -> n; Some(Some(_)) -> 0; Some(None) -> 0; None -> 0 end",
+        "case Some([20, 22]) of Some([a,b]) when a > b -> 0; Some([a,b]) -> a + b; None -> 0 end",
+    ] {
+        let result = shell.submit(source).unwrap_or_else(|error| panic!("{source}: {error:?}"));
+        assert_eq!(result.outcome.reply, Some(Value::I64(42)), "{source}: {:?}", result.outcome.error);
+    }
+    shell.load_module("std.list").unwrap();
+    let result = shell.submit("case [-1, 42] of [head | rest] when head > 0 -> 0; [_, a] -> a; _ -> 0 end").unwrap();
+    assert_eq!(result.outcome.reply, Some(Value::I64(42)));
+    for source in [
+        "case true of true when false -> 1; false -> 0 end",
+        "case 1 of _ when 1 -> 1; _ -> 0 end",
+        "case [1, 2] of [a, b] when a < b -> a + b end",
+        "case [1, 2] of [a, b] when a < b -> a; _ -> b end",
+        "case Some(1) of Some(n) when n > 0 -> n; None -> 0 end",
+        "case 1 of 1 -> 1; 1 when true -> 2; _ -> 0 end",
+    ] {
+        assert!(shell.submit(source).is_err(), "accepted {source}");
+    }
+}
+
+#[test]
+fn case_guards_keep_variant_order_and_can_suspend() {
+    let execution = run(r#"
+        fn check(label: String, accepted: bool) -> bool {
+            print(label);
+            std::time::sleep_ms(0);
+            accepted
+        }
+        fn main() -> i64 {
+            case Some(42) of
+                None when check("wrong-tag;", true) -> 0;
+                Some(n) when check("first;", n < 0) -> 0;
+                _ when check("wildcard;", false) -> 0;
+                Some(n) when check("last;", n > 0) -> n;
+                Some(_) -> 0;
+                None -> 0
+            end
+        }
+    "#);
+    assert_eq!(execution.outcome.reply, Some(Value::I64(42)), "{:?}", execution.outcome.error);
+    assert_eq!(execution.outcome.output, b"first;wildcard;last;");
+}
+
+#[test]
+fn recursive_variant_patterns_keep_branch_order_and_binding_scope() {
+    let program = run("
+        struct Point { x: i64, y: i64 }
+        enum Event { Data(Result<Option<{i64, i64}>, Point>), Empty }
+        fn main() -> i64 {
+            wrapped: Result<Option<{i64, i64}>, Point> = Ok(Some({20, 22}));
+            result = case Event::Data(wrapped) of
+                Event::Data(Ok(Some({a, a}))) -> 0;
+                Event::Data(Ok(Some({a, b}))) -> a + b;
+                Event::Data(Err(Point {x})) -> x;
+                Event::Data(_) -> 0;
+                Event::Empty -> 0
+            end;
+            pair = case Some({20, 22}) of Some({a, b}) -> a + b; None -> 0 end;
+            assert(pair == result);
+            result
+        }
+    ");
+    assert_eq!(program.outcome.reply, Some(Value::I64(42)), "{:?}", program.outcome.error);
+
+    let mut shell = Session::new(Config::default()).unwrap();
+    shell.load_module("std.list").unwrap();
+    shell.submit("struct Point { x: i64 }").unwrap();
+    shell.submit("enum Event { Data(Map<atom, List<i64>>), Empty }").unwrap();
+    for source in [
+        "case Some({20, 22}) of Some({a, b}) -> a + b; None -> 0 end",
+        "case Some(Some({20, 22})) of
+            Some(Some({a, a})) -> 0;
+            Some(None) -> 0;
+            Some(Some({a, b})) -> a + b;
+            None -> 0 end",
+        "case Some(true) of Some(false) -> 0; Some(true) -> 42; None -> 0 end",
+        "result: Result<Point, String> = Ok(Point {x: 42});
+         case clone(result) of Ok(Point {x}) -> x; Err(_) -> 0 end",
+        "case {Some(42), Some(42)} of {Some(n), Some(n)} -> n; _ -> 0 end",
+        "case {Some(1), Some(2)} of {Some(n), Some(n)} -> 0; _ -> 42 end",
+        "case [Some(42), Some(42)] of [Some(n), Some(n)] -> n; _ -> 0 end",
+        "case Event::Data(#{'items' => [42, 42]}) of
+            Event::Data(#{'missing' := [a, a]}) -> 0;
+            Event::Data(#{'items' := [a, a]}) -> a;
+            _ -> 0 end",
+    ] {
+        let result = shell.submit(source).unwrap_or_else(|error| panic!("{source}: {error:?}"));
+        assert_eq!(result.outcome.reply, Some(Value::I64(42)), "{source}: {:?}", result.outcome.error);
+    }
+    for source in [
+        "case Some({1, 2}) of Some({a, a}) -> a; None -> 0 end",
+        "case Some(Some(1)) of Some(Some(n)) -> n; None -> 0 end",
+        "case Some({1, 2}) of Some({a, b}) -> a; Some({b, c}) -> b; _ -> 0 end",
+        "case Some({1, 2}) of Some({a, b}) -> a; _ -> a end",
+        "case Some(1) of Some(Point {x}) -> x; _ -> 0 end",
+        "case Event::Empty of Event::Empty(#{}) -> 1; _ -> 0 end",
+    ] {
+        assert!(shell.submit(source).is_err(), "accepted {source}");
+    }
+}
+
+#[test]
+fn pattern_assignments_join_validation_and_shell_publication() {
+    let program = run("
+        struct Point { x: i64 }
+        fn input() -> Option<{i64, i64, i64}> {
+            print(\"once\");
+            Some({20, 20, 22})
+        }
+        fn main() -> i64 {
+            x = 0;
+            Some({x, x, y}) = input();
+            {x, y} = {y, x};
+            Ok(Point {x: z}): Result<Point, String> = Ok(Point {x: x + y});
+            z
+        }
+    ");
+    assert_eq!(program.outcome.reply, Some(Value::I64(42)), "{:?}", program.outcome.error);
+    assert_eq!(program.outcome.output, b"once");
+    let fields = ["\"wide\""; 32].join(", ");
+    let large_tuple = run(&format!(
+        "fn main() -> i64 {{ {{n, _, _, _}} = {{42, {{{fields}}}, {{{fields}}}, {{{fields}}}}}; n }}"
+    ));
+    assert_eq!(large_tuple.outcome.reply, Some(Value::I64(42)));
+    for source in [
+        "fn main() { {a, a} = {1, 2}; }",
+        "fn main() { value: Option<{i64, i64}> = None(); Some({_, _}) = value; }",
+    ] {
+        assert!(run(source).outcome.error.is_some(), "{source}");
+    }
+
+    let mut shell = Session::new(Config::default()).unwrap();
+    shell.load_module("std.list").unwrap();
+    shell.submit("Some([n, n]) = Some([42, 42])").unwrap();
+    shell.submit("{a, b} = {20, 22};").unwrap();
+    for source in [
+        "Some({a, b, pending, pending}) = Some({1, 2, 3, 4})",
+        "#{ 'missing' := a, 'read' := pending } = #{'read' => 0}",
+    ] {
+        let failed = shell.submit(source).unwrap();
+        assert!(failed.outcome.error.is_some(), "{source}");
+    }
+    assert_eq!(shell.bindings().iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["n", "a", "b"]);
+    let result = shell.submit("{a, b} = {b, a}; {n, a, b}").unwrap();
+    assert_eq!(result.outcome.reply, Some(Value::Record(vec![Value::I64(42), Value::I64(22), Value::I64(20)])));
+    let result = shell.submit("case true of true -> Some({value, b}) = Some({22, 20}), value + b; false -> 0 end").unwrap();
+    assert_eq!(result.outcome.reply, Some(Value::I64(42)));
+    assert_eq!(shell.bindings().iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["n", "a", "b"]);
+}
+
+#[test]
+fn shell_retains_constants_and_user_tuple_bindings() {
+    for check_only in [false, true] {
+        let mut session = Session::new(Config { check_only, ..Config::default() }).unwrap();
+        session.submit("const ANSWER: u8 = 40 + 2;").unwrap();
+        session.submit("{value, ok} = {ANSWER, true};").unwrap();
+        assert_eq!(session.bindings().iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["value", "ok"]);
+        assert_eq!(session.definitions(), ["const ANSWER"]);
+        assert!(session.submit("ANSWER = 0;").is_err());
+        assert!(session.submit("const ANSWER: u8 = 0;").is_err());
+        let answer = session.submit("{value, ok}").unwrap();
+        assert!(answer.result_type.unwrap().is_tuple());
+        if !check_only {
+            assert_eq!(answer.outcome.reply, Some(Value::Record(vec![Value::U64(42), Value::Bool(true)])));
+        }
+    }
+}
+
+#[test]
+fn module_can_export_a_constant_and_use_structural_tuple_types() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/basic-values");
+    let result = evaluate_project(&root, "main", Options::default()).unwrap();
+    assert_eq!(result.outcome.reply, Some(Value::U64(42)));
+}
+
+#[test]
+fn actor_messages_keep_narrow_integer_and_tuple_shapes() {
+    let result = run(r#"
+        actor Worker {
+            Next(value: u16) -> {u16, bool} { {value + 1, true} }
+        }
+        fn main() -> {u16, bool} {
+            worker = spawn(Worker);
+            answer = call(worker, Worker::Next(41));
+            stop(worker, Worker);
+            answer
+        }
+    "#);
+    assert_eq!(result.outcome.reply, Some(Value::Record(vec![Value::U64(42), Value::Bool(true)])));
+    let shape = result.result_type.unwrap();
+    let value = result.outcome.reply.unwrap();
+    let carrier = ucellc_actor::nested_contract::encode_typed(&shape, &value).unwrap();
+    assert_eq!(ucellc_actor::nested_contract::decode_typed(&shape, &carrier).unwrap(), value);
+}
+
+#[test]
+fn atoms_keep_their_type_in_constants_tuples_and_case() {
+    let execution = run(r#"
+        const READY: atom = 'ready';
+        const DIFFERENT = READY != 'busy';
+        fn main() -> {atom, i64, bool} {
+            ready = 42;
+            packet: {atom, i64} = {READY, ready};
+            {tag, value} = packet;
+            answer = case tag of 'ready' -> value; 'busy' -> 0; _ -> -1 end;
+            {tag, answer, tag == 'ready' andalso tag != 'busy' andalso DIFFERENT}
+        }
+    "#);
+    assert_eq!(execution.outcome.reply, Some(Value::Record(vec![
+        Value::Atom("ready".into()), Value::I64(42), Value::Bool(true),
+    ])));
+    let execution = run("fn main() -> atom { case 'unknown' of 'ready' -> 'ready'; _ -> 'fallback' end }");
+    assert_eq!(execution.outcome.reply, Some(Value::Atom("fallback".into())));
+    for source in [
+        r#"fn main() -> String { 'ready' }"#,
+        r#"fn main() -> bool { 'ready' == "ready" }"#,
+        "fn main() -> bool { 'a' < 'b' }",
+        "fn main() -> i64 { case 1 of 'ready' -> 1; _ -> 0 end }",
+        "fn main() -> i64 { case 'ready' of 'ready' -> 1; 'ready' -> 2; _ -> 0 end }",
+        "fn main() -> i64 { case 'ready' of 'ready' -> 1 end }",
+        "fn main() -> atom { 'unterminated }",
+    ] {
+        assert!(evaluate(source, Mode::Program, Options::default()).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn shell_retains_atom_bindings_and_compares_literal_patterns() {
+    for check_only in [false, true] {
+        let mut session = Session::new(Config { check_only, ..Config::default() }).unwrap();
+        session.submit("ready = 42;").unwrap();
+        session.submit("{tag, value} = {'ready', ready};").unwrap();
+        session.submit("fn same(tag: atom) -> bool { tag == 'ready' }").unwrap();
+        let tag = session.submit("tag").unwrap();
+        assert_eq!(tag.result_type, Some(ValueShape::Atom));
+        let matched = session.submit("case tag of 'ready' -> value; _ -> -1 end").unwrap();
+        let same = session.submit("same(tag)").unwrap();
+        if !check_only {
+            assert_eq!(tag.outcome.reply, Some(Value::Atom("ready".into())));
+            assert_eq!(matched.outcome.reply, Some(Value::I64(42)));
+            assert_eq!(same.outcome.reply, Some(Value::Bool(true)));
+        }
+    }
+}
+
+#[test]
+fn actor_request_reply_keeps_atom_names_and_wire_types() {
+    let execution = run(include_str!("../../../examples/basic-values/actor-atom.cer"));
+    let value = Value::Record(vec![Value::Atom("状态".into()), Value::I64(42)]);
+    assert_eq!(execution.outcome.reply, Some(value.clone()), "{:?}", execution.outcome.error);
+    let shape = execution.result_type.unwrap();
+    let carrier = ucellc_actor::nested_contract::encode_typed(&shape, &value).unwrap();
+    assert_eq!(ucellc_actor::nested_contract::decode_typed(&shape, &carrier).unwrap(), value);
+    let text_tuple = ValueShape::tuple([ValueShape::HeapText, ValueShape::I64]);
+    assert!(ucellc_actor::nested_contract::decode_typed(&text_tuple, &carrier).is_err());
+}

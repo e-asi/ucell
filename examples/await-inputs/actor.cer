@@ -9,15 +9,15 @@ async fn load()->Vec<i64> {
 }
 
 actor Counter {
-    state { @id(1) total:i64=0 }
-    async on @id(1) Run()->i64 {
-        let count=0;
+    state { total:i64=0 }
+    async on Run()->i64 {
+        count=0;
         while await ready(count) {
             count+=1;
-            if count==2 { continue; }
+            if count==2  -> begin  continue;  end end
             state.total+=count;
         }
-        if await ready(0) { state.total+=10; }
+        if await ready(0)  -> begin  state.total+=10;  end end
         for value in await load() { state.total+=value; }
         return state.total;
     }
