@@ -2,10 +2,13 @@
 use crate::sum_layout::Value;
 use serde_json::Value as Json;
 use std::io::{self,Write};
+use ucellc_parser::value_builtins::ValueBuiltin;
 pub const MAX_BYTES:usize=512*1024;
 const MAX_DEPTH:usize=32;
 const MAX_NODES:usize=65536;
-pub fn is_builtin(name:&str)->bool{ucellc_parser::value_builtins::NAMES.contains(&name)||crate::heap_codec::is_builtin(name)}
+pub fn is_builtin(name:&str)->bool{
+ ValueBuiltin::from_name(name).is_some()||crate::heap_codec::is_builtin(name)
+}
 type Result<T>=std::result::Result<T,String>;
 struct Guard<'a>{bytes:&'a[u8],at:usize,nodes:usize}
 impl Guard<'_>{
@@ -113,78 +116,90 @@ fn config_boolean(value:&Json)->Option<bool>{match value{
 }}
 pub fn execute(name:&str,args:&[&Value])->Result<Value>{
  if crate::heap_codec::is_builtin(name){return crate::heap_codec::execute(name,args);}
- match(name,args){
-  ("std::text::encode_utf8",[value])=>Ok(Value::Bytes(text(value)?.as_bytes().to_vec())),
-  ("std::text::decode_utf8",[value])=>Ok(success(std::str::from_utf8(bytes(value)?).map(|value|Value::Text(value.into())).map_err(|_|"invalid UTF-8 byte sequence".into()))),
-  ("std::binary::hex_encode",[value])=>{let bytes=bytes(value)?;if bytes.len()>MAX_BYTES/2{return Err("hex output exceeds 512KiB".into());}let mut out=String::with_capacity(bytes.len()*2);for byte in bytes{use std::fmt::Write;write!(out,"{byte:02x}").unwrap();}Ok(Value::Text(out))},
-  ("std::binary::hex_decode",[value])=>{let text=text(value)?;let result=(||{if text.len()%2!=0{return Err("hex needs an even byte count".into());}let mut out=vec![];for pair in text.as_bytes().chunks_exact(2){let pair=std::str::from_utf8(pair).map_err(|_|"invalid hex")?;out.push(u8::from_str_radix(pair,16).map_err(|_|"invalid hex")?);}Ok(Value::Bytes(out))})();Ok(success(result))},
-  ("std::binary::concat",[left,right])=>{
+ let builtin=ValueBuiltin::from_name(name).ok_or("unknown value intrinsic or incompatible arguments")?;
+ execute_builtin(builtin,args)
+}
+pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
+ match(builtin,args){
+  (ValueBuiltin::TextEncodeUtf8,[value])=>Ok(Value::Bytes(text(value)?.as_bytes().to_vec())),
+  (ValueBuiltin::TextDecodeUtf8,[value])=>Ok(success(std::str::from_utf8(bytes(value)?).map(|value|Value::Text(value.into())).map_err(|_|"invalid UTF-8 byte sequence".into()))),
+  (ValueBuiltin::BinaryHexEncode,[value])=>{let bytes=bytes(value)?;if bytes.len()>MAX_BYTES/2{return Err("hex output exceeds 512KiB".into());}let mut out=String::with_capacity(bytes.len()*2);for byte in bytes{use std::fmt::Write;write!(out,"{byte:02x}").unwrap();}Ok(Value::Text(out))},
+  (ValueBuiltin::BinaryHexDecode,[value])=>{let text=text(value)?;let result=(||{if text.len()%2!=0{return Err("hex needs an even byte count".into());}let mut out=vec![];for pair in text.as_bytes().chunks_exact(2){let pair=std::str::from_utf8(pair).map_err(|_|"invalid hex")?;out.push(u8::from_str_radix(pair,16).map_err(|_|"invalid hex")?);}Ok(Value::Bytes(out))})();Ok(success(result))},
+  (ValueBuiltin::BinaryConcat,[left,right])=>{
    let left=bytes(left)?;let right=bytes(right)?;
    let size=left.len().checked_add(right.len()).ok_or("concatenated binary overflows")?;
    if size>MAX_BYTES{return Err("concatenated binary exceeds 512KiB".into());}
    let mut out=Vec::with_capacity(size);out.extend_from_slice(left);out.extend_from_slice(right);
    Ok(success(Ok(Value::Bytes(out))))},
-  ("std::json::parse",[value])=>Ok(success(parse(text(value)?).and_then(json))),
-  ("std::json::stringify",[value])=>Ok(Value::Text(encode(&document(value)?)?)),
-  ("std::json::null",[])=>json(Json::Null),
-  ("std::json::boolean",[Value::Bool(value)])=>json(Json::Bool(*value)),
-  ("std::json::integer",[Value::I64(value)])=>json(Json::Number((*value).into())),
-  ("std::json::unsigned",[Value::U64(value)])=>json(Json::Number((*value).into())),
-  ("std::json::string",[value])=>json(Json::String(text(value)?.into())),
-  ("std::json::array",[Value::Vector{elements,..}])=>{if elements.len()>MAX_NODES{return Err("JSON node limit".into());}json(Json::Array(elements.iter().map(document).collect::<Result<_>>()?))},
-  ("std::json::object",[Value::Map(entries)])=>{let mut out=serde_json::Map::new();for(key,value)in entries{let key=text(key)?;if out.insert(key.into(),document(value)?).is_some(){return Err("duplicate JSON object key".into());}}json(Json::Object(out))},
-  ("std::json::get",[value,key])=>{let value=document(value)?;Ok(some(value.get(text(key)?).cloned().map(json).transpose()?))},
-  ("std::json::at",[value,Value::U64(index)])=>{let value=document(value)?;let found=usize::try_from(*index).ok().and_then(|index|value.get(index)).cloned();Ok(some(found.map(json).transpose()?))},
-  ("std::json::as_string",[value])=>Ok(some(document(value)?.as_str().map(|text|Value::Text(text.into())))),
-  ("std::json::as_i64",[value])=>Ok(some(document(value)?.as_i64().map(Value::I64))),
-  ("std::json::as_u64",[value])=>Ok(some(document(value)?.as_u64().map(Value::U64))),
-  ("std::json::as_bool",[value])=>Ok(some(document(value)?.as_bool().map(Value::Bool))),
-  ("std::json::is_null",[value])=>Ok(Value::Bool(document(value)?.is_null())),
-  ("std::json::len",[value])=>{let value=document(value)?;Ok(some(match value{Json::Array(values)=>Some(Value::U64(values.len() as u64)),Json::Object(values)=>Some(Value::U64(values.len() as u64)),_=>None}))},
-  ("std::config::parse",[value])=>Ok(success(parse_config(text(value)?).and_then(json))),
-  ("std::config::merge",[base,overlay])=>{let base=document(base)?;let overlay=document(overlay)?;Ok(success(merge_config(&base,&overlay,0).and_then(json)))},
-  ("std::config::get",[value,path])=>{let value=document(value)?;let found=config_get(&value,text(path)?).cloned();Ok(some(found.map(json).transpose()?))},
-  ("std::config::string",[value,path,default])=>{let value=document(value)?;let fallback=text(default)?.to_owned();let found=config_get(&value,text(path)?);Ok(Value::Text(match found{Some(Json::String(text))=>text.clone(),Some(Json::Number(number))=>number.to_string(),Some(Json::Bool(flag))=>flag.to_string(),_=>fallback}))},
-  ("std::config::integer",[value,path,Value::I64(fallback)])=>{let value=document(value)?;let path=text(path)?;
+  (ValueBuiltin::JsonParse,[value])=>Ok(success(parse(text(value)?).and_then(json))),
+  (ValueBuiltin::JsonStringify,[value])=>Ok(Value::Text(encode(&document(value)?)?)),
+  (ValueBuiltin::JsonNull,[])=>json(Json::Null),
+  (ValueBuiltin::JsonBoolean,[Value::Bool(value)])=>json(Json::Bool(*value)),
+  (ValueBuiltin::JsonInteger,[Value::I64(value)])=>json(Json::Number((*value).into())),
+  (ValueBuiltin::JsonUnsigned,[Value::U64(value)])=>json(Json::Number((*value).into())),
+  (ValueBuiltin::JsonString,[value])=>json(Json::String(text(value)?.into())),
+  (ValueBuiltin::JsonArray,[Value::Vector{elements,..}])=>{if elements.len()>MAX_NODES{return Err("JSON node limit".into());}json(Json::Array(elements.iter().map(document).collect::<Result<_>>()?))},
+  (ValueBuiltin::JsonObject,[Value::Map(entries)])=>{let mut out=serde_json::Map::new();for(key,value)in entries{let key=text(key)?;if out.insert(key.into(),document(value)?).is_some(){return Err("duplicate JSON object key".into());}}json(Json::Object(out))},
+  (ValueBuiltin::JsonGet,[value,key])=>{let value=document(value)?;Ok(some(value.get(text(key)?).cloned().map(json).transpose()?))},
+  (ValueBuiltin::JsonAt,[value,Value::U64(index)])=>{let value=document(value)?;let found=usize::try_from(*index).ok().and_then(|index|value.get(index)).cloned();Ok(some(found.map(json).transpose()?))},
+  (ValueBuiltin::JsonAsString,[value])=>Ok(some(document(value)?.as_str().map(|text|Value::Text(text.into())))),
+  (ValueBuiltin::JsonAsI64,[value])=>Ok(some(document(value)?.as_i64().map(Value::I64))),
+  (ValueBuiltin::JsonAsU64,[value])=>Ok(some(document(value)?.as_u64().map(Value::U64))),
+  (ValueBuiltin::JsonAsBool,[value])=>Ok(some(document(value)?.as_bool().map(Value::Bool))),
+  (ValueBuiltin::JsonIsNull,[value])=>Ok(Value::Bool(document(value)?.is_null())),
+  (ValueBuiltin::JsonLen,[value])=>{let value=document(value)?;Ok(some(match value{Json::Array(values)=>Some(Value::U64(values.len() as u64)),Json::Object(values)=>Some(Value::U64(values.len() as u64)),_=>None}))},
+  (ValueBuiltin::ConfigParse,[value])=>Ok(success(parse_config(text(value)?).and_then(json))),
+  (ValueBuiltin::ConfigMerge,[base,overlay])=>{let base=document(base)?;let overlay=document(overlay)?;Ok(success(merge_config(&base,&overlay,0).and_then(json)))},
+  (ValueBuiltin::ConfigGet,[value,path])=>{let value=document(value)?;let found=config_get(&value,text(path)?).cloned();Ok(some(found.map(json).transpose()?))},
+  (ValueBuiltin::ConfigString,[value,path,default])=>{let value=document(value)?;let fallback=text(default)?.to_owned();let found=config_get(&value,text(path)?);Ok(Value::Text(match found{Some(Json::String(text))=>text.clone(),Some(Json::Number(number))=>number.to_string(),Some(Json::Bool(flag))=>flag.to_string(),_=>fallback}))},
+  (ValueBuiltin::ConfigInteger,[value,path,Value::I64(fallback)])=>{let value=document(value)?;let path=text(path)?;
    let result=match config_get(&value,path){None=>Ok(*fallback),Some(found)=>config_integer(found).ok_or_else(||format!("configuration '{path}' is not a valid i64"))};
    Ok(success(result.map(Value::I64)))},
-  ("std::config::boolean",[value,path,Value::Bool(fallback)])=>{let value=document(value)?;let path=text(path)?;
+  (ValueBuiltin::ConfigBoolean,[value,path,Value::Bool(fallback)])=>{let value=document(value)?;let path=text(path)?;
    let result=match config_get(&value,path){None=>Ok(*fallback),Some(found)=>config_boolean(found).ok_or_else(||format!("configuration '{path}' is not a valid bool"))};
    Ok(success(result.map(Value::Bool)))},
-  ("std::config::required",[value,path])=>{let value=document(value)?;let path=text(path)?;
+  (ValueBuiltin::ConfigRequired,[value,path])=>{let value=document(value)?;let path=text(path)?;
    let result=match config_get(&value,path){
     Some(Json::String(text))=>Ok(Value::Text(text.clone())),
     Some(_)=>Err(format!("configuration '{path}' is not a string")),
     None=>Err(format!("missing required configuration '{path}'")),
    };
    Ok(success(result))},
-  ("std::config::keys",[value])=>{
+  (ValueBuiltin::ConfigKeys,[value])=>{
    let Json::Object(entries)=document(value)? else{return Err("configuration keys need an object".into());};
    if entries.len()>MAX_CONFIG_KEYS{return Err("configuration exceeds 4096 keys".into());}
    Ok(success(Ok(Value::Vector{elements:entries.keys().map(|key|Value::Text(key.clone())).collect(),capacity:entries.len()})))},
-  ("std::config::set",[value,path,replacement])=>{
+  (ValueBuiltin::ConfigSet,[value,path,replacement])=>{
    let Json::Object(mut entries)=document(value)? else{return Err("configuration set needs an object".into());};
    let path=text(path)?;
    if !config_name(path){return Err(format!("invalid configuration key '{path}'"));}
    if entries.len()>=MAX_CONFIG_KEYS&&!entries.contains_key(path){return Err("configuration exceeds 4096 keys".into());}
    entries.insert(path.into(),Json::String(text(replacement)?.into()));
    Ok(success(json(Json::Object(entries))))},
-  ("std::http::parse_head",[value])=>Ok(success(crate::http::parse_head(bytes(value)?).and_then(json))),
-  ("std::http::parse_request",[value])=>Ok(success(crate::http::parse_request(bytes(value)?).and_then(json))),
-  ("std::http::parse_response_head",[value])=>Ok(success(crate::http::parse_response_head(bytes(value)?).and_then(json))),
-  ("std::http::parse_response",[value])=>Ok(success(crate::http::parse_response(bytes(value)?).and_then(json))),
-  ("std::http::build_response",[Value::U64(status),headers,body])=>{
+  (ValueBuiltin::HttpParseHead,[value])=>Ok(success(crate::http::parse_head(bytes(value)?).and_then(json))),
+  (ValueBuiltin::HttpParseRequest,[value])=>Ok(success(crate::http::parse_request(bytes(value)?).and_then(json))),
+  (ValueBuiltin::HttpParseResponseHead,[value])=>Ok(success(crate::http::parse_response_head(bytes(value)?).and_then(json))),
+  (ValueBuiltin::HttpParseResponse,[value])=>Ok(success(crate::http::parse_response(bytes(value)?).and_then(json))),
+  (ValueBuiltin::HttpBuildResponse,[Value::U64(status),headers,body])=>{
    let raw=crate::http::build_response(*status,&document(headers)?,bytes(body)?);
    Ok(success(raw.map(Value::Bytes)))},
-  ("std::http::header",[value,name])=>{let value=document(value)?;Ok(some(crate::http::header(&value,text(name)?).map(Value::Text)))},
-  ("std::http::chunk_size",[value])=>Ok(success(crate::http::chunk_size(bytes(value)?).map(Value::U64))),
-  ("std::http::decode_chunked",[value,Value::U64(max)])=>Ok(success(crate::http::decode_chunked(bytes(value)?,*max).map(Value::Bytes))),
+  (ValueBuiltin::HttpHeader,[value,name])=>{let value=document(value)?;Ok(some(crate::http::header(&value,text(name)?).map(Value::Text)))},
+  (ValueBuiltin::HttpChunkSize,[value])=>Ok(success(crate::http::chunk_size(bytes(value)?).map(Value::U64))),
+  (ValueBuiltin::HttpDecodeChunked,[value,Value::U64(max)])=>Ok(success(crate::http::decode_chunked(bytes(value)?,*max).map(Value::Bytes))),
   _=>Err("unknown value intrinsic or incompatible arguments".into()),
  }
 }
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]
+ fn dispatch_table_tracks_native_numbers(){
+  for (index,name) in ucellc_parser::value_builtins::NAMES.iter().enumerate(){
+   assert_eq!(ValueBuiltin::from_name(name).unwrap() as usize,index);
+  }
+  assert_eq!(ValueBuiltin::JsonIsNull as u32,20);
+  assert_eq!(ValueBuiltin::HttpHeader as u32,38);
+ }
  #[test]
  fn service_codec_json_rejects_ambiguity_and_preserves_exact_numbers(){
   let number="123456789012345678901234567890.01234567890123456789";let parsed=parse(&format!("{{\"number\":{number},\"unicode\":\"\\uD83D\\uDE00\"}}")).unwrap();assert!(encode(&parsed).unwrap().contains(number));assert_eq!(parsed["unicode"].as_str(),Some("😀"));

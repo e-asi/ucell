@@ -450,6 +450,15 @@ impl Json{
      self.raw(",\"value\":")?;self.value(value,entry_value)?;self.raw("}")?;
     }self.raw("]")
    },
+   // An `Owned<T>` handle is process-local. Render its logical payload by
+   // walking the live value tree instead of leaking the raw integer.
+   (ValueShape::Struct{name,..},Value::Record(values))
+    if name.starts_with(ucellc_mir::owned_boundary::CARRIER_PREFIX)
+    && matches!(values.as_slice(),[Value::U64(_)])=>{
+    let [Value::U64(handle)]=values.as_slice() else{return Err(());};
+    let (payload,logical)=ucellc_mir::owned_boundary::logical_cell(*handle).map_err(|_|())?;
+    self.raw("{\"Owned\":")?;self.value(&payload,&logical)?;self.raw("}")
+   },
    (ValueShape::Struct{name,..},Value::Record(values)) if ucellc_actor::local_actor::reference_info(name).is_some()=>{
     let (kind,actor)=ucellc_actor::local_actor::reference_info(name).unwrap();
     if kind=="Ref"{

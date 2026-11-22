@@ -110,6 +110,12 @@ fn append_u32(output:&mut Vec<u8>,n:usize)->Result<(),Fault>{
 // Message codecs intentionally normalize Vec capacity. An exact paused frame
 // also preserves this observable logical property in a bounded sidecar;
 // actual Rust buffer capacity and native pointers are never serialized.
+/// A checkpoint register file needs the portable format when any register is
+/// heap-backed *or* holds an `Owned<T>` carrier: its u64 is a process-local
+/// handle that must be frozen, not persisted as a native integer.
+fn portable_registers(kinds:&[ucellc_mir::sum_layout::ValueShape])->bool{
+ kinds.iter().any(|shape|shape.contains_heap()||ucellc_mir::owned_boundary::contains_carrier(shape))
+}
 fn encode_capacities(value:&Value,bytes:&mut Vec<u8>,depth:usize)->Result<(),Fault>{
  if depth>32{return Err(invalid("frame capacity nesting exceeds 32"));}
  match value{
@@ -221,7 +227,7 @@ impl Machine{
    return Err(invalid("parked helper call-stack serialization is not yet supported"));
   }
   validate_cursor(&self.function,self.cursor)?;
-  let owned=self.function.kinds.iter().any(|shape|shape.contains_heap());
+  let owned=portable_registers(&self.function.kinds);
   let mut body=Vec::new();
   encode_code(&mut body,&self.code);
   body.extend_from_slice(&fingerprint(&self.function));
@@ -261,7 +267,13 @@ impl Machine{
   code:Arc<CodeImage>,function:Arc<Function>,
   signatures:&HashMap<String,Signature>,packet:&[u8]
  )->Result<Self,Fault>{
-  let owned=function.kinds.iter().any(|shape|shape.contains_heap());
+  let owned=portable_registers(&function.kinds);
+  // `UCELMC01` frames store inline registers, which for a carrier means a
+  // bare process-local handle. They cannot be revived: report the format
+  // change instead of letting `open` call it a corrupt `UCELMC02` packet.
+  if owned&&packet.get(..8)==Some(&MIR_MAGIC[..]){
+   return Err(invalid(ucellc_mir::owned_boundary::LEGACY_CARRIER_MESSAGE));
+  }
   let mut reader=Reader::new(open(if owned{MIR_OWNED_MAGIC}else{MIR_MAGIC},packet)?);
   verify_code(&mut reader,&code)?;
   if reader.take(32)?!=fingerprint(&function){
@@ -400,8 +412,40 @@ mod tests{
  use ucellc_parser::parse;
  use ucellc_mir::nested;
  use ucellc_mir::sum_layout::Value;
+ #[test]
+ fn owned_carrier_registers_force_the_portable_frame(){
+  let carrier=ucellc_mir::sum_layout::ValueShape::Struct{
+   name:"__ucell_owned_test".into(),
+   fields:vec![("__ucell_heap_bytes".into(),ucellc_mir::sum_layout::ValueShape::U64)],
+  };
+  // A carrier has no heap child, so the old `contains_heap()` check would
+  // have persisted the raw process-local handle in an inline frame.
+  assert!(!carrier.contains_heap());
+  assert!(portable_registers(&[ucellc_mir::sum_layout::ValueShape::U64,carrier]));
+  assert!(!portable_registers(&[
+   ucellc_mir::sum_layout::ValueShape::U64,ucellc_mir::sum_layout::ValueShape::Bool]));
+ }
  fn code()->Arc<CodeImage>{
   Arc::new(CodeImage::new(4,[31u8;32],1,()))
+ }
+ /// A pre-freeze frame used `UCELMC01` with inline registers, which persisted
+ /// bare cell handles. It must be identified as an obsolete format instead of
+ /// looking like a corrupt modern `UCELMC02` packet.
+ #[test]
+ fn legacy_owned_checkpoint_magic_is_identified_and_refused(){
+  let (base,sigs)=function();
+  let mut owned=(*base).clone();
+  owned.kinds.push(ucellc_mir::sum_layout::ValueShape::Struct{
+   name:"__ucell_owned_legacy".into(),
+   fields:vec![("__ucell_heap_bytes".into(),ucellc_mir::sum_layout::ValueShape::U64)],
+  });
+  assert!(portable_registers(&owned.kinds));
+  let packet=seal(MIR_MAGIC,b"legacy-inline-registers").unwrap();
+  let error=match Machine::restore(code(),Arc::new(owned),&sigs,&packet){
+   Ok(_)=>panic!("legacy checkpoint was accepted"),
+   Err(error)=>error,
+  };
+  assert!(format!("{error:?}").contains("legacy Owned"),"{error:?}");
  }
  fn function()->(Arc<Function>,HashMap<String,Signature>){
   let source="fn inc(count:u64)->u64{\

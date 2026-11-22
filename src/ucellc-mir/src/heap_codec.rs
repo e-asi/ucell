@@ -2,18 +2,33 @@
 //! value blob; child Heap nodes remain bytes, keeping host stacks bounded.
 use crate::{
     nested::Signature,
+    owned_boundary,
     sum_layout::{Value as V, ValueShape as S},
     value_wire,
 };
 use serde_json::{Value as J, json};
+use std::sync::{Arc, Mutex, OnceLock};
 const PACK: &str = "__ucell_heap_wire_pack_";
 const UNPACK: &str = "__ucell_heap_wire_unpack_";
 const MATCH: &str = "__ucell_heap_wire_match_";
-#[derive(Clone, Copy)]
-enum Operation { Pack, Unpack, Match }
+const OWNED_PACK: &str = "__ucell_owned_pack_";
+const OWNED_UNPACK: &str = "__ucell_owned_unpack_";
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation { Pack, Unpack, Match, OwnedPack, OwnedUnpack }
 pub const MAX_SCHEMA: usize = 16 * 1024;
 pub fn is_builtin(name: &str) -> bool {
     name.starts_with(PACK) || name.starts_with(UNPACK) || name.starts_with(MATCH)
+        || name.starts_with(OWNED_PACK) || name.starts_with(OWNED_UNPACK)
+}
+pub fn is_owned(name: &str) -> bool {
+    name.starts_with(OWNED_PACK) || name.starts_with(OWNED_UNPACK)
+}
+pub fn owned_name(shape: &S, unpack: bool) -> Result<String, String> {
+    encoded_name(if unpack { OWNED_UNPACK } else { OWNED_PACK }, &encode(shape))
+}
+impl Operation {
+    fn owned(self) -> bool { matches!(self, Self::OwnedPack | Self::OwnedUnpack) }
+    fn unpack(self) -> bool { matches!(self, Self::Unpack | Self::OwnedUnpack) }
 }
 fn encode(s: &S) -> J {
     match s {
@@ -167,7 +182,7 @@ fn encoded_name(prefix: &str, schema: &J) -> Result<String, String> {
         prefix,
         bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
     );
-    parts(&name)?;
+    Prepared::new(&name)?;
     Ok(name)
 }
 fn parts(name: &str) -> Result<(Operation, S, Vec<String>), String> {
@@ -177,6 +192,10 @@ fn parts(name: &str) -> Result<(Operation, S, Vec<String>), String> {
         (Operation::Unpack, s)
     } else if let Some(s) = name.strip_prefix(MATCH) {
         (Operation::Match, s)
+    } else if let Some(s) = name.strip_prefix(OWNED_PACK) {
+        (Operation::OwnedPack, s)
+    } else if let Some(s) = name.strip_prefix(OWNED_UNPACK) {
+        (Operation::OwnedUnpack, s)
     } else {
         return Err("unknown heap intrinsic".into());
     };
@@ -208,47 +227,239 @@ fn parts(name: &str) -> Result<(Operation, S, Vec<String>), String> {
         (schema, lists)
     } else { (&json, Vec::new()) };
     let shape = decode(schema, 0, &mut 4096)?;
-    shape.layout().map_err(|e| e.0)?;
-    value_wire::descriptor(&shape).map_err(|e| e.0)?;
     Ok((operation, shape, lists))
 }
-pub fn signature(name: &str) -> Option<Signature> {
-    let (operation, s, _) = parts(name).ok()?;
-    if matches!(operation, Operation::Match) {
-        return Some(Signature { parameters: vec![s.clone(), s], result: Some(S::Bool) });
+/// Process-local cells for `Owned<T>`. A handle is an index+1 into this table;
+/// the payload is stored as a logical value tree, so a link copies a fixed-size
+/// handle instead of re-encoding its prefix. Each cell carries the descriptor
+/// digest of its payload shape: a handle minted for `Owned<Text>` must never
+/// be readable through the `Owned<u64>` unpack intrinsic. Values arriving
+/// from a boundary (wire decode, checkpoint restore, FFI) do not pass the
+/// static type checker, so this tag is the only thing standing between a
+/// mismatched handle and a value of the wrong shape.
+/// Stage 0: linear ownership, no COW, no cross-boundary freezing.
+/// Each cell also keeps the payload shape, not just its digest: a boundary
+/// freeze only sees a carrier (`Struct{name, U64}`) and a handle, so the shape
+/// stored here is what makes a portable, self-describing frozen value possible
+/// without a compiler-side carrier-name registry.
+/// Payload shapes are immutable and keyed by their descriptor digest. Sharing
+/// them keeps `own_new` O(1): cloning a recursive `ValueShape` tree on every
+/// allocation regressed the interpreter path by ~9%.
+fn shape_cache() -> &'static Mutex<std::collections::HashMap<[u8; 16], Arc<S>>> {
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<[u8; 16], Arc<S>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+/// Cell handles occupy their own u64 namespace. The in-process JIT emits
+/// `ptrtoint` of a malloc'd arena block as its handle; user-mode pointers have
+/// bit 63 clear, so setting that bit on cell handles makes the two namespaces
+/// provably disjoint. A boundary that receives an arena-shaped integer now
+/// fails loudly instead of silently treating it as a stale index (which let a
+/// JIT handle reach freeze/print/checkpoint and later crash in `inttoptr`).
+/// The JIT hot path never reads this bit and is therefore untouched.
+pub(crate) const CELL_HANDLE_TAG: u64 = 1 << 63;
+struct OwnedCell { shape: Arc<S>, digest: [u8; 16], value: V }
+fn owned_cells() -> &'static Mutex<Vec<OwnedCell>> {
+    static CELLS: OnceLock<Mutex<Vec<OwnedCell>>> = OnceLock::new();
+    CELLS.get_or_init(|| Mutex::new(Vec::new()))
+}
+fn cell_index(handle: u64) -> Result<usize, String> {
+    if handle & CELL_HANDLE_TAG == 0 {
+        return Err("owned handle is not a local cell handle".into());
     }
-    let unpack = matches!(operation, Operation::Unpack);
-    Some(Signature {
-        parameters: vec![if unpack { S::Binary } else { s.clone() }],
-        result: Some(S::Result(
-            Box::new(if unpack { s } else { S::Binary }),
-            Box::new(S::HeapText),
-        )),
-    })
+    let index = (handle & !CELL_HANDLE_TAG).checked_sub(1).ok_or("null owned handle")?;
+    usize::try_from(index).map_err(|_| "owned handle out of range".to_string())
+}
+/// Local execution path (`own_new`): mint a handle for a logical value.
+pub(crate) fn owned_alloc(shape: &S, digest: &[u8; 16], value: &V) -> Result<u64, String> {
+    let shared = match shape_cache().lock() {
+        Ok(mut cache) => cache.entry(*digest).or_insert_with(|| Arc::new(shape.clone())).clone(),
+        Err(_) => Arc::new(shape.clone()),
+    };
+    let mut cells = owned_cells().lock().map_err(|_| "owned cell table poisoned".to_string())?;
+    let index = u64::try_from(cells.len()).map_err(|_| "owned cell table overflow".to_string())?;
+    let handle = index.checked_add(1).ok_or("owned cell table overflow")?;
+    if handle >= CELL_HANDLE_TAG { return Err("owned cell table overflow".into()); }
+    cells.push(OwnedCell { shape: shared, digest: *digest, value: value.clone() });
+    Ok(CELL_HANDLE_TAG | handle)
+}
+/// Boundary path (freeze): read a cell without consuming it. Freezing is a
+/// snapshot, so both the original handle and its clones stay valid.
+pub(crate) fn owned_cell(handle: u64) -> Result<(Arc<S>, [u8; 16], V), String> {
+    let cells = owned_cells().lock().map_err(|_| "owned cell table poisoned".to_string())?;
+    let cell = cells.get(cell_index(handle)?).ok_or_else(|| "owned handle is stale".to_string())?;
+    Ok((Arc::clone(&cell.shape), cell.digest, cell.value.clone()))
+}
+/// Inverse of `owned_name`: recover the payload shape from a frozen container.
+pub(crate) fn owned_shape_from_name(name: &str) -> Result<S, String> {
+    let (operation, shape, _) = parts(name)?;
+    if !matches!(operation, Operation::OwnedPack) { return Err("frozen carrier has no pack shape".into()); }
+    Ok(shape)
+}
+fn owned_execute(unpack: bool, shape: &S, digest: &[u8; 16], value: &V) -> Result<V, String> {
+    if unpack {
+        let V::U64(handle) = value else { return Err("owned handle must be u64".into()); };
+        let cells = owned_cells().lock().map_err(|_| "owned cell table poisoned".to_string())?;
+        let cell = cells.get(cell_index(*handle)?).ok_or_else(|| "owned handle is stale".to_string())?;
+        if &cell.digest != digest { return Err("owned handle shape mismatch".into()); }
+        return Ok(cell.value.clone());
+    }
+    Ok(V::U64(owned_alloc(shape, digest, value)?))
+}
+/// Resolved operation and exact logical descriptor, prepared before executing
+/// the intrinsic. Keep it with the program or reuse it within an ABI call.
+pub struct Prepared {
+    operation: Operation,
+    shape: S,
+    digest: [u8; 16],
+    /// A `Heap<Owned<U>>` payload is encoded straight into bytes by
+    /// `encode_digested`, which bypasses `value_wire::encode` and would leak a
+    /// process-local cell handle into a portable node. When the payload itself
+    /// contains a carrier, freeze it into the self-describing wire shape and
+    /// key the node by *that* shape's identity instead. `None` is the ordinary
+    /// data-only case and keeps the encoded bytes bit-identical to before.
+    wire: Option<(S, [u8; 16])>,
+    lists: Vec<String>,
+    signature: Signature,
+}
+
+impl Prepared {
+    pub fn new(name: &str) -> Result<Self, String> {
+        let (operation, shape, lists) = parts(name)?;
+        let digest = value_wire::descriptor_digest(
+            value_wire::descriptor(&shape).map_err(|error| error.0)?.as_bytes(),
+        );
+        // Only Heap pack/unpack can embed a carrier in a portable byte node.
+        // Owned intrinsics stay entirely process-local; Match compares logical
+        // values in place and is a separate (C3) contract.
+        let wire = if matches!(operation, Operation::Pack | Operation::Unpack)
+            && owned_boundary::contains_carrier(&shape)
+        {
+            let wire_shape = owned_boundary::wire_shape(&shape);
+            let wire_digest = value_wire::descriptor_digest(
+                value_wire::descriptor(&wire_shape).map_err(|error| error.0)?.as_bytes(),
+            );
+            Some((wire_shape, wire_digest))
+        } else {
+            None
+        };
+        let (parameters, result) = match operation {
+            Operation::Match => (vec![shape.clone(), shape.clone()], S::Bool),
+            Operation::Pack =>
+                (vec![shape.clone()], S::Result(Box::new(S::Binary), Box::new(S::HeapText))),
+            Operation::Unpack =>
+                (vec![S::Binary], S::Result(Box::new(shape.clone()), Box::new(S::HeapText))),
+            Operation::OwnedPack =>
+                (vec![shape.clone()], S::Result(Box::new(S::U64), Box::new(S::HeapText))),
+            Operation::OwnedUnpack =>
+                (vec![S::U64], S::Result(Box::new(shape.clone()), Box::new(S::HeapText))),
+        };
+        Ok(Self { operation, shape, digest, wire, lists, signature: Signature { parameters, result: Some(result) } })
+    }
+
+    pub fn signature(&self) -> &Signature { &self.signature }
+
+    /// Metadata for the native lazy-serialization fast path. The wire format
+    /// and the ordinary ABI are untouched; these are read-only views of what
+    /// `parts` already resolved at prepare time.
+    pub fn operation_code(&self) -> u8 {
+        match &self.operation {
+            Operation::Pack => 0,
+            Operation::Unpack => 1,
+            Operation::Match => 2,
+            Operation::OwnedPack => 3,
+            Operation::OwnedUnpack => 4,
+        }
+    }
+    pub fn shape(&self) -> &S { &self.shape }
+    pub fn digest(&self) -> &[u8; 16] { &self.digest }
+    pub fn result_shape(&self) -> Option<&S> { self.signature.result.as_ref() }
+
+    pub fn execute(&self, args: &[&V]) -> Result<V, String> {
+        if self.operation.owned() {
+            let [value] = args else { return Err("owned intrinsic expects one value".into()); };
+            return Ok(match owned_execute(self.operation.unpack(), &self.shape, &self.digest, value) {
+                Ok(value) => V::Ok(Box::new(value)),
+                Err(error) => V::Err(Box::new(V::Text(error))),
+            });
+        }
+        if matches!(self.operation, Operation::Match) {
+            let [left, right] = args else { return Err("pattern match expects two values".into()); };
+            return value_wire::pattern_equal(&self.shape, left, right, &self.lists).map(V::Bool).map_err(|error| error.0);
+        }
+        let [value] = args else { return Err("heap intrinsic expects one value".into()); };
+        let result = if matches!(self.operation, Operation::Unpack) {
+            match value {
+                V::Bytes(bytes) => match &self.wire {
+                    Some((wire_shape, wire_digest)) => {
+                        // A pre-freeze Heap node used the logical descriptor
+                        // and stored the bare handle. It is not recoverable.
+                        if owned_boundary::legacy_carrier_bytes(&self.shape, bytes) {
+                            return Err(owned_boundary::LEGACY_CARRIER_MESSAGE.into());
+                        }
+                        let frozen = value_wire::decode_digested(wire_shape, wire_digest, bytes)
+                            .map_err(|error| error.0)?;
+                        owned_boundary::thaw(&self.shape, &frozen)
+                    }
+                    None => value_wire::decode_digested(&self.shape, &self.digest, bytes)
+                        .map_err(|error| error.0),
+                },
+                _ => Err("heap node must contain bytes".into()),
+            }
+        } else {
+            match &self.wire {
+                Some((_, wire_digest)) => {
+                    let (frozen_shape, frozen_value) = owned_boundary::freeze(&self.shape, value)?;
+                    value_wire::encode_digested(&frozen_shape, wire_digest, &frozen_value)
+                        .map(V::Bytes).map_err(|error| error.0)
+                }
+                None => value_wire::encode_digested(&self.shape, &self.digest, value)
+                    .map(V::Bytes).map_err(|error| error.0),
+            }
+        };
+        Ok(match result {
+            Ok(value) => V::Ok(Box::new(value)),
+            Err(error) => V::Err(Box::new(V::Text(error))),
+        })
+    }
+}
+
+pub fn signature(name: &str) -> Option<Signature> {
+    Prepared::new(name).ok().map(|prepared| prepared.signature)
+}
+/// Resolving a name is several microseconds of hex, JSON and schema work, so a
+/// single shape must never pay it twice. Callers that already cache within one
+/// invocation (the meter) can take it from here on a miss; callers without an
+/// invocation scope (a bare AOT entry point, the plain interpreter) rely on it
+/// entirely.
+const CACHE_LIMIT: usize = 32;
+type CodecCache = Mutex<Vec<(Arc<str>, Arc<Prepared>)>>;
+fn cache() -> &'static CodecCache {
+    static CACHE: OnceLock<CodecCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+pub fn prepared(name: &str) -> Result<Arc<Prepared>, String> {
+    if let Ok(mut entries) = cache().lock() {
+        if let Some(index) = entries.iter().position(|(existing, _)| &**existing == name) {
+            let hit = Arc::clone(&entries[index].1);
+            // Keep the hot shapes at the back so eviction drops the coldest.
+            if index + 1 != entries.len() {
+                let entry = entries.remove(index);
+                entries.push(entry);
+            }
+            return Ok(hit);
+        }
+    }
+    let built = Arc::new(Prepared::new(name)?);
+    if let Ok(mut entries) = cache().lock() {
+        if entries.len() == CACHE_LIMIT {
+            entries.remove(0);
+        }
+        entries.push((Arc::from(name), Arc::clone(&built)));
+    }
+    Ok(built)
 }
 pub fn execute(name: &str, args: &[&V]) -> Result<V, String> {
-    let (operation, shape, lists) = parts(name)?;
-    if matches!(operation, Operation::Match) {
-        let [left, right] = args else { return Err("pattern match expects two values".into()); };
-        return value_wire::pattern_equal(&shape, left, right, &lists).map(V::Bool).map_err(|error| error.0);
-    }
-    let [value] = args else {
-        return Err("heap intrinsic expects one value".into());
-    };
-    let result = if matches!(operation, Operation::Unpack) {
-        match value {
-            V::Bytes(bytes) => value_wire::decode(&shape, bytes).map_err(|e| e.0),
-            _ => Err("heap node must contain bytes".into()),
-        }
-    } else {
-        value_wire::encode(&shape, value)
-            .map(V::Bytes)
-            .map_err(|e| e.0)
-    };
-    Ok(match result {
-        Ok(value) => V::Ok(Box::new(value)),
-        Err(error) => V::Err(Box::new(V::Text(error))),
-    })
+    Prepared::new(name)?.execute(args)
 }
 #[cfg(test)]
 mod tests {
@@ -317,5 +528,46 @@ mod tests {
         assert!(name(&hidden, false).is_err());
         let callback=S::Enum{name:"__ucell_callable_fixture".into(),variants:vec![("target".into(),None)]};
         assert!(name(&S::Option(Box::new(callback)),false).is_err());
+    }
+
+    #[test]
+    fn legacy_heap_node_with_a_raw_handle_is_identified_and_refused() {
+        let carrier = S::Struct {
+            name: "__ucell_owned_legacy".into(),
+            fields: vec![("__ucell_heap_bytes".into(), S::U64)],
+        };
+        let unpack = Prepared::new(&name(&carrier, true).unwrap()).unwrap();
+        assert!(unpack.wire.is_some());
+        // Pre-freeze Heap node: the logical descriptor digest plus a bare
+        // handle, instead of a frozen UCOW container.
+        let logical_digest = value_wire::descriptor_digest(
+            value_wire::descriptor(&carrier).unwrap().as_bytes(),
+        );
+        let raw = V::Record(vec![V::U64(0x8000_0000_0000_0001)]);
+        let legacy = value_wire::encode_digested(&carrier, &logical_digest, &raw).unwrap();
+        let error = unpack.execute(&[&V::Bytes(legacy)]).unwrap_err();
+        assert!(error.contains("legacy Owned"), "{error}");
+    }
+
+    #[test]
+    fn data_only_heap_nodes_keep_the_exact_legacy_encoding() {
+        let prepared = Prepared::new(&name(&S::U64, false).unwrap()).unwrap();
+        assert!(prepared.wire.is_none(), "a data-only shape must not take the freezing path");
+        let V::Ok(boxed) = prepared.execute(&[&V::U64(42)]).unwrap() else { panic!("pack") };
+        let expected = value_wire::encode_digested(&S::U64, &prepared.digest, &V::U64(42)).unwrap();
+        assert_eq!(boxed.as_ref(), &V::Bytes(expected.clone()));
+        let decoded = Prepared::new(&name(&S::U64, true).unwrap()).unwrap();
+        assert!(decoded.wire.is_none());
+        assert_eq!(
+            decoded.execute(&[&V::Bytes(expected)]).unwrap(),
+            V::Ok(Box::new(V::U64(42)))
+        );
+
+        // Only a payload that really contains a carrier opts into freezing.
+        let carrier = S::Struct {
+            name: "__ucell_owned_test".into(),
+            fields: vec![("__ucell_heap_bytes".into(), S::U64)],
+        };
+        assert!(Prepared::new(&name(&carrier, false).unwrap()).unwrap().wire.is_some());
     }
 }

@@ -234,13 +234,18 @@ pub(super) struct Writer{
  literals:Vec<String>,literal_prefix:String,borrowed_text:HashSet<Reg>,
  managed:Vec<(Reg,ValueShape,String)>,
  native_profile:bool,
+ /// Poll the budget at every block entry without changing the entry ABI.
+ /// Diagnostic profile only: an out-of-line tick measured 1.5-8x slower on
+ /// tight loops. A production checkpoint needs an inlined reduction counter
+ /// that only calls out when its quantum is exhausted (BEAM style).
+ poll:bool,
 }
 impl Writer{
  pub(super) fn new()->Self{Self{
   lines:Vec::new(),next:0,current_label:String::new(),
   tails:HashMap::new(),recoverable:false,allocas:Vec::new(),
   literals:Vec::new(),literal_prefix:String::new(),borrowed_text:HashSet::new(),
-  managed:Vec::new(),native_profile:false,
+  managed:Vec::new(),native_profile:false,poll:false,
  }}
  pub(super) fn line(&mut self,text:impl Into<String>){
   self.lines.push(format!("  {}",text.into()));
@@ -261,11 +266,14 @@ impl Writer{
  }
  fn value_codec(&mut self,f:&Function,dest:Reg,name:&str,args:&[Reg])->Result<()>{
   let heap=ucellc_mir::heap_codec::is_builtin(name);
+  let owned=ucellc_mir::heap_codec::is_owned(name)
+   && std::env::var_os("UCELL_OWNED_NOINLINE").is_none();
   let operation=if heap{0}else{ucellc_parser::value_builtins::NAMES.iter().position(|candidate|*candidate==name)
    .ok_or_else(||CodegenError("unknown native value intrinsic".into()))?};
   let inputs=self.temp();let count=args.len();
   // Scratch storage lives in the entry block, including calls in loops.
   self.allocas.push(format!("  {inputs} = alloca [{} x ptr], align 8",count.max(1)));
+  let mut slots=Vec::with_capacity(count);
   for (index,arg) in args.iter().enumerate(){
    let source=if f.kinds[arg.0]==ValueShape::Bool{
     // The C ABI reads a canonical byte, not LLVM i1 padding bits.
@@ -276,17 +284,71 @@ impl Writer{
    }else{self.stack_value(&f.kinds[arg.0],&reg(*arg))?};
    let slot=self.byte_pointer(&inputs,&(index*8).to_string());
    self.line(format!("store ptr {source}, ptr {slot}, align 8"));
+   slots.push(slot);
   }
   let output=self.temp();let output_ty=ty(&f.kinds[dest.0])?;
   self.allocas.push(format!("  {output} = alloca {output_ty}, align 8"));
   let status=self.temp();
-  if heap{
+  if owned{
+   self.inline_owned(f,dest,name,args,&slots,&output)?;
+  }else if heap{
    let literal=format!("@.{}.{}",self.literal_prefix,self.literals.len());self.literals.push(format!("{literal} = private unnamed_addr constant [{} x i8] {}",name.len()+1,super::llvm_c_string(name)));
    self.line(format!("{status} = call i32 @ucell_heap_codec_v1(ptr {literal}, i64 {}, i32 {count}, ptr {inputs}, ptr {output})",name.len()));
   }else{self.line(format!("{status} = call i32 @ucell_value_codec_v1(i32 {operation}, i32 {count}, ptr {inputs}, ptr {output})"));}
-  let valid=self.temp();self.line(format!("{valid} = icmp eq i32 {status}, 0"));
-  self.check_false_traps(&valid);
+  if !owned{
+   let valid=self.temp();self.line(format!("{valid} = icmp eq i32 {status}, 0"));
+   self.check_false_traps(&valid);
+  }
   self.line(format!("{} = load {output_ty}, ptr {output}, align 8",reg(dest)));
+  Ok(())
+ }
+ /// `Owned<T>` allocates one node and copies its fixed-size native layout.
+ /// No ABI call per link: the reference-count header is shared with Vec and
+ /// Binary, so `.ucell.heap.retain/release` manage the handle as usual.
+ fn inline_owned(&mut self,f:&Function,dest:Reg,name:&str,args:&[Reg],slots:&[String],output:&str)->Result<()>{
+  let unpack=name.starts_with("__ucell_owned_unpack_");
+  let result=&f.kinds[dest.0];
+  let layout=result.layout().map_err(|e|CodegenError(e.0))?;
+  let slot=result.variant_slot(SumVariant::Ok).map_err(|e|CodegenError(e.0))?;
+  let offset=slot.payload_offset.ok_or_else(||CodegenError("owned result has no payload slot".into()))?;
+  let payload_size=if unpack{
+   slot.payload.ok_or_else(||CodegenError("owned result has no payload shape".into()))?
+    .layout().map_err(|e|CodegenError(e.0))?.size
+  }else{size(&f.kinds[args[0].0])?};
+  self.line(format!("call void @llvm.memset.p0.i64(ptr {output}, i8 0, i64 {}, i1 false)",layout.size));
+  self.line(format!("store i8 {}, ptr {output}, align 1",slot.tag));
+  let payload=self.byte_pointer(output,&offset.to_string());
+  if unpack{
+   let [arg]=slots else{return fail("owned unpack expects one handle");};
+   // The slot holds the address of the value. Owned handles are plain u64,
+   // so load the integer and turn it back into the arena block address.
+   let address=self.temp();
+   self.line(format!("{address} = load ptr, ptr {arg}, align 8"));
+   let handle=self.temp();
+   self.line(format!("{handle} = load i64, ptr {address}, align 8"));
+   let block=self.temp();
+   self.line(format!("{block} = inttoptr i64 {handle} to ptr"));
+   let data=self.byte_pointer(&block,"24");
+   self.line(format!("call void @llvm.memmove.p0.p0.i64(ptr {payload}, ptr {data}, i64 {payload_size}, i1 false)"));
+  }else{
+   let [arg]=slots else{return fail("owned pack expects one value");};
+   let memory=self.temp();
+   self.line(format!("{memory} = call ptr @.ucell.owned.alloc(i64 {})",24+payload_size));
+   // Stage 0: keep every node alive. A recursive destroy thunk arrives with
+   // COW ownership; releasing a child here would dangle the whole chain.
+   self.line(format!("store i64 1099511627776, ptr {memory}, align 8"));
+   let length=self.byte_pointer(&memory,"8");
+   self.line(format!("store i64 {payload_size}, ptr {length}, align 8"));
+   let capacity=self.byte_pointer(&memory,"16");
+   self.line(format!("store i64 {payload_size}, ptr {capacity}, align 8"));
+   let data=self.byte_pointer(&memory,"24");
+   let source=self.temp();
+   self.line(format!("{source} = load ptr, ptr {arg}, align 8"));
+   self.line(format!("call void @llvm.memmove.p0.p0.i64(ptr {data}, ptr {source}, i64 {payload_size}, i1 false)"));
+   let handle=self.temp();
+   self.line(format!("{handle} = ptrtoint ptr {memory} to i64"));
+   self.line(format!("store i64 {handle}, ptr {payload}, align 8"));
+  }
   Ok(())
  }
  fn byte_pointer(&mut self,pointer:&str,offset:&str)->String{
@@ -2006,7 +2068,7 @@ impl Writer{
     self.register_managed(&parameters)?;
    }
    self.register_managed(&phi_definitions)?;
-   if self.native_profile{self.native_tick(&(block.operations.len()+1).to_string());}else if f.recoverable{self.budget_tick();}
+   if self.native_profile||self.poll{self.native_tick(&(block.operations.len()+1).to_string());}else if f.recoverable{self.budget_tick();}
    for (index,op) in block.operations.iter().enumerate().skip(phi_count){
     let dead=updates.as_ref().and_then(|plan|plan.dead_slots_for_native_update(i,index));
     if let (Op::VecPush{..}|Op::VecInsert{..},Some(dead))=(op,dead){
@@ -2103,6 +2165,12 @@ impl Writer{
 pub fn emit_library_ir(program:&Program)->Result<String>{
  emit_library_ir_captured(program,&HashMap::new())
 }
+/// Emit the same private library IR as `emit_library_ir`, but from an
+/// already-lowered MIR function list. This lets an in-process JIT compile the
+/// exact plan the VM verified instead of re-parsing the source text.
+pub fn emit_library_ir_from_functions(functions:&[Function])->Result<String>{
+ emit_functions(functions)
+}
 /// Emit a private multi-output Actor module. Each captured state field
 /// is a distinct SSA value in the return aggregate; the C bridge writes
 /// the fields only to scratch buffers, never to committed Host state.
@@ -2117,6 +2185,12 @@ fn emit_functions(functions:&[Function])->Result<String>{
  emit_functions_profile(functions,false)
 }
 fn emit_functions_profile(functions:&[Function],native_profile:bool)->Result<String>{
+ // Opt-in block-level polling for the in-process JIT. Reading the switch here
+ // keeps every existing call site and signature unchanged; the emitted entry
+ // ABI is identical, only an extra tick call appears at each block entry.
+ // Kept as a diagnostic switch (default off, zero cost) so the inline-counter
+ // rewrite can reuse the same insertion point. See Writer::poll.
+ let poll=!native_profile&&std::env::var_os("UCELL_JIT_POLL").is_some();
  // The native Actor ABI has an implicit per-invocation fuel pointer.
  // Calls crossing this boundary without forwarding that pointer would
  // produce incorrect LLVM signatures and evade execution accounting.
@@ -2200,6 +2274,7 @@ exit:
 }"#.into());
  }
  if native_profile{out.extend(["declare i1 @ucell_native_tick_v1(i64)","declare i1 @ucell_native_enter_v1()","declare void @ucell_native_leave_v1()","declare ptr @ucell_native_alloc_v1(i64)","declare void @ucell_native_free_v1(ptr)","declare i1 @ucell_native_output_v1(ptr, i64)","declare i1 @ucell_native_number_v1(i32, i64)"].map(str::to_owned));}
+ else if poll{out.push("declare i1 @ucell_native_tick_v1(i64)".into());}
  if functions.iter().flat_map(|f|&f.blocks).flat_map(|b|&b.operations)
   .any(|op|matches!(op,Op::Call{name,..} if ucellc_mir::codecs::is_builtin(name))){
   out.push("declare i32 @ucell_value_codec_v1(i32, i32, ptr, ptr)".into());
@@ -2207,8 +2282,37 @@ exit:
  }
  // Copy-only modules never call the heap helpers. Keep their output
  // small and their recoverable Actor ABI free of unrelated fatal traps.
- if functions.iter().any(|f|f.kinds.iter().any(ValueShape::contains_heap)){
+ let uses_owned=functions.iter().flat_map(|f|&f.blocks).flat_map(|b|&b.operations)
+  .any(|op|matches!(op,Op::Call{name,..}|Op::CallUnit{name,..} if ucellc_mir::heap_codec::is_owned(name)));
+ if uses_owned||functions.iter().any(|f|f.kinds.iter().any(ValueShape::contains_heap)){
   let heap=if native_profile{heap_runtime().replace("call ptr @malloc(i64 %total)","call ptr @ucell_native_alloc_v1(i64 %total)").replace("call void @free(ptr %memory)","call void @ucell_native_free_v1(ptr %memory)").replacen("bad:\n  call void @llvm.trap()\n  unreachable\n}","bad:\n  ret ptr null\n}",1)}else{heap_runtime().into()};out.push(heap);
+ }
+ if uses_owned{
+  // One bump arena per compiled image. `Owned<T>` nodes are never freed
+  // individually in Stage 0, so a whole chain costs one system allocation.
+  // This is single-threaded by design; COW ownership will add a real GC.
+  out.push(r#"
+@.ucell.owned.cursor = internal global ptr null
+@.ucell.owned.end = internal global ptr null
+define internal ptr @.ucell.owned.alloc(i64 %size) {
+entry:
+  %cursor = load ptr, ptr @.ucell.owned.cursor, align 8
+  %end = load ptr, ptr @.ucell.owned.end, align 8
+  %next = getelementptr i8, ptr %cursor, i64 %size
+  %fits = icmp ule ptr %next, %end
+  br i1 %fits, label %bump, label %grow
+bump:
+  store ptr %next, ptr @.ucell.owned.cursor, align 8
+  ret ptr %cursor
+grow:
+  %block = call ptr @malloc(i64 1048576)
+  %bounded = getelementptr i8, ptr %block, i64 1048576
+  store ptr %bounded, ptr @.ucell.owned.end, align 8
+  %used = getelementptr i8, ptr %block, i64 %size
+  store ptr %used, ptr @.ucell.owned.cursor, align 8
+  ret ptr %block
+}
+"#.into());
  }
  if !native_profile&&functions.iter().any(|f|f.kinds.iter().any(contains_map)){
   out.push(include_str!("map_runtime.ll").replace("__SMALL_MAP_LIMIT__",&ucellc_mir::ordered_map::SMALL_MAP_LIMIT.to_string()));
@@ -2218,7 +2322,7 @@ exit:
   out.push(include_str!("text_search.ll").into());
  }
  for f in functions{
-  let mut writer=Writer::new();writer.native_profile=native_profile;out.push(writer.function(f,&all)?);
+  let mut writer=Writer::new();writer.native_profile=native_profile;writer.poll=poll;out.push(writer.function(f,&all)?);
  }
  Ok(out.join("\n")+"\n")
 }

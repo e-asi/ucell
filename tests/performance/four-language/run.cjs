@@ -31,6 +31,11 @@ function options(args) {
         const flag = args.shift();
         if (flag === '--quick') config.quick = true;
         else if (flag === '--with-native') config.withNative = true;
+        else if (flag === '--baseline') {
+            const value = args.shift();
+            if (!value || value.startsWith('--')) throw new Error('--baseline needs a directory');
+            config.baseline = path.resolve(value);
+        }
         else if (['--case', '--output', '--samples', '--warmup', '--batch', '--seed'].includes(flag)) {
             const value = args.shift();
             if (!value || value.startsWith('--')) throw new Error(`${flag} needs a value`);
@@ -59,14 +64,18 @@ function options(args) {
 }
 
 function valueRuntimeLibrary() {
-    const candidates = [
-        process.env.UCELL_VALUE_RUNTIME_LIBRARY,
-        path.join(root, 'target', 'debug', 'ucell_value_runtime.lib'),
-        path.join(root, 'target', 'debug', 'ucell_value_audit.lib'),
-    ].filter(Boolean);
-    const found = candidates.find(file => fs.existsSync(file));
-    if (!found) throw new Error('native value runtime library not found; build ucell-value-runtime first');
-    return found;
+    if (process.env.UCELL_VALUE_RUNTIME_LIBRARY) {
+        const file = path.resolve(root, process.env.UCELL_VALUE_RUNTIME_LIBRARY);
+        if (!fs.existsSync(file)) throw new Error(`native value runtime library not found: ${file}`);
+        return file;
+    }
+    const build = run('cargo', ['build', '--release', '--locked', '-p', 'ucell-value-runtime', '--message-format=json']);
+    const filename = process.platform === 'win32' ? 'ucell_value_runtime.lib' : 'libucell_value_runtime.a';
+    const library = build.stdout.split(/\r?\n/).map(JSON.parse)
+        .filter(entry => entry.reason === 'compiler-artifact' && entry.target.name === 'ucell_value_runtime')
+        .flatMap(entry => entry.filenames).find(file => path.basename(file) === filename);
+    if (!library) throw new Error('Cargo did not report the Release native value runtime library');
+    return library;
 }
 
 function build(output, needsMicro, withNative) {
@@ -78,7 +87,7 @@ function build(output, needsMicro, withNative) {
     const rust = path.join(output, ex('rust-worker'));
     const ucell = path.join(output, ex('ucell-vm-worker'));
     const native = path.join(output, ex('cpp-worker'));
-    const rustFlags = ['--edition=2021', '-O', '-C', 'lto=thin', '-C', 'codegen-units=1'];
+    const rustFlags = ['--edition=2021', '-O', '-C', 'lto=thin', '-C', 'codegen-units=1', '-C', 'target-cpu=native'];
     const rustSource = path.join(__dirname, 'worker.rs');
     run('rustc', [...rustFlags, rustSource, '-o', rust]);
     if (needsMicro) {
@@ -93,7 +102,7 @@ function build(output, needsMicro, withNative) {
         run('rustc', [...rustFlags, ...flags, rustSource, '-o', ucell]);
     }
     const sockets = process.platform === 'win32' ? '-lws2_32' : '-pthread';
-    const cppFlags = ['-O3', '-DNDEBUG', '-std=c++20', '-ffp-contract=off', path.join(__dirname, 'worker.cpp'), sockets];
+    const cppFlags = ['-O3', '-DNDEBUG', '-std=c++20', '-ffp-contract=off', '-march=native', path.join(__dirname, 'worker.cpp'), sockets];
     run(cpp, [...cppFlags, '-o', native]);
     run('erlc', ['-o', output, path.join(__dirname, 'four_bench.erl')]);
     const workers = { rust, ucell, cpp: native, cli };
@@ -105,6 +114,7 @@ function build(output, needsMicro, withNative) {
         const emitted = fs.readFileSync(ir, 'utf8');
         const runtime = ['@ucell_heap_codec_v1(', '@ucell_value_codec_v1('].some(name => emitted.includes(name))
             ? valueRuntimeLibrary() : null;
+        if (runtime) workers.nativeValueRuntime = runtime;
         const link = runtime ? ['-x', 'none', runtime] : [];
         if (runtime && process.platform === 'win32')
             link.push('-fms-runtime-lib=dll', '-lkernel32', '-luserenv', '-lbcrypt', '-lntdll', '-ladvapi32');
@@ -181,6 +191,33 @@ function pivot(summary, withNative) {
     return [...byWorkload.values()];
 }
 
+function readCsv(file) {
+    const lines = fs.readFileSync(file, 'utf8').trim().split(/\r?\n/);
+    const header = lines[0].split(',').map(cell => cell.replace(/^"|"$/g, ''));
+    return lines.slice(1).map(line => {
+        const cells = line.split(',').map(cell => cell.replace(/^"|"$/g, '').replaceAll('""', '"'));
+        return Object.fromEntries(header.map((name, index) => [name, cells[index]]));
+    });
+}
+
+function compareBaseline(before, after) {
+    const key = row => `${row.case}/${row.size}`;
+    const index = new Map(before.map(row => [key(row), row]));
+    return after.map(row => {
+        const previous = index.get(key(row));
+        const compared = { ...row };
+        for (const language of [...languages, 'ucell_native']) {
+            const column = `${language}_us`;
+            const past = Number(previous?.[column]);
+            const current = Number(row[column]);
+            compared[`${language}_pct`] = Number.isFinite(past) && past > 0 && Number.isFinite(current)
+                ? Number((((current - past) / past) * 100).toFixed(1))
+                : null;
+        }
+        return compared;
+    });
+}
+
 function main() {
     const config = options(process.argv.slice(2));
     const selected = workload => config.cases.length === 0 || config.cases.includes(workload.name);
@@ -201,6 +238,8 @@ function main() {
 
     for (const workload of kernels) {
         for (const size of config.quick ? workload.sizes.slice(0, 1) : workload.sizes) {
+            if (workload.powerOfTwo && (size & (size - 1)) !== 0)
+                throw new Error(`${workload.name} requires power-of-two sizes, got ${size}`);
             let expected = 0;
             const seed = config.seed;
             for (let i = 0; i < config.batch; i++) expected = mix(expected, workload.oracle(size, seed + i % 23));
@@ -270,9 +309,26 @@ function main() {
     csv(path.join(config.output, 'samples.csv'), rows);
     const summary = summarize(rows);
     csv(path.join(config.output, 'summary.csv'), summary);
-    csv(path.join(config.output, 'comparison.csv'), pivot(summary, Boolean(workers.ucell_native)));
+    const comparison = pivot(summary, Boolean(workers.ucell_native));
+    csv(path.join(config.output, 'comparison.csv'), comparison);
+    if (config.baseline) {
+        const file = path.join(config.baseline, 'comparison.csv');
+        if (!fs.existsSync(file)) throw new Error(`baseline comparison not found: ${file}`);
+        const delta = compareBaseline(readCsv(file), comparison);
+        csv(path.join(config.output, 'comparison-delta.csv'), delta);
+        const moved = delta.filter(row => [...languages, 'ucell_native']
+            .some(language => Math.abs(row[`${language}_pct`] ?? 0) >= 5));
+        for (const row of moved) {
+            const parts = [...languages, 'ucell_native']
+                .filter(language => Math.abs(row[`${language}_pct`] ?? 0) >= 5)
+                .map(language => `${language} ${row[`${language}_pct`] > 0 ? '+' : ''}${row[`${language}_pct`]}%`);
+            console.log(`  ${row.case}/${row.size}: ${parts.join(', ')}`);
+        }
+        console.log(`Compared ${delta.length} rows against ${config.baseline} (${moved.length} moved >=5%)`);
+    }
     const sha = bytes => createHash('sha256').update(bytes).digest('hex');
     const sources = fs.readdirSync(__dirname).filter(name => /\.(cer|cjs|cpp|erl|rs)$/.test(name));
+    const { nativeValueRuntime, ...executables } = workers;
     const metadata = {
         timestamp_utc: new Date().toISOString(), host: { os: os.version(), arch: os.arch(), cpu: os.cpus()[0]?.model, logical_cpus: os.cpus().length },
         config, versions: {
@@ -281,7 +337,8 @@ function main() {
             erlang: run('erl', ['-noshell', '+S', '1:1', '-eval', 'io:format("OTP ~s / ERTS ~s / ~p~n", [erlang:system_info(otp_release),erlang:system_info(version),erlang:system_info(emu_flavor)]),halt().']).stdout,
         },
         source_sha256: Object.fromEntries(sources.map(name => [name, sha(fs.readFileSync(path.join(__dirname, name)))])),
-        executable_sha256: Object.fromEntries(Object.entries(workers).filter(([, file]) => fs.existsSync(file)).map(([name, file]) => [name, sha(fs.readFileSync(file))])),
+        executable_sha256: Object.fromEntries(Object.entries(executables).filter(([, file]) => fs.existsSync(file)).map(([name, file]) => [name, sha(fs.readFileSync(file))])),
+        native_value_runtime: nativeValueRuntime ? { path: nativeValueRuntime, sha256: sha(fs.readFileSync(nativeValueRuntime)) } : null,
         expected_pipeline_sha256: sha(fixture.output),
     };
     fs.writeFileSync(path.join(config.output, 'environment.json'), JSON.stringify(metadata, null, 2) + '\n');

@@ -14,7 +14,7 @@ use super::eval_registers::ScalarRegisters;
 use super::eval_scalars::{RegisterSlot, ScalarKind};
 use super::Cursor;
 
-const STAGED_SLOTS: usize = 8;
+pub(super) const STAGED_SLOTS: usize = 8;
 const MAX_EMPTY_JUMPS: u64 = 16;
 
 pub(super) struct ScalarPhi {
@@ -22,7 +22,7 @@ pub(super) struct ScalarPhi {
     pub count: usize,
     pub fuel: u64,
     pub scratch: usize,
-    stages: bool,
+    pub stages: bool,
 }
 
 impl ScalarPhi {

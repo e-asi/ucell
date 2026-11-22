@@ -33,8 +33,9 @@ const micro = [
     { name: 'filter_map', sizes: [256, 1024, 4096], unit: 'input_items', oracle(n, seed) {
         return values(n, i => item(i, seed)).filter(x => x % 3 === 0).map(x => x * 3 + 1).reduce(mix, 0);
     } },
-    { name: 'indexed_update', sizes: [256, 1024, 4096], unit: 'updates', oracle(n, seed) {
-        // On power-of-two sizes the odd stride visits each index exactly once.
+    { name: 'indexed_update', sizes: [256, 1024, 4096], unit: 'updates', powerOfTwo: true, oracle(n, seed) {
+        // On power-of-two sizes the odd stride visits each index exactly once,
+        // so every element receives the same increment.
         return values(n, i => item(i, seed) + seed % 17 + 1).reduce(mix, 0);
     } },
     { name: 'map_updates', sizes: [128, 512, 2048], unit: 'initial_keys', oracle(n, seed) {
@@ -84,7 +85,17 @@ const micro = [
         for (const cell of batch) total = mix(total, cell.a + cell.b + cell.c);
         return total;
     } },
-    { name: 'list_recursion', sizes: [4096, 16384, 65536], unit: 'nodes', oracle(n, seed) {
+    { name: 'list_recursion', sizes: [128, 512, 2048], unit: 'nodes', oracle(n, seed) {
+        const rounds = Math.floor(n / 64) + 1;
+        let total = 0;
+        for (let i = 0; i < rounds; i++) {
+            let sum = 0;
+            for (let k = 64; k >= 1; k--) sum += item(k, seed + i);
+            total = mix(total, sum);
+        }
+        return total;
+    } },
+    { name: 'owned_recursion', sizes: [128, 512, 2048], unit: 'nodes', oracle(n, seed) {
         const rounds = Math.floor(n / 64) + 1;
         let total = 0;
         for (let i = 0; i < rounds; i++) {

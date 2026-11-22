@@ -75,7 +75,7 @@ fn schema_type(t:&Type,vars:&[String],types:&[TypeDecl],actors:&HashMap<String,A
  else{let arity=match t.name.as_str(){"i64"|"u64"|"i128"|"u128"|"f32"|"f64"|"bool"|"atom"|"char"|ucellc_parser::VOID_TYPE|"String"|"string"|"Text"|"Binary"|"Json"|"Ref"=>0,
   name if ucellc_parser::narrow::NarrowInt::from_name(name).is_some()=>0,
   ucellc_parser::TUPLE_TYPE if t.arguments.len()<=ucellc_parser::MAX_TUPLE_FIELDS=>t.arguments.len(),
-  "Fn" if !t.arguments.is_empty()=>t.arguments.len(),"Heap"|"Option"|"Vec"|"Slice"|"Shared"|"ActorRef"|"MonitorRef"|"ChildRef"|"RemoteRef"|"RemoteMonitorRef"=>1,"Result"|"Map"|"Array"=>2,_=>return fail(format!("unknown nominal field/signature type {}",t.name))};
+  "Fn" if !t.arguments.is_empty()=>t.arguments.len(),"Heap"|"Owned"|"Option"|"Vec"|"Slice"|"Shared"|"ActorRef"|"MonitorRef"|"ChildRef"|"RemoteRef"|"RemoteMonitorRef"=>1,"Result"|"Map"|"Array"=>2,_=>return fail(format!("unknown nominal field/signature type {}",t.name))};
   if t.arguments.len()!=arity{return fail(format!("type {} has wrong type argument count",t.name));}
  }
  for(i,t2)in t.arguments.iter().enumerate(){if t.name=="Array"&&i==1{if !t2.arguments.is_empty()||t2.name.parse::<usize>().map_or(true,|n|n>32){return fail("invalid generic array length");}}else{schema_type(t2,vars,types,actors,depth+1)?;}}
@@ -152,10 +152,10 @@ struct Expansion<'a>{source:&'a Program,cache:HashMap<String,Type>,identities:Ha
 impl<'a> Expansion<'a>{
  fn new(source:&'a Program)->Self{Self{source,cache:HashMap::new(),identities:HashMap::new(),active:HashSet::new(),types:Vec::new(),actors:Vec::new(),heaps:Vec::new(),comparisons:Default::default()}}
  fn ty(&mut self,t:&Type)->Result<Type>{
-  if t.name=="Heap"{
-   if t.arguments.len()!=1{return fail("Heap requires one payload type");}let key=type_name(t)?;if let Some(t)=self.cache.get(&key){return Ok(t.clone());}
+  if matches!(t.name.as_str(),"Heap"|"Owned"){
+   if t.arguments.len()!=1{return fail("Heap/Owned requires one payload type");}let key=type_name(t)?;if let Some(t)=self.cache.get(&key){return Ok(t.clone());}
    if self.cache.len()>=256{return fail("nominal instance budget exceeds 256");}
-   let name=heap::identity(t,self.source)?;if let Some(old)=self.identities.insert(name.clone(),key.clone()){if old!=key{return fail("Heap identity collision");}}let result=typ(&name);self.cache.insert(key,result.clone());self.types.push(heap::carrier(name));self.heaps.push((t.clone(),result.clone(),t.arguments[0].clone()));return Ok(result);
+   let name=if t.name=="Owned"{heap::owned_identity(t,self.source)?}else{heap::identity(t,self.source)?};if let Some(old)=self.identities.insert(name.clone(),key.clone()){if old!=key{return fail("Heap identity collision");}}let result=typ(&name);self.cache.insert(key,result.clone());self.types.push(if t.name=="Owned"{heap::owned_carrier(name.clone())}else{heap::carrier(name.clone())});self.heaps.push((t.clone(),result.clone(),t.arguments[0].clone()));return Ok(result);
   }
   if self.active.len()>16{return fail("nominal instance nesting exceeds 16");}
   let definition=self.source.types.iter().find(|d|declaration(d).0==t.name).cloned();

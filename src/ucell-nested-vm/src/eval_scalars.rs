@@ -1,6 +1,6 @@
 use ucellc_mir::sum_layout::{FloatKind, FloatValue, Value, ValueShape};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ScalarKind {
     I64,
     U64,

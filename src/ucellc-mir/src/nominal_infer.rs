@@ -99,15 +99,16 @@ impl State{
    }
   }
   if let Expr::Call{callee,arguments}=e{if let Expr::Variable(name)=callee.as_ref(){if heap::operation(name){
-   let[arg]=arguments.as_slice()else{return fail("heap_new/heap_unbox require one value");};
-   let unpack=name=="heap_unbox";
+   let[arg]=arguments.as_slice()else{return fail("heap/own new/unbox require one value");};
+   let unpack=name=="heap_unbox"||name=="own_unbox";
+   let kind=if heap::owned_operation(name){"Owned"}else{"Heap"};
    let wanted=expected.and_then(|s|concrete(s).ok()).filter(|t|t.name=="Result").and_then(|t|t.arguments.first().cloned());
-   let payload_hint=if unpack{None}else{wanted.filter(|t|t.name=="Heap").and_then(|t|t.arguments.first().cloned())};
+   let payload_hint=if unpack{None}else{wanted.filter(|t|t.name.as_str()==kind).and_then(|t|t.arguments.first().cloned())};
    let arg=self.expr(arg,locals,payload_hint.as_ref().map(type_name).transpose()?.as_deref())?;
-   let arg_type=payload_hint.or_else(||self.infer(&arg,locals).and_then(|t|concrete(&t).ok())).ok_or_else(||Error("Heap operation needs a concrete payload type".into()))?;
-   let(heap_type,payload)=if unpack{if arg_type.name!="Heap"||arg_type.arguments.len()!=1{return fail("heap_unbox expects Heap<T>");}(arg_type.clone(),arg_type.arguments[0].clone())}else{(Type{name:"Heap".into(),arguments:vec![arg_type.clone()]},arg_type.clone())};
-   let result=Type{name:"Result".into(),arguments:vec![if unpack{payload.clone()}else{heap_type.clone()},typ("String")]};let target=heap::helper(&heap_type,unpack)?;
-   self.signatures.insert(target.clone(),(vec![if unpack{heap_type}else{payload}],Some(result)));
+   let arg_type=payload_hint.or_else(||self.infer(&arg,locals).and_then(|t|concrete(&t).ok())).ok_or_else(||Error("Heap/Owned operation needs a concrete payload type".into()))?;
+   let(carrier_type,payload)=if unpack{if arg_type.name.as_str()!=kind||arg_type.arguments.len()!=1{return fail("unbox expects a Heap<T> or Owned<T>");}(arg_type.clone(),arg_type.arguments[0].clone())}else{(Type{name:kind.into(),arguments:vec![arg_type.clone()]},arg_type.clone())};
+   let result=Type{name:"Result".into(),arguments:vec![if unpack{payload.clone()}else{carrier_type.clone()},typ("String")]};let target=heap::helper(&carrier_type,unpack)?;
+   self.signatures.insert(target.clone(),(vec![if unpack{carrier_type}else{payload}],Some(result)));
    return Ok(Some(Expr::Call{callee:Box::new(Expr::Variable(target)),arguments:vec![arg]}));
   }}}
   if let Expr::Call{callee,arguments}=e{if let Expr::Variable(name)=callee.as_ref(){if let Some((declaring,method))=self.traits.method(name)?{

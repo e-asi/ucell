@@ -8,6 +8,7 @@ pub mod sum_layout;
 pub mod ordered_map;
 pub mod codecs;
 pub mod heap_codec;
+pub mod owned_boundary;
 pub mod http;
 pub mod value_wire;
 pub mod helpers;

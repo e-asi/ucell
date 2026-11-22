@@ -153,6 +153,17 @@ fn scalar(name:&str)->bool{matches!(name,"i64"|"u64"|"i128"|"u128"|"bool"|"char"
 pub(super) fn builtin_type_name(name:&str)->bool{
  scalar(name)||matches!(name,"Heap"|"Shared"|"Fn"|VOID_TYPE|"String"|"string"|"Text"|"Option"|"Result"|"Array"|"Slice"|"Vec"|"Map"|"Binary"|"Json")
 }
+/// An `Owned<T>` equality must compare logical payloads, not the process-local
+/// handle. Recognise a concrete single-parameter Owned descriptor so the
+/// expression can be handed to the existing typed pattern-equality pipeline;
+/// the nominal pass then lowers it to a hashed carrier comparison before HIR
+/// checks the specialized program. Any comparison this does not cover still
+/// hits HIR's `UnsupportedAggregateEquality` rather than comparing handles.
+fn owned_comparison_type(name:&str)->Option<Type>{
+ if !name.starts_with("Owned<")||!name.ends_with('>'){return None;}
+ let ty=concrete(name).ok()?;
+ (ty.name=="Owned"&&ty.arguments.len()==1).then_some(ty)
+}
 pub(super) fn bound_allows(bound:Option<&str>,kind:&str)->bool{
  match bound{
   None=>concrete(kind).is_ok(),
@@ -932,7 +943,7 @@ impl State{
      let mut call=operand.as_ref();while let Expr::Group(inner)|Expr::Unary{operator:_,operand:inner}=call{call=inner;}
      let template=if let Expr::Call{callee,..}=call{if let Expr::Variable(n)=callee.as_ref(){self.templates.get(n)}else{None}}else{None};
      let output=template.and_then(|f|f.output.clone()).or_else(||self.infer(operand,locals).and_then(|t|concrete(&t).ok()))
-      .or_else(||if matches!(call,Expr::Call{callee,..}if matches!(callee.as_ref(),Expr::Variable(name)if matches!(name.as_str(),"heap_new"|"heap_unbox"|"shared_new"|"shared_get"|"shared_set"|"shared_swap"|"shared_add"))){concrete(expected).ok().map(|success|Type{name:"Result".into(),arguments:vec![success,typ("String")]})}else{None});
+      .or_else(||if matches!(call,Expr::Call{callee,..}if matches!(callee.as_ref(),Expr::Variable(name)if matches!(name.as_str(),"heap_new"|"heap_unbox"|"own_new"|"own_unbox"|"shared_new"|"shared_get"|"shared_set"|"shared_swap"|"shared_add"))){concrete(expected).ok().map(|success|Type{name:"Result".into(),arguments:vec![success,typ("String")]})}else{None});
      if let Some(mut family)=output.filter(|t|matches!(t.name.as_str(),"Option"|"Result")&&!t.arguments.is_empty()){
       family.arguments[0]=concrete(expected)?;
       let variables=template.map(|f|f.type_params.iter().cloned().collect()).unwrap_or_default();
@@ -954,6 +965,23 @@ impl State{
       left:Box::new(self.expr(left,locals,None)?),
       right:Box::new(self.expr(right,locals,destination.as_deref())?),
      });
+    }
+    if matches!(operator.as_str(),"=="|"!="){
+     let lhs=self.infer(left,locals).and_then(|name|owned_comparison_type(&name));
+     let rhs=self.infer(right,locals).and_then(|name|owned_comparison_type(&name));
+     if let (Some(lhs),Some(rhs))=(lhs,rhs){
+      if lhs==rhs{
+       let left=self.expr(left,locals,None)?;
+       let right=self.expr(right,locals,None)?;
+       let comparison=Expr::Typed{ty:lhs,expression:Box::new(Expr::Call{
+        callee:Box::new(Expr::Variable(list_patterns::MATCH_EQUAL.into())),
+        arguments:vec![left,right],
+       })};
+       return Ok(if operator=="!="{
+        Expr::Unary{operator:"!".into(),operand:Box::new(comparison)}
+       }else{comparison});
+      }
+     }
     }
     // The expected RESULT type is only a sound operand hint for
     // same-type scalar arithmetic/logical operators. Comparisons

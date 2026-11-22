@@ -3,7 +3,10 @@ use ucellc_parser::{Parameter, StructDecl};
 pub const PREFIX: &str = "__ucell_heap_";
 pub const FIELD: &str = "__ucell_heap_bytes";
 pub fn operation(n: &str) -> bool {
-    matches!(n, "heap_new" | "heap_unbox")
+    matches!(n, "heap_new" | "heap_unbox" | "own_new" | "own_unbox")
+}
+pub fn owned_operation(n: &str) -> bool {
+    matches!(n, "own_new" | "own_unbox")
 }
 pub fn helper(t: &Type, unpack: bool) -> Result<String> {
     Ok(format!(
@@ -14,7 +17,7 @@ pub fn helper(t: &Type, unpack: bool) -> Result<String> {
 }
 pub fn needed(p: &Program) -> bool {
     fn ty(t: &Type) -> bool {
-        t.name == "Heap" || t.arguments.iter().any(ty)
+        matches!(t.name.as_str(), "Heap" | "Owned") || t.arguments.iter().any(ty)
     }
     fn expr(e: &Expr) -> bool {
         match e {
@@ -164,6 +167,7 @@ pub fn identity(t: &Type, p: &Program) -> Result<String> {
         if !matches!(
             t.name.as_str(),
             "Heap"
+                | "Owned"
                 | "Vec"
                 | "Map"
                 | "Array"
@@ -205,6 +209,11 @@ pub fn identity(t: &Type, p: &Program) -> Result<String> {
     }
     Ok(format!("{PREFIX}{a:016x}{b:016x}"))
 }
+/// Distinct carrier namespace for `Owned<T>`; the payload schema hash is
+/// identical to `Heap<T>` but the two must never share a carrier struct.
+pub fn owned_identity(t: &Type, p: &Program) -> Result<String> {
+    Ok(format!("__ucell_owned_{}", &identity(t, p)?[PREFIX.len()..]))
+}
 pub fn carrier(name: String) -> TypeDecl {
     TypeDecl::Struct(StructDecl {
         name,
@@ -214,6 +223,22 @@ pub fn carrier(name: String) -> TypeDecl {
         fields: vec![Parameter {
             name: FIELD.into(),
             ty: typ("Binary"),
+        }],
+    })
+}
+/// An `Owned<T>` handle is a plain integer, not a heap-owned byte buffer.
+/// Keeping it out of `contains_heap()` removes reference-count traffic from
+/// every aggregate that links through it, while real Text/Vec values keep
+/// their retain/release management.
+pub fn owned_carrier(name: String) -> TypeDecl {
+    TypeDecl::Struct(StructDecl {
+        name,
+        type_params: vec![],
+        type_bounds: vec![],where_clause:vec![],
+        public: false,
+        fields: vec![Parameter {
+            name: FIELD.into(),
+            ty: typ("u64"),
         }],
     })
 }
@@ -268,17 +293,15 @@ pub fn functions(
         })
     };
     for unpack in [false, true] {
-        let name = crate::heap_codec::name(&shape, unpack).map_err(Error)?;
-        let input = if unpack {
-            typ("Binary")
+        let name = if source.name == "Owned" {
+            crate::heap_codec::owned_name(&shape, unpack)
         } else {
-            payload.clone()
-        };
-        let out = if unpack {
-            payload.clone()
-        } else {
-            typ("Binary")
-        };
+            crate::heap_codec::name(&shape, unpack)
+        }
+        .map_err(Error)?;
+        let handle = if source.name == "Owned" { typ("u64") } else { typ("Binary") };
+        let input = if unpack { handle.clone() } else { payload.clone() };
+        let out = if unpack { payload.clone() } else { handle.clone() };
         output.push(function(
             name.clone(),
             input,
@@ -301,7 +324,7 @@ pub fn functions(
             vec![
                 Statement::Let {
                     name: "bytes".into(),
-                    ty: Some(typ("Binary")),
+                    ty: Some(handle),
                     value: Expr::Unary {
                         operator: "try".into(),
                         operand: Box::new(call(name, vec![value])),

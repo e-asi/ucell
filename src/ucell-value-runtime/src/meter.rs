@@ -1,12 +1,28 @@
 use super::*;
-use std::{cell::RefCell,collections::HashMap,mem::ManuallyDrop};
+use std::{cell::RefCell,collections::{HashMap,VecDeque},mem::ManuallyDrop,sync::Arc};
 type Charge=unsafe extern "C" fn(*mut c_void,u64)->u32;
 type Emit=unsafe extern "C" fn(*mut c_void,*const u8,u64)->u32;
-struct Meter{charge:Charge,emit:Emit,context:*mut c_void,limit:usize,used:usize,peak:usize,allocations:HashMap<usize,usize>,depth:usize,max_depth:usize,error:u32}
+struct Meter{charge:Charge,emit:Emit,context:*mut c_void,limit:usize,used:usize,peak:usize,allocations:HashMap<usize,usize>,depth:usize,max_depth:usize,error:u32,
+ heap_codecs:VecDeque<(String,Arc<heap_codec::Prepared>)>}
 // begin/end is a synchronous ABI: end always takes and drops the Meter, on
 // success and failure. Do not register Rust TLS destructors in unloadable DLLs:
 // their per-thread destructor list otherwise survives FreeLibrary on live workers.
 thread_local!{static ACTIVE:RefCell<ManuallyDrop<Option<Meter>>>=const{RefCell::new(ManuallyDrop::new(None))};}
+pub(super) fn heap_codec(name:&str)->Result<Arc<heap_codec::Prepared>>{
+ ACTIVE.with(|active|{
+  let mut active=active.borrow_mut();
+  if let Some(meter)=active.as_mut(){
+   if let Some((_,prepared))=meter.heap_codecs.iter().find(|(existing,_)|existing==name){
+    return Ok(Arc::clone(prepared));
+   }
+   let prepared=heap_codec::prepared(name).map_err(|_|())?;
+   // Temporary metadata belongs to this invocation and is dropped by end.
+   if meter.heap_codecs.len()==8{meter.heap_codecs.pop_front();}
+   meter.heap_codecs.push_back((name.to_owned(),Arc::clone(&prepared)));
+   Ok(prepared)
+  }else{heap_codec::prepared(name).map_err(|_|())}
+ })
+}
 pub(super) fn charge(amount:u64)->bool{ACTIVE.with(|active|{let mut active=active.borrow_mut();let Some(m)=active.as_mut()else{return true;};if m.error!=0{return false;}
 if unsafe{(m.charge)(m.context,amount)}!=0{m.error=1;false}else{true}})}
 pub(super) unsafe fn allocate(size:usize)->*mut c_void{
@@ -27,7 +43,7 @@ impl Drop for Scratch{fn drop(&mut self){ACTIVE.with(|active|{if let Some(m)=act
 /// # Safety
 /// Callback/context remain live and synchronous until end; one scope per thread.
 #[no_mangle]pub unsafe extern "C" fn ucell_native_begin_v2(charge:Charge,emit:Emit,context:*mut c_void,limit:u64,used:u64,depth:u64)->u32{
- let status=ACTIVE.with(|active|{let mut active=active.borrow_mut();if active.is_some()||used>limit{return 2;}**active=Some(Meter{charge,emit,context,limit:limit as usize,used:used as usize,peak:used as usize,allocations:HashMap::new(),depth:0,max_depth:depth as usize,error:0});0});
+ let status=ACTIVE.with(|active|{let mut active=active.borrow_mut();if active.is_some()||used>limit{return 2;}**active=Some(Meter{charge,emit,context,limit:limit as usize,used:used as usize,peak:used as usize,allocations:HashMap::new(),depth:0,max_depth:depth as usize,error:0,heap_codecs:VecDeque::new()});0});
  #[cfg(feature="native-memory-audit")]if status==0{crate::audit::scope_begin();}
  status
 }
@@ -70,9 +86,16 @@ mod tests{
   assert!(!std::mem::needs_drop::<RefCell<ManuallyDrop<Option<Meter>>>>());
   #[cfg(feature="native-memory-audit")]let _=crate::audit::host_observer();
   assert_eq!(ucell_native_begin_v2(charge_ok,emit_ok,ptr::null_mut(),4096,0,16),0);
+  let name=heap_codec::name(&ValueShape::U64,false).unwrap();
+  let first=heap_codec(&name).unwrap();
+  assert!(Arc::ptr_eq(&first,&heap_codec(&name).unwrap()));
+  // The prepared descriptor outlives the invocation on purpose: the process
+  // wide cache resolves a shape once, so a bare AOT entry point never pays the
+  // several microseconds of hex, JSON and schema work on every heap call.
+  drop(first);
   let p=allocate(128);assert!(!p.is_null());
   assert_eq!(ucell_native_begin_v2(charge_ok,emit_ok,ptr::null_mut(),4096,0,16),2);
-  let mut peak=0;assert_eq!(ucell_native_end_v1(0,&mut peak),0);assert_eq!(peak,128);
+  let mut peak=0;  assert_eq!(ucell_native_end_v1(0,&mut peak),0);assert_eq!(peak,128);
   assert!(ACTIVE.with(|a|a.borrow().is_none()));
   assert_eq!(ucell_native_begin_v2(charge_ok,emit_ok,ptr::null_mut(),4096,0,16),0);
   let p=allocate(256);assert!(!p.is_null());release(p);

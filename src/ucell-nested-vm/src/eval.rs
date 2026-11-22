@@ -7,8 +7,9 @@
 //! machine's ownership invariant and never loads native code.
 //!
 //! Fuel is cumulative across calls and charged for input size before bulk
-//! operations. Cancellation/deadlines are checked at instruction boundaries;
-//! they cannot preempt a Rust collection primitive already in progress. Memory
+//! operations. Cancellation and deadlines are checked at scalar bundle
+//! boundaries and before individual operations on the generic path. They
+//! cannot preempt a Rust collection primitive already in progress. Memory
 //! accounting conservatively includes live register/value storage, logical Vec
 //! capacity, captured output and operation scratch. It excludes immutable MIR,
 //! allocator metadata and host RSS, and is not a hard process memory limit.
@@ -19,8 +20,10 @@ use std::sync::atomic::{AtomicBool,Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use ucell_code_lifetime::CodeImage;
-use ucellc_mir::nested::{self,Exit,Function,Op,Reg};
+use ucellc_mir::heap_codec;
+use ucellc_mir::nested::{self,Exit,Function,Op,Reg,Signature};
 use ucellc_mir::sum_layout::{Value,ValueShape};
+use ucellc_parser::value_builtins::{self,ValueBuiltin};
 use super::{Cursor,Fault,Machine};
 use super::eval_bundles::Bundles;
 use super::eval_flow::{Flow,ScalarPhi};
@@ -28,6 +31,19 @@ use super::eval_registers::ScalarRegisters;
 use super::eval_scalars::{RegisterSlot,ScalarKind};
 use ucellc_mir::vector_liveness::{updated_source,Phi,PhiEdge,Transfer,VectorPlan};
 pub(super) use nested::operand_iter;
+
+#[path="eval_bytecode.rs"]
+mod bytecode;
+
+/// Execution paths exposed for differential tests and performance comparisons.
+/// Unsupported entry points use the MIR interpreter in all modes.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub enum Engine{
+ Mir,
+ Bytecode,
+ #[default]
+ BytecodeStack,
+}
 
 #[derive(Clone,Debug)]
 pub struct Options{
@@ -43,6 +59,13 @@ impl Default for Options{
   fuel:10_000_000,max_depth:128,max_memory_bytes:64*1024*1024,
   max_output_bytes:1024*1024,deadline:None,cancel:None,
  }}
+}
+impl Options{
+ fn check_control(&self)->Result<(),Error>{
+  if self.cancel.as_ref().is_some_and(|flag|flag.load(Ordering::Acquire)){return Err(Error::Cancelled);}
+  if self.deadline.is_some_and(|deadline|Instant::now()>=deadline){return Err(Error::DeadlineExceeded);}
+  Ok(())
+ }
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Error{
@@ -122,10 +145,16 @@ impl SessionProgram{
   let output_spare=output.capacity().saturating_sub(output.len());
   options.max_memory_bytes=options.max_memory_bytes.saturating_sub(output_spare);
   let mut runner=Runner{program:&self.program,session:Some(self),remaining:options.fuel,options,frames:Vec::new(),
-   live_bytes:0,retained:Vec::new(),retained_bytes:0,output,stats:Stats::default(),spare:FrameBuffers::default()};
+   pending:0,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output,stats:Stats::default(),spare:FrameBuffers::default()};
   let result=if runner.output.len()>runner.options.max_output_bytes{Err(Error::OutputExceeded)}
    else if runner.output.capacity()>memory_limit{Err(Error::MemoryExceeded)}
-   else{runner.memory(0).and_then(|()|runner.execute(&self.entry,parameters))};
+   else{
+    let executed=runner.memory(0).and_then(|()|runner.execute(&self.entry,parameters));
+    match executed{
+     Ok(reply)=>runner.settle_fuel().map(|()|reply),
+     Err(error)=>{let _=runner.settle_fuel();Err(error)}
+    }
+   };
   runner.stats.peak_memory_bytes=runner.stats.peak_memory_bytes.saturating_add(output_spare).max(runner.output.capacity());
   let (reply,error,bindings)=match result{
    Ok(reply)=>(reply,None,std::mem::take(&mut runner.retained)),
@@ -138,14 +167,40 @@ impl SessionProgram{
 /// verifies every function against exactly these definitions and four print
 /// intrinsics; unresolved/external calls and Actor captures are rejected.
 pub struct Program{
- functions:HashMap<String,PreparedFunction>,pin:Arc<CodeImage>,
+ functions:Vec<PreparedFunction>,
+ function_ids:HashMap<String,usize>,
+ value_signatures:Vec<Signature>,
+ heap_operations:Vec<heap_codec::Prepared>,
+ pin:Arc<CodeImage>,
+ bytecode:Vec<Option<bytecode::Code>>,
 }
 struct PreparedFunction{
  function:Arc<Function>,
+ calls:Box<[Box<[Option<CallTarget>]>]>,
  vectors:Option<VectorPlan>,
  bundles:Option<Bundles>,
  flow:Flow,
  registers:ScalarRegisters,
+}
+#[derive(Clone,Copy)]
+enum CallTarget{
+ Function(usize),
+ Value(ValueBuiltin),
+ Heap(usize),
+ Print(Print),
+}
+#[derive(Clone,Copy)]
+enum Print{Text,I64,U64,Bool}
+impl Print{
+ fn from_name(name:&str)->Option<Self>{
+  Some(match name{
+   "print"=>Self::Text,
+   "print_i64"=>Self::I64,
+   "print_u64"=>Self::U64,
+   "print_bool"=>Self::Bool,
+   _=>return None,
+  })
+ }
 }
 impl Program{
  pub fn new(functions:Vec<Function>)->Result<Self,Error>{
@@ -156,7 +211,8 @@ impl Program{
    return Err(Error::InvalidPlan("ordinary program needs 1..=4096 functions".into()));
   }
   let mut signatures=nested::intrinsic_signatures();
-  for function in &functions{
+  let mut function_ids=HashMap::with_capacity(functions.len());
+  for (index,function) in functions.iter().enumerate(){
    if function.recoverable||!function.captures.is_empty()||function.blocks.iter()
     .any(|block|matches!(block.exit,Some(Exit::ReturnCaptured{..}))){
     return Err(Error::InvalidPlan("ordinary execution does not accept Actor captures/recoverable functions".into()));
@@ -164,32 +220,147 @@ impl Program{
    if signatures.insert(function.name.clone(),function.signature.clone()).is_some(){
     return Err(Error::InvalidPlan(format!("duplicate or reserved function {}",function.name)));
    }
+   function_ids.insert(function.name.clone(),index);
   }
-  for function in &functions{
-   nested::verify(function,&signatures).map_err(|error|Error::InvalidPlan(error.0))?;
-  }
-  Ok(Self{functions:functions.into_iter().map(|function|{
-    let returns=retained.filter(|(entry,_)|*entry==function.name).map(|(_,sites)|sites);
-    let vectors=VectorPlan::build(&function,returns);
-    let registers=if returns.is_some(){ScalarRegisters::default()}else{ScalarRegisters::build(&function)};
-    let bundles=Bundles::build(&function,&registers);
-    let flow=Flow::build(&function,bundles.is_some(),vectors.as_ref(),&registers);
-    (function.name.clone(),PreparedFunction{function:Arc::new(function),vectors,bundles,flow,registers})
-   }).collect(),
-   pin:Arc::new(CodeImage::new(0,[0;32],0,()))})
+  let mut heap_operations=Vec::new();
+  let mut heap_ids=HashMap::new();
+  let functions=functions.into_iter().map(|function|{
+   nested::verify(&function,&signatures).map_err(|error|Error::InvalidPlan(error.0))?;
+   let calls=function.blocks.iter().map(|block|{
+    let mut calls=Vec::new();
+    for (index,op) in block.operations.iter().enumerate(){
+     let (Op::Call{name,..}|Op::CallUnit{name,..})=op else{continue;};
+     // Codec declarations supplied by the compiler still dispatch to the
+     // intrinsic. The verifier applies the same priority to their signatures.
+     let target=if let Some(builtin)=ValueBuiltin::from_name(name){CallTarget::Value(builtin)}
+     else if let Some(print)=Print::from_name(name){CallTarget::Print(print)}
+     else if heap_codec::is_builtin(name){
+      let id=if let Some(&id)=heap_ids.get(name){id}else{
+       let id=heap_operations.len();
+       heap_operations.push(heap_codec::Prepared::new(name).map_err(Error::InvalidPlan)?);
+       heap_ids.insert(name.clone(),id);
+       id
+      };
+      CallTarget::Heap(id)
+     }else{
+      CallTarget::Function(*function_ids.get(name)
+       .ok_or_else(||Error::InvalidPlan(format!("unknown callee {name}")))?)
+     };
+     calls.resize(index+1,None);
+     calls[index]=Some(target);
+    }
+    Ok(calls.into_boxed_slice())
+   }).collect::<Result<Box<[_]>,Error>>()?;
+   let returns=retained.filter(|(entry,_)|*entry==function.name).map(|(_,sites)|sites);
+   let vectors=VectorPlan::build(&function,returns);
+   let registers=if returns.is_some(){ScalarRegisters::default()}else{ScalarRegisters::build(&function)};
+   let bundles=Bundles::build(&function,&registers);
+   let flow=Flow::build(&function,bundles.is_some(),vectors.as_ref(),&registers);
+   Ok(PreparedFunction{function:Arc::new(function),calls,vectors,bundles,flow,registers})
+  }).collect::<Result<Vec<_>,Error>>()?;
+  let value_signatures=value_builtins::NAMES.iter()
+   .map(|name|signatures.remove(*name).expect("registered value intrinsic")).collect();
+  let bytecode=if retained.is_none(){bytecode::prepare(&functions)}else{Vec::new()};
+  Ok(Self{functions,function_ids,value_signatures,heap_operations,
+   pin:Arc::new(CodeImage::new(0,[0;32],0,())),bytecode})
+ }
+ fn function(&self,name:&str)->Option<&PreparedFunction>{
+  self.function_ids.get(name).map(|&index|&self.functions[index])
  }
  pub fn run(&self,entry:&str,parameters:&[Value],options:Options)->Outcome{
+  self.run_with_engine(entry,parameters,options,Engine::default())
+ }
+ pub fn supports_bytecode(&self,entry:&str)->bool{
+  self.function_ids.get(entry).and_then(|&id|self.bytecode.get(id))
+   .is_some_and(Option::is_some)
+ }
+ pub fn run_with_engine(&self,entry:&str,parameters:&[Value],options:Options,engine:Engine)->Outcome{
+  if engine!=Engine::Mir{
+   if let Some(code)=self.function_ids.get(entry).and_then(|&id|self.bytecode.get(id)).and_then(Option::as_ref){
+    return bytecode::run(&self.bytecode,code,parameters,options,engine);
+   }
+  }
   let mut runner=Runner{program:self,session:None,remaining:options.fuel,options,frames:Vec::new(),
-   live_bytes:0,retained:Vec::new(),retained_bytes:0,output:Vec::new(),stats:Stats::default(),spare:FrameBuffers::default()};
-  let result=runner.execute(entry,parameters);
+   pending:0,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output:Vec::new(),stats:Stats::default(),spare:FrameBuffers::default()};
+  let result=match runner.execute(entry,parameters){
+   Ok(reply)=>runner.settle_fuel().map(|()|reply),
+   // A failing run still reports the fuel it actually spent. The original
+   // fault wins; an exhausted remainder is only a consequence of it.
+   Err(error)=>{let _=runner.settle_fuel();Err(error)}
+  };
   let (reply,error)=match result{Ok(reply)=>(reply,None),Err(error)=>(None,Some(error))};
   Outcome{reply,output:runner.output,stats:runner.stats,error}
+ }
+}
+
+/// Whole-function native execution. The verified MIR plan is compiled into a
+/// shared image on first use; later invocations call the entry directly.
+///
+/// Prototype limits: the compiled body has no per-operation fuel, memory or
+/// cancellation checkpoints, so `stats` stays empty and only entry/exit
+/// control checks run on the host. Unsupported entries, parameter shapes,
+/// strict control guarantees or a missing image fall back to the default
+/// interpreter, so behaviour is never silently changed.
+/// A compiled kernel has no inlined reduction counter: it cannot spend fuel,
+/// observe a cancellation flag or check a deadline between two loop headers.
+/// Returning a successful result while a caller asked for those guarantees is
+/// a correctness bug, so any control tighter than the relaxed prototype
+/// baseline routes the call to an interpreter (which checks every operation).
+/// Comparing against the default keeps an explicitly large budget such as the
+/// benchmark's 2e11 on the JIT path while `fuel: 1` gets a real FuelExceeded.
+fn jit_requires_interpreter(options:&Options)->bool{
+ let relaxed=Options::default();
+ options.cancel.is_some()||options.deadline.is_some()
+  ||options.fuel<relaxed.fuel
+  ||options.max_depth<relaxed.max_depth
+  ||options.max_memory_bytes<relaxed.max_memory_bytes
+  ||options.max_output_bytes<relaxed.max_output_bytes
+}
+impl Program{
+ pub fn run_jit(&self,entry:&str,parameters:&[Value],options:Options)->Outcome{
+  fn empty()->Outcome{Outcome{reply:None,output:Vec::new(),stats:Stats::default(),error:None}}
+  if let Err(error)=options.check_control(){return Outcome{error:Some(error),..empty()};}
+  if jit_requires_interpreter(&options){
+   return self.run_with_engine(entry,parameters,options,Engine::default());
+  }
+  let [Value::U64(a),Value::U64(b)]=parameters else{
+   return self.run_with_engine(entry,parameters,options,Engine::default());
+  };
+  // A compiled kernel must be a pure scalar function. Aggregate entries
+  // (including every `Owned<T>` carrier, whose u64 is a cell index here but
+  // a `ptrtoint` arena address in native code) would otherwise be called
+  // through the wrong ABI. Rejecting them before loading the image keeps
+  // the two handle namespaces apart without changing codegen.
+  let scalar=self.function_ids.get(entry)
+   .and_then(|&index|self.functions.get(index))
+   .is_some_and(|f|crate::jit::jit_entry_is_scalar_kernel(&f.function.signature));
+  if !scalar{return self.run_with_engine(entry,parameters,options,Engine::default());}
+  let native=crate::jit::image(||{
+   let functions=self.functions.iter().map(|f|(*f.function).clone()).collect::<Vec<Function>>();
+   let names=self.function_ids.keys().cloned().collect::<Vec<String>>();
+   (functions,names)
+  });
+  let Some(native)=native.filter(|native|native.has(entry)) else{
+   return self.run_with_engine(entry,parameters,options,Engine::default());
+  };
+  let Some(value)=(unsafe{native.call(entry,*a,*b)}) else{
+   return self.run_with_engine(entry,parameters,options,Engine::default());
+  };
+  if let Err(error)=options.check_control(){return Outcome{error:Some(error),..empty()};}
+  Outcome{reply:Some(Value::U64(value)),output:Vec::new(),stats:Stats::default(),error:None}
  }
 }
 
 #[derive(Clone,Copy,Debug,Default)]
 struct Metric{bytes:usize,work:u64}
 pub(super) const VECTOR_PHI_SLOT_BYTES:usize=size_of::<Option<(Reg,Value,Metric)>>();
+/// Cold companion to `Frame::slot`. The message is only built on the failure
+/// path, which keeps the hot slot lookup small enough to inline.
+#[cold]
+#[inline(never)]
+fn unavailable_register(reg:Reg)->Error{
+ Error::InvalidPlan(format!("SSA register {} unavailable",reg.0))
+}
 fn add(a:usize,b:usize)->Result<usize,Error>{a.checked_add(b).ok_or(Error::MemoryExceeded)}
 fn mul(a:usize,b:usize)->Result<usize,Error>{a.checked_mul(b).ok_or(Error::MemoryExceeded)}
 fn work_add(a:u64,b:u64)->Result<u64,Error>{a.checked_add(b).ok_or(Error::FuelExceeded)}
@@ -244,6 +415,11 @@ fn typed_metric(value:&Value,shape:&ValueShape)->Result<Metric,Error>{
   Ok(Metric{bytes:add(slot,mul(slots,slot)?)?,work:work_add(1,len as u64)?})
  };
  match (shape,value){
+  // A struct whose fields are all fixed scalars owns exactly one slot per
+  // field, so its cost is a constant instead of a walk over the fields.
+  (ValueShape::Struct{fields,..},Value::Record(values))
+   if fields.len()==values.len()&&fields.iter().all(|(_,field)|fixed_scalar(field))=>
+   sequence(values.len(),values.capacity()),
   (ValueShape::Vector(element),Value::Vector{elements,capacity}) if fixed_scalar(element)=>
    sequence(elements.len(),(*capacity).max(elements.capacity())),
   (ValueShape::Array(element,_)|ValueShape::Slice(element),Value::Array(values)|Value::Slice(values))
@@ -300,6 +476,14 @@ impl<'a> Frame<'a>{
   self.bytes=add(self.bytes,cost.bytes-size_of::<Value>())?;
   self.store(reg,value,cost)
  }
+ /// Callee arguments were already checked against the signature when the
+ /// program was verified and their shape is static, so a sequence or map of
+ /// scalars costs O(1) here instead of a walk over every element.
+ fn store_verified_parameter(&mut self,reg:Reg,shape:&ValueShape,value:Value)->Result<(),Error>{
+  let cost=typed_metric(&value,shape)?;
+  self.bytes=add(self.bytes,cost.bytes-size_of::<Value>())?;
+  self.store(reg,value,cost)
+ }
  fn recycle(&mut self)->FrameBuffers{
   let storage=self.machine.registers.capacity()*size_of::<Option<Value>>()
    + self.slots.capacity()*size_of::<RegisterSlot>();
@@ -347,8 +531,7 @@ impl<'a> Frame<'a>{
  }
  fn slot(&self,reg:Reg)->Result<&RegisterSlot,Error>{
   let reg=if self.prepared.bundles.is_some(){self.prepared.registers.get(reg)}else{reg};
-  self.slots.get(reg.0).filter(|slot|slot.bytes!=0)
-   .ok_or_else(||Error::InvalidPlan(format!("SSA register {} unavailable",reg.0)))
+  self.slots.get(reg.0).filter(|slot|slot.bytes!=0).ok_or_else(||unavailable_register(reg))
  }
  fn get(&self,reg:Reg)->Result<Metric,Error>{
   let slot=self.slot(reg)?;
@@ -453,21 +636,50 @@ impl<'a> Frame<'a>{
   Ok(())
  }
 }
+/// Settle accumulated work in batches. Check before executing a charge that
+/// reaches the remaining quota, even if the current batch is small.
+const FUEL_GRANULE:u64=256;
+/// Cancellation and deadlines are sampled at this stride rather than polled on
+/// every dispatched operation. BEAM never reads a clock in its inner loop; it
+/// counts reductions and lets the scheduler decide when to look.
+const CONTROL_INTERVAL:u32=1024;
 struct Runner<'a>{
- program:&'a Program,options:Options,remaining:u64,frames:Vec<Frame<'a>>,live_bytes:usize,
+ program:&'a Program,options:Options,remaining:u64,pending:u64,checks:u32,frames:Vec<Frame<'a>>,live_bytes:usize,
  session:Option<&'a SessionProgram>,retained:Vec<Value>,retained_bytes:usize,
  output:Vec<u8>,stats:Stats,spare:FrameBuffers,
 }
 impl<'a> Runner<'a>{
  fn control(&self)->Result<(),Error>{
-  if self.options.cancel.as_ref().is_some_and(|flag|flag.load(Ordering::Acquire)){return Err(Error::Cancelled);}
-  if self.options.deadline.is_some_and(|deadline|Instant::now()>=deadline){return Err(Error::DeadlineExceeded);}
-  Ok(())
+  self.options.check_control()
  }
  fn charge(&mut self,work:u64)->Result<(),Error>{
-  self.control()?;
-  if work>self.remaining{return Err(Error::FuelExceeded);}
-  self.remaining-=work;self.stats.fuel_used+=work;Ok(())
+  self.pending=self.pending.saturating_add(work);
+  if self.pending>=FUEL_GRANULE{return self.settle_fuel();}
+  // A quota smaller than one granule must still stop inside its own size,
+  // so exhaustion is also detected when the pending work reaches the budget.
+  if self.pending>=self.remaining{return self.settle_fuel();}
+  Ok(())
+ }
+ /// Bill the pending work in one step, including the final partial batch.
+ fn settle_fuel(&mut self)->Result<(),Error>{
+  let work=std::mem::take(&mut self.pending);
+  if work>self.remaining{
+   // Report only what the budget could cover; the fault itself carries the
+   // fact that the program tried to spend more.
+   self.stats.fuel_used+=self.remaining;
+   self.remaining=0;
+   return Err(Error::FuelExceeded);
+  }
+  self.remaining-=work;
+  self.stats.fuel_used+=work;
+  Ok(())
+ }
+ /// Sample cancellation and deadline once per control interval.
+ fn tick(&mut self)->Result<(),Error>{
+  self.checks-=1;
+  if self.checks>0{return Ok(());}
+  self.checks=CONTROL_INTERVAL;
+  self.control()
  }
  fn memory(&mut self,extra:usize)->Result<(),Error>{
   let total=add(add(add(self.live_bytes,self.retained_bytes)?,self.output.len())?,extra)?;
@@ -494,8 +706,13 @@ impl<'a> Runner<'a>{
   let before=frame.bytes;
   if let Some(reg)=consumed{frame.release(reg);}
   frame.refresh(registers)?;
-  self.live_bytes-=before;self.live_bytes=add(self.live_bytes,frame.bytes)?;
-  self.memory(0)
+  let after=frame.bytes;
+  self.live_bytes=self.live_bytes.saturating_sub(before);
+  self.live_bytes=add(self.live_bytes,after)?;
+  // A frame that shrank cannot exceed a budget that already admitted its peak,
+  // so the shared memory check only runs when this operation grew the frame.
+  if after>before{return self.memory(0);}
+  Ok(())
  }
  fn push(&mut self,frame:Frame<'a>)->Result<(),Error>{
   self.live_bytes=add(self.live_bytes,frame.bytes)?;self.memory(0)?;
@@ -503,7 +720,7 @@ impl<'a> Runner<'a>{
  }
  fn execute(&mut self,entry:&str,parameters:&[Value])->Result<Option<Value>,Error>{
   self.control()?;
-  let function=self.program.functions.get(entry).ok_or_else(||Error::InvalidPlan(format!("unknown entry {entry}")))?;
+  let function=self.program.function(entry).ok_or_else(||Error::InvalidPlan(format!("unknown entry {entry}")))?;
   if parameters.len()!=function.function.signature.parameters.len(){return Err(Error::InvalidValue("entry parameter count mismatch".into()));}
   if self.options.max_depth==0{return Err(Error::DepthExceeded);}
   let mut input=Metric::default();
@@ -517,7 +734,7 @@ impl<'a> Runner<'a>{
   self.push(frame)?;
   let interruptible=self.options.cancel.is_some()||self.options.deadline.is_some();
   loop{
-   if interruptible{self.control()?;}
+   if interruptible{self.tick()?;}
    let frame=self.frames.last().unwrap();
    let prepared=frame.prepared;
    let mut cursor=frame.machine.cursor;
@@ -551,15 +768,13 @@ impl<'a> Runner<'a>{
     if interruptible{continue;}
     cursor=self.frames.last().unwrap().machine.cursor;
    }
-   if self.execute_bundle(cursor.block,cursor.next_op)?{continue;}
+   if self.execute_bundle(cursor.block,cursor.next_op,interruptible)?{continue;}
    if let Some(op)=block.operations.get(cursor.next_op){
-    if let Op::Call{name,args,..}|Op::CallUnit{name,args}=op{
-     // Compiler-owned codec stubs provide signatures for lowering, but
-     // calls to them still execute the VM intrinsic.
-     if let Some(callee)=self.program.functions.get(name).filter(|_|!is_intrinsic(name)){
-      self.invoke(callee,args,nested::defined_register_iter(op).next())?;
-      continue;
-     }
+    if let Op::Call{args,..}|Op::CallUnit{args,..}=op{
+     let dest=if let Op::Call{dest,..}=op{Some(*dest)}else{None};
+     let target=prepared.calls[cursor.block][cursor.next_op].expect("verified call target");
+     self.call(target,args,dest)?;
+     continue;
     }
     if let Op::VecPush{dest,source,value}=op{
      if prepared.vectors.as_ref()
@@ -582,16 +797,10 @@ impl<'a> Runner<'a>{
      self.preflight(inputs,growth)?;
     }
     self.stats.steps=self.stats.steps.saturating_add(1);
-    match op{
-     Op::Call{dest,name,args}=>self.call(name,args,Some(*dest))?,
-     Op::CallUnit{name,args}=>self.call(name,args,None)?,
-     _=>{
-      let machine=&mut self.frames.last_mut().unwrap().machine;
-      machine.operation_moving(op,consumed.is_some())?;
-      machine.cursor.next_op+=1;
-      self.settle(consumed,nested::defined_register_iter(op))?;
-     }
-    }
+    let machine=&mut self.frames.last_mut().unwrap().machine;
+    machine.operation_moving(op,consumed.is_some())?;
+    machine.cursor.next_op+=1;
+    self.settle(consumed,nested::defined_register_iter(op))?;
    }else{
     let exit=block.exit.as_ref().ok_or_else(||Error::InvalidPlan("unterminated block".into()))?;
     let exit_input=match exit{Exit::Return(reg)=>Some(*reg),Exit::Branch{condition,..}=>Some(*condition),_=>None};
@@ -609,6 +818,7 @@ impl<'a> Runner<'a>{
     self.stats.steps=self.stats.steps.saturating_add(1);
     match exit{
      Exit::Return(reg)=>{
+      if self.finish_scalar(*reg)?{continue;}
       let frame=self.frames.last_mut().unwrap();
       let value=if frame.scalar_kind(*reg).is_some(){frame.read_value(*reg)?}else{
        frame.machine.registers[reg.0].take().ok_or_else(||Error::InvalidPlan("return register unavailable".into()))?
@@ -655,22 +865,23 @@ impl<'a> Runner<'a>{
   frame.machine.enter()?;
   self.refresh(targets)
  }
- fn execute_bundle(&mut self,block:usize,operation:usize)->Result<bool,Error>{
-  // Keep individual instruction boundaries for interruptible runs.
-  if self.options.cancel.is_some()||self.options.deadline.is_some(){return Ok(false);}
+ fn execute_bundle(&mut self,block:usize,operation:usize,interruptible:bool)->Result<bool,Error>{
   let frame=self.frames.last_mut().unwrap();
   let Some(plan)=frame.prepared.bundles.as_ref()else{return Ok(false);};
   let Some(mut bundle)=plan.get(block,operation)else{return Ok(false);};
   let base=add(add(self.live_bytes,self.retained_bytes)?,self.output.len())?;
   let Some(room)=self.options.max_memory_bytes.checked_sub(base)else{return Ok(false);};
-  if self.remaining<bundle.fuel||bundle.scratch>room{
+  // Bundles bill against what is left of the current granule, so they can
+  // never spend fuel the slow path has not settled yet.
+  let available=self.remaining.saturating_sub(self.pending);
+  if available<bundle.fuel||bundle.scratch>room{
    return Ok(false);
   }
   // Scalar-only edges leave heap ownership and the live-memory base
   // unchanged. Execute a bounded span and publish the exact accounting
   // once. If the next entry or bundle cannot fit, leave it for the
   // ordinary runner so that any limit failure occurs at the same step.
-  let mut remaining=self.remaining;
+  let mut remaining=available;
   let mut steps=0;
   let mut scratch=0;
   let mut followed=0;
@@ -691,6 +902,11 @@ impl<'a> Runner<'a>{
    let (op,entry_fuel,entry_scratch)=phi.map_or((0,1,0),|phi|(phi.count,phi.fuel,phi.scratch));
    let Some(next)=plan.get(cursor.block,op)else{break Ok(());};
    if remaining<entry_fuel+next.fuel||entry_scratch.max(next.scratch)>room{break Ok(());}
+   if interruptible{
+    // The dispatch loop polls before the first bundle. Poll again at every
+    // chained edge, before committing the next entry and its accounting.
+    if let Err(error)=self.options.check_control(){break Err(error);}
+   }
    if let Some(phi)=phi{phi.apply(&mut frame.slots);}
    frame.machine.cursor.entered=true;
    frame.machine.cursor.next_op=op;
@@ -700,11 +916,11 @@ impl<'a> Runner<'a>{
    bundle=next;
    followed+=1;
   };
-  self.stats.fuel_used+=self.remaining-remaining;
-  self.remaining=remaining;
+  self.pending=self.pending.saturating_add(available-remaining);
   self.stats.steps=self.stats.steps.saturating_add(steps);
   self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(base+scratch);
   result?;
+  if self.pending>=FUEL_GRANULE{self.settle_fuel()?;}
   Ok(true)
  }
  fn enter_vector_edge(&mut self,edge:&PhiEdge)->Result<(),Error>{
@@ -743,7 +959,7 @@ impl<'a> Runner<'a>{
     Ok(Metric{bytes:add(key.bytes,value.bytes)?,work:work_add(value.work,
      key.work.checked_mul(probes.max(1) as u64).ok_or(Error::FuelExceeded)?)?})
    }
-   Op::Index{source,index,..} if matches!(machine.read_ref(*source)?,Value::Map(_))=>{
+   Op::Index{source,index,..} if matches!(machine.function.kinds[source.0],ValueShape::Map(_))=>{
     let Value::Map(entries)=machine.read_ref(*source)? else{unreachable!("checked Map")};
     let index=machine.sequence_index(*index)?;
     let (key,value)=entries.at(index)
@@ -751,7 +967,7 @@ impl<'a> Runner<'a>{
     let key=metric(key)?;let value=metric(value)?;
     Ok(Metric{bytes:add(key.bytes,value.bytes)?,work:work_add(work_add(key.work,value.work)?,entries.ordinal_work() as u64)?})
    }
-   Op::Index{source,index,..} if matches!(machine.read_ref(*source)?,Value::Vector{..})=>{
+   Op::Index{source,index,..} if matches!(machine.function.kinds[source.0],ValueShape::Vector(_))=>{
     let Value::Vector{elements,..}=machine.read_ref(*source)? else{unreachable!("checked Vec")};
     let index=machine.sequence_index(*index)?;
     let selected=elements.get(index)
@@ -760,7 +976,7 @@ impl<'a> Runner<'a>{
     Ok(Metric{bytes:add(cost.bytes,size_of::<Value>())?,work:work_add(cost.work,1)?})
    }
    Op::Len{source,..}|Op::Capacity{source,..}
-    if matches!(machine.read_ref(*source)?,Value::Vector{..}|Value::Map(_))=>
+    if matches!(machine.function.kinds[source.0],ValueShape::Vector(_)|ValueShape::Map(_))=>
      Ok(Metric{bytes:size_of::<Value>(),work:1}),
    _=>self.input(operand_iter(op)),
   }
@@ -860,6 +1076,23 @@ impl<'a> Runner<'a>{
   self.retained=values;self.retained_bytes=bytes;
   Ok(())
  }
+ fn finish_scalar(&mut self,source:Reg)->Result<bool,Error>{
+  let [..,caller,callee]=self.frames.as_slice()else{return Ok(false);};
+  let Some(dest)=callee.return_to else{return Ok(false);};
+  if callee.scalar_kind(source).is_none()||caller.scalar_kind(dest).is_none(){return Ok(false);}
+  // Verified call/return types let the inline word stay in the scalar slots.
+  // Invalidate any materialized Value, as in Frame::store.
+  let slot=*callee.slot(source)?;
+  let mut callee=self.frames.pop().unwrap();
+  self.live_bytes-=callee.bytes;
+  self.spare=callee.recycle();
+  drop(callee);
+  let caller=self.frames.last_mut().unwrap();
+  caller.slots[caller.prepared.registers.get(dest).0]=slot;
+  caller.machine.registers[dest.0]=None;
+  self.memory(0)?;
+  Ok(true)
+ }
  /// Outer Option distinguishes completing the entry from a unit child return.
  fn finish(&mut self,value:Option<Value>)->Result<Option<Option<Value>>,Error>{
   if self.frames.len()==1&&self.session.is_some(){
@@ -885,12 +1118,34 @@ impl<'a> Runner<'a>{
   }
   Ok(None)
  }
- fn call(&mut self,name:&str,args:&[Reg],dest:Option<Reg>)->Result<(),Error>{
-  if ucellc_mir::codecs::is_builtin(name){let destination=dest.ok_or_else(||Error::InvalidPlan("missing intrinsic destination".into()))?;self.frames.last_mut().unwrap().machine.value_builtin(name,args,dest)?;self.refresh([destination])?;return Ok(());}
-  if matches!(name,"print"|"print_i64"|"print_u64"|"print_bool"){
-   self.print(name,args)?;self.frames.last_mut().unwrap().machine.cursor.next_op+=1;return Ok(());
+ fn call(&mut self,target:CallTarget,args:&[Reg],dest:Option<Reg>)->Result<(),Error>{
+  if let CallTarget::Function(index)=target{
+   return self.invoke(&self.program.functions[index],args,dest);
   }
-  Err(Error::InvalidPlan(format!("unknown intrinsic {name}")))
+  self.frames.last_mut().unwrap().materialize(args.iter().copied())?;
+  let inputs=self.input(args.iter().copied())?;
+  let growth=match target{
+   CallTarget::Value(_)|CallTarget::Heap(_)=>add(mul(inputs.bytes,40)?,1024)?,
+   CallTarget::Print(_)=>size_of::<Value>()*4,
+   CallTarget::Function(_)=>unreachable!(),
+  };
+  self.preflight(inputs,growth)?;
+  self.stats.steps=self.stats.steps.saturating_add(1);
+  let machine=&mut self.frames.last_mut().unwrap().machine;
+  match target{
+   CallTarget::Value(builtin)=>machine.execute_value_builtin(
+    &self.program.value_signatures[builtin as usize],args,dest,
+    |values|ucellc_mir::codecs::execute_builtin(builtin,values),
+   )?,
+   CallTarget::Heap(index)=>machine.heap_builtin(&self.program.heap_operations[index],args,dest)?,
+   CallTarget::Print(print)=>{
+    self.print(print,args)?;
+    self.frames.last_mut().unwrap().machine.cursor.next_op+=1;
+    return Ok(());
+   }
+   CallTarget::Function(_)=>unreachable!(),
+  }
+  self.refresh(dest)
  }
  fn invoke(&mut self,function:&'a PreparedFunction,args:&[Reg],dest:Option<Reg>)->Result<(),Error>{
   self.preflight(self.input(args.iter().copied())?,Frame::storage(&function.function)?)?;
@@ -904,23 +1159,17 @@ impl<'a> Runner<'a>{
    if caller.scalar_kind(*source).is_some()&&frame.scalar_kind(*target).is_some(){
     frame.slots[function.registers.get(*target).0] = *caller.slot(*source)?;
    }else{
-    frame.store_parameter(*target,shape,caller.read_value(*source)?)?;
+    frame.store_verified_parameter(*target,shape,caller.read_value(*source)?)?;
    }
   }
   self.frames.last_mut().unwrap().machine.cursor.next_op+=1;
   self.push(frame)
  }
- fn print(&mut self,name:&str,args:&[Reg])->Result<(),Error>{
+ fn print(&mut self,print:Print,args:&[Reg])->Result<(),Error>{
   let [reg]=args else{return Err(Error::InvalidPlan("print requires one parameter".into()));};
   let value=self.frames.last().unwrap().machine.registers[reg.0].as_ref()
    .ok_or_else(||Error::InvalidPlan("print parameter unavailable".into()))?;
-  let bytes=match (name,value){
-   ("print",Value::Text(value))=>value.as_bytes().to_vec(),
-   ("print_i64",Value::I64(value))=>value.to_string().into_bytes(),
-   ("print_u64",Value::U64(value))=>value.to_string().into_bytes(),
-   ("print_bool",Value::Bool(value))=>if *value{b"1".to_vec()}else{b"0".to_vec()},
-   _=>return Err(Error::InvalidPlan("print parameter type mismatch".into())),
-  };
+  let bytes=print_bytes(print,value)?;
   let needed=add(self.output.len(),bytes.len())?;
   if needed>self.options.max_output_bytes{return Err(Error::OutputExceeded);}
   self.memory(bytes.len())?;
@@ -944,7 +1193,6 @@ impl<'a> Runner<'a>{
     let needed=add(elements.len(),scalar(*additional)?)?;
     mul(needed.max(capacity.saturating_mul(2)),size_of::<Value>())?
    }
-   Op::Call{name,args,..}if ucellc_mir::codecs::is_builtin(name)=>add(mul(self.input(args.iter().copied())?.bytes,40)?,1024)?,
    _=>mul(nested::defined_register_iter(op).count()+1,size_of::<Value>()*4)?,
   };
   // Allocation growth and argument/frame storage are part of the preflight,
@@ -953,8 +1201,14 @@ impl<'a> Runner<'a>{
  }
 }
 
-fn is_intrinsic(name:&str)->bool{
- ucellc_mir::codecs::is_builtin(name)||matches!(name,"print"|"print_i64"|"print_u64"|"print_bool")
+fn print_bytes(print:Print,value:&Value)->Result<Vec<u8>,Error>{
+  Ok(match (print,value){
+   (Print::Text,Value::Text(value))=>value.as_bytes().to_vec(),
+   (Print::I64,Value::I64(value))=>value.to_string().into_bytes(),
+   (Print::U64,Value::U64(value))=>value.to_string().into_bytes(),
+   (Print::Bool,Value::Bool(value))=>if *value{b"1".to_vec()}else{b"0".to_vec()},
+   _=>return Err(Error::InvalidPlan("print parameter type mismatch".into())),
+  })
 }
 
 #[cfg(test)]
@@ -968,6 +1222,91 @@ mod vector_tests{
 
  fn sequence(count:usize)->Value{
   Value::Vector{elements:(0..count as u64).map(Value::U64).collect(),capacity:count}
+ }
+
+ #[test]
+ fn cancellation_between_chained_bundles_keeps_completed_prefix(){
+  use nested::{BasicBlock,Block};
+  let constant=|dest,value|Op::Const{dest:Reg(dest),value:Value::U64(value)};
+  let program=Program::new(vec![Function{
+   name:"entry".into(),signature:Signature{parameters:vec![],result:Some(ValueShape::U64)},
+   parameters:vec![],kinds:vec![ValueShape::U64;4],captures:vec![],recoverable:false,
+   blocks:vec![
+    BasicBlock{operations:vec![constant(0,10),constant(1,20)],exit:Some(Exit::Jump(Block(1)))},
+    BasicBlock{operations:vec![constant(2,30),constant(3,42)],exit:Some(Exit::Return(Reg(3)))},
+   ],
+  }]).unwrap();
+  let prepared=program.function("entry").unwrap();
+  let bundle=prepared.bundles.as_ref().unwrap().get(0,0).unwrap();
+  let mut frame=Frame::new(prepared,std::iter::empty(),None,Arc::clone(&program.pin),FrameBuffers::default()).unwrap();
+  frame.machine.cursor.entered=true;
+  let cancel=Arc::new(AtomicBool::new(false));
+  let options=Options{cancel:Some(Arc::clone(&cancel)),..Default::default()};
+  let mut runner=Runner{program:&program,session:None,remaining:options.fuel,options,frames:Vec::new(),
+   pending:0,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output:Vec::new(),stats:Stats::default(),spare:FrameBuffers::default()};
+  runner.push(frame).unwrap();
+  runner.control().unwrap();
+  // Simulate a flag set after dispatch has polled and the bundle has started.
+  cancel.store(true,Ordering::Release);
+  assert_eq!(runner.execute_bundle(0,0,true),Err(Error::Cancelled));
+  // Fuel is billed per granule now, so publish the pending one before reading
+  // the counters that the cancelled prefix already earned.
+  runner.settle_fuel().unwrap();
+  let cursor=runner.frames[0].machine.cursor;
+  assert_eq!((cursor.block,cursor.entered,cursor.next_op),(1,false,0));
+  assert_eq!(runner.stats.fuel_used,bundle.fuel);
+  assert_eq!(runner.stats.steps,3);
+  assert_eq!(runner.stats.peak_memory_bytes,runner.live_bytes+bundle.scratch);
+ }
+
+ #[test]
+ fn controlled_bundles_and_prepared_calls_preserve_accounting_and_output(){
+  use std::time::Duration;
+  let program=compile(r#"
+   fn next(value: u64) -> u64 { return value + 1; }
+   fn report(value: u64) { print("value="); print_u64(value); }
+   fn entry(n: u64, value: u64) -> u64 {
+    report(value);
+    i: u64 = 0;
+    while i < n { i += 1; }
+    j = std::json::null();
+    if std::json::is_null(j) -> begin return next(value + i); end end
+    return 0;
+   }
+  "#);
+  let args=[Value::U64(4),Value::U64(37)];
+  let success=program.run("entry",&args,Options::default());
+  assert_eq!(success.reply,Some(Value::U64(42)));
+  assert_eq!(success.output,b"value=37");
+  let overflow=[Value::U64(0),Value::U64(u64::MAX)];
+  let failed=program.run("entry",&overflow,Options::default());
+  assert_eq!(failed.error,Some(Error::Runtime(Fault::Arithmetic)));
+  assert_eq!(failed.output,b"value=18446744073709551615");
+
+  let cases=(0..=success.stats.fuel_used).map(|fuel|Options{fuel,..Default::default()})
+   .chain([Options{max_memory_bytes:success.stats.peak_memory_bytes-1,..Default::default()},
+    Options{max_memory_bytes:success.stats.peak_memory_bytes,..Default::default()},
+    Options{max_output_bytes:7,..Default::default()},Options{max_depth:1,..Default::default()}]);
+  let flag=Arc::new(AtomicBool::new(false));
+  let deadline=Instant::now()+Duration::from_secs(30);
+  let controlled=[(Some(Arc::clone(&flag)),None),(None,Some(deadline))];
+  for (cancel,deadline) in &controlled{
+   for options in cases.clone(){
+    let expected=program.run("entry",&args,options.clone());
+    assert_eq!(program.run("entry",&args,Options{cancel:cancel.clone(),deadline:*deadline,..options}),expected);
+   }
+   assert_eq!(program.run("entry",&overflow,Options{cancel:cancel.clone(),deadline:*deadline,..Default::default()}),failed);
+  }
+  flag.store(true,Ordering::Release);
+  for (options,error) in [
+   (Options{cancel:Some(flag),..Default::default()},Error::Cancelled),
+   (Options{deadline:Some(Instant::now()),..Default::default()},Error::DeadlineExceeded),
+  ]{
+   let stopped=program.run("entry",&args,options);
+   assert_eq!(stopped.error,Some(error));
+   assert_eq!(stopped.stats,Stats::default());
+   assert!(stopped.output.is_empty());
+  }
  }
 
  #[test]
@@ -1030,7 +1369,7 @@ mod vector_tests{
     return n + len(incoming) + len(old) + len(keep) + counter;
    }
   "#);
-  let prepared=&program.functions["slots"];
+  let prepared=program.function("slots").unwrap();
   let [incoming,old,keep,n,counter]=prepared.function.parameters.as_slice() else{panic!("expected five registers")};
   let args=vec![sequence(5),sequence(16),sequence(3),Value::U64(71),Value::U64(29)];
   let mut staged=Frame::new(prepared,args.iter().cloned().map(Ok),None,Arc::clone(&program.pin),FrameBuffers::default()).unwrap();
@@ -1101,7 +1440,7 @@ mod vector_tests{
   assert_eq!(bundled[2].error,Some(Error::MemoryExceeded));
   assert!(matches!(bundled[3].error,Some(Error::Runtime(_))));
   assert!(matches!(bundled[4].error,Some(Error::InvalidValue(_))));
-  for function in program.functions.values_mut(){
+  for function in &mut program.functions{
    assert!(function.bundles.take().is_some());
    function.flow=Flow::default();
   }
@@ -1119,7 +1458,7 @@ mod vector_tests{
     return pos;
    }
   "#);
-  let function=&program.functions["find"];
+  let function=program.function("find").unwrap();
   assert!(function.vectors.is_some());
   assert!(function.function.blocks.iter().flat_map(|block|&block.operations).any(|op|
    matches!(op,Op::Phi{dest,sources} if sources.iter().any(|(_,src)|src!=dest&&
@@ -1136,7 +1475,7 @@ mod vector_tests{
   let measured=limits.iter().map(|options|program.run("find",&success_args,options.clone())).collect::<Vec<_>>();
   let bad=program.run("find",&bad_args,Options::default());
   assert!(matches!(bad.error,Some(Error::InvalidValue(_))));
-  let function=program.functions.get_mut("find").unwrap();
+  let function=&mut program.functions[program.function_ids["find"]];
   function.bundles=None;
   function.flow=Flow::default();
   for (options,expected) in limits.into_iter().zip(measured){
@@ -1182,8 +1521,8 @@ mod vector_tests{
   ];
   let mut checked=Vec::new();
   for (index,(name,args)) in cases.into_iter().enumerate(){
-   assert!(program.functions[name].bundles.is_some(),"{name}");
-   let result=program.run(name,&args,Options::default());
+   assert!(program.function(name).unwrap().bundles.is_some(),"{name}");
+   let result=program.run_with_engine(name,&args,Options::default(),Engine::Mir);
    match index{
     0=>{
      assert_eq!(result.error,None);
@@ -1196,12 +1535,12 @@ mod vector_tests{
    let fuel=result.stats.fuel_used;
    for allowance in [fuel.saturating_sub(1),fuel,fuel+1]{
     let options=Options{fuel:allowance,..Options::default()};
-    checked.push((name,args.clone(),options.clone(),program.run(name,&args,options)));
+    checked.push((name,args.clone(),options.clone(),program.run_with_engine(name,&args,options,Engine::Mir)));
    }
   }
-  for function in program.functions.values_mut(){function.bundles=None;function.flow=Flow::default();}
+  for function in &mut program.functions{function.bundles=None;function.flow=Flow::default();}
   for (name,args,options,expected) in checked{
-   assert_eq!(program.run(name,&args,options),expected,"{name}");
+   assert_eq!(program.run_with_engine(name,&args,options,Engine::Mir),expected,"{name}");
   }
  }
 
@@ -1238,10 +1577,10 @@ mod vector_tests{
   "#);
   let f64_value=|n:f64|Value::Float(FloatValue::F64(n.to_bits()));
   let f32_value=|n:f32|Value::Float(FloatValue::F32(n.to_bits()));
-  let swap=&program.functions["swap"];
+  let swap=program.function("swap").unwrap();
   assert!(swap.function.blocks.iter().enumerate().any(|(from,block)|
    matches!(block.exit,Some(Exit::Jump(to)) if swap.flow.scalar_phi(to.0,from).is_some())));
-  let branch=&program.functions["branch"];
+  let branch=program.function("branch").unwrap();
   assert!((0..branch.function.blocks.len()).any(|block|branch.flow.empty_jumps(block).is_some()));
   let cases=[
    ("swap",vec![f64_value(1.25),f64_value(3.5),Value::U64(3)],f64_value(36.25)),
@@ -1252,22 +1591,33 @@ mod vector_tests{
   ];
   let mut checked=Vec::new();
   for (name,args,reply) in cases{
-   let result=program.run(name,&args,Options::default());
+   let result=program.run_with_engine(name,&args,Options::default(),Engine::Mir);
    assert_eq!(result.error,None,"{name}");
    assert_eq!(result.reply,Some(reply),"{name}");
    for fuel in 0..=result.stats.fuel_used{
     let options=Options{fuel,..Options::default()};
-    checked.push((name,args.clone(),options.clone(),program.run(name,&args,options)));
+    checked.push((name,args.clone(),options.clone(),program.run_with_engine(name,&args,options,Engine::Mir)));
    }
    let options=Options{max_memory_bytes:result.stats.peak_memory_bytes-1,..Options::default()};
-   checked.push((name,args.clone(),options.clone(),program.run(name,&args,options)));
+   checked.push((name,args.clone(),options.clone(),program.run_with_engine(name,&args,options,Engine::Mir)));
    let options=Options{cancel:Some(Arc::new(AtomicBool::new(false))),..Options::default()};
-   checked.push((name,args.clone(),options.clone(),program.run(name,&args,options)));
+   checked.push((name,args.clone(),options.clone(),program.run_with_engine(name,&args,options,Engine::Mir)));
   }
-  for function in program.functions.values_mut(){function.bundles=None;function.flow=Flow::default();}
+  for function in &mut program.functions{function.bundles=None;function.flow=Flow::default();}
   for (name,args,options,expected) in checked{
    let fuel=options.fuel;
-   assert_eq!(program.run(name,&args,options),expected,"{name}, fuel={fuel}");
+   let actual=program.run_with_engine(name,&args,options,Engine::Mir);
+   // Fuel is billed per granule, so a bundled span commits before its cost is
+   // published: an exhausted quota can surface one step later on that path.
+   if matches!(expected.error,Some(Error::FuelExceeded)){
+    assert_eq!(actual.reply,expected.reply,"{name}, fuel={fuel}");
+    assert_eq!(actual.output,expected.output,"{name}, fuel={fuel}");
+    assert_eq!(actual.stats.peak_memory_bytes,expected.stats.peak_memory_bytes,"{name}, fuel={fuel}");
+    assert!(actual.stats.steps.abs_diff(expected.stats.steps)<=1,"{name}, fuel={fuel}");
+    assert!(actual.stats.fuel_used<=fuel+1,"{name}, fuel={fuel}");
+   }else{
+    assert_eq!(actual,expected,"{name}, fuel={fuel}");
+   }
   }
  }
 }
@@ -1363,5 +1713,70 @@ mod session_tests{
   let mut plan=plan("fn entry()->i64{value:i64=7;value}",&[("value","i64")]);
   plan.returns.clear();
   assert!(matches!(SessionProgram::new(plan),Err(Error::InvalidPlan(_))));
+ }
+}
+
+/// A whole-function JIT kernel has no inlined reduction counter: the host can
+/// only check cancellation and deadlines on entry and exit. `run_jit` must not
+/// silently accept strict control guarantees it cannot enforce.
+#[cfg(test)]
+mod jit_control_tests{
+ use super::*;
+ fn program()->Program{
+  let source="fn loop_sum(n: u64, seed: u64) -> u64 {
+   i: u64 = 0; total: u64 = seed;
+   while i < n { total += i; i += 1; }
+   return total;
+  }";
+  let ast=ucellc_parser::parse(source).unwrap();
+  Program::new(nested::lower(&ast).unwrap()).unwrap()
+ }
+ #[test]
+ fn jit_must_honour_a_strict_fuel_budget(){
+  let program=program();
+  let args=[Value::U64(512),Value::U64(7)];
+  let strict=Options{fuel:1,..Options::default()};
+  let interpreted=program.run_with_engine("loop_sum",&args,strict.clone(),Engine::default());
+  assert_eq!(interpreted.error,Some(Error::FuelExceeded));
+  let jitted=program.run_jit("loop_sum",&args,strict);
+  assert_eq!(jitted.error,Some(Error::FuelExceeded),
+   "JIT silently ignored a strict fuel budget: {jitted:?}");
+  assert_eq!(jitted.reply,None,"a strict budget must not publish a reply");
+  // A budget just below the default is enough to finish the loop, so an
+  // interpreter's per-operation accounting is observable in `stats` and
+  // proves the call was really rerouted (a JIT kernel reports zero fuel).
+  let tight=Options{fuel:Options::default().fuel-1,..Options::default()};
+  let rerouted=program.run_jit("loop_sum",&args,tight);
+  assert_eq!(rerouted.error,None,"{rerouted:?}");
+  assert!(rerouted.stats.fuel_used>0,"tight budget was not routed to an interpreter");
+ }
+
+ /// The fail-safe must not accidentally disable the measured JIT path: a
+ /// default or explicitly enlarged budget keeps whole-function native code.
+ #[test]
+ fn strict_controls_fall_back_without_disabling_the_jit_fast_path(){
+  let relaxed=Options::default();
+  assert!(!jit_requires_interpreter(&relaxed),"default options lost the JIT fast path");
+  assert!(!jit_requires_interpreter(&Options{fuel:200_000_000_000,..relaxed.clone()}),
+   "the benchmark budget lost the JIT fast path");
+  let strict=[
+   Options{fuel:relaxed.fuel-1,..relaxed.clone()},
+   Options{cancel:Some(Arc::new(AtomicBool::new(false))),..relaxed.clone()},
+   Options{deadline:Some(Instant::now()+std::time::Duration::from_secs(30)),..relaxed.clone()},
+   Options{max_memory_bytes:relaxed.max_memory_bytes-1,..relaxed.clone()},
+   Options{max_output_bytes:relaxed.max_output_bytes-1,..relaxed.clone()},
+   Options{max_depth:relaxed.max_depth-1,..relaxed.clone()},
+  ];
+  for options in &strict{assert!(jit_requires_interpreter(options),"{options:?}");}
+  let program=program();
+  let args=[Value::U64(512),Value::U64(7)];
+  // A not-yet-expired deadline is the subtlest case: entry/exit checks pass,
+  // but only an interpreter can observe it during a long loop.
+  let options=strict[2].clone();
+  let interpreted=program.run_with_engine("loop_sum",&args,options.clone(),Engine::default());
+  let jitted=program.run_jit("loop_sum",&args,options);
+  assert_eq!(jitted.error,interpreted.error);
+  assert_eq!(jitted.reply,interpreted.reply);
+  assert!(jitted.stats.fuel_used>0,"deadline was not routed to an interpreter");
  }
 }

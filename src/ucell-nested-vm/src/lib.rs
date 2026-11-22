@@ -29,6 +29,7 @@ pub mod async_effect_executor;
 pub mod retained_reply_queue;
 /// Ordinary synchronous Typed MIR execution; independent of Actor admission.
 pub mod eval;
+mod jit;
 mod eval_bundles;
 mod eval_flow;
 mod eval_registers;
@@ -55,6 +56,13 @@ use ucell_code_lifetime::CodeImage;
 use ucell_scheduler::{Runnable,SchedulerHandle};
 use ucellc_mir::nested::{self,Binary,Exit,Function,Op,Reg,Signature,TextQuery,Unary};
 use ucellc_mir::sum_layout::{SumVariant,Value,ValueShape};
+/// Cold companion to `read_ref`. Keeping the message formatting out of the
+/// dispatch path is what lets the hot accessor stay inlinable.
+#[cold]
+#[inline(never)]
+fn unavailable_register(reg:Reg)->Fault{
+ Fault::InvalidPlan(format!("SSA register {} unavailable",reg.0))
+}
 
 const MAX_QUANTUM:usize=16_384;
 const MAX_FRAME_REGISTERS:usize=2_048;
@@ -187,8 +195,7 @@ impl Machine{
    .ok_or_else(||Fault::InvalidPlan("unknown typed register".into()))
  }
  fn read_ref(&self,r:Reg)->Result<&Value,Fault>{
-  self.registers.get(r.0).and_then(|v|v.as_ref())
-   .ok_or_else(||Fault::InvalidPlan(format!("SSA register {} unavailable",r.0)))
+  self.registers.get(r.0).and_then(|v|v.as_ref()).ok_or_else(||unavailable_register(r))
  }
  fn read(&self,r:Reg)->Result<Value,Fault>{self.read_ref(r).cloned()}
  /// An ordinary return retires this register frame. Transfer its value rather
@@ -446,15 +453,23 @@ impl Machine{
    }
    Op::Index{dest,source,index}=>{
     let index=self.sequence_index(*index)?;
-    match self.read_ref(*source)?{
-     Value::Bytes(bytes)=>return self.write(*dest,Value::U64(u64::from(*bytes.get(index)
-      .ok_or_else(||Fault::InvalidValue("binary index out of bounds".into()))?))),
-     Value::Map(entries)=>{
-      let (key,value)=entries.at(index).cloned()
-       .ok_or_else(||Fault::InvalidValue("map generator index out of bounds".into()))?;
-      return self.write(*dest,Value::Record(vec![key,value]));
-     },
-     _=>{},
+    // The verified register type already names the container, so each branch
+    // reads the value once instead of probing it and then re-reading it.
+    if matches!(self.function.kinds[source.0],ValueShape::Binary){
+     let Value::Bytes(bytes)=self.read_ref(*source)? else{
+      return Err(Fault::InvalidPlan("binary index requires Binary".into()));
+     };
+     let byte=*bytes.get(index)
+      .ok_or_else(||Fault::InvalidValue("binary index out of bounds".into()))?;
+     return self.write(*dest,Value::U64(u64::from(byte)));
+    }
+    if matches!(self.function.kinds[source.0],ValueShape::Map(_)){
+     let Value::Map(entries)=self.read_ref(*source)? else{
+      return Err(Fault::InvalidPlan("map index requires Map".into()));
+     };
+     let (key,value)=entries.at(index).cloned()
+      .ok_or_else(||Fault::InvalidValue("map generator index out of bounds".into()))?;
+     return self.write(*dest,Value::Record(vec![key,value]));
     }
     let values=match self.read_ref(*source)?{
      Value::Array(v)|Value::Slice(v)=>v,Value::Vector{elements,..}=>elements,

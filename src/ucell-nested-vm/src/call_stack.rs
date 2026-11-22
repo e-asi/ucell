@@ -148,12 +148,23 @@ impl Machine{
   calls.parents.push(parent);Ok(())
  }
  pub(crate) fn value_builtin(&mut self,name:&str,args:&[Reg],destination:Option<Reg>)->Result<(),Fault>{
+  if ucellc_mir::heap_codec::is_builtin(name){
+   let prepared=ucellc_mir::heap_codec::prepared(name).map_err(Fault::InvalidValue)?;
+   return self.heap_builtin(&prepared,args,destination);
+  }
   let signature=nested::value_intrinsic_signature(name).ok_or_else(||invalid("unknown value intrinsic"))?;
+  self.execute_value_builtin(&signature,args,destination,|values|ucellc_mir::codecs::execute(name,values))
+ }
+ pub(crate) fn heap_builtin(&mut self,prepared:&ucellc_mir::heap_codec::Prepared,args:&[Reg],destination:Option<Reg>)->Result<(),Fault>{
+  self.execute_value_builtin(prepared.signature(),args,destination,|values|prepared.execute(values))
+ }
+ pub(super) fn execute_value_builtin(&mut self,signature:&Signature,args:&[Reg],destination:Option<Reg>,
+  execute:impl FnOnce(&[&Value])->Result<Value,String>)->Result<(),Fault>{
   let destination=destination.ok_or_else(||invalid("value intrinsic needs a result"))?;
   if signature.result.as_ref()!=self.function.kinds.get(destination.0)||args.len()!=signature.parameters.len(){return Err(invalid("value intrinsic signature mismatch"));}
   let values=args.iter().map(|reg|self.read_ref(*reg)).collect::<Result<Vec<_>,_>>()?;
   for(value,shape)in values.iter().zip(&signature.parameters){shape.validate_value(value).map_err(|error|invalid(error.0))?;}
-  let value=ucellc_mir::codecs::execute(name,&values).map_err(Fault::InvalidValue)?;
+  let value=execute(&values).map_err(Fault::InvalidValue)?;
   self.write(destination,value)?;self.cursor.next_op+=1;Ok(())
  }
  pub(crate) fn return_ordinary(&mut self,value:Option<Value>)->Result<Option<Completed>,Fault>{

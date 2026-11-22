@@ -42,7 +42,7 @@ fn main() {
     }
     #[cfg(ucell_vm)]
     {
-        use ucell_nested_vm::eval::{Options, Program};
+        use ucell_nested_vm::eval::{Engine, Options, Program};
         use ucellc_mir::sum_layout::Value;
         let source = ucellc_parser::parse(include_str!("kernels.cer")).unwrap();
         if let [command, output] = args.as_slice() {
@@ -54,15 +54,32 @@ fn main() {
         }
         let program = Program::new(ucellc_mir::nested::lower(&source).unwrap()).unwrap();
         let name = &args[1];
+        let engine = match args[0].as_str() {
+            "micro-mir" => Engine::Mir,
+            "micro-bytecode" => Engine::Bytecode,
+            "micro-bytecode-stack" => Engine::BytecodeStack,
+            "micro" => Engine::default(),
+            command => panic!("unknown VM benchmark command {command}"),
+        };
+        if matches!(args[0].as_str(), "micro-bytecode" | "micro-bytecode-stack") {
+            assert!(program.supports_bytecode(name), "{name} fell back to MIR");
+        }
+        let use_jit = std::env::var_os("UCELL_JIT").is_some();
         measure(&args, |n, seed| {
-            let result = program.run(
-                name,
-                &[Value::U64(n), Value::U64(seed)],
-                Options {
-                    fuel: 10_000_000_000,
-                    ..Options::default()
-                },
-            );
+            let options = Options {
+                fuel: 200_000_000_000,
+                ..Options::default()
+            };
+            let result = if use_jit {
+                program.run_jit(name, &[Value::U64(n), Value::U64(seed)], options)
+            } else {
+                program.run_with_engine(
+                    name,
+                    &[Value::U64(n), Value::U64(seed)],
+                    options,
+                    engine,
+                )
+            };
             assert!(
                 result.error.is_none() && result.output.is_empty(),
                 "{name}: {:?}",

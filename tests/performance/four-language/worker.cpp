@@ -330,10 +330,12 @@ static Word tcp_echo(const char *port) {
     return reply.size();
 }
 
+static Word owned_recursion(Word n, Word seed) { return list_recursion(n, seed); }
+
 #define BENCHMARK_KERNELS(X) \
     X(integer_branch) X(float_accumulate) X(insertion_sort) X(binary_search) X(filter_map) \
     X(indexed_update) X(map_updates) X(text_search) X(records_result) X(binary_roundtrip) \
-    X(recursion) X(alloc_churn) X(list_recursion) X(bitmix) X(ok_path) X(error_path)
+    X(recursion) X(alloc_churn) X(list_recursion) X(owned_recursion) X(bitmix) X(ok_path) X(error_path)
 
 #ifdef UCELL_AOT_BENCH
 #define DECLARE(name) extern "C" Word ucell_##name(Word, Word);

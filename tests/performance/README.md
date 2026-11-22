@@ -5,6 +5,7 @@
 | 场景 | 入口 |
 | --- | --- |
 | Rust、Erlang、ucell、C++ 四语言基础与端到端对照 | `node tests/performance/four-language/run.cjs` |
+| 普通 VM 启用取消和截止时间时的吞吐量与实际取消延迟 | `cargo run --release --locked -p ucell-eval --example vm_control_bench` |
 | 常驻 Actor 中的 VM、签名原生和 Erlang 延迟 | `pwsh -File tests/performance/hosted/run-windows.ps1` |
 | 单节点和节点间 Actor 请求、TCP、延迟与吞吐 | `pwsh -File tests/performance/node-performance-windows.ps1` |
 | ucell / Rust / Erlang 计数器与 TCP 工作负载 | `pwsh -File tests/performance/language-performance-comparison.ps1` |
@@ -24,6 +25,7 @@ node tests/performance/four-language/run.cjs --quick
 node tests/performance/four-language/run.cjs --with-native
 node tests/performance/four-language/run.cjs --case indexed_update --case map_updates --seed 83
 node tests/performance/four-language/run.cjs --case tcp_echo --samples 100 --output target/four-language-tcp
+node tests/performance/four-language/run.cjs --baseline target/four-language-previous
 ```
 
 | 计时口径 | 场景 | 同一份工作定义 |
@@ -32,7 +34,10 @@ node tests/performance/four-language/run.cjs --case tcp_echo --samples 100 --out
 | 进程内 | `insertion_sort`、`binary_search` | 插入排序的完整有序结果，以及二分查找的命中和未命中 |
 | 进程内 | `filter_map`、`indexed_update`、`map_updates` | 构建和筛选集合、对每个下标更新一次、Map 插入/覆盖/删除/查找 |
 | 进程内 | `text_search`、`records_result`、`binary_roundtrip` | ASCII 拼接与搜索、记录分配与 `Result` 成功/失败、16 位大端编码解码 |
-| 端到端 | `startup` | 启动新进程、返回正确值、退出 |
+| 进程内 | `recursion`、`alloc_churn` | 朴素递归的调用总数（浅深度），以及分批创建、遍历、丢弃记录对象的分配压力 |
+| 进程内 | `list_recursion`、`bitmix` | 递归堆类型的构建与求和，32 位混合运算加字节缓冲扫描 |
+| 进程内 | `ok_path`、`error_path` | 同一校验函数在全成功与半数失败下的成本差，两侧计算量相同 |
+| 端到端 | `startup`、`startup_medium`、`startup_large` | 启动新进程、返回正确值、退出。三档只改变源码体量，用于观察前端编译成本 |
 | 端到端 | `file_pipeline` | 读取四块确定性输入，按序添加标记、拼接并写文件。驱动逐字节核对输出 |
 | 端到端 | `worker_fanout` | 启动四个工作者、分发同样的四份计算并按请求顺序校验结果 |
 | 端到端 | `tcp_echo` | 同一个本机 TCP 服务，连接、发送、关闭写端并读取到 EOF。服务与客户端都校验字节 |
@@ -43,7 +48,35 @@ node tests/performance/four-language/run.cjs --case tcp_echo --samples 100 --out
 
 结果保存在 `target/four-language-*`。`comparison.csv` 按场景并排给出四种实现的中位数，`samples.csv` 保留每轮原始计时和校验值，`summary.csv` 汇总范围、每单位开销及 ucell 的燃料和逻辑内存峰值，`environment.json` 记录工具、机器、种子及文件哈希。[四种实现与驱动](four-language/)
 
-`--with-native` 给进程内场景增加 `ucell_native_us`。它把同一个 `.cer` 内核库用 LLVM 和 `-O3` 编译，再与 C++ 共用计时驱动和同一批种子。该列测量的是编译完成后的原生函数调用。端到端场景继续按原来的 CLI 与进程口径测量。
+`--with-native` 给进程内场景增加 `ucell_native_us`。它把同一个 `.cer` 内核库用 LLVM 和 `-O3` 编译，再与 C++ 共用计时驱动和同一批种子。该列测量的是编译完成后的原生函数调用。端到端场景继续按原来的 CLI 与进程口径测量。内核库用到 `Heap` 等原生原语时，驱动构建并链接 Release 值运行库。可用 `UCELL_VALUE_RUNTIME_LIBRARY` 显式指定旧库，复现历史配置。`environment.json` 保存实际链接的静态库路径及哈希。`list_recursion` 的运行时间包含 Heap 载荷的编解码，比较历史结果时需核对运行库的构建配置。
+
+`list_recursion` 每轮构建并遍历一条 64 节点的链，重复 `n / 64 + 1` 轮（整数除法）。例如 2,048 档实际创建 2,112 个节点。该组规模改变的是建链次数，测量链长增长时的开销需要单独改变链长。
+
+`Heap` 的每个节点都存一份自包含的字节块，块首是 magic、载荷长度和 128 位描述符摘要（共 28 字节）。因为节点把尾部的字节原样嵌入，建一条深度为 d 的链要复制 O(d²) 字节——这是 `Heap` 有意换取"数据自包含、跨边界可校验"的代价，不是驱动的问题。旧的内联描述符格式（187 字节头部）仍可解码，但新块比它小 4.3 倍（深度 64 时 3,165 字节对 13,500 字节）。
+
+`--baseline DIR` 读取上一轮目录里的 `comparison.csv`，写出 `comparison-delta.csv`，并打印变化超过 5% 的格子，用于确认一次优化的收益没有被其他场景的退化抵消。
+
+四种实现的编译参数对齐：Rust 用 `-C target-cpu=native`，C++ 与 ucell 原生路径共用 `-march=native`，都关闭浮点收缩（`-ffp-contract=off`）。
+
+`startup`、`startup_medium`、`startup_large` 三档的返回值都是 42。后两档分别增加约 150 行带 trait、泛型和 `impl` 的源码，以及七个标准库模块的依赖闭包。Rust、C++ 和 Erlang 侧只做进程启动，因此这一组衡量的是"启动到能返回结果"的总成本，其中包含 ucell 的前端编译时间，不宜按算法成本解读。
+
+已知限制：峰值内存目前只采集 ucell 的 VM 逻辑字节（`vm_peak_logical_bytes`），尚未采集各语言的 RSS 峰值；进程内场景不覆盖消息传递成本，Actor 的请求延迟与吞吐见常驻 Actor 基准。内核源码里逻辑运算符写 `andalso` / `orelse`，位运算写 `band` / `bor` / `bxor` / `bsl` / `bsr` / `bnot`。
+
+## 普通 VM 字节码与调用帧
+
+字节码覆盖 bool、i64、u64、f32、f64、分支、普通调用、标量打印和聚合读写。算术指令占 8 字节。加载时解析常量、分支目标和传参槽位。常规运行对支持的入口使用连续帧。执行器在 span 之间处理分支和标量 Phi，遇到调用、构造、打印或需要移动聚合值的 Phi 时回到外层。
+
+字段读、变体判断、序列长度、序列取元素和 sum 取值可按静态类型编成 span 内指令，直接读取寄存器槽。普通字节码 VM 在预算宽裕时预检最多 32 个 span。启用取消或 deadline 时，执行器累计跨帧执行步数，在达到检查间隔后的下一批边界检查，打印和需要复制聚合值的操作也会先检查。预算紧张时逐 span 检查，用整个 span 作为最小计费单位。故障所在 span 的计数可以包含未执行的指令，逻辑内存峰值也可以包含为整批预留的临时空间。含不支持的指令或调用目标的入口在执行前选择 MIR 路径。
+
+普通字节码把含一至四个 `i64`、`u64`、`bool`、`f32` 或 `f64` 字段的 struct 内联到寄存器槽，`Vec<Struct>` 使用连续的 32 字节记录。追加时可移动的向量复用原有缓冲，快照保留自己的内容。一次执行最多缓存一个已释放的记录缓冲，上限 64 KiB，内存紧张时释放。宿主边界按需转换为公共 `Value`。长记录向量的复制和边界转换分批检查取消与 deadline。
+
+四语言运行后可用 `node tests/performance/four-language/vm-engines.cjs <结果目录>` 复测。用同一份 `kernels.cer` 交替跑 MIR、独立帧字节码和连续帧字节码，另跑 Erlang。每种方式取 20 个正式样本的中位数，校验结果摘要，并记录各自的 ATP 和逻辑内存峰值。两种字节码方式共用执行器和计量逻辑。脚本要求测试入口实际进入字节码。
+
+## 普通 VM 的取消与截止时间
+
+`cargo run --release --locked -p ucell-eval --example vm_control_bench` 在同一进程中交替测量三种配置。分别关闭控制选项、设置始终为 `false` 的取消标志、设置足够远的 deadline。每种配置预热 2 轮，取 9 轮中位数，并核对返回值、输出、燃料、步数和逻辑内存。
+
+取消延迟用独立线程给正在执行的标量循环设置取消标志，从发送标志计时到 VM 返回 `E_CANCELLED`。报告 100 次有效样本的 p50、p95、p99 和最大值，同时核对取消前输出。样本受操作系统调度影响，单个 Rust 集合原语的取消延迟需要另测。
 
 ## 常驻 Actor 基准
 

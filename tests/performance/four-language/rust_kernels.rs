@@ -316,6 +316,7 @@ pub fn kernel(name: &str) -> fn(u64, u64) -> u64 {
         "recursion" => recursion,
         "alloc_churn" => alloc_churn,
         "list_recursion" => list_recursion,
+        "owned_recursion" => list_recursion,
         "bitmix" => bitmix,
         "ok_path" => ok_path,
         "error_path" => error_path,

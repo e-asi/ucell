@@ -17,6 +17,7 @@ kernel("binary_roundtrip") -> fun binary_roundtrip/2;
 kernel("recursion") -> fun recursion/2;
 kernel("alloc_churn") -> fun alloc_churn/2;
 kernel("list_recursion") -> fun list_recursion/2;
+kernel("owned_recursion") -> fun list_recursion/2;
 kernel("bitmix") -> fun bitmix/2;
 kernel("ok_path") -> fun ok_path/2;
 kernel("error_path") -> fun error_path/2.

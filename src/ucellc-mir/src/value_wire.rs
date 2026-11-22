@@ -5,6 +5,7 @@
 //! before decoding. The existing inline codec remains a separate format.
 use std::collections::{HashMap,HashSet};
 use crate::sum_layout::{ValueShape,Value,MAX_HEAP_BYTES,MAX_VECTOR_ITEMS,MAX_TEXT_BYTES,MAX_ATOM_BYTES};
+use crate::owned_boundary;
 use ucellc_parser::Expr;
 
 pub const MAX_BYTES:usize=8*1024*1024;
@@ -13,6 +14,9 @@ pub const MAX_NODES:usize=65_536;
 pub const MAX_DEPTH:usize=32;
 const MAX_SHAPE_NODES:usize=4096;
 const MAGIC:&[u8;8]=b"UCELVAL1";
+/// Header 2 replaces the inline descriptor with its 128-bit digest:
+/// magic(8) + payload length(4) + digest(16).
+const MAGIC2:&[u8;8]=b"UCELVAL2";
 const HEADER:usize=16;
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Error(pub String);
@@ -187,12 +191,46 @@ fn write_sequence(child:&ValueShape,values:&[Value],out:&mut Output,budget:&mut 
  for value in values{write_value(child,value,out,budget,depth+1)?;}Ok(())
 }
 /// Encode semantic values. Vec capacity is checked but deliberately omitted.
+///
+/// An `Owned<T>` handle is process-local, so a carrier in the descriptor
+/// triggers boundary freezing: the wire shape replaces it with a `Binary`
+/// holding a self-describing portable value tree. Ordinary values take the
+/// unchanged path and pay only one substring check on a string we already
+/// had to build.
 pub fn encode(shape:&ValueShape,value:&Value)->Result<Vec<u8>>{
  let descriptor=descriptor(shape)?;
- let mut data=Output::new(MAX_BYTES-HEADER-descriptor.len());
- write_value(shape,value,&mut data,&mut Budget::new(MAX_NODES),0)?;
- let mut out=Output::new(MAX_BYTES);out.put(MAGIC)?;out.number(descriptor.len())?;out.number(data.bytes.len())?;
- out.text(&descriptor)?;out.put(&data.bytes)?;Ok(out.bytes)
+ if owned_boundary::descriptor_has_carrier(&descriptor){
+  let (wire_shape,wire_value)=owned_boundary::freeze(shape,value).map_err(Error)?;
+  let wire_descriptor=crate::value_wire::descriptor(&wire_shape)?;
+  return encode_described(&wire_shape,&wire_descriptor,&wire_value);
+ }
+ encode_described(shape,&descriptor,value)
+}
+pub(crate) fn encode_described(shape:&ValueShape,descriptor:&str,value:&Value)->Result<Vec<u8>>{
+ encode_digested(shape,&descriptor_digest(descriptor.as_bytes()),value)
+}
+/// Identity of the exact descriptor, in the header instead of the descriptor
+/// itself. A nested Heap node otherwise repeats a full schema at every level,
+/// which makes a 64-node chain 13.5 KiB of descriptors alone.
+pub fn descriptor_digest(descriptor:&[u8])->[u8;16]{
+ let mut a=0xcbf29ce484222325u64;let mut b=0x84222325cbf29ce4u64;
+ for byte in descriptor{
+  a=(a^u64::from(*byte)).wrapping_mul(0x100000001b3);
+  b=(b^u64::from(*byte)).wrapping_mul(0x100000001b3);
+ }
+ let mut digest=[0u8;16];
+ digest[..8].copy_from_slice(&a.to_le_bytes());
+ digest[8..].copy_from_slice(&b.to_le_bytes());
+ digest
+}
+pub(crate) fn encode_digested(shape:&ValueShape,digest:&[u8;16],value:&Value)->Result<Vec<u8>>{
+ let mut out=Output::new(MAX_BYTES);
+ out.put(MAGIC2)?;out.number(0)?;out.put(digest)?;
+ let payload=out.bytes.len();
+ write_value(shape,value,&mut out,&mut Budget::new(MAX_NODES),0)?;
+ let length=u32::try_from(out.bytes.len()-payload).map_err(|_|Error("portable length overflow".into()))?;
+ out.bytes[8..12].copy_from_slice(&length.to_le_bytes());
+ Ok(out.bytes)
 }
 struct Input<'a>{bytes:&'a [u8],position:usize}
 impl<'a> Input<'a>{
@@ -270,19 +308,73 @@ fn read_value(shape:&ValueShape,input:&mut Input<'_>,budget:&mut Budget,depth:us
   }
  })
 }
-fn payload_input<'a>(expected:&str,bytes:&'a [u8])->Result<Input<'a>>{
+/// Recognise the pre-freeze carrier encoding: a `UCELVAL1/2` header keyed by
+/// the *logical* shape's descriptor digest. Modern frozen carriers are keyed
+/// by the wire shape instead (a carrier becomes `Binary`), so the two formats
+/// cannot share a digest. These bytes carry plain process-local handles and
+/// cannot be recovered; report them as an obsolete format, not as corruption.
+/// Only call this for shapes that actually contain a carrier: for an ordinary
+/// shape the logical digest is exactly the modern one.
+pub(crate) fn legacy_encoding(descriptor: &str, bytes: &[u8]) -> bool {
+    let expected = descriptor_digest(descriptor.as_bytes());
+    if bytes.len() < HEADER { return false; }
+    let mut input = Input { bytes, position: 0 };
+    let Ok(magic) = input.array::<8>() else { return false; };
+    if &magic == MAGIC2 {
+        let Ok(length) = input.number() else { return false; };
+        let Ok(digest) = input.array::<16>() else { return false; };
+        return digest == expected && input.take(length).is_ok() && input.end().is_ok();
+    }
+    if &magic == MAGIC {
+        let Ok(descriptor_length) = input.number() else { return false; };
+        let Ok(length) = input.number() else { return false; };
+        if descriptor_length > MAX_DESCRIPTOR_BYTES { return false; }
+        let Ok(inlined) = input.take(descriptor_length) else { return false; };
+        return descriptor_digest(inlined) == expected
+            && input.take(length).is_ok()
+            && input.end().is_ok();
+    }
+    false
+}
+fn payload_input<'a>(expected:&[u8;16],bytes:&'a [u8])->Result<Input<'a>>{
  if bytes.len()<HEADER||bytes.len()>MAX_BYTES{return fail("portable carrier byte limit/header mismatch");}
  let mut input=Input{bytes,position:0};
- if input.take(8)?!=MAGIC{return fail("unsupported portable carrier version");}
+ let magic=input.array::<8>()?;
+ if &magic==MAGIC2{
+  let payload_length=input.number()?;
+  if input.take(16)?!=expected{return fail("portable descriptor identity mismatch");}
+  let payload=input.take(payload_length)?;input.end()?;
+  return Ok(Input{bytes:payload,position:0});
+ }
+ if &magic!=MAGIC{return fail("unsupported portable carrier version");}
+ // Version 1 carriers inline the descriptor; accept them by digest.
  let descriptor_length=input.number()?;let payload_length=input.number()?;
- if descriptor_length>MAX_DESCRIPTOR_BYTES||input.take(descriptor_length)?!=expected.as_bytes(){return fail("portable descriptor identity mismatch");}
+ if descriptor_length>MAX_DESCRIPTOR_BYTES{return fail("portable descriptor identity mismatch");}
+ if descriptor_digest(input.take(descriptor_length)?)!=*expected{return fail("portable descriptor identity mismatch");}
  let payload=input.take(payload_length)?;input.end()?;
  Ok(Input{bytes:payload,position:0})
 }
 /// Strictly decode one complete, exact-shape carrier. No capacity or native
 /// memory is restored: a decoded Vec starts with capacity equal to its length.
+/// Frozen carriers are thawed into fresh local handles on this side.
 pub fn decode(shape:&ValueShape,bytes:&[u8])->Result<Value>{
- let mut input=payload_input(&descriptor(shape)?,bytes)?;
+ let descriptor=descriptor(shape)?;
+ if owned_boundary::descriptor_has_carrier(&descriptor){
+  if legacy_encoding(&descriptor,bytes){
+   return fail(owned_boundary::LEGACY_CARRIER_MESSAGE);
+  }
+  let wire_shape=owned_boundary::wire_shape(shape);
+  let wire_descriptor=crate::value_wire::descriptor(&wire_shape)?;
+  let wire_value=decode_described(&wire_shape,&wire_descriptor,bytes)?;
+  return owned_boundary::thaw(shape,&wire_value).map_err(Error);
+ }
+ decode_described(shape,&descriptor,bytes)
+}
+pub(crate) fn decode_described(shape:&ValueShape,descriptor:&str,bytes:&[u8])->Result<Value>{
+ decode_digested(shape,&descriptor_digest(descriptor.as_bytes()),bytes)
+}
+pub(crate) fn decode_digested(shape:&ValueShape,digest:&[u8;16],bytes:&[u8])->Result<Value>{
+ let mut input=payload_input(digest,bytes)?;
  let value=read_value(shape,&mut input,&mut Budget::new(MAX_NODES),0)?;input.end()?;Ok(value)
 }
 
@@ -290,7 +382,7 @@ pub fn decode(shape:&ValueShape,bytes:&[u8])->Result<Value>{
 /// the original byte slice. The caller supplies the concrete list shape.
 pub struct ListReader<'shape> {
     pub head_shape: &'shape ValueShape,
-    descriptor: String,
+    digest: [u8; 16],
 }
 
 impl<'shape> ListReader<'shape> {
@@ -309,11 +401,11 @@ impl<'shape> ListReader<'shape> {
         {
             return fail("invalid heap-backed list layout");
         }
-        Ok(Self { head_shape: head, descriptor: descriptor(shape)? })
+        Ok(Self { head_shape: head, digest: descriptor_digest(descriptor(shape)?.as_bytes()) })
     }
 
     pub fn read<'bytes>(&self, bytes: &'bytes [u8]) -> Result<Option<(Value, &'bytes [u8])>> {
-        let mut input = payload_input(&self.descriptor, bytes)?;
+        let mut input = payload_input(&self.digest, bytes)?;
         let node = match input.byte()? {
             0 => None,
             1 => {
@@ -331,10 +423,38 @@ impl<'shape> ListReader<'shape> {
     }
 }
 
+/// Logical equality dereferences `Owned<T>` carriers into another value tree,
+/// so recursion depth and total visited nodes are both bounded: a hostile or
+/// deeply linked chain must not turn a comparison into unbounded recursion.
+const MAX_EQUAL_DEPTH: usize = 4096;
+
 pub(crate) fn pattern_equal(shape: &ValueShape, left: &Value, right: &Value, lists: &[String]) -> Result<bool> {
+    let mut nodes = MAX_NODES;
+    equal(shape, left, right, lists, 0, &mut nodes)
+}
+
+fn equal(
+    shape: &ValueShape, left: &Value, right: &Value, lists: &[String],
+    depth: usize, nodes: &mut usize,
+) -> Result<bool> {
     use Value as V;
     use ValueShape as S;
-    let same = |shape, left, right| pattern_equal(shape, left, right, lists);
+    if depth > MAX_EQUAL_DEPTH || *nodes == 0 {
+        return fail("logical equality depth/node limit exceeded");
+    }
+    *nodes -= 1;
+    // A carrier is a process-local handle, not a logical value. Dereference
+    // both cells and compare their payload trees. Identical handles short
+    // circuit (clones share one cell) and also stop self-referential chains.
+    if owned_boundary::is_carrier(shape) {
+        let left_handle = owned_boundary::carrier_handle(left).map_err(Error)?;
+        let right_handle = owned_boundary::carrier_handle(right).map_err(Error)?;
+        if left_handle == right_handle { return Ok(true); }
+        let (payload, left_digest, left_value) = crate::heap_codec::owned_cell(left_handle).map_err(Error)?;
+        let (_, right_digest, right_value) = crate::heap_codec::owned_cell(right_handle).map_err(Error)?;
+        if left_digest != right_digest { return Ok(false); }
+        return equal(payload.as_ref(), &left_value, &right_value, lists, depth + 1, nodes);
+    }
     let pair = match (shape, left, right) {
         (S::Enum { name, .. }, _, _) if lists.contains(name) => {
             fn first(value: &V) -> Result<Option<(&V, &[u8])>> {
@@ -354,13 +474,13 @@ pub(crate) fn pattern_equal(shape: &ValueShape, left: &Value, right: &Value, lis
                 _ => return Ok(false),
             };
             let reader = ListReader::new(shape)?;
-            if !same(reader.head_shape, left.0, right.0)? { return Ok(false); }
+            if !equal(reader.head_shape, left.0, right.0, lists, depth + 1, nodes)? { return Ok(false); }
             let (mut left, mut right) = (left.1, right.1);
             loop {
                 match (reader.read(left)?, reader.read(right)?) {
                     (None, None) => return Ok(true),
                     (Some((left_head, left_tail)), Some((right_head, right_tail))) => {
-                        if !pattern_equal(reader.head_shape, &left_head, &right_head, lists)? { return Ok(false); }
+                        if !equal(reader.head_shape, &left_head, &right_head, lists, depth + 1, nodes)? { return Ok(false); }
                         (left, right) = (left_tail, right_tail);
                     }
                     _ => return Ok(false),
@@ -372,7 +492,7 @@ pub(crate) fn pattern_equal(shape: &ValueShape, left: &Value, right: &Value, lis
             V::Array(right) | V::Slice(right) | V::Vector { elements: right, .. }) => {
             if left.len() != right.len() { return Ok(false); }
             for (left, right) in left.iter().zip(right) {
-                if !same(child, left, right)? { return Ok(false); }
+                if !equal(child, left, right, lists, depth + 1, nodes)? { return Ok(false); }
             }
             return Ok(true);
         }
@@ -382,14 +502,14 @@ pub(crate) fn pattern_equal(shape: &ValueShape, left: &Value, right: &Value, lis
             let right = right.iter().map(|(k, v)| Ok((key(k)?, v))).collect::<Result<HashMap<_, _>>>()?;
             for (k, value) in left {
                 let Some(other) = right.get(&key(k)?) else { return Ok(false); };
-                if !same(value_shape, value, other)? { return Ok(false); }
+                if !equal(value_shape, value, other, lists, depth + 1, nodes)? { return Ok(false); }
             }
             return Ok(true);
         }
         (S::Struct { fields, .. }, V::Record(left), V::Record(right)) => {
             if fields.len() != left.len() || left.len() != right.len() { return Ok(false); }
             for ((_, shape), (left, right)) in fields.iter().zip(left.iter().zip(right)) {
-                if !same(shape, left, right)? { return Ok(false); }
+                if !equal(shape, left, right, lists, depth + 1, nodes)? { return Ok(false); }
             }
             return Ok(true);
         }
@@ -406,7 +526,7 @@ pub(crate) fn pattern_equal(shape: &ValueShape, left: &Value, right: &Value, lis
         (S::Float(_), V::Float(left), V::Float(right)) => return Ok(left.equal(*right)),
         _ => return Ok(left == right),
     };
-    same(pair.0, pair.1, pair.2)
+    equal(pair.0, pair.1, pair.2, lists, depth + 1, nodes)
 }
 
 /// Evaluate only literals, nominal/sum constructors and the bounded empty /
@@ -569,5 +689,19 @@ mod list_reader_tests {
         assert!(reader.read(&encoded[..encoded.len() - 1]).is_err());
         let wrong = encode(&ValueShape::I64, &Value::I64(42)).unwrap();
         assert!(reader.read(&wrong).is_err());
+    }
+}
+
+#[cfg(test)]
+mod equality_budget_tests {
+    use super::*;
+
+    #[test]
+    fn logical_equality_bounds_depth_and_visited_nodes() {
+        let value = Value::U64(1);
+        let mut nodes = MAX_NODES;
+        assert!(equal(&ValueShape::U64, &value, &value, &[], MAX_EQUAL_DEPTH + 1, &mut nodes).is_err());
+        let mut nodes = 0;
+        assert!(equal(&ValueShape::U64, &value, &value, &[], 0, &mut nodes).is_err());
     }
 }

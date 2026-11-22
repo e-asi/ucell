@@ -9,9 +9,9 @@ use ucellc_mir::{
     sum_layout::{Value, ValueShape},
 };
 
-const MAX_BUNDLE: usize = 24;
+pub(super) const MAX_BUNDLE: usize = 24;
 
-enum ScalarOp {
+pub(super) enum ScalarOp {
     Const(Reg, u64),
     Signed(Reg, Binary, Reg, Reg),
     Unsigned(Reg, Binary, Reg, Reg),
@@ -27,7 +27,7 @@ enum ScalarOp {
 }
 
 impl ScalarOp {
-    fn from_mir(op: &Op, f: &Function, registers: &ScalarRegisters) -> Option<Self> {
+    pub fn from_mir(op: &Op, f: &Function, registers: &ScalarRegisters) -> Option<Self> {
         let kind = |r: Reg| &f.kinds[r.0];
         let scalar = |r| ScalarKind::of(kind(r));
         let slot = |r: &Reg| registers.get(*r);

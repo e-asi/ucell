@@ -44,6 +44,8 @@ pub mod release_agent;
 #[path="generic_nominal_tests.rs"] mod generic_nominal_tests;
 #[cfg(test)]
 #[path="heap_trait_tests.rs"] mod heap_trait_tests;
+#[cfg(test)]
+#[path="owned_contract_tests.rs"] mod owned_contract_tests;
 #[cfg(test)] #[path="associated_trait_tests.rs"] mod associated_trait_tests;
 #[cfg(test)] #[path="where_trait_tests.rs"] mod where_trait_tests;
 #[cfg(test)] #[path="super_trait_tests.rs"] mod super_trait_tests;

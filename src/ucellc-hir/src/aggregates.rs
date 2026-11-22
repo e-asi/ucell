@@ -180,6 +180,7 @@ impl AggregateTypes{
     Ok(TypeInfo{layout:tuple_layout(elements.iter().map(|element|element.layout))?,copy:elements.iter().all(|element|element.copy)})
    },
    ("String"|"string"|"Text"|"Binary"|"atom",[])=>scalar(8,8,false),
+   ("Owned",[_])=>scalar(8,8,false),
    ("Map",[key,value])=>{
     if !map_key(key){return Err(err("MapKeyType","Map keys must be i64, u64, bool, atom or String"));}
     let key=self.layout_type(key,invalid,visiting,cache)?.layout;

@@ -10,7 +10,7 @@ use ucell_schema::{Field,Kind,Schema,Value as WireValue};
 use ucell_wire::{MessageCatalog,MessageDescriptor,WireEnvelope,WireRegistry};
 use ucellc_parser::{Actor,Program,Item,Type,TypeDecl,Expr};
 use ucellc_mir::sum_layout::{ValueShape,Value as InlineValue};
-use ucellc_mir::value_wire;
+use ucellc_mir::{owned_boundary,value_wire};
 use super::{CodegenError,Result};
 
 const MAGIC:&[u8;8]=b"UCELSUM1";
@@ -58,7 +58,9 @@ fn admit_metadata(name:&str,shape:Option<&ValueShape>,bytes:&mut usize)->Result<
 /// because its native inline bytes have the same length.
 pub fn encode_typed(shape:&ValueShape,value:&InlineValue)->Result<WireValue>{
  require_actor_shape(shape)?;
- if shape.contains_heap(){
+ // An `Owned<T>` carrier contains no heap value, but its u64 is a
+ // process-local handle: it must take the portable path and be frozen.
+ if shape.contains_heap()||owned_boundary::contains_carrier(shape){
   return value_wire::encode(shape,value).map(WireValue::Bytes)
    .map_err(|e|error(format!("Actor portable encoding: {}",e.0)));
  }
@@ -90,8 +92,13 @@ pub fn encode_typed(shape:&ValueShape,value:&InlineValue)->Result<WireValue>{
 /// This is structural type checking, not authentication or a MAC.
 pub fn decode_typed(shape:&ValueShape,carrier:&WireValue)->Result<InlineValue>{
  require_actor_shape(shape)?;
- if shape.contains_heap(){
+ if shape.contains_heap()||owned_boundary::contains_carrier(shape){
   let WireValue::Bytes(bytes)=carrier else{return Err(error("Actor Owned carrier must use portable bytes"));};
+  // Before boundary freezing the same shape used the tagged inline codec.
+  // Its payload is a raw handle, not a frozen value tree.
+  if owned_boundary::contains_carrier(shape)&&bytes.starts_with(MAGIC.as_slice()){
+   return Err(error(owned_boundary::LEGACY_CARRIER_MESSAGE));
+  }
   return value_wire::decode(shape,bytes).map_err(|e|error(format!("Actor portable payload rejected: {}",e.0)));
  }
  match (shape,carrier){
@@ -598,9 +605,34 @@ impl ActorTypeContract{
 }
 
 #[cfg(test)]
-mod tests{
+ mod tests{
  use super::*;
  use ucellc_parser::parse;
+ /// Before boundary freezing, a carrier went through the ordinary tagged
+ /// inline codec (`UCELSUM1` + descriptor + raw handle bytes). It must now be
+ /// identified as an obsolete, non-portable format.
+ #[test]
+ fn legacy_actor_carrier_with_a_raw_handle_is_identified_and_refused(){
+  let carrier=ValueShape::Struct{
+   name:"__ucell_owned_legacy".into(),
+   fields:vec![("__ucell_heap_bytes".into(),ValueShape::U64)],
+  };
+  let value=InlineValue::Record(vec![InlineValue::U64(0x8000_0000_0000_0001)]);
+  let (descriptor,data)=carrier.encode_with_descriptor(&value).unwrap();
+  let mut bytes=Vec::new();
+  bytes.extend_from_slice(MAGIC);
+  bytes.extend_from_slice(&(descriptor.len() as u16).to_le_bytes());
+  bytes.extend_from_slice(&(data.len() as u16).to_le_bytes());
+  bytes.extend_from_slice(descriptor.as_bytes());
+  bytes.extend_from_slice(&data);
+  let error=decode_typed(&carrier,&WireValue::Bytes(bytes)).unwrap_err();
+  assert!(error.0.contains("legacy Owned"),"{error:?}");
+  assert!(error.0.contains("process-local handle"),"{error:?}");
+  // A data-only nested value keeps the exact tagged round-trip.
+  let ordinary=ValueShape::Option(Box::new(ValueShape::U64));
+  let wire=encode_typed(&ordinary,&InlineValue::None).unwrap();
+  assert_eq!(decode_typed(&ordinary,&wire).unwrap(),InlineValue::None);
+ }
  #[test]
  fn actor_contract_accepts_user_defined_type_declarations(){
   let program=parse("struct Point{x:i64} actor Counter{state{count:i64=0} Get()->i64{return state.count;}}").unwrap();

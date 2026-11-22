@@ -298,3 +298,36 @@ fn error_path(n: u64, seed: u64) -> u64 {
     }
     return total;
 }
+
+struct ONode { value: u64, next: Owned<OChain> }
+enum OChain { End, Link(ONode) }
+
+fn ochain_build(n: u64, seed: u64) -> Result<OChain,String> {
+    if n == 0 -> begin return Ok(OChain::End); end end
+    tail: OChain = ochain_build(n - 1, seed)?;
+    saved: Owned<OChain> = own_new(tail)?;
+    return Ok(OChain::Link(ONode { value: item(n, seed), next: saved }));
+}
+fn ochain_sum(chain: OChain) -> Result<u64,String> {
+    case chain of
+        OChain::End -> Ok(0);
+        OChain::Link(node) -> begin
+            head: u64 = node.value;
+            tail: OChain = own_unbox(node.next)?;
+            rest: u64 = ochain_sum(tail)?;
+            return Ok(head + rest);
+        end
+    end
+}
+fn owned_recursion(n: u64, seed: u64) -> u64 {
+    total: u64 = 0;
+    rounds: u64 = n / 64 + 1;
+    i: u64 = 0;
+    while i < rounds {
+        chain = case ochain_build(64, seed + i) of Ok(built) -> built; Err(_) -> OChain::End end;
+        value = case ochain_sum(chain) of Ok(sum) -> sum; Err(_) -> 0 end;
+        total = mix(total, value);
+        i += 1;
+    }
+    return total;
+}

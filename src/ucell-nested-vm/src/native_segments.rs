@@ -172,8 +172,12 @@ pub fn value_runtime_library() -> Result<PathBuf, String> {
     let target = env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("target"));
-    let status = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-        .args(["build", "--locked", "--offline", "--manifest-path"])
+    let mut cargo = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+    cargo.args(["build", "--locked", "--offline"]);
+    if profile == "release" { cargo.arg("--release"); }
+    let status = cargo
+        .arg("--manifest-path")
         .arg(manifest)
         .arg("--target-dir")
         .arg(&target)
@@ -182,7 +186,7 @@ pub fn value_runtime_library() -> Result<PathBuf, String> {
     if !status.success() {
         return Err(format!("native value runtime build exited with {status}"));
     }
-    require_file(target.join("debug").join(filename))
+    require_file(target.join(profile).join(filename))
 }
 
 fn compile(ir:&str,entries:usize,config:&Config)->Result<Module,String>{
