@@ -17,6 +17,8 @@ mod publication;
 mod publish;
 #[path="build_cli.rs"]
 mod build_cli;
+#[path="upgrade_cli.rs"]
+mod upgrade_cli;
 
 pub const USAGE:&str="Direct source execution & project toolchain:
   ucell new NAME
@@ -25,6 +27,7 @@ pub const USAGE:&str="Direct source execution & project toolchain:
   ucell pack [DIR] [--out FILE.ucp] [--json] Way 3: single-file VM package
   ucell escriptize [DIR] [--out FILE.ucp] [--json] Way 4: executable .ucp
   ucell build [DIR] [--out FILE] [--json]    Way 1: native AOT executable
+  ucell upgrade [DIR] [--dev-key|--key FILE] [--from OLD] [--batch BATCH.conf] [--check] [--json]
   ucell run FILE.cer|FILE.ucp [--json] [--fuel N] [--timeout-ms N] [--grace-ms N] [-- APP_ARGS...]
   ucell run - [--json]
   ucell eval CODE [--json] [--fuel N] [--timeout-ms N]
@@ -90,7 +93,7 @@ shell --module-root DIR resolves modules loaded with load(\"app.math\") from DIR
 load() with a module name and reload() check modules before replacement.
 Use help() for session commands, and begin/end to group lines.
 Async calls and Shell submissions have a 30s default deadline; FFI is pending.";
-pub fn recognizes(command:&str)->bool{matches!(command,"run"|"eval"|"run-project"|"serve"|"serve-node"|"shell"|"publish")||build_cli::recognizes(command)}
+pub fn recognizes(command:&str)->bool{matches!(command,"run"|"eval"|"run-project"|"serve"|"serve-node"|"shell"|"publish"|"upgrade")||build_cli::recognizes(command)}
 pub(crate) fn service_publication_report(result:crate::Result<crate::resident::Publication>){if let Ok(text)=publication::report(result){eprintln!("{text}");}}
 struct Arguments{
  command:String,input:Vec<String>,stdin:bool,program:bool,json:bool,options:Options,
@@ -351,6 +354,7 @@ fn read_source(mut input:impl Read)->std::result::Result<String,String>{
 pub fn run(args:&[String])->i32{
  if let Some(cmd)=args.first(){
   if cmd=="publish"{return publish::run(&args[1..]);}
+  if cmd=="upgrade"{return upgrade_cli::run(&args[1..]);}
   if build_cli::recognizes(cmd){return build_cli::run(cmd,&args[1..]);}
  }
  if args.len()==2&&args[1]=="--help"{println!("{USAGE}");return 0;}
