@@ -1325,7 +1325,9 @@ pub(super) fn run(
 ) -> Outcome {
     match engine {
         Engine::Bytecode => Executor::<Separate>::run(all, code, values, options),
-        Engine::BytecodeStack => Executor::<Contiguous>::run(all, code, values, options),
+        Engine::BytecodeStack | Engine::CraneliftJit | Engine::Tiered => {
+            Executor::<Contiguous>::run(all, code, values, options)
+        }
         Engine::Mir => unreachable!("MIR dispatched by Program"),
     }
 }

@@ -16,8 +16,8 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool,Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
+use std::sync::{Arc,OnceLock};
 use std::time::Instant;
 use ucell_code_lifetime::CodeImage;
 use ucellc_mir::heap_codec;
@@ -41,8 +41,23 @@ mod bytecode;
 pub enum Engine{
  Mir,
  Bytecode,
- #[default]
  BytecodeStack,
+ CraneliftJit,
+ /// Starts on Tier 0 (`BytecodeStack`/`Mir`) with zero JIT compile cost and
+ /// promotes hot functions to Tier 1 (`CraneliftJit`) once call/fuel thresholds fire.
+ #[default]
+ Tiered,
+}
+
+/// Default call-count threshold before `Engine::Tiered` compiles and promotes to Tier 1.
+pub const DEFAULT_JIT_PROMOTION_THRESHOLD:u64=64;
+const JIT_FUEL_PROMOTION_MULTIPLIER:u64=1024;
+
+fn initial_jit_promotion_threshold()->u64{
+ std::env::var("UCELL_JIT_THRESHOLD")
+  .ok()
+  .and_then(|raw|raw.trim().parse::<u64>().ok())
+  .unwrap_or(DEFAULT_JIT_PROMOTION_THRESHOLD)
 }
 
 #[derive(Clone,Debug)]
@@ -180,6 +195,10 @@ pub struct Program{
  heap_operations:Vec<heap_codec::Prepared>,
  pin:Arc<CodeImage>,
  bytecode:Vec<Option<bytecode::Code>>,
+ cranelift:OnceLock<Option<crate::cranelift_jit::CompiledProgram>>,
+ jit_promotion_threshold:AtomicU64,
+ call_counts:Vec<AtomicU64>,
+ fuel_counts:Vec<AtomicU64>,
 }
 struct PreparedFunction{
  function:Arc<Function>,
@@ -268,8 +287,36 @@ impl Program{
   let value_signatures=value_builtins::NAMES.iter()
    .map(|name|signatures.remove(*name).expect("registered value intrinsic")).collect();
   let bytecode=if retained.is_none(){bytecode::prepare(&functions)}else{Vec::new()};
+  let fn_count=functions.len();
+  let call_counts=(0..fn_count).map(|_|AtomicU64::new(0)).collect();
+  let fuel_counts=(0..fn_count).map(|_|AtomicU64::new(0)).collect();
   Ok(Self{functions,function_ids,value_signatures,heap_operations,
-   pin:Arc::new(CodeImage::new(0,[0;32],0,())),bytecode})
+   pin:Arc::new(CodeImage::new(0,[0;32],0,())),bytecode,cranelift:OnceLock::new(),
+   jit_promotion_threshold:AtomicU64::new(initial_jit_promotion_threshold()),
+   call_counts,fuel_counts})
+ }
+ pub fn set_jit_promotion_threshold(&self,threshold:u64){
+  self.jit_promotion_threshold.store(threshold,Ordering::Relaxed);
+ }
+ pub fn is_jit_compiled(&self)->bool{
+  self.cranelift.get().is_some()
+ }
+ pub fn run_tiered(&self,entry:&str,parameters:&[Value],options:Options)->Outcome{
+  self.run_with_engine(entry,parameters,options,Engine::Tiered)
+ }
+ fn cranelift_program(&self)->Option<&crate::cranelift_jit::CompiledProgram>{
+  self.cranelift.get_or_init(||{
+   let funcs:Vec<&Function>=self.functions.iter().map(|f|f.function.as_ref()).collect();
+   match crate::cranelift_jit::CompiledProgram::compile(&funcs){
+    Ok(prog)=>Some(prog),
+    Err(err)=>{
+     #[cfg(test)]
+     eprintln!("cranelift_jit compile error: {err}");
+     let _=err;
+     None
+    }
+   }
+  }).as_ref()
  }
  fn function(&self,name:&str)->Option<&PreparedFunction>{
   self.function_ids.get(name).map(|&index|&self.functions[index])
@@ -281,11 +328,39 @@ impl Program{
   self.function_ids.get(entry).and_then(|&id|self.bytecode.get(id))
    .is_some_and(Option::is_some)
  }
+ pub fn supports_cranelift_jit(&self,entry:&str)->bool{
+  self.cranelift_program().is_some_and(|prog|prog.supports(entry))
+ }
  pub fn run_with_engine(&self,entry:&str,parameters:&[Value],options:Options,engine:Engine)->Outcome{
+  if engine==Engine::CraneliftJit{
+   if let Some(out)=self.cranelift_program().and_then(|prog|prog.run(entry,parameters,&options)){
+    return out;
+   }
+  }
+  if engine==Engine::Tiered{
+   let threshold=self.jit_promotion_threshold.load(Ordering::Relaxed);
+   if threshold>0{
+    if let Some(&id)=self.function_ids.get(entry){
+     let calls=self.call_counts[id].fetch_add(1,Ordering::Relaxed)+1;
+     let fuel_acc=self.fuel_counts[id].load(Ordering::Relaxed);
+     let fuel_threshold=threshold.saturating_mul(JIT_FUEL_PROMOTION_MULTIPLIER);
+     if calls>=threshold||fuel_acc>=fuel_threshold{
+      if let Some(out)=self.cranelift_program().and_then(|prog|prog.run(entry,parameters,&options)){
+       return out;
+      }
+     }
+    }
+   }
+  }
   if engine!=Engine::Mir{
    if let Some(code)=self.function_ids.get(entry).and_then(|&id|self.bytecode.get(id)).and_then(Option::as_ref){
     let mut out=bytecode::run(&self.bytecode,code,parameters,options,engine);
-    out.stats.backend=if engine==Engine::BytecodeStack{"bytecode-stack"}else{"bytecode"};
+    out.stats.backend=if engine==Engine::Bytecode{"bytecode"}else{"bytecode-stack"};
+    if engine==Engine::Tiered{
+     if let Some(&id)=self.function_ids.get(entry){
+      self.fuel_counts[id].fetch_add(out.stats.fuel_used,Ordering::Relaxed);
+     }
+    }
     return out;
    }
   }
@@ -298,6 +373,11 @@ impl Program{
    Err(error)=>{let _=runner.settle_fuel();Err(error)}
   };
   let (reply,error)=match result{Ok(reply)=>(reply,None),Err(error)=>(None,Some(error))};
+  if engine==Engine::Tiered{
+   if let Some(&id)=self.function_ids.get(entry){
+    self.fuel_counts[id].fetch_add(runner.stats.fuel_used,Ordering::Relaxed);
+   }
+  }
   Outcome{reply,output:runner.output,stats:runner.stats,error}
  }
 }

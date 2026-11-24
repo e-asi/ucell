@@ -156,6 +156,8 @@ fn main() {
             "micro-mir" => Engine::Mir,
             "micro-bytecode" => Engine::Bytecode,
             "micro-bytecode-stack" => Engine::BytecodeStack,
+            "micro-cranelift" => Engine::CraneliftJit,
+            "micro-tiered" => Engine::Tiered,
             "micro" => Engine::default(),
             command => panic!("unknown VM benchmark command {command}"),
         };
@@ -165,6 +167,16 @@ fn main() {
         let use_jit = parse_env_flag("UCELL_JIT", std::env::var_os("UCELL_JIT").as_deref());
         let interp_backend = if use_jit {
             "jit-fallback"
+        } else if matches!(engine, Engine::CraneliftJit) {
+            if program.supports_cranelift_jit(name) {
+                "cranelift-jit"
+            } else if program.supports_bytecode(name) {
+                "bytecode-stack"
+            } else {
+                "mir"
+            }
+        } else if matches!(engine, Engine::Tiered) {
+            "tiered"
         } else if matches!(engine, Engine::Mir) || !program.supports_bytecode(name) {
             "mir"
         } else if matches!(engine, Engine::Bytecode) {
@@ -195,11 +207,18 @@ fn main() {
             let Some(Value::U64(value)) = result.reply else {
                 panic!("{name} did not return u64")
             };
+            let actual_backend = if use_jit {
+                interp_backend
+            } else if !result.stats.backend.is_empty() {
+                result.stats.backend
+            } else {
+                interp_backend
+            };
             (
                 value,
                 result.stats.fuel_used,
                 result.stats.peak_memory_bytes,
-                Some((interp_backend, result.stats.jit_unaccounted)),
+                Some((actual_backend, result.stats.jit_unaccounted)),
             )
         });
     }

@@ -1,0 +1,1319 @@
+//! Instruction-level Cranelift IR lowering for pure scalar/struct/sum MIR ops.
+
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::{types, Block, FuncRef, InstBuilder, MemFlags, Value as ClifVal};
+use cranelift_frontend::FunctionBuilder;
+use ucellc_mir::nested::{Binary, Function, Op, Reg, TextQuery, Unary};
+use ucellc_mir::sum_layout::{FloatKind, Value, ValueShape};
+use ucellc_parser::bitwise::Bitwise;
+use ucellc_parser::narrow::NarrowInt;
+use ucellc_parser::wide::WideInt;
+
+use super::lower::RuntimeHelperRefs;
+use super::text::CONST_TEXT_TAG;
+use super::{
+    encode_value, ShapeLayout, FAULT_ARITHMETIC, FAULT_WRONG_VARIANT, OFF_FAULT, OFF_MAP_KEY_TMP,
+    OFF_VEC_TMP, OFF_WIDE_TMP, WIDE_OP_ADD, WIDE_OP_DIV, WIDE_OP_GE, WIDE_OP_GT, WIDE_OP_LE,
+    WIDE_OP_LT, WIDE_OP_MUL, WIDE_OP_NE, WIDE_OP_NEG, WIDE_OP_REM, WIDE_OP_SHL, WIDE_OP_SHR,
+    WIDE_OP_SIGNED_FLAG, WIDE_OP_SUB,
+};
+
+/// Pack a single Cranelift scalar slot value into an `I64` for ABI or sum payload storage.
+pub(super) fn pack_slot_to_i64(builder: &mut FunctionBuilder, val: ClifVal, ty: types::Type) -> ClifVal {
+    match ty {
+        types::I64 => val,
+        types::I8 | types::I32 => builder.ins().uextend(types::I64, val),
+        types::F32 => {
+            let bits = builder.ins().bitcast(types::I32, MemFlags::new(), val);
+            builder.ins().uextend(types::I64, bits)
+        }
+        types::F64 => builder.ins().bitcast(types::I64, MemFlags::new(), val),
+        _ => unreachable!("unsupported JIT slot type {ty:?}"),
+    }
+}
+
+/// Unpack a raw `I64` slot from ABI or sum payload storage into its typed Cranelift scalar.
+pub(super) fn unpack_slot_from_i64(builder: &mut FunctionBuilder, raw: ClifVal, ty: types::Type) -> ClifVal {
+    match ty {
+        types::I64 => raw,
+        types::I8 => builder.ins().ireduce(types::I8, raw),
+        types::I32 => builder.ins().ireduce(types::I32, raw),
+        types::F32 => {
+            let bits = builder.ins().ireduce(types::I32, raw);
+            builder.ins().bitcast(types::F32, MemFlags::new(), bits)
+        }
+        types::F64 => builder.ins().bitcast(types::F64, MemFlags::new(), raw),
+        _ => unreachable!("unsupported JIT slot type {ty:?}"),
+    }
+}
+
+/// Branch to `fault_block(fault_code)` if `cond` is non-zero; otherwise continue in a fresh block.
+pub(super) fn trap_if(
+    builder: &mut FunctionBuilder,
+    cond: ClifVal,
+    fault_block: Block,
+    fault_code: u32,
+) {
+    let cont = builder.create_block();
+    let code = builder.ins().iconst(types::I8, i64::from(fault_code));
+    builder.ins().brif(cond, fault_block, &[code], cont, &[]);
+    builder.seal_block(cont);
+    builder.switch_to_block(cont);
+}
+
+fn check_ctx_fault(builder: &mut FunctionBuilder, ctx_ptr: ClifVal, fault_block: Block) {
+    let fault = builder.ins().load(types::I32, MemFlags::trusted(), ctx_ptr, OFF_FAULT);
+    let has_fault = builder.ins().icmp_imm(IntCC::NotEqual, fault, 0);
+    let cont = builder.create_block();
+    let code = builder.ins().ireduce(types::I8, fault);
+    builder.ins().brif(has_fault, fault_block, &[code], cont, &[]);
+    builder.seal_block(cont);
+    builder.switch_to_block(cont);
+}
+
+/// Lower a non-Call, non-Phi MIR operation, writing its defined register(s) into `regs`.
+pub(super) fn lower_op(
+    builder: &mut FunctionBuilder,
+    func: &Function,
+    op: &Op,
+    regs: &mut [Vec<ClifVal>],
+    const_ints: &[Option<u64>],
+    ctx_ptr: ClifVal,
+    fault_block: Block,
+    helpers: &RuntimeHelperRefs,
+    moved: bool,
+    const_texts: &mut Vec<String>,
+) -> Result<(), String> {
+    match op {
+        Op::VecPop { dest, updated, source } => {
+            let ValueShape::Vector(elem) = &func.kinds[source.0] else {
+                return Err("VecPop source is not Vector".into());
+            };
+            let elem_layout = ShapeLayout::of(elem).ok_or("unsupported vec elem")?;
+            let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
+            let call = builder.ins().call(helpers.vec_pop, &[ctx_ptr, regs[source.0][0], m_flag]);
+            let new_h = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            regs[updated.0] = vec![new_h];
+            // Dest is Option<T>: [tag: I8, payload: I64 * elem_slots].
+            let raw_tag = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_WIDE_TMP);
+            let tag = builder.ins().ireduce(types::I8, raw_tag);
+            let mut opt_vals = Vec::with_capacity(1 + elem_layout.slots.len());
+            opt_vals.push(tag);
+            for i in 0..elem_layout.slots.len() {
+                let raw = builder.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    ctx_ptr,
+                    OFF_VEC_TMP + (i as i32) * 8,
+                );
+                opt_vals.push(raw);
+            }
+            regs[dest.0] = opt_vals;
+            return Ok(());
+        }
+        Op::VecRemove { dest, updated, source, index } => {
+            let ValueShape::Vector(elem) = &func.kinds[source.0] else {
+                return Err("VecRemove source is not Vector".into());
+            };
+            let elem_layout = ShapeLayout::of(elem).ok_or("unsupported vec elem")?;
+            let is_signed = i64::from(matches!(func.kinds[index.0], ValueShape::I64));
+            let s_flag = builder.ins().iconst(types::I8, is_signed);
+            let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
+            let call = builder.ins().call(
+                helpers.vec_remove,
+                &[ctx_ptr, regs[source.0][0], regs[index.0][0], s_flag, m_flag],
+            );
+            let new_h = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            regs[updated.0] = vec![new_h];
+            let mut elem_vals = Vec::with_capacity(elem_layout.slots.len());
+            for (i, &ty) in elem_layout.slots.iter().enumerate() {
+                let raw = builder.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    ctx_ptr,
+                    OFF_VEC_TMP + (i as i32) * 8,
+                );
+                elem_vals.push(unpack_slot_from_i64(builder, raw, ty));
+            }
+            regs[dest.0] = elem_vals;
+            return Ok(());
+        }
+        Op::MapRemove { dest, updated, source, key } => {
+            let (k_shape, v_shape) = func.kinds[source.0].map_parts().map_err(|e| e.0)?;
+            let k_layout = ShapeLayout::of(k_shape).ok_or("unsupported map key")?;
+            let v_layout = ShapeLayout::of(v_shape).ok_or("unsupported map val")?;
+            let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
+            if k_layout.slots.len() == 1 && v_layout.slots.len() == 1 {
+                let pk = pack_slot_to_i64(builder, regs[key.0][0], k_layout.slots[0]);
+                let call = builder
+                    .ins()
+                    .call(helpers.map_remove1, &[ctx_ptr, regs[source.0][0], pk, m_flag]);
+                let new_h = builder.inst_results(call)[0];
+                check_ctx_fault(builder, ctx_ptr, fault_block);
+                regs[updated.0] = vec![new_h];
+                let raw_tag = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_WIDE_TMP);
+                let tag = builder.ins().ireduce(types::I8, raw_tag);
+                let val = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_WIDE_TMP + 8);
+                regs[dest.0] = vec![tag, val];
+            } else {
+                for (i, (&kv, &kt)) in regs[key.0].iter().zip(k_layout.slots.iter()).enumerate() {
+                    let pk = pack_slot_to_i64(builder, kv, kt);
+                    builder.ins().store(MemFlags::trusted(), pk, ctx_ptr, OFF_MAP_KEY_TMP + (i as i32) * 8);
+                }
+                let call = builder
+                    .ins()
+                    .call(helpers.map_remove_tmp, &[ctx_ptr, regs[source.0][0], m_flag]);
+                let new_h = builder.inst_results(call)[0];
+                check_ctx_fault(builder, ctx_ptr, fault_block);
+                regs[updated.0] = vec![new_h];
+                let raw_tag = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_WIDE_TMP);
+                let tag = builder.ins().ireduce(types::I8, raw_tag);
+                let mut opt_vals = Vec::with_capacity(1 + v_layout.slots.len());
+                opt_vals.push(tag);
+                for i in 0..v_layout.slots.len() {
+                    let raw = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_VEC_TMP + (i as i32) * 8);
+                    opt_vals.push(raw);
+                }
+                regs[dest.0] = opt_vals;
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    if let Some((dest, vals)) = lower_single_op(
+        builder,
+        func,
+        op,
+        regs,
+        const_ints,
+        ctx_ptr,
+        fault_block,
+        helpers,
+        moved,
+        const_texts,
+    )? {
+        regs[dest.0] = vals;
+    }
+    Ok(())
+}
+
+fn lower_single_op(
+    builder: &mut FunctionBuilder,
+    func: &Function,
+    op: &Op,
+    regs: &[Vec<ClifVal>],
+    const_ints: &[Option<u64>],
+    ctx_ptr: ClifVal,
+    fault_block: Block,
+    helpers: &RuntimeHelperRefs,
+    moved: bool,
+    const_texts: &mut Vec<String>,
+) -> Result<Option<(Reg, Vec<ClifVal>)>, String> {
+    match op {
+        Op::Const { dest, value } => {
+            let shape = &func.kinds[dest.0];
+            if let (ValueShape::Text | ValueShape::HeapText, Value::Text(s)) = (shape, value) {
+                let id = const_texts.len() as u64;
+                const_texts.push(s.clone());
+                let handle = builder.ins().iconst(types::I64, (id | CONST_TEXT_TAG) as i64);
+                return Ok(Some((*dest, vec![handle])));
+            }
+            let layout = ShapeLayout::of(shape).ok_or("unsupported const shape")?;
+            let mut raw = Vec::with_capacity(layout.slots.len());
+            encode_value(shape, value, &mut raw).ok_or("failed to encode const value")?;
+            let vals = raw
+                .into_iter()
+                .zip(layout.slots.iter().copied())
+                .map(|(bits, ty)| {
+                    let c = builder.ins().iconst(types::I64, bits as i64);
+                    unpack_slot_from_i64(builder, c, ty)
+                })
+                .collect();
+            Ok(Some((*dest, vals)))
+        }
+        Op::Clone { dest, source } => {
+            match &func.kinds[source.0] {
+                ValueShape::Binary => {
+                    let call = builder.ins().call(helpers.binary_clone, &[ctx_ptr, regs[source.0][0]]);
+                    let h = builder.inst_results(call)[0];
+                    check_ctx_fault(builder, ctx_ptr, fault_block);
+                    return Ok(Some((*dest, vec![h])));
+                }
+                ValueShape::Vector(_) | ValueShape::Array(_, _) | ValueShape::Slice(_) => {
+                    let call = builder.ins().call(helpers.vec_clone, &[ctx_ptr, regs[source.0][0]]);
+                    let h = builder.inst_results(call)[0];
+                    check_ctx_fault(builder, ctx_ptr, fault_block);
+                    return Ok(Some((*dest, vec![h])));
+                }
+                ValueShape::Map(_) => {
+                    let call = builder.ins().call(helpers.map_clone, &[ctx_ptr, regs[source.0][0]]);
+                    let h = builder.inst_results(call)[0];
+                    check_ctx_fault(builder, ctx_ptr, fault_block);
+                    return Ok(Some((*dest, vec![h])));
+                }
+                ValueShape::Text | ValueShape::HeapText => {
+                    let call = builder.ins().call(helpers.text_clone, &[ctx_ptr, regs[source.0][0]]);
+                    let h = builder.inst_results(call)[0];
+                    check_ctx_fault(builder, ctx_ptr, fault_block);
+                    return Ok(Some((*dest, vec![h])));
+                }
+                _ => Ok(Some((*dest, regs[source.0].clone()))),
+            }
+        }
+        Op::TextClone { dest, source } => {
+            let call = builder.ins().call(helpers.text_clone, &[ctx_ptr, regs[source.0][0]]);
+            let h = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            Ok(Some((*dest, vec![h])))
+        }
+        Op::TextConcat { dest, left, right } => {
+            let inline = builder
+                .ins()
+                .iconst(types::I8, i64::from(func.kinds[dest.0] == ValueShape::Text));
+            let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
+            let call = builder.ins().call(
+                helpers.text_concat,
+                &[ctx_ptr, regs[left.0][0], regs[right.0][0], inline, m_flag],
+            );
+            let h = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            Ok(Some((*dest, vec![h])))
+        }
+        Op::TextSplice { dest, source, start, end, replacement } => {
+            let s_signed = builder
+                .ins()
+                .iconst(types::I8, i64::from(matches!(func.kinds[start.0], ValueShape::I64)));
+            let e_signed = builder
+                .ins()
+                .iconst(types::I8, i64::from(matches!(func.kinds[end.0], ValueShape::I64)));
+            let call = builder.ins().call(
+                helpers.text_splice,
+                &[
+                    ctx_ptr,
+                    regs[source.0][0],
+                    regs[start.0][0],
+                    s_signed,
+                    regs[end.0][0],
+                    e_signed,
+                    regs[replacement.0][0],
+                ],
+            );
+            let h = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            Ok(Some((*dest, vec![h])))
+        }
+        Op::TextTruncate { dest, source, length } => {
+            let s_flag = builder
+                .ins()
+                .iconst(types::I8, i64::from(matches!(func.kinds[length.0], ValueShape::I64)));
+            let call = builder.ins().call(
+                helpers.text_truncate,
+                &[ctx_ptr, regs[source.0][0], regs[length.0][0], s_flag],
+            );
+            let h = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            Ok(Some((*dest, vec![h])))
+        }
+        Op::TextQuery { dest, source, needle, query } => {
+            let qcode = match query {
+                TextQuery::Contains => 0i64,
+                TextQuery::StartsWith => 1,
+                TextQuery::EndsWith => 2,
+                TextQuery::Find => 3,
+            };
+            let qv = builder.ins().iconst(types::I8, qcode);
+            let call = builder.ins().call(
+                helpers.text_query,
+                &[ctx_ptr, regs[source.0][0], regs[needle.0][0], qv],
+            );
+            let res = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            if *query == TextQuery::Find {
+                let at = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_WIDE_TMP);
+                Ok(Some((*dest, vec![res, at])))
+            } else {
+                Ok(Some((*dest, vec![res])))
+            }
+        }
+        Op::VecClone { dest, source } => {
+            let call = builder.ins().call(helpers.vec_clone, &[ctx_ptr, regs[source.0][0]]);
+            let h = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            Ok(Some((*dest, vec![h])))
+        }
+        Op::VecNew { dest, capacity } => {
+            let vec_shape = &func.kinds[dest.0];
+            let ValueShape::Vector(elem) = vec_shape else {
+                return Err("VecNew dest is not Vector".into());
+            };
+            let elem_slots = ShapeLayout::of(elem).ok_or("unsupported vec elem")?.slots.len() as i64;
+            let max_len = vec_shape
+                .sequence_capacity()
+                .map_err(|e| e.0)? as i64;
+            let is_signed = i64::from(matches!(func.kinds[capacity.0], ValueShape::I64));
+            let slots_val = builder.ins().iconst(types::I32, elem_slots);
+            let max_val = builder.ins().iconst(types::I64, max_len);
+            let s_flag = builder.ins().iconst(types::I8, is_signed);
+            let call = builder.ins().call(
+                helpers.vec_new,
+                &[ctx_ptr, slots_val, max_val, regs[capacity.0][0], s_flag],
+            );
+            let h = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            Ok(Some((*dest, vec![h])))
+        }
+        Op::VecPush { dest, source, value } => {
+            let elem_layout = ShapeLayout::of(&func.kinds[value.0]).ok_or("unsupported vec elem")?;
+            let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
+            let call = if elem_layout.slots.len() == 1 {
+                let packed = pack_slot_to_i64(builder, regs[value.0][0], elem_layout.slots[0]);
+                builder.ins().call(helpers.vec_push1, &[ctx_ptr, regs[source.0][0], packed, m_flag])
+            } else {
+                for (i, (&v, &ty)) in regs[value.0].iter().zip(elem_layout.slots.iter()).enumerate() {
+                    let packed = pack_slot_to_i64(builder, v, ty);
+                    builder.ins().store(MemFlags::trusted(), packed, ctx_ptr, OFF_VEC_TMP + (i as i32) * 8);
+                }
+                builder.ins().call(helpers.vec_push_tmp, &[ctx_ptr, regs[source.0][0], m_flag])
+            };
+            let h = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            Ok(Some((*dest, vec![h])))
+        }
+        Op::VecInsert { dest, source, index, value } => {
+            let elem_layout = ShapeLayout::of(&func.kinds[value.0]).ok_or("unsupported vec elem")?;
+            let is_signed = i64::from(matches!(func.kinds[index.0], ValueShape::I64));
+            let s_flag = builder.ins().iconst(types::I8, is_signed);
+            let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
+            let call = if elem_layout.slots.len() == 1 {
+                let packed = pack_slot_to_i64(builder, regs[value.0][0], elem_layout.slots[0]);
+                builder.ins().call(
+                    helpers.vec_insert1,
+                    &[ctx_ptr, regs[source.0][0], regs[index.0][0], s_flag, packed, m_flag],
+                )
+            } else {
+                for (i, (&v, &ty)) in regs[value.0].iter().zip(elem_layout.slots.iter()).enumerate() {
+                    let packed = pack_slot_to_i64(builder, v, ty);
+                    builder.ins().store(MemFlags::trusted(), packed, ctx_ptr, OFF_VEC_TMP + (i as i32) * 8);
+                }
+                builder.ins().call(
+                    helpers.vec_insert_tmp,
+                    &[ctx_ptr, regs[source.0][0], regs[index.0][0], s_flag, m_flag],
+                )
+            };
+            let h = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            Ok(Some((*dest, vec![h])))
+        }
+        Op::WithIndex { dest, source, index, value } => {
+            let elem_layout = ShapeLayout::of(&func.kinds[value.0]).ok_or("unsupported vec elem")?;
+            let is_signed = i64::from(matches!(func.kinds[index.0], ValueShape::I64));
+            let s_flag = builder.ins().iconst(types::I8, is_signed);
+            let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
+            let call = if elem_layout.slots.len() == 1 {
+                let packed = pack_slot_to_i64(builder, regs[value.0][0], elem_layout.slots[0]);
+                builder.ins().call(
+                    helpers.vec_set1,
+                    &[ctx_ptr, regs[source.0][0], regs[index.0][0], s_flag, packed, m_flag],
+                )
+            } else {
+                for (i, (&v, &ty)) in regs[value.0].iter().zip(elem_layout.slots.iter()).enumerate() {
+                    let packed = pack_slot_to_i64(builder, v, ty);
+                    builder.ins().store(MemFlags::trusted(), packed, ctx_ptr, OFF_VEC_TMP + (i as i32) * 8);
+                }
+                builder.ins().call(
+                    helpers.vec_set_tmp,
+                    &[ctx_ptr, regs[source.0][0], regs[index.0][0], s_flag, m_flag],
+                )
+            };
+            let h = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            Ok(Some((*dest, vec![h])))
+        }
+        Op::Capacity { dest, source } => {
+            let call = builder.ins().call(helpers.vec_cap, &[ctx_ptr, regs[source.0][0]]);
+            Ok(Some((*dest, vec![builder.inst_results(call)[0]])))
+        }
+        Op::Array { dest, elements } => {
+            let ValueShape::Array(elem, len) = &func.kinds[dest.0] else {
+                return Err("Array dest is not Array".into());
+            };
+            let elem_layout = ShapeLayout::of(elem).ok_or("unsupported array elem")?;
+            let slots_val = builder.ins().iconst(types::I32, elem_layout.slots.len() as i64);
+            let max_val = builder.ins().iconst(types::I64, (*len).max(elements.len()) as i64);
+            let cap_val = builder.ins().iconst(types::I64, elements.len() as i64);
+            let s_flag = builder.ins().iconst(types::I8, 0);
+            let call = builder
+                .ins()
+                .call(helpers.vec_new, &[ctx_ptr, slots_val, max_val, cap_val, s_flag]);
+            let mut h = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            let m_flag = builder.ins().iconst(types::I8, 1);
+            for el in elements {
+                let pcall = if elem_layout.slots.len() == 1 {
+                    let packed = pack_slot_to_i64(builder, regs[el.0][0], elem_layout.slots[0]);
+                    builder.ins().call(helpers.vec_push1, &[ctx_ptr, h, packed, m_flag])
+                } else {
+                    for (i, (&v, &ty)) in regs[el.0].iter().zip(elem_layout.slots.iter()).enumerate() {
+                        let packed = pack_slot_to_i64(builder, v, ty);
+                        builder.ins().store(MemFlags::trusted(), packed, ctx_ptr, OFF_VEC_TMP + (i as i32) * 8);
+                    }
+                    builder.ins().call(helpers.vec_push_tmp, &[ctx_ptr, h, m_flag])
+                };
+                h = builder.inst_results(pcall)[0];
+                check_ctx_fault(builder, ctx_ptr, fault_block);
+            }
+            Ok(Some((*dest, vec![h])))
+        }
+        Op::Slice { dest, source, start, end } => {
+            let s_signed = builder
+                .ins()
+                .iconst(types::I8, i64::from(matches!(func.kinds[start.0], ValueShape::I64)));
+            let e_signed = builder
+                .ins()
+                .iconst(types::I8, i64::from(matches!(func.kinds[end.0], ValueShape::I64)));
+            let callee = match &func.kinds[source.0] {
+                ValueShape::Binary => helpers.binary_slice,
+                ValueShape::Vector(_) | ValueShape::Array(_, _) | ValueShape::Slice(_) => helpers.vec_slice,
+                ValueShape::Text | ValueShape::HeapText => helpers.text_slice,
+                other => return Err(format!("unsupported Slice shape {other:?}")),
+            };
+            let call = builder.ins().call(
+                callee,
+                &[ctx_ptr, regs[source.0][0], regs[start.0][0], s_signed, regs[end.0][0], e_signed],
+            );
+            let h = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            Ok(Some((*dest, vec![h])))
+        }
+        Op::VecFrom { dest, source } => {
+            let max_len = func.kinds[dest.0].sequence_capacity().map_err(|e| e.0)? as i64;
+            let max_val = builder.ins().iconst(types::I64, max_len);
+            let call = builder.ins().call(helpers.vec_from, &[ctx_ptr, regs[source.0][0], max_val]);
+            let h = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            Ok(Some((*dest, vec![h])))
+        }
+        Op::VecClear { dest, source } => {
+            let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
+            let call = builder.ins().call(helpers.vec_clear, &[ctx_ptr, regs[source.0][0], m_flag]);
+            let h = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            Ok(Some((*dest, vec![h])))
+        }
+        Op::VecReserve { dest, source, additional } => {
+            let s_flag = builder
+                .ins()
+                .iconst(types::I8, i64::from(matches!(func.kinds[additional.0], ValueShape::I64)));
+            let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
+            let call = builder.ins().call(
+                helpers.vec_reserve,
+                &[ctx_ptr, regs[source.0][0], regs[additional.0][0], s_flag, m_flag],
+            );
+            let h = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            Ok(Some((*dest, vec![h])))
+        }
+        Op::VecExtend { dest, source, other } => {
+            let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
+            let call = builder.ins().call(
+                helpers.vec_extend,
+                &[ctx_ptr, regs[source.0][0], regs[other.0][0], m_flag],
+            );
+            let h = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            Ok(Some((*dest, vec![h])))
+        }
+        Op::VecTruncate { dest, source, length } => {
+            let s_flag = builder
+                .ins()
+                .iconst(types::I8, i64::from(matches!(func.kinds[length.0], ValueShape::I64)));
+            let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
+            let call = builder.ins().call(
+                helpers.vec_truncate,
+                &[ctx_ptr, regs[source.0][0], regs[length.0][0], s_flag, m_flag],
+            );
+            let h = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            Ok(Some((*dest, vec![h])))
+        }
+        Op::VecReverse { dest, source } => {
+            let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
+            let call = builder.ins().call(helpers.vec_reverse, &[ctx_ptr, regs[source.0][0], m_flag]);
+            let h = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            Ok(Some((*dest, vec![h])))
+        }
+        Op::VecSwap { dest, source, left, right } => {
+            let l_signed = builder
+                .ins()
+                .iconst(types::I8, i64::from(matches!(func.kinds[left.0], ValueShape::I64)));
+            let r_signed = builder
+                .ins()
+                .iconst(types::I8, i64::from(matches!(func.kinds[right.0], ValueShape::I64)));
+            let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
+            let call = builder.ins().call(
+                helpers.vec_swap,
+                &[ctx_ptr, regs[source.0][0], regs[left.0][0], l_signed, regs[right.0][0], r_signed, m_flag],
+            );
+            let h = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            Ok(Some((*dest, vec![h])))
+        }
+        Op::BinaryNew { dest } => {
+            let call = builder.ins().call(helpers.binary_new, &[ctx_ptr]);
+            Ok(Some((*dest, vec![builder.inst_results(call)[0]])))
+        }
+        Op::BinaryPush { dest, source, value } => {
+            let is_signed = i64::from(matches!(func.kinds[value.0], ValueShape::I64));
+            let s_flag = builder.ins().iconst(types::I8, is_signed);
+            let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
+            let call = builder.ins().call(
+                helpers.binary_push,
+                &[ctx_ptr, regs[source.0][0], regs[value.0][0], s_flag, m_flag],
+            );
+            let h = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            Ok(Some((*dest, vec![h])))
+        }
+        Op::BinaryConcat { dest, left, right } => {
+            let call = builder.ins().call(
+                helpers.binary_concat,
+                &[ctx_ptr, regs[left.0][0], regs[right.0][0]],
+            );
+            let h = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            Ok(Some((*dest, vec![h])))
+        }
+        Op::MapNew { dest } => {
+            let map_shape = &func.kinds[dest.0];
+            let (k_shape, v_shape) = map_shape.map_parts().map_err(|e| e.0)?;
+            let k_slots = ShapeLayout::of(k_shape).ok_or("unsupported map key")?.slots.len() as i64;
+            let v_slots = ShapeLayout::of(v_shape).ok_or("unsupported map val")?.slots.len() as i64;
+            let max_len = map_shape.sequence_capacity().unwrap_or(1_048_576) as i64;
+            let ks = builder.ins().iconst(types::I32, k_slots);
+            let vs = builder.ins().iconst(types::I32, v_slots);
+            let ml = builder.ins().iconst(types::I64, max_len);
+            let call = builder.ins().call(helpers.map_new, &[ctx_ptr, ks, vs, ml]);
+            Ok(Some((*dest, vec![builder.inst_results(call)[0]])))
+        }
+        Op::MapPut { dest, source, key, value } => {
+            let (k_shape, v_shape) = func.kinds[source.0].map_parts().map_err(|e| e.0)?;
+            let k_layout = ShapeLayout::of(k_shape).ok_or("unsupported map key")?;
+            let v_layout = ShapeLayout::of(v_shape).ok_or("unsupported map val")?;
+            let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
+            let call = if k_layout.slots.len() == 1 && v_layout.slots.len() == 1 {
+                let pk = pack_slot_to_i64(builder, regs[key.0][0], k_layout.slots[0]);
+                let pv = pack_slot_to_i64(builder, regs[value.0][0], v_layout.slots[0]);
+                builder
+                    .ins()
+                    .call(helpers.map_put1, &[ctx_ptr, regs[source.0][0], pk, pv, m_flag])
+            } else {
+                for (i, (&kv, &kt)) in regs[key.0].iter().zip(k_layout.slots.iter()).enumerate() {
+                    let pk = pack_slot_to_i64(builder, kv, kt);
+                    builder.ins().store(MemFlags::trusted(), pk, ctx_ptr, OFF_MAP_KEY_TMP + (i as i32) * 8);
+                }
+                for (i, (&vv, &vt)) in regs[value.0].iter().zip(v_layout.slots.iter()).enumerate() {
+                    let pv = pack_slot_to_i64(builder, vv, vt);
+                    builder.ins().store(MemFlags::trusted(), pv, ctx_ptr, OFF_VEC_TMP + (i as i32) * 8);
+                }
+                builder
+                    .ins()
+                    .call(helpers.map_put_tmp, &[ctx_ptr, regs[source.0][0], m_flag])
+            };
+            let h = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            Ok(Some((*dest, vec![h])))
+        }
+        Op::MapGet { dest, source, key } => {
+            let (k_shape, v_shape) = func.kinds[source.0].map_parts().map_err(|e| e.0)?;
+            let k_layout = ShapeLayout::of(k_shape).ok_or("unsupported map key")?;
+            let v_layout = ShapeLayout::of(v_shape).ok_or("unsupported map val")?;
+            if k_layout.slots.len() == 1 && v_layout.slots.len() == 1 {
+                let pk = pack_slot_to_i64(builder, regs[key.0][0], k_layout.slots[0]);
+                let call = builder
+                    .ins()
+                    .call(helpers.map_get1, &[ctx_ptr, regs[source.0][0], pk]);
+                let tag = builder.inst_results(call)[0];
+                check_ctx_fault(builder, ctx_ptr, fault_block);
+                let val = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_WIDE_TMP);
+                Ok(Some((*dest, vec![tag, val])))
+            } else {
+                for (i, (&kv, &kt)) in regs[key.0].iter().zip(k_layout.slots.iter()).enumerate() {
+                    let pk = pack_slot_to_i64(builder, kv, kt);
+                    builder.ins().store(MemFlags::trusted(), pk, ctx_ptr, OFF_MAP_KEY_TMP + (i as i32) * 8);
+                }
+                let call = builder
+                    .ins()
+                    .call(helpers.map_get_tmp, &[ctx_ptr, regs[source.0][0]]);
+                let tag = builder.inst_results(call)[0];
+                check_ctx_fault(builder, ctx_ptr, fault_block);
+                let mut opt_vals = Vec::with_capacity(1 + v_layout.slots.len());
+                opt_vals.push(tag);
+                for i in 0..v_layout.slots.len() {
+                    let raw = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_VEC_TMP + (i as i32) * 8);
+                    opt_vals.push(raw);
+                }
+                Ok(Some((*dest, opt_vals)))
+            }
+        }
+        Op::Len { dest, source } => {
+            let callee = match &func.kinds[source.0] {
+                ValueShape::Binary => helpers.binary_len,
+                ValueShape::Vector(_) | ValueShape::Array(_, _) | ValueShape::Slice(_) => helpers.vec_len,
+                ValueShape::Map(_) => helpers.map_len,
+                ValueShape::Text | ValueShape::HeapText => helpers.text_len,
+                other => return Err(format!("unsupported Len shape {other:?}")),
+            };
+            let call = builder.ins().call(callee, &[ctx_ptr, regs[source.0][0]]);
+            Ok(Some((*dest, vec![builder.inst_results(call)[0]])))
+        }
+        Op::Index { dest, source, index } => {
+            let is_signed = i64::from(matches!(func.kinds[index.0], ValueShape::I64));
+            let s_flag = builder.ins().iconst(types::I8, is_signed);
+            match &func.kinds[source.0] {
+                ValueShape::Binary => {
+                    let call = builder.ins().call(
+                        helpers.binary_index,
+                        &[ctx_ptr, regs[source.0][0], regs[index.0][0], s_flag],
+                    );
+                    let byte = builder.inst_results(call)[0];
+                    check_ctx_fault(builder, ctx_ptr, fault_block);
+                    Ok(Some((*dest, vec![byte])))
+                }
+                ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
+                    let elem_layout = ShapeLayout::of(elem).ok_or("unsupported vec elem")?;
+                    if elem_layout.slots.len() == 1 {
+                        let call = builder.ins().call(
+                            helpers.vec_get1,
+                            &[ctx_ptr, regs[source.0][0], regs[index.0][0], s_flag],
+                        );
+                        let raw = builder.inst_results(call)[0];
+                        check_ctx_fault(builder, ctx_ptr, fault_block);
+                        let val = unpack_slot_from_i64(builder, raw, elem_layout.slots[0]);
+                        Ok(Some((*dest, vec![val])))
+                    } else {
+                        builder.ins().call(
+                            helpers.vec_get_tmp,
+                            &[ctx_ptr, regs[source.0][0], regs[index.0][0], s_flag],
+                        );
+                        check_ctx_fault(builder, ctx_ptr, fault_block);
+                        let mut out = Vec::with_capacity(elem_layout.slots.len());
+                        for (i, &ty) in elem_layout.slots.iter().enumerate() {
+                            let raw = builder.ins().load(
+                                types::I64,
+                                MemFlags::trusted(),
+                                ctx_ptr,
+                                OFF_VEC_TMP + (i as i32) * 8,
+                            );
+                            out.push(unpack_slot_from_i64(builder, raw, ty));
+                        }
+                        Ok(Some((*dest, out)))
+                    }
+                }
+                other => Err(format!("unsupported Index shape {other:?}")),
+            }
+        }
+        Op::Record { dest, fields } => {
+            let mut vals = Vec::new();
+            for f in fields {
+                vals.extend_from_slice(&regs[f.0]);
+            }
+            Ok(Some((*dest, vals)))
+        }
+        Op::Field { dest, source, index } => {
+            let (off, len) = ShapeLayout::field_range(&func.kinds[source.0], *index)
+                .ok_or("invalid struct field range")?;
+            Ok(Some((*dest, regs[source.0][off..off + len].to_vec())))
+        }
+        Op::WithField { dest, source, index, value } => {
+            let (off, len) = ShapeLayout::field_range(&func.kinds[source.0], *index)
+                .ok_or("invalid struct field range")?;
+            let mut vals = regs[source.0].clone();
+            vals[off..off + len].copy_from_slice(&regs[value.0]);
+            Ok(Some((*dest, vals)))
+        }
+        Op::Make { dest, variant, payload } => {
+            let dest_shape = &func.kinds[dest.0];
+            let layout = ShapeLayout::of(dest_shape).ok_or("unsupported sum shape")?;
+            let (tag, payload_shape) = ShapeLayout::variant_info(dest_shape, *variant)
+                .ok_or("invalid sum variant")?;
+            let mut vals = Vec::with_capacity(layout.slots.len());
+            vals.push(builder.ins().iconst(types::I8, i64::from(tag)));
+            if let (Some(p_reg), Some(p_shape)) = (payload, payload_shape) {
+                let p_layout = ShapeLayout::of(p_shape).ok_or("unsupported payload shape")?;
+                for (&v, &ty) in regs[p_reg.0].iter().zip(p_layout.slots.iter()) {
+                    vals.push(pack_slot_to_i64(builder, v, ty));
+                }
+            }
+            while vals.len() < layout.slots.len() {
+                vals.push(builder.ins().iconst(types::I64, 0));
+            }
+            Ok(Some((*dest, vals)))
+        }
+        Op::Test { dest, source, variant } => {
+            let (tag, _) = ShapeLayout::variant_info(&func.kinds[source.0], *variant)
+                .ok_or("invalid sum variant")?;
+            let actual_tag = regs[source.0][0];
+            let eq = builder.ins().icmp_imm(IntCC::Equal, actual_tag, i64::from(tag));
+            Ok(Some((*dest, vec![eq])))
+        }
+        Op::Extract { dest, source, variant } => {
+            let src_shape = &func.kinds[source.0];
+            let (tag, payload_shape) = ShapeLayout::variant_info(src_shape, *variant)
+                .ok_or("invalid sum variant")?;
+            let p_shape = payload_shape.ok_or("extract on unit variant")?;
+            let p_layout = ShapeLayout::of(p_shape).ok_or("unsupported payload shape")?;
+            let actual_tag = regs[source.0][0];
+            let mismatch = builder.ins().icmp_imm(IntCC::NotEqual, actual_tag, i64::from(tag));
+            trap_if(builder, mismatch, fault_block, FAULT_WRONG_VARIANT);
+            let vals = regs[source.0][1..1 + p_layout.slots.len()]
+                .iter()
+                .zip(p_layout.slots.iter().copied())
+                .map(|(&raw, ty)| unpack_slot_from_i64(builder, raw, ty))
+                .collect();
+            Ok(Some((*dest, vals)))
+        }
+        Op::Equal { dest, left, right } => {
+            let shape = &func.kinds[left.0];
+            if matches!(shape, ValueShape::Binary) {
+                let call = builder.ins().call(
+                    helpers.binary_eq,
+                    &[ctx_ptr, regs[left.0][0], regs[right.0][0]],
+                );
+                return Ok(Some((*dest, vec![builder.inst_results(call)[0]])));
+            }
+            if matches!(
+                shape,
+                ValueShape::Vector(_) | ValueShape::Array(_, _) | ValueShape::Slice(_)
+            ) {
+                let call = builder.ins().call(
+                    helpers.vec_eq,
+                    &[ctx_ptr, regs[left.0][0], regs[right.0][0]],
+                );
+                return Ok(Some((*dest, vec![builder.inst_results(call)[0]])));
+            }
+            if matches!(shape, ValueShape::Map(_)) {
+                let call = builder.ins().call(
+                    helpers.map_eq,
+                    &[ctx_ptr, regs[left.0][0], regs[right.0][0]],
+                );
+                return Ok(Some((*dest, vec![builder.inst_results(call)[0]])));
+            }
+            if matches!(shape, ValueShape::Text | ValueShape::HeapText) {
+                let call = builder.ins().call(
+                    helpers.text_eq,
+                    &[ctx_ptr, regs[left.0][0], regs[right.0][0]],
+                );
+                return Ok(Some((*dest, vec![builder.inst_results(call)[0]])));
+            }
+            let eq = lower_equal(builder, shape, &regs[left.0], &regs[right.0]);
+            Ok(Some((*dest, vec![eq])))
+        }
+        Op::Unary { dest, op, value } => {
+            let shape = &func.kinds[value.0];
+            if let ValueShape::Wide(kind) = shape {
+                let out = lower_wide_unary(builder, *op, *kind, &regs[value.0], ctx_ptr, fault_block, helpers.wide_op)?;
+                return Ok(Some((*dest, out)));
+            }
+            let out = lower_unary(builder, *op, shape, regs[value.0][0], fault_block)?;
+            Ok(Some((*dest, vec![out])))
+        }
+        Op::Binary { dest, op, left, right } => {
+            let shape = &func.kinds[left.0];
+            if matches!(shape, ValueShape::Text | ValueShape::HeapText) && *op == Binary::NotEqual {
+                let call = builder.ins().call(
+                    helpers.text_eq,
+                    &[ctx_ptr, regs[left.0][0], regs[right.0][0]],
+                );
+                let eq = builder.inst_results(call)[0];
+                let ne = builder.ins().bxor_imm(eq, 1);
+                return Ok(Some((*dest, vec![ne])));
+            }
+            if let ValueShape::Wide(kind) = shape {
+                let out = lower_wide_binary(
+                    builder,
+                    *op,
+                    *kind,
+                    &regs[left.0],
+                    &regs[right.0],
+                    ctx_ptr,
+                    fault_block,
+                    helpers.wide_op,
+                )?;
+                return Ok(Some((*dest, out)));
+            }
+            let out = lower_binary(
+                builder,
+                *op,
+                shape,
+                regs[left.0][0],
+                regs[right.0][0],
+                const_ints[right.0],
+                fault_block,
+                helpers.frem_f32,
+                helpers.frem_f64,
+            )?;
+            Ok(Some((*dest, vec![out])))
+        }
+        _ => Err(format!("unsupported op in Cranelift JIT: {op:?}")),
+    }
+}
+
+fn lower_equal(
+    builder: &mut FunctionBuilder,
+    shape: &ValueShape,
+    lhs: &[ClifVal],
+    rhs: &[ClifVal],
+) -> ClifVal {
+    match shape {
+        ValueShape::Float(_) => builder.ins().fcmp(FloatCC::Equal, lhs[0], rhs[0]),
+        _ => {
+            let mut acc = builder.ins().iconst(types::I8, 1);
+            for (&a, &b) in lhs.iter().zip(rhs.iter()) {
+                let eq = builder.ins().icmp(IntCC::Equal, a, b);
+                acc = builder.ins().band(acc, eq);
+            }
+            acc
+        }
+    }
+}
+
+fn check_narrow_range(
+    builder: &mut FunctionBuilder,
+    val: ClifVal,
+    kind: NarrowInt,
+    fault_block: Block,
+) {
+    let bits = kind.bits();
+    let out_of_range = if kind.signed() {
+        let min = -(1i64 << (bits - 1));
+        let max = (1i64 << (bits - 1)) - 1;
+        let below = builder.ins().icmp_imm(IntCC::SignedLessThan, val, min);
+        let above = builder.ins().icmp_imm(IntCC::SignedGreaterThan, val, max);
+        builder.ins().bor(below, above)
+    } else {
+        let max = (1i64 << bits) - 1;
+        builder.ins().icmp_imm(IntCC::UnsignedGreaterThan, val, max)
+    };
+    trap_if(builder, out_of_range, fault_block, FAULT_ARITHMETIC);
+}
+
+fn lower_unary(
+    builder: &mut FunctionBuilder,
+    op: Unary,
+    shape: &ValueShape,
+    v: ClifVal,
+    fault_block: Block,
+) -> Result<ClifVal, String> {
+    match (op, shape) {
+        (Unary::Neg, ValueShape::I64) => {
+            let is_min = builder.ins().icmp_imm(IntCC::Equal, v, i64::MIN);
+            trap_if(builder, is_min, fault_block, FAULT_ARITHMETIC);
+            Ok(builder.ins().ineg(v))
+        }
+        (Unary::Neg, ValueShape::Narrow(kind)) if kind.signed() => {
+            let neg = builder.ins().ineg(v);
+            check_narrow_range(builder, neg, *kind, fault_block);
+            Ok(neg)
+        }
+        (Unary::Neg, ValueShape::Float(_)) => Ok(builder.ins().fneg(v)),
+        (Unary::Not, ValueShape::Bool) => Ok(builder.ins().bxor_imm(v, 1)),
+        (Unary::BitNot, ValueShape::I64 | ValueShape::U64) => Ok(builder.ins().bnot(v)),
+        (Unary::BitNot, ValueShape::Narrow(kind)) => {
+            let inv = builder.ins().bnot(v);
+            if kind.signed() {
+                Ok(inv)
+            } else {
+                let mask = (1i64 << kind.bits()) - 1;
+                Ok(builder.ins().band_imm(inv, mask))
+            }
+        }
+        _ => Err(format!("unsupported unary op {op:?} on {shape:?}")),
+    }
+}
+
+fn lower_binary(
+    builder: &mut FunctionBuilder,
+    op: Binary,
+    shape: &ValueShape,
+    lhs: ClifVal,
+    rhs: ClifVal,
+    rhs_const: Option<u64>,
+    fault_block: Block,
+    frem_f32: FuncRef,
+    frem_f64: FuncRef,
+) -> Result<ClifVal, String> {
+    match shape {
+        ValueShape::I64 => lower_int_binary(builder, op, true, lhs, rhs, rhs_const, fault_block),
+        ValueShape::U64 => lower_int_binary(builder, op, false, lhs, rhs, rhs_const, fault_block),
+        ValueShape::Narrow(kind) => lower_narrow_binary(builder, op, *kind, lhs, rhs, fault_block),
+        ValueShape::Float(kind) => lower_float_binary(builder, op, *kind, lhs, rhs, frem_f32, frem_f64),
+        ValueShape::Char => {
+            let cc = match op {
+                Binary::Less => IntCC::UnsignedLessThan,
+                Binary::LessEqual => IntCC::UnsignedLessThanOrEqual,
+                Binary::Greater => IntCC::UnsignedGreaterThan,
+                Binary::GreaterEqual => IntCC::UnsignedGreaterThanOrEqual,
+                Binary::NotEqual => IntCC::NotEqual,
+                _ => return Err(format!("unsupported char binary op {op:?}")),
+            };
+            Ok(builder.ins().icmp(cc, lhs, rhs))
+        }
+        ValueShape::Bool | ValueShape::Atom if op == Binary::NotEqual => {
+            Ok(builder.ins().icmp(IntCC::NotEqual, lhs, rhs))
+        }
+        _ => Err(format!("unsupported binary shape {shape:?}")),
+    }
+}
+
+fn lower_narrow_binary(
+    builder: &mut FunctionBuilder,
+    op: Binary,
+    kind: NarrowInt,
+    lhs: ClifVal,
+    rhs: ClifVal,
+    fault_block: Block,
+) -> Result<ClifVal, String> {
+    let signed = kind.signed();
+    let bits = kind.bits();
+    match op {
+        Binary::Add => {
+            let res = builder.ins().iadd(lhs, rhs);
+            check_narrow_range(builder, res, kind, fault_block);
+            Ok(res)
+        }
+        Binary::Subtract => {
+            let res = builder.ins().isub(lhs, rhs);
+            check_narrow_range(builder, res, kind, fault_block);
+            Ok(res)
+        }
+        Binary::Multiply => {
+            // Even u32::MAX * u32::MAX fits in u64 (and i32::MIN * i32::MIN fits in i64).
+            let res = builder.ins().imul(lhs, rhs);
+            check_narrow_range(builder, res, kind, fault_block);
+            Ok(res)
+        }
+        Binary::Divide | Binary::Remainder => {
+            let is_zero = builder.ins().icmp_imm(IntCC::Equal, rhs, 0);
+            if signed {
+                let min = -(1i64 << (bits - 1));
+                let is_min = builder.ins().icmp_imm(IntCC::Equal, lhs, min);
+                let is_neg1 = builder.ins().icmp_imm(IntCC::Equal, rhs, -1);
+                let min_div_neg1 = builder.ins().band(is_min, is_neg1);
+                let bad = builder.ins().bor(is_zero, min_div_neg1);
+                trap_if(builder, bad, fault_block, FAULT_ARITHMETIC);
+                if op == Binary::Divide {
+                    Ok(builder.ins().sdiv(lhs, rhs))
+                } else {
+                    Ok(builder.ins().srem(lhs, rhs))
+                }
+            } else {
+                trap_if(builder, is_zero, fault_block, FAULT_ARITHMETIC);
+                if op == Binary::Divide {
+                    Ok(builder.ins().udiv(lhs, rhs))
+                } else {
+                    Ok(builder.ins().urem(lhs, rhs))
+                }
+            }
+        }
+        Binary::Bits(Bitwise::And) => Ok(builder.ins().band(lhs, rhs)),
+        Binary::Bits(Bitwise::Xor) => Ok(builder.ins().bxor(lhs, rhs)),
+        Binary::Bits(Bitwise::Or) => Ok(builder.ins().bor(lhs, rhs)),
+        Binary::Bits(Bitwise::Left) => {
+            let bad = builder.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, rhs, i64::from(bits));
+            trap_if(builder, bad, fault_block, FAULT_ARITHMETIC);
+            let shifted = builder.ins().ishl(lhs, rhs);
+            if signed {
+                let pad = i64::from(64 - bits);
+                let up = builder.ins().ishl_imm(shifted, pad);
+                Ok(builder.ins().sshr_imm(up, pad))
+            } else {
+                let mask = (1i64 << bits) - 1;
+                Ok(builder.ins().band_imm(shifted, mask))
+            }
+        }
+        Binary::Bits(Bitwise::Right) => {
+            let bad = builder.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, rhs, i64::from(bits));
+            trap_if(builder, bad, fault_block, FAULT_ARITHMETIC);
+            if signed {
+                Ok(builder.ins().sshr(lhs, rhs))
+            } else {
+                Ok(builder.ins().ushr(lhs, rhs))
+            }
+        }
+        Binary::Less | Binary::LessEqual | Binary::Greater | Binary::GreaterEqual | Binary::NotEqual => {
+            lower_int_binary(builder, op, signed, lhs, rhs, None, fault_block)
+        }
+    }
+}
+
+fn lower_int_binary(
+    builder: &mut FunctionBuilder,
+    op: Binary,
+    signed: bool,
+    lhs: ClifVal,
+    rhs: ClifVal,
+    rhs_const: Option<u64>,
+    fault_block: Block,
+) -> Result<ClifVal, String> {
+    match op {
+        Binary::Add => {
+            let (res, ovf) = if signed {
+                builder.ins().sadd_overflow(lhs, rhs)
+            } else {
+                builder.ins().uadd_overflow(lhs, rhs)
+            };
+            trap_if(builder, ovf, fault_block, FAULT_ARITHMETIC);
+            Ok(res)
+        }
+        Binary::Subtract => {
+            let (res, ovf) = if signed {
+                builder.ins().ssub_overflow(lhs, rhs)
+            } else {
+                builder.ins().usub_overflow(lhs, rhs)
+            };
+            trap_if(builder, ovf, fault_block, FAULT_ARITHMETIC);
+            Ok(res)
+        }
+        Binary::Multiply => {
+            let (res, ovf) = if signed {
+                builder.ins().smul_overflow(lhs, rhs)
+            } else {
+                builder.ins().umul_overflow(lhs, rhs)
+            };
+            trap_if(builder, ovf, fault_block, FAULT_ARITHMETIC);
+            Ok(res)
+        }
+        Binary::Divide | Binary::Remainder => {
+            if !signed {
+                if let Some(d) = rhs_const.filter(|&d| d > 0) {
+                    if d.is_power_of_two() {
+                        return Ok(if op == Binary::Divide {
+                            builder.ins().ushr_imm(lhs, i64::from(d.trailing_zeros()))
+                        } else {
+                            builder.ins().band_imm(lhs, (d - 1) as i64)
+                        });
+                    }
+                    return Ok(if op == Binary::Divide {
+                        builder.ins().udiv(lhs, rhs)
+                    } else {
+                        builder.ins().urem(lhs, rhs)
+                    });
+                }
+                let is_zero = builder.ins().icmp_imm(IntCC::Equal, rhs, 0);
+                trap_if(builder, is_zero, fault_block, FAULT_ARITHMETIC);
+                if op == Binary::Divide {
+                    Ok(builder.ins().udiv(lhs, rhs))
+                } else {
+                    Ok(builder.ins().urem(lhs, rhs))
+                }
+            } else {
+                if let Some(bits) = rhs_const {
+                    let d = bits as i64;
+                    if d != 0 && d != -1 {
+                        return Ok(if op == Binary::Divide {
+                            builder.ins().sdiv(lhs, rhs)
+                        } else {
+                            builder.ins().srem(lhs, rhs)
+                        });
+                    }
+                }
+                let is_zero = builder.ins().icmp_imm(IntCC::Equal, rhs, 0);
+                let is_min = builder.ins().icmp_imm(IntCC::Equal, lhs, i64::MIN);
+                let is_neg1 = builder.ins().icmp_imm(IntCC::Equal, rhs, -1);
+                let min_div_neg1 = builder.ins().band(is_min, is_neg1);
+                let bad = builder.ins().bor(is_zero, min_div_neg1);
+                trap_if(builder, bad, fault_block, FAULT_ARITHMETIC);
+                if op == Binary::Divide {
+                    Ok(builder.ins().sdiv(lhs, rhs))
+                } else {
+                    Ok(builder.ins().srem(lhs, rhs))
+                }
+            }
+        }
+        Binary::Bits(Bitwise::And) => Ok(builder.ins().band(lhs, rhs)),
+        Binary::Bits(Bitwise::Xor) => Ok(builder.ins().bxor(lhs, rhs)),
+        Binary::Bits(Bitwise::Or) => Ok(builder.ins().bor(lhs, rhs)),
+        Binary::Bits(Bitwise::Left) => {
+            if let Some(s) = rhs_const.filter(|&s| s < 64) {
+                return Ok(builder.ins().ishl_imm(lhs, s as i64));
+            }
+            // Checked shift: rhs as unsigned must be < 64 (rejects negative i64 and >= 64).
+            let bad = builder.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, rhs, 64);
+            trap_if(builder, bad, fault_block, FAULT_ARITHMETIC);
+            Ok(builder.ins().ishl(lhs, rhs))
+        }
+        Binary::Bits(Bitwise::Right) => {
+            if let Some(s) = rhs_const.filter(|&s| s < 64) {
+                return Ok(if signed {
+                    builder.ins().sshr_imm(lhs, s as i64)
+                } else {
+                    builder.ins().ushr_imm(lhs, s as i64)
+                });
+            }
+            let bad = builder.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, rhs, 64);
+            trap_if(builder, bad, fault_block, FAULT_ARITHMETIC);
+            if signed {
+                Ok(builder.ins().sshr(lhs, rhs))
+            } else {
+                Ok(builder.ins().ushr(lhs, rhs))
+            }
+        }
+        Binary::Less => Ok(builder.ins().icmp(
+            if signed { IntCC::SignedLessThan } else { IntCC::UnsignedLessThan },
+            lhs,
+            rhs,
+        )),
+        Binary::LessEqual => Ok(builder.ins().icmp(
+            if signed { IntCC::SignedLessThanOrEqual } else { IntCC::UnsignedLessThanOrEqual },
+            lhs,
+            rhs,
+        )),
+        Binary::Greater => Ok(builder.ins().icmp(
+            if signed { IntCC::SignedGreaterThan } else { IntCC::UnsignedGreaterThan },
+            lhs,
+            rhs,
+        )),
+        Binary::GreaterEqual => Ok(builder.ins().icmp(
+            if signed { IntCC::SignedGreaterThanOrEqual } else { IntCC::UnsignedGreaterThanOrEqual },
+            lhs,
+            rhs,
+        )),
+        Binary::NotEqual => Ok(builder.ins().icmp(IntCC::NotEqual, lhs, rhs)),
+    }
+}
+
+fn lower_float_binary(
+    builder: &mut FunctionBuilder,
+    op: Binary,
+    kind: FloatKind,
+    lhs: ClifVal,
+    rhs: ClifVal,
+    frem_f32: FuncRef,
+    frem_f64: FuncRef,
+) -> Result<ClifVal, String> {
+    match op {
+        Binary::Add => Ok(builder.ins().fadd(lhs, rhs)),
+        Binary::Subtract => Ok(builder.ins().fsub(lhs, rhs)),
+        Binary::Multiply => Ok(builder.ins().fmul(lhs, rhs)),
+        Binary::Divide => Ok(builder.ins().fdiv(lhs, rhs)),
+        Binary::Remainder => {
+            let callee = match kind {
+                FloatKind::F32 => frem_f32,
+                FloatKind::F64 => frem_f64,
+            };
+            let call = builder.ins().call(callee, &[lhs, rhs]);
+            Ok(builder.inst_results(call)[0])
+        }
+        Binary::Less => Ok(builder.ins().fcmp(FloatCC::LessThan, lhs, rhs)),
+        Binary::LessEqual => Ok(builder.ins().fcmp(FloatCC::LessThanOrEqual, lhs, rhs)),
+        Binary::Greater => Ok(builder.ins().fcmp(FloatCC::GreaterThan, lhs, rhs)),
+        Binary::GreaterEqual => Ok(builder.ins().fcmp(FloatCC::GreaterThanOrEqual, lhs, rhs)),
+        Binary::NotEqual => Ok(builder.ins().fcmp(FloatCC::NotEqual, lhs, rhs)),
+        Binary::Bits(_) => Err("bitwise op on float".into()),
+    }
+}
+
+fn call_wide_helper(
+    builder: &mut FunctionBuilder,
+    wide_op: FuncRef,
+    ctx_ptr: ClifVal,
+    op_code: u32,
+    a: &[ClifVal],
+    b: &[ClifVal],
+    fault_block: Block,
+) -> (ClifVal, ClifVal) {
+    let code = builder.ins().iconst(types::I32, i64::from(op_code));
+    let call = builder.ins().call(wide_op, &[ctx_ptr, code, a[0], a[1], b[0], b[1]]);
+    let st = builder.inst_results(call)[0];
+    let failed = builder.ins().icmp_imm(IntCC::NotEqual, st, 0);
+    trap_if(builder, failed, fault_block, FAULT_ARITHMETIC);
+    let lo = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_WIDE_TMP);
+    let hi = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_WIDE_TMP + 8);
+    (lo, hi)
+}
+
+fn lower_wide_unary(
+    builder: &mut FunctionBuilder,
+    op: Unary,
+    kind: WideInt,
+    v: &[ClifVal],
+    ctx_ptr: ClifVal,
+    fault_block: Block,
+    wide_op: FuncRef,
+) -> Result<Vec<ClifVal>, String> {
+    match (op, kind) {
+        (Unary::BitNot, _) => Ok(vec![builder.ins().bnot(v[0]), builder.ins().bnot(v[1])]),
+        (Unary::Neg, WideInt::I128) => {
+            let zero = builder.ins().iconst(types::I64, 0);
+            let (lo, hi) = call_wide_helper(
+                builder,
+                wide_op,
+                ctx_ptr,
+                WIDE_OP_NEG | WIDE_OP_SIGNED_FLAG,
+                v,
+                &[zero, zero],
+                fault_block,
+            );
+            Ok(vec![lo, hi])
+        }
+        _ => Err(format!("unsupported wide unary op {op:?} on {kind:?}")),
+    }
+}
+
+fn lower_wide_binary(
+    builder: &mut FunctionBuilder,
+    op: Binary,
+    kind: WideInt,
+    lhs: &[ClifVal],
+    rhs: &[ClifVal],
+    ctx_ptr: ClifVal,
+    fault_block: Block,
+    wide_op: FuncRef,
+) -> Result<Vec<ClifVal>, String> {
+    match op {
+        Binary::Bits(Bitwise::And) => {
+            return Ok(vec![
+                builder.ins().band(lhs[0], rhs[0]),
+                builder.ins().band(lhs[1], rhs[1]),
+            ]);
+        }
+        Binary::Bits(Bitwise::Xor) => {
+            return Ok(vec![
+                builder.ins().bxor(lhs[0], rhs[0]),
+                builder.ins().bxor(lhs[1], rhs[1]),
+            ]);
+        }
+        Binary::Bits(Bitwise::Or) => {
+            return Ok(vec![
+                builder.ins().bor(lhs[0], rhs[0]),
+                builder.ins().bor(lhs[1], rhs[1]),
+            ]);
+        }
+        _ => {}
+    }
+    let sign_flag = if kind == WideInt::I128 { WIDE_OP_SIGNED_FLAG } else { 0 };
+    let (code, returns_bool) = match op {
+        Binary::Add => (WIDE_OP_ADD, false),
+        Binary::Subtract => (WIDE_OP_SUB, false),
+        Binary::Multiply => (WIDE_OP_MUL, false),
+        Binary::Divide => (WIDE_OP_DIV, false),
+        Binary::Remainder => (WIDE_OP_REM, false),
+        Binary::Bits(Bitwise::Left) => (WIDE_OP_SHL, false),
+        Binary::Bits(Bitwise::Right) => (WIDE_OP_SHR, false),
+        Binary::Less => (WIDE_OP_LT, true),
+        Binary::LessEqual => (WIDE_OP_LE, true),
+        Binary::Greater => (WIDE_OP_GT, true),
+        Binary::GreaterEqual => (WIDE_OP_GE, true),
+        Binary::NotEqual => (WIDE_OP_NE, true),
+        Binary::Bits(_) => unreachable!(),
+    };
+    let (lo, hi) = call_wide_helper(builder, wide_op, ctx_ptr, code | sign_flag, lhs, rhs, fault_block);
+    if returns_bool {
+        Ok(vec![builder.ins().ireduce(types::I8, lo)])
+    } else {
+        Ok(vec![lo, hi])
+    }
+}

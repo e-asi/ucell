@@ -31,6 +31,11 @@ ucell-distributed = { path = "../ucell-distributed" }
 sha2 = "0.10"
 libloading = "=0.8.9"
 ucell-value-runtime = { path = "../ucell-value-runtime" }
+cranelift-codegen = "0.116"
+cranelift-frontend = "0.116"
+cranelift-jit = "0.116"
+cranelift-module = "0.116"
+cranelift-native = "0.116"
 
 [dev-dependencies]
 ucell-lifecycle = { path = "../ucell-lifecycle" }

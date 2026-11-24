@@ -1,0 +1,266 @@
+//! Managed `String` (`Text` / `HeapText`) arena runtime helpers for Tier 1 Cranelift JIT.
+//!
+//! String handles are `u64`:
+//! - Bit 63 set (`CONST_TEXT_TAG`): immutable index into `CompiledProgram::const_texts` (zero-copy).
+//! - Bit 63 clear: mutable index into `JitContext::texts` (dropped with `JitContext`).
+
+use ucellc_mir::sum_layout::{MAX_HEAP_BYTES, MAX_TEXT_BYTES};
+
+use super::{JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY};
+
+pub(super) const CONST_TEXT_TAG: u64 = 1u64 << 63;
+
+pub(super) fn resolve_str<'a>(ctx: &'a JitContext, handle: u64) -> Option<&'a str> {
+    if (handle & CONST_TEXT_TAG) != 0 {
+        let idx = (handle & !CONST_TEXT_TAG) as usize;
+        if ctx.const_texts.is_null() {
+            return None;
+        }
+        let pool = unsafe { &*ctx.const_texts };
+        pool.get(idx).map(String::as_str)
+    } else {
+        ctx.texts.get(handle as usize).map(String::as_str)
+    }
+}
+
+fn check_mem(ctx: &mut JitContext, extra_bytes: usize) -> bool {
+    let next = ctx.heap_bytes.saturating_add(extra_bytes);
+    if next > ctx.max_memory_bytes {
+        ctx.fault = FAULT_MEMORY;
+        return false;
+    }
+    ctx.heap_bytes = next;
+    true
+}
+
+fn parse_index(ctx: &mut JitContext, raw: u64, is_signed: u8) -> Option<usize> {
+    if is_signed != 0 {
+        usize::try_from(raw as i64).ok().or_else(|| {
+            ctx.fault = FAULT_INVALID_VALUE;
+            None
+        })
+    } else {
+        usize::try_from(raw).ok().or_else(|| {
+            ctx.fault = FAULT_INVALID_VALUE;
+            None
+        })
+    }
+}
+
+pub(super) extern "C" fn jit_text_clone(ctx: *mut JitContext, handle: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if (handle & CONST_TEXT_TAG) != 0 {
+        return handle;
+    }
+    let Some(cloned) = ctx.texts.get(handle as usize).cloned() else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    if !check_mem(ctx, cloned.capacity()) {
+        return 0;
+    }
+    let id = ctx.texts.len() as u64;
+    ctx.texts.push(cloned);
+    id
+}
+
+pub(super) extern "C" fn jit_text_len(ctx: *mut JitContext, handle: u64) -> u64 {
+    let ctx = unsafe { &*ctx };
+    resolve_str(ctx, handle).map_or(0, |s| s.len() as u64)
+}
+
+pub(super) extern "C" fn jit_text_eq(ctx: *mut JitContext, left: u64, right: u64) -> u8 {
+    let ctx = unsafe { &*ctx };
+    match (resolve_str(ctx, left), resolve_str(ctx, right)) {
+        (Some(a), Some(b)) => u8::from(a == b),
+        _ => 0,
+    }
+}
+
+pub(super) extern "C" fn jit_text_concat(
+    ctx: *mut JitContext,
+    left: u64,
+    right: u64,
+    is_inline_text: u8,
+    moved: u8,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let limit = if is_inline_text != 0 { MAX_TEXT_BYTES } else { MAX_HEAP_BYTES };
+    let (Some(l_len), Some(r_len)) = (
+        resolve_str(ctx, left).map(str::len),
+        resolve_str(ctx, right).map(str::len),
+    ) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    let Some(total) = l_len.checked_add(r_len) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    if total > limit {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    if moved != 0 && (left & CONST_TEXT_TAG) == 0 && left != right {
+        let idx = left as usize;
+        let old_cap = ctx.texts[idx].capacity();
+        if (right & CONST_TEXT_TAG) != 0 {
+            let r_str = unsafe { &(&*ctx.const_texts)[(right & !CONST_TEXT_TAG) as usize] };
+            ctx.texts[idx].push_str(r_str);
+        } else {
+            let r_copy = ctx.texts[right as usize].clone();
+            ctx.texts[idx].push_str(&r_copy);
+        }
+        let new_cap = ctx.texts[idx].capacity();
+        if new_cap > old_cap && !check_mem(ctx, new_cap - old_cap) {
+            return 0;
+        }
+        return left;
+    }
+    let mut out = String::with_capacity(total);
+    if let Some(l) = resolve_str(ctx, left) {
+        out.push_str(l);
+    }
+    if let Some(r) = resolve_str(ctx, right) {
+        out.push_str(r);
+    }
+    if !check_mem(ctx, out.capacity()) {
+        return 0;
+    }
+    let id = ctx.texts.len() as u64;
+    ctx.texts.push(out);
+    id
+}
+
+pub(super) extern "C" fn jit_text_slice(
+    ctx: *mut JitContext,
+    handle: u64,
+    start_raw: u64,
+    start_signed: u8,
+    end_raw: u64,
+    end_signed: u8,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let (Some(start), Some(end)) = (
+        parse_index(ctx, start_raw, start_signed),
+        parse_index(ctx, end_raw, end_signed),
+    ) else {
+        return 0;
+    };
+    let Some(sliced) = resolve_str(ctx, handle).and_then(|s| s.get(start..end)).map(str::to_owned)
+    else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    if !check_mem(ctx, sliced.capacity()) {
+        return 0;
+    }
+    let id = ctx.texts.len() as u64;
+    ctx.texts.push(sliced);
+    id
+}
+
+pub(super) extern "C" fn jit_text_splice(
+    ctx: *mut JitContext,
+    handle: u64,
+    start_raw: u64,
+    start_signed: u8,
+    end_raw: u64,
+    end_signed: u8,
+    replacement: u64,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let (Some(start), Some(end)) = (
+        parse_index(ctx, start_raw, start_signed),
+        parse_index(ctx, end_raw, end_signed),
+    ) else {
+        return 0;
+    };
+    let (Some(src), Some(rep)) = (resolve_str(ctx, handle), resolve_str(ctx, replacement)) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    if src.get(start..end).is_none() {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    let Some(length) = src
+        .len()
+        .checked_sub(end - start)
+        .and_then(|n| n.checked_add(rep.len()))
+        .filter(|&n| n <= MAX_HEAP_BYTES)
+    else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    let mut out = String::with_capacity(length);
+    out.push_str(&src[..start]);
+    out.push_str(rep);
+    out.push_str(&src[end..]);
+    if !check_mem(ctx, out.capacity()) {
+        return 0;
+    }
+    let id = ctx.texts.len() as u64;
+    ctx.texts.push(out);
+    id
+}
+
+pub(super) extern "C" fn jit_text_truncate(
+    ctx: *mut JitContext,
+    handle: u64,
+    len_raw: u64,
+    is_signed: u8,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let Some(req_len) = parse_index(ctx, len_raw, is_signed) else {
+        return 0;
+    };
+    let Some(src) = resolve_str(ctx, handle) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    let actual = req_len.min(src.len());
+    let Some(prefix) = src.get(..actual).map(str::to_owned) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    if !check_mem(ctx, prefix.capacity()) {
+        return 0;
+    }
+    let id = ctx.texts.len() as u64;
+    ctx.texts.push(prefix);
+    id
+}
+
+/// `query`: 0 = Contains, 1 = StartsWith, 2 = EndsWith, 3 = Find (writes index to `ctx.wide_tmp[0]`).
+pub(super) extern "C" fn jit_text_query(
+    ctx: *mut JitContext,
+    handle: u64,
+    needle: u64,
+    query: u8,
+) -> u8 {
+    let ctx = unsafe { &mut *ctx };
+    let (Some(src), Some(pat)) = (resolve_str(ctx, handle), resolve_str(ctx, needle)) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    match query {
+        0 => u8::from(src.contains(pat)),
+        1 => u8::from(src.starts_with(pat)),
+        2 => u8::from(src.ends_with(pat)),
+        3 => match src.find(pat) {
+            Some(at) => {
+                ctx.wide_tmp[0] = at as u64;
+                1
+            }
+            None => {
+                ctx.wide_tmp[0] = 0;
+                0
+            }
+        },
+        _ => {
+            ctx.fault = FAULT_INVALID_VALUE;
+            0
+        }
+    }
+}
