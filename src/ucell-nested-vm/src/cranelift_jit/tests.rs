@@ -944,3 +944,154 @@ fn m1_m2_erlang_syntax_matches_mir_and_cranelift_jit() {
     assert_matches_mir(&program, "or_and_at_patterns", &[Value::Atom("pending".into()), Value::I64(20), Value::I64(12)]);
     assert_matches_mir(&program, "or_and_at_patterns", &[Value::Atom("ok".into()), Value::I64(-1), Value::I64(5)]);
 }
+
+#[test]
+fn containers_holding_term_hit_cranelift_jit_and_match_mir() {
+    let program = build_program(
+        r#"
+        enum Term {
+            Nil,
+            Bool(bool),
+            Int(i64),
+            Str(String),
+            List(Vec<Heap<Term>>),
+            Map(Map<atom, Heap<Term>>)
+        }
+        struct Boxed { label: String, item: Term }
+
+        exercise_term(n: i64): Result<i64, String> ->
+            // Tuple holding Term
+            pair: {String, Term} = {"ok", Term::Int(n)},
+            {_, first_term} = pair,
+            // Struct holding Term
+            b = Boxed { label: "cfg", item: Term::Int(n + 1) },
+            // Vec<Heap<Term>> (List)
+            xs: Vec<Heap<Term>> = vec:new(),
+            h1: Heap<Term> = heap_new(first_term)?,
+            h2: Heap<Term> = heap_new(b.item)?,
+            vec:push(xs, h1),
+            vec:push(xs, h2),
+            // Map<atom, Heap<Term>>
+            m: Map<atom, Heap<Term>> = map:new(),
+            hl: Heap<Term> = heap_new(Term::List(xs))?,
+            map:put(m, 'list', hl),
+            got: Term = case map:get(m, 'list') of
+                Some(h) -> heap_unbox(clone(h))?;
+                None -> Term::Nil
+            end,
+            case got of
+                Term::List(elems) ->
+                    t0: Term = heap_unbox(clone(elems[0]))?,
+                    t1: Term = heap_unbox(clone(elems[1]))?,
+                    v0 = case t0 of Term::Int(x) -> x; _ -> 0 end,
+                    v1 = case t1 of Term::Int(x) -> x; _ -> 0 end,
+                    Ok(v0 + v1);
+                _ -> Err("bad")
+            end.
+        "#,
+    );
+    let r0 = program.run_with_engine("exercise_term", &[Value::I64(20)], Options::default(), Engine::Mir);
+    let r1 = program.run_with_engine("exercise_term", &[Value::I64(20)], Options::default(), Engine::CraneliftJit);
+    assert!(r0.error.is_none(), "mir err: {:?}", r0.error);
+    assert!(r1.error.is_none(), "jit err: {:?}", r1.error);
+    assert_eq!(r0.reply, r1.reply);
+    assert_eq!(r1.stats.backend, "cranelift-jit");
+}
+
+#[test]
+#[ignore]
+fn bench_std_term_vs_typed_map() {
+    use std::time::Instant;
+    let program = build_program(
+        r#"
+        enum Val { Int(i64), Str(String), Flag(bool) }
+        enum Term {
+            Nil,
+            Bool(bool),
+            Int(i64),
+            Str(String),
+            List(Vec<Heap<Term>>),
+            Map(Map<atom, Heap<Term>>)
+        }
+
+        typed_map_loop(n: i64): i64 ->
+            m: Map<atom, i64> = map:new(),
+            map:put(m, 'a', 1),
+            map:put(m, 'b', 2),
+            sum = 0,
+            for i in 0..n begin
+                map:put(m, 'x', i);
+                sum += map:get(m, 'x') ?? 0;
+            end,
+            sum.
+
+        flat_enum_map_loop(n: i64): i64 ->
+            m: Map<atom, Val> = map:new(),
+            map:put(m, 'a', Val::Int(1)),
+            map:put(m, 'b', Val::Str("hi")),
+            sum = 0,
+            for i in 0..n begin
+                map:put(m, 'x', Val::Int(i));
+                sum += case map:get(m, 'x') of
+                    Some(Val::Int(v)) -> v;
+                    _ -> 0
+                end;
+            end,
+            sum.
+
+        term_map_loop(n: i64): Result<i64, String> ->
+            m: Map<atom, Heap<Term>> = map:new(),
+            b1: Heap<Term> = heap_new(Term::Int(1))?,
+            b2: Heap<Term> = heap_new(Term::Str("hi"))?,
+            map:put(m, 'a', b1),
+            map:put(m, 'b', b2),
+            sum = 0,
+            for i in 0..n begin
+                bx: Heap<Term> = heap_new(Term::Int(i))?;
+                map:put(m, 'x', bx);
+                sum += case map:get(m, 'x') of
+                    Some(h) ->
+                        t: Term = heap_unbox(clone(h))?,
+                        case t of
+                            Term::Int(v) -> v;
+                            _ -> 0
+                        end;
+                    None -> 0
+                end;
+            end,
+            Ok(sum).
+        "#,
+    );
+
+    let n = 256i64;
+    let iters = 400usize;
+    let opts = Options::default();
+    for entry in ["typed_map_loop", "flat_enum_map_loop", "term_map_loop"] {
+        // Warmup & verify both engines produce identical results.
+        let r0 = program.run_with_engine(entry, &[Value::I64(n)], opts.clone(), Engine::Mir);
+        let r1 = program.run_with_engine(entry, &[Value::I64(n)], opts.clone(), Engine::CraneliftJit);
+        assert!(r0.error.is_none(), "mir error on {entry}: {:?}", r0.error);
+        assert!(r1.error.is_none(), "jit error on {entry}: {:?}", r1.error);
+        assert_eq!(r0.reply, r1.reply, "mismatch on {entry}");
+
+        let t0_start = Instant::now();
+        for _ in 0..iters {
+            let _ = program.run_with_engine(entry, &[Value::I64(n)], opts.clone(), Engine::Mir);
+        }
+        let t0_us = t0_start.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        let t1_start = Instant::now();
+        for _ in 0..iters {
+            let _ = program.run_with_engine(entry, &[Value::I64(n)], opts.clone(), Engine::CraneliftJit);
+        }
+        let t1_us = t1_start.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        println!(
+            "{entry} (n={n}, iters={iters}): Tier0({})={t0_us:.2} us | Tier1({})={t1_us:.2} us | speedup={:.2}x | fuel={}",
+            r0.stats.backend,
+            r1.stats.backend,
+            t0_us / t1_us,
+            r1.stats.fuel_used,
+        );
+    }
+}

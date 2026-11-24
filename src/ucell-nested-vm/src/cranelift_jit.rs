@@ -358,26 +358,6 @@ pub(super) fn lookup_atom(id: u64) -> Option<Arc<str>> {
     read.by_id.get(id as usize).cloned()
 }
 
-fn is_flat_value_shape(shape: &ValueShape) -> bool {
-    match shape {
-        ValueShape::I64
-        | ValueShape::U64
-        | ValueShape::Narrow(_)
-        | ValueShape::Wide(_)
-        | ValueShape::Bool
-        | ValueShape::Char
-        | ValueShape::Atom
-        | ValueShape::Float(_) => true,
-        ValueShape::Struct { fields, .. } => fields.iter().all(|(_, f)| is_flat_value_shape(f)),
-        ValueShape::Option(inner) => is_flat_value_shape(inner),
-        ValueShape::Result(ok, err) => is_flat_value_shape(ok) && is_flat_value_shape(err),
-        ValueShape::Enum { variants, .. } => variants
-            .iter()
-            .all(|(_, p)| p.as_ref().is_none_or(is_flat_value_shape)),
-        _ => false,
-    }
-}
-
 fn collect_slots(shape: &ValueShape, out: &mut Vec<types::Type>) -> Option<()> {
     match shape {
         ValueShape::I64
@@ -387,15 +367,13 @@ fn collect_slots(shape: &ValueShape, out: &mut Vec<types::Type>) -> Option<()> {
         | ValueShape::Binary
         | ValueShape::Text
         | ValueShape::HeapText => out.push(types::I64),
-        ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem)
-            if is_flat_value_shape(elem) =>
-        {
+        ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
             ShapeLayout::of(elem)?;
             out.push(types::I64);
         }
         ValueShape::Map(_) => {
             let (k, v) = shape.map_parts().ok()?;
-            if !supports_equal_no_float(k) || !is_flat_value_shape(v) {
+            if !supports_equal_no_float(k) {
                 return None;
             }
             ShapeLayout::of(k)?;
@@ -442,7 +420,6 @@ fn collect_slots(shape: &ValueShape, out: &mut Vec<types::Type>) -> Option<()> {
                 out.push(types::I64);
             }
         }
-        _ => return None,
     }
     if out.len() > MAX_VALUE_SLOTS {
         return None;
@@ -1375,7 +1352,7 @@ fn encode_entry_value(
             let elem_slots = ShapeLayout::of(elem)?.slots.len();
             let mut data = Vec::with_capacity(elements.len() * elem_slots);
             for item in elements {
-                encode_value(elem, item, &mut data)?;
+                encode_entry_value(ctx, elem, item, &mut data)?;
             }
             let max_len = shape.sequence_capacity().unwrap_or(elements.len().max(1));
             ctx.heap_bytes = ctx.heap_bytes.saturating_add(data.capacity().saturating_mul(8));
@@ -1393,8 +1370,8 @@ fn encode_entry_value(
                 let mut hm = HashMap::with_capacity(entries.len());
                 for (k, v) in entries {
                     let (mut ks, mut vs) = (Vec::with_capacity(1), Vec::with_capacity(1));
-                    encode_value(k_shape, k, &mut ks)?;
-                    encode_value(v_shape, v, &mut vs)?;
+                    encode_entry_value(ctx, k_shape, k, &mut ks)?;
+                    encode_entry_value(ctx, v_shape, v, &mut vs)?;
                     hm.insert(ks[0], vs[0]);
                 }
                 ctx.maps.push(map::JitMap::Scalar { max_len, entries: hm });
@@ -1402,8 +1379,8 @@ fn encode_entry_value(
                 let mut hm = HashMap::with_capacity(entries.len());
                 for (k, v) in entries {
                     let (mut ks, mut vs) = (Vec::with_capacity(k_slots), Vec::with_capacity(v_slots));
-                    encode_value(k_shape, k, &mut ks)?;
-                    encode_value(v_shape, v, &mut vs)?;
+                    encode_entry_value(ctx, k_shape, k, &mut ks)?;
+                    encode_entry_value(ctx, v_shape, v, &mut vs)?;
                     hm.insert(ks, vs);
                 }
                 ctx.maps.push(map::JitMap::Multi {
@@ -1414,6 +1391,56 @@ fn encode_entry_value(
                 });
             }
             out.push(id);
+            Some(())
+        }
+        (ValueShape::Struct { fields, .. }, Value::Record(vals)) => {
+            if fields.len() != vals.len() {
+                return None;
+            }
+            for ((_, fs), fv) in fields.iter().zip(vals.iter()) {
+                encode_entry_value(ctx, fs, fv, out)?;
+            }
+            Some(())
+        }
+        (ValueShape::Option(inner), Value::None) => {
+            let total_payload = ShapeLayout::of(inner)?.slots.len();
+            out.push(0);
+            for _ in 0..total_payload { out.push(0); }
+            Some(())
+        }
+        (ValueShape::Option(inner), Value::Some(v)) => {
+            out.push(1);
+            encode_entry_value(ctx, inner, v, out)?;
+            Some(())
+        }
+        (ValueShape::Result(ok, err), Value::Ok(v)) => {
+            let max_payload = ShapeLayout::of(ok)?.slots.len().max(ShapeLayout::of(err)?.slots.len());
+            out.push(0);
+            let start = out.len();
+            encode_entry_value(ctx, ok, v, out)?;
+            while out.len() - start < max_payload { out.push(0); }
+            Some(())
+        }
+        (ValueShape::Result(ok, err), Value::Err(v)) => {
+            let max_payload = ShapeLayout::of(ok)?.slots.len().max(ShapeLayout::of(err)?.slots.len());
+            out.push(1);
+            let start = out.len();
+            encode_entry_value(ctx, err, v, out)?;
+            while out.len() - start < max_payload { out.push(0); }
+            Some(())
+        }
+        (ValueShape::Enum { variants, .. }, Value::Variant { tag, payload }) => {
+            let layout = ShapeLayout::of(shape)?;
+            let max_payload = layout.slots.len() - 1;
+            let (_, payload_shape) = variants.get(usize::from(*tag))?;
+            out.push(u64::from(*tag));
+            let start = out.len();
+            match (payload_shape, payload) {
+                (Some(ps), Some(pv)) => encode_entry_value(ctx, ps, pv, out)?,
+                (None, None) => {}
+                _ => return None,
+            }
+            while out.len() - start < max_payload { out.push(0); }
             Some(())
         }
         _ => encode_value(shape, value, out),
@@ -1440,7 +1467,7 @@ fn decode_entry_value(
             let mut elements = Vec::with_capacity(count);
             for i in 0..count {
                 let slice = &v.data[i * v.elem_slots..(i + 1) * v.elem_slots];
-                let (item, _) = decode_value(elem, slice)?;
+                let (item, _) = decode_entry_value(ctx, elem, slice)?;
                 elements.push(item);
             }
             let cap = v.cap_elems().max(elements.len());
@@ -1452,7 +1479,7 @@ fn decode_entry_value(
             let mut elements = Vec::with_capacity(count);
             for i in 0..count {
                 let slice = &v.data[i * v.elem_slots..(i + 1) * v.elem_slots];
-                let (item, _) = decode_value(elem, slice)?;
+                let (item, _) = decode_entry_value(ctx, elem, slice)?;
                 elements.push(item);
             }
             Some((Value::Array(elements), 1))
@@ -1463,10 +1490,75 @@ fn decode_entry_value(
             let mut elements = Vec::with_capacity(count);
             for i in 0..count {
                 let slice = &v.data[i * v.elem_slots..(i + 1) * v.elem_slots];
-                let (item, _) = decode_value(elem, slice)?;
+                let (item, _) = decode_entry_value(ctx, elem, slice)?;
                 elements.push(item);
             }
             Some((Value::Slice(elements), 1))
+        }
+        ValueShape::Map(_) => {
+            let (k_shape, v_shape) = shape.map_parts().ok()?;
+            let m = ctx.maps.get(*slots.first()? as usize)?;
+            let mut entries = Vec::new();
+            match m {
+                map::JitMap::Scalar { entries: hm, .. } => {
+                    for (k, v) in hm {
+                        let (kv, _) = decode_entry_value(ctx, k_shape, &[*k])?;
+                        let (vv, _) = decode_entry_value(ctx, v_shape, &[*v])?;
+                        entries.push((kv, vv));
+                    }
+                }
+                map::JitMap::Multi { entries: hm, .. } => {
+                    for (k, v) in hm {
+                        let (kv, _) = decode_entry_value(ctx, k_shape, k)?;
+                        let (vv, _) = decode_entry_value(ctx, v_shape, v)?;
+                        entries.push((kv, vv));
+                    }
+                }
+            }
+            Some((Value::Map(entries.into()), 1))
+        }
+        ValueShape::Struct { fields, .. } => {
+            let mut cursor = 0;
+            let mut out = Vec::with_capacity(fields.len());
+            for (_, fs) in fields {
+                let (v, used) = decode_entry_value(ctx, fs, &slots[cursor..])?;
+                cursor += used;
+                out.push(v);
+            }
+            Some((Value::Record(out), cursor))
+        }
+        ValueShape::Option(inner) => {
+            let layout = ShapeLayout::of(shape)?;
+            let tag = *slots.first()? as u8;
+            let val = if tag == 0 {
+                Value::None
+            } else {
+                let (v, _) = decode_entry_value(ctx, inner, &slots[1..])?;
+                Value::Some(Box::new(v))
+            };
+            Some((val, layout.slots.len()))
+        }
+        ValueShape::Result(ok, err) => {
+            let layout = ShapeLayout::of(shape)?;
+            let tag = *slots.first()? as u8;
+            let val = if tag == 0 {
+                let (v, _) = decode_entry_value(ctx, ok, &slots[1..])?;
+                Value::Ok(Box::new(v))
+            } else {
+                let (v, _) = decode_entry_value(ctx, err, &slots[1..])?;
+                Value::Err(Box::new(v))
+            };
+            Some((val, layout.slots.len()))
+        }
+        ValueShape::Enum { variants, .. } => {
+            let layout = ShapeLayout::of(shape)?;
+            let tag = *slots.first()? as u8;
+            let (_, pshape) = variants.get(usize::from(tag))?;
+            let payload = match pshape {
+                Some(ps) => Some(Box::new(decode_entry_value(ctx, ps, &slots[1..])?.0)),
+                None => None,
+            };
+            Some((Value::Variant { tag, payload }, layout.slots.len()))
         }
         _ => decode_value(shape, slots),
     }
