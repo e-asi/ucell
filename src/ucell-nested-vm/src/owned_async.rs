@@ -12,7 +12,7 @@
 //! This is neither an OS sandbox, durable checkpoint nor the native frame ABI.
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool,AtomicU64,AtomicUsize,Ordering};
-use std::sync::Arc;
+use std::sync::{Arc,OnceLock};
 use std::time::Instant;
 use ucell_code_lifetime::CodeImage;
 use ucellc_async_mir::owned::{OwnedPlan,OwnedProgram,SegmentExit,is_print};
@@ -105,11 +105,62 @@ pub struct Frame{
  program:Option<Arc<OwnedProgram>>,parents:Vec<Parent>,parent_bytes:usize,output:Vec<u8>,output_used:usize,
  executable:Option<Arc<Executable>>,
 }
+const OWNED_ASYNC_JIT_MIN_BUDGET:u32=1024;
+const OWNED_ASYNC_JIT_FUEL_MULTIPLIER:u64=1024;
+
+struct SegmentJit{
+ plan:Arc<OwnedPlan>,
+ compiled:OnceLock<Option<crate::cranelift_jit::CompiledProgram>>,
+ threshold:AtomicU64,
+ call_counts:Vec<AtomicU64>,
+ fuel_counts:Vec<AtomicU64>,
+}
+impl SegmentJit{
+ fn new(plan:Arc<OwnedPlan>)->Self{
+  let n=plan.segments().len();
+  Self{
+   plan,
+   compiled:OnceLock::new(),
+   threshold:AtomicU64::new(crate::eval::initial_jit_promotion_threshold()),
+   call_counts:(0..n).map(|_|AtomicU64::new(0)).collect(),
+   fuel_counts:(0..n).map(|_|AtomicU64::new(0)).collect(),
+  }
+ }
+ fn should_promote(&self,segment:usize)->bool{
+  let threshold=self.threshold.load(Ordering::Relaxed);
+  if threshold==0||segment>=self.call_counts.len(){return false;}
+  let calls=self.call_counts[segment].fetch_add(1,Ordering::Relaxed)+1;
+  let fuel=self.fuel_counts[segment].load(Ordering::Relaxed);
+  calls>=threshold||fuel>=threshold.saturating_mul(OWNED_ASYNC_JIT_FUEL_MULTIPLIER)
+ }
+ fn record_fuel(&self,segment:usize,fuel:u64){
+  if let Some(counter)=self.fuel_counts.get(segment){
+   counter.fetch_add(fuel,Ordering::Relaxed);
+  }
+ }
+ fn compiled(&self)->Option<&crate::cranelift_jit::CompiledProgram>{
+  self.compiled.get_or_init(||{
+   let mut funcs:Vec<&nested::Function>=self.plan.segments().iter().map(|s|&s.function).collect();
+   funcs.extend(self.plan.helpers().iter());
+   crate::cranelift_jit::CompiledProgram::compile(&funcs).ok()
+  }).as_ref()
+ }
+}
+
 pub struct Executable{
  program:Arc<OwnedProgram>,machines:HashMap<String,Vec<crate::call_stack::Prepared>>,
  native:Option<Arc<crate::native_segments::Engine>>,
+ jit:HashMap<String,Arc<SegmentJit>>,
 }
-impl Executable{pub(crate) fn native_enabled(&self)->bool{self.native.is_some()}}
+impl Executable{
+ pub(crate) fn native_enabled(&self)->bool{self.native.is_some()}
+ pub fn set_jit_promotion_threshold(&self,threshold:u64){
+  for entry in self.jit.values(){entry.threshold.store(threshold,Ordering::Relaxed);}
+ }
+ pub fn is_jit_compiled(&self,name:&str)->bool{
+  self.jit.get(name).is_some_and(|entry|entry.compiled.get().is_some())
+ }
+}
 impl Frame{
  pub(crate) fn diagnostic_stack(&self)->Vec<FrameLocation>{
   if !self.terminal_stack.is_empty(){return self.terminal_stack.clone();}
@@ -150,6 +201,7 @@ impl Executable{
  pub fn prepare(program:Arc<OwnedProgram>)->Result<Arc<Self>,Error>{
   program.verify().map_err(|error|Error::Plan(error.0))?;
   let mut machines=HashMap::new();
+  let mut jit=HashMap::new();
   for (name,plan) in program.functions(){
    let helpers=plan.helpers().iter().map(|f|(f.name.clone(),Arc::new(f.clone()))).collect::<HashMap<_,_>>();
    let mut segments=Vec::with_capacity(plan.segments().len());
@@ -158,11 +210,12 @@ impl Executable{
     table.insert(function.name.clone(),Arc::clone(&function));
     segments.push(Machine::prepare_functions(function,Arc::new(table),true)?);
    }machines.insert(name.clone(),segments);
-  }Ok(Arc::new(Self{program,machines,native:None}))
+   jit.insert(name.clone(),Arc::new(SegmentJit::new(Arc::clone(plan))));
+  }Ok(Arc::new(Self{program,machines,native:None,jit}))
  }
  pub fn program(&self)->&OwnedProgram{&self.program}
  pub(crate) fn program_arc(&self)->Arc<OwnedProgram>{Arc::clone(&self.program)}
- pub(crate) fn with_native(&self,native:Arc<crate::native_segments::Engine>)->Arc<Self>{Arc::new(Self{program:Arc::clone(&self.program),machines:self.machines.clone(),native:Some(native)})}
+ pub(crate) fn with_native(&self,native:Arc<crate::native_segments::Engine>)->Arc<Self>{Arc::new(Self{program:Arc::clone(&self.program),machines:self.machines.clone(),native:Some(native),jit:self.jit.clone()})}
 }
 fn fresh_invocation()->Result<u64,Error>{
  static NEXT:AtomicU64=AtomicU64::new(1);
@@ -348,6 +401,17 @@ impl Frame{
     engine.yielded();Ok(Poll::Yielded)
    })();return match result{Ok(outcome)=>outcome,Err(error)=>self.fail(error)};
   }
+  let jit_entry=if budget>=OWNED_ASYNC_JIT_MIN_BUDGET{
+   self.executable.as_ref().and_then(|exe|exe.jit.get(self.plan.name()).cloned())
+  }else{None};
+  if let Some(seg_jit)=&jit_entry{
+   let at_entry=self.machine.as_ref().is_some_and(|m|m.cursor.block==0&&m.cursor.next_op==0&&!m.cursor.entered);
+   if at_entry&&seg_jit.should_promote(self.segment){
+    if let Some(poll)=self.try_run_jit_segment(seg_jit){return poll;}
+   }
+  }
+  let fuel_before=self.stats.fuel_used;
+  let seg_id=self.segment;
   let ticks=budget.min(16_384);
   let mut pinned:Option<Arc<nested::Function>>=None;
   for _ in 0..ticks{
@@ -355,11 +419,74 @@ impl Frame{
    if pinned.as_ref().is_none_or(|function|!Arc::ptr_eq(function,&machine.function)){pinned=Some(Arc::clone(&machine.function));}
    let result=self.step(pinned.as_ref().unwrap());
    match result{
-    Ok(Some(outcome))=>return outcome,
+    Ok(Some(outcome))=>{
+     if let Some(seg_jit)=&jit_entry{seg_jit.record_fuel(seg_id,self.stats.fuel_used.saturating_sub(fuel_before));}
+     return outcome;
+    }
     Ok(None)=>{},Err(error)=>return self.fail(error),
    }
   }
+  if let Some(seg_jit)=&jit_entry{seg_jit.record_fuel(seg_id,self.stats.fuel_used.saturating_sub(fuel_before));}
   Poll::Yielded
+ }
+ fn try_run_jit_segment(&mut self,seg_jit:&SegmentJit)->Option<Poll>{
+  let compiled=seg_jit.compiled()?;
+  let machine=self.machine.as_ref()?;
+  let fn_name=machine.function.name.clone();
+  if !compiled.supports(&fn_name){return None;}
+  let mut params=Vec::with_capacity(machine.function.parameters.len());
+  for &reg in &machine.function.parameters{
+   params.push(machine.registers.get(reg.0)?.as_ref()?.clone());
+  }
+  let ancestor=self.ancestor_bytes().ok()?;
+  let max_mem=self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES).saturating_sub(ancestor);
+  let max_depth=self.options.max_depth.min(crate::call_stack::MAX_CALL_DEPTH).saturating_sub(self.parents.len());
+  let max_out=self.options.max_output_bytes.saturating_sub(self.output_used);
+  let jit_opts=crate::eval::Options{
+   fuel:self.remaining,
+   max_depth,
+   max_memory_bytes:max_mem,
+   max_output_bytes:max_out,
+   deadline:self.options.deadline,
+   cancel:self.options.cancel.clone(),
+  };
+  let out=compiled.run(&fn_name,&params,&jit_opts)?;
+  if !out.output.is_empty(){
+   self.output.extend_from_slice(&out.output);
+   self.output_used=self.output_used.saturating_add(out.output.len());
+  }
+  let used=out.stats.fuel_used;
+  self.remaining=self.remaining.saturating_sub(used);
+  self.stats.fuel_used=self.stats.fuel_used.saturating_add(used);
+  self.stats.steps=self.stats.steps.saturating_add(out.stats.steps);
+  self.stats.max_depth=self.stats.max_depth.max(self.parents.len().saturating_add(out.stats.max_depth));
+  self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(ancestor.saturating_add(out.stats.peak_memory_bytes));
+  self.stats.backend=out.stats.backend;
+  if let Some(shared)=&self.options.shared{
+   if let Err(err)=shared.charge(used){return Some(self.fail(err));}
+  }
+  if let Some(err)=out.error{
+   let mapped=match err{
+    crate::eval::Error::FuelExceeded=>{
+     if let Some(shared)=&self.options.shared{shared.fail(Fault::FuelExceeded);}
+     Error::FuelExceeded
+    }
+    crate::eval::Error::DepthExceeded=>Error::DepthExceeded,
+    crate::eval::Error::MemoryExceeded=>Error::MemoryExceeded,
+    crate::eval::Error::OutputExceeded=>Error::OutputExceeded,
+    crate::eval::Error::Cancelled=>Error::Cancelled,
+    crate::eval::Error::DeadlineExceeded=>Error::DeadlineExceeded,
+    crate::eval::Error::InvalidPlan(m)=>Error::Plan(m),
+    crate::eval::Error::InvalidValue(m)=>Error::Machine(Fault::InvalidValue(m)),
+    crate::eval::Error::Runtime(f)=>Error::Machine(f),
+    crate::eval::Error::ShutdownTimeout=>Error::DeadlineExceeded,
+   };
+   return Some(self.fail(mapped));
+  }
+  match self.complete_segment(out.reply){
+   Ok(poll)=>Some(poll),
+   Err(err)=>Some(self.fail(err)),
+  }
  }
  fn step(&mut self,function:&Arc<nested::Function>)->Result<Option<Poll>,Error>{
   // charge() checks cancellation/deadline before every instruction. Avoid

@@ -53,7 +53,7 @@ pub enum Engine{
 pub const DEFAULT_JIT_PROMOTION_THRESHOLD:u64=64;
 const JIT_FUEL_PROMOTION_MULTIPLIER:u64=1024;
 
-fn initial_jit_promotion_threshold()->u64{
+pub(crate) fn initial_jit_promotion_threshold()->u64{
  std::env::var("UCELL_JIT_THRESHOLD")
   .ok()
   .and_then(|raw|raw.trim().parse::<u64>().ok())

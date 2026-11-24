@@ -741,3 +741,77 @@ fn heap_and_owned_recursion_match_mir_without_exposing_carriers() {
     assert_matches_mir(&program, "run_heap", &[Value::U64(32)]);
     assert_matches_mir(&program, "run_owned", &[Value::U64(32)]);
 }
+
+#[test]
+fn owned_async_executable_promotes_hot_segments_and_preserves_fault_output() {
+    use ucell_code_lifetime::CodeImage;
+    use crate::owned_async::{Executable, Frame, Options as AsyncOptions, Poll};
+
+    let ast = ucellc_parser::parse(
+        r#"
+        async fn compute(n: u64) -> u64 {
+            i: u64 = 0;
+            acc: u64 = 0;
+            while i < n {
+                acc += i;
+                i += 1;
+            }
+            if n == 0 -> begin
+                print("zero");
+                assert(false);
+            end end
+            return acc;
+        }
+        "#,
+    )
+    .expect("parse async");
+    let program = Arc::new(
+        ucellc_async_mir::owned::lower_program(&ast, "compute").expect("lower owned async"),
+    );
+    let executable = Executable::prepare(program).expect("prepare executable");
+    executable.set_jit_promotion_threshold(3);
+    let image = Arc::new(CodeImage::new(1, [7; 32], 1, ()));
+
+    assert!(!executable.is_jit_compiled("compute"));
+    let expected = Value::U64(45);
+
+    // Calls 1..=2 run on Tier 0 with zero JIT compilation.
+    for _ in 0..2 {
+        let mut frame = Frame::with_executable(
+            Arc::clone(&image),
+            Arc::clone(&executable),
+            &[Value::U64(10)],
+            AsyncOptions::default(),
+        )
+        .expect("frame");
+        let poll = frame.poll(4096);
+        assert_eq!(poll, Poll::Complete(Some(expected.clone())));
+        assert!(!executable.is_jit_compiled("compute"));
+    }
+
+    // Call 3 reaches threshold -> promotes segment to Cranelift JIT.
+    let mut promoted = Frame::with_executable(
+        Arc::clone(&image),
+        Arc::clone(&executable),
+        &[Value::U64(10)],
+        AsyncOptions::default(),
+    )
+    .expect("frame");
+    assert_eq!(promoted.poll(4096), Poll::Complete(Some(expected)));
+    assert_eq!(promoted.statistics().backend, "cranelift-jit");
+    assert!(executable.is_jit_compiled("compute"));
+
+    // Fault on JIT path preserves pre-fault output and fails cleanly.
+    let mut failing = Frame::with_executable(
+        Arc::clone(&image),
+        Arc::clone(&executable),
+        &[Value::U64(0)],
+        AsyncOptions::default(),
+    )
+    .expect("frame");
+    assert!(matches!(
+        failing.poll(4096),
+        Poll::Failed(crate::owned_async::Error::Machine(Fault::ExplicitTrap))
+    ));
+    assert_eq!(failing.output(), b"zero");
+}
