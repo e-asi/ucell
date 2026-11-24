@@ -8,6 +8,7 @@ struct Meter{charge:Charge,emit:Emit,context:*mut c_void,limit:usize,used:usize,
 // success and failure. Do not register Rust TLS destructors in unloadable DLLs:
 // their per-thread destructor list otherwise survives FreeLibrary on live workers.
 thread_local!{static ACTIVE:RefCell<ManuallyDrop<Option<Meter>>>=const{RefCell::new(ManuallyDrop::new(None))};}
+pub(super) fn is_active()->bool{ACTIVE.with(|active|active.borrow().is_some())}
 pub(super) fn heap_codec(name:&str)->Result<Arc<heap_codec::Prepared>>{
  ACTIVE.with(|active|{
   let mut active=active.borrow_mut();

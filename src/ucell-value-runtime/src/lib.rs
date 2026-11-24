@@ -92,7 +92,13 @@ unsafe fn decode(shape: &ValueShape, source: *const u8, budget: &mut Budget) -> 
             let (data, len) = header(source, 1, budget)?;
             if len > MAX_WORK || *shape == ValueShape::Atom && len > MAX_ATOM_BYTES { return Err(()); }
             let bytes = slice::from_raw_parts(data, len);
-            if matches!(shape, ValueShape::Binary) { Value::Bytes(bytes.to_vec()) }
+            if matches!(shape, ValueShape::Binary) {
+                if let Some(materialized) = heap_fast::try_materialize(bytes, budget)? {
+                    Value::Bytes(materialized)
+                } else {
+                    Value::Bytes(bytes.to_vec())
+                }
+            }
             else {
                 let text = std::str::from_utf8(bytes).map_err(|_| ())?;
                 if *shape == ValueShape::Atom { Value::Atom(text.into()) }
@@ -286,54 +292,231 @@ pub unsafe extern "C" fn ucell_value_codec_v1(operation: u32, count: u32, inputs
         Ok(Ok(())) => 0, _ => 1,
     }
 }
-/// Experimental process-local Heap cells, behind `UCELL_HEAP_FAST=1`.
+/// Process-local lazy `Heap<T>` nodes for standalone AOT (enabled by default
+/// when `!meter::is_active()`; disable with `UCELL_HEAP_FAST=0`).
 ///
-/// The ordinary ABI encodes a `Heap<T>` node into a self-contained wire blob,
-/// so every level of a recursive chain copies the entire preceding prefix.
-/// This fast path keeps the node's *native layout snapshot* in a per-thread
-/// cell table and hands back a 32-byte reference blob instead. Unboxing writes
-/// the snapshot straight back, making pack/unpack O(1) inside one process.
-///
-/// The blob is not a portable wire value: it is only valid for as long as the
-/// cell table lives, and any operation other than the matching unbox (printing,
-/// comparing, sending to another Actor, checkpointing) must fall back to the
-/// ordinary codec. Hence the opt-in switch and the silent fallback on any
-/// shape the table cannot serve.
+/// Blob layout: `[24B heap header][8B "UCELFAST"][16B shape digest][size B native snapshot]`.
+/// Inside one process, `heap_new` and `heap_unbox` are O(1) instead of O(L^2).
+/// Whenever a lazy blob crosses `decode(ValueShape::Binary)` (equality, JSON,
+/// Hex, printing, Actor boundary, checkpoint), `try_materialize` recursively
+/// encodes the snapshot into bit-identical portable wire bytes.
 mod heap_fast {
  use super::*;
- use std::{cell::RefCell,sync::{Arc,OnceLock}};
- use ucellc_mir::heap_codec;
+ use std::{cell::RefCell,collections::HashMap,sync::{Arc,Mutex,OnceLock}};
+ use ucellc_mir::{heap_codec,value_wire};
 
  const MAGIC:&[u8;8]=b"UCELFAST";
+ const DIGEST_LEN:usize=16;
+ const PREFIX_LEN:usize=MAGIC.len()+DIGEST_LEN;
  /// AOT heap object header: refcount, byte length, byte capacity.
  const HEADER:usize=24;
 
- /// Layout constants resolved once per static schema literal. The compiled
- /// call site always passes the same literal pointer, so re-parsing the
- /// 373-byte descriptor and re-walking `ValueShape::layout()` on every chain
- /// node was pure overhead.
+ enum RetainOp{
+  Ptr(usize),
+  TaggedPtr{tag_offset:usize,expected_tag:u8,ptr_offset:usize},
+ }
+
+ fn collect_retain_ops(shape:&ValueShape,base:usize,tag_guard:Option<(usize,u8)>,out:&mut Vec<RetainOp>)->bool{
+  match shape{
+   ValueShape::HeapText|ValueShape::Atom|ValueShape::Binary|ValueShape::Vector(_)|ValueShape::Map(_)=>{
+    match tag_guard{
+     None=>out.push(RetainOp::Ptr(base)),
+     Some((tag_offset,expected_tag))=>out.push(RetainOp::TaggedPtr{tag_offset,expected_tag,ptr_offset:base}),
+    }
+    true
+   }
+   ValueShape::I64|ValueShape::U64|ValueShape::Narrow(_)|ValueShape::Float(_)|ValueShape::Wide(_)|ValueShape::Char|ValueShape::Bool|ValueShape::Text|ValueShape::Slice(_)=>true,
+   ValueShape::Array(inner,count)=>{
+    let Ok(layout)=inner.layout() else{return false;};
+    for i in 0..*count{
+     if !collect_retain_ops(inner,base+i*layout.size,tag_guard,out){return false;}
+    }
+    true
+   }
+   ValueShape::Struct{fields,..}=>{
+    for (idx,(_,child)) in fields.iter().enumerate(){
+     let Ok((offset,_))=shape.field_slot(idx) else{return false;};
+     if !collect_retain_ops(child,base+offset,tag_guard,out){return false;}
+    }
+    true
+   }
+   ValueShape::Option(inner)=>{
+    if tag_guard.is_some(){return false;}
+    let Ok(slot)=shape.variant_slot(SumVariant::Some) else{return false;};
+    let Some(off)=slot.payload_offset else{return true;};
+    collect_retain_ops(inner,base+off,Some((base,1)),out)
+   }
+   ValueShape::Result(ok,err)=>{
+    if tag_guard.is_some(){return false;}
+    if let Ok(slot)=shape.variant_slot(SumVariant::Ok){
+     if let Some(off)=slot.payload_offset{
+      if !collect_retain_ops(ok,base+off,Some((base,0)),out){return false;}
+     }
+    }
+    if let Ok(slot)=shape.variant_slot(SumVariant::Err){
+     if let Some(off)=slot.payload_offset{
+      if !collect_retain_ops(err,base+off,Some((base,1)),out){return false;}
+     }
+    }
+    true
+   }
+   ValueShape::Enum{variants,..}=>{
+    if tag_guard.is_some(){return false;}
+    for (tag,payload) in variants.iter().enumerate(){
+     if let Some(inner)=&payload.1{
+      let Ok(slot)=shape.variant_slot(SumVariant::Named(tag as u8)) else{return false;};
+      if let Some(off)=slot.payload_offset{
+       if !collect_retain_ops(inner,base+off,Some((base,tag as u8)),out){return false;}
+      }
+     }
+    }
+    true
+   }
+  }
+ }
+
+ #[inline(always)]
+ unsafe fn retain_ptr(data:*const u8){
+  let p=ptr::read_unaligned(data.cast::<*mut u8>());
+  if !p.is_null()&&!is_vm_cell_handle_ptr(p){
+   let rc=ptr::read_unaligned(p.cast::<u64>());
+   if rc>0&&rc<u64::MAX{
+    ptr::write_unaligned(p.cast::<u64>(),rc+1);
+   }
+  }
+ }
+
+ #[inline(always)]
+ unsafe fn retain_fast(plan:&Plan,data:*const u8){
+  if let Some(ops)=&plan.retain_ops{
+   for op in ops{
+    match *op{
+     RetainOp::Ptr(off)=>retain_ptr(data.add(off)),
+     RetainOp::TaggedPtr{tag_offset,expected_tag,ptr_offset}=>{
+      if *data.add(tag_offset)==expected_tag{
+       retain_ptr(data.add(ptr_offset));
+      }
+     }
+    }
+   }
+  }else{
+   retain_children(&plan.shape,data);
+  }
+ }
+
  pub struct Plan{
-  operation:u8,size:usize,tag:u8,offset:usize,out_size:usize,
+  operation:u8,
+  size:usize,
+  tag:u8,
+  offset:usize,
+  out_size:usize,
+  digest:[u8;16],
+  shape:Arc<ValueShape>,
+  has_heap_ptr:bool,
+  retain_ops:Option<Vec<RetainOp>>,
  }
  impl Plan{pub fn operation_code(&self)->u8{self.operation}}
 
+ fn shape_registry()->&'static Mutex<HashMap<[u8;16],Arc<ValueShape>>>{
+  static REG:OnceLock<Mutex<HashMap<[u8;16],Arc<ValueShape>>>>=OnceLock::new();
+  REG.get_or_init(||Mutex::new(HashMap::new()))
+ }
+
+ fn contains_heap_ptr(shape:&ValueShape)->bool{
+  match shape{
+   ValueShape::HeapText|ValueShape::Atom|ValueShape::Binary|ValueShape::Vector(_)|ValueShape::Map(_)=>true,
+   ValueShape::I64|ValueShape::U64|ValueShape::Narrow(_)|ValueShape::Float(_)|ValueShape::Wide(_)|ValueShape::Char|ValueShape::Bool|ValueShape::Text|ValueShape::Slice(_)=>false,
+   ValueShape::Array(inner,_)|ValueShape::Option(inner)=>contains_heap_ptr(inner),
+   ValueShape::Result(ok,err)=>contains_heap_ptr(ok)||contains_heap_ptr(err),
+   ValueShape::Struct{fields,..}=>fields.iter().any(|(_,s)|contains_heap_ptr(s)),
+   ValueShape::Enum{variants,..}=>variants.iter().any(|(_,p)|p.as_ref().is_some_and(contains_heap_ptr)),
+  }
+ }
+
+ unsafe fn retain_children(shape:&ValueShape,data:*const u8){
+  match shape{
+   ValueShape::HeapText|ValueShape::Atom|ValueShape::Binary|ValueShape::Vector(_)|ValueShape::Map(_)=>{
+    let p=ptr::read_unaligned(data.cast::<*mut u8>());
+    if !p.is_null()&&!is_vm_cell_handle_ptr(p){
+     let rc=ptr::read_unaligned(p.cast::<u64>());
+     if rc>0&&rc<u64::MAX{
+      ptr::write_unaligned(p.cast::<u64>(),rc+1);
+     }
+    }
+   }
+   ValueShape::Array(inner,count)=>{
+    if let Ok(layout)=inner.layout(){
+     for i in 0..*count{retain_children(inner,data.add(i*layout.size));}
+    }
+   }
+   ValueShape::Struct{fields,..}=>{
+    for (idx,(_,child)) in fields.iter().enumerate(){
+     if let Ok((offset,_))=shape.field_slot(idx){
+      retain_children(child,data.add(offset));
+     }
+    }
+   }
+   ValueShape::Option(inner)=>{
+    if *data==1{
+     if let Ok(slot)=shape.variant_slot(SumVariant::Some){
+      if let Some(off)=slot.payload_offset{retain_children(inner,data.add(off));}
+     }
+    }
+   }
+   ValueShape::Result(ok,err)=>{
+    let tag=*data;
+    let (variant,inner)=if tag==0{(SumVariant::Ok,ok)}else if tag==1{(SumVariant::Err,err)}else{return;};
+    if let Ok(slot)=shape.variant_slot(variant){
+     if let Some(off)=slot.payload_offset{retain_children(inner,data.add(off));}
+    }
+   }
+   ValueShape::Enum{variants,..}=>{
+    let tag=*data as usize;
+    if let Some((_,Some(inner)))=variants.get(tag){
+     if let Ok(slot)=shape.variant_slot(SumVariant::Named(tag as u8)){
+      if let Some(off)=slot.payload_offset{retain_children(inner,data.add(off));}
+     }
+    }
+   }
+   _=>{}
+  }
+ }
+
  thread_local!{
-  static RESOLVED:RefCell<std::collections::HashMap<usize,(usize,Arc<Plan>)>>=
-   RefCell::new(std::collections::HashMap::new());
+  static RESOLVED:RefCell<HashMap<usize,(usize,Arc<Plan>)>>=RefCell::new(HashMap::new());
  }
 
  pub fn enabled()->bool{
   static ON:OnceLock<bool>=OnceLock::new();
-  *ON.get_or_init(||std::env::var_os("UCELL_HEAP_FAST").is_some())
+  let env_enabled=*ON.get_or_init(||{
+   match std::env::var("UCELL_HEAP_FAST"){
+    Ok(v)=>!matches!(v.trim().to_ascii_lowercase().as_str(),"0"|"off"|"false"|"no"),
+    Err(_)=>true,
+   }
+  });
+  env_enabled&&!meter::is_active()
  }
 
- /// Kept for the allocator hook below. Inline snapshots need no cell table,
- /// so this prototype no longer owns any allocation through that hook.
  pub unsafe fn owns(_pointer:*mut c_void)->bool{false}
 
- /// Resolve by the static literal's address. The descriptor is decoded only
- /// on the first call for that pointer; every later level skips UTF-8
- /// validation, `is_builtin` and the layout walk entirely.
+ /// Lazily materialize a `UCELFAST` inline snapshot into canonical portable
+ /// wire bytes when it crosses any `decode(ValueShape::Binary)` boundary.
+ pub unsafe fn try_materialize(bytes:&[u8],budget:&mut Budget)->Result<Option<Vec<u8>>>{
+  if bytes.len()<PREFIX_LEN||&bytes[..MAGIC.len()]!=MAGIC{return Ok(None);}
+  let mut digest=[0u8;16];
+  digest.copy_from_slice(&bytes[MAGIC.len()..PREFIX_LEN]);
+  let shape={
+   let reg=shape_registry().lock().map_err(|_|())?;
+   reg.get(&digest).cloned().ok_or(())?
+  };
+  let expected_size=shape.layout().map_err(|_|())?.size;
+  if bytes.len()!=PREFIX_LEN+expected_size{return Err(());}
+  let value=decode(shape.as_ref(),bytes.as_ptr().add(PREFIX_LEN),budget)?;
+  let encoded=value_wire::encode_digested(shape.as_ref(),&digest,&value).map_err(|_|())?;
+  Ok(Some(encoded))
+ }
+
+ /// Resolve by the static literal's address.
  pub unsafe fn resolved_raw(pointer:*const u8,length:usize)->Option<Arc<Plan>>{
   let key=pointer as usize;
   RESOLVED.with(|cache|{
@@ -347,33 +530,36 @@ mod heap_fast {
    let prepared=heap_codec::Prepared::new(name).ok()?;
    let operation=prepared.operation_code();
    if operation>1{return None;}
-   // An `Owned<U>` carrier inside the Heap payload must be frozen into a
-   // portable container at pack time. The inline-snapshot blob cannot express
-   // that (it would copy the raw handle), so let the typed codec handle it and
-   // keep VM/AOT on identical bytes. Data-only Heap shapes are unaffected.
    if ucellc_mir::owned_boundary::contains_carrier(prepared.shape()){return None;}
    let size=prepared.shape().layout().ok()?.size;
    let result=prepared.result_shape()?;
    let slot=result.variant_slot(SumVariant::Ok).ok()?;
+   let digest=*prepared.digest();
+   let shape=Arc::new(prepared.shape().clone());
+   if let Ok(mut reg)=shape_registry().lock(){
+    reg.entry(digest).or_insert_with(||Arc::clone(&shape));
+   }
+   let has_heap_ptr=contains_heap_ptr(shape.as_ref());
+   let retain_ops=if has_heap_ptr{
+    let mut ops=Vec::new();
+    if collect_retain_ops(shape.as_ref(),0,None,&mut ops){Some(ops)}else{None}
+   }else{None};
    let plan=Arc::new(Plan{
     operation,size,tag:slot.tag,
     offset:slot.payload_offset?,
     out_size:result.layout().ok()?.size,
+    digest,shape,has_heap_ptr,retain_ops,
    });
    cache.insert(key,(length,Arc::clone(&plan)));
    Some(plan)
   })
  }
 
- /// Write the `Ok` tag into a result ABI slot and zero the rest.
  unsafe fn ok_slot(plan:&Plan,output:*mut u8){
   ptr::write_bytes(output,0,plan.out_size);
   *output=plan.tag;
  }
 
- /// Bump arena for reference blobs. Chunks are process-lifetime: the blobs
- /// are deliberately kept alive by their high refcount, so nothing here is
- /// ever freed. Prototype only; a production heap needs real reclamation.
  const ARENA_CHUNK:usize=1<<20;
  struct Arena{base:*mut u8,used:usize,cap:usize}
  thread_local!{
@@ -395,22 +581,25 @@ mod heap_fast {
   })
  }
 
- /// Blob layout: [24B heap header][8B magic][size B inline snapshot].
- /// One bump allocation, one copy, no cell table.
+ /// Blob layout: [24B heap header][8B magic][16B shape digest][size B inline snapshot].
  pub unsafe fn pack(plan:&Plan,input:*const u8,output:*mut u8)->Result<()>{
   if plan.size==0||plan.size>MAX_WORK{return Err(());}
-  let payload=MAGIC.len()+plan.size;
-  let blob=arena_alloc(HEADER+payload);
+  let payload=PREFIX_LEN+plan.size;
+  let (blob,initial_rc)=if plan.has_heap_ptr{
+   (arena_alloc(HEADER+payload),1u64<<40)
+  }else{
+   (system_malloc(HEADER+payload).cast::<u8>(),1u64)
+  };
   if blob.is_null(){return Err(());}
-  ptr::write_bytes(blob,0,HEADER+payload);
-  // Compiled code retains/releases this handle, and every child snapshot
-  // points back at it. Keep the count high enough that `heap.release` never
-  // calls C free, while leaving room for `heap.retain` (traps on u64::MAX).
-  ptr::write_unaligned(blob.cast::<u64>(),1u64<<40);
+  ptr::write_unaligned(blob.cast::<u64>(),initial_rc);
   ptr::write_unaligned(blob.add(8).cast::<u64>(),payload as u64);
   ptr::write_unaligned(blob.add(16).cast::<u64>(),payload as u64);
   ptr::copy_nonoverlapping(MAGIC.as_ptr(),blob.add(HEADER),MAGIC.len());
-  ptr::copy_nonoverlapping(input,blob.add(HEADER+MAGIC.len()),plan.size);
+  ptr::copy_nonoverlapping(plan.digest.as_ptr(),blob.add(HEADER+MAGIC.len()),DIGEST_LEN);
+  ptr::copy_nonoverlapping(input,blob.add(HEADER+PREFIX_LEN),plan.size);
+  if plan.has_heap_ptr{
+   retain_fast(plan,input);
+  }
   ok_slot(plan,output);
   ptr::write_unaligned(output.add(plan.offset).cast::<*mut u8>(),blob);
   Ok(())
@@ -420,10 +609,15 @@ mod heap_fast {
   let blob=ptr::read_unaligned(input.cast::<*mut u8>());
   if blob.is_null()||is_vm_cell_handle_ptr(blob){return Err(());}
   let len=ptr::read_unaligned(blob.add(8).cast::<u64>()) as usize;
-  if len!=MAGIC.len()+plan.size{return Err(());}
+  if len!=PREFIX_LEN+plan.size{return Err(());}
   if slice::from_raw_parts(blob.add(HEADER),MAGIC.len())!=MAGIC{return Err(());}
+  if slice::from_raw_parts(blob.add(HEADER+MAGIC.len()),DIGEST_LEN)!=plan.digest{return Err(());}
   ok_slot(plan,output);
-  ptr::copy_nonoverlapping(blob.add(HEADER+MAGIC.len()),output.add(plan.offset),plan.size);
+  let dst=output.add(plan.offset);
+  ptr::copy_nonoverlapping(blob.add(HEADER+PREFIX_LEN),dst,plan.size);
+  if plan.has_heap_ptr{
+   retain_fast(plan,dst);
+  }
   Ok(())
  }
 }
@@ -531,4 +725,31 @@ mod tests {
   let Value::Ok(owned) = own_pack.execute(&[&Value::U64(999)]).unwrap() else { panic!() };
   assert!(native::Buffer::encode(ValueShape::U64, &owned).is_err(), "VM OwnedHandle must never cross C ABI as raw u64");
  }
+ #[test]
+ fn aot_lazy_heap_materializes_bit_identical_to_eager_wire_and_checks_digest(){unsafe{
+  let pack_name = heap_codec::name(&ValueShape::U64, false).unwrap();
+  let unpack_name = heap_codec::name(&ValueShape::U64, true).unwrap();
+  let wrong_unpack = heap_codec::name(&ValueShape::I64, true).unwrap();
+  let input_val: u64 = 0x1234_5678_9abc_def0;
+  let input_ptr = (&input_val as *const u64).cast::<u8>();
+  let mut packed = [0u64; 2];
+  assert_eq!(ucell_heap_codec_v1(pack_name.as_ptr(), pack_name.len(), 1, &input_ptr, packed.as_mut_ptr().cast()), 0);
+  assert_eq!(packed[0], 0);
+  // Decode through the Binary boundary must materialize bit-identical portable wire bytes.
+  let blob_ptr = (&packed[1] as *const u64).cast::<u8>();
+  let mut budget = Budget { bytes: MAX_WORK, nodes: 1024 };
+  let decoded = decode(&ValueShape::Binary, blob_ptr, &mut budget).unwrap();
+  let eager = heap_codec::Prepared::new(&pack_name).unwrap().execute(&[&Value::U64(input_val)]).unwrap();
+  let Value::Ok(expected) = eager else { panic!() };
+  assert_eq!(decoded, *expected, "lazy AOT Heap must materialize bit-identical to eager wire");
+  // Unpack with matching shape succeeds.
+  let mut out = [0u64; 2];
+  assert_eq!(ucell_heap_codec_v1(unpack_name.as_ptr(), unpack_name.len(), 1, &blob_ptr, out.as_mut_ptr().cast()), 0);
+  assert_eq!(out, [0, input_val]);
+  // Unpack with wrong shape digest fails cleanly (Err variant tag 1, not silent transmute).
+  let mut wrong_out = [0u64; 2];
+  let rc = ucell_heap_codec_v1(wrong_unpack.as_ptr(), wrong_unpack.len(), 1, &blob_ptr, wrong_out.as_mut_ptr().cast());
+  assert!(rc != 0 || wrong_out[0] == 1, "wrong shape unpack must fail closed");
+  free((packed[1] as *mut u8).cast());
+ }}
 }

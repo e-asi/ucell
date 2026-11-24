@@ -227,7 +227,7 @@ pub fn descriptor_digest(descriptor:&[u8])->[u8;16]{
  digest[8..].copy_from_slice(&b.to_le_bytes());
  digest
 }
-pub(crate) fn encode_digested(shape:&ValueShape,digest:&[u8;16],value:&Value)->Result<Vec<u8>>{
+pub fn encode_digested(shape:&ValueShape,digest:&[u8;16],value:&Value)->Result<Vec<u8>>{
  let mut out=Output::new(MAX_BYTES);
  out.put(MAGIC2)?;out.number(0)?;out.put(digest)?;
  let payload=out.bytes.len();
