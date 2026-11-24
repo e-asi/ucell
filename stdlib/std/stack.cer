@@ -1,21 +1,24 @@
-module std.stack;
+//! 后进先出（LIFO）栈模块。
+module std_stack.
+export [Stack, new/0, size/1, push/2, pop/1].
 
-pub struct Stack<T> { values: Vec<T> }
+/// 基于动态向量实现的后进先出栈。
+struct Stack<T> { values: Vec<T> }
 
-pub fn new<T>() -> Stack<T> {
-    Stack { values: vec_new() }
-}
+/// 创建一个空栈。
+new<T>(): Stack<T> ->
+    Stack { values: vec:new() }.
 
-pub fn size<T>(stack: Stack<T>) -> u64 {
-    len(stack.values)
-}
+/// 返回栈内当前元素个数。
+size<T>(stack: Stack<T>): u64 ->
+    len(stack.values).
 
-pub fn push<T>(stack: Stack<T>, value: T) -> Stack<T> {
-    vec_push(stack.values, value);
-    stack
-}
+/// 将元素压入栈顶，返回更新后的栈。
+push<T>(stack: Stack<T>, value: T): Stack<T> ->
+    vec:push(stack.values, value),
+    stack.
 
-pub fn pop<T>(stack: Stack<T>) -> {Stack<T>, Option<T>} {
-    value = vec_pop(stack.values);
-    {stack, value}
-}
+/// 弹出栈顶元素，返回 `{更新后的栈, Option<T>}`。
+pop<T>(stack: Stack<T>): {Stack<T>, Option<T>} ->
+    value = vec:pop(stack.values),
+    {stack, value}.

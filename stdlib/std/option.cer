@@ -1,24 +1,29 @@
+//! `Option<T>` 可选值辅助模块。
 module std_option.
 export_all.
 
+/// 当值为 `Some(_)` 时返回 `true`。
 is_some<T>(opt: Option<T>): bool ->
     case opt of
         Some(_) -> true;
         None -> false
     end.
 
+/// 当值为 `None` 时返回 `true`。
 is_none<T>(opt: Option<T>): bool ->
     case opt of
         Some(_) -> false;
         None -> true
     end.
 
+/// 取出 `Some(v)` 中的值；若为 `None` 则返回默认值 `fallback`。
 unwrap_or<T>(opt: Option<T>, fallback: T): T ->
     case opt of
         Some(v) -> v;
         None -> fallback
     end.
 
+/// 若 `primary` 为 `Some` 则原样返回，否则返回备选 `fallback`。
 or_else<T>(primary: Option<T>, fallback: Option<T>): Option<T> ->
     case primary of
         Some(v) -> Some(v);

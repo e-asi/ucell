@@ -1,25 +1,28 @@
-module std.set;
+//! 无重复元素集合（Set）模块。
+module std_set.
+export [Set, new/0, size/1, contains/2, insert/2, remove/2].
 
-pub struct Set<T> { entries: Map<T, bool> }
+/// 基于有序 Map 实现的集合，支持 `i64`/`u64`/`bool`/`String`/`atom` 元素。
+struct Set<T> { entries: Map<T, bool> }
 
-pub fn new<T>() -> Set<T> {
-    Set { entries: map_new() }
-}
+/// 创建一个空集合。
+new<T>(): Set<T> ->
+    Set { entries: map:new() }.
 
-pub fn size<T>(set: Set<T>) -> u64 {
-    len(set.entries)
-}
+/// 返回集合中的元素数量。
+size<T>(set: Set<T>): u64 ->
+    len(set.entries).
 
-pub fn contains<T>(set: Set<T>, value: T) -> bool {
-    map_has(set.entries, value)
-}
+/// 判断元素是否存在于集合中。
+contains<T>(set: Set<T>, value: T): bool ->
+    map:has(set.entries, value).
 
-pub fn insert<T>(set: Set<T>, value: T) -> Set<T> {
-    map_put(set.entries, value, true);
-    set
-}
+/// 向集合中插入元素（已存在则保持不变），返回更新后的集合。
+insert<T>(set: Set<T>, value: T): Set<T> ->
+    map:put(set.entries, value, true),
+    set.
 
-pub fn remove<T>(set: Set<T>, value: T) -> Set<T> {
-    map_remove(set.entries, value);
-    set
-}
+/// 从集合中移除指定元素，返回更新后的集合。
+remove<T>(set: Set<T>, value: T): Set<T> ->
+    map:remove(set.entries, value),
+    set.

@@ -1,26 +1,29 @@
-module std.queue;
+//! 双栈实现的先进先出（FIFO）队列模块。
+module std_queue.
+export [Queue, new/0, size/1, push/2, pop/1].
 
-pub struct Queue<T> { incoming: Vec<T>, outgoing: Vec<T> }
+/// 基于入队/出队双向量实现的先进先出队列。
+struct Queue<T> { incoming: Vec<T>, outgoing: Vec<T> }
 
-pub fn new<T>() -> Queue<T> {
-    Queue { incoming: vec_new(), outgoing: vec_new() }
-}
+/// 创建一个空队列。
+new<T>(): Queue<T> ->
+    Queue { incoming: vec:new(), outgoing: vec:new() }.
 
-pub fn size<T>(queue: Queue<T>) -> u64 {
-    len(queue.incoming) + len(queue.outgoing)
-}
+/// 返回队列当前的元素个数。
+size<T>(queue: Queue<T>): u64 ->
+    len(queue.incoming) + len(queue.outgoing).
 
-pub fn push<T>(queue: Queue<T>, value: T) -> Queue<T> {
-    vec_push(queue.incoming, value);
-    queue
-}
+/// 将元素压入队尾，返回更新后的队列。
+push<T>(queue: Queue<T>, value: T): Queue<T> ->
+    vec:push(queue.incoming, value),
+    queue.
 
-pub fn pop<T>(queue: Queue<T>) -> {Queue<T>, Option<T>} {
+/// 弹出队首元素，返回 `{更新后的队列, Option<T>}`。
+pop<T>(queue: Queue<T>): {Queue<T>, Option<T>} ->
     if len(queue.outgoing) == 0 -> begin
         queue.outgoing = clone(queue.incoming);
-        queue.incoming = vec_new();
+        queue.incoming = vec:new();
         vec_reverse(queue.outgoing);
-    end end
-    value = vec_pop(queue.outgoing);
-    {queue, value}
-}
+    end end,
+    value = vec:pop(queue.outgoing),
+    {queue, value}.

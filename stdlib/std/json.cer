@@ -1,22 +1,54 @@
+//! JSON 解析、构造、访问与序列化模块。
 module std_json.
 export_all.
 
+/// 将 JSON 文本解析为 `Json` 值。
 parse(text: String): Result<Json, String> -> std::json::parse(text).
+
+/// 将 `Json` 值序列化为紧凑 JSON 字符串。
 stringify(value: Json): String -> std::json::stringify(value).
 
+/// 构造 JSON `null`。
 null(): Json -> std::json::null().
+
+/// 构造 JSON 布尔值。
 bool(value: bool): Json -> std::json::boolean(value).
+
+/// 构造 JSON 有符号整数值。
 int(value: i64): Json -> std::json::integer(value).
+
+/// 构造 JSON 无符号整数值。
 uint(value: u64): Json -> std::json::unsigned(value).
+
+/// 构造 JSON 字符串值。
 str(value: String): Json -> std::json::string(value).
+
+/// 从 `Vec<Json>` 构造 JSON 数组。
 array(items: Vec<Json>): Json -> std::json::array(items).
+
+/// 从 `Map<String, Json>` 构造 JSON 对象。
 object(entries: Map<String, Json>): Json -> std::json::object(entries).
 
+/// 按键读取 JSON 对象字段，不存在或非对象返回 `None`。
 get(obj: Json, key: String): Option<Json> -> std::json::get(obj, key).
+
+/// 按零基下标读取 JSON 数组元素，越界或非数组返回 `None`。
 at(arr: Json, index: u64): Option<Json> -> std::json::at(arr, index).
+
+/// 若为 JSON 字符串则提取 `String`，否则返回 `None`。
 as_str(value: Json): Option<String> -> std::json::as_string(value).
+
+/// 若为 JSON 整数且可表示则提取 `i64`，否则返回 `None`。
 as_i64(value: Json): Option<i64> -> std::json::as_i64(value).
+
+/// 若为 JSON 非负整数则提取 `u64`，否则返回 `None`。
 as_u64(value: Json): Option<u64> -> std::json::as_u64(value).
+
+/// 若为 JSON 布尔值则提取 `bool`，否则返回 `None`。
 as_bool(value: Json): Option<bool> -> std::json::as_bool(value).
+
+/// 判断是否为 JSON `null`。
 is_null(value: Json): bool -> std::json::is_null(value).
+
+/// 返回 JSON 数组或对象的元素数量，其他类型返回 `None`。
 size(value: Json): Option<u64> -> std::json::len(value).

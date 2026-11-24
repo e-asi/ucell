@@ -1,37 +1,40 @@
-module std.tree;
+//! 受托管堆承载的递归二叉树模块。
+module std_tree.
+export [Tree, Branch, new/0, node/3, split/1, size/1].
 
-pub enum Tree<T> { Empty, Node(Branch<T>) }
-pub struct Branch<T> { value: T, left: Heap<Tree<T>>, right: Heap<Tree<T>> }
+/// 递归二叉树：`Empty` 表示空树，`Node` 包含根节点与左右子树。
+enum Tree<T> { Empty, Node(Branch<T>) }
 
-pub fn new<T>() -> Tree<T> {
-    Tree::Empty
-}
+/// 二叉树节点结构，左右子树通过 `Heap<Tree<T>>` 存储。
+struct Branch<T> { value: T, left: Heap<Tree<T>>, right: Heap<Tree<T>> }
 
-pub fn node<T>(value: T, left: Tree<T>, right: Tree<T>) -> Result<Tree<T>, String> {
-    left_storage: Heap<Tree<T>> = heap_new(left)?;
-    right_storage: Heap<Tree<T>> = heap_new(right)?;
-    Ok(Tree::Node(Branch { value: value, left: left_storage, right: right_storage }))
-}
+/// 创建一棵空二叉树。
+new<T>(): Tree<T> ->
+    Tree::Empty.
 
-pub fn split<T>(tree: Tree<T>) -> Result<Option<{T, Tree<T>, Tree<T>}>, String> {
+/// 以给定值和左右子树构造新的二叉树节点。
+node<T>(value: T, left: Tree<T>, right: Tree<T>): Result<Tree<T>, String> ->
+    left_storage: Heap<Tree<T>> = heap_new(left)?,
+    right_storage: Heap<Tree<T>> = heap_new(right)?,
+    Ok(Tree::Node(Branch { value, left: left_storage, right: right_storage })).
+
+/// 拆分二叉树，空树返回 `Ok(None)`，非空返回 `Ok(Some({根值, 左子树, 右子树}))`。
+split<T>(tree: Tree<T>): Result<Option<{T, Tree<T>, Tree<T>}>, String> ->
     case tree of
         Tree::Empty -> Ok(None);
-        Tree::Node(branch) -> begin
-            value = clone(branch.value);
-            left: Tree<T> = heap_unbox(clone(branch.left))?;
-            right: Tree<T> = heap_unbox(branch.right)?;
+        Tree::Node(branch) ->
+            value = clone(branch.value),
+            left: Tree<T> = heap_unbox(clone(branch.left))?,
+            right: Tree<T> = heap_unbox(branch.right)?,
             Ok(Some({value, left, right}))
-        end
-    end
-}
+    end.
 
-pub fn size<T>(tree: Tree<T>) -> Result<u64, String> {
+/// 统计二叉树中的节点总数。
+size<T>(tree: Tree<T>): Result<u64, String> ->
     case tree of
         Tree::Empty -> Ok(0);
-        Tree::Node(branch) -> begin
-            left: Tree<T> = heap_unbox(clone(branch.left))?;
-            right: Tree<T> = heap_unbox(branch.right)?;
+        Tree::Node(branch) ->
+            left: Tree<T> = heap_unbox(clone(branch.left))?,
+            right: Tree<T> = heap_unbox(branch.right)?,
             Ok(1 + size(left)? + size(right)?)
-        end
-    end
-}
+    end.

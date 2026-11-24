@@ -1,20 +1,27 @@
+//! 单元测试断言辅助模块。
 module std_test.
 export_all.
 
+/// 断言条件为 `true`，失败时返回 `Err(msg)`。
 assert_true(cond: bool, msg: String): Result<bool, String> ->
     if cond -> Ok(true); _ -> Err(msg) end.
 
+/// 断言条件为 `false`，失败时返回 `Err(msg)`。
 assert_false(cond: bool, msg: String): Result<bool, String> ->
     if not cond -> Ok(true); _ -> Err(msg) end.
 
+/// 断言两个 `i64` 值相等，失败时返回 `Err(msg)`。
 assert_eq_i64(actual: i64, expected: i64, msg: String): Result<bool, String> ->
     if actual == expected -> Ok(true); _ -> Err(msg) end.
 
+/// 断言两个 `u64` 值相等，失败时返回 `Err(msg)`。
 assert_eq_u64(actual: u64, expected: u64, msg: String): Result<bool, String> ->
     if actual == expected -> Ok(true); _ -> Err(msg) end.
 
+/// 断言两个 `bool` 值相等，失败时返回 `Err(msg)`。
 assert_eq_bool(actual: bool, expected: bool, msg: String): Result<bool, String> ->
     if actual == expected -> Ok(true); _ -> Err(msg) end.
 
+/// 断言两个 `String` 值相等，失败时返回 `Err(msg)`。
 assert_eq_str(actual: String, expected: String, msg: String): Result<bool, String> ->
     if str:eq(actual, expected) -> Ok(true); _ -> Err(msg) end.

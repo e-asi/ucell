@@ -1,80 +1,78 @@
-module std.list;
+//! 不可变单向链表模块，配合 `[a, b | tail]` 字面量与模式匹配使用。
+module std_list.
+export [List, Link, new/0, cons/2, uncons/1].
 
-pub enum List<T> { Empty, Cons(Link<T>) }
-pub struct Link<T> { head: T, tail: Heap<List<T>> }
+/// 递归单向链表：`Empty` 为空表，`Cons` 为表头与尾部链接。
+enum List<T> { Empty, Cons(Link<T>) }
 
-pub fn new<T>() -> List<T> {
-    List::Empty
-}
+/// 链表节点，尾部通过 `Heap<List<T>>` 托管存储。
+struct Link<T> { head: T, tail: Heap<List<T>> }
 
-pub fn cons<T>(head: T, tail: List<T>) -> Result<List<T>, String> {
-    saved: Heap<List<T>> = heap_new(tail)?;
-    Ok(List::Cons(Link { head: head, tail: saved }))
-}
+/// 创建一个空链表。
+new<T>(): List<T> ->
+    List::Empty.
 
-pub fn uncons<T>(list: List<T>) -> Result<Option<{T, List<T>}>, String> {
+/// 在表头前追加一个元素，返回新链表。
+cons<T>(head: T, tail: List<T>): Result<List<T>, String> ->
+    saved: Heap<List<T>> = heap_new(tail)?,
+    Ok(List::Cons(Link { head, tail: saved })).
+
+/// 拆分表头与剩余尾部，空表返回 `Ok(None)`。
+uncons<T>(list: List<T>): Result<Option<{T, List<T>}>, String> ->
     case list of
         List::Empty -> Ok(None);
-        List::Cons(link) -> begin
-            tail: List<T> = heap_unbox(clone(link.tail))?;
+        List::Cons(link) ->
+            tail: List<T> = heap_unbox(clone(link.tail))?,
             Ok(Some({link.head, tail}))
-        end
-    end
-}
+    end.
 
 // Private linker target for the compiler-generated tail binding.
-fn read_pattern_tail<T>(storage: Heap<List<T>>) -> List<T> {
-    decoded: Result<List<T>, String> = heap_unbox(storage);
+read_pattern_tail<T>(storage: Heap<List<T>>): List<T> ->
+    decoded: Result<List<T>, String> = heap_unbox(storage),
     case decoded of
         Ok(tail) -> tail;
-        Err(_) -> begin
-            assert(false);
+        Err(_) ->
+            assert(false),
             List::Empty
-        end
-    end
-}
+    end.
 
-fn scan_pattern_prefix<T>(list: List<T>, limit: u64) -> {List<T>, Vec<T>} {
-    rest = clone(list);
-    heads: Vec<T> = vec_new();
-    while len(heads) < limit {
+scan_pattern_prefix<T>(list: List<T>, limit: u64): {List<T>, Vec<T>} ->
+    rest = clone(list),
+    heads: Vec<T> = vec:new(),
+    while len(heads) < limit begin
         case rest of
             List::Empty -> return {list, heads};
             List::Cons(link) -> begin
                 if len(heads) + 1 == limit -> begin
-                    vec_push(heads, link.head);
+                    vec:push(heads, link.head);
                     return {list, heads};
                 end end
                 next = read_pattern_tail(clone(link.tail));
-                vec_push(heads, link.head);
+                vec:push(heads, link.head);
                 rest = next;
             end
         end
-    }
-    {list, heads}
-}
+    end,
+    {list, heads}.
 
-fn skip_pattern_prefix<T>(list: List<T>, count: u64) -> List<T> {
-    rest = list;
-    remaining = count;
-    while remaining > 0 {
+skip_pattern_prefix<T>(list: List<T>, count: u64): List<T> ->
+    rest = list,
+    remaining = count,
+    while remaining > 0 begin
         case rest of
             List::Empty -> return List::Empty;
             List::Cons(link) -> rest = read_pattern_tail(link.tail)
         end
         remaining = remaining - 1;
-    }
-    rest
-}
+    end,
+    rest.
 
 // Private constructor used by list literals, which produce a List<T> directly.
-fn build_literal_link<T>(head: T, tail: List<T>) -> List<T> {
-    built: Result<List<T>, String> = cons(head, tail);
+build_literal_link<T>(head: T, tail: List<T>): List<T> ->
+    built: Result<List<T>, String> = cons(head, tail),
     case built of
         Ok(list) -> list;
-        Err(_) -> begin
-            assert(false);
+        Err(_) ->
+            assert(false),
             List::Empty
-        end
-    end
-}
+    end.

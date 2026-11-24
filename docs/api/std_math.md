@@ -1,0 +1,94 @@
+# 模块 `std_math`
+
+通用数学函数模块（支持 `i8`～`i128` / `u8`～`u128` 泛型整数与浮点极值）。
+
+## 导出函数
+
+### `std_math:abs/1`
+
+```cer
+abs<T: Integer>(x: T): T
+```
+
+返回整数的绝对值。
+
+### `std_math:abs_f64/1`
+
+```cer
+abs_f64(x: f64): f64
+```
+
+返回 `f64` 浮点数的绝对值。
+
+### `std_math:min/2`
+
+```cer
+min<T>(a: T, b: T): T
+```
+
+返回两个同类型数值中的较小值（支持整数与浮点）。
+
+### `std_math:max/2`
+
+```cer
+max<T>(a: T, b: T): T
+```
+
+返回两个同类型数值中的较大值（支持整数与浮点）。
+
+### `std_math:clamp/3`
+
+```cer
+clamp<T>(x: T, lo: T, hi: T): T
+```
+
+将 `x` 限制在闭区间 `[lo, hi]` 内。
+
+### `std_math:sign/1`
+
+```cer
+sign<T: Integer>(x: T): i64
+```
+
+返回整数符号：正数返回 `1`，负数返回 `-1`，零返回 `0`。
+
+### `std_math:is_even/1`
+
+```cer
+is_even<T: Integer>(n: T): bool
+```
+
+判断整数是否为偶数。
+
+### `std_math:is_odd/1`
+
+```cer
+is_odd<T: Integer>(n: T): bool
+```
+
+判断整数是否为奇数。
+
+### `std_math:pow/2`
+
+```cer
+pow<T: Integer>(base: T, exp: u64): T
+```
+
+使用快速幂计算 `base` 的 `exp` 次方。
+
+### `std_math:gcd/2`
+
+```cer
+gcd<T: Integer>(a: T, b: T): T
+```
+
+计算两个整数的最大公约数（非负）。
+
+### `std_math:lcm/2`
+
+```cer
+lcm<T: Integer>(a: T, b: T): T
+```
+
+计算两个整数的最小公倍数（任一参数为 0 时返回 0）。
+

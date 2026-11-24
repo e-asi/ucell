@@ -1,6 +1,8 @@
+//! 动态通用值（类 `Any` / Erlang Term）模块，支持在同一容器中混装任意类型并接入 Tier 1 Cranelift JIT。
 module std_term.
 export_all.
 
+/// 通用动态值枚举，递归容器通过 `Heap<Term>` 托管存储。
 enum Term {
     Nil,
     Bool(bool),
@@ -15,33 +17,54 @@ enum Term {
     Map(Map<atom, Heap<Term>>)
 }
 
+/// 构造空值 `Term::Nil`。
 nil(): Term -> Term::Nil.
+
+/// 构造布尔动态值。
 bool(value: bool): Term -> Term::Bool(value).
+
+/// 构造 `i64` 整数动态值。
 int(value: i64): Term -> Term::Int(value).
+
+/// 构造 `u64` 无符号整数动态值。
 uint(value: u64): Term -> Term::UInt(value).
+
+/// 构造 `f64` 浮点动态值。
 float(value: f64): Term -> Term::Float(value).
+
+/// 构造原子动态值。
 atom(value: atom): Term -> Term::Atom(value).
+
+/// 构造字符串动态值。
 str(value: String): Term -> Term::Str(value).
+
+/// 构造二进制字节动态值。
 bin(value: Binary): Term -> Term::Bin(value).
 
+/// 构造空的动态列表 `Term::List`。
 empty_list(): Term ->
     items: Vec<Heap<Term>> = vec:new(),
     Term::List(items).
 
+/// 构造空的动态元组 `Term::Tuple`。
 empty_tuple(): Term ->
     items: Vec<Heap<Term>> = vec:new(),
     Term::Tuple(items).
 
+/// 构造空的动态键值表 `Term::Map`。
 empty_map(): Term ->
     entries: Map<atom, Heap<Term>> = map:new(),
     Term::Map(entries).
 
+/// 将 `Term` 装箱为托管堆句柄 `Heap<Term>`。
 box_term(value: Term): Result<Heap<Term>, String> ->
     heap_new(value).
 
+/// 将 `Heap<Term>` 解箱还原为 `Term`。
 unbox_term(boxed: Heap<Term>): Result<Term, String> ->
     heap_unbox(boxed).
 
+/// 向 `Term::List` 末尾追加一个动态值。
 push(term: Term, item: Term): Result<Term, String> ->
     case term of
         Term::List(items) ->
@@ -51,6 +74,7 @@ push(term: Term, item: Term): Result<Term, String> ->
         _ -> Err("expected Term::List")
     end.
 
+/// 向 `Term::Tuple` 末尾追加一个动态值。
 tuple_push(term: Term, item: Term): Result<Term, String> ->
     case term of
         Term::Tuple(items) ->
@@ -60,6 +84,7 @@ tuple_push(term: Term, item: Term): Result<Term, String> ->
         _ -> Err("expected Term::Tuple")
     end.
 
+/// 向 `Term::Map` 写入指定原子键对应的动态值。
 put(term: Term, key: atom, value: Term): Result<Term, String> ->
     case term of
         Term::Map(entries) ->
@@ -69,6 +94,7 @@ put(term: Term, key: atom, value: Term): Result<Term, String> ->
         _ -> Err("expected Term::Map")
     end.
 
+/// 按原子键从 `Term::Map` 读取并解箱动态值。
 get(term: Term, key: atom): Result<Option<Term>, String> ->
     case term of
         Term::Map(entries) ->
@@ -81,6 +107,7 @@ get(term: Term, key: atom): Result<Option<Term>, String> ->
         _ -> Err("expected Term::Map")
     end.
 
+/// 返回动态值的运行时类型标签原子（如 `'int'`、`'str'`、`'map'`）。
 tag(term: Term): atom ->
     case term of
         Term::Nil -> 'nil';
@@ -96,48 +123,56 @@ tag(term: Term): atom ->
         Term::Map(_) -> 'map'
     end.
 
+/// 判断是否为 `Term::Nil`。
 is_nil(term: Term): bool ->
     case term of
         Term::Nil -> true;
         _ -> false
     end.
 
+/// 若为 `Term::Bool` 则提取 `bool`，否则返回 `None`。
 as_bool(term: Term): Option<bool> ->
     case term of
         Term::Bool(v) -> Some(v);
         _ -> None
     end.
 
+/// 若为 `Term::Int` 则提取 `i64`，否则返回 `None`。
 as_int(term: Term): Option<i64> ->
     case term of
         Term::Int(v) -> Some(v);
         _ -> None
     end.
 
+/// 若为 `Term::UInt` 则提取 `u64`，否则返回 `None`。
 as_uint(term: Term): Option<u64> ->
     case term of
         Term::UInt(v) -> Some(v);
         _ -> None
     end.
 
+/// 若为 `Term::Float` 则提取 `f64`，否则返回 `None`。
 as_float(term: Term): Option<f64> ->
     case term of
         Term::Float(v) -> Some(v);
         _ -> None
     end.
 
+/// 若为 `Term::Atom` 则提取 `atom`，否则返回 `None`。
 as_atom(term: Term): Option<atom> ->
     case term of
         Term::Atom(v) -> Some(v);
         _ -> None
     end.
 
+/// 若为 `Term::Str` 则提取 `String`，否则返回 `None`。
 as_str(term: Term): Option<String> ->
     case term of
         Term::Str(v) -> Some(v);
         _ -> None
     end.
 
+/// 若为 `Term::Bin` 则提取 `Binary`，否则返回 `None`。
 as_bin(term: Term): Option<Binary> ->
     case term of
         Term::Bin(v) -> Some(v);

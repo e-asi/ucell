@@ -1,7 +1,15 @@
+//! 受控异步文件 I/O 模块（运行时需启用 `--allow-io`，可用 `--io-root` 限定根目录）。
 module std_fs.
 export_all.
 
+/// 读取文件原始字节内容为 `Binary`。
 read(path: String): Result<Binary, String> -> std::fs::read(path).
+
+/// 读取 UTF-8 文本文件内容为 `String`。
 read_text(path: String): Result<String, String> -> std::fs::read_text(path).
+
+/// 将 `Binary` 字节内容写入文件，返回写入字节数。
 write(path: String, data: Binary): Result<u64, String> -> std::fs::write(path, data).
+
+/// 将 UTF-8 文本写入文件，返回写入字节数。
 write_text(path: String, text: String): Result<u64, String> -> std::fs::write_text(path, text).

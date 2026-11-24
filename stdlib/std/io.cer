@@ -1,26 +1,35 @@
+//! 标准输出（stdout）打印模块。
 module std_io.
 export_all.
 
+/// 向标准输出写入字符串（不换行）。
 write(s: String): void -> print(s).
 
+/// 向标准输出写入字符串并换行。
 println(s: String): void ->
     print(s),
     print("\n").
 
+/// 向标准输出写入 `i64` 整数（不换行）。
 write_i64(n: i64): void -> print_i64(n).
 
+/// 向标准输出写入 `i64` 整数并换行。
 println_i64(n: i64): void ->
     print_i64(n),
     print("\n").
 
+/// 向标准输出写入 `u64` 无符号整数（不换行）。
 write_u64(n: u64): void -> print_u64(n).
 
+/// 向标准输出写入 `u64` 无符号整数并换行。
 println_u64(n: u64): void ->
     print_u64(n),
     print("\n").
 
+/// 向标准输出写入布尔值（不换行）。
 write_bool(b: bool): void -> print_bool(b).
 
+/// 向标准输出写入布尔值并换行。
 println_bool(b: bool): void ->
     print_bool(b),
     print("\n").

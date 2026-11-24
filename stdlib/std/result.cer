@@ -1,30 +1,36 @@
+//! `Result<T, E>` 结果与错误处理辅助模块。
 module std_result.
 export_all.
 
+/// 当结果为 `Ok(_)` 时返回 `true`。
 is_ok<T, E>(res: Result<T, E>): bool ->
     case res of
         Ok(_) -> true;
         Err(_) -> false
     end.
 
+/// 当结果为 `Err(_)` 时返回 `true`。
 is_err<T, E>(res: Result<T, E>): bool ->
     case res of
         Ok(_) -> false;
         Err(_) -> true
     end.
 
+/// 取出 `Ok(v)` 中的值；若为 `Err(_)` 则返回默认值 `fallback`。
 unwrap_or<T, E>(res: Result<T, E>, fallback: T): T ->
     case res of
         Ok(v) -> v;
         Err(_) -> fallback
     end.
 
+/// 将 `Result<T, E>` 转为 `Option<T>`，丢弃错误信息。
 ok<T, E>(res: Result<T, E>): Option<T> ->
     case res of
         Ok(v) -> Some(v);
         Err(_) -> None
     end.
 
+/// 将 `Result<T, E>` 转为 `Option<E>`，丢弃成功值。
 err<T, E>(res: Result<T, E>): Option<E> ->
     case res of
         Ok(_) -> None;
