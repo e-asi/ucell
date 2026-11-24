@@ -12,12 +12,14 @@
 //! Dynamic Actor projects link into one managed program and catalog. This does
 //! not establish independently replaceable native CodeImage ABIs.
 use std::borrow::Cow;
-use std::collections::{HashMap,HashSet};
+use std::collections::{BTreeMap,HashMap,HashSet};
 use std::fs;
 use std::path::{Path,PathBuf};
 use ucellc_parser::{Actor,Program,Item,Function,ImplDecl,Statement,Expr,MatchArm,Pattern,Type,TypeAlias,TypeDecl,Parameter};
 use ucellc_parser::list_patterns;
 use ucellc_parser::type_aliases::{self,builtin_type};
+pub mod bundle;
+pub mod config;
 mod discovery;
 pub mod shell;
 
@@ -67,14 +69,15 @@ struct Module{
  name:String,
  program:Program,
 }
-struct Loader{
+struct Loader<'a>{
  root:Option<PathBuf>,
+ in_memory:Option<&'a BTreeMap<String,String>>,
  visiting:HashSet<String>,
  loaded:HashSet<String>,
  modules:Vec<Module>,
  exported_macros:ucellc_parser::MacroDefinitions,
 }
-impl Loader{
+impl Loader<'_>{
  fn visit(&mut self,module:&str)->Result<()>{
   if self.loaded.contains(module){return Ok(());}
   if self.visiting.contains(module){
@@ -86,6 +89,9 @@ impl Loader{
   let mut target=filename(self.root.as_deref().unwrap_or_else(||Path::new("")),module)?;
   let source = if let Some(source) = standard_module(module) {
    Cow::Borrowed(source)
+  } else if let Some(src) = self.in_memory.and_then(|m| m.get(module)) {
+   target = PathBuf::from(format!("{module}.cer"));
+   Cow::Borrowed(src.as_str())
   } else {
    let root=self.root.as_ref().ok_or_else(||Error(format!(
     "module {module} is not in the bundled standard library; use ucell run-project for project imports"
@@ -140,6 +146,7 @@ impl Loader{
  }
  fn module_exists(&self, candidate: &str) -> Result<bool> {
   if standard_module(candidate).is_some() { return Ok(true); }
+  if self.in_memory.is_some_and(|m| m.contains_key(candidate)) { return Ok(true); }
   let Some(root) = self.root.as_ref() else { return Ok(false); };
   if !valid_module(candidate) { return Ok(false); }
   if filename(root, candidate)?.exists() { return Ok(true); }
@@ -635,15 +642,39 @@ pub fn link_standard_imports(mut program:Program)->Result<Program>{
   return fail("standalone module name shadows a bundled standard module");
  }
  let entry=module.as_deref().unwrap_or("<source>");
- let mut loader=Loader{root:None,visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:ucellc_parser::MacroDefinitions::default()};
+ let mut loader=Loader{root:None,in_memory:None,visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:ucellc_parser::MacroDefinitions::default()};
  loader.add_module(entry,program)?;
  link_modules(&loader.modules,entry,false,Some(entry))
+}
+pub fn load_in_memory_dynamic(modules:&BTreeMap<String,String>,entry:&str)->Result<Program>{
+ load_in_memory_profile(modules,entry,false)
+}
+pub fn load_in_memory_native(modules:&BTreeMap<String,String>,entry:&str)->Result<Program>{
+ load_in_memory_profile(modules,entry,true)
+}
+fn load_in_memory_profile(modules:&BTreeMap<String,String>,entry:&str,native_entry:bool)->Result<Program>{
+ if !valid_module(entry){return fail("invalid root module");}
+ let mut loader=Loader{root:None,in_memory:Some(modules),visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:ucellc_parser::MacroDefinitions::default()};
+ loader.visit(entry)?;
+ let root_module=loader.modules.last().ok_or_else(||Error("empty module project".into()))?;
+ let entry_main=root_module.program.items.iter().find_map(|item|
+  match item{Item::Function(function) if function.name=="main"=>Some(function),_=>None}
+ ).ok_or_else(||Error(format!("entry module {entry} does not define fn main")))?;
+ if entry_main.is_async&&native_entry||!entry_main.type_params.is_empty()||!entry_main.params.is_empty(){
+  return fail("project main must be parameterless and non-generic; native main must be synchronous");
+ }
+ let linked=link_modules(&loader.modules,entry,native_entry,None)?;
+ if native_entry{
+  ucellc_parser::native_entry::validate_main_return(&linked)
+   .map_err(|error|Error(format!("{}: {}",error.code,error.message)))?;
+ }
+ Ok(linked)
 }
 fn load_profile(root:&Path,entry:&str,native_entry:bool)->Result<Program>{
  if !valid_module(entry){return fail("invalid root module");}
  let root=root.canonicalize().map_err(|error|Error(format!("cannot canonicalize project root: {error}")))?;
  if !root.is_dir(){return fail("project root must be a directory");}
- let mut loader=Loader{root:Some(root),visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:ucellc_parser::MacroDefinitions::default()};
+ let mut loader=Loader{root:Some(root),in_memory:None,visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:ucellc_parser::MacroDefinitions::default()};
  loader.visit(entry)?;
  let root_module=loader.modules.last().ok_or_else(||Error("empty module project".into()))?;
  let entry_main=root_module.program.items.iter().find_map(|item|

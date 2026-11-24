@@ -153,6 +153,10 @@ fn main(){
      println!("ucell {}", env!("CARGO_PKG_VERSION"));
      return;
  }
+ if args.first().map(String::as_str)==Some("build")&&args.get(1).is_some_and(|p|p.ends_with(".cer")){
+  if let Err(e)=ucellc::build_cli(&args){eprintln!("{e}");process::exit(1);}
+  return;
+ }
  if args.first().is_some_and(|command|ucell_eval::cli::recognizes(command)){
   process::exit(ucell_eval::cli::run(&args));
  }

@@ -15,9 +15,16 @@ mod node;
 mod publication;
 #[path="publish_cli.rs"]
 mod publish;
+#[path="build_cli.rs"]
+mod build_cli;
 
-pub const USAGE:&str="Direct source execution (no clang):
-  ucell run FILE.cer [--json] [--fuel N] [--timeout-ms N] [--grace-ms N] [-- APP_ARGS...]
+pub const USAGE:&str="Direct source execution & project toolchain:
+  ucell new NAME
+  ucell compile [DIR] [--json]               Way 2: incremental ebin/*.ucm
+  ucell pack [DIR] [--out FILE.ucp] [--json] Way 3: single-file VM package
+  ucell escriptize [DIR] [--out FILE.ucp] [--json] Way 4: executable .ucp
+  ucell build [DIR] [--out FILE] [--json]    Way 1: native AOT executable
+  ucell run FILE.cer|FILE.ucp [--json] [--fuel N] [--timeout-ms N] [--grace-ms N] [-- APP_ARGS...]
   ucell run - [--json]
   ucell eval CODE [--json] [--fuel N] [--timeout-ms N]
   ucell eval --stdin [--program] [--json]
@@ -82,7 +89,7 @@ shell --module-root DIR resolves modules loaded with load(\"app.math\") from DIR
 load() with a module name and reload() check modules before replacement.
 Use help() for session commands, and begin/end to group lines.
 Async calls and Shell submissions have a 30s default deadline; FFI is pending.";
-pub fn recognizes(command:&str)->bool{matches!(command,"run"|"eval"|"run-project"|"serve"|"serve-node"|"shell"|"publish")}
+pub fn recognizes(command:&str)->bool{matches!(command,"run"|"eval"|"run-project"|"serve"|"serve-node"|"shell"|"publish")||build_cli::recognizes(command)}
 pub(crate) fn service_publication_report(result:crate::Result<crate::resident::Publication>){if let Ok(text)=publication::report(result){eprintln!("{text}");}}
 struct Arguments{
  command:String,input:Vec<String>,stdin:bool,program:bool,json:bool,options:Options,
@@ -341,7 +348,10 @@ fn read_source(mut input:impl Read)->std::result::Result<String,String>{
 /// Dispatch a recognized direct-execution command and return its process
 /// status. All diagnostics, including invalid options, use JSON when asked.
 pub fn run(args:&[String])->i32{
- if args.first().is_some_and(|command|command=="publish"){return publish::run(&args[1..]);}
+ if let Some(cmd)=args.first(){
+  if cmd=="publish"{return publish::run(&args[1..]);}
+  if build_cli::recognizes(cmd){return build_cli::run(cmd,&args[1..]);}
+ }
  if args.len()==2&&args[1]=="--help"{println!("{USAGE}");return 0;}
  let json_requested=args.first().is_some_and(|command|matches!(command.as_str(),"serve"|"serve-node"))||args.iter().take_while(|arg|arg.as_str()!="--").any(|arg|arg=="--json");
  let parsed=match arguments(args){
@@ -354,6 +364,8 @@ pub fn run(args:&[String])->i32{
  if parsed.command=="shell"{return shell::run(parsed);}
  let evaluation=if parsed.command=="run-project"{
   crate::evaluate_project_with_runtime(Path::new(&parsed.input[0]),&parsed.input[1],parsed.options,parsed.runtime)
+ }else if parsed.command=="run"&&parsed.input[0]!="-"&&build_cli::is_package_path(Path::new(&parsed.input[0])){
+  crate::evaluate_package_with_runtime(Path::new(&parsed.input[0]),parsed.options,parsed.runtime)
  }else{
   let source=if parsed.stdin||parsed.command=="run"&&parsed.input[0]=="-"{
    read_source(io::stdin().lock())

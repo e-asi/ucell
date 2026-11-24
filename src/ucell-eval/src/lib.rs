@@ -257,6 +257,13 @@ pub fn evaluate_project_with_runtime(root:&std::path::Path,entry_module:&str,opt
   Diagnostic::new("link","E_LINK",error.0)])?;
  dispatch(ast,Mode::Program,options,runtime)
 }
+/// Evaluate a self-contained single-file `.ucp` package (Ways 3 & 4) directly in the VM.
+pub fn evaluate_package_with_runtime(path:&std::path::Path,options:Options,runtime:Runtime)->Result<Execution>{
+ if runtime.async_snippet||runtime.actor.is_some(){return Err(vec![Diagnostic::new("profile","E_UNSUPPORTED","package execution accepts a parameterless main")]);}
+ let (ast,_meta)=ucellc_project::bundle::link_package(path,None).map_err(|error|vec![
+  Diagnostic::new("package","E_PACKAGE",error)])?;
+ dispatch(ast,Mode::Program,options,runtime)
+}
 fn dispatch(ast:Program,mode:Mode,options:Options,runtime:Runtime)->Result<Execution>{
  service_status::validate(&runtime)?;
  if let Some(node)=&runtime.node{node.validate().map_err(|e|vec![Diagnostic::new("arguments","E_NODE_CONFIG",e)])?;}
