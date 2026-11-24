@@ -444,11 +444,40 @@ impl Parser<'_> {
             Kind::Integer(_) | Kind::UnsignedInteger(_) | Kind::Atom(_) | Kind::Symbol("-"))
     }
 
+    fn is_typed_binding_after_colon(tokens: &[Token]) -> bool {
+        // `tokens` starts immediately after `Ident :`.
+        // Distinguish `x: Type = expr` from `mod:func(...)` / `mod:CONST`.
+        if matches!(
+            (tokens.first().map(|t| &t.kind), tokens.get(1).map(|t| &t.kind)),
+            (Some(Kind::Ident(_)), Some(Kind::Symbol("(")))
+        ) {
+            return false;
+        }
+        let mut depth = 0usize;
+        for token in tokens {
+            match token.kind {
+                Kind::Symbol("<" | "(" | "[" | "{") => depth += 1,
+                Kind::Symbol(">") | Kind::Symbol(")" | "]" | "}") => depth = depth.saturating_sub(1),
+                Kind::Symbol(">=") if depth == 1 => return true,
+                Kind::Symbol(">>") => depth = depth.saturating_sub(2),
+                Kind::Symbol("=") if depth == 0 => return true,
+                Kind::Symbol("," | ";" | ".") | Kind::Keyword("end") | Kind::Eof if depth == 0 => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
     pub(super) fn starts_pattern_assignment(&self) -> bool {
-        if let [Token { kind: Kind::Ident(_), .. }, Token { kind: Kind::Symbol("=" | ":"), .. }, ..] =
+        if let [Token { kind: Kind::Ident(_), .. }, Token { kind: Kind::Symbol("="), .. }, ..] =
             &self.tokens[self.pos..]
         {
             return true;
+        }
+        if let [Token { kind: Kind::Ident(_), .. }, Token { kind: Kind::Symbol(":"), .. }, rest @ ..] =
+            &self.tokens[self.pos..]
+        {
+            return Self::is_typed_binding_after_colon(rest);
         }
         if !(self.at("[") || self.at("<<") || self.starts_member_pattern() || self.starts_variant_pattern()
             || self.starts_pattern_literal() || matches!(self.current().kind, Kind::String(_) | Kind::Char(_)))

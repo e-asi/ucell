@@ -880,23 +880,34 @@ impl<'program> Lower<'program>{
        _=>Binary::Remainder
       },expected.clone())
      }
-     "=="|"!="|"<"|"<="|">"|">="=>{
+     "=="|"!="|"=:="|"=/="|"<"|"<="|">"|">="=>{
       if *expected!=ValueShape::Bool{
        return fail("nested comparison must return bool");
       }
       let left_kind=self.infer(left).ok();
       let right_kind=self.infer(right).ok();
+      if matches!(operator.as_str(),"=:="|"=/="){
+       if let (Some(lk),Some(rk))=(&left_kind,&right_kind){
+        if lk!=rk{
+         let _=self.expr(left,lk)?;
+         let _=self.expr(right,rk)?;
+         let dest=self.reg(expected.clone());
+         self.op(Op::Const{dest,value:Value::Bool(operator=="=/=")});
+         return Ok(dest);
+        }
+       }
+      }
       let kind=Self::operand_kind(left,left_kind,right_kind)
        .ok_or_else(||Error("cannot infer nested comparison operands".into()))?;
       if !kind.is_numeric()&&!matches!(kind,ValueShape::Bool|ValueShape::Char|ValueShape::Text|ValueShape::HeapText|ValueShape::Atom){
        return fail("nested comparison operands must be scalar");
       }
-      if !matches!(operator.as_str(),"=="|"!=")&&!kind.is_numeric()&&kind!=ValueShape::Char{
+      if !matches!(operator.as_str(),"=="|"!="|"=:="|"=/=")&&!kind.is_numeric()&&kind!=ValueShape::Char{
        return fail("nested ordered comparison requires numeric operands");
       }
       (match operator.as_str(){
-       "=="=>Binary::NotEqual, // rewritten below as explicit Equal
-       "!="=>Binary::NotEqual,
+       "=="|"=:="=>Binary::NotEqual, // rewritten below as explicit Equal
+       "!="|"=/="=>Binary::NotEqual,
        "<"=>Binary::Less,"<="=>Binary::LessEqual,
        ">"=>Binary::Greater,_=>Binary::GreaterEqual,
       },kind)
@@ -906,7 +917,7 @@ impl<'program> Lower<'program>{
     let lhs=self.expr(left,&operand_kind)?;
     let rhs=self.expr(right,&operand_kind)?;
     let dest=self.reg(expected.clone());
-    if operator=="=="{
+    if matches!(operator.as_str(),"=="|"=:="){
      self.op(Op::Equal{dest,left:lhs,right:rhs});
     }else{
      self.op(Op::Binary{dest,op:opcode,left:lhs,right:rhs});
@@ -1216,7 +1227,7 @@ impl<'program> Lower<'program>{
     _=>fail("cannot infer nested unary expression"),
    },
    Expr::Binary{operator,left,right}=>match operator.as_str(){
-    "=="|"!="|"<"|"<="|">"|">="|"&&"|"||"=>
+    "=="|"!="|"=:="|"=/="|"<"|"<="|">"|">="|"&&"|"||"=>
      Ok(ValueShape::Bool),
     "+" if matches!(self.infer(left),Ok(ValueShape::Text|ValueShape::HeapText))=>self.infer(left),
     "+"|"-"|"*"|"/"|"%"|"band"|"bor"|"bxor"|"bsl"|"bsr"=>self.numeric_kind(left,right),

@@ -1179,6 +1179,13 @@ impl Context<'_>{
       }
       Ty::Bool
      }
+     "=:="|"=/="=>{
+      if left_ty==right_ty&&(self.types.contains_aggregate(&left_ty)||self.types.contains_aggregate(&right_ty)){
+       self.diagnostics.push(err("UnsupportedAggregateEquality",
+        "aggregate equality is not supported in the inline Copy profile"));
+      }
+      Ty::Bool
+     }
      "<"|"<="|">"|">="=>{
       if !(left_ty==Ty::Char&&right_ty==Ty::Char)&&numeric_pair(&left_ty,&right_ty,left,right).is_none(){
        self.diagnostics.push(err("TypeMismatch","ordering expects matching numeric types"));

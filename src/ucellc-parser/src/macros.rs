@@ -25,6 +25,31 @@ impl MacroDefinitions {
     pub fn source_bytes(&self) -> usize {
         self.0.values().map(|definition| definition.source_bytes).sum()
     }
+
+    pub fn mark_exported(&mut self, name: &str, arity: Option<usize>) -> bool {
+        let key = (name.to_owned(), arity);
+        let Some(existing) = self.0.get(&key) else { return false; };
+        let updated = Arc::new(Definition {
+            label: existing.label.clone(),
+            parameters: existing.parameters.clone(),
+            body: existing.body.clone(),
+            source_bytes: existing.source_bytes,
+            exported: true,
+        });
+        self.0.insert(key, updated);
+        true
+    }
+
+    pub fn mark_all_exported(&mut self) {
+        let keys: Vec<_> = self.0.keys().cloned().collect();
+        for (name, arity) in keys {
+            self.mark_exported(&name, arity);
+        }
+    }
+
+    pub fn is_exported(&self, name: &str, arity: Option<usize>) -> bool {
+        self.0.get(&(name.to_owned(), arity)).is_some_and(|d| d.exported)
+    }
 }
 
 #[derive(Debug)]
@@ -33,6 +58,7 @@ struct Definition {
     parameters: Vec<String>,
     body: Vec<Lexeme>,
     source_bytes: usize,
+    exported: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -91,7 +117,7 @@ pub(super) fn definition_name(tokens: &[Token]) -> Option<&str> {
 }
 
 pub(super) fn builtin(name: &str) -> bool {
-    matches!(name, "LINE" | "FUNC_NAME" | "FUNC_ARITY" | "MODULE" | "MODULE_STRING" | "FILE")
+    matches!(name, "LINE" | "FUNC_NAME" | "FUNC_ARITY" | "MODULE" | "MODULE_STRING" | "FILE" | "CASE" | "IF")
 }
 
 fn symbol(kind: &Kind, expected: &str) -> bool {
@@ -243,7 +269,7 @@ impl Parser<'_> {
             return Err(span_error(start..end, "too many macro definitions"));
         }
         self.macros.definitions.0.insert(key, Arc::new(Definition {
-            label, parameters, body, source_bytes: end - start,
+            label, parameters, body, source_bytes: end - start, exported: false,
         }));
         Ok(())
     }
@@ -273,6 +299,100 @@ impl Parser<'_> {
         }
     }
 
+    fn expand_tokens(&mut self, call: Range<usize>, mut expanded: Vec<Lexeme>, bytes: usize) -> Result<Expr, Diagnostic> {
+        let remaining = MAX_TOKENS - self.macros.expanded_tokens;
+        let remaining_bytes = MAX_EXPANSION_BYTES - self.macros.expanded_bytes;
+        if expanded.len() > remaining { return Err(span_error(call, "macro expansion exceeds token limit")); }
+        if bytes > remaining_bytes { return Err(span_error(call, "macro expansion exceeds byte limit")); }
+        self.macros.expanded_tokens += expanded.len();
+        self.macros.expanded_bytes += bytes;
+        expanded.push(Lexeme {
+            token: Token { kind: Kind::Eof, span: call }, spelling: "".into(), closes_type: false, opens_return_block: false,
+        });
+        let (tokens, spellings) = expanded.into_iter().map(|lexeme| (lexeme.token, lexeme.spelling)).unzip();
+        let previous_tokens = std::mem::replace(&mut self.tokens, tokens);
+        let previous_pos = std::mem::replace(&mut self.pos, 0);
+        let previous_spellings = self.macros.spellings.replace(spellings);
+        self.macros.depth += 1;
+        let result = self.expression(0).and_then(|value| {
+            if self.eof() { Ok(value) } else { self.fail("macro body must expand to one expression") }
+        });
+        self.macros.depth -= 1;
+        self.macros.spellings = previous_spellings;
+        self.pos = previous_pos;
+        self.tokens = previous_tokens;
+        result
+    }
+
+    fn builtin_call_macro(
+        &mut self,
+        name: &str,
+        arity: Option<usize>,
+        arguments: &[Vec<Lexeme>],
+        call: Range<usize>,
+    ) -> Result<Expr, Diagnostic> {
+        if self.macros.depth == MAX_DEPTH {
+            return Err(span_error(call, format!("macro expansion of ?{name} exceeds {MAX_DEPTH} nested calls")));
+        }
+        let generated = |kind, spelling: &str| Lexeme {
+            token: Token { kind, span: call.clone() },
+            spelling: spelling.into(),
+            closes_type: false,
+            opens_return_block: false,
+        };
+        let push_expr = |out: &mut Vec<Lexeme>, arg: &[Lexeme]| {
+            out.push(generated(Kind::Symbol("("), ""));
+            out.extend(arg.iter().cloned());
+            out.push(generated(Kind::Symbol(")"), ""));
+        };
+        let mut expanded = Vec::new();
+        match (name, arity) {
+            ("CASE", Some(3)) => {
+                // case (Cond) of true -> (Then); _ -> (That) end
+                expanded.push(generated(Kind::Keyword("case"), "case"));
+                push_expr(&mut expanded, &arguments[0]);
+                expanded.push(generated(Kind::Keyword("of"), "of"));
+                expanded.push(generated(Kind::Ident("true".into()), "true"));
+                expanded.push(generated(Kind::Symbol("->"), "->"));
+                push_expr(&mut expanded, &arguments[1]);
+                expanded.push(generated(Kind::Symbol(";"), ";"));
+                expanded.push(generated(Kind::Ident("_".into()), "_"));
+                expanded.push(generated(Kind::Symbol("->"), "->"));
+                push_expr(&mut expanded, &arguments[2]);
+                expanded.push(generated(Kind::Keyword("end"), "end"));
+            }
+            ("CASE", Some(5)) => {
+                // case (Expr) of Expect -> (Then); ExprRet -> (That) end
+                expanded.push(generated(Kind::Keyword("case"), "case"));
+                push_expr(&mut expanded, &arguments[0]);
+                expanded.push(generated(Kind::Keyword("of"), "of"));
+                expanded.extend(arguments[1].iter().cloned());
+                expanded.push(generated(Kind::Symbol("->"), "->"));
+                push_expr(&mut expanded, &arguments[2]);
+                expanded.push(generated(Kind::Symbol(";"), ";"));
+                expanded.extend(arguments[3].iter().cloned());
+                expanded.push(generated(Kind::Symbol("->"), "->"));
+                push_expr(&mut expanded, &arguments[4]);
+                expanded.push(generated(Kind::Keyword("end"), "end"));
+            }
+            ("CASE", _) => {
+                return Err(span_error(call, "system macro ?CASE requires 3 or 5 arguments"));
+            }
+            ("IF", Some(2)) => {
+                // (IfTrue) andalso (DoThat)
+                push_expr(&mut expanded, &arguments[0]);
+                expanded.push(generated(Kind::Keyword("andalso"), "andalso"));
+                push_expr(&mut expanded, &arguments[1]);
+            }
+            ("IF", _) => {
+                return Err(span_error(call, "system macro ?IF requires 2 arguments"));
+            }
+            _ => unreachable!("handled by system_macro"),
+        }
+        let bytes = expanded.iter().map(|token| token.spelling.len()).sum();
+        self.expand_tokens(call, expanded, bytes)
+    }
+
     pub(super) fn macro_expression(&mut self) -> Result<Expr, Diagnostic> {
         let call = self.current().span.clone();
         if self.eat("??") {
@@ -293,6 +413,9 @@ impl Parser<'_> {
             Some(arguments.len())
         } else { None };
         if builtin(&name) {
+            if matches!(name.as_str(), "CASE" | "IF") {
+                return self.builtin_call_macro(&name, arity, &arguments, call);
+            }
             if arity.is_some() { return Err(span_error(call, format!("system macro ?{name} takes no parentheses"))); }
             return self.system_macro(&name, &call);
         }
@@ -352,24 +475,7 @@ impl Parser<'_> {
             bytes += expanded[previous_len..].iter().map(|token| token.spelling.len()).sum::<usize>();
             if bytes > remaining_bytes { return Err(span_error(call, "macro expansion exceeds byte limit")); }
         }
-        self.macros.expanded_tokens += expanded.len();
-        self.macros.expanded_bytes += bytes;
-        expanded.push(Lexeme {
-            token: Token { kind: Kind::Eof, span: call }, spelling: "".into(), closes_type: false, opens_return_block: false,
-        });
-        let (tokens, spellings) = expanded.into_iter().map(|lexeme| (lexeme.token, lexeme.spelling)).unzip();
-        let previous_tokens = std::mem::replace(&mut self.tokens, tokens);
-        let previous_pos = std::mem::replace(&mut self.pos, 0);
-        let previous_spellings = self.macros.spellings.replace(spellings);
-        self.macros.depth += 1;
-        let result = self.expression(0).and_then(|value| {
-            if self.eof() { Ok(value) } else { self.fail("macro body must expand to one expression") }
-        });
-        self.macros.depth -= 1;
-        self.macros.spellings = previous_spellings;
-        self.pos = previous_pos;
-        self.tokens = previous_tokens;
-        result
+        self.expand_tokens(call, expanded, bytes)
     }
 
     pub(super) fn synthetic_macro_group(&self) -> bool {
@@ -381,5 +487,40 @@ impl Parser<'_> {
         if self.macros.depth == 0 { return offset.to_string(); }
         self.macros.temporary += 1;
         format!("{offset}_macro_{}", self.macros.temporary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{parse_source, MacroDefinitions, SourceContext};
+
+    fn parse_snippet(source: &str) -> Result<super::super::Program, Vec<super::super::Diagnostic>> {
+        let context = SourceContext { file: "test.cer", synthetic_prefix_bytes: 0, snippet: false };
+        parse_source(source, context, &[], &MacroDefinitions::default()).map(|(p, _)| p)
+    }
+
+    #[test]
+    fn builtin_case_and_if_macros_expand_and_validate_arity() {
+        let source = r#"
+-ifdef(CASE).
+-ifdef(IF).
+main(flag: bool, opt: Option<i64>): i64 ->
+    a = ?CASE(flag, 10, 20),
+    b = ?CASE(opt, Some(v), v + 1, _, 0),
+    ok = ?IF(flag, a > 0),
+    ?CASE(ok, a + b, b).
+-endif.
+-endif.
+"#;
+        let program = parse_snippet(source).expect("builtin ?CASE and ?IF macros should parse");
+        assert_eq!(program.items.len(), 1);
+
+        let bad_case = "main(): i64 -> ?CASE(true, 1).";
+        let err = parse_snippet(bad_case).expect_err("?CASE/2 must fail");
+        assert!(err.iter().any(|d| d.message.contains("?CASE requires 3 or 5 arguments")));
+
+        let bad_if = "main(): bool -> ?IF(true).";
+        let err = parse_snippet(bad_if).expect_err("?IF/1 must fail");
+        assert!(err.iter().any(|d| d.message.contains("?IF requires 2 arguments")));
     }
 }

@@ -12,6 +12,8 @@ pub mod narrow;
 pub mod native_entry;
 pub mod float;
 pub mod wide;
+mod exports;
+mod syntax_sugar;
 pub use ucellc_lexer::MAX_ATOM_BYTES;
 pub const TUPLE_TYPE: &str = "__ucell_tuple";
 pub const TUPLE_BINDING_PREFIX: &str = "__ucell_tuple_binding_";
@@ -860,8 +862,15 @@ impl Parser<'_>{
   if self.eat("for"){
    let name=self.binding_name()?;
    self.expect("in")?;
-   let iterable=self.expression_context(0,true)?;let body=self.block()?;
-   return Ok(Statement::For{name,iterable,body});
+   let start=self.expression_context(0,true)?;
+   let inclusive=if self.eat("..="){Some(true)}else if self.eat(".."){Some(false)}else{None};
+   if let Some(inclusive)=inclusive{
+    let end=self.expression_context(0,true)?;
+    let body=self.block()?;
+    return Ok(self.desugar_range_for(name,start,end,inclusive,body));
+   }
+   let body=self.block()?;
+   return Ok(Statement::For{name,iterable:start,body});
   }
   if self.eat("break"){self.expect(";")?;return Ok(Statement::Break);}
   if self.eat("continue"){self.expect(";")?;return Ok(Statement::Continue);}
@@ -895,6 +904,16 @@ impl Parser<'_>{
   let first=self.expression(0)?;
   if self.eat("||"){
    return Ok(Expr::Comprehension{output:ComprehensionOutput::List(Box::new(first)),qualifiers:self.qualifiers("]")?});
+  }
+  if self.eat(";"){
+   let count=match self.current().kind{
+    Kind::Integer(n) if n>=0&&n<=32=>{self.advance();n as usize}
+    Kind::UnsignedInteger(n) if n<=32=>{self.advance();n as usize}
+    Kind::Integer(_)|Kind::UnsignedInteger(_)=>{return self.fail("repeat array length must be between 0 and 32");}
+    _=>{return self.fail("expected constant integer repeat count after ';'");}
+   };
+   self.expect("]")?;
+   return Ok(Expr::Array(vec![first;count]));
   }
   let mut values=vec![first];
   while self.eat(",")&&!self.at("]"){
@@ -997,7 +1016,7 @@ impl Parser<'_>{
     Kind::UnsignedInteger(value)=>Expr::UnsignedInteger(value),
     Kind::WideInteger(value)=>Expr::WideInteger(value),
     Kind::Float(value)=>Expr::Float(value),
-    Kind::String(value)=>Expr::String(value),
+    Kind::String(value)=>self.string_expression(value,token.span)?,
     Kind::Atom(value)=>Expr::Atom(value),
     Kind::Char(value)=>Expr::Char(value),
     Kind::Ident(name) if name=="true"=>Expr::Boolean(true),
@@ -1005,6 +1024,28 @@ impl Parser<'_>{
     Kind::Ident(name) if matches!(name.as_str(),"break"|"continue"|"for"|"in")=>
      return Err(Diagnostic{span:token.span,message:"reserved loop control keyword is not an identifier".into()}),
     Kind::Ident(mut name)=>{
+     // Erlang-style cross-module call / constant: `mod:func(...)` or `mod:CONST`.
+     // Built-in collection modules (`vec:`, `map:`, `str:`, `binary:`) map directly
+     // to their canonical runtime builtins so they work in single-file, JIT and AOT.
+     if self.at(":")&&matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Ident(_))){
+      self.advance();
+      let member=self.name()?;
+      let builtin_alias=match (name.as_str(), member.as_str()) {
+       ("vec", "len") | ("map", "len") | ("binary", "len") => Some("len".to_owned()),
+       ("vec", "new" | "from" | "push" | "pop") => Some(format!("vec_{member}")),
+       ("map", "new" | "get" | "put" | "has" | "remove") => Some(format!("map_{member}")),
+       ("str", "len" | "eq" | "concat" | "slice" | "clone" | "push" | "insert" |
+        "remove_range" | "replace_range" | "truncate" | "clear" |
+        "contains" | "starts_with" | "ends_with" | "find" | "is_empty") => Some(format!("str_{member}")),
+       ("binary", "new" | "push") => Some(format!("binary_{member}")),
+       _ => None,
+      };
+      if let Some(target)=builtin_alias{
+       Expr::Variable(target)
+      }else{
+       Expr::Field{base:Box::new(Expr::Variable(name)),name:member}
+      }
+     }else{
      let mut specialization=None;
      while self.eat("::"){
       if self.eat("<"){
@@ -1021,7 +1062,7 @@ if !self.eat(","){break;}}
      if self.at("{")&&
         (next_state&&matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol("}")))||
          matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Ident(_)))&&
-         matches!(self.tokens.get(self.pos+2).map(|t|&t.kind),Some(Kind::Symbol(":")))&&
+         matches!(self.tokens.get(self.pos+2).map(|t|&t.kind),Some(Kind::Symbol(":" | "," | "}")))&&
          !(followed_by_block&&self.brace_starts_typed_binding())){
       self.advance();
       let mut fields=Vec::new();let mut seen=HashSet::new();
@@ -1031,8 +1072,12 @@ if !self.eat(","){break;}}
        if !seen.insert(field.clone()){
         return self.fail(format!("duplicate record literal field: {field}"));
        }
-       self.expect(":")?;
-       fields.push((field,self.expression(0)?));
+       let value=if self.eat(":"){
+        self.expression(0)?
+       }else{
+        Expr::Variable(field.clone())
+       };
+       fields.push((field,value));
        if !self.eat(","){break;}
       }
       self.expect("}")?;
@@ -1044,6 +1089,7 @@ if !self.eat(","){break;}}
        Expr::Call{callee:Box::new(Expr::Variable(constant.name.clone())),arguments:vec![]}
       }else{Expr::Variable(name)};
       if let Some(ty)=specialization{Expr::Typed{ty,expression:Box::new(value)}}else{value}
+     }
      }
     },
     _=>return Err(Diagnostic{span:token.span,message:"expected expression".into()}),
@@ -1134,7 +1180,7 @@ if !self.eat(","){break;}}
     Kind::Symbol(op)=>match *op{
      "="|"+="|"-="|"*="|"/="|"%="=>(1,1,*op),
      "??"=>(2,2,*op),
-     "=="|"!="=>(6,7,*op),
+     "=="|"!="|"=:="| "=/="=>(6,7,*op),
      "<"|"<="|">"|">="=>(8,9,*op),
      "|>"=>(10,11,*op),
      "+"|"-"=>(12,13,*op),
@@ -1174,18 +1220,27 @@ if !self.eat(","){break;}}
  fn program(&mut self)->Result<Program,Vec<Diagnostic>>{
   let module=if self.eat("module"){
    let mut name=match self.name(){Ok(name)=>name,Err(e)=>return Err(vec![e])};
-   while self.eat("."){
-    let segment=match self.name(){Ok(n)=>n,Err(e)=>return Err(vec![e])};
-    name.push('.');name.push_str(&segment);
+   if self.is_dotted_module_with_semicolon(){
+    while self.eat("."){
+     let segment=match self.name(){Ok(n)=>n,Err(e)=>return Err(vec![e])};
+     name.push('.');name.push_str(&segment);
+    }
+    if let Err(e)=self.expect(";"){return Err(vec![e]);}
+   }else if !self.eat(".")&&!self.eat(";"){
+    return Err(vec![Diagnostic{span:self.current().span.clone(),message:"expected '.' after module name".into()}]);
    }
-   if let Err(e)=self.expect(";"){return Err(vec![e]);}
    Some(name)
   }else{None};
   self.macros.module=module.clone();
   let mut imports=Vec::new();
+  let mut export_spec=exports::ExportSpec::default();
   loop{
    if starts_definition(&self.tokens[self.pos..]){
     if let Err(error)=self.macro_definition(){return Err(vec![error]);}
+    continue;
+   }
+   if self.starts_export_directive(){
+    if let Err(error)=self.parse_export_directive(&mut export_spec){return Err(vec![error]);}
     continue;
    }
    if !self.eat("import"){break;}
@@ -1219,6 +1274,10 @@ if !self.eat(","){break;}}
    let start=self.pos;
    if starts_definition(&self.tokens[self.pos..]){
     if let Err(error)=self.macro_definition(){return Err(vec![error]);}
+    continue;
+   }
+   if self.starts_export_directive(){
+    if let Err(error)=self.parse_export_directive(&mut export_spec){return Err(vec![error]);}
     continue;
    }
    let result=(||{
@@ -1312,6 +1371,7 @@ if !self.eat(","){break;}}
     }
    }
   }
+  self.apply_exports(&export_spec,&mut items,&mut types);
   for function in std::mem::take(&mut self.lifted){
    if item_names.insert(function.name.clone()){items.push(Item::Function(function));}
    else if !items.iter().any(|i|matches!(i,Item::Function(existing)if *existing==function)){
@@ -1535,7 +1595,7 @@ mod tests{
  #[test]
  fn array_syntax_rejects_repeat_inclusive_ranges_and_empty_indices(){
   for source in [
-   "fn main(){values=[1;3];}","fn main(){value=a[];}",
+   "fn main(){value=a[];}",
    "fn main(){value=a[1,2];}","fn main(){value=a[..=2];}",
    "fn main(){value=a[1..=2];}","fn main(){value=a[1..2..3];}",
    "fn main(){values=[1,,2];}","fn main(input:[i64;]){}",
@@ -1644,7 +1704,6 @@ mod tests{
    "enum Choice{}",
    "struct Point{x:i64=1}",
    "enum Choice{Value(i64,bool)}",
-   "fn main(){x:i64=1;p=Point{x};}",
    "fn main(){p=Point{};}",
    "fn main(){case value of Choice::Value(left,right) -> begin end end}",
    "async struct Point{x:i64}",

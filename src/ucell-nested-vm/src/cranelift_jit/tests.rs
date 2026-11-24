@@ -882,3 +882,51 @@ fn bench_owned_async_tier0_vs_tier1_throughput() {
         t1_rps / t0_rps
     );
 }
+
+#[test]
+fn m1_m2_erlang_syntax_matches_mir_and_cranelift_jit() {
+    let program = build_program(
+        r#"
+        module demo.
+        export [calc/1, greet/1, strict_checks/1].
+
+        struct Pair { x: i64, y: i64 }
+
+        calc(n: i64): i64 ->
+            arr: [i64; 4] = [7; 4],
+            sum = 0,
+            for i in 0..n begin
+                if i == 2 -> continue; end
+                sum += i;
+            end,
+            inc = 0,
+            for j in 1..=3 begin
+                inc += j;
+            end,
+            x = arr[0] + sum,
+            y = inc,
+            p = Pair { x, y },
+            v: Vec<i64> = vec:new(),
+            vec:push(v, p.x),
+            vec:push(v, p.y),
+            picked = ?CASE(p.x > 0, v[0] + v[1], 0),
+            opt: Option<i64> = Some(5),
+            bonus = ?CASE(opt, Some(val), val, _, 0),
+            ok = ?IF(n > 0, picked > 0),
+            ?CASE(ok, picked + bonus, 0).
+
+        greet(name: String): String ->
+            "hi ${name}!".
+
+        strict_checks(n: i64): bool ->
+            same = n =:= 42,
+            diff_type_eq = n =:= "42",
+            diff_type_ne = n =/= "42",
+            same andalso (not diff_type_eq) andalso diff_type_ne.
+        "#,
+    );
+    assert_matches_mir(&program, "calc", &[Value::I64(5)]);
+    assert_matches_mir(&program, "greet", &[Value::Text("ucell".into())]);
+    assert_matches_mir(&program, "strict_checks", &[Value::I64(42)]);
+    assert_matches_mir(&program, "strict_checks", &[Value::I64(7)]);
+}

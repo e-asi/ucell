@@ -18,6 +18,7 @@ use std::path::{Path,PathBuf};
 use ucellc_parser::{Actor,Program,Item,Function,ImplDecl,Statement,Expr,MatchArm,Pattern,Type,TypeAlias,TypeDecl,Parameter};
 use ucellc_parser::list_patterns;
 use ucellc_parser::type_aliases::{self,builtin_type};
+mod discovery;
 pub mod shell;
 
 use list_patterns::MODULE as LIST_MODULE;
@@ -25,13 +26,13 @@ const LIST_TAIL_HELPER: &str = "read_pattern_tail";
 
 fn standard_module(name: &str) -> Option<&'static str> {
     Some(match name {
-        "std.bigint" => include_str!("../../../stdlib/std/bigint.cer"),
-        "std.decimal" => include_str!("../../../stdlib/std/decimal.cer"),
-        LIST_MODULE => include_str!("../../../stdlib/std/list.cer"),
-        "std.queue" => include_str!("../../../stdlib/std/queue.cer"),
-        "std.set" => include_str!("../../../stdlib/std/set.cer"),
-        "std.stack" => include_str!("../../../stdlib/std/stack.cer"),
-        "std.tree" => include_str!("../../../stdlib/std/tree.cer"),
+        "std.bigint" | "std_bigint" => include_str!("../../../stdlib/std/bigint.cer"),
+        "std.decimal" | "std_decimal" => include_str!("../../../stdlib/std/decimal.cer"),
+        LIST_MODULE | "std_list" => include_str!("../../../stdlib/std/list.cer"),
+        "std.queue" | "std_queue" => include_str!("../../../stdlib/std/queue.cer"),
+        "std.set" | "std_set" => include_str!("../../../stdlib/std/set.cer"),
+        "std.stack" | "std_stack" => include_str!("../../../stdlib/std/stack.cer"),
+        "std.tree" | "std_tree" => include_str!("../../../stdlib/std/tree.cer"),
         _ => return None,
     })
 }
@@ -80,13 +81,18 @@ impl Loader{
   if self.loaded.len()+self.visiting.len()>=MAX_MODULES{
    return fail("multi-file project module count exceeds 64");
   }
-  let target=filename(self.root.as_deref().unwrap_or_else(||Path::new("")),module)?;
+  let mut target=filename(self.root.as_deref().unwrap_or_else(||Path::new("")),module)?;
   let source = if let Some(source) = standard_module(module) {
    Cow::Borrowed(source)
   } else {
    let root=self.root.as_ref().ok_or_else(||Error(format!(
     "module {module} is not in the bundled standard library; use ucell run-project for project imports"
    )))?;
+   if !target.exists() && !module.contains('.') {
+    if let Some(found) = discovery::find_flat_module_file(root, module).map_err(Error)? {
+     target = found;
+    }
+   }
    let metadata=fs::symlink_metadata(&target).map_err(|e|
     Error(format!("cannot stat module {module}: {e}"))
    )?;
@@ -112,16 +118,33 @@ impl Loader{
     format!("{module}:{}..{}: {}",e.span.start,e.span.end,e.message)
    ).collect::<Vec<_>>().join("\n"))
   )?;
-  if parsed.module.as_deref()!=Some(module){
-   return fail(format!(
-    "module declaration does not match path: expected {module}, found {:?}",
-    parsed.module
-   ));
+  if let Some(declared) = parsed.module.as_deref() {
+   if declared != module && standard_module(module).is_none() {
+    return fail(format!(
+     "module declaration does not match path: expected {module}, found {:?}",
+     parsed.module
+    ));
+   }
   }
   self.add_module(module,parsed)
  }
- fn add_module(&mut self,module:&str,parsed:Program)->Result<()>{
+ fn module_exists(&self, candidate: &str) -> Result<bool> {
+  if standard_module(candidate).is_some() { return Ok(true); }
+  let Some(root) = self.root.as_ref() else { return Ok(false); };
+  if !valid_module(candidate) { return Ok(false); }
+  if filename(root, candidate)?.exists() { return Ok(true); }
+  if !candidate.contains('.') {
+   return Ok(discovery::find_flat_module_file(root, candidate).map_err(Error)?.is_some());
+  }
+  Ok(false)
+ }
+ fn add_module(&mut self,module:&str,mut parsed:Program)->Result<()>{
   self.visiting.insert(module.into());
+  for candidate in discovery::referenced_modules(&parsed) {
+   if candidate != module && !parsed.imports.contains(&candidate) && self.module_exists(&candidate)? {
+    parsed.imports.push(candidate);
+   }
+  }
   for dependency in &parsed.imports{
    if dependency==module{return fail("module cannot import itself");}
    self.visit(dependency)?;
@@ -1056,6 +1079,36 @@ mod tests{
   assert!(load(&root,"app.main").is_err());
   write(&root,"app.main","module app.main; fn main()->i64{return app.other.run();}");
   assert!(load(&root,"app.main").is_err());
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn flat_erlang_style_modules_colon_calls_and_exports_work(){
+  let root=folder();
+  let math_dir=root.join("sub").join("math");
+  fs::create_dir_all(&math_dir).unwrap();
+  fs::write(math_dir.join("math.cer"), r#"
+export [twice/1, Point].
+struct Point { x: i64, y: i64 }
+twice(n: i64): i64 -> helper(n) + n.
+helper(n: i64): i64 -> n.
+"#).unwrap();
+  fs::write(root.join("main.cer"), r#"
+module main.
+main(): i64 ->
+    p: math::Point = math::Point { x: 10, y: 11 },
+    math:twice(p.x + p.y).
+"#).unwrap();
+  let linked=load(&root,"main").expect("flat module without import should link");
+  let ir=ucellc_llvm::emit_ir(&linked).unwrap();
+  assert!(ir.contains("call i64 @ucell___ucell_mod_4_math__twice"));
+
+  // Calling an unexported function must fail closed.
+  fs::write(root.join("main.cer"), r#"
+module main.
+main(): i64 -> math:helper(21).
+"#).unwrap();
+  let err=load(&root,"main").expect_err("private function call must fail");
+  assert!(err.0.contains("private function math.helper"), "unexpected error: {}", err.0);
   fs::remove_dir_all(root).unwrap();
  }
 }

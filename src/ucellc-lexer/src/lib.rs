@@ -196,6 +196,7 @@ pub fn tokenize(input:&str)->Result<Vec<Token>,Vec<LexError>>{
       'n'=>value.push('\n'),'r'=>value.push('\r'),'t'=>value.push('\t'),
       '"'=>value.push('"'),'\\'=>value.push('\\'),'0'=>value.push('\0'),
       '\'' if single_quoted=>value.push('\''),
+      '$' if !single_quoted=>value.push('$'),
       'x'|'u' if !single_quoted=>match string_escape(input,&mut pos,escaped){
        Ok(ch)=>value.push(ch),
        Err(message)=>errors.push(LexError{span:char_start..pos,message:message.into()}),
@@ -217,7 +218,7 @@ pub fn tokenize(input:&str)->Result<Vec<Token>,Vec<LexError>>{
    }else{Kind::String(value)}
   }else{
    let mut symbol=None;
-   for op in ["->","<-",":=","<<",">>","=>","==","!=","<=",">=","||","|>","+=","-=","*=","/=","%=","::","..","??"]{
+   for op in ["=:=","=/=","..=","->","<-",":=","<<",">>","=>","==","!=","<=",">=","||","|>","**","+=","-=","*=","/=","%=","::","..","??"]{
     if input[start..].starts_with(op){symbol=Some(op);pos+=op.len();break;}
    }
    if symbol.is_none(){

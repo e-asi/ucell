@@ -593,7 +593,7 @@ impl State{
     _=>None
    },
    Expr::Binary{operator,left,right}=>match operator.as_str(){
-    "=="|"!="|"<"|"<="|">"|">="|"&&"|"||"=>Some("bool".into()),
+    "=="|"!="|"=:="|"=/="|"<"|"<="|">"|">="|"&&"|"||"=>Some("bool".into()),
     "="|"+="|"-="|"*="|"/="|"%="=>self.infer(left,locals),
     "band"|"bor"|"bxor"|"bsl"|"bsr"=>{
      let lhs=self.infer(left,locals);let rhs=self.infer(right,locals);
@@ -966,7 +966,7 @@ impl State{
       right:Box::new(self.expr(right,locals,destination.as_deref())?),
      });
     }
-    if matches!(operator.as_str(),"=="|"!="){
+    if matches!(operator.as_str(),"=="|"!="|"=:="|"=/="){
      let lhs=self.infer(left,locals).and_then(|name|owned_comparison_type(&name));
      let rhs=self.infer(right,locals).and_then(|name|owned_comparison_type(&name));
      if let (Some(lhs),Some(rhs))=(lhs,rhs){
@@ -977,7 +977,7 @@ impl State{
         callee:Box::new(Expr::Variable(list_patterns::MATCH_EQUAL.into())),
         arguments:vec![left,right],
        })};
-       return Ok(if operator=="!="{
+       return Ok(if matches!(operator.as_str(),"!="|"=/="){
         Expr::Unary{operator:"!".into(),operand:Box::new(comparison)}
        }else{comparison});
       }
