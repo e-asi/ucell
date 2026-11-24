@@ -602,10 +602,19 @@ pub(super) fn decode_value(shape: &ValueShape, slots: &[u64]) -> Option<(Value, 
     }
 }
 
+fn is_unhandled_intrinsic(name: &str) -> bool {
+    ucellc_mir::heap_codec::is_builtin(name)
+        || ucellc_parser::value_builtins::ValueBuiltin::from_name(name).is_some()
+}
+
 /// Check whether a single function's own types and instructions are Tier-1
 /// eligible (ignoring callee eligibility, which is resolved by fixpoint).
 fn function_locally_eligible(func: &Function) -> Option<Vec<String>> {
-    if func.recoverable || !func.captures.is_empty() || func.blocks.is_empty() {
+    if func.recoverable
+        || !func.captures.is_empty()
+        || func.blocks.is_empty()
+        || is_unhandled_intrinsic(&func.name)
+    {
         return None;
     }
     let mut param_slots = 0usize;
@@ -850,9 +859,15 @@ fn check_block(func: &Function, block: &BasicBlock, callees: &mut Vec<String>) -
                 }
             }
             Op::Call { name, .. } => {
+                if is_unhandled_intrinsic(name) {
+                    return None;
+                }
                 callees.push(name.clone());
             }
             Op::CallUnit { name, .. } => {
+                if is_unhandled_intrinsic(name) {
+                    return None;
+                }
                 if print_builtin_kind(name).is_none() {
                     callees.push(name.clone());
                 }
