@@ -6,6 +6,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     types, AbiParam, Block, FuncRef, InstBuilder, MemFlags, Signature, Value as ClifVal,
 };
+use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::JITModule;
@@ -16,7 +17,7 @@ use ucellc_mir::vector_liveness::VectorPlan;
 use super::heap_cells::{classify_heap_intrinsic, HeapIntrinsic};
 use super::ops::{lower_op, pack_slot_to_i64, unpack_slot_from_i64};
 use super::{
-    print_builtin_kind, ShapeLayout, FAULT_DEPTH, FAULT_TRAP, OFF_ARG_SLOTS, OFF_DEPTH, OFF_FAULT,
+    print_builtin_kind, ShapeLayout, FAULT_DEPTH, FAULT_TRAP, OFF_ARG_SLOTS, OFF_FAULT,
     OFF_MAX_DEPTH, OFF_PEAK_DEPTH, OFF_RET_SLOTS, OFF_SLICE_FUEL, OFF_VEC_TMP,
 };
 
@@ -79,6 +80,7 @@ pub(super) struct RuntimeHelperIds {
     pub heap_unpack: FuncId,
 }
 
+#[allow(dead_code)]
 pub(super) struct RuntimeHelperRefs {
     pub safepoint: FuncRef,
     pub frem_f32: FuncRef,
@@ -488,19 +490,31 @@ impl RuntimeHelperIds {
     }
 }
 
+fn uses_fast_single_ret(func: &Function) -> bool {
+    func.signature
+        .result
+        .as_ref()
+        .and_then(ShapeLayout::of)
+        .is_some_and(|l| l.slots.len() == 1 && l.slots[0] == types::I64)
+}
+
 pub(super) fn internal_signature(module: &JITModule, func: &Function) -> Result<Signature, String> {
-    let mut sig = module.make_signature();
+    let mut sig = Signature::new(CallConv::Fast);
+    // (ctx_ptr, current_depth, arg_slots...)
     sig.params.push(AbiParam::new(module.target_config().pointer_type()));
+    sig.params.push(AbiParam::new(types::I64));
     for p in &func.signature.parameters {
         let layout = ShapeLayout::of(p).ok_or("unsupported parameter shape")?;
         for ty in layout.slots {
             sig.params.push(AbiParam::new(ty));
         }
     }
-    // Single scalar status return (`0` = ok, non-zero = FAULT_*); value results
-    // are written directly into `ctx.ret_slots` so multi-slot structs/sums work
-    // identically across WindowsFastcall and SystemV without multi-return limits.
+    // Single-slot I64 results return directly in registers (status: I8, val: I64)
+    // via `CallConv::Fast`; multi-slot structs/sums write into `ctx.ret_slots`.
     sig.returns.push(AbiParam::new(types::I8));
+    if uses_fast_single_ret(func) {
+        sig.returns.push(AbiParam::new(types::I64));
+    }
     Ok(sig)
 }
 
@@ -530,7 +544,8 @@ pub(super) fn compile_trampoline(
     builder.seal_block(entry);
 
     let ctx_ptr = builder.block_params(entry)[0];
-    let mut call_args = vec![ctx_ptr];
+    let zero_depth = builder.ins().iconst(types::I64, 0);
+    let mut call_args = vec![ctx_ptr, zero_depth];
     let mut slot_idx = 0i32;
     for p in &func.signature.parameters {
         let layout = ShapeLayout::of(p).ok_or("unsupported parameter shape")?;
@@ -542,7 +557,11 @@ pub(super) fn compile_trampoline(
     }
 
     let call = builder.ins().call(internal_ref, &call_args);
-    let status = builder.inst_results(call)[0];
+    let results: Vec<ClifVal> = builder.inst_results(call).to_vec();
+    let status = results[0];
+    if uses_fast_single_ret(func) {
+        builder.ins().store(MemFlags::trusted(), results[1], ctx_ptr, OFF_RET_SLOTS);
+    }
     let status_i32 = builder.ins().uextend(types::I32, status);
     builder.ins().return_(&[status_i32]);
     builder.finalize();
@@ -645,15 +664,16 @@ pub(super) fn compile_function(
     builder.switch_to_block(prologue);
     let params: Vec<ClifVal> = builder.block_params(prologue).to_vec();
     let ctx_ptr = params[0];
-    let mut p_cursor = 1usize;
+    let caller_depth = params[1];
+    let mut p_cursor = 2usize;
     for (&p_reg, p_shape) in func.parameters.iter().zip(&func.signature.parameters) {
         let n = ShapeLayout::of(p_shape).ok_or("unsupported param shape")?.slots.len();
         regs[p_reg.0] = params[p_cursor..p_cursor + n].to_vec();
         p_cursor += n;
     }
 
-    let depth = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_DEPTH);
-    let next_depth = builder.ins().iadd_imm(depth, 1);
+    let fast_ret = uses_fast_single_ret(func);
+    let next_depth = builder.ins().iadd_imm(caller_depth, 1);
     let max_depth = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_MAX_DEPTH);
     let depth_over = builder.ins().icmp(IntCC::UnsignedGreaterThan, next_depth, max_depth);
     let enter_ok = builder.create_block();
@@ -663,28 +683,33 @@ pub(super) fn compile_function(
     let f_depth = builder.ins().iconst(types::I32, i64::from(FAULT_DEPTH));
     builder.ins().store(MemFlags::trusted(), f_depth, ctx_ptr, OFF_FAULT);
     let depth_status = builder.ins().iconst(types::I8, i64::from(FAULT_DEPTH));
-    builder.ins().return_(&[depth_status]);
-
-    let is_leaf = callee_refs.is_empty();
+    if fast_ret {
+        let z = builder.ins().iconst(types::I64, 0);
+        builder.ins().return_(&[depth_status, z]);
+    } else {
+        builder.ins().return_(&[depth_status]);
+    }
 
     builder.switch_to_block(enter_ok);
-    if !is_leaf {
-        builder.ins().store(MemFlags::trusted(), next_depth, ctx_ptr, OFF_DEPTH);
-    }
     let peak = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_PEAK_DEPTH);
-    let new_peak = builder.ins().umax(peak, next_depth);
-    builder.ins().store(MemFlags::trusted(), new_peak, ctx_ptr, OFF_PEAK_DEPTH);
+    let is_new_peak = builder.ins().icmp(IntCC::UnsignedGreaterThan, next_depth, peak);
+    let update_peak = builder.create_block();
+    builder.ins().brif(is_new_peak, update_peak, &[], mir_blocks[0], &[]);
+    builder.switch_to_block(update_peak);
+    builder.ins().store(MemFlags::trusted(), next_depth, ctx_ptr, OFF_PEAK_DEPTH);
     builder.ins().jump(mir_blocks[0], &[]);
 
-    // Shared fault epilogue (restores depth for non-leaf functions and writes fault code).
+    // Shared fault epilogue (depth is passed by register, so no restore store needed).
     builder.switch_to_block(fault_block);
     let fault_code = builder.block_params(fault_block)[0];
-    if !is_leaf {
-        builder.ins().store(MemFlags::trusted(), depth, ctx_ptr, OFF_DEPTH);
-    }
     let fault_u32 = builder.ins().uextend(types::I32, fault_code);
     builder.ins().store(MemFlags::trusted(), fault_u32, ctx_ptr, OFF_FAULT);
-    builder.ins().return_(&[fault_code]);
+    if fast_ret {
+        let z = builder.ins().iconst(types::I64, 0);
+        builder.ins().return_(&[fault_code, z]);
+    } else {
+        builder.ins().return_(&[fault_code]);
+    }
 
     // 2. Compute RPO and identify loop headers (targets of back-edges).
     let rpo = compute_rpo(func);
@@ -825,29 +850,34 @@ pub(super) fn compile_function(
                         continue;
                     }
                     let callee = callee_refs[name];
-                    let mut cargs = vec![ctx_ptr];
+                    let mut cargs = vec![ctx_ptr, next_depth];
                     for a in args {
                         cargs.extend_from_slice(&regs[a.0]);
                     }
                     let call = builder.ins().call(callee, &cargs);
-                    let st = builder.inst_results(call)[0];
+                    let res: Vec<ClifVal> = builder.inst_results(call).to_vec();
+                    let st = res[0];
                     let failed = builder.ins().icmp_imm(IntCC::NotEqual, st, 0);
                     let cont = builder.create_block();
                     builder.ins().brif(failed, fault_block, &[st], cont, &[]);
                     builder.switch_to_block(cont);
                     let dest_layout = ShapeLayout::of(&func.kinds[dest.0])
                         .ok_or("unsupported call dest shape")?;
-                    let mut out_vals = Vec::with_capacity(dest_layout.slots.len());
-                    for (i, ty) in dest_layout.slots.into_iter().enumerate() {
-                        let raw = builder.ins().load(
-                            types::I64,
-                            MemFlags::trusted(),
-                            ctx_ptr,
-                            OFF_RET_SLOTS + (i as i32) * 8,
-                        );
-                        out_vals.push(unpack_slot_from_i64(&mut builder, raw, ty));
+                    if res.len() == 2 && dest_layout.slots.len() == 1 && dest_layout.slots[0] == types::I64 {
+                        regs[dest.0] = vec![res[1]];
+                    } else {
+                        let mut out_vals = Vec::with_capacity(dest_layout.slots.len());
+                        for (i, ty) in dest_layout.slots.into_iter().enumerate() {
+                            let raw = builder.ins().load(
+                                types::I64,
+                                MemFlags::trusted(),
+                                ctx_ptr,
+                                OFF_RET_SLOTS + (i as i32) * 8,
+                            );
+                            out_vals.push(unpack_slot_from_i64(&mut builder, raw, ty));
+                        }
+                        regs[dest.0] = out_vals;
                     }
-                    regs[dest.0] = out_vals;
                 }
                 Op::CallUnit { name, args } => {
                     if let Some(pkind) = print_builtin_kind(name) {
@@ -866,7 +896,7 @@ pub(super) fn compile_function(
                         continue;
                     }
                     let callee = callee_refs[name];
-                    let mut cargs = vec![ctx_ptr];
+                    let mut cargs = vec![ctx_ptr, next_depth];
                     for a in args {
                         cargs.extend_from_slice(&regs[a.0]);
                     }
@@ -931,25 +961,23 @@ pub(super) fn compile_function(
                 builder.ins().brif(cond, mir_blocks[yes.0], &yes_args, mir_blocks[no.0], &no_args);
             }
             Some(Exit::Return(reg)) => {
-                if !is_leaf {
-                    builder.ins().store(MemFlags::trusted(), depth, ctx_ptr, OFF_DEPTH);
-                }
-                for (i, (&val, &ty)) in regs[reg.0].iter().zip(result_slots.iter()).enumerate() {
-                    let packed = pack_slot_to_i64(&mut builder, val, ty);
-                    builder.ins().store(
-                        MemFlags::trusted(),
-                        packed,
-                        ctx_ptr,
-                        OFF_RET_SLOTS + (i as i32) * 8,
-                    );
-                }
                 let ok = builder.ins().iconst(types::I8, 0);
-                builder.ins().return_(&[ok]);
+                if fast_ret {
+                    builder.ins().return_(&[ok, regs[reg.0][0]]);
+                } else {
+                    for (i, (&val, &ty)) in regs[reg.0].iter().zip(result_slots.iter()).enumerate() {
+                        let packed = pack_slot_to_i64(&mut builder, val, ty);
+                        builder.ins().store(
+                            MemFlags::trusted(),
+                            packed,
+                            ctx_ptr,
+                            OFF_RET_SLOTS + (i as i32) * 8,
+                        );
+                    }
+                    builder.ins().return_(&[ok]);
+                }
             }
             Some(Exit::ReturnUnit) => {
-                if !is_leaf {
-                    builder.ins().store(MemFlags::trusted(), depth, ctx_ptr, OFF_DEPTH);
-                }
                 let ok = builder.ins().iconst(types::I8, 0);
                 builder.ins().return_(&[ok]);
             }

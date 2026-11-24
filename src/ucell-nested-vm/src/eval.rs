@@ -1600,7 +1600,7 @@ mod vector_tests{
   ]{
    let stopped=program.run("entry",&args,options);
    assert_eq!(stopped.error,Some(error));
-   assert_eq!(stopped.stats,Stats::default());
+   assert_eq!(Stats{backend:"",..stopped.stats},Stats::default());
    assert!(stopped.output.is_empty());
   }
  }
@@ -1763,6 +1763,7 @@ mod vector_tests{
    matches!(block.exit,Some(Exit::Jump(to)) if function.flow.scalar_phi(to.0,from).is_some())));
   let success_args=[sequence(6),Value::U64(6),Value::U64(2)];
   let bad_args=[sequence(6),Value::U64(7),Value::U64(2)];
+  program.set_jit_promotion_threshold(0);
   let success=program.run("find",&success_args,Options::default());
   assert_eq!(success.reply,Some(Value::U64(3)));
   let mut limits=(0..=success.stats.fuel_used).step_by(7).map(|fuel|Options{fuel,..Options::default()}).collect::<Vec<_>>();
@@ -1848,6 +1849,7 @@ mod vector_tests{
     return len(data) + data[index];
    }
   "#);
+  program.set_jit_promotion_threshold(0);
   let mut operation_fuel=None;
   for len in [4096,8192,16384,32768]{
    let mut bytes=vec![0;len];

@@ -97,6 +97,8 @@ pub(super) struct JitContext {
     pub map_key_tmp: [u64; MAX_VALUE_SLOTS],
     pub binaries: Vec<Vec<u8>>,
     pub(in crate::cranelift_jit) vecs: Vec<vec::JitVec>,
+    pub(in crate::cranelift_jit) vec_headers: Vec<vec::VecHeader>,
+    pub(in crate::cranelift_jit) vec_headers_ptr: *const vec::VecHeader,
     pub(in crate::cranelift_jit) maps: Vec<map::JitMap>,
     pub(in crate::cranelift_jit) heap_cells: Vec<heap_cells::HeapCell>,
     pub const_texts: *const Vec<String>,
@@ -108,7 +110,6 @@ pub(super) struct JitContext {
 }
 
 pub(super) const OFF_SLICE_FUEL: i32 = offset_of!(JitContext, slice_fuel) as i32;
-pub(super) const OFF_DEPTH: i32 = offset_of!(JitContext, depth) as i32;
 pub(super) const OFF_MAX_DEPTH: i32 = offset_of!(JitContext, max_depth) as i32;
 pub(super) const OFF_PEAK_DEPTH: i32 = offset_of!(JitContext, peak_depth) as i32;
 pub(super) const OFF_FAULT: i32 = offset_of!(JitContext, fault) as i32;
@@ -117,6 +118,7 @@ pub(super) const OFF_RET_SLOTS: i32 = offset_of!(JitContext, ret_slots) as i32;
 pub(super) const OFF_WIDE_TMP: i32 = offset_of!(JitContext, wide_tmp) as i32;
 pub(super) const OFF_VEC_TMP: i32 = offset_of!(JitContext, vec_tmp) as i32;
 pub(super) const OFF_MAP_KEY_TMP: i32 = offset_of!(JitContext, map_key_tmp) as i32;
+pub(super) const OFF_VEC_HEADERS_PTR: i32 = offset_of!(JitContext, vec_headers_ptr) as i32;
 
 pub(super) const WIDE_OP_ADD: u32 = 0;
 pub(super) const WIDE_OP_SUB: u32 = 1;
@@ -1262,6 +1264,8 @@ impl CompiledProgram {
             map_key_tmp: [0; MAX_VALUE_SLOTS],
             binaries: Vec::new(),
             vecs: Vec::new(),
+            vec_headers: Vec::new(),
+            vec_headers_ptr: std::ptr::null(),
             maps: Vec::new(),
             heap_cells: Vec::new(),
             const_texts: &self.const_texts as *const Vec<String>,
@@ -1372,9 +1376,8 @@ fn encode_entry_value(
                 encode_value(elem, item, &mut data)?;
             }
             let max_len = shape.sequence_capacity().unwrap_or(elements.len().max(1));
-            let id = ctx.vecs.len() as u64;
             ctx.heap_bytes = ctx.heap_bytes.saturating_add(data.capacity().saturating_mul(8));
-            ctx.vecs.push(vec::JitVec { elem_slots, max_len, data });
+            let id = vec::push_vec(ctx, vec::JitVec { elem_slots, max_len, data });
             out.push(id);
             Some(())
         }

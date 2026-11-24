@@ -12,10 +12,10 @@ use ucellc_parser::wide::WideInt;
 use super::lower::RuntimeHelperRefs;
 use super::text::CONST_TEXT_TAG;
 use super::{
-    encode_value, ShapeLayout, FAULT_ARITHMETIC, FAULT_WRONG_VARIANT, OFF_FAULT, OFF_MAP_KEY_TMP,
-    OFF_VEC_TMP, OFF_WIDE_TMP, WIDE_OP_ADD, WIDE_OP_DIV, WIDE_OP_GE, WIDE_OP_GT, WIDE_OP_LE,
-    WIDE_OP_LT, WIDE_OP_MUL, WIDE_OP_NE, WIDE_OP_NEG, WIDE_OP_REM, WIDE_OP_SHL, WIDE_OP_SHR,
-    WIDE_OP_SIGNED_FLAG, WIDE_OP_SUB,
+    encode_value, ShapeLayout, FAULT_ARITHMETIC, FAULT_INVALID_VALUE, FAULT_WRONG_VARIANT,
+    OFF_FAULT, OFF_MAP_KEY_TMP, OFF_VEC_HEADERS_PTR, OFF_VEC_TMP, OFF_WIDE_TMP, WIDE_OP_ADD,
+    WIDE_OP_DIV, WIDE_OP_GE, WIDE_OP_GT, WIDE_OP_LE, WIDE_OP_LT, WIDE_OP_MUL, WIDE_OP_NE,
+    WIDE_OP_NEG, WIDE_OP_REM, WIDE_OP_SHL, WIDE_OP_SHR, WIDE_OP_SIGNED_FLAG, WIDE_OP_SUB,
 };
 
 /// Pack a single Cranelift scalar slot value into an `I64` for ABI or sum payload storage.
@@ -408,6 +408,23 @@ fn lower_single_op(
         }
         Op::WithIndex { dest, source, index, value } => {
             let elem_layout = ShapeLayout::of(&func.kinds[value.0]).ok_or("unsupported vec elem")?;
+            if elem_layout.slots.len() == 1 && moved {
+                // Inline fast path for exclusive 1-slot Vec/Array element store: zero FFI call.
+                let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
+                let hdrs = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_HEADERS_PTR);
+                let hdr_off = builder.ins().ishl_imm(regs[source.0][0], 4);
+                let hdr = builder.ins().iadd(hdrs, hdr_off);
+                let len = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
+                let idx = regs[index.0][0];
+                let oob = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
+                trap_if(builder, oob, fault_block, FAULT_INVALID_VALUE);
+                let data_ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr, 0);
+                let elem_off = builder.ins().ishl_imm(idx, 3);
+                let elem_addr = builder.ins().iadd(data_ptr, elem_off);
+                let packed = pack_slot_to_i64(builder, regs[value.0][0], elem_layout.slots[0]);
+                builder.ins().store(MemFlags::trusted(), packed, elem_addr, 0);
+                return Ok(Some((*dest, vec![regs[source.0][0]])));
+            }
             let is_signed = i64::from(matches!(func.kinds[index.0], ValueShape::I64));
             let s_flag = builder.ins().iconst(types::I8, is_signed);
             let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
@@ -659,9 +676,19 @@ fn lower_single_op(
             }
         }
         Op::Len { dest, source } => {
+            if matches!(
+                func.kinds[source.0],
+                ValueShape::Vector(_) | ValueShape::Array(_, _) | ValueShape::Slice(_)
+            ) {
+                let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
+                let hdrs = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_HEADERS_PTR);
+                let hdr_off = builder.ins().ishl_imm(regs[source.0][0], 4);
+                let hdr = builder.ins().iadd(hdrs, hdr_off);
+                let len = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
+                return Ok(Some((*dest, vec![len])));
+            }
             let callee = match &func.kinds[source.0] {
                 ValueShape::Binary => helpers.binary_len,
-                ValueShape::Vector(_) | ValueShape::Array(_, _) | ValueShape::Slice(_) => helpers.vec_len,
                 ValueShape::Map(_) => helpers.map_len,
                 ValueShape::Text | ValueShape::HeapText => helpers.text_len,
                 other => return Err(format!("unsupported Len shape {other:?}")),
@@ -685,12 +712,21 @@ fn lower_single_op(
                 ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
                     let elem_layout = ShapeLayout::of(elem).ok_or("unsupported vec elem")?;
                     if elem_layout.slots.len() == 1 {
-                        let call = builder.ins().call(
-                            helpers.vec_get1,
-                            &[ctx_ptr, regs[source.0][0], regs[index.0][0], s_flag],
-                        );
-                        let raw = builder.inst_results(call)[0];
-                        check_ctx_fault(builder, ctx_ptr, fault_block);
+                        // Inline fast path for 1-slot Vec/Array/Slice read: zero FFI call.
+                        let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
+                        let hdrs = builder
+                            .ins()
+                            .load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_HEADERS_PTR);
+                        let hdr_off = builder.ins().ishl_imm(regs[source.0][0], 4);
+                        let hdr = builder.ins().iadd(hdrs, hdr_off);
+                        let len = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
+                        let idx = regs[index.0][0];
+                        let oob = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
+                        trap_if(builder, oob, fault_block, FAULT_INVALID_VALUE);
+                        let data_ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr, 0);
+                        let elem_off = builder.ins().ishl_imm(idx, 3);
+                        let elem_addr = builder.ins().iadd(data_ptr, elem_off);
+                        let raw = builder.ins().load(types::I64, MemFlags::trusted(), elem_addr, 0);
                         let val = unpack_slot_from_i64(builder, raw, elem_layout.slots[0]);
                         Ok(Some((*dest, vec![val])))
                     } else {

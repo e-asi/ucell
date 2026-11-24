@@ -7,10 +7,38 @@
 
 use super::{JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY};
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct VecHeader {
+    pub ptr: *const u64,
+    pub len: u64,
+}
+
 pub(super) struct JitVec {
     pub elem_slots: usize,
     pub max_len: usize,
     pub data: Vec<u64>,
+}
+
+pub(super) fn push_vec(ctx: &mut JitContext, v: JitVec) -> u64 {
+    let hdr = VecHeader {
+        ptr: v.data.as_ptr(),
+        len: v.len() as u64,
+    };
+    let id = ctx.vecs.len() as u64;
+    ctx.vecs.push(v);
+    ctx.vec_headers.push(hdr);
+    ctx.vec_headers_ptr = ctx.vec_headers.as_ptr();
+    id
+}
+
+pub(super) fn sync_vec_header(ctx: &mut JitContext, idx: usize) {
+    let v = &ctx.vecs[idx];
+    ctx.vec_headers[idx] = VecHeader {
+        ptr: v.data.as_ptr(),
+        len: v.len() as u64,
+    };
+    ctx.vec_headers_ptr = ctx.vec_headers.as_ptr();
 }
 
 impl JitVec {
@@ -69,9 +97,7 @@ pub(super) extern "C" fn jit_vec_new(
     if !check_mem(ctx, data.capacity().saturating_mul(8)) {
         return 0;
     }
-    let id = ctx.vecs.len() as u64;
-    ctx.vecs.push(JitVec { elem_slots: slots, max_len, data });
-    id
+    push_vec(ctx, JitVec { elem_slots: slots, max_len, data })
 }
 
 pub(super) extern "C" fn jit_vec_clone(ctx: *mut JitContext, handle: u64) -> u64 {
@@ -86,9 +112,7 @@ pub(super) extern "C" fn jit_vec_clone(ctx: *mut JitContext, handle: u64) -> u64
     if !check_mem(ctx, data.capacity().saturating_mul(8)) {
         return 0;
     }
-    let id = ctx.vecs.len() as u64;
-    ctx.vecs.push(JitVec { elem_slots, max_len, data });
-    id
+    push_vec(ctx, JitVec { elem_slots, max_len, data })
 }
 
 pub(super) extern "C" fn jit_vec_len(ctx: *mut JitContext, handle: u64) -> u64 {
@@ -125,6 +149,7 @@ pub(super) extern "C" fn jit_vec_push1(
         if new_cap > old_cap && !check_mem(ctx, (new_cap - old_cap).saturating_mul(8)) {
             return 0;
         }
+        sync_vec_header(ctx, idx);
         handle
     } else {
         let mut data = Vec::with_capacity(len + 1);
@@ -133,9 +158,7 @@ pub(super) extern "C" fn jit_vec_push1(
         if !check_mem(ctx, data.capacity().saturating_mul(8)) {
             return 0;
         }
-        let id = ctx.vecs.len() as u64;
-        ctx.vecs.push(JitVec { elem_slots: 1, max_len, data });
-        id
+        push_vec(ctx, JitVec { elem_slots: 1, max_len, data })
     }
 }
 
@@ -165,6 +188,7 @@ pub(super) extern "C" fn jit_vec_push_tmp(
         if new_cap > old_cap && !check_mem(ctx, (new_cap - old_cap).saturating_mul(8)) {
             return 0;
         }
+        sync_vec_header(ctx, idx);
         handle
     } else {
         let mut data = Vec::with_capacity((len + 1) * slots);
@@ -173,9 +197,7 @@ pub(super) extern "C" fn jit_vec_push_tmp(
         if !check_mem(ctx, data.capacity().saturating_mul(8)) {
             return 0;
         }
-        let id = ctx.vecs.len() as u64;
-        ctx.vecs.push(JitVec { elem_slots: slots, max_len, data });
-        id
+        push_vec(ctx, JitVec { elem_slots: slots, max_len, data })
     }
 }
 
@@ -255,9 +277,7 @@ pub(super) extern "C" fn jit_vec_set1(
         if !check_mem(ctx, data.capacity().saturating_mul(8)) {
             return 0;
         }
-        let id = ctx.vecs.len() as u64;
-        ctx.vecs.push(JitVec { elem_slots: 1, max_len, data });
-        id
+        push_vec(ctx, JitVec { elem_slots: 1, max_len, data })
     }
 }
 
@@ -295,9 +315,7 @@ pub(super) extern "C" fn jit_vec_set_tmp(
         if !check_mem(ctx, data.capacity().saturating_mul(8)) {
             return 0;
         }
-        let id = ctx.vecs.len() as u64;
-        ctx.vecs.push(JitVec { elem_slots: slots, max_len, data });
-        id
+        push_vec(ctx, JitVec { elem_slots: slots, max_len, data })
     }
 }
 
@@ -330,6 +348,7 @@ pub(super) extern "C" fn jit_vec_insert1(
         if new_cap > old_cap && !check_mem(ctx, (new_cap - old_cap).saturating_mul(8)) {
             return 0;
         }
+        sync_vec_header(ctx, idx);
         handle
     } else {
         let mut data = Vec::with_capacity(len + 1);
@@ -339,9 +358,7 @@ pub(super) extern "C" fn jit_vec_insert1(
         if !check_mem(ctx, data.capacity().saturating_mul(8)) {
             return 0;
         }
-        let id = ctx.vecs.len() as u64;
-        ctx.vecs.push(JitVec { elem_slots: 1, max_len, data });
-        id
+        push_vec(ctx, JitVec { elem_slots: 1, max_len, data })
     }
 }
 
@@ -377,6 +394,7 @@ pub(super) extern "C" fn jit_vec_insert_tmp(
         if new_cap > old_cap && !check_mem(ctx, (new_cap - old_cap).saturating_mul(8)) {
             return 0;
         }
+        sync_vec_header(ctx, idx);
         handle
     } else {
         let mut data = Vec::with_capacity((len + 1) * slots);
@@ -386,9 +404,7 @@ pub(super) extern "C" fn jit_vec_insert_tmp(
         if !check_mem(ctx, data.capacity().saturating_mul(8)) {
             return 0;
         }
-        let id = ctx.vecs.len() as u64;
-        ctx.vecs.push(JitVec { elem_slots: slots, max_len, data });
-        id
+        push_vec(ctx, JitVec { elem_slots: slots, max_len, data })
     }
 }
 
@@ -429,9 +445,7 @@ pub(super) extern "C" fn jit_vec_slice(
     if !check_mem(ctx, data.capacity().saturating_mul(8)) {
         return 0;
     }
-    let id = ctx.vecs.len() as u64;
-    ctx.vecs.push(JitVec { elem_slots, max_len, data });
-    id
+    push_vec(ctx, JitVec { elem_slots, max_len, data })
 }
 
 pub(super) extern "C" fn jit_vec_from(
@@ -453,9 +467,7 @@ pub(super) extern "C" fn jit_vec_from(
     if !check_mem(ctx, data.capacity().saturating_mul(8)) {
         return 0;
     }
-    let id = ctx.vecs.len() as u64;
-    ctx.vecs.push(JitVec { elem_slots, max_len: max_len as usize, data });
-    id
+    push_vec(ctx, JitVec { elem_slots, max_len: max_len as usize, data })
 }
 
 pub(super) extern "C" fn jit_vec_clear(ctx: *mut JitContext, handle: u64, moved: u8) -> u64 {
@@ -467,11 +479,10 @@ pub(super) extern "C" fn jit_vec_clear(ctx: *mut JitContext, handle: u64, moved:
     };
     if moved != 0 {
         ctx.vecs[idx].data.clear();
+        sync_vec_header(ctx, idx);
         handle
     } else {
-        let id = ctx.vecs.len() as u64;
-        ctx.vecs.push(JitVec { elem_slots, max_len, data: Vec::new() });
-        id
+        push_vec(ctx, JitVec { elem_slots, max_len, data: Vec::new() })
     }
 }
 
@@ -508,6 +519,7 @@ pub(super) extern "C" fn jit_vec_reserve(
         if new_cap > old_cap && !check_mem(ctx, (new_cap - old_cap).saturating_mul(8)) {
             return 0;
         }
+        sync_vec_header(ctx, idx);
         handle
     } else {
         let mut data = Vec::with_capacity(needed.saturating_mul(slots));
@@ -515,9 +527,7 @@ pub(super) extern "C" fn jit_vec_reserve(
         if !check_mem(ctx, data.capacity().saturating_mul(8)) {
             return 0;
         }
-        let id = ctx.vecs.len() as u64;
-        ctx.vecs.push(JitVec { elem_slots: slots, max_len, data });
-        id
+        push_vec(ctx, JitVec { elem_slots: slots, max_len, data })
     }
 }
 
@@ -552,6 +562,7 @@ pub(super) extern "C" fn jit_vec_extend(
         if new_cap > old_cap && !check_mem(ctx, (new_cap - old_cap).saturating_mul(8)) {
             return 0;
         }
+        sync_vec_header(ctx, idx);
         handle
     } else {
         let mut data = Vec::with_capacity(total.saturating_mul(slots));
@@ -560,9 +571,7 @@ pub(super) extern "C" fn jit_vec_extend(
         if !check_mem(ctx, data.capacity().saturating_mul(8)) {
             return 0;
         }
-        let id = ctx.vecs.len() as u64;
-        ctx.vecs.push(JitVec { elem_slots: slots, max_len, data });
-        id
+        push_vec(ctx, JitVec { elem_slots: slots, max_len, data })
     }
 }
 
@@ -585,6 +594,7 @@ pub(super) extern "C" fn jit_vec_truncate(
     let keep = new_len.saturating_mul(slots);
     if moved != 0 {
         ctx.vecs[idx].data.truncate(keep);
+        sync_vec_header(ctx, idx);
         handle
     } else {
         let actual = keep.min(ctx.vecs[idx].data.len());
@@ -592,9 +602,7 @@ pub(super) extern "C" fn jit_vec_truncate(
         if !check_mem(ctx, data.capacity().saturating_mul(8)) {
             return 0;
         }
-        let id = ctx.vecs.len() as u64;
-        ctx.vecs.push(JitVec { elem_slots: slots, max_len, data });
-        id
+        push_vec(ctx, JitVec { elem_slots: slots, max_len, data })
     }
 }
 
@@ -628,9 +636,7 @@ pub(super) extern "C" fn jit_vec_reverse(ctx: *mut JitContext, handle: u64, move
         if !check_mem(ctx, data.capacity().saturating_mul(8)) {
             return 0;
         }
-        let id = ctx.vecs.len() as u64;
-        ctx.vecs.push(JitVec { elem_slots: slots, max_len, data });
-        id
+        push_vec(ctx, JitVec { elem_slots: slots, max_len, data })
     }
 }
 
@@ -674,9 +680,7 @@ pub(super) extern "C" fn jit_vec_swap(
         if !check_mem(ctx, data.capacity().saturating_mul(8)) {
             return 0;
         }
-        let id = ctx.vecs.len() as u64;
-        ctx.vecs.push(JitVec { elem_slots: slots, max_len, data });
-        id
+        push_vec(ctx, JitVec { elem_slots: slots, max_len, data })
     }
 }
 
@@ -696,24 +700,21 @@ pub(super) extern "C" fn jit_vec_pop(ctx: *mut JitContext, handle: u64, moved: u
         if moved != 0 {
             return handle;
         }
-        let id = ctx.vecs.len() as u64;
-        ctx.vecs.push(JitVec { elem_slots: slots, max_len, data: Vec::new() });
-        return id;
+        return push_vec(ctx, JitVec { elem_slots: slots, max_len, data: Vec::new() });
     }
     let keep = (len - 1) * slots;
     ctx.vec_tmp[..slots].copy_from_slice(&ctx.vecs[idx].data[keep..keep + slots]);
     ctx.wide_tmp[0] = 1;
     if moved != 0 {
         ctx.vecs[idx].data.truncate(keep);
+        sync_vec_header(ctx, idx);
         handle
     } else {
         let data = ctx.vecs[idx].data[..keep].to_vec();
         if !check_mem(ctx, data.capacity().saturating_mul(8)) {
             return 0;
         }
-        let id = ctx.vecs.len() as u64;
-        ctx.vecs.push(JitVec { elem_slots: slots, max_len, data });
-        id
+        push_vec(ctx, JitVec { elem_slots: slots, max_len, data })
     }
 }
 
@@ -744,6 +745,7 @@ pub(super) extern "C" fn jit_vec_remove(
     ctx.vec_tmp[..slots].copy_from_slice(&ctx.vecs[idx].data[start..start + slots]);
     if moved != 0 {
         ctx.vecs[idx].data.drain(start..start + slots);
+        sync_vec_header(ctx, idx);
         handle
     } else {
         let mut data = Vec::with_capacity((len - 1) * slots);
@@ -752,8 +754,6 @@ pub(super) extern "C" fn jit_vec_remove(
         if !check_mem(ctx, data.capacity().saturating_mul(8)) {
             return 0;
         }
-        let id = ctx.vecs.len() as u64;
-        ctx.vecs.push(JitVec { elem_slots: slots, max_len, data });
-        id
+        push_vec(ctx, JitVec { elem_slots: slots, max_len, data })
     }
 }
