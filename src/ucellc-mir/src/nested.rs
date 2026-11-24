@@ -977,6 +977,17 @@ impl<'program> Lower<'program>{
     };
     use ucellc_parser::list_patterns::{MATCH_INDEXED_ITEM,MATCH_INDEXED_TAIL};
     match (name.as_str(),arguments.as_slice()){
+     ("nif_call",[Expr::String(mod_name),Expr::String(func_name),rest @ ..])=>{
+      let mut lowered=Vec::with_capacity(rest.len());
+      for arg in rest{
+       let kind=self.infer(arg)?;
+       lowered.push(self.expr(arg,&kind)?);
+      }
+      let dest=self.reg(expected.clone());
+      let callee=format!("__ucell_nif__{mod_name}__{func_name}");
+      self.op(Op::Call{dest,name:callee,args:lowered});
+      return Ok(dest);
+     }
      (MATCH_INDEXED_ITEM|MATCH_INDEXED_TAIL,[value,position])=>{
       let kind=self.infer(value)?;
       let source=self.expr(value,&kind)?;
@@ -2479,6 +2490,11 @@ pub fn verify(function:&Function,all:&HashMap<String,Signature>)->Result<()>{
      used.push(*value);
     }
     Op::Call{name,args,..}|Op::CallUnit{name,args}=>{
+     if name.starts_with("__ucell_nif__"){
+      if let Op::Call{dest,..}=op{let _=kind(*dest)?;}
+      for &arg in args{let _=kind(arg)?;used.push(arg);}
+      continue;
+     }
      // Codec schemas own their ABI; a caller-supplied table cannot override it.
      let sig=if crate::codecs::is_builtin(name){value_intrinsic_signature(name)}else{all.get(name).cloned()}.ok_or_else(||
       Error("unknown nested call signature".into())

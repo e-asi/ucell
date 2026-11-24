@@ -253,6 +253,12 @@ pub fn evaluate_project(root:&std::path::Path,entry_module:&str,options:Options)
 }
 pub fn evaluate_project_with_runtime(root:&std::path::Path,entry_module:&str,options:Options,runtime:Runtime)->Result<Execution>{
  if runtime.async_snippet||runtime.actor.is_some(){return Err(vec![Diagnostic::new("profile","E_UNSUPPORTED","run-project accepts a parameterless main; start linked Actors from main")]);}
+ if let Ok(cfg)=ucellc_project::config::ProjectConfig::load(root){
+  if !cfg.nifs.is_empty(){
+   ucell_nested_vm::nif::build_and_load_nifs(&cfg.root,&cfg.nifs,true)
+    .map_err(|e|vec![Diagnostic::new("nif","E_NIF",e)])?;
+  }
+ }
  let ast=ucellc_project::load_dynamic(root,entry_module).map_err(|error|vec![
   Diagnostic::new("link","E_LINK",error.0)])?;
  dispatch(ast,Mode::Program,options,runtime)

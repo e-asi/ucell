@@ -627,6 +627,21 @@ impl Context<'_>{
   Ty::Other("<error>".into())
  }
  fn resolve_expected(&mut self,expr:&Expr,expected:Option<&Ty>)->Ty{
+  if let Expr::Call{callee,arguments}=expr{
+   if matches!(callee.as_ref(),Expr::Variable(name) if name=="nif_call"){
+    if arguments.len()<2{
+     self.diagnostics.push(err("ArgumentCount","nif_call expects (module, function, ...args)"));
+     return expected.cloned().unwrap_or(Ty::I64);
+    }
+    if !matches!(arguments[0],Expr::String(_))||!matches!(arguments[1],Expr::String(_)){
+     self.diagnostics.push(err("TypeMismatch","nif_call module and function names must be string literals"));
+    }
+    for arg in &arguments[2..]{
+     let _=self.resolve(arg);
+    }
+    return expected.cloned().unwrap_or(Ty::I64);
+   }
+  }
   if let Expr::Unary{operator,operand}=expr{
    if operator=="bnot"{return self.resolve_bit_not(operand,expected);}
   }
@@ -1095,6 +1110,19 @@ impl Context<'_>{
       if self.resolve(arg)!=Ty::Bool{self.diagnostics.push(err("TypeMismatch","assert expects bool"));}
      }
      return Ty::Unit;
+    }
+    if name=="nif_call"{
+     if arguments.len()<2{
+      self.diagnostics.push(err("ArgumentCount","nif_call expects (module, function, ...args)"));
+      return Ty::I64;
+     }
+     if !matches!(arguments[0],Expr::String(_))||!matches!(arguments[1],Expr::String(_)){
+      self.diagnostics.push(err("TypeMismatch","nif_call module and function names must be string literals"));
+     }
+     for arg in &arguments[2..]{
+      let _=self.resolve(arg);
+     }
+     return Ty::I64;
     }
     let Some((params,return_ty))=self.functions.get(name).cloned().or_else(||ucellc_parser::value_builtins::signature(name).map(|(params,result)|(params.iter().map(Ty::from_ast).collect(),Ty::from_ast(&result)))) else{
      self.diagnostics.push(err("UnknownFunction",format!("unknown function: {name}")));

@@ -1,0 +1,8 @@
+module fast_math.
+export [add/2, reverse_str/1].
+
+add(a: i64, b: i64): i64 ->
+    nif_call("fast_math", "add", a, b).
+
+reverse_str(s: String): String ->
+    nif_call("fast_math", "reverse_str", s).

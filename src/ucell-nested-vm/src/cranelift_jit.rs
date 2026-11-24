@@ -607,6 +607,9 @@ fn contains_carrier(shape: &ValueShape) -> bool {
 }
 
 fn is_unhandled_intrinsic(name: &str) -> bool {
+    if name.starts_with(crate::nif::NIF_PREFIX) {
+        return true;
+    }
     if heap_cells::classify_heap_intrinsic(name).is_some() {
         return false;
     }

@@ -193,6 +193,7 @@ pub struct Program{
  function_ids:HashMap<String,usize>,
  value_signatures:Vec<Signature>,
  heap_operations:Vec<heap_codec::Prepared>,
+ nif_targets:Vec<(String,String)>,
  pin:Arc<CodeImage>,
  bytecode:Vec<Option<bytecode::Code>>,
  cranelift:OnceLock<Option<crate::cranelift_jit::CompiledProgram>>,
@@ -214,6 +215,7 @@ enum CallTarget{
  Value(ValueBuiltin),
  Heap(usize),
  Print(Print),
+ Nif(usize),
 }
 #[derive(Clone,Copy)]
 enum Print{Text,I64,U64,Bool}
@@ -250,6 +252,8 @@ impl Program{
   }
   let mut heap_operations=Vec::new();
   let mut heap_ids=HashMap::new();
+  let mut nif_targets=Vec::new();
+  let mut nif_ids=HashMap::new();
   let functions=functions.into_iter().map(|function|{
    nested::verify(&function,&signatures).map_err(|error|Error::InvalidPlan(error.0))?;
    let calls=function.blocks.iter().map(|block|{
@@ -260,6 +264,15 @@ impl Program{
      // intrinsic. The verifier applies the same priority to their signatures.
      let target=if let Some(builtin)=ValueBuiltin::from_name(name){CallTarget::Value(builtin)}
      else if let Some(print)=Print::from_name(name){CallTarget::Print(print)}
+     else if let Some((module,func))=crate::nif::parse_nif_callee(name){
+      let id=if let Some(&id)=nif_ids.get(name){id}else{
+       let id=nif_targets.len();
+       nif_targets.push((module.to_owned(),func.to_owned()));
+       nif_ids.insert(name.clone(),id);
+       id
+      };
+      CallTarget::Nif(id)
+     }
      else if heap_codec::is_builtin(name){
       let id=if let Some(&id)=heap_ids.get(name){id}else{
        let id=heap_operations.len();
@@ -290,7 +303,7 @@ impl Program{
   let fn_count=functions.len();
   let call_counts=(0..fn_count).map(|_|AtomicU64::new(0)).collect();
   let fuel_counts=(0..fn_count).map(|_|AtomicU64::new(0)).collect();
-  Ok(Self{functions,function_ids,value_signatures,heap_operations,
+  Ok(Self{functions,function_ids,value_signatures,heap_operations,nif_targets,
    pin:Arc::new(CodeImage::new(0,[0;32],0,())),bytecode,cranelift:OnceLock::new(),
    jit_promotion_threshold:AtomicU64::new(initial_jit_promotion_threshold()),
    call_counts,fuel_counts})
@@ -1421,7 +1434,7 @@ impl<'a> Runner<'a>{
   self.frames.last_mut().unwrap().materialize(args.iter().copied())?;
   let inputs=self.input(args.iter().copied())?;
   let growth=match target{
-   CallTarget::Value(_)|CallTarget::Heap(_)=>add(mul(inputs.bytes,40)?,1024)?,
+   CallTarget::Value(_)|CallTarget::Heap(_)|CallTarget::Nif(_)=>add(mul(inputs.bytes,40)?,1024)?,
    CallTarget::Print(_)=>size_of::<Value>()*4,
    CallTarget::Function(_)=>unreachable!(),
   };
@@ -1434,6 +1447,20 @@ impl<'a> Runner<'a>{
     |values|ucellc_mir::codecs::execute_builtin(builtin,values),
    )?,
    CallTarget::Heap(index)=>machine.heap_builtin(&self.program.heap_operations[index],args,dest)?,
+   CallTarget::Nif(index)=>{
+    let (module,func)=&self.program.nif_targets[index];
+    let mut arg_values=Vec::with_capacity(args.len());
+    for &reg in args{
+     arg_values.push(machine.read(reg)?.clone());
+    }
+    let result=crate::nif::invoke(module,func,&arg_values)
+     .map_err(|msg|Error::InvalidPlan(format!("NIF error: {msg}")))?;
+    if let Some(dest_reg)=dest{
+     let val=result.ok_or_else(||Error::InvalidPlan(format!("NIF {module}:{func} returned void")))?;
+     machine.write(dest_reg,val)?;
+    }
+    machine.cursor.next_op+=1;
+   }
    CallTarget::Print(print)=>{
     self.print(print,args)?;
     self.frames.last_mut().unwrap().machine.cursor.next_op+=1;

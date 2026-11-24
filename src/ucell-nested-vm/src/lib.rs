@@ -29,6 +29,7 @@ pub mod async_effect_executor;
 pub mod retained_reply_queue;
 /// Ordinary synchronous Typed MIR execution; independent of Actor admission.
 pub mod eval;
+pub mod nif;
 mod cranelift_jit;
 mod jit;
 mod eval_bundles;

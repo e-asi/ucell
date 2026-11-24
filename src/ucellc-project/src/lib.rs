@@ -183,7 +183,7 @@ struct TypeExport{symbol:String,public:bool,variants:Option<HashSet<String>>,act
 type TypeExports=HashMap<String,HashMap<String,TypeExport>>;
 fn reserved_linker(name:&str)->bool{name.starts_with("__ucell_")}
 fn builtin(name:&str)->bool{
- if matches!(name,"heap_new"|"heap_unbox"){return true;}
+ if matches!(name,"heap_new"|"heap_unbox"|"nif_call"){return true;}
  if ucellc_async_mir::shared::operation(name){return true;}
  matches!(name,"fn_ref"|"select"|"make_ref"|"ref_eq"|"Some"|"None"|"Ok"|"Err"|"print"|"print_i64"|"print_u64"|"print_bool"|"assert"|
   "clone"|"len"|"str_len"|"str_eq"|"str_concat"|"str_slice"|"str_clone"|

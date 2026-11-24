@@ -178,6 +178,11 @@ fn run_compile(args: &[String], json: bool) -> i32 {
         Ok(r) => r,
         Err(e) => return fail(&e, json),
     };
+    if !cfg.nifs.is_empty() {
+        if let Err(e) = ucell_nested_vm::nif::build_and_load_nifs(&cfg.root, &cfg.nifs, true) {
+            return fail(&e, json);
+        }
+    }
     if json {
         println!(
             "{{\"ok\":true,\"command\":\"compile\",\"app\":\"{}\",\"total\":{},\"compiled\":{},\"cached\":{},\"outDir\":\"{}\"}}",
