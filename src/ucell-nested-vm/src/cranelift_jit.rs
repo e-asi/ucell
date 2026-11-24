@@ -1245,7 +1245,8 @@ impl CompiledProgram {
             slice_fuel: initial_slice,
             depth: 0,
             max_depth: options.max_depth as u64,
-            peak_depth: 0,
+            // Tracks minimum remaining depth (`max_depth - peak_depth`) during JIT execution.
+            peak_depth: options.max_depth as u64,
             fault: FAULT_NONE,
             _pad: 0,
             fuel_used: 0,
@@ -1289,14 +1290,15 @@ impl CompiledProgram {
         let tail = (ctx.slice_granted as i128 - ctx.slice_fuel as i128).max(0) as u64;
         ctx.fuel_used = ctx.fuel_used.saturating_add(tail);
 
+        let actual_peak_depth = ctx.max_depth.saturating_sub(ctx.peak_depth);
         let peak_memory_bytes = info
             .frame_bytes
-            .saturating_mul((ctx.peak_depth as usize).max(1))
+            .saturating_mul((actual_peak_depth as usize).max(1))
             .saturating_add(ctx.heap_bytes);
         let stats = Stats {
             fuel_used: ctx.fuel_used,
             steps: ctx.fuel_used,
-            max_depth: ctx.peak_depth as usize,
+            max_depth: actual_peak_depth as usize,
             peak_memory_bytes,
             jit_unaccounted: false,
             backend: "cranelift-jit",

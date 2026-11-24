@@ -815,3 +815,70 @@ fn owned_async_executable_promotes_hot_segments_and_preserves_fault_output() {
     ));
     assert_eq!(failing.output(), b"zero");
 }
+
+#[test]
+#[ignore]
+fn bench_owned_async_tier0_vs_tier1_throughput() {
+    use ucell_code_lifetime::CodeImage;
+    use crate::owned_async::{Executable, Frame, Options as AsyncOptions, Poll};
+
+    let ast = ucellc_parser::parse(
+        r#"
+        async fn handler(n: u64, seed: u64) -> u64 {
+            i: u64 = 0;
+            acc: u64 = seed;
+            while i < n {
+                acc = (acc * 33 + (i % 19)) % 1000000007;
+                i += 1;
+            }
+            return acc;
+        }
+        "#,
+    )
+    .expect("parse");
+    let program = Arc::new(ucellc_async_mir::owned::lower_program(&ast, "handler").expect("lower"));
+    let image = Arc::new(CodeImage::new(1, [9; 32], 1, ()));
+    let calls = 2000u64;
+    let n = 512u64;
+
+    let run_bench = |threshold: u64| -> (f64, f64, u64) {
+        let exe = Executable::prepare(Arc::clone(&program)).expect("prepare");
+        exe.set_jit_promotion_threshold(threshold);
+        // Warmup 100 calls
+        for i in 0..100u64 {
+            let mut f = Frame::with_executable(
+                Arc::clone(&image),
+                Arc::clone(&exe),
+                &[Value::U64(n), Value::U64(i)],
+                AsyncOptions::default(),
+            )
+            .unwrap();
+            assert!(matches!(f.poll(16384), Poll::Complete(Some(Value::U64(_)))));
+        }
+        let mut digest = 0u64;
+        let start = Instant::now();
+        for i in 0..calls {
+            let mut f = Frame::with_executable(
+                Arc::clone(&image),
+                Arc::clone(&exe),
+                &[Value::U64(n), Value::U64(i % 23)],
+                AsyncOptions::default(),
+            )
+            .unwrap();
+            let Poll::Complete(Some(Value::U64(v))) = f.poll(16384) else {
+                panic!("expected complete");
+            };
+            digest = (digest * 33 + v) % 1_000_000_007;
+        }
+        let secs = start.elapsed().as_secs_f64();
+        (calls as f64 / secs, (secs * 1e6) / calls as f64, digest)
+    };
+
+    let (t0_rps, t0_us, t0_d) = run_bench(0);
+    let (t1_rps, t1_us, t1_d) = run_bench(64);
+    assert_eq!(t0_d, t1_d);
+    println!(
+        "owned_async handler(n={n}, calls={calls}): Tier0={t0_rps:.0} req/s ({t0_us:.2} us/req) vs Tier1={t1_rps:.0} req/s ({t1_us:.2} us/req) -> {:.2}x",
+        t1_rps / t0_rps
+    );
+}

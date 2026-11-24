@@ -544,8 +544,8 @@ pub(super) fn compile_trampoline(
     builder.seal_block(entry);
 
     let ctx_ptr = builder.block_params(entry)[0];
-    let zero_depth = builder.ins().iconst(types::I64, 0);
-    let mut call_args = vec![ctx_ptr, zero_depth];
+    let init_rem = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_MAX_DEPTH);
+    let mut call_args = vec![ctx_ptr, init_rem];
     let mut slot_idx = 0i32;
     for p in &func.signature.parameters {
         let layout = ShapeLayout::of(p).ok_or("unsupported parameter shape")?;
@@ -664,7 +664,7 @@ pub(super) fn compile_function(
     builder.switch_to_block(prologue);
     let params: Vec<ClifVal> = builder.block_params(prologue).to_vec();
     let ctx_ptr = params[0];
-    let caller_depth = params[1];
+    let depth_rem = params[1];
     let mut p_cursor = 2usize;
     for (&p_reg, p_shape) in func.parameters.iter().zip(&func.signature.parameters) {
         let n = ShapeLayout::of(p_shape).ok_or("unsupported param shape")?.slots.len();
@@ -673,9 +673,7 @@ pub(super) fn compile_function(
     }
 
     let fast_ret = uses_fast_single_ret(func);
-    let next_depth = builder.ins().iadd_imm(caller_depth, 1);
-    let max_depth = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_MAX_DEPTH);
-    let depth_over = builder.ins().icmp(IntCC::UnsignedGreaterThan, next_depth, max_depth);
+    let depth_over = builder.ins().icmp_imm(IntCC::Equal, depth_rem, 0);
     let enter_ok = builder.create_block();
     builder.ins().brif(depth_over, depth_fail, &[], enter_ok, &[]);
 
@@ -691,12 +689,13 @@ pub(super) fn compile_function(
     }
 
     builder.switch_to_block(enter_ok);
-    let peak = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_PEAK_DEPTH);
-    let is_new_peak = builder.ins().icmp(IntCC::UnsignedGreaterThan, next_depth, peak);
+    let next_rem = builder.ins().iadd_imm(depth_rem, -1);
+    let min_rem = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_PEAK_DEPTH);
+    let is_new_min = builder.ins().icmp(IntCC::UnsignedLessThan, next_rem, min_rem);
     let update_peak = builder.create_block();
-    builder.ins().brif(is_new_peak, update_peak, &[], mir_blocks[0], &[]);
+    builder.ins().brif(is_new_min, update_peak, &[], mir_blocks[0], &[]);
     builder.switch_to_block(update_peak);
-    builder.ins().store(MemFlags::trusted(), next_depth, ctx_ptr, OFF_PEAK_DEPTH);
+    builder.ins().store(MemFlags::trusted(), next_rem, ctx_ptr, OFF_PEAK_DEPTH);
     builder.ins().jump(mir_blocks[0], &[]);
 
     // Shared fault epilogue (depth is passed by register, so no restore store needed).
@@ -850,7 +849,7 @@ pub(super) fn compile_function(
                         continue;
                     }
                     let callee = callee_refs[name];
-                    let mut cargs = vec![ctx_ptr, next_depth];
+                    let mut cargs = vec![ctx_ptr, next_rem];
                     for a in args {
                         cargs.extend_from_slice(&regs[a.0]);
                     }
@@ -896,7 +895,7 @@ pub(super) fn compile_function(
                         continue;
                     }
                     let callee = callee_refs[name];
-                    let mut cargs = vec![ctx_ptr, next_depth];
+                    let mut cargs = vec![ctx_ptr, next_rem];
                     for a in args {
                         cargs.extend_from_slice(&regs[a.0]);
                     }
