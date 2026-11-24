@@ -22,6 +22,8 @@
 | case 分支守卫与回退 | [case_guards](data-structures/case_guards.cer) | `ucell run-project examples/data-structures case_guards` |
 | 链表构造与类型上下文 | [list_literals](data-structures/list_literals.cer) | `ucell run-project examples/data-structures list_literals` |
 | Shell 定义与模块 | [shell](shell/README.md) | `ucell shell` |
+| OTP 综合（GenServer/Supervisor/App/Distributed） | [otp-demo](otp-demo/src/main.cer) | `ucell run-project examples/otp-demo main --json` |
+| Rust NIF 原生扩展（`cdylib` 直调） | [rust-nif](rust-nif/src/main.cer) | `ucell compile examples/rust-nif && ucell run-project examples/rust-nif main --json` |
 | Actor 请求与回复 | [receive-ref](receive-ref/README.md) | `ucell run examples/receive-ref/clauses.cer --json` |
 | TCP 和监督连接池 | [tcp-service](tcp-service/README.md)、[supervised-pool](supervised-pool/README.md) | 按各示例中的配置运行 |
 | 完整 HTTP 服务 | [http-service](http-service/README.md) | 按示例启动服务，再检查健康接口 |

@@ -1,46 +1,75 @@
 # ucell
 
-ucell 是一门静态类型的 Actor 语言，源文件扩展名为 `.cer`。`ucell` 运行源码和交互式 Shell，`ucellc` 检查及编译代码，`ucell-noded` 提供节点发现。当前工作区版本为 **1.0.0-rc.1**。[发布范围与验收](docs/release/1.0范围冻结.md)
+ucell 是一门静态类型的 Actor 编程语言（源文件扩展名 `.cer`），兼具 **Erlang 风格简洁语法 / 模块工程 / OTP 并发容错** 与 **静态类型检查 / Tier 1 内嵌 Cranelift JIT / LLVM 原生 AOT**。
+
+对外提供统一主可执行文件 **`ucell`**（集成编译器前端、VM、Tier 1 Cranelift JIT、项目依赖管理、打包发布、签名热更新、API 文档生成与交互式 Shell）；`ucell-noded` 提供分布式节点发现，旧 `ucellc` 保留用于底层 `emit-mir` / `emit-llvm` 调试。当前工作区版本为 **1.0.0-rc.1**。[发布范围与验收](docs/release/1.0范围冻结.md)
+
+## 核心特性
+
+- **纯 Erlang 风格 + 静态类型**：扁平唯一模块名（`module math.` 可省略）、显式导出列表（`export [add/2, User].` / `export_all.`）、免 `import` 跨模块调用（`mod:func()`、`mod::Type`、`?mod:MACRO`）、`if` / `case` 模式匹配（支持 `A | B` 或模式与 `x @ Pat` 整值绑定）、区间循环 `for i in 0..n` / `0..=n`、字符串插值 `"hi ${name}"`、严格比较 `=:=` / `=/=`、系统宏 `?CASE` / `?IF`。
+- **双执行层与高性能**：Tier 0 字节码/MIR 解释器 + **Tier 1 内嵌 Cranelift JIT**（支持全量嵌套容器 `Tuple`/`Struct`/`Vec`/`Map` 含 `Enum`/`String`/`Heap<Term>`，零外部依赖）+ **LLVM 原生 AOT**。
+- **统一工程与 4 种编译产物**：支持 `ucell.config`（兼容 `rebar.config`）与 `uMakefile`（兼容 `Emakefile`），内置 `ucell get-deps`（Git / 本地路径依赖与 `ucell.lock` 锁文件）和自动依赖拉取。
+- **Rust NIF 原生扩展（`ucell-nif`）**：在 `ucell.config` 中声明 `{nifs, [{lib, "native/lib"}]}`，直接编译 Rust `cdylib` 并在 `.cer` 中以 `lib:func(...)` 原生调用。
+- **22 个内置标准库模块（含 OTP 抽象层）**：涵盖基础/数值/集合/I/O/JSON/`std_term`（动态 `Term`/Any）以及 `std_gen_server`、`std_supervisor`、`std_application`、`std_distributed`，免 `import` 直调，配套 `ucell doc` 自动生成 [标准库 API 文档](docs/api/README.md)。
 
 ## 快速开始
 
-Windows 下使用 Rust 和 MSVC 构建。直接运行 `.cer` 和使用 Shell 由 VM 执行。生成原生程序时还需要 clang 和平台链接器。
+Windows 下使用 Rust 和 MSVC 构建。直接运行 `.cer`、打包 `.ucp` 和使用 Shell 由 VM + 内嵌 Cranelift JIT 执行；生成原生可执行文件（`ucell build`）时还需要 `clang` 和平台链接器。
 
 ```powershell
-cargo build --locked -p ucell -p ucellc -p ucell-noded
+cargo build --locked -p ucell -p ucell-noded
 .\target\debug\ucell.exe run examples/hello-stdout/main.cer
 .\target\debug\ucell.exe shell
 ```
 
-同步 CPU 程序可以预先编译成原生可执行文件，再把产物部署到同平台的机器。编译机需要 clang 和平台链接器。
+### 项目工作流与 4 种编译模式
 
 ```powershell
-.\target\debug\ucell.exe build examples/hello-stdout/main.cer target/hello.exe
-.\target\hello.exe
-.\target\debug\ucell.exe build-project examples/module-project app.main target/app.exe
+# 1. 创建新项目 & 拉取依赖（ucell.config / uMakefile）
+.\target\debug\ucell.exe new my_app
+.\target\debug\ucell.exe get-deps my_app
+
+# 2. 四种编译 / 打包模式
+.\target\debug\ucell.exe build my_app                 # 方式 1：原生 AOT 可执行文件
+.\target\debug\ucell.exe compile my_app               # 方式 2：VM 增量模块产物（ebin/*.ucm）
+.\target\debug\ucell.exe pack my_app                  # 方式 3：跨平台单文件模块包（dist/*.ucp）
+.\target\debug\ucell.exe escriptize my_app            # 方式 4：可直接运行的单文件包
+
+# 3. 运行、热更新与 API 文档生成
+.\target\debug\ucell.exe run-project examples/otp-demo main --json
+.\target\debug\ucell.exe run dist/my_app.ucp
+.\target\debug\ucell.exe upgrade my_app --signing-key <key.json> --target <node-url>
+.\target\debug\ucell.exe doc stdlib/std --out docs/api
 ```
+
+### 交互式 Shell
 
 ```text
 1> n = 21;
 2> if n > 0 -> n * 2; _ -> 0 end
 42
-3> quit()
+3> std_math:clamp(n, 0, 10)
+10
+4> quit()
 ```
 
-VM 用**执行能量（ATP）**估算并限制单次运行的工作量。运行源码时可用 `--fuel` 设定额度，默认 10,000,000。函数调用共用额度，额度不足时返回 `E_FUEL`。字节码按段执行和计费，`fuelUsed`、`steps` 和逻辑内存峰值用于观察运行情况，数值和限额附近的停止位置可以随执行器或版本变化。耗时和内存分别由 `--timeout-ms` 和 `--memory-bytes` 限制。
+### 资源预算与 Actor 调度
 
-Actor 调度使用可续跑的时间片。时间片用完后，就绪 Actor 排回队尾，下一次继续执行。同优先级按这一规则公平轮转，Actor 优先级仍待实现。取消和 deadline 在安全点响应，长时间的运行时操作需要自己的安全点才能缩短响应延迟。
+VM 用**执行能量（ATP）**估算并限制单次运行的工作量。运行源码时可用 `--fuel` 设定额度（默认 10,000,000），额度不足时返回 `E_FUEL`。耗时和内存分别由 `--timeout-ms` 和 `--memory-bytes` 限制。
+
+Actor 调度使用可续跑的时间片；时间片用完后，就绪 Actor 排回队尾轮转执行。取消和 deadline 在安全点响应。
 
 ## 仓库结构
 
 | 目录 | 用途 |
 | --- | --- |
-| [src/](src/README.md) | Rust 系统实现，包括 CLI、编译器、VM、Actor 调度、I/O、网络与本机接口 |
-| [stdlib/](stdlib/README.md) | `.cer` 标准库的源码目录与实现约定 |
-| [tests/](tests/README.md) | 功能、语法、端到端回归和性能对照 |
-| [examples/](examples/README.md) | 可运行的 `.cer` 程序和 Rust 嵌入示例 |
-| [docs/](docs/README.md) | 使用指南、语言参考、系统设计及工程记录 |
+| [src/](src/README.md) | Rust 系统实现：CLI、编译器、VM / Cranelift JIT、Actor 调度、I/O、网络、热更新与 Rust NIF |
+| [stdlib/](stdlib/README.md) | 22 个内置 `.cer` 标准库模块源码（含 OTP 4 模块与 `std_term`） |
+| [docs/api/](docs/api/README.md) | 由 `ucell doc` 自动生成的标准库 API 参考文档 |
+| [tests/](tests/README.md) | 功能、语法、端到端回归和四语言性能对照 |
+| [examples/](examples/README.md) | 可运行的 `.cer` 示例（含 `otp-demo`、`rust-nif`、HTTP/TCP、热更新与 Rust 嵌入） |
+| [docs/](docs/README.md) | 语言参考、Shell 指南、系统设计、开发路线图及工程记录 |
 | [include/](include/) | 对外的 C ABI 头文件 |
 | [scripts/](scripts/) | 发布打包工具 |
 
-继续阅读[语言参考](docs/language/语言参考.md)、[Shell 指南](docs/guide/Shell.md)、[测试入口](tests/README.md)或[Windows 候选包使用说明](docs/release/Windows候选包.md)。
+继续阅读[语言参考](docs/language/语言参考.md)、[标准库 API 文档](docs/api/README.md)、[Shell 指南](docs/guide/Shell.md)、[测试入口](tests/README.md)或[Windows 候选包使用说明](docs/release/Windows候选包.md)。
