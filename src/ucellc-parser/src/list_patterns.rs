@@ -604,6 +604,11 @@ impl Parser<'_> {
                     if fields.len() == MAX_TUPLE_FIELDS { return self.fail("tuple pattern exceeds 32 fields"); }
                     fields.push((String::new(), self.list_element_pattern(depth + 1)?));
                 } else {
+                    if self.eat("..") {
+                        let _ = self.eat(",");
+                        self.expect("}")?;
+                        break;
+                    }
                     let field = self.name()?;
                     if fields.iter().any(|(old, _)| old == &field) { return self.fail("duplicate struct pattern field"); }
                     let value = if self.eat(":") {

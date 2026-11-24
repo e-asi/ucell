@@ -71,6 +71,7 @@ struct Loader{
  visiting:HashSet<String>,
  loaded:HashSet<String>,
  modules:Vec<Module>,
+ exported_macros:ucellc_parser::MacroDefinitions,
 }
 impl Loader{
  fn visit(&mut self,module:&str)->Result<()>{
@@ -113,11 +114,19 @@ impl Loader{
   if source.len() as u64>MAX_MODULE_BYTES{
    return fail(format!("module {module} grew past 1 MiB limit"));
   }
-  let parsed=ucellc_parser::parse_module_file(&source,&target).map_err(|errors|
+  self.visiting.insert(module.into());
+  for macro_mod in discovery::scan_macro_module_refs(&source) {
+   if macro_mod != module && self.module_exists(&macro_mod)? {
+    self.visit(&macro_mod)?;
+   }
+  }
+  self.visiting.remove(module);
+  let (parsed,module_macros)=ucellc_parser::parse_module_file_with_macros(&source,&target,&self.exported_macros).map_err(|errors|
    Error(errors.into_iter().map(|e|
     format!("{module}:{}..{}: {}",e.span.start,e.span.end,e.message)
    ).collect::<Vec<_>>().join("\n"))
   )?;
+  self.exported_macros.import_exported(module,&module_macros);
   if let Some(declared) = parsed.module.as_deref() {
    if declared != module && standard_module(module).is_none() {
     return fail(format!(
@@ -620,7 +629,7 @@ pub fn link_standard_imports(mut program:Program)->Result<Program>{
   return fail("standalone module name shadows a bundled standard module");
  }
  let entry=module.as_deref().unwrap_or("<source>");
- let mut loader=Loader{root:None,visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new()};
+ let mut loader=Loader{root:None,visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:ucellc_parser::MacroDefinitions::default()};
  loader.add_module(entry,program)?;
  link_modules(&loader.modules,entry,false,Some(entry))
 }
@@ -628,7 +637,7 @@ fn load_profile(root:&Path,entry:&str,native_entry:bool)->Result<Program>{
  if !valid_module(entry){return fail("invalid root module");}
  let root=root.canonicalize().map_err(|error|Error(format!("cannot canonicalize project root: {error}")))?;
  if !root.is_dir(){return fail("project root must be a directory");}
- let mut loader=Loader{root:Some(root),visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new()};
+ let mut loader=Loader{root:Some(root),visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:ucellc_parser::MacroDefinitions::default()};
  loader.visit(entry)?;
  let root_module=loader.modules.last().ok_or_else(||Error("empty module project".into()))?;
  let entry_main=root_module.program.items.iter().find_map(|item|
@@ -1109,6 +1118,30 @@ main(): i64 -> math:helper(21).
 "#).unwrap();
   let err=load(&root,"main").expect_err("private function call must fail");
   assert!(err.0.contains("private function math.helper"), "unexpected error: {}", err.0);
+
+  // Cross-module exported macro `?common:ADD(a, b)` and `?common:BASE` work,
+  // while unexported `?common:SECRET` is rejected.
+  fs::write(root.join("common.cer"), r#"
+module common.
+export [?BASE, ?ADD/2].
+-define(BASE, 10).
+-define(ADD(A, B), (A) + (B)).
+-define(SECRET, 999).
+"#).unwrap();
+  fs::write(root.join("main.cer"), r#"
+module main.
+main(): i64 -> ?common:ADD(?common:BASE, 32).
+"#).unwrap();
+  let linked=load(&root,"main").expect("exported cross-module macro should expand");
+  let ir=ucellc_llvm::emit_ir(&linked).unwrap();
+  assert!(ir.contains("define i64 @ucell_main()"));
+
+  fs::write(root.join("main.cer"), r#"
+module main.
+main(): i64 -> ?common:SECRET.
+"#).unwrap();
+  let err=load(&root,"main").expect_err("unexported remote macro must fail");
+  assert!(err.0.contains("undefined macro ?common:SECRET"), "unexpected error: {}", err.0);
   fs::remove_dir_all(root).unwrap();
  }
 }

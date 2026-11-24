@@ -888,7 +888,7 @@ fn m1_m2_erlang_syntax_matches_mir_and_cranelift_jit() {
     let program = build_program(
         r#"
         module demo.
-        export [calc/1, greet/1, strict_checks/1].
+        export [calc/1, greet/1, strict_checks/1, or_and_at_patterns/3].
 
         struct Pair { x: i64, y: i64 }
 
@@ -923,10 +923,24 @@ fn m1_m2_erlang_syntax_matches_mir_and_cranelift_jit() {
             diff_type_eq = n =:= "42",
             diff_type_ne = n =/= "42",
             same andalso (not diff_type_eq) andalso diff_type_ne.
+
+        or_and_at_patterns(tag: atom, x: i64, y: i64): i64 ->
+            code = case tag of
+                'init' | 'pending' | 'timeout' -> 10;
+                'ok' -> 1;
+                _ -> 0
+            end,
+            whole = case Pair { x, y } of
+                p @ Pair { x: px, .. } when px > 0 -> p.x + p.y;
+                _ -> 0
+            end,
+            code + whole.
         "#,
     );
     assert_matches_mir(&program, "calc", &[Value::I64(5)]);
     assert_matches_mir(&program, "greet", &[Value::Text("ucell".into())]);
     assert_matches_mir(&program, "strict_checks", &[Value::I64(42)]);
     assert_matches_mir(&program, "strict_checks", &[Value::I64(7)]);
+    assert_matches_mir(&program, "or_and_at_patterns", &[Value::Atom("pending".into()), Value::I64(20), Value::I64(12)]);
+    assert_matches_mir(&program, "or_and_at_patterns", &[Value::Atom("ok".into()), Value::I64(-1), Value::I64(5)]);
 }

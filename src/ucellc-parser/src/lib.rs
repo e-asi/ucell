@@ -681,20 +681,71 @@ impl Parser<'_>{
    _=>self.fail("expected bool, integer, atom, or _ pattern"),
   }
  }
+ fn case_pattern_with_alias(&mut self)->Result<(list_patterns::CasePattern,Option<String>),Diagnostic>{
+  let alias=if matches!(
+   (&self.current().kind,self.tokens.get(self.pos+1).map(|t|&t.kind)),
+   (Kind::Ident(_),Some(Kind::Symbol("@")))
+  ){
+   let name=self.binding_name()?;
+   self.expect("@")?;
+   Some(name)
+  }else{None};
+  Ok((self.case_pattern()?,alias))
+ }
  fn case_expression(&mut self)->Result<Expr,Diagnostic>{
   let id=self.binding_id();
   self.expect("case")?;
   let scrutinee=self.expression(0)?;
   self.expect("of")?;
+  let scrutinee_var=format!("__ucell_case_whole_{id}");
+  let mut has_alias=false;
   let mut arms=Vec::new();
   loop{
-   let pattern=self.case_pattern()?;
-   let (arm,control)=self.pattern_branch(pattern,true)?;
-   arms.push(arm);
+   let first=self.case_pattern_with_alias()?;
+   let mut alternatives=vec![first];
+   while self.eat("|"){
+    alternatives.push(self.case_pattern_with_alias()?);
+   }
+   let mut iter=alternatives.into_iter();
+   let (first_pat,first_alias)=iter.next().expect("at least one case pattern");
+   let (mut first_arm,control)=self.pattern_branch(first_pat,true)?;
+   let guard_template=first_arm.guard.clone();
+   let body_template=first_arm.body.clone();
+   if let Some(alias)=first_alias{
+    has_alias=true;
+    first_arm.bind_reply(alias,&scrutinee_var);
+   }
+   arms.push(first_arm);
+   for (extra_pat,extra_alias) in iter{
+    let mut extra_arm=list_patterns::CaseArm{
+     pattern:extra_pat,
+     guard:guard_template.clone(),
+     body:body_template.clone(),
+    };
+    if let Some(alias)=extra_alias{
+     has_alias=true;
+     extra_arm.bind_reply(alias,&scrutinee_var);
+    }
+    arms.push(extra_arm);
+   }
    if self.eat("end"){break;}
    if !control{self.expect(";")?;}
   }
-  self.lower_list_case(scrutinee,arms,&id)
+  if has_alias{
+   let inner=self.lower_list_case(Expr::Variable(scrutinee_var.clone()),arms,&id)?;
+   Ok(Expr::Case{
+    scrutinee:Box::new(Expr::Boolean(true)),
+    arms:vec![MatchArm{
+     pattern:Pattern::Wildcard,
+     body:vec![
+      Statement::Let{name:scrutinee_var,ty:None,value:scrutinee},
+      Statement::Expr(inner),
+     ],
+    }],
+   })
+  }else{
+   self.lower_list_case(scrutinee,arms,&id)
+  }
  }
  fn receive_expression(&mut self)->Result<Expr,Diagnostic>{
   let position=self.current().span.start;
@@ -1397,9 +1448,16 @@ pub fn parse_file(source:&str,path:&std::path::Path)->Result<Program,Vec<Diagnos
 }
 /// Keep aliases available for a module linker to resolve in their declaring scope.
 pub fn parse_module_file(source:&str,path:&std::path::Path)->Result<Program,Vec<Diagnostic>>{
+ parse_module_file_with_macros(source,path,&MacroDefinitions::default()).map(|(program,_)|program)
+}
+/// Parse a module file with exported macros from already-loaded peer modules
+/// available under `?module:MACRO`, returning both AST and this module's macros.
+pub fn parse_module_file_with_macros(
+ source:&str,path:&std::path::Path,external_macros:&MacroDefinitions,
+)->Result<(Program,MacroDefinitions),Vec<Diagnostic>>{
  let context=SourceContext{file:source_file_name(path),synthetic_prefix_bytes:0,snippet:false};
- parse_shell_source(source,context,&[],&MacroDefinitions::default(),None,&ReplySelectors::new(),&[])
-  .map(|(program,_,_)|program)
+ parse_shell_source(source,context,&[],external_macros,None,&ReplySelectors::new(),&[])
+  .map(|(program,macros,_)|(program,macros))
 }
 pub fn parse_source(
  source:&str,context:SourceContext<'_>,constants:&[Function],macros:&MacroDefinitions,

@@ -50,6 +50,14 @@ impl MacroDefinitions {
     pub fn is_exported(&self, name: &str, arity: Option<usize>) -> bool {
         self.0.get(&(name.to_owned(), arity)).is_some_and(|d| d.exported)
     }
+
+    pub fn import_exported(&mut self, module: &str, other: &MacroDefinitions) {
+        for ((name, arity), def) in &other.0 {
+            if def.exported && !name.contains(':') {
+                self.0.insert((format!("{module}:{name}"), *arity), Arc::clone(def));
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -399,7 +407,14 @@ impl Parser<'_> {
             return Err(span_error(call, "?? requires a macro parameter inside its definition"));
         }
         self.expect("?")?;
-        let name = self.name()?;
+        let mut name = self.name()?;
+        let qualified_remote = if self.eat(":") {
+            let member = self.name()?;
+            name = format!("{name}:{member}");
+            true
+        } else {
+            false
+        };
         let mut arguments = Vec::new();
         let arity = if self.eat("(") {
             if !self.at(")") {
@@ -412,7 +427,7 @@ impl Parser<'_> {
             self.expect(")")?;
             Some(arguments.len())
         } else { None };
-        if builtin(&name) {
+        if !qualified_remote && builtin(&name) {
             if matches!(name.as_str(), "CASE" | "IF") {
                 return self.builtin_call_macro(&name, arity, &arguments, call);
             }

@@ -3,6 +3,36 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use ucellc_parser::{Expr, Function, Item, MatchArm, Pattern, Program, Statement, Type, TypeDecl};
 
+/// Pre-scan raw source for `?mod:MACRO` references so peer modules exporting
+/// macros are loaded before parsing this module.
+pub(super) fn scan_macro_module_refs(source: &str) -> Vec<String> {
+    let bytes = source.as_bytes();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'?' {
+            let start = i + 1;
+            let mut j = start;
+            if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b':' && bytes.get(j + 1) != Some(&b':') {
+                    let mod_name = &source[start..j];
+                    if seen.insert(mod_name.to_owned()) {
+                        out.push(mod_name.to_owned());
+                    }
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Scan `root` recursively (bounded) for a flat module `<name>.cer`.
 /// Rejects duplicate module files with the same flat name in different directories.
 pub(super) fn find_flat_module_file(root: &Path, module: &str) -> Result<Option<PathBuf>, String> {
