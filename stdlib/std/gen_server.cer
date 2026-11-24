@@ -1,0 +1,61 @@
+//! OTP `GenServer` 通用有状态服务契约与辅助模块。
+module std_gen_server.
+export_all.
+
+/// 同步调用（`handle_call`）标准返回值。
+enum CallReply<R, S> {
+    Reply({R, S}),
+    NoReply(S),
+    Stop({atom, R, S})
+}
+
+/// 异步投递（`handle_cast` / `handle_info`）标准返回值。
+enum CastReply<S> {
+    NoReply(S),
+    Stop({atom, S})
+}
+
+/// 同步调用超时与错误分类。
+enum CallError {
+    Timeout,
+    Exit(String),
+    Cancelled
+}
+
+/// `GenServer` 同步请求选项。
+struct CallOptions { timeout_ms: u64 }
+
+/// 返回 OTP 默认同步调用超时（5000 毫秒）。
+default_timeout_ms(): u64 -> 5000.
+
+/// 构造指定超时毫秒数的 `CallOptions`。
+options(timeout_ms: u64): CallOptions ->
+    CallOptions { timeout_ms }.
+
+/// 构造 `CallReply::Reply`，向调用方回复 `resp` 并提交新状态 `next_state`。
+reply<R, S>(resp: R, next_state: S): CallReply<R, S> ->
+    CallReply::Reply({resp, next_state}).
+
+/// 构造 `CallReply::NoReply`，延迟回复并提交新状态 `next_state`。
+noreply_call<R, S>(next_state: S): CallReply<R, S> ->
+    CallReply::NoReply(next_state).
+
+/// 构造 `CallReply::Stop`，回复 `resp` 后以 `reason` 优雅停止服务。
+stop_call<R, S>(reason: atom, resp: R, next_state: S): CallReply<R, S> ->
+    CallReply::Stop({reason, resp, next_state}).
+
+/// 构造 `CastReply::NoReply`，提交新状态 `next_state` 继续运行。
+noreply<S>(next_state: S): CastReply<S> ->
+    CastReply::NoReply(next_state).
+
+/// 构造 `CastReply::Stop`，以 `reason` 优雅停止服务。
+stop_cast<S>(reason: atom, next_state: S): CastReply<S> ->
+    CastReply::Stop({reason, next_state}).
+
+/// 将 `receive(ref, ..., timeout)` 的原始结果归一化为 `Result<R, CallError>`。
+unwrap_call_result<R>(raw: Result<Option<R>, String>): Result<R, CallError> ->
+    case raw of
+        Ok(Some(value)) -> Ok(value);
+        Ok(None) -> Err(CallError::Timeout);
+        Err(reason) -> Err(CallError::Exit(reason))
+    end.

@@ -1,0 +1,40 @@
+//! OTP 分布式节点状态查询与集群视图封装模块。
+module std_distributed.
+export_all.
+
+/// 集群节点快照：本机节点名、已连接对端列表与对端数量。
+struct ClusterSnapshot {
+    local_node: String,
+    peers: Vec<String>,
+    peer_count: u64
+}
+
+/// 返回当前节点的完整节点名（如 `alpha@127.0.0.1`）。
+self_node(): String ->
+    node_name().
+
+/// 返回当前已连接的远程节点名称列表。
+peers(): Vec<String> ->
+    nodes().
+
+/// 返回当前已连接的远程节点数量。
+peer_count(): u64 ->
+    len(nodes()).
+
+/// 判断指定目标节点名当前是否处于已连接状态。
+is_connected(target: String): bool ->
+    connected = nodes(),
+    n = len(connected),
+    i: u64 = 0,
+    while i < n begin
+        if str:eq(clone(connected[i]), clone(target)) -> return true; end
+        i += 1;
+    end,
+    false.
+
+/// 获取当前节点的集群连接快照。
+snapshot(): ClusterSnapshot ->
+    local_node = node_name(),
+    peer_list = nodes(),
+    count = len(peer_list),
+    ClusterSnapshot { local_node, peers: peer_list, peer_count: count }.

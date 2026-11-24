@@ -29,9 +29,12 @@ const LIST_TAIL_HELPER: &str = "read_pattern_tail";
 
 fn standard_module(name: &str) -> Option<&'static str> {
     Some(match name {
+        "std.application" | "std_application" => include_str!("../../../stdlib/std/application.cer"),
         "std.bigint" | "std_bigint" => include_str!("../../../stdlib/std/bigint.cer"),
         "std.decimal" | "std_decimal" => include_str!("../../../stdlib/std/decimal.cer"),
+        "std.distributed" | "std_distributed" => include_str!("../../../stdlib/std/distributed.cer"),
         "std.fs" | "std_fs" => include_str!("../../../stdlib/std/fs.cer"),
+        "std.gen_server" | "std_gen_server" => include_str!("../../../stdlib/std/gen_server.cer"),
         "std.hex" | "std_hex" => include_str!("../../../stdlib/std/hex.cer"),
         "std.io" | "std_io" => include_str!("../../../stdlib/std/io.cer"),
         "std.json" | "std_json" => include_str!("../../../stdlib/std/json.cer"),
@@ -43,6 +46,7 @@ fn standard_module(name: &str) -> Option<&'static str> {
         "std.set" | "std_set" => include_str!("../../../stdlib/std/set.cer"),
         "std.stack" | "std_stack" => include_str!("../../../stdlib/std/stack.cer"),
         "std.string" | "std_string" => include_str!("../../../stdlib/std/string.cer"),
+        "std.supervisor" | "std_supervisor" => include_str!("../../../stdlib/std/supervisor.cer"),
         "std.term" | "std_term" => include_str!("../../../stdlib/std/term.cer"),
         "std.test" | "std_test" => include_str!("../../../stdlib/std/test.cer"),
         "std.time" | "std_time" => include_str!("../../../stdlib/std/time.cer"),

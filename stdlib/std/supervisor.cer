@@ -1,0 +1,76 @@
+//! OTP 声明式监督树（`Supervisor`）策略与子进程规格模块。
+module std_supervisor.
+export_all.
+
+/// 监督树重启策略（对应 Erlang OTP 三大标准策略）。
+enum Strategy {
+    OneForOne,
+    OneForAll,
+    RestForOne
+}
+
+/// 子进程重启模式。
+enum Restart {
+    Permanent,
+    Transient,
+    Temporary
+}
+
+/// 监督器全局配置：重启策略与熔断窗口（`max_seconds` 秒内最多重启 `max_restarts` 次）。
+struct SupFlags {
+    strategy: Strategy,
+    max_restarts: u64,
+    max_seconds: u64
+}
+
+/// 子进程声明规格（`ChildSpec`）。
+struct ChildSpec {
+    id: String,
+    restart: Restart,
+    max_restarts: u64,
+    window_ms: u64
+}
+
+/// 将 `Strategy` 枚举转换为运行时 `supervision(...)` 所需的策略名字符串。
+strategy_name(strategy: Strategy): String ->
+    case strategy of
+        Strategy::OneForOne -> "one_for_one";
+        Strategy::OneForAll -> "one_for_all";
+        Strategy::RestForOne -> "rest_for_one"
+    end.
+
+/// 将 `Restart` 枚举转换为运行时 `supervise(...)` 所需的重启策略字符串。
+restart_name(restart: Restart): String ->
+    case restart of
+        Restart::Permanent -> "permanent";
+        Restart::Transient -> "transient";
+        Restart::Temporary -> "temporary"
+    end.
+
+/// 构造监督器配置。
+flags(strategy: Strategy, max_restarts: u64, max_seconds: u64): SupFlags ->
+    SupFlags { strategy, max_restarts, max_seconds }.
+
+/// 返回 OTP 默认监督器配置（`OneForOne`，5 秒内最多重启 3 次）。
+default_flags(): SupFlags ->
+    SupFlags { strategy: Strategy::OneForOne, max_restarts: 3, max_seconds: 5 }.
+
+/// 将监督器熔断窗口转换为毫秒数。
+window_ms(sup: SupFlags): u64 ->
+    sup.max_seconds * 1000.
+
+/// 构造自定义子进程规格（默认 5 秒窗口内最多重启 3 次）。
+child_spec(id: String, restart: Restart): ChildSpec ->
+    ChildSpec { id, restart, max_restarts: 3, window_ms: 5000 }.
+
+/// 构造常驻子进程规格（任何退出均重启）。
+permanent_child(id: String): ChildSpec ->
+    child_spec(id, Restart::Permanent).
+
+/// 构造异常重启子进程规格（仅异常崩溃时重启，正常退出不重启）。
+transient_child(id: String): ChildSpec ->
+    child_spec(id, Restart::Transient).
+
+/// 构造临时子进程规格（退出后不重启）。
+temporary_child(id: String): ChildSpec ->
+    child_spec(id, Restart::Temporary).

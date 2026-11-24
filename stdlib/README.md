@@ -24,6 +24,10 @@
 | `std_stack`（`std.stack`） | `Stack<T>` | `new`、`size`、`push`、`pop`，后进先出 |
 | `std_set`（`std.set`） | `Set<T>` | `new`、`size`、`contains`、`insert`、`remove` |
 | `std_tree`（`std.tree`） | `Tree<T>` | `new`、`node`、`split`、`size` |
+| `std_gen_server`（`std.gen_server`） | `CallReply` / `CastReply` / `CallError` | OTP GenServer 风格回调契约：`default_timeout_ms`、`options`、`reply`、`noreply_call`、`stop_call`、`noreply`、`stop_cast`、`unwrap_call_result` |
+| `std_supervisor`（`std.supervisor`） | `Strategy` / `Restart` / `SupFlags` / `ChildSpec` | OTP 监督树策略与子规格：`strategy_name`、`restart_name`、`flags`、`default_flags`、`window_ms`、`child_spec`、`permanent_child`、`transient_child`、`temporary_child` |
+| `std_application`（`std.application`） | `StartType` / `AppStatus` / `AppSpec` | OTP 应用生命周期与环境变量：`spec`、`with_env`、`get_env`、`is_shutdown_requested`、`request_shutdown`、`wait_shutdown`、`args` |
+| `std_distributed`（`std.distributed`） | `ClusterSnapshot` | 分布式节点集群观测：`self_node`、`peers`、`peer_count`、`is_connected`、`snapshot` |
 
 ## 数值
 
