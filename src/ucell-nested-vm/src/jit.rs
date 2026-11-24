@@ -10,6 +10,9 @@
 //! control checks on entry and exit only; `Program::run_jit` automatically
 //! routes calls with stricter controls (a tight fuel budget, cancellation,
 //! deadline, or narrowed limits) to an interpreter instead of ignoring them.
+//! Successful native results set `Stats::jit_unaccounted` (and the CLI JSON
+//! report adds `"accounted":false`) rather than publishing zeros as if they
+//! were measured fuel/step/memory usage.
 //! An out-of-line tick at every block entry was measured at +18% to +766% on
 //! the micro kernels, so an inlined BEAM-style reduction counter is a
 //! separate codegen change, not something to bolt onto a correctness fix.

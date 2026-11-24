@@ -60,7 +60,11 @@ fn reject(mut incoming:Incoming,reason:&str){
  loop{match incoming.reject(reason){Ok(receipt)=>{let _=receipt.wait(until.saturating_duration_since(Instant::now()));return;},Err((rpc::Error::Full,retained))if Instant::now()<until=>{incoming=retained;std::thread::sleep(Duration::from_millis(1));},Err(_)=>return}}
 }
 pub(super) fn run(config:config::Node,check:bool)->Result<()>{
- let options=crate::spawn::Options{bundles:vec![config.common.bundle.clone()],trusted:config.common.trusted.clone(),allow:config.entries.iter().map(|entry|entry.key.clone()).collect(),minimum_counter:config.common.minimum,capacity:64};
+ let mut counter_store=std::env::var_os("UCELL_PUBLISH_STATE_DIR").map(|d|crate::release_journal::CounterStore::load_or_init(Path::new(&d),config.common.minimum)).transpose()?;
+ let effective_minimum=counter_store.as_ref().map_or(config.common.minimum,|s|s.floor());
+ let mut config=config;
+ config.common.minimum=effective_minimum;
+ let options=crate::spawn::Options{bundles:vec![config.common.bundle.clone()],trusted:config.common.trusted.clone(),allow:config.entries.iter().map(|entry|entry.key.clone()).collect(),minimum_counter:effective_minimum,capacity:64};
  let runtime=resident::Config{attached_node:true,..Default::default()};
  let mut catalog=crate::spawn::Catalog::load(&options,runtime).map_err(diagnostics)?;
  let mut policies=BTreeMap::new();let mut plans=vec![];
@@ -112,7 +116,12 @@ pub(super) fn run(config:config::Node,check:bool)->Result<()>{
    // Preserve exact coordinator identity while terminal groups become callable again.
    installed.history.push((identity,reply.clone()));
    emit("publication",&[("transaction",format!("{:?}",reply.transaction.parts())),("phase",format!("{:?}",reply.phase)),("release",crate::spawn::release_hex(&reply.release)),("actors",reply.actors.to_string())])?;
-   if reply.phase==Phase::Released{releases+=1;}
+   if reply.phase==Phase::Released{
+    releases+=1;
+    if let Some(store)=&mut counter_store{
+     if let Ok(next)=store.advance_after_commit(config.common.minimum){config.common.minimum=next;}
+    }
+   }
   }
   if config.exit_after.is_some_and(|limit|releases>=limit)&&calls.is_empty()&&node.peer_info(&config.coordinator).is_some_and(|info|!info.connected){break;}
   if Instant::now()>=registration_retry{

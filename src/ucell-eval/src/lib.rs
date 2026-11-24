@@ -10,6 +10,7 @@ mod node_status;
 #[path="deployment_tests.rs"] mod deployment_tests;
 pub mod resident;
 pub mod release_agent;
+pub mod release_journal;
 #[cfg(test)]
 #[path="socket_service_tests.rs"] mod socket_service_tests;
 #[cfg(test)]

@@ -9,21 +9,23 @@ fn read_line(socket:u64,limit:u64,deadline:u64)->Result<Binary,String>{
         Some(line) -> begin return Ok(line); end; None -> begin return Err("incomplete chunked body"); end
     end
 }
-fn append_wire(wire:Binary,part:Binary)->Result<Binary,String>{
-    if len(wire)+len(part)>98304 -> begin return Err("chunked wire budget exceeded"); end end
-    return std::binary::concat(wire,part);
-}
 fn read_chunked(socket:u64,deadline:u64)->Result<Binary,String>{
-    wire:Binary=<<>>;decoded:u64=0;chunks:u64=0;done:bool=false;
+    // Batch small fragments so each suspension carries a bounded number of parts.
+    parts:Vec<Binary>=vec_new();batch:Binary=<<>>;wire_bytes:u64=0;decoded:u64=0;chunks:u64=0;done:bool=false;
     while not done{
         header=read_line(socket,256,deadline)?;
         size=std::http::chunk_size(clone(header))?;
-        wire=append_wire(wire,header)?;
+        wire_bytes+=len(header);
+        if wire_bytes>98304 -> begin return Err("chunked wire budget exceeded"); end end
+        binary_extend(batch,header);
         if size==0 -> begin
             trailers:u64=0;blank:bool=false;
             while not blank{
                 line=read_line(socket,4096,deadline)?;
-                blank=len(line)==2;wire=append_wire(wire,line)?;
+                blank=len(line)==2;wire_bytes+=len(line);
+                if wire_bytes>98304 -> begin return Err("chunked wire budget exceeded"); end end
+                binary_extend(batch,line);
+                if len(batch)>=4096 -> begin vec_push(parts,batch);batch=<<>>; end end
                 if not blank -> begin trailers+=1;if trailers>100 -> begin return Err("too many chunk trailers"); end end  end end
             }
             done=true;
@@ -33,9 +35,14 @@ fn read_chunked(socket:u64,deadline:u64)->Result<Binary,String>{
             data=std::net::tcp_read_exact_or_shutdown_timeout(socket,size,remaining(deadline)?)?;
             tail=std::net::tcp_read_exact_or_shutdown_timeout(socket,2,remaining(deadline)?)?;
             if tail[0]!=13 orelse tail[1]!=10 -> begin return Err("chunk data needs CRLF"); end end
-            wire=append_wire(append_wire(wire,data)?,tail)?;
+            wire_bytes+=len(data)+len(tail);
+            if wire_bytes>98304 -> begin return Err("chunked wire budget exceeded"); end end
+            binary_extend(batch,data);binary_extend(batch,tail);
+            if len(batch)>=4096 -> begin vec_push(parts,batch);batch=<<>>; end end
          end end
     }
+    if len(batch)>0 -> begin vec_push(parts,batch); end end
+    wire=std::binary::concat_parts(parts)?;
     return std::http::decode_chunked(wire,65536);
 }
 fn response(status:u64,kind:String,body:Binary,close:bool)->Result<Binary,String>{

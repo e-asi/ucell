@@ -107,6 +107,13 @@ pub struct Stats{
  pub fuel_used:u64,pub steps:u64,pub max_depth:usize,
  /// Conservative accounted live bytes plus operation scratch, not host RSS.
  pub peak_memory_bytes:usize,
+ /// A whole-function JIT kernel has no per-operation accounting. When this is
+ /// true the counters above are zero by definition, NOT measurements: a caller
+ /// must not read them as "this program consumed no fuel/memory". Interpreter
+ /// and session paths leave it false and report real usage.
+ pub jit_unaccounted:bool,
+ /// Actual execution backend identifier (`bytecode-stack`, `bytecode`, `mir`, `jit`, etc.).
+ pub backend:&'static str,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Outcome{
@@ -277,11 +284,13 @@ impl Program{
  pub fn run_with_engine(&self,entry:&str,parameters:&[Value],options:Options,engine:Engine)->Outcome{
   if engine!=Engine::Mir{
    if let Some(code)=self.function_ids.get(entry).and_then(|&id|self.bytecode.get(id)).and_then(Option::as_ref){
-    return bytecode::run(&self.bytecode,code,parameters,options,engine);
+    let mut out=bytecode::run(&self.bytecode,code,parameters,options,engine);
+    out.stats.backend=if engine==Engine::BytecodeStack{"bytecode-stack"}else{"bytecode"};
+    return out;
    }
   }
   let mut runner=Runner{program:self,session:None,remaining:options.fuel,options,frames:Vec::new(),
-   pending:0,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output:Vec::new(),stats:Stats::default(),spare:FrameBuffers::default()};
+   pending:0,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output:Vec::new(),stats:Stats{backend:"mir",..Stats::default()},spare:FrameBuffers::default()};
   let result=match runner.execute(entry,parameters){
    Ok(reply)=>runner.settle_fuel().map(|()|reply),
    // A failing run still reports the fuel it actually spent. The original
@@ -297,8 +306,9 @@ impl Program{
 /// shared image on first use; later invocations call the entry directly.
 ///
 /// Prototype limits: the compiled body has no per-operation fuel, memory or
-/// cancellation checkpoints, so `stats` stays empty and only entry/exit
-/// control checks run on the host. Unsupported entries, parameter shapes,
+/// cancellation checkpoints, so successful JIT results are explicitly marked
+/// `stats.jit_unaccounted` instead of publishing zeros as real measurements;
+/// only entry/exit control checks run on the host. Unsupported entries, parameter shapes,
 /// strict control guarantees or a missing image fall back to the default
 /// interpreter, so behaviour is never silently changed.
 /// A compiled kernel has no inlined reduction counter: it cannot spend fuel,
@@ -347,7 +357,8 @@ impl Program{
    return self.run_with_engine(entry,parameters,options,Engine::default());
   };
   if let Err(error)=options.check_control(){return Outcome{error:Some(error),..empty()};}
-  Outcome{reply:Some(Value::U64(value)),output:Vec::new(),stats:Stats::default(),error:None}
+  Outcome{reply:Some(Value::U64(value)),output:Vec::new(),
+   stats:Stats{jit_unaccounted:true,backend:"jit",..Stats::default()},error:None}
  }
 }
 
@@ -394,7 +405,7 @@ fn metric(value:&Value)->Result<Metric,Error>{
    let child=metric(child)?;result.bytes=add(result.bytes,child.bytes)?;
    result.work=work_add(result.work,child.work)?;
   }
-  Value::I64(_)|Value::U64(_)|Value::Wide(_)|Value::Char(_)|Value::Float(_)|Value::Bool(_)|Value::None|Value::Variant{payload:None,..}=>{},
+  Value::I64(_)|Value::U64(_)|Value::Owned(_)|Value::Wide(_)|Value::Char(_)|Value::Float(_)|Value::Bool(_)|Value::None|Value::Variant{payload:None,..}=>{},
  }
  Ok(result)
 }
@@ -467,7 +478,7 @@ impl<'a> Frame<'a>{
   buffers.registers.resize_with(function.kinds.len(),||None);
   buffers.slots.resize(function.kinds.len(),RegisterSlot::default());
   Ok(Self{machine:Machine{code:pin,function:Arc::clone(function),registers:buffers.registers,
-   cursor:Cursor{block:0,next_op:0,entered:false,predecessor:None},terminal:false,memory:None,calls:None},
+   cursor:Cursor{block:0,next_op:0,entered:false,predecessor:None},terminal:false,memory:None,calls:None,vectors:None},
    prepared,slots:buffers.slots,bytes,return_to})
  }
  fn store_parameter(&mut self,reg:Reg,shape:&ValueShape,value:Value)->Result<(),Error>{
@@ -785,10 +796,30 @@ impl<'a> Runner<'a>{
       continue;
      }
     }
-    self.frames.last_mut().unwrap().materialize(operand_iter(op))?;
     let consumed=prepared.vectors.as_ref()
      .filter(|plan|plan.moves_update_source(cursor.block,cursor.next_op))
      .and_then(|_|updated_source(op));
+    if let (Some(source),Op::BinaryPush{dest,value,..})=(consumed,op){
+     self.push_binary(*dest,source,*value)?;
+     continue;
+    }
+    if let Op::MapGet{dest,source,key}=op{
+     self.map_get(*dest,*source,*key)?;
+     continue;
+    }
+    if let (Some(source),Op::MapPut{dest,key,value,..})=(consumed,op){
+     self.map_put_moving(*dest,source,*key,*value)?;
+     continue;
+    }
+    if let (Some(source),Op::MapRemove{dest,updated,key,..})=(consumed,op){
+     self.map_remove_moving(*dest,*updated,source,*key)?;
+     continue;
+    }
+    if let (Some(source),Op::WithIndex{dest,index,value,..})=(consumed,op){
+     self.with_index_moving(*dest,source,*index,*value)?;
+     continue;
+    }
+    self.frames.last_mut().unwrap().materialize(operand_iter(op))?;
     if let Some(source)=consumed{
      self.preflight_update(op,source)?;
     }else{
@@ -946,7 +977,8 @@ impl<'a> Runner<'a>{
   self.memory(0)
  }
  fn operation_inputs(&self,op:&Op)->Result<Metric,Error>{
-  let machine=&self.frames.last().unwrap().machine;
+  let frame=self.frames.last().unwrap();
+  let machine=&frame.machine;
   match op{
    Op::Const{value,..}=>metric(value),
    Op::MapGet{source,key,..}=>{
@@ -978,6 +1010,12 @@ impl<'a> Runner<'a>{
    Op::Len{source,..}|Op::Capacity{source,..}
     if matches!(machine.function.kinds[source.0],ValueShape::Vector(_)|ValueShape::Map(_))=>
      Ok(Metric{bytes:size_of::<Value>(),work:1}),
+   // These reads borrow the buffer. Keep the memory reservation from the
+   // cached slots, but bill only the constant work of accessing them.
+   Op::Index{source,index,..} if matches!(machine.function.kinds[source.0],ValueShape::Binary)=>
+    Ok(Metric{bytes:add(frame.slot(*source)?.bytes,frame.slot(*index)?.bytes)?,work:2}),
+   Op::Len{source,..} if matches!(machine.function.kinds[source.0],ValueShape::Binary)=>
+    Ok(Metric{bytes:frame.slot(*source)?.bytes,work:1}),
    _=>self.input(operand_iter(op)),
   }
  }
@@ -1018,6 +1056,20 @@ impl<'a> Runner<'a>{
   self.preflight(inputs,growth)?;
   self.charge(scanned as u64)
  }
+ fn push_binary(&mut self,dest:Reg,source:Reg,value:Reg)->Result<(),Error>{
+  let frame=self.frames.last_mut().unwrap();
+  frame.materialize([value])?;
+  let byte_cost=frame.get(value)?;
+  // Same reservation as a generic update with one destination and a
+  // potentially reallocating source. Keep it even when spare capacity exists.
+  let growth=add(size_of::<Value>()*8,frame.get(source)?.bytes)?;
+  self.preflight(byte_cost,growth)?;
+  self.stats.steps=self.stats.steps.saturating_add(1);
+  let machine=&mut self.frames.last_mut().unwrap().machine;
+  machine.push_binary(dest,source,value,true)?;
+  machine.cursor.next_op+=1;
+  self.settle(Some(source),[dest])
+ }
  fn push_vector(&mut self,dest:Reg,source:Reg,value:Reg)->Result<(),Error>{
   let frame=self.frames.last().unwrap();
   let Value::Vector{elements,capacity}=frame.machine.read_ref(source)? else{
@@ -1051,6 +1103,170 @@ impl<'a> Runner<'a>{
   frame.put(dest,Value::Vector{elements,capacity:logical},cost)?;
   self.live_bytes=add(self.live_bytes-before,frame.bytes)?;
   self.memory(0)
+ }
+ fn map_get(&mut self,dest:Reg,source:Reg,key:Reg)->Result<(),Error>{
+  self.frames.last_mut().unwrap().materialize([source,key])?;
+  let key_cost=self.input([key])?;
+  let (inputs,result_val,result_cost)={
+   let frame=self.frames.last().unwrap();
+   let Value::Map(entries)=frame.machine.read_ref(source)? else{
+    return Err(Error::InvalidPlan("lookup requires Map".into()));
+   };
+   let (found,probes)=entries.lookup_work(frame.machine.read_ref(key)?);
+   let (val_metric,out_val)=match found{
+    Some(v)=>{
+     let m=metric(v)?;
+     let cloned=v.clone();
+     let cm=metric(&cloned)?;
+     (m,(Value::Some(Box::new(cloned)),Metric{bytes:add(size_of::<Value>(),cm.bytes)?,work:work_add(1,cm.work)?}))
+    }
+    None=>(Metric::default(),(Value::None,Metric{bytes:size_of::<Value>(),work:1})),
+   };
+   let inputs=Metric{
+    bytes:add(key_cost.bytes,val_metric.bytes)?,
+    work:work_add(val_metric.work,key_cost.work.checked_mul(probes.max(1) as u64).ok_or(Error::FuelExceeded)?)?,
+   };
+   (inputs,out_val.0,out_val.1)
+  };
+  self.preflight(inputs,size_of::<Value>()*8)?;
+  self.stats.steps=self.stats.steps.saturating_add(1);
+  let frame=self.frames.last_mut().unwrap();
+  let before=frame.bytes;
+  frame.put(dest,result_val,result_cost)?;
+  frame.machine.cursor.next_op+=1;
+  self.live_bytes=add(self.live_bytes-before,frame.bytes)?;
+  if frame.bytes>before{return self.memory(0);}
+  Ok(())
+ }
+ fn map_put_moving(&mut self,dest:Reg,source:Reg,key:Reg,value:Reg)->Result<(),Error>{
+  self.frames.last_mut().unwrap().materialize([source,key,value])?;
+  let inputs=self.input([key,value])?;
+  let (position,slot,old_storage,old_val_metric,storage_growth,probe_work,held)={
+   let frame=self.frames.last().unwrap();
+   let held=frame.get(source)?;
+   let Value::Map(entries)=frame.machine.read_ref(source)? else{
+    return Err(Error::InvalidPlan("update requires Map".into()));
+   };
+   let work=entries.update_work(frame.machine.read_ref(key)?,true);
+   let old_val_metric=work.value.map(metric).transpose()?;
+   let storage_growth=if work.allocates{add(mul(entries.storage_bytes(),3)?,2048)?}else{0};
+   let probe_work=(work.probes as u64).checked_mul(frame.get(key)?.work).ok_or(Error::FuelExceeded)?;
+   let total_work=work_add(probe_work,if work.rebuild{held.work}else{0})?;
+   (work.position,work.slot,entries.storage_bytes(),old_val_metric,storage_growth,total_work,held)
+  };
+  self.preflight(inputs,add(size_of::<Value>()*8,storage_growth)?)?;
+  self.charge(probe_work)?;
+  self.stats.steps=self.stats.steps.saturating_add(1);
+  let frame=self.frames.last_mut().unwrap();
+  let before=frame.bytes;
+  let k=frame.read_value(key)?;
+  let v=frame.read_value(value)?;
+  let new_v_metric=metric(&v)?;
+  let new_k_metric=if old_val_metric.is_none(){Some(metric(&k)?)}else{None};
+  let (Value::Map(mut entries),_)=frame.take(source)? else{unreachable!("checked Map")};
+  entries.put_probed(k,v,position,slot);
+  let dest_shape=&frame.prepared.function.kinds[dest.0];
+  let new_val=Value::Map(entries);
+  dest_shape.validate_built_value(&new_val).map_err(|e|Error::InvalidValue(e.0))?;
+  let new_storage=match &new_val{Value::Map(m)=>m.storage_bytes(),_=>0};
+  let slot_size=size_of::<Value>();
+  let (new_bytes,new_work)=match old_val_metric{
+   Some(old_v)=>{
+    let bytes=add(held.bytes.saturating_sub(old_storage).saturating_sub(old_v.bytes-slot_size),add(new_storage,new_v_metric.bytes-slot_size)?)?;
+    let work=work_add(held.work.saturating_sub(old_v.work),new_v_metric.work)?;
+    (bytes,work)
+   }
+   None=>{
+    let new_k=new_k_metric.unwrap();
+    let bytes=add(held.bytes.saturating_sub(old_storage),add(new_storage,add(new_k.bytes-slot_size,new_v_metric.bytes-slot_size)?)?)?;
+    let work=work_add(held.work,work_add(new_k.work,new_v_metric.work)?)?;
+    (bytes,work)
+   }
+  };
+  frame.put(dest,new_val,Metric{bytes:new_bytes,work:new_work})?;
+  frame.machine.cursor.next_op+=1;
+  self.live_bytes=add(self.live_bytes-before,frame.bytes)?;
+  if frame.bytes>before{return self.memory(0);}
+  Ok(())
+ }
+ fn map_remove_moving(&mut self,dest:Reg,updated:Reg,source:Reg,key:Reg)->Result<(),Error>{
+  self.frames.last_mut().unwrap().materialize([source,key])?;
+  let inputs=self.input([key])?;
+  let (position,slot,old_storage,old_key_metric,old_val_metric,storage_growth,probe_work,held)={
+   let frame=self.frames.last().unwrap();
+   let held=frame.get(source)?;
+   let Value::Map(entries)=frame.machine.read_ref(source)? else{
+    return Err(Error::InvalidPlan("update requires Map".into()));
+   };
+   let work=entries.update_work(frame.machine.read_ref(key)?,false);
+   let old_val_metric=work.value.map(metric).transpose()?;
+   let old_key_metric=if old_val_metric.is_some(){Some(metric(frame.machine.read_ref(key)?)?)}else{None};
+   let storage_growth=if work.allocates{add(mul(entries.storage_bytes(),3)?,2048)?}else{0};
+   let removed_bytes=old_val_metric.map_or(0,|m|m.bytes);
+   let probe_work=(work.probes as u64).checked_mul(frame.get(key)?.work).ok_or(Error::FuelExceeded)?;
+   let total_work=work_add(probe_work,if work.rebuild{held.work}else{0})?;
+   (work.position,work.slot,entries.storage_bytes(),old_key_metric,old_val_metric,add(storage_growth,removed_bytes)?,total_work,held)
+  };
+  self.preflight(inputs,add(size_of::<Value>()*8,storage_growth)?)?;
+  self.charge(probe_work)?;
+  self.stats.steps=self.stats.steps.saturating_add(1);
+  let frame=self.frames.last_mut().unwrap();
+  let before=frame.bytes;
+  let (Value::Map(mut entries),_)=frame.take(source)? else{unreachable!("checked Map")};
+  let removed=entries.remove_probed(position,slot);
+  let new_storage=entries.storage_bytes();
+  let (out_val,out_cost,new_bytes,new_work)=match (removed,old_key_metric,old_val_metric){
+   (Some(v),Some(old_k),Some(old_v))=>{
+    let slot_size=size_of::<Value>();
+    let out_cost=Metric{bytes:add(slot_size,old_v.bytes)?,work:work_add(1,old_v.work)?};
+    let bytes=add(held.bytes.saturating_sub(old_storage).saturating_sub(old_k.bytes-slot_size).saturating_sub(old_v.bytes-slot_size),new_storage)?;
+    let work=held.work.saturating_sub(old_k.work).saturating_sub(old_v.work);
+    (Value::Some(Box::new(v)),out_cost,bytes,work)
+   }
+   _=>{(Value::None,Metric{bytes:size_of::<Value>(),work:1},add(held.bytes.saturating_sub(old_storage),new_storage)?,held.work)}
+  };
+  frame.put(dest,out_val,out_cost)?;
+  frame.put(updated,Value::Map(entries),Metric{bytes:new_bytes,work:new_work})?;
+  frame.machine.cursor.next_op+=1;
+  self.live_bytes=add(self.live_bytes-before,frame.bytes)?;
+  if frame.bytes>before{return self.memory(0);}
+  Ok(())
+ }
+ fn with_index_moving(&mut self,dest:Reg,source:Reg,index:Reg,value:Reg)->Result<(),Error>{
+  self.frames.last_mut().unwrap().materialize([source,index,value])?;
+  let inputs=self.input([index,value])?;
+  let held=self.frames.last().unwrap().get(source)?;
+  self.preflight(inputs,size_of::<Value>()*8)?;
+  self.stats.steps=self.stats.steps.saturating_add(1);
+  let frame=self.frames.last_mut().unwrap();
+  let before=frame.bytes;
+  let pos=frame.machine.sequence_index(index)?;
+  let elem=frame.read_value(value)?;
+  let new_elem_metric=metric(&elem)?;
+  let is_array=matches!(frame.prepared.function.kinds[source.0],ValueShape::Array(_,_));
+  let (old_val,_)=frame.take(source)?;
+  let (mut values,capacity)=match old_val{
+   Value::Array(v)|Value::Slice(v)=>(v,None),
+   Value::Vector{elements,capacity}=>(elements,Some(capacity)),
+   _=>return Err(Error::InvalidPlan("index update requires an array or slice".into())),
+  };
+  let target=values.get_mut(pos)
+   .ok_or_else(||Error::InvalidValue("sequence index out of bounds".into()))?;
+  let old_elem=std::mem::replace(target,elem);
+  let old_elem_metric=metric(&old_elem)?;
+  let slot_size=size_of::<Value>();
+  let new_bytes=add(held.bytes.saturating_sub(old_elem_metric.bytes-slot_size),new_elem_metric.bytes-slot_size)?;
+  let new_work=work_add(held.work.saturating_sub(old_elem_metric.work),new_elem_metric.work)?;
+  let updated=match capacity{
+   Some(capacity)=>Value::Vector{elements:values,capacity},
+   None if is_array=>Value::Array(values),
+   None=>Value::Slice(values),
+  };
+  frame.put(dest,updated,Metric{bytes:new_bytes,work:new_work})?;
+  frame.machine.cursor.next_op+=1;
+  self.live_bytes=add(self.live_bytes-before,frame.bytes)?;
+  if frame.bytes>before{return self.memory(0);}
+  Ok(())
  }
  /// Populate the private candidate vector only after its full copy/validation
  /// cost was included in the root return preflight. Reading instead of taking
@@ -1545,6 +1761,133 @@ mod vector_tests{
  }
 
  #[test]
+ fn binary_reads_charge_constant_fuel_after_loading_the_buffer(){
+  let program=compile(r#"
+   fn read(data: Binary, index: i64) -> u64 {
+    print("before");
+    return len(data) + data[index];
+   }
+  "#);
+  let mut operation_fuel=None;
+  for len in [4096,8192,16384,32768]{
+   let mut bytes=vec![0;len];
+   bytes[len-1]=42;
+   let args=[Value::Bytes(bytes),Value::I64((len-1) as i64)];
+   let run=|args:&[Value],options|program.run("read",args,options);
+   let success=run(&args,Options::default());
+   assert_eq!(success.error,None);
+   assert_eq!(success.reply,Some(Value::U64(len as u64+42)));
+   assert_eq!(success.output,b"before");
+   // Entry preflight still bills four fuel units per input byte.
+   let work=success.stats.fuel_used-4*len as u64;
+   assert_eq!(work,*operation_fuel.get_or_insert(work),"buffer length {len}");
+   assert_eq!(run(&args,Options{fuel:success.stats.fuel_used,..Options::default()}),success);
+   let tight=run(&args,Options{fuel:success.stats.fuel_used-1,..Options::default()});
+   assert_eq!(tight.error,Some(Error::FuelExceeded));
+   assert_eq!(tight.output,b"before");
+   for (index,diagnostic) in [(-1,"sequence index must be nonnegative"),(len as i64,"binary index out of bounds")]{
+    let mut invalid=args.clone();
+    invalid[1]=Value::I64(index);
+    let failure=run(&invalid,Options::default());
+    assert_eq!(failure.error,Some(Error::InvalidValue(diagnostic.into())));
+    assert_eq!(failure.output,b"before");
+   }
+  }
+ }
+
+ #[test]
+ fn binary_append_preserves_budget_and_validation_boundaries(){
+  let program=compile(r#"
+   fn append(data: Binary, byte: i64) -> Binary {
+    print("before");
+    binary_push(data, byte);
+    return data;
+   }
+  "#);
+  let function=program.function("append").unwrap();
+  let plan=function.vectors.as_ref().unwrap();
+  assert!(function.function.blocks.iter().enumerate().any(|(block,body)|
+   body.operations.iter().enumerate().any(|(op,value)|
+    matches!(value,Op::BinaryPush{..})&&plan.moves_update_source(block,op))));
+  let mut args=[Value::Bytes(vec![1,2,3,4,5,6,7,8]),Value::I64(255)];
+  let run=|args:&[Value],options|program.run_with_engine("append",args,options,Engine::Mir);
+  let success=run(&args,Options::default());
+  assert_eq!(success.error,None);
+  assert_eq!(success.reply,Some(Value::Bytes(vec![1,2,3,4,5,6,7,8,255])));
+  let exact=Options{fuel:success.stats.fuel_used,max_memory_bytes:success.stats.peak_memory_bytes,..Options::default()};
+  assert_eq!(run(&args,exact.clone()),success);
+  let low_fuel=run(&args,Options{fuel:exact.fuel-1,..exact.clone()});
+  assert_eq!(low_fuel.error,Some(Error::FuelExceeded));
+  assert_eq!(low_fuel.output,b"before");
+  let low_memory=run(&args,Options{max_memory_bytes:exact.max_memory_bytes-1,..exact});
+  assert_eq!(low_memory.error,Some(Error::MemoryExceeded));
+  for (byte,diagnostic) in [(-1,"sequence index must be nonnegative"),(256,"binary byte must be in 0..255")]{
+   args[1]=Value::I64(byte);
+   let invalid=run(&args,Options::default());
+   assert_eq!(invalid.error,Some(Error::InvalidValue(diagnostic.into())));
+   assert_eq!(invalid.output,b"before");
+  }
+  args[0]=Value::Bytes(vec![0;ucellc_mir::sum_layout::MAX_HEAP_BYTES]);
+  args[1]=Value::I64(0);
+  let options=Options{fuel:200_000_000,max_memory_bytes:256*1024*1024,..Options::default()};
+  let overflow=run(&args,options);
+  assert_eq!(overflow.error,Some(Error::InvalidValue("Binary exceeds its allocation quota".into())));
+  assert_eq!(overflow.output,b"before");
+ }
+
+ #[test]
+ fn binary_concat_preserves_aliases_and_budget_boundaries(){
+  let program=compile(r#"
+   fn join(left: Binary, right: Binary) -> Binary {
+    print("before");
+    return binary_concat(left, right);
+   }
+   fn alias(data: Binary) -> Binary { return binary_concat(data, data); }
+   fn reuse(left: Binary, right: Binary) -> u64 {
+    result: Binary = binary_concat(left, right);
+    return result[0] + result[3] + left[0] + right[0];
+   }
+  "#);
+  let run=|entry,args:&[Value],options|program.run_with_engine(entry,args,options,Engine::Mir);
+  for (name,alias,moved) in [("join",false,true),("alias",true,false),("reuse",false,false)]{
+   let function=program.function(name).unwrap();
+   let plan=function.vectors.as_ref().unwrap();
+   let (block,op,left,right)=function.function.blocks.iter().enumerate().find_map(|(block,body)|
+    body.operations.iter().enumerate().find_map(|(op,value)| match value{
+     Op::BinaryConcat{left,right,..}=>Some((block,op,left,right)),
+     _=>None,
+    })).unwrap();
+   assert_eq!(left==right,alias,"{name}");
+   assert_eq!(plan.moves_update_source(block,op),moved,"{name}");
+  }
+  let args=[Value::Bytes(vec![1,2,3]),Value::Bytes(vec![4,5])];
+  let success=run("join",&args,Options::default());
+  assert_eq!(success.error,None);
+  assert_eq!(success.reply,Some(Value::Bytes(vec![1,2,3,4,5])));
+  assert_eq!(success.output,b"before");
+  let alias=run("alias",&args[..1],Options::default());
+  assert_eq!(alias.error,None);
+  assert_eq!(alias.reply,Some(Value::Bytes(vec![1,2,3,1,2,3])));
+  let reuse=run("reuse",&args,Options::default());
+  assert_eq!(reuse.error,None);
+  assert_eq!(reuse.reply,Some(Value::U64(10)));
+  let options=Options{fuel:success.stats.fuel_used,max_memory_bytes:success.stats.peak_memory_bytes,..Options::default()};
+  assert_eq!(run("join",&args,options.clone()),success);
+  let low_fuel=run("join",&args,Options{fuel:options.fuel-1,..options.clone()});
+  assert_eq!(low_fuel.error,Some(Error::FuelExceeded));
+  assert_eq!(low_fuel.output,b"before");
+  let low_memory=run("join",&args,Options{max_memory_bytes:options.max_memory_bytes-1,..options});
+  assert_eq!(low_memory.error,Some(Error::MemoryExceeded));
+
+  let half=ucellc_mir::sum_layout::MAX_HEAP_BYTES/2;
+  let oversized=[Value::Bytes(vec![0;half]),Value::Bytes(vec![0;half+1])];
+  let options=Options{fuel:200_000_000,max_memory_bytes:256*1024*1024,..Options::default()};
+  let overflow=run("join",&oversized,options);
+  assert_eq!(overflow.error,Some(Error::InvalidValue("Binary concatenation exceeds its allocation quota".into())));
+  assert_eq!(overflow.output,b"before");
+ }
+
+ #[test]
  fn scalar_flow_and_float_bundles_preserve_parallel_values_and_budget_boundaries(){
   use ucellc_mir::sum_layout::FloatValue;
   let mut program=compile(r#"
@@ -1751,6 +2094,32 @@ mod jit_control_tests{
   assert!(rerouted.stats.fuel_used>0,"tight budget was not routed to an interpreter");
  }
 
+ /// A compiled kernel has no accounting. Returning `Stats::default()` on a
+ /// successful JIT result publishes "0 fuel, 0 steps, 0 bytes" as if it were a
+ /// real measurement; callers cannot distinguish it from a program that
+ /// genuinely did nothing. The outcome must carry an explicit marker.
+ #[test]
+ fn jit_stats_must_not_masquerade_as_real_accounting(){
+  let program=program();
+  let args=[Value::U64(512),Value::U64(7)];
+  let relaxed=Options{fuel:200_000_000_000,..Options::default()};
+  let jitted=program.run_jit("loop_sum",&args,relaxed.clone());
+  assert_eq!(jitted.error,None,"{jitted:?}");
+  let interpreted=program.run_with_engine("loop_sum",&args,relaxed,Engine::default());
+  assert_eq!(interpreted.error,None,"{interpreted:?}");
+  assert_eq!(jitted.reply,interpreted.reply,"the JIT kernel did not run");
+  assert!(interpreted.stats.fuel_used>0,"interpreter accounting disappeared");
+  assert_eq!(jitted.stats.fuel_used,0,"an unaccounted kernel claims real fuel use");
+  assert!(format!("{:?}",jitted.stats).contains("unaccounted"),
+   "JIT stats are indistinguishable from real accounting: {:?}",jitted.stats);
+  assert!(jitted.stats.jit_unaccounted,"a native kernel was reported as accounted");
+  assert!(!interpreted.stats.jit_unaccounted,"an interpreter result was marked unaccounted");
+  // The fail-safe must report real accounting after rerouting, not a marker.
+  let strict=Options{fuel:1,..Options::default()};
+  let rerouted=program.run_jit("loop_sum",&args,strict);
+  assert_eq!(rerouted.error,Some(Error::FuelExceeded),"{rerouted:?}");
+  assert!(!rerouted.stats.jit_unaccounted,"an interpreter result was marked unaccounted");
+ }
  /// The fail-safe must not accidentally disable the measured JIT path: a
  /// default or explicitly enlarged budget keeps whole-function native code.
  #[test]

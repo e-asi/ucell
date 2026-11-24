@@ -24,6 +24,7 @@ use records::{Layout, RecordBuffer, Row, Stored, ROW_BYTES};
 const VALUE_BYTES: usize = size_of::<Value>();
 const MAX_CACHED_ROWS: usize = 2_048;
 const SPANS_PER_CHECK: usize = 32;
+const WIDE_SPANS_PER_CHECK: usize = 256;
 const CONTROL_STEP_INTERVAL: u64 = 256;
 const SIMPLE_ENTRY: u32 = 0;
 const OWNED_ENTRY: u32 = 1 << 31;
@@ -450,6 +451,7 @@ pub(super) struct Code {
     spans: Box<[Span]>,
     entries: Box<[Entry]>,
     batch_cost: Cost,
+    wide_batch_fuel: u64,
     calls: Box<[Call]>,
     aggregates: Box<[AggregateOp]>,
     /// Physical slots of `Record` operands, shared by every construction site.
@@ -1027,7 +1029,9 @@ impl Code {
             scratch: largest.scratch.max(entry.cost.scratch),
         });
         let mut batch_cost = span_cost.then(phi_cost);
-        batch_cost.fuel *= SPANS_PER_CHECK as u64;
+        let max_span_fuel = batch_cost.fuel.max(1);
+        batch_cost.fuel = max_span_fuel.saturating_mul(SPANS_PER_CHECK as u64);
+        let wide_batch_fuel = max_span_fuel.saturating_mul(WIDE_SPANS_PER_CHECK as u64);
         for span in &mut spans {
             let resolve = |edge: &mut Edge| edge.span = block_starts[edge.span as usize];
             match &mut span.action {
@@ -1042,6 +1046,7 @@ impl Code {
             spans: spans.into_boxed_slice(),
             entries: entries.into_boxed_slice(),
             batch_cost,
+            wide_batch_fuel,
             calls: calls.into_boxed_slice(),
             aggregates: aggregates.into_boxed_slice(),
             fields: fields.into_boxed_slice(),
@@ -1213,56 +1218,100 @@ impl SpanBudget {
         next: &mut Edge,
         slots: &mut [u64],
         values: &mut [SlotState],
+        limit: usize,
     ) -> Result<Option<Action>, Error> {
-        let count = if BATCH { SPANS_PER_CHECK } else { 1 };
+        let count = if BATCH { limit } else { 1 };
         if BATCH {
             self.scratch = code.batch_cost.scratch;
         }
+        let mut remaining = self.remaining;
+        let mut steps = self.steps;
+        let mut edge = *next;
+        let spans = &*code.spans;
+        let entries = &*code.entries;
+        let all_instructions = &*code.instructions;
         for _ in 0..count {
-            let span = &code.spans[next.span as usize];
-            let phi = if next.entry != SIMPLE_ENTRY {
-                Some(&code.entries[(next.entry & !OWNED_ENTRY) as usize])
+            let span = &spans[edge.span as usize];
+            if BATCH {
+                let mut fuel = span.cost.fuel;
+                if edge.entry != SIMPLE_ENTRY {
+                    let phi = &entries[(edge.entry & !OWNED_ENTRY) as usize];
+                    fuel += phi.cost.fuel;
+                    phi.apply(slots);
+                }
+                // Record the span's estimated work even if an instruction traps.
+                remaining -= fuel;
+                steps += u64::from(span.steps);
             } else {
-                None
-            };
-            let mut cost = span.cost;
-            if let Some(phi) = phi {
-                cost = cost.then(phi.cost);
-            }
-            if !BATCH {
-                if cost.fuel > self.remaining {
+                let phi = if edge.entry != SIMPLE_ENTRY {
+                    Some(&entries[(edge.entry & !OWNED_ENTRY) as usize])
+                } else {
+                    None
+                };
+                let mut cost = span.cost;
+                if let Some(phi) = phi {
+                    cost = cost.then(phi.cost);
+                }
+                if cost.fuel > remaining {
+                    self.remaining = remaining;
+                    self.steps = steps;
+                    *next = edge;
                     return Err(Error::FuelExceeded);
                 }
                 if cost.scratch > self.room {
+                    self.remaining = remaining;
+                    self.steps = steps;
+                    *next = edge;
                     return Err(Error::MemoryExceeded);
                 }
                 self.scratch = self.scratch.max(cost.scratch);
-            }
-            // Record the span's estimated work even if an instruction traps.
-            self.remaining -= cost.fuel;
-            self.steps += u64::from(span.steps);
-            if let Some(phi) = phi {
-                phi.apply(slots);
+                remaining -= cost.fuel;
+                steps += u64::from(span.steps);
+                if let Some(phi) = phi {
+                    phi.apply(slots);
+                }
             }
             let start = span.start as usize;
-            let instructions = &code.instructions[start..start + usize::from(span.count)];
+            let instructions = &all_instructions[start..start + usize::from(span.count)];
             for op in instructions {
-                op.execute(slots, code, values).map_err(Step::error)?;
+                if let Err(err) = op.execute(slots, code, values) {
+                    self.remaining = remaining;
+                    self.steps = steps;
+                    *next = edge;
+                    return Err(err.error());
+                }
             }
-            *next = match span.action {
+            edge = match span.action {
                 Action::Continue => Edge {
-                    span: next.span + 1,
+                    span: edge.span + 1,
                     entry: SIMPLE_ENTRY,
                 },
-                Action::Jump(edge) => edge,
-                Action::Branch(reg, edges) => edges[usize::from(slots[usize::from(reg)] != 0)],
-                action => return Ok(Some(action)),
+                Action::Jump(target) => target,
+                Action::Branch(reg, ref edges) => {
+                    if slots[usize::from(reg)] == 0 {
+                        edges[0]
+                    } else {
+                        edges[1]
+                    }
+                }
+                action => {
+                    self.remaining = remaining;
+                    self.steps = steps;
+                    *next = edge;
+                    return Ok(Some(action));
+                }
             };
             // Owned Phi operands need the outer executor to move values.
-            if next.entry & OWNED_ENTRY != 0 {
+            if edge.entry & OWNED_ENTRY != 0 {
+                self.remaining = remaining;
+                self.steps = steps;
+                *next = edge;
                 return Ok(Some(Action::Reenter));
             }
         }
+        self.remaining = remaining;
+        self.steps = steps;
+        *next = edge;
         Ok(None)
     }
 }
@@ -1846,49 +1895,160 @@ impl<'a, R: Registers> Executor<'a, R> {
         {
             self.spare_rows = Vec::new();
         }
-        let base = base + self.spare_rows.capacity() * ROW_BYTES;
+        let mut base = base + self.spare_rows.capacity() * ROW_BYTES;
+        let mut peak_memory = self.stats.peak_memory_bytes;
         let mut budget = SpanBudget {
             remaining: self.remaining,
             steps: 0,
             scratch: 0,
             room: self.options.max_memory_bytes - base,
         };
-        let frame = self.frames.last_mut().unwrap();
-        let code = frame.code;
-        // The value file is a separate field, so the span loop can hold both
-        // the scalar window and the owned registers while it runs.
-        let file = frame.values.clone();
-        let slots = self.regs.words(&mut frame.window);
-        let values = &mut self.values[file];
-        let result = loop {
-            // These checkpoints include work in earlier frames. A scalar
-            // call does not have to read the clock on entry and on return.
-            let steps = start_steps + budget.steps;
-            if interruptible && steps >= next_control_check {
-                if let Err(error) = self.options.check_control() {
-                    break Err(error);
+        let result = 'frames: loop {
+            let (code, file) = {
+                let frame = self.frames.last().unwrap();
+                (frame.code, frame.values.clone())
+            };
+            let action = {
+                let frame = self.frames.last_mut().unwrap();
+                let slots = self.regs.words(&mut frame.window);
+                let values = &mut self.values[file];
+                loop {
+                    // These checkpoints include work in earlier frames. A scalar
+                    // call does not have to read the clock on entry and on return.
+                    if interruptible {
+                        let steps = start_steps + budget.steps;
+                        if steps >= next_control_check {
+                            if let Err(error) = self.options.check_control() {
+                                break Err(error);
+                            }
+                            next_control_check = steps.saturating_add(CONTROL_STEP_INTERVAL);
+                        }
+                    }
+                    let action = if budget.room >= code.batch_cost.scratch && budget.remaining >= code.batch_cost.fuel {
+                        let limit = if !interruptible && budget.remaining >= code.wide_batch_fuel {
+                            WIDE_SPANS_PER_CHECK
+                        } else {
+                            SPANS_PER_CHECK
+                        };
+                        budget.run::<true>(code, &mut next, slots, values, limit)
+                    } else {
+                        budget.run::<false>(code, &mut next, slots, values, 1)
+                    };
+                    match action {
+                        Ok(Some(action)) => break Ok(action),
+                        Err(error) => break Err(error),
+                        Ok(None) => {}
+                    }
                 }
-                next_control_check = steps.saturating_add(CONTROL_STEP_INTERVAL);
-            }
-            let batch = budget.remaining >= code.batch_cost.fuel
-                && budget.room >= code.batch_cost.scratch;
-            let action = if batch {
-                budget.run::<true>(code, &mut next, slots, values)
-            } else {
-                budget.run::<false>(code, &mut next, slots, values)
             };
             match action {
-                Ok(Some(action)) => break Ok(action),
-                Err(error) => break Err(error),
-                Ok(None) => {}
+                Ok(Action::Call(index)) => {
+                    let call = &code.calls[index as usize];
+                    let callee = self.code[call.function]
+                        .as_ref()
+                        .expect("closed bytecode call graph");
+                    if call.values.is_empty()
+                        && !callee.owns_values
+                        && call.cost.fuel <= budget.remaining
+                        && call.cost.scratch <= budget.room
+                    {
+                        if self.frames.len() >= self.options.max_depth {
+                            budget.remaining -= call.cost.fuel;
+                            budget.steps += 1;
+                            peak_memory = peak_memory
+                                .max(base + budget.scratch)
+                                .max(base + call.cost.scratch);
+                            budget.scratch = 0;
+                            break 'frames Err(Error::DepthExceeded);
+                        }
+                        let mut window = match self.regs.allocate(callee.register_count) {
+                            Ok(window) => window,
+                            Err(error) => break 'frames Err(error),
+                        };
+                        budget.remaining -= call.cost.fuel;
+                        budget.steps += 1;
+                        peak_memory = peak_memory
+                            .max(base + budget.scratch)
+                            .max(base + call.cost.scratch);
+                        budget.scratch = 0;
+                        let caller = self.frames.last_mut().unwrap();
+                        caller.next = Edge {
+                            span: next.span + 1,
+                            entry: SIMPLE_ENTRY,
+                        };
+                        self.regs.arguments(&caller.window, &mut window, &call.arguments);
+                        self.live += callee.bytes;
+                        base += callee.bytes;
+                        budget.room = self.options.max_memory_bytes - base;
+                        peak_memory = peak_memory.max(base);
+                        let vlen = self.values.len();
+                        self.frames.push(CallFrame {
+                            code: callee,
+                            next: Edge {
+                                span: 0,
+                                entry: SIMPLE_ENTRY,
+                            },
+                            window,
+                            return_to: call.destination,
+                            values: vlen..vlen,
+                            bytes: callee.bytes,
+                        });
+                        self.stats.max_depth = self.stats.max_depth.max(self.frames.len());
+                        next = Edge {
+                            span: 0,
+                            entry: SIMPLE_ENTRY,
+                        };
+                        continue 'frames;
+                    }
+                    break 'frames Ok(Action::Call(index));
+                }
+                Ok(Action::Return(source)) => {
+                    if self.frames.len() > 1
+                        && !code.owns_values
+                        && self
+                            .frames
+                            .last()
+                            .unwrap()
+                            .return_to
+                            .is_none_or(|(_, scalar)| scalar)
+                    {
+                        let return_cost = Cost::preflight(usize::from(source.is_some()), 0);
+                        if return_cost.fuel <= budget.remaining {
+                            let word = match source {
+                                Some(slot) => {
+                                    let frame = self.frames.last_mut().unwrap();
+                                    self.regs.words(&mut frame.window)[usize::from(slot)]
+                                }
+                                None => 0,
+                            };
+                            budget.remaining -= return_cost.fuel;
+                            budget.steps += 1;
+                            peak_memory = peak_memory.max(base + budget.scratch);
+                            budget.scratch = 0;
+                            let frame = self.frames.pop().unwrap();
+                            self.live -= frame.bytes;
+                            base -= frame.bytes;
+                            budget.room = self.options.max_memory_bytes - base;
+                            self.regs.release(frame.window);
+                            let caller = self.frames.last_mut().expect("caller frame");
+                            if let Some((dest_slot, true)) = frame.return_to {
+                                self.regs.words(&mut caller.window)[usize::from(dest_slot)] = word;
+                            }
+                            next = caller.next;
+                            continue 'frames;
+                        }
+                    }
+                    break 'frames Ok(Action::Return(source));
+                }
+                other => break 'frames other,
             }
         };
-        frame.next = next;
+        self.frames.last_mut().unwrap().next = next;
         self.next_control_check = next_control_check;
         self.stats.fuel_used += self.remaining - budget.remaining;
         self.remaining = budget.remaining;
         self.stats.steps += budget.steps;
-        self.stats.peak_memory_bytes = self.stats.peak_memory_bytes.max(base + budget.scratch);
+        self.stats.peak_memory_bytes = peak_memory.max(base + budget.scratch);
         result
     }
 

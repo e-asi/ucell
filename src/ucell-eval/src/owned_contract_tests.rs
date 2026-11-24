@@ -11,11 +11,11 @@
 //! | C1 | A handle is bound to its payload shape; unpacking through another shape fails | fixed here (was: silently returned a foreign value) |
 //! | C2 | `clone(h)` and `h` are both readable independent snapshots | holds, but only because cells are never reclaimed; needs rc/COW once destroy glue lands |
 //! | C3 | Logically equal `Owned<T>` values compare equal | fixed: runtime pattern equality dereferences carriers (nested, shape-checked, budgeted), and `==`/`!=` on `Owned<T>` lower to it; other aggregate equality stays rejected |
-//! | C4 | A handle from one execution cannot be replayed in another | boundary-fixed: frozen values thaw into receiver-local handles; a hand-forged integer inside one process is still readable |
+//! | C4 | A handle from one execution cannot be replayed in another | boundary-fixed: frozen values thaw into receiver-local handles; a guessed/replayed integer is rejected by the per-process nonce |
 //! | C5 | Actor/checkpoint/wire/print boundaries see a portable value tree, not a handle | fixed here (`value_wire`, typed Actor payloads, checkpoint frames, host JSON); pre-freeze bytes are identified as an obsolete format on all four decode paths |
-//! | C6 | Forged/out-of-range handles are rejected | partial: staleness, shape and namespace tag are checked; the tag is not a capability |
+//! | C6 | Forged/out-of-range handles are rejected | fixed: slot bits are mixed with a per-process nonce, so a guessed index cannot resolve; staleness, shape digest and namespace tag are still checked |
 //! | C7 | VM and JIT handles never meet inside compiled code | mitigated: cell handles carry bit 63, JIT kernel entries must be pure scalar functions (any aggregate/carrier falls back to the interpreter), and boundaries reject arena-shaped integers explicitly |
-//! | C8 | Dropping the last owner reclaims the cell/arena node | not implemented: `1<<40` rc keeps every node alive |
+//! | C8 | Dropping the last owner reclaims the cell/arena node | implemented for VM cells: generational slab + RAII `OwnedHandle` (retain/drop, iterative destructor, slot reuse, anti-ABA generation bump) |
 //!
 //! Freezing is implemented in `ucellc_mir::owned_boundary`. A carrier's
 //! nominal name is a hash of the payload type, so it cannot be reversed into
@@ -133,11 +133,11 @@ fn owned_content_equality_compares_logical_values_not_handles() {
     let own_pack = heap_codec::owned_name(&S::U64, false).unwrap();
     let mint = || {
         let V::Ok(value) = heap_codec::execute(&own_pack, &[&V::U64(7)]).unwrap() else { panic!("own_new") };
-        let V::U64(handle) = value.as_ref() else { panic!("{value:?}") };
-        *handle
+        let V::Owned(_) = value.as_ref() else { panic!("{value:?}") };
+        *value
     };
-    let left = V::Record(vec![V::U64(mint())]);
-    let right = V::Record(vec![V::U64(mint())]);
+    let left = V::Record(vec![mint()]);
+    let right = V::Record(vec![mint()]);
     assert_ne!(left, right, "two independent own_new calls must mint distinct handles");
 
     let equal = heap_codec::match_name(carrier.as_ref(), &[]).unwrap();
@@ -200,6 +200,34 @@ fn owned_content_equality_fails_fast_on_a_forged_handle() {
     let error = heap_codec::execute(&equal, &[&a, &forged])
         .expect_err("a forged handle must not be accepted by content equality");
     assert!(error.contains("not a local cell handle"), "{error}");
+}
+
+/// C6: a handle must be a capability, not a predictable integer. Stage 0
+/// encoded it as `1<<63 | (index+1)`, so a caller that never saw a handle
+/// could still read cell #1 by guessing that constant: it has the right
+/// namespace tag, passes the staleness check and matches the cell's shape.
+#[test]
+fn owned_handles_cannot_be_forged_from_a_guessable_index() {
+    let own_pack = heap_codec::owned_name(&S::U64, false).unwrap();
+    let own_unpack = heap_codec::owned_name(&S::U64, true).unwrap();
+    // Guarantee index 0 exists in the process-wide cell table.
+    let V::Ok(minted) = heap_codec::execute(&own_pack, &[&V::U64(7)]).unwrap() else { panic!("own_new") };
+    assert!(matches!(minted.as_ref(), V::Owned(_)));
+
+    let guessed = V::U64(0x8000_0000_0000_0001);
+    let result = heap_codec::execute(&own_unpack, &[&guessed]).unwrap();
+    match &result {
+        V::Err(message) => assert!(
+            format!("{message:?}").contains("not a local cell handle"),
+            "unexpected diagnostic: {message:?}"
+        ),
+        other => panic!("a guessed handle was accepted as a capability: {other:?}"),
+    }
+    // A genuine handle minted in this process must still resolve.
+    assert!(
+        matches!(heap_codec::execute(&own_unpack, &[minted.as_ref()]).unwrap(), V::Ok(_)),
+        "a genuine handle was rejected"
+    );
 }
 
 /// C3: the `==`/`!=` syntax on `Owned<T>` must dereference the carrier and
@@ -295,7 +323,7 @@ fn owned_boundary_wire_roundtrip_carries_the_value_not_the_handle() {
     let value = e.outcome.reply.unwrap();
     let V::Ok(inner) = &value else { panic!("{value:?}") };
     let V::Record(fields) = inner.as_ref() else { panic!("{value:?}") };
-    let [V::U64(original)] = fields.as_slice() else { panic!("{value:?}") };
+    let [V::Owned(original)] = fields.as_slice() else { panic!("{value:?}") };
 
     let bytes = ucellc_mir::value_wire::encode(&shape, &value).unwrap();
     // The frozen container embeds the payload shape name; a bare handle would
@@ -308,13 +336,13 @@ fn owned_boundary_wire_roundtrip_carries_the_value_not_the_handle() {
     let decoded = ucellc_mir::value_wire::decode(&shape, &bytes).unwrap();
     let V::Ok(inner) = &decoded else { panic!("{decoded:?}") };
     let V::Record(fields) = inner.as_ref() else { panic!("{decoded:?}") };
-    let [V::U64(fresh)] = fields.as_slice() else { panic!("{decoded:?}") };
-    assert_ne!(fresh, original, "thaw must mint a receiver-local handle");
+    let [V::Owned(fresh)] = fields.as_slice() else { panic!("{decoded:?}") };
+    assert_ne!(fresh.raw(), original.raw(), "thaw must mint a receiver-local handle");
 
     let unpack = heap_codec::owned_name(&S::U64, true).unwrap();
     let expected = V::Ok(Box::new(V::U64(7)));
-    assert_eq!(heap_codec::execute(&unpack, &[&V::U64(*fresh)]).unwrap(), expected);
-    assert_eq!(heap_codec::execute(&unpack, &[&V::U64(*original)]).unwrap(), expected);
+    assert_eq!(heap_codec::execute(&unpack, &[&V::U64(fresh.raw())]).unwrap(), expected);
+    assert_eq!(heap_codec::execute(&unpack, &[&V::U64(original.raw())]).unwrap(), expected);
 }
 
 /// C5 on the Actor typed wire: a carrier must take the portable path and
@@ -335,10 +363,10 @@ fn owned_actor_typed_wire_freezes_and_mints_a_fresh_handle() {
     let decoded = nested_contract::decode_typed(&carrier, &wire).unwrap();
     assert_ne!(decoded, value, "thaw must mint a receiver-local handle");
     let V::Record(fresh_fields) = decoded else { panic!("decoded") };
-    let [V::U64(fresh)] = fresh_fields.as_slice() else { panic!("decoded") };
+    let [V::Owned(fresh)] = fresh_fields.as_slice() else { panic!("decoded") };
     let unpack = heap_codec::owned_name(&S::U64, true).unwrap();
     assert_eq!(
-        heap_codec::execute(&unpack, &[&V::U64(*fresh)]).unwrap(),
+        heap_codec::execute(&unpack, &[&V::U64(fresh.raw())]).unwrap(),
         V::Ok(Box::new(V::U64(7)))
     );
 }
@@ -375,11 +403,12 @@ fn owned_handles_carry_an_execution_namespace() {
     let e = evaluate(source, Mode::Program, Options::default()).unwrap();
     let V::Ok(inner) = e.outcome.reply.unwrap() else { panic!("reply") };
     let V::Record(fields) = *inner else { panic!("reply") };
-    let [V::U64(handle)] = fields.as_slice() else { panic!("reply") };
+    let [V::Owned(handle)] = fields.as_slice() else { panic!("reply") };
+    let raw = handle.raw();
     assert_ne!(
-        handle & (1u64 << 63),
+        raw & (1u64 << 63),
         0,
-        "cell handle {handle:#x} has no namespace tag and can be confused with a JIT arena address"
+        "cell handle {raw:#x} has no namespace tag and can be confused with a JIT arena address"
     );
 }
 
@@ -418,8 +447,8 @@ fn heap_of_owned_freezes_the_handle_into_a_portable_node() {
     let own_pack = heap_codec::owned_name(&S::U64, false).unwrap();
     let own_unpack = heap_codec::owned_name(&S::U64, true).unwrap();
     let V::Ok(minted) = heap_codec::execute(&own_pack, &[&V::U64(7)]).unwrap() else { panic!("own_new") };
-    let V::U64(handle) = minted.as_ref() else { panic!("{minted:?}") };
-    let carrier_value = V::Record(vec![V::U64(*handle)]);
+    let V::Owned(handle) = minted.as_ref() else { panic!("{minted:?}") };
+    let carrier_value = V::Record(vec![V::Owned(handle.clone())]);
 
     let pack = heap_codec::name(carrier.as_ref(), false).unwrap();
     let unpack = heap_codec::name(carrier.as_ref(), true).unwrap();
@@ -433,10 +462,10 @@ fn heap_of_owned_freezes_the_handle_into_a_portable_node() {
     let V::Ok(unboxed) = heap_codec::execute(&unpack, &[&V::Bytes(bytes.clone())]).unwrap()
     else { panic!("heap_unbox") };
     let V::Record(fields) = unboxed.as_ref() else { panic!("{unboxed:?}") };
-    let [V::U64(fresh)] = fields.as_slice() else { panic!("{unboxed:?}") };
-    assert_ne!(fresh, handle, "heap_unbox must thaw into a receiver-local handle");
+    let [V::Owned(fresh)] = fields.as_slice() else { panic!("{unboxed:?}") };
+    assert_ne!(fresh.raw(), handle.raw(), "heap_unbox must thaw into a receiver-local handle");
     assert_eq!(
-        heap_codec::execute(&own_unpack, &[&V::U64(*fresh)]).unwrap(),
+        heap_codec::execute(&own_unpack, &[&V::U64(fresh.raw())]).unwrap(),
         V::Ok(Box::new(V::U64(7)))
     );
 }
@@ -468,7 +497,7 @@ fn legacy_wire_carrier_bytes_are_identified_and_refused() {
     let value = e.outcome.reply.unwrap();
     let V::Ok(inner) = &value else { panic!("{value:?}") };
     let V::Record(fields) = inner.as_ref() else { panic!("{value:?}") };
-    let [V::U64(handle)] = fields.as_slice() else { panic!("{value:?}") };
+    let [V::Owned(handle)] = fields.as_slice() else { panic!("{value:?}") };
 
     // Stage 0 encoder: UCELVAL2 | payload length | digest(logical descriptor)
     // | Result::Ok tag | struct field count | raw u64 handle.
@@ -476,7 +505,7 @@ fn legacy_wire_carrier_bytes_are_identified_and_refused() {
     let digest = ucellc_mir::value_wire::descriptor_digest(descriptor.as_bytes());
     let mut payload = vec![0u8];
     payload.extend_from_slice(&1u32.to_le_bytes());
-    payload.extend_from_slice(&handle.to_le_bytes());
+    payload.extend_from_slice(&handle.raw().to_le_bytes());
     let mut legacy = b"UCELVAL2".to_vec();
     legacy.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     legacy.extend_from_slice(&digest);
@@ -505,12 +534,12 @@ fn legacy_v1_wire_carrier_bytes_are_identified_and_refused() {
     let value = e.outcome.reply.unwrap();
     let V::Ok(inner) = &value else { panic!("{value:?}") };
     let V::Record(fields) = inner.as_ref() else { panic!() };
-    let [V::U64(handle)] = fields.as_slice() else { panic!() };
+    let [V::Owned(handle)] = fields.as_slice() else { panic!() };
 
     let descriptor = ucellc_mir::value_wire::descriptor(&shape).unwrap();
     let mut payload = vec![0u8];
     payload.extend_from_slice(&1u32.to_le_bytes());
-    payload.extend_from_slice(&handle.to_le_bytes());
+    payload.extend_from_slice(&handle.raw().to_le_bytes());
     let mut legacy = b"UCELVAL1".to_vec();
     legacy.extend_from_slice(&(descriptor.len() as u32).to_le_bytes());
     legacy.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -543,4 +572,251 @@ fn legacy_detection_does_not_reclassify_modern_or_plain_values() {
     let value = V::Ok(Box::new(V::U64(9)));
     let bytes = ucellc_mir::value_wire::encode(&plain, &value).unwrap();
     assert_eq!(ucellc_mir::value_wire::decode(&plain, &bytes).unwrap(), value);
+}
+
+/// C8: normal function return, nested chains, and cloned handles reclaim all
+/// cells once the last owner drops, and subsequent allocations reuse slots.
+#[test]
+fn c8_owned_cells_reclaim_on_return_and_reuse_slots_across_rounds() {
+    let source = r#"
+struct ONode { value: u64, next: Owned<OChain> }
+enum OChain { End, Link(ONode) }
+fn build(n: u64) -> Result<OChain, String> {
+    if n == 0 -> begin return Ok(OChain::End); end end
+    tail: OChain = build(n - 1)?;
+    saved: Owned<OChain> = own_new(tail)?;
+    return Ok(OChain::Link(ONode { value: n, next: saved }));
+}
+fn sum(chain: OChain) -> Result<u64, String> {
+    case chain of
+        OChain::End -> Ok(0);
+        OChain::Link(node) -> begin
+            tail: OChain = own_unbox(node.next)?;
+            return Ok(node.value + sum(tail)?);
+        end
+    end
+}
+fn main() -> Result<u64, String> {
+    total: u64 = 0;
+    i: u64 = 0;
+    while i < 40 {
+        c = build(32)?;
+        total += sum(c)?;
+        i += 1;
+    }
+    return Ok(total);
+}
+"#;
+    let before = heap_codec::owned_stats();
+    let e = evaluate(source, Mode::Program, Options { max_depth: 128, ..Options::default() }).unwrap();
+    assert_eq!(e.outcome.error, None);
+    assert_eq!(e.outcome.reply, Some(V::Ok(Box::new(V::U64(40 * 32 * 33 / 2)))));
+    drop(e);
+    let after = heap_codec::owned_stats();
+    assert_eq!(after.live, before.live, "leaked Owned cells: before={before:?}, after={after:?}");
+    assert!(after.allocated >= before.allocated + 40 * 32);
+    assert!(after.reclaimed >= before.reclaimed + 40 * 32);
+    // 40 rounds × 32 cells = 1,280 allocations must reuse slots instead of growing capacity by 1,280.
+    assert!(
+        after.capacity <= before.capacity + 128,
+        "slab did not reuse freed slots: before={before:?}, after={after:?}"
+    );
+}
+
+/// C8: errors, traps, fuel exhaustion, and suspended async deadline expiry
+/// must reclaim all in-flight Owned cells without leaking.
+#[test]
+fn c8_owned_cells_reclaim_on_error_and_suspended_deadline() {
+    let err_source = r#"
+fn main() -> Result<u64, String> {
+    a: Owned<u64> = own_new(11)?;
+    b: Owned<u64> = own_new(22)?;
+    assert(false);
+    return Ok(own_unbox(a)? + own_unbox(b)?);
+}
+"#;
+    let before = heap_codec::owned_stats();
+    let e = evaluate(err_source, Mode::Program, Options::default()).unwrap();
+    assert!(e.outcome.error.is_some());
+    drop(e);
+    let after = heap_codec::owned_stats();
+    assert_eq!(after.live, before.live, "error path leaked cells: before={before:?}, after={after:?}");
+    assert!(after.reclaimed >= before.reclaimed + 2);
+
+    // Suspended resident Actor turn that expires while holding Owned<u64> in its continuation.
+    let actor_source = r#"
+actor Holder {
+    state { saved: Option<Owned<u64>> = None; }
+    on Put(v: u64) -> Result<u64, String> {
+        cell: Owned<u64> = own_new(v)?;
+        state.saved = Some(cell);
+        return Ok(v);
+    }
+    on Get() -> Result<u64, String> {
+        case clone(state.saved) of
+            Some(cell) -> begin return own_unbox(cell); end;
+            None -> begin return Err("empty"); end
+        end
+    }
+    on Clear() -> bool { state.saved = None; return true; }
+    on Expire() -> Result<u64, String> {
+        temp: Owned<u64> = own_new(99)?;
+        std::time::sleep_ms(1000);
+        return own_unbox(temp);
+    }
+}
+"#;
+    let before_actor = heap_codec::owned_stats();
+    let mut session = resident::Plan::compile(
+        actor_source,
+        "Holder",
+        resident::Config { request_timeout: std::time::Duration::from_millis(80), ..Default::default() },
+    )
+    .unwrap()
+    .start()
+    .unwrap();
+    assert_eq!(session.request("Put(10)").unwrap().outcome.reply, Some(V::Ok(Box::new(V::U64(10)))));
+    assert_eq!(session.request("Get()").unwrap().outcome.reply, Some(V::Ok(Box::new(V::U64(10)))));
+    // Overwriting state.saved must reclaim the old cell.
+    for v in 11..=60u64 {
+        let r = session.request(&format!("Put({v})")).unwrap();
+        assert_eq!(r.outcome.error, None);
+    }
+    assert_eq!(session.request("Get()").unwrap().outcome.reply, Some(V::Ok(Box::new(V::U64(60)))));
+    // Suspended turn expiring on deadline must reclaim `temp`.
+    let expired = session.request("Expire()").unwrap();
+    assert_eq!(expired.outcome.error, Some(ucell_nested_vm::eval::Error::DeadlineExceeded));
+    drop(expired);
+    // Clearing state and shutting down the Actor must return live count to baseline.
+    session.request("Clear()").unwrap();
+    session.shutdown();
+    drop(session);
+    let after_actor = heap_codec::owned_stats();
+    assert_eq!(
+        after_actor.live, before_actor.live,
+        "resident Actor leaked Owned cells: before={before_actor:?}, after={after_actor:?}"
+    );
+    assert!(after_actor.reclaimed >= before_actor.reclaimed + 52);
+    assert!(
+        after_actor.capacity <= before_actor.capacity + 16,
+        "resident Actor did not reuse Owned slots: before={before_actor:?}, after={after_actor:?}"
+    );
+}
+
+/// VM-04: interpreter lazy `Heap<T>` nodes live in the C8 generational slab,
+/// reclaim when the last owner drops, and preserve exact list/heap equality.
+#[test]
+fn vm04_lazy_heap_reclaims_on_return_and_matches_wire_equality() {
+    let source = r#"
+struct ChainNode { value: u64, next: Heap<Chain> }
+enum Chain { End, Link(ChainNode) }
+
+fn build(n: u64) -> Result<Heap<Chain>, String> {
+    acc: Heap<Chain> = heap_new(Chain::End)?;
+    i: u64 = 1;
+    while i <= n {
+        acc = heap_new(Chain::Link(ChainNode { value: i, next: acc }))?;
+        i = i + 1;
+    }
+    return Ok(acc);
+}
+
+fn sum_chain(start: Heap<Chain>) -> Result<u64, String> {
+    case heap_unbox(start)? of
+        Chain::End -> Ok(0);
+        Chain::Link(node) -> begin
+            v: u64 = node.value;
+            rest: u64 = sum_chain(node.next)?;
+            Ok(v + rest)
+        end
+    end
+}
+
+fn main() -> Result<u64, String> {
+    c1: Heap<Chain> = build(64)?;
+    c2: Heap<Chain> = build(64)?;
+    s1: u64 = sum_chain(c1)?;
+    s2: u64 = sum_chain(c2)?;
+    return Ok(s1 + s2);
+}
+"#;
+    let before = heap_codec::owned_stats();
+    let reply = run(source).reply;
+    assert_eq!(reply, Some(V::Ok(Box::new(V::U64(4160)))));
+    let after = heap_codec::owned_stats();
+    assert_eq!(
+        after.lazy_live, before.lazy_live,
+        "lazy Heap<Chain> leaked cells: before={before:?}, after={after:?}"
+    );
+    assert!(
+        after.lazy_reclaimed >= before.lazy_reclaimed + 130,
+        "expected >=130 reclaimed lazy heap cells: before={before:?}, after={after:?}"
+    );
+}
+
+/// VM-02: end-to-end C6/C7 handle boundary matrix covering real, guessed,
+/// out-of-range, stale/ABA, foreign-digest and arena-shaped handles across
+/// unpack, logical equality and wire freeze.
+#[test]
+fn vm02_c6_c7_handle_boundary_matrix_rejects_forged_oob_stale_and_arena_handles() {
+    use ucellc_mir::{owned_boundary, value_wire};
+    let pack_u64 = heap_codec::Prepared::new(&heap_codec::owned_name(&S::U64, false).unwrap()).unwrap();
+    let unpack_u64 = heap_codec::Prepared::new(&heap_codec::owned_name(&S::U64, true).unwrap()).unwrap();
+    let unpack_i64 = heap_codec::Prepared::new(&heap_codec::owned_name(&S::I64, true).unwrap()).unwrap();
+    let carrier = S::Struct {
+        name: format!("{}vm02_matrix", owned_boundary::CARRIER_PREFIX),
+        fields: vec![("__ucell_heap_bytes".into(), S::U64)],
+    };
+
+    // 1. Real handle round-trips and freezes cleanly; foreign digest is rejected.
+    let V::Ok(real_val) = pack_u64.execute(&[&V::U64(12345)]).unwrap() else { panic!() };
+    assert_eq!(unpack_u64.execute(&[&real_val]).unwrap(), V::Ok(Box::new(V::U64(12345))));
+    assert!(matches!(unpack_i64.execute(&[&real_val]).unwrap(), V::Err(_)));
+    let real_carrier = V::Record(vec![(*real_val).clone()]);
+    let wire = value_wire::encode(&carrier, &real_carrier).unwrap();
+    let thawed = value_wire::decode(&carrier, &wire).unwrap();
+    let V::Record(ref fields) = thawed else { panic!() };
+    let V::Owned(ref thawed_handle) = fields[0] else { panic!() };
+    assert_eq!(owned_boundary::logical_cell(thawed_handle.raw()).unwrap().1, V::U64(12345));
+
+    // 2. Stale / ABA handle after last owner drops.
+    let stale_raw = {
+        let V::Ok(temp) = pack_u64.execute(&[&V::U64(777)]).unwrap() else { panic!() };
+        let V::Owned(ref h) = *temp else { panic!() };
+        h.raw()
+    };
+    // Reallocate into the freed slot to trigger ABA generation bump.
+    let _reused = pack_u64.execute(&[&V::U64(888)]).unwrap();
+
+    // 3. Guessed, out-of-range, stale/ABA and native arena-shaped handles must
+    // fail closed across unpack, wire freeze and equality.
+    let bad_handles: [(&str, u64); 7] = [
+        ("zero", 0),
+        ("guessed_small", 1),
+        ("guessed_tagged", (1u64 << 63) | 1),
+        ("oob_high_bits", (1u64 << 63) | (1u64 << 62) | 0xFFFF),
+        ("oob_max", u64::MAX),
+        ("stale_aba", stale_raw),
+        ("native_arena_ptr", 0x0000_7ff8_1000_4000),
+    ];
+    for (label, raw) in bad_handles {
+        let bad_u64 = V::U64(raw);
+        assert!(
+            matches!(unpack_u64.execute(&[&bad_u64]).unwrap(), V::Err(_)),
+            "{label}: unpack accepted bad handle {raw:#x}"
+        );
+        let bad_carrier = V::Record(vec![V::U64(raw)]);
+        assert!(
+            value_wire::encode(&carrier, &bad_carrier).is_err(),
+            "{label}: wire encode accepted bad handle {raw:#x}"
+        );
+        assert!(
+            owned_boundary::freeze(&carrier, &bad_carrier).is_err(),
+            "{label}: boundary freeze accepted bad handle {raw:#x}"
+        );
+        assert!(
+            owned_boundary::logical_cell(raw).is_err(),
+            "{label}: logical_cell accepted bad handle {raw:#x}"
+        );
+    }
 }

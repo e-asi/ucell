@@ -7,6 +7,11 @@ use crate::{Fault,scheduled_actor::{Effect,Reply},wait_registry::WaitError};
 
 #[expect(clippy::large_enum_variant)] // Inline custody avoids an allocation per suspended effect.
 enum Pending{Wait(Effect),Ready(Reply)}
+fn publish(pending:&mut VecDeque<Pending>,reply:Reply){
+ if let Err((WaitError::BufferFull,reply))=reply.try_deliver(){
+  pending.push_back(Pending::Ready(reply));
+ }
+}
 struct Inner{start:std::time::Instant,arguments:Vec<String>,shutdown:Arc<AtomicBool>,signal:Option<Arc<AtomicBool>>,pending:Mutex<VecDeque<Pending>>}
 #[derive(Clone)]
 pub struct Context(Arc<Inner>);
@@ -34,6 +39,7 @@ impl Context{
    builtins::WAIT_SHUTDOWN=>None,_=>return Err(Fault::InvalidValue("unknown process operation".into())),
   };
   if !request.arguments.is_empty()||request.result_shape!=output{return Err(Fault::InvalidValue("process operation signature mismatch".into()));}
+  let clock=request.callee==builtins::MONOTONIC_MS;
   let mut pending=crate::lock(&self.0.pending);
   if pending.len()>=4096{return Err(Fault::InvalidValue("process wait capacity reached".into()));}
   if !effect.begin_submission(){return Err(Fault::Cancelled);}
@@ -46,6 +52,9 @@ impl Context{
    _=>Some(Value::Vector{elements:self.0.arguments.iter().cloned().map(Value::Text).collect(),capacity:self.0.arguments.len()}),
   };
   match effect.encode_result(value){
+   // Parked shutdown waits do not delay the clock, but already queued
+   // replies keep their place when the reply budget is under pressure.
+   Ok(reply) if clock&&!pending.iter().any(|item|matches!(item,Pending::Ready(_)))=>publish(&mut pending,reply),
    Ok(reply)=>pending.push_back(Pending::Ready(reply)),
    Err((fault,effect,_))=>{effect.fail(fault.clone());return Err(fault);},
   }
@@ -63,7 +72,7 @@ impl Context{
     },
     Pending::Ready(reply)=>reply,
    };
-   match reply.try_deliver(){Ok(_)=>{},Err((WaitError::BufferFull,reply))=>pending.push_back(Pending::Ready(reply)),Err((_,_))=>{}}
+   publish(&mut pending,reply);
   }
  }
 }

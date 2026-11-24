@@ -85,9 +85,13 @@ pub(crate) fn prepare_image(mut ast:Program,mode:Mode,entry:&str,runtime:&Runtim
  let mut plan=plan;let mut catalog=catalog;
  let native=if let Some(config)=&runtime.native{
   let mut programs=plan.native_programs();if let Some(catalog)=&catalog{for plan in catalog.plans().values(){programs.extend(plan.native_programs());}}
-  let registry=ucell_nested_vm::native_segments::Registry::prepare(programs,config,runtime.check_only).map_err(|message|error("native","E_NATIVE_COMPILE",message))?;
-  if !runtime.check_only{plan=Arc::new(plan.with_native(&registry).map_err(|message|error("native","E_NATIVE_COMPILE",message))?);catalog=catalog.map(|catalog|catalog.with_native(&registry).map(Arc::new)).transpose().map_err(|message|error("native","E_NATIVE_COMPILE",message))?;}
-  Some(registry)
+  match ucell_nested_vm::native_segments::Registry::prepare_negotiated(programs,config,runtime.check_only).map_err(|message|error("native","E_NATIVE_COMPILE",message))?{
+   ucell_nested_vm::native_segments::PrepareOutcome::Native(registry)=>{
+    if !runtime.check_only{plan=Arc::new(plan.with_native(&registry).map_err(|message|error("native","E_NATIVE_COMPILE",message))?);catalog=catalog.map(|catalog|catalog.with_native(&registry).map(Arc::new)).transpose().map_err(|message|error("native","E_NATIVE_COMPILE",message))?;}
+    Some(registry)
+   }
+   ucell_nested_vm::native_segments::PrepareOutcome::Fallback{..}=>None,
+  }
  }else{None};
  Ok(Prepared{plan,handler,arguments:values,result,catalog,image,native,service})
 }

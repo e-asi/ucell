@@ -139,6 +139,10 @@ fn write_value(shape:&ValueShape,value:&Value,out:&mut Output,budget:&mut Budget
    out.number(value.len())?;out.put(value.as_bytes())
   }
   (ValueShape::Binary,Value::Bytes(value))=>{out.number(value.len())?;out.put(value)}
+  (ValueShape::Binary,Value::Owned(handle))=>{
+   let bytes=crate::heap_codec::materialize_heap_bytes(handle.raw()).map_err(Error)?;
+   out.number(bytes.len())?;out.put(&bytes)
+  }
   (ValueShape::Array(child,count),Value::Array(values))=>{
    if values.len()!=*count{return fail("portable array length mismatch");}
    write_sequence(child,values,out,budget,depth)
@@ -457,16 +461,37 @@ fn equal(
     }
     let pair = match (shape, left, right) {
         (S::Enum { name, .. }, _, _) if lists.contains(name) => {
-            fn first(value: &V) -> Result<Option<(&V, &[u8])>> {
+            enum Tail<'a> { Borrowed(&'a [u8]), Owned(Vec<u8>), Lazy(u64) }
+            fn first(value: &V) -> Result<Option<(&V, Tail<'_>)>> {
                 if matches!(value, V::Variant { tag: 0, payload: None }) { return Ok(None); }
                 if let V::Variant { tag: 1, payload: Some(link) } = value {
                     if let V::Record(fields) = link.as_ref() {
                         if let [head, V::Record(tail)] = fields.as_slice() {
-                            if let [V::Bytes(bytes)] = tail.as_slice() { return Ok(Some((head, bytes))); }
+                            match tail.as_slice() {
+                                [V::Bytes(bytes)] => return Ok(Some((head, Tail::Borrowed(bytes)))),
+                                [V::Owned(handle)] => return Ok(Some((head, Tail::Lazy(handle.raw())))),
+                                _ => {}
+                            }
                         }
                     }
                 }
                 fail("invalid list value in pattern comparison")
+            }
+            fn step<'a>(reader: &ListReader<'_>, tail: Tail<'a>) -> Result<Option<(V, Tail<'a>)>> {
+                match tail {
+                    Tail::Borrowed(bytes) => Ok(reader.read(bytes)?.map(|(h, rest)| (h, Tail::Borrowed(rest)))),
+                    Tail::Owned(bytes) => Ok(reader.read(&bytes)?.map(|(h, rest)| (h, Tail::Owned(rest.to_vec())))),
+                    Tail::Lazy(handle) => {
+                        let (_, digest, value) = crate::heap_codec::lazy_heap_cell(handle).map_err(Error)?;
+                        if digest != reader.digest { return fail("portable list digest mismatch"); }
+                        match first(&value)? {
+                            None => Ok(None),
+                            Some((head, Tail::Borrowed(bytes))) => Ok(Some((head.clone(), Tail::Owned(bytes.to_vec())))),
+                            Some((head, Tail::Owned(bytes))) => Ok(Some((head.clone(), Tail::Owned(bytes)))),
+                            Some((head, Tail::Lazy(next))) => Ok(Some((head.clone(), Tail::Lazy(next)))),
+                        }
+                    }
+                }
             }
             let (left, right) = match (first(left)?, first(right)?) {
                 (Some(left), Some(right)) => (left, right),
@@ -477,7 +502,10 @@ fn equal(
             if !equal(reader.head_shape, left.0, right.0, lists, depth + 1, nodes)? { return Ok(false); }
             let (mut left, mut right) = (left.1, right.1);
             loop {
-                match (reader.read(left)?, reader.read(right)?) {
+                if let (Tail::Lazy(a), Tail::Lazy(b)) = (&left, &right) {
+                    if a == b { return Ok(true); }
+                }
+                match (step(&reader, left)?, step(&reader, right)?) {
                     (None, None) => return Ok(true),
                     (Some((left_head, left_tail)), Some((right_head, right_tail))) => {
                         if !equal(reader.head_shape, &left_head, &right_head, lists, depth + 1, nodes)? { return Ok(false); }
@@ -524,6 +552,17 @@ fn equal(
             (child.as_ref(), left, right),
         (S::Result(_, child), V::Err(left), V::Err(right)) => (child.as_ref(), left, right),
         (S::Float(_), V::Float(left), V::Float(right)) => return Ok(left.equal(*right)),
+        (S::Binary, V::Owned(left), V::Owned(right)) => {
+            if left == right { return Ok(true); }
+            let (left_shape, left_digest, left_value) = crate::heap_codec::lazy_heap_cell(left.raw()).map_err(Error)?;
+            let (_, right_digest, right_value) = crate::heap_codec::lazy_heap_cell(right.raw()).map_err(Error)?;
+            if left_digest != right_digest { return Ok(false); }
+            return equal(left_shape.as_ref(), &left_value, &right_value, lists, depth + 1, nodes);
+        }
+        (S::Binary, V::Owned(handle), V::Bytes(bytes)) | (S::Binary, V::Bytes(bytes), V::Owned(handle)) => {
+            let materialized = crate::heap_codec::materialize_heap_bytes(handle.raw()).map_err(Error)?;
+            return Ok(materialized.as_slice() == bytes.as_slice());
+        }
         _ => return Ok(left == right),
     };
     equal(pair.0, pair.1, pair.2, lists, depth + 1, nodes)

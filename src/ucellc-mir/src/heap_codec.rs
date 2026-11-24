@@ -256,38 +256,351 @@ fn shape_cache() -> &'static Mutex<std::collections::HashMap<[u8; 16], Arc<S>>> 
 /// fails loudly instead of silently treating it as a stale index (which let a
 /// JIT handle reach freeze/print/checkpoint and later crash in `inttoptr`).
 /// The JIT hot path never reads this bit and is therefore untouched.
+/// The tag alone is not a capability: `cell_nonce()` also mixes the slot bits
+/// with a per-process secret so a guessed index cannot resolve to a live cell.
 pub(crate) const CELL_HANDLE_TAG: u64 = 1 << 63;
-struct OwnedCell { shape: Arc<S>, digest: [u8; 16], value: V }
-fn owned_cells() -> &'static Mutex<Vec<OwnedCell>> {
-    static CELLS: OnceLock<Mutex<Vec<OwnedCell>>> = OnceLock::new();
-    CELLS.get_or_init(|| Mutex::new(Vec::new()))
+const SLOT_MASK: u64 = 0xFFFF_FFFF;
+const GEN_SHIFT: u32 = 32;
+const GEN_MASK: u64 = (1u64 << 30) - 1;
+const MAX_CELL_SLOT: u64 = 1 << 31;
+
+/// Observable statistics for process-local `Owned<T>` and lazy `Heap<T>` cell
+/// reclamation (C8 / VM-04).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OwnedStats {
+    pub live: usize,
+    pub capacity: usize,
+    pub free: usize,
+    pub allocated: u64,
+    pub reclaimed: u64,
+    pub peak_live: usize,
+    pub lazy_live: usize,
+    pub lazy_allocated: u64,
+    pub lazy_reclaimed: u64,
+    pub lazy_peak_live: usize,
 }
-fn cell_index(handle: u64) -> Result<usize, String> {
+
+/// RAII capability handle to a process-local `Owned<T>` cell.
+/// Cloning retains the cell; dropping releases it and reclaims the slot
+/// (bumping its generation to prevent ABA) when the last owner drops.
+#[repr(transparent)]
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct OwnedHandle(u64);
+
+impl OwnedHandle {
+    pub fn raw(&self) -> u64 { self.0 }
+    pub(crate) fn from_raw_retained(handle: u64) -> Self { Self(handle) }
+}
+impl Clone for OwnedHandle {
+    fn clone(&self) -> Self {
+        owned_retain_raw(self.0);
+        Self(self.0)
+    }
+}
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        owned_release_raw(self.0);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellKind {
+    Owned,
+    LazyHeap,
+}
+
+struct OwnedCell {
+    kind: CellKind,
+    shape: Arc<S>,
+    digest: [u8; 16],
+    value: V,
+    refs: std::sync::atomic::AtomicU64,
+}
+struct CellSlot {
+    generation: u32,
+    cell: Option<Arc<OwnedCell>>,
+}
+#[derive(Default)]
+struct CellTable {
+    slots: Vec<CellSlot>,
+    free: Vec<usize>,
+    live: usize,
+    allocated: u64,
+    reclaimed: u64,
+    peak_live: usize,
+    lazy_live: usize,
+    lazy_allocated: u64,
+    lazy_reclaimed: u64,
+    lazy_peak_live: usize,
+}
+fn owned_cells() -> &'static Mutex<CellTable> {
+    static CELLS: OnceLock<Mutex<CellTable>> = OnceLock::new();
+    CELLS.get_or_init(|| Mutex::new(CellTable::default()))
+}
+/// Snapshot of live/reclaimed `Owned<T>` and lazy `Heap<T>` cells in this process.
+pub fn owned_stats() -> OwnedStats {
+    let table = owned_cells().lock().unwrap_or_else(|e| e.into_inner());
+    OwnedStats {
+        live: table.live,
+        capacity: table.slots.len(),
+        free: table.free.len(),
+        allocated: table.allocated,
+        reclaimed: table.reclaimed,
+        peak_live: table.peak_live,
+        lazy_live: table.lazy_live,
+        lazy_allocated: table.lazy_allocated,
+        lazy_reclaimed: table.lazy_reclaimed,
+        lazy_peak_live: table.lazy_peak_live,
+    }
+}
+fn next_generation(current: u32) -> u32 {
+    let next = (u64::from(current) + 1) & GEN_MASK;
+    if next == 0 { 1 } else { next as u32 }
+}
+fn cell_nonce() -> u64 {
+    static NONCE: OnceLock<u64> = OnceLock::new();
+    *NONCE.get_or_init(|| {
+        use std::hash::{BuildHasher, Hash, Hasher};
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        std::process::id().hash(&mut hasher);
+        if let Ok(elapsed) = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+        {
+            elapsed.as_nanos().hash(&mut hasher);
+        }
+        // Force bit 62 so a small guessed slot can never decode into a live
+        // index; leave bit 63 clear because that is the namespace tag.
+        (hasher.finish() & !(1u64 << 63)) | (1u64 << 62)
+    })
+}
+fn encode_handle(index: usize, generation: u32) -> Result<u64, String> {
+    let slot = u64::try_from(index)
+        .ok()
+        .and_then(|i| i.checked_add(1))
+        .filter(|s| *s <= MAX_CELL_SLOT)
+        .ok_or_else(|| "owned cell table overflow".to_string())?;
+    let payload = ((u64::from(generation) & GEN_MASK) << GEN_SHIFT) | (slot & SLOT_MASK);
+    Ok(CELL_HANDLE_TAG | (payload ^ cell_nonce()))
+}
+fn decode_handle(handle: u64) -> Result<(usize, u32), String> {
     if handle & CELL_HANDLE_TAG == 0 {
         return Err("owned handle is not a local cell handle".into());
     }
-    let index = (handle & !CELL_HANDLE_TAG).checked_sub(1).ok_or("null owned handle")?;
-    usize::try_from(index).map_err(|_| "owned handle out of range".to_string())
+    let payload = (handle & !CELL_HANDLE_TAG) ^ cell_nonce();
+    if payload >> 62 != 0 {
+        return Err("owned handle is not a local cell handle".into());
+    }
+    let slot = payload & SLOT_MASK;
+    let generation = ((payload >> GEN_SHIFT) & GEN_MASK) as u32;
+    if slot == 0 || slot > MAX_CELL_SLOT || generation == 0 {
+        return Err("owned handle is not a local cell handle".into());
+    }
+    let index = usize::try_from(slot - 1).map_err(|_| "owned handle out of range".to_string())?;
+    Ok((index, generation))
+}
+fn owned_retain_raw(handle: u64) {
+    use std::sync::atomic::Ordering;
+    let Ok((index, generation)) = decode_handle(handle) else { return; };
+    let table = owned_cells().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = table.slots.get(index) {
+        if slot.generation == generation {
+            if let Some(cell) = slot.cell.as_ref() {
+                cell.refs.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+}
+fn owned_release_one(handle: u64) -> Option<Arc<OwnedCell>> {
+    use std::sync::atomic::Ordering;
+    let Ok((index, generation)) = decode_handle(handle) else { return None; };
+    let mut table = owned_cells().lock().unwrap_or_else(|e| e.into_inner());
+    let slot = table.slots.get_mut(index)?;
+    if slot.generation != generation { return None; }
+    let cell = slot.cell.as_ref()?;
+    let prev = cell.refs.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        let taken = slot.cell.take();
+        slot.generation = next_generation(slot.generation);
+        table.free.push(index);
+        match taken.as_ref().map(|c| c.kind) {
+            Some(CellKind::Owned) => {
+                table.live -= 1;
+                table.reclaimed += 1;
+            }
+            Some(CellKind::LazyHeap) => {
+                table.lazy_live -= 1;
+                table.lazy_reclaimed += 1;
+            }
+            None => {}
+        }
+        taken
+    } else {
+        None
+    }
+}
+/// Release one reference to a cell handle. If the last owner drops, reclaims
+/// the slot (bumping its generation) and iteratively drops nested handles
+/// without deep Rust recursion or re-locking the cell table.
+pub fn owned_release_raw(handle: u64) {
+    thread_local! {
+        static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static QUEUE: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let already_active = ACTIVE.with(|flag| {
+        if flag.get() {
+            true
+        } else {
+            flag.set(true);
+            false
+        }
+    });
+    if already_active {
+        QUEUE.with(|q| q.borrow_mut().push(handle));
+        return;
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ACTIVE.with(|flag| flag.set(false));
+        }
+    }
+    let _reset = Reset;
+    let mut current = Some(handle);
+    while let Some(h) = current {
+        // Drop the taken Arc<OwnedCell> OUTSIDE the table lock; any nested
+        // OwnedHandle::drop pushes onto QUEUE instead of recursing.
+        let taken = owned_release_one(h);
+        drop(taken);
+        current = QUEUE.with(|q| q.borrow_mut().pop());
+    }
+}
+fn shared_shape_for(digest: &[u8; 16], shape: &S) -> Arc<S> {
+    match shape_cache().lock() {
+        Ok(mut cache) => cache.entry(*digest).or_insert_with(|| Arc::new(shape.clone())).clone(),
+        Err(_) => Arc::new(shape.clone()),
+    }
+}
+fn cell_alloc_shared(kind: CellKind, shared: &Arc<S>, digest: &[u8; 16], value: &V) -> Result<u64, String> {
+    // Clone value OUTSIDE the cell table lock so nested OwnedHandle::clone
+    // can safely acquire the table lock without re-entrancy.
+    let cloned = value.clone();
+    let shared = Arc::clone(shared);
+    let mut table = owned_cells().lock().map_err(|_| "owned cell table poisoned".to_string())?;
+    let (index, generation) = if let Some(index) = table.free.pop() {
+        let generation = table.slots[index].generation;
+        (index, generation)
+    } else {
+        let index = table.slots.len();
+        table.slots.push(CellSlot { generation: 1, cell: None });
+        (index, 1)
+    };
+    let handle = encode_handle(index, generation)?;
+    table.slots[index].cell = Some(Arc::new(OwnedCell {
+        kind,
+        shape: shared,
+        digest: *digest,
+        value: cloned,
+        refs: std::sync::atomic::AtomicU64::new(1),
+    }));
+    match kind {
+        CellKind::Owned => {
+            table.live += 1;
+            table.allocated += 1;
+            table.peak_live = table.peak_live.max(table.live);
+        }
+        CellKind::LazyHeap => {
+            table.lazy_live += 1;
+            table.lazy_allocated += 1;
+            table.lazy_peak_live = table.lazy_peak_live.max(table.lazy_live);
+        }
+    }
+    Ok(handle)
+}
+fn cell_read(handle: u64, expected: CellKind) -> Result<(Arc<S>, [u8; 16], V), String> {
+    let (index, generation) = decode_handle(handle)?;
+    let cell = {
+        let table = owned_cells().lock().map_err(|_| "owned cell table poisoned".to_string())?;
+        let slot = table.slots.get(index).ok_or_else(|| "owned handle is stale".to_string())?;
+        if slot.generation != generation {
+            return Err("owned handle is stale".into());
+        }
+        let cell = slot.cell.as_ref().ok_or_else(|| "owned handle is stale".to_string())?;
+        if cell.kind != expected {
+            return Err(match expected {
+                CellKind::Owned => "owned handle kind mismatch".into(),
+                CellKind::LazyHeap => "heap handle kind mismatch".into(),
+            });
+        }
+        Arc::clone(cell)
+    };
+    // Clone value OUTSIDE the cell table lock so nested OwnedHandle::clone
+    // never re-locks `owned_cells()`.
+    Ok((Arc::clone(&cell.shape), cell.digest, cell.value.clone()))
+}
+fn cell_read_checked(
+    handle: u64,
+    expected: CellKind,
+    expected_digest: &[u8; 16],
+    mismatch_message: &str,
+) -> Result<V, String> {
+    let (index, generation) = decode_handle(handle)?;
+    let cell = {
+        let table = owned_cells().lock().map_err(|_| "owned cell table poisoned".to_string())?;
+        let slot = table.slots.get(index)
+            .ok_or_else(|| "owned handle out of range".to_string())?;
+        if slot.generation != generation {
+            return Err("owned handle is stale".into());
+        }
+        let cell = slot.cell.as_ref()
+            .ok_or_else(|| "owned handle is stale".to_string())?;
+        if cell.kind != expected {
+            return Err("owned handle kind mismatch".into());
+        }
+        if &cell.digest != expected_digest {
+            return Err(mismatch_message.into());
+        }
+        Arc::clone(cell)
+    };
+    Ok(cell.value.clone())
 }
 /// Local execution path (`own_new`): mint a handle for a logical value.
 pub(crate) fn owned_alloc(shape: &S, digest: &[u8; 16], value: &V) -> Result<u64, String> {
-    let shared = match shape_cache().lock() {
-        Ok(mut cache) => cache.entry(*digest).or_insert_with(|| Arc::new(shape.clone())).clone(),
-        Err(_) => Arc::new(shape.clone()),
-    };
-    let mut cells = owned_cells().lock().map_err(|_| "owned cell table poisoned".to_string())?;
-    let index = u64::try_from(cells.len()).map_err(|_| "owned cell table overflow".to_string())?;
-    let handle = index.checked_add(1).ok_or("owned cell table overflow")?;
-    if handle >= CELL_HANDLE_TAG { return Err("owned cell table overflow".into()); }
-    cells.push(OwnedCell { shape: shared, digest: *digest, value: value.clone() });
-    Ok(CELL_HANDLE_TAG | handle)
+    let shared = shared_shape_for(digest, shape);
+    cell_alloc_shared(CellKind::Owned, &shared, digest, value)
 }
 /// Boundary path (freeze): read a cell without consuming it. Freezing is a
 /// snapshot, so both the original handle and its clones stay valid.
 pub(crate) fn owned_cell(handle: u64) -> Result<(Arc<S>, [u8; 16], V), String> {
-    let cells = owned_cells().lock().map_err(|_| "owned cell table poisoned".to_string())?;
-    let cell = cells.get(cell_index(handle)?).ok_or_else(|| "owned handle is stale".to_string())?;
-    Ok((Arc::clone(&cell.shape), cell.digest, cell.value.clone()))
+    cell_read(handle, CellKind::Owned)
+}
+/// Interpreter lazy `Heap<T>` path: read a process-local lazy heap node.
+pub(crate) fn lazy_heap_cell(handle: u64) -> Result<(Arc<S>, [u8; 16], V), String> {
+    cell_read(handle, CellKind::LazyHeap)
+}
+/// Materialize a process-local lazy `Heap<T>` handle into canonical portable
+/// wire bytes (bit-for-bit identical to eager `heap_codec::Prepared::execute`).
+pub fn materialize_heap_bytes(handle: u64) -> Result<Vec<u8>, String> {
+    const MAX_MATERIALIZE_DEPTH: usize = 4096;
+    thread_local! {
+        static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+    let current = DEPTH.with(|d| {
+        let next = d.get() + 1;
+        d.set(next);
+        next
+    });
+    let _guard = Guard;
+    if current > MAX_MATERIALIZE_DEPTH {
+        return Err("lazy heap materialization depth exceeded".into());
+    }
+    let (shape, digest, value) = lazy_heap_cell(handle)?;
+    value_wire::encode_digested(shape.as_ref(), &digest, &value).map_err(|e| e.0)
 }
 /// Inverse of `owned_name`: recover the payload shape from a frozen container.
 pub(crate) fn owned_shape_from_name(name: &str) -> Result<S, String> {
@@ -295,21 +608,24 @@ pub(crate) fn owned_shape_from_name(name: &str) -> Result<S, String> {
     if !matches!(operation, Operation::OwnedPack) { return Err("frozen carrier has no pack shape".into()); }
     Ok(shape)
 }
-fn owned_execute(unpack: bool, shape: &S, digest: &[u8; 16], value: &V) -> Result<V, String> {
+fn owned_execute(unpack: bool, shared_shape: &Arc<S>, digest: &[u8; 16], value: &V) -> Result<V, String> {
     if unpack {
-        let V::U64(handle) = value else { return Err("owned handle must be u64".into()); };
-        let cells = owned_cells().lock().map_err(|_| "owned cell table poisoned".to_string())?;
-        let cell = cells.get(cell_index(*handle)?).ok_or_else(|| "owned handle is stale".to_string())?;
-        if &cell.digest != digest { return Err("owned handle shape mismatch".into()); }
-        return Ok(cell.value.clone());
+        let handle = match value {
+            V::Owned(h) => h.raw(),
+            V::U64(raw) => *raw,
+            _ => return Err("owned handle must be u64".into()),
+        };
+        return cell_read_checked(handle, CellKind::Owned, digest, "owned handle shape mismatch");
     }
-    Ok(V::U64(owned_alloc(shape, digest, value)?))
+    let handle = cell_alloc_shared(CellKind::Owned, shared_shape, digest, value)?;
+    Ok(V::Owned(OwnedHandle::from_raw_retained(handle)))
 }
 /// Resolved operation and exact logical descriptor, prepared before executing
 /// the intrinsic. Keep it with the program or reuse it within an ABI call.
 pub struct Prepared {
     operation: Operation,
     shape: S,
+    shared_shape: Arc<S>,
     digest: [u8; 16],
     /// A `Heap<Owned<U>>` payload is encoded straight into bytes by
     /// `encode_digested`, which bypasses `value_wire::encode` and would leak a
@@ -353,7 +669,8 @@ impl Prepared {
             Operation::OwnedUnpack =>
                 (vec![S::U64], S::Result(Box::new(shape.clone()), Box::new(S::HeapText))),
         };
-        Ok(Self { operation, shape, digest, wire, lists, signature: Signature { parameters, result: Some(result) } })
+        let shared_shape = shared_shape_for(&digest, &shape);
+        Ok(Self { operation, shape, shared_shape, digest, wire, lists, signature: Signature { parameters, result: Some(result) } })
     }
 
     pub fn signature(&self) -> &Signature { &self.signature }
@@ -377,7 +694,7 @@ impl Prepared {
     pub fn execute(&self, args: &[&V]) -> Result<V, String> {
         if self.operation.owned() {
             let [value] = args else { return Err("owned intrinsic expects one value".into()); };
-            return Ok(match owned_execute(self.operation.unpack(), &self.shape, &self.digest, value) {
+            return Ok(match owned_execute(self.operation.unpack(), &self.shared_shape, &self.digest, value) {
                 Ok(value) => V::Ok(Box::new(value)),
                 Err(error) => V::Err(Box::new(V::Text(error))),
             });
@@ -420,6 +737,42 @@ impl Prepared {
             Ok(value) => V::Ok(Box::new(value)),
             Err(error) => V::Err(Box::new(V::Text(error))),
         })
+    }
+
+    /// Interpreter lazy-serialization execution path (VM-04): stores pure-data
+    /// `Heap<T>` nodes in the C8 generational slab as `CellKind::LazyHeap`
+    /// handles instead of eagerly re-encoding the entire subtree to portable
+    /// wire bytes on every link. Wire/JSON/checkpoint boundaries materialize
+    /// lazily via `materialize_heap_bytes` into bit-identical bytes.
+    pub fn execute_lazy(&self, args: &[&V]) -> Result<V, String> {
+        if self.operation.owned() || matches!(self.operation, Operation::Match) || self.wire.is_some() {
+            return self.execute(args);
+        }
+        let [value] = args else { return Err("heap intrinsic expects one value".into()); };
+        if matches!(self.operation, Operation::Pack) {
+            let result = cell_alloc_shared(CellKind::LazyHeap, &self.shared_shape, &self.digest, value)
+                .map(|handle| V::Owned(OwnedHandle::from_raw_retained(handle)));
+            return Ok(match result {
+                Ok(v) => V::Ok(Box::new(v)),
+                Err(error) => V::Err(Box::new(V::Text(error))),
+            });
+        }
+        match value {
+            V::Owned(handle) => {
+                let result = cell_read_checked(
+                    handle.raw(),
+                    CellKind::LazyHeap,
+                    &self.digest,
+                    "heap node shape mismatch",
+                );
+                Ok(match result {
+                    Ok(v) => V::Ok(Box::new(v)),
+                    Err(error) => V::Err(Box::new(V::Text(error))),
+                })
+            }
+            V::Bytes(_) => self.execute(args),
+            _ => Ok(V::Err(Box::new(V::Text("heap node must contain bytes".into())))),
+        }
     }
 }
 
@@ -464,6 +817,188 @@ pub fn execute(name: &str, args: &[&V]) -> Result<V, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// C6: the per-process nonce is stable, stays inside the 63-bit slot
+    /// namespace, and makes every small guessed index decode out of range.
+    #[test]
+    fn cell_nonce_is_stable_and_defeats_guessed_indices() {
+        assert_eq!(cell_nonce(), cell_nonce());
+        assert_eq!(cell_nonce() & CELL_HANDLE_TAG, 0, "the tag bit must stay exclusive");
+        assert_ne!(cell_nonce() & (1u64 << 62), 0, "a high bit must be forced");
+        for slot in [0, 1, 2, 3, 16, 4096] {
+            let guessed = CELL_HANDLE_TAG | slot;
+            assert!(decode_handle(guessed).is_err(), "guessed slot {slot} was accepted");
+        }
+        assert!(decode_handle(0x0000_7ffa_1234_5678).is_err(), "arena address was accepted");
+    }
+
+    fn stats_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn owned_slab_reuses_freed_slots_and_bumps_generation_against_aba() {
+        let _guard = stats_test_lock();
+        let before = owned_stats();
+        let h1 = OwnedHandle::from_raw_retained(owned_alloc(&S::U64, &[11u8; 16], &V::U64(101)).unwrap());
+        let raw1 = h1.raw();
+        let (idx1, gen1) = decode_handle(raw1).unwrap();
+        assert_eq!(owned_cell(raw1).unwrap().2, V::U64(101));
+
+        let h1_copy = h1.clone();
+        drop(h1);
+        assert_eq!(owned_cell(raw1).unwrap().2, V::U64(101));
+
+        drop(h1_copy);
+        assert!(owned_cell(raw1).is_err(), "dropped handle must become stale");
+
+        let h2 = OwnedHandle::from_raw_retained(owned_alloc(&S::U64, &[11u8; 16], &V::U64(202)).unwrap());
+        let raw2 = h2.raw();
+        let (idx2, gen2) = decode_handle(raw2).unwrap();
+        assert_eq!(idx2, idx1, "freed slot must be reused");
+        assert_ne!(gen2, gen1, "reused slot must bump generation to prevent ABA");
+        assert_ne!(raw2, raw1);
+        assert!(owned_cell(raw1).is_err(), "ABA: old generation handle must remain rejected");
+        assert_eq!(owned_cell(raw2).unwrap().2, V::U64(202));
+        drop(h2);
+        let after = owned_stats();
+        assert_eq!(after.live, before.live);
+        assert!(after.reclaimed >= before.reclaimed + 2);
+    }
+
+    #[test]
+    fn owned_iterative_drop_reclaims_deep_chain_without_stack_overflow() {
+        let _guard = stats_test_lock();
+        let before = owned_stats();
+        let digest = [13u8; 16];
+        let mut head = OwnedHandle::from_raw_retained(owned_alloc(&S::U64, &digest, &V::U64(0)).unwrap());
+        for i in 1..=2000u64 {
+            let next = owned_alloc(&S::U64, &digest, &V::Record(vec![V::U64(i), V::Owned(head)])).unwrap();
+            head = OwnedHandle::from_raw_retained(next);
+        }
+        assert_eq!(owned_stats().live, before.live + 2001);
+        drop(head);
+        let after = owned_stats();
+        assert_eq!(after.live, before.live, "all 2001 nested cells must be reclaimed");
+        assert!(after.reclaimed >= before.reclaimed + 2001);
+    }
+
+    #[test]
+    fn lazy_heap_and_owned_handles_are_kind_isolated() {
+        let _guard = stats_test_lock();
+        let heap_pack = Prepared::new(&name(&S::U64, false).unwrap()).unwrap();
+        let heap_unpack = Prepared::new(&name(&S::U64, true).unwrap()).unwrap();
+        let own_pack = Prepared::new(&owned_name(&S::U64, false).unwrap()).unwrap();
+        let own_unpack = Prepared::new(&owned_name(&S::U64, true).unwrap()).unwrap();
+
+        let V::Ok(lazy_val) = heap_pack.execute_lazy(&[&V::U64(77)]).unwrap() else { panic!() };
+        let V::Ok(owned_val) = own_pack.execute_lazy(&[&V::U64(88)]).unwrap() else { panic!() };
+
+        assert_eq!(heap_unpack.execute_lazy(&[&lazy_val]).unwrap(), V::Ok(Box::new(V::U64(77))));
+        assert_eq!(own_unpack.execute_lazy(&[&owned_val]).unwrap(), V::Ok(Box::new(V::U64(88))));
+        assert!(matches!(heap_unpack.execute_lazy(&[&owned_val]).unwrap(), V::Err(_)),
+            "Owned handle must not unpack through Heap intrinsic");
+        assert!(matches!(own_unpack.execute_lazy(&[&lazy_val]).unwrap(), V::Err(_)),
+            "LazyHeap handle must not unpack through Owned intrinsic");
+    }
+
+    #[test]
+    fn lazy_heap_nested_chain_materializes_bit_identical_to_eager_wire() {
+        let _guard = stats_test_lock();
+        let carrier = S::Struct {
+            name: "__ucell_heap_chain".into(),
+            fields: vec![("__ucell_heap_bytes".into(), S::Binary)],
+        };
+        let node_shape = S::Enum {
+            name: "Chain".into(),
+            variants: vec![
+                ("End".into(), None),
+                ("Link".into(), Some(S::Struct {
+                    name: "Link".into(),
+                    fields: vec![("v".into(), S::U64), ("next".into(), carrier.clone())],
+                })),
+            ],
+        };
+        let pack = Prepared::new(&name(&node_shape, false).unwrap()).unwrap();
+        let unpack = Prepared::new(&name(&node_shape, true).unwrap()).unwrap();
+
+        let mut eager = {
+            let V::Ok(b) = pack.execute(&[&V::Variant { tag: 0, payload: None }]).unwrap() else { panic!() };
+            *b
+        };
+        let mut lazy = {
+            let V::Ok(h) = pack.execute_lazy(&[&V::Variant { tag: 0, payload: None }]).unwrap() else { panic!() };
+            *h
+        };
+        for i in 1..=16u64 {
+            let eager_node = V::Variant {
+                tag: 1,
+                payload: Some(Box::new(V::Record(vec![V::U64(i), V::Record(vec![eager])]))),
+            };
+            let lazy_node = V::Variant {
+                tag: 1,
+                payload: Some(Box::new(V::Record(vec![V::U64(i), V::Record(vec![lazy])]))),
+            };
+            let V::Ok(b) = pack.execute(&[&eager_node]).unwrap() else { panic!() };
+            let V::Ok(h) = pack.execute_lazy(&[&lazy_node]).unwrap() else { panic!() };
+            eager = *b;
+            lazy = *h;
+        }
+        let V::Bytes(expected_bytes) = eager else { panic!() };
+        let V::Owned(ref lazy_handle) = lazy else { panic!() };
+        let materialized = materialize_heap_bytes(lazy_handle.raw()).unwrap();
+        assert_eq!(materialized, expected_bytes, "materialized lazy chain must be bit-identical to eager wire");
+
+        // Lazy unpack also decodes eager wire bytes seamlessly.
+        let V::Ok(decoded_from_bytes) = unpack.execute_lazy(&[&V::Bytes(expected_bytes.clone())]).unwrap() else { panic!() };
+        let V::Ok(decoded_from_lazy) = unpack.execute_lazy(&[&lazy]).unwrap() else { panic!() };
+        assert!(value_wire::pattern_equal(&node_shape, &decoded_from_bytes, &decoded_from_lazy, &[]).unwrap());
+        assert!(value_wire::pattern_equal(&S::Binary, &lazy, &V::Bytes(expected_bytes), &[]).unwrap());
+    }
+
+    #[test]
+    fn lazy_heap_deep_chain_reclaims_all_slots_via_c8() {
+        let _guard = stats_test_lock();
+        let before = owned_stats();
+        let pair_shape = S::Struct {
+            name: "Pair".into(),
+            fields: vec![("v".into(), S::U64), ("next".into(), S::Option(Box::new(S::Binary)))],
+        };
+        let pack = Prepared::new(&name(&pair_shape, false).unwrap()).unwrap();
+        let mut head: Option<V> = None;
+        for i in 0..2000u64 {
+            let next_field = match head.take() {
+                None => V::None,
+                Some(h) => V::Some(Box::new(h)),
+            };
+            let node = V::Record(vec![V::U64(i), next_field]);
+            let V::Ok(h) = pack.execute_lazy(&[&node]).unwrap() else { panic!() };
+            head = Some(*h);
+        }
+        assert_eq!(owned_stats().lazy_live, before.lazy_live + 2000);
+        drop(head);
+        let after = owned_stats();
+        assert_eq!(after.lazy_live, before.lazy_live, "all 2000 LazyHeap cells must be reclaimed");
+        assert!(after.lazy_reclaimed >= before.lazy_reclaimed + 2000);
+    }
+
+    /// C6 regression: handles minted with the nonce still resolve, and the
+    /// encoding never leaks the raw table index.
+    #[test]
+    fn nonced_cell_handles_round_trip_without_exposing_the_index() {
+        let handle = owned_alloc(&S::U64, &[7u8; 16], &V::U64(42)).unwrap();
+        assert_ne!(handle & CELL_HANDLE_TAG, 0);
+        assert_ne!(handle & !CELL_HANDLE_TAG, 1, "raw index leaked into the handle");
+        let (shape, digest, value) = owned_cell(handle).unwrap();
+        assert_eq!(*shape, S::U64);
+        assert_eq!(digest, [7u8; 16]);
+        assert_eq!(value, V::U64(42));
+        let second = owned_alloc(&S::U64, &[7u8; 16], &V::U64(43)).unwrap();
+        assert_ne!(handle, second, "two allocations must mint distinct handles");
+        assert_eq!(owned_cell(second).unwrap().2, V::U64(43));
+    }
+
     #[test]
     fn typed_heap_codec_signature_cannot_be_overridden() {
         use crate::nested::{self, BasicBlock, Exit, Function, Op, Reg};

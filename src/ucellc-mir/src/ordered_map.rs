@@ -27,6 +27,8 @@ struct Index {
 
 pub struct UpdateWork<'a> {
     pub value: Option<&'a Value>,
+    pub position: Option<usize>,
+    pub slot: usize,
     pub probes: usize,
     pub rebuild: bool,
     pub allocates: bool,
@@ -80,7 +82,7 @@ impl OrderedMap {
     }
 
     pub fn update_work(&self, key: &Value, inserting: bool) -> UpdateWork<'_> {
-        let (position, _, probes) = self.probe(key);
+        let (position, slot, probes) = self.probe(key);
         let rebuild = match (&self.index, inserting, position) {
             (Some(index), true, None) => self.entries.len() * 2 >= index.slots.len(),
             (None, true, None) => self.entries.len() == SMALL_MAP_LIMIT,
@@ -93,6 +95,8 @@ impl OrderedMap {
             || rebuild;
         UpdateWork {
             value: position.map(|position| &self.entries[position].as_ref().unwrap().1),
+            position,
+            slot,
             probes,
             rebuild,
             allocates,
@@ -104,7 +108,13 @@ impl OrderedMap {
     }
 
     pub fn put(&mut self, key: Value, value: Value) {
-        let (position, mut slot, _) = self.probe(&key);
+        let (position, slot, _) = self.probe(&key);
+        self.put_probed(key, value, position, slot);
+    }
+
+    /// Insert or overwrite using a `(position, slot)` previously returned by
+    /// `update_work` on this unmodified map, avoiding a second hash probe.
+    pub fn put_probed(&mut self, key: Value, value: Value, position: Option<usize>, mut slot: usize) {
         if let Some(position) = position {
             self.entries[position].as_mut().unwrap().1 = value;
             return;
@@ -125,6 +135,12 @@ impl OrderedMap {
 
     pub fn remove(&mut self, key: &Value) -> Option<Value> {
         let (position, slot, _) = self.probe(key);
+        self.remove_probed(position, slot)
+    }
+
+    /// Remove using a `(position, slot)` previously returned by `update_work`
+    /// on this unmodified map, avoiding a second hash probe.
+    pub fn remove_probed(&mut self, position: Option<usize>, slot: usize) -> Option<Value> {
         let position = position?;
         let removed = if let Some(index) = &mut self.index {
             index.slots[slot] = DELETED;

@@ -42,7 +42,7 @@ pub enum ValueShape{
 /// aggregate lowering. Every leaf retains its full scalar bit width.
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Value{
- I64(i64),U64(u64),Wide(WideValue),Float(FloatValue),Bool(bool),Char(char),
+ I64(i64),U64(u64),Owned(crate::heap_codec::OwnedHandle),Wide(WideValue),Float(FloatValue),Bool(bool),Char(char),
  Text(String),Atom(std::sync::Arc<str>),Array(Vec<Value>),Slice(Vec<Value>),
  Vector{elements:Vec<Value>,capacity:usize},
  Map(OrderedMap),Bytes(Vec<u8>),
@@ -309,7 +309,7 @@ impl ValueShape{
    Self::I64|Self::U64|Self::Narrow(_)|Self::Wide(_)|Self::Float(_)|Self::Bool|Self::Char=>true,
    Self::Option(child)|Self::Array(child,_)|Self::Slice(child)=>child.is_copy_value(),
    Self::Result(a,b)=>a.is_copy_value()&&b.is_copy_value(),
-   Self::Struct{fields,..}=>fields.iter().all(|(_,s)|s.is_copy_value()),
+   Self::Struct{name,fields}=>!name.starts_with(crate::owned_boundary::CARRIER_PREFIX)&&fields.iter().all(|(_,s)|s.is_copy_value()),
    Self::Enum{variants,..}=>variants.iter().all(|(_,s)|s.as_ref().is_none_or(Self::is_copy_value)),
   }
  }
@@ -328,7 +328,7 @@ impl ValueShape{
  pub fn validate_value(&self,value:&Value)->Result<()>{
   // Scalar layouts are intrinsically valid. Validate the logical tag directly
   // instead of allocating canonical bytes at every interpreter register write.
-  if matches!((self,value),(Self::I64,Value::I64(_))|(Self::U64,Value::U64(_))|(Self::Bool,Value::Bool(_))){return Ok(());}
+  if matches!((self,value),(Self::I64,Value::I64(_))|(Self::U64,Value::U64(_)|Value::Owned(_))|(Self::Bool,Value::Bool(_))){return Ok(());}
   self.layout()?;
   if !self.contains_heap(){return self.validate_inline_value(value);}
   match (self,value){
@@ -352,6 +352,7 @@ impl ValueShape{
     Ok(())
    },
    (Self::Binary,Value::Bytes(bytes)) if bytes.len()<=MAX_HEAP_BYTES=>Ok(()),
+   (Self::Binary,Value::Owned(_))=>Ok(()),
    (Self::Option(_),Value::None)=>Ok(()),
    (Self::Option(child),Value::Some(value))=>child.validate_value(value),
    (Self::Result(child,_),Value::Ok(value))|
@@ -403,7 +404,7 @@ impl ValueShape{
  /// walk tags and lengths without constructing canonical byte buffers.
  fn validate_inline_value(&self,value:&Value)->Result<()>{
   match(self,value){
-   (Self::I64,Value::I64(_))|(Self::U64,Value::U64(_))|(Self::Bool,Value::Bool(_))=>Ok(()),
+   (Self::I64,Value::I64(_))|(Self::U64,Value::U64(_)|Value::Owned(_))|(Self::Bool,Value::Bool(_))=>Ok(()),
    (Self::Narrow(kind),value) if narrow_value(*kind,value)=>Ok(()),
    (Self::Float(kind),Value::Float(value)) if *kind==value.kind()=>Ok(()),
    (Self::Wide(kind),Value::Wide(value)) if *kind==value.kind()=>Ok(()),

@@ -40,7 +40,7 @@ impl Buffer{
 unsafe fn release(shape:&ValueShape,source:*const u8){
  match shape{
   ValueShape::HeapText|ValueShape::Atom|ValueShape::Binary|ValueShape::Vector(_)|ValueShape::Map(_)=>{
-   let pointer=ptr::read_unaligned(source.cast::<*mut u8>());if pointer.is_null(){return;}
+   let pointer=ptr::read_unaligned(source.cast::<*mut u8>());if pointer.is_null()||super::is_vm_cell_handle_ptr(pointer){return;}
    let refs=ptr::read_unaligned(pointer.cast::<u64>());if refs>1{ptr::write_unaligned(pointer.cast::<u64>(),refs-1);return;}
 if refs==0{return;}
    if let ValueShape::Map(child)=shape{
@@ -63,6 +63,106 @@ if refs==0{return;}
  }
 }
 impl Drop for Buffer{fn drop(&mut self){if self.owned{unsafe{release(&self.shape,self.as_ptr());}}}}
+
+const INLINE_WORDS:usize=8;
+enum Storage{
+ Inline([u64;INLINE_WORDS]),
+ Heap(Vec<u64>),
+}
+impl Storage{
+ #[inline]
+ fn zeroed(size:usize)->Self{
+  let words=size.div_ceil(8);
+  if words<=INLINE_WORDS{Self::Inline([0;INLINE_WORDS])}else{Self::Heap(vec![0;words])}
+ }
+ #[inline]
+ fn as_ptr(&self)->*const u8{
+  match self{Self::Inline(a)=>a.as_ptr().cast(),Self::Heap(v)=>v.as_ptr().cast()}
+ }
+ #[inline]
+ fn as_mut_ptr(&mut self)->*mut u8{
+  match self{Self::Inline(a)=>a.as_mut_ptr().cast(),Self::Heap(v)=>v.as_mut_ptr().cast()}
+ }
+}
+/// Borrowed-shape, small-buffer-optimized native value bridge for hot
+/// checkpoint boundaries. Avoids cloning `ValueShape` trees and avoids heap
+/// allocation for values up to 64 bytes (all scalars, pointers, small records).
+pub struct BorrowedBuffer<'a>{
+ shape:&'a ValueShape,
+ storage:Storage,
+ owned:bool,
+ original:Vec<*mut c_void>,
+}
+impl<'a> BorrowedBuffer<'a>{
+ #[inline]
+ pub fn empty_with_size(shape:&'a ValueShape,size:usize)->Self{
+  Self{shape,storage:Storage::zeroed(size),owned:false,original:Vec::new()}
+ }
+ #[inline]
+ pub fn encode_with_size(shape:&'a ValueShape,size:usize,value:&Value)->std::result::Result<Self,String>{
+  match (shape,value){
+   (ValueShape::I64,Value::I64(n))=>{
+    let mut words=[0u64;INLINE_WORDS];words[0]=*n as u64;
+    return Ok(Self{shape,storage:Storage::Inline(words),owned:false,original:Vec::new()});
+   }
+   (ValueShape::U64,Value::U64(n))=>{
+    let mut words=[0u64;INLINE_WORDS];words[0]=*n;
+    return Ok(Self{shape,storage:Storage::Inline(words),owned:false,original:Vec::new()});
+   }
+   (ValueShape::Bool,Value::Bool(b))=>{
+    let mut words=[0u64;INLINE_WORDS];words[0]=u64::from(*b);
+    return Ok(Self{shape,storage:Storage::Inline(words),owned:false,original:Vec::new()});
+   }
+   _=>{}
+  }
+  shape.validate_value(value).map_err(|e|e.0)?;
+  let mut buffer=Self::empty_with_size(shape,size);
+  let mut allocations=Allocations::default();
+  unsafe{super::encode(buffer.shape,value,buffer.as_mut_ptr(),&mut allocations).map_err(|_|"native input encoding failed")?;}
+  buffer.original=std::mem::take(&mut allocations.0);
+  buffer.owned=true;
+  Ok(buffer)
+ }
+ #[inline]
+ pub fn as_ptr(&self)->*const u8{self.storage.as_ptr()}
+ #[inline]
+ pub fn as_mut_ptr(&mut self)->*mut u8{self.storage.as_mut_ptr()}
+ /// # Safety
+ /// Same contract as `Buffer::adopt_initialized`.
+ #[inline]
+ pub unsafe fn adopt_initialized(&mut self){
+  if !matches!(self.shape,ValueShape::I64|ValueShape::U64|ValueShape::Bool){self.owned=true;}
+ }
+ /// # Safety
+ /// Same contract as `Buffer::accept`.
+ #[inline]
+ pub unsafe fn accept(&mut self)->std::result::Result<Value,String>{
+  match self.shape{
+   ValueShape::I64=>return Ok(Value::I64(ptr::read_unaligned(self.as_ptr().cast()))),
+   ValueShape::U64=>return Ok(Value::U64(ptr::read_unaligned(self.as_ptr().cast()))),
+   ValueShape::Bool=>return match *self.as_ptr(){0=>Ok(Value::Bool(false)),1=>Ok(Value::Bool(true)),_=>Err("native result decoding failed".into())},
+   _=>{}
+  }
+  self.owned=true;
+  let mut budget=Budget{bytes:MAX_WORK,nodes:65536};
+  let value=super::decode(self.shape,self.as_ptr(),&mut budget).map_err(|_|"native result decoding failed")?;
+  self.shape.validate_value(&value).map_err(|e|e.0)?;
+  Ok(value)
+ }
+ /// # Safety
+ /// Same contract as `Buffer::discard_failed`.
+ #[inline]
+ pub unsafe fn discard_failed(&mut self){
+  self.owned=false;
+  for p in self.original.drain(..){super::free(p);}
+ }
+}
+impl Drop for BorrowedBuffer<'_>{
+ #[inline]
+ fn drop(&mut self){
+  if self.owned{unsafe{release(self.shape,self.as_ptr());}}
+ }
+}
 
 #[cfg(test)]mod tests{
  use super::*;

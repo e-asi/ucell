@@ -37,6 +37,7 @@ fn value(reference:Reference)->Value{Value::Record(reference.parts().into_iter()
 fn ok(payload:Value)->Value{Value::Ok(Box::new(Value::Some(Box::new(payload))))}
 impl State{
  pub(super) fn new(capacity:usize,remote:Option<rpc::Handle>)->Self{Self{scoped:HashMap::new(),selects:Vec::new(),capacity,inboxes:HashMap::new(),requests:vec![],receives:vec![],bytes:Arc::new(AtomicUsize::new(0)),remote,imports:BTreeMap::new(),next_import:1,lookups:vec![],watches:watch::State::default(),links:links::State::default()}}
+ pub(super) fn has_waiters(&self)->bool{!self.receives.is_empty()||!self.selects.is_empty()}
  pub(super) fn attach_node(&mut self,node:rpc::Handle,root:Option<Arc<crate::scheduled_actor::ScheduledActor>>)->Result<(),Fault>{
   if self.remote.is_some()||!self.lookups.is_empty()||!self.requests.is_empty()||!self.imports.is_empty(){return Err(invalid("node context is already attached or active"));}
   if let Some(root)=root{self.links.bind_root(&node,root)?;}

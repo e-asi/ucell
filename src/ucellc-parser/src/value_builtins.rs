@@ -59,6 +59,7 @@ value_builtins! {
  HttpChunkSize => "std::http::chunk_size",
  HttpDecodeChunked => "std::http::decode_chunked",
  HttpHeader => "std::http::header",
+ BinaryConcatParts => "std::binary::concat_parts",
 }
 pub fn ty(name:&str)->Type{Type{name:name.into(),arguments:vec![]}}
 fn container(name:&str,arguments:Vec<Type>)->Type{Type{name:name.into(),arguments}}
@@ -75,6 +76,7 @@ impl ValueBuiltin{
   Self::BinaryHexEncode=>(vec![ty("Binary")],ty("String")),
   Self::BinaryHexDecode=>(vec![ty("String")],result(ty("Binary"))),
   Self::BinaryConcat=>(vec![ty("Binary"),ty("Binary")],result(ty("Binary"))),
+  Self::BinaryConcatParts=>(vec![container("Vec",vec![ty("Binary")])],result(ty("Binary"))),
   Self::JsonParse=>(vec![ty("String")],result(ty("Json"))),
   Self::JsonStringify=>(vec![ty("Json")],ty("String")),
   Self::JsonNull=>(vec![],ty("Json")),

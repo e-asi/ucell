@@ -11,15 +11,21 @@ pub const MAX_CALL_DEPTH:usize=128;
 pub(crate) struct Parent{
  function:Arc<Function>,registers:Vec<Option<Value>>,cursor:Cursor,
  memory:Option<RegisterBudget>,destination:Option<Reg>,
+ vectors:Option<Arc<ucellc_mir::vector_liveness::VectorPlan>>,
 }
 pub(crate) struct State{
- functions:Arc<HashMap<String,Arc<Function>>>,parents:Vec<Parent>,bytes:usize,
+ functions:Arc<HashMap<String,Arc<Function>>>,
+ helper_vectors:Arc<HashMap<String,Option<Arc<ucellc_mir::vector_liveness::VectorPlan>>>>,
+ parents:Vec<Parent>,bytes:usize,
 }
 /// Immutable, closed-world call metadata. Construction performs validation;
 /// invocation still validates parameters and owns fresh registers/budgets.
 #[derive(Clone)]
 pub(crate) struct Prepared{
- function:Arc<Function>,functions:Arc<HashMap<String,Arc<Function>>>,needs_calls:bool,
+ function:Arc<Function>,functions:Arc<HashMap<String,Arc<Function>>>,
+ vectors:Option<Arc<ucellc_mir::vector_liveness::VectorPlan>>,
+ helper_vectors:Arc<HashMap<String,Option<Arc<ucellc_mir::vector_liveness::VectorPlan>>>>,
+ needs_calls:bool,
 }
 fn invalid(message:impl Into<String>)->Fault{Fault::InvalidPlan(message.into())}
 impl State{
@@ -41,12 +47,13 @@ impl Machine{
  }
  /// Only continuation bookkeeping is allowed here. Computational operations
  /// must have a compiled checkpoint; there is no interpreter fallback.
- pub(crate) fn native_control_step(&mut self)->Result<Option<Completed>,Fault>{
+ pub(crate) fn native_control_step(&mut self,owned_host:bool)->Result<Option<Completed>,Fault>{
   if !self.cursor.entered{self.enter()?;return Ok(None);}
   let function=Arc::clone(&self.function);let block=&function.blocks[self.cursor.block];
   match block.operations.get(self.cursor.next_op){
    Some(Op::Call{dest,name,args}) if ucellc_llvm::nested_llvm::checkpoints::host_call(&block.operations[self.cursor.next_op])=>{self.begin_call(name,args,Some(*dest))?;Ok(None)},
    Some(Op::CallUnit{name,args}) if ucellc_llvm::nested_llvm::checkpoints::host_call(&block.operations[self.cursor.next_op])=>{self.begin_call(name,args,None)?;Ok(None)},
+   Some(_) if owned_host=>self.step_pinned(&function),
    Some(_)=>Err(invalid("native computation checkpoint missing; fallback disabled")),
    None=>self.exit(block.exit.as_ref().ok_or_else(||invalid("native block has no terminator"))?),
   }
@@ -80,8 +87,9 @@ impl Machine{
  )->Result<Self,Fault>{
   Self::with_functions_profile(code,function,functions,parameters,false)
  }
- pub(crate) fn with_output_functions(code:Arc<CodeImage>,function:Arc<Function>,functions:Arc<HashMap<String,Arc<Function>>>,parameters:&[Value])->Result<Self,Fault>{
-  Self::with_functions_profile(code,function,functions,parameters,true)
+ pub(crate) fn with_output_functions_owned(code:Arc<CodeImage>,function:Arc<Function>,functions:Arc<HashMap<String,Arc<Function>>>,parameters:Vec<Value>)->Result<Self,Fault>{
+  let prepared=Self::prepare_functions(function,functions,true)?;
+  Self::with_prepared_functions_owned(code,&prepared,parameters)
  }
  fn with_functions_profile(code:Arc<CodeImage>,function:Arc<Function>,functions:Arc<HashMap<String,Arc<Function>>>,parameters:&[Value],output:bool)->Result<Self,Fault>{
   let prepared=Self::prepare_functions(function,functions,output)?;
@@ -112,11 +120,20 @@ impl Machine{
   }
   let needs_calls=function.blocks.iter().flat_map(|block|&block.operations)
    .any(|operation|matches!(operation,Op::Call{..}|Op::CallUnit{..}));
-  Ok(Prepared{function,functions,needs_calls})
+  let vectors=ucellc_mir::vector_liveness::VectorPlan::build(&function,None).map(Arc::new);
+  let helper_vectors=Arc::new(functions.iter().map(|(name,body)|{
+   let plan=if name==&function.name{vectors.clone()}else{ucellc_mir::vector_liveness::VectorPlan::build(body,None).map(Arc::new)};
+   (name.clone(),plan)
+  }).collect());
+  Ok(Prepared{function,functions,vectors,helper_vectors,needs_calls})
  }
  pub(crate) fn with_prepared_functions(code:Arc<CodeImage>,prepared:&Prepared,parameters:&[Value])->Result<Self,Fault>{
-  let mut machine=Self::frame(code,Arc::clone(&prepared.function),&HashMap::new(),parameters,prepared.function.recoverable,true)?;
-  if prepared.needs_calls{machine.calls=Some(State{functions:Arc::clone(&prepared.functions),parents:Vec::new(),bytes:0});}
+  Self::with_prepared_functions_owned(code,prepared,parameters.to_vec())
+ }
+ pub(crate) fn with_prepared_functions_owned(code:Arc<CodeImage>,prepared:&Prepared,parameters:Vec<Value>)->Result<Self,Fault>{
+  let mut machine=Self::frame_owned(code,Arc::clone(&prepared.function),&HashMap::new(),parameters,prepared.function.recoverable,true)?;
+  machine.vectors=prepared.vectors.clone();
+  if prepared.needs_calls{machine.calls=Some(State{functions:Arc::clone(&prepared.functions),helper_vectors:Arc::clone(&prepared.helper_vectors),parents:Vec::new(),bytes:0});}
   Ok(machine)
  }
  pub fn call_depth(&self)->usize{1+self.calls.as_ref().map_or(0,|calls|calls.parents.len())}
@@ -135,13 +152,16 @@ impl Machine{
     .filter(|total|*total<=MAX_MANAGED_FRAME_BYTES).ok_or_else(||invalid("call stack exceeds 64 MiB logical values"))?;
   }
   let values=args.iter().map(|reg|self.read(*reg)).collect::<Result<Vec<_>,_>>()?;
-  let child=Self::frame(Arc::clone(&self.code),function,&HashMap::new(),&values,false,true)?;
+  let child_vectors=calls.helper_vectors.get(name).cloned().flatten();
+  let mut child=Self::frame_owned(Arc::clone(&self.code),function,&HashMap::new(),values,false,true)?;
+  child.vectors=child_vectors;
   self.cursor.next_op+=1;
   let parent=Parent{
    function:std::mem::replace(&mut self.function,child.function),
    registers:std::mem::replace(&mut self.registers,child.registers),
    cursor:std::mem::replace(&mut self.cursor,child.cursor),
    memory:std::mem::replace(&mut self.memory,child.memory),destination,
+   vectors:std::mem::replace(&mut self.vectors,child.vectors),
   };
   let calls=self.calls.as_mut().unwrap();
   calls.bytes+=parent.memory.as_ref().map_or(0,|memory|memory.live);
@@ -156,7 +176,7 @@ impl Machine{
   self.execute_value_builtin(&signature,args,destination,|values|ucellc_mir::codecs::execute(name,values))
  }
  pub(crate) fn heap_builtin(&mut self,prepared:&ucellc_mir::heap_codec::Prepared,args:&[Reg],destination:Option<Reg>)->Result<(),Fault>{
-  self.execute_value_builtin(prepared.signature(),args,destination,|values|prepared.execute(values))
+  self.execute_value_builtin(prepared.signature(),args,destination,|values|prepared.execute_lazy(values))
  }
  pub(super) fn execute_value_builtin(&mut self,signature:&Signature,args:&[Reg],destination:Option<Reg>,
   execute:impl FnOnce(&[&Value])->Result<Value,String>)->Result<(),Fault>{
@@ -180,7 +200,7 @@ impl Machine{
   // Drop child values before installing the caller and its result.
   self.registers.clear();
   self.function=parent.function;self.registers=parent.registers;
-  self.cursor=parent.cursor;self.memory=parent.memory;
+  self.cursor=parent.cursor;self.memory=parent.memory;self.vectors=parent.vectors;
   match (parent.destination,value){
    (Some(destination),Some(value))=>self.write(destination,value)?,
    (None,None)=>{},
@@ -204,7 +224,9 @@ impl Machine{
    match operation{
     Op::Call{dest,name,args}=>self.begin_call(name,args,Some(*dest))?,
     Op::CallUnit{name,args}=>self.begin_call(name,args,None)?,
-    other=>{self.operation(other)?;self.cursor.next_op+=1;},
+    Op::Record{dest,fields} if !self.function.recoverable&&self.cursor.next_op+1==block.operations.len()
+     &&matches!(block.exit,Some(nested::Exit::Return(ret)) if ret==*dest)=>{self.record_return(*dest,fields)?;self.cursor.next_op+=1;},
+    other=>{let moved=self.vectors.as_ref().is_some_and(|v|v.moves_update_source(self.cursor.block,self.cursor.next_op));self.operation_moving(other,moved)?;self.cursor.next_op+=1;},
    }
    Ok(None)
   }else{

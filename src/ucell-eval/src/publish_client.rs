@@ -27,14 +27,31 @@ pub(super) fn apply(batch:config::Batch,check:bool)->Result<()>{
   emit("participant",&[("node",identity.name.to_string()),("scope",participant.scope.clone()),("nodeId",identity.id.0.iter().map(|byte|format!("{byte:02x}")).collect()),("incarnation",identity.incarnation.to_string())])?;
  }
  let mut coordinator=release::Coordinator::new(node,batch.participants.iter().map(|participant|(participant.node.clone(),participant.scope.clone())).collect(),release,batch.drain,batch.request).map_err(|error|error.to_string())?;
- let transaction=format!("{:?}",coordinator.transaction().parts());let until=Instant::now()+batch.total;let mut abort_until=None;let mut previous=None;
+ let transaction=format!("{:?}",coordinator.transaction().parts());let release_hex=crate::spawn::release_hex(&release);
+ let participant_labels:Vec<String>=batch.participants.iter().map(|p|format!("{}@{}",p.node,p.scope)).collect();
+ let mut journal=std::env::var_os("UCELL_PUBLISH_STATE_DIR").map(|d|crate::release_journal::TxJournal::open(Path::new(&d))).transpose()?;
+ if let Some(j)=&mut journal{j.record_transition(&transaction,&release_hex,batch.common.minimum,participant_labels.clone(),crate::release_journal::TxState::Prepared)?;}
+ let until=Instant::now()+batch.total;let mut abort_until=None;let mut previous=None;let mut commit_logged=false;
  loop{
   let phase=coordinator.poll();
-  if previous.as_ref()!=Some(&phase){emit("publication",&[("transaction",transaction.clone()),("release",crate::spawn::release_hex(&release)),("phase",format!("{phase:?}")),("participants",batch.participants.len().to_string())])?;previous=Some(phase.clone());}
-  if phase==CoordinatorPhase::Released{endpoint.shutdown();let _=manager.shutdown();return emit("published",&[("transaction",transaction),("release",crate::spawn::release_hex(&release)),("participants",batch.participants.len().to_string())]);}
-  if phase==CoordinatorPhase::Aborted{return Err(format!("publication aborted before commit: {:?}",coordinator.errors()));}
+  if !commit_logged && coordinator.commit_decided(){
+   if let Some(j)=&mut journal{let _=j.record_transition(&transaction,&release_hex,batch.common.minimum,participant_labels.clone(),crate::release_journal::TxState::CommitDecided);}
+   commit_logged=true;
+  }
+  if previous.as_ref()!=Some(&phase){emit("publication",&[("transaction",transaction.clone()),("release",release_hex.clone()),("phase",format!("{phase:?}")),("participants",batch.participants.len().to_string())])?;previous=Some(phase.clone());}
+  if phase==CoordinatorPhase::Released{
+   if let Some(j)=&mut journal{let _=j.record_transition(&transaction,&release_hex,batch.common.minimum,participant_labels.clone(),crate::release_journal::TxState::Released);}
+   endpoint.shutdown();let _=manager.shutdown();return emit("published",&[("transaction",transaction),("release",release_hex),("participants",batch.participants.len().to_string())]);
+  }
+  if phase==CoordinatorPhase::Aborted{
+   if let Some(j)=&mut journal{let _=j.record_transition(&transaction,&release_hex,batch.common.minimum,participant_labels.clone(),crate::release_journal::TxState::Aborted);}
+   return Err(format!("publication aborted before commit: {:?}",coordinator.errors()));
+  }
   if Instant::now()>=until{
-   if coordinator.commit_decided(){emit("in_doubt",&[("transaction",transaction),("release",crate::spawn::release_hex(&release)),("message","commit decided; participants may remain fenced; do not start another transaction as a retry".into())])?;return Err(format!("publication needs reconciliation: {:?}",coordinator.errors()));}
+   if coordinator.commit_decided(){
+    if let Some(j)=&mut journal{let _=j.record_transition(&transaction,&release_hex,batch.common.minimum,participant_labels.clone(),crate::release_journal::TxState::InDoubt);}
+    emit("in_doubt",&[("transaction",transaction),("release",release_hex),("message","commit decided; participants may remain fenced; do not start another transaction as a retry".into())])?;return Err(format!("publication needs reconciliation: {:?}",coordinator.errors()));
+   }
    coordinator.abort().map_err(|error|error.to_string())?;
    let deadline=*abort_until.get_or_insert_with(||Instant::now()+batch.request+Duration::from_secs(1));
    if Instant::now()>=deadline{emit("abort_pending",&[("transaction",transaction),("message","no commit decision; some participants have not acknowledged abort".into())])?;return Err(format!("publication abort unconfirmed: {:?}",coordinator.errors()));}

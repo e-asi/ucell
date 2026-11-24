@@ -66,7 +66,7 @@
 
 ## 二进制拼接 std::binary::concat
 
-`std::binary::concat(left:Binary, right:Binary) -> Result<Binary,String>` 返回新的 Owned 值，两份输入都不被修改。结果超过 512 KiB 是资源失败（与其它文本/二进制入口一致），不是语言级 `Err` 变体。逐块读取 chunked 请求体时用它累积。
+`std::binary::concat(left:Binary, right:Binary) -> Result<Binary,String>` 返回新的 Owned 值，两份输入都不被修改。`std::binary::concat_parts(parts:Vec<Binary>) -> Result<Binary,String>` 按输入顺序组装各块，空列表返回空 Binary。两种操作的结果超过 512 KiB 时都按资源失败处理。
 
 ## 端到端
 
@@ -77,7 +77,7 @@
 ## 当前边界
 
 - 原生路径只覆盖同步纯函数；HTTP 服务本身是 async + Actor，仍走受管执行段。
-- 服务端已接 chunked 逐块读取（`read_chunked`），上限 64 KiB，协议错误返回 400 并关闭连接。
+- 服务端逐块读取 chunked 请求体并暂存各块（`read_chunked`），收到终止块与 trailers 后一次组装，再用 `decode_chunked` 校验并解码。原始数据最多 96 KiB，解码后最多 64 KiB，协议错误返回 400 并关闭连接。
 - 进程级停机：`shutdown_signals::Guard` 用 `SetConsoleCtrlHandler` 只把标志置位，guest 清理走既有调度轮次；控制台关闭/强制终止没有宽限期。`CTRL_C_EVENT` 无法从无控制台的父进程注入，因此端到端验证走 in-language 的 `std::process::request_shutdown()`（服务里的 `/shutdown` 端点），它与信号走同一条 `process.requested()` → 中断在途 accept/read 的链路。
 - 配置库不做环境变量覆盖、文件监听或热加载；HTTP 库没有 TLS、HTTP/2 或静态文件服务。
 - 无性能基准、无 Linux/跨机验收。

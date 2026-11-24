@@ -3,37 +3,24 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ucell 四语言性能对比</title>
+<title>ucell 四语言与分后端性能对比</title>
 <style>
-:root{--bg:#ffffff;--fg:#1c1c1e;--muted:#6b6b70;--line:rgba(0,0,0,.10);--surface:#f6f6f4;--card:#ffffff;--good:#0F6E56;--bad:#A32D2D;--accent:#534AB7}
-@media (prefers-color-scheme:dark){:root{--bg:#17171b;--fg:#e9e9e6;--muted:#a2a29c;--line:rgba(255,255,255,.13);--surface:#222228;--card:#1d1d23;--good:#5DCAA5;--bad:#F09595;--accent:#AFA9EC}}
+:root{--bg:#ffffff;--fg:#1c1c1e;--muted:#6b6b70;--line:rgba(0,0,0,.10);--surface:#f6f6f4;--card:#ffffff;--good:#0F6E56;--bad:#A32D2D;--accent:#534AB7;--warn:#9A6700}
+@media (prefers-color-scheme:dark){:root{--bg:#17171b;--fg:#e9e9e6;--muted:#a2a29c;--line:rgba(255,255,255,.13);--surface:#222228;--card:#1d1d23;--good:#5DCAA5;--bad:#F09595;--accent:#AFA9EC;--warn:#E3B341}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;font-size:13px;line-height:1.6}
-.wrap{max-width:1220px;margin:0 auto;padding:32px 24px 64px}
+.wrap{max-width:1360px;margin:0 auto;padding:32px 24px 64px}
 h1{font-size:22px;font-weight:600;margin:0 0 6px}
 h2{font-size:15px;font-weight:600;margin:0}
 .sub{color:var(--muted);margin:0 0 24px;font-size:13px}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:32px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-bottom:28px}
 .card{background:var(--surface);border-radius:12px;padding:16px 18px}
 .card .k{color:var(--muted);font-size:12px}
-.card .v{font-size:26px;font-weight:600;line-height:1.3;margin-top:4px}
+.card .v{font-size:24px;font-weight:600;line-height:1.3;margin-top:4px}
 .card .n{color:var(--muted);font-size:11px;margin-top:2px}
-section{margin-bottom:36px}
+section{margin-bottom:32px}
 .sechead{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:12px}
 .hint{color:var(--muted);font-size:12px}
-.legend{display:flex;gap:16px;flex-wrap:wrap;margin-bottom:10px;font-size:12px;color:var(--muted)}
-.legend span{display:flex;align-items:center;gap:6px}
-.sw{width:10px;height:10px;border-radius:2px;display:inline-block}
-.overview{display:flex;flex-direction:column;gap:2px}
-.orow{display:grid;grid-template-columns:190px 1fr;gap:12px;align-items:center;padding:4px 0;border-bottom:1px solid var(--line)}
-.oname{font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.obars{display:flex;flex-direction:column;gap:3px}
-.obar{display:grid;grid-template-columns:18px 1fr 64px;gap:8px;align-items:center;font-size:11px}
-.olabel{color:var(--muted)}
-.track{position:relative;height:9px;background:var(--surface);border-radius:3px;overflow:hidden}
-.track i{display:block;height:100%;border-radius:3px;opacity:.9}
-.parity{position:absolute;top:0;bottom:0;width:1px;border-left:1px dashed var(--accent);opacity:.75}
-.oval{text-align:right;font-variant-numeric:tabular-nums;color:var(--muted)}
 .controls{display:flex;gap:18px;flex-wrap:wrap;margin-bottom:12px;align-items:center}
 .cgroup{display:flex;align-items:center;gap:6px}
 .cgroup>span{color:var(--muted);font-size:12px;margin-right:2px}
@@ -41,97 +28,78 @@ button{font:inherit;font-size:12px;color:var(--fg);background:transparent;border
 button:hover{border-color:var(--accent)}
 button.on{background:var(--accent);border-color:var(--accent);color:#fff}
 .tablewrap{overflow-x:auto;border:1px solid var(--line);border-radius:12px}
-table{border-collapse:collapse;width:100%;min-width:940px}
-thead th{position:sticky;top:0;background:var(--surface);font-weight:600;font-size:12px;text-align:right;padding:10px 12px;border-bottom:1px solid var(--line);white-space:nowrap;z-index:2}
-thead th:first-child,thead th:nth-child(2){text-align:left}
+table{border-collapse:collapse;width:100%;min-width:1120px}
+thead th{position:sticky;top:0;background:var(--surface);font-weight:600;font-size:12px;text-align:right;padding:10px 10px;border-bottom:1px solid var(--line);white-space:nowrap;z-index:2}
+thead th:first-child,thead th:nth-child(2),thead th:last-child{text-align:left}
 tbody tr:hover{background:var(--surface)}
-tbody td{padding:7px 12px;border-bottom:1px solid var(--line);vertical-align:middle}
+tbody td{padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:middle}
 tbody tr:last-child td{border-bottom:none}
 .name{white-space:nowrap;font-size:12px}
 .tag{color:var(--muted);font-size:10px;margin-left:6px;border:1px solid var(--line);border-radius:4px;padding:0 4px}
 .size{white-space:nowrap;font-variant-numeric:tabular-nums;font-size:12px}
 .unit{color:var(--muted);font-size:10px;margin-left:6px}
-.cell{min-width:112px;text-align:right}
+.cell{min-width:104px;text-align:right}
 .barbox{position:relative;height:20px;display:flex;align-items:center;justify-content:flex-end}
-.bar{position:absolute;left:0;top:5px;height:10px;border-radius:2px;opacity:.28}
+.bar{position:absolute;left:0;top:5px;height:10px;border-radius:2px;opacity:.26}
 .num{position:relative;font-variant-numeric:tabular-nums;font-size:12px}
-.badge{display:inline-block;font-size:10px;line-height:1.4;padding:0 4px;border-radius:4px;margin-top:1px}
-.badge.good{color:var(--good);background:rgba(29,158,117,.12)}
-.badge.bad{color:var(--bad);background:rgba(226,75,74,.12)}
+.meta{font-size:11px;white-space:nowrap}
+.pill{display:inline-block;font-size:10px;line-height:1.4;padding:1px 5px;border-radius:4px;margin-right:4px;border:1px solid var(--line)}
+.pill.metered{color:var(--good);border-color:rgba(29,158,117,.35);background:rgba(29,158,117,.08)}
+.pill.unmetered{color:var(--warn);border-color:rgba(154,103,0,.35);background:rgba(154,103,0,.08)}
+.pill.fallback{color:var(--bad);border-color:rgba(226,75,74,.35);background:rgba(226,75,74,.08)}
 .ratio{font-variant-numeric:tabular-nums;font-size:12px;font-weight:600;text-align:right;white-space:nowrap}
 .ratio.ok{color:var(--good)}
 .ratio.over{color:var(--bad)}
 .empty{color:var(--muted)}
 footer{color:var(--muted);font-size:12px;border-top:1px solid var(--line);padding-top:16px}
 footer p{margin:4px 0}
-code{background:var(--surface);padding:1px 5px;border-radius:4px;font-size:11px}
 </style>
 </head>
 <body>
 <div class="wrap">
-<header>
-  <h1>ucell 四语言性能对比</h1>
-  <p class="sub" id="subtitle"></p>
-</header>
+<h1>ucell 四语言与分后端性能对比</h1>
+<p class="sub">显式分列 <code>ucell 解释器（已计量）</code>、<code>ucell JIT 原型（未计量）</code>、<code>ucell AOT（本机码）</code>，与 Rust / Erlang / C++ 对照（单位 µs，越低越好）</p>
 <div class="cards" id="cards"></div>
 <section>
-  <div class="sechead"><h2>VM 相对 Erlang 的倍率</h2><span class="hint">最大规模档 · 对数轴 · 虚线为 1× 持平</span></div>
-  <div class="legend">
-    <span><i class="sw" style="background:#D85A30"></i>优化前（解释器）</span>
-    <span><i class="sw" style="background:#1D9E75"></i>优化后（JIT 本机码）</span>
-    <span><i class="sw" style="background:#534AB7"></i>1× 持平线</span>
-  </div>
-  <div class="overview" id="overview"></div>
-</section>
-<section>
-  <div class="sechead"><h2>各语言耗时明细</h2><span class="hint">单位 µs，均为中位数 · 条形长度按该行对数比例 · VM 徽章为相对优化前的降幅</span></div>
-  <div class="controls" id="controls"></div>
-  <div class="tablewrap"><table id="grid"></table></div>
+ <div class="sechead"><h2>分后端明细表</h2><span class="hint">单列标明实际执行后端、是否命中/回退及 fuel 计量状态</span></div>
+ <div class="controls" id="controls"></div>
+ <div class="tablewrap"><table id="grid"></table></div>
 </section>
 <footer id="footer"></footer>
 </div>
 <script>
-var DATA={"rows":[{"c":"integer_branch","s":256,"u":"iterations","p":"kernel","a":{"ucell":1.656,"native":1.637,"rust":1.55,"erlang":1.044,"cpp":1.538},"b":{"ucell":13.994,"native":1.65,"rust":1.55,"erlang":1.025,"cpp":1.544},"t":0},{"c":"integer_branch","s":2048,"u":"iterations","p":"kernel","a":{"ucell":13.256,"native":13.213,"rust":12.813,"erlang":13.787,"cpp":12.613},"b":{"ucell":111.169,"native":13.3,"rust":12.813,"erlang":13.787,"cpp":12.944},"t":1},{"c":"integer_branch","s":8192,"u":"iterations","p":"kernel","a":{"ucell":53.031,"native":53,"rust":51.313,"erlang":59.85,"cpp":50.606},"b":{"ucell":445.794,"native":53.288,"rust":51.288,"erlang":60.594,"cpp":50.862},"t":2},{"c":"float_accumulate","s":256,"u":"iterations","p":"kernel","a":{"ucell":0.375,"native":0.319,"rust":0.338,"erlang":2.15,"cpp":0.4},"b":{"ucell":11.431,"native":0.319,"rust":0.338,"erlang":2.019,"cpp":0.394},"t":0},{"c":"float_accumulate","s":2048,"u":"iterations","p":"kernel","a":{"ucell":2.675,"native":2.625,"rust":2.756,"erlang":15.463,"cpp":3.225},"b":{"ucell":90.825,"native":2.619,"rust":2.763,"erlang":15.306,"cpp":3.225},"t":1},{"c":"float_accumulate","s":8192,"u":"iterations","p":"kernel","a":{"ucell":10.563,"native":10.5,"rust":11.063,"erlang":61.612,"cpp":12.95},"b":{"ucell":377.319,"native":10.5,"rust":11.069,"erlang":61.712,"cpp":12.994},"t":2},{"c":"insertion_sort","s":64,"u":"items","p":"kernel","a":{"ucell":1.369,"native":1.681,"rust":0.95,"erlang":5.731,"cpp":1.119},"b":{"ucell":80.919,"native":1.575,"rust":0.925,"erlang":5.781,"cpp":1.113},"t":0},{"c":"insertion_sort","s":256,"u":"items","p":"kernel","a":{"ucell":15.394,"native":15.213,"rust":9.119,"erlang":78.225,"cpp":8.269},"b":{"ucell":800.494,"native":15.15,"rust":8.925,"erlang":76.419,"cpp":8.581},"t":1},{"c":"insertion_sort","s":512,"u":"items","p":"kernel","a":{"ucell":54.15,"native":55.275,"rust":29.75,"erlang":307.775,"cpp":25.056},"b":{"ucell":2931.412,"native":54.044,"rust":29.725,"erlang":283.875,"cpp":26.45},"t":2},{"c":"binary_search","s":256,"u":"queries","p":"kernel","a":{"ucell":3.2,"native":3.056,"rust":2.4,"erlang":14.156,"cpp":2.169},"b":{"ucell":128.281,"native":3.025,"rust":1.313,"erlang":13.775,"cpp":2.119},"t":0},{"c":"binary_search","s":1024,"u":"queries","p":"kernel","a":{"ucell":12.5,"native":12.488,"rust":6.7,"erlang":101.75,"cpp":9.738},"b":{"ucell":596.25,"native":12.381,"rust":6.731,"erlang":81.3,"cpp":10.631},"t":1},{"c":"binary_search","s":4096,"u":"queries","p":"kernel","a":{"ucell":53.862,"native":79.138,"rust":131.219,"erlang":413.206,"cpp":179.775},"b":{"ucell":2753.65,"native":80.725,"rust":125.394,"erlang":408.144,"cpp":183.769},"t":2},{"c":"filter_map","s":256,"u":"input_items","p":"kernel","a":{"ucell":2.612,"native":2.806,"rust":0.575,"erlang":7.219,"cpp":1.863},"b":{"ucell":64.481,"native":2.65,"rust":0.531,"erlang":7.2,"cpp":1.8},"t":0},{"c":"filter_map","s":1024,"u":"input_items","p":"kernel","a":{"ucell":8.238,"native":8.381,"rust":2.063,"erlang":20.387,"cpp":4.588},"b":{"ucell":298.637,"native":8.525,"rust":2.056,"erlang":18.431,"cpp":4.4},"t":1},{"c":"filter_map","s":4096,"u":"input_items","p":"kernel","a":{"ucell":29.794,"native":47.294,"rust":15.981,"erlang":91.263,"cpp":40.819},"b":{"ucell":1161.219,"native":44.894,"rust":7.875,"erlang":91.287,"cpp":45.631},"t":2},{"c":"indexed_update","s":256,"u":"updates","p":"kernel","a":{"ucell":2.188,"native":2.144,"rust":1.788,"erlang":21.069,"cpp":2.081},"b":{"ucell":174.944,"native":2.044,"rust":1.75,"erlang":21.163,"cpp":1.806},"t":0},{"c":"indexed_update","s":1024,"u":"updates","p":"kernel","a":{"ucell":7.381,"native":7.362,"rust":6.925,"erlang":107.25,"cpp":5.475},"b":{"ucell":708.663,"native":7.325,"rust":6.938,"erlang":104.819,"cpp":5.475},"t":1},{"c":"indexed_update","s":4096,"u":"updates","p":"kernel","a":{"ucell":27.981,"native":45.094,"rust":38.413,"erlang":722.231,"cpp":44.325},"b":{"ucell":2910.262,"native":42.944,"rust":27.8,"erlang":867.869,"cpp":39.306},"t":2},{"c":"map_updates","s":128,"u":"initial_keys","p":"kernel","a":{"ucell":3.344,"native":3.381,"rust":5.025,"erlang":42.925,"cpp":5.756},"b":{"ucell":136.613,"native":2.938,"rust":4.862,"erlang":19.2,"cpp":5.45},"t":0},{"c":"map_updates","s":512,"u":"initial_keys","p":"kernel","a":{"ucell":18.381,"native":18.587,"rust":18.75,"erlang":117.15,"cpp":25.075},"b":{"ucell":546.075,"native":18.288,"rust":18.431,"erlang":110.263,"cpp":25.656},"t":1},{"c":"map_updates","s":2048,"u":"initial_keys","p":"kernel","a":{"ucell":85.694,"native":117.825,"rust":124.475,"erlang":562.862,"cpp":156.956},"b":{"ucell":2273.081,"native":114.506,"rust":110.6,"erlang":556.125,"cpp":156.431},"t":2},{"c":"text_search","s":128,"u":"pieces","p":"kernel","a":{"ucell":0.863,"native":0.912,"rust":0.5,"erlang":2.075,"cpp":0.713},"b":{"ucell":31.325,"native":0.781,"rust":0.481,"erlang":2.056,"cpp":0.656},"t":0},{"c":"text_search","s":512,"u":"pieces","p":"kernel","a":{"ucell":2.2,"native":2.056,"rust":0.95,"erlang":6.606,"cpp":1.569},"b":{"ucell":123.425,"native":1.994,"rust":0.95,"erlang":6.625,"cpp":1.4},"t":1},{"c":"text_search","s":2048,"u":"pieces","p":"kernel","a":{"ucell":6.362,"native":6.725,"rust":2.8,"erlang":23.406,"cpp":3.862},"b":{"ucell":507.994,"native":5.938,"rust":2.819,"erlang":23.887,"cpp":3.688},"t":2},{"c":"records_result","s":128,"u":"records","p":"kernel","a":{"ucell":2.837,"native":2.819,"rust":0.619,"erlang":3.362,"cpp":1.488},"b":{"ucell":59.5,"native":2.813,"rust":0.625,"erlang":3.425,"cpp":1.494},"t":0},{"c":"records_result","s":512,"u":"records","p":"kernel","a":{"ucell":10.156,"native":10.1,"rust":2.294,"erlang":12.938,"cpp":4.625},"b":{"ucell":240.025,"native":10.275,"rust":2.294,"erlang":13.125,"cpp":4.537},"t":1},{"c":"records_result","s":2048,"u":"records","p":"kernel","a":{"ucell":67.381,"native":62.188,"rust":20.325,"erlang":80.525,"cpp":40.813},"b":{"ucell":978.875,"native":64.919,"rust":9.006,"erlang":79.763,"cpp":57.944},"t":2},{"c":"binary_roundtrip","s":128,"u":"encoded_words","p":"kernel","a":{"ucell":0.844,"native":0.806,"rust":0.525,"erlang":2.45,"cpp":0.863},"b":{"ucell":81.875,"native":0.8,"rust":0.525,"erlang":2.45,"cpp":0.825},"t":0},{"c":"binary_roundtrip","s":512,"u":"encoded_words","p":"kernel","a":{"ucell":2.581,"native":2.569,"rust":1.675,"erlang":9.381,"cpp":2.369},"b":{"ucell":324.431,"native":2.519,"rust":1.688,"erlang":9.387,"cpp":2.337},"t":1},{"c":"binary_roundtrip","s":2048,"u":"encoded_words","p":"kernel","a":{"ucell":9.094,"native":9.081,"rust":5.856,"erlang":37.406,"cpp":7.344},"b":{"ucell":1305.325,"native":9.012,"rust":5.781,"erlang":37.606,"cpp":7.4},"t":2},{"c":"recursion","s":16384,"u":"fib_rounds","p":"kernel","a":{"ucell":68.806,"native":68.481,"rust":39.981,"erlang":137.938,"cpp":35.006},"b":{"ucell":3947.2,"native":75.15,"rust":40.888,"erlang":133.1,"cpp":39.819},"t":0},{"c":"recursion","s":65536,"u":"fib_rounds","p":"kernel","a":{"ucell":234.969,"native":233.3,"rust":135.537,"erlang":468.85,"cpp":118.769},"b":{"ucell":12713.856,"native":254.581,"rust":135.456,"erlang":444.631,"cpp":134.775},"t":1},{"c":"recursion","s":262144,"u":"fib_rounds","p":"kernel","a":{"ucell":894.319,"native":890.119,"rust":520.4,"erlang":1783.412,"cpp":451.181},"b":{"ucell":47125.281,"native":996.719,"rust":517.325,"erlang":1698.206,"cpp":514.819},"t":2},{"c":"alloc_churn","s":4096,"u":"objects","p":"kernel","a":{"ucell":37.356,"native":38.031,"rust":22.406,"erlang":71.344,"cpp":40.85},"b":{"ucell":758.481,"native":38.487,"rust":23.175,"erlang":70.456,"cpp":42.244},"t":0},{"c":"alloc_churn","s":16384,"u":"objects","p":"kernel","a":{"ucell":133.05,"native":132.65,"rust":86.644,"erlang":277.831,"cpp":135.794},"b":{"ucell":2987.287,"native":137.481,"rust":88.019,"erlang":278.988,"cpp":139.244},"t":1},{"c":"alloc_churn","s":65536,"u":"objects","p":"kernel","a":{"ucell":539.087,"native":545.581,"rust":350.394,"erlang":1113.763,"cpp":557.306},"b":{"ucell":12499.25,"native":537.962,"rust":356.288,"erlang":1114.325,"cpp":545.575},"t":2},{"c":"list_recursion","s":128,"u":"nodes","p":"kernel","a":{"ucell":24.225,"native":23.675,"rust":6.713,"erlang":2.913,"cpp":6.481},"b":{"ucell":1551.606,"native":785.631,"rust":6.7,"erlang":2.9,"cpp":6.588},"t":0},{"c":"list_recursion","s":512,"u":"nodes","p":"kernel","a":{"ucell":71.625,"native":72.275,"rust":20.313,"erlang":9.063,"cpp":19.481},"b":{"ucell":4617.075,"native":1972.15,"rust":20.087,"erlang":8.594,"cpp":19.294},"t":1},{"c":"list_recursion","s":2048,"u":"nodes","p":"kernel","a":{"ucell":260.9,"native":269.156,"rust":74.088,"erlang":31.663,"cpp":71.306},"b":{"ucell":12638.288,"native":6819.506,"rust":73.819,"erlang":31.85,"cpp":71.325},"t":2},{"c":"owned_recursion","s":128,"u":"nodes","p":"kernel","a":{"ucell":6.394,"native":6.244,"rust":6.656,"erlang":2.919,"cpp":6.438},"b":null,"t":0},{"c":"owned_recursion","s":512,"u":"nodes","p":"kernel","a":{"ucell":19.781,"native":19.725,"rust":20.15,"erlang":8.725,"cpp":19.512},"b":null,"t":1},{"c":"owned_recursion","s":2048,"u":"nodes","p":"kernel","a":{"ucell":71.931,"native":71.281,"rust":74.225,"erlang":31.563,"cpp":75.469},"b":null,"t":2},{"c":"bitmix","s":2048,"u":"words","p":"kernel","a":{"ucell":14.113,"native":14.244,"rust":11.05,"erlang":110.231,"cpp":11.05},"b":{"ucell":1741.213,"native":14.313,"rust":11.256,"erlang":106.281,"cpp":11.05},"t":0},{"c":"bitmix","s":8192,"u":"words","p":"kernel","a":{"ucell":54.856,"native":54.763,"rust":44,"erlang":512.038,"cpp":44},"b":{"ucell":7017.012,"native":54.681,"rust":45.069,"erlang":520.731,"cpp":44.006},"t":1},{"c":"bitmix","s":32768,"u":"words","p":"kernel","a":{"ucell":258.163,"native":256.863,"rust":196.662,"erlang":1922.444,"cpp":175.963},"b":{"ucell":28502.213,"native":252.131,"rust":199.181,"erlang":1853.644,"cpp":182.044},"t":2},{"c":"ok_path","s":4096,"u":"records","p":"kernel","a":{"ucell":9.731,"native":9.681,"rust":9.869,"erlang":56.663,"cpp":10.544},"b":{"ucell":1257.375,"native":9.681,"rust":9.869,"erlang":70.563,"cpp":9.887},"t":0},{"c":"ok_path","s":16384,"u":"records","p":"kernel","a":{"ucell":38.775,"native":38.725,"rust":39.581,"erlang":300.131,"cpp":39.513},"b":{"ucell":4980.631,"native":38.725,"rust":39.475,"erlang":280.625,"cpp":39.556},"t":1},{"c":"ok_path","s":65536,"u":"records","p":"kernel","a":{"ucell":154.975,"native":154.9,"rust":157.938,"erlang":1602.675,"cpp":158.262},"b":{"ucell":20457.688,"native":154.9,"rust":157.887,"erlang":1600.631,"cpp":161.706},"t":2},{"c":"error_path","s":4096,"u":"records","p":"kernel","a":{"ucell":9.256,"native":8.963,"rust":10.056,"erlang":96.356,"cpp":9.3},"b":{"ucell":1341.688,"native":9.387,"rust":10.056,"erlang":102.944,"cpp":9.3},"t":0},{"c":"error_path","s":16384,"u":"records","p":"kernel","a":{"ucell":36.888,"native":37.506,"rust":40.219,"erlang":449.275,"cpp":37.156},"b":{"ucell":5346.313,"native":37.556,"rust":40.219,"erlang":454.894,"cpp":37.156},"t":1},{"c":"error_path","s":65536,"u":"records","p":"kernel","a":{"ucell":146.325,"native":148.775,"rust":160.863,"erlang":2175.563,"cpp":148.588},"b":{"ucell":21180.875,"native":150.231,"rust":164.531,"erlang":2298.438,"cpp":148.588},"t":2},{"c":"startup","s":1,"u":"processes","p":"process","a":{"ucell":25061.7,"native":null,"rust":21710.6,"erlang":133910.4,"cpp":21511.9},"b":{"ucell":23533.2,"native":null,"rust":20835,"erlang":132374.5,"cpp":21738.5},"t":-1},{"c":"startup_medium","s":1,"u":"processes","p":"process","a":{"ucell":25426.2,"native":null,"rust":22112.8,"erlang":138270,"cpp":21837},"b":{"ucell":24933.3,"native":null,"rust":20722.8,"erlang":132280.8,"cpp":20855},"t":-1},{"c":"startup_large","s":1,"u":"processes","p":"process","a":{"ucell":28317.4,"native":null,"rust":21566.3,"erlang":135028.6,"cpp":21772.5},"b":{"ucell":27978.9,"native":null,"rust":21321.2,"erlang":132074.3,"cpp":21728.5},"t":-1},{"c":"file_pipeline","s":217088,"u":"input_bytes","p":"process","a":{"ucell":30706.9,"native":null,"rust":23803.2,"erlang":137043.4,"cpp":23939.7},"b":{"ucell":30337.3,"native":null,"rust":23652.3,"erlang":135638.4,"cpp":23020.2},"t":-1},{"c":"worker_fanout","s":4,"u":"workers","p":"process","a":{"ucell":120451.6,"native":null,"rust":22087.1,"erlang":133647.4,"cpp":21579.4},"b":{"ucell":114239.1,"native":null,"rust":21859.4,"erlang":132625.8,"cpp":21719.6},"t":-1},{"c":"tcp_echo","s":21,"u":"request_bytes","p":"process","a":{"ucell":60833.5,"native":null,"rust":25520.1,"erlang":135349.9,"cpp":24658.8},"b":{"ucell":58011.9,"native":null,"rust":24186.8,"erlang":136830.5,"cpp":24412.3},"t":-1}],"source":{"before":"four-language-compact","after":"four-language-rerun"},"samples":2511,"languages":5};
-var LANGS=[{k:'ucell',n:'ucell VM',c:'#7F77DD'},{k:'native',n:'ucell AOT',c:'#1D9E75'},{k:'rust',n:'Rust',c:'#D85A30'},{k:'erlang',n:'Erlang',c:'#D4537E'},{k:'cpp',n:'C++',c:'#378ADD'}];
-var state={tier:'large',version:'after',sort:'case'};
-var MAXV=500;
-function fmt(v){if(v==null)return '—';return Intl.NumberFormat('en-US',{maximumFractionDigits:v<10?2:1}).format(v)}
-function pct(v){if(v==null)return 0;return Math.max(1,Math.min(100,Math.log10(v+1)/Math.log10(MAXV+1)*100))}
-function ratio(r,o){if(!o||!o.ucell||!o.erlang)return null;return o.ucell/o.erlang}
-function active(r){return state.version==='before'?(r.b||r.a):r.a}
-function isLarge(r){return r.p!=='kernel'||r.t===2}
-function eligible(r){if(state.tier==='all')return true;if(r.p!=='kernel')return true;return r.t==={small:0,mid:1,large:2}[state.tier]}
+var DATA={"rows":[{"c":"integer_branch","s":256,"u":"iterations","p":"kernel","vals":{"interp":13.988,"jit":1.663,"aot":1.631,"rust":1.413,"erlang":1,"cpp":1.425},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":0},{"c":"integer_branch","s":2048,"u":"iterations","p":"kernel","vals":{"interp":112.15,"jit":13.238,"aot":13.238,"rust":12.787,"erlang":10.225,"cpp":12.613},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":1},{"c":"integer_branch","s":8192,"u":"iterations","p":"kernel","vals":{"interp":447.863,"jit":53.288,"aot":52.981,"rust":51.275,"erlang":59.775,"cpp":50.55},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":2},{"c":"float_accumulate","s":256,"u":"iterations","p":"kernel","vals":{"interp":11.375,"jit":0.381,"aot":0.319,"rust":0.338,"erlang":2,"cpp":0.4},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":0},{"c":"float_accumulate","s":2048,"u":"iterations","p":"kernel","vals":{"interp":90.787,"jit":2.681,"aot":2.625,"rust":2.763,"erlang":15.55,"cpp":3.225},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":1},{"c":"float_accumulate","s":8192,"u":"iterations","p":"kernel","vals":{"interp":362.175,"jit":10.556,"aot":10.494,"rust":11.075,"erlang":61.325,"cpp":13.1},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":2},{"c":"insertion_sort","s":64,"u":"items","p":"kernel","vals":{"interp":82.025,"jit":2.438,"aot":1.512,"rust":0.9,"erlang":5.8,"cpp":1.288},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":0},{"c":"insertion_sort","s":256,"u":"items","p":"kernel","vals":{"interp":805.1,"jit":15.294,"aot":15.175,"rust":9.088,"erlang":73.463,"cpp":8.287},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":1},{"c":"insertion_sort","s":512,"u":"items","p":"kernel","vals":{"interp":2926.325,"jit":55.794,"aot":54.681,"rust":29.675,"erlang":298.938,"cpp":24.462},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":2},{"c":"binary_search","s":256,"u":"queries","p":"kernel","vals":{"interp":129.887,"jit":3.025,"aot":3.031,"rust":1.35,"erlang":13.75,"cpp":2.25},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":0},{"c":"binary_search","s":1024,"u":"queries","p":"kernel","vals":{"interp":591.987,"jit":12.506,"aot":12.556,"rust":6.763,"erlang":82.088,"cpp":8.8},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":1},{"c":"binary_search","s":4096,"u":"queries","p":"kernel","vals":{"interp":2601.037,"jit":61.506,"aot":76.256,"rust":121.575,"erlang":460.2,"cpp":178.825},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":2},{"c":"filter_map","s":256,"u":"input_items","p":"kernel","vals":{"interp":64.537,"jit":2.731,"aot":2.644,"rust":0.662,"erlang":4.563,"cpp":2.1},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":0},{"c":"filter_map","s":1024,"u":"input_items","p":"kernel","vals":{"interp":289.313,"jit":8.419,"aot":8.269,"rust":2.038,"erlang":20.313,"cpp":4.763},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":1},{"c":"filter_map","s":4096,"u":"input_items","p":"kernel","vals":{"interp":1151.175,"jit":29.7,"aot":42.706,"rust":7.85,"erlang":91.037,"cpp":44.938},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":2},{"c":"indexed_update","s":256,"u":"updates","p":"kernel","vals":{"interp":172.463,"jit":2.112,"aot":2.106,"rust":1.788,"erlang":21.225,"cpp":1.975},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":0},{"c":"indexed_update","s":1024,"u":"updates","p":"kernel","vals":{"interp":727.05,"jit":7.494,"aot":7.319,"rust":6.95,"erlang":105.563,"cpp":5.537},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":1},{"c":"indexed_update","s":4096,"u":"updates","p":"kernel","vals":{"interp":2753.25,"jit":27.962,"aot":45.313,"rust":27.762,"erlang":580.875,"cpp":51.225},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":2},{"c":"map_updates","s":128,"u":"initial_keys","p":"kernel","vals":{"interp":137.063,"jit":3.394,"aot":3.381,"rust":4.938,"erlang":16.488,"cpp":5.612},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":0},{"c":"map_updates","s":512,"u":"initial_keys","p":"kernel","vals":{"interp":577.05,"jit":18.262,"aot":18.781,"rust":18.45,"erlang":98.912,"cpp":22.613},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":1},{"c":"map_updates","s":2048,"u":"initial_keys","p":"kernel","vals":{"interp":2303.925,"jit":85.444,"aot":115.056,"rust":100.063,"erlang":509.038,"cpp":131.988},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":2},{"c":"text_search","s":128,"u":"pieces","p":"kernel","vals":{"interp":31.788,"jit":0.831,"aot":0.825,"rust":0.463,"erlang":2.05,"cpp":0.738},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":0},{"c":"text_search","s":512,"u":"pieces","p":"kernel","vals":{"interp":122.575,"jit":2.125,"aot":2.175,"rust":1.012,"erlang":6.713,"cpp":1.663},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":1},{"c":"text_search","s":2048,"u":"pieces","p":"kernel","vals":{"interp":486.288,"jit":6.494,"aot":6.612,"rust":2.825,"erlang":24.563,"cpp":3.888},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":2},{"c":"records_result","s":128,"u":"records","p":"kernel","vals":{"interp":60.375,"jit":2.856,"aot":2.8,"rust":0.625,"erlang":3.45,"cpp":1.587},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":0},{"c":"records_result","s":512,"u":"records","p":"kernel","vals":{"interp":239,"jit":10.175,"aot":10.031,"rust":2.313,"erlang":12.975,"cpp":4.787},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":1},{"c":"records_result","s":2048,"u":"records","p":"kernel","vals":{"interp":984.163,"jit":38.906,"aot":64.981,"rust":9.025,"erlang":79.95,"cpp":63.212},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":2},{"c":"binary_roundtrip","s":128,"u":"encoded_words","p":"kernel","vals":{"interp":84.188,"jit":1.5,"aot":0.794,"rust":0.537,"erlang":2.475,"cpp":0.963},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":0},{"c":"binary_roundtrip","s":512,"u":"encoded_words","p":"kernel","vals":{"interp":329.7,"jit":2.8,"aot":2.538,"rust":1.625,"erlang":9.45,"cpp":2.438},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":1},{"c":"binary_roundtrip","s":2048,"u":"encoded_words","p":"kernel","vals":{"interp":1323.7,"jit":9.113,"aot":9,"rust":5.725,"erlang":37.388,"cpp":7.5},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":2},{"c":"recursion","s":16384,"u":"fib_rounds","p":"kernel","vals":{"interp":3654.25,"jit":70.25,"aot":68.481,"rust":40.263,"erlang":138.863,"cpp":35.225},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":0},{"c":"recursion","s":65536,"u":"fib_rounds","p":"kernel","vals":{"interp":12221.438,"jit":233.119,"aot":232.569,"rust":135.85,"erlang":467.363,"cpp":117.912},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":1},{"c":"recursion","s":262144,"u":"fib_rounds","p":"kernel","vals":{"interp":47540.85,"jit":890.469,"aot":910.981,"rust":518.888,"erlang":1793.275,"cpp":449.875},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":2},{"c":"alloc_churn","s":4096,"u":"objects","p":"kernel","vals":{"interp":764.75,"jit":37.694,"aot":36.388,"rust":23.05,"erlang":69.763,"cpp":43.413},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":0},{"c":"alloc_churn","s":16384,"u":"objects","p":"kernel","vals":{"interp":3095.213,"jit":139.494,"aot":136.319,"rust":87.313,"erlang":280.288,"cpp":135.363},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":1},{"c":"alloc_churn","s":65536,"u":"objects","p":"kernel","vals":{"interp":12277.888,"jit":535.456,"aot":535.106,"rust":349.887,"erlang":1119.425,"cpp":543.188},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":2},{"c":"list_recursion","s":128,"u":"nodes","p":"kernel","vals":{"interp":1600.162,"jit":23.931,"aot":23.944,"rust":6.475,"erlang":2.962,"cpp":6.987},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":0},{"c":"list_recursion","s":512,"u":"nodes","p":"kernel","vals":{"interp":4328.538,"jit":73.219,"aot":72.656,"rust":19.425,"erlang":8.525,"cpp":24.425},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":1},{"c":"list_recursion","s":2048,"u":"nodes","p":"kernel","vals":{"interp":12409.862,"jit":266.931,"aot":275.063,"rust":72.612,"erlang":31.137,"cpp":80.475},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":2},{"c":"owned_recursion","s":128,"u":"nodes","p":"kernel","vals":{"interp":875.888,"jit":6.544,"aot":6.275,"rust":6.5,"erlang":2.938,"cpp":7.15},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":0},{"c":"owned_recursion","s":512,"u":"nodes","p":"kernel","vals":{"interp":2566.425,"jit":19.725,"aot":19.363,"rust":19.675,"erlang":8.6,"cpp":21.212},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":1},{"c":"owned_recursion","s":2048,"u":"nodes","p":"kernel","vals":{"interp":9342.413,"jit":70.831,"aot":70.281,"rust":71.625,"erlang":30.887,"cpp":75.662},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":2},{"c":"bitmix","s":2048,"u":"words","p":"kernel","vals":{"interp":1799.813,"jit":14.113,"aot":14.588,"rust":11.05,"erlang":83.612,"cpp":11.05},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":0},{"c":"bitmix","s":8192,"u":"words","p":"kernel","vals":{"interp":7050.7,"jit":55.888,"aot":54.694,"rust":44.013,"erlang":493.563,"cpp":45.5},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":1},{"c":"bitmix","s":32768,"u":"words","p":"kernel","vals":{"interp":28275.375,"jit":253.681,"aot":253.537,"rust":176,"erlang":1919.237,"cpp":182.037},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":2},{"c":"ok_path","s":4096,"u":"records","p":"kernel","vals":{"interp":1235.912,"jit":9.738,"aot":9.681,"rust":9.875,"erlang":53.962,"cpp":9.912},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":0},{"c":"ok_path","s":16384,"u":"records","p":"kernel","vals":{"interp":4928.012,"jit":38.725,"aot":38.725,"rust":39.475,"erlang":285.563,"cpp":39.65},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":1},{"c":"ok_path","s":65536,"u":"records","p":"kernel","vals":{"interp":19756.25,"jit":156.375,"aot":154.912,"rust":157.9,"erlang":1653.15,"cpp":158.65},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":2},{"c":"error_path","s":4096,"u":"records","p":"kernel","vals":{"interp":1331.125,"jit":9.262,"aot":9.387,"rust":10.063,"erlang":84.925,"cpp":9.275},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":0},{"c":"error_path","s":16384,"u":"records","p":"kernel","vals":{"interp":5245.4,"jit":37.469,"aot":38.163,"rust":40.225,"erlang":437.788,"cpp":37.063},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":1},{"c":"error_path","s":65536,"u":"records","p":"kernel","vals":{"interp":21072.513,"jit":149.269,"aot":149.613,"rust":160.9,"erlang":2240.35,"cpp":148.225},"meta":{"interp_backend":"interpreter","interp_metered":"yes","jit_backend":"jit","jit_metered":"no","aot_metered":"no"},"t":2},{"c":"startup","s":1,"u":"processes","p":"process","vals":{"interp":16388.1,"jit":null,"aot":null,"rust":14551.7,"erlang":107663.5,"cpp":14328.6},"meta":{"interp_backend":"cli-interpreter","interp_metered":"yes","jit_backend":null,"jit_metered":null,"aot_metered":null},"t":-1},{"c":"startup_medium","s":1,"u":"processes","p":"process","vals":{"interp":18565.7,"jit":null,"aot":null,"rust":14741.2,"erlang":106395.2,"cpp":14465.8},"meta":{"interp_backend":"cli-interpreter","interp_metered":"yes","jit_backend":null,"jit_metered":null,"aot_metered":null},"t":-1},{"c":"startup_large","s":1,"u":"processes","p":"process","vals":{"interp":22007.1,"jit":null,"aot":null,"rust":14946.5,"erlang":107679.9,"cpp":14666.4},"meta":{"interp_backend":"cli-interpreter","interp_metered":"yes","jit_backend":null,"jit_metered":null,"aot_metered":null},"t":-1},{"c":"file_pipeline","s":217088,"u":"input_bytes","p":"process","vals":{"interp":23047,"jit":null,"aot":null,"rust":15428.3,"erlang":108036.6,"cpp":15202.3},"meta":{"interp_backend":"cli-interpreter","interp_metered":"yes","jit_backend":null,"jit_metered":null,"aot_metered":null},"t":-1},{"c":"worker_fanout","s":4,"u":"workers","p":"process","vals":{"interp":110045.4,"jit":null,"aot":null,"rust":14812.7,"erlang":109957.3,"cpp":14962.6},"meta":{"interp_backend":"cli-interpreter","interp_metered":"yes","jit_backend":null,"jit_metered":null,"aot_metered":null},"t":-1},{"c":"tcp_echo","s":21,"u":"request_bytes","p":"process","vals":{"interp":58775.1,"jit":null,"aot":null,"rust":17952,"erlang":108766.4,"cpp":17647.2},"meta":{"interp_backend":"cli-interpreter","interp_metered":"yes","jit_backend":null,"jit_metered":null,"aot_metered":null},"t":-1}],"source":{"interp":"roadmap-interpreter-2026-11-23-before","jit":"jit-observability-final"},"samples":{"interp":{"total":5244,"timed":4788},"jit":{"total":2511,"timed":1953}},"columns":6};
+var COLS=[
+ {k:'interp',n:'ucell 解释器',c:'#7F77DD'},
+ {k:'jit',n:'ucell JIT 原型',c:'#C77DFF'},
+ {k:'aot',n:'ucell AOT',c:'#1D9E75'},
+ {k:'rust',n:'Rust',c:'#D85A30'},
+ {k:'erlang',n:'Erlang',c:'#D4537E'},
+ {k:'cpp',n:'C++',c:'#378ADD'}
+];
+var state={tier:'large',sort:'case'};
+function fmt(v){if(v==null)return '—';if(v>=1000)return Math.round(v).toLocaleString('en-US');if(v>=10)return v.toFixed(1);return v.toFixed(2);}
+function eligible(r){if(state.tier==='all')return true;if(r.p==='process')return true;var want=state.tier==='small'?0:state.tier==='mid'?1:2;return r.t===want;}
+function ratio(r){var v=r.vals.interp,e=r.vals.erlang;return (v!=null&&e!=null&&e>0)?v/e:null;}
 
-var okCount=DATA.rows.filter(function(r){return r.a.ucell!=null&&r.a.erlang!=null&&r.a.ucell<=r.a.erlang}).length;
-var maxDrop=0,maxName='';
-DATA.rows.forEach(function(r){if(!r.b||!r.b.ucell||!r.a.ucell)return;var d=(r.b.ucell-r.a.ucell)/r.b.ucell;if(d>maxDrop){maxDrop=d;maxName=r.c+'/'+r.s}});
-var kernels=new Set(DATA.rows.filter(function(r){return r.p==='kernel'}).map(function(r){return r.c})).size;
-var processes=new Set(DATA.rows.filter(function(r){return r.p!=='kernel'}).map(function(r){return r.c})).size;
-document.getElementById('subtitle').textContent=kernels+' 个计算内核 × 3 档规模 + '+processes+' 个进程场景 = '+DATA.rows.length+' 行 · 5 个后端 · '+DATA.samples+' 个校验样本 · 数值为多次运行中位数';
-document.getElementById('cards').innerHTML=[
- ['场景数',DATA.rows.length,kernels+' 内核 × 3 档 + '+processes+' 进程'],
- ['参与后端',DATA.languages,'ucell VM / ucell AOT / Rust / Erlang / C++'],
- ['VM 已达持平',okCount+' / '+DATA.rows.length,'VM 耗时 ≤ Erlang 的行数'],
- ['最大提速',(maxDrop*100).toFixed(1)+'%',maxName]
-].map(function(c){return '<div class="card"><div class="k">'+c[0]+'</div><div class="v">'+c[1]+'</div><div class="n">'+c[2]+'</div></div>'}).join('');
-
-function renderOverview(){
- var list=DATA.rows.filter(isLarge);
- var px=pct(1).toFixed(1)+'%';
- document.getElementById('overview').innerHTML=list.map(function(r){
-  var b=r.b?ratio(r,r.b):null,a=ratio(r,r.a);
-  function bar(label,v,color){
-   return '<div class="obar"><span class="olabel">'+label+'</span><span class="track"><i style="width:'+pct(v).toFixed(1)+'%;background:'+color+'"></i><span class="parity" style="left:'+px+'"></span></span><span class="oval">'+(v==null?'—':(v>=10?v.toFixed(0):v.toFixed(2))+'×')+'</span></div>';
-  }
-  return '<div class="orow"><div class="oname">'+r.c+'</div><div class="obars">'+bar('前',b,'#D85A30')+bar('后',a,'#1D9E75')+'</div></div>';
- }).join('');
+function renderCards(){
+ var is=DATA.samples.interp, js=DATA.samples.jit;
+ var kernels=DATA.rows.filter(function(r){return r.p==='kernel'&&r.t===2;});
+ var ratios=kernels.map(ratio).filter(function(x){return x!=null;});
+ var medRatio=ratios.length?ratios.slice().sort(function(a,b){return a-b;})[Math.floor(ratios.length/2)]:null;
+ var html=[
+  '<div class="card"><div class="k">解释器数据样本</div><div class="v">'+(is?is.timed.toLocaleString('en-US'):'—')+'</div><div class="n">计时样本（总 '+(is?is.total.toLocaleString('en-US'):'—')+'），来源 '+DATA.source.interp+'</div></div>',
+  '<div class="card"><div class="k">JIT 原型数据样本</div><div class="v">'+(js?js.timed.toLocaleString('en-US'):'—')+'</div><div class="n">计时样本（总 '+(js?js.total.toLocaleString('en-US'):'—')+'），来源 '+DATA.source.jit+'</div></div>',
+  '<div class="card"><div class="k">大档解释器 / Erlang 中位比</div><div class="v">'+(medRatio!=null?medRatio.toFixed(1)+'×':'—')+'</div><div class="n">严格关闭 JIT，含逐操作 fuel 计量</div></div>',
+  '<div class="card"><div class="k">后端分列</div><div class="v">3 + 3</div><div class="n">解释器 / JIT / AOT 独立列 + 计量状态</div></div>'
+ ].join('');
+ document.getElementById('cards').innerHTML=html;
 }
 
 function makeControls(){
  var groups=[
   ['tier',[['small','小'],['mid','中'],['large','大'],['all','全部']],'规模档位'],
-  ['version',[['after','优化后'],['before','优化前']],'数据版本'],
-  ['sort',[['case','场景名'],['vm','VM 耗时'],['ratio','VM/Erlang']],'排序']
+  ['sort',[['case','场景名'],['interp','解释器耗时'],['ratio','解释器/Erlang']],'排序']
  ];
  document.getElementById('controls').innerHTML=groups.map(function(g){
   return '<div class="cgroup"><span>'+g[2]+'</span>'+g[1].map(function(o){
@@ -144,43 +112,54 @@ function makeControls(){
  });
 }
 
+function backendBadges(r){
+ var m=r.meta, out=[];
+ if(m.interp_backend){
+  var mc=m.interp_metered==='yes'?'metered':'unmetered';
+  out.push('<span class="pill '+mc+'">解释器:'+m.interp_backend+'('+(m.interp_metered==='yes'?'已计量':'未计量')+')</span>');
+ }
+ if(m.jit_backend){
+  var fb=m.jit_backend.indexOf('fallback')>=0;
+  var jc=fb?'fallback':(m.jit_metered==='yes'?'metered':'unmetered');
+  out.push('<span class="pill '+jc+'">JIT:'+m.jit_backend+'('+(m.jit_metered==='yes'?'已计量':'未计量')+')</span>');
+ }
+ if(r.vals.aot!=null){
+  out.push('<span class="pill unmetered">AOT(未计量)</span>');
+ }
+ return out.join('');
+}
+
 function renderGrid(){
  var list=DATA.rows.filter(eligible);
  list.sort(function(x,y){
-  if(state.sort==='vm')return (active(y).ucell||0)-(active(x).ucell||0);
-  if(state.sort==='ratio')return (ratio(y,active(y))||0)-(ratio(x,active(x))||0);
+  if(state.sort==='interp')return (y.vals.interp||0)-(x.vals.interp||0);
+  if(state.sort==='ratio')return (ratio(y)||0)-(ratio(x)||0);
   return x.c.localeCompare(y.c)||x.s-y.s;
  });
- var head='<thead><tr><th>场景</th><th>规模</th>'+LANGS.map(function(l){return '<th>'+l.n+'</th>'}).join('')+'<th>VM/Erlang</th></tr></thead>';
+ var head='<thead><tr><th>场景</th><th>规模</th>'+COLS.map(function(l){return '<th>'+l.n+'</th>';}).join('')+'<th>解释器/Erlang</th><th>后端与计量</th></tr></thead>';
  var body=list.map(function(r){
-  var o=active(r);
-  var vals=LANGS.map(function(l){return o[l.k]});
-  var present=vals.filter(function(v){return v!=null});
+  var vals=COLS.map(function(l){return r.vals[l.k];});
+  var present=vals.filter(function(v){return v!=null;});
   var max=present.length?Math.max.apply(null,present):1;
-  var cells=LANGS.map(function(l,i){
+  var cells=COLS.map(function(l,i){
    var v=vals[i];
    if(v==null)return '<td class="cell empty">—</td>';
    var w=Math.max(2,Math.log10(v+1)/Math.log10(max+1)*100);
-   var badge='';
-   if(l.k==='ucell'&&state.version==='after'&&r.b&&r.b.ucell){
-    var d=(r.b.ucell-v)/r.b.ucell*100;
-    badge='<span class="badge '+(d>=0?'good':'bad')+'">'+(d>=0?'−':'+')+Math.abs(d).toFixed(0)+'%</span>';
-   }
-   return '<td class="cell" title="'+l.n+' · '+fmt(v)+' µs"><div class="barbox"><span class="bar" style="width:'+w.toFixed(1)+'%;background:'+l.c+'"></span><span class="num">'+fmt(v)+'</span></div>'+badge+'</td>';
+   return '<td class="cell" title="'+l.n+' · '+fmt(v)+' µs"><div class="barbox"><span class="bar" style="width:'+w.toFixed(1)+'%;background:'+l.c+'"></span><span class="num">'+fmt(v)+'</span></div></td>';
   }).join('');
-  var q=ratio(r,o),cls=q==null?'':(q<=1?'ok':'over');
+  var q=ratio(r),cls=q==null?'':(q<=1?'ok':'over');
   var qt=q==null?'—':(q>=10?q.toFixed(1):q.toFixed(2))+'×';
-  return '<tr><td class="name">'+r.c+'<span class="tag">'+r.p+'</span></td><td class="size">'+fmt(r.s)+'<span class="unit">'+r.u+'</span></td>'+cells+'<td class="ratio '+cls+'">'+qt+'</td></tr>';
+  return '<tr><td class="name">'+r.c+'<span class="tag">'+r.p+'</span></td><td class="size">'+fmt(r.s)+'<span class="unit">'+r.u+'</span></td>'+cells+'<td class="ratio '+cls+'">'+qt+'</td><td class="meta">'+backendBadges(r)+'</td></tr>';
  }).join('');
  document.getElementById('grid').innerHTML=head+'<tbody>'+body+'</tbody>';
 }
 
 document.getElementById('footer').innerHTML=
- '<p>数据来源：<code>target/'+DATA.source.before+'/comparison.csv</code>（优化前，紧凑记录布局版解释器）与 <code>target/'+DATA.source.after+'/comparison.csv</code>（优化后，JIT + Heap 引用表示全开）。</p>'+
- '<p><code>ucell VM</code> 与 <code>ucell AOT</code> 是同一份 .cer 的两个后端：前者为进程内 JIT 原型（<code>UCELL_JIT=1</code>），后者为 LLVM IR → clang -O3 本机码。Rust / Erlang / C++ 为各自语言的独立实现；Erlang 运行在 OTP 29 的 BEAM JIT 上。</p>'+
- '<p>进程类场景没有 ucell AOT 数据（该后端只覆盖计算内核），表中显示 —。所有数值为中位数，已完成 oracle 校验。</p>';
+ '<p>数据来源：解释器 <code>target/'+DATA.source.interp+'/comparison.csv</code>；JIT 原型 <code>target/'+DATA.source.jit+'/comparison.csv</code>。样本数直接从对应 <code>samples.csv</code> 统计，无硬编码展示值。</p>'+
+ '<p>环境变量规范：<code>UCELL_JIT</code> 与 <code>UCELL_JIT_POLL</code> 在缺省、空串、<code>0</code>、<code>off</code>、<code>false</code>、<code>no</code> 时关闭，仅在 <code>1</code>、<code>on</code>、<code>true</code>、<code>yes</code> 时开启，非法值立即报错。</p>'+
+ '<p>进程类场景无 JIT / AOT 列（仅覆盖计算内核），表中显示 —。所有数值为中位数，均通过 oracle 校验。</p>';
 
-renderOverview();makeControls();renderGrid();
+renderCards();makeControls();renderGrid();
 </script>
 </body>
 </html>

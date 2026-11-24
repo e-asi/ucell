@@ -52,8 +52,11 @@ pub(crate) fn is_carrier(shape: &S) -> bool {
 /// and by logical equality so both reject the same malformed values.
 pub(crate) fn carrier_handle(value: &V) -> Result<u64, String> {
     let V::Record(fields) = value else { return Err("owned carrier is not a record".into()); };
-    let [V::U64(handle)] = fields.as_slice() else { return Err("owned carrier has no handle".into()); };
-    Ok(*handle)
+    match fields.as_slice() {
+        [V::Owned(handle)] => Ok(handle.raw()),
+        [V::U64(handle)] => Ok(*handle),
+        _ => Err("owned carrier has no handle".into()),
+    }
 }
 
 /// Cheap guard for `value_wire`: its descriptor already contains every nominal
@@ -154,7 +157,7 @@ fn thaw_container(bytes: &[u8], depth: usize) -> Result<V, String> {
     let logical = thaw_value(&payload, &frozen, depth.saturating_add(1))?;
     let cell_digest = shape_digest(&payload)?;
     let handle = heap_codec::owned_alloc(&payload, &cell_digest, &logical)?;
-    Ok(V::Record(vec![V::U64(handle)]))
+    Ok(V::Record(vec![V::Owned(heap_codec::OwnedHandle::from_raw_retained(handle))]))
 }
 
 /// Replace every local handle with a portable frozen container.
@@ -318,8 +321,11 @@ mod tests {
     }
     fn handle_of(value: &V) -> u64 {
         let V::Record(fields) = value else { panic!("{value:?}") };
-        let [V::U64(handle)] = fields.as_slice() else { panic!("{value:?}") };
-        *handle
+        match fields.as_slice() {
+            [V::Owned(handle)] => handle.raw(),
+            [V::U64(handle)] => *handle,
+            _ => panic!("{value:?}"),
+        }
     }
 
     #[test]

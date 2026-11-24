@@ -141,6 +141,17 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
      let directory=args.get(index).ok_or("--native-segments requires an output directory")?;
      result.runtime.native=Some(ucell_nested_vm::native_segments::Config::new(directory.into()));
     },
+    "--native-segments-mode"=>{
+     index+=1;
+     let mode_arg=args.get(index).ok_or("--native-segments-mode requires strict or preferred")?;
+     let mode=match mode_arg.as_str(){
+      "strict"=>ucell_nested_vm::native_segments::Mode::Strict,
+      "preferred"=>ucell_nested_vm::native_segments::Mode::Preferred,
+      _=>return Err("--native-segments-mode requires strict or preferred".into()),
+     };
+     let native=result.runtime.native.as_mut().ok_or("put --native-segments before --native-segments-mode")?;
+     native.mode=mode;
+    },
     "--grace-ms"=>{
      if grace_set{return Err("duplicate --grace-ms".into());}grace_set=true;index+=1;
      let number=args.get(index).ok_or("--grace-ms requires 1..600000")?.parse::<u64>().map_err(|_|"invalid shutdown grace")?;
@@ -437,6 +448,11 @@ impl Json{
     self.raw("{\"encoding\":\"hex\",\"data\":\"")?;
     for byte in bytes{self.raw(&format!("{byte:02x}"))?;}self.raw("\"}")
    },
+   (ValueShape::Binary,Value::Owned(handle))=>{
+    let bytes=ucellc_mir::heap_codec::materialize_heap_bytes(handle.raw()).map_err(|_|())?;
+    self.raw("{\"encoding\":\"hex\",\"data\":\"")?;
+    for byte in &bytes{self.raw(&format!("{byte:02x}"))?;}self.raw("\"}")
+   },
    (ValueShape::Array(element,_)|ValueShape::Slice(element)|ValueShape::Vector(element),
     Value::Array(values)|Value::Slice(values)|Value::Vector{elements:values,..})=>{
     self.raw("[")?;for (index,value) in values.iter().enumerate(){
@@ -454,9 +470,13 @@ impl Json{
    // walking the live value tree instead of leaking the raw integer.
    (ValueShape::Struct{name,..},Value::Record(values))
     if name.starts_with(ucellc_mir::owned_boundary::CARRIER_PREFIX)
-    && matches!(values.as_slice(),[Value::U64(_)])=>{
-    let [Value::U64(handle)]=values.as_slice() else{return Err(());};
-    let (payload,logical)=ucellc_mir::owned_boundary::logical_cell(*handle).map_err(|_|())?;
+    && matches!(values.as_slice(),[Value::Owned(_)|Value::U64(_)])=>{
+    let handle=match values.as_slice(){
+     [Value::Owned(h)]=>h.raw(),
+     [Value::U64(h)]=>*h,
+     _=>return Err(()),
+    };
+    let (payload,logical)=ucellc_mir::owned_boundary::logical_cell(handle).map_err(|_|())?;
     self.raw("{\"Owned\":")?;self.value(&payload,&logical)?;self.raw("}")
    },
    (ValueShape::Struct{name,..},Value::Record(values)) if ucellc_actor::local_actor::reference_info(name).is_some()=>{
@@ -566,8 +586,37 @@ fn encode_report(result:&std::result::Result<Execution,Vec<Diagnostic>>)->std::r
  if let Ok(execution)=result{
   if execution.checked_only{writer.raw("null")?;writer.raw("}")?;return Ok(writer.text);}
   let stats=&execution.outcome.stats;
-  writer.raw(&format!("{{\"fuelUsed\":{},\"steps\":{},\"maxDepth\":{},\"peakLogicalMemoryBytes\":{}}}",
+  // A JIT kernel has no per-operation accounting. Keep the interpreter JSON
+  // byte-for-byte unchanged, but mark an unaccounted result so a caller can
+  // never mistake its zeros for a measurement.
+  let accounted=if stats.jit_unaccounted{",\"accounted\":false"}else{""};
+  let obs=if std::env::var("UCELL_BACKEND_OBSERVABILITY").ok().is_some_and(|v|matches!(v.trim().to_ascii_lowercase().as_str(),"1"|"on"|"true"|"yes")){
+   let backend=if stats.backend.is_empty(){"managed-async"}else{stats.backend};
+   format!(",\"backend\":\"{backend}\",\"metered\":{}",!stats.jit_unaccounted)
+  }else{String::new()};
+  writer.raw(&format!("{{\"fuelUsed\":{},\"steps\":{},\"maxDepth\":{},\"peakLogicalMemoryBytes\":{}{accounted}{obs}}}",
    stats.fuel_used,stats.steps,stats.max_depth,stats.peak_memory_bytes))?;
  }else{writer.raw("null")?;}
  writer.raw("}")?;Ok(writer.text)
+}
+
+#[cfg(test)]
+mod stats_report_tests{
+ use super::*;
+ /// A caller reading the JSON report must be able to tell a real zero-fuel
+ /// measurement from a JIT kernel that never accounted anything. The
+ /// interpreter report must stay byte-for-byte unchanged.
+ #[test]
+ fn unaccounted_jit_stats_are_labelled_in_json(){
+  let source="fn main()->u64{return 7;}";
+  let plain=encode_report(&crate::evaluate(source,Mode::Program,Options::default())).unwrap();
+  let mut jitted=crate::evaluate(source,Mode::Program,Options::default()).unwrap();
+  // Flip only the marker: the interpreter report must otherwise be identical.
+  jitted.outcome.stats.jit_unaccounted=true;
+  let marked=encode_report(&Ok(jitted)).unwrap();
+  assert!(!plain.contains("accounted"),"{plain}");
+  assert!(marked.contains(",\"accounted\":false}"),"{marked}");
+  assert_eq!(marked.replace(",\"accounted\":false",""),plain,
+   "the interpreter report changed");
+ }
 }

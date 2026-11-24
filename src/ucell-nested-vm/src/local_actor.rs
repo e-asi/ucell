@@ -236,6 +236,9 @@ impl Handle{
    let Job{effect,permit,..}=job;drop(permit);Err((invalid("local Actor driver closed or full"),effect))
   },Err(_)=>unreachable!("submitted a Job command")}
  }
+ pub(crate) fn wake_if_inflight(&self){
+  if self.shared.inflight.load(Ordering::Acquire)>0{self.wake();}
+ }
  fn wake(&self){
   if self.shared.wake_pending.swap(true,Ordering::AcqRel){return;}
   let sent=crate::lock(&self.shared.sender).as_ref().is_some_and(|sender|sender.try_send(Command::Wake).is_ok());
@@ -602,8 +605,9 @@ fn run(owner:Weak<Owner>,mailbox:usize,handle:Handle,receiver:mpsc::Receiver<Com
     let catalog=Arc::clone(&crate::lock(&handle.shared.catalog));
     let Some(owner)=owner.upgrade() else{job.effect.cancel_wait();break;};
     if let Err((fault,effect))=route(&owner,&catalog,mailbox,job,&mut pending,&mut waiting,&mut signals,&mut children,&mut edges,&mut ready,&mut references){handle.failure(fault.clone());effect.fail(fault);}
-    // Replies produced by routing can be delivered on the next sweep.
-    if !ready.is_empty(){handle.wake();}
+    // Replies produced by routing and newly registered waiters whose target
+    // message or signal already arrived can be delivered on the next sweep.
+    if !ready.is_empty()||references.has_waiters()||!waiting.is_empty()||!signals.is_empty()||!children.is_empty(){handle.wake();}
    }else{job.effect.cancel_wait();}
   }
   // Even a cancelled effect must allow a queued update to check its deadline.

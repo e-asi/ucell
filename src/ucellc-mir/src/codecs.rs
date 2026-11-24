@@ -119,17 +119,39 @@ pub fn execute(name:&str,args:&[&Value])->Result<Value>{
  let builtin=ValueBuiltin::from_name(name).ok_or("unknown value intrinsic or incompatible arguments")?;
  execute_builtin(builtin,args)
 }
+// Keep the encode loop out of the shared intrinsic dispatcher.
+#[inline(never)]
+fn hex_encode(value:&Value)->Result<Value>{
+ const DIGITS:&[u8;16]=b"0123456789abcdef";
+ let bytes=bytes(value)?;
+ if bytes.len()>MAX_BYTES/2{return Err("hex output exceeds 512KiB".into());}
+ let mut out=String::with_capacity(bytes.len()*2);
+ for &byte in bytes{
+  out.push(char::from(DIGITS[usize::from(byte>>4)]));
+  out.push(char::from(DIGITS[usize::from(byte&0x0f)]));
+ }
+ Ok(Value::Text(out))
+}
 pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
  match(builtin,args){
   (ValueBuiltin::TextEncodeUtf8,[value])=>Ok(Value::Bytes(text(value)?.as_bytes().to_vec())),
   (ValueBuiltin::TextDecodeUtf8,[value])=>Ok(success(std::str::from_utf8(bytes(value)?).map(|value|Value::Text(value.into())).map_err(|_|"invalid UTF-8 byte sequence".into()))),
-  (ValueBuiltin::BinaryHexEncode,[value])=>{let bytes=bytes(value)?;if bytes.len()>MAX_BYTES/2{return Err("hex output exceeds 512KiB".into());}let mut out=String::with_capacity(bytes.len()*2);for byte in bytes{use std::fmt::Write;write!(out,"{byte:02x}").unwrap();}Ok(Value::Text(out))},
+  (ValueBuiltin::BinaryHexEncode,[value])=>hex_encode(value),
   (ValueBuiltin::BinaryHexDecode,[value])=>{let text=text(value)?;let result=(||{if text.len()%2!=0{return Err("hex needs an even byte count".into());}let mut out=vec![];for pair in text.as_bytes().chunks_exact(2){let pair=std::str::from_utf8(pair).map_err(|_|"invalid hex")?;out.push(u8::from_str_radix(pair,16).map_err(|_|"invalid hex")?);}Ok(Value::Bytes(out))})();Ok(success(result))},
   (ValueBuiltin::BinaryConcat,[left,right])=>{
    let left=bytes(left)?;let right=bytes(right)?;
    let size=left.len().checked_add(right.len()).ok_or("concatenated binary overflows")?;
    if size>MAX_BYTES{return Err("concatenated binary exceeds 512KiB".into());}
    let mut out=Vec::with_capacity(size);out.extend_from_slice(left);out.extend_from_slice(right);
+   Ok(success(Ok(Value::Bytes(out))))},
+  (ValueBuiltin::BinaryConcatParts,[Value::Vector{elements,..}])=>{
+   let mut size=0usize;
+   for part in elements{
+    size=size.checked_add(bytes(part)?.len()).ok_or("concatenated binary overflows")?;
+    if size>MAX_BYTES{return Err("concatenated binary exceeds 512KiB".into());}
+   }
+   let mut out=Vec::with_capacity(size);
+   for part in elements{out.extend_from_slice(bytes(part)?);}
    Ok(success(Ok(Value::Bytes(out))))},
   (ValueBuiltin::JsonParse,[value])=>Ok(success(parse(text(value)?).and_then(json))),
   (ValueBuiltin::JsonStringify,[value])=>Ok(Value::Text(encode(&document(value)?)?)),
@@ -199,6 +221,7 @@ mod tests{
   }
   assert_eq!(ValueBuiltin::JsonIsNull as u32,20);
   assert_eq!(ValueBuiltin::HttpHeader as u32,38);
+  assert_eq!(ValueBuiltin::BinaryConcatParts as u32,39);
  }
  #[test]
  fn service_codec_json_rejects_ambiguity_and_preserves_exact_numbers(){
@@ -255,6 +278,20 @@ mod tests{
   let value=execute("std::json::string",&[&original]).unwrap();let array=execute("std::json::array",&[&Value::Vector{elements:vec![value],capacity:1}]).unwrap();assert_eq!(parse(&json_text(&array).unwrap()).unwrap(),serde_json::json!(["你\0😀"]));
  }
  #[test]
+ fn hex_encode_matches_lowercase_format_for_every_byte_and_keeps_size_limits(){
+  let encode=|value:&Value|execute_builtin(ValueBuiltin::BinaryHexEncode,&[value]);
+  assert_eq!(encode(&Value::Bytes(vec![])),Ok(Value::Text(String::new())));
+  let pattern:Vec<u8>=(0..=255).collect();
+  let expected:String=pattern.iter().map(|byte|format!("{byte:02x}")).collect();
+  assert_eq!(encode(&Value::Bytes(pattern.clone())),Ok(Value::Text(expected.clone())));
+  let repetitions=MAX_BYTES/2/pattern.len();
+  let mut limit=pattern.repeat(repetitions);
+  assert_eq!(encode(&Value::Bytes(limit.clone())),Ok(Value::Text(expected.repeat(repetitions))));
+  limit.push(0);
+  assert_eq!(encode(&Value::Bytes(limit)),Err("hex output exceeds 512KiB".into()));
+  assert_eq!(encode(&Value::Bytes(vec![0;MAX_BYTES+1])),Err("binary exceeds 512KiB".into()));
+ }
+ #[test]
  fn binary_concat_is_bounded_and_returns_an_owned_value(){
   let left=Value::Bytes(b"ab".to_vec());let right=Value::Bytes(vec![0,255]);
   assert_eq!(execute("std::binary::concat",&[&left,&right]).unwrap(),Value::Ok(Box::new(Value::Bytes(vec![b'a',b'b',0,255]))));
@@ -262,5 +299,21 @@ mod tests{
   let big=Value::Bytes(vec![0;MAX_BYTES]);
   // Oversized results are resource failures, matching the other text/binary entry points.
   assert!(execute("std::binary::concat",&[&big,&Value::Bytes(vec![1])]).is_err());
+ }
+ #[test]
+ fn binary_concat_parts_preserves_order_and_enforces_the_total_limit(){
+  let concat=|elements:Vec<Value>| {
+   let parts=Value::Vector{capacity:elements.len(),elements};
+   execute_builtin(ValueBuiltin::BinaryConcatParts,&[&parts])
+  };
+  assert_eq!(concat(vec![]),Ok(Value::Ok(Box::new(Value::Bytes(vec![])))));
+  let start=vec![0;MAX_BYTES-2];
+  let end=vec![0xff,0x42];
+  let mut expected=start.clone();
+  expected.extend_from_slice(&end);
+  assert_eq!(concat(vec![Value::Bytes(start.clone()),Value::Bytes(vec![]),Value::Bytes(end.clone())]),
+   Ok(Value::Ok(Box::new(Value::Bytes(expected)))));
+  assert_eq!(concat(vec![Value::Bytes(start),Value::Bytes(end),Value::Bytes(vec![1])]),
+   Err("concatenated binary exceeds 512KiB".into()));
  }
 }

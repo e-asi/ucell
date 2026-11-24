@@ -26,11 +26,18 @@ impl Budget {
         Ok(())
     }
 }
+// VM cell handles carry bit 63 (`heap_codec::CELL_HANDLE_TAG`), which is
+// disjoint from user-mode native pointers (C7). Reject them before any
+// pointer dereference at the C ABI / FFI boundary.
+#[inline]
+fn is_vm_cell_handle_ptr(pointer: *const u8) -> bool {
+    ((pointer as usize as u64) & (1u64 << 63)) != 0
+}
 // All reads below require a live compiler-created allocation. Header validation
 // bounds work; it does not turn arbitrary foreign pointers into a safe ABI.
 unsafe fn header(source: *const u8, stride: usize, budget: &mut Budget) -> Result<(*const u8, usize)> {
     let pointer = ptr::read_unaligned(source.cast::<*const u8>());
-    if pointer.is_null() { return Err(()); }
+    if pointer.is_null() || is_vm_cell_handle_ptr(pointer) { return Err(()); }
     let refs = ptr::read_unaligned(pointer.cast::<u64>());
     let len = usize::try_from(ptr::read_unaligned(pointer.add(8).cast::<u64>())).map_err(|_| ())?;
     let cap = usize::try_from(ptr::read_unaligned(pointer.add(16).cast::<u64>())).map_err(|_| ())?;
@@ -102,7 +109,7 @@ unsafe fn decode(shape: &ValueShape, source: *const u8, budget: &mut Budget) -> 
         }
         ValueShape::Map(child) => {
             let pointer = ptr::read_unaligned(source.cast::<*const u8>());
-            if pointer.is_null() || ptr::read_unaligned(pointer.cast::<u64>()) == 0 { return Err(()); }
+            if pointer.is_null() || is_vm_cell_handle_ptr(pointer) || ptr::read_unaligned(pointer.cast::<u64>()) == 0 { return Err(()); }
             let stride = child.layout().map_err(|_| ())?.size;
             let storage = MapStorage::read(pointer, stride)?;
             if storage.len > 65536 { return Err(()); }
@@ -176,6 +183,10 @@ unsafe fn encode(shape: &ValueShape, value: &Value, target: *mut u8, allocations
         (ValueShape::HeapText, Value::Text(text)) => ptr::write_unaligned(target.cast(), allocations.bytes(text.as_bytes())?),
         (ValueShape::Atom, Value::Atom(name)) if name.len() <= MAX_ATOM_BYTES => ptr::write_unaligned(target.cast(), allocations.bytes(name.as_bytes())?),
         (ValueShape::Binary, Value::Bytes(bytes)) => ptr::write_unaligned(target.cast(), allocations.bytes(bytes)?),
+        (ValueShape::Binary, Value::Owned(handle)) => {
+            let bytes = heap_codec::materialize_heap_bytes(handle.raw()).map_err(|_| ())?;
+            ptr::write_unaligned(target.cast(), allocations.bytes(&bytes)?);
+        }
         (ValueShape::Vector(child),Value::Vector{elements,capacity})=>{
             let stride=child.layout().map_err(|_|())?.size;
             let limit=ucellc_mir::sum_layout::MAX_VECTOR_ITEMS.min(MAX_WORK/stride.max(1));
@@ -407,7 +418,7 @@ mod heap_fast {
 
  pub unsafe fn unpack(plan:&Plan,input:*const u8,output:*mut u8)->Result<()>{
   let blob=ptr::read_unaligned(input.cast::<*mut u8>());
-  if blob.is_null(){return Err(());}
+  if blob.is_null()||is_vm_cell_handle_ptr(blob){return Err(());}
   let len=ptr::read_unaligned(blob.add(8).cast::<u64>()) as usize;
   if len!=MAGIC.len()+plan.size{return Err(());}
   if slice::from_raw_parts(blob.add(HEADER),MAGIC.len())!=MAGIC{return Err(());}
@@ -444,7 +455,7 @@ pub unsafe extern "C" fn ucell_heap_codec_v1(name:*const u8,length:usize,count:u
  match std::panic::catch_unwind(||{
   if name.is_null()||length>ucellc_mir::heap_codec::MAX_SCHEMA*2+64{return Err(());}
   let name=std::str::from_utf8(slice::from_raw_parts(name,length)).map_err(|_|())?;
-  if !ucellc_mir::heap_codec::is_builtin(name){return Err(());}
+  if !ucellc_mir::heap_codec::is_builtin(name)||ucellc_mir::heap_codec::is_owned(name){return Err(());}
   execute_named(name,count,inputs,output)
  }){Ok(Ok(()))=>0,_=>1}
 }
@@ -484,4 +495,40 @@ mod tests {
   assert!(std::str::from_utf8(slice::from_raw_parts(error.add(24),length)).unwrap().contains("duplicate"));
   free(error.cast()); // same allocator as generated LLVM release.
  }}
+ #[test]
+ fn c7_ffi_rejects_vm_cell_handle_pointers_without_dereferencing(){unsafe{
+  // Mint a real VM cell handle (bit 63 set) and offer its raw bits as a native
+  // pointer to `ucell_heap_codec_v1`. Must fail closed without dereferencing.
+  let own_pack = heap_codec::Prepared::new(&heap_codec::owned_name(&ValueShape::U64, false).unwrap()).unwrap();
+  let Value::Ok(boxed) = own_pack.execute(&[&Value::U64(123)]).unwrap() else { panic!() };
+  let Value::Owned(handle) = *boxed else { panic!() };
+  let fake_ptr_word = handle.raw();
+  assert_ne!(fake_ptr_word & (1u64 << 63), 0);
+  let input = (&fake_ptr_word as *const u64).cast::<u8>();
+  let mut output = [0u64; 2];
+  let heap_unpack = heap_codec::name(&ValueShape::U64, true).unwrap();
+  assert_eq!(ucell_heap_codec_v1(heap_unpack.as_ptr(), heap_unpack.len(), 1, &input, output.as_mut_ptr().cast()), 1);
+ }}
+ #[test]
+ fn c7_ffi_heap_codec_rejects_owned_intrinsics(){unsafe{
+  let value = 42u64;
+  let input = (&value as *const u64).cast::<u8>();
+  let mut output = [0u64; 2];
+  let own_pack = heap_codec::owned_name(&ValueShape::U64, false).unwrap();
+  let own_unpack = heap_codec::owned_name(&ValueShape::U64, true).unwrap();
+  assert_eq!(ucell_heap_codec_v1(own_pack.as_ptr(), own_pack.len(), 1, &input, output.as_mut_ptr().cast()), 1);
+  assert_eq!(ucell_heap_codec_v1(own_unpack.as_ptr(), own_unpack.len(), 1, &input, output.as_mut_ptr().cast()), 1);
+ }}
+ #[test]
+ fn c7_native_bridge_materializes_lazy_heap_and_rejects_owned_handle(){
+  let heap_pack = heap_codec::Prepared::new(&heap_codec::name(&ValueShape::U64, false).unwrap()).unwrap();
+  let Value::Ok(lazy) = heap_pack.execute_lazy(&[&Value::U64(999)]).unwrap() else { panic!() };
+  let Value::Ok(eager) = heap_pack.execute(&[&Value::U64(999)]).unwrap() else { panic!() };
+  let mut buf = native::Buffer::encode(ValueShape::Binary, &lazy).expect("lazy heap must materialize across native bridge");
+  assert_eq!(unsafe { buf.accept().unwrap() }, *eager);
+
+  let own_pack = heap_codec::Prepared::new(&heap_codec::owned_name(&ValueShape::U64, false).unwrap()).unwrap();
+  let Value::Ok(owned) = own_pack.execute(&[&Value::U64(999)]).unwrap() else { panic!() };
+  assert!(native::Buffer::encode(ValueShape::U64, &owned).is_err(), "VM OwnedHandle must never cross C ABI as raw u64");
+ }
 }

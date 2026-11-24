@@ -49,6 +49,8 @@ impl Default for Config{
 pub enum Error{InvalidConfig,Closed,Full,Runtime(RuntimeError),Registry(WaitError),Clock(String),Io(String),Actor(Fault)}
 struct ServiceState{closed:bool,actors:BTreeMap<u64,Arc<ScheduledActor>>,life:lifecycle::Lifecycle,scoped:BTreeMap<u64,(u64,Weak<AtomicBool>)>}
 #[path="scheduled_actor_upgrade.rs"] mod group_upgrade;
+#[cfg(test)]
+#[path="process_reply_tests.rs"] mod process_reply_tests;
 #[path="scheduled_actor_release.rs"] mod release;
 #[path="shared_gc.rs"] mod shared_gc;
 #[cfg(test)]
@@ -457,7 +459,10 @@ impl ScheduledActor{
    // Reserve the runner while holding the same lock as admission. No queued
    // scheduler token exists for this Actor, so the turn cannot run twice.
    state.scheduled=true;
-   if self.drive_locked(&mut state,inline as usize){state.scheduled=false;self.schedule(&mut state);}
+   let(again,notify_local)=self.drive_locked(&mut state,inline as usize);
+   if again{state.scheduled=false;self.schedule(&mut state);}
+   drop(state);
+   if notify_local{self.wake_local();}
   }else if state.wait.is_none(){self.schedule(&mut state);}
   Ok(Call{invocation,cancel,actor:self.this.clone(),isolated:self.isolated,scope:None,control:options.shared.as_ref().is_some_and(|budget|budget.is_control())})
  }
@@ -604,37 +609,43 @@ impl ScheduledActor{
  }
 }
 impl ScheduledActor{
- fn drive_locked(&self,state:&mut State,budget:usize)->bool{
-  if state.closed{state.scheduled=false;return false;}
-  if self.gate.pause.load(Ordering::Acquire)&&state.wait.is_some()&&state.core.parked_control(){state.scheduled=false;return false;}
-  if !self.consume(state){state.scheduled=false;return false;}
-  if self.close_failed_turn(state){return false;}
+ fn wake_local(&self){if let Some(local)=&self.local{local.wake_if_inflight();}}
+ fn drive_locked(&self,state:&mut State,budget:usize)->(bool,bool){
+  if state.closed{state.scheduled=false;return (false,false);}
+  if self.gate.pause.load(Ordering::Acquire)&&state.wait.is_some()&&state.core.parked_control(){state.scheduled=false;return (false,false);}
+  if !self.consume(state){state.scheduled=false;return (false,false);}
+  if self.close_failed_turn(state){return (false,true);}
   if !state.stopping&&state.core.at_handler_boundary()&&
    (self.gate.pauses_shell_type(self.actor_type)||self.gate.pause_release_mailbox.load(Ordering::Acquire)){
-   state.scheduled=false;return false;
+   state.scheduled=false;return (false,false);
   }
   let polled=state.core.poll(budget.clamp(1,4096) as u32);
-  if self.close_failed_turn(state){return false;}
+  let mut notify_local=matches!(polled,Poll::Finished{..});
+  if self.close_failed_turn(state){return (false,true);}
   state.core.apply_pending_upgrade();
   match polled{
    Poll::Awaiting(_)=>{
     if let Some(request)=state.core.take_request(){
-     if let Err(fault)=self.register(state,request){state.core.abort_current(fault);self.close_failed_turn(state);}
+     if let Err(fault)=self.register(state,request){state.core.abort_current(fault);notify_local|=self.close_failed_turn(state);}
     }else{
      // take_request can observe cancellation/deadline and terminalize the
      // frame. A later slice consumes that terminal outcome exactly once.
-     return true;
+     return (true,notify_local);
     }
    }
-   Poll::Idle|Poll::Finished{..} if state.stopping=>{self.close_locked(state);return false;},
+   Poll::Idle|Poll::Finished{..} if state.stopping=>{self.close_locked(state);return (false,true);},
    Poll::Idle=>{},Poll::Yielded|Poll::Finished{..}=>{},
   }
   let again=state.wait.is_none()&&state.core.pending()>0;
-  if !again{state.scheduled=false;}again
+  if !again{state.scheduled=false;}(again,notify_local)
  }
 }
 impl Runnable for ScheduledActor{
- fn run(&self,budget:usize)->bool{self.drive_locked(&mut lock(&self.state),budget)}
+ fn run(&self,budget:usize)->bool{
+  let(again,notify_local)=self.drive_locked(&mut lock(&self.state),budget);
+  if notify_local{self.wake_local();}
+  again
+ }
 }
 impl Drop for ScheduledActor{fn drop(&mut self){self.close_locked(&mut lock(&self.state));}}
 

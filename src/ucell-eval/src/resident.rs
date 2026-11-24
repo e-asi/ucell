@@ -61,9 +61,14 @@ impl Plan{
   let(mut root,mut catalog)=(root,catalog);
   let native=if let Some(native)=&config.runtime.native{
    let programs=catalog.plans().values().flat_map(|plan|plan.native_programs()).collect();
-   let registry=Arc::new(ucell_nested_vm::native_segments::Registry::prepare(programs,native,config.runtime.check_only).map_err(|message|error("native","E_NATIVE_COMPILE",message))?);
-   if !config.runtime.check_only{catalog=Arc::new(catalog.with_native(&registry).map_err(|message|error("native","E_NATIVE_COMPILE",message))?);root=Arc::clone(&catalog.plans()[actor]);}
-   Some(registry)
+   match ucell_nested_vm::native_segments::Registry::prepare_negotiated(programs,native,config.runtime.check_only).map_err(|message|error("native","E_NATIVE_COMPILE",message))?{
+    ucell_nested_vm::native_segments::PrepareOutcome::Native(registry)=>{
+     let registry=Arc::new(registry);
+     if !config.runtime.check_only{catalog=Arc::new(catalog.with_native(&registry).map_err(|message|error("native","E_NATIVE_COMPILE",message))?);root=Arc::clone(&catalog.plans()[actor]);}
+     Some(registry)
+    }
+    ucell_nested_vm::native_segments::PrepareOutcome::Fallback{..}=>None,
+   }
   }else{None};
   Ok(Self{name:actor.into(),display_name,root,catalog,image,config,native})
  }

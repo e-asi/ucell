@@ -121,6 +121,7 @@ pub struct Machine{
  pub(crate) terminal:bool,
  memory:Option<RegisterBudget>,
  calls:Option<call_stack::State>,
+ pub(crate) vectors:Option<Arc<ucellc_mir::vector_liveness::VectorPlan>>,
 }
 struct RegisterBudget{costs:Vec<usize>,live:usize}
 impl Machine{
@@ -133,6 +134,12 @@ impl Machine{
  fn frame(
   code:Arc<CodeImage>,function:Arc<Function>,
   signatures:&HashMap<String,Signature>,parameters:&[Value],actor:bool,allow_calls:bool
+ )->Result<Self,Fault>{
+  Self::frame_owned(code,function,signatures,parameters.to_vec(),actor,allow_calls)
+ }
+ pub(crate) fn frame_owned(
+  code:Arc<CodeImage>,function:Arc<Function>,
+  signatures:&HashMap<String,Signature>,parameters:Vec<Value>,actor:bool,allow_calls:bool
  )->Result<Self,Fault>{
   // Call programs were verified as a closed immutable set at admission.
   // Rechecking a whole function on every recursive call would consume an
@@ -157,16 +164,16 @@ impl Machine{
   let mut memory=RegisterBudget{costs:vec![0;function.kinds.len()],live:0};
   for ((&r,value),shape) in function.parameters.iter().zip(parameters)
    .zip(&function.signature.parameters){
-   shape.validate_value(value).map_err(|e|Fault::InvalidValue(e.0))?;
-   let cost=eval::logical_value_bytes(value)?;
+   shape.validate_value(&value).map_err(|e|Fault::InvalidValue(e.0))?;
+   let cost=eval::logical_value_bytes(&value)?;
    memory.live=memory.live.checked_add(cost).filter(|total|*total<=MAX_MANAGED_FRAME_BYTES)
     .ok_or_else(||Fault::InvalidValue("managed frame exceeds 64 MiB logical value budget".into()))?;
    memory.costs[r.0]=cost;
-   registers[r.0]=Some(value.clone());
+   registers[r.0]=Some(value);
   }
   Ok(Self{code,function,registers,
    cursor:Cursor{block:0,next_op:0,entered:false,predecessor:None},
-   terminal:false,memory:Some(memory),calls:None})
+   terminal:false,memory:Some(memory),calls:None,vectors:None})
  }
  pub fn cursor(&self)->Cursor{self.cursor}
  pub fn code_version(&self)->u64{self.code.version}
@@ -214,6 +221,17 @@ impl Machine{
  fn operand(&mut self,r:Reg,moved:bool)->Result<Value,Fault>{
   if moved{self.take_return(r)}else{self.read(r)}
  }
+ fn push_binary(&mut self,dest:Reg,source:Reg,value:Reg,moved:bool)->Result<(),Fault>{
+  let byte=u8::try_from(self.sequence_index(value)?)
+   .map_err(|_|Fault::InvalidValue("binary byte must be in 0..255".into()))?;
+  let Value::Bytes(mut bytes)=self.operand(source,moved)? else{
+   return Err(Fault::InvalidPlan("binary append requires Binary".into()));
+  };
+  if bytes.len()>=ucellc_mir::sum_layout::MAX_HEAP_BYTES{
+   return Err(Fault::InvalidValue("Binary exceeds its allocation quota".into()));
+  }
+  bytes.push(byte);self.write(dest,Value::Bytes(bytes))
+ }
  fn write(&mut self,r:Reg,value:Value)->Result<(),Fault>{
   self.kind(r)?.validate_value(&value).map_err(|e|Fault::InvalidValue(e.0))?;
   self.store(r,value)
@@ -242,6 +260,11 @@ impl Machine{
  /// Simultaneously transfer all incoming Phi values before overwriting
  /// a single target. A loop backedge can read the previous Phi value.
  fn enter(&mut self)->Result<(),Fault>{
+  if let Some(vectors)=self.vectors.as_ref().cloned(){
+   if let Some(edge)=self.cursor.predecessor.and_then(|from|vectors.phi_edge(self.cursor.block,from)){
+    return self.enter_phi_edge(edge);
+   }
+  }
   let block=self.function.blocks.get(self.cursor.block)
    .ok_or_else(||Fault::InvalidPlan("resume block out of range".into()))?;
   let count=block.operations.iter().take_while(|op|matches!(op,Op::Phi{..})).count();
@@ -275,6 +298,33 @@ impl Machine{
   self.cursor.entered=true;
   Ok(())
  }
+ fn enter_phi_edge(&mut self,edge:&ucellc_mir::vector_liveness::PhiEdge)->Result<(),Fault>{
+  let count=edge.assignments.len();
+  if !edge.requires_staging{
+   for phi in &edge.assignments{
+    if phi.source==phi.dest{continue;}
+    let value=match phi.transfer{
+     ucellc_mir::vector_liveness::Transfer::Move=>self.take_return(phi.source)?,
+     ucellc_mir::vector_liveness::Transfer::Copy=>self.read(phi.source)?,
+    };
+    self.write(phi.dest,value)?;
+   }
+  }else{
+   let mut staged=Vec::with_capacity(count);
+   for phi in &edge.assignments{
+    if phi.source==phi.dest{continue;}
+    let value=match phi.transfer{
+     ucellc_mir::vector_liveness::Transfer::Move=>self.take_return(phi.source)?,
+     ucellc_mir::vector_liveness::Transfer::Copy=>self.read(phi.source)?,
+    };
+    staged.push((phi.dest,value));
+   }
+   for(dest,value)in staged{self.write(dest,value)?;}
+  }
+  self.cursor.next_op=count;
+  self.cursor.entered=true;
+  Ok(())
+ }
  fn variant(&self,source:Reg,which:SumVariant)->Result<(bool,Option<&Value>),Fault>{
   self.kind(source)?.tag_of(which)
    .map_err(|e|Fault::InvalidPlan(e.0))?;
@@ -288,7 +338,15 @@ impl Machine{
   };
   Ok((actual==which,payload))
  }
- fn operation(&mut self,op:&Op)->Result<(),Fault>{self.operation_moving(op,false)}
+ pub(crate) fn record_return(&mut self,dest:Reg,fields:&[Reg])->Result<(),Fault>{
+  for r in fields{self.read_ref(*r)?;}
+  let mut values=Vec::with_capacity(fields.len());
+  for (i,&r) in fields.iter().enumerate(){
+   let value=if fields[i+1..].contains(&r){self.read(r)?}else{self.take_return(r)?};
+   values.push(value);
+  }
+  self.write_built(dest,Value::Record(values))
+ }
  /// `moved` transfers the operation's `vector_liveness::updated_source`
  /// instead of copying it. The caller must hold the plan's last-use proof.
  fn operation_moving(&mut self,op:&Op,moved:bool)->Result<(),Fault>{
@@ -361,26 +419,16 @@ impl Machine{
    }
    Op::BinaryNew{dest}=>self.write(*dest,Value::Bytes(Vec::new())),
    Op::BinaryConcat{dest,left,right}=>{
-    let right=self.read(*right)?;
-    let (Value::Bytes(mut left),Value::Bytes(right))=(self.operand(*left,moved)?,right) else{
+    // The move plan leaves the left operand in place when both refer to it.
+    let (Value::Bytes(mut left),Value::Bytes(right))=(self.operand(*left,moved)?,self.read_ref(*right)?) else{
      return Err(Fault::InvalidPlan("binary concatenation requires Binary operands".into()));
     };
     if left.len().checked_add(right.len()).is_none_or(|length|length>ucellc_mir::sum_layout::MAX_HEAP_BYTES){
      return Err(Fault::InvalidValue("Binary concatenation exceeds its allocation quota".into()));
     }
-    left.extend_from_slice(&right);self.write(*dest,Value::Bytes(left))
+    left.extend_from_slice(right);self.write(*dest,Value::Bytes(left))
    }
-   Op::BinaryPush{dest,source,value}=>{
-    let byte=u8::try_from(self.sequence_index(*value)?)
-     .map_err(|_|Fault::InvalidValue("binary byte must be in 0..255".into()))?;
-    let Value::Bytes(mut bytes)=self.operand(*source,moved)? else{
-     return Err(Fault::InvalidPlan("binary append requires Binary".into()));
-    };
-    if bytes.len()>=ucellc_mir::sum_layout::MAX_HEAP_BYTES{
-     return Err(Fault::InvalidValue("Binary exceeds its allocation quota".into()));
-    }
-    bytes.push(byte);self.write(*dest,Value::Bytes(bytes))
-   }
+   Op::BinaryPush{dest,source,value}=>self.push_binary(*dest,*source,*value,moved),
    Op::VecPush{dest,source,value}=>{
     let (mut elements,capacity)=self.vector(*source,moved)?;
     let capacity=self.grown_capacity(*source,capacity,elements.len()+1)?;
@@ -497,7 +545,7 @@ impl Machine{
    }
    Op::Slice{dest,source,start,end}=>{
     let start=self.sequence_index(*start)?;let end=self.sequence_index(*end)?;
-    let value=match self.read(*source)?{
+    let value=match self.read_ref(*source)?{
      Value::Array(v)|Value::Slice(v)=>Value::Slice(v.get(start..end)
       .ok_or_else(||Fault::InvalidValue("slice range out of bounds".into()))?.to_vec()),
      Value::Text(v)=>Value::Text(v.get(start..end)

@@ -6,8 +6,7 @@ fn bytes(values:&[Value])->Result<usize,Error>{
 }
 impl Frame{
  pub(super) fn ancestor_bytes(&self)->Result<usize,Error>{
-  self.parents.iter().try_fold(self.output.len(),|total,parent|
-   total.checked_add(bytes(&parent.waiting.carry)?).and_then(|total|total.checked_add(std::mem::size_of::<Parent>())).ok_or(Error::MemoryExceeded))
+  self.output.len().checked_add(self.parent_bytes).ok_or(Error::MemoryExceeded)
  }
  fn memory(&mut self,memory:usize)->Result<(),Error>{
   if memory>self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
@@ -24,21 +23,25 @@ impl Frame{
   for (shape,value) in plan.parameters().iter().zip(&request.arguments){shape.validate_value(value).map_err(|e|Error::ReplyType(e.0))?;}
   let loading=values_budget(request.arguments.iter())?;
   let storage=plan.segments()[0].function.kinds.len()*(std::mem::size_of::<Option<Value>>()+std::mem::size_of::<usize>());
-  let memory=self.ancestor_bytes()?.checked_add(bytes(&waiting.carry)?)
+  let carry_bytes=bytes(&waiting.carry)?;
+  let parent_size=carry_bytes.checked_add(std::mem::size_of::<Parent>()).ok_or(Error::MemoryExceeded)?;
+  let memory=self.ancestor_bytes()?.checked_add(parent_size)
    .and_then(|total|total.checked_add(bytes(&request.arguments).ok()?.checked_mul(2)?))
-   .and_then(|total|total.checked_add(storage+std::mem::size_of::<Parent>())).ok_or(Error::MemoryExceeded)?;
+   .and_then(|total|total.checked_add(storage)).ok_or(Error::MemoryExceeded)?;
   self.memory(memory)?;self.charge(loading)?;
   let request=self.request.take().unwrap();let waiting=self.waiting.take().unwrap();
-  let machine=make_machine(Arc::clone(&self.code),&plan,0,&request.arguments,self.executable.as_deref())?;
+  let machine=make_machine(Arc::clone(&self.code),&plan,0,request.arguments,self.executable.as_deref())?;
   let invocation=fresh_invocation()?;self.check_control()?;
+  self.parent_bytes=self.parent_bytes.checked_add(parent_size).ok_or(Error::MemoryExceeded)?;
   self.parents.push(Parent{plan:std::mem::replace(&mut self.plan,plan),segment:self.segment,
-   invocation:self.invocation,ordinal:self.ordinal,waiting});
+   invocation:self.invocation,ordinal:self.ordinal,waiting,bytes:parent_size});
   self.segment=0;self.invocation=invocation;self.ordinal=0;self.machine=Some(machine);
   self.stats.max_depth=self.stats.max_depth.max(self.parents.len()+1);Ok(())
  }
  pub(super) fn return_async(&mut self,reply:Option<Value>)->Result<(),Error>{
   if let Some(machine)=&mut self.machine{machine.clear_values();}self.machine=None;
   let parent=self.parents.pop().ok_or_else(||Error::Plan("async parent missing".into()))?;
+  self.parent_bytes-=parent.bytes;
   self.plan=parent.plan;self.segment=parent.segment;self.invocation=parent.invocation;self.ordinal=parent.ordinal;
   let ticket=parent.waiting.ticket;self.waiting=Some(parent.waiting);self.request=None;
   self.resume_inner(ticket,reply,false)

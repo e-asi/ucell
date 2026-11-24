@@ -234,10 +234,12 @@ pub(super) struct Writer{
  literals:Vec<String>,literal_prefix:String,borrowed_text:HashSet<Reg>,
  managed:Vec<(Reg,ValueShape,String)>,
  native_profile:bool,
- /// Poll the budget at every block entry without changing the entry ABI.
- /// Diagnostic profile only: an out-of-line tick measured 1.5-8x slower on
- /// tight loops. A production checkpoint needs an inlined reduction counter
- /// that only calls out when its quantum is exhausted (BEAM style).
+ /// Diagnostic cost probe at every block entry (never the native Actor ABI).
+ /// It does NOT check a budget: the in-process JIT has no meter scope, so an
+ /// out-of-line tick only measures call overhead (1.5-8x slower on tight
+ /// loops). A production checkpoint needs an inlined reduction counter that
+ /// only calls out when its quantum is exhausted (BEAM style); it can reuse
+ /// this insertion point. See `emit_functions_profile`.
  poll:bool,
 }
 impl Writer{
@@ -266,6 +268,10 @@ impl Writer{
  }
  fn value_codec(&mut self,f:&Function,dest:Reg,name:&str,args:&[Reg])->Result<()>{
   let heap=ucellc_mir::heap_codec::is_builtin(name);
+  // `UCELL_OWNED_NOINLINE` is a deliberately kept A/B switch, not dead probe
+  // litter: it forces the old out-of-line ABI path so the inline arena
+  // speed-up can be measured (about 300x). Default off; generated IR is
+  // unchanged when it is unset.
   let owned=ucellc_mir::heap_codec::is_owned(name)
    && std::env::var_os("UCELL_OWNED_NOINLINE").is_none();
   let operation=if heap{0}else{ucellc_parser::value_builtins::NAMES.iter().position(|candidate|*candidate==name)
@@ -1323,7 +1329,18 @@ impl Writer{
   self.line(format!("{next} = sub i64 {current}, 1"));
   self.line(format!("store i64 {next}, ptr %fuel, align 8"));
  }
- fn native_tick(&mut self,cost:&str){let valid=self.temp();self.line(format!("{valid} = call i1 @ucell_native_tick_v1(i64 {cost})"));self.check_false_traps(&valid);}
+ fn native_tick(&mut self,cost:&str){
+  let valid=self.temp();
+  self.line(format!("{valid} = call i1 @ucell_native_tick_v1(i64 {cost})"));
+  if self.poll&&!self.native_profile{
+   // Cost probe only: `run_jit` never opens a meter scope, so `charge()`
+   // cannot fail. Do not emit an unrecoverable trap for a diagnostic call.
+   // If a meter scope is attached later, `charge()` still records `m.error`
+   // and `ucell_native_end_v1` reports it to the host instead of crashing.
+   return;
+  }
+  self.check_false_traps(&valid);
+ }
  fn tag(&mut self,shape:&ValueShape,source:Reg)->Result<String>{
   let max=match shape{
    ValueShape::Option(_)|ValueShape::Result(_,_)=>1,
@@ -2181,16 +2198,33 @@ pub fn emit_library_ir_captured(
   .map_err(|e|CodegenError(e.0))?;
  emit_functions(&functions)
 }
-fn emit_functions(functions:&[Function])->Result<String>{
- emit_functions_profile(functions,false)
+/// Parse a boolean environment switch (`UCELL_JIT_POLL`, etc.).
+/// Unset, empty, `0`, `off`, `false`, `no` disable the flag; `1`, `on`, `true`, `yes` enable it.
+/// Any other value fails closed so typos never silently toggle codegen.
+pub fn parse_env_flag(name:&str,value:Option<&std::ffi::OsStr>)->Result<bool>{
+ let Some(raw)=value else{return Ok(false);};
+ let Some(text)=raw.to_str() else{return Err(CodegenError(format!("invalid non-UTF-8 {name} value")));};
+ match text.trim().to_ascii_lowercase().as_str(){
+  ""|"0"|"off"|"false"|"no"=>Ok(false),
+  "1"|"on"|"true"|"yes"=>Ok(true),
+  other=>Err(CodegenError(format!("invalid {name} value `{other}`; expected 0/1/off/on/false/true"))),
+ }
 }
-fn emit_functions_profile(functions:&[Function],native_profile:bool)->Result<String>{
- // Opt-in block-level polling for the in-process JIT. Reading the switch here
- // keeps every existing call site and signature unchanged; the emitted entry
- // ABI is identical, only an extra tick call appears at each block entry.
- // Kept as a diagnostic switch (default off, zero cost) so the inline-counter
- // rewrite can reuse the same insertion point. See Writer::poll.
- let poll=!native_profile&&std::env::var_os("UCELL_JIT_POLL").is_some();
+fn emit_functions(functions:&[Function])->Result<String>{
+ let poll=parse_env_flag("UCELL_JIT_POLL",std::env::var_os("UCELL_JIT_POLL").as_deref())?;
+ emit_functions_profile(functions,false,poll)
+}
+/// `poll` is a parameter so the diagnostic profile can be checked without
+/// mutating process-wide environment variables inside a test.
+fn emit_functions_profile(functions:&[Function],native_profile:bool,poll:bool)->Result<String>{
+ // Opt-in block-level polling for the in-process JIT. This is a COST PROBE,
+ // not a budget check: `run_jit` calls the kernel directly and never opens a
+ // `ucell_native_begin_v2` meter scope, so `charge()` has no active meter and
+ // always returns true. The extra calls only measure what an out-of-line tick
+ // would cost (1.5-8x slower on tight loops). A production checkpoint needs
+ // an inlined reduction counter that only calls out when its quantum is
+ // exhausted (BEAM style); it can reuse the same insertion point.
+ let poll=poll&&!native_profile;
  // The native Actor ABI has an implicit per-invocation fuel pointer.
  // Calls crossing this boundary without forwarding that pointer would
  // produce incorrect LLVM signatures and evade execution accounting.
@@ -2415,7 +2449,7 @@ pub fn emit_owned_segments(functions:&[Function],entries:&[String])->Result<Stri
   function.recoverable=true;
   for block in &mut function.blocks{block.exit=block.exit.take().map(|exit|match exit{Exit::Return(value)=>Exit::ReturnCaptured{reply:Some(value),values:vec![]},Exit::ReturnUnit=>Exit::ReturnCaptured{reply:None,values:vec![]},other=>other});}
  }
- let mut output=emit_functions_profile(&converted,true)?;
+ let mut output=emit_functions_profile(&converted,true,false)?;
  for(index,name)in entries.iter().enumerate(){
   let function=converted.iter().find(|f|&f.name==name).ok_or_else(||CodegenError("missing native segment entry".into()))?;
   let mut lines=vec![format!("define {}i32 @ucell_native_segment_{index}(ptr %inputs, ptr %output, ptr %fuel) {{",if cfg!(windows){"dllexport "}else{""}.to_owned()),"entry:".into()];
@@ -2655,6 +2689,22 @@ mod tests{
   assert!(ir.contains("define i32 @main()"),"{ir}");
   assert!(ir.contains("call void @ucell_main()"),"{ir}");
  }
+ /// `UCELL_JIT_POLL` is a cost probe on the in-process JIT: `run_jit` never
+ /// opens a meter scope, so `ucell_native_tick_v1` cannot fail. Emitting an
+ /// unrecoverable `llvm.trap()` for that impossible failure is worse than
+ /// useless - it would crash the process the first time a meter scope is
+ /// attached (and `charge()` records `m.error` for the host to recover).
+ #[test]
+ fn poll_ticks_do_not_add_unrecoverable_traps(){
+  let ast=parse("fn loop_sum(n:u64,seed:u64)->u64{ i:u64=0; total:u64=seed; while i<n{total+=i;i+=1;} return total; }").unwrap();
+  let functions=nested::lower(&ast).unwrap();
+  let plain=emit_functions_profile(&functions,false,false).unwrap();
+  let polled=emit_functions_profile(&functions,false,true).unwrap();
+  let traps=|ir:&str|ir.matches("call void @llvm.trap()").count();
+  assert!(polled.contains("declare i1 @ucell_native_tick_v1(i64)"),"poll ticks were not emitted");
+  assert_eq!(traps(&plain),traps(&polled),
+   "a cost probe added {} unrecoverable traps",traps(&polled)-traps(&plain));
+ }
  #[test]
  fn private_actor_native_abi_returns_reply_and_state_atomically(){
   let program=parse(
@@ -2881,6 +2931,20 @@ mod tests{
    "fn f(v:Option<Result<u64,bool>>)->u64{case v of Some(x) -> begin return 7; end end} fn main()->u64{return 1;}",
   ]{
    assert!(emit_ir(&parse(source).unwrap()).is_err(),"{source}");
+  }
+ }
+ #[test]
+ fn parse_env_flag_distinguishes_off_on_and_invalid_values(){
+  use std::ffi::OsStr;
+  assert_eq!(parse_env_flag("UCELL_JIT_POLL",None).unwrap(),false);
+  for off in [""," ","0","off","OFF","false","No"]{
+   assert_eq!(parse_env_flag("UCELL_JIT_POLL",Some(OsStr::new(off))).unwrap(),false,"{off}");
+  }
+  for on in ["1"," 1 ","on","ON","true","YES"]{
+   assert_eq!(parse_env_flag("UCELL_JIT_POLL",Some(OsStr::new(on))).unwrap(),true,"{on}");
+  }
+  for bad in ["2","flase","enabled","jit"]{
+   assert!(parse_env_flag("UCELL_JIT_POLL",Some(OsStr::new(bad))).is_err(),"{bad}");
   }
  }
 }

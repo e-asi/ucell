@@ -171,6 +171,8 @@ function summarize(rows) {
             median_ns_per_unit: median / first.size,
             vm_fuel_per_invocation: first.vm_fuel === null ? null : first.vm_fuel / first.invocations,
             vm_peak_logical_bytes: first.vm_peak_logical_bytes === null ? null : Math.max(...group.map(row => row.vm_peak_logical_bytes)),
+            backend: first.backend ?? null,
+            metered: first.metered ?? null,
         };
     });
 }
@@ -181,12 +183,16 @@ function pivot(summary, withNative) {
         const key = `${row.case}/${row.size}`;
         if (!byWorkload.has(key)) {
             const { profile, case: name, size, unit } = row;
-            const comparison = { profile, case: name, size, unit, rust_us: null, erlang_us: null, ucell_us: null, cpp_us: null };
+            const comparison = { profile, case: name, size, unit, rust_us: null, erlang_us: null, ucell_us: null, cpp_us: null, ucell_backend: null, ucell_metered: null };
             if (withNative) comparison.ucell_native_us = null;
             byWorkload.set(key, comparison);
         }
         const entry = byWorkload.get(key);
         entry[`${row.language}_us`] = Number(row.median_us.toFixed(3));
+        if (row.language === 'ucell') {
+            entry.ucell_backend = row.backend ?? null;
+            entry.ucell_metered = row.metered ?? null;
+        }
     }
     return [...byWorkload.values()];
 }
@@ -229,11 +235,11 @@ function main() {
     const kernelBackends = workers.ucell_native ? [...languages, 'ucell_native'] : languages;
     const rows = [];
     let offset = 0;
-    function add(profile, workload, size, language, sample, invocations, elapsed, digest, fuel = null, peak = null) {
+    function add(profile, workload, size, language, sample, invocations, elapsed, digest, fuel = null, peak = null, backend = null, metered = null) {
         if (!Number.isSafeInteger(elapsed) || elapsed <= 0) throw new Error(`invalid duration for ${language}/${workload.name}`);
         rows.push({ profile, case: workload.name, size, unit: workload.unit, language, sample,
             warmup: sample < config.warmup, invocations, elapsed_ns: elapsed, ns_per_invocation: elapsed / invocations,
-            digest, vm_fuel: fuel, vm_peak_logical_bytes: peak });
+            digest, vm_fuel: fuel, vm_peak_logical_bytes: peak, backend, metered });
     }
 
     for (const workload of kernels) {
@@ -249,11 +255,16 @@ function main() {
                 const lines = invoke(language, args, workers, config.output, root, false, timeout).stdout.split(/\r?\n/);
                 if (lines.length !== config.warmup + config.samples) throw new Error(`wrong sample count for ${language}/${workload.name}/${size}`);
                 for (const [sample, line] of lines.entries()) {
-                    if (!/^\d+,\d+,\d+,\d+,\d+$/.test(line)) throw new Error(`malformed ${language} row: ${line}`);
-                    const [trial, elapsed, digest, fuel, peak] = line.split(',').map(Number);
+                    const parts = line.split(',');
+                    if (!((parts.length === 5 || parts.length === 7) && parts.slice(0, 5).every(p => /^\d+$/.test(p)))) {
+                        throw new Error(`malformed ${language} row: ${line}`);
+                    }
+                    const [trial, elapsed, digest, fuel, peak] = parts.slice(0, 5).map(Number);
+                    const backend = parts.length === 7 ? parts[5] : (language === 'ucell_native' ? 'aot' : null);
+                    const metered = parts.length === 7 ? parts[6] : (language === 'ucell_native' ? 'no' : null);
                     if (trial !== sample || digest !== expected) throw new Error(`${language}/${workload.name}/${size} sample ${sample}: expected digest ${expected}, got ${digest}`);
                     add('kernel', workload, size, language, sample, config.batch, elapsed, digest,
-                        language === 'ucell' ? fuel : null, language === 'ucell' ? peak : null);
+                        language === 'ucell' ? fuel : null, language === 'ucell' ? peak : null, backend, metered);
                 }
             }
             console.log(`Verified ${workload.name}/${size} on all ${kernelBackends.length} backends`);

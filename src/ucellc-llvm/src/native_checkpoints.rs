@@ -2,15 +2,59 @@
 //! and ordinary call frames belong to the host; no arithmetic is interpreted.
 use super::*;
 use std::collections::{BTreeSet,HashSet};
-pub const MAX_OPERATIONS:usize=16;
+pub const MAX_OPERATIONS:usize=64;
 #[derive(Clone,Debug)]
 pub struct Checkpoint{
  pub function:usize,pub block:usize,pub operation:usize,pub count:usize,
  pub inputs:Vec<Reg>,pub outputs:Vec<Reg>,
  pub parameters:Vec<ValueShape>,pub results:Vec<ValueShape>,
 }
-pub struct Module{pub ir:String,pub checkpoints:Vec<Checkpoint>}
+pub struct Module{pub ir:String,pub checkpoints:Vec<Checkpoint>,pub owned_host_ops:Vec<(usize,usize,usize)>}
 pub fn host_call(op:&Op)->bool{matches!(op,Op::Call{name,..}|Op::CallUnit{name,..} if !ucellc_mir::codecs::is_builtin(name)&&!matches!(name.as_str(),"print"|"print_i64"|"print_u64"|"print_bool"))}
+/// Compute the set of SSA registers in `function` that may carry a VM
+/// `Value::Owned` handle (either through a carrier struct shape or via an
+/// `own_new` Result<u64, String> return and its extracted payload).
+fn owned_registers(function:&Function)->HashSet<Reg>{
+ let mut regs=HashSet::new();
+ for(i,shape)in function.kinds.iter().enumerate(){
+  if ucellc_mir::owned_boundary::contains_carrier(shape){regs.insert(Reg(i));}
+ }
+ for block in &function.blocks{
+  for op in &block.operations{
+   if let Op::Call{dest,name,..}=op{
+    if ucellc_mir::heap_codec::is_owned(name){regs.insert(*dest);}
+   }
+  }
+ }
+ loop{
+  let before=regs.len();
+  for block in &function.blocks{
+   for op in &block.operations{
+    let mut uses_owned=false;
+    let defs=nested::defined_registers(op);
+    let def_set:HashSet<_>=defs.iter().copied().collect();
+    registers(&mut op.clone(),|r|{if !def_set.contains(r)&&regs.contains(r){uses_owned=true;}});
+    if uses_owned{
+     match op{
+      // `Test` produces a plain Bool; all other projections/copies/wraps may propagate the handle.
+      Op::Test{..}|Op::Equal{..}=>{},
+      _=>{for d in defs{regs.insert(d);}}
+     }
+    }
+   }
+  }
+  if regs.len()==before{break;}
+ }
+ regs
+}
+fn op_touches_owned(op:&Op,owned:&HashSet<Reg>)->bool{
+ if matches!(op,Op::Call{name,..}|Op::CallUnit{name,..} if ucellc_mir::heap_codec::is_owned(name)){
+  return true;
+ }
+ let mut hit=false;
+ registers(&mut op.clone(),|r|{if owned.contains(r){hit=true;}});
+ hit
+}
 // Visit both inputs and definitions; collecting definitions separately keeps
 // SSA use order explicit and makes new MIR operations an exhaustive error.
 fn registers(op:&mut Op,mut visit:impl FnMut(&mut Reg)){
@@ -43,15 +87,17 @@ fn registers(op:&mut Op,mut visit:impl FnMut(&mut Reg)){
  }
 }
 pub fn emit(functions:&[Function])->Result<Module>{
- let mut bodies=Vec::new();let mut checkpoints=Vec::new();
+ let mut bodies=Vec::new();let mut checkpoints=Vec::new();let mut owned_host_ops=Vec::new();
  for(function_index,function)in functions.iter().enumerate(){
   if function.recoverable||!function.captures.is_empty(){return fail("native checkpoints require ordinary MIR");}
+  let owned=owned_registers(function);
   for(block_index,block)in function.blocks.iter().enumerate(){
    let mut at=block.operations.iter().take_while(|op|matches!(op,Op::Phi{..})).count();
    while at<block.operations.len(){
     if host_call(&block.operations[at]){at+=1;continue;}
+    if op_touches_owned(&block.operations[at],&owned){owned_host_ops.push((function_index,block_index,at));at+=1;continue;}
     if bodies.len()>=16384{return fail("native checkpoint count exceeds 16384");}
-    let count=block.operations[at..].iter().take(MAX_OPERATIONS).take_while(|op|!host_call(op)).count();
+    let count=block.operations[at..].iter().take(MAX_OPERATIONS).take_while(|op|!host_call(op)&&!op_touches_owned(op,&owned)).count();
     let mut operations=block.operations[at..at+count].to_vec();let mut defined=HashSet::new();let mut inputs=BTreeSet::new();let mut outputs=Vec::new();
     for op in &operations{
      let defs=nested::defined_registers(op);let own=defs.iter().copied().collect::<HashSet<_>>();
@@ -71,7 +117,7 @@ pub fn emit(functions:&[Function])->Result<Module>{
    }
   }
  }
- let mut ir=emit_functions_profile(&bodies,true)?;
+ let mut ir=emit_functions_profile(&bodies,true,false)?;
  for(index,body)in bodies.iter().enumerate(){
   let mut lines=vec![format!("define {}i32 @ucell_native_checkpoint_{index}(ptr %inputs, ptr %outputs, ptr %fuel) {{",if cfg!(windows){"dllexport "}else{""}),"entry:".into()];let mut args=Vec::new();
   for(i,shape)in body.signature.parameters.iter().enumerate(){let t=ty(shape)?;lines.extend([format!("  %slot{i} = getelementptr ptr, ptr %inputs, i64 {i}"),format!("  %input{i} = load ptr, ptr %slot{i}, align 8"),format!("  %value{i} = load {t}, ptr %input{i}, align 1")]);args.push(format!("{t} %value{i}"));}
@@ -81,5 +127,5 @@ pub fn emit(functions:&[Function])->Result<Module>{
   lines.extend(["  ret i32 0".into(),"failure:".into(),"  ret i32 1".into(),"}".into()]);ir.push_str(&lines.join("\n"));ir.push('\n');
   if ir.len()>64*1024*1024{return fail("native checkpoint IR exceeds 64 MiB");}
  }
- Ok(Module{ir,checkpoints})
+ Ok(Module{ir,checkpoints,owned_host_ops})
 }
