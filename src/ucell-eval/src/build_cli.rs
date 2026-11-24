@@ -9,15 +9,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use ucellc_project::bundle::{compile_project, pack_project};
 use ucellc_project::config::ProjectConfig;
+use ucellc_project::deps::{ensure_deps, fetch_deps};
 
 pub fn recognizes(command: &str) -> bool {
-    matches!(command, "new" | "compile" | "pack" | "escriptize" | "build")
+    matches!(command, "new" | "get-deps" | "compile" | "pack" | "escriptize" | "build")
 }
 
 pub fn run(command: &str, args: &[String]) -> i32 {
     let json = args.iter().any(|a| a == "--json");
     match command {
         "new" => run_new(args, json),
+        "get-deps" => run_get_deps(args, json),
         "compile" => run_compile(args, json),
         "pack" => run_pack(args, false, json),
         "escriptize" => run_pack(args, true, json),
@@ -84,15 +86,16 @@ fn run_new(args: &[String], json: bool) -> i32 {
         .and_then(|n| n.to_str())
         .unwrap_or("app")
         .replace('-', "_");
-    let rebar = format!(
-        "%% ucell project configuration (rebar.config format)\n\
+    let ucell_cfg = format!(
+        "%% ucell project configuration (ucell.config)\n\
          {{app, {app_name}}}.\n\
          {{vsn, \"0.1.0\"}}.\n\
          {{entry, main}}.\n\
          {{src_dirs, [\"src\"]}}.\n\
          {{out_dir, \"ebin\"}}.\n\
          {{dist_dir, \"dist\"}}.\n\
-         {{escript_name, \"{app_name}\"}}.\n"
+         {{escript_name, \"{app_name}\"}}.\n\
+         {{deps, []}}.\n"
     );
     let math_cer = "\
 module math.
@@ -106,7 +109,7 @@ module main.
 main(): i64 ->
     math:twice(21).
 ";
-    if let Err(e) = fs::write(root.join("rebar.config"), rebar)
+    if let Err(e) = fs::write(root.join("ucell.config"), ucell_cfg)
         .and_then(|_| fs::write(src_dir.join("math.cer"), math_cer))
         .and_then(|_| fs::write(src_dir.join("main.cer"), main_cer))
     {
@@ -117,6 +120,47 @@ main(): i64 ->
     } else {
         println!("created ucell project `{app_name}` at {}", root.display());
         println!("  next: cd {} && ucell compile && ucell pack", root.display());
+    }
+    0
+}
+
+fn run_get_deps(args: &[String], json: bool) -> i32 {
+    let update = args.iter().any(|a| a == "--update" || a == "-u");
+    let filtered: Vec<String> = args
+        .iter()
+        .filter(|a| a.as_str() != "--update" && a.as_str() != "-u")
+        .cloned()
+        .collect();
+    let (dir, _) = match parse_dir_and_out(&filtered) {
+        Ok(v) => v,
+        Err(e) => return fail(&e, json),
+    };
+    let cfg = match ProjectConfig::load(&dir) {
+        Ok(c) => c,
+        Err(e) => return fail(&e, json),
+    };
+    let report = match fetch_deps(&cfg, update) {
+        Ok(r) => r,
+        Err(e) => return fail(&e, json),
+    };
+    if json {
+        let lock_json = report
+            .lock_file
+            .as_ref()
+            .map(|p| format!("\"{}\"", p.display().to_string().replace('\\', "\\\\")))
+            .unwrap_or_else(|| "null".into());
+        println!(
+            "{{\"ok\":true,\"command\":\"get-deps\",\"app\":\"{}\",\"fetched\":{},\"updated\":{},\"cached\":{},\"local\":{},\"lockFile\":{lock_json}}}",
+            cfg.app, report.fetched, report.updated, report.cached, report.local
+        );
+    } else {
+        println!(
+            "deps for `{}`: {} fetched, {} updated, {} cached, {} local",
+            cfg.app, report.fetched, report.updated, report.cached, report.local
+        );
+        if let Some(lock) = &report.lock_file {
+            println!("  lockfile: {}", lock.display());
+        }
     }
     0
 }
@@ -211,6 +255,9 @@ fn run_build(args: &[String], json: bool) -> i32 {
         Ok(c) => c,
         Err(e) => return fail(&e, json),
     };
+    if let Err(e) = ensure_deps(&cfg) {
+        return fail(&e, json);
+    }
     let dist_dir = cfg.root.join(&cfg.dist_dir);
     if let Err(e) = fs::create_dir_all(&dist_dir) {
         return fail(&format!("cannot create dist_dir: {e}"), json);
@@ -219,11 +266,14 @@ fn run_build(args: &[String], json: bool) -> i32 {
         let ext = if cfg!(windows) { ".exe" } else { "" };
         dist_dir.join(format!("{}{ext}", cfg.app))
     });
-    let src_root = cfg
-        .src_dirs
-        .first()
-        .map(|d| cfg.root.join(d))
-        .unwrap_or_else(|| cfg.root.clone());
+    let project_root = if cfg.deps.is_empty() {
+        cfg.src_dirs
+            .first()
+            .map(|d| cfg.root.join(d))
+            .unwrap_or_else(|| cfg.root.clone())
+    } else {
+        cfg.root.clone()
+    };
     // Invoke `ucell build-project` on our own executable so a single `ucell`
     // binary handles all 4 compilation modes without needing a separate `ucellc`.
     let self_exe = std::env::current_exe()
@@ -231,7 +281,7 @@ fn run_build(args: &[String], json: bool) -> i32 {
 
     let status = Command::new(&self_exe)
         .arg("build-project")
-        .arg(&src_root)
+        .arg(&project_root)
         .arg(&cfg.entry)
         .arg(&output)
         .output();

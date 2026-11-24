@@ -20,6 +20,7 @@ use ucellc_parser::list_patterns;
 use ucellc_parser::type_aliases::{self,builtin_type};
 pub mod bundle;
 pub mod config;
+pub mod deps;
 mod discovery;
 pub mod shell;
 

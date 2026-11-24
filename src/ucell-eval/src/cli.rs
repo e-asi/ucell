@@ -20,7 +20,8 @@ mod build_cli;
 
 pub const USAGE:&str="Direct source execution & project toolchain:
   ucell new NAME
-  ucell compile [DIR] [--json]               Way 2: incremental ebin/*.ucm
+  ucell get-deps [DIR] [--update] [--json]   fetch Git/path deps & write ucell.lock
+  ucell compile [DIR] [--json]               Way 2: auto-fetch deps + incremental ebin/*.ucm
   ucell pack [DIR] [--out FILE.ucp] [--json] Way 3: single-file VM package
   ucell escriptize [DIR] [--out FILE.ucp] [--json] Way 4: executable .ucp
   ucell build [DIR] [--out FILE] [--json]    Way 1: native AOT executable

@@ -151,8 +151,10 @@ fn read_ucm(path: &Path) -> Result<(String, String), String> {
     Ok((name, source))
 }
 
-/// Way 2 (`ucell compile`): Incremental per-module compilation into `<out_dir>/<mod>.ucm`.
+/// Way 2 (`ucell compile`): Automatically fetch missing dependencies, then
+/// perform incremental per-module compilation into `<out_dir>/<mod>.ucm`.
 pub fn compile_project(cfg: &ProjectConfig) -> Result<CompileReport, String> {
+    crate::deps::ensure_deps(cfg)?;
     let discovered = cfg.discover_modules()?;
     if discovered.is_empty() {
         return Err(format!("no .cer modules found under {}", cfg.root.display()));

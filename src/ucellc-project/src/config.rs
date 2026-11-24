@@ -1,7 +1,22 @@
-//! Erlang-style `rebar.config` / `ucell.config` and `Emakefile` project loader.
+//! Erlang-style `ucell.config` and `uMakefile` project loader
+//! (also accepts `rebar.config` / `Emakefile` aliases).
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GitRef {
+    Default,
+    Branch(String),
+    Tag(String),
+    Rev(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DepSpec {
+    Path(PathBuf),
+    Git { url: String, git_ref: GitRef },
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectConfig {
@@ -12,7 +27,7 @@ pub struct ProjectConfig {
     pub src_dirs: Vec<PathBuf>,
     pub out_dir: PathBuf,
     pub dist_dir: PathBuf,
-    pub deps: Vec<(String, PathBuf)>,
+    pub deps: Vec<(String, DepSpec)>,
     pub escript_name: Option<String>,
     pub nifs: Vec<(String, PathBuf)>,
     pub config_source: Option<PathBuf>,
@@ -46,14 +61,15 @@ impl ProjectConfig {
         }
     }
 
-    /// Load `rebar.config`, `ucell.config`, or `Emakefile` from `root`.
-    /// Falls back to convention defaults when no config file is present.
+    /// Load `ucell.config` or `uMakefile` from `root`
+    /// (also accepts `rebar.config` / `Emakefile` as compatibility aliases).
     pub fn load(root: &Path) -> Result<Self, String> {
-        let root = root
+        let raw_root = root
             .canonicalize()
             .map_err(|e| format!("cannot resolve project root {}: {e}", root.display()))?;
+        let root = strip_verbatim_prefix(&raw_root);
         let mut cfg = Self::default_for(&root);
-        for candidate in ["rebar.config", "ucell.config"] {
+        for candidate in ["ucell.config", "rebar.config"] {
             let path = root.join(candidate);
             if path.is_file() {
                 let text = fs::read_to_string(&path)
@@ -64,19 +80,26 @@ impl ProjectConfig {
                 return Ok(cfg);
             }
         }
-        let emake = root.join("Emakefile");
-        if emake.is_file() {
-            let text = fs::read_to_string(&emake)
-                .map_err(|e| format!("cannot read {}: {e}", emake.display()))?;
-            parse_emakefile(&text, &mut cfg)
-                .map_err(|e| format!("{}: {e}", emake.display()))?;
-            cfg.config_source = Some(emake);
+        for candidate in ["uMakefile", "Emakefile"] {
+            let emake = root.join(candidate);
+            if emake.is_file() {
+                let text = fs::read_to_string(&emake)
+                    .map_err(|e| format!("cannot read {}: {e}", emake.display()))?;
+                parse_emakefile(&text, &mut cfg)
+                    .map_err(|e| format!("{}: {e}", emake.display()))?;
+                cfg.config_source = Some(emake);
+                return Ok(cfg);
+            }
         }
         Ok(cfg)
     }
 
-    /// Discover all `.cer` modules across `src_dirs` and local `deps`, enforcing
-    /// project-wide flat module name uniqueness.
+    pub fn deps_dir(&self) -> PathBuf {
+        self.root.join("_build").join("deps")
+    }
+
+    /// Discover all `.cer` modules across `src_dirs`, local `deps`, and fetched `_build/deps/*`,
+    /// enforcing project-wide flat module name uniqueness.
     pub fn discover_modules(&self) -> Result<BTreeMap<String, PathBuf>, String> {
         let mut modules: BTreeMap<String, PathBuf> = BTreeMap::new();
         let mut roots: Vec<PathBuf> = self
@@ -84,12 +107,34 @@ impl ProjectConfig {
             .iter()
             .map(|d| self.root.join(d))
             .collect();
-        for (_, dep_path) in &self.deps {
-            let resolved = self.root.join(dep_path);
+        for (name, dep_spec) in &self.deps {
+            let resolved = match dep_spec {
+                DepSpec::Path(p) => self.root.join(p),
+                DepSpec::Git { .. } => self.deps_dir().join(name),
+            };
             if resolved.join("src").is_dir() {
                 roots.push(resolved.join("src"));
-            } else {
+            } else if resolved.is_dir() {
                 roots.push(resolved);
+            }
+        }
+        // Also pick up transitive dependencies fetched into `_build/deps/*`.
+        let fetched_root = self.deps_dir();
+        if fetched_root.is_dir() {
+            if let Ok(entries) = fs::read_dir(&fetched_root) {
+                for entry in entries.flatten() {
+                    let dep_dir = entry.path();
+                    if dep_dir.is_dir() {
+                        let candidate = if dep_dir.join("src").is_dir() {
+                            dep_dir.join("src")
+                        } else {
+                            dep_dir
+                        };
+                        if !roots.contains(&candidate) {
+                            roots.push(candidate);
+                        }
+                    }
+                }
             }
         }
         for dir in roots {
@@ -100,6 +145,14 @@ impl ProjectConfig {
         }
         Ok(modules)
     }
+}
+
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(s) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        return PathBuf::from(s);
+    }
+    path.to_path_buf()
 }
 
 fn scan_cer_files(root: &Path, out: &mut BTreeMap<String, PathBuf>) -> Result<(), String> {
@@ -120,7 +173,7 @@ fn scan_cer_files(root: &Path, out: &mut BTreeMap<String, PathBuf>) -> Result<()
             }
             if meta.is_dir() {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if matches!(name, "target" | "ebin" | "dist" | ".git" | "node_modules") {
+                if matches!(name, "target" | "ebin" | "dist" | "_build" | ".git" | "node_modules") {
                     continue;
                 }
                 stack.push(path);
@@ -349,10 +402,35 @@ fn parse_rebar_config(text: &str, cfg: &mut ProjectConfig) -> Result<(), String>
                             if pair.len() == 2 {
                                 if let Some(name) = term_as_str(&pair[0]) {
                                     match &pair[1] {
-                                        Term::Str(p) => cfg.deps.push((name.to_owned(), PathBuf::from(p))),
-                                        Term::Tuple(spec) if spec.len() == 2 && term_as_str(&spec[0]) == Some("path") => {
-                                            if let Some(p) = term_as_str(&spec[1]) {
-                                                cfg.deps.push((name.to_owned(), PathBuf::from(p)));
+                                        Term::Str(p) => cfg.deps.push((name.to_owned(), DepSpec::Path(PathBuf::from(p)))),
+                                        Term::Tuple(spec) if spec.len() >= 2 => {
+                                            match term_as_str(&spec[0]) {
+                                                Some("path") => {
+                                                    if let Some(p) = term_as_str(&spec[1]) {
+                                                        cfg.deps.push((name.to_owned(), DepSpec::Path(PathBuf::from(p))));
+                                                    }
+                                                }
+                                                Some("git") => {
+                                                    if let Some(url) = term_as_str(&spec[1]) {
+                                                        let git_ref = match spec.get(2) {
+                                                            Some(Term::Tuple(r)) if r.len() == 2 => {
+                                                                match (term_as_str(&r[0]), term_as_str(&r[1])) {
+                                                                    (Some("branch"), Some(v)) => GitRef::Branch(v.to_owned()),
+                                                                    (Some("tag"), Some(v)) => GitRef::Tag(v.to_owned()),
+                                                                    (Some("ref" | "rev"), Some(v)) => GitRef::Rev(v.to_owned()),
+                                                                    _ => GitRef::Default,
+                                                                }
+                                                            }
+                                                            Some(Term::Str(v)) => GitRef::Branch(v.to_owned()),
+                                                            _ => GitRef::Default,
+                                                        };
+                                                        cfg.deps.push((name.to_owned(), DepSpec::Git {
+                                                            url: url.to_owned(),
+                                                            git_ref,
+                                                        }));
+                                                    }
+                                                }
+                                                _ => {}
                                             }
                                         }
                                         _ => {}
