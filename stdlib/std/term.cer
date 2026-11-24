@@ -1,0 +1,145 @@
+module std_term.
+export_all.
+
+enum Term {
+    Nil,
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+    Atom(atom),
+    Str(String),
+    Bin(Binary),
+    List(Vec<Heap<Term>>),
+    Tuple(Vec<Heap<Term>>),
+    Map(Map<atom, Heap<Term>>)
+}
+
+nil(): Term -> Term::Nil.
+bool(value: bool): Term -> Term::Bool(value).
+int(value: i64): Term -> Term::Int(value).
+uint(value: u64): Term -> Term::UInt(value).
+float(value: f64): Term -> Term::Float(value).
+atom(value: atom): Term -> Term::Atom(value).
+str(value: String): Term -> Term::Str(value).
+bin(value: Binary): Term -> Term::Bin(value).
+
+empty_list(): Term ->
+    items: Vec<Heap<Term>> = vec:new(),
+    Term::List(items).
+
+empty_tuple(): Term ->
+    items: Vec<Heap<Term>> = vec:new(),
+    Term::Tuple(items).
+
+empty_map(): Term ->
+    entries: Map<atom, Heap<Term>> = map:new(),
+    Term::Map(entries).
+
+box_term(value: Term): Result<Heap<Term>, String> ->
+    heap_new(value).
+
+unbox_term(boxed: Heap<Term>): Result<Term, String> ->
+    heap_unbox(boxed).
+
+push(term: Term, item: Term): Result<Term, String> ->
+    case term of
+        Term::List(items) ->
+            boxed: Heap<Term> = heap_new(item)?,
+            vec:push(items, boxed),
+            Ok(Term::List(items));
+        _ -> Err("expected Term::List")
+    end.
+
+tuple_push(term: Term, item: Term): Result<Term, String> ->
+    case term of
+        Term::Tuple(items) ->
+            boxed: Heap<Term> = heap_new(item)?,
+            vec:push(items, boxed),
+            Ok(Term::Tuple(items));
+        _ -> Err("expected Term::Tuple")
+    end.
+
+put(term: Term, key: atom, value: Term): Result<Term, String> ->
+    case term of
+        Term::Map(entries) ->
+            boxed: Heap<Term> = heap_new(value)?,
+            map:put(entries, key, boxed),
+            Ok(Term::Map(entries));
+        _ -> Err("expected Term::Map")
+    end.
+
+get(term: Term, key: atom): Result<Option<Term>, String> ->
+    case term of
+        Term::Map(entries) ->
+            case map:get(entries, key) of
+                Some(boxed) ->
+                    decoded: Term = heap_unbox(clone(boxed))?,
+                    Ok(Some(decoded));
+                None -> Ok(None)
+            end;
+        _ -> Err("expected Term::Map")
+    end.
+
+tag(term: Term): atom ->
+    case term of
+        Term::Nil -> 'nil';
+        Term::Bool(_) -> 'bool';
+        Term::Int(_) -> 'int';
+        Term::UInt(_) -> 'uint';
+        Term::Float(_) -> 'float';
+        Term::Atom(_) -> 'atom';
+        Term::Str(_) -> 'str';
+        Term::Bin(_) -> 'bin';
+        Term::List(_) -> 'list';
+        Term::Tuple(_) -> 'tuple';
+        Term::Map(_) -> 'map'
+    end.
+
+is_nil(term: Term): bool ->
+    case term of
+        Term::Nil -> true;
+        _ -> false
+    end.
+
+as_bool(term: Term): Option<bool> ->
+    case term of
+        Term::Bool(v) -> Some(v);
+        _ -> None
+    end.
+
+as_int(term: Term): Option<i64> ->
+    case term of
+        Term::Int(v) -> Some(v);
+        _ -> None
+    end.
+
+as_uint(term: Term): Option<u64> ->
+    case term of
+        Term::UInt(v) -> Some(v);
+        _ -> None
+    end.
+
+as_float(term: Term): Option<f64> ->
+    case term of
+        Term::Float(v) -> Some(v);
+        _ -> None
+    end.
+
+as_atom(term: Term): Option<atom> ->
+    case term of
+        Term::Atom(v) -> Some(v);
+        _ -> None
+    end.
+
+as_str(term: Term): Option<String> ->
+    case term of
+        Term::Str(v) -> Some(v);
+        _ -> None
+    end.
+
+as_bin(term: Term): Option<Binary> ->
+    case term of
+        Term::Bin(v) -> Some(v);
+        _ -> None
+    end.

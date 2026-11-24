@@ -11,6 +11,7 @@
 | `std.list` | `List<T>` | `new`、`cons`、`uncons` |
 | `std.queue` | `Queue<T>` | `new`、`size`、`push`、`pop`，先进先出 |
 | `std.stack` | `Stack<T>` | `new`、`size`、`push`、`pop`，后进先出 |
+| `std_term`（`std.term`） | `Term` | 动态通用值（类 `Any` / Erlang Term）：`nil`/`bool`/`int`/`uint`/`float`/`atom`/`str`/`bin`、`empty_list`/`push`、`empty_tuple`/`tuple_push`、`empty_map`/`put`/`get`、`tag`/`as_*` |
 | `std.set` | `Set<T>` | `new`、`size`、`contains`、`insert`、`remove` |
 | `std.tree` | `Tree<T>` | `new`、`node`、`split`、`size` |
 

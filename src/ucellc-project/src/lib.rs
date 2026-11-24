@@ -32,6 +32,7 @@ fn standard_module(name: &str) -> Option<&'static str> {
         "std.queue" | "std_queue" => include_str!("../../../stdlib/std/queue.cer"),
         "std.set" | "std_set" => include_str!("../../../stdlib/std/set.cer"),
         "std.stack" | "std_stack" => include_str!("../../../stdlib/std/stack.cer"),
+        "std.term" | "std_term" => include_str!("../../../stdlib/std/term.cer"),
         "std.tree" | "std_tree" => include_str!("../../../stdlib/std/tree.cer"),
         _ => return None,
     })
@@ -620,6 +621,11 @@ pub fn load_dynamic(root:&Path,entry:&str)->Result<Program>{load_profile(root,en
 /// Keep the entry's own names so selectors, diagnostics and nominal types
 /// still refer to the declarations in the input file.
 pub fn link_standard_imports(mut program:Program)->Result<Program>{
+ for candidate in discovery::referenced_modules(&program) {
+  if standard_module(&candidate).is_some() && !program.imports.contains(&candidate) {
+   program.imports.push(candidate);
+  }
+ }
  if program.imports.is_empty(){
   type_aliases::expand(&mut program,&mut ucellc_parser::ReplySelectors::new()).map_err(Error)?;
   return Ok(program);
@@ -1142,6 +1148,27 @@ main(): i64 -> ?common:SECRET.
 "#).unwrap();
   let err=load(&root,"main").expect_err("unexported remote macro must fail");
   assert!(err.0.contains("undefined macro ?common:SECRET"), "unexpected error: {}", err.0);
+
+  // Built-in `std_term` dynamic Term/Any module works without explicit `import`.
+  fs::write(root.join("main.cer"), r#"
+module main.
+main(): Result<i64, String> ->
+    cfg = std_term:empty_map(),
+    cfg = std_term:put(cfg, 'port', std_term:int(8080))?,
+    cfg = std_term:put(cfg, 'host', std_term:str("localhost"))?,
+    cfg = std_term:put(cfg, 'debug', std_term:bool(true))?,
+    port_opt = std_term:get(cfg, 'port')?,
+    case port_opt of
+        Some(t) ->
+            case std_term:as_int(t) of
+                Some(p) -> Ok(p);
+                None -> Err("not int")
+            end;
+        None -> Err("missing port")
+    end.
+"#).unwrap();
+  let linked=load_dynamic(&root,"main").expect("std_term project should link cleanly");
+  assert!(linked.items.iter().any(|i| matches!(i, Item::Function(f) if f.name == "main")));
   fs::remove_dir_all(root).unwrap();
  }
 }
