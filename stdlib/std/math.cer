@@ -1,35 +1,38 @@
 module std_math.
 export_all.
 
-abs(x: i64): i64 ->
+abs<T: Integer>(x: T): T ->
     if x < 0 -> -x; _ -> x end.
 
-min(a: i64, b: i64): i64 ->
+abs_f64(x: f64): f64 ->
+    if x < 0.0 -> -x; _ -> x end.
+
+min<T>(a: T, b: T): T ->
     if a <= b -> a; _ -> b end.
 
-max(a: i64, b: i64): i64 ->
+max<T>(a: T, b: T): T ->
     if a >= b -> a; _ -> b end.
 
-clamp(x: i64, lo: i64, hi: i64): i64 ->
+clamp<T>(x: T, lo: T, hi: T): T ->
     if
         x < lo -> lo;
         x > hi -> hi;
         _ -> x
     end.
 
-sign(x: i64): i64 ->
+sign<T: Integer>(x: T): i64 ->
     if
         x > 0 -> 1;
         x < 0 -> -1;
         _ -> 0
     end.
 
-is_even(n: i64): bool -> (n % 2) == 0.
-is_odd(n: i64): bool -> (n % 2) != 0.
+is_even<T: Integer>(n: T): bool -> (n % 2) == 0.
+is_odd<T: Integer>(n: T): bool -> (n % 2) != 0.
 
-pow(base: i64, exp: u64): i64 ->
-    result: i64 = 1,
-    b: i64 = base,
+pow<T: Integer>(base: T, exp: u64): T ->
+    result: T = 1,
+    b: T = base,
     e: u64 = exp,
     while e > 0 begin
         result = if (e % 2) == 1 -> result * b; _ -> result end;
@@ -38,17 +41,17 @@ pow(base: i64, exp: u64): i64 ->
     end,
     result.
 
-gcd(a: i64, b: i64): i64 ->
-    x = abs(a),
-    y = abs(b),
+gcd<T: Integer>(a: T, b: T): T ->
+    x: T = abs(a),
+    y: T = abs(b),
     while y != 0 begin
-        r = x % y;
+        r: T = x % y;
         x = y;
         y = r;
     end,
     x.
 
-lcm(a: i64, b: i64): i64 ->
+lcm<T: Integer>(a: T, b: T): T ->
     if a == 0 orelse b == 0 -> 0;
        _ -> abs((a / gcd(a, b)) * b)
     end.
