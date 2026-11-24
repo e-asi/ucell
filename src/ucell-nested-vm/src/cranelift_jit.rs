@@ -30,6 +30,8 @@ use crate::Fault;
 
 #[path = "cranelift_jit/binary.rs"]
 mod binary;
+#[path = "cranelift_jit/heap_cells.rs"]
+mod heap_cells;
 #[path = "cranelift_jit/lower.rs"]
 mod lower;
 #[path = "cranelift_jit/map.rs"]
@@ -96,6 +98,7 @@ pub(super) struct JitContext {
     pub binaries: Vec<Vec<u8>>,
     pub(in crate::cranelift_jit) vecs: Vec<vec::JitVec>,
     pub(in crate::cranelift_jit) maps: Vec<map::JitMap>,
+    pub(in crate::cranelift_jit) heap_cells: Vec<heap_cells::HeapCell>,
     pub const_texts: *const Vec<String>,
     pub texts: Vec<String>,
     pub output: Vec<u8>,
@@ -602,7 +605,32 @@ pub(super) fn decode_value(shape: &ValueShape, slots: &[u64]) -> Option<(Value, 
     }
 }
 
+fn contains_carrier(shape: &ValueShape) -> bool {
+    match shape {
+        ValueShape::Struct { name, fields } => {
+            name.starts_with("__ucell_heap_")
+                || name.starts_with("__ucell_owned_")
+                || fields.iter().any(|(_, f)| contains_carrier(f))
+        }
+        ValueShape::Option(inner)
+        | ValueShape::Vector(inner)
+        | ValueShape::Array(inner, _)
+        | ValueShape::Slice(inner) => contains_carrier(inner),
+        ValueShape::Result(ok, err) => contains_carrier(ok) || contains_carrier(err),
+        ValueShape::Enum { variants, .. } => variants
+            .iter()
+            .any(|(_, p)| p.as_ref().is_some_and(contains_carrier)),
+        ValueShape::Map(_) => shape
+            .map_parts()
+            .is_ok_and(|(k, v)| contains_carrier(k) || contains_carrier(v)),
+        _ => false,
+    }
+}
+
 fn is_unhandled_intrinsic(name: &str) -> bool {
+    if heap_cells::classify_heap_intrinsic(name).is_some() {
+        return false;
+    }
     ucellc_mir::heap_codec::is_builtin(name)
         || ucellc_parser::value_builtins::ValueBuiltin::from_name(name).is_some()
 }
@@ -613,7 +641,8 @@ fn function_locally_eligible(func: &Function) -> Option<Vec<String>> {
     if func.recoverable
         || !func.captures.is_empty()
         || func.blocks.is_empty()
-        || is_unhandled_intrinsic(&func.name)
+        || ucellc_mir::heap_codec::is_builtin(&func.name)
+        || ucellc_parser::value_builtins::ValueBuiltin::from_name(&func.name).is_some()
     {
         return None;
     }
@@ -862,7 +891,9 @@ fn check_block(func: &Function, block: &BasicBlock, callees: &mut Vec<String>) -
                 if is_unhandled_intrinsic(name) {
                     return None;
                 }
-                callees.push(name.clone());
+                if heap_cells::classify_heap_intrinsic(name).is_none() {
+                    callees.push(name.clone());
+                }
             }
             Op::CallUnit { name, .. } => {
                 if is_unhandled_intrinsic(name) {
@@ -1055,6 +1086,8 @@ impl CompiledProgram {
         builder.symbol("ucell_jit_text_splice", text::jit_text_splice as *const u8);
         builder.symbol("ucell_jit_text_truncate", text::jit_text_truncate as *const u8);
         builder.symbol("ucell_jit_text_query", text::jit_text_query as *const u8);
+        builder.symbol("ucell_jit_heap_pack", heap_cells::jit_heap_pack as *const u8);
+        builder.symbol("ucell_jit_heap_unpack", heap_cells::jit_heap_unpack as *const u8);
         let mut module = JITModule::new(builder);
 
         if eligible.is_empty() {
@@ -1109,6 +1142,13 @@ impl CompiledProgram {
 
         let mut entries = HashMap::with_capacity(trampoline_ids.len());
         for (name, tramp_id, func) in trampoline_ids {
+            // Never publish entries whose ABI parameters or return value carry
+            // invocation-local `Heap<T>` / `Owned<T>` handles (C6/C7/C8 boundary).
+            let exposes_carrier = func.signature.parameters.iter().any(contains_carrier)
+                || func.signature.result.as_ref().is_some_and(contains_carrier);
+            if exposes_carrier {
+                continue;
+            }
             let code_ptr = module.get_finalized_function(tramp_id);
             let trampoline: EntryTrampoline = unsafe { std::mem::transmute(code_ptr) };
             let frame_bytes = func.kinds.len().saturating_mul(size_of::<Value>());
@@ -1223,6 +1263,7 @@ impl CompiledProgram {
             binaries: Vec::new(),
             vecs: Vec::new(),
             maps: Vec::new(),
+            heap_cells: Vec::new(),
             const_texts: &self.const_texts as *const Vec<String>,
             texts: Vec::new(),
             output: Vec::new(),

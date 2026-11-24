@@ -680,3 +680,64 @@ fn print_builtins_and_entry_collection_codecs_match_mir() {
     assert_eq!(over.error, Some(Error::OutputExceeded));
     assert_eq!(over.output, b"hi:");
 }
+
+#[test]
+fn heap_and_owned_recursion_match_mir_without_exposing_carriers() {
+    let program = build_program(
+        r#"
+        struct Node { value: u64, next: Heap<Chain> }
+        enum Chain { End, Link(Node) }
+        fn chain_build(n: u64) -> Result<Chain, String> {
+            if n == 0 -> begin return Ok(Chain::End); end end
+            tail: Chain = chain_build(n - 1)?;
+            saved: Heap<Chain> = heap_new(tail)?;
+            return Ok(Chain::Link(Node { value: n * 3, next: saved }));
+        }
+        fn chain_sum(c: Chain) -> Result<u64, String> {
+            case c of
+                Chain::End -> Ok(0);
+                Chain::Link(node) -> begin
+                    tail: Chain = heap_unbox(node.next)?;
+                    rest: u64 = chain_sum(tail)?;
+                    return Ok(node.value + rest);
+                end
+            end
+        }
+        fn run_heap(n: u64) -> u64 {
+            c = case chain_build(n) of Ok(v) -> v; Err(_) -> Chain::End end;
+            return case chain_sum(c) of Ok(s) -> s; Err(_) -> 0 end;
+        }
+
+        struct ONode { value: u64, next: Owned<OChain> }
+        enum OChain { End, Link(ONode) }
+        fn ochain_build(n: u64) -> Result<OChain, String> {
+            if n == 0 -> begin return Ok(OChain::End); end end
+            tail: OChain = ochain_build(n - 1)?;
+            saved: Owned<OChain> = own_new(tail)?;
+            return Ok(OChain::Link(ONode { value: n * 5, next: saved }));
+        }
+        fn ochain_sum(c: OChain) -> Result<u64, String> {
+            case c of
+                OChain::End -> Ok(0);
+                OChain::Link(node) -> begin
+                    tail: OChain = own_unbox(node.next)?;
+                    rest: u64 = ochain_sum(tail)?;
+                    return Ok(node.value + rest);
+                end
+            end
+        }
+        fn run_owned(n: u64) -> u64 {
+            c = case ochain_build(n) of Ok(v) -> v; Err(_) -> OChain::End end;
+            return case ochain_sum(c) of Ok(s) -> s; Err(_) -> 0 end;
+        }
+        "#,
+    );
+    // Carrier-exposing helpers must NOT be published as external JIT entries (C6/C7/C8).
+    assert!(!program.supports_cranelift_jit("chain_build"));
+    assert!(!program.supports_cranelift_jit("chain_sum"));
+    assert!(!program.supports_cranelift_jit("ochain_build"));
+    assert!(!program.supports_cranelift_jit("ochain_sum"));
+    // Closed scalar entries calling those helpers run on Cranelift JIT and match MIR.
+    assert_matches_mir(&program, "run_heap", &[Value::U64(32)]);
+    assert_matches_mir(&program, "run_owned", &[Value::U64(32)]);
+}

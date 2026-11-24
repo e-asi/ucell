@@ -13,10 +13,11 @@ use cranelift_module::{FuncId, Linkage, Module};
 use ucellc_mir::nested::{Block as MirBlock, Exit, Function, Op, Reg};
 use ucellc_mir::vector_liveness::VectorPlan;
 
+use super::heap_cells::{classify_heap_intrinsic, HeapIntrinsic};
 use super::ops::{lower_op, pack_slot_to_i64, unpack_slot_from_i64};
 use super::{
     print_builtin_kind, ShapeLayout, FAULT_DEPTH, FAULT_TRAP, OFF_ARG_SLOTS, OFF_DEPTH, OFF_FAULT,
-    OFF_MAX_DEPTH, OFF_PEAK_DEPTH, OFF_RET_SLOTS, OFF_SLICE_FUEL,
+    OFF_MAX_DEPTH, OFF_PEAK_DEPTH, OFF_RET_SLOTS, OFF_SLICE_FUEL, OFF_VEC_TMP,
 };
 
 pub(super) struct RuntimeHelperIds {
@@ -74,6 +75,8 @@ pub(super) struct RuntimeHelperIds {
     pub text_splice: FuncId,
     pub text_truncate: FuncId,
     pub text_query: FuncId,
+    pub heap_pack: FuncId,
+    pub heap_unpack: FuncId,
 }
 
 pub(super) struct RuntimeHelperRefs {
@@ -131,6 +134,8 @@ pub(super) struct RuntimeHelperRefs {
     pub text_splice: FuncRef,
     pub text_truncate: FuncRef,
     pub text_query: FuncRef,
+    pub heap_pack: FuncRef,
+    pub heap_unpack: FuncRef,
 }
 
 impl RuntimeHelperIds {
@@ -406,6 +411,18 @@ impl RuntimeHelperIds {
                 &[ptr_ty, types::I64, types::I64, types::I8],
                 &[types::I8],
             )?,
+            heap_pack: decl(
+                module,
+                "ucell_jit_heap_pack",
+                &[ptr_ty, types::I8, types::I8],
+                &[types::I64],
+            )?,
+            heap_unpack: decl(
+                module,
+                "ucell_jit_heap_unpack",
+                &[ptr_ty, types::I64, types::I8],
+                &[types::I8],
+            )?,
         })
     }
 
@@ -465,6 +482,8 @@ impl RuntimeHelperIds {
             text_splice: module.declare_func_in_func(self.text_splice, func),
             text_truncate: module.declare_func_in_func(self.text_truncate, func),
             text_query: module.declare_func_in_func(self.text_query, func),
+            heap_pack: module.declare_func_in_func(self.heap_pack, func),
+            heap_unpack: module.declare_func_in_func(self.heap_unpack, func),
         }
     }
 }
@@ -576,7 +595,7 @@ pub(super) fn compile_function(
     for block in &func.blocks {
         for op in &block.operations {
             if let Op::Call { name, .. } | Op::CallUnit { name, .. } = op {
-                if print_builtin_kind(name).is_some() {
+                if print_builtin_kind(name).is_some() || classify_heap_intrinsic(name).is_some() {
                     continue;
                 }
                 if !callee_refs.contains_key(name) {
@@ -732,6 +751,79 @@ pub(super) fn compile_function(
             match op {
                 Op::Phi { .. } => {}
                 Op::Call { dest, name, args } => {
+                    if let Some(kind) = classify_heap_intrinsic(name) {
+                        let dest_layout = ShapeLayout::of(&func.kinds[dest.0])
+                            .ok_or("unsupported heap intrinsic dest shape")?;
+                        match kind {
+                            HeapIntrinsic::HeapPack | HeapIntrinsic::OwnedPack => {
+                                let arg_reg = args[0];
+                                let arg_layout = ShapeLayout::of(&func.kinds[arg_reg.0])
+                                    .ok_or("unsupported heap pack arg shape")?;
+                                for (i, (&v, &ty)) in
+                                    regs[arg_reg.0].iter().zip(arg_layout.slots.iter()).enumerate()
+                                {
+                                    let packed = pack_slot_to_i64(&mut builder, v, ty);
+                                    builder.ins().store(
+                                        MemFlags::trusted(),
+                                        packed,
+                                        ctx_ptr,
+                                        OFF_VEC_TMP + (i as i32) * 8,
+                                    );
+                                }
+                                let n_slots = builder
+                                    .ins()
+                                    .iconst(types::I8, arg_layout.slots.len() as i64);
+                                let owned_flag = builder.ins().iconst(
+                                    types::I8,
+                                    i64::from(kind == HeapIntrinsic::OwnedPack),
+                                );
+                                let call = builder
+                                    .ins()
+                                    .call(helpers.heap_pack, &[ctx_ptr, n_slots, owned_flag]);
+                                let handle = builder.inst_results(call)[0];
+                                let fault = builder
+                                    .ins()
+                                    .load(types::I32, MemFlags::trusted(), ctx_ptr, OFF_FAULT);
+                                let has_fault = builder.ins().icmp_imm(IntCC::NotEqual, fault, 0);
+                                let cont = builder.create_block();
+                                let fcode = builder.ins().ireduce(types::I8, fault);
+                                builder.ins().brif(has_fault, fault_block, &[fcode], cont, &[]);
+                                builder.switch_to_block(cont);
+                                let mut res_vals = Vec::with_capacity(dest_layout.slots.len());
+                                res_vals.push(builder.ins().iconst(types::I8, 0));
+                                res_vals.push(handle);
+                                while res_vals.len() < dest_layout.slots.len() {
+                                    res_vals.push(builder.ins().iconst(types::I64, 0));
+                                }
+                                regs[dest.0] = res_vals;
+                            }
+                            HeapIntrinsic::HeapUnpack | HeapIntrinsic::OwnedUnpack => {
+                                let handle = regs[args[0].0][0];
+                                let owned_flag = builder.ins().iconst(
+                                    types::I8,
+                                    i64::from(kind == HeapIntrinsic::OwnedUnpack),
+                                );
+                                let call = builder
+                                    .ins()
+                                    .call(helpers.heap_unpack, &[ctx_ptr, handle, owned_flag]);
+                                let tag = builder.inst_results(call)[0];
+                                let payload_slots = dest_layout.slots.len().saturating_sub(1);
+                                let mut res_vals = Vec::with_capacity(dest_layout.slots.len());
+                                res_vals.push(tag);
+                                for i in 0..payload_slots {
+                                    let raw = builder.ins().load(
+                                        types::I64,
+                                        MemFlags::trusted(),
+                                        ctx_ptr,
+                                        OFF_VEC_TMP + (i as i32) * 8,
+                                    );
+                                    res_vals.push(raw);
+                                }
+                                regs[dest.0] = res_vals;
+                            }
+                        }
+                        continue;
+                    }
                     let callee = callee_refs[name];
                     let mut cargs = vec![ctx_ptr];
                     for a in args {
