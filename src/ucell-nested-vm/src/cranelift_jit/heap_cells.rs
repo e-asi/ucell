@@ -66,6 +66,7 @@ pub(super) extern "C" fn jit_heap_unpack(
     ctx: *mut JitContext,
     handle: u64,
     expect_owned: u8,
+    clone_shape_id: u32,
 ) -> u8 {
     let ctx = unsafe { &mut *ctx };
     let Some(cell) = ctx.heap_cells.get_mut(handle as usize) else {
@@ -80,10 +81,14 @@ pub(super) extern "C" fn jit_heap_unpack(
         ctx.vec_tmp[0] = err_id;
         return 1;
     }
-    if cell.owned {
+    let is_owned = cell.owned;
+    if is_owned {
         cell.taken = true;
     }
     let slots = cell.slots;
     ctx.vec_tmp = slots;
+    if !is_owned && clone_shape_id != u32::MAX {
+        super::jit_deep_clone(ctx as *mut JitContext, clone_shape_id);
+    }
     0
 }

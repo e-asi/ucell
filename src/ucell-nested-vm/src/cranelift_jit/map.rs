@@ -1,34 +1,130 @@
 //! Managed `Map<K, V>` arena runtime helpers for Tier 1 Cranelift JIT.
 //!
-//! Uses a fast unboxed `HashMap<u64, u64>` path for 1-slot scalar keys/values
-//! (e.g. `Map<u64, u64>`, `Map<i64, u64>`, `Map<atom, i64>`) and a general
-//! flattened-slot `HashMap<Vec<u64>, Vec<u64>>` for multi-slot keys/values.
+//! Preserves insertion order (matching the VM `OrderedMap` semantics) while
+//! keeping O(1) amortized lookup, insertion, and removal via an index `HashMap`
+//! alongside a dense entry vector.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::hash::Hash;
 
 use super::{JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY};
+
+#[derive(Clone)]
+pub(super) struct OrderedTable<K, V> {
+    pub entries: Vec<Option<(K, V)>>,
+    pub index: HashMap<K, usize>,
+}
+
+impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
+    pub(super) fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+
+    pub(super) fn with_capacity(cap: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(cap),
+            index: HashMap::with_capacity(cap),
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        self.entries.capacity().max(self.index.capacity())
+    }
+
+    pub(super) fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.index.contains_key(key)
+    }
+
+    pub(super) fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let &pos = self.index.get(key)?;
+        self.entries.get(pos)?.as_ref().map(|(_, v)| v)
+    }
+
+    pub(super) fn insert(&mut self, key: K, val: V) {
+        if let Some(&pos) = self.index.get(&key) {
+            if let Some(slot) = self.entries.get_mut(pos).and_then(Option::as_mut) {
+                slot.1 = val;
+                return;
+            }
+        }
+        let pos = self.entries.len();
+        self.index.insert(key.clone(), pos);
+        self.entries.push(Some((key, val)));
+    }
+
+    pub(super) fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let pos = self.index.remove(key)?;
+        let (_, val) = self.entries.get_mut(pos)?.take()?;
+        if self.entries.len() > 64 && self.index.len() * 2 < self.entries.len() {
+            self.compact();
+        }
+        Some(val)
+    }
+
+    fn compact(&mut self) {
+        let mut compacted = Vec::with_capacity(self.index.len());
+        self.index.clear();
+        for entry in self.entries.drain(..).flatten() {
+            let pos = compacted.len();
+            self.index.insert(entry.0.clone(), pos);
+            compacted.push(Some(entry));
+        }
+        self.entries = compacted;
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &(K, V)> {
+        self.entries.iter().flatten()
+    }
+}
+
+impl<K: PartialEq, V: PartialEq> PartialEq for OrderedTable<K, V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.index.len() == other.index.len()
+            && self.entries.iter().flatten().eq(other.entries.iter().flatten())
+    }
+}
 
 pub(super) enum JitMap {
     Scalar {
         max_len: usize,
-        entries: HashMap<u64, u64>,
+        entries: OrderedTable<u64, u64>,
     },
     Multi {
         key_slots: usize,
         val_slots: usize,
         max_len: usize,
-        entries: HashMap<Vec<u64>, Vec<u64>>,
+        entries: OrderedTable<Vec<u64>, Vec<u64>>,
     },
 }
 
 impl JitMap {
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         match self {
             Self::Scalar { entries, .. } => entries.len(),
             Self::Multi { entries, .. } => entries.len(),
         }
     }
-    fn clone_map(&self) -> Self {
+    pub(super) fn clone_map(&self) -> Self {
         match self {
             Self::Scalar { max_len, entries } => Self::Scalar {
                 max_len: *max_len,
@@ -42,17 +138,17 @@ impl JitMap {
             },
         }
     }
-    fn estimated_bytes(&self) -> usize {
+    pub(super) fn estimated_bytes(&self) -> usize {
         match self {
-            Self::Scalar { entries, .. } => entries.capacity().saturating_mul(24),
+            Self::Scalar { entries, .. } => entries.capacity().saturating_mul(32),
             Self::Multi { key_slots, val_slots, entries, .. } => {
-                entries.capacity().saturating_mul((key_slots + val_slots + 2) * 8)
+                entries.capacity().saturating_mul((key_slots + val_slots + 4) * 8)
             }
         }
     }
 }
 
-fn check_mem(ctx: &mut JitContext, extra_bytes: usize) -> bool {
+pub(super) fn check_mem(ctx: &mut JitContext, extra_bytes: usize) -> bool {
     let next = ctx.heap_bytes.saturating_add(extra_bytes);
     if next > ctx.max_memory_bytes {
         ctx.fault = FAULT_MEMORY;
@@ -73,14 +169,14 @@ pub(super) extern "C" fn jit_map_new(
     let map = if key_slots == 1 && val_slots == 1 {
         JitMap::Scalar {
             max_len: max_len as usize,
-            entries: HashMap::new(),
+            entries: OrderedTable::new(),
         }
     } else {
         JitMap::Multi {
             key_slots: key_slots as usize,
             val_slots: val_slots as usize,
             max_len: max_len as usize,
-            entries: HashMap::new(),
+            entries: OrderedTable::new(),
         }
     };
     ctx.maps.push(map);

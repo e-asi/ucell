@@ -4,7 +4,11 @@ export_all.
 
 /// 返回整数的绝对值。
 abs<T: Integer>(x: T): T ->
-    if x < 0 -> -x; _ -> x end.
+    if x < 0 -> 0 - x; _ -> x end.
+
+/// 返回 `f32` 浮点数的绝对值。
+abs_f32(x: f32): f32 ->
+    if x < 0.0 -> -x; _ -> x end.
 
 /// 返回 `f64` 浮点数的绝对值。
 abs_f64(x: f64): f64 ->

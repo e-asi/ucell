@@ -1217,4 +1217,61 @@ main(): Result<i64, String> ->
   assert!(linked.items.iter().any(|i| matches!(i, Item::Function(f) if f.name == "main")));
   fs::remove_dir_all(root).unwrap();
  }
+
+ #[test]
+ fn std_math_all_integer_widths_and_f32_abs_link_cleanly(){
+  let root=std::env::temp_dir().join(format!("ucell_std_math_{}",std::process::id()));
+  let _=fs::remove_dir_all(&root);
+  fs::create_dir_all(&root).unwrap();
+  fs::write(root.join("main.cer"), r#"
+module main.
+main(): bool ->
+    a_i8: i8 = std_math:abs(-5),
+    g_i8: i8 = std_math:gcd(-12, 8),
+    l_i8: i8 = std_math:lcm(4, 6),
+    a_i16: i16 = std_math:abs(-5),
+    g_i16: i16 = std_math:gcd(-12, 8),
+    l_i16: i16 = std_math:lcm(4, 6),
+    a_i32: i32 = std_math:abs(-5),
+    g_i32: i32 = std_math:gcd(-12, 8),
+    l_i32: i32 = std_math:lcm(4, 6),
+    a_i64: i64 = std_math:abs(-5),
+    g_i64: i64 = std_math:gcd(-12, 8),
+    l_i64: i64 = std_math:lcm(4, 6),
+    a_i128: i128 = std_math:abs(-5),
+    g_i128: i128 = std_math:gcd(-12, 8),
+    l_i128: i128 = std_math:lcm(4, 6),
+    a_u8: u8 = std_math:abs(5),
+    g_u8: u8 = std_math:gcd(12, 8),
+    l_u8: u8 = std_math:lcm(4, 6),
+    a_u16: u16 = std_math:abs(5),
+    g_u16: u16 = std_math:gcd(12, 8),
+    l_u16: u16 = std_math:lcm(4, 6),
+    a_u32: u32 = std_math:abs(5),
+    g_u32: u32 = std_math:gcd(12, 8),
+    l_u32: u32 = std_math:lcm(4, 6),
+    a_u64: u64 = std_math:abs(5),
+    g_u64: u64 = std_math:gcd(12, 8),
+    l_u64: u64 = std_math:lcm(4, 6),
+    a_u128: u128 = std_math:abs(5),
+    g_u128: u128 = std_math:gcd(12, 8),
+    l_u128: u128 = std_math:lcm(4, 6),
+    f32_ok = std_math:abs_f32(-3.5) == 3.5,
+    f64_ok = std_math:abs_f64(-3.5) == 3.5,
+    (a_i8 == 5) andalso (g_i8 == 4) andalso (l_i8 == 12)
+    andalso (a_i16 == 5) andalso (g_i16 == 4) andalso (l_i16 == 12)
+    andalso (a_i32 == 5) andalso (g_i32 == 4) andalso (l_i32 == 12)
+    andalso (a_i64 == 5) andalso (g_i64 == 4) andalso (l_i64 == 12)
+    andalso (a_i128 == 5) andalso (g_i128 == 4) andalso (l_i128 == 12)
+    andalso (a_u8 == 5) andalso (g_u8 == 4) andalso (l_u8 == 12)
+    andalso (a_u16 == 5) andalso (g_u16 == 4) andalso (l_u16 == 12)
+    andalso (a_u32 == 5) andalso (g_u32 == 4) andalso (l_u32 == 12)
+    andalso (a_u64 == 5) andalso (g_u64 == 4) andalso (l_u64 == 12)
+    andalso (a_u128 == 5) andalso (g_u128 == 4) andalso (l_u128 == 12)
+    andalso f32_ok andalso f64_ok.
+"#).unwrap();
+  let linked=load_dynamic(&root,"main").expect("std_math all widths should link and typecheck");
+  assert!(linked.items.iter().any(|i| matches!(i, Item::Function(f) if f.name == "main")));
+  fs::remove_dir_all(root).unwrap();
+ }
 }

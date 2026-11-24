@@ -12,13 +12,15 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Linkage, Module};
 use ucellc_mir::nested::{Block as MirBlock, Exit, Function, Op, Reg};
+use ucellc_mir::sum_layout::ValueShape;
 use ucellc_mir::vector_liveness::VectorPlan;
 
 use super::heap_cells::{classify_heap_intrinsic, HeapIntrinsic};
 use super::ops::{lower_op, pack_slot_to_i64, unpack_slot_from_i64};
 use super::{
-    print_builtin_kind, ShapeLayout, FAULT_DEPTH, FAULT_TRAP, OFF_ARG_SLOTS, OFF_FAULT,
-    OFF_MAX_DEPTH, OFF_PEAK_DEPTH, OFF_RET_SLOTS, OFF_SLICE_FUEL, OFF_VEC_TMP,
+    intern_clone_shape, needs_deep_clone, print_builtin_kind, ShapeLayout, FAULT_DEPTH,
+    FAULT_TRAP, OFF_ARG_SLOTS, OFF_FAULT, OFF_MAX_DEPTH, OFF_PEAK_DEPTH, OFF_RET_SLOTS,
+    OFF_SLICE_FUEL, OFF_VEC_TMP,
 };
 
 pub(super) struct RuntimeHelperIds {
@@ -78,6 +80,7 @@ pub(super) struct RuntimeHelperIds {
     pub text_query: FuncId,
     pub heap_pack: FuncId,
     pub heap_unpack: FuncId,
+    pub deep_clone: FuncId,
 }
 
 #[allow(dead_code)]
@@ -138,6 +141,7 @@ pub(super) struct RuntimeHelperRefs {
     pub text_query: FuncRef,
     pub heap_pack: FuncRef,
     pub heap_unpack: FuncRef,
+    pub deep_clone: FuncRef,
 }
 
 impl RuntimeHelperIds {
@@ -422,8 +426,14 @@ impl RuntimeHelperIds {
             heap_unpack: decl(
                 module,
                 "ucell_jit_heap_unpack",
-                &[ptr_ty, types::I64, types::I8],
+                &[ptr_ty, types::I64, types::I8, types::I32],
                 &[types::I8],
+            )?,
+            deep_clone: decl(
+                module,
+                "ucell_jit_deep_clone",
+                &[ptr_ty, types::I32],
+                &[],
             )?,
         })
     }
@@ -486,6 +496,7 @@ impl RuntimeHelperIds {
             text_query: module.declare_func_in_func(self.text_query, func),
             heap_pack: module.declare_func_in_func(self.heap_pack, func),
             heap_unpack: module.declare_func_in_func(self.heap_unpack, func),
+            deep_clone: module.declare_func_in_func(self.deep_clone, func),
         }
     }
 }
@@ -604,6 +615,7 @@ pub(super) fn compile_function(
     internal_ids: &HashMap<String, FuncId>,
     helper_ids: &RuntimeHelperIds,
     const_texts: &mut Vec<String>,
+    clone_shapes: &mut Vec<ValueShape>,
 ) -> Result<(), String> {
     module.clear_context(ctx);
     ctx.func.signature = internal_signature(module, func)?;
@@ -827,10 +839,41 @@ pub(super) fn compile_function(
                                     types::I8,
                                     i64::from(kind == HeapIntrinsic::OwnedUnpack),
                                 );
-                                let call = builder
-                                    .ins()
-                                    .call(helpers.heap_unpack, &[ctx_ptr, handle, owned_flag]);
+                                let clone_id = if kind == HeapIntrinsic::HeapUnpack {
+                                    match &func.kinds[dest.0] {
+                                        ValueShape::Result(ok, _) if needs_deep_clone(ok) => {
+                                            intern_clone_shape(clone_shapes, ok)
+                                        }
+                                        _ => u32::MAX,
+                                    }
+                                } else {
+                                    u32::MAX
+                                };
+                                let clone_id_val =
+                                    builder.ins().iconst(types::I32, i64::from(clone_id));
+                                let call = builder.ins().call(
+                                    helpers.heap_unpack,
+                                    &[ctx_ptr, handle, owned_flag, clone_id_val],
+                                );
                                 let tag = builder.inst_results(call)[0];
+                                let fault = builder.ins().load(
+                                    types::I32,
+                                    MemFlags::trusted(),
+                                    ctx_ptr,
+                                    OFF_FAULT,
+                                );
+                                let has_fault =
+                                    builder.ins().icmp_imm(IntCC::NotEqual, fault, 0);
+                                let cont = builder.create_block();
+                                let fcode = builder.ins().ireduce(types::I8, fault);
+                                builder.ins().brif(
+                                    has_fault,
+                                    fault_block,
+                                    &[fcode],
+                                    cont,
+                                    &[],
+                                );
+                                builder.switch_to_block(cont);
                                 let payload_slots = dest_layout.slots.len().saturating_sub(1);
                                 let mut res_vals = Vec::with_capacity(dest_layout.slots.len());
                                 res_vals.push(tag);
@@ -930,6 +973,7 @@ pub(super) fn compile_function(
                         &helpers,
                         moved,
                         const_texts,
+                        clone_shapes,
                     )?;
                 }
             }

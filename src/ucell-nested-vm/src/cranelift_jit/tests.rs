@@ -999,6 +999,184 @@ fn containers_holding_term_hit_cranelift_jit_and_match_mir() {
 }
 
 #[test]
+fn composite_and_nested_clone_isolation_matches_mir() {
+    let program = build_program(
+        r#"
+        struct Queue { inbox: Vec<u64>, outbox: Vec<u64> }
+        enum Term {
+            Nil,
+            Int(i64),
+            Map(Map<atom, Heap<Term>>)
+        }
+
+        queue_clone_isolation(): {u64, u64} ->
+            inb: Vec<u64> = vec_new(),
+            vec_push(inb, 10),
+            outb: Vec<u64> = vec_new(),
+            q1 = Queue { inbox: inb, outbox: outb },
+            q2 = clone(q1),
+            in2 = q2.inbox,
+            vec_push(in2, 20),
+            q2_updated = Queue { inbox: in2, outbox: q2.outbox },
+            {len(q1.inbox), len(q2_updated.inbox)}.
+
+        term_map_clone_isolation(): Result<{i64, i64}, String> ->
+            m: Map<atom, Heap<Term>> = map_new(),
+            v9: Heap<Term> = heap_new(Term::Int(9))?,
+            map_put(m, 'k', v9),
+            t1 = Term::Map(m),
+            t2 = clone(t1),
+            t2_updated = case t2 of
+                Term::Map(m2) ->
+                    v4: Heap<Term> = heap_new(Term::Int(4))?,
+                    map_put(m2, 'k', v4),
+                    Term::Map(m2);
+                _ -> Term::Nil
+            end,
+            orig = case t1 of
+                Term::Map(m1) ->
+                    case map_get(m1, 'k') of
+                        Some(h) ->
+                            unpacked: Term = heap_unbox(clone(h))?,
+                            case unpacked of Term::Int(x) -> x; _ -> -1 end;
+                        None -> -2
+                    end;
+                _ -> -3
+            end,
+            copy = case t2_updated of
+                Term::Map(m2) ->
+                    case map_get(m2, 'k') of
+                        Some(h) ->
+                            unpacked: Term = heap_unbox(clone(h))?,
+                            case unpacked of Term::Int(x) -> x; _ -> -1 end;
+                        None -> -2
+                    end;
+                _ -> -3
+            end,
+            Ok({orig, copy}).
+
+        nested_vec_clone_isolation(): {u64, u64} ->
+            inner: Vec<u64> = vec_new(),
+            vec_push(inner, 1),
+            outer1: Vec<Vec<u64>> = vec_new(),
+            vec_push(outer1, inner),
+            outer2 = clone(outer1),
+            sub = outer2[0],
+            vec_push(sub, 2),
+            outer2[0] = sub,
+            {len(outer1[0]), len(outer2[0])}.
+
+        heap_unpack_isolation(): Result<{i64, i64}, String> ->
+            m: Map<atom, Heap<Term>> = map_new(),
+            v9: Heap<Term> = heap_new(Term::Int(9))?,
+            map_put(m, 'k', v9),
+            boxed: Heap<Term> = heap_new(Term::Map(m))?,
+            u1: Term = heap_unbox(clone(boxed))?,
+            mutated = case u1 of
+                Term::Map(m1) ->
+                    v4: Heap<Term> = heap_new(Term::Int(4))?,
+                    map_put(m1, 'k', v4),
+                    Term::Map(m1);
+                _ -> Term::Nil
+            end,
+            u2: Term = heap_unbox(boxed)?,
+            first = case mutated of
+                Term::Map(mm) ->
+                    case map_get(mm, 'k') of
+                        Some(h) ->
+                            t: Term = heap_unbox(clone(h))?,
+                            case t of Term::Int(x) -> x; _ -> -1 end;
+                        None -> -2
+                    end;
+                _ -> -3
+            end,
+            second = case u2 of
+                Term::Map(mm) ->
+                    case map_get(mm, 'k') of
+                        Some(h) ->
+                            t: Term = heap_unbox(clone(h))?,
+                            case t of Term::Int(x) -> x; _ -> -1 end;
+                        None -> -2
+                    end;
+                _ -> -3
+            end,
+            Ok({first, second}).
+        "#,
+    );
+    assert_matches_mir(&program, "queue_clone_isolation", &[]);
+    assert_matches_mir(&program, "term_map_clone_isolation", &[]);
+    assert_matches_mir(&program, "nested_vec_clone_isolation", &[]);
+    assert_matches_mir(&program, "heap_unpack_isolation", &[]);
+}
+
+#[test]
+fn map_insertion_order_preserved_across_jit_boundary() {
+    let program = build_program(
+        r#"
+        struct Pair { a: u64, b: u64 }
+
+        scalar_map_order(): Map<u64, u64> ->
+            m: Map<u64, u64> = map:new(),
+            map:put(m, 8, 80),
+            map:put(m, 5, 50),
+            map:put(m, 4, 40),
+            map:put(m, 2, 20),
+            m.
+
+        scalar_map_update_and_remove(): Map<u64, u64> ->
+            m: Map<u64, u64> = map:new(),
+            map:put(m, 8, 80),
+            map:put(m, 5, 50),
+            map:put(m, 4, 40),
+            map:put(m, 2, 20),
+            map:put(m, 5, 55),
+            _ = map:remove(m, 4),
+            map:put(m, 9, 90),
+            m.
+
+        multi_map_order(): Map<u64, Pair> ->
+            m: Map<u64, Pair> = map:new(),
+            map:put(m, 8, Pair { a: 8, b: 80 }),
+            map:put(m, 5, Pair { a: 5, b: 50 }),
+            map:put(m, 4, Pair { a: 4, b: 40 }),
+            map:put(m, 2, Pair { a: 2, b: 20 }),
+            m.
+        "#,
+    );
+    assert_matches_mir(&program, "scalar_map_order", &[]);
+    assert_matches_mir(&program, "scalar_map_update_and_remove", &[]);
+    assert_matches_mir(&program, "multi_map_order", &[]);
+}
+
+#[test]
+fn vec_logical_capacity_matches_mir() {
+    let program = build_program(
+        r#"
+        struct Pair { a: u64, b: u64 }
+
+        reserved_clone_cap(): {u64, u64} ->
+            v: Vec<u64> = vec_new(),
+            vec_reserve(v, 32),
+            vec_push(v, 7),
+            v2 = clone(v),
+            {vec_capacity(v), vec_capacity(v2)}.
+
+        multi_slot_first_push_cap(): {u64, u64, u64} ->
+            v: Vec<Pair> = vec_new(),
+            vec_push(v, Pair { a: 1, b: 2 }),
+            c1 = vec_capacity(v),
+            vec_clear(v),
+            c2 = vec_capacity(v),
+            vec_reserve(v, 10),
+            c3 = vec_capacity(v),
+            {c1, c2, c3}.
+        "#,
+    );
+    assert_matches_mir(&program, "reserved_clone_cap", &[]);
+    assert_matches_mir(&program, "multi_slot_first_push_cap", &[]);
+}
+
+#[test]
 #[ignore]
 fn bench_std_term_vs_typed_map() {
     use std::time::Instant;
