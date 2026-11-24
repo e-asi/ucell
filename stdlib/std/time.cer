@@ -1,0 +1,5 @@
+module std_time.
+export_all.
+
+sleep_ms(ms: u64): void -> std::time::sleep_ms(ms).
+monotonic_ms(): u64 -> std::time::monotonic_ms().

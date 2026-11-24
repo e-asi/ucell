@@ -1,0 +1,54 @@
+module std_math.
+export_all.
+
+abs(x: i64): i64 ->
+    if x < 0 -> -x; _ -> x end.
+
+min(a: i64, b: i64): i64 ->
+    if a <= b -> a; _ -> b end.
+
+max(a: i64, b: i64): i64 ->
+    if a >= b -> a; _ -> b end.
+
+clamp(x: i64, lo: i64, hi: i64): i64 ->
+    if
+        x < lo -> lo;
+        x > hi -> hi;
+        _ -> x
+    end.
+
+sign(x: i64): i64 ->
+    if
+        x > 0 -> 1;
+        x < 0 -> -1;
+        _ -> 0
+    end.
+
+is_even(n: i64): bool -> (n % 2) == 0.
+is_odd(n: i64): bool -> (n % 2) != 0.
+
+pow(base: i64, exp: u64): i64 ->
+    result: i64 = 1,
+    b: i64 = base,
+    e: u64 = exp,
+    while e > 0 begin
+        result = if (e % 2) == 1 -> result * b; _ -> result end;
+        e = e / 2;
+        b = if e > 0 -> b * b; _ -> b end;
+    end,
+    result.
+
+gcd(a: i64, b: i64): i64 ->
+    x = abs(a),
+    y = abs(b),
+    while y != 0 begin
+        r = x % y;
+        x = y;
+        y = r;
+    end,
+    x.
+
+lcm(a: i64, b: i64): i64 ->
+    if a == 0 orelse b == 0 -> 0;
+       _ -> abs((a / gcd(a, b)) * b)
+    end.

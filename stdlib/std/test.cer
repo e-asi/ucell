@@ -1,0 +1,20 @@
+module std_test.
+export_all.
+
+assert_true(cond: bool, msg: String): Result<bool, String> ->
+    if cond -> Ok(true); _ -> Err(msg) end.
+
+assert_false(cond: bool, msg: String): Result<bool, String> ->
+    if not cond -> Ok(true); _ -> Err(msg) end.
+
+assert_eq_i64(actual: i64, expected: i64, msg: String): Result<bool, String> ->
+    if actual == expected -> Ok(true); _ -> Err(msg) end.
+
+assert_eq_u64(actual: u64, expected: u64, msg: String): Result<bool, String> ->
+    if actual == expected -> Ok(true); _ -> Err(msg) end.
+
+assert_eq_bool(actual: bool, expected: bool, msg: String): Result<bool, String> ->
+    if actual == expected -> Ok(true); _ -> Err(msg) end.
+
+assert_eq_str(actual: String, expected: String, msg: String): Result<bool, String> ->
+    if str:eq(actual, expected) -> Ok(true); _ -> Err(msg) end.

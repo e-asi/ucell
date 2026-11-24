@@ -1,0 +1,7 @@
+module std_hex.
+export_all.
+
+encode(bytes: Binary): String -> std::binary::hex_encode(bytes).
+decode(text: String): Result<Binary, String> -> std::binary::hex_decode(text).
+concat(a: Binary, b: Binary): Result<Binary, String> -> std::binary::concat(a, b).
+concat_parts(parts: Vec<Binary>): Result<Binary, String> -> std::binary::concat_parts(parts).

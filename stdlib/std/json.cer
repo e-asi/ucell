@@ -1,0 +1,22 @@
+module std_json.
+export_all.
+
+parse(text: String): Result<Json, String> -> std::json::parse(text).
+stringify(value: Json): String -> std::json::stringify(value).
+
+null(): Json -> std::json::null().
+bool(value: bool): Json -> std::json::boolean(value).
+int(value: i64): Json -> std::json::integer(value).
+uint(value: u64): Json -> std::json::unsigned(value).
+str(value: String): Json -> std::json::string(value).
+array(items: Vec<Json>): Json -> std::json::array(items).
+object(entries: Map<String, Json>): Json -> std::json::object(entries).
+
+get(obj: Json, key: String): Option<Json> -> std::json::get(obj, key).
+at(arr: Json, index: u64): Option<Json> -> std::json::at(arr, index).
+as_str(value: Json): Option<String> -> std::json::as_string(value).
+as_i64(value: Json): Option<i64> -> std::json::as_i64(value).
+as_u64(value: Json): Option<u64> -> std::json::as_u64(value).
+as_bool(value: Json): Option<bool> -> std::json::as_bool(value).
+is_null(value: Json): bool -> std::json::is_null(value).
+size(value: Json): Option<u64> -> std::json::len(value).

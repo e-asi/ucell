@@ -1,0 +1,26 @@
+module std_option.
+export_all.
+
+is_some<T>(opt: Option<T>): bool ->
+    case opt of
+        Some(_) -> true;
+        None -> false
+    end.
+
+is_none<T>(opt: Option<T>): bool ->
+    case opt of
+        Some(_) -> false;
+        None -> true
+    end.
+
+unwrap_or<T>(opt: Option<T>, fallback: T): T ->
+    case opt of
+        Some(v) -> v;
+        None -> fallback
+    end.
+
+or_else<T>(primary: Option<T>, fallback: Option<T>): Option<T> ->
+    case primary of
+        Some(v) -> Some(v);
+        None -> fallback
+    end.

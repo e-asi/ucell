@@ -1,0 +1,7 @@
+module std_fs.
+export_all.
+
+read(path: String): Result<Binary, String> -> std::fs::read(path).
+read_text(path: String): Result<String, String> -> std::fs::read_text(path).
+write(path: String, data: Binary): Result<u64, String> -> std::fs::write(path, data).
+write_text(path: String, text: String): Result<u64, String> -> std::fs::write_text(path, text).

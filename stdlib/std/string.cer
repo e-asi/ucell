@@ -1,0 +1,35 @@
+module std_string.
+export_all.
+
+length(s: String): u64 -> str:len(s).
+is_empty(s: String): bool -> str:is_empty(s).
+eq(a: String, b: String): bool -> str:eq(a, b).
+concat(a: String, b: String): String -> str:concat(a, b).
+contains(s: String, sub: String): bool -> str:contains(s, sub).
+starts_with(s: String, prefix: String): bool -> str:starts_with(s, prefix).
+ends_with(s: String, suffix: String): bool -> str:ends_with(s, suffix).
+find(s: String, sub: String): Option<u64> -> str:find(s, sub).
+slice(s: String, start: u64, stop: u64): String -> str:slice(s, start, stop).
+
+repeat(s: String, count: u64): String ->
+    out = "",
+    i: u64 = 0,
+    while i < count begin
+        out = str:concat(out, clone(s));
+        i += 1;
+    end,
+    out.
+
+join(parts: Vec<String>, sep: String): String ->
+    n = len(parts),
+    out = "",
+    i: u64 = 0,
+    while i < n begin
+        out = if i > 0 -> str:concat(out, clone(sep)); _ -> out end;
+        out = str:concat(out, clone(parts[i]));
+        i += 1;
+    end,
+    out.
+
+to_bytes(s: String): Binary -> std::text::encode_utf8(s).
+from_bytes(bytes: Binary): Result<String, String> -> std::text::decode_utf8(bytes).

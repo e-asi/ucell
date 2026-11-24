@@ -6,14 +6,24 @@
 
 | 模块 | 类型 | 公共操作 |
 | --- | --- | --- |
-| `std.bigint` | `BigInt` | `from_u64`、`parse`、`format`、`compare`、`add`、`subtract`、`multiply`、`divmod`、`shift_decimal` |
-| `std.decimal` | `Decimal` | `parse`、`format`、`compare`、`add`、`subtract`、`multiply`、`divide`、`round` |
-| `std.list` | `List<T>` | `new`、`cons`、`uncons` |
-| `std.queue` | `Queue<T>` | `new`、`size`、`push`、`pop`，先进先出 |
-| `std.stack` | `Stack<T>` | `new`、`size`、`push`、`pop`，后进先出 |
+| `std_math` | 数值工具 | `abs`、`min`、`max`、`clamp`、`sign`、`is_even`、`is_odd`、`pow`、`gcd`、`lcm` |
+| `std_string` | `String` 工具 | `length`、`is_empty`、`eq`、`concat`、`contains`、`starts_with`、`ends_with`、`find`、`slice`、`repeat`、`join`、`to_bytes`、`from_bytes` |
+| `std_option` | `Option<T>` | `is_some`、`is_none`、`unwrap_or`、`or_else` |
+| `std_result` | `Result<T, E>` | `is_ok`、`is_err`、`unwrap_or`、`ok`、`err` |
+| `std_io` | 标准输出 | `write`、`println`、`write_i64`、`println_i64`、`write_u64`、`println_u64`、`write_bool`、`println_bool` |
+| `std_test` | 测试断言 | `assert_true`、`assert_false`、`assert_eq_i64`、`assert_eq_u64`、`assert_eq_bool`、`assert_eq_str` |
+| `std_json` | `Json` | `parse`、`stringify`、`null`/`bool`/`int`/`uint`/`str`/`array`/`object`、`get`/`at`/`as_*`/`is_null`/`size` |
+| `std_hex` | `Binary` / Hex | `encode`、`decode`、`concat`、`concat_parts` |
+| `std_time` | 时钟与定时 | `sleep_ms`、`monotonic_ms`（自动推导异步挂起） |
+| `std_fs` | 文件 I/O | `read`、`read_text`、`write`、`write_text`（需 `--allow-io`） |
 | `std_term`（`std.term`） | `Term` | 动态通用值（类 `Any` / Erlang Term）：`nil`/`bool`/`int`/`uint`/`float`/`atom`/`str`/`bin`、`empty_list`/`push`、`empty_tuple`/`tuple_push`、`empty_map`/`put`/`get`、`tag`/`as_*` |
-| `std.set` | `Set<T>` | `new`、`size`、`contains`、`insert`、`remove` |
-| `std.tree` | `Tree<T>` | `new`、`node`、`split`、`size` |
+| `std_bigint`（`std.bigint`） | `BigInt` | `from_u64`、`parse`、`format`、`compare`、`add`、`subtract`、`multiply`、`divmod`、`shift_decimal` |
+| `std_decimal`（`std.decimal`） | `Decimal` | `parse`、`format`、`compare`、`add`、`subtract`、`multiply`、`divide`、`round` |
+| `std_list`（`std.list`） | `List<T>` | `new`、`cons`、`uncons` |
+| `std_queue`（`std.queue`） | `Queue<T>` | `new`、`size`、`push`、`pop`，先进先出 |
+| `std_stack`（`std.stack`） | `Stack<T>` | `new`、`size`、`push`、`pop`，后进先出 |
+| `std_set`（`std.set`） | `Set<T>` | `new`、`size`、`contains`、`insert`、`remove` |
+| `std_tree`（`std.tree`） | `Tree<T>` | `new`、`node`、`split`、`size` |
 
 ## 数值
 

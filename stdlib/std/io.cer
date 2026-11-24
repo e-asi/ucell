@@ -1,0 +1,26 @@
+module std_io.
+export_all.
+
+write(s: String): void -> print(s).
+
+println(s: String): void ->
+    print(s),
+    print("\n").
+
+write_i64(n: i64): void -> print_i64(n).
+
+println_i64(n: i64): void ->
+    print_i64(n),
+    print("\n").
+
+write_u64(n: u64): void -> print_u64(n).
+
+println_u64(n: u64): void ->
+    print_u64(n),
+    print("\n").
+
+write_bool(b: bool): void -> print_bool(b).
+
+println_bool(b: bool): void ->
+    print_bool(b),
+    print("\n").

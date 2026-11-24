@@ -1,0 +1,32 @@
+module std_result.
+export_all.
+
+is_ok<T, E>(res: Result<T, E>): bool ->
+    case res of
+        Ok(_) -> true;
+        Err(_) -> false
+    end.
+
+is_err<T, E>(res: Result<T, E>): bool ->
+    case res of
+        Ok(_) -> false;
+        Err(_) -> true
+    end.
+
+unwrap_or<T, E>(res: Result<T, E>, fallback: T): T ->
+    case res of
+        Ok(v) -> v;
+        Err(_) -> fallback
+    end.
+
+ok<T, E>(res: Result<T, E>): Option<T> ->
+    case res of
+        Ok(v) -> Some(v);
+        Err(_) -> None
+    end.
+
+err<T, E>(res: Result<T, E>): Option<E> ->
+    case res of
+        Ok(_) -> None;
+        Err(e) -> Some(e)
+    end.
