@@ -1,4 +1,4 @@
-//! Interpreter-only retained bindings for one ordinary entry function.
+//! Verified retained bindings for one compiled Shell entry function.
 //!
 //! The entry's normal reply and its retained binding vector are independent.
 //! Each binding has its own ValueShape; there is no aggregate layout over all

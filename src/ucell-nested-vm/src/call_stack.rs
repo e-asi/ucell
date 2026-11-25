@@ -26,6 +26,25 @@ pub(crate) struct Prepared{
  vectors:Option<Arc<ucellc_mir::vector_liveness::VectorPlan>>,
  helper_vectors:Arc<HashMap<String,Option<Arc<ucellc_mir::vector_liveness::VectorPlan>>>>,
  needs_calls:bool,
+ pub(crate) jit:Arc<crate::resumable_jit::Cache>,
+}
+impl Prepared{
+ /// Compile exactly the synchronous graph reachable from this segment. Segment
+ /// entry names and helpers belong to the same immutable source plan.
+ pub(crate) fn compile_into(&mut self,cache:Arc<crate::resumable_jit::Cache>)->Result<(),Fault>{
+  let mut pending=vec![self.function.as_ref()];let mut visited=std::collections::HashSet::new();
+  while let Some(body)=pending.pop(){
+   if !visited.insert(body.name.as_str()){continue;}
+   let plan=self.helper_vectors.get(&body.name).and_then(Option::as_deref);
+   cache.get(body,plan)?;
+   for op in body.blocks.iter().flat_map(|b|&b.operations){
+    if let Op::Call{name,..}|Op::CallUnit{name,..}=op{
+     if crate::nif::parse_nif_callee(name).is_none(){if let Some(callee)=self.functions.get(name){pending.push(callee);}}
+    }
+   }
+  }
+  self.jit=cache;Ok(())
+ }
 }
 fn invalid(message:impl Into<String>)->Fault{Fault::InvalidPlan(message.into())}
 impl State{
@@ -125,7 +144,7 @@ impl Machine{
    let plan=if name==&function.name{vectors.clone()}else{ucellc_mir::vector_liveness::VectorPlan::build(body,None).map(Arc::new)};
    (name.clone(),plan)
   }).collect());
-  Ok(Prepared{function,functions,vectors,helper_vectors,needs_calls})
+  Ok(Prepared{function,functions,vectors,helper_vectors,needs_calls,jit:Arc::default()})
  }
  pub(crate) fn with_prepared_functions(code:Arc<CodeImage>,prepared:&Prepared,parameters:&[Value])->Result<Self,Fault>{
   Self::with_prepared_functions_owned(code,prepared,parameters.to_vec())
@@ -133,12 +152,17 @@ impl Machine{
  pub(crate) fn with_prepared_functions_owned(code:Arc<CodeImage>,prepared:&Prepared,parameters:Vec<Value>)->Result<Self,Fault>{
   let mut machine=Self::frame_owned(code,Arc::clone(&prepared.function),&HashMap::new(),parameters,prepared.function.recoverable,true)?;
   machine.vectors=prepared.vectors.clone();
+  machine.jit=Some(Arc::clone(&prepared.jit));
   if prepared.needs_calls{machine.calls=Some(State{functions:Arc::clone(&prepared.functions),helper_vectors:Arc::clone(&prepared.helper_vectors),parents:Vec::new(),bytes:0});}
   Ok(machine)
  }
  pub fn call_depth(&self)->usize{1+self.calls.as_ref().map_or(0,|calls|calls.parents.len())}
  pub(crate) fn begin_call(&mut self,name:&str,args:&[Reg],destination:Option<Reg>)->Result<(),Fault>{
   if ucellc_mir::codecs::is_builtin(name){return self.value_builtin(name,args,destination);}
+  if let Some((module,function))=crate::nif::parse_nif_callee(name){
+   let available=MAX_MANAGED_FRAME_BYTES.saturating_sub(self.managed_memory_bytes()?);
+   return self.call_nif(module,function,args,destination,available);
+  }
   let calls=self.calls.as_ref().ok_or_else(||invalid("helper calls need an admitted call program"))?;
   if calls.parents.len()+1>=MAX_CALL_DEPTH{return Err(Fault::InvalidValue("resumable call depth exceeds 128".into()));}
   let function=Arc::clone(calls.functions.get(name).ok_or_else(||invalid("helper is not registered"))?);
@@ -166,6 +190,17 @@ impl Machine{
   let calls=self.calls.as_mut().unwrap();
   calls.bytes+=parent.memory.as_ref().map_or(0,|memory|memory.live);
   calls.parents.push(parent);Ok(())
+ }
+ pub(crate) fn call_nif(&mut self,module:&str,function:&str,args:&[Reg],dest:Option<Reg>,available:usize)->Result<(),Fault>{
+  let values=args.iter().map(|&reg|crate::nif::Argument::from_value(self.read_ref(reg)?));
+  let limit=available.saturating_sub(if dest.is_some(){std::mem::size_of::<Value>()}else{0});
+  let result=crate::nif::invoke_bounded(module,function,values,limit)?;
+  match (dest,result){
+   (Some(reg),Some(value))=>self.write(reg,value)?,
+   (None,None)=>{},
+   _=>return Err(invalid("host result does not match its declaration")),
+  }
+  self.cursor.next_op+=1;Ok(())
  }
  pub(crate) fn value_builtin(&mut self,name:&str,args:&[Reg],destination:Option<Reg>)->Result<(),Fault>{
   if ucellc_mir::heap_codec::is_builtin(name){
@@ -207,11 +242,6 @@ impl Machine{
    _=>return Err(invalid("helper call/return presence mismatch")),
   }
   Ok(None)
- }
- /// One block entry, instruction, call, return or terminator. A call never
- /// recursively executes the callee on the Rust stack.
- pub(crate) fn step(&mut self)->Result<Option<Completed>,Fault>{
-  let function=Arc::clone(&self.function);self.step_pinned(&function)
  }
  pub(crate) fn step_pinned(&mut self,function:&Arc<Function>)->Result<Option<Completed>,Fault>{
   if !Arc::ptr_eq(function,&self.function){return Err(invalid("instruction pin differs from active function"));}

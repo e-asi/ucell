@@ -9,7 +9,7 @@ use ucellc_parser::bitwise::Bitwise;
 use ucellc_parser::narrow::NarrowInt;
 use ucellc_parser::wide::WideInt;
 
-use super::lower::RuntimeHelperRefs;
+use super::lower::{load_slot, store_slot, store_slots, RuntimeHelperRefs};
 use super::text::CONST_TEXT_TAG;
 use super::{
     encode_value, intern_clone_shape, needs_deep_clone, ShapeLayout, FAULT_ARITHMETIC,
@@ -165,27 +165,14 @@ fn lower_deep_clone(
         builder.switch_to_block(managed);
         done
     });
-    for (i, (&v, &ty)) in src_vals.iter().zip(layout.slots.iter()).enumerate() {
-        let packed = pack_slot_to_i64(builder, v, ty);
-        builder.ins().store(
-            MemFlags::trusted(),
-            packed,
-            ctx_ptr,
-            OFF_VEC_TMP + (i as i32) * 8,
-        );
-    }
+    store_slots(builder, ctx_ptr, OFF_VEC_TMP, src_vals, &layout.slots);
     let shape_id = intern_clone_shape(clone_shapes, shape);
     let sid = builder.ins().iconst(types::I32, i64::from(shape_id));
     builder.ins().call(helpers.deep_clone, &[ctx_ptr, sid]);
     check_ctx_fault(builder, ctx_ptr, fault_block);
     let mut out = Vec::with_capacity(layout.slots.len());
     for (i, &ty) in layout.slots.iter().enumerate() {
-        let raw = builder.ins().load(
-            types::I64,
-            MemFlags::trusted(),
-            ctx_ptr,
-            OFF_VEC_TMP + (i as i32) * 8,
-        );
+        let raw = load_slot(builder, ctx_ptr, OFF_VEC_TMP, (i as i32) * 8);
         out.push(unpack_slot_from_i64(builder, raw, ty));
     }
     if let Some(done) = merge {
@@ -288,12 +275,7 @@ pub(super) fn lower_op(
             let mut opt_vals = Vec::with_capacity(1 + elem_layout.slots.len());
             opt_vals.push(tag);
             for i in 0..elem_layout.slots.len() {
-                let raw = builder.ins().load(
-                    types::I64,
-                    MemFlags::trusted(),
-                    ctx_ptr,
-                    OFF_VEC_TMP + (i as i32) * 8,
-                );
+                let raw = load_slot(builder, ctx_ptr, OFF_VEC_TMP, (i as i32) * 8);
                 opt_vals.push(raw);
             }
             regs[dest.0] = opt_vals;
@@ -316,12 +298,7 @@ pub(super) fn lower_op(
             regs[updated.0] = vec![new_h];
             let mut elem_vals = Vec::with_capacity(elem_layout.slots.len());
             for (i, &ty) in elem_layout.slots.iter().enumerate() {
-                let raw = builder.ins().load(
-                    types::I64,
-                    MemFlags::trusted(),
-                    ctx_ptr,
-                    OFF_VEC_TMP + (i as i32) * 8,
-                );
+                let raw = load_slot(builder, ctx_ptr, OFF_VEC_TMP, (i as i32) * 8);
                 elem_vals.push(unpack_slot_from_i64(builder, raw, ty));
             }
             regs[dest.0] = elem_vals;
@@ -344,7 +321,7 @@ pub(super) fn lower_op(
                 let val = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_WIDE_TMP + 8);
                 regs[dest.0] = vec![tag, val];
             } else {
-                builder.ins().store(MemFlags::trusted(), pk, ctx_ptr, OFF_MAP_KEY_TMP);
+                store_slot(builder, ctx_ptr, OFF_MAP_KEY_TMP, 0, pk);
                 let call = builder
                     .ins()
                     .call(helpers.map_remove_tmp, &[ctx_ptr, regs[source.0][0], m_flag]);
@@ -356,7 +333,7 @@ pub(super) fn lower_op(
                 let mut opt_vals = Vec::with_capacity(1 + v_layout.slots.len());
                 opt_vals.push(tag);
                 for i in 0..v_layout.slots.len() {
-                    let raw = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_VEC_TMP + (i as i32) * 8);
+                    let raw = load_slot(builder, ctx_ptr, OFF_VEC_TMP, (i as i32) * 8);
                     opt_vals.push(raw);
                 }
                 regs[dest.0] = opt_vals;
@@ -560,10 +537,7 @@ fn lower_single_op(
                 let packed = pack_slot_to_i64(builder, regs[value.0][0], elem_layout.slots[0]);
                 builder.ins().call(helpers.vec_push1, &[ctx_ptr, regs[source.0][0], packed, m_flag])
             } else {
-                for (i, (&v, &ty)) in regs[value.0].iter().zip(elem_layout.slots.iter()).enumerate() {
-                    let packed = pack_slot_to_i64(builder, v, ty);
-                    builder.ins().store(MemFlags::trusted(), packed, ctx_ptr, OFF_VEC_TMP + (i as i32) * 8);
-                }
+                store_slots(builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &elem_layout.slots);
                 builder.ins().call(helpers.vec_push_tmp, &[ctx_ptr, regs[source.0][0], m_flag])
             };
             let h = if moved { regs[source.0][0] } else { builder.inst_results(call)[0] };
@@ -582,10 +556,7 @@ fn lower_single_op(
                     &[ctx_ptr, regs[source.0][0], regs[index.0][0], s_flag, packed, m_flag],
                 )
             } else {
-                for (i, (&v, &ty)) in regs[value.0].iter().zip(elem_layout.slots.iter()).enumerate() {
-                    let packed = pack_slot_to_i64(builder, v, ty);
-                    builder.ins().store(MemFlags::trusted(), packed, ctx_ptr, OFF_VEC_TMP + (i as i32) * 8);
-                }
+                store_slots(builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &elem_layout.slots);
                 builder.ins().call(
                     helpers.vec_insert_tmp,
                     &[ctx_ptr, regs[source.0][0], regs[index.0][0], s_flag, m_flag],
@@ -624,10 +595,7 @@ fn lower_single_op(
                     &[ctx_ptr, regs[source.0][0], regs[index.0][0], s_flag, packed, m_flag],
                 )
             } else {
-                for (i, (&v, &ty)) in regs[value.0].iter().zip(elem_layout.slots.iter()).enumerate() {
-                    let packed = pack_slot_to_i64(builder, v, ty);
-                    builder.ins().store(MemFlags::trusted(), packed, ctx_ptr, OFF_VEC_TMP + (i as i32) * 8);
-                }
+                store_slots(builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &elem_layout.slots);
                 builder.ins().call(
                     helpers.vec_set_tmp,
                     &[ctx_ptr, regs[source.0][0], regs[index.0][0], s_flag, m_flag],
@@ -661,10 +629,7 @@ fn lower_single_op(
                     let packed = pack_slot_to_i64(builder, regs[el.0][0], elem_layout.slots[0]);
                     builder.ins().call(helpers.vec_push1, &[ctx_ptr, h, packed, m_flag])
                 } else {
-                    for (i, (&v, &ty)) in regs[el.0].iter().zip(elem_layout.slots.iter()).enumerate() {
-                        let packed = pack_slot_to_i64(builder, v, ty);
-                        builder.ins().store(MemFlags::trusted(), packed, ctx_ptr, OFF_VEC_TMP + (i as i32) * 8);
-                    }
+                    store_slots(builder, ctx_ptr, OFF_VEC_TMP, &regs[el.0], &elem_layout.slots);
                     builder.ins().call(helpers.vec_push_tmp, &[ctx_ptr, h, m_flag])
                 };
                 h = builder.inst_results(pcall)[0];
@@ -822,11 +787,8 @@ fn lower_single_op(
                     .ins()
                     .call(helpers.map_put1, &[ctx_ptr, regs[source.0][0], pk, pv, m_flag])
             } else {
-                builder.ins().store(MemFlags::trusted(), pk, ctx_ptr, OFF_MAP_KEY_TMP);
-                for (i, (&vv, &vt)) in regs[value.0].iter().zip(v_layout.slots.iter()).enumerate() {
-                    let pv = pack_slot_to_i64(builder, vv, vt);
-                    builder.ins().store(MemFlags::trusted(), pv, ctx_ptr, OFF_VEC_TMP + (i as i32) * 8);
-                }
+                store_slot(builder, ctx_ptr, OFF_MAP_KEY_TMP, 0, pk);
+                store_slots(builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &v_layout.slots);
                 builder
                     .ins()
                     .call(helpers.map_put_tmp, &[ctx_ptr, regs[source.0][0], m_flag])
@@ -848,7 +810,7 @@ fn lower_single_op(
                 let val = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_WIDE_TMP);
                 vec![tag, val]
             } else {
-                builder.ins().store(MemFlags::trusted(), pk, ctx_ptr, OFF_MAP_KEY_TMP);
+                store_slot(builder, ctx_ptr, OFF_MAP_KEY_TMP, 0, pk);
                 let call = builder
                     .ins()
                     .call(helpers.map_get_tmp, &[ctx_ptr, regs[source.0][0]]);
@@ -857,7 +819,7 @@ fn lower_single_op(
                 let mut vals = Vec::with_capacity(1 + v_layout.slots.len());
                 vals.push(tag);
                 for i in 0..v_layout.slots.len() {
-                    let raw = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_VEC_TMP + (i as i32) * 8);
+                    let raw = load_slot(builder, ctx_ptr, OFF_VEC_TMP, (i as i32) * 8);
                     vals.push(raw);
                 }
                 vals
@@ -906,7 +868,7 @@ fn lower_single_op(
                 let layout = ShapeLayout::of(&func.kinds[dest.0]).ok_or("unsupported Map entry")?;
                 let mut entry = Vec::with_capacity(layout.slots.len());
                 for (slot, ty) in layout.slots.into_iter().enumerate() {
-                    let word = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_VEC_TMP + slot as i32 * 8);
+                    let word = load_slot(builder, ctx_ptr, OFF_VEC_TMP, slot as i32 * 8);
                     entry.push(unpack_slot_from_i64(builder, word, ty));
                 }
                 if needs_deep_clone(value) {
@@ -1296,7 +1258,7 @@ fn lower_narrow_binary(
     }
 }
 
-fn lower_int_binary(
+pub(crate) fn lower_int_binary(
     builder: &mut FunctionBuilder,
     op: Binary,
     signed: bool,

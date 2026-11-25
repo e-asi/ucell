@@ -31,6 +31,7 @@ const OPS: [ValueBuiltin; 13] = [
 pub(super) enum Codec {
     Unary(u32),
     Value(ValueBuiltin),
+    HostHeap(u32),
 }
 
 pub(super) fn operation(name: &str) -> Option<Codec> {
@@ -41,7 +42,7 @@ pub(super) fn operation(name: &str) -> Option<Codec> {
     })
 }
 
-fn preflight(ctx: &mut JitContext, op: ValueBuiltin, bytes: usize, work: u64) -> Result<(), u8> {
+pub(super) fn preflight(ctx: &mut JitContext, op: Option<ValueBuiltin>, bytes: usize, work: u64) -> Result<(), u8> {
     let (work, temporary) = value_call_budget(bytes, work).map_err(|error| match error {
         Error::FuelExceeded => FAULT_FUEL as u8,
         _ => FAULT_MEMORY as u8,
@@ -53,7 +54,7 @@ fn preflight(ctx: &mut JitContext, op: ValueBuiltin, bytes: usize, work: u64) ->
     if status != 0 {
         return Err(status);
     }
-    let expanded = if op == ValueBuiltin::TermDecodeTokens {
+    let expanded = if op == Some(ValueBuiltin::TermDecodeTokens) {
         ucellc_mir::codecs::expanded_token_scratch(bytes)
     } else { 0 };
     let peak = ctx.heap_bytes.saturating_add(temporary).saturating_add(expanded);
@@ -90,7 +91,7 @@ pub(super) extern "C" fn jit_codec(ctx: *mut JitContext, id: u32, handle: u64) -
     let Some((len, capacity)) = sizes else {
         return FAULT_INVALID_VALUE as u8;
     };
-    if let Err(status) = preflight(ctx, op, size_of::<Value>() + capacity, 1 + len as u64) {
+    if let Err(status) = preflight(ctx, Some(op), size_of::<Value>() + capacity, 1 + len as u64) {
         return status;
     }
 
@@ -151,8 +152,8 @@ pub(super) extern "C" fn jit_codec(ctx: *mut JitContext, id: u32, handle: u64) -
 /// Bound reads and temporary allocation before materializing codec arguments.
 /// Every child is counted even if handles repeat. Aggregate elements occupy
 /// consecutive slots in the vector arena.
-fn measure(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Option<(usize, u64)> {
-    let slot = *slots.first()?;
+pub(super) fn measure(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Option<(usize, u64)> {
+    let slot = slots.first().copied().unwrap_or(0); // Empty structs use zero slots.
     let mut bytes = size_of::<Value>();
     let mut work = 1u64;
     let mut add = |size: usize, cost: u64| {
@@ -167,6 +168,11 @@ fn measure(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Option<(usize
         ValueShape::Text | ValueShape::HeapText => {
             let buffer = text::resolve_string(ctx, slot)?;
             add(buffer.capacity(), buffer.len() as u64);
+        }
+        ValueShape::Struct { .. } if super::is_heap_carrier(shape) => {
+            let value = ctx.host_cells.get(slot as usize)?;
+            let size = crate::eval::logical_value_bytes(value).ok()?;
+            add(size, size as u64);
         }
         ValueShape::Struct { fields, .. } => {
             let mut rest = slots;
@@ -183,7 +189,7 @@ fn measure(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Option<(usize
                 rest = next;
             }
         }
-        ValueShape::Vector(elem) => {
+        ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
             let vector = ctx.vecs.get(slot as usize)?;
             add(
                 vector
@@ -192,25 +198,46 @@ fn measure(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Option<(usize
                     .saturating_mul(size_of::<Value>()),
                 0,
             );
-            for child in vector.data.chunks_exact(vector.elem_slots) {
-                let (size, cost) = measure(ctx, elem, child)?;
-                add(size, cost);
+            if crate::eval::fixed_scalar(elem) {
+                add(vector.len().saturating_mul(size_of::<Value>()), vector.len() as u64);
+            } else {
+                for child in vector.data.chunks_exact(vector.elem_slots) {
+                    let (size, cost) = measure(ctx, elem, child)?;
+                    add(size, cost);
+                }
             }
         }
         ValueShape::Map(_) => {
             let (key, value) = shape.map_parts().ok()?;
-            let JitMap::Scalar { entries, .. } = ctx.maps.get(slot as usize)? else {
-                return None;
+            let entries = ctx.maps.get(slot as usize)?;
+            let mut entry = |keys: &[u64], values: &[u64]| -> Option<()> {
+                if *key == ValueShape::HeapText {
+                    let text = ctx.map_strings.get_index(*keys.first()? as usize)?;
+                    add(size_of::<Value>() + text.len(), 1 + text.len() as u64);
+                } else {
+                    let (size, cost) = measure(ctx, key, keys)?;
+                    add(size, cost);
+                }
+                let (size, cost) = measure(ctx, value, values)?;
+                add(size, cost);
+                Some(())
             };
-            if *key != ValueShape::HeapText {
-                return None;
+            match entries {
+                JitMap::Scalar { entries, .. } => for (k, v) in entries.iter() {
+                    entry(std::slice::from_ref(k), std::slice::from_ref(v))?;
+                },
+                JitMap::Multi { entries, .. } => for (k, v) in entries.iter() { entry(k, v)?; },
             }
-            add(entries.len().saturating_mul(2 * size_of::<Value>()), 0);
-            for &(key, child) in entries.iter() {
-                let key = ctx.map_strings.get_index(key as usize)?;
-                let (size, cost) = measure(ctx, value, std::slice::from_ref(&child))?;
-                add(key.len(), 1 + key.len() as u64);
-                add(size - size_of::<Value>(), cost);
+        }
+        ValueShape::Option(inner) => match slot {
+            0 => {},
+            1 => { let (size, cost) = measure(ctx, inner, slots.get(1..)?)?; add(size, cost); }
+            _ => return None,
+        },
+        ValueShape::Enum { variants, .. } => {
+            if let Some(payload) = &variants.get(slot as usize)?.1 {
+                let (size, cost) = measure(ctx, payload, slots.get(1..)?)?;
+                add(size, cost);
             }
         }
         ValueShape::Result(ok, err) => {
@@ -224,7 +251,6 @@ fn measure(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Option<(usize
             let name = super::lookup_atom(slot)?;
             add(name.len(), name.len() as u64);
         }
-        _ => return None,
     }
     Some((bytes, work))
 }
@@ -252,14 +278,14 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
     }
     let mut bytes = 0usize;
     let mut work = 0u64;
-    for (shape, &slot) in signature.parameters.iter().zip(&ctx.arg_slots) {
+    for (shape, &slot) in signature.parameters.iter().zip(ctx.arg_slots.iter()) {
         let Some((size, cost)) = measure(ctx, shape, std::slice::from_ref(&slot)) else {
             return FAULT_INVALID_VALUE as u8;
         };
         bytes = bytes.saturating_add(size);
         work = work.saturating_add(cost);
     }
-    if let Err(status) = preflight(ctx, *op, bytes, work) {
+    if let Err(status) = preflight(ctx, Some(*op), bytes, work) {
         return status;
     }
 
@@ -289,7 +315,7 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
         ucellc_mir::codecs::binary_match(*op, &ctx.binaries[ctx.arg_slots[0] as usize], &ctx.binaries[ctx.arg_slots[1] as usize])
     } else {
         let mut values = Vec::with_capacity(signature.parameters.len());
-        for (shape, slot) in signature.parameters.iter().zip(&ctx.arg_slots) {
+        for (shape, slot) in signature.parameters.iter().zip(ctx.arg_slots.iter()) {
             let Some((value, _)) = decode_entry_value(ctx, shape, std::slice::from_ref(slot)) else {
                 return FAULT_INVALID_VALUE as u8;
             };

@@ -63,7 +63,9 @@ restore(): Result<std_term::Term, String> ->
 
 ### JIT 调用边界
 
-在可编译的 `.cer` 函数中，创建 Term、调用上述三个编解码函数、读写嵌套子节点都可以在同一次 Cranelift JIT 调用内完成。宿主可以向入口传入 Binary，并取回 Binary、标量或其他可导出的普通值。宿主直接选用含 `Term` 参数或返回值的函数作为入口时，VM 会使用 MIR，因为 Term 的容器分支含仅在一次 JIT 调用内有效的 `Heap<Term>` 句柄。若宿主需要指定走 JIT，可使用以下入口，把 Term 留在函数内部。
+Rust 宿主可指定 Cranelift JIT 直接调用 `binary_to_term`、`binary_to_term_with_atoms` 和 `term_to_binary`。解码返回的 `Term` 可以保存到调用结束后再使用，其嵌套子节点由 VM 堆值持有。后续 JIT 或 MIR 调用都可以接收这个值。向其他进程发送或写入持久存储时，使用 `term_to_binary` 生成 UCT 字节。
+
+如果宿主只需要最终字节，可以在一个入口内完成往返，让中间的堆节点只占用本次 JIT 调用的局部存储。
 
 ```cer
 roundtrip(bytes: Binary): Result<Binary, String> ->

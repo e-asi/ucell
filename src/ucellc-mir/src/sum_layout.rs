@@ -337,7 +337,15 @@ impl ValueShape{
    (Self::Vector(element),Value::Vector{elements:values,capacity})=>{
     if values.len()>*capacity||*capacity>MAX_VECTOR_ITEMS||capacity.checked_mul(element.layout()?.size)
        .is_none_or(|bytes|bytes>MAX_HEAP_BYTES){return bad("Vec exceeds its item or byte quota");}
-    for value in values{element.validate_value(value)?;}
+    // A tag check completely validates these scalar shapes. Keep the general
+    // validator for other elements and its diagnostics for incorrect inputs.
+    let valid=match element.as_ref(){
+     Self::U64=>values.iter().all(|v|matches!(v,Value::U64(_)|Value::Owned(_))),
+     Self::I64=>values.iter().all(|v|matches!(v,Value::I64(_))),
+     Self::Bool=>values.iter().all(|v|matches!(v,Value::Bool(_))),
+     _=>false,
+    };
+    if !valid{for value in values{element.validate_value(value)?;}}
     Ok(())
    },
    (Self::Map(entry),Value::Map(entries))=>{

@@ -4,6 +4,14 @@
 //! - `#[no_mangle] pub extern "C" fn ucell_nif_abi_version() -> u32 { 1 }`
 //! - `#[no_mangle] pub extern "C" fn ucell_nif_<func>(args: *const NifValue, argc: usize, out: *mut NifValue) -> i32`
 //! - Optional: `#[no_mangle] pub extern "C" fn ucell_nif_free(ptr: *mut u8, len: usize)`
+//!
+//! String and Binary arguments are immutable borrows valid for the duration
+//! of the call. A tagged String, Binary or error result must point to readable
+//! storage until the VM has copied it. When the library exports a free callback,
+//! the VM passes it each non-null result pointer exactly once, including on a
+//! quota failure. A library without that callback manages its own output storage.
+//! Managed callers bound the bytes copied into the VM. The native library
+//! controls any allocations it makes inside the call.
 use libloading::{Library, Symbol};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -92,95 +100,139 @@ pub fn register_library(module: &str, lib_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Invoke a registered NIF function `ucell_nif_<func_name>`.
+/// Read-only argument views stay valid until the native function returns.
+pub(crate) enum Argument<'a> {
+    I64(i64),
+    U64(u64),
+    F64(u64),
+    Bool(bool),
+    String(&'a str),
+    Binary(&'a [u8]),
+}
+impl<'a> Argument<'a> {
+    pub(crate) fn from_value(value: &'a Value) -> Result<Self, crate::Fault> {
+        match value {
+            Value::I64(v) => Ok(Self::I64(*v)),
+            Value::U64(v) => Ok(Self::U64(*v)),
+            Value::Float(FloatValue::F64(bits)) => Ok(Self::F64(*bits)),
+            Value::Bool(v) => Ok(Self::Bool(*v)),
+            Value::Text(s) => Ok(Self::String(s)),
+            Value::Bytes(b) => Ok(Self::Binary(b)),
+            _ => Err(crate::Fault::InvalidPlan("unsupported NIF argument type".into())),
+        }
+    }
+    fn abi(&self) -> NifValue {
+        let (tag, data, len) = match self {
+            Self::I64(v) => (TAG_I64, *v as u64, 0),
+            Self::U64(v) => (TAG_U64, *v, 0),
+            Self::F64(bits) => (TAG_F64, *bits, 0),
+            Self::Bool(v) => (TAG_BOOL, u64::from(*v), 0),
+            Self::String(s) => (TAG_STRING, s.as_ptr() as u64, s.len()),
+            Self::Binary(b) => (TAG_BINARY, b.as_ptr() as u64, b.len()),
+        };
+        NifValue { tag, _pad: 0, data, len: len as u64 }
+    }
+}
+
+/// Invoke a registered NIF function using the unmetered embedding API.
 pub fn invoke(module: &str, func_name: &str, args: &[Value]) -> Result<Option<Value>, String> {
+    invoke_bounded(module, func_name, args.iter().map(Argument::from_value), usize::MAX)
+        .map_err(|fault| match fault {
+            crate::Fault::InvalidPlan(message) | crate::Fault::InvalidValue(message) => message,
+            other => format!("{other:?}"),
+        })
+}
+
+pub(crate) fn invoke_bounded<'a>(
+    module: &str, func_name: &str,
+    args: impl ExactSizeIterator<Item=Result<Argument<'a>, crate::Fault>>,
+    max_return_bytes: usize,
+) -> Result<Option<Value>, crate::Fault> {
+    use crate::Fault;
     let loaded = {
         let guard = registry().read().unwrap_or_else(|p| p.into_inner());
         guard.get(module).cloned()
-    }
-    .ok_or_else(|| format!("NIF module `{module}` is not loaded"))?;
+    }.ok_or_else(|| Fault::InvalidPlan(format!("NIF module `{module}` is not loaded")))?;
 
-    let mut owned_bufs: Vec<Vec<u8>> = Vec::new();
-    let mut c_args: Vec<NifValue> = Vec::with_capacity(args.len());
-    for arg in args {
-        match arg {
-            Value::I64(v) => c_args.push(NifValue { tag: TAG_I64, _pad: 0, data: *v as u64, len: 0 }),
-            Value::U64(v) => c_args.push(NifValue { tag: TAG_U64, _pad: 0, data: *v, len: 0 }),
-            Value::Float(FloatValue::F64(bits)) => {
-                c_args.push(NifValue { tag: TAG_F64, _pad: 0, data: *bits, len: 0 });
-            }
-            Value::Bool(b) => c_args.push(NifValue { tag: TAG_BOOL, _pad: 0, data: u64::from(*b), len: 0 }),
-            Value::Text(s) => {
-                owned_bufs.push(s.as_bytes().to_vec());
-                let buf = owned_bufs.last().unwrap();
-                c_args.push(NifValue {
-                    tag: TAG_STRING,
-                    _pad: 0,
-                    data: buf.as_ptr() as u64,
-                    len: buf.len() as u64,
-                });
-            }
-            Value::Bytes(b) => {
-                owned_bufs.push(b.clone());
-                let buf = owned_bufs.last().unwrap();
-                c_args.push(NifValue {
-                    tag: TAG_BINARY,
-                    _pad: 0,
-                    data: buf.as_ptr() as u64,
-                    len: buf.len() as u64,
-                });
-            }
-            _ => return Err(format!("unsupported NIF argument type in `{module}:{func_name}`")),
-        }
-    }
-
+    let mut c_args = Vec::new();
+    c_args.try_reserve_exact(args.len()).map_err(|_| Fault::MemoryExceeded)?;
+    for arg in args { c_args.push(arg?.abi()); }
     let symbol_name = format!("ucell_nif_{func_name}\0");
     let mut out = NifValue::default();
     let status = unsafe {
         let sym: Symbol<unsafe extern "C" fn(*const NifValue, usize, *mut NifValue) -> i32> =
-            loaded
-                .library
-                .get(symbol_name.as_bytes())
-                .map_err(|_| format!("NIF symbol `ucell_nif_{func_name}` not found in `{module}`"))?;
+            loaded.library.get(symbol_name.as_bytes()).map_err(|_|
+                Fault::InvalidPlan(format!("NIF symbol `ucell_nif_{func_name}` not found in `{module}`")))?;
         sym(c_args.as_ptr(), c_args.len(), &mut out)
     };
-    drop(owned_bufs);
+    drop(c_args);
+    decode_result(module, func_name, status, out, loaded.free_fn, max_return_bytes)
+}
 
-    let read_buf = |ptr_val: u64, len: u64| -> Vec<u8> {
-        if ptr_val == 0 || len == 0 {
-            return Vec::new();
+struct ReturnedBuffer {
+    pointer: *mut u8,
+    length: usize,
+    free: Option<unsafe extern "C" fn(*mut u8, usize)>,
+}
+impl Drop for ReturnedBuffer {
+    fn drop(&mut self) {
+        if let Some(free) = self.free {
+            if !self.pointer.is_null() { unsafe { free(self.pointer, self.length) }; }
         }
-        let slice = unsafe { std::slice::from_raw_parts(ptr_val as *const u8, len as usize) };
-        let copied = slice.to_vec();
-        if let Some(free_fn) = loaded.free_fn {
-            unsafe { free_fn(ptr_val as *mut u8, len as usize); }
-        }
-        copied
-    };
-
-    if status != 0 || out.tag == TAG_ERROR {
-        let msg = if out.tag == TAG_ERROR || out.tag == TAG_STRING {
-            String::from_utf8_lossy(&read_buf(out.data, out.len)).into_owned()
-        } else {
-            format!("NIF `{module}:{func_name}` failed with status {status}")
-        };
-        return Err(msg);
     }
+}
 
+// Called with buffers from a trusted NIF while its library is pinned. The
+// guard releases tagged buffers on every failure, including quota errors.
+fn decode_result(module: &str, name: &str, status: i32, out: NifValue,
+    free: Option<unsafe extern "C" fn(*mut u8, usize)>, limit: usize,
+) -> Result<Option<Value>, crate::Fault> {
+    use crate::Fault;
+    if matches!(out.tag, TAG_STRING | TAG_BINARY | TAG_ERROR) {
+        let length = usize::try_from(out.len).map_err(|_| Fault::MemoryExceeded)?;
+        let buffer = ReturnedBuffer { pointer: out.data as *mut u8, length, free };
+        if length > limit || length > isize::MAX as usize { return Err(Fault::MemoryExceeded); }
+        let bytes = if length == 0 { &[][..] }
+            else if buffer.pointer.is_null() { return Err(Fault::InvalidPlan("NIF returned a null nonempty buffer".into())); }
+            else { unsafe { std::slice::from_raw_parts(buffer.pointer, length) } };
+        if out.tag == TAG_ERROR || (status != 0 && out.tag == TAG_STRING) {
+            // Invalid UTF-8 can expand to a three-byte replacement character.
+            let size = bytes.utf8_chunks().try_fold(0usize, |size, chunk|
+                size.checked_add(chunk.valid().len())?.checked_add(if chunk.invalid().is_empty(){0}else{3}));
+            let size = size.filter(|&size|size <= limit).ok_or(Fault::MemoryExceeded)?;
+            let mut message = String::new();
+            message.try_reserve_exact(size).map_err(|_| Fault::MemoryExceeded)?;
+            for chunk in bytes.utf8_chunks() {
+                message.push_str(chunk.valid());
+                if !chunk.invalid().is_empty() { message.push(char::REPLACEMENT_CHARACTER); }
+            }
+            return Err(Fault::InvalidPlan(message));
+        }
+        if status == 0 {
+            if out.tag == TAG_STRING {
+                let text = std::str::from_utf8(bytes).map_err(|_|
+                    Fault::InvalidPlan(format!("NIF `{module}:{name}` returned invalid UTF-8")))?;
+                let mut result = String::new();
+                result.try_reserve_exact(length).map_err(|_| Fault::MemoryExceeded)?;
+                result.push_str(text);
+                return Ok(Some(Value::Text(result)));
+            }
+            let mut result = Vec::new();
+            result.try_reserve_exact(length).map_err(|_| Fault::MemoryExceeded)?;
+            result.extend_from_slice(bytes);
+            return Ok(Some(Value::Bytes(result)));
+        }
+    }
+    if status != 0 {
+        return Err(Fault::InvalidPlan(format!("NIF `{module}:{name}` failed with status {status}")));
+    }
     match out.tag {
         TAG_VOID => Ok(None),
         TAG_I64 => Ok(Some(Value::I64(out.data as i64))),
         TAG_U64 => Ok(Some(Value::U64(out.data))),
         TAG_F64 => Ok(Some(Value::Float(FloatValue::F64(out.data)))),
         TAG_BOOL => Ok(Some(Value::Bool(out.data != 0))),
-        TAG_STRING => {
-            let bytes = read_buf(out.data, out.len);
-            let s = String::from_utf8(bytes)
-                .map_err(|_| format!("NIF `{module}:{func_name}` returned invalid UTF-8"))?;
-            Ok(Some(Value::Text(s)))
-        }
-        TAG_BINARY => Ok(Some(Value::Bytes(read_buf(out.data, out.len)))),
-        other => Err(format!("NIF `{module}:{func_name}` returned unknown tag {other}")),
+        other => Err(Fault::InvalidPlan(format!("NIF `{module}:{name}` returned unknown tag {other}"))),
     }
 }
 
@@ -233,4 +285,33 @@ fn find_cdylib(dir: &Path, name: &str) -> Result<PathBuf, String> {
         "built NIF cdylib for `{name}` not found in {}",
         release_dir.display()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn native_results_are_bounded_and_freed_on_every_return() {
+        static RELEASED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn release(pointer: *mut u8, length: usize) {
+            unsafe { drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(pointer, length))); }
+            RELEASED.fetch_add(1, Ordering::Relaxed);
+        }
+        let result = |tag, status, payload: &[u8], limit| {
+            let data = Box::into_raw(payload.to_vec().into_boxed_slice()) as *mut u8;
+            let out = NifValue {tag, _pad:0, data:data as u64, len:payload.len() as u64};
+            decode_result("test","buffer",status,out,Some(release),limit)
+        };
+        for tag in [TAG_STRING,TAG_BINARY,TAG_ERROR] {
+            assert_eq!(result(tag,0,b"abcd",3),Err(crate::Fault::MemoryExceeded));
+        }
+        assert_eq!(result(TAG_ERROR,1,&[0xff],2),Err(crate::Fault::MemoryExceeded));
+        assert_eq!(result(TAG_ERROR,1,&[0xff],3),Err(crate::Fault::InvalidPlan("�".into())));
+        assert_eq!(result(TAG_STRING,0,b"abc",3),Ok(Some(Value::Text("abc".into()))));
+        assert!(matches!(result(TAG_BINARY,2,b"x",1),Err(crate::Fault::InvalidPlan(_))));
+        assert_eq!(result(TAG_BINARY,0,b"",0),Ok(Some(Value::Bytes(Vec::new()))));
+        assert_eq!(RELEASED.load(Ordering::Relaxed),8);
+    }
 }

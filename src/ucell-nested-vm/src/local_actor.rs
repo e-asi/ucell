@@ -271,6 +271,12 @@ impl Handle{
    let mut end=room;while end>0&&report.output[end]&0xc0==0x80{end-=1;}end
   };
   aggregate.output.extend_from_slice(&report.output[..end]);
+  let merge_label=|old:&'static str,new:&'static str|{
+   if new.is_empty()||old==new{old}else if old.is_empty(){new}else{"mixed"}
+  };
+  aggregate.stats.backend=merge_label(aggregate.stats.backend,report.stats.backend);
+  aggregate.stats.jit_frames=merge_label(aggregate.stats.jit_frames,report.stats.jit_frames);
+  aggregate.stats.jit_unaccounted|=report.stats.jit_unaccounted;
   aggregate.stats.fuel_used=aggregate.stats.fuel_used.saturating_add(report.stats.fuel_used);
   aggregate.stats.steps=aggregate.stats.steps.saturating_add(report.stats.steps);
   aggregate.stats.max_depth=aggregate.stats.max_depth.max(report.stats.max_depth);

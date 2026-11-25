@@ -7,7 +7,7 @@ ucell 是一门静态类型的 Actor 编程语言（源文件扩展名 `.cer`）
 ## 核心特性
 
 - **纯 Erlang 风格 + 静态类型**：扁平唯一模块名（`module math.` 可省略）、显式导出列表（`export [add/2, User].` / `export_all.`）、免 `import` 跨模块调用（`mod:func()`、`mod::Type`、`?mod:MACRO`）、`if` / `case` 模式匹配（支持 `A | B` 或模式与 `x @ Pat` 整值绑定）、区间循环 `for i in 0..n` / `0..=n`、字符串插值 `"hi ${name}"`、严格比较 `=:=` / `=/=`、系统宏 `?CASE` / `?IF`。
-- **双执行层与高性能**：Tier 0 字节码/MIR 解释器 + **Tier 1 内嵌 Cranelift JIT**（支持全量嵌套容器 `Tuple`/`Struct`/`Vec`/`Map` 含 `Enum`/`String`/`Heap<Term>`，零外部依赖）+ **LLVM 原生 AOT**。
+- **VM 默认使用 Cranelift JIT**。从首次调用起，普通函数、Actor 计算段和 Shell 提交都执行机器码。MIR 与字节码解释器供显式对照测试，`ucell build` 可生成 LLVM 原生 AOT 可执行文件。[执行器契约](docs/architecture/执行器共同约束与后端契约.md)
 - **统一工程与 4 种编译产物**：支持 `ucell.config`（兼容 `rebar.config`）与 `uMakefile`（兼容 `Emakefile`），内置 `ucell get-deps`（Git / 本地路径依赖与 `ucell.lock` 锁文件）和自动依赖拉取。
 - **Rust NIF 原生扩展（`ucell-nif`）**：在 `ucell.config` 中声明 `{nifs, [{lib, "native/lib"}]}`，直接编译 Rust `cdylib` 并在 `.cer` 中以 `lib:func(...)` 原生调用。
 - **24 个内置标准库模块（含 OTP 抽象层）**：涵盖基础/数值/集合/I/O/JSON/配置/HTTP/`std_term`（动态 `Term`/Any）以及 `std_gen_server`、`std_supervisor`、`std_application`、`std_distributed`，免 `import` 直调，配套 `ucell doc` 自动生成 [标准库 API 文档](docs/api/README.md)。

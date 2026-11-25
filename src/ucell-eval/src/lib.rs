@@ -272,6 +272,14 @@ pub fn evaluate_package_with_runtime(path:&std::path::Path,options:Options,runti
   Diagnostic::new("package","E_PACKAGE",error)])?;
  dispatch(ast,Mode::Program,options,runtime)
 }
+pub(crate) fn check_linked_jit(ast:Program)->std::result::Result<(),String>{
+ let managed=ast.items.iter().any(|item|matches!(item,Item::Function(f) if f.name=="main" && f.is_async))
+  ||ucellc_actor::local_actor::uses_operations(&ast,false);
+ let checked=if managed{asynchronous::check_linked_project(ast)}else{
+  prepare(ast,Mode::Program,false).and_then(|ast|execute_ast(&ast,"main",Options::default(),true)).map(|_|())
+ };
+ checked.map_err(|errors|errors.into_iter().map(|e|format!("{}: {}",e.code,e.message)).collect::<Vec<_>>().join("\n"))
+}
 fn dispatch(ast:Program,mode:Mode,options:Options,runtime:Runtime)->Result<Execution>{
  service_status::validate(&runtime)?;
  if let Some(node)=&runtime.node{node.validate().map_err(|e|vec![Diagnostic::new("arguments","E_NODE_CONFIG",e)])?;}
@@ -293,6 +301,9 @@ fn execute_ast(ast:&Program,entry:&str,options:Options,check_only:bool)->Result<
  let result_type=entry_function.signature.result.clone();
  let program=ucell_nested_vm::eval::Program::new(functions).map_err(|error|vec![
   Diagnostic::new("verify",error.code(),error.to_string())])?;
- let outcome=if check_only{asynchronous::empty_outcome()}else{program.run(entry,&[],options)};
+ let outcome=if check_only{
+  program.prepare_jit(entry).map_err(|error|vec![Diagnostic::new("jit",error.code(),error.to_string())])?;
+  asynchronous::empty_outcome()
+ }else{program.run(entry,&[],options)};
  Ok(Execution{outcome,result_type,checked_only:check_only})
 }

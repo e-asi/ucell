@@ -289,6 +289,11 @@ pub struct OwnedHandle(u64);
 
 impl OwnedHandle {
     pub fn raw(&self) -> u64 { self.0 }
+    /// Acquire a reference to a live process-local cell from a legacy raw
+    /// handle. Validate the generation and retain under the same slab lock.
+    pub fn try_retain(raw: u64) -> Option<Self> {
+        owned_retain_raw(raw).then(|| Self(raw))
+    }
     pub(crate) fn from_raw_retained(handle: u64) -> Self { Self(handle) }
 }
 impl Clone for OwnedHandle {
@@ -398,17 +403,19 @@ fn decode_handle(handle: u64) -> Result<(usize, u32), String> {
     let index = usize::try_from(slot - 1).map_err(|_| "owned handle out of range".to_string())?;
     Ok((index, generation))
 }
-fn owned_retain_raw(handle: u64) {
+fn owned_retain_raw(handle: u64) -> bool {
     use std::sync::atomic::Ordering;
-    let Ok((index, generation)) = decode_handle(handle) else { return; };
+    let Ok((index, generation)) = decode_handle(handle) else { return false; };
     let table = owned_cells().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(slot) = table.slots.get(index) {
         if slot.generation == generation {
             if let Some(cell) = slot.cell.as_ref() {
                 cell.refs.fetch_add(1, Ordering::AcqRel);
+                return true;
             }
         }
     }
+    false
 }
 fn owned_release_one(handle: u64) -> Option<Arc<OwnedCell>> {
     use std::sync::atomic::Ordering;
@@ -537,12 +544,12 @@ fn cell_read(handle: u64, expected: CellKind) -> Result<(Arc<S>, [u8; 16], V), S
     // never re-locks `owned_cells()`.
     Ok((Arc::clone(&cell.shape), cell.digest, cell.value.clone()))
 }
-fn cell_read_checked(
+fn cell_checked(
     handle: u64,
     expected: CellKind,
     expected_digest: &[u8; 16],
     mismatch_message: &str,
-) -> Result<V, String> {
+) -> Result<Arc<OwnedCell>, String> {
     let (index, generation) = decode_handle(handle)?;
     let cell = {
         let table = owned_cells().lock().map_err(|_| "owned cell table poisoned".to_string())?;
@@ -561,7 +568,7 @@ fn cell_read_checked(
         }
         Arc::clone(cell)
     };
-    Ok(cell.value.clone())
+    Ok(cell)
 }
 /// Local execution path (`own_new`): mint a handle for a logical value.
 pub(crate) fn owned_alloc(shape: &S, digest: &[u8; 16], value: &V) -> Result<u64, String> {
@@ -615,7 +622,7 @@ fn owned_execute(unpack: bool, shared_shape: &Arc<S>, digest: &[u8; 16], value: 
             V::U64(raw) => *raw,
             _ => return Err("owned handle must be u64".into()),
         };
-        return cell_read_checked(handle, CellKind::Owned, digest, "owned handle shape mismatch");
+        return cell_checked(handle, CellKind::Owned, digest, "owned handle shape mismatch").map(|c| c.value.clone());
     }
     let handle = cell_alloc_shared(CellKind::Owned, shared_shape, digest, value)?;
     Ok(V::Owned(OwnedHandle::from_raw_retained(handle)))
@@ -691,6 +698,19 @@ impl Prepared {
     pub fn digest(&self) -> &[u8; 16] { &self.digest }
     pub fn result_shape(&self) -> Option<&S> { self.signature.result.as_ref() }
 
+    /// Visit a resident payload outside the slab lock. The JIT can check its
+    /// size before copying it. Wire-format Heap nodes use the ordinary decoder.
+    pub fn with_local_payload<R>(&self, value: &V, read: impl FnOnce(&V) -> R) -> Result<R, String> {
+        let (kind, handle, mismatch) = match (&self.operation, value) {
+            (Operation::OwnedUnpack, V::Owned(h)) => (CellKind::Owned, h.raw(), "owned handle shape mismatch"),
+            (Operation::OwnedUnpack, V::U64(h)) => (CellKind::Owned, *h, "owned handle shape mismatch"),
+            (Operation::Unpack, V::Owned(h)) => (CellKind::LazyHeap, h.raw(), "heap node shape mismatch"),
+            _ => return Err("invalid local heap operand".into()),
+        };
+        let cell = cell_checked(handle, kind, &self.digest, mismatch)?;
+        Ok(read(&cell.value))
+    }
+
     pub fn execute(&self, args: &[&V]) -> Result<V, String> {
         if self.operation.owned() {
             let [value] = args else { return Err("owned intrinsic expects one value".into()); };
@@ -758,13 +778,8 @@ impl Prepared {
             });
         }
         match value {
-            V::Owned(handle) => {
-                let result = cell_read_checked(
-                    handle.raw(),
-                    CellKind::LazyHeap,
-                    &self.digest,
-                    "heap node shape mismatch",
-                );
+            V::Owned(_) => {
+                let result = self.with_local_payload(value, Clone::clone);
                 Ok(match result {
                     Ok(v) => V::Ok(Box::new(v)),
                     Err(error) => V::Err(Box::new(V::Text(error))),

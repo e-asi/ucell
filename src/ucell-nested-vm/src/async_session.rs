@@ -1,12 +1,12 @@
 //! Serial, bounded async submissions for the Shell.
 //!
-//! Each verified segment uses the ordinary session interpreter and its
+//! Each verified segment uses metered Cranelift code and its
 //! independent retained-value table. Async calls use an explicit parent stack;
 //! timers and explicitly admitted private Shared cells are driven externally.
 //! The default constructor has no Actor or I/O capabilities; the Shell owns
 //! persistent cell Actors and collects resources after each settled submission.
 //! All input/carry values are moved between segments, never deep-cloned by this
-//! driver. The interpreter budgets its own copies, and the driver accounts for
+//! driver. Compiled frames budget their own copies, and the driver accounts for
 //! the inputs and suspended parents that remain alive alongside that work.
 use std::collections::BTreeMap;
 use std::mem::size_of;
@@ -202,10 +202,12 @@ impl<'a> Runner<'a> {
             options.max_memory_bytes -= held;
             options.max_depth -= self.parents.len();
             let returned = segment.program.run_with_output(inputs.as_slice(), options, std::mem::take(&mut self.output));
-            // Previous inputs remain alive during the interpreter's budgeted
+            // Previous inputs remain alive during the compiled frame's budgeted
             // parameter copies, but can be dropped before moving its returns.
             drop(inputs);
             self.output = returned.outcome.output;
+            self.stats.backend = returned.outcome.stats.backend;
+            self.stats.jit_frames = returned.outcome.stats.jit_frames;
             if returned.outcome.stats.fuel_used > self.remaining {
                 return Err(Error::InvalidPlan("async segment exceeded its fuel ledger".into()));
             }
@@ -332,6 +334,7 @@ mod tests {
         let values = (0..64).map(Value::I64).collect::<Vec<_>>();
         let returned = program.run(&values, Options::default());
         assert_eq!(returned.outcome.error, None);
+        assert_eq!(returned.outcome.stats.backend, "cranelift-jit");
         assert_eq!(returned.outcome.reply, Some(Value::I64(1)));
         assert_eq!(returned.bindings.len(), 64);
         assert_eq!(returned.bindings[0], Value::I64(1));

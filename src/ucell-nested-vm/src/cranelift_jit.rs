@@ -28,6 +28,8 @@ use ucellc_parser::wide::WideInt;
 use crate::eval::{Error, Options, Outcome, Stats};
 use crate::Fault;
 
+mod arena;
+use arena::{Arena, ArenaVec};
 #[path = "cranelift_jit/binary.rs"]
 mod binary;
 #[path = "cranelift_jit/branches.rs"]
@@ -36,12 +38,17 @@ mod branches;
 mod codecs;
 #[path = "cranelift_jit/heap_cells.rs"]
 mod heap_cells;
+mod host_heap;
+mod host_call;
+mod slots;
+mod stack;
 #[path = "cranelift_jit/lower.rs"]
 mod lower;
 #[path = "cranelift_jit/map.rs"]
 mod map;
 #[path = "cranelift_jit/ops.rs"]
 mod ops;
+pub(crate) use ops::lower_int_binary;
 mod phi;
 #[path = "cranelift_jit/text.rs"]
 mod text;
@@ -52,10 +59,6 @@ mod sequence_views;
 #[path = "cranelift_jit/tests.rs"]
 mod tests;
 
-/// Maximum flattened scalar slots per MIR value (struct/sum).
-pub(super) const MAX_VALUE_SLOTS: usize = 16;
-/// Maximum flattened scalar slots for entry arguments or return values.
-pub(super) const MAX_ABI_SLOTS: usize = 32;
 /// Fuel granted per safepoint slice (balances loop speed vs cancel latency).
 const FUEL_SLICE: i64 = 16384;
 
@@ -71,6 +74,7 @@ pub(super) const FAULT_MEMORY: u32 = 8;
 pub(super) const FAULT_INVALID_VALUE: u32 = 9;
 pub(super) const FAULT_OUTPUT: u32 = 10;
 const FAULT_CODEC: u32 = 11;
+const FAULT_HOST_CALL: u32 = 12;
 
 pub(super) fn print_builtin_kind(name: &str) -> Option<u8> {
     match name {
@@ -84,7 +88,7 @@ pub(super) fn print_builtin_kind(name: &str) -> Option<u8> {
 
 /// Per-invocation runtime state passed to every JIT function as its first arg.
 #[repr(C)]
-pub(super) struct JitContext {
+pub(super) struct JitContext<'a> {
     pub slice_fuel: i64,
     pub depth: u64,
     pub max_depth: u64,
@@ -97,11 +101,11 @@ pub(super) struct JitContext {
     pub cancel_ptr: *const AtomicBool,
     pub has_deadline: bool,
     pub deadline: Instant,
-    pub arg_slots: [u64; MAX_ABI_SLOTS],
-    pub ret_slots: [u64; MAX_ABI_SLOTS],
+    arg_slots: slots::Slots<'a>,
+    ret_slots: slots::Slots<'a>,
     pub wide_tmp: [u64; 2],
-    pub vec_tmp: [u64; MAX_VALUE_SLOTS],
-    pub map_key_tmp: [u64; MAX_VALUE_SLOTS],
+    vec_tmp: slots::Slots<'a>,
+    map_key_tmp: slots::Slots<'a>,
     pub binaries: Vec<Vec<u8>>,
     binary_headers: Vec<vec::VecHeader<u8>>,
     binary_headers_ptr: *const vec::VecHeader<u8>,
@@ -109,8 +113,11 @@ pub(super) struct JitContext {
     pub(in crate::cranelift_jit) vec_headers: Vec<vec::VecHeader>,
     pub(in crate::cranelift_jit) vec_headers_ptr: *const vec::VecHeader,
     pub(in crate::cranelift_jit) maps: Vec<map::JitMap>,
-    pub(in crate::cranelift_jit) heap_cells: Vec<heap_cells::HeapCell>,
-    heap_cell_words: Vec<u64>,
+    pub(in crate::cranelift_jit) heap_cells: heap_cells::Cells,
+    heap_cell_words: ArenaVec<u64>,
+    host_cells: Vec<Value>,
+    host_heap_ops: *const host_heap::Operations,
+    host_calls: *const host_call::Calls,
     pub const_texts: *const Vec<String>,
     clone_plans: *const Vec<ClonePlan>,
     pub texts: Vec<String>,
@@ -119,15 +126,25 @@ pub(super) struct JitContext {
     string_key_cache: [Option<(u64, u64)>; map::KEY_CACHE_SIZE],
     pub output: Vec<u8>,
     pub max_output_bytes: usize,
+    /// Includes live logical guest frames, invocation arenas and ABI scratch.
     pub heap_bytes: usize,
     pub max_memory_bytes: usize,
     codec_error: Option<String>,
     peak_heap_bytes: usize,
+    // The currently executing scalar self-recursive tree cannot call out or
+    // allocate. Its next new depth starts exactly one frame below its peak.
+    scalar_next_depth: u64,
+    scalar_peak_bytes: usize,
 }
 
 pub(super) const OFF_SLICE_FUEL: i32 = offset_of!(JitContext, slice_fuel) as i32;
 pub(super) const OFF_MAX_DEPTH: i32 = offset_of!(JitContext, max_depth) as i32;
 pub(super) const OFF_PEAK_DEPTH: i32 = offset_of!(JitContext, peak_depth) as i32;
+pub(super) const OFF_LIVE_BYTES: i32 = offset_of!(JitContext, heap_bytes) as i32;
+pub(super) const OFF_MEMORY_LIMIT: i32 = offset_of!(JitContext, max_memory_bytes) as i32;
+pub(super) const OFF_MEMORY_PEAK: i32 = offset_of!(JitContext, peak_heap_bytes) as i32;
+pub(super) const OFF_SCALAR_NEXT_DEPTH: i32 = offset_of!(JitContext, scalar_next_depth) as i32;
+pub(super) const OFF_SCALAR_PEAK_BYTES: i32 = offset_of!(JitContext, scalar_peak_bytes) as i32;
 pub(super) const OFF_FAULT: i32 = offset_of!(JitContext, fault) as i32;
 pub(super) const OFF_ARG_SLOTS: i32 = offset_of!(JitContext, arg_slots) as i32;
 pub(super) const OFF_RET_SLOTS: i32 = offset_of!(JitContext, ret_slots) as i32;
@@ -253,38 +270,36 @@ pub(super) extern "C" fn jit_frem_f64(a: f64, b: f64) -> f64 {
 
 pub(super) extern "C" fn jit_print(ctx: *mut JitContext, kind: u8, val: u64) {
     let ctx = unsafe { &mut *ctx };
-    let chunk: String = match kind {
-        0 => match text::resolve_str(ctx, val) {
-            Some(s) => s.to_owned(),
-            None => {
-                ctx.fault = FAULT_INVALID_VALUE;
-                return;
-            }
-        },
-        1 => (val as i64).to_string(),
-        2 => val.to_string(),
-        3 => (if val != 0 { "true" } else { "false" }).to_owned(),
-        _ => {
-            ctx.fault = FAULT_INVALID_VALUE;
-            return;
+    // Borrow a text argument directly while growing the independent output buffer.
+    let mut output = std::mem::take(&mut ctx.output);
+    let previous = output.capacity();
+    let result = (|| {
+        let number;
+        let chunk = match kind {
+            0 => text::resolve_str(ctx, val).ok_or(FAULT_INVALID_VALUE)?,
+            1 => { number = (val as i64).to_string(); &number }
+            2 => { number = val.to_string(); &number }
+            3 => if val != 0 { "true" } else { "false" },
+            _ => return Err(FAULT_INVALID_VALUE),
+        };
+        let needed = output.len().checked_add(chunk.len()).ok_or(FAULT_OUTPUT)?;
+        if needed > ctx.max_output_bytes { return Err(FAULT_OUTPUT); }
+        if needed > previous {
+            let room = ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes);
+            let maximum = previous.saturating_add(room).min(ctx.max_output_bytes);
+            if needed > maximum { return Err(FAULT_MEMORY); }
+            let target = previous.saturating_mul(2).max(8).max(needed).min(maximum);
+            output.try_reserve_exact(target - output.len()).map_err(|_| FAULT_MEMORY)?;
+            if output.capacity() - previous > room { return Err(FAULT_MEMORY); }
         }
-    };
-    let next_len = ctx.output.len().saturating_add(chunk.len());
-    if next_len > ctx.max_output_bytes {
-        ctx.fault = FAULT_OUTPUT;
-        return;
+        output.extend_from_slice(chunk.as_bytes());
+        Ok(())
+    })();
+    match result {
+        Ok(()) => ctx.heap_bytes += output.capacity() - previous,
+        Err(code) => ctx.fault = code,
     }
-    let old_cap = ctx.output.capacity();
-    ctx.output.extend_from_slice(chunk.as_bytes());
-    let new_cap = ctx.output.capacity();
-    if new_cap > old_cap {
-        let next_heap = ctx.heap_bytes.saturating_add(new_cap - old_cap);
-        if next_heap > ctx.max_memory_bytes {
-            ctx.fault = FAULT_MEMORY;
-            return;
-        }
-        ctx.heap_bytes = next_heap;
-    }
+    ctx.output = output;
 }
 
 /// Flattened Cranelift scalar slot layout for a supported `ValueShape`.
@@ -297,9 +312,6 @@ impl ShapeLayout {
     pub fn of(shape: &ValueShape) -> Option<Self> {
         let mut slots = Vec::new();
         collect_slots(shape, &mut slots)?;
-        if slots.len() > MAX_VALUE_SLOTS {
-            return None;
-        }
         Some(Self { slots })
     }
 
@@ -435,14 +447,24 @@ fn collect_slots(shape: &ValueShape, out: &mut Vec<types::Type>) -> Option<()> {
             }
         }
     }
-    if out.len() > MAX_VALUE_SLOTS {
-        return None;
-    }
     Some(())
 }
 
+// Emit directly into the caller's scratch or into the final packed vector.
+pub(super) trait SlotBuffer: std::ops::Deref<Target = [u64]> {
+    fn push(&mut self, word: u64);
+}
+
+impl SlotBuffer for Vec<u64> {
+    fn push(&mut self, word: u64) { Vec::push(self, word); }
+}
+
+impl SlotBuffer for ArenaVec<u64> {
+    fn push(&mut self, word: u64) { ArenaVec::push(self, word); }
+}
+
 /// Encode a `Value` into flattened `u64` ABI slots (for entry arguments).
-pub(super) fn encode_value(shape: &ValueShape, value: &Value, out: &mut Vec<u64>) -> Option<()> {
+pub(super) fn encode_value(shape: &ValueShape, value: &Value, out: &mut impl SlotBuffer) -> Option<()> {
     match (shape, value) {
         (ValueShape::I64, Value::I64(v)) => out.push(*v as u64),
         (ValueShape::U64, Value::U64(v)) => out.push(*v),
@@ -598,8 +620,14 @@ pub(super) fn decode_value(shape: &ValueShape, slots: &[u64]) -> Option<(Value, 
     }
 }
 
-fn is_carrier_name(name: &str) -> bool {
-    name.starts_with("__ucell_heap_") || name.starts_with("__ucell_owned_")
+fn is_heap_carrier(shape: &ValueShape) -> bool {
+    let ValueShape::Struct { name, fields } = shape else { return false };
+    let [(field, ty)] = fields.as_slice() else { return false };
+    field == "__ucell_heap_bytes" && match ty {
+        ValueShape::Binary => name.starts_with("__ucell_heap_"),
+        ValueShape::U64 => name.starts_with("__ucell_owned_"),
+        _ => false,
+    }
 }
 
 pub(super) fn needs_deep_clone(shape: &ValueShape) -> bool {
@@ -611,8 +639,8 @@ pub(super) fn needs_deep_clone(shape: &ValueShape) -> bool {
         | ValueShape::Array(_, _)
         | ValueShape::Slice(_)
         | ValueShape::Map(_) => true,
-        ValueShape::Struct { name, fields } => {
-            !is_carrier_name(name) && fields.iter().any(|(_, f)| needs_deep_clone(f))
+        ValueShape::Struct { fields, .. } => {
+            !is_heap_carrier(shape) && fields.iter().any(|(_, f)| needs_deep_clone(f))
         }
         ValueShape::Option(inner) => needs_deep_clone(inner),
         ValueShape::Result(ok, err) => needs_deep_clone(ok) || needs_deep_clone(err),
@@ -713,7 +741,7 @@ fn deep_clone_slots(ctx: &mut JitContext, plan: &ClonePlan, slots: &mut [u64]) -
             if !matches!(elem.action, CloneAction::Copy) {
                 let idx = new_h as usize;
                 let elem_slots = ctx.vecs[idx].elem_slots;
-                let mut data = std::mem::take(&mut ctx.vecs[idx].data);
+                let mut data = std::mem::replace(&mut ctx.vecs[idx].data, ArenaVec::new_in(Arena));
                 let count = data.len() / elem_slots;
                 for i in 0..count {
                     let start = i * elem_slots;
@@ -799,19 +827,15 @@ pub(super) extern "C" fn jit_deep_clone(ctx: *mut JitContext, shape_id: u32) {
         ctx.fault = FAULT_INVALID_VALUE;
         return;
     };
-    let n = shape.width;
-    let mut tmp = ctx.vec_tmp;
-    if deep_clone_slots(ctx, shape, &mut tmp[..n]) {
-        ctx.vec_tmp[..n].copy_from_slice(&tmp[..n]);
-    }
+    let mut tmp = std::mem::replace(&mut ctx.vec_tmp, slots::Slots::from(&mut [][..]));
+    deep_clone_slots(ctx, shape, &mut tmp[..shape.width]);
+    ctx.vec_tmp = tmp;
 }
 
 fn contains_carrier(shape: &ValueShape) -> bool {
     match shape {
-        ValueShape::Struct { name, fields } => {
-            name.starts_with("__ucell_heap_")
-                || name.starts_with("__ucell_owned_")
-                || fields.iter().any(|(_, f)| contains_carrier(f))
+        ValueShape::Struct { fields, .. } => {
+            is_heap_carrier(shape) || fields.iter().any(|(_, f)| contains_carrier(f))
         }
         ValueShape::Option(inner)
         | ValueShape::Vector(inner)
@@ -826,6 +850,11 @@ fn contains_carrier(shape: &ValueShape) -> bool {
             .is_ok_and(|(k, v)| contains_carrier(k) || contains_carrier(v)),
         _ => false,
     }
+}
+
+fn has_carrier_abi(func: &Function) -> bool {
+    func.signature.parameters.iter().any(contains_carrier)
+        || func.signature.result.as_ref().is_some_and(contains_carrier)
 }
 
 fn is_unhandled_intrinsic(name: &str) -> bool {
@@ -849,18 +878,6 @@ fn function_locally_eligible(func: &Function) -> Option<Vec<String>> {
         || ucellc_parser::value_builtins::ValueBuiltin::from_name(&func.name).is_some()
     {
         return None;
-    }
-    let mut param_slots = 0usize;
-    for p in &func.signature.parameters {
-        param_slots += ShapeLayout::of(p)?.slots.len();
-    }
-    if param_slots > MAX_ABI_SLOTS {
-        return None;
-    }
-    if let Some(res) = &func.signature.result {
-        if ShapeLayout::of(res)?.slots.len() > MAX_ABI_SLOTS {
-            return None;
-        }
     }
     for kind in &func.kinds {
         ShapeLayout::of(kind)?;
@@ -1093,7 +1110,7 @@ fn check_block(func: &Function, block: &BasicBlock, callees: &mut Vec<String>) -
                 }
             }
             Op::Call { name, .. } => {
-                if codecs::operation(name).is_some() {
+                if codecs::operation(name).is_some() || host_call::recognizes(name) {
                     continue;
                 }
                 if is_unhandled_intrinsic(name) {
@@ -1104,6 +1121,7 @@ fn check_block(func: &Function, block: &BasicBlock, callees: &mut Vec<String>) -
                 }
             }
             Op::CallUnit { name, .. } => {
+                if host_call::recognizes(name) { continue; }
                 if is_unhandled_intrinsic(name) {
                     return None;
                 }
@@ -1183,16 +1201,17 @@ struct EntryInfo {
     param_shapes: Vec<ValueShape>,
     result_shape: Option<ValueShape>,
     frame_bytes: usize,
+    native_stack: stack::StackPlan,
 }
 
 // Trampolines never escape their module. Request explicit cleanup even on a
-// partial build. Cranelift 0.116 lacks Windows page deallocation in PtrLen.
-struct CodeMemory(Option<JITModule>);
+// partial build.
+pub(crate) struct CodeMemory(pub(crate) Option<JITModule>);
 
 impl Drop for CodeMemory {
     fn drop(&mut self) {
         if let Some(module) = self.0.take() {
-            // Only CompiledProgram::run can call a trampoline, with a live borrow.
+            // Every callable entry requires a live borrow of its owning code.
             unsafe { module.free_memory() }
         }
     }
@@ -1200,10 +1219,14 @@ impl Drop for CodeMemory {
 
 /// Native code for a reachable group of functions.
 pub(crate) struct CompiledProgram {
+    scratch: slots::ScratchLayout,
     _module: CodeMemory,
     entries: HashMap<String, EntryInfo>,
     const_texts: Vec<String>,
     clone_plans: Vec<ClonePlan>,
+    host_heap_ops: host_heap::Operations,
+    host_calls: host_call::Calls,
+    carrier_abi: bool,
 }
 
 // Safety: After `finalize_definitions()`, the executable pages in `JITModule`
@@ -1214,8 +1237,18 @@ unsafe impl Sync for CompiledProgram {}
 /// Each published entry shares the module and its constant/clone tables with
 /// its callees. Only a cold cache miss takes the compiler lock.
 pub(crate) struct EntryCache {
-    entries: Vec<OnceLock<Option<Arc<CompiledProgram>>>>,
+    entries: Vec<OnceLock<Result<Arc<CompiledProgram>, CompileFailure>>>,
     compiler: Mutex<()>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum CompileFailure {
+    NeedsResumable,
+    Invalid(String),
+}
+
+impl From<String> for CompileFailure {
+    fn from(message: String) -> Self { Self::Invalid(message) }
 }
 
 impl EntryCache {
@@ -1224,40 +1257,45 @@ impl EntryCache {
     }
 
     pub(crate) fn is_compiled(&self) -> bool {
-        self.entries.iter().any(|slot| slot.get().is_some_and(Option::is_some))
+        self.entries.iter().any(|slot| slot.get().is_some_and(Result::is_ok))
     }
 
-    pub(crate) fn get<'a>(
+    pub(crate) fn require<'a>(
         &self, entry: &str, lookup: impl Fn(&str) -> Option<(usize, &'a Function)>,
-    ) -> Option<&CompiledProgram> {
-        let (id, root) = lookup(entry)?;
+    ) -> Result<&CompiledProgram, CompileFailure> {
+        let (id, root) = lookup(entry).ok_or_else(|| format!("unknown JIT entry {entry}"))?;
         let slot = &self.entries[id];
-        if let Some(cached) = slot.get() { return cached.as_deref(); }
+        if let Some(cached) = slot.get() { return cached.as_deref().map_err(Clone::clone); }
         let _guard = self.compiler.lock().unwrap_or_else(|e| e.into_inner());
         if slot.get().is_none() {
-            if let Ok(program) = CompiledProgram::compile(root, |name| lookup(name).map(|(_, f)| f)) {
-                let program = Arc::new(program);
-                for name in program.entries.keys() {
-                    let (callee, _) = lookup(name).expect("compiled function in verified program");
-                    let _ = self.entries[callee].set(Some(Arc::clone(&program)));
+            match CompiledProgram::compile(root, |name| lookup(name).map(|(_, f)| f)) {
+                Ok(compiled) if compiled.supports(entry) => {
+                    let program = Arc::new(compiled);
+                    for name in program.entries.keys() {
+                        let (callee, _) = lookup(name).expect("compiled function in verified program");
+                        let _ = self.entries[callee].set(Ok(Arc::clone(&program)));
+                    }
                 }
+                Ok(_) => { let _ = slot.set(Err(CompileFailure::Invalid(format!("missing compiled trampoline for {entry}")))); }
+                Err(reason) => { let _ = slot.set(Err(reason)); }
             }
-            if slot.get().is_none() { let _ = slot.set(None); }
         }
-        slot.get()?.as_deref()
+        slot.get().expect("initialized under compiler lock").as_deref().map_err(Clone::clone)
     }
 }
 
 impl CompiledProgram {
-    fn compile<'a>(root: &'a Function, lookup: impl Fn(&str) -> Option<&'a Function>) -> Result<Self, String> {
+    fn compile<'a>(root: &'a Function, lookup: impl Fn(&str) -> Option<&'a Function>) -> Result<Self, CompileFailure> {
         let mut by_name = HashMap::new();
+        let mut edges = HashMap::new();
         let mut pending = vec![root];
         while let Some(func) = pending.pop() {
             if by_name.insert(func.name.as_str(), func).is_some() { continue; }
-            let callees = function_locally_eligible(func).ok_or_else(|| format!("unsupported JIT function {}", func.name))?;
-            for name in callees {
-                pending.push(lookup(&name).ok_or_else(|| format!("missing callee {name}"))?);
+            let callees = function_locally_eligible(func).ok_or(CompileFailure::NeedsResumable)?;
+            for name in &callees {
+                pending.push(lookup(name).ok_or_else(|| format!("missing callee {name}"))?);
             }
+            edges.insert(func.name.as_str(), callees);
         }
 
         let mut flag_builder = settings::builder();
@@ -1291,6 +1329,7 @@ impl CompiledProgram {
         builder.symbol("ucell_jit_vec_cap", vec::jit_vec_cap as *const u8);
         builder.symbol("ucell_jit_vec_push1", vec::jit_vec_push1 as *const u8);
         builder.symbol("ucell_jit_vec_push_tmp", vec::jit_vec_push_tmp as *const u8);
+        builder.symbol("ucell_jit_vec_push_tmp_len", vec::jit_vec_push_tmp_len as *const u8);
         builder.symbol("ucell_jit_vec_set1", vec::jit_vec_set1 as *const u8);
         builder.symbol("ucell_jit_vec_set_tmp", vec::jit_vec_set_tmp as *const u8);
         builder.symbol("ucell_jit_vec_insert1", vec::jit_vec_insert1 as *const u8);
@@ -1328,6 +1367,8 @@ impl CompiledProgram {
         builder.symbol("ucell_jit_text_truncate", text::jit_text_truncate as *const u8);
         builder.symbol("ucell_jit_text_query", text::jit_text_query as *const u8);
         builder.symbol("ucell_jit_heap_pack", heap_cells::jit_heap_pack as *const u8);
+        builder.symbol("ucell_jit_host_heap", host_heap::jit_host_heap as *const u8);
+        builder.symbol("ucell_jit_host_call", host_call::invoke as *const u8);
         builder.symbol("ucell_jit_heap_unpack", heap_cells::jit_heap_unpack as *const u8);
         builder.symbol("ucell_jit_deep_clone", jit_deep_clone as *const u8);
         let mut memory = CodeMemory(Some(JITModule::new(builder)));
@@ -1354,12 +1395,22 @@ impl CompiledProgram {
         // 2. Define internal functions and C-ABI entry trampolines.
         let mut trampoline_ids: Vec<(String, FuncId, &Function)> = Vec::with_capacity(names.len());
         let mut ctx = module.make_context();
-        let mut const_texts: Vec<String> = Vec::new();
+        let mut const_texts = Vec::new();
         let mut clone_shapes: Vec<ValueShape> = Vec::new();
+        let carrier_abi = has_carrier_abi(root);
+        let use_host_cells = carrier_abi || by_name.values().any(|function| function.blocks.iter()
+            .flat_map(|block| &block.operations).any(|op| match op {
+                Op::Call { name, args, .. } if host_call::recognizes(name) =>
+                    args.iter().any(|arg| contains_carrier(&function.kinds[arg.0])),
+                _ => false,
+            }));
+        let mut frame_sizes = HashMap::new();
+        let mut host_calls = host_call::Calls::default();
+        let mut host_heap_ops = host_heap::Operations::default();
         for &name in &names {
             let func = by_name[name];
             let id = internal_ids[name];
-            lower::compile_function(
+            let frame_bytes = lower::compile_function(
                 module,
                 &mut ctx,
                 func,
@@ -1369,7 +1420,15 @@ impl CompiledProgram {
                 &helpers,
                 &mut const_texts,
                 &mut clone_shapes,
+                use_host_cells.then_some(&mut host_heap_ops),
+                &mut host_calls,
             )?;
+            frame_sizes.insert(name, frame_bytes);
+            // Both ABIs use one slot per carrier, but only the host ABI retains
+            // VM values. Publish each entry from its matching specialization.
+            if has_carrier_abi(func) != carrier_abi {
+                continue;
+            }
             let tramp_id = lower::compile_trampoline(module, &mut ctx, func, id)?;
             trampoline_ids.push((name.to_string(), tramp_id, func));
         }
@@ -1378,18 +1437,12 @@ impl CompiledProgram {
             .finalize_definitions()
             .map_err(|e| format!("finalize cranelift module: {e}"))?;
 
+        let mut stack_plans = stack::StackPlan::for_entries(&edges, &frame_sizes);
         let mut entries = HashMap::with_capacity(trampoline_ids.len());
         for (name, tramp_id, func) in trampoline_ids {
-            // Never publish entries whose ABI parameters or return value carry
-            // invocation-local `Heap<T>` / `Owned<T>` handles (C6/C7/C8 boundary).
-            let exposes_carrier = func.signature.parameters.iter().any(contains_carrier)
-                || func.signature.result.as_ref().is_some_and(contains_carrier);
-            if exposes_carrier {
-                continue;
-            }
             let code_ptr = module.get_finalized_function(tramp_id);
             let trampoline: EntryTrampoline = unsafe { std::mem::transmute(code_ptr) };
-            let frame_bytes = func.kinds.len().saturating_mul(size_of::<Value>());
+            let frame_bytes = logical_frame_bytes(func);
             entries.insert(
                 name,
                 EntryInfo {
@@ -1397,15 +1450,20 @@ impl CompiledProgram {
                     param_shapes: func.signature.parameters.clone(),
                     result_shape: func.signature.result.clone(),
                     frame_bytes,
+                    native_stack: stack_plans.remove(func.name.as_str()).expect("compiled stack plan"),
                 },
             );
         }
 
         Ok(Self {
             _module: memory,
+            scratch: slots::ScratchLayout::for_functions(by_name.values().copied())?,
+            carrier_abi,
+            host_heap_ops,
+            host_calls,
             entries,
             const_texts,
-            clone_plans: clone_shapes.iter().map(ClonePlan::new).collect::<Option<_>>().ok_or("unsupported clone layout")?,
+            clone_plans: clone_shapes.iter().map(ClonePlan::new).collect::<Option<_>>().ok_or_else(|| "unsupported clone layout".to_owned())?,
         })
     }
 
@@ -1418,18 +1476,24 @@ impl CompiledProgram {
         entry: &str,
         parameters: &[Value],
         options: &Options,
+        run_stackless: impl FnOnce() -> Outcome,
     ) -> Option<Outcome> {
         let info = self.entries.get(entry)?;
-        if parameters.len() != info.param_shapes.len() {
-            return None;
+        if !info.native_stack.fits(options.max_depth) {
+            return Some(run_stackless());
         }
-
         let make_outcome = |reply, stats, error| Outcome {
             reply,
             output: Vec::new(),
             stats,
             error,
         };
+        let entry_error = |error| Some(make_outcome(
+            None, Stats { backend: "cranelift-jit", ..Stats::default() }, Some(error),
+        ));
+        if parameters.len() != info.param_shapes.len() {
+            return entry_error(Error::InvalidValue("entry parameter count mismatch".into()));
+        }
 
         // Pre-entry control checks.
         if let Some(flag) = &options.cancel {
@@ -1477,6 +1541,20 @@ impl CompiledProgram {
             ));
         }
 
+        let words = self.scratch.words();
+        let extra = if words > slots::INLINE_WORDS { words * size_of::<u64>() } else { 0 };
+        if extra > options.max_memory_bytes - info.frame_bytes {
+            return entry_error(Error::MemoryExceeded);
+        }
+        let mut inline = [0; slots::INLINE_WORDS];
+        let mut overflow;
+        let storage = if words <= inline.len() { &mut inline[..words] } else {
+            overflow = Vec::new();
+            if overflow.try_reserve_exact(words).is_err() { return entry_error(Error::MemoryExceeded); }
+            overflow.resize(words, 0);
+            &mut overflow
+        };
+        let [arg_slots, ret_slots, vec_tmp, map_key_tmp] = self.scratch.split(storage);
         let initial_slice = options.fuel.min(FUEL_SLICE as u64) as i64;
         let mut ctx = JitContext {
             slice_fuel: initial_slice,
@@ -1495,11 +1573,11 @@ impl CompiledProgram {
                 .map_or(std::ptr::null(), |arc| arc.as_ref() as *const AtomicBool),
             has_deadline: options.deadline.is_some(),
             deadline: options.deadline.unwrap_or_else(Instant::now),
-            arg_slots: [0; MAX_ABI_SLOTS],
-            ret_slots: [0; MAX_ABI_SLOTS],
+            arg_slots,
+            ret_slots,
             wide_tmp: [0; 2],
-            vec_tmp: [0; MAX_VALUE_SLOTS],
-            map_key_tmp: [0; MAX_VALUE_SLOTS],
+            vec_tmp,
+            map_key_tmp,
             binaries: Vec::new(),
             binary_headers: Vec::new(),
             binary_headers_ptr: std::ptr::null(),
@@ -1507,41 +1585,86 @@ impl CompiledProgram {
             vec_headers: Vec::new(),
             vec_headers_ptr: std::ptr::null(),
             maps: Vec::new(),
-            heap_cells: Vec::new(),
-            heap_cell_words: Vec::new(),
-            const_texts: &self.const_texts as *const Vec<String>,
+            heap_cells: heap_cells::Cells::new(),
+            heap_cell_words: ArenaVec::new_in(Arena),
+            host_cells: Vec::new(),
+            host_heap_ops: &self.host_heap_ops,
+            host_calls: &self.host_calls,
+            const_texts: &self.const_texts,
             clone_plans: &self.clone_plans,
             texts: Vec::new(),
             map_strings: indexmap::IndexSet::new(),
             string_key_cache: [None; map::KEY_CACHE_SIZE],
             output: Vec::new(),
             max_output_bytes: options.max_output_bytes,
-            heap_bytes: 0,
-            max_memory_bytes: options.max_memory_bytes - info.frame_bytes,
+            heap_bytes: extra + info.frame_bytes,
+            max_memory_bytes: options.max_memory_bytes,
             codec_error: None,
             peak_heap_bytes: 0,
+            scalar_next_depth: 0,
+            scalar_peak_bytes: 0,
         };
-        let mut encoded = Vec::with_capacity(MAX_ABI_SLOTS);
+        let mut encoded = Vec::new();
         for (shape, val) in info.param_shapes.iter().zip(parameters.iter()) {
             // Invalid host values need the same diagnostics as interpreted entry calls.
-            shape.validate_value(val).ok()?;
-            encode_entry_value(&mut ctx, shape, val, &mut encoded)?;
+            if let Err(error) = shape.validate_value(val) {
+                return entry_error(Error::InvalidValue(error.0));
+            }
+            let (size, work) = match crate::eval::entry_copy_cost(val, shape) {
+                Ok(cost) => cost,
+                Err(error) => return entry_error(error),
+            };
+            if size > ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes) {
+                return entry_error(Error::MemoryExceeded);
+            }
+            ctx.slice_fuel = ctx.slice_fuel.saturating_sub(i64::try_from(work).unwrap_or(i64::MAX));
+            if ctx.slice_fuel < 0 {
+                match u32::from(jit_safepoint(&mut ctx)) {
+                    FAULT_NONE => {},
+                    FAULT_DEADLINE => return entry_error(Error::DeadlineExceeded),
+                    FAULT_CANCELLED => return entry_error(Error::Cancelled),
+                    _ => return Some(make_outcome(None, Stats {
+                        backend: "cranelift-jit", fuel_used: options.fuel, ..Stats::default()
+                    }, Some(Error::FuelExceeded))),
+                }
+            }
+            let encoded_arg = encode_entry_value(&mut ctx, shape, val, &mut encoded);
+            if ctx.fault == FAULT_MEMORY || ctx.heap_bytes > ctx.max_memory_bytes {
+                return entry_error(Error::MemoryExceeded);
+            }
+            if encoded_arg.is_none() {
+                return entry_error(Error::InvalidValue("unsupported host argument representation".into()));
+            }
         }
-        if encoded.len() > MAX_ABI_SLOTS || ctx.heap_bytes > ctx.max_memory_bytes {
-            return None;
+        if encoded.len() > ctx.arg_slots.len() {
+            return entry_error(Error::InvalidPlan("JIT argument area is smaller than the encoded call".into()));
         }
         ctx.arg_slots[..encoded.len()].copy_from_slice(&encoded);
 
+        // The root is live while importing arguments and exporting its reply.
+        // Guest prologues charge it themselves during machine-code execution.
+        ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
+        ctx.heap_bytes -= info.frame_bytes;
         let status = unsafe { (info.trampoline)(&mut ctx as *mut JitContext) };
+        if status == 0 && ctx.fault == FAULT_NONE {
+            ctx.heap_bytes += info.frame_bytes;
+            // The exported Value tree can be much larger than its packed slots.
+            // A scalar reply has no host-side child allocation.
+            if let Some(shape) = info.result_shape.as_ref().filter(|shape| self.carrier_abi ||
+                !matches!(shape, ValueShape::I64 | ValueShape::U64 | ValueShape::Wide(_)
+                    | ValueShape::Narrow(_) | ValueShape::Float(_) | ValueShape::Char
+                    | ValueShape::Bool | ValueShape::Atom)) {
+                if let Err(fault) = host_heap::check_result(&mut ctx, shape) {
+                    ctx.fault = fault;
+                }
+            }
+        }
 
         let tail = (ctx.slice_granted as i128 - ctx.slice_fuel as i128).max(0) as u64;
         ctx.fuel_used = ctx.fuel_used.saturating_add(tail);
 
         let actual_peak_depth = ctx.max_depth.saturating_sub(ctx.peak_depth);
-        let peak_memory_bytes = info
-            .frame_bytes
-            .saturating_mul((actual_peak_depth as usize).max(1))
-            .saturating_add(ctx.peak_heap_bytes.max(ctx.heap_bytes));
+        let peak_memory_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
         let stats = Stats {
             fuel_used: ctx.fuel_used,
             steps: ctx.fuel_used,
@@ -1549,6 +1672,7 @@ impl CompiledProgram {
             peak_memory_bytes,
             jit_unaccounted: false,
             backend: "cranelift-jit",
+            jit_frames: "native-stack",
         };
         let output = std::mem::take(&mut ctx.output);
 
@@ -1570,6 +1694,7 @@ impl CompiledProgram {
                 FAULT_INVALID_VALUE => Error::InvalidValue("invalid value in JIT operation".into()),
                 FAULT_OUTPUT => Error::OutputExceeded,
                 FAULT_CODEC => Error::InvalidValue(ctx.codec_error.take().unwrap_or_default()),
+                FAULT_HOST_CALL => Error::InvalidPlan(ctx.codec_error.take().unwrap_or_default()),
                 _ => Error::Runtime(Fault::ExplicitTrap),
             };
             return Some(Outcome {
@@ -1582,8 +1707,11 @@ impl CompiledProgram {
 
         let reply = match &info.result_shape {
             Some(shape) => {
-                let (val, _) = decode_entry_value(&ctx, shape, &ctx.ret_slots)?;
-                Some(val)
+                match decode_entry_value(&ctx, shape, &ctx.ret_slots) {
+                    Some((value, _)) => Some(value),
+                    None => return Some(Outcome { reply: None, output, stats,
+                        error: Some(Error::InvalidValue("invalid JIT result at host boundary".into())) }),
+                }
             }
             None => None,
         };
@@ -1596,11 +1724,36 @@ impl CompiledProgram {
     }
 }
 
+fn logical_frame_bytes(function: &Function) -> usize {
+    function.kinds.len() * size_of::<Value>()
+}
+
+fn encode_sequence(ctx: &mut JitContext, elem: &ValueShape, elements: &[Value]) -> Option<(usize, ArenaVec<u64>)> {
+    let width = ShapeLayout::of(elem)?.slots.len();
+    let mut data = ArenaVec::with_capacity_in(elements.len().checked_mul(width)?, Arena);
+    match elem {
+        ValueShape::U64 => for item in elements {
+            let Value::U64(v) = item else { return None };
+            data.push(*v);
+        },
+        ValueShape::I64 => for item in elements {
+            let Value::I64(v) = item else { return None };
+            data.push(*v as u64);
+        },
+        ValueShape::Bool => for item in elements {
+            let Value::Bool(v) = item else { return None };
+            data.push(u64::from(*v));
+        },
+        _ => for item in elements { encode_entry_value(ctx, elem, item, &mut data)?; },
+    }
+    Some((width, data))
+}
+
 fn encode_entry_value(
     ctx: &mut JitContext,
     shape: &ValueShape,
     value: &Value,
-    out: &mut Vec<u64>,
+    out: &mut impl SlotBuffer,
 ) -> Option<()> {
     match (shape, value) {
         (ValueShape::Binary, Value::Bytes(bytes)) => {
@@ -1616,11 +1769,7 @@ fn encode_entry_value(
             Some(())
         }
         (ValueShape::Vector(elem), Value::Vector { elements, capacity }) => {
-            let elem_slots = ShapeLayout::of(elem)?.slots.len();
-            let mut data = Vec::with_capacity(elements.len() * elem_slots);
-            for item in elements {
-                encode_entry_value(ctx, elem, item, &mut data)?;
-            }
+            let (elem_slots, data) = encode_sequence(ctx, elem, elements)?;
             let max_len = shape.sequence_capacity().unwrap_or(elements.len().max(1));
             let logical_cap = (*capacity).max(elements.len());
             ctx.heap_bytes = ctx.heap_bytes.saturating_add(data.capacity().saturating_mul(8));
@@ -1638,11 +1787,7 @@ fn encode_entry_value(
         }
         (ValueShape::Array(elem, _), Value::Array(elements))
         | (ValueShape::Slice(elem), Value::Slice(elements)) => {
-            let elem_slots = ShapeLayout::of(elem)?.slots.len();
-            let mut data = Vec::with_capacity(elements.len() * elem_slots);
-            for item in elements {
-                encode_entry_value(ctx, elem, item, &mut data)?;
-            }
+            let (elem_slots, data) = encode_sequence(ctx, elem, elements)?;
             let max_len = shape.sequence_capacity().unwrap_or(elements.len().max(1));
             ctx.heap_bytes = ctx.heap_bytes.saturating_add(data.capacity().saturating_mul(8));
             let id = vec::push_vec(
@@ -1692,6 +1837,11 @@ fn encode_entry_value(
             // Encoding the values may already have appended their nested maps.
             out.push(ctx.maps.len() as u64);
             ctx.maps.push(map);
+            Some(())
+        }
+        (ValueShape::Struct { .. }, Value::Record(vals)) if is_heap_carrier(shape) => {
+            let [field] = vals.as_slice() else { return None };
+            out.push(host_heap::import(ctx, field)?);
             Some(())
         }
         (ValueShape::Struct { fields, .. }, Value::Record(vals)) => {
@@ -1772,6 +1922,10 @@ fn decode_entry_value(
     slots: &[u64],
 ) -> Option<(Value, usize)> {
     match shape {
+        ValueShape::Struct { .. } if is_heap_carrier(shape) => {
+            let field = ctx.host_cells.get(*slots.first()? as usize)?.clone();
+            Some((Value::Record(vec![field]), 1))
+        }
         ValueShape::Binary => {
             let bytes = ctx.binaries.get(*slots.first()? as usize)?.clone();
             Some((Value::Bytes(bytes), 1))
@@ -1780,39 +1934,26 @@ fn decode_entry_value(
             let s = text::resolve_str(ctx, *slots.first()?)?.to_owned();
             Some((Value::Text(s), 1))
         }
-        ValueShape::Vector(elem) => {
+        ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
             let v = ctx.vecs.get(*slots.first()? as usize)?;
-            let count = v.len();
-            let mut elements = Vec::with_capacity(count);
-            for i in 0..count {
-                let slice = &v.data[i * v.elem_slots..(i + 1) * v.elem_slots];
-                let (item, _) = decode_entry_value(ctx, elem, slice)?;
-                elements.push(item);
-            }
-            let cap = v.cap_elems().max(elements.len());
-            Some((Value::Vector { elements, capacity: cap }, 1))
-        }
-        ValueShape::Array(elem, _) => {
-            let v = ctx.vecs.get(*slots.first()? as usize)?;
-            let count = v.len();
-            let mut elements = Vec::with_capacity(count);
-            for i in 0..count {
-                let slice = &v.data[i * v.elem_slots..(i + 1) * v.elem_slots];
-                let (item, _) = decode_entry_value(ctx, elem, slice)?;
-                elements.push(item);
-            }
-            Some((Value::Array(elements), 1))
-        }
-        ValueShape::Slice(elem) => {
-            let v = ctx.vecs.get(*slots.first()? as usize)?;
-            let count = v.len();
-            let mut elements = Vec::with_capacity(count);
-            for i in 0..count {
-                let slice = &v.data[i * v.elem_slots..(i + 1) * v.elem_slots];
-                let (item, _) = decode_entry_value(ctx, elem, slice)?;
-                elements.push(item);
-            }
-            Some((Value::Slice(elements), 1))
+            let elements: Vec<Value> = match elem.as_ref() {
+                ValueShape::U64 => v.data.iter().copied().map(Value::U64).collect(),
+                ValueShape::I64 => v.data.iter().map(|&n| Value::I64(n as i64)).collect(),
+                ValueShape::Bool => v.data.iter().map(|&n| Value::Bool(n != 0)).collect(),
+                _ => {
+                    let mut result = Vec::with_capacity(v.len());
+                    for child in v.data.chunks_exact(v.elem_slots) {
+                        result.push(decode_entry_value(ctx, elem, child)?.0);
+                    }
+                    result
+                }
+            };
+            let value = match shape {
+                ValueShape::Vector(_) => Value::Vector { capacity: v.cap_elems().max(elements.len()), elements },
+                ValueShape::Array(..) => Value::Array(elements),
+                _ => Value::Slice(elements),
+            };
+            Some((value, 1))
         }
         ValueShape::Map(_) => {
             let (k_shape, v_shape) = shape.map_parts().ok()?;

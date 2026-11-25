@@ -43,6 +43,7 @@ pub struct ActorPlan{
  pub(crate) call_program:Arc<HashMap<String,Arc<Function>>>,
  pub(crate) source:Option<Arc<Program>>,
  pub(crate) actor_name:String,
+ jit:Arc<crate::resumable_jit::Cache>,
 }
 impl ActorPlan{
  pub fn compile_source(source:&str,file:&str,actor:&str,version:u32)->Result<Self,Fault>{
@@ -59,8 +60,8 @@ impl ActorPlan{
   plan.source=Some(Arc::new(program.clone()));
   Ok(plan)
  }
- /// Owned state/messages and collection control flow use the interpreted
- /// VM profile, separately from the existing signed native frame ABI.
+ /// Owned state/messages and collection control flow use the cooperative
+ /// Cranelift VM profile.
  pub fn compile_vm(program:&Program,actor:&str,version:u32)->Result<Self,Fault>{
   let (contract,functions)=ucellc_actor::owned_actor::lower_actor_vm_plan(program,actor,version)
    .map_err(|error|Fault::InvalidPlan(error.0))?;
@@ -77,8 +78,13 @@ impl ActorPlan{
     .ok_or_else(||Fault::InvalidPlan("Handler MIR missing".into()))?;
    by_id.insert(handler.id,Arc::new(f.clone()));
   }
+  let jit=Arc::new(crate::resumable_jit::Cache::default());
+  for function in &functions{
+   let vectors=(!native_compatible).then(||ucellc_mir::vector_liveness::VectorPlan::build(function,None)).flatten();
+   jit.get(function,vectors.as_ref())?;
+  }
   let call_program=Arc::new(functions.into_iter().map(|function|(function.name.clone(),Arc::new(function))).collect());
-  Ok(Self{contract:Arc::new(contract),functions:by_id,symbols,native_compatible,call_program,source:None,actor_name:actor.into()})
+  Ok(Self{contract:Arc::new(contract),functions:by_id,symbols,native_compatible,call_program,source:None,actor_name:actor.into(),jit})
  }
  pub fn has_code_change(&self)->bool{
   self.source.as_ref().is_some_and(|source|source.items.iter().any(|item|matches!(item,
@@ -93,7 +99,7 @@ impl ActorPlan{
  }
  pub(crate) fn require_native_profile(&self)->Result<(),Fault>{
   if self.native_compatible{Ok(())}else{Err(Fault::InvalidPlan(
-   "interpreted Actor VM plans are separate from the native release ABI".into()))}
+   "this Actor plan requires the cooperative VM ABI".into()))}
  }
  /// Construct the metadata the verified release manifest must carry.
  /// Caller MUST authenticate its signed counterpart independently.
@@ -115,7 +121,7 @@ impl ActorPlan{
    abi_major:STACKLESS_ABI_MAJOR,
   })
  }
- /// Compile the exact same Handler MIR that runs in the interpreted
+ /// Compile the exact same Handler MIR that runs in the cooperative
  /// continuation into a separate native stackless entrypoint. The
  /// returned frame layout/fingerprint belongs to this original image.
  pub fn native_machine(
@@ -127,7 +133,7 @@ impl ActorPlan{
   ucellc_llvm::nested_resume_llvm::emit_function(f)
    .map_err(|e|Fault::InvalidPlan(e.0))
  }
- /// Shared parameter admission, reused by interpreted and native
+ /// Shared parameter admission, reused by cooperative and signed native
  /// stackless execution. Both engines receive the EXACT SAME typed
  /// Actor state/Handler values and private register ordering.
  fn prepare(
@@ -163,7 +169,7 @@ impl ActorPlan{
    .ok_or_else(||invalid("missing Handler executable"))?);
   Ok((f,normalized,parameters))
  }
- /// Start an interpreted, resumable recursive SSA Actor invocation.
+ /// Start a cooperative Cranelift Actor invocation.
  pub fn start(
   &self,code:Arc<CodeImage>,state:&WireValue,revision:u64,
   handler_id:u32,args:&[Value]
@@ -171,6 +177,7 @@ impl ActorPlan{
   let (f,normalized,parameters)=self.prepare(&code,state,handler_id,args)?;
   let task=if self.native_compatible{Task::new(code,f,&self.symbols,&parameters)?}
    else{Task::with_functions(code,f,Arc::clone(&self.call_program),&parameters)?};
+  crate::lock(&task.machine).jit=Some(Arc::clone(&self.jit));
   Ok(ActorInvocation{
    task,contract:Arc::clone(&self.contract),
    handler_id,revision,original:normalized,

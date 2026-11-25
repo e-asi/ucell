@@ -607,13 +607,12 @@ fn encode_report(result:&std::result::Result<Execution,Vec<Diagnostic>>)->std::r
  if let Ok(execution)=result{
   if execution.checked_only{writer.raw("null")?;writer.raw("}")?;return Ok(writer.text);}
   let stats=&execution.outcome.stats;
-  // A JIT kernel has no per-operation accounting. Keep the interpreter JSON
-  // byte-for-byte unchanged, but mark an unaccounted result so a caller can
-  // never mistake its zeros for a measurement.
+  // Only the experimental whole-function LLVM benchmark lacks accounting.
   let accounted=if stats.jit_unaccounted{",\"accounted\":false"}else{""};
   let obs=if std::env::var("UCELL_BACKEND_OBSERVABILITY").ok().is_some_and(|v|matches!(v.trim().to_ascii_lowercase().as_str(),"1"|"on"|"true"|"yes")){
-   let backend=if stats.backend.is_empty(){"managed-async"}else{stats.backend};
-   format!(",\"backend\":\"{backend}\",\"metered\":{}",!stats.jit_unaccounted)
+   let backend=if stats.backend.is_empty(){"none"}else{stats.backend};
+   let frames=if stats.jit_frames.is_empty(){String::new()}else{format!(",\"jitFrames\":\"{}\"",stats.jit_frames)};
+   format!(",\"backend\":\"{backend}\",\"metered\":{}{frames}",!stats.jit_unaccounted)
   }else{String::new()};
   writer.raw(&format!("{{\"fuelUsed\":{},\"steps\":{},\"maxDepth\":{},\"peakLogicalMemoryBytes\":{}{accounted}{obs}}}",
    stats.fuel_used,stats.steps,stats.max_depth,stats.peak_memory_bytes))?;

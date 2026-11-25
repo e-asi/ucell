@@ -66,20 +66,20 @@ pub enum VmActorBridgeError{
     InvalidBudget,
 }
 #[derive(Clone,Copy)]
-enum Engine{Mir,Native(NativeEntrypoint)}
+enum Engine{Cranelift,Native(NativeEntrypoint)}
 pub struct VmActorBridge{
     actor:ActorRef<VmActorCall>,
     store:Arc<ActorStore>,
 }
 impl VmActorBridge{
-    /// A short, bounded MIR Actor turn; every message is serialized by the
+    /// A short, bounded Cranelift Actor turn. Every message is serialized by the
     /// VM Actor token and published with the ActorStore revision fence.
     pub fn spawn(
         vm:&Vm,mailbox_capacity:usize,plan:Arc<ActorPlan>,
         image:Arc<CodeImage>,initial:WireValue,
         max_steps:usize,
     )->Result<Self,VmActorBridgeError>{
-        Self::start(vm,mailbox_capacity,plan,image,initial,max_steps,Engine::Mir)
+        Self::start(vm,mailbox_capacity,plan,image,initial,max_steps,Engine::Cranelift)
     }
     /// Bind a machine-code Handler entrypoint to the exact pinned image.
     ///
@@ -109,7 +109,7 @@ impl VmActorBridge{
             move|call:VmActorCall,_context:&ActorContext|{
                 // No ActorStore mutex is held during guest execution.
                 let result=match engine{
-                    Engine::Mir=>execute_mir(
+                    Engine::Cranelift=>execute_compiled(
                         &handler_store,&plan,Arc::clone(&image),
                         &call,max_steps,
                     ),
@@ -139,7 +139,7 @@ impl VmActorBridge{
         Ok(rx)
     }
 }
-fn execute_mir(
+fn execute_compiled(
     store:&ActorStore,plan:&ActorPlan,image:Arc<CodeImage>,
     call:&VmActorCall,max_steps:usize,
 )->Result<WireValue,Fault>{

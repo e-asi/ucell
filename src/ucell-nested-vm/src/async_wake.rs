@@ -665,6 +665,9 @@ mod tests{
   assert_eq!(waits.complete_rpc(pending.correlation_id,vec![]),
    Err(WaitError::UnknownSource));
   drop(task);drop(waits);
+  // Publishing a result can wake the test before the worker drops its current runnable.
+  let deadline=Instant::now()+Duration::from_secs(2);
+  while Arc::strong_count(&image)>1&&Instant::now()<deadline{thread::yield_now();}
   assert_eq!(Arc::strong_count(&image),1);
   scheduler.shutdown();
  }

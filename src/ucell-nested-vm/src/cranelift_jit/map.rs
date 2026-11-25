@@ -524,7 +524,7 @@ pub(super) extern "C" fn jit_map_remove_tmp(ctx: *mut JitContext, handle: u64, m
         ctx.maps.push(cloned);
         new_id
     };
-    let key_tmp = ctx.map_key_tmp;
+    let key_tmp = &ctx.map_key_tmp;
     let removed = match &mut ctx.maps[target_idx] {
         JitMap::Multi { key_slots, entries, .. } => entries.remove(&key_tmp[..*key_slots]),
         JitMap::Scalar { .. } => {

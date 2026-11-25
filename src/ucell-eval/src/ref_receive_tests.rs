@@ -216,7 +216,9 @@ fn shell_inline_actor_definitions_survive_loading_modules_and_redefinition() {
     shell.load_module("std.list").unwrap();
 
     let receive = "receive r of total when total > 0 -> total; _ -> 0; Err(reason) -> -1 after 1000 -> -2 end";
-    assert_eq!(shell.submit(receive).unwrap().outcome.reply, Some(Value::I64(20)));
+    let first = shell.submit(receive).unwrap().outcome;
+    assert_eq!(first.reply, Some(Value::I64(20)));
+    assert_eq!(first.stats.backend, "cranelift-jit");
     assert!(shell.submit("actor Counter { state { total: i64 = 0 } Add(amount: i64) -> bool { true } }").is_err());
     assert!(shell.submit("actor Counter { state { total: i64 = 0, extra: i64 = 1 } Add(amount: i64) -> i64 { amount } }").is_err());
     assert!(shell.submit("actor Broken { Reply() -> i64 { true } }").is_err());

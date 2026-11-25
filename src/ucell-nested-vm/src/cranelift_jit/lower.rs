@@ -44,6 +44,7 @@ pub(super) struct RuntimeHelperIds {
     pub vec_cap: FuncId,
     pub vec_push1: FuncId,
     pub vec_push_tmp: FuncId,
+    pub vec_push_tmp_len: FuncId,
     pub vec_set1: FuncId,
     pub vec_set_tmp: FuncId,
     pub vec_insert1: FuncId,
@@ -81,6 +82,8 @@ pub(super) struct RuntimeHelperIds {
     pub text_truncate: FuncId,
     pub text_query: FuncId,
     pub heap_pack: FuncId,
+    pub host_heap: FuncId,
+    pub host_call: FuncId,
     pub heap_unpack: FuncId,
     pub deep_clone: FuncId,
 }
@@ -107,6 +110,7 @@ pub(super) struct RuntimeHelperRefs {
     pub vec_cap: FuncRef,
     pub vec_push1: FuncRef,
     pub vec_push_tmp: FuncRef,
+    pub vec_push_tmp_len: FuncRef,
     pub vec_set1: FuncRef,
     pub vec_set_tmp: FuncRef,
     pub vec_insert1: FuncRef,
@@ -144,6 +148,8 @@ pub(super) struct RuntimeHelperRefs {
     pub text_truncate: FuncRef,
     pub text_query: FuncRef,
     pub heap_pack: FuncRef,
+    pub host_heap: FuncRef,
+    pub host_call: FuncRef,
     pub heap_unpack: FuncRef,
     pub deep_clone: FuncRef,
 }
@@ -226,6 +232,7 @@ impl RuntimeHelperIds {
                 &[ptr_ty, types::I64, types::I8],
                 &[types::I64],
             )?,
+            vec_push_tmp_len: decl(module, "ucell_jit_vec_push_tmp_len", &[ptr_ty, types::I64], &[types::I64])?,
             vec_set1: decl(
                 module,
                 "ucell_jit_vec_set1",
@@ -411,9 +418,11 @@ impl RuntimeHelperIds {
             heap_pack: decl(
                 module,
                 "ucell_jit_heap_pack",
-                &[ptr_ty, types::I8, types::I8],
+                &[ptr_ty, types::I32, types::I8],
                 &[types::I64],
             )?,
+            host_heap: decl(module, "ucell_jit_host_heap", &[ptr_ty, types::I32], &[types::I8])?,
+            host_call: decl(module, "ucell_jit_host_call", &[ptr_ty, types::I32], &[types::I8])?,
             heap_unpack: decl(
                 module,
                 "ucell_jit_heap_unpack",
@@ -451,6 +460,7 @@ impl RuntimeHelperIds {
             vec_cap: module.declare_func_in_func(self.vec_cap, func),
             vec_push1: module.declare_func_in_func(self.vec_push1, func),
             vec_push_tmp: module.declare_func_in_func(self.vec_push_tmp, func),
+            vec_push_tmp_len: module.declare_func_in_func(self.vec_push_tmp_len, func),
             vec_set1: module.declare_func_in_func(self.vec_set1, func),
             vec_set_tmp: module.declare_func_in_func(self.vec_set_tmp, func),
             vec_insert1: module.declare_func_in_func(self.vec_insert1, func),
@@ -488,6 +498,8 @@ impl RuntimeHelperIds {
             text_truncate: module.declare_func_in_func(self.text_truncate, func),
             text_query: module.declare_func_in_func(self.text_query, func),
             heap_pack: module.declare_func_in_func(self.heap_pack, func),
+            host_heap: module.declare_func_in_func(self.host_heap, func),
+            host_call: module.declare_func_in_func(self.host_call, func),
             heap_unpack: module.declare_func_in_func(self.heap_unpack, func),
             deep_clone: module.declare_func_in_func(self.deep_clone, func),
             codec: module.declare_func_in_func(self.codec, func),
@@ -496,29 +508,126 @@ impl RuntimeHelperIds {
     }
 }
 
-fn uses_fast_single_ret(func: &Function) -> bool {
-    func.signature
-        .result
-        .as_ref()
-        .and_then(ShapeLayout::of)
-        .is_some_and(|l| l.slots.len() == 1 && l.slots[0] == types::I64)
+pub(super) fn slot_base(builder: &mut FunctionBuilder, ctx: ClifVal, field: i32) -> ClifVal {
+    let ptr_ty = builder.func.dfg.value_type(ctx);
+    builder.ins().load(ptr_ty, MemFlags::trusted(), ctx, field)
+}
+
+pub(super) fn load_slot(builder: &mut FunctionBuilder, ctx: ClifVal, field: i32, byte: i32) -> ClifVal {
+    let base = slot_base(builder, ctx, field);
+    builder.ins().load(types::I64, MemFlags::trusted(), base, byte)
+}
+
+pub(super) fn store_slot(builder: &mut FunctionBuilder, ctx: ClifVal, field: i32, byte: i32, value: ClifVal) {
+    let base = slot_base(builder, ctx, field);
+    builder.ins().store(MemFlags::trusted(), value, base, byte);
+}
+
+/// Materialize one aggregate with a single load of the scratch address.
+/// No runtime call can replace the scratch view between these stores.
+pub(super) fn store_slots(
+    builder: &mut FunctionBuilder, ctx: ClifVal, field: i32, values: &[ClifVal], slot_types: &[types::Type],
+) {
+    debug_assert_eq!(values.len(), slot_types.len());
+    let base = slot_base(builder, ctx, field);
+    for (i, (&value, &ty)) in values.iter().zip(slot_types).enumerate() {
+        let raw = pack_slot_to_i64(builder, value, ty);
+        builder.ins().store(MemFlags::trusted(), raw, base, i as i32 * 8);
+    }
+}
+
+// Keep the common scalar calling convention. Wider calls stage their
+// flattened arguments in call-local scratch, read into SSA at callee entry.
+const DIRECT_ARGUMENT_SLOTS: usize = 32;
+
+fn direct_arguments(func: &Function) -> Result<bool, String> {
+    Ok(super::slots::argument_width(func).ok_or("invalid parameter shape")? <= DIRECT_ARGUMENT_SLOTS)
+}
+
+// A call tree made only of scalar operations and calls to itself cannot grow
+// the arena or reenter another guest tree. Previously visited depths therefore
+// have exactly the same footprint for the lifetime of this invocation.
+fn scalar_self_recursion(func: &Function) -> bool {
+    if !func.kinds.iter().all(|s| matches!(s, ValueShape::U64 | ValueShape::I64 | ValueShape::Bool)) {
+        return false;
+    }
+    let mut recursive = false;
+    for op in func.blocks.iter().flat_map(|b| &b.operations) {
+        match op {
+            Op::Call { name, .. } | Op::CallUnit { name, .. } if name == &func.name => recursive = true,
+            Op::Const { .. } | Op::Binary { .. } | Op::Equal { .. } | Op::Unary { .. } | Op::Phi { .. } => {}
+            _ => return false,
+        }
+    }
+    recursive
+}
+
+fn call_function(builder: &mut FunctionBuilder, ctx: ClifVal, depth: ClifVal, callee: FuncRef,
+    args: &[Reg], regs: &[Vec<ClifVal>]) -> cranelift_codegen::ir::Inst {
+    let values = args.iter().flat_map(|arg| regs[arg.0].iter().copied());
+    if args.iter().map(|arg| regs[arg.0].len()).sum::<usize>() <= DIRECT_ARGUMENT_SLOTS {
+        let mut direct = vec![ctx, depth];
+        direct.extend(values);
+        builder.ins().call(callee, &direct)
+    } else {
+        let base = slot_base(builder, ctx, OFF_ARG_SLOTS);
+        for (i, value) in values.enumerate() {
+            let ty = builder.func.dfg.value_type(value);
+            let raw = pack_slot_to_i64(builder, value, ty);
+            builder.ins().store(MemFlags::trusted(), raw, base, i as i32 * 8);
+        }
+        builder.ins().call(callee, &[ctx, depth])
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReturnAbi {
+    Scratch,
+    Word,
+    ByteAndWord,
+}
+
+impl ReturnAbi {
+    fn of(func: &Function) -> Self {
+        let Some(layout) = func.signature.result.as_ref().and_then(ShapeLayout::of) else {
+            return Self::Scratch;
+        };
+        match layout.slots.as_slice() {
+            [types::I64] => Self::Word,
+            [types::I8, types::I64] => Self::ByteAndWord,
+            _ => Self::Scratch,
+        }
+    }
+}
+
+// The internal two-register ABI shares the first register between the guest's
+// byte (low bits) and the VM fault code (high bits). Host helpers retain their
+// ordinary i8 status. A guest Err/Some/enum tag is a successful VM return.
+fn call_fault(builder: &mut FunctionBuilder, control: ClifVal) -> ClifVal {
+    if builder.func.dfg.value_type(control) == types::I16 {
+        let status = builder.ins().ushr_imm(control, 8);
+        builder.ins().ireduce(types::I8, status)
+    } else {
+        control
+    }
 }
 
 pub(super) fn internal_signature(module: &JITModule, func: &Function) -> Result<Signature, String> {
     let mut sig = Signature::new(CallConv::Fast);
-    // (ctx_ptr, current_depth, arg_slots...)
+    // (ctx_ptr, remaining depth, arg_slots...)
     sig.params.push(AbiParam::new(module.target_config().pointer_type()));
     sig.params.push(AbiParam::new(types::I64));
-    for p in &func.signature.parameters {
-        let layout = ShapeLayout::of(p).ok_or("unsupported parameter shape")?;
-        for ty in layout.slots {
-            sig.params.push(AbiParam::new(ty));
+    if direct_arguments(func)? {
+        for p in &func.signature.parameters {
+            let layout = ShapeLayout::of(p).ok_or("unsupported parameter shape")?;
+            for ty in layout.slots {
+                sig.params.push(AbiParam::new(ty));
+            }
         }
     }
-    // Single-slot I64 results return directly in registers (status: I8, val: I64)
-    // via `CallConv::Fast`; multi-slot structs/sums write into `ctx.ret_slots`.
-    sig.returns.push(AbiParam::new(types::I8));
-    if uses_fast_single_ret(func) {
+    let abi = ReturnAbi::of(func);
+    sig.returns.push(AbiParam::new(if abi == ReturnAbi::ByteAndWord { types::I16 } else { types::I8 }));
+    if abi != ReturnAbi::Scratch {
         sig.returns.push(AbiParam::new(types::I64));
     }
     Ok(sig)
@@ -552,21 +661,31 @@ pub(super) fn compile_trampoline(
     let ctx_ptr = builder.block_params(entry)[0];
     let init_rem = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_MAX_DEPTH);
     let mut call_args = vec![ctx_ptr, init_rem];
+    if scalar_self_recursion(func) {
+        start_scalar_tree(&mut builder, ctx_ptr, init_rem);
+    }
     let mut slot_idx = 0i32;
-    for p in &func.signature.parameters {
-        let layout = ShapeLayout::of(p).ok_or("unsupported parameter shape")?;
-        for ty in layout.slots {
-            let raw = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_ARG_SLOTS + slot_idx * 8);
-            call_args.push(unpack_slot_from_i64(&mut builder, raw, ty));
-            slot_idx += 1;
+    if direct_arguments(func)? {
+        for p in &func.signature.parameters {
+            let layout = ShapeLayout::of(p).ok_or("unsupported parameter shape")?;
+            for ty in layout.slots {
+                let raw = load_slot(&mut builder, ctx_ptr, OFF_ARG_SLOTS, slot_idx * 8);
+                call_args.push(unpack_slot_from_i64(&mut builder, raw, ty));
+                slot_idx += 1;
+            }
         }
     }
 
     let call = builder.ins().call(internal_ref, &call_args);
     let results: Vec<ClifVal> = builder.inst_results(call).to_vec();
-    let status = results[0];
-    if uses_fast_single_ret(func) {
-        builder.ins().store(MemFlags::trusted(), results[1], ctx_ptr, OFF_RET_SLOTS);
+    let status = call_fault(&mut builder, results[0]);
+    match ReturnAbi::of(func) {
+        ReturnAbi::ByteAndWord => {
+            let byte = builder.ins().ireduce(types::I8, results[0]);
+            store_slots(&mut builder, ctx_ptr, OFF_RET_SLOTS, &[byte, results[1]], &[types::I8, types::I64]);
+        }
+        ReturnAbi::Word => store_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, 0, results[1]),
+        ReturnAbi::Scratch => {}
     }
     let status_i32 = builder.ins().uextend(types::I32, status);
     builder.ins().return_(&[status_i32]);
@@ -582,22 +701,23 @@ pub(super) fn compile_trampoline(
 fn compute_rpo(func: &Function) -> Vec<usize> {
     let mut visited = vec![false; func.blocks.len()];
     let mut postorder = Vec::with_capacity(func.blocks.len());
-    fn dfs(idx: usize, func: &Function, visited: &mut [bool], out: &mut Vec<usize>) {
-        if idx >= func.blocks.len() || visited[idx] {
-            return;
+    let mut pending = vec![(0usize, false)];
+    while let Some((idx, exiting)) = pending.pop() {
+        if exiting {
+            postorder.push(idx);
+            continue;
         }
-        visited[idx] = true;
+        if std::mem::replace(&mut visited[idx], true) { continue; }
+        pending.push((idx, true));
         match &func.blocks[idx].exit {
-            Some(Exit::Jump(t)) => dfs(t.0, func, visited, out),
+            Some(Exit::Jump(t)) => pending.push((t.0, false)),
             Some(Exit::Branch { yes, no, .. }) => {
-                dfs(yes.0, func, visited, out);
-                dfs(no.0, func, visited, out);
+                pending.push((no.0, false));
+                pending.push((yes.0, false));
             }
             _ => {}
         }
-        out.push(idx);
     }
-    dfs(0, func, &mut visited, &mut postorder);
     postorder.reverse();
     postorder
 }
@@ -640,6 +760,79 @@ fn enter_frame(builder: &mut FunctionBuilder, ctx_ptr: ClifVal, remaining: ClifV
     builder.ins().jump(ready, &[]);
     builder.switch_to_block(ready);
     next
+}
+
+fn record_memory_peak(builder: &mut FunctionBuilder, ctx: ClifVal, live: ClifVal) {
+    let ty = builder.func.dfg.value_type(ctx);
+    let peak = builder.ins().load(ty, MemFlags::trusted(), ctx, super::OFF_MEMORY_PEAK);
+    let peak = builder.ins().umax(peak, live);
+    builder.ins().store(MemFlags::trusted(), peak, ctx, super::OFF_MEMORY_PEAK);
+}
+
+fn start_scalar_tree(builder: &mut FunctionBuilder, ctx: ClifVal, remaining: ClifVal) {
+    let ty = builder.func.dfg.value_type(ctx);
+    let live = builder.ins().load(ty, MemFlags::trusted(), ctx, super::OFF_LIVE_BYTES);
+    builder.ins().store(MemFlags::trusted(), remaining, ctx, super::OFF_SCALAR_NEXT_DEPTH);
+    builder.ins().store(MemFlags::trusted(), live, ctx, super::OFF_SCALAR_PEAK_BYTES);
+}
+
+fn enter_scalar_recursion(builder: &mut FunctionBuilder, ctx: ClifVal, remaining: ClifVal, function: &Function, fault: Block) -> ClifVal {
+    let ty = builder.func.dfg.value_type(ctx);
+    let bytes = super::logical_frame_bytes(function) as i64;
+    let threshold = builder.ins().load(types::I64, MemFlags::trusted(), ctx, super::OFF_SCALAR_NEXT_DEPTH);
+    let new_depth = builder.ins().icmp(IntCC::Equal, remaining, threshold);
+    let next = builder.ins().iadd_imm(remaining, -1);
+    let update = builder.create_block();
+    let ready = builder.create_block();
+    builder.set_cold_block(update);
+    builder.ins().brif(new_depth, update, &[], ready, &[]);
+    builder.switch_to_block(update);
+    let exhausted = builder.ins().icmp_imm(IntCC::Equal, remaining, 0);
+    super::ops::trap_if(builder, exhausted, fault, FAULT_DEPTH);
+    let minimum = builder.ins().load(types::I64, MemFlags::trusted(), ctx, OFF_PEAK_DEPTH);
+    let minimum = builder.ins().umin(minimum, next);
+    builder.ins().store(MemFlags::trusted(), minimum, ctx, OFF_PEAK_DEPTH);
+    let parent = builder.ins().load(ty, MemFlags::trusted(), ctx, super::OFF_SCALAR_PEAK_BYTES);
+    let limit = builder.ins().load(ty, MemFlags::trusted(), ctx, super::OFF_MEMORY_LIMIT);
+    let available = builder.ins().isub(limit, parent);
+    let exceeded = builder.ins().icmp_imm(IntCC::UnsignedLessThan, available, bytes);
+    super::ops::trap_if(builder, exceeded, fault, super::FAULT_MEMORY);
+    let total = builder.ins().iadd_imm(parent, bytes);
+    builder.ins().store(MemFlags::trusted(), total, ctx, super::OFF_SCALAR_PEAK_BYTES);
+    builder.ins().store(MemFlags::trusted(), next, ctx, super::OFF_SCALAR_NEXT_DEPTH);
+    record_memory_peak(builder, ctx, total);
+    builder.ins().jump(ready, &[]);
+    builder.switch_to_block(ready);
+    next
+}
+
+// The callee must fit beside every still-active parent and all arena storage.
+// A statically allocation-free leaf only needs a peak sample.
+fn reserve_frame(builder: &mut FunctionBuilder, ctx: ClifVal, fault: Block, function: &Function, keep_live: bool) {
+    let bytes = super::logical_frame_bytes(function) as i64;
+    if bytes == 0 { return; }
+    let ty = builder.func.dfg.value_type(ctx);
+    let live = builder.ins().load(ty, MemFlags::trusted(), ctx, super::OFF_LIVE_BYTES);
+    let limit = builder.ins().load(ty, MemFlags::trusted(), ctx, super::OFF_MEMORY_LIMIT);
+    let available = builder.ins().isub(limit, live);
+    let exceeded = builder.ins().icmp_imm(IntCC::UnsignedLessThan, available, bytes);
+    super::ops::trap_if(builder, exceeded, fault, super::FAULT_MEMORY);
+    let total = builder.ins().iadd_imm(live, bytes);
+    if keep_live {
+        builder.ins().store(MemFlags::trusted(), total, ctx, super::OFF_LIVE_BYTES);
+    } else {
+        record_memory_peak(builder, ctx, total);
+    }
+}
+
+fn release_frame(builder: &mut FunctionBuilder, ctx: ClifVal, function: &Function) {
+    let bytes = super::logical_frame_bytes(function) as i64;
+    if bytes == 0 { return; }
+    let ty = builder.func.dfg.value_type(ctx);
+    let live = builder.ins().load(ty, MemFlags::trusted(), ctx, super::OFF_LIVE_BYTES);
+    record_memory_peak(builder, ctx, live);
+    let parent = builder.ins().iadd_imm(live, -bytes);
+    builder.ins().store(MemFlags::trusted(), parent, ctx, super::OFF_LIVE_BYTES);
 }
 
 pub(super) fn inline_scalar_leaf(func: &Function) -> bool {
@@ -709,7 +902,9 @@ pub(super) fn compile_function(
     helper_ids: &RuntimeHelperIds,
     const_texts: &mut Vec<String>,
     clone_shapes: &mut Vec<ValueShape>,
-) -> Result<(), String> {
+    mut host_heap_ops: Option<&mut super::host_heap::Operations>,
+    host_calls: &mut super::host_call::Calls,
+) -> Result<usize, String> {
     module.clear_context(ctx);
     ctx.func.signature = internal_signature(module, func)?;
 
@@ -721,16 +916,20 @@ pub(super) fn compile_function(
     let mut view_data = HashMap::new();
     let resets = ucellc_mir::vector_liveness::private_vec_resets(func).unwrap_or_default();
     let mut callee_refs: HashMap<String, FuncRef> = HashMap::new();
+    let mut scalar_trees = std::collections::HashSet::new();
     for block in &func.blocks {
         for op in &block.operations {
             if let Op::Call { name, .. } | Op::CallUnit { name, .. } = op {
                 if print_builtin_kind(name).is_some() || classify_heap_intrinsic(name).is_some()
-                    || super::codecs::operation(name).is_some() {
+                    || super::codecs::operation(name).is_some() || super::host_call::recognizes(name) {
                     continue;
                 }
                 if !callee_refs.contains_key(name) {
                     let cid = *internal_ids.get(name).ok_or_else(|| format!("missing callee {name}"))?;
                     callee_refs.insert(name.clone(), module.declare_func_in_func(cid, &mut ctx.func));
+                    if name != &func.name && functions.get(name.as_str()).is_some_and(|f| scalar_self_recursion(f)) {
+                        scalar_trees.insert(name.as_str());
+                    }
                 }
             }
         }
@@ -776,15 +975,33 @@ pub(super) fn compile_function(
     let params: Vec<ClifVal> = builder.block_params(prologue).to_vec();
     let ctx_ptr = params[0];
     let depth_rem = params[1];
-    let mut p_cursor = 2usize;
-    for (&p_reg, p_shape) in func.parameters.iter().zip(&func.signature.parameters) {
-        let n = ShapeLayout::of(p_shape).ok_or("unsupported param shape")?.slots.len();
-        regs[p_reg.0] = params[p_cursor..p_cursor + n].to_vec();
-        p_cursor += n;
+    let recursive_frames = scalar_self_recursion(func);
+    let direct = direct_arguments(func)?;
+    let mut cursor = 0;
+    for (&reg, shape) in func.parameters.iter().zip(&func.signature.parameters) {
+        let layout = ShapeLayout::of(shape).ok_or("unsupported param shape")?;
+        let width = layout.slots.len();
+        regs[reg.0] = if direct {
+            params[2 + cursor..2 + cursor + width].to_vec()
+        } else {
+            layout.slots.into_iter().enumerate().map(|(i, ty)| {
+                let raw = load_slot(&mut builder, ctx_ptr, OFF_ARG_SLOTS, (cursor + i) as i32 * 8);
+                unpack_slot_from_i64(&mut builder, raw, ty)
+            }).collect()
+        };
+        cursor += width;
     }
 
-    let fast_ret = uses_fast_single_ret(func);
-    let next_rem = enter_frame(&mut builder, ctx_ptr, depth_rem, fault_block);
+    let return_abi = ReturnAbi::of(func);
+    let keep_frame_live = !recursive_frames && !inline_scalar_leaf(func)
+        && !ucellc_mir::nested::small_aggregate_leaf(func);
+    let next_rem = if recursive_frames {
+        enter_scalar_recursion(&mut builder, ctx_ptr, depth_rem, func, fault_block)
+    } else {
+        let next = enter_frame(&mut builder, ctx_ptr, depth_rem, fault_block);
+        reserve_frame(&mut builder, ctx_ptr, fault_block, func, keep_frame_live);
+        next
+    };
     builder.ins().jump(mir_blocks[0], &[]);
 
     // Shared fault epilogue (depth is passed by register, so no restore store needed).
@@ -792,9 +1009,13 @@ pub(super) fn compile_function(
     let fault_code = builder.block_params(fault_block)[0];
     let fault_u32 = builder.ins().uextend(types::I32, fault_code);
     builder.ins().store(MemFlags::trusted(), fault_u32, ctx_ptr, OFF_FAULT);
-    if fast_ret {
+    if return_abi != ReturnAbi::Scratch {
+        let control = if return_abi == ReturnAbi::ByteAndWord {
+            let status = builder.ins().uextend(types::I16, fault_code);
+            builder.ins().ishl_imm(status, 8)
+        } else { fault_code };
         let z = builder.ins().iconst(types::I64, 0);
-        builder.ins().return_(&[fault_code, z]);
+        builder.ins().return_(&[control, z]);
     } else {
         builder.ins().return_(&[fault_code]);
     }
@@ -860,9 +1081,30 @@ pub(super) fn compile_function(
             charge_block(&mut builder, ctx_ptr, &mir_block.operations, helpers.safepoint, fault_block);
         }
         let mut pending_byte = None;
+        let mut appended_len = None;
+        let mut admitted_leaf_bytes = None;
         for (op_idx, op) in mir_block.operations.iter().enumerate() {
+            // Only consecutive inlined allocation-free calls share admission.
+            // Any other instruction or block boundary forgets the credit.
+            let previous_leaf = admitted_leaf_bytes.take();
+            if let (Some((vector, length)), Op::Len { dest, source }) = (appended_len.take(), op) {
+                if *source == vector {
+                    regs[dest.0] = vec![length];
+                    continue;
+                }
+            }
             match op {
                 Op::Phi { .. } => {}
+                Op::VecPush { dest, source, value } if regs[value.0].len() > 1 &&
+                    vector_plan.as_ref().is_some_and(|plan| plan.moves_update_source(b_idx, op_idx)) => {
+                    let layout = ShapeLayout::of(&func.kinds[value.0]).ok_or("unsupported vec element")?;
+                    let handle = regs[source.0][0];
+                    store_slots(&mut builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &layout.slots);
+                    let call = builder.ins().call(helpers.vec_push_tmp_len, &[ctx_ptr, handle]);
+                    appended_len = Some((*dest, builder.inst_results(call)[0]));
+                    super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                    regs[dest.0] = vec![handle];
+                }
                 Op::BinaryPush { dest, source, value } if pending_byte.is_some() => {
                     let first = pending_byte.take().unwrap();
                     let handle = regs[source.0][0];
@@ -883,6 +1125,32 @@ pub(super) fn compile_function(
                     super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
                     regs[dest.0] = vec![old];
                 }
+                Op::Call { name, args, .. } | Op::CallUnit { name, args } if super::host_call::recognizes(name) => {
+                    let dest = match op { Op::Call { dest, .. } => Some(*dest), _ => None };
+                    let id = super::host_call::intern(host_calls, name, func, args, dest)?;
+                    let mut offset = 0;
+                    for arg in args {
+                        for &value in &regs[arg.0] {
+                            let ty = builder.func.dfg.value_type(value);
+                            let raw = pack_slot_to_i64(&mut builder, value, ty);
+                            store_slot(&mut builder, ctx_ptr, OFF_ARG_SLOTS, offset, raw);
+                            offset += 8;
+                        }
+                    }
+                    let id = builder.ins().iconst(types::I32, i64::from(id));
+                    let call = builder.ins().call(helpers.host_call, &[ctx_ptr, id]);
+                    let status = builder.inst_results(call)[0];
+                    let next = builder.create_block();
+                    builder.ins().brif(status, fault_block, &[status], next, &[]);
+                    builder.switch_to_block(next);
+                    if let Some(dest) = dest {
+                        let layout = ShapeLayout::of(&func.kinds[dest.0]).ok_or("unsupported host result")?;
+                        regs[dest.0] = layout.slots.into_iter().enumerate().map(|(i, ty)| {
+                            let raw = load_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, 8*i as i32);
+                            unpack_slot_from_i64(&mut builder, raw, ty)
+                        }).collect();
+                    }
+                }
                 Op::Call { dest, name, args } => {
                     if let Some(limit) = recursive_base.filter(|_| name == &func.name) {
                         let arg = regs[args[0].0][0];
@@ -893,7 +1161,12 @@ pub(super) fn compile_function(
                         builder.append_block_param(done, types::I64);
                         builder.ins().brif(stop, base, &[], recurse, &[]);
                         builder.switch_to_block(base);
-                        enter_frame(&mut builder, ctx_ptr, next_rem, fault_block);
+                        if recursive_frames {
+                            enter_scalar_recursion(&mut builder, ctx_ptr, next_rem, func, fault_block);
+                        } else {
+                            enter_frame(&mut builder, ctx_ptr, next_rem, fault_block);
+                            reserve_frame(&mut builder, ctx_ptr, fault_block, func, false);
+                        }
                         charge_block(&mut builder, ctx_ptr, &func.blocks[0].operations, helpers.safepoint, fault_block);
                         builder.ins().jump(done, &[arg]);
                         builder.switch_to_block(recurse);
@@ -910,13 +1183,21 @@ pub(super) fn compile_function(
                         let cost = leaf.blocks.iter().map(|b| 1 + b.operations.len()).sum::<usize>();
                         if cost <= inline_budget {
                             inline_budget -= cost;
-                            enter_frame(&mut builder, ctx_ptr, next_rem, fault_block);
+                            if previous_leaf.is_none() {
+                                enter_frame(&mut builder, ctx_ptr, next_rem, fault_block);
+                            }
+                            let bytes = super::logical_frame_bytes(leaf);
+                            if previous_leaf.is_none_or(|admitted| bytes > admitted) {
+                                reserve_frame(&mut builder, ctx_ptr, fault_block, leaf, false);
+                            }
+                            admitted_leaf_bytes = Some(bytes.max(previous_leaf.unwrap_or(0)));
                             regs[dest.0] = emit_inline_leaf(&mut builder, leaf, args, &regs, &const_ints,
                                 ctx_ptr, fault_block, &helpers, const_texts, clone_shapes)?;
                             continue;
                         }
                     }
-                    if let Some(kind) = classify_heap_intrinsic(name) {
+                    let heap_kind = classify_heap_intrinsic(name);
+                    if let Some(kind) = heap_kind.filter(|_| host_heap_ops.is_none()) {
                         let dest_layout = ShapeLayout::of(&func.kinds[dest.0])
                             .ok_or("unsupported heap intrinsic dest shape")?;
                         match kind {
@@ -924,20 +1205,10 @@ pub(super) fn compile_function(
                                 let arg_reg = args[0];
                                 let arg_layout = ShapeLayout::of(&func.kinds[arg_reg.0])
                                     .ok_or("unsupported heap pack arg shape")?;
-                                for (i, (&v, &ty)) in
-                                    regs[arg_reg.0].iter().zip(arg_layout.slots.iter()).enumerate()
-                                {
-                                    let packed = pack_slot_to_i64(&mut builder, v, ty);
-                                    builder.ins().store(
-                                        MemFlags::trusted(),
-                                        packed,
-                                        ctx_ptr,
-                                        OFF_VEC_TMP + (i as i32) * 8,
-                                    );
-                                }
+                                store_slots(&mut builder, ctx_ptr, OFF_VEC_TMP, &regs[arg_reg.0], &arg_layout.slots);
                                 let n_slots = builder
                                     .ins()
-                                    .iconst(types::I8, arg_layout.slots.len() as i64);
+                                    .iconst(types::I32, arg_layout.slots.len() as i64);
                                 let owned_flag = builder.ins().iconst(
                                     types::I8,
                                     i64::from(kind == HeapIntrinsic::OwnedPack),
@@ -968,15 +1239,11 @@ pub(super) fn compile_function(
                                     types::I8,
                                     i64::from(kind == HeapIntrinsic::OwnedUnpack),
                                 );
-                                let clone_id = if kind == HeapIntrinsic::HeapUnpack {
-                                    match &func.kinds[dest.0] {
-                                        ValueShape::Result(ok, _) if needs_deep_clone(ok) => {
-                                            intern_clone_shape(clone_shapes, ok)
-                                        }
-                                        _ => u32::MAX,
+                                let clone_id = match &func.kinds[dest.0] {
+                                    ValueShape::Result(ok, _) if needs_deep_clone(ok) => {
+                                        intern_clone_shape(clone_shapes, ok)
                                     }
-                                } else {
-                                    u32::MAX
+                                    _ => u32::MAX,
                                 };
                                 let clone_id_val =
                                     builder.ins().iconst(types::I32, i64::from(clone_id));
@@ -985,34 +1252,16 @@ pub(super) fn compile_function(
                                     &[ctx_ptr, handle, owned_flag, clone_id_val],
                                 );
                                 let tag = builder.inst_results(call)[0];
-                                let fault = builder.ins().load(
-                                    types::I32,
-                                    MemFlags::trusted(),
-                                    ctx_ptr,
-                                    OFF_FAULT,
-                                );
-                                let has_fault =
-                                    builder.ins().icmp_imm(IntCC::NotEqual, fault, 0);
-                                let cont = builder.create_block();
-                                let fcode = builder.ins().ireduce(types::I8, fault);
-                                builder.ins().brif(
-                                    has_fault,
-                                    fault_block,
-                                    &[fcode],
-                                    cont,
-                                    &[],
-                                );
-                                builder.switch_to_block(cont);
+                                // Invalid local handles are guest Err values. Only cloning a
+                                // managed payload can additionally raise a VM fault here.
+                                if clone_id != u32::MAX {
+                                    super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                                }
                                 let payload_slots = dest_layout.slots.len().saturating_sub(1);
                                 let mut res_vals = Vec::with_capacity(dest_layout.slots.len());
                                 res_vals.push(tag);
                                 for i in 0..payload_slots {
-                                    let raw = builder.ins().load(
-                                        types::I64,
-                                        MemFlags::trusted(),
-                                        ctx_ptr,
-                                        OFF_VEC_TMP + (i as i32) * 8,
-                                    );
+                                    let raw = load_slot(&mut builder, ctx_ptr, OFF_VEC_TMP, (i as i32) * 8);
                                     res_vals.push(raw);
                                 }
                                 regs[dest.0] = res_vals;
@@ -1020,54 +1269,64 @@ pub(super) fn compile_function(
                         }
                         continue;
                     }
-                    let call = match super::codecs::operation(name) {
+                    let host_op = if let (Some(_), Some(ops)) = (heap_kind, host_heap_ops.as_deref_mut()) {
+                        let id = super::host_heap::intern(ops, name)?;
+                        Some(super::codecs::Codec::HostHeap(id))
+                    } else {
+                        super::codecs::operation(name)
+                    };
+                    let call = match host_op {
+                        Some(super::codecs::Codec::HostHeap(id)) => {
+                            let [arg] = args.as_slice() else { return Err("invalid heap intrinsic arity".into()) };
+                            for (index, &value) in regs[arg.0].iter().enumerate() {
+                                let ty = builder.func.dfg.value_type(value);
+                                let raw = pack_slot_to_i64(&mut builder, value, ty);
+                                store_slot(&mut builder, ctx_ptr, OFF_ARG_SLOTS, index as i32 * 8, raw);
+                            }
+                            let op = builder.ins().iconst(types::I32, i64::from(id));
+                            builder.ins().call(helpers.host_heap, &[ctx_ptr, op])
+                        }
                         Some(super::codecs::Codec::Unary(id)) => {
                             let [arg] = args.as_slice() else { return Err("invalid codec arity".into()) };
                             let op = builder.ins().iconst(types::I32, i64::from(id));
                             builder.ins().call(helpers.codec, &[ctx_ptr, op, regs[arg.0][0]])
                         }
                         Some(super::codecs::Codec::Value(op)) => {
-                            if args.len() > super::MAX_ABI_SLOTS {
-                                return Err("value codec argument slots exceed JIT ABI".into());
-                            }
                             for (index, arg) in args.iter().enumerate() {
                                 let [value] = regs[arg.0].as_slice() else {
                                     return Err("unsupported value codec operand layout".into());
                                 };
                                 let ty = builder.func.dfg.value_type(*value);
                                 let raw = pack_slot_to_i64(&mut builder, *value, ty);
-                                builder.ins().store(MemFlags::trusted(), raw, ctx_ptr, OFF_ARG_SLOTS + index as i32 * 8);
+                                store_slot(&mut builder, ctx_ptr, OFF_ARG_SLOTS, index as i32 * 8, raw);
                             }
                             let op = builder.ins().iconst(types::I32, i64::from(op as u32));
                             builder.ins().call(helpers.value_codec, &[ctx_ptr, op])
                         }
                         None => {
-                            let mut cargs = vec![ctx_ptr, next_rem];
-                            for arg in args {
-                                cargs.extend_from_slice(&regs[arg.0]);
+                            if scalar_trees.contains(name.as_str()) {
+                                start_scalar_tree(&mut builder, ctx_ptr, next_rem);
                             }
-                            builder.ins().call(callee_refs[name], &cargs)
+                            call_function(&mut builder, ctx_ptr, next_rem, callee_refs[name], args, &regs)
                         }
                     };
                     let res: Vec<ClifVal> = builder.inst_results(call).to_vec();
-                    let st = res[0];
+                    let st = call_fault(&mut builder, res[0]);
                     let failed = builder.ins().icmp_imm(IntCC::NotEqual, st, 0);
                     let cont = builder.create_block();
                     builder.ins().brif(failed, fault_block, &[st], cont, &[]);
                     builder.switch_to_block(cont);
                     let dest_layout = ShapeLayout::of(&func.kinds[dest.0])
                         .ok_or("unsupported call dest shape")?;
-                    if res.len() == 2 && dest_layout.slots.len() == 1 && dest_layout.slots[0] == types::I64 {
+                    if builder.func.dfg.value_type(res[0]) == types::I16 {
+                        let byte = builder.ins().ireduce(types::I8, res[0]);
+                        regs[dest.0] = vec![byte, res[1]];
+                    } else if res.len() == 2 && dest_layout.slots.len() == 1 && dest_layout.slots[0] == types::I64 {
                         regs[dest.0] = vec![res[1]];
                     } else {
                         let mut out_vals = Vec::with_capacity(dest_layout.slots.len());
                         for (i, ty) in dest_layout.slots.into_iter().enumerate() {
-                            let raw = builder.ins().load(
-                                types::I64,
-                                MemFlags::trusted(),
-                                ctx_ptr,
-                                OFF_RET_SLOTS + (i as i32) * 8,
-                            );
+                            let raw = load_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, (i as i32) * 8);
                             out_vals.push(unpack_slot_from_i64(&mut builder, raw, ty));
                         }
                         regs[dest.0] = out_vals;
@@ -1090,12 +1349,12 @@ pub(super) fn compile_function(
                         continue;
                     }
                     let callee = callee_refs[name];
-                    let mut cargs = vec![ctx_ptr, next_rem];
-                    for a in args {
-                        cargs.extend_from_slice(&regs[a.0]);
+                    if scalar_trees.contains(name.as_str()) {
+                        start_scalar_tree(&mut builder, ctx_ptr, next_rem);
                     }
-                    let call = builder.ins().call(callee, &cargs);
-                    let st = builder.inst_results(call)[0];
+                    let call = call_function(&mut builder, ctx_ptr, next_rem, callee, args, &regs);
+                    let control = builder.inst_results(call)[0];
+                    let st = call_fault(&mut builder, control);
                     let failed = builder.ins().icmp_imm(IntCC::NotEqual, st, 0);
                     let cont = builder.create_block();
                     builder.ins().brif(failed, fault_block, &[st], cont, &[]);
@@ -1243,23 +1502,22 @@ pub(super) fn compile_function(
                 }
             }
             Some(Exit::Return(reg)) => {
+                if keep_frame_live { release_frame(&mut builder, ctx_ptr, func); }
                 let ok = builder.ins().iconst(types::I8, 0);
-                if fast_ret {
-                    builder.ins().return_(&[ok, regs[reg.0][0]]);
-                } else {
-                    for (i, (&val, &ty)) in regs[reg.0].iter().zip(result_slots.iter()).enumerate() {
-                        let packed = pack_slot_to_i64(&mut builder, val, ty);
-                        builder.ins().store(
-                            MemFlags::trusted(),
-                            packed,
-                            ctx_ptr,
-                            OFF_RET_SLOTS + (i as i32) * 8,
-                        );
+                match return_abi {
+                    ReturnAbi::Word => { builder.ins().return_(&[ok, regs[reg.0][0]]); }
+                    ReturnAbi::ByteAndWord => {
+                        let byte = builder.ins().uextend(types::I16, regs[reg.0][0]);
+                        builder.ins().return_(&[byte, regs[reg.0][1]]);
                     }
-                    builder.ins().return_(&[ok]);
+                    ReturnAbi::Scratch => {
+                        store_slots(&mut builder, ctx_ptr, OFF_RET_SLOTS, &regs[reg.0], &result_slots);
+                        builder.ins().return_(&[ok]);
+                    }
                 }
             }
             Some(Exit::ReturnUnit) => {
+                if keep_frame_live { release_frame(&mut builder, ctx_ptr, func); }
                 let ok = builder.ins().iconst(types::I8, 0);
                 builder.ins().return_(&[ok]);
             }
@@ -1280,9 +1538,14 @@ pub(super) fn compile_function(
     ctx.compile(module.isa(), &mut Default::default())
         .map_err(|e| format!("compile {}: {e:?}", func.name))?;
     let code = ctx.compiled_code().expect("compiled function");
+    // Cranelift reports spills and clobbered registers. Additional space can
+    // be reserved for outgoing argument slots, the linkage area and alignment.
+    let max_params = ctx.func.dfg.signatures.values().map(|sig| sig.params.len()).max().unwrap_or(0);
+    let linkage = if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) { 64 } else { 256 };
+    let frame_bytes = code.frame_size as usize + max_params * 8 + linkage;
     let alignment = code.buffer.alignment.max(module.isa().function_alignment().preferred);
     module.define_function_bytes(func_id, &ctx.func, alignment.into(), code.code_buffer(), code.buffer.relocs())
         .map_err(|e| format!("define {}: {e}", func.name))?;
     module.clear_context(ctx);
-    Ok(())
+    Ok(frame_bytes)
 }

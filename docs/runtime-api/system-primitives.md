@@ -17,10 +17,10 @@
 | 类别 | 数量 | 执行方式 |
 | --- | ---: | --- |
 | 纯值原语 | 57 | **全部可从 Cranelift JIT 调用。** 包括 `std::text`、`std::binary`、`std::json`、`std::config`、`std::http` 和 `std::term`。Cranelift 编译调用代码，通过桥接执行与 MIR 共用的 Rust codec。 |
-| 异步宿主原语 | 142 | `std::fs`、`std::net`、`std::http2`、`std::http3`、`std::ws`、`std::time`、`std::env`、`std::process` 由异步宿主处理。需要等待时任务交还调度器。等待前后符合编译条件的计算段可以在 Cranelift 上执行。 |
-| 本域共享资源原语 | 39 | `std::table`、`std::atomic`、`std::mutex` 属于 Actor 宿主。无竞争的操作在当前执行片内完成；需要等待的锁将任务挂起。计算段沿用 JIT 资格检查。 |
+| 异步宿主原语 | 142 | `std::fs`、`std::net`、`std::http2`、`std::http3`、`std::ws`、`std::time`、`std::env`、`std::process` 由异步宿主处理。需要等待时任务交还调度器，等待前后的用户计算段由 Cranelift 编译。 |
+| 本域共享资源原语 | 39 | `std::table`、`std::atomic`、`std::mutex` 由 Actor 宿主执行。无竞争的操作在当前执行片内完成，需要等待的锁将任务挂起，恢复后继续运行编译好的代码。 |
 
-普通 `.cer` 函数及标准库封装共用 JIT 的资格检查。分层执行达到热点阈值后会尝试编译。要验证一个纯值原语实际走 JIT，使用 `Engine::CraneliftJit` 运行，并断言 `outcome.stats.backend == "cranelift-jit"`。现有测试会逐项检查 57 个原语的后端与 MIR 返回值。TCP 回归测试覆盖了挂起后在 JIT 段执行拼接。[JIT 原语与 TCP 恢复测试](../../src/ucell-nested-vm/src/cranelift_jit/tests.rs)
+普通 `.cer` 函数及标准库封装从首次执行起走 JIT。调用方、分支和返回均编译为机器码，操作系统 I/O 及运行时原语由宿主完成。可用 `outcome.stats.backend == "cranelift-jit"` 检查实际执行的后端。回归测试逐项对照 57 个纯值原语和 MIR 参考结果，也覆盖了 TCP 挂起后恢复执行。[JIT 原语与 TCP 恢复测试](../../src/ucell-nested-vm/src/cranelift_jit/tests.rs)
 
 ## 封装示例
 

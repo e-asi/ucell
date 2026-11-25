@@ -1,10 +1,10 @@
 //! Invocation-local `Heap<T>` / `Owned<T>` cell arena for Tier 1 Cranelift JIT.
 //!
 //! Cells and their wide payloads belong to the invocation's JitContext and
-//! are dropped when it returns. Entry parameters and return values containing any
-//! `__ucell_heap_*` or `__ucell_owned_*` carrier are excluded from JIT entry,
-//! guaranteeing that JIT cell handles can never escape or alias VM C8 Slab handles.
+//! are dropped when it returns. Entries that exchange cells with the host
+//! use the typed VM cells in `host_heap` for their entire compiled call graph.
 
+use super::arena::{Arena, ArenaVec};
 use super::{JitContext, FAULT_MEMORY};
 
 // A tag and two fields fit inline. Larger layouts share one invocation-local
@@ -19,7 +19,67 @@ enum Payload {
 pub(super) struct HeapCell {
     payload: Payload,
     owned: bool,
-    taken: bool,
+}
+
+// A growing flat array copies all previous nodes even though their handles
+// and contents are immutable. Keep full pages in place. Small invocations
+// only grow the first page as needed.
+const CELLS_PER_PAGE: usize = 256;
+
+pub(super) struct Cells {
+    full: Vec<ArenaVec<HeapCell>>,
+    tail: ArenaVec<HeapCell>,
+}
+
+impl Cells {
+    pub(super) fn new() -> Self {
+        Self { full: Vec::new(), tail: ArenaVec::new_in(Arena) }
+    }
+
+    fn push(&mut self, cell: HeapCell) -> u64 {
+        if self.tail.len() == CELLS_PER_PAGE {
+            let next = ArenaVec::with_capacity_in(CELLS_PER_PAGE, Arena);
+            self.full.push(std::mem::replace(&mut self.tail, next));
+        }
+        let handle = self.full.len() * CELLS_PER_PAGE + self.tail.len();
+        self.tail.push(cell);
+        handle as u64
+    }
+
+    fn get(&self, index: usize) -> Option<&HeapCell> {
+        let page = index / CELLS_PER_PAGE;
+        let slot = index % CELLS_PER_PAGE;
+        if page == self.full.len() {
+            self.tail.get(slot)
+        } else {
+            self.full.get(page)?.get(slot)
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn full_pages_and_partial_tail_preserve_cell_ids() {
+    let mut cells = Cells::new();
+    let count = 2 * CELLS_PER_PAGE + 1;
+    for i in 0..count {
+        let owned = i % 2 == 0;
+        let payload = if owned {
+            Payload::Inline([i as u64, 2, 3])
+        } else {
+            Payload::Wide { start: i, len: 4 }
+        };
+        assert_eq!(cells.push(HeapCell { payload, owned }), i as u64);
+        assert!(cells.get(i + 1).is_none());
+    }
+    for i in 0..count {
+        let cell = cells.get(i).unwrap();
+        match cell.payload {
+            Payload::Inline(words) => assert_eq!((cell.owned, words), (true, [i as u64, 2, 3])),
+            Payload::Wide { start, len } => assert_eq!((cell.owned, start, len), (false, i, 4)),
+        }
+    }
+    assert!(cells.get(usize::MAX).is_none());
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,11 +108,11 @@ pub(super) fn classify_heap_intrinsic(name: &str) -> Option<HeapIntrinsic> {
 /// Returns cell handle (u64); sets `ctx.fault = FAULT_MEMORY` on quota exceeded.
 pub(super) extern "C" fn jit_heap_pack(
     ctx: *mut JitContext,
-    n_slots: u8,
+    n_slots: u32,
     owned: u8,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let len = usize::from(n_slots);
+    let len = n_slots as usize;
     let wide = len > INLINE_WORDS;
     let extra = std::mem::size_of::<HeapCell>() + if wide { len * size_of::<u64>() } else { 0 };
     let next = ctx.heap_bytes.saturating_add(extra);
@@ -61,7 +121,6 @@ pub(super) extern "C" fn jit_heap_pack(
         return 0;
     }
     ctx.heap_bytes = next;
-    let id = ctx.heap_cells.len() as u64;
     let payload = if wide {
         let start = ctx.heap_cell_words.len();
         ctx.heap_cell_words.extend_from_slice(&ctx.vec_tmp[..len]);
@@ -72,14 +131,13 @@ pub(super) extern "C" fn jit_heap_pack(
     ctx.heap_cells.push(HeapCell {
         payload,
         owned: owned != 0,
-        taken: false,
-    });
-    id
+    })
 }
 
 /// Unpack cell `handle` into `ctx.vec_tmp[..len]`.
 /// Returns `0` (`Ok`) on success, or `1` (`Err`) with an error text handle in
-/// `ctx.vec_tmp[0]` if the handle is invalid or an `Owned<T>` cell was already consumed.
+/// `ctx.vec_tmp[0]` if the handle is invalid or has the wrong carrier kind.
+/// With `clone_shape_id == u32::MAX` the tag is the only error channel.
 pub(super) extern "C" fn jit_heap_unpack(
     ctx: *mut JitContext,
     handle: u64,
@@ -87,21 +145,17 @@ pub(super) extern "C" fn jit_heap_unpack(
     clone_shape_id: u32,
 ) -> u8 {
     let ctx = unsafe { &mut *ctx };
-    let Some(cell) = ctx.heap_cells.get_mut(handle as usize) else {
+    let Some(cell) = ctx.heap_cells.get(handle as usize) else {
         let err_id = ctx.texts.len() as u64;
         ctx.texts.push("invalid heap handle".into());
         ctx.vec_tmp[0] = err_id;
         return 1;
     };
-    if cell.owned != (expect_owned != 0) || cell.taken {
+    if cell.owned != (expect_owned != 0) {
         let err_id = ctx.texts.len() as u64;
-        ctx.texts.push("owned value already consumed".into());
+        ctx.texts.push("wrong heap handle kind".into());
         ctx.vec_tmp[0] = err_id;
         return 1;
-    }
-    let is_owned = cell.owned;
-    if is_owned {
-        cell.taken = true;
     }
     match &cell.payload {
         Payload::Inline(words) => ctx.vec_tmp[..INLINE_WORDS].copy_from_slice(words),
@@ -109,7 +163,9 @@ pub(super) extern "C" fn jit_heap_unpack(
             ctx.vec_tmp[..*len].copy_from_slice(&ctx.heap_cell_words[*start..*start + *len]);
         }
     }
-    if !is_owned && clone_shape_id != u32::MAX {
+    // The type checker enforces a single use per Owned binding. An explicit
+    // clone may still refer to this immutable snapshot from another binding.
+    if clone_shape_id != u32::MAX {
         super::jit_deep_clone(ctx as *mut JitContext, clone_shape_id);
     }
     0

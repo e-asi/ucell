@@ -14,7 +14,7 @@ pub(super) fn resolve_str<'a>(ctx: &'a JitContext, handle: u64) -> Option<&'a st
     resolve_string(ctx, handle).map(String::as_str)
 }
 
-pub(super) fn resolve_string(ctx: &JitContext, handle: u64) -> Option<&String> {
+pub(super) fn resolve_string<'a>(ctx: &'a JitContext<'_>, handle: u64) -> Option<&'a String> {
     if (handle & CONST_TEXT_TAG) != 0 {
         let idx = (handle & !CONST_TEXT_TAG) as usize;
         if ctx.const_texts.is_null() {

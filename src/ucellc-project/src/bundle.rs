@@ -78,15 +78,6 @@ fn read_u32(bytes: &[u8], pos: &mut usize) -> Result<u32, String> {
     Ok(val)
 }
 
-fn read_u64(bytes: &[u8], pos: &mut usize) -> Result<u64, String> {
-    if *pos + 8 > bytes.len() {
-        return Err("unexpected EOF reading u64".into());
-    }
-    let val = u64::from_le_bytes(bytes[*pos..*pos + 8].try_into().unwrap());
-    *pos += 8;
-    Ok(val)
-}
-
 fn read_str(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
     let len = read_u32(bytes, pos)? as usize;
     if *pos + len > bytes.len() {
@@ -130,30 +121,20 @@ fn check_ucm_cache(path: &Path, expected_hash: u64) -> bool {
     version == FORMAT_VERSION && src_hash == expected_hash
 }
 
-fn read_ucm(path: &Path) -> Result<(String, String), String> {
-    let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    if bytes.len() < 24 || &bytes[..4] != UCM_MAGIC {
-        return Err(format!("invalid .ucm artifact: {}", path.display()));
-    }
-    let body = &bytes[..bytes.len() - 8];
-    let stored_checksum = u64::from_le_bytes(bytes[bytes.len() - 8..].try_into().unwrap());
-    if fnv1a64(body) != stored_checksum {
-        return Err(format!("corrupted .ucm checksum: {}", path.display()));
-    }
-    let mut pos = 4usize;
-    let version = read_u32(body, &mut pos)?;
-    if version != FORMAT_VERSION {
-        return Err(format!("unsupported .ucm version {version}"));
-    }
-    let _src_hash = read_u64(body, &mut pos)?;
-    let name = read_str(body, &mut pos)?;
-    let source = read_str(body, &mut pos)?;
-    Ok((name, source))
-}
-
 /// Way 2 (`ucell compile`): Automatically fetch missing dependencies, then
 /// perform incremental per-module compilation into `<out_dir>/<mod>.ucm`.
 pub fn compile_project(cfg: &ProjectConfig) -> Result<CompileReport, String> {
+    compile_project_checked(cfg, |_| Ok(()))
+}
+
+/// Validate the linked entry before publishing any module cache updates.
+/// Cached sources also need validation against the current backend.
+pub fn compile_project_checked(cfg: &ProjectConfig, check: impl FnOnce(Program) -> Result<(), String>) -> Result<CompileReport, String> {
+    compile_modules(cfg, check).map(|(report, _)| report)
+}
+
+fn compile_modules(cfg: &ProjectConfig, check: impl FnOnce(Program) -> Result<(), String>)
+    -> Result<(CompileReport, BTreeMap<String, String>), String> {
     crate::deps::ensure_deps(cfg)?;
     let discovered = cfg.discover_modules()?;
     if discovered.is_empty() {
@@ -182,9 +163,8 @@ pub fn compile_project(cfg: &ProjectConfig) -> Result<CompileReport, String> {
         sources.insert(name.clone(), source);
     }
 
-    // Validate the whole module graph if anything changed (or if entry exists).
-    if compiled > 0 && sources.contains_key(&cfg.entry) {
-        load_in_memory_dynamic(&sources, &cfg.entry).map_err(|e| e.0)?;
+    if sources.contains_key(&cfg.entry) {
+        check(load_in_memory_dynamic(&sources, &cfg.entry).map_err(|e| e.0)?)?;
     }
 
     for (name, ucm_path, source) in needs_write {
@@ -196,13 +176,13 @@ pub fn compile_project(cfg: &ProjectConfig) -> Result<CompileReport, String> {
             .map_err(|e| format!("cannot finalize {}: {e}", ucm_path.display()))?;
     }
 
-    Ok(CompileReport {
+    Ok((CompileReport {
         out_dir,
         total: discovered.len(),
         compiled,
         cached,
         modules: discovered.keys().cloned().collect(),
-    })
+    }, sources))
 }
 
 /// Ways 3 & 4 (`ucell pack` / `ucell escriptize`):
@@ -214,16 +194,17 @@ pub fn pack_project(
     executable: bool,
     explicit_out: Option<&Path>,
 ) -> Result<PackReport, String> {
-    let report = compile_project(cfg)?;
-    let mut modules = BTreeMap::new();
-    for name in &report.modules {
-        let ucm_path = report.out_dir.join(format!("{name}.ucm"));
-        let (mod_name, source) = read_ucm(&ucm_path)?;
-        modules.insert(mod_name, source);
-    }
-    if modules.contains_key(&cfg.entry) {
-        load_in_memory_dynamic(&modules, &cfg.entry).map_err(|e| e.0)?;
-    }
+    pack_project_checked(cfg, executable, explicit_out, |_| Ok(()))
+}
+
+/// Check the linked entry and pack its validated sources. The callback runs
+/// before updating the module cache or publishing the package or launcher.
+pub fn pack_project_checked(
+    cfg: &ProjectConfig, executable: bool, explicit_out: Option<&Path>,
+    check: impl FnOnce(Program) -> Result<(), String>,
+) -> Result<PackReport, String> {
+    // Package the same bytes that passed linking and backend validation.
+    let (_, modules) = compile_modules(cfg, check)?;
 
     let dist_dir = cfg.root.join(&cfg.dist_dir);
     let output = match explicit_out {

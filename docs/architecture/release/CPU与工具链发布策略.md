@@ -25,8 +25,8 @@
 1. **依赖锁定**：所有发行构建必须使用 `cargo build --release --locked --offline`（或锁定 `Cargo.lock`）。
 2. **工具链记录**：每次发行构建通过 `node scripts/provenance.cjs generate --out <manifest.json> <artifacts...>` 生成 `ucell-provenance-v1` 清单，将产物 SHA-256 与 `gitCommit`、`Cargo.lock` SHA-256、`rustc`/`cargo`/`clang` 版本及宿主平台绑定；发布前必须通过 `node scripts/provenance.cjs verify <manifest.json>` 校验。
 3. **原生段外部工具链约束**：
-   - `ucell run/eval/serve/shell`（Tier 0 解释器）与 `ucell-source-v1` 源码 ARB **不依赖 `clang`**；
-   - 同步 AOT（`ucell build`）与显式 `--native-segments` 需要 `clang` 与平台链接器；生产服务可通过 `--native-segments-mode preferred`（`PLAT-01`）在无工具链节点自动降级为 Tier 0 解释器。
+   - `ucell run/eval/serve/shell` 使用内嵌 Cranelift JIT，源码 ARB 也可由 VM 加载。这些入口均可在没有 `clang` 的节点运行。
+   - 同步 AOT（`ucell build`）与显式 `--native-segments` 需要 `clang` 与平台链接器。服务显式采用 `--native-segments-mode preferred` 时，在启动协商阶段可以选择可恢复的 Cranelift 后端。
 
 ---
 

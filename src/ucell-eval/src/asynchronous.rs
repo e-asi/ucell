@@ -20,7 +20,15 @@ fn prepare(ast:Program,mode:Mode,entry:&str,runtime:&Runtime)->Result<Prepared>{
  if runtime.schema_version==0{return Err(error("arguments","E_SCHEMA_VERSION","Schema version must be positive"));}
  prepare_image(ast,mode,entry,runtime,Arc::new(CodeImage::new(1,[0;32],runtime.schema_version,())))
 }
-pub(crate) fn prepare_image(mut ast:Program,mode:Mode,entry:&str,runtime:&Runtime,image:Arc<CodeImage>)->Result<Prepared>{
+pub(crate) fn prepare_image(ast:Program,mode:Mode,entry:&str,runtime:&Runtime,image:Arc<CodeImage>)->Result<Prepared>{
+ prepare_image_inner(ast,mode,entry,runtime,image,false)
+}
+pub(super) fn check_linked_project(ast:Program)->Result<()>{
+ let runtime=Runtime{check_only:true,..Runtime::default()};
+ let image=Arc::new(CodeImage::new(1,[0;32],runtime.schema_version,()));
+ prepare_image_inner(ast,Mode::Program,"main",&runtime,image,true).map(|_|())
+}
+fn prepare_image_inner(mut ast:Program,mode:Mode,entry:&str,runtime:&Runtime,image:Arc<CodeImage>,build:bool)->Result<Prepared>{
  if !ast.imports.is_empty(){return Err(error("link","E_IMPORTS","link async imports before evaluation"));}
  if runtime.actor.is_some()&&mode==Mode::Snippet{return Err(error("entry","E_ENTRY","Actor selection requires a complete program"));}
  if ast.items.iter().any(|item|match item{Item::Function(function)=>function.name.starts_with(ENTRY_ACTOR),Item::Actor(actor)=>actor.name.starts_with(ENTRY_ACTOR)}){
@@ -63,14 +71,14 @@ pub(crate) fn prepare_image(mut ast:Program,mode:Mode,entry:&str,runtime:&Runtim
  let handler=signature.id;let result=signature.output.clone();
  let needs_local=plan.handler_program(handler).unwrap().functions().values().flat_map(|function|function.segments()).any(|segment|
   matches!(&segment.exit,SegmentExit::Await{callee,..} if builtins::is_local_actor(callee)));
- let catalog=if needs_local||runtime.node.is_some()||runtime.service.is_some(){Some(Arc::new(ucell_nested_vm::local_actor::Catalog::compile(&local,Arc::clone(&image))
+ let catalog=if needs_local||runtime.node.is_some()||runtime.service.is_some()||build{Some(Arc::new(ucell_nested_vm::local_actor::Catalog::compile(&local,Arc::clone(&image))
   .map_err(|fault|error("lower","E_ACTOR_CATALOG",ucellc_actor::local_actor::display_error(&format!("{fault:?}"))))?))}else{None};
  let catalog=if runtime.service.is_some(){Some(Arc::new(catalog.ok_or_else(||error("profile","E_SERVICE_CONFIG","service mode needs a local Actor catalog"))?.with_entry(actor_name.clone(),Arc::clone(&plan))))}else{catalog};
  // A service may select its local/remote backend from configuration. This
  // permits compiling the optional branch, as does explicit network I/O
  // permission. Only --node installs a transport driver or reads credentials.
  // Finite programs without either permission keep the static guard.
- validate_handlers(&plan,&[handler],&local,catalog.as_deref(),runtime.io.is_some(),runtime.node.is_some()||runtime.service.is_some()||runtime.io.is_some())?;
+ validate_handlers(&plan,&[handler],&local,catalog.as_deref(),build||runtime.io.is_some(),build||runtime.node.is_some()||runtime.service.is_some()||runtime.io.is_some())?;
  let service=runtime.service.as_ref().map(|service|{
   if mode==Mode::Snippet||runtime.actor.is_some(){return Err(error("arguments","E_SERVICE_CONFIG","service mode requires a program entry without --actor"));}
   if service.request_timeout.is_zero()||service.request_timeout>Duration::from_secs(86400){return Err(error("arguments","E_SERVICE_CONFIG","service request timeout must be 1ms..24h"));}

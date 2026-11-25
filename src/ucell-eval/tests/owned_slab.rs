@@ -1,10 +1,25 @@
 // The slab counters are process-wide. Keep these assertions in a dedicated
 // integration binary, isolated from other tests that allocate Owned and Heap.
 use std::sync::Mutex;
-use ucell_eval::{evaluate, resident, Mode, Options};
+use ucell_eval::{resident, Options, Outcome};
+use ucell_nested_vm::eval::{Engine, Program};
 use ucellc_mir::{heap_codec, sum_layout::Value as V};
 
 static SLAB: Mutex<()> = Mutex::new(());
+
+// These counters belong to the MIR cell allocator. The optimized JIT can
+// keep a whole invocation's private nodes in its own arena instead.
+fn run_with_slab(source: &str, options: Options) -> Outcome {
+    let ast = ucellc_parser::parse(source).unwrap();
+    let ast = ucellc_async_mir::callables::prepare_synchronous(&ast).unwrap();
+    let program = Program::new(ucellc_mir::nested::lower(&ast).unwrap()).unwrap();
+    let jit = program.run("main", &[], options.clone());
+    assert_eq!(jit.stats.backend, "cranelift-jit");
+    let reference = program.run_with_engine("main", &[], options, Engine::Mir);
+    assert_eq!(jit.reply, reference.reply);
+    assert_eq!(jit.error, reference.error);
+    reference
+}
 
 /// C8: normal function return, nested chains, and cloned handles reclaim all
 /// cells once the last owner drops, and subsequent allocations reuse slots.
@@ -41,18 +56,16 @@ fn main() -> Result<u64, String> {
 }
 "#;
     let before = heap_codec::owned_stats();
-    let e = evaluate(
+    let e = run_with_slab(
         source,
-        Mode::Program,
         Options {
             max_depth: 128,
             ..Options::default()
         },
-    )
-    .unwrap();
-    assert_eq!(e.outcome.error, None);
+    );
+    assert_eq!(e.error, None);
     assert_eq!(
-        e.outcome.reply,
+        e.reply,
         Some(V::Ok(Box::new(V::U64(40 * 32 * 33 / 2))))
     );
     drop(e);
@@ -84,8 +97,8 @@ fn main() -> Result<u64, String> {
 }
 "#;
     let before = heap_codec::owned_stats();
-    let e = evaluate(err_source, Mode::Program, Options::default()).unwrap();
-    assert!(e.outcome.error.is_some());
+    let e = run_with_slab(err_source, Options::default());
+    assert!(e.error.is_some());
     drop(e);
     let after = heap_codec::owned_stats();
     assert_eq!(
@@ -208,9 +221,9 @@ fn main() -> Result<u64, String> {
 }
 "#;
     let before = heap_codec::owned_stats();
-    let result = evaluate(source, Mode::Program, Options::default()).unwrap();
-    assert_eq!(result.outcome.error, None);
-    let reply = result.outcome.reply;
+    let result = run_with_slab(source, Options::default());
+    assert_eq!(result.error, None);
+    let reply = result.reply;
     assert_eq!(reply, Some(V::Ok(Box::new(V::U64(4160)))));
     let after = heap_codec::owned_stats();
     assert_eq!(

@@ -1,10 +1,7 @@
 //! Bounded ordinary-function execution of verified Typed MIR, without clang.
 //!
-//! This is an in-process synchronous interpreter, not an OS sandbox. It shares
-//! the Actor machine's value operations, but has its own ordinary call stack
-//! and return protocol: no Actor recoverable flag, state commit or native code
-//! image is involved. A data-only CodeImage pin satisfies the shared register
-//! machine's ownership invariant and never loads native code.
+//! The default backend compiles reachable ordinary functions with Cranelift.
+//! Explicit interpreter modes share value operations with the Actor machine.
 //!
 //! Fuel is cumulative across calls and charged for input size before bulk
 //! operations. Cancellation and deadlines are checked at scalar bundle
@@ -34,18 +31,21 @@ pub(super) use nested::operand_iter;
 
 #[path="eval_bytecode.rs"]
 mod bytecode;
+#[path="eval_compiled.rs"]
+mod compiled;
 
 /// Execution paths exposed for differential tests and performance comparisons.
-/// Unsupported entry points use the MIR interpreter in all modes.
+/// Normal VM execution compiles before entry. The interpreter and promotion
+/// policy are available explicitly for differential tests and benchmarks.
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub enum Engine{
  Mir,
  Bytecode,
  BytecodeStack,
+ #[default]
  CraneliftJit,
  /// Starts on Tier 0 (`BytecodeStack`/`Mir`) with zero JIT compile cost and
  /// promotes hot functions to Tier 1 (`CraneliftJit`) once call/fuel thresholds fire.
- #[default]
  Tiered,
 }
 
@@ -129,6 +129,8 @@ pub struct Stats{
  pub jit_unaccounted:bool,
  /// Actual execution backend identifier (`bytecode-stack`, `bytecode`, `mir`, `jit`, etc.).
  pub backend:&'static str,
+ /// Frame convention used by executing Cranelift code. Empty for other engines.
+ pub jit_frames:&'static str,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Outcome{
@@ -140,9 +142,7 @@ pub struct Outcome{
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct SessionOutcome{pub outcome:Outcome,pub bindings:Vec<Value>}
 
-/// Interpreter-only retained values at the root return. Ordinary MIR and its
-/// reply ABI stay unchanged; the verified side table cannot be invoked through
-/// a helper or through Program::run.
+/// A compiled Shell submission with independent retained values at its root return.
 pub struct SessionProgram{
  program:Program,entry:String,bindings:Vec<ValueShape>,returns:HashMap<usize,Vec<Reg>>,
 }
@@ -151,6 +151,7 @@ impl SessionProgram{
   nested::session::verify(&plan).map_err(|error|Error::InvalidPlan(error.0))?;
   let returns=plan.returns.into_iter().map(|site|(site.block.0,site.values)).collect();
   let program=Program::prepare(plan.functions,Some((&plan.entry,&returns)))?;
+  program.prepare_resumable(&plan.entry)?;
   Ok(Self{program,entry:plan.entry,bindings:plan.bindings,returns})
  }
  pub fn run(&self,parameters:&[Value],options:Options)->SessionOutcome{
@@ -167,11 +168,11 @@ impl SessionProgram{
   let output_spare=output.capacity().saturating_sub(output.len());
   options.max_memory_bytes=options.max_memory_bytes.saturating_sub(output_spare);
   let mut runner=Runner{program:&self.program,session:Some(self),remaining:options.fuel,options,frames:Vec::new(),
-   pending:0,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output,stats:Stats::default(),spare:FrameBuffers::default()};
+   pending:0,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output,stats:Stats{backend:"cranelift-jit",jit_frames:"resumable",..Stats::default()},spare:FrameBuffers::default()};
   let result=if runner.output.len()>runner.options.max_output_bytes{Err(Error::OutputExceeded)}
    else if runner.output.capacity()>memory_limit{Err(Error::MemoryExceeded)}
    else{
-    let executed=runner.memory(0).and_then(|()|runner.execute(&self.entry,parameters));
+    let executed=runner.memory(0).and_then(|()|runner.execute_compiled(&self.entry,parameters));
     match executed{
      Ok(reply)=>runner.settle_fuel().map(|()|reply),
      Err(error)=>{let _=runner.settle_fuel();Err(error)}
@@ -186,8 +187,8 @@ impl SessionProgram{
  }
 }
 /// A closed set of concrete, synchronous ordinary functions. Construction
-/// verifies every function against exactly these definitions and four print
-/// intrinsics; unresolved/external calls and Actor captures are rejected.
+/// verifies each function against the linked definitions and runtime intrinsics,
+/// and resolves calls to ordinary functions, builtins, and declared NIFs.
 pub struct Program{
  functions:Vec<PreparedFunction>,
  function_ids:HashMap<String,usize>,
@@ -195,16 +196,18 @@ pub struct Program{
  heap_operations:Vec<heap_codec::Prepared>,
  nif_targets:Vec<(String,String)>,
  pin:Arc<CodeImage>,
- bytecode:Vec<Option<bytecode::Code>>,
+ bytecode:std::sync::OnceLock<Vec<Option<bytecode::Code>>>,
  cranelift:crate::cranelift_jit::EntryCache,
  jit_promotion_threshold:AtomicU64,
  call_counts:Vec<AtomicU64>,
  fuel_counts:Vec<AtomicU64>,
 }
 struct PreparedFunction{
+ compiled:std::sync::OnceLock<Result<crate::resumable_jit::Body,String>>,
+ compiled_graph:std::sync::OnceLock<Result<(),Error>>,
  function:Arc<Function>,
  calls:Box<[Box<[Option<CallTarget>]>]>,
- vectors:Option<VectorPlan>,
+ vectors:Option<Arc<VectorPlan>>,
  bundles:Option<Bundles>,
  flow:Flow,
  registers:ScalarRegisters,
@@ -291,15 +294,23 @@ impl Program{
     Ok(calls.into_boxed_slice())
    }).collect::<Result<Box<[_]>,Error>>()?;
    let returns=retained.filter(|(entry,_)|*entry==function.name).map(|(_,sites)|sites);
-   let vectors=VectorPlan::build(&function,returns);
-   let registers=if returns.is_some(){ScalarRegisters::default()}else{ScalarRegisters::build(&function)};
-   let bundles=Bundles::build(&function,&registers);
-   let flow=Flow::build(&function,bundles.is_some(),vectors.as_ref(),&registers);
-   Ok(PreparedFunction{function:Arc::new(function),calls,vectors,bundles,flow,registers})
+   let vectors=VectorPlan::build(&function,returns).map(Arc::new);
+   // Only the diagnostic interpreters use bundles, physical scalar
+   // slots and threaded edges. Shell submissions always compile their graph.
+   let (registers,bundles,flow)=if retained.is_some(){
+    (ScalarRegisters::default(),None,Flow::default())
+   }else{
+    let registers=ScalarRegisters::build(&function);
+    let bundles=Bundles::build(&function,&registers);
+    let flow=Flow::build(&function,bundles.is_some(),vectors.as_deref(),&registers);
+    (registers,bundles,flow)
+   };
+   Ok(PreparedFunction{function:Arc::new(function),calls,vectors,bundles,flow,registers,compiled:Default::default(),compiled_graph:Default::default()})
   }).collect::<Result<Vec<_>,Error>>()?;
   let value_signatures=value_builtins::NAMES.iter()
    .map(|name|signatures.remove(*name).expect("registered value intrinsic")).collect();
-  let bytecode=if retained.is_none(){bytecode::prepare(&functions)}else{Vec::new()};
+  let bytecode=std::sync::OnceLock::new();
+  if retained.is_some(){let _=bytecode.set(Vec::new());}
   let fn_count=functions.len();
   let call_counts=(0..fn_count).map(|_|AtomicU64::new(0)).collect();
   let fuel_counts=(0..fn_count).map(|_|AtomicU64::new(0)).collect();
@@ -312,16 +323,32 @@ impl Program{
   self.jit_promotion_threshold.store(threshold,Ordering::Relaxed);
  }
  pub fn is_jit_compiled(&self)->bool{
-  self.cranelift.is_compiled()
+  self.cranelift.is_compiled()||self.functions.iter().any(|f|matches!(f.compiled_graph.get(),Some(Ok(()))))
  }
  pub fn run_tiered(&self,entry:&str,parameters:&[Value],options:Options)->Outcome{
   self.run_with_engine(entry,parameters,options,Engine::Tiered)
  }
- fn cranelift_program(&self,entry:&str)->Option<&crate::cranelift_jit::CompiledProgram>{
-  self.cranelift.get(entry,|name|{
+ fn cranelift_program(&self,entry:&str)->Result<&crate::cranelift_jit::CompiledProgram,crate::cranelift_jit::CompileFailure>{
+  self.cranelift.require(entry,|name|{
    let id=*self.function_ids.get(name)?;
    Some((id,self.functions[id].function.as_ref()))
   })
+ }
+ /// Compile the reachable call graph and verify that its host entry can be invoked.
+ /// The prepared machine code is shared by later calls on this program.
+ pub fn prepare_jit(&self,entry:&str)->Result<(),Error>{
+  self.jit_entry(entry)?;
+  // A caller can have a shallower native stack or request a larger depth.
+  // Validate the heap-frame Cranelift image as part of explicit preparation.
+  self.prepare_resumable(entry)
+ }
+ fn jit_entry(&self,entry:&str)->Result<Option<&crate::cranelift_jit::CompiledProgram>,Error>{
+  use crate::cranelift_jit::CompileFailure;
+  match self.cranelift_program(entry){
+   Ok(image)=>Ok(Some(image)),
+   Err(CompileFailure::NeedsResumable)=>self.prepare_resumable(entry).map(|()|None),
+   Err(CompileFailure::Invalid(message))=>Err(Error::InvalidPlan(format!("cannot compile {entry}: {message}"))),
+  }
  }
  fn function(&self,name:&str)->Option<&PreparedFunction>{
   self.function_ids.get(name).map(|&index|&self.functions[index])
@@ -330,17 +357,21 @@ impl Program{
   self.run_with_engine(entry,parameters,options,Engine::default())
  }
  pub fn supports_bytecode(&self,entry:&str)->bool{
-  self.function_ids.get(entry).and_then(|&id|self.bytecode.get(id))
+  self.function_ids.get(entry).and_then(|&id|self.bytecode().get(id))
    .is_some_and(Option::is_some)
  }
+ fn bytecode(&self)->&[Option<bytecode::Code>]{
+  self.bytecode.get_or_init(||bytecode::prepare(&self.functions))
+ }
  pub fn supports_cranelift_jit(&self,entry:&str)->bool{
-  self.cranelift_program(entry).is_some_and(|prog|prog.supports(entry))
+  self.prepare_jit(entry).is_ok()
  }
  pub fn run_with_engine(&self,entry:&str,parameters:&[Value],options:Options,engine:Engine)->Outcome{
   if engine==Engine::CraneliftJit{
-   if let Some(out)=self.cranelift_program(entry).and_then(|prog|prog.run(entry,parameters,&options)){
-    return out;
-   }
+   return self.jit_entry(entry).and_then(|compiled|match compiled{
+    Some(image)=>image.run(entry,parameters,&options,||self.run_resumable(entry,parameters,options.clone())).ok_or_else(||Error::InvalidPlan(format!("missing prepared JIT entry {entry}"))),
+    None=>Ok(self.run_resumable(entry,parameters,options)),
+   }).unwrap_or_else(|error|Outcome{reply:None,output:Vec::new(),stats:Stats::default(),error:Some(error)});
   }
   if engine==Engine::Tiered{
    let threshold=self.jit_promotion_threshold.load(Ordering::Relaxed);
@@ -350,7 +381,7 @@ impl Program{
      let fuel_acc=self.fuel_counts[id].load(Ordering::Relaxed);
      let fuel_threshold=threshold.saturating_mul(JIT_FUEL_PROMOTION_MULTIPLIER);
      if calls>=threshold||fuel_acc>=fuel_threshold{
-      if let Some(out)=self.cranelift_program(entry).and_then(|prog|prog.run(entry,parameters,&options)){
+      if let Some(out)=self.cranelift_program(entry).ok().and_then(|prog|prog.run(entry,parameters,&options,||self.run_resumable(entry,parameters,options.clone()))){
        return out;
       }
      }
@@ -358,8 +389,9 @@ impl Program{
    }
   }
   if engine!=Engine::Mir{
-   if let Some(code)=self.function_ids.get(entry).and_then(|&id|self.bytecode.get(id)).and_then(Option::as_ref){
-    let mut out=bytecode::run(&self.bytecode,code,parameters,options,engine);
+   let bytecode=self.bytecode();
+   if let Some(code)=self.function_ids.get(entry).and_then(|&id|bytecode.get(id)).and_then(Option::as_ref){
+    let mut out=bytecode::run(bytecode,code,parameters,options,engine);
     out.stats.backend=if engine==Engine::Bytecode{"bytecode"}else{"bytecode-stack"};
     if engine==Engine::Tiered{
      if let Some(&id)=self.function_ids.get(entry){
@@ -387,23 +419,9 @@ impl Program{
  }
 }
 
-/// Whole-function native execution. The verified MIR plan is compiled into a
-/// shared image on first use; later invocations call the entry directly.
-///
-/// Prototype limits: the compiled body has no per-operation fuel, memory or
-/// cancellation checkpoints, so successful JIT results are explicitly marked
-/// `stats.jit_unaccounted` instead of publishing zeros as real measurements;
-/// only entry/exit control checks run on the host. Unsupported entries, parameter shapes,
-/// strict control guarantees or a missing image fall back to the default
-/// interpreter, so behaviour is never silently changed.
-/// A compiled kernel has no inlined reduction counter: it cannot spend fuel,
-/// observe a cancellation flag or check a deadline between two loop headers.
-/// Returning a successful result while a caller asked for those guarantees is
-/// a correctness bug, so any control tighter than the relaxed prototype
-/// baseline routes the call to an interpreter (which checks every operation).
-/// Comparing against the default keeps an explicitly large budget such as the
-/// benchmark's 2e11 on the JIT path while `fuel: 1` gets a real FuelExceeded.
-fn jit_requires_interpreter(options:&Options)->bool{
+/// The experimental LLVM benchmark kernel only checks control at its boundary.
+/// Tighter limits require the default metered Cranelift backend.
+fn requires_metered_kernel(options:&Options)->bool{
  let relaxed=Options::default();
  options.cancel.is_some()||options.deadline.is_some()
   ||options.fuel<relaxed.fuel
@@ -415,7 +433,7 @@ impl Program{
  pub fn run_jit(&self,entry:&str,parameters:&[Value],options:Options)->Outcome{
   fn empty()->Outcome{Outcome{reply:None,output:Vec::new(),stats:Stats::default(),error:None}}
   if let Err(error)=options.check_control(){return Outcome{error:Some(error),..empty()};}
-  if jit_requires_interpreter(&options){
+  if requires_metered_kernel(&options){
    return self.run_with_engine(entry,parameters,options,Engine::default());
   }
   let [Value::U64(a),Value::U64(b)]=parameters else{
@@ -505,7 +523,7 @@ pub(super) fn logical_value_bytes(value:&Value)->Result<usize,Fault>{
 }
 /// Shapes whose values never own child storage, so every element of a
 /// container of this shape contributes exactly one `Value` slot and one unit of work.
-fn fixed_scalar(shape:&ValueShape)->bool{
+pub(super) fn fixed_scalar(shape:&ValueShape)->bool{
  matches!(shape,ValueShape::I64|ValueShape::U64|ValueShape::Narrow(_)|ValueShape::Wide(_)
   |ValueShape::Float(_)|ValueShape::Bool|ValueShape::Char)
 }
@@ -537,7 +555,11 @@ fn typed_metric(value:&Value,shape:&ValueShape)->Result<Metric,Error>{
 pub(super) fn typed_logical_bytes(value:&Value,shape:&ValueShape)->Result<usize,Fault>{
  typed_metric(value,shape).map(|metric|metric.bytes).map_err(|error|Fault::InvalidValue(error.to_string()))
 }
-struct Frame<'a>{machine:Machine,prepared:&'a PreparedFunction,slots:Vec<RegisterSlot>,bytes:usize,return_to:Option<Reg>}
+pub(super) fn entry_copy_cost(value:&Value,shape:&ValueShape)->Result<(usize,u64),Error>{
+ let input=typed_metric(value,shape)?;
+ Ok((input.bytes,input.work.checked_mul(4).ok_or(Error::FuelExceeded)?))
+}
+struct Frame<'a>{machine:Machine,prepared:&'a PreparedFunction,slots:Vec<RegisterSlot>,bytes:usize,return_to:Option<Reg>,inline_scalars:bool}
 #[derive(Default)]
 struct FrameBuffers{
  registers:Vec<Option<Value>>,
@@ -551,26 +573,27 @@ impl<'a> Frame<'a>{
  }
  fn new(
   prepared:&'a PreparedFunction,values:impl ExactSizeIterator<Item=Result<Value,Error>>,
-  return_to:Option<Reg>,pin:Arc<CodeImage>,buffers:FrameBuffers,
+  return_to:Option<Reg>,pin:Arc<CodeImage>,buffers:FrameBuffers,inline_scalars:bool,
  )->Result<Self,Error>{
   let function=&prepared.function;
   if function.parameters.len()!=values.len(){return Err(Error::InvalidValue("parameter count mismatch".into()));}
-  let mut frame=Self::with_buffers(prepared,return_to,pin,buffers)?;
+  let mut frame=Self::with_buffers(prepared,return_to,pin,buffers,inline_scalars)?;
   for ((reg,value),shape) in function.parameters.iter().zip(values).zip(&function.signature.parameters){
    frame.store_parameter(*reg,shape,value?)?;
   }
   Ok(frame)
  }
  fn with_buffers(
-  prepared:&'a PreparedFunction,return_to:Option<Reg>,pin:Arc<CodeImage>,mut buffers:FrameBuffers,
+  prepared:&'a PreparedFunction,return_to:Option<Reg>,pin:Arc<CodeImage>,mut buffers:FrameBuffers,inline_scalars:bool,
  )->Result<Self,Error>{
   let function=&prepared.function;
   let bytes=Self::storage(function)?;
   buffers.registers.resize_with(function.kinds.len(),||None);
   buffers.slots.resize(function.kinds.len(),RegisterSlot::default());
   Ok(Self{machine:Machine{code:pin,function:Arc::clone(function),registers:buffers.registers,
-   cursor:Cursor{block:0,next_op:0,entered:false,predecessor:None},terminal:false,memory:None,calls:None,vectors:None},
-   prepared,slots:buffers.slots,bytes,return_to})
+   cursor:Cursor{block:0,next_op:0,entered:false,predecessor:None},terminal:false,memory:None,calls:None,jit:None,active_body:None,
+   vectors:if inline_scalars{None}else{prepared.vectors.clone()}},
+   prepared,slots:buffers.slots,bytes,return_to,inline_scalars})
  }
  fn store_parameter(&mut self,reg:Reg,shape:&ValueShape,value:Value)->Result<(),Error>{
   shape.validate_value(&value).map_err(|e|Error::InvalidValue(e.0))?;
@@ -597,6 +620,7 @@ impl<'a> Frame<'a>{
   FrameBuffers{registers:std::mem::take(&mut self.machine.registers),slots:std::mem::take(&mut self.slots)}
  }
  fn scalar_kind(&self,reg:Reg)->Option<ScalarKind>{
+  if !self.inline_scalars{return None;}
   self.prepared.bundles.as_ref()?;
   ScalarKind::of(&self.prepared.function.kinds[reg.0])
  }
@@ -622,7 +646,7 @@ impl<'a> Frame<'a>{
  /// Populate the shared Machine's Value slots only for operands of a generic
  /// operation. The inline slot remains authoritative for every scalar.
  fn materialize(&mut self,registers:impl IntoIterator<Item=Reg>)->Result<(),Error>{
-  if self.prepared.bundles.is_some(){
+  if self.inline_scalars&&self.prepared.bundles.is_some(){
    for reg in registers{
     if let Some(kind)=self.scalar_kind(reg){
      self.machine.registers[reg.0]=Some(kind.value(self.slot(reg)?.word));
@@ -632,7 +656,7 @@ impl<'a> Frame<'a>{
   Ok(())
  }
  fn slot(&self,reg:Reg)->Result<&RegisterSlot,Error>{
-  let reg=if self.prepared.bundles.is_some(){self.prepared.registers.get(reg)}else{reg};
+  let reg=if self.inline_scalars&&self.prepared.bundles.is_some(){self.prepared.registers.get(reg)}else{reg};
   self.slots.get(reg.0).filter(|slot|slot.bytes!=0).ok_or_else(||unavailable_register(reg))
  }
  fn get(&self,reg:Reg)->Result<Metric,Error>{
@@ -820,7 +844,7 @@ impl<'a> Runner<'a>{
   self.live_bytes=add(self.live_bytes,frame.bytes)?;self.memory(0)?;
   self.frames.push(frame);self.stats.max_depth=self.stats.max_depth.max(self.frames.len());Ok(())
  }
- fn execute(&mut self,entry:&str,parameters:&[Value])->Result<Option<Value>,Error>{
+ fn start(&mut self,entry:&str,parameters:&[Value],inline_scalars:bool)->Result<(),Error>{
   self.control()?;
   let function=self.program.function(entry).ok_or_else(||Error::InvalidPlan(format!("unknown entry {entry}")))?;
   if parameters.len()!=function.function.signature.parameters.len(){return Err(Error::InvalidValue("entry parameter count mismatch".into()));}
@@ -832,8 +856,11 @@ impl<'a> Runner<'a>{
   }
   self.preflight(input,Frame::storage(&function.function)?)?;
   let frame=Frame::new(function,parameters.iter().cloned().map(Ok),None,
-   Arc::clone(&self.program.pin),FrameBuffers::default())?;
-  self.push(frame)?;
+   Arc::clone(&self.program.pin),FrameBuffers::default(),inline_scalars)?;
+  self.push(frame)
+ }
+ fn execute(&mut self,entry:&str,parameters:&[Value])->Result<Option<Value>,Error>{
+  self.start(entry,parameters,true)?;
   let interruptible=self.options.cancel.is_some()||self.options.deadline.is_some();
   loop{
    if interruptible{self.tick()?;}
@@ -926,17 +953,7 @@ impl<'a> Runner<'a>{
    }else{
     let exit=block.exit.as_ref().ok_or_else(||Error::InvalidPlan("unterminated block".into()))?;
     let exit_input=match exit{Exit::Return(reg)=>Some(*reg),Exit::Branch{condition,..}=>Some(*condition),_=>None};
-    let retained=if self.frames.len()==1&&matches!(exit,Exit::Return(_)|Exit::ReturnUnit){
-     self.session.map(|session|session.returns.get(&cursor.block)
-      .ok_or_else(||Error::InvalidPlan("session return has no binding side table".into())))
-      .transpose()?
-    }else{None};
-    // Include every independently returned snapshot, even if several entries
-    // alias the same SSA register or the ordinary result. Reserve before any
-    // value clone; a root result is still a normal Return/ReturnUnit.
-    let inputs=exit_input.into_iter().chain(retained.into_iter().flatten().copied());
-    self.preflight(self.input(inputs)?,retained.map_or(Ok(0),|registers|mul(registers.len(),size_of::<Value>()))?)?;
-    if let Some(registers)=retained{self.retain(registers)?;}
+    self.preflight_exit(exit_input,matches!(exit,Exit::Return(_)|Exit::ReturnUnit),cursor.block)?;
     self.stats.steps=self.stats.steps.saturating_add(1);
     match exit{
      Exit::Return(reg)=>{
@@ -1045,7 +1062,7 @@ impl<'a> Runner<'a>{
   if self.pending>=FUEL_GRANULE{self.settle_fuel()?;}
   Ok(true)
  }
- fn enter_vector_edge(&mut self,edge:&PhiEdge)->Result<(),Error>{
+ fn preflight_vector_edge(&mut self,edge:&PhiEdge)->Result<(),Error>{
   let group=&edge.assignments;
   let frame=self.frames.last().unwrap();
   let mut inputs=Metric::default();
@@ -1059,7 +1076,10 @@ impl<'a> Runner<'a>{
     }
    }
   }
-  self.preflight(inputs,mul(group.len(),VECTOR_PHI_SLOT_BYTES)?)?;
+  self.preflight(inputs,mul(group.len(),VECTOR_PHI_SLOT_BYTES)?)
+ }
+ fn enter_vector_edge(&mut self,edge:&PhiEdge)->Result<(),Error>{
+  self.preflight_vector_edge(edge)?;
   self.stats.steps=self.stats.steps.saturating_add(1);
   let frame=self.frames.last_mut().unwrap();
   let before=frame.bytes;
@@ -1359,6 +1379,18 @@ impl<'a> Runner<'a>{
   if frame.bytes>before{return self.memory(0);}
   Ok(())
  }
+ // Reserve every independent snapshot before cloning any of them. A register
+ // can contribute both a reply and any number of retained bindings.
+ fn preflight_exit(&mut self,input:Option<Reg>,returning:bool,block:usize)->Result<(),Error>{
+  let retained=if returning&&self.frames.len()==1{
+   self.session.map(|session|session.returns.get(&block)
+    .ok_or_else(||Error::InvalidPlan("session return has no binding side table".into()))).transpose()?
+  }else{None};
+  let inputs=self.input(input.into_iter().chain(retained.into_iter().flatten().copied()))?;
+  self.preflight(inputs,mul(retained.map_or(0,Vec::len),size_of::<Value>())?)?;
+  if let Some(registers)=retained{self.retain(registers)?;}
+  Ok(())
+ }
  /// Populate the private candidate vector only after its full copy/validation
  /// cost was included in the root return preflight. Reading instead of taking
  /// makes duplicate captures and reply/capture aliases independent snapshots.
@@ -1453,17 +1485,8 @@ impl<'a> Runner<'a>{
    CallTarget::Heap(index)=>machine.heap_builtin(&self.program.heap_operations[index],args,dest)?,
    CallTarget::Nif(index)=>{
     let (module,func)=&self.program.nif_targets[index];
-    let mut arg_values=Vec::with_capacity(args.len());
-    for &reg in args{
-     arg_values.push(machine.read(reg)?.clone());
-    }
-    let result=crate::nif::invoke(module,func,&arg_values)
-     .map_err(|msg|Error::InvalidPlan(format!("NIF error: {msg}")))?;
-    if let Some(dest_reg)=dest{
-     let val=result.ok_or_else(||Error::InvalidPlan(format!("NIF {module}:{func} returned void")))?;
-     machine.write(dest_reg,val)?;
-    }
-    machine.cursor.next_op+=1;
+    let live=add(add(self.live_bytes,self.retained_bytes)?,self.output.len())?;
+    machine.call_nif(module,func,args,dest,self.options.max_memory_bytes.saturating_sub(live))?;
    }
    CallTarget::Print(print)=>{
     self.print(print,args)?;
@@ -1479,7 +1502,7 @@ impl<'a> Runner<'a>{
   self.stats.steps=self.stats.steps.saturating_add(1);
   if self.frames.len()>=self.options.max_depth{return Err(Error::DepthExceeded);}
   let caller=self.frames.last().unwrap();
-  let mut frame=Frame::with_buffers(function,dest,Arc::clone(&self.program.pin),std::mem::take(&mut self.spare))?;
+  let mut frame=Frame::with_buffers(function,dest,Arc::clone(&self.program.pin),std::mem::take(&mut self.spare),caller.inline_scalars)?;
   for ((source,target),shape) in args.iter().zip(&function.function.parameters).zip(&function.function.signature.parameters){
    // The verifier already matched the callee signature. Copy inline words
    // directly and keep the existing snapshots for non-scalar arguments.
@@ -1547,6 +1570,10 @@ mod vector_tests{
   Program::new(nested::lower(&ast).unwrap()).unwrap()
  }
 
+ fn mir(program:&Program,entry:&str,args:&[Value],options:Options)->Outcome{
+  program.run_with_engine(entry,args,options,Engine::Mir)
+ }
+
  fn sequence(count:usize)->Value{
   Value::Vector{elements:(0..count as u64).map(Value::U64).collect(),capacity:count}
  }
@@ -1565,7 +1592,7 @@ mod vector_tests{
   }]).unwrap();
   let prepared=program.function("entry").unwrap();
   let bundle=prepared.bundles.as_ref().unwrap().get(0,0).unwrap();
-  let mut frame=Frame::new(prepared,std::iter::empty(),None,Arc::clone(&program.pin),FrameBuffers::default()).unwrap();
+  let mut frame=Frame::new(prepared,std::iter::empty(),None,Arc::clone(&program.pin),FrameBuffers::default(),true).unwrap();
   frame.machine.cursor.entered=true;
   let cancel=Arc::new(AtomicBool::new(false));
   let options=Options{cancel:Some(Arc::clone(&cancel)),..Default::default()};
@@ -1603,13 +1630,11 @@ mod vector_tests{
   "#);
   let args=[Value::U64(4),Value::U64(37)];
   // Compare the Tier 0 accounting paths with identical control options.
-  // This fixture's value intrinsics are now eligible for hot JIT promotion.
-  program.set_jit_promotion_threshold(0);
-  let success=program.run("entry",&args,Options::default());
+  let success=mir(&program,"entry",&args,Options::default());
   assert_eq!(success.reply,Some(Value::U64(42)));
   assert_eq!(success.output,b"value=37");
   let overflow=[Value::U64(0),Value::U64(u64::MAX)];
-  let failed=program.run("entry",&overflow,Options::default());
+  let failed=mir(&program,"entry",&overflow,Options::default());
   assert_eq!(failed.error,Some(Error::Runtime(Fault::Arithmetic)));
   assert_eq!(failed.output,b"value=18446744073709551615");
 
@@ -1622,17 +1647,17 @@ mod vector_tests{
   let controlled=[(Some(Arc::clone(&flag)),None),(None,Some(deadline))];
   for (cancel,deadline) in &controlled{
    for options in cases.clone(){
-    let expected=program.run("entry",&args,options.clone());
-    assert_eq!(program.run("entry",&args,Options{cancel:cancel.clone(),deadline:*deadline,..options}),expected);
+    let expected=mir(&program,"entry",&args,options.clone());
+    assert_eq!(mir(&program,"entry",&args,Options{cancel:cancel.clone(),deadline:*deadline,..options}),expected);
    }
-   assert_eq!(program.run("entry",&overflow,Options{cancel:cancel.clone(),deadline:*deadline,..Default::default()}),failed);
+   assert_eq!(mir(&program,"entry",&overflow,Options{cancel:cancel.clone(),deadline:*deadline,..Default::default()}),failed);
   }
   flag.store(true,Ordering::Release);
   for (options,error) in [
    (Options{cancel:Some(flag),..Default::default()},Error::Cancelled),
    (Options{deadline:Some(Instant::now()),..Default::default()},Error::DeadlineExceeded),
   ]{
-   let stopped=program.run("entry",&args,options);
+   let stopped=mir(&program,"entry",&args,options);
    assert_eq!(stopped.error,Some(error));
    assert_eq!(Stats{backend:"",..stopped.stats},Stats::default());
    assert!(stopped.output.is_empty());
@@ -1702,8 +1727,8 @@ mod vector_tests{
   let prepared=program.function("slots").unwrap();
   let [incoming,old,keep,n,counter]=prepared.function.parameters.as_slice() else{panic!("expected five registers")};
   let args=vec![sequence(5),sequence(16),sequence(3),Value::U64(71),Value::U64(29)];
-  let mut staged=Frame::new(prepared,args.iter().cloned().map(Ok),None,Arc::clone(&program.pin),FrameBuffers::default()).unwrap();
-  let mut direct=Frame::new(prepared,args.into_iter().map(Ok),None,Arc::clone(&program.pin),FrameBuffers::default()).unwrap();
+  let mut staged=Frame::new(prepared,args.iter().cloned().map(Ok),None,Arc::clone(&program.pin),FrameBuffers::default(),true).unwrap();
+  let mut direct=Frame::new(prepared,args.into_iter().map(Ok),None,Arc::clone(&program.pin),FrameBuffers::default(),true).unwrap();
   let mut edge=PhiEdge{requires_staging:true,assignments:vec![
    Phi{dest:*old,source:*incoming,transfer:Transfer::Move},
    Phi{dest:*keep,source:*keep,transfer:Transfer::Copy},
@@ -1756,7 +1781,7 @@ mod vector_tests{
   let values=[sequence(32)];
   let overflow=[Value::Vector{elements:vec![Value::U64(u64::MAX-1)],capacity:1}];
   let invalid_index=[sequence(1),Value::U64(2)];
-  let success=program.run("fold",&values,Options::default());
+  let success=mir(&program,"fold",&values,Options::default());
   assert_eq!(success.reply,Some(Value::U64(736)));
   let cases=[
    ("fold",values.as_slice(),Options::default()),
@@ -1765,7 +1790,7 @@ mod vector_tests{
    ("fold",overflow.as_slice(),Options::default()),
    ("index",invalid_index.as_slice(),Options::default()),
   ];
-  let bundled=cases.iter().map(|(name,args,options)|program.run(name,args,options.clone())).collect::<Vec<_>>();
+  let bundled=cases.iter().map(|(name,args,options)|mir(&program,name,args,options.clone())).collect::<Vec<_>>();
   assert_eq!(bundled[1].error,Some(Error::FuelExceeded));
   assert_eq!(bundled[2].error,Some(Error::MemoryExceeded));
   assert!(matches!(bundled[3].error,Some(Error::Runtime(_))));
@@ -1775,7 +1800,7 @@ mod vector_tests{
    function.flow=Flow::default();
   }
   for ((name,args,options),expected) in cases.into_iter().zip(bundled){
-   assert_eq!(program.run(name,args,options),expected,"{name}");
+   assert_eq!(mir(&program,name,args,options),expected,"{name}");
   }
  }
 
@@ -1797,22 +1822,21 @@ mod vector_tests{
    matches!(block.exit,Some(Exit::Jump(to)) if function.flow.scalar_phi(to.0,from).is_some())));
   let success_args=[sequence(6),Value::U64(6),Value::U64(2)];
   let bad_args=[sequence(6),Value::U64(7),Value::U64(2)];
-  program.set_jit_promotion_threshold(0);
-  let success=program.run("find",&success_args,Options::default());
+  let success=mir(&program,"find",&success_args,Options::default());
   assert_eq!(success.reply,Some(Value::U64(3)));
   let mut limits=(0..=success.stats.fuel_used).step_by(7).map(|fuel|Options{fuel,..Options::default()}).collect::<Vec<_>>();
   limits.push(Options{max_memory_bytes:success.stats.peak_memory_bytes-1,..Options::default()});
   limits.push(Options::default());
-  let measured=limits.iter().map(|options|program.run("find",&success_args,options.clone())).collect::<Vec<_>>();
-  let bad=program.run("find",&bad_args,Options::default());
+  let measured=limits.iter().map(|options|mir(&program,"find",&success_args,options.clone())).collect::<Vec<_>>();
+  let bad=mir(&program,"find",&bad_args,Options::default());
   assert!(matches!(bad.error,Some(Error::InvalidValue(_))));
   let function=&mut program.functions[program.function_ids["find"]];
   function.bundles=None;
   function.flow=Flow::default();
   for (options,expected) in limits.into_iter().zip(measured){
-   assert_eq!(program.run("find",&success_args,options),expected);
+   assert_eq!(mir(&program,"find",&success_args,options),expected);
   }
-  assert_eq!(program.run("find",&bad_args,Options::default()),bad);
+  assert_eq!(mir(&program,"find",&bad_args,Options::default()),bad);
  }
 
  #[test]
@@ -1883,17 +1907,23 @@ mod vector_tests{
     return len(data) + data[index];
    }
   "#);
-  program.set_jit_promotion_threshold(0);
   let mut operation_fuel=None;
   for len in [4096,8192,16384,32768]{
    let mut bytes=vec![0;len];
    bytes[len-1]=42;
    let args=[Value::Bytes(bytes),Value::I64((len-1) as i64)];
-   let run=|args:&[Value],options|program.run("read",args,options);
+   let run=|args:&[Value],options|program.run_with_engine("read",args,options,Engine::Mir);
    let success=run(&args,Options::default());
    assert_eq!(success.error,None);
    assert_eq!(success.reply,Some(Value::U64(len as u64+42)));
    assert_eq!(success.output,b"before");
+   let cold=program.run("read",&args,Options::default());
+   assert_eq!(cold.stats.backend,"cranelift-jit");
+   assert_eq!(cold.reply,success.reply);
+   assert_eq!(cold.output,success.output);
+   let too_small=program.run("read",&args,Options{fuel:len as u64,..Options::default()});
+   assert_eq!(too_small.error,Some(Error::FuelExceeded));
+   assert!(too_small.output.is_empty());
    // Entry preflight still bills four fuel units per input byte.
    let work=success.stats.fuel_used-4*len as u64;
    assert_eq!(work,*operation_fuel.get_or_insert(work),"buffer length {len}");
@@ -2104,6 +2134,8 @@ mod session_tests{
   let program=SessionProgram::new(plan(&source,&bindings)).unwrap();
   let result=program.run(&[],Options::default());
   assert_eq!(result.outcome.error,None);
+  assert_eq!(result.outcome.stats.backend,"cranelift-jit");
+  assert!(result.outcome.stats.fuel_used>0);
   assert_eq!(result.outcome.reply,Some(Value::I64(63)));
   assert_eq!(result.bindings,(0..64).map(Value::I64).collect::<Vec<_>>());
  }
@@ -2137,11 +2169,40 @@ mod session_tests{
  }
 
  #[test]
+ fn compiled_session_calls_a_helper_without_committing_its_snapshots(){
+  let program=SessionProgram::new(plan(r#"
+   fn grow(xs:Vec<u64>,n:u64)->Vec<u64>{
+    i:u64=0;
+    while i<n{ vec_push(xs,i);i+=1; }
+    return xs;
+   }
+   fn entry(xs:Vec<u64>,n:u64)->u64{
+    next:Vec<u64> = grow(xs,n);
+    print_u64(len(next));
+    return len(xs);
+   }
+  "#,&[("xs","Vec<u64>"),("next","Vec<u64>")])).unwrap();
+  let xs=Value::Vector{elements:vec![Value::U64(9)],capacity:1};
+  let parameters=[xs.clone(),Value::U64(3)];
+  let result=program.run(&parameters,Options::default());
+  assert_eq!(result.outcome.error,None);
+  assert_eq!(result.outcome.stats.backend,"cranelift-jit");
+  assert_eq!(result.outcome.stats.max_depth,2);
+  assert_eq!(result.outcome.reply,Some(Value::U64(1)));
+  assert_eq!(result.outcome.output,b"4");
+  assert_eq!(result.bindings[0],xs);
+  assert!(matches!(&result.bindings[1],Value::Vector{elements,..} if elements==&[Value::U64(9),Value::U64(0),Value::U64(1),Value::U64(2)]));
+  let failure=program.run(&parameters,Options{max_depth:1,..Options::default()});
+  assert_eq!(failure.outcome.error,Some(Error::DepthExceeded));
+  assert!(failure.bindings.is_empty());
+ }
+
+ #[test]
  fn capture_work_and_memory_are_charged_before_publication(){
   let plan=plan("fn entry(value:String)->String{print(value);value}",&[("value","String")]);
   let ordinary=Program::new(plan.functions.clone()).unwrap();
   let parameters=[Value::Text("x".repeat(1024))];
-  let baseline=ordinary.run("entry",&parameters,Options::default());
+  let baseline=ordinary.run_resumable("entry",&parameters,Options::default());
   assert_eq!(baseline.error,None);
   let program=SessionProgram::new(plan).unwrap();
   for options in [Options{fuel:baseline.stats.fuel_used,..Options::default()},
@@ -2163,6 +2224,7 @@ mod session_tests{
   assert!(cancelled.bindings.is_empty());
   let failed=program.run(&[],Options::default());
   assert_eq!(failed.outcome.error,Some(Error::Runtime(Fault::ExplicitTrap)));
+  assert_eq!(failed.outcome.stats.backend,"cranelift-jit");
   assert_eq!(failed.outcome.output,b"7");
   assert!(failed.bindings.is_empty());
  }
@@ -2212,19 +2274,19 @@ mod jit_control_tests{
   let program=program();
   let args=[Value::U64(512),Value::U64(7)];
   let strict=Options{fuel:1,..Options::default()};
-  let interpreted=program.run_with_engine("loop_sum",&args,strict.clone(),Engine::default());
+  let interpreted=program.run_with_engine("loop_sum",&args,strict.clone(),Engine::Mir);
   assert_eq!(interpreted.error,Some(Error::FuelExceeded));
   let jitted=program.run_jit("loop_sum",&args,strict);
   assert_eq!(jitted.error,Some(Error::FuelExceeded),
    "JIT silently ignored a strict fuel budget: {jitted:?}");
   assert_eq!(jitted.reply,None,"a strict budget must not publish a reply");
   // A budget just below the default is enough to finish the loop, so an
-  // interpreter's per-operation accounting is observable in `stats` and
-  // proves the call was really rerouted (a JIT kernel reports zero fuel).
+  // metered backend must charge the loop on success as well.
   let tight=Options{fuel:Options::default().fuel-1,..Options::default()};
   let rerouted=program.run_jit("loop_sum",&args,tight);
   assert_eq!(rerouted.error,None,"{rerouted:?}");
-  assert!(rerouted.stats.fuel_used>0,"tight budget was not routed to an interpreter");
+  assert_eq!(rerouted.stats.backend,"cranelift-jit");
+  assert!(rerouted.stats.fuel_used>0);
  }
 
  /// A compiled kernel has no accounting. Returning `Stats::default()` on a
@@ -2238,7 +2300,7 @@ mod jit_control_tests{
   let relaxed=Options{fuel:200_000_000_000,..Options::default()};
   let jitted=program.run_jit("loop_sum",&args,relaxed.clone());
   assert_eq!(jitted.error,None,"{jitted:?}");
-  let interpreted=program.run_with_engine("loop_sum",&args,relaxed,Engine::default());
+  let interpreted=program.run_with_engine("loop_sum",&args,relaxed,Engine::Mir);
   assert_eq!(interpreted.error,None,"{interpreted:?}");
   assert_eq!(jitted.reply,interpreted.reply,"the JIT kernel did not run");
   assert!(interpreted.stats.fuel_used>0,"interpreter accounting disappeared");
@@ -2258,8 +2320,8 @@ mod jit_control_tests{
  #[test]
  fn strict_controls_fall_back_without_disabling_the_jit_fast_path(){
   let relaxed=Options::default();
-  assert!(!jit_requires_interpreter(&relaxed),"default options lost the JIT fast path");
-  assert!(!jit_requires_interpreter(&Options{fuel:200_000_000_000,..relaxed.clone()}),
+  assert!(!requires_metered_kernel(&relaxed),"default options lost the JIT fast path");
+  assert!(!requires_metered_kernel(&Options{fuel:200_000_000_000,..relaxed.clone()}),
    "the benchmark budget lost the JIT fast path");
   let strict=[
    Options{fuel:relaxed.fuel-1,..relaxed.clone()},
@@ -2269,16 +2331,17 @@ mod jit_control_tests{
    Options{max_output_bytes:relaxed.max_output_bytes-1,..relaxed.clone()},
    Options{max_depth:relaxed.max_depth-1,..relaxed.clone()},
   ];
-  for options in &strict{assert!(jit_requires_interpreter(options),"{options:?}");}
+  for options in &strict{assert!(requires_metered_kernel(options),"{options:?}");}
   let program=program();
   let args=[Value::U64(512),Value::U64(7)];
   // A not-yet-expired deadline is the subtlest case: entry/exit checks pass,
-  // but only an interpreter can observe it during a long loop.
+  // but a long loop also needs an in-flight deadline check.
   let options=strict[2].clone();
-  let interpreted=program.run_with_engine("loop_sum",&args,options.clone(),Engine::default());
+  let interpreted=program.run_with_engine("loop_sum",&args,options.clone(),Engine::Mir);
   let jitted=program.run_jit("loop_sum",&args,options);
   assert_eq!(jitted.error,interpreted.error);
   assert_eq!(jitted.reply,interpreted.reply);
-  assert!(jitted.stats.fuel_used>0,"deadline was not routed to an interpreter");
+  assert_eq!(jitted.stats.backend,"cranelift-jit");
+  assert!(jitted.stats.fuel_used>0);
  }
 }

@@ -165,25 +165,9 @@ fn main() {
             assert!(program.supports_bytecode(name), "{name} fell back to MIR");
         }
         let use_jit = parse_env_flag("UCELL_JIT", std::env::var_os("UCELL_JIT").as_deref());
-        let interp_backend = if use_jit {
-            "jit-fallback"
-        } else if matches!(engine, Engine::CraneliftJit) {
-            if program.supports_cranelift_jit(name) {
-                "cranelift-jit"
-            } else if program.supports_bytecode(name) {
-                "bytecode-stack"
-            } else {
-                "mir"
-            }
-        } else if matches!(engine, Engine::Tiered) {
-            "tiered"
-        } else if matches!(engine, Engine::Mir) || !program.supports_bytecode(name) {
-            "mir"
-        } else if matches!(engine, Engine::Bytecode) {
-            "bytecode"
-        } else {
-            "bytecode-stack"
-        };
+        if !use_jit && engine == Engine::CraneliftJit {
+            program.prepare_jit(name).expect("prepare measured JIT entry");
+        }
         measure(&args, |n, seed| {
             let options = Options {
                 fuel: 200_000_000_000,
@@ -207,13 +191,11 @@ fn main() {
             let Some(Value::U64(value)) = result.reply else {
                 panic!("{name} did not return u64")
             };
-            let actual_backend = if use_jit {
-                interp_backend
-            } else if !result.stats.backend.is_empty() {
-                result.stats.backend
-            } else {
-                interp_backend
-            };
+            let actual_backend = result.stats.backend;
+            assert!(!actual_backend.is_empty(), "{name} did not report its backend");
+            if !use_jit && engine == Engine::CraneliftJit {
+                assert_eq!(actual_backend, "cranelift-jit");
+            }
             (
                 value,
                 result.stats.fuel_used,

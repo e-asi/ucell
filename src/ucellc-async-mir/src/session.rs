@@ -1,4 +1,4 @@
-//! Interpreter-only async Shell segments with independent typed carried values.
+//! Async Shell segments with independent typed carried values across awaits.
 //!
 //! Await boundaries never create a source struct or impose its aggregate layout
 //! limit. Every segment is an ordinary, verified synchronous session plan. The

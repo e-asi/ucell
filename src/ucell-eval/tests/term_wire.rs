@@ -25,11 +25,12 @@ fn public_term_wire_roundtrip_runs_in_mir_and_cranelift() {
         .collect();
     assert_eq!(public_codecs.len(), 3);
     let program = Program::new(functions).unwrap();
-    for entry in public_codecs {
-        assert!(
-            !program.supports_cranelift_jit(&entry),
-            "Term contains invocation-local Heap handles"
-        );
+    let encode = public_codecs
+        .iter()
+        .find(|name| name.ends_with("std_term__term_to_binary"))
+        .unwrap();
+    for entry in &public_codecs {
+        assert!(program.supports_cranelift_jit(&entry), "{entry}");
         if entry.ends_with("std_term__binary_to_term") {
             let direct = program.run_with_engine(
                 &entry,
@@ -37,7 +38,7 @@ fn public_term_wire_roundtrip_runs_in_mir_and_cranelift() {
                 Options::default(),
                 Engine::CraneliftJit,
             );
-            assert_eq!(direct.stats.backend, "mir");
+            assert_eq!(direct.stats.backend, "cranelift-jit");
             assert_eq!(
                 direct.reply,
                 Some(Value::Ok(Box::new(Value::Variant {
@@ -66,14 +67,59 @@ fn public_term_wire_roundtrip_runs_in_mir_and_cranelift() {
                     tag,
                     payload: Some(Box::new(payload)),
                 };
-                let direct =
-                    program.run_with_engine(&entry, &[term], Options::default(), Engine::Mir);
-                assert_eq!(
-                    direct.reply,
-                    Some(Value::Err(Box::new(Value::Text(
-                        "Term container exceeds depth or node limit".into()
-                    ))))
-                );
+                for engine in [Engine::Mir, Engine::CraneliftJit] {
+                    let direct = program.run_with_engine(
+                        entry,
+                        std::slice::from_ref(&term),
+                        Options::default(),
+                        engine,
+                    );
+                    assert_eq!(
+                        direct.reply,
+                        Some(Value::Err(Box::new(Value::Text(
+                            "Term container exceeds depth or node limit".into()
+                        ))))
+                    );
+                    if engine == Engine::CraneliftJit {
+                        assert_eq!(direct.stats.backend, "cranelift-jit");
+                    }
+                }
+            }
+        } else {
+            // Map{'ok' => List[Tuple[Nil, Binary(00 ff)]]} exercises multiple
+            // arena lifetimes, both directions and the atom-allowlist entry.
+            let wire = Value::Bytes(b"UCT\x01\x0a\x01\0\0\0\x05\x02\0\0\0ok\x08\x01\0\0\0\x09\x02\0\0\0\0\x07\x02\0\0\0\0\xff".to_vec());
+            let mut args = vec![wire.clone()];
+            if entry.ends_with("_with_atoms") {
+                args.push(Value::Vector {
+                    elements: vec![],
+                    capacity: 0,
+                });
+            }
+            for producer in [Engine::Mir, Engine::CraneliftJit] {
+                let out = program.run_with_engine(entry, &args, Options::default(), producer);
+                if producer == Engine::CraneliftJit {
+                    assert_eq!(out.stats.backend, "cranelift-jit");
+                }
+                let Some(Value::Ok(term)) = out.reply else {
+                    panic!("{out:?}");
+                };
+                for consumer in [Engine::CraneliftJit, Engine::Mir] {
+                    let encoded = program.run_with_engine(
+                        encode,
+                        std::slice::from_ref(&term),
+                        Options::default(),
+                        consumer,
+                    );
+                    if consumer == Engine::CraneliftJit {
+                        assert_eq!(encoded.stats.backend, "cranelift-jit");
+                    }
+                    assert_eq!(
+                        encoded.reply,
+                        Some(Value::Ok(Box::new(wire.clone()))),
+                        "{encoded:?}"
+                    );
+                }
             }
         }
     }

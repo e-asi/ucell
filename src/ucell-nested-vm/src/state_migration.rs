@@ -145,7 +145,9 @@ impl Migration {
             if matches!(name.as_str(), "print" | "print_i64" | "print_u64" | "print_bool"))) {
             return Err(invalid("Actor state migration cannot print"));
         }
-        Ok(Self::Explicit(eval::Program::new(functions).map_err(|error| invalid(error.to_string()))?))
+        let program = eval::Program::new(functions).map_err(|error| invalid(error.to_string()))?;
+        program.prepare_jit(ENTRY).map_err(|error| invalid(error.to_string()))?;
+        Ok(Self::Explicit(program))
     }
 
     pub(super) fn apply(&self, old: &ActorTypeContract, new: &ActorTypeContract,

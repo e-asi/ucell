@@ -180,8 +180,10 @@ fn verified(candidate: &Candidate) -> Result<Option<crate::asynchronous::Prepare
     crate::check_specialized(program)?;
     let functions = ucellc_mir::nested::lower(program)
         .map_err(|error| vec![Diagnostic::new("lower", "E_MIR", error.0)])?;
-    ucell_nested_vm::eval::Program::new(functions)
+    let program = ucell_nested_vm::eval::Program::new(functions)
         .map_err(|error| vec![Diagnostic::new("verify", error.code(), error.to_string())])?;
+    program.prepare_jit(ENTRY)
+        .map_err(|error| vec![Diagnostic::new("jit", error.code(), error.to_string())])?;
     Ok(None)
 }
 enum SessionProgram {

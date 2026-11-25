@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use ucellc_project::bundle::{compile_project, pack_project};
+use ucellc_project::bundle::{compile_project_checked, pack_project_checked};
 use ucellc_project::config::ProjectConfig;
 use ucellc_project::deps::{ensure_deps, fetch_deps};
 
@@ -174,7 +174,7 @@ fn run_compile(args: &[String], json: bool) -> i32 {
         Ok(c) => c,
         Err(e) => return fail(&e, json),
     };
-    let report = match compile_project(&cfg) {
+    let report = match compile_project_checked(&cfg, crate::check_linked_jit) {
         Ok(r) => r,
         Err(e) => return fail(&e, json),
     };
@@ -214,7 +214,7 @@ fn run_pack(args: &[String], executable: bool, json: bool) -> i32 {
         Ok(c) => c,
         Err(e) => return fail(&e, json),
     };
-    let report = match pack_project(&cfg, executable, out.as_deref()) {
+    let report = match pack_project_checked(&cfg, executable, out.as_deref(), crate::check_linked_jit) {
         Ok(r) => r,
         Err(e) => return fail(&e, json),
     };

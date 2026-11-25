@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use ucell_arb::{sign, verify, Bundle, Entry};
 use ucellc_parser::{Item, Program};
-use ucellc_project::bundle::compile_project;
+use ucellc_project::bundle::compile_project_checked;
 use ucellc_project::config::ProjectConfig;
 use crate::release_journal::CounterStore;
 
@@ -242,7 +242,7 @@ fn run_inner(args: &[String], json: bool) -> Result<(), String> {
     let cfg = ProjectConfig::load(&opts.dir)?;
 
     // 1. Auto-fetch deps & compile project incrementally.
-    let _compiled = compile_project(&cfg)?;
+    let _compiled = compile_project_checked(&cfg, crate::check_linked_jit)?;
     let discovered = cfg.discover_modules()?;
 
     // 2. Check Actor `code_change` compatibility against previous release snapshot (or `--from`).

@@ -13,3 +13,7 @@ codegen-units = 1
 
 [workspace.dependencies]
 mimalloc = { version = "=0.1.52", default-features = false, features = ["v2"] }
+
+# 0.116.1 omits VirtualFree for its Windows code/data mappings.
+[patch.crates-io]
+cranelift-jit = { path = "vendor/cranelift-jit" }

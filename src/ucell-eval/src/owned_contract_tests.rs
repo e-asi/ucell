@@ -14,7 +14,7 @@
 //! | C4 | A handle from one execution cannot be replayed in another | boundary-fixed: frozen values thaw into receiver-local handles; a guessed/replayed integer is rejected by the per-process nonce |
 //! | C5 | Actor/checkpoint/wire/print boundaries see a portable value tree, not a handle | fixed here (`value_wire`, typed Actor payloads, checkpoint frames, host JSON); pre-freeze bytes are identified as an obsolete format on all four decode paths |
 //! | C6 | Forged/out-of-range handles are rejected | fixed: slot bits are mixed with a per-process nonce, so a guessed index cannot resolve; staleness, shape digest and namespace tag are still checked |
-//! | C7 | VM and JIT handles never meet inside compiled code | mitigated: cell handles carry bit 63, JIT kernel entries must be pure scalar functions (any aggregate/carrier falls back to the interpreter), and boundaries reject arena-shaped integers explicitly |
+//! | C7 | Carrier identity survives the JIT boundary | Ordinary Cranelift entries with a carrier in their signature retain typed VM cells throughout the reachable graph. Private graphs may use their invocation-local arena. |
 //! | C8 | Dropping the last owner reclaims the cell/arena node | implemented for VM cells: generational slab + RAII `OwnedHandle` (retain/drop, iterative destructor, slot reuse, anti-ABA generation bump) |
 //!
 //! Freezing is implemented in `ucellc_mir::owned_boundary`. A carrier's
@@ -25,8 +25,6 @@
 //! compiler-side carrier registry, and leaves the local `u64` representation
 //! (hence the JIT hot path) completely untouched.
 //!
-//! C8 remains ownership/compiler work; the JIT reduction counter is also
-//! deliberately deferred because it would move the measured JIT hot path.
 //! Pre-freeze carrier bytes cannot be migrated in place: they contain only a
 //! handle, never the logical value, so all four decode paths (wire, typed
 //! Actor payload, checkpoint envelope, Heap node) reject them with an
@@ -36,16 +34,8 @@
 //! rewrites `==`/`!=` on a statically known `Owned<T>` into the same typed
 //! pattern-equality call. HIR's `UnsupportedAggregateEquality` is deliberately
 //! left untouched: if any path escapes the rewrite, it fails at compile time
-//! instead of silently comparing handle integers. C7 is contained by namespace
-//! isolation rather than unification: cell handles set bit 63 (arena addresses
-//! are `ptrtoint` of user-mode pointers, which leave it clear), JIT kernel
-//! entries must be pure scalar functions, and any arena-shaped integer
-//! reaching a boundary is rejected with an explicit error. A JIT function
-//! consuming a thawed handle would still need one physical representation for
-//! both engines; that is deliberately deferred because it would move the
-//! measured JIT hot path. Ordinary values take the exact same wire path as
-//! before: `encode` only checks a descriptor substring it already had to
-//! build, and `decode` does the same.
+//! instead of silently comparing handle integers. The unmetered LLVM
+//! benchmark prototype is separately restricted to scalar entry signatures.
 use super::*;
 use ucellc_mir::heap_codec;
 use ucellc_mir::sum_layout::{Value as V, ValueShape as S};
@@ -69,6 +59,22 @@ fn owned_clone_is_an_independent_readable_snapshot() {
   return Ok(a*10+b);
  }"#;
     assert_eq!(run(source).reply, Some(V::Ok(Box::new(V::U64(77)))));
+}
+
+#[test]
+fn jit_owned_vector_snapshots_detach_before_mutation() {
+    let source = r#"
+    fn main()->Result<u64,String>{
+        v:Vec<u64>=vec_new(); vec_push(v,7);
+        first:Owned<Vec<u64>>=own_new(v)?;
+        second:Owned<Vec<u64>>=clone(first);
+        a:Vec<u64>=own_unbox(first)?; vec_push(a,8);
+        b:Vec<u64>=own_unbox(second)?;
+        return Ok(10*len(a)+len(b));
+    }"#;
+    let outcome = run(source);
+    assert_eq!(outcome.stats.backend, "cranelift-jit");
+    assert_eq!(outcome.reply, Some(V::Ok(Box::new(V::U64(21)))));
 }
 
 /// C2 on a recursive carrier: the snapshot must survive a full tree walk.

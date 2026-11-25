@@ -210,7 +210,7 @@ struct TypeExport{symbol:String,public:bool,variants:Option<HashSet<String>>,act
 type TypeExports=HashMap<String,HashMap<String,TypeExport>>;
 fn reserved_linker(name:&str)->bool{name.starts_with("__ucell_")}
 fn builtin(name:&str)->bool{
- if matches!(name,"heap_new"|"heap_unbox"|"nif_call"){return true;}
+ if matches!(name,"heap_new"|"heap_unbox"|"own_new"|"own_unbox"|"nif_call"){return true;}
  if ucellc_async_mir::shared::operation(name){return true;}
  matches!(name,"fn_ref"|"select"|"make_ref"|"ref_eq"|"Some"|"None"|"Ok"|"Err"|"print"|"print_i64"|"print_u64"|"print_bool"|"assert"|
   "clone"|"len"|"str_len"|"str_eq"|"str_concat"|"str_slice"|"str_clone"|
@@ -1047,6 +1047,15 @@ mod tests{
   assert!(llvm.contains("@ucell___ucell_mod_3_app_4_math__f"));
   assert!(llvm.contains("@ucell___ucell_mod_9_app__math__f"));
   fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn imported_modules_can_pack_and_unpack_owned_values(){
+  let sources=BTreeMap::from([
+   ("helpers".into(),"module helpers. export [roundtrip/1].
+    roundtrip(n:u64): Result<u64,String> -> h:Owned<u64>=own_new(n)?, own_unbox(h).".into()),
+   ("main".into(),"module main. main(): Result<u64,String> -> helpers:roundtrip(42).".into()),
+  ]);
+  load_in_memory_dynamic(&sources,"main").unwrap();
  }
  #[test]
  fn imported_scalar_generic_specializes_into_a_real_native_symbol(){

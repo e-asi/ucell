@@ -8,7 +8,7 @@ use ucellc_mir::nested::Function;
 use ucellc_llvm::nested_llvm::checkpoints::{self,Checkpoint};
 use ucell_value_runtime::native::BorrowedBuffer;
 use crate::owned_async::{Options,Error};
-const ABI_VERSION:&str="llvm-owned-checkpoints-v2";
+pub(crate) const ABI_VERSION:&str="llvm-owned-checkpoints-v2";
 const DEFAULT_CACHE_MAX_ENTRIES:usize=32;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Mode{Strict,Preferred}
 impl Mode{
@@ -172,7 +172,7 @@ fn json_escape(text:&str)->String{
 fn write_fallback_usage(directory:&Path,entries:usize,reason:&str){
  let _=std::fs::create_dir_all(directory);
  let body=format!(
-  "{{\"backend\":\"managed-interpreter\",\"requestedBackend\":\"{ABI_VERSION}\",\"mode\":\"preferred\",\"segments\":{entries},\"executions\":0,\"fallback\":true,\"fallbackReason\":{},\"resumeState\":\"host-pc-logical-registers\"}}\n",
+  "{{\"backend\":\"cranelift-jit\",\"requestedBackend\":\"{ABI_VERSION}\",\"mode\":\"preferred\",\"segments\":{entries},\"executions\":0,\"fallback\":true,\"fallbackReason\":{},\"resumeState\":\"host-pc-logical-registers\"}}\n",
   json_escape(reason)
  );
  let _=std::fs::write(directory.join("usage.json"),body);

@@ -30,6 +30,109 @@ fn assert_matches_mir(program: &Program, entry: &str, args: &[Value]) {
 }
 
 #[test]
+fn logical_memory_tracks_heterogeneous_and_recursive_active_frames() {
+    let parsed = ucellc_parser::parse(r#"
+        fn leaf(x:u64)->u64 { return (x+1)*2+3; }
+        fn middle(x:u64)->u64 { if x<1 -> begin return 0; end end return leaf(x); }
+        fn entry()->u64 { first:u64=middle(2);second:u64=middle(first); print_bool(true); return second; }
+        fn recurse(n:u64)->u64 { if n<1 -> begin return n; end end return recurse(n-1)+1; }
+        fn writer() { print("must not run"); }
+        fn unit() { writer(); }
+    "#).unwrap();
+    let functions=nested::lower(&parsed).unwrap();
+    let size=|name:&str| super::logical_frame_bytes(functions.iter().find(|f|f.name==name).unwrap());
+    let expected=size("entry")+size("middle")+size("leaf");
+    let recursion=size("recurse")*5;
+    let unit=size("unit")+size("writer");
+    let program=Program::new(functions).unwrap();
+    let run=|entry:&str,params:&[Value],limit| program.run_with_engine(entry,params,
+        Options{max_memory_bytes:limit,max_depth:16,..Options::default()}, Engine::CraneliftJit);
+    let ok=run("entry",&[],expected);
+    assert_eq!(ok.reply,Some(Value::U64(23)));
+    assert_eq!(ok.stats.max_depth,3);
+    assert_eq!(ok.stats.peak_memory_bytes,expected);
+    let fail=run("entry",&[],expected-1);
+    assert_eq!(fail.error,Some(Error::MemoryExceeded));
+    assert!(fail.output.is_empty());
+    let ok=run("recurse",&[Value::U64(4)],recursion);
+    assert_eq!(ok.reply,Some(Value::U64(4)));
+    assert_eq!(ok.stats.max_depth,5);
+    assert_eq!(ok.stats.peak_memory_bytes,recursion);
+    assert_eq!(run("recurse",&[Value::U64(4)],recursion-1).error,Some(Error::MemoryExceeded));
+    let fail=run("unit",&[],unit-1);
+    assert_eq!(fail.error,Some(Error::MemoryExceeded));
+    assert!(fail.output.is_empty());
+    let fail=run("unit",&[],unit+2);
+    assert_eq!(fail.error,Some(Error::MemoryExceeded));
+    assert!(fail.output.is_empty());
+}
+
+#[test]
+fn allocations_inside_a_callee_share_its_active_frame_budget() {
+    let program=build_program(r#"
+        fn stash()->u64 { values:Vec<u64>=vec_with_capacity(256);vec_push(values,7);return len(values); }
+        fn entry()->u64 { n:u64=stash();print_bool(true);return n; }
+    "#);
+    let run=|limit|program.run("entry",&[],Options{max_memory_bytes:limit,max_depth:16,..Options::default()});
+    let ok=run(1<<20);
+    assert_eq!(ok.reply,Some(Value::U64(1)));
+    let peak=ok.stats.peak_memory_bytes;
+    assert_eq!(run(peak).reply,ok.reply);
+    let below=run(peak-1);
+    assert_eq!(below.error,Some(Error::MemoryExceeded));
+    assert!(below.output.is_empty());
+}
+
+#[test]
+fn scalar_recursion_after_allocation_accounts_for_the_live_caller() {
+    let program = build_program(r#"
+        fn fib(n:u64)->u64 {
+            if n<2 -> begin return n; end end return fib(n-1)+fib(n-2);
+        }
+        fn entry(n:u64)->u64 {
+            first:u64=fib(n); values:Vec<u64>=vec_with_capacity(128);
+            vec_push(values,first); return values[0]+fib(n);
+        }
+    "#);
+    let run = |limit| program.run_with_engine("entry", &[Value::U64(7)], Options {
+        max_memory_bytes: limit, ..Options::default()
+    }, Engine::CraneliftJit);
+    let ok = run(1 << 20);
+    assert_eq!(ok.reply, Some(Value::U64(26)));
+    assert_eq!(ok.stats.max_depth, 8);
+    assert_eq!(run(ok.stats.peak_memory_bytes).reply, ok.reply);
+    assert_eq!(run(ok.stats.peak_memory_bytes - 1).error, Some(Error::MemoryExceeded));
+}
+
+#[test]
+fn host_word_vectors_preserve_capacity_tags_and_export_limits() {
+    let program = build_program(r#"
+        fn ints(v:Vec<i64>)->Vec<i64> { return v; }
+        fn bools(v:Vec<bool>)->Vec<bool> { return v; }
+        fn uints(v:Vec<u64>)->Vec<u64> { return v; }
+    "#);
+    for (name, elements) in [
+        ("ints", vec![Value::I64(-1),Value::I64(i64::MIN)]),
+        ("bools", vec![Value::Bool(false),Value::Bool(true)]),
+        ("uints", vec![Value::U64(0),Value::U64(u64::MAX)]),
+        ("uints", vec![]),
+    ] {
+        let args = [Value::Vector { elements, capacity: 32 }];
+        let run = |opts| program.run_with_engine(name, &args, opts, Engine::CraneliftJit);
+        let ok = run(Options::default());
+        assert_eq!(ok.reply.as_ref(), Some(&args[0]));
+        assert_eq!(ok.stats.backend, "cranelift-jit");
+        assert_eq!(run(Options { max_memory_bytes: ok.stats.peak_memory_bytes - 1,
+            ..Options::default() }).error, Some(Error::MemoryExceeded));
+        assert_eq!(run(Options { fuel: ok.stats.fuel_used - 1,
+            ..Options::default() }).error, Some(Error::FuelExceeded));
+    }
+    let wrong = [Value::Vector { elements: vec![Value::Bool(true)], capacity: 1 }];
+    assert!(matches!(program.run_with_engine("uints", &wrong, Options::default(), Engine::CraneliftJit).error,
+        Some(Error::InvalidValue(_))));
+}
+
+#[test]
 fn ordered_map_traversal_preserves_sparse_order_and_detaches_mutable_values() {
     let program = build_program(r#"
         fn append_tail(v: Vec<i64>) -> u64 { vec_push(v,99); return len(v); }
@@ -174,6 +277,169 @@ fn mixed_width_heap_cells_keep_stable_payloads_as_the_arena_grows() {
 }
 
 #[test]
+fn wide_records_cross_host_and_internal_calls_and_collection_scratch() {
+    let fields = (0..20).map(|i| format!("f{i}:u64")).collect::<Vec<_>>().join(",");
+    let source = format!("struct Row {{ {fields} }}
+        fn combine(a:Row,b:Row)->Row {{
+            table:Map<u64,Row>=map_new(); map_put(table,7,b);
+            items:Vec<Row>=vec_new(); vec_push(items,a);
+            hit=map_get(table,7);
+            row=case hit of Some(found)->found; None->a end;
+            row.f19=row.f19+items[0].f18; return row;
+        }}
+        fn outer(a:Row,b:Row)->Row {{ return combine(a,b); }}");
+    let funcs = nested::lower(&ucellc_parser::parse(&source).unwrap()).unwrap();
+    let entry = funcs.iter().find(|f| f.name == "outer").unwrap();
+    let image = super::CompiledProgram::compile(entry, |name| funcs.iter().find(|f| f.name == name)).unwrap();
+    let row = |n: u64| Value::Record((0..20).map(|i| Value::U64(n+i)).collect());
+    let args = [row(0), row(100)];
+    let mut expected = row(100);
+    let Value::Record(values) = &mut expected else { unreachable!() };
+    values[19] = Value::U64(137);
+    let run = |args: &[Value], options| image.run("outer", args, &options,
+        || panic!("bounded acyclic call should fit the test thread")).unwrap();
+    assert_eq!(run(&args, Options::default()).reply, Some(expected));
+    assert!(matches!(run(&args[..1], Options::default()).error, Some(Error::InvalidValue(_))));
+    assert!(matches!(run(&[Value::Bool(false), row(100)], Options::default()).error, Some(Error::InvalidValue(_))));
+    let small = Options { max_memory_bytes: 256, ..Options::default() };
+    assert_eq!(run(&args, small).error, Some(Error::MemoryExceeded));
+    assert_matches_mir(&Program::new(funcs).unwrap(), "outer", &args);
+}
+
+#[test]
+fn exporting_a_vec_checks_the_host_result_memory_budget() {
+    let program = build_program("fn build()->Vec<u64> {
+        v:Vec<u64>=vec_new(); i:u64=0;
+        while i<512 {vec_push(v,i); i+=1;}
+        print_bool(true); return v;
+    }");
+    let run = |opts| program.run_with_engine("build", &[], opts, Engine::CraneliftJit);
+    let ok = run(Options::default());
+    assert_eq!(ok.error, None);
+    let over = run(Options { max_memory_bytes: ok.stats.peak_memory_bytes - 1, ..Options::default() });
+    assert_eq!(over.stats.backend, "cranelift-jit");
+    assert_eq!(over.error, Some(Error::MemoryExceeded));
+    assert_eq!(over.output, b"true");
+}
+
+#[test]
+fn heap_snapshots_preserve_more_than_255_flattened_slots() {
+    let fields = (0..32).map(|i| format!("b{i}:bool")).collect::<Vec<_>>().join(",");
+    let groups = (0..9).map(|i| format!("g{i}:Flags")).collect::<Vec<_>>().join(",");
+    let source = format!("struct Flags {{ {fields} }} struct Wide {{ {groups} }}
+        fn inner(w:Wide)->Result<bool,String> {{
+            h:Heap<Wide>=heap_new(w)?; value:Wide=heap_unbox(h)?; return Ok(value.g8.b31);
+        }}");
+    let program = build_program(&source);
+    let group = |last| Value::Record((0..32).map(|i| Value::Bool(last && i==31)).collect());
+    let args = [Value::Record((0..9).map(|i| group(i == 8)).collect())];
+    assert_matches_mir(&program, "inner", &args);
+    let out = program.run_with_engine("inner", &args, Options::default(), Engine::CraneliftJit);
+    assert_eq!(out.reply, Some(Value::Ok(Box::new(Value::Bool(true)))));
+}
+
+#[test]
+fn wide_mutual_recursion_with_a_large_depth_budget_uses_heap_frames_before_entry() {
+    let fields = (0..20).map(|i| format!("f{i}:u64")).collect::<Vec<_>>().join(",");
+    let source = format!("struct Row {{ {fields} }}
+        fn first(row:Row,n:u64)->u64 {{
+            print_u64(n);
+            if n==0 -> begin return row.f19; end end
+            return second(row,n-1)+row.f18;
+        }}
+        fn second(row:Row,n:u64)->u64 {{
+            if n==0 -> begin return row.f1; end end
+            return first(row,n-1)+row.f2;
+        }}");
+    let funcs = nested::lower(&ucellc_parser::parse(&source).unwrap()).unwrap();
+    let root = funcs.iter().find(|f| f.name == "first").unwrap();
+    let image = super::CompiledProgram::compile(root, |n| funcs.iter().find(|f| f.name == n)).unwrap();
+    assert!(!image.entries["first"].native_stack.fits(usize::MAX));
+    let program = Program::new(funcs).unwrap();
+    program.prepare_jit("first").unwrap();
+    let row = Value::Record((0..20).map(Value::U64).collect());
+    let args = [row, Value::U64(4)];
+    let options = Options { max_depth: usize::MAX, ..Options::default() };
+    let out = program.run_with_engine("first", &args, options, Engine::CraneliftJit);
+    assert_eq!(out.stats.backend, "cranelift-jit");
+    assert_eq!(out.stats.jit_frames, "resumable");
+    assert_eq!(out.error, None);
+    assert_eq!(out.reply, Some(Value::U64(59)));
+    assert_eq!(out.output, b"420");
+}
+
+#[test]
+fn recursive_result_returns_keep_guest_tags_separate_from_vm_faults() {
+    let program = build_program(r#"
+        fn descend(n:u64, value:u64, reject:bool)->Result<u64,u64> {
+            if n == 0 -> begin
+                if reject -> begin return Err(value); end end
+                return Ok(value + 1);
+            end end
+            previous:u64 = descend(n - 1, value, reject)?;
+            return Ok(previous + 1);
+        }
+        fn inspect(n:u64, value:u64, reject:bool)->u64 {
+            return case descend(n,value,reject) of Ok(x)->x; Err(_)->37 end;
+        }
+        enum Mode { Empty, Small(u64), Large(u64) }
+        fn choose(x:u64)->Mode {
+            print_bool(true);
+            return Mode::Large(x);
+        }
+        fn untag(x:u64)->u64 {
+            return case choose(x) of Mode::Empty->0; Mode::Small(_)->1; Mode::Large(v)->v end;
+        }
+    "#);
+    for (value, reject) in [(40, false), (u64::MAX, true), (u64::MAX, false)] {
+        let args = [Value::U64(4), Value::U64(value), Value::Bool(reject)];
+        for entry in ["descend", "inspect"] {
+            assert_matches_mir(&program, entry, &args);
+            let run = |options| program.run_with_engine(entry, &args, options, Engine::CraneliftJit);
+            assert_eq!(run(Options { max_depth: 2, ..Options::default() }).error, Some(Error::DepthExceeded));
+            assert_eq!(run(Options { fuel: 1, ..Options::default() }).error, Some(Error::FuelExceeded));
+        }
+    }
+    for entry in ["choose", "untag"] {
+        assert_matches_mir(&program, entry, &[Value::U64(u64::MAX)]);
+    }
+}
+
+#[test]
+fn packed_push_length_survives_growth_clear_and_a_live_alias() {
+    let program = build_program(r#"
+        struct Pair { a:u64, b:u64 }
+        fn collect(n:u64)->u64 {
+            v:Vec<Pair>=vec_new(); i:u64=0; total:u64=0;
+            while i<n {
+                vec_push(v,Pair{a:i,b:7});
+                total+=len(v);
+                if len(v)==9 -> begin v=vec_new(); end end
+                i+=1;
+            }
+            snapshot=v;
+            vec_push(v,Pair{a:1,b:2});
+            return total + len(v)*1000 + len(snapshot);
+        }
+        fn grow(n:u64)->u64 {
+            v:Vec<Pair>=vec_new(); i:u64=0;
+            while i<n { vec_push(v,Pair{a:i,b:1}); i=len(v); }
+            return i;
+        }
+    "#);
+    for n in [0, 1, 8, 9, 10, 31] {
+        let args = [Value::U64(n)];
+        assert_matches_mir(&program, "collect", &args);
+    }
+    let run = |options| program.run_with_engine("grow", &[Value::U64(129)], options, Engine::CraneliftJit);
+    let ok = run(Options::default());
+    assert_eq!(ok.reply, Some(Value::U64(129)));
+    let peak = ok.stats.peak_memory_bytes;
+    assert_eq!(run(Options { max_memory_bytes: peak, ..Options::default() }).reply, ok.reply);
+    assert_eq!(run(Options { max_memory_bytes: peak - 1, ..Options::default() }).error, Some(Error::MemoryExceeded));
+}
+
+#[test]
 fn scalar_leaf_calls_preserve_depth_fuel_and_arithmetic_faults() {
     let program=build_program("fn inc(x:u64)->u64{return x+1;} fn twice(x:u64)->u64{return inc(inc(x));}");
     let run=|x,opts|program.run_with_engine("twice",&[Value::U64(x)],opts,Engine::CraneliftJit);
@@ -204,6 +470,10 @@ fn inlined_record_branches_preserve_errors_depth_and_fuel() {
     let run = |options| program.run_with_engine("entry", &[Value::U64(40), Value::Bool(true)],
         options, Engine::CraneliftJit);
     let ok = run(Options::default());
+    let peak = ok.stats.peak_memory_bytes;
+    assert_eq!(run(Options { max_memory_bytes: peak, ..Options::default() }).reply, ok.reply);
+    assert_eq!(run(Options { max_memory_bytes: peak - 1, ..Options::default() }).error,
+        Some(Error::MemoryExceeded));
     assert_eq!(ok.stats.max_depth, 2);
     assert_eq!(run(Options { max_depth: 1, ..Options::default() }).error, Some(Error::DepthExceeded));
     assert_eq!(run(Options { fuel: ok.stats.fuel_used - 1, ..Options::default() }).error,
@@ -232,6 +502,27 @@ fn conditional_increment_and_recursive_base_preserve_faults() {
     assert_eq!(ok.stats.max_depth,3);
     assert_eq!(run(Options{max_depth:2,..Options::default()}).error,Some(Error::DepthExceeded));
     assert_eq!(run(Options{fuel:ok.stats.fuel_used-1,..Options::default()}).error,Some(Error::FuelExceeded));
+}
+
+#[test]
+fn consecutive_inline_calls_check_the_largest_active_leaf_and_charge_each_call() {
+    let ast = ucellc_parser::parse(r#"
+        fn small(x:u64)->u64 { return x+1; }
+        fn large(x:u64)->u64 { return (x+2)*3+4; }
+        fn entry(x:u64)->u64 { return small(large(small(x))); }
+    "#).unwrap();
+    let functions = nested::lower(&ast).unwrap();
+    let bytes = |name| super::logical_frame_bytes(functions.iter().find(|f| f.name == name).unwrap());
+    assert!(bytes("small") < bytes("large"));
+    let peak = bytes("entry") + bytes("large");
+    let program = Program::new(functions).unwrap();
+    let run = |options| program.run_with_engine("entry", &[Value::U64(1)], options, Engine::CraneliftJit);
+    let ok = run(Options { max_memory_bytes: peak, ..Options::default() });
+    assert_eq!(ok.reply, Some(Value::U64(17)));
+    assert_eq!(ok.stats.peak_memory_bytes, peak);
+    assert_eq!(ok.stats.max_depth, 2);
+    assert_eq!(run(Options { max_memory_bytes: peak - 1, ..Options::default() }).error, Some(Error::MemoryExceeded));
+    assert_eq!(run(Options { fuel: ok.stats.fuel_used - 1, ..Options::default() }).error, Some(Error::FuelExceeded));
 }
 
 #[test]
@@ -441,7 +732,6 @@ fn tcp_wait_resumes_into_a_cranelift_codec_segment() {
     "#).unwrap();
     let plan = Arc::new(ucellc_async_mir::owned::lower_program(&ast, "join").unwrap());
     let executable = Executable::prepare(plan).unwrap();
-    executable.set_jit_promotion_threshold(1);
     let image = Arc::new(CodeImage::new(1, [8; 32], 1, ()));
     let mut frame = Frame::with_executable(
         image,
@@ -449,12 +739,14 @@ fn tcp_wait_resumes_into_a_cranelift_codec_segment() {
         &[Value::U64(1), Value::Bytes(vec![1, 2])],
         AsyncOptions::default(),
     ).unwrap();
-    // Use a short first quantum so only the resumed segment can set the JIT backend.
+    // Even a single scheduling tick runs native code before the socket wait.
+    assert_eq!(frame.poll(1), Poll::Yielded);
+    assert_eq!(frame.statistics().backend, "cranelift-jit");
     let Poll::Awaiting(ticket) = frame.poll(64) else { panic!("expected socket wait") };
     let request = frame.take_request().unwrap();
     assert_eq!(request.callee, "std::net::tcp_read");
     assert_eq!(request.arguments, [Value::U64(1), Value::U64(32)]);
-    assert!(!executable.is_jit_compiled("join"));
+    assert!(executable.is_jit_compiled("join"));
     frame.resume(ticket, Some(Value::Ok(Box::new(Value::Bytes(vec![3]))))).unwrap();
     let finished = (0..16).map(|_| frame.poll(4096)).find(|poll| *poll != Poll::Yielded);
     assert_eq!(finished, Some(Poll::Complete(Some(Value::Ok(Box::new(Value::Bytes(vec![1, 2, 3])))))));
@@ -671,7 +963,7 @@ fn managed_controls_fuel_depth_cancel_and_deadline_enforced() {
 }
 
 #[test]
-fn ineligible_function_falls_back_cleanly() {
+fn print_calls_run_on_the_requested_jit() {
     let program = build_program(
         r#"
         fn emit(x: u64) -> u64 {
@@ -689,6 +981,7 @@ fn ineligible_function_falls_back_cleanly() {
     assert_eq!(out.error, None);
     assert_eq!(out.reply, Some(Value::U64(42)));
     assert_eq!(out.output, b"42");
+    assert_eq!(out.stats.backend, "cranelift-jit");
 }
 
 #[test]
@@ -798,6 +1091,23 @@ fn wide_integers_match_mir() {
         "eq_u128",
         &[Value::Wide(WideValue::U128(big_a)), Value::Wide(WideValue::U128(big_a))],
     );
+}
+
+#[test]
+fn cold_default_entry_uses_metered_machine_code_even_when_promotion_is_disabled() {
+    let program = build_program("fn inc(x:u64)->u64 { return x+1; }");
+    program.set_jit_promotion_threshold(0);
+    assert!(!program.is_jit_compiled());
+    let first = program.run("inc", &[Value::U64(5)], Options::default());
+    assert_eq!(first.reply, Some(Value::U64(6)));
+    assert_eq!(first.stats.backend, "cranelift-jit");
+    assert_eq!(first.stats.jit_frames, "native-stack");
+    assert!(first.stats.fuel_used > 0);
+    assert!(program.is_jit_compiled());
+    let invalid = program.run("inc", &[Value::Bool(true)], Options::default());
+    assert_eq!(invalid.stats.backend, "cranelift-jit");
+    assert!(matches!(invalid.error, Some(Error::InvalidValue(_))));
+    assert!(program.prepare_jit("missing").is_err());
 }
 
 #[test]
@@ -1168,7 +1478,7 @@ fn print_builtins_and_entry_collection_codecs_match_mir() {
 }
 
 #[test]
-fn heap_and_owned_recursion_match_mir_without_exposing_carriers() {
+fn heap_and_owned_recursion_cross_host_entries_without_exposing_arena_ids() {
     let program = build_program(
         r#"
         struct Node { value: u64, next: Heap<Chain> }
@@ -1218,18 +1528,86 @@ fn heap_and_owned_recursion_match_mir_without_exposing_carriers() {
         }
         "#,
     );
-    // Carrier-exposing helpers must NOT be published as external JIT entries (C6/C7/C8).
-    assert!(!program.supports_cranelift_jit("chain_build"));
-    assert!(!program.supports_cranelift_jit("chain_sum"));
-    assert!(!program.supports_cranelift_jit("ochain_build"));
-    assert!(!program.supports_cranelift_jit("ochain_sum"));
-    // Closed scalar entries calling those helpers run on Cranelift JIT and match MIR.
     assert_matches_mir(&program, "run_heap", &[Value::U64(32)]);
     assert_matches_mir(&program, "run_owned", &[Value::U64(32)]);
+    for (build, sum, factor) in [("chain_build", "chain_sum", 3), ("ochain_build", "ochain_sum", 5)] {
+        for producer in [Engine::Mir, Engine::CraneliftJit] {
+            let built = program.run_with_engine(build, &[Value::U64(32)], Options::default(), producer);
+            if producer == Engine::CraneliftJit { assert_eq!(built.stats.backend, "cranelift-jit"); }
+            let Some(Value::Ok(chain)) = built.reply else { panic!("{built:?}"); };
+            for consumer in [Engine::CraneliftJit, Engine::Mir] {
+                let out = program.run_with_engine(sum, std::slice::from_ref(&chain), Options::default(), consumer);
+                assert_eq!(out.reply, Some(Value::Ok(Box::new(Value::U64(528 * factor)))), "{out:?}");
+                if consumer == Engine::CraneliftJit { assert_eq!(out.stats.backend, "cranelift-jit"); }
+            }
+        }
+    }
 }
 
 #[test]
-fn owned_async_executable_promotes_hot_segments_and_preserves_fault_output() {
+fn host_heap_validates_portable_nodes_and_meters_resident_payloads() {
+    use ucellc_mir::{heap_codec, sum_layout::ValueShape};
+
+    let program = build_program(r#"
+        fn boxed(data: Binary) -> Result<Heap<Binary>, String> { return heap_new(data); }
+        fn size(boxed: Heap<Binary>) -> Result<u64, String> {
+            data: Binary = heap_unbox(boxed)?;
+            return Ok(len(data));
+        }
+        fn mixed(data: u64) -> Result<Heap<Owned<u64>>, String> {
+            inner: Owned<u64> = own_new(data)?;
+            return heap_new(inner);
+        }
+        fn from_mixed(boxed: Heap<Owned<u64>>) -> Result<u64, String> {
+            inner: Owned<u64> = heap_unbox(boxed)?;
+            return own_unbox(inner);
+        }
+        fn keep(node: Owned<u64>) -> Owned<u64> { return node; }
+    "#);
+    let jit = |entry, args: &[Value], options| {
+        let out = program.run_with_engine(entry, args, options, Engine::CraneliftJit);
+        assert_eq!(out.stats.backend, "cranelift-jit");
+        out
+    };
+    let data = Value::Bytes(vec![42; 8192]);
+    let name = heap_codec::name(&ValueShape::Binary, false).unwrap();
+    let Value::Ok(wire) = heap_codec::execute(&name, &[&data]).unwrap() else { panic!() };
+    let portable = Value::Record(vec![*wire]);
+    let native = jit("boxed", &[data], Options::default());
+    let Some(Value::Ok(resident)) = native.reply else { panic!("{native:?}") };
+    for arg in [portable, *resident] {
+        let args = &[arg];
+        let ok = jit("size", args, Options::default());
+        assert_eq!(ok.reply, Some(Value::Ok(Box::new(Value::U64(8192)))));
+        let low_memory = Options { max_memory_bytes: 4096, ..Options::default() };
+        assert_eq!(jit("size", args, low_memory).error, Some(Error::MemoryExceeded));
+        let low_fuel = Options { fuel: 128, ..Options::default() };
+        assert_eq!(jit("size", args, low_fuel).error, Some(Error::FuelExceeded));
+    }
+    let malformed = Value::Record(vec![Value::Bytes(vec![1, 2])]);
+    assert_matches_mir(&program, "size", &[malformed]);
+    for invalid in [vec![], vec![Value::Bool(false)]] {
+        let expected = program.run_with_engine("size", &invalid, Options::default(), Engine::Mir);
+        assert!(matches!(expected.error, Some(Error::InvalidValue(_))));
+        assert_eq!(jit("size", &invalid, Options::default()).error, expected.error);
+    }
+    let mixed = jit("mixed", &[Value::U64(42)], Options::default());
+    let Some(Value::Ok(node)) = mixed.reply else { panic!("{mixed:?}") };
+    assert_matches_mir(&program, "from_mixed", &[*node]);
+    let make = heap_codec::owned_name(&ValueShape::U64, false).unwrap();
+    let read = heap_codec::owned_name(&ValueShape::U64, true).unwrap();
+    let Value::Ok(field) = heap_codec::execute(&make, &[&Value::U64(73)]).unwrap() else { panic!() };
+    let Value::Owned(owner) = *field else { panic!() };
+    let legacy = Value::Record(vec![Value::U64(owner.raw())]);
+    let kept = jit("keep", &[legacy], Options::default());
+    drop(owner);
+    let Some(Value::Record(fields)) = kept.reply else { panic!("{kept:?}") };
+    assert!(matches!(fields.as_slice(), [Value::Owned(_)]));
+    assert_eq!(heap_codec::execute(&read, &[&fields[0]]).unwrap(), Value::Ok(Box::new(Value::U64(73))));
+}
+
+#[test]
+fn owned_async_first_quantum_resumes_without_replay_and_preserves_fault_output() {
     use ucell_code_lifetime::CodeImage;
     use crate::owned_async::{Executable, Frame, Options as AsyncOptions, Poll};
 
@@ -1255,37 +1633,26 @@ fn owned_async_executable_promotes_hot_segments_and_preserves_fault_output() {
         ucellc_async_mir::owned::lower_program(&ast, "compute").expect("lower owned async"),
     );
     let executable = Executable::prepare(program).expect("prepare executable");
-    executable.set_jit_promotion_threshold(3);
     let image = Arc::new(CodeImage::new(1, [7; 32], 1, ()));
 
-    assert!(!executable.is_jit_compiled("compute"));
-    let expected = Value::U64(45);
-
-    // Calls 1..=2 run on Tier 0 with zero JIT compilation.
-    for _ in 0..2 {
-        let mut frame = Frame::with_executable(
-            Arc::clone(&image),
-            Arc::clone(&executable),
-            &[Value::U64(10)],
-            AsyncOptions::default(),
-        )
-        .expect("frame");
-        let poll = frame.poll(4096);
-        assert_eq!(poll, Poll::Complete(Some(expected.clone())));
-        assert!(!executable.is_jit_compiled("compute"));
-    }
-
-    // Call 3 reaches threshold -> promotes segment to Cranelift JIT.
-    let mut promoted = Frame::with_executable(
-        Arc::clone(&image),
-        Arc::clone(&executable),
-        &[Value::U64(10)],
-        AsyncOptions::default(),
-    )
-    .expect("frame");
-    assert_eq!(promoted.poll(4096), Poll::Complete(Some(expected)));
-    assert_eq!(promoted.statistics().backend, "cranelift-jit");
+    let mut first = Frame::with_executable(
+        Arc::clone(&image), Arc::clone(&executable),
+        &[Value::U64(10)], AsyncOptions::default(),
+    ).expect("frame");
+    assert_eq!(first.poll(0), Poll::Yielded);
+    assert_eq!(first.poll(1), Poll::Yielded);
+    assert_eq!(first.statistics().backend, "cranelift-jit");
     assert!(executable.is_jit_compiled("compute"));
+    let mut yields = 1;
+    while yields < 1000 {
+        match first.poll(1) {
+            Poll::Yielded => yields += 1,
+            Poll::Complete(value) => { assert_eq!(value, Some(Value::U64(45))); break; }
+            other => panic!("unexpected result {other:?}"),
+        }
+    }
+    assert!((10..1000).contains(&yields));
+    assert_eq!(first.statistics().steps, yields+1);
 
     // Fault on JIT path preserves pre-fault output and fails cleanly.
     let mut failing = Frame::with_executable(
@@ -1304,7 +1671,7 @@ fn owned_async_executable_promotes_hot_segments_and_preserves_fault_output() {
 
 #[test]
 #[ignore]
-fn bench_owned_async_tier0_vs_tier1_throughput() {
+fn bench_owned_async_compiled_quantum_throughput() {
     use ucell_code_lifetime::CodeImage;
     use crate::owned_async::{Executable, Frame, Options as AsyncOptions, Poll};
 
@@ -1327,9 +1694,9 @@ fn bench_owned_async_tier0_vs_tier1_throughput() {
     let calls = 2000u64;
     let n = 512u64;
 
-    let run_bench = |threshold: u64| -> (f64, f64, u64) {
+    let run_bench = |quantum: u32| -> (f64, f64, u64) {
         let exe = Executable::prepare(Arc::clone(&program)).expect("prepare");
-        exe.set_jit_promotion_threshold(threshold);
+
         // Warmup 100 calls
         for i in 0..100u64 {
             let mut f = Frame::with_executable(
@@ -1339,7 +1706,7 @@ fn bench_owned_async_tier0_vs_tier1_throughput() {
                 AsyncOptions::default(),
             )
             .unwrap();
-            assert!(matches!(f.poll(16384), Poll::Complete(Some(Value::U64(_)))));
+            while matches!(f.poll(quantum), Poll::Yielded) {}
         }
         let mut digest = 0u64;
         let start = Instant::now();
@@ -1351,20 +1718,27 @@ fn bench_owned_async_tier0_vs_tier1_throughput() {
                 AsyncOptions::default(),
             )
             .unwrap();
-            let Poll::Complete(Some(Value::U64(v))) = f.poll(16384) else {
-                panic!("expected complete");
-            };
+            let v = loop { match f.poll(quantum) {
+                Poll::Yielded => continue,
+                Poll::Complete(Some(Value::U64(v))) => break v,
+                other => panic!("unexpected result {other:?}"),
+            }};
             digest = (digest * 33 + v) % 1_000_000_007;
         }
         let secs = start.elapsed().as_secs_f64();
         (calls as f64 / secs, (secs * 1e6) / calls as f64, digest)
     };
 
-    let (t0_rps, t0_us, t0_d) = run_bench(0);
-    let (t1_rps, t1_us, t1_d) = run_bench(64);
+    let (t0_rps, t0_us, t0_d) = run_bench(16);
+    let (t1_rps, t1_us, t1_d) = run_bench(16384);
     assert_eq!(t0_d, t1_d);
+    let reference = (0..calls).fold(0, |digest, call| {
+        let value = (0..n).fold(call % 23, |acc, i| (acc * 33 + i % 19) % 1_000_000_007);
+        (digest * 33 + value) % 1_000_000_007
+    });
+    assert_eq!(t0_d, reference);
     println!(
-        "owned_async handler(n={n}, calls={calls}): Tier0={t0_rps:.0} req/s ({t0_us:.2} us/req) vs Tier1={t1_rps:.0} req/s ({t1_us:.2} us/req) -> {:.2}x",
+        "owned_async handler(n={n}, calls={calls}, digest={reference}): quantum=16: {t0_rps:.0} req/s ({t0_us:.2} us/req) vs quantum=16384: {t1_rps:.0} req/s ({t1_us:.2} us/req) -> {:.2}x",
         t1_rps / t0_rps
     );
 }

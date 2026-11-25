@@ -5,7 +5,7 @@ fn frozen_live_output_is_not_charged_twice_and_disabled_mode_stays_quiet(){
  let source="actor Probe{on Run()->u64{print(\"12345678\");return 9;}}";
  for enabled in [false,true]{
   let prepared=ucellc_actor::local_actor::prepare(&ucellc_parser::parse(source).unwrap()).unwrap();let image=Arc::new(CodeImage::new(1,[0;32],1,()));let catalog=Arc::new(Catalog::compile(&prepared,image.clone()).unwrap());let mut vm=Vm::new(1,32).unwrap();
-  let service=Service::attach_local(&vm,Config{max_actors:8,frame:Options{max_output_bytes:8,..Default::default()},..Default::default()},catalog.clone(),8,None).unwrap();if enabled{service.enable_events();}let actor=service.spawn(catalog.plans()["Probe"].clone(),image,8).unwrap();let call=actor.try_call(1,vec![]).unwrap();assert_eq!(call.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),WireValue::U64(9));assert_eq!(call.report().output,b"12345678");
+  let service=Service::attach_local(&vm,Config{max_actors:8,frame:Options{max_output_bytes:8,..Default::default()},..Default::default()},catalog.clone(),8,None).unwrap();if enabled{service.enable_events();}let actor=service.spawn(catalog.plans()["Probe"].clone(),image,8).unwrap();let call=actor.try_call(1,vec![]).unwrap();assert_eq!(call.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),WireValue::U64(9));assert_eq!(call.report().output,b"12345678");assert_eq!(call.report().stats.backend,"cranelift-jit");
   let events=service.take_events();assert_eq!(events.events.len(),usize::from(enabled));service.shutdown();vm.shutdown();
  }
 }
@@ -26,7 +26,7 @@ fn frozen_live_logs_arrive_while_parked_and_failure_keeps_sync_and_async_locatio
  assert_eq!(live.events.iter().filter_map(|event|match &event.kind{crate::service_events::Kind::Log{text,..}=>Some(text.as_str()),_=>None}).collect::<String>(),"before");
  assert!(call.receiver().recv_timeout(Duration::from_secs(2)).unwrap().is_err());let terminal=service.take_events();
  let failed=terminal.events.iter().find(|event|matches!(event.kind,crate::service_events::Kind::Failure{..})).unwrap();assert_eq!(failed.turn.version,7);assert_eq!(failed.turn.release,[7;32]);assert_eq!(failed.turn.handler,"Run");assert_eq!(failed.turn.actor_id,actor.id());assert_eq!(failed.turn.invocation,live.events[0].turn.invocation);
- let crate::service_events::Kind::Failure{stack,phase,..}=&failed.kind else{unreachable!()};assert_eq!(*phase,"execute");assert!(stack.iter().any(|frame|frame.function.contains("middle")),"{stack:?}");assert!(stack.iter().any(|frame|frame.function.contains("broken")&&frame.operation.is_some()&&frame.precision=="mir-operation"));
+ let crate::service_events::Kind::Failure{stack,phase,..}=&failed.kind else{unreachable!()};assert_eq!(*phase,"execute");assert!(stack.iter().any(|frame|frame.function.contains("middle")),"{stack:?}");assert!(stack.iter().any(|frame|frame.function.contains("broken")&&frame.operation.is_some()&&frame.precision=="jit-operation"));
  let mut all=live.events;all.extend(terminal.events);let text=all.iter().filter_map(|event|match &event.kind{crate::service_events::Kind::Log{text,..}=>Some(text.as_str()),_=>None}).collect::<String>();assert_eq!(text,"beforehelper");assert_eq!(call.report().output,b"beforehelper");assert!(service.take_events().events.is_empty());
  let count=actor.try_call(2,vec![]).unwrap();assert_eq!(count.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),WireValue::U64(0));service.shutdown();vm.shutdown();
 }

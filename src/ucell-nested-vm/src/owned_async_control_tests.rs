@@ -206,3 +206,122 @@ fn loop_wait_generations_reject_previous_ticket(){
     assert_ne!(first.ticket,second.ticket);assert_eq!(frame.resume(first.ticket,None),Err(Error::StaleTicket));
     frame.resume(second.ticket,None).unwrap();assert_eq!(drive(&mut frame).0,Poll::Complete(Some(Value::I64(2))));
 }
+
+#[test]
+fn resumable_nif_uses_the_declared_native_symbol_after_await(){
+ let source="fn __ucell_nif__fast_math__add(a:i64,b:i64)->i64{return -91;} async fn entry()->i64{await std::time::sleep_ms(0);return __ucell_nif__fast_math__add(12,30);}";
+ let root=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+ let dir=root.join("target/resumable-nif-tests").join(std::process::id().to_string());
+ std::fs::create_dir_all(&dir).unwrap();
+ let library=dir.join(format!("{}fast_math{}",std::env::consts::DLL_PREFIX,std::env::consts::DLL_SUFFIX));
+ let output=std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(||"rustc".into()))
+  .args(["--edition=2021","--crate-type=cdylib","--crate-name=fast_math"]).arg(root.join("examples/rust-nif/native/fast_math/src/lib.rs"))
+  .arg("-o").arg(&library).output().unwrap();
+ assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));
+ crate::nif::register_library("fast_math",&library).unwrap();
+ let mut run=frame(source,&[],Options::default());
+ assert_eq!(drive(&mut run),(Poll::Complete(Some(Value::I64(42))),1));
+ assert_eq!(run.statistics().backend,"cranelift-jit");
+ let mut text=frame(r#"fn __ucell_nif__fast_math__reverse_str(input:String)->String{return "";} async fn entry()->String{await std::time::sleep_ms(0);return __ucell_nif__fast_math__reverse_str("abc");}"#,&[],Options::default());
+ assert_eq!(drive(&mut text),(Poll::Complete(Some(Value::Text("cba".into()))),1));
+ let mut wrong_type=frame("fn __ucell_nif__fast_math__add(a:i64,b:i64)->bool{return false;} async fn entry()->bool{return __ucell_nif__fast_math__add(1,2);}",&[],Options::default());
+ assert!(matches!(drive(&mut wrong_type),(Poll::Failed(Error::Machine(Fault::InvalidValue(_))),0)));
+ let mut missing=frame(&source.replace("fast_math","missing_fast_math"),&[],Options::default());
+ assert!(matches!(drive(&mut missing),(Poll::Failed(Error::Machine(Fault::InvalidPlan(reason))),1) if reason.contains("not loaded")));
+ // Each NIF call site has its own ABI. The final call must reach the real
+ // library with argc=1, even after a successful argc=2 call to the same symbol.
+ let ordinary=ucellc_parser::parse(r#"fn entry()->i64 {
+  sum:i64=nif_call("fast_math","add",20,22);print_i64(sum);
+  text:String=nif_call("fast_math","reverse_str","cba");print(text);
+  bad:i64=nif_call("fast_math","add",20);return bad;
+ }"#).unwrap();
+ let program=crate::eval::Program::new(ucellc_mir::nested::lower(&ordinary).unwrap()).unwrap();
+ let outcome=program.run("entry",&[],crate::eval::Options::default());
+ assert_eq!(outcome.stats.backend,"cranelift-jit");
+ assert_eq!(outcome.output,b"42abc");
+ assert!(matches!(outcome.error,Some(crate::eval::Error::InvalidPlan(reason)) if reason.contains("expects 2 i64 args")));
+}
+
+#[test]
+fn cooperative_word_loops_match_single_step_costs_and_precise_faults(){
+ let source="async fn entry(n:u64,seed:u64)->u64{i:u64=0;total:u64=seed;while i<n{total+=i;i+=1;}return total;}";
+ let ast=ucellc_parser::parse(source).unwrap();
+ let exe=Executable::prepare(Arc::new(ucellc_async_mir::owned::lower_program(&ast,"entry").unwrap())).unwrap();
+ let image=Arc::new(CodeImage::new(1,[0;32],1,()));
+ for (seed,fuel) in [(3,1_000_000),(u64::MAX-6,1_000_000),(3,180)]{
+  let run=|slice,shared:bool|{
+   let shared=shared.then(||Arc::new(SharedBudget::new(fuel,64)));
+   let mut f=Frame::with_executable(image.clone(),exe.clone(),&[Value::U64(70),Value::U64(seed)],
+    Options{fuel,shared:shared.clone(),..Default::default()}).unwrap();
+   let end=if slice==0{
+    // Execute only the general compiled body as the reference. The optimized
+    // loop supports mid-block resume, so even poll(1) can use word registers.
+    f.stats.backend="cranelift-jit";
+    loop{
+     let body=f.machine.as_mut().unwrap().jit_body().unwrap();
+     let mut host=FrameHost{frame:&mut f,error:None};let mut one=1;
+     match body.run(&mut host,&mut one){
+      Ok(crate::resumable_jit::Stop::Complete(done))=>break f.complete_segment(done.reply).unwrap(),
+      Ok(crate::resumable_jit::Stop::Yielded|crate::resumable_jit::Stop::Switched)=>{},
+      Err(error)=>break Poll::Failed(host.error.unwrap_or(Error::Machine(error))),
+     }
+    }
+   }else{loop{match f.poll(slice){Poll::Yielded=>continue,done=>break done}}};
+   let stats=f.statistics();assert_eq!(stats.backend,"cranelift-jit");
+   if let Some(shared)=shared{assert_eq!(shared.fuel_used(),stats.fuel_used);}
+   (end,stats.steps,stats.fuel_used,stats.peak_memory_bytes)
+  };
+  let reference=run(0,false);
+  if seed==3&&fuel>180{assert_eq!(reference.0,Poll::Complete(Some(Value::U64(2418))));}
+  for slice in [1,4,16,256,16384]{for shared in [false,true]{assert_eq!(run(slice,shared),reference);}}
+ }
+}
+
+#[test]
+fn cooperative_word_loop_observes_shared_cancellation_while_running(){
+ let source="async fn entry(n:u64)->u64{i:u64=0;while i<n{i+=1;}return i;}";
+ let cancel=Arc::new(AtomicBool::new(false));let ledger=Arc::new(SharedBudget::new(u64::MAX,64));
+ let mut f=frame(source,&[Value::U64(u64::MAX)],Options{cancel:Some(cancel.clone()),shared:Some(ledger.clone()),fuel:u64::MAX,..Default::default()});
+ let worker=std::thread::spawn(move||loop{match f.poll(16384){Poll::Yielded=>continue,done=>return done}});
+ let until=Instant::now()+std::time::Duration::from_secs(3);
+ while ledger.fuel_used()<600 && Instant::now()<until{std::thread::yield_now();}
+ cancel.store(true,Ordering::Release);
+ assert_eq!(worker.join().unwrap(),Poll::Failed(Error::Cancelled));
+ assert!(ledger.fuel_used()>=600);
+}
+
+#[test]
+fn mixed_frame_word_loop_preserves_live_text_and_large_register_sets() {
+    // The additions force the same block to write across two initialization masks.
+    let adds = "total+=1;".repeat(40);
+    let source = format!("async fn entry(n:u64,text:String)->u64{{
+        i:u64=0; total:u64=0; while i<n{{{adds}i+=1;}} return total+len(text);}}");
+    let ast = ucellc_parser::parse(&source).unwrap();
+    let executable = Executable::prepare(Arc::new(
+        ucellc_async_mir::owned::lower_program(&ast, "entry").unwrap(),
+    )).unwrap();
+    let run = |slice: u32| {
+        let mut frame = Frame::with_executable(Arc::new(CodeImage::new(1, [0;32], 1, ())),
+            executable.clone(), &[Value::U64(7), Value::Text("alive".repeat(40))], Options::default()).unwrap();
+        let body = frame.machine.as_mut().unwrap().jit_body().unwrap();
+        assert!(body.scalar.is_some());
+        let result = if slice == 0 {
+            frame.stats.backend = "cranelift-jit";
+            loop {
+                let mut host = FrameHost {frame: &mut frame, error: None};
+                match body.run(&mut host, &mut 1).unwrap() {
+                    crate::resumable_jit::Stop::Complete(done) => break frame.complete_segment(done.reply).unwrap(),
+                    crate::resumable_jit::Stop::Yielded => (),
+                    _ => panic!("unexpected frame switch"),
+                }
+            }
+        } else {
+            loop { match frame.poll(slice) { Poll::Yielded => (), done => break done } }
+        };
+        assert_eq!(result, Poll::Complete(Some(Value::U64(480))));
+        let stats = frame.statistics();
+        (stats.steps, stats.fuel_used, stats.peak_memory_bytes)
+    };
+    let reference = run(0);
+    for slice in [1, 17, 256, 16384] { assert_eq!(run(slice), reference); }
+}

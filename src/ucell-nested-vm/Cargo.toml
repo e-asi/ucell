@@ -9,6 +9,7 @@ actor-profile = []
 native-memory-audit = ["ucell-value-runtime/native-memory-audit"]
 
 [dependencies]
+allocator-api2 = { version = "0.2", default-features = false, features = ["alloc"] }
 ucell-table = { path = "../ucell-table" }
 ucell-tls = { path = "../ucell-tls" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
@@ -50,6 +51,10 @@ cranelift-frontend = "0.116"
 cranelift-jit = "0.116"
 cranelift-module = "0.116"
 cranelift-native = "0.116"
+stacker = "0.1.25"
+
+[target.'cfg(windows)'.dependencies]
+mimalloc.workspace = true
 
 [dev-dependencies]
 ucell-lifecycle = { path = "../ucell-lifecycle" }
