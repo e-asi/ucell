@@ -12,6 +12,14 @@ abs<T: Integer>(x: T): T
 
 返回整数的绝对值。
 
+### `std_math:abs_f32/1`
+
+```cer
+abs_f32(x: f32): f32
+```
+
+返回 `f32` 浮点数的绝对值。
+
 ### `std_math:abs_f64/1`
 
 ```cer
@@ -82,7 +90,7 @@ pow<T: Integer>(base: T, exp: u64): T
 gcd<T: Integer>(a: T, b: T): T
 ```
 
-计算两个整数的最大公约数（非负）。
+计算非负最大公约数。结果超出原整数类型范围时报告算术溢出。
 
 ### `std_math:lcm/2`
 

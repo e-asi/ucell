@@ -56,6 +56,15 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         self.entries.get(pos)?.as_ref().map(|(_, v)| v)
     }
 
+    fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let &pos = self.index.get(key)?;
+        self.entries.get_mut(pos)?.as_mut().map(|(_, value)| value)
+    }
+
     pub(super) fn insert(&mut self, key: K, val: V) {
         if let Some(&pos) = self.index.get(&key) {
             if let Some(slot) = self.entries.get_mut(pos).and_then(Option::as_mut) {
@@ -156,6 +165,56 @@ pub(super) fn check_mem(ctx: &mut JitContext, extra_bytes: usize) -> bool {
     }
     ctx.heap_bytes = next;
     true
+}
+
+pub(super) enum KeySource<'a> {
+    Host(&'a str),
+    Text(u64),
+}
+
+pub(super) fn string_key_id(ctx: &mut JitContext, source: KeySource<'_>, insert: bool) -> Option<u64> {
+    let key = match source {
+        KeySource::Host(s) => s,
+        KeySource::Text(handle) => match super::text::resolve_str(ctx, handle) {
+            Some(s) => s,
+            None => { ctx.fault = FAULT_INVALID_VALUE; return None; }
+        },
+    };
+    if let Some(index) = ctx.map_strings.get_index_of(key) {
+        return Some(index as u64);
+    }
+    if !insert {
+        return Some(u64::MAX);
+    }
+    // Charge one byte buffer and a conservative allowance for the dense entry,
+    // cached hash, bucket index and spare capacity before allocating the key.
+    const METADATA: usize = 2 * (size_of::<Box<str>>() + 2 * size_of::<usize>());
+    let available = ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes);
+    let bytes = key.len().saturating_add(METADATA);
+    if bytes > available {
+        ctx.fault = FAULT_MEMORY;
+        return None;
+    }
+    let owned = Box::<str>::from(key);
+    ctx.heap_bytes += bytes;
+    Some(ctx.map_strings.insert_full(owned).0 as u64)
+}
+
+pub(super) const KEY_CACHE_SIZE: usize = 8;
+
+pub(super) extern "C" fn jit_map_string_key(ctx: *mut JitContext, text: u64, insert: u8) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let index = text as usize % KEY_CACHE_SIZE;
+    if let Some((source, interned)) = ctx.string_key_cache[index] {
+        if source == text {
+            return interned;
+        }
+    }
+    let Some(handle) = string_key_id(ctx, KeySource::Text(text), insert != 0) else { return 0; };
+    if handle != u64::MAX {
+        ctx.string_key_cache[index] = Some((text, handle));
+    }
+    handle
 }
 
 pub(super) extern "C" fn jit_map_new(
@@ -338,17 +397,20 @@ pub(super) extern "C" fn jit_map_put_tmp(ctx: *mut JitContext, handle: u64, move
         ctx.maps.push(cloned);
         new_id
     };
-    let key_tmp = ctx.map_key_tmp;
-    let val_tmp = ctx.vec_tmp;
     let old_bytes = ctx.maps[target_idx].estimated_bytes();
     match &mut ctx.maps[target_idx] {
         JitMap::Multi { key_slots, val_slots, max_len, entries } => {
-            let k = key_tmp[..*key_slots].to_vec();
-            if !entries.contains_key(&k) && entries.len() >= *max_len {
+            let key = &ctx.map_key_tmp[..*key_slots];
+            let value = &ctx.vec_tmp[..*val_slots];
+            if let Some(existing) = entries.get_mut(key) {
+                existing.copy_from_slice(value);
+                return target_idx as u64;
+            }
+            if entries.len() >= *max_len {
                 ctx.fault = FAULT_INVALID_VALUE;
                 return 0;
             }
-            entries.insert(k, val_tmp[..*val_slots].to_vec());
+            entries.insert(key.to_vec(), value.to_vec());
         }
         JitMap::Scalar { .. } => {
             ctx.fault = FAULT_INVALID_VALUE;
@@ -365,10 +427,9 @@ pub(super) extern "C" fn jit_map_put_tmp(ctx: *mut JitContext, handle: u64, move
 /// Multi-slot get: key in `ctx.map_key_tmp[..key_slots]`; value written to `ctx.vec_tmp[..val_slots]`.
 pub(super) extern "C" fn jit_map_get_tmp(ctx: *mut JitContext, handle: u64) -> u8 {
     let ctx = unsafe { &mut *ctx };
-    let key_tmp = ctx.map_key_tmp;
     let found = match ctx.maps.get(handle as usize) {
         Some(JitMap::Multi { key_slots, entries, .. }) => {
-            entries.get(&key_tmp[..*key_slots]).cloned()
+            entries.get(&ctx.map_key_tmp[..*key_slots])
         }
         _ => {
             ctx.fault = FAULT_INVALID_VALUE;
@@ -377,7 +438,7 @@ pub(super) extern "C" fn jit_map_get_tmp(ctx: *mut JitContext, handle: u64) -> u
     };
     match found {
         Some(v) => {
-            ctx.vec_tmp[..v.len()].copy_from_slice(&v);
+            ctx.vec_tmp[..v.len()].copy_from_slice(v);
             1
         }
         None => 0,

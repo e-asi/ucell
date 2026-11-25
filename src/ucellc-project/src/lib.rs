@@ -31,11 +31,13 @@ fn standard_module(name: &str) -> Option<&'static str> {
     Some(match name {
         "std.application" | "std_application" => include_str!("../../../stdlib/std/application.cer"),
         "std.bigint" | "std_bigint" => include_str!("../../../stdlib/std/bigint.cer"),
+        "std.config" | "std_config" => include_str!("../../../stdlib/std/config.cer"),
         "std.decimal" | "std_decimal" => include_str!("../../../stdlib/std/decimal.cer"),
         "std.distributed" | "std_distributed" => include_str!("../../../stdlib/std/distributed.cer"),
         "std.fs" | "std_fs" => include_str!("../../../stdlib/std/fs.cer"),
         "std.gen_server" | "std_gen_server" => include_str!("../../../stdlib/std/gen_server.cer"),
         "std.hex" | "std_hex" => include_str!("../../../stdlib/std/hex.cer"),
+        "std.http" | "std_http" => include_str!("../../../stdlib/std/http.cer"),
         "std.io" | "std_io" => include_str!("../../../stdlib/std/io.cer"),
         "std.json" | "std_json" => include_str!("../../../stdlib/std/json.cer"),
         LIST_MODULE | "std_list" => include_str!("../../../stdlib/std/list.cer"),
@@ -762,7 +764,12 @@ fn exports_for(modules:&[Module],entry:&str,native_entry:bool,unmangled:Option<&
    let Item::Function(function)=item else{unreachable!()};
    if function.is_async&&native_entry{return fail("static native project does not support async function ABI");}
    let qualified=format!("{}::{}",module.name.replace('.',"::"),function.name);
-   if ucellc_async_mir::builtins::is_builtin(&qualified)||ucellc_parser::value_builtins::signature(&qualified).is_some(){return fail("module declaration shadows a standard-library function");}
+   // Bundled wrappers use a mangled symbol even when their dotted alias
+   // matches the name of the intrinsic they call.
+   if standard_module(&module.name).is_none() &&
+    (ucellc_async_mir::builtins::is_builtin(&qualified)||ucellc_parser::value_builtins::signature(&qualified).is_some()){
+    return fail("module declaration shadows a standard-library function");
+   }
    if reserved_linker(&function.name)&&!ucellc_parser::is_anonymous_name(&function.name)&&ucellc_parser::constant_name(&function.name).is_none()||
      function.type_params.iter().any(|name|reserved_linker(name)&&!ucellc_parser::is_inferred_lambda_type(name)){
     return fail("module function or generic parameter uses reserved linker prefix");

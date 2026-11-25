@@ -82,7 +82,9 @@ impl SnapshotLoader<'_> {
         let program = ucellc_parser::parse_module_file(&source,&target).map_err(|errors| Error(errors.into_iter()
             .map(|error| format!("{module}:{}..{}: {}", error.span.start, error.span.end, error.message))
             .collect::<Vec<_>>().join("\n")))?;
-        if program.module.as_deref() != Some(module) {
+        let bundled_alias = matches!(source, Cow::Borrowed(_))
+            && program.module.as_deref() == Some(module.replace('.', "_").as_str());
+        if program.module.as_deref() != Some(module) && !bundled_alias {
             return fail(format!("module declaration does not match path: expected {module}, found {:?}", program.module));
         }
         self.visiting.insert(module.into());

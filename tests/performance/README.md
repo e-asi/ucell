@@ -97,6 +97,14 @@ CSV 的 `scheduler_budget` 列记录解释和 stackless 路径每个调度片最
 
 结果包含请求速率、p50、p95 和 p99。编译和进程启动在计时区间之外。Erlang 时钟信息随结果保存，在单次延迟接近时钟分辨率时，优先比较整批请求的速率。这个用例用于测量实际托管路径的单 Actor 成本。高并发、网络流量和生产尾延迟需要另外加压验证。
 
+对计算密集型 stackless Actor，可用 `CooperativeVmActor::set_native_slice_budget` 单独配置步数，上限为创建 Actor 时指定的 `quantum`。传入 `None` 恢复调度器预算。下面的命令固定调度器预算，比较四档原生步数，其中 0 代表沿用调度器预算。
+
+```powershell
+& ./tests/performance/hosted/run-windows.ps1 -SchedulerBudgets 16 -NativeSliceBudgets 0,256,1024,16384
+```
+
+`native-slices.csv` 记录单 Actor 吞吐和往返延迟。`mixed-slices.csv` 用一个工作线程运行两个计算 Actor 和一个短消息 Actor。每轮向两个计算 Actor 各发一条请求，观测到第一个开始执行后发送短消息，从发送前计时到短消息 Handler 入口，记录 p50、p95、p99 和长请求吞吐。
+
 ## 集合回归基准
 
 三种实现读取 512、2,048 和 8,192 个连续整数，保留偶数并计算 `x * 3 + 1`。生成集合的两种写法分别为推导式（Rust 用迭代器链）和手写循环（Erlang 用尾递归和反转结果）。另测只求和的遍历。各实现都核对输出元素的顺序和值，求和基准核对总和。[.cer 工作负载](collections/workload.cer) · [Rust](collections/rust_bench.rs) · [Erlang](erlang/collection_compare.erl)

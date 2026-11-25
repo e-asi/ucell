@@ -52,10 +52,45 @@ fn load(
     .expect("load signed benchmark package")
 }
 
+// Each measured round admits two long native calls, then times a short mailbox
+// message on the same worker from send to the first line of its handler.
+fn mixed(vm: &Vm, actors: [&CooperativeVmActor; 2], n: u64, count: usize, answers: &[u64]) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ping = vm.spawn(1, move |sent: Instant, _| {
+        let queued = sent.elapsed();
+        tx.send(queued).unwrap();
+        ucell_runtime::ActorDecision::Continue
+    }).unwrap();
+    let mut waits = Vec::with_capacity(count);
+    let mut started = Instant::now();
+    for i in 0..(WARMUP + count) {
+        if i == WARMUP { started = Instant::now(); }
+        let seed = i % answers.len();
+        let before = actors[0].executed_slices();
+        let replies = actors.map(|a| a.try_call(1, vec![Value::U64(n), Value::U64(37 + seed as u64)]).unwrap());
+        let deadline = Instant::now() + TIMEOUT;
+        while actors[0].executed_slices() == before {
+            assert!(Instant::now() < deadline, "native work did not start");
+            std::thread::yield_now();
+        }
+        ping.try_send(Instant::now()).unwrap();
+        let wait = rx.recv_timeout(TIMEOUT).unwrap();
+        for reply in replies {
+            assert_eq!(reply.recv_timeout(TIMEOUT).unwrap().unwrap(), WireValue::U64(answers[seed]));
+        }
+        if i >= WARMUP { waits.push(wait.as_nanos()); }
+    }
+    let rate = 2.0 * count as f64 / started.elapsed().as_secs_f64();
+    waits.sort_unstable();
+    let us = |p: usize| waits[(p * count).div_ceil(100) - 1] as f64 / 1000.0;
+    println!("items,short_calls,long_calls_per_second,short_queue_p50_us,short_queue_p95_us,short_queue_p99_us");
+    println!("{n},{count},{rate:.3},{:.3},{:.3},{:.3}", us(50), us(95), us(99));
+}
+
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [v1, v2, cache, n, count, budget] = args.as_slice() else {
-        panic!("expected V1.arb V2.arb CACHE N CALLS SCHEDULER_BUDGET");
+    let [v1, v2, cache, n, count, budget, extra @ ..] = args.as_slice() else {
+        panic!("expected V1.arb V2.arb CACHE N CALLS SCHEDULER_BUDGET [mixed|native STEPS]");
     };
     let n: u64 = n.to_str().unwrap().parse().unwrap();
     let count: usize = count.to_str().unwrap().parse().unwrap();
@@ -70,6 +105,30 @@ fn main() {
     let v1 = load(Path::new(v1), 1, &old, &cache);
     let v2 = load(Path::new(v2), 2, &new, &cache);
     let answers = answers(n);
+    if let [mode, steps] = extra {
+        let mode = mode.to_str().unwrap();
+        assert!(matches!(mode, "mixed" | "native"));
+        let steps = std::num::NonZeroUsize::new(steps.to_str().unwrap().parse().unwrap());
+        let mut vm = Vm::new(if mode == "mixed" { 1 } else { 2 }, budget).unwrap();
+        let spawn = || {
+            let actor = unsafe { v1.spawn_actor_all(&vm, 8, Arc::clone(&old), old.contract().state_initial.clone(), QUANTUM) }.unwrap();
+            actor.set_native_slice_budget(steps);
+            actor
+        };
+        let first = spawn();
+        if mode == "mixed" {
+            let second = spawn();
+            mixed(&vm, [&first, &second], n, count, &answers);
+            assert_eq!(completed(&second, &old), Value::U64((count + WARMUP) as u64));
+        } else {
+            println!("backend,items,calls,requests_per_second,p50_us,p95_us,p99_us");
+            measure("ucell_actor_stackless_v1", n, count, &answers, |n, seed| request(&first, n, seed));
+        }
+        assert_eq!(completed(&first, &old), Value::U64((count + WARMUP) as u64));
+        vm.shutdown();
+        return;
+    }
+    assert!(extra.is_empty(), "expected mode and native step budget");
     let mut vm = Vm::new(2, budget).unwrap();
     let interpreted = CooperativeVmActor::spawn(
         &vm, 8, Arc::clone(&old), Arc::new(CodeImage::new(1, [1; 32], 1, ())),

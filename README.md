@@ -10,7 +10,7 @@ ucell 是一门静态类型的 Actor 编程语言（源文件扩展名 `.cer`）
 - **双执行层与高性能**：Tier 0 字节码/MIR 解释器 + **Tier 1 内嵌 Cranelift JIT**（支持全量嵌套容器 `Tuple`/`Struct`/`Vec`/`Map` 含 `Enum`/`String`/`Heap<Term>`，零外部依赖）+ **LLVM 原生 AOT**。
 - **统一工程与 4 种编译产物**：支持 `ucell.config`（兼容 `rebar.config`）与 `uMakefile`（兼容 `Emakefile`），内置 `ucell get-deps`（Git / 本地路径依赖与 `ucell.lock` 锁文件）和自动依赖拉取。
 - **Rust NIF 原生扩展（`ucell-nif`）**：在 `ucell.config` 中声明 `{nifs, [{lib, "native/lib"}]}`，直接编译 Rust `cdylib` 并在 `.cer` 中以 `lib:func(...)` 原生调用。
-- **22 个内置标准库模块（含 OTP 抽象层）**：涵盖基础/数值/集合/I/O/JSON/`std_term`（动态 `Term`/Any）以及 `std_gen_server`、`std_supervisor`、`std_application`、`std_distributed`，免 `import` 直调，配套 `ucell doc` 自动生成 [标准库 API 文档](docs/api/README.md)。
+- **24 个内置标准库模块（含 OTP 抽象层）**：涵盖基础/数值/集合/I/O/JSON/配置/HTTP/`std_term`（动态 `Term`/Any）以及 `std_gen_server`、`std_supervisor`、`std_application`、`std_distributed`，免 `import` 直调，配套 `ucell doc` 自动生成 [标准库 API 文档](docs/api/README.md)。
 
 ## 快速开始
 
@@ -64,7 +64,7 @@ Actor 调度使用可续跑的时间片；时间片用完后，就绪 Actor 排�
 | 目录 | 用途 |
 | --- | --- |
 | [src/](src/README.md) | Rust 系统实现：CLI、编译器、VM / Cranelift JIT、Actor 调度、I/O、网络、热更新与 Rust NIF |
-| [stdlib/](stdlib/README.md) | 22 个内置 `.cer` 标准库模块源码（含 OTP 4 模块与 `std_term`） |
+| [stdlib/](stdlib/README.md) | 24 个内置 `.cer` 标准库模块源码（含 OTP 4 模块与 `std_term`） |
 | [docs/api/](docs/api/README.md) | 由 `ucell doc` 自动生成的标准库 API 参考文档 |
 | [tests/](tests/README.md) | 功能、语法、端到端回归和四语言性能对照 |
 | [examples/](examples/README.md) | 可运行的 `.cer` 示例（含 `otp-demo`、`rust-nif`、HTTP/TCP、热更新与 Rust 嵌入） |

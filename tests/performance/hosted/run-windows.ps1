@@ -3,7 +3,8 @@ param(
     [ValidateRange(100, 10000)][int]$Calls = 1024,
     [ValidateRange(1, 16384)][int[]]$SchedulerBudgets = @(16),
     [string]$BeforeStackless = '',
-    [string]$OutputDirectory = ''
+    [string]$OutputDirectory = '',
+    [ValidateRange(0, 16384)][int[]]$NativeSliceBudgets = @()
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
@@ -71,6 +72,21 @@ try {
         $newRows = & $worker @arguments
         if ($LASTEXITCODE) { throw "Hosted ucell benchmark failed at budget $budget" }
         $newRows | Select-Object -Skip 1 | ForEach-Object { "$budget,$_" }
+    }
+    if ($NativeSliceBudgets.Count) {
+        foreach ($mode in 'native', 'mixed') {
+            $tuningRows = foreach ($budget in $SchedulerBudgets) {
+                foreach ($steps in $NativeSliceBudgets) {
+                    $arguments = @((Join-Path $out 'worker-v1.arb'), (Join-Path $out 'worker-v2.arb'),
+                        (Join-Path $out "cache-$budget"), $Items, $Calls, $budget, $mode, $steps)
+                    $sample = & $worker @arguments
+                    if ($LASTEXITCODE) { throw "Hosted $mode benchmark failed at $budget/$steps" }
+                    "$budget,$steps,$($sample[1])"
+                }
+            }
+            @("scheduler_budget,native_steps,$($sample[0])"; $tuningRows) |
+                Set-Content -LiteralPath (Join-Path $out "$mode-slices.csv")
+        }
     }
     $syncArgs = @((Join-Path $out 'sync-v1.arb'), (Join-Path $out 'sync-v2.arb'),
         (Join-Path $out 'sync-cache'), $Items, $Calls)

@@ -40,14 +40,24 @@ fn actor_project_rejects_transitive_access_unknown_handlers_and_native_actor_abi
   ("facade", "module facade;import domain;fn value()->u64{return 2;}"),
   ("app", "module app;import facade;async fn main(){a:ActorRef<domain::Store>=await spawn(domain::Store);}"),
  ]);
- assert!(evaluate_project(&root,"app",Options::default()).err().unwrap().iter().any(|d|d.message.contains("did not import domain")));
+ // A qualified reference discovers domain directly. Its unqualified names are
+ // still private to facade unless app imports domain itself.
+ assert!(evaluate_project(&root,"app",Options::default()).unwrap().outcome.error.is_none());
+ std::fs::write(root.join("app.cer"),"module app;import facade;async fn main(){a=await spawn(Store);}").unwrap();
+ let errors=evaluate_project(&root,"app",Options::default()).err().expect("unqualified transitive Actor");
+ assert!(errors.iter().any(|d|d.message.contains("unresolved type Store")),"{errors:?}");
  std::fs::write(root.join("app.cer"),"module app;import domain;async fn main(){a=await spawn(domain::Store);await call(a,domain::Store::Missing());}").unwrap();
  assert!(evaluate_project(&root,"app",Options::default()).err().unwrap().iter().any(|d|d.message.contains("unknown enum variant or Actor Handler")));
  std::fs::write(root.join("app.cer"),"module app;import domain;fn main()->u64{return 0;}").unwrap();
  assert!(ucellc_project::load(&root,"app").unwrap_err().0.contains("static native project does not support Actor"));
  std::fs::create_dir_all(root.join("std")).unwrap();
  std::fs::write(root.join("std/json.cer"),"module std.json;fn parse(text:String)->u64{return 1;}").unwrap();
- std::fs::write(root.join("app.cer"),"module app;import std.json;fn main()->u64{return 0;}").unwrap();
+ // The bundled module takes precedence over a project file at the same path.
+ std::fs::write(root.join("app.cer"),r#"module app;import std.json;fn main()->Result<Json,String>{return parse("42");}"#).unwrap();
+ let execution=evaluate_project(&root,"app",Options::default()).unwrap();
+ assert_eq!(execution.outcome.reply,Some(Value::Ok(Box::new(Value::Record(vec![Value::Text("42".into())])))));
+ std::fs::write(root.join("std/net.cer"),"module std.net;fn tcp_listen()->u64{return 1;}").unwrap();
+ std::fs::write(root.join("app.cer"),"module app;import std.net;fn main()->u64{return 0;}").unwrap();
  assert!(evaluate_project(&root,"app",Options::default()).err().unwrap().iter().any(|d|d.message.contains("shadows a standard-library function")));
  std::fs::remove_dir_all(root).unwrap();
 }

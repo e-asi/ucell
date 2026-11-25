@@ -12,7 +12,7 @@
 //! This is neither an OS sandbox, durable checkpoint nor the native frame ABI.
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool,AtomicU64,AtomicUsize,Ordering};
-use std::sync::{Arc,OnceLock};
+use std::sync::Arc;
 use std::time::Instant;
 use ucell_code_lifetime::CodeImage;
 use ucellc_async_mir::owned::{OwnedPlan,OwnedProgram,SegmentExit,is_print};
@@ -110,7 +110,8 @@ const OWNED_ASYNC_JIT_FUEL_MULTIPLIER:u64=1024;
 
 struct SegmentJit{
  plan:Arc<OwnedPlan>,
- compiled:OnceLock<Option<crate::cranelift_jit::CompiledProgram>>,
+ compiled:crate::cranelift_jit::EntryCache,
+ helper_ids:HashMap<String,usize>,
  threshold:AtomicU64,
  call_counts:Vec<AtomicU64>,
  fuel_counts:Vec<AtomicU64>,
@@ -118,9 +119,11 @@ struct SegmentJit{
 impl SegmentJit{
  fn new(plan:Arc<OwnedPlan>)->Self{
   let n=plan.segments().len();
+  let helper_ids:HashMap<_,_>=plan.helpers().iter().enumerate().map(|(i,f)|(f.name.clone(),i)).collect();
+  let compiled=crate::cranelift_jit::EntryCache::new(n+helper_ids.len());
   Self{
    plan,
-   compiled:OnceLock::new(),
+   compiled,helper_ids,
    threshold:AtomicU64::new(crate::eval::initial_jit_promotion_threshold()),
    call_counts:(0..n).map(|_|AtomicU64::new(0)).collect(),
    fuel_counts:(0..n).map(|_|AtomicU64::new(0)).collect(),
@@ -138,12 +141,14 @@ impl SegmentJit{
    counter.fetch_add(fuel,Ordering::Relaxed);
   }
  }
- fn compiled(&self)->Option<&crate::cranelift_jit::CompiledProgram>{
-  self.compiled.get_or_init(||{
-   let mut funcs:Vec<&nested::Function>=self.plan.segments().iter().map(|s|&s.function).collect();
-   funcs.extend(self.plan.helpers().iter());
-   crate::cranelift_jit::CompiledProgram::compile(&funcs).ok()
-  }).as_ref()
+ fn compiled(&self,segment:usize,name:&str)->Option<&crate::cranelift_jit::CompiledProgram>{
+  let segments=self.plan.segments();
+  let root=&segments.get(segment)?.function;
+  self.compiled.get(name,|name|{
+   if name==root.name { return Some((segment,root)); }
+   let id=*self.helper_ids.get(name)?;
+   Some((segments.len()+id,&self.plan.helpers()[id]))
+  })
  }
 }
 
@@ -158,7 +163,7 @@ impl Executable{
   for entry in self.jit.values(){entry.threshold.store(threshold,Ordering::Relaxed);}
  }
  pub fn is_jit_compiled(&self,name:&str)->bool{
-  self.jit.get(name).is_some_and(|entry|entry.compiled.get().is_some())
+  self.jit.get(name).is_some_and(|entry|entry.compiled.is_compiled())
  }
 }
 impl Frame{
@@ -430,10 +435,9 @@ impl Frame{
   Poll::Yielded
  }
  fn try_run_jit_segment(&mut self,seg_jit:&SegmentJit)->Option<Poll>{
-  let compiled=seg_jit.compiled()?;
   let machine=self.machine.as_ref()?;
   let fn_name=machine.function.name.clone();
-  if !compiled.supports(&fn_name){return None;}
+  let compiled=seg_jit.compiled(self.segment,&fn_name)?;
   let mut params=Vec::with_capacity(machine.function.parameters.len());
   for &reg in &machine.function.parameters{
    params.push(machine.registers.get(reg.0)?.as_ref()?.clone());

@@ -1081,6 +1081,10 @@ impl Parser<'_>{
      if self.at(":")&&matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Ident(_))){
       self.advance();
       let member=self.name()?;
+      if name=="std_gen_server" && member=="call" && self.at("(") {
+       let call=self.gen_server_call(token.span.start)?;
+       return self.expression_tail(call,min_power,followed_by_block);
+      }
       let builtin_alias=match (name.as_str(), member.as_str()) {
        ("vec", "len") | ("map", "len") | ("binary", "len") => Some("len".to_owned()),
        ("vec", "new" | "from" | "push" | "pop") => Some(format!("vec_{member}")),

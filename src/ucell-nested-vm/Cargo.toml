@@ -30,6 +30,7 @@ ucell-wire = { path = "../ucell-wire" }
 ucell-distributed = { path = "../ucell-distributed" }
 sha2 = "0.10"
 libloading = "=0.8.9"
+indexmap = "2"
 ucell-value-runtime = { path = "../ucell-value-runtime" }
 cranelift-codegen = "0.116"
 cranelift-frontend = "0.116"

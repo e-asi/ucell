@@ -84,6 +84,24 @@ tuple_push(term: Term, item: Term): Result<Term, String> ->
         _ -> Err("expected Term::Tuple")
     end.
 
+/// 按零基下标读取列表或元组，越界返回 Ok(None)，传入其他类型返回 Err。
+at(term: Term, index: u64): Result<Option<Term>, String> ->
+    case term of
+        Term::List(items) | Term::Tuple(items) ->
+            if index >= len(items) -> Ok(None);
+               _ -> value: Term = heap_unbox(clone(items[index]))?, Ok(Some(value))
+            end;
+        _ -> Err("expected Term::List or Term::Tuple")
+    end.
+
+/// 返回列表、元组或 Map 的元素数，标量返回 None。
+size(term: Term): Option<u64> ->
+    case term of
+        Term::List(items) | Term::Tuple(items) -> Some(len(items));
+        Term::Map(entries) -> Some(len(entries));
+        _ -> None
+    end.
+
 /// 向 `Term::Map` 写入指定原子键对应的动态值。
 put(term: Term, key: atom, value: Term): Result<Term, String> ->
     case term of

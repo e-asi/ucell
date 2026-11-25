@@ -121,9 +121,8 @@ pub fn execute(name:&str,args:&[&Value])->Result<Value>{
 }
 // Keep the encode loop out of the shared intrinsic dispatcher.
 #[inline(never)]
-fn hex_encode(value:&Value)->Result<Value>{
+fn hex_encode(bytes:&[u8])->Result<Value>{
  const DIGITS:&[u8;16]=b"0123456789abcdef";
- let bytes=bytes(value)?;
  if bytes.len()>MAX_BYTES/2{return Err("hex output exceeds 512KiB".into());}
  let mut out=String::with_capacity(bytes.len()*2);
  for &byte in bytes{
@@ -132,12 +131,60 @@ fn hex_encode(value:&Value)->Result<Value>{
  }
  Ok(Value::Text(out))
 }
+
+fn hex_decode(input: &str) -> Result<Value> {
+    const INVALID: u8 = 0xff;
+    const DIGITS: [u8; 256] = {
+        let mut digits = [INVALID; 256];
+        let mut digit = 0u8;
+        while digit < 16 {
+            if digit < 10 {
+                digits[(b'0' + digit) as usize] = digit;
+            } else {
+                digits[(b'a' + digit - 10) as usize] = digit;
+                digits[(b'A' + digit - 10) as usize] = digit;
+            }
+            digit += 1;
+        }
+        digits
+    };
+    if input.len() % 2 != 0 { return Err("hex needs an even byte count".into()); }
+    let mut out = Vec::with_capacity(input.len() / 2);
+    for pair in input.as_bytes().chunks_exact(2) {
+        let high = DIGITS[usize::from(pair[0])];
+        let low = DIGITS[usize::from(pair[1])];
+        if high == INVALID || low == INVALID { return Err("invalid hex".into()); }
+        out.push((high << 4) | low);
+    }
+    Ok(Value::Bytes(out))
+}
+
+/// Unary codecs accept borrowed buffers from either execution engine.
+pub fn execute_text_codec(op: ValueBuiltin, input: &str) -> Result<Value> {
+    if input.len() > MAX_BYTES { return Err("text exceeds 512KiB".into()); }
+    match op {
+        ValueBuiltin::TextEncodeUtf8 => Ok(Value::Bytes(input.as_bytes().to_vec())),
+        ValueBuiltin::BinaryHexDecode => Ok(success(hex_decode(input))),
+        ValueBuiltin::JsonParse => Ok(success(parse(input).and_then(json))),
+        _ => Err("expected unary text codec".into()),
+    }
+}
+
+pub fn execute_binary_codec(op: ValueBuiltin, input: &[u8]) -> Result<Value> {
+    if input.len() > MAX_BYTES { return Err("binary exceeds 512KiB".into()); }
+    match op {
+        ValueBuiltin::BinaryHexEncode => hex_encode(input),
+        ValueBuiltin::TextDecodeUtf8 => Ok(success(std::str::from_utf8(input)
+            .map(|s| Value::Text(s.into())).map_err(|_| "invalid UTF-8 byte sequence".into()))),
+        _ => Err("expected unary binary codec".into()),
+    }
+}
 pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
  match(builtin,args){
-  (ValueBuiltin::TextEncodeUtf8,[value])=>Ok(Value::Bytes(text(value)?.as_bytes().to_vec())),
-  (ValueBuiltin::TextDecodeUtf8,[value])=>Ok(success(std::str::from_utf8(bytes(value)?).map(|value|Value::Text(value.into())).map_err(|_|"invalid UTF-8 byte sequence".into()))),
-  (ValueBuiltin::BinaryHexEncode,[value])=>hex_encode(value),
-  (ValueBuiltin::BinaryHexDecode,[value])=>{let text=text(value)?;let result=(||{if text.len()%2!=0{return Err("hex needs an even byte count".into());}let mut out=vec![];for pair in text.as_bytes().chunks_exact(2){let pair=std::str::from_utf8(pair).map_err(|_|"invalid hex")?;out.push(u8::from_str_radix(pair,16).map_err(|_|"invalid hex")?);}Ok(Value::Bytes(out))})();Ok(success(result))},
+  (ValueBuiltin::TextEncodeUtf8 | ValueBuiltin::BinaryHexDecode | ValueBuiltin::JsonParse,[value]) =>
+      execute_text_codec(builtin, text(value)?),
+  (ValueBuiltin::TextDecodeUtf8 | ValueBuiltin::BinaryHexEncode,[value]) =>
+      execute_binary_codec(builtin, bytes(value)?),
   (ValueBuiltin::BinaryConcat,[left,right])=>{
    let left=bytes(left)?;let right=bytes(right)?;
    let size=left.len().checked_add(right.len()).ok_or("concatenated binary overflows")?;
@@ -153,7 +200,6 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
    let mut out=Vec::with_capacity(size);
    for part in elements{out.extend_from_slice(bytes(part)?);}
    Ok(success(Ok(Value::Bytes(out))))},
-  (ValueBuiltin::JsonParse,[value])=>Ok(success(parse(text(value)?).and_then(json))),
   (ValueBuiltin::JsonStringify,[value])=>Ok(Value::Text(encode(&document(value)?)?)),
   (ValueBuiltin::JsonNull,[])=>json(Json::Null),
   (ValueBuiltin::JsonBoolean,[Value::Bool(value)])=>json(Json::Bool(*value)),
@@ -276,6 +322,22 @@ mod tests{
   let hex=execute("std::binary::hex_encode",&[&encoded]).unwrap();assert_eq!(execute("std::binary::hex_decode",&[&hex]).unwrap(),Value::Ok(Box::new(encoded)));
   for text in ["0","gg","你好"]{assert!(matches!(execute("std::binary::hex_decode",&[&Value::Text(text.into())]).unwrap(),Value::Err(_)));}
   let value=execute("std::json::string",&[&original]).unwrap();let array=execute("std::json::array",&[&Value::Vector{elements:vec![value],capacity:1}]).unwrap();assert_eq!(parse(&json_text(&array).unwrap()).unwrap(),serde_json::json!(["你\0😀"]));
+ }
+ #[test]
+ fn hex_decode_accepts_only_digit_pairs_and_preserves_errors_and_limits(){
+  let decode=|s:&str|execute_text_codec(ValueBuiltin::BinaryHexDecode,s);
+  let invalid=|message:&str|Ok(Value::Err(Box::new(Value::Text(message.into()))));
+  for s in ["+a","00+a","a+","-1"," 0","0 ","0x","é","fféa0"] {
+   assert_eq!(decode(s),invalid("invalid hex"),"{s:?}");
+  }
+  assert_eq!(decode("a"),invalid("hex needs an even byte count"));
+  assert_eq!(decode(""),Ok(Value::Ok(Box::new(Value::Bytes(vec![])))));
+  let expected:Vec<u8>=(0..=255).collect();
+  let mixed:String=expected.iter().map(|b|format!("{:x}{:X}",b>>4,b&15)).collect();
+  assert_eq!(decode(&mixed),Ok(Value::Ok(Box::new(Value::Bytes(expected)))));
+  let limit="aB".repeat(MAX_BYTES/2);
+  assert_eq!(decode(&limit),Ok(Value::Ok(Box::new(Value::Bytes(vec![0xab;MAX_BYTES/2])))));
+  assert_eq!(decode(&(limit+"0")),Err("text exceeds 512KiB".into()));
  }
  #[test]
  fn hex_encode_matches_lowercase_format_for_every_byte_and_keeps_size_limits(){

@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
-use std::sync::{Arc,OnceLock};
+use std::sync::Arc;
 use std::time::Instant;
 use ucell_code_lifetime::CodeImage;
 use ucellc_mir::heap_codec;
@@ -196,7 +196,7 @@ pub struct Program{
  nif_targets:Vec<(String,String)>,
  pin:Arc<CodeImage>,
  bytecode:Vec<Option<bytecode::Code>>,
- cranelift:OnceLock<Option<crate::cranelift_jit::CompiledProgram>>,
+ cranelift:crate::cranelift_jit::EntryCache,
  jit_promotion_threshold:AtomicU64,
  call_counts:Vec<AtomicU64>,
  fuel_counts:Vec<AtomicU64>,
@@ -304,7 +304,7 @@ impl Program{
   let call_counts=(0..fn_count).map(|_|AtomicU64::new(0)).collect();
   let fuel_counts=(0..fn_count).map(|_|AtomicU64::new(0)).collect();
   Ok(Self{functions,function_ids,value_signatures,heap_operations,nif_targets,
-   pin:Arc::new(CodeImage::new(0,[0;32],0,())),bytecode,cranelift:OnceLock::new(),
+   pin:Arc::new(CodeImage::new(0,[0;32],0,())),bytecode,cranelift:crate::cranelift_jit::EntryCache::new(fn_count),
    jit_promotion_threshold:AtomicU64::new(initial_jit_promotion_threshold()),
    call_counts,fuel_counts})
  }
@@ -312,24 +312,16 @@ impl Program{
   self.jit_promotion_threshold.store(threshold,Ordering::Relaxed);
  }
  pub fn is_jit_compiled(&self)->bool{
-  self.cranelift.get().is_some()
+  self.cranelift.is_compiled()
  }
  pub fn run_tiered(&self,entry:&str,parameters:&[Value],options:Options)->Outcome{
   self.run_with_engine(entry,parameters,options,Engine::Tiered)
  }
- fn cranelift_program(&self)->Option<&crate::cranelift_jit::CompiledProgram>{
-  self.cranelift.get_or_init(||{
-   let funcs:Vec<&Function>=self.functions.iter().map(|f|f.function.as_ref()).collect();
-   match crate::cranelift_jit::CompiledProgram::compile(&funcs){
-    Ok(prog)=>Some(prog),
-    Err(err)=>{
-     #[cfg(test)]
-     eprintln!("cranelift_jit compile error: {err}");
-     let _=err;
-     None
-    }
-   }
-  }).as_ref()
+ fn cranelift_program(&self,entry:&str)->Option<&crate::cranelift_jit::CompiledProgram>{
+  self.cranelift.get(entry,|name|{
+   let id=*self.function_ids.get(name)?;
+   Some((id,self.functions[id].function.as_ref()))
+  })
  }
  fn function(&self,name:&str)->Option<&PreparedFunction>{
   self.function_ids.get(name).map(|&index|&self.functions[index])
@@ -342,11 +334,11 @@ impl Program{
    .is_some_and(Option::is_some)
  }
  pub fn supports_cranelift_jit(&self,entry:&str)->bool{
-  self.cranelift_program().is_some_and(|prog|prog.supports(entry))
+  self.cranelift_program(entry).is_some_and(|prog|prog.supports(entry))
  }
  pub fn run_with_engine(&self,entry:&str,parameters:&[Value],options:Options,engine:Engine)->Outcome{
   if engine==Engine::CraneliftJit{
-   if let Some(out)=self.cranelift_program().and_then(|prog|prog.run(entry,parameters,&options)){
+   if let Some(out)=self.cranelift_program(entry).and_then(|prog|prog.run(entry,parameters,&options)){
     return out;
    }
   }
@@ -358,7 +350,7 @@ impl Program{
      let fuel_acc=self.fuel_counts[id].load(Ordering::Relaxed);
      let fuel_threshold=threshold.saturating_mul(JIT_FUEL_PROMOTION_MULTIPLIER);
      if calls>=threshold||fuel_acc>=fuel_threshold{
-      if let Some(out)=self.cranelift_program().and_then(|prog|prog.run(entry,parameters,&options)){
+      if let Some(out)=self.cranelift_program(entry).and_then(|prog|prog.run(entry,parameters,&options)){
        return out;
       }
      }
@@ -457,6 +449,12 @@ impl Program{
 
 #[derive(Clone,Copy,Debug,Default)]
 struct Metric{bytes:usize,work:u64}
+// Bounds shared by interpreted value calls and the JIT codec helper.
+pub(super) fn value_call_budget(input_bytes:usize,input_work:u64)->Result<(u64,usize),Error>{
+ let work=work_add(input_work.checked_mul(4).ok_or(Error::FuelExceeded)?,1)?;
+ let bytes=add(mul(input_bytes,44)?,1024)?;
+ Ok((work,bytes))
+}
 pub(super) const VECTOR_PHI_SLOT_BYTES:usize=size_of::<Option<(Reg,Value,Metric)>>();
 /// Cold companion to `Frame::slot`. The message is only built on the failure
 /// path, which keeps the hot slot lookup small enough to inline.
@@ -1433,12 +1431,15 @@ impl<'a> Runner<'a>{
   }
   self.frames.last_mut().unwrap().materialize(args.iter().copied())?;
   let inputs=self.input(args.iter().copied())?;
-  let growth=match target{
-   CallTarget::Value(_)|CallTarget::Heap(_)|CallTarget::Nif(_)=>add(mul(inputs.bytes,40)?,1024)?,
-   CallTarget::Print(_)=>size_of::<Value>()*4,
+  match target{
+   CallTarget::Value(_)|CallTarget::Heap(_)|CallTarget::Nif(_)=>{
+    let (work,bytes)=value_call_budget(inputs.bytes,inputs.work)?;
+    self.charge(work)?;
+    self.memory(bytes)?;
+   }
+   CallTarget::Print(_)=>self.preflight(inputs,size_of::<Value>()*4)?,
    CallTarget::Function(_)=>unreachable!(),
-  };
-  self.preflight(inputs,growth)?;
+  }
   self.stats.steps=self.stats.steps.saturating_add(1);
   let machine=&mut self.frames.last_mut().unwrap().machine;
   match target{
@@ -2182,6 +2183,23 @@ mod jit_control_tests{
   }";
   let ast=ucellc_parser::parse(source).unwrap();
   Program::new(nested::lower(&ast).unwrap()).unwrap()
+ }
+ #[test]
+ fn cranelift_compiles_only_reachable_functions_and_reuses_their_module(){
+  let ast=ucellc_parser::parse("fn helper(x:u64)->u64{return x+1;}
+   fn entry(x:u64)->u64{return helper(x);}
+   fn other(x:u64)->u64{return x+2;}").unwrap();
+  let program=Program::new(nested::lower(&ast).unwrap()).unwrap();
+  let first=program.cranelift_program("entry").unwrap();
+  assert!(first.supports("helper"));
+  assert!(!first.supports("other"));
+  assert!(std::ptr::eq(first,program.cranelift_program("helper").unwrap()));
+  std::thread::scope(|threads|{
+   let jobs:Vec<_>=(0..4).map(|_|threads.spawn(||program.cranelift_program("other").unwrap())).collect();
+   let other=program.cranelift_program("other").unwrap();
+   for job in jobs{assert!(std::ptr::eq(other,job.join().unwrap()));}
+   assert!(!std::ptr::eq(first,other));
+  });
  }
  #[test]
  fn jit_must_honour_a_strict_fuel_budget(){

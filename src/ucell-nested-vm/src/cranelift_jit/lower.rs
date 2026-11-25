@@ -25,6 +25,7 @@ use super::{
 
 pub(super) struct RuntimeHelperIds {
     pub safepoint: FuncId,
+    pub codec: FuncId,
     pub frem_f32: FuncId,
     pub frem_f64: FuncId,
     pub print: FuncId,
@@ -61,6 +62,7 @@ pub(super) struct RuntimeHelperIds {
     pub vec_pop: FuncId,
     pub vec_remove: FuncId,
     pub map_new: FuncId,
+    pub map_string_key: FuncId,
     pub map_clone: FuncId,
     pub map_len: FuncId,
     pub map_put1: FuncId,
@@ -86,6 +88,7 @@ pub(super) struct RuntimeHelperIds {
 #[allow(dead_code)]
 pub(super) struct RuntimeHelperRefs {
     pub safepoint: FuncRef,
+    pub codec: FuncRef,
     pub frem_f32: FuncRef,
     pub frem_f64: FuncRef,
     pub print: FuncRef,
@@ -122,6 +125,7 @@ pub(super) struct RuntimeHelperRefs {
     pub vec_pop: FuncRef,
     pub vec_remove: FuncRef,
     pub map_new: FuncRef,
+    pub map_string_key: FuncRef,
     pub map_clone: FuncRef,
     pub map_len: FuncRef,
     pub map_put1: FuncRef,
@@ -272,13 +276,13 @@ impl RuntimeHelperIds {
             vec_slice: decl(
                 module,
                 "ucell_jit_vec_slice",
-                &[ptr_ty, types::I64, types::I64, types::I8, types::I64, types::I8],
+                &[ptr_ty, types::I64, types::I64, types::I8, types::I64, types::I8, types::I32],
                 &[types::I64],
             )?,
             vec_from: decl(
                 module,
                 "ucell_jit_vec_from",
-                &[ptr_ty, types::I64, types::I64],
+                &[ptr_ty, types::I64, types::I64, types::I32],
                 &[types::I64],
             )?,
             vec_clear: decl(
@@ -296,7 +300,7 @@ impl RuntimeHelperIds {
             vec_extend: decl(
                 module,
                 "ucell_jit_vec_extend",
-                &[ptr_ty, types::I64, types::I64, types::I8],
+                &[ptr_ty, types::I64, types::I64, types::I8, types::I32],
                 &[types::I64],
             )?,
             vec_truncate: decl(
@@ -329,6 +333,7 @@ impl RuntimeHelperIds {
                 &[ptr_ty, types::I64, types::I64, types::I8, types::I8],
                 &[types::I64],
             )?,
+            map_string_key: decl(module, "ucell_jit_map_string_key", &[ptr_ty, types::I64, types::I8], &[types::I64])?,
             map_new: decl(
                 module,
                 "ucell_jit_map_new",
@@ -435,6 +440,7 @@ impl RuntimeHelperIds {
                 &[ptr_ty, types::I32],
                 &[],
             )?,
+            codec: decl(module, "ucell_jit_codec", &[ptr_ty, types::I32, types::I64], &[types::I8])?,
         })
     }
 
@@ -477,6 +483,7 @@ impl RuntimeHelperIds {
             vec_pop: module.declare_func_in_func(self.vec_pop, func),
             vec_remove: module.declare_func_in_func(self.vec_remove, func),
             map_new: module.declare_func_in_func(self.map_new, func),
+            map_string_key: module.declare_func_in_func(self.map_string_key, func),
             map_clone: module.declare_func_in_func(self.map_clone, func),
             map_len: module.declare_func_in_func(self.map_len, func),
             map_put1: module.declare_func_in_func(self.map_put1, func),
@@ -497,6 +504,7 @@ impl RuntimeHelperIds {
             heap_pack: module.declare_func_in_func(self.heap_pack, func),
             heap_unpack: module.declare_func_in_func(self.heap_unpack, func),
             deep_clone: module.declare_func_in_func(self.deep_clone, func),
+            codec: module.declare_func_in_func(self.codec, func),
         }
     }
 }
@@ -626,7 +634,8 @@ pub(super) fn compile_function(
     for block in &func.blocks {
         for op in &block.operations {
             if let Op::Call { name, .. } | Op::CallUnit { name, .. } = op {
-                if print_builtin_kind(name).is_some() || classify_heap_intrinsic(name).is_some() {
+                if print_builtin_kind(name).is_some() || classify_heap_intrinsic(name).is_some()
+                    || super::codecs::id(name).is_some() {
                     continue;
                 }
                 if !callee_refs.contains_key(name) {
@@ -650,6 +659,8 @@ pub(super) fn compile_function(
     builder.append_block_params_for_function_params(prologue);
     let depth_fail = builder.create_block();
     let fault_block = builder.create_block();
+    builder.set_cold_block(depth_fail);
+    builder.set_cold_block(fault_block);
     builder.append_block_param(fault_block, types::I8);
 
     // Create Cranelift blocks for each MIR block and attach Phi block parameters.
@@ -705,6 +716,7 @@ pub(super) fn compile_function(
     let min_rem = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_PEAK_DEPTH);
     let is_new_min = builder.ins().icmp(IntCC::UnsignedLessThan, next_rem, min_rem);
     let update_peak = builder.create_block();
+    builder.set_cold_block(update_peak);
     builder.ins().brif(is_new_min, update_peak, &[], mir_blocks[0], &[]);
     builder.switch_to_block(update_peak);
     builder.ins().store(MemFlags::trusted(), next_rem, ctx_ptr, OFF_PEAK_DEPTH);
@@ -772,6 +784,7 @@ pub(super) fn compile_function(
             builder.ins().store(MemFlags::trusted(), new_slice, ctx_ptr, OFF_SLICE_FUEL);
             let need_sp = builder.ins().icmp_imm(IntCC::SignedLessThan, new_slice, 0);
             let sp_block = builder.create_block();
+            builder.set_cold_block(sp_block);
             let body_block = builder.create_block();
             builder.ins().brif(need_sp, sp_block, &[], body_block, &[]);
 
@@ -891,12 +904,17 @@ pub(super) fn compile_function(
                         }
                         continue;
                     }
-                    let callee = callee_refs[name];
-                    let mut cargs = vec![ctx_ptr, next_rem];
-                    for a in args {
-                        cargs.extend_from_slice(&regs[a.0]);
-                    }
-                    let call = builder.ins().call(callee, &cargs);
+                    let call = if let Some(id) = super::codecs::id(name) {
+                        let [arg] = args.as_slice() else { return Err("invalid codec arity".into()) };
+                        let op = builder.ins().iconst(types::I32, i64::from(id));
+                        builder.ins().call(helpers.codec, &[ctx_ptr, op, regs[arg.0][0]])
+                    } else {
+                        let mut cargs = vec![ctx_ptr, next_rem];
+                        for a in args {
+                            cargs.extend_from_slice(&regs[a.0]);
+                        }
+                        builder.ins().call(callee_refs[name], &cargs)
+                    };
                     let res: Vec<ClifVal> = builder.inst_results(call).to_vec();
                     let st = res[0];
                     let failed = builder.ins().icmp_imm(IntCC::NotEqual, st, 0);
@@ -1035,8 +1053,14 @@ pub(super) fn compile_function(
     builder.seal_all_blocks();
     builder.finalize();
 
-    module
-        .define_function(func_id, ctx)
+    // The JIT allocator normally uses the minimum function alignment (one
+    // byte on x64). Respect the ISA's preferred alignment for hot callees
+    // so compiling a smaller call graph doesn't arbitrarily shift them.
+    ctx.compile(module.isa(), &mut Default::default())
+        .map_err(|e| format!("compile {}: {e:?}", func.name))?;
+    let code = ctx.compiled_code().expect("compiled function");
+    let alignment = code.buffer.alignment.max(module.isa().function_alignment().preferred);
+    module.define_function_bytes(func_id, &ctx.func, alignment.into(), code.code_buffer(), code.buffer.relocs())
         .map_err(|e| format!("define {}: {e}", func.name))?;
     module.clear_context(ctx);
     Ok(())

@@ -11,15 +11,19 @@ use super::{JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY};
 pub(super) const CONST_TEXT_TAG: u64 = 1u64 << 63;
 
 pub(super) fn resolve_str<'a>(ctx: &'a JitContext, handle: u64) -> Option<&'a str> {
+    resolve_string(ctx, handle).map(String::as_str)
+}
+
+pub(super) fn resolve_string(ctx: &JitContext, handle: u64) -> Option<&String> {
     if (handle & CONST_TEXT_TAG) != 0 {
         let idx = (handle & !CONST_TEXT_TAG) as usize;
         if ctx.const_texts.is_null() {
             return None;
         }
         let pool = unsafe { &*ctx.const_texts };
-        pool.get(idx).map(String::as_str)
+        pool.get(idx)
     } else {
-        ctx.texts.get(handle as usize).map(String::as_str)
+        ctx.texts.get(handle as usize)
     }
 }
 
@@ -103,6 +107,8 @@ pub(super) extern "C" fn jit_text_concat(
     }
     if moved != 0 && (left & CONST_TEXT_TAG) == 0 && left != right {
         let idx = left as usize;
+        // A moved string keeps its arena handle while changing its contents.
+        ctx.string_key_cache[idx % super::map::KEY_CACHE_SIZE] = None;
         let old_cap = ctx.texts[idx].capacity();
         if (right & CONST_TEXT_TAG) != 0 {
             let r_str = unsafe { &(&*ctx.const_texts)[(right & !CONST_TEXT_TAG) as usize] };

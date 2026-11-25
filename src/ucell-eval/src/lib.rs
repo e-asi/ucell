@@ -164,7 +164,9 @@ fn checked_conditionals<'a>(
     ")"|"]"|"}"|">>"|"end" if delimiters.last()==Some(&symbol)=>{delimiters.pop();},
     _=>{},
    }
-   if matches!(symbol,";"|"{"|"}"|"begin"|"of"|"end"){statement=0;}
+   let form_end=symbol=="." && delimiters.is_empty() && !tokens.get(index+1).is_some_and(|next|
+    matches!(next.kind,ucellc_lexer::Kind::Ident(_)) && token.span.end==next.span.start);
+   if form_end||matches!(symbol,";"|"{"|"}"|"begin"|"of"|"end"){statement=0;}
   }
   if delimiters.len()>MAX_SOURCE_NESTING||statement>MAX_STATEMENT_TOKENS{
    return Err(vec![Diagnostic::source("input","E_SOURCE_LIMIT",

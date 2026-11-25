@@ -7,6 +7,57 @@ fn run(source: &str) -> Execution {
 }
 
 #[test]
+fn std_math_handles_signed_minima_and_positive_zero() {
+    for (kind, min) in [("i8", "-127 - 1"), ("i16", "-32767 - 1"),
+        ("i32", "-2147483647 - 1"), ("i64", "-9223372036854775807 - 1"),
+        ("i128", "-170141183460469231731687303715884105727 - 1")] {
+        let source = format!("main(): bool -> x: {kind} = {min}, y: {kind} = -1,
+            (std_math:gcd(x, 2) == 2) andalso (std_math:gcd(y, x) == 1).");
+        assert_eq!(run(&source).outcome.reply, Some(Value::Bool(true)), "{kind}");
+    }
+    assert_eq!(run("main(): bool ->
+        (1.0 / std_math:abs_f32(-0.0) > 0.0) andalso
+        (1.0 / std_math:abs_f64(-0.0) > 0.0).").outcome.reply, Some(Value::Bool(true)));
+}
+
+#[test]
+fn term_access_distinguishes_missing_elements_and_wrong_types() {
+    for (ctor, push) in [("empty_list", "push"), ("empty_tuple", "tuple_push")] {
+        let source = format!("main(): Result<bool,String> ->
+            xs = std_term:{push}(std_term:{ctor}(), std_term:int(42))?,
+            count = std_term:size(clone(xs)) ?? 0,
+            item = std_term:at(clone(xs), 0)?,
+            missing = std_term:at(xs, 1)?,
+            found = case item of Some(t) -> std_term:as_int(t) ?? 0; None -> 0 end,
+            Ok((count == 1) andalso (found == 42) andalso std_option:is_none(missing)).");
+        assert_eq!(run(&source).outcome.reply, Some(Value::Ok(Box::new(Value::Bool(true)))));
+    }
+    assert_eq!(run("main(): bool -> std_result:is_err(std_term:at(std_term:nil(), 0)).").outcome.reply, Some(Value::Bool(true)));
+    assert_eq!(run("main(): Result<bool,String> ->
+        m = std_term:put(std_term:empty_map(), 'x', std_term:nil())?,
+        count = std_term:size(m) ?? 0,
+        Ok((count == 1) andalso std_option:is_none(std_term:size(std_term:int(42))))."
+    ).outcome.reply, Some(Value::Ok(Box::new(Value::Bool(true)))));
+}
+
+#[test]
+fn standalone_config_and_http_modules_wrap_their_builtins() {
+    let source = r#"main(): Result<bool,String> ->
+        cfg = std_config:parse("port=42")?,
+        port = std_config:integer(clone(cfg), "port", 0)?,
+        bad = std_config:integer(std_config:set(cfg, "port", "wrong")?, "port", 0),
+        req = std_http:parse_head(std_string:to_bytes("GET / HTTP/1.1\r\nHost: example.test\r\n\r\n"))?,
+        host = std_http:header(req, "host") ?? "",
+        Ok((port == 42) andalso std_result:is_err(bad) andalso str:eq(host, "example.test"))."#;
+    assert_eq!(run(source).outcome.reply, Some(Value::Ok(Box::new(Value::Bool(true)))));
+    let mut shell = Session::new(Config::default()).unwrap();
+    shell.load_module("std.config").unwrap();
+    shell.load_module("std.http").unwrap();
+    let out = shell.submit(r#"std.http.chunk_size(std::text::encode_utf8("a"))"#).unwrap();
+    assert_eq!(out.outcome.reply, Some(Value::Ok(Box::new(Value::U64(10)))));
+}
+
+#[test]
 fn remainder_assignment_uses_remainder_faults_and_keeps_failed_shell_bindings() {
     use ucell_nested_vm::{Fault, eval::Error};
     for source in [

@@ -8,11 +8,11 @@ abs<T: Integer>(x: T): T ->
 
 /// 返回 `f32` 浮点数的绝对值。
 abs_f32(x: f32): f32 ->
-    if x < 0.0 -> -x; _ -> x end.
+    if x == 0.0 -> 0.0; x < 0.0 -> -x; _ -> x end.
 
 /// 返回 `f64` 浮点数的绝对值。
 abs_f64(x: f64): f64 ->
-    if x < 0.0 -> -x; _ -> x end.
+    if x == 0.0 -> 0.0; x < 0.0 -> -x; _ -> x end.
 
 /// 返回两个同类型数值中的较小值（支持整数与浮点）。
 min<T>(a: T, b: T): T ->
@@ -56,16 +56,18 @@ pow<T: Integer>(base: T, exp: u64): T ->
     end,
     result.
 
-/// 计算两个整数的最大公约数（非负）。
+/// 计算非负最大公约数。结果超出原整数类型范围时报告算术溢出。
 gcd<T: Integer>(a: T, b: T): T ->
-    x: T = abs(a),
-    y: T = abs(b),
+    x: T = a,
+    y: T = b,
     while y != 0 begin
+        // 最小有符号整数对 -1 取余会溢出，此时最大公约数已知为 1。
+        if y < 0 andalso y + 1 == 0 -> return 1; end
         r: T = x % y;
         x = y;
         y = r;
     end,
-    x.
+    abs(x).
 
 /// 计算两个整数的最小公倍数（任一参数为 0 时返回 0）。
 lcm<T: Integer>(a: T, b: T): T ->

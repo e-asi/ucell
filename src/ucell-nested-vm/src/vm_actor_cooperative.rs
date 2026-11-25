@@ -100,6 +100,7 @@ struct Driver{
     code:Mutex<CodeBinding>,
     store:Arc<ActorStore>,
     quantum:usize,
+    native_slice_budget:AtomicUsize,
     capacity:usize,
     actor:Mutex<Weak<ActorRef<VmActorCall>>>,
     inner:Mutex<Inner>,
@@ -252,7 +253,12 @@ impl Runnable for Driver{
         };
         let Some(active)=active else{return false;};
         self.slices.fetch_add(1,Ordering::Relaxed);
-        let quantum=self.quantum.min(budget.max(1));
+        let native_budget = match &active.invocation {
+            Invocation::Native(_) => self.native_slice_budget.load(Ordering::Relaxed),
+            Invocation::Mir(_) => 0,
+        };
+        let steps = if native_budget == 0 { budget } else { native_budget };
+        let quantum = self.quantum.min(steps.max(1));
         let yielded=active.invocation.slice(quantum);
         // Shutdown cancels a yielded or just-finished invocation before
         // publishing any new state. A running native call may execute its
@@ -448,7 +454,7 @@ impl CooperativeVmActor{
         let driver=Arc::new(Driver{
             scheduler:vm.scheduler_handle(),
             code:Mutex::new(CodeBinding{plan,image,mode}),
-            store,quantum,capacity,
+            store,quantum,capacity,native_slice_budget:AtomicUsize::new(0),
             actor:Mutex::new(Weak::new()),
             inner:Mutex::new(Inner{
                 queue:VecDeque::new(),current:None,
@@ -805,6 +811,12 @@ impl CooperativeVmActor{
         self.driver.cancel_queued()
     }
     pub fn store(&self)->&Arc<ActorStore>{&self.driver.store}
+    /// Override the scheduler's step budget for this Actor's stackless native
+    /// Handler. The quantum supplied at spawn remains a hard upper bound.
+    /// Changes take effect at the next slice; None restores the scheduler budget.
+    pub fn set_native_slice_budget(&self, steps: Option<std::num::NonZeroUsize>) {
+        self.driver.native_slice_budget.store(steps.map_or(0, |n| n.get()), Ordering::Relaxed);
+    }
     pub fn executed_slices(&self)->usize{
         self.driver.slices.load(Ordering::Acquire)
     }

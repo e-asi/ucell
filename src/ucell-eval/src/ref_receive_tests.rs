@@ -7,6 +7,29 @@ fn run(source:&str)->Execution{
  assert_eq!(execution.outcome.error,None);execution
 }
 #[test]
+fn gen_server_call_preserves_reply_types_and_timeout() {
+ let source=r#"
+ actor Worker {
+  Echo(value: i64)->i64 { value }
+  Slow()->i64 { timer=make_ref(); receive(timer,Worker::Slow,30); 9 }
+ }
+ main(): bool ->
+    worker = spawn(Worker),
+    ok: Result<i64,std_gen_server::CallError> = std_gen_server:call(worker,Worker::Echo(42)),
+    slow: Result<i64,std_gen_server::CallError> = std_gen_server:call(worker,Worker::Slow(),0),
+    success = case ok of Ok(n) -> n == 42; _ -> false end,
+    timed_out = case slow of Err(std_gen_server::CallError::Timeout) -> true; _ -> false end,
+    stop(worker, Worker),
+    closed: Result<i64,std_gen_server::CallError> = std_gen_server:call(worker,Worker::Echo(7)),
+    exited = case closed of Err(std_gen_server::CallError::Exit(_)) -> true; _ -> false end,
+    success andalso timed_out andalso exited.
+ "#;
+ assert_eq!(run(source).outcome.reply, Some(Value::Bool(true)));
+ let invalid=source.replace("Worker::Echo(42)", "Worker::Echo(true)");
+ assert!(evaluate(&invalid,Mode::Program,Options::default()).is_err());
+}
+
+#[test]
 fn request_refs_receive_later_reply_without_discarding_older_one(){
  let returned=run(include_str!("../../../examples/receive-ref/main.cer"));
  assert_eq!(returned.outcome.reply,Some(Value::Ok(Box::new(Value::Some(Box::new(Value::I64(40)))))));

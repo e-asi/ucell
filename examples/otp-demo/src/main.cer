@@ -54,9 +54,7 @@ actor DemoSupervisor {
     async on CallAdd(delta: u64) -> Result<u64, String> {
         child_ref: ChildRef<CounterServer> = state.children[0];
         worker: ActorRef<CounterServer> = await child(child_ref, CounterServer);
-        req = request(worker, CounterServer::Add(delta));
-        raw = receive(req, CounterServer::Add, std_gen_server:default_timeout_ms());
-        unwrapped: Result<u64, std_gen_server::CallError> = std_gen_server:unwrap_call_result(raw);
+        unwrapped: Result<u64, std_gen_server::CallError> = std_gen_server:call(worker, CounterServer::Add(delta));
         return case unwrapped of
             Ok(v) -> Ok(v);
             Err(std_gen_server::CallError::Timeout) -> Err("timeout");

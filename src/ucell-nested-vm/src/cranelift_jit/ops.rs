@@ -72,6 +72,73 @@ fn check_ctx_fault(builder: &mut FunctionBuilder, ctx_ptr: ClifVal, fault_block:
     builder.switch_to_block(cont);
 }
 
+fn lower_map_key(builder: &mut FunctionBuilder, shape: &ValueShape, key: ClifVal, insert: bool,
+    ctx: ClifVal, fault_block: Block, helpers: &RuntimeHelperRefs) -> ClifVal {
+    if *shape == ValueShape::HeapText {
+        let create = builder.ins().iconst(types::I8, i64::from(insert));
+        let call = builder.ins().call(helpers.map_string_key, &[ctx, key, create]);
+        let handle = builder.inst_results(call)[0];
+        check_ctx_fault(builder, ctx, fault_block);
+        handle
+    } else {
+        let ty = builder.func.dfg.value_type(key);
+        pack_slot_to_i64(builder, key, ty)
+    }
+}
+
+fn element_clone_id(builder: &mut FunctionBuilder, sequence: &ValueShape, shapes: &mut Vec<ValueShape>) -> Result<ClifVal, String> {
+    let elem = sequence.sequence_element().map_err(|e| e.0)?;
+    let id = if needs_deep_clone(elem) { intern_clone_shape(shapes, elem) } else { u32::MAX };
+    Ok(builder.ins().iconst(types::I32, i64::from(id)))
+}
+
+fn scalar_variant_mask(variants: &[(String, Option<ValueShape>)]) -> Option<u64> {
+    if variants.len() > u64::BITS as usize { return None; }
+    Some(variants.iter().enumerate().fold(0, |mask, (i, (_, payload))| {
+        if payload.as_ref().is_some_and(needs_deep_clone) { mask } else { mask | (1u64 << i) }
+    }))
+}
+
+/// Recognize scalar alternatives before spilling slots to the runtime. MapGet
+/// wraps the stored value in Option, so its inner tag is in a packed slot.
+fn scalar_arm(builder: &mut FunctionBuilder, shape: &ValueShape, slots: &[ClifVal]) -> Option<ClifVal> {
+    let &tag = slots.first()?;
+    match shape {
+        ValueShape::Option(payload) => {
+            let absent = builder.ins().icmp_imm(IntCC::Equal, tag, 0);
+            if let Some(inner) = scalar_arm(builder, payload, &slots[1..]) {
+                let present = builder.ins().icmp_imm(IntCC::Equal, tag, 1);
+                let scalar = builder.ins().band(present, inner);
+                Some(builder.ins().bor(absent, scalar))
+            } else { Some(absent) }
+        }
+        ValueShape::Result(ok, err) if !needs_deep_clone(ok) || !needs_deep_clone(err) => {
+            Some(builder.ins().icmp_imm(IntCC::Equal, tag, i64::from(needs_deep_clone(ok))))
+        }
+        ValueShape::Enum { variants, .. } => {
+            let mask = scalar_variant_mask(variants)?;
+            match mask.count_ones() {
+                0 => None,
+                1 => Some(builder.ins().icmp_imm(IntCC::Equal, tag, i64::from(mask.trailing_zeros()))),
+                2 => {
+                    let low = builder.ins().icmp_imm(IntCC::Equal, tag, i64::from(mask.trailing_zeros()));
+                    let high = builder.ins().icmp_imm(IntCC::Equal, tag, i64::from(63 - mask.leading_zeros()));
+                    Some(builder.ins().bor(low, high))
+                }
+                _ => {
+                    let bits = builder.ins().iconst(types::I64, mask as i64);
+                    let shifted = builder.ins().ushr(bits, tag);
+                    let bit = builder.ins().band_imm(shifted, 1);
+                    let scalar = builder.ins().icmp_imm(IntCC::NotEqual, bit, 0);
+                    let valid = builder.ins().icmp_imm(IntCC::UnsignedLessThan, tag, variants.len() as i64);
+                    Some(builder.ins().band(valid, scalar))
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
 fn lower_deep_clone(
     builder: &mut FunctionBuilder,
     shape: &ValueShape,
@@ -82,6 +149,15 @@ fn lower_deep_clone(
     clone_shapes: &mut Vec<ValueShape>,
 ) -> Result<Vec<ClifVal>, String> {
     let layout = ShapeLayout::of(shape).ok_or("unsupported deep clone shape")?;
+    let merge = scalar_arm(builder, shape, src_vals).map(|scalar| {
+        let done = builder.create_block();
+        for &ty in &layout.slots { builder.append_block_param(done, ty); }
+        let managed = builder.create_block();
+        builder.ins().brif(scalar, done, src_vals, managed, &[]);
+        builder.seal_block(managed);
+        builder.switch_to_block(managed);
+        done
+    });
     for (i, (&v, &ty)) in src_vals.iter().zip(layout.slots.iter()).enumerate() {
         let packed = pack_slot_to_i64(builder, v, ty);
         builder.ins().store(
@@ -104,6 +180,12 @@ fn lower_deep_clone(
             OFF_VEC_TMP + (i as i32) * 8,
         );
         out.push(unpack_slot_from_i64(builder, raw, ty));
+    }
+    if let Some(done) = merge {
+        builder.ins().jump(done, &out);
+        builder.seal_block(done);
+        builder.switch_to_block(done);
+        return Ok(builder.block_params(done).to_vec());
     }
     Ok(out)
 }
@@ -180,11 +262,10 @@ pub(super) fn lower_op(
         }
         Op::MapRemove { dest, updated, source, key } => {
             let (k_shape, v_shape) = func.kinds[source.0].map_parts().map_err(|e| e.0)?;
-            let k_layout = ShapeLayout::of(k_shape).ok_or("unsupported map key")?;
+            let pk = lower_map_key(builder, k_shape, regs[key.0][0], false, ctx_ptr, fault_block, helpers);
             let v_layout = ShapeLayout::of(v_shape).ok_or("unsupported map val")?;
             let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
-            if k_layout.slots.len() == 1 && v_layout.slots.len() == 1 {
-                let pk = pack_slot_to_i64(builder, regs[key.0][0], k_layout.slots[0]);
+            if v_layout.slots.len() == 1 {
                 let call = builder
                     .ins()
                     .call(helpers.map_remove1, &[ctx_ptr, regs[source.0][0], pk, m_flag]);
@@ -196,10 +277,7 @@ pub(super) fn lower_op(
                 let val = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_WIDE_TMP + 8);
                 regs[dest.0] = vec![tag, val];
             } else {
-                for (i, (&kv, &kt)) in regs[key.0].iter().zip(k_layout.slots.iter()).enumerate() {
-                    let pk = pack_slot_to_i64(builder, kv, kt);
-                    builder.ins().store(MemFlags::trusted(), pk, ctx_ptr, OFF_MAP_KEY_TMP + (i as i32) * 8);
-                }
+                builder.ins().store(MemFlags::trusted(), pk, ctx_ptr, OFF_MAP_KEY_TMP);
                 let call = builder
                     .ins()
                     .call(helpers.map_remove_tmp, &[ctx_ptr, regs[source.0][0], m_flag]);
@@ -293,7 +371,7 @@ fn lower_single_op(
                 ValueShape::Map(_)
                     if shape
                         .map_parts()
-                        .is_ok_and(|(k, v)| !needs_deep_clone(k) && !needs_deep_clone(v)) =>
+                        .is_ok_and(|(_, v)| !needs_deep_clone(v)) =>
                 {
                     let call = builder.ins().call(helpers.map_clone, &[ctx_ptr, regs[source.0][0]]);
                     let h = builder.inst_results(call)[0];
@@ -567,16 +645,18 @@ fn lower_single_op(
             let e_signed = builder
                 .ins()
                 .iconst(types::I8, i64::from(matches!(func.kinds[end.0], ValueShape::I64)));
-            let callee = match &func.kinds[source.0] {
-                ValueShape::Binary => helpers.binary_slice,
-                ValueShape::Vector(_) | ValueShape::Array(_, _) | ValueShape::Slice(_) => helpers.vec_slice,
-                ValueShape::Text | ValueShape::HeapText => helpers.text_slice,
+            let args = [ctx_ptr, regs[source.0][0], regs[start.0][0], s_signed, regs[end.0][0], e_signed];
+            let call = match &func.kinds[source.0] {
+                ValueShape::Binary => builder.ins().call(helpers.binary_slice, &args),
+                shape @ (ValueShape::Vector(_) | ValueShape::Array(_, _) | ValueShape::Slice(_)) => {
+                    let shape_id = element_clone_id(builder, shape, clone_shapes)?;
+                    let mut args = args.to_vec();
+                    args.push(shape_id);
+                    builder.ins().call(helpers.vec_slice, &args)
+                }
+                ValueShape::Text | ValueShape::HeapText => builder.ins().call(helpers.text_slice, &args),
                 other => return Err(format!("unsupported Slice shape {other:?}")),
             };
-            let call = builder.ins().call(
-                callee,
-                &[ctx_ptr, regs[source.0][0], regs[start.0][0], s_signed, regs[end.0][0], e_signed],
-            );
             let h = builder.inst_results(call)[0];
             check_ctx_fault(builder, ctx_ptr, fault_block);
             Ok(Some((*dest, vec![h])))
@@ -584,7 +664,8 @@ fn lower_single_op(
         Op::VecFrom { dest, source } => {
             let max_len = func.kinds[dest.0].sequence_capacity().map_err(|e| e.0)? as i64;
             let max_val = builder.ins().iconst(types::I64, max_len);
-            let call = builder.ins().call(helpers.vec_from, &[ctx_ptr, regs[source.0][0], max_val]);
+            let shape_id = element_clone_id(builder, &func.kinds[source.0], clone_shapes)?;
+            let call = builder.ins().call(helpers.vec_from, &[ctx_ptr, regs[source.0][0], max_val, shape_id]);
             let h = builder.inst_results(call)[0];
             check_ctx_fault(builder, ctx_ptr, fault_block);
             Ok(Some((*dest, vec![h])))
@@ -611,9 +692,10 @@ fn lower_single_op(
         }
         Op::VecExtend { dest, source, other } => {
             let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
+            let shape_id = element_clone_id(builder, &func.kinds[other.0], clone_shapes)?;
             let call = builder.ins().call(
                 helpers.vec_extend,
-                &[ctx_ptr, regs[source.0][0], regs[other.0][0], m_flag],
+                &[ctx_ptr, regs[source.0][0], regs[other.0][0], m_flag, shape_id],
             );
             let h = builder.inst_results(call)[0];
             check_ctx_fault(builder, ctx_ptr, fault_block);
@@ -694,20 +776,16 @@ fn lower_single_op(
         }
         Op::MapPut { dest, source, key, value } => {
             let (k_shape, v_shape) = func.kinds[source.0].map_parts().map_err(|e| e.0)?;
-            let k_layout = ShapeLayout::of(k_shape).ok_or("unsupported map key")?;
+            let pk = lower_map_key(builder, k_shape, regs[key.0][0], true, ctx_ptr, fault_block, helpers);
             let v_layout = ShapeLayout::of(v_shape).ok_or("unsupported map val")?;
             let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
-            let call = if k_layout.slots.len() == 1 && v_layout.slots.len() == 1 {
-                let pk = pack_slot_to_i64(builder, regs[key.0][0], k_layout.slots[0]);
+            let call = if v_layout.slots.len() == 1 {
                 let pv = pack_slot_to_i64(builder, regs[value.0][0], v_layout.slots[0]);
                 builder
                     .ins()
                     .call(helpers.map_put1, &[ctx_ptr, regs[source.0][0], pk, pv, m_flag])
             } else {
-                for (i, (&kv, &kt)) in regs[key.0].iter().zip(k_layout.slots.iter()).enumerate() {
-                    let pk = pack_slot_to_i64(builder, kv, kt);
-                    builder.ins().store(MemFlags::trusted(), pk, ctx_ptr, OFF_MAP_KEY_TMP + (i as i32) * 8);
-                }
+                builder.ins().store(MemFlags::trusted(), pk, ctx_ptr, OFF_MAP_KEY_TMP);
                 for (i, (&vv, &vt)) in regs[value.0].iter().zip(v_layout.slots.iter()).enumerate() {
                     let pv = pack_slot_to_i64(builder, vv, vt);
                     builder.ins().store(MemFlags::trusted(), pv, ctx_ptr, OFF_VEC_TMP + (i as i32) * 8);
@@ -722,10 +800,9 @@ fn lower_single_op(
         }
         Op::MapGet { dest, source, key } => {
             let (k_shape, v_shape) = func.kinds[source.0].map_parts().map_err(|e| e.0)?;
-            let k_layout = ShapeLayout::of(k_shape).ok_or("unsupported map key")?;
+            let pk = lower_map_key(builder, k_shape, regs[key.0][0], false, ctx_ptr, fault_block, helpers);
             let v_layout = ShapeLayout::of(v_shape).ok_or("unsupported map val")?;
-            let opt_vals = if k_layout.slots.len() == 1 && v_layout.slots.len() == 1 {
-                let pk = pack_slot_to_i64(builder, regs[key.0][0], k_layout.slots[0]);
+            let opt_vals = if v_layout.slots.len() == 1 {
                 let call = builder
                     .ins()
                     .call(helpers.map_get1, &[ctx_ptr, regs[source.0][0], pk]);
@@ -734,10 +811,7 @@ fn lower_single_op(
                 let val = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_WIDE_TMP);
                 vec![tag, val]
             } else {
-                for (i, (&kv, &kt)) in regs[key.0].iter().zip(k_layout.slots.iter()).enumerate() {
-                    let pk = pack_slot_to_i64(builder, kv, kt);
-                    builder.ins().store(MemFlags::trusted(), pk, ctx_ptr, OFF_MAP_KEY_TMP + (i as i32) * 8);
-                }
+                builder.ins().store(MemFlags::trusted(), pk, ctx_ptr, OFF_MAP_KEY_TMP);
                 let call = builder
                     .ins()
                     .call(helpers.map_get_tmp, &[ctx_ptr, regs[source.0][0]]);
@@ -1456,5 +1530,19 @@ fn lower_wide_binary(
         Ok(vec![builder.ins().ireduce(types::I8, lo)])
     } else {
         Ok(vec![lo, hi])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scalar_variant_mask_falls_back_past_the_last_bit() {
+        let mut variants: Vec<_> = (0..64).map(|i| (i.to_string(), Some(ValueShape::HeapText))).collect();
+        variants[63].1 = None;
+        assert_eq!(scalar_variant_mask(&variants), Some(1u64 << 63));
+        variants.push(("64".into(), Some(ValueShape::U64)));
+        assert_eq!(scalar_variant_mask(&variants), None);
     }
 }

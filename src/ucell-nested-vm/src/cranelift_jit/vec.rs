@@ -6,6 +6,7 @@
 //! `max_memory_bytes`.
 
 use super::{JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY};
+use std::ops::Range;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -39,7 +40,6 @@ pub(super) fn sync_vec_header(ctx: &mut JitContext, idx: usize) {
         ptr: v.data.as_ptr(),
         len: v.len() as u64,
     };
-    ctx.vec_headers_ptr = ctx.vec_headers.as_ptr();
 }
 
 impl JitVec {
@@ -49,6 +49,30 @@ impl JitVec {
     pub(super) fn cap_elems(&self) -> usize {
         self.capacity
     }
+}
+
+/// Copy a range of flattened slots, detaching each owned element from the source.
+fn copy_elements(ctx: &mut JitContext, src: usize, range: Range<usize>, shape_id: u32) -> Option<Vec<u64>> {
+    let elem_slots = ctx.vecs[src].elem_slots;
+    let mut data = ctx.vecs[src].data[range].to_vec();
+    clone_children(ctx, &mut data, elem_slots, shape_id)?;
+    Some(data)
+}
+
+fn clone_children(ctx: &mut JitContext, data: &mut [u64], elem_slots: usize, shape_id: u32) -> Option<()> {
+    if shape_id != u32::MAX {
+        // The shape table belongs to the compiled program and outlives this invocation.
+        let Some(shape) = (unsafe { &*ctx.clone_plans }).get(shape_id as usize) else {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return None;
+        };
+        for element in data.chunks_exact_mut(elem_slots) {
+            if !super::deep_clone_slots(ctx, shape, element) {
+                return None;
+            }
+        }
+    }
+    Some(())
 }
 
 fn grown_capacity(capacity: usize, needed: usize, max_len: usize) -> Option<usize> {
@@ -147,27 +171,29 @@ pub(super) extern "C" fn jit_vec_push1(
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let idx = handle as usize;
-    let Some((len, max_len, cap)) = ctx.vecs.get(idx).map(|v| (v.data.len(), v.max_len, v.capacity)) else {
+    let Some(vector) = ctx.vecs.get_mut(idx) else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
-    let Some(new_logical_cap) = grown_capacity(cap, len + 1, max_len) else {
+    let len = vector.data.len();
+    let max_len = vector.max_len;
+    let Some(new_logical_cap) = grown_capacity(vector.capacity, len + 1, max_len) else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
     if moved != 0 {
-        let old_cap = ctx.vecs[idx].data.capacity();
-        ctx.vecs[idx].data.push(val);
-        ctx.vecs[idx].capacity = new_logical_cap;
-        let new_cap = ctx.vecs[idx].data.capacity();
+        let old_cap = vector.data.capacity();
+        vector.data.push(val);
+        vector.capacity = new_logical_cap;
+        let new_cap = vector.data.capacity();
+        ctx.vec_headers[idx] = VecHeader { ptr: vector.data.as_ptr(), len: (len + 1) as u64 };
         if new_cap > old_cap && !check_mem(ctx, (new_cap - old_cap).saturating_mul(8)) {
             return 0;
         }
-        sync_vec_header(ctx, idx);
         handle
     } else {
         let mut data = Vec::with_capacity(len + 1);
-        data.extend_from_slice(&ctx.vecs[idx].data);
+        data.extend_from_slice(&vector.data);
         data.push(val);
         if !check_mem(ctx, data.capacity().saturating_mul(8)) {
             return 0;
@@ -448,6 +474,7 @@ pub(super) extern "C" fn jit_vec_slice(
     start_signed: u8,
     end_raw: u64,
     end_signed: u8,
+    shape_id: u32,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let (Some(start), Some(end)) = (
@@ -466,7 +493,9 @@ pub(super) extern "C" fn jit_vec_slice(
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     }
-    let data = ctx.vecs[handle as usize].data[start * elem_slots..end * elem_slots].to_vec();
+    let Some(data) = copy_elements(ctx, handle as usize, start * elem_slots..end * elem_slots, shape_id) else {
+        return 0;
+    };
     if !check_mem(ctx, data.capacity().saturating_mul(8)) {
         return 0;
     }
@@ -477,6 +506,7 @@ pub(super) extern "C" fn jit_vec_from(
     ctx: *mut JitContext,
     handle: u64,
     max_len: u64,
+    shape_id: u32,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let Some(src) = ctx.vecs.get(handle as usize) else {
@@ -484,12 +514,14 @@ pub(super) extern "C" fn jit_vec_from(
         return 0;
     };
     let elem_slots = src.elem_slots;
-    let data = src.data.clone();
-    let count = data.len() / elem_slots;
+    let count = src.len();
     if count > max_len as usize {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     }
+    let Some(data) = copy_elements(ctx, handle as usize, 0..count * elem_slots, shape_id) else {
+        return 0;
+    };
     if !check_mem(ctx, data.capacity().saturating_mul(8)) {
         return 0;
     }
@@ -565,6 +597,7 @@ pub(super) extern "C" fn jit_vec_extend(
     handle: u64,
     other: u64,
     moved: u8,
+    shape_id: u32,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let (idx, oidx) = (handle as usize, other as usize);
@@ -583,8 +616,10 @@ pub(super) extern "C" fn jit_vec_extend(
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
-    let extra = ctx.vecs[oidx].data.clone();
     if moved != 0 {
+        let Some(extra) = copy_elements(ctx, oidx, 0..olen * slots, shape_id) else {
+            return 0;
+        };
         let old_cap = ctx.vecs[idx].data.capacity();
         ctx.vecs[idx].data.extend_from_slice(&extra);
         ctx.vecs[idx].capacity = new_logical_cap;
@@ -597,8 +632,11 @@ pub(super) extern "C" fn jit_vec_extend(
     } else {
         let mut data = Vec::with_capacity(total.saturating_mul(slots));
         data.extend_from_slice(&ctx.vecs[idx].data);
-        data.extend_from_slice(&extra);
+        data.extend_from_slice(&ctx.vecs[oidx].data);
         if !check_mem(ctx, data.capacity().saturating_mul(8)) {
+            return 0;
+        }
+        if clone_children(ctx, &mut data, slots, shape_id).is_none() {
             return 0;
         }
         push_vec(ctx, JitVec { elem_slots: slots, max_len, capacity: new_logical_cap, data })

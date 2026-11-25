@@ -30,6 +30,54 @@ fn assert_matches_mir(program: &Program, entry: &str, args: &[Value]) {
 }
 
 #[test]
+fn codecs_match_mir_for_valid_inputs_errors_and_limits() {
+    let program = build_program(r#"
+        fn encode(s: String) -> Binary { return std::text::encode_utf8(s); }
+        fn decode(b: Binary) -> Result<String,String> { return std::text::decode_utf8(b); }
+        fn hex(b: Binary) -> String { return std::binary::hex_encode(b); }
+        fn unhex(s: String) -> Result<Binary,String> { return std::binary::hex_decode(s); }
+        fn parse(s: String) -> Result<Json,String> { return std::json::parse(s); }
+    "#);
+    for (name, arg) in [
+        ("encode", Value::Text("中文🌍".into())),
+        ("decode", Value::Bytes("中文🌍".as_bytes().to_vec())),
+        ("decode", Value::Bytes(vec![0xff])),
+        ("hex", Value::Bytes(vec![0, 0xab, 0xff])),
+        ("unhex", Value::Text("00aBff".into())),
+        ("unhex", Value::Text("fg".into())),
+        ("parse", Value::Text(r#"{"list":[1,true]}"#.into())),
+        ("parse", Value::Text("{".into())),
+    ] {
+        assert_matches_mir(&program, name, &[arg]);
+    }
+    for text in ["+a", "00+a"] {
+        for engine in [Engine::Mir, Engine::CraneliftJit] {
+            let out = program.run_with_engine("unhex", &[Value::Text(text.into())], Options::default(), engine);
+            assert_eq!(out.error, None);
+            assert_eq!(out.reply, Some(Value::Err(Box::new(Value::Text("invalid hex".into())))));
+            if engine == Engine::CraneliftJit { assert_eq!(out.stats.backend, "cranelift-jit"); }
+        }
+    }
+    let input = [Value::Bytes(vec![42; 1024])];
+    for (options, expected) in [
+        (Options { fuel: 128, ..Options::default() }, Error::FuelExceeded),
+        (Options { max_memory_bytes: 8192, ..Options::default() }, Error::MemoryExceeded),
+    ] {
+        for engine in [Engine::Mir, Engine::CraneliftJit] {
+            let out = program.run_with_engine("hex", &input, options.clone(), engine);
+            assert_eq!(out.error.as_ref(), Some(&expected));
+        }
+    }
+    // Hex encoding returns String directly, so exceeding its limit is a VM error.
+    let oversized = [Value::Bytes(vec![0; ucellc_mir::codecs::MAX_BYTES / 2 + 1])];
+    for engine in [Engine::Mir, Engine::CraneliftJit] {
+        let options = Options { fuel: 10_000_000, max_memory_bytes: 64 << 20, ..Options::default() };
+        let out = program.run_with_engine("hex", &oversized, options, engine);
+        assert_eq!(out.error, Some(Error::InvalidValue("hex output exceeds 512KiB".into())));
+    }
+}
+
+#[test]
 fn loops_recursion_and_mutual_recursion_match_mir() {
     let program = build_program(
         r#"
@@ -1107,6 +1155,138 @@ fn composite_and_nested_clone_isolation_matches_mir() {
     assert_matches_mir(&program, "term_map_clone_isolation", &[]);
     assert_matches_mir(&program, "nested_vec_clone_isolation", &[]);
     assert_matches_mir(&program, "heap_unpack_isolation", &[]);
+}
+
+#[test]
+fn extending_and_slicing_vectors_copy_nested_values() {
+    let program = build_program(r#"
+        snapshots(): {u64, u64, u64} ->
+            item: Vec<u64> = vec_new(),
+            vec_push(item, 1),
+            original: Vec<Vec<u64>> = vec_new(),
+            vec_push(original, item),
+            extended: Vec<Vec<u64>> = vec_new(),
+            vec_extend(extended, original),
+            sliced = original[0..1],
+            from_extend = vec_remove(extended, 0),
+            vec_push(from_extend, 2),
+            from_slice = vec_remove(sliced, 0),
+            vec_push(from_slice, 3),
+            {len(original[0]), len(from_extend), len(from_slice)}.
+    "#);
+    assert_matches_mir(&program, "snapshots", &[]);
+}
+
+#[test]
+fn nested_map_entry_arguments_round_trip() {
+    let program = build_program(r#"
+        echo(m: Map<u64, Map<u64, u64>>): Map<u64, Map<u64, u64>> -> m.
+        echo_pair(m: Map<u64, {u64, Map<u64,u64>}>): Map<u64, {u64, Map<u64,u64>}> -> m.
+    "#);
+    let inner = Value::Map(vec![(Value::U64(7), Value::U64(42))].into());
+    for (name, value) in [("echo", inner.clone()), ("echo_pair", Value::Record(vec![Value::U64(9), inner]))] {
+        let outer = Value::Map(vec![(Value::U64(3), value.clone()), (Value::U64(5), value)].into());
+        assert_matches_mir(&program, name, &[outer]);
+    }
+}
+
+#[test]
+fn string_map_keys_use_content_across_arguments_updates_and_clones() {
+    let program = build_program(r#"
+        edit(m: Map<String,{u64,u64}>, suffix: String): Map<String,{u64,u64}> ->
+            copied = clone(m),
+            dynamic = str_concat("po", suffix),
+            old = map_get(copied, dynamic) ?? {0,0},
+            {a,b} = old,
+            map_put(copied, "port", {a + 1,b + 1}),
+            _ = map_remove(copied, dynamic),
+            map_put(copied, dynamic, {a,b}),
+            copied.
+        lookup(): u64 ->
+            m: Map<String,u64> = #{"ab" => 42},
+            map_get(m,str_concat("a","b")) ?? 0.
+    "#);
+    let pair = Value::Record(vec![Value::U64(1), Value::U64(2)]);
+    let map = Value::Map(vec![(Value::Text("port".into()), pair.clone()), (Value::Text("other".into()), pair)].into());
+    assert_matches_mir(&program, "edit", &[map, Value::Text("rt".into())]);
+    assert_matches_mir(&program, "lookup", &[]);
+}
+
+#[test]
+fn interned_keys_survive_table_growth_and_round_trip_in_both_map_layouts() {
+    let p = build_program(r#"
+        echo(note:String, a:Map<String,String>, b:Map<String,{u64,String}>):
+            {String,Map<String,String>,Map<String,{u64,String}>} -> {note,a,b}.
+    "#);
+    let mut scalar = Vec::new();
+    let mut wide = Vec::new();
+    for i in 0..256u64 {
+        let key = Value::Text(format!("shared-key-{i}"));
+        let value = Value::Text(format!("ordinary-value-{i}"));
+        scalar.push((key.clone(), value.clone()));
+        wide.push((key, Value::Record(vec![Value::U64(i), value])));
+    }
+    wide.reverse();
+    let args = [Value::Text("ordinary text handle zero".into()), Value::Map(scalar.into()), Value::Map(wide.into())];
+    let out = p.run_with_engine("echo", &args, Options::default(), Engine::CraneliftJit);
+    assert_eq!(out.stats.backend, "cranelift-jit");
+    assert_eq!(out.error, None);
+    assert_eq!(out.reply, Some(Value::Record(args.to_vec())));
+}
+
+#[test]
+fn inserting_a_string_key_obeys_the_jit_memory_budget() {
+    let p = build_program(r#"
+        count(key:String): u64 -> m:Map<String,u64>=map_new(), map_put(m,key,1), len(m).
+    "#);
+    let args = [Value::Text("k".repeat(4096))];
+    let run = |options| p.run_with_engine("count", &args, options, Engine::CraneliftJit);
+    let measured = run(Options::default());
+    assert_eq!(measured.reply, Some(Value::U64(1)));
+    let limit = measured.stats.peak_memory_bytes;
+    let at_limit = run(Options { max_memory_bytes: limit, ..Options::default() });
+    assert_eq!(at_limit.stats.backend, "cranelift-jit");
+    assert_eq!(at_limit.reply, Some(Value::U64(1)));
+    let below = run(Options { max_memory_bytes: limit - 1, ..Options::default() });
+    assert_eq!(below.stats.backend, "cranelift-jit");
+    assert_eq!(below.error, Some(Error::MemoryExceeded));
+}
+
+#[test]
+fn enum_clone_handles_low_high_managed_and_absent_tags() {
+    let variants = (0..64).map(|i| if i == 33 { format!("V{i}(String)") }
+        else { format!("V{i}(u64)") }).collect::<Vec<_>>().join(",");
+    let p = build_program(&format!("enum Item {{ {variants} }}
+        fn copy(x:Item)->Item {{ return clone(x); }}
+        fn read(m:Map<u64,Item>,k:u64)->Option<Item> {{ return map_get(m,k); }}"));
+    for tag in [0, 1, 33, 63] {
+        let payload = if tag == 33 { Value::Text("active".into()) } else { Value::U64(7) };
+        let item = Value::Variant { tag, payload: Some(Box::new(payload)) };
+        assert_matches_mir(&p, "copy", std::slice::from_ref(&item));
+        let map = Value::Map(vec![(Value::U64(1), item)].into());
+        for key in [0,1] {
+            assert_matches_mir(&p, "read", &[map.clone(), Value::U64(key)]);
+        }
+    }
+}
+
+#[test]
+fn cached_string_key_tracks_moved_concats_and_later_insertions() {
+    let p = build_program(r#"
+        update(key: String): {u64,u64,u64,u64} ->
+            m: Map<String,u64> = #{"a" => 11, "ab" => 22},
+            first = map_get(m,key) ?? 0,
+            key = str_concat(key, "b"),
+            second = map_get(m,key) ?? 0,
+            key = str_concat(key, "c"),
+            missing = map_get(m,key) ?? 0,
+            map_put(m,"abc",33),
+            {first,second,missing,map_get(m,key) ?? 0}.
+    "#);
+    let args = [Value::Text("a".into())];
+    assert_matches_mir(&p, "update", &args);
+    let result = p.run_with_engine("update", &args, Options::default(), Engine::CraneliftJit);
+    assert_eq!(result.reply, Some(Value::Record([11,22,0,33].map(Value::U64).into())));
 }
 
 #[test]

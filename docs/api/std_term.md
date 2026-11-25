@@ -146,6 +146,22 @@ tuple_push(term: Term, item: Term): Result<Term, String>
 
 向 `Term::Tuple` 末尾追加一个动态值。
 
+### `std_term:at/2`
+
+```cer
+at(term: Term, index: u64): Result<Option<Term>, String>
+```
+
+按零基下标读取列表或元组，越界返回 Ok(None)，传入其他类型返回 Err。
+
+### `std_term:size/1`
+
+```cer
+size(term: Term): Option<u64>
+```
+
+返回列表、元组或 Map 的元素数，标量返回 None。
+
 ### `std_term:put/3`
 
 ```cer

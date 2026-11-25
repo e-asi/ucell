@@ -8,13 +8,13 @@
 //! - Exact call depth tracking (`depth`, `max_depth`, `peak_depth`).
 //! - Checked integer arithmetic (overflow, div-by-zero, shift >= 64) and
 //!   checked sum extraction (`Fault::WrongVariant`) without UB or traps.
-//! - Zero external toolchain (`clang`) dependency and clean per-`Program`
-//!   lifetime (native code memory is freed when `Program` drops).
+//! - In-process compilation without an external toolchain. Cached entries and
+//!   their module owners live with the prepared program.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::mem::{offset_of, size_of};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use cranelift_codegen::ir::types;
@@ -30,6 +30,8 @@ use crate::Fault;
 
 #[path = "cranelift_jit/binary.rs"]
 mod binary;
+#[path = "cranelift_jit/codecs.rs"]
+mod codecs;
 #[path = "cranelift_jit/heap_cells.rs"]
 mod heap_cells;
 #[path = "cranelift_jit/lower.rs"]
@@ -64,6 +66,7 @@ pub(super) const FAULT_DEADLINE: u32 = 7;
 pub(super) const FAULT_MEMORY: u32 = 8;
 pub(super) const FAULT_INVALID_VALUE: u32 = 9;
 pub(super) const FAULT_OUTPUT: u32 = 10;
+const FAULT_CODEC: u32 = 11;
 
 pub(super) fn print_builtin_kind(name: &str) -> Option<u8> {
     match name {
@@ -102,12 +105,17 @@ pub(super) struct JitContext {
     pub(in crate::cranelift_jit) maps: Vec<map::JitMap>,
     pub(in crate::cranelift_jit) heap_cells: Vec<heap_cells::HeapCell>,
     pub const_texts: *const Vec<String>,
-    pub clone_shapes: *const Vec<ValueShape>,
+    clone_plans: *const Vec<ClonePlan>,
     pub texts: Vec<String>,
+    // Append-only: maps and the lookup cache hold indices into this invocation's immutable keys.
+    map_strings: indexmap::IndexSet<Box<str>>,
+    string_key_cache: [Option<(u64, u64)>; map::KEY_CACHE_SIZE],
     pub output: Vec<u8>,
     pub max_output_bytes: usize,
     pub heap_bytes: usize,
     pub max_memory_bytes: usize,
+    codec_error: Option<String>,
+    peak_heap_bytes: usize,
 }
 
 pub(super) const OFF_SLICE_FUEL: i32 = offset_of!(JitContext, slice_fuel) as i32;
@@ -374,9 +382,6 @@ fn collect_slots(shape: &ValueShape, out: &mut Vec<types::Type>) -> Option<()> {
         }
         ValueShape::Map(_) => {
             let (k, v) = shape.map_parts().ok()?;
-            if !supports_equal_no_float(k) {
-                return None;
-            }
             ShapeLayout::of(k)?;
             ShapeLayout::of(v)?;
             out.push(types::I64);
@@ -619,12 +624,64 @@ pub(super) fn intern_clone_shape(shapes: &mut Vec<ValueShape>, shape: &ValueShap
     id
 }
 
-fn deep_clone_slots(ctx: &mut JitContext, shape: &ValueShape, slots: &mut [u64]) -> bool {
-    if !needs_deep_clone(shape) {
-        return true;
+struct ClonePlan {
+    width: usize,
+    action: CloneAction,
+}
+
+enum CloneAction {
+    Copy,
+    Binary,
+    Text,
+    Sequence(Box<ClonePlan>),
+    Map(Box<ClonePlan>),
+    Fields(Vec<(usize, ClonePlan)>),
+    Variants(Vec<Option<ClonePlan>>),
+}
+
+impl ClonePlan {
+    fn new(shape: &ValueShape) -> Option<Self> {
+        let width = ShapeLayout::of(shape)?.slots.len();
+        let action = if !needs_deep_clone(shape) {
+            CloneAction::Copy
+        } else {
+            match shape {
+                ValueShape::Binary => CloneAction::Binary,
+                ValueShape::Text | ValueShape::HeapText => CloneAction::Text,
+                ValueShape::Vector(el) | ValueShape::Array(el, _) | ValueShape::Slice(el) =>
+                    CloneAction::Sequence(Box::new(Self::new(el)?)),
+                ValueShape::Map(_) => CloneAction::Map(Box::new(Self::new(shape.map_parts().ok()?.1)?)),
+                ValueShape::Struct { fields, .. } => {
+                    let mut managed = Vec::new();
+                    let mut offset = 0;
+                    for (_, field) in fields {
+                        let plan = Self::new(field)?;
+                        let next = offset + plan.width;
+                        if !matches!(plan.action, CloneAction::Copy) { managed.push((offset, plan)); }
+                        offset = next;
+                    }
+                    CloneAction::Fields(managed)
+                }
+                ValueShape::Option(inner) => CloneAction::Variants(vec![None, Some(Self::new(inner)?)]),
+                ValueShape::Result(ok, err) => CloneAction::Variants(vec![Some(Self::new(ok)?), Some(Self::new(err)?)]),
+                ValueShape::Enum { variants, .. } => {
+                    let mut plans = Vec::with_capacity(variants.len());
+                    for (_, payload) in variants {
+                        plans.push(match payload { Some(p) => Some(Self::new(p)?), None => None });
+                    }
+                    CloneAction::Variants(plans)
+                }
+                _ => return None,
+            }
+        };
+        Some(Self { width, action })
     }
-    match shape {
-        ValueShape::Binary => {
+}
+
+fn deep_clone_slots(ctx: &mut JitContext, plan: &ClonePlan, slots: &mut [u64]) -> bool {
+    match &plan.action {
+        CloneAction::Copy => true,
+        CloneAction::Binary => {
             let new_h = binary::jit_binary_clone(ctx as *mut JitContext, slots[0]);
             if ctx.fault != FAULT_NONE {
                 return false;
@@ -632,7 +689,7 @@ fn deep_clone_slots(ctx: &mut JitContext, shape: &ValueShape, slots: &mut [u64])
             slots[0] = new_h;
             true
         }
-        ValueShape::Text | ValueShape::HeapText => {
+        CloneAction::Text => {
             let new_h = text::jit_text_clone(ctx as *mut JitContext, slots[0]);
             if ctx.fault != FAULT_NONE {
                 return false;
@@ -640,12 +697,12 @@ fn deep_clone_slots(ctx: &mut JitContext, shape: &ValueShape, slots: &mut [u64])
             slots[0] = new_h;
             true
         }
-        ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
+        CloneAction::Sequence(elem) => {
             let new_h = vec::jit_vec_clone(ctx as *mut JitContext, slots[0]);
             if ctx.fault != FAULT_NONE {
                 return false;
             }
-            if needs_deep_clone(elem) {
+            if !matches!(elem.action, CloneAction::Copy) {
                 let idx = new_h as usize;
                 let elem_slots = ctx.vecs[idx].elem_slots;
                 let mut data = std::mem::take(&mut ctx.vecs[idx].data);
@@ -664,14 +721,9 @@ fn deep_clone_slots(ctx: &mut JitContext, shape: &ValueShape, slots: &mut [u64])
             slots[0] = new_h;
             true
         }
-        ValueShape::Map(_) => {
-            let Ok((k_shape, v_shape)) = shape.map_parts() else {
-                ctx.fault = FAULT_INVALID_VALUE;
-                return false;
-            };
-            let k_needs = needs_deep_clone(k_shape);
-            let v_needs = needs_deep_clone(v_shape);
-            if !k_needs && !v_needs {
+        CloneAction::Map(v_shape) => {
+            // Legal keys are scalars or immutable interned strings.
+            if matches!(v_shape.action, CloneAction::Copy) {
                 let new_h = map::jit_map_clone(ctx as *mut JitContext, slots[0]);
                 if ctx.fault != FAULT_NONE {
                     return false;
@@ -687,30 +739,22 @@ fn deep_clone_slots(ctx: &mut JitContext, shape: &ValueShape, slots: &mut [u64])
                 map::JitMap::Scalar { max_len, entries } => {
                     let mut out = map::OrderedTable::with_capacity(entries.len());
                     for &(k, v) in entries.iter() {
-                        let mut ks = [k];
                         let mut vs = [v];
-                        if k_needs && !deep_clone_slots(ctx, k_shape, &mut ks) {
+                        if !deep_clone_slots(ctx, v_shape, &mut vs) {
                             return false;
                         }
-                        if v_needs && !deep_clone_slots(ctx, v_shape, &mut vs) {
-                            return false;
-                        }
-                        out.insert(ks[0], vs[0]);
+                        out.insert(k, vs[0]);
                     }
                     map::JitMap::Scalar { max_len, entries: out }
                 }
                 map::JitMap::Multi { key_slots, val_slots, max_len, entries } => {
                     let mut out = map::OrderedTable::with_capacity(entries.len());
                     for (k, v) in entries.iter() {
-                        let mut ks = k.clone();
                         let mut vs = v.clone();
-                        if k_needs && !deep_clone_slots(ctx, k_shape, &mut ks) {
+                        if !deep_clone_slots(ctx, v_shape, &mut vs) {
                             return false;
                         }
-                        if v_needs && !deep_clone_slots(ctx, v_shape, &mut vs) {
-                            return false;
-                        }
-                        out.insert(ks, vs);
+                        out.insert(k.clone(), vs);
                     }
                     map::JitMap::Multi { key_slots, val_slots, max_len, entries: out }
                 }
@@ -723,69 +767,22 @@ fn deep_clone_slots(ctx: &mut JitContext, shape: &ValueShape, slots: &mut [u64])
             slots[0] = new_h;
             true
         }
-        ValueShape::Struct { name, fields } => {
-            if is_carrier_name(name) {
-                return true;
-            }
-            let mut cursor = 0usize;
-            for (_, fs) in fields {
-                let Some(fl) = ShapeLayout::of(fs) else {
-                    ctx.fault = FAULT_INVALID_VALUE;
-                    return false;
-                };
-                let n = fl.slots.len();
-                if needs_deep_clone(fs) && !deep_clone_slots(ctx, fs, &mut slots[cursor..cursor + n]) {
-                    return false;
-                }
-                cursor += n;
-            }
-            true
-        }
-        ValueShape::Option(inner) => {
-            if slots[0] != 0 && needs_deep_clone(inner) {
-                let Some(il) = ShapeLayout::of(inner) else {
-                    ctx.fault = FAULT_INVALID_VALUE;
-                    return false;
-                };
-                return deep_clone_slots(ctx, inner, &mut slots[1..1 + il.slots.len()]);
-            }
-            true
-        }
-        ValueShape::Result(ok, err) => {
-            let payload_shape = if slots[0] == 0 { ok } else { err };
-            if needs_deep_clone(payload_shape) {
-                let Some(pl) = ShapeLayout::of(payload_shape) else {
-                    ctx.fault = FAULT_INVALID_VALUE;
-                    return false;
-                };
-                return deep_clone_slots(ctx, payload_shape, &mut slots[1..1 + pl.slots.len()]);
-            }
-            true
-        }
-        ValueShape::Enum { variants, .. } => {
-            let tag = slots[0] as usize;
-            let Some((_, payload)) = variants.get(tag) else {
+        CloneAction::Fields(fields) => fields.iter().all(|(offset, child)| {
+            deep_clone_slots(ctx, child, &mut slots[*offset..*offset + child.width])
+        }),
+        CloneAction::Variants(variants) => {
+            let Some(payload) = variants.get(slots[0] as usize) else {
                 ctx.fault = FAULT_INVALID_VALUE;
                 return false;
             };
-            if let Some(ps) = payload {
-                if needs_deep_clone(ps) {
-                    let Some(pl) = ShapeLayout::of(ps) else {
-                        ctx.fault = FAULT_INVALID_VALUE;
-                        return false;
-                    };
-                    return deep_clone_slots(ctx, ps, &mut slots[1..1 + pl.slots.len()]);
-                }
-            }
-            true
+            payload.as_ref().is_none_or(|child| deep_clone_slots(ctx, child, &mut slots[1..1 + child.width]))
         }
-        _ => true,
     }
 }
 
 pub(super) extern "C" fn jit_deep_clone(ctx: *mut JitContext, shape_id: u32) {
     let ctx = unsafe { &mut *ctx };
-    let shapes_ptr = ctx.clone_shapes;
+    let shapes_ptr = ctx.clone_plans;
     if shapes_ptr.is_null() {
         ctx.fault = FAULT_INVALID_VALUE;
         return;
@@ -794,11 +791,7 @@ pub(super) extern "C" fn jit_deep_clone(ctx: *mut JitContext, shape_id: u32) {
         ctx.fault = FAULT_INVALID_VALUE;
         return;
     };
-    let Some(layout) = ShapeLayout::of(shape) else {
-        ctx.fault = FAULT_INVALID_VALUE;
-        return;
-    };
-    let n = layout.slots.len();
+    let n = shape.width;
     let mut tmp = ctx.vec_tmp;
     if deep_clone_slots(ctx, shape, &mut tmp[..n]) {
         ctx.vec_tmp[..n].copy_from_slice(&tmp[..n]);
@@ -839,7 +832,7 @@ fn is_unhandled_intrinsic(name: &str) -> bool {
 }
 
 /// Check whether a single function's own types and instructions are Tier-1
-/// eligible (ignoring callee eligibility, which is resolved by fixpoint).
+/// eligible, and return the ordinary callees to visit from this function.
 fn function_locally_eligible(func: &Function) -> Option<Vec<String>> {
     if func.recoverable
         || !func.captures.is_empty()
@@ -1091,6 +1084,9 @@ fn check_block(func: &Function, block: &BasicBlock, callees: &mut Vec<String>) -
                 }
             }
             Op::Call { name, .. } => {
+                if codecs::id(name).is_some() {
+                    continue;
+                }
                 if is_unhandled_intrinsic(name) {
                     return None;
                 }
@@ -1180,12 +1176,25 @@ struct EntryInfo {
     frame_bytes: usize,
 }
 
-/// Compiled native code owned by a `Program`. Dropped cleanly with `Program`.
+// Trampolines never escape their module. Request explicit cleanup even on a
+// partial build. Cranelift 0.116 lacks Windows page deallocation in PtrLen.
+struct CodeMemory(Option<JITModule>);
+
+impl Drop for CodeMemory {
+    fn drop(&mut self) {
+        if let Some(module) = self.0.take() {
+            // Only CompiledProgram::run can call a trampoline, with a live borrow.
+            unsafe { module.free_memory() }
+        }
+    }
+}
+
+/// Native code for a reachable group of functions.
 pub(crate) struct CompiledProgram {
-    _module: JITModule,
+    _module: CodeMemory,
     entries: HashMap<String, EntryInfo>,
     const_texts: Vec<String>,
-    clone_shapes: Vec<ValueShape>,
+    clone_plans: Vec<ClonePlan>,
 }
 
 // Safety: After `finalize_definitions()`, the executable pages in `JITModule`
@@ -1193,35 +1202,52 @@ pub(crate) struct CompiledProgram {
 unsafe impl Send for CompiledProgram {}
 unsafe impl Sync for CompiledProgram {}
 
-impl CompiledProgram {
-    /// Compile every Tier-1-eligible function (closed call graph) in `functions`.
-    pub(crate) fn compile(functions: &[&Function]) -> Result<Self, String> {
-        let mut local_callees: HashMap<&str, Vec<String>> = HashMap::new();
-        let mut by_name: HashMap<&str, &Function> = HashMap::new();
-        for &f in functions {
-            by_name.insert(f.name.as_str(), f);
-            if let Some(callees) = function_locally_eligible(f) {
-                local_callees.insert(f.name.as_str(), callees);
-            }
-        }
+/// Each published entry shares the module and its constant/clone tables with
+/// its callees. Only a cold cache miss takes the compiler lock.
+pub(crate) struct EntryCache {
+    entries: Vec<OnceLock<Option<Arc<CompiledProgram>>>>,
+    compiler: Mutex<()>,
+}
 
-        // Fixpoint: keep only functions whose callees are all eligible.
-        let mut eligible: HashSet<&str> = local_callees.keys().copied().collect();
-        loop {
-            let to_remove: Vec<&str> = eligible
-                .iter()
-                .copied()
-                .filter(|&name| {
-                    !local_callees[name]
-                        .iter()
-                        .all(|callee| eligible.contains(callee.as_str()))
-                })
-                .collect();
-            if to_remove.is_empty() {
-                break;
+impl EntryCache {
+    pub(crate) fn new(count: usize) -> Self {
+        Self { entries: (0..count).map(|_| OnceLock::new()).collect(), compiler: Mutex::new(()) }
+    }
+
+    pub(crate) fn is_compiled(&self) -> bool {
+        self.entries.iter().any(|slot| slot.get().is_some_and(Option::is_some))
+    }
+
+    pub(crate) fn get<'a>(
+        &self, entry: &str, lookup: impl Fn(&str) -> Option<(usize, &'a Function)>,
+    ) -> Option<&CompiledProgram> {
+        let (id, root) = lookup(entry)?;
+        let slot = &self.entries[id];
+        if let Some(cached) = slot.get() { return cached.as_deref(); }
+        let _guard = self.compiler.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.get().is_none() {
+            if let Ok(program) = CompiledProgram::compile(root, |name| lookup(name).map(|(_, f)| f)) {
+                let program = Arc::new(program);
+                for name in program.entries.keys() {
+                    let (callee, _) = lookup(name).expect("compiled function in verified program");
+                    let _ = self.entries[callee].set(Some(Arc::clone(&program)));
+                }
             }
-            for name in to_remove {
-                eligible.remove(name);
+            if slot.get().is_none() { let _ = slot.set(None); }
+        }
+        slot.get()?.as_deref()
+    }
+}
+
+impl CompiledProgram {
+    fn compile<'a>(root: &'a Function, lookup: impl Fn(&str) -> Option<&'a Function>) -> Result<Self, String> {
+        let mut by_name = HashMap::new();
+        let mut pending = vec![root];
+        while let Some(func) = pending.pop() {
+            if by_name.insert(func.name.as_str(), func).is_some() { continue; }
+            let callees = function_locally_eligible(func).ok_or_else(|| format!("unsupported JIT function {}", func.name))?;
+            for name in callees {
+                pending.push(lookup(&name).ok_or_else(|| format!("missing callee {name}"))?);
             }
         }
 
@@ -1237,6 +1263,7 @@ impl CompiledProgram {
 
         let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
         builder.symbol("ucell_jit_safepoint", jit_safepoint as *const u8);
+        builder.symbol("ucell_jit_codec", codecs::jit_codec as *const u8);
         builder.symbol("ucell_jit_frem_f32", jit_frem_f32 as *const u8);
         builder.symbol("ucell_jit_frem_f64", jit_frem_f64 as *const u8);
         builder.symbol("ucell_jit_print", jit_print as *const u8);
@@ -1273,6 +1300,7 @@ impl CompiledProgram {
         builder.symbol("ucell_jit_vec_pop", vec::jit_vec_pop as *const u8);
         builder.symbol("ucell_jit_vec_remove", vec::jit_vec_remove as *const u8);
         builder.symbol("ucell_jit_map_new", map::jit_map_new as *const u8);
+        builder.symbol("ucell_jit_map_string_key", map::jit_map_string_key as *const u8);
         builder.symbol("ucell_jit_map_clone", map::jit_map_clone as *const u8);
         builder.symbol("ucell_jit_map_len", map::jit_map_len as *const u8);
         builder.symbol("ucell_jit_map_put1", map::jit_map_put1 as *const u8);
@@ -1293,29 +1321,21 @@ impl CompiledProgram {
         builder.symbol("ucell_jit_heap_pack", heap_cells::jit_heap_pack as *const u8);
         builder.symbol("ucell_jit_heap_unpack", heap_cells::jit_heap_unpack as *const u8);
         builder.symbol("ucell_jit_deep_clone", jit_deep_clone as *const u8);
-        let mut module = JITModule::new(builder);
-
-        if eligible.is_empty() {
-            return Ok(Self {
-                _module: module,
-                entries: HashMap::new(),
-                const_texts: Vec::new(),
-                clone_shapes: Vec::new(),
-            });
-        }
+        let mut memory = CodeMemory(Some(JITModule::new(builder)));
+        let module = memory.0.as_mut().unwrap();
 
         let ptr_ty = module.target_config().pointer_type();
-        let helpers = lower::RuntimeHelperIds::declare(&mut module, ptr_ty)?;
+        let helpers = lower::RuntimeHelperIds::declare(module, ptr_ty)?;
 
         // Sort eligible function names for deterministic compilation.
-        let mut names: Vec<&str> = eligible.into_iter().collect();
+        let mut names: Vec<&str> = by_name.keys().copied().collect();
         names.sort_unstable();
 
         // 1. Declare all internal functions first (for recursion & mutual recursion).
         let mut internal_ids: HashMap<String, FuncId> = HashMap::with_capacity(names.len());
         for &name in &names {
             let func = by_name[name];
-            let sig = lower::internal_signature(&module, func)?;
+            let sig = lower::internal_signature(module, func)?;
             let id = module
                 .declare_function(&format!("__ucell_jit_fn_{name}"), Linkage::Local, &sig)
                 .map_err(|e| format!("declare {name}: {e}"))?;
@@ -1331,7 +1351,7 @@ impl CompiledProgram {
             let func = by_name[name];
             let id = internal_ids[name];
             lower::compile_function(
-                &mut module,
+                module,
                 &mut ctx,
                 func,
                 id,
@@ -1340,7 +1360,7 @@ impl CompiledProgram {
                 &mut const_texts,
                 &mut clone_shapes,
             )?;
-            let tramp_id = lower::compile_trampoline(&mut module, &mut ctx, func, id)?;
+            let tramp_id = lower::compile_trampoline(module, &mut ctx, func, id)?;
             trampoline_ids.push((name.to_string(), tramp_id, func));
         }
 
@@ -1372,10 +1392,10 @@ impl CompiledProgram {
         }
 
         Ok(Self {
-            _module: module,
+            _module: memory,
             entries,
             const_texts,
-            clone_shapes,
+            clone_plans: clone_shapes.iter().map(ClonePlan::new).collect::<Option<_>>().ok_or("unsupported clone layout")?,
         })
     }
 
@@ -1477,18 +1497,24 @@ impl CompiledProgram {
             maps: Vec::new(),
             heap_cells: Vec::new(),
             const_texts: &self.const_texts as *const Vec<String>,
-            clone_shapes: &self.clone_shapes as *const Vec<ValueShape>,
+            clone_plans: &self.clone_plans,
             texts: Vec::new(),
+            map_strings: indexmap::IndexSet::new(),
+            string_key_cache: [None; map::KEY_CACHE_SIZE],
             output: Vec::new(),
             max_output_bytes: options.max_output_bytes,
             heap_bytes: 0,
-            max_memory_bytes: options.max_memory_bytes,
+            max_memory_bytes: options.max_memory_bytes - info.frame_bytes,
+            codec_error: None,
+            peak_heap_bytes: 0,
         };
         let mut encoded = Vec::with_capacity(MAX_ABI_SLOTS);
         for (shape, val) in info.param_shapes.iter().zip(parameters.iter()) {
+            // Invalid host values need the same diagnostics as interpreted entry calls.
+            shape.validate_value(val).ok()?;
             encode_entry_value(&mut ctx, shape, val, &mut encoded)?;
         }
-        if encoded.len() > MAX_ABI_SLOTS {
+        if encoded.len() > MAX_ABI_SLOTS || ctx.heap_bytes > ctx.max_memory_bytes {
             return None;
         }
         ctx.arg_slots[..encoded.len()].copy_from_slice(&encoded);
@@ -1502,7 +1528,7 @@ impl CompiledProgram {
         let peak_memory_bytes = info
             .frame_bytes
             .saturating_mul((actual_peak_depth as usize).max(1))
-            .saturating_add(ctx.heap_bytes);
+            .saturating_add(ctx.peak_heap_bytes.max(ctx.heap_bytes));
         let stats = Stats {
             fuel_used: ctx.fuel_used,
             steps: ctx.fuel_used,
@@ -1530,6 +1556,7 @@ impl CompiledProgram {
                 FAULT_MEMORY => Error::MemoryExceeded,
                 FAULT_INVALID_VALUE => Error::InvalidValue("invalid value in JIT operation".into()),
                 FAULT_OUTPUT => Error::OutputExceeded,
+                FAULT_CODEC => Error::InvalidValue(ctx.codec_error.take().unwrap_or_default()),
                 _ => Error::Runtime(Fault::ExplicitTrap),
             };
             return Some(Outcome {
@@ -1624,32 +1651,36 @@ fn encode_entry_value(
             let k_slots = ShapeLayout::of(k_shape)?.slots.len();
             let v_slots = ShapeLayout::of(v_shape)?.slots.len();
             let max_len = shape.sequence_capacity().unwrap_or(1_048_576);
-            let id = ctx.maps.len() as u64;
-            if k_slots == 1 && v_slots == 1 {
+            let map = if k_slots == 1 && v_slots == 1 {
                 let mut hm = map::OrderedTable::with_capacity(entries.len());
                 for (k, v) in entries {
                     let (mut ks, mut vs) = (Vec::with_capacity(1), Vec::with_capacity(1));
-                    encode_entry_value(ctx, k_shape, k, &mut ks)?;
+                    encode_map_key(ctx, k_shape, k, &mut ks)?;
                     encode_entry_value(ctx, v_shape, v, &mut vs)?;
                     hm.insert(ks[0], vs[0]);
                 }
-                ctx.maps.push(map::JitMap::Scalar { max_len, entries: hm });
+                map::JitMap::Scalar { max_len, entries: hm }
             } else {
                 let mut hm = map::OrderedTable::with_capacity(entries.len());
                 for (k, v) in entries {
                     let (mut ks, mut vs) = (Vec::with_capacity(k_slots), Vec::with_capacity(v_slots));
-                    encode_entry_value(ctx, k_shape, k, &mut ks)?;
+                    encode_map_key(ctx, k_shape, k, &mut ks)?;
                     encode_entry_value(ctx, v_shape, v, &mut vs)?;
                     hm.insert(ks, vs);
                 }
-                ctx.maps.push(map::JitMap::Multi {
+                map::JitMap::Multi {
                     key_slots: k_slots,
                     val_slots: v_slots,
                     max_len,
                     entries: hm,
-                });
+                }
+            };
+            if !map::check_mem(ctx, map.estimated_bytes()) {
+                return None;
             }
-            out.push(id);
+            // Encoding the values may already have appended their nested maps.
+            out.push(ctx.maps.len() as u64);
+            ctx.maps.push(map);
             Some(())
         }
         (ValueShape::Struct { fields, .. }, Value::Record(vals)) => {
@@ -1704,6 +1735,24 @@ fn encode_entry_value(
         }
         _ => encode_value(shape, value, out),
     }
+}
+
+fn encode_map_key(ctx: &mut JitContext, shape: &ValueShape, key: &Value, out: &mut Vec<u64>) -> Option<()> {
+    if let (ValueShape::HeapText, Value::Text(s)) = (shape, key) {
+        let handle = map::string_key_id(ctx, map::KeySource::Host(s), true)?;
+        out.push(handle);
+        Some(())
+    } else {
+        encode_value(shape, key, out)
+    }
+}
+
+fn decode_map_key(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Option<Value> {
+    if *shape == ValueShape::HeapText {
+        let id = usize::try_from(*slots.first()?).ok()?;
+        return Some(Value::Text(ctx.map_strings.get_index(id)?.to_string()));
+    }
+    decode_entry_value(ctx, shape, slots).map(|(key, _)| key)
 }
 
 fn decode_entry_value(
@@ -1761,14 +1810,14 @@ fn decode_entry_value(
             match m {
                 map::JitMap::Scalar { entries: hm, .. } => {
                     for (k, v) in hm.iter() {
-                        let (kv, _) = decode_entry_value(ctx, k_shape, &[*k])?;
+                        let kv = decode_map_key(ctx, k_shape, &[*k])?;
                         let (vv, _) = decode_entry_value(ctx, v_shape, &[*v])?;
                         entries.push((kv, vv));
                     }
                 }
                 map::JitMap::Multi { entries: hm, .. } => {
                     for (k, v) in hm.iter() {
-                        let (kv, _) = decode_entry_value(ctx, k_shape, k)?;
+                        let kv = decode_map_key(ctx, k_shape, k)?;
                         let (vv, _) = decode_entry_value(ctx, v_shape, v)?;
                         entries.push((kv, vv));
                     }
