@@ -1,16 +1,25 @@
 //! Invocation-local `Heap<T>` / `Owned<T>` cell arena for Tier 1 Cranelift JIT.
 //!
-//! All cells live strictly inside `JitContext::heap_cells` and are dropped when
-//! the invocation returns. Entry parameters and return values containing any
+//! Cells and their wide payloads belong to the invocation's JitContext and
+//! are dropped when it returns. Entry parameters and return values containing any
 //! `__ucell_heap_*` or `__ucell_owned_*` carrier are excluded from JIT entry,
 //! guaranteeing that JIT cell handles can never escape or alias VM C8 Slab handles.
 
-use super::{JitContext, FAULT_MEMORY, MAX_VALUE_SLOTS};
+use super::{JitContext, FAULT_MEMORY};
+
+// A tag and two fields fit inline. Larger layouts share one invocation-local
+// buffer, so handles remain stable when either allocation grows.
+const INLINE_WORDS: usize = 3;
+
+enum Payload {
+    Inline([u64; INLINE_WORDS]),
+    Wide { start: usize, len: usize },
+}
 
 pub(super) struct HeapCell {
-    pub slots: [u64; MAX_VALUE_SLOTS],
-    pub owned: bool,
-    pub taken: bool,
+    payload: Payload,
+    owned: bool,
+    taken: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,11 +48,13 @@ pub(super) fn classify_heap_intrinsic(name: &str) -> Option<HeapIntrinsic> {
 /// Returns cell handle (u64); sets `ctx.fault = FAULT_MEMORY` on quota exceeded.
 pub(super) extern "C" fn jit_heap_pack(
     ctx: *mut JitContext,
-    _n_slots: u8,
+    n_slots: u8,
     owned: u8,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let extra = std::mem::size_of::<HeapCell>();
+    let len = usize::from(n_slots);
+    let wide = len > INLINE_WORDS;
+    let extra = std::mem::size_of::<HeapCell>() + if wide { len * size_of::<u64>() } else { 0 };
     let next = ctx.heap_bytes.saturating_add(extra);
     if next > ctx.max_memory_bytes {
         ctx.fault = FAULT_MEMORY;
@@ -51,8 +62,15 @@ pub(super) extern "C" fn jit_heap_pack(
     }
     ctx.heap_bytes = next;
     let id = ctx.heap_cells.len() as u64;
+    let payload = if wide {
+        let start = ctx.heap_cell_words.len();
+        ctx.heap_cell_words.extend_from_slice(&ctx.vec_tmp[..len]);
+        Payload::Wide { start, len }
+    } else {
+        Payload::Inline(ctx.vec_tmp[..INLINE_WORDS].try_into().unwrap())
+    };
     ctx.heap_cells.push(HeapCell {
-        slots: ctx.vec_tmp,
+        payload,
         owned: owned != 0,
         taken: false,
     });
@@ -85,8 +103,12 @@ pub(super) extern "C" fn jit_heap_unpack(
     if is_owned {
         cell.taken = true;
     }
-    let slots = cell.slots;
-    ctx.vec_tmp = slots;
+    match &cell.payload {
+        Payload::Inline(words) => ctx.vec_tmp[..INLINE_WORDS].copy_from_slice(words),
+        Payload::Wide { start, len } => {
+            ctx.vec_tmp[..*len].copy_from_slice(&ctx.heap_cell_words[*start..*start + *len]);
+        }
+    }
     if !is_owned && clone_shape_id != u32::MAX {
         super::jit_deep_clone(ctx as *mut JitContext, clone_shape_id);
     }

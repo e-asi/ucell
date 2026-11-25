@@ -7,6 +7,7 @@
   { "source": "sequences.cer", "exit": 0 },
   { "source": "vec-reuse.cer", "exit": 0 },
   { "source": "buffer-reuse.cer", "exit": 0 },
+  { "source": "heap-projections.cer", "exit": 0 },
   { "source": "map-index.cer", "exit": 0 },
   { "source": "strings.cer", "exit": 0 },
   { "source": "atoms.cer", "exit": 42 },

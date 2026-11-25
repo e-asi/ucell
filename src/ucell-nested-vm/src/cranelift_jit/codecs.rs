@@ -98,9 +98,8 @@ pub(super) extern "C" fn jit_codec(ctx: *mut JitContext, id: u32, handle: u64) -
     ctx.ret_slots[slot] = match buffer {
         Value::Bytes(bytes) => {
             if !super::map::check_mem(ctx, bytes.capacity()) { return FAULT_MEMORY as u8; }
-            let id = ctx.binaries.len();
-            ctx.binaries.push(bytes);
-            id as u64
+            let Some(id) = super::binary::push_buffer(ctx, bytes) else { return FAULT_MEMORY as u8 };
+            id
         }
         Value::Text(text) => {
             if !super::map::check_mem(ctx, text.capacity()) { return FAULT_MEMORY as u8; }

@@ -6,6 +6,43 @@ use crate::nested::{self, operand_iter, Exit, Function, Op, Reg};
 use crate::sum_layout::ValueShape;
 use std::collections::{HashMap, HashSet};
 
+mod private_vec;
+pub use private_vec::private_vec_resets;
+
+/// Index reads reached solely through the true edge of `i < len(v)`.
+/// Require identical SSA operands and an unsigned index. The direct Len
+/// definition dominates the guard and observes the same immutable value.
+pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
+    let mut definitions = vec![None; f.kinds.len()];
+    let mut predecessors = vec![0usize; f.blocks.len()];
+    for block in &f.blocks {
+        for op in &block.operations {
+            for r in nested::defined_register_iter(op) { definitions[r.0] = Some(op); }
+        }
+        match block.exit {
+            Some(Exit::Jump(to)) => predecessors[to.0] += 1,
+            Some(Exit::Branch { yes, no, .. }) => { predecessors[yes.0] += 1; predecessors[no.0] += 1; }
+            _ => {}
+        }
+    }
+    let mut guards = HashMap::new();
+    for block in &f.blocks {
+        let Some(Exit::Branch { condition, yes, .. }) = block.exit else { continue };
+        if yes.0 == 0 || predecessors[yes.0] != 1 { continue; }
+        let Some(Op::Binary { op: nested::Binary::Less, left, right, .. }) = definitions[condition.0] else { continue };
+        let Some(Op::Len { source: vector, .. }) = definitions[right.0] else { continue };
+        if f.kinds[left.0] != ValueShape::U64 || !matches!(f.kinds[vector.0], ValueShape::Vector(_) | ValueShape::Binary) {
+            continue;
+        }
+        for op in &f.blocks[yes.0].operations {
+            if let Op::Index { dest, source, index } = op {
+                if source == vector && index == left { guards.insert(*dest, *right); }
+            }
+        }
+    }
+    guards
+}
+
 /// The owned operand an update or copy consumes to build its result.
 pub fn updated_source(op: &Op) -> Option<Reg> {
     match op {
@@ -284,9 +321,6 @@ impl VectorPlan {
                 }
                 live.extend(operand_iter(op).filter(|reg| is_tracked(*reg)));
             }
-        }
-        if native {
-            return Some(plan);
         }
         for ((block, _), edge) in &mut plan.phis {
             let group = &mut edge.assignments;

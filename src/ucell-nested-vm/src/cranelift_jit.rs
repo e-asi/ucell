@@ -30,6 +30,8 @@ use crate::Fault;
 
 #[path = "cranelift_jit/binary.rs"]
 mod binary;
+#[path = "cranelift_jit/branches.rs"]
+mod branches;
 #[path = "cranelift_jit/codecs.rs"]
 mod codecs;
 #[path = "cranelift_jit/heap_cells.rs"]
@@ -40,10 +42,12 @@ mod lower;
 mod map;
 #[path = "cranelift_jit/ops.rs"]
 mod ops;
+mod phi;
 #[path = "cranelift_jit/text.rs"]
 mod text;
 #[path = "cranelift_jit/vec.rs"]
 mod vec;
+mod sequence_views;
 #[cfg(test)]
 #[path = "cranelift_jit/tests.rs"]
 mod tests;
@@ -99,11 +103,14 @@ pub(super) struct JitContext {
     pub vec_tmp: [u64; MAX_VALUE_SLOTS],
     pub map_key_tmp: [u64; MAX_VALUE_SLOTS],
     pub binaries: Vec<Vec<u8>>,
+    binary_headers: Vec<vec::VecHeader<u8>>,
+    binary_headers_ptr: *const vec::VecHeader<u8>,
     pub(in crate::cranelift_jit) vecs: Vec<vec::JitVec>,
     pub(in crate::cranelift_jit) vec_headers: Vec<vec::VecHeader>,
     pub(in crate::cranelift_jit) vec_headers_ptr: *const vec::VecHeader,
     pub(in crate::cranelift_jit) maps: Vec<map::JitMap>,
     pub(in crate::cranelift_jit) heap_cells: Vec<heap_cells::HeapCell>,
+    heap_cell_words: Vec<u64>,
     pub const_texts: *const Vec<String>,
     clone_plans: *const Vec<ClonePlan>,
     pub texts: Vec<String>,
@@ -127,6 +134,7 @@ pub(super) const OFF_RET_SLOTS: i32 = offset_of!(JitContext, ret_slots) as i32;
 pub(super) const OFF_WIDE_TMP: i32 = offset_of!(JitContext, wide_tmp) as i32;
 pub(super) const OFF_VEC_TMP: i32 = offset_of!(JitContext, vec_tmp) as i32;
 pub(super) const OFF_MAP_KEY_TMP: i32 = offset_of!(JitContext, map_key_tmp) as i32;
+pub(super) const OFF_BINARY_HEADERS_PTR: i32 = offset_of!(JitContext, binary_headers_ptr) as i32;
 pub(super) const OFF_VEC_HEADERS_PTR: i32 = offset_of!(JitContext, vec_headers_ptr) as i32;
 
 pub(super) const WIDE_OP_ADD: u32 = 0;
@@ -1271,9 +1279,8 @@ impl CompiledProgram {
         builder.symbol("ucell_jit_binary_new", binary::jit_binary_new as *const u8);
         builder.symbol("ucell_jit_binary_clone", binary::jit_binary_clone as *const u8);
         builder.symbol("ucell_jit_binary_push", binary::jit_binary_push as *const u8);
+        builder.symbol("ucell_jit_binary_push_pair", binary::jit_binary_push_pair as *const u8);
         builder.symbol("ucell_jit_binary_concat", binary::jit_binary_concat as *const u8);
-        builder.symbol("ucell_jit_binary_len", binary::jit_binary_len as *const u8);
-        builder.symbol("ucell_jit_binary_index", binary::jit_binary_index as *const u8);
         builder.symbol("ucell_jit_binary_eq", binary::jit_binary_eq as *const u8);
         builder.symbol("ucell_jit_binary_slice", binary::jit_binary_slice as *const u8);
         builder.symbol("ucell_jit_vec_new", vec::jit_vec_new as *const u8);
@@ -1282,8 +1289,6 @@ impl CompiledProgram {
         builder.symbol("ucell_jit_vec_cap", vec::jit_vec_cap as *const u8);
         builder.symbol("ucell_jit_vec_push1", vec::jit_vec_push1 as *const u8);
         builder.symbol("ucell_jit_vec_push_tmp", vec::jit_vec_push_tmp as *const u8);
-        builder.symbol("ucell_jit_vec_get1", vec::jit_vec_get1 as *const u8);
-        builder.symbol("ucell_jit_vec_get_tmp", vec::jit_vec_get_tmp as *const u8);
         builder.symbol("ucell_jit_vec_set1", vec::jit_vec_set1 as *const u8);
         builder.symbol("ucell_jit_vec_set_tmp", vec::jit_vec_set_tmp as *const u8);
         builder.symbol("ucell_jit_vec_insert1", vec::jit_vec_insert1 as *const u8);
@@ -1314,6 +1319,7 @@ impl CompiledProgram {
         builder.symbol("ucell_jit_text_len", text::jit_text_len as *const u8);
         builder.symbol("ucell_jit_text_eq", text::jit_text_eq as *const u8);
         builder.symbol("ucell_jit_text_concat", text::jit_text_concat as *const u8);
+        builder.symbol("ucell_jit_text_append_word", text::jit_text_append_word as *const u8);
         builder.symbol("ucell_jit_text_slice", text::jit_text_slice as *const u8);
         builder.symbol("ucell_jit_text_splice", text::jit_text_splice as *const u8);
         builder.symbol("ucell_jit_text_truncate", text::jit_text_truncate as *const u8);
@@ -1356,6 +1362,7 @@ impl CompiledProgram {
                 func,
                 id,
                 &internal_ids,
+                &by_name,
                 &helpers,
                 &mut const_texts,
                 &mut clone_shapes,
@@ -1491,11 +1498,14 @@ impl CompiledProgram {
             vec_tmp: [0; MAX_VALUE_SLOTS],
             map_key_tmp: [0; MAX_VALUE_SLOTS],
             binaries: Vec::new(),
+            binary_headers: Vec::new(),
+            binary_headers_ptr: std::ptr::null(),
             vecs: Vec::new(),
             vec_headers: Vec::new(),
             vec_headers_ptr: std::ptr::null(),
             maps: Vec::new(),
             heap_cells: Vec::new(),
+            heap_cell_words: Vec::new(),
             const_texts: &self.const_texts as *const Vec<String>,
             clone_plans: &self.clone_plans,
             texts: Vec::new(),
@@ -1591,10 +1601,8 @@ fn encode_entry_value(
 ) -> Option<()> {
     match (shape, value) {
         (ValueShape::Binary, Value::Bytes(bytes)) => {
-            let id = ctx.binaries.len() as u64;
             ctx.heap_bytes = ctx.heap_bytes.saturating_add(bytes.capacity());
-            ctx.binaries.push(bytes.clone());
-            out.push(id);
+            out.push(binary::push_buffer(ctx, bytes.clone())?);
             Some(())
         }
         (ValueShape::Text | ValueShape::HeapText, Value::Text(s)) => {

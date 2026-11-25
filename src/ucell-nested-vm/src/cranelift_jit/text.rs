@@ -90,39 +90,35 @@ pub(super) extern "C" fn jit_text_concat(
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let limit = if is_inline_text != 0 { MAX_TEXT_BYTES } else { MAX_HEAP_BYTES };
-    let (Some(l_len), Some(r_len)) = (
-        resolve_str(ctx, left).map(str::len),
-        resolve_str(ctx, right).map(str::len),
-    ) else {
-        ctx.fault = FAULT_INVALID_VALUE;
-        return 0;
-    };
-    let Some(total) = l_len.checked_add(r_len) else {
-        ctx.fault = FAULT_INVALID_VALUE;
-        return 0;
-    };
-    if total > limit {
-        ctx.fault = FAULT_INVALID_VALUE;
-        return 0;
-    }
-    if moved != 0 && (left & CONST_TEXT_TAG) == 0 && left != right {
+    if moved != 0 && left & CONST_TEXT_TAG == 0 && left != right {
         let idx = left as usize;
-        // A moved string keeps its arena handle while changing its contents.
-        ctx.string_key_cache[idx % super::map::KEY_CACHE_SIZE] = None;
-        let old_cap = ctx.texts[idx].capacity();
-        if (right & CONST_TEXT_TAG) != 0 {
-            let r_str = unsafe { &(&*ctx.const_texts)[(right & !CONST_TEXT_TAG) as usize] };
-            ctx.texts[idx].push_str(r_str);
+        let pair = if right & CONST_TEXT_TAG != 0 {
+            let pool = unsafe { ctx.const_texts.as_ref() };
+            ctx.texts.get_mut(idx).zip(pool.and_then(|p| p.get((right & !CONST_TEXT_TAG) as usize)))
         } else {
-            let r_copy = ctx.texts[right as usize].clone();
-            ctx.texts[idx].push_str(&r_copy);
-        }
-        let new_cap = ctx.texts[idx].capacity();
-        if new_cap > old_cap && !check_mem(ctx, new_cap - old_cap) {
+            ctx.texts.get_disjoint_mut([idx, right as usize]).ok()
+                .map(|[dst, src]| (dst, &*src))
+        };
+        let Some((dst, suffix)) = pair else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
+        if suffix.len() > limit.saturating_sub(dst.len()) || dst.len() > limit {
+            ctx.fault = FAULT_INVALID_VALUE;
             return 0;
         }
+        let old_cap = dst.capacity();
+        dst.push_str(suffix);
+        let extra = dst.capacity() - old_cap;
+        ctx.string_key_cache[idx % super::map::KEY_CACHE_SIZE] = None;
+        if extra != 0 && !check_mem(ctx, extra) { return 0; }
         return left;
     }
+    let (Some(l_len), Some(r_len)) = (resolve_str(ctx, left).map(str::len), resolve_str(ctx, right).map(str::len)) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    let Some(total) = l_len.checked_add(r_len).filter(|&n| n <= limit) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
     let mut out = String::with_capacity(total);
     if let Some(l) = resolve_str(ctx, left) {
         out.push_str(l);
@@ -136,6 +132,52 @@ pub(super) extern "C" fn jit_text_concat(
     let id = ctx.texts.len() as u64;
     ctx.texts.push(out);
     id
+}
+
+/// Append a UTF-8 literal embedded by the compiler in one machine word.
+/// # Safety
+/// The low `count` bytes in little-endian order must be a complete UTF-8 string.
+pub(super) unsafe extern "C" fn jit_text_append_word(raw: *mut JitContext, left: u64, word: u64, count: u8) -> u64 {
+    let ctx = unsafe { &mut *raw };
+    let bytes = word.to_le_bytes();
+    let Some(prefix) = bytes.get(..usize::from(count)) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    let suffix = unsafe { std::str::from_utf8_unchecked(prefix) };
+    if left & CONST_TEXT_TAG != 0 {
+        let Some(src) = resolve_str(ctx, left) else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
+        let len = src.len() + suffix.len();
+        if len > MAX_HEAP_BYTES { ctx.fault = FAULT_INVALID_VALUE; return 0; }
+        let mut text = String::with_capacity(len);
+        text.push_str(src);
+        text.push_str(suffix);
+        if !check_mem(ctx, text.capacity()) { return 0; }
+        let handle = ctx.texts.len() as u64;
+        ctx.texts.push(text);
+        return handle;
+    }
+    let index = left as usize;
+    let Some(dst) = ctx.texts.get_mut(index) else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
+    let len = dst.len();
+    let new_len = len + suffix.len();
+    if new_len > MAX_HEAP_BYTES { ctx.fault = FAULT_INVALID_VALUE; return 0; }
+    ctx.string_key_cache[index % super::map::KEY_CACHE_SIZE] = None;
+    let capacity = dst.capacity();
+    if capacity - len >= bytes.len() {
+        // The spare allocation holds the full word. Only the literal's valid
+        // prefix becomes part of the string; subsequent appends overwrite the rest.
+        unsafe {
+            let buffer = dst.as_mut_vec();
+            buffer.as_mut_ptr().add(len).cast::<[u8; 8]>().write(bytes);
+            buffer.set_len(new_len);
+        }
+    } else {
+        dst.push_str(suffix);
+        let extra = dst.capacity() - capacity;
+        if extra != 0 && !check_mem(ctx, extra) { return 0; }
+    }
+    left
 }
 
 pub(super) extern "C" fn jit_text_slice(

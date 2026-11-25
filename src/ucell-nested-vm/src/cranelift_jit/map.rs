@@ -66,15 +66,17 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
     }
 
     pub(super) fn insert(&mut self, key: K, val: V) {
-        if let Some(&pos) = self.index.get(&key) {
-            if let Some(slot) = self.entries.get_mut(pos).and_then(Option::as_mut) {
-                slot.1 = val;
-                return;
+        use std::collections::hash_map::Entry;
+        match self.index.entry(key) {
+            Entry::Occupied(entry) => {
+                self.entries[*entry.get()].as_mut().expect("live map index").1 = val;
+            }
+            Entry::Vacant(entry) => {
+                let key = entry.key().clone();
+                entry.insert(self.entries.len());
+                self.entries.push(Some((key, val)));
             }
         }
-        let pos = self.entries.len();
-        self.index.insert(key.clone(), pos);
-        self.entries.push(Some((key, val)));
     }
 
     pub(super) fn remove<Q>(&mut self, key: &Q) -> Option<V>
@@ -291,7 +293,7 @@ pub(super) extern "C" fn jit_map_put1(
     let old_bytes = ctx.maps[target_idx].estimated_bytes();
     match &mut ctx.maps[target_idx] {
         JitMap::Scalar { max_len, entries } => {
-            if !entries.contains_key(&key) && entries.len() >= *max_len {
+            if entries.len() >= *max_len && !entries.contains_key(&key) {
                 ctx.fault = FAULT_INVALID_VALUE;
                 return 0;
             }

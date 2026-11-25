@@ -10,8 +10,8 @@ use std::ops::Range;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(super) struct VecHeader {
-    pub ptr: *const u64,
+pub(super) struct VecHeader<T = u64> {
+    pub ptr: *const T,
     pub len: u64,
 }
 
@@ -177,6 +177,13 @@ pub(super) extern "C" fn jit_vec_push1(
     };
     let len = vector.data.len();
     let max_len = vector.max_len;
+    // Both capacities already cover this append. A clone can have less
+    // physical storage than its language-visible capacity, so check both.
+    if moved != 0 && len < vector.capacity && len < vector.data.capacity() {
+        vector.data.push(val);
+        ctx.vec_headers[idx].len = (len + 1) as u64;
+        return handle;
+    }
     let Some(new_logical_cap) = grown_capacity(vector.capacity, len + 1, max_len) else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
@@ -202,6 +209,17 @@ pub(super) extern "C" fn jit_vec_push1(
     }
 }
 
+#[inline]
+fn append_slots(data: &mut Vec<u64>, scratch: &[u64], slots: usize) {
+    // Fixed-size copies for ordinary records avoid an out-of-line memcpy.
+    match slots {
+        2 => data.extend_from_slice(&scratch[..2]),
+        3 => data.extend_from_slice(&scratch[..3]),
+        4 => data.extend_from_slice(&scratch[..4]),
+        _ => data.extend_from_slice(&scratch[..slots]),
+    }
+}
+
 /// Generic multi-slot push reading element slots from `ctx.vec_tmp[..elem_slots]`.
 pub(super) extern "C" fn jit_vec_push_tmp(
     ctx: *mut JitContext,
@@ -210,26 +228,31 @@ pub(super) extern "C" fn jit_vec_push_tmp(
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let idx = handle as usize;
-    let Some((len, max_len, slots, cap)) =
-        ctx.vecs.get(idx).map(|v| (v.len(), v.max_len, v.elem_slots, v.capacity))
-    else {
+    let Some(vector) = ctx.vecs.get_mut(idx) else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
-    let Some(new_logical_cap) = grown_capacity(cap, len + 1, max_len) else {
+    let len = ctx.vec_headers[idx].len as usize;
+    let slots = vector.elem_slots;
+    let max_len = vector.max_len;
+    if moved != 0 && len < vector.capacity && vector.data.capacity() - vector.data.len() >= slots {
+        append_slots(&mut vector.data, &ctx.vec_tmp, slots);
+        ctx.vec_headers[idx].len = (len + 1) as u64;
+        return handle;
+    }
+    let Some(new_logical_cap) = grown_capacity(vector.capacity, len + 1, max_len) else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
     if moved != 0 {
-        let old_cap = ctx.vecs[idx].data.capacity();
-        let tmp = ctx.vec_tmp;
-        ctx.vecs[idx].data.extend_from_slice(&tmp[..slots]);
-        ctx.vecs[idx].capacity = new_logical_cap;
-        let new_cap = ctx.vecs[idx].data.capacity();
+        let old_cap = vector.data.capacity();
+        append_slots(&mut vector.data, &ctx.vec_tmp, slots);
+        vector.capacity = new_logical_cap;
+        let new_cap = vector.data.capacity();
+        ctx.vec_headers[idx] = VecHeader { ptr: vector.data.as_ptr(), len: (len + 1) as u64 };
         if new_cap > old_cap && !check_mem(ctx, (new_cap - old_cap).saturating_mul(8)) {
             return 0;
         }
-        sync_vec_header(ctx, idx);
         handle
     } else {
         let mut data = Vec::with_capacity((len + 1) * slots);
@@ -240,51 +263,6 @@ pub(super) extern "C" fn jit_vec_push_tmp(
         }
         push_vec(ctx, JitVec { elem_slots: slots, max_len, capacity: new_logical_cap, data })
     }
-}
-
-/// Fast path for 1-slot element index read.
-pub(super) extern "C" fn jit_vec_get1(
-    ctx: *mut JitContext,
-    handle: u64,
-    index_raw: u64,
-    is_signed: u8,
-) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let Some(pos) = parse_index(ctx, index_raw, is_signed) else {
-        return 0;
-    };
-    match ctx.vecs.get(handle as usize).and_then(|v| v.data.get(pos)) {
-        Some(&val) => val,
-        None => {
-            ctx.fault = FAULT_INVALID_VALUE;
-            0
-        }
-    }
-}
-
-/// Generic multi-slot index read writing element slots into `ctx.vec_tmp[..elem_slots]`.
-pub(super) extern "C" fn jit_vec_get_tmp(
-    ctx: *mut JitContext,
-    handle: u64,
-    index_raw: u64,
-    is_signed: u8,
-) {
-    let ctx = unsafe { &mut *ctx };
-    let Some(pos) = parse_index(ctx, index_raw, is_signed) else {
-        return;
-    };
-    let Some(v) = ctx.vecs.get(handle as usize) else {
-        ctx.fault = FAULT_INVALID_VALUE;
-        return;
-    };
-    let start = pos.saturating_mul(v.elem_slots);
-    let end = start.saturating_add(v.elem_slots);
-    if end > v.data.len() {
-        ctx.fault = FAULT_INVALID_VALUE;
-        return;
-    }
-    let slots = v.elem_slots;
-    ctx.vec_tmp[..slots].copy_from_slice(&v.data[start..end]);
 }
 
 /// Fast path for 1-slot element `WithIndex`.
@@ -528,7 +506,7 @@ pub(super) extern "C" fn jit_vec_from(
     push_vec(ctx, JitVec { elem_slots, max_len: max_len as usize, capacity: count, data })
 }
 
-pub(super) extern "C" fn jit_vec_clear(ctx: *mut JitContext, handle: u64, moved: u8) -> u64 {
+pub(super) extern "C" fn jit_vec_clear(ctx: *mut JitContext, handle: u64, moved: u8, reset_capacity: u8) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let idx = handle as usize;
     let Some((elem_slots, max_len, cap)) =
@@ -539,6 +517,7 @@ pub(super) extern "C" fn jit_vec_clear(ctx: *mut JitContext, handle: u64, moved:
     };
     if moved != 0 {
         ctx.vecs[idx].data.clear();
+        if reset_capacity != 0 { ctx.vecs[idx].capacity = 0; }
         sync_vec_header(ctx, idx);
         handle
     } else {

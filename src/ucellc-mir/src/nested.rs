@@ -163,6 +163,41 @@ pub struct Function{
  /// state captures, and a per-invocation basic-block execution budget.
  pub recoverable:bool,
 }
+/// Small forward-only record or sum transformations which can stay in their
+/// caller's registers. The cost bound also limits growth at inline sites.
+pub fn small_aggregate_leaf(f: &Function) -> bool {
+    !f.recoverable && f.signature.result.is_some() && f.blocks.len() <= 8
+        && f.kinds.iter().all(ValueShape::is_copy_value)
+        && f.signature.parameters.iter().chain(&f.signature.result).any(|s|
+            matches!(s, ValueShape::Struct { .. } | ValueShape::Result(..) |
+                ValueShape::Option(_) | ValueShape::Enum { .. }))
+        && f.blocks.iter().map(|b| b.operations.len()).sum::<usize>() <= 32
+        && f.blocks.iter().enumerate().all(|(i, b)| {
+            let forward = match b.exit {
+                Some(Exit::Jump(t)) => t.0 > i,
+                Some(Exit::Branch { yes, no, .. }) => yes.0 > i && no.0 > i,
+                Some(Exit::Return(_) | Exit::Trap) => true,
+                _ => false,
+            };
+            forward && b.operations.iter().all(|op| matches!(op, Op::Const { .. } |
+                Op::Field { .. } | Op::Extract { .. } | Op::Test { .. } | Op::Make { .. } |
+                Op::Record { .. } | Op::Binary { .. } | Op::Unary { .. } | Op::Equal { .. }))
+        })
+}
+
+/// Recognize a side-effect-free entry guard that returns its sole unsigned
+/// argument unchanged. Backends may inline that arm at recursive call sites.
+pub fn unsigned_identity_base(f:&Function)->Option<(Block,u64)> {
+ let [arg]=f.parameters.as_slice() else{return None;};
+ if f.signature.result!=Some(ValueShape::U64)||f.kinds.get(arg.0)!=Some(&ValueShape::U64){return None;}
+ let entry=f.blocks.first()?;
+ let [Op::Const{dest:limit,value:Value::U64(n)},Op::Binary{dest,op:Binary::Less,left,right}]
+   =entry.operations.as_slice() else{return None;};
+ let Some(Exit::Branch{condition,yes,no})=entry.exit else{return None;};
+ let done=f.blocks.get(yes.0)?;
+ (yes!=no && condition==*dest && left==arg && right==limit && done.operations.is_empty()
+  && done.exit==Some(Exit::Return(*arg))).then_some((yes,*n))
+}
 fn shape(ty:&ucellc_parser::Type,defs:&[TypeDecl])->Result<ValueShape>{
  ValueShape::parse_with_defs(ty,defs).map_err(|e|Error(e.0))
 }
@@ -706,7 +741,11 @@ impl<'program> Lower<'program>{
    _=>return fail("invalid comprehension accumulator type"),
   }
   self.locals.insert(accumulator.clone(),initial);
-  self.body(&body)?;
+  // The hidden output is freshly allocated after the input binding. Its
+  // pushes cannot affect a traversal of that pre-existing input.
+  if let [Statement::For{name,iterable:iterable @ Expr::Variable(_),body}]=body.as_slice(){
+   self.for_statement(name,iterable,body,Some(&accumulator))?;
+  }else{self.body(&body)?;}
   self.locals.remove(&accumulator).ok_or_else(||Error("comprehension accumulator escaped its scope".into()))
  }
  fn expr(&mut self,expr:&Expr,expected:&ValueShape)->Result<Reg>{
@@ -1722,7 +1761,7 @@ impl<'program> Lower<'program>{
   }
   Ok(())
  }
- fn for_statement(&mut self,name:&str,iterable:&Expr,body:&[Statement])->Result<()>{
+ fn for_statement(&mut self,name:&str,iterable:&Expr,body:&[Statement],fresh_output:Option<&str>)->Result<()>{
   if self.recoverable&&!self.actor_vm{return fail("for traversal is not supported in native Actor handlers");}
   if name!="_"&&self.locals.contains_key(name){return fail("for binding shadows an existing local");}
   let kind=self.infer(iterable)?;
@@ -1732,10 +1771,8 @@ impl<'program> Lower<'program>{
   kind.layout().map_err(|e|Error(e.0))?;
   let child=kind.sequence_element().map_err(|e|Error(e.0))?.clone();
   let source=self.expr(iterable,&kind)?;
-  // Preserve one independent value before entering the loop. Native Vec
-  // writes create new buffers, so mutating the original never changes it.
-  let snapshot=self.reg(kind);self.op(Op::Clone{dest:snapshot,source});
-  let length=self.length(snapshot)?;
+  let length_site=self.blocks[self.current.0].operations.len();
+  let length=self.length(source)?;
   let zero=self.expr(&Expr::Integer(0),&ValueShape::U64)?;
   let one=self.expr(&Expr::Integer(1),&ValueShape::U64)?;
   let preheader=self.current;let outer=self.locals.clone();
@@ -1758,9 +1795,25 @@ impl<'program> Lower<'program>{
   self.loops.push(LoopFrame{continue_target:None,after,header_phis,
    continue_edges:Vec::new(),break_edges:Vec::new()});
   self.current=body_start;self.locals=header_locals.clone();
-  let item=self.reg(child);self.op(Op::Index{dest:item,source:snapshot,index});
+  let item=self.reg(child);self.op(Op::Index{dest:item,source,index});
   if name!="_"{self.locals.insert(name.into(),item);}
   self.body(body)?;
+  // The iteration source is a private SSA value. A loop over plain Vec
+  // elements may borrow it if no operation in the body can mutate a buffer
+  // through an alias (including a callee). Otherwise preserve the snapshot.
+  let borrow=matches!(&kind,ValueShape::Vector(element) if element.is_copy_value())
+   && self.blocks[body_start.0..].iter().flat_map(|block|&block.operations).all(|op|{
+    matches!(op,Op::Phi{..}|Op::Index{..}|Op::Len{..}|Op::Capacity{..}|Op::Field{..})
+     || matches!(op,Op::VecPush{source,..} if fresh_output.and_then(|name|header_locals.get(name))==Some(source))
+     || operand_iter(op).all(|reg|self.kinds[reg.0].is_copy_value())
+   });
+  if !borrow{
+   let snapshot=self.reg(kind);
+   let ops=&mut self.blocks[preheader.0].operations;
+   ops[length_site]=Op::Len{dest:length,source:snapshot};
+   ops.insert(length_site,Op::Clone{dest:snapshot,source});
+   self.blocks[body_start.0].operations[0]=Op::Index{dest:item,source:snapshot,index};
+  }
   if self.blocks[self.current.0].exit.is_none(){
    let target=self.continue_target()?;let tail=self.current;let values=self.locals.clone();
    self.exit(Exit::Jump(target))?;
@@ -1982,7 +2035,7 @@ impl<'program> Lower<'program>{
     Ok(())
    }
    Statement::While{condition,body}=>self.while_statement(condition,body),
-   Statement::For{name,iterable,body}=>self.for_statement(name,iterable,body),
+   Statement::For{name,iterable,body}=>self.for_statement(name,iterable,body,None),
    Statement::Break=>{
     let after=self.loops.last().map(|frame|frame.after).ok_or_else(||
      Error("break outside nested while".into())

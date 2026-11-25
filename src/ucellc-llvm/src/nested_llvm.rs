@@ -10,6 +10,10 @@ use ucellc_parser::Program;
 use super::{CodegenError,Result,fail,symbol};
 #[path="native_checkpoints.rs"]
 pub mod checkpoints;
+#[path="counted_vectors.rs"]
+mod counted_vectors;
+#[path="heap_snapshots.rs"]
+mod heap_snapshots;
 const MAX_NATIVE_INLINE_SIZE:usize=512;
 /// An individual nested Make/Extract expands into one LLVM operation
 /// per inline byte. Bound the resulting LLVM text, not only the MIR
@@ -79,7 +83,7 @@ rounded:
 original:
   ret i64 %cap
 }
-define internal ptr @.ucell.heap.alloc.storage(i64 %len, i64 %cap, i64 %storage, i64 %stride, i64 %limit) {
+define internal ptr @.ucell.heap.try.storage(i64 %len, i64 %cap, i64 %storage, i64 %stride, i64 %limit) {
 entry:
   %pair = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %storage, i64 %stride)
   %bytes = extractvalue { i64, i1 } %pair, 0
@@ -111,6 +115,16 @@ initialize:
   store i64 %cap, ptr %capptr, align 8
   %data = getelementptr i8, ptr %memory, i64 24
   call void @llvm.memset.p0.i64(ptr align 1 %data, i8 0, i64 %bytes, i1 false)
+  ret ptr %memory
+bad:
+  ret ptr null
+}
+define internal ptr @.ucell.heap.alloc.storage(i64 %len, i64 %cap, i64 %storage, i64 %stride, i64 %limit) {
+entry:
+  %memory = call ptr @.ucell.heap.try.storage(i64 %len, i64 %cap, i64 %storage, i64 %stride, i64 %limit)
+  %allocated = icmp ne ptr %memory, null
+  br i1 %allocated, label %done, label %bad
+done:
   ret ptr %memory
 bad:
   call void @llvm.trap()
@@ -153,8 +167,10 @@ entry:
   br i1 %isnull, label %done, label %retain
 retain:
   %rc = load i64, ptr %memory, align 8
-  %positive = icmp ugt i64 %rc, 0
-  %room = icmp ult i64 %rc, 18446744073709551615
+  ; The high bit identifies a snapshot. Only the low 63 bits count owners.
+  %count = trunc i64 %rc to i63
+  %positive = icmp ne i63 %count, 0
+  %room = icmp ne i63 %count, -1
   %valid = and i1 %positive, %room
   br i1 %valid, label %write, label %bad
 write:
@@ -188,6 +204,26 @@ done:
 bad:
   call void @llvm.trap()
   unreachable
+}
+; Only the private Binary field of a Heap carrier can own a snapshot.
+define internal void @.ucell.binary.release(ptr %memory) {
+entry:
+  %null = icmp eq ptr %memory, null
+  br i1 %null, label %done, label %inspect
+inspect:
+  %rc = load i64, ptr %memory, align 8
+  %lastsnapshot = icmp eq i64 %rc, -9223372036854775807
+  br i1 %lastsnapshot, label %dropsnapshot, label %ordinary
+dropsnapshot:
+  %slot = getelementptr i8, ptr %memory, i64 -8
+  %drop = load ptr, ptr %slot, align 8
+  call void %drop(ptr %memory)
+  br label %done
+ordinary:
+  call void @.ucell.heap.release(ptr %memory)
+  br label %done
+done:
+  ret void
 }
 "#}
 
@@ -227,12 +263,34 @@ fn borrowed_text_literals(f:&Function)->HashSet<Reg>{
  }
  literals
 }
+
+// In a forward-only value wrapper, parameters live for the call and adopted
+// results live until cleanup. Projections and aggregate constructors can
+// borrow from either without retaining every intermediate active field.
+fn borrows_until_return(f:&Function)->bool{
+ !f.recoverable && f.blocks.iter().enumerate().all(|(index,block)|{
+  let forward=match block.exit{
+   Some(Exit::Jump(target))=>target.0>index,
+   Some(Exit::Branch{yes,no,..})=>yes.0>index&&no.0>index,
+   Some(Exit::Return(_)|Exit::ReturnUnit|Exit::Trap)=>true,
+   _=>false,
+  };
+  forward && block.operations.iter().all(|op|matches!(op,
+   Op::Call{..}|Op::CallUnit{..}|Op::Const{..}|Op::Clone{..}|Op::Phi{..}|
+   Op::Field{..}|Op::Extract{..}|Op::Make{..}|Op::Record{..}|Op::Test{..}|
+   Op::Binary{..}|Op::Unary{..}|Op::Equal{..}))
+ })
+}
 pub(super) struct Writer{
  pub(super) lines:Vec<String>,next:usize,current_label:String,
  tails:HashMap<usize,String>,pub(super) recoverable:bool,
  allocas:Vec<String>,
  literals:Vec<String>,literal_prefix:String,borrowed_text:HashSet<Reg>,
  managed:Vec<(Reg,ValueShape,String)>,
+ capacity_hints:HashMap<Reg,Reg>,
+ guarded_indices:HashMap<Reg,Reg>,
+ private_resets:HashMap<Reg,Reg>,
+ only_fresh_binaries:bool,
  native_profile:bool,
  /// Diagnostic cost probe at every block entry (never the native Actor ABI).
  /// It does NOT check a budget: the in-process JIT has no meter scope, so an
@@ -247,7 +305,7 @@ impl Writer{
   lines:Vec::new(),next:0,current_label:String::new(),
   tails:HashMap::new(),recoverable:false,allocas:Vec::new(),
   literals:Vec::new(),literal_prefix:String::new(),borrowed_text:HashSet::new(),
-  managed:Vec::new(),native_profile:false,poll:false,
+  managed:Vec::new(),capacity_hints:HashMap::new(),guarded_indices:HashMap::new(),private_resets:HashMap::new(),only_fresh_binaries:false,native_profile:false,poll:false,
  }}
  pub(super) fn line(&mut self,text:impl Into<String>){
   self.lines.push(format!("  {}",text.into()));
@@ -295,16 +353,21 @@ impl Writer{
   let output=self.temp();let output_ty=ty(&f.kinds[dest.0])?;
   self.allocas.push(format!("  {output} = alloca {output_ty}, align 8"));
   let status=self.temp();
+  let mut snapshot_join=None;
   if owned{
    self.inline_owned(f,dest,name,args,&slots,&output)?;
   }else if heap{
    let literal=format!("@.{}.{}",self.literal_prefix,self.literals.len());self.literals.push(format!("{literal} = private unnamed_addr constant [{} x i8] {}",name.len()+1,super::llvm_c_string(name)));
+   if !self.native_profile && !self.poll && !f.recoverable && args.len()==1 && heap_snapshots::is_snapshot_codec(name) {
+    snapshot_join=self.snapshot_arm(name,&literal,args[0],&output)?;
+   }
    self.line(format!("{status} = call i32 @ucell_heap_codec_v1(ptr {literal}, i64 {}, i32 {count}, ptr {inputs}, ptr {output})",name.len()));
   }else{self.line(format!("{status} = call i32 @ucell_value_codec_v1(i32 {operation}, i32 {count}, ptr {inputs}, ptr {output})"));}
   if !owned{
    let valid=self.temp();self.line(format!("{valid} = icmp eq i32 {status}, 0"));
    self.check_false_traps(&valid);
   }
+  if let Some(join)=snapshot_join{self.line(format!("br label %{join}"));self.label(join);}
   self.line(format!("{} = load {output_ty}, ptr {output}, align 8",reg(dest)));
   Ok(())
  }
@@ -763,7 +826,31 @@ impl Writer{
   match op{
    Op::VecNew{dest,capacity}=>{
     self.nonnegative(*capacity,kind(*capacity)?);
-    let pointer=self.allocate_heap(kind(*dest)?,"0",&reg(*capacity))?;
+    if let Some(&old)=self.private_resets.get(dest){
+     // No observer can see the old length or the retained capacity. The
+     // VecNew destination adopts a reference of its own, including on loops.
+     let pointer=reg(old);let length=self.byte_pointer(&pointer,"8");
+     self.line(format!("call void @.ucell.heap.retain(ptr {pointer})"));
+     self.line(format!("store i64 0, ptr {length}, align 8"));
+     self.finish_pointer(*dest,&pointer);
+     return Ok(true);
+    }
+    let shape=kind(*dest)?;
+    let pointer=if let Some(&hint)=self.capacity_hints.get(dest){
+     let (stride,limit)=Self::heap_stride(shape)?;
+     let n=reg(hint);let storage=self.vector_storage(&n,stride,limit);
+     let reserved=self.temp();let fits=self.temp();let id=self.next;self.next+=1;
+     self.line(format!("{reserved} = call ptr @.ucell.heap.try.storage(i64 0, i64 {n}, i64 {storage}, i64 {stride}, i64 {limit})"));
+     self.line(format!("{fits} = icmp ne ptr {reserved}, null"));
+     let from=self.current_label.clone();
+     self.line(format!("br i1 {fits}, label %vecstart{id}, label %vecfallback{id}"));
+     self.label(format!("vecfallback{id}"));
+     let empty=self.allocate_heap(shape,"0","0")?;
+     self.line(format!("br label %vecstart{id}"));
+     self.label(format!("vecstart{id}"));let pointer=self.temp();
+     self.line(format!("{pointer} = phi ptr [ {reserved}, %{from} ], [ {empty}, %vecfallback{id} ]"));
+     pointer
+    }else{self.allocate_heap(shape,"0",&reg(*capacity))?};
     self.finish_pointer(*dest,&pointer);
    }
    Op::VecFrom{dest,source}|Op::VecClone{dest,source}|Op::VecClear{dest,source}=>{
@@ -987,13 +1074,23 @@ impl Writer{
   let cap_address=self.byte_pointer(&pointer,"16");
   let capacity=self.temp();
   self.line(format!("{capacity} = load i64, ptr {cap_address}, align 8"));
-  let storage=self.vector_storage(&capacity,stride,limit);
   let newlen=self.checked_sum(&length,"1");
   let newcap=self.maximum(&capacity,&newlen);
   let refs=self.temp();
   self.line(format!("{refs} = load i64, ptr {pointer}, align 8"));
   let unique=self.temp();self.line(format!("{unique} = icmp eq i64 {refs}, 1"));
-  let room=self.temp();self.line(format!("{room} = icmp ule i64 {newlen}, {storage}"));
+  // Physical storage rounds up to the next power of two, capped by the
+  // byte/item limit. At logical capacity a non-power of two still has room.
+  let effective_limit=limit.min((16*1024*1024)/stride.max(1));
+  let below=self.temp();let previous=self.temp();let bits=self.temp();
+  let spare=self.temp();let within=self.temp();let rounded=self.temp();let room=self.temp();
+  self.line(format!("{below} = icmp ult i64 {length}, {capacity}"));
+  self.line(format!("{previous} = sub i64 {capacity}, 1"));
+  self.line(format!("{bits} = and i64 {previous}, {capacity}"));
+  self.line(format!("{spare} = icmp ne i64 {bits}, 0"));
+  self.line(format!("{within} = icmp ult i64 {capacity}, {effective_limit}"));
+  self.line(format!("{rounded} = and i1 {spare}, {within}"));
+  self.line(format!("{room} = or i1 {below}, {rounded}"));
   let reusable=self.temp();self.line(format!("{reusable} = and i1 {unique}, {room}"));
   let suffix=if index.is_some(){
    let bytes=self.temp();let count=self.temp();
@@ -1103,6 +1200,9 @@ impl Writer{
    }
   }
   if Self::heap(shape){
+   if !retain && *shape==ValueShape::Binary && !self.only_fresh_binaries{
+    self.line(format!("call void @.ucell.binary.release(ptr {value})"));return Ok(());
+   }
    let action=if retain{"retain"}else{"release"};
    self.line(format!("call void @.ucell.heap.{action}(ptr {value})"));return Ok(());
   }
@@ -1162,7 +1262,11 @@ impl Writer{
   Ok(())
  }
  fn cleanup_managed(&mut self)->Result<()>{
-  for (_,shape,pointer) in self.managed.clone(){
+  self.cleanup_managed_except(None)
+ }
+ fn cleanup_managed_except(&mut self,transferred:Option<Reg>)->Result<()>{
+  for (register,shape,pointer) in self.managed.clone(){
+   if Some(register)==transferred{continue;}
    let old=self.temp();self.line(format!("{old} = load {}, ptr {pointer}, align 8",ty(&shape)?));
    self.manage_value(&shape,&old,false)?;
    self.line(format!("store {} zeroinitializer, ptr {pointer}, align 8",ty(&shape)?));
@@ -1684,10 +1788,13 @@ impl Writer{
     }
     let child=shape.sequence_element().map_err(|e|CodegenError(e.0))?;
     let pointer=self.sequence_pointer(shape,*source)?;
-    let length=self.checked_length(shape,&pointer)?;
-    self.nonnegative(*index,kind(*index)?);
-    let valid=self.temp();self.line(format!("{valid} = icmp ult i64 {}, {length}",reg(*index)));
-    self.check_false_traps(&valid);
+    let length=if let Some(len)=self.guarded_indices.get(dest){reg(*len)}else{
+     let length=self.checked_length(shape,&pointer)?;
+     self.nonnegative(*index,kind(*index)?);
+     let valid=self.temp();self.line(format!("{valid} = icmp ult i64 {}, {length}",reg(*index)));
+     self.check_false_traps(&valid);
+     length
+    };
     let stride=if *shape==ValueShape::Binary{1}else{size(child)?};
     let ordinal=if matches!(shape,ValueShape::Map(_))&&!self.native_profile{
      let position=self.temp();
@@ -2008,6 +2115,20 @@ impl Writer{
       return Ok(());
      }
     }
+    if name==&f.name && !self.poll && !f.recoverable{
+     if let (Op::Call{dest,..},Some((_,limit)))=(op,ucellc_mir::nested::unsigned_identity_base(f)){
+      let input=reg(args[0]);let stop=self.temp();let answer=self.temp();let id=self.next;self.next+=1;
+      let from=self.current_label.clone();
+      self.line(format!("{stop} = icmp ult i64 {input}, {limit}"));
+      self.line(format!("br i1 {stop}, label %basejoin{id}, label %recurse{id}"));
+      self.label(format!("recurse{id}"));
+      self.line(format!("{answer} = call i64 @{}(i64 {input})",symbol(name)?));
+      self.line(format!("br label %basejoin{id}"));
+      self.label(format!("basejoin{id}"));
+      self.line(format!("{} = phi i64 [ {input}, %{from} ], [ {answer}, %recurse{id} ]",reg(*dest)));
+      return Ok(());
+     }
+    }
     let args=args.iter().zip(&sig.parameters).map(|(arg,kind)|
      Ok(format!("{} {}",ty(kind)?,reg(*arg)))
     ).collect::<Result<Vec<_>>>()?.join(", ");
@@ -2033,12 +2154,46 @@ impl Writer{
  ->Result<String>{
   self.lines.clear();self.next=0;self.tails.clear();self.allocas.clear();self.managed.clear();self.literals.clear();
   self.recoverable=f.recoverable;
+  self.only_fresh_binaries=heap_snapshots::only_fresh_binaries(f);
+  self.guarded_indices=if self.native_profile||self.poll||f.recoverable{HashMap::new()}else{ucellc_mir::vector_liveness::guarded_indices(f)};
+  self.capacity_hints=if self.native_profile||self.poll||f.recoverable{HashMap::new()}else{counted_vectors::capacity_hints(f)};
+  self.private_resets=if !self.native_profile && !self.poll && !f.recoverable &&
+   !f.blocks.iter().flat_map(|b|&b.operations).any(|op|matches!(op,Op::Capacity{..})){
+   ucellc_mir::vector_liveness::private_vec_resets(f).unwrap_or_default()
+  }else{HashMap::new()};
   if f.recoverable && !self.native_profile && f.kinds.iter().chain(&f.captures).any(ValueShape::contains_heap){
    return fail("native Actor frames cannot contain heap String or Vec values");
   }
-  let ownership=ucellc_mir::heap_ownership::plan(f).map_err(|e|CodegenError(e.0))?;
+  let mut ownership=ucellc_mir::heap_ownership::plan(f).map_err(|e|CodegenError(e.0))?;
+  let borrow_projections=!self.native_profile && !ownership.managed.is_empty() && borrows_until_return(f);
+  if borrow_projections{
+   let mut adopted=HashSet::new();
+   ownership.parameters.clear();
+   for op in &mut ownership.operations{
+    op.definitions.retain(|def|matches!(def.mode,ucellc_mir::heap_ownership::DefinitionMode::Adopt));
+    adopted.extend(op.definitions.iter().map(|def|def.register));
+   }
+   ownership.managed.retain(|r|adopted.contains(r));
+  }
   self.borrowed_text=if self.native_profile{HashSet::new()}else{borrowed_text_literals(f)};
   let updates=ucellc_mir::vector_liveness::VectorPlan::for_native(f,!self.native_profile);
+  // Transfer vector owners on the incoming edge. A self Phi keeps its slot
+  // and a dead source gives up its reference without a retain/release pair.
+  let mut vector_edges=std::collections::BTreeMap::new();
+  if !self.native_profile && !self.poll && !borrow_projections && !f.recoverable {
+   if let Some(plan)=&updates {
+    for (to,block) in f.blocks.iter().enumerate(){
+     let Some(Op::Phi{sources,..})=block.operations.first() else{continue};
+     for (from,_) in sources{
+      if let Some(edge)=plan.phi_edge(to,from.0){
+       let phis=edge.assignments.iter().filter(|phi|matches!(f.kinds[phi.dest.0],ValueShape::Vector(_))).copied().collect::<Vec<_>>();
+       if !phis.is_empty(){vector_edges.insert((from.0,to),phis);}
+      }
+     }
+    }
+   }
+  }
+  let edge_target=|from,to|if vector_edges.contains_key(&(from,to)){format!("vecedge{from}_{to}")}else{format!("bb{to}")};
   let obligations=ownership.operations.iter().map(|op|{
    let mut definitions=op.definitions.clone();
    definitions.retain(|definition|!self.borrowed_text.contains(&definition.register));
@@ -2064,13 +2219,35 @@ impl Writer{
    .map(|(k,r)|Ok(format!("{} {}",ty(k)?,reg(*r))))
    .collect::<Result<Vec<_>>>()?;
   if f.recoverable{args.push("ptr %fuel".into());}
-  self.lines.push(format!("define {output} @{name}({}) {{",args.join(", ")));
+  // These generated Heap adapters only wrap the private codec result. Folding
+  // them into the caller avoids passing byte-array aggregates across the ABI.
+  let heap_adapter=!self.native_profile && !self.poll && !f.recoverable &&
+   (f.name.starts_with("__ucell_heap_new_") || f.name.starts_with("__ucell_heap_unbox_")) &&
+   f.blocks.iter().flat_map(|b|&b.operations).any(|op|matches!(op,Op::Call{name,..} if heap_snapshots::is_snapshot_codec(name)));
+  // Fixed-size records and sums use byte arrays in the private ABI. Keep
+  // small leaf transformations with their caller so LLVM can promote fields.
+  let aggregate_leaf=!self.native_profile && !self.poll && ucellc_mir::nested::small_aggregate_leaf(f);
+  // Keep hot recursive calls and their inlined base checks at a stable
+  // cache-line offset as unrelated functions change size.
+  let guarded_recursion=!self.native_profile && !self.poll && !f.recoverable &&
+   ucellc_mir::nested::unsigned_identity_base(f).is_some() &&
+   f.blocks.iter().flat_map(|b|&b.operations).any(|op|matches!(op,Op::Call{name,..} if name==&f.name));
+  let attr=if heap_adapter||aggregate_leaf{" alwaysinline"}else if guarded_recursion{" align 64"}else{""};
+  self.lines.push(format!("define {output} @{name}({}){attr} {{",args.join(", ")));
   for (i,block) in f.blocks.iter().enumerate(){
    self.label(format!("bb{i}"));
    let phi_count=block.operations.iter().take_while(|op|matches!(op,Op::Phi{..})).count();
    let mut phi_definitions=Vec::new();
    for (index,op) in block.operations.iter().take(phi_count).enumerate(){
-    self.operation(f,op,all)?;
+    let Op::Phi{dest,sources}=op else{unreachable!()};
+    if sources.iter().any(|(from,_)|vector_edges.contains_key(&(from.0,i))){
+     let incoming=sources.iter().map(|(from,r)|{
+      let label=if vector_edges.contains_key(&(from.0,i)){format!("{}.done",edge_target(from.0,i))}else{format!("__nested_tail_{}__",from.0)};
+      format!("[ {}, %{label} ]",reg(*r))
+     }).collect::<Vec<_>>().join(", ");
+     self.line(format!("{} = phi {} {incoming}",reg(*dest),ty(&f.kinds[dest.0])?));
+     if matches!(f.kinds[dest.0],ValueShape::Vector(_)){continue;}
+    }else{self.operation(f,op,all)?;}
     if let Some(definitions)=obligations.get(&(i,index)){phi_definitions.extend(definitions.iter().cloned());}
    }
    if i==0{
@@ -2108,8 +2285,9 @@ impl Writer{
     CodegenError("nested LLVM block has no terminator".into())
    )?{
     Exit::Return(r)=>{
-     self.manage_value(&f.kinds[r.0],&reg(*r),true)?;
-     self.cleanup_managed()?;
+     let transfer=borrow_projections && self.managed.iter().any(|(owned,_,_)|owned==r);
+     if !transfer{self.manage_value(&f.kinds[r.0],&reg(*r),true)?;}
+     self.cleanup_managed_except(transfer.then_some(*r))?;
      self.line(format!("ret {} {}",ty(&f.kinds[r.0])?,reg(*r)));
     }
     Exit::ReturnUnit=>{self.cleanup_managed()?;self.line("ret void");},
@@ -2138,9 +2316,9 @@ impl Writer{
      }
      self.line(format!("ret {result_ty} {assembled}"));
     }
-    Exit::Jump(b)=>self.line(format!("br label %bb{}",b.0)),
+    Exit::Jump(b)=>self.line(format!("br label %{}",edge_target(i,b.0))),
     Exit::Branch{condition,yes,no}=>self.line(format!(
-     "br i1 {}, label %bb{}, label %bb{}",reg(*condition),yes.0,no.0
+     "br i1 {}, label %{}, label %{}",reg(*condition),edge_target(i,yes.0),edge_target(i,no.0)
     )),
     Exit::Trap=>{
      self.cleanup_managed()?;
@@ -2152,6 +2330,25 @@ impl Writer{
      }
     }
    }
+  }
+  for ((from,to),phis) in vector_edges{
+   use ucellc_mir::vector_liveness::Transfer;
+   self.label(format!("vecedge{from}_{to}"));
+   for phi in phis.iter().filter(|p|p.source!=p.dest){
+    match phi.transfer{
+     Transfer::Copy=>self.manage_value(&f.kinds[phi.source.0],&reg(phi.source),true)?,
+     Transfer::Move=>self.move_managed_pointer(phi.source)?,
+    }
+   }
+   for phi in phis.iter().filter(|p|p.source!=p.dest){
+    self.release_managed_slot(phi.dest)?;
+    self.line(format!("store ptr {}, ptr %managed_r{}, align 8",reg(phi.source),phi.dest.0));
+   }
+   // Releasing a vector with owned children emits its own control flow.
+   // Give the target's value Phis a stable, actual predecessor.
+   self.line(format!("br label %vecedge{from}_{to}.done"));
+   self.label(format!("vecedge{from}_{to}.done"));
+   self.line(format!("br label %bb{to}"));
   }
   if f.recoverable{
    self.label("actor_failure");
@@ -2313,6 +2510,11 @@ exit:
   .any(|op|matches!(op,Op::Call{name,..} if ucellc_mir::codecs::is_builtin(name))){
   out.push("declare i32 @ucell_value_codec_v1(i32, i32, ptr, ptr)".into());
   out.push("declare i32 @ucell_heap_codec_v1(ptr, i64, i32, ptr, ptr)".into());
+  if !native_profile && !poll && functions.iter().filter(|f|!f.recoverable).flat_map(|f|&f.blocks).flat_map(|b|&b.operations)
+   .any(|op|matches!(op,Op::Call{name,..} if heap_snapshots::is_snapshot_codec(name))){
+   out.push("declare ptr @ucell_heap_alloc_site_v1(ptr, ptr, i64)".into());
+   out.push("declare zeroext i1 @ucell_heap_snapshot_enabled_v1()".into());
+  }
  }
  // Copy-only modules never call the heap helpers. Keep their output
  // small and their recoverable Actor ABI free of unrelated fatal traps.
@@ -2479,6 +2681,45 @@ mod tests{
   let owned_ir=emit_library_ir(&owned).unwrap();
   assert!(owned_ir.contains("define internal ptr @.ucell.heap.alloc"),"{owned_ir}");
   assert!(owned_ir.contains("define ptr @ucell_forward(ptr %r0)"),"{owned_ir}");
+ }
+ #[test]
+ fn heap_snapshots_are_local_to_plain_aot_and_fresh_bytes_use_normal_release(){
+  let ast=parse(r#"
+   fn read(n:u64)->Result<u64,String>{p:Heap<u64>=heap_new(n)?;return heap_unbox(p);}
+   fn bytes(n:u64)->u64{b:Binary=<<>>;binary_push(b,n);return len(b);}
+  "#).unwrap();
+  let functions=nested::lower(&ast).unwrap();
+  let plain=emit_functions_profile(&functions,false,false).unwrap();
+  assert!(plain.contains("call ptr @ucell_heap_alloc_site_v1("));
+  assert!(plain.contains("call zeroext i1 @ucell_heap_snapshot_enabled_v1()"));
+  let bytes=plain.split("define i64 @ucell_bytes(").nth(1).unwrap().split("\n}").next().unwrap();
+  assert!(bytes.contains("call void @.ucell.heap.release("));
+  assert!(!bytes.contains("call void @.ucell.binary.release("));
+  let polled=emit_functions_profile(&functions,false,true).unwrap();
+  assert!(!polled.contains("call ptr @ucell_heap_alloc_site_v1("));
+  assert!(polled.contains("call i32 @ucell_heap_codec_v1("));
+ }
+ #[test]
+ fn recursive_base_only_skips_an_effect_free_identity_return(){
+  for (stop,expected) in [("return n;",true),("return 1;",false),("print_u64(n); return n;",false)]{
+   let src=format!("fn count(n:u64)->u64{{if n<3 -> begin {stop} end end return count(n-1)+1;}}");
+   let ir=emit_library_ir(&parse(&src).unwrap()).unwrap();
+   assert_eq!(ir.contains("basejoin"),expected);
+  }
+ }
+ #[test]
+ fn counted_build_hints_require_a_private_vec_and_a_unit_step(){
+  let loop_body="v:Vec<u64>=vec_new();i:u64=0;while i<n{vec_push(v,i);i+=1;}";
+  for (tail,body,expected) in [
+   ("return len(v);",loop_body.to_owned(),true),
+   ("return vec_capacity(v);",loop_body.to_owned(),false),
+   ("return len(v);",loop_body.replace("i+=1","i+=2"),false),
+   ("return len(v);",loop_body.replace("vec_push(v,i);","if i%2==0 -> begin vec_push(v,i); end end "),false),
+  ]{
+   let source=format!("fn build(n:u64)->u64{{{body}{tail}}}");
+   let ir=emit_library_ir(&parse(&source).unwrap()).unwrap();
+   assert_eq!(ir.split("define i64 @ucell_build(").nth(1).unwrap().contains("vecfallback"),expected);
+  }
  }
  #[test]
  fn append_reuses_only_at_the_source_last_use(){

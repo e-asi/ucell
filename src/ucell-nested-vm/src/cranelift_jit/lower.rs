@@ -16,7 +16,7 @@ use ucellc_mir::sum_layout::ValueShape;
 use ucellc_mir::vector_liveness::VectorPlan;
 
 use super::heap_cells::{classify_heap_intrinsic, HeapIntrinsic};
-use super::ops::{lower_op, pack_slot_to_i64, unpack_slot_from_i64};
+use super::ops::{lower_clone_value, lower_op, pack_slot_to_i64, unpack_slot_from_i64};
 use super::{
     intern_clone_shape, needs_deep_clone, print_builtin_kind, ShapeLayout, FAULT_DEPTH,
     FAULT_TRAP, OFF_ARG_SLOTS, OFF_FAULT, OFF_MAX_DEPTH, OFF_PEAK_DEPTH, OFF_RET_SLOTS,
@@ -33,9 +33,8 @@ pub(super) struct RuntimeHelperIds {
     pub binary_new: FuncId,
     pub binary_clone: FuncId,
     pub binary_push: FuncId,
+    pub binary_push_pair: FuncId,
     pub binary_concat: FuncId,
-    pub binary_len: FuncId,
-    pub binary_index: FuncId,
     pub binary_eq: FuncId,
     pub binary_slice: FuncId,
     pub vec_new: FuncId,
@@ -44,8 +43,6 @@ pub(super) struct RuntimeHelperIds {
     pub vec_cap: FuncId,
     pub vec_push1: FuncId,
     pub vec_push_tmp: FuncId,
-    pub vec_get1: FuncId,
-    pub vec_get_tmp: FuncId,
     pub vec_set1: FuncId,
     pub vec_set_tmp: FuncId,
     pub vec_insert1: FuncId,
@@ -76,6 +73,7 @@ pub(super) struct RuntimeHelperIds {
     pub text_len: FuncId,
     pub text_eq: FuncId,
     pub text_concat: FuncId,
+    pub text_append_word: FuncId,
     pub text_slice: FuncId,
     pub text_splice: FuncId,
     pub text_truncate: FuncId,
@@ -96,9 +94,8 @@ pub(super) struct RuntimeHelperRefs {
     pub binary_new: FuncRef,
     pub binary_clone: FuncRef,
     pub binary_push: FuncRef,
+    pub binary_push_pair: FuncRef,
     pub binary_concat: FuncRef,
-    pub binary_len: FuncRef,
-    pub binary_index: FuncRef,
     pub binary_eq: FuncRef,
     pub binary_slice: FuncRef,
     pub vec_new: FuncRef,
@@ -107,8 +104,6 @@ pub(super) struct RuntimeHelperRefs {
     pub vec_cap: FuncRef,
     pub vec_push1: FuncRef,
     pub vec_push_tmp: FuncRef,
-    pub vec_get1: FuncRef,
-    pub vec_get_tmp: FuncRef,
     pub vec_set1: FuncRef,
     pub vec_set_tmp: FuncRef,
     pub vec_insert1: FuncRef,
@@ -139,6 +134,7 @@ pub(super) struct RuntimeHelperRefs {
     pub text_len: FuncRef,
     pub text_eq: FuncRef,
     pub text_concat: FuncRef,
+    pub text_append_word: FuncRef,
     pub text_slice: FuncRef,
     pub text_splice: FuncRef,
     pub text_truncate: FuncRef,
@@ -185,17 +181,12 @@ impl RuntimeHelperIds {
                 &[ptr_ty, types::I64, types::I64, types::I8, types::I8],
                 &[types::I64],
             )?,
+            binary_push_pair: decl(module, "ucell_jit_binary_push_pair",
+                &[ptr_ty, types::I64, types::I64, types::I64], &[])?,
             binary_concat: decl(
                 module,
                 "ucell_jit_binary_concat",
                 &[ptr_ty, types::I64, types::I64],
-                &[types::I64],
-            )?,
-            binary_len: decl(module, "ucell_jit_binary_len", &[ptr_ty, types::I64], &[types::I64])?,
-            binary_index: decl(
-                module,
-                "ucell_jit_binary_index",
-                &[ptr_ty, types::I64, types::I64, types::I8],
                 &[types::I64],
             )?,
             binary_eq: decl(
@@ -230,18 +221,6 @@ impl RuntimeHelperIds {
                 "ucell_jit_vec_push_tmp",
                 &[ptr_ty, types::I64, types::I8],
                 &[types::I64],
-            )?,
-            vec_get1: decl(
-                module,
-                "ucell_jit_vec_get1",
-                &[ptr_ty, types::I64, types::I64, types::I8],
-                &[types::I64],
-            )?,
-            vec_get_tmp: decl(
-                module,
-                "ucell_jit_vec_get_tmp",
-                &[ptr_ty, types::I64, types::I64, types::I8],
-                &[],
             )?,
             vec_set1: decl(
                 module,
@@ -288,7 +267,7 @@ impl RuntimeHelperIds {
             vec_clear: decl(
                 module,
                 "ucell_jit_vec_clear",
-                &[ptr_ty, types::I64, types::I8],
+                &[ptr_ty, types::I64, types::I8, types::I8],
                 &[types::I64],
             )?,
             vec_reserve: decl(
@@ -392,6 +371,8 @@ impl RuntimeHelperIds {
                 &[ptr_ty, types::I64, types::I64],
                 &[types::I8],
             )?,
+            text_append_word: decl(module, "ucell_jit_text_append_word",
+                &[ptr_ty, types::I64, types::I64, types::I8], &[types::I64])?,
             text_concat: decl(
                 module,
                 "ucell_jit_text_concat",
@@ -454,9 +435,8 @@ impl RuntimeHelperIds {
             binary_new: module.declare_func_in_func(self.binary_new, func),
             binary_clone: module.declare_func_in_func(self.binary_clone, func),
             binary_push: module.declare_func_in_func(self.binary_push, func),
+            binary_push_pair: module.declare_func_in_func(self.binary_push_pair, func),
             binary_concat: module.declare_func_in_func(self.binary_concat, func),
-            binary_len: module.declare_func_in_func(self.binary_len, func),
-            binary_index: module.declare_func_in_func(self.binary_index, func),
             binary_eq: module.declare_func_in_func(self.binary_eq, func),
             binary_slice: module.declare_func_in_func(self.binary_slice, func),
             vec_new: module.declare_func_in_func(self.vec_new, func),
@@ -465,8 +445,6 @@ impl RuntimeHelperIds {
             vec_cap: module.declare_func_in_func(self.vec_cap, func),
             vec_push1: module.declare_func_in_func(self.vec_push1, func),
             vec_push_tmp: module.declare_func_in_func(self.vec_push_tmp, func),
-            vec_get1: module.declare_func_in_func(self.vec_get1, func),
-            vec_get_tmp: module.declare_func_in_func(self.vec_get_tmp, func),
             vec_set1: module.declare_func_in_func(self.vec_set1, func),
             vec_set_tmp: module.declare_func_in_func(self.vec_set_tmp, func),
             vec_insert1: module.declare_func_in_func(self.vec_insert1, func),
@@ -497,6 +475,7 @@ impl RuntimeHelperIds {
             text_len: module.declare_func_in_func(self.text_len, func),
             text_eq: module.declare_func_in_func(self.text_eq, func),
             text_concat: module.declare_func_in_func(self.text_concat, func),
+            text_append_word: module.declare_func_in_func(self.text_append_word, func),
             text_slice: module.declare_func_in_func(self.text_slice, func),
             text_splice: module.declare_func_in_func(self.text_splice, func),
             text_truncate: module.declare_func_in_func(self.text_truncate, func),
@@ -615,12 +594,110 @@ fn compute_rpo(func: &Function) -> Vec<usize> {
     postorder
 }
 
+fn charge_block(builder: &mut FunctionBuilder, ctx_ptr: ClifVal, ops: &[Op], safepoint: FuncRef, fault_block: Block) {
+    let non_phi = ops.iter().filter(|o| !matches!(o, Op::Phi { .. })).count();
+    let block_cost = (1 + non_phi + 1) as i64;
+    let slice = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_SLICE_FUEL);
+    let new_slice = builder.ins().iadd_imm(slice, -block_cost);
+    builder.ins().store(MemFlags::trusted(), new_slice, ctx_ptr, OFF_SLICE_FUEL);
+    let need_sp = builder.ins().icmp_imm(IntCC::SignedLessThan, new_slice, 0);
+    let sp_block = builder.create_block();
+    builder.set_cold_block(sp_block);
+    let body_block = builder.create_block();
+    builder.ins().brif(need_sp, sp_block, &[], body_block, &[]);
+
+    builder.switch_to_block(sp_block);
+    let sp_call = builder.ins().call(safepoint, &[ctx_ptr]);
+    let sp_status = builder.inst_results(sp_call)[0];
+    let sp_failed = builder.ins().icmp_imm(IntCC::NotEqual, sp_status, 0);
+    builder.ins().brif(sp_failed, fault_block, &[sp_status], body_block, &[]);
+
+    builder.switch_to_block(body_block);
+}
+
+// peak_depth stores the minimum remaining budget. Zero remaining must also
+// take the slow branch, so ordinary calls need only one depth comparison.
+fn enter_frame(builder: &mut FunctionBuilder, ctx_ptr: ClifVal, remaining: ClifVal, fault: Block) -> ClifVal {
+    let minimum = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_PEAK_DEPTH);
+    let at_peak = builder.ins().icmp(IntCC::UnsignedLessThanOrEqual, remaining, minimum);
+    let update = builder.create_block();
+    let ready = builder.create_block();
+    builder.set_cold_block(update);
+    let next = builder.ins().iadd_imm(remaining, -1);
+    builder.ins().brif(at_peak, update, &[], ready, &[]);
+    builder.switch_to_block(update);
+    let exhausted = builder.ins().icmp_imm(IntCC::Equal, remaining, 0);
+    super::ops::trap_if(builder, exhausted, fault, FAULT_DEPTH);
+    builder.ins().store(MemFlags::trusted(), next, ctx_ptr, OFF_PEAK_DEPTH);
+    builder.ins().jump(ready, &[]);
+    builder.switch_to_block(ready);
+    next
+}
+
+pub(super) fn inline_scalar_leaf(func: &Function) -> bool {
+    let [block] = func.blocks.as_slice() else { return false };
+    block.operations.len() <= 20 && matches!(block.exit, Some(Exit::Return(_)))
+        && func.kinds.iter().all(|s| matches!(s, ValueShape::U64 | ValueShape::I64 | ValueShape::Bool))
+        && block.operations.iter().all(|op| matches!(op, Op::Const{..} | Op::Binary{..} | Op::Unary{..} | Op::Equal{..}))
+}
+
+fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg],
+    caller_regs: &[Vec<ClifVal>], caller_constants: &[Option<u64>], ctx: ClifVal, fault: Block,
+    helpers: &RuntimeHelperRefs, texts: &mut Vec<String>, shapes: &mut Vec<ValueShape>,
+) -> Result<Vec<ClifVal>, String> {
+    let mut values = vec![Vec::new(); leaf.kinds.len()];
+    let mut constants = vec![None; leaf.kinds.len()];
+    for (param, arg) in leaf.parameters.iter().zip(args) {
+        values[param.0] = caller_regs[arg.0].clone();
+        constants[param.0] = caller_constants[arg.0];
+    }
+    let done = builder.create_block();
+    let result = ShapeLayout::of(leaf.signature.result.as_ref().unwrap()).ok_or("unsupported inline result")?;
+    for ty in result.slots { builder.append_block_param(done, ty); }
+    let blocks: Vec<_> = (0..leaf.blocks.len()).map(|_| builder.create_block()).collect();
+    let single = blocks.len() == 1;
+    if !single { builder.ins().jump(blocks[0], &[]); }
+    for i in compute_rpo(leaf) {
+        if !single { builder.switch_to_block(blocks[i]); }
+        let body = &leaf.blocks[i];
+        // Forward-only leaves have exactly one charge, at entry, just as
+        // when compiled as a separately callable function.
+        if i == 0 { charge_block(builder, ctx, &body.operations, helpers.safepoint, fault); }
+        for op in &body.operations {
+            if let Op::Const { dest, value } = op {
+                constants[dest.0] = match value {
+                    ucellc_mir::sum_layout::Value::U64(n) => Some(*n),
+                    ucellc_mir::sum_layout::Value::I64(n) => Some(*n as u64),
+                    _ => None,
+                };
+            }
+            lower_op(builder, leaf, op, &mut values, &constants, ctx, fault, helpers, false, texts, shapes, Default::default())?;
+        }
+        match body.exit {
+            Some(Exit::Return(r)) if single => return Ok(values[r.0].clone()),
+            Some(Exit::Return(r)) => { builder.ins().jump(done, &values[r.0]); }
+            Some(Exit::Jump(t)) => { builder.ins().jump(blocks[t.0], &[]); }
+            Some(Exit::Branch { condition, yes, no }) => {
+                builder.ins().brif(values[condition.0][0], blocks[yes.0], &[], blocks[no.0], &[]);
+            }
+            Some(Exit::Trap) => {
+                let code = builder.ins().iconst(types::I8, i64::from(FAULT_TRAP));
+                builder.ins().jump(fault, &[code]);
+            }
+            _ => return Err("invalid inline leaf exit".into()),
+        }
+    }
+    builder.switch_to_block(done);
+    Ok(builder.block_params(done).to_vec())
+}
+
 pub(super) fn compile_function(
     module: &mut JITModule,
     ctx: &mut Context,
     func: &Function,
     func_id: FuncId,
     internal_ids: &HashMap<String, FuncId>,
+    functions: &HashMap<&str, &Function>,
     helper_ids: &RuntimeHelperIds,
     const_texts: &mut Vec<String>,
     clone_shapes: &mut Vec<ValueShape>,
@@ -630,6 +707,11 @@ pub(super) fn compile_function(
 
     let helpers = helper_ids.declare_in_func(module, &mut ctx.func);
     let vector_plan = VectorPlan::build(func, None);
+    let views = super::sequence_views::index_views(func, functions);
+    let guarded_indices = ucellc_mir::vector_liveness::guarded_indices(func);
+    let view_lengths: std::collections::HashSet<_> = views.values().copied().collect();
+    let mut view_data = HashMap::new();
+    let resets = ucellc_mir::vector_liveness::private_vec_resets(func).unwrap_or_default();
     let mut callee_refs: HashMap<String, FuncRef> = HashMap::new();
     for block in &func.blocks {
         for op in &block.operations {
@@ -657,9 +739,7 @@ pub(super) fn compile_function(
     // 1. Entry prologue: check and update call depth.
     let prologue = builder.create_block();
     builder.append_block_params_for_function_params(prologue);
-    let depth_fail = builder.create_block();
     let fault_block = builder.create_block();
-    builder.set_cold_block(depth_fail);
     builder.set_cold_block(fault_block);
     builder.append_block_param(fault_block, types::I8);
 
@@ -696,30 +776,7 @@ pub(super) fn compile_function(
     }
 
     let fast_ret = uses_fast_single_ret(func);
-    let depth_over = builder.ins().icmp_imm(IntCC::Equal, depth_rem, 0);
-    let enter_ok = builder.create_block();
-    builder.ins().brif(depth_over, depth_fail, &[], enter_ok, &[]);
-
-    builder.switch_to_block(depth_fail);
-    let f_depth = builder.ins().iconst(types::I32, i64::from(FAULT_DEPTH));
-    builder.ins().store(MemFlags::trusted(), f_depth, ctx_ptr, OFF_FAULT);
-    let depth_status = builder.ins().iconst(types::I8, i64::from(FAULT_DEPTH));
-    if fast_ret {
-        let z = builder.ins().iconst(types::I64, 0);
-        builder.ins().return_(&[depth_status, z]);
-    } else {
-        builder.ins().return_(&[depth_status]);
-    }
-
-    builder.switch_to_block(enter_ok);
-    let next_rem = builder.ins().iadd_imm(depth_rem, -1);
-    let min_rem = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_PEAK_DEPTH);
-    let is_new_min = builder.ins().icmp(IntCC::UnsignedLessThan, next_rem, min_rem);
-    let update_peak = builder.create_block();
-    builder.set_cold_block(update_peak);
-    builder.ins().brif(is_new_min, update_peak, &[], mir_blocks[0], &[]);
-    builder.switch_to_block(update_peak);
-    builder.ins().store(MemFlags::trusted(), next_rem, ctx_ptr, OFF_PEAK_DEPTH);
+    let next_rem = enter_frame(&mut builder, ctx_ptr, depth_rem, fault_block);
     builder.ins().jump(mir_blocks[0], &[]);
 
     // Shared fault epilogue (depth is passed by register, so no restore store needed).
@@ -761,7 +818,22 @@ pub(super) fn compile_function(
     // Track known 64-bit integer constants for fast division/remainder/shift lowering.
     let mut const_ints: Vec<Option<u64>> = vec![None; func.kinds.len()];
 
+    let mut inline_budget = 128usize;
+    let recursive_base = ucellc_mir::nested::unsigned_identity_base(func)
+        .and_then(|(arm, limit)| (!needs_safepoint[arm.0]).then_some(limit));
+    let mut predecessors = vec![0; func.blocks.len()];
+    for body in &func.blocks {
+        match body.exit {
+            Some(Exit::Jump(b)) => predecessors[b.0] += 1,
+            Some(Exit::Branch { yes, no, .. }) => { predecessors[yes.0] += 1; predecessors[no.0] += 1; }
+            _ => {}
+        }
+    }
+    let copies = vector_plan.as_ref().map(|plan| super::phi::copy_edges(func, plan, &resets)).unwrap_or_default();
+
+    let mut selected = vec![false; func.blocks.len()];
     for b_idx in rpo {
+        if selected[b_idx] { continue; }
         let mir_block = &func.blocks[b_idx];
         let cb = mir_blocks[b_idx];
         builder.switch_to_block(cb);
@@ -777,29 +849,65 @@ pub(super) fn compile_function(
 
         // Inlined BEAM-style reduction counter check at function entry and loop headers.
         if needs_safepoint[b_idx] {
-            let non_phi = mir_block.operations.iter().filter(|o| !matches!(o, Op::Phi { .. })).count();
-            let block_cost = (1 + non_phi + 1) as i64;
-            let slice = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_SLICE_FUEL);
-            let new_slice = builder.ins().iadd_imm(slice, -block_cost);
-            builder.ins().store(MemFlags::trusted(), new_slice, ctx_ptr, OFF_SLICE_FUEL);
-            let need_sp = builder.ins().icmp_imm(IntCC::SignedLessThan, new_slice, 0);
-            let sp_block = builder.create_block();
-            builder.set_cold_block(sp_block);
-            let body_block = builder.create_block();
-            builder.ins().brif(need_sp, sp_block, &[], body_block, &[]);
-
-            builder.switch_to_block(sp_block);
-            let sp_call = builder.ins().call(helpers.safepoint, &[ctx_ptr]);
-            let sp_status = builder.inst_results(sp_call)[0];
-            let sp_failed = builder.ins().icmp_imm(IntCC::NotEqual, sp_status, 0);
-            builder.ins().brif(sp_failed, fault_block, &[sp_status], body_block, &[]);
-
-            builder.switch_to_block(body_block);
+            charge_block(&mut builder, ctx_ptr, &mir_block.operations, helpers.safepoint, fault_block);
         }
+        let mut pending_byte = None;
         for (op_idx, op) in mir_block.operations.iter().enumerate() {
             match op {
                 Op::Phi { .. } => {}
+                Op::BinaryPush { dest, source, value } if pending_byte.is_some() => {
+                    let first = pending_byte.take().unwrap();
+                    let handle = regs[source.0][0];
+                    builder.ins().call(helpers.binary_push_pair, &[ctx_ptr, handle, first, regs[value.0][0]]);
+                    super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                    regs[dest.0] = vec![handle];
+                }
+                Op::BinaryPush { dest, source, value } if vector_plan.as_ref().is_some_and(|plan|
+                    plan.moves_update_source(b_idx, op_idx) &&
+                    super::binary::pair_follows(func, &mir_block.operations, b_idx, op_idx, *dest, plan)) => {
+                    pending_byte = Some(regs[value.0][0]);
+                    regs[dest.0] = regs[source.0].clone();
+                }
+                Op::VecNew { dest, .. } if resets.contains_key(dest) => {
+                    let old = regs[resets[dest].0][0];
+                    let yes = builder.ins().iconst(types::I8, 1);
+                    builder.ins().call(helpers.vec_clear, &[ctx_ptr, old, yes, yes]);
+                    super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                    regs[dest.0] = vec![old];
+                }
                 Op::Call { dest, name, args } => {
+                    if let Some(limit) = recursive_base.filter(|_| name == &func.name) {
+                        let arg = regs[args[0].0][0];
+                        let stop = builder.ins().icmp_imm(IntCC::UnsignedLessThan, arg, limit as i64);
+                        let base = builder.create_block();
+                        let recurse = builder.create_block();
+                        let done = builder.create_block();
+                        builder.append_block_param(done, types::I64);
+                        builder.ins().brif(stop, base, &[], recurse, &[]);
+                        builder.switch_to_block(base);
+                        enter_frame(&mut builder, ctx_ptr, next_rem, fault_block);
+                        charge_block(&mut builder, ctx_ptr, &func.blocks[0].operations, helpers.safepoint, fault_block);
+                        builder.ins().jump(done, &[arg]);
+                        builder.switch_to_block(recurse);
+                        let call = builder.ins().call(callee_refs[name], &[ctx_ptr, next_rem, arg]);
+                        let status = builder.inst_results(call)[0];
+                        let value = builder.inst_results(call)[1];
+                        builder.ins().brif(status, fault_block, &[status], done, &[value]);
+                        builder.switch_to_block(done);
+                        regs[dest.0] = vec![builder.block_params(done)[0]];
+                        continue;
+                    }
+                    if let Some(leaf) = functions.get(name.as_str()).filter(|leaf|
+                        inline_scalar_leaf(leaf) || ucellc_mir::nested::small_aggregate_leaf(leaf)) {
+                        let cost = leaf.blocks.iter().map(|b| 1 + b.operations.len()).sum::<usize>();
+                        if cost <= inline_budget {
+                            inline_budget -= cost;
+                            enter_frame(&mut builder, ctx_ptr, next_rem, fault_block);
+                            regs[dest.0] = emit_inline_leaf(&mut builder, leaf, args, &regs, &const_ints,
+                                ctx_ptr, fault_block, &helpers, const_texts, clone_shapes)?;
+                            continue;
+                        }
+                    }
                     if let Some(kind) = classify_heap_intrinsic(name) {
                         let dest_layout = ShapeLayout::of(&func.kinds[dest.0])
                             .ok_or("unsupported heap intrinsic dest shape")?;
@@ -980,6 +1088,28 @@ pub(super) fn compile_function(
                     let moved = vector_plan
                         .as_ref()
                         .is_some_and(|p| p.moves_update_source(b_idx, op_idx));
+                    if let Op::TextConcat { dest, left, right } = other {
+                        if let Some(Op::Const { dest: literal, value: ucellc_mir::sum_layout::Value::Text(s) }) =
+                            op_idx.checked_sub(1).map(|i| &mir_block.operations[i]) {
+                            if moved && right == literal && func.kinds[dest.0] == ValueShape::HeapText && s.len() <= 8 {
+                                let mut bytes = [0; 8];
+                                bytes[..s.len()].copy_from_slice(s.as_bytes());
+                                let word = builder.ins().iconst(types::I64, i64::from_le_bytes(bytes));
+                                let len = builder.ins().iconst(types::I8, s.len() as i64);
+                                let call = builder.ins().call(helpers.text_append_word, &[ctx_ptr, regs[left.0][0], word, len]);
+                                regs[dest.0] = vec![builder.inst_results(call)[0]];
+                                super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                                continue;
+                            }
+                        }
+                    }
+                    let index_read = match other {
+                        Op::Index { dest, .. } => super::ops::IndexRead {
+                            view: views.get(dest).and_then(|len| view_data.get(len).map(|&data| (data, regs[len.0][0]))),
+                            guarded: guarded_indices.contains_key(dest),
+                        },
+                        _ => Default::default(),
+                    };
                     lower_op(
                         &mut builder,
                         func,
@@ -992,34 +1122,99 @@ pub(super) fn compile_function(
                         moved,
                         const_texts,
                         clone_shapes,
+                        index_read,
                     )?;
+                    if let Op::Len { dest, source } = other {
+                        if view_lengths.contains(dest) {
+                            let offset = if func.kinds[source.0] == ValueShape::Binary {
+                                super::OFF_BINARY_HEADERS_PTR
+                            } else { super::OFF_VEC_HEADERS_PTR };
+                            let hdr = super::ops::sequence_header(&mut builder, ctx_ptr, regs[source.0][0], offset);
+                            let pointer_type = builder.func.dfg.value_type(ctx_ptr);
+                            let data = builder.ins().load(pointer_type, MemFlags::trusted(), hdr, 0);
+                            view_data.insert(*dest, data);
+                        }
+                    }
                 }
             }
         }
 
-        let phi_args_for = |target: usize| -> Result<Vec<ClifVal>, String> {
+        let emit_phi_args = |builder: &mut FunctionBuilder,
+                             target: usize,
+                             regs: &[Vec<ClifVal>],
+                             clone_shapes: &mut Vec<ValueShape>|
+         -> Result<Vec<ClifVal>, String> {
             let mut out = Vec::new();
-            for (_, sources) in &block_phis[target] {
+            let copy_dests = copies.get(&(b_idx, target));
+            for (dest, sources) in &block_phis[target] {
                 let src = sources
                     .iter()
                     .find(|(pred, _)| pred.0 == b_idx)
                     .map(|(_, r)| *r)
                     .ok_or_else(|| format!("missing phi source for pred {b_idx} -> {target}"))?;
-                out.extend_from_slice(&regs[src.0]);
+                if copy_dests.is_some_and(|dests| dests.contains(dest)) {
+                    let cloned = lower_clone_value(
+                        builder,
+                        &func.kinds[dest.0],
+                        &regs[src.0],
+                        ctx_ptr,
+                        fault_block,
+                        &helpers,
+                        clone_shapes,
+                    )?;
+                    out.extend_from_slice(&cloned);
+                } else {
+                    out.extend_from_slice(&regs[src.0]);
+                }
             }
             Ok(out)
         };
 
         match &mir_block.exit {
             Some(Exit::Jump(target)) => {
-                let args = phi_args_for(target.0)?;
+                let args = emit_phi_args(&mut builder, target.0, &regs, clone_shapes)?;
                 builder.ins().jump(mir_blocks[target.0], &args);
             }
             Some(Exit::Branch { condition, yes, no }) => {
                 let cond = regs[condition.0][0];
-                let yes_args = phi_args_for(yes.0)?;
-                let no_args = phi_args_for(no.0)?;
-                builder.ins().brif(cond, mir_blocks[yes.0], &yes_args, mir_blocks[no.0], &no_args);
+                let join_needs_copy = match (&func.blocks[yes.0].exit, &func.blocks[no.0].exit) {
+                    (Some(Exit::Jump(j1)), Some(Exit::Jump(j2))) if j1 == j2 => {
+                        copies.contains_key(&(yes.0, j1.0)) || copies.contains_key(&(no.0, j2.0))
+                    }
+                    _ => false,
+                };
+                if !join_needs_copy {
+                    if let Some((join, args)) = super::branches::select_increment(func, *yes, *no, &predecessors,
+                        &needs_safepoint, &mut builder, cond, &mut regs, fault_block) {
+                        selected[yes.0] = true;
+                        selected[no.0] = true;
+                        builder.ins().jump(mir_blocks[join.0], &args);
+                        continue;
+                    }
+                }
+                let yes_copy = copies.contains_key(&(b_idx, yes.0));
+                let no_copy = copies.contains_key(&(b_idx, no.0));
+                let yes_edge = yes_copy.then(|| builder.create_block());
+                let no_edge = no_copy.then(|| builder.create_block());
+                let (yes_block, yes_args) = match yes_edge {
+                    Some(edge) => (edge, Vec::new()),
+                    None => (mir_blocks[yes.0], emit_phi_args(&mut builder, yes.0, &regs, clone_shapes)?),
+                };
+                let (no_block, no_args) = match no_edge {
+                    Some(edge) => (edge, Vec::new()),
+                    None => (mir_blocks[no.0], emit_phi_args(&mut builder, no.0, &regs, clone_shapes)?),
+                };
+                builder.ins().brif(cond, yes_block, &yes_args, no_block, &no_args);
+                if let Some(edge) = yes_edge {
+                    builder.switch_to_block(edge);
+                    let args = emit_phi_args(&mut builder, yes.0, &regs, clone_shapes)?;
+                    builder.ins().jump(mir_blocks[yes.0], &args);
+                }
+                if let Some(edge) = no_edge {
+                    builder.switch_to_block(edge);
+                    let args = emit_phi_args(&mut builder, no.0, &regs, clone_shapes)?;
+                    builder.ins().jump(mir_blocks[no.0], &args);
+                }
             }
             Some(Exit::Return(reg)) => {
                 let ok = builder.ins().iconst(types::I8, 0);

@@ -1,0 +1,25 @@
+struct Row { text: String }
+
+fn project(row: Row) -> String { return row.text; }
+
+fn make_row(text: String) -> Result<Row, String> {
+    if len(text) == 0 -> begin return Err(text); end end
+    return Ok(Row { text: text });
+}
+
+fn read_twice(text: String) -> Result<String, String> {
+    row: Row = make_row(text)?;
+    return Ok(str_concat(project(clone(row)), project(row)));
+}
+
+fn forward(text: String) -> Result<String, String> { return read_twice(text); }
+
+fn main() -> i64 {
+    text = str_concat("a", "b");
+    result = forward(clone(text));
+    text = str_concat(text, "!");
+    return case result of
+        Ok(value) -> if value == "abab" andalso text == "ab!" -> 0; _ -> 1 end;
+        Err(_) -> 2
+    end;
+}
