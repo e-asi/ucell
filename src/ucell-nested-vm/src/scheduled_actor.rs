@@ -58,6 +58,7 @@ struct ServiceState{closed:bool,actors:BTreeMap<u64,Arc<ScheduledActor>>,life:li
 pub use release::{CatalogUpdate,CatalogUpgrade,ReleasePhase};
 pub const SHELL_ENTRY_ACTOR:&str="__ucell_shell_actor_entry";
 pub(crate) struct Owner{
+ concurrent:Arc<crate::concurrent::Registry>,
  events:Arc<crate::service_events::Journal>,
  this:Weak<Owner>,
  state:Mutex<ServiceState>,scheduler:SchedulerHandle,waits:Arc<WaitRegistry>,
@@ -80,6 +81,9 @@ impl Owner{
   let local=lock(&self.local).take();drop(local);
   let io=lock(&self.io).take();drop(io);
   let timer=lock(&self.timer).take();drop(timer);
+  // Every Actor has retired its handles. Drain large table destructors outside
+  // the owner seal and Actor locks before reporting shutdown completion.
+  self.concurrent.finish();
  }
  pub(crate) fn domain(&self)->u64{self.domain}
  /// A remote call from a long-lived control frame is finite business work.
@@ -112,12 +116,16 @@ impl Owner{
   for id in retired{state.scoped.remove(&id);if let Some(actor)=state.actors.get(&id){actor.stop_with_reason(ExitReason::Shutdown);}}
  }
  pub(crate) fn admit(&self,id:u64,actor_type:u128,handler:u32,arguments:Vec<Value>,options:Options)->Result<Call,Fault>{
-  let _gate=self.gate.admit(true)?;
+  self.admit_message(id,actor_type,handler,arguments,options,true).map_err(|rejected|rejected.fault)
+ }
+ fn admit_message(&self,id:u64,actor_type:u128,handler:u32,arguments:Vec<Value>,options:Options,continuation:bool)->Result<Call,Rejected>{
+  let _gate=match self.gate.admit(continuation){Ok(g)=>g,Err(fault)=>return Err(Rejected{fault,arguments})};
   // Close, removal and message admission share this seal. No Actor path
   // acquires the owner lock while holding its own execution mutex.
-  let state=lock(&self.state);if state.closed{return Err(Fault::Cancelled);}
-  let target=state.actors.get(&id).filter(|actor|actor.actor_type==actor_type)
-   .ok_or_else(||invalid("stale ActorRef or Actor type mismatch"))?;
+  let state=lock(&self.state);if state.closed{return Err(Rejected{fault:Fault::Cancelled,arguments});}
+  let Some(target)=state.actors.get(&id).filter(|actor|actor.actor_type==actor_type) else{
+   return Err(Rejected{fault:invalid("stale ActorRef or Actor type mismatch"),arguments});
+  };
   let mut options=options;let mut scope=None;
   if let (Some(policy),Some(parent))=(&self.config.service,&options.shared){
    if parent.is_control(){
@@ -131,7 +139,7 @@ impl Owner{
     options.shared=Some(budget);
    }
   }
-  let mut call=target.admit_unguarded(handler,arguments,&mut options,false,0).map_err(|rejected|rejected.fault)?;
+  let mut call=target.admit_unguarded(handler,arguments,&mut options,false,0)?;
   call.isolated|=options.shared.as_ref().is_some_and(|budget|budget.is_scoped_work());
   if let Some(budget)=scope{call.scope=Some((budget,self.this.clone()));call.isolated=true;}
   call.isolated|=state.life.isolates_failure(id);Ok(call)
@@ -146,9 +154,9 @@ impl Owner{
   let id=fresh().map_err(Error::Actor)?;
   core.track_events(id,Arc::clone(&self.events));
   let io=lock(&self.io).as_ref().map(|io|io.handle());let local=lock(&self.local).as_ref().map(|local|local.handle());
-  Ok(Arc::new_cyclic(|weak|ScheduledActor{id,this:weak.clone(),scheduler:self.scheduler.clone(),
+  Ok(Arc::new_cyclic(|weak|ScheduledActor{id,owner:self.this.clone(),this:weak.clone(),scheduler:self.scheduler.clone(),
    waits:Arc::clone(&self.waits),timeout:self.config.await_timeout,defaults:self.config.frame.clone(),gate:Arc::clone(&self.gate),
-   state:Mutex::new(State{core,scheduled:false,wait:None,effect:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None}),io,local,process:self.config.process.clone(),actor_type,fail_stop,isolated}))
+   state:Mutex::new(State{core,owns_resources:false,scheduled:false,wait:None,effect:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None}),concurrent:self.concurrent.clone(),io,local,process:self.config.process.clone(),actor_type,fail_stop,isolated}))
  }
  pub(crate) fn spawn_managed(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
   let shared_cell=plan.is_shared_cell();
@@ -233,9 +241,11 @@ impl Service{
   let scheduler=vm.scheduler_handle();
   let waits=Arc::new(WaitRegistry::new(scheduler.clone(),config.max_actors).map_err(Error::Registry)?);
   let process=config.process.clone();
-  let timer=TimerDriver::start_with_poll(&waits,config.tick,256,move||process.poll()).map_err(|error|Error::Clock(error.to_string()))?;
+  let concurrent=Arc::new(crate::concurrent::Registry::default());
+  let waiters=Arc::clone(&concurrent);
+  let timer=TimerDriver::start_with_poll(&waits,config.tick,256,move||{process.poll();waiters.poll();}).map_err(|error|Error::Clock(error.to_string()))?;
   let domain=fresh().map_err(Error::Actor)?;
-  let owner=Arc::new_cyclic(|this|Owner{events:Arc::new(Default::default()),this:this.clone(),state:Mutex::new(ServiceState{closed:false,actors:BTreeMap::new(),life:Default::default(),scoped:BTreeMap::new()}),
+  let owner=Arc::new_cyclic(|this|Owner{concurrent,events:Arc::new(Default::default()),this:this.clone(),state:Mutex::new(ServiceState{closed:false,actors:BTreeMap::new(),life:Default::default(),scoped:BTreeMap::new()}),
    scheduler,waits,timer:Mutex::new(Some(timer)),config,io:Mutex::new(io),local:Mutex::new(None),domain,lifecycle_reports:AtomicUsize::new(0),gate:Arc::new(release::Gate::default()),resources:Arc::new(crate::shared_resources::Registry::new(domain))});
   let weak=Arc::downgrade(&owner);
   vm.register_shutdown_hook(move||{if let Some(owner)=weak.upgrade(){owner.close();}}).map_err(Error::Runtime)?;
@@ -322,9 +332,10 @@ impl Service{
  pub fn shutdown(&self){self.owner.close();}
 }
 struct Slot{ticket:WaitTicket,await_ticket:AwaitTicket,source:WaitSource,result:Option<ValueShape>,image:Arc<CodeImage>}
-struct State{core:Actor,scheduled:bool,wait:Option<Slot>,effect:Option<AwaitRequest>,closed:bool,stopping:bool,exit:Option<ExitReason>,ready:bool,exit_context:Option<Options>}
+struct State{core:Actor,owns_resources:bool,scheduled:bool,wait:Option<Slot>,effect:Option<AwaitRequest>,closed:bool,stopping:bool,exit:Option<ExitReason>,ready:bool,exit_context:Option<Options>}
 pub struct ScheduledActor{
- id:u64,this:Weak<Self>,scheduler:SchedulerHandle,waits:Arc<WaitRegistry>,
+ concurrent:Arc<crate::concurrent::Registry>,
+ id:u64,owner:Weak<Owner>,this:Weak<Self>,scheduler:SchedulerHandle,waits:Arc<WaitRegistry>,
  timeout:Duration,defaults:Options,state:Mutex<State>,
  io:Option<crate::std_io::Handle>,
  process:crate::process::Context,
@@ -393,6 +404,16 @@ impl ScheduledActor{
   diagnostic.directory_hash=Some(state.core.contract().directory_hash);
   diagnostic.code_version=Some(image.version);diagnostic.schema_version=Some(image.state_schema);diagnostic.release=Some(image.release_id);
   diagnostic.deadline_ms=state.core.current_deadline().map(|at|at.saturating_duration_since(Instant::now()).as_millis().min(u64::MAX as u128)as u64);diagnostic
+ }
+ pub(crate) fn admit_tcp_event(&self,handler:u32,arguments:Vec<Value>,options:Options)->Result<Call,Rejected>{
+  let Some(owner)=self.owner.upgrade() else{return Err(Rejected{fault:Fault::Cancelled,arguments});};
+  owner.admit_message(self.id,self.actor_type,handler,arguments,options,false)
+ }
+ pub(crate) fn tcp_event_handler(&self)->Option<u32>{
+  let state=lock(&self.state);
+  let handler=state.core.contract().handlers.iter().find(|h|h.name=="TcpEvent")?;
+  let [socket,kind,data]=handler.arguments.as_slice() else{return None};
+  (socket.shape==ValueShape::U64 && kind.shape==ValueShape::U64 && data.shape==ValueShape::Binary && handler.output.is_none()).then_some(handler.id)
  }
  pub fn id(&self)->u64{self.id}
  pub fn snapshot(&self)->(u64,WireValue){lock(&self.state).core.snapshot()}
@@ -485,6 +506,7 @@ impl ScheduledActor{
   // caller that is still receiving its already committed reply.
   if let Some(budget)=state.core.current_options().and_then(|options|options.shared).filter(|budget|budget.is_request()){budget.fail(Fault::Cancelled);}
   state.closed=true;state.scheduled=false;self.retire_wait(state);state.core.shutdown();
+  if std::mem::take(&mut state.owns_resources){self.concurrent.retire(self.id);}
  }
  fn close_failed_turn(&self,state:&mut State)->bool{
   let Some(fault)=state.core.take_failure() else{return false;};
@@ -522,7 +544,20 @@ impl ScheduledActor{
   state.core.request_upgrade(plan,image)
  }
  pub fn cancel_upgrade(&self,receipt:&Upgrade)->bool{lock(&self.state).core.cancel_upgrade(receipt)}
- fn register(&self,state:&mut State,request:AwaitRequest)->Result<(),Fault>{
+ fn register(&self,state:&mut State,mut request:AwaitRequest)->Result<(),Fault>{
+  // take_request checked cancellation/deadline under this Actor's execution lock.
+  // Immediate host replies can resume the frame directly without a mailbox round trip.
+  let mutex_wait=if let Some((module,op,output))=ucellc_async_mir::builtins::concurrent_operation(&request.callee){
+   if !crate::concurrent::accepts(output,request.result_shape.as_ref()){return Err(invalid("shared resource effect reply signature mismatch"));}
+   let scope=state.core.current_lifetime().ok_or(Fault::Cancelled)?;
+   let value=match self.concurrent.execute(self.id,&scope,module,op,&mut request.arguments,&mut state.owns_resources){
+    Ok(crate::concurrent::Action::Reply(value))=>Some(Value::Ok(Box::new(value))),
+    Err(error)=>Some(Value::Err(Box::new(Value::Text(error)))),
+    Ok(crate::concurrent::Action::Wait)=>None,
+   };
+   if value.is_some(){return state.core.resume(request.ticket,value).map_err(|e|crate::async_actor::fault(&e));}
+   true
+  }else{false};
   let standard_io=ucellc_async_mir::builtins::is_io(&request.callee);
   let local_actor=ucellc_async_mir::builtins::is_local_actor(&request.callee);
   if standard_io&&self.io.is_none(){return Err(invalid("standard I/O is disabled; attach_with_io is required"));}
@@ -539,13 +574,17 @@ impl ScheduledActor{
    let timeout=now.checked_add(self.timeout).ok_or_else(||invalid("await timeout overflow"))?;
    let receive=local_actor&&(request.callee.rsplit_once("_receive_").is_some_and(|(_,id)|id.parse::<u32>().is_ok())||request.callee.ends_with("_wait_any_0")||request.callee.ends_with("_wait_any_or_shutdown_0"));
    let service_accept=request.callee==ucellc_async_mir::builtins::TCP_ACCEPT_SHUTDOWN&&state.core.current_options().and_then(|options|options.shared).is_some_and(|budget|budget.is_control());
-   let deadline=if receive||service_accept||request.callee==ucellc_async_mir::builtins::WAIT_SHUTDOWN||ucellc_async_mir::builtins::timeout_base(&request.callee).is_some(){state.core.current_deadline()}else{Some(state.core.current_deadline().map_or(timeout,|at|at.min(timeout)))};
+   let deadline=if mutex_wait||receive||service_accept||request.callee==ucellc_async_mir::builtins::WAIT_SHUTDOWN||ucellc_async_mir::builtins::timeout_base(&request.callee).is_some(){state.core.current_deadline()}else{Some(state.core.current_deadline().map_or(timeout,|at|at.min(timeout)))};
    let source=WaitSource::Rpc((0x5543454c41574149u128<<64)|u128::from(id));
    (self.waits.register(source,Arc::clone(&image),runnable,deadline),source)
   };
   let ticket=ticket.map_err(|error|invalid(format!("await registry: {error:?}")))?;
   state.wait=Some(Slot{ticket,await_ticket:request.ticket,source,result:request.result_shape.clone(),image});
   if matches!(source,WaitSource::Rpc(_)){state.effect=Some(request);}
+  if mutex_wait{
+   let result=self.claim_effect(state).ok_or(Fault::Cancelled).and_then(|effect|self.concurrent.wait_mutex(effect));
+   if let Err(fault)=result{self.retire_wait(state);return Err(fault);}
+  }
   if standard_io{
    let effect=self.claim_effect(state).ok_or_else(||invalid("standard I/O wait expired before admission"));
    let result=effect.and_then(|effect|self.io.as_ref().unwrap().try_submit(effect).map_err(|(fault,_)|fault));

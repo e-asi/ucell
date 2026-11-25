@@ -1,6 +1,7 @@
-//! 动态通用值（类 `Any` / Erlang Term）模块，支持在同一容器中混装任意类型并接入 Tier 1 Cranelift JIT。
+//! 动态纯数据模块，可在容器中混放数值、字符、atom、字符串、Binary 和嵌套 Term。
+//! [UCT v1 二进制格式](../language/Term二进制格式.md)
 module std_term.
-export_all.
+export [Term, nil/0, bool/1, int/1, uint/1, float/1, atom/1, str/1, bin/1, empty_list/0, empty_tuple/0, empty_map/0, box_term/1, unbox_term/1, push/2, tuple_push/2, at/2, size/1, put/3, get/2, tag/1, is_nil/1, as_bool/1, as_int/1, as_uint/1, as_float/1, as_atom/1, as_str/1, as_bin/1, term_to_binary/1, binary_to_term/1, binary_to_term_with_atoms/2, i8/1, as_i8/1, u8/1, as_u8/1, i16/1, as_i16/1, u16/1, as_u16/1, i32/1, as_i32/1, u32/1, as_u32/1, i128/1, as_i128/1, u128/1, as_u128/1, f32/1, as_f32/1, char/1, as_char/1].
 
 /// 通用动态值枚举，递归容器通过 `Heap<Term>` 托管存储。
 enum Term {
@@ -14,7 +15,17 @@ enum Term {
     Bin(Binary),
     List(Vec<Heap<Term>>),
     Tuple(Vec<Heap<Term>>),
-    Map(Map<atom, Heap<Term>>)
+    Map(Map<atom, Heap<Term>>),
+    I8(i8),
+    U8(u8),
+    I16(i16),
+    U16(u16),
+    I32(i32),
+    U32(u32),
+    I128(i128),
+    U128(u128),
+    F32(f32),
+    Char(char)
 }
 
 /// 构造空值 `Term::Nil`。
@@ -138,7 +149,17 @@ tag(term: Term): atom ->
         Term::Bin(_) -> 'bin';
         Term::List(_) -> 'list';
         Term::Tuple(_) -> 'tuple';
-        Term::Map(_) -> 'map'
+        Term::Map(_) -> 'map';
+        Term::I8(_) -> 'i8';
+        Term::U8(_) -> 'u8';
+        Term::I16(_) -> 'i16';
+        Term::U16(_) -> 'u16';
+        Term::I32(_) -> 'i32';
+        Term::U32(_) -> 'u32';
+        Term::I128(_) -> 'i128';
+        Term::U128(_) -> 'u128';
+        Term::F32(_) -> 'f32';
+        Term::Char(_) -> 'char'
     end.
 
 /// 判断是否为 `Term::Nil`。
@@ -196,3 +217,260 @@ as_bin(term: Term): Option<Binary> ->
         Term::Bin(v) -> Some(v);
         _ -> None
     end.
+
+/// 构造保留 i8 类型的动态值。
+i8(value: i8): Term -> Term::I8(value).
+
+/// 提取 i8，其他变体返回 None。
+as_i8(term: Term): Option<i8> ->
+    case term of Term::I8(value) -> Some(value); _ -> None end.
+
+/// 构造保留 u8 类型的动态值。
+u8(value: u8): Term -> Term::U8(value).
+
+/// 提取 u8，其他变体返回 None。
+as_u8(term: Term): Option<u8> ->
+    case term of Term::U8(value) -> Some(value); _ -> None end.
+
+/// 构造保留 i16 类型的动态值。
+i16(value: i16): Term -> Term::I16(value).
+
+/// 提取 i16，其他变体返回 None。
+as_i16(term: Term): Option<i16> ->
+    case term of Term::I16(value) -> Some(value); _ -> None end.
+
+/// 构造保留 u16 类型的动态值。
+u16(value: u16): Term -> Term::U16(value).
+
+/// 提取 u16，其他变体返回 None。
+as_u16(term: Term): Option<u16> ->
+    case term of Term::U16(value) -> Some(value); _ -> None end.
+
+/// 构造保留 i32 类型的动态值。
+i32(value: i32): Term -> Term::I32(value).
+
+/// 提取 i32，其他变体返回 None。
+as_i32(term: Term): Option<i32> ->
+    case term of Term::I32(value) -> Some(value); _ -> None end.
+
+/// 构造保留 u32 类型的动态值。
+u32(value: u32): Term -> Term::U32(value).
+
+/// 提取 u32，其他变体返回 None。
+as_u32(term: Term): Option<u32> ->
+    case term of Term::U32(value) -> Some(value); _ -> None end.
+
+/// 构造保留 i128 类型的动态值。
+i128(value: i128): Term -> Term::I128(value).
+
+/// 提取 i128，其他变体返回 None。
+as_i128(term: Term): Option<i128> ->
+    case term of Term::I128(value) -> Some(value); _ -> None end.
+
+/// 构造保留 u128 类型的动态值。
+u128(value: u128): Term -> Term::U128(value).
+
+/// 提取 u128，其他变体返回 None。
+as_u128(term: Term): Option<u128> ->
+    case term of Term::U128(value) -> Some(value); _ -> None end.
+
+/// 构造保留 f32 类型的动态值。
+f32(value: f32): Term -> Term::F32(value).
+
+/// 提取 f32，其他变体返回 None。
+as_f32(term: Term): Option<f32> ->
+    case term of Term::F32(value) -> Some(value); _ -> None end.
+
+/// 构造保留 char 类型的动态值。
+char(value: char): Term -> Term::Char(value).
+
+/// 提取 char，其他变体返回 None。
+as_char(term: Term): Option<char> ->
+    case term of Term::Char(value) -> Some(value); _ -> None end.
+
+type BaseToken = {u64, u64, i64, f64, atom, String, Binary};
+type NarrowToken = {u64, i8, u8, i16, u16, i32, u32};
+type WideToken = {u64, i128, u128, f32, char};
+type WireToken = Result<BaseToken, Result<NarrowToken, WideToken>>;
+
+base_token(fields: BaseToken): WireToken -> Ok(fields).
+narrow_token(fields: NarrowToken): WireToken -> Err(Ok(fields)).
+wide_token(fields: WideToken): WireToken -> Err(Err(fields)).
+
+token(tag: u64, n: u64): WireToken -> base_token({tag, n, 0, 0.0, 'nil', "", <<>>}).
+
+// One slot is already reserved for this container. Every Map entry needs
+// both a key and a value, even if the value is an empty container.
+children_fit(depth: u64, written: u64, entries: u64, nodes_per_entry: u64): bool ->
+    limit: u64 = 4095,
+    entries == 0 orelse (depth < 32 andalso entries <= (limit - written) / nodes_per_entry).
+
+enum WireNode { Scalar(WireToken), Container(Term) }
+
+split_term(value: Term): WireNode ->
+    case value of
+        Term::Nil -> WireNode::Scalar(token(0, 0));
+        Term::Bool(v) -> WireNode::Scalar(token(1, if v -> 1; _ -> 0 end));
+        Term::Int(v) -> WireNode::Scalar(base_token({2, 0, v, 0.0, 'nil', "", <<>>}));
+        Term::UInt(v) -> WireNode::Scalar(token(3, v));
+        Term::Float(v) -> WireNode::Scalar(base_token({4, 0, 0, v, 'nil', "", <<>>}));
+        Term::Atom(v) -> WireNode::Scalar(base_token({5, 0, 0, 0.0, v, "", <<>>}));
+        Term::Str(v) -> WireNode::Scalar(base_token({6, 0, 0, 0.0, 'nil', v, <<>>}));
+        Term::Bin(v) -> WireNode::Scalar(base_token({7, 0, 0, 0.0, 'nil', "", v}));
+        Term::I8(v) -> WireNode::Scalar(narrow_token({11, v, 0, 0, 0, 0, 0}));
+        Term::U8(v) -> WireNode::Scalar(narrow_token({12, 0, v, 0, 0, 0, 0}));
+        Term::I16(v) -> WireNode::Scalar(narrow_token({13, 0, 0, v, 0, 0, 0}));
+        Term::U16(v) -> WireNode::Scalar(narrow_token({14, 0, 0, 0, v, 0, 0}));
+        Term::I32(v) -> WireNode::Scalar(narrow_token({15, 0, 0, 0, 0, v, 0}));
+        Term::U32(v) -> WireNode::Scalar(narrow_token({16, 0, 0, 0, 0, 0, v}));
+        Term::I128(v) -> WireNode::Scalar(wide_token({17, v, 0, 0.0, c'\0'}));
+        Term::U128(v) -> WireNode::Scalar(wide_token({18, 0, v, 0.0, c'\0'}));
+        Term::F32(v) -> WireNode::Scalar(wide_token({19, 0, 0, v, c'\0'}));
+        Term::Char(v) -> WireNode::Scalar(wide_token({20, 0, 0, 0.0, v}));
+        Term::List(items) -> WireNode::Container(Term::List(items));
+        Term::Tuple(items) -> WireNode::Container(Term::Tuple(items));
+        Term::Map(entries) -> WireNode::Container(Term::Map(entries))
+    end.
+
+// A growing prefix stays in the caller. Only a container starts another subtree.
+flatten_container(term: Term, depth: u64, written: u64): Result<Vec<WireToken>, String> ->
+    case term of
+        Term::List(items) -> flatten_sequence(8, items, depth, written);
+        Term::Tuple(items) -> flatten_sequence(9, items, depth, written);
+        Term::Map(entries) -> begin
+            if not children_fit(depth, written, len(entries), 2) -> return Err("Term container exceeds depth or node limit"); end;
+            tokens: Vec<WireToken> = vec:new();
+            vec:push(tokens, token(10, len(entries)));
+            pairs: Vec<{atom, Heap<Term>}> = [{key, child} || key := child <- entries];
+            for pair in pairs {
+                used = written + len(tokens) + 1;
+                if used >= 4096 -> return Err("Term exceeds 4096 nodes"); end;
+                {key, boxed} = pair;
+                vec:push(tokens, base_token({5, 0, 0, 0.0, key, "", <<>>}));
+                item: Term = heap_unbox(boxed)?;
+                case split_term(item) of
+                    WireNode::Scalar(t) -> vec:push(tokens, t);
+                    WireNode::Container(container) -> begin
+                        sub = flatten_container(container, depth + 1, used)?;
+                        vec_extend(tokens, sub);
+                    end
+                end;
+            }
+            Ok(tokens)
+        end;
+        _ -> Err("expected Term container")
+    end.
+
+flatten_sequence(kind: u64, items: Vec<Heap<Term>>, depth: u64, written: u64): Result<Vec<WireToken>, String> ->
+    if not children_fit(depth, written, len(items), 1) -> return Err("Term container exceeds depth or node limit"); end,
+    tokens: Vec<WireToken> = vec:new(),
+    vec:push(tokens, token(kind, len(items))),
+    for child in items begin
+        used = written + len(tokens);
+        if used >= 4096 -> return Err("Term exceeds 4096 nodes"); end;
+        item: Term = heap_unbox(child)?;
+        case split_term(item) of
+            WireNode::Scalar(t) -> vec:push(tokens, t);
+            WireNode::Container(container) -> begin
+                sub = flatten_container(container, depth + 1, used)?;
+                vec_extend(tokens, sub);
+            end
+        end;
+    end,
+    Ok(tokens).
+
+/// 将纯数据 Term 编码成 UCT v1，最多 512 KiB、4096 个节点和 32 层子节点。
+term_to_binary(value: Term): Result<Binary, String> ->
+    case split_term(value) of
+        WireNode::Container(container) -> std::term::encode_tokens(flatten_container(container, 0, 0)?);
+        WireNode::Scalar(t) -> begin
+            tokens: Vec<WireToken> = vec:new();
+            vec:push(tokens, t);
+            std::term::encode_tokens(tokens)
+        end
+    end.
+
+/// 解码 UCT v1。默认允许 nil、true、false、ok、error 和 undefined 六个 atom。
+binary_to_term(bytes: Binary): Result<Term, String> ->
+    allowed: Vec<atom> = vec:new(),
+    binary_to_term_with_atoms(bytes, allowed).
+
+/// 额外允许最多 256 个调用方已有的 atom，适用于自定义标签和 Map 键。
+binary_to_term_with_atoms(bytes: Binary, allowed: Vec<atom>): Result<Term, String> ->
+    tokens = std::term::decode_tokens(bytes, allowed)?,
+    stack: Vec<Term> = vec:new(),
+    left_tokens = len(tokens),
+    while left_tokens > 0 begin
+        left_tokens = left_tokens - 1;
+        case clone(tokens[left_tokens]) of
+            Err(Ok(t)) -> begin
+                {kind, i8v, u8v, i16v, u16v, i32v, u32v} = t;
+                if kind == 11 -> vec:push(stack, Term::I8(i8v));
+                   kind == 12 -> vec:push(stack, Term::U8(u8v));
+                   kind == 13 -> vec:push(stack, Term::I16(i16v));
+                   kind == 14 -> vec:push(stack, Term::U16(u16v));
+                   kind == 15 -> vec:push(stack, Term::I32(i32v));
+                   kind == 16 -> vec:push(stack, Term::U32(u32v));
+                   _ -> return Err("invalid numeric Term token");
+                end
+            end;
+            Err(Err(t)) -> begin
+                {kind, i128v, u128v, f32v, charv} = t;
+                if kind == 17 -> vec:push(stack, Term::I128(i128v));
+                   kind == 18 -> vec:push(stack, Term::U128(u128v));
+                   kind == 19 -> vec:push(stack, Term::F32(f32v));
+                   kind == 20 -> vec:push(stack, Term::Char(charv));
+                   _ -> return Err("invalid numeric Term token");
+                end
+            end;
+            Ok(t) -> begin
+                {kind, n, signed, number, symbol, text, binary} = t;
+                if kind == 0 -> vec:push(stack, Term::Nil);
+                   kind == 1 -> vec:push(stack, Term::Bool(n == 1));
+                   kind == 2 -> vec:push(stack, Term::Int(signed));
+                   kind == 3 -> vec:push(stack, Term::UInt(n));
+                   kind == 4 -> vec:push(stack, Term::Float(number));
+                   kind == 5 -> vec:push(stack, Term::Atom(symbol));
+                   kind == 6 -> vec:push(stack, Term::Str(text));
+                   kind == 7 -> vec:push(stack, Term::Bin(binary));
+                   kind == 8 orelse kind == 9 -> begin
+                       items: Vec<Heap<Term>> = vec:new();
+                       cursor = len(stack);
+                       if n > cursor -> return Err("missing Term child"); end;
+                       left = n;
+                       while left > 0 begin
+                           cursor = cursor - 1;
+                           left = left - 1;
+                           v = clone(stack[cursor]);
+                           child: Heap<Term> = heap_new(v)?;
+                           vec:push(items, child);
+                       end
+                       vec_truncate(stack, cursor);
+                       if kind == 8 -> vec:push(stack, Term::List(items));
+                          _ -> vec:push(stack, Term::Tuple(items))
+                       end
+                   end;
+                   _ -> begin
+                       entries: Map<atom, Heap<Term>> = map:new();
+                       cursor = len(stack);
+                       if n > cursor / 2 -> return Err("missing Term Map value"); end;
+                       left = n;
+                       while left > 0 begin
+                           cursor = cursor - 2;
+                           left = left - 1;
+                           case clone(stack[cursor + 1]) of
+                               Term::Atom(key) -> begin
+                                   child: Heap<Term> = heap_new(clone(stack[cursor]))?;
+                                   map:put(entries, key, child);
+                               end;
+                               _ -> return Err("missing Term Map key");
+                           end
+                       end
+                       vec_truncate(stack, cursor);
+                       vec:push(stack, Term::Map(entries));
+                   end
+                end
+            end
+        end
+    end,
+    case vec:pop(stack) of Some(v) -> Ok(v); None -> Err("missing Term root") end.

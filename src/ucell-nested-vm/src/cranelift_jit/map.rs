@@ -14,6 +14,7 @@ use super::{JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY};
 pub(super) struct OrderedTable<K, V> {
     pub entries: Vec<Option<(K, V)>>,
     pub index: HashMap<K, usize>,
+    ordinal_cursor: (usize, usize),
 }
 
 impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
@@ -21,6 +22,7 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         Self {
             entries: Vec::new(),
             index: HashMap::new(),
+            ordinal_cursor: (0, 0),
         }
     }
 
@@ -28,6 +30,7 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         Self {
             entries: Vec::with_capacity(cap),
             index: HashMap::with_capacity(cap),
+            ordinal_cursor: (0, 0),
         }
     }
 
@@ -85,6 +88,7 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         Q: Hash + Eq + ?Sized,
     {
         let pos = self.index.remove(key)?;
+        self.ordinal_cursor = (0, 0);
         let (_, val) = self.entries.get_mut(pos)?.take()?;
         if self.entries.len() > 64 && self.index.len() * 2 < self.entries.len() {
             self.compact();
@@ -101,6 +105,20 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
             compacted.push(Some(entry));
         }
         self.entries = compacted;
+        self.ordinal_cursor = (0, 0);
+    }
+
+    // A forward traversal visits each physical slot once, including tombstones.
+    fn at(&mut self, ordinal: usize) -> Option<(&(K, V), usize)> {
+        if ordinal >= self.len() { return None; }
+        if self.len() == self.entries.len() {
+            return Some((self.entries[ordinal].as_ref()?, 1));
+        }
+        let (rank, start) = if ordinal >= self.ordinal_cursor.0 { self.ordinal_cursor } else { (0, 0) };
+        let (offset, entry) = self.entries[start..].iter().enumerate()
+            .filter_map(|(i, e)| Some((i, e.as_ref()?))).nth(ordinal - rank)?;
+        self.ordinal_cursor = (ordinal, start + offset);
+        Some((entry, offset + 1))
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = &(K, V)> {
@@ -157,6 +175,43 @@ impl JitMap {
             }
         }
     }
+}
+
+/// Load one insertion-ordered entry for MIR Map ordinal traversal. The key
+/// occupies the first slot; String keys need a new independently mutable text.
+pub(super) extern "C" fn jit_map_at(ctx: *mut JitContext, handle: u64, index: u64, text_key: u8) {
+    let ctx = unsafe { &mut *ctx };
+    let mut load = || -> Option<()> {
+        let map = ctx.maps.get_mut(usize::try_from(handle).ok()?)?;
+        let index = usize::try_from(index).ok()?;
+        let cost = match map {
+            JitMap::Scalar { entries, .. } => {
+                let (&(key, value), cost) = entries.at(index)?;
+                ctx.vec_tmp[..2].copy_from_slice(&[key, value]);
+                cost
+            }
+            JitMap::Multi { entries, .. } => {
+                let ((key, value), cost) = entries.at(index)?;
+                let [key] = key.as_slice() else { return None };
+                ctx.vec_tmp[0] = *key;
+                ctx.vec_tmp.get_mut(1..=value.len())?.copy_from_slice(value);
+                cost
+            }
+        };
+        ctx.slice_fuel = ctx.slice_fuel.saturating_sub(cost as i64);
+        if ctx.slice_fuel < 0 && super::jit_safepoint(ctx) != 0 {
+            return None;
+        }
+        if text_key != 0 {
+            let id = usize::try_from(ctx.vec_tmp[0]).ok()?;
+            let len = ctx.map_strings.get_index(id)?.len();
+            if !check_mem(ctx, len) { return None; }
+            ctx.vec_tmp[0] = ctx.texts.len() as u64;
+            ctx.texts.push(ctx.map_strings.get_index(id)?.to_string());
+        }
+        Some(())
+    };
+    if load().is_none() && ctx.fault == 0 { ctx.fault = FAULT_INVALID_VALUE; }
 }
 
 pub(super) fn check_mem(ctx: &mut JitContext, extra_bytes: usize) -> bool {

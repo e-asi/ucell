@@ -898,6 +898,24 @@ fn lower_single_op(
         }
         Op::Index { dest, source, index } => {
             let shape = &func.kinds[source.0];
+            if let ValueShape::Map(_) = shape {
+                let (key, value) = shape.map_parts().map_err(|e| e.0)?;
+                let is_text = builder.ins().iconst(types::I8, i64::from(*key == ValueShape::HeapText));
+                builder.ins().call(helpers.map_at, &[ctx_ptr, regs[source.0][0], regs[index.0][0], is_text]);
+                check_ctx_fault(builder, ctx_ptr, fault_block);
+                let layout = ShapeLayout::of(&func.kinds[dest.0]).ok_or("unsupported Map entry")?;
+                let mut entry = Vec::with_capacity(layout.slots.len());
+                for (slot, ty) in layout.slots.into_iter().enumerate() {
+                    let word = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_VEC_TMP + slot as i32 * 8);
+                    entry.push(unpack_slot_from_i64(builder, word, ty));
+                }
+                if needs_deep_clone(value) {
+                    let cloned = lower_deep_clone(builder, value, &entry[1..], ctx_ptr, fault_block, helpers, clone_shapes)?;
+                    entry.truncate(1);
+                    entry.extend(cloned);
+                }
+                return Ok(Some((*dest, entry)));
+            }
             let offset = if *shape == ValueShape::Binary { OFF_BINARY_HEADERS_PTR } else { OFF_VEC_HEADERS_PTR };
             let (data, len) = index_read.view.unwrap_or_else(|| {
                 let header = sequence_header(builder, ctx_ptr, regs[source.0][0], offset);

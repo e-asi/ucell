@@ -172,7 +172,7 @@ impl<F>PinnedCallback<F>{
  /// Returning R directly was NOT safe when R contained the moved callback
  /// (or its guest-owned native state): the wrapper's ImagePin would be
  /// dropped while R still carried a callable pointer into the old DLL.
- /// The result is therefore wrapped in PinnedResource<R> and retains
+ /// The result is therefore wrapped in `PinnedResource<R>` and retains
  /// the same classified residency reason until the result is dropped.
  pub fn run<R>(mut self,call:impl FnOnce(F)->R)->PinnedResource<R>{
   let callback=self.callback.take().expect("callback alive");

@@ -3,6 +3,46 @@ use std::sync::{Arc,atomic::AtomicBool};
 use ucellc_mir::sum_layout::Value;
 
 #[test]
+fn std_network_modules_exchange_packets_and_http_on_one_tcp_stream() {
+    let source = r#"
+        fn main() -> Result<bool, String> {
+            addresses = std_dns:resolve_timeout("localhost", 80, 2000)?;
+            assert(len(addresses) > 0);
+            listener = std_tcp:listen_timeout("127.0.0.1:0", 2000)?;
+            address = std_tcp:sockname(listener)?;
+            client = std_tcp:connect_timeout(address, 2000)?;
+            server = std_tcp:accept_timeout(listener, 2000)?;
+            peer = std_tcp:peername(server)?;
+            assert(str_contains(peer, "127.0.0.1:"));
+            assert(std_tcp:send_packet_timeout(client, std_tcp::Packet::Packet2, <<7, 8>>, 2000)? == 2);
+            packet = std_tcp:recv_packet_or_shutdown_timeout(server, std_tcp::Packet::Packet2, 64, 2000)?;
+            assert(case packet of Some(<<7, 8>>) -> true; _ -> false end);
+            assert(std_tcp:send_packet_timeout(server, std_tcp::Packet::Packet4, <<>>, 2000)? == 0);
+            empty = std_tcp:recv_packet(client, std_tcp::Packet::Packet4, 64)?;
+            assert(case empty of Some(<<>>) -> true; _ -> false end);
+            std_http1:send_request(client, "POST", "/echo", "localhost", std_json:parse("{}")?, <<1, 2>>, 2000)?;
+            request = std_http1:recv_request_head(server, 2000)?;
+            assert(std_option:is_some(request));
+            request_body = std_tcp:recv_exact_timeout(server, 2, 2000)?;
+            assert(case request_body of <<1, 2>> -> true; _ -> false end);
+            std_http1:send_response(server, 200, std_json:parse("{}")?, <<2, 1>>, 2000)?;
+            response = std_http1:recv_response_head(client, 2000)?;
+            assert(std_option:is_some(response));
+            response_body = std_tcp:recv_exact_timeout(client, 2, 2000)?;
+            assert(case response_body of <<2, 1>> -> true; _ -> false end);
+            assert(std_tcp:close(client)?);
+            assert(std_tcp:close(server)?);
+            return std_tcp:close(listener);
+        }
+    "#;
+    let runtime = Runtime { io: Some(Default::default()), ..Default::default() };
+    let result = evaluate_with_runtime(source, Mode::Program, Options::default(), runtime)
+        .unwrap_or_else(|diagnostics| panic!("{diagnostics:?}"));
+    assert_eq!(result.outcome.error, None);
+    assert_eq!(result.outcome.reply, Some(Value::Ok(Box::new(Value::Bool(true)))));
+}
+
+#[test]
 fn service_lifecycle_arguments_and_shutdown_are_service_scoped_without_io(){
  let context=ucell_nested_vm::process::Context::new(vec!["hello world".into(),"你好".into(),"--json".into()],Arc::new(AtomicBool::new(false))).unwrap();
  let other=ucell_nested_vm::process::Context::default();

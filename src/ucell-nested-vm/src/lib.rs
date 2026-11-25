@@ -47,6 +47,7 @@ pub mod call_stack;
 pub mod async_actor;
 pub mod wait_timer;
 pub mod scheduled_actor;
+mod concurrent;
 pub mod service_events;
 pub mod std_io;
 pub mod process;

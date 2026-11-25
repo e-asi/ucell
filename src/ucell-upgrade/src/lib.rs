@@ -822,7 +822,7 @@ pub fn migrate_additive_batch(
 /// Require explicit, live quiescence capabilities before migrating
 /// states associated with a homogeneous group of Actors.
 ///
-/// An ActorPause<M> is issued while the runtime closes new ingress;
+/// An `ActorPause<M>` is issued while the runtime closes new ingress;
 /// the capability becomes quiescent only AFTER its queued turns finish.
 /// The release
 /// coordinator MUST keep the capabilities alive through its schema,

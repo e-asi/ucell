@@ -1,0 +1,391 @@
+# .cer 系统原语 API
+
+`std::net::tcp_listen` 这类名字由编译器注册，普通 `.cer` 源码可以直接调用。表达式中的 `::` 组成限定路径。比如 `std::binary::concat(a, b)` 按完整名字调用内建原语，`std_binary:concat(a, b)` 通过单冒号调用标准库封装。[语言参考](../language/语言参考.md#挂起与系统-io) · [`std_tcp` 封装](../../stdlib/std/tcp.cer) · [Rust 与 C ABI 参考](README.md)
+
+## 权限、挂起与错误
+
+- 文件和网络操作需要 `--allow-io`。文件路径受 `--io-root DIR` 限制，网络调用还受宿主配置的字节、套接字与在途操作限额约束。
+- 编译器会为下表所有 `std::fs`、`std::net`、`std::http2`、`std::http3` 和 `std::ws` 原语生成同签名加 `_timeout` 的版本，唯一新增的入参是末尾的 `timeout_ms: u64`，单位为毫秒。执行仍受调用者的总期限约束。定时器、进程和纯值操作使用各自的表中签名。
+- 文件与网络 I/O 会挂起。编译器会沿函数调用链推导可挂起性，也可以显式写 `await`。用 `ucell run FILE.cer --check --allow-io` 检查只涉及 I/O 的签名，不执行程序。
+- TCP/TLS 句柄属于创建它们的 VM。监听器和已连接套接字承担不同操作。被取消的读取或写入可能已经消耗部分字节，运行时会关闭该连接。帧和分隔符读取在正常 EOF 返回 `Ok(None)`，空长度帧则返回 `Ok(Some(<<>>))`。帧中途 EOF 或超限返回错误。
+- 纯值操作不需要 I/O 授权。类型、燃料和内存限制按执行配置生效。
+
+## Cranelift JIT 支持范围
+
+手册中的 238 个 `std::...` 签名分属以下三类。超时变体单独计入。
+
+| 类别 | 数量 | 执行方式 |
+| --- | ---: | --- |
+| 纯值原语 | 57 | **全部可从 Cranelift JIT 调用。** 包括 `std::text`、`std::binary`、`std::json`、`std::config`、`std::http` 和 `std::term`。Cranelift 编译调用代码，通过桥接执行与 MIR 共用的 Rust codec。 |
+| 异步宿主原语 | 142 | `std::fs`、`std::net`、`std::http2`、`std::http3`、`std::ws`、`std::time`、`std::env`、`std::process` 由异步宿主处理。需要等待时任务交还调度器。等待前后符合编译条件的计算段可以在 Cranelift 上执行。 |
+| 本域共享资源原语 | 39 | `std::table`、`std::atomic`、`std::mutex` 属于 Actor 宿主。无竞争的操作在当前执行片内完成；需要等待的锁将任务挂起。计算段沿用 JIT 资格检查。 |
+
+普通 `.cer` 函数及标准库封装共用 JIT 的资格检查。分层执行达到热点阈值后会尝试编译。要验证一个纯值原语实际走 JIT，使用 `Engine::CraneliftJit` 运行，并断言 `outcome.stats.backend == "cranelift-jit"`。现有测试会逐项检查 57 个原语的后端与 MIR 返回值。TCP 回归测试覆盖了挂起后在 JIT 段执行拼接。[JIT 原语与 TCP 恢复测试](../../src/ucell-nested-vm/src/cranelift_jit/tests.rs)
+
+## 封装示例
+
+```cer
+recv_small_packet(socket: u64): Result<Option<Binary>, String> ->
+    std::net::tcp_read_frame2_timeout(socket, 4096, 1000).
+```
+
+该封装最多读取一个 4096 字节的 2 字节长度帧，为操作指定 1000 毫秒超时。对端正常结束发送时得到 `Ok(None)`。
+
+## 计时、参数和停机
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::time::sleep_ms(milliseconds: u64) -> void` | 挂起当前任务至少指定毫秒数，受调用的取消和执行期限约束。 |
+| `std::time::monotonic_ms() -> u64` | 读取进程上下文的单调毫秒计数，用于计算间隔与剩余预算。 |
+| `std::env::args() -> Vec<String>` | 读取服务或程序传入的参数快照，排除工具选项、源码路径和程序名。 |
+| `std::process::wait_shutdown() -> void` | 挂起到停机信号到达，已有信号时立即完成。 |
+| `std::process::shutdown_requested() -> bool` | 查询当前服务是否收到停机请求。 |
+| `std::process::request_shutdown() -> bool` | 提交停机请求。首次成功设置标志时返回 `true`。 |
+| `std::time::monotonic_us() -> u64` | 返回当前进程上下文的单调微秒计数，用于计算间隔。 |
+| `std::time::unix_ms() -> i64` | 返回自 Unix 纪元起的有符号毫秒数，系统校时可使时间倒退。 |
+
+## 文件 I/O
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::fs::read(path: String, max_bytes: u64) -> Result<Binary, String>` | 读取根目录允许范围内的整个文件。超出 `max_bytes` 返回错误。 |
+| `std::fs::read_text(path: String, max_bytes: u64) -> Result<String, String>` | 限量读取文件并严格解码 UTF-8。 |
+| `std::fs::write(path: String, bytes: Binary) -> Result<u64, String>` | 创建或截断文件并写入原始字节，返回字节数。 |
+| `std::fs::write_text(path: String, text: String) -> Result<u64, String>` | 创建或截断文件并写入 UTF-8，返回字节数。 |
+| `std::fs::append(path: String, bytes: Binary) -> Result<u64, String>` | 追加字节并返回本次写入的字节数，文件不存在时创建。 |
+| `std::fs::append_text(path: String, text: String) -> Result<u64, String>` | 追加 UTF-8 文本并返回本次写入的字节数，文件不存在时创建。 |
+| `std::fs::size(path: String) -> Result<u64, String>` | 返回普通文件当前的字节数。 |
+| `std::fs::read_range(path: String, offset: u64, max_bytes: u64) -> Result<Binary, String>` | 从字节偏移开始读至多 max_bytes 个字节，EOF 返回空 Binary。 |
+
+## TCP、TLS 和 DNS
+
+监听与直连地址使用 `IP:port`，IPv6 地址用方括号。文件和网络传输的实现上限为 512 KiB，宿主可以设置更低的上限。分隔符、长度前缀与已读的后续字节由同一 socket 驱动维护。
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::net::tcp_exchange(address: String, request: Binary, max_bytes: u64) -> Result<Binary, String>` | 连接、发送请求、关闭写半边，再读取响应直到 EOF。限制响应长度。 |
+| `std::net::tcp_listen(address: String) -> Result<u64, String>` | 绑定数值 IP 地址与端口，返回监听器句柄。端口 0 由系统分配。 |
+| `std::net::tls_listen(address: String, certificate: String, key: String) -> Result<u64, String>` | 绑定 TLS 监听器，证书链与私钥使用 PEM。通过 `tcp_accept` 接收连接。 |
+| `std::net::tls_connect(address: String, server_name: String) -> Result<u64, String>` | 以编译进来的公共根证书验证服务。`server_name` 用于 SNI 与证书验证，握手成功才返回。 |
+| `std::net::tls_connect_with_ca(address: String, server_name: String, ca: String) -> Result<u64, String>` | 以指定的 PEM CA 验证服务，其余连接与握手语义同 `tls_connect`。 |
+| `std::net::tcp_connect(address: String) -> Result<u64, String>` | 连接数值 IP 地址与端口，返回连接句柄。 |
+| `std::net::tcp_accept(listener: u64) -> Result<u64, String>` | 在监听器上等待一个连接。多个任务可以使用同一个监听器。 |
+| `std::net::tcp_accept_or_shutdown(listener: u64) -> Result<u64, String>` | 等待连接或服务停机。停机返回 `Err`。 |
+| `std::net::tcp_read_frame_or_shutdown(socket: u64, max_bytes: u64) -> Result<Option<Binary>, String>` | 读取 4 字节长度帧，正常 EOF 或停机返回 `Ok(None)`。 |
+| `std::net::tcp_read_frame2_or_shutdown(socket: u64, max_bytes: u64) -> Result<Option<Binary>, String>` | 读取 2 字节长度帧，正常 EOF 或停机返回 `Ok(None)`。 |
+| `std::net::tcp_read_line_or_shutdown(socket: u64, max_bytes: u64) -> Result<Option<Binary>, String>` | 读取一行，正常 EOF 或停机返回 `Ok(None)`。 |
+| `std::net::tcp_read(socket: u64, max_bytes: u64) -> Result<Binary, String>` | 读取当前可用的一段字节，最多 `max_bytes`。正常 EOF 返回空 `Binary`。 |
+| `std::net::tcp_read_exact(socket: u64, bytes: u64) -> Result<Binary, String>` | 读取正好 `bytes` 个字节，提前 EOF 返回错误。 |
+| `std::net::tcp_read_exact_or_shutdown(socket: u64, bytes: u64) -> Result<Binary, String>` | 读取正好 `bytes` 个字节。提前 EOF 或停机返回错误。 |
+| `std::net::tcp_write(socket: u64, bytes: Binary) -> Result<u64, String>` | 写入全部原始字节，成功返回正文长度。 |
+| `std::net::tcp_close(socket: u64) -> Result<bool, String>` | 关闭连接或监听器。句柄已失效时返回 `Ok(false)`。 |
+| `std::net::tcp_local_addr(socket: u64) -> Result<String, String>` | 查询连接或监听器的本地地址。 |
+| `std::net::tcp_peer_addr(socket: u64) -> Result<String, String>` | 查询连接对端地址。监听器没有对端。 |
+| `std::net::tcp_read_frame(socket: u64, max_bytes: u64) -> Result<Option<Binary>, String>` | 读取一个 4 字节大端长度帧。结果去掉长度头。 |
+| `std::net::tcp_write_frame(socket: u64, bytes: Binary) -> Result<u64, String>` | 在正文前加 4 字节大端长度头并发送，返回正文长度。 |
+| `std::net::tcp_read_frame2(socket: u64, max_bytes: u64) -> Result<Option<Binary>, String>` | 读取一个 2 字节大端长度帧。结果去掉长度头。 |
+| `std::net::tcp_write_frame2(socket: u64, bytes: Binary) -> Result<u64, String>` | 在正文前加 2 字节大端长度头并发送，正文最多 65535 字节。 |
+| `std::net::tcp_read_line(socket: u64, max_bytes: u64) -> Result<Option<Binary>, String>` | 读取 LF 终止的行，结果去掉 LF。 |
+| `std::net::tcp_write_line(socket: u64, bytes: Binary) -> Result<u64, String>` | 发送一行并追加 LF。正文已有 LF 时返回错误。 |
+| `std::net::tcp_read_until(socket: u64, delimiter: Binary, max_bytes: u64) -> Result<Option<Binary>, String>` | 读到指定分隔符，结果包含分隔符。分隔符长度为 1–8 字节。 |
+| `std::net::tcp_read_until_or_shutdown(socket: u64, delimiter: Binary, max_bytes: u64) -> Result<Option<Binary>, String>` | 读到分隔符，正常 EOF 或停机返回 `Ok(None)`。 |
+| `std::net::resolve(host: String, port: u64) -> Result<Vec<String>, String>` | 解析域名与端口，返回去重后的数值 IP 地址加端口，最多 16 条。 |
+| `std::net::tcp_nodelay(socket: u64) -> Result<bool, String>` | 读取已连接 TCP 或 TLS 套接字的 TCP_NODELAY 设置。 |
+| `std::net::tcp_set_nodelay(socket: u64, enabled: bool) -> Result<bool, String>` | 设置已连接 TCP 或 TLS 套接字的 TCP_NODELAY，成功返回 Ok(true)。 |
+| `std::net::tcp_read_or_shutdown(socket: u64, max_bytes: u64) -> Result<Binary, String>` | 读取一段原始字节，正常 EOF 返回空 Binary，服务关闭返回 Err。 |
+| `std::net::tcp_set_active(socket: u64, mode: u64, count: u64, packet: u64, max_bytes: u64) -> Result<bool, String>` | 控制 Actor 设置 0 被动、1 单次、2 持续或 3 计数模式。计数模式传 1–32767，其他模式传 0。packet 为 0 原始、1 行、2 或 4 字节长度头。 |
+
+主动读取使用控制 Actor 的无返回值处理器 `TcpEvent(socket: u64, kind: u64, data: Binary)`。kind 是数据 0、额度耗尽 1、EOF 2 或错误 3。仅计数模式发送额度耗尽消息，已完成的数据按收取顺序进入邮箱。切回被动读取时，运行时保留正在组装的帧。用 `std_tcp:active`、`active_once`、`active_n`、`passive` 可以省去底层的模式编号。
+
+## UTF-8 和二进制
+
+编解码和字节拼接受 512 KiB 的值限额约束。Hex 编码每个输入字节产生两个字符，因此单次可编码的输入最多 256 KiB。具体 VM 配置可施加更低的内存和输出限额。
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::text::encode_utf8(text: String) -> Binary` | 使用 UTF-8 将字符串转换为字节。 |
+| `std::text::decode_utf8(bytes: Binary) -> Result<String, String>` | 严格校验 UTF-8。非法编码返回 `Err`。 |
+| `std::binary::hex_encode(bytes: Binary) -> String` | 生成小写 Hex 文本，每字节两个字符。 |
+| `std::binary::hex_decode(text: String) -> Result<Binary, String>` | 解码偶数个十六进制字符。支持大小写，拒绝空白和符号。 |
+| `std::binary::concat(left: Binary, right: Binary) -> Result<Binary, String>` | 依顺序拼接两个字节串。超过 codec 限额时报执行错误。 |
+| `std::binary::concat_parts(parts: Vec<Binary>) -> Result<Binary, String>` | 依顺序拼接所有字节串。超过 codec 限额时报执行错误。 |
+| `std::binary::base64_encode(bytes: Binary) -> String` | 使用标准字母表编码 Base64，末尾按需添加填充。 |
+| `std::binary::base64_decode(text: String) -> Result<Binary, String>` | 解码带标准填充的 Base64。非法字符、空白或错误的填充返回 Err。 |
+| `std::binary::base64url_encode(bytes: Binary) -> String` | 使用 URL 安全字母表编码 Base64，省略填充。 |
+| `std::binary::base64url_decode(text: String) -> Result<Binary, String>` | 解码无填充的 URL 安全 Base64。非法输入返回 Err。 |
+| `std::binary::find(bytes: Binary, pattern: Binary) -> Option<u64>` | 返回首次匹配的字节偏移。空模式匹配偏移 0。 |
+| `std::binary::starts_with(bytes: Binary, prefix: Binary) -> bool` | 按原始字节比较前缀。 |
+| `std::binary::ends_with(bytes: Binary, suffix: Binary) -> bool` | 按原始字节比较后缀。 |
+| `std::text::trim(text: String) -> String` | 去掉两端的 Unicode 空白。 |
+| `std::text::lower_ascii(text: String) -> String` | 将 ASCII 大写字母转为小写，保留其他字符。 |
+| `std::text::upper_ascii(text: String) -> String` | 将 ASCII 小写字母转为大写，保留其他字符。 |
+
+## JSON
+
+解析限制为 512 KiB 文本、32 层和 65,536 个值节点。`Json` 内部布局由运行时管理。
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::json::parse(text: String) -> Result<Json, String>` | 解析完整 JSON 文本。拒绝重复键和尾随内容。 |
+| `std::json::stringify(value: Json) -> String` | 把 `Json` 转为紧凑 JSON 文本，对象键按顺序写出。 |
+| `std::json::null() -> Json` | 构造 JSON null。 |
+| `std::json::boolean(value: bool) -> Json` | 构造 JSON 布尔值。 |
+| `std::json::integer(value: i64) -> Json` | 构造 JSON 有符号整数。 |
+| `std::json::unsigned(value: u64) -> Json` | 构造 JSON 无符号整数。 |
+| `std::json::string(value: String) -> Json` | 构造 JSON 字符串。 |
+| `std::json::array(values: Vec<Json>) -> Json` | 将 `Vec<Json>` 转为 JSON 数组。 |
+| `std::json::object(fields: Map<String, Json>) -> Json` | 将字符串键的 `Map` 转为 JSON 对象。 |
+| `std::json::get(object: Json, key: String) -> Option<Json>` | 按键查找对象字段。缺失或非对象返回 `None`。 |
+| `std::json::at(array: Json, index: u64) -> Option<Json>` | 按从零开始的下标查找数组元素。越界或非数组返回 `None`。 |
+| `std::json::as_string(value: Json) -> Option<String>` | 读取 JSON 字符串。其它类型返回 `None`。 |
+| `std::json::as_i64(value: Json) -> Option<i64>` | 读取可表示为 `i64` 的 JSON 整数。其它值返回 `None`。 |
+| `std::json::as_u64(value: Json) -> Option<u64>` | 读取可表示为 `u64` 的 JSON 整数。其它值返回 `None`。 |
+| `std::json::as_bool(value: Json) -> Option<bool>` | 读取 JSON 布尔值。其它类型返回 `None`。 |
+| `std::json::is_null(value: Json) -> bool` | 判断 `Json` 是否为 null。 |
+| `std::json::len(value: Json) -> Option<u64>` | 获取数组或对象的元素个数。其它类型返回 `None`。 |
+| `std::json::float64(value: f64) -> Result<Json, String>` | 构造有限浮点数，NaN 和无穷大返回 Err。 |
+| `std::json::as_f64(value: Json) -> Option<f64>` | 把 JSON 数字转换为有限 f64，可能按浮点精度舍入。 |
+| `std::json::keys(value: Json) -> Option<Vec<String>>` | 返回按字典序排列的对象键，其他类型返回 None。 |
+
+## 配置
+
+解析输入最多 512 KiB，配置键最多 4,096 个，单个键最长 192 字节。节名和键均受 ASCII 字符规则约束。
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::config::parse(text: String) -> Result<Json, String>` | 把配置文本解析为以字符串为值的对象。节名与键组合成扁平路径。 |
+| `std::config::merge(base: Json, overlay: Json) -> Result<Json, String>` | 递归合并两个配置对象，右侧覆盖同名值。 |
+| `std::config::get(config: Json, path: String) -> Option<Json>` | 按配置路径查值。先查完整键，再按点分隔访问嵌套对象。 |
+| `std::config::string(config: Json, path: String, default: String) -> String` | 读字符串，也可把数值和布尔值转换成文本。缺失或非标量用默认值。 |
+| `std::config::integer(config: Json, path: String, default: i64) -> Result<i64, String>` | 读取 `i64` 配置。缺失用默认值，格式无效返回 `Err`。 |
+| `std::config::boolean(config: Json, path: String, default: bool) -> Result<bool, String>` | 读取布尔配置。缺失用默认值，格式无效返回 `Err`。 |
+| `std::config::required(config: Json, path: String) -> Result<String, String>` | 读取必填字符串。缺失或类型错误返回 `Err`。 |
+| `std::config::keys(config: Json) -> Result<Vec<String>, String>` | 列出顶层键，按键排序。 |
+| `std::config::set(config: Json, path: String, value: String) -> Result<Json, String>` | 在配置对象中设置字符串值并返回新对象。 |
+
+## HTTP/1.x 报文
+
+头部解析上限为 16 KiB 和 100 个头字段。完整报文解析上限为 64 KiB。解析头部可报告 `chunked`，调用者从连接读完分块后可单独解码。完整请求和响应解析使用已知长度，头部解析会拒绝同时出现的 Transfer-Encoding 和 Content-Length。
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::http::parse_head(data: Binary) -> Result<Json, String>` | 解析 HTTP/1.x 请求起始行和头部，可在正文到达前调用。 |
+| `std::http::parse_request(data: Binary) -> Result<Json, String>` | 解析带已知长度正文的完整 HTTP/1.x 请求，返回消费字节数，正文表示为 Hex。 |
+| `std::http::parse_response_head(data: Binary) -> Result<Json, String>` | 解析 HTTP/1.x 响应状态行和头部，报告长度和传输编码。 |
+| `std::http::parse_response(data: Binary) -> Result<Json, String>` | 解析带已知长度正文的完整 HTTP/1.x 响应，返回消费字节数，正文表示为 Hex。 |
+| `std::http::build_response(status: u64, headers: Json, body: Binary) -> Result<Binary, String>` | 按状态码、头字段和正文构造 HTTP/1.1 响应，并生成长度与连接头。 |
+| `std::http::build_request(method: String, target: String, host: String, headers: Json, body: Binary) -> Result<Binary, String>` | 按方法、目标路径、Host、头字段和正文构造 HTTP/1.1 请求。自动生成 Host 和 Content-Length。 |
+| `std::http::chunk_size(line: Binary) -> Result<u64, String>` | 按十六进制解释 HTTP 分块长度行，忽略分块扩展。 |
+| `std::http::decode_chunked(data: Binary, max_bytes: u64) -> Result<Binary, String>` | 解码完整 chunked 正文，校验终止块、尾字段与解码字节上限。 |
+| `std::http::header(message: Json, name: String) -> Option<String>` | 按不区分 ASCII 大小写的名字读取已解析报文的头字段。 |
+| `std::http::encode_chunked(body: Binary) -> Result<Binary, String>` | 把最多 64 KiB 的正文编码为完整分块正文，包含终止块。 |
+
+## 文件与网络超时变体
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::fs::read_timeout(path: String, max_bytes: u64, timeout_ms: u64) -> Result<Binary, String>` | 与 `std::fs::read` 行为相同，按操作限定等待时间。 |
+| `std::fs::read_text_timeout(path: String, max_bytes: u64, timeout_ms: u64) -> Result<String, String>` | 与 `std::fs::read_text` 行为相同，按操作限定等待时间。 |
+| `std::fs::write_timeout(path: String, bytes: Binary, timeout_ms: u64) -> Result<u64, String>` | 与 `std::fs::write` 行为相同，按操作限定等待时间。 |
+| `std::fs::write_text_timeout(path: String, text: String, timeout_ms: u64) -> Result<u64, String>` | 与 `std::fs::write_text` 行为相同，按操作限定等待时间。 |
+| `std::net::tcp_exchange_timeout(address: String, request: Binary, max_bytes: u64, timeout_ms: u64) -> Result<Binary, String>` | 与 `std::net::tcp_exchange` 行为相同，按操作限定等待时间。 |
+| `std::net::tcp_listen_timeout(address: String, timeout_ms: u64) -> Result<u64, String>` | 与 `std::net::tcp_listen` 行为相同，按操作限定等待时间。 |
+| `std::net::tls_listen_timeout(address: String, certificate: String, key: String, timeout_ms: u64) -> Result<u64, String>` | 与 `std::net::tls_listen` 行为相同，按操作限定等待时间。 |
+| `std::net::tls_connect_timeout(address: String, server_name: String, timeout_ms: u64) -> Result<u64, String>` | 与 `std::net::tls_connect` 行为相同，按操作限定等待时间。 |
+| `std::net::tls_connect_with_ca_timeout(address: String, server_name: String, ca: String, timeout_ms: u64) -> Result<u64, String>` | 与 `std::net::tls_connect_with_ca` 行为相同，按操作限定等待时间。 |
+| `std::net::tcp_connect_timeout(address: String, timeout_ms: u64) -> Result<u64, String>` | 与 `std::net::tcp_connect` 行为相同，按操作限定等待时间。 |
+| `std::net::tcp_accept_timeout(listener: u64, timeout_ms: u64) -> Result<u64, String>` | 与 `std::net::tcp_accept` 行为相同，按操作限定等待时间。 |
+| `std::net::tcp_accept_or_shutdown_timeout(listener: u64, timeout_ms: u64) -> Result<u64, String>` | 与 `std::net::tcp_accept_or_shutdown` 行为相同，按操作限定等待时间。 |
+| `std::net::tcp_read_frame_or_shutdown_timeout(socket: u64, max_bytes: u64, timeout_ms: u64) -> Result<Option<Binary>, String>` | 与 `std::net::tcp_read_frame_or_shutdown` 行为相同，按操作限定等待时间。 |
+| `std::net::tcp_read_frame2_or_shutdown_timeout(socket: u64, max_bytes: u64, timeout_ms: u64) -> Result<Option<Binary>, String>` | 与 `std::net::tcp_read_frame2_or_shutdown` 行为相同，按操作限定等待时间。 |
+| `std::net::tcp_read_line_or_shutdown_timeout(socket: u64, max_bytes: u64, timeout_ms: u64) -> Result<Option<Binary>, String>` | 与 `std::net::tcp_read_line_or_shutdown` 行为相同，按操作限定等待时间。 |
+| `std::net::tcp_read_timeout(socket: u64, max_bytes: u64, timeout_ms: u64) -> Result<Binary, String>` | 与 `std::net::tcp_read` 行为相同，按操作限定等待时间。 |
+| `std::net::tcp_read_exact_timeout(socket: u64, bytes: u64, timeout_ms: u64) -> Result<Binary, String>` | 与 `std::net::tcp_read_exact` 行为相同，按操作限定等待时间。 |
+| `std::net::tcp_read_exact_or_shutdown_timeout(socket: u64, bytes: u64, timeout_ms: u64) -> Result<Binary, String>` | 与 `std::net::tcp_read_exact_or_shutdown` 行为相同，按操作限定等待时间。 |
+| `std::net::tcp_write_timeout(socket: u64, bytes: Binary, timeout_ms: u64) -> Result<u64, String>` | 与 `std::net::tcp_write` 行为相同，按操作限定等待时间。 |
+| `std::net::tcp_close_timeout(socket: u64, timeout_ms: u64) -> Result<bool, String>` | 与 `std::net::tcp_close` 行为相同，按操作限定等待时间。 |
+| `std::net::tcp_local_addr_timeout(socket: u64, timeout_ms: u64) -> Result<String, String>` | 与 `std::net::tcp_local_addr` 行为相同，按操作限定等待时间。 |
+| `std::net::tcp_peer_addr_timeout(socket: u64, timeout_ms: u64) -> Result<String, String>` | 与 `std::net::tcp_peer_addr` 行为相同，按操作限定等待时间。 |
+| `std::net::tcp_read_frame_timeout(socket: u64, max_bytes: u64, timeout_ms: u64) -> Result<Option<Binary>, String>` | 与 `std::net::tcp_read_frame` 行为相同，按操作限定等待时间。 |
+| `std::net::tcp_write_frame_timeout(socket: u64, bytes: Binary, timeout_ms: u64) -> Result<u64, String>` | 与 `std::net::tcp_write_frame` 行为相同，按操作限定等待时间。 |
+| `std::net::tcp_read_frame2_timeout(socket: u64, max_bytes: u64, timeout_ms: u64) -> Result<Option<Binary>, String>` | 与 `std::net::tcp_read_frame2` 行为相同，按操作限定等待时间。 |
+| `std::net::tcp_write_frame2_timeout(socket: u64, bytes: Binary, timeout_ms: u64) -> Result<u64, String>` | 与 `std::net::tcp_write_frame2` 行为相同，按操作限定等待时间。 |
+| `std::net::tcp_read_line_timeout(socket: u64, max_bytes: u64, timeout_ms: u64) -> Result<Option<Binary>, String>` | 与 `std::net::tcp_read_line` 行为相同，按操作限定等待时间。 |
+| `std::net::tcp_write_line_timeout(socket: u64, bytes: Binary, timeout_ms: u64) -> Result<u64, String>` | 与 `std::net::tcp_write_line` 行为相同，按操作限定等待时间。 |
+| `std::net::tcp_read_until_timeout(socket: u64, delimiter: Binary, max_bytes: u64, timeout_ms: u64) -> Result<Option<Binary>, String>` | 与 `std::net::tcp_read_until` 行为相同，按操作限定等待时间。 |
+| `std::net::tcp_read_until_or_shutdown_timeout(socket: u64, delimiter: Binary, max_bytes: u64, timeout_ms: u64) -> Result<Option<Binary>, String>` | 与 `std::net::tcp_read_until_or_shutdown` 行为相同，按操作限定等待时间。 |
+| `std::net::resolve_timeout(host: String, port: u64, timeout_ms: u64) -> Result<Vec<String>, String>` | 与 `std::net::resolve` 行为相同，按操作限定等待时间。 |
+| `std::fs::append_timeout(path: String, bytes: Binary, timeout_ms: u64) -> Result<u64, String>` | 追加字节并返回本次写入的字节数，文件不存在时创建。使用毫秒超时。 |
+| `std::fs::append_text_timeout(path: String, text: String, timeout_ms: u64) -> Result<u64, String>` | 追加 UTF-8 文本并返回本次写入的字节数，文件不存在时创建。使用毫秒超时。 |
+| `std::fs::size_timeout(path: String, timeout_ms: u64) -> Result<u64, String>` | 返回普通文件当前的字节数。使用毫秒超时。 |
+| `std::fs::read_range_timeout(path: String, offset: u64, max_bytes: u64, timeout_ms: u64) -> Result<Binary, String>` | 从字节偏移开始读至多 max_bytes 个字节，EOF 返回空 Binary。使用毫秒超时。 |
+| `std::net::tcp_nodelay_timeout(socket: u64, timeout_ms: u64) -> Result<bool, String>` | 读取已连接 TCP 或 TLS 套接字的 TCP_NODELAY 设置。使用毫秒超时。 |
+| `std::net::tcp_set_nodelay_timeout(socket: u64, enabled: bool, timeout_ms: u64) -> Result<bool, String>` | 设置已连接 TCP 或 TLS 套接字的 TCP_NODELAY，成功返回 Ok(true)。使用毫秒超时。 |
+| `std::net::tcp_read_or_shutdown_timeout(socket: u64, max_bytes: u64, timeout_ms: u64) -> Result<Binary, String>` | 读取一段原始字节，正常 EOF 返回空 Binary，服务关闭返回 Err。使用毫秒超时。 |
+| `std::net::tcp_set_active_timeout(socket: u64, mode: u64, count: u64, packet: u64, max_bytes: u64, timeout_ms: u64) -> Result<bool, String>` | 以毫秒超时设置主动模式。 |
+
+## HTTP/2、HTTP/3 和 WebSocket 会话
+
+连接和监听地址使用数值 IP 与端口。HTTP/2 明文使用 prior knowledge，客户端以空 server_name、服务端以空证书和密钥选用明文。TLS 模式协商 h2。HTTP/3 使用 QUIC、TLS 和 h3 ALPN，服务端需要 PEM 证书和密钥。wss 和 HTTPS 客户端验证服务名，ca 为空时使用公共根证书。文件描述符及会话、请求句柄受宿主容量限制。异步操作需要 I/O 权限。
+
+HTTP 请求头参数是按名称、值交替排列的 Binary，可保留重复字段。会话允许多个请求流，各原语按完整正文收发，正文受宿主 max_bytes 限制。应用可读初始头字段，协议层消费尾字段。HTTP/2 和 HTTP/3 的 `.cer` 请求接口要求绝对 URI。头字段总量最多 16 KiB，出站最多 100 对。HTTP 的 `send_request` 封装调用 `request` 原语。WebSocket 的消息载荷支持文本、二进制、Close、Ping 和 Pong，分别使用操作码 1、2、8、9、10。优雅关闭时发送 Close 并接收对端 Close，close(handle) 直接释放本地资源。WebSocket 的 `send_message` 封装调用 `send` 原语。子协议协商以及握手完成后的请求目标和头字段由 `connect_protocols`、`accept_protocols`、`handshake_info` 提供。
+
+### http2
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::http2::listen(address: String, certificate: String, key: String) -> Result<u64, String>` | 监听指定地址。 |
+| `std::http2::listen_timeout(address: String, certificate: String, key: String, timeout_ms: u64) -> Result<u64, String>` | 监听指定地址。使用毫秒超时。 |
+| `std::http2::local_addr(listener: u64) -> Result<String, String>` | 返回监听地址和实际端口。 |
+| `std::http2::local_addr_timeout(listener: u64, timeout_ms: u64) -> Result<String, String>` | 返回监听地址和实际端口。使用毫秒超时。 |
+| `std::http2::connect(address: String, server_name: String, ca: String) -> Result<u64, String>` | 建立客户端会话。 |
+| `std::http2::connect_timeout(address: String, server_name: String, ca: String, timeout_ms: u64) -> Result<u64, String>` | 建立客户端会话。使用毫秒超时。 |
+| `std::http2::accept(listener: u64) -> Result<u64, String>` | 接收并建立服务端会话。 |
+| `std::http2::accept_timeout(listener: u64, timeout_ms: u64) -> Result<u64, String>` | 接收并建立服务端会话。使用毫秒超时。 |
+| `std::http2::request(session: u64, method: String, uri: String, headers: Vec<Binary>, body: Binary) -> Result<Vec<Binary>, String>` | 发送请求并读取响应，结果依次为状态码 ASCII、正文、重复的字段名与值。 |
+| `std::http2::request_timeout(session: u64, method: String, uri: String, headers: Vec<Binary>, body: Binary, timeout_ms: u64) -> Result<Vec<Binary>, String>` | 发送请求并读取响应，结果依次为状态码 ASCII、正文、重复的字段名与值。使用毫秒超时。 |
+| `std::http2::accept_request(session: u64) -> Result<u64, String>` | 取得下一个请求句柄。 |
+| `std::http2::accept_request_timeout(session: u64, timeout_ms: u64) -> Result<u64, String>` | 取得下一个请求句柄。使用毫秒超时。 |
+| `std::http2::read_request(request: u64) -> Result<Vec<Binary>, String>` | 读取请求的方法、URI、正文以及重复的字段名与值。 |
+| `std::http2::read_request_timeout(request: u64, timeout_ms: u64) -> Result<Vec<Binary>, String>` | 读取请求的方法、URI、正文以及重复的字段名与值。使用毫秒超时。 |
+| `std::http2::respond(request: u64, status: u64, headers: Vec<Binary>, body: Binary) -> Result<bool, String>` | 回复请求并释放请求句柄。 |
+| `std::http2::respond_timeout(request: u64, status: u64, headers: Vec<Binary>, body: Binary, timeout_ms: u64) -> Result<bool, String>` | 回复请求并释放请求句柄。使用毫秒超时。 |
+| `std::http2::close(handle: u64) -> Result<bool, String>` | 释放监听器、会话或请求。 |
+| `std::http2::close_timeout(handle: u64, timeout_ms: u64) -> Result<bool, String>` | 释放监听器、会话或请求。使用毫秒超时。 |
+
+### http3
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::http3::listen(address: String, certificate: String, key: String) -> Result<u64, String>` | 监听指定地址。 |
+| `std::http3::listen_timeout(address: String, certificate: String, key: String, timeout_ms: u64) -> Result<u64, String>` | 监听指定地址。使用毫秒超时。 |
+| `std::http3::local_addr(listener: u64) -> Result<String, String>` | 返回监听地址和实际端口。 |
+| `std::http3::local_addr_timeout(listener: u64, timeout_ms: u64) -> Result<String, String>` | 返回监听地址和实际端口。使用毫秒超时。 |
+| `std::http3::connect(address: String, server_name: String, ca: String) -> Result<u64, String>` | 建立客户端会话。 |
+| `std::http3::connect_timeout(address: String, server_name: String, ca: String, timeout_ms: u64) -> Result<u64, String>` | 建立客户端会话。使用毫秒超时。 |
+| `std::http3::accept(listener: u64) -> Result<u64, String>` | 接收并建立服务端会话。 |
+| `std::http3::accept_timeout(listener: u64, timeout_ms: u64) -> Result<u64, String>` | 接收并建立服务端会话。使用毫秒超时。 |
+| `std::http3::request(session: u64, method: String, uri: String, headers: Vec<Binary>, body: Binary) -> Result<Vec<Binary>, String>` | 发送请求并读取响应，结果依次为状态码 ASCII、正文、重复的字段名与值。 |
+| `std::http3::request_timeout(session: u64, method: String, uri: String, headers: Vec<Binary>, body: Binary, timeout_ms: u64) -> Result<Vec<Binary>, String>` | 发送请求并读取响应，结果依次为状态码 ASCII、正文、重复的字段名与值。使用毫秒超时。 |
+| `std::http3::accept_request(session: u64) -> Result<u64, String>` | 取得下一个请求句柄。 |
+| `std::http3::accept_request_timeout(session: u64, timeout_ms: u64) -> Result<u64, String>` | 取得下一个请求句柄。使用毫秒超时。 |
+| `std::http3::read_request(request: u64) -> Result<Vec<Binary>, String>` | 读取请求的方法、URI、正文以及重复的字段名与值。 |
+| `std::http3::read_request_timeout(request: u64, timeout_ms: u64) -> Result<Vec<Binary>, String>` | 读取请求的方法、URI、正文以及重复的字段名与值。使用毫秒超时。 |
+| `std::http3::respond(request: u64, status: u64, headers: Vec<Binary>, body: Binary) -> Result<bool, String>` | 回复请求并释放请求句柄。 |
+| `std::http3::respond_timeout(request: u64, status: u64, headers: Vec<Binary>, body: Binary, timeout_ms: u64) -> Result<bool, String>` | 回复请求并释放请求句柄。使用毫秒超时。 |
+| `std::http3::close(handle: u64) -> Result<bool, String>` | 释放监听器、会话或请求。 |
+| `std::http3::close_timeout(handle: u64, timeout_ms: u64) -> Result<bool, String>` | 释放监听器、会话或请求。使用毫秒超时。 |
+
+### ws
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::ws::listen(address: String, certificate: String, key: String) -> Result<u64, String>` | 监听指定地址。 |
+| `std::ws::listen_timeout(address: String, certificate: String, key: String, timeout_ms: u64) -> Result<u64, String>` | 监听指定地址。使用毫秒超时。 |
+| `std::ws::local_addr(listener: u64) -> Result<String, String>` | 返回监听地址和实际端口。 |
+| `std::ws::local_addr_timeout(listener: u64, timeout_ms: u64) -> Result<String, String>` | 返回监听地址和实际端口。使用毫秒超时。 |
+| `std::ws::connect(address: String, uri: String, ca: String) -> Result<u64, String>` | 连接并完成 ws 或 wss 升级握手。 |
+| `std::ws::connect_timeout(address: String, uri: String, ca: String, timeout_ms: u64) -> Result<u64, String>` | 连接并完成 ws 或 wss 升级握手。使用毫秒超时。 |
+| `std::ws::accept(listener: u64) -> Result<u64, String>` | 接收并建立服务端会话。 |
+| `std::ws::accept_timeout(listener: u64, timeout_ms: u64) -> Result<u64, String>` | 接收并建立服务端会话。使用毫秒超时。 |
+| `std::ws::recv(session: u64) -> Result<Vec<Binary>, String>` | 接收一条消息，返回单字节操作码和载荷。 |
+| `std::ws::recv_timeout(session: u64, timeout_ms: u64) -> Result<Vec<Binary>, String>` | 接收一条消息，返回单字节操作码和载荷。使用毫秒超时。 |
+| `std::ws::send(session: u64, opcode: u64, body: Binary) -> Result<bool, String>` | 发送文本、二进制、关闭、Ping 或 Pong 消息。 |
+| `std::ws::send_timeout(session: u64, opcode: u64, body: Binary, timeout_ms: u64) -> Result<bool, String>` | 发送文本、二进制、关闭、Ping 或 Pong 消息。使用毫秒超时。 |
+| `std::ws::close(handle: u64) -> Result<bool, String>` | 释放监听器、会话或请求。 |
+| `std::ws::close_timeout(handle: u64, timeout_ms: u64) -> Result<bool, String>` | 释放监听器、会话或请求。使用毫秒超时。 |
+| `std::ws::connect_protocols(address: String, uri: String, ca: String, protocols: Vec<String>) -> Result<u64, String>` | 建立连接并协商列表中的一个子协议。 |
+| `std::ws::connect_protocols_timeout(address: String, uri: String, ca: String, protocols: Vec<String>, timeout_ms: u64) -> Result<u64, String>` | 建立连接并协商列表中的一个子协议。使用毫秒超时。 |
+| `std::ws::accept_protocols(listener: u64, protocols: Vec<String>) -> Result<u64, String>` | 按服务端优先顺序协商子协议并接受连接。 |
+| `std::ws::accept_protocols_timeout(listener: u64, protocols: Vec<String>, timeout_ms: u64) -> Result<u64, String>` | 按服务端优先顺序协商子协议并接受连接。使用毫秒超时。 |
+| `std::ws::handshake_info(session: u64) -> Result<Vec<Binary>, String>` | 返回请求目标、选中的子协议和对端握手头字段。 |
+| `std::ws::handshake_info_timeout(session: u64, timeout_ms: u64) -> Result<Vec<Binary>, String>` | 返回请求目标、选中的子协议和对端握手头字段。使用毫秒超时。 |
+
+## 原子量
+
+原语的读写顺序、所有权及跨 Actor 用法见 [std_atomic](../api/std_atomic.md)。
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::atomic::new_bool(initial: bool) -> Result<u64, String>` | 创建初值为 initial 的 bool 原子量，返回本运行域的句柄。 |
+| `std::atomic::load_bool(handle: u64) -> Result<bool, String>` | 返回当前 bool 值。 |
+| `std::atomic::store_bool(handle: u64, value: bool) -> Result<bool, String>` | 写入 bool 值，成功返回 true。 |
+| `std::atomic::exchange_bool(handle: u64, value: bool) -> Result<bool, String>` | 写入 bool 值并返回写入前的值。 |
+| `std::atomic::compare_exchange_bool(handle: u64, expected: bool, value: bool) -> Result<bool, String>` | 当前值等于 expected 时写入 value 并返回 true。条件不成立时返回 false。 |
+| `std::atomic::new_i64(initial: i64) -> Result<u64, String>` | 创建初值为 initial 的 i64 原子量，返回本运行域的句柄。 |
+| `std::atomic::load_i64(handle: u64) -> Result<i64, String>` | 返回当前 i64 值。 |
+| `std::atomic::store_i64(handle: u64, value: i64) -> Result<bool, String>` | 写入 i64 值，成功返回 true。 |
+| `std::atomic::exchange_i64(handle: u64, value: i64) -> Result<i64, String>` | 写入 i64 值并返回写入前的值。 |
+| `std::atomic::compare_exchange_i64(handle: u64, expected: i64, value: i64) -> Result<bool, String>` | 当前值等于 expected 时写入 value 并返回 true。条件不成立时返回 false。 |
+| `std::atomic::fetch_add_i64(handle: u64, delta: i64) -> Result<i64, String>` | 加上 delta 并返回旧值。超出 i64 范围返回 Err，此次调用不写入。 |
+| `std::atomic::fetch_sub_i64(handle: u64, delta: i64) -> Result<i64, String>` | 减去 delta 并返回旧值。超出 i64 范围返回 Err，此次调用不写入。 |
+| `std::atomic::new_u64(initial: u64) -> Result<u64, String>` | 创建初值为 initial 的 u64 原子量，返回本运行域的句柄。 |
+| `std::atomic::load_u64(handle: u64) -> Result<u64, String>` | 返回当前 u64 值。 |
+| `std::atomic::store_u64(handle: u64, value: u64) -> Result<bool, String>` | 写入 u64 值，成功返回 true。 |
+| `std::atomic::exchange_u64(handle: u64, value: u64) -> Result<u64, String>` | 写入 u64 值并返回写入前的值。 |
+| `std::atomic::compare_exchange_u64(handle: u64, expected: u64, value: u64) -> Result<bool, String>` | 当前值等于 expected 时写入 value 并返回 true。条件不成立时返回 false。 |
+| `std::atomic::fetch_add_u64(handle: u64, delta: u64) -> Result<u64, String>` | 加上 delta 并返回旧值。超出 u64 范围返回 Err，此次调用不写入。 |
+| `std::atomic::fetch_sub_u64(handle: u64, delta: u64) -> Result<u64, String>` | 减去 delta 并返回旧值。超出 u64 范围返回 Err，此次调用不写入。 |
+| `std::atomic::close(handle: u64) -> Result<bool, String>` | 创建者关闭原子量，所有别名同时失效。 |
+
+## 行为细节与签名维护
+
+- [异步文件与 TCP](../architecture/services/标准库异步文件与TCP.md) · [持久 TCP](../architecture/services/持久TCP与cer服务.md) · [TLS](../architecture/services/TLS服务端.md) · [操作级超时](../architecture/services/操作级超时多路等待与监督连接池.md) · [控制权与停机](../architecture/services/启动参数连接控制权与优雅停机.md)
+- [JSON、文本和 DNS 限额](../architecture/services/文本帧JSON与DNS.md) · [HTTP/1.1 与配置](../architecture/services/服务配置与HTTP协议.md)
+- [语言参考](../language/语言参考.md) 说明集合原语、Actor 操作、`Heap<T>`、`Shared<T>` 和其他语言级接口。上表覆盖 `std::...` 两张编译器注册表。
+
+### 新增原语或封装
+
+1. **纯值 `std::...` 原语**。在 [纯值注册表](../../src/ucellc-parser/src/value_builtins.rs) 添加名字和签名，在 [共享 codec](../../src/ucellc-mir/src/codecs.rs) 实现行为。JIT 桥接按注册表分派。参数与返回值沿用已有布局时，一般无需为新原语添加独立的 Cranelift 指令生成代码。引入新布局时，需核对 [JIT 参数与返回值桥接](../../src/ucell-nested-vm/src/cranelift_jit/codecs.rs) 的转换和限额处理。
+2. **异步 `std::...` 原语**。在 [异步签名表](../../src/ucellc-async-mir/src/builtins.rs) 注册签名，并在相应宿主驱动中实现提交、完成和取消流程。文件与套接字的入口在 [标准 I/O 驱动](../../src/ucell-nested-vm/src/std_io.rs)。
+3. **已有原语的 `.cer` 封装**。在标准库模块里定义并导出函数即可。例如 `std_binary:concat` 调用已有的 `std::binary::concat`。[封装源码](../../stdlib/std/binary.cer)
+
+新增或修改内建签名时更新对应表行。文档测试对照两张编译器注册表核验名称、参数类型、返回类型及超时变体。纯值原语另跑后端覆盖测试，需要时为新原语补充测试参数。
+
+```sh
+cargo test --locked -p ucellc-project --test system_api_docs
+cargo test --locked -p ucell-nested-vm --lib every_standard_value_primitive_runs_on_cranelift
+cargo test --locked -p ucell-nested-vm --lib tcp_wait_resumes_into_a_cranelift_codec_segment
+```
+
+## Actor 回合互斥锁
+
+| 系统原语 | 行为 |
+| --- | --- |
+| `std::mutex::new() -> Result<u64, String>` | 创建当前 Actor 拥有的互斥锁。 |
+| `std::mutex::try_lock(handle: u64) -> Result<bool, String>` | 当前回合尝试立即取锁，有竞争返回 Ok(false)。 |
+| `std::mutex::lock_timeout(handle: u64, timeout_ms: u64) -> Result<bool, String>` | 在指定毫秒数内按队列取得互斥锁，超时返回 Ok(false)，0 表示尝试一次。 |
+| `std::mutex::unlock(handle: u64) -> Result<bool, String>` | 持有回合释放互斥锁，唤醒队首等待者。 |
+| `std::mutex::close(handle: u64) -> Result<bool, String>` | 创建 Actor 关闭互斥锁，排队中的回合收到错误。 |
+
+锁的持有期、取消和回收规则见 [std_mutex](../api/std_mutex.md)。
+
+## Term 二进制
+
+这些纯值原语供 `std_term` 封装使用。Token 最外层的 Ok 存原有 0～10 号标签，Err 内的 Ok 存 11～16 号窄整数，Err 内的 Err 存 17～20 号宽整数、单精度浮点和字符。每组首字段是标签，每个标量只写出所选字段。业务代码可调用 `term_to_binary` 和 `binary_to_term`。[版本与限制](../language/Term二进制格式.md)
+
+| 签名 | 语义 |
+| --- | --- |
+| `std::term::encode_tokens(tokens: Vec<Result<{u64, u64, i64, f64, atom, String, Binary}, Result<{u64, i8, u8, i16, u16, i32, u32}, {u64, i128, u128, f32, char}>>>) -> Result<Binary, String>` | 校验前序节点的结构、大小和深度并输出 UCT v1。 |
+| `std::term::decode_tokens(bytes: Binary, allowed: Vec<atom>) -> Result<Vec<Result<{u64, u64, i64, f64, atom, String, Binary}, Result<{u64, i8, u8, i16, u16, i32, u32}, {u64, i128, u128, f32, char}>>>, String>` | 完整校验 UCT v1，按前序返回普通值节点，允许列表之外的自定义 atom 返回 Err。 |
+
+## 分片共享表
+
+键和值均按 Binary 保存。高层接口支持 Term。每次写入受条数和字节限额约束，失败或删除后的版本不会复用到同一个键。[共享表 API](../api/std_table.md)
+
+| 系统原语 | 行为 |
+| --- | --- |
+| `std::table::new(max_entries: u64, max_bytes: u64) -> Result<u64, String>` | 创建当前 Actor 拥有的分片表。上限分别为 1,048,576 条和 64 MiB。 |
+| `std::table::close(table: u64) -> Result<bool, String>` | 创建者关闭表并使别名失效。重复关闭返回 false。 |
+| `std::table::get(table: u64, key: Binary) -> Result<Option<Binary>, String>` | 读取独立字节快照。缺少该键返回 None。 |
+| `std::table::get_versioned(table: u64, key: Binary) -> Result<Option<{u64, Binary}>, String>` | 一次读取同一条目的版本号和字节快照。 |
+| `std::table::put(table: u64, key: Binary, value: Binary) -> Result<bool, String>` | 插入或替换一个键，成功返回 true。 |
+| `std::table::put_if_absent(table: u64, key: Binary, value: Binary) -> Result<bool, String>` | 仅在键不存在时插入，已存在返回 false。 |
+| `std::table::compare_exchange(table: u64, key: Binary, version: u64, value: Binary) -> Result<bool, String>` | 版本匹配时替换。键不存在或版本已变返回 false。 |
+| `std::table::remove(table: u64, key: Binary) -> Result<bool, String>` | 删除一个键，返回是否删除了记录。 |
+| `std::table::remove_if_version(table: u64, key: Binary, version: u64) -> Result<bool, String>` | 仅删除该版本的记录。 |
+| `std::table::update_counter(table: u64, key: Binary, delta: i64) -> Result<i64, String>` | 原子累加已有的 8 字节大端 i64，返回新值。缺失、长度错误和溢出返回 Err。 |
+| `std::table::init_counter(table: u64, key: Binary, initial: i64) -> Result<bool, String>` | 原子创建 i64 计数器，键已存在时返回 false。 |
+| `std::table::get_counter(table: u64, key: Binary) -> Result<Option<i64>, String>` | 读取 i64 快照，缺少键时返回 None，长度错误返回 Err。 |
+| `std::table::get_many(table: u64, keys: Vec<Binary>) -> Result<Vec<Option<Binary>>, String>` | 按输入顺序返回各键的独立快照，最多 256 个键、512 KiB 输出。 |
+| `std::table::put_many(table: u64, keys: Vec<Binary>, values: Vec<Binary>) -> Result<u64, String>` | 按顺序写入，返回已写入的前缀长度。遇到表配额停止。最多 256 对、512 KiB 输入。 |

@@ -946,6 +946,7 @@ fn check_block(func: &Function, block: &BasicBlock, callees: &mut Vec<String>) -
                 if !matches!(
                     func.kinds[source.0],
                     ValueShape::Binary
+                        | ValueShape::Map(_)
                         | ValueShape::Vector(_)
                         | ValueShape::Array(_, _)
                         | ValueShape::Slice(_)
@@ -1092,7 +1093,7 @@ fn check_block(func: &Function, block: &BasicBlock, callees: &mut Vec<String>) -
                 }
             }
             Op::Call { name, .. } => {
-                if codecs::id(name).is_some() {
+                if codecs::operation(name).is_some() {
                     continue;
                 }
                 if is_unhandled_intrinsic(name) {
@@ -1272,6 +1273,7 @@ impl CompiledProgram {
         let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
         builder.symbol("ucell_jit_safepoint", jit_safepoint as *const u8);
         builder.symbol("ucell_jit_codec", codecs::jit_codec as *const u8);
+        builder.symbol("ucell_jit_value_codec", codecs::jit_value_codec as *const u8);
         builder.symbol("ucell_jit_frem_f32", jit_frem_f32 as *const u8);
         builder.symbol("ucell_jit_frem_f64", jit_frem_f64 as *const u8);
         builder.symbol("ucell_jit_print", jit_print as *const u8);
@@ -1308,6 +1310,7 @@ impl CompiledProgram {
         builder.symbol("ucell_jit_map_string_key", map::jit_map_string_key as *const u8);
         builder.symbol("ucell_jit_map_clone", map::jit_map_clone as *const u8);
         builder.symbol("ucell_jit_map_len", map::jit_map_len as *const u8);
+        builder.symbol("ucell_jit_map_at", map::jit_map_at as *const u8);
         builder.symbol("ucell_jit_map_put1", map::jit_map_put1 as *const u8);
         builder.symbol("ucell_jit_map_get1", map::jit_map_get1 as *const u8);
         builder.symbol("ucell_jit_map_remove1", map::jit_map_remove1 as *const u8);

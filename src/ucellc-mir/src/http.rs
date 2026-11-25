@@ -28,8 +28,12 @@ fn split_head(bytes: &[u8]) -> Option<(&[u8], &[u8], usize)> {
 }
 
 fn lines(head: &[u8]) -> impl Iterator<Item = &[u8]> {
-    head.split(|byte| *byte == b'\n')
-        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+    head.split_inclusive(|byte| *byte == b'\n').map(|line| {
+        match line.strip_suffix(b"\n") {
+            Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+            None => line,
+        }
+    })
 }
 
 fn is_token(text: &str) -> bool {
@@ -68,7 +72,7 @@ fn header_block(head: &[u8]) -> Result<Map<String, Json>, Failure> {
     let mut count = 0usize;
     for line in lines(head).skip(1) {
         if line.is_empty() {
-            continue;
+            return Err("unexpected empty line in HTTP header block".into());
         }
         count += 1;
         if count > MAX_HEADERS {
@@ -82,17 +86,16 @@ fn header_block(head: &[u8]) -> Result<Map<String, Json>, Failure> {
             .position(|byte| *byte == b':')
             .ok_or_else(|| "HTTP header line needs ':'".to_owned())?;
         let name = std::str::from_utf8(&line[..colon])
-            .map_err(|_| "HTTP header name must be ASCII".to_owned())?
-            .trim();
+            .map_err(|_| "HTTP header name must be ASCII".to_owned())?;
         if !is_token(name) {
             return Err(format!("invalid HTTP header name '{name}'"));
         }
         let value = std::str::from_utf8(&line[colon + 1..])
-            .map_err(|_| "HTTP header value must be UTF-8".to_owned())?
-            .trim();
+            .map_err(|_| "HTTP header value must be UTF-8".to_owned())?;
         if !valid_value(value) {
             return Err("HTTP header value contains a control byte".into());
         }
+        let value = value.trim_matches([' ', '\t']);
         let key = name.to_ascii_lowercase();
         // Repeated fields are combined with ", " as RFC 9110 allows; the
         // result stays a single string so callers cannot see a hidden list.
@@ -112,10 +115,13 @@ fn header_block(head: &[u8]) -> Result<Map<String, Json>, Failure> {
 /// `chunked` is the only transfer coding this library can decode, and only
 /// `parse_head` accepts it, because the caller has to read chunks itself.
 fn transfer_encoding(headers: &Map<String, Json>) -> Result<Option<String>, Failure> {
+    if headers.contains_key("transfer-encoding") && headers.contains_key("content-length") {
+        return Err("HTTP message contains both Transfer-Encoding and Content-Length".into());
+    }
     match headers.get("transfer-encoding") {
         None => Ok(None),
         Some(Json::String(value)) => {
-            let value = value.trim().to_ascii_lowercase();
+            let value = value.to_ascii_lowercase();
             if value != "chunked" {
                 return Err(format!("unsupported HTTP Transfer-Encoding '{value}'"));
             }
@@ -129,9 +135,10 @@ fn content_length_value(headers: &Map<String, Json>) -> Result<usize, Failure> {
     let Some(Json::String(declared)) = headers.get("content-length") else {
         return Ok(0);
     };
-    declared
-        .trim()
-        .parse::<usize>()
+    if declared.is_empty() || !declared.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("invalid HTTP Content-Length".into());
+    }
+    declared.parse::<usize>()
         .map_err(|_| "invalid HTTP Content-Length".to_owned())
 }
 
@@ -166,13 +173,11 @@ fn body_of(rest: &[u8], length: usize) -> Result<(&[u8], usize), Failure> {
 /// `\r\n\r\n` terminator, parse the head, then decide whether to read a body.
 /// Drops a single trailing blank line so a head read with its terminator parses
 /// exactly like a head read without one.
-fn head_body(bytes: &[u8]) -> &[u8] {
-    if let Some(head) = bytes.strip_suffix(b"\r\n\r\n".as_slice()) {
-        head
-    } else if let Some(head) = bytes.strip_suffix(b"\n\n".as_slice()) {
-        head
-    } else {
-        bytes
+fn head_body(bytes: &[u8]) -> Result<&[u8], Failure> {
+    match split_head(bytes) {
+        Some((head, [], _)) => Ok(head),
+        Some(_) => Err("unexpected data after HTTP header block".into()),
+        None => Ok(bytes),
     }
 }
 
@@ -188,13 +193,20 @@ fn status_line(head: &[u8]) -> Result<(&str, u64, &str), Failure> {
     if version != "HTTP/1.1" && version != "HTTP/1.0" {
         return Err(format!("unsupported HTTP version '{version}'"));
     }
+    if code.len() != 3 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("invalid HTTP status code".into());
+    }
     let code: u64 = code
         .parse()
         .map_err(|_| "invalid HTTP status code".to_owned())?;
     if !(100..=599).contains(&code) {
         return Err("HTTP status code must be 100..=599".into());
     }
-    Ok((version, code, fields.next().unwrap_or("")))
+    let reason = fields.next().unwrap_or("");
+    if !valid_value(reason) {
+        return Err("HTTP reason phrase contains a control byte".into());
+    }
+    Ok((version, code, reason))
 }
 fn keep_alive(version:&str,headers:&Map<String,Json>)->bool{
     let tokens=headers.get("connection").and_then(Json::as_str).unwrap_or("").split(',').map(str::trim).collect::<Vec<_>>();
@@ -209,7 +221,7 @@ pub fn parse_response_head(bytes: &[u8]) -> Result<Json, Failure> {
     if bytes.len() > MAX_HEADER_BYTES {
         return Err(format!("HTTP headers exceed {MAX_HEADER_BYTES} bytes"));
     }
-    let head = head_body(bytes);
+    let head = head_body(bytes)?;
     let (version, code, reason) = status_line(head)?;
     let headers = header_block(head)?;
     let encoding = transfer_encoding(&headers)?;
@@ -234,7 +246,7 @@ pub fn parse_head(bytes: &[u8]) -> Result<Json, Failure> {
     if bytes.len() > MAX_HEADER_BYTES {
         return Err(format!("HTTP headers exceed {MAX_HEADER_BYTES} bytes"));
     }
-    let head = head_body(bytes);
+    let head = head_body(bytes)?;
     let mut start = lines(head);
     let request = start
         .next()
@@ -324,17 +336,20 @@ pub fn parse_request(bytes: &[u8]) -> Result<Json, Failure> {
 }
 
 pub fn parse_response(bytes: &[u8]) -> Result<Json, Failure> {
-    if bytes.len() > MAX_MESSAGE {
-        return Err(format!("HTTP message exceeds {MAX_MESSAGE} bytes"));
+    if bytes.len() > MAX_MESSAGE + MAX_HEADER_BYTES {
+        return Err("HTTP response exceeds the message budget".into());
     }
     let (head, rest, head_bytes) =
         split_head(bytes).ok_or_else(|| "HTTP message needs a complete header block".to_owned())?;
-    if head.len() > MAX_HEADER_BYTES {
+    if head_bytes > MAX_HEADER_BYTES {
         return Err(format!("HTTP headers exceed {MAX_HEADER_BYTES} bytes"));
     }
     let (version, code, reason) = status_line(head)?;
     let headers = header_block(head)?;
     let declared = content_length(&headers)?;
+    if declared > MAX_MESSAGE {
+        return Err(format!("HTTP body exceeds {MAX_MESSAGE} bytes"));
+    }
     let (body, consumed) = body_of(rest, declared)?;
     Ok(json!({
         "version": version,
@@ -379,7 +394,90 @@ pub fn reason(status: u64) -> &'static str {
     }
 }
 
+/// Build an HTTP/1.1 request in origin form (or OPTIONS *). The caller
+/// supplies an authority for Host, including the port when needed.
+pub fn build_request(
+    method: &str,
+    target: &str,
+    host: &str,
+    headers: &Json,
+    body: &[u8],
+) -> Result<Vec<u8>, Failure> {
+    use std::io::Write;
+    if !is_token(method) || method.len() > 64 || method.eq_ignore_ascii_case("CONNECT") {
+        return Err("unsupported HTTP request method".into());
+    }
+    if target.len() > MAX_TARGET
+        || !(target.starts_with('/') || (method == "OPTIONS" && target == "*"))
+        || !target.bytes().all(|byte| byte.is_ascii_graphic() && byte != b'#')
+    {
+        return Err("HTTP target must be an origin-form path or OPTIONS *".into());
+    }
+    if !request_authority(host) {
+        return Err("invalid HTTP Host authority".into());
+    }
+    if body.len() > MAX_MESSAGE {
+        return Err(format!("HTTP body exceeds {MAX_MESSAGE} bytes"));
+    }
+    let Json::Object(headers) = headers else {
+        return Err("HTTP request headers must be an object".into());
+    };
+    // Host and Content-Length consume two of the available header fields.
+    if headers.len() > MAX_HEADERS - 2 {
+        return Err(format!("HTTP message exceeds {MAX_HEADERS} headers"));
+    }
+    let mut out = Vec::with_capacity(256);
+    write!(out, "{method} {target} HTTP/1.1\r\nhost: {host}\r\ncontent-length: {}\r\n", body.len())
+        .expect("writing to Vec cannot fail");
+    let mut names = std::collections::HashSet::with_capacity(headers.len());
+    for (name, value) in headers {
+        if !is_token(name) {
+            return Err("invalid HTTP request header name".into());
+        }
+        let lower = name.to_ascii_lowercase();
+        if matches!(lower.as_str(), "host" | "content-length" | "transfer-encoding")
+            || !names.insert(lower)
+        {
+            return Err(format!("duplicate or managed HTTP request header '{name}'"));
+        }
+        let Some(value) = value.as_str().filter(|value| valid_value(value)) else {
+            return Err(format!("invalid HTTP request header value for '{name}'"));
+        };
+        if out.len() + name.len() + value.len() + 6 > MAX_HEADER_BYTES {
+            return Err(format!("HTTP headers exceed {MAX_HEADER_BYTES} bytes"));
+        }
+        write!(out, "{name}: {value}\r\n").expect("writing to Vec cannot fail");
+    }
+    out.extend_from_slice(b"\r\n");
+    if out.len() + body.len() > MAX_MESSAGE {
+        return Err(format!("HTTP request exceeds {MAX_MESSAGE} bytes"));
+    }
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+fn request_authority(host: &str) -> bool {
+    if host.is_empty() || host.len() > 261 {
+        return false;
+    }
+    let valid_port = |port: &str| {
+        !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+            && port.parse::<u16>().is_ok()
+    };
+    if let Some(bracketed) = host.strip_prefix('[') {
+        return bracketed.split_once(']').is_some_and(|(address, rest)| {
+            address.parse::<std::net::Ipv6Addr>().is_ok()
+                && (rest.is_empty() || rest.strip_prefix(':').is_some_and(valid_port))
+        });
+    }
+    let (name, port) = host.split_once(':').map_or((host, None), |(name, port)| (name, Some(port)));
+    !name.is_empty()
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        && port.is_none_or(valid_port)
+}
+
 pub fn build_response(status: u64, headers: &Json, body: &[u8]) -> Result<Vec<u8>, Failure> {
+    use std::io::Write;
     if !(100..=599).contains(&status) {
         return Err("HTTP status code must be 100..=599".into());
     }
@@ -389,43 +487,66 @@ pub fn build_response(status: u64, headers: &Json, body: &[u8]) -> Result<Vec<u8
     let Json::Object(entries) = headers else {
         return Err("HTTP response headers must be an object".into());
     };
-    if entries.len() > MAX_HEADERS {
+    // Content-Length and Connection occupy two fields in the output. A
+    // supplied Connection value configures the managed field.
+    if entries.len() > MAX_HEADERS - 1 {
         return Err(format!("HTTP message exceeds {MAX_HEADERS} headers"));
     }
-    let mut out = Vec::with_capacity(body.len() + 256);
-    let mut connection=None;
-    out.extend_from_slice(format!("HTTP/1.1 {status} {}\r\n", reason(status)).as_bytes());
+    let mut out = Vec::with_capacity(256);
+    let mut connection = None;
+    let mut names = std::collections::HashSet::with_capacity(entries.len());
+    let length = format!("content-length: {}\r\n", body.len());
+    const KEEP_ALIVE: &[u8] = b"connection: keep-alive\r\n\r\n";
+    const CLOSE: &[u8] = b"connection: close\r\n\r\n";
+    let parse_connection = |value: &str| {
+        let value = value.trim_matches([' ', '\t']);
+        if value.eq_ignore_ascii_case("keep-alive") {
+            Ok(KEEP_ALIVE)
+        } else if value.eq_ignore_ascii_case("close") {
+            Ok(CLOSE)
+        } else {
+            Err("Connection response header must be close or keep-alive".to_owned())
+        }
+    };
     for (name, value) in entries {
-        let name = name.trim();
+        if name.eq_ignore_ascii_case("connection") {
+            if connection.is_some() {
+                return Err("duplicate Connection response header".into());
+            }
+            let value = value.as_str().filter(|value| valid_value(value))
+                .ok_or("invalid Connection response header")?;
+            connection = Some(parse_connection(value)?);
+        }
+    }
+    let connection_bytes = connection.unwrap_or(KEEP_ALIVE);
+    let framing_bytes = length.len() + connection_bytes.len();
+    if entries.len() - usize::from(connection.is_some()) > MAX_HEADERS - 2 {
+        return Err(format!("HTTP message exceeds {MAX_HEADERS} headers"));
+    }
+    write!(out, "HTTP/1.1 {status} {}\r\n", reason(status)).expect("writing to Vec cannot fail");
+    for (name, value) in entries {
+        if name.eq_ignore_ascii_case("connection") {
+            continue;
+        }
         if !is_token(name) {
             return Err(format!("invalid HTTP header name '{name}'"));
         }
-        let lower = name.to_ascii_lowercase();
-        if lower == "content-length" || lower == "transfer-encoding" {
-            return Err(format!("HTTP header '{lower}' is managed by the server"));
-        }
-        let Json::String(value) = value else {
-            return Err(format!("HTTP header '{name}' value must be a string"));
+        let Some(value) = value.as_str().filter(|value| valid_value(value)) else {
+            return Err(format!("invalid HTTP response header value for '{name}'"));
         };
-        if !valid_value(value) {
-            return Err(format!("HTTP header '{name}' value contains a control byte"));
+        if name.len().saturating_add(value.len()).saturating_add(out.len() + 4 + framing_bytes) > MAX_HEADER_BYTES {
+            return Err(format!("HTTP headers exceed {MAX_HEADER_BYTES} bytes"));
         }
-        if lower=="connection"{
-            if connection.is_some(){return Err("duplicate Connection response header".into());}
-            connection=Some(match value.trim().to_ascii_lowercase().as_str(){"close"=>false,"keep-alive"=>true,_=>return Err("Connection response header must be close or keep-alive".into())});
-            continue;
+        let lower = name.to_ascii_lowercase();
+        if matches!(lower.as_str(), "content-length" | "transfer-encoding") || !names.insert(lower.clone()) {
+            return Err(format!("duplicate or managed HTTP response header '{name}'"));
         }
-        out.extend_from_slice(lower.as_bytes());
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(value.as_bytes());
-        out.extend_from_slice(b"\r\n");
+        write!(out, "{lower}: {value}\r\n").expect("writing to Vec cannot fail");
     }
-    out.extend_from_slice(format!("content-length: {}\r\n", body.len()).as_bytes());
-    out.extend_from_slice(if connection.unwrap_or(true){b"connection: keep-alive\r\n\r\n"}else{b"connection: close\r\n\r\n"});
+    out.reserve(framing_bytes + body.len());
+    out.extend_from_slice(length.as_bytes());
+    out.extend_from_slice(connection_bytes);
     out.extend_from_slice(body);
-    if out.len() > MAX_MESSAGE + MAX_HEADER_BYTES {
-        return Err("HTTP response exceeds the message budget".into());
-    }
     Ok(out)
 }
 
@@ -453,8 +574,23 @@ pub fn chunk_size(line: &[u8]) -> Result<u64, Failure> {
     u64::from_str_radix(token, 16).map_err(|_| format!("invalid chunk size '{token}'"))
 }
 
-/// Decode a complete `Transfer-Encoding: chunked` body, including the last
-/// chunk and any trailer fields. Requires exactly one complete body.
+/// Encode a complete chunked wire body, ending with an empty trailer section.
+pub fn encode_chunked(body: &[u8]) -> Result<Vec<u8>, Failure> {
+    if body.len() > MAX_MESSAGE {
+        return Err(format!("HTTP body exceeds {MAX_MESSAGE} bytes"));
+    }
+    if body.is_empty() {
+        return Ok(b"0\r\n\r\n".to_vec());
+    }
+    let header = format!("{:x}\r\n", body.len());
+    let mut wire = Vec::with_capacity(header.len() + body.len() + 7);
+    wire.extend_from_slice(header.as_bytes());
+    wire.extend_from_slice(body);
+    wire.extend_from_slice(b"\r\n0\r\n\r\n");
+    Ok(wire)
+}
+
+/// Decode a complete chunked body, including its terminator and trailers.
 pub fn decode_chunked(body: &[u8], max: u64) -> Result<Vec<u8>, Failure> {
     if body.len()>MAX_MESSAGE+2*MAX_HEADER_BYTES{return Err("chunked wire body exceeds the metadata budget".into());}
     let limit = usize::try_from(max)
@@ -522,6 +658,39 @@ pub fn header(message: &Json, name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+ #[test]
+ fn request_builder_roundtrips_binary_body_and_owns_framing() {
+    let body = [0, 255, 13, 10];
+    let wire = build_request("POST", "/path?q=%20", "[::1]:8080", &json!({"X-Test":"yes"}), &body).unwrap();
+    let parsed = parse_request(&wire).unwrap();
+    assert_eq!(parsed["target"], "/path?q=%20");
+    assert_eq!(parsed["body"], "00ff0d0a");
+    assert_eq!(header(&parsed, "Host").as_deref(), Some("[::1]:8080"));
+    assert_eq!(header(&parsed, "Content-Length").as_deref(), Some("4"));
+    assert_eq!(parsed["length"], wire.len());
+    for (method, target, host, headers) in [
+        ("POST", "/a", "example.test", json!({"Content-Length":"1"})),
+        ("POST", "/a", "example.test", json!({"X-Test":"a","x-test":"b"})),
+        ("POST", "/a", "example.test", json!({"X-Test":"a\r\nb"})),
+        ("GET", "/a", "bad host", json!({})),
+        ("GET", "/path#fragment", "example.test", json!({})),
+        ("GET", "/a", "[::1]:65536", json!({})),
+    ] {
+        assert!(build_request(method, target, host, &headers, &[]).is_err());
+    }
+    assert!(build_request("GET", "/", "example.test", &json!({"x": "a".repeat(MAX_HEADER_BYTES)}), &[]).is_err());
+ }
+ #[test]
+ fn head_parsers_reject_ambiguous_framing_and_invalid_lengths() {
+    for fields in [
+        "Transfer-Encoding: chunked\r\nContent-Length: 1\r\n",
+        "Content-Length : 1\r\n",
+        "Content-Length: +1\r\n",
+    ] {
+        assert!(parse_head(format!("POST / HTTP/1.1\r\n{fields}\r\n").as_bytes()).is_err());
+        assert!(parse_response_head(format!("HTTP/1.1 200 OK\r\n{fields}\r\n").as_bytes()).is_err());
+    }
+ }
  #[test]
  fn frozen_service_connection_policy_and_framing_headers(){
   use super::*;
@@ -634,6 +803,40 @@ mod tests {
   assert!(decode_chunked(b"1\r\naX\r\n0\r\n\r\n",1024).is_err(),"chunk data must end with CRLF");
   assert!(decode_chunked(b"1\r\na\r\n",1024).is_err(),"a body without its last chunk is incomplete");
  }
+ #[test]
+ fn head_parsers_and_response_builder_enforce_field_boundaries() {
+    for value in ["test\r", "\x0btest", "test\x0c"] {
+        let request = format!("GET / HTTP/1.1\r\nx-test: {value}\r\n\r\n");
+        let response = format!("HTTP/1.1 200 OK\r\nx-test: {value}\r\n\r\n");
+        assert!(parse_head(request.as_bytes()).is_err());
+        assert!(parse_response_head(response.as_bytes()).is_err());
+    }
+    let head = parse_response_head(b"HTTP/1.1 200 OK\r\nx-test: \tvalue \t\r\n\r\n").unwrap();
+    assert_eq!(header(&head, "x-test").as_deref(), Some("value"));
+    assert!(parse_head(b"GET / HTTP/1.1\r\n\r\nx-test: value").is_err());
+    assert!(parse_response_head(b"HTTP/1.1 200 OK\r\n\r\nx-test: value").is_err());
+    for line in ["+200 OK", "0200 OK", "200 O\x0bK"] {
+        let response = format!("HTTP/1.1 {line}\r\n\r\n");
+        assert!(parse_response(response.as_bytes()).is_err());
+    }
+
+    let mut fields = (0..MAX_HEADERS - 2)
+        .map(|i| (format!("x-{i}"), Json::String("v".into())))
+        .collect::<Map<_, _>>();
+    fields.insert("Connection".into(), Json::String("close".into()));
+    let response = build_response(200, &Json::Object(fields.clone()), &[]).unwrap();
+    assert!(parse_response(&response).is_ok());
+    fields.insert("x-over".into(), Json::String("v".into()));
+    assert!(build_response(200, &Json::Object(fields), &[]).is_err());
+    for fields in [json!({"x": "v", "X": "w"}), json!({" x": "v"}),
+        json!({"x": "v".repeat(MAX_HEADER_BYTES)})] {
+        assert!(build_response(200, &fields, &[]).is_err());
+    }
+    let largest = build_response(200, &json!({}), &vec![0; MAX_MESSAGE]).unwrap();
+    assert!(parse_response(&largest).is_ok());
+    assert!(build_response(200, &json!({}), &vec![0; MAX_MESSAGE + 1]).is_err());
+ }
+
  #[test]
  fn response_heads_parse_without_the_body_being_present(){
   let raw=b"HTTP/1.1 204 No Content\r\nX-Trace: 1\r\n\r\n";

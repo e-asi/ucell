@@ -108,3 +108,27 @@ from_bytes(bytes: Binary): Result<String, String>
 
 将 UTF-8 `Binary` 字节串解码为 `String`。
 
+### `std_string:trim/1`
+
+```cer
+trim(text: String): String
+```
+
+去掉两端的 Unicode 空白。
+
+### `std_string:lower_ascii/1`
+
+```cer
+lower_ascii(text: String): String
+```
+
+将 ASCII 大写字母转为小写，保留其他字符。
+
+### `std_string:upper_ascii/1`
+
+```cer
+upper_ascii(text: String): String
+```
+
+将 ASCII 小写字母转为大写，保留其他字符。
+

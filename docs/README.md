@@ -2,7 +2,8 @@
 
 | 主题 | 文档 |
 | --- | --- |
-| 编写 `.cer` | [.cer 语言参考](language/语言参考.md) · [标准库 API 文档](api/README.md) · [标准库概览](../stdlib/README.md) · [语法审计与常见写法](language/语法审计.md) · [Ref 与选择性接收](language/Ref与选择性接收.md) |
+| 编写 `.cer` | [.cer 语言参考](language/语言参考.md) · [标准库 API 文档](api/README.md) · [标准库概览](../stdlib/README.md) · [语法审计与常见写法](language/语法审计.md) · [Ref 与选择性接收](language/Ref与选择性接收.md) · [Actor 数据所有权与 GC](language/Actor数据所有权与回收.md) · [Term 二进制格式](language/Term二进制格式.md) |
+| 封装系统能力与宿主集成 | [.cer 系统原语 API](runtime-api/system-primitives.md) · [Rust 运行时与 C ABI](runtime-api/README.md) |
 | 使用交互式 Shell | [Shell 语法与命令](guide/Shell.md) · [快速开始](../README.md#快速开始) · [可运行示例](../examples/README.md) |
 | 近期演进与规划 | [下一阶段需求规划（M1–M5 落地总览）](下一阶段需求规划.md) · [管道、函数体、匿名函数和状态迁移](language/语法待办.md) |
 | 理解系统实现 | [架构与源码](architecture/README.md) · [基础设施实现](基础设施实现/README.md) |

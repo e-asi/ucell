@@ -19,6 +19,7 @@ const MAX_NATIVE_INLINE_SIZE:usize=512;
 /// per inline byte. Bound the resulting LLVM text, not only the MIR
 /// operation count, to avoid adversarial compile-time memory growth.
 const MAX_NATIVE_IR_LINES:usize=250_000;
+const OUTLINE_OWNERSHIP_AFTER:usize=4096;
 pub(super) fn size(shape:&ValueShape)->Result<usize>{
  let size=shape.layout().map_err(|e|CodegenError(e.0))?.size;
  let limit=if matches!(shape,ValueShape::Struct{..}|ValueShape::Enum{..}){256}else{MAX_NATIVE_INLINE_SIZE};
@@ -286,6 +287,7 @@ pub(super) struct Writer{
  tails:HashMap<usize,String>,pub(super) recoverable:bool,
  allocas:Vec<String>,
  literals:Vec<String>,literal_prefix:String,borrowed_text:HashSet<Reg>,
+ ownership_helpers:Vec<(ValueShape,bool,String)>,ownership_helper_lines:usize,
  managed:Vec<(Reg,ValueShape,String)>,
  capacity_hints:HashMap<Reg,Reg>,
  guarded_indices:HashMap<Reg,Reg>,
@@ -305,6 +307,7 @@ impl Writer{
   lines:Vec::new(),next:0,current_label:String::new(),
   tails:HashMap::new(),recoverable:false,allocas:Vec::new(),
   literals:Vec::new(),literal_prefix:String::new(),borrowed_text:HashSet::new(),
+  ownership_helpers:Vec::new(),ownership_helper_lines:0,
   managed:Vec::new(),capacity_hints:HashMap::new(),guarded_indices:HashMap::new(),private_resets:HashMap::new(),only_fresh_binaries:false,native_profile:false,poll:false,
  }}
  pub(super) fn line(&mut self,text:impl Into<String>){
@@ -1181,8 +1184,38 @@ impl Writer{
   self.line(format!("{next} = add i64 {cursor}, 1"));self.line(format!("br label %vecelements{id}"));
   self.label(format!("vecelementsdone{id}"));Ok(())
  }
+ fn ownership_helper(&mut self,shape:&ValueShape,retain:bool)->Result<String>{
+  if let Some((_,_,name))=self.ownership_helpers.iter().find(|(kind,action,_)|kind==shape && *action==retain){
+   return Ok(name.clone());
+  }
+  let name=format!("@.{}.manage{}",self.literal_prefix,self.ownership_helpers.len());
+  let mut body=Writer::new();
+  body.only_fresh_binaries=self.only_fresh_binaries;
+  body.label("entry");
+  body.manage_value(shape,"%value",retain)?;
+  body.line("ret void");
+  body.lines.splice(1..1,body.allocas);
+  self.ownership_helper_lines+=body.lines.len()+2;
+  self.literals.push(format!("define internal fastcc void {name}({} %value) {{\n{}\n}}",ty(shape)?,body.lines.join("\n")));
+  self.ownership_helpers.push((shape.clone(),retain,name.clone()));
+  Ok(name)
+ }
  fn manage_value(&mut self,shape:&ValueShape,value:&str,retain:bool)->Result<()>{
   if !shape.contains_heap(){return Ok(());}
+  // Large functions can repeat a full tag dispatch and element destructor for
+  // every managed register at every early return. Share the emitted routine
+  // once the caller grows large. Small routines keep their normal inline IR.
+  if self.lines.len()>=OUTLINE_OWNERSHIP_AFTER && !self.literal_prefix.is_empty() && !self.native_profile && !self.recoverable && !self.poll{
+   let compound=match shape{
+    ValueShape::Vector(child)|ValueShape::Map(child)=>!retain && child.contains_heap(),
+    _=>!Self::heap(shape),
+   };
+   if compound{
+    let helper=self.ownership_helper(shape,retain)?;
+    self.line(format!("call fastcc void {helper}({} {value})",ty(shape)?));
+    return Ok(());
+   }
+  }
   if let ValueShape::Vector(child)|ValueShape::Map(child)=shape{
    if !retain && child.contains_heap(){
     // Shared headers share the same child references. Only the final
@@ -2153,6 +2186,7 @@ impl Writer{
  fn function(&mut self,f:&Function,all:&HashMap<String,Signature>)
  ->Result<String>{
   self.lines.clear();self.next=0;self.tails.clear();self.allocas.clear();self.managed.clear();self.literals.clear();
+  self.ownership_helpers.clear();self.ownership_helper_lines=0;
   self.recoverable=f.recoverable;
   self.only_fresh_binaries=heap_snapshots::only_fresh_binaries(f);
   self.guarded_indices=if self.native_profile||self.poll||f.recoverable{HashMap::new()}else{ucellc_mir::vector_liveness::guarded_indices(f)};
@@ -2276,8 +2310,8 @@ impl Writer{
      self.operation_with_update(f,op,all,dead.is_some())?;
     }
     if let Some(definitions)=obligations.get(&(i,index)){self.register_managed(definitions)?;}
-    if self.lines.len()>MAX_NATIVE_IR_LINES{
-     return fail("native recursive LLVM instruction expansion budget exceeded");
+    if self.lines.len()+self.ownership_helper_lines>MAX_NATIVE_IR_LINES{
+     return fail(format!("native recursive LLVM instruction expansion budget exceeded in {}",f.name));
     }
    }
    self.tails.insert(i,self.current_label.clone());
@@ -2369,7 +2403,7 @@ impl Writer{
   if content.contains("__nested_tail_"){
    return fail("unresolved native nested phi predecessor label");
   }
-  if self.lines.len()>MAX_NATIVE_IR_LINES{return fail("managed LLVM expansion budget exceeded");}
+  if self.lines.len()+self.ownership_helper_lines>MAX_NATIVE_IR_LINES{return fail("managed LLVM expansion budget exceeded");}
   Ok(if self.literals.is_empty(){content}else{format!("{}\n{content}",self.literals.join("\n"))})
  }
 }

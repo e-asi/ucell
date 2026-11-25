@@ -1,0 +1,9 @@
+//! 异步 DNS 查询。
+module std_dns.
+export_all.
+
+/// 解析域名和端口，返回可以用于 `std_tcp:connect` 的候选地址。
+resolve(host: String, port: u64): Result<Vec<String>, String> -> std::net::resolve(host, port).
+
+/// 解析域名和端口，使用毫秒超时。
+resolve_timeout(host: String, port: u64, timeout_ms: u64): Result<Vec<String>, String> -> std::net::resolve_timeout(host, port, timeout_ms).

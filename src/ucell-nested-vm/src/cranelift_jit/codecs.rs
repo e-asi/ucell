@@ -1,4 +1,4 @@
-//! JIT calls to the bounded UTF-8, hex and JSON codecs use the MIR implementation.
+//! JIT bridges for the shared, bounded standard value primitives.
 use std::mem::size_of;
 use std::sync::OnceLock;
 
@@ -7,22 +7,61 @@ use ucellc_mir::sum_layout::{Value, ValueShape};
 use ucellc_parser::value_builtins::{ValueBuiltin, NAMES};
 
 use super::{
-    jit_safepoint, text, JitContext, FAULT_CODEC,
-    FAULT_FUEL, FAULT_INVALID_VALUE, FAULT_MEMORY,
+    decode_entry_value, encode_entry_value, jit_safepoint, map::JitMap, text, JitContext,
+    FAULT_CODEC, FAULT_FUEL, FAULT_INVALID_VALUE, FAULT_MEMORY,
 };
 use crate::eval::{value_call_budget, Error};
 
-const OPS: [ValueBuiltin; 5] = [
+const OPS: [ValueBuiltin; 13] = [
     ValueBuiltin::TextEncodeUtf8,
     ValueBuiltin::TextDecodeUtf8,
     ValueBuiltin::BinaryHexEncode,
     ValueBuiltin::BinaryHexDecode,
     ValueBuiltin::JsonParse,
+    ValueBuiltin::BinaryBase64Encode,
+    ValueBuiltin::BinaryBase64Decode,
+    ValueBuiltin::BinaryBase64UrlEncode,
+    ValueBuiltin::BinaryBase64UrlDecode,
+    ValueBuiltin::TextTrim,
+    ValueBuiltin::TextLowerAscii,
+    ValueBuiltin::TextUpperAscii,
+    ValueBuiltin::HttpEncodeChunked,
 ];
 
-pub(super) fn id(name: &str) -> Option<u32> {
+pub(super) enum Codec {
+    Unary(u32),
+    Value(ValueBuiltin),
+}
+
+pub(super) fn operation(name: &str) -> Option<Codec> {
     let builtin = ValueBuiltin::from_name(name)?;
-    OPS.iter().position(|&op| op == builtin).map(|i| i as u32)
+    Some(match OPS.iter().position(|&op| op == builtin) {
+        Some(index) => Codec::Unary(index as u32),
+        None => Codec::Value(builtin),
+    })
+}
+
+fn preflight(ctx: &mut JitContext, op: ValueBuiltin, bytes: usize, work: u64) -> Result<(), u8> {
+    let (work, temporary) = value_call_budget(bytes, work).map_err(|error| match error {
+        Error::FuelExceeded => FAULT_FUEL as u8,
+        _ => FAULT_MEMORY as u8,
+    })?;
+    ctx.slice_fuel = ctx
+        .slice_fuel
+        .saturating_sub(i64::try_from(work).unwrap_or(i64::MAX));
+    let status = jit_safepoint(ctx);
+    if status != 0 {
+        return Err(status);
+    }
+    let expanded = if op == ValueBuiltin::TermDecodeTokens {
+        ucellc_mir::codecs::expanded_token_scratch(bytes)
+    } else { 0 };
+    let peak = ctx.heap_bytes.saturating_add(temporary).saturating_add(expanded);
+    if peak > ctx.max_memory_bytes {
+        return Err(FAULT_MEMORY as u8);
+    }
+    ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(peak);
+    Ok(())
 }
 
 pub(super) extern "C" fn jit_codec(ctx: *mut JitContext, id: u32, handle: u64) -> u8 {
@@ -51,29 +90,216 @@ pub(super) extern "C" fn jit_codec(ctx: *mut JitContext, id: u32, handle: u64) -
     let Some((len, capacity)) = sizes else {
         return FAULT_INVALID_VALUE as u8;
     };
-    let (work, temporary) = match value_call_budget(size_of::<Value>() + capacity, 1 + len as u64) {
-        Ok(budget) => budget,
-        Err(Error::FuelExceeded) => return FAULT_FUEL as u8,
-        Err(_) => return FAULT_MEMORY as u8,
-    };
-    ctx.slice_fuel = ctx
-        .slice_fuel
-        .saturating_sub(i64::try_from(work).unwrap_or(i64::MAX));
-    let status = jit_safepoint(ctx);
-    if status != 0 {
+    if let Err(status) = preflight(ctx, op, size_of::<Value>() + capacity, 1 + len as u64) {
         return status;
     }
-    let peak = ctx.heap_bytes.saturating_add(temporary);
-    if peak > ctx.max_memory_bytes {
-        return FAULT_MEMORY as u8;
-    }
-    ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(peak);
 
     let result_shape = signature.result.as_ref().expect("codec result");
     let value = match input_shape {
-        ValueShape::Binary => ucellc_mir::codecs::execute_binary_codec(op, &ctx.binaries[handle as usize]),
+        ValueShape::Binary => {
+            ucellc_mir::codecs::execute_binary_codec(op, &ctx.binaries[handle as usize])
+        }
         _ => ucellc_mir::codecs::execute_text_codec(op, text::resolve_str(ctx, handle).unwrap()),
-    }.and_then(|value| {
+    }
+    .and_then(|value| {
+        result_shape.validate_value(&value).map_err(|e| e.0)?;
+        Ok(value)
+    });
+    let Ok(value) = value.map_err(|message| ctx.codec_error = Some(message)) else {
+        return FAULT_CODEC as u8;
+    };
+    // Unary codec signatures return a buffer, Result<buffer, String>, or
+    // Result<Json, String> where Json is a single text field.
+    let (slot, payload) = match value {
+        Value::Ok(value) => {
+            ctx.ret_slots[0] = 0;
+            (1, *value)
+        }
+        Value::Err(value) => {
+            ctx.ret_slots[0] = 1;
+            (1, *value)
+        }
+        value => (0, value),
+    };
+    let buffer = match payload {
+        Value::Record(mut fields) if fields.len() == 1 => fields.pop().unwrap(),
+        value => value,
+    };
+    ctx.ret_slots[slot] = match buffer {
+        Value::Bytes(bytes) => {
+            if !super::map::check_mem(ctx, bytes.capacity()) {
+                return FAULT_MEMORY as u8;
+            }
+            let Some(id) = super::binary::push_buffer(ctx, bytes) else {
+                return FAULT_MEMORY as u8;
+            };
+            id
+        }
+        Value::Text(text) => {
+            if !super::map::check_mem(ctx, text.capacity()) {
+                return FAULT_MEMORY as u8;
+            }
+            let id = ctx.texts.len();
+            ctx.texts.push(text);
+            id as u64
+        }
+        _ => return FAULT_INVALID_VALUE as u8,
+    };
+    jit_safepoint(ctx)
+}
+
+/// Bound reads and temporary allocation before materializing codec arguments.
+/// Every child is counted even if handles repeat. Aggregate elements occupy
+/// consecutive slots in the vector arena.
+fn measure(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Option<(usize, u64)> {
+    let slot = *slots.first()?;
+    let mut bytes = size_of::<Value>();
+    let mut work = 1u64;
+    let mut add = |size: usize, cost: u64| {
+        bytes = bytes.saturating_add(size);
+        work = work.saturating_add(cost);
+    };
+    match shape {
+        ValueShape::Binary => {
+            let buffer = ctx.binaries.get(slot as usize)?;
+            add(buffer.capacity(), buffer.len() as u64);
+        }
+        ValueShape::Text | ValueShape::HeapText => {
+            let buffer = text::resolve_string(ctx, slot)?;
+            add(buffer.capacity(), buffer.len() as u64);
+        }
+        ValueShape::Struct { fields, .. } => {
+            let mut rest = slots;
+            for (_, field) in fields {
+                let width = match field {
+                    ValueShape::Wide(_) => 2,
+                    ValueShape::Struct { .. } | ValueShape::Result(_, _) | ValueShape::Option(_)
+                        | ValueShape::Enum { .. } => super::ShapeLayout::of(field)?.slots.len(),
+                    _ => 1,
+                };
+                let (child, next) = rest.split_at_checked(width)?;
+                let (size, cost) = measure(ctx, field, child)?;
+                add(size, cost);
+                rest = next;
+            }
+        }
+        ValueShape::Vector(elem) => {
+            let vector = ctx.vecs.get(slot as usize)?;
+            add(
+                vector
+                    .capacity
+                    .saturating_sub(vector.len())
+                    .saturating_mul(size_of::<Value>()),
+                0,
+            );
+            for child in vector.data.chunks_exact(vector.elem_slots) {
+                let (size, cost) = measure(ctx, elem, child)?;
+                add(size, cost);
+            }
+        }
+        ValueShape::Map(_) => {
+            let (key, value) = shape.map_parts().ok()?;
+            let JitMap::Scalar { entries, .. } = ctx.maps.get(slot as usize)? else {
+                return None;
+            };
+            if *key != ValueShape::HeapText {
+                return None;
+            }
+            add(entries.len().saturating_mul(2 * size_of::<Value>()), 0);
+            for &(key, child) in entries.iter() {
+                let key = ctx.map_strings.get_index(key as usize)?;
+                let (size, cost) = measure(ctx, value, std::slice::from_ref(&child))?;
+                add(key.len(), 1 + key.len() as u64);
+                add(size - size_of::<Value>(), cost);
+            }
+        }
+        ValueShape::Result(ok, err) => {
+            let payload = match slot { 0 => ok, 1 => err, _ => return None };
+            let (size, cost) = measure(ctx, payload, slots.get(1..)?)?;
+            add(size, cost);
+        }
+        ValueShape::U64 | ValueShape::I64 | ValueShape::Narrow(_) | ValueShape::Wide(_)
+            | ValueShape::Float(_) | ValueShape::Bool | ValueShape::Char => {}
+        ValueShape::Atom => {
+            let name = super::lookup_atom(slot)?;
+            add(name.len(), name.len() as u64);
+        }
+        _ => return None,
+    }
+    Some((bytes, work))
+}
+
+/// Execute a registered value primitive from generated machine code.
+pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
+    let ctx = unsafe { &mut *raw };
+    static SIGNATURES: OnceLock<Vec<(ValueBuiltin, Signature)>> = OnceLock::new();
+    let signatures = SIGNATURES.get_or_init(|| {
+        NAMES
+            .iter()
+            .map(|name| {
+                (
+                    ValueBuiltin::from_name(name).expect("registered codec"),
+                    value_intrinsic_signature(name).expect("registered codec signature"),
+                )
+            })
+            .collect()
+    });
+    let Some((op, signature)) = signatures.get(id as usize) else {
+        return FAULT_INVALID_VALUE as u8;
+    };
+    if signature.parameters.len() > ctx.arg_slots.len() {
+        return FAULT_INVALID_VALUE as u8;
+    }
+    let mut bytes = 0usize;
+    let mut work = 0u64;
+    for (shape, &slot) in signature.parameters.iter().zip(&ctx.arg_slots) {
+        let Some((size, cost)) = measure(ctx, shape, std::slice::from_ref(&slot)) else {
+            return FAULT_INVALID_VALUE as u8;
+        };
+        bytes = bytes.saturating_add(size);
+        work = work.saturating_add(cost);
+    }
+    if let Err(status) = preflight(ctx, *op, bytes, work) {
+        return status;
+    }
+
+    if *op == ValueBuiltin::BinaryConcat {
+        let left = &ctx.binaries[ctx.arg_slots[0] as usize];
+        let right = &ctx.binaries[ctx.arg_slots[1] as usize];
+        return match ucellc_mir::codecs::concat_binary(left, right) {
+            Ok(bytes) => {
+                if !super::map::check_mem(ctx, bytes.capacity()) {
+                    return FAULT_MEMORY as u8;
+                }
+                let Some(handle) = super::binary::push_buffer(ctx, bytes) else {
+                    return FAULT_MEMORY as u8;
+                };
+                ctx.ret_slots[0] = 0;
+                ctx.ret_slots[1] = handle;
+                jit_safepoint(ctx)
+            }
+            Err(message) => {
+                ctx.codec_error = Some(message);
+                FAULT_CODEC as u8
+            }
+        };
+    }
+
+    let computed = if matches!(op, ValueBuiltin::BinaryFind | ValueBuiltin::BinaryStartsWith | ValueBuiltin::BinaryEndsWith) {
+        ucellc_mir::codecs::binary_match(*op, &ctx.binaries[ctx.arg_slots[0] as usize], &ctx.binaries[ctx.arg_slots[1] as usize])
+    } else {
+        let mut values = Vec::with_capacity(signature.parameters.len());
+        for (shape, slot) in signature.parameters.iter().zip(&ctx.arg_slots) {
+            let Some((value, _)) = decode_entry_value(ctx, shape, std::slice::from_ref(slot)) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            values.push(value);
+        }
+        let values: Vec<_> = values.iter().collect();
+        ucellc_mir::codecs::execute_builtin(*op, &values)
+    };
+    let result_shape = signature.result.as_ref().expect("codec result");
+    let value = computed.and_then(|value| {
         result_shape.validate_value(&value).map_err(|e| e.0)?;
         Ok(value)
     });
@@ -84,30 +310,18 @@ pub(super) extern "C" fn jit_codec(ctx: *mut JitContext, id: u32, handle: u64) -
             return FAULT_CODEC as u8;
         }
     };
-    // These five signatures return a buffer, Result<buffer, String>, or
-    // Result<Json, String> where Json is a single text field.
-    let (slot, payload) = match value {
-        Value::Ok(value) => { ctx.ret_slots[0] = 0; (1, *value) }
-        Value::Err(value) => { ctx.ret_slots[0] = 1; (1, *value) }
-        value => (0, value),
+    let mut result = Vec::new();
+    let encoded = encode_entry_value(ctx, result_shape, &value, &mut result);
+    if ctx.heap_bytes > ctx.max_memory_bytes || ctx.fault == FAULT_MEMORY {
+        return FAULT_MEMORY as u8;
+    }
+    if encoded.is_none() {
+        return FAULT_INVALID_VALUE as u8;
+    }
+    let Some(slots) = ctx.ret_slots.get_mut(..result.len()) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return FAULT_INVALID_VALUE as u8;
     };
-    let buffer = match payload {
-        Value::Record(mut fields) if fields.len() == 1 => fields.pop().unwrap(),
-        value => value,
-    };
-    ctx.ret_slots[slot] = match buffer {
-        Value::Bytes(bytes) => {
-            if !super::map::check_mem(ctx, bytes.capacity()) { return FAULT_MEMORY as u8; }
-            let Some(id) = super::binary::push_buffer(ctx, bytes) else { return FAULT_MEMORY as u8 };
-            id
-        }
-        Value::Text(text) => {
-            if !super::map::check_mem(ctx, text.capacity()) { return FAULT_MEMORY as u8; }
-            let id = ctx.texts.len();
-            ctx.texts.push(text);
-            id as u64
-        }
-        _ => return FAULT_INVALID_VALUE as u8,
-    };
+    slots.copy_from_slice(&result);
     jit_safepoint(ctx)
 }

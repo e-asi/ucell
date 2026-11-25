@@ -56,3 +56,12 @@ to_bytes(s: String): Binary -> std::text::encode_utf8(s).
 
 /// 将 UTF-8 `Binary` 字节串解码为 `String`。
 from_bytes(bytes: Binary): Result<String, String> -> std::text::decode_utf8(bytes).
+
+/// 去掉两端的 Unicode 空白。
+trim(text: String): String -> std::text::trim(text).
+
+/// 将 ASCII 大写字母转为小写，保留其他字符。
+lower_ascii(text: String): String -> std::text::lower_ascii(text).
+
+/// 将 ASCII 小写字母转为大写，保留其他字符。
+upper_ascii(text: String): String -> std::text::upper_ascii(text).

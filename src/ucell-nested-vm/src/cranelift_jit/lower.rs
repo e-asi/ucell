@@ -26,6 +26,7 @@ use super::{
 pub(super) struct RuntimeHelperIds {
     pub safepoint: FuncId,
     pub codec: FuncId,
+    pub value_codec: FuncId,
     pub frem_f32: FuncId,
     pub frem_f64: FuncId,
     pub print: FuncId,
@@ -62,6 +63,7 @@ pub(super) struct RuntimeHelperIds {
     pub map_string_key: FuncId,
     pub map_clone: FuncId,
     pub map_len: FuncId,
+    pub map_at: FuncId,
     pub map_put1: FuncId,
     pub map_get1: FuncId,
     pub map_remove1: FuncId,
@@ -87,6 +89,7 @@ pub(super) struct RuntimeHelperIds {
 pub(super) struct RuntimeHelperRefs {
     pub safepoint: FuncRef,
     pub codec: FuncRef,
+    pub value_codec: FuncRef,
     pub frem_f32: FuncRef,
     pub frem_f64: FuncRef,
     pub print: FuncRef,
@@ -123,6 +126,7 @@ pub(super) struct RuntimeHelperRefs {
     pub map_string_key: FuncRef,
     pub map_clone: FuncRef,
     pub map_len: FuncRef,
+    pub map_at: FuncRef,
     pub map_put1: FuncRef,
     pub map_get1: FuncRef,
     pub map_remove1: FuncRef,
@@ -321,6 +325,7 @@ impl RuntimeHelperIds {
             )?,
             map_clone: decl(module, "ucell_jit_map_clone", &[ptr_ty, types::I64], &[types::I64])?,
             map_len: decl(module, "ucell_jit_map_len", &[ptr_ty, types::I64], &[types::I64])?,
+            map_at: decl(module, "ucell_jit_map_at", &[ptr_ty, types::I64, types::I64, types::I8], &[])?,
             map_put1: decl(
                 module,
                 "ucell_jit_map_put1",
@@ -422,6 +427,7 @@ impl RuntimeHelperIds {
                 &[],
             )?,
             codec: decl(module, "ucell_jit_codec", &[ptr_ty, types::I32, types::I64], &[types::I8])?,
+            value_codec: decl(module, "ucell_jit_value_codec", &[ptr_ty, types::I32], &[types::I8])?,
         })
     }
 
@@ -464,6 +470,7 @@ impl RuntimeHelperIds {
             map_string_key: module.declare_func_in_func(self.map_string_key, func),
             map_clone: module.declare_func_in_func(self.map_clone, func),
             map_len: module.declare_func_in_func(self.map_len, func),
+            map_at: module.declare_func_in_func(self.map_at, func),
             map_put1: module.declare_func_in_func(self.map_put1, func),
             map_get1: module.declare_func_in_func(self.map_get1, func),
             map_remove1: module.declare_func_in_func(self.map_remove1, func),
@@ -484,6 +491,7 @@ impl RuntimeHelperIds {
             heap_unpack: module.declare_func_in_func(self.heap_unpack, func),
             deep_clone: module.declare_func_in_func(self.deep_clone, func),
             codec: module.declare_func_in_func(self.codec, func),
+            value_codec: module.declare_func_in_func(self.value_codec, func),
         }
     }
 }
@@ -717,7 +725,7 @@ pub(super) fn compile_function(
         for op in &block.operations {
             if let Op::Call { name, .. } | Op::CallUnit { name, .. } = op {
                 if print_builtin_kind(name).is_some() || classify_heap_intrinsic(name).is_some()
-                    || super::codecs::id(name).is_some() {
+                    || super::codecs::operation(name).is_some() {
                     continue;
                 }
                 if !callee_refs.contains_key(name) {
@@ -1012,16 +1020,34 @@ pub(super) fn compile_function(
                         }
                         continue;
                     }
-                    let call = if let Some(id) = super::codecs::id(name) {
-                        let [arg] = args.as_slice() else { return Err("invalid codec arity".into()) };
-                        let op = builder.ins().iconst(types::I32, i64::from(id));
-                        builder.ins().call(helpers.codec, &[ctx_ptr, op, regs[arg.0][0]])
-                    } else {
-                        let mut cargs = vec![ctx_ptr, next_rem];
-                        for a in args {
-                            cargs.extend_from_slice(&regs[a.0]);
+                    let call = match super::codecs::operation(name) {
+                        Some(super::codecs::Codec::Unary(id)) => {
+                            let [arg] = args.as_slice() else { return Err("invalid codec arity".into()) };
+                            let op = builder.ins().iconst(types::I32, i64::from(id));
+                            builder.ins().call(helpers.codec, &[ctx_ptr, op, regs[arg.0][0]])
                         }
-                        builder.ins().call(callee_refs[name], &cargs)
+                        Some(super::codecs::Codec::Value(op)) => {
+                            if args.len() > super::MAX_ABI_SLOTS {
+                                return Err("value codec argument slots exceed JIT ABI".into());
+                            }
+                            for (index, arg) in args.iter().enumerate() {
+                                let [value] = regs[arg.0].as_slice() else {
+                                    return Err("unsupported value codec operand layout".into());
+                                };
+                                let ty = builder.func.dfg.value_type(*value);
+                                let raw = pack_slot_to_i64(&mut builder, *value, ty);
+                                builder.ins().store(MemFlags::trusted(), raw, ctx_ptr, OFF_ARG_SLOTS + index as i32 * 8);
+                            }
+                            let op = builder.ins().iconst(types::I32, i64::from(op as u32));
+                            builder.ins().call(helpers.value_codec, &[ctx_ptr, op])
+                        }
+                        None => {
+                            let mut cargs = vec![ctx_ptr, next_rem];
+                            for arg in args {
+                                cargs.extend_from_slice(&regs[arg.0]);
+                            }
+                            builder.ins().call(callee_refs[name], &cargs)
+                        }
                     };
                     let res: Vec<ClifVal> = builder.inst_results(call).to_vec();
                     let st = res[0];

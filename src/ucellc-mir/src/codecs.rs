@@ -1,11 +1,18 @@
 //! Bounded pure UTF-8, hex and JSON intrinsics. No I/O or host handles.
-use crate::sum_layout::Value;
+use crate::sum_layout::{FloatValue, Value};
+use base64ct::{Base64, Base64UrlUnpadded, Encoding};
 use serde_json::Value as Json;
 use std::io::{self,Write};
 use ucellc_parser::value_builtins::ValueBuiltin;
+mod term_wire;
 pub const MAX_BYTES:usize=512*1024;
 const MAX_DEPTH:usize=32;
 const MAX_NODES:usize=65536;
+/// A sequence of one-byte Nil nodes can expand to a vector of typed records.
+/// Reserve the records, their fields, and native/arena copies before decoding.
+pub fn expanded_token_scratch(input_bytes: usize) -> usize {
+ input_bytes.min(term_wire::MAX_NODES) * 32 * std::mem::size_of::<Value>()
+}
 pub fn is_builtin(name:&str)->bool{
  ValueBuiltin::from_name(name).is_some()||crate::heap_codec::is_builtin(name)
 }
@@ -165,32 +172,82 @@ pub fn execute_text_codec(op: ValueBuiltin, input: &str) -> Result<Value> {
     match op {
         ValueBuiltin::TextEncodeUtf8 => Ok(Value::Bytes(input.as_bytes().to_vec())),
         ValueBuiltin::BinaryHexDecode => Ok(success(hex_decode(input))),
+        ValueBuiltin::BinaryBase64Decode | ValueBuiltin::BinaryBase64UrlDecode => {
+            let decoded = if op == ValueBuiltin::BinaryBase64Decode {
+                Base64::decode_vec(input)
+            } else {
+                Base64UrlUnpadded::decode_vec(input)
+            };
+            Ok(success(decoded.map(Value::Bytes).map_err(|_| "invalid Base64".into())))
+        }
+        ValueBuiltin::TextTrim => Ok(Value::Text(input.trim().into())),
+        ValueBuiltin::TextLowerAscii => Ok(Value::Text(input.to_ascii_lowercase())),
+        ValueBuiltin::TextUpperAscii => Ok(Value::Text(input.to_ascii_uppercase())),
         ValueBuiltin::JsonParse => Ok(success(parse(input).and_then(json))),
         _ => Err("expected unary text codec".into()),
     }
+}
+
+fn base64_encode<E: Encoding>(input: &[u8]) -> Result<Value> {
+    if E::encoded_len(input) > MAX_BYTES {
+        return Err("Base64 output exceeds 512KiB".into());
+    }
+    Ok(Value::Text(E::encode_string(input)))
 }
 
 pub fn execute_binary_codec(op: ValueBuiltin, input: &[u8]) -> Result<Value> {
     if input.len() > MAX_BYTES { return Err("binary exceeds 512KiB".into()); }
     match op {
         ValueBuiltin::BinaryHexEncode => hex_encode(input),
+        ValueBuiltin::BinaryBase64Encode => base64_encode::<Base64>(input),
+        ValueBuiltin::BinaryBase64UrlEncode => base64_encode::<Base64UrlUnpadded>(input),
+        ValueBuiltin::HttpEncodeChunked => Ok(success(crate::http::encode_chunked(input).map(Value::Bytes))),
         ValueBuiltin::TextDecodeUtf8 => Ok(success(std::str::from_utf8(input)
             .map(|s| Value::Text(s.into())).map_err(|_| "invalid UTF-8 byte sequence".into()))),
         _ => Err("expected unary binary codec".into()),
     }
 }
+
+/// Concatenate two borrowed buffers within the codec's binary limit.
+pub fn concat_binary(left: &[u8], right: &[u8]) -> Result<Vec<u8>> {
+    if left.len() > MAX_BYTES || right.len() > MAX_BYTES {
+        return Err("binary exceeds 512KiB".into());
+    }
+    let size = left.len().checked_add(right.len()).ok_or("concatenated binary overflows")?;
+    if size > MAX_BYTES {
+        return Err("concatenated binary exceeds 512KiB".into());
+    }
+    let mut result = Vec::with_capacity(size);
+    result.extend_from_slice(left);
+    result.extend_from_slice(right);
+    Ok(result)
+}
+
+/// Compare two binary operands without materializing arena-backed inputs.
+pub fn binary_match(op: ValueBuiltin, data: &[u8], pattern: &[u8]) -> Result<Value> {
+    if data.len() > MAX_BYTES || pattern.len() > MAX_BYTES {
+        return Err("binary exceeds 512KiB".into());
+    }
+    match op {
+        ValueBuiltin::BinaryFind => Ok(some(memchr::memmem::find(data, pattern).map(|i| Value::U64(i as u64)))),
+        ValueBuiltin::BinaryStartsWith => Ok(Value::Bool(data.starts_with(pattern))),
+        ValueBuiltin::BinaryEndsWith => Ok(Value::Bool(data.ends_with(pattern))),
+        _ => Err("expected binary comparison".into()),
+    }
+}
+
 pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
  match(builtin,args){
-  (ValueBuiltin::TextEncodeUtf8 | ValueBuiltin::BinaryHexDecode | ValueBuiltin::JsonParse,[value]) =>
+  (ValueBuiltin::TermEncodeTokens,[Value::Vector{elements,..}])=>Ok(success(term_wire::encode(elements).map(Value::Bytes))),
+  (ValueBuiltin::TermDecodeTokens,[Value::Bytes(bytes),Value::Vector{elements,..}])=>Ok(success(term_wire::decode(bytes,elements))),
+  (ValueBuiltin::TextEncodeUtf8 | ValueBuiltin::BinaryHexDecode | ValueBuiltin::BinaryBase64Decode | ValueBuiltin::BinaryBase64UrlDecode |
+   ValueBuiltin::TextTrim | ValueBuiltin::TextLowerAscii | ValueBuiltin::TextUpperAscii | ValueBuiltin::JsonParse,[value]) =>
       execute_text_codec(builtin, text(value)?),
-  (ValueBuiltin::TextDecodeUtf8 | ValueBuiltin::BinaryHexEncode,[value]) =>
+  (ValueBuiltin::TextDecodeUtf8 | ValueBuiltin::BinaryHexEncode | ValueBuiltin::BinaryBase64Encode |
+   ValueBuiltin::BinaryBase64UrlEncode | ValueBuiltin::HttpEncodeChunked,[value]) =>
       execute_binary_codec(builtin, bytes(value)?),
-  (ValueBuiltin::BinaryConcat,[left,right])=>{
-   let left=bytes(left)?;let right=bytes(right)?;
-   let size=left.len().checked_add(right.len()).ok_or("concatenated binary overflows")?;
-   if size>MAX_BYTES{return Err("concatenated binary exceeds 512KiB".into());}
-   let mut out=Vec::with_capacity(size);out.extend_from_slice(left);out.extend_from_slice(right);
-   Ok(success(Ok(Value::Bytes(out))))},
+  (ValueBuiltin::BinaryConcat,[left,right])=>
+   Ok(success(Ok(Value::Bytes(concat_binary(bytes(left)?,bytes(right)?)?)))),
   (ValueBuiltin::BinaryConcatParts,[Value::Vector{elements,..}])=>{
    let mut size=0usize;
    for part in elements{
@@ -201,6 +258,22 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
    for part in elements{out.extend_from_slice(bytes(part)?);}
    Ok(success(Ok(Value::Bytes(out))))},
   (ValueBuiltin::JsonStringify,[value])=>Ok(Value::Text(encode(&document(value)?)?)),
+  (ValueBuiltin::BinaryFind | ValueBuiltin::BinaryStartsWith | ValueBuiltin::BinaryEndsWith,[data,pattern]) =>
+   binary_match(builtin,bytes(data)?,bytes(pattern)?),
+  (ValueBuiltin::JsonFloat,[Value::Float(FloatValue::F64(bits))]) => {
+   let number=serde_json::Number::from_f64(f64::from_bits(*bits)).ok_or_else(||"JSON needs a finite number".to_string());
+   Ok(success(number.and_then(|n|json(Json::Number(n)))))
+  }
+  (ValueBuiltin::JsonAsF64,[value]) => Ok(some(document(value)?.as_f64().filter(|x|x.is_finite())
+   .map(|x|Value::Float(FloatValue::F64(x.to_bits()))))),
+  (ValueBuiltin::JsonKeys,[value]) => {
+   let parsed=document(value)?;
+   Ok(some(parsed.as_object().map(|obj|{
+    let mut keys:Vec<_>=obj.keys().collect();
+    keys.sort_unstable();
+    Value::Vector{capacity:keys.len(),elements:keys.into_iter().map(|key|Value::Text(key.clone())).collect()}
+   })))
+  }
   (ValueBuiltin::JsonNull,[])=>json(Json::Null),
   (ValueBuiltin::JsonBoolean,[Value::Bool(value)])=>json(Json::Bool(*value)),
   (ValueBuiltin::JsonInteger,[Value::I64(value)])=>json(Json::Number((*value).into())),
@@ -251,6 +324,9 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
   (ValueBuiltin::HttpBuildResponse,[Value::U64(status),headers,body])=>{
    let raw=crate::http::build_response(*status,&document(headers)?,bytes(body)?);
    Ok(success(raw.map(Value::Bytes)))},
+  (ValueBuiltin::HttpBuildRequest,[method,target,host,headers,body])=>{
+   let raw=crate::http::build_request(text(method)?,text(target)?,text(host)?,&document(headers)?,bytes(body)?);
+   Ok(success(raw.map(Value::Bytes)))},
   (ValueBuiltin::HttpHeader,[value,name])=>{let value=document(value)?;Ok(some(crate::http::header(&value,text(name)?).map(Value::Text)))},
   (ValueBuiltin::HttpChunkSize,[value])=>Ok(success(crate::http::chunk_size(bytes(value)?).map(Value::U64))),
   (ValueBuiltin::HttpDecodeChunked,[value,Value::U64(max)])=>Ok(success(crate::http::decode_chunked(bytes(value)?,*max).map(Value::Bytes))),
@@ -260,6 +336,38 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]
+ fn extended_codecs_preserve_formats_and_limits() {
+  use ValueBuiltin::*;
+  for (encode, decode, wire) in [
+   (BinaryBase64Encode, BinaryBase64Decode, "+/8="),
+   (BinaryBase64UrlEncode, BinaryBase64UrlDecode, "-_8"),
+  ] {
+   for (data, expected) in [(&[251,255][..], wire), (&[], "")] {
+    assert_eq!(execute_binary_codec(encode,data).unwrap(), Value::Text(expected.into()));
+    assert_eq!(execute_text_codec(decode,expected).unwrap(), success(Ok(Value::Bytes(data.into()))));
+   }
+   assert!(execute_binary_codec(encode,&vec![0; MAX_BYTES * 3 / 4 + 1]).is_err());
+  }
+  for (op,bad) in [(BinaryBase64Decode,"aA"),(BinaryBase64Decode,"aA==\n"),(BinaryBase64UrlDecode,"aA==")] {
+   assert!(matches!(execute_text_codec(op,bad),Ok(Value::Err(_))));
+  }
+  assert_eq!(binary_match(BinaryFind,b"ababa",b"ba").unwrap(),some(Some(Value::U64(1))));
+  assert_eq!(binary_match(BinaryFind,b"",b"").unwrap(),some(Some(Value::U64(0))));
+  assert_eq!(binary_match(BinaryFind,b"ab",b"ba").unwrap(),Value::None);
+  assert_eq!(execute_text_codec(TextTrim,"　x　").unwrap(),Value::Text("x".into()));
+  assert_eq!(execute_text_codec(TextUpperAscii,"aß").unwrap(),Value::Text("Aß".into()));
+  for x in [f64::INFINITY,f64::NAN] {
+   assert!(matches!(execute_builtin(JsonFloat,&[&Value::Float(FloatValue::F64(x.to_bits()))]),Ok(Value::Err(_))));
+  }
+  let keys=execute_builtin(JsonKeys,&[&json(serde_json::json!({"z":1,"a":0})).unwrap()]).unwrap();
+  assert_eq!(keys,some(Some(Value::Vector{elements:vec![Value::Text("a".into()),Value::Text("z".into())],capacity:2})));
+  for body in [vec![],vec![255,0],vec![1;65536]] {
+   let wire=crate::http::encode_chunked(&body).unwrap();
+   assert_eq!(crate::http::decode_chunked(&wire,65536).unwrap(),body);
+  }
+  assert!(crate::http::encode_chunked(&vec![0;65537]).is_err());
+ }
  #[test]
  fn dispatch_table_tracks_native_numbers(){
   for (index,name) in ucellc_parser::value_builtins::NAMES.iter().enumerate(){

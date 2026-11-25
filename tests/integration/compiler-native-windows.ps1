@@ -133,6 +133,10 @@ namespace UcellNativeGate {
         @{ Name = 'project'; Args = @('build-project', 'examples/module-project', 'app.main'); Exit = 0; Stdout = '' },
         @{ Name = 'codecs'; Args = @('build', 'examples/native-codecs/main.cer'); Exit = 0; Stdout = 'native codecs ok' }
     )
+    & $compiler run-native examples/native-checks/term-wire.cer
+    if ($LASTEXITCODE -ne 0) { throw 'Native Term wire-format roundtrip failed' }
+    & $compiler run-native examples/native-checks/term-wire-scalars.cer
+    if ($LASTEXITCODE -ne 0) { throw 'Native extended Term scalar roundtrip failed' }
     foreach ($case in $deployCases) {
         $filename = $case.Name + '.exe'
         $built = Join-Path $output ('ucell-build-' + $filename)

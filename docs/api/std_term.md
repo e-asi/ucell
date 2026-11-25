@@ -1,6 +1,7 @@
 # 模块 `std_term`
 
-动态通用值（类 `Any` / Erlang Term）模块，支持在同一容器中混装任意类型并接入 Tier 1 Cranelift JIT。
+动态纯数据模块，可在容器中混放数值、字符、atom、字符串、Binary 和嵌套 Term。
+[UCT v1 二进制格式](../language/Term二进制格式.md)
 
 ## 导出类型
 
@@ -18,7 +19,17 @@ enum Term {
     Bin(Binary),
     List(Vec<Heap<Term>>),
     Tuple(Vec<Heap<Term>>),
-    Map(Map<atom, Heap<Term>>)
+    Map(Map<atom, Heap<Term>>),
+    I8(i8),
+    U8(u8),
+    I16(i16),
+    U16(u16),
+    I32(i32),
+    U32(u32),
+    I128(i128),
+    U128(u128),
+    F32(f32),
+    Char(char)
 }
 ```
 
@@ -249,4 +260,188 @@ as_bin(term: Term): Option<Binary>
 ```
 
 若为 `Term::Bin` 则提取 `Binary`，否则返回 `None`。
+
+### `std_term:i8/1`
+
+```cer
+i8(value: i8): Term
+```
+
+构造保留 i8 类型的动态值。
+
+### `std_term:as_i8/1`
+
+```cer
+as_i8(term: Term): Option<i8>
+```
+
+提取 i8，其他变体返回 None。
+
+### `std_term:u8/1`
+
+```cer
+u8(value: u8): Term
+```
+
+构造保留 u8 类型的动态值。
+
+### `std_term:as_u8/1`
+
+```cer
+as_u8(term: Term): Option<u8>
+```
+
+提取 u8，其他变体返回 None。
+
+### `std_term:i16/1`
+
+```cer
+i16(value: i16): Term
+```
+
+构造保留 i16 类型的动态值。
+
+### `std_term:as_i16/1`
+
+```cer
+as_i16(term: Term): Option<i16>
+```
+
+提取 i16，其他变体返回 None。
+
+### `std_term:u16/1`
+
+```cer
+u16(value: u16): Term
+```
+
+构造保留 u16 类型的动态值。
+
+### `std_term:as_u16/1`
+
+```cer
+as_u16(term: Term): Option<u16>
+```
+
+提取 u16，其他变体返回 None。
+
+### `std_term:i32/1`
+
+```cer
+i32(value: i32): Term
+```
+
+构造保留 i32 类型的动态值。
+
+### `std_term:as_i32/1`
+
+```cer
+as_i32(term: Term): Option<i32>
+```
+
+提取 i32，其他变体返回 None。
+
+### `std_term:u32/1`
+
+```cer
+u32(value: u32): Term
+```
+
+构造保留 u32 类型的动态值。
+
+### `std_term:as_u32/1`
+
+```cer
+as_u32(term: Term): Option<u32>
+```
+
+提取 u32，其他变体返回 None。
+
+### `std_term:i128/1`
+
+```cer
+i128(value: i128): Term
+```
+
+构造保留 i128 类型的动态值。
+
+### `std_term:as_i128/1`
+
+```cer
+as_i128(term: Term): Option<i128>
+```
+
+提取 i128，其他变体返回 None。
+
+### `std_term:u128/1`
+
+```cer
+u128(value: u128): Term
+```
+
+构造保留 u128 类型的动态值。
+
+### `std_term:as_u128/1`
+
+```cer
+as_u128(term: Term): Option<u128>
+```
+
+提取 u128，其他变体返回 None。
+
+### `std_term:f32/1`
+
+```cer
+f32(value: f32): Term
+```
+
+构造保留 f32 类型的动态值。
+
+### `std_term:as_f32/1`
+
+```cer
+as_f32(term: Term): Option<f32>
+```
+
+提取 f32，其他变体返回 None。
+
+### `std_term:char/1`
+
+```cer
+char(value: char): Term
+```
+
+构造保留 char 类型的动态值。
+
+### `std_term:as_char/1`
+
+```cer
+as_char(term: Term): Option<char>
+```
+
+提取 char，其他变体返回 None。
+
+### `std_term:term_to_binary/1`
+
+```cer
+term_to_binary(value: Term): Result<Binary, String>
+```
+
+将纯数据 Term 编码成 UCT v1，最多 512 KiB、4096 个节点和 32 层子节点。
+
+### `std_term:binary_to_term/1`
+
+```cer
+binary_to_term(bytes: Binary): Result<Term, String>
+```
+
+解码 UCT v1。默认允许 nil、true、false、ok、error 和 undefined 六个 atom。
+
+### `std_term:binary_to_term_with_atoms/2`
+
+```cer
+binary_to_term_with_atoms(bytes: Binary, allowed: Vec<atom>): Result<Term, String>
+```
+
+额外允许最多 256 个调用方已有的 atom，适用于自定义标签和 Map 键。
 

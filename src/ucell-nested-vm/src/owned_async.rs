@@ -354,7 +354,10 @@ impl Frame{
     elements.len().checked_add(scalar(*additional)?).map(|needed|needed.max(capacity.saturating_mul(2)))
      .and_then(|capacity|capacity.checked_mul(std::mem::size_of::<Value>())).ok_or(Error::MemoryExceeded)?
    },
-   Some(nested::Op::Call{name,..})if ucellc_mir::codecs::is_builtin(name)=>bytes.checked_mul(40).and_then(|size|size.checked_add(1024)).ok_or(Error::MemoryExceeded)?,
+   Some(nested::Op::Call{name,..})if ucellc_mir::codecs::is_builtin(name)=>{
+    let expanded=if name=="std::term::decode_tokens"{ucellc_mir::codecs::expanded_token_scratch(bytes)}else{0};
+    bytes.checked_mul(40).and_then(|size|size.checked_add(expanded+1024)).ok_or(Error::MemoryExceeded)?
+   },
    Some(nested::Op::Call{name,..}|nested::Op::CallUnit{name,..}) if !is_print(name)=>{
     if self.parents.len()+machine.call_depth()>=self.options.max_depth.min(crate::call_stack::MAX_CALL_DEPTH){return Err(Error::DepthExceeded);}
     self.plan.helpers().iter().find(|function|&function.name==name)

@@ -7,3 +7,9 @@ sleep_ms(ms: u64): void -> std::time::sleep_ms(ms).
 
 /// 返回单调递增的毫秒级时间戳，用于耗时计算与超时控制。
 monotonic_ms(): u64 -> std::time::monotonic_ms().
+
+/// 返回当前进程上下文的单调微秒计数，用于计算间隔。
+monotonic_us(): u64 -> std::time::monotonic_us().
+
+/// 返回自 Unix 纪元起的有符号毫秒数，系统校时可使时间倒退。
+unix_ms(): i64 -> std::time::unix_ms().

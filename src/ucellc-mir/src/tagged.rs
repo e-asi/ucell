@@ -1,7 +1,7 @@
 //! Typed synchronous native tagged-sum CFG bootstrap.
 //!
 //! This is a deliberately narrow, real MIR path for i64/u64/bool
-//! Option<T> and Result<T,E> functions. Result/Option are never
+//! `Option<T>` and `Result<T,E>` functions. Result/Option are never
 //! represented as sentinel integers: each has a separate tag and
 //! fully typed payload. 'try' emits a conditional EARLY return.
 //!

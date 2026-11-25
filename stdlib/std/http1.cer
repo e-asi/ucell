@@ -1,0 +1,29 @@
+//! 基于现有 TCP 或 TLS 连接的 HTTP/1.x 异步报文收发。
+module std_http1.
+export_all.
+
+/// 发送 HTTP/1.1 请求及正文，返回写出的字节数。timeout_ms 限制写入操作。
+send_request(socket: u64, method: String, target: String, host: String, headers: Json, body: Binary, timeout_ms: u64): Result<u64, String> ->
+    bytes = std_http:build_request(method, target, host, headers, body)?,
+    std_tcp:write_timeout(socket, bytes, timeout_ms).
+
+/// 发送 HTTP/1.1 响应及正文，返回写出的字节数。timeout_ms 限制写入操作。
+send_response(socket: u64, status: u64, headers: Json, body: Binary, timeout_ms: u64): Result<u64, String> ->
+    bytes = std_http:build_response(status, headers, body)?,
+    std_tcp:write_timeout(socket, bytes, timeout_ms).
+
+/// 读取并解析请求头。读取只消耗头部，正文留在连接中。正常 EOF 返回 Ok(None)。
+recv_request_head(socket: u64, timeout_ms: u64): Result<Option<Json>, String> ->
+    head = std_tcp:recv_until_timeout(socket, std::text::encode_utf8("\r\n\r\n"), 16384, timeout_ms)?,
+    case head of
+        Some(bytes) -> Ok(Some(std_http:parse_head(bytes)?));
+        None -> Ok(None)
+    end.
+
+/// 读取并解析响应头。读取只消耗头部，正文留在连接中。正常 EOF 返回 Ok(None)。
+recv_response_head(socket: u64, timeout_ms: u64): Result<Option<Json>, String> ->
+    head = std_tcp:recv_until_timeout(socket, std::text::encode_utf8("\r\n\r\n"), 16384, timeout_ms)?,
+    case head of
+        Some(bytes) -> Ok(Some(std_http:parse_response_head(bytes)?));
+        None -> Ok(None)
+    end.

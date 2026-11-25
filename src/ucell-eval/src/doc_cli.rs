@@ -64,7 +64,7 @@ fn extract_comments(source: &str) -> ExtractedComments {
     for raw_line in source.lines() {
         let trimmed = raw_line.trim();
         if let Some(rest) = trimmed.strip_prefix("//!") {
-            module_lines.push(rest.trim_start().to_owned());
+            module_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("///") {

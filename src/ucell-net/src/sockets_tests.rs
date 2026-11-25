@@ -92,6 +92,38 @@ fn service_frame_oversize_and_mid_packet_eof_close_the_stream(){
  }
 }
 #[test]
+fn packet2_wire_format_preserves_fragmented_headers_empty_frames_and_eof() {
+    let mut reactor = Reactor::new(4, 8).unwrap();
+    let (listener, address) = listen(&mut reactor);
+    let mut peer = Peer::connect(address).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let socket = handle(request(&mut reactor, 2, Request::Accept(listener)).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(2);
+
+    reactor.submit(3, Request::ReadFrame2(socket, 8), deadline).unwrap();
+    peer.write_all(&[0]).unwrap();
+    assert!(reactor.poll(Duration::from_millis(5)).unwrap().is_empty());
+    peer.write_all(&[2, 7, 9, 0, 0]).unwrap();
+    assert!(matches!(wait(&mut reactor, 3).unwrap(), Value::Frame(Some(bytes)) if bytes == [7, 9]));
+    assert!(matches!(request(&mut reactor, 4, Request::ReadFrame2(socket, 8)).unwrap(), Value::Frame(Some(bytes)) if bytes.is_empty()));
+    assert!(reactor.submit(5, Request::WriteFrame2(socket, vec![0; 65536]), deadline).is_err());
+    assert!(matches!(request(&mut reactor, 6, Request::WriteFrame2(socket, vec![1, 2])).unwrap(), Value::Count(2)));
+    let mut wire = [0; 4];
+    peer.read_exact(&mut wire).unwrap();
+    assert_eq!(wire, [0, 2, 1, 2]);
+    peer.shutdown(std::net::Shutdown::Write).unwrap();
+    assert!(matches!(request(&mut reactor, 7, Request::ReadFrame2(socket, 8)).unwrap(), Value::Frame(None)));
+
+    for input in [&[0, 9][..], &[0], &[0, 2, 1]] {
+        let mut peer = Peer::connect(address).unwrap();
+        let socket = handle(request(&mut reactor, 8, Request::Accept(listener)).unwrap());
+        peer.write_all(input).unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(request(&mut reactor, 9, Request::ReadFrame2(socket, 8)).is_err());
+        assert!(!reactor.contains(socket));
+    }
+}
+#[test]
 fn delimiter_reads_stop_at_terminator_and_keep_the_remainder(){
  let mut reactor=Reactor::new(4,8).unwrap();let(listener,address)=listen(&mut reactor);let mut peer=Peer::connect(address).unwrap();
  let socket=handle(request(&mut reactor,2,Request::Accept(listener)).unwrap());let deadline=Instant::now()+Duration::from_secs(1);
@@ -165,6 +197,8 @@ fn tls_client_connect_means_the_handshake_already_finished(){
  let mut results=pump(&mut reactor,&[6,7],deadline);
  assert!(matches!(take(&mut results,7),Ok(Value::Bytes(bytes))if bytes==b"pong"),"client must receive the decrypted response");
  assert!(matches!(request(&mut reactor,8,Request::PeerAddr(client)).unwrap(),Value::Address(_)));
+ assert!(matches!(request(&mut reactor,9,Request::SetNoDelay(client,false)).unwrap(),Value::OptionValue(true)));
+ assert!(matches!(request(&mut reactor,10,Request::NoDelay(client)).unwrap(),Value::OptionValue(false)));
  assert!(reactor.close(client));assert!(reactor.close(server));assert!(reactor.close(listener));
 }
 #[test]
@@ -212,4 +246,45 @@ fn an_established_tls_connection_outlives_the_handshake_window(){
  while Instant::now()<idle{let _=reactor.poll(Duration::from_millis(50)).unwrap();}
  assert!(reactor.contains(client)&&reactor.contains(server),"an established connection was reaped by the handshake window");
  assert!(reactor.close(client));assert!(reactor.close(server));assert!(reactor.close(listener));
+}
+
+#[test]
+fn pausing_active_reads_restores_partial_headers_payloads_and_lines(){
+ for (packet,prefix,suffix,expected) in [
+  (2,&[0][..],&[2,b'a',b'b'][..],&b"ab"[..]),
+  (4,&[0,0,0,2,b'a'][..],&[b'b'][..],&b"ab"[..]),
+  (1,&b"li"[..],&b"ne\n"[..],&b"line"[..]),
+ ] {
+  let mut reactor=Reactor::new(4,8).unwrap();
+  let(listener,address)=listen(&mut reactor);
+  let mut peer=Peer::connect(address).unwrap();
+  let socket=handle(request(&mut reactor,2,Request::Accept(listener)).unwrap());
+  let read=||match packet{2=>Request::ReadFrame2(socket,64),4=>Request::ReadFrame(socket,64),_=>Request::ReadLine(socket,64)};
+  reactor.active_read(3,read()).unwrap();
+  peer.write_all(prefix).unwrap();
+  let deadline=Instant::now()+Duration::from_secs(2);
+  loop {
+   assert!(reactor.poll(Duration::from_millis(5)).unwrap().is_empty());
+   let pending=reactor.resources[&socket].read.as_ref().unwrap();
+   if let Work::Read{mode,bytes,..}=&pending.work{
+    let header=match mode{Mode::Frame{used,..}=>*used,_=>0};
+    if header+bytes.len()==prefix.len(){break;}
+   }
+   assert!(Instant::now()<deadline);
+  }
+  assert!(reactor.pause_read(3));
+  peer.write_all(suffix).unwrap();
+  assert!(matches!(request(&mut reactor,4,read()).unwrap(),Value::Frame(Some(b)) if b==expected));
+ }
+}
+
+#[test]
+fn an_active_read_leaves_room_for_foreground_io_with_one_inflight_permit(){
+ let mut reactor=Reactor::new(2,1).unwrap();
+ let(listener,address)=listen(&mut reactor);let mut peer=Peer::connect(address).unwrap();
+ let socket=handle(request(&mut reactor,2,Request::Accept(listener)).unwrap());
+ reactor.active_read(3,Request::Read(socket,16)).unwrap();
+ assert!(matches!(request(&mut reactor,4,Request::Write(socket,b"ok".to_vec())).unwrap(),Value::Count(2)));
+ let mut bytes=[0;2];peer.read_exact(&mut bytes).unwrap();assert_eq!(&bytes,b"ok");
+ assert!(reactor.pause_read(3));
 }

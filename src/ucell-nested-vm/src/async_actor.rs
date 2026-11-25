@@ -77,7 +77,7 @@ pub struct Actor{
  shared:Option<Arc<crate::shared_resources::Registry>>,
 }
 fn invalid(message:impl Into<String>)->Fault{Fault::InvalidValue(message.into())}
-fn fault(error:&owned_async::Error)->Fault{
+pub(crate) fn fault(error:&owned_async::Error)->Fault{
  match error{
   owned_async::Error::Cancelled=>Fault::Cancelled,owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
   owned_async::Error::Machine(fault)=>fault.clone(),

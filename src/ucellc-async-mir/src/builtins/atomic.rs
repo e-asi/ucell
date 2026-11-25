@@ -1,0 +1,25 @@
+//! Compiler-owned signatures for the per-domain atomic resource registry.
+use super::ProtocolOp;
+
+pub(super) const OPS: &[ProtocolOp] = &[
+    ("new_bool", &[("initial", "bool")], "u64"),
+    ("load_bool", &[("handle", "u64")], "bool"),
+    ("store_bool", &[("handle", "u64"), ("value", "bool")], "bool"),
+    ("exchange_bool", &[("handle", "u64"), ("value", "bool")], "bool"),
+    ("compare_exchange_bool", &[("handle", "u64"), ("expected", "bool"), ("value", "bool")], "bool"),
+    ("new_i64", &[("initial", "i64")], "u64"),
+    ("load_i64", &[("handle", "u64")], "i64"),
+    ("store_i64", &[("handle", "u64"), ("value", "i64")], "bool"),
+    ("exchange_i64", &[("handle", "u64"), ("value", "i64")], "i64"),
+    ("compare_exchange_i64", &[("handle", "u64"), ("expected", "i64"), ("value", "i64")], "bool"),
+    ("fetch_add_i64", &[("handle", "u64"), ("delta", "i64")], "i64"),
+    ("fetch_sub_i64", &[("handle", "u64"), ("delta", "i64")], "i64"),
+    ("new_u64", &[("initial", "u64")], "u64"),
+    ("load_u64", &[("handle", "u64")], "u64"),
+    ("store_u64", &[("handle", "u64"), ("value", "u64")], "bool"),
+    ("exchange_u64", &[("handle", "u64"), ("value", "u64")], "u64"),
+    ("compare_exchange_u64", &[("handle", "u64"), ("expected", "u64"), ("value", "u64")], "bool"),
+    ("fetch_add_u64", &[("handle", "u64"), ("delta", "u64")], "u64"),
+    ("fetch_sub_u64", &[("handle", "u64"), ("delta", "u64")], "u64"),
+    ("close", &[("handle", "u64")], "bool"),
+];

@@ -1,0 +1,56 @@
+//! 二进制字节串的边界检查、拼接与编码。
+module std_binary.
+export_all.
+
+/// 返回字节数。
+length(bytes: Binary): u64 -> len(bytes).
+
+/// 判断是否为空。
+is_empty(bytes: Binary): bool -> len(bytes) == 0.
+
+/// 按从零开始的偏移读取字节，越界返回 None。
+at(bytes: Binary, index: u64): Option<u64> ->
+    if index < len(bytes) -> Some(bytes[index]); _ -> None end.
+
+/// 返回半开字节区间 [start, stop)，越界或倒序返回 None。
+slice(bytes: Binary, start: u64, stop: u64): Option<Binary> ->
+    if start <= stop andalso stop <= len(bytes) -> Some(binary_slice(bytes, start, stop)); _ -> None end.
+
+/// 拼接两个 Binary，超出 codec 长度限额时报执行错误。
+concat(left: Binary, right: Binary): Result<Binary, String> -> std::binary::concat(left, right).
+
+/// 依次拼接多个 Binary。
+concat_parts(parts: Vec<Binary>): Result<Binary, String> -> std::binary::concat_parts(parts).
+
+/// 编码为小写十六进制。
+to_hex(bytes: Binary): String -> std::binary::hex_encode(bytes).
+
+/// 解码偶数个十六进制字符。
+from_hex(text: String): Result<Binary, String> -> std::binary::hex_decode(text).
+
+/// 将 UTF-8 字节串解码为字符串。
+to_utf8(bytes: Binary): Result<String, String> -> std::text::decode_utf8(bytes).
+
+/// 获取字符串的 UTF-8 字节串。
+from_utf8(text: String): Binary -> std::text::encode_utf8(text).
+
+/// 使用标准字母表编码 Base64，末尾按需添加填充。
+base64_encode(bytes: Binary): String -> std::binary::base64_encode(bytes).
+
+/// 解码带标准填充的 Base64。非法字符、空白或错误的填充返回 Err。
+base64_decode(text: String): Result<Binary, String> -> std::binary::base64_decode(text).
+
+/// 使用 URL 安全字母表编码 Base64，省略填充。
+base64url_encode(bytes: Binary): String -> std::binary::base64url_encode(bytes).
+
+/// 解码无填充的 URL 安全 Base64。非法输入返回 Err。
+base64url_decode(text: String): Result<Binary, String> -> std::binary::base64url_decode(text).
+
+/// 返回首次匹配的字节偏移。空模式匹配偏移 0。
+find(bytes: Binary, pattern: Binary): Option<u64> -> std::binary::find(bytes, pattern).
+
+/// 按原始字节比较前缀。
+starts_with(bytes: Binary, prefix: Binary): bool -> std::binary::starts_with(bytes, prefix).
+
+/// 按原始字节比较后缀。
+ends_with(bytes: Binary, suffix: Binary): bool -> std::binary::ends_with(bytes, suffix).

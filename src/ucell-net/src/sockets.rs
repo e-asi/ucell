@@ -15,35 +15,130 @@ const HANDSHAKE_TIMEOUT:Duration=Duration::from_secs(10);
 /// writability edge: on Windows that edge can be delivered before the socket is
 /// registered, which would leave the connect waiting forever.
 const CONNECT_RETRY:Duration=Duration::from_millis(2);
+/// Maximum payload or read limit for a persistent socket operation, in bytes.
 pub const MAX_BYTES:usize=512*1024;
 static NEXT_HANDLE:AtomicU64=AtomicU64::new(1);
 fn invalid(message:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidInput,message)}
 fn closed()->io::Error{io::Error::new(io::ErrorKind::Interrupted,"socket closed or operation cancelled")}
+/// One persistent socket operation. Handles must belong to the receiving reactor.
 #[derive(Debug)]
-pub enum Request{Listen(SocketAddr),TlsListen(SocketAddr,String,String),TlsConnect(SocketAddr,String,Option<String>),Connect(SocketAddr),Accept(u64),Read(u64,usize),ReadExact(u64,usize),ReadFrame(u64,usize),ReadLine(u64,usize),ReadUntil(u64,usize,Vec<u8>),Write(u64,Vec<u8>),WriteFrame(u64,Vec<u8>),WriteLine(u64,Vec<u8>),Close(u64),LocalAddr(u64),PeerAddr(u64)}
+pub enum Request {
+    /// Bind a TCP listener. Port zero requests an OS-assigned port.
+    Listen(SocketAddr),
+    /// Bind a TLS listener using the provided PEM certificate chain and private key.
+    TlsListen(SocketAddr, String, String),
+    /// Connect and complete TLS using the server name and an optional PEM CA.
+    TlsConnect(SocketAddr, String, Option<String>),
+    /// Connect to a numeric TCP endpoint.
+    Connect(SocketAddr),
+    /// Accept a connection on a listener handle.
+    Accept(u64),
+    /// Read up to the given byte count. A clean EOF returns empty bytes.
+    Read(u64, usize),
+    /// Read exactly the given byte count. A premature EOF is an error.
+    ReadExact(u64, usize),
+    /// Read one big-endian four-byte length frame, limited to the given payload size.
+    ReadFrame(u64, usize),
+    /// Read one big-endian two-byte length frame, limited to the given payload size.
+    ReadFrame2(u64, usize),
+    /// Read a line up to the byte limit, stripping the terminating LF.
+    ReadLine(u64, usize),
+    /// Read up to the byte limit, including the specified 1–8 byte delimiter.
+    ReadUntil(u64, usize, Vec<u8>),
+    /// Write all supplied bytes.
+    Write(u64, Vec<u8>),
+    /// Write a payload preceded by its big-endian four-byte length.
+    WriteFrame(u64, Vec<u8>),
+    /// Write up to 65535 payload bytes preceded by their big-endian two-byte length.
+    WriteFrame2(u64, Vec<u8>),
+    /// Write a payload without LF and append one LF.
+    WriteLine(u64, Vec<u8>),
+    /// Close a listener or connection and complete its pending work with errors.
+    Close(u64),
+    /// Query the local address of a listener or connection.
+    LocalAddr(u64),
+    /// Query the remote address of a connection.
+    PeerAddr(u64),
+    /// Query TCP_NODELAY on a connected TCP or TLS transport.
+    NoDelay(u64),
+    /// Change TCP_NODELAY on a connected TCP or TLS transport.
+    SetNoDelay(u64, bool),
+}
+
+/// Successful result for a submitted socket operation.
 #[derive(Debug)]
-pub enum Value{Handle(u64),Bytes(Vec<u8>),Frame(Option<Vec<u8>>),Count(u64),Closed(bool),Address(String)}
-pub struct Completion{pub id:u64,pub result:io::Result<Value>}
-enum Mode{Raw,Exact,Frame{header:[u8;4],used:usize,length:Option<usize>},Line,Until(Vec<u8>)}
+pub enum Value {
+    /// New listener or connection handle, scoped to the reactor.
+    Handle(u64),
+    /// Raw or exact read result.
+    Bytes(Vec<u8>),
+    /// Complete frame, line, or delimiter read. `None` denotes clean EOF.
+    Frame(Option<Vec<u8>>),
+    /// Payload bytes written, excluding any length prefix or appended LF.
+    Count(u64),
+    /// Whether the close request found an existing handle.
+    Closed(bool),
+    /// Current TCP_NODELAY value, or true after a successful update.
+    OptionValue(bool),
+    /// Local or remote numeric endpoint, including port.
+    Address(String),
+}
+
+/// Completion to correlate with the ID supplied when submitting an operation.
+pub struct Completion {
+    /// Caller-supplied operation ID.
+    pub id: u64,
+    /// Socket result or the I/O error that ended the operation.
+    pub result: io::Result<Value>,
+}
+enum Mode{Raw,Exact,Frame{header:[u8;4],width:usize,used:usize,length:Option<usize>},Line,Until(Vec<u8>)}
 enum Work{Connect,Accept,Read{limit:usize,mode:Mode,bytes:Vec<u8>},Write{bytes:Vec<u8>,offset:usize,reported:usize}}
 struct Pending{id:u64,deadline:Option<Instant>,work:Work}
 enum Progress{Complete(Value),Blocked,More}
 enum Socket{Listener(TcpListener),Stream(TcpStream),Tls(Box<TlsStream<TcpStream>>)}
-struct Resource{token:Token,socket:Socket,tls:Option<Arc<ServerConfig>>,handshake:Option<Instant>,accepts:VecDeque<Pending>,read:Option<Pending>,write:Option<Pending>,buffer:VecDeque<u8>}
+/// Shared count of live TCP, TLS and application-protocol handles in a VM.
+#[derive(Clone)]
+pub struct SocketSlots { used:Arc<std::sync::atomic::AtomicUsize>, limit:usize }
+/// Holds one handle slot until its resource is retired.
+pub struct SocketSlot(SocketSlots);
+impl SocketSlots {
+ /// Construct a handle budget shared by the socket reactor and protocol drivers.
+ pub fn new(limit:usize)->Self{Self{used:Default::default(),limit}}
+ /// Reserve one slot before publishing a new resource.
+ pub fn acquire(&self)->io::Result<SocketSlot>{
+  self.used.fetch_update(Ordering::AcqRel,Ordering::Relaxed,|n|(n<self.limit).then(||n+1))
+    .map(|_|SocketSlot(self.clone())).map_err(|_|io::Error::new(io::ErrorKind::WouldBlock,"socket capacity reached"))
+ }
+}
+impl Drop for SocketSlot{fn drop(&mut self){self.0.used.fetch_sub(1,Ordering::AcqRel);}}
+struct Resource{_slot:SocketSlot,token:Token,socket:Socket,tls:Option<Arc<ServerConfig>>,handshake:Option<Instant>,accepts:VecDeque<Pending>,read:Option<Pending>,write:Option<Pending>,buffer:VecDeque<u8>}
 impl Resource{fn pending(&self)->impl Iterator<Item=&Pending>{self.accepts.iter().chain(self.read.iter()).chain(self.write.iter())}}
-pub struct Reactor{poll:Poll,events:Events,waker:Arc<Waker>,capacity:usize,inflight:usize,handshake:Duration,next:usize,resources:HashMap<u64,Resource>,tokens:HashMap<Token,u64>,ids:HashMap<u64,u64>,dirty:VecDeque<u64>,queued:HashSet<u64>,completed:Vec<Completion>}
+/// Owns persistent TCP/TLS resources, operation deadlines and their Mio poll loop.
+///
+/// Drive it from one owner thread. Other threads can wake that owner through
+/// the [wake handle](Self::waker). Each connection admits one pending read and
+/// one pending write. Listeners can queue several accepts.
+pub struct Reactor{poll:Poll,events:Events,waker:Arc<Waker>,slots:SocketSlots,inflight:usize,handshake:Duration,next:usize,resources:HashMap<u64,Resource>,tokens:HashMap<Token,u64>,ids:HashMap<u64,u64>,active_reads:HashSet<u64>,dirty:VecDeque<u64>,queued:HashSet<u64>,completed:Vec<Completion>}
 impl Reactor{
+ /// Create a reactor. The socket capacity is 1–4096. The capacity for pending
+ /// and unpublished completed operations is 1–128.
  pub fn new(capacity:usize,inflight:usize)->io::Result<Self>{
   if capacity==0||capacity>4096||inflight==0||inflight>128{return Err(invalid("invalid persistent socket capacities"));}
   let poll=Poll::new()?;let waker=Arc::new(Waker::new(poll.registry(),WAKE)?);
-  Ok(Self{poll,events:Events::with_capacity(256),waker,capacity,inflight,handshake:HANDSHAKE_TIMEOUT,next:1,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),dirty:VecDeque::new(),queued:HashSet::new(),completed:vec![]})
+  Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::new(capacity),inflight,handshake:HANDSHAKE_TIMEOUT,next:1,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),completed:vec![]})
  }
  /// Shortens the handshake window; used by tests that must not wait ten seconds.
  #[cfg(test)]
  pub(crate) fn with_handshake_timeout(mut self,window:Duration)->Self{self.handshake=window;self}
+ /// Share the socket capacity with another transport in this VM.
+ pub fn slots(&self)->SocketSlots{self.slots.clone()}
+ /// Return a handle that can wake a blocked poll from another thread.
  pub fn waker(&self)->WakeHandle{WakeHandle(Arc::clone(&self.waker))}
+ /// Count currently retained listener and connection resources.
  pub fn resources(&self)->usize{self.resources.len()}
+ /// Check whether a handle still refers to a resource in this reactor.
  pub fn contains(&self,handle:u64)->bool{self.resources.contains_key(&handle)}
+ /// Check for an existing resource with no pending accept, read or write.
  pub fn is_idle(&self,handle:u64)->bool{self.resources.get(&handle).is_some_and(|resource|resource.accepts.is_empty()&&resource.read.is_none()&&resource.write.is_none())}
  /// Interrupt only work still waiting on the socket. Already completed
  /// packets keep their completion, and an active write is never truncated.
@@ -53,7 +148,7 @@ impl Reactor{
   if resource.accepts.iter().any(|pending|pending.id==id)||resource.read.as_ref().is_some_and(|pending|pending.id==id)&&resource.write.is_none(){self.cancel(id)}else{false}
  }
  fn insert(&mut self,mut socket:Socket,tls:Option<Arc<ServerConfig>>)->io::Result<u64>{
-  if self.resources.len()>=self.capacity{return Err(io::Error::new(io::ErrorKind::WouldBlock,"socket capacity reached"));}
+  let slot=self.slots.acquire()?;
   let handle=NEXT_HANDLE.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|id|id.checked_add(1)).map_err(|_|io::Error::other("socket handle exhausted"))?;
   let token=Token(self.next);self.next=self.next.checked_add(1).ok_or_else(||io::Error::other("socket token exhausted"))?;
   match &mut socket{
@@ -62,9 +157,9 @@ impl Reactor{
    Socket::Tls(session)=>{let _=session.tcp().set_nodelay(true);self.poll.registry().register(session.tcp(),token,Interest::READABLE.add(Interest::WRITABLE))?;},
   }
   let handshake=matches!(socket,Socket::Tls(_)).then(||Instant::now()+self.handshake);
-  self.tokens.insert(token,handle);self.resources.insert(handle,Resource{token,socket,tls,handshake,accepts:VecDeque::new(),read:None,write:None,buffer:VecDeque::new()});Ok(handle)
+  self.tokens.insert(token,handle);self.resources.insert(handle,Resource{_slot:slot,token,socket,tls,handshake,accepts:VecDeque::new(),read:None,write:None,buffer:VecDeque::new()});Ok(handle)
  }
- fn done(&mut self,id:u64,result:io::Result<Value>){self.ids.remove(&id);self.completed.push(Completion{id,result});}
+ fn done(&mut self,id:u64,result:io::Result<Value>){self.active_reads.remove(&id);self.ids.remove(&id);self.completed.push(Completion{id,result});}
  fn queue(&mut self,handle:u64){if self.resources.contains_key(&handle)&&self.queued.insert(handle){self.dirty.push_back(handle);}}
  fn address(&self,handle:u64,peer:bool)->io::Result<SocketAddr>{
   match &self.resources.get(&handle).ok_or_else(||invalid("unknown or stale socket handle"))?.socket{
@@ -74,6 +169,8 @@ impl Reactor{
    _=>Err(invalid("listener has no peer address")),
   }
  }
+ /// Admit a request with an absolute deadline and an ID unique among pending
+ /// and unpublished completed operations. Poll for its eventual result.
  pub fn submit(&mut self,id:u64,request:Request,deadline:Instant)->io::Result<()>{
   self.submit_inner(id,request,Some(deadline))
  }
@@ -81,7 +178,11 @@ impl Reactor{
  /// Capacity, cancellation and TLS handshake deadlines still apply.
  pub fn accept_unbounded(&mut self,id:u64,listener:u64)->io::Result<()>{self.submit_inner(id,Request::Accept(listener),None)}
  fn submit_inner(&mut self,id:u64,request:Request,deadline:Option<Instant>)->io::Result<()>{
-  if self.ids.contains_key(&id)||self.completed.iter().any(|done|done.id==id)||self.ids.len()+self.completed.len()>=self.inflight{return Err(io::Error::new(io::ErrorKind::WouldBlock,"socket operation capacity or identity conflict"));}
+  let active=deadline.is_none()&&!matches!(request,Request::Accept(_));
+  let at_capacity=if active{self.active_reads.len()>=self.inflight}else{
+   self.ids.len()-self.active_reads.len()+self.completed.len()>=self.inflight
+  };
+  if self.ids.contains_key(&id)||self.completed.iter().any(|done|done.id==id)||at_capacity{return Err(io::Error::new(io::ErrorKind::WouldBlock,"socket operation capacity or identity conflict"));}
   if deadline.is_some_and(|at|at<=Instant::now()){return Err(io::Error::new(io::ErrorKind::TimedOut,"socket deadline elapsed"));}
   match request{
    Request::Listen(address)=>{let handle=self.insert(Socket::Listener(TcpListener::bind(address)?),None)?;self.done(id,Ok(Value::Handle(handle)));},
@@ -90,9 +191,23 @@ impl Reactor{
     let handle=self.insert(Socket::Listener(TcpListener::bind(address)?),Some(config))?;self.done(id,Ok(Value::Handle(handle)));
    },
    Request::Close(handle)=>{let existed=self.close(handle);self.done(id,Ok(Value::Closed(existed)));},
+   Request::NoDelay(handle) | Request::SetNoDelay(handle, _) => {
+    let resource=self.resources.get(&handle).ok_or_else(||invalid("unknown or stale socket handle"))?;
+    let stream=match &resource.socket {
+     Socket::Stream(stream)=>stream,
+     Socket::Tls(session)=>session.transport(),
+     Socket::Listener(_)=>return Err(invalid("TCP_NODELAY requires a connection")),
+    };
+    let value=if let Request::SetNoDelay(_,enabled)=request {
+     stream.set_nodelay(enabled)?;
+     true
+    }else{stream.nodelay()?};
+    self.done(id,Ok(Value::OptionValue(value)));
+   },
    Request::LocalAddr(handle)|Request::PeerAddr(handle)=>{let peer=matches!(request,Request::PeerAddr(_));let address=self.address(handle,peer)?;self.done(id,Ok(Value::Address(address.to_string())));},
    request=>{
-    let frame_write=matches!(&request,Request::WriteFrame(..));let line_write=matches!(&request,Request::WriteLine(..));
+    let frame_width=match &request{Request::WriteFrame2(..)=>2,Request::WriteFrame(..)=>4,_=>0};
+    let line_write=matches!(&request,Request::WriteLine(..));
     if let Request::ReadUntil(_,_,delimiter)=&request{if delimiter.is_empty()||delimiter.len()>8{return Err(invalid("read delimiter must be 1..8 bytes"));}}
     let(handle,work)=match request{
      Request::TlsConnect(address,server_name,ca)=>{
@@ -102,14 +217,26 @@ impl Reactor{
      },
      Request::Connect(address)=>{let handle=self.insert(Socket::Stream(TcpStream::connect(address)?),None)?;(handle,Work::Connect)},
      Request::Accept(handle)=>(handle,Work::Accept),
-     Request::Read(handle,limit)|Request::ReadExact(handle,limit)|Request::ReadFrame(handle,limit)|Request::ReadLine(handle,limit)|Request::ReadUntil(handle,limit,_)=>{
+     Request::Read(handle,limit)|Request::ReadExact(handle,limit)|Request::ReadFrame(handle,limit)|Request::ReadFrame2(handle,limit)|Request::ReadLine(handle,limit)|Request::ReadUntil(handle,limit,_)=>{
       if limit==0||limit>MAX_BYTES{return Err(invalid("read size must be 1..512KiB"));}
-      let mode=match request{Request::ReadExact(..)=>Mode::Exact,Request::ReadFrame(..)=>Mode::Frame{header:[0;4],used:0,length:None},Request::ReadLine(..)=>Mode::Line,Request::ReadUntil(_,_,delimiter)=>Mode::Until(delimiter),_=>Mode::Raw};
+      let mode=match request{
+       Request::ReadExact(..)=>Mode::Exact,
+       Request::ReadFrame(..)|Request::ReadFrame2(..)=>Mode::Frame{
+        header:[0;4],width:if matches!(request,Request::ReadFrame2(..)){2}else{4},used:0,length:None},
+       Request::ReadLine(..)=>Mode::Line,Request::ReadUntil(_,_,delimiter)=>Mode::Until(delimiter),_=>Mode::Raw,
+      };
       (handle,Work::Read{limit,mode,bytes:Vec::new()})
      },
-     Request::Write(handle,bytes)|Request::WriteFrame(handle,bytes)|Request::WriteLine(handle,bytes)=>{
+     Request::Write(handle,bytes)|Request::WriteFrame(handle,bytes)|Request::WriteFrame2(handle,bytes)|Request::WriteLine(handle,bytes)=>{
       if bytes.len()>MAX_BYTES{return Err(invalid("write exceeds 512KiB"));}let reported=bytes.len();
-      let bytes=if frame_write{let mut framed=(reported as u32).to_be_bytes().to_vec();framed.extend(bytes);framed}
+      let bytes=if frame_width!=0{
+       if frame_width==2&&reported>usize::from(u16::MAX){return Err(invalid("2-byte frame exceeds 65535 bytes"));}
+       let header=(reported as u32).to_be_bytes();
+       let mut framed=Vec::with_capacity(frame_width+reported);
+       framed.extend_from_slice(&header[4-frame_width..]);
+       framed.extend(bytes);
+       framed
+      }
        else if line_write{if bytes.contains(&b'\n'){return Err(invalid("line payload contains LF"));}let mut framed=bytes;framed.push(b'\n');framed}
        else{bytes};
       (handle,Work::Write{bytes,offset:0,reported})
@@ -123,10 +250,37 @@ impl Reactor{
      (Socket::Stream(_)|Socket::Tls(_),Work::Read{..})if resource.read.is_none()&&!resource.write.as_ref().is_some_and(|pending|matches!(pending.work,Work::Connect))=>resource.read=Some(pending),
      _=>return Err(invalid("wrong socket kind or operation direction already busy")),
     }
-    self.ids.insert(id,handle);self.queue(handle);
+    self.ids.insert(id,handle);if active{self.active_reads.insert(id);}self.queue(handle);
    },
   }Ok(())
  }
+ /// Arm a controller-owned read until its packet arrives or the subscription is paused.
+ pub fn active_read(&mut self,id:u64,request:Request)->io::Result<()> {
+  if !matches!(request,Request::Read(..)|Request::ReadFrame(..)|Request::ReadFrame2(..)|Request::ReadLine(..)){
+   return Err(invalid("unsupported active packet mode"));
+  }
+  self.submit_inner(id,request,None)
+ }
+ /// Return the unconsumed packet prefix to the stream when switching to passive reads.
+ pub fn pause_read(&mut self,id:u64)->bool {
+  let Some(&handle)=self.ids.get(&id) else{return false};
+  let Some(resource)=self.resources.get_mut(&handle) else{return false};
+  if !resource.read.as_ref().is_some_and(|p|p.id==id){return false;}
+  let pending=resource.read.take().unwrap();
+  let Work::Read{mode,bytes,..}=pending.work else{unreachable!()};
+  for byte in bytes.into_iter().rev(){resource.buffer.push_front(byte);}
+  if let Mode::Frame{header,width,used,..}=mode {
+   for &byte in header[4-width..4-width+used].iter().rev(){resource.buffer.push_front(byte);}
+  }
+  self.ids.remove(&id);self.active_reads.remove(&id);
+  true
+ }
+ /// Verify a socket is a connected stream with no outstanding read.
+ pub fn can_start_read(&self,handle:u64)->bool{
+  self.resources.get(&handle).is_some_and(|r|!matches!(r.socket,Socket::Listener(_)) && r.read.is_none()
+    && !r.write.as_ref().is_some_and(|p|matches!(p.work,Work::Connect)))
+ }
+ /// Remove a resource and fail its pending operations. Returns false for a stale handle.
  pub fn close(&mut self,handle:u64)->bool{
   let Some(mut resource)=self.resources.remove(&handle)else{return false};self.tokens.remove(&resource.token);self.queued.remove(&handle);
   match &mut resource.socket{
@@ -144,7 +298,7 @@ impl Reactor{
    if let Ok(Value::Handle(handle))=completion.result{self.close(handle);}
    return true;
   }
-  let Some(handle)=self.ids.remove(&id)else{return false;};
+  let Some(handle)=self.ids.remove(&id)else{return false;};self.active_reads.remove(&id);
   let Some(mut resource)=self.resources.remove(&handle)else{return false;};
   let mut removed=false;let mut stream=false;
   if let Some(index)=resource.accepts.iter().position(|pending|pending.id==id){resource.accepts.remove(index);removed=true;}
@@ -157,6 +311,8 @@ impl Reactor{
   if stream{self.close(handle);}
   true
  }
+ /// Drive readiness and deadlines for one bounded turn, returning the available
+ /// completions. Waits at most `timeout` when there is no immediate work.
  pub fn poll(&mut self,timeout:Duration)->io::Result<Vec<Completion>>{
   let now=Instant::now();
   // Retire stalled handshakes before anything else so a half-open connection
@@ -190,7 +346,7 @@ impl Reactor{
     for _ in 0..TURN_CALLS{
      let Some(pending)=resource.accepts.pop_front()else{break};
      if pending.deadline.is_some_and(|at|at<=Instant::now()){self.done(pending.id,Err(io::Error::new(io::ErrorKind::TimedOut,"accept deadline elapsed")));continue;}
-     if self.resources.len()+1>=self.capacity{self.done(pending.id,Err(io::Error::new(io::ErrorKind::WouldBlock,"socket capacity reached")));continue;}
+     if self.slots.used.load(Ordering::Acquire)>=self.slots.limit{self.done(pending.id,Err(io::Error::new(io::ErrorKind::WouldBlock,"socket capacity reached")));continue;}
      match listener.accept(){
       Ok((socket,_))=>{let result=accept_socket(self,socket,tls.as_ref());self.done(pending.id,result);},
       Err(error)if error.kind()==io::ErrorKind::WouldBlock=>{resource.accepts.push_front(pending);blocked=true;break;},
@@ -314,11 +470,12 @@ fn read<R:Read>(stream:&mut R,buffer:&mut VecDeque<u8>,limit:usize,mode:&mut Mod
    Err(error)=>return Err(error),
   }}
   match &mut *mode{
-   Mode::Frame{header,used,length}if length.is_none()=>{
-    let count=(4-*used).min(buffer.len());
-    for byte in &mut header[*used..*used+count]{*byte=buffer.pop_front().unwrap();}
+   Mode::Frame{header,width,used,length}if length.is_none()=>{
+    let count=(*width-*used).min(buffer.len()).min(TURN_BYTES-processed);
+    let offset=4-*width+*used;
+    for byte in &mut header[offset..offset+count]{*byte=buffer.pop_front().unwrap();}
     *used+=count;processed+=count;
-    if *used==4{let size=u32::from_be_bytes(*header)as usize;if size>limit{return Err(io::Error::new(io::ErrorKind::InvalidData,"frame length exceeds max_bytes"));}*length=Some(size);}
+    if *used==*width{let size=u32::from_be_bytes(*header)as usize;if size>limit{return Err(io::Error::new(io::ErrorKind::InvalidData,"frame length exceeds max_bytes"));}*length=Some(size);}
    },
    Mode::Until(delimiter)=>{
     let count=buffer.len().min(TURN_BYTES-processed);let mut taken=0;

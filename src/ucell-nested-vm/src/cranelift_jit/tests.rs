@@ -30,6 +30,67 @@ fn assert_matches_mir(program: &Program, entry: &str, args: &[Value]) {
 }
 
 #[test]
+fn ordered_map_traversal_preserves_sparse_order_and_detaches_mutable_values() {
+    let program = build_program(r#"
+        fn append_tail(v: Vec<i64>) -> u64 { vec_push(v,99); return len(v); }
+        fn read() -> u64 {
+            first = vec_from([10,11]);
+            second = vec_from([20,21]);
+            third = vec_from([30,31]);
+            table: Map<String,Vec<i64>> = map_new();
+            map_put(table,"a",first); map_put(table,"b",second); map_put(table,"c",third);
+            map_remove(table,"b");
+            keys: Vec<String> = [key || key := value <- table];
+            lengths: Vec<u64> = [append_tail(value) || key := value <- table];
+            assert(str_eq(keys[0],"a")); assert(str_eq(keys[1],"c"));
+            assert(lengths[0] == 3); assert(lengths[1] == 3);
+            return case map_get(table,"c") of Some(original) -> len(original); None -> 0 end;
+        }
+    "#);
+    assert_matches_mir(&program,"read",&[]);
+    assert_eq!(program.run_with_engine("read",&[],Options::default(),Engine::CraneliftJit).reply,
+        Some(Value::U64(2)));
+}
+
+#[test]
+fn final_map_index_checks_the_fuel_used_by_ordinal_lookup() {
+    use nested::{BasicBlock, Exit, Function, Op, Reg, Signature};
+    use ucellc_mir::sum_layout::ValueShape;
+
+    let entry = ValueShape::Struct {
+        name: "__ucell_map_entry".into(),
+        fields: vec![("key".into(), ValueShape::U64), ("value".into(), ValueShape::U64)],
+    };
+    let map = ValueShape::Map(Box::new(entry.clone()));
+    let program = Program::new(vec![Function {
+        name: "last_entry".into(),
+        signature: Signature {
+            parameters: vec![map.clone(), ValueShape::U64],
+            result: Some(entry.clone()),
+        },
+        parameters: vec![Reg(0), Reg(1)],
+        kinds: vec![map, ValueShape::U64, entry],
+        blocks: vec![BasicBlock {
+            operations: vec![Op::Index { dest: Reg(2), source: Reg(0), index: Reg(1) }],
+            exit: Some(Exit::Return(Reg(2))),
+        }],
+        captures: vec![],
+        recoverable: false,
+    }]).unwrap();
+    let args = [
+        Value::Map((0..16).map(|index| (Value::U64(index), Value::U64(index))).collect()),
+        Value::U64(15),
+    ];
+    let complete = program.run_with_engine("last_entry", &args, Options::default(), Engine::CraneliftJit);
+    assert_eq!(complete.error, None);
+    assert_eq!(complete.stats.backend, "cranelift-jit");
+    let budget = Options { fuel: complete.stats.fuel_used - 1, ..Options::default() };
+    let limited = program.run_with_engine("last_entry", &args, budget, Engine::CraneliftJit);
+    assert_eq!(limited.stats.backend, "cranelift-jit");
+    assert_eq!(limited.error, Some(Error::FuelExceeded));
+}
+
+#[test]
 fn private_batch_reuse_preserves_capacity_snapshots_and_aliases() {
     let program = build_program(r#"
         struct Pair { x:u64, y:u64 }
@@ -219,6 +280,185 @@ fn codecs_match_mir_for_valid_inputs_errors_and_limits() {
         let out = program.run_with_engine("hex", &oversized, options, engine);
         assert_eq!(out.error, Some(Error::InvalidValue("hex output exceeds 512KiB".into())));
     }
+}
+
+#[test]
+fn every_standard_value_primitive_runs_on_cranelift() {
+    use ucellc_parser::value_builtins::{signature, NAMES};
+
+    fn type_name(ty: &ucellc_parser::Type) -> String {
+        if ty.arguments.is_empty() {
+            return ty.name.clone();
+        }
+        let parameters: Vec<_> = ty.arguments.iter().map(type_name).collect();
+        if ty.name == ucellc_parser::TUPLE_TYPE { return format!("{{{}}}", parameters.join(", ")); }
+        format!("{}<{}>", ty.name, parameters.join(", "))
+    }
+    fn json(text: &str) -> Value {
+        Value::Record(vec![Value::Text(text.into())])
+    }
+    fn arguments(name: &str, types: &[ucellc_parser::Type]) -> Vec<Value> {
+        types.iter().enumerate().map(|(i, ty)| match ty.name.as_str() {
+            "u64" if name == "std::http::build_response" => Value::U64(200),
+            "u64" => Value::U64(if name == "std::http::decode_chunked" { 32 } else { 0 }),
+            "f64" => Value::Float(FloatValue::F64(1.25f64.to_bits())),
+            "i64" => Value::I64(-5),
+            "bool" => Value::Bool(true),
+            "String" => Value::Text(match (name, i) {
+                ("std::binary::base64_decode", _) => "+/8=",
+                ("std::binary::base64url_decode", _) => "-_8",
+                ("std::binary::hex_decode", _) => "00ff",
+                ("std::json::parse", _) => r#"{"x":1}"#,
+                ("std::config::parse", _) => "x=1",
+                ("std::http::build_request", 0) => "POST",
+                ("std::http::build_request", 1) => "/echo",
+                ("std::http::build_request", 2) => "localhost",
+                ("std::http::header", _) => "Host",
+                _ => "x",
+            }.into()),
+            "Binary" => Value::Bytes(match name {
+                "std::http::parse_head" | "std::http::parse_request" =>
+                    b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".as_slice(),
+                "std::http::parse_response_head" | "std::http::parse_response" =>
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".as_slice(),
+                "std::http::chunk_size" => b"2",
+                "std::http::decode_chunked" => b"2\r\nok\r\n0\r\n\r\n",
+                _ => b"ok",
+            }.to_vec()),
+            "Json" => json(match name {
+                "std::http::build_request" | "std::http::build_response" => "{}",
+                "std::http::header" => r#"{"headers":{"host":"localhost"}}"#,
+                "std::json::at" => "[42]",
+                "std::json::as_string" => r#""x""#,
+                "std::json::as_i64" | "std::json::as_u64" => "42",
+                "std::json::as_f64" => "1.25",
+                "std::json::as_bool" => "true",
+                "std::json::is_null" => "null",
+                "std::config::boolean" => r#"{"x":"yes"}"#,
+                _ => r#"{"x":"1"}"#,
+            }),
+            "Vec" => {
+                let value = if name == "std::term::encode_tokens" {
+                    return Value::Vector { capacity: 1, elements: vec![Value::Ok(Box::new(Value::Record(vec![
+                        Value::U64(0), Value::U64(0), Value::I64(0), Value::Float(FloatValue::F64(0)),
+                        Value::Atom("nil".into()), Value::Text(String::new()), Value::Bytes(vec![]),
+                    ])))] };
+                } else if name == "std::term::decode_tokens" {
+                    Value::Atom("ok".into())
+                } else if name == "std::binary::concat_parts" {
+                    Value::Bytes(vec![0, 255])
+                } else {
+                    json(r#"{"k":1}"#)
+                };
+                Value::Vector { elements: vec![value.clone(), value], capacity: 2 }
+            }
+            "Map" => Value::Map(vec![(Value::Text("x".into()), json("42"))].into()),
+            _ => panic!("uncovered input type {ty:?} for {name}"),
+        }).collect()
+    }
+
+    for &name in NAMES {
+        let (inputs, output) = signature(name).unwrap();
+        let args = arguments(name, &inputs);
+        let vars: Vec<_> = (0..inputs.len()).map(|i| format!("p{i}")).collect();
+        let params: Vec<_> = vars.iter().zip(&inputs)
+            .map(|(var, ty)| format!("{var}: {}", type_name(ty))).collect();
+        let source = format!(
+            "fn entry({})->{} {{ return {name}({}); }}",
+            params.join(", "), type_name(&output), vars.join(", "),
+        );
+        let program = build_program(&source);
+        assert!(program.supports_cranelift_jit("entry"), "{name}");
+        let mir = program.run_with_engine("entry", &args, Options::default(), Engine::Mir);
+        let jit = program.run_with_engine("entry", &args, Options::default(), Engine::CraneliftJit);
+        assert_eq!(mir.error, None, "{name}");
+        assert!(mir.reply.is_some(), "{name}");
+        assert_eq!(jit.stats.backend, "cranelift-jit", "{name}");
+        assert_eq!(jit.error, None, "{name}");
+        assert_eq!(jit.reply, mir.reply, "{name}");
+    }
+}
+
+#[test]
+fn binary_concat_codec_preserves_arguments_and_limits_on_cranelift() {
+    let program = build_program(r#"
+        fn concat(a: Binary, b: Binary) -> Result<Binary,String> {
+            return std::binary::concat(a, b);
+        }
+        fn aliases(value: Binary) -> Result<Binary,String> {
+            return std::binary::concat(value, value);
+        }
+    "#);
+    assert_matches_mir(&program, "aliases", &[Value::Bytes(vec![0, 255])]);
+    let half = ucellc_mir::codecs::MAX_BYTES / 2;
+    let at_limit = [Value::Bytes(vec![0; half]), Value::Bytes(vec![1; half])];
+    assert_matches_mir(&program, "concat", &at_limit);
+    let too_large = [Value::Bytes(vec![0; half]), Value::Bytes(vec![1; half + 1])];
+    let mir = program.run_with_engine("concat", &too_large, Options::default(), Engine::Mir);
+    let jit = program.run_with_engine("concat", &too_large, Options::default(), Engine::CraneliftJit);
+    assert!(mir.error.is_some());
+    assert_eq!(jit.error, mir.error);
+    assert_eq!(jit.stats.backend, "cranelift-jit");
+    for (options, expected) in [
+        (Options { fuel: 128, ..Options::default() }, Error::FuelExceeded),
+        (Options { max_memory_bytes: 8192, ..Options::default() }, Error::MemoryExceeded),
+    ] {
+        let inputs = [Value::Bytes(vec![0; 1024]), Value::Bytes(vec![1; 1024])];
+        let jit = program.run_with_engine("concat", &inputs, options, Engine::CraneliftJit);
+        assert_eq!(jit.error, Some(expected));
+        assert_eq!(jit.stats.backend, "cranelift-jit");
+    }
+}
+
+#[test]
+fn aggregate_codec_preflights_repeated_buffer_handles() {
+    let program = build_program(r#"
+        fn join(bytes: Binary) -> Result<Binary,String> {
+            parts: Vec<Binary> = vec_new();
+            vec_push(parts, bytes);
+            vec_push(parts, bytes);
+            return std::binary::concat_parts(parts);
+        }
+    "#);
+    let inputs = [Value::Bytes(vec![9; 1024])];
+    assert_matches_mir(&program, "join", &inputs);
+    let options = Options { max_memory_bytes: 32 * 1024, ..Options::default() };
+    let jit = program.run_with_engine("join", &inputs, options, Engine::CraneliftJit);
+    assert_eq!(jit.stats.backend, "cranelift-jit");
+    assert_eq!(jit.error, Some(Error::MemoryExceeded));
+}
+
+#[test]
+fn tcp_wait_resumes_into_a_cranelift_codec_segment() {
+    use crate::owned_async::{Executable, Frame, Options as AsyncOptions, Poll};
+    use ucell_code_lifetime::CodeImage;
+
+    let ast = ucellc_parser::parse(r#"
+        async fn join(socket: u64, left: Binary) -> Result<Binary,String> {
+            right = (await std::net::tcp_read(socket, 32))?;
+            return std::binary::concat(left, right);
+        }
+    "#).unwrap();
+    let plan = Arc::new(ucellc_async_mir::owned::lower_program(&ast, "join").unwrap());
+    let executable = Executable::prepare(plan).unwrap();
+    executable.set_jit_promotion_threshold(1);
+    let image = Arc::new(CodeImage::new(1, [8; 32], 1, ()));
+    let mut frame = Frame::with_executable(
+        image,
+        Arc::clone(&executable),
+        &[Value::U64(1), Value::Bytes(vec![1, 2])],
+        AsyncOptions::default(),
+    ).unwrap();
+    // Use a short first quantum so only the resumed segment can set the JIT backend.
+    let Poll::Awaiting(ticket) = frame.poll(64) else { panic!("expected socket wait") };
+    let request = frame.take_request().unwrap();
+    assert_eq!(request.callee, "std::net::tcp_read");
+    assert_eq!(request.arguments, [Value::U64(1), Value::U64(32)]);
+    assert!(!executable.is_jit_compiled("join"));
+    frame.resume(ticket, Some(Value::Ok(Box::new(Value::Bytes(vec![3]))))).unwrap();
+    let finished = (0..16).map(|_| frame.poll(4096)).find(|poll| *poll != Poll::Yielded);
+    assert_eq!(finished, Some(Poll::Complete(Some(Value::Ok(Box::new(Value::Bytes(vec![1, 2, 3])))))));
+    assert_eq!(frame.statistics().backend, "cranelift-jit");
 }
 
 #[test]

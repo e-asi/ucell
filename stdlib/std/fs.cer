@@ -2,14 +2,56 @@
 module std_fs.
 export_all.
 
-/// 读取文件原始字节内容为 `Binary`。
-read(path: String): Result<Binary, String> -> std::fs::read(path).
+/// 使用 512 KiB 读取上限。宿主限额更低时用 read_limited。返回 `Binary`。
+read(path: String): Result<Binary, String> -> std::fs::read(path, 524288).
 
-/// 读取 UTF-8 文本文件内容为 `String`。
-read_text(path: String): Result<String, String> -> std::fs::read_text(path).
+/// 使用 512 KiB 读取上限。宿主限额更低时用 read_text_limited。返回 `String`。
+read_text(path: String): Result<String, String> -> std::fs::read_text(path, 524288).
 
 /// 将 `Binary` 字节内容写入文件，返回写入字节数。
 write(path: String, data: Binary): Result<u64, String> -> std::fs::write(path, data).
 
 /// 将 UTF-8 文本写入文件，返回写入字节数。
 write_text(path: String, text: String): Result<u64, String> -> std::fs::write_text(path, text).
+
+/// 限量读取文件。使用毫秒超时。
+read_timeout(path: String, max_bytes: u64, timeout_ms: u64): Result<Binary, String> -> std::fs::read_timeout(path, max_bytes, timeout_ms).
+
+/// 限量读取 UTF-8 文本。使用毫秒超时。
+read_text_timeout(path: String, max_bytes: u64, timeout_ms: u64): Result<String, String> -> std::fs::read_text_timeout(path, max_bytes, timeout_ms).
+
+/// 写入原始字节。使用毫秒超时。
+write_timeout(path: String, bytes: Binary, timeout_ms: u64): Result<u64, String> -> std::fs::write_timeout(path, bytes, timeout_ms).
+
+/// 写入 UTF-8 文本。使用毫秒超时。
+write_text_timeout(path: String, text: String, timeout_ms: u64): Result<u64, String> -> std::fs::write_text_timeout(path, text, timeout_ms).
+
+/// 追加字节并返回本次写入的字节数，文件不存在时创建。
+append(path: String, bytes: Binary): Result<u64, String> -> std::fs::append(path, bytes).
+
+/// 追加字节并返回本次写入的字节数，文件不存在时创建。使用毫秒超时。
+append_timeout(path: String, bytes: Binary, timeout_ms: u64): Result<u64, String> -> std::fs::append_timeout(path, bytes, timeout_ms).
+
+/// 追加 UTF-8 文本并返回本次写入的字节数，文件不存在时创建。
+append_text(path: String, text: String): Result<u64, String> -> std::fs::append_text(path, text).
+
+/// 追加 UTF-8 文本并返回本次写入的字节数，文件不存在时创建。使用毫秒超时。
+append_text_timeout(path: String, text: String, timeout_ms: u64): Result<u64, String> -> std::fs::append_text_timeout(path, text, timeout_ms).
+
+/// 返回普通文件当前的字节数。
+size(path: String): Result<u64, String> -> std::fs::size(path).
+
+/// 返回普通文件当前的字节数。使用毫秒超时。
+size_timeout(path: String, timeout_ms: u64): Result<u64, String> -> std::fs::size_timeout(path, timeout_ms).
+
+/// 从字节偏移开始读至多 max_bytes 个字节，EOF 返回空 Binary。
+read_range(path: String, offset: u64, max_bytes: u64): Result<Binary, String> -> std::fs::read_range(path, offset, max_bytes).
+
+/// 从字节偏移开始读至多 max_bytes 个字节，EOF 返回空 Binary。使用毫秒超时。
+read_range_timeout(path: String, offset: u64, max_bytes: u64, timeout_ms: u64): Result<Binary, String> -> std::fs::read_range_timeout(path, offset, max_bytes, timeout_ms).
+
+/// 按调用者指定的字节上限读取。
+read_limited(path: String, max_bytes: u64): Result<Binary, String> -> std::fs::read(path, max_bytes).
+
+/// 按调用者指定的字节上限读取。
+read_text_limited(path: String, max_bytes: u64): Result<String, String> -> std::fs::read_text(path, max_bytes).

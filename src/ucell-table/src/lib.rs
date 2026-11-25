@@ -1,4 +1,5 @@
 //! Bounded sharded shared table (ETS-inspired), without transactions/indexes.
+pub mod snapshots;
 use std::collections::{HashMap,hash_map::RandomState};
 use std::hash::{Hash,BuildHasher};
 use std::sync::atomic::{AtomicUsize,Ordering};

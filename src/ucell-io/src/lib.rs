@@ -562,7 +562,7 @@ impl OperationTable{
 /// hold pointers into their buffers, so freeing those allocations or native
 /// CodeImage could create use-after-free. Intentionally leak ONLY those
 /// particular allocations (not acknowledged, prepared or sync slots).
-/// Production backends MUST still retain Arc<OperationTable> and drain OS
+/// Production backends MUST still retain `Arc<OperationTable>` and drain OS
 /// completions normally; this is an emergency fail-closed fallback.
 impl Drop for OperationTable{
  fn drop(&mut self){

@@ -20,3 +20,19 @@ monotonic_ms(): u64
 
 返回单调递增的毫秒级时间戳，用于耗时计算与超时控制。
 
+### `std_time:monotonic_us/0`
+
+```cer
+monotonic_us(): u64
+```
+
+返回当前进程上下文的单调微秒计数，用于计算间隔。
+
+### `std_time:unix_ms/0`
+
+```cer
+unix_ms(): i64
+```
+
+返回自 Unix 纪元起的有符号毫秒数，系统校时可使时间倒退。
+

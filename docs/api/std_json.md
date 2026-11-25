@@ -140,3 +140,27 @@ size(value: Json): Option<u64>
 
 返回 JSON 数组或对象的元素数量，其他类型返回 `None`。
 
+### `std_json:float64/1`
+
+```cer
+float64(value: f64): Result<Json, String>
+```
+
+构造有限浮点数，NaN 和无穷大返回 Err。
+
+### `std_json:as_f64/1`
+
+```cer
+as_f64(value: Json): Option<f64>
+```
+
+把 JSON 数字转换为有限 f64，可能按浮点精度舍入。
+
+### `std_json:keys/1`
+
+```cer
+keys(value: Json): Option<Vec<String>>
+```
+
+返回按字典序排列的对象键，其他类型返回 None。
+

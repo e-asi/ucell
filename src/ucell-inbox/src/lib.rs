@@ -808,7 +808,7 @@ impl DurableInbox{
   Ok(metadata)
  }
  /// ONLINE full-state segment rollover. This same DurableInbox instance
- /// remains usable by every Arc<DurableInbox>/DurableWireGate holder.
+ /// remains usable by every `Arc<DurableInbox>` and `DurableWireGate` holder.
  ///
  /// ALL prepare/intent/complete/replay operations are serialized on the
  /// journal mutex while the new segment is prepared. A new segment uses

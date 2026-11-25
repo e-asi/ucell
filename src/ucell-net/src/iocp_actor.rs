@@ -30,7 +30,7 @@ impl<M> std::fmt::Debug for ForwardError<M>{
 ///
 /// The Guest mapping callback and its unwind payload are executed while
 /// ConfirmedCompletion retains the precise original CodeImage. The
-/// resulting PinnedResource<M> moves intact into the Actor's mailbox.
+/// resulting `PinnedResource<M>` moves intact into the Actor's mailbox.
 ///
 /// Returns Ok(false) when no completion is ready, Ok(true) when one
 /// completion was accepted by the destination Actor mailbox.

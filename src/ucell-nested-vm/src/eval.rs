@@ -1435,7 +1435,10 @@ impl<'a> Runner<'a>{
    CallTarget::Value(_)|CallTarget::Heap(_)|CallTarget::Nif(_)=>{
     let (work,bytes)=value_call_budget(inputs.bytes,inputs.work)?;
     self.charge(work)?;
-    self.memory(bytes)?;
+    let expanded=if matches!(target,CallTarget::Value(ucellc_parser::value_builtins::ValueBuiltin::TermDecodeTokens)){
+     ucellc_mir::codecs::expanded_token_scratch(inputs.bytes)
+    }else{0};
+    self.memory(add(bytes,expanded)?)?;
    }
    CallTarget::Print(_)=>self.preflight(inputs,size_of::<Value>()*4)?,
    CallTarget::Function(_)=>unreachable!(),
@@ -1599,6 +1602,9 @@ mod vector_tests{
    }
   "#);
   let args=[Value::U64(4),Value::U64(37)];
+  // Compare the Tier 0 accounting paths with identical control options.
+  // This fixture's value intrinsics are now eligible for hot JIT promotion.
+  program.set_jit_promotion_threshold(0);
   let success=program.run("entry",&args,Options::default());
   assert_eq!(success.reply,Some(Value::U64(42)));
   assert_eq!(success.output,b"value=37");

@@ -46,7 +46,7 @@ fn standalone_config_and_http_modules_wrap_their_builtins() {
         cfg = std_config:parse("port=42")?,
         port = std_config:integer(clone(cfg), "port", 0)?,
         bad = std_config:integer(std_config:set(cfg, "port", "wrong")?, "port", 0),
-        req = std_http:parse_head(std_string:to_bytes("GET / HTTP/1.1\r\nHost: example.test\r\n\r\n"))?,
+        req = std_http:parse_request(std_http:build_request("POST", "/api?x=1", "example.test", std_json:parse("{}")?, <<7, 8>>)?)?,
         host = std_http:header(req, "host") ?? "",
         Ok((port == 42) andalso std_result:is_err(bad) andalso str:eq(host, "example.test"))."#;
     assert_eq!(run(source).outcome.reply, Some(Value::Ok(Box::new(Value::Bool(true)))));
@@ -55,6 +55,22 @@ fn standalone_config_and_http_modules_wrap_their_builtins() {
     shell.load_module("std.http").unwrap();
     let out = shell.submit(r#"std.http.chunk_size(std::text::encode_utf8("a"))"#).unwrap();
     assert_eq!(out.outcome.reply, Some(Value::Ok(Box::new(Value::U64(10)))));
+}
+
+#[test]
+fn std_binary_uses_zero_based_offsets_and_checked_slices() {
+    let result = run(r#"main(): Result<bool, String> ->
+        bytes = std_binary:from_hex("00ff01")?,
+        a = std_binary:at(clone(bytes), 1),
+        b = std_binary:at(clone(bytes), 3),
+        item = std_binary:slice(clone(bytes), 1, 3),
+        empty = std_binary:slice(clone(bytes), 3, 3),
+        invalid = std_binary:slice(bytes, 2, 1),
+        found = case a of Some(255) -> true; _ -> false end,
+        sliced = case item of Some(<<255,1>>) -> true; _ -> false end,
+        empty_slice = case empty of Some(<<>>) -> true; _ -> false end,
+        Ok(found andalso std_option:is_none(b) andalso sliced andalso empty_slice andalso std_option:is_none(invalid))."#);
+    assert_eq!(result.outcome.reply, Some(Value::Ok(Box::new(Value::Bool(true)))));
 }
 
 #[test]

@@ -225,7 +225,7 @@ impl<M:Send+'static> Drop for NativeWorkLease<M>{
 
 /// A stable ActorRef backed by a replaceable handler implementation.
 ///
-/// A worker snapshots an Arc<HandlerVersion> under a short read lock,
+/// A worker snapshots an `Arc<HandlerVersion>` under a short read lock,
 /// releases the route lock, and executes the callback while that Arc
 /// keeps its associated CodeImage alive. No old DLL/SO symbol may be
 /// unloaded while a turn still holds this snapshot.

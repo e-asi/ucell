@@ -1,0 +1,22 @@
+//! TLS 监听及连接。返回的句柄使用 `std_tcp` 接口收发与关闭。
+module std_tls.
+export_all.
+
+/// 使用 PEM 证书链和私钥开启 TLS 监听。连接通过 `std_tcp:accept` 获取。
+listen(address: String, certificate: String, key: String): Result<u64, String> -> std::net::tls_listen(address, certificate, key).
+
+/// 使用 PEM 证书链和私钥开启 TLS 监听。连接通过 `std_tcp:accept` 获取。 使用毫秒超时。
+listen_timeout(address: String, certificate: String, key: String, timeout_ms: u64): Result<u64, String> -> std::net::tls_listen_timeout(address, certificate, key, timeout_ms).
+
+/// 用内置公共信任根连接服务，按 server_name 验证证书。
+connect(address: String, server_name: String): Result<u64, String> -> std::net::tls_connect(address, server_name).
+
+/// 用内置公共信任根连接服务，按 server_name 验证证书。 使用毫秒超时。
+connect_timeout(address: String, server_name: String, timeout_ms: u64): Result<u64, String> -> std::net::tls_connect_timeout(address, server_name, timeout_ms).
+
+/// 用指定的 PEM CA 验证 TLS 服务。
+connect_with_ca(address: String, server_name: String, ca: String): Result<u64, String> -> std::net::tls_connect_with_ca(address, server_name, ca).
+
+/// 用指定的 PEM CA 验证 TLS 服务。 使用毫秒超时。
+connect_with_ca_timeout(address: String, server_name: String, ca: String, timeout_ms: u64): Result<u64, String> -> std::net::tls_connect_with_ca_timeout(address, server_name, ca, timeout_ms).
+

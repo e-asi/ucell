@@ -60,11 +60,35 @@ value_builtins! {
  HttpDecodeChunked => "std::http::decode_chunked",
  HttpHeader => "std::http::header",
  BinaryConcatParts => "std::binary::concat_parts",
+ HttpBuildRequest => "std::http::build_request",
+ BinaryBase64Encode => "std::binary::base64_encode",
+ BinaryBase64Decode => "std::binary::base64_decode",
+ BinaryBase64UrlEncode => "std::binary::base64url_encode",
+ BinaryBase64UrlDecode => "std::binary::base64url_decode",
+ BinaryFind => "std::binary::find",
+ BinaryStartsWith => "std::binary::starts_with",
+ BinaryEndsWith => "std::binary::ends_with",
+ TextTrim => "std::text::trim",
+ TextLowerAscii => "std::text::lower_ascii",
+ TextUpperAscii => "std::text::upper_ascii",
+ JsonFloat => "std::json::float64",
+ JsonAsF64 => "std::json::as_f64",
+ JsonKeys => "std::json::keys",
+ HttpEncodeChunked => "std::http::encode_chunked",
+ TermEncodeTokens => "std::term::encode_tokens",
+ TermDecodeTokens => "std::term::decode_tokens",
 }
 pub fn ty(name:&str)->Type{Type{name:name.into(),arguments:vec![]}}
 fn container(name:&str,arguments:Vec<Type>)->Type{Type{name:name.into(),arguments}}
 fn result(value:Type)->Type{container("Result",vec![value,ty("String")])}
 fn option(value:&str)->Type{container("Option",vec![ty(value)])}
+fn term_tokens()->Type{
+ let tuple = |fields: &[&str]| container(super::TUPLE_TYPE, fields.iter().map(|name| ty(name)).collect());
+ let base = tuple(&["u64","u64","i64","f64","atom","String","Binary"]);
+ let narrow = tuple(&["u64","i8","u8","i16","u16","i32","u32"]);
+ let wide = tuple(&["u64","i128","u128","f32","char"]);
+ container("Vec",vec![container("Result",vec![base,container("Result",vec![narrow,wide])])])
+}
 pub fn signature(name:&str)->Option<(Vec<Type>,Type)>{
  Some(ValueBuiltin::from_name(name)?.signature())
 }
@@ -79,6 +103,17 @@ impl ValueBuiltin{
   Self::BinaryConcatParts=>(vec![container("Vec",vec![ty("Binary")])],result(ty("Binary"))),
   Self::JsonParse=>(vec![ty("String")],result(ty("Json"))),
   Self::JsonStringify=>(vec![ty("Json")],ty("String")),
+  Self::BinaryBase64Encode | Self::BinaryBase64UrlEncode => (vec![ty("Binary")], ty("String")),
+  Self::BinaryBase64Decode | Self::BinaryBase64UrlDecode => (vec![ty("String")], result(ty("Binary"))),
+  Self::BinaryFind => (vec![ty("Binary"),ty("Binary")], option("u64")),
+  Self::BinaryStartsWith | Self::BinaryEndsWith => (vec![ty("Binary"),ty("Binary")], ty("bool")),
+  Self::TextTrim | Self::TextLowerAscii | Self::TextUpperAscii => (vec![ty("String")], ty("String")),
+  Self::JsonFloat => (vec![ty("f64")], result(ty("Json"))),
+  Self::JsonAsF64 => (vec![ty("Json")], option("f64")),
+  Self::JsonKeys => (vec![ty("Json")], container("Option",vec![container("Vec",vec![ty("String")])])),
+  Self::HttpEncodeChunked => (vec![ty("Binary")], result(ty("Binary"))),
+  Self::TermEncodeTokens => (vec![term_tokens()], result(ty("Binary"))),
+  Self::TermDecodeTokens => (vec![ty("Binary"),container("Vec",vec![ty("atom")])], result(term_tokens())),
   Self::JsonNull=>(vec![],ty("Json")),
   Self::JsonBoolean=>(vec![ty("bool")],ty("Json")),
   Self::JsonInteger=>(vec![ty("i64")],ty("Json")),
@@ -108,6 +143,7 @@ impl ValueBuiltin{
   Self::HttpParseResponseHead=>(vec![ty("Binary")],result(ty("Json"))),
   Self::HttpParseResponse=>(vec![ty("Binary")],result(ty("Json"))),
   Self::HttpBuildResponse=>(vec![ty("u64"),ty("Json"),ty("Binary")],result(ty("Binary"))),
+  Self::HttpBuildRequest=>(vec![ty("String"),ty("String"),ty("String"),ty("Json"),ty("Binary")],result(ty("Binary"))),
   Self::HttpChunkSize=>(vec![ty("Binary")],result(ty("u64"))),
   Self::HttpDecodeChunked=>(vec![ty("Binary"),ty("u64")],result(ty("Binary"))),
   Self::HttpHeader=>(vec![ty("Json"),ty("String")],option("String")),

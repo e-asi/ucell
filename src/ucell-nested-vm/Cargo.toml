@@ -9,6 +9,19 @@ actor-profile = []
 native-memory-audit = ["ucell-value-runtime/native-memory-audit"]
 
 [dependencies]
+ucell-table = { path = "../ucell-table" }
+ucell-tls = { path = "../ucell-tls" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = "0.28"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+h2 = "0.4"
+http = "1"
+bytes = "1"
+futures-util = { version = "0.3", features = ["sink"] }
+getrandom = "0.3"
 ucellc-parser = { path = "../ucellc-parser" }
 ucellc-mir = { path = "../ucellc-mir" }
 ucell-code-lifetime = { path = "../ucell-code-lifetime" }

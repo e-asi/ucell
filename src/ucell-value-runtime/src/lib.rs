@@ -263,7 +263,8 @@ unsafe fn execute_named(name:&str,count:u32,inputs:*const *const u8,output:*mut 
     let borrowed = values.iter().collect::<Vec<_>>();
     let work=values.iter().map(native::logical_bytes).sum::<usize>();
     if !meter::charge(1+(work as u64)/64){return Err(());}
-    let _scratch=meter::scratch(work.checked_mul(40).and_then(|n|n.checked_add(1024)).ok_or(())?)?;
+    let expanded=if name=="std::term::decode_tokens"{codecs::expanded_token_scratch(work)}else{0};
+    let _scratch=meter::scratch(work.checked_mul(40).and_then(|n|n.checked_add(1024+expanded)).ok_or(())?)?;
     let value = match &heap {
         Some(prepared) => prepared.execute(&borrowed),
         None => codecs::execute(name, &borrowed),

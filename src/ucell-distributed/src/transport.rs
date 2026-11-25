@@ -186,7 +186,7 @@ struct Counters{
  sent_frames:AtomicU64,sent_bytes:AtomicU64,
  received_frames:AtomicU64,received_bytes:AtomicU64,
 }
-/// Share an Arc<PeerConnection> to read and write concurrently. Each direction
+/// Share an `Arc<PeerConnection>` to read and write concurrently. Each direction
 /// is serialized with a try-lock: another caller gets Backpressure rather
 /// than waiting in an unbounded caller queue. The library owns all socket I/O;
 /// callers must not retain TcpStream clones or change its blocking mode.
