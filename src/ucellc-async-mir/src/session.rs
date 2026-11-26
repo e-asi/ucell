@@ -285,7 +285,7 @@ fn compile_segment(types: &[TypeDecl], params: Vec<Parameter>, output: Option<Ty
     let name = function.name.clone();
     let mut items = vec![Item::Function(function)];
     items.extend(helpers.iter().cloned().map(Item::Function));
-    let program = ast::Program {aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(), module: None, imports: Vec::new(), types: types.to_vec(), items };
+    let program = ast::Program {aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(), module: None, imports: Vec::new(), types: types.to_vec(), items, spans: Default::default() };
     // These checks include generated reads of carried Owned values. A value
     // consumed by an await argument cannot silently survive in its snapshot.
     let mut diagnostics = ucellc_hir::check_dynamic(&program).into_iter().map(|error| error.message).collect::<Vec<_>>();
@@ -407,7 +407,7 @@ pub fn lower(program: &ast::Program, entry: &str, bindings: &[Parameter]) -> Res
     let synchronous = program.items.iter().filter(|item| matches!(item, Item::Function(function) if !function.is_async))
         .cloned().collect::<Vec<_>>();
     if !synchronous.is_empty() {
-        nested::lower(&ast::Program {aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(), module: None, imports: Vec::new(), types: program.types.clone(), items: synchronous })
+        nested::lower(&ast::Program {aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(), module: None, imports: Vec::new(), types: program.types.clone(), items: synchronous, spans: program.spans.clone() })
             .map_err(|error| Error(format!("async Shell synchronous helper: {}", error.0)))?;
     }
     let mut functions = BTreeMap::new();

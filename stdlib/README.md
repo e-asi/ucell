@@ -30,6 +30,7 @@
 | `std_http1` | HTTP/1.x 连接 | `send_request`、`send_response`、`recv_request_head`、`recv_response_head` |
 | `std_hex` | `Binary` / Hex | `encode`、`decode`、`concat`、`concat_parts` |
 | `std_time` | 时钟与定时 | `sleep_ms`、`monotonic_ms`、`monotonic_us`、`unix_ms` |
+| `std_debug`（`std.debug`） | 调试与堆栈 | `stacktrace`、`print_stacktrace`（含异步 await 链、同步调用链与源码行号） |
 | `std_fs` | 文件 I/O | 限量读取、按偏移读取、写入、追加、大小查询及超时接口，需 `--allow-io`。[API](../docs/api/std_fs.md) |
 | `std_term`（`std.term`） | `Term` | 支持各宽度整数和浮点、字符、atom、文本、Binary、列表、元组和 Map。提供构造、查询、按类型提取和 `term_to_binary`、`binary_to_term`、`binary_to_term_with_atoms`。[UCT v1 格式与限制](../docs/language/Term二进制格式.md) |
 | `std_bigint`（`std.bigint`） | `BigInt` | `from_u64`、`parse`、`format`、`compare`、`add`、`subtract`、`multiply`、`divmod`、`shift_decimal` |

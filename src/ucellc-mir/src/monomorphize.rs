@@ -1466,7 +1466,7 @@ fn specialize_inner(program:&Program)->Result<Program>{
  }
  // Keep entry source order, and append stable specialization discovery
  // order. Never leave template declarations unresolved in LLVM input.
- Ok(Program{aliases:Vec::new(),traits:program.traits.clone(),impls:program.impls.clone(),module:program.module.clone(),imports:program.imports.clone(),types:program.types.clone(),items})
+ Ok(Program{aliases:Vec::new(),traits:program.traits.clone(),impls:program.impls.clone(),module:program.module.clone(),imports:program.imports.clone(),types:program.types.clone(),items,spans:program.spans.clone()})
 }
 #[cfg(test)]
 mod tests{

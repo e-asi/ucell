@@ -42,7 +42,9 @@ mod heap_cells;
 mod host_heap;
 mod host_call;
 pub(crate) fn is_host_call(name: &str) -> bool {
-    print_builtin_kind(name).is_some() || host_call::recognizes(name)
+    print_builtin_kind(name).is_some()
+        || name == ucellc_mir::nested::STACKTRACE
+        || host_call::recognizes(name)
 }
 mod slots;
 mod stack;
@@ -1123,7 +1125,7 @@ fn check_block(func: &Function, block: &BasicBlock, callees: &mut Vec<String>) -
                 if codecs::operation(name).is_some() || host_call::recognizes(name) {
                     continue;
                 }
-                if is_unhandled_intrinsic(name) {
+                if name == ucellc_mir::nested::STACKTRACE || is_unhandled_intrinsic(name) {
                     return None;
                 }
                 if heap_cells::classify_heap_intrinsic(name).is_none() {
@@ -1132,7 +1134,7 @@ fn check_block(func: &Function, block: &BasicBlock, callees: &mut Vec<String>) -
             }
             Op::CallUnit { name, .. } => {
                 if host_call::recognizes(name) { continue; }
-                if is_unhandled_intrinsic(name) {
+                if name == ucellc_mir::nested::STACKTRACE || is_unhandled_intrinsic(name) {
                     return None;
                 }
                 if print_builtin_kind(name).is_none() {

@@ -252,7 +252,7 @@ fn rename_owner(e:&Expr,source:&str,target:&str)->Expr{match e{
 }}
 pub(super) fn validate_layout(t:&Type,types:&[TypeDecl],registry:&crate::traits::Registry)->Result<()>{
  validate_instance_with_traits(t,types,&HashMap::new(),Some(registry))?;
- let(traits,impls)=registry.declarations();let source=Program{aliases:Vec::new(),traits,impls,module:None,imports:vec![],types:types.to_vec(),items:vec![]};let mut expansion=Expansion::new(&source);let t=expansion.ty(&callable_placeholder(t))?;
+ let(traits,impls)=registry.declarations();let source=Program{aliases:Vec::new(),traits,impls,module:None,imports:vec![],types:types.to_vec(),items:vec![],spans:Default::default()};let mut expansion=Expansion::new(&source);let t=expansion.ty(&callable_placeholder(t))?;
  let mut definitions=types.iter().filter(|d|declaration(d).1.is_empty()).cloned().collect::<Vec<_>>();
  for d in &mut definitions{match d{TypeDecl::Struct(s)=>for f in &mut s.fields{f.ty=expansion.ty(&callable_placeholder(&f.ty))?;},TypeDecl::Enum(e)=>for v in &mut e.variants{v.payload=v.payload.as_ref().map(|t|expansion.ty(&callable_placeholder(t))).transpose()?;}}}
  definitions.extend(expansion.types);super::super::sum_layout::ValueShape::parse_with_defs(&t,&definitions).map(|_|()).map_err(|e|Error(e.0))

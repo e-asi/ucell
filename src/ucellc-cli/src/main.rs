@@ -92,6 +92,7 @@ fn synchronous_mir(ast:&ucellc_parser::Program)->Result<String,String>{
   items:ast.items.iter().filter(|item|
    matches!(item,ucellc_parser::Item::Function(f) if !f.is_async)
   ).cloned().collect(),
+  spans:ast.spans.clone(),
  };
  if scalar.items.is_empty(){return Err("no synchronous functions".into());}
  if ucellc_mir::needs_recursive_values(&scalar){

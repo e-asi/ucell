@@ -76,7 +76,7 @@ fn entry(parameters: Vec<Parameter>, body: Vec<Statement>) -> Function {
         is_async: false, public: false, message_id: None, params: parameters, output: None, body }
 }
 fn empty_program() -> Program {
-    Program {traits:Vec::new(),impls:Vec::new(), module: None, imports: Vec::new(), types: Vec::new(), aliases: Vec::new(), items: Vec::new() }
+    Program {traits:Vec::new(),impls:Vec::new(), module: None, imports: Vec::new(), types: Vec::new(), aliases: Vec::new(), items: Vec::new(), spans: Default::default() }
 }
 fn type_name(declaration: &TypeDecl) -> &str {
     match declaration { TypeDecl::Struct(value) => &value.name, TypeDecl::Enum(value) => &value.name }
@@ -136,11 +136,35 @@ fn active_source<'a>(source: &'a str, tokens: Cow<'_, [ucellc_lexer::Token]>) ->
     }
     Cow::Owned(String::from_utf8(active).expect("masked source preserves complete UTF-8 tokens"))
 }
+fn ends_with_period(source: &str) -> bool {
+    let Ok(tokens) = ucellc_lexer::tokenize(source) else { return false; };
+    matches!(
+        tokens.as_slice(),
+        [.., ucellc_lexer::Token { kind: ucellc_lexer::Kind::Symbol("."), .. }, ucellc_lexer::Token { kind: ucellc_lexer::Kind::Eof, .. }]
+    )
+}
+fn strip_declaration_period(source: &str) -> &str {
+    let Ok(tokens) = ucellc_lexer::tokenize(source) else { return source; };
+    if let [.., prev, dot, ucellc_lexer::Token { kind: ucellc_lexer::Kind::Eof, .. }] = tokens.as_slice() {
+        if dot.kind == ucellc_lexer::Kind::Symbol(".") && prev.kind == ucellc_lexer::Kind::Symbol("}") {
+            return &source[..dot.span.start];
+        }
+    }
+    source
+}
 fn parse(source: &str, original: &str, declarations: bool, existing: (&[Function], &[TypeAlias]), macros: &MacroDefinitions,
     parameters: Vec<Parameter>, selectors: &ReplySelectors) -> Result<(Program, MacroDefinitions, ReplySelectors)> {
-    let prefix = format!("fn {ENTRY}(){{\n");
-    let wrapped = if declarations { source.to_owned() } else { format!("{prefix}{source}\n}}") };
-    let offset = if declarations { 0 } else { prefix.len() };
+    let (wrapped, offset) = if declarations {
+        (strip_declaration_period(source).to_owned(), 0)
+    } else if ends_with_period(source) {
+        let prefix = format!("fn {ENTRY}() ->\n");
+        let len = prefix.len();
+        (format!("{prefix}{source}"), len)
+    } else {
+        let prefix = format!("fn {ENTRY}(){{\n");
+        let len = prefix.len();
+        (format!("{prefix}{source}\n}}"), len)
+    };
     let context = SourceContext { file: "<shell>", synthetic_prefix_bytes: offset, snippet: !declarations };
     let entry = (!declarations).then_some((ENTRY, parameters));
     let parsed = ucellc_parser::parse_shell_source(&wrapped, context, existing.0, macros, entry, selectors, existing.1);

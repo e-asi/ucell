@@ -282,7 +282,7 @@ fn source_functions(actor:&Actor)->Result<Program>{
  if functions.is_empty(){
   return fail("recursive native Actor requires at least one Handler");
  }
- Ok(Program{aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(),module:None,imports:Vec::new(),types:Vec::new(),items:functions})
+ Ok(Program{aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(),module:None,imports:Vec::new(),types:Vec::new(),items:functions,spans:Default::default()})
 }
 fn llvm_type(shape:&ValueShape)->Result<String>{
  match shape{

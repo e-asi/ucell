@@ -101,10 +101,18 @@ impl Machine{
  pub(crate) fn parent_registers(&self)->impl Iterator<Item=&[Option<Value>]>{
   self.calls.iter().flat_map(|calls|calls.parents.iter().map(|p|p.registers.as_slice()))
  }
- pub(crate) fn diagnostic_locations(&self)->Vec<(String,usize,usize)>{
+ pub(crate) fn diagnostic_locations(&self)->Vec<(String,usize,usize,Option<String>,Option<nested::SourceLoc>)>{
   let mut locations=Vec::new();
-  if let Some(calls)=&self.calls{for parent in calls.parents.iter().skip(calls.parents.len().saturating_sub(63)){locations.push((crate::service_events::clipped(&parent.function.name,512),parent.cursor.block,parent.cursor.next_op));}}
-  locations.push((crate::service_events::clipped(&self.function.name,512),self.cursor.block,self.cursor.next_op));locations
+  if let Some(calls)=&self.calls{
+   for parent in calls.parents.iter().skip(calls.parents.len().saturating_sub(63)){
+    let call_op=parent.cursor.next_op.saturating_sub(1);
+    let loc=parent.function.location(parent.cursor.block,call_op);
+    locations.push((crate::service_events::clipped(&parent.function.name,512),parent.cursor.block,parent.cursor.next_op,parent.function.file.clone(),loc));
+   }
+  }
+  let loc=self.function.location(self.cursor.block,self.cursor.next_op);
+  locations.push((crate::service_events::clipped(&self.function.name,512),self.cursor.block,self.cursor.next_op,self.function.file.clone(),loc));
+  locations
  }
  pub(crate) fn trace_shared(&self,domain:u64,roots:&mut crate::shared_resources::Edges){
   for(shape,value)in self.function.kinds.iter().zip(&self.registers){if let Some(value)=value{crate::shared_resources::trace(shape,value,domain,&mut roots.cells);crate::shared_resources::trace_refs(shape,value,&mut roots.refs);}}
@@ -174,7 +182,7 @@ impl Machine{
    nested::verify(body,&signatures).map_err(|error|invalid(error.0))?;
    for operation in body.blocks.iter().flat_map(|block|&block.operations){
     if let Op::Call{name,..}|Op::CallUnit{name,..}=operation{
-     if output&&ucellc_async_mir::owned::is_print(name)||ucellc_mir::codecs::is_builtin(name){continue;}
+     if output&&ucellc_async_mir::owned::is_host_intrinsic(name)||ucellc_mir::codecs::is_builtin(name){continue;}
      let callee=functions.get(name).ok_or_else(||invalid(format!("unresolved helper {name}")))?;
      if callee.recoverable||!callee.captures.is_empty(){
       return Err(invalid("ordinary helpers cannot invoke an Actor capture entry"));
@@ -194,8 +202,10 @@ impl Machine{
     let mut sites=Vec::new();
     for (pc,op) in block.operations.iter().enumerate(){
      if let Op::Call{name,..}|Op::CallUnit{name,..}=op{
-      if let Some(&id)=ids.get(name.as_str()).filter(|_|crate::nif::parse_nif_callee(name).is_none()){
-       sites.resize(pc+1,NO_CALL);sites[pc]=id;
+      if !ucellc_mir::codecs::is_builtin(name) && !(output && ucellc_async_mir::owned::is_host_intrinsic(name)) {
+       if let Some(&id)=ids.get(name.as_str()).filter(|_|crate::nif::parse_nif_callee(name).is_none()){
+        sites.resize(pc+1,NO_CALL);sites[pc]=id;
+       }
       }
      }
     }

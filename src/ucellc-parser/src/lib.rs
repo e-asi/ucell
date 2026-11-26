@@ -49,9 +49,18 @@ pub fn starts_receive_block(tokens: &[Token]) -> bool {
  ] | [Token { kind: Kind::Symbol("?"), .. }, Token { kind: Kind::Ident(_), .. }, ..])
 }
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Default)]
+pub struct SourceLoc{pub line:u32,pub column:u32}
+#[derive(Clone,Debug,Default,PartialEq,Eq)]
+pub struct FunctionSpans{
+ pub file:String,
+ pub decl:SourceLoc,
+ pub calls:Vec<(String,SourceLoc)>,
+ pub statements:Vec<SourceLoc>,
+}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Diagnostic{pub span:Range<usize>,pub message:String}
-#[derive(Clone,Debug,PartialEq,Eq)]
+#[derive(Clone,Debug,Eq)]
 pub struct Program{
  pub module:Option<String>,
  /// Explicit dotted module dependencies, resolved only by the
@@ -62,6 +71,13 @@ pub struct Program{
  pub types:Vec<TypeDecl>,
  pub traits:Vec<TraitDecl>,pub impls:Vec<ImplDecl>,
  pub items:Vec<Item>,
+ pub spans:std::collections::HashMap<String,FunctionSpans>,
+}
+impl PartialEq for Program{
+ fn eq(&self,other:&Self)->bool{
+  self.module==other.module&&self.imports==other.imports&&self.aliases==other.aliases
+   &&self.types==other.types&&self.traits==other.traits&&self.impls==other.impls&&self.items==other.items
+ }
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct TraitDecl{pub name:String,pub supertraits:Option<String>,pub where_clause:Vec<WherePredicate>,pub associated_types:Vec<AssociatedType>,pub methods:Vec<TraitMethod>}
@@ -264,10 +280,17 @@ pub fn legacy_arrow_tail(tokens:&[Token])->bool{
 }
 struct Parser<'a>{tokens:Vec<Token>,pos:usize,diagnostics:Vec<Diagnostic>,lifted:Vec<Function>,type_scope:Vec<(String,Option<String>)>,where_scope:Vec<WherePredicate>,inferred_receives:bool,snippet:bool,
  code_change:bool,constants:std::collections::HashMap<String,Function>,macros:macros::State<'a>,
- aliases:Vec<TypeAlias>,prior_aliases:&'a [TypeAlias],type_lookahead:Option<Vec<(usize,Token)>>}
+ aliases:Vec<TypeAlias>,prior_aliases:&'a [TypeAlias],type_lookahead:Option<Vec<(usize,Token)>>,
+ current_spans:Option<FunctionSpans>,function_spans:std::collections::HashMap<String,FunctionSpans>}
 impl Parser<'_>{
  fn new(tokens:Vec<Token>)->Self{
-  Self{tokens,pos:0,diagnostics:vec![],lifted:vec![],type_scope:vec![],where_scope:vec![],inferred_receives:false,snippet:false,code_change:false,constants:Default::default(),macros:Default::default(),aliases:vec![],prior_aliases:&[],type_lookahead:None}
+  Self{tokens,pos:0,diagnostics:vec![],lifted:vec![],type_scope:vec![],where_scope:vec![],inferred_receives:false,snippet:false,code_change:false,constants:Default::default(),macros:Default::default(),aliases:vec![],prior_aliases:&[],type_lookahead:None,current_spans:None,function_spans:Default::default()}
+ }
+ fn source_loc(&self,offset:usize)->Option<SourceLoc>{
+  if offset<self.macros.source_start||self.macros.line_starts.is_empty(){return None;}
+  let idx=self.macros.line_starts.partition_point(|&start|start<=offset).saturating_sub(1);
+  let line_start=self.macros.line_starts[idx];
+  Some(SourceLoc{line:(idx+1) as u32,column:(offset.saturating_sub(line_start)+1) as u32})
  }
  fn at(&self,s:&str)->bool{
   match &self.current().kind{Kind::Ident(v)=>v==s,Kind::Keyword(v)|Kind::Symbol(v)=>*v==s,_=>false}
@@ -521,6 +544,7 @@ impl Parser<'_>{
  fn function_with_receiver(&mut self,public:bool,async_flag:bool,on:bool,inherent:bool)->Result<Function,Diagnostic>{
   if on&&self.at("@"){return self.fail("Actor Handler IDs are assigned by the compiler");}
   let named_source=self.current().span.start>=self.macros.source_start;
+  let decl_loc=self.source_loc(self.current().span.start).unwrap_or_default();
   let name=self.name()?;
   let mut type_params=Vec::new();
   let mut type_bounds=Vec::new();
@@ -556,9 +580,14 @@ impl Parser<'_>{
    else if self.snippet&&!on{BlockTail::Value}
    else{BlockTail::Discard};
   let previous_function=std::mem::replace(&mut self.macros.function,named_source.then(||(name.clone(),params.len())));
+  let previous_spans=std::mem::replace(&mut self.current_spans,Some(FunctionSpans{
+   file:self.macros.file.to_owned(),decl:decl_loc,calls:Vec::new(),statements:Vec::new(),
+  }));
   let body=if arrow_body{self.expect("->").and_then(|()|self.arrow_body(".",tail))}else{self.block_tail(tail)};
+  let finished_spans=std::mem::replace(&mut self.current_spans,previous_spans);
   self.macros.function=previous_function;
   self.type_scope=previous;self.where_scope=previous_where;let body=body?;
+  if let Some(spans)=finished_spans{self.function_spans.entry(name.clone()).or_insert(spans);}
   Ok(Function{name,type_params,type_bounds,where_clause,is_async:async_flag,public,message_id:None,params,output,body})
  }
  fn legacy_function_arrow(&self)->bool{
@@ -876,6 +905,9 @@ impl Parser<'_>{
   ]}
  }
  fn statement(&mut self)->Result<Statement,Diagnostic>{
+  if let Some(loc)=self.source_loc(self.current().span.start){
+   if let Some(spans)=&mut self.current_spans{spans.statements.push(loc);}
+  }
   if self.at("case")||starts_receive_block(&self.tokens[self.pos..]){
    let case=self.expression(0)?;
    self.eat(";");
@@ -1210,7 +1242,13 @@ if !self.eat(","){break;}}
     continue;
    }
    if self.at("(")&&30>=min_power{
+    let call_offset=self.tokens[self.pos.saturating_sub(1)].span.start;
     let arguments=self.call_arguments()?;
+    if let Expr::Variable(name)=&lhs{
+     if let Some(loc)=self.source_loc(call_offset){
+      if let Some(spans)=&mut self.current_spans{spans.calls.push((name.clone(),loc));}
+     }
+    }
     lhs=Expr::Call{callee:Box::new(lhs),arguments};continue;
    }
    if self.at(".")&&30>=min_power&&self.tokens.get(self.pos+1).is_some_and(|next|
@@ -1433,7 +1471,7 @@ if !self.eat(","){break;}}
     self.diagnostics.push(Diagnostic{span:0..0,message:"anonymous function identity collision".into()});
    }
   }
-  if self.diagnostics.is_empty(){Ok(Program{traits,impls,module,imports,types,items,aliases:std::mem::take(&mut self.aliases)})}
+  if self.diagnostics.is_empty(){Ok(Program{traits,impls,module,imports,types,items,aliases:std::mem::take(&mut self.aliases),spans:std::mem::take(&mut self.function_spans)})}
   else{Err(std::mem::take(&mut self.diagnostics))}
  }
 }
@@ -1512,12 +1550,10 @@ pub fn parse_shell_source(
  parser.macros.source_start=context.synthetic_prefix_bytes;
  parser.macros.definitions=macros.clone();
  parser.prior_aliases=aliases;
- if parser.tokens.iter().any(|token|token.kind==Kind::Symbol("?")){
-  let start=context.synthetic_prefix_bytes;
-  let input=source.get(start..).ok_or_else(||vec![Diagnostic{span:0..0,message:"invalid synthetic source prefix".into()}])?;
-  parser.macros.line_starts.push(start);
-  parser.macros.line_starts.extend(input.match_indices('\n').map(|(offset,_)|start+offset+1));
- }
+ let start=context.synthetic_prefix_bytes;
+ let input=source.get(start..).ok_or_else(||vec![Diagnostic{span:0..0,message:"invalid synthetic source prefix".into()}])?;
+ parser.macros.line_starts.push(start);
+ parser.macros.line_starts.extend(input.match_indices('\n').map(|(offset,_)|start+offset+1));
  parser.constants=constants.iter().filter_map(|function|constant_name(&function.name)
   .map(|name|(name.to_owned(),function.clone()))).collect();
  let mut program=parser.program()?;

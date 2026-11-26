@@ -7,15 +7,16 @@ use ucellc_lexer::{Kind, Token, tokenize};
 use ucellc_mir::value_wire::ListReader;
 use ucellc_parser::list_patterns::LINKED_LIST;
 
-const HELP: &str = "help(), bindings(), definitions(), drop(\"name\"), reset(), quit()\n\
-load(\"app.math\") checks and loads a module from --module-root (default: .).\n\
-reload() checks all loaded modules and their dependencies before replacing them together.\n\
-modules() lists explicit imports and all loaded modules, including dependencies.\n\
-node() displays the local name; nodes() lists connected visible peers.\n\
-setcookie(\"secret\") sets the cookie for new connections on a named Shell.\n\
-reset() clears bindings, definitions, modules, and local Actors.\n\
-Use begin and end to group lines, and abort() to discard pending input.\n\
-Use user_default::help() to call a session operation shadowed by a user definition.\n\
+const HELP: &str = "help()., bindings()., definitions()., drop(\"name\")., reset()., quit().\n\
+load(\"app.math\"). checks and loads a module from --module-root (default: .).\n\
+reload(). checks all loaded modules and their dependencies before replacing them together.\n\
+modules(). lists explicit imports and all loaded modules, including dependencies.\n\
+node(). displays the local name; nodes(). lists connected visible peers.\n\
+setcookie(\"secret\"). sets the cookie for new connections on a named Shell.\n\
+reset(). clears bindings, definitions, modules, and local Actors.\n\
+End every Shell submission with '.' (use ',' between expressions, ';' between branches).\n\
+Use abort() or :abort to discard pending multiline input.\n\
+Use user_default::help(). to call a session operation shadowed by a user definition.\n\
 Statements and expressions retain root bindings, including across implicit suspension.\n\
 Submit function, type, and actor definitions separately from expressions.\n\
 Define macros with -define(name, expression). and expand with ?name.\n\
@@ -24,9 +25,9 @@ Use -ifdef(NAME). or -ifndef(NAME)., optionally -else., and close with -endif.";
 // Session operations are dispatched only for a complete, standalone call.
 fn command<'a>(tokens: &'a [Token], session: &Session) -> Option<(&'a str, Option<&'a str>)> {
     let [body @ .., Token { kind: Kind::Eof, .. }] = tokens else { return None };
-    let body = match body {
-        [body @ .., Token { kind: Kind::Symbol(";"), .. }] => body,
-        _ => body,
+    let (body, terminated) = match body {
+        [body @ .., Token { kind: Kind::Symbol("." | ";"), .. }] => (body, true),
+        _ => (body, false),
     };
     let (body, explicit) = match body {
         [Token { kind: Kind::Ident(namespace), .. }, Token { kind: Kind::Symbol("::"), .. }, rest @ ..]
@@ -36,21 +37,17 @@ fn command<'a>(tokens: &'a [Token], session: &Session) -> Option<(&'a str, Optio
     let result = match body {
         [Token { kind: Kind::Ident(name), .. }, Token { kind: Kind::Symbol("("), .. },
             Token { kind: Kind::Symbol(")"), .. }]
-            if matches!(name.as_str(), "help" | "bindings" | "definitions" | "modules" | "reload" | "reset" | "quit" | "abort" | "node" | "nodes" | "setcookie" | "set_cookie") =>
+            if name == "abort" || (terminated && matches!(name.as_str(), "help" | "bindings" | "definitions" | "modules" | "reload" | "reset" | "quit" | "node" | "nodes" | "setcookie" | "set_cookie")) =>
             Some((name.as_str(), None)),
         [Token { kind: Kind::Ident(name), .. }, Token { kind: Kind::Symbol("("), .. },
             Token { kind: Kind::String(argument), .. }, Token { kind: Kind::Symbol(")"), .. }]
-            if matches!(name.as_str(), "load" | "drop" | "setcookie" | "set_cookie") => Some((name.as_str(), Some(argument.as_str()))),
+            if terminated && matches!(name.as_str(), "load" | "drop" | "setcookie" | "set_cookie") => Some((name.as_str(), Some(argument.as_str()))),
         _ => None,
     };
     result.filter(|(name, _)| explicit || !session.has_user_name(name))
 }
 
 fn needs_more_input(tokens: &[Token]) -> bool {
-    let declaration = match tokens {
-        [Token { kind: Kind::Ident(name), .. }, tail @ ..] if name == "pub" => tail,
-        _ => tokens,
-    };
     let mut closers = Vec::new();
     let mut function_type = false;
     for (index, token) in tokens.iter().enumerate() {
@@ -105,26 +102,11 @@ fn needs_more_input(tokens: &[Token]) -> bool {
             _ => {}
         }
     }
-    !closers.is_empty() ||
-        (ucellc_parser::starts_type_alias(declaration) &&
-         !matches!(tokens, [.., Token { kind: Kind::Symbol(";"), .. }, Token { kind: Kind::Eof, .. }])) ||
-        actor_header_needs_body(tokens) ||
-        matches!(tokens, [.., Token { kind: Kind::Keyword("bnot" | "not"), .. }, Token { kind: Kind::Eof, .. }]) ||
-        matches!(tokens, [_, .., Token { kind: Kind::Symbol("=" | "+=" | "-=" | "*=" | "/=" | "%=" | "|>" | "??") |
-            Kind::Keyword("andalso" | "orelse" | "band" | "bor" | "bxor" | "bsl" | "bsr"), .. }, Token { kind: Kind::Eof, .. }]) ||
-        (ucellc_parser::starts_definition(tokens) &&
-        matches!(tokens, [.., Token { kind: Kind::Symbol(")"), .. }, Token { kind: Kind::Eof, .. }]))
-}
-fn actor_header_needs_body(tokens: &[Token]) -> bool {
-    let tokens = match tokens {
-        [Token { kind: Kind::Ident(visibility), .. }, rest @ ..] if visibility == "pub" => rest,
-        _ => tokens,
-    };
-    let [Token { kind: Kind::Ident(keyword), .. }, Token { kind: Kind::Ident(_), .. }, tail @ ..] = tokens else { return false; };
-    keyword == "actor" && (matches!(tail, [Token { kind: Kind::Eof, .. }]) ||
-        matches!(tail, [.., Token { kind: Kind::Ident(version), .. }, Token { kind: Kind::Integer(_) | Kind::UnsignedInteger(_), .. }, Token { kind: Kind::Eof, .. }] if version == "version") ||
-        matches!(tail, [Token { kind: Kind::Symbol("<" | "("), .. }, ..,
-            Token { kind: Kind::Symbol(">" | ">>" | ")"), .. }, Token { kind: Kind::Eof, .. }]))
+    let has_terminator = matches!(
+        tokens,
+        [.., Token { kind: Kind::Symbol("."), .. }, Token { kind: Kind::Eof, .. }]
+    );
+    !closers.is_empty() || !has_terminator
 }
 fn write_line(text: &str) -> bool {
     let mut output = io::stdout().lock();
@@ -522,29 +504,33 @@ mod tests {
     }
 
     #[test]
-    fn conditional_submission_waits_for_end_and_rejects_old_braces_immediately() {
+    fn conditional_submission_waits_for_end_and_period_and_rejects_old_braces_immediately() {
         assert!(needs_more_input(&tokenize("if flag -> 42;\n").unwrap()));
-        assert!(!needs_more_input(&tokenize("if flag -> 42; _ -> 0 end").unwrap()));
+        assert!(needs_more_input(&tokenize("if flag -> 42; _ -> 0 end\n").unwrap()));
+        assert!(!needs_more_input(&tokenize("if flag -> 42; _ -> 0 end.").unwrap()));
         assert!(!needs_more_input(&tokenize("if flag { 42 } else { 0 }").unwrap()));
     }
 
     #[test]
-    fn assignment_waits_for_its_right_hand_side() {
+    fn assignment_and_expressions_wait_for_trailing_period() {
         assert!(needs_more_input(&tokenize("n: u64 =\n").unwrap()));
+        assert!(needs_more_input(&tokenize("n: u64 = 0\n").unwrap()));
+        assert!(needs_more_input(&tokenize("x = 1,\ny = x + 2,\ny\n").unwrap()));
         assert!(needs_more_input(&tokenize("Some({a, b}) =\n").unwrap()));
-        assert!(needs_more_input(&tokenize("bnot\n").unwrap()));
-        assert!(!needs_more_input(&tokenize("bnot 0").unwrap()));
-        assert!(!needs_more_input(&tokenize("n: u64 = 0").unwrap()));
+        assert!(needs_more_input(&tokenize("bnot 0\n").unwrap()));
+        assert!(!needs_more_input(&tokenize("bnot 0.").unwrap()));
+        assert!(!needs_more_input(&tokenize("n: u64 = 0.").unwrap()));
+        assert!(!needs_more_input(&tokenize("x = 1,\ny = x + 2,\ny.").unwrap()));
     }
 
     #[test]
     fn arrow_functions_and_pipes_wait_for_their_own_terminators() {
         for source in ["add(n: i64): i64 ->\n", "add(n: i64): i64 -> n + 1\n",
-            "1 |>\n", "fn (x) -> x * 2\n", "actor Counter version 2\n"] {
+            "1 |>\n", "1 |> add()\n", "fn (x) -> x * 2 end\n", "actor Counter version 2 {}\n"] {
             assert!(needs_more_input(&tokenize(source).unwrap()), "{source}");
         }
-        for source in ["add(n: i64): i64 -> n + 1.", "add(41)",
-            "1 |> add()", "fn (x) -> x * 2 end", "actor Counter version 2 {}"] {
+        for source in ["add(n: i64): i64 -> n + 1.", "add(41).",
+            "1 |> add().", "fn (x) -> x * 2 end.", "actor Counter version 2 {}."] {
             assert!(!needs_more_input(&tokenize(source).unwrap()), "{source}");
         }
     }
@@ -553,7 +539,28 @@ mod tests {
     fn binary_patterns_and_values_can_continue_across_lines() {
         assert!(needs_more_input(&tokenize("<<head,\n").unwrap()));
         assert!(needs_more_input(&tokenize("<<head, rest/binary>> = <<1,\n").unwrap()));
-        assert!(!needs_more_input(&tokenize("<<head, rest/binary>> = <<1, 2>>").unwrap()));
-        assert!(!needs_more_input(&tokenize("value: Option<Vec<i64>> = None").unwrap()));
+        assert!(needs_more_input(&tokenize("<<head, rest/binary>> = <<1, 2>>\n").unwrap()));
+        assert!(!needs_more_input(&tokenize("<<head, rest/binary>> = <<1, 2>>.").unwrap()));
+        assert!(!needs_more_input(&tokenize("value: Option<Vec<i64>> = None.").unwrap()));
+    }
+
+    #[test]
+    fn session_accepts_period_terminated_blocks_and_std_debug_module() {
+        use crate::shell::{Config, Session};
+        use ucellc_mir::sum_layout::Value;
+        let mut session = Session::new(Config::default()).expect("session");
+        let exec = session.submit("x = 1,\ny = x + 2,\ny.").expect("comma sequence ending with .");
+        assert_eq!(exec.outcome.reply, Some(Value::I64(3)));
+        let exec = session.submit("if x > 0 -> y * 10; _ -> 0 end.").expect("branch ending with .");
+        assert_eq!(exec.outcome.reply, Some(Value::I64(30)));
+        session.load_module("std.debug").expect("load std.debug module");
+        let trace = session.submit("std.debug.stacktrace().").expect("call std.debug.stacktrace()");
+        let Some(Value::Text(text)) = trace.outcome.reply else {
+            panic!("expected stacktrace text, got reply={:?} error={:?}", trace.outcome.reply, trace.outcome.error);
+        };
+        assert!(text.contains("__ucell_shell_entry"), "got: {text}");
+        let printed = session.submit("std.debug.print_stacktrace().").expect("call std.debug.print_stacktrace()");
+        let out = String::from_utf8_lossy(&printed.outcome.output);
+        assert!(out.contains("__ucell_shell_entry"), "got stdout: {out:?}");
     }
 }

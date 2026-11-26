@@ -1088,6 +1088,13 @@ impl Context<'_>{
     // Typed output. Overloading `print` on the static argument
     // type would need name resolution after inference; separate
     // intrinsic names keep every call unambiguously typed.
+    if name=="std::debug::stacktrace"{
+     if !arguments.is_empty(){
+      self.diagnostics.push(err("ArgumentCount","std::debug::stacktrace expects no arguments"));
+      for arg in arguments{self.resolve(arg);}
+     }
+     return Ty::String;
+    }
     if matches!(name.as_str(),"print"|"print_i64"|"print_u64"|"print_bool"){
      let expected=match name.as_str(){
       "print"=>Ty::String,"print_i64"=>Ty::I64,"print_u64"=>Ty::U64,_=>Ty::Bool,

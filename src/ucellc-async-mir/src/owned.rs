@@ -24,6 +24,7 @@ mod control_lower;
 
 const PREFIX:&str="__ucell_owned_async_";
 pub fn is_print(name:&str)->bool{matches!(name,"print"|"print_i64"|"print_u64"|"print_bool")}
+pub fn is_host_intrinsic(name:&str)->bool{is_print(name)||name==nested::STACKTRACE}
 /// Closed async call graph. Source async bodies run internally unless the
 /// embedding explicitly designates their names as external effect intents.
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -86,8 +87,11 @@ pub enum SegmentExit{
  Branch{yes:crate::control::Edge,no:crate::control::Edge,carry:Vec<ValueShape>},
  Complete,
 }
-#[derive(Clone,Debug,PartialEq,Eq)]
-pub struct Segment{pub function:Function,pub exit:SegmentExit}
+#[derive(Clone,Debug,Eq)]
+pub struct Segment{pub function:Function,pub exit:SegmentExit,pub await_loc:Option<nested::SourceLoc>}
+impl PartialEq for Segment{
+ fn eq(&self,other:&Self)->bool{self.function==other.function&&self.exit==other.exit}
+}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct OwnedPlan{
  name:String,parameters:Vec<ValueShape>,result:Option<ValueShape>,segments:Vec<Segment>,
@@ -120,7 +124,7 @@ impl OwnedPlan{
    }
    for body in self.helpers.iter().chain(std::iter::once(function)){
     if body.blocks.iter().flat_map(|block|&block.operations).any(|operation|
-     matches!(operation,Op::Call{name,..}|Op::CallUnit{name,..} if !is_print(name)&&!ucellc_mir::codecs::is_builtin(name)&&!self.helpers.iter().any(|helper|&helper.name==name))){
+     matches!(operation,Op::Call{name,..}|Op::CallUnit{name,..} if !is_host_intrinsic(name)&&!ucellc_mir::codecs::is_builtin(name)&&!self.helpers.iter().any(|helper|&helper.name==name))){
      return fail("async calls must target concrete ordinary helpers");
     }
    }
@@ -213,16 +217,18 @@ fn has_return(statement:&Statement)->bool{
   _=>false,
  }
 }
-fn compile_segment(types:Vec<TypeDecl>,params:Vec<Parameter>,output:Option<Type>,body:Vec<Statement>,index:usize,helpers:&[ast::Function])->Result<Function>{
+fn compile_segment(types:Vec<TypeDecl>,params:Vec<Parameter>,output:Option<Type>,body:Vec<Statement>,index:usize,helpers:&[ast::Function],segment_spans:Option<ast::FunctionSpans>)->Result<Function>{
  let function=ast::Function{name:format!("{PREFIX}segment{index}"),type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],
   is_async:false,public:false,message_id:None,params,output,body};
  let name=function.name.clone();let mut items=vec![Item::Function(function)];
  items.extend(helpers.iter().cloned().map(Item::Function));
- let program=Program{aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(),module:None,imports:Vec::new(),types,items};
+ let mut spans=HashMap::new();
+ if let Some(s)=segment_spans{spans.insert(name.clone(),s);}
+ let program=Program{aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(),module:None,imports:Vec::new(),types,items,spans};
  let lowered=nested::lower(&program).map_err(|error|Error(format!("Owned async segment {index}: {}",error.0)))?;
  let function=lowered.into_iter().find(|function|function.name==name).ok_or_else(||Error("missing Owned async segment".into()))?;
  if function.blocks.iter().any(|block|block.operations.iter().any(|op|
-  matches!(op,Op::Call{name,..}|Op::CallUnit{name,..} if !is_print(name)&&!ucellc_mir::codecs::is_builtin(name)&&!helpers.iter().any(|helper|&helper.name==name)))){
+  matches!(op,Op::Call{name,..}|Op::CallUnit{name,..} if !is_host_intrinsic(name)&&!ucellc_mir::codecs::is_builtin(name)&&!helpers.iter().any(|helper|&helper.name==name)))){
   return fail("async calls must target concrete ordinary helpers or captured print");
  }
  Ok(function)
@@ -254,9 +260,12 @@ pub fn lower(program:&Program,function:&str)->Result<OwnedPlan>{
  let helpers=ucellc_mir::helpers::reachable(program,std::slice::from_ref(source)).map_err(|error|Error(error.message))?;
  let helper_mir=if helpers.is_empty(){Vec::new()}else{
   nested::lower(&Program{aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(),module:None,imports:Vec::new(),types:program.types.clone(),
-   items:helpers.iter().cloned().map(Item::Function).collect()}).map_err(|error|Error(error.0))?
+   items:helpers.iter().cloned().map(Item::Function).collect(),spans:program.spans.clone()}).map_err(|error|Error(error.0))?
  };
  if crate::control::needed(source){return control_lower::lower(program,source,parameters,result,&helpers,helper_mir);}
+ let source_spans=program.spans.get(&source.name).cloned();
+ let mut await_calls:HashMap<String,VecDeque<nested::SourceLoc>>=HashMap::new();
+ if let Some(s)=&source_spans{for (callee,loc) in &s.calls{await_calls.entry(callee.clone()).or_default().push_back(*loc);}}
  let mut names=source.params.iter().map(|p|p.name.clone()).collect::<HashSet<_>>();
  let mut visible=source.params.clone();let mut params=visible.clone();let mut body=Vec::new();let mut segments=Vec::new();
  for statement in &source.body{
@@ -304,20 +313,21 @@ pub fn lower(program:&Program,function:&str)->Result<OwnedPlan>{
   let frame_ty=Type{name:frame_name.clone(),arguments:Vec::new()};
   shape(&frame_ty,&types).map_err(|e|Error(format!("Owned async boundary must fit the 256-byte nominal layout: {}",e.0)))?;
   body.push(Statement::Return(Some(Expr::Record{name:frame_name,fields:values})));
-  let lowered=compile_segment(types,params,Some(frame_ty),std::mem::take(&mut body),segments.len(),&helpers)?;
+  let lowered=compile_segment(types,params,Some(frame_ty),std::mem::take(&mut body),segments.len(),&helpers,source_spans.clone())?;
   let arguments=target.params.iter().map(|p|shape(&p.ty,&program.types)).collect::<Result<Vec<_>>>()?;
   let carry=visible.iter().map(|p|shape(&p.ty,&program.types)).collect::<Result<Vec<_>>>()?;
   let bind_result=binding.as_ref().is_some_and(|binding|binding.name!="_");
   let next=segments.len()+1;
-  segments.push(Segment{function:lowered,exit:SegmentExit::Await{callee,arguments,result:awaited,carry,bind_result,next}});
+  let await_loc=await_calls.get_mut(&callee).and_then(VecDeque::pop_front);
+  segments.push(Segment{function:lowered,exit:SegmentExit::Await{callee,arguments,result:awaited,carry,bind_result,next},await_loc});
   if let Some(binding)=binding.filter(|binding|binding.name!="_"){visible.push(binding);}
   params=visible.clone();
   if return_await{
    body.push(Statement::Return(source.output.as_ref().map(|_|Expr::Variable(format!("{PREFIX}reply")))));
   }
  }
- let final_function=compile_segment(program.types.clone(),params,source.output.clone(),body,segments.len(),&helpers)?;
- segments.push(Segment{function:final_function,exit:SegmentExit::Complete});
+ let final_function=compile_segment(program.types.clone(),params,source.output.clone(),body,segments.len(),&helpers,source_spans)?;
+ segments.push(Segment{function:final_function,exit:SegmentExit::Complete,await_loc:None});
  let plan=OwnedPlan{name:source.name.clone(),parameters,result,segments,helpers:helper_mir};plan.verify()?;Ok(plan)
 }
 

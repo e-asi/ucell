@@ -1025,6 +1025,8 @@ mod tests {
         };
         let function = Function {
             name: "spoofed_heap_call".into(),
+            file: None,
+            locations: vec![],
             signature: spoofed.clone(),
             parameters: vec![Reg(0)],
             kinds: vec![S::HeapText, result],

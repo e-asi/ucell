@@ -218,6 +218,7 @@ enum CallTarget{
  Value(ValueBuiltin),
  Heap(usize),
  Print(Print),
+ Stacktrace,
  Nif(usize),
 }
 #[derive(Clone,Copy)]
@@ -267,6 +268,7 @@ impl Program{
      // intrinsic. The verifier applies the same priority to their signatures.
      let target=if let Some(builtin)=ValueBuiltin::from_name(name){CallTarget::Value(builtin)}
      else if let Some(print)=Print::from_name(name){CallTarget::Print(print)}
+     else if name==nested::STACKTRACE{CallTarget::Stacktrace}
      else if let Some((module,func))=crate::nif::parse_nif_callee(name){
       let id=if let Some(&id)=nif_ids.get(name){id}else{
        let id=nif_targets.len();
@@ -1479,7 +1481,7 @@ impl<'a> Runner<'a>{
     }else{0};
     self.memory(add(bytes,expanded)?)?;
    }
-   CallTarget::Print(_)=>self.preflight(inputs,size_of::<Value>()*4)?,
+   CallTarget::Print(_)|CallTarget::Stacktrace=>self.preflight(inputs,size_of::<Value>()*4)?,
    CallTarget::Function(_)=>unreachable!(),
   }
   self.stats.steps=self.stats.steps.saturating_add(1);
@@ -1499,6 +1501,25 @@ impl<'a> Runner<'a>{
     self.print(print,args)?;
     self.frames.last_mut().unwrap().machine.cursor.next_op+=1;
     return Ok(());
+   }
+   CallTarget::Stacktrace=>{
+    if let Some(dest)=dest{
+     let count=self.frames.len();
+     let locations:Vec<_>=self.frames.iter().enumerate().skip(count.saturating_sub(64)).map(|(i,frame)|{
+      let m=&frame.machine;
+      let op=if i+1<count{m.cursor.next_op.saturating_sub(1)}else{m.cursor.next_op};
+      let loc=m.function.location(m.cursor.block,op);
+      crate::owned_async::FrameLocation{
+       function:crate::service_events::clipped(&m.function.name,512),segment:0,waiting_for:None,
+       block:Some(m.cursor.block),operation:Some(m.cursor.next_op),
+       precision:if i+1<count{"continuation"}else{"interpreter"},
+       file:m.function.file.clone(),line:loc.map(|l|l.line),column:loc.map(|l|l.column),
+      }
+     }).collect();
+     let trace=crate::owned_async::format_stacktrace(&locations);
+     self.frames.last_mut().unwrap().machine.write(dest,Value::Text(trace))?;
+    }
+    self.frames.last_mut().unwrap().machine.cursor.next_op+=1;
    }
    CallTarget::Function(_)=>unreachable!(),
   }
@@ -1591,7 +1612,7 @@ mod vector_tests{
   let constant=|dest,value|Op::Const{dest:Reg(dest),value:Value::U64(value)};
   let program=Program::new(vec![Function{
    name:"entry".into(),signature:Signature{parameters:vec![],result:Some(ValueShape::U64)},
-   parameters:vec![],kinds:vec![ValueShape::U64;4],captures:vec![],recoverable:false,
+   parameters:vec![],kinds:vec![ValueShape::U64;4],captures:vec![],recoverable:false,file:None,locations:vec![],
    blocks:vec![
     BasicBlock{operations:vec![constant(0,10),constant(1,20)],exit:Some(Exit::Jump(Block(1)))},
     BasicBlock{operations:vec![constant(2,30),constant(3,42)],exit:Some(Exit::Return(Reg(3)))},

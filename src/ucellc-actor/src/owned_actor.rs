@@ -125,7 +125,7 @@ impl Rewrite {
                     return fail("Actor VM indirect/helper calls require resumable call frames");
                 };
                 if !(pure_intrinsic(name) || ucellc_mir::codecs::is_builtin(name)||self.constructors.contains(name)||self.helpers.contains(name)||
-                    self.async_mode&&matches!(name.as_str(),"print"|"print_i64"|"print_u64"|"print_bool")) {
+                    self.async_mode&&matches!(name.as_str(),"print"|"print_i64"|"print_u64"|"print_bool"|"std::debug::stacktrace")) {
                     return fail(format!("Actor VM helper/effect call {name} requires a resumable execution contract"));
                 }
                 let arguments = arguments.iter().enumerate().map(|(index, value)|
@@ -202,7 +202,7 @@ pub fn lower_actor_vm_plan(program: &Program, actor_name: &str, version: u32)
     let mut selected_items=vec![Item::Actor(actor.clone())];
     selected_items.extend(helpers.iter().cloned().map(Item::Function));
     let selected = Program {aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(), module: program.module.clone(), imports: program.imports.clone(),
-        types: program.types.clone(), items:selected_items };
+        types: program.types.clone(), items:selected_items, spans: program.spans.clone() };
     let mut diagnostics = ucellc_hir::check_actor_vm(&selected).into_iter()
         .map(|error| format!("{}: {}", error.code, error.message)).collect::<Vec<_>>();
     diagnostics.extend(ucellc_effects::check_actor_vm(&selected).into_iter()
@@ -230,7 +230,7 @@ pub fn lower_actor_vm_plan(program: &Program, actor_name: &str, version: u32)
             body: rewrite.body(&handler.body, 0)? }));
     }
     functions.extend(rewrite.helpers(&helpers)?);
-    let rewritten = Program {aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(), module: None, imports: Vec::new(), types: program.types.clone(), items: functions };
+    let rewritten = Program {aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(), module: None, imports: Vec::new(), types: program.types.clone(), items: functions, spans: program.spans.clone() };
     let mut diagnostics = ucellc_hir::check_dynamic(&rewritten).into_iter()
         .map(|error| format!("{}: {}", error.code, error.message)).collect::<Vec<_>>();
     diagnostics.extend(ucellc_ownership::check(&rewritten).into_iter()

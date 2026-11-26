@@ -2082,3 +2082,100 @@ fn vec_write_destination_indexes_keep_the_read_only_path() {
         }
     }
 }
+
+
+#[test]
+fn debug_stacktrace_captures_async_sync_chain_and_source_line_numbers() {
+    let source = "\
+fn inner() -> String {
+    return std::debug::stacktrace();
+}
+fn middle() -> String {
+    return inner();
+}
+async fn worker() -> String {
+    await std::time::sleep_ms(0);
+    return middle();
+}
+async fn entry() -> String {
+    return await worker();
+}";
+    for slice in [1, 7, 4096] {
+        let mut execution = frame(source, &[], Options::default());
+        let mut waits = 0usize;
+        let result = loop {
+            match execution.poll(slice) {
+                Poll::Yielded => {}
+                Poll::Awaiting(ticket) => {
+                    execution.take_request().unwrap();
+                    waits += 1;
+                    execution.resume(ticket, None).unwrap();
+                }
+                done => break done,
+            }
+        };
+        assert_eq!(waits, 1);
+        let Poll::Complete(Some(Value::Text(trace))) = result else {
+            panic!("expected stacktrace string, got {result:?}");
+        };
+        let lines: Vec<_> = trace.lines().collect();
+        assert_eq!(lines.len(), 4, "unexpected stacktrace:\n{trace}");
+        assert!(lines[0].contains("at entry") && lines[0].contains("awaiting worker") && lines[0].contains("[<source>:12:"), "line 0: {}", lines[0]);
+        assert!(lines[1].contains("at worker") && lines[1].contains("[<source>:9:"), "line 1: {}", lines[1]);
+        assert!(lines[2].contains("at middle") && lines[2].contains("[<source>:5:"), "line 2: {}", lines[2]);
+        assert!(lines[3].contains("at inner") && lines[3].contains("[<source>:2:"), "line 3: {}", lines[3]);
+    }
+    let sync_src = "\
+fn inner() -> String {
+    return std::debug::stacktrace();
+}
+fn entry() -> String {
+    return inner();
+}";
+    let ast = ucellc_parser::parse(sync_src).unwrap();
+    let funcs = nested::lower(&ast).unwrap();
+    let program = crate::eval::Program::new(funcs).unwrap();
+    let outcome = program.run("entry", &[], crate::eval::Options::default());
+    assert_eq!(outcome.error, None);
+    let Some(Value::Text(trace)) = outcome.reply else {
+        panic!("expected sync stacktrace, got {:?}", outcome.reply);
+    };
+    let lines: Vec<_> = trace.lines().collect();
+    assert_eq!(lines.len(), 2, "unexpected sync stacktrace:\n{trace}");
+    assert!(lines[0].contains("at entry") && lines[0].contains("[<source>:5:"), "line 0: {}", lines[0]);
+    assert!(lines[1].contains("at inner") && lines[1].contains("[<source>:2:"), "line 1: {}", lines[1]);
+}
+
+#[test]
+fn debug_stacktrace_in_cold_branch_preserves_scalar_kernel_hot_loop() {
+    use crate::resumable_jit::scalar_test_counters as hits;
+    let source = "\
+fn bump(x: u64) -> u64 { return x + 1; }
+async fn entry(n: u64, dump: bool) -> u64 {
+    i: u64 = 0;
+    acc: u64 = 0;
+    while i < n {
+        if dump andalso i == 5 -> begin
+            print(std::debug::stacktrace());
+        end end
+        acc += bump(i);
+        i += 1;
+    }
+    return acc;
+}";
+    hits::reset();
+    let out = compare_kernel(source, &[Value::U64(64), Value::Bool(false)], Options::default(), 4096);
+    assert_eq!(out, Poll::Complete(Some(Value::U64(2080))));
+    assert!(hits::LEAVES.get() >= 60, "expected hot loop in scalar kernel, got {} leaves", hits::LEAVES.get());
+
+    let mut f = frame(source, &[Value::U64(10), Value::Bool(true)], Options::default());
+    let result = loop {
+        match f.poll(4096) {
+            Poll::Yielded => {}
+            done => break done,
+        }
+    };
+    assert_eq!(result, Poll::Complete(Some(Value::U64(55))));
+    let printed = String::from_utf8(f.take_output()).unwrap();
+    assert!(printed.contains("at entry") && printed.contains("[<source>:7:"), "printed:\n{printed}");
+}

@@ -5,6 +5,9 @@ use crate::control;
 pub(super) fn lower(program:&Program,source:&ast::Function,parameters:Vec<ValueShape>,result:Option<ValueShape>,
  helpers:&[ast::Function],helper_mir:Vec<Function>)->Result<OwnedPlan>{
  let graph=control::lower(program,&source.name,&[])?;
+ let source_spans=program.spans.get(&source.name).cloned();
+ let mut await_calls:HashMap<String,VecDeque<nested::SourceLoc>>=HashMap::new();
+ if let Some(s)=&source_spans{for (callee,loc) in &s.calls{await_calls.entry(callee.clone()).or_default().push_back(*loc);}}
  let mut segments=Vec::new();
  for (index,node) in graph.into_iter().enumerate(){
   let mut body=node.body;let mut values=Vec::new();let mut fields=Vec::new();
@@ -53,11 +56,15 @@ pub(super) fn lower(program:&Program,source:&ast::Function,parameters:Vec<ValueS
   // Boundary reads must not resurrect a source value moved within this node.
   let function=ast::Function{name:format!("{PREFIX}segment{index}"),params:node.parameters.clone(),output:output.clone(),body:body.clone(),
    type_params:vec![],type_bounds:vec![],where_clause:vec![],is_async:false,public:false,message_id:None};
-  let check=Program{aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(),module:None,imports:vec![],types:types.clone(),items:std::iter::once(Item::Function(function)).chain(helpers.iter().cloned().map(Item::Function)).collect()};
+  let check=Program{aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(),module:None,imports:vec![],types:types.clone(),items:std::iter::once(Item::Function(function)).chain(helpers.iter().cloned().map(Item::Function)).collect(),spans:HashMap::new()};
   let diagnostics=ucellc_ownership::check(&check);
   if !diagnostics.is_empty(){return fail(diagnostics.into_iter().map(|error|error.message).collect::<Vec<_>>().join("; "));}
-  let function=compile_segment(types,node.parameters,output,body,index,helpers)?;
-  segments.push(Segment{function,exit});
+  let await_loc=match &exit{
+   SegmentExit::Await{callee,..}=>await_calls.get_mut(callee).and_then(VecDeque::pop_front),
+   _=>None,
+  };
+  let function=compile_segment(types,node.parameters,output,body,index,helpers,source_spans.clone())?;
+  segments.push(Segment{function,exit,await_loc});
  }
  let plan=OwnedPlan{name:source.name.clone(),parameters,result,segments,helpers:helper_mir};plan.verify()?;Ok(plan)
 }

@@ -150,7 +150,10 @@ pub struct Signature{
  pub parameters:Vec<ValueShape>,
  pub result:Option<ValueShape>,
 }
-#[derive(Clone,Debug,PartialEq,Eq)]
+pub use ucellc_parser::SourceLoc;
+pub const STACKTRACE: &str = "std::debug::stacktrace";
+
+#[derive(Clone,Debug,Eq)]
 pub struct Function{
  pub name:String,
  pub signature:Signature,
@@ -162,6 +165,22 @@ pub struct Function{
  /// Actor-only profile: status-bearing private LLVM result, optional
  /// state captures, and a per-invocation basic-block execution budget.
  pub recoverable:bool,
+ /// Cold source file name for diagnostic stacktraces (never read on hot paths).
+ pub file:Option<String>,
+ /// Cold per-operation source locations parallel to `blocks[b].operations`.
+ pub locations:Vec<Vec<Option<SourceLoc>>>,
+}
+impl PartialEq for Function{
+ fn eq(&self,other:&Self)->bool{
+  self.name==other.name&&self.signature==other.signature&&self.parameters==other.parameters
+   &&self.kinds==other.kinds&&self.blocks==other.blocks&&self.captures==other.captures
+   &&self.recoverable==other.recoverable
+ }
+}
+impl Function{
+ pub fn location(&self,block:usize,op:usize)->Option<SourceLoc>{
+  self.locations.get(block).and_then(|ops|ops.get(op).copied().flatten())
+ }
 }
 /// Small forward-only record or sum transformations which can stay in their
 /// caller's registers. The cost bound also limits growth at inline sites.
@@ -237,7 +256,9 @@ pub fn intrinsic_signatures()->HashMap<String,Signature>{
  let mut signatures:HashMap<_,_>=[("print_i64",ValueShape::I64),("print_u64",ValueShape::U64),
   ("print_bool",ValueShape::Bool),("print",ValueShape::HeapText)].into_iter().map(|(name,kind)|
    (name.to_owned(),Signature{parameters:vec![kind],result:None})
-  ).collect();signatures.extend(value_intrinsic_signatures());signatures
+  ).collect();
+ signatures.insert(STACKTRACE.to_owned(),Signature{parameters:Vec::new(),result:Some(ValueShape::HeapText)});
+ signatures.extend(value_intrinsic_signatures());signatures
 }
 pub fn value_intrinsic_signature(name:&str)->Option<Signature>{if crate::heap_codec::is_builtin(name){return crate::heap_codec::signature(name);}let(args,result)=ucellc_parser::value_builtins::signature(name)?;Some(Signature{parameters:args.iter().map(ValueShape::parse).collect::<std::result::Result<_,_>>().unwrap(),result:Some(ValueShape::parse(&result).unwrap())})}
 pub fn value_intrinsic_signatures()->HashMap<String,Signature>{ucellc_parser::value_builtins::NAMES.iter().map(|name|((*name).into(),value_intrinsic_signature(name).unwrap())).collect()}
@@ -296,6 +317,11 @@ struct Lower<'a>{
  // captures or in a synthetic source-language aggregate result.
  retained:Option<Retained>,
  tail_headers:HashMap<&'a str,Block>,
+ locations:Vec<Vec<Option<SourceLoc>>>,
+ call_locs:HashMap<String,std::collections::VecDeque<SourceLoc>>,
+ stmt_locs:std::collections::VecDeque<SourceLoc>,
+ decl_loc:Option<SourceLoc>,
+ current_loc:Option<SourceLoc>,
 }
 struct Retained{names:Vec<String>,returns:Vec<session::ReturnSite>}
 enum PlaceStep<'a>{Field(&'a str),Index(&'a Expr)}
@@ -314,9 +340,21 @@ impl<'program> Lower<'program>{
  fn block(&mut self)->Block{
   let id=self.blocks.len();
   self.blocks.push(BasicBlock{operations:Vec::new(),exit:None});
+  self.locations.push(Vec::new());
   Block(id)
  }
- fn op(&mut self,op:Op){self.blocks[self.current.0].operations.push(op);}
+ fn op(&mut self,op:Op){
+  let loc=match &op{
+   Op::Call{name,..}|Op::CallUnit{name,..}=>
+    self.call_locs.get_mut(name).and_then(|q|q.pop_front()).or(self.current_loc).or(self.decl_loc),
+   _=>self.current_loc.or(self.decl_loc),
+  };
+  let block=self.current.0;
+  let len=self.blocks[block].operations.len();
+  if self.locations[block].len()<len{self.locations[block].resize(len,None);}
+  self.blocks[block].operations.push(op);
+  self.locations[block].push(loc);
+ }
  fn tail_header(&mut self,function:&'program ucellc_parser::Function,entry:bool)->(Block,HashMap<String,Reg>){
   let header=self.block();
   self.tail_headers.insert(&function.name,header);
@@ -669,7 +707,8 @@ impl<'program> Lower<'program>{
  fn comprehension_scope(&self,qualifiers:&[Qualifier])->Result<Lower<'_>>{
   let mut scope=Lower{signature:self.signature.clone(),all:self.all,defs:self.defs,kinds:self.kinds.clone(),
    parameters:Vec::new(),blocks:Vec::new(),current:Block(0),locals:self.locals.clone(),
-   loops:Vec::new(),capture_names:Vec::new(),recoverable:self.recoverable,actor_vm:self.actor_vm,retained:None,tail_headers:HashMap::new()};
+   loops:Vec::new(),capture_names:Vec::new(),recoverable:self.recoverable,actor_vm:self.actor_vm,retained:None,tail_headers:HashMap::new(),
+   locations:Vec::new(),call_locs:HashMap::new(),stmt_locs:Default::default(),decl_loc:None,current_loc:None};
   for qualifier in qualifiers{
    let bindings=match qualifier{
     Qualifier::Filter(expr)=>{
@@ -1176,7 +1215,7 @@ impl<'program> Lower<'program>{
      ("str_slice",[source,start,end])=>return self.slicing(source,Some(start),Some(end),expected),
      _=>{}
     }
-    if matches!(name.as_str(),"Some"|"None"|"Ok"|"Err")||name.contains("::")&&!crate::codecs::is_builtin(name){
+    if matches!(name.as_str(),"Some"|"None"|"Ok"|"Err")||name.contains("::")&&!crate::codecs::is_builtin(name)&&name!=STACKTRACE{
      let which=variant(expected,name)?;
      let child=slot(expected,which)?;
      if child.is_some()!= (arguments.len()==1){
@@ -1945,6 +1984,7 @@ impl<'program> Lower<'program>{
   self.op(Op::Binary{dest,op,left:old,right:rhs});Ok(dest)
  }
  fn statement(&mut self,statement:&Statement)->Result<()>{
+  if let Some(loc)=self.stmt_locs.pop_front(){self.current_loc=Some(loc);}
   match statement{
    Statement::Let{name,ty,value}=>{
     if self.locals.contains_key(name){
@@ -2728,6 +2768,14 @@ fn lower_entry(
     .ok_or_else(||Error(format!("Actor state capture is not a parameter: {name}")))?;
    captured.push(shape(&param.ty,&program.types)?);
   }
+  let fn_spans=program.spans.get(&f.name);
+  let mut call_locs:HashMap<String,std::collections::VecDeque<SourceLoc>>=HashMap::new();
+  if let Some(spans)=fn_spans{
+   for (callee,loc) in &spans.calls{call_locs.entry(callee.clone()).or_default().push_back(*loc);}
+  }
+  let stmt_locs=fn_spans.map(|s|s.statements.iter().copied().collect()).unwrap_or_default();
+  let decl_loc=fn_spans.map(|s|s.decl).filter(|l|l.line!=0);
+  let file=fn_spans.map(|s|s.file.clone()).filter(|s|!s.is_empty());
   let mut builder=Lower{
    signature:signature.clone(),all:signatures,defs:&program.types,
    parameters:Vec::new(),kinds:Vec::new(),
@@ -2736,6 +2784,8 @@ fn lower_entry(
    capture_names,recoverable,actor_vm,
    retained:retained.map(|names|Retained{names:names.to_vec(),returns:Vec::new()}),
    tail_headers:HashMap::new(),
+   locations:vec![Vec::new()],
+   call_locs,stmt_locs,decl_loc,current_loc:decl_loc,
   };
   for (p,ty) in f.params.iter().zip(&signature.parameters){
    let r=builder.reg(ty.clone());
@@ -2760,7 +2810,7 @@ fn lower_entry(
   let lowered=Function{
    name:f.name.clone(),signature,
    parameters:builder.parameters,kinds:builder.kinds,blocks:builder.blocks,
-   captures:captured,recoverable,
+   captures:captured,recoverable,file,locations:builder.locations,
   };
   verify(&lowered,signatures)?;
   Ok((lowered,returns))

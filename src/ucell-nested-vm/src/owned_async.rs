@@ -101,7 +101,34 @@ struct Waiting{ticket:AwaitTicket,carry:Vec<Value>,result:Option<ValueShape>,bin
 struct Parent{plan:Arc<OwnedPlan>,segment:usize,invocation:u64,ordinal:u64,waiting:Waiting,bytes:usize}
 /// Logical positions only; diagnostics never copy captured/user values.
 #[derive(Clone,Debug)]
-pub struct FrameLocation{pub function:String,pub segment:usize,pub waiting_for:Option<String>,pub block:Option<usize>,pub operation:Option<usize>,pub precision:&'static str}
+pub struct FrameLocation{
+ pub function:String,pub segment:usize,pub waiting_for:Option<String>,
+ pub block:Option<usize>,pub operation:Option<usize>,pub precision:&'static str,
+ pub file:Option<String>,pub line:Option<u32>,pub column:Option<u32>,
+}
+pub fn format_stacktrace(stack:&[FrameLocation])->String{
+ use std::fmt::Write;
+ let mut out=String::new();
+ for (i,frame) in stack.iter().enumerate(){
+  if i>0{out.push('\n');}
+  let _=write!(out,"at {}",frame.function);
+  if let (Some(block),Some(op))=(frame.block,frame.operation){
+   let _=write!(out," (block {block}, op {op})");
+  }else if let Some(callee)=&frame.waiting_for{
+   let _=write!(out," (segment {}, awaiting {callee})",frame.segment);
+  }else{
+   let _=write!(out," (segment {})",frame.segment);
+  }
+  if let (Some(line),Some(col))=(frame.line,frame.column){
+   if let Some(file)=&frame.file{
+    let _=write!(out," [{file}:{line}:{col}]");
+   }else{
+    let _=write!(out," [{line}:{col}]");
+   }
+  }
+ }
+ out
+}
 pub struct Frame{
  #[cfg(test)] generic_jit_only:bool,
  trace_terminal:bool,terminal_stack:Vec<FrameLocation>,
@@ -131,9 +158,28 @@ impl Executable{
 impl Frame{
  pub(crate) fn diagnostic_stack(&self)->Vec<FrameLocation>{
   if !self.terminal_stack.is_empty(){return self.terminal_stack.clone();}
-  let position=|plan:&OwnedPlan,segment:usize,waiting:bool|FrameLocation{function:crate::service_events::clipped(plan.name(),512),segment,waiting_for:if waiting{match &plan.segments()[segment].exit{SegmentExit::Await{callee,..}=>Some(crate::service_events::clipped(callee,512)),_=>None}}else{None},block:None,operation:None,precision:"segment"};
+  let position=|plan:&OwnedPlan,segment:usize,waiting:bool|{
+   let seg=&plan.segments()[segment];
+   let loc=if waiting{seg.await_loc}else{None};
+   FrameLocation{
+    function:crate::service_events::clipped(plan.name(),512),segment,
+    waiting_for:if waiting{match &seg.exit{SegmentExit::Await{callee,..}=>Some(crate::service_events::clipped(callee,512)),_=>None}}else{None},
+    block:None,operation:None,precision:"segment",
+    file:seg.function.file.clone(),line:loc.map(|l|l.line),column:loc.map(|l|l.column),
+   }
+  };
   let mut stack=self.parents.iter().skip(self.parents.len().saturating_sub(63)).map(|parent|position(&parent.plan,parent.segment,true)).collect::<Vec<_>>();
-  if let Some(machine)=&self.machine{let locations=machine.diagnostic_locations();let count=locations.len();for(index,(function,block,operation))in locations.into_iter().enumerate(){let function=if function.starts_with("__ucell_owned_async_segment"){crate::service_events::clipped(self.plan.name(),512)}else{function};stack.push(FrameLocation{function,segment:self.segment,waiting_for:None,block:Some(block),operation:Some(operation),precision:if index+1<count{"continuation"}else if self.is_native(){"native-checkpoint"}else{"jit-operation"}});}}
+  if let Some(machine)=&self.machine{
+   let locations=machine.diagnostic_locations();let count=locations.len();
+   for(index,(function,block,operation,file,loc))in locations.into_iter().enumerate(){
+    let function=if function.starts_with("__ucell_owned_async_segment"){crate::service_events::clipped(self.plan.name(),512)}else{function};
+    stack.push(FrameLocation{
+     function,segment:self.segment,waiting_for:None,block:Some(block),operation:Some(operation),
+     precision:if index+1<count{"continuation"}else if self.is_native(){"native-checkpoint"}else{"jit-operation"},
+     file,line:loc.map(|l|l.line),column:loc.map(|l|l.column),
+    });
+   }
+  }
   else{stack.push(position(&self.plan,self.segment,self.waiting.is_some()));}
   if stack.len()>64{stack.drain(..stack.len()-64);}stack
  }
@@ -643,6 +689,13 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
  fn call(&mut self,name:&str,args:&[nested::Reg],dest:Option<nested::Reg>)->Result<(),Fault>{
   if dest.is_none()&&is_print(name){
    let result=self.frame.capture_print(name,args);self.budget(result)?;
+   self.machine().cursor.next_op+=1;
+  }else if name==nested::STACKTRACE{
+   if !args.is_empty(){return self.budget(Err(Error::Plan("std::debug::stacktrace expects no arguments".into())));}
+   if let Some(dest)=dest{
+    let trace=format_stacktrace(&self.frame.diagnostic_stack());
+    self.machine().write(dest,Value::Text(trace))?;
+   }
    self.machine().cursor.next_op+=1;
   }else if let Some((module,function))=crate::nif::parse_nif_callee(name){
    let ancestors=self.frame.ancestor_bytes();let ancestors=self.budget(ancestors)?;

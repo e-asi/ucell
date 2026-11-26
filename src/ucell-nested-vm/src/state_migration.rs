@@ -137,7 +137,7 @@ impl Migration {
             .map_err(|error| invalid(error.message))?;
         let mut items = helpers.into_iter().map(Item::Function).collect::<Vec<_>>();
         items.push(Item::Function(entry));
-        let program = Program { aliases:Vec::new(),module: None, imports: Vec::new(), traits: Vec::new(), impls: Vec::new(), types, items };
+        let program = Program { aliases:Vec::new(),module: None, imports: Vec::new(), traits: Vec::new(), impls: Vec::new(), types, items, spans: Default::default() };
         let program = ucellc_mir::monomorphize::specialize(&program).map_err(|error| invalid(error.0))?;
         let functions = nested::lower(&program).map_err(|error| invalid(error.0))?;
         if functions.iter().flat_map(|f| &f.blocks).flat_map(|block| &block.operations).any(|op| matches!(op,

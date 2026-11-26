@@ -62,6 +62,7 @@ fn standard_module(name: &str) -> Option<&'static str> {
         "std.term" | "std_term" => include_str!("../../../stdlib/std/term.cer"),
         "std.test" | "std_test" => include_str!("../../../stdlib/std/test.cer"),
         "std.time" | "std_time" => include_str!("../../../stdlib/std/time.cer"),
+        "std.debug" | "std_debug" => include_str!("../../../stdlib/std/debug.cer"),
         "std.tls" | "std_tls" => include_str!("../../../stdlib/std/tls.cer"),
         "std.tree" | "std_tree" => include_str!("../../../stdlib/std/tree.cer"),
         _ => return None,
@@ -210,7 +211,7 @@ struct TypeExport{symbol:String,public:bool,variants:Option<HashSet<String>>,act
 type TypeExports=HashMap<String,HashMap<String,TypeExport>>;
 fn reserved_linker(name:&str)->bool{name.starts_with("__ucell_")}
 fn builtin(name:&str)->bool{
- if matches!(name,"heap_new"|"heap_unbox"|"own_new"|"own_unbox"|"nif_call"){return true;}
+ if matches!(name,"heap_new"|"heap_unbox"|"own_new"|"own_unbox"|"nif_call"|"std::debug::stacktrace"){return true;}
  if ucellc_async_mir::shared::operation(name){return true;}
  matches!(name,"fn_ref"|"select"|"make_ref"|"ref_eq"|"Some"|"None"|"Ok"|"Err"|"print"|"print_i64"|"print_u64"|"print_bool"|"assert"|
   "clone"|"len"|"str_len"|"str_eq"|"str_concat"|"str_slice"|"str_clone"|
@@ -341,7 +342,7 @@ impl Resolver<'_>{
  fn function(&self,name:&[String])->Result<String>{
   if name.len()==1&&ucellc_parser::is_anonymous_name(&name[0]){return self.functions.get(&self.module.name).and_then(|t|t.get(&name[0])).map(|e|e.symbol.clone()).ok_or_else(||Error("anonymous helper is missing".into()));}
   let qualified=name.join("::");
-  if ucellc_parser::value_builtins::signature(&qualified).is_some(){return Ok(qualified);}
+  if qualified=="std::debug::stacktrace"||ucellc_parser::value_builtins::signature(&qualified).is_some(){return Ok(qualified);}
   if self.allow_async&&ucellc_async_mir::builtins::is_builtin(&qualified){return Ok(qualified);}
   if self.allow_async&&name.len()==1&&actor_operation(&qualified){return Ok(qualified);}
   if name.len()==1&&!reserved_linker(&name[0]){
@@ -884,7 +885,7 @@ fn rewrite_modules<'a>(modules:&'a [Module],functions:&Exports,types:&TypeExport
    items.push(Item::Function(emitted));
   }
  }
- Ok((Program{module:None,imports:vec![],types:declarations,aliases,items,traits,impls},impl_modules))
+ Ok((Program{module:None,imports:vec![],types:declarations,aliases,items,traits,impls,spans:Default::default()},impl_modules))
 }
 #[cfg(test)]
 mod tests{

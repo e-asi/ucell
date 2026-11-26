@@ -149,6 +149,8 @@ mod tests {
             returns: vec![ReturnSite { block: Block(3), values: vec![Reg(4)] }],
             functions: vec![Function {
                 name: "entry".into(),
+                file: None,
+                locations: vec![],
                 signature: Signature { parameters: vec![ValueShape::Bool, ValueShape::I64], result: Some(ValueShape::I64) },
                 parameters: vec![Reg(0), Reg(1)],
                 kinds: vec![ValueShape::Bool, ValueShape::I64, ValueShape::I64, ValueShape::I64, ValueShape::I64],
@@ -260,6 +262,8 @@ mod tests {
         let mut plan = joined_plan();
         plan.functions.push(Function {
             name: "helper".into(),
+            file: None,
+            locations: vec![],
             signature: Signature { parameters: vec![ValueShape::Bool, ValueShape::I64], result: Some(ValueShape::I64) },
             parameters: vec![Reg(0), Reg(1)],
             kinds: vec![ValueShape::Bool, ValueShape::I64, ValueShape::I64],

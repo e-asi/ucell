@@ -89,7 +89,7 @@ fn lower_sources(program:&Program,actor_name:&str,version:u32)->Result<(ActorTyp
   let body=if ucellc_async_mir::control::has_propagation(&body){
   let mut original=Function{name:name.clone(),params:state.iter().cloned().chain(handler.params.iter().cloned()).collect(),output:handler.output.clone(),
    type_params:vec![],type_bounds:vec![],where_clause:vec![],is_async:true,public:false,message_id:None,body};
-  let original_program=Program{aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(),module:program.module.clone(),imports:program.imports.clone(),types:program.types.clone(),items:program.items.iter().filter_map(|i|match i{Item::Function(f)=>Some(Item::Function(f.clone())),_=>None}).chain(std::iter::once(Item::Function(original.clone()))).collect()};
+  let original_program=Program{aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(),module:program.module.clone(),imports:program.imports.clone(),types:program.types.clone(),items:program.items.iter().filter_map(|i|match i{Item::Function(f)=>Some(Item::Function(f.clone())),_=>None}).chain(std::iter::once(Item::Function(original.clone()))).collect(),spans:program.spans.clone()};
   let typed=ucellc_async_mir::builtins::inject(&original_program).map_err(|e|CodegenError(e.0))?;
   let mut errors=ucellc_ownership::check(&typed).into_iter().map(|e|e.message).collect::<Vec<_>>();
   errors.extend(ucellc_effects::check_owned_async_vm(&typed).into_iter().map(|e|e.message));
@@ -107,7 +107,7 @@ fn lower_sources(program:&Program,actor_name:&str,version:u32)->Result<(ActorTyp
    type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],is_async:true,public:false,message_id:None,body};
   let mut items=program.items.iter().filter_map(|item|match item{Item::Function(function)=>Some(Item::Function(function.clone())),_=>None}).collect::<Vec<_>>();
   items.push(Item::Function(function));
-  let source=Program{aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(),module:program.module.clone(),imports:program.imports.clone(),types,items};
+  let source=Program{aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(),module:program.module.clone(),imports:program.imports.clone(),types,items,spans:program.spans.clone()};
   plans.insert(id,(source,name));
  }
  Ok((contract,plans))
