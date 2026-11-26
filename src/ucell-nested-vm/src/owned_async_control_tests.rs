@@ -1,5 +1,7 @@
 //! Targeted regression coverage for async control flow and prepared execution.
 use super::*;
+#[path = "scalar_fuzz_tests.rs"]
+mod scalar_fuzz_tests;
 fn frame(source:&str,parameters:&[Value],options:Options)->Frame{
     let ast=ucellc_parser::parse(source).unwrap();
     let program=Arc::new(ucellc_async_mir::owned::lower_program(&ast,"entry").unwrap());
