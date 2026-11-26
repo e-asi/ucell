@@ -1,22 +1,37 @@
 //! Resumable, closed-world calls shared by Actor and async MIR machines.
 //! Parent SSA frames remain pinned to the same CodeImage across yields.
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc,OnceLock};
 use ucell_code_lifetime::CodeImage;
 use ucellc_mir::nested::{self,Function,Op,Reg,Signature};
 use ucellc_mir::sum_layout::Value;
-use crate::{Completed,Cursor,Fault,Machine,RegisterBudget,MAX_MANAGED_FRAME_BYTES};
+use crate::{Completed,Cursor,Fault,Machine,RegisterBudget,RegisterBuffers,MAX_MANAGED_FRAME_BYTES};
 
 pub const MAX_CALL_DEPTH:usize=128;
 pub(crate) struct Parent{
+ target:usize,
  function:Arc<Function>,registers:Vec<Option<Value>>,cursor:Cursor,
  memory:Option<RegisterBudget>,destination:Option<Reg>,
  vectors:Option<Arc<ucellc_mir::vector_liveness::VectorPlan>>,
 }
 pub(crate) struct State{
- functions:Arc<HashMap<String,Arc<Function>>>,
- helper_vectors:Arc<HashMap<String,Option<Arc<ucellc_mir::vector_liveness::VectorPlan>>>>,
+ pub(super) functions:Arc<HashMap<String,Arc<Function>>>,
+ targets:Arc<[CallTarget]>,current:usize,
+ spare:Vec<RegisterBuffers>,spare_bytes:usize,
  parents:Vec<Parent>,bytes:usize,storage_bytes:usize,
+}
+// Validated functions are limited to 1024 per call graph.
+const NO_CALL:u16=u16::MAX;
+#[cfg(test)]
+thread_local! {
+ pub(crate) static REUSED_FRAMES:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};
+ pub(crate) static FRESH_FRAMES:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};
+}
+struct CallTarget{
+ function:Arc<Function>,
+ vectors:Option<Arc<ucellc_mir::vector_liveness::VectorPlan>>,
+ sites:Vec<Box<[u16]>>,
+ compiled:OnceLock<Arc<crate::resumable_jit::Body>>,
 }
 /// Immutable, closed-world call metadata. Construction performs validation;
 /// invocation still validates parameters and owns fresh registers/budgets.
@@ -24,7 +39,7 @@ pub(crate) struct State{
 pub(crate) struct Prepared{
  function:Arc<Function>,functions:Arc<HashMap<String,Arc<Function>>>,
  vectors:Option<Arc<ucellc_mir::vector_liveness::VectorPlan>>,
- helper_vectors:Arc<HashMap<String,Option<Arc<ucellc_mir::vector_liveness::VectorPlan>>>>,
+ targets:Arc<[CallTarget]>,entry:usize,
  needs_calls:bool,
  pub(crate) jit:Arc<crate::resumable_jit::Cache>,
 }
@@ -32,16 +47,14 @@ impl Prepared{
  /// Compile exactly the synchronous graph reachable from this segment. Segment
  /// entry names and helpers belong to the same immutable source plan.
  pub(crate) fn compile_into(&mut self,cache:Arc<crate::resumable_jit::Cache>)->Result<(),Fault>{
-  let mut pending=vec![self.function.as_ref()];let mut visited=std::collections::HashSet::new();
-  while let Some(body)=pending.pop(){
-   if !visited.insert(body.name.as_str()){continue;}
-   let plan=self.helper_vectors.get(&body.name).and_then(Option::as_deref);
-   cache.get(body,plan)?;
-   for op in body.blocks.iter().flat_map(|b|&b.operations){
-    if let Op::Call{name,..}|Op::CallUnit{name,..}=op{
-     if crate::nif::parse_nif_callee(name).is_none(){if let Some(callee)=self.functions.get(name){pending.push(callee);}}
-    }
-   }
+  let mut pending=vec![self.entry];let mut visited=vec![false;self.targets.len()];
+  while let Some(id)=pending.pop(){
+   if std::mem::replace(&mut visited[id],true){continue;}
+   let target=&self.targets[id];
+   let body=cache.get_with_helpers(&target.function,target.vectors.as_deref(),Some(&self.functions))?;
+   let _=target.compiled.set(body);
+   pending.extend(target.sites.iter().flat_map(|block|block.iter().copied())
+    .filter(|&id|id!=NO_CALL).map(usize::from));
   }
   self.jit=cache;Ok(())
  }
@@ -52,11 +65,42 @@ impl State{
   for parent in &self.parents{for(shape,value)in parent.function.kinds.iter().zip(&parent.registers){if let Some(value)=value{crate::shared_resources::trace(shape,value,domain,&mut roots.cells);crate::shared_resources::trace_refs(shape,value,&mut roots.refs);}}}
  }
  pub(crate) fn bytes(&self)->usize{self.bytes}
- pub(crate) fn clear(&mut self){self.parents.clear();self.bytes=0;self.storage_bytes=0;}
+ pub(crate) fn clear(&mut self){self.parents.clear();self.spare.clear();self.spare_bytes=0;self.bytes=0;self.storage_bytes=0;}
+ fn callee(&self,pc:Cursor)->Option<usize>{
+  let id=*self.targets[self.current].sites.get(pc.block)?.get(pc.next_op)?;
+  (id!=NO_CALL).then_some(usize::from(id))
+ }
+ pub(crate) fn body_slot(&self)->&OnceLock<Arc<crate::resumable_jit::Body>>{&self.targets[self.current].compiled}
+ fn take_buffers(&mut self,slots:usize)->RegisterBuffers{
+  let Some(i)=self.spare.iter().rposition(|b|b.registers.len()==slots) else{
+   #[cfg(test)]
+   FRESH_FRAMES.set(FRESH_FRAMES.get()+1);
+   return RegisterBuffers::default()
+  };
+  #[cfg(test)]
+  REUSED_FRAMES.set(REUSED_FRAMES.get()+1);
+  let buffers=self.spare.swap_remove(i);
+  self.spare_bytes-=buffers.retained_bytes();buffers
+ }
+ fn recycle(&mut self,mut buffers:RegisterBuffers){
+  // Bound idle physical storage separately from guest-visible live frame costs.
+  let bytes=buffers.retained_bytes();
+  if bytes>0 && self.spare_bytes+bytes<=64*1024{
+   buffers.registers.fill_with(||None);buffers.costs.clear();
+   self.spare_bytes+=bytes;self.spare.push(buffers);
+  }
+ }
+}
+impl RegisterBuffers{
+ fn retained_bytes(&self)->usize{self.registers.capacity()*size_of::<Option<Value>>()+self.costs.capacity()*size_of::<usize>()}
 }
 // Register counts and depth are bounded at admission (2048 slots, 128 frames).
 fn register_storage(slots:usize)->usize{slots*(size_of::<Option<Value>>()+size_of::<usize>())}
 impl Machine{
+ #[cfg(test)]
+ pub(crate) fn parent_registers(&self)->impl Iterator<Item=&[Option<Value>]>{
+  self.calls.iter().flat_map(|calls|calls.parents.iter().map(|p|p.registers.as_slice()))
+ }
  pub(crate) fn diagnostic_locations(&self)->Vec<(String,usize,usize)>{
   let mut locations=Vec::new();
   if let Some(calls)=&self.calls{for parent in calls.parents.iter().skip(calls.parents.len().saturating_sub(63)){locations.push((crate::service_events::clipped(&parent.function.name,512),parent.cursor.block,parent.cursor.next_op));}}
@@ -141,11 +185,25 @@ impl Machine{
   let needs_calls=function.blocks.iter().flat_map(|block|&block.operations)
    .any(|operation|matches!(operation,Op::Call{..}|Op::CallUnit{..}));
   let vectors=ucellc_mir::vector_liveness::VectorPlan::build(&function,None).map(Arc::new);
-  let helper_vectors=Arc::new(functions.iter().map(|(name,body)|{
-   let plan=if name==&function.name{vectors.clone()}else{ucellc_mir::vector_liveness::VectorPlan::build(body,None).map(Arc::new)};
-   (name.clone(),plan)
-  }).collect());
-  Ok(Prepared{function,functions,vectors,helper_vectors,needs_calls,jit:Arc::default()})
+  let bodies:Vec<_>=functions.values().collect();
+  let ids:HashMap<_,_>=bodies.iter().enumerate().map(|(id,f)|(f.name.as_str(),id as u16)).collect();
+  let entry=usize::from(ids[function.name.as_str()]);
+  let targets=bodies.iter().map(|&body|{
+   let vectors=if body.name==function.name{vectors.clone()}else{ucellc_mir::vector_liveness::VectorPlan::build(body,None).map(Arc::new)};
+   let sites=body.blocks.iter().map(|block|{
+    let mut sites=Vec::new();
+    for (pc,op) in block.operations.iter().enumerate(){
+     if let Op::Call{name,..}|Op::CallUnit{name,..}=op{
+      if let Some(&id)=ids.get(name.as_str()).filter(|_|crate::nif::parse_nif_callee(name).is_none()){
+       sites.resize(pc+1,NO_CALL);sites[pc]=id;
+      }
+     }
+    }
+    sites.into_boxed_slice()
+   }).collect();
+   CallTarget{function:body.clone(),vectors,sites,compiled:OnceLock::new()}
+  }).collect();
+  Ok(Prepared{function,functions,vectors,targets,entry,needs_calls,jit:Arc::default()})
  }
  pub(crate) fn with_prepared_functions(code:Arc<CodeImage>,prepared:&Prepared,parameters:&[Value])->Result<Self,Fault>{
   Self::with_prepared_functions_owned(code,prepared,parameters.to_vec())
@@ -154,20 +212,32 @@ impl Machine{
   let mut machine=Self::frame_owned(code,Arc::clone(&prepared.function),&HashMap::new(),parameters,prepared.function.recoverable,true)?;
   machine.vectors=prepared.vectors.clone();
   machine.jit=Some(Arc::clone(&prepared.jit));
-  if prepared.needs_calls{machine.calls=Some(State{functions:Arc::clone(&prepared.functions),helper_vectors:Arc::clone(&prepared.helper_vectors),parents:Vec::new(),bytes:0,storage_bytes:0});}
+  if prepared.needs_calls{machine.calls=Some(State{functions:Arc::clone(&prepared.functions),targets:prepared.targets.clone(),current:prepared.entry,parents:Vec::new(),spare:Vec::new(),spare_bytes:0,bytes:0,storage_bytes:0});}
   Ok(machine)
  }
  pub fn call_depth(&self)->usize{1+self.calls.as_ref().map_or(0,|calls|calls.parents.len())}
+ pub(crate) fn helper_storage(&self)->Option<usize>{
+  let calls=self.calls.as_ref()?;let id=calls.callee(self.cursor)?;
+  Some(register_storage(calls.targets[id].function.kinds.len()))
+ }
  pub(crate) fn begin_call(&mut self,name:&str,args:&[Reg],destination:Option<Reg>)->Result<(),Fault>{
+  if let Some(id)=self.calls.as_ref().and_then(|calls|calls.callee(self.cursor)){
+   return self.begin_helper(id,args,destination);
+  }
   if ucellc_mir::codecs::is_builtin(name){return self.value_builtin(name,args,destination);}
   if let Some((module,function))=crate::nif::parse_nif_callee(name){
    let available=MAX_MANAGED_FRAME_BYTES.saturating_sub(self.managed_memory_bytes()?);
    return self.call_nif(module,function,args,destination,available);
   }
-  let calls=self.calls.as_ref().ok_or_else(||invalid("helper calls need an admitted call program"))?;
+  Err(invalid("helper is not registered at this call site"))
+ }
+ fn begin_helper(&mut self,id:usize,args:&[Reg],destination:Option<Reg>)->Result<(),Fault>{
+  let calls=self.calls.as_ref().expect("verified helper site");
   if calls.parents.len()+1>=MAX_CALL_DEPTH{return Err(Fault::InvalidValue("resumable call depth exceeds 128".into()));}
-  let function=Arc::clone(calls.functions.get(name).ok_or_else(||invalid("helper is not registered"))?);
-  if function.recoverable||!function.captures.is_empty(){return Err(invalid("helper must have ordinary returns"));}
+  let target=&calls.targets[id];
+  let function=Arc::clone(&target.function);
+  let child_vectors=target.vectors.clone();
+  let caller=calls.current;
   let mut bytes=calls.bytes.checked_add(self.memory.as_ref().map_or(0,|memory|memory.live))
    .ok_or_else(||invalid("call stack memory overflow"))?;
   // Check the complete child copy before cloning any argument.
@@ -178,10 +248,11 @@ impl Machine{
   if args.len()!=function.parameters.len(){return Err(invalid("helper parameter count mismatch"));}
   // The closed call graph verifies argument types at admission. Copy into the
   // final slots directly and account for the actual capacity of each snapshot.
-  let (registers,memory)=Self::argument_registers(&function,args.iter().map(|reg|self.read(*reg)),true)?;
-  let child_vectors=calls.helper_vectors.get(name).cloned().flatten();
+  let buffers=self.calls.as_mut().unwrap().take_buffers(function.kinds.len());
+  let (registers,memory)=Self::argument_registers(&function,args.iter().map(|reg|self.read(*reg)),true,buffers)?;
   self.cursor.next_op+=1;
   let parent=Parent{
+   target:caller,
    function:std::mem::replace(&mut self.function,function),
    registers:std::mem::replace(&mut self.registers,registers),
    cursor:std::mem::replace(&mut self.cursor,Cursor{block:0,next_op:0,entered:false,predecessor:None}),
@@ -189,6 +260,7 @@ impl Machine{
    vectors:std::mem::replace(&mut self.vectors,child_vectors),
   };
   let calls=self.calls.as_mut().unwrap();
+  calls.current=id;
   calls.bytes+=parent.memory.as_ref().map_or(0,|memory|memory.live);
   calls.storage_bytes+=register_storage(parent.registers.len());
   calls.parents.push(parent);Ok(())
@@ -236,9 +308,14 @@ impl Machine{
   });
   let Some(parent)=parent else{return Ok(Some(Completed{reply:value,state:Vec::new()}));};
   // Drop child values before installing the caller and its result.
-  self.registers.clear();
-  self.function=parent.function;self.registers=parent.registers;
-  self.cursor=parent.cursor;self.memory=parent.memory;self.vectors=parent.vectors;
+  let registers=std::mem::replace(&mut self.registers,parent.registers);
+  let memory=self.memory.take().expect("metered helper frame");
+  let calls=self.calls.as_mut().unwrap();
+  calls.current=parent.target;
+  calls.recycle(RegisterBuffers{registers,costs:memory.costs});
+  self.function=parent.function;
+  self.cursor=parent.cursor;
+  self.memory=parent.memory;self.vectors=parent.vectors;
   match (parent.destination,value){
    (Some(destination),Some(value))=>self.write(destination,value)?,
    (None,None)=>{},

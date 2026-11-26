@@ -1,7 +1,9 @@
 //! Cooperative Cranelift code. Native basic blocks implement the guest CFG and
 //! resume dispatch. Runtime primitives operate on the frame's owned values.
 mod scalar;
-pub(crate) use scalar::FrameMachine;
+pub(crate) use scalar::{FrameMachine,ViewCache};
+#[cfg(test)]
+pub(crate) use scalar::{explain_scalar_skip, test_counters as scalar_test_counters};
 use super::{Completed, Fault, Machine};
 use ucellc_mir::nested::{Function, Op, Reg};
 use ucellc_mir::vector_liveness::VectorPlan;
@@ -365,12 +367,13 @@ impl Body {
         function: &Function,
         plan: Option<&VectorPlan>,
     ) -> Result<Self, String> {
-        Self::compile(function, plan, false)
+        Self::compile(function, plan, false, None)
     }
     fn compile(
         function: &Function,
         plan: Option<&VectorPlan>,
         actor: bool,
+        helpers: Option<&HashMap<String, Arc<Function>>>,
     ) -> Result<Self, String> {
         let mut count = 0usize;
         let starts: Vec<_> = function
@@ -469,7 +472,7 @@ impl Body {
         let scalar_plan = if actor {
             reductions
                 .as_deref()
-                .and_then(|costs| scalar::Plan::prepare(function, costs))
+                .and_then(|costs| scalar::Plan::prepare(function, costs, helpers, plan))
         } else {
             None
         };
@@ -639,6 +642,10 @@ impl Body {
             entry,
         })
     }
+    #[cfg(test)]
+    pub(crate) fn has_scalar_kernel(&self) -> bool {
+        self.scalar.is_some()
+    }
     pub(crate) fn yields_at(&self, cursor: crate::Cursor) -> bool {
         let Some(&(start, phis)) = self.starts.get(cursor.block) else {
             return true;
@@ -716,16 +723,20 @@ impl Cache {
     pub(crate) fn with_segments(_names: impl IntoIterator<Item=String>) -> Self {
         Self::default()
     }
-    pub(crate) fn get(
+    pub(crate) fn get(&self, function: &Function, plan: Option<&VectorPlan>) -> Result<Arc<Body>, Fault> {
+        self.get_with_helpers(function, plan, None)
+    }
+    pub(crate) fn get_with_helpers(
         &self,
         function: &Function,
         plan: Option<&VectorPlan>,
+        helpers: Option<&HashMap<String, Arc<Function>>>,
     ) -> Result<Arc<Body>, Fault> {
         let slot = super::lock(&self.bodies)
             .entry(function.name.clone())
             .or_default()
             .clone();
-        slot.get_or_init(|| Body::compile(function, plan, true).map(Arc::new))
+        slot.get_or_init(|| Body::compile(function, plan, true, helpers).map(Arc::new))
             .clone()
             .map_err(Fault::InvalidPlan)
     }
@@ -770,8 +781,13 @@ impl Machine {
                 return Ok(pin);
             }
         }
+        let slot = self.calls.as_ref().map(|calls| calls.body_slot());
+        if let Some(body) = slot.and_then(OnceLock::get) {
+            return Ok((Arc::clone(&self.function), Arc::clone(body)));
+        }
         let cache = self.jit.get_or_insert_with(Arc::default);
-        let body = cache.get(&self.function, self.vectors.as_deref())?;
+        let body = cache.get_with_helpers(&self.function, self.vectors.as_deref(), self.calls.as_ref().map(|c| c.functions.as_ref()))?;
+        if let Some(slot) = slot { let _ = slot.set(Arc::clone(&body)); }
         Ok((self.function.clone(), body))
     }
 

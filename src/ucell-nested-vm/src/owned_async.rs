@@ -54,9 +54,15 @@ impl SharedBudget{
  pub fn failure(&self)->Option<Fault>{if self.failed.load(Ordering::Acquire){crate::lock(&self.failure).clone()}else{None}}
  pub(crate) fn fail(&self,fault:Fault){let mut failure=crate::lock(&self.failure);if failure.is_none(){*failure=Some(fault);self.failed.store(true,Ordering::Release);}}
  pub(crate) fn charge(&self,work:u64)->Result<(),Error>{
-  if work==0{return Ok(());}
-  self.fuel.fetch_update(Ordering::AcqRel,Ordering::Acquire,|remaining|remaining.checked_sub(work))
-   .map(|_|{if self.is_control(){let _=self.used.fetch_update(Ordering::AcqRel,Ordering::Acquire,|used|Some(used.saturating_add(work)));}}).map_err(|_|{self.fail(Fault::FuelExceeded);Error::FuelExceeded})
+  if self.try_charge(work){Ok(())}else{self.fail(Fault::FuelExceeded);Err(Error::FuelExceeded)}
+ }
+ // A speculative inlined call must leave insufficient credit untouched.
+ // Its ordinary frame then charges the call and callee at their original sites.
+ pub(crate) fn try_charge(&self,work:u64)->bool{
+  if work==0{return true;}
+  if self.fuel.fetch_update(Ordering::AcqRel,Ordering::Acquire,|remaining|remaining.checked_sub(work)).is_err(){return false;}
+  if self.is_control(){let _=self.used.fetch_update(Ordering::AcqRel,Ordering::Acquire,|used|Some(used.saturating_add(work)));}
+  true
  }
  pub(crate) fn charge_output(&self,bytes:usize)->Result<(),Error>{
   self.output.fetch_update(Ordering::AcqRel,Ordering::Acquire,|remaining|remaining.checked_sub(bytes))
@@ -97,6 +103,7 @@ struct Parent{plan:Arc<OwnedPlan>,segment:usize,invocation:u64,ordinal:u64,waiti
 #[derive(Clone,Debug)]
 pub struct FrameLocation{pub function:String,pub segment:usize,pub waiting_for:Option<String>,pub block:Option<usize>,pub operation:Option<usize>,pub precision:&'static str}
 pub struct Frame{
+ #[cfg(test)] generic_jit_only:bool,
  trace_terminal:bool,terminal_stack:Vec<FrameLocation>,
  lifetime:Arc<AtomicBool>,
  plan:Arc<OwnedPlan>,code:Arc<CodeImage>,machine:Option<crate::resumable_jit::FrameMachine>,segment:usize,
@@ -245,7 +252,7 @@ impl Frame{
   Ok(Self{lifetime:Arc::new(AtomicBool::new(true)),plan,code,machine:Some(machine.into()),segment:0,invocation,ordinal:0,
    remaining,options,waiting:None,request:None,finished:false,terminal_error:None,
    stats:crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()},
-   program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,trace_terminal:false,terminal_stack:vec![]})
+   program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,#[cfg(test)] generic_jit_only:false,trace_terminal:false,terminal_stack:vec![]})
  }
  /// Execute declared async bodies using an explicit, budget-sharing stack.
  /// Frame::new retains its low-level external-intent behavior.
@@ -326,14 +333,14 @@ impl Frame{
     elements.len().checked_add(scalar(*additional)?).map(|needed|needed.max(capacity.saturating_mul(2)))
      .and_then(|capacity|capacity.checked_mul(std::mem::size_of::<Value>())).ok_or(Error::MemoryExceeded)?
    },
-   Some(nested::Op::Call{name,..}|nested::Op::CallUnit{name,..}) if ucellc_mir::codecs::is_builtin(name)||crate::nif::parse_nif_callee(name).is_some()=>{
-    let expanded=if name=="std::term::decode_tokens"{ucellc_mir::codecs::expanded_token_scratch(bytes)}else{0};
-    bytes.checked_mul(40).and_then(|size|size.checked_add(expanded+1024)).ok_or(Error::MemoryExceeded)?
-   },
-   Some(nested::Op::Call{name,..}|nested::Op::CallUnit{name,..}) if !is_print(name)=>{
-    if self.parents.len()+machine.call_depth()>=self.options.max_depth.min(crate::call_stack::MAX_CALL_DEPTH){return Err(Error::DepthExceeded);}
-    self.plan.helpers().iter().find(|function|&function.name==name)
-     .map_or(0,|function|function.kinds.len()*(std::mem::size_of::<Option<Value>>()+std::mem::size_of::<usize>()))
+   Some(nested::Op::Call{name,..}|nested::Op::CallUnit{name,..})=>{
+    if let Some(storage)=machine.helper_storage(){
+     if self.parents.len()+machine.call_depth()>=self.options.max_depth.min(crate::call_stack::MAX_CALL_DEPTH){return Err(Error::DepthExceeded);}
+     storage
+    }else if ucellc_mir::codecs::is_builtin(name)||crate::nif::parse_nif_callee(name).is_some(){
+     let expanded=if name=="std::term::decode_tokens"{ucellc_mir::codecs::expanded_token_scratch(bytes)}else{0};
+     bytes.checked_mul(40).and_then(|size|size.checked_add(expanded+1024)).ok_or(Error::MemoryExceeded)?
+    }else{0}
    },
    _=>0,
   };
@@ -391,11 +398,21 @@ impl Frame{
    self.stats.backend="cranelift-jit";
    self.stats.jit_frames="resumable";
    let mut slice=quantum;
-   if let Some(kernel)=&body.scalar{
+   let kernel=body.scalar.as_ref();
+   #[cfg(test)] let kernel=kernel.filter(|_|!self.generic_jit_only);
+   if let Some(kernel)=kernel{
     let ancestors=match self.ancestor_bytes(){Ok(bytes)=>bytes,Err(error)=>return self.fail(error)};
     let machine=self.machine.as_mut().unwrap();
-    if let Err(error)=kernel.run(machine,&self.options,ancestors,&mut quantum,&mut self.remaining,&mut self.stats){return self.fail(error);}
+    if let Err(error)=kernel.run(machine,&self.options,ancestors,self.parents.len(),&mut quantum,&mut self.remaining,&mut self.stats){return self.fail(error);}
     if quantum==0&&body.yields_at(machine.cursor){machine.keep_jit_body(pin);return Poll::Yielded;}
+    if quantum != 0 && kernel.needs_checkpoint(machine.cursor) {
+     let mut host=FrameHost{frame:self,error:None};
+     match kernel.try_checkpoint(&mut host,&mut quantum) {
+      Ok(true)=>{host.frame.machine.as_mut().unwrap().keep_jit_body(pin);continue;}
+      Ok(false)=>(),
+      Err(fault)=>{let error=host.error.unwrap_or(Error::Machine(fault));return self.fail(error);}
+     }
+    }
     // Run at most one reduction quantum in the generic body before checking
     // whether control has re-entered the compiled scalar kernel.
     slice=quantum.min(1);
@@ -553,8 +570,28 @@ impl FrameHost<'_>{
   result.map_err(|error|{self.error=Some(error);Fault::ExplicitTrap})
  }
 }
+/// Memory preflight still bounds the parallel copy group. A Result merge
+/// charges the selected inputs, independently of unrelated live registers.
+fn phi_operand_cost(machine: &Machine, frame_work: u64) -> Result<u64, Error> {
+    let block = &machine.function.blocks[machine.cursor.block];
+    let mut bytes = 0usize;
+    let mut has_result = false;
+    let mut has_copy = false;
+    for op in &block.operations {
+        let nested::Op::Phi { dest, sources } = op else { break };
+        if crate::jit_fuel::fixed_instruction(&machine.function, op) { continue; }
+        let Some((_, source)) = sources.iter().find(|(p, _)| Some(p.0) == machine.cursor.predecessor) else {
+            return Ok(frame_work);
+        };
+        if source == dest { continue; }
+        has_copy = true;
+        has_result |= matches!(machine.function.kinds[dest.0], ValueShape::Result(..));
+        bytes = bytes.checked_add(machine.register_bytes(*source)?).ok_or(Error::FuelExceeded)?;
+    }
+    Ok(if !has_copy { 0 } else if has_result { 1 + bytes as u64 / 64 } else { frame_work })
+}
 impl crate::resumable_jit::Host for FrameHost<'_>{
- fn machine(&mut self)->&mut Machine{self.frame.machine.as_mut().expect("active async segment")}
+ fn machine(&mut self)->&mut Machine{self.frame.machine.as_mut().expect("active async segment").for_jit()}
  fn before(&mut self,op:Option<&nested::Op>,reduction:Option<crate::jit_fuel::Reduction>)->Result<u32,Fault>{
   let frame=&mut self.frame;
   let result=(||{
@@ -565,7 +602,9 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
     use crate::jit_fuel::ExtraCost;
     let extra=match r.extra{
      ExtraCost::None=>0,
-     ExtraCost::Operands=>work,
+     ExtraCost::Operands=>{
+      if op.is_some(){work}else{phi_operand_cost(frame.machine.as_ref().expect("active segment"),work)?}
+     }
      ExtraCost::ValueCall=>{
       let Some(nested::Op::Call{args,..})=op else{unreachable!("value call cost requires a call site")};
       let machine=frame.machine.as_ref().expect("active segment");

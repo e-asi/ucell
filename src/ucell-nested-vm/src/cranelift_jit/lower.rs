@@ -857,9 +857,10 @@ fn release_frame(builder: &mut FunctionBuilder, ctx: ClifVal, function: &Functio
     builder.ins().store(MemFlags::trusted(), parent, ctx, super::OFF_LIVE_BYTES);
 }
 
-pub(super) fn inline_scalar_leaf(func: &Function) -> bool {
+pub(crate) fn inline_scalar_leaf(func: &Function) -> bool {
     let [block] = func.blocks.as_slice() else { return false };
-    block.operations.len() <= 20 && matches!(block.exit, Some(Exit::Return(_)))
+    !func.recoverable && func.captures.is_empty()
+        && block.operations.len() <= 20 && matches!(block.exit, Some(Exit::Return(_)))
         && func.kinds.iter().all(|s| matches!(s, ValueShape::U64 | ValueShape::I64 | ValueShape::Bool))
         && block.operations.iter().all(|op| matches!(op, Op::Const{..} | Op::Binary{..} | Op::Unary{..} | Op::Equal{..}))
 }

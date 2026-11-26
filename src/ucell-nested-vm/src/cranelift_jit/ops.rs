@@ -1177,7 +1177,7 @@ fn lower_binary(
     }
 }
 
-fn lower_narrow_binary(
+pub(crate) fn lower_narrow_binary(
     builder: &mut FunctionBuilder,
     op: Binary,
     kind: NarrowInt,

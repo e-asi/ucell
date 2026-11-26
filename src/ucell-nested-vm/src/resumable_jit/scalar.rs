@@ -6,28 +6,131 @@ use crate::{
     eval::Stats,
     owned_async::{Error, Options},
 };
-use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{AbiParam, Block, InstBuilder, MemFlags, Type, Value as V, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
 use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Linkage, Module};
 use std::sync::Arc;
 use ucellc_mir::nested::{Binary, Exit, Function, Op, Reg, Unary, defined_register_iter, operand_iter};
-use ucellc_mir::sum_layout::{Value, ValueShape};
+use ucellc_mir::sum_layout::{FloatKind, FloatValue, SumVariant, Value, ValueShape};
 use ucellc_parser::bitwise::Bitwise;
+use ucellc_parser::narrow::NarrowInt;
+mod aggregate;
 mod batch;
 mod funded;
+mod leaf;
+mod lookup;
+mod update;
+mod transfer;
+mod record;
+use update::Update;
+use std::collections::HashMap;
 use batch::{BatchCost, BatchEmitter, Cache, Charge, RegisterFile};
 
 const READY: u32 = 0;
+const REBASE: u32 = 3; // A committed vector update requires fresh views.
 const ARITHMETIC: u32 = 1;
 const CONTROL: u32 = 2;
 type Entry = unsafe extern "C" fn(&mut Window<'_>, u32) -> u32;
 
+extern "C" fn scalar_frem_f32(a: f32, b: f32) -> f32 {
+    a % b
+}
+
+extern "C" fn scalar_frem_f64(a: f64, b: f64) -> f64 {
+    a % b
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+union ReadView {
+    buffer: BufferView,
+    sum: WordSum,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BufferView {
+    ptr: *const u8,
+    len: u64,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WordSum {
+    tag: u64,
+    bits: u64,
+}
+impl ReadView {
+    const fn buffer(ptr: *const u8, len: u64) -> Self { Self { buffer: BufferView { ptr, len } } }
+    const EMPTY: Self = Self::buffer(std::ptr::null(), 0);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ViewKind {
+    LenOnly,
+    WordResult,
+    WordOption,
+    Binary,
+    ScalarSeq(Payload),
+    RecordSeq,
+    RecordTarget(usize),
+    FlatRecord { width: usize, capacity: usize },
+    RecordFields,
+    Capacity,
+    Test(SumVariant),
+    Extract(SumVariant, Payload),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ViewSpec {
+    reg: Reg,
+    kind: ViewKind,
+}
+
+#[cfg(test)]
+extern "C" fn test_record_index_hit() {
+    test_counters::INDEX_EXECUTIONS.set(test_counters::INDEX_EXECUTIONS.get() + 1);
+}
+
+#[cfg(test)]
+extern "C" fn record_read() { test_counters::READS.set(test_counters::READS.get() + 1); }
+#[cfg(test)]
+fn count_hit(b: &mut FunctionBuilder, ctx: &EmitCtx, callback: extern "C" fn()) {
+    let target = b.ins().iconst(ctx.ptr, callback as *const () as usize as i64);
+    b.ins().call_indirect(ctx.index_hit_sig, target, &[]);
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct EmitCtx<'a> {
+    pub(super) ptr: Type,
+    pub(super) views: V,
+    words: V,
+    live_reads: &'a [bool],
+    map_len_sig: cranelift_codegen::ir::SigRef,
+    indexed_sig: cranelift_codegen::ir::SigRef,
+    specs: &'a [ViewSpec],
+    record_sig: cranelift_codegen::ir::SigRef,
+    leaf_sig: cranelift_codegen::ir::SigRef,
+    transfer_sig: cranelift_codegen::ir::SigRef,
+    lookup_sig: cranelift_codegen::ir::SigRef,
+    pub(super) frem_f32_sig: cranelift_codegen::ir::SigRef,
+    pub(super) frem_f64_sig: cranelift_codegen::ir::SigRef,
+    #[cfg(test)]
+    pub(super) index_hit_sig: cranelift_codegen::ir::SigRef,
+}
+
+pub(super) enum OpFault {
+    Arithmetic(Block),
+    SideExit(Block),
+}
+
 #[repr(C)]
 struct Window<'a> {
     registers: *mut Option<Value>,
+    sequence_proofs: &'a mut [Option<Payload>],
     present: *const u64,
+    views: *mut ReadView,
+    views_present: u64,
     cancel: *const bool,
     remaining: u64,
     quantum: u32,
@@ -39,9 +142,54 @@ struct Window<'a> {
     checked: u32,
     bulk: u8,
     stable: u8,
-    boundary_work: u64,
+    base_bytes: usize,
+    past_peak: usize,
+    had_leaf: bool,
+    invalidated_views: u64,
+    costs: *mut usize,
+    slots: usize,
+    live_bytes: usize,
+    input_peak: usize,
+    leaf_room: u64,
+    dirty_sums: u64,
+    leaf_peak: u64,
     options: &'a Options,
     error: Option<Error>,
+}
+impl Window<'_> {
+    fn fits_live(&self, live: usize) -> bool {
+        self.base_bytes - self.live_bytes + 5 * live <= self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES)
+    }
+
+    // Commit the instruction's preflight peak against its original live set.
+    // Later instructions and child calls must use the new base and headroom.
+    fn update_live(&mut self, live: usize, inputs: usize) {
+        self.input_peak = self.input_peak.max(inputs);
+        if live != self.live_bytes {
+            self.finish_epoch();
+            self.base_bytes = self.base_bytes - self.live_bytes + live;
+            self.live_bytes = live;
+            self.past_peak = self.past_peak.max(self.base_bytes);
+            if self.leaf_room != 0 {
+                self.leaf_room = (self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES) - self.base_bytes) as u64;
+            }
+        }
+    }
+    /// Flush relative high-water marks before changing the live register size.
+    /// Both child-frame peaks and full-frame checkpoints use the old base.
+    fn finish_epoch(&mut self) {
+        let inputs = match self.touched {
+            3 => self.live_bytes,
+            n => n as usize * size_of::<Value>(),
+        }.max(self.input_peak);
+        if inputs != 0 || self.leaf_peak != 0 {
+            self.past_peak = self.past_peak.max(self.base_bytes + (4 * inputs).max(self.leaf_peak as usize));
+        }
+        self.had_leaf |= self.leaf_peak != 0;
+        self.leaf_peak = 0;
+        self.input_peak = 0;
+        self.touched = 0;
+    }
 }
 extern "C" fn check_policy(state: &mut Window<'_>, remaining: u64, work: u64) -> u32 {
     let result = (|| {
@@ -64,24 +212,116 @@ extern "C" fn check_policy(state: &mut Window<'_>, remaining: u64, work: u64) ->
         0
     }
 }
+#[cfg(test)]
+pub(crate) mod test_counters {
+    use std::cell::Cell;
+    thread_local! {
+        pub(crate) static READS: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static RECORD_BUILDS: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static INSERTS: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static LOOKUPS: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static OPTION_LEAVES: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static OPTION_WRITES: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static MAX_VIEWS: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static VIEW_ALLOCS: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static REBASES: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static MAP_INSERTS: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static MAP_OVERWRITES: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static MAP_REMOVES: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static MAP_LENGTHS: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static REMOVE_OPTIONS: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static RECORD_PUSHES: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static ROWS: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static MANAGED_UPDATES: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static UPDATES: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static RESULT_WRITEBACKS: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static RESULT_PRODUCERS: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static RESULT_CONSUMERS: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static LEAVES: Cell<u64> = const { Cell::new(0) };
+        pub(super) static SEQ_ELEM_CHECKS: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static SEQ_SCANS: Cell<u64> = const { Cell::new(0) };
+        pub(super) static INDEX_EXECUTIONS: Cell<u64> = const { Cell::new(0) };
+    }
+    pub(crate) fn reset() {
+        READS.set(0);
+        ROWS.set(0);
+        RECORD_BUILDS.set(0);
+        RECORD_PUSHES.set(0);
+        MAX_VIEWS.set(0);
+        VIEW_ALLOCS.set(0);
+        REBASES.set(0);
+        MAP_INSERTS.set(0);
+        MAP_OVERWRITES.set(0);
+        MAP_REMOVES.set(0);
+        MAP_LENGTHS.set(0);
+        REMOVE_OPTIONS.set(0);
+        INSERTS.set(0);
+        LOOKUPS.set(0);
+        OPTION_LEAVES.set(0);
+        OPTION_WRITES.set(0);
+        MANAGED_UPDATES.set(0);
+        UPDATES.set(0);
+        LEAVES.set(0);
+        RESULT_PRODUCERS.set(0);
+        RESULT_WRITEBACKS.set(0);
+        RESULT_CONSUMERS.set(0);
+        SEQ_ELEM_CHECKS.set(0);
+        SEQ_SCANS.set(0);
+        INDEX_EXECUTIONS.set(0);
+    }
+    pub(crate) fn seq_elem_checks() -> u64 { SEQ_ELEM_CHECKS.get() }
+    pub(crate) fn index_executions() -> u64 { INDEX_EXECUTIONS.get() }
+}
+
 struct LoopBlock {
     required: Vec<(usize, u64)>,
+    required_views: u64,
+    entry_needs_credit: bool,
+    entry_cost: crate::jit_fuel::Reduction,
+    precise: bool,
+    managed_sites: Vec<usize>,
+    moves: Vec<(usize, transfer::Transfer)>,
+    reachable_views: u64,
+    view_phi_preds: Option<Vec<usize>>,
     phi_inputs: Vec<(usize, Vec<(usize, u64)>)>,
     phis: usize,
     entry: u32,
 }
+impl LoopBlock {
+    fn accepts_cursor(&self, cursor: Cursor, quantum: u32) -> bool {
+        if cursor.entered { return true; }
+        if quantum == 0 && self.entry_needs_credit { return false; }
+        self.view_phi_preds.as_ref().is_none_or(|preds| {
+            cursor.predecessor.is_some_and(|p| preds.contains(&p) || self.moves.iter().any(|(pred, _)| *pred == p))
+        })
+    }
+}
 pub(crate) struct Kernel {
+    field_checks: Vec<Box<[(usize, Payload)]>>,
+    updates: HashMap<(usize, usize), Update>,
     max_reduction: Option<u64>,
     blocks: Vec<Option<LoopBlock>>,
     registers: Arc<[Register]>,
+    views: Arc<[ViewSpec]>,
+    masks: Arc<[u64]>,
+    row_targets: u64,
     entry: Entry,
 }
+enum InlineLeaf {
+    Scalar(Arc<Function>),
+    Aggregate(Arc<Function>),
+}
 pub(super) struct Plan {
+    live_reads: Vec<bool>,
+    field_checks: Vec<Box<[(usize, Payload)]>>,
+    updates: HashMap<(usize, usize), Update>,
+    leaves: HashMap<String, InlineLeaf>,
     max_reduction: Option<u64>,
     blocks: Vec<Option<LoopBlock>>,
     registers: Vec<Register>,
     indices: Vec<Option<usize>>,
     slots: Vec<Slot>,
+    views: Vec<ViewSpec>,
 }
 // Published code and block descriptors are immutable. Every invocation has
 // exclusive access to a private Window and its Actor's register file.
@@ -89,7 +329,7 @@ unsafe impl Send for Kernel {}
 unsafe impl Sync for Kernel {}
 
 /// Owned async machine with a reusable proof of its scalar register variants.
-/// Any mutable access outside the scalar kernel invalidates the proof first.
+/// Container proofs travel with the register frame saved and restored on calls.
 pub(crate) struct FrameMachine {
     machine: Machine,
     validated: Option<Validated>,
@@ -98,6 +338,29 @@ struct Validated {
     layout: Arc<[Register]>,
     present: ValidSlots,
     literals_match: bool,
+}
+pub(crate) struct ViewCache {
+    layout: Arc<[ViewSpec]>,
+    masks: Arc<[u64]>,
+    views_checked: u64,
+    views_present: u64,
+    // A Phi can carry the allocation through a register with no read view.
+    // Cache only the checked element variant. Buffer addresses are always reloaded.
+    sequence_proofs: Vec<Option<Payload>>,
+}
+impl ViewCache {
+    pub(crate) fn proof(&self, reg: Reg) -> Option<Payload> {
+        self.sequence_proofs.get(reg.0).copied().flatten()
+    }
+    pub(crate) fn restore_proof(&mut self, reg: Reg, proof: Option<Payload>) {
+        if let Some(slot) = self.sequence_proofs.get_mut(reg.0) { *slot = proof; }
+    }
+    pub(crate) fn invalidate(&mut self, reg: Reg) {
+        self.restore_proof(reg, None);
+        let keep = !self.masks[reg.0];
+        self.views_checked &= keep;
+        self.views_present &= keep;
+    }
 }
 enum ValidSlots {
     Inline([u64; 1]),
@@ -108,7 +371,7 @@ impl ValidSlots {
         match self { Self::Inline(bits) => bits, Self::Wide(bits) => bits }
     }
     fn check(regs: &[Register], values: &[Option<Value>]) -> Option<(Self, bool)> {
-        let groups = regs.len().div_ceil(64);
+        let groups = regs.len().div_ceil(64).max(1);
         let mut slots = if groups == 1 {
             Self::Inline([0])
         } else {
@@ -120,17 +383,132 @@ impl ValidSlots {
         };
         let mut stable = true;
         for (i, reg) in regs.iter().enumerate() {
-            let value = match (values.get(reg.id.0)?, reg.kind) {
-                (Some(Value::I64(v)), Payload::Signed) => *v as u64,
-                (Some(Value::U64(v)), Payload::Unsigned) => *v,
-                (Some(Value::Bool(v)), Payload::Bool) => u64::from(*v),
-                (None, _) => { stable = false; continue; }
-                _ => return None,
+            let value = match values.get(reg.id.0)? {
+                Some(v) => reg.kind.matches_value(v)?,
+                None => { stable = false; continue; }
             };
             bits[i / 64] |= 1 << (i % 64);
             stable &= reg.literal.is_none_or(|bits| bits == value);
         }
         Some((slots, stable))
+    }
+}
+
+impl ViewSpec {
+    fn for_op(f: &Function, op: &Op) -> Option<Self> {
+        let (reg, kind) = match *op {
+            Op::Len { source, .. } => (source, ViewKind::LenOnly),
+            Op::Capacity { source, .. } => (source, ViewKind::Capacity),
+            Op::Test { source, .. } | Op::Extract { source, .. } if aggregate::sum_view(&f.kinds[source.0]).is_some() =>
+                (source, aggregate::sum_view(&f.kinds[source.0]).unwrap()),
+            Op::Test { source, variant, .. } => (source, ViewKind::Test(variant)),
+            Op::Extract { source, variant, dest } => (source, ViewKind::Extract(variant, Payload::from_shape(&f.kinds[dest.0])?)),
+            Op::Index { source, dest, .. } => (source, match f.kinds[source.0] {
+                ValueShape::Binary => ViewKind::Binary,
+                _ if record::width(f, op).is_some() => ViewKind::RecordSeq,
+                _ => ViewKind::ScalarSeq(Payload::from_shape(&f.kinds[dest.0])?),
+            }),
+            Op::Field { source, .. } => (source, ViewKind::RecordFields),
+            _ => return None,
+        };
+        Some(Self { reg, kind })
+    }
+}
+
+fn validate_views_mask(cache: &mut ViewCache, fields: &[Box<[(usize, Payload)]>], values: &[Option<Value>], mut need: u64) -> Option<u64> {
+    let mut present = 0u64;
+    while need != 0 {
+        let i = need.trailing_zeros() as usize;
+        need &= need - 1;
+        let spec = cache.layout[i];
+        let Some(value) = values.get(spec.reg.0)? else { continue };
+        let ok = match (&spec.kind, value) {
+            (
+                ViewKind::LenOnly,
+                Value::Bytes(_)
+                | Value::Array(_)
+                | Value::Slice(_)
+                | Value::Vector { .. }
+                | Value::Text(_)
+                | Value::Map(_),
+            ) => true,
+            (ViewKind::Binary, Value::Bytes(_)) => true,
+            (ViewKind::ScalarSeq(elem), Value::Array(v) | Value::Slice(v) | Value::Vector { elements: v, .. }) => {
+                if cache.proof(spec.reg) == Some(*elem) {
+                    true
+                } else {
+                    #[cfg(test)]
+                    {
+                        test_counters::SEQ_SCANS.set(test_counters::SEQ_SCANS.get() + 1);
+                        test_counters::SEQ_ELEM_CHECKS.set(test_counters::SEQ_ELEM_CHECKS.get() + v.len() as u64);
+                    }
+                    let valid = v.iter().all(|item| elem.matches_value(item).is_some());
+                    if valid {
+                        if cache.sequence_proofs.is_empty() { cache.sequence_proofs.resize(values.len(), None); }
+                        cache.restore_proof(spec.reg, Some(*elem));
+                    }
+                    valid
+                }
+            }
+            (ViewKind::RecordFields | ViewKind::FlatRecord { .. } | ViewKind::RecordTarget(_), Value::Record(vals)) => {
+                let layout_ok = match spec.kind {
+                    ViewKind::FlatRecord { width, capacity } => vals.len() == width && vals.capacity() == capacity,
+                    ViewKind::RecordTarget(n) => vals.len() == n && vals.capacity() == n,
+                    _ => true,
+                };
+                layout_ok && fields[i].iter().all(|&(index, kind)| vals.get(index).and_then(|v| kind.matches_value(v)).is_some())
+            }
+            (ViewKind::RecordSeq, Value::Vector { .. }) => true,
+            (ViewKind::WordOption, Value::None) => true,
+            (ViewKind::WordOption, Value::Some(inner)) => matches!(**inner, Value::U64(_)),
+            (ViewKind::WordResult, Value::Ok(v) | Value::Err(v)) => matches!(**v, Value::U64(_)),
+            (ViewKind::Capacity, Value::Vector { .. }) => true,
+            (ViewKind::Test(_), v) => Machine::sum_parts(v).is_some(),
+            (ViewKind::Extract(expected, kind), v) => Machine::sum_parts(v).is_some_and(|(actual, payload)| actual == *expected && payload.and_then(|v| kind.matches_value(v)).is_some()),
+            _ => false,
+        };
+        if ok { present |= 1u64 << i; }
+    }
+    Some(present)
+}
+
+fn read_view(spec: &ViewSpec, values: &mut [Option<Value>]) -> ReadView {
+    if matches!(spec.kind, ViewKind::FlatRecord { .. }) {
+        let Some(Value::Record(fields)) = &mut values[spec.reg.0] else { unreachable!() };
+        return ReadView::buffer(fields.as_mut_ptr().cast(), fields.len() as u64);
+    }
+    let Some(value) = values.get(spec.reg.0).and_then(Option::as_ref) else {
+        return ReadView::EMPTY;
+    };
+    if spec.kind == ViewKind::WordOption {
+        let (tag, bits) = match value {
+            Value::None => (0, 0),
+            Value::Some(inner) => { let Value::U64(bits) = **inner else { unreachable!() }; (1, bits) }
+            _ => unreachable!(),
+        };
+        return ReadView { sum: WordSum { tag, bits } };
+    }
+    if spec.kind == ViewKind::WordResult {
+        let (Value::Ok(inner) | Value::Err(inner)) = value else { unreachable!() };
+        let Value::U64(bits) = **inner else { unreachable!() };
+        return ReadView { sum: WordSum { bits, tag: u64::from(matches!(value, Value::Err(_))) } };
+    }
+    let word = match (spec.kind, value) {
+        (ViewKind::Capacity, Value::Vector { capacity, .. }) => Some(*capacity as u64),
+        (ViewKind::Test(expected), v) => Machine::sum_parts(v).map(|(actual, _)| u64::from(actual == expected)),
+        (ViewKind::Extract(_, kind), v) => Machine::sum_parts(v).and_then(|(_, inner)| kind.matches_value(inner?)),
+        _ => None,
+    };
+    if let Some(len) = word { return ReadView::buffer(std::ptr::null(), len); }
+    match value {
+        Value::Bytes(bytes) => ReadView::buffer(bytes.as_ptr(), bytes.len() as u64),
+        Value::Array(v) | Value::Slice(v) | Value::Vector { elements: v, .. } => {
+            ReadView::buffer(v.as_ptr().cast(), v.len() as u64)
+        }
+        Value::Record(vals) => ReadView::buffer(vals.as_ptr().cast(), vals.len() as u64),
+        Value::Text(s) => ReadView::buffer(std::ptr::null(), s.len() as u64),
+        Value::Map(m) => ReadView::buffer(std::ptr::null(), m.len() as u64),
+        _ => ReadView::EMPTY,
     }
 }
 impl From<Machine> for FrameMachine {
@@ -142,11 +520,16 @@ impl std::ops::Deref for FrameMachine {
 }
 impl std::ops::DerefMut for FrameMachine {
     fn deref_mut(&mut self) -> &mut Machine {
-        self.validated = None;
-        &mut self.machine
+        if let Some(memory) = &mut self.machine.memory { memory.views = None; }
+        self.for_jit()
     }
 }
 impl FrameMachine {
+    /// Generic JIT primitives write through Machine::store and take_return.
+    pub(crate) fn for_jit(&mut self) -> &mut Machine {
+        self.validated = None;
+        &mut self.machine
+    }
     // Code pin transfers only touch the code cache. They leave register values
     // and their initialization state intact across scheduler handoffs.
     pub(crate) fn take_jit_body(&mut self) -> Result<(Arc<Function>, Arc<super::Body>), Fault> {
@@ -156,20 +539,184 @@ impl FrameMachine {
         self.machine.active_body = Some(pin);
     }
 }
-fn pure(op: &Op) -> bool {
+fn is_view_container(shape: &ValueShape) -> bool {
     matches!(
-        op,
-        Op::Const {
-            value: Value::I64(_) | Value::U64(_) | Value::Bool(_),
-            ..
-        } | Op::Phi { .. }
-            | Op::Binary { .. }
-            | Op::Equal { .. }
-            | Op::Unary { .. }
+        shape,
+        ValueShape::Binary
+            | ValueShape::Array(_, _)
+            | ValueShape::Slice(_)
+            | ValueShape::Vector(_)
+            | ValueShape::Option(_) | ValueShape::Result(_, _) | ValueShape::Enum { .. }
+            | ValueShape::Struct { .. }
+            | ValueShape::Text
+            | ValueShape::HeapText
+            | ValueShape::Map(_)
     )
 }
-#[derive(Clone, Copy)]
-enum Payload { Signed, Unsigned, Bool }
+
+pub(super) fn is_scalar_phi(f: &Function, op: &Op) -> bool {
+    matches!(op, Op::Phi { dest, .. } if Payload::from_shape(&f.kinds[dest.0]).is_some())
+}
+
+fn supported_op(f: &Function, op: &Op) -> bool {
+    match op {
+        Op::Const { dest, value } => {
+            Payload::from_shape(&f.kinds[dest.0]).is_some() && literal_bits(value).is_some()
+        }
+        Op::Phi { dest, sources } => {
+            Payload::from_shape(&f.kinds[dest.0]).is_some()
+                || (is_view_container(&f.kinds[dest.0])
+                    && sources.iter().any(|(_, src)| src == dest))
+        }
+        Op::Clone { dest, source } => {
+            Payload::from_shape(&f.kinds[dest.0]).is_some() && f.kinds[dest.0] == f.kinds[source.0]
+        }
+        Op::Equal { left, .. } => Payload::from_shape(&f.kinds[left.0]).is_some(),
+        Op::Unary { op, value, .. } => match (op, &f.kinds[value.0]) {
+            (Unary::Not, ValueShape::Bool) => true,
+            (Unary::BitNot, ValueShape::I64 | ValueShape::U64 | ValueShape::Narrow(_)) => true,
+            (Unary::Neg, ValueShape::I64 | ValueShape::Float(_)) => true,
+            (Unary::Neg, ValueShape::Narrow(k)) if k.signed() => true,
+            _ => false,
+        },
+        Op::Binary { op, left, .. } => match &f.kinds[left.0] {
+            ValueShape::I64 | ValueShape::U64 | ValueShape::Narrow(_) => true,
+            ValueShape::Float(FloatKind::F32 | FloatKind::F64) => !matches!(op, Binary::Bits(_)),
+            ValueShape::Bool => *op == Binary::NotEqual,
+            ValueShape::Char => matches!(
+                op,
+                Binary::Less
+                    | Binary::LessEqual
+                    | Binary::Greater
+                    | Binary::GreaterEqual
+                    | Binary::NotEqual
+            ),
+            _ => false,
+        },
+        Op::Test { .. } | Op::Capacity { .. } => true,
+        Op::Extract { dest, .. } => Payload::from_shape(&f.kinds[dest.0]).is_some(),
+        Op::Len { dest, source } => {
+            f.kinds[dest.0] == ValueShape::U64
+                && matches!(
+                    f.kinds[source.0],
+                    ValueShape::Binary
+                        | ValueShape::Array(_, _)
+                        | ValueShape::Slice(_)
+                        | ValueShape::Vector(_)
+                        | ValueShape::Text
+                        | ValueShape::HeapText
+                        | ValueShape::Map(_)
+                )
+        }
+        Op::Index { dest, source, index } => {
+            if !matches!(f.kinds[index.0], ValueShape::I64 | ValueShape::U64) {
+                return false;
+            }
+            match &f.kinds[source.0] {
+                ValueShape::Binary => {
+                    matches!(f.kinds[dest.0], ValueShape::U64 | ValueShape::Narrow(NarrowInt::U8))
+                }
+                ValueShape::Array(elem, _) | ValueShape::Slice(elem) | ValueShape::Vector(elem) => {
+                    Payload::from_shape(elem).is_some()
+                        && Payload::from_shape(&f.kinds[dest.0]) == Payload::from_shape(elem)
+                }
+                _ => false,
+            }
+        }
+        Op::Field { dest, source, .. } => {
+            matches!(f.kinds[source.0], ValueShape::Struct { .. })
+                && Payload::from_shape(&f.kinds[dest.0]).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Scalar registers touched by a supported op (excluding read-only view sources
+/// and invariant self-referencing view Phis).
+fn scalar_regs_of<'a>(f: &'a Function, op: &'a Op) -> impl Iterator<Item = Reg> + 'a {
+    let skip_all = matches!(op, Op::Phi { dest, .. } if Payload::from_shape(&f.kinds[dest.0]).is_none());
+    let view_source = match op {
+        Op::Test { source, .. } | Op::Extract { source, .. } | Op::Capacity { source, .. } |
+        Op::Len { source, .. } | Op::Index { source, .. } | Op::Field { source, .. } => Some(*source),
+        _ => None,
+    };
+    let aggregate = record::width(f, op).is_some() || matches!(op, Op::Record { .. } | Op::Call { .. } | Op::MapGet { .. } | Op::MapPut { .. } | Op::MapRemove { .. } | Op::VecInsert { .. } | Op::VecPush { .. } | Op::BinaryPush { .. } | Op::WithIndex { .. });
+    defined_register_iter(op)
+        .chain(operand_iter(op))
+        .filter(move |&r| !skip_all && view_source != Some(r) && (!aggregate || Payload::from_shape(&f.kinds[r.0]).is_some()))
+}
+
+/// Cold compile-time diagnostic helper: explains why `scalar::Plan::prepare`
+/// skipped a function or individual blocks.
+#[cfg(test)]
+pub(crate) fn explain_scalar_skip(f: &Function) -> Vec<String> {
+    explain_skip(f, |_, _, op| supported_op(f, op) || record::width(f, op).is_some())
+}
+fn explain_skip(f: &Function, admitted: impl Fn(usize, usize, &Op) -> bool) -> Vec<String> {
+    let total_ops: usize = f.blocks.iter().map(|b| b.operations.len()).sum();
+    if f.blocks.len() > 128 || total_ops > 1024 {
+        return vec![format!(
+            "size limit exceeded (blocks={}, ops={total_ops})",
+            f.blocks.len()
+        )];
+    }
+    let mut reasons = Vec::new();
+    let mut has_any_backedge = false;
+    for (index, block) in f.blocks.iter().enumerate() {
+        let (condition, backedge) = match block.exit.as_ref() {
+            Some(Exit::Jump(t)) => (None, t.0 <= index),
+            Some(Exit::Branch { condition, yes, no }) => {
+                (Some(*condition), yes.0 <= index || no.0 <= index)
+            }
+            other => {
+                reasons.push(format!("block {index}: non-loop exit {other:?}"));
+                continue;
+            }
+        };
+        has_any_backedge |= backedge;
+        if let Some((op_idx, op)) = block
+            .operations
+            .iter()
+            .enumerate()
+            .find(|(pc, op)| !admitted(index, *pc, op))
+        {
+            let label = match op {
+                Op::Call { name, .. } | Op::CallUnit { name, .. } => format!("Call({name})"),
+                _ => format!("{op:?}"),
+            };
+            reasons.push(format!("block {index} op {op_idx}: unsupported op {label}"));
+            continue;
+        }
+        let used = block
+            .operations
+            .iter()
+            .flat_map(|op| scalar_regs_of(f, op))
+            .chain(condition);
+        if let Some(reg) = used
+            .into_iter()
+            .find(|reg| Payload::from_shape(&f.kinds[reg.0]).is_none())
+        {
+            reasons.push(format!(
+                "block {index}: non-scalar register r{} ({:?})",
+                reg.0, f.kinds[reg.0]
+            ));
+        }
+    }
+    if !has_any_backedge {
+        reasons.push("no loop backedge".into());
+    }
+    reasons
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Payload {
+    Signed,
+    Unsigned,
+    Bool,
+    Narrow(NarrowInt),
+    Char,
+    F32,
+    F64,
+}
 
 #[derive(Clone, Copy)]
 struct Slot { offset: i32, kind: Payload, literal: Option<u64> }
@@ -197,35 +744,88 @@ fn literal_bits(value: &Value) -> Option<u64> {
         Value::I64(v) => Some(*v as u64),
         Value::U64(v) => Some(*v),
         Value::Bool(v) => Some(u64::from(*v)),
+        Value::Char(v) => Some(u64::from(*v as u32)),
+        Value::Float(FloatValue::F32(bits)) => Some(u64::from(*bits)),
+        Value::Float(FloatValue::F64(bits)) => Some(*bits),
         _ => None,
     }
 }
 
 impl Payload {
-    // Each kernel belongs to this process and this Rust build. Derive the
-    // payload offset from a live variant instead of assuming an enum layout.
-    fn slot(self, reg: Reg, literal: Option<u64>) -> Option<Slot> {
-        let sample = Some(match self {
+    fn from_shape(shape: &ValueShape) -> Option<Self> {
+        match shape {
+            ValueShape::I64 => Some(Self::Signed),
+            ValueShape::U64 => Some(Self::Unsigned),
+            ValueShape::Bool => Some(Self::Bool),
+            ValueShape::Narrow(kind) => Some(Self::Narrow(*kind)),
+            ValueShape::Char => Some(Self::Char),
+            ValueShape::Float(FloatKind::F32) => Some(Self::F32),
+            ValueShape::Float(FloatKind::F64) => Some(Self::F64),
+            _ => None,
+        }
+    }
+    fn matches_value(self, value: &Value) -> Option<u64> {
+        match (value, self) {
+            (Value::I64(v), Self::Signed) => Some(*v as u64),
+            (Value::U64(v), Self::Unsigned) => Some(*v),
+            (Value::Bool(v), Self::Bool) => Some(u64::from(*v)),
+            (Value::I64(v), Self::Narrow(k)) if k.signed() && k.contains(i128::from(*v)) => Some(*v as u64),
+            (Value::U64(v), Self::Narrow(k)) if !k.signed() && k.contains(i128::from(*v)) => Some(*v),
+            (Value::Char(v), Self::Char) => Some(u64::from(*v as u32)),
+            (Value::Float(FloatValue::F32(bits)), Self::F32) => Some(u64::from(*bits)),
+            (Value::Float(FloatValue::F64(bits)), Self::F64) => Some(*bits),
+            _ => None,
+        }
+    }
+    fn sample_value(self) -> Value {
+        match self {
             Self::Signed => Value::I64(0),
             Self::Unsigned => Value::U64(0),
             Self::Bool => Value::Bool(false),
-        });
-        let field = match &sample {
-            Some(Value::I64(x)) => std::ptr::from_ref(x).addr(),
-            Some(Value::U64(x)) => std::ptr::from_ref(x).addr(),
-            Some(Value::Bool(x)) => std::ptr::from_ref(x).addr(),
+            Self::Narrow(k) if k.signed() => Value::I64(0),
+            Self::Narrow(_) => Value::U64(0),
+            Self::Char => Value::Char('\0'),
+            Self::F32 => Value::Float(FloatValue::F32(0)),
+            Self::F64 => Value::Float(FloatValue::F64(0)),
+        }
+    }
+    fn payload_addr(sample: &Value) -> usize {
+        match sample {
+            Value::I64(x) => std::ptr::from_ref(x).addr(),
+            Value::U64(x) => std::ptr::from_ref(x).addr(),
+            Value::Bool(x) => std::ptr::from_ref(x).addr(),
+            Value::Char(x) => std::ptr::from_ref(x).addr(),
+            Value::Float(FloatValue::F32(x)) => std::ptr::from_ref(x).addr(),
+            Value::Float(FloatValue::F64(x)) => std::ptr::from_ref(x).addr(),
             _ => unreachable!(),
-        };
+        }
+    }
+    // Each kernel belongs to this process and this Rust build. Derive the
+    // payload offset from a live variant instead of assuming an enum layout.
+    fn slot(self, reg: Reg, literal: Option<u64>) -> Option<Slot> {
+        let sample = Some(self.sample_value());
+        let field = Self::payload_addr(sample.as_ref().unwrap());
         let offset = reg.0.checked_mul(std::mem::size_of_val(&sample))?
             .checked_add(field - std::ptr::from_ref(&sample).addr())?;
         Some(Slot { offset: offset.try_into().ok()?, kind: self, literal })
     }
+    fn value_offset(self) -> usize {
+        let sample = self.sample_value();
+        Self::payload_addr(&sample) - std::ptr::from_ref(&sample).addr()
+    }
     fn load(self, b: &mut FunctionBuilder, base: V, offset: i32) -> V {
-        if matches!(self, Self::Bool) {
-            let byte = b.ins().load(types::I8, MemFlags::trusted(), base, offset);
-            b.ins().uextend(types::I64, byte)
-        } else {
-            b.ins().load(types::I64, MemFlags::trusted(), base, offset)
+        match self {
+            Self::Bool => {
+                let byte = b.ins().load(types::I8, MemFlags::trusted(), base, offset);
+                b.ins().uextend(types::I64, byte)
+            }
+            Self::F32 | Self::Char => {
+                let bits = b.ins().load(types::I32, MemFlags::trusted(), base, offset);
+                b.ins().uextend(types::I64, bits)
+            }
+            Self::Signed | Self::Unsigned | Self::Narrow(_) | Self::F64 => {
+                b.ins().load(types::I64, MemFlags::trusted(), base, offset)
+            }
         }
     }
 }
@@ -233,9 +833,11 @@ fn word(b: &mut FunctionBuilder, base: V, slot: Slot) -> V {
     slot.kind.load(b, base, slot.offset)
 }
 fn store(b: &mut FunctionBuilder, base: V, slot: Slot, value: V) {
-    let value = if matches!(slot.kind, Payload::Bool) {
-        b.ins().icmp_imm(IntCC::NotEqual, value, 0)
-    } else { value };
+    let value = match slot.kind {
+        Payload::Bool => b.ins().icmp_imm(IntCC::NotEqual, value, 0),
+        Payload::F32 | Payload::Char => b.ins().ireduce(types::I32, value),
+        _ => value,
+    };
     b.ins().store(MemFlags::trusted(), value, base, slot.offset);
 }
 fn at(b: &mut FunctionBuilder, state: V, ty: Type, offset: usize) -> V {
@@ -337,21 +939,57 @@ impl Meter {
         b.def_var(self.quantum, quantum);
     }
 }
-fn binary_can_fault(op: Binary, signed: bool, rhs_const: Option<u64>) -> bool {
-    match op {
-        Binary::Add | Binary::Subtract | Binary::Multiply => true,
-        Binary::Divide | Binary::Remainder => {
-            if !signed {
-                !rhs_const.is_some_and(|d| d > 0)
-            } else {
-                !rhs_const.is_some_and(|bits| {
-                    let d = bits as i64;
-                    d != 0 && d != -1
-                })
+fn binary_can_fault(op: Binary, shape: &ValueShape, rhs_const: Option<u64>) -> bool {
+    match shape {
+        ValueShape::Float(_) | ValueShape::Bool | ValueShape::Char => false,
+        ValueShape::Narrow(_) => matches!(
+            op,
+            Binary::Add
+                | Binary::Subtract
+                | Binary::Multiply
+                | Binary::Divide
+                | Binary::Remainder
+                | Binary::Bits(Bitwise::Left | Bitwise::Right)
+        ),
+        ValueShape::I64 | ValueShape::U64 => {
+            let signed = matches!(shape, ValueShape::I64);
+            match op {
+                Binary::Add | Binary::Subtract | Binary::Multiply => true,
+                Binary::Divide | Binary::Remainder => {
+                    if !signed {
+                        !rhs_const.is_some_and(|d| d > 0)
+                    } else {
+                        !rhs_const.is_some_and(|bits| {
+                            let d = bits as i64;
+                            d != 0 && d != -1
+                        })
+                    }
+                }
+                Binary::Bits(Bitwise::Left | Bitwise::Right) => !rhs_const.is_some_and(|s| s < 64),
+                _ => false,
             }
         }
-        Binary::Bits(Bitwise::Left | Bitwise::Right) => !rhs_const.is_some_and(|s| s < 64),
-        _ => false,
+        _ => true,
+    }
+}
+
+fn unpack_float(b: &mut FunctionBuilder, raw: V, kind: FloatKind) -> V {
+    match kind {
+        FloatKind::F32 => {
+            let bits = b.ins().ireduce(types::I32, raw);
+            b.ins().bitcast(types::F32, MemFlags::new(), bits)
+        }
+        FloatKind::F64 => b.ins().bitcast(types::F64, MemFlags::new(), raw),
+    }
+}
+
+fn pack_float(b: &mut FunctionBuilder, val: V, kind: FloatKind) -> V {
+    match kind {
+        FloatKind::F32 => {
+            let bits = b.ins().bitcast(types::I32, MemFlags::new(), val);
+            b.ins().uextend(types::I64, bits)
+        }
+        FloatKind::F64 => b.ins().bitcast(types::I64, MemFlags::new(), val),
     }
 }
 
@@ -360,35 +998,65 @@ fn emit_word_op(
     f: &Function,
     op: &Op,
     dummy_fault: Block,
+    ctx: &EmitCtx<'_>,
     read: impl Fn(&mut FunctionBuilder, Reg) -> V,
     const_rhs: impl Fn(Reg) -> Option<u64>,
-) -> Result<(Reg, V, Option<Block>), String> {
+) -> Result<(Reg, V, Option<OpFault>), String> {
+    let view_index = || { let spec = ViewSpec::for_op(f, op).expect("view operation"); ctx.specs.iter().position(|v| *v == spec).expect("planned view") };
     let mut fault = None;
-    let mut fault_target = |b: &mut FunctionBuilder| {
+    let mut arith_target = |b: &mut FunctionBuilder| {
         let block = b.create_block();
         b.append_block_param(block, types::I8);
-        fault = Some(block);
+        fault = Some(OpFault::Arithmetic(block));
         block
     };
     let (dest, val) = match op {
         Op::Const { dest, value } => {
             (*dest, b.ins().iconst(types::I64, literal_bits(value).unwrap() as i64))
         }
+        Op::Clone { dest, source } => (*dest, read(b, *source)),
         Op::Equal { dest, left, right } => {
             let x = read(b, *left);
             let y = read(b, *right);
-            let eq = b.ins().icmp(IntCC::Equal, x, y);
+            let eq = match f.kinds[left.0] {
+                ValueShape::Float(kind) => {
+                    let fx = unpack_float(b, x, kind);
+                    let fy = unpack_float(b, y, kind);
+                    b.ins().fcmp(FloatCC::Equal, fx, fy)
+                }
+                _ => b.ins().icmp(IntCC::Equal, x, y),
+            };
             (*dest, b.ins().uextend(types::I64, eq))
         }
         Op::Unary { dest, op, value } => {
             let x = read(b, *value);
-            let v = match op {
-                Unary::Not => b.ins().bxor_imm(x, 1),
-                Unary::BitNot => b.ins().bnot(x),
-                Unary::Neg => {
+            let v = match (op, &f.kinds[value.0]) {
+                (Unary::Not, _) => b.ins().bxor_imm(x, 1),
+                (Unary::BitNot, ValueShape::Narrow(kind)) if !kind.signed() => {
+                    let inv = b.ins().bnot(x);
+                    let mask = (1i64 << kind.bits()) - 1;
+                    b.ins().band_imm(inv, mask)
+                }
+                (Unary::BitNot, _) => b.ins().bnot(x),
+                (Unary::Neg, ValueShape::Float(kind)) => {
+                    let fx = unpack_float(b, x, *kind);
+                    let neg = b.ins().fneg(fx);
+                    pack_float(b, neg, *kind)
+                }
+                (Unary::Neg, ValueShape::Narrow(kind)) => {
+                    let min_val = -(1i64 << (kind.bits() - 1));
+                    let min = b.ins().icmp_imm(IntCC::Equal, x, min_val);
+                    let ok = b.create_block();
+                    let err = arith_target(b);
+                    let code = b.ins().iconst(types::I8, 0);
+                    b.ins().brif(min, err, &[code], ok, &[]);
+                    b.switch_to_block(ok);
+                    b.ins().ineg(x)
+                }
+                (Unary::Neg, _) => {
                     let min = b.ins().icmp_imm(IntCC::Equal, x, i64::MIN);
                     let ok = b.create_block();
-                    let err = fault_target(b);
+                    let err = arith_target(b);
                     let code = b.ins().iconst(types::I8, 0);
                     b.ins().brif(min, err, &[code], ok, &[]);
                     b.switch_to_block(ok);
@@ -405,29 +1073,221 @@ fn emit_word_op(
         } => {
             let x = read(b, *left);
             let y = read(b, *right);
-            let signed = matches!(f.kinds[left.0], ValueShape::I64);
-            let rhs_const = const_rhs(*right);
-            let target = if binary_can_fault(*op, signed, rhs_const) {
-                fault_target(b)
-            } else {
-                dummy_fault
-            };
-            let v = crate::cranelift_jit::lower_int_binary(
-                b,
-                *op,
-                signed,
-                x,
-                y,
-                rhs_const,
-                target,
-            )?;
-
-            let v = if b.func.dfg.value_type(v) == types::I64 {
-                v
-            } else {
-                b.ins().uextend(types::I64, v)
+            let shape = &f.kinds[left.0];
+            let v = match shape {
+                ValueShape::Float(kind) => {
+                    let fx = unpack_float(b, x, *kind);
+                    let fy = unpack_float(b, y, *kind);
+                    match op {
+                        Binary::Add => {
+                            let r = b.ins().fadd(fx, fy);
+                            pack_float(b, r, *kind)
+                        }
+                        Binary::Subtract => {
+                            let r = b.ins().fsub(fx, fy);
+                            pack_float(b, r, *kind)
+                        }
+                        Binary::Multiply => {
+                            let r = b.ins().fmul(fx, fy);
+                            pack_float(b, r, *kind)
+                        }
+                        Binary::Divide => {
+                            let r = b.ins().fdiv(fx, fy);
+                            pack_float(b, r, *kind)
+                        }
+                        Binary::Remainder => {
+                            let (sig, func_ptr) = match kind {
+                                FloatKind::F32 => (
+                                    ctx.frem_f32_sig,
+                                    scalar_frem_f32 as *const () as usize as i64,
+                                ),
+                                FloatKind::F64 => (
+                                    ctx.frem_f64_sig,
+                                    scalar_frem_f64 as *const () as usize as i64,
+                                ),
+                            };
+                            let callee = b.ins().iconst(ctx.ptr, func_ptr);
+                            let call = b.ins().call_indirect(sig, callee, &[fx, fy]);
+                            let r = b.inst_results(call)[0];
+                            pack_float(b, r, *kind)
+                        }
+                        Binary::Less => {
+                            let c = b.ins().fcmp(FloatCC::LessThan, fx, fy);
+                            b.ins().uextend(types::I64, c)
+                        }
+                        Binary::LessEqual => {
+                            let c = b.ins().fcmp(FloatCC::LessThanOrEqual, fx, fy);
+                            b.ins().uextend(types::I64, c)
+                        }
+                        Binary::Greater => {
+                            let c = b.ins().fcmp(FloatCC::GreaterThan, fx, fy);
+                            b.ins().uextend(types::I64, c)
+                        }
+                        Binary::GreaterEqual => {
+                            let c = b.ins().fcmp(FloatCC::GreaterThanOrEqual, fx, fy);
+                            b.ins().uextend(types::I64, c)
+                        }
+                        Binary::NotEqual => {
+                            let c = b.ins().fcmp(FloatCC::NotEqual, fx, fy);
+                            b.ins().uextend(types::I64, c)
+                        }
+                        Binary::Bits(_) => return Err("bitwise op on float".into()),
+                    }
+                }
+                ValueShape::Bool => {
+                    let ne = b.ins().icmp(IntCC::NotEqual, x, y);
+                    b.ins().uextend(types::I64, ne)
+                }
+                ValueShape::Char => {
+                    let cc = match op {
+                        Binary::Less => IntCC::UnsignedLessThan,
+                        Binary::LessEqual => IntCC::UnsignedLessThanOrEqual,
+                        Binary::Greater => IntCC::UnsignedGreaterThan,
+                        Binary::GreaterEqual => IntCC::UnsignedGreaterThanOrEqual,
+                        Binary::NotEqual => IntCC::NotEqual,
+                        _ => return Err(format!("unsupported char binary op {op:?}")),
+                    };
+                    let c = b.ins().icmp(cc, x, y);
+                    b.ins().uextend(types::I64, c)
+                }
+                ValueShape::Narrow(kind) => {
+                    let target = if binary_can_fault(*op, shape, None) {
+                        arith_target(b)
+                    } else {
+                        dummy_fault
+                    };
+                    let res = crate::cranelift_jit::lower_narrow_binary(b, *op, *kind, x, y, target)?;
+                    if b.func.dfg.value_type(res) == types::I64 {
+                        res
+                    } else {
+                        b.ins().uextend(types::I64, res)
+                    }
+                }
+                _ => {
+                    let signed = matches!(shape, ValueShape::I64);
+                    let rhs_const = const_rhs(*right);
+                    let target = if binary_can_fault(*op, shape, rhs_const) {
+                        arith_target(b)
+                    } else {
+                        dummy_fault
+                    };
+                    let res = crate::cranelift_jit::lower_int_binary(
+                        b,
+                        *op,
+                        signed,
+                        x,
+                        y,
+                        rhs_const,
+                        target,
+                    )?;
+                    if b.func.dfg.value_type(res) == types::I64 {
+                        res
+                    } else {
+                        b.ins().uextend(types::I64, res)
+                    }
+                }
             };
             (*dest, v)
+        }
+        Op::Test { dest, source, variant } | Op::Extract { dest, source, variant }
+            if aggregate::sum_view(&f.kinds[source.0]).is_some() => {
+            #[cfg(test)]
+            count_hit(b, ctx, record_read);
+            let offset = view_index() * size_of::<ReadView>();
+            let tag = at(b, ctx.views, types::I64, offset + std::mem::offset_of!(WordSum, tag));
+            let matches = b.ins().icmp_imm(IntCC::Equal, tag, aggregate::tag(*variant));
+            let bits = if matches!(op, Op::Test { .. }) {
+                b.ins().uextend(types::I64, matches)
+            } else {
+                let ok = b.create_block();
+                let retry = b.create_block();
+                b.ins().brif(matches, ok, &[], retry, &[]);
+                b.switch_to_block(ok);
+                fault = Some(OpFault::SideExit(retry));
+                at(b, ctx.views, types::I64, offset + std::mem::offset_of!(WordSum, bits))
+            };
+            (*dest, bits)
+        }
+        Op::Len { dest, source } if ctx.live_reads[dest.0] => {
+            let slot = b.ins().iadd_imm(ctx.words, (source.0 * size_of::<Option<Value>>()) as i64);
+            let func = b.ins().iconst(ctx.ptr, lookup::current_len as *const () as usize as i64);
+            let call = b.ins().call_indirect(ctx.map_len_sig, func, &[slot]);
+            let len = b.inst_results(call)[0];
+            let missing = b.ins().icmp_imm(IntCC::Equal, len, -1);
+            let failed = b.create_block();
+            let ok = b.create_block();
+            b.ins().brif(missing, failed, &[], ok, &[]);
+            b.switch_to_block(ok);
+            fault = Some(OpFault::SideExit(failed));
+            (*dest, len)
+        }
+        Op::Len { dest, .. } | Op::Capacity { dest, .. } | Op::Test { dest, .. } | Op::Extract { dest, .. } => {
+            #[cfg(test)]
+            if !matches!(op, Op::Len { .. }) { count_hit(b, ctx, record_read); }
+            let vi = view_index();
+            let off = (vi * std::mem::size_of::<ReadView>() + std::mem::offset_of!(BufferView, len)) as i32;
+            let len = b.ins().load(types::I64, MemFlags::trusted(), ctx.views, off);
+            (*dest, len)
+        }
+        Op::Index { dest, source, index } if ctx.live_reads[dest.0] => {
+            let index = read(b, *index);
+            let (bits, failed) = transfer::read_index(b, ctx, *source, index, Payload::from_shape(&f.kinds[dest.0]).unwrap());
+            fault = Some(OpFault::SideExit(failed));
+            (*dest, bits)
+        }
+        Op::Index { dest, source, index } => {
+            let vi = view_index();
+            let base_off = (vi * std::mem::size_of::<ReadView>()) as i32;
+            let data_ptr = b.ins().load(
+                ctx.ptr,
+                MemFlags::trusted(),
+                ctx.views,
+                base_off + std::mem::offset_of!(BufferView, ptr) as i32,
+            );
+            let len = b.ins().load(
+                types::I64,
+                MemFlags::trusted(),
+                ctx.views,
+                base_off + std::mem::offset_of!(BufferView, len) as i32,
+            );
+            let idx = read(b, *index);
+            // Unsigned comparison catches both negative i64 indices and idx >= len.
+            let oob = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
+            let side_exit = b.create_block();
+            let in_bounds = b.create_block();
+            b.ins().brif(oob, side_exit, &[], in_bounds, &[]);
+            b.switch_to_block(in_bounds);
+            fault = Some(OpFault::SideExit(side_exit));
+            #[cfg(test)]
+            count_hit(b, ctx, test_record_index_hit);
+            let val = match &f.kinds[source.0] {
+                ValueShape::Binary => {
+                    let elem_ptr = b.ins().iadd(data_ptr, idx);
+                    let byte = b.ins().load(types::I8, MemFlags::trusted(), elem_ptr, 0);
+                    b.ins().uextend(types::I64, byte)
+                }
+                _ => {
+                    let payload = Payload::from_shape(&f.kinds[dest.0]).expect("verified scalar element");
+                    let stride = b.ins().imul_imm(idx, std::mem::size_of::<Value>() as i64);
+                    let elem_ptr = b.ins().iadd(data_ptr, stride);
+                    payload.load(b, elem_ptr, payload.value_offset() as i32)
+                }
+            };
+            (*dest, val)
+        }
+        Op::Field { dest, index, source } => {
+            let vi = ctx.specs.iter().position(|s| s.reg == *source && matches!(s.kind, ViewKind::RecordTarget(_) | ViewKind::FlatRecord { .. } | ViewKind::RecordFields)).expect("record view");
+            let base_off = (vi * std::mem::size_of::<ReadView>()) as i32;
+            let data_ptr = b.ins().load(
+                ctx.ptr,
+                MemFlags::trusted(),
+                ctx.views,
+                base_off + std::mem::offset_of!(BufferView, ptr) as i32,
+            );
+            let payload = Payload::from_shape(&f.kinds[dest.0]).expect("verified scalar field");
+            let byte_off = (*index * std::mem::size_of::<Value>() + payload.value_offset()) as i32;
+            let val = payload.load(b, data_ptr, byte_off);
+            (*dest, val)
         }
         _ => unreachable!(),
     };
@@ -436,6 +1296,7 @@ fn emit_word_op(
 
 fn emit_phis(
     b: &mut FunctionBuilder,
+    f: &Function,
     phis: &[Op],
     predecessor: Variable,
     words: V,
@@ -447,6 +1308,9 @@ fn emit_phis(
     let prev = b.use_var(predecessor);
     let mut staged = Vec::with_capacity(phis.len());
     for op in phis {
+        if !is_scalar_phi(f, op) {
+            continue;
+        }
         let Op::Phi { dest, sources } = op else { unreachable!() };
         let Some((_, first)) = sources.first() else {
             return Err("empty verified Phi".into());
@@ -482,16 +1346,101 @@ fn available(b: &mut FunctionBuilder, present: &[V], group: usize, mask: u64) ->
 }
 
 impl Plan {
-    pub(super) fn prepare(f: &Function, reductions: &[u64]) -> Option<Self> {
+    pub(super) fn prepare(f: &Function, reductions: &[u64], helpers: Option<&HashMap<String, Arc<Function>>>, vectors: Option<&ucellc_mir::vector_liveness::VectorPlan>) -> Option<Self> {
         if f.blocks.len() > 128 || f.blocks.iter().map(|b| b.operations.len()).sum::<usize>() > 1024
         {
+            if crate::jit_fuel::diag_enabled() {
+                let total_ops: usize = f.blocks.iter().map(|b| b.operations.len()).sum();
+                eprintln!(
+                    "[ucell-jit-diag] scalar-kernel skipped fn={}: size limit exceeded (blocks={}, ops={total_ops})",
+                    f.name,
+                    f.blocks.len()
+                );
+            }
             return None;
         }
+        let mut leaves = HashMap::new();
+        let mut updates = HashMap::new();
+        let mut built_capacities = vec![None; f.kinds.len()];
+        let mut row_widths = vec![None; f.kinds.len()];
+        let mut writes = vec![0u128; f.kinds.len()];
+        for (i, block) in f.blocks.iter().enumerate() {
+            for (n, op) in block.operations.iter().enumerate() {
+                if let Op::Record { dest, fields } = op {
+                    if record::flat_width(&f.kinds[dest.0]).is_some() {
+                        // Run the same collector once during planning. Its spare slots
+                        // are observable in the register cost and in the caller's fuel.
+                        built_capacities[dest.0] = Some(crate::resumable_values::record_fields(fields, |_| Ok(Value::U64(0))).unwrap().capacity());
+                    }
+                }
+                if let (Op::Index { dest, .. }, Some(width)) = (op, record::width(f, op)) { row_widths[dest.0] = Some(width); }
+                if let Op::Call { name, .. } = op {
+                    if !leaves.contains_key(name) && !ucellc_mir::codecs::is_builtin(name)
+                        && !crate::cranelift_jit::is_host_call(name) && crate::nif::parse_nif_callee(name).is_none()
+                    {
+                        if let Some(body) = helpers.and_then(|table| table.get(name)) {
+                            if crate::cranelift_jit::inline_scalar_leaf(body) {
+                                leaves.insert(name.clone(), InlineLeaf::Scalar(body.clone()));
+                            } else if aggregate::supported(body) {
+                                leaves.insert(name.clone(), InlineLeaf::Aggregate(body.clone()));
+                            }
+                        }
+                    }
+                }
+                if let Some(update) = Update::prepare(f, vectors, i, n, op) {
+                    let reg = update.transfer.source;
+                    if update.transfer.writes_map() || matches!(&f.kinds[reg.0], ValueShape::Vector(inner) | ValueShape::Array(inner, _) | ValueShape::Slice(inner) if matches!(**inner, ValueShape::U64 | ValueShape::I64 | ValueShape::Bool)) {
+                        writes[reg.0] |= 1 << i;
+                        writes[update.transfer.dest.0] |= 1 << i;
+                    }
+                    updates.insert((i,n),update);
+                }
+            }
+        }
+        let live_reads = transfer::live_reads(f, &writes);
+        // Every Field on the same SSA record uses one base pointer. Constructors,
+        // row projection and inline consumers also require the full typed layout.
+        let mut full_records = vec![None; f.kinds.len()];
+        let mut field_reads = vec![Vec::new(); f.kinds.len()];
+        for op in f.blocks.iter().flat_map(|block| &block.operations) {
+            let reg = match op {
+                Op::Field { source, index, dest } => {
+                    if let Some(payload) = Payload::from_shape(&f.kinds[dest.0]) {
+                        let check = (*index, payload);
+                        if !field_reads[source.0].contains(&check) { field_reads[source.0].push(check); }
+                    }
+                    continue;
+                }
+                Op::Index { dest, .. } if row_widths[dest.0].is_some() => *dest,
+                Op::Record { dest, .. } if built_capacities[dest.0].is_some() => *dest,
+                Op::VecPush { value, .. } if record::flat_width(&f.kinds[value.0]).is_some() => *value,
+                Op::Call { name, args, .. } if matches!(leaves.get(name), Some(InlineLeaf::Aggregate(_)))
+                    && record::flat_width(&f.kinds[args[0].0]).is_some() => args[0],
+                _ => continue,
+            };
+            full_records[reg.0] = Some(record::view(&f.kinds[reg.0], reg, row_widths[reg.0].is_some(), built_capacities[reg.0]).kind);
+        }
+        let special = |i, n, op: &Op| match op {
+            Op::Call { name, .. } => leaves.contains_key(name),
+            Op::Record { dest, .. } => record::flat_width(&f.kinds[dest.0]).is_some(),
+            Op::MapGet { .. } => lookup::supported(f, op),
+            Op::Index { dest, .. } => row_widths[dest.0].is_some(),
+            _ => updates.contains_key(&(i,n)),
+        };
+        // Construction of nested aggregates and calls to non-inline helpers
+        // leave the window at the original instruction.
+        let managed = |op: &Op| match op {
+            Op::Record { dest, .. } => record::flat_width(&f.kinds[dest.0]).is_none() && crate::jit_fuel::fixed_instruction(f, op),
+            Op::Call { name, .. } => helpers.is_some_and(|table| table.contains_key(name)) && !leaves.contains_key(name),
+            _ => false,
+        };
+        let admitted = |i,n,op: &Op| managed(op) || special(i,n,op) || supported_op(f,op) || matches!(op, Op::Phi { dest, .. } if vectors.is_some() && is_view_container(&f.kinds[dest.0]));
         let mut back = false;
         let mut next_label = 0;
         let mut registers = Vec::new();
         let mut indices = vec![None; f.kinds.len()];
-        let blocks: Vec<_> = f
+        let mut views: Vec<ViewSpec> = Vec::new();
+        let mut blocks: Vec<_> = f
             .blocks
             .iter()
             .enumerate()
@@ -503,49 +1452,104 @@ impl Plan {
                     }
                     _ => return None,
                 };
-                if !block.operations.iter().all(pure) {
-                    return None;
-                }
+                if !block.operations.iter().enumerate().all(|(pc, op)| admitted(index,pc,op)) { return None; }
+                let managed_sites: Vec<_> = block.operations.iter().enumerate()
+                    .filter_map(|(pc, op)| managed(op).then_some(pc)).collect();
+                let precise = !managed_sites.is_empty() || block.operations.iter().enumerate().any(|(pc,op)|special(index,pc,op));
                 let used = || {
                     block
                         .operations
                         .iter()
-                        .flat_map(|op| defined_register_iter(op).chain(operand_iter(op)))
+                        .flat_map(|op| scalar_regs_of(f, op))
                         .chain(condition)
                 };
-                if !used().all(|reg| {
-                    matches!(
-                        f.kinds[reg.0],
-                        ValueShape::U64 | ValueShape::I64 | ValueShape::Bool
-                    )
-                }) {
+                if !used().all(|reg| Payload::from_shape(&f.kinds[reg.0]).is_some()) {
                     return None;
-                }
-                back |= backedge;
-                for reg in used() {
-                    indices[reg.0].get_or_insert_with(|| {
-                        let kind = match f.kinds[reg.0] {
-                            ValueShape::Bool => Payload::Bool,
-                            ValueShape::I64 => Payload::Signed,
-                            _ => Payload::Unsigned,
-                        };
-                        registers.push(Register { id: reg, kind, literal: None });
-                        registers.len() - 1
-                    });
                 }
                 let phis = block
                     .operations
                     .iter()
                     .take_while(|op| matches!(op, Op::Phi { .. }))
                     .count();
+                if !managed_sites.is_empty() && managed_sites.len() == block.operations.len() - phis {
+                    return None;
+                }
+                // For any invariant container Phi (`a_loop = Phi((pre, a0), (latch, a_loop))`),
+                // intersect the predecessors where `src == dest` (no-op self-edges).
+                let mut view_phi_preds: Option<Vec<usize>> = None;
+                for op in &block.operations[..phis] {
+                    if is_scalar_phi(f, op) {
+                        continue;
+                    }
+                    let Op::Phi { dest, sources } = op else { unreachable!() };
+                    let self_preds: Vec<usize> = sources
+                        .iter()
+                        .filter_map(|(pred, src)| (src == dest).then_some(pred.0))
+                        .collect();
+                    match &mut view_phi_preds {
+                        None => view_phi_preds = Some(self_preds),
+                        Some(existing) => existing.retain(|p| self_preds.contains(p)),
+                    }
+                }
+                if vectors.is_none() && view_phi_preds.as_ref().is_some_and(Vec::is_empty) {
+                    return None;
+                }
+                // Register any read-only container views used by Len / Index / Field.
+                let mut required_views = 0u64;
+                let original_len = views.len();
+                for op in &block.operations {
+                    if matches!(*op, Op::Index { dest, .. } | Op::Len { dest, .. } if live_reads[dest.0]) { continue; }
+                    let row = match *op {
+                        Op::Index { dest, .. } => Some(dest),
+                        Op::Field { source, .. } => Some(source),
+                        _ => None,
+                    };
+                    let target = row.and_then(|reg| Some(ViewSpec { reg, kind: ViewKind::RecordTarget(row_widths[reg.0]?) }));
+                    let extra_views = match op {
+                        Op::MapGet { dest, .. } => vec![ViewSpec { reg: *dest, kind: ViewKind::WordOption }],
+                        Op::Record { dest, .. } if !managed(op) => vec![record::view(&f.kinds[dest.0], *dest, false, built_capacities[dest.0])],
+                        Op::VecPush { value, .. } if record::flat_width(&f.kinds[value.0]).is_some() =>
+                            vec![record::view(&f.kinds[value.0], *value, row_widths[value.0].is_some(), built_capacities[value.0])],
+                        Op::Call { dest, name, args } if !managed(op) => match &leaves[name] {
+                            InlineLeaf::Aggregate(body) => aggregate::views(body, args[0], *dest, row_widths[args[0].0], built_capacities[args[0].0]),
+                            InlineLeaf::Scalar(_) => Vec::new(),
+                        },
+                        _ => Vec::new(),
+                    };
+                    for mut spec in ViewSpec::for_op(f, op).into_iter().chain(target).chain(extra_views) {
+                        if spec.kind == ViewKind::RecordFields {
+                            spec.kind = full_records[spec.reg.0].unwrap_or(ViewKind::RecordFields);
+                        }
+                        let vi = views.iter().position(|v| *v == spec).unwrap_or_else(|| {
+                            views.push(spec);
+                            views.len() - 1
+                        });
+                        if vi >= 64 { views.truncate(original_len); return None; }
+                        required_views |= 1u64 << vi;
+                    }
+                }
+                back |= backedge;
+                for reg in used() {
+                    indices[reg.0].get_or_insert_with(|| {
+                        let kind = Payload::from_shape(&f.kinds[reg.0]).unwrap();
+                        registers.push(Register { id: reg, kind, literal: None });
+                        registers.len() - 1
+                    });
+                }
                 let required = masks(
-                    block.operations.iter().flat_map(defined_register_iter)
-                        .chain(block.operations[phis..].iter().flat_map(operand_iter))
+                    block.operations.iter().flat_map(|op| {
+                        defined_register_iter(op)
+                            .filter(|r| Payload::from_shape(&f.kinds[r.0]).is_some())
+                    })
+                        .chain(block.operations[phis..].iter().flat_map(|op| scalar_regs_of(f, op)))
                         .chain(condition),
                     &indices,
                 );
                 let mut incoming = std::collections::BTreeMap::<usize, Vec<Reg>>::new();
                 for op in &block.operations[..phis] {
+                    if !is_scalar_phi(f, op) {
+                        continue;
+                    }
                     let Op::Phi { sources, .. } = op else { unreachable!() };
                     for (pred, source) in sources {
                         incoming.entry(pred.0).or_default().push(*source);
@@ -555,17 +1559,75 @@ impl Plan {
                     .map(|(pred, regs)| (pred, masks(regs.into_iter(), &indices))).collect();
                 let entry = next_label;
                 next_label += (block.operations.len() - phis + 2) as u32;
+                let dynamic_entry = block.operations[..phis].iter().any(|op| !crate::jit_fuel::fixed_instruction(f, op));
                 Some(LoopBlock {
+                    managed_sites,
                     required,
+                    required_views,
+                    reachable_views: required_views,
+                    entry_needs_credit: reductions[index] != 0 || dynamic_entry,
+                    entry_cost: crate::jit_fuel::Reduction { base: reductions[index], extra: if dynamic_entry { crate::jit_fuel::ExtraCost::Operands } else { crate::jit_fuel::ExtraCost::None } },
+                    precise: precise || dynamic_entry && reductions[index] == 0,
+                    view_phi_preds,
                     phi_inputs,
+                    moves: Vec::new(),
                     phis,
                     entry,
                 })
             })
             .collect();
+        let mut moved_by_write = vec![false; f.kinds.len()];
+        for update in updates.values() {
+            let transfer = &update.transfer;
+            if transfer.writes_map() || transfer.inserts() || transfer.pushes_record().is_some() {
+                moved_by_write[transfer.source.0] = true;
+                moved_by_write[transfer.dest.0] = true;
+            }
+        }
+        for (i, plan) in blocks.iter_mut().enumerate() {
+            if let Some(block) = plan {
+                if let Some(vectors) = vectors {
+                    block.moves = transfer::phi_moves(f, i, block, vectors, &views, &moved_by_write);
+                    block.precise |= !block.moves.is_empty();
+                }
+            }
+        }
+        // Compute reachable views per eligible block so entering a pure-scalar loop
+        // never validates views used only by an earlier, unreachable loop.
+        for start_idx in 0..blocks.len() {
+            if blocks[start_idx].is_none() {
+                continue;
+            }
+            let mut visited = vec![false; blocks.len()];
+            let mut stack = vec![start_idx];
+            visited[start_idx] = true;
+            let mut mask = 0u64;
+            while let Some(cur) = stack.pop() {
+                let Some(plan) = &blocks[cur] else { continue };
+                mask |= plan.required_views;
+                let succs = match f.blocks[cur].exit {
+                    Some(Exit::Jump(t)) => [Some(t.0), None],
+                    Some(Exit::Branch { yes, no, .. }) => [Some(yes.0), Some(no.0)],
+                    _ => [None, None],
+                };
+                for s in succs.into_iter().flatten() {
+                    if blocks[s].is_some() && !std::mem::replace(&mut visited[s], true) {
+                        stack.push(s);
+                    }
+                }
+            }
+            blocks[start_idx].as_mut().unwrap().reachable_views = mask;
+        }
         if !back || blocks.iter().all(Option::is_none) {
+            if crate::jit_fuel::diag_enabled() {
+                for reason in explain_skip(f, admitted) {
+                    eprintln!("[ucell-jit-diag] scalar-kernel skipped fn={}: {reason}", f.name);
+                }
+            }
             return None;
         }
+        updates.retain(|(i,_),_|blocks[*i].is_some());
+        for update in updates.values_mut() { update.transfer.plan_views(&views); }
         // Verified MIR gives every register a single definition. A validated
         // literal slot will keep the same bits throughout a native invocation.
         for op in f.blocks.iter().flat_map(|b| &b.operations) {
@@ -574,12 +1636,25 @@ impl Plan {
             }
         }
         let slots: Vec<_> = registers.iter().map(|r| r.kind.slot(r.id, r.literal)).collect::<Option<_>>()?;
+        let field_checks = views.iter().map(|spec| match spec.kind {
+            ViewKind::RecordTarget(_) | ViewKind::FlatRecord { .. } => {
+                let ValueShape::Struct { fields, .. } = &f.kinds[spec.reg.0] else { unreachable!() };
+                fields.iter().enumerate().map(|(i, (_, s))| (i, Payload::from_shape(s).unwrap())).collect()
+            }
+            ViewKind::RecordFields => std::mem::take(&mut field_reads[spec.reg.0]).into_boxed_slice(),
+            _ => Box::default(),
+        }).collect();
         Some(Self {
+            field_checks,
+            live_reads,
+            updates,
+            leaves,
             max_reduction: reductions.iter().max().copied(),
             blocks,
             registers,
             indices,
             slots,
+            views,
         })
     }
 
@@ -609,11 +1684,41 @@ impl Plan {
             AbiParam::new(types::I64),
         ]);
         policy_sig.returns.push(AbiParam::new(types::I32));
+        let mut frem_f32_sig_def = module.make_signature();
+        frem_f32_sig_def.params.extend([AbiParam::new(types::F32), AbiParam::new(types::F32)]);
+        frem_f32_sig_def.returns.push(AbiParam::new(types::F32));
+        let mut frem_f64_sig_def = module.make_signature();
+        frem_f64_sig_def.params.extend([AbiParam::new(types::F64), AbiParam::new(types::F64)]);
+        frem_f64_sig_def.returns.push(AbiParam::new(types::F64));
+        #[cfg(test)]
+        let index_hit_sig_def = module.make_signature();
+        let mut map_len_signature = module.make_signature();
+        map_len_signature.params.push(AbiParam::new(ptr));
+        map_len_signature.returns.push(AbiParam::new(types::I64));
+        let mut indexed_signature = module.make_signature();
+        let mut leaf_signature = module.make_signature();
+        leaf_signature.params.extend([ptr, types::I64].map(AbiParam::new));
+        leaf_signature.returns.push(AbiParam::new(types::I32));
+        indexed_signature.params.extend([ptr, types::I64].map(AbiParam::new));
+        indexed_signature.returns.push(AbiParam::new(ptr));
+        let mut record_signature = module.make_signature();
+        record_signature.params.extend([ptr, ptr, types::I64].map(AbiParam::new));
+        record_signature.returns.push(AbiParam::new(ptr));
+        let mut lookup_signature = module.make_signature();
+        lookup_signature.params.extend([ptr, types::I32, types::I64, types::I32, types::I32, types::I32, types::I64].map(AbiParam::new));
+        lookup_signature.returns.push(AbiParam::new(types::I64));
+        let mut transfer_signature = module.make_signature();
+        transfer_signature.params.extend([ptr, ptr, types::I32, types::I64].map(AbiParam::new));
+        transfer_signature.returns.push(AbiParam::new(types::I64));
         let mut ctx = module.make_context();
         ctx.func.signature = entry_sig;
         let mut bc = FunctionBuilderContext::new();
         let mut b = FunctionBuilder::new(&mut ctx.func, &mut bc);
         let sig = b.import_signature(policy_sig);
+        let frem_f32_sig = b.import_signature(frem_f32_sig_def);
+        let frem_f64_sig = b.import_signature(frem_f64_sig_def);
+        #[cfg(test)]
+        let index_hit_sig = b.import_signature(index_hit_sig_def);
         let entry = b.create_block();
         b.append_block_params_for_function_params(entry);
         b.switch_to_block(entry);
@@ -664,6 +1769,25 @@ impl Plan {
         b.declare_var(touched, types::I32);
         b.def_var(touched, zero);
         let words = at(&mut b, state, ptr, std::mem::offset_of!(Window, registers));
+        let views_ptr = at(&mut b, state, ptr, std::mem::offset_of!(Window, views));
+        let views_present = at(&mut b, state, types::I64, std::mem::offset_of!(Window, views_present));
+        let emit_ctx = EmitCtx {
+            ptr,
+            views: views_ptr,
+            specs: &self.views,
+            words,
+            live_reads: &self.live_reads,
+            map_len_sig: b.import_signature(map_len_signature),
+            indexed_sig: b.import_signature(indexed_signature),
+            record_sig: b.import_signature(record_signature),
+            leaf_sig: b.import_signature(leaf_signature),
+            transfer_sig: b.import_signature(transfer_signature),
+            lookup_sig: b.import_signature(lookup_signature),
+            frem_f32_sig,
+            frem_f64_sig,
+            #[cfg(test)]
+            index_hit_sig,
+        };
         let slot = |reg: Reg| slots[indices[reg.0].expect("verified word register")];
         let mask_base = at(&mut b, state, ptr, std::mem::offset_of!(Window, present));
         let present: Vec<_> = (0..registers.len().div_ceil(64))
@@ -720,12 +1844,38 @@ impl Plan {
             .map(|plan| plan.is_some().then(|| b.create_block()))
             .collect();
         let file = RegisterFile { base: words, slots: &slots, indices: &indices };
-        let batches = BatchEmitter { f, plans: &blocks, file, meter: &met, reductions, cancel };
+        let batches = BatchEmitter { f, plans: &blocks, file, meter: &met, reductions, cancel, emit_ctx };
         let precise = funded::emit(&mut b, &batches, &labels, &validated_blocks, predecessor, current, stable, bulk)?;
         for (i, (plan, block)) in blocks.iter().zip(&f.blocks).enumerate() {
             let Some(plan) = plan else { continue };
             b.switch_to_block(precise[i]);
             let validated = validated_blocks[i].unwrap();
+            if plan.entry_needs_credit && reductions[i] == 0 {
+                let q = b.use_var(quantum);
+                let credited = b.create_block();
+                b.ins().brif(q, credited, &[], stop, &[]);
+                b.switch_to_block(credited);
+            }
+            // Check container views and invariant view-Phi self-edges BEFORE the
+            // `all_initialized` scalar fast-path so no branch can bypass them.
+            if plan.required_views != 0 {
+                let have = b.ins().band_imm(views_present, plan.required_views as i64);
+                let ok = b.ins().icmp_imm(IntCC::Equal, have, plan.required_views as i64);
+                let enter = b.create_block();
+                b.ins().brif(ok, enter, &[], stop, &[]);
+                b.switch_to_block(enter);
+            }
+            if let Some(preds) = &plan.view_phi_preds {
+                let prev = b.use_var(predecessor);
+                let mut pred_ok = b.ins().iconst(types::I8, 0);
+                for pred in preds.iter().copied().chain(plan.moves.iter().map(|(p,_)| *p)) {
+                    let matches = b.ins().icmp_imm(IntCC::Equal, prev, pred as i64);
+                    pred_ok = b.ins().bor(pred_ok, matches);
+                }
+                let enter = b.create_block();
+                b.ins().brif(pred_ok, enter, &[], stop, &[]);
+                b.switch_to_block(enter);
+            }
             if !plan.phi_inputs.is_empty() {
                 let partial = b.create_block();
                 b.ins().brif(all_initialized, validated, &[], partial, &[]);
@@ -760,7 +1910,7 @@ impl Plan {
             // A fully funded, uninterrupted block can debit its reduction together.
             // Partial slices, deadlines, shared fuel and low fuel enter the exact
             // instruction labels below. Faults debit only the executed prefix.
-            if ops.len() <= 32 {
+            if !plan.precise && ops.len() <= 32 {
                 let q = b.use_var(quantum);
                 let q64 = b.ins().uextend(types::I64, q);
                 let rem = b.use_var(fuel);
@@ -773,14 +1923,28 @@ impl Plan {
                 let slow = b.create_block();
                 b.ins().brif(fast, batch, &[], slow, &[]);
                 b.switch_to_block(batch);
-                emit_phis(&mut b, &block.operations[..plan.phis], predecessor, words, &slot)?;
+                emit_phis(&mut b, f, &block.operations[..plan.phis], predecessor, words, &slot)?;
                 let cache = Cache::Local(vec![None; slots.len()]);
                 batches.emit(&mut b, i, cache, Charge::default(), None)?.debit(&mut b, &met);
                 b.ins().jump(branch, &[]);
                 b.switch_to_block(slow);
             }
+            let after_entry = b.create_block();
+            for (pred, transfer) in &plan.moves {
+                let prev = b.use_var(predecessor);
+                let matched = b.ins().icmp_imm(IntCC::Equal, prev, *pred as i64);
+                let take = b.create_block();
+                let next = b.create_block();
+                b.ins().brif(matched, take, &[], next, &[]);
+                b.switch_to_block(take);
+                transfer.emit(&mut b, &met, &emit_ctx, None);
+                b.ins().jump(after_entry, &[]);
+                b.switch_to_block(next);
+            }
             met.charge(&mut b, None, entry_work, 3, Some(checked));
-            emit_phis(&mut b, &block.operations[..plan.phis], predecessor, words, &slot)?;
+            b.ins().jump(after_entry, &[]);
+            b.switch_to_block(after_entry);
+            emit_phis(&mut b, f, &block.operations[..plan.phis], predecessor, words, &slot)?;
             for (n, op) in block.operations.iter().enumerate() {
                 if matches!(op, Op::Phi { .. }) {
                     continue;
@@ -788,18 +1952,70 @@ impl Plan {
                 let resume = resumes[i][n - plan.phis];
                 b.ins().jump(resume, &[]);
                 b.switch_to_block(resume);
+                let update = self.updates.get(&(i, n));
+                if let Some(update) = update.filter(|u| u.native(&self.views)) {
+                    update.transfer.emit(&mut b, &met, &emit_ctx, Some(n));
+                    continue;
+                }
+                if update.is_some() || plan.managed_sites.binary_search(&n).is_ok() {
+                    met.position(&mut b, Some(n));
+                    let ready = b.ins().iconst(types::I32, i64::from(READY));
+                    b.ins().jump(done, &[ready]);
+                    let next = b.create_block();
+                    b.switch_to_block(next);
+                    continue;
+                }
+                if let Op::Call { dest, name, args } = op {
+                    let extra = crate::jit_fuel::ExtraCost::for_operation(f, op, true);
+                    let bits = match &self.leaves[name] {
+                        InlineLeaf::Aggregate(body) => aggregate::emit(
+                            &mut b, body, args[0], *dest, extra, &met, &emit_ctx, cancel, bulk, n,
+                        )?,
+                        InlineLeaf::Scalar(body) => Some(leaf::emit(
+                            &mut b, body, args, extra, &met, &emit_ctx, cancel, bulk, n, |b, r| word(b, words, slot(r)),
+                        )?),
+                    };
+                    if let Some(bits) = bits { store(&mut b, words, slot(*dest), bits); }
+                    continue;
+                }
+                if let Op::MapGet { source, key, dest } = op {
+                    let key = word(&mut b, words, slot(*key));
+                    lookup::emit(&mut b, &met, &emit_ctx, *source, key, *dest, n);
+                    continue;
+                }
+                if let Op::Record { dest, fields } = op {
+                    met.charge(&mut b, Some(n), 0, 0, (n != 0 && n % 32 == 0).then_some(checked));
+                    record::construct(&mut b, &emit_ctx, &met, *dest, fields, &slot);
+                    continue;
+                }
                 let inputs = match op {
                     Op::Binary { .. } | Op::Equal { .. } => 2,
+                    Op::Test { source, .. } | Op::Extract { source, .. } if aggregate::word_result(&f.kinds[source.0]) => 2,
                     _ => 1,
                 };
+                if let Op::Test { source, .. } | Op::Extract { source, .. } = op {
+                    if aggregate::word_option(&f.kinds[source.0]) {
+                        let costs = at(&mut b, state, ptr, std::mem::offset_of!(Window, costs));
+                        let bytes = at(&mut b, costs, ptr, source.0 * size_of::<usize>());
+                        let old = at(&mut b, state, ptr, std::mem::offset_of!(Window, input_peak));
+                        let peak = b.ins().umax(old, bytes);
+                        set(&mut b, state, peak, std::mem::offset_of!(Window, input_peak));
+                    }
+                }
                 // Poll cancellation on entry, resume and at least every 32 ops.
                 let check = (n != 0 && n % 32 == 0).then_some(checked);
                 met.charge(&mut b, Some(n), 0, inputs as i64, check);
+                if let Some(width) = record::width(f, op) {
+                    let failed = record::emit(&mut b, op, width, &emit_ctx, |b, r| word(b, words, slot(r)));
+                    arithmetic_faults.push((OpFault::SideExit(failed), n));
+                    continue;
+                }
                 let (dest, value, fault) = emit_word_op(
                     &mut b,
                     f,
                     op,
                     stop,
+                    &emit_ctx,
                     |b, reg| word(b, words, slot(reg)),
                     |_| None,
                 )?;
@@ -833,10 +2049,14 @@ impl Plan {
                 _ => unreachable!(),
             }
             for (fault, n) in arithmetic_faults {
-                b.switch_to_block(fault);
-                b.set_cold_block(fault);
+                let (block, exit_code) = match fault {
+                    OpFault::Arithmetic(blk) => (blk, ARITHMETIC),
+                    OpFault::SideExit(blk) => (blk, READY),
+                };
+                b.switch_to_block(block);
+                b.set_cold_block(block);
                 met.position(&mut b, Some(n));
-                let code = b.ins().iconst(types::I32, i64::from(ARITHMETIC));
+                let code = b.ins().iconst(types::I32, i64::from(exit_code));
                 b.ins().jump(done, &[code]);
             }
         }
@@ -869,10 +2089,18 @@ impl Plan {
     pub(super) fn finish(self, module: &JITModule, id: FuncId) -> Kernel {
         let entry =
             unsafe { std::mem::transmute::<*const u8, Entry>(module.get_finalized_function(id)) };
+        let mut masks = vec![0u64; self.indices.len()];
+        for (i, spec) in self.views.iter().enumerate() { masks[spec.reg.0] |= 1 << i; }
+        let row_targets = self.views.iter().enumerate().filter(|(_, v)| matches!(v.kind, ViewKind::RecordTarget(_))).fold(0, |mask, (i, _)| mask | (1 << i));
         Kernel {
+            field_checks: self.field_checks,
+            row_targets,
+            updates: self.updates,
+            masks: masks.into(),
             max_reduction: self.max_reduction,
             blocks: self.blocks,
             registers: self.registers.into(),
+            views: self.views.into(),
             entry,
         }
     }
@@ -883,21 +2111,33 @@ impl Kernel {
         frame: &mut FrameMachine,
         options: &Options,
         ancestor: usize,
+        parent_depth: usize,
         q: &mut u32,
         remaining: &mut u64,
         stats: &mut Stats,
     ) -> Result<(), Error> {
+        while self.run_window(frame, options, ancestor, parent_depth, q, remaining, stats)? {}
+        Ok(())
+    }
+
+    fn run_window(
+        &self,
+        frame: &mut FrameMachine,
+        options: &Options,
+        ancestor: usize,
+        parent_depth: usize,
+        q: &mut u32,
+        remaining: &mut u64,
+        stats: &mut Stats,
+    ) -> Result<bool, Error> {
         let m = &mut frame.machine;
-        let start = m.cursor;
-        let Some(plan) = &self.blocks[start.block] else {
-            return Ok(());
-        };
-        if *q == 0 {
-            return Ok(());
+        let Some(start) = &self.blocks[m.cursor.block] else { return Ok(false) };
+        if !start.accepts_cursor(m.cursor, *q) || (m.cursor.entered && start.managed_sites.binary_search(&m.cursor.next_op).is_ok()) {
+            return Ok(false);
         }
         let live = m.live_register_bytes()?;
         if live < 2 * std::mem::size_of::<Value>() {
-            return Ok(());
+            return Ok(false);
         }
         let memory = m
             .managed_memory_bytes()?
@@ -905,79 +2145,206 @@ impl Kernel {
             .and_then(|base| base.checked_add(live.checked_mul(4)?))
             .ok_or(Error::MemoryExceeded)?;
         if memory > options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES) {
-            return Ok(());
+            return Ok(false);
         }
-        let step_cost = 1 + live as u64 / 64;
         let external =
             options.cancel.is_some() || options.deadline.is_some() || options.shared.is_some();
         let max_cost = self.max_reduction.unwrap_or(1);
         let low_fuel = *remaining < u64::from(*q).saturating_add(max_cost);
-        // The validity bits guard native accesses to real enum payloads. Only
-        // initialized slots of the exact expected variant may be read or written.
         if frame.validated.as_ref().is_none_or(|checked| !Arc::ptr_eq(&checked.layout, &self.registers)) {
-            let Some((present, literals_match)) = ValidSlots::check(&self.registers, &m.registers) else { return Ok(()) };
-            frame.validated = Some(Validated { layout: self.registers.clone(), present, literals_match });
+            let Some((present, literals_match)) = ValidSlots::check(&self.registers, &m.registers) else { return Ok(false) };
+            frame.validated = Some(Validated {
+                layout: self.registers.clone(),
+                present,
+                literals_match,
+            });
+        }
+        let depth = parent_depth + m.call_depth();
+        let base = memory - 4 * live;
+        let leaf_room = if depth < options.max_depth.min(crate::call_stack::MAX_CALL_DEPTH) {
+            options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES) - base
+        } else { 0 };
+        let budget = m.memory.as_mut().expect("metered frame");
+        let costs = budget.costs.as_mut_ptr();
+        let cache = &mut budget.views;
+        if cache.as_ref().is_none_or(|vc| !Arc::ptr_eq(&vc.layout, &self.views)) {
+            *cache = Some(ViewCache {
+                layout: self.views.clone(), masks: self.masks.clone(),
+                views_checked: 0, views_present: 0, sequence_proofs: Vec::new(),
+            });
         }
         let checked = frame.validated.as_ref().unwrap();
         let present = checked.present.as_slice();
-        if plan.required.iter().any(|&(group, mask)| present[group] & mask != mask) {
-            return Ok(());
-        }
-        // Both pointers remain valid through the generated call. Read the flag
-        // with a Cranelift atomic load, matching the host's cancellation polls.
+        let view_cache = cache.as_mut().unwrap();
+        #[cfg(test)] test_counters::MAX_VIEWS.set(test_counters::MAX_VIEWS.get().max(self.views.len()));
+        // Only active slots can be read by a block or materialized on exit.
+        // Populate those slots without clearing the whole array on each slice.
+        let mut views_inline = [std::mem::MaybeUninit::<ReadView>::uninit(); 8];
+        let mut views_heap = Vec::new();
         static NEVER_CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let mut window = Window {
-            cancel: options.cancel.as_deref().unwrap_or(&NEVER_CANCELLED).as_ptr(),
-            registers: m.registers.as_mut_ptr(),
-            present: present.as_ptr(),
-            remaining: *remaining,
-            quantum: *q,
-            block: start.block as u32,
-            next_op: 0,
-            prev: start.predecessor.map_or(u32::MAX, |i| i as u32),
-            entered: 0,
-            touched: 0,
-            checked: u32::from(external || low_fuel),
-            bulk: u8::from(options.shared.is_none() && options.deadline.is_none()),
-            stable: u8::from(checked.literals_match),
-            boundary_work: step_cost,
-            options,
-            error: None,
-        };
-        let label = if start.entered {
-            plan.entry + 1 + (start.next_op - plan.phis) as u32
-        } else {
-            plan.entry
-        };
-        // The exclusive register file stays allocated across the call. Each
-        // load/store is guarded by the live variant bits for its block/edge.
-        // Partial resumes were checked above and only scalar payloads change.
-        let result = unsafe { (self.entry)(&mut window, label) };
-        if window.touched != 0 {
-            let input = if window.touched == 3 {
-                live
-            } else {
-                window.touched as usize * std::mem::size_of::<Value>()
+        loop {
+            let start = m.cursor;
+            let Some(plan) = &self.blocks[start.block] else {
+                return Ok(false);
             };
-            stats.peak_memory_bytes = stats.peak_memory_bytes.max(memory - 4 * (live - input));
-        }
-        let used = *remaining - window.remaining;
-        stats.fuel_used += used;
-        stats.steps += used;
-        *remaining = window.remaining;
-        *q = window.quantum;
-        m.cursor = Cursor {
-            block: window.block as usize,
-            next_op: window.next_op as usize,
-            entered: window.entered != 0,
-            predecessor: Some(window.prev as usize).filter(|_| window.prev != u32::MAX),
-        };
-        match result {
-            READY => Ok(()),
-            ARITHMETIC => Err(Error::Machine(Fault::Arithmetic)),
-            _ => Err(window
-                .error
-                .unwrap_or(Error::Plan("invalid scalar native exit".into()))),
+            if plan.required.iter().any(|&(group, mask)| present[group] & mask != mask) {
+                return Ok(false);
+            }
+            // Lazily validate ONLY views actually required by `start.block`, so
+            // untaken branches never scan containers they do not read.
+            let need_views = plan.required_views & !view_cache.views_checked;
+            if need_views != 0 {
+                let Some(newly_present) = validate_views_mask(view_cache, &self.field_checks, &m.registers, need_views) else {
+                    return Ok(false);
+                };
+                view_cache.views_checked |= need_views;
+                view_cache.views_present |= newly_present;
+            }
+            if view_cache.views_present & plan.required_views != plan.required_views {
+                return Ok(false);
+            }
+            let active_views = plan.reachable_views & view_cache.views_present;
+            let views_ptr = if active_views == 0 {
+                std::ptr::null_mut()
+            } else if self.views.len() <= views_inline.len() {
+                let mut bits = active_views;
+                while bits != 0 {
+                    let idx = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    views_inline[idx].write(read_view(&self.views[idx], &mut m.registers));
+                }
+                views_inline.as_mut_ptr().cast::<ReadView>()
+            } else {
+                #[cfg(test)] if views_heap.capacity() == 0 { test_counters::VIEW_ALLOCS.set(test_counters::VIEW_ALLOCS.get()+1); }
+                views_heap.resize(self.views.len(), ReadView::EMPTY);
+                let mut bits = active_views;
+                while bits != 0 {
+                    let idx = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    views_heap[idx] = read_view(&self.views[idx], &mut m.registers);
+                }
+                views_heap.as_mut_ptr()
+            };
+            let all_reachable_views =
+                (view_cache.views_present & plan.reachable_views) == plan.reachable_views;
+            let mut window = Window {
+                cancel: options.cancel.as_deref().unwrap_or(&NEVER_CANCELLED).as_ptr(),
+                registers: m.registers.as_mut_ptr(),
+                sequence_proofs: &mut view_cache.sequence_proofs,
+                present: present.as_ptr(),
+                views: views_ptr,
+                views_present: active_views,
+                remaining: *remaining,
+                quantum: *q,
+                block: start.block as u32,
+                next_op: 0,
+                prev: start.predecessor.map_or(u32::MAX, |i| i as u32),
+                entered: 0,
+                touched: 0,
+                checked: u32::from(external || low_fuel),
+                bulk: u8::from(options.shared.is_none() && options.deadline.is_none()),
+                stable: u8::from(checked.literals_match && all_reachable_views),
+                base_bytes: base,
+                past_peak: 0,
+                had_leaf: false,
+                invalidated_views: 0,
+                costs,
+                live_bytes: live,
+                slots: m.registers.len(),
+                input_peak: 0,
+                leaf_room: leaf_room as u64,
+                dirty_sums: 0,
+                leaf_peak: 0,
+                options,
+                error: None,
+            };
+            let label = if start.entered {
+                plan.entry + 1 + (start.next_op - plan.phis) as u32
+            } else {
+                plan.entry
+            };
+            let result = unsafe { (self.entry)(&mut window, label) };
+            // A projected row aliases its source only inside this native window.
+            // Materialize the final row before any observable continuation or fault.
+            let mut rows = active_views & self.row_targets;
+            while rows != 0 {
+                let i = rows.trailing_zeros() as usize;
+                rows &= rows - 1;
+                let Some(Value::Record(fields)) = &mut m.registers[self.views[i].reg.0] else { unreachable!() };
+                let src = unsafe { (*views_ptr.add(i)).buffer.ptr.cast::<Value>() };
+                if src != fields.as_ptr() {
+                    // row_fields verified the complete scalar representation and width.
+                    unsafe { std::ptr::copy_nonoverlapping(src, fields.as_mut_ptr(), fields.len()) };
+                }
+            }
+            let mut dirty = window.dirty_sums;
+            while dirty != 0 {
+                let i = dirty.trailing_zeros() as usize;
+                dirty &= dirty - 1;
+                let result = unsafe { (*views_ptr.add(i)).sum };
+                let slot = &mut m.registers[self.views[i].reg.0];
+                if self.views[i].kind == ViewKind::WordOption {
+                    #[cfg(test)]
+                    test_counters::OPTION_WRITES.set(test_counters::OPTION_WRITES.get()+1);
+                    match (result.tag, slot.as_mut()) {
+                        (0, _) => *slot = Some(Value::None),
+                        (_, Some(Value::Some(inner))) => **inner = Value::U64(result.bits),
+                        _ => *slot = Some(Value::Some(Box::new(Value::U64(result.bits)))),
+                    }
+                    continue;
+                }
+                #[cfg(test)]
+                test_counters::RESULT_WRITEBACKS.set(test_counters::RESULT_WRITEBACKS.get() + 1);
+                let Some(Value::Ok(mut payload) | Value::Err(mut payload)) = slot.take() else { unreachable!() };
+                *payload = Value::U64(result.bits);
+                *slot = Some(if result.tag == 0 { Value::Ok(payload) } else { Value::Err(payload) });
+            }
+            window.finish_epoch();
+            stats.peak_memory_bytes = stats.peak_memory_bytes.max(window.past_peak);
+            if window.had_leaf { stats.max_depth = stats.max_depth.max(depth + 1); }
+            budget.live = window.live_bytes;
+            view_cache.views_checked &= !window.invalidated_views;
+            view_cache.views_present &= !window.invalidated_views;
+            let used = *remaining - window.remaining;
+            stats.fuel_used += used;
+            stats.steps += used;
+            *remaining = window.remaining;
+            *q = window.quantum;
+            m.cursor = Cursor {
+                block: window.block as usize,
+                next_op: window.next_op as usize,
+                entered: window.entered != 0,
+                predecessor: Some(window.prev as usize).filter(|_| window.prev != u32::MAX),
+            };
+            match result {
+                READY => {
+                    // If we paused solely because the next block needs a view
+                    // that hasn't been lazily validated yet, validate it and
+                    // continue directly inside the scalar kernel.
+                    if !m.cursor.entered {
+                        if let Some(next_plan) = &self.blocks[m.cursor.block] {
+                            if (next_plan.required_views & !view_cache.views_checked) != 0 && next_plan.accepts_cursor(m.cursor, *q) {
+                                if window.live_bytes != live { return Ok(true); }
+                                continue;
+                            }
+                        }
+                    }
+                    return Ok(false);
+                }
+                REBASE => {
+                    #[cfg(test)] test_counters::REBASES.set(test_counters::REBASES.get()+1);
+                    let update = &self.updates[&(m.cursor.block, m.cursor.next_op - 1)];
+                    view_cache.invalidate(update.transfer.source);
+                    view_cache.invalidate(update.transfer.dest);
+                    return Ok(true);
+                }
+                ARITHMETIC => return Err(Error::Machine(Fault::Arithmetic)),
+                _ => {
+                    return Err(window
+                        .error
+                        .unwrap_or(Error::Plan("invalid scalar native exit".into())));
+                }
+            }
         }
     }
 }

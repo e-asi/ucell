@@ -122,6 +122,7 @@ pub(super) struct BatchEmitter<'a> {
     pub(super) meter: &'a Meter,
     pub(super) reductions: &'a [u64],
     pub(super) cancel: V,
+    pub(super) emit_ctx: EmitCtx<'a>,
 }
 impl BatchEmitter<'_> {
     pub(super) fn emit(
@@ -148,6 +149,7 @@ impl BatchEmitter<'_> {
                 self.f,
                 op,
                 met.done,
+                &self.emit_ctx,
                 |b, reg| self.file.read(b, reg, &cache),
                 |reg| self.file.const_rhs(reg, &cache),
             )?;
@@ -162,8 +164,12 @@ impl BatchEmitter<'_> {
             let cont = b.create_block();
             b.ins().jump(cont, &[]);
             for (fault, i, prefix) in faults {
-                b.switch_to_block(fault);
-                b.set_cold_block(fault);
+                let (block, exit_code) = match fault {
+                    OpFault::Arithmetic(blk) => (blk, ARITHMETIC),
+                    OpFault::SideExit(blk) => (blk, READY),
+                };
+                b.switch_to_block(block);
+                b.set_cold_block(block);
                 if let Some((slice_fuel, granted)) = single_fuel {
                     prefix.debit_single(b, slice_fuel);
                     sync_slice_fuel(b, met, slice_fuel, granted);
@@ -171,7 +177,7 @@ impl BatchEmitter<'_> {
                     prefix.debit(b, met);
                 }
                 met.position(b, Some(phis + i));
-                let code = b.ins().iconst(types::I32, i64::from(ARITHMETIC));
+                let code = b.ins().iconst(types::I32, i64::from(exit_code));
                 b.ins().jump(met.done, &[code]);
             }
             b.switch_to_block(cont);

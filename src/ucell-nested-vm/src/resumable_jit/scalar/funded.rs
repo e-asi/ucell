@@ -63,7 +63,7 @@ impl Region {
             position[i] != usize::MAX
                 && plans[i]
                     .as_ref()
-                    .is_some_and(|p| f.blocks[i].operations.len() - p.phis <= 32)
+                    .is_some_and(|p| !p.precise && f.blocks[i].operations.len() - p.phis <= 32)
         };
         let mut header = vec![false; plans.len()];
         for &i in order.iter().filter(|&&i| eligible(i)) {
@@ -169,12 +169,16 @@ pub(super) fn emit(
     };
     let hot: Vec<_> = plans
         .iter()
+        .enumerate()
         .zip(&active)
-        .map(|(plan, &enabled)| {
+        .map(|((i, plan), &enabled)| {
             enabled.then(|| {
                 let entry = b.create_block();
-                for _ in 0..plan.as_ref().unwrap().phis {
-                    b.append_block_param(entry, types::I64);
+                let count = plan.as_ref().unwrap().phis;
+                for op in &f.blocks[i].operations[..count] {
+                    if is_scalar_phi(f, op) {
+                        b.append_block_param(entry, types::I64);
+                    }
                 }
                 entry
             })
@@ -186,7 +190,16 @@ pub(super) fn emit(
     for i in (0..plans.len()).filter(|&i| header[i]) {
         precise[i] = b.create_block();
         b.switch_to_block(labels[i]);
-        let funded = b.ins().band(stable, bulk);
+        let mut funded = b.ins().band(stable, bulk);
+        if let Some(preds) = &plans[i].as_ref().unwrap().view_phi_preds {
+            let p = b.use_var(prev);
+            let mut pred_ok = b.ins().iconst(types::I8, 0);
+            for &pred in preds {
+                let matches = b.ins().icmp_imm(IntCC::Equal, p, pred as i64);
+                pred_ok = b.ins().bor(pred_ok, matches);
+            }
+            funded = b.ins().band(funded, pred_ok);
+        }
         let q = b.use_var(met.quantum);
         let q64 = b.ins().uextend(types::I64, q);
         let rem = b.use_var(met.fuel);
@@ -217,6 +230,7 @@ pub(super) fn emit(
             let count = plans[i].as_ref().unwrap().phis;
             f.blocks[i].operations[..count]
                 .iter()
+                .filter(|op| is_scalar_phi(f, op))
                 .map(|op| {
                     let Op::Phi { sources, .. } = op else {
                         unreachable!()
@@ -281,7 +295,12 @@ pub(super) fn emit(
             b.ins().jump(exit_target, &[]);
             b.switch_to_block(run);
         }
-        for (op, value) in block.operations.iter().zip(phis) {
+        let phi_count = plans[i].as_ref().unwrap().phis;
+        for (op, value) in block.operations[..phi_count]
+            .iter()
+            .filter(|op| is_scalar_phi(f, op))
+            .zip(phis)
+        {
             let Op::Phi { dest, .. } = op else {
                 unreachable!()
             };
@@ -291,8 +310,13 @@ pub(super) fn emit(
         let pred = b.ins().iconst(types::I32, i as i64);
         b.def_var(prev, pred);
         let edge = |b: &mut FunctionBuilder, j: usize| -> Result<_, String> {
-            Ok(if let Some(label) = hot[j] {
-                (label, phi_values(b, j, Some(i))?, true)
+            let allow_hot = hot[j].is_some()
+                && plans[j]
+                    .as_ref()
+                    .and_then(|p| p.view_phi_preds.as_ref())
+                    .is_none_or(|preds| preds.contains(&i));
+            Ok(if allow_hot {
+                (hot[j].unwrap(), phi_values(b, j, Some(i))?, true)
             } else {
                 (labels[j], Vec::new(), false)
             })
@@ -301,8 +325,9 @@ pub(super) fn emit(
             Exit::Jump(to) => {
                 let pos = b.ins().iconst(types::I32, to.0 as i64);
                 b.def_var(current, pos);
-                total.sub(carries[to.0]).debit_single(b, slice_fuel);
                 let (label, args, stays_hot) = edge(b, to.0)?;
+                let debit = if stays_hot { total.sub(carries[to.0]) } else { total };
+                debit.debit_single(b, slice_fuel);
                 if !stays_hot {
                     batch::sync_slice_fuel(b, met, slice_fuel, granted);
                 }
@@ -317,7 +342,7 @@ pub(super) fn emit(
                 let mut fixups = Vec::new();
                 let mut branch_edge = |b: &mut FunctionBuilder, j| -> Result<_, String> {
                     let (target, args, stays_hot) = edge(b, j)?;
-                    let pending = total.sub(carries[j]);
+                    let pending = if stays_hot { total.sub(carries[j]) } else { total };
                     if stays_hot && pending == Charge::default() {
                         return Ok((target, args));
                     }

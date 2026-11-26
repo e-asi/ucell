@@ -48,12 +48,13 @@ mod slots;
 mod stack;
 #[path = "cranelift_jit/lower.rs"]
 mod lower;
+pub(crate) use lower::inline_scalar_leaf;
 mod fuel_register;
 #[path = "cranelift_jit/map.rs"]
 mod map;
 #[path = "cranelift_jit/ops.rs"]
 mod ops;
-pub(crate) use ops::lower_int_binary;
+pub(crate) use ops::{lower_int_binary, lower_narrow_binary};
 mod phi;
 #[path = "cranelift_jit/text.rs"]
 mod text;
@@ -1152,6 +1153,53 @@ fn check_block(func: &Function, block: &BasicBlock, callees: &mut Vec<String>) -
     }
 }
 
+/// Cold compile-time diagnostic helper: explains why `function_locally_eligible`
+/// rejected a function from the `native-stack` Cranelift fast path.
+pub(crate) fn explain_ineligible(func: &Function) -> String {
+    if func.recoverable {
+        return "recoverable function".into();
+    }
+    if !func.captures.is_empty() {
+        return format!("has {} captures", func.captures.len());
+    }
+    if func.blocks.is_empty() {
+        return "empty blocks".into();
+    }
+    if ucellc_mir::heap_codec::is_builtin(&func.name) {
+        return format!("heap_codec builtin {}", func.name);
+    }
+    if ucellc_parser::value_builtins::ValueBuiltin::from_name(&func.name).is_some() {
+        return format!("value builtin {}", func.name);
+    }
+    for (i, kind) in func.kinds.iter().enumerate() {
+        if ShapeLayout::of(kind).is_none() {
+            return format!("unsupported register shape r{i}: {kind:?}");
+        }
+    }
+    let mut callees = Vec::new();
+    for (b, block) in func.blocks.iter().enumerate() {
+        if check_block(func, block, &mut callees).is_none() {
+            for (op_idx, op) in block.operations.iter().enumerate() {
+                let probe = BasicBlock {
+                    operations: vec![op.clone()],
+                    exit: Some(Exit::ReturnUnit),
+                };
+                if check_block(func, &probe, &mut Vec::new()).is_none() {
+                    let detail = match op {
+                        Op::Call { name, .. } | Op::CallUnit { name, .. } => {
+                            format!("unhandled call `{name}`")
+                        }
+                        _ => format!("{op:?}"),
+                    };
+                    return format!("block {b} op {op_idx}: {detail}");
+                }
+            }
+            return format!("block {b} unsupported exit {:?}", block.exit);
+        }
+    }
+    "unknown reason".into()
+}
+
 fn supports_equal(shape: &ValueShape) -> bool {
     match shape {
         ValueShape::I64
@@ -1300,7 +1348,20 @@ impl CompiledProgram {
         let mut pending = vec![root];
         while let Some(func) = pending.pop() {
             if by_name.insert(func.name.as_str(), func).is_some() { continue; }
-            let callees = function_locally_eligible(func).ok_or(CompileFailure::NeedsResumable)?;
+            let callees = match function_locally_eligible(func) {
+                Some(callees) => callees,
+                None => {
+                    if crate::jit_fuel::diag_enabled() {
+                        eprintln!(
+                            "[ucell-jit-diag] native-stack skipped root={} fn={}: {}",
+                            root.name,
+                            func.name,
+                            explain_ineligible(func)
+                        );
+                    }
+                    return Err(CompileFailure::NeedsResumable);
+                }
+            };
             for name in &callees {
                 pending.push(lookup(name).ok_or_else(|| format!("missing callee {name}"))?);
             }

@@ -384,13 +384,13 @@ fn scalar_resume_revalidates_the_file_after_mutable_access() {
     let body = machine.take_jit_body().unwrap().1;
     let kernel = body.scalar.as_ref().unwrap();
     let mut quantum = 256;
-    kernel.run(machine, &frame.options, 0, &mut quantum, &mut frame.remaining, &mut frame.stats).unwrap();
+    kernel.run(machine, &frame.options, 0, 0, &mut quantum, &mut frame.remaining, &mut frame.stats).unwrap();
     assert_eq!(quantum, 0);
     let n = machine.function.parameters[0];
     machine.registers[n.0] = Some(Value::I64(-1));
     let before = (machine.cursor, frame.remaining, frame.stats.steps);
     quantum = 256;
-    kernel.run(machine, &frame.options, 0, &mut quantum, &mut frame.remaining, &mut frame.stats).unwrap();
+    kernel.run(machine, &frame.options, 0, 0, &mut quantum, &mut frame.remaining, &mut frame.stats).unwrap();
     assert_eq!(quantum, 256);
     assert_eq!((machine.cursor, frame.remaining, frame.stats.steps), before);
 }
@@ -456,7 +456,7 @@ fn funded_scalar_block_observes_cancellation_before_charging_entry() {
     let mut quantum = 256;
     // Enter the compiled kernel directly so the outer poll's precheck
     // cannot mask a missing cancellation check in the funded block.
-    let result = kernel.run(machine, &frame.options, 0, &mut quantum,
+    let result = kernel.run(machine, &frame.options, 0, 0, &mut quantum,
                             &mut frame.remaining, &mut frame.stats);
     assert_eq!(result, Err(Error::Cancelled));
     assert_eq!(quantum, 256);
@@ -623,4 +623,1460 @@ fn async_call_charges_combined_small_array_arguments() {
         fuel4 > fuel1,
         "combined small-array arguments were not charged: take1={fuel1}, take4={fuel4}"
     );
+}
+
+#[test]
+fn fast_path_gate_keeps_hot_ordinary_and_async_loops_on_compiled_fast_paths() {
+    // 1. Ordinary hot functions (scalar loop, array/binary/vec) must stay on `native-stack`.
+    let ordinary_src = "fn sum_loop(n:u64)->u64{i:u64=0;acc:u64=0;while i<n{acc=acc+i*3+1;i=i+1;}return acc;}
+        fn array_sum(a:[u64;4])->u64{i:u64=0;acc:u64=0;while i<4{acc=acc+a[i];i=i+1;}return acc;}";
+    let ast = ucellc_parser::parse(ordinary_src).unwrap();
+    let program = crate::eval::Program::new(nested::lower(&ast).unwrap()).unwrap();
+    let out = program.run("sum_loop", &[Value::U64(100)], crate::eval::Options::default());
+    assert_eq!(out.error, None);
+    assert_eq!(out.stats.backend, "cranelift-jit");
+    assert_eq!(out.stats.jit_frames, "native-stack");
+    let arr = Value::Array(vec![Value::U64(1), Value::U64(2), Value::U64(3), Value::U64(4)]);
+    let out2 = program.run("array_sum", &[arr], crate::eval::Options::default());
+    assert_eq!(out2.error, None);
+    assert_eq!(out2.reply, Some(Value::U64(10)));
+    assert_eq!(out2.stats.jit_frames, "native-stack");
+
+    // 2. Async scalar loop must compile a `scalar::Kernel`.
+    let async_scalar_src = "async fn entry(n:u64)->u64{i:u64=0;acc:u64=0;while i<n{acc=(acc+i)%65521;i=i+1;}return acc;}";
+    let mut f = frame(async_scalar_src, &[Value::U64(200)], Options::default());
+    let pin = f.machine.as_mut().unwrap().take_jit_body().unwrap();
+    assert!(
+        pin.1.has_scalar_kernel(),
+        "hot async scalar loop should compile scalar::Kernel; skip reasons: {:?}",
+        crate::resumable_jit::explain_scalar_skip(&pin.0)
+    );
+    f.machine.as_mut().unwrap().keep_jit_body(pin);
+
+    // 3. Async array-index loop now ALSO compiles a `scalar::Kernel`.
+    let async_index_src = "async fn entry(a:[u64;4])->u64{i:u64=0;acc:u64=0;while i<4{acc=acc+a[i];i=i+1;}return acc;}";
+    let mut f_idx = frame(
+        async_index_src,
+        &[Value::Array(vec![Value::U64(1), Value::U64(2), Value::U64(3), Value::U64(4)])],
+        Options::default(),
+    );
+    let pin_idx = f_idx.machine.as_mut().unwrap().take_jit_body().unwrap();
+    assert!(
+        pin_idx.1.has_scalar_kernel(),
+        "async array index loop should compile scalar::Kernel; skip reasons: {:?}",
+        crate::resumable_jit::explain_scalar_skip(&pin_idx.0)
+    );
+    f_idx.machine.as_mut().unwrap().keep_jit_body(pin_idx);
+
+    // 4. Diagnostic helpers accurately explain why call-containing loops skip `scalar::Kernel`.
+    let async_call_src = "fn bump(x:u64)->u64{return x+1;}
+        async fn entry(n:u64)->u64{i:u64=0;acc:u64=0;while i<n{acc=bump(acc);i=i+1;}return acc;}";
+    let mut f_call = frame(async_call_src, &[Value::U64(5)], Options::default());
+    let pin_call = f_call.machine.as_mut().unwrap().take_jit_body().unwrap();
+    let reasons = crate::resumable_jit::explain_scalar_skip(&pin_call.0);
+    assert!(
+        reasons.iter().any(|r| r.contains("Call(bump)")),
+        "expected Call(bump) skip reason, got {reasons:?}"
+    );
+    f_call.machine.as_mut().unwrap().keep_jit_body(pin_call);
+}
+
+#[test]
+fn scalar_kernel_extended_types_and_readonly_views_match_across_slices() {
+    let run_slices = |src: &str, args: &[Value], expect_kernel: bool| -> Value {
+        let mut baseline: Option<(Value, u64)> = None;
+        for slice in [1u32, 7, 4096] {
+            let mut f = frame(src, args, Options::default());
+            if slice == 4096 && expect_kernel {
+                let pin = f.machine.as_mut().unwrap().take_jit_body().unwrap();
+                assert!(
+                    pin.1.has_scalar_kernel(),
+                    "expected scalar::Kernel for {src}; reasons={:?}",
+                    crate::resumable_jit::explain_scalar_skip(&pin.0)
+                );
+                f.machine.as_mut().unwrap().keep_jit_body(pin);
+            }
+            let reply = loop {
+                match f.poll(slice) {
+                    Poll::Yielded => (),
+                    Poll::Complete(Some(v)) => break v,
+                    other => panic!("unexpected poll outcome (slice={slice}): {other:?}"),
+                }
+            };
+            let fuel_used = f.statistics().fuel_used;
+            if let Some((ref expected, exp_fuel)) = baseline {
+                assert_eq!(&reply, expected, "reply mismatch at slice={slice}");
+                assert_eq!(fuel_used, exp_fuel, "fuel mismatch at slice={slice}");
+            } else {
+                baseline = Some((reply, fuel_used));
+            }
+        }
+        baseline.unwrap().0
+    };
+
+    // 1. Narrow integers (u32, i32, u8) with shifts, bitwise, and arithmetic.
+    let narrow_src = "async fn entry(n:u32)->u32{
+        i:u32=0; acc:u32=1;
+        while i<n {
+            acc = (acc bxor (i bsl 1)) + ((bnot i) band 15);
+            i = i + 1;
+        }
+        return acc;
+    }";
+    let narrow_out = run_slices(narrow_src, &[Value::U64(40)], true);
+    assert!(matches!(narrow_out, Value::U64(_)));
+
+    // 2. Float (f64 and f32) loops with arithmetic, remainder, negation, and comparisons.
+    let f64_src = "async fn entry(n:u64)->f64{
+        i:u64=0; acc:f64=0.5;
+        while i<n {
+            acc = acc + 1.25;
+            if acc > 10.0 -> begin acc = (acc % 7.5) + (-0.25); end end
+            i = i + 1;
+        }
+        return acc;
+    }";
+    let f64_out = run_slices(f64_src, &[Value::U64(50)], true);
+    assert!(matches!(f64_out, Value::Float(_)));
+
+    let f32_src = "async fn entry(n:u64)->f32{
+        i:u64=0; acc:f32=1.0;
+        while i<n {
+            acc = acc + 0.5;
+            if acc == 5.0 -> begin acc = 1.5; end end
+            i = i + 1;
+        }
+        return acc;
+    }";
+    let f32_out = run_slices(f32_src, &[Value::U64(30)], true);
+    assert!(matches!(f32_out, Value::Float(_)));
+
+    // 3. Read-only Binary Len + Index checksum loop.
+    let bin_src = "async fn entry(data:Binary)->u64{
+        n:u64=len(data); i:u64=0; acc:u64=0;
+        while i<n {
+            acc = (acc * 31 + data[i]) % 65521;
+            i = i + 1;
+        }
+        return acc;
+    }";
+    let payload: Vec<u8> = (0u8..=200).collect();
+    let expected_bin = payload.iter().fold(0u64, |acc, &b| (acc * 31 + u64::from(b)) % 65521);
+    let bin_out = run_slices(bin_src, &[Value::Bytes(payload)], true);
+    assert_eq!(bin_out, Value::U64(expected_bin));
+
+    // 4. Read-only Array & Vec Len + Index loops.
+    let arr_src = "async fn entry(a:[u64;4])->u64{
+        n:u64=len(a); i:u64=0; acc:u64=0;
+        while i<n { acc = acc + a[i]; i = i + 1; }
+        return acc;
+    }";
+    let arr_out = run_slices(
+        arr_src,
+        &[Value::Array(vec![Value::U64(10), Value::U64(20), Value::U64(30), Value::U64(40)])],
+        true,
+    );
+    assert_eq!(arr_out, Value::U64(100));
+
+    // 5. Read-only Struct scalar Field reads inside loop.
+    let struct_src = "struct Cfg{step:u64,modulus:u64}
+        async fn entry(c:Cfg, n:u64)->u64{
+            i:u64=0; acc:u64=0;
+            while i<n { acc = (acc + c.step) % c.modulus; i = i + 1; }
+            return acc;
+        }";
+    let struct_out = run_slices(
+        struct_src,
+        &[Value::Record(vec![Value::U64(7), Value::U64(97)]), Value::U64(50)],
+        true,
+    );
+    assert_eq!(struct_out, Value::U64((50 * 7) % 97));
+
+    // 6. Char array scan + comparisons inside scalar::Kernel.
+    let char_src = "async fn entry(cs:[char;4], target:char)->u64{
+        i:u64=0; count:u64=0;
+        while i<4 {
+            c:char = cs[i];
+            if c >= target -> begin count = count + 1; end end
+            i = i + 1;
+        }
+        return count;
+    }";
+    let char_out = run_slices(
+        char_src,
+        &[
+            Value::Array(vec![Value::Char('a'), Value::Char('d'), Value::Char('b'), Value::Char('z')]),
+            Value::Char('c'),
+        ],
+        true,
+    );
+    assert_eq!(char_out, Value::U64(2));
+
+    // 7. Out-of-bounds Binary index cleanly side-exits and raises exact InvalidValue fault.
+    let oob_src = "async fn entry(data:Binary)->u64{
+        i:u64=0; acc:u64=0;
+        while i<10 { acc = acc + data[i]; i = i + 1; }
+        return acc;
+    }";
+    let mut f_oob = frame(oob_src, &[Value::Bytes(vec![1, 2, 3])], Options::default());
+    let outcome = loop {
+        match f_oob.poll(4096) {
+            Poll::Yielded => (),
+            done => break done,
+        }
+    };
+    assert!(
+        matches!(outcome, Poll::Failed(Error::Machine(Fault::InvalidValue(_)))),
+        "expected InvalidValue on OOB binary index, got {outcome:?}"
+    );
+}
+
+#[test]
+fn readonly_container_loops_enter_scalar_kernel_and_skip_redundant_vec_scans() {
+    use crate::resumable_jit::scalar_test_counters as counters;
+    let run_to_done = |src: &str, args: &[Value], slice: u32| -> (Value, u64) {
+        let mut f = frame(src, args, Options::default());
+        let reply = if slice == 0 {
+            let body = f.machine.as_mut().unwrap().take_jit_body().unwrap().1;
+            loop {
+                let mut host = FrameHost { frame: &mut f, error: None };
+                match body.run(&mut host, &mut 1).unwrap() {
+                    crate::resumable_jit::Stop::Complete(done) => {
+                        break match f.complete_segment(done.reply).unwrap() {
+                            Poll::Complete(Some(v)) => v,
+                            other => panic!("unexpected generic outcome: {other:?}"),
+                        };
+                    }
+                    crate::resumable_jit::Stop::Yielded | crate::resumable_jit::Stop::Switched => (),
+                }
+            }
+        } else {
+            loop {
+                match f.poll(slice) {
+                    Poll::Yielded => (),
+                    Poll::Complete(Some(v)) => break v,
+                    other => panic!("unexpected poll outcome (slice={slice}): {other:?}"),
+                }
+            }
+        };
+        (reply, f.statistics().fuel_used)
+    };
+
+    // 1. Fixed-index Vec<u64> loop (512 iterations) must actually execute Op::Index inside scalar::Kernel.
+    let vec_src = "async fn entry(a:Vec<u64>, n:u64)->u64{
+        i:u64=0; acc:u64=0;
+        while i<n { acc = acc + a[0]; i = i + 1; }
+        return acc;
+    }";
+    let vec_512 = Value::Vector {
+        elements: (1u64..=512).map(Value::U64).collect(),
+        capacity: 512,
+    };
+    counters::reset();
+    let (v_out, _) = run_to_done(vec_src, &[vec_512.clone(), Value::U64(512)], 4096);
+    assert_eq!(v_out, Value::U64(512));
+    let vec_hits = counters::index_executions();
+    counters::reset();
+    assert_eq!(run_to_done(vec_src, &[vec_512.clone(), Value::U64(512)], 1).0, v_out);
+    assert!(counters::index_executions() >= 500);
+    assert!(
+        vec_hits >= 500,
+        "Vec<u64> index loop did not execute Op::Index inside scalar::Kernel (hits={vec_hits})"
+    );
+
+    // 2. Fixed-array [u64; 4] loop (512 iterations) must actually execute Op::Index inside scalar::Kernel.
+    let arr_src = "async fn entry(a:[u64;4], n:u64)->u64{
+        i:u64=0; acc:u64=0;
+        while i<n { acc = acc + a[i % 4]; i = i + 1; }
+        return acc;
+    }";
+    let arr_arg = Value::Array(vec![Value::U64(1), Value::U64(2), Value::U64(3), Value::U64(4)]);
+    counters::reset();
+    let (a_out, _) = run_to_done(arr_src, &[arr_arg, Value::U64(512)], 4096);
+    assert_eq!(a_out, Value::U64(128 * 10));
+    let arr_hits = counters::index_executions();
+    assert!(
+        arr_hits >= 500,
+        "[u64; 4] index loop did not execute Op::Index inside scalar::Kernel (hits={arr_hits})"
+    );
+
+    // 3. Nested loop with view-Phi side-exit must charge identical fuel across
+    //    generic JIT, poll(1), and poll(4096).
+    let nested_src = "async fn entry(a:Vec<u64>, n:u64)->u64{
+        i:u64=0; acc:u64=0;
+        while i<n {
+            i += 1;
+            if i % 4 != 0 -> begin continue; end end
+            j:u64=0;
+            while j<3 { acc += a[0]; b:Vec<u64>=vec_new(); vec_push(b,acc); j+=1; }
+        }
+        return acc;
+    }";
+    let (r_gen, f_gen) = run_to_done(nested_src, &[vec_512.clone(), Value::U64(256)], 0);
+    let (r_1, f_1) = run_to_done(nested_src, &[vec_512.clone(), Value::U64(256)], 1);
+    let (r_4096, f_4096) = run_to_done(nested_src, &[vec_512.clone(), Value::U64(256)], 4096);
+    assert_eq!((r_gen, r_1, r_4096), (Value::U64(192), Value::U64(192), Value::U64(192)));
+    assert_eq!(f_1, f_gen, "poll(1) fuel drifted from generic JIT");
+    assert_eq!(f_4096, f_gen, "poll(4096) fuel drifted from generic JIT");
+
+    // 4. Same-loop Vec read + ordinary scalar helper call must scan the Vec at most ONCE (O(N), not O(N^2)).
+    let same_loop_src = "fn bump(x:u64)->u64{i:u64=0;while i<2{i+=1;}return x+i-1;}
+        async fn entry(a:Vec<u64>, n:u64)->u64{
+            i:u64=0; acc:u64=0;
+            while i<n {
+                acc = acc + a[0];
+                if i % 2 == 0 -> begin acc = bump(acc); b:Vec<u64>=vec_new(); vec_push(b,acc); end end
+                i = i + 1;
+            }
+            return acc;
+        }";
+    let vec_256 = Value::Vector {
+        elements: (1u64..=256).map(Value::U64).collect(),
+        capacity: 256,
+    };
+    counters::reset();
+    let (sl_out, _) = run_to_done(same_loop_src, &[vec_256.clone(), Value::U64(256)], 4096);
+    assert_eq!(sl_out, Value::U64(256 + 128));
+    let sl_checks = counters::seq_elem_checks();
+    assert!(
+        sl_checks <= 256,
+        "same-loop helper repeatedly re-scanned unmodified Vec<u64>: elem_checks={sl_checks}"
+    );
+    let sl_hits = counters::index_executions();
+    assert!(
+        sl_hits >= 120,
+        "same-loop Vec<u64> index did not run inside scalar::Kernel (hits={sl_hits})"
+    );
+
+    // 5. Untaken Index branch must report 0 Index executions and 0 element scans.
+    let untaken_src = "async fn entry(a:Vec<u64>, n:u64)->u64{
+        i:u64=0; acc:u64=0;
+        while i<n {
+            if i > len(a) -> begin acc = acc + a[0]; end end
+            acc = acc + 1;
+            i = i + 1;
+        }
+        return acc;
+    }";
+    counters::reset();
+    let (ut_out, _) = run_to_done(untaken_src, &[vec_256, Value::U64(256)], 4096);
+    assert_eq!(ut_out, Value::U64(256));
+    assert_eq!(
+        counters::index_executions(),
+        0,
+        "untaken Index branch should record 0 Index executions"
+    );
+    assert_eq!(
+        counters::seq_elem_checks(),
+        0,
+        "untaken Index branch should perform 0 Vec element scans"
+    );
+}
+
+/// Compare the real scheduler, including switches into and out of helper frames.
+fn compare_kernel(source: &str, args: &[Value], options: Options, slice: u32) -> Poll {
+    let ast = ucellc_parser::parse(source).unwrap();
+    let executable = Executable::prepare(Arc::new(
+        ucellc_async_mir::owned::lower_program(&ast, "entry").unwrap(),
+    ))
+    .unwrap();
+    let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
+    let new_frame =
+        || Frame::with_executable(image.clone(), executable.clone(), args, options.clone()).unwrap();
+    use crate::resumable_jit::scalar_test_counters as hits;
+    hits::reset();
+    let outcome = compare_frames(new_frame(), new_frame(), slice);
+    if crate::jit_fuel::diag_enabled() && slice == 4096 {
+        eprintln!("kernel ops in {source}: leaves={} rows={} native_updates={} managed_updates={} sum_or_capacity={}", hits::LEAVES.get(), hits::ROWS.get(), hits::UPDATES.get(), hits::MANAGED_UPDATES.get(), hits::READS.get());
+    }
+    outcome
+}
+
+fn compare_frames(fast: Frame, reference: Frame, slice: u32) -> Poll {
+    compare_frames_metered(fast, reference, slice).0
+}
+
+fn compare_frames_metered(mut fast: Frame, mut reference: Frame, slice: u32) -> (Poll, u64) {
+    reference.generic_jit_only = true;
+    fast.trace_terminal = true;
+    reference.trace_terminal = true;
+    loop {
+        let result = fast.poll(slice);
+        assert_eq!(result, reference.poll(slice), "slice {slice}");
+        let a = fast.statistics();
+        let b = reference.statistics();
+        if let (Some(a), Some(b)) = (&fast.options.shared, &reference.options.shared) {
+            assert_eq!((a.fuel_used(), a.failure()), (b.fuel_used(), b.failure()));
+        }
+        assert_eq!(
+            (a.fuel_used, a.steps, a.peak_memory_bytes, a.max_depth),
+            (b.fuel_used, b.steps, b.peak_memory_bytes, b.max_depth),
+            "slice {slice}"
+        );
+        let locations = |f: &Frame| {
+            f.diagnostic_stack()
+                .into_iter()
+                .map(|l| (l.function, l.block, l.operation))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(locations(&fast), locations(&reference));
+        if result != Poll::Yielded {
+            return (result, a.fuel_used);
+        }
+        let a = fast.machine.as_ref().unwrap();
+        let b = reference.machine.as_ref().unwrap();
+        assert!(a.parent_registers().eq(b.parent_registers()), "parent registers at slice {slice}");
+        let budget = a.memory.as_ref().unwrap();
+        let reference_budget = b.memory.as_ref().unwrap();
+        assert_eq!((budget.live, &budget.costs), (reference_budget.live, &reference_budget.costs), "register costs at slice {slice}");
+        assert_eq!(
+            (a.cursor, &a.registers),
+            (b.cursor, &b.registers),
+            "slice {slice}"
+        );
+    }
+}
+
+#[test]
+fn scalar_leaf_slices_faults_and_frame_limits() {
+    use crate::resumable_jit::scalar_test_counters as hits;
+    let source = "fn mix(x:u64,i:u64)->u64{return (x*33+i)%1000000007;}
+        async fn entry(n:u64)->u64{i:u64=0;x:u64=7;while i<n{x=mix(x,i);i+=1;}return x;}";
+    let expected = (0..64).fold(7, |a, i| (a * 33 + i) % 1000000007);
+    for slice in [1, 2, 7, 4096] {
+        hits::reset();
+        assert_eq!(
+            compare_kernel(source, &[Value::U64(64)], Options::default(), slice),
+            Poll::Complete(Some(Value::U64(expected)))
+        );
+        if slice == 4096 {
+            assert!(hits::LEAVES.get() >= 60, "{}", hits::LEAVES.get());
+        }
+    }
+    let bad = "fn div(x:u64,i:u64)->u64{return x/(13-i);}
+        async fn entry(n:u64)->u64{i:u64=0;x:u64=64;while i<n{x=div(x,i);i+=1;}return x;}";
+    for slice in [1, 7, 4096] {
+        assert_eq!(
+            compare_kernel(bad, &[Value::U64(16)], Options::default(), slice),
+            Poll::Failed(Error::Machine(Fault::Arithmetic))
+        );
+    }
+    for opts in [
+        Options {
+            fuel: 9,
+            ..Default::default()
+        },
+        Options {
+            max_depth: 1,
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            compare_kernel(source, &[Value::U64(64)], opts, 7),
+            Poll::Failed(_)
+        ));
+    }
+}
+
+#[test]
+fn scalar_records_result_enters_both_hot_blocks() {
+    use crate::resumable_jit::scalar_test_counters as hits;
+    let kernels = include_str!("../../../tests/performance/four-language/kernels.cer");
+    let (kernels, _) = kernels.split_once("fn binary_roundtrip").unwrap();
+    let src = format!("{kernels}\nasync fn entry(n:u64)->u64{{return records_result(n,7);}}");
+    for (n, slice) in [(64, 1), (64, 7), (64, 4096), (1024, 4096)] {
+        let expected = (0..n).fold(0, |acc, i| {
+            let x = (i * 73 + 7 * 29 + (i % 13) * 11) % 257;
+            let y = i % 19;
+            (acc * 33 + if (i + 7) % 5 != 0 { x + y } else { 1025 + y }) % 1000000007
+        });
+        assert_eq!(compare_kernel(&src, &[Value::U64(n)], Options::default(), slice),
+                   Poll::Complete(Some(Value::U64(expected))));
+        if slice == 4096 {
+            // Each loop has exactly n calls, so this lower bound requires at
+            // least n/4 inline hits in each even with intervening slice yields.
+            assert!(hits::LEAVES.get() > n + n / 4, "leaf hits {}", hits::LEAVES.get());
+            assert!(hits::ROWS.get() >= n - 2, "row hits {}", hits::ROWS.get());
+            assert!(hits::RESULT_PRODUCERS.get() >= n - 4);
+            assert!(hits::RESULT_CONSUMERS.get() >= n - 4);
+            eprintln!("records_result n={n} records={} pushes={} normalize={} outcome={}", hits::RECORD_BUILDS.get(), hits::RECORD_PUSHES.get(), hits::RESULT_PRODUCERS.get(), hits::RESULT_CONSUMERS.get());
+            assert!(hits::RECORD_BUILDS.get() >= n * 9 / 10);
+            assert!(hits::RECORD_PUSHES.get() >= n * 8 / 10);
+            assert_eq!(hits::MAX_VIEWS.get(), 5);
+            assert_eq!(hits::VIEW_ALLOCS.get(), 0);
+            assert_eq!(hits::REBASES.get(), 0);
+        }
+    }
+    let faulting = src.replace("Ok(entry.x + entry.y)", "Ok(entry.x / (18 - entry.y))");
+    for slice in [1, 7, 4096] {
+        assert_eq!(compare_kernel(&faulting, &[Value::U64(64)], Options::default(), slice),
+                   Poll::Failed(Error::Machine(Fault::Arithmetic)));
+        assert_eq!(compare_kernel(&src, &[Value::U64(64)], Options { fuel: 1000, ..Default::default() }, slice),
+                   Poll::Failed(Error::FuelExceeded));
+    }
+}
+
+#[test]
+fn scalar_validate_case_reads_the_current_result_across_slices() {
+    use crate::resumable_jit::scalar_test_counters as hits;
+    let kernels = include_str!("../../../tests/performance/four-language/kernels.cer");
+    let prefix = kernels.split_once("fn integer_branch").unwrap().0;
+    let samples = kernels.split_once("struct Sample").unwrap().1.split_once("struct ONode").unwrap().0;
+    for (name, expected) in [("ok_path", 152961915), ("error_path", 912972941)] {
+        let src = format!("{prefix}struct Sample{samples} async fn entry(n:u64)->u64{{return {name}(n,7);}}");
+        let ast = ucellc_parser::parse(&src).unwrap();
+        let exe = Executable::prepare(Arc::new(ucellc_async_mir::owned::lower_program(&ast, "entry").unwrap())).unwrap();
+        let image = Arc::new(CodeImage::new(1,[0;32],1,()));
+        for (n, slice) in [(33,1), (33,2), (33,3), (33,4), (33,7), (33,31), (1024,4096)] {
+            let build = || Frame::with_executable(image.clone(), exe.clone(), &[Value::U64(n)], Options::default()).unwrap();
+            hits::reset();
+            let (result, fuel) = compare_frames_metered(build(), build(), slice);
+            assert!(matches!(result, Poll::Complete(_)));
+            if n == 1024 {
+                assert_eq!(result, Poll::Complete(Some(Value::U64(expected))));
+                assert_eq!(fuel, 4100);
+                eprintln!("{name} n={n} records={} validate={} writebacks={}", hits::RECORD_BUILDS.get(), hits::RESULT_PRODUCERS.get(), hits::RESULT_WRITEBACKS.get());
+                assert!(hits::RECORD_BUILDS.get() >= 1020 && hits::RESULT_PRODUCERS.get() >= 1020);
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_record_append_preserves_budget_at_commit_boundaries() {
+    use crate::resumable_jit::scalar_test_counters as hits;
+    let src = "struct Pair{a:u64,b:u64} async fn entry(n:u64)->u64{
+        rows:Vec<Pair>=vec_with_capacity(n);i:u64=0;while i<n{
+        row=Pair{a:i,b:i};vec_push(rows,row);i+=1;}return rows[n-1].b;}";
+    let ast = ucellc_parser::parse(src).unwrap();
+    let exe = Executable::prepare(Arc::new(ucellc_async_mir::owned::lower_program(&ast, "entry").unwrap())).unwrap();
+    let image = Arc::new(CodeImage::new(1,[0;32],1,()));
+    let build = |shared, memory| Frame::with_executable(image.clone(), exe.clone(), &[Value::U64(32)],
+        Options { shared: Some(Arc::new(SharedBudget::new(shared,0))), max_memory_bytes: memory,
+        deadline: Some(Instant::now()+std::time::Duration::from_secs(300)), ..Default::default() }).unwrap();
+    let limit = Options::default().max_memory_bytes;
+    let mut reference = build(1_000_000, limit);
+    reference.generic_jit_only = true;
+    while reference.poll(4096) == Poll::Yielded {}
+    let peak = reference.statistics().peak_memory_bytes;
+    let fuel = reference.statistics().fuel_used;
+    // Observe an actual handoff after the record commit and before VecPush.
+    let mut split = build(fuel, peak);
+    let mut saw_pending_push = false;
+    while split.poll(1) == Poll::Yielded {
+        let m = split.machine.as_ref().unwrap();
+        if !m.cursor.entered { continue; }
+        if let Some(nested::Op::VecPush { source, value, .. }) = m.function.blocks[m.cursor.block].operations.get(m.cursor.next_op) {
+            let Some(Value::Vector { elements, .. }) = &m.registers[source.0] else { panic!("missing source vector") };
+            let i = Value::U64(elements.len() as u64);
+            assert_eq!(m.registers[value.0], Some(Value::Record(vec![i.clone(),i])));
+            saw_pending_push = true;
+        }
+    }
+    assert!(saw_pending_push);
+    for slice in [1, 2, 7, 31, 4096] {
+        hits::reset();
+        assert_eq!(compare_frames(build(fuel, peak), build(fuel, peak), slice), Poll::Complete(Some(Value::U64(31))));
+        if slice == 4096 { assert!(hits::RECORD_PUSHES.get() >= 28); }
+        assert_eq!(compare_frames(build(fuel, peak-1), build(fuel, peak-1), slice), Poll::Failed(Error::MemoryExceeded));
+        for credit in [fuel/3, fuel/2, fuel-1] {
+            assert_eq!(compare_frames(build(credit, peak), build(credit, peak), slice), Poll::Failed(Error::FuelExceeded));
+        }
+    }
+}
+
+#[test]
+fn scalar_map_get_and_vec_insert_match_the_original_workloads() {
+    use crate::resumable_jit::scalar_test_counters as hits;
+    let kernels = include_str!("../../../tests/performance/four-language/kernels.cer");
+    let prefix = kernels.split_once("fn text_search").unwrap().0;
+    for (name, expected, expected_fuel) in [
+        ("map_updates", 80_861_937, 7_107_287),
+        ("insertion_sort", 921_767_548, 1_885_818),
+    ] {
+        let source =
+            format!("{prefix} async fn entry(n:u64,seed:u64)->u64{{return {name}(n,seed);}}");
+        let ast = ucellc_parser::parse(&source).unwrap();
+        let exe = Executable::prepare(Arc::new(
+            ucellc_async_mir::owned::lower_program(&ast, "entry").unwrap(),
+        ))
+        .unwrap();
+        let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
+        for (n, slice) in [
+            (0, 1),
+            (1, 1),
+            (32, 1),
+            (32, 2),
+            (32, 7),
+            (32, 31),
+            (1024, 4096),
+        ] {
+            let build = || {
+                Frame::with_executable(
+                    image.clone(),
+                    exe.clone(),
+                    &[Value::U64(n), Value::U64(7)],
+                    Options::default(),
+                )
+                .unwrap()
+            };
+            hits::reset();
+            let (out, fuel) = compare_frames_metered(build(), build(), slice);
+            assert!(matches!(out, Poll::Complete(_)));
+            if n == 1024 {
+                assert_eq!(out, Poll::Complete(Some(Value::U64(expected))));
+                assert_eq!(fuel, expected_fuel);
+                eprintln!(
+                    "{name} lookups={} present={} writes={} inserts={}",
+                    hits::LOOKUPS.get(),
+                    hits::OPTION_LEAVES.get(),
+                    hits::OPTION_WRITES.get(),
+                    hits::INSERTS.get()
+                );
+                if name == "map_updates" {
+                    assert!(hits::LOOKUPS.get() >= 990 && hits::OPTION_LEAVES.get() > 700);
+                    eprintln!("native map writes: inserts={} overwrites={} removes={}",
+                        hits::MAP_INSERTS.get(), hits::MAP_OVERWRITES.get(), hits::MAP_REMOVES.get());
+                    assert!(hits::MAP_INSERTS.get() > 900 && hits::MAP_OVERWRITES.get() > 300 && hits::MAP_REMOVES.get() > 450);
+                } else {
+                    assert!(hits::INSERTS.get() >= 990);
+                    assert_eq!(hits::REBASES.get(), 0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_map_get_exposes_the_option_on_yield_and_replays_faults() {
+    use crate::resumable_jit::scalar_test_counters as hits;
+    let src = "fn present(x:Option<u64>)->u64{return case x of Some(v)->v+1;None->0 end;}
+        async fn entry(m:Map<u64,u64>,n:u64)->u64{i:u64=0;s:u64=0;while i<n{
+        s+=present(map_get(m,i));i+=1;}return s;}";
+    let ast = ucellc_parser::parse(src).unwrap();
+    let exe = Executable::prepare(Arc::new(
+        ucellc_async_mir::owned::lower_program(&ast, "entry").unwrap(),
+    ))
+    .unwrap();
+    let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
+    let build = |bad: bool, credit: u64, limit: usize| {
+        let mut map = ucellc_mir::ordered_map::OrderedMap::default();
+        for i in (1..32).step_by(2) {
+            map.put(
+                Value::U64(i),
+                Value::U64(if bad && i == 17 { u64::MAX } else { i }),
+            );
+        }
+        Frame::with_executable(
+            image.clone(),
+            exe.clone(),
+            &[Value::Map(map), Value::U64(32)],
+            Options {
+                max_memory_bytes: limit,
+                shared: Some(Arc::new(SharedBudget::new(credit, 0))),
+                deadline: Some(Instant::now() + std::time::Duration::from_secs(300)),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let mut oracle = build(false, 1_000_000, 64 << 20);
+    oracle.generic_jit_only = true;
+    while oracle.poll(1) == Poll::Yielded {}
+    let peak = oracle.statistics().peak_memory_bytes;
+    let fuel = oracle.statistics().fuel_used;
+    let mut one = build(false, fuel, peak);
+    let mut yielded = [false; 2];
+    while one.poll(1) == Poll::Yielded {
+        let m = one.machine.as_ref().unwrap();
+        if !m.cursor.entered {
+            continue;
+        }
+        if let Some(nested::Op::Call { name, args, .. }) = m.function.blocks[m.cursor.block]
+            .operations
+            .get(m.cursor.next_op)
+        {
+            if name == "present" {
+                match m.read_ref(args[0]).unwrap() {
+                    Value::None => yielded[0] = true,
+                    Value::Some(_) => yielded[1] = true,
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+    assert_eq!(yielded, [true, true]);
+    for slice in [1, 2, 7, 31, 4096] {
+        hits::reset();
+        assert_eq!(
+            compare_frames(build(false, fuel, peak), build(false, fuel, peak), slice),
+            Poll::Complete(Some(Value::U64(272)))
+        );
+        if slice == 4096 {
+            assert!(hits::LOOKUPS.get() >= 30 && hits::OPTION_LEAVES.get() >= 30);
+        }
+        assert_eq!(
+            compare_frames(
+                build(true, 1_000_000, 64 << 20),
+                build(true, 1_000_000, 64 << 20),
+                slice
+            ),
+            Poll::Failed(Error::Machine(Fault::Arithmetic))
+        );
+        assert_eq!(
+            compare_frames(
+                build(false, fuel, peak - 1),
+                build(false, fuel, peak - 1),
+                slice
+            ),
+            Poll::Failed(Error::MemoryExceeded)
+        );
+        for credit in [fuel / 2, fuel - 1] {
+            assert_eq!(
+                compare_frames(
+                    build(false, credit, peak),
+                    build(false, credit, peak),
+                    slice
+                ),
+                Poll::Failed(Error::FuelExceeded)
+            );
+        }
+    }
+}
+
+#[test]
+fn scalar_vec_insert_checks_indices_and_preserves_shifted_values() {
+    use crate::resumable_jit::scalar_test_counters as hits;
+    let src="async fn entry(n:u64,offset:i64)->u64{a:Vec<u64>=vec_with_capacity(n);i:u64=0;
+        while i<n{pos:i64=0;if i>11 -> begin pos=offset;end end if i%2==0 -> begin vec_insert(a,len(a),i);end; _ -> begin vec_insert(a,pos,i);end end i+=1;}
+        return a[0]*100+a[n-1];}";
+    for slice in [1, 7, 4096] {
+        let args = [Value::U64(32), Value::I64(0)];
+        assert_eq!(
+            compare_kernel(src, &args, Options::default(), slice),
+            Poll::Complete(Some(Value::U64(3130)))
+        );
+        if slice == 4096 {
+            assert!(hits::INSERTS.get() > 25);
+        }
+        for offset in [-1, 33] {
+            assert!(matches!(
+                compare_kernel(
+                    src,
+                    &[Value::U64(32), Value::I64(offset)],
+                    Options::default(),
+                    slice
+                ),
+                Poll::Failed(Error::Machine(Fault::InvalidValue(_)))
+            ));
+        }
+    }
+}
+
+#[test]
+fn scalar_map_get_replays_wrong_variant_at_the_caller_extract() {
+    use crate::resumable_jit::scalar_test_counters as hits;
+    // Replace the None arm's constant with a typed but invalid Some extraction.
+    // The first miss follows warm Some(0) lookups in the same window.
+    let src = "async fn entry(m:Map<u64,u64>,n:u64)->u64{i:u64=0;s:u64=0;while i<n{
+        s+=case map_get(m,i) of Some(v)->v;None->71 end;i+=1;}return s;}";
+    let build = || {
+        let mut map = ucellc_mir::ordered_map::OrderedMap::default();
+        for i in 0..16 {
+            map.put(Value::U64(i), Value::U64(0));
+        }
+        let args = vec![Value::Map(map), Value::U64(32)];
+        let mut frame = frame(src, &args, Options::default());
+        let mut root = frame.plan.segments()[0].function.clone();
+        let result = root
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .find_map(|op| match op {
+                nested::Op::MapGet { dest, .. } => Some(*dest),
+                _ => None,
+            })
+            .unwrap();
+        let op = root
+            .blocks
+            .iter_mut()
+            .flat_map(|b| &mut b.operations)
+            .find(|op| {
+                matches!(
+                    op,
+                    nested::Op::Const {
+                        value: Value::U64(71),
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        let nested::Op::Const { dest, .. } = *op else {
+            unreachable!()
+        };
+        *op = nested::Op::Extract {
+            dest,
+            source: result,
+            variant: crate::SumVariant::Some,
+        };
+        let root = Arc::new(root);
+        let functions = HashMap::from([(root.name.clone(), root.clone())]);
+        frame.machine = Some(
+            Machine::with_output_functions_owned(
+                frame.code.clone(),
+                root,
+                Arc::new(functions),
+                args,
+            )
+            .unwrap()
+            .into(),
+        );
+        frame
+    };
+    for slice in [1, 7, 4096] {
+        hits::reset();
+        assert_eq!(
+            compare_frames(build(), build(), slice),
+            Poll::Failed(Error::Machine(Fault::WrongVariant))
+        );
+        if slice == 4096 {
+            assert!(hits::LOOKUPS.get() >= 15);
+        }
+    }
+}
+
+#[test]
+fn scalar_original_records_scan_keeps_reductions_and_continuations() {
+    use crate::resumable_jit::scalar_test_counters as hits;
+    let kernels = include_str!("../../../tests/performance/four-language/kernels.cer");
+    let (helpers, _) = kernels.split_once("fn records_result").unwrap();
+    let scan = "fn scan(rows:Vec<Record>)->u64{total:u64=0;for row in rows{total=mix(total,outcome(normalize(row)));}return total;}
+                async fn entry(rows:Vec<Record>)->u64{return scan(rows);}";
+    let ast = ucellc_parser::parse(&format!("{helpers}{scan}")).unwrap();
+    let program = ucellc_async_mir::owned::lower_program(&ast, "entry").unwrap();
+    let exe = Executable::prepare(Arc::new(program)).unwrap();
+    let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
+    let run = |n:u64, slice, shared:Option<u64>, fault_in:Option<&str>| {
+        let elements = (0..n).map(|i| {
+            let mut x = (i * 73 + 7 * 29 + (i % 13) * 11) % 257;
+            let mut y = i % 19;
+            let mut enabled = (i + 7) % 5 != 0;
+            if i == 8 {
+                match fault_in {
+                    Some("normalize") => { x = u64::MAX; y = 1; enabled = true; }
+                    Some("outcome") => { y = u64::MAX - 1; enabled = false; }
+                    _ => (),
+                }
+            }
+            Value::Record(vec![Value::U64(x), Value::U64(y), Value::Bool(enabled)])
+        }).collect();
+        let args = [Value::Vector { elements, capacity:n as usize }];
+        let deadline = Instant::now() + std::time::Duration::from_secs(300);
+        let build = || Frame::with_executable(image.clone(), exe.clone(), &args, Options {
+            shared: shared.map(|limit| Arc::new(SharedBudget::new(limit, 0))),
+            deadline: shared.map(|_| deadline), ..Options::default()
+        }).unwrap();
+        hits::reset();
+        compare_frames_metered(build(), build(), slice)
+    };
+    let (result, fuel) = run(1024, 4096, None, None);
+    assert_eq!(result, Poll::Complete(Some(Value::U64(918485761))));
+    assert_eq!(fuel, 15_369);
+    eprintln!("scan n=1024 fuel={fuel} normalize={} outcome={} writebacks={}", hits::RESULT_PRODUCERS.get(), hits::RESULT_CONSUMERS.get(), hits::RESULT_WRITEBACKS.get());
+    assert!(hits::RESULT_WRITEBACKS.get() < 10);
+    assert!(hits::RESULT_PRODUCERS.get() >= 1020 && hits::RESULT_CONSUMERS.get() >= 1020);
+    for slice in [1, 2, 3, 4, 5, 7, 4096] {
+        assert!(matches!(run(32, slice, Some(10_000), None).0, Poll::Complete(_)));
+        if slice == 4096 { assert!(hits::RESULT_PRODUCERS.get() >= 30 && hits::RESULT_CONSUMERS.get() >= 30); }
+        for name in ["normalize", "outcome"] {
+            assert_eq!(run(32, slice, Some(10_000), Some(name)).0, Poll::Failed(Error::Machine(Fault::Arithmetic)));
+        }
+    }
+    for limit in 170..184 {
+        assert_eq!(run(32, 4096, Some(limit), None).0, Poll::Failed(Error::FuelExceeded));
+    }
+}
+
+#[test]
+fn aggregate_leaf_reads_unprojected_records_and_replays_wrong_variant() {
+    use crate::resumable_jit::scalar_test_counters as hits;
+    let src = "struct Row{x:u64,enabled:bool}
+        fn normalize(row:Row)->Result<u64,u64>{if row.enabled -> begin return Ok(row.x);end end return Err(row.x);}
+        fn outcome(r:Result<u64,u64>)->u64{return case r of Ok(x)->x;Err(y)->y+1 end;}
+        async fn entry(row:Row,n:u64)->u64{i:u64=0;x:u64=0;while i<n{
+          if i<4 -> begin x+=row.x;end end if i>=4 -> begin x+=outcome(normalize(row));end end i+=1;
+        }return x;}";
+    let args = [Value::Record(vec![Value::U64(3),Value::Bool(false)]),Value::U64(32)];
+    assert_eq!(compare_kernel(src, &args, Options::default(), 4096), Poll::Complete(Some(Value::U64(124))));
+    assert!(hits::RESULT_PRODUCERS.get() > 20 && hits::RESULT_CONSUMERS.get() > 20);
+    // Switch variant only after several hot calls have committed in the same window.
+    let src = "struct Row{i:u64} fn wrap(r:Row)->Result<u64,u64>{if r.i<8 -> begin return Ok(r.i);end end return Err(r.i);}
+        fn outcome(r:Result<u64,u64>)->u64{return case r of Ok(x)->x;Err(y)->y end;}
+        async fn entry(rows:Vec<Row>)->u64{x:u64=0;for row in rows{x+=outcome(wrap(row));}return x;}";
+    let direct = src.replace("outcome(wrap(row))", "case wrap(row) of Ok(v)->v;Err(e)->e end");
+    let force_ok = |f: &mut nested::Function| {
+        for op in f.blocks.iter_mut().flat_map(|b| &mut b.operations) {
+            if let nested::Op::Extract { variant, .. } = op { *variant = crate::SumVariant::Ok; }
+        }
+    };
+    for (source, caller_case) in [(src, false), (direct.as_str(), true)] {
+        let build = || {
+            let args = vec![Value::Vector { elements: (0..20).map(|i| Value::Record(vec![Value::U64(i)])).collect(), capacity:20 }];
+            let mut execution = frame(source, &args, Options::default());
+            let mut root = execution.plan.segments()[0].function.clone();
+            if caller_case { force_ok(&mut root); }
+            let root = Arc::new(root);
+            let mut bodies = HashMap::from([(root.name.clone(), root.clone())]);
+            for helper in execution.plan.helpers() {
+                let mut helper = helper.clone();
+                if !caller_case && helper.name == "outcome" { force_ok(&mut helper); }
+                bodies.insert(helper.name.clone(), Arc::new(helper));
+            }
+            execution.machine = Some(Machine::with_output_functions_owned(
+                execution.code.clone(), root, Arc::new(bodies), args).unwrap().into());
+            execution
+        };
+        for slice in [1, 7, 4096] {
+            hits::reset();
+            assert_eq!(compare_frames(build(), build(), slice), Poll::Failed(Error::Machine(Fault::WrongVariant)));
+            if slice == 4096 {
+                assert!(hits::RESULT_PRODUCERS.get() > 0);
+                if !caller_case { assert!(hits::RESULT_CONSUMERS.get() > 0); }
+            }
+        }
+    }
+}
+
+#[test]
+fn result_phi_charges_the_selected_input_independently_of_frame_size() {
+    for (ty, value, arm) in [
+        ("u64", Value::U64(7), "v"),
+        ("Binary", Value::Bytes(vec![7; 256]), "len(v)"),
+    ] {
+        let src = format!("async fn entry(pad:Binary,a:Result<{ty},{ty}>,b:Result<{ty},{ty}>,left:bool,n:u64)->u64{{
+            i:u64=0; total:u64=0; while i<n {{
+                selected:Result<{ty},{ty}>=clone(a); if left -> begin selected=clone(b); end end
+                total+=case selected of Ok(v)->{arm};Err(v)->{arm} end;i+=1;
+            }} return total+len(pad);}}");
+        let ast = ucellc_parser::parse(&src).unwrap();
+        let program = ucellc_async_mir::owned::lower_program(&ast, "entry").unwrap();
+        let exe = Executable::prepare(Arc::new(program)).unwrap();
+        let image = Arc::new(CodeImage::new(1, [0;32], 1, ()));
+        let run = |pad, n, left| {
+            let args = [Value::Bytes(vec![0;pad]), Value::Ok(Box::new(value.clone())),
+                Value::Err(Box::new(value.clone())), Value::Bool(left), Value::U64(n)];
+            let build = || Frame::with_executable(image.clone(), exe.clone(), &args, Options::default()).unwrap();
+            let fast = build();
+            let body = &fast.plan.segments()[0].function;
+            assert!(body.blocks.iter().flat_map(|b| &b.operations).any(|op| matches!(op,
+                nested::Op::Phi { dest, sources } if matches!(body.kinds[dest.0], ValueShape::Result(..)) && sources.iter().any(|(_, r)| r != dest))));
+            let (result, fuel) = compare_frames_metered(fast, build(), 7);
+            assert!(matches!(result, Poll::Complete(_)));
+            fuel
+        };
+        for left in [true, false] {
+            assert_eq!(run(0, 8, left)-run(0, 7, left), run(65536, 8, left)-run(65536, 7, left));
+        }
+    }
+}
+
+#[test]
+fn scalar_index_and_invariant_vector_phi_keep_fixed_iteration_fuel() {
+    let src = "async fn entry(xs:Vec<u64>,n:u64)->u64{i:u64=0;x:u64=0;
+        while i<n{x+=xs[0];i+=1;}return x;}";
+    let run = |len, n| {
+        let mut f = frame(src, &[Value::Vector { elements: vec![Value::U64(1); len], capacity: len },
+                                Value::U64(n)], Options::default());
+        loop {
+            match f.poll(4096) {
+                Poll::Yielded => (),
+                result => { assert_eq!(result, Poll::Complete(Some(Value::U64(n)))); break; }
+            }
+        }
+        f.statistics().fuel_used
+    };
+    for len in [1, 1024] {
+        assert_eq!(run(len, 33) - run(len, 32), 1);
+    }
+}
+
+#[test]
+fn vector_push_cost_matches_owned_storage_after_moves_and_copies() {
+    let src = "struct Row { bytes:Binary }
+        fn append(rows:Vec<Row>, row:Row)->Vec<Row>{vec_push(rows,row); return rows;}";
+    let functions = nested::lower(&ucellc_parser::parse(src).unwrap()).unwrap();
+    let f = functions.into_iter().find(|f| f.name == "append").unwrap();
+    let (dest, source, item) = f.blocks.iter().flat_map(|b| &b.operations).find_map(|op| match *op {
+        nested::Op::VecPush { dest, source, value } => Some((dest, source, value)), _ => None,
+    }).unwrap();
+    let row = || {
+        let mut bytes = Vec::with_capacity(128);
+        bytes.push(9);
+        Value::Record(vec![Value::Bytes(bytes)])
+    };
+    let f = Arc::new(f);
+    let signatures = [(f.name.clone(), f.signature.clone())].into_iter().collect();
+    for moved in [false, true] {
+        for (backing, logical) in [(1, 1), (1, 12), (12, 1)] {
+            let mut elements = Vec::with_capacity(backing);
+            elements.push(row());
+            let rows = Value::Vector { elements, capacity: logical };
+            let mut machine = Machine::frame_owned(Arc::new(CodeImage::new(1,[0;32],1,())), f.clone(),
+                &signatures, vec![rows, row()], false, false).unwrap();
+            machine.push_vector(dest, source, item, moved).unwrap();
+            let budget = machine.memory.as_ref().unwrap();
+            let costs: Vec<_> = machine.registers.iter().map(|v|
+                v.as_ref().map(crate::eval::logical_value_bytes).transpose().unwrap().unwrap_or(0)
+            ).collect();
+            assert_eq!(budget.costs, costs);
+            assert_eq!(budget.live, costs.iter().sum::<usize>());
+            assert_eq!(machine.registers[source.0].is_none(), moved);
+        }
+    }
+}
+
+#[test]
+fn scalar_controlled_leaves_replay_shared_exhaustion_and_arithmetic_faults() {
+    use crate::resumable_jit::scalar_test_counters as hits;
+    let src = "fn leaf(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64,h:u64,j:u64)->u64{
+        return a + 64 / j;
+    } async fn entry(n:u64,stop:u64)->u64{i:u64=0;x:u64=0;
+        while i<n{x=leaf(x,i,i,i,i,i,i,i,stop-i);i+=1;} return x;}";
+    let ast = ucellc_parser::parse(src).unwrap();
+    let exe = Executable::prepare(Arc::new(ucellc_async_mir::owned::lower_program(&ast, "entry").unwrap())).unwrap();
+    let image = Arc::new(CodeImage::new(1, [0;32], 1, ()));
+    let deadline = Instant::now() + std::time::Duration::from_secs(300);
+    let run = |stop, shared: Option<u64>, deadline, slice| {
+        let build = || Frame::with_executable(image.clone(), exe.clone(), &[Value::U64(40), Value::U64(stop)],
+            Options { deadline, shared: shared.map(|fuel| Arc::new(SharedBudget::new(fuel, 0))),
+                ..Default::default() }).unwrap();
+        hits::reset();
+        compare_frames(build(), build(), slice)
+    };
+    for slice in [1, 7, 4096] {
+        for (shared, deadline) in [(None, Some(deadline)), (Some(10_000), None), (Some(10_000), Some(deadline))] {
+            assert!(matches!(run(40, shared, deadline, slice), Poll::Complete(_)));
+            if slice == 4096 { assert!(hits::LEAVES.get() >= 38); }
+            assert_eq!(run(23, shared, deadline, slice), Poll::Failed(Error::Machine(Fault::Arithmetic)));
+        }
+    }
+    for limit in 12..38 {
+        assert_eq!(run(40, Some(limit), Some(deadline), 4096), Poll::Failed(Error::FuelExceeded));
+    }
+    let build = || Frame::with_executable(image.clone(), exe.clone(), &[Value::U64(40), Value::U64(40)],
+        Options { deadline: Some(deadline), ..Default::default() }).unwrap();
+    let mut fast = build();
+    let mut reference = build();
+    reference.generic_jit_only = true;
+    hits::reset();
+    assert_eq!(fast.poll(75), Poll::Yielded);
+    assert_eq!(reference.poll(75), Poll::Yielded);
+    assert!(hits::LEAVES.get() > 0);
+    let expired = Some(Instant::now());
+    fast.options.deadline = expired;
+    reference.options.deadline = expired;
+    assert_eq!(compare_frames(fast, reference, 75), Poll::Failed(Error::DeadlineExceeded));
+}
+
+#[test]
+fn scalar_record_projection_and_sum_views() {
+    use crate::resumable_jit::scalar_test_counters as hits;
+    let src = "struct Row { x:u64, y:u64 }
+        async fn entry(rows:Vec<Row>,n:u64)->u64{i:u64=0;acc:u64=0;while i<n{
+        row=rows[i%3];acc+=row.x+row.y;i+=1;}return acc;}";
+    let rows = Value::Vector {
+        elements: (1..=3)
+            .map(|i| Value::Record(vec![Value::U64(i), Value::U64(i * 2)]))
+            .collect(),
+        capacity: 3,
+    };
+    for slice in [1, 7, 4096] {
+        hits::reset();
+        assert_eq!(
+            compare_kernel(src, &[rows.clone(), Value::U64(60)], Options::default(), slice),
+            Poll::Complete(Some(Value::U64(360)))
+        );
+        assert!(hits::ROWS.get() >= 55, "row projections {}", hits::ROWS.get());
+    }
+    let sums = "async fn entry(x:Option<u64>,n:u64)->u64{i:u64=0;acc:u64=0;while i<n{acc+=case x of Some(v)->v;None->1 end;i+=1;}return acc;}";
+    for (v, result) in [(Value::Some(Box::new(Value::U64(7))), 420), (Value::None, 60)] {
+        hits::reset();
+        assert_eq!(
+            compare_kernel(sums, &[v, Value::U64(60)], Options::default(), 7),
+            Poll::Complete(Some(Value::U64(result)))
+        );
+        assert!(hits::READS.get() > 50);
+    }
+}
+
+#[test]
+fn scalar_owned_collection_updates_and_capacity() {
+    use crate::resumable_jit::scalar_test_counters as hits;
+    let bodies = [
+        (
+            "a:Vec<u64>=vec_with_capacity(n);while i<n{vec_push(a,i);i+=1;}return vec_capacity(a)+a[n-1];",
+            119,
+        ),
+        (
+            "b:Binary=<<>>;while i<n{binary_push(b,i);i+=1;}return b[n-1];",
+            59,
+        ),
+        (
+            "a:Vec<u64>=vec_from([i,i]);while i<n{a[i%2]=i;i+=1;}return a[0]+a[1];",
+            117,
+        ),
+    ];
+    for (body, expected) in bodies {
+        let src = format!("async fn entry(n:u64)->u64{{i:u64=0;{body}}}");
+        hits::reset();
+        for slice in [1, 7, 4096] {
+            assert_eq!(
+                compare_kernel(&src, &[Value::U64(60)], Options::default(), slice),
+                Poll::Complete(Some(Value::U64(expected)))
+            );
+        }
+        assert!(hits::UPDATES.get() > 10, "no in-place updates in {body}");
+    }
+}
+
+#[test]
+fn sibling_helper_invocations_validate_their_own_parameters() {
+    use crate::resumable_jit::scalar_test_counters as hits;
+    let source = "fn calc(a:Vec<u64>,n:u64)->u64{i:u64=0;acc:u64=0;while i<n{acc+=a[0];i+=1;}return acc;}
+        async fn entry(a:Vec<u64>,b:Vec<u64>,n:u64)->u64{x=calc(a,n);return x+calc(b,n);}";
+    let args = vec![
+        Value::Vector {
+            elements: vec![Value::U64(1); 64],
+            capacity: 64,
+        },
+        Value::Vector {
+            elements: vec![Value::U64(3); 128],
+            capacity: 128,
+        },
+        Value::U64(20),
+    ];
+    let mut execution = frame(source, &args, Options::default());
+    let root = Arc::new(execution.plan.segments()[0].function.clone());
+    let mut helper = execution
+        .plan
+        .helpers()
+        .iter()
+        .find(|h| h.name == "calc")
+        .unwrap()
+        .clone();
+    // Use the immutable parameter directly. The frontend normally emits an
+    // identity Phi for it, whose initial write would invalidate the old proof.
+    let vector = helper.parameters[0];
+    let limit = helper.parameters[1];
+    for block in &mut helper.blocks {
+        for op in &mut block.operations {
+            match op {
+                nested::Op::Phi { dest, sources }
+                    if helper.kinds[dest.0] == helper.signature.parameters[0] =>
+                {
+                    helper.kinds[dest.0] = ValueShape::U64;
+                    for (_, source) in sources {
+                        *source = limit;
+                    }
+                }
+                nested::Op::Index { source, .. } => *source = vector,
+                _ => {}
+            }
+        }
+    }
+    let functions = std::collections::HashMap::from([
+        (root.name.clone(), root.clone()),
+        (helper.name.clone(), Arc::new(helper)),
+    ]);
+    execution.machine = Some(
+        Machine::with_output_functions_owned(execution.code.clone(), root, Arc::new(functions), args)
+            .unwrap()
+            .into(),
+    );
+    hits::reset();
+    let result = loop {
+        let p = execution.poll(4096);
+        if p != Poll::Yielded {
+            break p;
+        }
+    };
+    assert_eq!(result, Poll::Complete(Some(Value::U64(80))));
+    assert_eq!(hits::seq_elem_checks(), 64 + 128);
+    assert!(hits::index_executions() >= 36);
+}
+
+#[test]
+fn collection_aliases_and_failed_updates_match_the_generic_checkpoint() {
+    let src = "async fn entry(n:u64)->u64{i:u64=0;a:Vec<u64>=vec_from([n,n]);total:u64=0;
+        while i<n{old=clone(a);a[i%2]=i;total+=old[i%2];i+=1;}return total;}";
+    assert!(matches!(
+        compare_kernel(src, &[Value::U64(32)], Options::default(), 7),
+        Poll::Complete(_)
+    ));
+    let bad =
+        "async fn entry(n:u64)->u64{i:u64=0;b:Binary=<<>>;while i<n{binary_push(b,i);i+=1;}return len(b);}";
+    assert!(matches!(
+        compare_kernel(bad, &[Value::U64(260)], Options::default(), 7),
+        Poll::Failed(Error::Machine(Fault::InvalidValue(_)))
+    ));
+    let bad = "async fn entry(n:u64)->u64{i:u64=0;a:Vec<u64>=vec_from([n,n]);while i<n{a[i]=i;i+=1;}return len(a);}";
+    assert!(matches!(
+        compare_kernel(bad, &[Value::U64(4)], Options::default(), 1),
+        Poll::Failed(Error::Machine(Fault::InvalidValue(_)))
+    ));
+}
+
+#[test]
+fn scalar_capacity_reads_logical_reservation_and_leaf_respects_memory_pressure() {
+    use crate::resumable_jit::scalar_test_counters as hits;
+    let src = "async fn entry(a:Vec<u64>,n:u64)->u64{i:u64=0;total:u64=0;while i<n{total+=vec_capacity(a);i+=1;}return total;}";
+    hits::reset();
+    assert_eq!(
+        compare_kernel(
+            src,
+            &[
+                Value::Vector {
+                    elements: vec![],
+                    capacity: 17
+                },
+                Value::U64(30)
+            ],
+            Options::default(),
+            7
+        ),
+        Poll::Complete(Some(Value::U64(510)))
+    );
+    assert!(hits::READS.get() >= 25);
+    let src = "fn compute(x:u64)->u64{return (x+1)*3%47;}
+        async fn entry(n:u64)->u64{i:u64=0;x:u64=1;while i<n{x=compute(x);i+=1;}return x;}";
+    let args = [Value::U64(32)];
+    let mut oracle = frame(src, &args, Options::default());
+    oracle.generic_jit_only = true;
+    while oracle.poll(7) == Poll::Yielded {}
+    let peak = oracle.statistics().peak_memory_bytes;
+    assert_eq!(
+        compare_kernel(
+            src,
+            &args,
+            Options {
+                max_memory_bytes: peak - 1,
+                ..Default::default()
+            },
+            7
+        ),
+        Poll::Failed(Error::MemoryExceeded)
+    );
+    assert!(matches!(
+        compare_kernel(
+            src,
+            &args,
+            Options {
+                max_memory_bytes: peak,
+                ..Default::default()
+            },
+            7
+        ),
+        Poll::Complete(_)
+    ));
+}
+
+#[test]
+fn scalar_extract_preserves_wrong_variant_at_the_original_operation() {
+    let src = "async fn entry(x:Result<u64,u64>,n:u64)->u64{i:u64=0;total:u64=0;
+        while i<n{total+=case x of Ok(v)->v;Err(e)->e end;i+=1;}return total;}";
+    let args = [Value::Ok(Box::new(Value::U64(3))), Value::U64(25)];
+    let build = || {
+        let mut execution = frame(src, &args, Options::default());
+        let mut root = execution.plan.segments()[0].function.clone();
+        let mut changed = false;
+        // Both variants have the same payload type. An unguarded extraction is
+        // valid MIR and must report WrongVariant without writing its destination.
+        for op in root.blocks.iter_mut().flat_map(|b| &mut b.operations) {
+            if let nested::Op::Extract { variant, .. } = op {
+                if *variant == crate::SumVariant::Ok {
+                    *variant = crate::SumVariant::Err;
+                    changed = true;
+                }
+            }
+        }
+        assert!(changed);
+        let root = Arc::new(root);
+        let functions = Arc::new(HashMap::from([(root.name.clone(), root.clone())]));
+        execution.machine = Some(
+            Machine::with_output_functions_owned(execution.code.clone(), root, functions, args.to_vec())
+                .unwrap()
+                .into(),
+        );
+        execution
+    };
+    assert_eq!(
+        compare_frames(build(), build(), 7),
+        Poll::Failed(Error::Machine(Fault::WrongVariant))
+    );
+}
+
+#[test]
+fn scalar_leaf_prices_large_argument_lists_at_the_call_site() {
+    let src = "fn f(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64,h:u64,j:u64)->u64{return a+j;}
+        async fn entry(n:u64)->u64{i:u64=0;x:u64=0;while i<n{x=f(x,i,i,i,i,i,i,i,i);i+=1;}return x;}";
+    for slice in [1, 8, 64] {
+        assert_eq!(
+            compare_kernel(src, &[Value::U64(20)], Options::default(), slice),
+            Poll::Complete(Some(Value::U64(190)))
+        );
+    }
+}
+
+#[test]
+fn scalar_checkpoint_prices_aggregate_elements_before_updating_the_vector() {
+    let src = "struct Row { a:u64, b:u64 } async fn entry(r:Row,n:u64)->u64{
+        i:u64=0;rows:Vec<Row>=vec_with_capacity(n);
+        while i<n{vec_push(rows,r);i+=1;}rows[0]=r;return rows[n-1].a+len(rows);}";
+    let args = [Value::Record(vec![Value::U64(9), Value::U64(4)]), Value::U64(40)];
+    for slice in [1, 7, 4096] {
+        assert_eq!(
+            compare_kernel(src, &args, Options::default(), slice),
+            Poll::Complete(Some(Value::U64(49)))
+        );
+    }
+    assert!(crate::resumable_jit::scalar_test_counters::RECORD_PUSHES.get() >= 30);
+}
+
+#[test]
+fn scalar_named_enum_and_result_select_only_the_active_payload() {
+    let cases = [
+        ("enum Pair{L(u64),R(u64)} async fn entry(x:Pair,n:u64)->u64{i:u64=0;s:u64=0;while i<n{s+=case x of Pair::L(a)->a;Pair::R(b)->b+1 end;i+=1;}return s;}",
+         Value::Variant{tag:1,payload:Some(Box::new(Value::U64(3)))}),
+        ("async fn entry(x:Result<u64,u64>,n:u64)->u64{i:u64=0;s:u64=0;while i<n{s+=case x of Ok(a)->a;Err(b)->b+1 end;i+=1;}return s;}",
+         Value::Err(Box::new(Value::U64(3)))),
+    ];
+    for (guest, input) in cases {
+        assert_eq!(compare_kernel(guest,&[input,Value::U64(16)],Options::default(),1),Poll::Complete(Some(Value::U64(64))));
+        assert!(crate::resumable_jit::scalar_test_counters::READS.get() >= 15);
+    }
+}
+#[test]
+fn word_map_updates_preserve_removed_values_and_control_boundaries() {
+    let src = "async fn entry(n:u64)->u64{
+        m:Map<u64,u64>=#{}; i:u64=0;
+        while i<n {map_put(m,i,i+1); i+=1;}
+        saved=clone(m); i=0; total:u64=0;
+        while i<n {
+            map_put(m,i,i+10);
+            x=case map_remove(m,i) of Some(v)->v; None->0 end;
+            y=case map_remove(m,i) of Some(v)->v; None->1 end;
+            total+=x+y; i+=1;
+        }
+        return total+len(m)+len(saved);
+    }";
+    let ast=ucellc_parser::parse(src).unwrap();
+    let exe=Executable::prepare(Arc::new(ucellc_async_mir::owned::lower_program(&ast,"entry").unwrap())).unwrap();
+    let image=Arc::new(CodeImage::new(1,[0;32],1,()));
+    let deadline=Instant::now()+std::time::Duration::from_secs(300);
+    for slice in [1,7,4096] {
+        for (fuel,memory) in [(10_000_000,64<<20),(41,64<<20),(10_000_000,10_000)] {
+            let build=|| Frame::with_executable(image.clone(),exe.clone(),&[Value::U64(64)],
+                Options{shared:Some(Arc::new(SharedBudget::new(fuel,0))),deadline:Some(deadline),
+                    max_memory_bytes:memory,..Options::default()}).unwrap();
+            let out=compare_frames(build(),build(),slice);
+            if fuel==41 { assert_eq!(out,Poll::Failed(Error::FuelExceeded)); }
+            else if memory==10_000 { assert_eq!(out,Poll::Failed(Error::MemoryExceeded)); }
+            else { assert_eq!(out,Poll::Complete(Some(Value::U64(2784)))); }
+        }
+    }
+}
+
+#[test]
+fn phi_proofs_and_recycled_calls_on_original_workloads() {
+    use crate::call_stack::{FRESH_FRAMES, REUSED_FRAMES};
+    use crate::resumable_jit::scalar_test_counters as hits;
+    let kernels = include_str!("../../../tests/performance/four-language/kernels.cer");
+    let prefix = kernels.split_once("struct Node").unwrap().0;
+    for (name, result, expected_fuel) in [
+        ("binary_search", 792_582_709, 2_751_295),
+        ("recursion", 166_908, 13_626),
+    ] {
+        let source = format!("{prefix} async fn entry(n:u64,seed:u64)->u64{{return {name}(n,seed);}}");
+        let ast = ucellc_parser::parse(&source).unwrap();
+        let exe = Executable::prepare(Arc::new(
+            ucellc_async_mir::owned::lower_program(&ast, "entry").unwrap(),
+        )).unwrap();
+        let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
+        let build = |n, options| Frame::with_executable(
+            image.clone(), exe.clone(), &[Value::U64(n), Value::U64(7)], options,
+        ).unwrap();
+        let mut f = build(1024, Options::default());
+        hits::reset();
+        FRESH_FRAMES.set(0);
+        REUSED_FRAMES.set(0);
+        loop {
+            match f.poll(4096) {
+                Poll::Yielded => continue,
+                outcome => { assert_eq!(outcome, Poll::Complete(Some(Value::U64(result)))); break; }
+            }
+        }
+        assert_eq!(f.statistics().fuel_used, expected_fuel);
+        if name == "binary_search" {
+            assert_eq!((hits::SEQ_SCANS.get(), hits::seq_elem_checks()), (1, 1024));
+        } else {
+            assert!(FRESH_FRAMES.get() <= crate::call_stack::MAX_CALL_DEPTH as u64);
+            assert!(REUSED_FRAMES.get() > 13_000);
+        }
+        eprintln!("{name}: scans={} elements={} fresh={} reused={}",
+            hits::SEQ_SCANS.get(), hits::seq_elem_checks(), FRESH_FRAMES.get(), REUSED_FRAMES.get());
+        for (slice, fuel, depth) in [(1, 113, 128), (3, 4096, 5), (4096, 10_000_000, 128)] {
+            let options = Options { fuel, max_depth: depth, ..Default::default() };
+            compare_frames(build(16, options.clone()), build(16, options), slice);
+        }
+    }
+}
+#[test]
+fn map_lengths_and_remove_case_share_native_writes() {
+    use crate::resumable_jit::scalar_test_counters as hits;
+    let src = "async fn entry(n:u64)->u64{
+        m:Map<u64,u64>=#{}; i:u64=0; t:u64=0;
+        while i<n {t+=len(m);map_put(m,i,i+1);t+=len(m);i+=1;}
+        i=0;while i<n {
+            t+=case map_remove(m,i) of Some(v)->v;None->0 end;
+            t+=case map_remove(m,i) of Some(v)->v;None->1 end;
+            i+=1;
+        }return t+len(m);}";
+    for slice in [1, 2, 7, 4096] {
+        let args = [Value::U64(64)];
+        let out = compare_kernel(src, &args, Options::default(), slice);
+        assert_eq!(out, Poll::Complete(Some(Value::U64(6240))));
+        if slice == 4096 {
+            assert!(hits::MAP_INSERTS.get() >= 50);
+            assert!(hits::MAP_LENGTHS.get() >= 100);
+            assert!(hits::REMOVE_OPTIONS.get() >= 100);
+        }
+        for (fuel, memory) in [(41, 64 << 20), (10_000_000, 10_000)] {
+            let options = Options { fuel, max_memory_bytes: memory, ..Options::default() };
+            assert!(matches!(compare_kernel(src, &args, options, slice), Poll::Failed(_)));
+        }
+        let fault = src.replace("Some(v)->v;None->0", "Some(v)->v/(16-v);None->0");
+        assert_eq!(compare_kernel(&fault, &args, Options::default(), slice),
+                   Poll::Failed(Error::Machine(Fault::Arithmetic)));
+    }
+}
+
+#[test]
+fn vec_write_destination_indexes_keep_the_read_only_path() {
+    use crate::resumable_jit::scalar_test_counters as hits;
+    let prefix = "async fn entry(n:u64)->u64{v:Vec<u64>=vec_with_capacity(n);i:u64=0;t:u64=0;";
+    for (body, result, scans) in [
+        ("while i<n{vec_insert(v,i,i);t+=v[i];i+=1;}", 2016, 0),
+        ("while i<n{vec_insert(v,i,i);if i%2==0 -> begin t+=v[i];end end i+=1;}", 992, 0),
+        ("while i<n{vec_insert(v,i,i);i+=1;}i=0;while i<8*n{t+=v[i%n];i+=1;}", 16128, 1),
+    ] {
+        let source = format!("{prefix}{body}return t;}}");
+        for slice in [1, 7, 4096] {
+            assert_eq!(compare_kernel(&source, &[Value::U64(64)], Options::default(), slice),
+                       Poll::Complete(Some(Value::U64(result))));
+            if slice == 4096 {
+                assert!(hits::INSERTS.get() >= 50);
+                assert_eq!(hits::SEQ_SCANS.get(), scans);
+            }
+        }
+    }
 }

@@ -4,6 +4,12 @@ use super::*;
 
 pub(super) type Primitive = Box<dyn Fn(&mut Machine) -> Result<(), Fault> + Send + Sync>;
 
+/// Keep construction and its observable allocation footprint identical in
+/// managed code and when the kernel reuses an initialized result slot.
+pub(super) fn record_fields(fields: &[Reg], mut read: impl FnMut(Reg) -> Result<Value, Fault>) -> Result<Vec<Value>, Fault> {
+    fields.iter().map(|r| read(*r)).collect()
+}
+
 macro_rules! primitives {
  ($machine:ident,$moved:ident; $( $kind:ident { $($field:ident),* } => $operation:expr, )*) => {
   impl Machine {
@@ -109,12 +115,7 @@ primitives!(machine,moved;
     left.extend_from_slice(right);machine.write(*dest,Value::Bytes(left))
    },
  BinaryPush{dest,source,value} => machine.push_binary(*dest,*source,*value,moved),
- VecPush{dest,source,value} => {
-    let (mut elements,capacity)=machine.vector(*source,moved)?;
-    let capacity=machine.grown_capacity(*source,capacity,elements.len()+1)?;
-    elements.push(machine.read(*value)?);
-    machine.write_built(*dest,Value::Vector{elements,capacity})
-   },
+ VecPush{dest,source,value} => machine.push_vector(*dest,*source,*value,moved),
  VecInsert{dest,source,index,value} => {
     let (mut elements,capacity)=machine.vector(*source,moved)?;
     let index=machine.sequence_index(*index)?;
@@ -285,7 +286,7 @@ primitives!(machine,moved;
     machine.write(*dest,result)
    },
  Record{dest,fields} => {
-    let values=fields.iter().map(|r|machine.read(*r)).collect::<Result<Vec<_>,_>>()?;
+    let values=record_fields(fields,|r|machine.read(r))?;
     machine.write_built(*dest,Value::Record(values))
    },
  Field{dest,source,index} => {

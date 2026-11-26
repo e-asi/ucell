@@ -5,6 +5,17 @@ use ucellc_mir::{
     sum_layout::ValueShape,
 };
 
+/// Compile-time-only diagnostic switch (`UCELL_JIT_DIAG=1`). Never checked on
+/// hot runtime loops; adds zero overhead to generated JIT code.
+pub(crate) fn diag_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("UCELL_JIT_DIAG")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
+    })
+}
+
 pub(crate) struct Schedule {
     pub order: Vec<usize>,
     pub headers: Vec<bool>,
@@ -90,8 +101,11 @@ pub(crate) fn fixed_instruction(f: &Function, op: &Op) -> bool {
         | Op::Test { .. }
         | Op::MapNew { .. }
         | Op::BinaryNew { .. } => true,
+        Op::Phi { dest, .. } => match &f.kinds[dest.0] {
+            ValueShape::Result(ok, err) => [ok, err].iter().all(|arm| constant_work(arm).is_some_and(|n| n < 8)),
+            _ => small(*dest),
+        },
         Op::Const { dest, .. }
-        | Op::Phi { dest, .. }
         | Op::Clone { dest, .. }
         | Op::Record { dest, .. }
         | Op::Field { dest, .. }
@@ -100,6 +114,15 @@ pub(crate) fn fixed_instruction(f: &Function, op: &Op) -> bool {
         Op::Make { payload, .. } => payload.is_none_or(small),
         Op::Equal { left, .. } | Op::Binary { left, .. } => small(*left),
         Op::Unary { .. } => true,
+        Op::Index { source, dest, .. } => {
+            matches!(
+                f.kinds[source.0],
+                ValueShape::Binary
+                    | ValueShape::Array(_, _)
+                    | ValueShape::Slice(_)
+                    | ValueShape::Vector(_)
+            ) && small(*dest)
+        }
         Op::Call { name, .. } | Op::CallUnit { name, .. } => {
             ucellc_parser::value_builtins::ValueBuiltin::from_name(name).is_some()
                 || (!ucellc_mir::heap_codec::is_builtin(name)

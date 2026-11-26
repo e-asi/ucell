@@ -137,7 +137,9 @@ pub struct Machine{
  active_body:Option<(Arc<Function>,Arc<resumable_jit::Body>)>,
  pub(crate) vectors:Option<Arc<ucellc_mir::vector_liveness::VectorPlan>>,
 }
-struct RegisterBudget{costs:Vec<usize>,live:usize}
+struct RegisterBudget{costs:Vec<usize>,live:usize,views:Option<resumable_jit::ViewCache>}
+#[derive(Default)]
+struct RegisterBuffers{registers:Vec<Option<Value>>,costs:Vec<usize>}
 impl Machine{
  pub fn new(
   code:Arc<CodeImage>,function:Arc<Function>,
@@ -174,15 +176,17 @@ impl Machine{
     ));
    }
   }
-  let (registers,memory)=Self::argument_registers(&function,parameters.into_iter().map(Ok),false)?;
+  let (registers,memory)=Self::argument_registers(&function,parameters.into_iter().map(Ok),false,RegisterBuffers::default())?;
   Ok(Self{code,function,registers,
    cursor:Cursor{block:0,next_op:0,entered:false,predecessor:None},
    terminal:false,memory:Some(memory),calls:None,vectors:None,jit:None,active_body:None})
  }
- fn argument_registers(function:&Function,arguments:impl Iterator<Item=Result<Value,Fault>>,verified:bool)
+ fn argument_registers(function:&Function,arguments:impl Iterator<Item=Result<Value,Fault>>,verified:bool,buffers:RegisterBuffers)
   ->Result<(Vec<Option<Value>>,RegisterBudget),Fault>{
-  let mut registers=vec![None;function.kinds.len()];
-  let mut memory=RegisterBudget{costs:vec![0;function.kinds.len()],live:0};
+  let RegisterBuffers{mut registers,mut costs}=buffers;
+  registers.resize_with(function.kinds.len(),||None);
+  costs.resize(function.kinds.len(),0);
+  let mut memory=RegisterBudget{costs,live:0,views:None};
   for ((&r,argument),shape) in function.parameters.iter().zip(arguments).zip(&function.signature.parameters){
    let value=argument?;
    if !verified{shape.validate_value(&value).map_err(|e|Fault::InvalidValue(e.0))?;}
@@ -203,7 +207,7 @@ impl Machine{
  pub(crate) fn clear_values(&mut self){
   self.registers.clear();
   if let Some(calls)=&mut self.calls{calls.clear();}
-  if let Some(memory)=&mut self.memory{memory.costs.clear();memory.live=0;}
+  if let Some(memory)=&mut self.memory{memory.costs.clear();memory.live=0;memory.views=None;}
  }
  pub(crate) fn rebudget(&mut self)->Result<(),Fault>{
   if self.memory.is_none(){return Ok(());}
@@ -214,7 +218,7 @@ impl Machine{
     .ok_or_else(||Fault::InvalidValue("managed frame exceeds 64 MiB logical value budget".into()))?;
    costs.push(cost);
   }
-  self.memory=Some(RegisterBudget{costs,live});Ok(())
+  self.memory=Some(RegisterBudget{costs,live,views:None});Ok(())
  }
  fn kind(&self,r:Reg)->Result<&ValueShape,Fault>{
   self.function.kinds.get(r.0)
@@ -229,6 +233,9 @@ impl Machine{
  fn take_return(&mut self,r:Reg)->Result<Value,Fault>{
   let value=self.registers.get_mut(r.0).and_then(Option::take)
    .ok_or_else(||Fault::InvalidPlan(format!("SSA register {} unavailable",r.0)))?;
+  if !is_scalar_value(&value){
+   if let Some(cache)=self.memory.as_mut().and_then(|m|m.views.as_mut()){cache.invalidate(r);}
+  }
   if let Some(memory)=&mut self.memory{
    let cost=memory.costs.get_mut(r.0).ok_or_else(||Fault::InvalidPlan("missing register budget".into()))?;
    memory.live=memory.live.checked_sub(*cost).ok_or(Fault::MemoryExceeded)?;*cost=0;
@@ -262,9 +269,12 @@ impl Machine{
   self.store(r,value)
  }
  fn store(&mut self,r:Reg,value:Value)->Result<(),Fault>{
+  self.store_with_cost(r,value,None)
+ }
+ fn store_with_cost(&mut self,r:Reg,value:Value,known_cost:Option<usize>)->Result<(),Fault>{
   if let Some(memory)=&mut self.memory{
    let shape=self.function.kinds.get(r.0).ok_or_else(||Fault::InvalidPlan("unknown typed register".into()))?;
-   let cost=eval::typed_logical_bytes(&value,shape)?;
+   let cost=match known_cost{Some(bytes)=>bytes,None=>eval::typed_logical_bytes(&value,shape)?};
    let previous=memory.costs.get_mut(r.0).ok_or_else(||Fault::InvalidPlan("missing register budget".into()))?;
    let live=memory.live.checked_sub(*previous).and_then(|live|live.checked_add(cost))
     .filter(|total|total.checked_add(self.calls.as_ref().map_or(0,|calls|calls.bytes())).is_some_and(|sum|sum<=MAX_MANAGED_FRAME_BYTES))
@@ -273,9 +283,17 @@ impl Machine{
   }
   let dest=self.registers.get_mut(r.0)
    .ok_or_else(||Fault::InvalidPlan("SSA destination out of bounds".into()))?;
+  if !is_scalar_value(&value)||dest.as_ref().is_some_and(|old|!is_scalar_value(old)){
+   if let Some(cache)=self.memory.as_mut().and_then(|m|m.views.as_mut()){cache.invalidate(r);}
+  }
   *dest=Some(value);
   Ok(())
  }
+}
+fn is_scalar_value(value:&Value)->bool{
+ matches!(value,Value::I64(_)|Value::U64(_)|Value::Bool(_)|Value::Char(_)|Value::Float(_))
+}
+impl Machine{
  /// Simultaneously transfer all incoming Phi values before overwriting
  /// a single target. A loop backedge can read the previous Phi value.
  fn enter(&mut self)->Result<(),Fault>{
@@ -317,28 +335,47 @@ impl Machine{
   self.cursor.entered=true;
   Ok(())
  }
+ fn move_phi(&mut self,source:Reg,dest:Reg)->Result<(),Fault>{
+  let value=self.registers[source.0].take().ok_or_else(||unavailable_register(source))?;
+  if let Some(memory)=&mut self.memory{
+   let cost=std::mem::take(&mut memory.costs[source.0]);
+   memory.live-=std::mem::replace(&mut memory.costs[dest.0],cost);
+   if let Some(cache)=&mut memory.views{
+    let proof=cache.proof(source);
+    cache.invalidate(source);cache.invalidate(dest);cache.restore_proof(dest,proof);
+   }
+  }
+  self.registers[dest.0]=Some(value);Ok(())
+ }
  fn enter_phi_edge(&mut self,edge:&ucellc_mir::vector_liveness::PhiEdge)->Result<(),Fault>{
   let count=edge.assignments.len();
   if !edge.requires_staging{
    for phi in &edge.assignments{
     if phi.source==phi.dest{continue;}
-    let value=match phi.transfer{
-     ucellc_mir::vector_liveness::Transfer::Move=>self.take_return(phi.source)?,
-     ucellc_mir::vector_liveness::Transfer::Copy=>self.read(phi.source)?,
-    };
-    self.write(phi.dest,value)?;
+    // Both SSA registers have the same verified shape. A moved allocation
+    // keeps its exact cost, including spare backing capacity.
+    match phi.transfer{
+     ucellc_mir::vector_liveness::Transfer::Move=>self.move_phi(phi.source,phi.dest)?,
+     ucellc_mir::vector_liveness::Transfer::Copy=>self.store(phi.dest,self.read(phi.source)?)?,
+    }
    }
   }else{
    let mut staged=Vec::with_capacity(count);
    for phi in &edge.assignments{
     if phi.source==phi.dest{continue;}
-    let value=match phi.transfer{
-     ucellc_mir::vector_liveness::Transfer::Move=>self.take_return(phi.source)?,
-     ucellc_mir::vector_liveness::Transfer::Copy=>self.read(phi.source)?,
+    let (value,proof)=match phi.transfer{
+     ucellc_mir::vector_liveness::Transfer::Move=>{
+      let proof=self.memory.as_ref().and_then(|m|m.views.as_ref()).and_then(|cache|cache.proof(phi.source));
+      (self.take_return(phi.source)?,proof)
+     }
+     ucellc_mir::vector_liveness::Transfer::Copy=>(self.read(phi.source)?,None),
     };
-    staged.push((phi.dest,value));
+    staged.push((phi.dest,value,proof));
    }
-   for(dest,value)in staged{self.write(dest,value)?;}
+   for(dest,value,proof)in staged{
+    self.store(dest,value)?;
+    if let Some(cache)=self.memory.as_mut().and_then(|m|m.views.as_mut()){cache.restore_proof(dest,proof);}
+   }
   }
   self.cursor.next_op=count;
   self.cursor.entered=true;
@@ -347,15 +384,18 @@ impl Machine{
  fn variant(&self,source:Reg,which:SumVariant)->Result<(bool,Option<&Value>),Fault>{
   self.kind(source)?.tag_of(which)
    .map_err(|e|Fault::InvalidPlan(e.0))?;
-  let (actual,payload)=match self.read_ref(source)?{
+  let (actual,payload)=Self::sum_parts(self.read_ref(source)?).ok_or_else(||Fault::InvalidValue("non-sum tag operand".into()))?;
+  Ok((actual==which,payload))
+ }
+ fn sum_parts(value:&Value)->Option<(SumVariant,Option<&Value>)>{
+  Some(match value{
    Value::None=>(SumVariant::None,None),
    Value::Some(v)=>(SumVariant::Some,Some(v.as_ref())),
    Value::Ok(v)=>(SumVariant::Ok,Some(v.as_ref())),
    Value::Err(v)=>(SumVariant::Err,Some(v.as_ref())),
    Value::Variant{tag,payload}=>(SumVariant::Named(*tag),payload.as_deref()),
-   _=>return Err(Fault::InvalidValue("non-sum tag operand".into())),
-  };
-  Ok((actual==which,payload))
+   _=>return None,
+  })
  }
  pub(crate) fn record_return(&mut self,dest:Reg,fields:&[Reg])->Result<(),Fault>{
   for r in fields{self.read_ref(*r)?;}
@@ -377,6 +417,27 @@ impl Machine{
    Value::Vector{elements,capacity}=>Ok((elements,capacity)),
    _=>Err(Fault::InvalidPlan("operation requires Vec".into())),
   }
+ }
+ fn push_vector(&mut self,dest:Reg,source:Reg,value:Reg,moved:bool)->Result<(),Fault>{
+  // A moved vector retains all old allocations. Cloning can shrink spare
+  // capacity at any nesting level, so only reuse the cost on ownership transfer.
+  let previous=if moved&&self.memory.is_some(){Some(self.register_bytes(source)?)}else{None};
+  let (mut elements,capacity)=self.vector(source,moved)?;
+  let old_slots=capacity.max(elements.capacity());
+  let capacity=self.grown_capacity(source,capacity,elements.len()+1)?;
+  let item=self.read(value)?;
+  let child=if previous.is_some()&&!is_scalar_value(&item){
+   eval::typed_logical_bytes(&item,self.kind(value)?)?-std::mem::size_of::<Value>()
+  }else{0};
+  elements.push(item);
+  let cost=previous.map(|bytes|{
+   let slots=capacity.max(elements.capacity())-old_slots;
+   slots.checked_mul(std::mem::size_of::<Value>()).and_then(|growth|bytes.checked_add(growth))
+    .and_then(|n|n.checked_add(child)).ok_or(Fault::MemoryExceeded)
+  }).transpose()?;
+  let result=Value::Vector{elements,capacity};
+  self.kind(dest)?.validate_built_value(&result).map_err(|e|Fault::InvalidValue(e.0))?;
+  self.store_with_cost(dest,result,cost)
  }
  fn grown_capacity(&self,source:Reg,capacity:usize,needed:usize)->Result<usize,Fault>{
   let maximum=self.kind(source)?.sequence_capacity().map_err(|e|Fault::InvalidPlan(e.0))?;
