@@ -31,6 +31,7 @@ pub mod eval;
 pub mod nif;
 mod cranelift_jit;
 pub(crate) mod resumable_jit;
+mod jit_fuel;
 mod resumable_values;
 mod jit;
 mod eval_bundles;
@@ -166,20 +167,25 @@ impl Machine{
     ));
    }
   }
+  let (registers,memory)=Self::argument_registers(&function,parameters.into_iter().map(Ok),false)?;
+  Ok(Self{code,function,registers,
+   cursor:Cursor{block:0,next_op:0,entered:false,predecessor:None},
+   terminal:false,memory:Some(memory),calls:None,vectors:None,jit:None,active_body:None})
+ }
+ fn argument_registers(function:&Function,arguments:impl Iterator<Item=Result<Value,Fault>>,verified:bool)
+  ->Result<(Vec<Option<Value>>,RegisterBudget),Fault>{
   let mut registers=vec![None;function.kinds.len()];
   let mut memory=RegisterBudget{costs:vec![0;function.kinds.len()],live:0};
-  for ((&r,value),shape) in function.parameters.iter().zip(parameters)
-   .zip(&function.signature.parameters){
-   shape.validate_value(&value).map_err(|e|Fault::InvalidValue(e.0))?;
-   let cost=eval::logical_value_bytes(&value)?;
+  for ((&r,argument),shape) in function.parameters.iter().zip(arguments).zip(&function.signature.parameters){
+   let value=argument?;
+   if !verified{shape.validate_value(&value).map_err(|e|Fault::InvalidValue(e.0))?;}
+   let cost=eval::typed_logical_bytes(&value,shape)?;
    memory.live=memory.live.checked_add(cost).filter(|total|*total<=MAX_MANAGED_FRAME_BYTES)
     .ok_or_else(||Fault::InvalidValue("managed frame exceeds 64 MiB logical value budget".into()))?;
    memory.costs[r.0]=cost;
    registers[r.0]=Some(value);
   }
-  Ok(Self{code,function,registers,
-   cursor:Cursor{block:0,next_op:0,entered:false,predecessor:None},
-   terminal:false,memory:Some(memory),calls:None,vectors:None,jit:None,active_body:None})
+  Ok((registers,memory))
  }
  pub fn cursor(&self)->Cursor{self.cursor}
  pub fn code_version(&self)->u64{self.code.version}
@@ -428,7 +434,11 @@ impl Machine{
     self.terminal=true;self.clear_values();return Poll::Failed(Fault::Cancelled);
    }
    if fuel==0{return Poll::Yielded;}
-   let result=self.jit_body().and_then(|body|body.run(&mut resumable_jit::MachineHost{machine:self,cancel},&mut fuel));
+   let result=self.take_jit_body().and_then(|pin|{
+    let outcome=pin.1.run(&mut resumable_jit::MachineHost{machine:self,cancel},&mut fuel);
+    self.active_body=Some(pin);
+    outcome
+   });
    match result{
     Ok(resumable_jit::Stop::Yielded)=>return Poll::Yielded,
     Ok(resumable_jit::Stop::Switched)=>{},

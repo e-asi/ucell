@@ -1,13 +1,14 @@
 //! Cooperative Cranelift code. Native basic blocks implement the guest CFG and
 //! resume dispatch. Runtime primitives operate on the frame's owned values.
 mod scalar;
+pub(crate) use scalar::FrameMachine;
 use super::{Completed, Fault, Machine};
 use ucellc_mir::nested::{Function, Op, Reg};
 use ucellc_mir::vector_liveness::VectorPlan;
 
 pub(crate) trait Host {
     fn machine(&mut self) -> &mut Machine;
-    fn before(&mut self, op: Option<&Op>) -> Result<(), Fault>;
+    fn before(&mut self, op: Option<&Op>, reduction: Option<crate::jit_fuel::Reduction>) -> Result<(), Fault>;
     fn after(&mut self) -> Result<(), Fault>;
     fn call(&mut self, name: &str, args: &[Reg], dest: Option<Reg>) -> Result<(), Fault> {
         self.machine().begin_call(name, args, dest)
@@ -62,12 +63,13 @@ type Entry = unsafe extern "C" fn(&mut Execution<'_>, u32) -> u32;
 type Action = Box<dyn Fn(&mut Execution<'_>) -> Result<u32, Fault> + Send + Sync>;
 
 struct Site {
+    reduction: Option<crate::jit_fuel::Reduction>,
     operation: Option<Op>,
     action: Action,
 }
 extern "C" fn invoke(exec: &mut Execution<'_>, site: &Site) -> u32 {
     boundary(exec, |exec| {
-        exec.host.before(site.operation.as_ref())?;
+        exec.host.before(site.operation.as_ref(), site.reduction)?;
         (site.action)(exec)
     })
 }
@@ -98,6 +100,7 @@ fn entry_site(
     use ucellc_mir::vector_liveness::{Phi, PhiEdge, Transfer};
     let Some(Op::Phi { sources, .. }) = block.operations.first() else {
         return Ok(Site {
+            reduction: None,
             operation: None,
             action: Box::new(|exec| {
                 let m = exec.host.machine();
@@ -142,6 +145,7 @@ fn entry_site(
         edges.push((pred.0, edge));
     }
     Ok(Site {
+        reduction: None,
         operation: None,
         action: Box::new(move |exec| {
             let m = exec.host.machine();
@@ -157,6 +161,7 @@ fn entry_site(
 }
 fn runtime_op(op: &Op, primitive: Primitive) -> Site {
     Site {
+        reduction: None,
         operation: Some(op.clone()),
         action: Box::new(move |exec| {
             let m = exec.host.machine();
@@ -171,6 +176,7 @@ fn call_site(op: &Op, name: &str, args: &[Reg], dest: Option<Reg>) -> Site {
     let name = name.to_owned();
     let args = args.to_owned();
     Site {
+        reduction: None,
         operation: Some(op.clone()),
         action: Box::new(move |exec| {
             exec.host.call(&name, &args, dest)?;
@@ -180,6 +186,7 @@ fn call_site(op: &Op, name: &str, args: &[Reg], dest: Option<Reg>) -> Site {
 }
 fn return_site(reply: Option<Reg>, captures: Option<Vec<Reg>>) -> Site {
     Site {
+        reduction: None,
         operation: None,
         action: Box::new(move |exec| {
             exec.complete = exec.host.returning(reply, captures.as_deref())?;
@@ -257,6 +264,7 @@ fn scalar_site(op: &Op, function: &Function) -> Option<(Site, Flow)> {
     });
     Some((
         Site {
+            reduction: None,
             operation: Some(op.clone()),
             action,
         },
@@ -305,6 +313,7 @@ fn exit_site(exit: &Exit, starts: &[(usize, usize)]) -> (Site, Flow) {
     };
     (
         Site {
+            reduction: None,
             operation: None,
             action,
         },
@@ -332,6 +341,7 @@ fn isa(speed: bool) -> Result<Arc<dyn TargetIsa>, String> {
     .clone()
 }
 pub(crate) struct Body {
+    pub(crate) ordinary: bool,
     pub(crate) scalar: Option<scalar::Kernel>,
     _code: CodeMemory,
     _sites: Box<[Site]>,
@@ -348,12 +358,13 @@ impl Body {
         function: &Function,
         plan: Option<&VectorPlan>,
     ) -> Result<Self, String> {
-        Self::compile(function, plan, false)
+        Self::compile(function, plan, false, true)
     }
     fn compile(
         function: &Function,
         plan: Option<&VectorPlan>,
         actor: bool,
+        guest_function: bool,
     ) -> Result<Self, String> {
         let mut count = 0usize;
         let starts: Vec<_> = function
@@ -373,6 +384,8 @@ impl Body {
         if count == 0 || count > u32::MAX as usize {
             return Err("invalid native resume table size".into());
         }
+        let reductions = (guest_function && crate::jit_fuel::ordinary(function))
+            .then(|| crate::jit_fuel::Schedule::new(function, true).costs);
         let mut sites = Vec::with_capacity(count);
         let mut flows = Vec::with_capacity(count);
         for (block_id, block) in function.blocks.iter().enumerate() {
@@ -426,6 +439,18 @@ impl Body {
             );
             sites.push(site);
             flows.push(flow);
+            if let Some(costs) = &reductions {
+                use crate::jit_fuel::{fixed_instruction, Reduction};
+                let (start, phis) = starts[block_id];
+                sites[start].reduction = Some(Reduction {
+                    base: costs[block_id],
+                    dynamic: block.operations[..phis].iter().any(|op| !fixed_instruction(function, op)),
+                });
+                for (site, op) in sites[start + 1..].iter_mut().zip(&block.operations[phis..]) {
+                    site.reduction = Some(Reduction { base: 0, dynamic: !fixed_instruction(function, op) });
+                }
+                sites.last_mut().unwrap().reduction = Some(Reduction { base: 0, dynamic: false });
+            }
         }
         let sites = sites.into_boxed_slice();
         let builder = JITBuilder::with_isa(isa(false)?, cranelift_module::default_libcall_names());
@@ -555,8 +580,9 @@ impl Body {
         let entry =
             unsafe { std::mem::transmute::<*const u8, Entry>(module.get_finalized_function(id)) };
         Ok(Self {
+            ordinary: reductions.is_some(),
             scalar: if actor {
-                scalar::Kernel::compile(function)?
+                scalar::Kernel::compile(function, reductions.as_deref())?
             } else {
                 None
             },
@@ -619,25 +645,31 @@ impl Body {
 /// Each prepared segment owns its cache. A code replacement installs a fresh
 /// cache; active frames keep their version alive until return.
 #[derive(Default)]
-pub(crate) struct Cache(
-    std::sync::Mutex<HashMap<String, Arc<OnceLock<Result<Arc<Body>, String>>>>>,
-);
+pub(crate) struct Cache {
+    bodies: std::sync::Mutex<HashMap<String, Arc<OnceLock<Result<Arc<Body>, String>>>>>,
+    segments: std::collections::HashSet<String>,
+}
 impl Cache {
+    // Compiler-generated effect/continuation segments keep their request
+    // tariff. Ordinary helpers reachable from them share the native tariff.
+    pub(crate) fn with_segments(names: impl IntoIterator<Item=String>) -> Self {
+        Self { segments: names.into_iter().collect(), ..Self::default() }
+    }
     pub(crate) fn get(
         &self,
         function: &Function,
         plan: Option<&VectorPlan>,
     ) -> Result<Arc<Body>, Fault> {
-        let slot = super::lock(&self.0)
+        let slot = super::lock(&self.bodies)
             .entry(function.name.clone())
             .or_default()
             .clone();
-        slot.get_or_init(|| Body::compile(function, plan, true).map(Arc::new))
+        slot.get_or_init(|| Body::compile(function, plan, true, !self.segments.contains(&function.name)).map(Arc::new))
             .clone()
             .map_err(Fault::InvalidPlan)
     }
     pub(crate) fn is_compiled(&self) -> bool {
-        super::lock(&self.0)
+        super::lock(&self.bodies)
             .values()
             .any(|slot| slot.get().is_some_and(Result::is_ok))
     }
@@ -651,7 +683,7 @@ impl Host for MachineHost<'_> {
     fn machine(&mut self) -> &mut Machine {
         self.machine
     }
-    fn before(&mut self, _op: Option<&Op>) -> Result<(), Fault> {
+    fn before(&mut self, _op: Option<&Op>, _reduction: Option<crate::jit_fuel::Reduction>) -> Result<(), Fault> {
         if self
             .cancel
             .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
@@ -666,15 +698,17 @@ impl Host for MachineHost<'_> {
     }
 }
 impl Machine {
-    pub(super) fn jit_body(&mut self) -> Result<Arc<Body>, Fault> {
-        if let Some((active, body)) = &self.active_body {
-            if Arc::ptr_eq(active, &self.function) {
-                return Ok(Arc::clone(body));
+    /// Move the code pin out while the host mutates the frame. Restoring the
+    /// pair at a yield avoids touching a shared refcount on every time slice.
+    pub(super) fn take_jit_body(&mut self) -> Result<(Arc<Function>, Arc<Body>), Fault> {
+        if let Some(pin) = self.active_body.take() {
+            if Arc::ptr_eq(&pin.0, &self.function) {
+                return Ok(pin);
             }
         }
-        let cache = self.jit.get_or_insert_with(Arc::default).clone();
+        let cache = self.jit.get_or_insert_with(Arc::default);
         let body = cache.get(&self.function, self.vectors.as_deref())?;
-        self.active_body = Some((self.function.clone(), body.clone()));
-        Ok(body)
+        Ok((self.function.clone(), body))
     }
+
 }

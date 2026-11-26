@@ -35,7 +35,7 @@ impl Frame{
   self.parent_bytes=self.parent_bytes.checked_add(parent_size).ok_or(Error::MemoryExceeded)?;
   self.parents.push(Parent{plan:std::mem::replace(&mut self.plan,plan),segment:self.segment,
    invocation:self.invocation,ordinal:self.ordinal,waiting,bytes:parent_size});
-  self.segment=0;self.invocation=invocation;self.ordinal=0;self.machine=Some(machine);
+  self.segment=0;self.invocation=invocation;self.ordinal=0;self.machine=Some(machine.into());
   self.stats.max_depth=self.stats.max_depth.max(self.parents.len()+1);Ok(())
  }
  pub(super) fn return_async(&mut self,reply:Option<Value>)->Result<(),Error>{

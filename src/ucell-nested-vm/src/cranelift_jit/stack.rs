@@ -1,7 +1,9 @@
-//! Bound native frames before running any user code. Calls through the other
-//! Cranelift backend keep their language frames on the heap.
+//! Bound each physical stack segment independently of the guest depth limit.
 
+use super::{EntryTrampoline, JitContext, FAULT_DEPTH, FAULT_MEMORY};
 use std::collections::HashMap;
+
+const RED_ZONE: usize = 128 * 1024;
 
 pub(super) struct StackPlan {
     largest_frame: usize,
@@ -73,12 +75,70 @@ impl StackPlan {
         plans
     }
 
-    pub(super) fn fits(&self, depth: usize) -> bool {
-        // One extra callee may enter its prologue to report DepthExceeded.
-        let frames = self.largest_frame.saturating_mul(depth.saturating_add(1));
-        let bytes = frames.min(self.acyclic_bytes.unwrap_or(usize::MAX));
-        // Leave space for the C trampoline, Rust runtime helpers and OS guard.
-        let bytes = bytes.saturating_add(128 * 1024);
-        stacker::remaining_stack().is_some_and(|remaining| bytes <= remaining)
+    // Returns the remaining guest depth at which a callee must change stacks.
+    // Zero is also the real guest depth fault. Keep room for its prologue.
+    fn floor(&self, depth: u64, available: usize) -> Option<u64> {
+        let available = available.checked_sub(RED_ZONE)?;
+        if self.acyclic_bytes.is_some_and(|bytes| bytes <= available) {
+            return Some(0);
+        }
+        if usize::try_from(depth)
+            .ok()
+            .and_then(|n| n.checked_add(2))
+            .and_then(|n| n.checked_mul(self.largest_frame))
+            .is_some_and(|n| n <= available)
+        {
+            return Some(0);
+        }
+        let frames = (available / self.largest_frame).checked_sub(2)?;
+        (frames != 0).then(|| depth.saturating_sub(frames as u64))
     }
+
+    pub(super) fn run(
+        &self,
+        ctx: &mut JitContext<'_>,
+        entry: EntryTrampoline,
+        available: usize,
+    ) -> i32 {
+        let depth = ctx.max_depth;
+        if let Some(floor) = self.floor(depth, available) {
+            ctx.stack_floor = floor;
+            unsafe { entry(ctx, depth) }
+        } else {
+            grow(ctx, depth, entry)
+        }
+    }
+}
+
+// Re-enter the same function before its first guest instruction. Arguments
+// and returns cross in the existing scratch ABI; all accounting, arena
+// handles and side effects stay in the original invocation.
+pub(super) extern "C" fn grow(ctx: &mut JitContext<'_>, depth: u64, entry: EntryTrampoline) -> i32 {
+    if depth == 0 {
+        return FAULT_DEPTH as i32;
+    }
+    let saved = ctx.stack_floor;
+    let Some(bytes) = ctx
+        .stack_plan
+        .largest_frame
+        .checked_mul(4)
+        .and_then(|frames| frames.checked_add(2 * RED_ZONE))
+    else {
+        return FAULT_MEMORY as i32;
+    };
+    let bytes = bytes.max(1024 * 1024);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        stacker::grow(bytes, || {
+            let Some(floor) =
+                stacker::remaining_stack().and_then(|n| ctx.stack_plan.floor(depth, n))
+            else {
+                return FAULT_MEMORY as i32;
+            };
+            ctx.stack_floor = floor;
+            unsafe { entry(ctx, depth) }
+        })
+    }))
+    .unwrap_or(FAULT_MEMORY as i32);
+    ctx.stack_floor = saved;
+    result
 }

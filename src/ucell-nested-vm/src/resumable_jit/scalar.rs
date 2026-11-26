@@ -12,10 +12,13 @@ use cranelift_codegen::ir::{AbiParam, Block, InstBuilder, MemFlags, Type, Value 
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
+use std::sync::Arc;
 use ucellc_mir::nested::{Exit, Function, Op, Reg, Unary, defined_register_iter, operand_iter};
 use ucellc_mir::sum_layout::{Value, ValueShape};
+mod batch;
+mod funded;
+use batch::{BatchCost, BatchEmitter, Cache, Charge, RegisterFile};
 
-const INLINE_WORDS: usize = 65; // 64 register values and their initialization mask.
 const READY: u32 = 0;
 const ARITHMETIC: u32 = 1;
 const CONTROL: u32 = 2;
@@ -23,7 +26,9 @@ type Entry = unsafe extern "C" fn(&mut Window<'_>, u32) -> u32;
 
 #[repr(C)]
 struct Window<'a> {
-    words: *mut u64,
+    registers: *mut Option<Value>,
+    present: *const u64,
+    cancel: *const bool,
     remaining: u64,
     quantum: u32,
     block: u32,
@@ -32,6 +37,8 @@ struct Window<'a> {
     entered: u32,
     touched: u32,
     checked: u32,
+    bulk: u8,
+    stable: u8,
     boundary_work: u64,
     options: &'a Options,
     error: Option<Error>,
@@ -58,20 +65,91 @@ extern "C" fn check_policy(state: &mut Window<'_>, remaining: u64, work: u64) ->
     }
 }
 struct LoopBlock {
-    written: Vec<(usize, u64)>,
+    required: Vec<(usize, u64)>,
+    phi_inputs: Vec<(usize, Vec<(usize, u64)>)>,
     phis: usize,
     entry: u32,
 }
 pub(crate) struct Kernel {
     _code: CodeMemory,
+    max_reduction: Option<u64>,
     blocks: Vec<Option<LoopBlock>>,
-    registers: Vec<Reg>,
+    registers: Arc<[Register]>,
     entry: Entry,
 }
 // Published code and block descriptors are immutable. Every invocation has
 // exclusive access to a private Window and its Actor's register file.
 unsafe impl Send for Kernel {}
 unsafe impl Sync for Kernel {}
+
+/// Owned async machine with a reusable proof of its scalar register variants.
+/// Any mutable access outside the scalar kernel invalidates the proof first.
+pub(crate) struct FrameMachine {
+    machine: Machine,
+    validated: Option<Validated>,
+}
+struct Validated {
+    layout: Arc<[Register]>,
+    present: ValidSlots,
+    literals_match: bool,
+}
+enum ValidSlots {
+    Inline([u64; 1]),
+    Wide(Box<[u64]>),
+}
+impl ValidSlots {
+    fn as_slice(&self) -> &[u64] {
+        match self { Self::Inline(bits) => bits, Self::Wide(bits) => bits }
+    }
+    fn check(regs: &[Register], values: &[Option<Value>]) -> Option<(Self, bool)> {
+        let groups = regs.len().div_ceil(64);
+        let mut slots = if groups == 1 {
+            Self::Inline([0])
+        } else {
+            Self::Wide(vec![0; groups].into_boxed_slice())
+        };
+        let bits: &mut [u64] = match &mut slots {
+            Self::Inline(bits) => bits,
+            Self::Wide(bits) => bits,
+        };
+        let mut stable = true;
+        for (i, reg) in regs.iter().enumerate() {
+            let value = match (values.get(reg.id.0)?, reg.kind) {
+                (Some(Value::I64(v)), Payload::Signed) => *v as u64,
+                (Some(Value::U64(v)), Payload::Unsigned) => *v,
+                (Some(Value::Bool(v)), Payload::Bool) => u64::from(*v),
+                (None, _) => { stable = false; continue; }
+                _ => return None,
+            };
+            bits[i / 64] |= 1 << (i % 64);
+            stable &= reg.literal.is_none_or(|bits| bits == value);
+        }
+        Some((slots, stable))
+    }
+}
+impl From<Machine> for FrameMachine {
+    fn from(machine: Machine) -> Self { Self { machine, validated: None } }
+}
+impl std::ops::Deref for FrameMachine {
+    type Target = Machine;
+    fn deref(&self) -> &Machine { &self.machine }
+}
+impl std::ops::DerefMut for FrameMachine {
+    fn deref_mut(&mut self) -> &mut Machine {
+        self.validated = None;
+        &mut self.machine
+    }
+}
+impl FrameMachine {
+    // Code pin transfers only touch the code cache. They leave register values
+    // and their initialization state intact across scheduler handoffs.
+    pub(crate) fn take_jit_body(&mut self) -> Result<(Arc<Function>, Arc<super::Body>), Fault> {
+        self.machine.take_jit_body()
+    }
+    pub(crate) fn keep_jit_body(&mut self, pin: (Arc<Function>, Arc<super::Body>)) {
+        self.machine.active_body = Some(pin);
+    }
+}
 fn pure(op: &Op) -> bool {
     matches!(
         op,
@@ -84,15 +162,75 @@ fn pure(op: &Op) -> bool {
             | Op::Unary { .. }
     )
 }
-fn index(r: Reg) -> i32 {
-    (r.0 * std::mem::size_of::<u64>()) as i32
+#[derive(Clone, Copy)]
+enum Payload { Signed, Unsigned, Bool }
+
+#[derive(Clone, Copy)]
+struct Slot { offset: i32, kind: Payload, literal: Option<u64> }
+
+struct Register { id: Reg, kind: Payload, literal: Option<u64> }
+
+#[cfg(test)]
+#[test]
+fn loop_entry_checks_initialized_literal_values_as_well_as_types() {
+    let registers = [
+        Register { id: Reg(0), kind: Payload::Signed, literal: Some((-7_i64) as u64) },
+        Register { id: Reg(1), kind: Payload::Bool, literal: None },
+    ];
+    let check = |values: &[Option<Value>]| {
+        ValidSlots::check(&registers, values).map(|(present, stable)| (present.as_slice()[0], stable))
+    };
+    assert_eq!(check(&[Some(Value::I64(-7)), Some(Value::Bool(false))]), Some((3, true)));
+    assert_eq!(check(&[Some(Value::I64(7)), Some(Value::Bool(false))]), Some((3, false)));
+    assert_eq!(check(&[Some(Value::I64(-7)), None]), Some((1, false)));
+    assert_eq!(check(&[Some(Value::U64(7)), Some(Value::Bool(true))]), None);
 }
-fn word(b: &mut FunctionBuilder, state: V, r: Reg) -> V {
-    b.ins()
-        .load(types::I64, MemFlags::trusted(), state, index(r))
+
+fn literal_bits(value: &Value) -> Option<u64> {
+    match value {
+        Value::I64(v) => Some(*v as u64),
+        Value::U64(v) => Some(*v),
+        Value::Bool(v) => Some(u64::from(*v)),
+        _ => None,
+    }
 }
-fn store(b: &mut FunctionBuilder, state: V, r: Reg, value: V) {
-    b.ins().store(MemFlags::trusted(), value, state, index(r));
+
+impl Payload {
+    // Each kernel belongs to this process and this Rust build. Derive the
+    // payload offset from a live variant instead of assuming an enum layout.
+    fn slot(self, reg: Reg, literal: Option<u64>) -> Option<Slot> {
+        let sample = Some(match self {
+            Self::Signed => Value::I64(0),
+            Self::Unsigned => Value::U64(0),
+            Self::Bool => Value::Bool(false),
+        });
+        let field = match &sample {
+            Some(Value::I64(x)) => std::ptr::from_ref(x).addr(),
+            Some(Value::U64(x)) => std::ptr::from_ref(x).addr(),
+            Some(Value::Bool(x)) => std::ptr::from_ref(x).addr(),
+            _ => unreachable!(),
+        };
+        let offset = reg.0.checked_mul(std::mem::size_of_val(&sample))?
+            .checked_add(field - std::ptr::from_ref(&sample).addr())?;
+        Some(Slot { offset: offset.try_into().ok()?, kind: self, literal })
+    }
+    fn load(self, b: &mut FunctionBuilder, base: V, offset: i32) -> V {
+        if matches!(self, Self::Bool) {
+            let byte = b.ins().load(types::I8, MemFlags::trusted(), base, offset);
+            b.ins().uextend(types::I64, byte)
+        } else {
+            b.ins().load(types::I64, MemFlags::trusted(), base, offset)
+        }
+    }
+}
+fn word(b: &mut FunctionBuilder, base: V, slot: Slot) -> V {
+    slot.kind.load(b, base, slot.offset)
+}
+fn store(b: &mut FunctionBuilder, base: V, slot: Slot, value: V) {
+    let value = if matches!(slot.kind, Payload::Bool) {
+        b.ins().icmp_imm(IntCC::NotEqual, value, 0)
+    } else { value };
+    b.ins().store(MemFlags::trusted(), value, base, slot.offset);
 }
 fn at(b: &mut FunctionBuilder, state: V, ty: Type, offset: usize) -> V {
     b.ins().load(ty, MemFlags::trusted(), state, offset as i32)
@@ -103,12 +241,12 @@ fn set(b: &mut FunctionBuilder, state: V, value: V, offset: usize) {
 }
 struct Meter {
     state: V,
-    checked: V,
     boundary: V,
     policy: V,
     sig: cranelift_codegen::ir::SigRef,
     fuel: Variable,
     quantum: Variable,
+    touched: Variable,
     done: Block,
 }
 impl Meter {
@@ -128,10 +266,7 @@ impl Meter {
             std::mem::offset_of!(Window, next_op),
         );
     }
-    fn charge(&self, b: &mut FunctionBuilder, op: Option<usize>, work: V, inputs: i64) {
-        let external = b.create_block();
-        let allowed = b.create_block();
-        let denied = b.create_block();
+    fn charge(&self, b: &mut FunctionBuilder, op: Option<usize>, work: V, inputs: i64, check: Option<V>) {
         let fuel = b.use_var(self.fuel);
         let quantum = b.use_var(self.quantum);
         let take = b.create_block();
@@ -144,35 +279,152 @@ impl Meter {
         b.switch_to_block(take);
         // 1/2 denote fixed scalar inputs. A block entry or terminator (3)
         // accounts for the entire live set, which bounds all scalar inputs.
-        let seen = at(
-            b,
-            self.state,
-            types::I32,
-            std::mem::offset_of!(Window, touched),
-        );
         let kind = b.ins().iconst(types::I32, inputs);
-        let peak = b.ins().umax(seen, kind);
-        set(b, self.state, peak, std::mem::offset_of!(Window, touched));
-        b.ins().brif(self.checked, external, &[], allowed, &[]);
-        b.switch_to_block(external);
-        let call = b
-            .ins()
-            .call_indirect(self.sig, self.policy, &[self.state, fuel, work]);
-        let failed = b.inst_results(call)[0];
-        b.ins().brif(failed, denied, &[], allowed, &[]);
-        b.switch_to_block(denied);
-        self.position(b, op);
-        let code = b.ins().iconst(types::I32, i64::from(CONTROL));
-        b.ins().jump(self.done, &[code]);
-        b.switch_to_block(allowed);
+        let peak = if inputs == 3 {
+            kind
+        } else {
+            let seen = b.use_var(self.touched);
+            b.ins().umax(seen, kind)
+        };
+        b.def_var(self.touched, peak);
+        if let Some(check) = check {
+            let external = b.create_block();
+            let allowed = b.create_block();
+            let denied = b.create_block();
+            b.ins().brif(check, external, &[], allowed, &[]);
+            b.switch_to_block(external);
+            let call = b.ins().call_indirect(self.sig, self.policy, &[self.state, fuel, work]);
+            let failed = b.inst_results(call)[0];
+            b.ins().brif(failed, denied, &[], allowed, &[]);
+            b.switch_to_block(denied);
+            self.position(b, op);
+            let code = b.ins().iconst(types::I32, i64::from(CONTROL));
+            b.ins().jump(self.done, &[code]);
+            b.switch_to_block(allowed);
+        }
         let fuel = b.ins().isub(fuel, work);
         let quantum = b.ins().iadd_imm(quantum, -1);
         b.def_var(self.fuel, fuel);
         b.def_var(self.quantum, quantum);
     }
 }
+fn emit_word_op(b: &mut FunctionBuilder, f: &Function, op: &Op,
+    read: impl Fn(&mut FunctionBuilder, Reg) -> V) -> Result<(Reg, V, Option<Block>), String> {
+    let mut fault = None;
+    let mut fault_target = |b: &mut FunctionBuilder| {
+        let block = b.create_block();
+        b.append_block_param(block, types::I8);
+        fault = Some(block);
+        block
+    };
+    let (dest, val) = match op {
+        Op::Const { dest, value } => {
+            (*dest, b.ins().iconst(types::I64, literal_bits(value).unwrap() as i64))
+        }
+        Op::Equal { dest, left, right } => {
+            let x = read(b, *left);
+            let y = read(b, *right);
+            let eq = b.ins().icmp(IntCC::Equal, x, y);
+            (*dest, b.ins().uextend(types::I64, eq))
+        }
+        Op::Unary { dest, op, value } => {
+            let x = read(b, *value);
+            let v = match op {
+                Unary::Not => b.ins().bxor_imm(x, 1),
+                Unary::BitNot => b.ins().bnot(x),
+                Unary::Neg => {
+                    let min = b.ins().icmp_imm(IntCC::Equal, x, i64::MIN);
+                    let ok = b.create_block();
+                    let err = fault_target(b);
+                    let code = b.ins().iconst(types::I8, 0);
+                    b.ins().brif(min, err, &[code], ok, &[]);
+                    b.switch_to_block(ok);
+                    b.ins().ineg(x)
+                }
+            };
+            (*dest, v)
+        }
+        Op::Binary {
+            dest,
+            op,
+            left,
+            right,
+        } => {
+            let x = read(b, *left);
+            let y = read(b, *right);
+
+            let fault = fault_target(b);
+            let v = crate::cranelift_jit::lower_int_binary(
+                b,
+                *op,
+                matches!(f.kinds[left.0], ValueShape::I64),
+                x,
+                y,
+                None,
+                fault,
+            )?;
+
+            let v = if b.func.dfg.value_type(v) == types::I64 {
+                v
+            } else {
+                b.ins().uextend(types::I64, v)
+            };
+            (*dest, v)
+        }
+        _ => unreachable!(),
+    };
+    Ok((dest, val, fault))
+}
+
+fn emit_phis(
+    b: &mut FunctionBuilder,
+    phis: &[Op],
+    predecessor: Variable,
+    words: V,
+    slot: &impl Fn(Reg) -> Slot,
+) -> Result<(), String> {
+    if phis.is_empty() {
+        return Ok(());
+    }
+    let prev = b.use_var(predecessor);
+    let mut staged = Vec::with_capacity(phis.len());
+    for op in phis {
+        let Op::Phi { dest, sources } = op else { unreachable!() };
+        let Some((_, first)) = sources.first() else {
+            return Err("empty verified Phi".into());
+        };
+        // Untaken edges may refer to still-uninitialized registers. Only the
+        // selected payload is read, after the predecessor's validity check.
+        let mut address = b.ins().iadd_imm(words, i64::from(slot(*first).offset));
+        for (pred, src) in &sources[1..] {
+            let other = b.ins().iadd_imm(words, i64::from(slot(*src).offset));
+            let selected = b.ins().icmp_imm(IntCC::Equal, prev, pred.0 as i64);
+            address = b.ins().select(selected, other, address);
+        }
+        staged.push((*dest, slot(*dest).kind.load(b, address, 0)));
+    }
+    for (dest, val) in staged {
+        store(b, words, slot(dest), val);
+    }
+    Ok(())
+}
+
+fn masks(regs: impl Iterator<Item = Reg>, indices: &[Option<usize>]) -> Vec<(usize, u64)> {
+    let mut groups = std::collections::BTreeMap::new();
+    for reg in regs {
+        let index = indices[reg.0].unwrap();
+        *groups.entry(index / 64).or_default() |= 1u64 << (index % 64);
+    }
+    groups.into_iter().collect()
+}
+
+fn available(b: &mut FunctionBuilder, present: &[V], group: usize, mask: u64) -> V {
+    let has = b.ins().band_imm(present[group], mask as i64);
+    b.ins().icmp_imm(IntCC::Equal, has, mask as i64)
+}
+
 impl Kernel {
-    pub(super) fn compile(f: &Function) -> Result<Option<Self>, String> {
+    pub(super) fn compile(f: &Function, reductions: Option<&[u64]>) -> Result<Option<Self>, String> {
         if f.blocks.len() > 128 || f.blocks.iter().map(|b| b.operations.len()).sum::<usize>() > 1024
         {
             return Ok(None);
@@ -180,7 +432,7 @@ impl Kernel {
         let mut back = false;
         let mut next_label = 0;
         let mut registers = Vec::new();
-        let mut slots = vec![None; f.kinds.len()];
+        let mut indices = vec![None; f.kinds.len()];
         let blocks: Vec<_> = f
             .blocks
             .iter()
@@ -213,9 +465,14 @@ impl Kernel {
                 }
                 back |= backedge;
                 for reg in used() {
-                    slots[reg.0].get_or_insert_with(|| {
-                        registers.push(reg);
-                        Reg(registers.len() - 1)
+                    indices[reg.0].get_or_insert_with(|| {
+                        let kind = match f.kinds[reg.0] {
+                            ValueShape::Bool => Payload::Bool,
+                            ValueShape::I64 => Payload::Signed,
+                            _ => Payload::Unsigned,
+                        };
+                        registers.push(Register { id: reg, kind, literal: None });
+                        registers.len() - 1
                     });
                 }
                 let phis = block
@@ -223,15 +480,26 @@ impl Kernel {
                     .iter()
                     .take_while(|op| matches!(op, Op::Phi { .. }))
                     .count();
-                let mut written = std::collections::BTreeMap::new();
-                for reg in block.operations.iter().flat_map(defined_register_iter) {
-                    let slot = slots[reg.0].unwrap().0;
-                    *written.entry(slot / 64).or_insert(0) |= 1u64 << (slot % 64);
+                let required = masks(
+                    block.operations.iter().flat_map(defined_register_iter)
+                        .chain(block.operations[phis..].iter().flat_map(operand_iter))
+                        .chain(condition),
+                    &indices,
+                );
+                let mut incoming = std::collections::BTreeMap::<usize, Vec<Reg>>::new();
+                for op in &block.operations[..phis] {
+                    let Op::Phi { sources, .. } = op else { unreachable!() };
+                    for (pred, source) in sources {
+                        incoming.entry(pred.0).or_default().push(*source);
+                    }
                 }
+                let phi_inputs = incoming.into_iter()
+                    .map(|(pred, regs)| (pred, masks(regs.into_iter(), &indices))).collect();
                 let entry = next_label;
                 next_label += (block.operations.len() - phis + 2) as u32;
                 Some(LoopBlock {
-                    written: written.into_iter().collect(),
+                    required,
+                    phi_inputs,
                     phis,
                     entry,
                 })
@@ -240,6 +508,15 @@ impl Kernel {
         if !back || blocks.iter().all(Option::is_none) {
             return Ok(None);
         }
+        // Verified MIR gives every register a single definition. A validated
+        // literal slot will keep the same bits throughout a native invocation.
+        for op in f.blocks.iter().flat_map(|b| &b.operations) {
+            if let Op::Const { dest, value } = op {
+                if let Some(i) = indices[dest.0] { registers[i].literal = literal_bits(value); }
+            }
+        }
+        let Some(slots): Option<Vec<_>> = registers.iter().map(|r| r.kind.slot(r.id, r.literal)).collect()
+        else { return Ok(None) };
         let builder = JITBuilder::with_isa(isa(true)?, cranelift_module::default_libcall_names());
         let mut code = CodeMemory(Some(JITModule::new(builder)));
         let module = code.0.as_mut().unwrap();
@@ -295,28 +572,56 @@ impl Kernel {
             types::I32,
             std::mem::offset_of!(Window, checked),
         );
-        let words = at(&mut b, state, ptr, std::mem::offset_of!(Window, words));
-        let slot = |reg: Reg| slots[reg.0].expect("verified word register");
+        let bulk = at(&mut b, state, types::I8, std::mem::offset_of!(Window, bulk));
+        let cancel = at(&mut b, state, ptr, std::mem::offset_of!(Window, cancel));
+        let zero = b.ins().iconst(types::I32, 0);
+        // Keep the logical PC and peak input class in SSA across native edges.
+        // The host only observes them when the kernel returns.
+        let predecessor = Variable::from_u32(2);
+        let current = Variable::from_u32(3);
+        let touched = Variable::from_u32(4);
+        for (var, offset) in [
+            (predecessor, std::mem::offset_of!(Window, prev)),
+            (current, std::mem::offset_of!(Window, block)),
+        ] {
+            b.declare_var(var, types::I32);
+            let value = at(&mut b, state, types::I32, offset);
+            b.def_var(var, value);
+        }
+        b.declare_var(touched, types::I32);
+        b.def_var(touched, zero);
+        let strict = b.ins().select(bulk, zero, checked);
+        let words = at(&mut b, state, ptr, std::mem::offset_of!(Window, registers));
+        let slot = |reg: Reg| slots[indices[reg.0].expect("verified word register")];
+        let mask_base = at(&mut b, state, ptr, std::mem::offset_of!(Window, present));
         let present: Vec<_> = (0..registers.len().div_ceil(64))
-            .map(|i| word(&mut b, words, Reg(registers.len() + i)))
+            .map(|i| at(&mut b, mask_base, types::I64, i * 8))
             .collect();
+        let mut all_initialized = b.ins().iconst(types::I8, 1);
+        for (group, &bits) in present.iter().enumerate() {
+            let width = (registers.len() - group * 64).min(64);
+            let full = u64::MAX >> (64 - width);
+            let complete = b.ins().icmp_imm(IntCC::Equal, bits, full as i64);
+            all_initialized = b.ins().band(all_initialized, complete);
+        }
         let boundary = at(
             &mut b,
             state,
             types::I64,
             std::mem::offset_of!(Window, boundary_work),
         );
+        let no_work = b.ins().iconst(types::I64, 0);
         let policy = b
             .ins()
             .iconst(ptr, check_policy as *const () as usize as i64);
         let met = Meter {
             state,
-            checked,
             boundary,
             policy,
             sig,
             fuel,
             quantum,
+            touched,
             done,
         };
         let stop = b.create_block();
@@ -344,42 +649,69 @@ impl Kernel {
             }
             resumes.push(ops);
         }
+        let stable = at(&mut b, state, types::I8, std::mem::offset_of!(Window, stable));
         dispatch.emit(&mut b, start, stop);
+        let file = RegisterFile { base: words, slots: &slots, indices: &indices };
+        let batches = BatchEmitter { f, plans: &blocks, resumes: &resumes, file, meter: &met, reductions, cancel };
+        let precise = funded::emit(&mut b, &batches, &labels, predecessor, current, stable, bulk)?;
         for (i, (plan, block)) in blocks.iter().zip(&f.blocks).enumerate() {
             let Some(plan) = plan else { continue };
-            b.switch_to_block(labels[i]);
-            for &(group, mask) in &plan.written {
-                let has = b.ins().band_imm(present[group], mask as i64);
-                let stable = b.ins().icmp_imm(IntCC::Equal, has, mask as i64);
+            b.switch_to_block(precise[i]);
+            let validated = b.create_block();
+            if !plan.phi_inputs.is_empty() {
+                let partial = b.create_block();
+                b.ins().brif(all_initialized, validated, &[], partial, &[]);
+                b.switch_to_block(partial);
+            }
+            for &(group, mask) in &plan.required {
+                let stable = available(&mut b, &present, group, mask);
                 let enter = b.create_block();
                 b.ins().brif(stable, enter, &[], stop, &[]);
                 b.switch_to_block(enter);
             }
-            met.charge(&mut b, None, met.boundary, 3);
-            let prev = at(
-                &mut b,
-                state,
-                types::I32,
-                std::mem::offset_of!(Window, prev),
-            );
-            let mut staged = Vec::new();
-            for op in &block.operations {
-                let Op::Phi { dest, sources } = op else { break };
-                let Some((_, first)) = sources.first() else {
-                    return Err("empty verified Phi".into());
-                };
-                let mut val = word(&mut b, words, slot(*first));
-                for (pred, src) in &sources[1..] {
-                    let other = word(&mut b, words, slot(*src));
-                    let selected = b.ins().icmp_imm(IntCC::Equal, prev, pred.0 as i64);
-                    val = b.ins().select(selected, other, val);
+            if !plan.phi_inputs.is_empty() {
+                let prev = b.use_var(predecessor);
+                let mut valid = b.ins().iconst(types::I8, 0);
+                for (pred, groups) in &plan.phi_inputs {
+                    let mut edge = b.ins().icmp_imm(IntCC::Equal, prev, *pred as i64);
+                    for &(group, bits) in groups {
+                        let initialized = available(&mut b, &present, group, bits);
+                        edge = b.ins().band(edge, initialized);
+                    }
+                    valid = b.ins().bor(valid, edge);
                 }
-                staged.push((*dest, val));
+                b.ins().brif(valid, validated, &[], stop, &[]);
+            } else {
+                b.ins().jump(validated, &[]);
             }
-            for (dest, val) in staged {
-                store(&mut b, words, slot(dest), val);
-            }
+            b.switch_to_block(validated);
+            let entry_work = reductions.map_or(met.boundary, |cost| b.ins().iconst(types::I64, cost[i] as i64));
+            let ops = &block.operations[plan.phis..];
+            let exit_work = if reductions.is_some() { no_work } else { met.boundary };
+            let branch = b.create_block();
             let mut arithmetic_faults = Vec::new();
+            // A fully funded, uninterrupted block can debit its steps together.
+            // Partial slices, deadlines, shared fuel and low fuel enter the exact
+            // instruction labels below. Faults debit only the executed prefix.
+            if ops.len() <= 32 {
+                let steps = ops.len() as i64 + 2; // entry, operations, terminator
+                let q = b.use_var(quantum);
+                let enough = b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, q, steps);
+                let fast = b.ins().band(enough, bulk);
+                let cancelled = b.ins().atomic_load(types::I8, MemFlags::trusted(), cancel);
+                let fast = b.ins().band_not(fast, cancelled);
+                let batch = b.create_block();
+                let slow = b.create_block();
+                b.ins().brif(fast, batch, &[], slow, &[]);
+                b.switch_to_block(batch);
+                emit_phis(&mut b, &block.operations[..plan.phis], predecessor, words, &slot)?;
+                let cache = Cache::Local(vec![None; slots.len()]);
+                batches.emit(&mut b, i, cache, Charge::default())?.debit(&mut b, &met);
+                b.ins().jump(branch, &[]);
+                b.switch_to_block(slow);
+            }
+            met.charge(&mut b, None, entry_work, 3, Some(checked));
+            emit_phis(&mut b, &block.operations[..plan.phis], predecessor, words, &slot)?;
             for (n, op) in block.operations.iter().enumerate() {
                 if matches!(op, Op::Phi { .. }) {
                     continue;
@@ -393,86 +725,31 @@ impl Kernel {
                 };
                 let work = b.ins().iconst(
                     types::I64,
-                    1 + (inputs * std::mem::size_of::<Value>() / 64) as i64,
+                    if reductions.is_some() { 0 } else { 1 + (inputs * std::mem::size_of::<Value>() / 64) as i64 },
                 );
-                met.charge(&mut b, Some(n), work, inputs as i64);
-                let (dest, val) = match op {
-                    Op::Const { dest, value } => {
-                        let bits = match value {
-                            Value::I64(v) => *v,
-                            Value::U64(v) => *v as i64,
-                            Value::Bool(v) => i64::from(*v),
-                            _ => unreachable!(),
-                        };
-                        (*dest, b.ins().iconst(types::I64, bits))
-                    }
-                    Op::Equal { dest, left, right } => {
-                        let x = word(&mut b, words, slot(*left));
-                        let y = word(&mut b, words, slot(*right));
-                        let eq = b.ins().icmp(IntCC::Equal, x, y);
-                        (*dest, b.ins().uextend(types::I64, eq))
-                    }
-                    Op::Unary { dest, op, value } => {
-                        let x = word(&mut b, words, slot(*value));
-                        let v = match op {
-                            Unary::Not => b.ins().bxor_imm(x, 1),
-                            Unary::BitNot => b.ins().bnot(x),
-                            Unary::Neg => {
-                                let min = b.ins().icmp_imm(IntCC::Equal, x, i64::MIN);
-                                let ok = b.create_block();
-                                let err = b.create_block();
-                                b.ins().brif(min, err, &[], ok, &[]);
-                                b.switch_to_block(err);
-                                met.position(&mut b, Some(n));
-                                let code = b.ins().iconst(types::I32, i64::from(ARITHMETIC));
-                                b.ins().jump(done, &[code]);
-                                b.switch_to_block(ok);
-                                b.ins().ineg(x)
-                            }
-                        };
-                        (*dest, v)
-                    }
-                    Op::Binary {
-                        dest,
-                        op,
-                        left,
-                        right,
-                    } => {
-                        let x = word(&mut b, words, slot(*left));
-                        let y = word(&mut b, words, slot(*right));
-                        let fault = b.create_block();
-                        b.append_block_param(fault, types::I8);
-                        let v = crate::cranelift_jit::lower_int_binary(
-                            &mut b,
-                            *op,
-                            matches!(f.kinds[left.0], ValueShape::I64),
-                            x,
-                            y,
-                            None,
-                            fault,
-                        )?;
-                        arithmetic_faults.push((fault, n));
-                        let v = if b.func.dfg.value_type(v) == types::I64 {
-                            v
-                        } else {
-                            b.ins().uextend(types::I64, v)
-                        };
-                        (*dest, v)
-                    }
-                    _ => unreachable!(),
-                };
-                store(&mut b, words, slot(dest), val);
+                // Poll cancellation on entry, resume and at least every 32 ops.
+                // Shared credits, deadlines and near-empty fuel retain each check.
+                let check = if n != 0 && n % 32 == 0 { Some(checked) }
+                    else { reductions.is_none().then_some(strict) };
+                met.charge(&mut b, Some(n), work, inputs as i64, check);
+                let (dest, value, fault) = emit_word_op(&mut b, f, op, |b, reg| word(b, words, slot(reg)))?;
+                store(&mut b, words, slot(dest), value);
+                if let Some(fault) = fault {
+                    arithmetic_faults.push((fault, n));
+                }
             }
             let resume = *resumes[i].last().unwrap();
             b.ins().jump(resume, &[]);
             b.switch_to_block(resume);
-            met.charge(&mut b, Some(block.operations.len()), met.boundary, 3);
+            met.charge(&mut b, Some(block.operations.len()), exit_work, 3, reductions.is_none().then_some(checked));
+            b.ins().jump(branch, &[]);
+            b.switch_to_block(branch);
             let pred = b.ins().iconst(types::I32, i as i64);
-            set(&mut b, state, pred, std::mem::offset_of!(Window, prev));
+            b.def_var(predecessor, pred);
             match block.exit.as_ref().unwrap() {
                 Exit::Jump(t) => {
                     let target = b.ins().iconst(types::I32, t.0 as i64);
-                    set(&mut b, state, target, std::mem::offset_of!(Window, block));
+                    b.def_var(current, target);
                     b.ins().jump(labels[t.0], &[]);
                 }
                 Exit::Branch { condition, yes, no } => {
@@ -480,13 +757,14 @@ impl Kernel {
                     let y = b.ins().iconst(types::I32, yes.0 as i64);
                     let n = b.ins().iconst(types::I32, no.0 as i64);
                     let target = b.ins().select(test, y, n);
-                    set(&mut b, state, target, std::mem::offset_of!(Window, block));
+                    b.def_var(current, target);
                     b.ins().brif(test, labels[yes.0], &[], labels[no.0], &[]);
                 }
                 _ => unreachable!(),
             }
             for (fault, n) in arithmetic_faults {
                 b.switch_to_block(fault);
+                b.set_cold_block(fault);
                 met.position(&mut b, Some(n));
                 let code = b.ins().iconst(types::I32, i64::from(ARITHMETIC));
                 b.ins().jump(done, &[code]);
@@ -497,6 +775,14 @@ impl Kernel {
         b.ins().jump(done, &[result]);
         b.switch_to_block(done);
         let result = b.block_params(done)[0];
+        for (var, offset) in [
+            (predecessor, std::mem::offset_of!(Window, prev)),
+            (current, std::mem::offset_of!(Window, block)),
+            (touched, std::mem::offset_of!(Window, touched)),
+        ] {
+            let value = b.use_var(var);
+            set(&mut b, state, value, offset);
+        }
         let q = b.use_var(quantum);
         let rem = b.use_var(fuel);
         set(&mut b, state, q, std::mem::offset_of!(Window, quantum));
@@ -512,20 +798,22 @@ impl Kernel {
             unsafe { std::mem::transmute::<*const u8, Entry>(module.get_finalized_function(id)) };
         Ok(Some(Self {
             _code: code,
+            max_reduction: reductions.and_then(|cost| cost.iter().max().copied()),
             blocks,
-            registers,
+            registers: registers.into(),
             entry,
         }))
     }
     pub(crate) fn run(
         &self,
-        m: &mut Machine,
+        frame: &mut FrameMachine,
         options: &Options,
         ancestor: usize,
         q: &mut u32,
         remaining: &mut u64,
         stats: &mut Stats,
     ) -> Result<(), Error> {
+        let m = &mut frame.machine;
         let start = m.cursor;
         let Some(plan) = &self.blocks[start.block] else {
             return Ok(());
@@ -550,41 +838,27 @@ impl Kernel {
             options.cancel.is_some() || options.deadline.is_some() || options.shared.is_some();
         // If a nonshared request could exhaust its fuel in this slice, use the
         // per-instruction compiled entry to report the exact fault location.
-        if !external && *remaining < u64::from(*q) * step_cost {
+        if !external && *remaining < u64::from(*q) * self.max_reduction.unwrap_or(step_cost) {
             return Ok(());
         }
-        // Non-scalar slots stay in the managed frame and still count toward
-        // boundary fuel and memory. Only registers used by native blocks cross.
-        let count = self.registers.len();
-        let len = count + count.div_ceil(64);
-        let mut inline = [0; INLINE_WORDS];
-        let mut spill;
-        let storage = if len <= INLINE_WORDS {
-            &mut inline[..len]
-        } else {
-            spill = vec![0; len];
-            &mut spill[..]
-        };
-        let (words, present) = storage.split_at_mut(count);
-        for (i, reg) in self.registers.iter().enumerate() {
-            words[i] = match &m.registers[reg.0] {
-                Some(Value::I64(v)) => *v as u64,
-                Some(Value::U64(v)) => *v,
-                Some(Value::Bool(v)) => u64::from(*v),
-                None => continue,
-                _ => return Ok(()),
-            };
-            present[i / 64] |= 1u64 << (i % 64);
+        // The validity bits guard native accesses to real enum payloads. Only
+        // initialized slots of the exact expected variant may be read or written.
+        if frame.validated.as_ref().is_none_or(|checked| !Arc::ptr_eq(&checked.layout, &self.registers)) {
+            let Some((present, literals_match)) = ValidSlots::check(&self.registers, &m.registers) else { return Ok(()) };
+            frame.validated = Some(Validated { layout: self.registers.clone(), present, literals_match });
         }
-        if plan
-            .written
-            .iter()
-            .any(|&(group, mask)| present[group] & mask != mask)
-        {
+        let checked = frame.validated.as_ref().unwrap();
+        let present = checked.present.as_slice();
+        if plan.required.iter().any(|&(group, mask)| present[group] & mask != mask) {
             return Ok(());
         }
+        // Both pointers remain valid through the generated call. Read the flag
+        // with a Cranelift atomic load, matching the host's cancellation polls.
+        static NEVER_CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut window = Window {
-            words: storage.as_mut_ptr(),
+            cancel: options.cancel.as_deref().unwrap_or(&NEVER_CANCELLED).as_ptr(),
+            registers: m.registers.as_mut_ptr(),
+            present: present.as_ptr(),
             remaining: *remaining,
             quantum: *q,
             block: start.block as u32,
@@ -593,6 +867,9 @@ impl Kernel {
             entered: 0,
             touched: 0,
             checked: u32::from(external),
+            bulk: u8::from(options.shared.is_none() && options.deadline.is_none()
+                && *remaining >= u64::from(*q) * self.max_reduction.unwrap_or(step_cost)),
+            stable: u8::from(checked.literals_match),
             boundary_work: step_cost,
             options,
             error: None,
@@ -602,6 +879,9 @@ impl Kernel {
         } else {
             plan.entry
         };
+        // The exclusive register file stays allocated across the call. Each
+        // load/store is guarded by the live variant bits for its block/edge.
+        // Partial resumes were checked above and only scalar payloads change.
         let result = unsafe { (self.entry)(&mut window, label) };
         if window.touched != 0 {
             let input = if window.touched == 3 {
@@ -622,16 +902,6 @@ impl Kernel {
             entered: window.entered != 0,
             predecessor: Some(window.prev as usize).filter(|_| window.prev != u32::MAX),
         };
-        // Only initialized scalars are changed; per-register costs and total live
-        // bytes therefore stay identical throughout the generated loop.
-        for (i, reg) in self.registers.iter().enumerate() {
-            match &mut m.registers[reg.0] {
-                Some(Value::I64(v)) => *v = storage[i] as i64,
-                Some(Value::U64(v)) => *v = storage[i],
-                Some(Value::Bool(v)) => *v = storage[i] != 0,
-                _ => {}
-            }
-        }
         match result {
             READY => Ok(()),
             ARITHMETIC => Err(Error::Machine(Fault::Arithmetic)),

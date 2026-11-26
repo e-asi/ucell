@@ -2,10 +2,11 @@
 //!
 //! Compiles verified `ucellc_mir::nested::Function` graphs directly to native
 //! machine code inside the process using Cranelift, with:
-//! - Inlined BEAM-style reduction counter (`slice_fuel` in `JitContext`) checked
-//!   at every basic block entry, refilled via `jit_safepoint` which enforces
+//! - Inlined reduction checks at function entries and charged loop headers.
+//!   The native guest ABI carries the remaining slice between functions and
+//!   synchronizes with `JitContext` at metered imports. `jit_safepoint` enforces
 //!   exact fuel limits, cancellation (`AtomicBool`), and `Instant` deadlines.
-//! - Exact call depth tracking (`depth`, `max_depth`, `peak_depth`).
+//! - Guest call depth, peak depth and on-demand physical stack growth.
 //! - Checked integer arithmetic (overflow, div-by-zero, shift >= 64) and
 //!   checked sum extraction (`Fault::WrongVariant`) without UB or traps.
 //! - In-process compilation without an external toolchain. Cached entries and
@@ -40,10 +41,14 @@ mod codecs;
 mod heap_cells;
 mod host_heap;
 mod host_call;
+pub(crate) fn is_host_call(name: &str) -> bool {
+    print_builtin_kind(name).is_some() || host_call::recognizes(name)
+}
 mod slots;
 mod stack;
 #[path = "cranelift_jit/lower.rs"]
 mod lower;
+mod fuel_register;
 #[path = "cranelift_jit/map.rs"]
 mod map;
 #[path = "cranelift_jit/ops.rs"]
@@ -55,6 +60,8 @@ mod text;
 #[path = "cranelift_jit/vec.rs"]
 mod vec;
 mod sequence_views;
+mod reverse_scan;
+mod scalar_subtrees;
 #[cfg(test)]
 #[path = "cranelift_jit/tests.rs"]
 mod tests;
@@ -90,7 +97,8 @@ pub(super) fn print_builtin_kind(name: &str) -> Option<u8> {
 #[repr(C)]
 pub(super) struct JitContext<'a> {
     pub slice_fuel: i64,
-    pub depth: u64,
+    stack_floor: u64,
+    stack_plan: &'a stack::StackPlan,
     pub max_depth: u64,
     pub peak_depth: u64,
     pub fault: u32,
@@ -138,7 +146,7 @@ pub(super) struct JitContext<'a> {
 }
 
 pub(super) const OFF_SLICE_FUEL: i32 = offset_of!(JitContext, slice_fuel) as i32;
-pub(super) const OFF_MAX_DEPTH: i32 = offset_of!(JitContext, max_depth) as i32;
+pub(super) const OFF_STACK_FLOOR: i32 = offset_of!(JitContext, stack_floor) as i32;
 pub(super) const OFF_PEAK_DEPTH: i32 = offset_of!(JitContext, peak_depth) as i32;
 pub(super) const OFF_LIVE_BYTES: i32 = offset_of!(JitContext, heap_bytes) as i32;
 pub(super) const OFF_MEMORY_LIMIT: i32 = offset_of!(JitContext, max_memory_bytes) as i32;
@@ -234,14 +242,15 @@ pub(super) extern "C" fn jit_wide_op(
 pub(super) extern "C" fn jit_safepoint(ctx: *mut JitContext) -> u8 {
     let ctx = unsafe { &mut *ctx };
     let consumed = (ctx.slice_granted as i128 - ctx.slice_fuel as i128).max(0) as u64;
-    ctx.fuel_used = ctx.fuel_used.saturating_add(consumed);
     ctx.slice_granted = 0;
     ctx.slice_fuel = 0;
 
-    if ctx.fuel_used > ctx.fuel_limit {
+    if consumed > ctx.fuel_limit - ctx.fuel_used {
+        ctx.fuel_used = ctx.fuel_limit;
         ctx.fault = FAULT_FUEL;
         return FAULT_FUEL as u8;
     }
+    ctx.fuel_used += consumed;
     if !ctx.cancel_ptr.is_null() {
         let flag = unsafe { &*ctx.cancel_ptr };
         if flag.load(Ordering::Acquire) {
@@ -832,7 +841,7 @@ pub(super) extern "C" fn jit_deep_clone(ctx: *mut JitContext, shape_id: u32) {
     ctx.vec_tmp = tmp;
 }
 
-fn contains_carrier(shape: &ValueShape) -> bool {
+pub(crate) fn contains_carrier(shape: &ValueShape) -> bool {
     match shape {
         ValueShape::Struct { fields, .. } => {
             is_heap_carrier(shape) || fields.iter().any(|(_, f)| contains_carrier(f))
@@ -1194,7 +1203,7 @@ fn supports_equal_no_float(shape: &ValueShape) -> bool {
     }
 }
 
-type EntryTrampoline = unsafe extern "C" fn(*mut JitContext) -> i32;
+type EntryTrampoline = unsafe extern "C" fn(*mut JitContext, u64) -> i32;
 
 struct EntryInfo {
     trampoline: EntryTrampoline,
@@ -1302,6 +1311,9 @@ impl CompiledProgram {
         flag_builder
             .set("opt_level", "speed")
             .map_err(|e| format!("cranelift flag error: {e}"))?;
+        if fuel_register::ENABLED {
+            flag_builder.enable("enable_pinned_reg").map_err(|e| e.to_string())?;
+        }
         let isa_builder =
             cranelift_native::builder().map_err(|e| format!("cranelift host ISA error: {e}"))?;
         let isa = isa_builder
@@ -1310,6 +1322,7 @@ impl CompiledProgram {
 
         let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
         builder.symbol("ucell_jit_safepoint", jit_safepoint as *const u8);
+        builder.symbol("ucell_jit_grow_stack", stack::grow as *const u8);
         builder.symbol("ucell_jit_codec", codecs::jit_codec as *const u8);
         builder.symbol("ucell_jit_value_codec", codecs::jit_value_codec as *const u8);
         builder.symbol("ucell_jit_frem_f32", jit_frem_f32 as *const u8);
@@ -1410,11 +1423,13 @@ impl CompiledProgram {
         for &name in &names {
             let func = by_name[name];
             let id = internal_ids[name];
+            let tramp_id = lower::compile_trampoline(module, &mut ctx, func, id)?;
             let frame_bytes = lower::compile_function(
                 module,
                 &mut ctx,
                 func,
                 id,
+                tramp_id,
                 &internal_ids,
                 &by_name,
                 &helpers,
@@ -1429,7 +1444,6 @@ impl CompiledProgram {
             if has_carrier_abi(func) != carrier_abi {
                 continue;
             }
-            let tramp_id = lower::compile_trampoline(module, &mut ctx, func, id)?;
             trampoline_ids.push((name.to_string(), tramp_id, func));
         }
 
@@ -1479,9 +1493,9 @@ impl CompiledProgram {
         run_stackless: impl FnOnce() -> Outcome,
     ) -> Option<Outcome> {
         let info = self.entries.get(entry)?;
-        if !info.native_stack.fits(options.max_depth) {
-            return Some(run_stackless());
-        }
+        // Some embedding platforms cannot report native stack bounds. Choose
+        // the heap-frame JIT there, before importing values or running effects.
+        let Some(available_stack) = stacker::remaining_stack() else { return Some(run_stackless()) };
         let make_outcome = |reply, stats, error| Outcome {
             reply,
             output: Vec::new(),
@@ -1558,7 +1572,8 @@ impl CompiledProgram {
         let initial_slice = options.fuel.min(FUEL_SLICE as u64) as i64;
         let mut ctx = JitContext {
             slice_fuel: initial_slice,
-            depth: 0,
+            stack_floor: 0,
+            stack_plan: &info.native_stack,
             max_depth: options.max_depth as u64,
             // Tracks minimum remaining depth (`max_depth - peak_depth`) during JIT execution.
             peak_depth: options.max_depth as u64,
@@ -1645,7 +1660,9 @@ impl CompiledProgram {
         // Guest prologues charge it themselves during machine-code execution.
         ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
         ctx.heap_bytes -= info.frame_bytes;
-        let status = unsafe { (info.trampoline)(&mut ctx as *mut JitContext) };
+        ctx.scalar_next_depth = ctx.max_depth;
+        ctx.scalar_peak_bytes = ctx.heap_bytes;
+        let status = info.native_stack.run(&mut ctx, info.trampoline, available_stack);
         if status == 0 && ctx.fault == FAULT_NONE {
             ctx.heap_bytes += info.frame_bytes;
             // The exported Value tree can be much larger than its packed slots.

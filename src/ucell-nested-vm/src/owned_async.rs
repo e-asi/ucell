@@ -54,6 +54,7 @@ impl SharedBudget{
  pub fn failure(&self)->Option<Fault>{if self.failed.load(Ordering::Acquire){crate::lock(&self.failure).clone()}else{None}}
  pub(crate) fn fail(&self,fault:Fault){let mut failure=crate::lock(&self.failure);if failure.is_none(){*failure=Some(fault);self.failed.store(true,Ordering::Release);}}
  pub(crate) fn charge(&self,work:u64)->Result<(),Error>{
+  if work==0{return Ok(());}
   self.fuel.fetch_update(Ordering::AcqRel,Ordering::Acquire,|remaining|remaining.checked_sub(work))
    .map(|_|{if self.is_control(){let _=self.used.fetch_update(Ordering::AcqRel,Ordering::Acquire,|used|Some(used.saturating_add(work)));}}).map_err(|_|{self.fail(Fault::FuelExceeded);Error::FuelExceeded})
  }
@@ -98,7 +99,7 @@ pub struct FrameLocation{pub function:String,pub segment:usize,pub waiting_for:O
 pub struct Frame{
  trace_terminal:bool,terminal_stack:Vec<FrameLocation>,
  lifetime:Arc<AtomicBool>,
- plan:Arc<OwnedPlan>,code:Arc<CodeImage>,machine:Option<Machine>,segment:usize,
+ plan:Arc<OwnedPlan>,code:Arc<CodeImage>,machine:Option<crate::resumable_jit::FrameMachine>,segment:usize,
  invocation:u64,ordinal:u64,remaining:u64,options:Options,
  waiting:Option<Waiting>,request:Option<AwaitRequest>,finished:bool,terminal_error:Option<Error>,
  stats:crate::eval::Stats,
@@ -161,7 +162,8 @@ impl Executable{
   program.verify().map_err(|error|Error::Plan(error.0))?;
   let mut machines=HashMap::new();
   for (name,plan) in program.functions(){
-   let cache=Arc::new(crate::resumable_jit::Cache::default());
+   let cache=Arc::new(crate::resumable_jit::Cache::with_segments(
+    plan.segments().iter().map(|s|s.function.name.clone())));
    let helpers=plan.helpers().iter().map(|f|(f.name.clone(),Arc::new(f.clone()))).collect::<HashMap<_,_>>();
    let mut segments=Vec::with_capacity(plan.segments().len());
    for segment in plan.segments(){
@@ -228,7 +230,7 @@ impl Frame{
   if let Some(shared)=&options.shared{shared.charge(loading)?;}
   let machine=make_machine(Arc::clone(&code),&plan,0,parameters.to_vec(),executable.as_deref())?;
   control(&options)?;
-  Ok(Self{lifetime:Arc::new(AtomicBool::new(true)),plan,code,machine:Some(machine),segment:0,invocation:fresh_invocation()?,ordinal:0,
+  Ok(Self{lifetime:Arc::new(AtomicBool::new(true)),plan,code,machine:Some(machine.into()),segment:0,invocation:fresh_invocation()?,ordinal:0,
    remaining,options,waiting:None,request:None,finished:false,terminal_error:None,
    stats:crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()},
    program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,trace_terminal:false,terminal_stack:vec![]})
@@ -365,7 +367,8 @@ impl Frame{
   let mut quantum=budget.min(16_384);
   loop{
    let Some(machine)=self.machine.as_mut() else{return self.fail(Error::Plan("missing active Owned async segment".into()));};
-   let body=match machine.jit_body(){Ok(body)=>body,Err(error)=>return self.fail(Error::Machine(error))};
+   let pin=match machine.take_jit_body(){Ok(pin)=>pin,Err(error)=>return self.fail(Error::Machine(error))};
+   let body=&pin.1;
    self.stats.backend="cranelift-jit";
    self.stats.jit_frames="resumable";
    let mut slice=quantum;
@@ -373,7 +376,7 @@ impl Frame{
     let ancestors=match self.ancestor_bytes(){Ok(bytes)=>bytes,Err(error)=>return self.fail(error)};
     let machine=self.machine.as_mut().unwrap();
     if let Err(error)=kernel.run(machine,&self.options,ancestors,&mut quantum,&mut self.remaining,&mut self.stats){return self.fail(error);}
-    if quantum==0{return Poll::Yielded;}
+    if quantum==0{machine.keep_jit_body(pin);return Poll::Yielded;}
     let cursor=machine.cursor;let block=&machine.function.blocks[cursor.block];
     let start=if cursor.entered{cursor.next_op}else{block.operations.iter().take_while(|op|matches!(op,nested::Op::Phi{..})).count()};
     let tail=usize::from(!cursor.entered)+block.operations.len()-start+1;
@@ -382,6 +385,7 @@ impl Frame{
    let requested=slice;
    let mut host=FrameHost{frame:self,error:None};
    let result=body.run(&mut host,&mut slice);
+   if let Some(machine)=&mut host.frame.machine{machine.keep_jit_body(pin);}
    quantum-=requested-slice;
    match result{
     Ok(crate::resumable_jit::Stop::Switched|crate::resumable_jit::Stop::Yielded) if quantum!=0=>continue,
@@ -475,7 +479,7 @@ impl Frame{
   self.charge(values_budget(parameters.iter())?)?;
   if let Some(machine)=&mut self.machine{machine.clear_values();}self.machine=None;
   let machine=make_machine(Arc::clone(&self.code),&self.plan,next,parameters,self.executable.as_deref())?;
-  self.check_control()?;self.machine=Some(machine);self.segment=next;Ok(())
+  self.check_control()?;self.machine=Some(machine.into());self.segment=next;Ok(())
  }
  /// Wrong/stale tickets and wrong reply types preserve the wait. A successful
  /// resume consumes it once; another response cannot overwrite a newer await.
@@ -514,7 +518,7 @@ impl Frame{
   match make_machine(Arc::clone(&self.code),&self.plan,next,waiting.carry,self.executable.as_deref()){
    Ok(machine)=>{
     if let Err(error)=self.check_control(){self.finished=true;self.clear();return Err(error);}
-    self.machine=Some(machine);self.segment=next;Ok(())
+    self.machine=Some(machine.into());self.segment=next;Ok(())
    }
    Err(error)=>{self.finished=true;self.clear();Err(error)}
   }
@@ -532,13 +536,34 @@ impl FrameHost<'_>{
 }
 impl crate::resumable_jit::Host for FrameHost<'_>{
  fn machine(&mut self)->&mut Machine{self.frame.machine.as_mut().expect("active async segment")}
- fn before(&mut self,op:Option<&nested::Op>)->Result<(),Fault>{
+ fn before(&mut self,op:Option<&nested::Op>,reduction:Option<crate::jit_fuel::Reduction>)->Result<(),Fault>{
   let frame=&mut self.frame;
   let result=(||{
    let(work,memory)=frame.instruction_budget(op)?;
    if memory>frame.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
    frame.stats.peak_memory_bytes=frame.stats.peak_memory_bytes.max(memory);
-   frame.charge(work)?;frame.stats.steps+=1;Ok(())
+   let mut fuel=if let Some(r)=reduction{
+    r.base.checked_add(if r.dynamic{work}else{0}).ok_or(Error::FuelExceeded)?
+   }else{work};
+   if reduction.is_some_and(|r|!r.dynamic){
+    if let Some(nested::Op::Call{args,..})=op.filter(|op|matches!(op,nested::Op::Call{name,..}
+       if ucellc_parser::value_builtins::ValueBuiltin::from_name(name).is_some())){
+     let machine=frame.machine.as_ref().expect("active segment");
+     let mut input=0u64;
+     for &reg in args{
+      let shape=&machine.function.kinds[reg.0];
+      let work=crate::eval::typed_value_work(machine.read_ref(reg)?,shape)?;
+      input=input.checked_add(work).ok_or(Error::FuelExceeded)?;
+     }
+     let extra=crate::eval::value_call_budget(0,input).map_err(|_|Error::FuelExceeded)?.0;
+     fuel=fuel.checked_add(extra).ok_or(Error::FuelExceeded)?;
+    }
+   }
+   if fuel!=0{frame.charge(fuel)?;}
+   else if frame.stats.steps%32==0 || matches!(op,Some(nested::Op::Call{..}|nested::Op::CallUnit{..})){
+    frame.check_control()?;
+   }
+   frame.stats.steps+=1;Ok(())
   })();
   self.budget(result)
  }

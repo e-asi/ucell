@@ -1,0 +1,221 @@
+{
+  "layers": {
+    "ordinary": [
+      47.150000000000006,
+      47.375
+    ],
+    "one": [
+      154.4,
+      77.44999999999999
+    ],
+    "cap": [
+      155.05,
+      79
+    ],
+    "frame": [
+      183.55,
+      132.375
+    ],
+    "actor": [
+      213.525,
+      164.15
+    ],
+    "rust": [
+      50.8,
+      48.95
+    ]
+  },
+  "ablation": {
+    "before": 155.05,
+    "local": 146.75,
+    "funded": 109.2,
+    "batch": 98.9,
+    "literals": 97.9,
+    "dynamic": 80.525,
+    "after": 77.9,
+    "guards": 132.35000000000002,
+    "nocancel": 70.525,
+    "joined": 152.85000000000002,
+    "defer": 200.8
+  },
+  "mixed": {
+    "1": {
+      "before": {
+        "rps": 4880,
+        "q99": 4.55,
+        "dispatch99": 5.300000000000001,
+        "due99": 175.95
+      },
+      "after": {
+        "rps": 7395.714285714286,
+        "q99": 5.45,
+        "dispatch99": 6.199999999999999,
+        "due99": 176.95
+      },
+      "erlang": {
+        "rps": 20981.785714285717,
+        "q99": 128.7,
+        "dispatch99": 128.7,
+        "due99": 476.1
+      },
+      "erlang8": {
+        "rps": 9554.285714285714,
+        "q99": 16.6,
+        "dispatch99": 16.6,
+        "due99": 96.35
+      },
+      "tokio256": {
+        "rps": 18132.142857142855,
+        "q99": 9.350000000000001,
+        "dispatch99": 9.350000000000001,
+        "due99": 143.35
+      },
+      "tokio8": {
+        "rps": 8590.714285714286,
+        "q99": 1,
+        "dispatch99": 1,
+        "due99": 147.05
+      }
+    },
+    "4": {
+      "before": {
+        "rps": 18129.285714285717,
+        "q99": 1.6,
+        "dispatch99": 4.1,
+        "due99": 176.7
+      },
+      "after": {
+        "rps": 24630.357142857145,
+        "q99": 1.4,
+        "dispatch99": 4.25,
+        "due99": 177.4
+      },
+      "erlang": {
+        "rps": 65092.50000000001,
+        "q99": 95.75,
+        "dispatch99": 95.75,
+        "due99": 338.15
+      },
+      "erlang8": {
+        "rps": 20462.857142857145,
+        "q99": 1.8,
+        "dispatch99": 1.8,
+        "due99": 76.35
+      },
+      "tokio256": {
+        "rps": 67004.28571428571,
+        "q99": 2.7,
+        "dispatch99": 2.7,
+        "due99": 149.10000000000002
+      },
+      "tokio8": {
+        "rps": 18404.285714285714,
+        "q99": 1.3,
+        "dispatch99": 1.3,
+        "due99": 152.45
+      }
+    }
+  },
+  "queueDiff": {
+    "1": [
+      1.0000000000000004,
+      0.15000000000000036,
+      2.0500000000000003
+    ],
+    "4": [
+      -0.19999999999999996,
+      -0.2500000000000001,
+      0
+    ]
+  },
+  "rateRatio": {
+    "1": [
+      1.5179878730181477,
+      1.4995192050365973,
+      1.5293539348077319
+    ],
+    "4": [
+      1.3557201991281316,
+      1.3384404941814536,
+      1.3792837836401022
+    ]
+  },
+  "prepare": {
+    "coldbefore": {
+      "processFirst": 8.19575,
+      "warmCompilerFreshCode": 7.227774999999999
+    },
+    "after": {
+      "processFirst": 9.82635,
+      "warmCompilerFreshCode": 8.82205
+    }
+  },
+  "work": {
+    "ordinary": {
+      "steps": [
+        16402,
+        16402
+      ],
+      "fuel": [
+        16402,
+        16402
+      ]
+    },
+    "frame": {
+      "steps": [
+        253147,
+        254745
+      ],
+      "fuel": [
+        3516097,
+        3545450
+      ],
+      "polls": [
+        989,
+        996
+      ]
+    }
+  },
+  "sources": {
+    "changedSinceBaseline": [
+      "src/ucell-nested-vm/src/resumable_jit/scalar/batch.rs",
+      "src/ucell-nested-vm/src/resumable_jit/scalar/funded.rs",
+      "src/ucell-nested-vm/src/owned_async_control_tests.rs",
+      "src/ucell-nested-vm/src/resumable_jit/scalar.rs"
+    ],
+    "binaries": {
+      "before": "d0e50dabdeb30193a0c3c3beb640d0293ecf164c2870e307d61a0845422115ff",
+      "after": "850f2f31402eaaeda1fd9e676957ce41db3d75f897479db1087205adcbcc410f",
+      "coldbefore": "17b76a9157f4906647f8af5c73848c3d1f7276a5f44b5596fe290d35615fdf39",
+      "local": "e682deb6b2663c171633c936a714d5ec2d7bf4b25f2f6ba78732f44dcfdbcd0e",
+      "funded": "f60b9a1208f6d0680595421d696ee317b7bced5cadd7d18d814b2ab88fec99df",
+      "batch": "87490cb419f341aa47d548f02f9c2b88727706cbc25917b7ba8f8ef86f294b89",
+      "literals": "0b9eeb4dcd9fb0974d2a701f0592a23bef891c157f0ca4b5f522aadf8f894423",
+      "dynamic": "dd9189abc625b2804ec1b36d06e168e822b36efc7b066f30974f76121cd917b5",
+      "guards": "68eefe2f8415dbc5a4d7db9ffea897557e0c79f65e58fc209b007f79c2017b45",
+      "nocancel": "eb3f0f50bbb52a69af3b3b6efa6ca45bd128710b86490f24a7b6635a6a3b9cdf",
+      "joined": "ef51dc6e10e3794777979dc0da78269e1eb95eb600508bd8fd200ffdfcd846f3",
+      "defer": "3d144cccdc1834eaeba5be14932fc87317d02fea922f7c75395a0751939b3094",
+      "prepare0": "11603cde3e34f75fb4ad8bc9e4cca381e96267922ae6fa2936e7642470213290",
+      "prepare1": "ff77a9796471e6775f3981efe9b0c9c4ce0d8dc42e0eab899c1acbc11a397966"
+    }
+  },
+  "singleCheck": {
+    "before": {
+      "q99": 4.45,
+      "rps": 4897.857142857143,
+      "dispatch99": 5.35
+    },
+    "after": {
+      "q99": 5,
+      "rps": 7425.714285714286,
+      "dispatch99": 5.65
+    },
+    "paired": [
+      0.5,
+      0.09999999999999964,
+      0.7999999999999998
+    ],
+    "higher": 13
+  }
+}

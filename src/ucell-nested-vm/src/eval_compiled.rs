@@ -59,6 +59,7 @@ impl Program {
             options,
             frames: Vec::new(),
             pending: 0,
+            prepaid: false,
             checks: CONTROL_INTERVAL,
             live_bytes: 0,
             retained: Vec::new(),
@@ -234,6 +235,16 @@ impl CompiledHost<'_, '_> {
     fn complete_frame(&mut self, reply: Option<Reg>) -> Result<Option<Completed>, Error> {
         let runner = &mut *self.runner;
         let frame = runner.frames.last().unwrap();
+        if runner.prepaid && runner.frames.len() == 1 {
+            if let Some(reg) = reply {
+                let shape = &frame.prepared.function.kinds[reg.0];
+                if !fixed_scalar(shape) && *shape != ValueShape::Atom {
+                    let work = frame.get(reg)?.work;
+                    runner.charge(work)?;
+                }
+            }
+        }
+        let frame = runner.frames.last().unwrap();
         runner.preflight_exit(reply, true, frame.machine.cursor.block)?;
         runner.stats.steps = runner.stats.steps.saturating_add(1);
         let reply = reply
@@ -265,7 +276,13 @@ impl Host for CompiledHost<'_, '_> {
     fn machine(&mut self) -> &mut Machine {
         &mut self.runner.frames.last_mut().unwrap().machine
     }
-    fn before(&mut self, op: Option<&Op>) -> Result<(), Fault> {
+    fn before(&mut self, op: Option<&Op>, reduction: Option<crate::jit_fuel::Reduction>) -> Result<(), Fault> {
+        // A Shell root also takes snapshots of its retained bindings.
+        let reduction = reduction.filter(|_| self.runner.session.is_none() || self.runner.frames.len() > 1);
+        self.runner.prepaid = reduction.is_some_and(|r| !r.dynamic);
+        if let Some(cost) = reduction.map(|r| r.base).filter(|&c| c != 0) {
+            self.runner.charge(cost).map_err(as_fault)?;
+        }
         self.before_step(op).map_err(as_fault)
     }
     fn after(&mut self) -> Result<(), Fault> {
@@ -289,5 +306,180 @@ impl Host for CompiledHost<'_, '_> {
             ));
         }
         self.complete_frame(reply).map_err(as_fault)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn branching_subtrees_preserve_depth_limits_and_exact_reductions() {
+        let source = "fn fork(n:u64)->u64 {
+            if n<2 -> begin return n; end end return fork(n-1)+fork(n-2); }";
+        let program = Program::new(nested::lower(&ucellc_parser::parse(source).unwrap()).unwrap()).unwrap();
+        for (n, answer) in [(0, 0), (2, 1), (9, 34), (17, 1597)] {
+            let args = [Value::U64(n)];
+            let ok = program.run("fork", &args, Options::default());
+            assert_eq!(ok.reply, Some(Value::U64(answer)));
+            assert_eq!(ok.stats.jit_frames, "native-stack");
+            // At these depths the recursion peak exceeds host argument staging.
+            if n >= 9 {
+                let peak = ok.stats.peak_memory_bytes;
+                for (limit, error) in [(peak, None), (peak - 1, Some(Error::MemoryExceeded))] {
+                    let run = program.run("fork", &args, Options { max_memory_bytes: limit, ..Default::default() });
+                    assert_eq!(run.error, error, "n={n}, memory={limit}");
+                }
+            }
+            let exact = ok.stats.fuel_used;
+            for (depth, fuel) in [(1, exact), (n.max(1) as usize, exact),
+                                  (30, exact), (30, exact - 1), (30, exact / 2)] {
+                let opts = Options { max_depth: depth, fuel, ..Default::default() };
+                let a = program.run("fork", &args, opts.clone());
+                let b = program.run_resumable("fork", &args, opts);
+                assert_eq!((a.reply, a.error, a.stats.fuel_used), (b.reply, b.error, b.stats.fuel_used),
+                           "n={n}, depth={depth}, fuel={fuel}");
+            }
+        }
+    }
+
+    #[test]
+    fn reverse_scan_preserves_bounds_comparison_and_fuel_across_refills() {
+        let source = "fn scan(xs:Vec<i64>,p:u64,key:i64)->u64 {
+               while p>0 andalso xs[p-1]>=key {p-=1;} return p;}
+            fn control(xs:Vec<i64>,p:u64,key:i64)->u64 {
+               while p>0 andalso key<=xs[p-1] {p-=1;} return p;}";
+        let program = Program::new(nested::lower(&ucellc_parser::parse(source).unwrap()).unwrap()).unwrap();
+        let n = 20_000;
+        let xs = Value::Vector { elements: (0..n).map(|i| Value::I64(i as i64 - 10_000)).collect(), capacity: n };
+        for (pos, key, expected) in [(0,-12,Some(0)), (100,-9_909,Some(91)),
+                                     (20_000,-10_001,Some(0)), (20_001,0,None)] {
+            let args = [xs.clone(), Value::U64(pos), Value::I64(key)];
+            let control = program.run("control", &args, Options::default());
+            assert_eq!(control.reply, expected.map(Value::U64));
+            assert_eq!(control.error.is_none(), expected.is_some());
+            let exact = control.stats.fuel_used;
+            for fuel in [exact.saturating_sub(1), exact, exact + 4096] {
+                let opts = Options { fuel, ..Default::default() };
+                let a = program.run("scan", &args, opts.clone());
+                let b = program.run("control", &args, opts);
+                assert_eq!(a.stats.jit_frames, "native-stack");
+                assert_eq!((a.reply,a.error,a.stats.fuel_used,a.stats.peak_memory_bytes),
+                           (b.reply,b.error,b.stats.fuel_used,b.stats.peak_memory_bytes), "pos={pos}, fuel={fuel}");
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_fuel_matches_for_real_heap_and_native_frames() {
+        let source = "fn sum(n:u64)->u64 { if n==0 -> begin return 0; end end return n+sum(n-1); }
+            fn loop_sum(n:u64)->u64 {i:u64=0; a:u64=0; while i<n { a+=i; i+=1; } return a;}";
+        let program = Program::new(nested::lower(&ucellc_parser::parse(source).unwrap()).unwrap()).unwrap();
+        for name in ["sum", "loop_sum"] {
+            program.prepare_jit(name).unwrap();
+            let args = [Value::U64(64)];
+            let opts = Options { max_depth: 1_000_000, ..Default::default() };
+            let native = program.run(name, &args, opts.clone());
+            let heap = program.run_resumable(name, &args, opts.clone());
+            assert_eq!((native.stats.jit_frames, heap.stats.jit_frames), ("native-stack", "resumable"));
+            assert_eq!(native.error, None);
+            assert_eq!(native.reply, heap.reply);
+            assert_eq!(native.stats.fuel_used, heap.stats.fuel_used);
+            let exact = native.stats.fuel_used;
+            if name == "sum" { assert_eq!(exact, 4 + 65); }
+            for fuel in [0, 1, exact-1, exact] {
+                let options = Options { fuel, ..opts.clone() };
+                let a = program.run(name, &args, options.clone());
+                let b = program.run_resumable(name, &args, options);
+                assert_eq!((a.reply, &a.error,a.stats.fuel_used),(b.reply,&b.error,b.stats.fuel_used));
+                assert_eq!(a.error,(fuel<exact).then_some(Error::FuelExceeded));
+            }
+        }
+    }
+
+    #[test]
+    fn loops_only_share_a_reduction_with_an_unconditional_guest_call() {
+        let source = r#"
+            fn step(i:u64)->u64 { return i+1; }
+            fn covered(n:u64)->u64 { i:u64=0; while i<n { i=step(i); } return i; }
+            fn optional(n:u64,call:bool)->u64 {
+                i:u64=0; while i<n {
+                    if call -> begin i=step(i); end; _ -> begin i+=1; end end
+                } return i;
+            }
+        "#;
+        let program = Program::new(nested::lower(&ucellc_parser::parse(source).unwrap()).unwrap()).unwrap();
+        for (entry, flag, reductions) in [("covered", None, 1), ("optional", Some(false), 1),
+                                         ("optional", Some(true), 2)] {
+            let run = |n, fuel, resumable| {
+                let mut args = vec![Value::U64(n)];
+                args.extend(flag.map(Value::Bool));
+                let options = Options { fuel, ..Options::default() };
+                if resumable { program.run_resumable(entry, &args, options) }
+                else { program.run(entry, &args, options) }
+            };
+            for resumable in [false, true] {
+                let base = run(0, 100, resumable);
+                assert_eq!(base.error, None);
+                let n = 37;
+                let exact = base.stats.fuel_used + n * reductions;
+                let ok = run(n, exact, resumable);
+                assert_eq!(ok.reply, Some(Value::U64(n)), "{entry}/{flag:?}: {:?}", ok.error);
+                assert_eq!(ok.stats.fuel_used, exact);
+                assert_eq!(ok.stats.jit_frames, if resumable { "resumable" } else { "native-stack" });
+                assert_eq!(run(n, exact-1, resumable).error, Some(Error::FuelExceeded));
+            }
+        }
+    }
+
+    #[test]
+    fn value_calls_and_host_aggregate_results_pay_for_the_actual_input() {
+        let source = "fn hex(b:Binary)->String {return std::binary::hex_encode(b);}
+             fn size(b:Binary)->u64 {return len(b);}
+             fn echo(xs:Vec<u64>)->Vec<u64> {return xs;}
+             fn pass(xs:Vec<u64>)->Vec<u64> {return echo(xs);}";
+        let program = Program::new(nested::lower(&ucellc_parser::parse(source).unwrap()).unwrap()).unwrap();
+        for n in [0, 257] {
+            for (name, arg) in [("hex", Value::Bytes(vec![3; n])), ("size", Value::Bytes(vec![3; n])),
+                ("echo", Value::Vector{elements:vec![Value::U64(2);n],capacity:n}),
+                ("pass", Value::Vector{elements:vec![Value::U64(2);n],capacity:n})] {
+                let args = [arg];
+                let native = program.run(name, &args, Options::default());
+                assert_eq!(native.error,None,"{name}");
+                let exact = native.stats.fuel_used;
+                if name == "pass" {
+                    // Calling echo adds one function entry even for large Vecs.
+                    let direct = program.run("echo", &args, Options::default());
+                    assert_eq!(exact, direct.stats.fuel_used + 1);
+                }
+                for fuel in [exact, exact-1] {
+                    let options = Options {fuel, ..Default::default()};
+                    let a = program.run(name,&args,options.clone());
+                    let b = program.run_resumable(name,&args,options);
+                    assert_eq!((a.reply,&a.error,a.stats.fuel_used),(b.reply,&b.error,b.stats.fuel_used),"{name}/{n}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn collection_work_does_not_change_the_price_of_an_ordinary_call() {
+        let source = "fn sum(n:u64)->u64 {if n==0 -> begin return 0; end end return n+sum(n-1);}
+            fn mixed(n:u64)->u64 {xs:Vec<u64>=vec_new();vec_push(xs,7);return len(xs)+sum(n);}";
+        let program = Program::new(nested::lower(&ucellc_parser::parse(source).unwrap()).unwrap()).unwrap();
+        for name in ["sum", "mixed"] { program.prepare_jit(name).unwrap(); }
+        let delta = |name: &str, heap: bool| {
+            let run = |n| {
+                let args = [Value::U64(n)];
+                let out = if heap { program.run_resumable(name, &args, Options::default()) }
+                    else { program.run(name, &args, Options::default()) };
+                assert_eq!(out.error, None);
+                assert_eq!(out.reply, Some(Value::U64(n*(n+1)/2 + u64::from(name=="mixed"))));
+                out.stats.fuel_used
+            };
+            run(64) - run(0)
+        };
+        let expected = delta("sum", false);
+        for heap in [true, false] { assert_eq!(delta("mixed", heap), expected); }
     }
 }

@@ -15,16 +15,18 @@ use ucellc_mir::nested::{Block as MirBlock, Exit, Function, Op, Reg};
 use ucellc_mir::sum_layout::ValueShape;
 use ucellc_mir::vector_liveness::VectorPlan;
 
+use super::fuel_register::{self, Counter, MeteredImport};
 use super::heap_cells::{classify_heap_intrinsic, HeapIntrinsic};
 use super::ops::{lower_clone_value, lower_op, pack_slot_to_i64, unpack_slot_from_i64};
 use super::{
     intern_clone_shape, needs_deep_clone, print_builtin_kind, ShapeLayout, FAULT_DEPTH,
-    FAULT_TRAP, OFF_ARG_SLOTS, OFF_FAULT, OFF_MAX_DEPTH, OFF_PEAK_DEPTH, OFF_RET_SLOTS,
-    OFF_SLICE_FUEL, OFF_VEC_TMP,
+    FAULT_TRAP, OFF_ARG_SLOTS, OFF_FAULT, OFF_STACK_FLOOR, OFF_PEAK_DEPTH, OFF_RET_SLOTS,
+    OFF_VEC_TMP,
 };
 
 pub(super) struct RuntimeHelperIds {
     pub safepoint: FuncId,
+    grow_stack: FuncId,
     pub codec: FuncId,
     pub value_codec: FuncId,
     pub frem_f32: FuncId,
@@ -90,9 +92,9 @@ pub(super) struct RuntimeHelperIds {
 
 #[allow(dead_code)]
 pub(super) struct RuntimeHelperRefs {
-    pub safepoint: FuncRef,
-    pub codec: FuncRef,
-    pub value_codec: FuncRef,
+    pub safepoint: MeteredImport,
+    pub codec: MeteredImport,
+    pub value_codec: MeteredImport,
     pub frem_f32: FuncRef,
     pub frem_f64: FuncRef,
     pub print: FuncRef,
@@ -130,7 +132,7 @@ pub(super) struct RuntimeHelperRefs {
     pub map_string_key: FuncRef,
     pub map_clone: FuncRef,
     pub map_len: FuncRef,
-    pub map_at: FuncRef,
+    pub map_at: MeteredImport,
     pub map_put1: FuncRef,
     pub map_get1: FuncRef,
     pub map_remove1: FuncRef,
@@ -148,8 +150,8 @@ pub(super) struct RuntimeHelperRefs {
     pub text_truncate: FuncRef,
     pub text_query: FuncRef,
     pub heap_pack: FuncRef,
-    pub host_heap: FuncRef,
-    pub host_call: FuncRef,
+    pub host_heap: MeteredImport,
+    pub host_call: MeteredImport,
     pub heap_unpack: FuncRef,
     pub deep_clone: FuncRef,
 }
@@ -174,6 +176,7 @@ impl RuntimeHelperIds {
         };
         Ok(Self {
             safepoint: decl(module, "ucell_jit_safepoint", &[ptr_ty], &[types::I8])?,
+            grow_stack: decl(module, "ucell_jit_grow_stack", &[ptr_ty, types::I64, ptr_ty], &[types::I32])?,
             frem_f32: decl(module, "ucell_jit_frem_f32", &[types::F32, types::F32], &[types::F32])?,
             frem_f64: decl(module, "ucell_jit_frem_f64", &[types::F64, types::F64], &[types::F64])?,
             print: decl(module, "ucell_jit_print", &[ptr_ty, types::I8, types::I64], &[])?,
@@ -440,9 +443,9 @@ impl RuntimeHelperIds {
         })
     }
 
-    fn declare_in_func(&self, module: &mut JITModule, func: &mut cranelift_codegen::ir::Function) -> RuntimeHelperRefs {
+    fn declare_in_func(&self, module: &mut JITModule, func: &mut cranelift_codegen::ir::Function, fuel: Counter) -> RuntimeHelperRefs {
         RuntimeHelperRefs {
-            safepoint: module.declare_func_in_func(self.safepoint, func),
+            safepoint: MeteredImport::new(module.declare_func_in_func(self.safepoint, func), fuel),
             frem_f32: module.declare_func_in_func(self.frem_f32, func),
             frem_f64: module.declare_func_in_func(self.frem_f64, func),
             print: module.declare_func_in_func(self.print, func),
@@ -480,7 +483,7 @@ impl RuntimeHelperIds {
             map_string_key: module.declare_func_in_func(self.map_string_key, func),
             map_clone: module.declare_func_in_func(self.map_clone, func),
             map_len: module.declare_func_in_func(self.map_len, func),
-            map_at: module.declare_func_in_func(self.map_at, func),
+            map_at: MeteredImport::new(module.declare_func_in_func(self.map_at, func), fuel),
             map_put1: module.declare_func_in_func(self.map_put1, func),
             map_get1: module.declare_func_in_func(self.map_get1, func),
             map_remove1: module.declare_func_in_func(self.map_remove1, func),
@@ -498,12 +501,12 @@ impl RuntimeHelperIds {
             text_truncate: module.declare_func_in_func(self.text_truncate, func),
             text_query: module.declare_func_in_func(self.text_query, func),
             heap_pack: module.declare_func_in_func(self.heap_pack, func),
-            host_heap: module.declare_func_in_func(self.host_heap, func),
-            host_call: module.declare_func_in_func(self.host_call, func),
+            host_heap: MeteredImport::new(module.declare_func_in_func(self.host_heap, func), fuel),
+            host_call: MeteredImport::new(module.declare_func_in_func(self.host_call, func), fuel),
             heap_unpack: module.declare_func_in_func(self.heap_unpack, func),
             deep_clone: module.declare_func_in_func(self.deep_clone, func),
-            codec: module.declare_func_in_func(self.codec, func),
-            value_codec: module.declare_func_in_func(self.value_codec, func),
+            codec: MeteredImport::new(module.declare_func_in_func(self.codec, func), fuel),
+            value_codec: MeteredImport::new(module.declare_func_in_func(self.value_codec, func), fuel),
         }
     }
 }
@@ -562,13 +565,13 @@ fn scalar_self_recursion(func: &Function) -> bool {
     recursive
 }
 
-fn call_function(builder: &mut FunctionBuilder, ctx: ClifVal, depth: ClifVal, callee: FuncRef,
+fn call_function(builder: &mut FunctionBuilder, fuel: Counter, ctx: ClifVal, depth: ClifVal, callee: FuncRef,
     args: &[Reg], regs: &[Vec<ClifVal>]) -> cranelift_codegen::ir::Inst {
     let values = args.iter().flat_map(|arg| regs[arg.0].iter().copied());
     if args.iter().map(|arg| regs[arg.0].len()).sum::<usize>() <= DIRECT_ARGUMENT_SLOTS {
         let mut direct = vec![ctx, depth];
         direct.extend(values);
-        builder.ins().call(callee, &direct)
+        fuel.guest_call(builder, callee, &direct)
     } else {
         let base = slot_base(builder, ctx, OFF_ARG_SLOTS);
         for (i, value) in values.enumerate() {
@@ -576,7 +579,7 @@ fn call_function(builder: &mut FunctionBuilder, ctx: ClifVal, depth: ClifVal, ca
             let raw = pack_slot_to_i64(builder, value, ty);
             builder.ins().store(MemFlags::trusted(), raw, base, i as i32 * 8);
         }
-        builder.ins().call(callee, &[ctx, depth])
+        fuel.guest_call(builder, callee, &[ctx, depth])
     }
 }
 
@@ -642,6 +645,7 @@ pub(super) fn compile_trampoline(
     let ptr_ty = module.target_config().pointer_type();
     let mut sig = module.make_signature();
     sig.params.push(AbiParam::new(ptr_ty));
+    sig.params.push(AbiParam::new(types::I64));
     sig.returns.push(AbiParam::new(types::I32));
     let tramp_id = module
         .declare_function(&format!("__ucell_jit_tramp_{}", func.name), Linkage::Local, &sig)
@@ -659,11 +663,8 @@ pub(super) fn compile_trampoline(
     builder.seal_block(entry);
 
     let ctx_ptr = builder.block_params(entry)[0];
-    let init_rem = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_MAX_DEPTH);
+    let init_rem = builder.block_params(entry)[1];
     let mut call_args = vec![ctx_ptr, init_rem];
-    if scalar_self_recursion(func) {
-        start_scalar_tree(&mut builder, ctx_ptr, init_rem);
-    }
     let mut slot_idx = 0i32;
     if direct_arguments(func)? {
         for p in &func.signature.parameters {
@@ -676,7 +677,9 @@ pub(super) fn compile_trampoline(
         }
     }
 
+    let saved = fuel_register::enter(&mut builder, ctx_ptr);
     let call = builder.ins().call(internal_ref, &call_args);
+    fuel_register::leave(&mut builder, ctx_ptr, saved);
     let results: Vec<ClifVal> = builder.inst_results(call).to_vec();
     let status = call_fault(&mut builder, results[0]);
     match ReturnAbi::of(func) {
@@ -698,36 +701,51 @@ pub(super) fn compile_trampoline(
     Ok(tramp_id)
 }
 
-fn compute_rpo(func: &Function) -> Vec<usize> {
-    let mut visited = vec![false; func.blocks.len()];
-    let mut postorder = Vec::with_capacity(func.blocks.len());
-    let mut pending = vec![(0usize, false)];
-    while let Some((idx, exiting)) = pending.pop() {
-        if exiting {
-            postorder.push(idx);
-            continue;
+fn guard_stack(builder: &mut FunctionBuilder, params: &[ClifVal], trampoline: FuncRef,
+    grow: MeteredImport, abi: ReturnAbi, fault: Block) {
+    let (ctx, remaining) = (params[0], params[1]);
+    let floor = builder.ins().load(types::I64, MemFlags::trusted(), ctx, OFF_STACK_FLOOR);
+    // The cold path handles both physical growth and zero guest depth.
+    let boundary = builder.ins().icmp(IntCC::UnsignedLessThanOrEqual, remaining, floor);
+    let grow_block = builder.create_block();
+    let ready = builder.create_block();
+    builder.set_cold_block(grow_block);
+    builder.ins().brif(boundary, grow_block, &[], ready, &[]);
+    builder.switch_to_block(grow_block);
+    // Wide signatures already use argument scratch. Spill direct arguments
+    // only on the cold edge, before any guest prologue or effect.
+    for (slot, &value) in params[2..].iter().enumerate() {
+        let ty = builder.func.dfg.value_type(value);
+        let raw = pack_slot_to_i64(builder, value, ty);
+        store_slot(builder, ctx, OFF_ARG_SLOTS, (slot * 8) as i32, raw);
+    }
+    let ptr = builder.func.dfg.value_type(ctx);
+    let target = builder.ins().func_addr(ptr, trampoline);
+    let call = grow.call(builder, &[ctx, remaining, target]);
+    let status = builder.inst_results(call)[0];
+    let status = builder.ins().ireduce(types::I8, status);
+    let success = builder.create_block();
+    builder.ins().brif(status, fault, &[status], success, &[]);
+    builder.switch_to_block(success);
+    grow.counter.write_abi(builder, ctx);
+    match abi {
+        ReturnAbi::Scratch => { builder.ins().return_(&[status]); }
+        ReturnAbi::Word => {
+            let word = load_slot(builder, ctx, OFF_RET_SLOTS, 0);
+            builder.ins().return_(&[status, word]);
         }
-        if std::mem::replace(&mut visited[idx], true) { continue; }
-        pending.push((idx, true));
-        match &func.blocks[idx].exit {
-            Some(Exit::Jump(t)) => pending.push((t.0, false)),
-            Some(Exit::Branch { yes, no, .. }) => {
-                pending.push((no.0, false));
-                pending.push((yes.0, false));
-            }
-            _ => {}
+        ReturnAbi::ByteAndWord => {
+            let byte = load_slot(builder, ctx, OFF_RET_SLOTS, 0);
+            let tag = builder.ins().ireduce(types::I16, byte);
+            let word = load_slot(builder, ctx, OFF_RET_SLOTS, 8);
+            builder.ins().return_(&[tag, word]);
         }
     }
-    postorder.reverse();
-    postorder
+    builder.switch_to_block(ready);
 }
 
-fn charge_block(builder: &mut FunctionBuilder, ctx_ptr: ClifVal, ops: &[Op], safepoint: FuncRef, fault_block: Block) {
-    let non_phi = ops.iter().filter(|o| !matches!(o, Op::Phi { .. })).count();
-    let block_cost = (1 + non_phi + 1) as i64;
-    let slice = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_SLICE_FUEL);
-    let new_slice = builder.ins().iadd_imm(slice, -block_cost);
-    builder.ins().store(MemFlags::trusted(), new_slice, ctx_ptr, OFF_SLICE_FUEL);
+fn charge_block(builder: &mut FunctionBuilder, ctx_ptr: ClifVal, block_cost: u64, safepoint: MeteredImport, fault_block: Block) {
+    let new_slice = safepoint.counter.subtract(builder, block_cost);
     let need_sp = builder.ins().icmp_imm(IntCC::SignedLessThan, new_slice, 0);
     let sp_block = builder.create_block();
     builder.set_cold_block(sp_block);
@@ -735,7 +753,7 @@ fn charge_block(builder: &mut FunctionBuilder, ctx_ptr: ClifVal, ops: &[Op], saf
     builder.ins().brif(need_sp, sp_block, &[], body_block, &[]);
 
     builder.switch_to_block(sp_block);
-    let sp_call = builder.ins().call(safepoint, &[ctx_ptr]);
+    let sp_call = safepoint.call(builder, &[ctx_ptr]);
     let sp_status = builder.inst_results(sp_call)[0];
     let sp_failed = builder.ins().icmp_imm(IntCC::NotEqual, sp_status, 0);
     builder.ins().brif(sp_failed, fault_block, &[sp_status], body_block, &[]);
@@ -745,7 +763,7 @@ fn charge_block(builder: &mut FunctionBuilder, ctx_ptr: ClifVal, ops: &[Op], saf
 
 // peak_depth stores the minimum remaining budget. Zero remaining must also
 // take the slow branch, so ordinary calls need only one depth comparison.
-fn enter_frame(builder: &mut FunctionBuilder, ctx_ptr: ClifVal, remaining: ClifVal, fault: Block) -> ClifVal {
+fn enter_frame(builder: &mut FunctionBuilder, ctx_ptr: ClifVal, remaining: ClifVal, fault: Block, guarded: bool) -> ClifVal {
     let minimum = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_PEAK_DEPTH);
     let at_peak = builder.ins().icmp(IntCC::UnsignedLessThanOrEqual, remaining, minimum);
     let update = builder.create_block();
@@ -754,8 +772,10 @@ fn enter_frame(builder: &mut FunctionBuilder, ctx_ptr: ClifVal, remaining: ClifV
     let next = builder.ins().iadd_imm(remaining, -1);
     builder.ins().brif(at_peak, update, &[], ready, &[]);
     builder.switch_to_block(update);
-    let exhausted = builder.ins().icmp_imm(IntCC::Equal, remaining, 0);
-    super::ops::trap_if(builder, exhausted, fault, FAULT_DEPTH);
+    if !guarded {
+        let exhausted = builder.ins().icmp_imm(IntCC::Equal, remaining, 0);
+        super::ops::trap_if(builder, exhausted, fault, FAULT_DEPTH);
+    }
     builder.ins().store(MemFlags::trusted(), next, ctx_ptr, OFF_PEAK_DEPTH);
     builder.ins().jump(ready, &[]);
     builder.switch_to_block(ready);
@@ -776,7 +796,7 @@ fn start_scalar_tree(builder: &mut FunctionBuilder, ctx: ClifVal, remaining: Cli
     builder.ins().store(MemFlags::trusted(), live, ctx, super::OFF_SCALAR_PEAK_BYTES);
 }
 
-fn enter_scalar_recursion(builder: &mut FunctionBuilder, ctx: ClifVal, remaining: ClifVal, function: &Function, fault: Block) -> ClifVal {
+fn enter_scalar_recursion(builder: &mut FunctionBuilder, ctx: ClifVal, remaining: ClifVal, function: &Function, fault: Block, guarded: bool) -> ClifVal {
     let ty = builder.func.dfg.value_type(ctx);
     let bytes = super::logical_frame_bytes(function) as i64;
     let threshold = builder.ins().load(types::I64, MemFlags::trusted(), ctx, super::OFF_SCALAR_NEXT_DEPTH);
@@ -787,8 +807,10 @@ fn enter_scalar_recursion(builder: &mut FunctionBuilder, ctx: ClifVal, remaining
     builder.set_cold_block(update);
     builder.ins().brif(new_depth, update, &[], ready, &[]);
     builder.switch_to_block(update);
-    let exhausted = builder.ins().icmp_imm(IntCC::Equal, remaining, 0);
-    super::ops::trap_if(builder, exhausted, fault, FAULT_DEPTH);
+    if !guarded {
+        let exhausted = builder.ins().icmp_imm(IntCC::Equal, remaining, 0);
+        super::ops::trap_if(builder, exhausted, fault, FAULT_DEPTH);
+    }
     let minimum = builder.ins().load(types::I64, MemFlags::trusted(), ctx, OFF_PEAK_DEPTH);
     let minimum = builder.ins().umin(minimum, next);
     builder.ins().store(MemFlags::trusted(), minimum, ctx, OFF_PEAK_DEPTH);
@@ -858,12 +880,13 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
     let blocks: Vec<_> = (0..leaf.blocks.len()).map(|_| builder.create_block()).collect();
     let single = blocks.len() == 1;
     if !single { builder.ins().jump(blocks[0], &[]); }
-    for i in compute_rpo(leaf) {
+    let schedule = crate::jit_fuel::Schedule::new(leaf, crate::jit_fuel::ordinary(leaf));
+    for i in schedule.order {
         if !single { builder.switch_to_block(blocks[i]); }
         let body = &leaf.blocks[i];
         // Forward-only leaves have exactly one charge, at entry, just as
         // when compiled as a separately callable function.
-        if i == 0 { charge_block(builder, ctx, &body.operations, helpers.safepoint, fault); }
+        if i == 0 { charge_block(builder, ctx, schedule.costs[0], helpers.safepoint, fault); }
         for op in &body.operations {
             if let Op::Const { dest, value } = op {
                 constants[dest.0] = match value {
@@ -897,6 +920,7 @@ pub(super) fn compile_function(
     ctx: &mut Context,
     func: &Function,
     func_id: FuncId,
+    trampoline_id: FuncId,
     internal_ids: &HashMap<String, FuncId>,
     functions: &HashMap<&str, &Function>,
     helper_ids: &RuntimeHelperIds,
@@ -908,7 +932,17 @@ pub(super) fn compile_function(
     module.clear_context(ctx);
     ctx.func.signature = internal_signature(module, func)?;
 
-    let helpers = helper_ids.declare_in_func(module, &mut ctx.func);
+    let recursive_frames = scalar_self_recursion(func);
+    let schedule = crate::jit_fuel::Schedule::new(func, crate::jit_fuel::ordinary(func));
+    let subtrees = if recursive_frames && module.target_config().pointer_type() == types::I64 {
+        super::scalar_subtrees::Table::compile(module, &mut ctx.func, func, &schedule.costs)?
+    } else { None };
+    // Scalar recursion spends most of its time crossing guest call boundaries.
+    // Keep ownership of the ABI register throughout this tree.
+    let fuel = if recursive_frames && fuel_register::ENABLED { Counter::Pinned } else { Counter::Local };
+    let helpers = helper_ids.declare_in_func(module, &mut ctx.func, fuel);
+    let trampoline = module.declare_func_in_func(trampoline_id, &mut ctx.func);
+    let grow = MeteredImport::new(module.declare_func_in_func(helper_ids.grow_stack, &mut ctx.func), fuel);
     let vector_plan = VectorPlan::build(func, None);
     let views = super::sequence_views::index_views(func, functions);
     let guarded_indices = ucellc_mir::vector_liveness::guarded_indices(func);
@@ -974,8 +1008,13 @@ pub(super) fn compile_function(
     builder.switch_to_block(prologue);
     let params: Vec<ClifVal> = builder.block_params(prologue).to_vec();
     let ctx_ptr = params[0];
+    fuel.begin_frame(&mut builder, ctx_ptr);
     let depth_rem = params[1];
-    let recursive_frames = scalar_self_recursion(func);
+    let return_abi = ReturnAbi::of(func);
+    let guards_depth = !callee_refs.is_empty();
+    if guards_depth {
+        guard_stack(&mut builder, &params, trampoline, grow, return_abi, fault_block);
+    }
     let direct = direct_arguments(func)?;
     let mut cursor = 0;
     for (&reg, shape) in func.parameters.iter().zip(&func.signature.parameters) {
@@ -992,13 +1031,12 @@ pub(super) fn compile_function(
         cursor += width;
     }
 
-    let return_abi = ReturnAbi::of(func);
     let keep_frame_live = !recursive_frames && !inline_scalar_leaf(func)
         && !ucellc_mir::nested::small_aggregate_leaf(func);
     let next_rem = if recursive_frames {
-        enter_scalar_recursion(&mut builder, ctx_ptr, depth_rem, func, fault_block)
+        enter_scalar_recursion(&mut builder, ctx_ptr, depth_rem, func, fault_block, guards_depth)
     } else {
-        let next = enter_frame(&mut builder, ctx_ptr, depth_rem, fault_block);
+        let next = enter_frame(&mut builder, ctx_ptr, depth_rem, fault_block, guards_depth);
         reserve_frame(&mut builder, ctx_ptr, fault_block, func, keep_frame_live);
         next
     };
@@ -1007,6 +1045,7 @@ pub(super) fn compile_function(
     // Shared fault epilogue (depth is passed by register, so no restore store needed).
     builder.switch_to_block(fault_block);
     let fault_code = builder.block_params(fault_block)[0];
+    fuel.write_abi(&mut builder, ctx_ptr);
     let fault_u32 = builder.ins().uextend(types::I32, fault_code);
     builder.ins().store(MemFlags::trusted(), fault_u32, ctx_ptr, OFF_FAULT);
     if return_abi != ReturnAbi::Scratch {
@@ -1021,28 +1060,7 @@ pub(super) fn compile_function(
     }
 
     // 2. Compute RPO and identify loop headers (targets of back-edges).
-    let rpo = compute_rpo(func);
-    let mut rpo_pos = vec![usize::MAX; func.blocks.len()];
-    for (pos, &b_idx) in rpo.iter().enumerate() {
-        rpo_pos[b_idx] = pos;
-    }
-    let mut needs_safepoint = vec![false; func.blocks.len()];
-    needs_safepoint[0] = true;
-    for &b_idx in &rpo {
-        let from_pos = rpo_pos[b_idx];
-        match &func.blocks[b_idx].exit {
-            Some(Exit::Jump(t)) if rpo_pos[t.0] <= from_pos => needs_safepoint[t.0] = true,
-            Some(Exit::Branch { yes, no, .. }) => {
-                if rpo_pos[yes.0] <= from_pos {
-                    needs_safepoint[yes.0] = true;
-                }
-                if rpo_pos[no.0] <= from_pos {
-                    needs_safepoint[no.0] = true;
-                }
-            }
-            _ => {}
-        }
-    }
+    let crate::jit_fuel::Schedule { order: rpo, headers: needs_safepoint, costs } = schedule;
 
     // Track known 64-bit integer constants for fast division/remainder/shift lowering.
     let mut const_ints: Vec<Option<u64>> = vec![None; func.kinds.len()];
@@ -1077,8 +1095,18 @@ pub(super) fn compile_function(
         }
 
         // Inlined BEAM-style reduction counter check at function entry and loop headers.
-        if needs_safepoint[b_idx] {
-            charge_block(&mut builder, ctx_ptr, &mir_block.operations, helpers.safepoint, fault_block);
+        if b_idx == 0 && predecessors[0] == 0 {
+            if let Some(table) = &subtrees {
+                table.emit(&mut builder, ctx_ptr, regs[func.parameters[0].0][0], depth_rem, fuel);
+            }
+        }
+        if module.target_config().pointer_type() == types::I64 {
+            if let Some(scan) = super::reverse_scan::Scan::recognize(func, b_idx, &costs, &predecessors) {
+                scan.emit(&mut builder, ctx_ptr, &mut regs, fuel);
+            }
+        }
+        if costs[b_idx] != 0 {
+            charge_block(&mut builder, ctx_ptr, costs[b_idx], helpers.safepoint, fault_block);
         }
         let mut pending_byte = None;
         let mut appended_len = None;
@@ -1138,7 +1166,7 @@ pub(super) fn compile_function(
                         }
                     }
                     let id = builder.ins().iconst(types::I32, i64::from(id));
-                    let call = builder.ins().call(helpers.host_call, &[ctx_ptr, id]);
+                    let call = helpers.host_call.call(&mut builder, &[ctx_ptr, id]);
                     let status = builder.inst_results(call)[0];
                     let next = builder.create_block();
                     builder.ins().brif(status, fault_block, &[status], next, &[]);
@@ -1162,15 +1190,15 @@ pub(super) fn compile_function(
                         builder.ins().brif(stop, base, &[], recurse, &[]);
                         builder.switch_to_block(base);
                         if recursive_frames {
-                            enter_scalar_recursion(&mut builder, ctx_ptr, next_rem, func, fault_block);
+                            enter_scalar_recursion(&mut builder, ctx_ptr, next_rem, func, fault_block, false);
                         } else {
-                            enter_frame(&mut builder, ctx_ptr, next_rem, fault_block);
+                            enter_frame(&mut builder, ctx_ptr, next_rem, fault_block, false);
                             reserve_frame(&mut builder, ctx_ptr, fault_block, func, false);
                         }
-                        charge_block(&mut builder, ctx_ptr, &func.blocks[0].operations, helpers.safepoint, fault_block);
+                        charge_block(&mut builder, ctx_ptr, costs[0], helpers.safepoint, fault_block);
                         builder.ins().jump(done, &[arg]);
                         builder.switch_to_block(recurse);
-                        let call = builder.ins().call(callee_refs[name], &[ctx_ptr, next_rem, arg]);
+                        let call = fuel.guest_call(&mut builder, callee_refs[name], &[ctx_ptr, next_rem, arg]);
                         let status = builder.inst_results(call)[0];
                         let value = builder.inst_results(call)[1];
                         builder.ins().brif(status, fault_block, &[status], done, &[value]);
@@ -1184,7 +1212,7 @@ pub(super) fn compile_function(
                         if cost <= inline_budget {
                             inline_budget -= cost;
                             if previous_leaf.is_none() {
-                                enter_frame(&mut builder, ctx_ptr, next_rem, fault_block);
+                                enter_frame(&mut builder, ctx_ptr, next_rem, fault_block, false);
                             }
                             let bytes = super::logical_frame_bytes(leaf);
                             if previous_leaf.is_none_or(|admitted| bytes > admitted) {
@@ -1284,12 +1312,12 @@ pub(super) fn compile_function(
                                 store_slot(&mut builder, ctx_ptr, OFF_ARG_SLOTS, index as i32 * 8, raw);
                             }
                             let op = builder.ins().iconst(types::I32, i64::from(id));
-                            builder.ins().call(helpers.host_heap, &[ctx_ptr, op])
+                            helpers.host_heap.call(&mut builder, &[ctx_ptr, op])
                         }
                         Some(super::codecs::Codec::Unary(id)) => {
                             let [arg] = args.as_slice() else { return Err("invalid codec arity".into()) };
                             let op = builder.ins().iconst(types::I32, i64::from(id));
-                            builder.ins().call(helpers.codec, &[ctx_ptr, op, regs[arg.0][0]])
+                            helpers.codec.call(&mut builder, &[ctx_ptr, op, regs[arg.0][0]])
                         }
                         Some(super::codecs::Codec::Value(op)) => {
                             for (index, arg) in args.iter().enumerate() {
@@ -1301,13 +1329,13 @@ pub(super) fn compile_function(
                                 store_slot(&mut builder, ctx_ptr, OFF_ARG_SLOTS, index as i32 * 8, raw);
                             }
                             let op = builder.ins().iconst(types::I32, i64::from(op as u32));
-                            builder.ins().call(helpers.value_codec, &[ctx_ptr, op])
+                            helpers.value_codec.call(&mut builder, &[ctx_ptr, op])
                         }
                         None => {
                             if scalar_trees.contains(name.as_str()) {
                                 start_scalar_tree(&mut builder, ctx_ptr, next_rem);
                             }
-                            call_function(&mut builder, ctx_ptr, next_rem, callee_refs[name], args, &regs)
+                            call_function(&mut builder, fuel, ctx_ptr, next_rem, callee_refs[name], args, &regs)
                         }
                     };
                     let res: Vec<ClifVal> = builder.inst_results(call).to_vec();
@@ -1352,7 +1380,7 @@ pub(super) fn compile_function(
                     if scalar_trees.contains(name.as_str()) {
                         start_scalar_tree(&mut builder, ctx_ptr, next_rem);
                     }
-                    let call = call_function(&mut builder, ctx_ptr, next_rem, callee, args, &regs);
+                    let call = call_function(&mut builder, fuel, ctx_ptr, next_rem, callee, args, &regs);
                     let control = builder.inst_results(call)[0];
                     let st = call_fault(&mut builder, control);
                     let failed = builder.ins().icmp_imm(IntCC::NotEqual, st, 0);
@@ -1502,6 +1530,7 @@ pub(super) fn compile_function(
                 }
             }
             Some(Exit::Return(reg)) => {
+                fuel.write_abi(&mut builder, ctx_ptr);
                 if keep_frame_live { release_frame(&mut builder, ctx_ptr, func); }
                 let ok = builder.ins().iconst(types::I8, 0);
                 match return_abi {
@@ -1517,6 +1546,7 @@ pub(super) fn compile_function(
                 }
             }
             Some(Exit::ReturnUnit) => {
+                fuel.write_abi(&mut builder, ctx_ptr);
                 if keep_frame_live { release_frame(&mut builder, ctx_ptr, func); }
                 let ok = builder.ins().iconst(types::I8, 0);
                 builder.ins().return_(&[ok]);

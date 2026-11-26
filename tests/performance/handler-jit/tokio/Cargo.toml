@@ -1,0 +1,18 @@
+[package]
+name="schedprobe"
+version="0.1.0"
+edition="2021"
+[workspace]
+
+[[bin]]
+name = "schedprobe"
+path = "../server.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(guest)'] }
+
+[dependencies]
+tokio={version="=1.54.1",features=["rt-multi-thread","sync"]}
+[profile.release]
+lto="thin"
+codegen-units=1

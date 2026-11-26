@@ -297,7 +297,7 @@ fn wide_records_cross_host_and_internal_calls_and_collection_scratch() {
     let Value::Record(values) = &mut expected else { unreachable!() };
     values[19] = Value::U64(137);
     let run = |args: &[Value], options| image.run("outer", args, &options,
-        || panic!("bounded acyclic call should fit the test thread")).unwrap();
+        || panic!("test platform provides stack bounds")).unwrap();
     assert_eq!(run(&args, Options::default()).reply, Some(expected));
     assert!(matches!(run(&args[..1], Options::default()).error, Some(Error::InvalidValue(_))));
     assert!(matches!(run(&[Value::Bool(false), row(100)], Options::default()).error, Some(Error::InvalidValue(_))));
@@ -339,7 +339,7 @@ fn heap_snapshots_preserve_more_than_255_flattened_slots() {
 }
 
 #[test]
-fn wide_mutual_recursion_with_a_large_depth_budget_uses_heap_frames_before_entry() {
+fn wide_mutual_recursion_with_a_large_depth_budget_preserves_the_native_abi() {
     let fields = (0..20).map(|i| format!("f{i}:u64")).collect::<Vec<_>>().join(",");
     let source = format!("struct Row {{ {fields} }}
         fn first(row:Row,n:u64)->u64 {{
@@ -352,9 +352,6 @@ fn wide_mutual_recursion_with_a_large_depth_budget_uses_heap_frames_before_entry
             return first(row,n-1)+row.f2;
         }}");
     let funcs = nested::lower(&ucellc_parser::parse(&source).unwrap()).unwrap();
-    let root = funcs.iter().find(|f| f.name == "first").unwrap();
-    let image = super::CompiledProgram::compile(root, |n| funcs.iter().find(|f| f.name == n)).unwrap();
-    assert!(!image.entries["first"].native_stack.fits(usize::MAX));
     let program = Program::new(funcs).unwrap();
     program.prepare_jit("first").unwrap();
     let row = Value::Record((0..20).map(Value::U64).collect());
@@ -362,10 +359,41 @@ fn wide_mutual_recursion_with_a_large_depth_budget_uses_heap_frames_before_entry
     let options = Options { max_depth: usize::MAX, ..Options::default() };
     let out = program.run_with_engine("first", &args, options, Engine::CraneliftJit);
     assert_eq!(out.stats.backend, "cranelift-jit");
-    assert_eq!(out.stats.jit_frames, "resumable");
+    assert_eq!(out.stats.jit_frames, "native-stack");
     assert_eq!(out.error, None);
     assert_eq!(out.reply, Some(Value::U64(59)));
     assert_eq!(out.output, b"420");
+}
+
+#[test]
+fn real_stack_growth_preserves_outputs_budgets_and_tagged_returns() {
+    let program = build_program(r#"
+        fn walk(n:u64)->Result<u64,u64> {
+            if n==0 -> begin print_u64(7); return Err(9); end end
+            r:Result<u64,u64>=walk(n-1);
+            return case r of Ok(x)->Ok(x); Err(x)->Err(x+1) end;
+        }"#);
+    program.prepare_jit("walk").unwrap();
+    let args = [Value::U64(12_000)];
+    let options = Options { max_depth: usize::MAX, ..Options::default() };
+    let reference = program.run("walk", &args, options.clone());
+    assert_eq!(reference.reply, Some(Value::Err(Box::new(Value::U64(12_009)))));
+    assert_eq!(reference.output, b"7");
+    std::thread::Builder::new().stack_size(512 * 1024).spawn(move || {
+        let run = |opts| program.run("walk", &args, opts);
+        let out = run(options.clone());
+        assert_eq!(out, reference);
+        assert_eq!(out.stats.max_depth, 12_001);
+        let fuel = out.stats.fuel_used;
+        assert_eq!(run(Options { fuel, ..options.clone() }), out);
+        let denied = run(Options { fuel: fuel-1, ..options.clone() });
+        assert_eq!(denied.error, Some(Error::FuelExceeded));
+        assert_eq!(denied.stats.fuel_used, fuel-1);
+        assert_eq!(run(Options { max_depth: 12_000, ..options.clone() }).error, Some(Error::DepthExceeded));
+        let tight = run(Options { max_memory_bytes: out.stats.peak_memory_bytes/2, ..options });
+        assert_eq!(tight.error, Some(Error::MemoryExceeded));
+        assert!(tight.output.is_empty());
+    }).unwrap().join().unwrap();
 }
 
 #[test]

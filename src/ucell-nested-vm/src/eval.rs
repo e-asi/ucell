@@ -168,7 +168,7 @@ impl SessionProgram{
   let output_spare=output.capacity().saturating_sub(output.len());
   options.max_memory_bytes=options.max_memory_bytes.saturating_sub(output_spare);
   let mut runner=Runner{program:&self.program,session:Some(self),remaining:options.fuel,options,frames:Vec::new(),
-   pending:0,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output,stats:Stats{backend:"cranelift-jit",jit_frames:"resumable",..Stats::default()},spare:FrameBuffers::default()};
+   pending:0,prepaid:false,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output,stats:Stats{backend:"cranelift-jit",jit_frames:"resumable",..Stats::default()},spare:FrameBuffers::default()};
   let result=if runner.output.len()>runner.options.max_output_bytes{Err(Error::OutputExceeded)}
    else if runner.output.capacity()>memory_limit{Err(Error::MemoryExceeded)}
    else{
@@ -338,8 +338,7 @@ impl Program{
  /// The prepared machine code is shared by later calls on this program.
  pub fn prepare_jit(&self,entry:&str)->Result<(),Error>{
   self.jit_entry(entry)?;
-  // A caller can have a shallower native stack or request a larger depth.
-  // Validate the heap-frame Cranelift image as part of explicit preparation.
+  // Also validate the cooperative image for hosts without native stack bounds.
   self.prepare_resumable(entry)
  }
  fn jit_entry(&self,entry:&str)->Result<Option<&crate::cranelift_jit::CompiledProgram>,Error>{
@@ -402,7 +401,7 @@ impl Program{
    }
   }
   let mut runner=Runner{program:self,session:None,remaining:options.fuel,options,frames:Vec::new(),
-   pending:0,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output:Vec::new(),stats:Stats{backend:"mir",..Stats::default()},spare:FrameBuffers::default()};
+   pending:0,prepaid:false,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output:Vec::new(),stats:Stats{backend:"mir",..Stats::default()},spare:FrameBuffers::default()};
   let result=match runner.execute(entry,parameters){
    Ok(reply)=>runner.settle_fuel().map(|()|reply),
    // A failing run still reports the fuel it actually spent. The original
@@ -554,6 +553,9 @@ fn typed_metric(value:&Value,shape:&ValueShape)->Result<Metric,Error>{
 }
 pub(super) fn typed_logical_bytes(value:&Value,shape:&ValueShape)->Result<usize,Fault>{
  typed_metric(value,shape).map(|metric|metric.bytes).map_err(|error|Fault::InvalidValue(error.to_string()))
+}
+pub(super) fn typed_value_work(value:&Value,shape:&ValueShape)->Result<u64,Fault>{
+ typed_metric(value,shape).map(|metric|metric.work).map_err(|_|Fault::FuelExceeded)
 }
 pub(super) fn entry_copy_cost(value:&Value,shape:&ValueShape)->Result<(usize,u64),Error>{
  let input=typed_metric(value,shape)?;
@@ -770,7 +772,7 @@ const FUEL_GRANULE:u64=256;
 /// counts reductions and lets the scheduler decide when to look.
 const CONTROL_INTERVAL:u32=1024;
 struct Runner<'a>{
- program:&'a Program,options:Options,remaining:u64,pending:u64,checks:u32,frames:Vec<Frame<'a>>,live_bytes:usize,
+ program:&'a Program,options:Options,remaining:u64,pending:u64,prepaid:bool,checks:u32,frames:Vec<Frame<'a>>,live_bytes:usize,
  session:Option<&'a SessionProgram>,retained:Vec<Value>,retained_bytes:usize,
  output:Vec<u8>,stats:Stats,spare:FrameBuffers,
 }
@@ -815,7 +817,7 @@ impl<'a> Runner<'a>{
  fn preflight(&mut self,inputs:Metric,growth:usize)->Result<(),Error>{
   // Shared Machine operations may clone inputs, validate an output and build
   // a temporary result/hash index. Reserve a deliberately conservative bound.
-  self.charge(work_add(inputs.work.checked_mul(4).ok_or(Error::FuelExceeded)?,1)?)?;
+  if !self.prepaid { self.charge(work_add(inputs.work.checked_mul(4).ok_or(Error::FuelExceeded)?,1)?)?; }
   self.memory(add(mul(inputs.bytes,4)?,growth)?)
  }
  fn input(&self,registers:impl IntoIterator<Item=Reg>)->Result<Metric,Error>{
@@ -854,7 +856,12 @@ impl<'a> Runner<'a>{
    shape.validate_value(value).map_err(|e|Error::InvalidValue(e.0))?;
    let cost=metric(value)?;input.bytes=add(input.bytes,cost.bytes)?;input.work=work_add(input.work,cost.work)?;
   }
-  self.preflight(input,Frame::storage(&function.function)?)?;
+  // Host input copies precede the first guest reduction.
+  if self.session.is_none() && self.stats.backend=="cranelift-jit"
+   && function.compiled.get().and_then(|r|r.as_ref().ok()).is_some_and(|body|body.ordinary){
+   self.charge(input.work.checked_mul(4).ok_or(Error::FuelExceeded)?)?;
+   self.memory(add(mul(input.bytes,4)?,Frame::storage(&function.function)?)?)?;
+  }else{self.preflight(input,Frame::storage(&function.function)?)?;}
   let frame=Frame::new(function,parameters.iter().cloned().map(Ok),None,
    Arc::clone(&self.program.pin),FrameBuffers::default(),inline_scalars)?;
   self.push(frame)
@@ -1597,7 +1604,7 @@ mod vector_tests{
   let cancel=Arc::new(AtomicBool::new(false));
   let options=Options{cancel:Some(Arc::clone(&cancel)),..Default::default()};
   let mut runner=Runner{program:&program,session:None,remaining:options.fuel,options,frames:Vec::new(),
-   pending:0,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output:Vec::new(),stats:Stats::default(),spare:FrameBuffers::default()};
+   pending:0,prepaid:false,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output:Vec::new(),stats:Stats::default(),spare:FrameBuffers::default()};
   runner.push(frame).unwrap();
   runner.control().unwrap();
   // Simulate a flag set after dispatch has polled and the bundle has started.

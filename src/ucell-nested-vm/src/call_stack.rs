@@ -16,7 +16,7 @@ pub(crate) struct Parent{
 pub(crate) struct State{
  functions:Arc<HashMap<String,Arc<Function>>>,
  helper_vectors:Arc<HashMap<String,Option<Arc<ucellc_mir::vector_liveness::VectorPlan>>>>,
- parents:Vec<Parent>,bytes:usize,
+ parents:Vec<Parent>,bytes:usize,storage_bytes:usize,
 }
 /// Immutable, closed-world call metadata. Construction performs validation;
 /// invocation still validates parameters and owns fresh registers/budgets.
@@ -52,8 +52,10 @@ impl State{
   for parent in &self.parents{for(shape,value)in parent.function.kinds.iter().zip(&parent.registers){if let Some(value)=value{crate::shared_resources::trace(shape,value,domain,&mut roots.cells);crate::shared_resources::trace_refs(shape,value,&mut roots.refs);}}}
  }
  pub(crate) fn bytes(&self)->usize{self.bytes}
- pub(crate) fn clear(&mut self){self.parents.clear();self.bytes=0;}
+ pub(crate) fn clear(&mut self){self.parents.clear();self.bytes=0;self.storage_bytes=0;}
 }
+// Register counts and depth are bounded at admission (2048 slots, 128 frames).
+fn register_storage(slots:usize)->usize{slots*(size_of::<Option<Value>>()+size_of::<usize>())}
 impl Machine{
  pub(crate) fn diagnostic_locations(&self)->Vec<(String,usize,usize)>{
   let mut locations=Vec::new();
@@ -91,12 +93,10 @@ impl Machine{
    .ok_or_else(||invalid("missing register memory accounting"))
  }
  pub(crate) fn managed_memory_bytes(&self)->Result<usize,Fault>{
-  let storage=|registers:usize|registers.checked_mul(std::mem::size_of::<Option<Value>>()+std::mem::size_of::<usize>());
   let mut bytes=self.memory.as_ref().map_or(0,|memory|memory.live)
-   .checked_add(storage(self.registers.len()).ok_or(Fault::MemoryExceeded)?).ok_or(Fault::MemoryExceeded)?;
+   .checked_add(register_storage(self.registers.len())).ok_or(Fault::MemoryExceeded)?;
   if let Some(calls)=&self.calls{
-   bytes=bytes.checked_add(calls.bytes).ok_or(Fault::MemoryExceeded)?;
-   for parent in &calls.parents{bytes=bytes.checked_add(storage(parent.registers.len()).ok_or(Fault::MemoryExceeded)?).ok_or(Fault::MemoryExceeded)?;}
+   bytes=bytes.checked_add(calls.bytes).and_then(|v|v.checked_add(calls.storage_bytes)).ok_or(Fault::MemoryExceeded)?;
   }
   Ok(bytes)
  }
@@ -107,7 +107,8 @@ impl Machine{
   Self::with_functions_profile(code,function,functions,parameters,false)
  }
  pub(crate) fn with_output_functions_owned(code:Arc<CodeImage>,function:Arc<Function>,functions:Arc<HashMap<String,Arc<Function>>>,parameters:Vec<Value>)->Result<Self,Fault>{
-  let prepared=Self::prepare_functions(function,functions,true)?;
+  let mut prepared=Self::prepare_functions(function,functions,true)?;
+  prepared.jit=Arc::new(crate::resumable_jit::Cache::with_segments([prepared.function.name.clone()]));
   Self::with_prepared_functions_owned(code,&prepared,parameters)
  }
  fn with_functions_profile(code:Arc<CodeImage>,function:Arc<Function>,functions:Arc<HashMap<String,Arc<Function>>>,parameters:&[Value],output:bool)->Result<Self,Fault>{
@@ -153,7 +154,7 @@ impl Machine{
   let mut machine=Self::frame_owned(code,Arc::clone(&prepared.function),&HashMap::new(),parameters,prepared.function.recoverable,true)?;
   machine.vectors=prepared.vectors.clone();
   machine.jit=Some(Arc::clone(&prepared.jit));
-  if prepared.needs_calls{machine.calls=Some(State{functions:Arc::clone(&prepared.functions),helper_vectors:Arc::clone(&prepared.helper_vectors),parents:Vec::new(),bytes:0});}
+  if prepared.needs_calls{machine.calls=Some(State{functions:Arc::clone(&prepared.functions),helper_vectors:Arc::clone(&prepared.helper_vectors),parents:Vec::new(),bytes:0,storage_bytes:0});}
   Ok(machine)
  }
  pub fn call_depth(&self)->usize{1+self.calls.as_ref().map_or(0,|calls|calls.parents.len())}
@@ -171,24 +172,25 @@ impl Machine{
    .ok_or_else(||invalid("call stack memory overflow"))?;
   // Check the complete child copy before cloning any argument.
   for reg in args{
-   let value=self.registers.get(reg.0).and_then(Option::as_ref).ok_or_else(||invalid("call argument unavailable"))?;
-   bytes=bytes.checked_add(crate::eval::logical_value_bytes(value)?)
+   bytes=bytes.checked_add(self.register_bytes(*reg)?)
     .filter(|total|*total<=MAX_MANAGED_FRAME_BYTES).ok_or_else(||invalid("call stack exceeds 64 MiB logical values"))?;
   }
-  let values=args.iter().map(|reg|self.read(*reg)).collect::<Result<Vec<_>,_>>()?;
+  if args.len()!=function.parameters.len(){return Err(invalid("helper parameter count mismatch"));}
+  // The closed call graph verifies argument types at admission. Copy into the
+  // final slots directly and account for the actual capacity of each snapshot.
+  let (registers,memory)=Self::argument_registers(&function,args.iter().map(|reg|self.read(*reg)),true)?;
   let child_vectors=calls.helper_vectors.get(name).cloned().flatten();
-  let mut child=Self::frame_owned(Arc::clone(&self.code),function,&HashMap::new(),values,false,true)?;
-  child.vectors=child_vectors;
   self.cursor.next_op+=1;
   let parent=Parent{
-   function:std::mem::replace(&mut self.function,child.function),
-   registers:std::mem::replace(&mut self.registers,child.registers),
-   cursor:std::mem::replace(&mut self.cursor,child.cursor),
-   memory:std::mem::replace(&mut self.memory,child.memory),destination,
-   vectors:std::mem::replace(&mut self.vectors,child.vectors),
+   function:std::mem::replace(&mut self.function,function),
+   registers:std::mem::replace(&mut self.registers,registers),
+   cursor:std::mem::replace(&mut self.cursor,Cursor{block:0,next_op:0,entered:false,predecessor:None}),
+   memory:self.memory.replace(memory),destination,
+   vectors:std::mem::replace(&mut self.vectors,child_vectors),
   };
   let calls=self.calls.as_mut().unwrap();
   calls.bytes+=parent.memory.as_ref().map_or(0,|memory|memory.live);
+  calls.storage_bytes+=register_storage(parent.registers.len());
   calls.parents.push(parent);Ok(())
  }
  pub(crate) fn call_nif(&mut self,module:&str,function:&str,args:&[Reg],dest:Option<Reg>,available:usize)->Result<(),Fault>{
@@ -229,7 +231,8 @@ impl Machine{
   }
   let parent=self.calls.as_mut().and_then(|calls|{
    let parent=calls.parents.pop()?;
-   calls.bytes-=parent.memory.as_ref().map_or(0,|memory|memory.live);Some(parent)
+   calls.bytes-=parent.memory.as_ref().map_or(0,|memory|memory.live);
+   calls.storage_bytes-=register_storage(parent.registers.len());Some(parent)
   });
   let Some(parent)=parent else{return Ok(Some(Completed{reply:value,state:Vec::new()}));};
   // Drop child values before installing the caller and its result.

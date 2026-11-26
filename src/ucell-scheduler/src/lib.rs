@@ -33,7 +33,24 @@ struct Shared{
  // Initialized exactly once before Scheduler::new returns.
  // Hot-path wakeups never contend on an auxiliary threads mutex.
  threads:OnceLock<Vec<Thread>>,
- round_robin:AtomicUsize,
+ // One bit per worker between its last ready-queue check and parking.
+ idle:Vec<AtomicUsize>,
+}
+impl Shared{
+ fn wake_idle(&self){
+  let Some(threads)=self.threads.get() else{return};
+  for (group,word) in self.idle.iter().enumerate(){
+   let mut bits=word.load(Ordering::SeqCst);
+   while bits!=0{
+    let bit=bits.trailing_zeros() as usize;
+    let mask=1usize<<bit;
+    match word.compare_exchange_weak(bits,bits & !mask,Ordering::SeqCst,Ordering::SeqCst){
+     Ok(_)=>{threads[group*usize::BITS as usize+bit].unpark();return;}
+     Err(now)=>bits=now,
+    }
+   }
+  }
+ }
 }
 #[derive(Clone)]
 pub struct SchedulerHandle{shared:Arc<Shared>}
@@ -54,17 +71,9 @@ impl SchedulerHandle{
   }
   self.shared.injector.push(job);
   drop(admission);
-  self.wake_one();true
+  self.shared.wake_idle();true
  }
  pub fn is_stopped(&self)->bool{self.shared.stopped.load(Ordering::Acquire)}
- fn wake_one(&self){
-  if let Some(threads)=self.shared.threads.get(){
-   if !threads.is_empty(){
-    let index=self.shared.round_robin.fetch_add(1,Ordering::Relaxed)%threads.len();
-    threads[index].unpark();
-   }
-  }
- }
 }
 pub struct Scheduler{
  handle:SchedulerHandle,
@@ -76,7 +85,7 @@ impl Scheduler{
   let shared=Arc::new(Shared{
    injector:Injector::new(),stopped:AtomicBool::new(false),
    admission:Mutex::new(()),
-   threads:OnceLock::new(),round_robin:AtomicUsize::new(0),
+   threads:OnceLock::new(),idle:(0..worker_count.div_ceil(usize::BITS as usize)).map(|_|AtomicUsize::new(0)).collect(),
   });
   let mut locals=Vec::with_capacity(worker_count);
   let mut stealers=Vec::with_capacity(worker_count);
@@ -132,7 +141,7 @@ impl Drop for Scheduler{fn drop(&mut self){self.shutdown();}}
 /// retry round before parking. No spin loop is unbounded.
 fn try_steal(
  current:usize,local:&Worker<Job>,peers:&[Stealer<Job>],shared:&Shared,
- poll_external:bool,
+ poll_external:bool,donor:Option<usize>,
 )->Option<Job>{
  // A continuously yielding local job must not hide new admissions in the
  // injector. Keep local FIFO throughput, but bound consecutive local slices.
@@ -140,6 +149,14 @@ fn try_steal(
   for _ in 0..3{match shared.injector.steal_batch_and_pop(local){
    Steal::Success(task)=>return Some(task),Steal::Retry=>continue,Steal::Empty=>break,
   }}
+ }
+ // When every worker has a continuously runnable task, waiting until the
+ // local FIFO empties can preserve a 1-versus-many split indefinitely.
+ // Sample one rotating peer, accounting for its currently executing job.
+ if let Some(peer)=donor{
+  if peers[peer].len()>local.len(){
+   if let Steal::Success(task)=peers[peer].steal(){return Some(task);}
+  }
  }
  if let Some(task)=local.pop(){return Some(task);}
  const MAX_RETRY_ROUNDS:usize=3;
@@ -171,23 +188,38 @@ fn worker_loop(
  shared:Arc<Shared>,budget:usize
 ){
  let mut local_slices=0usize;
+ let mut balance_slices=0usize;
+ let mut peer=index;
+ let idle=&shared.idle[index/usize::BITS as usize];
+ let bit=1usize<<(index%usize::BITS as usize);
  while !shared.stopped.load(Ordering::Acquire){
   let poll_external=local_slices>=8;if poll_external{local_slices=0;}
-  if let Some(task)=try_steal(index,&local,&peers,&shared,poll_external){
+  let donor=if balance_slices==32&&peers.len()>1{
+   balance_slices=0;
+   peer=(peer+1)%peers.len();if peer==index{peer=(peer+1)%peers.len();}
+   Some(peer)
+  }else{None};
+  let task=try_steal(index,&local,&peers,&shared,poll_external,donor).or_else(||{
+   idle.fetch_or(bit,Ordering::SeqCst);
+   // A producer may have published work before it saw our idle bit.
+   // Recheck after registering. An unpark during this check leaves a token.
+   let next=try_steal(index,&local,&peers,&shared,true,None);
+   if next.is_none()&&!shared.stopped.load(Ordering::Acquire){thread::park_timeout(Duration::from_millis(10));}
+   idle.fetch_and(!bit,Ordering::SeqCst);
+   next
+  });
+  if let Some(task)=task{
+   // A batch steal can expose work just before this worker enters a long
+   // handler. Let an idle peer claim that backlog while we are running.
+   if peers.len()>1&&!local.is_empty(){shared.wake_idle();}
    local_slices+=1;
+   if peers.len()>1{balance_slices+=1;}
    // One bad native Runnable must not permanently kill a scheduler
    // worker and strand unrelated Actors in the ready queue.
    let outcome=catch_unwind(AssertUnwindSafe(||task.run(budget)));
    match outcome{
     Ok(true) if !shared.stopped.load(Ordering::Acquire)=>{
      local.push(task);
-     // Another worker may steal this task while we handle other work.
-     if let Some(threads)=shared.threads.get(){
-      if !threads.is_empty(){
-       let id=shared.round_robin.fetch_add(1,Ordering::Relaxed)%threads.len();
-       threads[id].unpark();
-      }
-     }
     }
     Ok(_)=>{
      // Native task destructors can also panic. Isolate teardown
@@ -202,10 +234,6 @@ fn worker_loop(
      dispose_untrusted(task);
     }
    }
-  }else{
-   // park/unpark has a retained token, avoiding lost notifications; a short
-   // timeout is also used to recover when another worker holds queued work.
-   thread::park_timeout(Duration::from_millis(10));
   }
  }
 }
@@ -230,6 +258,22 @@ mod tests{
   assert!(observed<=8,"new admission waited for {observed} hot-job slices");
  }
  struct Counter(Arc<AtomicUsize>);
+ #[test]
+ fn busy_worker_rebalances_only_from_a_longer_fifo(){
+  let scheduler=Scheduler::new(1,1);
+  let shared=&scheduler.handle.shared;
+  let local=Worker::<Job>::new_fifo();
+  let remote=Worker::<Job>::new_fifo();
+  let peers=[local.stealer(),remote.stealer()];
+  let mine=Arc::new(AtomicUsize::new(0));
+  let theirs=Arc::new(AtomicUsize::new(0));
+  local.push(Arc::new(Counter(mine.clone())));
+  for _ in 0..2{remote.push(Arc::new(Counter(theirs.clone())));}
+  try_steal(0,&local,&peers,shared,false,Some(1)).unwrap().run(1);
+  assert_eq!((local.len(),remote.len()),(1,1));
+  try_steal(0,&local,&peers,shared,false,Some(1)).unwrap().run(1);
+  assert_eq!((mine.load(Ordering::Relaxed),theirs.load(Ordering::Relaxed)),(1,1));
+ }
  impl Runnable for Counter{
   fn run(&self,_budget:usize)->bool{
    self.0.fetch_add(1,Ordering::Relaxed);false

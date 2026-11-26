@@ -11,6 +11,7 @@
 | ucell / Rust / Erlang 计数器与 TCP 工作负载 | `pwsh -File tests/performance/language-performance-comparison.ps1` |
 | ucell / Rust / Erlang 集合遍历、构建和求和 | `pwsh -File tests/performance/collection-comparison-windows.ps1` |
 | 两份构建交替 A/B | `pwsh -File tests/performance/actor-handoff-ab.ps1 -BeforeExecutable OLD -AfterExecutable NEW` |
+| 同一 Handler 的普通 JIT、可恢复 JIT、256 步 Actor、Tokio 和 Erlang | [测试说明、重跑命令和逐请求原始数据](handler-jit/README.md) |
 | Actor 等待策略对照 | `pwsh -File tests/performance/actor-wait-comparison.ps1 -OutputDirectory target/actor-wait` |
 
 跑分程序位于 [ucell-eval 的 Actor 基准](../../src/ucell-eval/examples/actor_bench.rs)、[ucell-distributed 的网络基准](../../src/ucell-distributed/examples/)和 [Erlang 对照源码](erlang/)。脚本支持调整预热、测量时长和重复次数。比较时保持这些设置和工作负载一致，并保留脚本输出的版本、协议配置和原始数据。[历史对照结果](../../docs/工程记录/Rust-Erlang-ucell性能对照-2026-11-13.md)

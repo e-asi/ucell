@@ -863,7 +863,7 @@ fn lower_single_op(
             if let ValueShape::Map(_) = shape {
                 let (key, value) = shape.map_parts().map_err(|e| e.0)?;
                 let is_text = builder.ins().iconst(types::I8, i64::from(*key == ValueShape::HeapText));
-                builder.ins().call(helpers.map_at, &[ctx_ptr, regs[source.0][0], regs[index.0][0], is_text]);
+                helpers.map_at.call(builder, &[ctx_ptr, regs[source.0][0], regs[index.0][0], is_text]);
                 check_ctx_fault(builder, ctx_ptr, fault_block);
                 let layout = ShapeLayout::of(&func.kinds[dest.0]).ok_or("unsupported Map entry")?;
                 let mut entry = Vec::with_capacity(layout.slots.len());
