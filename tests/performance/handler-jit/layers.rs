@@ -18,14 +18,14 @@ pub(super) fn layer(mode: &str) {
     let mir = handler.segments()[0].function.clone();
     let name = mir.name.clone();
     let prog = Program::new(vec![mir]).unwrap();
-    let mut vm = ucell_runtime::Vm::new(1, 256).unwrap();
+    let mut vm = ucell_runtime::Vm::new(1, 4096).unwrap();
     let svc = Service::attach(&vm, Config::default()).unwrap();
     let actor = svc.spawn(plan, image.clone(), 4096).unwrap();
     // Only the disposable benchmark build accepts the diagnostic 300,000-step slice.
     let q = match mode {
         "one" => 300000,
         "cap" => 16384,
-        _ => 256,
+        _ => 4096,
     };
     // Compute reference answers outside the timer. The three frame modes share both
     // the executable and the frame constructor. Only their requested poll budget differs.

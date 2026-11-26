@@ -658,7 +658,7 @@ impl ScheduledActor{
    (self.gate.pauses_shell_type(self.actor_type)||self.gate.pause_release_mailbox.load(Ordering::Acquire)){
    state.scheduled=false;return (false,false);
   }
-  let polled=state.core.poll(budget.clamp(1,4096) as u32);
+  let polled=state.core.poll(crate::slice_budget(budget) as u32);
   let mut notify_local=matches!(polled,Poll::Finished{..});
   if self.close_failed_turn(state){return (false,true);}
   state.core.apply_pending_upgrade();

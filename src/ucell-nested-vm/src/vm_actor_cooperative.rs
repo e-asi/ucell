@@ -566,7 +566,7 @@ impl CooperativeVmActor{
         }
         Ok(BindingRollbackReceipt{
             previous_plan:Arc::clone(&binding.plan),
-            previous_image:image,previous_state:state,
+            previous_image:image,previous_state:(*state).clone(),
             previous_revision:revision,
             previous_mode:binding.mode.clone(),
             installed_image:Arc::clone(&binding.image),

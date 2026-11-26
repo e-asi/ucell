@@ -218,7 +218,7 @@ struct StoredActor{
  schema_version:u32,
  directory_hash:[u8;32],
  revision:u64,
- state:WireValue,
+ state:Arc<WireValue>,
  active_image:Option<Arc<CodeImage>>,
 }
 pub struct ActorStore{state:Mutex<StoredActor>}
@@ -237,25 +237,51 @@ impl ActorStore{
   let state=convert(&guard.state)?;
   let bytes=ucell_schema::encode(&state).map_err(|error|invalid(format!("group state encoding: {error:?}")))?.len();
   let revision=guard.revision+1;
-  Ok((Self{state:Mutex::new(StoredActor{type_id:new.actor_type_id,schema_version:new.version,directory_hash:new.directory_hash,revision,state,active_image:Some(image)})},bytes,revision))
+  Ok((Self{state:Mutex::new(StoredActor{type_id:new.actor_type_id,schema_version:new.version,directory_hash:new.directory_hash,revision,state:Arc::new(state),active_image:Some(image)})},bytes,revision))
  }
  pub(crate) fn new_async(contract:&ActorTypeContract,image:Arc<CodeImage>)->Result<Self,Fault>{
   if image.state_schema!=contract.version{return Err(invalid("async Actor image schema differs"));}
   let state=contract.validate_state(&contract.state_initial).map_err(|error|invalid(error.0))?;
   Ok(Self{state:Mutex::new(StoredActor{type_id:contract.actor_type_id,schema_version:contract.version,
-   directory_hash:contract.directory_hash,revision:0,state,active_image:Some(image)})})
+   directory_hash:contract.directory_hash,revision:0,state:Arc::new(state),active_image:Some(image)})})
  }
  pub(crate) fn commit_async(
   &self,contract:&ActorTypeContract,image:&CodeImage,handler:u32,
-  revision:u64,original:&WireValue,completed:Completed,
+  revision:u64,original:Arc<WireValue>,completed:Completed,
  )->Result<WireValue,Fault>{
   let mut guard=self.state.lock().unwrap_or_else(|error|error.into_inner());
   Self::check_guard(&guard,contract)?;Self::check_image(&guard,image)?;
-  if guard.revision!=revision||&guard.state!=original{return Err(invalid("async Actor state/revision changed while waiting"));}
+  if guard.revision!=revision||(!Arc::ptr_eq(&guard.state,&original)&&guard.state.as_ref()!=original.as_ref()){
+   return Err(invalid("async Actor state/revision changed while waiting"));
+  }
   let next_revision=revision.checked_add(1).ok_or_else(||invalid("async Actor revision exhausted"))?;
-  let (next,reply)=finalize_value(contract,handler,original,completed)?;
+  let count=completed.state.len();
+  if count==contract.state.len()&&count<=4&&contract.state.iter().all(|f|matches!(
+   f.shape,ucellc_mir::sum_layout::ValueShape::I64|ucellc_mir::sum_layout::ValueShape::U64|ucellc_mir::sum_layout::ValueShape::Bool
+  )){
+   let signature=contract.handlers.iter().find(|h|h.id==handler).ok_or_else(||invalid("Handler removed"))?;
+   let mut encoded=[const{(0u32,WireValue::Null)};4];
+   for ((slot,value),field) in encoded.iter_mut().zip(&completed.state).zip(&contract.state){
+    *slot=(field.id,encode_typed(&field.shape,value).map_err(|e|invalid(e.0))?);
+   }
+   let reply=match (&signature.output,completed.reply){
+    (None,None)=>WireValue::Null,
+    (Some(shape),Some(value))=>encode_typed(shape,&value).map_err(|e|invalid(e.0))?,
+    _=>return Err(invalid("Actor reply signature mismatch")),
+   };
+   drop(original);
+   if let WireValue::Record(fields)=Arc::make_mut(&mut guard.state){
+    for (id,wire) in encoded.into_iter().take(count){
+     fields.insert(id,wire);
+    }
+    guard.revision=next_revision;
+    return Ok(reply);
+   }
+   return Err(invalid("async Actor state is not a record"));
+  }
+  let (next,reply)=finalize_value(contract,handler,&original,completed)?;
   guard.revision=next_revision;
-  let old=std::mem::replace(&mut guard.state,next);drop(guard);drop(old);Ok(reply)
+  let old=std::mem::replace(&mut guard.state,Arc::new(next));drop(guard);drop(old);Ok(reply)
  }
  pub fn new(plan:&ActorPlan,initial:&WireValue,revision:u64)
   ->Result<Self,Fault>{
@@ -268,7 +294,7 @@ impl ActorStore{
    type_id:plan.contract.actor_type_id,
    schema_version:plan.contract.version,
    directory_hash:plan.contract.directory_hash,
-   revision,state:initial,active_image:None,
+   revision,state:Arc::new(initial),active_image:None,
   })})
  }
  /// Create an Actor bound to one already-authenticated CodeImage.
@@ -321,20 +347,20 @@ impl ActorStore{
  }
  pub fn snapshot(&self)->(u64,WireValue){
   let lock=self.state.lock().unwrap_or_else(|p|p.into_inner());
-  (lock.revision,lock.state.clone())
+  (lock.revision,(*lock.state).clone())
  }
  /// Get the state, revision and pinned CodeImage from ONE lock turn,
  /// for atomic state snapshot serialization during hot update.
  pub(crate) fn snapshot_release(
   &self,contract:&ActorTypeContract
- )->Result<(u64,WireValue,Arc<CodeImage>),Fault>{
+ )->Result<(u64,Arc<WireValue>,Arc<CodeImage>),Fault>{
   let lock=self.state.lock().unwrap_or_else(|p|p.into_inner());
   Self::check_guard(&lock,contract)?;
   let image=lock.active_image.as_ref().ok_or_else(||
    Fault::InvalidPlan("Actor state snapshot requires a pinned CodeImage".into())
   )?;
   Self::check_image(&lock,image)?;
-  Ok((lock.revision,lock.state.clone(),Arc::clone(image)))
+  Ok((lock.revision,Arc::clone(&lock.state),Arc::clone(image)))
  }
  pub fn start(
   &self,plan:&ActorPlan,code:Arc<CodeImage>,
@@ -344,7 +370,7 @@ impl ActorStore{
    let lock=self.state.lock().unwrap_or_else(|p|p.into_inner());
    Self::check_guard(&lock,&plan.contract)?;
    Self::check_image(&lock,&code)?;
-   (lock.revision,lock.state.clone())
+   (lock.revision,Arc::clone(&lock.state))
   };
   plan.start(code,&state,revision,handler_id,args)
  }
@@ -359,7 +385,7 @@ impl ActorStore{
    let lock=self.state.lock().unwrap_or_else(|p|p.into_inner());
    Self::check_guard(&lock,&plan.contract)?;
    Self::check_image(&lock,&code)?;
-   (lock.revision,lock.state.clone())
+   (lock.revision,Arc::clone(&lock.state))
   };
   unsafe{plan.start_native(code,&state,revision,handler_id,args,entry)}
  }
@@ -377,7 +403,7 @@ impl ActorStore{
    &guard.state,guard.revision
   )? else{return Ok(None);};
   guard.revision=revision;
-  let retired=std::mem::replace(&mut guard.state,next);
+  let retired=std::mem::replace(&mut guard.state,Arc::new(next));
   drop(guard);
   drop(retired);
   Ok(Some(reply))
@@ -394,7 +420,7 @@ impl ActorStore{
    &guard.state,guard.revision
   )? else{return Ok(None);};
   guard.revision=revision;
-  let retired=std::mem::replace(&mut guard.state,next);
+  let retired=std::mem::replace(&mut guard.state,Arc::new(next));
   drop(guard);
   drop(retired);
   Ok(Some(reply))
@@ -446,7 +472,7 @@ impl ActorStore{
   guard.schema_version=old.contract.version;
   guard.directory_hash=old.contract.directory_hash;
   guard.revision=revision;
-  let retired=std::mem::replace(&mut guard.state,restored);
+  let retired=std::mem::replace(&mut guard.state,Arc::new(restored));
   let retired_image=guard.active_image.replace(original_image);
   drop(guard);
   drop(retired);
@@ -515,7 +541,7 @@ impl ActorStore{
   guard.schema_version=new.version;
   guard.directory_hash=new.directory_hash;
   guard.revision=revision;
-  let retired_state=std::mem::replace(&mut guard.state,migrated.clone());
+  let retired_state=std::mem::replace(&mut guard.state,Arc::new(migrated.clone()));
   let retired_image=guard.active_image.replace(next_image);
   // CodeImage keepalive destruction can unload native code and invoke
   // nontrivial destructors. Never run that while holding Actor state.

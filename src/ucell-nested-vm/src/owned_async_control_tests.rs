@@ -265,7 +265,7 @@ fn an_ordinary_call_after_await_keeps_its_guest_fuel_across_slices() {
  };
  let overhead=run(0,1,100_000).1;
  let expected=overhead+2*(native(64)-native(0));
- for slice in [1,16,256] {
+ for slice in [1,16,64] {
   let (result,used,awaits,yields)=run(64,slice,expected);
   assert_eq!(result,Poll::Complete(Some(Value::U64(4160))));
   assert_eq!((used,awaits),(expected,1));
@@ -510,4 +510,117 @@ fn mixed_frame_word_loop_preserves_live_text_and_large_register_sets() {
     };
     let reference = run(0);
     for slice in [1, 17, 256, 16384] { assert_eq!(run(slice), reference); }
+}
+
+#[test]
+fn machine_poll_one_yields_at_every_site_inside_ordinary_helper() {
+    let source = "fn work(x:u64)->u64{a=x+1;b=a*2;c=b+3;d=c*4;e=d+5;return e+6;}
+        fn entry(x:u64)->u64{return work(x);}";
+    let ast = ucellc_parser::parse(source).unwrap();
+    let functions: std::collections::HashMap<String, Arc<nested::Function>> = nested::lower(&ast)
+        .unwrap()
+        .into_iter()
+        .map(|f| (f.name.clone(), Arc::new(f)))
+        .collect();
+    let entry = Arc::clone(&functions["entry"]);
+    let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
+    let mut machine = Machine::with_functions(image, entry, Arc::new(functions), &[Value::U64(10)]).unwrap();
+    let mut helper_yields = 0usize;
+    let mut total_yields = 0usize;
+    loop {
+        match machine.poll(1) {
+            crate::Poll::Yielded => {
+                total_yields += 1;
+                if machine.function.name == "work" {
+                    helper_yields += 1;
+                }
+            }
+            crate::Poll::Complete(done) => {
+                assert_eq!(done.reply, Some(Value::U64(111)));
+                break;
+            }
+            crate::Poll::Failed(fault) => panic!("unexpected fault: {fault:?}"),
+        }
+    }
+    assert!(helper_yields >= 6, "expected per-site yields inside helper, got {helper_yields} (total {total_yields})");
+}
+
+#[test]
+fn value_builtin_waits_for_slice_credit_and_charges_its_input_once() {
+    let source = "async fn entry(text:String)->u64{
+        data:Binary=std::text::encode_utf8(text); return len(data); }";
+    let new_frame = || frame(source, &[Value::Text("abcdefgh".into())], Options::default());
+    let mut f = new_frame();
+    let loaded = f.statistics().fuel_used;
+
+    assert_eq!(f.poll(1), Poll::Yielded);
+    assert_eq!(f.statistics().fuel_used - loaded, 1, "only the block entry ran");
+
+    assert_eq!(f.poll(1), Poll::Yielded);
+    assert_eq!(f.statistics().fuel_used - loaded, 38, "the encoding ran once");
+
+    assert_eq!(f.poll(1), Poll::Complete(Some(Value::U64(8))));
+    assert_eq!(f.statistics().fuel_used - loaded, 38);
+
+    let mut funded = new_frame();
+    let loaded = funded.statistics().fuel_used;
+    assert_eq!(funded.poll(4096), Poll::Complete(Some(Value::U64(8))));
+    assert_eq!(funded.statistics().fuel_used - loaded, 38);
+}
+
+#[test]
+fn async_call_to_ordinary_helper_charges_large_argument_copies() {
+    let source = "fn measure(s:String)->u64{return len(s);}
+        async fn entry(s:String)->u64{
+            return measure(s);
+        }";
+    let run = |text: String| {
+        let mut f = frame(source, &[Value::Text(text)], Options::default());
+        let after_load = f.statistics().fuel_used;
+        loop {
+            match f.poll(4096) {
+                Poll::Yielded => (),
+                Poll::Complete(Some(Value::U64(total))) => {
+                    return (total, f.statistics().fuel_used - after_load);
+                }
+                other => panic!("unexpected poll outcome: {other:?}"),
+            }
+        }
+    };
+    let (short_total, short_call_fuel) = run("a".repeat(8));
+    let (long_total, long_call_fuel) = run("a".repeat(8192));
+    assert_eq!(short_total, 8);
+    assert_eq!(long_total, 8192);
+    // Copying an 8 KiB string into the helper frame must charge ~128 more fuel than 8 B.
+    assert!(
+        long_call_fuel >= short_call_fuel + 100,
+        "large argument copy was not charged: short={short_call_fuel}, long={long_call_fuel}"
+    );
+}
+
+#[test]
+fn async_call_charges_combined_small_array_arguments() {
+    let one_arg = "fn take1(a:[u64;4])->u64{return a[0];}
+        async fn entry(a:[u64;4])->u64{return take1(a);}";
+    let many_args = "fn take4(a:[u64;4],b:[u64;4],c:[u64;4],d:[u64;4])->u64{return a[0]+b[1]+c[2]+d[3];}
+        async fn entry(a:[u64;4])->u64{return take4(a,a,a,a);}";
+    let arr = Value::Array(vec![Value::U64(1), Value::U64(2), Value::U64(3), Value::U64(4)]);
+    let run = |src: &str| {
+        let mut f = frame(src, std::slice::from_ref(&arr), Options::default());
+        let after_load = f.statistics().fuel_used;
+        loop {
+            match f.poll(4096) {
+                Poll::Yielded => (),
+                Poll::Complete(Some(Value::U64(v))) => return (v, f.statistics().fuel_used - after_load),
+                other => panic!("unexpected poll outcome: {other:?}"),
+            }
+        }
+    };
+    let (v1, fuel1) = run(one_arg);
+    let (v4, fuel4) = run(many_args);
+    assert_eq!((v1, v4), (1, 10));
+    assert!(
+        fuel4 > fuel1,
+        "combined small-array arguments were not charged: take1={fuel1}, take4={fuel4}"
+    );
 }

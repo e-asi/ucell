@@ -1,7 +1,6 @@
 //! Resumable word-register loops for Actor frames. Initialized scalar slots
 //! have a fixed memory cost. Each native instruction preserves the exact
 //! continuation and metering boundary, including a yield in the middle of a loop.
-use super::{CodeMemory, isa};
 use crate::{
     Cursor, Fault, Machine,
     eval::Stats,
@@ -10,11 +9,12 @@ use crate::{
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{AbiParam, Block, InstBuilder, MemFlags, Type, Value as V, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
-use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{Linkage, Module};
+use cranelift_jit::JITModule;
+use cranelift_module::{FuncId, Linkage, Module};
 use std::sync::Arc;
-use ucellc_mir::nested::{Exit, Function, Op, Reg, Unary, defined_register_iter, operand_iter};
+use ucellc_mir::nested::{Binary, Exit, Function, Op, Reg, Unary, defined_register_iter, operand_iter};
 use ucellc_mir::sum_layout::{Value, ValueShape};
+use ucellc_parser::bitwise::Bitwise;
 mod batch;
 mod funded;
 use batch::{BatchCost, BatchEmitter, Cache, Charge, RegisterFile};
@@ -71,11 +71,17 @@ struct LoopBlock {
     entry: u32,
 }
 pub(crate) struct Kernel {
-    _code: CodeMemory,
     max_reduction: Option<u64>,
     blocks: Vec<Option<LoopBlock>>,
     registers: Arc<[Register]>,
     entry: Entry,
+}
+pub(super) struct Plan {
+    max_reduction: Option<u64>,
+    blocks: Vec<Option<LoopBlock>>,
+    registers: Vec<Register>,
+    indices: Vec<Option<usize>>,
+    slots: Vec<Slot>,
 }
 // Published code and block descriptors are immutable. Every invocation has
 // exclusive access to a private Window and its Actor's register file.
@@ -241,7 +247,6 @@ fn set(b: &mut FunctionBuilder, state: V, value: V, offset: usize) {
 }
 struct Meter {
     state: V,
-    boundary: V,
     policy: V,
     sig: cranelift_codegen::ir::SigRef,
     fuel: Variable,
@@ -266,17 +271,7 @@ impl Meter {
             std::mem::offset_of!(Window, next_op),
         );
     }
-    fn charge(&self, b: &mut FunctionBuilder, op: Option<usize>, work: V, inputs: i64, check: Option<V>) {
-        let fuel = b.use_var(self.fuel);
-        let quantum = b.use_var(self.quantum);
-        let take = b.create_block();
-        let exhausted = b.create_block();
-        b.ins().brif(quantum, take, &[], exhausted, &[]);
-        b.switch_to_block(exhausted);
-        self.position(b, op);
-        let result = b.ins().iconst(types::I32, i64::from(READY));
-        b.ins().jump(self.done, &[result]);
-        b.switch_to_block(take);
+    fn charge(&self, b: &mut FunctionBuilder, op: Option<usize>, work: u64, inputs: i64, check: Option<V>) {
         // 1/2 denote fixed scalar inputs. A block entry or terminator (3)
         // accounts for the entire live set, which bounds all scalar inputs.
         let kind = b.ins().iconst(types::I32, inputs);
@@ -287,13 +282,44 @@ impl Meter {
             b.ins().umax(seen, kind)
         };
         b.def_var(self.touched, peak);
+        if work == 0 {
+            if let Some(check) = check {
+                let external = b.create_block();
+                let allowed = b.create_block();
+                let denied = b.create_block();
+                b.ins().brif(check, external, &[], allowed, &[]);
+                b.switch_to_block(external);
+                let fuel = b.use_var(self.fuel);
+                let zero = b.ins().iconst(types::I64, 0);
+                let call = b.ins().call_indirect(self.sig, self.policy, &[self.state, fuel, zero]);
+                let failed = b.inst_results(call)[0];
+                b.ins().brif(failed, denied, &[], allowed, &[]);
+                b.switch_to_block(denied);
+                self.position(b, op);
+                let code = b.ins().iconst(types::I32, i64::from(CONTROL));
+                b.ins().jump(self.done, &[code]);
+                b.switch_to_block(allowed);
+            }
+            return;
+        }
+        let fuel = b.use_var(self.fuel);
+        let quantum = b.use_var(self.quantum);
+        let take = b.create_block();
+        let exhausted = b.create_block();
+        b.ins().brif(quantum, take, &[], exhausted, &[]);
+        b.switch_to_block(exhausted);
+        self.position(b, op);
+        let result = b.ins().iconst(types::I32, i64::from(READY));
+        b.ins().jump(self.done, &[result]);
+        b.switch_to_block(take);
+        let work_val = b.ins().iconst(types::I64, work as i64);
         if let Some(check) = check {
             let external = b.create_block();
             let allowed = b.create_block();
             let denied = b.create_block();
             b.ins().brif(check, external, &[], allowed, &[]);
             b.switch_to_block(external);
-            let call = b.ins().call_indirect(self.sig, self.policy, &[self.state, fuel, work]);
+            let call = b.ins().call_indirect(self.sig, self.policy, &[self.state, fuel, work_val]);
             let failed = b.inst_results(call)[0];
             b.ins().brif(failed, denied, &[], allowed, &[]);
             b.switch_to_block(denied);
@@ -302,14 +328,41 @@ impl Meter {
             b.ins().jump(self.done, &[code]);
             b.switch_to_block(allowed);
         }
-        let fuel = b.ins().isub(fuel, work);
-        let quantum = b.ins().iadd_imm(quantum, -1);
+        let fuel = b.ins().isub(fuel, work_val);
+        let enough = b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, quantum, work as i64);
+        let diff = b.ins().iadd_imm(quantum, -(work as i64));
+        let zero = b.ins().iconst(types::I32, 0);
+        let quantum = b.ins().select(enough, diff, zero);
         b.def_var(self.fuel, fuel);
         b.def_var(self.quantum, quantum);
     }
 }
-fn emit_word_op(b: &mut FunctionBuilder, f: &Function, op: &Op,
-    read: impl Fn(&mut FunctionBuilder, Reg) -> V) -> Result<(Reg, V, Option<Block>), String> {
+fn binary_can_fault(op: Binary, signed: bool, rhs_const: Option<u64>) -> bool {
+    match op {
+        Binary::Add | Binary::Subtract | Binary::Multiply => true,
+        Binary::Divide | Binary::Remainder => {
+            if !signed {
+                !rhs_const.is_some_and(|d| d > 0)
+            } else {
+                !rhs_const.is_some_and(|bits| {
+                    let d = bits as i64;
+                    d != 0 && d != -1
+                })
+            }
+        }
+        Binary::Bits(Bitwise::Left | Bitwise::Right) => !rhs_const.is_some_and(|s| s < 64),
+        _ => false,
+    }
+}
+
+fn emit_word_op(
+    b: &mut FunctionBuilder,
+    f: &Function,
+    op: &Op,
+    dummy_fault: Block,
+    read: impl Fn(&mut FunctionBuilder, Reg) -> V,
+    const_rhs: impl Fn(Reg) -> Option<u64>,
+) -> Result<(Reg, V, Option<Block>), String> {
     let mut fault = None;
     let mut fault_target = |b: &mut FunctionBuilder| {
         let block = b.create_block();
@@ -352,16 +405,21 @@ fn emit_word_op(b: &mut FunctionBuilder, f: &Function, op: &Op,
         } => {
             let x = read(b, *left);
             let y = read(b, *right);
-
-            let fault = fault_target(b);
+            let signed = matches!(f.kinds[left.0], ValueShape::I64);
+            let rhs_const = const_rhs(*right);
+            let target = if binary_can_fault(*op, signed, rhs_const) {
+                fault_target(b)
+            } else {
+                dummy_fault
+            };
             let v = crate::cranelift_jit::lower_int_binary(
                 b,
                 *op,
-                matches!(f.kinds[left.0], ValueShape::I64),
+                signed,
                 x,
                 y,
-                None,
-                fault,
+                rhs_const,
+                target,
             )?;
 
             let v = if b.func.dfg.value_type(v) == types::I64 {
@@ -423,11 +481,11 @@ fn available(b: &mut FunctionBuilder, present: &[V], group: usize, mask: u64) ->
     b.ins().icmp_imm(IntCC::Equal, has, mask as i64)
 }
 
-impl Kernel {
-    pub(super) fn compile(f: &Function, reductions: Option<&[u64]>) -> Result<Option<Self>, String> {
+impl Plan {
+    pub(super) fn prepare(f: &Function, reductions: &[u64]) -> Option<Self> {
         if f.blocks.len() > 128 || f.blocks.iter().map(|b| b.operations.len()).sum::<usize>() > 1024
         {
-            return Ok(None);
+            return None;
         }
         let mut back = false;
         let mut next_label = 0;
@@ -506,7 +564,7 @@ impl Kernel {
             })
             .collect();
         if !back || blocks.iter().all(Option::is_none) {
-            return Ok(None);
+            return None;
         }
         // Verified MIR gives every register a single definition. A validated
         // literal slot will keep the same bits throughout a native invocation.
@@ -515,11 +573,26 @@ impl Kernel {
                 if let Some(i) = indices[dest.0] { registers[i].literal = literal_bits(value); }
             }
         }
-        let Some(slots): Option<Vec<_>> = registers.iter().map(|r| r.kind.slot(r.id, r.literal)).collect()
-        else { return Ok(None) };
-        let builder = JITBuilder::with_isa(isa(true)?, cranelift_module::default_libcall_names());
-        let mut code = CodeMemory(Some(JITModule::new(builder)));
-        let module = code.0.as_mut().unwrap();
+        let slots: Vec<_> = registers.iter().map(|r| r.kind.slot(r.id, r.literal)).collect::<Option<_>>()?;
+        Some(Self {
+            max_reduction: reductions.iter().max().copied(),
+            blocks,
+            registers,
+            indices,
+            slots,
+        })
+    }
+
+    pub(super) fn define(
+        &self,
+        module: &mut JITModule,
+        f: &Function,
+        reductions: &[u64],
+    ) -> Result<FuncId, String> {
+        let blocks = &self.blocks;
+        let registers = &self.registers;
+        let indices = &self.indices;
+        let slots = &self.slots;
         let ptr = module.target_config().pointer_type();
         let mut entry_sig = module.make_signature();
         entry_sig
@@ -590,7 +663,6 @@ impl Kernel {
         }
         b.declare_var(touched, types::I32);
         b.def_var(touched, zero);
-        let strict = b.ins().select(bulk, zero, checked);
         let words = at(&mut b, state, ptr, std::mem::offset_of!(Window, registers));
         let slot = |reg: Reg| slots[indices[reg.0].expect("verified word register")];
         let mask_base = at(&mut b, state, ptr, std::mem::offset_of!(Window, present));
@@ -604,19 +676,11 @@ impl Kernel {
             let complete = b.ins().icmp_imm(IntCC::Equal, bits, full as i64);
             all_initialized = b.ins().band(all_initialized, complete);
         }
-        let boundary = at(
-            &mut b,
-            state,
-            types::I64,
-            std::mem::offset_of!(Window, boundary_work),
-        );
-        let no_work = b.ins().iconst(types::I64, 0);
         let policy = b
             .ins()
             .iconst(ptr, check_policy as *const () as usize as i64);
         let met = Meter {
             state,
-            boundary,
             policy,
             sig,
             fuel,
@@ -651,13 +715,17 @@ impl Kernel {
         }
         let stable = at(&mut b, state, types::I8, std::mem::offset_of!(Window, stable));
         dispatch.emit(&mut b, start, stop);
+        let validated_blocks: Vec<_> = blocks
+            .iter()
+            .map(|plan| plan.is_some().then(|| b.create_block()))
+            .collect();
         let file = RegisterFile { base: words, slots: &slots, indices: &indices };
-        let batches = BatchEmitter { f, plans: &blocks, resumes: &resumes, file, meter: &met, reductions, cancel };
-        let precise = funded::emit(&mut b, &batches, &labels, predecessor, current, stable, bulk)?;
+        let batches = BatchEmitter { f, plans: &blocks, file, meter: &met, reductions, cancel };
+        let precise = funded::emit(&mut b, &batches, &labels, &validated_blocks, predecessor, current, stable, bulk)?;
         for (i, (plan, block)) in blocks.iter().zip(&f.blocks).enumerate() {
             let Some(plan) = plan else { continue };
             b.switch_to_block(precise[i]);
-            let validated = b.create_block();
+            let validated = validated_blocks[i].unwrap();
             if !plan.phi_inputs.is_empty() {
                 let partial = b.create_block();
                 b.ins().brif(all_initialized, validated, &[], partial, &[]);
@@ -685,18 +753,19 @@ impl Kernel {
                 b.ins().jump(validated, &[]);
             }
             b.switch_to_block(validated);
-            let entry_work = reductions.map_or(met.boundary, |cost| b.ins().iconst(types::I64, cost[i] as i64));
+            let entry_work = reductions[i];
             let ops = &block.operations[plan.phis..];
-            let exit_work = if reductions.is_some() { no_work } else { met.boundary };
             let branch = b.create_block();
             let mut arithmetic_faults = Vec::new();
-            // A fully funded, uninterrupted block can debit its steps together.
+            // A fully funded, uninterrupted block can debit its reduction together.
             // Partial slices, deadlines, shared fuel and low fuel enter the exact
             // instruction labels below. Faults debit only the executed prefix.
             if ops.len() <= 32 {
-                let steps = ops.len() as i64 + 2; // entry, operations, terminator
                 let q = b.use_var(quantum);
-                let enough = b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, q, steps);
+                let q64 = b.ins().uextend(types::I64, q);
+                let rem = b.use_var(fuel);
+                let avail = b.ins().umin(rem, q64);
+                let enough = b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, avail, entry_work as i64);
                 let fast = b.ins().band(enough, bulk);
                 let cancelled = b.ins().atomic_load(types::I8, MemFlags::trusted(), cancel);
                 let fast = b.ins().band_not(fast, cancelled);
@@ -706,7 +775,7 @@ impl Kernel {
                 b.switch_to_block(batch);
                 emit_phis(&mut b, &block.operations[..plan.phis], predecessor, words, &slot)?;
                 let cache = Cache::Local(vec![None; slots.len()]);
-                batches.emit(&mut b, i, cache, Charge::default())?.debit(&mut b, &met);
+                batches.emit(&mut b, i, cache, Charge::default(), None)?.debit(&mut b, &met);
                 b.ins().jump(branch, &[]);
                 b.switch_to_block(slow);
             }
@@ -723,16 +792,17 @@ impl Kernel {
                     Op::Binary { .. } | Op::Equal { .. } => 2,
                     _ => 1,
                 };
-                let work = b.ins().iconst(
-                    types::I64,
-                    if reductions.is_some() { 0 } else { 1 + (inputs * std::mem::size_of::<Value>() / 64) as i64 },
-                );
                 // Poll cancellation on entry, resume and at least every 32 ops.
-                // Shared credits, deadlines and near-empty fuel retain each check.
-                let check = if n != 0 && n % 32 == 0 { Some(checked) }
-                    else { reductions.is_none().then_some(strict) };
-                met.charge(&mut b, Some(n), work, inputs as i64, check);
-                let (dest, value, fault) = emit_word_op(&mut b, f, op, |b, reg| word(b, words, slot(reg)))?;
+                let check = (n != 0 && n % 32 == 0).then_some(checked);
+                met.charge(&mut b, Some(n), 0, inputs as i64, check);
+                let (dest, value, fault) = emit_word_op(
+                    &mut b,
+                    f,
+                    op,
+                    stop,
+                    |b, reg| word(b, words, slot(reg)),
+                    |_| None,
+                )?;
                 store(&mut b, words, slot(dest), value);
                 if let Some(fault) = fault {
                     arithmetic_faults.push((fault, n));
@@ -741,7 +811,7 @@ impl Kernel {
             let resume = *resumes[i].last().unwrap();
             b.ins().jump(resume, &[]);
             b.switch_to_block(resume);
-            met.charge(&mut b, Some(block.operations.len()), exit_work, 3, reductions.is_none().then_some(checked));
+            met.charge(&mut b, Some(block.operations.len()), 0, 3, None);
             b.ins().jump(branch, &[]);
             b.switch_to_block(branch);
             let pred = b.ins().iconst(types::I32, i as i64);
@@ -793,17 +863,21 @@ impl Kernel {
         module
             .define_function(id, &mut ctx)
             .map_err(|e| format!("compile scalar {}: {e}", f.name))?;
-        module.finalize_definitions().map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    pub(super) fn finish(self, module: &JITModule, id: FuncId) -> Kernel {
         let entry =
             unsafe { std::mem::transmute::<*const u8, Entry>(module.get_finalized_function(id)) };
-        Ok(Some(Self {
-            _code: code,
-            max_reduction: reductions.and_then(|cost| cost.iter().max().copied()),
-            blocks,
-            registers: registers.into(),
+        Kernel {
+            max_reduction: self.max_reduction,
+            blocks: self.blocks,
+            registers: self.registers.into(),
             entry,
-        }))
+        }
     }
+}
+impl Kernel {
     pub(crate) fn run(
         &self,
         frame: &mut FrameMachine,
@@ -836,11 +910,8 @@ impl Kernel {
         let step_cost = 1 + live as u64 / 64;
         let external =
             options.cancel.is_some() || options.deadline.is_some() || options.shared.is_some();
-        // If a nonshared request could exhaust its fuel in this slice, use the
-        // per-instruction compiled entry to report the exact fault location.
-        if !external && *remaining < u64::from(*q) * self.max_reduction.unwrap_or(step_cost) {
-            return Ok(());
-        }
+        let max_cost = self.max_reduction.unwrap_or(1);
+        let low_fuel = *remaining < u64::from(*q).saturating_add(max_cost);
         // The validity bits guard native accesses to real enum payloads. Only
         // initialized slots of the exact expected variant may be read or written.
         if frame.validated.as_ref().is_none_or(|checked| !Arc::ptr_eq(&checked.layout, &self.registers)) {
@@ -866,9 +937,8 @@ impl Kernel {
             prev: start.predecessor.map_or(u32::MAX, |i| i as u32),
             entered: 0,
             touched: 0,
-            checked: u32::from(external),
-            bulk: u8::from(options.shared.is_none() && options.deadline.is_none()
-                && *remaining >= u64::from(*q) * self.max_reduction.unwrap_or(step_cost)),
+            checked: u32::from(external || low_fuel),
+            bulk: u8::from(options.shared.is_none() && options.deadline.is_none()),
             stable: u8::from(checked.literals_match),
             boundary_work: step_cost,
             options,
@@ -893,7 +963,7 @@ impl Kernel {
         }
         let used = *remaining - window.remaining;
         stats.fuel_used += used;
-        stats.steps += u64::from(*q - window.quantum);
+        stats.steps += used;
         *remaining = window.remaining;
         *q = window.quantum;
         m.cursor = Cursor {

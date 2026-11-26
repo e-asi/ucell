@@ -209,28 +209,40 @@ pub(crate) fn control(options:&Options)->Result<(),Error>{
  if let Some(fault)=options.shared.as_ref().and_then(|budget|budget.failure()){return Err(Error::Machine(fault));}
  Ok(())
 }
+enum FrameParams<'a>{Borrowed(&'a [Value]),Owned(Vec<Value>)}
+impl<'a> FrameParams<'a>{
+ fn as_slice(&self)->&[Value]{match self{Self::Borrowed(s)=>s,Self::Owned(v)=>v}}
+ fn into_vec(self)->Vec<Value>{match self{Self::Borrowed(s)=>s.to_vec(),Self::Owned(v)=>v}}
+ fn into_rejected(self)->Vec<Value>{match self{Self::Borrowed(_)=>Vec::new(),Self::Owned(v)=>v}}
+}
 impl Frame{
  pub fn new(code:Arc<CodeImage>,plan:Arc<OwnedPlan>,parameters:&[Value],options:Options)->Result<Self,Error>{
-  Self::create(code,plan,parameters,options,None)
+  Self::create(code,plan,FrameParams::Borrowed(parameters),options,None).map_err(|(e,_)|e)
  }
- fn create(code:Arc<CodeImage>,plan:Arc<OwnedPlan>,parameters:&[Value],options:Options,executable:Option<Arc<Executable>>)->Result<Self,Error>{
-  control(&options)?;
-  if options.max_depth==0{return Err(Error::DepthExceeded);}
-  if options.max_memory_bytes==0{return Err(Error::MemoryExceeded);}
-  if executable.is_none(){let _profile=crate::perf::Span::new(crate::perf::Stage::PlanVerify);plan.verify().map_err(|error|Error::Plan(error.0))?;}
-  if parameters.len()!=plan.parameters().len(){return Err(Error::ReplyType("Owned async parameter count mismatch".into()));}
-  for (shape,value) in plan.parameters().iter().zip(parameters){shape.validate_value(value).map_err(|e|Error::ReplyType(e.0))?;}
-  let loading=values_budget(parameters.iter())?;
-  let remaining=options.fuel.checked_sub(loading).ok_or(Error::FuelExceeded)?;
+ fn create(code:Arc<CodeImage>,plan:Arc<OwnedPlan>,parameters:FrameParams<'_>,options:Options,executable:Option<Arc<Executable>>)->Result<Self,(Error,Vec<Value>)>{
+  if let Err(e)=control(&options){return Err((e,parameters.into_rejected()));}
+  if options.max_depth==0{return Err((Error::DepthExceeded,parameters.into_rejected()));}
+  if options.max_memory_bytes==0{return Err((Error::MemoryExceeded,parameters.into_rejected()));}
+  if executable.is_none(){let _profile=crate::perf::Span::new(crate::perf::Stage::PlanVerify);if let Err(error)=plan.verify(){return Err((Error::Plan(error.0),parameters.into_rejected()));}}
+  let slice=parameters.as_slice();
+  if slice.len()!=plan.parameters().len(){return Err((Error::ReplyType("Owned async parameter count mismatch".into()),parameters.into_rejected()));}
+  for (shape,value) in plan.parameters().iter().zip(slice){if let Err(e)=shape.validate_value(value){return Err((Error::ReplyType(e.0),parameters.into_rejected()));}}
+  let loading=match values_budget(slice.iter()){Ok(v)=>v,Err(e)=>return Err((e,parameters.into_rejected()))};
+  let Some(remaining)=options.fuel.checked_sub(loading) else{return Err((Error::FuelExceeded,parameters.into_rejected()));};
   let mut initial=0usize;
-  for value in parameters{initial=initial.checked_add(crate::eval::logical_value_bytes(value)?).ok_or(Error::MemoryExceeded)?;}
-  initial=initial.checked_mul(2).and_then(|bytes|bytes.checked_add(plan.segments()[0].function.kinds.len()*
-   (std::mem::size_of::<Option<Value>>()+std::mem::size_of::<usize>()))).ok_or(Error::MemoryExceeded)?;
-  if initial>options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
-  if let Some(shared)=&options.shared{shared.charge(loading)?;}
-  let machine=make_machine(Arc::clone(&code),&plan,0,parameters.to_vec(),executable.as_deref())?;
-  control(&options)?;
-  Ok(Self{lifetime:Arc::new(AtomicBool::new(true)),plan,code,machine:Some(machine.into()),segment:0,invocation:fresh_invocation()?,ordinal:0,
+  for value in slice{
+   let bytes=match crate::eval::logical_value_bytes(value){Ok(b)=>b,Err(e)=>return Err((e.into(),parameters.into_rejected()))};
+   let Some(sum)=initial.checked_add(bytes) else{return Err((Error::MemoryExceeded,parameters.into_rejected()));};
+   initial=sum;
+  }
+  let Some(initial)=initial.checked_mul(2).and_then(|bytes|bytes.checked_add(plan.segments()[0].function.kinds.len()*
+   (std::mem::size_of::<Option<Value>>()+std::mem::size_of::<usize>()))) else{return Err((Error::MemoryExceeded,parameters.into_rejected()));};
+  if initial>options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err((Error::MemoryExceeded,parameters.into_rejected()));}
+  if let Some(shared)=&options.shared{if let Err(e)=shared.charge(loading){return Err((e,parameters.into_rejected()));}}
+  let machine=match make_machine(Arc::clone(&code),&plan,0,parameters.into_vec(),executable.as_deref()){Ok(m)=>m,Err(e)=>return Err((e,Vec::new()))};
+  if let Err(e)=control(&options){return Err((e,Vec::new()));}
+  let invocation=match fresh_invocation(){Ok(id)=>id,Err(e)=>return Err((e,Vec::new()))};
+  Ok(Self{lifetime:Arc::new(AtomicBool::new(true)),plan,code,machine:Some(machine.into()),segment:0,invocation,ordinal:0,
    remaining,options,waiting:None,request:None,finished:false,terminal_error:None,
    stats:crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()},
    program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,trace_terminal:false,terminal_stack:vec![]})
@@ -242,7 +254,13 @@ impl Frame{
  }
  pub fn with_executable(code:Arc<CodeImage>,executable:Arc<Executable>,parameters:&[Value],options:Options)->Result<Self,Error>{
   let entry=Arc::clone(executable.program.functions().get(executable.program.entry().name()).ok_or_else(||Error::Plan("missing async entry".into()))?);
-  Self::create(code,entry,parameters,options,Some(executable))
+  Self::create(code,entry,FrameParams::Borrowed(parameters),options,Some(executable)).map_err(|(e,_)|e)
+ }
+ pub(crate) fn with_executable_owned(code:Arc<CodeImage>,executable:Arc<Executable>,parameters:Vec<Value>,options:Options)->Result<Self,(Error,Vec<Value>)>{
+  let Some(entry)=executable.program.functions().get(executable.program.entry().name()).cloned() else{
+   return Err((Error::Plan("missing async entry".into()),parameters));
+  };
+  Self::create(code,entry,FrameParams::Owned(parameters),options,Some(executable))
  }
  pub fn code_image(&self)->Arc<CodeImage>{Arc::clone(&self.code)}
  pub fn is_finished(&self)->bool{self.finished}
@@ -323,8 +341,9 @@ impl Frame{
    .and_then(|bytes|bytes.checked_add(growth)).ok_or(Error::MemoryExceeded)?;
   Ok((1+(bytes as u64)/64,memory))
  }
- /// A scheduling slice counts instruction boundaries, independent of the
- /// total request fuel. A single bulk primitive is not resumable internally.
+ /// The cooperative JIT yields before the next chargeable site when the slice
+ /// is spent. A bulk primitive may finish in one piece and use more than the
+ /// remaining slice credit. The request's total fuel limit still applies.
  pub fn poll(&mut self,budget:u32)->Poll{
   if let Some(error)=self.terminal_error.take(){return Poll::Failed(error);}
   if self.finished{return Poll::Failed(Error::AlreadyFinished);}
@@ -364,7 +383,7 @@ impl Frame{
     engine.yielded();Ok(Poll::Yielded)
    })();return match result{Ok(outcome)=>outcome,Err(error)=>self.fail(error)};
   }
-  let mut quantum=budget.min(16_384);
+  let mut quantum=budget.min(crate::MAX_SLICE_BUDGET as u32);
   loop{
    let Some(machine)=self.machine.as_mut() else{return self.fail(Error::Plan("missing active Owned async segment".into()));};
    let pin=match machine.take_jit_body(){Ok(pin)=>pin,Err(error)=>return self.fail(Error::Machine(error))};
@@ -376,17 +395,17 @@ impl Frame{
     let ancestors=match self.ancestor_bytes(){Ok(bytes)=>bytes,Err(error)=>return self.fail(error)};
     let machine=self.machine.as_mut().unwrap();
     if let Err(error)=kernel.run(machine,&self.options,ancestors,&mut quantum,&mut self.remaining,&mut self.stats){return self.fail(error);}
-    if quantum==0{machine.keep_jit_body(pin);return Poll::Yielded;}
-    let cursor=machine.cursor;let block=&machine.function.blocks[cursor.block];
-    let start=if cursor.entered{cursor.next_op}else{block.operations.iter().take_while(|op|matches!(op,nested::Op::Phi{..})).count()};
-    let tail=usize::from(!cursor.entered)+block.operations.len()-start+1;
-    slice=quantum.min(tail as u32);
+    if quantum==0&&body.yields_at(machine.cursor){machine.keep_jit_body(pin);return Poll::Yielded;}
+    // Run at most one reduction quantum in the generic body before checking
+    // whether control has re-entered the compiled scalar kernel.
+    slice=quantum.min(1);
    }
-   let requested=slice;
+   let before_remaining=self.remaining;
    let mut host=FrameHost{frame:self,error:None};
    let result=body.run(&mut host,&mut slice);
    if let Some(machine)=&mut host.frame.machine{machine.keep_jit_body(pin);}
-   quantum-=requested-slice;
+   let spent=before_remaining.saturating_sub(host.frame.remaining);
+   quantum=quantum.saturating_sub(spent.min(u64::from(u32::MAX)) as u32);
    match result{
     Ok(crate::resumable_jit::Stop::Switched|crate::resumable_jit::Stop::Yielded) if quantum!=0=>continue,
     Ok(crate::resumable_jit::Stop::Switched|crate::resumable_jit::Stop::Yielded)=>return Poll::Yielded,
@@ -536,34 +555,38 @@ impl FrameHost<'_>{
 }
 impl crate::resumable_jit::Host for FrameHost<'_>{
  fn machine(&mut self)->&mut Machine{self.frame.machine.as_mut().expect("active async segment")}
- fn before(&mut self,op:Option<&nested::Op>,reduction:Option<crate::jit_fuel::Reduction>)->Result<(),Fault>{
+ fn before(&mut self,op:Option<&nested::Op>,reduction:Option<crate::jit_fuel::Reduction>)->Result<u32,Fault>{
   let frame=&mut self.frame;
   let result=(||{
    let(work,memory)=frame.instruction_budget(op)?;
    if memory>frame.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
    frame.stats.peak_memory_bytes=frame.stats.peak_memory_bytes.max(memory);
-   let mut fuel=if let Some(r)=reduction{
-    r.base.checked_add(if r.dynamic{work}else{0}).ok_or(Error::FuelExceeded)?
-   }else{work};
-   if reduction.is_some_and(|r|!r.dynamic){
-    if let Some(nested::Op::Call{args,..})=op.filter(|op|matches!(op,nested::Op::Call{name,..}
-       if ucellc_parser::value_builtins::ValueBuiltin::from_name(name).is_some())){
-     let machine=frame.machine.as_ref().expect("active segment");
-     let mut input=0u64;
-     for &reg in args{
-      let shape=&machine.function.kinds[reg.0];
-      let work=crate::eval::typed_value_work(machine.read_ref(reg)?,shape)?;
-      input=input.checked_add(work).ok_or(Error::FuelExceeded)?;
+   let fuel=if let Some(r)=reduction{
+    use crate::jit_fuel::ExtraCost;
+    let extra=match r.extra{
+     ExtraCost::None=>0,
+     ExtraCost::Operands=>work,
+     ExtraCost::ValueCall=>{
+      let Some(nested::Op::Call{args,..})=op else{unreachable!("value call cost requires a call site")};
+      let machine=frame.machine.as_ref().expect("active segment");
+      let mut input=0u64;
+      for &reg in args{
+       let shape=&machine.function.kinds[reg.0];
+       let work=crate::eval::typed_value_work(machine.read_ref(reg)?,shape)?;
+       input=input.checked_add(work).ok_or(Error::FuelExceeded)?;
+      }
+      crate::eval::value_call_budget(0,input).map_err(|_|Error::FuelExceeded)?.0
      }
-     let extra=crate::eval::value_call_budget(0,input).map_err(|_|Error::FuelExceeded)?.0;
-     fuel=fuel.checked_add(extra).ok_or(Error::FuelExceeded)?;
-    }
-   }
-   if fuel!=0{frame.charge(fuel)?;}
-   else if frame.stats.steps%32==0 || matches!(op,Some(nested::Op::Call{..}|nested::Op::CallUnit{..})){
+    };
+    r.base.checked_add(extra).ok_or(Error::FuelExceeded)?
+   }else{work};
+   if fuel!=0{
+    frame.charge(fuel)?;
+    frame.stats.steps=frame.stats.steps.saturating_add(fuel);
+   }else if matches!(op,Some(nested::Op::Call{..}|nested::Op::CallUnit{..})){
     frame.check_control()?;
    }
-   frame.stats.steps+=1;Ok(())
+   Ok(fuel.min(u64::from(u32::MAX)) as u32)
   })();
   self.budget(result)
  }

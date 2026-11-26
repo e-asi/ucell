@@ -1,4 +1,4 @@
-//! Register access and exact prefix charges shared by the two full-block emitters.
+//! Register access and exact prefix reduction charges shared by the two full-block emitters.
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -12,8 +12,15 @@ pub(super) enum Cache {
     Loop,
 }
 impl RegisterFile<'_> {
+    // Variable 5 is reserved for the single-counter `slice_fuel` in funded loops.
     pub(super) fn variable(index: usize) -> Variable {
-        Variable::from_u32(5 + index as u32)
+        Variable::from_u32(6 + index as u32)
+    }
+    pub(super) fn const_rhs(self, reg: Reg, cache: &Cache) -> Option<u64> {
+        match cache {
+            Cache::Loop => self.slots[self.indices[reg.0].unwrap()].literal,
+            Cache::Local(_) => None,
+        }
     }
     pub(super) fn read(self, b: &mut FunctionBuilder, reg: Reg, cache: &Cache) -> V {
         let index = self.indices[reg.0].unwrap();
@@ -38,106 +45,82 @@ impl RegisterFile<'_> {
     }
 }
 
-// The frame tariff charges variable work at block boundaries. Represent
-// that work symbolically so native edges can combine charges at compile time.
+// Unified reduction charge: both total fuel and slice quantum debit the exact
+// same compile-time reduction count.
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Charge {
-    steps: i64,
-    fixed: i64,
-    boundaries: i64,
+    pub(super) cost: i64,
 }
 impl Charge {
     pub(super) fn add(self, rhs: Self) -> Self {
         Self {
-            steps: self.steps + rhs.steps,
-            fixed: self.fixed + rhs.fixed,
-            boundaries: self.boundaries + rhs.boundaries,
+            cost: self.cost + rhs.cost,
         }
     }
     pub(super) fn sub(self, rhs: Self) -> Self {
         Self {
-            steps: self.steps - rhs.steps,
-            fixed: self.fixed - rhs.fixed,
-            boundaries: self.boundaries - rhs.boundaries,
+            cost: self.cost - rhs.cost,
         }
     }
     pub(super) fn min(self, rhs: Self) -> Self {
         Self {
-            steps: self.steps.min(rhs.steps),
-            fixed: self.fixed.min(rhs.fixed),
-            boundaries: self.boundaries.min(rhs.boundaries),
+            cost: self.cost.min(rhs.cost),
+        }
+    }
+    pub(super) fn debit_single(self, b: &mut FunctionBuilder, slice_fuel: Variable) {
+        if self.cost != 0 {
+            let fuel = b.use_var(slice_fuel);
+            let left = b.ins().iadd_imm(fuel, -self.cost);
+            b.def_var(slice_fuel, left);
         }
     }
     pub(super) fn debit(self, b: &mut FunctionBuilder, met: &Meter) {
-        if self.fixed != 0 || self.boundaries != 0 {
+        if self.cost != 0 {
             let fuel = b.use_var(met.fuel);
-            let fuel = if self.boundaries == 0 {
-                fuel
-            } else {
-                let work = b.ins().imul_imm(met.boundary, self.boundaries);
-                b.ins().isub(fuel, work)
-            };
-            let fuel = b.ins().iadd_imm(fuel, -self.fixed);
+            let fuel = b.ins().iadd_imm(fuel, -self.cost);
             b.def_var(met.fuel, fuel);
-        }
-        if self.steps != 0 {
             let q = b.use_var(met.quantum);
-            let q = b.ins().iadd_imm(q, -self.steps);
+            let q = b.ins().iadd_imm(q, -self.cost);
             b.def_var(met.quantum, q);
         }
     }
 }
 
+pub(super) fn sync_slice_fuel(
+    b: &mut FunctionBuilder,
+    met: &Meter,
+    slice_fuel: Variable,
+    granted: V,
+) {
+    let left = b.use_var(slice_fuel);
+    let used = b.ins().isub(granted, left);
+    let rem = b.use_var(met.fuel);
+    let rem = b.ins().isub(rem, used);
+    b.def_var(met.fuel, rem);
+    let q = b.use_var(met.quantum);
+    let used32 = b.ins().ireduce(types::I32, used);
+    let q = b.ins().isub(q, used32);
+    b.def_var(met.quantum, q);
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct BatchCost {
-    pub(super) reduction: Option<u64>,
+    pub(super) reduction: u64,
 }
 impl BatchCost {
-    fn entry(self) -> Charge {
+    pub(super) fn entry(self) -> Charge {
         Charge {
-            steps: 1,
-            fixed: self.reduction.unwrap_or(0) as i64,
-            boundaries: i64::from(self.reduction.is_none()),
+            cost: self.reduction as i64,
         }
-    }
-    fn exit(self) -> Charge {
-        Charge {
-            steps: 1,
-            fixed: 0,
-            boundaries: i64::from(self.reduction.is_none()),
-        }
-    }
-    fn operation(self, op: &Op) -> Charge {
-        let inputs = if matches!(op, Op::Binary { .. } | Op::Equal { .. }) {
-            2
-        } else {
-            1
-        };
-        let fixed = if self.reduction.is_some() {
-            0
-        } else {
-            1 + (inputs * std::mem::size_of::<Value>() / 64) as i64
-        };
-        Charge {
-            steps: 1,
-            fixed,
-            boundaries: 0,
-        }
-    }
-    pub(super) fn total(self, ops: &[Op]) -> Charge {
-        ops.iter().fold(self.entry().add(self.exit()), |sum, op| {
-            sum.add(self.operation(op))
-        })
     }
 }
 
 pub(super) struct BatchEmitter<'a> {
     pub(super) f: &'a Function,
     pub(super) plans: &'a [Option<LoopBlock>],
-    pub(super) resumes: &'a [Vec<Block>],
     pub(super) file: RegisterFile<'a>,
     pub(super) meter: &'a Meter,
-    pub(super) reductions: Option<&'a [u64]>,
+    pub(super) reductions: &'a [u64],
     pub(super) cancel: V,
 }
 impl BatchEmitter<'_> {
@@ -147,49 +130,52 @@ impl BatchEmitter<'_> {
         i: usize,
         mut cache: Cache,
         carried: Charge,
+        single_fuel: Option<(Variable, V)>,
     ) -> Result<Charge, String> {
         let phis = self.plans[i].as_ref().unwrap().phis;
         let ops = &self.f.blocks[i].operations[phis..];
         let cost = BatchCost {
-            reduction: self.reductions.map(|r| r[i]),
+            reduction: self.reductions[i],
         };
         let met = self.meter;
         let peak = b.ins().iconst(types::I32, 3);
         b.def_var(met.touched, peak);
-        let mut charged = carried.add(cost.entry());
+        let charged = carried.add(cost.entry());
         let mut faults = Vec::new();
         for (i, op) in ops.iter().enumerate() {
-            charged = charged.add(cost.operation(op));
-            let (dest, value, fault) =
-                emit_word_op(b, self.f, op, |b, reg| self.file.read(b, reg, &cache))?;
+            let (dest, value, fault) = emit_word_op(
+                b,
+                self.f,
+                op,
+                met.done,
+                |b, reg| self.file.read(b, reg, &cache),
+                |reg| self.file.const_rhs(reg, &cache),
+            )?;
             self.file.write(b, dest, value, &mut cache);
             if let Some(fault) = fault {
                 faults.push((fault, i, charged));
             }
         }
-        let commit = b.create_block();
-        if cost.reduction.is_none() {
-            let cancelled = b
-                .ins()
-                .atomic_load(types::I8, MemFlags::trusted(), self.cancel);
-            let interrupted = b.create_block();
-            b.ins().brif(cancelled, interrupted, &[], commit, &[]);
-            b.switch_to_block(interrupted);
-            b.set_cold_block(interrupted);
-            charged.debit(b, met);
-            b.ins().jump(*self.resumes[i].last().unwrap(), &[]);
-        } else {
-            b.ins().jump(commit, &[]);
+        // Cancellation is polled at loop headers (funded) and block entries (local batch).
+        // Each batch covers at most 32 pure scalar ops, matching the host's poll cadence.
+        if !faults.is_empty() {
+            let cont = b.create_block();
+            b.ins().jump(cont, &[]);
+            for (fault, i, prefix) in faults {
+                b.switch_to_block(fault);
+                b.set_cold_block(fault);
+                if let Some((slice_fuel, granted)) = single_fuel {
+                    prefix.debit_single(b, slice_fuel);
+                    sync_slice_fuel(b, met, slice_fuel, granted);
+                } else {
+                    prefix.debit(b, met);
+                }
+                met.position(b, Some(phis + i));
+                let code = b.ins().iconst(types::I32, i64::from(ARITHMETIC));
+                b.ins().jump(met.done, &[code]);
+            }
+            b.switch_to_block(cont);
         }
-        for (fault, i, prefix) in faults {
-            b.switch_to_block(fault);
-            b.set_cold_block(fault);
-            prefix.debit(b, met);
-            met.position(b, Some(phis + i));
-            let code = b.ins().iconst(types::I32, i64::from(ARITHMETIC));
-            b.ins().jump(met.done, &[code]);
-        }
-        b.switch_to_block(commit);
-        Ok(charged.add(cost.exit()))
+        Ok(charged)
     }
 }

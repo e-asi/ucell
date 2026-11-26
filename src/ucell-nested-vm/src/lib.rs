@@ -70,6 +70,13 @@ fn unavailable_register(reg:Reg)->Fault{
 }
 
 const MAX_QUANTUM:usize=16_384;
+/// Largest cooperative slice budget accepted by the general scheduler clamp.
+pub const MAX_SLICE_BUDGET:usize=MAX_QUANTUM;
+/// Clamp a requested scheduler slice budget to `1..=MAX_SLICE_BUDGET` for the
+/// `ScheduledActor` / Cranelift cooperative entry point. Direct `Frame::poll(0)`
+/// still yields immediately (0 work), and native segments may apply a tighter
+/// backend-specific `segment_fuel` cap.
+pub fn slice_budget(requested:usize)->usize{requested.clamp(1,MAX_SLICE_BUDGET)}
 const MAX_FRAME_REGISTERS:usize=2_048;
 const MAX_FRAME_LOGICAL_BYTES:usize=128*1024;
 /// Logical live register values only; operation scratch and allocator/RSS

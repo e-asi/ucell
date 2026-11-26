@@ -14,7 +14,43 @@ pub(crate) struct Schedule {
 #[derive(Clone, Copy)]
 pub(crate) struct Reduction {
     pub base: u64,
-    pub dynamic: bool,
+    pub extra: ExtraCost,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExtraCost {
+    None,
+    Operands,
+    ValueCall,
+}
+
+impl Reduction {
+    pub(crate) fn needs_budget(self) -> bool {
+        self.base != 0 || self.extra != ExtraCost::None
+    }
+}
+
+impl ExtraCost {
+    pub(crate) fn for_operation(f: &Function, op: &Op, actor: bool) -> Self {
+        if !fixed_instruction(f, op) {
+            return Self::Operands;
+        }
+        if actor {
+            if let Op::Call { name, args, .. } | Op::CallUnit { name, args } = op {
+                if ucellc_parser::value_builtins::ValueBuiltin::from_name(name).is_some() {
+                    // Value-returning builtins charge typed input work in the async host.
+                    return if matches!(op, Op::Call { .. }) { Self::ValueCall } else { Self::None };
+                }
+                let copy_work = args.iter().try_fold(0u64, |sum, r| {
+                    sum.checked_add(constant_work(&f.kinds[r.0])?)
+                });
+                if copy_work.is_none_or(|total| total > 8) {
+                    return Self::Operands;
+                }
+            }
+        }
+        Self::None
+    }
 }
 
 pub(crate) fn block_cost(ops: &[Op]) -> u64 {
@@ -117,6 +153,7 @@ impl Schedule {
                                 Op::Call { name, .. } | Op::CallUnit { name, .. } => {
                                     !ucellc_mir::codecs::is_builtin(name)
                                         && !crate::cranelift_jit::is_host_call(name)
+                                        && crate::nif::parse_nif_callee(name).is_none()
                                 }
                                 _ => false,
                             })

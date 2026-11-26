@@ -1258,6 +1258,72 @@ fn lower_narrow_binary(
     }
 }
 
+/// Granlund-Montgomery / Hacker's Delight 64-bit unsigned division by a constant `d > 1`
+/// that is not a power of two. Exact for every `x` in `0..=u64::MAX`.
+enum UnsignedDivMagic {
+    /// `q = umulhi(x, multiplier) >> shift`
+    Simple { multiplier: u64, shift: u32 },
+    /// `t = umulhi(x, multiplier); q = (((x - t) >> 1) + t) >> shift`
+    Add { multiplier: u64, shift: u32 },
+}
+
+fn unsigned_div_magic(d: u64) -> UnsignedDivMagic {
+    debug_assert!(d > 1 && !d.is_power_of_two());
+    let p = 63 - d.leading_zeros();
+    let d128 = u128::from(d);
+    let pow = 1u128 << (64 + p);
+    let q = pow / d128;
+    let r = pow % d128;
+    let m = q + 1;
+    let err = d128 - r;
+    if m < (1u128 << 64)
+        && err
+            .checked_mul(u128::from(u64::MAX))
+            .is_some_and(|prod| prod < pow)
+    {
+        return UnsignedDivMagic::Simple {
+            multiplier: m as u64,
+            shift: p,
+        };
+    }
+    let mut q_hi = q * 2;
+    let r_hi = r * 2;
+    if r_hi >= d128 {
+        q_hi += 1;
+    }
+    let m_prime = (q_hi + 1 - (1u128 << 64)) as u64;
+    UnsignedDivMagic::Add {
+        multiplier: m_prime,
+        shift: p,
+    }
+}
+
+fn lower_const_udiv(builder: &mut FunctionBuilder, lhs: ClifVal, d: u64) -> ClifVal {
+    match unsigned_div_magic(d) {
+        UnsignedDivMagic::Simple { multiplier, shift } => {
+            let m = builder.ins().iconst(types::I64, multiplier as i64);
+            let hi = builder.ins().umulhi(lhs, m);
+            if shift == 0 {
+                hi
+            } else {
+                builder.ins().ushr_imm(hi, i64::from(shift))
+            }
+        }
+        UnsignedDivMagic::Add { multiplier, shift } => {
+            let m = builder.ins().iconst(types::I64, multiplier as i64);
+            let t = builder.ins().umulhi(lhs, m);
+            let diff = builder.ins().isub(lhs, t);
+            let half = builder.ins().ushr_imm(diff, 1);
+            let sum = builder.ins().iadd(half, t);
+            if shift == 0 {
+                sum
+            } else {
+                builder.ins().ushr_imm(sum, i64::from(shift))
+            }
+        }
+    }
+}
+
 pub(crate) fn lower_int_binary(
     builder: &mut FunctionBuilder,
     op: Binary,
@@ -1305,10 +1371,19 @@ pub(crate) fn lower_int_binary(
                             builder.ins().band_imm(lhs, (d - 1) as i64)
                         });
                     }
+                    if d == 1 {
+                        return Ok(if op == Binary::Divide {
+                            lhs
+                        } else {
+                            builder.ins().iconst(types::I64, 0)
+                        });
+                    }
+                    let q = lower_const_udiv(builder, lhs, d);
                     return Ok(if op == Binary::Divide {
-                        builder.ins().udiv(lhs, rhs)
+                        q
                     } else {
-                        builder.ins().urem(lhs, rhs)
+                        let prod = builder.ins().imul_imm(q, d as i64);
+                        builder.ins().isub(lhs, prod)
                     });
                 }
                 let is_zero = builder.ins().icmp_imm(IntCC::Equal, rhs, 0);
@@ -1530,6 +1605,66 @@ fn lower_wide_binary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsigned_div_magic_is_exact_across_boundaries() {
+        let divisors = [
+            3u64,
+            5,
+            6,
+            7,
+            9,
+            10,
+            11,
+            13,
+            17,
+            100,
+            1000,
+            65521,
+            (1u64 << 31) - 1,
+            (1u64 << 32) + 1,
+            (1u64 << 63) + 1,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        for d in divisors {
+            let magic = unsigned_div_magic(d);
+            let eval = |x: u64| match magic {
+                UnsignedDivMagic::Simple { multiplier, shift } => {
+                    (((u128::from(x) * u128::from(multiplier)) >> 64) as u64) >> shift
+                }
+                UnsignedDivMagic::Add { multiplier, shift } => {
+                    let t = ((u128::from(x) * u128::from(multiplier)) >> 64) as u64;
+                    (((x - t) >> 1) + t) >> shift
+                }
+            };
+            let mut probes = vec![
+                0,
+                1,
+                2,
+                d.saturating_sub(2),
+                d.saturating_sub(1),
+                d,
+                d.saturating_add(1),
+                d.saturating_mul(2).saturating_sub(1),
+                d.saturating_mul(2),
+                u64::MAX / 2,
+                u64::MAX - 2,
+                u64::MAX - 1,
+                u64::MAX,
+            ];
+            let mut s = 0x9e37_79b9_7f4a_7c15u64 ^ d;
+            for _ in 0..256 {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                probes.push(s);
+            }
+            for x in probes {
+                let q = eval(x);
+                assert_eq!(q, x / d, "quotient mismatch for {x} / {d}");
+                assert_eq!(x.wrapping_sub(q.wrapping_mul(d)), x % d, "rem mismatch for {x} % {d}");
+            }
+        }
+    }
 
     #[test]
     fn scalar_variant_mask_falls_back_past_the_last_bit() {

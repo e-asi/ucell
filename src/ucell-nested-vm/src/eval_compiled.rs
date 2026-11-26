@@ -276,14 +276,15 @@ impl Host for CompiledHost<'_, '_> {
     fn machine(&mut self) -> &mut Machine {
         &mut self.runner.frames.last_mut().unwrap().machine
     }
-    fn before(&mut self, op: Option<&Op>, reduction: Option<crate::jit_fuel::Reduction>) -> Result<(), Fault> {
+    fn before(&mut self, op: Option<&Op>, reduction: Option<crate::jit_fuel::Reduction>) -> Result<u32, Fault> {
         // A Shell root also takes snapshots of its retained bindings.
         let reduction = reduction.filter(|_| self.runner.session.is_none() || self.runner.frames.len() > 1);
-        self.runner.prepaid = reduction.is_some_and(|r| !r.dynamic);
+        self.runner.prepaid = reduction.is_some_and(|r| r.extra == crate::jit_fuel::ExtraCost::None);
         if let Some(cost) = reduction.map(|r| r.base).filter(|&c| c != 0) {
             self.runner.charge(cost).map_err(as_fault)?;
         }
-        self.before_step(op).map_err(as_fault)
+        self.before_step(op).map_err(as_fault)?;
+        Ok(0)
     }
     fn after(&mut self) -> Result<(), Fault> {
         self.after_step().map_err(as_fault)

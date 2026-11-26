@@ -71,7 +71,7 @@ function instrument(src) {
     ['*crate::lock(&active.report)=CallReport{stats:self.last_stats,output:active.frame.take_output()};','{let mut r=crate::lock(&active.report);r.stats=self.last_stats;r.output=active.frame.take_output();}',2],
     ['let committed=result.is_ok();let _=active.call.reply.send(result);','let committed=result.is_ok();crate::lock(&active.report).replied=Some(Instant::now());let _=active.call.reply.send(result);']
   ]);
-  edit('owned_async.rs',[['let mut quantum=budget.min(16_384);','let mut quantum=if budget==300_000 {budget} else {budget.min(16_384)};']]);
+  edit('owned_async.rs',[['let mut quantum=budget.min(crate::MAX_SLICE_BUDGET as u32);','let mut quantum=if budget==300_000 {budget} else {budget.min(crate::MAX_SLICE_BUDGET as u32)};']]);
 }
 
 function link(src,name,source,libs,flags=[]) {

@@ -43,7 +43,7 @@ impl Actor{
   Ok(Replacement{plan:next,image,store,bytes,revision,resume:true})
  }
  pub(crate) fn swap_replacement(&mut self,mut prepared:Replacement)->Replacement{
-  if prepared.resume{let active=self.current.as_mut().unwrap();active.frame.rebind(Arc::clone(&prepared.plan.handlers[&active.call.handler_id]),Arc::clone(&prepared.image));active.revision=prepared.revision;active.original=prepared.store.snapshot().1;}
+  if prepared.resume{let active=self.current.as_mut().unwrap();active.frame.rebind(Arc::clone(&prepared.plan.handlers[&active.call.handler_id]),Arc::clone(&prepared.image));active.revision=prepared.revision;active.original=Some(Arc::new(prepared.store.snapshot().1));}
   std::mem::swap(&mut self.plan,&mut prepared.plan);std::mem::swap(&mut self.image,&mut prepared.image);std::mem::swap(&mut self.store,&mut prepared.store);prepared
  }
  fn validate_upgrade(&self,next:&Plan,image:&CodeImage)->Result<(),Fault>{

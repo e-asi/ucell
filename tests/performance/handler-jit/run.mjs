@@ -74,16 +74,31 @@ function prepare(){
 async function mixedRound(repeat,w,engine,single){
   const guest=engine==='current',beam=engine.startsWith('erlang'),bg=4*w;
   const prog=beam?'erl':exe(guest?engine:'tokio');
+  // Slice budget handed to the runtime: VM steps for ucell, business iterations for Tokio.
+  const quantum=guest?4096:engine==='tokio8'?8:256;
   const args=beam?['-noshell','+S',w+':'+w,'-pa',path.join(bin,engine),'-s','handler_bench','main','-extra',bg]:
-    [w,engine==='tokio8'?8:256,bg,engine];
+    [w,quantum,bg,engine];
   const child=spawn(prog,args.map(String),{cwd:guest?source:root,windowsHide:true,stdio:['ignore','pipe','pipe']});
   let stderr='';child.stderr.on('data',chunk=>stderr+=chunk);
   const closed=new Promise(resolve=>{child.once('error',e=>{stderr+=e.message;resolve(-1)});child.once('close',resolve)});
   const timeout=setTimeout(()=>child.kill(),35000);
   try {
     let port;
-    for await(const line of readline.createInterface({input:child.stdout})){port=Number(line);break}
+    const handshake=[];
+    for await(const line of readline.createInterface({input:child.stdout})){
+      if(/^\d+$/.test(line.trim())){port=Number(line);break}
+      handshake.push(line);
+    }
     if(!Number.isInteger(port)||port<=0||port>65535)throw Error('Server failed to start: '+stderr);
+    // The guest server echoes the budget it received and the budget it will run.
+    // Any silent clamp would make every label in the results wrong.
+    if(guest){
+      const found=/budget,(\d+),(\d+)/.exec(handshake.join('\n'));
+      if(!found)throw Error('Server did not report its slice budget: '+stderr);
+      const[requested,effective]=[+found[1],+found[2]];
+      if(requested!==quantum)throw Error(`Server received budget ${requested}, driver sent ${quantum}`);
+      if(effective!==requested)throw Error(`Requested slice budget ${requested} but the runtime executes ${effective}`);
+    }
     const lines=invoke('client',[String(port)]).trim().split(/\r?\n/);
     if(await closed!==0)throw Error(stderr);
     const samples=[],counts=[],prefix=single?'single-check':'ref-mixed';

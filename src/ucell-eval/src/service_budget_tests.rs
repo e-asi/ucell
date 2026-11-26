@@ -33,7 +33,7 @@ fn frozen_service_shared_last_use_survives_request_reply_handoff(){
 }
 const ISOLATION:&str=r#"actor Work{
  on Burn()->u64{n:u64=0;while true{n+=1;}return n;}
- on Yielding()->u64{i:u64=0;while i<1000{std::time::sleep_ms(0);i+=1;}return i;}
+ on Yielding()->u64{i:u64=0;while i<1000{std::time::sleep_ms(0);j:u64=0;while j<25{j+=1;}i+=1;}return i;}
  on Ping()->u64{return 7;}}
  fn main()->bool{work=spawn(Work);
  burn=request(work,Work::Burn());case receive(burn,Work::Burn,2000) of Ok(value) -> begin assert(false); end; Err(error) -> begin assert(str_contains(error,"FuelExceeded")); end end

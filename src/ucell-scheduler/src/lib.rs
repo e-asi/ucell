@@ -2,15 +2,16 @@
 //! A task must enforce its own single-consumer scheduling token.
 //! This is not CPU preemption; long native handlers can still block a worker.
 use crossbeam_deque::{Injector,Steal,Stealer,Worker};
-use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
-use std::sync::{Arc,Mutex,MutexGuard,OnceLock};
+use std::sync::atomic::{AtomicUsize,Ordering};
+use std::sync::{Arc,OnceLock};
 use std::panic::{catch_unwind,AssertUnwindSafe};
 use std::thread::{self,JoinHandle,Thread};
 use std::time::Duration;
 
-fn lock<T>(mutex:&Mutex<T>)->MutexGuard<'_,T>{
- mutex.lock().unwrap_or_else(|poisoned|poisoned.into_inner())
-}
+const STOPPED_BIT:usize=1<<(usize::BITS-1);
+const INFLIGHT_MASK:usize=!STOPPED_BIT;
+#[repr(align(64))]
+struct CachePadded<T>(T);
 pub trait Runnable:Send+Sync+'static{
  /// Returns true if runnable work remains and the scheduling token is held.
  fn run(&self,budget:usize)->bool;
@@ -27,19 +28,23 @@ fn dispose_untrusted<T>(value:T){
 
 struct Shared{
  injector:Injector<Job>,
- stopped:AtomicBool,
- // Admission and shutdown share one short critical section.
- admission:Mutex<()>,
+ // High bit: stopped. Low bits: active enqueue count.
+ // Lock-free admission while preserving a strict shutdown publication barrier.
+ admission:CachePadded<AtomicUsize>,
  // Initialized exactly once before Scheduler::new returns.
  // Hot-path wakeups never contend on an auxiliary threads mutex.
  threads:OnceLock<Vec<Thread>>,
  // One bit per worker between its last ready-queue check and parking.
- idle:Vec<AtomicUsize>,
+ idle:CachePadded<Vec<AtomicUsize>>,
 }
 impl Shared{
+ #[inline]
+ fn is_stopped(&self)->bool{
+  (self.admission.0.load(Ordering::Acquire)&STOPPED_BIT)!=0
+ }
  fn wake_idle(&self){
   let Some(threads)=self.threads.get() else{return};
-  for (group,word) in self.idle.iter().enumerate(){
+  for (group,word) in self.idle.0.iter().enumerate(){
    let mut bits=word.load(Ordering::SeqCst);
    while bits!=0{
     let bit=bits.trailing_zeros() as usize;
@@ -62,18 +67,19 @@ impl SchedulerHandle{
  }
  /// Admission is not a durability guarantee. Shutdown may drop queued work.
  pub fn enqueue(&self,job:Job)->bool{
-  let admission=lock(&self.shared.admission);
-  if self.shared.stopped.load(Ordering::Acquire){
-   // The rejected job may contain a destructor that re-enters
-   // SchedulerHandle. Drop it only AFTER releasing admission.
-   drop(admission);
+  // Reject stopped submissions without incrementing the in-flight counter,
+  // so post-shutdown traffic cannot prolong `shutdown()` waiting.
+  if self.shared.admission.0.fetch_update(Ordering::AcqRel,Ordering::Acquire,|cur|{
+   if (cur&STOPPED_BIT)!=0{None}else{Some(cur+1)}
+  }).is_err(){
    return false;
   }
   self.shared.injector.push(job);
-  drop(admission);
-  self.shared.wake_idle();true
+  self.shared.admission.0.fetch_sub(1,Ordering::Release);
+  self.shared.wake_idle();
+  true
  }
- pub fn is_stopped(&self)->bool{self.shared.stopped.load(Ordering::Acquire)}
+ pub fn is_stopped(&self)->bool{self.shared.is_stopped()}
 }
 pub struct Scheduler{
  handle:SchedulerHandle,
@@ -83,9 +89,10 @@ impl Scheduler{
  pub fn new(worker_count:usize,budget:usize)->Self{
   assert!(worker_count>0&&budget>0);
   let shared=Arc::new(Shared{
-   injector:Injector::new(),stopped:AtomicBool::new(false),
-   admission:Mutex::new(()),
-   threads:OnceLock::new(),idle:(0..worker_count.div_ceil(usize::BITS as usize)).map(|_|AtomicUsize::new(0)).collect(),
+   injector:Injector::new(),
+   admission:CachePadded(AtomicUsize::new(0)),
+   threads:OnceLock::new(),
+   idle:CachePadded((0..worker_count.div_ceil(usize::BITS as usize)).map(|_|AtomicUsize::new(0)).collect()),
   });
   let mut locals=Vec::with_capacity(worker_count);
   let mut stealers=Vec::with_capacity(worker_count);
@@ -107,9 +114,9 @@ impl Scheduler{
  pub fn handle(&self)->SchedulerHandle{self.handle.clone()}
  pub fn shutdown(&mut self){
   // Enqueues cannot be published after this shutdown boundary.
-  {
-   let _admission=lock(&self.handle.shared.admission);
-   self.handle.shared.stopped.store(true,Ordering::Release);
+  self.handle.shared.admission.0.fetch_or(STOPPED_BIT,Ordering::AcqRel);
+  while (self.handle.shared.admission.0.load(Ordering::Acquire)&INFLIGHT_MASK)!=0{
+   thread::yield_now();
   }
   if let Some(threads)=self.handle.shared.threads.get(){
    for handle in threads{handle.unpark();}
@@ -190,10 +197,11 @@ fn worker_loop(
  let mut local_slices=0usize;
  let mut balance_slices=0usize;
  let mut peer=index;
- let idle=&shared.idle[index/usize::BITS as usize];
+ let idle=&shared.idle.0[index/usize::BITS as usize];
  let bit=1usize<<(index%usize::BITS as usize);
- while !shared.stopped.load(Ordering::Acquire){
-  let poll_external=local_slices>=8;if poll_external{local_slices=0;}
+ while !shared.is_stopped(){
+  let poll_external=local_slices>=8||(local_slices>=2&&!shared.injector.is_empty());
+  if poll_external{local_slices=0;}
   let donor=if balance_slices==32&&peers.len()>1{
    balance_slices=0;
    peer=(peer+1)%peers.len();if peer==index{peer=(peer+1)%peers.len();}
@@ -204,8 +212,8 @@ fn worker_loop(
    // A producer may have published work before it saw our idle bit.
    // Recheck after registering. An unpark during this check leaves a token.
    let next=try_steal(index,&local,&peers,&shared,true,None);
-   if next.is_none()&&!shared.stopped.load(Ordering::Acquire){thread::park_timeout(Duration::from_millis(10));}
-   idle.fetch_and(!bit,Ordering::SeqCst);
+   if next.is_none()&&!shared.is_stopped(){thread::park_timeout(Duration::from_millis(10));}
+   if (idle.load(Ordering::Relaxed)&bit)!=0{idle.fetch_and(!bit,Ordering::SeqCst);}
    next
   });
   if let Some(task)=task{
@@ -218,7 +226,7 @@ fn worker_loop(
    // worker and strand unrelated Actors in the ready queue.
    let outcome=catch_unwind(AssertUnwindSafe(||task.run(budget)));
    match outcome{
-    Ok(true) if !shared.stopped.load(Ordering::Acquire)=>{
+    Ok(true) if !shared.is_stopped()=>{
      local.push(task);
     }
     Ok(_)=>{
@@ -240,8 +248,12 @@ fn worker_loop(
 #[cfg(test)]
 mod tests{
  use super::*;
+ use std::sync::{Mutex,MutexGuard};
  use std::sync::atomic::{AtomicUsize,Ordering};
  use std::time::Instant;
+ fn lock<T>(mutex:&Mutex<T>)->MutexGuard<'_,T>{
+  mutex.lock().unwrap_or_else(|poisoned|poisoned.into_inner())
+ }
  #[test]
  fn yielding_local_job_cannot_starve_later_injector_admission(){
   use std::sync::mpsc;

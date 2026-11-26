@@ -201,7 +201,7 @@ fn execute_prepared(mut prepared:Prepared,mut options:Options,mut runtime:Runtim
  if let Some(error)=control(){outcome.error=Some(error);return Ok(Execution{outcome,result_type:prepared.result,checked_only:false});}
  let node=runtime.node.as_ref().map(|config|config.start().map_err(|e|error("node","E_NODE_START",format!("node {} -> {} via discovery {}: {e}",config.name,config.peer,config.discovery)))).transpose()?;
  let node_diagnostics=runtime.service_status_interval.and_then(|_|node.as_ref().zip(runtime.node.as_ref()).map(|(node,config)|crate::node_status::Source::new(node,config,"")));
- let mut vm=Vm::new(1,256).map_err(|e|error("runtime","E_VM",format!("{e:?}")))?;
+ let mut vm=Vm::new(1,4096).map_err(|e|error("runtime","E_VM",format!("{e:?}")))?;
  let shared=(prepared.catalog.is_some()||prepared.service.is_some()).then(||Arc::new(if prepared.service.is_some(){owned_async::SharedBudget::service_control(options.fuel,options.max_output_bytes)}else{owned_async::SharedBudget::new(options.fuel,options.max_output_bytes)}));
  let config=Config{service:prepared.service.clone(),process:runtime.process.clone(),max_actors:if prepared.catalog.is_some(){runtime.max_actors}else{1},frame:owned_async::Options{fuel:options.fuel,deadline:options.deadline,cancel:None,
   max_depth:options.max_depth,max_memory_bytes:options.max_memory_bytes,max_output_bytes:options.max_output_bytes,shared:shared.clone()},..Default::default()};

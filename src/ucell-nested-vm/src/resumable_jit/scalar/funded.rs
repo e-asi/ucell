@@ -17,27 +17,58 @@ struct Region {
     active: Vec<bool>,
     bound: Vec<i64>,
     carries: Vec<Charge>,
+    used_slots: Vec<bool>,
 }
 impl Region {
     fn plan(
         f: &Function,
         plans: &[Option<LoopBlock>],
+        indices: &[Option<usize>],
         register_count: usize,
-        reductions: Option<&[u64]>,
+        reductions: &[u64],
     ) -> Option<Self> {
         // Bound code duplication and the number of native values live at entry.
         if register_count > 64 || f.blocks.iter().map(|b| b.operations.len()).sum::<usize>() > 128 {
             return None;
         }
+        // Compute reverse post-order explicitly rather than assuming MIR block
+        // indices are already topologically ordered.
+        let mut seen = vec![false; f.blocks.len()];
+        let mut order = Vec::with_capacity(f.blocks.len());
+        let mut pending = vec![(0usize, false)];
+        while let Some((i, exiting)) = pending.pop() {
+            if exiting {
+                order.push(i);
+                continue;
+            }
+            if std::mem::replace(&mut seen[i], true) {
+                continue;
+            }
+            pending.push((i, true));
+            match f.blocks[i].exit {
+                Some(Exit::Jump(t)) => pending.push((t.0, false)),
+                Some(Exit::Branch { yes, no, .. }) => {
+                    pending.push((no.0, false));
+                    pending.push((yes.0, false));
+                }
+                _ => {}
+            }
+        }
+        order.reverse();
+        let mut position = vec![usize::MAX; f.blocks.len()];
+        for (pos, &i) in order.iter().enumerate() {
+            position[i] = pos;
+        }
         let eligible = |i: usize| {
-            plans[i]
-                .as_ref()
-                .is_some_and(|p| f.blocks[i].operations.len() - p.phis <= 32)
+            position[i] != usize::MAX
+                && plans[i]
+                    .as_ref()
+                    .is_some_and(|p| f.blocks[i].operations.len() - p.phis <= 32)
         };
         let mut header = vec![false; plans.len()];
-        for (i, block) in f.blocks.iter().enumerate().filter(|(i, _)| eligible(*i)) {
-            for j in targets(block.exit.as_ref().unwrap()) {
-                if j <= i && eligible(j) {
+        for &i in order.iter().filter(|&&i| eligible(i)) {
+            for j in targets(f.blocks[i].exit.as_ref().unwrap()) {
+                if position[j] <= position[i] && eligible(j) {
                     header[j] = true;
                 }
             }
@@ -46,45 +77,59 @@ impl Region {
             return None;
         }
         let mut active = header.clone();
-        for (i, block) in f.blocks.iter().enumerate() {
+        for &i in &order {
             if active[i] {
-                for j in targets(block.exit.as_ref().unwrap()) {
+                for j in targets(f.blocks[i].exit.as_ref().unwrap()) {
                     if eligible(j) {
                         active[j] = true;
                     }
                 }
             }
         }
-        let mut bound = vec![0; plans.len()];
-        for (i, block) in f
-            .blocks
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(i, _)| active[*i])
-        {
-            let phis = plans[i].as_ref().unwrap().phis;
+        // Bound the maximum forward reduction cost from each active block to the
+        // next header. Any funded header has cost >= 1.
+        let mut bound = vec![0i64; plans.len()];
+        for &i in order.iter().rev().filter(|&&i| active[i]) {
+            let block = &f.blocks[i];
             let tail = targets(block.exit.as_ref().unwrap())
                 .filter(|&j| !header[j])
                 .map(|j| bound[j])
                 .max()
                 .unwrap_or(0);
-            bound[i] = (block.operations.len() - phis + 2) as i64 + tail;
+            bound[i] = (reductions[i] as i64) + tail;
         }
-        // All predecessors since a header have smaller indices. Carry their common
-        // pending charge without touching either native counter. Settle the
-        // difference on the incoming edge. At headers and exits settle in full.
+        for i in (0..plans.len()).filter(|&i| header[i]) {
+            if bound[i] <= 0 {
+                return None;
+            }
+        }
+        // All non-backedge predecessors since a header appear earlier in RPO.
+        // Carry their common pending reduction without touching the counter.
+        // Settle the difference on the incoming edge. At headers and exits settle in full.
         let mut carries = vec![None::<Charge>; plans.len()];
-        for (i, block) in f.blocks.iter().enumerate().filter(|(i, _)| active[*i]) {
+        for &i in order.iter().filter(|&&i| active[i]) {
+            let block = &f.blocks[i];
             let cost = BatchCost {
-                reduction: reductions.map(|r| r[i]),
+                reduction: reductions[i],
             };
-            let phis = plans[i].as_ref().unwrap().phis;
-            let total = carries[i]
-                .unwrap_or_default()
-                .add(cost.total(&block.operations[phis..]));
+            let total = carries[i].unwrap_or_default().add(cost.entry());
             for j in targets(block.exit.as_ref().unwrap()).filter(|&j| active[j] && !header[j]) {
                 carries[j] = Some(carries[j].map_or(total, |prior| prior.min(total)));
+            }
+        }
+        let mut used_slots = vec![false; register_count];
+        for (_, block) in f.blocks.iter().enumerate().filter(|(i, _)| active[*i]) {
+            for op in &block.operations {
+                for reg in defined_register_iter(op).chain(operand_iter(op)) {
+                    if let Some(slot) = indices[reg.0] {
+                        used_slots[slot] = true;
+                    }
+                }
+            }
+            if let Some(Exit::Branch { condition, .. }) = block.exit {
+                if let Some(slot) = indices[condition.0] {
+                    used_slots[slot] = true;
+                }
             }
         }
         Some(Self {
@@ -92,6 +137,7 @@ impl Region {
             active,
             bound,
             carries: carries.into_iter().map(Option::unwrap_or_default).collect(),
+            used_slots,
         })
     }
 }
@@ -100,6 +146,7 @@ pub(super) fn emit(
     b: &mut FunctionBuilder,
     batches: &BatchEmitter,
     labels: &[Block],
+    validated: &[Option<Block>],
     prev: Variable,
     current: Variable,
     stable: V,
@@ -115,7 +162,8 @@ pub(super) fn emit(
         active,
         bound,
         carries,
-    }) = Region::plan(f, plans, file.slots.len(), batches.reductions)
+        used_slots,
+    }) = Region::plan(f, plans, file.indices, file.slots.len(), batches.reductions)
     else {
         return Ok(precise);
     };
@@ -133,20 +181,30 @@ pub(super) fn emit(
         })
         .collect();
     let ingress = b.create_block();
+    let slice_fuel = Variable::from_u32(5);
+    b.declare_var(slice_fuel, types::I64);
     for i in (0..plans.len()).filter(|&i| header[i]) {
         precise[i] = b.create_block();
         b.switch_to_block(labels[i]);
         let funded = b.ins().band(stable, bulk);
         let q = b.use_var(met.quantum);
+        let q64 = b.ins().uextend(types::I64, q);
+        let rem = b.use_var(met.fuel);
+        let avail = b.ins().umin(rem, q64);
         let enough = b
             .ins()
-            .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, q, bound[i]);
+            .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, avail, bound[i]);
         let enter = b.ins().band(funded, enough);
         b.ins().brif(enter, ingress, &[], precise[i], &[]);
     }
     b.switch_to_block(ingress);
+    let q = b.use_var(met.quantum);
+    let q64 = b.ins().uextend(types::I64, q);
+    let rem = b.use_var(met.fuel);
+    let granted = b.ins().umin(rem, q64);
+    b.def_var(slice_fuel, granted);
     for (i, &slot) in file.slots.iter().enumerate() {
-        if slot.literal.is_some() {
+        if slot.literal.is_some() || !used_slots[i] {
             continue;
         }
         let v = RegisterFile::variable(i);
@@ -201,51 +259,53 @@ pub(super) fn emit(
         let label = hot[i].unwrap();
         b.switch_to_block(label);
         let phis = b.block_params(label).to_vec();
-        let cancelled = b
-            .ins()
-            .atomic_load(types::I8, MemFlags::trusted(), batches.cancel);
-        let leave = if header[i] {
-            let q = b.use_var(met.quantum);
-            let short = b.ins().icmp_imm(IntCC::UnsignedLessThan, q, bound[i]);
-            b.ins().bor(short, cancelled)
-        } else {
-            cancelled
-        };
-        let run = b.create_block();
         let carried = carries[i];
-        if carried == Charge::default() {
-            b.ins().brif(leave, precise[i], &[], run, &[]);
-        } else {
+        if header[i] {
+            let cancelled = b
+                .ins()
+                .atomic_load(types::I8, MemFlags::trusted(), batches.cancel);
+            let sf = b.use_var(slice_fuel);
+            let short = b.ins().icmp_imm(IntCC::UnsignedLessThan, sf, bound[i]);
+            let leave = b.ins().bor(short, cancelled);
+            let run = b.create_block();
             let interrupted = b.create_block();
+            // Entering a funded loop already proved all register variants are
+            // valid (`stable == 1`), so side-exiting syncs the single counter
+            // and jumps directly to `validated[i]`.
+            let exit_target = validated[i].unwrap();
             b.ins().brif(leave, interrupted, &[], run, &[]);
             b.switch_to_block(interrupted);
             b.set_cold_block(interrupted);
-            carried.debit(b, met);
-            b.ins().jump(precise[i], &[]);
+            carried.debit_single(b, slice_fuel);
+            batch::sync_slice_fuel(b, met, slice_fuel, granted);
+            b.ins().jump(exit_target, &[]);
+            b.switch_to_block(run);
         }
-        b.switch_to_block(run);
         for (op, value) in block.operations.iter().zip(phis) {
             let Op::Phi { dest, .. } = op else {
                 unreachable!()
             };
             file.write(b, *dest, value, &mut Cache::Loop);
         }
-        let total = batches.emit(b, i, Cache::Loop, carried)?;
+        let total = batches.emit(b, i, Cache::Loop, carried, Some((slice_fuel, granted)))?;
         let pred = b.ins().iconst(types::I32, i as i64);
         b.def_var(prev, pred);
         let edge = |b: &mut FunctionBuilder, j: usize| -> Result<_, String> {
             Ok(if let Some(label) = hot[j] {
-                (label, phi_values(b, j, Some(i))?)
+                (label, phi_values(b, j, Some(i))?, true)
             } else {
-                (labels[j], Vec::new())
+                (labels[j], Vec::new(), false)
             })
         };
         match block.exit.as_ref().unwrap() {
             Exit::Jump(to) => {
                 let pos = b.ins().iconst(types::I32, to.0 as i64);
                 b.def_var(current, pos);
-                total.sub(carries[to.0]).debit(b, met);
-                let (label, args) = edge(b, to.0)?;
+                total.sub(carries[to.0]).debit_single(b, slice_fuel);
+                let (label, args, stays_hot) = edge(b, to.0)?;
+                if !stays_hot {
+                    batch::sync_slice_fuel(b, met, slice_fuel, granted);
+                }
                 b.ins().jump(label, &args);
             }
             Exit::Branch { condition, yes, no } => {
@@ -256,21 +316,24 @@ pub(super) fn emit(
                 b.def_var(current, pos);
                 let mut fixups = Vec::new();
                 let mut branch_edge = |b: &mut FunctionBuilder, j| -> Result<_, String> {
-                    let (target, args) = edge(b, j)?;
+                    let (target, args, stays_hot) = edge(b, j)?;
                     let pending = total.sub(carries[j]);
-                    if pending == Charge::default() {
+                    if stays_hot && pending == Charge::default() {
                         return Ok((target, args));
                     }
                     let adjust = b.create_block();
-                    fixups.push((adjust, pending, target, args));
+                    fixups.push((adjust, pending, target, args, stays_hot));
                     Ok((adjust, Vec::new()))
                 };
                 let (y, ya) = branch_edge(b, yes.0)?;
                 let (n, na) = branch_edge(b, no.0)?;
                 b.ins().brif(test, y, &ya, n, &na);
-                for (adjust, pending, target, args) in fixups {
+                for (adjust, pending, target, args, stays_hot) in fixups {
                     b.switch_to_block(adjust);
-                    pending.debit(b, met);
+                    pending.debit_single(b, slice_fuel);
+                    if !stays_hot {
+                        batch::sync_slice_fuel(b, met, slice_fuel, granted);
+                    }
                     b.ins().jump(target, &args);
                 }
             }

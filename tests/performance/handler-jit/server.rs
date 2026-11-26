@@ -130,6 +130,10 @@ fn main() {
     }
     let expected: Arc<Vec<_>> = Arc::new((37..60).map(|s| value(8192, s)).collect());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    // Report the budget the runtime will actually execute. A clamped request
+    // must fail the run instead of mislabelling the samples.
+    #[cfg(guest)]
+    println!("budget,{q},{}", ucell_nested_vm::slice_budget(q));
     println!("{}", listener.local_addr().unwrap().port());
     std::io::stdout().flush().unwrap();
     let (mut stream, _) = listener.accept().unwrap();

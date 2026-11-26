@@ -61,7 +61,7 @@ pub struct Invocation{pub receiver:mpsc::Receiver<Result<WireValue,Fault>>,repor
 impl Invocation{pub fn report(&self)->CallReport{crate::lock(&self.report).clone()}}
 struct Custody{active:crate::shared_resources::Lease,reply:crate::shared_resources::Lease}
 struct Queued{call:VmActorCall,bytes:usize,options:owned_async::Options,report:Arc<Mutex<CallReport>>,resources:Option<Custody>}
-struct Active{call:VmActorCall,frame:owned_async::Frame,revision:u64,original:WireValue,failure:Option<Fault>,report:Arc<Mutex<CallReport>>,resources:Option<Custody>,turn:Option<crate::service_events::Turn>,log_offset:usize}
+struct Active{call:VmActorCall,frame:owned_async::Frame,revision:u64,original:Option<Arc<WireValue>>,failure:Option<Fault>,report:Arc<Mutex<CallReport>>,resources:Option<Custody>,turn:Option<crate::service_events::Turn>,log_offset:usize}
 /// An embedding can poll this owner explicitly, or use scheduled_actor::Service
 /// to arrange scheduler/timer wakeups. Waiting does not re-enter Actor state.
 pub struct Actor{
@@ -190,8 +190,9 @@ impl Actor{
   let admitted=(||{
    if self.closed||self.admission_closed{return Err(Fault::Cancelled);}
    if self.pending()>=self.capacity{return Err(invalid("async Actor mailbox is full"));}
-   let signature=self.plan.contract.handlers.iter().find(|candidate|candidate.id==handler)
+   let signature_idx=self.plan.contract.handlers.iter().position(|candidate|candidate.id==handler)
     .ok_or_else(||invalid("unknown async Handler"))?;
+   let signature=&self.plan.contract.handlers[signature_idx];
    if signature.arguments.len()!=arguments.len(){return Err(invalid("async Handler argument count differs"));}
    let mut bytes=0usize;
    for (value,field) in arguments.iter().zip(&signature.arguments){
@@ -199,13 +200,13 @@ impl Actor{
     bytes=bytes.checked_add(crate::eval::logical_value_bytes(value)?).ok_or_else(||invalid("mailbox size overflow"))?;
    }
    if self.queued_bytes.checked_add(bytes).is_none_or(|total|total>8*1024*1024){return Err(invalid("async mailbox exceeds 8 MiB logical arguments"));}
-   Ok(bytes)
+   Ok((bytes,signature_idx))
   })();
-  let bytes=match admitted{Ok(bytes)=>bytes,Err(fault)=>return Err(Rejected{fault,arguments})};
+  let (bytes,signature_idx)=match admitted{Ok(ok)=>ok,Err(fault)=>return Err(Rejected{fault,arguments})};
   let (sender,receiver)=mpsc::channel();
   let report=Arc::new(Mutex::new(CallReport::default()));
   let resources=self.shared.as_ref().and_then(|registry|Some(Custody{active:registry.lease()?,reply:registry.lease()?}));
-  if let Some(resources)=&resources{let signature=self.plan.contract.handlers.iter().find(|s|s.id==handler).unwrap();for (field,value) in signature.arguments.iter().zip(&arguments){resources.active.add(&field.shape,value);}}
+  if let Some(resources)=&resources{let signature=&self.plan.contract.handlers[signature_idx];for (field,value) in signature.arguments.iter().zip(&arguments){resources.active.add(&field.shape,value);}}
   let reply_resources=resources.as_ref().map(|r|r.reply.clone());
   self.queue.push_back(Queued{call:VmActorCall::new(handler,arguments,sender),bytes,options,report:Arc::clone(&report),resources});
   self.queued_bytes+=bytes;Ok(Invocation{receiver,report,resources:reply_resources})
@@ -216,20 +217,25 @@ impl Actor{
   let result=(||{
    let plan=self.plan.handlers.get(&call.handler_id).cloned().ok_or_else(||invalid("Handler plan missing"))?;
    let (revision,original,image)=self.store.snapshot_release(&self.plan.contract)?;
-   let WireValue::Record(fields)=&original else{return Err(invalid("async state must be a record"));};
+   let WireValue::Record(fields)=original.as_ref() else{return Err(invalid("async state must be a record"));};
    for field in &self.plan.contract.state{
     call.arguments.push(decode_typed(&field.shape,fields.get(&field.id).ok_or_else(||invalid("async state field missing"))?)
      .map_err(|error|invalid(error.0))?);
    }
    let states=call.arguments.len()-arguments;call.arguments.rotate_right(states);
    if let Some(resources)=&resources{for(field,value)in self.plan.contract.state.iter().zip(&call.arguments){resources.active.add(&field.shape,value);}}
-   let frame=owned_async::Frame::with_executable(image,plan,&call.arguments,options);
-   call.arguments.rotate_left(states);call.arguments.truncate(arguments);
-   let frame=frame.map_err(|error|fault(&error))?;
+   let params=std::mem::take(&mut call.arguments);
+   let frame=match owned_async::Frame::with_executable_owned(image,plan,params,options){
+    Ok(frame)=>frame,
+    Err((error,mut restored))=>{
+     if restored.len()==arguments+states{restored.rotate_left(states);restored.truncate(arguments);call.arguments=restored;}
+     return Err(fault(&error));
+    }
+   };
    Ok((frame,revision,original))
   })();
   match result{
-   Ok((mut frame,revision,original))=>{call.arguments=Vec::new();if let Some(resources)=&resources{resources.active.clear();}let turn=self.event_turn(&frame,call.handler_id);if turn.is_some(){frame.trace_terminal();}Ok(Active{call,frame,revision,original,failure:None,report,resources,turn,log_offset:0})}
+   Ok((mut frame,revision,original))=>{if let Some(resources)=&resources{resources.active.clear();}let turn=self.event_turn(&frame,call.handler_id);if turn.is_some(){frame.trace_terminal();}Ok(Active{call,frame,revision,original:Some(original),failure:None,report,resources,turn,log_offset:0})}
    Err(fault)=>{call.arguments.truncate(arguments);Err((call,fault))},
   }
  }
@@ -251,7 +257,7 @@ impl Actor{
    let completed=Completed{reply,state:values};
    let roots=completed.reply.as_ref().zip(signature.output.as_ref());
    if let (Some(resources),Some((value,shape)))=(&active.resources,roots){resources.reply.add(shape,value);}
-   self.store.commit_async(&self.plan.contract,&self.image,handler,active.revision,&active.original,completed)
+   self.store.commit_async(&self.plan.contract,&self.image,handler,active.revision,active.original.take().expect("active original snapshot"),completed)
   });
   if result.is_err(){if let Some(resources)=&active.resources{resources.reply.clear();}}
   if let Err(error)=&result{self.publish_failure(&active,error,if execution_failed{"execute"}else{"commit"});}

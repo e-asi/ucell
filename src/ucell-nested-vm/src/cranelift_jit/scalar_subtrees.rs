@@ -117,6 +117,11 @@ impl Table {
             let Some(entry) = evaluate(f, costs, n, &entries) else {
                 break;
             };
+            // Subtrees exceeding one safepoint slice cannot be paid in a single
+            // fast-path debit, and capping here keeps signed `slice_fuel` comparisons exact.
+            if entry.fuel > super::FUEL_SLICE as u64 {
+                break;
+            }
             entries.push(entry);
         }
         if !entries.iter().any(|e| e.depth >= 3) {
@@ -163,7 +168,7 @@ impl Table {
         let credit = fuel.get(b);
         let funded = b
             .ins()
-            .icmp(IntCC::UnsignedGreaterThanOrEqual, credit, cost);
+            .icmp(IntCC::SignedGreaterThanOrEqual, credit, cost);
         // This tree's previously admitted depth covers both peak memory and
         // peak depth. A new peak must run the normal prologue at each level.
         let floor = b

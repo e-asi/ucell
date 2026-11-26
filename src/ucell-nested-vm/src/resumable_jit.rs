@@ -8,7 +8,12 @@ use ucellc_mir::vector_liveness::VectorPlan;
 
 pub(crate) trait Host {
     fn machine(&mut self) -> &mut Machine;
-    fn before(&mut self, op: Option<&Op>, reduction: Option<crate::jit_fuel::Reduction>) -> Result<(), Fault>;
+    /// Returns true when the host enforces per-site budget yields (e.g. `Machine::poll`).
+    fn check_every_site(&self) -> bool {
+        false
+    }
+    /// Returns the slice work units consumed by this operation.
+    fn before(&mut self, op: Option<&Op>, reduction: Option<crate::jit_fuel::Reduction>) -> Result<u32, Fault>;
     fn after(&mut self) -> Result<(), Fault>;
     fn call(&mut self, name: &str, args: &[Reg], dest: Option<Reg>) -> Result<(), Fault> {
         self.machine().begin_call(name, args, dest)
@@ -53,6 +58,7 @@ const ARITHMETIC: u32 = 5;
 #[repr(C)]
 struct Execution<'a> {
     budget: u32,
+    step_mode: u8,
     left: u64,
     right: u64,
     host: &'a mut dyn Host,
@@ -69,7 +75,8 @@ struct Site {
 }
 extern "C" fn invoke(exec: &mut Execution<'_>, site: &Site) -> u32 {
     boundary(exec, |exec| {
-        exec.host.before(site.operation.as_ref(), site.reduction)?;
+        let spent = exec.host.before(site.operation.as_ref(), site.reduction)?;
+        exec.budget = exec.budget.saturating_sub(spent);
         (site.action)(exec)
     })
 }
@@ -358,13 +365,12 @@ impl Body {
         function: &Function,
         plan: Option<&VectorPlan>,
     ) -> Result<Self, String> {
-        Self::compile(function, plan, false, true)
+        Self::compile(function, plan, false)
     }
     fn compile(
         function: &Function,
         plan: Option<&VectorPlan>,
         actor: bool,
-        guest_function: bool,
     ) -> Result<Self, String> {
         let mut count = 0usize;
         let starts: Vec<_> = function
@@ -384,7 +390,7 @@ impl Body {
         if count == 0 || count > u32::MAX as usize {
             return Err("invalid native resume table size".into());
         }
-        let reductions = (guest_function && crate::jit_fuel::ordinary(function))
+        let reductions = crate::jit_fuel::ordinary(function)
             .then(|| crate::jit_fuel::Schedule::new(function, true).costs);
         let mut sites = Vec::with_capacity(count);
         let mut flows = Vec::with_capacity(count);
@@ -440,20 +446,39 @@ impl Body {
             sites.push(site);
             flows.push(flow);
             if let Some(costs) = &reductions {
-                use crate::jit_fuel::{fixed_instruction, Reduction};
+                use crate::jit_fuel::{fixed_instruction, ExtraCost, Reduction};
                 let (start, phis) = starts[block_id];
                 sites[start].reduction = Some(Reduction {
                     base: costs[block_id],
-                    dynamic: block.operations[..phis].iter().any(|op| !fixed_instruction(function, op)),
+                    extra: if block.operations[..phis].iter().any(|op| !fixed_instruction(function, op)) {
+                        ExtraCost::Operands
+                    } else {
+                        ExtraCost::None
+                    },
                 });
                 for (site, op) in sites[start + 1..].iter_mut().zip(&block.operations[phis..]) {
-                    site.reduction = Some(Reduction { base: 0, dynamic: !fixed_instruction(function, op) });
+                    site.reduction = Some(Reduction {
+                        base: 0,
+                        extra: ExtraCost::for_operation(function, op, actor),
+                    });
                 }
-                sites.last_mut().unwrap().reduction = Some(Reduction { base: 0, dynamic: false });
+                sites.last_mut().unwrap().reduction = Some(Reduction { base: 0, extra: ExtraCost::None });
             }
         }
         let sites = sites.into_boxed_slice();
-        let builder = JITBuilder::with_isa(isa(false)?, cranelift_module::default_libcall_names());
+        let scalar_plan = if actor {
+            reductions
+                .as_deref()
+                .and_then(|costs| scalar::Plan::prepare(function, costs))
+        } else {
+            None
+        };
+        // Share one JITModule (and one executable page finalization) between the
+        // generic resumable body and the optimized scalar loop kernel.
+        let builder = JITBuilder::with_isa(
+            isa(scalar_plan.is_some())?,
+            cranelift_module::default_libcall_names(),
+        );
         let mut code = CodeMemory(Some(JITModule::new(builder)));
         let module = code.0.as_mut().unwrap();
         let ptr = module.target_config().pointer_type();
@@ -481,6 +506,12 @@ impl Body {
         b.switch_to_block(entry);
         let exec = b.block_params(entry)[0];
         let pc = b.block_params(entry)[1];
+        let step_mode = b.ins().load(
+            types::I8,
+            MemFlags::trusted(),
+            exec,
+            std::mem::offset_of!(Execution<'_>, step_mode) as i32,
+        );
         let addr = b.ins().iconst(ptr, invoke as *const () as usize as i64);
         let labels: Vec<_> = (0..count).map(|_| b.create_block()).collect();
         let done = b.create_block();
@@ -496,12 +527,23 @@ impl Body {
         resume.emit(&mut b, pc, invalid);
         for (index, (site, flow)) in sites.iter().zip(&flows).enumerate() {
             b.switch_to_block(labels[index]);
-            let remaining = b.ins().load(types::I32, MemFlags::trusted(), exec, 0);
-            let work = b.create_block();
-            b.ins().brif(remaining, work, &[], yielded, &[]);
-            b.switch_to_block(work);
-            let left = b.ins().iadd_imm(remaining, -1);
-            b.ins().store(MemFlags::trusted(), left, exec, 0);
+            if site.reduction.is_none_or(crate::jit_fuel::Reduction::needs_budget) {
+                let remaining = b.ins().load(types::I32, MemFlags::trusted(), exec, 0);
+                let work = b.create_block();
+                b.ins().brif(remaining, work, &[], yielded, &[]);
+                b.switch_to_block(work);
+            } else {
+                let remaining = b.ins().load(types::I32, MemFlags::trusted(), exec, 0);
+                let exhausted = b.ins().icmp_imm(
+                    cranelift_codegen::ir::condcodes::IntCC::Equal,
+                    remaining,
+                    0,
+                );
+                let stop_here = b.ins().band(step_mode, exhausted);
+                let work = b.create_block();
+                b.ins().brif(stop_here, yielded, &[], work, &[]);
+                b.switch_to_block(work);
+            }
             let site_addr = b.ins().iconst(ptr, site as *const Site as usize as i64);
             let call = b.ins().call_indirect(helper, addr, &[exec, site_addr]);
             let result = b.inst_results(call)[0];
@@ -576,21 +618,42 @@ impl Body {
         module
             .define_function(id, &mut cx)
             .map_err(|e| format!("compile resumable {}: {e}", function.name))?;
+        let scalar_id = if let Some(plan) = &scalar_plan {
+            Some(plan.define(module, function, reductions.as_deref().unwrap())?)
+        } else {
+            None
+        };
         module.finalize_definitions().map_err(|e| e.to_string())?;
         let entry =
             unsafe { std::mem::transmute::<*const u8, Entry>(module.get_finalized_function(id)) };
+        let scalar = match (scalar_plan, scalar_id) {
+            (Some(plan), Some(sid)) => Some(plan.finish(module, sid)),
+            _ => None,
+        };
         Ok(Self {
             ordinary: reductions.is_some(),
-            scalar: if actor {
-                scalar::Kernel::compile(function, reductions.as_deref())?
-            } else {
-                None
-            },
+            scalar,
             _code: code,
             _sites: sites,
             starts,
             entry,
         })
+    }
+    pub(crate) fn yields_at(&self, cursor: crate::Cursor) -> bool {
+        let Some(&(start, phis)) = self.starts.get(cursor.block) else {
+            return true;
+        };
+        let index = if cursor.entered {
+            let Some(op) = cursor.next_op.checked_sub(phis) else {
+                return true;
+            };
+            start + 1 + op
+        } else {
+            start
+        };
+        self._sites
+            .get(index)
+            .is_none_or(|site| site.reduction.is_none_or(crate::jit_fuel::Reduction::needs_budget))
     }
     pub(crate) fn run(&self, host: &mut impl Host, budget: &mut u32) -> Result<Stop, Fault> {
         let cursor = host.machine().cursor;
@@ -619,6 +682,7 @@ impl Body {
         };
         let mut exec = Execution {
             budget: *budget,
+            step_mode: u8::from(host.check_every_site()),
             left: 0,
             right: 0,
             host,
@@ -647,13 +711,10 @@ impl Body {
 #[derive(Default)]
 pub(crate) struct Cache {
     bodies: std::sync::Mutex<HashMap<String, Arc<OnceLock<Result<Arc<Body>, String>>>>>,
-    segments: std::collections::HashSet<String>,
 }
 impl Cache {
-    // Compiler-generated effect/continuation segments keep their request
-    // tariff. Ordinary helpers reachable from them share the native tariff.
-    pub(crate) fn with_segments(names: impl IntoIterator<Item=String>) -> Self {
-        Self { segments: names.into_iter().collect(), ..Self::default() }
+    pub(crate) fn with_segments(_names: impl IntoIterator<Item=String>) -> Self {
+        Self::default()
     }
     pub(crate) fn get(
         &self,
@@ -664,7 +725,7 @@ impl Cache {
             .entry(function.name.clone())
             .or_default()
             .clone();
-        slot.get_or_init(|| Body::compile(function, plan, true, !self.segments.contains(&function.name)).map(Arc::new))
+        slot.get_or_init(|| Body::compile(function, plan, true).map(Arc::new))
             .clone()
             .map_err(Fault::InvalidPlan)
     }
@@ -683,14 +744,17 @@ impl Host for MachineHost<'_> {
     fn machine(&mut self) -> &mut Machine {
         self.machine
     }
-    fn before(&mut self, _op: Option<&Op>, _reduction: Option<crate::jit_fuel::Reduction>) -> Result<(), Fault> {
+    fn check_every_site(&self) -> bool {
+        true
+    }
+    fn before(&mut self, _op: Option<&Op>, _reduction: Option<crate::jit_fuel::Reduction>) -> Result<u32, Fault> {
         if self
             .cancel
             .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
         {
             Err(Fault::Cancelled)
         } else {
-            Ok(())
+            Ok(1)
         }
     }
     fn after(&mut self) -> Result<(), Fault> {

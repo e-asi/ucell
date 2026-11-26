@@ -99,7 +99,7 @@ impl Plan{
   if self.config.runtime.process.requested(){return Err(error("runtime","E_SHUTTING_DOWN","cannot start a resident service after shutdown was requested"));}
   let node=self.config.runtime.node.as_ref().map(|config|config.start().map_err(|e|error("node","E_NODE_START",format!("node {} -> {} via discovery {}: {e}",config.name,config.peer,config.discovery)))).transpose()?;
   let node_diagnostics=self.config.runtime.service_status_interval.and_then(|_|node.as_ref().zip(self.config.runtime.node.as_ref()).map(|(node,config)|crate::node_status::Source::new(node,config,"")));
-  let vm=Vm::new(1,256).map_err(|e|error("runtime","E_VM",format!("{e:?}")))?;
+  let vm=Vm::new(1,4096).map_err(|e|error("runtime","E_VM",format!("{e:?}")))?;
   let config=ServiceConfig{process:self.config.runtime.process.clone(),max_actors:self.config.runtime.max_actors,await_timeout:self.config.request_timeout,
    frame:owned_async::Options{fuel:self.config.options.fuel,max_depth:self.config.options.max_depth,max_memory_bytes:self.config.options.max_memory_bytes,
     max_output_bytes:self.config.options.max_output_bytes,..Default::default()},..Default::default()};
