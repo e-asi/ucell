@@ -1,0 +1,366 @@
+//! 仿 Erlang `lists` 的纯 `.cer` 序列操作模块（100% 走 Cranelift JIT）。
+module std_lists.
+export_all.
+
+/// 反转序列，对应 Erlang `lists:reverse/1`。
+reverse<T>(xs: Vec<T>): Vec<T> ->
+    out = clone(xs),
+    vec_reverse(out),
+    out.
+
+/// 拼接两个序列，对应 Erlang `lists:append/2`。
+append<T>(a: Vec<T>, b: Vec<T>): Vec<T> ->
+    out = clone(a),
+    n = len(b),
+    i: u64 = 0,
+    while i < n begin
+        vec:push(out, clone(b[i]));
+        i += 1;
+    end,
+    out.
+
+/// 展平一层嵌套序列，对应 Erlang `lists:concat/1` / `lists:append/1`。
+concat<T>(xss: Vec<Vec<T>>): Vec<T> ->
+    out: Vec<T> = vec:new(),
+    outer = len(xss),
+    i: u64 = 0,
+    while i < outer begin
+        inner = len(xss[i]);
+        j: u64 = 0;
+        while j < inner begin
+            vec:push(out, clone(xss[i][j]));
+            j += 1;
+        end
+        i += 1;
+    end,
+    out.
+
+/// 判断元素是否存在于序列中，对应 Erlang `lists:member/2`。
+member<T>(elem: T, xs: Vec<T>): bool ->
+    n = len(xs),
+    i: u64 = 0,
+    while i < n begin
+        if xs[i] == elem -> return true; end
+        i += 1;
+    end,
+    false.
+
+/// 按 1 基下标读取元素，越界返回 `None`，对应 Erlang `lists:nth/2`。
+nth<T>(n: u64, xs: Vec<T>): Option<T> ->
+    if n == 0 orelse n > len(xs) -> None;
+       _ -> Some(clone(xs[n - 1]))
+    end.
+
+/// 跳过前 `n` 个元素返回剩余尾部，对应 Erlang `lists:nthtail/2`。
+nthtail<T>(n: u64, xs: Vec<T>): Vec<T> ->
+    out: Vec<T> = vec:new(),
+    total = len(xs),
+    i: u64 = n,
+    while i < total begin
+        vec:push(out, clone(xs[i]));
+        i += 1;
+    end,
+    out.
+
+/// 从 1 基偏移 `start` 开始截取最多 `count` 个元素，对应 Erlang `lists:sublist/3`。
+sublist<T>(xs: Vec<T>, start: u64, count: u64): Vec<T> ->
+    out: Vec<T> = vec:new(),
+    total = len(xs),
+    if start == 0 orelse start > total orelse count == 0 -> return out; end,
+    i: u64 = start - 1,
+    taken: u64 = 0,
+    while i < total andalso taken < count begin
+        vec:push(out, clone(xs[i]));
+        i += 1;
+        taken += 1;
+    end,
+    out.
+
+/// 返回最后一个元素，空序列返回 `None`，对应 Erlang `lists:last/1`。
+last<T>(xs: Vec<T>): Option<T> ->
+    n = len(xs),
+    if n == 0 -> None; _ -> Some(clone(xs[n - 1])) end.
+
+/// 去掉最后一个元素，对应 Erlang `lists:droplast/1`。
+droplast<T>(xs: Vec<T>): Vec<T> ->
+    out: Vec<T> = vec:new(),
+    n = len(xs),
+    if n <= 1 -> return out; end,
+    i: u64 = 0,
+    while i + 1 < n begin
+        vec:push(out, clone(xs[i]));
+        i += 1;
+    end,
+    out.
+
+/// 重复生成 `n` 个相同元素，对应 Erlang `lists:duplicate/2`。
+duplicate<T>(n: u64, elem: T): Vec<T> ->
+    out: Vec<T> = vec:new(),
+    i: u64 = 0,
+    while i < n begin
+        vec:push(out, clone(elem));
+        i += 1;
+    end,
+    out.
+
+/// 生成闭区间 `[from, to]` 的递增整数序列，对应 Erlang `lists:seq/2`。
+seq(from: i64, to: i64): Vec<i64> ->
+    out: Vec<i64> = vec:new(),
+    cur: i64 = from,
+    while cur <= to begin
+        vec:push(out, cur);
+        cur += 1;
+    end,
+    out.
+
+/// 按步长 `incr` 生成整数序列，对应 Erlang `lists:seq/3`。
+seq_step(from: i64, to: i64, incr: i64): Vec<i64> ->
+    out: Vec<i64> = vec:new(),
+    if incr == 0 -> return out; end,
+    cur: i64 = from,
+    if incr > 0 -> begin
+        while cur <= to begin
+            vec:push(out, cur);
+            cur += incr;
+        end
+    end; _ -> begin
+        while cur >= to begin
+            vec:push(out, cur);
+            cur += incr;
+        end
+    end end,
+    out.
+
+/// 对整数序列求和，对应 Erlang `lists:sum/1`。
+sum(xs: Vec<i64>): i64 ->
+    acc: i64 = 0,
+    n = len(xs),
+    i: u64 = 0,
+    while i < n begin
+        acc += xs[i];
+        i += 1;
+    end,
+    acc.
+
+/// 返回序列中的最大值，空序列返回 `None`，对应 Erlang `lists:max/1`。
+max<T>(xs: Vec<T>): Option<T> ->
+    n = len(xs),
+    if n == 0 -> return None; end,
+    best = clone(xs[0]),
+    i: u64 = 1,
+    while i < n begin
+        if xs[i] > best -> begin best = clone(xs[i]); end end
+        i += 1;
+    end,
+    Some(best).
+
+/// 返回序列中的最小值，空序列返回 `None`，对应 Erlang `lists:min/1`。
+min<T>(xs: Vec<T>): Option<T> ->
+    n = len(xs),
+    if n == 0 -> return None; end,
+    best = clone(xs[0]),
+    i: u64 = 1,
+    while i < n begin
+        if xs[i] < best -> begin best = clone(xs[i]); end end
+        i += 1;
+    end,
+    Some(best).
+
+/// 删除首次出现的匹配元素，对应 Erlang `lists:delete/2`。
+delete<T>(elem: T, xs: Vec<T>): Vec<T> ->
+    out: Vec<T> = vec:new(),
+    removed = false,
+    n = len(xs),
+    i: u64 = 0,
+    while i < n begin
+        if (not removed) andalso xs[i] == elem -> begin
+            removed = true;
+        end; _ -> begin
+            vec:push(out, clone(xs[i]));
+        end end
+        i += 1;
+    end,
+    out.
+
+/// 将两个等长序列压缩为二元组序列，对应 Erlang `lists:zip/2`。
+zip<A, B>(a: Vec<A>, b: Vec<B>): Vec<{A, B}> ->
+    out: Vec<{A, B}> = vec:new(),
+    n = if len(a) <= len(b) -> len(a); _ -> len(b) end,
+    i: u64 = 0,
+    while i < n begin
+        vec:push(out, {clone(a[i]), clone(b[i])});
+        i += 1;
+    end,
+    out.
+
+/// 将二元组序列拆分为两个序列，对应 Erlang `lists:unzip/1`。
+unzip<A, B>(pairs: Vec<{A, B}>): {Vec<A>, Vec<B>} ->
+    left: Vec<A> = vec:new(),
+    right: Vec<B> = vec:new(),
+    n = len(pairs),
+    i: u64 = 0,
+    while i < n begin
+        {x, y} = clone(pairs[i]);
+        vec:push(left, x);
+        vec:push(right, y);
+        i += 1;
+    end,
+    {left, right}.
+
+/// 升序排序（稳定插入排序），对应 Erlang `lists:sort/1`。
+sort<T>(xs: Vec<T>): Vec<T> ->
+    out = clone(xs),
+    n = len(out),
+    i: u64 = 1,
+    while i < n begin
+        key = clone(out[i]);
+        j: u64 = i;
+        while j > 0 andalso out[j - 1] > key begin
+            out[j] = clone(out[j - 1]);
+            j -= 1;
+        end
+        out[j] = key;
+        i += 1;
+    end,
+    out.
+
+/// 升序排序并去重，对应 Erlang `lists:usort/1`。
+usort<T>(xs: Vec<T>): Vec<T> ->
+    sorted = sort(xs),
+    out: Vec<T> = vec:new(),
+    n = len(sorted),
+    i: u64 = 0,
+    while i < n begin
+        if i == 0 orelse sorted[i] != sorted[i - 1] -> begin
+            vec:push(out, clone(sorted[i]));
+        end end
+        i += 1;
+    end,
+    out.
+
+/// 保持首次出现顺序去重，对应 Erlang `lists:uniq/1`。
+uniq<T>(xs: Vec<T>): Vec<T> ->
+    out: Vec<T> = vec:new(),
+    n = len(xs),
+    i: u64 = 0,
+    while i < n begin
+        if not member(clone(xs[i]), clone(out)) -> begin
+            vec:push(out, clone(xs[i]));
+        end end
+        i += 1;
+    end,
+    out.
+
+/// 为每个元素附带 1 基序号，对应 Erlang `lists:enumerate/1`。
+enumerate<T>(xs: Vec<T>): Vec<{u64, T}> ->
+    out: Vec<{u64, T}> = vec:new(),
+    n = len(xs),
+    i: u64 = 0,
+    while i < n begin
+        vec:push(out, {i + 1, clone(xs[i])});
+        i += 1;
+    end,
+    out.
+
+/// 在相邻元素之间插入分隔元素 `sep`，对应 Erlang `lists:join/2`。
+join<T>(sep: T, xs: Vec<T>): Vec<T> ->
+    out: Vec<T> = vec:new(),
+    n = len(xs),
+    i: u64 = 0,
+    while i < n begin
+        if i > 0 -> begin vec:push(out, clone(sep)); end end
+        vec:push(out, clone(xs[i]));
+        i += 1;
+    end,
+    out.
+
+/// 在位置 `n` 切分序列为 `{前n个, 剩余}`，对应 Erlang `lists:split/2`。
+split<T>(n: u64, xs: Vec<T>): {Vec<T>, Vec<T>} ->
+    left: Vec<T> = vec:new(),
+    right: Vec<T> = vec:new(),
+    total = len(xs),
+    i: u64 = 0,
+    while i < total begin
+        if i < n -> begin vec:push(left, clone(xs[i])); end;
+           _ -> begin vec:push(right, clone(xs[i])); end
+        end
+        i += 1;
+    end,
+    {left, right}.
+
+/// 判断 `pref` 是否为 `xs` 的前缀，对应 Erlang `lists:prefix/2`。
+prefix<T>(pref: Vec<T>, xs: Vec<T>): bool ->
+    np = len(pref),
+    if np > len(xs) -> return false; end,
+    i: u64 = 0,
+    while i < np begin
+        if pref[i] != xs[i] -> return false; end
+        i += 1;
+    end,
+    true.
+
+/// 判断 `suff` 是否为 `xs` 的后缀，对应 Erlang `lists:suffix/2`。
+suffix<T>(suff: Vec<T>, xs: Vec<T>): bool ->
+    ns = len(suff),
+    nx = len(xs),
+    if ns > nx -> return false; end,
+    off = nx - ns,
+    i: u64 = 0,
+    while i < ns begin
+        if suff[i] != xs[off + i] -> return false; end
+        i += 1;
+    end,
+    true.
+
+/// 按键查找二元组列表中首个匹配条目，对应 Erlang `lists:keyfind/3`（键在第 1 位）。
+keyfind<K, V>(key: K, list: Vec<{K, V}>): Option<{K, V}> ->
+    n = len(list),
+    i: u64 = 0,
+    while i < n begin
+        {k, v} = clone(list[i]);
+        if k == key -> return Some({k, v}); end
+        i += 1;
+    end,
+    None.
+
+/// 判断按键是否存在于二元组列表中，对应 Erlang `lists:keymember/3`。
+keymember<K, V>(key: K, list: Vec<{K, V}>): bool ->
+    case keyfind(key, list) of
+        Some(_) -> true;
+        None -> false
+    end.
+
+/// 删除二元组列表中首个匹配键的条目，对应 Erlang `lists:keydelete/3`。
+keydelete<K, V>(key: K, list: Vec<{K, V}>): Vec<{K, V}> ->
+    out: Vec<{K, V}> = vec:new(),
+    removed = false,
+    n = len(list),
+    i: u64 = 0,
+    while i < n begin
+        {k, v} = clone(list[i]);
+        if (not removed) andalso k == key -> begin
+            removed = true;
+        end; _ -> begin
+            vec:push(out, {k, v});
+        end end
+        i += 1;
+    end,
+    out.
+
+/// 替换二元组列表中首个匹配键的条目，对应 Erlang `lists:keyreplace/4`。
+keyreplace<K, V>(key: K, list: Vec<{K, V}>, replacement: {K, V}): Vec<{K, V}> ->
+    out: Vec<{K, V}> = vec:new(),
+    replaced = false,
+    n = len(list),
+    i: u64 = 0,
+    while i < n begin
+        {k, v} = clone(list[i]);
+        if (not replaced) andalso k == key -> begin
+            vec:push(out, clone(replacement));
+            replaced = true;
+        end; _ -> begin
+            vec:push(out, {k, v});
+        end end
+        i += 1;
+    end,
+    out.

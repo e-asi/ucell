@@ -2,12 +2,174 @@
 use super::{codecs, decode_entry_value, encode_entry_value, JitContext, ShapeLayout,
     ValueShape, FAULT_CODEC, FAULT_HOST_CALL, FAULT_INVALID_VALUE, FAULT_MEMORY};
 use crate::{Fault, nif::{self, Argument}};
+use std::collections::HashMap;
 use std::{ops::Range, sync::Arc};
+use ucellc_mir::const_table::{ConstTable, FastBuildHasher, Storage as ConstStorage};
 use ucellc_mir::{heap_codec, nested::{Function, Reg}};
+
+/// Pre-encoded flat word-slot table for Copy-typed constant lookup tables.
+/// Eliminates per-call `Value::clone()`, validation, and `Vec` allocation.
+enum FlatKeys {
+    Dense { min: i64, indices: Vec<u32> },
+    SparseInt(HashMap<i64, u32, FastBuildHasher>),
+}
+
+struct FlatConstTable {
+    signed_key: bool,
+    width: usize,
+    slots: Vec<u64>,
+    keys: FlatKeys,
+    default_offset: Option<u32>,
+}
+
+impl FlatConstTable {
+    fn encode_copy_value(shape: &ValueShape, value: &super::Value, out: &mut Vec<u64>) -> Option<()> {
+        match (shape, value) {
+            (ValueShape::I64, super::Value::I64(n)) => out.push(*n as u64),
+            (ValueShape::U64, super::Value::U64(n)) => out.push(*n),
+            (ValueShape::Narrow(k), super::Value::I64(n)) if k.signed() => out.push(*n as u64),
+            (ValueShape::Narrow(_), super::Value::U64(n)) => out.push(*n),
+            (ValueShape::Bool, super::Value::Bool(b)) => out.push(u64::from(*b)),
+            (ValueShape::Char, super::Value::Char(c)) => out.push(u64::from(*c)),
+            (ValueShape::Float(super::FloatKind::F32), super::Value::Float(ucellc_mir::sum_layout::FloatValue::F32(bits))) => {
+                out.push(u64::from(*bits));
+            }
+            (ValueShape::Float(super::FloatKind::F64), super::Value::Float(ucellc_mir::sum_layout::FloatValue::F64(bits))) => {
+                out.push(*bits);
+            }
+            (ValueShape::Struct { fields, .. }, super::Value::Record(values)) if fields.len() == values.len() => {
+                for ((_, fshape), fval) in fields.iter().zip(values) {
+                    Self::encode_copy_value(fshape, fval, out)?;
+                }
+            }
+            (ValueShape::Option(inner), super::Value::None) => {
+                let inner_w = ShapeLayout::of(inner)?.slots.len();
+                out.push(0);
+                out.resize(out.len() + inner_w, 0);
+            }
+            (ValueShape::Option(inner), super::Value::Some(payload)) => {
+                out.push(1);
+                Self::encode_copy_value(inner, payload, out)?;
+            }
+            (ValueShape::Result(ok, err), super::Value::Ok(payload)) => {
+                let total = ShapeLayout::of(shape)?.slots.len();
+                let start = out.len();
+                out.push(0);
+                Self::encode_copy_value(ok, payload, out)?;
+                let _ = err;
+                if out.len() < start + total {
+                    out.resize(start + total, 0);
+                }
+            }
+            (ValueShape::Result(ok, err), super::Value::Err(payload)) => {
+                let total = ShapeLayout::of(shape)?.slots.len();
+                let start = out.len();
+                out.push(1);
+                Self::encode_copy_value(err, payload, out)?;
+                let _ = ok;
+                if out.len() < start + total {
+                    out.resize(start + total, 0);
+                }
+            }
+            (ValueShape::Enum { variants, .. }, super::Value::Variant { tag, payload }) => {
+                let total = ShapeLayout::of(shape)?.slots.len();
+                let start = out.len();
+                out.push(u64::from(*tag));
+                if let Some(p) = payload {
+                    let pshape = variants.get(*tag as usize)?.1.as_ref()?;
+                    Self::encode_copy_value(pshape, p, out)?;
+                }
+                if out.len() < start + total {
+                    out.resize(start + total, 0);
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn try_from(table: &ConstTable) -> Option<Self> {
+        if !table.result_shape.is_copy_value() {
+            return None;
+        }
+        let signed_key = match &table.key_shape {
+            ValueShape::I64 => true,
+            ValueShape::U64 => false,
+            ValueShape::Narrow(k) => k.signed(),
+            _ => return None,
+        };
+        let width = ShapeLayout::of(&table.result_shape)?.slots.len();
+        let mut slots = Vec::new();
+        let default_offset = match &table.default {
+            Some(val) => {
+                let off = u32::try_from(slots.len()).ok()?;
+                Self::encode_copy_value(&table.result_shape, val, &mut slots)?;
+                Some(off)
+            }
+            None => None,
+        };
+        let keys = match &table.storage {
+            ConstStorage::Dense { min, entries } => {
+                let min64 = i64::try_from(*min).ok()?;
+                let mut indices = vec![u32::MAX; entries.len()];
+                for (i, item) in entries.iter().enumerate() {
+                    if let Some(val) = item {
+                        let off = u32::try_from(slots.len()).ok()?;
+                        Self::encode_copy_value(&table.result_shape, val, &mut slots)?;
+                        indices[i] = off;
+                    }
+                }
+                FlatKeys::Dense { min: min64, indices }
+            }
+            ConstStorage::SparseInt(map) => {
+                let mut flat_map = HashMap::with_capacity_and_hasher(map.len(), FastBuildHasher::default());
+                for (&k, val) in map {
+                    let k64 = if signed_key {
+                        i64::try_from(k).ok()?
+                    } else {
+                        u64::try_from(k).ok()? as i64
+                    };
+                    let off = u32::try_from(slots.len()).ok()?;
+                    Self::encode_copy_value(&table.result_shape, val, &mut slots)?;
+                    flat_map.insert(k64, off);
+                }
+                FlatKeys::SparseInt(flat_map)
+            }
+            ConstStorage::Atoms(_) => return None,
+        };
+        Some(Self { signed_key, width, slots, keys, default_offset })
+    }
+
+    #[inline(always)]
+    fn lookup(&self, raw_word: u64) -> Option<&[u64]> {
+        let key = raw_word as i64;
+        let off = match &self.keys {
+            FlatKeys::Dense { min, indices } => {
+                let idx = if self.signed_key {
+                    key.checked_sub(*min)
+                } else {
+                    raw_word.checked_sub(*min as u64).map(|d| d as i64)
+                };
+                match idx {
+                    Some(i) if i >= 0 => {
+                        let slot = indices.get(i as usize).copied().unwrap_or(u32::MAX);
+                        if slot != u32::MAX { Some(slot) } else { self.default_offset }
+                    }
+                    _ => self.default_offset,
+                }
+            }
+            FlatKeys::SparseInt(map) => map.get(&key).copied().or(self.default_offset),
+        }?;
+        let start = off as usize;
+        Some(&self.slots[start..start + self.width])
+    }
+}
 
 enum Target {
     Nif { module: String, function: String },
     Pattern(Arc<heap_codec::Prepared>),
+    ConstTable(Arc<ConstTable>),
+    FlatConstTable(FlatConstTable),
 }
 
 pub(super) struct Call {
@@ -21,6 +183,7 @@ pub(super) type Calls = Vec<Call>;
 
 pub(super) fn recognizes(name: &str) -> bool {
     crate::nif::parse_nif_callee(name).is_some()
+        || ucellc_mir::const_table::is_const_table(name)
         || (heap_codec::is_builtin(name) && super::heap_cells::classify_heap_intrinsic(name).is_none())
 }
 
@@ -28,6 +191,12 @@ pub(super) fn intern(calls: &mut Calls, name: &str, function: &Function,
     args: &[Reg], dest: Option<Reg>) -> Result<u32, String> {
     let target = if let Some((module, function)) = crate::nif::parse_nif_callee(name) {
         Target::Nif { module: module.to_owned(), function: function.to_owned() }
+    } else if let Some(table) = ucellc_mir::const_table::get(name) {
+        if let Some(flat) = FlatConstTable::try_from(&table) {
+            Target::FlatConstTable(flat)
+        } else {
+            Target::ConstTable(table)
+        }
     } else {
         Target::Pattern(heap_codec::prepared(name)?)
     };
@@ -83,6 +252,26 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
                 _ => invalid,
             })?
         }
+        Target::ConstTable(table) => {
+            let (shape, range) = call.arguments.first().ok_or(invalid)?;
+            let word = *ctx.arg_slots.get(range.clone()).and_then(|s| s.first()).ok_or(invalid)?;
+            let found = match shape {
+                ValueShape::I64 => table.lookup_i128(i128::from(word as i64)),
+                ValueShape::U64 => table.lookup_i128(i128::from(word)),
+                ValueShape::Narrow(kind) if kind.signed() => table.lookup_i128(i128::from(word as i64)),
+                ValueShape::Narrow(_) => table.lookup_i128(i128::from(word)),
+                ValueShape::Atom => {
+                    let atom = super::lookup_atom(word).ok_or(invalid)?;
+                    table.lookup_atom(&atom)
+                }
+                _ => return Err(invalid),
+            };
+            let Some(val) = found else {
+                return Err(super::FAULT_TRAP as u8);
+            };
+            Some(val.clone())
+        }
+        Target::FlatConstTable(_) => unreachable!("handled in invoke fast path"),
         Target::Pattern(op) => {
             let mut args = Vec::with_capacity(call.arguments.len());
             for (shape, range) in &call.arguments {
@@ -129,5 +318,21 @@ pub(super) extern "C" fn invoke(raw: *mut JitContext, index: u32) -> u8 {
     // The executing CompiledProgram pins the immutable call signatures.
     let calls = unsafe { &*ctx.host_calls };
     let Some(call) = calls.get(index as usize) else { return FAULT_INVALID_VALUE as u8 };
+    // Zero-allocation fast path for pre-encoded Copy ConstTable lookups.
+    if let Target::FlatConstTable(ref flat) = call.target {
+        ctx.slice_fuel -= 1;
+        if ctx.slice_fuel <= 0 {
+            let control = super::jit_safepoint(ctx);
+            if control != 0 {
+                return control;
+            }
+        }
+        let word = ctx.arg_slots[0];
+        let Some(src) = flat.lookup(word) else {
+            return super::FAULT_TRAP as u8;
+        };
+        ctx.ret_slots[..flat.width].copy_from_slice(src);
+        return 0;
+    }
     execute(ctx, call).err().unwrap_or(0)
 }

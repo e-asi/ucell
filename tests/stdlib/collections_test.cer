@@ -1,0 +1,70 @@
+//! Erlang 集合类标准库单元测试：lists / maps / proplists / sets / ordsets / queue。
+
+test_lists(): bool ->
+    seq = lists:seq(1, 5),
+    rev = lists:reverse(clone(seq)),
+    {l, r} = lists:split(2, vec_from([10, 20, 30, 40])),
+    lists:sum(clone(seq)) == 15
+        andalso (lists:nth(1, clone(rev)) ?? 0) == 5
+        andalso len(lists:usort(vec_from([3, 1, 2, 1, 3]))) == 3
+        andalso lists:member(4, seq)
+        andalso len(l) == 2 andalso len(r) == 2
+        andalso lists:prefix(vec_from([10, 20]), vec_from([10, 20, 30]))
+        andalso lists:suffix(vec_from([20, 30]), vec_from([10, 20, 30])).
+
+test_lists_key_ops(): bool ->
+    kvs: Vec<{String, i64}> = vec:new(),
+    vec:push(kvs, {"a", 1}),
+    vec:push(kvs, {"b", 2}),
+    kvs2 = lists:keyreplace("b", clone(kvs), {"b", 99}),
+    kvs3 = lists:keydelete("a", clone(kvs2)),
+    found_val = case lists:keyfind("b", clone(kvs2)) of Some({_, v}) -> v; None -> 0 end,
+    lists:keymember("b", kvs2) andalso found_val == 99 andalso len(kvs3) == 1.
+
+test_maps(): bool ->
+    m0: Map<String, i64> = maps:new(),
+    m1 = maps:put("a", 1, m0),
+    m2 = maps:put("b", 2, m1),
+    m3 = maps:remove("a", clone(m2)),
+    maps:size(clone(m2)) == 2
+        andalso maps:get("b", clone(m2), 0) == 2
+        andalso maps:get("z", clone(m2), 99) == 99
+        andalso len(maps:keys(m2)) == 2
+        andalso maps:size(m3) == 1.
+
+test_proplists(): bool ->
+    pl: Vec<{String, i64}> = vec:new(),
+    vec:push(pl, {"port", 8080}),
+    vec:push(pl, {"port", 9090}),
+    vec:push(pl, {"tls", 1}),
+    proplists:get_value("port", clone(pl), 0) == 8080
+        andalso len(proplists:get_all_values("port", clone(pl))) == 2
+        andalso proplists:is_defined("tls", clone(pl))
+        andalso len(proplists:delete("port", pl)) == 1.
+
+test_sets(): bool ->
+    s1 = sets:from_list(vec_from([1, 2, 3])),
+    s2 = sets:from_list(vec_from([3, 4])),
+    sets:size(sets:union(clone(s1), clone(s2))) == 4
+        andalso sets:size(sets:intersection(clone(s1), clone(s2))) == 1
+        andalso sets:size(sets:subtract(clone(s1), clone(s2))) == 2
+        andalso (not sets:is_disjoint(s1, s2)).
+
+test_ordsets(): bool ->
+    o1 = ordsets:from_list(vec_from([5, 1, 3, 1])),
+    o2 = ordsets:from_list(vec_from([3, 4, 5])),
+    ordsets:size(clone(o1)) == 3
+        andalso ordsets:is_element(3, clone(o1))
+        andalso ordsets:size(ordsets:intersection(clone(o1), clone(o2))) == 2
+        andalso ordsets:size(ordsets:subtract(o1, o2)) == 1.
+
+test_queue_erlang_api(): bool ->
+    q0: queue::Queue<i64> = queue:new(),
+    q1 = queue:in_back(2, queue:in_back(1, q0)),
+    q2 = queue:in_r(0, q1),
+    {head_v, q3} = queue:out(q2),
+    {tail_v, q4} = queue:out_r(q3),
+    (head_v ?? -1) == 0
+        andalso (tail_v ?? -1) == 2
+        andalso (queue:peek(clone(q4)) ?? -1) == 1
+        andalso queue:member(1, q4).

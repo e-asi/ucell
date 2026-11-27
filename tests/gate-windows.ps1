@@ -31,6 +31,9 @@ try {
     Step 'cargo clippy -D warnings' {
         cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
     }
+    Step 'ucell stdlib .cer unit tests' {
+        cargo run -q --bin ucell -- test tests/stdlib
+    }
     Step 'dynamic language and Actor execution' { ./tests/integration/dynamic-checks-windows.ps1 }
     if (-not $SkipNative) {
         Step 'actor-counter demo' { cargo run -q -p actor-counter }

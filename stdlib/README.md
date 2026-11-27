@@ -44,6 +44,23 @@
 | `std_supervisor`（`std.supervisor`） | `Strategy` / `Restart` / `SupFlags` / `ChildSpec` | OTP 监督树策略与子规格：`strategy_name`、`restart_name`、`flags`、`default_flags`、`window_ms`、`child_spec`、`permanent_child`、`transient_child`、`temporary_child` |
 | `std_application`（`std.application`） | `StartType` / `AppStatus` / `AppSpec` | OTP 应用生命周期与环境变量：`spec`、`with_env`、`get_env`、`is_shutdown_requested`、`request_shutdown`、`wait_shutdown`、`args` |
 | `std_distributed`（`std.distributed`） | `ClusterSnapshot` | 分布式节点集群观测：`self_node`、`peers`、`peer_count`、`is_connected`、`snapshot` |
+| `std_lists`（`lists`） | 纯 `.cer` 序列 | `reverse`、`append`、`concat`、`member`、`nth`、`nthtail`、`sublist`、`last`、`droplast`、`duplicate`、`seq`、`seq_step`、`sum`、`max`、`min`、`delete`、`zip`、`unzip`、`sort`、`usort`、`uniq`、`enumerate`、`join` |
+| `std_maps`（`maps`） | 纯 `.cer` 映射 | `new`、`size`、`is_key`、`find`、`get`、`put`、`remove`、`take`、`keys`、`values`、`to_list`、`from_list`、`merge`、`with`、`without` |
+| `std_proplists`（`proplists`） | 纯 `.cer` 属性列表 | `get_value`、`lookup`、`lookup_all`、`get_all_values`、`get_keys`、`is_defined`、`delete` |
+| `std_sets`（`sets`） | 纯 `.cer` 集合 | `new`、`is_empty`、`size`、`is_element`、`add_element`、`del_element`、`to_list`、`from_list`、`union`、`intersection`、`subtract`、`is_subset`、`is_disjoint` |
+| `std_ordsets`（`ordsets`） | 纯 `.cer` 有序集合 | `new`、`is_empty`、`size`、`is_element`、`add_element`、`del_element`、`from_list`、`to_list`、`union`、`intersection`、`subtract`、`is_subset`、`is_disjoint` |
+| `std_filename`（`filename`） | 纯 `.cer` 路径处理 | `join`、`join_list`、`basename`、`dirname`、`extension`、`rootname`、`split`、`pathtype` |
+| `std_calendar`（`calendar`） | 纯 `.cer` 历法换算 | `is_leap_year`、`last_day_of_the_month`、`valid_date`、`date_to_gregorian_days`、`gregorian_days_to_date`、`day_of_the_week`、`time_to_seconds`、`seconds_to_time`、`datetime_to_gregorian_seconds`、`gregorian_seconds_to_datetime`、`unix_seconds_to_datetime`、`datetime_to_unix_seconds` |
+| `std_uri_string`（`uri_string`） | 纯 `.cer` URI | `percent_encode`、`percent_decode`、`parse`、`recompose`、`compose_query`、`dissect_query` |
+| `std_zlib`（`zlib`） | 原生压缩与校验 | `compress`、`uncompress`、`gzip`、`gunzip`、`zip`、`unzip`、`crc32`、`adler32` |
+| `std_zip`（`zip`） | 原生 ZIP 归档 | `create`、`zip`、`extract`、`unzip`、`list_dir`、`table`、`entry_names`、`contains`、`extract_file`、`extract_text` |
+| `std_base64`（`base64`） | 原生 Base64 | `encode`、`encode_to_string`、`decode`、`decode_to_string`、`encode_url`、`decode_url` |
+| `std_crypto`（`crypto`） | 原生哈希、HMAC、AEAD 与 PBKDF2 | `hash`、`mac`、`hmac`、`hash_equals`、`sha256`、`sha384`、`sha512`、`hmac_sha256`、`crypto_one_time_aead_encrypt`/`decrypt`、`aes_128_gcm_*`、`aes_256_gcm_*`、`chacha20_poly1305_*`、`pbkdf2_hmac` |
+| `std_re`（`re`） | 原生线性时间正则 | `run`、`is_match`、`find_all`、`replace`、`replace_all`、`split` |
+| `std_timer`（`timer`） | 异步定时与时间工具 | `sleep`、`seconds`、`minutes`、`hours`、`hms`、`monotonic_ms`、`monotonic_us`、`unix_ms`、`elapsed_ms`、`elapsed_us`、`deadline_ms`、`remaining_ms`、`is_expired` |
+| `std_rand`（`rand`） | 纯 `.cer` 高速伪随机 | `seed`、`next_u64`、`uniform_n`、`uniform_range`、`chance`、`shuffle`、`pick` |
+| `std_logger`（`logger`） | 纯 `.cer` 分级结构化日志 | `level_*`、`level_name`、`should_log`、`format`、`format_kv`、`log`、`debug`、`info`、`warning`、`error` |
+| `std_pg`（`pg`） | 纯 `.cer` 命名分组 | `new`、`join`、`leave`、`get_members`、`which_groups`、`member_count`、`has_member` |
 
 ## 网络
 

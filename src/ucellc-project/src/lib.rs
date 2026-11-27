@@ -27,44 +27,120 @@ pub mod shell;
 use list_patterns::MODULE as LIST_MODULE;
 const LIST_TAIL_HELPER: &str = "read_pattern_tail";
 
-fn standard_module(name: &str) -> Option<&'static str> {
+fn canonical_standard_name(name: &str) -> Option<&'static str> {
     Some(match name {
-        "std.atomic" | "std_atomic" => include_str!("../../../stdlib/std/atomic.cer"),
-        "std.mutex" | "std_mutex" => include_str!("../../../stdlib/std/mutex.cer"),
-        "std.table" | "std_table" => include_str!("../../../stdlib/std/table.cer"),
-        "std.application" | "std_application" => include_str!("../../../stdlib/std/application.cer"),
-        "std.bigint" | "std_bigint" => include_str!("../../../stdlib/std/bigint.cer"),
-        "std.binary" | "std_binary" => include_str!("../../../stdlib/std/binary.cer"),
-        "std.config" | "std_config" => include_str!("../../../stdlib/std/config.cer"),
-        "std.decimal" | "std_decimal" => include_str!("../../../stdlib/std/decimal.cer"),
-        "std.distributed" | "std_distributed" => include_str!("../../../stdlib/std/distributed.cer"),
-        "std.dns" | "std_dns" => include_str!("../../../stdlib/std/dns.cer"),
-        "std.fs" | "std_fs" => include_str!("../../../stdlib/std/fs.cer"),
-        "std.gen_server" | "std_gen_server" => include_str!("../../../stdlib/std/gen_server.cer"),
-        "std.hex" | "std_hex" => include_str!("../../../stdlib/std/hex.cer"),
-        "std.http" | "std_http" => include_str!("../../../stdlib/std/http.cer"),
-        "std.http2" | "std_http2" => include_str!("../../../stdlib/std/http2.cer"),
-        "std.http3" | "std_http3" => include_str!("../../../stdlib/std/http3.cer"),
-        "std.ws" | "std_ws" => include_str!("../../../stdlib/std/ws.cer"),
-        "std.http1" | "std_http1" => include_str!("../../../stdlib/std/http1.cer"),
-        "std.io" | "std_io" => include_str!("../../../stdlib/std/io.cer"),
-        "std.json" | "std_json" => include_str!("../../../stdlib/std/json.cer"),
-        LIST_MODULE | "std_list" => include_str!("../../../stdlib/std/list.cer"),
-        "std.math" | "std_math" => include_str!("../../../stdlib/std/math.cer"),
-        "std.option" | "std_option" => include_str!("../../../stdlib/std/option.cer"),
-        "std.queue" | "std_queue" => include_str!("../../../stdlib/std/queue.cer"),
-        "std.result" | "std_result" => include_str!("../../../stdlib/std/result.cer"),
-        "std.set" | "std_set" => include_str!("../../../stdlib/std/set.cer"),
-        "std.stack" | "std_stack" => include_str!("../../../stdlib/std/stack.cer"),
-        "std.string" | "std_string" => include_str!("../../../stdlib/std/string.cer"),
-        "std.supervisor" | "std_supervisor" => include_str!("../../../stdlib/std/supervisor.cer"),
-        "std.tcp" | "std_tcp" => include_str!("../../../stdlib/std/tcp.cer"),
-        "std.term" | "std_term" => include_str!("../../../stdlib/std/term.cer"),
-        "std.test" | "std_test" => include_str!("../../../stdlib/std/test.cer"),
-        "std.time" | "std_time" => include_str!("../../../stdlib/std/time.cer"),
-        "std.debug" | "std_debug" => include_str!("../../../stdlib/std/debug.cer"),
-        "std.tls" | "std_tls" => include_str!("../../../stdlib/std/tls.cer"),
-        "std.tree" | "std_tree" => include_str!("../../../stdlib/std/tree.cer"),
+        "std.atomic" | "std_atomic" => "std.atomic",
+        "std.mutex" | "std_mutex" => "std.mutex",
+        "std.table" | "std_table" => "std.table",
+        "std.application" | "std_application" => "std.application",
+        "std.bigint" | "std_bigint" => "std.bigint",
+        "std.binary" | "std_binary" | "binary" => "std.binary",
+        "std.base64" | "std_base64" | "base64" => "std.base64",
+        "std.calendar" | "std_calendar" | "calendar" => "std.calendar",
+        "std.config" | "std_config" => "std.config",
+        "std.crypto" | "std_crypto" | "crypto" => "std.crypto",
+        "std.decimal" | "std_decimal" => "std.decimal",
+        "std.distributed" | "std_distributed" => "std.distributed",
+        "std.dns" | "std_dns" => "std.dns",
+        "std.filename" | "std_filename" | "filename" => "std.filename",
+        "std.fs" | "std_fs" => "std.fs",
+        "std.gen_server" | "std_gen_server" => "std.gen_server",
+        "std.hex" | "std_hex" => "std.hex",
+        "std.http" | "std_http" => "std.http",
+        "std.http2" | "std_http2" => "std.http2",
+        "std.http3" | "std_http3" => "std.http3",
+        "std.ws" | "std_ws" => "std.ws",
+        "std.http1" | "std_http1" => "std.http1",
+        "std.io" | "std_io" => "std.io",
+        "std.json" | "std_json" | "json" => "std.json",
+        LIST_MODULE | "std_list" => LIST_MODULE,
+        "std.lists" | "std_lists" | "lists" => "std.lists",
+        "std.logger" | "std_logger" | "logger" => "std.logger",
+        "std.maps" | "std_maps" | "maps" => "std.maps",
+        "std.math" | "std_math" => "std.math",
+        "std.option" | "std_option" => "std.option",
+        "std.ordsets" | "std_ordsets" | "ordsets" => "std.ordsets",
+        "std.pg" | "std_pg" | "pg" => "std.pg",
+        "std.proplists" | "std_proplists" | "proplists" => "std.proplists",
+        "std.queue" | "std_queue" | "queue" => "std.queue",
+        "std.rand" | "std_rand" | "rand" => "std.rand",
+        "std.re" | "std_re" | "re" => "std.re",
+        "std.result" | "std_result" => "std.result",
+        "std.set" | "std_set" => "std.set",
+        "std.sets" | "std_sets" | "sets" => "std.sets",
+        "std.stack" | "std_stack" => "std.stack",
+        "std.string" | "std_string" => "std.string",
+        "std.supervisor" | "std_supervisor" => "std.supervisor",
+        "std.tcp" | "std_tcp" => "std.tcp",
+        "std.term" | "std_term" => "std.term",
+        "std.test" | "std_test" => "std.test",
+        "std.time" | "std_time" => "std.time",
+        "std.timer" | "std_timer" | "timer" => "std.timer",
+        "std.debug" | "std_debug" => "std.debug",
+        "std.tls" | "std_tls" => "std.tls",
+        "std.tree" | "std_tree" => "std.tree",
+        "std.uri_string" | "std_uri_string" | "uri_string" => "std.uri_string",
+        "std.zip" | "std_zip" | "zip" => "std.zip",
+        "std.zlib" | "std_zlib" | "zlib" => "std.zlib",
+        _ => return None,
+    })
+}
+
+fn standard_module(name: &str) -> Option<&'static str> {
+    Some(match canonical_standard_name(name)? {
+        "std.atomic" => include_str!("../../../stdlib/std/atomic.cer"),
+        "std.mutex" => include_str!("../../../stdlib/std/mutex.cer"),
+        "std.table" => include_str!("../../../stdlib/std/table.cer"),
+        "std.application" => include_str!("../../../stdlib/std/application.cer"),
+        "std.bigint" => include_str!("../../../stdlib/std/bigint.cer"),
+        "std.binary" => include_str!("../../../stdlib/std/binary.cer"),
+        "std.base64" => include_str!("../../../stdlib/std/base64.cer"),
+        "std.calendar" => include_str!("../../../stdlib/std/calendar.cer"),
+        "std.config" => include_str!("../../../stdlib/std/config.cer"),
+        "std.crypto" => include_str!("../../../stdlib/std/crypto.cer"),
+        "std.decimal" => include_str!("../../../stdlib/std/decimal.cer"),
+        "std.distributed" => include_str!("../../../stdlib/std/distributed.cer"),
+        "std.dns" => include_str!("../../../stdlib/std/dns.cer"),
+        "std.filename" => include_str!("../../../stdlib/std/filename.cer"),
+        "std.fs" => include_str!("../../../stdlib/std/fs.cer"),
+        "std.gen_server" => include_str!("../../../stdlib/std/gen_server.cer"),
+        "std.hex" => include_str!("../../../stdlib/std/hex.cer"),
+        "std.http" => include_str!("../../../stdlib/std/http.cer"),
+        "std.http2" => include_str!("../../../stdlib/std/http2.cer"),
+        "std.http3" => include_str!("../../../stdlib/std/http3.cer"),
+        "std.ws" => include_str!("../../../stdlib/std/ws.cer"),
+        "std.http1" => include_str!("../../../stdlib/std/http1.cer"),
+        "std.io" => include_str!("../../../stdlib/std/io.cer"),
+        "std.json" => include_str!("../../../stdlib/std/json.cer"),
+        LIST_MODULE => include_str!("../../../stdlib/std/list.cer"),
+        "std.lists" => include_str!("../../../stdlib/std/lists.cer"),
+        "std.logger" => include_str!("../../../stdlib/std/logger.cer"),
+        "std.maps" => include_str!("../../../stdlib/std/maps.cer"),
+        "std.math" => include_str!("../../../stdlib/std/math.cer"),
+        "std.option" => include_str!("../../../stdlib/std/option.cer"),
+        "std.ordsets" => include_str!("../../../stdlib/std/ordsets.cer"),
+        "std.pg" => include_str!("../../../stdlib/std/pg.cer"),
+        "std.proplists" => include_str!("../../../stdlib/std/proplists.cer"),
+        "std.queue" => include_str!("../../../stdlib/std/queue.cer"),
+        "std.rand" => include_str!("../../../stdlib/std/rand.cer"),
+        "std.re" => include_str!("../../../stdlib/std/re.cer"),
+        "std.result" => include_str!("../../../stdlib/std/result.cer"),
+        "std.set" => include_str!("../../../stdlib/std/set.cer"),
+        "std.sets" => include_str!("../../../stdlib/std/sets.cer"),
+        "std.stack" => include_str!("../../../stdlib/std/stack.cer"),
+        "std.string" => include_str!("../../../stdlib/std/string.cer"),
+        "std.supervisor" => include_str!("../../../stdlib/std/supervisor.cer"),
+        "std.tcp" => include_str!("../../../stdlib/std/tcp.cer"),
+        "std.term" => include_str!("../../../stdlib/std/term.cer"),
+        "std.test" => include_str!("../../../stdlib/std/test.cer"),
+        "std.time" => include_str!("../../../stdlib/std/time.cer"),
+        "std.timer" => include_str!("../../../stdlib/std/timer.cer"),
+        "std.debug" => include_str!("../../../stdlib/std/debug.cer"),
+        "std.tls" => include_str!("../../../stdlib/std/tls.cer"),
+        "std.tree" => include_str!("../../../stdlib/std/tree.cer"),
+        "std.uri_string" => include_str!("../../../stdlib/std/uri_string.cer"),
+        "std.zip" => include_str!("../../../stdlib/std/zip.cer"),
+        "std.zlib" => include_str!("../../../stdlib/std/zlib.cer"),
         _ => return None,
     })
 }
@@ -73,8 +149,8 @@ fn standard_module(name: &str) -> Option<&'static str> {
 pub struct Error(pub String);
 pub type Result<T>=std::result::Result<T,Error>;
 fn fail<T>(reason:impl Into<String>)->Result<T>{Err(Error(reason.into()))}
-const MAX_MODULES:usize=64;
-const MAX_MODULE_BYTES:u64=1024*1024;
+const MAX_MODULES:usize=128;
+const MAX_MODULE_BYTES:u64=16*1024*1024;
 const MAX_MODULE_NAME:usize=160;
 fn valid_segment(segment:&str)->bool{
  let mut chars=segment.bytes();
@@ -108,6 +184,7 @@ struct Loader<'a>{
 }
 impl Loader<'_>{
  fn visit(&mut self,module:&str)->Result<()>{
+  let module=canonical_standard_name(module).unwrap_or(module);
   if self.loaded.contains(module){return Ok(());}
   if self.visiting.contains(module){
    return fail(format!("cyclic .cer import detected at {module}"));
@@ -185,10 +262,14 @@ impl Loader<'_>{
   Ok(false)
  }
  fn add_module(&mut self,module:&str,mut parsed:Program)->Result<()>{
+  for imported in &mut parsed.imports{
+   if let Some(canon)=canonical_standard_name(imported){*imported=canon.to_owned();}
+  }
   self.visiting.insert(module.into());
   for candidate in discovery::referenced_modules(&parsed) {
-   if candidate != module && !parsed.imports.contains(&candidate) && self.module_exists(&candidate)? {
-    parsed.imports.push(candidate);
+   let resolved=canonical_standard_name(&candidate).unwrap_or(candidate.as_str()).to_owned();
+   if resolved != module && !parsed.imports.contains(&resolved) && self.module_exists(&resolved)? {
+    parsed.imports.push(resolved);
    }
   }
   for dependency in &parsed.imports{
@@ -235,7 +316,7 @@ fn actor_operand(name:&str)->Option<usize>{Some(match name{
  _=>return None,
 })}
 fn actor_operation(name:&str)->bool{
- actor_operand(name).is_some()||matches!(name,"try_request"|"wait_any"|"wait_any_or_shutdown"|"cancel_request"|"send"|"call"|"request"|"receive"|"post"|"supervise_start"|
+ actor_operand(name).is_some()||matches!(name,"try_request"|"wait_any"|"wait_any_or_shutdown"|"cancel_request"|"send"|"send_after"|"cancel_timer"|"call"|"request"|"receive"|"post"|"supervise_start"|
  "remote_request"|"remote_spawn_start"|"node_name"|"nodes"|"node_info"|"monitor_node"|"node_down"|"demonitor_node")
 }
 fn encoded_module(module:&str)->String{
@@ -306,7 +387,8 @@ impl Resolver<'_>{
    if let Some(owner)=private{return fail(format!("private type {owner}::{short} is not importable"));}
    return fail(format!("unresolved type {short} in module {}",self.module.name));
   }
-  let owner=parts[..parts.len()-1].join(".");
+  let raw_owner=parts[..parts.len()-1].join(".");
+  let owner=canonical_standard_name(&raw_owner).unwrap_or(&raw_owner).to_owned();
   if owner!=self.module.name&&!self.module.program.imports.contains(&owner){
    return fail(format!("module {} did not import {owner}",self.module.name));
   }
@@ -372,7 +454,8 @@ impl Resolver<'_>{
    if let Some(owner)=private{return fail(format!("private function {owner}.{function} is not importable"));}
    return fail(format!("unresolved function {function} in module {}",self.module.name));
   }
-  let owner=name[..name.len()-1].join(".");
+  let raw_owner=name[..name.len()-1].join(".");
+  let owner=canonical_standard_name(&raw_owner).unwrap_or(&raw_owner).to_owned();
   if owner!=self.module.name&&!self.module.program.imports.contains(&owner){
    return fail(format!("module {} did not import {owner}",self.module.name));
   }
@@ -392,7 +475,9 @@ impl Resolver<'_>{
   let Some((owner,_))=name.rsplit_once("::")else{return false;};
   if self.trusted_types.is_some_and(|types|types.contains_key(owner)){return true;}
   if let Some((module,short))=owner.rsplit_once("::"){
-   return self.types.get(&module.replace("::",".")).is_some_and(|table|table.contains_key(short));
+   let dotted=module.replace("::",".");
+   let canon=canonical_standard_name(&dotted).unwrap_or(&dotted);
+   return self.types.get(canon).is_some_and(|table|table.contains_key(short));
   }
   self.types.get(&self.module.name).is_some_and(|table|table.contains_key(owner))||
    self.module.program.imports.iter().any(|imported|
@@ -658,8 +743,9 @@ pub fn load_dynamic(root:&Path,entry:&str)->Result<Program>{load_profile(root,en
 /// still refer to the declarations in the input file.
 pub fn link_standard_imports(mut program:Program)->Result<Program>{
  for candidate in discovery::referenced_modules(&program) {
-  if standard_module(&candidate).is_some() && !program.imports.contains(&candidate) {
-   program.imports.push(candidate);
+  if standard_module(&candidate).is_some() {
+   let canon=canonical_standard_name(&candidate).unwrap_or(&candidate).to_owned();
+   if !program.imports.contains(&canon){program.imports.push(canon);}
   }
  }
  if program.imports.is_empty(){
@@ -726,7 +812,122 @@ fn link_modules(modules:&[Module],entry:&str,native_entry:bool,unmangled:Option<
  type_aliases::expand(&mut program,&mut ucellc_parser::ReplySelectors::new()).map_err(Error)?;
  check_inherent_impls(program.impls.iter().zip(impl_modules),&types)?;
  check_public_interfaces(&program.types,&program.items)?;
+ prune_unreachable_imported(&mut program,entry,&functions);
  Ok(program)
+}
+/// Function-level tree-shaking: drop unreachable functions belonging to imported
+/// modules before typechecking, monomorphization, MIR lowering, and LLVM IR.
+/// Entry-module functions, Actors, impl/trait methods, and compiler list helpers
+/// are always preserved as roots.
+fn prune_unreachable_imported(program:&mut Program,entry:&str,functions:&Exports){
+ fn collect_expr(expr:&Expr,out:&mut HashSet<String>){
+  match expr{
+   Expr::Variable(name)=>{out.insert(name.clone());}
+   Expr::Call{callee,arguments}=>{collect_expr(callee,out);for a in arguments{collect_expr(a,out);}}
+   Expr::Unary{operand,..}=>collect_expr(operand,out),
+   Expr::Binary{left,right,..}=>{collect_expr(left,out);collect_expr(right,out);}
+   Expr::Field{base,..}=>collect_expr(base,out),
+   Expr::Record{fields,..}=>{for (_,v) in fields{collect_expr(v,out);}}
+   Expr::Array(vals)=>for v in vals{collect_expr(v,out);},
+   Expr::Group(v)|Expr::Typed{expression:v,..}=>collect_expr(v,out),
+   Expr::Index{base,index}=>{collect_expr(base,out);collect_expr(index,out);}
+   Expr::Slice{base,start,end}=>{
+    collect_expr(base,out);
+    if let Some(s)=start{collect_expr(s,out);}
+    if let Some(e)=end{collect_expr(e,out);}
+   }
+   Expr::Case{scrutinee,arms}=>{
+    collect_expr(scrutinee,out);
+    for arm in arms{collect_stmts(&arm.body,out);}
+   }
+   Expr::MapLiteral(entries)=>for (k,v) in entries{collect_expr(k,out);collect_expr(v,out);},
+   Expr::BinaryLiteral(elems)=>for e in elems{collect_expr(e,out);},
+   Expr::Comprehension{output,qualifiers,..}=>{
+    match output{
+     ucellc_parser::ComprehensionOutput::List(e)=>collect_expr(e,out),
+     ucellc_parser::ComprehensionOutput::Map{key,value}=>{collect_expr(key,out);collect_expr(value,out);}
+     ucellc_parser::ComprehensionOutput::Binary(elems)=>for e in elems{collect_expr(e,out);},
+    }
+    for q in qualifiers{
+     match q{
+      ucellc_parser::Qualifier::Generate{iterable,..}|ucellc_parser::Qualifier::MapGenerate{iterable,..}|ucellc_parser::Qualifier::BinaryGenerate{iterable,..}=>collect_expr(iterable,out),
+      ucellc_parser::Qualifier::Filter(e)=>collect_expr(e,out),
+     }
+    }
+   }
+   _=>{}
+  }
+ }
+ fn collect_stmts(stmts:&[Statement],out:&mut HashSet<String>){
+  for stmt in stmts{
+   match stmt{
+    Statement::Let{value,..}=>collect_expr(value,out),
+    Statement::Return(Some(v))|Statement::Expr(v)=>collect_expr(v,out),
+    Statement::Block(inner)=>collect_stmts(inner,out),
+    Statement::If{condition,then_body,else_body}=>{
+     collect_expr(condition,out);collect_stmts(then_body,out);collect_stmts(else_body,out);
+    }
+    Statement::While{condition,body}=>{collect_expr(condition,out);collect_stmts(body,out);}
+    Statement::For{iterable,body,..}=>{collect_expr(iterable,out);collect_stmts(body,out);}
+    Statement::Match{scrutinee,arms}=>{
+     collect_expr(scrutinee,out);
+     for arm in arms{collect_stmts(&arm.body,out);}
+    }
+    _=>{}
+   }
+  }
+ }
+ let mut by_name:HashMap<String,usize>=HashMap::new();
+ for (idx,item) in program.items.iter().enumerate(){
+  if let Item::Function(f)=item{by_name.insert(f.name.clone(),idx);}
+ }
+ let mut reachable:HashSet<String>=HashSet::new();
+ let mut queue:Vec<String>=Vec::new();
+ // 1. Keep all entry-module functions (main, test_*, helpers).
+ if let Some(entry_fns)=functions.get(entry){
+  for exp in entry_fns.values(){
+   if reachable.insert(exp.symbol.clone()){queue.push(exp.symbol.clone());}
+  }
+ }
+ // 2. Keep compiler list-pattern helpers if std.list was linked.
+ if let Some(list_fns)=functions.get(LIST_MODULE){
+  for helper in [LIST_TAIL_HELPER,"scan_pattern_prefix","skip_pattern_prefix","build_literal_link"]{
+   if let Some(exp)=list_fns.get(helper){
+    if reachable.insert(exp.symbol.clone()){queue.push(exp.symbol.clone());}
+   }
+  }
+ }
+ // 3. Seed everything referenced from Actors, impl methods, and trait defaults.
+ let mut extra_refs=HashSet::new();
+ for item in &program.items{
+  if let Item::Actor(actor)=item{
+   for h in &actor.handlers{collect_stmts(&h.body,&mut extra_refs);}
+   for u in &actor.upgrades{collect_stmts(&u.body,&mut extra_refs);}
+  }
+ }
+ for imp in &program.impls{
+  for m in &imp.methods{collect_stmts(&m.body,&mut extra_refs);}
+ }
+ for tr in &program.traits{
+  for m in &tr.methods{collect_stmts(&m.function.body,&mut extra_refs);}
+ }
+ for name in extra_refs{
+  if by_name.contains_key(&name)&&reachable.insert(name.clone()){queue.push(name);}
+ }
+ // 4. BFS transitive closure.
+ while let Some(name)=queue.pop(){
+  let Some(&idx)=by_name.get(&name) else{continue;};
+  let Item::Function(f)=&program.items[idx] else{continue;};
+  let mut refs=HashSet::new();
+  collect_stmts(&f.body,&mut refs);
+  for r in refs{
+   if by_name.contains_key(&r)&&reachable.insert(r.clone()){queue.push(r);}
+  }
+ }
+ program.items.retain(|item|match item{
+  Item::Actor(_)=>true,
+  Item::Function(f)=>reachable.contains(&f.name),
+ });
 }
 fn exports_for(modules:&[Module],entry:&str,native_entry:bool,unmangled:Option<&str>)->Result<(Exports,TypeExports)>{
  let mut functions=Exports::new();let mut types=TypeExports::new();let mut symbols=HashSet::new();
@@ -1300,6 +1501,36 @@ main(): bool ->
 "#).unwrap();
   let linked=load_dynamic(&root,"main").expect("std_math all widths should link and typecheck");
   assert!(linked.items.iter().any(|i| matches!(i, Item::Function(f) if f.name == "main")));
+  fs::remove_dir_all(root).unwrap();
+ }
+
+ #[test]
+ fn canonical_aliases_deduplicate_and_tree_shaking_prunes_unused_imports(){
+  let root=std::env::temp_dir().join(format!("ucell_alias_dedup_treeshake_{}",std::process::id()));
+  let _=fs::remove_dir_all(&root);
+  fs::create_dir_all(&root).unwrap();
+  fs::write(root.join("a.cer"),r#"
+module a.
+export [run/0].
+
+run(): Vec<i64> ->
+    lists:reverse([1, 2, 3]).
+"#).unwrap();
+  fs::write(root.join("main.cer"),r#"
+module main.
+export [main/0].
+
+main(): Vec<i64> ->
+    std_lists:reverse(a:run()).
+"#).unwrap();
+  let linked=load_dynamic(&root,"main").expect("alias dedup + tree shaking should link");
+  let fn_names: Vec<&str> = linked.items.iter().filter_map(|item| match item {
+   Item::Function(f) => Some(f.name.as_str()),
+   _ => None,
+  }).collect();
+  let reverse_defs = fn_names.iter().filter(|n| n.ends_with("__reverse")).count();
+  assert_eq!(reverse_defs, 1, "lists and std_lists should canonicalize to one module; got: {:?}", fn_names);
+  assert!(fn_names.len() <= 5, "unused std_lists functions should be tree-shaken; got {} functions: {:?}", fn_names.len(), fn_names);
   fs::remove_dir_all(root).unwrap();
  }
 }

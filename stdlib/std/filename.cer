@@ -1,0 +1,121 @@
+//! 仿 Erlang `filename` 的纯 `.cer` 路径处理模块（零 I/O，100% 走 Cranelift JIT）。
+module std_filename.
+export_all.
+
+is_sep(byte: u64): bool -> byte == 47 orelse byte == 92.
+
+trim_trailing_seps(path: String): String ->
+    bytes = std::text::encode_utf8(clone(path)),
+    n = len(bytes),
+    end_pos = n,
+    while end_pos > 1 andalso is_sep(bytes[end_pos - 1]) begin
+        end_pos -= 1;
+    end,
+    str:slice(path, 0, end_pos).
+
+/// 拼接两段路径（若 `b` 为绝对路径则返回 `b`），对应 Erlang `filename:join/2`。
+join(a: String, b: String): String ->
+    if str:is_empty(clone(a)) -> return b; end,
+    if str:is_empty(clone(b)) -> return a; end,
+    if str:eq(pathtype(clone(b)), "absolute") -> return b; end,
+    ab = std::text::encode_utf8(clone(a)),
+    last_b = ab[len(ab) - 1],
+    if is_sep(last_b) -> str:concat(a, b);
+       _ -> str:concat(str:concat(a, "/"), b)
+    end.
+
+/// 依次拼接路径片段列表，对应 Erlang `filename:join/1`。
+join_list(parts: Vec<String>): String ->
+    n = len(parts),
+    if n == 0 -> return ""; end,
+    acc = clone(parts[0]),
+    i: u64 = 1,
+    while i < n begin
+        acc = join(acc, clone(parts[i]));
+        i += 1;
+    end,
+    acc.
+
+/// 返回路径最后一段文件名，对应 Erlang `filename:basename/1`。
+basename(path: String): String ->
+    trimmed = trim_trailing_seps(path),
+    bytes = std::text::encode_utf8(clone(trimmed)),
+    n = len(bytes),
+    if n == 0 -> return ""; end,
+    if n == 1 andalso is_sep(bytes[0]) -> return ""; end,
+    i = n,
+    while i > 0 begin
+        if is_sep(bytes[i - 1]) -> return str:slice(trimmed, i, n); end
+        i -= 1;
+    end,
+    trimmed.
+
+/// 返回父目录路径，对应 Erlang `filename:dirname/1`。
+dirname(path: String): String ->
+    trimmed = trim_trailing_seps(path),
+    bytes = std::text::encode_utf8(clone(trimmed)),
+    n = len(bytes),
+    if n == 0 -> return "."; end,
+    if n == 1 andalso is_sep(bytes[0]) -> return trimmed; end,
+    i = n,
+    while i > 0 begin
+        if is_sep(bytes[i - 1]) -> begin
+            if i == 1 -> return str:slice(trimmed, 0, 1); end
+            return str:slice(trimmed, 0, i - 1);
+        end end
+        i -= 1;
+    end,
+    ".".
+
+/// 返回扩展名（含前导 `.`），无扩展名返回 `""`，对应 Erlang `filename:extension/1`。
+extension(path: String): String ->
+    base = basename(path),
+    bytes = std::text::encode_utf8(clone(base)),
+    n = len(bytes),
+    i = n,
+    while i > 1 begin
+        if bytes[i - 1] == 46 -> return str:slice(base, i - 1, n); end
+        i -= 1;
+    end,
+    "".
+
+/// 去掉扩展名后的路径，对应 Erlang `filename:rootname/1`。
+rootname(path: String): String ->
+    ext = extension(clone(path)),
+    ext_len = str:len(ext),
+    if ext_len == 0 -> path;
+       _ -> str:slice(clone(path), 0, str:len(path) - ext_len)
+    end.
+
+/// 将路径按分隔符拆分为片段列表，对应 Erlang `filename:split/1`。
+split(path: String): Vec<String> ->
+    out: Vec<String> = vec:new(),
+    bytes = std::text::encode_utf8(clone(path)),
+    n = len(bytes),
+    if n == 0 -> return out; end,
+    i: u64 = 0,
+    if is_sep(bytes[0]) -> begin
+        vec:push(out, "/");
+        i = 1;
+        while i < n andalso is_sep(bytes[i]) begin i += 1; end
+    end end,
+    start = i,
+    while i < n begin
+        if is_sep(bytes[i]) -> begin
+            if i > start -> begin vec:push(out, str:slice(clone(path), start, i)); end end
+            while i < n andalso is_sep(bytes[i]) begin i += 1; end
+            start = i;
+        end; _ -> begin
+            i += 1;
+        end end
+    end,
+    if start < n -> begin vec:push(out, str:slice(path, start, n)); end end,
+    out.
+
+/// 判断路径类型：`"absolute"` 或 `"relative"`，对应 Erlang `filename:pathtype/1`。
+pathtype(path: String): String ->
+    bytes = std::text::encode_utf8(path),
+    n = len(bytes),
+    if n >= 1 andalso is_sep(bytes[0]) -> return "absolute"; end,
+    if n >= 3 andalso bytes[1] == 58 andalso is_sep(bytes[2]) -> return "absolute"; end,
+    "relative".

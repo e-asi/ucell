@@ -1,0 +1,42 @@
+//! Erlang 风格 `rand`、`logger` 与 `pg` 模块单元测试（100% 走 Cranelift JIT）。
+
+test_rand_deterministic_and_ops(): bool ->
+    s0 = rand:seed(42),
+    {a1, s1} = rand:uniform_n(100, clone(s0)),
+    {a2, _} = rand:uniform_n(100, s0),
+    {r, s2} = rand:uniform_range(10, 20, s1),
+    {ok100, s3} = rand:chance(100, s2),
+    {ok0, s4} = rand:chance(0, s3),
+    {shuffled, s5} = rand:shuffle(vec_from([1, 2, 3, 4, 5]), s4),
+    {picked, _} = rand:pick(clone(shuffled), s5),
+    a1 == a2
+        andalso a1 >= 1 andalso a1 <= 100
+        andalso r >= 10 andalso r <= 20
+        andalso ok100 andalso (not ok0)
+        andalso len(shuffled) == 5
+        andalso (picked ?? 0) >= 1.
+
+test_logger_levels_and_structured_format(): bool ->
+    line = logger:format(logger:level_info(), "item_srv", "loaded"),
+    kvs: Vec<{String, String}> = vec:new(),
+    vec:push(kvs, {"count", "100000"}),
+    vec:push(kvs, {"ms", "9"}),
+    kv_line = logger:format_kv(logger:level_warning(), "cfg", "reload", kvs),
+    str:eq(line, "[INFO] [item_srv] loaded")
+        andalso str:eq(kv_line, "[WARN] [cfg] reload count=100000 ms=9")
+        andalso logger:should_log(logger:level_info(), logger:level_error())
+        andalso (not logger:should_log(logger:level_warning(), logger:level_debug())).
+
+test_pg_process_groups(): bool ->
+    g0: pg::Scope<i64> = pg:new(),
+    g1 = pg:join(g0, "room_1", 101),
+    g2 = pg:join(g1, "room_1", 102),
+    g3 = pg:join(g2, "room_1", 101),
+    g4 = pg:join(g3, "room_2", 201),
+    g5 = pg:leave(clone(g4), "room_1", 101),
+    g6 = pg:leave(clone(g5), "room_2", 201),
+    pg:member_count(clone(g4), "room_1") == 2
+        andalso pg:has_member(clone(g4), "room_1", 102)
+        andalso len(pg:which_groups(g4)) == 2
+        andalso pg:member_count(g5, "room_1") == 1
+        andalso len(pg:which_groups(g6)) == 1.

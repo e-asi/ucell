@@ -77,6 +77,31 @@ value_builtins! {
  HttpEncodeChunked => "std::http::encode_chunked",
  TermEncodeTokens => "std::term::encode_tokens",
  TermDecodeTokens => "std::term::decode_tokens",
+ ZlibCompress => "std::zlib::compress",
+ ZlibUncompress => "std::zlib::uncompress",
+ ZlibGzip => "std::zlib::gzip",
+ ZlibGunzip => "std::zlib::gunzip",
+ ZlibZip => "std::zlib::zip",
+ ZlibUnzip => "std::zlib::unzip",
+ ZlibCrc32 => "std::zlib::crc32",
+ ZlibAdler32 => "std::zlib::adler32",
+ ZipCreate => "std::zip::create",
+ ZipExtract => "std::zip::extract",
+ ZipListDir => "std::zip::list_dir",
+ CryptoHash => "std::crypto::hash",
+ CryptoMac => "std::crypto::mac",
+ CryptoHashEquals => "std::crypto::hash_equals",
+ ReRun => "std::re::run",
+ ReFindAll => "std::re::find_all",
+ ReReplace => "std::re::replace",
+ ReSplit => "std::re::split",
+ CryptoAeadEncrypt => "std::crypto::aead_encrypt",
+ CryptoAeadDecrypt => "std::crypto::aead_decrypt",
+ CryptoPbkdf2 => "std::crypto::pbkdf2",
+ BinaryMatches => "std::binary::matches",
+ BinarySplit => "std::binary::split",
+ BinaryReplace => "std::binary::replace",
+ BinaryCopy => "std::binary::copy",
 }
 pub fn ty(name:&str)->Type{Type{name:name.into(),arguments:vec![]}}
 fn container(name:&str,arguments:Vec<Type>)->Type{Type{name:name.into(),arguments}}
@@ -147,6 +172,55 @@ impl ValueBuiltin{
   Self::HttpChunkSize=>(vec![ty("Binary")],result(ty("u64"))),
   Self::HttpDecodeChunked=>(vec![ty("Binary"),ty("u64")],result(ty("Binary"))),
   Self::HttpHeader=>(vec![ty("Json"),ty("String")],option("String")),
+  Self::ZlibCompress | Self::ZlibUncompress | Self::ZlibGzip | Self::ZlibGunzip | Self::ZlibZip | Self::ZlibUnzip =>
+   (vec![ty("Binary")], result(ty("Binary"))),
+  Self::ZlibCrc32 | Self::ZlibAdler32 => (vec![ty("Binary")], ty("u64")),
+  Self::ZipCreate => (
+   vec![container("Vec", vec![container(super::TUPLE_TYPE, vec![ty("String"), ty("Binary")])])],
+   result(ty("Binary")),
+  ),
+  Self::ZipExtract => (
+   vec![ty("Binary")],
+   result(container("Vec", vec![container(super::TUPLE_TYPE, vec![ty("String"), ty("Binary")])])),
+  ),
+  Self::ZipListDir => (
+   vec![ty("Binary")],
+   result(container("Vec", vec![container(super::TUPLE_TYPE, vec![ty("String"), ty("u64"), ty("u64"), ty("u64")])])),
+  ),
+  Self::CryptoHash => (vec![ty("String"), ty("Binary")], result(ty("Binary"))),
+  Self::CryptoMac => (vec![ty("String"), ty("Binary"), ty("Binary")], result(ty("Binary"))),
+  Self::CryptoHashEquals => (vec![ty("Binary"), ty("Binary")], ty("bool")),
+  Self::ReRun => (
+   vec![ty("String"), ty("String")],
+   result(container("Option", vec![container(super::TUPLE_TYPE, vec![ty("u64"), ty("u64")])])),
+  ),
+  Self::ReFindAll | Self::ReSplit => (vec![ty("String"), ty("String")], result(container("Vec", vec![ty("String")]))),
+  Self::ReReplace => (vec![ty("String"), ty("String"), ty("String"), ty("bool")], result(ty("String"))),
+  Self::CryptoAeadEncrypt => (
+   vec![ty("String"), ty("Binary"), ty("Binary"), ty("Binary"), ty("Binary")],
+   result(container(super::TUPLE_TYPE, vec![ty("Binary"), ty("Binary")])),
+  ),
+  Self::CryptoAeadDecrypt => (
+   vec![ty("String"), ty("Binary"), ty("Binary"), ty("Binary"), ty("Binary"), ty("Binary")],
+   result(ty("Binary")),
+  ),
+  Self::CryptoPbkdf2 => (
+   vec![ty("String"), ty("Binary"), ty("Binary"), ty("u64"), ty("u64")],
+   result(ty("Binary")),
+  ),
+  Self::BinaryMatches => (
+   vec![ty("Binary"), ty("Binary")],
+   container("Vec", vec![container(super::TUPLE_TYPE, vec![ty("u64"), ty("u64")])]),
+  ),
+  Self::BinarySplit => (
+   vec![ty("Binary"), ty("Binary"), ty("bool")],
+   container("Vec", vec![ty("Binary")]),
+  ),
+  Self::BinaryReplace => (
+   vec![ty("Binary"), ty("Binary"), ty("Binary"), ty("bool")],
+   result(ty("Binary")),
+  ),
+  Self::BinaryCopy => (vec![ty("Binary"), ty("u64")], result(ty("Binary"))),
  };
  (input,output)
  }

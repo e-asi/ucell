@@ -1,0 +1,50 @@
+//! Erlang `timer` 模块与 Actor 内部定时器（`send_after` / `cancel_timer`）单元测试。
+
+actor Ticker {
+    state { total: i64 = 0; }
+
+    on Tick(delta: i64) {
+        state.total += delta;
+    }
+
+    on ScheduleSelf(delay_ms: u64, delta: i64) -> u64 {
+        me = await self(Ticker);
+        return await send_after(delay_ms, me, Ticker::Tick(delta));
+    }
+
+    on CancelTimer(tref: u64) -> bool {
+        return await cancel_timer(tref);
+    }
+
+    on Total() -> i64 {
+        return state.total;
+    }
+}
+
+test_timer_units_and_deadlines(): bool ->
+    timer:seconds(3) == 3000
+        andalso timer:minutes(2) == 120000
+        andalso timer:hours(1) == 3600000
+        andalso timer:hms(1, 2, 3) == 3723000.
+
+test_timer_sleep_async(): bool ->
+    t0 = timer:monotonic_ms(),
+    dl = timer:deadline_ms(500),
+    timer:sleep(10),
+    elapsed = timer:elapsed_ms(t0),
+    elapsed >= 5 andalso (not timer:is_expired(dl)).
+
+test_actor_send_after_and_cancel(): bool ->
+    ticker = await spawn(Ticker),
+    // 1. 调度 15ms 后给自身投递 Tick(10)
+    _t1 = await call(ticker, Ticker::ScheduleSelf(15, 10)),
+    // 2. 调度 80ms 后给自身投递 Tick(100)，但立即取消
+    t2 = await call(ticker, Ticker::ScheduleSelf(80, 100)),
+    cancelled = await call(ticker, Ticker::CancelTimer(t2)),
+    // 3. 再次取消同一个 timer 必须返回 false
+    cancelled_again = await call(ticker, Ticker::CancelTimer(t2)),
+    // 4. 等待 45ms 让 t1 触发，再读取累计值（应为 10 而非 110）
+    timer:sleep(45),
+    got = await call(ticker, Ticker::Total()),
+    await stop(ticker, Ticker),
+    cancelled andalso (not cancelled_again) andalso got == 10.

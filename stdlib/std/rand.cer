@@ -1,0 +1,67 @@
+//! 仿 Erlang `rand` 的纯 `.cer` 高速伪随机数模块（Xorshift64，100% 走 Cranelift JIT）。
+//!
+//! 采用显式状态 `State`（对齐 Erlang `rand:uniform_s/2`），无全局锁、支持确定性复现。
+module std_rand.
+export [State, seed/1, next_u64/1, uniform_n/2, uniform_range/3, chance/2, shuffle/2, pick/2].
+
+/// 伪随机数生成器状态。
+struct State { seed: u64 }
+
+/// 用指定 64 位种子初始化随机状态，对应 Erlang `rand:seed_s/2`。
+seed(s: u64): State ->
+    one: u64 = 1,
+    init = if s == 0 -> one; _ -> s end,
+    State { seed: init }.
+
+/// 生成下一个 64 位无符号随机整数（Xorshift64 步进，纯位运算无溢出）。
+next_u64(st: State): {u64, State} ->
+    x0 = st.seed,
+    x1 = x0 bxor (x0 bsl 13),
+    x2 = x1 bxor (x1 bsr 7),
+    x3 = x2 bxor (x2 bsl 17),
+    {x3, State { seed: x3 }}.
+
+/// 返回闭区间 `[1, n]` 内的随机整数（`n == 0` 返回 0），对应 Erlang `rand:uniform_s/2`。
+uniform_n(n: u64, st: State): {u64, State} ->
+    if n == 0 -> return {0, st}; end,
+    {raw, next} = next_u64(st),
+    {(raw % n) + 1, next}.
+
+/// 返回闭区间 `[lo, hi]` 内的无符号随机整数（若 `lo >= hi` 返回 `lo`）。
+uniform_range(lo: u64, hi: u64, st: State): {u64, State} ->
+    if lo >= hi -> return {lo, st}; end,
+    span = (hi - lo) + 1,
+    {raw, next} = next_u64(st),
+    {lo + (raw % span), next}.
+
+/// 以 `percent`%（0..=100）的概率返回 `true`，适合游戏掉落/暴击判定。
+chance(percent: u64, st: State): {bool, State} ->
+    if percent == 0 -> return {false, st}; end,
+    if percent >= 100 -> return {true, st}; end,
+    {roll, next} = uniform_n(100, st),
+    {roll <= percent, next}.
+
+/// Fisher-Yates 原地洗牌并返回新序列。
+shuffle<T>(xs: Vec<T>, st: State): {Vec<T>, State} ->
+    out = clone(xs),
+    cur = st,
+    n = len(out),
+    if n <= 1 -> return {out, cur}; end,
+    i = n - 1,
+    while i > 0 begin
+        {r, next} = next_u64(cur);
+        cur = next;
+        j = r % (i + 1);
+        tmp = clone(out[i]);
+        out[i] = clone(out[j]);
+        out[j] = tmp;
+        i -= 1;
+    end,
+    {out, cur}.
+
+/// 从序列中随机抽取一个元素，空序列返回 `None`。
+pick<T>(xs: Vec<T>, st: State): {Option<T>, State} ->
+    n = len(xs),
+    if n == 0 -> return {None, st}; end,
+    {raw, next} = next_u64(st),
+    {Some(clone(xs[raw % n])), next}.

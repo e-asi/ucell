@@ -314,6 +314,44 @@ struct Pending{caller:u64,call:Call,effect:Option<Effect>,shape:Option<ValueShap
 struct DownWait{caller:u64,monitor:u64,actor_type:u128,effect:Effect,permit:Permit}
 struct ExitWait{caller:u64,effect:Effect,permit:Permit}
 struct ChildWait{caller:u64,child:u64,actor_type:u128,effect:Effect,permit:Permit,at:Instant,restart:bool}
+const MAX_ACTOR_TIMERS:usize=4096;
+struct ScheduledSend{caller:u64,slot:u64,actor_type:u128,handler:u32,arguments:Vec<Value>,shape:Option<ValueShape>,options:crate::owned_async::Options}
+struct ActorTimers{entries:BTreeMap<(Instant,u64),ScheduledSend>,index:HashMap<u64,Instant>,next_id:u64}
+impl ActorTimers{
+ fn new()->Self{Self{entries:BTreeMap::new(),index:HashMap::new(),next_id:1}}
+ fn schedule(&mut self,delay_ms:u64,item:ScheduledSend)->Result<u64,Fault>{
+  if delay_ms>86_400_000{return Err(invalid("send_after delay exceeds 24 hours"));}
+  if self.entries.len()>=MAX_ACTOR_TIMERS{return Err(invalid("actor timer limit (4096) exceeded"));}
+  let at=Instant::now().checked_add(Duration::from_millis(delay_ms)).ok_or_else(||invalid("send_after deadline overflow"))?;
+  let id=self.next_id;
+  self.next_id=self.next_id.checked_add(1).ok_or_else(||invalid("actor timer id exhausted"))?;
+  self.index.insert(id,at);
+  self.entries.insert((at,id),item);
+  Ok(id)
+ }
+ fn cancel(&mut self,id:u64)->bool{
+  let Some(at)=self.index.remove(&id) else{return false;};
+  self.entries.remove(&(at,id)).is_some()
+ }
+ fn next_wait(&self)->Duration{
+  let max_wait=Duration::from_millis(5);
+  let Some(&(at,_))=self.entries.keys().next() else{return max_wait;};
+  at.saturating_duration_since(Instant::now()).min(max_wait)
+ }
+ fn sweep(&mut self,owner:&Owner,pending:&mut Vec<Pending>,handle:&Handle){
+  let now=Instant::now();
+  while let Some(&(at,id))=self.entries.keys().next(){
+   if at>now{break;}
+   let item=self.entries.remove(&(at,id)).unwrap();
+   self.index.remove(&id);
+   if let Ok(call)=owner.admit(item.slot,item.actor_type,item.handler,item.arguments,item.options){
+    handle.shared.inflight.fetch_add(1,Ordering::AcqRel);
+    let permit=Permit{_lease:Arc::new(Lease{shared:Arc::clone(&handle.shared),business:AtomicBool::new(false)})};
+    pending.push(Pending{caller:item.caller,call,effect:None,shape:item.shape,permit});
+   }
+  }
+ }
+}
 #[derive(Clone,Copy)]
 enum Receipt{Down{observer:u64,monitor:u64,actor_type:u128},Exit{observer:u64,serial:u64}}
 struct EventReceipt{owner:Weak<Owner>,item:Receipt,committed:bool}
@@ -403,12 +441,18 @@ fn sweep_children(owner:&Owner,waiting:&mut Vec<ChildWait>,ready:&mut VecDeque<R
  }*waiting=keep;
 }
 #[expect(clippy::result_large_err)] // Rejection returns the original one-shot effect to its owner.
-fn route(owner:&Owner,catalog:&Catalog,mailbox:usize,mut job:Job,pending:&mut Vec<Pending>,waiting:&mut Vec<DownWait>,signals:&mut Vec<ExitWait>,children:&mut Vec<ChildWait>,edges:&mut HashMap<u64,u64>,ready:&mut VecDeque<Ready>,references:&mut references::State)->Result<(),(Fault,Effect)>{
+fn route(owner:&Owner,catalog:&Catalog,mailbox:usize,mut job:Job,pending:&mut Vec<Pending>,waiting:&mut Vec<DownWait>,signals:&mut Vec<ExitWait>,children:&mut Vec<ChildWait>,edges:&mut HashMap<u64,u64>,ready:&mut VecDeque<Ready>,references:&mut references::State,timers:&mut ActorTimers)->Result<(),(Fault,Effect)>{
  let operation=match catalog.operations.get(&job.effect.request().callee){Some(operation)=>operation,None=>return Err((invalid("unknown local Actor operation"),job.effect))};
  if operation.result!=job.effect.request().result_shape||operation.arguments.len()!=job.effect.request().arguments.len(){return Err((invalid("local Actor operation signature mismatch"),job.effect));}
  for (shape,value) in operation.arguments.iter().zip(&job.effect.request().arguments){if let Err(error)=shape.validate_value(value){return Err((invalid(error.0),job.effect));}}
  if !job.effect.begin_submission(){return Ok(());}
  let operation=&operation.operation;
+ if operation.kind==Kind::CancelTimer{
+  let [Value::U64(timer_id)]=job.effect.request().arguments.as_slice() else{return Err((invalid("cancel_timer expects timer_id: u64"),job.effect));};
+  let cancelled=timers.cancel(*timer_id);
+  result(job.effect,Some(Value::Bool(cancelled)),job.permit,ready);
+  return Ok(());
+ }
  if ucellc_actor::local_actor::is_remote_operation(operation.kind)||matches!(operation.kind,Kind::MakeRef|Kind::RefEqual|Kind::Request|Kind::TryRequest|Kind::Receive|Kind::ReceiveValue|Kind::WaitAny|Kind::WaitAnyShutdown|Kind::CancelRequest|Kind::Post){return references.route(owner,catalog,job,operation,ready);}
  let plan=&catalog.plans[&operation.actor];
  if operation.kind==Kind::SupervisionDrain{
@@ -548,9 +592,17 @@ fn route(owner:&Owner,catalog:&Catalog,mailbox:usize,mut job:Job,pending:&mut Ve
  if operation.kind==Kind::Call&&cycle(edges,job.caller,*slot){return Err((invalid("Actor call would create a wait cycle"),job.effect));}
  let handler=operation.handler.unwrap();let mut options=job.effect.execution_options();options.cancel=None;
  options.deadline=match (options.deadline,job.effect.deadline()){(Some(a),Some(b))=>Some(a.min(b)),(a,b)=>a.or(b)};
+ let shape=plan.contract().handlers.iter().find(|candidate|candidate.id==handler).unwrap().output.clone();
+ if operation.kind==Kind::SendAfter{
+  let Some(Value::U64(delay_ms))=arguments.next() else{return Err((invalid("send_after expects delay_ms: u64"),job.effect));};
+  let timer_id=match timers.schedule(delay_ms,ScheduledSend{caller:job.caller,slot:*slot,actor_type:plan.contract().actor_type_id,handler,arguments:arguments.collect(),shape,options}){
+   Ok(id)=>id,Err(fault)=>return Err((fault,job.effect)),
+  };
+  result(job.effect,Some(Value::U64(timer_id)),job.permit,ready);
+  return Ok(());
+ }
  let call=match owner.admit(*slot,plan.contract().actor_type_id,handler,arguments.collect(),options){Ok(call)=>call,Err(fault)=>return Err((fault,job.effect))};
  if call.service_control(){job.permit.control();}
- let shape=plan.contract().handlers.iter().find(|candidate|candidate.id==handler).unwrap().output.clone();
  if operation.kind==Kind::Send{
   result(job.effect,None,job.permit.clone(),ready);
   pending.push(Pending{caller:job.caller,call,effect:None,shape,permit:job.permit});
@@ -562,9 +614,10 @@ fn route(owner:&Owner,catalog:&Catalog,mailbox:usize,mut job:Job,pending:&mut Ve
 fn run(owner:Weak<Owner>,mailbox:usize,handle:Handle,receiver:mpsc::Receiver<Command>,node:Option<ucell_distributed::rpc_node::Node>){
  let mut references=references::State::new(mailbox,node.as_ref().map(|node|handle.bind_node_handle(node.endpoint.handle())));
  let mut pending=Vec::new();let mut waiting=Vec::new();let mut signals=Vec::new();let mut children=Vec::new();let mut edges=HashMap::new();let mut ready=VecDeque::new();
+ let mut timers=ActorTimers::new();
  let mut shell_update=None;
  while !handle.shared.closed.load(Ordering::Acquire){
-  let command=match receiver.recv_timeout(Duration::from_millis(5)){
+  let command=match receiver.recv_timeout(timers.next_wait()){
    Ok(Command::Job(job))=>Some(job),
    Ok(Command::Wake)=>{handle.shared.wake_pending.store(false,Ordering::Release);None},
    Ok(Command::AttachNode(node,root,reply))=>{
@@ -591,7 +644,7 @@ fn run(owner:Weak<Owner>,mailbox:usize,handle:Handle,receiver:mpsc::Receiver<Com
   // Release canceled claims before another receive checks an immediate
   // timeout; a canceled delivery must not hide the original queue head.
   ready.retain(|entry|entry.reference.is_none()&&entry.start.is_none()&&entry.watch.is_none()&&entry.link_exit.is_none()||entry.reply.as_ref().is_some_and(Reply::is_pending));
-  if let Some(live)=owner.upgrade(){live.reap_scoped();live.reap_stopped();sweep_down(&live,&owner,&mut waiting,&mut edges,&mut ready);sweep_exit(&live,&owner,&mut signals,&mut ready);sweep_children(&live,&mut children,&mut ready);references.sweep(&live,&handle,&mut ready);}
+  if let Some(live)=owner.upgrade(){live.reap_scoped();live.reap_stopped();timers.sweep(&live,&mut pending,&handle);sweep_down(&live,&owner,&mut waiting,&mut edges,&mut ready);sweep_exit(&live,&owner,&mut signals,&mut ready);sweep_children(&live,&mut children,&mut ready);references.sweep(&live,&handle,&mut ready);}
   for _ in 0..ready.len(){
    let mut entry=ready.pop_front().unwrap();let reply=entry.reply.take().unwrap();
    match reply.try_deliver(){
@@ -610,7 +663,7 @@ fn run(owner:Weak<Owner>,mailbox:usize,handle:Handle,receiver:mpsc::Receiver<Com
    if job.effect.is_pending(){
     let catalog=Arc::clone(&crate::lock(&handle.shared.catalog));
     let Some(owner)=owner.upgrade() else{job.effect.cancel_wait();break;};
-    if let Err((fault,effect))=route(&owner,&catalog,mailbox,job,&mut pending,&mut waiting,&mut signals,&mut children,&mut edges,&mut ready,&mut references){handle.failure(fault.clone());effect.fail(fault);}
+    if let Err((fault,effect))=route(&owner,&catalog,mailbox,job,&mut pending,&mut waiting,&mut signals,&mut children,&mut edges,&mut ready,&mut references,&mut timers){handle.failure(fault.clone());effect.fail(fault);}
     // Replies produced by routing and newly registered waiters whose target
     // message or signal already arrived can be delivered on the next sweep.
     if !ready.is_empty()||references.has_waiters()||!waiting.is_empty()||!signals.is_empty()||!children.is_empty(){handle.wake();}

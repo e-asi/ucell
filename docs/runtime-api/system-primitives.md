@@ -389,3 +389,48 @@ cargo test --locked -p ucell-nested-vm --lib tcp_wait_resumes_into_a_cranelift_c
 | `std::table::get_counter(table: u64, key: Binary) -> Result<Option<i64>, String>` | 读取 i64 快照，缺少键时返回 None，长度错误返回 Err。 |
 | `std::table::get_many(table: u64, keys: Vec<Binary>) -> Result<Vec<Option<Binary>>, String>` | 按输入顺序返回各键的独立快照，最多 256 个键、512 KiB 输出。 |
 | `std::table::put_many(table: u64, keys: Vec<Binary>, values: Vec<Binary>) -> Result<u64, String>` | 按顺序写入，返回已写入的前缀长度。遇到表配额停止。最多 256 对、512 KiB 输入。 |
+
+## 压缩与归档（zlib / zip）
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::zlib::compress(data: Binary) -> Result<Binary, String>` | 使用 zlib 格式压缩二进制数据。 |
+| `std::zlib::uncompress(data: Binary) -> Result<Binary, String>` | 解压 zlib 格式二进制数据（带解压上限保护）。 |
+| `std::zlib::gzip(data: Binary) -> Result<Binary, String>` | 使用 gzip 格式压缩二进制数据。 |
+| `std::zlib::gunzip(data: Binary) -> Result<Binary, String>` | 解压 gzip 格式二进制数据（带解压上限保护）。 |
+| `std::zlib::zip(data: Binary) -> Result<Binary, String>` | 使用裸 deflate 格式压缩二进制数据。 |
+| `std::zlib::unzip(data: Binary) -> Result<Binary, String>` | 解压裸 deflate 格式二进制数据（带解压上限保护）。 |
+| `std::zlib::crc32(data: Binary) -> u64` | 计算 IEEE CRC-32 校验和。 |
+| `std::zlib::adler32(data: Binary) -> u64` | 计算 Adler-32 校验和。 |
+| `std::zip::create(entries: Vec<{String, Binary}>) -> Result<Binary, String>` | 将 `{路径, 内容}` 列表打包为内存 ZIP 归档。 |
+| `std::zip::extract(archive: Binary) -> Result<Vec<{String, Binary}>, String>` | 从内存 ZIP 归档解包所有文件条目。 |
+| `std::zip::list_dir(archive: Binary) -> Result<Vec<{String, u64, u64, u64}>, String>` | 列出内存 ZIP 归档的条目名、未压缩大小、压缩大小与 CRC-32。 |
+
+## 密码学（crypto）
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::crypto::hash(alg: String, data: Binary) -> Result<Binary, String>` | 计算哈希摘要（支持 `md5`/`sha1`/`sha256`/`sha384`/`sha512`/`blake2b`/`blake2s`）。 |
+| `std::crypto::mac(alg: String, key: Binary, data: Binary) -> Result<Binary, String>` | 计算 HMAC（支持 `sha256`/`sha384`/`sha512`/`sha1`）。 |
+| `std::crypto::hash_equals(a: Binary, b: Binary) -> bool` | 常量时间比较两个字节串是否相等。 |
+| `std::crypto::aead_encrypt(alg: String, key: Binary, nonce: Binary, aad: Binary, plaintext: Binary) -> Result<{Binary, Binary}, String>` | AEAD 认证加密（支持 `aes_256_gcm`/`chacha20_poly1305`），返回 `{密文, 认证标签}`。 |
+| `std::crypto::aead_decrypt(alg: String, key: Binary, nonce: Binary, aad: Binary, ciphertext: Binary, tag: Binary) -> Result<Binary, String>` | AEAD 认证解密并校验标签。 |
+| `std::crypto::pbkdf2(alg: String, password: Binary, salt: Binary, iterations: u64, key_len: u64) -> Result<Binary, String>` | 使用 PBKDF2-HMAC 派生指定长度的密钥。 |
+
+## 正则表达式（re）
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::re::run(subject: String, pattern: String) -> Result<Option<{u64, u64}>, String>` | 匹配首个子串并返回字节区间 `{start, len}`。 |
+| `std::re::find_all(subject: String, pattern: String) -> Result<Vec<String>, String>` | 返回所有匹配子串。 |
+| `std::re::replace(subject: String, pattern: String, replacement: String, global: bool) -> Result<String, String>` | 替换首个或全部匹配子串。 |
+| `std::re::split(subject: String, pattern: String) -> Result<Vec<String>, String>` | 按正则模式切分字符串。 |
+
+## 二进制检索与变换（binary）
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::binary::matches(subject: Binary, pattern: Binary) -> Vec<{u64, u64}>` | 返回所有不重叠匹配的 `{pos, len}` 列表。 |
+| `std::binary::split(subject: Binary, pattern: Binary, global: bool) -> Vec<Binary>` | 按字节模式切分一次或全部。 |
+| `std::binary::replace(subject: Binary, pattern: Binary, replacement: Binary, global: bool) -> Result<Binary, String>` | 替换首个或全部匹配的字节模式。 |
+| `std::binary::copy(subject: Binary, count: u64) -> Result<Binary, String>` | 重复拼接二进制数据指定次数。 |

@@ -1,0 +1,165 @@
+//! 仿 Erlang `ordsets` 的有序无重复集合模块（升序 `Vec<T>` + 二分查找 + 线性归并）。
+module std_ordsets.
+export_all.
+
+/// 创建空有序集合，对应 Erlang `ordsets:new/0`。
+new<T>(): Vec<T> -> vec:new().
+
+/// 判断是否为空，对应 Erlang `ordsets:is_empty/1`。
+is_empty<T>(s: Vec<T>): bool -> len(s) == 0.
+
+/// 返回元素数量，对应 Erlang `ordsets:size/1`。
+size<T>(s: Vec<T>): u64 -> len(s).
+
+/// 二分查找判断元素是否在有序集合中，对应 Erlang `ordsets:is_element/2`。
+is_element<T>(elem: T, s: Vec<T>): bool ->
+    lo: u64 = 0,
+    hi: u64 = len(s),
+    while lo < hi begin
+        mid = lo + (hi - lo) / 2;
+        if s[mid] == elem -> return true;
+           s[mid] < elem -> lo = mid + 1;
+           _ -> hi = mid
+        end
+    end,
+    false.
+
+/// 有序插入元素（已存在则不重复），对应 Erlang `ordsets:add_element/2`。
+add_element<T>(elem: T, s: Vec<T>): Vec<T> ->
+    out: Vec<T> = vec:new(),
+    n = len(s),
+    inserted = false,
+    i: u64 = 0,
+    while i < n begin
+        cur = clone(s[i]);
+        if (not inserted) andalso cur == elem -> begin
+            vec:push(out, cur);
+            inserted = true;
+        end; (not inserted) andalso elem < cur -> begin
+            vec:push(out, clone(elem));
+            vec:push(out, cur);
+            inserted = true;
+        end; _ -> begin
+            vec:push(out, cur);
+        end end
+        i += 1;
+    end,
+    if not inserted -> begin vec:push(out, elem); end end,
+    out.
+
+/// 删除指定元素，对应 Erlang `ordsets:del_element/2`。
+del_element<T>(elem: T, s: Vec<T>): Vec<T> ->
+    out: Vec<T> = vec:new(),
+    n = len(s),
+    i: u64 = 0,
+    while i < n begin
+        if s[i] != elem -> begin vec:push(out, clone(s[i])); end end
+        i += 1;
+    end,
+    out.
+
+/// 从无序列表构造有序集合，对应 Erlang `ordsets:from_list/1`。
+from_list<T>(xs: Vec<T>): Vec<T> ->
+    out: Vec<T> = vec:new(),
+    n = len(xs),
+    i: u64 = 0,
+    while i < n begin
+        out = add_element(clone(xs[i]), out);
+        i += 1;
+    end,
+    out.
+
+/// 返回底层有序列表，对应 Erlang `ordsets:to_list/1`。
+to_list<T>(s: Vec<T>): Vec<T> -> s.
+
+/// 线性归并求并集，对应 Erlang `ordsets:union/2`。
+union<T>(a: Vec<T>, b: Vec<T>): Vec<T> ->
+    out: Vec<T> = vec:new(),
+    na = len(a),
+    nb = len(b),
+    i: u64 = 0,
+    j: u64 = 0,
+    while i < na andalso j < nb begin
+        if a[i] < b[j] -> begin
+            vec:push(out, clone(a[i]));
+            i += 1;
+        end; b[j] < a[i] -> begin
+            vec:push(out, clone(b[j]));
+            j += 1;
+        end; _ -> begin
+            vec:push(out, clone(a[i]));
+            i += 1;
+            j += 1;
+        end end
+    end,
+    while i < na begin vec:push(out, clone(a[i])); i += 1; end,
+    while j < nb begin vec:push(out, clone(b[j])); j += 1; end,
+    out.
+
+/// 线性归并求交集，对应 Erlang `ordsets:intersection/2`。
+intersection<T>(a: Vec<T>, b: Vec<T>): Vec<T> ->
+    out: Vec<T> = vec:new(),
+    na = len(a),
+    nb = len(b),
+    i: u64 = 0,
+    j: u64 = 0,
+    while i < na andalso j < nb begin
+        if a[i] < b[j] -> begin i += 1; end;
+           b[j] < a[i] -> begin j += 1; end;
+           _ -> begin
+               vec:push(out, clone(a[i]));
+               i += 1;
+               j += 1;
+           end
+        end
+    end,
+    out.
+
+/// 线性归并求差集（`a \ b`），对应 Erlang `ordsets:subtract/2`。
+subtract<T>(a: Vec<T>, b: Vec<T>): Vec<T> ->
+    out: Vec<T> = vec:new(),
+    na = len(a),
+    nb = len(b),
+    i: u64 = 0,
+    j: u64 = 0,
+    while i < na andalso j < nb begin
+        if a[i] < b[j] -> begin
+            vec:push(out, clone(a[i]));
+            i += 1;
+        end; b[j] < a[i] -> begin
+            j += 1;
+        end; _ -> begin
+            i += 1;
+            j += 1;
+        end end
+    end,
+    while i < na begin vec:push(out, clone(a[i])); i += 1; end,
+    out.
+
+/// 判断 `a` 是否为 `b` 的子集，对应 Erlang `ordsets:is_subset/2`。
+is_subset<T>(a: Vec<T>, b: Vec<T>): bool ->
+    na = len(a),
+    nb = len(b),
+    i: u64 = 0,
+    j: u64 = 0,
+    while i < na andalso j < nb begin
+        if a[i] < b[j] -> begin return false; end;
+           b[j] < a[i] -> begin j += 1; end;
+           _ -> begin i += 1; j += 1; end
+        end
+    end,
+    i == na.
+
+/// 判断两个有序集合是否不相交，对应 Erlang `ordsets:is_disjoint/2`。
+is_disjoint<T>(a: Vec<T>, b: Vec<T>): bool ->
+    na = len(a),
+    nb = len(b),
+    i: u64 = 0,
+    j: u64 = 0,
+    while i < na andalso j < nb begin
+        if a[i] < b[j] -> begin i += 1; end;
+           b[j] < a[i] -> begin j += 1; end;
+           _ -> begin return false; end
+        end
+    end,
+    true.

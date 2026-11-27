@@ -1,0 +1,31 @@
+//! 仿 Erlang `re` 的线性时间正则表达式模块（Thompson NFA，免疫 ReDoS）。
+module std_re.
+export_all.
+
+/// 查找首次匹配的 `{字节偏移, 字节长度}`，未匹配返回 `Ok(None)`，对应 Erlang `re:run/2`。
+run(subject: String, pattern: String): Result<Option<{u64, u64}>, String> ->
+    std::re::run(subject, pattern).
+
+/// 判断字符串是否匹配正则。
+is_match(subject: String, pattern: String): Result<bool, String> ->
+    found = std::re::run(subject, pattern)?,
+    case found of
+        Some(_) -> Ok(true);
+        None -> Ok(false)
+    end.
+
+/// 返回所有不重叠匹配的子串。
+find_all(subject: String, pattern: String): Result<Vec<String>, String> ->
+    std::re::find_all(subject, pattern).
+
+/// 替换首次匹配的子串，对应 Erlang `re:replace/3`。
+replace(subject: String, pattern: String, replacement: String): Result<String, String> ->
+    std::re::replace(subject, pattern, replacement, false).
+
+/// 全局替换所有匹配子串，对应 Erlang `re:replace/4`（`global`）。
+replace_all(subject: String, pattern: String, replacement: String): Result<String, String> ->
+    std::re::replace(subject, pattern, replacement, true).
+
+/// 按正则切分字符串，对应 Erlang `re:split/2`。
+split(subject: String, pattern: String): Result<Vec<String>, String> ->
+    std::re::split(subject, pattern).

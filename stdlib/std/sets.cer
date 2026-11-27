@@ -1,0 +1,105 @@
+//! 仿 Erlang `sets` 的纯 `.cer` 集合模块（基于 `Map<T, bool>`，支持集合代运算）。
+module std_sets.
+export [Set, new/0, is_empty/1, size/1, is_element/2, add_element/2, del_element/2,
+        to_list/1, from_list/1, union/2, intersection/2, subtract/2, is_subset/2, is_disjoint/2].
+
+/// 基于 Map 实现的无重复集合。
+struct Set<T> { entries: Map<T, bool> }
+
+/// 创建空集合，对应 Erlang `sets:new/0`。
+new<T>(): Set<T> -> Set { entries: map:new() }.
+
+/// 判断集合是否为空，对应 Erlang `sets:is_empty/1`。
+is_empty<T>(s: Set<T>): bool -> len(s.entries) == 0.
+
+/// 返回集合元素数量，对应 Erlang `sets:size/1`。
+size<T>(s: Set<T>): u64 -> len(s.entries).
+
+/// 判断元素是否在集合中，对应 Erlang `sets:is_element/2`。
+is_element<T>(elem: T, s: Set<T>): bool -> map:has(s.entries, elem).
+
+/// 添加元素并返回新集合，对应 Erlang `sets:add_element/2`。
+add_element<T>(elem: T, s: Set<T>): Set<T> ->
+    out = clone(s),
+    map:put(out.entries, elem, true),
+    out.
+
+/// 删除元素并返回新集合，对应 Erlang `sets:del_element/2`。
+del_element<T>(elem: T, s: Set<T>): Set<T> ->
+    out = clone(s),
+    map:remove(out.entries, elem),
+    out.
+
+/// 转为列表，对应 Erlang `sets:to_list/1`。
+to_list<T>(s: Set<T>): Vec<T> ->
+    [k || k := _ <- s.entries].
+
+/// 从列表构造集合，对应 Erlang `sets:from_list/1`。
+from_list<T>(xs: Vec<T>): Set<T> ->
+    entries: Map<T, bool> = map:new(),
+    n = len(xs),
+    i: u64 = 0,
+    while i < n begin
+        map:put(entries, clone(xs[i]), true);
+        i += 1;
+    end,
+    Set { entries }.
+
+/// 并集，对应 Erlang `sets:union/2`。
+union<T>(a: Set<T>, b: Set<T>): Set<T> ->
+    out = clone(a),
+    ks = [k || k := _ <- b.entries],
+    n = len(ks),
+    i: u64 = 0,
+    while i < n begin
+        map:put(out.entries, clone(ks[i]), true);
+        i += 1;
+    end,
+    out.
+
+/// 交集，对应 Erlang `sets:intersection/2`。
+intersection<T>(a: Set<T>, b: Set<T>): Set<T> ->
+    entries: Map<T, bool> = map:new(),
+    ks = [k || k := _ <- a.entries],
+    n = len(ks),
+    i: u64 = 0,
+    while i < n begin
+        k = clone(ks[i]);
+        if map:has(b.entries, clone(k)) -> begin map:put(entries, k, true); end end
+        i += 1;
+    end,
+    Set { entries }.
+
+/// 差集（`a \ b`），对应 Erlang `sets:subtract/2`。
+subtract<T>(a: Set<T>, b: Set<T>): Set<T> ->
+    out = clone(a),
+    ks = [k || k := _ <- b.entries],
+    n = len(ks),
+    i: u64 = 0,
+    while i < n begin
+        map:remove(out.entries, clone(ks[i]));
+        i += 1;
+    end,
+    out.
+
+/// 判断 `a` 是否为 `b` 的子集，对应 Erlang `sets:is_subset/2`。
+is_subset<T>(a: Set<T>, b: Set<T>): bool ->
+    ks = [k || k := _ <- a.entries],
+    n = len(ks),
+    i: u64 = 0,
+    while i < n begin
+        if not map:has(b.entries, clone(ks[i])) -> return false; end
+        i += 1;
+    end,
+    true.
+
+/// 判断两个集合是否不相交，对应 Erlang `sets:is_disjoint/2`。
+is_disjoint<T>(a: Set<T>, b: Set<T>): bool ->
+    ks = [k || k := _ <- a.entries],
+    n = len(ks),
+    i: u64 = 0,
+    while i < n begin
+        if map:has(b.entries, clone(ks[i])) -> return false; end
+        i += 1;
+    end,
+    true.

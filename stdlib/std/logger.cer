@@ -1,0 +1,70 @@
+//! 仿 Erlang `logger` 的分级与结构化日志模块（纯 `.cer`，100% 走 Cranelift JIT）。
+module std_logger.
+export_all.
+
+/// DEBUG 级别（10）。
+level_debug(): u64 -> 10.
+
+/// INFO 级别（20）。
+level_info(): u64 -> 20.
+
+/// NOTICE 级别（30）。
+level_notice(): u64 -> 30.
+
+/// WARNING 级别（40）。
+level_warning(): u64 -> 40.
+
+/// ERROR 级别（50）。
+level_error(): u64 -> 50.
+
+/// 返回日志级别的可读标签。
+level_name(level: u64): String ->
+    if
+        level >= 50 -> "ERROR";
+        level >= 40 -> "WARN";
+        level >= 30 -> "NOTICE";
+        level >= 20 -> "INFO";
+        _ -> "DEBUG"
+    end.
+
+/// 判断当前级别是否达到最小输出阈值。
+should_log(min_level: u64, level: u64): bool ->
+    level >= min_level.
+
+/// 格式化单行分级日志：`[LEVEL] [tag] msg`。
+format(level: u64, tag: String, msg: String): String ->
+    str:concat("[", str:concat(level_name(level), str:concat("] [", str:concat(tag, str:concat("] ", msg))))).
+
+/// 格式化带结构化 `key=value` 字段的日志行。
+format_kv(level: u64, tag: String, msg: String, fields: Vec<{String, String}>): String ->
+    out = format(level, tag, msg),
+    n = len(fields),
+    i: u64 = 0,
+    while i < n begin
+        {k, v} = clone(fields[i]);
+        out = str:concat(out, str:concat(" ", str:concat(k, str:concat("=", v))));
+        i += 1;
+    end,
+    out.
+
+/// 若 `level >= min_level` 则输出日志并返回 `true`，否则静默返回 `false`。
+log(min_level: u64, level: u64, tag: String, msg: String): bool ->
+    if level < min_level -> return false; end,
+    print(str:concat(format(level, tag, msg), "\n")),
+    true.
+
+/// DEBUG 便捷输出。
+debug(min_level: u64, tag: String, msg: String): bool ->
+    log(min_level, 10, tag, msg).
+
+/// INFO 便捷输出。
+info(min_level: u64, tag: String, msg: String): bool ->
+    log(min_level, 20, tag, msg).
+
+/// WARNING 便捷输出。
+warning(min_level: u64, tag: String, msg: String): bool ->
+    log(min_level, 40, tag, msg).
+
+/// ERROR 便捷输出。
+error(min_level: u64, tag: String, msg: String): bool ->
+    log(min_level, 50, tag, msg).

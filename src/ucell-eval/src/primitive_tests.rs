@@ -1055,3 +1055,206 @@ fn actor_request_reply_keeps_atom_names_and_wire_types() {
     let text_tuple = ValueShape::tuple([ValueShape::HeapText, ValueShape::I64]);
     assert!(ucellc_actor::nested_contract::decode_typed(&text_tuple, &carrier).is_err());
 }
+
+#[test]
+fn erlang_tier2_stdlib_modules_run_on_cranelift_jit() {
+    let source = r##"main(): Result<bool, String> ->
+        raw = std_string:to_bytes("hello erlang zip and zlib! hello erlang zip and zlib!"),
+        // zlib
+        z = zlib:compress(clone(raw))?,
+        uz = zlib:uncompress(z)?,
+        gz = zlib:gzip(clone(raw))?,
+        ugz = zlib:gunzip(gz)?,
+        crc_ok = zlib:crc32(clone(raw)) == zlib:crc32(uz) andalso zlib:adler32(clone(raw)) == zlib:adler32(ugz),
+        // zip
+        files: Vec<{String, Binary}> = vec:new(),
+        vec:push(files, {"docs/readme.txt", clone(raw)}),
+        vec:push(files, {"empty.bin", <<>>}),
+        archive = zip:create(files)?,
+        dir = zip:list_dir(clone(archive))?,
+        got = zip:extract_file(clone(archive), "docs/readme.txt")?,
+        zip_ok = len(dir) == 2 andalso case got of Some(b) -> len(b) == len(raw); None -> false end,
+        // base64
+        b64 = base64:encode(clone(raw)),
+        b64_back = base64:decode(b64)?,
+        b64_ok = len(b64_back) == len(raw),
+        // crypto
+        digest = crypto:sha256(std_string:to_bytes("abc"))?,
+        mac = crypto:hmac_sha256(std_string:to_bytes("key"), std_string:to_bytes("msg"))?,
+        crypto_ok = str:eq(std_binary:to_hex(clone(digest)), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+            andalso crypto:hash_equals(clone(mac), mac),
+        // re
+        matched = re:is_match("order-2026-ok", "^order-[0-9]+-[a-z]+$")?,
+        replaced = re:replace_all("a1b22c333", "[0-9]+", "#")?,
+        parts = re:split("one,two,three", ",")?,
+        re_ok = matched andalso str:eq(replaced, "a#b#c#") andalso len(parts) == 3,
+        // json & binary short aliases
+        j = json:parse("{\"k\":7}")?,
+        alias_ok = (json:as_i64(json:get(j, "k") ?? json:null()) ?? 0) == 7
+            andalso binary:starts_with(raw, std_string:to_bytes("hello")),
+        Ok(crc_ok andalso zip_ok andalso b64_ok andalso crypto_ok andalso re_ok andalso alias_ok)."##;
+    let exec = run(source);
+    assert_eq!(exec.outcome.stats.backend, "cranelift-jit", "Tier-2 modules must stay on Cranelift JIT");
+    assert_eq!(exec.outcome.reply, Some(Value::Ok(Box::new(Value::Bool(true)))), "{:?}", exec.outcome.error);
+}
+
+#[test]
+fn erlang_tier1_collections_run_on_cranelift_jit() {
+    let source = r#"
+check_lists(): bool ->
+    seq = lists:seq(1, 5),
+    rev = lists:reverse(clone(seq)),
+    lists:sum(clone(seq)) == 15
+        andalso (lists:nth(1, clone(rev)) ?? 0) == 5
+        andalso len(lists:usort(vec_from([3, 1, 2, 1, 3]))) == 3
+        andalso lists:member(4, seq).
+
+check_maps_and_proplists(): bool ->
+    m0: Map<String, i64> = maps:new(),
+    m1 = maps:put("a", 1, m0),
+    m2 = maps:put("b", 2, m1),
+    maps_ok = maps:size(clone(m2)) == 2
+        andalso maps:get("b", clone(m2), 0) == 2
+        andalso maps:get("z", clone(m2), 99) == 99
+        andalso len(maps:keys(m2)) == 2,
+    pl: Vec<{String, i64}> = vec:new(),
+    vec:push(pl, {"port", 8080}),
+    vec:push(pl, {"port", 9090}),
+    vec:push(pl, {"tls", 1}),
+    pl_ok = proplists:get_value("port", clone(pl), 0) == 8080
+        andalso len(proplists:get_all_values("port", clone(pl))) == 2
+        andalso proplists:is_defined("tls", clone(pl))
+        andalso len(proplists:delete("port", pl)) == 1,
+    maps_ok andalso pl_ok.
+
+check_sets_and_queue(): bool ->
+    s1 = sets:from_list(vec_from([1, 2, 3])),
+    s2 = sets:from_list(vec_from([3, 4])),
+    sets_ok = sets:size(sets:union(clone(s1), clone(s2))) == 4
+        andalso sets:size(sets:intersection(clone(s1), clone(s2))) == 1
+        andalso sets:size(sets:subtract(s1, s2)) == 2,
+    o1 = ordsets:from_list(vec_from([5, 1, 3, 1])),
+    o2 = ordsets:from_list(vec_from([3, 4, 5])),
+    ordsets_ok = ordsets:size(clone(o1)) == 3
+        andalso ordsets:is_element(3, clone(o1))
+        andalso ordsets:size(ordsets:intersection(clone(o1), clone(o2))) == 2
+        andalso ordsets:size(ordsets:subtract(o1, o2)) == 1,
+    q: queue::Queue<i64> = queue:new(),
+    q = queue:push(q, 10),
+    q = queue:push(q, 20),
+    {_, first_q} = queue:pop(q),
+    sets_ok andalso ordsets_ok andalso (first_q ?? 0) == 10.
+
+main(): bool ->
+    check_lists() andalso check_maps_and_proplists() andalso check_sets_and_queue().
+"#;
+    let exec = run(source);
+    assert_eq!(exec.outcome.stats.backend, "cranelift-jit", "Tier-1 collection modules must stay on Cranelift JIT");
+    assert_eq!(exec.outcome.reply, Some(Value::Bool(true)), "{:?}", exec.outcome.error);
+}
+
+#[test]
+fn erlang_tier1_filename_calendar_uri_run_on_cranelift_jit() {
+    let source = r#"
+check_filename(): bool ->
+    joined = filename:join("/usr/local", "bin/ucell.cer"),
+    str:eq(filename:basename(clone(joined)), "ucell.cer")
+        andalso str:eq(filename:dirname(clone(joined)), "/usr/local/bin")
+        andalso str:eq(filename:extension(clone(joined)), ".cer")
+        andalso str:eq(filename:rootname(clone(joined)), "/usr/local/bin/ucell")
+        andalso str:eq(filename:pathtype(joined), "absolute").
+
+check_calendar(): bool ->
+    calendar:is_leap_year(2024)
+        andalso (not calendar:is_leap_year(2023))
+        andalso calendar:date_to_gregorian_days(1970, 1, 1) == 719528
+        andalso calendar:day_of_the_week(1970, 1, 1) == 4
+        andalso calendar:datetime_to_unix_seconds(1970, 1, 1, 0, 0, 0) == 0.
+
+check_uri(): Result<bool, String> ->
+    parsed = uri_string:parse("https://user@example.com:8443/a/b?x=1#top"),
+    rebuilt = uri_string:recompose(clone(parsed)),
+    enc = uri_string:percent_encode("hello world/中文"),
+    dec = uri_string:percent_decode(enc)?,
+    qp: Vec<{String, String}> = vec:new(),
+    vec:push(qp, {"k", "a b"}),
+    vec:push(qp, {"n", "1"}),
+    qs = uri_string:compose_query(qp),
+    qback = uri_string:dissect_query(clone(qs))?,
+    Ok(str:eq(rebuilt, "https://user@example.com:8443/a/b?x=1#top")
+        andalso str:eq(dec, "hello world/中文")
+        andalso len(qback) == 2).
+
+main(): Result<bool, String> ->
+    uri_ok = check_uri()?,
+    Ok(check_filename() andalso check_calendar() andalso uri_ok).
+"#;
+    let exec = run(source);
+    assert_eq!(exec.outcome.stats.backend, "cranelift-jit", "Tier-1 utility modules must stay on Cranelift JIT");
+    assert_eq!(exec.outcome.reply, Some(Value::Ok(Box::new(Value::Bool(true)))), "{:?}", exec.outcome.error);
+}
+
+#[test]
+fn erlang_extended_crypto_binary_zip_queue_lists_calendar_run_on_cranelift_jit() {
+    let source = r#"
+check_aead(): Result<bool, String> ->
+    key = crypto:pbkdf2_hmac("sha256", std_string:to_bytes("pw"), std_string:to_bytes("salt"), 10, 32)?,
+    iv = std_string:to_bytes("123456789012"),
+    aad = std_string:to_bytes("meta"),
+    msg = std_string:to_bytes("hello-erlang-world"),
+    {ct, tag} = crypto:aes_256_gcm_encrypt(clone(key), clone(iv), clone(msg), clone(aad))?,
+    plain = crypto:aes_256_gcm_decrypt(clone(key), clone(iv), clone(ct), clone(aad), clone(tag))?,
+    bad = crypto:aes_256_gcm_decrypt(key, iv, ct, std_string:to_bytes("tampered"), tag),
+    Ok(len(plain) == len(msg) andalso std_result:is_err(bad)).
+
+check_binary_ext(): Result<bool, String> ->
+    msg = std_string:to_bytes("hello-erlang-world"),
+    ms = binary:matches(clone(msg), std_string:to_bytes("-")),
+    sp = binary:split_all(clone(msg), std_string:to_bytes("-")),
+    rp = binary:replace_all(clone(msg), std_string:to_bytes("-"), std_string:to_bytes("_"))?,
+    cp = binary:copy(std_string:to_bytes("xy"), 3)?,
+    lcp = binary:longest_common_prefix(std_string:to_bytes("abcdef"), std_string:to_bytes("abcxyz")),
+    lcs = binary:longest_common_suffix(std_string:to_bytes("hello.cer"), std_string:to_bytes("world.cer")),
+    Ok(len(ms) == 2 andalso len(sp) == 3 andalso len(rp) == len(msg) andalso len(cp) == 6
+        andalso lcp == 3 andalso lcs == 4).
+
+check_zip_and_queue(): Result<bool, String> ->
+    files: Vec<{String, Binary}> = vec:new(),
+    vec:push(files, {"hello.txt", std_string:to_bytes("hi zip")}),
+    arc = zip:create(files)?,
+    has_it = zip:contains(clone(arc), "hello.txt")?,
+    names = zip:entry_names(clone(arc))?,
+    txt = zip:extract_text(arc, "hello.txt")?,
+    zip_ok = has_it andalso len(names) == 1 andalso str:eq(txt ?? "", "hi zip"),
+    q0: queue::Queue<i64> = queue:new(),
+    q1 = queue:in_back(2, queue:in_back(1, q0)),
+    q2 = queue:in_r(0, q1),
+    {head_v, q3} = queue:out(q2),
+    {tail_v, q4} = queue:out_r(q3),
+    q_ok = (head_v ?? -1) == 0 andalso (tail_v ?? -1) == 2 andalso (queue:peek(clone(q4)) ?? -1) == 1
+        andalso queue:member(1, q4),
+    Ok(zip_ok andalso q_ok).
+
+check_lists_and_calendar(): bool ->
+    {l, r} = lists:split(2, vec_from([10, 20, 30, 40])),
+    kvs: Vec<{String, i64}> = vec:new(),
+    vec:push(kvs, {"a", 1}),
+    vec:push(kvs, {"b", 2}),
+    kvs2 = lists:keyreplace("b", kvs, {"b", 99}),
+    lists_ok = len(l) == 2 andalso len(r) == 2
+        andalso lists:prefix(vec_from([10, 20]), vec_from([10, 20, 30]))
+        andalso lists:suffix(vec_from([20, 30]), vec_from([10, 20, 30]))
+        andalso lists:keymember("b", kvs2),
+    rfc = calendar:unix_seconds_to_rfc3339(0),
+    lists_ok andalso str:eq(rfc, "1970-01-01T00:00:00Z").
+
+main(): Result<bool, String> ->
+    a = check_aead()?,
+    b = check_binary_ext()?,
+    c = check_zip_and_queue()?,
+    Ok(a andalso b andalso c andalso check_lists_and_calendar()).
+"#;
+    let exec = run(source);
+    assert_eq!(exec.outcome.stats.backend, "cranelift-jit", "Extended Erlang modules must stay on Cranelift JIT");
+    assert_eq!(exec.outcome.reply, Some(Value::Ok(Box::new(Value::Bool(true)))), "{:?}", exec.outcome.error);
+}

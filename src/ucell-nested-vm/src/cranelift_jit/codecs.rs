@@ -12,7 +12,7 @@ use super::{
 };
 use crate::eval::{value_call_budget, Error};
 
-const OPS: [ValueBuiltin; 13] = [
+const OPS: [ValueBuiltin; 19] = [
     ValueBuiltin::TextEncodeUtf8,
     ValueBuiltin::TextDecodeUtf8,
     ValueBuiltin::BinaryHexEncode,
@@ -26,6 +26,12 @@ const OPS: [ValueBuiltin; 13] = [
     ValueBuiltin::TextLowerAscii,
     ValueBuiltin::TextUpperAscii,
     ValueBuiltin::HttpEncodeChunked,
+    ValueBuiltin::ZlibCompress,
+    ValueBuiltin::ZlibUncompress,
+    ValueBuiltin::ZlibGzip,
+    ValueBuiltin::ZlibGunzip,
+    ValueBuiltin::ZlibZip,
+    ValueBuiltin::ZlibUnzip,
 ];
 
 pub(super) enum Codec {

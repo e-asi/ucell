@@ -17,7 +17,7 @@ const CHILD_PREFIX:&str="__ucell_local_child_";
 const REMOTE_PREFIX:&str="__ucell_local_remote_";
 pub const REF_TYPE:&str="__ucell_local_correlation_ref";
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Kind{NodeInfo,NodeName,Nodes,MonitorNode,NodeDown,DemonitorNode,MonitorRemote,RemoteDown,DemonitorRemote,LinkRemote,UnlinkRemote,ReceiveRemoteExit,RemoteSpawn,RemoteSpawnStart,RemoteStop,RemoteGroupJoin,RemoteGroupLeave,RemoteGroupMembers,Remote,RemoteRequest,Spawn,Send,Call,Request,TryRequest,Receive,WaitAny,WaitAnyShutdown,CancelRequest,Post,MakeRef,RefEqual,SelfRef,Stop,SpawnScoped,AdoptScoped,ReceiveValue,ControllingProcess,Exit,Monitor,Down,Demonitor,Link,Unlink,Supervise,SuperviseStart,Supervision,SupervisionDrain,SupervisionBackoff,SupervisionInfo,Child,ChildStatus,ChildInfo,ChildReady,TerminateChild,RestartChild,Unsupervise,Register,Unregister,Whereis,TrapExit,ReceiveExit}
+pub enum Kind{NodeInfo,NodeName,Nodes,MonitorNode,NodeDown,DemonitorNode,MonitorRemote,RemoteDown,DemonitorRemote,LinkRemote,UnlinkRemote,ReceiveRemoteExit,RemoteSpawn,RemoteSpawnStart,RemoteStop,RemoteGroupJoin,RemoteGroupLeave,RemoteGroupMembers,Remote,RemoteRequest,Spawn,Send,SendAfter,CancelTimer,Call,Request,TryRequest,Receive,WaitAny,WaitAnyShutdown,CancelRequest,Post,MakeRef,RefEqual,SelfRef,Stop,SpawnScoped,AdoptScoped,ReceiveValue,ControllingProcess,Exit,Monitor,Down,Demonitor,Link,Unlink,Supervise,SuperviseStart,Supervision,SupervisionDrain,SupervisionBackoff,SupervisionInfo,Child,ChildStatus,ChildInfo,ChildReady,TerminateChild,RestartChild,Unsupervise,Register,Unregister,Whereis,TrapExit,ReceiveExit}
 pub fn is_remote_operation(kind:Kind)->bool{matches!(kind,Kind::NodeInfo|Kind::NodeName|Kind::Nodes|Kind::Remote|Kind::RemoteRequest|Kind::MonitorNode|Kind::NodeDown|Kind::DemonitorNode|Kind::MonitorRemote|Kind::RemoteDown|Kind::DemonitorRemote|Kind::LinkRemote|Kind::UnlinkRemote|Kind::ReceiveRemoteExit|Kind::RemoteSpawn|Kind::RemoteSpawnStart|Kind::RemoteStop|Kind::RemoteGroupJoin|Kind::RemoteGroupLeave|Kind::RemoteGroupMembers)}
 #[derive(Clone,Debug)]
 pub struct Operation{pub actor:String,pub handler:Option<u32>,pub kind:Kind}
@@ -72,7 +72,7 @@ fn operation(name:&str)->Option<Kind>{Some(match name{
  "link_remote"=>Kind::LinkRemote,"unlink_remote"=>Kind::UnlinkRemote,"receive_remote_exit"=>Kind::ReceiveRemoteExit,
  "remote_spawn"=>Kind::RemoteSpawn,"remote_spawn_start"=>Kind::RemoteSpawnStart,"remote_stop"=>Kind::RemoteStop,
  "remote_group_join"=>Kind::RemoteGroupJoin,"remote_group_leave"=>Kind::RemoteGroupLeave,"remote_group_members"=>Kind::RemoteGroupMembers,
- "spawn_scoped"=>Kind::SpawnScoped,"adopt_scoped"=>Kind::AdoptScoped,"task_result"=>Kind::ReceiveValue,"spawn"=>Kind::Spawn,"send"=>Kind::Send,"call"=>Kind::Call,"try_request"=>Kind::TryRequest,"request"=>Kind::Request,"receive"=>Kind::Receive,
+ "spawn_scoped"=>Kind::SpawnScoped,"adopt_scoped"=>Kind::AdoptScoped,"task_result"=>Kind::ReceiveValue,"spawn"=>Kind::Spawn,"send"=>Kind::Send,"send_after"=>Kind::SendAfter,"cancel_timer"=>Kind::CancelTimer,"call"=>Kind::Call,"try_request"=>Kind::TryRequest,"request"=>Kind::Request,"receive"=>Kind::Receive,
  "wait_any"=>Kind::WaitAny,"wait_any_or_shutdown"=>Kind::WaitAnyShutdown,"cancel_request"=>Kind::CancelRequest,"post"=>Kind::Post,"make_ref"=>Kind::MakeRef,"ref_eq"=>Kind::RefEqual,"self"=>Kind::SelfRef,"stop"=>Kind::Stop,
  "controlling_process"=>Kind::ControllingProcess,"exit"=>Kind::Exit,"monitor"=>Kind::Monitor,"down"=>Kind::Down,"demonitor"=>Kind::Demonitor,
  "link"=>Kind::Link,"unlink"=>Kind::Unlink,"supervise"=>Kind::Supervise,"child"=>Kind::Child,"unsupervise"=>Kind::Unsupervise,
@@ -83,7 +83,7 @@ fn operation(name:&str)->Option<Kind>{Some(match name{
  "trap_exit"=>Kind::TrapExit,"receive_exit"=>Kind::ReceiveExit,_=>return None,
 })}
 fn op_name(actor:&str,handler:Option<u32>,kind:Kind)->String{
- format!("{OP_PREFIX}{}_{}_{}",actor,match kind{Kind::LinkRemote=>"link_remote",Kind::UnlinkRemote=>"unlink_remote",Kind::ReceiveRemoteExit=>"receive_remote_exit",Kind::MonitorNode=>"monitor_node",Kind::NodeDown=>"node_down",Kind::DemonitorNode=>"demonitor_node",Kind::MonitorRemote=>"monitor_remote",Kind::RemoteDown=>"remote_down",Kind::DemonitorRemote=>"demonitor_remote",Kind::NodeInfo=>"node_info",Kind::NodeName=>"node_name",Kind::Nodes=>"nodes",Kind::Remote=>"remote",Kind::RemoteRequest=>"remote_request",Kind::SpawnScoped=>"spawn_scoped",Kind::AdoptScoped=>"adopt_scoped",Kind::ReceiveValue=>"task_result",Kind::Spawn=>"spawn",Kind::Send=>"send",Kind::Call=>"call",Kind::SelfRef=>"self",Kind::Stop=>"stop",
+ format!("{OP_PREFIX}{}_{}_{}",actor,match kind{Kind::LinkRemote=>"link_remote",Kind::UnlinkRemote=>"unlink_remote",Kind::ReceiveRemoteExit=>"receive_remote_exit",Kind::MonitorNode=>"monitor_node",Kind::NodeDown=>"node_down",Kind::DemonitorNode=>"demonitor_node",Kind::MonitorRemote=>"monitor_remote",Kind::RemoteDown=>"remote_down",Kind::DemonitorRemote=>"demonitor_remote",Kind::NodeInfo=>"node_info",Kind::NodeName=>"node_name",Kind::Nodes=>"nodes",Kind::Remote=>"remote",Kind::RemoteRequest=>"remote_request",Kind::SpawnScoped=>"spawn_scoped",Kind::AdoptScoped=>"adopt_scoped",Kind::ReceiveValue=>"task_result",Kind::Spawn=>"spawn",Kind::Send=>"send",Kind::SendAfter=>"send_after",Kind::CancelTimer=>"cancel_timer",Kind::Call=>"call",Kind::SelfRef=>"self",Kind::Stop=>"stop",
   Kind::ControllingProcess=>"controlling_process",Kind::Exit=>"exit",Kind::Monitor=>"monitor",Kind::Down=>"down",Kind::Demonitor=>"demonitor",Kind::Link=>"link",Kind::Unlink=>"unlink",
   Kind::Supervise=>"supervise",Kind::SuperviseStart=>"supervise_start",Kind::SupervisionDrain=>"supervision_drain",Kind::Supervision=>"supervision",Kind::SupervisionBackoff=>"supervision_backoff",Kind::SupervisionInfo=>"supervision_info",Kind::Child=>"child",Kind::ChildStatus=>"child_status",Kind::ChildInfo=>"child_info",Kind::ChildReady=>"child_ready",Kind::TerminateChild=>"terminate_child",Kind::RestartChild=>"restart_child",Kind::Unsupervise=>"unsupervise",Kind::Register=>"register",Kind::Unregister=>"unregister",Kind::Whereis=>"whereis",
   Kind::RemoteSpawn=>"remote_spawn",Kind::RemoteSpawnStart=>"remote_spawn_start",Kind::RemoteStop=>"remote_stop",Kind::RemoteGroupJoin=>"remote_group_join",Kind::RemoteGroupLeave=>"remote_group_leave",Kind::RemoteGroupMembers=>"remote_group_members",
@@ -243,6 +243,21 @@ impl Rewrite{
         let [receiver,Expr::Variable(actor),reason]=arguments.as_slice() else{return fail("operation expects ActorRef, Actor name and String");};
         if !self.actors.contains_key(actor){return fail("operation names an unknown Actor");}
         (actor.clone(),None,selected,vec![self.expr(receiver)?,self.expr(reason)?])
+       }else if selected==Kind::CancelTimer{
+        let [timer_id]=arguments.as_slice() else{return fail("cancel_timer expects timer_id: u64");};
+        ("ref".into(),None,selected,vec![self.expr(timer_id)?])
+       }else if selected==Kind::SendAfter{
+        let [delay_ms,receiver,message]=arguments.as_slice() else{return fail("send_after expects delay_ms, ActorRef and Actor::Handler(arguments)");};
+        let Expr::Call{callee,arguments}=message else{return fail("message selector must be Actor::Handler(arguments)");};
+        let Expr::Variable(selector)=callee.as_ref() else{return fail("message selector must be named");};
+        let (actor,handler)=selector.rsplit_once("::").ok_or_else(||CodegenError("message selector must name its Actor".into()))?;
+        let declaration=self.actors.get(actor).ok_or_else(||CodegenError("unknown message Actor".into()))?;
+        let handler=declaration.handlers.iter().find(|candidate|candidate.name==handler).ok_or_else(||CodegenError("unknown Actor Handler".into()))?;
+        if arguments.len()!=handler.params.len(){return fail("message argument count differs from Handler");}
+        let id=handler.message_id.ok_or_else(||CodegenError("local Actor Handler requires stable ID".into()))?;
+        let mut args=vec![self.expr(receiver)?,self.expr(delay_ms)?];
+        args.extend(arguments.iter().map(|value|self.expr(value)).collect::<Result<Vec<_>>>()?);
+        (actor.to_owned(),Some(id),selected,args)
        }else if !matches!(selected,Kind::Send|Kind::Call|Kind::Request|Kind::TryRequest|Kind::RemoteRequest){
         let [receiver,Expr::Variable(actor)]=arguments.as_slice() else{return fail("stop expects ActorRef and Actor name");};
         if !self.actors.contains_key(actor){return fail("operation names an unknown Actor");}
@@ -402,6 +417,7 @@ fn prepare_stage(program:&Program,ready:bool,signatures_only:bool,previous:Optio
   (Kind::WaitAny,vec![Type{name:"Vec".into(),arguments:vec![plain(REF_TYPE)]},plain("u64")],Type{name:"Result".into(),arguments:vec![Type{name:"Option".into(),arguments:vec![plain("u64")]},plain("String")]}),
   (Kind::WaitAnyShutdown,vec![Type{name:"Vec".into(),arguments:vec![plain(REF_TYPE)]},plain("u64")],Type{name:"Result".into(),arguments:vec![Type{name:"Option".into(),arguments:vec![plain("u64")]},plain("String")]}),
   (Kind::CancelRequest,vec![plain(REF_TYPE)],plain("bool")),
+  (Kind::CancelTimer,vec![plain("u64")],plain("bool")),
  ]{
   let name=op_name("ref",None,kind);operations.insert(name.clone(),Operation{actor:"ref".into(),handler:None,kind});
   signatures.push(Item::Function(signature(name,params.into_iter().enumerate().map(|(index,ty)|Parameter{name:format!("{PREFIX}arg{index}"),ty}).collect(),Some(output))));
@@ -493,12 +509,14 @@ fn prepare_stage(program:&Program,ready:bool,signatures_only:bool,previous:Optio
     parameters.extend(handler.params.iter().map(|param|rewrite.param(param)).collect::<Result<Vec<_>>>()?);
     signatures.push(Item::Function(signature(name,parameters,Some(child(&actor.name)))));
    }
-   for kind in [Kind::Send,Kind::Call,Kind::Request,Kind::TryRequest,Kind::RemoteRequest,Kind::Receive,Kind::ReceiveValue,Kind::Post]{
+   for kind in [Kind::Send,Kind::SendAfter,Kind::Call,Kind::Request,Kind::TryRequest,Kind::RemoteRequest,Kind::Receive,Kind::ReceiveValue,Kind::Post]{
     if matches!(kind,Kind::Request|Kind::TryRequest|Kind::RemoteRequest|Kind::Receive|Kind::ReceiveValue|Kind::Post)&&handler.output.is_none(){continue;}
     let name=op_name(&actor.name,Some(id),kind);
     if operations.insert(name.clone(),Operation{actor:actor.name.clone(),handler:Some(id),kind}).is_some(){return fail("duplicate local Handler ID");}
-    let mut params=vec![Parameter{name:format!("{PREFIX}receiver"),ty:if kind==Kind::RemoteRequest{remote(&actor.name)}else{reference(&actor.name)}}];params.extend(handler.params.iter().map(|p|rewrite.param(p)).collect::<Result<Vec<_>>>()?);
-    let output=if kind==Kind::Call{handler.output.as_ref().map(|ty|rewrite.ty(ty)).transpose()?}else{None};
+    let mut params=vec![Parameter{name:format!("{PREFIX}receiver"),ty:if kind==Kind::RemoteRequest{remote(&actor.name)}else{reference(&actor.name)}}];
+    if kind==Kind::SendAfter{params.push(Parameter{name:format!("{PREFIX}delay_ms"),ty:plain("u64")});}
+    params.extend(handler.params.iter().map(|p|rewrite.param(p)).collect::<Result<Vec<_>>>()?);
+    let output=if kind==Kind::Call{handler.output.as_ref().map(|ty|rewrite.ty(ty)).transpose()?}else if kind==Kind::SendAfter{Some(plain("u64"))}else{None};
     let (params,output)=if matches!(kind,Kind::Request|Kind::TryRequest|Kind::RemoteRequest){(params,Some(if kind==Kind::TryRequest{Type{name:"Result".into(),arguments:vec![plain(REF_TYPE),plain("String")]}}else{plain(REF_TYPE)}))}else if kind==Kind::Post{
      (vec![Parameter{name:format!("{PREFIX}receiver"),ty:reference(&actor.name)},Parameter{name:format!("{PREFIX}ref"),ty:plain(REF_TYPE)},
       Parameter{name:format!("{PREFIX}payload"),ty:rewrite.ty(handler.output.as_ref().unwrap())?}],None)

@@ -1,17 +1,23 @@
-//! 双栈实现的先进先出（FIFO）队列模块。
+//! 双栈实现的先进先出（FIFO）双端队列模块（兼容既有 `push`/`pop` 与 Erlang `queue` 接口）。
 module std_queue.
-export [Queue, new/0, size/1, push/2, pop/1].
+export [Queue, new/0, size/1, is_empty/1, push/2, pop/1,
+        in_back/2, in_r/2, out/1, out_r/1, peek/1, peek_r/1,
+        reverse/1, join/2, to_list/1, from_list/1, member/2].
 
-/// 基于入队/出队双向量实现的先进先出队列。
+/// 基于入队/出队双向量实现的先进先出双端队列。
 struct Queue<T> { incoming: Vec<T>, outgoing: Vec<T> }
 
-/// 创建一个空队列。
+/// 创建一个空队列，对应 Erlang `queue:new/0`。
 new<T>(): Queue<T> ->
     Queue { incoming: vec:new(), outgoing: vec:new() }.
 
-/// 返回队列当前的元素个数。
+/// 返回队列当前的元素个数，对应 Erlang `queue:len/1`。
 size<T>(queue: Queue<T>): u64 ->
     len(queue.incoming) + len(queue.outgoing).
+
+/// 判断队列是否为空，对应 Erlang `queue:is_empty/1`。
+is_empty<T>(queue: Queue<T>): bool ->
+    len(queue.incoming) + len(queue.outgoing) == 0.
 
 /// 将元素压入队尾，返回更新后的队列。
 push<T>(queue: Queue<T>, value: T): Queue<T> ->
@@ -27,3 +33,88 @@ pop<T>(queue: Queue<T>): {Queue<T>, Option<T>} ->
     end end,
     value = vec:pop(queue.outgoing),
     {queue, value}.
+
+/// 将元素插入队尾（参数顺序对齐 Erlang `queue:in/2`，因 `in` 为循环保留字命名为 `in_back`）。
+in_back<T>(item: T, q: Queue<T>): Queue<T> ->
+    out = clone(q),
+    vec:push(out.incoming, item),
+    out.
+
+/// 将元素插入队首（参数顺序对齐 Erlang `queue:in_r/2`）。
+in_r<T>(item: T, q: Queue<T>): Queue<T> ->
+    out = clone(q),
+    vec:push(out.outgoing, item),
+    out.
+
+/// 弹出队首元素，返回 `{Option<T>, 更新后的队列}`（对齐 Erlang `queue:out/1`）。
+out<T>(q: Queue<T>): {Option<T>, Queue<T>} ->
+    {next, value} = pop(q),
+    {value, next}.
+
+/// 弹出队尾元素，返回 `{Option<T>, 更新后的队列}`（对齐 Erlang `queue:out_r/1`）。
+out_r<T>(q: Queue<T>): {Option<T>, Queue<T>} ->
+    next = clone(q),
+    if len(next.incoming) == 0 -> begin
+        next.incoming = clone(next.outgoing);
+        next.outgoing = vec:new();
+        vec_reverse(next.incoming);
+    end end,
+    value = vec:pop(next.incoming),
+    {value, next}.
+
+/// 查看队首元素但不弹出，对应 Erlang `queue:peek/1`。
+peek<T>(q: Queue<T>): Option<T> ->
+    no = len(q.outgoing),
+    if no > 0 -> return Some(clone(q.outgoing[no - 1])); end,
+    if len(q.incoming) > 0 -> return Some(clone(q.incoming[0])); end,
+    None.
+
+/// 查看队尾元素但不弹出，对应 Erlang `queue:peek_r/1`。
+peek_r<T>(q: Queue<T>): Option<T> ->
+    ni = len(q.incoming),
+    if ni > 0 -> return Some(clone(q.incoming[ni - 1])); end,
+    if len(q.outgoing) > 0 -> return Some(clone(q.outgoing[0])); end,
+    None.
+
+/// 反转队列，对应 Erlang `queue:reverse/1`。
+reverse<T>(q: Queue<T>): Queue<T> ->
+    Queue { incoming: clone(q.outgoing), outgoing: clone(q.incoming) }.
+
+/// 按队首到队尾顺序转为列表，对应 Erlang `queue:to_list/1`。
+to_list<T>(q: Queue<T>): Vec<T> ->
+    out = clone(q.outgoing),
+    vec_reverse(out),
+    n = len(q.incoming),
+    i: u64 = 0,
+    while i < n begin
+        vec:push(out, clone(q.incoming[i]));
+        i += 1;
+    end,
+    out.
+
+/// 从列表构造队列（表头在队首），对应 Erlang `queue:from_list/1`。
+from_list<T>(xs: Vec<T>): Queue<T> ->
+    Queue { incoming: clone(xs), outgoing: vec:new() }.
+
+/// 拼接两个队列（`q2` 接在 `q1` 之后），对应 Erlang `queue:join/2`。
+join<T>(q1: Queue<T>, q2: Queue<T>): Queue<T> ->
+    xs = to_list(q1),
+    ys = to_list(q2),
+    n = len(ys),
+    i: u64 = 0,
+    while i < n begin
+        vec:push(xs, clone(ys[i]));
+        i += 1;
+    end,
+    Queue { incoming: xs, outgoing: vec:new() }.
+
+/// 判断元素是否在队列中，对应 Erlang `queue:member/2`。
+member<T>(item: T, q: Queue<T>): bool ->
+    xs = to_list(q),
+    n = len(xs),
+    i: u64 = 0,
+    while i < n begin
+        if xs[i] == item -> return true; end
+        i += 1;
+    end,
+    false.

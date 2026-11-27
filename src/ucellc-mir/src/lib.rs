@@ -7,6 +7,7 @@ pub mod traits;
 pub mod sum_layout;
 pub mod ordered_map;
 pub mod codecs;
+pub mod const_table;
 pub mod heap_codec;
 pub mod owned_boundary;
 pub mod http;

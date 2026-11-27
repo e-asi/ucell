@@ -1,0 +1,219 @@
+//! 仿 Erlang `uri_string` 的纯 `.cer` RFC 3986 URI 解析、重组与百分比编解码模块。
+module std_uri_string.
+export_all.
+
+is_unreserved(b: u64): bool ->
+    (b >= 65 andalso b <= 90)
+    orelse (b >= 97 andalso b <= 122)
+    orelse (b >= 48 andalso b <= 57)
+    orelse b == 45 orelse b == 46 orelse b == 95 orelse b == 126.
+
+hex_digit(v: u64): String ->
+    str:slice("0123456789ABCDEF", v, v + 1).
+
+from_hex_byte(b: u64): Option<u64> ->
+    if
+        b >= 48 andalso b <= 57 -> Some(b - 48);
+        b >= 65 andalso b <= 70 -> Some(b - 55);
+        b >= 97 andalso b <= 102 -> Some(b - 87);
+        _ -> None
+    end.
+
+/// RFC 3986 百分比编码，保留 `A-Z a-z 0-9 - . _ ~`。
+percent_encode(text: String): String ->
+    bytes = std::text::encode_utf8(clone(text)),
+    n = len(bytes),
+    out = "",
+    i: u64 = 0,
+    while i < n begin
+        b = bytes[i];
+        if is_unreserved(b) -> begin
+            out = str:concat(out, str:slice(clone(text), i, i + 1));
+        end; _ -> begin
+            hi = hex_digit(b / 16);
+            lo = hex_digit(b % 16);
+            out = str:concat(out, str:concat("%", str:concat(hi, lo)));
+        end end
+        i += 1;
+    end,
+    out.
+
+/// RFC 3986 百分比解码（同时支持 UTF-8 字节序列），非法转义返回 `Err`。
+percent_decode(text: String): Result<String, String> ->
+    bytes = std::text::encode_utf8(text),
+    n = len(bytes),
+    hex_str = "",
+    i: u64 = 0,
+    while i < n begin
+        b = bytes[i];
+        if b == 37 -> begin
+            if i + 2 >= n -> return Err("truncated percent escape"); end
+            h1 = from_hex_byte(bytes[i + 1]);
+            h2 = from_hex_byte(bytes[i + 2]);
+            case h1 of
+                Some(v1) ->
+                    case h2 of
+                        Some(v2) -> begin
+                            hex_str = str:concat(hex_str, str:concat(hex_digit(v1), hex_digit(v2)));
+                            i += 3;
+                        end;
+                        None -> begin return Err("invalid percent escape"); end
+                    end;
+                None -> begin return Err("invalid percent escape"); end
+            end
+        end; _ -> begin
+            hex_str = str:concat(hex_str, str:concat(hex_digit(b / 16), hex_digit(b % 16)));
+            i += 1;
+        end end
+    end,
+    raw = std::binary::hex_decode(hex_str)?,
+    std::text::decode_utf8(raw).
+
+/// 解析 URI 为键值映射（含 `"scheme"`/`"userinfo"`/`"host"`/`"port"`/`"path"`/`"query"`/`"fragment"`），对应 Erlang `uri_string:parse/1`。
+parse(uri: String): Map<String, String> ->
+    out: Map<String, String> = map:new(),
+    rest = uri,
+    // 1. fragment (#...)
+    case str:find(clone(rest), "#") of
+        Some(pos) -> begin
+            map:put(out, "fragment", str:slice(clone(rest), pos + 1, str:len(clone(rest))));
+            rest = str:slice(rest, 0, pos);
+        end;
+        None -> begin end
+    end,
+    // 2. query (?...)
+    case str:find(clone(rest), "?") of
+        Some(pos) -> begin
+            map:put(out, "query", str:slice(clone(rest), pos + 1, str:len(clone(rest))));
+            rest = str:slice(rest, 0, pos);
+        end;
+        None -> begin end
+    end,
+    // 3. scheme (scheme:...)
+    case str:find(clone(rest), ":") of
+        Some(pos) -> begin
+            prefix = str:slice(clone(rest), 0, pos);
+            slash = str:find(clone(prefix), "/");
+            case slash of
+                None -> begin
+                    map:put(out, "scheme", prefix);
+                    rest = str:slice(rest, pos + 1, str:len(clone(rest)));
+                end;
+                Some(_) -> begin end
+            end
+        end;
+        None -> begin end
+    end,
+    // 4. authority (//userinfo@host:port)
+    if str:starts_with(clone(rest), "//") -> begin
+        after_slashes = str:slice(rest, 2, str:len(clone(rest)));
+        auth = case str:find(clone(after_slashes), "/") of
+            Some(pos) -> begin
+                rest = str:slice(clone(after_slashes), pos, str:len(clone(after_slashes)));
+                str:slice(after_slashes, 0, pos)
+            end;
+            None -> begin
+                rest = "";
+                after_slashes
+            end
+        end;
+        hostport = case str:find(clone(auth), "@") of
+            Some(pos) -> begin
+                map:put(out, "userinfo", str:slice(clone(auth), 0, pos));
+                str:slice(auth, pos + 1, str:len(clone(auth)))
+            end;
+            None -> auth
+        end;
+        case str:find(clone(hostport), ":") of
+            Some(pos) -> begin
+                map:put(out, "host", str:slice(clone(hostport), 0, pos));
+                map:put(out, "port", str:slice(hostport, pos + 1, str:len(clone(hostport))));
+            end;
+            None -> begin map:put(out, "host", hostport); end
+        end
+    end end,
+    // 5. path
+    map:put(out, "path", rest),
+    out.
+
+/// 从 URI 部件映射重组完整 URI，对应 Erlang `uri_string:recompose/1`。
+recompose(parts: Map<String, String>): String ->
+    out = "",
+    case map:get(parts, "scheme") of
+        Some(s) -> begin out = str:concat(out, str:concat(s, ":")); end;
+        None -> begin end
+    end,
+    has_host = map:has(parts, "host"),
+    if has_host -> begin
+        out = str:concat(out, "//");
+        case map:get(parts, "userinfo") of
+            Some(u) -> begin out = str:concat(out, str:concat(u, "@")); end;
+            None -> begin end
+        end
+        case map:get(parts, "host") of
+            Some(h) -> begin out = str:concat(out, h); end;
+            None -> begin end
+        end
+        case map:get(parts, "port") of
+            Some(p) -> begin out = str:concat(out, str:concat(":", p)); end;
+            None -> begin end
+        end
+    end end,
+    case map:get(parts, "path") of
+        Some(p) -> begin out = str:concat(out, p); end;
+        None -> begin end
+    end,
+    case map:get(parts, "query") of
+        Some(q) -> begin out = str:concat(out, str:concat("?", q)); end;
+        None -> begin end
+    end,
+    case map:get(parts, "fragment") of
+        Some(f) -> begin out = str:concat(out, str:concat("#", f)); end;
+        None -> begin end
+    end,
+    out.
+
+/// 将 `{Key, Value}` 列表编码为查询字符串，对应 Erlang `uri_string:compose_query/1`。
+compose_query(params: Vec<{String, String}>): String ->
+    out = "",
+    n = len(params),
+    i: u64 = 0,
+    while i < n begin
+        {k, v} = clone(params[i]);
+        pair = str:concat(percent_encode(k), str:concat("=", percent_encode(v)));
+        out = if i > 0 -> str:concat(out, str:concat("&", pair)); _ -> pair end;
+        i += 1;
+    end,
+    out.
+
+/// 将查询字符串解析为 `{Key, Value}` 列表，对应 Erlang `uri_string:dissect_query/1`。
+dissect_query(query: String): Result<Vec<{String, String}>, String> ->
+    out: Vec<{String, String}> = vec:new(),
+    if str:is_empty(clone(query)) -> return Ok(out); end,
+    rest = query,
+    done = false,
+    while not done begin
+        seg = case str:find(clone(rest), "&") of
+            Some(pos) -> begin
+                head = str:slice(clone(rest), 0, pos);
+                rest = str:slice(rest, pos + 1, str:len(clone(rest)));
+                head
+            end;
+            None -> begin
+                done = true;
+                clone(rest)
+            end
+        end;
+        case str:find(clone(seg), "=") of
+            Some(eq_pos) -> begin
+                k = percent_decode(str:slice(clone(seg), 0, eq_pos))?;
+                v = percent_decode(str:slice(seg, eq_pos + 1, str:len(clone(seg))))?;
+                vec:push(out, {k, v});
+            end;
+            None -> begin
+                k = percent_decode(seg)?;
+                vec:push(out, {k, ""});
+            end
+        end
+    end,
+    Ok(out).

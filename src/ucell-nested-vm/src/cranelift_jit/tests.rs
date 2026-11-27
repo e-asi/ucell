@@ -2486,3 +2486,294 @@ fn phi_copy_arrays_share_reads_and_detach_on_element_updates() {
         assert_eq!(out.reply, Some(Value::U64(first * rounds)));
     }
 }
+
+#[test]
+fn erlang_tier2_value_builtins_run_on_cranelift_jit_and_enforce_fuel_and_memory() {
+    let program = build_program(r#"
+        fn zlib_roundtrip(data: Binary) -> Result<bool, String> {
+            c = std::zlib::compress(clone(data))?;
+            u = std::zlib::uncompress(c)?;
+            g = std::zlib::gzip(clone(data))?;
+            ug = std::zlib::gunzip(g)?;
+            r = std::zlib::zip(clone(data))?;
+            ur = std::zlib::unzip(r)?;
+            ok_crc = std::zlib::crc32(clone(data)) == std::zlib::crc32(u);
+            ok_adler = std::zlib::adler32(clone(data)) == std::zlib::adler32(ug);
+            ok_len = len(ur) == len(data);
+            return Ok(ok_crc andalso ok_adler andalso ok_len);
+        }
+        fn zip_roundtrip(data: Binary) -> Result<u64, String> {
+            files: Vec<{String, Binary}> = vec_new();
+            vec_push(files, {"hello.txt", data});
+            archive = std::zip::create(files)?;
+            listing = std::zip::list_dir(clone(archive))?;
+            extracted = std::zip::extract(archive)?;
+            return Ok(len(listing) + len(extracted));
+        }
+        fn crypto_and_re(data: Binary, text: String) -> Result<bool, String> {
+            h = std::crypto::hash("sha256", clone(data))?;
+            m = std::crypto::mac("sha256", std::text::encode_utf8("secret"), data)?;
+            eq_same = std::crypto::hash_equals(clone(h), h);
+            eq_diff = std::crypto::hash_equals(m, std::text::encode_utf8("wrong"));
+            found = std::re::run(clone(text), "[0-9]+")?;
+            all = std::re::find_all(clone(text), "[0-9]+")?;
+            replaced = std::re::replace(clone(text), "[0-9]+", "X", true)?;
+            parts = std::re::split(text, ",")?;
+            has_match = case found of Some(_) -> true; None -> false end;
+            return Ok(eq_same andalso (not eq_diff) andalso has_match andalso len(all) == 2 andalso str_eq(replaced, "aX,bX") andalso len(parts) == 2);
+        }
+    "#);
+
+    let payload = Value::Bytes(b"erlang-jit-codec-payload-".repeat(16));
+    assert_matches_mir(&program, "zlib_roundtrip", &[payload.clone()]);
+    assert_matches_mir(&program, "zip_roundtrip", &[payload.clone()]);
+    assert_matches_mir(&program, "crypto_and_re", &[payload.clone(), Value::Text("a12,b34".into())]);
+
+    // Verify byte-scaled fuel and memory limits on Cranelift JIT
+    let small = Value::Bytes(b"x".repeat(64));
+    let large = Value::Bytes(b"x".repeat(8192));
+    let small_out = program.run_with_engine("zlib_roundtrip", &[small], Options::default(), Engine::CraneliftJit);
+    let large_out = program.run_with_engine("zlib_roundtrip", &[large.clone()], Options::default(), Engine::CraneliftJit);
+    assert_eq!(small_out.stats.backend, "cranelift-jit");
+    assert_eq!(large_out.stats.backend, "cranelift-jit");
+    assert!(large_out.stats.fuel_used > small_out.stats.fuel_used,
+        "expected fuel to scale with input bytes: large={} small={}",
+        large_out.stats.fuel_used, small_out.stats.fuel_used);
+
+    let fuel_fail = program.run_with_engine(
+        "zlib_roundtrip",
+        &[large.clone()],
+        Options { fuel: large_out.stats.fuel_used / 2, ..Options::default() },
+        Engine::CraneliftJit,
+    );
+    assert_eq!(fuel_fail.error, Some(Error::FuelExceeded));
+
+    let mem_fail = program.run_with_engine(
+        "zip_roundtrip",
+        &[large],
+        Options { max_memory_bytes: 1024, ..Options::default() },
+        Engine::CraneliftJit,
+    );
+    assert_eq!(mem_fail.error, Some(Error::MemoryExceeded));
+
+    // Also gate AEAD, PBKDF2, and high-frequency binary builtins on Cranelift JIT
+    let ext = build_program(r#"
+        fn aead_and_binary(data: Binary) -> Result<bool, String> {
+            key = std::crypto::pbkdf2("sha256", std::text::encode_utf8("pw"), std::text::encode_utf8("salt"), 10, 32)?;
+            iv = std::text::encode_utf8("0123456789ab");
+            aad = std::text::encode_utf8("aad");
+            {ct, tag} = std::crypto::aead_encrypt("aes_256_gcm", clone(key), clone(iv), clone(data), clone(aad))?;
+            plain = std::crypto::aead_decrypt("aes_256_gcm", key, iv, ct, aad, tag)?;
+            ms = std::binary::matches(clone(plain), std::text::encode_utf8("-"));
+            parts = std::binary::split(clone(plain), std::text::encode_utf8("-"), true);
+            rep = std::binary::replace(clone(plain), std::text::encode_utf8("-"), std::text::encode_utf8("_"), true)?;
+            dup = std::binary::copy(std::text::encode_utf8("ab"), 3)?;
+            return Ok(len(plain) == len(data) andalso len(ms) > 0 andalso len(parts) == len(ms) + 1 andalso len(rep) == len(data) andalso len(dup) == 6);
+        }
+    "#);
+    assert_matches_mir(&ext, "aead_and_binary", &[payload]);
+}
+
+#[test]
+fn large_config_as_code_table_uses_log_n_bst_and_runs_fast_on_cranelift_jit() {
+    // Erlang-style config-as-code: item_cfg:get(1) -> Some(Item{...}); ...; get(10000) -> ...; get(_) -> None.
+    let count: i64 = 10_000;
+    let mut src = String::with_capacity(count as usize * 80);
+    src.push_str("struct Item { id: i64, atk: i64, price: i64 }\n");
+    src.push_str("get(id: i64): Option<Item> ->\n  case id of\n");
+    for i in 1..=count {
+        use std::fmt::Write;
+        let _ = writeln!(
+            src,
+            "    {i} -> Some(Item {{ id: {i}, atk: {}, price: {} }});",
+            i * 3,
+            i * 10
+        );
+    }
+    src.push_str("    _ -> None\n  end.\n");
+    src.push_str("lookup_atk(id: i64): i64 -> case get(id) of Some(it) -> it.atk; None -> -1 end.\n");
+
+    let t0 = Instant::now();
+    let program = build_program(&src);
+    let compile_ms = t0.elapsed().as_millis();
+
+    let t1 = Instant::now();
+    let hit_last = program.run_with_engine(
+        "lookup_atk",
+        &[Value::I64(10_000)],
+        Options::default(),
+        Engine::CraneliftJit,
+    );
+    let jit_first_ms = t1.elapsed().as_millis();
+    assert_eq!(hit_last.stats.backend, "cranelift-jit");
+    assert_eq!(hit_last.error, None);
+    assert_eq!(hit_last.reply, Some(Value::I64(30_000)));
+    // With O(log2 10000) ~= 14 comparisons, fuel must be tiny (< 200), not ~10,000+!
+    assert!(
+        hit_last.stats.fuel_used < 200,
+        "expected O(log N) fuel for 10,000-arm config table, got {} (compile={}ms, jit={}ms)",
+        hit_last.stats.fuel_used,
+        compile_ms,
+        jit_first_ms
+    );
+
+    let miss = program.run_with_engine(
+        "lookup_atk",
+        &[Value::I64(99_999)],
+        Options::default(),
+        Engine::CraneliftJit,
+    );
+    assert_eq!(miss.reply, Some(Value::I64(-1)));
+    assert!(miss.stats.fuel_used < 200);
+
+    let hit_first = program.run_with_engine(
+        "lookup_atk",
+        &[Value::I64(1)],
+        Options::default(),
+        Engine::CraneliftJit,
+    );
+    assert_eq!(hit_first.reply, Some(Value::I64(3)));
+    eprintln!(
+        "10,000-entry item_cfg: compile={}ms, first_jit+run={}ms, fuel(id=10000)={}",
+        compile_ms, jit_first_ms, hit_last.stats.fuel_used
+    );
+}
+
+#[test]
+fn erlang_multi_clause_100k_sparse_config_table_compiles_to_one_block_and_runs_o1() {
+    // Erlang multi-clause syntax with 100,000 sparse keys: 1, 100, 200, ... 10_000_000!
+    // Must compile to 1 basic block (Tier A ConstTable) and run in O(1) on Cranelift JIT.
+    let count: i64 = 100_000;
+    let mut src = String::with_capacity(count as usize * 64);
+    src.push_str("struct Item { id: i64, atk: i64, price: i64 }\n");
+    for i in 1..=count {
+        use std::fmt::Write;
+        let key = if i == 1 { 1 } else { i * 100 };
+        if i == 1 {
+            let _ = writeln!(
+                src,
+                "get({key}): Option<Item> -> Some(Item {{ id: {key}, atk: {}, price: {} }});",
+                key * 3,
+                key * 10
+            );
+        } else {
+            let _ = writeln!(
+                src,
+                "get({key}) -> Some(Item {{ id: {key}, atk: {}, price: {} }});",
+                key * 3,
+                key * 10
+            );
+        }
+    }
+    src.push_str("get(_) -> None.\n");
+    src.push_str("lookup_atk(id: i64): i64 -> case get(id) of Some(it) -> it.atk; None -> -1 end.\n");
+
+    let t0 = Instant::now();
+    let ast = ucellc_parser::parse(&src).expect("parse 100k multi-clause");
+    let parse_ms = t0.elapsed().as_millis();
+    let t1 = Instant::now();
+    let mir = nested::lower(&ast).expect("lower 100k MIR");
+    let lower_ms = t1.elapsed().as_millis();
+    let get_blocks = mir.iter().find(|f| f.name == "get").expect("get fn").blocks.len();
+    assert_eq!(
+        get_blocks,
+        1,
+        "100,000-clause constant config table must fold to 1 basic block, got {}",
+        get_blocks
+    );
+
+    let program = Program::new(mir).expect("prepare Program");
+    let t2 = Instant::now();
+    let first = program.run_with_engine("lookup_atk", &[Value::I64(1)], Options::default(), Engine::CraneliftJit);
+    let jit_ms = t2.elapsed().as_millis();
+    let last_key = count * 100;
+    let last = program.run_with_engine("lookup_atk", &[Value::I64(last_key)], Options::default(), Engine::CraneliftJit);
+    let miss = program.run_with_engine("lookup_atk", &[Value::I64(777)], Options::default(), Engine::CraneliftJit);
+
+    assert_eq!(first.stats.backend, "cranelift-jit");
+    assert_eq!(last.stats.backend, "cranelift-jit");
+    assert_eq!(first.reply, Some(Value::I64(3)));
+    assert_eq!(last.reply, Some(Value::I64(last_key * 3)));
+    assert_eq!(miss.reply, Some(Value::I64(-1)));
+    // Identical O(1) fuel regardless of key=1 vs key=10,000,000!
+    assert_eq!(first.stats.fuel_used, last.stats.fuel_used);
+    assert_matches_mir(&program, "lookup_atk", &[Value::I64(last_key)]);
+    eprintln!(
+        "100,000-clause sparse Erlang multi-clause: parse={}ms, mir={}ms, jit+first_run={}ms, blocks={}, fuel(1)={}, fuel(10M)={}",
+        parse_ms, lower_ms, jit_ms, get_blocks, first.stats.fuel_used, last.stats.fuel_used
+    );
+}
+
+#[test]
+fn benchmark_static_const_table_and_dynamic_bst_latency_ns() {
+    // 1. 100,000-clause sparse static ConstTable (key = 1, 100, 200, ... 10_000_000)
+    let count: i64 = 100_000;
+    let mut src = String::with_capacity(count as usize * 64 + 512);
+    src.push_str("struct Item { id: i64, atk: i64, price: i64 }\n");
+    for i in 1..=count {
+        use std::fmt::Write;
+        let key = if i == 1 { 1 } else { i * 100 };
+        if i == 1 {
+            let _ = writeln!(src, "get({key}): Option<Item> -> Some(Item {{ id: {key}, atk: {}, price: {} }});", key * 3, key * 10);
+        } else {
+            let _ = writeln!(src, "get({key}) -> Some(Item {{ id: {key}, atk: {}, price: {} }});", key * 3, key * 10);
+        }
+    }
+    src.push_str("get(_) -> None.\n");
+    src.push_str(
+        "bench(key: i64, n: i64): i64 ->\n  acc: i64 = 0, i: i64 = 0,\n  while i < n begin\n    v = case get(key) of Some(it) -> it.atk; None -> 0 end;\n    acc += v; i += 1;\n  end,\n  acc.\n",
+    );
+    let program = build_program(&src);
+    let opts = Options { fuel: u64::MAX / 2, ..Options::default() };
+    // Warmup JIT
+    let _ = program.run_with_engine("bench", &[Value::I64(1), Value::I64(10)], opts.clone(), Engine::CraneliftJit);
+    let iters: i64 = 1_000_000;
+    let t1 = Instant::now();
+    let r1 = program.run_with_engine("bench", &[Value::I64(1), Value::I64(iters)], opts.clone(), Engine::CraneliftJit);
+    let ns1 = t1.elapsed().as_nanos() as f64 / iters as f64;
+    let last_key = count * 100;
+    let t2 = Instant::now();
+    let r2 = program.run_with_engine("bench", &[Value::I64(last_key), Value::I64(iters)], opts.clone(), Engine::CraneliftJit);
+    let ns2 = t2.elapsed().as_nanos() as f64 / iters as f64;
+    assert_eq!(r1.stats.backend, "cranelift-jit");
+    assert_eq!(r1.reply, Some(Value::I64(3 * iters)));
+    assert_eq!(r2.reply, Some(Value::I64(last_key * 3 * iters)));
+    eprintln!("STATIC 100k ConstTable (1M calls): key(1)={ns1:.1} ns/op, key(10M)={ns2:.1} ns/op");
+
+    // 2. 1,000-clause sparse DYNAMIC branches (Tier B: O(log2 N) BST + tail return, NOT ConstTable)
+    let dyn_count: i64 = 1_000;
+    let mut dsrc = String::with_capacity(dyn_count as usize * 64 + 512);
+    dsrc.push_str("calc(x: i64, k: i64): i64 -> x * 3 + k.\n");
+    dsrc.push_str("dyn_get(key: i64, x: i64): i64 ->\n  case key of\n");
+    for i in 1..=dyn_count {
+        use std::fmt::Write;
+        let key = if i == 1 { 1 } else { i * 100 };
+        let _ = writeln!(dsrc, "    {key} -> calc(x, {i});");
+    }
+    dsrc.push_str("    _ -> 0\n  end.\n");
+    dsrc.push_str(
+        "bench_dyn(key: i64, n: i64): i64 ->\n  acc: i64 = 0, i: i64 = 0,\n  while i < n begin\n    acc += dyn_get(key, i);\n    i += 1;\n  end,\n  acc.\n",
+    );
+    let td0 = Instant::now();
+    let dast = ucellc_parser::parse(&dsrc).expect("parse 1k dynamic");
+    let dmir = nested::lower(&dast).expect("lower 1k dynamic");
+    let dblocks = dmir.iter().find(|f| f.name == "dyn_get").unwrap().blocks.len();
+    assert!(dblocks > 1, "dynamic branches must use Tier B BST, not ConstTable");
+    let dprog = Program::new(dmir).expect("prepare 1k dynamic");
+    let dcompile_ms = td0.elapsed().as_millis();
+    let _ = dprog.run_with_engine("bench_dyn", &[Value::I64(1), Value::I64(10)], opts.clone(), Engine::CraneliftJit);
+    let td1 = Instant::now();
+    let dr1 = dprog.run_with_engine("bench_dyn", &[Value::I64(1), Value::I64(iters)], opts.clone(), Engine::CraneliftJit);
+    let dns1 = td1.elapsed().as_nanos() as f64 / iters as f64;
+    let dlast_key = dyn_count * 100;
+    let td2 = Instant::now();
+    let dr2 = dprog.run_with_engine("bench_dyn", &[Value::I64(dlast_key), Value::I64(iters)], opts, Engine::CraneliftJit);
+    let dns2 = td2.elapsed().as_nanos() as f64 / iters as f64;
+    assert_eq!(dr1.stats.backend, "cranelift-jit");
+    assert_eq!(dr2.stats.backend, "cranelift-jit");
+    assert_eq!(dr1.error, None);
+    assert_eq!(dr2.error, None);
+    eprintln!(
+        "DYNAMIC 1k BST+TailRet (1M calls): compile={dcompile_ms}ms, blocks={dblocks}, key(1)={dns1:.1} ns/op, key(100k)={dns2:.1} ns/op"
+    );
+}

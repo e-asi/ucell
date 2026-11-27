@@ -1,0 +1,260 @@
+//! Bounded pure-Rust ZIP archive reader/writer (PKZIP 2.0 Store & Deflate).
+//!
+//! Enforces strict total extracted byte and entry count limits so untrusted
+//! archives cannot trigger zip bombs or OOM.
+use super::{zlib, MAX_BYTES};
+use crate::sum_layout::Value;
+
+type Result<T> = std::result::Result<T, String>;
+
+const MAX_ZIP_ENTRIES: usize = 1024;
+const LOCAL_FILE_HEADER_SIG: u32 = 0x0403_4B50;
+const CENTRAL_DIR_HEADER_SIG: u32 = 0x0201_4B50;
+const EOCD_SIG: u32 = 0x0605_4B50;
+
+fn validate_entry_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 1024 {
+        return Err("invalid zip entry name length".into());
+    }
+    if name.starts_with('/') || name.starts_with('\\') || name.contains("..") {
+        return Err(format!("unsafe zip entry path '{name}'"));
+    }
+    Ok(())
+}
+
+/// Build a ZIP archive from `Vec<{String, Binary}>`.
+pub fn create(entries: &[Value]) -> Result<Vec<u8>> {
+    if entries.len() > MAX_ZIP_ENTRIES {
+        return Err("zip archive exceeds 1024 entries".into());
+    }
+    struct CentralEntry {
+        name: Vec<u8>,
+        method: u16,
+        crc: u32,
+        comp_size: u32,
+        uncomp_size: u32,
+        local_offset: u32,
+    }
+    let mut out = Vec::new();
+    let mut central = Vec::with_capacity(entries.len());
+
+    for entry in entries {
+        let Value::Record(fields) = entry else {
+            return Err("zip entry must be a {String, Binary} tuple".into());
+        };
+        let [Value::Text(name), Value::Bytes(data)] = fields.as_slice() else {
+            return Err("zip entry must be a {String, Binary} tuple".into());
+        };
+        validate_entry_name(name)?;
+        if data.len() > MAX_BYTES {
+            return Err("zip entry exceeds 512KiB".into());
+        }
+        let crc = zlib::crc32(data);
+        let deflated = zlib::deflate_raw(data)?;
+        let (method, body): (u16, &[u8]) = if deflated.len() < data.len() {
+            (8u16, deflated.as_slice())
+        } else {
+            (0u16, data.as_slice())
+        };
+        let name_bytes = name.as_bytes();
+        let local_offset = out.len() as u32;
+        let needed = out.len() + 30 + name_bytes.len() + body.len();
+        if needed > MAX_BYTES {
+            return Err("zip archive exceeds 512KiB".into());
+        }
+
+        // Local file header (30 bytes)
+        out.extend_from_slice(&LOCAL_FILE_HEADER_SIG.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed: 2.0
+        out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(body);
+
+        central.push(CentralEntry {
+            name: name_bytes.to_vec(),
+            method,
+            crc,
+            comp_size: body.len() as u32,
+            uncomp_size: data.len() as u32,
+            local_offset,
+        });
+    }
+
+    let cd_offset = out.len() as u32;
+    for item in &central {
+        if out.len() + 46 + item.name.len() > MAX_BYTES {
+            return Err("zip archive exceeds 512KiB".into());
+        }
+        out.extend_from_slice(&CENTRAL_DIR_HEADER_SIG.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
+        out.extend_from_slice(&item.method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&item.crc.to_le_bytes());
+        out.extend_from_slice(&item.comp_size.to_le_bytes());
+        out.extend_from_slice(&item.uncomp_size.to_le_bytes());
+        out.extend_from_slice(&(item.name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        out.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        out.extend_from_slice(&item.local_offset.to_le_bytes());
+        out.extend_from_slice(&item.name);
+    }
+    let cd_size = (out.len() as u32) - cd_offset;
+    if out.len() + 22 > MAX_BYTES {
+        return Err("zip archive exceeds 512KiB".into());
+    }
+    // End of Central Directory (22 bytes)
+    out.extend_from_slice(&EOCD_SIG.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+    out.extend_from_slice(&0u16.to_le_bytes()); // cd start disk
+    out.extend_from_slice(&(central.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(central.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    Ok(out)
+}
+
+struct ParsedEntry<'a> {
+    name: String,
+    method: u16,
+    crc: u32,
+    comp_size: usize,
+    uncomp_size: usize,
+    data: &'a [u8],
+}
+
+fn rd_u16(b: &[u8], off: usize) -> Result<u16> {
+    let s = b.get(off..off + 2).ok_or("truncated zip archive")?;
+    Ok(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn rd_u32(b: &[u8], off: usize) -> Result<u32> {
+    let s = b.get(off..off + 4).ok_or("truncated zip archive")?;
+    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn parse_entries(archive: &[u8]) -> Result<Vec<ParsedEntry<'_>>> {
+    if archive.len() > MAX_BYTES {
+        return Err("binary exceeds 512KiB".into());
+    }
+    if archive.len() < 22 {
+        return Err("invalid zip archive: too short".into());
+    }
+    // Locate EOCD scanning backwards (max comment 65535)
+    let min_eocd = archive.len().saturating_sub(22 + 65535);
+    let mut eocd_pos = None;
+    for pos in (min_eocd..=archive.len() - 22).rev() {
+        if rd_u32(archive, pos)? == EOCD_SIG {
+            let comment_len = usize::from(rd_u16(archive, pos + 20)?);
+            if pos + 22 + comment_len == archive.len() {
+                eocd_pos = Some(pos);
+                break;
+            }
+        }
+    }
+    let eocd = eocd_pos.ok_or("invalid zip archive: missing EOCD")?;
+    let entry_count = usize::from(rd_u16(archive, eocd + 10)?);
+    if entry_count > MAX_ZIP_ENTRIES {
+        return Err("zip archive exceeds 1024 entries".into());
+    }
+    let cd_size = rd_u32(archive, eocd + 12)? as usize;
+    let cd_offset = rd_u32(archive, eocd + 16)? as usize;
+    if cd_offset.checked_add(cd_size).is_none_or(|end| end > eocd) {
+        return Err("corrupt zip central directory bounds".into());
+    }
+
+    let mut pos = cd_offset;
+    let mut entries = Vec::with_capacity(entry_count);
+    for _ in 0..entry_count {
+        if pos + 46 > cd_offset + cd_size || rd_u32(archive, pos)? != CENTRAL_DIR_HEADER_SIG {
+            return Err("corrupt zip central directory entry".into());
+        }
+        let method = rd_u16(archive, pos + 10)?;
+        let crc = rd_u32(archive, pos + 16)?;
+        let comp_size = rd_u32(archive, pos + 20)? as usize;
+        let uncomp_size = rd_u32(archive, pos + 24)? as usize;
+        let name_len = usize::from(rd_u16(archive, pos + 28)?);
+        let extra_len = usize::from(rd_u16(archive, pos + 30)?);
+        let comment_len = usize::from(rd_u16(archive, pos + 32)?);
+        let local_offset = rd_u32(archive, pos + 42)? as usize;
+        let name_bytes = archive
+            .get(pos + 46..pos + 46 + name_len)
+            .ok_or("truncated zip entry name")?;
+        let name = std::str::from_utf8(name_bytes)
+            .map_err(|_| "zip entry name is not valid UTF-8")?
+            .to_owned();
+        validate_entry_name(&name)?;
+        pos += 46 + name_len + extra_len + comment_len;
+
+        if local_offset + 30 > archive.len() || rd_u32(archive, local_offset)? != LOCAL_FILE_HEADER_SIG {
+            return Err("corrupt zip local file header".into());
+        }
+        let local_name_len = usize::from(rd_u16(archive, local_offset + 26)?);
+        let local_extra_len = usize::from(rd_u16(archive, local_offset + 28)?);
+        let data_start = local_offset + 30 + local_name_len + local_extra_len;
+        let data_end = data_start.checked_add(comp_size).ok_or("zip data offset overflow")?;
+        let data = archive.get(data_start..data_end).ok_or("truncated zip entry data")?;
+        entries.push(ParsedEntry { name, method, crc, comp_size, uncomp_size, data });
+    }
+    Ok(entries)
+}
+
+/// List entries in a ZIP archive as `Vec<{String, u64, u64, u64}>`
+/// (`{name, uncompressed_size, compressed_size, crc32}`).
+pub fn list_dir(archive: &[u8]) -> Result<Value> {
+    let entries = parse_entries(archive)?;
+    let elements = entries
+        .into_iter()
+        .map(|e| {
+            Value::Record(vec![
+                Value::Text(e.name),
+                Value::U64(e.uncomp_size as u64),
+                Value::U64(e.comp_size as u64),
+                Value::U64(u64::from(e.crc)),
+            ])
+        })
+        .collect::<Vec<_>>();
+    Ok(Value::Vector { capacity: elements.len(), elements })
+}
+
+/// Extract all entries from a ZIP archive as `Vec<{String, Binary}>`.
+pub fn extract(archive: &[u8]) -> Result<Value> {
+    let entries = parse_entries(archive)?;
+    let mut total_bytes = 0usize;
+    let mut elements = Vec::with_capacity(entries.len());
+    for e in entries {
+        let body = match e.method {
+            0 => e.data.to_vec(),
+            8 => zlib::inflate_raw(e.data)?,
+            m => return Err(format!("unsupported zip compression method {m}")),
+        };
+        if body.len() != e.uncomp_size {
+            return Err(format!("zip entry '{}' size mismatch", e.name));
+        }
+        if zlib::crc32(&body) != e.crc {
+            return Err(format!("zip entry '{}' crc32 mismatch", e.name));
+        }
+        total_bytes = total_bytes
+            .checked_add(body.len())
+            .ok_or("zip extracted size overflow")?;
+        if total_bytes > MAX_BYTES {
+            return Err("zip extracted output exceeds 512KiB limit".into());
+        }
+        elements.push(Value::Record(vec![Value::Text(e.name), Value::Bytes(body)]));
+    }
+    Ok(Value::Vector { capacity: elements.len(), elements })
+}

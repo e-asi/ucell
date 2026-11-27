@@ -1,0 +1,43 @@
+//! Erlang 路径、历法、URI、正则与 JSON 单元测试：filename / calendar / uri_string / re / json。
+
+test_filename(): bool ->
+    joined = filename:join("/usr/local", "bin/ucell.cer"),
+    str:eq(filename:basename(clone(joined)), "ucell.cer")
+        andalso str:eq(filename:dirname(clone(joined)), "/usr/local/bin")
+        andalso str:eq(filename:extension(clone(joined)), ".cer")
+        andalso str:eq(filename:rootname(clone(joined)), "/usr/local/bin/ucell")
+        andalso str:eq(filename:pathtype(joined), "absolute").
+
+test_calendar_and_rfc3339(): bool ->
+    calendar:is_leap_year(2024)
+        andalso (not calendar:is_leap_year(2023))
+        andalso calendar:date_to_gregorian_days(1970, 1, 1) == 719528
+        andalso calendar:day_of_the_week(1970, 1, 1) == 4
+        andalso calendar:datetime_to_unix_seconds(1970, 1, 1, 0, 0, 0) == 0
+        andalso str:eq(calendar:unix_seconds_to_rfc3339(0), "1970-01-01T00:00:00Z").
+
+test_uri_string(): Result<bool, String> ->
+    parsed = uri_string:parse("https://user@example.com:8443/a/b?x=1#top"),
+    rebuilt = uri_string:recompose(clone(parsed)),
+    enc = uri_string:percent_encode("hello world/中文"),
+    dec = uri_string:percent_decode(enc)?,
+    qp: Vec<{String, String}> = vec:new(),
+    vec:push(qp, {"k", "a b"}),
+    vec:push(qp, {"n", "1"}),
+    qs = uri_string:compose_query(qp),
+    qback = uri_string:dissect_query(qs)?,
+    Ok(str:eq(rebuilt, "https://user@example.com:8443/a/b?x=1#top")
+        andalso str:eq(dec, "hello world/中文")
+        andalso len(qback) == 2).
+
+test_re_matching_and_replace(): Result<bool, String> ->
+    matched = re:is_match("order-2026-ok", "^order-[0-9]+-[a-z]+$")?,
+    replaced = re:replace_all("a1b22c333", "[0-9]+", "#")?,
+    parts = re:split("one,two,three", ",")?,
+    Ok(matched andalso str:eq(replaced, "a#b#c#") andalso len(parts) == 3).
+
+test_json_alias(): Result<bool, String> ->
+    j = json:parse("{\"k\":7,\"ok\":true}")?,
+    k = json:as_i64(json:get(clone(j), "k") ?? json:null()) ?? 0,
+    ok = json:as_bool(json:get(j, "ok") ?? json:null()) ?? false,
+    Ok(k == 7 andalso ok).

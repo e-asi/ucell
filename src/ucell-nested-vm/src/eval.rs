@@ -194,6 +194,7 @@ pub struct Program{
  function_ids:HashMap<String,usize>,
  value_signatures:Vec<Signature>,
  heap_operations:Vec<heap_codec::Prepared>,
+ const_tables:Vec<Arc<ucellc_mir::const_table::ConstTable>>,
  nif_targets:Vec<(String,String)>,
  pin:Arc<CodeImage>,
  bytecode:std::sync::OnceLock<Vec<Option<bytecode::Code>>>,
@@ -217,6 +218,7 @@ enum CallTarget{
  Function(usize),
  Value(ValueBuiltin),
  Heap(usize),
+ ConstTable(usize),
  Print(Print),
  Stacktrace,
  Nif(usize),
@@ -256,6 +258,8 @@ impl Program{
   }
   let mut heap_operations=Vec::new();
   let mut heap_ids=HashMap::new();
+  let mut const_tables=Vec::new();
+  let mut const_table_ids=HashMap::new();
   let mut nif_targets=Vec::new();
   let mut nif_ids=HashMap::new();
   let functions=functions.into_iter().map(|function|{
@@ -277,6 +281,15 @@ impl Program{
        id
       };
       CallTarget::Nif(id)
+     }
+     else if let Some(table)=ucellc_mir::const_table::get(name){
+      let id=if let Some(&id)=const_table_ids.get(name){id}else{
+       let id=const_tables.len();
+       const_tables.push(table);
+       const_table_ids.insert(name.clone(),id);
+       id
+      };
+      CallTarget::ConstTable(id)
      }
      else if heap_codec::is_builtin(name){
       let id=if let Some(&id)=heap_ids.get(name){id}else{
@@ -316,7 +329,7 @@ impl Program{
   let fn_count=functions.len();
   let call_counts=(0..fn_count).map(|_|AtomicU64::new(0)).collect();
   let fuel_counts=(0..fn_count).map(|_|AtomicU64::new(0)).collect();
-  Ok(Self{functions,function_ids,value_signatures,heap_operations,nif_targets,
+  Ok(Self{functions,function_ids,value_signatures,heap_operations,const_tables,nif_targets,
    pin:Arc::new(CodeImage::new(0,[0;32],0,())),bytecode,cranelift:crate::cranelift_jit::EntryCache::new(fn_count),
    jit_promotion_threshold:AtomicU64::new(initial_jit_promotion_threshold()),
    call_counts,fuel_counts})
@@ -1473,7 +1486,7 @@ impl<'a> Runner<'a>{
   self.frames.last_mut().unwrap().materialize(args.iter().copied())?;
   let inputs=self.input(args.iter().copied())?;
   match target{
-   CallTarget::Value(_)|CallTarget::Heap(_)|CallTarget::Nif(_)=>{
+   CallTarget::Value(_)|CallTarget::Heap(_)|CallTarget::ConstTable(_)|CallTarget::Nif(_)=>{
     let (work,bytes)=value_call_budget(inputs.bytes,inputs.work)?;
     self.charge(work)?;
     let expanded=if matches!(target,CallTarget::Value(ucellc_parser::value_builtins::ValueBuiltin::TermDecodeTokens)){
@@ -1492,6 +1505,13 @@ impl<'a> Runner<'a>{
     |values|ucellc_mir::codecs::execute_builtin(builtin,values),
    )?,
    CallTarget::Heap(index)=>machine.heap_builtin(&self.program.heap_operations[index],args,dest)?,
+   CallTarget::ConstTable(index)=>{
+    let table=&self.program.const_tables[index];
+    machine.execute_value_builtin(&table.signature(),args,dest,|values|{
+     let [key]=values else{return Err("const table expects 1 key".into());};
+     table.lookup_value(key).cloned().ok_or_else(||"non-exhaustive const table lookup".into())
+    })?;
+   }
    CallTarget::Nif(index)=>{
     let (module,func)=&self.program.nif_targets[index];
     let live=add(add(self.live_bytes,self.retained_bytes)?,self.output.len())?;

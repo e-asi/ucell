@@ -260,7 +260,7 @@ pub fn intrinsic_signatures()->HashMap<String,Signature>{
  signatures.insert(STACKTRACE.to_owned(),Signature{parameters:Vec::new(),result:Some(ValueShape::HeapText)});
  signatures.extend(value_intrinsic_signatures());signatures
 }
-pub fn value_intrinsic_signature(name:&str)->Option<Signature>{if crate::heap_codec::is_builtin(name){return crate::heap_codec::signature(name);}let(args,result)=ucellc_parser::value_builtins::signature(name)?;Some(Signature{parameters:args.iter().map(ValueShape::parse).collect::<std::result::Result<_,_>>().unwrap(),result:Some(ValueShape::parse(&result).unwrap())})}
+pub fn value_intrinsic_signature(name:&str)->Option<Signature>{if crate::heap_codec::is_builtin(name){return crate::heap_codec::signature(name);}if let Some(sig)=crate::const_table::signature(name){return Some(sig);}let(args,result)=ucellc_parser::value_builtins::signature(name)?;Some(Signature{parameters:args.iter().map(ValueShape::parse).collect::<std::result::Result<_,_>>().unwrap(),result:Some(ValueShape::parse(&result).unwrap())})}
 pub fn value_intrinsic_signatures()->HashMap<String,Signature>{ucellc_parser::value_builtins::NAMES.iter().map(|name|((*name).into(),value_intrinsic_signature(name).unwrap())).collect()}
 fn signature_table(program:&Program)->Result<HashMap<String,Signature>>{
  if !program.imports.is_empty(){return fail("nested native program has unresolved imports");}
@@ -387,10 +387,28 @@ impl<'program> Lower<'program>{
  fn return_value(&mut self,mut expr:&Expr,kind:&ValueShape)->Result<()>{
   if !self.tail_headers.is_empty(){
    if self.tail_jump(expr)?{return Ok(());}
-   while let Expr::Group(inner)=expr{expr=inner;}
-   if let Expr::Case{scrutinee,arms}=expr{
+  }
+  while let Expr::Group(inner)=expr{expr=inner;}
+  if let Expr::Case{scrutinee,arms}=expr{
+   if !self.tail_headers.is_empty(){
     return self.tail_case(scrutinee,arms);
    }
+   let expected=kind.clone();
+   if let Some(val)=self.lower_match(scrutinee,arms,Some(&expected),|lower,body|{
+    if let Some((last,prefix))=body.split_last(){
+     for stmt in prefix{lower.statement(stmt)?;}
+     if lower.blocks[lower.current.0].exit.is_none(){
+      match last{
+       Statement::Expr(val)=>lower.return_value(val,&expected)?,
+       other=>lower.statement(other)?,
+      }
+     }
+    }
+    Ok(None)
+   })?{
+    self.ret(Some(val))?;
+   }
+   return Ok(());
   }
   let value=self.expr(expr,kind)?;
   self.ret(Some(value))
@@ -1523,6 +1541,137 @@ impl<'program> Lower<'program>{
   }
   self.infer(scrutinee)
  }
+ fn try_eval_const_expr(&self,expr:&Expr,expected:&ValueShape)->Option<Value>{
+  match (expr,expected){
+   (Expr::Group(inner),_)=>self.try_eval_const_expr(inner,expected),
+   (Expr::Integer(n),ValueShape::I64)=>Some(Value::I64(*n)),
+   (Expr::Integer(n),ValueShape::U64) if *n>=0=>Some(Value::U64(*n as u64)),
+   (Expr::Integer(n),ValueShape::Narrow(kind))=>narrow_literal(*kind,i128::from(*n)),
+   (Expr::UnsignedInteger(n),ValueShape::U64)=>Some(Value::U64(*n)),
+   (Expr::Unary{operator,operand},ValueShape::I64) if operator=="-"=>{
+    let Value::I64(n)=self.try_eval_const_expr(operand,expected)? else{return None;};
+    Some(Value::I64(n.checked_neg()?))
+   }
+   (Expr::Boolean(b),ValueShape::Bool)=>Some(Value::Bool(*b)),
+   (Expr::Char(c),ValueShape::Char)=>Some(Value::Char(*c)),
+   (Expr::String(s),ValueShape::Text|ValueShape::HeapText)=>Some(Value::Text(s.clone())),
+   (Expr::Atom(a),ValueShape::Atom)=>Some(Value::Atom(a.as_str().into())),
+   (Expr::Variable(name),ValueShape::Option(_)) if name=="None"=>Some(Value::None),
+   (Expr::Call{callee,arguments},ValueShape::Option(inner))=>{
+    let Expr::Variable(name)=callee.as_ref() else{return None;};
+    if name=="Some"&&arguments.len()==1{
+     return Some(Value::Some(Box::new(self.try_eval_const_expr(&arguments[0],inner)?)));
+    }
+    None
+   }
+   (Expr::Call{callee,arguments},ValueShape::Result(ok,err))=>{
+    let Expr::Variable(name)=callee.as_ref() else{return None;};
+    if name=="Ok"&&arguments.len()==1{
+     return Some(Value::Ok(Box::new(self.try_eval_const_expr(&arguments[0],ok)?)));
+    }
+    if name=="Err"&&arguments.len()==1{
+     return Some(Value::Err(Box::new(self.try_eval_const_expr(&arguments[0],err)?)));
+    }
+    None
+   }
+   (Expr::Record{name,fields},ValueShape::Struct{name:sname,fields:sfields}) if name==sname&&fields.len()==sfields.len()=>{
+    let mut vals=Vec::with_capacity(sfields.len());
+    for (fname,fshape) in sfields{
+     let (_,fexpr)=fields.iter().find(|(n,_)|n==fname)?;
+     vals.push(self.try_eval_const_expr(fexpr,fshape)?);
+    }
+    Some(Value::Record(vals))
+   }
+   (Expr::Variable(vname),ValueShape::Enum{name:ename,variants})=>{
+    let short=vname.strip_prefix(&format!("{ename}::")).unwrap_or(vname);
+    let (tag,(_,payload))=variants.iter().enumerate().find(|(_, (n,_))|n==short)?;
+    if payload.is_none(){Some(Value::Variant{tag:tag as u8,payload:None})}else{None}
+   }
+   (Expr::Call{callee,arguments},ValueShape::Enum{name:ename,variants}) if arguments.len()==1=>{
+    let Expr::Variable(vname)=callee.as_ref() else{return None;};
+    let short=vname.strip_prefix(&format!("{ename}::")).unwrap_or(vname);
+    let (tag,(_,payload))=variants.iter().enumerate().find(|(_, (n,_))|n==short)?;
+    let pshape=payload.as_ref()?;
+    Some(Value::Variant{tag:tag as u8,payload:Some(Box::new(self.try_eval_const_expr(&arguments[0],pshape)?))})
+   }
+   _=>None,
+  }
+ }
+ fn try_eval_const_arm(&self,body:&[Statement],expected:&ValueShape)->Option<(Value,bool)>{
+  let [stmt]=body else{return None;};
+  match stmt{
+   Statement::Return(Some(expr))=>Some((self.try_eval_const_expr(expr,expected)?,true)),
+   Statement::Expr(expr)=>Some((self.try_eval_const_expr(expr,expected)?,false)),
+   _=>None,
+  }
+ }
+ fn int_pattern_key(pattern:&Pattern)->Option<i128>{
+  match pattern{
+   Pattern::Integer(n)=>Some(i128::from(*n)),
+   Pattern::UnsignedInteger(n)=>Some(i128::from(*n)),
+   _=>None,
+  }
+ }
+ fn int_key_probe(&mut self,key:i128,source_kind:&ValueShape)->Result<Reg>{
+  if *source_kind==ValueShape::U64{
+   self.expr(&Expr::UnsignedInteger(key as u64),source_kind)
+  }else{
+   self.expr(&Expr::Integer(key as i64),source_kind)
+  }
+ }
+ /// Emit a balanced binary search tree for sorted integer match arms.
+ /// Turns O(N) linear chains into O(log2 N) lookups and shallow CFGs,
+ /// critical for large Erlang-style config-as-code tables (e.g. 10,000+ clauses).
+ fn emit_int_bst(&mut self,source:Reg,source_kind:&ValueShape,entries:&[(i128,Block)],default_block:Block)->Result<()>{
+  match entries{
+   []=>{
+    self.exit(Exit::Jump(default_block))?;
+    Ok(())
+   }
+   [(key,target)]=>{
+    let probe=self.int_key_probe(*key,source_kind)?;
+    let eq=self.reg(ValueShape::Bool);
+    self.op(Op::Equal{dest:eq,left:source,right:probe});
+    self.exit(Exit::Branch{condition:eq,yes:*target,no:default_block})?;
+    Ok(())
+   }
+   [(k0,t0),(k1,t1)]=>{
+    let p0=self.int_key_probe(*k0,source_kind)?;
+    let eq0=self.reg(ValueShape::Bool);
+    self.op(Op::Equal{dest:eq0,left:source,right:p0});
+    let check1=self.block();
+    self.exit(Exit::Branch{condition:eq0,yes:*t0,no:check1})?;
+    self.current=check1;
+    let p1=self.int_key_probe(*k1,source_kind)?;
+    let eq1=self.reg(ValueShape::Bool);
+    self.op(Op::Equal{dest:eq1,left:source,right:p1});
+    self.exit(Exit::Branch{condition:eq1,yes:*t1,no:default_block})?;
+    Ok(())
+   }
+   _=>{
+    let mid=entries.len()/2;
+    let (pivot_key,pivot_target)=entries[mid];
+    let probe=self.int_key_probe(pivot_key,source_kind)?;
+    let is_lt=self.reg(ValueShape::Bool);
+    self.op(Op::Binary{dest:is_lt,op:Binary::Less,left:source,right:probe});
+    let left_block=self.block();
+    let ge_block=self.block();
+    self.exit(Exit::Branch{condition:is_lt,yes:left_block,no:ge_block})?;
+
+    self.current=ge_block;
+    let is_eq=self.reg(ValueShape::Bool);
+    self.op(Op::Equal{dest:is_eq,left:source,right:probe});
+    let right_block=self.block();
+    self.exit(Exit::Branch{condition:is_eq,yes:pivot_target,no:right_block})?;
+
+    self.current=left_block;
+    self.emit_int_bst(source,source_kind,&entries[..mid],default_block)?;
+    self.current=right_block;
+    self.emit_int_bst(source,source_kind,&entries[mid+1..],default_block)?;
+    Ok(())
+   }
+  }
+ }
  fn lower_match(
   &mut self,scrutinee:&Expr,arms:&[MatchArm],result:Option<&ValueShape>,
   mut branch:impl FnMut(&mut Self,&[Statement])->Result<Option<Reg>>,
@@ -1596,6 +1745,86 @@ impl<'program> Lower<'program>{
   let mut after=None;
   let mut live=Vec::new();
   let mut results=Vec::new();
+  let int_arm_count=arms.iter().filter(|a|Self::int_pattern_key(&a.pattern).is_some()).count();
+  let atom_arm_count=arms.iter().filter(|a|matches!(a.pattern,Pattern::Atom(_))).count();
+  // Tier A: O(1) read-only ConstTable for large pure-constant config-as-code tables
+  // (dense integer array or sparse integer/atom hash map). Compiles to 1 basic block!
+  let const_target_shape=result.or(self.signature.result.as_ref());
+  let can_try_const_table=const_target_shape.is_some()
+   && ((matches!(&source_kind,ValueShape::I64|ValueShape::U64|ValueShape::Narrow(_))
+        && int_arm_count>=8 && int_arm_count+usize::from(wildcard)==arms.len())
+       || (source_kind==ValueShape::Atom && atom_arm_count>=8 && atom_arm_count+usize::from(wildcard)==arms.len()));
+  if can_try_const_table{
+   let expected=const_target_shape.unwrap().clone();
+   let mut all_const=true;
+   let mut any_return=false;
+   let mut all_return=true;
+   let mut int_entries=Vec::new();
+   let mut atom_entries=Vec::new();
+   let mut default_val=None;
+   for arm in arms{
+    let Some((val,is_ret))=self.try_eval_const_arm(&arm.body,&expected) else{
+     all_const=false;break;
+    };
+    any_return|=is_ret;
+    all_return&=is_ret;
+    match &arm.pattern{
+     Pattern::Wildcard=>{default_val=Some(val);}
+     Pattern::Atom(a)=>{atom_entries.push((a.clone(),val));}
+     other=>{
+      if let Some(k)=Self::int_pattern_key(other){int_entries.push((k,val));}
+      else{all_const=false;break;}
+     }
+    }
+   }
+   if all_const&&(all_return||!any_return){
+    let table=if source_kind==ValueShape::Atom{
+     crate::const_table::ConstTable::from_atom_entries(expected.clone(),atom_entries,default_val)
+    }else{
+     crate::const_table::ConstTable::from_int_entries(source_kind.clone(),expected.clone(),int_entries,default_val)
+    };
+    let callee=crate::const_table::register(table);
+    let dest=self.reg(expected);
+    self.op(Op::Call{dest,name:callee,args:vec![source]});
+    if all_return||(result.is_some()&&self.signature.result.as_ref()==result&&self.blocks[self.current.0].exit.is_none()&&!any_return&&false){
+     self.ret(Some(dest))?;
+     return Ok(None);
+    }
+    return Ok(Some(dest));
+   }
+  }
+  let use_int_bst=matches!(&source_kind,ValueShape::I64|ValueShape::U64|ValueShape::Narrow(_))
+   && int_arm_count>=8
+   && int_arm_count + usize::from(wildcard) == arms.len();
+  if use_int_bst{
+   let default_block=self.block();
+   let mut sorted=Vec::with_capacity(int_arm_count);
+   let mut arm_blocks=Vec::with_capacity(arms.len());
+   for arm in arms{
+    if let Some(key)=Self::int_pattern_key(&arm.pattern){
+     let b=self.block();
+     sorted.push((key,b));
+     arm_blocks.push((arm,b));
+    }else{
+     arm_blocks.push((arm,default_block));
+    }
+   }
+   sorted.sort_unstable_by_key(|&(k,_)|k);
+   self.emit_int_bst(source,&source_kind,&sorted,default_block)?;
+   for (arm,body_block) in arm_blocks{
+    self.current=body_block;
+    self.locals=original.clone();
+    let value=branch(self,&arm.body)?;
+    if self.blocks[self.current.0].exit.is_none(){
+     live.push((self.current,self.locals.clone()));
+     if let Some(value)=value{results.push((self.current,value));}
+    }
+   }
+   if !wildcard{
+    self.current=default_block;
+    self.exit(Exit::Trap)?;
+   }
+  }else{
   for arm in arms{
    let body_block=self.block();
    let alternative=match &arm.pattern{
@@ -1635,6 +1864,7 @@ impl<'program> Lower<'program>{
   }
   if let Some(next)=after{
    self.current=next;self.exit(Exit::Trap)?;
+  }
   }
   self.locals=original.clone();
   if !live.is_empty(){
@@ -2156,9 +2386,9 @@ impl<'program> Lower<'program>{
   Ok(())
  }
 }
-const MAX_BLOCKS:usize=4096;
-const MAX_REGS:usize=16384;
-const MAX_OPS:usize=65536;
+const MAX_BLOCKS:usize=65536;
+const MAX_REGS:usize=262144;
+const MAX_OPS:usize=524288;
 
 /// Enforce closed-world signatures, typed SSA, reachability and
 /// predecessor-edge dominance. Extract is a CHECKED operation: native
@@ -2589,7 +2819,7 @@ pub fn verify(function:&Function,all:&HashMap<String,Signature>)->Result<()>{
       continue;
      }
      // Codec schemas own their ABI; a caller-supplied table cannot override it.
-     let sig=if crate::codecs::is_builtin(name){value_intrinsic_signature(name)}else{all.get(name).cloned()}.ok_or_else(||
+     let sig=if crate::codecs::is_builtin(name)||crate::const_table::is_const_table(name){value_intrinsic_signature(name)}else{all.get(name).cloned()}.ok_or_else(||
       Error("unknown nested call signature".into())
      )?;
      if args.len()!=sig.parameters.len(){

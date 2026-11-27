@@ -1,0 +1,91 @@
+//! 仿 Erlang `proplists` 的属性列表（`Vec<{K, V}>`）查询与维护模块。
+module std_proplists.
+export_all.
+
+/// 返回首个匹配键的值，不存在返回 `default_val`，对应 Erlang `proplists:get_value/3`。
+get_value<K, V>(key: K, list: Vec<{K, V}>, default_val: V): V ->
+    n = len(list),
+    i: u64 = 0,
+    while i < n begin
+        {k, v} = clone(list[i]);
+        if k == key -> return v; end
+        i += 1;
+    end,
+    default_val.
+
+/// 返回首个匹配键的 `{K, V}` 条目，对应 Erlang `proplists:lookup/2`。
+lookup<K, V>(key: K, list: Vec<{K, V}>): Option<{K, V}> ->
+    n = len(list),
+    i: u64 = 0,
+    while i < n begin
+        {k, v} = clone(list[i]);
+        if k == key -> return Some({k, v}); end
+        i += 1;
+    end,
+    None.
+
+/// 返回所有匹配键的 `{K, V}` 条目，对应 Erlang `proplists:lookup_all/2`。
+lookup_all<K, V>(key: K, list: Vec<{K, V}>): Vec<{K, V}> ->
+    out: Vec<{K, V}> = vec:new(),
+    n = len(list),
+    i: u64 = 0,
+    while i < n begin
+        {k, v} = clone(list[i]);
+        if k == key -> begin vec:push(out, {k, v}); end end
+        i += 1;
+    end,
+    out.
+
+/// 返回所有匹配键的值列表，对应 Erlang `proplists:get_all_values/2`。
+get_all_values<K, V>(key: K, list: Vec<{K, V}>): Vec<V> ->
+    out: Vec<V> = vec:new(),
+    n = len(list),
+    i: u64 = 0,
+    while i < n begin
+        {k, v} = clone(list[i]);
+        if k == key -> begin vec:push(out, v); end end
+        i += 1;
+    end,
+    out.
+
+/// 返回去重后的所有键列表，对应 Erlang `proplists:get_keys/1`。
+get_keys<K, V>(list: Vec<{K, V}>): Vec<K> ->
+    out: Vec<K> = vec:new(),
+    n = len(list),
+    i: u64 = 0,
+    while i < n begin
+        {k, _} = clone(list[i]);
+        found = false;
+        m = len(out);
+        j: u64 = 0;
+        while j < m begin
+            if out[j] == k -> begin found = true; end end
+            j += 1;
+        end
+        if not found -> begin vec:push(out, k); end end
+        i += 1;
+    end,
+    out.
+
+/// 判断属性列表中是否定义了指定键，对应 Erlang `proplists:is_defined/2`。
+is_defined<K, V>(key: K, list: Vec<{K, V}>): bool ->
+    n = len(list),
+    i: u64 = 0,
+    while i < n begin
+        {k, _} = clone(list[i]);
+        if k == key -> return true; end
+        i += 1;
+    end,
+    false.
+
+/// 删除属性列表中所有匹配 `key` 的条目，对应 Erlang `proplists:delete/2`。
+delete<K, V>(key: K, list: Vec<{K, V}>): Vec<{K, V}> ->
+    out: Vec<{K, V}> = vec:new(),
+    n = len(list),
+    i: u64 = 0,
+    while i < n begin
+        {k, v} = clone(list[i]);
+        if k != key -> begin vec:push(out, {k, v}); end end
+        i += 1;
+    end,
+    out.

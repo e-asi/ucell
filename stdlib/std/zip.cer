@@ -1,0 +1,76 @@
+//! 仿 Erlang `zip` 的内存 ZIP 归档读写模块（Store/Deflate + CRC-32 校验 + 压缩炸弹限额）。
+module std_zip.
+export_all.
+
+/// 将 `{文件名, 内容}` 列表打包为 ZIP 二进制归档，对应 Erlang `zip:create/2`。
+create(file_list: Vec<{String, Binary}>): Result<Binary, String> ->
+    std::zip::create(file_list).
+
+/// `create/1` 的别名，对应 Erlang `zip:zip/2`（内存模式）。
+zip(file_list: Vec<{String, Binary}>): Result<Binary, String> ->
+    std::zip::create(file_list).
+
+/// 解压 ZIP 归档为 `{文件名, 内容}` 列表，对应 Erlang `zip:extract/1`。
+extract(archive: Binary): Result<Vec<{String, Binary}>, String> ->
+    std::zip::extract(archive).
+
+/// `extract/1` 的别名，对应 Erlang `zip:unzip/1`（内存模式）。
+unzip(archive: Binary): Result<Vec<{String, Binary}>, String> ->
+    std::zip::extract(archive).
+
+/// 列出 ZIP 归档条目：`{文件名, 原始字节数, 压缩字节数, CRC32}`，对应 Erlang `zip:list_dir/1`。
+list_dir(archive: Binary): Result<Vec<{String, u64, u64, u64}>, String> ->
+    std::zip::list_dir(archive).
+
+/// `list_dir/1` 的别名，对应 Erlang `zip:table/1`。
+table(archive: Binary): Result<Vec<{String, u64, u64, u64}>, String> ->
+    std::zip::list_dir(archive).
+
+/// 返回 ZIP 归档中所有条目的文件名列表。
+entry_names(archive: Binary): Result<Vec<String>, String> ->
+    entries = std::zip::list_dir(archive)?,
+    out: Vec<String> = vec:new(),
+    n = len(entries),
+    i: u64 = 0,
+    while i < n begin
+        {entry_name, _, _, _} = clone(entries[i]);
+        vec:push(out, entry_name);
+        i += 1;
+    end,
+    Ok(out).
+
+/// 判断 ZIP 归档是否包含指定文件名。
+contains(archive: Binary, name: String): Result<bool, String> ->
+    entries = std::zip::list_dir(archive)?,
+    n = len(entries),
+    i: u64 = 0,
+    while i < n begin
+        {entry_name, _, _, _} = clone(entries[i]);
+        if str:eq(entry_name, clone(name)) -> return Ok(true); end
+        i += 1;
+    end,
+    Ok(false).
+
+/// 从 ZIP 归档中按文件名提取单个条目内容，不存在返回 `Ok(None)`。
+extract_file(archive: Binary, name: String): Result<Option<Binary>, String> ->
+    entries = std::zip::extract(archive)?,
+    n = len(entries),
+    i: u64 = 0,
+    while i < n begin
+        entry = clone(entries[i]);
+        {entry_name, entry_data} = entry;
+        if str:eq(entry_name, clone(name)) -> return Ok(Some(entry_data)); end
+        i += 1;
+    end,
+    Ok(None).
+
+/// 从 ZIP 归档中按文件名提取单个条目并按 UTF-8 解码为 `String`。
+extract_text(archive: Binary, name: String): Result<Option<String>, String> ->
+    found = extract_file(archive, name)?,
+    case found of
+        Some(raw) -> begin
+            text = std::text::decode_utf8(raw)?;
+            Ok(Some(text))
+        end;
+        None -> Ok(None)
+    end.

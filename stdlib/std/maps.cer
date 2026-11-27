@@ -1,0 +1,107 @@
+//! 仿 Erlang `maps` 的纯 `.cer` 映射操作模块（100% 走 Cranelift JIT）。
+module std_maps.
+export_all.
+
+/// 创建空 Map，对应 Erlang `maps:new/0`。
+new<K, V>(): Map<K, V> -> map:new().
+
+/// 返回 Map 键数量，对应 Erlang `maps:size/1`。
+size<K, V>(m: Map<K, V>): u64 -> len(m).
+
+/// 判断键是否存在，对应 Erlang `maps:is_key/2`。
+is_key<K, V>(key: K, m: Map<K, V>): bool -> map:has(m, key).
+
+/// 查找键值，不存在返回 `None`，对应 Erlang `maps:find/2`。
+find<K, V>(key: K, m: Map<K, V>): Option<V> -> map:get(m, key).
+
+/// 查找键值，不存在返回 `default_val`，对应 Erlang `maps:get/3`。
+get<K, V>(key: K, m: Map<K, V>, default_val: V): V ->
+    case map:get(m, key) of
+        Some(v) -> v;
+        None -> default_val
+    end.
+
+/// 写入或更新键值并返回新 Map，对应 Erlang `maps:put/3`。
+put<K, V>(key: K, value: V, m: Map<K, V>): Map<K, V> ->
+    out = clone(m),
+    map:put(out, key, value),
+    out.
+
+/// 删除键并返回新 Map，对应 Erlang `maps:remove/2`。
+remove<K, V>(key: K, m: Map<K, V>): Map<K, V> ->
+    out = clone(m),
+    map:remove(out, key),
+    out.
+
+/// 取出并删除指定键，对应 Erlang `maps:take/2`。
+take<K, V>(key: K, m: Map<K, V>): Option<{V, Map<K, V>}> ->
+    case map:get(m, clone(key)) of
+        Some(v) ->
+            out = clone(m),
+            map:remove(out, key),
+            Some({v, out});
+        None -> None
+    end.
+
+/// 返回所有键列表，对应 Erlang `maps:keys/1`。
+keys<K, V>(m: Map<K, V>): Vec<K> ->
+    [k || k := _ <- m].
+
+/// 返回所有值列表，对应 Erlang `maps:values/1`。
+values<K, V>(m: Map<K, V>): Vec<V> ->
+    [v || _ := v <- m].
+
+/// 转换为 `{K, V}` 列表，对应 Erlang `maps:to_list/1`。
+to_list<K, V>(m: Map<K, V>): Vec<{K, V}> ->
+    [{k, v} || k := v <- m].
+
+/// 从 `{K, V}` 列表构造 Map，对应 Erlang `maps:from_list/1`。
+from_list<K, V>(pairs: Vec<{K, V}>): Map<K, V> ->
+    out: Map<K, V> = map:new(),
+    n = len(pairs),
+    i: u64 = 0,
+    while i < n begin
+        {k, v} = clone(pairs[i]);
+        map:put(out, k, v);
+        i += 1;
+    end,
+    out.
+
+/// 合并两个 Map（`b` 覆盖 `a` 的同名键），对应 Erlang `maps:merge/2`。
+merge<K, V>(a: Map<K, V>, b: Map<K, V>): Map<K, V> ->
+    out = clone(a),
+    entries = [{k, v} || k := v <- b],
+    n = len(entries),
+    i: u64 = 0,
+    while i < n begin
+        {k, v} = clone(entries[i]);
+        map:put(out, k, v);
+        i += 1;
+    end,
+    out.
+
+/// 仅保留 `ks` 中出现的键，对应 Erlang `maps:with/2`。
+with<K, V>(ks: Vec<K>, m: Map<K, V>): Map<K, V> ->
+    out: Map<K, V> = map:new(),
+    n = len(ks),
+    i: u64 = 0,
+    while i < n begin
+        k = clone(ks[i]);
+        case map:get(m, clone(k)) of
+            Some(v) -> map:put(out, k, v);
+            None -> begin end
+        end
+        i += 1;
+    end,
+    out.
+
+/// 排除 `ks` 中出现的键，对应 Erlang `maps:without/2`。
+without<K, V>(ks: Vec<K>, m: Map<K, V>): Map<K, V> ->
+    out = clone(m),
+    n = len(ks),
+    i: u64 = 0,
+    while i < n begin
+        map:remove(out, clone(ks[i]));
+        i += 1;
+    end,
+    out.

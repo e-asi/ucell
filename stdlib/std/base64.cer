@@ -1,0 +1,28 @@
+//! 仿 Erlang `base64` 的 Base64 / Base64URL 编解码模块。
+module std_base64.
+export_all.
+
+/// 将 `Binary` 编码为标准 Base64 字节串，对应 Erlang `base64:encode/1`。
+encode(data: Binary): Binary ->
+    std::text::encode_utf8(std::binary::base64_encode(data)).
+
+/// 将 `Binary` 编码为标准 Base64 字符串，对应 Erlang `base64:encode_to_string/1`。
+encode_to_string(data: Binary): String ->
+    std::binary::base64_encode(data).
+
+/// 解码标准 Base64 字节串，对应 Erlang `base64:decode/1`。
+decode(data: Binary): Result<Binary, String> ->
+    text = std::text::decode_utf8(data)?,
+    std::binary::base64_decode(text).
+
+/// 解码标准 Base64 字符串，对应 Erlang `base64:decode_to_string/1`。
+decode_to_string(text: String): Result<Binary, String> ->
+    std::binary::base64_decode(text).
+
+/// 编码为无填充 URL 安全 Base64 字符串。
+encode_url(data: Binary): String ->
+    std::binary::base64url_encode(data).
+
+/// 解码无填充 URL 安全 Base64 字符串。
+decode_url(text: String): Result<Binary, String> ->
+    std::binary::base64url_decode(text).

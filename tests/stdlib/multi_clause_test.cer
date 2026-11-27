@@ -1,0 +1,43 @@
+//! Erlang 风格多子句函数头模式匹配（静态 ConstTable O(1) + 动态 BST 尾部直返）单元测试。
+
+struct Item { id: i64, atk: i64 }
+
+// 1. 静态常量配置表（>= 8 条自动走 Tier A ConstTable O(1)）
+item_get(1): Option<Item> -> Some(Item { id: 1, atk: 10 });
+item_get(100) -> Some(Item { id: 100, atk: 1000 });
+item_get(200) -> Some(Item { id: 200, atk: 2000 });
+item_get(300) -> Some(Item { id: 300, atk: 3000 });
+item_get(400) -> Some(Item { id: 400, atk: 4000 });
+item_get(500) -> Some(Item { id: 500, atk: 5000 });
+item_get(600) -> Some(Item { id: 600, atk: 6000 });
+item_get(700) -> Some(Item { id: 700, atk: 7000 });
+item_get(1000000) -> Some(Item { id: 1000000, atk: 999999 });
+item_get(_) -> None.
+
+// 2. 少量分支（< 8 条走线性直接比较）
+small_tag('ok'): i64 -> 1;
+small_tag('err') -> -1;
+small_tag(_) -> 0.
+
+// 3. 动态多子句（含动态计算 + 捕获变量，走 Tier B 平衡二分树 + 尾部直返）
+dyn_score(1): i64 -> 10;
+dyn_score(10) -> 20;
+dyn_score(20) -> 30;
+dyn_score(30) -> 40;
+dyn_score(40) -> 50;
+dyn_score(50) -> 60;
+dyn_score(60) -> 70;
+dyn_score(70) -> 80;
+dyn_score(x: i64) -> x * 2 + 1.
+
+test_multi_clause_const_table(): bool ->
+    a = case item_get(1) of Some(it) -> it.atk; None -> -1 end,
+    b = case item_get(1000000) of Some(it) -> it.atk; None -> -1 end,
+    c = case item_get(42) of Some(it) -> it.atk; None -> -1 end,
+    a == 10 andalso b == 999999 andalso c == -1.
+
+test_multi_clause_small_atom(): bool ->
+    small_tag('ok') == 1 andalso small_tag('err') == -1 andalso small_tag('other') == 0.
+
+test_multi_clause_dynamic_bst(): bool ->
+    dyn_score(1) == 10 andalso dyn_score(70) == 80 andalso dyn_score(100) == 201.

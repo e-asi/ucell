@@ -565,6 +565,9 @@ impl Parser<'_>{
    }
    self.expect(">")?;
   }
+  if !on&&!inherent&&type_params.is_empty()&&self.at("(")&&self.starts_clause_pattern(){
+   return self.multi_clause_function(name,public,async_flag,named_source,decl_loc);
+  }
   let params=if self.at("("){self.params_with_receiver(inherent)?}else if on{Vec::new()}
    else{return self.fail("expected function parameters");};
   let colon=self.eat(":");
@@ -592,6 +595,111 @@ impl Parser<'_>{
  }
  fn legacy_function_arrow(&self)->bool{
   legacy_arrow_tail(&self.tokens[self.pos+1..])
+ }
+ /// Detect an Erlang-style function head whose first argument is a literal or
+ /// wildcard pattern: `get(1) -> ...; get(100) -> ...; get(_) -> None.`
+ fn starts_clause_pattern(&self)->bool{
+  let Some(next)=self.tokens.get(self.pos+1) else{return false;};
+  match &next.kind{
+   Kind::Integer(_)|Kind::Atom(_)=>true,
+   Kind::Symbol(s) if *s=="-" => matches!(self.tokens.get(self.pos+2).map(|t|&t.kind),Some(Kind::Integer(_))),
+   Kind::Keyword(k) if *k=="true"||*k=="false" => true,
+   Kind::Ident(id) if id=="_" => true,
+   _=>false,
+  }
+ }
+ fn clause_head_pattern(&mut self)->Result<(Pattern,Option<String>,Option<Type>),Diagnostic>{
+  self.expect("(")?;
+  let (pat,binding,ty)=if self.eat("_"){
+   let ty=if self.eat(":"){Some(self.ty()?)}else{None};
+   (Pattern::Wildcard,None,ty)
+  }else if matches!(&self.current().kind,Kind::Ident(_))
+   && matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol(s)) if *s==":"||*s==")"){
+   let var=self.name()?;
+   let ty=if self.eat(":"){Some(self.ty()?)}else{None};
+   (Pattern::Wildcard,Some(var),ty)
+  }else{
+   let pat=self.match_pattern()?;
+   let ty=if self.eat(":"){Some(self.ty()?)}else{None};
+   (pat,None,ty)
+  };
+  self.expect(")")?;
+  Ok((pat,binding,ty))
+ }
+ fn multi_clause_function(
+  &mut self,name:String,public:bool,async_flag:bool,named_source:bool,decl_loc:SourceLoc,
+ )->Result<Function,Diagnostic>{
+  let mut arms=Vec::new();
+  let mut output:Option<Type>=None;
+  let mut param_ty:Option<Type>=None;
+  let mut param_name=String::from("__ucell_clause_arg");
+  let previous_function=std::mem::replace(&mut self.macros.function,named_source.then(||(name.clone(),1)));
+  let previous_spans=std::mem::replace(&mut self.current_spans,Some(FunctionSpans{
+   file:self.macros.file.to_owned(),decl:decl_loc,calls:Vec::new(),statements:Vec::new(),
+  }));
+  let res:Result<(),Diagnostic>=(||{
+   loop{
+    let (pattern,binding,ty)=self.clause_head_pattern()?;
+    if let Some(b)=binding{param_name=b;}
+    if let Some(t)=ty{param_ty=Some(t);}
+    if self.eat(":"){
+     let out=self.output_type()?;
+     if output.is_none(){output=out;}
+    }
+    self.expect("->")?;
+    let tail=if output.is_some(){BlockTail::Return}else{BlockTail::Discard};
+    let mut body=Vec::new();
+    loop{
+     if self.starts_pattern_assignment(){body.extend(self.pattern_bindings()?);}
+     else if self.starts_return_statement(){
+      self.advance();
+      let value=if self.at(",")||self.at(";")||self.at("."){None}else{Some(self.expression(0)?)};
+      body.push(Statement::Return(value));
+     }else if self.at("while")||self.at("for")||self.at("begin"){
+      body.push(self.statement()?);
+     }else if self.eat("break"){body.push(Statement::Break);}
+     else if self.eat("continue"){body.push(Statement::Continue);}
+     else if self.at("if"){
+      let conditional=self.conditional()?;
+      if conditional.has_value(){body.push(Statement::Expr(self.expression_tail(conditional.into_value().unwrap(),0,false)?));}
+      else{body.push(conditional.into_statement());}
+     }else{body.push(Statement::Expr(self.expression(0)?));}
+     if !self.eat(","){break;}
+    }
+    if matches!(tail,BlockTail::Return)&&matches!(body.last(),Some(Statement::Expr(_))){
+     let Some(Statement::Expr(value))=body.pop()else{unreachable!()};
+     body.push(Statement::Return(Some(value)));
+    }
+    arms.push(MatchArm{pattern,body});
+    if self.eat(";"){
+     let next_name=self.name()?;
+     if next_name!=name{
+      return self.fail(format!("clause function name '{next_name}' does not match '{name}'"));
+     }
+     continue;
+    }
+    self.expect(".")?;
+    break;
+   }
+   Ok(())
+  })();
+  let finished_spans=std::mem::replace(&mut self.current_spans,previous_spans);
+  self.macros.function=previous_function;
+  res?;
+  if let Some(spans)=finished_spans{self.function_spans.entry(name.clone()).or_insert(spans);}
+  let inferred_ty=param_ty.unwrap_or_else(||{
+   let first_kind=arms.iter().find_map(|a|match &a.pattern{
+    Pattern::Integer(_)=>Some("i64"),
+    Pattern::UnsignedInteger(_)=>Some("u64"),
+    Pattern::Bool(_)=>Some("bool"),
+    Pattern::Atom(_)=>Some("atom"),
+    _=>None,
+   }).unwrap_or("i64");
+   Type{name:first_kind.into(),arguments:Vec::new()}
+  });
+  let params=vec![Parameter{name:param_name.clone(),ty:inferred_ty}];
+  let body=vec![Statement::Match{scrutinee:Expr::Variable(param_name),arms}];
+  Ok(Function{name,type_params:Vec::new(),type_bounds:Vec::new(),where_clause:Vec::new(),is_async:async_flag,public,message_id:None,params,output,body})
  }
  fn arrow_body(&mut self, close:&str, tail:BlockTail)->Result<Vec<Statement>,Diagnostic>{
   let mut body=Vec::new();

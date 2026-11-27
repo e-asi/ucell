@@ -1,0 +1,117 @@
+//! 仿 Erlang `calendar` 的纯 `.cer` 格里高利历法与时间戳换算模块（100% 走 Cranelift JIT）。
+module std_calendar.
+export_all.
+
+/// 判断是否为闰年，对应 Erlang `calendar:is_leap_year/1`。
+is_leap_year(year: i64): bool ->
+    (year % 4 == 0 andalso year % 100 != 0) orelse (year % 400 == 0).
+
+/// 返回指定年月的最后一天（1..=31），月份非法返回 0，对应 Erlang `calendar:last_day_of_the_month/2`。
+last_day_of_the_month(year: i64, month: i64): i64 ->
+    if
+        month == 1 orelse month == 3 orelse month == 5 orelse month == 7
+            orelse month == 8 orelse month == 10 orelse month == 12 -> 31;
+        month == 4 orelse month == 6 orelse month == 9 orelse month == 11 -> 30;
+        month == 2 -> if is_leap_year(year) -> 29; _ -> 28 end;
+        _ -> 0
+    end.
+
+/// 校验日期是否合法，对应 Erlang `calendar:valid_date/3`。
+valid_date(year: i64, month: i64, day: i64): bool ->
+    if year < 0 orelse month < 1 orelse month > 12 orelse day < 1 -> return false; end,
+    day <= last_day_of_the_month(year, month).
+
+/// 将公历日期换算为自 `0-01-01` 起的格里高利天数，对应 Erlang `calendar:date_to_gregorian_days/3`。
+/// 例如 `date_to_gregorian_days(1970, 1, 1) == 719528`。
+date_to_gregorian_days(year: i64, month: i64, day: i64): i64 ->
+    y = if month <= 2 -> year - 1; _ -> year end,
+    era = if y >= 0 -> y / 400; _ -> (y - 399) / 400 end,
+    yoe = y - era * 400,
+    m_adj = if month > 2 -> month - 3; _ -> month + 9 end,
+    doy = (153 * m_adj + 2) / 5 + day - 1,
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy,
+    // civil_from_days 基准为 1970-01-01 = 0；加上 719528 对齐 Erlang 0-01-01 = 0
+    era * 146097 + doe - 719468 + 719528.
+
+/// 将格里高利天数还原为 `{Year, Month, Day}`，对应 Erlang `calendar:gregorian_days_to_date/1`。
+gregorian_days_to_date(days: i64): {i64, i64, i64} ->
+    z = days - 719528 + 719468,
+    era = if z >= 0 -> z / 146097; _ -> (z - 146096) / 146097 end,
+    doe = z - era * 146097,
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365,
+    y = yoe + era * 400,
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100),
+    mp = (5 * doy + 2) / 153,
+    d = doy - (153 * mp + 2) / 5 + 1,
+    m = if mp < 10 -> mp + 3; _ -> mp - 9 end,
+    year = if m <= 2 -> y + 1; _ -> y end,
+    {year, m, d}.
+
+/// 返回星期几（1 = 周一 .. 7 = 周日），对应 Erlang `calendar:day_of_the_week/3`。
+day_of_the_week(year: i64, month: i64, day: i64): i64 ->
+    days = date_to_gregorian_days(year, month, day),
+    // 1970-01-01（days = 719528）是周四（4）
+    rem = (days + 5) % 7,
+    norm = if rem < 0 -> rem + 7; _ -> rem end,
+    norm + 1.
+
+/// 将 `{Hour, Minute, Second}` 换算为当日秒数，对应 Erlang `calendar:time_to_seconds/1`。
+time_to_seconds(hour: i64, minute: i64, second: i64): i64 ->
+    hour * 3600 + minute * 60 + second.
+
+/// 将当日秒数换算为 `{Hour, Minute, Second}`，对应 Erlang `calendar:seconds_to_time/1`。
+seconds_to_time(secs: i64): {i64, i64, i64} ->
+    h = secs / 3600,
+    rem = secs % 3600,
+    m = rem / 60,
+    s = rem % 60,
+    {h, m, s}.
+
+/// 将日期时间换算为格里高利秒数，对应 Erlang `calendar:datetime_to_gregorian_seconds/1`。
+datetime_to_gregorian_seconds(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64): i64 ->
+    date_to_gregorian_days(year, month, day) * 86400 + time_to_seconds(hour, minute, second).
+
+/// 将格里高利秒数还原为 `{{Year, Month, Day}, {Hour, Minute, Second}}`，对应 Erlang `calendar:gregorian_seconds_to_datetime/1`。
+gregorian_seconds_to_datetime(secs: i64): {{i64, i64, i64}, {i64, i64, i64}} ->
+    days = if secs >= 0 -> secs / 86400; _ -> (secs - 86399) / 86400 end,
+    rem = secs - days * 86400,
+    {gregorian_days_to_date(days), seconds_to_time(rem)}.
+
+/// 将 Unix 秒级时间戳转换为 UTC `{{Year, Month, Day}, {Hour, Minute, Second}}`。
+unix_seconds_to_datetime(secs: i64): {{i64, i64, i64}, {i64, i64, i64}} ->
+    gregorian_seconds_to_datetime(secs + 62167219200).
+
+/// 将 UTC 日期时间转换为 Unix 秒级时间戳。
+datetime_to_unix_seconds(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64): i64 ->
+    datetime_to_gregorian_seconds(year, month, day, hour, minute, second) - 62167219200.
+
+digit_str(d: i64): String ->
+    if
+        d == 0 -> "0";
+        d == 1 -> "1";
+        d == 2 -> "2";
+        d == 3 -> "3";
+        d == 4 -> "4";
+        d == 5 -> "5";
+        d == 6 -> "6";
+        d == 7 -> "7";
+        d == 8 -> "8";
+        _ -> "9"
+    end.
+
+pad2(v: i64): String ->
+    str:concat(digit_str((v / 10) % 10), digit_str(v % 10)).
+
+pad4(v: i64): String ->
+    str:concat(pad2(v / 100), pad2(v % 100)).
+
+/// 格式化为 UTC RFC 3339 字符串（`YYYY-MM-DDTHH:MM:SSZ`）。
+rfc3339_format(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64): String ->
+    date = str:concat(pad4(year), str:concat("-", str:concat(pad2(month), str:concat("-", pad2(day))))),
+    time = str:concat(pad2(hour), str:concat(":", str:concat(pad2(minute), str:concat(":", pad2(second))))),
+    str:concat(date, str:concat("T", str:concat(time, "Z"))).
+
+/// 将 Unix 秒级时间戳格式化为 UTC RFC 3339 字符串，对应 Erlang `calendar:system_time_to_rfc3339/1`。
+unix_seconds_to_rfc3339(secs: i64): String ->
+    {{y, m, d}, {hh, mm, ss}} = unix_seconds_to_datetime(secs),
+    rfc3339_format(y, m, d, hh, mm, ss).

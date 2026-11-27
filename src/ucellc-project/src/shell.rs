@@ -9,6 +9,7 @@ use std::io::Read;
 
 const MAX_SOURCE_BYTES: u64 = 64 * 1024;
 const MAX_GRAPH_BYTES: usize = 1024 * 1024;
+const MAX_SHELL_MODULES: usize = 64;
 const SHELL_MODULE: &str = "<shell>";
 const SHELL_ENTRY: &str = "__ucell_shell_entry";
 
@@ -47,7 +48,7 @@ impl SnapshotLoader<'_> {
         if self.visiting.contains(module) {
             return fail(format!("cyclic .cer import detected at {module}"));
         }
-        if self.loaded.len() + self.visiting.len() >= MAX_MODULES {
+        if self.loaded.len() + self.visiting.len() >= MAX_SHELL_MODULES {
             return fail("Shell module count exceeds 64");
         }
         let target = filename(self.root, module)?;

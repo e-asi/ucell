@@ -1,0 +1,54 @@
+//! 仿 Erlang `timer` 的异步定时、时间单位换算与截止时间工具模块。
+//!
+//! Actor 内部延时投递请直接使用内建原语：
+//! - `tref: u64 = send_after(delay_ms, self(MyActor), MyActor::Tick(1))`
+//! - `cancelled: bool = cancel_timer(tref)`
+module std_timer.
+export_all.
+
+/// 挂起当前任务/Actor 至少 `ms` 毫秒（不阻塞调度器线程），对应 Erlang `timer:sleep/1`。
+sleep(ms: u64): void -> std::time::sleep_ms(ms).
+
+/// 将秒换算为毫秒，对应 Erlang `timer:seconds/1`。
+seconds(n: u64): u64 -> n * 1000.
+
+/// 将分钟换算为毫秒，对应 Erlang `timer:minutes/1`。
+minutes(n: u64): u64 -> n * 60000.
+
+/// 将小时换算为毫秒，对应 Erlang `timer:hours/1`。
+hours(n: u64): u64 -> n * 3600000.
+
+/// 将 `{时, 分, 秒}` 换算为毫秒，对应 Erlang `timer:hms/3`。
+hms(h: u64, m: u64, s: u64): u64 -> ((h * 60 + m) * 60 + s) * 1000.
+
+/// 读取单调递增毫秒时钟。
+monotonic_ms(): u64 -> std::time::monotonic_ms().
+
+/// 读取单调递增微秒时钟。
+monotonic_us(): u64 -> std::time::monotonic_us().
+
+/// 读取 Unix 纪元毫秒时间戳。
+unix_ms(): i64 -> std::time::unix_ms().
+
+/// 计算自 `start_ms` 以来经过的毫秒数。
+elapsed_ms(start_ms: u64): u64 ->
+    now = std::time::monotonic_ms(),
+    if now >= start_ms -> now - start_ms; _ -> 0 end.
+
+/// 计算自 `start_us` 以来经过的微秒数。
+elapsed_us(start_us: u64): u64 ->
+    now = std::time::monotonic_us(),
+    if now >= start_us -> now - start_us; _ -> 0 end.
+
+/// 计算从当前时刻起 `timeout_ms` 毫秒后的单调截止时间戳。
+deadline_ms(timeout_ms: u64): u64 ->
+    std::time::monotonic_ms() + timeout_ms.
+
+/// 计算距离单调截止时间 `deadline` 的剩余毫秒数（已过期返回 0）。
+remaining_ms(deadline: u64): u64 ->
+    now = std::time::monotonic_ms(),
+    if deadline > now -> deadline - now; _ -> 0 end.
+
+/// 判断单调截止时间 `deadline` 是否已过期。
+is_expired(deadline: u64): bool ->
+    std::time::monotonic_ms() >= deadline.

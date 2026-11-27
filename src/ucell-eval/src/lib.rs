@@ -265,6 +265,52 @@ pub fn evaluate_project_with_runtime(root:&std::path::Path,entry_module:&str,opt
   Diagnostic::new("link","E_LINK",error.0)])?;
  dispatch(ast,Mode::Program,options,runtime)
 }
+pub fn evaluate_in_memory_project_with_runtime(modules:&std::collections::BTreeMap<String,String>,entry_module:&str,options:Options,runtime:Runtime)->Result<Execution>{
+ if runtime.async_snippet||runtime.actor.is_some(){return Err(vec![Diagnostic::new("profile","E_UNSUPPORTED","project execution accepts a parameterless main")]);}
+ let ast=ucellc_project::load_in_memory_dynamic(modules,entry_module).map_err(|error|vec![
+  Diagnostic::new("link","E_LINK",error.0)])?;
+ dispatch(ast,Mode::Program,options,runtime)
+}
+/// Pre-compiled synchronous program that can invoke multiple 0-arity entry
+/// functions (such as `test_*`) without re-parsing, re-linking, or re-lowering.
+pub struct PreparedSyncProgram{
+ program:ucell_nested_vm::eval::Program,
+ result_types:std::collections::HashMap<String,Option<ValueShape>>,
+}
+impl PreparedSyncProgram{
+ pub fn compile_standalone(source:&str,file:&str)->Result<Option<Self>>{
+  check_source(source)?;
+  let context=ucellc_parser::SourceContext{file,synthetic_prefix_bytes:0,snippet:false};
+  let (ast,_)=ucellc_parser::parse_source(source,context,&[],&Default::default())
+   .map_err(|errors|errors.into_iter().map(|e|Diagnostic::source("parse","E_PARSE",e.message,source,e.span)).collect::<Vec<_>>())?;
+  let ast=ucellc_project::link_standard_imports(ast).map_err(|e|vec![Diagnostic::new("link","E_LINK",e.0)])?;
+  Self::from_linked(ast)
+ }
+ pub fn compile_in_memory(modules:&std::collections::BTreeMap<String,String>,entry_module:&str)->Result<Option<Self>>{
+  let ast=ucellc_project::load_in_memory_dynamic(modules,entry_module).map_err(|e|vec![Diagnostic::new("link","E_LINK",e.0)])?;
+  Self::from_linked(ast)
+ }
+ fn from_linked(ast:Program)->Result<Option<Self>>{
+  let has_async=ast.items.iter().any(|item|matches!(item,Item::Function(f) if f.is_async));
+  if has_async||ucellc_actor::local_actor::uses_operations(&ast,false){return Ok(None);}
+  let ast=prepare(ast,Mode::Program,false)?;
+  let functions=ucellc_mir::nested::lower(&ast).map_err(|error|vec![Diagnostic::new("lower","E_MIR",error.0)])?;
+  let result_types=functions.iter().map(|f|(f.name.clone(),f.signature.result.clone())).collect();
+  let program=ucell_nested_vm::eval::Program::new(functions).map_err(|error|vec![Diagnostic::new("verify",error.code(),error.to_string())])?;
+  Ok(Some(Self{program,result_types}))
+ }
+ pub fn run_entry(&self,entry:&str,options:Options)->Result<Execution>{
+  let target=if self.result_types.contains_key(entry){
+   entry.to_owned()
+  }else{
+   let suffix=format!("__{entry}");
+   self.result_types.keys().find(|k|k.ends_with(&suffix)).cloned().unwrap_or_else(||entry.to_owned())
+  };
+  let result_type=self.result_types.get(&target).cloned().flatten();
+  let outcome=self.program.run(&target,&[],options);
+  Ok(Execution{outcome,result_type,checked_only:false})
+ }
+}
 /// Evaluate a self-contained single-file `.ucp` package (Ways 3 & 4) directly in the VM.
 pub fn evaluate_package_with_runtime(path:&std::path::Path,options:Options,runtime:Runtime)->Result<Execution>{
  if runtime.async_snippet||runtime.actor.is_some(){return Err(vec![Diagnostic::new("profile","E_UNSUPPORTED","package execution accepts a parameterless main")]);}
