@@ -553,7 +553,7 @@ impl Body {
             match flow {
                 Flow::Next(next) => {
                     b.ins()
-                        .brif(result, done, &[result.into()], labels[*next], &[]);
+                        .brif(result, done, &[result], labels[*next], &[]);
                 }
                 Flow::Int(int) => {
                     let calc = b.create_block();
@@ -595,12 +595,12 @@ impl Body {
                         result,
                         -1,
                     );
-                    b.ins().brif(error, done, &[result.into()], valid, &[]);
+                    b.ins().brif(error, done, &[result], valid, &[]);
                     b.switch_to_block(valid);
                     b.ins().brif(result, labels[*yes], &[], labels[*no], &[]);
                 }
                 Flow::Stop => {
-                    b.ins().jump(done, &[result.into()]);
+                    b.ins().jump(done, &[result]);
                 }
             }
         }
@@ -715,9 +715,11 @@ impl Body {
 
 /// Each prepared segment owns its cache. A code replacement installs a fresh
 /// cache; active frames keep their version alive until return.
+type BodySlot = Arc<OnceLock<Result<Arc<Body>, String>>>;
+
 #[derive(Default)]
 pub(crate) struct Cache {
-    bodies: std::sync::Mutex<HashMap<String, Arc<OnceLock<Result<Arc<Body>, String>>>>>,
+    bodies: std::sync::Mutex<HashMap<String, BodySlot>>,
 }
 impl Cache {
     pub(crate) fn with_segments(_names: impl IntoIterator<Item=String>) -> Self {

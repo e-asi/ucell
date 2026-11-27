@@ -957,7 +957,7 @@ fn binary_can_fault(op: Binary, shape: &ValueShape, rhs_const: Option<u64>) -> b
                 Binary::Add | Binary::Subtract | Binary::Multiply => true,
                 Binary::Divide | Binary::Remainder => {
                     if !signed {
-                        !rhs_const.is_some_and(|d| d > 0)
+                        rhs_const.is_none_or(|d| d == 0)
                     } else {
                         !rhs_const.is_some_and(|bits| {
                             let d = bits as i64;
@@ -965,7 +965,7 @@ fn binary_can_fault(op: Binary, shape: &ValueShape, rhs_const: Option<u64>) -> b
                         })
                     }
                 }
-                Binary::Bits(Bitwise::Left | Bitwise::Right) => !rhs_const.is_some_and(|s| s < 64),
+                Binary::Bits(Bitwise::Left | Bitwise::Right) => rhs_const.is_none_or(|s| s >= 64),
                 _ => false,
             }
         }
@@ -1843,8 +1843,8 @@ impl Plan {
             .iter()
             .map(|plan| plan.is_some().then(|| b.create_block()))
             .collect();
-        let file = RegisterFile { base: words, slots: &slots, indices: &indices };
-        let batches = BatchEmitter { f, plans: &blocks, file, meter: &met, reductions, cancel, emit_ctx };
+        let file = RegisterFile { base: words, slots, indices };
+        let batches = BatchEmitter { f, plans: blocks, file, meter: &met, reductions, cancel, emit_ctx };
         let precise = funded::emit(&mut b, &batches, &labels, &validated_blocks, predecessor, current, stable, bulk)?;
         for (i, (plan, block)) in blocks.iter().zip(&f.blocks).enumerate() {
             let Some(plan) = plan else { continue };

@@ -139,7 +139,7 @@ unsafe extern "C" fn row_fields(
     };
     let dest = unsafe { std::slice::from_raw_parts(target, width as usize) };
     if fields.len() != dest.len()
-        || !fields.iter().zip(&*dest).all(|(a, b)| {
+        || !fields.iter().zip(dest).all(|(a, b)| {
             crate::is_scalar_value(a)
                 && std::mem::discriminant(a) == std::mem::discriminant(b)
                 && !matches!(

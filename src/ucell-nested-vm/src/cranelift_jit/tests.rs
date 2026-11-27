@@ -2535,15 +2535,15 @@ fn erlang_tier2_value_builtins_run_on_cranelift_jit_and_enforce_fuel_and_memory(
     "#);
 
     let payload = Value::Bytes(b"erlang-jit-codec-payload-".repeat(16));
-    assert_matches_mir(&program, "zlib_roundtrip", &[payload.clone()]);
-    assert_matches_mir(&program, "zip_roundtrip", &[payload.clone()]);
+    assert_matches_mir(&program, "zlib_roundtrip", std::slice::from_ref(&payload));
+    assert_matches_mir(&program, "zip_roundtrip", std::slice::from_ref(&payload));
     assert_matches_mir(&program, "crypto_and_re", &[payload.clone(), Value::Text("a12,b34".into())]);
 
     // Verify byte-scaled fuel and memory limits on Cranelift JIT
     let small = Value::Bytes(b"x".repeat(64));
     let large = Value::Bytes(b"x".repeat(8192));
     let small_out = program.run_with_engine("zlib_roundtrip", &[small], Options::default(), Engine::CraneliftJit);
-    let large_out = program.run_with_engine("zlib_roundtrip", &[large.clone()], Options::default(), Engine::CraneliftJit);
+    let large_out = program.run_with_engine("zlib_roundtrip", std::slice::from_ref(&large), Options::default(), Engine::CraneliftJit);
     assert_eq!(small_out.stats.backend, "cranelift-jit");
     assert_eq!(large_out.stats.backend, "cranelift-jit");
     assert!(large_out.stats.fuel_used > small_out.stats.fuel_used,
@@ -2552,7 +2552,7 @@ fn erlang_tier2_value_builtins_run_on_cranelift_jit_and_enforce_fuel_and_memory(
 
     let fuel_fail = program.run_with_engine(
         "zlib_roundtrip",
-        &[large.clone()],
+        std::slice::from_ref(&large),
         Options { fuel: large_out.stats.fuel_used / 2, ..Options::default() },
         Engine::CraneliftJit,
     );

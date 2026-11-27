@@ -102,6 +102,7 @@ fn merge_old_types(old: &[TypeDecl], next: &mut Vec<TypeDecl>, fields: &mut [Par
     next.extend(additions);
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Migration { Additive, Explicit(eval::Program) }
 
 impl Migration {

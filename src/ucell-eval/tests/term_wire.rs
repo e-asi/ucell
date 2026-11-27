@@ -30,10 +30,10 @@ fn public_term_wire_roundtrip_runs_in_mir_and_cranelift() {
         .find(|name| name.ends_with("std_term__term_to_binary"))
         .unwrap();
     for entry in &public_codecs {
-        assert!(program.supports_cranelift_jit(&entry), "{entry}");
+        assert!(program.supports_cranelift_jit(entry), "{entry}");
         if entry.ends_with("std_term__binary_to_term") {
             let direct = program.run_with_engine(
-                &entry,
+                entry,
                 &[Value::Bytes(b"UCT\x01\0".to_vec())],
                 Options::default(),
                 Engine::CraneliftJit,

@@ -987,7 +987,8 @@ pub(super) fn compile_function(
 
     // Create Cranelift blocks for each MIR block and attach Phi block parameters.
     let mut mir_blocks: Vec<Block> = Vec::with_capacity(func.blocks.len());
-    let mut block_phis: Vec<Vec<(Reg, Vec<(MirBlock, Reg)>)>> = Vec::with_capacity(func.blocks.len());
+    type BlockPhis = Vec<(Reg, Vec<(MirBlock, Reg)>)>;
+    let mut block_phis: Vec<BlockPhis> = Vec::with_capacity(func.blocks.len());
     for block in &func.blocks {
         let cb = builder.create_block();
         let mut phis = Vec::new();

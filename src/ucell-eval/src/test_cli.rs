@@ -241,10 +241,11 @@ fn collect_cer_files(dir: &Path, require_suffix: bool, out: &mut Vec<PathBuf>) -
                 continue;
             }
             collect_cer_files(&path, require_suffix, out)?;
-        } else if path.is_file() && name.ends_with(".cer") {
-            if !require_suffix || name.ends_with("_test.cer") {
-                out.push(path);
-            }
+        } else if path.is_file()
+            && name.ends_with(".cer")
+            && (!require_suffix || name.ends_with("_test.cer"))
+        {
+            out.push(path);
         }
     }
     Ok(())

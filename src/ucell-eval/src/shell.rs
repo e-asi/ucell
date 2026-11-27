@@ -210,6 +210,7 @@ fn verified(candidate: &Candidate) -> Result<Option<crate::asynchronous::Prepare
         .map_err(|error| vec![Diagnostic::new("jit", error.code(), error.to_string())])?;
     Ok(None)
 }
+#[allow(clippy::large_enum_variant)]
 enum SessionProgram {
     Synchronous(ucell_nested_vm::eval::SessionProgram),
     Asynchronous(ucell_nested_vm::async_session::Program),

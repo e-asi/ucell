@@ -342,10 +342,10 @@ impl ShapeLayout {
         None
     }
 
-    pub fn variant_info<'a>(
-        shape: &'a ValueShape,
+    pub fn variant_info(
+        shape: &ValueShape,
         variant: SumVariant,
-    ) -> Option<(u8, Option<&'a ValueShape>)> {
+    ) -> Option<(u8, Option<&ValueShape>)> {
         match (shape, variant) {
             (ValueShape::Option(_), SumVariant::None) => Some((0, None)),
             (ValueShape::Option(inner), SumVariant::Some) => Some((1, Some(inner))),

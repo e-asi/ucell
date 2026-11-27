@@ -415,7 +415,8 @@ fn runtime_file_sha256(path:&Path)->Result<String,String>{
  let meta=std::fs::metadata(path).map_err(|e|format!("native value runtime metadata: {e}"))?;
  let len=meta.len();
  let mtime=meta.modified().ok().and_then(|t|t.duration_since(UNIX_EPOCH).ok()).map_or(0,|d|d.as_nanos());
- static CACHE:OnceLock<Mutex<HashMap<(PathBuf,u64,u128),String>>>=OnceLock::new();
+ type ShaCache = Mutex<HashMap<(PathBuf, u64, u128), String>>;
+ static CACHE: OnceLock<ShaCache> = OnceLock::new();
  let cache=CACHE.get_or_init(||Mutex::new(HashMap::new()));
  let k=(path.to_path_buf(),len,mtime);
  if let Ok(map)=cache.lock(){
@@ -644,11 +645,11 @@ fn compile(ir:&str,entries:usize,config:&Config)->Result<Module,CompileError>{
   };
   let meta=CacheMeta{abi:ABI_VERSION.to_owned(),key:full_key.clone(),dll_sha256:dll_sha,entries,last_used_ms:now_ms()};
   let tmp_meta=cache_dir.join(format!("{tmp_stem}.meta"));
-  if std::fs::write(&tmp_meta,format_cache_meta(&meta)).is_ok(){
-   if std::fs::rename(&tmp_meta,&cached_meta).is_err(){
-    let _=std::fs::write(&cached_meta,format_cache_meta(&meta));
-    let _=std::fs::remove_file(&tmp_meta);
-   }
+  if std::fs::write(&tmp_meta, format_cache_meta(&meta)).is_ok()
+   && std::fs::rename(&tmp_meta, &cached_meta).is_err()
+  {
+   let _ = std::fs::write(&cached_meta, format_cache_meta(&meta));
+   let _ = std::fs::remove_file(&tmp_meta);
   }
   cleanup_cache(&cache_dir,config.cache_max_entries,&cache_stem);
   let elapsed_ms=started.elapsed().as_secs_f64()*1000.0;

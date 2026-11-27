@@ -8,6 +8,7 @@ use ucellc_mir::sum_layout::Value;
 use crate::{Completed,Cursor,Fault,Machine,RegisterBudget,RegisterBuffers,MAX_MANAGED_FRAME_BYTES};
 
 pub const MAX_CALL_DEPTH:usize=128;
+pub(crate) type DiagnosticLocation = (String, usize, usize, Option<String>, Option<nested::SourceLoc>);
 pub(crate) struct Parent{
  target:usize,
  function:Arc<Function>,registers:Vec<Option<Value>>,cursor:Cursor,
@@ -101,7 +102,7 @@ impl Machine{
  pub(crate) fn parent_registers(&self)->impl Iterator<Item=&[Option<Value>]>{
   self.calls.iter().flat_map(|calls|calls.parents.iter().map(|p|p.registers.as_slice()))
  }
- pub(crate) fn diagnostic_locations(&self)->Vec<(String,usize,usize,Option<String>,Option<nested::SourceLoc>)>{
+ pub(crate) fn diagnostic_locations(&self)->Vec<DiagnosticLocation>{
   let mut locations=Vec::new();
   if let Some(calls)=&self.calls{
    for parent in calls.parents.iter().skip(calls.parents.len().saturating_sub(63)){
@@ -202,7 +203,7 @@ impl Machine{
     let mut sites=Vec::new();
     for (pc,op) in block.operations.iter().enumerate(){
      if let Op::Call{name,..}|Op::CallUnit{name,..}=op{
-      if !ucellc_mir::codecs::is_builtin(name) && !(output && ucellc_async_mir::owned::is_host_intrinsic(name)) {
+      if !(ucellc_mir::codecs::is_builtin(name) || output && ucellc_async_mir::owned::is_host_intrinsic(name)) {
        if let Some(&id)=ids.get(name.as_str()).filter(|_|crate::nif::parse_nif_callee(name).is_none()){
         sites.resize(pc+1,NO_CALL);sites[pc]=id;
        }
