@@ -1,8 +1,8 @@
 struct Boxed{values:Vec<u64>,count:u64,note:Option<String>}
-fn number(label:String,n:u64)->Result<u64,String>{print(label);std::time::sleep_ms(0);return Ok(n);}
-fn text()->String{print("a");std::time::sleep_ms(0);return "text";}
-fn boxed()->Boxed{std::time::sleep_ms(0);n:u64=9;return Boxed{values:vec_from([n]),count:1,note:None};}
-fn main()->Result<u64,String>{
+number(label:String,n:u64)->Result<u64,String>{print(label);std::time::sleep_ms(0);return Ok(n);}
+text()->String{print("a");std::time::sleep_ms(0);return "text";}
+boxed()->Boxed{std::time::sleep_ms(0);n:u64=9;return Boxed{values:vec_from([n]),count:1,note:None};}
+main()->Result<u64,String>{
     zero:u64=0;
     box:Boxed=Boxed{values:vec_from([zero]),count:1,note:Some(text())};
     box.values[number("b",0)?]+=number("c",2)?;

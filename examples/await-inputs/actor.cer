@@ -1,24 +1,24 @@
-async fn ready(value:i64)->bool {
-    await std::time::sleep_ms(0);
+ready(value:i64)->bool {
+    std::time::sleep_ms(0);
     return value<3;
 }
 
-async fn load()->Vec<i64> {
-    await std::time::sleep_ms(0);
+load()->Vec<i64> {
+    std::time::sleep_ms(0);
     return vec_from([1,2,3]);
 }
 
 actor Counter {
     state { total:i64=0 }
-    async on Run()->i64 {
+    Run()->i64 {
         count=0;
-        while await ready(count) {
+        while ready(count) {
             count+=1;
             if count==2  -> begin  continue;  end end
             state.total+=count;
         }
-        if await ready(0)  -> begin  state.total+=10;  end end
-        for value in await load() { state.total+=value; }
+        if ready(0)  ->  state.total+=10  end
+        for value in load() { state.total+=value; }
         return state.total;
     }
 }

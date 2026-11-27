@@ -1,8 +1,8 @@
 module codec;
-fn document(text:String)->Result<Json,String> {
+document(text:String)->Result<Json,String> {
     bytes:Binary=std::text::encode_utf8(text);
     case std::text::decode_utf8(bytes) of
-        Ok(decoded) -> begin return std::json::parse(decoded); end;
-        Err(error) -> begin return Err(error); end
+        Ok(decoded) -> return std::json::parse(decoded);
+        Err(error) -> return Err(error);
     end
 }

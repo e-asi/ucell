@@ -1,7 +1,7 @@
 actor Diagnostics {
-    on Health(peer:String)->Option<NodeInfo> {
+    Health(peer:String)->Option<NodeInfo> {
         return node_info(peer);
     }
-    on Connected()->Vec<String> { return nodes(); }
-    on Identity()->String { return node_name(); }
+    Connected()->Vec<String> { return nodes(); }
+    Identity()->String { return node_name(); }
 }

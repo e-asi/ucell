@@ -1,12 +1,12 @@
 module list_literal_patterns;
 import std.list;
 
-fn value_after_marker() -> List<i64> {
+value_after_marker() -> List<i64> {
     print("once");
     [1, 42]
 }
 
-fn number(items: List<i64>) -> i64 {
+number(items: List<i64>) -> i64 {
     return case items of
         [1, 99] -> 99;
         [1, b] -> b;
@@ -16,7 +16,7 @@ fn number(items: List<i64>) -> i64 {
     end;
 }
 
-fn payload(items: List<atom>) -> List<atom> {
+payload(items: List<atom>) -> List<atom> {
     case items of
         ['ready' | tail] -> tail;
         ['waiting' | _] -> [];
@@ -24,7 +24,7 @@ fn payload(items: List<atom>) -> List<atom> {
     end
 }
 
-fn main() -> i64 {
+main() -> i64 {
     assert(number(value_after_marker()) == 42);
     assert(number([2, 41]) == 42);
     assert(number([-1, -42]) == 42);

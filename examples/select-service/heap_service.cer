@@ -3,24 +3,24 @@ import protocol.heap_list;
 import protocol.metric;
 import service.heap_report;
 
-fn numbers(text:String)->Result<Vec<u64>,String>{
+numbers(text:String)->Result<Vec<u64>,String>{
     input:Json=std::json::parse(text)?;values:Vec<u64>=vec_new();
-    if not str_starts_with(std::json::stringify(clone(input)),"[") -> begin return Err("array required"); end end
+    if not str_starts_with(std::json::stringify(clone(input)),"[") -> return Err("array required"); end
     case std::json::len(clone(input)) of
         Some(count) -> begin i:u64=0;while i<count{
-            case std::json::at(clone(input),i) of Some(item) -> begin case std::json::as_u64(item) of Some(value) -> begin vec_push(values,value); end; None -> begin return Err("unsigned numbers required"); end end end; None -> begin return Err("array required"); end end
+            case std::json::at(clone(input),i) of Some(item) -> begin case std::json::as_u64(item) of Some(value) -> vec_push(values,value); None -> return Err("unsigned numbers required"); end end; None -> return Err("array required"); end
             i+=1;
-        } end; None -> begin return Err("array required"); end
+        } end; None -> return Err("array required");
     end
     return Ok(values);
 }
-fn main()->Result<u64,String>{
-    input:String="[2,3,5]";args=std::env::args();if len(args)>0 -> begin input=clone(args[0]); end end
+main()->Result<u64,String>{
+    input:String="[2,3,5]";args=std::env::args();if len(args)>0 -> input=clone(args[0]) end
     list:Heap<List<u64>>=heap_list(numbers(input)?)?;
     report=spawn(Report::<Heap<List<u64>>>);
     pending=request(report,Report::<Heap<List<u64>>>::Put(list));
-    case receive(pending,Report::<Heap<List<u64>>>::Put,1000)? of Some(done) -> begin assert(done); end; None -> begin stop(report,Report::<Heap<List<u64>>>);return Err("put timeout"); end end
+    case receive(pending,Report::<Heap<List<u64>>>::Put,1000)? of Some(done) -> assert(done); None -> stop(report,Report::<Heap<List<u64>>>),return Err("put timeout"); end
     pending_score=request(report,Report::<Heap<List<u64>>>::Score());
     result=receive(pending_score,Report::<Heap<List<u64>>>::Score,1000);stop(report,Report::<Heap<List<u64>>>);
-    case result? of Some(score) -> begin return score; end; None -> begin return Err("score timeout"); end end
+    case result? of Some(score) -> return score; None -> return Err("score timeout"); end
 }

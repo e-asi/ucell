@@ -1,31 +1,31 @@
 actor Client {
-    async on Run(host:String,port:u64,lines:bool)->Result<Json,String> {
+    Run(host:String,port:u64,lines:bool)->Result<Json,String> {
         addresses:Vec<String>=vec_new();
-        case await std::net::resolve(host,port) of Ok(values) -> begin addresses=values; end; Err(error) -> begin return Err(error); end end
+        case std::net::resolve(host,port) of Ok(values) -> addresses=values; Err(error) -> return Err(error); end
         socket:u64=0;
         for address in addresses {
-            case await std::net::tcp_connect(address) of Ok(value) -> begin socket=value;break; end; Err(error) -> begin end end
+            case std::net::tcp_connect(address) of Ok(value) -> begin socket=value;break; end; Err(error) -> begin end end
         }
-        if socket==0  -> begin  return Err("no resolved address connected");  end end
+        if socket==0  ->  return Err("no resolved address connected");  end
         fields:Map<String,Json>=map_new();
         map_put(fields,"add",std::json::unsigned(1));
         tags:Vec<Json>=vec_new();vec_push(tags,std::json::string("你好"));vec_push(tags,std::json::boolean(true));
         map_put(fields,"echo",std::json::array(tags));
         packet:Binary=std::text::encode_utf8(std::json::stringify(std::json::object(fields)));
         written:Result<u64,String>=Ok(0);
-        if lines  -> begin  written=await std::net::tcp_write_line(socket,packet);  end;
-          _ -> begin  written=await std::net::tcp_write_frame(socket,packet);  end end
-        case written of Ok(count) -> begin end; Err(error) -> begin await std::net::tcp_close(socket);return Err(error); end end
+        if lines  ->  written=std::net::tcp_write_line(socket,packet) ;
+          _ ->  written=std::net::tcp_write_frame(socket,packet)  end
+        case written of Ok(count) -> begin end; Err(error) -> std::net::tcp_close(socket),return Err(error); end
         received:Result<Option<Binary>,String>=Ok(None);
-        if lines  -> begin  received=await std::net::tcp_read_line(socket,8192);  end;
-          _ -> begin  received=await std::net::tcp_read_frame(socket,8192);  end end
-        await std::net::tcp_close(socket);
+        if lines  ->  received=std::net::tcp_read_line(socket,8192) ;
+          _ ->  received=std::net::tcp_read_frame(socket,8192)  end
+        std::net::tcp_close(socket);
         case received of
             Ok(value) -> begin case value of
-                Some(bytes) -> begin case std::text::decode_utf8(bytes) of Ok(text) -> begin return std::json::parse(text); end; Err(error) -> begin return Err(error); end end end;
-                None -> begin return Err("EOF before reply"); end
+                Some(bytes) -> begin case std::text::decode_utf8(bytes) of Ok(text) -> return std::json::parse(text); Err(error) -> return Err(error); end end;
+                None -> return Err("EOF before reply");
             end end;
-            Err(error) -> begin return Err(error); end
+            Err(error) -> return Err(error);
         end
     }
 }

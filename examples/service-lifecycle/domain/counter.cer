@@ -2,6 +2,6 @@ module domain.counter;
 
 actor Counter {
     state { total:u64=0 last:Option<Json>=None }
-    on Add(value:u64,document:Json)->u64 { state.total+=value;state.last=Some(document);return state.total; }
-    on Total()->u64 { return state.total; }
+    Add(value:u64,document:Json)->u64 { state.total+=value;state.last=Some(document);return state.total; }
+    Total()->u64 { return state.total; }
 }

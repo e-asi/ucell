@@ -1,32 +1,32 @@
 actor Worker {
-    on Crash(divisor:u64)->u64 { return 1/divisor; }
+    Crash(divisor:u64)->u64 { return 1/divisor; }
 }
 actor Observer {
-    async on Abnormal()->ActorExitSignal {
-        previous:bool=await trap_exit(Observer,true);
-        worker:ActorRef<Worker>=await spawn(Worker);
-        await link(worker,Worker);
-        await send(worker,Worker::Crash(0));
-        signal:ActorExitSignal=await receive_exit(Observer);
-        enabled:bool=await trap_exit(Observer,previous);
+    Abnormal()->ActorExitSignal {
+        previous:bool=trap_exit(Observer,true);
+        worker:ActorRef<Worker>=spawn(Worker);
+        link(worker,Worker);
+        send(worker,Worker::Crash(0));
+        signal:ActorExitSignal=receive_exit(Observer);
+        enabled:bool=trap_exit(Observer,previous);
         return signal;
     }
-    async on Normal()->ActorExitSignal {
-        previous:bool=await trap_exit(Observer,true);
-        worker:ActorRef<Worker>=await spawn(Worker);
-        await link(worker,Worker);
-        await stop(worker,Worker);
-        signal:ActorExitSignal=await receive_exit(Observer);
-        enabled:bool=await trap_exit(Observer,previous);
+    Normal()->ActorExitSignal {
+        previous:bool=trap_exit(Observer,true);
+        worker:ActorRef<Worker>=spawn(Worker);
+        link(worker,Worker);
+        stop(worker,Worker);
+        signal:ActorExitSignal=receive_exit(Observer);
+        enabled:bool=trap_exit(Observer,previous);
         return signal;
     }
-    async on Reason()->ActorExit {
-        previous:bool=await trap_exit(Observer,true);
-        worker:ActorRef<Worker>=await spawn(Worker);
-        await link(worker,Worker);
-        await exit(worker,Worker,"explicit worker exit");
-        signal:ActorExitSignal=await receive_exit(Observer);
-        enabled:bool=await trap_exit(Observer,previous);
+    Reason()->ActorExit {
+        previous:bool=trap_exit(Observer,true);
+        worker:ActorRef<Worker>=spawn(Worker);
+        link(worker,Worker);
+        exit(worker,Worker,"explicit worker exit");
+        signal:ActorExitSignal=receive_exit(Observer);
+        enabled:bool=trap_exit(Observer,previous);
         return signal.reason;
     }
 }

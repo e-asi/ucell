@@ -1,12 +1,12 @@
 module list_nested_patterns;
 import std.list;
 
-fn input() -> List<List<i64>> {
+input() -> List<List<i64>> {
     print("once");
     [[2, 41], [9]]
 }
 
-fn value(rows: List<List<i64>>) -> i64 {
+value(rows: List<List<i64>>) -> i64 {
     return case rows of
         [[1, b] | _] -> b;
         [[2, b] | _] -> b + 1;
@@ -15,14 +15,14 @@ fn value(rows: List<List<i64>>) -> i64 {
     end;
 }
 
-fn split(rows: List<List<atom>>) -> {atom, List<atom>, List<List<atom>>} {
+split(rows: List<List<atom>>) -> {atom, List<atom>, List<List<atom>>} {
     case rows of
         [['ready', item | inside] | outside] -> {item, inside, outside};
         _ -> {'missing', [], []}
     end
 }
 
-fn main() -> i64 {
+main() -> i64 {
     assert(value(input()) == 42);
     assert(value([[1], []]) == 17);
     assert(value([[1, 2, 3]]) == 0);

@@ -1,3 +1,3 @@
 // Static rejection: NodeInfo is a compiler-defined diagnostic type.
 struct NodeInfo { value:u64 }
-fn main()->Option<NodeInfo> { return node_info("beta@host-b"); }
+main()->Option<NodeInfo> { return node_info("beta@host-b"); }

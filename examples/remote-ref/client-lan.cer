@@ -2,26 +2,26 @@
 struct Payload { title:String,words:Vec<String>,counts:Map<String,u64>,data:Binary }
 actor Counter {
     state { total:u64=0 }
-    on Add(value:u64)->u64 { state.total+=value;return state.total; }
-    on Echo(value:String)->String { return value; }
-    on Merge(values:Vec<String>)->Vec<String> {
+    Add(value:u64)->u64 { state.total+=value;return state.total; }
+    Echo(value:String)->String { return value; }
+    Merge(values:Vec<String>)->Vec<String> {
         vec_push(values,"remote");
         return values;
     }
-    on Total()->u64 { return state.total; }
-    on Mirror(value:Payload)->Payload { return value; }
+    Total()->u64 { return state.total; }
+    Mirror(value:Payload)->Payload { return value; }
 }
-fn targets(lookup:Result<RemoteRef<Counter>,String>)->Vec<RemoteRef<Counter>> {
+targets(lookup:Result<RemoteRef<Counter>,String>)->Vec<RemoteRef<Counter>> {
     found:Vec<RemoteRef<Counter>>=vec_new();
-    case lookup of Ok(target) -> begin vec_push(found,target); end; Err(reason) -> begin print(reason); end end
+    case lookup of Ok(target) -> vec_push(found,target); Err(reason) -> print(reason) end
     return found;
 }
-fn main()->Result<Option<Vec<String>>,String> {
+main()->Result<Option<Vec<String>>,String> {
     local=node_name();
     print(local);
     lookup=remote(Counter,"beta@host-b","counter");
     found=targets(lookup);
-    if len(found)==0  -> begin  return Err("remote lookup failed");  end end
+    if len(found)==0  ->  return Err("remote lookup failed");  end
     counter:RemoteRef<Counter>=found[0];
     added=remote_request(counter,Counter::Add(7));
     total=receive(added,Counter::Add,1000);

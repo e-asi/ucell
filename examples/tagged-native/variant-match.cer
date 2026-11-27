@@ -1,25 +1,25 @@
 // Shallow Option/Result pattern matching in one native LLVM image.
 // Source-only example; not compiled or validated yet.
 
-fn double(value:i64)->i64 {
+double(value:i64)->i64 {
     return value + value;
 }
 
-fn upgrade(input:Result<i64,bool>)->Result<i64,bool> {
+upgrade(input:Result<i64,bool>)->Result<i64,bool> {
     case input of
-        Ok(value) -> begin return Ok(double(value)); end;
-        Err(reason) -> begin return Err(reason); end
+        Ok(value) -> return Ok(double(value));
+        Err(reason) -> return Err(reason);
     end
 }
 
-fn normalize(input:Option<i64>)->Option<i64> {
+normalize(input:Option<i64>)->Option<i64> {
     case input of
-        Some(value) -> begin return Some(value + 1); end;
-        None -> begin return Some(0); end
+        Some(value) -> return Some(value + 1);
+        None -> return Some(0);
     end
 }
 
-fn main()->Result<i64,bool> {
+main()->Result<i64,bool> {
     value:Result<i64,bool> = Ok(21);
     return upgrade(value);
 }

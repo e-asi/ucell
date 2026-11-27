@@ -1,51 +1,51 @@
 actor Worker {
-    on Ping(value:u64)->u64 { return value+1; }
+    Ping(value:u64)->u64 { return value+1; }
 }
-fn targets(lookup:Result<RemoteRef<Worker>,String>)->Vec<RemoteRef<Worker>> {
+targets(lookup:Result<RemoteRef<Worker>,String>)->Vec<RemoteRef<Worker>> {
     found:Vec<RemoteRef<Worker>>=vec_new();
     case lookup of
-        Ok(target) -> begin vec_push(found,target); end;
-        Err(reason) -> begin print(reason); end
+        Ok(target) -> vec_push(found,target);
+        Err(reason) -> print(reason)
     end
     return found;
 }
-fn saved(candidate:Option<RemoteRef<Worker>>)->Vec<RemoteRef<Worker>> {
+saved(candidate:Option<RemoteRef<Worker>>)->Vec<RemoteRef<Worker>> {
     found:Vec<RemoteRef<Worker>>=vec_new();
     case candidate of
-        Some(target) -> begin vec_push(found,target); end;
+        Some(target) -> vec_push(found,target);
         None -> begin end
     end
     return found;
 }
 actor Controller {
     state { target:Option<RemoteRef<Worker>>=None }
-    on Connect(node:String)->bool {
+    Connect(node:String)->bool {
         previous=trap_exit(Controller,true);
         lookup=remote(Worker,node,"worker");
         found=targets(lookup);
-        if len(found)==0  -> begin  return false;  end end
+        if len(found)==0  ->  return false;  end
         state.target=Some(found[0]);
         return link_remote(found[0],Worker);
     }
-    on Poll(timeout:u64)->Option<RemoteActorDown> {
+    Poll(timeout:u64)->Option<RemoteActorDown> {
         return receive_remote_exit(Controller,timeout);
     }
-    on Unlink()->bool {
+    Unlink()->bool {
         found=saved(state.target);
         state.target=None;
-        if len(found)==0  -> begin  return false;  end end
+        if len(found)==0  ->  return false;  end
         return unlink_remote(found[0],Worker);
     }
-    on Probe(node:String)->Option<RemoteActorDown> {
+    Probe(node:String)->Option<RemoteActorDown> {
         previous=trap_exit(Controller,true);
         lookup=remote(Worker,node,"worker");
         found=targets(lookup);
-        if len(found)==0  -> begin  return None;  end end
+        if len(found)==0  ->  return None;  end
         state.target=Some(found[0]);
         linked=link_remote(found[0],Worker);
         reference=remote_request(found[0],Worker::Ping(7));
         reply=receive(reference,Worker::Ping,1000);
         return receive_remote_exit(Controller,2000);
     }
-    on Crash(divisor:i64)->i64 { return 100/divisor; }
+    Crash(divisor:i64)->i64 { return 100/divisor; }
 }

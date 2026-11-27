@@ -11,7 +11,7 @@ actor Library {
         payload:Binary=<<>>
     }
 
-    on Add(title:String,bytes:Binary)->u64 {
+    Add(title:String,bytes:Binary)->u64 {
         document=Document{title:clone(title),bytes:clone(bytes)};
         vec_push(state.documents,clone(document));
         map_put(state.by_title,title,clone(document));
@@ -21,20 +21,20 @@ actor Library {
         return len(state.documents);
     }
 
-    on Snapshot()->Vec<Document> {
+    Snapshot()->Vec<Document> {
         return state.documents;
     }
 
-    on Titles()->Vec<String> {
+    Titles()->Vec<String> {
         return [document.title || document <- state.documents];
     }
 
-    on Remove(title:String)->Option<Document> {
+    Remove(title:String)->Option<Document> {
         removed=map_remove(state.by_title,title);
         return removed;
     }
 
-    on Reset()->Binary {
+    Reset()->Binary {
         previous=state.payload;
         vec_clear(state.documents);
         map_clear(state.by_title);
@@ -44,7 +44,7 @@ actor Library {
         return previous;
     }
 
-    on TagAll(suffix:String)->u64 {
+    TagAll(suffix:String)->u64 {
         count=len(state.documents);
         index:u64=0;
         while index<count {
@@ -58,5 +58,5 @@ actor Library {
         return total;
     }
 
-    on Last()->Selection { return state.last; }
+    Last()->Selection { return state.last; }
 }

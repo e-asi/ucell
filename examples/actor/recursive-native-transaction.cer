@@ -18,11 +18,11 @@ actor Inbox {
         state.last=message;
         state.enabled=active;
 
-        if active  -> begin
-            return state.last;
-         end;   _ -> begin
+        if active  -> 
+            return state.last
+        ;   _ -> 
             return Some(Err(false));
-         end end
+         end
     }
 
     Clear()->Option<Result<u64,bool>> {

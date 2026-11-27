@@ -1,5 +1,5 @@
-actor Worker { on Ping()->u64 { return 1; } }
-fn main()->Option<RemoteActorDown> {
+actor Worker { Ping()->u64 { return 1; } }
+main()->Option<RemoteActorDown> {
     monitor=monitor_node("beta@host-b");
     return remote_down(monitor,Worker,1);
 }

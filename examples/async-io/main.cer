@@ -1,27 +1,27 @@
 actor IoService {
     state { operations:u64=0 }
-    async on SaveText(path:String,text:String)->Result<u64,String> {
-        written:Result<u64,String>=await std::fs::write_text(path,text);
+    SaveText(path:String,text:String)->Result<u64,String> {
+        written:Result<u64,String>=std::fs::write_text(path,text);
         state.operations+=1;
         return written;
     }
-    async on LoadText(path:String)->Result<String,String> {
-        loaded:Result<String,String>=await std::fs::read_text(path,4096);
+    LoadText(path:String)->Result<String,String> {
+        loaded:Result<String,String>=std::fs::read_text(path,4096);
         state.operations+=1;
         return loaded;
     }
-    async on Exchange(address:String,request:Binary)->Result<Binary,String> {
-        response:Result<Binary,String>=await std::net::tcp_exchange(address,request,4096);
+    Exchange(address:String,request:Binary)->Result<Binary,String> {
+        response:Result<Binary,String>=std::net::tcp_exchange(address,request,4096);
         state.operations+=1;
         return response;
     }
-    async on SaveBytes(path:String,bytes:Binary)->Result<u64,String> {
-        written:Result<u64,String>=await std::fs::write(path,bytes);
+    SaveBytes(path:String,bytes:Binary)->Result<u64,String> {
+        written:Result<u64,String>=std::fs::write(path,bytes);
         state.operations+=1;
         return written;
     }
-    async on LoadBytes(path:String)->Result<Binary,String> {
-        loaded:Result<Binary,String>=await std::fs::read(path,4096);
+    LoadBytes(path:String)->Result<Binary,String> {
+        loaded:Result<Binary,String>=std::fs::read(path,4096);
         state.operations+=1;
         return loaded;
     }

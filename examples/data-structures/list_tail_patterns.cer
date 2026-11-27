@@ -1,12 +1,12 @@
 module list_tail_patterns;
 import std.list;
 
-fn input() -> List<i64> {
+input() -> List<i64> {
     print("once");
     [1, 2, 42]
 }
 
-fn classify(items: List<i64>) -> i64 {
+classify(items: List<i64>) -> i64 {
     return case items of
         [] -> 0;
         [a | []] -> a;
@@ -17,7 +17,7 @@ fn classify(items: List<i64>) -> i64 {
     end;
 }
 
-fn main() -> i64 {
+main() -> i64 {
     empty: List<i64> = [];
     assert(classify(empty) == 0);
     assert(classify([7]) == 7);

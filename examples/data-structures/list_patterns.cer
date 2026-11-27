@@ -1,28 +1,28 @@
 module list_patterns;
 import std.list;
 
-fn length<T>(items: List<T>) -> u64 {
+length<T>(items: List<T>) -> u64 {
     case items of
         [] -> 0;
         [_ | tail] -> 1 + length(tail)
     end
 }
 
-fn take_head(items: List<String>) -> String {
+take_head(items: List<String>) -> String {
     return case items of
         [head | _] -> head;
         [] -> ""
     end;
 }
 
-fn is_empty(items: List<String>) -> bool {
+is_empty(items: List<String>) -> bool {
     case items of
         [] -> true;
         [_ | _] -> false
     end
 }
 
-fn main() -> Result<String, String> {
+main() -> Result<String, String> {
     empty: List<String> = std.list.new();
     assert(is_empty(clone(empty)));
     one = std.list.cons("tail", empty)?;

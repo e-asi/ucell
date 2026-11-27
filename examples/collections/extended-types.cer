@@ -3,12 +3,12 @@ const HALF: i128 = -85070591730234615865843651857942052864;
 const LIMIT: i128 = HALF * 2;
 const MAX: u128 = 340282366920938463463374607431768211455;
 
-fn divide(value: i128, denominator: i128) -> i128 { value / denominator }
-fn remainder(value: u128, denominator: u128) -> u128 { value % denominator }
-fn multiply(value: u128, factor: u128) -> u128 { value * factor }
-fn signed_product(value: i128, factor: i128) -> i128 { value * factor }
+divide(value: i128, denominator: i128) -> i128 { value / denominator }
+remainder(value: u128, denominator: u128) -> u128 { value % denominator }
+multiply(value: u128, factor: u128) -> u128 { value * factor }
+signed_product(value: i128, factor: i128) -> i128 { value * factor }
 
-fn main() -> i64 {
+main() -> i64 {
     entries: Map<atom, u64> = #{'ready' => 7};
     map_put(entries, 'ready', 42);
     assert(map_has(entries, 'ready'));

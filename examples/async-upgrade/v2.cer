@@ -1,5 +1,5 @@
 struct Document { title:String,bytes:Binary }
-async fn hold()->i64 { return 0; }
+hold()->i64 { return 0; }
 
 actor Store {
     state {
@@ -11,8 +11,8 @@ actor Store {
         document:Document=Document{title:"changed default",bytes:<<9>>}
         added:String="new field"
     }
-    async on Add(value:i64)->i64 {
-        token=await hold();
+    Add(value:i64)->i64 {
+        token=hold();
         state.total+=value+100;
         return state.total;
     }

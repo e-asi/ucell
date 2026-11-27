@@ -4,22 +4,22 @@ module examples.tagged_forwarding;
 // synchronous native profile, not sentinel integers or erased i64.
 // Their current payloads are scalar and thus have copy semantics.
 
-fn load() -> Result<i64,bool> {
+load() -> Result<i64,bool> {
     return Ok(40);
 }
 
-fn forward(source:Result<i64,bool>) -> Result<i64,bool> {
+forward(source:Result<i64,bool>) -> Result<i64,bool> {
     return source;
 }
 
-fn transform(source:Result<i64,bool>) -> Result<i64,bool> {
+transform(source:Result<i64,bool>) -> Result<i64,bool> {
     // The aggregate is a typed local; ? tests its actual tag.
     saved:Result<i64,bool> = forward(source);
     number:i64 = saved?;
     return Ok(number + 2);
 }
 
-fn main() -> Result<i64,bool> {
+main() -> Result<i64,bool> {
     incoming:Result<i64,bool> = load();
     // Constructor argument is inferred from forward's type.
     result:Result<i64,bool> = transform(incoming);

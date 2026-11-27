@@ -1,20 +1,20 @@
 struct Row { text: String }
 
-fn project(row: Row) -> String { return row.text; }
+project(row: Row) -> String { return row.text; }
 
-fn make_row(text: String) -> Result<Row, String> {
-    if len(text) == 0 -> begin return Err(text); end end
+make_row(text: String) -> Result<Row, String> {
+    if len(text) == 0 -> return Err(text); end
     return Ok(Row { text: text });
 }
 
-fn read_twice(text: String) -> Result<String, String> {
+read_twice(text: String) -> Result<String, String> {
     row: Row = make_row(text)?;
     return Ok(str_concat(project(clone(row)), project(row)));
 }
 
-fn forward(text: String) -> Result<String, String> { return read_twice(text); }
+forward(text: String) -> Result<String, String> { return read_twice(text); }
 
-fn main() -> i64 {
+main() -> i64 {
     text = str_concat("a", "b");
     result = forward(clone(text));
     text = str_concat(text, "!");

@@ -1,37 +1,37 @@
-fn log(text:String) { print(text); }
-fn finish(text:String)->String {
+log(text:String) { print(text); }
+finish(text:String)->String {
     log("sync;");
     return str_concat(text,"done");
 }
-async fn suffix(text:String)->String {
+suffix(text:String)->String {
     log("leaf;");
-    await std::time::sleep_ms(1);
+    std::time::sleep_ms(1);
     print_bool(true);
     return str_concat(text,"!");
 }
-async fn relay(text:String)->String {
+relay(text:String)->String {
     print("relay=");
     print(text);
     print(";");
-    result:String=await suffix(text);
+    result:String=suffix(text);
     print_u64(7);
     return result;
 }
-async fn pause() {
+pause() {
     print("unit;");
-    await std::time::sleep_ms(1);
+    std::time::sleep_ms(1);
 }
-async fn main()->String {
+main()->String {
     print_i64(-3);
-    result:String=await relay("hello");
-    await pause();
+    result:String=relay("hello");
+    pause();
     return finish(result);
 }
 actor Trace {
     state { value:String="" }
-    async on Run(text:String)->String {
+    Run(text:String)->String {
         state.value="pending";
-        result:String=await relay(text);
+        result:String=relay(text);
         state.value=result;
         return state.value;
     }

@@ -1,41 +1,41 @@
 // This declaration must keep the signed worker's complete wire contract.
 actor Worker {
     state { total:u64=0 }
-    on Init(start:u64)->Result<bool,String> {
-        if start>1000000  -> begin  return Err("initial value exceeds limit");  end end
+    Init(start:u64)->Result<bool,String> {
+        if start>1000000  ->  return Err("initial value exceeds limit");  end
         state.total=start;
         return Ok(true);
     }
-    on Add(value:u64)->u64 { state.total+=value;return state.total; }
-    on Total()->u64 { return state.total; }
+    Add(value:u64)->u64 { state.total+=value;return state.total; }
+    Total()->u64 { return state.total; }
 }
-fn targets(result:Result<RemoteRef<Worker>,String>)->Vec<RemoteRef<Worker>> {
+targets(result:Result<RemoteRef<Worker>,String>)->Vec<RemoteRef<Worker>> {
     out:Vec<RemoteRef<Worker>>=vec_new();
-    case result of Ok(target) -> begin vec_push(out,target); end; Err(reason) -> begin print(reason); end end
+    case result of Ok(target) -> vec_push(out,target); Err(reason) -> print(reason) end
     return out;
 }
-fn members(result:Result<Vec<RemoteRef<Worker>>,String>)->Vec<RemoteRef<Worker>> {
-    case result of Ok(found) -> begin return found; end; Err(reason) -> begin print(reason);return vec_new(); end end
+members(result:Result<Vec<RemoteRef<Worker>>,String>)->Vec<RemoteRef<Worker>> {
+    case result of Ok(found) -> return found; Err(reason) -> print(reason),return vec_new(); end
 }
 actor Controller {
     state { workers:Vec<RemoteRef<Worker>>=vec_new() }
-    on Launch(peer:String,release:String,start:u64)->Result<Option<u64>,String> {
+    Launch(peer:String,release:String,start:u64)->Result<Option<u64>,String> {
         created=remote_spawn_start(Worker::Init(start),peer,"worker",release);
         found=targets(created);
-        if len(found)==0  -> begin  return Err("creation failed");  end end
+        if len(found)==0  ->  return Err("creation failed");  end
         worker:RemoteRef<Worker>=found[0];
         vec_push(state.workers,worker);
         joined=remote_group_join(worker,Worker,"workers");
         request=remote_request(worker,Worker::Add(7));
         return receive(request,Worker::Add,1000);
     }
-    on Plain(peer:String,release:String)->u64 {
+    Plain(peer:String,release:String)->u64 {
         created=remote_spawn(Worker,peer,"plain",release);
         found=targets(created);
         for worker in found { vec_push(state.workers,worker); }
         return len(found);
     }
-    on Discover(peer:String)->u64 {
+    Discover(peer:String)->u64 {
         result=remote_group_members(Worker,clone(peer),"$spawn:worker");
         state.workers=members(result);
         defaults=remote_group_members(Worker,peer,"$spawn:plain");
@@ -43,7 +43,7 @@ actor Controller {
         for worker in plain { vec_push(state.workers,worker); }
         return len(state.workers);
     }
-    on StopAll()->u64 {
+    StopAll()->u64 {
         count=len(state.workers);
         for worker in state.workers {
             left=remote_group_leave(worker,Worker,"workers");

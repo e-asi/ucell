@@ -3,25 +3,25 @@ import domain.counter;
 import protocol.json;
 
 actor Worker {
-    async on Run(socket:u64,counter:ActorRef<Counter>,lines:bool) {
+    Run(socket:u64,counter:ActorRef<Counter>,lines:bool) {
         while true {
             incoming:Result<Option<Binary>,String>=Ok(None);
-            if lines  -> begin  incoming=await std::net::tcp_read_line_or_shutdown(socket,4096);  end;
-              _ -> begin  incoming=await std::net::tcp_read_frame_or_shutdown(socket,4096);  end end
+            if lines  ->  incoming=std::net::tcp_read_line_or_shutdown(socket,4096) ;
+              _ ->  incoming=std::net::tcp_read_frame_or_shutdown(socket,4096)  end
             packet:Binary=<<>>;
             case incoming of
-                Ok(value) -> begin case value of Some(bytes) -> begin packet=bytes; end; None -> begin break; end end end;
+                Ok(value) -> begin case value of Some(bytes) -> packet=bytes; None -> begin break; end end end;
                 Err(error) -> begin break; end
             end
             // Shutdown wakes idle reads; an admitted business request and its
             // ordinary write finish before the next read observes shutdown.
-            reply:Binary=await protocol::json::respond(packet,counter);
+            reply:Binary=protocol::json::respond(packet,counter);
             sent:Result<u64,String>=Ok(0);
-            if lines  -> begin sent=await std::net::tcp_write_line(socket,reply); end;
-              _ -> begin sent=await std::net::tcp_write_frame(socket,reply); end end
+            if lines  -> sent=std::net::tcp_write_line(socket,reply);
+              _ -> sent=std::net::tcp_write_frame(socket,reply) end
             case sent of Ok(count) -> begin end; Err(error) -> begin break; end end
         }
-        await std::net::tcp_close(socket);
+        std::net::tcp_close(socket);
     }
-    on Done() {}
+    Done() {}
 }

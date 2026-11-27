@@ -1,22 +1,22 @@
 // Short-circuit boolean lowering and Result error propagation.
 // Source-only example: the MIR/LLVM tests are committed, not yet run.
 
-fn ready()->Result<bool,bool>{
+ready()->Result<bool,bool>{
     return Ok(true);
 }
 
-fn allow(flag:bool)->Result<bool,bool>{
+allow(flag:bool)->Result<bool,bool>{
     // ready() executes only if flag is true. An Err propagates
     // out of allow() without evaluating the remaining expression.
     both:bool = flag andalso ready()?;
     return Ok(both orelse false);
 }
 
-fn observe(n:i64)->i64{
+observe(n:i64)->i64{
     return n+1;
 }
 
-fn main()->Result<bool,bool>{
+main()->Result<bool,bool>{
     // Standalone call statements execute even if their return
     // value is unused.
     observe(3);

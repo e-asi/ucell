@@ -1,35 +1,35 @@
 module service.session;
 import protocol.event;
 
-fn process(socket:u64,input:Result<Option<Binary>,String>,count:u64)->Result<Option<Json>,String>{
+process(socket:u64,input:Result<Option<Binary>,String>,count:u64)->Result<Option<Json>,String>{
     case input? of
-        Some(bytes) -> begin
-            document:Json=std::json::parse(std::text::decode_utf8(bytes)?)?;
-            fields:Map<String,Json>=#{"count"=>std::json::unsigned(count),"echo"=>clone(document)};
-            reply:Binary=std::text::encode_utf8(std::json::stringify(std::json::object(fields)));
-            std::net::tcp_write_frame_timeout(socket,reply,1000)?;
-            return Ok(Some(document));
-        end;
-        None -> begin return Ok(None); end
+        Some(bytes) -> 
+            document:Json=std::json::parse(std::text::decode_utf8(bytes)?)?,
+            fields:Map<String,Json>=#{"count"=>std::json::unsigned(count),"echo"=>clone(document)},
+            reply:Binary=std::text::encode_utf8(std::json::stringify(std::json::object(fields))),
+            std::net::tcp_write_frame_timeout(socket,reply,1000)?,
+            return Ok(Some(document))
+       ;
+        None -> return Ok(None);
     end
 }
 actor Session {
     state{total:u64=0 last:Option<Json>=None}
-    on Serve(listener:u64)->Result<u64,String>{
+    Serve(listener:u64)->Result<u64,String>{
         socket:u64=std::net::tcp_accept_timeout(listener,3000)?;
         event:Event=select(packet(socket),deadline(200));
         case event of
-            Event::Timeout(ms) -> begin std::net::tcp_close(socket);return Ok(0); end;
+            Event::Timeout(ms) -> std::net::tcp_close(socket),return Ok(0);
             Event::Packet(input) -> begin
                 result:Result<Option<Json>,String>=process(socket,input,state.total+1);
                 // Close before propagating a business error from process.
                 std::net::tcp_close(socket);
                 case result? of
-                    Some(document) -> begin state.total+=1;state.last=Some(document);return Ok(1); end;
-                    None -> begin return Ok(0); end
+                    Some(document) -> state.total+=1,state.last=Some(document),return Ok(1);
+                    None -> return Ok(0);
                 end
             end
         end
     }
-    on Count()->u64{return state.total;}
+    Count()->u64{return state.total;}
 }

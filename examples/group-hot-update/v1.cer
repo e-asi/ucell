@@ -1,17 +1,17 @@
 actor Counter{
  state{total:i64=0 label:String="kept"}
- on Add(value:i64)->i64{state.total+=value;return state.total;}
- on Total()->i64{return state.total;}
+ Add(value:i64)->i64{state.total+=value;return state.total;}
+ Total()->i64{return state.total;}
 }
 actor Manager{
  state{target:Option<ActorRef<Counter>>=None}
- async on Add(value:i64)->i64{
+ Add(value:i64)->i64{
   case clone(state.target) of
-   Some(target) -> begin return await call(target,Counter::Add(value)); end;
-   None -> begin target:ActorRef<Counter>=await spawn(Counter);state.target=Some(target);return await call(target,Counter::Add(value)); end
+   Some(target) -> return call(target,Counter::Add(value));
+   None -> target:ActorRef<Counter>=spawn(Counter),state.target=Some(target),return call(target,Counter::Add(value));
   end
  }
- async on Total()->i64{
-  case clone(state.target) of Some(target) -> begin return await call(target,Counter::Total()); end; None -> begin return 0; end end
+ Total()->i64{
+  case clone(state.target) of Some(target) -> return call(target,Counter::Total()); None -> return 0; end
  }
 }

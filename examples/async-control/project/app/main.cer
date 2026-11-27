@@ -1,10 +1,10 @@
 module app.main;
 import app.steps;
 
-async fn main()->i64 {
+main()->i64 {
     total=0;
     for item in [1,2,3] {
-        next=await advance(item);
+        next=advance(item);
         total+=next;
     }
     return total;

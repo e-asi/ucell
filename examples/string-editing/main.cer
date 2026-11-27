@@ -1,12 +1,12 @@
 // Source-first development example; runtime debugging is deferred.
 struct Note { text:String }
 
-fn decorate(note:Note)->Note {
+decorate(note:Note)->Note {
     str_insert(note.text,0,"[");
     str_push(note.text,"]");
     note
 }
-fn main()->i64 {
+main()->i64 {
     notes:Vec<Note>=vec_new();
     vec_push(notes,Note{text:"你好 world"});
     original=clone(notes);
@@ -25,8 +25,8 @@ fn main()->i64 {
 
     found:Option<u64>=str_find(notes[0].text,"ucell");
     case found of
-        Some(position) -> begin print_u64(position); end;
-        None -> begin print("missing"); end
+        Some(position) -> print_u64(position);
+        None -> print("missing")
     end
     print("\n");
     print_bool(str_starts_with(notes[0].text,"你好"));

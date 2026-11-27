@@ -9,17 +9,17 @@ struct FlowSnapshot {
     reply_send_frames:u64,
     reply_held_frames:u64
 }
-fn main()->Option<FlowSnapshot> {
+main()->Option<FlowSnapshot> {
     snapshot=node_info("beta@host-b");
     case snapshot of
-        Some(peer) -> begin
+        Some(peer) -> 
             return Some(FlowSnapshot{
                 connected:peer.connected,reconnects:peer.reconnects,retry_in_ms:peer.retry_in_ms,
                 send_frames:peer.send_credit_frames,send_bytes:peer.send_credit_bytes,
                 held_frames:peer.receive_inflight_frames,held_bytes:peer.receive_inflight_bytes,
                 reply_send_frames:peer.reply_credit_frames,reply_held_frames:peer.reply_inflight_frames
-            });
-        end;
-        None -> begin return None; end
+            })
+       ;
+        None -> return None;
     end
 }

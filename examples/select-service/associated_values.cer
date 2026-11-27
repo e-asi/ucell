@@ -1,23 +1,23 @@
 trait Extract{
     type Item;
-    fn extract(value:Self)->Self::Item;
+    extract(value:Self)->Self::Item;
 }
 trait Check{
-    fn check(value:Self)->bool;
+    check(value:Self)->bool;
 }
 struct Pair{left:u64,right:u64}
 impl Extract for Pair{
     type Item=Result<u64,String>;
-    fn extract(value:Self)->Self::Item{return Ok(value.left+value.right);}
+    extract(value:Self)->Self::Item{return Ok(value.left+value.right);}
 }
 impl Check for Pair{
-    fn check(value:Self)->bool{return value.left<100 andalso value.right<100;}
+    check(value:Self)->bool{return value.left<100 andalso value.right<100;}
 }
-fn checked<T:Extract+Check>(value:T)->T::Item{
+checked<T:Extract+Check>(value:T)->T::Item{
     assert(Check::check(clone(value)));
     return Extract::extract(value);
 }
-fn main()->Result<u64,String>{
+main()->Result<u64,String>{
     assert(checked(Pair{left:7,right:8})?==15);
     return Ok(0);
 }

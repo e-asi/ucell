@@ -1,20 +1,21 @@
 module protocol.metric;
+export([Metric]).
 import protocol.heap_list;
 
-pub trait Metric{
-    fn metric(value:Self)->Result<u64,String>;
-    fn checked(value:Self)->Result<u64,String>{return Metric::metric(value);}
+trait Metric{
+    metric(value:Self)->Result<u64,String>;
+    checked(value:Self)->Result<u64,String>{return Metric::metric(value);}
 }
 impl Metric for u64{
-    fn metric(value:Self)->Result<u64,String>{std::time::sleep_ms(0);return Ok(value);}
+    metric(value:Self)->Result<u64,String>{std::time::sleep_ms(0);return Ok(value);}
 }
 impl<T:Metric> Metric for Heap<List<T>>{
-    fn metric(value:Self)->Result<u64,String>{
+    metric(value:Self)->Result<u64,String>{
         nodes:Heap<List<T>>=value;total:u64=0;done:bool=false;
         while not done{
             case heap_unbox(nodes)? of
-                List::End -> begin done=true;nodes=heap_new(List::End)?; end;
-                List::Next(link) -> begin measured:u64=Metric::metric(clone(link.head))?;if measured>18446744073709551615-total -> begin return Err("metric overflow"); end end total+=measured;nodes=link.tail; end
+                List::End -> done=true,nodes=heap_new(List::End)?;
+                List::Next(link) -> begin measured:u64=Metric::metric(clone(link.head))?;if measured>18446744073709551615-total -> return Err("metric overflow"); end total+=measured;nodes=link.tail; end
             end
         }
         return Ok(total);

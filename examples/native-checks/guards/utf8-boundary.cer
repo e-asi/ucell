@@ -1,6 +1,6 @@
 // Byte 1 is in the middle of a UTF-8 character.
-fn cut(text:String,start:u64)->String { str_slice(text,start,len(text)) }
-fn main()->i64 {
+cut(text:String,start:u64)->String { str_slice(text,start,len(text)) }
+main()->i64 {
     result=cut("你",1);
     return 99;
 }

@@ -1,7 +1,7 @@
 // Source-first comprehensions example; runtime debugging is deferred.
 struct Document { title:String }
 
-fn main()->i64 {
+main()->i64 {
     source=[1,2,3,4];
     doubled=[x*2 || x <- source, x>2];
     pairs=[x+y || x <- source, y <- [10,20], y>10];
@@ -14,8 +14,8 @@ fn main()->i64 {
     decorated=#{key => str_concat(value,"!") || key := value <- names, key!=3};
     picked:Option<String>=map_get(decorated,2);
     case picked of
-        Some(value) -> begin print(value); end;
-        None -> begin print("missing"); end
+        Some(value) -> print(value);
+        None -> print("missing")
     end
     print("; entries=");print_u64(len(decorated));print("\n");
     duplicates:Map<i64,String>=#{1 => "first",1 => "last"};

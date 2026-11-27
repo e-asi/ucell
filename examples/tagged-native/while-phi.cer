@@ -2,7 +2,7 @@
 // Source-only fixture: LLVM/Windows/Linux acceptance has NOT been run.
 
 // Sum locals and integer scalars both carry SSA values across loop backedges.
-fn collect(limit:i64)->Option<i64>{
+collect(limit:i64)->Option<i64>{
     i:i64=0;
     last:Option<i64>=None();
     while i<limit{
@@ -13,11 +13,11 @@ fn collect(limit:i64)->Option<i64>{
 }
 
 // Loop conditions may use andalso and typed function calls.
-fn below_limit(x:i64)->bool{
+below_limit(x:i64)->bool{
     return x<6;
 }
 
-fn nested()->Result<i64,bool>{
+nested()->Result<i64,bool>{
     outer:i64=0;
     sum:i64=0;
     while outer<3{
@@ -34,6 +34,6 @@ fn nested()->Result<i64,bool>{
     return Ok(sum);
 }
 
-fn main()->Option<i64>{
+main()->Option<i64>{
     return collect(3);
 }

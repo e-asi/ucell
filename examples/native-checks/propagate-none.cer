@@ -1,3 +1,3 @@
 // Expected exit 1: None must propagate instead of reaching Some.
-fn missing()->Option<i64>{return None();}
-fn main()->Option<i64>{value:i64=missing()?;return Some(value+1);}
+missing()->Option<i64>{return None();}
+main()->Option<i64>{value:i64=missing()?;return Some(value+1);}

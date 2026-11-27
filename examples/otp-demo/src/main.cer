@@ -5,30 +5,30 @@ export [main/0].
 actor CounterServer {
     state { count: u64 = 0 }
 
-    on Add(delta: u64) -> u64 {
+    Add(delta: u64) -> u64 {
         next: u64 = state.count + delta;
         res: std_gen_server::CallReply<u64, u64> = std_gen_server:reply(next, next);
         case res of
-            std_gen_server::CallReply::Reply({reply_val, new_state}) -> begin
-                state.count = new_state;
+            std_gen_server::CallReply::Reply({reply_val, new_state}) -> 
+                state.count = new_state,
+                return reply_val
+           ;
+            std_gen_server::CallReply::NoReply(new_state) -> 
+                state.count = new_state,
+                return state.count
+           ;
+            std_gen_server::CallReply::Stop({_, reply_val, new_state}) -> 
+                state.count = new_state,
                 return reply_val;
-            end;
-            std_gen_server::CallReply::NoReply(new_state) -> begin
-                state.count = new_state;
-                return state.count;
-            end;
-            std_gen_server::CallReply::Stop({_, reply_val, new_state}) -> begin
-                state.count = new_state;
-                return reply_val;
-            end
+           
         end
     }
 
-    on Get() -> u64 {
+    Get() -> u64 {
         return state.count;
     }
 
-    on Crash() -> u64 {
+    Crash() -> u64 {
         return state.count / 0;
     }
 }
@@ -38,10 +38,10 @@ actor DemoSupervisor {
         children: Vec<ChildRef<CounterServer>> = vec:new()
     }
 
-    async on StartWorker() -> u64 {
+    StartWorker() -> u64 {
         spec: std_supervisor::ChildSpec = std_supervisor:permanent_child("counter");
         policy: String = std_supervisor:restart_name(spec.restart);
-        child_ref: ChildRef<CounterServer> = await supervise(
+        child_ref: ChildRef<CounterServer> = supervise(
             CounterServer,
             policy,
             spec.max_restarts,
@@ -51,9 +51,9 @@ actor DemoSupervisor {
         return len(state.children);
     }
 
-    async on CallAdd(delta: u64) -> Result<u64, String> {
+    CallAdd(delta: u64) -> Result<u64, String> {
         child_ref: ChildRef<CounterServer> = state.children[0];
-        worker: ActorRef<CounterServer> = await child(child_ref, CounterServer);
+        worker: ActorRef<CounterServer> = child(child_ref, CounterServer);
         unwrapped: Result<u64, std_gen_server::CallError> = std_gen_server:call(worker, CounterServer::Add(delta));
         return case unwrapped of
             Ok(v) -> Ok(v);
@@ -63,34 +63,34 @@ actor DemoSupervisor {
         end;
     }
 
-    async on CrashAndRecover() -> u64 {
+    CrashAndRecover() -> u64 {
         child_ref: ChildRef<CounterServer> = state.children[0];
-        worker: ActorRef<CounterServer> = await child(child_ref, CounterServer);
-        watch: MonitorRef<CounterServer> = await monitor(worker, CounterServer);
-        await send(worker, CounterServer::Crash());
-        _exit: ActorExit = await down(watch, CounterServer);
-        restarted: ActorRef<CounterServer> = await child(child_ref, CounterServer);
-        return await call(restarted, CounterServer::Get());
+        worker: ActorRef<CounterServer> = child(child_ref, CounterServer);
+        watch: MonitorRef<CounterServer> = monitor(worker, CounterServer);
+        send(worker, CounterServer::Crash());
+        _exit: ActorExit = down(watch, CounterServer);
+        restarted: ActorRef<CounterServer> = child(child_ref, CounterServer);
+        return call(restarted, CounterServer::Get());
     }
 }
 
-async fn main() -> Result<String, String> {
+main() -> Result<String, String> {
     app0 = std_application:spec("otp_demo", "0.1.0");
     app1 = std_application:with_env(app0, "mode", "prod");
     mode = std_application:get_env(app1, "mode", "dev");
     shutting_down = std_application:is_shutdown_requested();
     flags = std_supervisor:default_flags();
     strategy = std_supervisor:strategy_name(flags.strategy);
-    sup: ActorRef<DemoSupervisor> = await spawn(DemoSupervisor);
-    _started = await call(sup, DemoSupervisor::StartWorker());
-    added_res = await call(sup, DemoSupervisor::CallAdd(42));
+    sup: ActorRef<DemoSupervisor> = spawn(DemoSupervisor);
+    _started = call(sup, DemoSupervisor::StartWorker());
+    added_res = call(sup, DemoSupervisor::CallAdd(42));
     added_val = case added_res of
         Ok(v) -> v;
-        Err(reason) -> begin return Err(reason); end
+        Err(reason) -> return Err(reason);
     end;
-    recovered_count = await call(sup, DemoSupervisor::CrashAndRecover());
-    if shutting_down -> begin return Err("unexpected shutdown"); end end
-    if added_val != 42 -> begin return Err("counter add mismatch"); end end
-    if recovered_count != 0 -> begin return Err("restarted worker state should reset to 0"); end end
+    recovered_count = call(sup, DemoSupervisor::CrashAndRecover());
+    if shutting_down -> return Err("unexpected shutdown"); end
+    if added_val != 42 -> return Err("counter add mismatch"); end
+    if recovered_count != 0 -> return Err("restarted worker state should reset to 0"); end
     return Ok("otp_ok:mode=${mode},strategy=${strategy}");
 }

@@ -1,14 +1,14 @@
-fn suffix()->String {
+suffix()->String {
     local:String="你好ucell";
     local[6..]
 }
-fn returned_literal()->String {
+returned_literal()->String {
     "owned"
 }
-fn found_at(text:String,needle:String,offset:u64)->bool {
+found_at(text:String,needle:String,offset:u64)->bool {
     case str_find(text,needle) of Some(index) -> index==offset; None -> false end
 }
-fn repeat(text:String,count:i64)->String {
+repeat(text:String,count:i64)->String {
     result:String="";
     i:i64=0;
     while i<count {
@@ -17,19 +17,19 @@ fn repeat(text:String,count:i64)->String {
     }
     result
 }
-fn main()->i64 {
+main()->i64 {
     greeting:String="你好";
-    if len(greeting)!=6 orelse str_len(greeting)!=6  -> begin return 71; end end
+    if len(greeting)!=6 orelse str_len(greeting)!=6  -> return 71; end
     joined=str_concat(greeting," ucell");
-    if not str_eq(joined,"你好 ucell") orelse joined!="你好 ucell"  -> begin return 72; end end
-    if joined=="你好"  -> begin return 73; end end
-    if joined[0..6]!=greeting orelse str_slice(joined,0,3)!="你"  -> begin return 74; end end
-    if suffix()!="ucell" orelse joined[..]!="你好 ucell"  -> begin return 75; end end
-    if joined[6..6]!="" orelse ""[..]!=""  -> begin return 76; end end
+    if not str_eq(joined,"你好 ucell") orelse joined!="你好 ucell"  -> return 72; end
+    if joined=="你好"  -> return 73; end
+    if joined[0..6]!=greeting orelse str_slice(joined,0,3)!="你"  -> return 74; end
+    if suffix()!="ucell" orelse joined[..]!="你好 ucell"  -> return 75; end
+    if joined[6..6]!="" orelse ""[..]!=""  -> return 76; end
     embedded="a\0b";
-    if len(embedded)!=3 orelse embedded=="a"  -> begin return 77; end end
+    if len(embedded)!=3 orelse embedded=="a"  -> return 77; end
     maximum=repeat("x",240);
-    if len(maximum)!=240 orelse maximum[239..]!="x"  -> begin return 78; end end
+    if len(maximum)!=240 orelse maximum[239..]!="x"  -> return 78; end
     assert(found_at("", "", 0));
     assert(found_at("aaab", "aab", 1));
     assert(found_at("你好\0u", "好\0", 3));

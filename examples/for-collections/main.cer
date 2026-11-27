@@ -1,12 +1,12 @@
 // Source-first iteration example; runtime debugging is deferred.
 struct Document { title:String }
 
-fn count_values<T>(values:Vec<T>)->u64 {
+count_values<T>(values:Vec<T>)->u64 {
     count:u64=0;
     for _ in values { count+=1; }
     count
 }
-fn sum_window(values:[i64])->i64 {
+sum_window(values:[i64])->i64 {
     total:i64=0;
     for value in values {
         if value<0  -> begin  continue;  end end
@@ -15,7 +15,7 @@ fn sum_window(values:[i64])->i64 {
     }
     total
 }
-fn main()->i64 {
+main()->i64 {
     source:Vec<i64>=vec_from([1,2,3]);
     visited:u64=0;
     total:i64=0;

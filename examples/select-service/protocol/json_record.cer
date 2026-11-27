@@ -1,16 +1,17 @@
 module protocol.json_record;
+export([Record, JsonRecordCodec]).
 import protocol.typed_codec;
 
-pub struct Record{name:String,count:u64}
-pub struct JsonRecordCodec{limit:u64}
+struct Record{name:String,count:u64}
+struct JsonRecordCodec{limit:u64}
 impl Validate for Record{
-    fn validate(value:Self)->Result<bool,String>{
-        if len(value.name)==0 -> begin return Err("name required"); end end
+    validate(value:Self)->Result<bool,String>{
+        if len(value.name)==0 -> return Err("name required"); end
         return Ok(true);
     }
 }
 impl Encode for Record{
-    fn encode(value:Self)->String{
+    encode(value:Self)->String{
         fields:Map<String,Json>=map_new();
         map_put(fields,"name",std::json::string(value.name));
         map_put(fields,"count",std::json::unsigned(value.count));
@@ -19,22 +20,22 @@ impl Encode for Record{
 }
 impl Decode for JsonRecordCodec{
     type Item=Record;
-    fn decode(codec:Self,text:String)->Result<Self::Item,String>{
+    decode(codec:Self,text:String)->Result<Self::Item,String>{
         std::time::sleep_ms(0);
         document=std::json::parse(text)?;
         name:String="";count:u64=0;
         case std::json::get(clone(document),"name") of
-            Some(field) -> begin case std::json::as_string(field) of Some(label) -> begin name=label; end; None -> begin return Err("name must be text"); end end end;
-            None -> begin return Err("name required"); end
+            Some(field) -> begin case std::json::as_string(field) of Some(label) -> name=label; None -> return Err("name must be text"); end end;
+            None -> return Err("name required");
         end
         case std::json::get(document,"count") of
-            Some(field) -> begin case std::json::as_u64(field) of Some(n) -> begin count=n; end; None -> begin return Err("count must be unsigned"); end end end;
-            None -> begin return Err("count required"); end
+            Some(field) -> begin case std::json::as_u64(field) of Some(n) -> count=n; None -> return Err("count must be unsigned"); end end;
+            None -> return Err("count required");
         end
-        if count>codec.limit -> begin return Err("count limit exceeded"); end end
+        if count>codec.limit -> return Err("count limit exceeded"); end
         return Ok(Record{name:name,count:count});
     }
 }
 impl CodecInfo for JsonRecordCodec{
-    fn name(codec:Self)->String{return "json-record";}
+    name(codec:Self)->String{return "json-record";}
 }

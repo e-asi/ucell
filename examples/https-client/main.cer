@@ -5,7 +5,7 @@
 // String building and JSON field access live in synchronous helpers: the async
 // profile only allows those operations in ordinary functions.
 
-fn build_request(server_name: String, target: String) -> Binary {
+build_request(server_name: String, target: String) -> Binary {
     text: String = "GET ";
     text = str_concat(text, target);
     text = str_concat(text, " HTTP/1.1\r\nHost: ");
@@ -14,109 +14,109 @@ fn build_request(server_name: String, target: String) -> Binary {
     return std::text::encode_utf8(text);
 }
 
-fn status_of(response: Json) -> u64 {
+status_of(response: Json) -> u64 {
     case std::json::get(response, "status") of
         Some(value) -> begin
             case std::json::as_u64(value) of
-                Some(number) -> begin return number; end;
-                None -> begin return 0; end
+                Some(number) -> return number;
+                None -> return 0;
             end
         end;
-        None -> begin return 0; end
+        None -> return 0;
     end
 }
 
-fn length_of(response: Json) -> u64 {
+length_of(response: Json) -> u64 {
     case std::json::get(response, "content_length") of
         Some(value) -> begin
             case std::json::as_u64(value) of
-                Some(number) -> begin return number; end;
-                None -> begin return 0; end
+                Some(number) -> return number;
+                None -> return 0;
             end
         end;
-        None -> begin return 0; end
+        None -> return 0;
     end
 }
 
 // One request on one TLS connection, closed once the response is complete.
-async fn fetch(address: String, server_name: String, ca_path: String, target: String) -> Result<String,String> {
+fetch(address: String, server_name: String, ca_path: String, target: String) -> Result<String,String> {
     ca: String = "";
-    case await std::fs::read_text(ca_path, 65536) of
-        Ok(value) -> begin ca = value; end;
-        Err(error) -> begin return Err(error); end
+    case std::fs::read_text(ca_path, 65536) of
+        Ok(value) -> ca = value;
+        Err(error) -> return Err(error);
     end
     payload: Binary = build_request(str_clone(server_name), target);
     socket: u64 = 0;
-    case await std::net::tls_connect_with_ca(address, server_name, ca) of
-        Ok(value) -> begin socket = value; end;
-        Err(error) -> begin return Err(error); end
+    case std::net::tls_connect_with_ca(address, server_name, ca) of
+        Ok(value) -> socket = value;
+        Err(error) -> return Err(error);
     end
-    case await std::net::tcp_write(socket, payload) of
+    case std::net::tcp_write(socket, payload) of
         Ok(written) -> begin end;
-        Err(error) -> begin return Err(error); end
+        Err(error) -> return Err(error);
     end
     head: Binary = <<>>;
-    case await std::net::tcp_read_until(socket, <<13, 10, 13, 10>>, 16384) of
+    case std::net::tcp_read_until(socket, <<13, 10, 13, 10>>, 16384) of
         Ok(value) -> begin
             case value of
-                Some(bytes) -> begin head = bytes; end;
-                None -> begin return Err("connection closed before the response head"); end
+                Some(bytes) -> head = bytes;
+                None -> return Err("connection closed before the response head");
             end
         end;
-        Err(error) -> begin return Err(error); end
+        Err(error) -> return Err(error);
     end
     response: Json = std::json::null();
     case std::http::parse_response_head(head) of
-        Ok(value) -> begin response = value; end;
-        Err(error) -> begin return Err(error); end
+        Ok(value) -> response = value;
+        Err(error) -> return Err(error);
     end
     status: u64 = status_of(clone(response));
-    if status != 200  -> begin
-        await std::net::tcp_close(socket);
+    if status != 200  -> 
+        std::net::tcp_close(socket),
         return Err("unexpected status");
-     end end
+     end
     length: u64 = length_of(response);
     body: Binary = <<>>;
     if length > 0  -> begin
-        case await std::net::tcp_read_exact(socket, length) of
-            Ok(value) -> begin body = value; end;
-            Err(error) -> begin return Err(error); end
+        case std::net::tcp_read_exact(socket, length) of
+            Ok(value) -> body = value;
+            Err(error) -> return Err(error);
         end
      end end
-    await std::net::tcp_close(socket);
+    std::net::tcp_close(socket);
     return std::text::decode_utf8(body);
 }
 
-async fn main() -> Result<u64,String> {
+main() -> Result<u64,String> {
     ca_path: String = "examples/http-service/tls/ca.pem";
     first: String = "";
-    case await fetch("127.0.0.1:4050", "localhost", str_clone(ca_path), "/") of
-        Ok(value) -> begin first = value; end;
-        Err(error) -> begin return Err(error); end
+    case fetch("127.0.0.1:4050", "localhost", str_clone(ca_path), "/") of
+        Ok(value) -> first = value;
+        Err(error) -> return Err(error);
     end
     print(first);
-    if not str_eq(first, "ucell http service\n")  -> begin
+    if not str_eq(first, "ucell http service\n")  -> 
         return Err("root body did not match the served text");
-     end end
+     end
     second: String = "";
-    case await fetch("127.0.0.1:4050", "localhost", str_clone(ca_path), "/health") of
-        Ok(value) -> begin second = value; end;
-        Err(error) -> begin return Err(error); end
+    case fetch("127.0.0.1:4050", "localhost", str_clone(ca_path), "/health") of
+        Ok(value) -> second = value;
+        Err(error) -> return Err(error);
     end
     print(second);
-    if not str_eq(second, "{\"ok\":true}\n")  -> begin
+    if not str_eq(second, "{\"ok\":true}\n")  -> 
         return Err("health body did not match the served text");
-     end end
+     end
     // A name the certificate was not issued for must be rejected. That is what
     // proves the two successful requests above were genuinely verified.
     rejected: bool = false;
-    case await fetch("127.0.0.1:4050", "not-the-owner.test", str_clone(ca_path), "/") of
+    case fetch("127.0.0.1:4050", "not-the-owner.test", str_clone(ca_path), "/") of
         Ok(value) -> begin end;
-        Err(error) -> begin rejected = true; end
+        Err(error) -> rejected = true
     end
-    if not rejected  -> begin
+    if not rejected  -> 
         return Err("a certificate for another name was accepted");
-     end end
+     end
     print("certificate mismatch rejected");
     return Ok(0);
 }

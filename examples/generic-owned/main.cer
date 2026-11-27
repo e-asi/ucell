@@ -1,28 +1,28 @@
 struct Document { title:String, words:Vec<String> }
 enum Envelope { Missing, Loaded(Document) }
 
-fn identity<T>(value:T)->T { value }
-fn relay<T>(value:T)->T { identity(value) }
-fn optional<T>(value:T)->Option<T> { Some(relay(value)) }
+identity<T>(value:T)->T { value }
+relay<T>(value:T)->T { identity(value) }
+optional<T>(value:T)->Option<T> { Some(relay(value)) }
 
-fn singleton<T>(value:T)->Vec<T> {
+singleton<T>(value:T)->Vec<T> {
  values:Vec<T>=vec_new();
  vec_push(values,value);
  values
 }
 
 // This helper gets T from its caller's expected return type.
-fn empty<T>()->Vec<T> { vec_new() }
+empty<T>()->Vec<T> { vec_new() }
 
-fn copy_items<T>(values:Vec<T>)->Vec<T> {
+copy_items<T>(values:Vec<T>)->Vec<T> {
  [clone(item) || item <- values]
 }
 
-fn increment<T:Integer>(value:T)->T { value+1 }
-fn scalar_identity<T:Scalar>(value:T)->T { value }
-fn invert<T:Bool>(value:T)->T { not value }
+increment<T:Integer>(value:T)->T { value+1 }
+scalar_identity<T:Scalar>(value:T)->T { value }
+invert<T:Bool>(value:T)->T { not value }
 
-fn main()->u64 {
+main()->u64 {
  title:String=relay("owned generics\n");
  print(title);
  words:Vec<String>=singleton(clone(title));
@@ -41,6 +41,6 @@ fn main()->u64 {
 
  selected:Vec<u64>=identity([identity(7) || _ <- [0,1]]);
  flags:bool=scalar_identity(invert(false));
- if flags  -> begin  print_bool(flags);  end end
+ if flags  ->  print_bool(flags)  end
  increment(len(copied)+len(dictionary)+len(bytes)+len(prefix)+len(blank)+len(selected))
 }

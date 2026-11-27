@@ -2,7 +2,7 @@ module app.main;
 import app.math;
 
 // Unqualified imports are unambiguous and only pub functions link.
-fn main() -> i64 {
+main() -> i64 {
     increased: i64 = shifted(18);
     answer: i64 = twice(increased);
     return answer - 42;

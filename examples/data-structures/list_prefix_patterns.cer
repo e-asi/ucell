@@ -1,7 +1,7 @@
 module list_prefix_patterns;
 import std.list;
 
-fn classify(items: List<i64>) -> i64 {
+classify(items: List<i64>) -> i64 {
     return case items of
         [] -> 0;
         [a] -> a;
@@ -10,12 +10,12 @@ fn classify(items: List<i64>) -> i64 {
     end;
 }
 
-fn pair() -> List<String> {
+pair() -> List<String> {
     print("pair");
     ["a", "b"]
 }
 
-fn main() -> i64 {
+main() -> i64 {
     empty: List<i64> = [];
     assert(classify(empty) == 0);
     assert(classify([7]) == 7);

@@ -1,12 +1,12 @@
-fn mark(value:i64)->i64 {
+mark(value:i64)->i64 {
     print_i64(value);
     value
 }
-fn index()->u64 {
+index()->u64 {
     print("i");
     0
 }
-fn main()->i64 {
+main()->i64 {
     values=[mark(1),mark(2)];
     values[index()]+=10;
     print(":");

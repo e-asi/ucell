@@ -1,4 +1,4 @@
-fn grow(count:i64)->String {
+grow(count:i64)->String {
     text:String="x";
     i:i64=0;
     while i<count {
@@ -7,7 +7,7 @@ fn grow(count:i64)->String {
     }
     text
 }
-fn main()->i64 {
+main()->i64 {
     // Dynamic strings double to the allocation quota, then reject 32 MiB.
     result=grow(25);
     return 99;

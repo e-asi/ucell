@@ -1,6 +1,6 @@
 module app.main;
 import app.helper;
-async fn main()->String {
-    text:String=await prepare("project");
+main()->String {
+    text:String=prepare("project");
     return text;
 }

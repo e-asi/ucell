@@ -4,12 +4,12 @@ import std.list;
 enum Event { Data(Map<atom, List<i64>>), Idle }
 struct Point { x: i64 }
 
-fn input() -> Event {
+input() -> Event {
     print("once");
     Event::Data(#{'items' => [42, 42]})
 }
 
-fn main() -> i64 {
+main() -> i64 {
     event = input();
     selected = case clone(event) of
         Event::Data(#{'missing' := [a, a]}) -> 0;

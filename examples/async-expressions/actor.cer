@@ -1,9 +1,9 @@
-fn add(a:i64,b:i64)->i64{return a+b;}
-async fn number(value:i64)->i64{await std::time::sleep_ms(0);return value;}
+add(a:i64,b:i64)->i64{return a+b;}
+number(value:i64)->i64{std::time::sleep_ms(0);return value;}
 actor Counter{
  state{total:i64=0}
- async on Add()->i64{
-  state.total+=add(await number(2),await number(3));
-  return state.total+await number(1);
+ Add()->i64{
+  state.total+=add(number(2),number(3));
+  return state.total+number(1);
  }
 }

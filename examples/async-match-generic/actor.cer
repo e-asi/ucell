@@ -1,4 +1,4 @@
-fn echo<T>(value: T) -> T {
+echo<T>(value: T) -> T {
     std::time::sleep_ms(0);
     value
 }
@@ -8,10 +8,10 @@ actor Counter {
     Add(value: i64) -> i64 {
         choice: Option<i64> = Some(value);
         case echo(choice) of
-            Some(item) -> begin
-                state.total += echo(item);
+            Some(item) -> 
+                state.total += echo(item),
                 state.total
-            end;
+           ;
             None -> -1
         end
     }

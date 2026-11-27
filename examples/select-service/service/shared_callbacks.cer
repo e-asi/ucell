@@ -6,7 +6,7 @@ struct Actions{
     read:Fn<Result<u64,String>>
 }
 actor Creator{
-    on Create(initial:u64)->Result<Actions,String>{
+    Create(initial:u64)->Result<Actions,String>{
         counter:Shared<u64>=shared_new(initial)?;
         return Ok(Actions{
             cell:counter,
@@ -19,7 +19,7 @@ actor Creator{
     }
 }
 actor Worker{
-    on Run(add:Fn<u64,Result<u64,String>>,count:u64)->Result<u64,String>{
+    Run(add:Fn<u64,Result<u64,String>>,count:u64)->Result<u64,String>{
         index:u64=0;
         while index<count{add(1)?;index+=1;}
         return Ok(index);

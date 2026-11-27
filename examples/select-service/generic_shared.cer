@@ -1,21 +1,21 @@
 module generic_shared;
 import service.shared_documents;
 
-fn created(pending:Ref)->Result<Fn<Result<Document,String>>,String>{
+created(pending:Ref)->Result<Fn<Result<Document,String>>,String>{
     case receive(pending,DocumentMaker::Create,1000)? of
-        Some(result) -> begin return result; end; None -> begin return Err("create timeout"); end
+        Some(result) -> return result; None -> return Err("create timeout");
     end
 }
-fn main()->Result<String,String>{
+main()->Result<String,String>{
     maker=spawn(DocumentMaker);
     pending=request(maker,DocumentMaker::Create("retained"));
     callback:Fn<Result<Document,String>>=created(pending)?;
     holder=spawn(DocumentHolder);
     stored=request(holder,DocumentHolder::Put(callback));
-    case receive(stored,DocumentHolder::Put,1000)? of Some(done) -> begin assert(done); end; None -> begin return Err("store timeout"); end end
+    case receive(stored,DocumentHolder::Put,1000)? of Some(done) -> assert(done); None -> return Err("store timeout"); end
     stop(maker,DocumentMaker);
     reading=request(holder,DocumentHolder::Read());
     result=receive(reading,DocumentHolder::Read,1000);
     stop(holder,DocumentHolder);
-    case result? of Some(document) -> begin value:Document=document?;assert(value.revision==1);return Ok(value.title); end; None -> begin return Err("read timeout"); end end
+    case result? of Some(document) -> value:Document=document?,assert(value.revision==1),return Ok(value.title); None -> return Err("read timeout"); end
 }

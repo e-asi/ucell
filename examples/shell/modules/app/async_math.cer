@@ -1,26 +1,26 @@
 module app.async_math;
 import app.model;
 
-async fn delayed_twice(value:i64)->i64 {
-    await std::time::sleep_ms(1);
+delayed_twice(value:i64)->i64 {
+    std::time::sleep_ms(1);
     return value*2;
 }
 
-async fn relay(value:i64)->i64 {
-    answer=await delayed_twice(value);
+relay(value:i64)->i64 {
+    answer=delayed_twice(value);
     return answer+1;
 }
 
-async fn delayed_counter(counter:Counter)->Counter {
-    await std::time::sleep_ms(1);
+delayed_counter(counter:Counter)->Counter {
+    std::time::sleep_ms(1);
     counter.value += 1;
     return counter;
 }
 
-async fn sum_steps(values:Vec<i64>)->i64 {
+sum_steps(values:Vec<i64>)->i64 {
     total=0;
     for value in values {
-        next=await delayed_twice(value);
+        next=delayed_twice(value);
         total+=next;
     }
     return total;

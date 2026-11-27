@@ -2,24 +2,24 @@
 struct Document { title:String, tags:Vec<String> }
 enum Outcome { Empty, Loaded(Document), Failed(String) }
 
-fn document()->Document {
+document()->Document {
     tags:Vec<String>=vec_new();
     vec_push(tags,"language");
     Document{title:"ucell",tags:tags}
 }
-fn describe(outcome:Outcome) {
+describe(outcome:Outcome) {
     case outcome of
-        Outcome::Empty -> begin print("empty\n"); end;
-        Outcome::Loaded(item) -> begin
-            print(item.title);
-            print("; tags=");
-            print_u64(len(item.tags));
-            print("\n");
-        end;
-        Outcome::Failed(message) -> begin print(message);print("\n"); end
+        Outcome::Empty -> print("empty\n");
+        Outcome::Loaded(item) -> 
+            print(item.title),
+            print("; tags="),
+            print_u64(len(item.tags)),
+            print("\n")
+       ;
+        Outcome::Failed(message) -> print(message),print("\n")
     end
 }
-fn main()->i64 {
+main()->i64 {
     doc=document();
     doc.title=str_concat(doc.title," development");
     vec_push(doc.tags,"heap values");
@@ -34,8 +34,8 @@ fn main()->i64 {
     vec_truncate(library,1);
     popped:Option<Document>=vec_pop(library);
     case popped of
-        Some(item) -> begin describe(Outcome::Loaded(item)); end;
-        None -> begin describe(Outcome::Empty); end
+        Some(item) -> describe(Outcome::Loaded(item));
+        None -> describe(Outcome::Empty)
     end
     describe(Outcome::Loaded(backup));
 

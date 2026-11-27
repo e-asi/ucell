@@ -1,4 +1,4 @@
-fn check(value: std_term::Term, expected: Binary, name: atom) -> Result<bool, String> {
+check(value: std_term::Term, expected: Binary, name: atom) -> Result<bool, String> {
     wire = std_term:term_to_binary(clone(value))?;
     if len(wire) != len(expected) orelse not std::binary::starts_with(clone(wire), expected) -> return Ok(false); end
     restored = std_term:binary_to_term(clone(wire))?;
@@ -7,7 +7,7 @@ fn check(value: std_term::Term, expected: Binary, name: atom) -> Result<bool, St
     return Ok(len(wire) == len(again) andalso std::binary::starts_with(wire, again));
 }
 
-fn extended() -> Result<bool, String> {
+extended() -> Result<bool, String> {
     assert(check(std_term:i8(-128), <<85,67,84,1,11,128>>, 'i8')?);
     assert(check(std_term:i8(127), <<85,67,84,1,11,127>>, 'i8')?);
     assert(check(std_term:u8(255), <<85,67,84,1,12,255>>, 'u8')?);
@@ -36,4 +36,4 @@ fn extended() -> Result<bool, String> {
     return Ok(case item2 of Some(std_term::Term::Char(c)) -> c == c'λ'; _ -> false end);
 }
 
-fn main() -> i64 { return case extended() of Ok(true) -> 0; _ -> 1 end; }
+main() -> i64 { return case extended() of Ok(true) -> 0; _ -> 1 end; }

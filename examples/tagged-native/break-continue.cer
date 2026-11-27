@@ -1,7 +1,7 @@
 // Tagged SSA break/continue source fixture.
 // Compiler source is committed; LLVM/native acceptance is not yet run.
 
-fn last_before_break(limit:i64)->Option<i64>{
+last_before_break(limit:i64)->Option<i64>{
     n:i64=0;
     last:Option<i64>=None();
 
@@ -18,7 +18,7 @@ fn last_before_break(limit:i64)->Option<i64>{
     return last;
 }
 
-fn nested()->Result<i64,bool>{
+nested()->Result<i64,bool>{
     outer:i64=0;
     total:i64=0;
     while outer<4{
@@ -41,6 +41,6 @@ fn nested()->Result<i64,bool>{
     return Ok(total);
 }
 
-fn main()->Option<i64>{
+main()->Option<i64>{
     return last_before_break(10);
 }

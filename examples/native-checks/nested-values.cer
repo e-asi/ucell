@@ -1,29 +1,29 @@
-fn identity<T>(value:T)->T{return value;}
-fn pick(flag:bool)->Option<Result<u64,bool>>{
+identity<T>(value:T)->T{return value;}
+pick(flag:bool)->Option<Result<u64,bool>>{
     result:Option<Result<u64,bool>>=None();
-    if flag -> begin result=Some(Ok(18446744073709551615)); end;
-     _ -> begin result=Some(Err(true)); end end
+    if flag -> result=Some(Ok(18446744073709551615));
+     _ -> result=Some(Err(true)) end
     return result;
 }
-fn inspect(value:Option<Result<u64,bool>>)->i64{
+inspect(value:Option<Result<u64,bool>>)->i64{
     case value of
         Some(inner) -> begin
             case inner of
                 Ok(number) -> begin
                     copy:u64=identity(number);
-                    if copy==18446744073709551615 -> begin return 0; end end
+                    if copy==18446744073709551615 -> return 0; end
                     return 31;
                 end;
-                Err(reason) -> begin if reason -> begin return 1; end end return 32; end
+                Err(reason) -> begin if reason -> return 1; end return 32; end
             end
         end;
-        None -> begin return 2; end
+        None -> return 2;
     end
 }
-fn main()->i64{
-    if inspect(pick(true))!=0 -> begin return 33; end end
-    if inspect(pick(false))!=1 -> begin return 34; end end
-    if inspect(None())!=2 -> begin return 35; end end
+main()->i64{
+    if inspect(pick(true))!=0 -> return 33; end
+    if inspect(pick(false))!=1 -> return 34; end
+    if inspect(None())!=2 -> return 35; end
     step:u64=0;
     latest:Option<Result<u64,bool>>=None();
     while step<4{
@@ -32,9 +32,9 @@ fn main()->i64{
     }
     case latest of
         Some(inner) -> begin case inner of
-            Ok(number) -> begin if number==4 -> begin return 0; end end return 36; end;
-            Err(reason) -> begin return 37; end
+            Ok(number) -> begin if number==4 -> return 0; end return 36; end;
+            Err(reason) -> return 37;
         end end;
-        None -> begin return 38; end
+        None -> return 38;
     end
 }

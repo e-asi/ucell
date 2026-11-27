@@ -7,9 +7,9 @@ actor Wallet {
     }
 
     Deposit(amount:u64) -> u64 {
-        if state.enabled  -> begin
-            state.balance += amount;
-         end end
+        if state.enabled  -> 
+            state.balance += amount
+         end
         return state.balance;
     }
 

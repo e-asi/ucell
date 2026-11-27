@@ -1,16 +1,16 @@
 actor Document {
     state { text:String="" }
-    on Init(path:String)->Result<bool,String> {
-        content=await std::fs::read_text(path,4096);
+    Init(path:String)->Result<bool,String> {
+        content=std::fs::read_text(path,4096);
         case content of
-            Ok(text) -> begin state.text=text;return Ok(true); end;
-            Err(error) -> begin return Err(error); end
+            Ok(text) -> state.text=text,return Ok(true);
+            Err(error) -> return Err(error);
         end
     }
-    on Read()->String { return state.text; }
+    Read()->String { return state.text; }
 }
 actor Host {
-    on Open(path:String)->Result<Option<ActorRef<Document>>,String> {
+    Open(path:String)->Result<Option<ActorRef<Document>>,String> {
         spec=supervise_start(Document::Init(path),"temporary",4,1000,1000);
         return child_ready(spec,Document,2000);
     }

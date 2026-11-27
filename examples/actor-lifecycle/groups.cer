@@ -1,30 +1,30 @@
 actor Worker {
     state { total:u64=0 }
-    on Add(value:u64)->u64 { state.total+=value;return state.total; }
-    on Read()->u64 { return state.total; }
-    on Crash(divisor:u64)->u64 { return state.total/divisor; }
+    Add(value:u64)->u64 { state.total+=value;return state.total; }
+    Read()->u64 { return state.total; }
+    Crash(divisor:u64)->u64 { return state.total/divisor; }
 }
 actor Fleet {
     state { members:Vec<ChildRef<Worker>>=vec_new() }
-    on Configure(strategy:String,limit:u64) { supervision(Fleet,strategy,limit,1000); }
-    on Create(policy:String)->u64 {
+    Configure(strategy:String,limit:u64) { supervision(Fleet,strategy,limit,1000); }
+    Create(policy:String)->u64 {
         spec=supervise(Worker,policy,32,1000);
         vec_push(state.members,spec);
         return len(state.members);
     }
-    on Add(index:u64,value:u64)->Result<Option<u64>,String> {
+    Add(index:u64,value:u64)->Result<Option<u64>,String> {
         spec:ChildRef<Worker>=state.members[index];
         worker=child(spec,Worker);
         reply=request(worker,Worker::Add(value));
         return receive(reply,Worker::Add,1000);
     }
-    on Read(index:u64)->Result<Option<u64>,String> {
+    Read(index:u64)->Result<Option<u64>,String> {
         spec:ChildRef<Worker>=state.members[index];
         worker=child(spec,Worker);
         reply=request(worker,Worker::Read());
         return receive(reply,Worker::Read,1000);
     }
-    on Crash(index:u64)->ActorExit {
+    Crash(index:u64)->ActorExit {
         spec:ChildRef<Worker>=state.members[index];
         worker=child(spec,Worker);
         watch=monitor(worker,Worker);
@@ -32,22 +32,22 @@ actor Fleet {
         completion=receive(reply,Worker::Crash,1000);
         return down(watch,Worker);
     }
-    on Status(index:u64)->Option<ActorRef<Worker>> {
+    Status(index:u64)->Option<ActorRef<Worker>> {
         spec:ChildRef<Worker>=state.members[index];
         return child_status(spec,Worker);
     }
-    on Terminate(index:u64)->bool {
+    Terminate(index:u64)->bool {
         spec:ChildRef<Worker>=state.members[index];
         return terminate_child(spec,Worker);
     }
-    on Restart(index:u64)->ActorRef<Worker> {
+    Restart(index:u64)->ActorRef<Worker> {
         spec:ChildRef<Worker>=state.members[index];
         return restart_child(spec,Worker);
     }
-    on Remove(index:u64) {
+    Remove(index:u64) {
         spec:ChildRef<Worker>=state.members[index];
         unsupervise(spec,Worker);
         vec_remove(state.members,index);
     }
-    on Info()->SupervisionInfo { return supervision_info(Fleet); }
+    Info()->SupervisionInfo { return supervision_info(Fleet); }
 }

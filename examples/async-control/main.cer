@@ -1,47 +1,47 @@
-async fn step(value:i64)->i64 {
-    if value<0  -> begin  return value;  end end
-    await std::time::sleep_ms(0);
+step(value:i64)->i64 {
+    if value<0  ->  return value;  end
+    std::time::sleep_ms(0);
     return value+1;
 }
 
-async fn choose(flag:bool)->i64 {
-    if flag  -> begin
-        value=await step(3);
+choose(flag:bool)->i64 {
+    if flag  -> 
+        value=step(3),
+        return value
+    ;   _ -> 
+        value=step(7),
         return value;
-     end;   _ -> begin
-        value=await step(7);
-        return value;
-     end end
+     end
 }
 
-async fn accumulate(limit:i64)->i64 {
+accumulate(limit:i64)->i64 {
     count=0;
     total=0;
     while count<limit {
         count+=1;
         if count==2  -> begin  continue;  end end
-        value=await choose(count<3);
+        value=choose(count<3);
         total+=value;
         if total>10  -> begin  break;  end end
     }
     return total;
 }
 
-async fn main()->String {
-    total=await accumulate(5);
-    extra=await sum(vec_from([1,2]));
-    if total+extra>0  -> begin
-        label="branch";
-        await std::time::sleep_ms(0);
+main()->String {
+    total=accumulate(5);
+    extra=sum(vec_from([1,2]));
+    if total+extra>0  -> 
+        label="branch",
+        std::time::sleep_ms(0),
         return str_concat(label,"!");
-     end end
+     end
     return "zero";
 }
 
-async fn sum(values:Vec<i64>)->i64 {
+sum(values:Vec<i64>)->i64 {
     total=0;
     for value in values {
-        next=await step(value);
+        next=step(value);
         total+=next;
     }
     return total;
@@ -49,10 +49,10 @@ async fn sum(values:Vec<i64>)->i64 {
 
 actor Counter {
     state { total:i64=0 }
-    async on Run(limit:i64)->i64 {
-        if limit<0  -> begin  return state.total;  end end
+    Run(limit:i64)->i64 {
+        if limit<0  ->  return state.total;  end
         before=state.total;
-        next=await accumulate(limit);
+        next=accumulate(limit);
         state.total=before+next;
         return state.total;
     }

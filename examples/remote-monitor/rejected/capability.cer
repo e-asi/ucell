@@ -1,1 +1,1 @@
-actor Leaky { on Leak()->NodeMonitorRef { return monitor_node("alpha@host-a"); } }
+actor Leaky { Leak()->NodeMonitorRef { return monitor_node("alpha@host-a"); } }

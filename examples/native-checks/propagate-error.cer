@@ -1,4 +1,4 @@
 // Expected exit 1: failure must propagate instead of reaching Ok.
-fn failure()->Result<i64,bool>{return Err(true);}
-fn relay()->Result<i64,bool>{value:i64=failure()?;return Ok(value+1);}
-fn main()->Result<i64,bool>{value:i64=relay()?;return Ok(value);}
+failure()->Result<i64,bool>{return Err(true);}
+relay()->Result<i64,bool>{value:i64=failure()?;return Ok(value+1);}
+main()->Result<i64,bool>{value:i64=relay()?;return Ok(value);}

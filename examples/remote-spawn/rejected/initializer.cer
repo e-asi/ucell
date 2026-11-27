@@ -1,4 +1,4 @@
-actor Worker { on Init(value:u64)->u64 { return value; } }
-fn main()->Result<RemoteRef<Worker>,String> {
+actor Worker { Init(value:u64)->u64 { return value; } }
+main()->Result<RemoteRef<Worker>,String> {
     return remote_spawn_start(Worker::Init(1),"beta@host-b","worker","1111111111111111111111111111111111111111111111111111111111111111");
 }

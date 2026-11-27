@@ -1,35 +1,35 @@
 // Configuration library smoke: parse, merge layering, typed reads.
 // Returns 0 on success; asserts fire with a diagnostic otherwise.
-fn main() -> i64 {
+main() -> i64 {
     defaults: Json = std::json::null();
     case std::config::parse("[server]\nport=8080\nhost=0.0.0.0\n[log]\nlevel=info\n") of
-        Ok(value) -> begin defaults = value; end;
-        Err(error) -> begin return 1; end
+        Ok(value) -> defaults = value;
+        Err(error) -> return 1;
     end
     overlay: Json = std::json::null();
     case std::config::parse("# production\n[server]\nport=9090\n") of
-        Ok(value) -> begin overlay = value; end;
-        Err(error) -> begin return 2; end
+        Ok(value) -> overlay = value;
+        Err(error) -> return 2;
     end
     config: Json = std::json::null();
     case std::config::merge(defaults, overlay) of
-        Ok(value) -> begin config = value; end;
-        Err(error) -> begin return 3; end
+        Ok(value) -> config = value;
+        Err(error) -> return 3;
     end
     port: i64 = 0;
     case std::config::integer(clone(config), "server.port", 0) of
-        Ok(value) -> begin port = value; end;
-        Err(error) -> begin return 4; end
+        Ok(value) -> port = value;
+        Err(error) -> return 4;
     end
     host: String = "";
     case std::config::required(clone(config), "server.host") of
-        Ok(value) -> begin host = value; end;
-        Err(error) -> begin return 5; end
+        Ok(value) -> host = value;
+        Err(error) -> return 5;
     end
     debug: bool = false;
     case std::config::boolean(clone(config), "log.debug", false) of
-        Ok(value) -> begin debug = value; end;
-        Err(error) -> begin return 6; end
+        Ok(value) -> debug = value;
+        Err(error) -> return 6;
     end
     level: String = std::config::string(clone(config), "log.level", "warn");
     direct: String = std::config::string(clone(config), "server.missing", "fallback");
@@ -40,10 +40,10 @@ fn main() -> i64 {
     assert(debug == false);
     case std::config::get(clone(config), "server.port") of
         Some(value) -> begin end;
-        None -> begin return 7; end
+        None -> return 7;
     end
     case std::config::get(clone(config), "server.absent") of
-        Some(value) -> begin return 8; end;
+        Some(value) -> return 8;
         None -> begin end
     end
     return 0;

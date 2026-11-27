@@ -1,12 +1,12 @@
 actor Files {
     state {}
-    async on Load(path:String)->Result<String,String> {
-        text:Result<String,String>=await std::fs::read_text(path,4096);
+    Load(path:String)->Result<String,String> {
+        text:Result<String,String>=std::fs::read_text(path,4096);
         return text;
     }
 }
-async fn main()->Result<String,String> {
-    files:ActorRef<Files>=await spawn(Files);
-    text:Result<String,String>=await call(files,Files::Load("message.txt"));
+main()->Result<String,String> {
+    files:ActorRef<Files>=spawn(Files);
+    text:Result<String,String>=call(files,Files::Load("message.txt"));
     return text;
 }

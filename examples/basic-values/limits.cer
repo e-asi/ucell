@@ -2,6 +2,6 @@ module limits;
 
 const ANSWER: u16 = 40 + 2;
 
-fn keep(value: {u16, bool}) -> {u16, bool} {
+keep(value: {u16, bool}) -> {u16, bool} {
     value
 }

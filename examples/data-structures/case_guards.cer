@@ -1,11 +1,11 @@
 module case_guards;
 
-fn input() -> [i64; 2] {
+input() -> [i64; 2] {
     print("once");
     [-1, 42]
 }
 
-fn main() -> i64 {
+main() -> i64 {
     value = case input() of
         [head | rest] when head > 0 -> head;
         [head | rest] when head < 0 andalso len(rest) == 1 -> rest[0];

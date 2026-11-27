@@ -1,6 +1,6 @@
 // Development example: dynamic values and automatic native ownership cleanup.
 // This milestone is source-first; runtime debugging is deferred.
-fn build()->Vec<i64> {
+build()->Vec<i64> {
     values:Vec<i64>=vec_with_capacity(4);
     i:i64=0;
     while i<20 {
@@ -10,7 +10,7 @@ fn build()->Vec<i64> {
     vec_insert(values,1,99);
     values
 }
-fn long_text()->String {
+long_text()->String {
     text:String="ucell";
     i:i64=0;
     while i<8 {
@@ -19,7 +19,7 @@ fn long_text()->String {
     }
     text
 }
-fn main()->i64 {
+main()->i64 {
     values=build();
     independent=vec_clone(values);
     vec_reserve(values,64);
@@ -29,8 +29,8 @@ fn main()->i64 {
     print_i64(removed);
     print("; last=");
     case last of
-        Some(value) -> begin print_i64(value); end;
-        None -> begin print("empty"); end
+        Some(value) -> print_i64(value);
+        None -> print("empty")
     end
     vec_clear(values);
     print("; clone length=");

@@ -1,4 +1,4 @@
-fn build_map(count: i64) -> Map<i64, String> {
+build_map(count: i64) -> Map<i64, String> {
     result: Map<i64, String> = #{};
     i = 0;
     while i < count {
@@ -8,15 +8,15 @@ fn build_map(count: i64) -> Map<i64, String> {
     return result;
 }
 
-fn has_text(option: Option<String>, expected: String) -> bool {
+has_text(option: Option<String>, expected: String) -> bool {
     case option of Some(text) -> text == expected; None -> false end
 }
 
-fn has_number(option: Option<i64>, expected: i64) -> bool {
+has_number(option: Option<i64>, expected: i64) -> bool {
     case option of Some(number) -> number == expected; None -> false end
 }
 
-fn main() -> i64 {
+main() -> i64 {
     table = build_map(64);
     snapshot = clone(table);
     assert(has_text(map_get(table, 17), "original"));

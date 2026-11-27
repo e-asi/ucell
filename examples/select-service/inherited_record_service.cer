@@ -4,16 +4,16 @@ import protocol.json_record;
 import protocol.service_codec;
 import service.inherited_gateway;
 
-fn main()->Result<String,String>{
+main()->Result<String,String>{
     text:String="{\"name\":\"demo\",\"count\":3}";
-    args=std::env::args();if len(args)>0 -> begin text=clone(args[0]); end end
+    args=std::env::args();if len(args)>0 -> text=clone(args[0]) end
     records=spawn(InheritedGateway::<Traced<JsonRecordCodec>>);
     configure=request(records,InheritedGateway::<Traced<JsonRecordCodec>>::Configure(Traced{inner:JsonRecordCodec{limit:100}}));
     case receive(configure,InheritedGateway::<Traced<JsonRecordCodec>>::Configure,1000)? of
-        Some(done) -> begin assert(done); end; None -> begin stop(records,InheritedGateway::<Traced<JsonRecordCodec>>);return Err("configure timeout"); end
+        Some(done) -> assert(done); None -> stop(records,InheritedGateway::<Traced<JsonRecordCodec>>),return Err("configure timeout");
     end
     pending=request(records,InheritedGateway::<Traced<JsonRecordCodec>>::Handle(text));
     reply=receive(pending,InheritedGateway::<Traced<JsonRecordCodec>>::Handle,1000);
     stop(records,InheritedGateway::<Traced<JsonRecordCodec>>);
-    case reply? of Some(value) -> begin return value; end; None -> begin return Err("handle timeout"); end end
+    case reply? of Some(value) -> return value; None -> return Err("handle timeout"); end
 }

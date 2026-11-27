@@ -1,4 +1,4 @@
-fn main()->Result<String,String>{
+main()->Result<String,String>{
     cell:Shared<String>=shared_new("before")?;
     read=fn[cell:Shared<String>]()->Result<String,String>{
         std::time::sleep_ms(0);return shared_get(cell);
@@ -7,12 +7,12 @@ fn main()->Result<String,String>{
     current:String=read()?;
     snapshot:String=read()?;str_push(snapshot," changed");
     assert(str_eq(read()?,"after"));shared_close(cell);
-    case read() of Ok(value) -> begin return Err("closed cell unexpectedly readable"); end; Err(error) -> begin end end
+    case read() of Ok(value) -> return Err("closed cell unexpectedly readable"); Err(error) -> begin end end
     counter:Shared<u64>=shared_new(18446744073709551615)?;
-    case shared_add(counter,1) of Ok(value) -> begin return Err("overflow unexpectedly succeeded"); end; Err(error) -> begin end end
+    case shared_add(counter,1) of Ok(value) -> return Err("overflow unexpectedly succeeded"); Err(error) -> begin end end
     assert(shared_get(counter)?==18446744073709551615);shared_close(counter);
     signed:Shared<i64>=shared_new(-9223372036854775808)?;
-    case shared_add(signed,-1) of Ok(value) -> begin return Err("signed overflow unexpectedly succeeded"); end; Err(error) -> begin end end
+    case shared_add(signed,-1) of Ok(value) -> return Err("signed overflow unexpectedly succeeded"); Err(error) -> begin end end
     assert(shared_get(signed)?==(-9223372036854775808));shared_close(signed);
     return Ok(str_concat(old,current));
 }

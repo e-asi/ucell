@@ -1,11 +1,11 @@
 module app.main;
 import app.helpers;
 
-fn load()->Result<i64,bool> {
+load()->Result<i64,bool> {
     return Ok(twice(20));
 }
 
-fn main()->Result<i64,bool> {
+main()->Result<i64,bool> {
     source:i64 = load()?;
     return Ok(plus_one(source));
 }

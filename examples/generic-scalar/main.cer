@@ -2,20 +2,20 @@ module examples.generic_scalar;
 
 // Native scalar generic compilation: each distinct T is specialized
 // into a real typed LLVM function, with no interpreter dispatch.
-fn identity<T>(value: T) -> T {
+identity<T>(value: T) -> T {
     return value;
 }
 
-fn choose_first<A, B>(left: A, right: B) -> A {
+choose_first<A, B>(left: A, right: B) -> A {
     return left;
 }
 
-fn checked_increment(value: i64) -> i64 {
+checked_increment(value: i64) -> i64 {
     n: i64 = identity(value);
     return n + 1;
 }
 
-fn main() -> i64 {
+main() -> i64 {
     flag: bool = identity(true);
     answer: i64 = choose_first(checked_increment(41), flag);
     return answer - 42;

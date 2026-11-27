@@ -1,28 +1,28 @@
 actor Worker {
     state { total:u64=0 }
-    on Add(value:u64)->u64 { state.total+=value;return state.total; }
+    Add(value:u64)->u64 { state.total+=value;return state.total; }
 }
 actor Registry {
     state { workers:Vec<ActorRef<Worker>>=vec_new() }
-    async on Create(name:String)->bool {
-        worker:ActorRef<Worker>=await spawn(Worker);
+    Create(name:String)->bool {
+        worker:ActorRef<Worker>=spawn(Worker);
         vec_push(state.workers,worker);
-        registered:bool=await register(worker,Worker,name);
+        registered:bool=register(worker,Worker,name);
         return registered;
     }
-    async on Find(name:String)->Option<ActorRef<Worker>> {
-        found:Option<ActorRef<Worker>>=await whereis(Worker,name);
+    Find(name:String)->Option<ActorRef<Worker>> {
+        found:Option<ActorRef<Worker>>=whereis(Worker,name);
         return found;
     }
-    async on Add(index:u64,value:u64)->u64 {
+    Add(index:u64,value:u64)->u64 {
         worker:ActorRef<Worker>=state.workers[index];
-        total:u64=await call(worker,Worker::Add(value));
+        total:u64=call(worker,Worker::Add(value));
         return total;
     }
-    async on Remove(index:u64,name:String)->bool {
+    Remove(index:u64,name:String)->bool {
         worker:ActorRef<Worker>=state.workers[index];
-        removed:bool=await unregister(worker,Worker,name);
-        await stop(worker,Worker);
+        removed:bool=unregister(worker,Worker,name);
+        stop(worker,Worker);
         vec_remove(state.workers,index);
         return removed;
     }

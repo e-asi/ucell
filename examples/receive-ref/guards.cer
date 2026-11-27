@@ -18,12 +18,12 @@ actor Worker {
     }
 }
 
-fn check(label: String, accepted: bool) -> bool {
+check(label: String, accepted: bool) -> bool {
     print(label);
     accepted
 }
 
-fn main() -> i64 {
+main() -> i64 {
     worker = spawn(Worker);
     reference = request(worker, Worker::Reply(42));
     answer = receive reference of

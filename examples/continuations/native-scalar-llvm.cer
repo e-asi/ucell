@@ -1,6 +1,6 @@
 module llvm_async;
-fn scale(n:u64)->u64 { return n + 1; }
-async fn Work(n:u64)->u64 {
+scale(n:u64)->u64 { return n + 1; }
+async Work(n:u64)->u64 {
   first:u64 = n + 1;
   second:u64 = await scale(first);
   third:u64 = second + 2;

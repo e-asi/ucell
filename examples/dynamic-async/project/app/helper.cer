@@ -1,7 +1,7 @@
 module app.helper;
-fn decorate(text:String)->String { return str_concat(text,"!"); }
-async fn prepare(text:String)->String {
+decorate(text:String)->String { return str_concat(text,"!"); }
+prepare(text:String)->String {
     print("prepare;");
-    await std::time::sleep_ms(1);
+    std::time::sleep_ms(1);
     return decorate(text);
 }

@@ -3,7 +3,7 @@ struct Observed {
     reply:Result<Option<i64>,String>
 }
 
-fn main()->Observed {
+main()->Observed {
     worker=spawn(Worker);
     reference=request(worker,Worker::Slow());
     poll=receive(reference,Worker::Slow,0);
@@ -13,7 +13,7 @@ fn main()->Observed {
 
 actor Worker {
     state {}
-    on Slow()->i64 {
+    Slow()->i64 {
         timer=make_ref();
         receive(timer,Worker::Slow,30);
         return 9;

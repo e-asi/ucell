@@ -26,11 +26,11 @@ actor Inbox {
         case value of
             Some(inner) -> begin
                 case inner of
-                    Ok(number) -> begin return Some(Ok(number)); end;
-                    Err(reason) -> begin return Some(Err(reason)); end
+                    Ok(number) -> return Some(Ok(number));
+                    Err(reason) -> return Some(Err(reason));
                 end
             end;
-            None -> begin return state.last; end
+            None -> return state.last;
         end
     }
 

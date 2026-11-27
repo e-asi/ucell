@@ -1,5 +1,5 @@
-fn lookup(value: u64) -> u64 { return value; }
-fn confirm() -> bool { return true; }
+lookup(value: u64) -> u64 { return value; }
+confirm() -> bool { return true; }
 
 actor Checkpoint version 1 {
     state { count: u64 = 0, touched: bool = false }

@@ -1,16 +1,16 @@
 module app.edit;
 import app.model;
 
-fn revise(value:app::model::Document)->Document {
+revise(value:app::model::Document)->Document {
     str_push(value.title," v2");
     vec_push(value.tags,"modules");
     value
 }
-fn finish(value:Document)->Event { Event::Loaded(value) }
-fn forward(value:Option<Result<Document,String>>)->Option<Result<Document,String>> {
+finish(value:Document)->Event { Event::Loaded(value) }
+forward(value:Option<Result<Document,String>>)->Option<Result<Document,String>> {
     value
 }
-fn title_bytes(values:Vec<Document>)->u64 {
+title_bytes(values:Vec<Document>)->u64 {
     total:u64=0;
     for doc in values { total+=len(doc.title); }
     total

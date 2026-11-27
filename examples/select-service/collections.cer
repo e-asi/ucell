@@ -1,13 +1,13 @@
-fn checked(label:String,n:u64)->Result<u64,String>{
+checked(label:String,n:u64)->Result<u64,String>{
     print(label);std::time::sleep_ms(0);return Ok(n+1);
 }
-fn keep(n:u64)->Result<bool,String>{
+keep(n:u64)->Result<bool,String>{
     std::time::sleep_ms(0);return Ok(n!=2);
 }
-fn source()->Result<Map<String,u64>,String>{
+source()->Result<Map<String,u64>,String>{
     std::time::sleep_ms(0);return Ok(#{"a"=>1,"b"=>2,"c"=>3});
 }
-fn main()->Result<u64,String>{
+main()->Result<u64,String>{
     step:Fn<String,u64,Result<u64,String>>=fn_ref(checked);
     numbers:[u64;3]=[1,2,3];
     lists:Vec<Vec<u64>>=[[step("l",inner)?||inner<-numbers,keep(inner)?]||outer<-numbers,keep(outer)?];

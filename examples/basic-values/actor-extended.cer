@@ -4,7 +4,7 @@ actor Worker {
     }
 }
 
-fn main() -> {char, i128, Map<atom, u128>} {
+main() -> {char, i128, Map<atom, u128>} {
     values: Map<atom, u128> = #{'limit' => 340282366920938463463374607431768211455};
     worker = spawn(Worker);
     reference = request(worker, Worker::Echo({c'λ', -18446744073709551616, values}));

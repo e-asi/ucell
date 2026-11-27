@@ -1,4 +1,4 @@
-fn roundtrip() -> Result<bool, String> {
+roundtrip() -> Result<bool, String> {
     tuple = std_term:empty_tuple();
     tuple = std_term:tuple_push(tuple, std_term:nil())?;
     tuple = std_term:tuple_push(tuple, std_term:bool(true))?;
@@ -12,7 +12,7 @@ fn roundtrip() -> Result<bool, String> {
     root = std_term:put(std_term:empty_map(), 'custom', list)?;
     wire = std_term:term_to_binary(root)?;
     case std_term:binary_to_term(clone(wire)) of
-        Ok(_) -> begin return Ok(false); end; Err(_) -> begin end
+        Ok(_) -> return Ok(false); Err(_) -> begin end
     end
     allowed: Vec<atom> = vec_new();
     vec_push(allowed, 'custom');
@@ -21,4 +21,4 @@ fn roundtrip() -> Result<bool, String> {
     return Ok(case std_term:binary_to_term(<<85, 67, 84, 1, 0, 0>>) of
         Ok(_) -> false; Err(_) -> len(wire) == len(again) andalso std::binary::starts_with(wire, again) end);
 }
-fn main() -> i64 { return case roundtrip() of Ok(true) -> 0; _ -> 1 end; }
+main() -> i64 { return case roundtrip() of Ok(true) -> 0; _ -> 1 end; }

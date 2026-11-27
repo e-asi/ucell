@@ -8,7 +8,7 @@ actor Worker {
     }
 }
 
-fn main() -> {atom, i64} {
+main() -> {atom, i64} {
     worker = spawn(Worker);
     reference = request(worker, Worker::Next({'ready', 41}));
     answer = receive reference of

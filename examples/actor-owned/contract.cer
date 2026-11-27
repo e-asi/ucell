@@ -13,14 +13,14 @@ actor Library {
   counts:Vec<i64>=vec_from([1,2])
  }
 
- on Echo(document:Document)->Selection {
+ Echo(document:Document)->Selection {
   return Selection::Pick(document);
  }
 
- on Label(value:String)->String { return value; }
- on Bytes(value:Binary)->Binary { return value; }
+ Label(value:String)->String { return value; }
+ Bytes(value:Binary)->Binary { return value; }
 
- on Nested(value:Option<Result<Map<String,Vec<Document>>,String>>)
+ Nested(value:Option<Result<Map<String,Vec<Document>>,String>>)
    ->Option<Result<Map<String,Vec<Document>>,String>> {
   return value;
  }

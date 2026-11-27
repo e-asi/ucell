@@ -7,7 +7,7 @@ import std.set;
 import std.stack;
 import std.tree;
 
-fn main() -> Result<String, String> {
+main() -> Result<String, String> {
     queue: std::queue::Queue<u64> = std.queue.new();
     queue = std.queue.push(queue, 1);
     queue = std.queue.push(queue, 2);
@@ -41,12 +41,12 @@ fn main() -> Result<String, String> {
     list = std.list.cons(c'λ', empty_list)?;
     first_link = std.list.uncons(list)?;
     case first_link of
-        Some(pair) -> begin
-            {head, tail} = pair;
-            assert(head == c'λ');
-            rest = std.list.uncons(tail)?;
-            assert(case rest of None -> true; Some(_) -> false end);
-        end;
+        Some(pair) -> 
+            {head, tail} = pair,
+            assert(head == c'λ'),
+            rest = std.list.uncons(tail)?,
+            assert(case rest of None -> true; Some(_) -> false end)
+       ;
         None -> return Err("expected a list element");
     end
 
@@ -56,12 +56,12 @@ fn main() -> Result<String, String> {
     assert(std.tree.size(clone(tree))? == 2);
     root = std.tree.split(tree)?;
     case root of
-        Some(parts) -> begin
-            {value, left, right} = parts;
-            assert(value == 1);
-            assert(std.tree.size(left)? == 1);
-            assert(std.tree.size(right)? == 0);
-        end;
+        Some(parts) -> 
+            {value, left, right} = parts,
+            assert(value == 1),
+            assert(std.tree.size(left)? == 1),
+            assert(std.tree.size(right)? == 0)
+       ;
         None -> return Err("expected a tree node");
     end
 

@@ -5,7 +5,7 @@ import app.edit;
 import app.shadow;
 import app.util;
 
-fn main()->i64 {
+main()->i64 {
     marker:app::shadow::Document=app::shadow::Document{code:7};
     marker.code=app.util.identity(8);
     print_u64(marker.code);
@@ -21,11 +21,11 @@ fn main()->i64 {
     print("\n");
     event:app::model::Event=app.edit.finish(vec_remove(library,0));
     case event of
-        app::model::Event::Empty -> begin print("empty\n"); end;
-        app::model::Event::Loaded(item) -> begin
-            print(item.title);print("; tags=");print_u64(len(item.tags));print("\n");
-        end;
-        app::model::Event::Failed(message) -> begin print(message);print("\n"); end
+        app::model::Event::Empty -> print("empty\n");
+        app::model::Event::Loaded(item) -> 
+            print(item.title),print("; tags="),print_u64(len(item.tags)),print("\n")
+       ;
+        app::model::Event::Failed(message) -> print(message),print("\n")
     end
     print(saved.title);
     print("\n");
@@ -35,11 +35,11 @@ fn main()->i64 {
     case returned of
         Some(result) -> begin
             case result of
-                Ok(item) -> begin print(item.title); end;
-                Err(message) -> begin print(message); end
+                Ok(item) -> print(item.title);
+                Err(message) -> print(message)
             end
         end;
-        None -> begin print("missing"); end
+        None -> print("missing")
     end
     print("\n");
     part=app.util.window([2,3,5]);

@@ -1,11 +1,11 @@
 module sequence_patterns;
 
-fn input() -> [u64; 2] {
+input() -> [u64; 2] {
     print("once");
     [20, 22]
 }
 
-fn main() -> u64 {
+main() -> u64 {
     xs = input();
     [head | rest] = xs;
     [last] = rest;

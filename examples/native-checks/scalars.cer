@@ -1,11 +1,11 @@
 // Native self-checks: success is exactly exit 0.
-fn identity<T>(value:T)->T{return value;}
-fn main()->i64{
+identity<T>(value:T)->T{return value;}
+main()->i64{
     maximum:u64=identity(18446744073709551615);
-    if maximum/3!=6148914691236517205 -> begin return 11; end end
-    if maximum%3!=0 -> begin return 12; end end
-    if -17/5!=-3 -> begin return 13; end end
-    if -17%5!=-2 -> begin return 14; end end
+    if maximum/3!=6148914691236517205 -> return 11; end
+    if maximum%3!=0 -> return 12; end
+    if -17/5!=-3 -> return 13; end
+    if -17%5!=-2 -> return 14; end
     n:i64=0;
     total:i64=0;
     while n<8{

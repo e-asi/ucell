@@ -2,15 +2,15 @@ module examples.mixed_native;
 
 // Ordinary scalar functions and tagged functions now use distinct
 // NATIVE return types in one LLVM image, with exact typed calls.
-fn twice(x:i64)->i64 {
+twice(x:i64)->i64 {
     return x + x;
 }
 
-fn read()->Result<i64,bool> {
+read()->Result<i64,bool> {
     return Ok(twice(21));
 }
 
-fn main()->Result<i64,bool> {
+main()->Result<i64,bool> {
     answer:i64 = read()?;
     return Ok(twice(answer));
 }

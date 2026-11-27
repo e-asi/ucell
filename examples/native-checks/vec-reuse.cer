@@ -1,11 +1,11 @@
 struct Saved { items: Vec<String> }
 
-fn append(items: Vec<String>) -> Vec<String> {
+append(items: Vec<String>) -> Vec<String> {
     vec_push(items, "caller");
     return items;
 }
 
-fn private_batches(n: u64) -> u64 {
+private_batches(n: u64) -> u64 {
     batch: Vec<u64> = vec_new();
     i: u64 = 0;
     sum: u64 = 0;
@@ -21,14 +21,14 @@ fn private_batches(n: u64) -> u64 {
     return sum;
 }
 
-fn new_capacity() -> u64 {
+new_capacity() -> u64 {
     batch: Vec<u64> = vec_new();
     vec_push(batch, 1);
     batch = vec_new();
     return vec_capacity(batch);
 }
 
-fn main() -> i64 {
+main() -> i64 {
     // Alternate two owners at a loop join and keep a third reference alive.
     left: Vec<String> = vec_new();
     right: Vec<String> = vec_new();
@@ -40,28 +40,28 @@ fn main() -> i64 {
         temp = left;
         left = right;
         right = temp;
-        if round % 2 == 0 -> begin vec_push(left, "z"); end end
+        if round % 2 == 0 -> vec_push(left, "z") end
         round += 1;
     }
     assert(len(left) == 4 andalso left[0] == "b" andalso left[3] == "z");
     assert(len(right) == 1 andalso right[0] == "a" andalso len(original) == 1);
     assert(private_batches(10) == 45 andalso new_capacity() == 0);
     items: Vec<String> = vec_with_capacity(3);
-    for ignored in [1, 2, 3] begin
+    for ignored in [1, 2, 3] {
         vec_push(items, "first");
-    end
-    if vec_capacity(items) != 3 -> begin return 1; end end
+    }
+    if vec_capacity(items) != 3 -> return 1; end
     saved = Saved {items: clone(items)};
     previous = clone(items);
     vec_push(items, "fourth");
-    if len(saved.items) != 3 orelse len(previous) != 3 orelse vec_capacity(items) != 4 -> begin return 2; end end
+    if len(saved.items) != 3 orelse len(previous) != 3 orelse vec_capacity(items) != 4 -> return 2; end
     result = append(clone(items));
-    if len(items) != 4 orelse len(result) != 5 orelse result[4] != "caller" -> begin return 3; end end
-    for ignored in [1, 2, 3, 4, 5, 6, 7, 8] begin
+    if len(items) != 4 orelse len(result) != 5 orelse result[4] != "caller" -> return 3; end
+    for ignored in [1, 2, 3, 4, 5, 6, 7, 8] {
         vec_push(items, "later");
-    end
+    }
     if vec_capacity(items) != 12 orelse items[0] != "first" orelse items[3] != "fourth" orelse items[11] != "later"
-        orelse saved.items[2] != "first" orelse previous[0] != "first" orelse result[4] != "caller" -> begin return 4; end end
+        orelse saved.items[2] != "first" orelse previous[0] != "first" orelse result[4] != "caller" -> return 4; end
     before_insert = clone(items);
     vec_insert(items, 0, "front");
     vec_insert(items, 4, "middle");

@@ -1,11 +1,11 @@
 module literal_binary_patterns;
 
-fn input() -> {String, char, Binary} {
+input() -> {String, char, Binary} {
     print("once");
     {"ready", c'λ', <<2, 206, 187, 42>>}
 }
 
-fn main() -> u64 {
+main() -> u64 {
     {"ready", c'λ', <<version, body/binary>>} = input();
     assert(version == 2);
     assert(case <<1>> of

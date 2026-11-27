@@ -1,15 +1,15 @@
 module text_multi;
 
-fn banner() {
+banner() {
     print("[ucell] ");
 }
 
-fn tail(label: String) {
+tail(label: String) {
     print(label);
     print("!\n");
 }
 
-fn main() -> void {
+main() -> void {
     banner();
     print("multiple ");
     tail("strings");

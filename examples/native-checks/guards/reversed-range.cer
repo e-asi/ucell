@@ -1,5 +1,5 @@
-fn crop(values:[i64],start:u64,stop:u64)->[i64] { values[start..stop] }
-fn main()->i64 {
+crop(values:[i64],start:u64,stop:u64)->[i64] { values[start..stop] }
+main()->i64 {
     values=[1,2,3];
     result=crop(values[..],2,1);
     return 99;

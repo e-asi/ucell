@@ -3,29 +3,29 @@ module examples.nested_dynamic;
 // Source-only integration fixture for the private recursive-sum native
 // SSA profile. All values are live SSA aggregates, not folded constants.
 // The native result shape is Option<Result<u64,bool>> ([24 x i8]).
-fn choose(value:Option<Result<u64,bool>>)->Option<Result<u64,bool>>{
+choose(value:Option<Result<u64,bool>>)->Option<Result<u64,bool>>{
     case value of
         Some(inner) -> begin
             case inner of
-                Ok(number) -> begin return Some(Ok(number)); end;
-                Err(reason) -> begin return Some(Err(reason)); end
+                Ok(number) -> return Some(Ok(number));
+                Err(reason) -> return Some(Err(reason));
             end
         end;
-        None -> begin return None(); end
+        None -> return None();
     end
 }
 
-fn build_result(flag:bool)->Option<Result<u64,bool>>{
+build_result(flag:bool)->Option<Result<u64,bool>>{
     selected:Option<Result<u64,bool>>=None();
-    if flag -> begin
-        selected=Some(Ok(18446744073709551615));
-     end; _ -> begin
-        selected=Some(Err(true));
-     end end
+    if flag -> 
+        selected=Some(Ok(18446744073709551615))
+    ; _ -> 
+        selected=Some(Err(true))
+     end
     return selected;
 }
 
-fn main()->Option<Result<u64,bool>>{
+main()->Option<Result<u64,bool>>{
     value:Option<Result<u64,bool>>=build_result(true);
     return choose(value);
 }

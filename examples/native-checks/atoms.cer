@@ -1,11 +1,11 @@
-fn packet(tag: atom) -> {atom, i64} {
+packet(tag: atom) -> {atom, i64} {
     case tag of
         'ready' -> {tag, 41};
         _ -> {'unknown', 0}
     end
 }
 
-fn main() -> i64 {
+main() -> i64 {
     ready = 'ready';
     {tag, value} = packet(ready);
     if tag == ready andalso tag != 'busy' -> value + 1;

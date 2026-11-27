@@ -1,14 +1,14 @@
 // Direct execution development source; native/VM execution deferred.
-fn keep<T>(value:T)->T { return value; }
+keep<T>(value:T)->T { return value; }
 
-fn factorial(value:u64)->u64 {
-    if value<=1  -> begin  return 1;  end end
+factorial(value:u64)->u64 {
+    if value<=1  ->  return 1;  end
     return value*factorial(value-1);
 }
 
 struct Document { title:String, tags:Vec<String>, bytes:Binary }
 
-fn main()->Map<String,u64> {
+main()->Map<String,u64> {
     tags:Vec<String>=vec_new();
     vec_push(tags,keep("alpha"));
     vec_push(tags,keep("beta"));

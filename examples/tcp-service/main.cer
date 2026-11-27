@@ -2,28 +2,28 @@
 // One request is one unsigned byte; reply is the shared sum as 8 LE bytes.
 actor Counter {
     state { total:u64=0 }
-    on Add(value:u64)->u64 { state.total+=value;return state.total; }
-    on Total()->u64 { return state.total; }
+    Add(value:u64)->u64 { state.total+=value;return state.total; }
+    Total()->u64 { return state.total; }
 }
 actor Worker {
     state { requests:u64=0 }
-    async on Run(listener:u64,counter:ActorRef<Counter>,connections:u64) {
+    Run(listener:u64,counter:ActorRef<Counter>,connections:u64) {
         accepted:u64=0;
-        while connections==0 orelse accepted<connections begin
+        while connections==0 orelse accepted<connections {
             socket:u64=0;
-            case await std::net::tcp_accept(listener) of
-                Ok(value) -> begin socket=value; end;
-                Err(error) -> begin print(error);return; end
+            case std::net::tcp_accept(listener) of
+                Ok(value) -> socket=value;
+                Err(error) -> print(error),return;
             end
             accepted+=1;
             while true {
                 packet:Binary=<<>>;
-                case await std::net::tcp_read(socket,1) of
-                    Ok(bytes) -> begin packet=bytes; end;
+                case std::net::tcp_read(socket,1) of
+                    Ok(bytes) -> packet=bytes;
                     Err(error) -> begin print(error);break; end
                 end
                 if len(packet)==0  -> begin  break;  end end
-                total:u64=await call(counter,Counter::Add(packet[0]));
+                total:u64=call(counter,Counter::Add(packet[0]));
                 reply:Binary=<<>>;
                 index:u64=0;
                 while index<8 {
@@ -31,43 +31,43 @@ actor Worker {
                     total=total/256;
                     index+=1;
                 }
-                case await std::net::tcp_write(socket,reply) of
-                    Ok(written) -> begin state.requests+=1; end;
+                case std::net::tcp_write(socket,reply) of
+                    Ok(written) -> state.requests+=1;
                     Err(error) -> begin print(error);break; end
                 end
             }
-            await std::net::tcp_close(socket);
-        end
+            std::net::tcp_close(socket);
+        }
     }
-    on Done()->u64 { return state.requests; }
+    Done()->u64 { return state.requests; }
 }
 actor Server {
-    async on Run(address:String,connections_per_worker:u64)->Result<u64,String> {
+    Run(address:String,connections_per_worker:u64)->Result<u64,String> {
         listener:u64=0;
-        case await std::net::tcp_listen(address) of
-            Ok(value) -> begin listener=value; end;
-            Err(error) -> begin return Err(error); end
+        case std::net::tcp_listen(address) of
+            Ok(value) -> listener=value;
+            Err(error) -> return Err(error);
         end
-        counter:ActorRef<Counter>=await spawn(Counter);
+        counter:ActorRef<Counter>=spawn(Counter);
         workers:Vec<ActorRef<Worker>>=vec_new();
         index:u64=0;
         while index<2 {
-            worker:ActorRef<Worker>=await spawn(Worker);
+            worker:ActorRef<Worker>=spawn(Worker);
             vec_push(workers,worker);
-            await send(worker,Worker::Run(listener,counter,connections_per_worker));
+            send(worker,Worker::Run(listener,counter,connections_per_worker));
             index+=1;
         }
         for worker in workers {
-            await call(worker,Worker::Done());
-            await stop(worker,Worker);
+            call(worker,Worker::Done());
+            stop(worker,Worker);
         }
-        await std::net::tcp_close(listener);
-        total:u64=await call(counter,Counter::Total());
-        await stop(counter,Counter);
+        std::net::tcp_close(listener);
+        total:u64=call(counter,Counter::Total());
+        stop(counter,Counter);
         return Ok(total);
     }
 }
-async fn main()->Result<u64,String> {
-    server:ActorRef<Server>=await spawn(Server);
-    return await call(server,Server::Run("127.0.0.1:4050",0));
+main()->Result<u64,String> {
+    server:ActorRef<Server>=spawn(Server);
+    return call(server,Server::Run("127.0.0.1:4050",0));
 }

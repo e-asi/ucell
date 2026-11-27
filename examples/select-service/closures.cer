@@ -1,19 +1,19 @@
 module closures;
 import service.batch;
 
-fn identity<T>(value:T)->T{std::time::sleep_ms(0);return value;}
-fn apply<T>(callback:Fn<T,T>,value:T)->T{return callback(value);}
-fn main()->Result<String,String>{
+identity<T>(value:T)->T{std::time::sleep_ms(0);return value;}
+apply<T>(callback:Fn<T,T>,value:T)->T{return callback(value);}
+main()->Result<String,String>{
     store:ActorRef<BatchStore>=spawn(BatchStore);
     configured:Ref=request(store,BatchStore::Configure("item:"));
-    case receive(configured,BatchStore::Configure,1000)? of Some(done) -> begin assert(done); end; None -> begin return Err("configure timeout"); end end
+    case receive(configured,BatchStore::Configure,1000)? of Some(done) -> assert(done); None -> return Err("configure timeout"); end
     texts:Vec<String>=vec_new();vec_push(texts,"7");vec_push(texts,"{\"ok\":true}");
     added:Ref=request(store,BatchStore::Add(texts));
-    case receive(added,BatchStore::Add,1000)? of Some(result) -> begin result?; end; None -> begin return Err("add timeout"); end end
+    case receive(added,BatchStore::Add,1000)? of Some(result) -> result?; None -> return Err("add timeout"); end
     exported:Ref=request(store,BatchStore::Export());
     result=receive(exported,BatchStore::Export,1000);stop(store,BatchStore);
     case result? of
-        Some(bytes) -> begin text:String=std::text::decode_utf8(bytes)?;return Ok(apply(fn_ref(identity),text)); end;
-        None -> begin return Err("export timeout"); end
+        Some(bytes) -> text:String=std::text::decode_utf8(bytes)?,return Ok(apply(fn_ref(identity),text));
+        None -> return Err("export timeout");
     end
 }

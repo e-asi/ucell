@@ -1,22 +1,22 @@
 module list_literals;
 import std.list;
 
-fn first_or<T>(items: List<T>, fallback: T) -> T {
+first_or<T>(items: List<T>, fallback: T) -> T {
     case items of [] -> fallback; [head | _] -> head end
 }
 
-fn length<T>(items: List<T>) -> u64 {
+length<T>(items: List<T>) -> u64 {
     case items of [] -> 0; [_ | tail] -> 1 + length(tail) end
 }
 
-fn typed_tail() -> List<u8> { [2, 3] }
+typed_tail() -> List<u8> { [2, 3] }
 
-fn mark(value: i64) -> i64 {
+mark(value: i64) -> i64 {
     print_i64(value);
     value
 }
 
-fn main() -> i64 {
+main() -> i64 {
     array: [i64; 3] = [1, 2, 3];
     assert(array[2] == 3);
     empty: List<u8> = [];

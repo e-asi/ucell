@@ -2,7 +2,7 @@ actor Checkpoint version 2 {
     state { enabled: bool = false, touched: bool = false }
     Set(value: u64) -> u64 { state.enabled = value > 0; return value + 100; }
     Read() -> u64 {
-        if state.enabled -> begin return 100; end end
+        if state.enabled -> return 100; end
         return 0;
     }
     code_change(1, old) ->

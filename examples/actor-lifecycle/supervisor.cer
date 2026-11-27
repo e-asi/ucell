@@ -1,40 +1,40 @@
 actor Worker {
     state { total:u64=0 }
-    on Add(value:u64)->u64 { state.total+=value;return state.total; }
-    on Crash(divisor:u64)->u64 { return state.total/divisor; }
+    Add(value:u64)->u64 { state.total+=value;return state.total; }
+    Crash(divisor:u64)->u64 { return state.total/divisor; }
 }
 actor Gateway {
     state { children:Vec<ChildRef<Worker>>=vec_new() }
-    async on Create(policy:String)->u64 {
-        spec:ChildRef<Worker>=await supervise(Worker,policy,3,1000);
+    Create(policy:String)->u64 {
+        spec:ChildRef<Worker>=supervise(Worker,policy,3,1000);
         vec_push(state.children,spec);
         return len(state.children);
     }
-    async on Add(index:u64,value:u64)->u64 {
+    Add(index:u64,value:u64)->u64 {
         spec:ChildRef<Worker>=state.children[index];
-        worker:ActorRef<Worker>=await child(spec,Worker);
-        total:u64=await call(worker,Worker::Add(value));
+        worker:ActorRef<Worker>=child(spec,Worker);
+        total:u64=call(worker,Worker::Add(value));
         return total;
     }
-    async on Crash(index:u64)->ActorExit {
+    Crash(index:u64)->ActorExit {
         spec:ChildRef<Worker>=state.children[index];
-        worker:ActorRef<Worker>=await child(spec,Worker);
-        watch:MonitorRef<Worker>=await monitor(worker,Worker);
-        await send(worker,Worker::Crash(0));
-        reason:ActorExit=await down(watch,Worker);
+        worker:ActorRef<Worker>=child(spec,Worker);
+        watch:MonitorRef<Worker>=monitor(worker,Worker);
+        send(worker,Worker::Crash(0));
+        reason:ActorExit=down(watch,Worker);
         return reason;
     }
-    async on Stop(index:u64)->ActorExit {
+    Stop(index:u64)->ActorExit {
         spec:ChildRef<Worker>=state.children[index];
-        worker:ActorRef<Worker>=await child(spec,Worker);
-        watch:MonitorRef<Worker>=await monitor(worker,Worker);
-        await stop(worker,Worker);
-        reason:ActorExit=await down(watch,Worker);
+        worker:ActorRef<Worker>=child(spec,Worker);
+        watch:MonitorRef<Worker>=monitor(worker,Worker);
+        stop(worker,Worker);
+        reason:ActorExit=down(watch,Worker);
         return reason;
     }
-    async on Remove(index:u64) {
+    Remove(index:u64) {
         spec:ChildRef<Worker>=state.children[index];
-        await unsupervise(spec,Worker);
+        unsupervise(spec,Worker);
         vec_remove(state.children,index);
     }
 }

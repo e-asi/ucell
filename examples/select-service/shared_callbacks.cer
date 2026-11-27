@@ -1,13 +1,13 @@
 module shared_callbacks;
 import service.shared_callbacks;
 
-fn finish(pending:Ref)->Result<u64,String>{
+finish(pending:Ref)->Result<u64,String>{
     case receive(pending,Worker::Run,3000)? of
-        Some(result) -> begin return result; end;
-        None -> begin cancel_request(pending);return Err("worker timeout"); end
+        Some(result) -> return result;
+        None -> cancel_request(pending),return Err("worker timeout");
     end
 }
-fn main()->Result<u64,String>{
+main()->Result<u64,String>{
     creator:ActorRef<Creator>=spawn(Creator);
     pending:Ref=request(creator,Creator::Create(0));
     response:Result<Option<Result<Actions,String>>,String>=receive(pending,Creator::Create,1000);
@@ -23,8 +23,8 @@ fn main()->Result<u64,String>{
             stop(first,Worker);stop(second,Worker);
             assert(count_a+count_b==7);assert(total==7);
             shared_close(actions.cell);
-            case actions.read() of Ok(value) -> begin return Err("closed cell unexpectedly readable"); end; Err(error) -> begin print("shared callbacks complete");return Ok(total); end end
+            case actions.read() of Ok(value) -> return Err("closed cell unexpectedly readable"); Err(error) -> print("shared callbacks complete"),return Ok(total); end
         end;
-        None -> begin cancel_request(pending);return Err("creator timeout"); end
+        None -> cancel_request(pending),return Err("creator timeout");
     end
 }

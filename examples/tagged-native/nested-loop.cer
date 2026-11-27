@@ -4,7 +4,7 @@ module examples.nested_loop;
 // short-circuit conditions and explicit break/continue.
 // Internal native ABI only; not a stable cross-CodeImage wire format.
 
-fn iterate(limit:u64)->Option<Result<u64,bool>>{
+iterate(limit:u64)->Option<Result<u64,bool>>{
     step:u64=0;
     latest:Option<Result<u64,bool>>=None();
     while step<limit andalso step<10{
@@ -20,6 +20,6 @@ fn iterate(limit:u64)->Option<Result<u64,bool>>{
     return latest;
 }
 
-fn main()->Option<Result<u64,bool>>{
+main()->Option<Result<u64,bool>>{
     return iterate(9);
 }

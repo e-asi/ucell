@@ -1,20 +1,20 @@
 module app.math;
 import app.model;
 
-fn make_counter(label:String,value:i64)->Counter {
+make_counter(label:String,value:i64)->Counter {
     return Counter { label:label,value:value };
 }
 
-fn increment(counter:Counter)->Counter {
+increment(counter:Counter)->Counter {
     counter.value += 1;
     return counter;
 }
 
-fn twice(value:i64)->i64 { return value*2; }
+twice(value:i64)->i64 { return value*2; }
 
-fn read(reading:Reading)->i64 {
+read(reading:Reading)->i64 {
     case reading of
-        Reading::Missing -> begin return 0; end;
-        Reading::Count(counter) -> begin return counter.value; end
+        Reading::Missing -> return 0;
+        Reading::Count(counter) -> return counter.value;
     end
 }
