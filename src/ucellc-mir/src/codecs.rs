@@ -159,7 +159,7 @@ fn hex_decode(input: &str) -> Result<Value> {
         }
         digits
     };
-    if input.len() % 2 != 0 { return Err("hex needs an even byte count".into()); }
+    if !input.len().is_multiple_of(2) { return Err("hex needs an even byte count".into()); }
     let mut out = Vec::with_capacity(input.len() / 2);
     for pair in input.as_bytes().chunks_exact(2) {
         let high = DIGITS[usize::from(pair[0])];
@@ -372,6 +372,75 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
       Ok(success(binary_replace(bytes(subject)?, bytes(pattern)?, bytes(replacement)?, *global).map(Value::Bytes))),
   (ValueBuiltin::BinaryCopy,[subject,Value::U64(count)]) =>
       Ok(success(binary_copy(bytes(subject)?, *count).map(Value::Bytes))),
+  (ValueBuiltin::BinaryReadI64,[data,Value::U64(offset),Value::U64(bits),Value::Bool(little)]) => {
+   let b=bytes(data)?;
+   let rest=usize::try_from(*offset).ok().and_then(|off| b.get(off..));
+   let val=match *bits {
+    8 => rest.and_then(|s| s.first()).map(|&x| (x as i8) as i64),
+    16 => rest.and_then(|s| s.get(..2)).map(|s| {
+     let arr=[s[0],s[1]];
+     (if *little { i16::from_le_bytes(arr) } else { i16::from_be_bytes(arr) }) as i64
+    }),
+    32 => rest.and_then(|s| s.get(..4)).map(|s| {
+     let arr=[s[0],s[1],s[2],s[3]];
+     (if *little { i32::from_le_bytes(arr) } else { i32::from_be_bytes(arr) }) as i64
+    }),
+    64 => rest.and_then(|s| s.get(..8)).map(|s| {
+     let arr=[s[0],s[1],s[2],s[3],s[4],s[5],s[6],s[7]];
+     if *little { i64::from_le_bytes(arr) } else { i64::from_be_bytes(arr) }
+    }),
+    _ => None,
+   }.ok_or_else(|| "binary read_i64 out of bounds or invalid bit width".to_string())?;
+   Ok(Value::I64(val))
+  }
+  (ValueBuiltin::BinaryEncodeFloat,[Value::Float(FloatValue::F64(bits_f64)),Value::U64(bits),Value::Bool(little)]) => {
+   let f=f64::from_bits(*bits_f64);
+   let out=match *bits {
+    32 => {
+     let f32v=f as f32;
+     if *little { f32v.to_le_bytes().to_vec() } else { f32v.to_be_bytes().to_vec() }
+    }
+    64 => if *little { f.to_le_bytes().to_vec() } else { f.to_be_bytes().to_vec() },
+    _ => return Err("binary encode_float supports 32 or 64 bits".into()),
+   };
+   Ok(Value::Bytes(out))
+  }
+  (ValueBuiltin::BinaryReadF64,[data,Value::U64(offset),Value::U64(bits),Value::Bool(little)]) => {
+   let b=bytes(data)?;
+   let rest=usize::try_from(*offset).ok().and_then(|off| b.get(off..));
+   let val=match *bits {
+    32 => rest.and_then(|s| s.get(..4)).map(|s| {
+     let arr=[s[0],s[1],s[2],s[3]];
+     (if *little { f32::from_le_bytes(arr) } else { f32::from_be_bytes(arr) }) as f64
+    }),
+    64 => rest.and_then(|s| s.get(..8)).map(|s| {
+     let arr=[s[0],s[1],s[2],s[3],s[4],s[5],s[6],s[7]];
+     if *little { f64::from_le_bytes(arr) } else { f64::from_be_bytes(arr) }
+    }),
+    _ => None,
+   }.ok_or_else(|| "binary read_f64 out of bounds or invalid bit width".to_string())?;
+   Ok(Value::Float(FloatValue::F64(val.to_bits())))
+  }
+  (ValueBuiltin::BinaryEncodeUtf8Char,[Value::U64(cp)]) => {
+   let ch=u32::try_from(*cp).ok().and_then(char::from_u32)
+    .ok_or_else(|| "invalid Unicode scalar value for utf8 segment".to_string())?;
+   let mut buf=[0u8; 4];
+   Ok(Value::Bytes(ch.encode_utf8(&mut buf).as_bytes().to_vec()))
+  }
+  (ValueBuiltin::BinaryReadUtf8Char,[data,Value::U64(offset)]) => {
+   let b=bytes(data)?;
+   let off=*offset as usize;
+   let decoded=b.get(off..).and_then(|rest| {
+    let first=*rest.first()?;
+    let width=if first < 0x80 { 1 } else if first & 0xE0 == 0xC0 { 2 } else if first & 0xF0 == 0xE0 { 3 } else if first & 0xF8 == 0xF0 { 4 } else { return None };
+    let slice=rest.get(..width)?;
+    let s=std::str::from_utf8(slice).ok()?;
+    let ch=s.chars().next()?;
+    if ch.len_utf8() != width { return None; }
+    Some(Value::Record(vec![Value::U64(ch as u64), Value::U64(width as u64)]))
+   });
+   Ok(some(decoded))
+  }
   (ValueBuiltin::BinaryConcat,[left,right])=>
    Ok(success(Ok(Value::Bytes(concat_binary(bytes(left)?,bytes(right)?)?)))),
   (ValueBuiltin::BinaryConcatParts,[Value::Vector{elements,..}])=>{
@@ -775,5 +844,14 @@ mod tests{
    execute_builtin(ValueBuiltin::BinaryCopy, &[&Value::Bytes(vec![1; 1024]), &Value::U64(1000)]).unwrap(),
    Value::Err(_)
   ));
+  // #3: BinaryReadI64 / BinaryReadF64 must never overflow or panic on u64::MAX offset
+  assert!(execute_builtin(
+   ValueBuiltin::BinaryReadI64,
+   &[&Value::Bytes(vec![1, 2, 3, 4, 5, 6, 7, 8]), &Value::U64(u64::MAX), &Value::U64(64), &Value::Bool(false)]
+  ).is_err());
+  assert!(execute_builtin(
+   ValueBuiltin::BinaryReadF64,
+   &[&Value::Bytes(vec![1, 2, 3, 4, 5, 6, 7, 8]), &Value::U64(u64::MAX), &Value::U64(64), &Value::Bool(false)]
+  ).is_err());
  }
 }

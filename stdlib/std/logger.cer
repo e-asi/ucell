@@ -40,11 +40,11 @@ format_kv(level: u64, tag: String, msg: String, fields: Vec<{String, String}>): 
     out = format(level, tag, msg),
     n = len(fields),
     i: u64 = 0,
-    while i < n begin
+    while i < n {
         {k, v} = clone(fields[i]);
         out = str:concat(out, str:concat(" ", str:concat(k, str:concat("=", v))));
         i += 1;
-    end,
+    },
     out.
 
 /// 若 `level >= min_level` 则输出日志并返回 `true`，否则静默返回 `false`。

@@ -26,11 +26,11 @@ push<T>(queue: Queue<T>, value: T): Queue<T> ->
 
 /// 弹出队首元素，返回 `{更新后的队列, Option<T>}`。
 pop<T>(queue: Queue<T>): {Queue<T>, Option<T>} ->
-    if len(queue.outgoing) == 0 -> begin
-        queue.outgoing = clone(queue.incoming);
-        queue.incoming = vec:new();
-        vec_reverse(queue.outgoing);
-    end end,
+    if len(queue.outgoing) == 0 ->
+        queue.outgoing = clone(queue.incoming),
+        queue.incoming = vec:new(),
+        vec_reverse(queue.outgoing)
+     end,
     value = vec:pop(queue.outgoing),
     {queue, value}.
 
@@ -54,11 +54,11 @@ out<T>(q: Queue<T>): {Option<T>, Queue<T>} ->
 /// 弹出队尾元素，返回 `{Option<T>, 更新后的队列}`（对齐 Erlang `queue:out_r/1`）。
 out_r<T>(q: Queue<T>): {Option<T>, Queue<T>} ->
     next = clone(q),
-    if len(next.incoming) == 0 -> begin
-        next.incoming = clone(next.outgoing);
-        next.outgoing = vec:new();
-        vec_reverse(next.incoming);
-    end end,
+    if len(next.incoming) == 0 ->
+        next.incoming = clone(next.outgoing),
+        next.outgoing = vec:new(),
+        vec_reverse(next.incoming)
+     end,
     value = vec:pop(next.incoming),
     {value, next}.
 
@@ -86,10 +86,10 @@ to_list<T>(q: Queue<T>): Vec<T> ->
     vec_reverse(out),
     n = len(q.incoming),
     i: u64 = 0,
-    while i < n begin
+    while i < n {
         vec:push(out, clone(q.incoming[i]));
         i += 1;
-    end,
+    },
     out.
 
 /// 从列表构造队列（表头在队首），对应 Erlang `queue:from_list/1`。
@@ -102,10 +102,10 @@ join<T>(q1: Queue<T>, q2: Queue<T>): Queue<T> ->
     ys = to_list(q2),
     n = len(ys),
     i: u64 = 0,
-    while i < n begin
+    while i < n {
         vec:push(xs, clone(ys[i]));
         i += 1;
-    end,
+    },
     Queue { incoming: xs, outgoing: vec:new() }.
 
 /// 判断元素是否在队列中，对应 Erlang `queue:member/2`。
@@ -113,8 +113,8 @@ member<T>(item: T, q: Queue<T>): bool ->
     xs = to_list(q),
     n = len(xs),
     i: u64 = 0,
-    while i < n begin
+    while i < n {
         if xs[i] == item -> return true; end
         i += 1;
-    end,
+    },
     false.

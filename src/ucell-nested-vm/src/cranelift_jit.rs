@@ -117,7 +117,7 @@ pub(super) struct JitContext<'a> {
     pub wide_tmp: [u64; 2],
     vec_tmp: slots::Slots<'a>,
     map_key_tmp: slots::Slots<'a>,
-    pub binaries: Vec<Vec<u8>>,
+    pub binaries: Vec<binary::CowBinary>,
     binary_headers: Vec<vec::VecHeader<u8>>,
     binary_headers_ptr: *const vec::VecHeader<u8>,
     pub(in crate::cranelift_jit) vecs: Vec<vec::JitVec>,
@@ -2007,7 +2007,7 @@ fn decode_entry_value(
             Some((Value::Record(vec![field]), 1))
         }
         ValueShape::Binary => {
-            let bytes = ctx.binaries.get(*slots.first()? as usize)?.clone();
+            let bytes = ctx.binaries.get(*slots.first()? as usize)?.to_vec();
             Some((Value::Bytes(bytes), 1))
         }
         ValueShape::Text | ValueShape::HeapText => {

@@ -199,7 +199,7 @@ impl RuntimeHelperIds {
             binary_concat: decl(
                 module,
                 "ucell_jit_binary_concat",
-                &[ptr_ty, types::I64, types::I64],
+                &[ptr_ty, types::I64, types::I64, types::I8],
                 &[types::I64],
             )?,
             binary_eq: decl(

@@ -74,7 +74,7 @@ pub fn contains_carrier(shape: &S) -> bool {
         S::Vector(c) | S::Map(c) | S::Array(c, _) | S::Slice(c) | S::Option(c) => contains_carrier(c),
         S::Result(a, b) => contains_carrier(a) || contains_carrier(b),
         S::Struct { fields, .. } => fields.iter().any(|(_, c)| contains_carrier(c)),
-        S::Enum { variants, .. } => variants.iter().any(|(_, c)| c.as_ref().is_some_and(|c| contains_carrier(c))),
+        S::Enum { variants, .. } => variants.iter().any(|(_, c)| c.as_ref().is_some_and(contains_carrier)),
         _ => false,
     }
 }

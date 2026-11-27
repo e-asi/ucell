@@ -33,7 +33,15 @@ function Copy-CandidateNotices {
         if ($dependency.license_file) {
             $files += Get-Item -LiteralPath (Join-Path $source $dependency.license_file)
         }
-        if ($files.Count -eq 0) { throw "No license text found for $name" }
+        if ($files.Count -eq 0) {
+            if ($dependency.license) {
+                $spdxNote = @("Package: $name", "Declared SPDX license: $($dependency.license)")
+                if ($dependency.repository) { $spdxNote += "Repository: $($dependency.repository)" }
+                Set-Content -LiteralPath (Join-Path $target 'LICENSE-SPDX.txt') -Value $spdxNote -Encoding UTF8
+            } else {
+                throw "No license text found for $name"
+            }
+        }
         foreach ($file in $files | Sort-Object FullName -Unique) {
             $relative = $file.FullName.Substring($source.Length + 1)
             $output = Join-Path $target $relative

@@ -108,7 +108,7 @@ impl<'a> BorrowedBuffer<'a>{
     return Ok(Self{shape,storage:Storage::Inline(words),owned:false,original:Vec::new()});
    }
    (ValueShape::U64,Value::U64(n))=>{
-    let mut words=[0u64;INLINE_WORDS];words[0]=*n;
+    let mut words = [0u64; INLINE_WORDS]; words[0] = *n;
     return Ok(Self{shape,storage:Storage::Inline(words),owned:false,original:Vec::new()});
    }
    (ValueShape::Bool,Value::Bool(b))=>{

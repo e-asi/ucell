@@ -756,9 +756,10 @@ fn lower_single_op(
             Ok(Some((*dest, vec![h])))
         }
         Op::BinaryConcat { dest, left, right } => {
+            let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
             let call = builder.ins().call(
                 helpers.binary_concat,
-                &[ctx_ptr, regs[left.0][0], regs[right.0][0]],
+                &[ctx_ptr, regs[left.0][0], regs[right.0][0], m_flag],
             );
             let h = builder.inst_results(call)[0];
             check_ctx_fault(builder, ctx_ptr, fault_block);

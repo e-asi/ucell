@@ -288,3 +288,44 @@ fn an_active_read_leaves_room_for_foreground_io_with_one_inflight_permit(){
  let mut bytes=[0;2];peer.read_exact(&mut bytes).unwrap();assert_eq!(&bytes,b"ok");
  assert!(reactor.pause_read(3));
 }
+
+#[test]
+fn vectored_write_waits_for_flush_under_backpressure(){
+ struct DeferredFlushWriter {
+  written: Vec<u8>,
+  flush_calls: usize,
+ }
+ impl io::Write for DeferredFlushWriter {
+  fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+   self.written.extend_from_slice(buf);
+   Ok(buf.len())
+  }
+  fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+   let mut total = 0;
+   for b in bufs {
+    self.written.extend_from_slice(b);
+    total += b.len();
+   }
+   Ok(total)
+  }
+  fn flush(&mut self) -> io::Result<()> {
+   self.flush_calls += 1;
+   if self.flush_calls == 1 {
+    Err(io::Error::new(io::ErrorKind::WouldBlock, "tls ciphertext backpressure"))
+   } else {
+    Ok(())
+   }
+  }
+ }
+ let mut writer = DeferredFlushWriter { written: Vec::new(), flush_calls: 0 };
+ let chunks = vec![b"hdr:".to_vec(), b"body".to_vec()];
+ let mut chunk_idx = 0usize;
+ let mut offset = 0usize;
+ let first = write_vectored(&mut writer, &chunks, &mut chunk_idx, &mut offset, 8).unwrap();
+ assert!(matches!(first, Progress::Blocked), "must block when flush returns WouldBlock");
+ assert_eq!(chunk_idx, 2);
+ assert_eq!(writer.written, b"hdr:body");
+ let second = write_vectored(&mut writer, &chunks, &mut chunk_idx, &mut offset, 8).unwrap();
+ assert!(matches!(second, Progress::Complete(Value::Count(8))));
+ assert_eq!(writer.flush_calls, 2);
+}

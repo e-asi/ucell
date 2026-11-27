@@ -39,32 +39,32 @@ read_pattern_tail<T>(storage: Heap<List<T>>): List<T> ->
 scan_pattern_prefix<T>(list: List<T>, limit: u64): {List<T>, Vec<T>} ->
     rest = clone(list),
     heads: Vec<T> = vec:new(),
-    while len(heads) < limit begin
+    while len(heads) < limit {
         case rest of
             List::Empty -> return {list, heads};
-            List::Cons(link) -> begin
-                if len(heads) + 1 == limit -> begin
-                    vec:push(heads, link.head);
+            List::Cons(link) -> {
+                if len(heads) + 1 == limit ->
+                    vec:push(heads, link.head),
                     return {list, heads};
-                end end
+                 end
                 next = read_pattern_tail(clone(link.tail));
                 vec:push(heads, link.head);
                 rest = next;
-            end
+            }
         end
-    end,
+    },
     {list, heads}.
 
 skip_pattern_prefix<T>(list: List<T>, count: u64): List<T> ->
     rest = list,
     remaining = count,
-    while remaining > 0 begin
+    while remaining > 0 {
         case rest of
             List::Empty -> return List::Empty;
             List::Cons(link) -> rest = read_pattern_tail(link.tail)
         end
         remaining = remaining - 1;
-    end,
+    },
     rest.
 
 // Private constructor used by list literals, which produce a List<T> directly.

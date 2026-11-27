@@ -583,9 +583,9 @@ impl Parser<'_>{
    else if self.snippet&&!on{BlockTail::Value}
    else{BlockTail::Discard};
   let previous_function=std::mem::replace(&mut self.macros.function,named_source.then(||(name.clone(),params.len())));
-  let previous_spans=std::mem::replace(&mut self.current_spans,Some(FunctionSpans{
+  let previous_spans=self.current_spans.replace(FunctionSpans{
    file:self.macros.file.to_owned(),decl:decl_loc,calls:Vec::new(),statements:Vec::new(),
-  }));
+  });
   let body=if arrow_body{self.expect("->").and_then(|()|self.arrow_body(".",tail))}else{self.block_tail(tail)};
   let finished_spans=std::mem::replace(&mut self.current_spans,previous_spans);
   self.macros.function=previous_function;
@@ -634,9 +634,9 @@ impl Parser<'_>{
   let mut param_ty:Option<Type>=None;
   let mut param_name=String::from("__ucell_clause_arg");
   let previous_function=std::mem::replace(&mut self.macros.function,named_source.then(||(name.clone(),1)));
-  let previous_spans=std::mem::replace(&mut self.current_spans,Some(FunctionSpans{
+  let previous_spans=self.current_spans.replace(FunctionSpans{
    file:self.macros.file.to_owned(),decl:decl_loc,calls:Vec::new(),statements:Vec::new(),
-  }));
+  });
   let res:Result<(),Diagnostic>=(||{
    loop{
     let (pattern,binding,ty)=self.clause_head_pattern()?;
@@ -956,7 +956,7 @@ impl Parser<'_>{
   Ok((list_patterns::CaseArm{pattern,guard,body},control))
  }
  fn branch_body(&mut self,braces:bool)->Result<(Vec<Statement>,bool),Diagnostic>{
-  let control=self.starts_return_statement()||self.at("break")||self.at("continue");
+  let mut control=self.starts_return_statement()||self.at("break")||self.at("continue");
   let body=if braces&&self.at("{")&&!self.starts_tuple_statement()&&!self.starts_pattern_assignment()||self.at("begin"){
    self.block_tail(BlockTail::Value)?
   }else if control{
@@ -964,7 +964,13 @@ impl Parser<'_>{
   }else{
    let mut expressions=Vec::new();
    loop{
-    if self.starts_pattern_assignment(){
+    if self.at("while")||self.at("for"){
+     expressions.push(self.statement()?);
+    }else if self.starts_return_statement()||self.at("break")||self.at("continue"){
+     expressions.push(self.statement()?);
+     control=true;
+     break;
+    }else if self.starts_pattern_assignment(){
      expressions.extend(self.pattern_bindings()?);
     }else{
      expressions.push(Statement::Expr(self.expression(0)?));
@@ -1098,7 +1104,7 @@ impl Parser<'_>{
   }
   if self.eat(";"){
    let count=match self.current().kind{
-    Kind::Integer(n) if n>=0&&n<=32=>{self.advance();n as usize}
+    Kind::Integer(n) if (0..=32).contains(&n)=>{self.advance();n as usize}
     Kind::UnsignedInteger(n) if n<=32=>{self.advance();n as usize}
     Kind::Integer(_)|Kind::UnsignedInteger(_)=>{return self.fail("repeat array length must be between 0 and 32");}
     _=>{return self.fail("expected constant integer repeat count after ';'");}
@@ -1133,15 +1139,47 @@ impl Parser<'_>{
   self.expect("}")?;Ok(Expr::MapLiteral(values))
  }
  fn binary_expression(&mut self)->Result<Expr,Diagnostic>{
-  let mut values=Vec::new();
+  let mut segments:Vec<(Expr,list_patterns::seg_spec::SegSpec,bool)>=Vec::new();
+  let mut has_segmented=false;
   loop{
-   if self.eat(">>"){return Ok(Expr::BinaryLiteral(values));}
+   if self.eat(">>"){
+    if !has_segmented{
+     return Ok(Expr::BinaryLiteral(segments.into_iter().map(|(e,_,_)|e).collect()));
+    }
+    return Ok(self.lower_segmented_binary(segments));
+   }
    if self.eat("||"){
+    if has_segmented{
+     return self.fail("binary comprehension output elements cannot use segment specifiers yet");
+    }
+    let values=segments.into_iter().map(|(e,_,_)|e).collect();
     return Ok(Expr::Comprehension{output:ComprehensionOutput::Binary(values),qualifiers:self.qualifiers(">>")?});
    }
-   values.push(self.expression(0)?);
+   let value=self.binary_segment_value()?;
+   let is_str=matches!(value,Expr::String(_));
+   let (spec,saw_spec)=self.parse_binary_seg_spec(is_str)?;
+   if saw_spec||is_str||!spec.is_plain_u8(){has_segmented=true;}
+   segments.push((value,spec,saw_spec));
    if self.eat(","){continue;}
    if !self.at("||")&&!self.at(">>"){return self.fail("expected comma, || or >> in binary");}
+  }
+ }
+ fn expression_inner_paren(&mut self)->Result<Expr,Diagnostic>{
+  let synthetic=self.synthetic_macro_group();
+  self.advance();
+  if !synthetic&&(self.starts_pattern_assignment()||self.at("while")||self.at("for")){
+   let stmts=self.expr_block_body(")")?;
+   Ok(Self::wrap_expr_block(stmts))
+  }else{
+   let first=self.expression(0)?;
+   if !synthetic&&(self.eat(",")||self.eat(";")){
+    let mut stmts=vec![Statement::Expr(first)];
+    stmts.extend(self.expr_block_body(")")?);
+    Ok(Self::wrap_expr_block(stmts))
+   }else{
+    self.expect(")")?;
+    Ok(if synthetic{first}else{Expr::Group(Box::new(first))})
+   }
   }
  }
  fn expression(&mut self,min_power:u8)->Result<Expr,Diagnostic>{
@@ -1155,9 +1193,39 @@ impl Parser<'_>{
   self.macros.expression_depth-=1;
   result
  }
+ fn wrap_expr_block(body:Vec<Statement>)->Expr{
+  Expr::Case{
+   scrutinee:Box::new(Expr::Boolean(true)),
+   arms:vec![MatchArm{pattern:Pattern::Wildcard,body}],
+  }
+ }
+ fn expr_block_body(&mut self,close:&str)->Result<Vec<Statement>,Diagnostic>{
+  let mut statements=Vec::new();
+  while !self.at(close)&&!self.eof(){
+   if self.at("while")||self.at("for")||self.starts_return_statement()||self.at("break")||self.at("continue"){
+    statements.push(self.statement()?);
+    self.eat(",");
+    self.eat(";");
+   }else if self.starts_pattern_assignment(){
+    statements.extend(self.pattern_bindings()?);
+    if !self.eat(",")&&!self.eat(";")&&!self.at(close){
+     return self.fail(format!("expected ',' or ';' or '{close}'"));
+    }
+   }else{
+    statements.push(Statement::Expr(self.expression(0)?));
+    if !self.eat(",")&&!self.eat(";")&&!self.at(close){
+     return self.fail(format!("expected ',' or ';' or '{close}'"));
+    }
+   }
+  }
+  self.expect(close)?;
+  Ok(statements)
+ }
  fn expression_inner(&mut self,min_power:u8,followed_by_block:bool)->Result<Expr,Diagnostic>{
   let lhs=if self.at("?")||self.at("??"){self.macro_expression()?
   }else if self.at("case"){self.case_expression()?
+  }else if self.eat("begin"){
+   Self::wrap_expr_block(self.expr_block_body("end")?)
   }else if starts_receive_block(&self.tokens[self.pos..]){
    self.receive_expression()?
   }else if self.at("if"){
@@ -1196,10 +1264,7 @@ impl Parser<'_>{
   }else if self.eat("#"){self.map_expression()?
   }else if self.eat("<<"){self.binary_expression()?
   }else if self.at("("){
-   let synthetic=self.synthetic_macro_group();
-   self.advance();
-   let value=self.expression(0)?;self.expect(")")?;
-   if synthetic{value}else{Expr::Group(Box::new(value))}
+   self.expression_inner_paren()?
   }else{
    let token=self.current().clone();self.advance();
    match token.kind{
@@ -1256,9 +1321,9 @@ if !self.eat(","){break;}}
      let next_state=self.code_change&&name=="State"&&specialization.is_none();
      if self.at("{")&&
         (next_state&&matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol("}")))||
+         (!followed_by_block||self.brace_has_expression_suffix())&&
          matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Ident(_)))&&
-         matches!(self.tokens.get(self.pos+2).map(|t|&t.kind),Some(Kind::Symbol(":" | "," | "}")))&&
-         !(followed_by_block&&self.brace_starts_typed_binding())){
+         matches!(self.tokens.get(self.pos+2).map(|t|&t.kind),Some(Kind::Symbol(":" | "," | "}")))){
       self.advance();
       let mut fields=Vec::new();let mut seen=HashSet::new();
       while !self.at("}")&&!self.eof(){
@@ -1291,17 +1356,6 @@ if !self.eat(","){break;}}
    }
   };
   self.expression_tail(lhs,min_power,followed_by_block)
- }
- fn brace_starts_typed_binding(&mut self)->bool{
-  let brace=self.pos;
-  self.pos+=3; // opening brace, binding name and colon
-  self.type_lookahead=Some(Vec::new());
-  let binding=self.ty().is_ok()&&self.at("=");
-  for (index,token) in self.type_lookahead.take().expect("active type lookahead").into_iter().rev(){
-   self.tokens[index]=token;
-  }
-  self.pos=brace;
-  binding&&!self.brace_has_expression_suffix()
  }
  fn brace_has_expression_suffix(&self)->bool{
   // A record in the header can contain an assignment as a field value.
@@ -2268,6 +2322,19 @@ mod tests{
    "main():u64 -> select(first(),second()).",
    "main():u64 -> select(refs,1000).",
    "main():atom -> 'select'.",
+  ]{
+   assert!(parse(source).is_ok(),"rejected {source}");
+  }
+ }
+ #[test]
+ fn expression_blocks_and_if_loops_parse_cleanly(){
+  for source in [
+   "f(xs: Vec<i64>): Vec<i64> -> [(a = o + 1, a + 2) || o <- xs].",
+   "f(xs: Vec<i64>): Vec<i64> -> [begin a = o + 1, a + 2 end || o <- xs].",
+   "f(m: Map<String, i64>): Map<String, i64> -> #{k => (a = v + 1, a * 2) || k := v <- m}.",
+   "f(x: i64): i64 -> g((a = x + 1, a * 2)).",
+   "f(n: i64): i64 -> out = 0, if n > 0 -> while out < n { out += 1; } end, out.",
+   "f(n: i64): i64 -> if n > 0 -> a = n + 1, return a; _ -> 0 end.",
   ]{
    assert!(parse(source).is_ok(),"rejected {source}");
   }

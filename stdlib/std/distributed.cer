@@ -26,10 +26,10 @@ is_connected(target: String): bool ->
     connected = nodes(),
     n = len(connected),
     i: u64 = 0,
-    while i < n begin
+    while i < n {
         if str:eq(clone(connected[i]), clone(target)) -> return true; end
         i += 1;
-    end,
+    },
     false.
 
 /// 获取当前节点的集群连接快照。

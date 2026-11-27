@@ -7,7 +7,7 @@
 | 使用交互式 Shell | [Shell 语法与命令](guide/Shell.md) · [快速开始](../README.md#快速开始) · [可运行示例](../examples/README.md) |
 | 近期演进与规划 | [下一阶段需求规划（M1–M5 落地总览）](下一阶段需求规划.md) · [管道、函数体、匿名函数和状态迁移](language/语法待办.md) |
 | 理解系统实现 | [架构与源码](architecture/README.md) · [基础设施实现](基础设施实现/README.md) |
-| 测试与发布 | [功能和性能验证](../tests/README.md) · [1.0 发布范围](release/1.0范围冻结.md) · [Windows 候选包](release/Windows候选包.md) |
+| 测试与发布 | [功能和性能验证](../tests/README.md) · [发布打包指南（Windows / Linux）](release/发布打包指南.md) · [1.0 发布范围](release/1.0范围冻结.md) · [Windows 候选包](release/Windows候选包.md) |
 | 开发计划与进度 | [开发路线图与验收台账](开发路线图.md) |
 | 查阅历史 | [工程记录](工程记录/README.md) |
 

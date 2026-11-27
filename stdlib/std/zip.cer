@@ -32,11 +32,11 @@ entry_names(archive: Binary): Result<Vec<String>, String> ->
     out: Vec<String> = vec:new(),
     n = len(entries),
     i: u64 = 0,
-    while i < n begin
+    while i < n {
         {entry_name, _, _, _} = clone(entries[i]);
         vec:push(out, entry_name);
         i += 1;
-    end,
+    },
     Ok(out).
 
 /// 判断 ZIP 归档是否包含指定文件名。
@@ -44,11 +44,11 @@ contains(archive: Binary, name: String): Result<bool, String> ->
     entries = std::zip::list_dir(archive)?,
     n = len(entries),
     i: u64 = 0,
-    while i < n begin
+    while i < n {
         {entry_name, _, _, _} = clone(entries[i]);
         if str:eq(entry_name, clone(name)) -> return Ok(true); end
         i += 1;
-    end,
+    },
     Ok(false).
 
 /// 从 ZIP 归档中按文件名提取单个条目内容，不存在返回 `Ok(None)`。
@@ -56,21 +56,21 @@ extract_file(archive: Binary, name: String): Result<Option<Binary>, String> ->
     entries = std::zip::extract(archive)?,
     n = len(entries),
     i: u64 = 0,
-    while i < n begin
+    while i < n {
         entry = clone(entries[i]);
         {entry_name, entry_data} = entry;
         if str:eq(entry_name, clone(name)) -> return Ok(Some(entry_data)); end
         i += 1;
-    end,
+    },
     Ok(None).
 
 /// 从 ZIP 归档中按文件名提取单个条目并按 UTF-8 解码为 `String`。
 extract_text(archive: Binary, name: String): Result<Option<String>, String> ->
     found = extract_file(archive, name)?,
     case found of
-        Some(raw) -> begin
+        Some(raw) -> {
             text = std::text::decode_utf8(raw)?;
             Ok(Some(text))
-        end;
+        };
         None -> Ok(None)
     end.

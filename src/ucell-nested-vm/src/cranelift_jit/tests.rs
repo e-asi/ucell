@@ -621,7 +621,14 @@ fn every_standard_value_primitive_runs_on_cranelift() {
     fn arguments(name: &str, types: &[ucellc_parser::Type]) -> Vec<Value> {
         types.iter().enumerate().map(|(i, ty)| match ty.name.as_str() {
             "u64" if name == "std::http::build_response" => Value::U64(200),
-            "u64" => Value::U64(if name == "std::http::decode_chunked" { 32 } else { 0 }),
+            "u64" => Value::U64(match (name, i) {
+                ("std::http::decode_chunked", _) => 32,
+                ("std::binary::read_i64", 2) => 8,
+                ("std::binary::encode_float", 1) => 64,
+                ("std::binary::read_f64", 2) => 32,
+                ("std::binary::encode_utf8_char", 0) => 65,
+                _ => 0,
+            }),
             "f64" => Value::Float(FloatValue::F64(1.25f64.to_bits())),
             "i64" => Value::I64(-5),
             "bool" => Value::Bool(true),
@@ -644,6 +651,7 @@ fn every_standard_value_primitive_runs_on_cranelift() {
                     b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".as_slice(),
                 "std::http::chunk_size" => b"2",
                 "std::http::decode_chunked" => b"2\r\nok\r\n0\r\n\r\n",
+                "std::binary::read_f64" => b"12345678",
                 _ => b"ok",
             }.to_vec()),
             "Json" => json(match name {
@@ -668,6 +676,8 @@ fn every_standard_value_primitive_runs_on_cranelift() {
                     Value::Atom("ok".into())
                 } else if name == "std::binary::concat_parts" {
                     Value::Bytes(vec![0, 255])
+                } else if name == "std::zip::create" {
+                    Value::Record(vec![Value::Text("a.txt".into()), Value::Bytes(vec![1, 2])])
                 } else {
                     json(r#"{"k":1}"#)
                 };
@@ -2776,4 +2786,41 @@ fn benchmark_static_const_table_and_dynamic_bst_latency_ns() {
     eprintln!(
         "DYNAMIC 1k BST+TailRet (1M calls): compile={dcompile_ms}ms, blocks={dblocks}, key(1)={dns1:.1} ns/op, key(100k)={dns2:.1} ns/op"
     );
+}
+
+#[test]
+fn review_regressions_single_binary_budget_and_byte_range() {
+    // #1: <<42/binary>> must fail typechecking/lowering rather than returning integer 42
+    let bad = ucellc_parser::parse("main(): i64 -> <<42/binary>>.").expect("parse");
+    assert!(
+        nested::lower(&bad).is_err(),
+        "<<42/binary>> must be rejected rather than returning i64"
+    );
+
+    // #7: bare default byte 300 must be rejected even next to an explicit segment,
+    // while explicit 300:8 truncates to 44.
+    let bad_byte = build_program("main(): Binary -> <<300, 0:8>>.");
+    let bad_byte_res = bad_byte.run_with_engine("main", &[], Options::default(), Engine::CraneliftJit);
+    assert!(
+        bad_byte_res.error.is_some(),
+        "<<300, 0:8>> must reject bare out-of-range byte 300"
+    );
+
+    let trunc = build_program("main(): u64 -> b = <<300:8, 0:8>>, b[0].");
+    let trunc_res = trunc.run_with_engine("main", &[], Options::default(), Engine::CraneliftJit);
+    assert_eq!(trunc_res.error, None);
+    assert_eq!(trunc_res.reply, Some(Value::U64(44)));
+
+    // #5: 1-byte slice from a 4 KiB Binary must decode UTF-8 under a 64 KiB memory quota
+    let slice_prog = build_program(r#"
+        decode_one(big: Binary): Result<String, String> ->
+            sub = binary_slice(big, 0, 1),
+            std::text::decode_utf8(sub).
+    "#);
+    let mut opts = Options::default();
+    opts.max_memory_bytes = 64 * 1024;
+    let big = Value::Bytes(vec![b'A'; 4096]);
+    let res = slice_prog.run_with_engine("decode_one", &[big], opts, Engine::CraneliftJit);
+    assert_eq!(res.error, None, "1-byte CowBinary slice should not be charged 4 KiB codec budget");
+    assert_eq!(res.reply, Some(Value::Ok(Box::new(Value::Text("A".into())))));
 }

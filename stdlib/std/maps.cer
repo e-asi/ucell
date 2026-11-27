@@ -60,11 +60,11 @@ from_list<K, V>(pairs: Vec<{K, V}>): Map<K, V> ->
     out: Map<K, V> = map:new(),
     n = len(pairs),
     i: u64 = 0,
-    while i < n begin
+    while i < n {
         {k, v} = clone(pairs[i]);
         map:put(out, k, v);
         i += 1;
-    end,
+    },
     out.
 
 /// 合并两个 Map（`b` 覆盖 `a` 的同名键），对应 Erlang `maps:merge/2`。
@@ -73,11 +73,11 @@ merge<K, V>(a: Map<K, V>, b: Map<K, V>): Map<K, V> ->
     entries = [{k, v} || k := v <- b],
     n = len(entries),
     i: u64 = 0,
-    while i < n begin
+    while i < n {
         {k, v} = clone(entries[i]);
         map:put(out, k, v);
         i += 1;
-    end,
+    },
     out.
 
 /// 仅保留 `ks` 中出现的键，对应 Erlang `maps:with/2`。
@@ -85,14 +85,14 @@ with<K, V>(ks: Vec<K>, m: Map<K, V>): Map<K, V> ->
     out: Map<K, V> = map:new(),
     n = len(ks),
     i: u64 = 0,
-    while i < n begin
+    while i < n {
         k = clone(ks[i]);
         case map:get(m, clone(k)) of
             Some(v) -> map:put(out, k, v);
-            None -> begin end
+            None -> {}
         end
         i += 1;
-    end,
+    },
     out.
 
 /// 排除 `ks` 中出现的键，对应 Erlang `maps:without/2`。
@@ -100,8 +100,8 @@ without<K, V>(ks: Vec<K>, m: Map<K, V>): Map<K, V> ->
     out = clone(m),
     n = len(ks),
     i: u64 = 0,
-    while i < n begin
+    while i < n {
         map:remove(out, clone(ks[i]));
         i += 1;
-    end,
+    },
     out.

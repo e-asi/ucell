@@ -69,7 +69,7 @@ fn canonical_standard_name(name: &str) -> Option<&'static str> {
         "std.set" | "std_set" => "std.set",
         "std.sets" | "std_sets" | "sets" => "std.sets",
         "std.stack" | "std_stack" => "std.stack",
-        "std.string" | "std_string" => "std.string",
+        "std.string" | "std_string" | "string" => "std.string",
         "std.supervisor" | "std_supervisor" => "std.supervisor",
         "std.tcp" | "std_tcp" => "std.tcp",
         "std.term" | "std_term" => "std.term",

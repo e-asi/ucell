@@ -225,11 +225,7 @@ impl<'a> TermParser<'a> {
             let b = self.src[self.pos];
             if b.is_ascii_whitespace() {
                 self.pos += 1;
-            } else if b == b'%' {
-                while self.pos < self.src.len() && self.src[self.pos] != b'\n' {
-                    self.pos += 1;
-                }
-            } else if b == b'/' && self.src.get(self.pos + 1) == Some(&b'/') {
+            } else if b == b'%' || (b == b'/' && self.src.get(self.pos + 1) == Some(&b'/')) {
                 while self.pos < self.src.len() && self.src[self.pos] != b'\n' {
                     self.pos += 1;
                 }

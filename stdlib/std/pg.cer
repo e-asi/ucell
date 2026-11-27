@@ -19,11 +19,11 @@ join<T>(scope: Scope<T>, group: String, member: T): Scope<T> ->
     n = len(members),
     exists = false,
     i: u64 = 0,
-    while i < n begin
-        if members[i] == member -> begin exists = true; end end
+    while i < n {
+        if members[i] == member -> exists = true end
         i += 1;
-    end,
-    if not exists -> begin vec:push(members, member); end end,
+    },
+    if not exists -> vec:push(members, member) end,
     map:put(out.groups, group, members),
     out.
 
@@ -31,19 +31,19 @@ join<T>(scope: Scope<T>, group: String, member: T): Scope<T> ->
 leave<T>(scope: Scope<T>, group: String, member: T): Scope<T> ->
     out = clone(scope),
     case map:get(out.groups, clone(group)) of
-        Some(xs) -> begin
+        Some(xs) -> {
             kept: Vec<T> = vec:new();
             n = len(xs);
             i: u64 = 0;
-            while i < n begin
-                if xs[i] != member -> begin vec:push(kept, clone(xs[i])); end end
+            while i < n {
+                if xs[i] != member -> vec:push(kept, clone(xs[i])) end
                 i += 1;
+            }
+            if len(kept) == 0 -> map:remove(out.groups, group);
+               _ -> map:put(out.groups, group, kept)
             end
-            if len(kept) == 0 -> begin map:remove(out.groups, group); end;
-               _ -> begin map:put(out.groups, group, kept); end
-            end
-        end;
-        None -> begin end
+        };
+        None -> {}
     end,
     out.
 
@@ -67,8 +67,8 @@ has_member<T>(scope: Scope<T>, group: String, member: T): bool ->
     xs = get_members(scope, group),
     n = len(xs),
     i: u64 = 0,
-    while i < n begin
+    while i < n {
         if xs[i] == member -> return true; end
         i += 1;
-    end,
+    },
     false.

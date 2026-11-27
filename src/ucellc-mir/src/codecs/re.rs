@@ -356,7 +356,7 @@ fn find_from(insts: &[Inst], chars: &[(usize, char)], byte_len: usize, from_idx:
         if cur.iter().any(|&s| matches!(insts[s], Inst::Match)) {
             best_end = Some(start_idx);
         }
-        for i in start_idx..n {
+        for (i, &(_, ch)) in chars.iter().enumerate().take(n).skip(start_idx) {
             if cur.is_empty() {
                 break;
             }
@@ -366,7 +366,6 @@ fn find_from(insts: &[Inst], chars: &[(usize, char)], byte_len: usize, from_idx:
                 seen.fill(0);
                 gen = 1;
             }
-            let ch = chars[i].1;
             for &s in &cur {
                 if let Inst::Consume(m, target) = &insts[s] {
                     if m.matches(ch) {

@@ -84,7 +84,7 @@ fn native_update_source(function: &Function, op: &Op, reuse_heap_updates: bool) 
         {
             Some(*left)
         }
-        Op::BinaryPush { source, .. } if reuse_heap_updates => Some(*source),
+        Op::BinaryPush { source, .. } | Op::BinaryConcat { left: source, .. } if reuse_heap_updates => Some(*source),
         Op::MapPut { source, .. } | Op::MapRemove { source, .. } if reuse_heap_updates => Some(*source),
         _ => None,
     }

@@ -203,6 +203,8 @@ recv_small_packet(socket: u64): Result<Option<Binary>, String> ->
 | `std::net::tcp_read_exact_timeout(socket: u64, bytes: u64, timeout_ms: u64) -> Result<Binary, String>` | 与 `std::net::tcp_read_exact` 行为相同，按操作限定等待时间。 |
 | `std::net::tcp_read_exact_or_shutdown_timeout(socket: u64, bytes: u64, timeout_ms: u64) -> Result<Binary, String>` | 与 `std::net::tcp_read_exact_or_shutdown` 行为相同，按操作限定等待时间。 |
 | `std::net::tcp_write_timeout(socket: u64, bytes: Binary, timeout_ms: u64) -> Result<u64, String>` | 与 `std::net::tcp_write` 行为相同，按操作限定等待时间。 |
+| `std::net::tcp_write_vectored(socket: u64, chunks: Vec<Binary>) -> Result<u64, String>` | 通过操作系统向量写（`writev`/`WSASend`）零拷贝发送多个 `Binary` 片段，返回总写入字节数。 |
+| `std::net::tcp_write_vectored_timeout(socket: u64, chunks: Vec<Binary>, timeout_ms: u64) -> Result<u64, String>` | 与 `std::net::tcp_write_vectored` 行为相同，按操作限定等待时间。 |
 | `std::net::tcp_close_timeout(socket: u64, timeout_ms: u64) -> Result<bool, String>` | 与 `std::net::tcp_close` 行为相同，按操作限定等待时间。 |
 | `std::net::tcp_local_addr_timeout(socket: u64, timeout_ms: u64) -> Result<String, String>` | 与 `std::net::tcp_local_addr` 行为相同，按操作限定等待时间。 |
 | `std::net::tcp_peer_addr_timeout(socket: u64, timeout_ms: u64) -> Result<String, String>` | 与 `std::net::tcp_peer_addr` 行为相同，按操作限定等待时间。 |
@@ -434,3 +436,8 @@ cargo test --locked -p ucell-nested-vm --lib tcp_wait_resumes_into_a_cranelift_c
 | `std::binary::split(subject: Binary, pattern: Binary, global: bool) -> Vec<Binary>` | 按字节模式切分一次或全部。 |
 | `std::binary::replace(subject: Binary, pattern: Binary, replacement: Binary, global: bool) -> Result<Binary, String>` | 替换首个或全部匹配的字节模式。 |
 | `std::binary::copy(subject: Binary, count: u64) -> Result<Binary, String>` | 重复拼接二进制数据指定次数。 |
+| `std::binary::read_i64(data: Binary, offset: u64, bits: u64, little: bool) -> i64` | 从指定偏移按 8/16/32/64 位大端或小端读取有符号整数。 |
+| `std::binary::encode_float(value: f64, bits: u64, little: bool) -> Binary` | 将浮点数按 32/64 位大端或小端 IEEE-754 编码为字节串。 |
+| `std::binary::read_f64(data: Binary, offset: u64, bits: u64, little: bool) -> f64` | 从指定偏移按 32/64 位大端或小端 IEEE-754 读取浮点数。 |
+| `std::binary::encode_utf8_char(codepoint: u64) -> Binary` | 将 Unicode 码点编码为 1–4 字节 UTF-8 字节串。 |
+| `std::binary::read_utf8_char(data: Binary, offset: u64) -> Option<{u64, u64}>` | 从指定偏移解码单个 UTF-8 码点，返回 `Some({codepoint, byte_len})`。 |

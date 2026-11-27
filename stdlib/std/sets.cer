@@ -39,10 +39,10 @@ from_list<T>(xs: Vec<T>): Set<T> ->
     entries: Map<T, bool> = map:new(),
     n = len(xs),
     i: u64 = 0,
-    while i < n begin
+    while i < n {
         map:put(entries, clone(xs[i]), true);
         i += 1;
-    end,
+    },
     Set { entries }.
 
 /// 并集，对应 Erlang `sets:union/2`。
@@ -51,10 +51,10 @@ union<T>(a: Set<T>, b: Set<T>): Set<T> ->
     ks = [k || k := _ <- b.entries],
     n = len(ks),
     i: u64 = 0,
-    while i < n begin
+    while i < n {
         map:put(out.entries, clone(ks[i]), true);
         i += 1;
-    end,
+    },
     out.
 
 /// 交集，对应 Erlang `sets:intersection/2`。
@@ -63,11 +63,11 @@ intersection<T>(a: Set<T>, b: Set<T>): Set<T> ->
     ks = [k || k := _ <- a.entries],
     n = len(ks),
     i: u64 = 0,
-    while i < n begin
+    while i < n {
         k = clone(ks[i]);
-        if map:has(b.entries, clone(k)) -> begin map:put(entries, k, true); end end
+        if map:has(b.entries, clone(k)) -> map:put(entries, k, true) end
         i += 1;
-    end,
+    },
     Set { entries }.
 
 /// 差集（`a \ b`），对应 Erlang `sets:subtract/2`。
@@ -76,10 +76,10 @@ subtract<T>(a: Set<T>, b: Set<T>): Set<T> ->
     ks = [k || k := _ <- b.entries],
     n = len(ks),
     i: u64 = 0,
-    while i < n begin
+    while i < n {
         map:remove(out.entries, clone(ks[i]));
         i += 1;
-    end,
+    },
     out.
 
 /// 判断 `a` 是否为 `b` 的子集，对应 Erlang `sets:is_subset/2`。
@@ -87,10 +87,10 @@ is_subset<T>(a: Set<T>, b: Set<T>): bool ->
     ks = [k || k := _ <- a.entries],
     n = len(ks),
     i: u64 = 0,
-    while i < n begin
+    while i < n {
         if not map:has(b.entries, clone(ks[i])) -> return false; end
         i += 1;
-    end,
+    },
     true.
 
 /// 判断两个集合是否不相交，对应 Erlang `sets:is_disjoint/2`。
@@ -98,8 +98,8 @@ is_disjoint<T>(a: Set<T>, b: Set<T>): bool ->
     ks = [k || k := _ <- a.entries],
     n = len(ks),
     i: u64 = 0,
-    while i < n begin
+    while i < n {
         if map:has(b.entries, clone(ks[i])) -> return false; end
         i += 1;
-    end,
+    },
     true.

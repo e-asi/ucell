@@ -1,12 +1,72 @@
-//! Managed `Binary` (`Vec<u8>`) arena runtime helpers for Tier 1 Cranelift JIT.
+//! Managed `Binary` (`CowBinary`: `Arc<Vec<u8>>` + `(start, end)` sub-binary view)
+//! runtime helpers for Tier 1 Cranelift JIT.
 //!
-//! Each `Binary` value in JIT code is a `u64` index into `JitContext::binaries`.
-//! All buffers live inside `JitContext` and are dropped automatically when the
-//! invocation returns, enforcing `MAX_HEAP_BYTES` and `max_memory_bytes`.
+//! - `binary:slice` and `rest/binary` pattern matching are O(1) zero-copy sub-binary views.
+//! - `clone(bin)` is an O(1) `Arc::clone` with zero byte copy.
+//! - `binary:push` / `binary:push_pair` append in-place in amortized O(1) when exclusively owned
+//!   (`Arc::strong_count == 1 && end == data.len()`), and fall back to Copy-On-Write otherwise.
 
+use std::ops::Deref;
+use std::sync::Arc;
 use ucellc_mir::sum_layout::MAX_HEAP_BYTES;
 
 use super::{JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY};
+
+#[derive(Clone, Debug)]
+pub struct CowBinary {
+    pub(super) data: Arc<Vec<u8>>,
+    pub(super) start: usize,
+    pub(super) end: usize,
+}
+
+impl CowBinary {
+    #[inline]
+    pub fn from_vec(bytes: Vec<u8>) -> Self {
+        let end = bytes.len();
+        Self { data: Arc::new(bytes), start: 0, end }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.data[self.start..self.end]
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.end - self.start
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn capacity(&self) -> usize {
+        self.data.capacity()
+    }
+
+    #[inline]
+    pub fn slice_view(&self, start: usize, end: usize) -> Option<Self> {
+        if start > end || end > self.len() {
+            return None;
+        }
+        Some(Self {
+            data: Arc::clone(&self.data),
+            start: self.start + start,
+            end: self.start + end,
+        })
+    }
+
+    #[inline]
+    pub fn to_vec(&self) -> Vec<u8> {
+        self.as_slice().to_vec()
+    }
+}
+
+impl Deref for CowBinary {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
 
 fn check_alloc(ctx: &mut JitContext, extra_bytes: usize) -> bool {
     let next = ctx.heap_bytes.saturating_add(extra_bytes);
@@ -18,13 +78,23 @@ fn check_alloc(ctx: &mut JitContext, extra_bytes: usize) -> bool {
     true
 }
 
-pub(super) fn push_buffer(ctx: &mut JitContext, bytes: Vec<u8>) -> Option<u64> {
-    if !check_alloc(ctx, size_of::<super::vec::VecHeader<u8>>()) { return None; }
+pub(super) fn push_view(ctx: &mut JitContext, view: CowBinary) -> Option<u64> {
+    if !check_alloc(ctx, size_of::<super::vec::VecHeader<u8>>()) {
+        return None;
+    }
     let id = ctx.binaries.len() as u64;
-    ctx.binary_headers.push(super::vec::VecHeader { ptr: bytes.as_ptr(), len: bytes.len() as u64 });
+    let slice = view.as_slice();
+    ctx.binary_headers.push(super::vec::VecHeader {
+        ptr: slice.as_ptr(),
+        len: slice.len() as u64,
+    });
     ctx.binary_headers_ptr = ctx.binary_headers.as_ptr();
-    ctx.binaries.push(bytes);
+    ctx.binaries.push(view);
     Some(id)
+}
+
+pub(super) fn push_buffer(ctx: &mut JitContext, bytes: Vec<u8>) -> Option<u64> {
+    push_view(ctx, CowBinary::from_vec(bytes))
 }
 
 pub(super) extern "C" fn jit_binary_new(ctx: *mut JitContext) -> u64 {
@@ -34,15 +104,12 @@ pub(super) extern "C" fn jit_binary_new(ctx: *mut JitContext) -> u64 {
 
 pub(super) extern "C" fn jit_binary_clone(ctx: *mut JitContext, handle: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let Some(src) = ctx.binaries.get(handle as usize) else {
+    let Some(view) = ctx.binaries.get(handle as usize).cloned() else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
-    let cloned = src.clone();
-    if !check_alloc(ctx, cloned.capacity()) {
-        return 0;
-    }
-    push_buffer(ctx, cloned).unwrap_or(0)
+    // O(1) zero-copy refcounted clone.
+    push_view(ctx, view).unwrap_or(0)
 }
 
 pub(super) extern "C" fn jit_binary_push(
@@ -69,7 +136,7 @@ pub(super) extern "C" fn jit_binary_push(
     };
 
     let idx = handle as usize;
-    let Some(len) = ctx.binaries.get(idx).map(Vec::len) else {
+    let Some(len) = ctx.binaries.get(idx).map(CowBinary::len) else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
@@ -79,18 +146,43 @@ pub(super) extern "C" fn jit_binary_push(
     }
 
     if moved != 0 {
-        let old_cap = ctx.binaries[idx].capacity();
-        ctx.binaries[idx].push(byte);
-        let bytes = &ctx.binaries[idx];
-        ctx.binary_headers[idx] = super::vec::VecHeader { ptr: bytes.as_ptr(), len: bytes.len() as u64 };
-        let new_cap = bytes.capacity();
-        if new_cap > old_cap && !check_alloc(ctx, new_cap - old_cap) {
+        let slot = &mut ctx.binaries[idx];
+        let at_tail = slot.end == slot.data.len();
+        if at_tail {
+            if let Some(vec) = Arc::get_mut(&mut slot.data) {
+                let old_cap = vec.capacity();
+                vec.push(byte);
+                slot.end += 1;
+                let new_cap = vec.capacity();
+                let slice = slot.as_slice();
+                ctx.binary_headers[idx] = super::vec::VecHeader {
+                    ptr: slice.as_ptr(),
+                    len: slice.len() as u64,
+                };
+                if new_cap > old_cap && !check_alloc(ctx, new_cap - old_cap) {
+                    return 0;
+                }
+                return handle;
+            }
+        }
+        // COW fallback when shared with a sub-binary or clone.
+        let mut owned = Vec::with_capacity(len + 1);
+        owned.extend_from_slice(slot.as_slice());
+        owned.push(byte);
+        let cap = owned.capacity();
+        *slot = CowBinary::from_vec(owned);
+        let slice = slot.as_slice();
+        ctx.binary_headers[idx] = super::vec::VecHeader {
+            ptr: slice.as_ptr(),
+            len: slice.len() as u64,
+        };
+        if !check_alloc(ctx, cap) {
             return 0;
         }
         handle
     } else {
         let mut cloned = Vec::with_capacity(len + 1);
-        cloned.extend_from_slice(&ctx.binaries[idx]);
+        cloned.extend_from_slice(ctx.binaries[idx].as_slice());
         cloned.push(byte);
         if !check_alloc(ctx, cloned.capacity()) {
             return 0;
@@ -126,29 +218,45 @@ pub(super) fn pair_follows(
 pub(super) extern "C" fn jit_binary_push_pair(raw: *mut JitContext, handle: u64, a: u64, b: u64) {
     let ctx = unsafe { &mut *raw };
     let idx = handle as usize;
-    let Some(bytes) = ctx.binaries.get_mut(idx) else { ctx.fault = FAULT_INVALID_VALUE; return };
-    let len = bytes.len();
-    if (a | b) <= 255 && len <= MAX_HEAP_BYTES - 2 && bytes.capacity() - len >= 2 {
-        bytes.extend_from_slice(&[a as u8, b as u8]);
-        ctx.binary_headers[idx].len = (len + 2) as u64;
+    let Some(slot) = ctx.binaries.get_mut(idx) else {
+        ctx.fault = FAULT_INVALID_VALUE;
         return;
+    };
+    let len = slot.len();
+    if (a | b) <= 255 && len <= MAX_HEAP_BYTES - 2 && slot.end == slot.data.len() {
+        if let Some(bytes) = Arc::get_mut(&mut slot.data) {
+            if bytes.capacity() - bytes.len() >= 2 {
+                bytes.extend_from_slice(&[a as u8, b as u8]);
+                slot.end += 2;
+                ctx.binary_headers[idx].len = (len + 2) as u64;
+                return;
+            }
+        }
     }
-    // Preserve the exact growth charges and the first failing append.
+    // Preserve the exact growth charges, COW semantics, and first failing append.
     jit_binary_push(raw, handle, a, 0, 1);
-    if unsafe { (*raw).fault } == 0 { jit_binary_push(raw, handle, b, 0, 1); }
+    if unsafe { (*raw).fault } == 0 {
+        jit_binary_push(raw, handle, b, 0, 1);
+    }
 }
 
 pub(super) extern "C" fn jit_binary_concat(
     ctx: *mut JitContext,
     left: u64,
     right: u64,
+    moved: u8,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let (Some(l), Some(r)) = (ctx.binaries.get(left as usize), ctx.binaries.get(right as usize)) else {
+    let l_idx = left as usize;
+    let r_idx = right as usize;
+    let (Some(l_len), Some(r_view)) = (
+        ctx.binaries.get(l_idx).map(CowBinary::len),
+        ctx.binaries.get(r_idx).cloned(),
+    ) else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
-    let Some(total) = l.len().checked_add(r.len()) else {
+    let Some(total) = l_len.checked_add(r_view.len()) else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
@@ -156,9 +264,29 @@ pub(super) extern "C" fn jit_binary_concat(
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     }
+    if moved != 0 && l_idx != r_idx {
+        let slot = &mut ctx.binaries[l_idx];
+        if slot.end == slot.data.len() {
+            if let Some(vec) = Arc::get_mut(&mut slot.data) {
+                let old_cap = vec.capacity();
+                vec.extend_from_slice(r_view.as_slice());
+                slot.end = vec.len();
+                let new_cap = vec.capacity();
+                let slice = slot.as_slice();
+                ctx.binary_headers[l_idx] = super::vec::VecHeader {
+                    ptr: slice.as_ptr(),
+                    len: slice.len() as u64,
+                };
+                if new_cap > old_cap && !check_alloc(ctx, new_cap - old_cap) {
+                    return 0;
+                }
+                return left;
+            }
+        }
+    }
     let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(l);
-    out.extend_from_slice(r);
+    out.extend_from_slice(ctx.binaries[l_idx].as_slice());
+    out.extend_from_slice(r_view.as_slice());
     if !check_alloc(ctx, out.capacity()) {
         return 0;
     }
@@ -168,7 +296,7 @@ pub(super) extern "C" fn jit_binary_concat(
 pub(super) extern "C" fn jit_binary_eq(ctx: *mut JitContext, left: u64, right: u64) -> u8 {
     let ctx = unsafe { &*ctx };
     match (ctx.binaries.get(left as usize), ctx.binaries.get(right as usize)) {
-        (Some(a), Some(b)) => u8::from(a == b),
+        (Some(a), Some(b)) => u8::from(a.as_slice() == b.as_slice()),
         _ => 0,
     }
 }
@@ -193,17 +321,14 @@ pub(super) extern "C" fn jit_binary_slice(
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
-    let Some(sliced) = ctx
+    let Some(view) = ctx
         .binaries
         .get(handle as usize)
-        .and_then(|b| b.get(start..end))
-        .map(<[u8]>::to_vec)
+        .and_then(|b| b.slice_view(start, end))
     else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
-    if !check_alloc(ctx, sliced.capacity()) {
-        return 0;
-    }
-    push_buffer(ctx, sliced).unwrap_or(0)
+    // O(1) zero-copy sub-binary view sharing the underlying Arc<Vec<u8>>.
+    push_view(ctx, view).unwrap_or(0)
 }

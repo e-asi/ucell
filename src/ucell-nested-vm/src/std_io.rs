@@ -220,6 +220,15 @@ fn socket_admission(effect:&Effect,config:&Config)->Result<usize,Fault>{
   (builtins::TCP_ACTIVE,[Value::U64(_),Value::U64(_),Value::U64(_),Value::U64(packet),Value::U64(limit)]) if matches!(packet,0|1|2|4)&&*limit>0&&*limit<=config.max_bytes as u64=>0,
   (builtins::TCP_SET_NODELAY,[Value::U64(_),Value::Bool(_)])=>0,
   (builtins::TCP_WRITE|builtins::TCP_WRITE_FRAME|builtins::TCP_WRITE_LINE,[Value::U64(_),Value::Bytes(bytes)])if bytes.len()<=config.max_bytes=>bytes.len()+4,
+  (builtins::TCP_WRITE_VECTORED,[Value::U64(_),Value::Vector{elements,..}]) if elements.len()<=256=>{
+   let mut total=0usize;
+   for item in elements{
+    let Value::Bytes(bytes)=item else{return Err(invalid("vectored write chunks must be Binary"))};
+    total=total.saturating_add(bytes.len());
+    if total>config.max_bytes{return Err(invalid("vectored write exceeds byte limit"));}
+   }
+   total+4
+  },
   (builtins::TCP_WRITE_FRAME2,[Value::U64(_),Value::Bytes(bytes)])if bytes.len()<=config.max_bytes=>bytes.len()+2,
   _=>return Err(invalid("invalid socket arguments or byte limits")),
  };Ok(bytes+128)
@@ -256,6 +265,15 @@ fn socket_request(effect:&mut Effect)->io::Result<sockets::Request>{
   },
   builtins::TCP_READ_UNTIL|builtins::TCP_UNTIL_SHUTDOWN=>{let Some(Value::Bytes(delimiter))=args.next()else{return Err(input("socket read delimiter missing"))};let Some(Value::U64(limit))=args.next()else{return Err(input("socket read limit missing"))};sockets::Request::ReadUntil(handle,limit as usize,delimiter)},
   builtins::TCP_WRITE=>{let Some(Value::Bytes(bytes))=args.next()else{return Err(input("socket write bytes missing"))};sockets::Request::Write(handle,bytes)},
+  builtins::TCP_WRITE_VECTORED=>{
+   let Some(Value::Vector{elements,..})=args.next()else{return Err(input("socket vectored write chunks missing"))};
+   let mut chunks=Vec::with_capacity(elements.len());
+   for item in elements{
+    let Value::Bytes(bytes)=item else{return Err(input("vectored write chunk must be Binary"))};
+    chunks.push(bytes);
+   }
+   sockets::Request::WriteVectored(handle,chunks)
+  },
   builtins::TCP_WRITE_FRAME|builtins::TCP_WRITE_LINE=>{let Some(Value::Bytes(bytes))=args.next()else{return Err(input("frame write bytes missing"))};if name==builtins::TCP_WRITE_FRAME{sockets::Request::WriteFrame(handle,bytes)}else{sockets::Request::WriteLine(handle,bytes)}},
   builtins::TCP_WRITE_FRAME2=>{
    let Some(Value::Bytes(bytes))=args.next()else{return Err(input("frame write bytes missing"));};

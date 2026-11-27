@@ -260,7 +260,12 @@ pub fn intrinsic_signatures()->HashMap<String,Signature>{
  signatures.insert(STACKTRACE.to_owned(),Signature{parameters:Vec::new(),result:Some(ValueShape::HeapText)});
  signatures.extend(value_intrinsic_signatures());signatures
 }
-pub fn value_intrinsic_signature(name:&str)->Option<Signature>{if crate::heap_codec::is_builtin(name){return crate::heap_codec::signature(name);}if let Some(sig)=crate::const_table::signature(name){return Some(sig);}let(args,result)=ucellc_parser::value_builtins::signature(name)?;Some(Signature{parameters:args.iter().map(ValueShape::parse).collect::<std::result::Result<_,_>>().unwrap(),result:Some(ValueShape::parse(&result).unwrap())})}
+pub fn value_intrinsic_signature(name:&str)->Option<Signature>{
+ if crate::heap_codec::is_builtin(name){return crate::heap_codec::signature(name);}
+ if let Some(sig)=crate::const_table::signature(name){return Some(sig);}
+ let(args,result)=ucellc_parser::value_builtins::signature(name)?;
+ Some(Signature{parameters:args.iter().map(ValueShape::parse).collect::<std::result::Result<_,_>>().unwrap(),result:Some(ValueShape::parse(&result).unwrap())})
+}
 pub fn value_intrinsic_signatures()->HashMap<String,Signature>{ucellc_parser::value_builtins::NAMES.iter().map(|name|((*name).into(),value_intrinsic_signature(name).unwrap())).collect()}
 fn signature_table(program:&Program)->Result<HashMap<String,Signature>>{
  if !program.imports.is_empty(){return fail("nested native program has unresolved imports");}
@@ -385,8 +390,8 @@ impl<'program> Lower<'program>{
   Ok(true)
  }
  fn return_value(&mut self,mut expr:&Expr,kind:&ValueShape)->Result<()>{
-  if !self.tail_headers.is_empty(){
-   if self.tail_jump(expr)?{return Ok(());}
+  if !self.tail_headers.is_empty() && self.tail_jump(expr)? {
+   return Ok(());
   }
   while let Expr::Group(inner)=expr{expr=inner;}
   if let Expr::Case{scrutinee,arms}=expr{
@@ -1541,15 +1546,15 @@ impl<'program> Lower<'program>{
   }
   self.infer(scrutinee)
  }
- fn try_eval_const_expr(&self,expr:&Expr,expected:&ValueShape)->Option<Value>{
+ fn try_eval_const_expr(expr:&Expr,expected:&ValueShape)->Option<Value>{
   match (expr,expected){
-   (Expr::Group(inner),_)=>self.try_eval_const_expr(inner,expected),
+   (Expr::Group(inner),_)=>Self::try_eval_const_expr(inner,expected),
    (Expr::Integer(n),ValueShape::I64)=>Some(Value::I64(*n)),
    (Expr::Integer(n),ValueShape::U64) if *n>=0=>Some(Value::U64(*n as u64)),
    (Expr::Integer(n),ValueShape::Narrow(kind))=>narrow_literal(*kind,i128::from(*n)),
    (Expr::UnsignedInteger(n),ValueShape::U64)=>Some(Value::U64(*n)),
    (Expr::Unary{operator,operand},ValueShape::I64) if operator=="-"=>{
-    let Value::I64(n)=self.try_eval_const_expr(operand,expected)? else{return None;};
+    let Value::I64(n)=Self::try_eval_const_expr(operand,expected)? else{return None;};
     Some(Value::I64(n.checked_neg()?))
    }
    (Expr::Boolean(b),ValueShape::Bool)=>Some(Value::Bool(*b)),
@@ -1560,17 +1565,17 @@ impl<'program> Lower<'program>{
    (Expr::Call{callee,arguments},ValueShape::Option(inner))=>{
     let Expr::Variable(name)=callee.as_ref() else{return None;};
     if name=="Some"&&arguments.len()==1{
-     return Some(Value::Some(Box::new(self.try_eval_const_expr(&arguments[0],inner)?)));
+     return Some(Value::Some(Box::new(Self::try_eval_const_expr(&arguments[0],inner)?)));
     }
     None
    }
    (Expr::Call{callee,arguments},ValueShape::Result(ok,err))=>{
     let Expr::Variable(name)=callee.as_ref() else{return None;};
     if name=="Ok"&&arguments.len()==1{
-     return Some(Value::Ok(Box::new(self.try_eval_const_expr(&arguments[0],ok)?)));
+     return Some(Value::Ok(Box::new(Self::try_eval_const_expr(&arguments[0],ok)?)));
     }
     if name=="Err"&&arguments.len()==1{
-     return Some(Value::Err(Box::new(self.try_eval_const_expr(&arguments[0],err)?)));
+     return Some(Value::Err(Box::new(Self::try_eval_const_expr(&arguments[0],err)?)));
     }
     None
    }
@@ -1578,7 +1583,7 @@ impl<'program> Lower<'program>{
     let mut vals=Vec::with_capacity(sfields.len());
     for (fname,fshape) in sfields{
      let (_,fexpr)=fields.iter().find(|(n,_)|n==fname)?;
-     vals.push(self.try_eval_const_expr(fexpr,fshape)?);
+     vals.push(Self::try_eval_const_expr(fexpr,fshape)?);
     }
     Some(Value::Record(vals))
    }
@@ -1592,16 +1597,16 @@ impl<'program> Lower<'program>{
     let short=vname.strip_prefix(&format!("{ename}::")).unwrap_or(vname);
     let (tag,(_,payload))=variants.iter().enumerate().find(|(_, (n,_))|n==short)?;
     let pshape=payload.as_ref()?;
-    Some(Value::Variant{tag:tag as u8,payload:Some(Box::new(self.try_eval_const_expr(&arguments[0],pshape)?))})
+    Some(Value::Variant{tag:tag as u8,payload:Some(Box::new(Self::try_eval_const_expr(&arguments[0],pshape)?))})
    }
    _=>None,
   }
  }
- fn try_eval_const_arm(&self,body:&[Statement],expected:&ValueShape)->Option<(Value,bool)>{
+ fn try_eval_const_arm(body:&[Statement],expected:&ValueShape)->Option<(Value,bool)>{
   let [stmt]=body else{return None;};
   match stmt{
-   Statement::Return(Some(expr))=>Some((self.try_eval_const_expr(expr,expected)?,true)),
-   Statement::Expr(expr)=>Some((self.try_eval_const_expr(expr,expected)?,false)),
+   Statement::Return(Some(expr))=>Some((Self::try_eval_const_expr(expr,expected)?,true)),
+   Statement::Expr(expr)=>Some((Self::try_eval_const_expr(expr,expected)?,false)),
    _=>None,
   }
  }
@@ -1763,7 +1768,7 @@ impl<'program> Lower<'program>{
    let mut atom_entries=Vec::new();
    let mut default_val=None;
    for arm in arms{
-    let Some((val,is_ret))=self.try_eval_const_arm(&arm.body,&expected) else{
+    let Some((val,is_ret))=Self::try_eval_const_arm(&arm.body,&expected) else{
      all_const=false;break;
     };
     any_return|=is_ret;
@@ -1786,7 +1791,7 @@ impl<'program> Lower<'program>{
     let callee=crate::const_table::register(table);
     let dest=self.reg(expected);
     self.op(Op::Call{dest,name:callee,args:vec![source]});
-    if all_return||(result.is_some()&&self.signature.result.as_ref()==result&&self.blocks[self.current.0].exit.is_none()&&!any_return&&false){
+    if all_return {
      self.ret(Some(dest))?;
      return Ok(None);
     }

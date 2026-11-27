@@ -88,7 +88,7 @@ pub(super) extern "C" fn jit_codec(ctx: *mut JitContext, id: u32, handle: u64) -
         ValueShape::Binary => ctx
             .binaries
             .get(handle as usize)
-            .map(|b| (b.len(), b.capacity())),
+            .map(|b| (b.len(), b.len())),
         ValueShape::Text | ValueShape::HeapText => {
             text::resolve_string(ctx, handle).map(|s| (s.len(), s.capacity()))
         }
@@ -169,7 +169,7 @@ pub(super) fn measure(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Op
     match shape {
         ValueShape::Binary => {
             let buffer = ctx.binaries.get(slot as usize)?;
-            add(buffer.capacity(), buffer.len() as u64);
+            add(buffer.len(), buffer.len() as u64);
         }
         ValueShape::Text | ValueShape::HeapText => {
             let buffer = text::resolve_string(ctx, slot)?;

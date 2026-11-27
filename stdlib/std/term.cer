@@ -337,7 +337,7 @@ flatten_container(term: Term, depth: u64, written: u64): Result<Vec<WireToken>, 
     case term of
         Term::List(items) -> flatten_sequence(8, items, depth, written);
         Term::Tuple(items) -> flatten_sequence(9, items, depth, written);
-        Term::Map(entries) -> begin
+        Term::Map(entries) -> {
             if not children_fit(depth, written, len(entries), 2) -> return Err("Term container exceeds depth or node limit"); end;
             tokens: Vec<WireToken> = vec:new();
             vec:push(tokens, token(10, len(entries)));
@@ -350,14 +350,14 @@ flatten_container(term: Term, depth: u64, written: u64): Result<Vec<WireToken>, 
                 item: Term = heap_unbox(boxed)?;
                 case split_term(item) of
                     WireNode::Scalar(t) -> vec:push(tokens, t);
-                    WireNode::Container(container) -> begin
+                    WireNode::Container(container) -> {
                         sub = flatten_container(container, depth + 1, used)?;
                         vec_extend(tokens, sub);
-                    end
+                    }
                 end;
             }
             Ok(tokens)
-        end;
+        };
         _ -> Err("expected Term container")
     end.
 
@@ -365,29 +365,29 @@ flatten_sequence(kind: u64, items: Vec<Heap<Term>>, depth: u64, written: u64): R
     if not children_fit(depth, written, len(items), 1) -> return Err("Term container exceeds depth or node limit"); end,
     tokens: Vec<WireToken> = vec:new(),
     vec:push(tokens, token(kind, len(items))),
-    for child in items begin
+    for child in items {
         used = written + len(tokens);
         if used >= 4096 -> return Err("Term exceeds 4096 nodes"); end;
         item: Term = heap_unbox(child)?;
         case split_term(item) of
             WireNode::Scalar(t) -> vec:push(tokens, t);
-            WireNode::Container(container) -> begin
+            WireNode::Container(container) -> {
                 sub = flatten_container(container, depth + 1, used)?;
                 vec_extend(tokens, sub);
-            end
+            }
         end;
-    end,
+    },
     Ok(tokens).
 
 /// 将纯数据 Term 编码成 UCT v1，最多 512 KiB、4096 个节点和 32 层子节点。
 term_to_binary(value: Term): Result<Binary, String> ->
     case split_term(value) of
         WireNode::Container(container) -> std::term::encode_tokens(flatten_container(container, 0, 0)?);
-        WireNode::Scalar(t) -> begin
+        WireNode::Scalar(t) -> {
             tokens: Vec<WireToken> = vec:new();
             vec:push(tokens, t);
             std::term::encode_tokens(tokens)
-        end
+        }
     end.
 
 /// 解码 UCT v1。默认允许 nil、true、false、ok、error 和 undefined 六个 atom。
@@ -400,10 +400,10 @@ binary_to_term_with_atoms(bytes: Binary, allowed: Vec<atom>): Result<Term, Strin
     tokens = std::term::decode_tokens(bytes, allowed)?,
     stack: Vec<Term> = vec:new(),
     left_tokens = len(tokens),
-    while left_tokens > 0 begin
+    while left_tokens > 0 {
         left_tokens = left_tokens - 1;
         case clone(tokens[left_tokens]) of
-            Err(Ok(t)) -> begin
+            Err(Ok(t)) -> {
                 {kind, i8v, u8v, i16v, u16v, i32v, u32v} = t;
                 if kind == 11 -> vec:push(stack, Term::I8(i8v));
                    kind == 12 -> vec:push(stack, Term::U8(u8v));
@@ -413,8 +413,8 @@ binary_to_term_with_atoms(bytes: Binary, allowed: Vec<atom>): Result<Term, Strin
                    kind == 16 -> vec:push(stack, Term::U32(u32v));
                    _ -> return Err("invalid numeric Term token");
                 end
-            end;
-            Err(Err(t)) -> begin
+            };
+            Err(Err(t)) -> {
                 {kind, i128v, u128v, f32v, charv} = t;
                 if kind == 17 -> vec:push(stack, Term::I128(i128v));
                    kind == 18 -> vec:push(stack, Term::U128(u128v));
@@ -422,8 +422,8 @@ binary_to_term_with_atoms(bytes: Binary, allowed: Vec<atom>): Result<Term, Strin
                    kind == 20 -> vec:push(stack, Term::Char(charv));
                    _ -> return Err("invalid numeric Term token");
                 end
-            end;
-            Ok(t) -> begin
+            };
+            Ok(t) -> {
                 {kind, n, signed, number, symbol, text, binary} = t;
                 if kind == 0 -> vec:push(stack, Term::Nil);
                    kind == 1 -> vec:push(stack, Term::Bool(n == 1));
@@ -438,13 +438,13 @@ binary_to_term_with_atoms(bytes: Binary, allowed: Vec<atom>): Result<Term, Strin
                        cursor = len(stack);
                        if n > cursor -> return Err("missing Term child"); end;
                        left = n;
-                       while left > 0 begin
+                       while left > 0 {
                            cursor = cursor - 1;
                            left = left - 1;
                            v = clone(stack[cursor]);
                            child: Heap<Term> = heap_new(v)?;
                            vec:push(items, child);
-                       end
+                       }
                        vec_truncate(stack, cursor);
                        if kind == 8 -> vec:push(stack, Term::List(items));
                           _ -> vec:push(stack, Term::Tuple(items))
@@ -455,22 +455,22 @@ binary_to_term_with_atoms(bytes: Binary, allowed: Vec<atom>): Result<Term, Strin
                        cursor = len(stack);
                        if n > cursor / 2 -> return Err("missing Term Map value"); end;
                        left = n;
-                       while left > 0 begin
+                       while left > 0 {
                            cursor = cursor - 2;
                            left = left - 1;
                            case clone(stack[cursor + 1]) of
-                               Term::Atom(key) -> begin
+                               Term::Atom(key) -> {
                                    child: Heap<Term> = heap_new(clone(stack[cursor]))?;
                                    map:put(entries, key, child);
-                               end;
+                               };
                                _ -> return Err("missing Term Map key");
                            end
-                       end
+                       }
                        vec_truncate(stack, cursor);
                        vec:push(stack, Term::Map(entries));
                    end
                 end
-            end
+            }
         end
-    end,
+    },
     case vec:pop(stack) of Some(v) -> Ok(v); None -> Err("missing Term root") end.

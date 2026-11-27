@@ -102,6 +102,11 @@ value_builtins! {
  BinarySplit => "std::binary::split",
  BinaryReplace => "std::binary::replace",
  BinaryCopy => "std::binary::copy",
+ BinaryReadI64 => "std::binary::read_i64",
+ BinaryEncodeFloat => "std::binary::encode_float",
+ BinaryReadF64 => "std::binary::read_f64",
+ BinaryEncodeUtf8Char => "std::binary::encode_utf8_char",
+ BinaryReadUtf8Char => "std::binary::read_utf8_char",
 }
 pub fn ty(name:&str)->Type{Type{name:name.into(),arguments:vec![]}}
 fn container(name:&str,arguments:Vec<Type>)->Type{Type{name:name.into(),arguments}}
@@ -221,6 +226,14 @@ impl ValueBuiltin{
    result(ty("Binary")),
   ),
   Self::BinaryCopy => (vec![ty("Binary"), ty("u64")], result(ty("Binary"))),
+  Self::BinaryReadI64 => (vec![ty("Binary"), ty("u64"), ty("u64"), ty("bool")], ty("i64")),
+  Self::BinaryEncodeFloat => (vec![ty("f64"), ty("u64"), ty("bool")], ty("Binary")),
+  Self::BinaryReadF64 => (vec![ty("Binary"), ty("u64"), ty("u64"), ty("bool")], ty("f64")),
+  Self::BinaryEncodeUtf8Char => (vec![ty("u64")], ty("Binary")),
+  Self::BinaryReadUtf8Char => (
+   vec![ty("Binary"), ty("u64")],
+   container("Option", vec![container(super::TUPLE_TYPE, vec![ty("u64"), ty("u64")])]),
+  ),
  };
  (input,output)
  }

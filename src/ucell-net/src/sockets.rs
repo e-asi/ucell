@@ -47,6 +47,8 @@ pub enum Request {
     ReadUntil(u64, usize, Vec<u8>),
     /// Write all supplied bytes.
     Write(u64, Vec<u8>),
+    /// Write multiple byte chunks via OS vectored I/O (`writev` / `WSASend`) without flattening.
+    WriteVectored(u64, Vec<Vec<u8>>),
     /// Write a payload preceded by its big-endian four-byte length.
     WriteFrame(u64, Vec<u8>),
     /// Write up to 65535 payload bytes preceded by their big-endian two-byte length.
@@ -92,7 +94,7 @@ pub struct Completion {
     pub result: io::Result<Value>,
 }
 enum Mode{Raw,Exact,Frame{header:[u8;4],width:usize,used:usize,length:Option<usize>},Line,Until(Vec<u8>)}
-enum Work{Connect,Accept,Read{limit:usize,mode:Mode,bytes:Vec<u8>},Write{bytes:Vec<u8>,offset:usize,reported:usize}}
+enum Work{Connect,Accept,Read{limit:usize,mode:Mode,bytes:Vec<u8>},Write{bytes:Vec<u8>,offset:usize,reported:usize},WriteVectored{chunks:Vec<Vec<u8>>,chunk_idx:usize,offset:usize,reported:usize}}
 struct Pending{id:u64,deadline:Option<Instant>,work:Work}
 enum Progress{Complete(Value),Blocked,More}
 enum Socket{Listener(TcpListener),Stream(TcpStream),Tls(Box<TlsStream<TcpStream>>)}
@@ -240,13 +242,21 @@ impl Reactor{
        else if line_write{if bytes.contains(&b'\n'){return Err(invalid("line payload contains LF"));}let mut framed=bytes;framed.push(b'\n');framed}
        else{bytes};
       (handle,Work::Write{bytes,offset:0,reported})
+     },
+     Request::WriteVectored(handle,chunks)=>{
+      let mut total=0usize;
+      for c in &chunks{
+       total=total.checked_add(c.len()).ok_or_else(||invalid("vectored write overflows"))?;
+       if total>MAX_BYTES{return Err(invalid("write exceeds 512KiB"));}
+      }
+      (handle,Work::WriteVectored{chunks,chunk_idx:0,offset:0,reported:total})
      },_=>unreachable!(),
     };
     let resource=self.resources.get_mut(&handle).ok_or_else(||invalid("unknown or stale socket handle"))?;
     let pending=Pending{id,deadline,work};
     match(&resource.socket,&pending.work){
      (Socket::Listener(_),Work::Accept)=>resource.accepts.push_back(pending),
-     (Socket::Stream(_)|Socket::Tls(_),Work::Connect|Work::Write{..})if resource.write.is_none()=>resource.write=Some(pending),
+     (Socket::Stream(_)|Socket::Tls(_),Work::Connect|Work::Write{..}|Work::WriteVectored{..})if resource.write.is_none()=>resource.write=Some(pending),
      (Socket::Stream(_)|Socket::Tls(_),Work::Read{..})if resource.read.is_none()&&!resource.write.as_ref().is_some_and(|pending|matches!(pending.work,Work::Connect))=>resource.read=Some(pending),
      _=>return Err(invalid("wrong socket kind or operation direction already busy")),
     }
@@ -265,7 +275,7 @@ impl Reactor{
  pub fn pause_read(&mut self,id:u64)->bool {
   let Some(&handle)=self.ids.get(&id) else{return false};
   let Some(resource)=self.resources.get_mut(&handle) else{return false};
-  if !resource.read.as_ref().is_some_and(|p|p.id==id){return false;}
+  if resource.read.as_ref().is_none_or(|p| p.id != id) { return false; }
   let pending=resource.read.take().unwrap();
   let Work::Read{mode,bytes,..}=pending.work else{unreachable!()};
   for byte in bytes.into_iter().rev(){resource.buffer.push_front(byte);}
@@ -418,7 +428,7 @@ fn service_io<I:Read+Write>(reactor:&mut Reactor,_handle:u64,write_slot:&mut Opt
  let mut again=false;let mut fatal=false;
  // Connect is driven by the caller's own readiness check, never by the
  // read/write pump; taking it here would fail with "unsupported write work".
- if write_slot.as_ref().is_some_and(|pending|matches!(pending.work,Work::Write{..})){
+ if write_slot.as_ref().is_some_and(|pending|matches!(pending.work,Work::Write{..}|Work::WriteVectored{..})){
   let mut pending=write_slot.take().unwrap();
   let progress=if pending.deadline.is_some_and(|at|at<=Instant::now()){Err(io::Error::new(io::ErrorKind::TimedOut,"socket deadline elapsed"))}else{match &mut pending.work{
    Work::Write{bytes,offset,reported}=>if *offset==bytes.len(){
@@ -426,6 +436,9 @@ fn service_io<I:Read+Write>(reactor:&mut Reactor,_handle:u64,write_slot:&mut Opt
     // blocked flush must stay pending instead of being reported as delivered.
     match io.flush(){Ok(())=>Ok(Progress::Complete(Value::Count(*reported as u64))),Err(error)if matches!(error.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::Interrupted)=>Ok(Progress::Blocked),Err(error)=>Err(error)}
    }else{write(io,bytes,offset,*reported)},
+   Work::WriteVectored{chunks,chunk_idx,offset,reported}=>if *chunk_idx>=chunks.len(){
+    match io.flush(){Ok(())=>Ok(Progress::Complete(Value::Count(*reported as u64))),Err(error)if matches!(error.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::Interrupted)=>Ok(Progress::Blocked),Err(error)=>Err(error)}
+   }else{write_vectored(io,chunks,chunk_idx,offset,*reported)},
    _=>Err(invalid("unsupported write work on this socket")),
   }};
   match progress{
@@ -448,6 +461,47 @@ fn write<W:Write>(stream:&mut W,bytes:&[u8],offset:&mut usize,reported:usize)->i
   if *offset-start>=TURN_BYTES{return Ok(Progress::More);}
   let end=bytes.len().min(start+TURN_BYTES);
   match stream.write(&bytes[*offset..end]){Ok(0)=>return Err(io::Error::new(io::ErrorKind::WriteZero,"socket write returned zero")),Ok(count)=>*offset+=count,Err(error)if matches!(error.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::NotConnected)=>return Ok(Progress::Blocked),Err(error)if error.kind()==io::ErrorKind::Interrupted=>{},Err(error)=>return Err(error)}
+ }Ok(Progress::More)
+}
+fn write_vectored<W:Write>(stream:&mut W,chunks:&[Vec<u8>],chunk_idx:&mut usize,offset:&mut usize,reported:usize)->io::Result<Progress>{
+ let mut written_this_turn=0usize;
+ for _ in 0..TURN_CALLS{
+  while *chunk_idx<chunks.len()&&*offset>=chunks[*chunk_idx].len(){
+   *chunk_idx+=1;*offset=0;
+  }
+  if *chunk_idx>=chunks.len(){
+   return match stream.flush(){
+    Ok(())=>Ok(Progress::Complete(Value::Count(reported as u64))),
+    Err(error) if matches!(error.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::Interrupted)=>Ok(Progress::Blocked),
+    Err(error)=>Err(error),
+   };
+  }
+  if written_this_turn>=TURN_BYTES{return Ok(Progress::More);}
+  let mut slices:Vec<io::IoSlice<'_>>=Vec::with_capacity((chunks.len()-*chunk_idx).min(64));
+  let mut budget=TURN_BYTES-written_this_turn;
+  for (i,chunk) in chunks[*chunk_idx..].iter().enumerate().take(64){
+   let start=if i==0{*offset}else{0};
+   if start>=chunk.len(){continue;}
+   let take=(chunk.len()-start).min(budget);
+   if take==0{break;}
+   slices.push(io::IoSlice::new(&chunk[start..start+take]));
+   budget-=take;
+   if budget==0{break;}
+  }
+  match stream.write_vectored(&slices){
+   Ok(0)=>return Err(io::Error::new(io::ErrorKind::WriteZero,"socket write returned zero")),
+   Ok(mut count)=>{
+    written_this_turn+=count;
+    while count>0&&*chunk_idx<chunks.len(){
+     let rem=chunks[*chunk_idx].len()-*offset;
+     if count>=rem{count-=rem;*chunk_idx+=1;*offset=0;}
+     else{*offset+=count;count=0;}
+    }
+   },
+   Err(error)if matches!(error.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::NotConnected)=>return Ok(Progress::Blocked),
+   Err(error)if error.kind()==io::ErrorKind::Interrupted=>{},
+   Err(error)=>return Err(error),
+  }
  }Ok(Progress::More)
 }
 fn read<R:Read>(stream:&mut R,buffer:&mut VecDeque<u8>,limit:usize,mode:&mut Mode,bytes:&mut Vec<u8>)->io::Result<Progress>{

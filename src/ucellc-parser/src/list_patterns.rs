@@ -1,6 +1,7 @@
 use super::*;
 use std::collections::HashMap;
 mod bytes;
+pub(crate) mod seg_spec;
 use bytes::{BinaryCoverage, BinaryPattern};
 
 pub const PREFIX: &str = "__ucell_list_pattern";
@@ -149,6 +150,7 @@ enum ElementTest<'a> {
     String(&'a str),
     Char(char),
     Binary { bytes: Vec<Option<u8>>, exact: bool },
+    BinarySegmented(&'a str),
     List { length: usize, exact: bool, tests: Vec<(usize, ElementTest<'a>)> },
     Record(&'a str, Vec<(&'a str, Option<ElementTest<'a>>)>),
     Map(Vec<(String, Option<ElementTest<'a>>)>),
@@ -496,13 +498,23 @@ impl Parser<'_> {
         if !matches!(tokens.first().map(|token| &token.kind), Some(Kind::Symbol("{" | "[" | "(" | "<<"))) {
             return assignment(0);
         }
-        let mut depth = 0usize;
+        let mut stack: Vec<&str> = Vec::new();
         for (index, token) in tokens.iter().enumerate() {
             match token.kind {
-                Kind::Symbol("{" | "(" | "[" | "<<") => depth += 1,
-                Kind::Symbol("}" | ")" | "]" | ">>") => {
-                    depth -= 1;
-                    if depth == 0 { return assignment(index + 1); }
+                Kind::Symbol(";") => return false,
+                Kind::Symbol(open @ ("{" | "(" | "[" | "<<")) => stack.push(open),
+                Kind::Symbol(close @ ("}" | ")" | "]" | ">>")) => {
+                    let expected = match close {
+                        "}" => "{",
+                        ")" => "(",
+                        "]" => "[",
+                        ">>" => "<<",
+                        _ => unreachable!(),
+                    };
+                    if stack.last().copied() == Some(expected) {
+                        stack.pop();
+                        if stack.is_empty() { return assignment(index + 1); }
+                    }
                 }
                 _ => {}
             }
@@ -1294,12 +1306,14 @@ mod tests {
     fn parses_binary_segments_and_rejects_invalid_tail_positions() {
         for source in [
             r#"fn main(){ <<1, "λ", byte, rest/binary>> = value; }"#,
+            r#"fn main(){ <<len:16/big, body:len/binary, rest/bytes>> = value; }"#,
+            r#"fn main(){ <<x:32/little-signed, f:64/float-big, cp/utf8>> = value; }"#,
             r#"fn main(){ {"ready", c'λ', <<>>} = value; }"#,
             "fn main(){ case value of <<>> -> 0; <<_, _/binary>> -> 1 end }",
         ] {
             assert!(parse(source).is_ok(), "{source}");
         }
-        for pattern in ["<<-1>>", "<<256>>", "<<true>>", "<<0/binary>>", "<<tail/bytes>>",
+        for pattern in ["<<-1>>", "<<256>>", "<<true>>", "<<0/binary>>",
             "<<tail/binary, x>>", "<<_, tail/binary, _/binary>>", "<<c'x'>>"] {
             let source = format!("fn main(){{ {pattern} = value; }}");
             assert!(parse(&source).is_err(), "accepted {source}");

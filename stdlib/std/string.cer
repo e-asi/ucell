@@ -33,10 +33,10 @@ slice(s: String, start: u64, stop: u64): String -> str:slice(s, start, stop).
 repeat(s: String, count: u64): String ->
     out = "",
     i: u64 = 0,
-    while i < count begin
+    while i < count {
         out = str:concat(out, clone(s));
         i += 1;
-    end,
+    },
     out.
 
 /// 使用分隔符 `sep` 连接字符串向量中的所有元素。
@@ -44,18 +44,24 @@ join(parts: Vec<String>, sep: String): String ->
     n = len(parts),
     out = "",
     i: u64 = 0,
-    while i < n begin
+    while i < n {
         out = if i > 0 -> str:concat(out, clone(sep)); _ -> out end;
         out = str:concat(out, clone(parts[i]));
         i += 1;
-    end,
+    },
     out.
 
 /// 将字符串编码为 UTF-8 `Binary` 字节串。
 to_bytes(s: String): Binary -> std::text::encode_utf8(s).
 
+/// `to_bytes/1` 的别名，将字符串转为 UTF-8 `Binary`（便于配合二进制推导使用）。
+to_binary(s: String): Binary -> std::text::encode_utf8(s).
+
 /// 将 UTF-8 `Binary` 字节串解码为 `String`。
 from_bytes(bytes: Binary): Result<String, String> -> std::text::decode_utf8(bytes).
+
+/// `from_bytes/1` 的别名，将 UTF-8 `Binary` 解码为 `String`。
+from_binary(bytes: Binary): Result<String, String> -> std::text::decode_utf8(bytes).
 
 /// 去掉两端的 Unicode 空白。
 trim(text: String): String -> std::text::trim(text).

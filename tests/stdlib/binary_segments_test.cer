@@ -1,0 +1,182 @@
+//! Erlang 风格字节对齐二进制段语法（构造 + 匹配）、粘包拆包协议、CowBinary 零拷贝切片与 string:to_binary 全面 JIT 测试。
+
+test_binary_int_8_16_32_endianness(): bool ->
+    neg8: i64 = -1,
+    min8: i64 = -128,
+    neg16: i64 = -42,
+    neg32: i64 = -100000,
+    pkt = <<0x1234:16/big, 0x5678:16/little, neg8:8/signed, min8:8/signed, neg16:16/big-signed, neg32:4/little-signed-unit:8>>,
+    pkt_len = len(pkt),
+    <<u16_be:16/big, u16_le:16/little, s8_a:8/signed, s8_b:8/signed, s16_be:16/big-signed, s32_le:4/little-signed-unit:8>> = pkt,
+    pkt_len == 12
+        andalso u16_be == 0x1234 andalso u16_le == 0x5678
+        andalso s8_a == -1 andalso s8_b == -128
+        andalso s16_be == -42 andalso s32_le == -100000.
+
+test_binary_int_64_native_trunc_and_expr(): bool ->
+    big64: u64 = 0x0102030405060708,
+    a: u64 = 10,
+    b: u64 = 20,
+    pkt = <<0x1234:8, big64:64/big, big64:64/little, (a + b):16/native, (a * 3):32/big>>,
+    pkt_len = len(pkt),
+    <<trunc8, u64_be:64/big, u64_le:64/little, nat16:16/native, expr32:32/big>> = pkt,
+    pkt_len == 23
+        andalso trunc8 == 0x34
+        andalso u64_be == 0x0102030405060708
+        andalso u64_le == 0x0102030405060708
+        andalso nat16 == 30 andalso expr32 == 30.
+
+test_binary_float_segments(): bool ->
+    f32_be_in = 1.5,
+    f32_le_in = -0.25,
+    f64_be_in = 0.0,
+    f64_le_in = -1234.5,
+    pkt = <<f32_be_in:32/float-big, f32_le_in:32/float-little, f64_be_in:64/float-big, f64_le_in:64/float-little>>,
+    <<f32_be:32/float-big, f32_le:32/float-little, f64_be:64/float-big, f64_le:64/float-little>> = pkt,
+    f32_be == 1.5 andalso f32_le == -0.25 andalso f64_be == 0.0 andalso f64_le == -1234.5.
+
+test_binary_utf8_and_string_segments(): bool ->
+    // 1/2/3/4 字节 UTF-8 码点：'A'(65), 'λ'(955), '中'(20013), '🚀'(128640)
+    cp1: u64 = 65,
+    cp2: u64 = 955,
+    cp3: u64 = 20013,
+    cp4: u64 = 128640,
+    pkt = <<"hi世界"/utf8, cp1/utf8, cp2/utf8, cp3/utf8, cp4/utf8>>,
+    <<"hi世界"/utf8, o1/utf8, o2/utf8, o3/utf8, o4/utf8>> = pkt,
+    // 非法 UTF-8 字节应匹配失败并回退到 _ 分支
+    bad_utf8 = <<0xFF, 0xFE>>,
+    bad_rejected = case bad_utf8 of
+        <<_/utf8, _/binary>> -> false;
+        _ -> true
+    end,
+    // string:to_binary + 二进制推导 + string:from_binary
+    raw = string:to_binary("abc"),
+    upper_bin = <<(b - 32) || <<b>> <= raw>>,
+    upper_str = case string:from_binary(upper_bin) of Ok(s) -> s; Err(_) -> "" end,
+    o1 == 65 andalso o2 == 955 andalso o3 == 20013 andalso o4 == 128640
+        andalso bad_rejected andalso str:eq(upper_str, "ABC").
+
+pack_game_frame(cmd: u64, msg: String): Binary ->
+    body = string:to_binary(msg),
+    n = len(body),
+    <<0xBEEF:16/big, cmd:8, n:16/big, body/binary>>.
+
+test_binary_varlen_sticky_packet_stream(): bool ->
+    // 模拟 TCP 粘包：把 3 个变长包连续拼在一个流缓冲区里，循环零拷贝拆完
+    p1 = pack_game_frame(1, "login"),
+    p2 = pack_game_frame(2, "move:10,20"),
+    p3 = pack_game_frame(3, ""),
+    stream = <<p1/binary, p2/binary, p3/binary>>,
+    cmds: Vec<u64> = vec:new(),
+    lens: Vec<u64> = vec:new(),
+    cur = stream,
+    done = false,
+    while not done {
+        case clone(cur) of
+            <<0xBEEF:16/big, cmd, n:16/big, body:n/binary, rest/binary>> -> {
+                vec:push(cmds, cmd);
+                vec:push(lens, len(body));
+                cur = rest;
+            };
+            <<>> -> done = true;
+            _ -> return false;
+        end
+    },
+    // 半包/截断包（声明长度 10 但实际只有 3 字节）必须安全落入 _ 分支
+    truncated = <<0xBEEF:16/big, 9:8, 10:16/big, "abc"/utf8>>,
+    trunc_safe = case truncated of
+        <<0xBEEF:16/big, _, n:16/big, _:n/binary, _/binary>> -> false;
+        _ -> true
+    end,
+    len(cmds) == 3
+        andalso cmds[0] == 1 andalso lens[0] == 5
+        andalso cmds[1] == 2 andalso lens[1] == 10
+        andalso cmds[2] == 3 andalso lens[2] == 0
+        andalso trunc_safe.
+
+test_binary_fixed_subbinary_and_exact_length(): bool ->
+    src = string:to_binary("ABCDEFGH"),
+    // 构造时按固定长度截取子二进制
+    built = <<src:4/binary, 0x99:8, 0x88:8>>,
+    <<hdr:4/binary, tail:2/bytes>> = built,
+    // 精确长度匹配：多 1 字节或少 1 字节都应失败
+    too_short = <<1, 2, 3>>,
+    too_long = <<1, 2, 3, 4, 5>>,
+    short_ok = case too_short of
+        <<_:16/big, _:16/big>> -> false;
+        _ -> true
+    end,
+    long_ok = case too_long of
+        <<_:16/big, _:16/big>> -> false;
+        _ -> true
+    end,
+    hdr_str = case string:from_binary(hdr) of Ok(s) -> s; Err(_) -> "" end,
+    str:eq(hdr_str, "ABCD")
+        andalso len(tail) == 2
+        andalso tail[0] == 0x99
+        andalso tail[1] == 0x88
+        andalso short_ok
+        andalso long_ok.
+
+dispatch_packet(pkt: Binary): i64 ->
+    case pkt of
+        <<1, uid:32/big, nlen, name:nlen/binary>> ->
+            if uid == 42 andalso len(name) == 3 -> 100; _ -> -1 end;
+        <<2, x:32/float-little, y:32/float-little>> ->
+            if x == 1.5 andalso y == 2.5 -> 200; _ -> -2 end;
+        <<3, msg/binary>> ->
+            if len(msg) > 0 -> 300; _ -> -3 end;
+        <<>> -> 0;
+        _ -> -99
+    end.
+
+test_binary_multi_arm_protocol_dispatch(): bool ->
+    uid: u64 = 42,
+    login = <<1:8, uid:32/big, 3:8, "bob"/utf8>>,
+    x = 1.5,
+    y = 2.5,
+    mv = <<2:8, x:32/float-little, y:32/float-little>>,
+    chat = <<3:8, "hello"/utf8>>,
+    empty = <<>>,
+    unknown = <<99:8, 1:8>>,
+    dispatch_packet(login) == 100
+        andalso dispatch_packet(mv) == 200
+        andalso dispatch_packet(chat) == 300
+        andalso dispatch_packet(empty) == 0
+        andalso dispatch_packet(unknown) == -99.
+
+test_cow_subbinary_nested_slices_and_isolation(): bool ->
+    orig = <<10, 20, 30, 40, 50, 60>>,
+    sub1 = binary_slice(clone(orig), 1, 5),
+    sub2 = binary_slice(clone(sub1), 1, 3),
+    // 修改 orig 和 sub1 都不应影响彼此和 sub2（COW 写时复制）
+    binary:push(orig, 70),
+    binary:push(sub1, 99),
+    len(orig) == 7 andalso orig[6] == 70
+        andalso len(sub1) == 5 andalso sub1[0] == 20 andalso sub1[4] == 99
+        andalso len(sub2) == 2 andalso sub2[0] == 30 andalso sub2[1] == 40.
+
+helper_bytes(): Binary -> <<1, 2>>.
+
+test_review_regressions_overflow_utf8_call_and_single(): bool ->
+    // #1: 单段 <<valid/binary>> 保持有效且类型正确
+    single = <<helper_bytes()/binary>>,
+    // #8: 函数调用后直接跟 /binary 不再误解析为除法
+    with_call = <<helper_bytes()/binary, 3>>,
+    // #6: UTF-8 码点数字字面量构造与匹配往返
+    lit_utf8 = <<955/utf8, 20013/utf8>>,
+    utf8_lit_ok = case lit_utf8 of
+        <<955/utf8, 20013/utf8>> -> true;
+        _ -> false
+    end,
+    // #2: 极大长度字段 (u64::MAX) 不触发加法溢出，正常落入兜底分支
+    huge_len: u64 = 18446744073709551615,
+    evil_pkt = <<1:8, huge_len:64/big, 99:8>>,
+    overflow_safe = case evil_pkt of
+        <<1:8, n:64/big, _:n/binary, _/binary>> -> false;
+        _ -> true
+    end,
+    len(single) == 2 andalso single[0] == 1 andalso single[1] == 2
+        andalso len(with_call) == 3 andalso with_call[2] == 3
+        andalso utf8_lit_ok
+        andalso overflow_safe.

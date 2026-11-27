@@ -48,7 +48,7 @@ shuffle<T>(xs: Vec<T>, st: State): {Vec<T>, State} ->
     n = len(out),
     if n <= 1 -> return {out, cur}; end,
     i = n - 1,
-    while i > 0 begin
+    while i > 0 {
         {r, next} = next_u64(cur);
         cur = next;
         j = r % (i + 1);
@@ -56,7 +56,7 @@ shuffle<T>(xs: Vec<T>, st: State): {Vec<T>, State} ->
         out[i] = clone(out[j]);
         out[j] = tmp;
         i -= 1;
-    end,
+    },
     {out, cur}.
 
 /// 从序列中随机抽取一个元素，空序列返回 `None`。

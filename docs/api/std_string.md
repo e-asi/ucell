@@ -100,6 +100,14 @@ to_bytes(s: String): Binary
 
 将字符串编码为 UTF-8 `Binary` 字节串。
 
+### `std_string:to_binary/1`
+
+```cer
+to_binary(s: String): Binary
+```
+
+`to_bytes/1` 的别名，将字符串转为 UTF-8 `Binary`（便于配合二进制推导使用）。
+
 ### `std_string:from_bytes/1`
 
 ```cer
@@ -107,6 +115,14 @@ from_bytes(bytes: Binary): Result<String, String>
 ```
 
 将 UTF-8 `Binary` 字节串解码为 `String`。
+
+### `std_string:from_binary/1`
+
+```cer
+from_binary(bytes: Binary): Result<String, String>
+```
+
+`from_bytes/1` 的别名，将 UTF-8 `Binary` 解码为 `String`。
 
 ### `std_string:trim/1`
 

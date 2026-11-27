@@ -13,7 +13,7 @@ parse(text: String): Result<Decimal, String> ->
     point = false,
     scale: u64 = 0,
     index: u64 = 0,
-    while index < len(bytes) begin
+    while index < len(bytes) {
         byte = bytes[index];
         if byte == 46 -> begin
             if point -> return Err("decimal contains more than one point"); end
@@ -25,7 +25,7 @@ parse(text: String): Result<Decimal, String> ->
             if point -> scale = scale + 1 end
         end end
         index = index + 1;
-    end,
+    },
     if scale > MAX_SCALE -> return Err("decimal scale exceeds 4096"); end,
     integer = std::text::decode_utf8(digits)?,
     coefficient = std_bigint:parse(integer)?,
@@ -39,38 +39,38 @@ format(value: Decimal): Result<String, String> ->
     digits = std::text::encode_utf8(integer),
     bytes = binary:new(),
     index: u64 = 0,
-    if digits[0] == 45 -> begin
-        binary:push(bytes, 45);
-        index = 1;
-    end end,
+    if digits[0] == 45 ->
+        binary:push(bytes, 45),
+        index = 1
+     end,
     count = len(digits) - index,
-    if count <= scale -> begin
-        binary:push(bytes, 48);
-        binary:push(bytes, 46);
-        zeros = scale - count;
-        while zeros > 0 begin
+    if count <= scale ->
+        binary:push(bytes, 48),
+        binary:push(bytes, 46),
+        zeros = scale - count,
+        while zeros > 0 {
             binary:push(bytes, 48);
             zeros = zeros - 1;
-        end
-    end end,
-    while index < len(digits) begin
+        }
+     end,
+    while index < len(digits) {
         if count > scale andalso len(digits) - index == scale ->
             binary:push(bytes, 46)
         end
         binary:push(bytes, digits[index]);
         index = index + 1;
-    end,
+    },
     std::text::decode_utf8(bytes).
 
 align(left: Decimal, right: Decimal): {Decimal, Decimal} ->
-    if left.scale < right.scale -> begin
-        left.coefficient = std_bigint:shift_decimal(clone(left.coefficient), right.scale - left.scale);
-        left.scale = right.scale;
-    end;
-    left.scale > right.scale -> begin
-        right.coefficient = std_bigint:shift_decimal(clone(right.coefficient), left.scale - right.scale);
-        right.scale = left.scale;
-    end end,
+    if left.scale < right.scale ->
+        left.coefficient = std_bigint:shift_decimal(clone(left.coefficient), right.scale - left.scale),
+        left.scale = right.scale
+    ;
+    left.scale > right.scale ->
+        right.coefficient = std_bigint:shift_decimal(clone(right.coefficient), left.scale - right.scale),
+        right.scale = left.scale
+     end,
     {left, right}.
 
 /// 精确加法，结果保留两者中较大的刻度。
