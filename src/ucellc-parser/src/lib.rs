@@ -1174,13 +1174,29 @@ impl Parser<'_>{
  fn expression_inner_paren(&mut self)->Result<Expr,Diagnostic>{
   let synthetic=self.synthetic_macro_group();
   self.advance();
-  if !synthetic&&(self.starts_pattern_assignment()||self.at("while")||self.at("for")){
+  let bare_assign=matches!(self.current().kind,Kind::Ident(_))
+   && matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol(s)) if *s=="=");
+  if !synthetic&&((self.starts_pattern_assignment()&&!bare_assign)||self.at("while")||self.at("for")){
    let stmts=self.expr_block_body(")")?;
    Ok(Self::wrap_expr_block(stmts))
   }else{
    let first=self.expression(0)?;
    if !synthetic&&(self.eat(",")||self.eat(";")){
-    let mut stmts=vec![Statement::Expr(first)];
+    let first_stmt=match first{
+     Expr::Binary{operator,left,right} if operator=="=" && matches!(left.as_ref(),Expr::Variable(_))=>{
+      let Expr::Variable(name)=*left else{unreachable!()};
+      Statement::Let{
+       name,
+       ty:None,
+       value:Expr::Call{
+        callee:Box::new(Expr::Variable(list_patterns::MATCH_BIND.into())),
+        arguments:vec![*right],
+       },
+      }
+     }
+     other=>Statement::Expr(other),
+    };
+    let mut stmts=vec![first_stmt];
     stmts.extend(self.expr_block_body(")")?);
     Ok(Self::wrap_expr_block(stmts))
    }else{
