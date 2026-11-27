@@ -53,6 +53,23 @@ impl SegSpec {
     }
 }
 
+pub(crate) fn is_float_literal_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Float(_) => true,
+        Expr::Group(inner) => is_float_literal_expr(inner),
+        Expr::Unary { operator, operand } if operator == "-" => is_float_literal_expr(operand),
+        _ => false,
+    }
+}
+
+pub(super) fn float_literal_expr(value: f64) -> Expr {
+    if value.is_sign_negative() {
+        Expr::Unary { operator: "-".into(), operand: Box::new(Expr::Float(format!("{:?}", -value))) }
+    } else {
+        Expr::Float(format!("{value:?}"))
+    }
+}
+
 pub(crate) fn is_seg_spec_keyword(word: &str) -> bool {
     matches!(
         word,
@@ -312,7 +329,15 @@ impl Parser<'_> {
                     }
                 }
                 SegKind::Float => {
+                    use crate::float::{literal_value, FloatKind, FloatValue};
                     let bits = spec.fixed_bit_width().unwrap_or(64) as u64;
+                    // The encoder takes f64; widen an already rounded f32 literal exactly.
+                    let value = if bits == 32 {
+                        match literal_value(FloatKind::F32, &value) {
+                            Some(FloatValue::F32(bits)) => float_literal_expr(f64::from(f32::from_bits(bits))),
+                            _ => value,
+                        }
+                    } else { value };
                     stmts.push(Statement::Expr(call(
                         "binary_extend",
                         vec![

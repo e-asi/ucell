@@ -8,6 +8,21 @@ fn frame(source:&str,parameters:&[Value],options:Options)->Frame{
     Frame::with_program(Arc::new(CodeImage::new(1,[0;32],1,())),program,parameters,options).unwrap()
 }
 #[test]
+fn async_binary_readers_fit_a_small_budget_after_await() {
+    let options = Options { fuel: 4096, max_memory_bytes: 64 * 1024, ..Options::default() };
+    let data = Value::Bytes(vec![65; 4096]);
+    for check in [
+        "std::binary::read_i64(data, 0, 8, false) == 65",
+        "std::binary::read_f64(data, 0, 32, false) > 0.0",
+        "case std::binary::read_utf8_char(data, 0) of Some(_) -> true; _ -> false end",
+    ] {
+        let source = format!("async fn entry(data: Binary)->bool {{ await std::time::sleep_ms(0); return {check}; }}");
+        let mut run = frame(&source, std::slice::from_ref(&data), options.clone());
+        assert_eq!(drive(&mut run), (Poll::Complete(Some(Value::Bool(true))), 1), "{check}");
+    }
+}
+
+#[test]
 fn async_match_generic_payloads_and_loop_transfers_follow_selected_arms(){
  let source=r#"enum Event{Data(String),Empty}
  async fn echo<T>(value:T)->T{await std::time::sleep_ms(0);return value;}

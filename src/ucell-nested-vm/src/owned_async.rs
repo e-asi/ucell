@@ -358,9 +358,15 @@ impl Frame{
   let machine=self.machine.as_ref().ok_or_else(||Error::Plan("missing Owned async machine".into()))?;
   let mut bytes=0usize;
   if let Some(operation)=operation{
-   if let nested::Op::Const{value,..}=operation{bytes=crate::eval::logical_value_bytes(value)?;}
-   for reg in crate::eval::operand_iter(operation){
-    bytes=bytes.checked_add(machine.register_bytes(reg)?).ok_or(Error::FuelExceeded)?;
+   let width=match operation{
+    nested::Op::Call{name,..}|nested::Op::CallUnit{name,..}=>binary_reader_width(name),
+    _=>None,
+   };
+   if let Some(width)=width{bytes=width;}else{
+    if let nested::Op::Const{value,..}=operation{bytes=crate::eval::logical_value_bytes(value)?;}
+    for reg in crate::eval::operand_iter(operation){
+     bytes=bytes.checked_add(machine.register_bytes(reg)?).ok_or(Error::FuelExceeded)?;
+    }
    }
   }else{
    // A block entry executes a parallel Phi group; including every available
@@ -616,6 +622,9 @@ impl FrameHost<'_>{
   result.map_err(|error|{self.error=Some(error);Fault::ExplicitTrap})
  }
 }
+fn binary_reader_width(name:&str)->Option<usize>{
+ ucellc_parser::value_builtins::ValueBuiltin::from_name(name).and_then(crate::eval::binary_reader_width)
+}
 /// Memory preflight still bounds the parallel copy group. A Result merge
 /// charges the selected inputs, independently of unrelated live registers.
 fn phi_operand_cost(machine: &Machine, frame_work: u64) -> Result<u64, Error> {
@@ -652,14 +661,17 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
       if op.is_some(){work}else{phi_operand_cost(frame.machine.as_ref().expect("active segment"),work)?}
      }
      ExtraCost::ValueCall=>{
-      let Some(nested::Op::Call{args,..})=op else{unreachable!("value call cost requires a call site")};
-      let machine=frame.machine.as_ref().expect("active segment");
-      let mut input=0u64;
-      for &reg in args{
-       let shape=&machine.function.kinds[reg.0];
-       let work=crate::eval::typed_value_work(machine.read_ref(reg)?,shape)?;
-       input=input.checked_add(work).ok_or(Error::FuelExceeded)?;
-      }
+      let Some(nested::Op::Call{name,args,..})=op else{unreachable!("value call cost requires a call site")};
+      let input=if let Some(width)=binary_reader_width(name){width as u64}else{
+        let machine=frame.machine.as_ref().expect("active segment");
+        let mut total=0u64;
+        for &reg in args{
+         let shape=&machine.function.kinds[reg.0];
+         let work=crate::eval::typed_value_work(machine.read_ref(reg)?,shape)?;
+         total=total.checked_add(work).ok_or(Error::FuelExceeded)?;
+        }
+        total
+      };
       crate::eval::value_call_budget(0,input).map_err(|_|Error::FuelExceeded)?.0
      }
     };

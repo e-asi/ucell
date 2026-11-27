@@ -10,6 +10,7 @@ pub const MATCH_SHAPE: &str = "__ucell_list_pattern_shape";
 pub const MATCH_UNWRAP: &str = "__ucell_list_pattern_unwrap";
 pub const MATCH_INDEXED_ITEM: &str = "__ucell_list_pattern_indexed_item";
 pub const MATCH_INDEXED_TAIL: &str = "__ucell_list_pattern_indexed_tail";
+pub(super) const CASE_BIND: &str = "__ucell_list_pattern_case_bind";
 pub(super) const MATCH_BIND: &str = "__ucell_list_pattern_bind";
 pub const MATCH_SUBJECT: &str = "__ucell_list_pattern_subject";
 pub const VARIANT_PROBE: &str = "__ucell_list_pattern_variant_probe";
@@ -189,18 +190,22 @@ impl ListElement {
         }
     }
 
-    fn visit_bindings<'a>(&'a self, visit: &mut (impl FnMut(&'a str) + ?Sized)) {
+    fn visit_names<'a>(&'a self, visit: &mut (impl FnMut(PatternName<'a>) + ?Sized)) {
         match self {
-            Self::Binding(name) => visit(name),
-            Self::Binary(binary) => binary.visit_bindings(visit),
-            Self::Nested(list) => list.visit_bindings(visit),
-            Self::Record(record) => for (_, value) in &record.fields { value.visit_bindings(visit); },
-            Self::Map(map) => for (_, value) in &map.entries { value.visit_bindings(visit); },
+            Self::Binding(name) => visit(PatternName::Bind(name)),
+            Self::Binary(binary) => binary.visit_names(visit),
+            Self::Nested(list) => list.visit_names(visit),
+            Self::Record(record) => for (_, value) in &record.fields { value.visit_names(visit); },
+            Self::Map(map) => for (_, value) in &map.entries { value.visit_names(visit); },
             Self::Variant(variant) => {
-                if let Some(value) = &variant.payload { value.visit_bindings(visit); }
+                if let Some(value) = &variant.payload { value.visit_names(visit); }
             }
             _ => {}
         }
+    }
+
+    fn visit_bindings<'a>(&'a self, visit: &mut (impl FnMut(&'a str) + ?Sized)) {
+        self.visit_names(&mut |event| if let PatternName::Bind(name) = event { visit(name); });
     }
 
     fn test_key(&self) -> Option<ElementTest<'_>> {
@@ -308,9 +313,9 @@ impl ListPattern {
         self.tail.as_ref().is_some_and(|name| name != "_") || self.heads.iter().any(ListElement::binds)
     }
 
-    fn visit_bindings<'a>(&'a self, visit: &mut (impl FnMut(&'a str) + ?Sized)) {
-        for head in &self.heads { head.visit_bindings(visit); }
-        if let Some(tail) = &self.tail { visit(tail); }
+    fn visit_names<'a>(&'a self, visit: &mut (impl FnMut(PatternName<'a>) + ?Sized)) {
+        for head in &self.heads { head.visit_names(visit); }
+        if let Some(tail) = &self.tail { visit(PatternName::Bind(tail)); }
     }
 
     fn test_key(&self) -> ElementTest<'_> {
@@ -323,7 +328,7 @@ impl ListPattern {
 impl CasePattern {
     fn visit_bindings<'a>(&'a self, mut visit: impl FnMut(&'a str)) {
         match self {
-            Self::List(list) => list.visit_bindings(&mut visit),
+            Self::List(list) => list.visit_names(&mut |event| if let PatternName::Bind(name) = event { visit(name); }),
             Self::Aggregate(value) => value.visit_bindings(&mut visit),
             Self::Ordinary(_) => {}
         }
@@ -1057,14 +1062,71 @@ fn select_arm(body: &mut Vec<Statement>, choice: &Expr, condition: Expr, index: 
     });
 }
 
+enum PatternName<'a> {
+    Bind(&'a str),
+    Size { name: &'a str, pattern_id: &'a str },
+}
+
+// A size expression sees only earlier bindings in this pattern or outer locals.
+#[derive(Default)]
+struct PatternSizes {
+    slots: HashMap<String, String>,
+    bound: HashSet<String>,
+}
+
+impl PatternSizes {
+    fn collect<'a>(phase: &str, walk: impl FnOnce(&mut dyn FnMut(PatternName<'a>))) -> Self {
+        let mut seen = HashSet::new();
+        let mut sizes = Self::default();
+        walk(&mut |event| match event {
+            PatternName::Bind(name) => { if name != "_" { seen.insert(name); } }
+            PatternName::Size { name, pattern_id } if seen.contains(name) => {
+                sizes.slots.entry(name.into()).or_insert_with(|| format!("{PREFIX}_{pattern_id}_{phase}_size_{name}"));
+            }
+            PatternName::Size { .. } => {}
+        });
+        sizes
+    }
+
+    fn bind(&mut self, name: &str) -> Option<String> {
+        let slot = self.slots.get(name)?;
+        self.bound.insert(name.into()).then(|| slot.clone())
+    }
+
+    fn resolve(&self, name: &str) -> Expr {
+        Expr::Variable(if self.bound.contains(name) { self.slots[name].clone() } else { name.into() })
+    }
+
+    fn store(&mut self, name: &str, value: impl FnOnce() -> Expr) -> Option<Statement> {
+        self.bind(name).map(|slot| Statement::Expr(binary("=", Expr::Variable(slot), value())))
+    }
+
+    fn predicate(&self, result: Expr) -> Expr {
+        if self.slots.is_empty() { return result; }
+        let mut names: Vec<_> = self.slots.values().collect();
+        names.sort();
+        scoped(names.into_iter().map(|name| u64_binding(name.clone(), Expr::UnsignedInteger(0))).collect(), result)
+    }
+}
+
+fn u64_binding(name: String, value: Expr) -> Statement {
+    Statement::Let { name, ty: Some(Type { name: "u64".into(), arguments: vec![] }), value }
+}
+
 fn test_list(list: &ListPattern, heads: &str, length: Expr) -> Expr {
+    let mut sizes = PatternSizes::collect("test", |visit| list.visit_names(visit));
+    let result = test_list_members(list, heads, length, &mut sizes);
+    sizes.predicate(result)
+}
+
+fn test_list_members(list: &ListPattern, heads: &str, length: Expr, sizes: &mut PatternSizes) -> Expr {
     // Short circuit each length check before indexing its prefix.
     let mut condition = binary(
         if list.tail.is_some() { ">=" } else { "==" },
         length, Expr::UnsignedInteger(list.heads.len() as u64),
     );
     for (position, element) in list.heads.iter().enumerate() {
-        if let Some(test) = test_element(element, head_at(heads, position)) {
+        if let Some(test) = test_member(element, head_at(heads, position), sizes) {
             condition = binary("&&", condition, test);
         }
     }
@@ -1091,11 +1153,16 @@ fn with_guard(condition: Expr, guard: Option<&Expr>, bindings: impl FnOnce() -> 
 }
 
 fn test_element(element: &ListElement, subject: Expr) -> Option<Expr> {
+    let mut sizes = PatternSizes::collect("test", |visit| element.visit_names(visit));
+    test_member(element, subject, &mut sizes).map(|result| sizes.predicate(result))
+}
+
+fn test_member(element: &ListElement, subject: Expr, sizes: &mut PatternSizes) -> Option<Expr> {
     Some(match element {
-            ListElement::Binding(_) => return None,
+            ListElement::Binding(name) => return sizes.store(name, || subject).map(|store| scoped(vec![store], Expr::Boolean(true))),
             ListElement::String(text) => call("str_eq", vec![subject, Expr::String(text.clone())]),
             ListElement::Char(character) => binary("==", subject, Expr::Char(*character)),
-            ListElement::Binary(bytes) => bytes.test(subject),
+            ListElement::Binary(bytes) => bytes.test(subject, sizes),
             ListElement::Literal(literal) => Expr::Case {
                 scrutinee: Box::new(subject),
                 arms: vec![
@@ -1109,7 +1176,7 @@ fn test_element(element: &ListElement, subject: Expr) -> Option<Expr> {
                 let body = vec![
                     binding(scanned.clone(), call(SCAN, vec![subject, Expr::UnsignedInteger(nested.cutoff() as u64)])),
                 ];
-                scoped(body, test_list(nested, &scanned, length))
+                scoped(body, test_list_members(nested, &scanned, length, sizes))
             }
             ListElement::Record(record) => {
                 let name = format!("{PREFIX}_{}_test_record", record.id);
@@ -1118,7 +1185,7 @@ fn test_element(element: &ListElement, subject: Expr) -> Option<Expr> {
                 let body = vec![binding(name.clone(), call(MATCH_SHAPE, vec![subject, shape]))];
                 let mut result = Expr::Boolean(true);
                 for (member, test) in &record.fields {
-                    if let Some(test) = test_element(test, call("clone", vec![field(&name, member.clone())])) {
+                    if let Some(test) = test_member(test, call("clone", vec![field(&name, member.clone())]), sizes) {
                         result = binary("&&", result, test);
                     }
                 }
@@ -1130,7 +1197,7 @@ fn test_element(element: &ListElement, subject: Expr) -> Option<Expr> {
                 let mut result = Expr::Boolean(true);
                 for (index, (key, pattern)) in map.entries.iter().enumerate() {
                     let payload = format!("{PREFIX}_{}_map_value_{index}", map.id);
-                    let test = if let Some(test) = test_element(pattern, Expr::Variable(payload.clone())) {
+                    let test = if let Some(test) = test_member(pattern, Expr::Variable(payload.clone()), sizes) {
                         Expr::Case { scrutinee: Box::new(map_value(key, &name)), arms: vec![
                             MatchArm { pattern: Pattern::Variant { name: "Some".into(), binding: Some(payload) },
                                 body: vec![Statement::Expr(test)] },
@@ -1147,7 +1214,7 @@ fn test_element(element: &ListElement, subject: Expr) -> Option<Expr> {
             ListElement::Variant(variant) => {
                 let name = format!("{PREFIX}_{}_test_payload", variant.id);
                 let test = variant.payload.as_deref().and_then(|payload|
-                    test_element(payload, Expr::Variable(name.clone())));
+                    test_member(payload, Expr::Variable(name.clone()), sizes));
                 let binding = if test.is_some() { name } else { "_".into() };
                 variant_check(subject, variant.branch(binding), test.unwrap_or(Expr::Boolean(true)), Expr::Boolean(false))
             }
@@ -1164,6 +1231,7 @@ fn with_repeated<'a>(condition: Expr, repeated: HashSet<&'a str>, collect: impl 
 }
 
 struct Capture<'a> {
+    sizes: PatternSizes,
     body: Vec<Statement>,
     tests: Vec<Expr>,
     seen: HashMap<&'a str, String>,
@@ -1173,7 +1241,7 @@ struct Capture<'a> {
 
 impl<'a> Capture<'a> {
     fn bindings() -> Self {
-        Self { body: Vec::new(), tests: Vec::new(), seen: HashMap::new(), repeated: None, assign: false }
+        Self { sizes: PatternSizes::default(), body: Vec::new(), tests: Vec::new(), seen: HashMap::new(), repeated: None, assign: false }
     }
 
     fn needed(&self, name: &str) -> bool {
@@ -1181,15 +1249,25 @@ impl<'a> Capture<'a> {
     }
 
     fn capture(&mut self, name: &'a str, value: Expr) {
+        let value = if let Some(slot) = self.sizes.bind(name) {
+            self.body.push(u64_binding(slot.clone(), value));
+            Expr::Variable(slot)
+        } else { value };
         if !self.needed(name) { return; }
         if let Some(first) = self.seen.get(name) {
             if self.repeated.is_some() {
-                self.tests.push(call(MATCH_EQUAL, vec![call("clone", vec![Expr::Variable(first.clone())]), value]));
+                let cmp_local = format!("{PREFIX}_repeat_cmp_{}_{}", self.seen.len(), self.tests.len());
+                self.body.push(binding(cmp_local.clone(), value));
+                self.tests.push(call(
+                    MATCH_EQUAL,
+                    vec![call("clone", vec![Expr::Variable(first.clone())]), Expr::Variable(cmp_local)],
+                ));
             }
             return;
         }
         let local = if self.repeated.is_some() { format!("{PREFIX}_repeat_{}",self.seen.len()) } else { name.into() };
-        let value = if self.assign { call(MATCH_BIND, vec![value]) } else { value };
+        let value = if self.assign { call(MATCH_BIND, vec![value]) }
+            else if self.repeated.is_none() { call(CASE_BIND, vec![value]) } else { value };
         self.body.push(binding(local.clone(), value));
         self.seen.insert(name, local);
     }
@@ -1212,15 +1290,29 @@ impl<'a> Capture<'a> {
     }
 
     fn list(&mut self, list: &'a ListPattern, scanned: &str) {
-        for (index, element) in list.heads.iter().enumerate() { self.element(element, head_at(scanned, index)); }
+        self.sizes = PatternSizes::collect(self.phase(), |visit| list.visit_names(visit));
+        self.list_members(list, scanned);
+    }
+
+    fn list_members(&mut self, list: &'a ListPattern, scanned: &str) {
+        for (index, element) in list.heads.iter().enumerate() { self.member(element, head_at(scanned, index)); }
         if let Some(tail) = &list.tail {
             self.capture(tail, call(SEQUENCE_TAIL, vec![Expr::Variable(scanned.into()), Expr::UnsignedInteger(list.heads.len() as u64)]));
         }
     }
 
+    fn phase(&self) -> &'static str {
+        if self.repeated.is_some() { "repeat" } else { "bind" }
+    }
+
     fn element(&mut self, element: &'a ListElement, subject: Expr) {
+        self.sizes = PatternSizes::collect(self.phase(), |visit| element.visit_names(visit));
+        self.member(element, subject);
+    }
+
+    fn member(&mut self, element: &'a ListElement, subject: Expr) {
         if !element.binds() { return; }
-        let phase = if self.repeated.is_some() { "repeat" } else { "bind" };
+        let phase = self.phase();
         match element {
             ListElement::Binding(name) => self.capture(name, subject),
             ListElement::Nested(nested) => {
@@ -1228,26 +1320,26 @@ impl<'a> Capture<'a> {
                 self.body.push(binding(scanned.clone(), call(SCAN, vec![
                     subject, Expr::UnsignedInteger(nested.heads.len() as u64),
                 ])));
-                self.list(nested, &scanned);
+                self.list_members(nested, &scanned);
             }
             ListElement::Record(record) => {
                 let name = format!("{PREFIX}_{}_{phase}_record", record.id);
                 self.body.push(binding(name.clone(), subject));
                 for (member, pattern) in &record.fields {
-                    self.element(pattern, call("clone", vec![field(&name, member.clone())]));
+                    self.member(pattern, call("clone", vec![field(&name, member.clone())]));
                 }
             }
             ListElement::Map(map) => {
                 let name = format!("{PREFIX}_{}_{phase}_map", map.id);
                 self.body.push(binding(name.clone(), subject));
                 for (key, pattern) in &map.entries {
-                    self.element(pattern, call(MATCH_UNWRAP, vec![map_value(key, &name)]));
+                    self.member(pattern, call(MATCH_UNWRAP, vec![map_value(key, &name)]));
                 }
             }
             ListElement::Variant(variant) => {
                 if let Some(payload) = &variant.payload {
                     let (_, name) = variant.name.rsplit_once("::").unwrap_or(("", &variant.name));
-                    self.element(payload, call(MATCH_UNWRAP, vec![subject, Expr::String(name.into())]));
+                    self.member(payload, call(MATCH_UNWRAP, vec![subject, Expr::String(name.into())]));
                 }
             }
             ListElement::Binary(bytes) => bytes.capture(self, subject, phase),

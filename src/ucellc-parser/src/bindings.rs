@@ -1,8 +1,9 @@
 //! Resolve source assignment names before type, ownership and Ref-origin checks.
 use super::*;
-use list_patterns::{MATCH_BIND, PREFIX};
+use list_patterns::{CASE_BIND, MATCH_BIND, PREFIX};
 
-type Scope = HashSet<String>;
+// A case capture can hide an outer name for the duration of one guard or arm.
+type Scope = std::collections::HashMap<String, Option<String>>;
 
 #[derive(Default)]
 struct Resolver {
@@ -12,8 +13,8 @@ struct Resolver {
 impl Resolver {
     fn function(&mut self, function: &mut Function, implicit: Option<&str>) {
         self.next_temporary = 0;
-        let mut scope = function.params.iter().map(|param| param.name.clone()).collect::<Scope>();
-        scope.extend(implicit.map(str::to_owned));
+        let mut scope = function.params.iter().map(|param| (param.name.clone(), None)).collect::<Scope>();
+        scope.extend(implicit.map(|name| (name.to_owned(), None)));
         self.body(&mut function.body, &mut scope);
     }
 
@@ -23,29 +24,38 @@ impl Resolver {
             match statement {
                 Statement::Let { name, ty, mut value } => {
                     self.expr(&mut value, scope);
-                    let source_assignment = match &mut value {
-                        Expr::Call { callee, arguments } if matches!(callee.as_ref(), Expr::Variable(marker) if marker == MATCH_BIND) =>
-                            arguments.pop(),
+                    let pattern_binding = match &mut value {
+                        Expr::Call { callee, arguments } if arguments.len() == 1 => match callee.as_ref() {
+                            Expr::Variable(marker) if marker == MATCH_BIND || marker == CASE_BIND =>
+                                arguments.pop().map(|input| (marker == MATCH_BIND, input)),
+                            _ => None,
+                        },
                         _ => None,
                     };
-                    if let Some(mut value) = source_assignment {
-                        if scope.contains(&name) {
-                            if let Some(ty) = ty {
-                                let temporary = format!("{PREFIX}_typed_assignment_{}", self.next_temporary);
+                    if let Some((assignment, input)) = pattern_binding {
+                        value = input;
+                        if let Some(alias) = scope.get(&name) {
+                            if assignment {
+                                if let Some(ty) = ty {
+                                    let temporary = format!("{PREFIX}_typed_assignment_{}", self.next_temporary);
+                                    self.next_temporary += 1;
+                                    resolved.push(Statement::Let { name: temporary.clone(), ty: Some(ty), value });
+                                    value = Expr::Variable(temporary);
+                                }
+                                resolved.push(Statement::Expr(Expr::Binary {
+                                    operator: "=".into(), left: Box::new(Expr::Variable(alias.clone().unwrap_or(name))), right: Box::new(value),
+                                }));
+                            } else {
+                                let local = format!("{PREFIX}_case_binding_{}", self.next_temporary);
                                 self.next_temporary += 1;
-                                resolved.push(Statement::Let { name: temporary.clone(), ty: Some(ty), value });
-                                value = Expr::Variable(temporary);
+                                scope.insert(name, Some(local.clone()));
+                                resolved.push(Statement::Let { name: local, ty, value });
                             }
-                            resolved.push(Statement::Expr(Expr::Binary {
-                                operator: "=".into(), left: Box::new(Expr::Variable(name)), right: Box::new(value),
-                            }));
                             continue;
                         }
-                        resolved.push(Statement::Let { name: name.clone(), ty, value });
-                    } else {
-                        resolved.push(Statement::Let { name: name.clone(), ty, value });
                     }
-                    scope.insert(name);
+                    scope.insert(name.clone(), None);
+                    resolved.push(Statement::Let { name, ty, value });
                 }
                 mut statement => {
                     match &mut statement {
@@ -63,7 +73,7 @@ impl Resolver {
                         Statement::For { name, iterable, body } => {
                             self.expr(iterable, scope);
                             let mut inner = scope.clone();
-                            inner.insert(name.clone());
+                            inner.insert(name.clone(), None);
                             self.body(body, &mut inner);
                         }
                         Statement::Match { scrutinee, arms } => self.arms(scrutinee, arms, scope),
@@ -81,7 +91,7 @@ impl Resolver {
         for arm in arms {
             let mut inner = scope.clone();
             if let Pattern::Variant { binding: Some(name), .. } = &arm.pattern {
-                inner.insert(name.clone());
+                inner.insert(name.clone(), None);
             }
             self.body(&mut arm.body, &mut inner);
         }
@@ -89,6 +99,7 @@ impl Resolver {
 
     fn expr(&mut self, expr: &mut Expr, scope: &Scope) {
         match expr {
+            Expr::Variable(name) => if let Some(Some(local)) = scope.get(name) { name.clone_from(local); },
             Expr::Case { scrutinee, arms } => self.arms(scrutinee, arms, scope),
             Expr::Call { callee, arguments } => {
                 self.expr(callee, scope);
@@ -116,12 +127,12 @@ impl Resolver {
                     match qualifier {
                         Qualifier::Generate { name, iterable } | Qualifier::BinaryGenerate { name, iterable } => {
                             self.expr(iterable, &inner);
-                            inner.insert(name.clone());
+                            inner.insert(name.clone(), None);
                         }
                         Qualifier::MapGenerate { key, value, iterable } => {
                             self.expr(iterable, &inner);
-                            inner.insert(key.clone());
-                            inner.insert(value.clone());
+                            inner.insert(key.clone(), None);
+                            inner.insert(value.clone(), None);
                         }
                         Qualifier::Filter(condition) => self.expr(condition, &inner),
                     }
@@ -146,11 +157,11 @@ pub(super) fn resolve(program: &mut Program) {
         match item {
             Item::Function(function) => resolver.function(function, None),
             Item::Actor(actor) => {
-                let scope = actor.params.iter().map(|param| param.name.clone()).collect();
+                let scope = actor.params.iter().map(|param| (param.name.clone(), None)).collect();
                 for field in &mut actor.state { resolver.expr(&mut field.initial, &scope); }
                 for handler in &mut actor.handlers { resolver.function(handler, Some("state")); }
                 for upgrade in &mut actor.upgrades {
-                    resolver.body(&mut upgrade.body, &mut Scope::from([upgrade.old_parameter.clone()]));
+                    resolver.body(&mut upgrade.body, &mut Scope::from([(upgrade.old_parameter.clone(), None)]));
                 }
             }
         }

@@ -2817,10 +2817,44 @@ fn review_regressions_single_binary_budget_and_byte_range() {
             sub = binary_slice(big, 0, 1),
             std::text::decode_utf8(sub).
     "#);
-    let mut opts = Options::default();
-    opts.max_memory_bytes = 64 * 1024;
+    let opts = Options { max_memory_bytes: 64 * 1024, ..Options::default() };
     let big = Value::Bytes(vec![b'A'; 4096]);
-    let res = slice_prog.run_with_engine("decode_one", &[big], opts, Engine::CraneliftJit);
+    let res = slice_prog.run_with_engine("decode_one", std::slice::from_ref(&big), opts.clone(), Engine::CraneliftJit);
     assert_eq!(res.error, None, "1-byte CowBinary slice should not be charged 4 KiB codec budget");
     assert_eq!(res.reply, Some(Value::Ok(Box::new(Value::Text("A".into())))));
+
+    // #6 (review 2) & #3 (review 3): matching a single signed byte on a 4 KiB Binary under 64 KiB quota
+    // must succeed on BOTH Cranelift JIT and MIR interpreter without billing 44x the entire buffer.
+    let signed_prog = build_program(r#"
+        head_signed(big: Binary): i64 ->
+            case big of
+                <<x:8/signed, _/binary>> -> x;
+                _ -> 0
+            end.
+    "#);
+    let signed_jit = signed_prog.run_with_engine("head_signed", std::slice::from_ref(&big), opts.clone(), Engine::CraneliftJit);
+    assert_eq!(signed_jit.error, None, "JIT fixed-width signed read should not bill entire 4 KiB binary");
+    assert_eq!(signed_jit.reply, Some(Value::I64(b'A' as i64)));
+    let signed_mir = signed_prog.run_with_engine("head_signed", std::slice::from_ref(&big), opts, Engine::Mir);
+    assert_eq!(signed_mir.error, None, "MIR fixed-width signed read should not bill entire 4 KiB binary");
+    assert_eq!(signed_mir.reply, Some(Value::I64(b'A' as i64)));
+
+    // #4 (review 2 & 3): <<_:8, _/binary>> covers all non-empty binaries, so both <<1>> and <<_/utf8>> after it are unreachable
+    assert!(
+        ucellc_parser::parse("f(b: Binary): i64 -> case b of <<_:8, _/binary>> -> 1; <<1>> -> 2; <<>> -> 0 end.").is_err(),
+        "<<1>> after <<_:8, _/binary>> must be rejected as unreachable"
+    );
+    assert!(
+        ucellc_parser::parse("f(b: Binary): i64 -> case b of <<_:8, _/binary>> -> 1; <<_/utf8>> -> 2; <<>> -> 0 end.").is_err(),
+        "<<_/utf8>> after <<_:8, _/binary>> must be rejected as unreachable"
+    );
+    // #2 (review 3): overflowing float literals must be rejected in both /float patterns and constructors
+    assert!(
+        ucellc_parser::parse("f(b: Binary): bool -> case b of <<1e400:64/float>> -> true; _ -> false end.").is_err(),
+        "overflowing float literal 1e400 must be rejected in /float pattern"
+    );
+    assert!(
+        ucellc_parser::parse("f(): Binary -> <<1e40:32/float>>.").is_err(),
+        "overflowing f32 literal 1e40 must be rejected in 32-bit /float constructor"
+    );
 }

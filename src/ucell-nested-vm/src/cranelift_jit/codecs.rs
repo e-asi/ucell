@@ -282,6 +282,123 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
     if signature.parameters.len() > ctx.arg_slots.len() {
         return FAULT_INVALID_VALUE as u8;
     }
+
+    // Zero-copy fast path for fixed-width / single-codepoint readers: borrow the
+    // CowBinary view directly and charge only the bytes actually read (<= 8 bytes)
+    // instead of billing 44x the entire parent buffer and materializing a Vec<u8>.
+    match *op {
+        ValueBuiltin::BinaryReadI64 => {
+            if let Err(status) = preflight(ctx, Some(*op), 8, 8) {
+                return status;
+            }
+            let Some(bin) = ctx.binaries.get(ctx.arg_slots[0] as usize) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            let offset = ctx.arg_slots[1];
+            let bits = ctx.arg_slots[2];
+            let little = ctx.arg_slots[3] != 0;
+            let rest = usize::try_from(offset).ok().and_then(|off| bin.as_slice().get(off..));
+            let val = match bits {
+                8 => rest.and_then(|s| s.first()).map(|&x| (x as i8) as i64),
+                16 => rest.and_then(|s| s.get(..2)).map(|s| {
+                    let arr = [s[0], s[1]];
+                    (if little { i16::from_le_bytes(arr) } else { i16::from_be_bytes(arr) }) as i64
+                }),
+                32 => rest.and_then(|s| s.get(..4)).map(|s| {
+                    let arr = [s[0], s[1], s[2], s[3]];
+                    (if little { i32::from_le_bytes(arr) } else { i32::from_be_bytes(arr) }) as i64
+                }),
+                64 => rest.and_then(|s| s.get(..8)).map(|s| {
+                    let arr = [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]];
+                    if little { i64::from_le_bytes(arr) } else { i64::from_be_bytes(arr) }
+                }),
+                _ => None,
+            };
+            let Some(val) = val else {
+                ctx.codec_error = Some("binary read_i64 out of bounds or invalid bit width".into());
+                return FAULT_CODEC as u8;
+            };
+            ctx.ret_slots[0] = val as u64;
+            return jit_safepoint(ctx);
+        }
+        ValueBuiltin::BinaryReadF64 => {
+            if let Err(status) = preflight(ctx, Some(*op), 8, 8) {
+                return status;
+            }
+            let Some(bin) = ctx.binaries.get(ctx.arg_slots[0] as usize) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            let offset = ctx.arg_slots[1];
+            let bits = ctx.arg_slots[2];
+            let little = ctx.arg_slots[3] != 0;
+            let rest = usize::try_from(offset).ok().and_then(|off| bin.as_slice().get(off..));
+            let val = match bits {
+                32 => rest.and_then(|s| s.get(..4)).map(|s| {
+                    let arr = [s[0], s[1], s[2], s[3]];
+                    (if little { f32::from_le_bytes(arr) } else { f32::from_be_bytes(arr) }) as f64
+                }),
+                64 => rest.and_then(|s| s.get(..8)).map(|s| {
+                    let arr = [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]];
+                    if little { f64::from_le_bytes(arr) } else { f64::from_be_bytes(arr) }
+                }),
+                _ => None,
+            };
+            let Some(val) = val else {
+                ctx.codec_error = Some("binary read_f64 out of bounds or invalid bit width".into());
+                return FAULT_CODEC as u8;
+            };
+            ctx.ret_slots[0] = val.to_bits();
+            return jit_safepoint(ctx);
+        }
+        ValueBuiltin::BinaryReadUtf8Char => {
+            if let Err(status) = preflight(ctx, Some(*op), 4, 4) {
+                return status;
+            }
+            let Some(bin) = ctx.binaries.get(ctx.arg_slots[0] as usize) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            let offset = ctx.arg_slots[1];
+            let decoded = usize::try_from(offset)
+                .ok()
+                .and_then(|off| bin.as_slice().get(off..))
+                .and_then(|rest| {
+                    let first = *rest.first()?;
+                    let width = if first < 0x80 {
+                        1
+                    } else if first & 0xE0 == 0xC0 {
+                        2
+                    } else if first & 0xF0 == 0xE0 {
+                        3
+                    } else if first & 0xF8 == 0xF0 {
+                        4
+                    } else {
+                        return None;
+                    };
+                    let slice = rest.get(..width)?;
+                    let s = std::str::from_utf8(slice).ok()?;
+                    let ch = s.chars().next()?;
+                    if ch.len_utf8() != width {
+                        return None;
+                    }
+                    Some((ch as u64, width as u64))
+                });
+            match decoded {
+                Some((cp, width)) => {
+                    ctx.ret_slots[0] = 1;
+                    ctx.ret_slots[1] = cp;
+                    ctx.ret_slots[2] = width;
+                }
+                None => {
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = 0;
+                    ctx.ret_slots[2] = 0;
+                }
+            }
+            return jit_safepoint(ctx);
+        }
+        _ => {}
+    }
+
     let mut bytes = 0usize;
     let mut work = 0u64;
     for (shape, &slot) in signature.parameters.iter().zip(ctx.arg_slots.iter()) {

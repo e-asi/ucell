@@ -1,4 +1,4 @@
-use super::seg_spec::{SegKind, SegSize, SegSpec};
+use super::seg_spec::{float_literal_expr, SegKind, SegSize, SegSpec};
 use super::*;
 
 enum BytePattern {
@@ -9,6 +9,7 @@ enum BytePattern {
 enum MatchSegment {
     LiteralBytes(Vec<u8>),
     LiteralInt { signed_val: i64, unsigned_val: Option<u64>, spec: SegSpec },
+    LiteralFloat { value: f64, spec: SegSpec },
     Binding { name: String, spec: SegSpec },
 }
 
@@ -42,8 +43,24 @@ impl Parser<'_> {
                         prefix.extend(raw.iter().copied().map(BytePattern::Literal));
                         segments.push(MatchSegment::LiteralBytes(raw));
                     }
-                    Kind::Integer(_) | Kind::UnsignedInteger(_) | Kind::WideInteger(_) | Kind::Symbol("-") => {
+                    Kind::Float(_) | Kind::Integer(_) | Kind::UnsignedInteger(_) | Kind::WideInteger(_) | Kind::Symbol("-") => {
                         let neg = self.eat("-");
+                        if let Kind::Float(raw_float) = self.current().kind.clone() {
+                            self.advance();
+                            let (spec, _) = self.parse_binary_seg_spec(false)?;
+                            if spec.kind != SegKind::Float {
+                                return self.fail("float literal in binary pattern requires /float");
+                            }
+                            let value = match float_pattern_literal(&raw_float, &spec) {
+                                Ok(value) => if neg { -value } else { value },
+                                Err(msg) => return self.fail(msg),
+                            };
+                            is_segmented = true;
+                            segments.push(MatchSegment::LiteralFloat { value, spec });
+                            if self.eat(">>") { break; }
+                            self.expect(",")?;
+                            continue;
+                        }
                         let (signed_val, unsigned_val) = match self.current().kind {
                             Kind::Integer(v) => {
                                 self.advance();
@@ -68,13 +85,21 @@ impl Parser<'_> {
                                     (v as i64, Some(v))
                                 }
                             }
-                            _ => return self.fail("expected integer literal in binary pattern"),
+                            _ => return self.fail("expected numeric literal in binary pattern"),
                         };
                         let (spec, saw_spec) = self.parse_binary_seg_spec(false)?;
                         if spec.kind == SegKind::Binary {
                             return self.fail("integer literal cannot use /binary in binary pattern");
                         }
-                        if spec.kind == SegKind::Utf8 {
+                        if spec.kind == SegKind::Float {
+                            let text = unsigned_val.map_or_else(|| signed_val.to_string(), |v| v.to_string());
+                            let value = match float_pattern_literal(&text, &spec) {
+                                Ok(v) => v,
+                                Err(msg) => return self.fail(msg),
+                            };
+                            is_segmented = true;
+                            segments.push(MatchSegment::LiteralFloat { value, spec });
+                        } else if spec.kind == SegKind::Utf8 {
                             let Some(cp) = (!neg).then_some(unsigned_val).flatten().and_then(|v| u32::try_from(v).ok()).and_then(char::from_u32) else {
                                 return self.fail("invalid Unicode scalar value for /utf8 binary pattern literal");
                             };
@@ -126,6 +151,21 @@ impl Parser<'_> {
             segments: is_segmented.then_some(segments),
             id,
         })
+    }
+}
+
+fn float_pattern_literal(text: &str, spec: &SegSpec) -> Result<f64, &'static str> {
+    use crate::float::{FloatKind, FloatValue};
+    let kind = match spec.fixed_bit_width().unwrap_or(64) {
+        32 => FloatKind::F32,
+        64 => FloatKind::F64,
+        _ => return Err("/float binary pattern supports 32 or 64 bits"),
+    };
+    match kind.parse_literal(text) {
+        Some(FloatValue::F32(bits)) => Ok(f64::from(f32::from_bits(bits))),
+        Some(FloatValue::F64(bits)) => Ok(f64::from_bits(bits)),
+        None if kind == FloatKind::F32 => Err("32-bit /float binary pattern literal out of range"),
+        None => Err("non-finite float literal is not supported in /float binary pattern"),
     }
 }
 
@@ -191,7 +231,7 @@ fn decode_float(subject: &str, pos: Expr, bits: usize, little: bool) -> Expr {
     )
 }
 
-fn seg_byte_len(spec: &SegSpec) -> Option<Expr> {
+fn seg_byte_len(spec: &SegSpec, sizes: &PatternSizes) -> Option<Expr> {
     if let Some(bytes) = spec.fixed_byte_width() {
         return Some(offset(bytes));
     }
@@ -199,9 +239,9 @@ fn seg_byte_len(spec: &SegSpec) -> Option<Expr> {
         if let Some(SegSize::Var(var)) = &spec.size {
             let factor = (spec.unit / 8) as u64;
             return Some(if factor == 1 {
-                Expr::Variable(var.clone())
+                sizes.resolve(var)
             } else {
-                binary("*", Expr::Variable(var.clone()), Expr::UnsignedInteger(factor))
+                binary("*", sizes.resolve(var), Expr::UnsignedInteger(factor))
             });
         }
     }
@@ -233,24 +273,27 @@ impl BinaryPattern {
         self.tail.is_none() || !self.prefix.is_empty()
     }
 
-    pub(super) fn visit_bindings<'a>(&'a self, visit: &mut (impl FnMut(&'a str) + ?Sized)) {
+    pub(super) fn visit_names<'a>(&'a self, visit: &mut (impl FnMut(PatternName<'a>) + ?Sized)) {
         if let Some(segs) = &self.segments {
             for seg in segs {
-                if let MatchSegment::Binding { name, .. } = seg {
-                    visit(name);
+                if let MatchSegment::Binding { name, spec } = seg {
+                    if let Some(SegSize::Var(size)) = &spec.size {
+                        visit(PatternName::Size { name: size, pattern_id: &self.id });
+                    }
+                    visit(PatternName::Bind(name));
                 }
             }
             return;
         }
         for byte in &self.prefix {
-            if let BytePattern::Binding(name) = byte { visit(name); }
+            if let BytePattern::Binding(name) = byte { visit(PatternName::Bind(name)); }
         }
-        if let Some(name) = &self.tail { visit(name); }
+        if let Some(name) = &self.tail { visit(PatternName::Bind(name)); }
     }
 
     pub(super) fn binds(&self) -> bool {
         let mut binds = false;
-        self.visit_bindings(&mut |name| binds |= name != "_");
+        self.visit_names(&mut |event| binds |= matches!(event, PatternName::Bind(name) if name != "_"));
         binds
     }
 
@@ -272,16 +315,23 @@ impl BinaryPattern {
         (name, body)
     }
 
-    pub(super) fn test(&self, subject: Expr) -> Expr {
+    pub(super) fn test(&self, subject: Expr, sizes: &mut PatternSizes) -> Expr {
         let Some(segs) = &self.segments else {
             let (name, body) = self.source(subject, "test");
             let typed = call(MATCH_SHAPE, vec![Expr::Variable(name.clone()), Expr::String("Binary".into())]);
             let length = call("len", vec![typed]);
             let length_check = binary(if self.tail.is_some() { ">=" } else { "==" }, length, offset(self.prefix.len()));
-            let result = match literal_tests(&self.prefix, &name, 0) {
+            let mut result = match literal_tests(&self.prefix, &name, 0) {
                 Some(test) => binary("&&", length_check, test),
                 None => length_check,
             };
+            for (pos, byte) in self.prefix.iter().enumerate() {
+                if let BytePattern::Binding(binding) = byte {
+                    if let Some(store) = sizes.store(binding, || byte_at(&name, pos)) {
+                        result = binary("&&", result, scoped(vec![store], Expr::Boolean(true)));
+                    }
+                }
+            }
             return if body.is_empty() { result } else { scoped(body, result) };
         };
 
@@ -297,6 +347,7 @@ impl BinaryPattern {
             match seg {
                 MatchSegment::LiteralBytes(raw) => static_prefix_bytes += raw.len(),
                 MatchSegment::LiteralInt { spec, .. } => static_prefix_bytes += spec.fixed_byte_width().unwrap_or(1),
+                MatchSegment::LiteralFloat { spec, .. } => static_prefix_bytes += spec.fixed_byte_width().unwrap_or(8),
                 MatchSegment::Binding { spec, .. } => match spec.kind {
                     SegKind::Integer | SegKind::Float => static_prefix_bytes += spec.fixed_byte_width().unwrap_or(1),
                     SegKind::Binary => {
@@ -355,8 +406,20 @@ impl BinaryPattern {
                         cond = binary("&&", cond, binary("==", decoded, expected));
                         pos += byte_count;
                     }
-                    MatchSegment::Binding { spec, .. } => {
-                        pos += spec.fixed_byte_width().unwrap_or(1);
+                    MatchSegment::LiteralFloat { value, spec } => {
+                        let bits = spec.fixed_bit_width().unwrap_or(64);
+                        let decoded = decode_float(&name, offset(pos), bits, spec.little);
+                        cond = binary("&&", cond, binary("==", decoded, float_literal_expr(*value)));
+                        pos += bits / 8;
+                    }
+                    MatchSegment::Binding { name: binding, spec } => {
+                        let width = spec.fixed_byte_width().unwrap_or(1);
+                        if spec.kind == SegKind::Integer && !spec.signed {
+                            if let Some(store) = sizes.store(binding, || decode_unsigned(&name, offset(pos), width, spec.little)) {
+                                cond = binary("&&", cond, scoped(vec![store], Expr::Boolean(true)));
+                            }
+                        }
+                        pos += width;
                     }
                 }
             }
@@ -370,14 +433,6 @@ impl BinaryPattern {
             ty: Some(Type { name: "u64".into(), arguments: vec![] }),
             value: offset(static_prefix_bytes),
         });
-
-        // Collect variable names referenced as `SegSize::Var` by later segments
-        let mut needed_size_vars: HashSet<&str> = HashSet::new();
-        for seg in segs {
-            if let MatchSegment::Binding { spec: SegSpec { size: Some(SegSize::Var(v)), .. }, .. } = seg {
-                needed_size_vars.insert(v.as_str());
-            }
-        }
 
         // Fold the entire static prefix into ONE bounds check + flat literal checks + size var decodes.
         let mut prefix_ok = binary(">=", Expr::Variable(len_var.clone()), offset(static_prefix_bytes));
@@ -408,19 +463,18 @@ impl BinaryPattern {
                     prefix_ok = binary("&&", prefix_ok, binary("==", decoded, expected));
                     static_pos += byte_count;
                 }
+                MatchSegment::LiteralFloat { value, spec } => {
+                    let bits = spec.fixed_bit_width().unwrap_or(64);
+                    let decoded = decode_float(&name, offset(static_pos), bits, spec.little);
+                    prefix_ok = binary("&&", prefix_ok, binary("==", decoded, float_literal_expr(*value)));
+                    static_pos += bits / 8;
+                }
                 MatchSegment::Binding { name: bname, spec } => {
                     let byte_count = spec.fixed_byte_width().unwrap_or(1);
-                    if spec.kind == SegKind::Integer && !spec.signed && needed_size_vars.contains(bname.as_str()) {
-                        body.push(Statement::Let {
-                            name: bname.clone(),
-                            ty: Some(Type { name: "u64".into(), arguments: vec![] }),
-                            value: Expr::UnsignedInteger(0),
-                        });
-                        prefix_size_inits.push(Statement::Expr(binary(
-                            "=",
-                            Expr::Variable(bname.clone()),
-                            decode_unsigned(&name, offset(static_pos), byte_count, spec.little),
-                        )));
+                    if spec.kind == SegKind::Integer && !spec.signed {
+                        if let Some(store) = sizes.store(bname, || decode_unsigned(&name, offset(static_pos), byte_count, spec.little)) {
+                            prefix_size_inits.push(store);
+                        }
                     }
                     static_pos += byte_count;
                 }
@@ -474,10 +528,29 @@ impl BinaryPattern {
                         else_body: vec![Statement::Expr(binary("=", Expr::Variable(ok_var.clone()), Expr::Boolean(false)))],
                     });
                 }
+                MatchSegment::LiteralFloat { value, spec } => {
+                    let bits = spec.fixed_bit_width().unwrap_or(64);
+                    let end = add_u64(Expr::Variable(pos_var.clone()), bits / 8);
+                    let decoded = decode_float(&name, Expr::Variable(pos_var.clone()), bits, spec.little);
+                    body.push(Statement::If {
+                        condition: binary("&&", Expr::Variable(ok_var.clone()), binary("<=", end.clone(), Expr::Variable(len_var.clone()))),
+                        then_body: vec![
+                            Statement::Expr(binary("=", Expr::Variable(ok_var.clone()), binary("==", decoded, float_literal_expr(*value)))),
+                            Statement::Expr(binary("=", Expr::Variable(pos_var.clone()), end)),
+                        ],
+                        else_body: vec![Statement::Expr(binary("=", Expr::Variable(ok_var.clone()), Expr::Boolean(false)))],
+                    });
+                }
                 MatchSegment::Binding { name: bname, spec } => {
                     match spec.kind {
                         SegKind::Utf8 => {
                             let tmp = format!("{PREFIX}_{}_utf8_{idx}", self.id);
+                            let mut some_body = Vec::new();
+                            if let Some(store) = sizes.store(bname, || field(&tmp, tuple_field(2, 0))) {
+                                some_body.push(store);
+                            }
+                            some_body.push(Statement::Expr(binary("=", Expr::Variable(pos_var.clone()),
+                                binary("+", Expr::Variable(pos_var.clone()), field(&tmp, tuple_field(2, 1))))));
                             body.push(Statement::If {
                                 condition: Expr::Variable(ok_var.clone()),
                                 then_body: vec![Statement::Match {
@@ -485,11 +558,7 @@ impl BinaryPattern {
                                     arms: vec![
                                         MatchArm {
                                             pattern: Pattern::Variant { name: "Some".into(), binding: Some(tmp.clone()) },
-                                            body: vec![Statement::Expr(binary(
-                                                "=",
-                                                Expr::Variable(pos_var.clone()),
-                                                binary("+", Expr::Variable(pos_var.clone()), Expr::Field { base: Box::new(Expr::Variable(tmp)), name: tuple_field(2, 1) }),
-                                            ))],
+                                            body: some_body,
                                         },
                                         MatchArm {
                                             pattern: Pattern::Variant { name: "None".into(), binding: None },
@@ -504,33 +573,27 @@ impl BinaryPattern {
                             has_tail = true;
                         }
                         _ => {
-                            let seg_len = seg_byte_len(spec).unwrap_or(offset(1));
+                            let seg_len = seg_byte_len(spec, sizes).unwrap_or(offset(1));
                             let rem = binary("-", Expr::Variable(len_var.clone()), Expr::Variable(pos_var.clone()));
                             // Overflow-safe bounds check: avoid `pos + seg_len` and `var * factor` overflow.
                             let fits = match (&spec.kind, &spec.size) {
                                 (SegKind::Binary, Some(SegSize::Var(var))) => {
                                     let factor = (spec.unit / 8) as u64;
                                     if factor <= 1 {
-                                        binary("<=", Expr::Variable(var.clone()), rem)
+                                        binary("<=", sizes.resolve(var), rem)
                                     } else {
-                                        binary("<=", Expr::Variable(var.clone()), binary("/", rem, Expr::UnsignedInteger(factor)))
+                                        binary("<=", sizes.resolve(var), binary("/", rem, Expr::UnsignedInteger(factor)))
                                     }
                                 }
                                 _ => binary("<=", seg_len.clone(), rem),
                             };
                             let mut then_body = Vec::new();
-                            if spec.kind == SegKind::Integer && !spec.signed && needed_size_vars.contains(bname.as_str()) {
-                                let byte_count = spec.fixed_byte_width().unwrap_or(1);
-                                body.push(Statement::Let {
-                                    name: bname.clone(),
-                                    ty: Some(Type { name: "u64".into(), arguments: vec![] }),
-                                    value: Expr::UnsignedInteger(0),
-                                });
-                                then_body.push(Statement::Expr(binary(
-                                    "=",
-                                    Expr::Variable(bname.clone()),
-                                    decode_unsigned(&name, Expr::Variable(pos_var.clone()), byte_count, spec.little),
-                                )));
+                            if spec.kind == SegKind::Integer && !spec.signed {
+                                if let Some(store) = sizes.store(bname, || decode_unsigned(
+                                    &name, Expr::Variable(pos_var.clone()), spec.fixed_byte_width().unwrap_or(1), spec.little,
+                                )) {
+                                    then_body.push(store);
+                                }
                             }
                             then_body.push(Statement::Expr(binary(
                                 "=",
@@ -592,6 +655,14 @@ impl BinaryPattern {
                 }
                 MatchSegment::LiteralInt { spec, .. } => {
                     let bytes = spec.fixed_byte_width().unwrap_or(1);
+                    if let Some(p) = &mut static_pos {
+                        *p += bytes;
+                    } else {
+                        capture.body.push(Statement::Expr(binary("=", Expr::Variable(pos_var.clone()), add_u64(Expr::Variable(pos_var.clone()), bytes))));
+                    }
+                }
+                MatchSegment::LiteralFloat { spec, .. } => {
+                    let bytes = spec.fixed_byte_width().unwrap_or(8);
                     if let Some(p) = &mut static_pos {
                         *p += bytes;
                     } else {
@@ -678,9 +749,14 @@ impl BinaryPattern {
                                 } else {
                                     capture.body.push(Statement::Expr(binary("=", Expr::Variable(pos_var.clone()), add_u64(Expr::Variable(pos_var.clone()), fixed_bytes))));
                                 }
-                            } else if let Some(seg_len) = seg_byte_len(spec) {
+                            } else if matches!(&spec.size, Some(SegSize::Var(_))) {
+                                let seg_len = seg_byte_len(spec, &capture.sizes).expect("variable binary segment");
                                 let end_var = format!("{PREFIX}_{}_{phase}_end_{idx}", self.id);
-                                capture.body.push(binding(end_var.clone(), binary("+", cur_pos.clone(), seg_len)));
+                                capture.body.push(Statement::Let {
+                                    name: end_var.clone(),
+                                    ty: Some(Type { name: "u64".into(), arguments: vec![] }),
+                                    value: binary("+", cur_pos.clone(), seg_len),
+                                });
                                 if bname != "_" {
                                     let sliced = call("binary_slice", vec![Expr::Variable(name.clone()), cur_pos, Expr::Variable(end_var.clone())]);
                                     capture.capture(bname, sliced);
@@ -721,15 +797,55 @@ pub(super) struct BinaryCoverage {
 
 impl BinaryCoverage {
     pub(super) fn add(&mut self, pattern: &BinaryPattern, repeated: bool) -> bool {
-        if pattern.segments.is_some() {
-            return true;
-        }
-        let length = pattern.prefix.len();
-        let tail = pattern.tail.is_some();
-        if self.from.is_some_and(|from| length >= from) || !tail && self.exact.contains(&length) {
+        let (length, tail, has_dynamic, constrained) = if let Some(segs) = &pattern.segments {
+            let mut min_bytes = 0usize;
+            let mut has_tail = false;
+            let mut has_dynamic = false;
+            let mut constrained = repeated;
+            for seg in segs {
+                match seg {
+                    MatchSegment::LiteralBytes(raw) => {
+                        min_bytes += raw.len();
+                        constrained = true;
+                    }
+                    MatchSegment::LiteralInt { spec, .. } => {
+                        min_bytes += spec.fixed_byte_width().unwrap_or(1);
+                        constrained = true;
+                    }
+                    MatchSegment::LiteralFloat { spec, .. } => {
+                        min_bytes += spec.fixed_byte_width().unwrap_or(8);
+                        constrained = true;
+                    }
+                    MatchSegment::Binding { spec, .. } => match spec.kind {
+                        SegKind::Binary if spec.size.is_none() => {
+                            has_tail = true;
+                        }
+                        SegKind::Integer | SegKind::Float | SegKind::Binary => {
+                            if let Some(w) = spec.fixed_byte_width() {
+                                min_bytes += w;
+                            } else {
+                                has_dynamic = true;
+                                constrained = true;
+                            }
+                        }
+                        SegKind::Utf8 => {
+                            min_bytes += 1;
+                            has_dynamic = true;
+                            constrained = true;
+                        }
+                    },
+                }
+            }
+            (min_bytes, has_tail, has_dynamic, constrained)
+        } else {
+            let constrained = repeated
+                || pattern.prefix.iter().any(|byte| matches!(byte, BytePattern::Literal(_)));
+            (pattern.prefix.len(), pattern.tail.is_some(), false, constrained)
+        };
+        if self.from.is_some_and(|from| length >= from) || (!has_dynamic && !tail && self.exact.contains(&length)) {
             return false;
         }
-        if !repeated && !pattern.prefix.iter().any(|byte| matches!(byte, BytePattern::Literal(_))) {
+        if !constrained && !has_dynamic {
             if tail {
                 self.from = Some(length);
             } else {

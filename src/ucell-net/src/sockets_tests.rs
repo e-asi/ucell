@@ -329,3 +329,67 @@ fn vectored_write_waits_for_flush_under_backpressure(){
  assert!(matches!(second, Progress::Complete(Value::Count(8))));
  assert_eq!(writer.flush_calls, 2);
 }
+
+#[test]
+fn ordinary_write_waits_for_flush_under_backpressure(){
+ struct DeferredFlushWriter {
+  written: Vec<u8>,
+  flush_calls: usize,
+ }
+ impl io::Write for DeferredFlushWriter {
+  fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+   self.written.extend_from_slice(buf);
+   Ok(buf.len())
+  }
+  fn flush(&mut self) -> io::Result<()> {
+   self.flush_calls += 1;
+   if self.flush_calls == 1 {
+    Err(io::Error::new(io::ErrorKind::WouldBlock, "tls ciphertext backpressure"))
+   } else {
+    Ok(())
+   }
+  }
+ }
+ let mut writer = DeferredFlushWriter { written: Vec::new(), flush_calls: 0 };
+ let bytes = b"hello-tls";
+ let mut offset = 0usize;
+ let first = write(&mut writer, bytes, &mut offset, bytes.len()).unwrap();
+ assert!(matches!(first, Progress::Blocked), "must block when flush returns WouldBlock");
+ assert_eq!(offset, bytes.len());
+ assert_eq!(writer.written, bytes);
+ let second = write(&mut writer, bytes, &mut offset, bytes.len()).unwrap();
+ assert!(matches!(second, Progress::Complete(Value::Count(9))));
+ assert_eq!(writer.flush_calls, 2);
+}
+
+#[test]
+fn flush_interrupted_returns_more_for_requeue(){
+ struct InterruptedFlushWriter {
+  flush_calls: usize,
+ }
+ impl io::Write for InterruptedFlushWriter {
+  fn write(&mut self, buf: &[u8]) -> io::Result<usize> { Ok(buf.len()) }
+  fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+   Ok(bufs.iter().map(|b| b.len()).sum())
+  }
+  fn flush(&mut self) -> io::Result<()> {
+   self.flush_calls += 1;
+   if self.flush_calls == 1 {
+    Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR"))
+   } else {
+    Ok(())
+   }
+  }
+ }
+ let mut w1 = InterruptedFlushWriter { flush_calls: 0 };
+ let mut off = 0usize;
+ assert!(matches!(write(&mut w1, b"abc", &mut off, 3).unwrap(), Progress::More));
+ assert!(matches!(write(&mut w1, b"abc", &mut off, 3).unwrap(), Progress::Complete(Value::Count(3))));
+
+ let mut w2 = InterruptedFlushWriter { flush_calls: 0 };
+ let chunks = vec![b"ab".to_vec(), b"c".to_vec()];
+ let mut ci = 0usize;
+ let mut co = 0usize;
+ assert!(matches!(write_vectored(&mut w2, &chunks, &mut ci, &mut co, 3).unwrap(), Progress::More));
+ assert!(matches!(write_vectored(&mut w2, &chunks, &mut ci, &mut co, 3).unwrap(), Progress::Complete(Value::Count(3))));
+}

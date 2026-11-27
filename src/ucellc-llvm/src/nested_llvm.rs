@@ -3156,7 +3156,7 @@ mod tests{
    result:Some(ValueShape::U64),
   };
   let f=Function{
-   name:"phi_tail".into(),signature:signature.clone(),
+   name:"phi_tail".into(),signature:signature.clone(),file:None,locations:vec![],
    captures:Vec::new(),recoverable:false,
    parameters:vec![Reg(0),Reg(1)],
    kinds:vec![sum,ValueShape::Bool,ValueShape::Bool,
@@ -3211,12 +3211,12 @@ mod tests{
  #[test]
  fn parse_env_flag_distinguishes_off_on_and_invalid_values(){
   use std::ffi::OsStr;
-  assert_eq!(parse_env_flag("UCELL_JIT_POLL",None).unwrap(),false);
+  assert!(!parse_env_flag("UCELL_JIT_POLL",None).unwrap());
   for off in [""," ","0","off","OFF","false","No"]{
-   assert_eq!(parse_env_flag("UCELL_JIT_POLL",Some(OsStr::new(off))).unwrap(),false,"{off}");
+   assert!(!parse_env_flag("UCELL_JIT_POLL",Some(OsStr::new(off))).unwrap(),"{off}");
   }
   for on in ["1"," 1 ","on","ON","true","YES"]{
-   assert_eq!(parse_env_flag("UCELL_JIT_POLL",Some(OsStr::new(on))).unwrap(),true,"{on}");
+   assert!(parse_env_flag("UCELL_JIT_POLL",Some(OsStr::new(on))).unwrap(),"{on}");
   }
   for bad in ["2","flase","enabled","jit"]{
    assert!(parse_env_flag("UCELL_JIT_POLL",Some(OsStr::new(bad))).is_err(),"{bad}");

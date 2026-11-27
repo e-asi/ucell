@@ -180,3 +180,145 @@ test_review_regressions_overflow_utf8_call_and_single(): bool ->
         andalso len(with_call) == 3 andalso with_call[2] == 3
         andalso utf8_lit_ok
         andalso overflow_safe.
+
+match_utf8_dup(b: Binary): bool ->
+    case b of
+        <<_/utf8, x, x, _/binary>> -> true;
+        _ -> false
+    end.
+
+match_len_and_dup(b: Binary): bool ->
+    case b of
+        <<n, x, body:n/binary, x>> -> len(body) == n;
+        _ -> false
+    end.
+
+match_exhaustive_explicit_byte(b: Binary): i64 ->
+    case b of
+        <<>> -> 0;
+        <<_:8, _/binary>> -> 1
+    end.
+
+test_review2_dup_varlen_float_exhaustive_and_utf8_len(): bool ->
+    // #1: 动态段后的重复变量必须比较正确的字节位置，且尾部为空不越界
+    dup_ok = match_utf8_dup(<<65, 7, 7, 0>>)
+        andalso (not match_utf8_dup(<<65, 7, 8, 7>>))
+        andalso match_utf8_dup(<<65, 7, 7>>),
+    // #2: 重复字段与前导长度字段组合
+    len_dup_ok = match_len_and_dup(<<2, 9, 10, 20, 9>>)
+        andalso (not match_len_and_dup(<<2, 9, 10, 20, 8>>)),
+    // #3: /float 字面量按 IEEE-754 浮点值比较，不再把整数位模式当作浮点字面量
+    f1 = <<1.0:32/float>>,
+    float_lit_ok = case clone(f1) of
+        <<1.0:32/float>> -> true;
+        _ -> false
+    end,
+    float_int_ok = case clone(f1) of
+        <<1:32/float>> -> true;
+        _ -> false
+    end,
+    float_rawbits_rejected = case f1 of
+        <<1065353216:32/float>> -> false;
+        _ -> true
+    end,
+    // #4: 显式 <<_:8, _/binary>> 与 <<>> 构成穷尽匹配
+    exhaustive_ok = match_exhaustive_explicit_byte(<<>>) == 0
+        andalso match_exhaustive_explicit_byte(<<42>>) == 1,
+    // #5: UTF-8 码点绑定可用作后续 /binary 段的长度
+    utf8_len_ok = case <<2, 10, 20>> of
+        <<n/utf8, body:n/binary>> -> n == 2 andalso len(body) == 2 andalso body[0] == 10 andalso body[1] == 20;
+        _ -> false
+    end,
+    dup_ok andalso len_dup_ok andalso float_lit_ok andalso float_int_ok
+        andalso float_rawbits_rejected andalso exhaustive_ok andalso utf8_len_ok.
+
+match_dup_len_before(b: Binary): bool ->
+    case b of
+        <<n, n, body:n/binary>> -> len(body) == n;
+        _ -> false
+    end.
+
+match_dup_len_after(b: Binary): bool ->
+    case b of
+        <<n, body:n/binary, n>> -> len(body) == n;
+        _ -> false
+    end.
+
+match_dup_utf8_len(b: Binary): bool ->
+    case b of
+        <<n/utf8, n/utf8, body:n/binary>> -> len(body) == n;
+        _ -> false
+    end.
+
+test_review3_dup_len_float_zero_and_utf8_dup_len(): bool ->
+    // #1: 重复变量本身也是长度字段（负载前、负载后、UTF-8 重复长度）
+    before_ok = match_dup_len_before(<<2, 2, 10, 20>>)
+        andalso (not match_dup_len_before(<<2, 3, 10, 20>>)),
+    after_ok = match_dup_len_after(<<2, 10, 20, 2>>)
+        andalso (not match_dup_len_after(<<2, 10, 20, 3>>)),
+    utf8_ok = match_dup_utf8_len(<<2, 2, 10, 20>>)
+        andalso (not match_dup_utf8_len(<<2, 3, 10, 20>>)),
+    // #2: -0.0 与 0.0 在浮点模式匹配下按 IEEE-754 数值相等（与守卫一致）
+    neg_zero = <<-0.0:32/float>>,
+    float_zero_ok = case neg_zero of
+        <<0.0:32/float>> -> true;
+        _ -> false
+    end,
+    before_ok andalso after_ok andalso utf8_ok andalso float_zero_ok.
+
+test_review4_outer_shadow_nested_option_and_pattern_assign(): bool ->
+    // #1: 外层已存在同名局部变量 n 时，变长模式与模式赋值不再触发 shadows local n
+    n: u64 = 9,
+    case_ok = case <<2, 10, 20>> of
+        <<n, body:n/binary>> -> len(body) == 2 andalso n == 2;
+        _ -> false
+    end,
+    outer_ok = n == 9,
+    <<n, n, first_body:n/binary>> = <<1, 1, 99>>,
+    first_ok = n == 1 andalso first_body[0] == 99,
+    <<n, assign_body:n/binary, n>> = <<2, 10, 20, 2>>,
+    // #2: 嵌套在 Option 中的重复长度段不再触发 UseAfterMove
+    opt: Option<Binary> = Some(<<2, 10, 20, 2>>),
+    opt_ok = case opt of
+        Some(<<k, payload:k/binary, k>>) -> len(payload) == 2 andalso k == 2;
+        _ -> false
+    end,
+    case_ok andalso outer_ok andalso first_ok andalso n == 2 andalso len(assign_body) == 2 andalso opt_ok.
+
+matches_optional_packet(packet: Option<Binary>): bool ->
+    case packet of
+        Some(<<n, body:n/binary, n>>) when len(body) == n -> true;
+        _ -> false
+    end.
+
+test_optional_packet_failure_paths(): bool ->
+    matches_optional_packet(Some(<<0, 0>>))
+        andalso (not matches_optional_packet(Some(<<2, 10, 20, 3>>)))
+        andalso (not matches_optional_packet(Some(<<2, 10>>)))
+        andalso (not matches_optional_packet(None)).
+
+matches_split_packet(header: Binary, payload: Binary): bool ->
+    case {header, payload} of
+        {<<n>>, <<body:n/binary, n>>} -> len(body) == n;
+        _ -> false
+    end.
+
+test_cross_member_length(): bool ->
+    n: u64 = 9,
+    {<<n>>, <<data:n/binary, n>>} = {<<2>>, <<10, 20, 2>>},
+    n == 2 andalso data[1] == 20
+        andalso matches_split_packet(<<0>>, <<0>>)
+        andalso (not matches_split_packet(<<2>>, <<10, 20, 3>>))
+        andalso (not matches_split_packet(<<2>>, <<10>>))
+        andalso (not matches_split_packet(<<>>, <<0>>)).
+
+matches_rounded_f32(data: Binary): bool ->
+    case data of
+        <<1.000000059604644775390626:32/float>> -> true;
+        _ -> false
+    end.
+
+test_float_pattern_rounds_at_segment_width(): bool ->
+    matches_rounded_f32(<<63, 128, 0, 1>>)
+        andalso matches_rounded_f32(<<1.000000059604644775390626:32/float>>)
+        andalso (not matches_rounded_f32(<<63, 128, 0, 0>>)).

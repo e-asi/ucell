@@ -434,10 +434,10 @@ fn service_io<I:Read+Write>(reactor:&mut Reactor,_handle:u64,write_slot:&mut Opt
    Work::Write{bytes,offset,reported}=>if *offset==bytes.len(){
     // The session accepted every plaintext byte; only the wire may lag, and a
     // blocked flush must stay pending instead of being reported as delivered.
-    match io.flush(){Ok(())=>Ok(Progress::Complete(Value::Count(*reported as u64))),Err(error)if matches!(error.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::Interrupted)=>Ok(Progress::Blocked),Err(error)=>Err(error)}
+    match io.flush(){Ok(())=>Ok(Progress::Complete(Value::Count(*reported as u64))),Err(error)if error.kind()==io::ErrorKind::WouldBlock=>Ok(Progress::Blocked),Err(error)if error.kind()==io::ErrorKind::Interrupted=>Ok(Progress::More),Err(error)=>Err(error)}
    }else{write(io,bytes,offset,*reported)},
    Work::WriteVectored{chunks,chunk_idx,offset,reported}=>if *chunk_idx>=chunks.len(){
-    match io.flush(){Ok(())=>Ok(Progress::Complete(Value::Count(*reported as u64))),Err(error)if matches!(error.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::Interrupted)=>Ok(Progress::Blocked),Err(error)=>Err(error)}
+    match io.flush(){Ok(())=>Ok(Progress::Complete(Value::Count(*reported as u64))),Err(error)if error.kind()==io::ErrorKind::WouldBlock=>Ok(Progress::Blocked),Err(error)if error.kind()==io::ErrorKind::Interrupted=>Ok(Progress::More),Err(error)=>Err(error)}
    }else{write_vectored(io,chunks,chunk_idx,offset,*reported)},
    _=>Err(invalid("unsupported write work on this socket")),
   }};
@@ -457,7 +457,14 @@ fn service_io<I:Read+Write>(reactor:&mut Reactor,_handle:u64,write_slot:&mut Opt
 fn write<W:Write>(stream:&mut W,bytes:&[u8],offset:&mut usize,reported:usize)->io::Result<Progress>{
  let start=*offset;
  for _ in 0..TURN_CALLS{
-  if *offset==bytes.len(){return Ok(Progress::Complete(Value::Count(reported as u64)));}
+  if *offset==bytes.len(){
+   return match stream.flush(){
+    Ok(())=>Ok(Progress::Complete(Value::Count(reported as u64))),
+    Err(error) if error.kind()==io::ErrorKind::WouldBlock=>Ok(Progress::Blocked),
+    Err(error) if error.kind()==io::ErrorKind::Interrupted=>Ok(Progress::More),
+    Err(error)=>Err(error),
+   };
+  }
   if *offset-start>=TURN_BYTES{return Ok(Progress::More);}
   let end=bytes.len().min(start+TURN_BYTES);
   match stream.write(&bytes[*offset..end]){Ok(0)=>return Err(io::Error::new(io::ErrorKind::WriteZero,"socket write returned zero")),Ok(count)=>*offset+=count,Err(error)if matches!(error.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::NotConnected)=>return Ok(Progress::Blocked),Err(error)if error.kind()==io::ErrorKind::Interrupted=>{},Err(error)=>return Err(error)}
@@ -472,7 +479,8 @@ fn write_vectored<W:Write>(stream:&mut W,chunks:&[Vec<u8>],chunk_idx:&mut usize,
   if *chunk_idx>=chunks.len(){
    return match stream.flush(){
     Ok(())=>Ok(Progress::Complete(Value::Count(reported as u64))),
-    Err(error) if matches!(error.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::Interrupted)=>Ok(Progress::Blocked),
+    Err(error) if error.kind()==io::ErrorKind::WouldBlock=>Ok(Progress::Blocked),
+    Err(error) if error.kind()==io::ErrorKind::Interrupted=>Ok(Progress::More),
     Err(error)=>Err(error),
    };
   }

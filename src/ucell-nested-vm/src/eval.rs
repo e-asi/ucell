@@ -481,6 +481,10 @@ impl Program{
 
 #[derive(Clone,Copy,Debug,Default)]
 struct Metric{bytes:usize,work:u64}
+pub(super) fn binary_reader_width(op:ucellc_parser::value_builtins::ValueBuiltin)->Option<usize>{
+ use ucellc_parser::value_builtins::ValueBuiltin::*;
+ match op{BinaryReadI64|BinaryReadF64=>Some(8),BinaryReadUtf8Char=>Some(4),_=>None}
+}
 // Bounds shared by interpreted value calls and the JIT codec helper.
 pub(super) fn value_call_budget(input_bytes:usize,input_work:u64)->Result<(u64,usize),Error>{
  let work=work_add(input_work.checked_mul(4).ok_or(Error::FuelExceeded)?,1)?;
@@ -1487,7 +1491,9 @@ impl<'a> Runner<'a>{
   let inputs=self.input(args.iter().copied())?;
   match target{
    CallTarget::Value(_)|CallTarget::Heap(_)|CallTarget::ConstTable(_)|CallTarget::Nif(_)=>{
-    let (work,bytes)=value_call_budget(inputs.bytes,inputs.work)?;
+    let width=if let CallTarget::Value(op)=target{binary_reader_width(op)}else{None};
+    let (budget_bytes,budget_work)=width.map_or((inputs.bytes,inputs.work),|width|(width,width as u64));
+    let (work,bytes)=value_call_budget(budget_bytes,budget_work)?;
     self.charge(work)?;
     let expanded=if matches!(target,CallTarget::Value(ucellc_parser::value_builtins::ValueBuiltin::TermDecodeTokens)){
      ucellc_mir::codecs::expanded_token_scratch(inputs.bytes)
