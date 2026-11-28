@@ -408,7 +408,7 @@ impl Frame{
    let retained=buffers.registers.capacity()*std::mem::size_of::<Option<Value>>()
     +buffers.costs.capacity()*std::mem::size_of::<usize>();
    if retained>0&&retained<=64*1024{
-    self.spare_buffers=Some(buffers);
+    if let Some(previous)=self.spare_buffers.replace(buffers){previous.recycle();}
    }
   }
  }
@@ -783,7 +783,13 @@ impl Frame{
  }
 }
 
-impl Drop for Frame{fn drop(&mut self){if let Some(lifetime)=self.lifetime.get(){lifetime.store(false,Ordering::Release);}}}
+impl Drop for Frame{fn drop(&mut self){
+ if let Some(lifetime)=self.lifetime.get(){lifetime.store(false,Ordering::Release);}
+ // A completed reusable machine is no longer running. Release its
+ // register storage, but never cache a Machine, executable or live Value.
+ if self.finished&&self.reusable{self.recycle_machine();}
+ if let Some(buffers)=self.spare_buffers.take(){buffers.recycle();}
+}}
 
 /// Keep rich request faults across the native callback ABI.
 struct FrameHost<'a>{frame:&'a mut Frame,error:Option<Error>,send_host:Option<&'a dyn DirectSendHost>}

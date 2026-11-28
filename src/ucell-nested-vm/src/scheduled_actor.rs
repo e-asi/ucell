@@ -64,6 +64,9 @@ pub(crate) struct Owner{
  concurrent:Arc<crate::concurrent::Registry>,
  events:Arc<crate::service_events::Journal>,
  directory:ActorDirectory,
+ // Separate exit event queue avoids taking the Owner execution/lifecycle
+ // seal from an Actor worker that is currently holding its state lock.
+ exits:Arc<Mutex<Vec<u64>>>,
  this:Weak<Owner>,
  state:Mutex<ServiceState>,scheduler:SchedulerHandle,waits:Arc<WaitRegistry>,
  timer:Mutex<Option<TimerDriver>>,config:Config,defaults:Arc<Options>,
@@ -78,6 +81,7 @@ impl Owner{
   };
   self.directory.clear();
   for actor in actors.values(){actor.shutdown();}
+  lock(&self.exits).clear();
   self.collect_start_reports(starts.into_iter().map(|call|{call.cancel();call.report()}).collect());
   self.waits.close();
   self.config.process.poll();
@@ -179,7 +183,7 @@ impl Owner{
   let mailbox_quota=core.mailbox_quota();
   let io=lock(&self.io).as_ref().map(|io|io.handle());let local=lock(&self.local).as_ref().map(|local|local.handle());
   Ok(Arc::new_cyclic(|weak|ScheduledActor{id,owner:self.this.clone(),this:weak.clone(),scheduler:self.scheduler.clone(),
-   waits:Arc::clone(&self.waits),timeout:self.config.await_timeout,defaults:Arc::clone(&self.defaults),gate:Arc::clone(&self.gate),
+   waits:Arc::clone(&self.waits),exits:Arc::clone(&self.exits),timeout:self.config.await_timeout,defaults:Arc::clone(&self.defaults),gate:Arc::clone(&self.gate),
    mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),direct_refs:std::sync::OnceLock::new(),cancel_pending:AtomicBool::new(false),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),
    state:Mutex::new(State{core,owns_resources:false,scheduled:false,wait:None,direct_receive:None,last_direct_ref:None,effect:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None}),concurrent:self.concurrent.clone(),io,local,process:self.config.process.clone(),actor_type,fail_stop,isolated}))
  }
@@ -272,7 +276,7 @@ impl Service{
   let concurrent=Arc::new(crate::concurrent::Registry::default());
   let waiters=Arc::clone(&concurrent);
   let timer=TimerDriver::start_with_poll(&waits,config.tick,256,move||{process.poll();waiters.poll();}).map_err(|error|Error::Clock(error.to_string()))?;
-  let owner=Arc::new_cyclic(|this|Owner{concurrent,events:Arc::new(Default::default()),directory:ActorDirectory::default(),this:this.clone(),state:Mutex::new(ServiceState{closed:false,actors:BTreeMap::new(),life:Default::default(),scoped:BTreeMap::new()}),
+  let owner=Arc::new_cyclic(|this|Owner{concurrent,events:Arc::new(Default::default()),directory:ActorDirectory::default(),exits:Arc::new(Mutex::new(Vec::new())),this:this.clone(),state:Mutex::new(ServiceState{closed:false,actors:BTreeMap::new(),life:Default::default(),scoped:BTreeMap::new()}),
    scheduler,waits,timer:Mutex::new(Some(timer)),defaults:Arc::new(config.frame.clone()),config,io:Mutex::new(io),local:Mutex::new(None),domain,lifecycle_reports:AtomicUsize::new(0),gate:Arc::new(release::Gate::default())});
   let weak=Arc::downgrade(&owner);
   vm.register_shutdown_hook(move||{if let Some(owner)=weak.upgrade(){owner.close();}}).map_err(Error::Runtime)?;
@@ -449,6 +453,7 @@ struct State{core:Actor,owns_resources:bool,scheduled:bool,wait:Option<Box<Slot>
 pub struct ScheduledActor{
  concurrent:Arc<crate::concurrent::Registry>,
  id:u64,owner:Weak<Owner>,this:Weak<Self>,scheduler:SchedulerHandle,waits:Arc<WaitRegistry>,
+ exits:Arc<Mutex<Vec<u64>>>,
  timeout:Duration,defaults:Arc<Options>,
  mailbox_quota:Option<Arc<MailboxQuota>>,
  direct_inbox:crate::mpsc_inbox::MpscInbox<DirectMessage>,
@@ -711,6 +716,7 @@ impl ScheduledActor{
   state.effect=None;
  }
  fn close_locked(&self,state:&mut State){
+  if state.closed{return;}
   if state.exit.is_none(){state.exit=Some(ExitReason::Shutdown);}
   if state.exit_context.is_none(){state.exit_context=state.core.current_options().or_else(||state.core.last_options()).map(Box::new);}
   // An idle Actor's previous successful turn no longer owns that request.
@@ -728,6 +734,10 @@ impl ScheduledActor{
   state.core.flush_hot_state();
   state.closed=true;state.scheduled=false;self.scheduled_atomic.store(false,Ordering::Release);self.retire_wait(state);state.core.shutdown();
   if std::mem::take(&mut state.owns_resources){self.concurrent.retire(self.id);}
+  // Publish once, after the exit reason and resources are finalized.
+  // Drop of an unpublished/rejected Actor has no owner map entry and
+  // must not queue an event. A registered Actor has a strong owner Arc.
+  if self.this.strong_count()!=0{lock(&self.exits).push(self.id);}
  }
  fn direct_refs_box(&self)->Arc<Mutex<DirectRefBox>>{
   Arc::clone(self.direct_refs.get_or_init(||Arc::new(Mutex::new(DirectRefBox::default()))))

@@ -511,3 +511,27 @@ fn mailbox_quota_mixes_direct_and_ordinary_messages_without_over_admission(){
  assert_eq!(read.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),WireValue::U64(7));
  service.shutdown();vm.shutdown();
 }
+
+#[test]
+fn actor_exit_events_retire_once_and_preserve_live_directory_entries(){
+ let mut vm=Vm::new(2,32).unwrap();
+ let service=Service::attach(&vm,Config{max_actors:128,..Default::default()}).unwrap();
+ let plan=Arc::new(Plan::compile(&ucellc_parser::parse("actor Root{on Ping()->u64{return 1;}}").unwrap(),"Root",1).unwrap());
+ let image=Arc::new(CodeImage::new(1,[1;32],1,()));
+ let actors=(0..64).map(|_|service.spawn(plan.clone(),image.clone(),8).unwrap()).collect::<Vec<_>>();
+ assert!(lock(&service.owner.exits).is_empty());
+ for actor in actors.iter().step_by(2){
+  assert!(service.stop(actor.id()));
+  actor.stop_with_reason(ExitReason::Shutdown);
+ }
+ assert_eq!(lock(&service.owner.exits).len(),32);
+ service.maintain();
+ assert_eq!(service.lifecycle_stats().actors,32);
+ assert!(lock(&service.owner.exits).is_empty());
+ for (i,actor) in actors.iter().enumerate(){
+  assert_eq!(service.owner.directory.get(actor.id()).is_some(),i%2==1);
+ }
+ service.maintain();
+ assert_eq!(service.lifecycle_stats().actors,32);
+ service.shutdown();vm.shutdown();
+}

@@ -220,7 +220,7 @@ impl Actor{
  }
  /// Flush any batched hot state from fire-and-forget turns back into `ActorStore`.
  pub(crate) fn flush_hot_state(&mut self){
-  self.spare_buffers=None;
+  if let Some(buffers)=self.spare_buffers.take(){(*buffers).recycle();}
   self.cached_burst=None;
   if let Some(hot)=self.hot_state.take(){
    let (revision,original,values)=*hot;
@@ -616,7 +616,7 @@ impl Actor{
  fn finish(&mut self,result:Result<Option<Value>,Fault>)->Poll{
   let mut active=self.current.take().expect("active async turn");
   if let Some(buffers)=active.frame.take_spare_buffers(){
-   self.spare_buffers=Some(Box::new(buffers));
+   if let Some(previous)=self.spare_buffers.replace(Box::new(buffers)){(*previous).recycle();}
   }
   self.flush_logs(&mut active);let execution_failed=result.is_err();
   self.last_stats=active.frame.statistics();
