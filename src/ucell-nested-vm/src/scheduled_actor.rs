@@ -1371,7 +1371,7 @@ impl ScheduledActor{
  fn drain_direct_inbox(&self,state:&mut State){
   // Never wait for a preempted publisher on the scheduler path.
   for _ in 0..512{
-   let Some(msg)=unsafe{self.direct_inbox.pop_ready()} else{break;};
+   let Some(msg)=(unsafe{self.direct_inbox.pop_ready()}) else{break;};
    let _=state.core.admit_direct_send(msg.handler,msg.arguments,msg.options,msg.reservation);
   }
  }

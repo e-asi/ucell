@@ -533,29 +533,48 @@ mod tests{
             Some(residency.pin(id,RetainReason::NativeIo).unwrap())).unwrap();
         peer.write_all(b"request").unwrap();
         let mut read_data=Vec::new();
-        let mut native_event=None;
+        let mut protected=None;
+        let mut written=0usize;
         for _ in 0..30{
             let turns=driver.poll_turns(&epoll,&queue,Duration::from_millis(100))
                 .unwrap();
             for turn in turns{
-                if !turn.read.received.is_empty(){native_event=Some(turn);break;}
+                assert_eq!(turn.token(),token);
+                assert_eq!(turn.image_version(),Some(213));
+                assert!(turn.schedule_error.is_none());
+                assert!(turn.read.error.is_none());
+                assert!(!turn.read.eof);
+                assert!(turn.read.received.len()<=6);
+                if let Some(report)=&turn.write{
+                    assert!(report.written<=3);
+                    written+=report.written;
+                }
+                if !turn.read.received.is_empty(){
+                    // TCP may split the request across readiness turns.
+                    // Preserve the entire stream in delivery order and hold
+                    // one real payload's callback pin through unregister.
+                    read_data.extend_from_slice(&turn.read.received);
+                    let message=turn.dispatch(|_,_,_,_,read,_,_|read.received)
+                        .unwrap();
+                    if protected.is_none(){protected=Some(message);}
+                }
             }
-            if native_event.is_some()&&queue.pending_bytes(token)==0{break;}
+            if read_data.len()>=b"request".len()&&queue.pending_bytes(token)==0{
+                break;
+            }
         }
-        let mut message=native_event.expect("no native epoll read turn");
-        assert!(message.read.received.len()<=6);
-        assert_eq!(message.image_version(),Some(213));
-        let read=std::mem::take(&mut message.read.received);
-        read_data.extend(read);
-        let protected=message.dispatch(move|_,_,_,_,turn,_,_|turn.received)
-            .unwrap();
+        assert_eq!(read_data,b"request");
+        assert_eq!(written,b"response".len());
+        assert_eq!(queue.pending_bytes(token),0);
+        let mut response=[0u8;8];
+        peer.read_exact(&mut response).unwrap();
+        assert_eq!(&response,b"response");
+        let protected=protected.expect("no pinned native epoll read message");
         epoll.unregister(token).unwrap();
-        queue.cancel(token);
+        assert_eq!(queue.cancel(token),0);
         assert!(!residency.reclaim(id));
         drop(protected);
         assert!(residency.reclaim(id));
-        assert!(!read_data.is_empty());
-        assert_eq!(read_data.as_slice(),&b"request"[..read_data.len()]);
     }
     #[test]
     fn accepted_write_without_readiness_rearm_is_identifiably_owned(){
