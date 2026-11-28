@@ -92,7 +92,7 @@ impl EpollAcceptor{
         Ok(Self{
             listener,fd,state:Mutex::new(State{
                 next:1,ready:VecDeque::new(),armed:true,stopped:false,
-            }),capacity,max_per_turn,
+            }),capacity:max_ready,max_per_turn,
         })
     }
     pub fn local_addr(&self)->io::Result<SocketAddr>{
