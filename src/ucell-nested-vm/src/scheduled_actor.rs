@@ -2,7 +2,7 @@
 //! turn and code pin, while relinquishing its scheduler token. The service
 //! owns a bounded registry and clock, and closes all Actors on VM shutdown.
 use std::collections::{BTreeMap,HashMap};
-use std::sync::{Arc,Mutex,MutexGuard,RwLock,Weak,mpsc};
+use std::sync::{Arc,Mutex,MutexGuard,Weak,mpsc};
 use std::sync::atomic::{AtomicBool,AtomicU64,AtomicUsize,Ordering};
 use std::time::{Duration,Instant};
 use ucell_code_lifetime::CodeImage;
@@ -56,19 +56,8 @@ struct ServiceState{closed:bool,actors:BTreeMap<u64,Arc<ScheduledActor>>,life:li
 #[path="service_resource_tests.rs"] mod service_resource_tests;
 pub use release::{CatalogUpdate,CatalogUpgrade,ReleasePhase};
 pub const SHELL_ENTRY_ACTOR:&str="__ucell_shell_actor_entry";
-const DIRECTORY_SHARDS:usize=64;
-struct ActorDirectory{shards:[RwLock<HashMap<u64,Arc<ScheduledActor>>>;DIRECTORY_SHARDS]}
-impl Default for ActorDirectory{
- fn default()->Self{Self{shards:std::array::from_fn(|_|RwLock::new(HashMap::new()))}}
-}
-impl ActorDirectory{
- #[inline]
- fn shard(&self,id:u64)->&RwLock<HashMap<u64,Arc<ScheduledActor>>>{&self.shards[(id as usize)&(DIRECTORY_SHARDS-1)]}
- fn insert(&self,id:u64,actor:Arc<ScheduledActor>){self.shard(id).write().unwrap_or_else(|e|e.into_inner()).insert(id,actor);}
- pub(crate) fn get(&self,id:u64)->Option<Arc<ScheduledActor>>{self.shard(id).read().unwrap_or_else(|e|e.into_inner()).get(&id).cloned()}
- fn remove(&self,id:u64){self.shard(id).write().unwrap_or_else(|e|e.into_inner()).remove(&id);}
- fn clear(&self){for shard in &self.shards{shard.write().unwrap_or_else(|e|e.into_inner()).clear();}}
-}
+#[path="actor_directory.rs"] mod actor_directory;
+type ActorDirectory=actor_directory::Directory<ScheduledActor>;
 struct DirectMessage{handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>,reservation:Option<MailboxReservation>}
 
 pub(crate) struct Owner{
