@@ -6,7 +6,7 @@ mod reclaim;
 mod table;
 
 use crate::{scheduled_actor::Effect, Fault};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::OnceLock;
 use std::sync::{
@@ -48,6 +48,9 @@ impl Resource {
 #[derive(Default)]
 struct Resources {
     entries: HashMap<u64, (u64, Resource)>,
+    // Reverse ownership index, maintained under the same write guard as
+    // entries. Actor retirement visits only that owner's live handles.
+    by_owner: HashMap<u64, HashSet<u64>>,
     reserved: usize,
     rows: usize,
     bytes: usize,
@@ -117,6 +120,7 @@ impl Registry {
             .map_err(|_| "shared resource identities exhausted")?
             .wrapping_mul(*stride);
         state.entries.insert(id, (owner, resource));
+        state.by_owner.entry(owner).or_default().insert(id);
         state.reserved += 1;
         state.rows += rows;
         state.bytes += bytes;
@@ -131,6 +135,12 @@ impl Registry {
             return Err("only the owner can close a matching resource".into());
         }
         let (_, resource) = state.entries.remove(&id).unwrap();
+        let handles = state.by_owner.get_mut(&owner).expect("indexed owner");
+        let indexed = handles.remove(&id);
+        debug_assert!(indexed);
+        if handles.is_empty() {
+            state.by_owner.remove(&owner);
+        }
         drop(state);
         match resource {
             Resource::Table(table) => self.dispose_tables(reclaim::Tables::One(table)),
@@ -147,12 +157,14 @@ impl Registry {
     }
     pub(crate) fn retire(&self, owner: u64) {
         let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
+        let Some(handles) = state.by_owner.remove(&owner) else {
+            return;
+        };
         let mut other = Vec::new();
         let mut tables = Vec::new();
-        for (_, (_, resource)) in state
-            .entries
-            .extract_if(|_, (creator, _)| *creator == owner)
-        {
+        for id in handles {
+            let (creator, resource) = state.entries.remove(&id).expect("indexed resource");
+            debug_assert_eq!(creator, owner);
             match resource {
                 Resource::Table(table) => tables.push(table),
                 resource => other.push(resource),
@@ -276,6 +288,57 @@ mod reclaim_tests {
     use std::sync::mpsc;
     use std::time::Duration;
     use ucell_table::snapshots::Condition;
+
+    #[test]
+    fn owner_index_retirement_preserves_foreign_handles_and_exact_reservations() {
+        let pool = Registry::default();
+        let new_cell = |owner| {
+            let Value::U64(id) = pool.insert(owner, Resource::Atomic(
+                atomic::create("new_u64", &[Value::U64(1)]).unwrap(),
+            )).unwrap() else { panic!("atomic handle") };
+            id
+        };
+        let new_table = |owner| {
+            let Value::U64(id) = pool.insert(owner, Resource::Table(
+                SnapshotTable::new(1, 2, 8),
+            )).unwrap() else { panic!("table handle") };
+            id
+        };
+        let a = new_cell(1);
+        let b = new_table(1);
+        let c = new_table(2);
+        let foreign: Vec<_> = (10..138).map(new_cell).collect();
+        assert!(pool.remove(2, "atomic", a).is_err());
+        assert!(pool.remove(1, "table", a).is_err());
+        assert_eq!(pool.remove(1, "atomic", a).unwrap(), Value::Bool(true));
+        assert_eq!(pool.remove(1, "atomic", a).unwrap(), Value::Bool(false));
+        {
+            let state = pool.resources.read().unwrap();
+            assert_eq!(state.by_owner[&1], HashSet::from([b]));
+            assert_eq!(state.by_owner[&2], HashSet::from([c]));
+            assert_eq!((state.reserved, state.rows, state.bytes), (130, 4, 16));
+        }
+        pool.retire(1);
+        pool.retire(1);
+        pool.retire(999);
+        {
+            let state = pool.resources.read().unwrap();
+            assert!(!state.by_owner.contains_key(&1));
+            assert!(!state.entries.contains_key(&b));
+            assert!(state.entries.contains_key(&c));
+            assert!(foreign.iter().all(|id| state.entries.contains_key(id)));
+            assert_eq!((state.reserved, state.rows, state.bytes), (129, 2, 8));
+        }
+        for (owner, id) in (10..138).zip(foreign) {
+            assert_eq!(pool.remove(owner, "atomic", id).unwrap(), Value::Bool(true));
+        }
+        pool.retire(2);
+        pool.finish();
+        let state = pool.resources.read().unwrap();
+        assert!(state.entries.is_empty());
+        assert!(state.by_owner.is_empty());
+        assert_eq!((state.reserved, state.rows, state.bytes), (0, 0, 0));
+    }
 
     #[test]
     fn empty_but_allocated_table_holds_quotas_until_background_reclamation_finishes() {
