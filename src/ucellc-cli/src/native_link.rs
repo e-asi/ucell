@@ -24,7 +24,7 @@ pub fn build(ir:&str,ll:&Path,output:&Path)->Result<(),String>{
    // Rust's default MSVC target uses the DLL CRT. Both sides must resolve
    // malloc/free through the same CRT when transferring owned buffers.
    command.arg("-fms-runtime-lib=dll");
-   for library in ["kernel32","userenv","ws2_32","bcrypt","ntdll","advapi32"]{command.arg(format!("-l{library}"));}
+   for library in ["kernel32","userenv","ws2_32","bcrypt","ntdll","advapi32","synchronization"]{command.arg(format!("-l{library}"));}
   }else{command.args(["-ldl","-lpthread","-lm"]);}
  }
  let status=command.arg("-o").arg(output).status().map_err(|e|format!("clang not installed or failed to launch: {e}"))?;

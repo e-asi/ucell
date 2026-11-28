@@ -454,6 +454,8 @@ fn compiler_flags_signature()->String{
  let mut flags=vec!["-shared","-O1"];
  if cfg!(windows){
   flags.push("-fms-runtime-lib=dll");
+  // Include the import library in the cache identity when link flags change.
+  flags.push("-lsynchronization");
   #[cfg(feature="native-memory-audit")]
   if std::env::var_os("UCELL_NATIVE_AUDIT_PDB").is_some(){flags.push("-Wl,/DEBUG:FULL");}
  }
@@ -618,7 +620,7 @@ fn compile(ir:&str,entries:usize,config:&Config)->Result<Module,CompileError>{
    for i in 0..entries{exports.push_str(&format!("ucell_native_checkpoint_{i}\n"));}
    std::fs::write(&def,exports).map_err(|e|CompileError::Capability(e.to_string()))?;
    cmd.arg("-fms-runtime-lib=dll").arg(format!("-Wl,/DEF:{}",def.display()));
-   for name in ["kernel32","userenv","ws2_32","bcrypt","ntdll","advapi32"]{cmd.arg(format!("-l{name}"));}
+   for name in ["kernel32","userenv","ws2_32","bcrypt","ntdll","advapi32","synchronization"]{cmd.arg(format!("-l{name}"));}
    #[cfg(feature="native-memory-audit")]if std::env::var_os("UCELL_NATIVE_AUDIT_PDB").is_some(){cmd.arg("-Wl,/DEBUG:FULL");}
    def_path=Some(def);
   }else{cmd.args(["-ldl","-lpthread","-lm"]);}
@@ -666,7 +668,7 @@ fn compile(ir:&str,entries:usize,config:&Config)->Result<Module,CompileError>{
   let def=directory.join(format!("{stem}.def"));let mut exports="EXPORTS\nucell_native_begin_v2\nucell_native_end_v1\n".to_owned();
   #[cfg(feature="native-memory-audit")]exports.push_str("ucell_native_audit_v1\n");
   for i in 0..entries{exports.push_str(&format!("ucell_native_checkpoint_{i}\n"));}std::fs::write(&def,exports).map_err(|e|CompileError::Capability(e.to_string()))?;
-  cmd.arg("-fms-runtime-lib=dll").arg(format!("-Wl,/DEF:{}",def.display()));for name in ["kernel32","userenv","ws2_32","bcrypt","ntdll","advapi32"]{cmd.arg(format!("-l{name}"));}
+  cmd.arg("-fms-runtime-lib=dll").arg(format!("-Wl,/DEF:{}",def.display()));for name in ["kernel32","userenv","ws2_32","bcrypt","ntdll","advapi32","synchronization"]{cmd.arg(format!("-l{name}"));}
   #[cfg(feature="native-memory-audit")]if std::env::var_os("UCELL_NATIVE_AUDIT_PDB").is_some(){cmd.arg("-Wl,/DEBUG:FULL");}
  }else{cmd.args(["-ldl","-lpthread","-lm"]);}
  let status=cmd.arg("-o").arg(&output).status().map_err(|e|CompileError::Capability(e.to_string()))?;

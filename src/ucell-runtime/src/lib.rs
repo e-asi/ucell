@@ -2186,7 +2186,9 @@ mod tests {
         let event=exit_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(event,ActorExit{id:actor.id(),reason:StopReason::ExplicitClose});
         assert!(actor.is_quiescent());
-        assert!(matches!(exit_rx.try_recv(),Err(mpsc::TryRecvError::Disconnected)));
+        // Receiving the event can race with dropping the one-shot sender.
+        // Require eventual disconnect, not a second event or an open channel.
+        assert_eq!(exit_rx.recv_timeout(Duration::from_secs(2)),Err(mpsc::RecvTimeoutError::Disconnected));
         let (late_tx, late_rx)=mpsc::sync_channel(1);
         actor.watch_exit(late_tx).unwrap();
         assert_eq!(late_rx.recv_timeout(Duration::from_secs(2)).unwrap(),event);
