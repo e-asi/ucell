@@ -191,7 +191,7 @@ impl Owner{
   let io=lock(&self.io).as_ref().map(|io|io.handle());let local=lock(&self.local).as_ref().map(|local|local.handle());
   Ok(Arc::new_cyclic(|weak|ScheduledActor{id,owner:self.this.clone(),this:weak.clone(),scheduler:self.scheduler.clone(),
    waits:Arc::clone(&self.waits),timeout:self.config.await_timeout,defaults:Arc::clone(&self.defaults),gate:Arc::clone(&self.gate),
-   mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),direct_refs:std::sync::OnceLock::new(),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),
+   mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),direct_refs:std::sync::OnceLock::new(),cancel_pending:AtomicBool::new(false),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),
    state:Mutex::new(State{core,owns_resources:false,scheduled:false,wait:None,direct_receive:None,last_direct_ref:None,effect:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None}),concurrent:self.concurrent.clone(),io,local,process:self.config.process.clone(),actor_type,fail_stop,isolated}))
  }
  pub(crate) fn spawn_managed(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
@@ -369,6 +369,17 @@ struct DirectRefEntry{
  result:Option<(Result<Option<Value>,Fault>,Instant)>,
  waiting:bool,
  cancel:Arc<AtomicBool>,
+ target:Weak<ScheduledActor>,
+}
+impl DirectRefEntry{
+ // Called by the caller's worker. Never acquire the target's execution
+ // lock here: two mutually requesting Actors could otherwise deadlock.
+ fn cancel(self){
+  if self.result.is_none(){
+   self.cancel.store(true,Ordering::Release);
+   if let Some(target)=self.target.upgrade(){target.signal_direct_cancel();}
+  }
+ }
 }
 #[derive(Default)]
 struct DirectRefBox{
@@ -429,6 +440,7 @@ pub struct ScheduledActor{
  mailbox_quota:Option<Arc<MailboxQuota>>,
  direct_inbox:crate::mpsc_inbox::MpscInbox<DirectMessage>,
  direct_refs:std::sync::OnceLock<Arc<Mutex<DirectRefBox>>>,
+ cancel_pending:AtomicBool,
  scheduled_atomic:AtomicBool,
  closed_atomic:AtomicBool,
  state:Mutex<State>,
@@ -638,6 +650,21 @@ impl ScheduledActor{
   self.schedule_atomic();
   Ok(())
  }
+ // Coalesce cancellation notifications per target. The atomic flag on the
+ // specific request is authoritative; no extra unbounded command queue.
+ fn signal_direct_cancel(&self){
+  self.cancel_pending.store(true,Ordering::Release);
+  self.schedule_atomic();
+ }
+ // The caller of this helper owns state and has just cleared the token
+ // with an AcqRel RMW. A racing producer either observes that clear and
+ // enqueues, or publishes its pending bit before our acquire check.
+ fn rearm_cancel(&self,state:&mut State)->bool{
+  if self.cancel_pending.load(Ordering::Acquire)
+   &&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
+   state.scheduled=true;true
+  }else{false}
+ }
  fn schedule_atomic(&self){
   if self.closed_atomic.load(Ordering::Acquire){return;}
   // Publish even when the token was already true. The consumer's
@@ -844,7 +871,7 @@ impl ScheduledActor{
        let outcome=target.try_admit_or_run_local_request(handler,&mut request.arguments,&cur_opts,||{
         let refs=self.direct_refs_box();
         let cancel=Arc::new(AtomicBool::new(false));
-        lock(&refs).entries.insert(reference,DirectRefEntry{actor_type:target_type,handler,result:None,waiting:false,cancel:Arc::clone(&cancel)});
+        lock(&refs).entries.insert(reference,DirectRefEntry{actor_type:target_type,handler,result:None,waiting:false,cancel:Arc::clone(&cancel),target:Arc::downgrade(&target)});
         inserted_ref=true;
         let mut call_opts=cur_opts.clone();
         call_opts.cancel=Some(cancel);
@@ -874,7 +901,7 @@ impl ScheduledActor{
           lock(&refs).entries.insert(old.reference,DirectRefEntry{
            actor_type:old.actor_type,handler:old.handler,
            result:Some((old.result,old.arrived)),waiting:false,
-           cancel:Arc::new(AtomicBool::new(false)),
+           cancel:Arc::new(AtomicBool::new(false)),target:Weak::new(),
           });
          }
          state.last_direct_ref=Some(Box::new(CompletedDirectRef{
@@ -960,8 +987,10 @@ impl ScheduledActor{
        return state.core.resume(request.ticket,Some(Value::Bool(true))).map_err(|e|crate::async_actor::fault(&e));
       }
       if let Some(refs)=self.direct_refs.get(){
-       if let Some(entry)=lock(refs).entries.remove(&selected){
-        entry.cancel.store(true,Ordering::Release);
+       // Release the caller's Ref lock before notifying the target.
+       let entry=lock(refs).entries.remove(&selected);
+       if let Some(entry)=entry{
+        entry.cancel();
         return state.core.resume(request.ticket,Some(Value::Bool(true))).map_err(|e|crate::async_actor::fault(&e));
        }
       }
@@ -1237,7 +1266,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   let outcome=target.try_admit_or_run_local_request(handler,args,options,||{
    let refs=self.actor.direct_refs_box();
    let cancel=Arc::new(AtomicBool::new(false));
-   lock(&refs).entries.insert(reference,DirectRefEntry{actor_type:target_type,handler,result:None,waiting:false,cancel:Arc::clone(&cancel)});
+   lock(&refs).entries.insert(reference,DirectRefEntry{actor_type:target_type,handler,result:None,waiting:false,cancel:Arc::clone(&cancel),target:Arc::downgrade(&target)});
    inserted_ref=true;
    let mut call_opts=options.clone();
    call_opts.cancel=Some(cancel);
@@ -1265,7 +1294,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
      lock(&refs).entries.insert(old.reference,DirectRefEntry{
       actor_type:old.actor_type,handler:old.handler,
       result:Some((old.result,old.arrived)),waiting:false,
-      cancel:Arc::new(AtomicBool::new(false)),
+      cancel:Arc::new(AtomicBool::new(false)),target:Weak::new(),
      });
     }
     *slot_ref=Some(CompletedDirectRef{
@@ -1377,8 +1406,18 @@ impl ScheduledActor{
  }
  fn drive_locked(&self,state:&mut State,budget:usize)->(bool,bool){
   if state.closed{state.scheduled=false;self.scheduled_atomic.store(false,Ordering::Release);return (false,false);}
+  // A suspended Handler cannot observe its cancel flag by polling itself.
+  // Retire marked queued calls and the matching active turn on its own
+  // worker, before consulting either wait registry or direct reply slots.
+  if self.cancel_pending.load(Ordering::Acquire)&&self.cancel_pending.swap(false,Ordering::AcqRel){
+   if state.core.cancel_marked_requests(){self.retire_wait(state);}
+   if state.stopping&&state.core.pending()==0{self.close_locked(state);return (false,true);}
+  }
   if !state.core.can_fast_direct(){self.drain_direct_inbox(state);}
-  if self.gate.pause.load(Ordering::Acquire)&&state.wait.is_some()&&state.core.parked_control(){state.scheduled=false;self.scheduled_atomic.store(false,Ordering::Release);return (false,false);}
+  if self.gate.pause.load(Ordering::Acquire)&&state.wait.is_some()&&state.core.parked_control(){
+   state.scheduled=false;self.scheduled_atomic.swap(false,Ordering::AcqRel);
+   return (self.rearm_cancel(state),false);
+  }
   if !self.consume(state){
    state.scheduled=false;
    self.scheduled_atomic.swap(false,Ordering::AcqRel);
@@ -1386,7 +1425,7 @@ impl ScheduledActor{
    // Timer/ordinary wait wakeups take the state lock before scheduling.
    let direct_ready=state.direct_receive.as_ref().is_some_and(|w|
     self.direct_refs.get().is_some_and(|r|lock(r).entries.get(&w.reference).is_some_and(|e|e.result.is_some())));
-   if direct_ready&&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
+   if (direct_ready||self.cancel_pending.load(Ordering::Acquire))&&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
     state.scheduled=true;return (true,false);
    }
    return (false,false);
@@ -1407,7 +1446,7 @@ impl ScheduledActor{
    if !state.stopping&&state.core.at_handler_boundary()&&
     (self.gate.pauses_shell_type(self.actor_type)||self.gate.pause_release_mailbox.load(Ordering::Acquire)){
     if let Some(ctx)=&send_ctx{state.last_direct_ref=ctx.take_last_ref();}
-    state.scheduled=false;self.scheduled_atomic.store(false,Ordering::Release);return (false,notify_local);
+    state.scheduled=false;self.scheduled_atomic.swap(false,Ordering::AcqRel);return (self.rearm_cancel(state),notify_local);
    }
    let polled=if state.core.can_fast_direct(){
     if let Some(msg)=unsafe{self.direct_inbox.pop_ready()}{
@@ -1473,7 +1512,7 @@ impl ScheduledActor{
    // Double-check against a concurrent producer whose RMW published a
    // message or reply before the token was cleared.
    let direct_ready=state.direct_receive.as_ref().is_some_and(|w|self.direct_refs.get().is_some_and(|r|lock(r).entries.get(&w.reference).is_some_and(|e|e.result.is_some())));
-   if ((state.wait.is_none()&&state.direct_receive.is_none()&&!unsafe{self.direct_inbox.is_empty_consumer()})||direct_ready)
+   if ((state.wait.is_none()&&state.direct_receive.is_none()&&!unsafe{self.direct_inbox.is_empty_consumer()})||direct_ready||self.cancel_pending.load(Ordering::Acquire))
     &&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
     state.scheduled=true;
     return (true,notify_local);
@@ -1560,5 +1599,60 @@ impl Reply{
   match self.waits.try_complete_rpc_ticket_owned(self.ticket,self.id,bytes){
    Ok(wake)=>Ok(wake),Err((error,bytes))=>{self.bytes=bytes;Err((error,self))},
   }
+ }
+}
+
+#[cfg(test)]
+mod direct_cancel_tests{
+ use super::*;
+
+ #[test]
+ fn direct_cancel_retires_parked_turn_and_queued_call_without_target_lock(){
+  let source="actor Worker{on Hold()->u64{std::process::wait_shutdown();return 1;}on Work(n:u64)->u64{return n;}}";
+  let ast=ucellc_actor::local_actor::prepare(&ucellc_parser::parse(source).unwrap()).unwrap();
+  let catalog=Arc::new(crate::local_actor::Catalog::compile(&ast,Arc::new(CodeImage::new(1,[0;32],1,()))).unwrap());
+  let mut vm=Vm::new(1,32).unwrap();
+  let service=Service::attach_local(&vm,Config{max_actors:8,..Default::default()},catalog.clone(),8,None).unwrap();
+  let actor=service.spawn(catalog.plans()["Worker"].clone(),catalog.image(),8).unwrap();
+  let hold=catalog.plans()["Worker"].contract().handlers.iter().find(|h|h.name=="Hold").unwrap().id;
+  let work=catalog.plans()["Worker"].contract().handlers.iter().find(|h|h.name=="Work").unwrap().id;
+  let entry=|handler,flag:&Arc<AtomicBool>|DirectRefEntry{actor_type:actor.actor_type,handler,result:None,waiting:false,cancel:flag.clone(),target:Arc::downgrade(&actor)};
+  let hold_flag=Arc::new(AtomicBool::new(false));
+  let (held_tx,held_rx)=mpsc::channel();
+  {
+   let mut state=lock(&actor.state);
+   state.core.try_call_callback(hold,vec![],Options{cancel:Some(hold_flag.clone()),..Default::default()},move |res|{let _=held_tx.send(res);}).unwrap();
+   actor.schedule(&mut state);
+  }
+  let until=Instant::now()+Duration::from_secs(2);
+  let ticket=loop{
+   if let Some(ticket)=lock(&actor.state).wait.as_ref().map(|w|w.ticket){break ticket;}
+   assert!(Instant::now()<until,"handler did not park");
+   std::thread::sleep(Duration::from_millis(1));
+  };
+  let queued_flag=Arc::new(AtomicBool::new(false));
+  let (cancel_tx,cancel_rx)=mpsc::channel();
+  let (next_tx,next_rx)=mpsc::channel();
+  {
+   let mut state=lock(&actor.state);
+   state.core.try_call_callback(work,vec![Value::U64(5)],Options{cancel:Some(queued_flag.clone()),..Default::default()},move |res|{let _=cancel_tx.send(res);}).unwrap();
+   state.core.try_call_callback(work,vec![Value::U64(7)],Options::default(),move |res|{let _=next_tx.send(res);}).unwrap();
+   // Deliberately keep the target lock: notification must not acquire it.
+   entry(work,&queued_flag).cancel();
+  }
+  assert!(matches!(cancel_rx.recv_timeout(Duration::from_secs(2)).unwrap(),Err(Fault::Cancelled)));
+  assert!(matches!(held_rx.try_recv(),Err(mpsc::TryRecvError::Empty)));
+  assert!(matches!(next_rx.try_recv(),Err(mpsc::TryRecvError::Empty)));
+  assert_eq!(actor.pending(),2);
+  assert!(actor.waits.is_pending(ticket));
+  {
+   let _state=lock(&actor.state);
+   entry(hold,&hold_flag).cancel();
+  }
+  assert!(matches!(held_rx.recv_timeout(Duration::from_secs(2)).unwrap(),Err(Fault::Cancelled)));
+  assert!(matches!(next_rx.recv_timeout(Duration::from_secs(2)).unwrap(),Ok(Some(Value::U64(7)))));
+  assert!(!actor.waits.is_pending(ticket));
+  assert_eq!(actor.pending(),0);
+  service.shutdown();vm.shutdown();
  }
 }

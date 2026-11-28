@@ -293,6 +293,24 @@ impl Actor{
   self.queue=keep;
   if self.current.as_ref().is_some_and(|active|active.frame.uses_budget(budget)){self.cancel_current()}else{false}
  }
+ // Only called when a target received a direct cancellation signal (or
+ // admission needs to reclaim cancelled mailbox entries). No scans on the
+ // ordinary request path. Keep FIFO order and release each reservation.
+ fn purge_cancelled_queued(&mut self){
+  for _ in 0..self.queue.len(){
+   let queued=self.queue.pop_front().unwrap();
+   if queued.options.cancel.as_ref().is_some_and(|flag|flag.load(Ordering::Acquire)){
+    self.queued_bytes-=queued.bytes;
+    queued.call.reply.send_error(Fault::Cancelled);
+   }else{self.queue.push_back(queued);}
+  }
+ }
+ pub(crate) fn cancel_marked_requests(&mut self)->bool{
+  self.purge_cancelled_queued();
+  if self.current.as_ref().is_some_and(|active|active.frame.execution_options().cancel.as_ref().is_some_and(|flag|flag.load(Ordering::Acquire))){
+   self.cancel_current()
+  }else{false}
+ }
  pub(crate) fn cancel_flag(&mut self,flag:&Arc<AtomicBool>)->bool{
   let mut keep=VecDeque::new();
   while let Some(queued)=self.queue.pop_front(){
@@ -381,14 +399,7 @@ impl Actor{
   on_done:impl FnOnce(Result<Option<Value>,Fault>)+Send+'static,
  )->Result<(),Rejected>{
   if self.mailbox_quota.as_ref().is_some_and(|quota|quota.count()>=self.capacity){
-   let mut keep=VecDeque::with_capacity(self.queue.len());
-   while let Some(queued)=self.queue.pop_front(){
-    if queued.options.cancel.as_ref().is_some_and(|flag|flag.load(std::sync::atomic::Ordering::Acquire)){
-     self.queued_bytes-=queued.bytes;
-     queued.call.reply.send_error(Fault::Cancelled);
-    }else{keep.push_back(queued);}
-   }
-   self.queue=keep;
+   self.purge_cancelled_queued();
   }
   let admitted=(||{
    if self.closed||self.admission_closed{return Err(Fault::Cancelled);}

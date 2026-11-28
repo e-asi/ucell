@@ -43,6 +43,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked -p ucell-nested-vm --lib mutual_concurrent_direct_requests_never_deadlock_workers -- --test-threads=1 |& tee target/actor-perf-smoke/mutual-request.log
+          cargo test --locked -p ucell-nested-vm --lib direct_cancel_retires_parked_turn_and_queued_call_without_target_lock -- --test-threads=1 |& tee target/actor-perf-smoke/direct-cancel.log
           cargo test --locked -p ucell-nested-vm --lib direct_receive_timeout_wakes_without_reply_or_subsequent_messages -- --test-threads=1 |& tee target/actor-perf-smoke/timeout.log
           cargo test --locked -p ucell-nested-vm --lib lock_free_direct_send_never_blocks_on_busy_target_actor_and_delivers_all_messages -- --test-threads=1 |& tee target/actor-perf-smoke/direct-send.log
           cargo test --locked -p ucell-nested-vm --lib shared_credit_ -- --test-threads=1 |& tee target/actor-perf-smoke/shared-credit.log
