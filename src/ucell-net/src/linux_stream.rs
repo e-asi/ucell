@@ -65,8 +65,13 @@ pub struct QueueStats{
     pub pending_messages:usize,
     pub closed:bool,
 }
+#[derive(Default)]
+struct ConnectionQueue{
+    items:VecDeque<Pending>,
+    remaining:usize,
+}
 struct QueueState{
-    pending:HashMap<EpollToken,VecDeque<Pending>>,
+    pending:HashMap<EpollToken,ConnectionQueue>,
     total:usize,
     messages:usize,
     closed:bool,
@@ -124,14 +129,15 @@ impl EpollWriteQueue{
                 Err(QueueReject::Full)
             }else{
                 let connection_used=state.pending.get(&token)
-                    .map(|items|items.iter().map(Pending::remaining).sum::<usize>())
+                    .map(|queue|queue.remaining)
                     .unwrap_or(0);
                 if connection_used.checked_add(size)
                     .filter(|n|*n<=self.per_connection_budget).is_none(){
                     Err(QueueReject::ConnectionFull)
                 }else{
-                    state.pending.entry(token).or_default()
-                        .push_back(entry.take().expect("admitted pending"));
+                    let queue=state.pending.entry(token).or_default();
+                    queue.items.push_back(entry.take().expect("admitted pending"));
+                    queue.remaining+=size;
                     state.total+=size;
                     state.messages+=1;
                     Ok(())
@@ -169,8 +175,9 @@ impl EpollWriteQueue{
             // queue state mutex prevents competing flushes/enqueues
             // from overtaking this token's earlier writes.
             let mut queue=queue;
+            let mut interruptions=0usize;
             while written<self.turn_budget{
-                let Some(front)=queue.front_mut() else{break;};
+                let Some(front)=queue.items.front_mut() else{break;};
                 let chunk=(self.turn_budget-written).min(front.remaining());
                 match lease.write_nonblocking(
                     &front.bytes[front.offset..front.offset+chunk]
@@ -185,12 +192,19 @@ impl EpollWriteQueue{
                         front.offset+=size;
                         written+=size;
                         state.total-=size;
+                        queue.remaining-=size;
+                        interruptions=0;
                         if front.remaining()==0{
-                            completed.push(queue.pop_front().expect("front"));
+                            completed.push(queue.items.pop_front().expect("front"));
                             state.messages-=1;
                         }
                     }
-                    Err(error) if error.kind()==io::ErrorKind::Interrupted=>continue,
+                    Err(error) if error.kind()==io::ErrorKind::Interrupted=>{
+                        interruptions+=1;
+                        // Bound the time spent under the global queue mutex even
+                        // when signals repeatedly interrupt the same syscall.
+                        if interruptions>=16{blocked=true;break;}
+                    }
                     Err(error) if error.kind()==io::ErrorKind::WouldBlock=>{
                         blocked=true;break;
                     }
@@ -199,8 +213,8 @@ impl EpollWriteQueue{
                     }
                 }
             }
-            let left=queue.iter().map(Pending::remaining).sum::<usize>();
-            if !queue.is_empty(){state.pending.insert(token,queue);}
+            let left=queue.remaining;
+            if !queue.items.is_empty(){state.pending.insert(token,queue);}
             left
         };
         let count=completed.len();
@@ -223,9 +237,7 @@ impl EpollWriteQueue{
     }
     pub fn pending_bytes(&self,token:EpollToken)->usize{
         let state=lock(&self.state);
-        state.pending.get(&token).map(|q|
-            q.iter().map(Pending::remaining).sum()
-        ).unwrap_or(0)
+        state.pending.get(&token).map_or(0,|q|q.remaining)
     }
     pub fn stats(&self)->QueueStats{
         let state=lock(&self.state);
@@ -240,12 +252,11 @@ impl EpollWriteQueue{
         let detached={
             let mut state=lock(&self.state);
             let queue=state.pending.remove(&token).unwrap_or_default();
-            let bytes=queue.iter().map(Pending::remaining).sum::<usize>();
-            state.total-=bytes;
-            state.messages-=queue.len();
+            state.total-=queue.remaining;
+            state.messages-=queue.items.len();
             queue
         };
-        let count=detached.len();
+        let count=detached.items.len();
         drop(detached);
         count
     }
@@ -320,27 +331,31 @@ impl EpollIoDriver{
             received:Vec::new(),eof:false,would_block:false,
             budget_exhausted:false,error:None,
         };
-        let mut scratch=vec![0u8;self.read_chunk];
         let mut interruptions=0usize;
         while turn.received.len()<self.max_read_bytes{
-            let limit=(self.max_read_bytes-turn.received.len())
-                .min(scratch.len());
-            match lease.read_nonblocking(&mut scratch[..limit]){
-                Ok(0)=>{turn.eof=true;break;}
+            let start=turn.received.len();
+            let limit=(self.max_read_bytes-start).min(self.read_chunk);
+            // Read straight into initialized spare space in the final buffer.
+            // Truncate on every outcome; never publish unreceived bytes.
+            turn.received.resize(start+limit,0);
+            let result=lease.read_nonblocking(&mut turn.received[start..]);
+            match result{
+                Ok(0)=>{turn.received.truncate(start);turn.eof=true;break;}
                 Ok(bytes)=>{
-                    turn.received.extend_from_slice(&scratch[..bytes]);
+                    turn.received.truncate(start+bytes);
                     interruptions=0;
                 }
-                Err(error) if error.kind()==io::ErrorKind::WouldBlock=>{
-                    turn.would_block=true;break;
-                }
-                Err(error) if error.kind()==io::ErrorKind::Interrupted=>{
-                    interruptions+=1;
-                    if interruptions>=16{
-                        turn.error=Some(error);break;
+                Err(error)=>{
+                    turn.received.truncate(start);
+                    match error.kind(){
+                        io::ErrorKind::WouldBlock=>{turn.would_block=true;break;}
+                        io::ErrorKind::Interrupted=>{
+                            interruptions+=1;
+                            if interruptions>=16{turn.error=Some(error);break;}
+                        }
+                        _=>{turn.error=Some(error);break;}
                     }
                 }
-                Err(error)=>{turn.error=Some(error);break;}
             }
         }
         turn.budget_exhausted=turn.received.len()==self.max_read_bytes;
@@ -495,6 +510,34 @@ mod tests{
         assert_eq!(queue.cancel(token),1);
         assert_eq!(registry.pins(id),Ok(0));
         assert!(registry.reclaim(id));
+    }
+    #[test]
+    fn epoll_write_pending_counters_match_partial_flush_and_reuse(){
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer,_)=listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let epoll=EpollReactor::new(1,8).unwrap();
+        let token=epoll.register(client,EpollInterest::WRITE).unwrap();
+        let queue=EpollWriteQueue::new(1024,512,128,3).unwrap();
+        for i in 0..128u8{queue.enqueue(token,vec![i;4],None).unwrap();}
+        assert_eq!(queue.pending_bytes(token),512);
+        assert_eq!(queue.enqueue(token,vec![0],None).unwrap_err().reason,QueueReject::ConnectionFull);
+        let lease=epoll.socket(token).unwrap();
+        let report=queue.flush(token,&lease).unwrap();
+        assert_eq!((report.written,report.completed,report.remaining),(3,0,509));
+        assert_eq!(queue.stats().pending_bytes,509);
+        queue.enqueue(token,vec![99;3],None).unwrap();
+        assert_eq!(queue.pending_bytes(token),512);
+        let mut sent=[1u8;3];peer.read_exact(&mut sent).unwrap();
+        assert_eq!(sent,[0;3]);
+        assert_eq!(queue.cancel(token),129);
+        assert_eq!(queue.stats().pending_bytes,0);
+        assert_eq!(queue.stats().pending_messages,0);
+        queue.enqueue(token,vec![5;4],None).unwrap();
+        assert_eq!(queue.pending_bytes(token),4);
+        assert_eq!(queue.cancel(token),1);
+        epoll.unregister(token).unwrap();
     }
     #[test]
     fn cancel_and_shutdown_recover_all_queue_memory(){
