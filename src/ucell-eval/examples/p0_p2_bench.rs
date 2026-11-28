@@ -66,6 +66,7 @@ fn bench_p0_internal_send_burst(workers: usize) {
     .unwrap();
     let pairs = support::option("--pairs", 8) as usize;
     let per_pair = support::option("--per-pair", 20_000);
+    assert!((1..=32).contains(&pairs) && per_pair > 0, "invalid send workload");
     let total_msgs = pairs as u64 * per_pair;
     let sinks: Vec<Arc<ScheduledActor>> = (0..pairs)
         .map(|_| service.spawn(catalog.plans()["Sink"].clone(), Arc::clone(&image), 0).unwrap())
@@ -132,7 +133,8 @@ fn bench_p0_internal_send_burst(workers: usize) {
 /// P0-2: 1,000,000 Actor creation + RSS memory + random wakeup.
 fn bench_p0_million_actors(workers: usize) {
     let count: usize = support::option("--million", 1_000_000) as usize;
-    let source = "actor Leaf { state { v: u64 = 0; } on Set(x: u64) { state.v = x; } on Get() -> u64 { return state.v; } }";
+    assert!(count > 0, "actor count must be positive");
+    let source = "actor Leaf { state { v: u64 = 0; } on Set(x: u64) -> u64 { state.v = x; return state.v; } on Get() -> u64 { return state.v; } }";
     let (catalog, image) = compile_catalog(source);
     let mut vm = Vm::new(workers, 128).unwrap();
     let service = Service::attach_local(
@@ -157,22 +159,32 @@ fn bench_p0_million_actors(workers: usize) {
     let spawn_elapsed = t0.elapsed();
     let rss_after = rss_bytes();
     let delta = rss_after.saturating_sub(rss_before);
-    // Wake up 10,000 strided actors across the 1M population
+    // Deterministic strided access, not random. Count only completed turns.
     let wake_count = 10_000usize.min(count);
     let stride = (count / wake_count).max(1);
+    let set_output = plan.contract().handlers[0].output.clone().unwrap();
+    let get_output = plan.contract().handlers[1].output.clone().unwrap();
+    let mut calls = Vec::with_capacity(wake_count);
     let t_wake = Instant::now();
     for i in 0..wake_count {
         let a = &actors[i * stride];
-        let c = a.try_call(1, vec![Value::U64(i as u64)]).unwrap();
-        let _ = c;
+        calls.push(a.try_call(1, vec![Value::U64(i as u64 + 1)]).unwrap());
     }
-    // Verify last woken actor finishes cleanly
-    let last = &actors[(wake_count - 1) * stride];
-    let check = last.try_call(2, vec![]).unwrap();
-    check.receiver().recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+    for (i, call) in calls.into_iter().enumerate() {
+        let wire = call.receiver().recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
+        let value = ucellc_actor::nested_contract::decode_typed(&set_output, &wire).unwrap();
+        assert_eq!(value, Value::U64(i as u64 + 1), "wake reply mismatch");
+    }
     let wake_elapsed = t_wake.elapsed();
+    // Verify all committed states outside the timed interval.
+    for i in 0..wake_count {
+        let call = actors[i * stride].try_call(2, vec![]).unwrap();
+        let wire = call.receiver().recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
+        let value = ucellc_actor::nested_contract::decode_typed(&get_output, &wire).unwrap();
+        assert_eq!(value, Value::U64(i as u64 + 1), "wake state mismatch");
+    }
     println!(
-        "{{\"runtime\":\"ucell_vm\",\"bench\":\"p0_million_actors\",\"actors\":{count},\"wall_ms\":{:.3},\"spawns_per_sec\":{:.1},\"rss_delta_bytes\":{delta},\"bytes_per_actor\":{:.1},\"struct_bytes\":{},\"wake_10k_ms\":{:.3}}}",
+        "{{\"runtime\":\"ucell_vm\",\"bench\":\"p0_million_actors\",\"actors\":{count},\"wall_ms\":{:.3},\"spawns_per_sec\":{:.1},\"rss_delta_bytes\":{delta},\"bytes_per_actor\":{:.1},\"struct_bytes\":{},\"workers\":{workers},\"wake_count\":{wake_count},\"wake_10k_ms\":{:.3},\"wake_all_verified\":true}}",
         spawn_elapsed.as_secs_f64() * 1000.0,
         count as f64 / spawn_elapsed.as_secs_f64(),
         delta as f64 / count as f64,
@@ -263,6 +275,7 @@ fn bench_p2_table_owner_crash_storm(workers: usize) {
         let service_ref = &service;
         let owner_plan = catalog.plans()["TableOwner"].clone();
         let img_ref = &image;
+        let alloc_output = owner_plan.contract().handlers[0].output.clone().unwrap();
         let storm = scope.spawn(move || {
             let mut retired = 0u64;
             for _ in 0..200 {
@@ -270,8 +283,10 @@ fn bench_p2_table_owner_crash_storm(workers: usize) {
                     .spawn(Arc::clone(&owner_plan), Arc::clone(img_ref), 0)
                     .unwrap();
                 let c = owner.try_call(1, vec![]).unwrap();
-                let _ = c.receiver().recv_timeout(Duration::from_secs(5));
-                service_ref.stop(owner.id());
+                let wire = c.receiver().recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+                let value = ucellc_actor::nested_contract::decode_typed(&alloc_output, &wire).unwrap();
+                assert_eq!(value, Value::Ok(Box::new(Value::Bool(true))));
+                assert!(service_ref.stop(owner.id()), "table owner was not retired");
                 retired += 1;
             }
             stop_ref.store(true, std::sync::atomic::Ordering::Relaxed);

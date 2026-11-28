@@ -100,9 +100,8 @@ fn bench_p1_preemption_p99(workers: usize) {
                 let mut seed = (idx as u64) + 37;
                 while !stop_ref.load(Ordering::Relaxed) {
                     let c = h.try_call(1, vec![Value::U64(8192), Value::U64(seed)]).unwrap();
-                    if c.receiver().recv_timeout(Duration::from_secs(5)).is_ok() {
-                        long_ref.fetch_add(1, Ordering::Relaxed);
-                    }
+                    c.receiver().recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+                    long_ref.fetch_add(1, Ordering::Relaxed);
                     seed = seed.wrapping_add(1);
                 }
             }));
@@ -236,8 +235,7 @@ fn bench_p1_large_payload(workers: usize, payload_bytes: usize, iters: usize) {
     let elapsed = t0.elapsed();
     let rss_after = rss_bytes();
 
-    // Separate single-pair sequential RTT probe (500 single-round calls) so
-    // per-call RTT and P99 are never conflated with 4-pair aggregate wall/ops.
+    // HOST -> Relay -> Receiver -> Relay -> HOST probe, not internal RTT.
     let rtt_samples = 500usize;
     let mut rtt_lats = Vec::with_capacity(rtt_samples);
     let rtt_tref = Value::Record(vec![Value::U64(domain), Value::U64(receivers[0].id())]);
@@ -259,7 +257,7 @@ fn bench_p1_large_payload(workers: usize, payload_bytes: usize, iters: usize) {
     let total_ops = pairs as u64 * per_pair;
     let mb_per_sec = (total_ops as f64 * payload_bytes as f64) / (1024.0 * 1024.0) / elapsed.as_secs_f64();
     println!(
-        "{{\"runtime\":\"ucell_vm\",\"bench\":\"p1_large_payload_{}k\",\"workers\":{workers},\"pairs\":{pairs},\"payload_bytes\":{payload_bytes},\"ops\":{total_ops},\"wall_ms\":{:.3},\"ops_per_sec\":{:.1},\"mb_per_sec\":{:.1},\"single_rtt_mean_us\":{:.3},\"single_rtt_p50_us\":{:.3},\"single_rtt_p95_us\":{:.3},\"single_rtt_p99_us\":{:.3},\"rss_delta_bytes\":{}}}",
+        "{{\"runtime\":\"ucell_vm\",\"bench\":\"p1_large_payload_{}k\",\"workers\":{workers},\"pairs\":{pairs},\"payload_bytes\":{payload_bytes},\"ops\":{total_ops},\"wall_ms\":{:.3},\"ops_per_sec\":{:.1},\"mb_per_sec\":{:.1},\"single_rtt_mean_us\":{:.3},\"single_rtt_p50_us\":{:.3},\"single_rtt_p95_us\":{:.3},\"single_rtt_p99_us\":{:.3},\"single_rtt_scope\":\"host_relay_receiver_roundtrip\",\"rss_delta_bytes\":{}}}",
         payload_bytes / 1024,
         elapsed.as_secs_f64() * 1000.0,
         total_ops as f64 / elapsed.as_secs_f64(),

@@ -1101,7 +1101,9 @@ struct InlineSendCtx<'a>{
  owner:Option<Arc<Owner>>,
  local:Option<&'a crate::local_actor::Handle>,
  uses_wait_any:bool,
- last_direct_ref:std::cell::RefCell<Option<Box<CompletedDirectRef>>>,
+ // Slice-local reply is consumed without a heap allocation. Persist only
+ // an unconsumed reply at a suspension/slice boundary in the cold Actor state.
+ last_direct_ref:std::cell::RefCell<Option<CompletedDirectRef>>,
  cache:std::cell::RefCell<InlineSendCache>,
  req_cache:std::cell::RefCell<InlineSendCache>,
  recv_cache:std::cell::RefCell<InlineRecvCache>,
@@ -1113,14 +1115,14 @@ impl<'a> InlineSendCtx<'a>{
    owner:actor.owner.upgrade(),
    local:actor.local.as_ref(),
    uses_wait_any,
-   last_direct_ref:std::cell::RefCell::new(last_direct_ref),
+   last_direct_ref:std::cell::RefCell::new(last_direct_ref.map(|value| *value)),
    cache:std::cell::RefCell::new(InlineSendCache{callee_ptr:0,callee_len:0,target_type:0,handler:0,slot:u64::MAX,target:None}),
    req_cache:std::cell::RefCell::new(InlineSendCache{callee_ptr:0,callee_len:0,target_type:0,handler:0,slot:u64::MAX,target:None}),
    recv_cache:std::cell::RefCell::new(InlineRecvCache{callee_ptr:0,callee_len:0,target_type:0,handler:0,unwrap:false}),
   }
  }
- fn take_last_ref(&self)->Option<Box<CompletedDirectRef>>{self.last_direct_ref.borrow_mut().take()}
- fn put_last_ref(&self,val:Option<Box<CompletedDirectRef>>){*self.last_direct_ref.borrow_mut()=val;}
+ fn take_last_ref(&self)->Option<Box<CompletedDirectRef>>{self.last_direct_ref.borrow_mut().take().map(Box::new)}
+ fn put_last_ref(&self,val:Option<Box<CompletedDirectRef>>){*self.last_direct_ref.borrow_mut()=val.map(|value| *value);}
 }
 impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
  fn send_inline(&self,callee:&str,domain:u64,slot:u64,arguments:crate::owned_async::DirectArgs,options:&Options)->Result<(),Fault>{
@@ -1252,9 +1254,9 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
       cancel:Arc::new(AtomicBool::new(false)),
      });
     }
-    *slot_ref=Some(Box::new(CompletedDirectRef{
+    *slot_ref=Some(CompletedDirectRef{
      reference,actor_type:target_type,handler,result:res,arrived:Instant::now(),
-    }));
+    });
     let ref_val=Value::Record(reference.parts().into_iter().map(Value::U64).collect());
     Ok(InlineOpOutcome::Done(Some(ref_val)))
    }

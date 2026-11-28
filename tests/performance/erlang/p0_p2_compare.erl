@@ -19,11 +19,20 @@ main() ->
         "{\"runtime\":\"erlang\",\"context\":\"p0_p2\",\"schedulers\":~p,\"clock_resolution_ns\":~p}~n",
         [Schedulers, clock_resolution()]
     ),
-    bench_p0_internal_send_burst(8, 20000, 5),
+    Args = init:get_plain_arguments(),
+    Pairs = option("--pairs", 8, Args),
+    PerPair = option("--per-pair", 20000, Args),
+    Count = option("--million", 1000000, Args),
+    true = (Pairs > 0 andalso Pairs =< 32 andalso PerPair > 0 andalso Count > 0),
+    bench_p0_internal_send_burst(Pairs, PerPair, 5),
     bench_p0_deep_ref_selective(5000, 2000, 5),
     bench_p2_ets_crash_storm(200, 3),
-    bench_p0_million_actors(1000000),
+    bench_p0_million_actors(Count),
     halt(0).
+
+option(Key, _Default, [Key, Value | _]) -> list_to_integer(Value);
+option(Key, Default, [_ | Rest]) -> option(Key, Default, Rest);
+option(_, Default, []) -> Default.
 
 %% Smallest non-zero step the monotonic clock can report.
 clock_resolution() ->
@@ -48,7 +57,8 @@ wait_tick(T0) ->
 sink_loop(Total) ->
     receive
         {push, V} -> sink_loop(Total + V);
-        {total, From, Ref} -> From ! {Ref, Total}, ok
+        {total, From, Ref} -> From ! {Ref, Total}, sink_loop(Total);
+        stop -> ok
     end.
 
 blast_send(_Target, 0) -> ok;
@@ -59,23 +69,33 @@ blast_send(Target, N) ->
 run_send_burst(Pairs, PerPair) ->
     Sinks = [spawn(fun() -> sink_loop(0) end) || _ <- lists:seq(1, Pairs)],
     Parent = self(),
-    T0 = erlang:monotonic_time(nanosecond),
     Senders = [spawn(fun() ->
-        S0 = erlang:monotonic_time(nanosecond),
+        receive go -> ok end,
         blast_send(S, PerPair),
-        S1 = erlang:monotonic_time(nanosecond),
-        Parent ! {sent, self(), S1 - S0}
+        Parent ! {sent, self()}
     end) || S <- Sinks],
-    SendNs = lists:max([receive {sent, P, D} -> D end || P <- Senders]),
-    Sum = lists:sum([begin
-        Ref = make_ref(),
-        S ! {total, self(), Ref},
-        receive {Ref, V} -> V end
-    end || S <- Sinks]),
+    T0 = erlang:monotonic_time(nanosecond),
+    lists:foreach(fun(P) -> P ! go end, Senders),
+    lists:foreach(fun(P) -> receive {sent, P} -> ok after 30000 -> error(sender_timeout) end end, Senders),
+    SendNs = erlang:monotonic_time(nanosecond) - T0,
+    Deadline = erlang:monotonic_time(millisecond) + 30000,
+    Sum = lists:sum([wait_sink(S, PerPair, Deadline) || S <- Sinks]),
     T2 = erlang:monotonic_time(nanosecond),
     Total = Pairs * PerPair,
     Total = Sum,
+    lists:foreach(fun(P) -> P ! stop end, Sinks),
     #{wall_ns => T2 - T0, send_ns => SendNs}.
+
+wait_sink(S, Expected, Deadline) ->
+    true = (erlang:monotonic_time(millisecond) < Deadline),
+    Ref = make_ref(),
+    S ! {total, self(), Ref},
+    receive
+        {Ref, Expected} -> Expected;
+        {Ref, V} when V < Expected -> wait_sink(S, Expected, Deadline);
+        {Ref, V} -> error({sink_overcount, V, Expected})
+    after 30000 -> error(sink_timeout)
+    end.
 
 bench_p0_internal_send_burst(Pairs, PerPair, Reps) ->
     Samples = [run_send_burst(Pairs, PerPair) || _ <- lists:seq(1, Reps)],
@@ -85,8 +105,8 @@ bench_p0_internal_send_burst(Pairs, PerPair, Reps) ->
     io:format(
         "{\"runtime\":\"erlang\",\"bench\":\"p0_internal_send_burst\",\"pairs\":~p,"
         "\"per_pair\":~p,\"msgs\":~p,\"reps\":~p,\"wall_ms\":~.3f,\"send_ms\":~.3f,"
-        "\"per_send_ns\":~.1f,\"msgs_per_sec\":~.1f}~n",
-        [Pairs, PerPair, Total, Reps, Wall / 1.0e6, Send / 1.0e6, Send / PerPair,
+        "\"aggregate_send_wall_ns_per_message\":~.1f,\"msgs_per_sec\":~.1f}~n",
+        [Pairs, PerPair, Total, Reps, Wall / 1.0e6, Send / 1.0e6, Send / Total,
          Total / (Wall / 1.0e9)]
     ).
 
@@ -149,12 +169,17 @@ run_ets_crash_storm(Owners) ->
     T0 = erlang:monotonic_time(nanosecond),
     Storm = spawn(fun() ->
         lists:foreach(fun(_) ->
-            P = spawn(fun() ->
+            Creator = self(),
+            {P, Mon} = spawn_monitor(fun() ->
                 T = ets:new(tmp, [set, public]),
                 lists:foreach(fun(I) -> ets:insert(T, {I, <<"payload-data-0123456789">>}) end, lists:seq(0, 63)),
+                Creator ! {ready, self(), T},
                 receive done -> ok end
             end),
-            exit(P, kill)
+            Table = receive {ready, P, TId} -> TId; {'DOWN', Mon, process, P, Reason} -> error({owner_failed, Reason}) after 30000 -> error(owner_timeout) end,
+            exit(P, kill),
+            receive {'DOWN', Mon, process, P, killed} -> ok after 30000 -> error(retire_timeout) end,
+            undefined = ets:info(Table)
         end, lists:seq(1, Owners)),
         atomics:put(StopRef, 1, 1),
         Parent ! storm_done
@@ -192,16 +217,16 @@ player_tick_loop(Player, StopRef, Acc) ->
 %% P0-2: 1,000,000 processes.
 %% `erlang:memory(total)` is the emulator's own allocation total, not process
 %% RSS, so it must never be compared against an OS RSS delta without a note.
-idle_loop() ->
+idle_loop(Value) ->
     receive
-        {set, _V} -> idle_loop();
-        {get, From, Ref} -> From ! {Ref, 1}, idle_loop();
+        {set, From, Ref, V} -> From ! {Ref, V}, idle_loop(V);
+        {get, From, Ref} -> From ! {Ref, Value}, idle_loop(Value);
         stop -> ok
     end.
 
 spawn_n(0, Acc) -> Acc;
 spawn_n(N, Acc) ->
-    P = spawn(fun idle_loop/0),
+    P = spawn(fun() -> idle_loop(0) end),
     spawn_n(N - 1, [P | Acc]).
 
 bench_p0_million_actors(Count) ->
@@ -213,24 +238,30 @@ bench_p0_million_actors(Count) ->
     TotalAfter = erlang:memory(total),
     Delta = max(0, TotalAfter - TotalBefore),
     Arr = list_to_tuple(Pids),
-    WakeCount = 10000,
+    WakeCount = min(10000, Count),
     Stride = Count div WakeCount,
     TW0 = erlang:monotonic_time(nanosecond),
-    lists:foreach(fun(I) ->
+    Calls = [begin
         P = element(I * Stride + 1, Arr),
-        P ! {set, I}
-    end, lists:seq(0, WakeCount - 1)),
-    LastP = element((WakeCount - 1) * Stride + 1, Arr),
-    Ref = make_ref(),
-    LastP ! {get, self(), Ref},
-    receive {Ref, _} -> ok end,
+        Ref = make_ref(),
+        P ! {set, self(), Ref, I + 1},
+        {P, Ref, I + 1}
+    end || I <- lists:seq(0, WakeCount - 1)],
+    lists:foreach(fun({_P, R, Expected}) ->
+        receive {R, Expected} -> ok; {R, Other} -> error({wake_reply_mismatch, Other}) after 30000 -> error(wake_timeout) end
+    end, Calls),
     TW1 = erlang:monotonic_time(nanosecond),
+    lists:foreach(fun({P, _, Expected}) ->
+        R = make_ref(),
+        P ! {get, self(), R},
+        receive {R, Expected} -> ok; {R, Other} -> error({wake_state_mismatch, Other}) after 30000 -> error(get_timeout) end
+    end, Calls),
     io:format(
         "{\"runtime\":\"erlang\",\"bench\":\"p0_million_actors\",\"actors\":~p,"
         "\"wall_ms\":~.3f,\"spawns_per_sec\":~.1f,\"beam_memory_delta_bytes\":~p,"
-        "\"bytes_per_actor\":~.1f,\"wake_10k_ms\":~.3f}~n",
+        "\"bytes_per_actor\":~.1f,\"wake_count\":~p,\"wake_10k_ms\":~.3f,\"wake_all_verified\":true}~n",
         [Count, (T1 - T0) / 1.0e6, Count / ((T1 - T0) / 1.0e9), Delta,
-         Delta / Count, (TW1 - TW0) / 1.0e6]
+         Delta / Count, WakeCount, (TW1 - TW0) / 1.0e6]
     ),
     lists:foreach(fun(P) -> P ! stop end, Pids).
 
