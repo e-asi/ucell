@@ -43,7 +43,7 @@ impl Owner{
     Err(std::sync::TryLockError::WouldBlock)=>return Ok(false),
    };
    if !state.closed&&!state.stopping&&update.migrations.contains_key(&plan.contract().actor_type_id){
-    actor.fold_directs_for_ordering(&mut state);
+    if !actor.fold_directs_if_ready(&mut state){return Ok(false);}
     if !unsafe{actor.direct_inbox.is_empty_consumer()}{return Ok(false);}
     state.core.flush_hot_state();
    }
@@ -108,8 +108,7 @@ impl Service{
    };
    if !unsafe{actor.direct_inbox.is_empty_consumer()}{
     if !carry_mailbox{return Err(invalid("group Actor direct mailbox is not drained"));}
-    actor.fold_directs_for_ordering(&mut state);
-    if !unsafe{actor.direct_inbox.is_empty_consumer()}{return Err(invalid("group Actor direct mailbox is not drained"));}
+    if !actor.fold_directs_if_ready(&mut state)||!unsafe{actor.direct_inbox.is_empty_consumer()}{return Err(invalid("group Actor direct mailbox is not drained"));}
    }
    state.core.flush_hot_state();
    guards.push(state);

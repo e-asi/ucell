@@ -90,7 +90,7 @@ impl SchedulerHandle{
    // SAFETY: `ptr` is valid for the entire duration of `task.run` on this thread
    // and `Worker::push` is called exclusively by the owning worker thread.
    unsafe{(*ptr).push(job);}
-   self.shared.wake_idle();
+   if self.shared.threads.get().is_some_and(|threads|threads.len()>1){self.shared.wake_idle();}
    return true;
   }
   // Reject stopped submissions without incrementing the in-flight counter,
@@ -104,6 +104,13 @@ impl SchedulerHandle{
   self.shared.admission.0.fetch_sub(1,Ordering::Release);
   self.shared.wake_idle();
   true
+ }
+ /// Advisory ready-work hint, not an admission or synchronization fence.
+ pub fn has_ready_backlog(&self)->bool{
+  let id=Arc::as_ptr(&self.shared) as usize;
+  let local=ACTIVE_WORKER.with(|cell|cell.get().and_then(|(owner,ptr)|(owner==id).then_some(ptr)));
+  // The TLS pointer is installed only during this thread's worker run.
+  local.is_some_and(|ptr|unsafe{!(*ptr).is_empty()})||!self.shared.injector.is_empty()
  }
  pub fn is_stopped(&self)->bool{self.shared.is_stopped()}
 }
@@ -206,7 +213,7 @@ fn try_steal(
   for offset in 1..peers.len(){
    let index=(current+round+offset)%peers.len();
    if index==current{continue;}
-   match peers[index].steal(){
+   match peers[index].steal_batch_and_pop(local){
     Steal::Success(task)=>return Some(task),
     Steal::Retry=>contested=true,
     Steal::Empty=>{},

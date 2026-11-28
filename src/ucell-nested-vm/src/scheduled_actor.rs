@@ -760,7 +760,7 @@ impl ScheduledActor{
    Err(std::sync::TryLockError::WouldBlock)=>return Ok(LocalRequestResult::BusyFallback),
   };
   if state.closed||state.stopping||!state.ready{return Err(Fault::Cancelled);}
-  self.fold_directs_for_ordering(&mut state);
+  if !self.fold_directs_if_ready(&mut state){return Ok(LocalRequestResult::BusyFallback);}
   if state.wait.is_none()&&state.direct_receive.is_none(){
    match state.core.try_run_local_sync(handler,arguments.values(),options,256)?{
     crate::async_actor::SyncLocalOutcome::Completed(res)=>{
@@ -1423,6 +1423,11 @@ impl ScheduledActor{
    let _=state.core.admit_direct_send(msg.handler,msg.arguments,msg.options,msg.reservation);
   });}
  }
+ fn fold_directs_if_ready(&self,state:&mut State)->bool{
+  unsafe{self.direct_inbox.try_drain_snapshot(|msg|{
+   let _=state.core.admit_direct_send(msg.handler,msg.arguments,msg.options,msg.reservation);
+  })}
+ }
  fn drain_direct_inbox(&self,state:&mut State){
   // Never wait for a preempted publisher on the scheduler path.
   for _ in 0..512{
@@ -1465,10 +1470,13 @@ impl ScheduledActor{
   let max_turns=512usize;
   // Bound the aggregate work of a burst, not just each individual Handler.
   // A bulk primitive remains cooperative; this is not native preemption.
-  let mut burst_remaining=(slice as u64).saturating_mul(4);
+  // Amortize dispatch when alone, but limit a burst when other jobs
+  // are waiting on this worker or the external injector.
+  let multiplier=if self.scheduler.has_ready_backlog(){1}else{4};
+  let mut burst_remaining=(slice as u64).saturating_mul(multiplier);
   for _ in 0..max_turns{
    if burst_remaining==0{break;}
-   let slice=slice.min(burst_remaining as u32);
+   let slice=slice.min(burst_remaining.min(u64::from(u32::MAX)) as u32);
    if !state.stopping&&state.core.at_handler_boundary()&&
     (self.gate.pauses_shell_type(self.actor_type)||self.gate.pause_release_mailbox.load(Ordering::Acquire)){
     if let Some(ctx)=&send_ctx{state.last_direct_ref=ctx.take_last_ref();}
