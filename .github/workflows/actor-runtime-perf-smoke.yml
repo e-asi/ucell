@@ -49,6 +49,7 @@ jobs:
           cargo test --locked -p ucell-net --lib linux_accept::tests:: -- --test-threads=1 |& tee target/actor-perf-smoke/linux-accept.log
           cargo test --locked -p ucell-nested-vm --lib vyukov_mpsc_ -- --test-threads=1 |& tee target/actor-perf-smoke/mpsc.log
           cargo test --locked -p ucell-nested-vm --lib eager_request_ -- --test-threads=1 |& tee target/actor-perf-smoke/eager-request.log
+          cargo test --locked -p ucell-nested-vm --lib mailbox_quota_ -- --test-threads=1 |& tee target/actor-perf-smoke/mailbox-quota.log
       - name: Build Release benchmarks
         run: |
           cargo build --release --locked -p ucell-eval --example p0_p2_bench --example p1_bench

@@ -3,7 +3,7 @@
 //! scheduler/effect thread, native image or network request is started here.
 use std::collections::{BTreeMap,BTreeSet,VecDeque};
 use std::sync::{Arc,Mutex,mpsc};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
 use std::time::Instant;
 use ucell_code_lifetime::CodeImage;
 use ucell_schema::Value as WireValue;
@@ -97,8 +97,47 @@ pub struct Invocation{pub receiver:mpsc::Receiver<Result<WireValue,Fault>>,repor
 impl Invocation{pub fn report(&self)->CallReport{crate::lock(&self.report).clone()}}
 pub(crate) struct LocalInvocation{pub receiver:mpsc::Receiver<Result<Option<Value>,Fault>>,report:Arc<Mutex<CallReport>>}
 impl LocalInvocation{pub fn report(&self)->CallReport{crate::lock(&self.report).clone()}}
-struct Queued{call:VmActorCall,bytes:usize,options:owned_async::Options,report:Option<Arc<Mutex<CallReport>>>}
-struct Active{call:VmActorCall,frame:owned_async::Frame,revision:u64,original:Option<Arc<WireValue>>,failure:Option<Fault>,report:Option<Arc<Mutex<CallReport>>>,turn:Option<crate::service_events::Turn>,log_offset:usize}
+// One atomic reservation covers both direct and ordinary admission. The
+// existing nested-VM capacity includes an active turn; bytes only count
+// queued arguments. Unbounded actors carry no quota allocation or RMW.
+const MAILBOX_BYTES_LIMIT:usize=8*1024*1024;
+const MAILBOX_SLOT:u64=1<<24;
+const MAILBOX_BYTES_MASK:u64=MAILBOX_SLOT-1;
+pub(crate) struct MailboxQuota{capacity:usize,used:AtomicU64}
+pub(crate) struct MailboxReservation{quota:Arc<MailboxQuota>,bytes:usize}
+impl MailboxQuota{
+ fn new(capacity:usize)->Self{Self{capacity,used:AtomicU64::new(0)}}
+ pub(crate) fn count(&self)->usize{(self.used.load(Ordering::Acquire)/MAILBOX_SLOT) as usize}
+ fn reserve(self:&Arc<Self>,bytes:usize)->Result<MailboxReservation,Fault>{
+  if bytes>MAILBOX_BYTES_LIMIT{return Err(invalid("async mailbox exceeds 8 MiB logical arguments"));}
+  let amount=MAILBOX_SLOT+bytes as u64;
+  self.used.fetch_update(Ordering::AcqRel,Ordering::Acquire,|used|{
+   if used/MAILBOX_SLOT>=self.capacity as u64||
+    (used&MAILBOX_BYTES_MASK)+bytes as u64>MAILBOX_BYTES_LIMIT as u64{return None;}
+   used.checked_add(amount)
+  }).map_err(|_|invalid("async Actor mailbox is full or exceeds 8 MiB logical arguments"))?;
+  Ok(MailboxReservation{quota:Arc::clone(self),bytes})
+ }
+ pub(crate) fn reserve_values(self:&Arc<Self>,args:&[Value])->Result<MailboxReservation,Fault>{
+  let mut bytes=0usize;
+  for value in args{
+   bytes=bytes.checked_add(crate::eval::logical_value_bytes(value)?)
+    .ok_or_else(||invalid("mailbox size overflow"))?;
+   if bytes>MAILBOX_BYTES_LIMIT{return Err(invalid("async mailbox exceeds 8 MiB logical arguments"));}
+  }
+  self.reserve(bytes)
+ }
+}
+impl MailboxReservation{
+ fn start(&mut self){
+  if self.bytes!=0{self.quota.used.fetch_sub(self.bytes as u64,Ordering::AcqRel);self.bytes=0;}
+ }
+}
+impl Drop for MailboxReservation{
+ fn drop(&mut self){self.quota.used.fetch_sub(MAILBOX_SLOT+self.bytes as u64,Ordering::AcqRel);}
+}
+struct Queued{call:VmActorCall,bytes:usize,options:owned_async::Options,report:Option<Arc<Mutex<CallReport>>>,reservation:Option<MailboxReservation>}
+struct Active{call:VmActorCall,frame:owned_async::Frame,revision:u64,original:Option<Arc<WireValue>>,failure:Option<Fault>,report:Option<Arc<Mutex<CallReport>>>,turn:Option<crate::service_events::Turn>,log_offset:usize,_reservation:Option<MailboxReservation>}
 /// Stack-lived reusable single-segment Frame for draining fire-and-forget
 /// direct messages without per-message Frame/Machine/Active allocations.
 pub(crate) struct FastBurst{
@@ -108,14 +147,14 @@ pub(crate) struct FastBurst{
 }
 pub(crate) enum SyncLocalOutcome{
  Completed(Result<Option<Value>,Fault>),
- Yielded{handler_id:u32,frame:owned_async::Frame,revision:u64},
+ Yielded{handler_id:u32,frame:owned_async::Frame,revision:u64,reservation:Option<MailboxReservation>},
  Fallback,
 }
 /// An embedding can poll this owner explicitly, or use scheduled_actor::Service
 /// to arrange scheduler/timer wakeups. Waiting does not re-enter Actor state.
 pub struct Actor{
  events:Option<(u64,Arc<crate::service_events::Journal>)>,
- plan:Arc<Plan>,image:Arc<CodeImage>,store:ActorStore,capacity:usize,
+ plan:Arc<Plan>,image:Arc<CodeImage>,store:ActorStore,capacity:usize,mailbox_quota:Option<Arc<MailboxQuota>>,
  queue:VecDeque<Queued>,queued_bytes:usize,current:Option<Box<Active>>,closed:bool,
  options:owned_async::Options,
  last_stats:crate::eval::Stats,
@@ -147,11 +186,12 @@ impl Actor{
   }
   let mut next=Self::new(plan,image,self.capacity,self.options.clone())?;
   next.events=self.events.clone();
+  next.mailbox_quota=self.mailbox_quota.clone();
   *self=next;Ok(())
  }
  pub fn new(plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,options:owned_async::Options)->Result<Self,Fault>{
   let store=ActorStore::new_async_shared(&plan.contract,Arc::clone(&image),Arc::clone(&plan.initial_state))?;
-  Ok(Self{events:None,plan,image,store,capacity,queue:VecDeque::new(),queued_bytes:0,current:None,closed:false,options,last_stats:Default::default(),admission_closed:false,last_failure:None,last_options:None,queued_upgrade:None,hot_state:None,spare_buffers:None,cached_burst:None})
+  Ok(Self{events:None,plan,image,store,capacity,mailbox_quota:(capacity>0).then(||Arc::new(MailboxQuota::new(capacity))),queue:VecDeque::new(),queued_bytes:0,current:None,closed:false,options,last_stats:Default::default(),admission_closed:false,last_failure:None,last_options:None,queued_upgrade:None,hot_state:None,spare_buffers:None,cached_burst:None})
  }
  /// Any Actor state without `Owned<T>` boundary carriers can stay in native
  /// `Value` form inside `hot_state` across a `drive_locked` burst, avoiding
@@ -218,6 +258,11 @@ impl Actor{
  pub fn snapshot(&self)->(u64,WireValue){self.store.snapshot()}
  pub fn code_image(&self)->Arc<CodeImage>{Arc::clone(&self.image)}
  pub fn pending(&self)->usize{self.queue.len()+usize::from(self.current.is_some())}
+ pub(crate) fn mailbox_quota(&self)->Option<Arc<MailboxQuota>>{self.mailbox_quota.clone()}
+ pub(crate) fn attach_active_mailbox(&mut self,mut reservation:Option<MailboxReservation>){
+  if let Some(slot)=reservation.as_mut(){slot.start();}
+  self.current.as_mut().expect("active direct turn")._reservation=reservation;
+ }
  pub(crate) fn at_handler_boundary(&self)->bool{self.current.is_none()}
  pub fn statistics(&self)->crate::eval::Stats{self.current.as_ref().map_or(self.last_stats,|active|active.frame.statistics())}
  pub(crate) fn current_turn_id(&self)->Option<u64>{self.current.as_ref().map(|active|active.turn.as_ref().map_or_else(||active.frame.turn_id(),|turn|turn.invocation))}
@@ -280,9 +325,12 @@ impl Actor{
    Ok(bytes)
   })();
   let bytes=match admitted{Ok(ok)=>ok,Err(fault)=>return Err(Rejected{fault,arguments})};
+  let reservation=match self.mailbox_quota.as_ref().map(|q|q.reserve(bytes)).transpose(){
+   Ok(reservation)=>reservation,Err(fault)=>return Err(Rejected{fault,arguments}),
+  };
   let (sender,receiver)=mpsc::channel();
   let report=Arc::new(Mutex::new(CallReport::default()));
-  self.queue.push_back(Queued{call:VmActorCall::new(handler,arguments,sender),bytes,options,report:Some(Arc::clone(&report))});
+  self.queue.push_back(Queued{call:VmActorCall::new(handler,arguments,sender),bytes,options,report:Some(Arc::clone(&report)),reservation});
   self.queued_bytes+=bytes;Ok(Invocation{receiver,report})
  }
  /// Zero-copy local Actor-to-Actor call: validates arguments without wire
@@ -307,9 +355,12 @@ impl Actor{
    Ok(bytes)
   })();
   let bytes=match admitted{Ok(ok)=>ok,Err(fault)=>return Err(Rejected{fault,arguments})};
+  let reservation=match self.mailbox_quota.as_ref().map(|q|q.reserve(bytes)).transpose(){
+   Ok(reservation)=>reservation,Err(fault)=>return Err(Rejected{fault,arguments}),
+  };
   let (sender,receiver)=mpsc::channel();
   let report=Arc::new(Mutex::new(CallReport::default()));
-  self.queue.push_back(Queued{call:VmActorCall::local(handler,arguments,sender),bytes,options,report:Some(Arc::clone(&report))});
+  self.queue.push_back(Queued{call:VmActorCall::local(handler,arguments,sender),bytes,options,report:Some(Arc::clone(&report)),reservation});
   self.queued_bytes+=bytes;Ok(LocalInvocation{receiver,report})
  }
  /// Zero-copy local Actor-to-Actor call with direct completion callback (no
@@ -322,7 +373,7 @@ impl Actor{
   options:owned_async::Options,
   on_done:impl FnOnce(Result<Option<Value>,Fault>)+Send+'static,
  )->Result<(),Rejected>{
-  if self.capacity>0&&self.pending()>=self.capacity{
+  if self.mailbox_quota.as_ref().is_some_and(|quota|quota.count()>=self.capacity){
    let mut keep=VecDeque::with_capacity(self.queue.len());
    while let Some(queued)=self.queue.pop_front(){
     if queued.options.cancel.as_ref().is_some_and(|flag|flag.load(std::sync::atomic::Ordering::Acquire)){
@@ -351,18 +402,23 @@ impl Actor{
    Ok(bytes)
   })();
   let bytes=match admitted{Ok(ok)=>ok,Err(fault)=>return Err(Rejected{fault,arguments})};
-  self.queue.push_back(Queued{call:VmActorCall::local_callback(handler,arguments,on_done),bytes,options,report:None});
+  let reservation=match self.mailbox_quota.as_ref().map(|q|q.reserve(bytes)).transpose(){
+   Ok(reservation)=>reservation,Err(fault)=>return Err(Rejected{fault,arguments}),
+  };
+  self.queue.push_back(Queued{call:VmActorCall::local_callback(handler,arguments,on_done),bytes,options,report:None,reservation});
   self.queued_bytes+=bytes;Ok(())
  }
  /// Enqueue a fire-and-forget direct local send without allocating a reply
  /// channel or CallReport. Used by the lock-free MPSC inbox drain path.
- pub(crate) fn admit_direct_send(&mut self,handler:u32,arguments:owned_async::DirectArgs,options:Option<owned_async::Options>)->Result<(),Fault>{
+ pub(crate) fn admit_direct_send(&mut self,handler:u32,arguments:owned_async::DirectArgs,options:Option<owned_async::Options>,reservation:Option<MailboxReservation>)->Result<(),Fault>{
   if self.closed||self.admission_closed{return Err(Fault::Cancelled);}
   let signature=self.plan.contract.handlers.iter().find(|candidate|candidate.id==handler)
    .ok_or_else(||invalid("unknown async Handler"))?;
   if signature.arguments.len()!=arguments.len(){return Err(invalid("async Handler argument count differs"));}
   let options=match options{Some(opts)=>opts,None=>self.options.clone()};
-  self.queue.push_back(Queued{call:VmActorCall::fire_and_forget(handler,arguments.into_vec()),bytes:0,options,report:None});
+  let bytes=reservation.as_ref().map_or(0,|slot|slot.bytes);
+  self.queue.push_back(Queued{call:VmActorCall::fire_and_forget(handler,arguments.into_vec()),bytes,options,report:None,reservation});
+  self.queued_bytes+=bytes;
   Ok(())
  }
  pub(crate) fn can_fast_direct(&self)->bool{
@@ -466,7 +522,7 @@ impl Actor{
     let rev=self.hot_state.as_ref().unwrap().0;
     self.current=Some(Box::new(Active{
      call:VmActorCall::fire_and_forget(handler_id,Vec::new()),
-     frame:b.frame,revision:rev,original:None,failure:None,report:None,turn:None,log_offset:0
+     frame:b.frame,revision:rev,original:None,failure:None,report:None,turn:None,log_offset:0,_reservation:None
     }));
     Ok(Poll::Yielded)
    }
@@ -476,7 +532,7 @@ impl Actor{
     let rev=self.hot_state.as_ref().unwrap().0;
     self.current=Some(Box::new(Active{
      call:VmActorCall::fire_and_forget(handler_id,Vec::new()),
-     frame:b.frame,revision:rev,original:None,failure:None,report:None,turn:None,log_offset:0
+     frame:b.frame,revision:rev,original:None,failure:None,report:None,turn:None,log_offset:0,_reservation:None
     }));
     Ok(Poll::Awaiting(ticket))
    }
@@ -519,7 +575,7 @@ impl Actor{
    Ok((frame,revision,original))
   })();
   match result{
-   Ok((mut frame,revision,original))=>{let turn=self.event_turn(&frame,call.handler_id);if turn.is_some(){frame.trace_terminal();}Ok(Active{call,frame,revision,original,failure:None,report,turn,log_offset:0})}
+   Ok((mut frame,revision,original))=>{let turn=self.event_turn(&frame,call.handler_id);if turn.is_some(){frame.trace_terminal();}Ok(Active{call,frame,revision,original,failure:None,report,turn,log_offset:0,_reservation:None})}
    Err(fault)=>{call.arguments.truncate(arguments);Err((call,fault))},
   }
  }
@@ -598,8 +654,10 @@ impl Actor{
    self.queued_bytes-=queued.bytes;
    self.last_stats=Default::default();
    self.last_options=Some(queued.options.clone());
+   let mut reservation=queued.reservation;
+   if let Some(slot)=reservation.as_mut(){slot.start();}
    match self.start(queued.call,queued.options,queued.report){
-    Ok(active)=>self.current=Some(Box::new(active)),
+    Ok(mut active)=>{active._reservation=reservation;self.current=Some(Box::new(active));},
     Err((call,fault))=>{
      self.last_failure=Some(fault.clone());let handler=call.handler_id;
      if let Some((id,journal))=&self.events{if journal.enabled(){
@@ -677,6 +735,7 @@ impl Actor{
    if !owned_async::Frame::is_single_segment_complete(plan){
     return Ok(SyncLocalOutcome::Fallback);
    }
+   let mut reservation=self.mailbox_quota.as_ref().map(|q|q.reserve_values(arguments)).transpose()?;
    let has_output=signature.output.is_some();
    let state_len=self.plan.contract.state.len();
    if self.hot_state.is_none(){
@@ -722,6 +781,7 @@ impl Actor{
     frame.set_reusable(true);
     self.cached_burst=Some(Box::new(FastBurst{handler_id,frame,custom_options:false}));
    }
+   if let Some(slot)=reservation.as_mut(){slot.start();}
    self.last_options=Some(options.clone());
    let step=self.cached_burst.as_mut().unwrap().frame.poll_with_send(budget,None);
    match step{
@@ -762,7 +822,7 @@ impl Actor{
      let mut b=self.cached_burst.take().unwrap();
      b.frame.set_reusable(false);
      let rev=self.hot_state.as_ref().unwrap().0;
-     Ok(SyncLocalOutcome::Yielded{handler_id,frame:b.frame,revision:rev})
+     Ok(SyncLocalOutcome::Yielded{handler_id,frame:b.frame,revision:rev,reservation})
     }
     owned_async::Poll::Failed(error)=>{
      self.cached_burst=None;
@@ -777,11 +837,12 @@ impl Actor{
    handler_id:u32,
    frame:owned_async::Frame,
    revision:u64,
+   reservation:Option<MailboxReservation>,
    on_done:impl FnOnce(Result<Option<Value>,Fault>)+Send+'static,
   ){
    self.current=Some(Box::new(Active{
     call:VmActorCall::local_callback(handler_id,Vec::new(),on_done),
-    frame,revision,original:None,failure:None,report:None,turn:None,log_offset:0,
+    frame,revision,original:None,failure:None,report:None,turn:None,log_offset:0,_reservation:reservation,
    }));
   }
  pub fn shutdown(&mut self){
@@ -839,4 +900,19 @@ mod prepared_tests{
    assert_eq!(receiver.recv_timeout(std::time::Duration::from_secs(1)).unwrap().unwrap(),WireValue::U64(expected));
   }
  }
+}
+
+#[cfg(test)]
+#[test]
+fn mailbox_quota_reserves_count_and_bytes_atomically(){
+ let quota=Arc::new(MailboxQuota::new(2));
+ let mut a=quota.reserve(5*1024*1024).unwrap();
+ assert!(quota.reserve(4*1024*1024).is_err());
+ a.start();
+ let b=quota.reserve(4*1024*1024).unwrap();
+ assert_eq!(quota.count(),2);
+ assert!(quota.reserve(0).is_err());
+ drop(a);drop(b);
+ assert_eq!(quota.count(),0);
+ assert_eq!(quota.used.load(Ordering::Acquire),0);
 }

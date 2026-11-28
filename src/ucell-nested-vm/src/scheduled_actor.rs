@@ -10,7 +10,7 @@ use ucell_runtime::{Vm,RuntimeError};
 use ucell_scheduler::{Runnable,SchedulerHandle};
 use ucell_schema::Value as WireValue;
 use ucellc_mir::{sum_layout::{Value,ValueShape},value_wire};
-use crate::{Fault,async_actor::{Actor,Plan,Poll,Rejected},owned_async::{Options,AwaitTicket,AwaitRequest}};
+use crate::{Fault,async_actor::{Actor,Plan,Poll,Rejected,MailboxQuota,MailboxReservation},owned_async::{Options,AwaitTicket,AwaitRequest}};
 use crate::wait_registry::{WaitRegistry,WaitTicket,WaitSource,WaitEvent,WaitError,WaitStats,Wake};
 use crate::wait_timer::TimerDriver;
 #[path="actor_lifecycle.rs"]
@@ -69,7 +69,7 @@ impl ActorDirectory{
  fn remove(&self,id:u64){self.shard(id).write().unwrap_or_else(|e|e.into_inner()).remove(&id);}
  fn clear(&self){for shard in &self.shards{shard.write().unwrap_or_else(|e|e.into_inner()).clear();}}
 }
-struct DirectMessage{handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>}
+struct DirectMessage{handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>,reservation:Option<MailboxReservation>}
 
 pub(crate) struct Owner{
  concurrent:Arc<crate::concurrent::Registry>,
@@ -187,10 +187,11 @@ impl Owner{
   let mut core=Actor::new(plan,image,capacity,self.config.frame.clone()).map_err(Error::Actor)?;
   let id=fresh().map_err(Error::Actor)?;
   core.track_events(id,Arc::clone(&self.events));
+  let mailbox_quota=core.mailbox_quota();
   let io=lock(&self.io).as_ref().map(|io|io.handle());let local=lock(&self.local).as_ref().map(|local|local.handle());
   Ok(Arc::new_cyclic(|weak|ScheduledActor{id,owner:self.this.clone(),this:weak.clone(),scheduler:self.scheduler.clone(),
    waits:Arc::clone(&self.waits),timeout:self.config.await_timeout,defaults:self.config.frame.clone(),gate:Arc::clone(&self.gate),
-   direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),direct_refs:std::sync::OnceLock::new(),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),
+   mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),direct_refs:std::sync::OnceLock::new(),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),
    state:Mutex::new(State{core,owns_resources:false,scheduled:false,wait:None,direct_receive:None,last_direct_ref:None,effect:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None}),concurrent:self.concurrent.clone(),io,local,process:self.config.process.clone(),actor_type,fail_stop,isolated}))
  }
  pub(crate) fn spawn_managed(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
@@ -425,6 +426,7 @@ pub struct ScheduledActor{
  concurrent:Arc<crate::concurrent::Registry>,
  id:u64,owner:Weak<Owner>,this:Weak<Self>,scheduler:SchedulerHandle,waits:Arc<WaitRegistry>,
  timeout:Duration,defaults:Options,
+ mailbox_quota:Option<Arc<MailboxQuota>>,
  direct_inbox:crate::mpsc_inbox::MpscInbox<DirectMessage>,
  direct_refs:std::sync::OnceLock<Arc<Mutex<DirectRefBox>>>,
  scheduled_atomic:AtomicBool,
@@ -530,7 +532,11 @@ impl ScheduledActor{
  }
  pub fn id(&self)->u64{self.id}
  pub fn snapshot(&self)->(u64,WireValue){let mut state=lock(&self.state);state.core.flush_hot_state();state.core.snapshot()}
- pub fn pending(&self)->usize{let state=lock(&self.state);state.core.pending()+unsafe{self.direct_inbox.pending_consumer()}}
+ pub fn pending(&self)->usize{
+  if self.closed_atomic.load(Ordering::Acquire){return 0;}
+  if let Some(quota)=&self.mailbox_quota{return quota.count();}
+  let state=lock(&self.state);state.core.pending()+unsafe{self.direct_inbox.pending_consumer()}
+ }
  pub fn is_closed(&self)->bool{lock(&self.state).closed}
  pub fn is_ready(&self)->bool{let state=lock(&self.state);state.ready&&!state.closed&&!state.stopping}
  pub(crate) fn gate_startup(&self){lock(&self.state).ready=false;}
@@ -623,7 +629,8 @@ impl ScheduledActor{
  pub(crate) fn try_send_direct(&self,handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>)->Result<(),Fault>{
   if self.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
   let _gate=self.gate.admit(true)?;
-  self.direct_inbox.push(DirectMessage{handler,arguments,options}).map_err(|(err,_)|match err{
+  let reservation=self.mailbox_quota.as_ref().map(|q|q.reserve_values(arguments.as_slice())).transpose()?;
+  self.direct_inbox.push(DirectMessage{handler,arguments,options,reservation}).map_err(|(err,_)|match err{
    crate::mpsc_inbox::PushError::Closed=>Fault::Cancelled,
    crate::mpsc_inbox::PushError::Full=>invalid("Actor mailbox backpressure limit reached"),
   })?;
@@ -669,6 +676,10 @@ impl ScheduledActor{
   if let Some(budget)=state.core.current_options().and_then(|options|options.shared).filter(|budget|budget.is_request()){budget.fail(Fault::Cancelled);}
   self.closed_atomic.store(true,Ordering::Release);
   self.direct_inbox.close();
+  // Retire published messages immediately, including their reservations.
+  // A producer already inside push may still publish during close; the
+  // inbox destructor retires that remaining prefix when its last owner drops.
+  while let Some(message)=unsafe{self.direct_inbox.pop_ready()}{drop(message);}
   state.last_direct_ref=None;
   if let Some(refs)=self.direct_refs.get(){lock(refs).entries.clear();}
   state.core.flush_hot_state();
@@ -703,13 +714,13 @@ impl ScheduledActor{
      if res.is_err(){self.close_failed_turn(&mut state);}
      return Ok(LocalRequestResult::Completed(res));
     }
-    crate::async_actor::SyncLocalOutcome::Yielded{handler_id,mut frame,revision}=>{
+    crate::async_actor::SyncLocalOutcome::Yielded{handler_id,mut frame,revision,reservation}=>{
      let (call_opts,on_done)=make_callback();
      // The continuation owns the request's cancellation token, not the
      // caller's token. Commit prior hot turns and refresh its original
      // snapshot before a queued continuation can complete.
      frame.adopt_options(&call_opts);
-     state.core.install_yielded_callback(handler_id,frame,revision,on_done);
+     state.core.install_yielded_callback(handler_id,frame,revision,reservation,on_done);
      state.core.flush_hot_state();
      self.schedule(&mut state);
      return Ok(LocalRequestResult::Queued);
@@ -744,6 +755,7 @@ impl ScheduledActor{
   let _gate=self.gate.admit(false)?;
   let mut state=lock(&self.state);
   if state.closed||state.stopping||!state.ready||state.wait.is_some(){return Err(Fault::Cancelled);}
+  self.fold_directs_for_ordering(&mut state);
   state.core.replace_shell_entry(plan,image)
  }
  fn cancel(&self,flag:&Arc<AtomicBool>){
@@ -1362,14 +1374,14 @@ impl ScheduledActor{
  fn fold_directs_for_ordering(&self,state:&mut State){
   // Fixed head boundary: do not chase unrelated concurrent producers.
   unsafe{self.direct_inbox.drain_snapshot(|msg|{
-   let _=state.core.admit_direct_send(msg.handler,msg.arguments,msg.options);
+   let _=state.core.admit_direct_send(msg.handler,msg.arguments,msg.options,msg.reservation);
   });}
  }
  fn drain_direct_inbox(&self,state:&mut State){
   // Never wait for a preempted publisher on the scheduler path.
   for _ in 0..512{
    let Some(msg)=unsafe{self.direct_inbox.pop_ready()} else{break;};
-   let _=state.core.admit_direct_send(msg.handler,msg.arguments,msg.options);
+   let _=state.core.admit_direct_send(msg.handler,msg.arguments,msg.options,msg.reservation);
   }
  }
  fn drive_locked(&self,state:&mut State,budget:usize)->(bool,bool){
@@ -1409,9 +1421,12 @@ impl ScheduledActor{
    let polled=if state.core.can_fast_direct(){
     if let Some(msg)=unsafe{self.direct_inbox.pop_ready()}{
      match state.core.run_direct_fast(msg.handler,msg.arguments,msg.options,slice,send_host,&mut burst){
-      Ok(polled)=>polled,
+      Ok(polled)=>{
+       if matches!(&polled,Poll::Awaiting(_)|Poll::Yielded){state.core.attach_active_mailbox(msg.reservation);}
+       polled
+      }
       Err((args,opts))=>{
-       let _=state.core.admit_direct_send(msg.handler,args,opts);
+       let _=state.core.admit_direct_send(msg.handler,args,opts,msg.reservation);
        state.core.poll_with_send(slice,send_host)
       }
      }

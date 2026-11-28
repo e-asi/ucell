@@ -484,3 +484,30 @@ fn fast_burst_yielding_across_slices_commits_state_without_panic(){
 
 
 
+
+#[test]
+fn mailbox_quota_mixes_direct_and_ordinary_messages_without_over_admission(){
+ let source="actor Accum{state{total:u64=0;}on Hold()->u64{std::time::sleep_ms(2000);return state.total;}on Add(v:u64){state.total+=v;}on Read()->u64{return state.total;}}";
+ let ast=ucellc_actor::local_actor::prepare(&ucellc_parser::parse(source).unwrap()).unwrap();
+ let image=Arc::new(CodeImage::new(1,[1;32],1,()));
+ let catalog=Arc::new(Catalog::compile(&ast,Arc::clone(&image)).unwrap());
+ let mut vm=Vm::new(2,128).unwrap();
+ let service=Service::attach_local(&vm,Config{max_actors:16,..Default::default()},Arc::clone(&catalog),3,None).unwrap();
+ let target=service.spawn(catalog.plans()["Accum"].clone(),image,3).unwrap();
+ let held=target.try_call(1,vec![]).unwrap();
+ let deadline=Instant::now()+Duration::from_secs(1);
+ while lock(&target.state).wait.is_none(){assert!(Instant::now()<deadline);std::thread::yield_now();}
+ target.try_send_direct(2,crate::owned_async::DirectArgs::One(Value::U64(7)),None).unwrap();
+ let read=target.try_call(3,vec![]).unwrap();
+ assert_eq!(target.pending(),3);
+ assert!(target.try_send_direct(2,crate::owned_async::DirectArgs::One(Value::U64(99)),None).is_err());
+ assert!(target.try_call(3,vec![]).is_err());
+ held.cancel();
+ assert!(held.receiver().recv_timeout(Duration::from_secs(2)).unwrap().is_err());
+ assert_eq!(read.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),WireValue::U64(7));
+ let deadline=Instant::now()+Duration::from_secs(1);
+ while target.pending()!=0{assert!(Instant::now()<deadline);std::thread::yield_now();}
+ let read=target.try_call(3,vec![]).unwrap();
+ assert_eq!(read.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),WireValue::U64(7));
+ service.shutdown();vm.shutdown();
+}
