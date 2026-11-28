@@ -360,6 +360,10 @@ impl Frame{
  fn charge_shared(&mut self,work:u64)->Result<(),Error>{
   const BATCH:u64=65_536;
   let Some(shared)=&self.options.shared else{return Ok(());};
+  // Scoped hard quotas and rolling control budgets require exact debits:
+  // a reservation in one frame must not hide fuel from sibling requests,
+  // or survive a control-budget replenishment in another frame.
+  if shared.is_scoped_work()||shared.is_control(){return shared.charge(work);}
   if self.local_shared_credit>=work{
    self.local_shared_credit-=work;
    return Ok(());
@@ -367,7 +371,9 @@ impl Frame{
   let deficit=work-self.local_shared_credit;
   let lease=deficit.max(BATCH);
   if shared.try_charge(lease){
-   self.local_shared_credit+=lease-work;
+   // lease covers the deficit, not the entire charge. When a single
+   // operation exceeds BATCH while old credit remains, lease < work.
+   self.local_shared_credit=lease-deficit;
    Ok(())
   }else{
    shared.charge(deficit)?;
@@ -496,6 +502,14 @@ impl Frame{
   self.poll_with_send(budget,None)
  }
  pub(crate) fn poll_with_send(&mut self,budget:u32,send_host:Option<&dyn DirectSendHost>)->Poll{
+  let outcome=self.poll_slice_with_send(budget,send_host);
+  // Do not hold speculative VM credit while another Actor is scheduled,
+  // or while a request is suspended. FastBurst completions keep their
+  // credit only within the current bounded scheduler run.
+  if matches!(&outcome,Poll::Yielded|Poll::Awaiting(_)){self.release_shared_credit();}
+  outcome
+ }
+ fn poll_slice_with_send(&mut self,budget:u32,send_host:Option<&dyn DirectSendHost>)->Poll{
   if let Some(error)=self.terminal_error.take(){return Poll::Failed(error);}
   if self.finished{return Poll::Failed(Error::AlreadyFinished);}
   if let Err(error)=self.check_control(){return self.fail(error);}

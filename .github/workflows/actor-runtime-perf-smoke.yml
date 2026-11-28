@@ -12,7 +12,8 @@ permissions:
 
 concurrency:
   group: actor-perf-smoke-${{ github.ref }}
-  cancel-in-progress: true
+  # Preserve an already-running validation while the next fix is queued.
+  cancel-in-progress: false
 
 jobs:
   smoke:
@@ -44,6 +45,8 @@ jobs:
           cargo test --locked -p ucell-nested-vm --lib mutual_concurrent_direct_requests_never_deadlock_workers -- --test-threads=1 |& tee target/actor-perf-smoke/mutual-request.log
           cargo test --locked -p ucell-nested-vm --lib direct_receive_timeout_wakes_without_reply_or_subsequent_messages -- --test-threads=1 |& tee target/actor-perf-smoke/timeout.log
           cargo test --locked -p ucell-nested-vm --lib lock_free_direct_send_never_blocks_on_busy_target_actor_and_delivers_all_messages -- --test-threads=1 |& tee target/actor-perf-smoke/direct-send.log
+          cargo test --locked -p ucell-nested-vm --lib shared_credit_ -- --test-threads=1 |& tee target/actor-perf-smoke/shared-credit.log
+          cargo test --locked -p ucell-net --lib linux_accept::tests:: -- --test-threads=1 |& tee target/actor-perf-smoke/linux-accept.log
       - name: Build Release benchmarks
         run: |
           cargo build --release --locked -p ucell-eval --example p0_p2_bench --example p1_bench

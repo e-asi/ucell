@@ -8,6 +8,52 @@ fn frame(source:&str,parameters:&[Value],options:Options)->Frame{
     Frame::with_program(Arc::new(CodeImage::new(1,[0;32],1,())),program,parameters,options).unwrap()
 }
 #[test]
+fn shared_credit_large_charge_refunds_exactly_without_underflow() {
+    let fuel = 1_000_000;
+    let ledger = Arc::new(SharedBudget::new(fuel, 64));
+    let mut execution = frame(
+        "async fn entry()->u64 { await std::time::sleep_ms(0); return 1; }",
+        &[],
+        Options { fuel, shared: Some(ledger.clone()), ..Default::default() },
+    );
+    execution.charge(1).unwrap();
+    assert!(execution.local_shared_credit > 0);
+    execution.charge(200_000).unwrap();
+    assert_eq!(execution.local_shared_credit, 0);
+    assert_eq!(ledger.fuel_used(), execution.statistics().fuel_used);
+    // Credit acquired after the large operation must be returned at a yield.
+    execution.charge(1).unwrap();
+    assert!(execution.local_shared_credit > 0);
+    assert_eq!(execution.poll(0), Poll::Yielded);
+    assert_eq!(execution.local_shared_credit, 0);
+    assert_eq!(ledger.fuel_used(), execution.statistics().fuel_used);
+    // The external await also returns unused credit before parking.
+    assert!(matches!(execution.poll(256), Poll::Awaiting(_)));
+    assert_eq!(execution.local_shared_credit, 0);
+    assert_eq!(ledger.fuel_used(), execution.statistics().fuel_used);
+}
+
+#[test]
+fn shared_credit_scoped_and_control_budgets_charge_exactly() {
+    let fuel = 100_000;
+    for ledger in [
+        Arc::new(SharedBudget::new(fuel, 64)).fork_service(false),
+        Arc::new(SharedBudget::new(fuel, 64)).fork_startup(),
+        Arc::new(SharedBudget::service_control(fuel, 64)),
+    ] {
+        let source = "async fn entry()->u64 { await std::time::sleep_ms(0); return 1; }";
+        let options = Options { fuel, shared: Some(ledger.clone()), ..Default::default() };
+        let mut a = frame(source, &[], options.clone());
+        let mut b = frame(source, &[], options);
+        a.charge(1).unwrap();
+        assert_eq!(a.local_shared_credit, 0);
+        b.charge(60_000).unwrap();
+        assert_eq!(b.local_shared_credit, 0);
+        assert_eq!(ledger.fuel_used(), a.statistics().fuel_used + b.statistics().fuel_used);
+    }
+}
+
+#[test]
 fn async_binary_readers_fit_a_small_budget_after_await() {
     let options = Options { fuel: 4096, max_memory_bytes: 64 * 1024, ..Options::default() };
     let data = Value::Bytes(vec![65; 4096].into());
