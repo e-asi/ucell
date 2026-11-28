@@ -89,9 +89,6 @@ impl State{
   }
  }
 }
-impl RegisterBuffers{
- fn retained_bytes(&self)->usize{self.registers.capacity()*size_of::<Option<Value>>()+self.costs.capacity()*size_of::<usize>()}
-}
 // Register counts and depth are bounded at admission (2048 slots, 128 frames).
 fn register_storage(slots:usize)->usize{slots*(size_of::<Option<Value>>()+size_of::<usize>())}
 impl Machine{
