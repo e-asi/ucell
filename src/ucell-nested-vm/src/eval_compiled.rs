@@ -120,6 +120,7 @@ impl Runner<'_> {
             let mut budget = u32::MAX;
             match body.run(&mut host, &mut budget)? {
                 Stop::Switched | Stop::Yielded => continue,
+                Stop::Await => return Err(Error::Runtime(Fault::InvalidPlan("inline await outside async frame".into()))),
                 Stop::Complete(result) => {
                     host.runner.control()?;
                     return Ok(result.reply);

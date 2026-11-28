@@ -312,6 +312,7 @@ fn cooperative_word_loops_match_single_step_costs_and_precise_faults(){
      match body.run(&mut host,&mut one){
       Ok(crate::resumable_jit::Stop::Complete(done))=>break f.complete_segment(done.reply).unwrap(),
       Ok(crate::resumable_jit::Stop::Yielded|crate::resumable_jit::Stop::Switched)=>{},
+      Ok(crate::resumable_jit::Stop::Await)=>panic!("unexpected inline await"),
       Err(error)=>break Poll::Failed(host.error.unwrap_or(Error::Machine(error))),
      }
     }
@@ -377,6 +378,7 @@ fn check_scalar_yields(source: &str, n: u64, cases: &[(u64,u64)], slices: &[u32]
                         }
                         Err(e) => { expected = Poll::Failed(host.error.unwrap_or(Error::Machine(e))); break; }
                         Ok(crate::resumable_jit::Stop::Switched) => panic!("unexpected guest call"),
+                        Ok(crate::resumable_jit::Stop::Await) => panic!("unexpected inline await"),
                     }
                 }
                 assert_eq!(actual, expected);
@@ -438,6 +440,7 @@ fn partial_scalar_phi_edges_preserve_signed_and_boolean_registers_at_yield() {
                         break;
                     }
                     crate::resumable_jit::Stop::Switched => panic!("unexpected guest call"),
+                    crate::resumable_jit::Stop::Await => panic!("unexpected inline await"),
                 }
             }
             assert_eq!(result, expected);
@@ -865,6 +868,7 @@ fn readonly_container_loops_enter_scalar_kernel_and_skip_redundant_vec_scans() {
                         };
                     }
                     crate::resumable_jit::Stop::Yielded | crate::resumable_jit::Stop::Switched => (),
+                    crate::resumable_jit::Stop::Await => panic!("unexpected inline await"),
                 }
             }
         } else {

@@ -275,7 +275,7 @@ impl Rewrite{
         let mut args=vec![self.expr(receiver)?];args.extend(arguments.iter().map(|value|self.expr(value)).collect::<Result<Vec<_>>>()?);
         (actor.to_owned(),Some(id),selected,args)
        };
-       if kind==Kind::Send{
+       if matches!(kind,Kind::Send|Kind::Request|Kind::Receive){
         return Ok(Expr::Call{callee:Box::new(Expr::Variable(op_name(&actor,handler,kind))),arguments:args});
        }
        return Ok(Expr::Unary{operator:"await".into(),operand:Box::new(Expr::Call{
@@ -530,6 +530,10 @@ fn prepare_stage(program:&Program,ready:bool,signatures_only:bool,previous:Optio
     }else{(params,output)};
     let func=if kind==Kind::Send{
      Function{name,type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],is_async:false,public:false,message_id:None,params,output:None,body:Vec::new()}
+    }else if matches!(kind,Kind::Request|Kind::Receive){
+     let call=Expr::Call{callee:Box::new(Expr::Variable(name.clone())),
+      arguments:params.iter().map(|param|Expr::Variable(param.name.clone())).collect()};
+     Function{name,type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],is_async:false,public:false,message_id:None,params,output,body:vec![Statement::Return(Some(call))]}
     }else{
      signature(name,params,output)
     };

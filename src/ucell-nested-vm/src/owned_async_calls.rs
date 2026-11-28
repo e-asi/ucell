@@ -36,6 +36,7 @@ impl Frame{
   self.parent_bytes=self.parent_bytes.checked_add(parent_size).ok_or(Error::MemoryExceeded)?;
   self.parents.push(Parent{plan:std::mem::replace(&mut self.plan,plan),segment:self.segment,
    invocation:self.invocation,ordinal:self.ordinal,waiting,bytes:parent_size});
+  self.prepared_segments=self.executable.as_ref().and_then(|exe|exe.machines.get(self.plan.name()).cloned());
   self.segment=0;self.invocation=invocation;self.ordinal=0;self.machine=Some(machine.into());
   self.stats.max_depth=self.stats.max_depth.max(self.parents.len()+1);Ok(())
  }
@@ -44,6 +45,7 @@ impl Frame{
   let parent=self.parents.pop().ok_or_else(||Error::Plan("async parent missing".into()))?;
   self.parent_bytes-=parent.bytes;
   self.plan=parent.plan;self.segment=parent.segment;self.invocation=parent.invocation;self.ordinal=parent.ordinal;
+  self.prepared_segments=self.executable.as_ref().and_then(|exe|exe.machines.get(self.plan.name()).cloned());
   let ticket=parent.waiting.ticket;self.waiting=Some(parent.waiting);self.request=None;
   self.resume_inner(ticket,reply,false)
  }

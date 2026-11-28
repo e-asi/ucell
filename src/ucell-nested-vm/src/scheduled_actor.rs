@@ -191,7 +191,7 @@ impl Owner{
   Ok(Arc::new_cyclic(|weak|ScheduledActor{id,owner:self.this.clone(),this:weak.clone(),scheduler:self.scheduler.clone(),
    waits:Arc::clone(&self.waits),timeout:self.config.await_timeout,defaults:self.config.frame.clone(),gate:Arc::clone(&self.gate),
    direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),direct_refs:std::sync::OnceLock::new(),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),
-   state:Mutex::new(State{core,owns_resources:false,scheduled:false,wait:None,direct_receive:None,effect:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None}),concurrent:self.concurrent.clone(),io,local,process:self.config.process.clone(),actor_type,fail_stop,isolated}))
+   state:Mutex::new(State{core,owns_resources:false,scheduled:false,wait:None,direct_receive:None,last_direct_ref:None,effect:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None}),concurrent:self.concurrent.clone(),io,local,process:self.config.process.clone(),actor_type,fail_stop,isolated}))
  }
  pub(crate) fn spawn_managed(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
   let actor=self.build_actor(plan,image,capacity,fail_stop,isolated)?;
@@ -407,8 +407,20 @@ fn format_direct_receive_reply(res:Result<Option<Value>,Fault>,unwrap:bool)->Res
   }
  }
 }
+struct CompletedDirectRef{
+ reference:ucell_mailbox::Reference,
+ actor_type:u128,
+ handler:u32,
+ result:Result<Option<Value>,Fault>,
+ arrived:Instant,
+}
+enum LocalRequestResult{
+ Completed(Result<Option<Value>,Fault>),
+ Queued,
+ BusyFallback,
+}
 struct Slot{ticket:WaitTicket,await_ticket:AwaitTicket,source:WaitSource,result:Option<ValueShape>,image:Arc<CodeImage>}
-struct State{core:Actor,owns_resources:bool,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,effect:Option<Box<AwaitRequest>>,closed:bool,stopping:bool,exit:Option<ExitReason>,ready:bool,exit_context:Option<Options>}
+struct State{core:Actor,owns_resources:bool,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,closed:bool,stopping:bool,exit:Option<ExitReason>,ready:bool,exit_context:Option<Options>}
 pub struct ScheduledActor{
  concurrent:Arc<crate::concurrent::Registry>,
  id:u64,owner:Weak<Owner>,this:Weak<Self>,scheduler:SchedulerHandle,waits:Arc<WaitRegistry>,
@@ -486,7 +498,10 @@ impl Runnable for WakeActor{
  fn run(&self,_budget:usize)->bool{
   if let Some(actor)=self.actor.upgrade(){
    let mut state=lock(&actor.state);
-   if state.wait.as_ref().is_some_and(|slot|slot.await_ticket==self.ticket){actor.schedule(&mut state);}
+   if state.wait.as_ref().is_some_and(|slot|slot.await_ticket==self.ticket)
+    ||state.direct_receive.as_ref().is_some_and(|slot|slot.await_ticket==self.ticket){
+    actor.schedule(&mut state);
+   }
   }
   false
  }
@@ -496,7 +511,7 @@ impl ScheduledActor{
   let mut diagnostic=ActorDiagnostic{directory_hash:None,turn_id:None,id:self.id,actor_type:self.actor_type,status:"busy",pending:None,handler:None,code_version:None,schema_version:None,release:None,deadline_ms:None,stack:vec![]};
   let state=match self.state.try_lock(){Ok(state)=>state,Err(std::sync::TryLockError::Poisoned(error))=>error.into_inner(),Err(std::sync::TryLockError::WouldBlock)=>return diagnostic};
   let image=state.core.code_image();let(handler,stack)=state.core.diagnostic_stack();
-  diagnostic.status=if state.closed{"closed"}else if !state.ready{"starting"}else if state.stopping{"stopping"}else if state.wait.is_some(){"waiting"}else if state.core.pending()>0{"runnable"}else{"idle"};
+  diagnostic.status=if state.closed{"closed"}else if !state.ready{"starting"}else if state.stopping{"stopping"}else if state.wait.is_some()||state.direct_receive.is_some(){"waiting"}else if state.core.pending()>0{"runnable"}else{"idle"};
   diagnostic.pending=Some(state.core.pending());diagnostic.handler=handler;diagnostic.stack=stack;
   diagnostic.turn_id=state.core.current_turn_id();
   diagnostic.directory_hash=Some(state.core.contract().directory_hash);
@@ -514,7 +529,7 @@ impl ScheduledActor{
   (socket.shape==ValueShape::U64 && kind.shape==ValueShape::U64 && data.shape==ValueShape::Binary && handler.output.is_none()).then_some(handler.id)
  }
  pub fn id(&self)->u64{self.id}
- pub fn snapshot(&self)->(u64,WireValue){lock(&self.state).core.snapshot()}
+ pub fn snapshot(&self)->(u64,WireValue){let mut state=lock(&self.state);state.core.flush_hot_state();state.core.snapshot()}
  pub fn pending(&self)->usize{let state=lock(&self.state);state.core.pending()+unsafe{self.direct_inbox.pending_consumer()}}
  pub fn is_closed(&self)->bool{lock(&self.state).closed}
  pub fn is_ready(&self)->bool{let state=lock(&self.state);state.ready&&!state.closed&&!state.stopping}
@@ -648,6 +663,7 @@ impl ScheduledActor{
   if let Some(budget)=state.core.current_options().and_then(|options|options.shared).filter(|budget|budget.is_request()){budget.fail(Fault::Cancelled);}
   self.closed_atomic.store(true,Ordering::Release);
   self.direct_inbox.close();
+  state.last_direct_ref=None;
   if let Some(refs)=self.direct_refs.get(){lock(refs).entries.clear();}
   state.core.flush_hot_state();
   state.closed=true;state.scheduled=false;self.scheduled_atomic.store(false,Ordering::Release);self.retire_wait(state);state.core.shutdown();
@@ -656,14 +672,52 @@ impl ScheduledActor{
  fn direct_refs_box(&self)->Arc<Mutex<DirectRefBox>>{
   Arc::clone(self.direct_refs.get_or_init(||Arc::new(Mutex::new(DirectRefBox::default()))))
  }
- fn admit_local_callback(&self,handler:u32,arguments:Vec<Value>,options:Options,on_done:impl FnOnce(Result<Option<Value>,Fault>)+Send+'static)->Result<(),Fault>{
+ fn try_admit_or_run_local_request(
+  &self,
+  handler:u32,
+  arguments:&mut Vec<Value>,
+  options:&Options,
+  make_callback:impl FnOnce()->(Options,Box<dyn FnOnce(Result<Option<Value>,Fault>)+Send>),
+ )->Result<LocalRequestResult,Fault>{
   let _gate=self.gate.admit(true)?;
-  let mut state=lock(&self.state);
+  // Never block acquiring another Actor's execution lock while the caller holds
+  // its own execution lock (prevents ABBA deadlock when two Actors mutually
+  // send `request` concurrently). On contention, return `BusyFallback` with
+  // `arguments` untouched so the caller falls back to the local_actor Driver.
+  let mut state=match self.state.try_lock(){
+   Ok(guard)=>guard,
+   Err(std::sync::TryLockError::Poisoned(error))=>error.into_inner(),
+   Err(std::sync::TryLockError::WouldBlock)=>return Ok(LocalRequestResult::BusyFallback),
+  };
   if state.closed||state.stopping||!state.ready{return Err(Fault::Cancelled);}
   self.fold_directs_for_ordering(&mut state);
-  state.core.try_call_callback(handler,arguments,options,on_done).map_err(|r|r.fault)?;
-  if state.wait.is_none()&&state.direct_receive.is_none(){self.schedule(&mut state);}
-  Ok(())
+  if state.wait.is_none()&&state.direct_receive.is_none(){
+   match state.core.try_run_local_sync(handler,&arguments[1..],options,256)?{
+    crate::async_actor::SyncLocalOutcome::Completed(res)=>{
+     if res.is_err(){self.close_failed_turn(&mut state);}
+     return Ok(LocalRequestResult::Completed(res));
+    }
+    crate::async_actor::SyncLocalOutcome::Yielded{handler_id,frame,revision}=>{
+     let (_call_opts,on_done)=make_callback();
+     state.core.install_yielded_callback(handler_id,frame,revision,on_done);
+     self.schedule(&mut state);
+     return Ok(LocalRequestResult::Queued);
+    }
+    crate::async_actor::SyncLocalOutcome::Fallback=>{}
+   }
+  }
+  let (call_opts,on_done)=make_callback();
+  let args:Vec<Value>=arguments.drain(1..).collect();
+  match state.core.try_call_callback(handler,args,call_opts,on_done){
+   Ok(())=>{
+    if state.wait.is_none()&&state.direct_receive.is_none(){self.schedule(&mut state);}
+    Ok(LocalRequestResult::Queued)
+   }
+   Err(rejected)=>{
+    arguments.extend(rejected.arguments);
+    Err(rejected.fault)
+   }
+  }
  }
  fn close_failed_turn(&self,state:&mut State)->bool{
   let Some(fault)=state.core.take_failure() else{return false;};
@@ -764,42 +818,85 @@ impl ScheduledActor{
        let Some(target)=owner.directory.get(*slot).filter(|actor|actor.actor_type==target_type) else{
         return Err(invalid("stale ActorRef or Actor type mismatch"));
        };
-       let refs=self.direct_refs_box();
-       if lock(&refs).entries.len()>=4096{return Err(invalid("Ref reply mailbox is full"));}
+       let existing_refs=self.direct_refs.get().map_or(0,|r|lock(r).entries.len())+usize::from(state.last_direct_ref.is_some());
+       if existing_refs>=4096{return Err(invalid("Ref reply mailbox is full"));}
        let reference=ucell_mailbox::Reference::fresh().map_err(|e|invalid(format!("request Ref: {e:?}")))?;
-       let cancel=Arc::new(AtomicBool::new(false));
-       lock(&refs).entries.insert(reference,DirectRefEntry{actor_type:target_type,handler,result:None,waiting:false,cancel:Arc::clone(&cancel)});
-       let mut call_opts=cur_opts;
-       call_opts.cancel=Some(cancel);
-       let caller_weak=self.this.clone();
-       let refs_cb=Arc::clone(&refs);
-       let args:Vec<Value>=std::mem::take(&mut request.arguments).into_iter().skip(1).collect();
-       let admit_res=target.admit_local_callback(handler,args,call_opts,move |res|{
-        let wake={
-         let mut guard=lock(&refs_cb);
-         if let Some(entry)=guard.entries.get_mut(&reference){
-          entry.result=Some((res,Instant::now()));
-          entry.waiting
-         }else{false}
-        };
-        if wake{
-         if let Some(caller)=caller_weak.upgrade(){caller.schedule_atomic();}
-        }
+       let mut inserted_ref=false;
+       let outcome=target.try_admit_or_run_local_request(handler,&mut request.arguments,&cur_opts,||{
+        let refs=self.direct_refs_box();
+        let cancel=Arc::new(AtomicBool::new(false));
+        lock(&refs).entries.insert(reference,DirectRefEntry{actor_type:target_type,handler,result:None,waiting:false,cancel:Arc::clone(&cancel)});
+        inserted_ref=true;
+        let mut call_opts=cur_opts.clone();
+        call_opts.cancel=Some(cancel);
+        let caller_weak=self.this.clone();
+        let refs_cb=Arc::clone(&refs);
+        let cb:Box<dyn FnOnce(Result<Option<Value>,Fault>)+Send>=Box::new(move |res|{
+         let wake={
+          let mut guard=lock(&refs_cb);
+          if let Some(entry)=guard.entries.get_mut(&reference){
+           entry.result=Some((res,Instant::now()));
+           entry.waiting
+          }else{false}
+         };
+         if wake{
+          if let Some(caller)=caller_weak.upgrade(){caller.schedule_atomic();}
+         }
+        });
+        (call_opts,cb)
        });
-       if let Err(fault)=admit_res{
-        lock(&refs).entries.remove(&reference);
-        return Err(fault);
+       match outcome{
+        Ok(LocalRequestResult::Completed(res))=>{
+         // Eager in-worker completion: store in inline 1-slot cache (spilling
+         // any previous unconsumed slot to `direct_refs`) so the immediately
+         // following `receive` hits with zero Mutex/HashMap/Timer overhead.
+         if let Some(old)=state.last_direct_ref.take(){
+          let refs=self.direct_refs_box();
+          lock(&refs).entries.insert(old.reference,DirectRefEntry{
+           actor_type:old.actor_type,handler:old.handler,
+           result:Some((old.result,old.arrived)),waiting:false,
+           cancel:Arc::new(AtomicBool::new(false)),
+          });
+         }
+         state.last_direct_ref=Some(Box::new(CompletedDirectRef{
+          reference,actor_type:target_type,handler,result:res,arrived:Instant::now(),
+         }));
+         let ref_val=Value::Record(reference.parts().into_iter().map(Value::U64).collect());
+         return state.core.resume(request.ticket,Some(ref_val)).map_err(|e|crate::async_actor::fault(&e));
+        }
+        Ok(LocalRequestResult::Queued)=>{
+         let ref_val=Value::Record(reference.parts().into_iter().map(Value::U64).collect());
+         return state.core.resume(request.ticket,Some(ref_val)).map_err(|e|crate::async_actor::fault(&e));
+        }
+        Ok(LocalRequestResult::BusyFallback)=>{
+         if inserted_ref{if let Some(refs)=self.direct_refs.get(){lock(refs).entries.remove(&reference);}}
+        }
+        Err(fault)=>{
+         if inserted_ref{if let Some(refs)=self.direct_refs.get(){lock(refs).entries.remove(&reference);}}
+         return Err(fault);
+        }
        }
-       let ref_val=Value::Record(reference.parts().into_iter().map(Value::U64).collect());
-       return state.core.resume(request.ticket,Some(ref_val)).map_err(|e|crate::async_actor::fault(&e));
       }
      }
      if let Some((target_type,handler,unwrap))=local_handle.resolve_direct_receive(&request.callee){
+      let selected=parse_ref_value(&request.arguments[0])?;
+      let Value::U64(milliseconds)=request.arguments[1] else{return Err(invalid("receive timeout requires u64 milliseconds"));};
+      if milliseconds>86_400_000{return Err(invalid("receive timeout exceeds 24 hours"));}
+      let at=Instant::now().checked_add(Duration::from_millis(milliseconds)).ok_or_else(||invalid("receive timeout overflow"))?;
+      if state.last_direct_ref.as_ref().is_some_and(|last|last.reference==selected){
+       let last=state.last_direct_ref.as_ref().unwrap();
+       if last.arrived>at{
+        if unwrap{return Err(Fault::DeadlineExceeded);}
+        return state.core.resume(request.ticket,Some(Value::Ok(Box::new(Value::None)))).map_err(|e|crate::async_actor::fault(&e));
+       }
+       if last.actor_type!=target_type||last.handler!=handler{
+        return Err(invalid("receive reply schema differs; message retained at its original position"));
+       }
+       let last=state.last_direct_ref.take().unwrap();
+       let reply=format_direct_receive_reply(last.result,unwrap)?;
+       return state.core.resume(request.ticket,reply).map_err(|e|crate::async_actor::fault(&e));
+      }
       if let Some(refs)=self.direct_refs.get(){
-       let selected=parse_ref_value(&request.arguments[0])?;
-       let Value::U64(milliseconds)=request.arguments[1] else{return Err(invalid("receive timeout requires u64 milliseconds"));};
-       if milliseconds>86_400_000{return Err(invalid("receive timeout exceeds 24 hours"));}
-       let at=Instant::now().checked_add(Duration::from_millis(milliseconds)).ok_or_else(||invalid("receive timeout overflow"))?;
        let mut guard=lock(refs);
        if let Some(entry)=guard.entries.get_mut(&selected){
         if let Some((res,arrived))=entry.result.take(){
@@ -838,8 +935,12 @@ impl ScheduledActor{
       }
      }
      if local_handle.is_direct_cancel_request(&request.callee){
+      let selected=parse_ref_value(&request.arguments[0])?;
+      if state.last_direct_ref.as_ref().is_some_and(|last|last.reference==selected){
+       state.last_direct_ref=None;
+       return state.core.resume(request.ticket,Some(Value::Bool(true))).map_err(|e|crate::async_actor::fault(&e));
+      }
       if let Some(refs)=self.direct_refs.get(){
-       let selected=parse_ref_value(&request.arguments[0])?;
        if let Some(entry)=lock(refs).entries.remove(&selected){
         entry.cancel.store(true,Ordering::Release);
         return state.core.resume(request.ticket,Some(Value::Bool(true))).map_err(|e|crate::async_actor::fault(&e));
@@ -890,6 +991,8 @@ impl ScheduledActor{
  }
  fn consume(&self,state:&mut State)->bool{
   if let Some(wait)=state.direct_receive.as_ref(){
+   let timer_event=wait.timer.and_then(|t|self.waits.take_ready(t)).map(|d|d.event);
+   let turn_expired=state.core.current_deadline().is_some_and(|d|Instant::now()>=d);
    let outcome=if let Some(refs)=self.direct_refs.get(){
     let mut guard=lock(refs);
     if let Some(entry)=guard.entries.get_mut(&wait.reference){
@@ -906,7 +1009,13 @@ impl ScheduledActor{
        guard.entries.remove(&wait.reference);
        Some(format_direct_receive_reply(res,wait.unwrap))
       }
-     }else if Instant::now()>=wait.deadline{
+     }else if matches!(timer_event,Some(WaitEvent::Deadline))||turn_expired{
+      entry.waiting=false;
+      Some(Err(Fault::DeadlineExceeded))
+     }else if matches!(timer_event,Some(WaitEvent::Cancelled)){
+      entry.waiting=false;
+      Some(Err(Fault::Cancelled))
+     }else if matches!(timer_event,Some(WaitEvent::Timer))||Instant::now()>=wait.deadline{
       entry.waiting=false;
       Some(if wait.unwrap{Err(Fault::DeadlineExceeded)}else{Ok(Some(Value::Ok(Box::new(Value::None))))})
      }else{None}
@@ -980,19 +1089,38 @@ struct InlineSendCache{
  slot:u64,
  target:Option<Arc<ScheduledActor>>,
 }
+struct InlineRecvCache{
+ callee_ptr:usize,
+ callee_len:usize,
+ target_type:u128,
+ handler:u32,
+ unwrap:bool,
+}
 struct InlineSendCtx<'a>{
+ actor:&'a ScheduledActor,
  owner:Option<Arc<Owner>>,
  local:Option<&'a crate::local_actor::Handle>,
+ uses_wait_any:bool,
+ last_direct_ref:std::cell::RefCell<Option<Box<CompletedDirectRef>>>,
  cache:std::cell::RefCell<InlineSendCache>,
+ req_cache:std::cell::RefCell<InlineSendCache>,
+ recv_cache:std::cell::RefCell<InlineRecvCache>,
 }
 impl<'a> InlineSendCtx<'a>{
- fn new(actor:&'a ScheduledActor)->Self{
+ fn new(actor:&'a ScheduledActor,uses_wait_any:bool,last_direct_ref:Option<Box<CompletedDirectRef>>)->Self{
   Self{
+   actor,
    owner:actor.owner.upgrade(),
    local:actor.local.as_ref(),
+   uses_wait_any,
+   last_direct_ref:std::cell::RefCell::new(last_direct_ref),
    cache:std::cell::RefCell::new(InlineSendCache{callee_ptr:0,callee_len:0,target_type:0,handler:0,slot:u64::MAX,target:None}),
+   req_cache:std::cell::RefCell::new(InlineSendCache{callee_ptr:0,callee_len:0,target_type:0,handler:0,slot:u64::MAX,target:None}),
+   recv_cache:std::cell::RefCell::new(InlineRecvCache{callee_ptr:0,callee_len:0,target_type:0,handler:0,unwrap:false}),
   }
  }
+ fn take_last_ref(&self)->Option<Box<CompletedDirectRef>>{self.last_direct_ref.borrow_mut().take()}
+ fn put_last_ref(&self,val:Option<Box<CompletedDirectRef>>){*self.last_direct_ref.borrow_mut()=val;}
 }
 impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
  fn send_inline(&self,callee:&str,domain:u64,slot:u64,arguments:crate::owned_async::DirectArgs,options:&Options)->Result<(),Fault>{
@@ -1036,6 +1164,180 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   cache.target=Some(target);
   res
  }
+ fn request_inline(&self,callee:&str,args:&mut Vec<Value>,options:&Options)->Result<crate::owned_async::InlineOpOutcome,Fault>{
+  use crate::owned_async::InlineOpOutcome;
+  let Some(local)=self.local else{return Ok(InlineOpOutcome::Suspend);};
+  let Some(owner)=self.owner.as_ref() else{return Err(Fault::Cancelled);};
+  if owner.config.service.is_some()||self.uses_wait_any||options.shared.as_ref().is_some_and(|b|b.is_scoped_work()){
+   return Ok(InlineOpOutcome::Suspend);
+  }
+  let Some(Value::Record(receiver))=args.first() else{return Err(invalid("request needs ActorRef"));};
+  let [Value::U64(domain),Value::U64(slot)]=receiver.as_slice() else{return Err(invalid("invalid request ActorRef"));};
+  let (domain,slot)=(*domain,*slot);
+  if domain!=owner.domain(){return Err(invalid("ActorRef belongs to a different VM"));}
+  if slot==self.actor.id{return Ok(InlineOpOutcome::Suspend);}
+  let ptr=callee.as_ptr() as usize;
+  let len=callee.len();
+  let (target_type,handler,target)={
+   let mut cache=self.req_cache.borrow_mut();
+   if cache.callee_ptr==ptr&&cache.callee_len==len&&cache.slot==slot{
+    if let Some(target)=cache.target.as_ref(){
+     if !target.closed_atomic.load(Ordering::Acquire){
+      (cache.target_type,cache.handler,Arc::clone(target))
+     }else{
+      let Some(target)=owner.directory.get(slot).filter(|a|a.actor_type==cache.target_type) else{
+       return Err(invalid("stale ActorRef or Actor type mismatch"));
+      };
+      cache.target=Some(Arc::clone(&target));
+      (cache.target_type,cache.handler,target)
+     }
+    }else{
+     let Some(target)=owner.directory.get(slot).filter(|a|a.actor_type==cache.target_type) else{
+      return Err(invalid("stale ActorRef or Actor type mismatch"));
+     };
+     cache.target=Some(Arc::clone(&target));
+     (cache.target_type,cache.handler,target)
+    }
+   }else{
+    let (tt,h)=if cache.callee_ptr==ptr&&cache.callee_len==len&&cache.target_type!=0{
+     (cache.target_type,cache.handler)
+    }else{
+     let Some(resolved)=local.resolve_direct_request(callee) else{return Ok(InlineOpOutcome::Suspend);};
+     cache.callee_ptr=ptr;cache.callee_len=len;cache.target_type=resolved.0;cache.handler=resolved.1;
+     resolved
+    };
+    let Some(target)=owner.directory.get(slot).filter(|a|a.actor_type==tt) else{
+     return Err(invalid("stale ActorRef or Actor type mismatch"));
+    };
+    cache.slot=slot;
+    cache.target=Some(Arc::clone(&target));
+    (tt,h,target)
+   }
+  };
+  let existing_refs=self.actor.direct_refs.get().map_or(0,|r|lock(r).entries.len())+usize::from(self.last_direct_ref.borrow().is_some());
+  if existing_refs>=4096{return Err(invalid("Ref reply mailbox is full"));}
+  let reference=ucell_mailbox::Reference::fresh().map_err(|e|invalid(format!("request Ref: {e:?}")))?;
+  let mut inserted_ref=false;
+  let outcome=target.try_admit_or_run_local_request(handler,args,options,||{
+   let refs=self.actor.direct_refs_box();
+   let cancel=Arc::new(AtomicBool::new(false));
+   lock(&refs).entries.insert(reference,DirectRefEntry{actor_type:target_type,handler,result:None,waiting:false,cancel:Arc::clone(&cancel)});
+   inserted_ref=true;
+   let mut call_opts=options.clone();
+   call_opts.cancel=Some(cancel);
+   let caller_weak=self.actor.this.clone();
+   let refs_cb=Arc::clone(&refs);
+   let cb:Box<dyn FnOnce(Result<Option<Value>,Fault>)+Send>=Box::new(move |res|{
+    let wake={
+     let mut guard=lock(&refs_cb);
+     if let Some(entry)=guard.entries.get_mut(&reference){
+      entry.result=Some((res,Instant::now()));
+      entry.waiting
+     }else{false}
+    };
+    if wake{
+     if let Some(caller)=caller_weak.upgrade(){caller.schedule_atomic();}
+    }
+   });
+   (call_opts,cb)
+  });
+  match outcome{
+   Ok(LocalRequestResult::Completed(res))=>{
+    let mut slot_ref=self.last_direct_ref.borrow_mut();
+    if let Some(old)=slot_ref.take(){
+     let refs=self.actor.direct_refs_box();
+     lock(&refs).entries.insert(old.reference,DirectRefEntry{
+      actor_type:old.actor_type,handler:old.handler,
+      result:Some((old.result,old.arrived)),waiting:false,
+      cancel:Arc::new(AtomicBool::new(false)),
+     });
+    }
+    *slot_ref=Some(Box::new(CompletedDirectRef{
+     reference,actor_type:target_type,handler,result:res,arrived:Instant::now(),
+    }));
+    let ref_val=Value::Record(reference.parts().into_iter().map(Value::U64).collect());
+    Ok(InlineOpOutcome::Done(Some(ref_val)))
+   }
+   Ok(LocalRequestResult::Queued)=>{
+    let ref_val=Value::Record(reference.parts().into_iter().map(Value::U64).collect());
+    Ok(InlineOpOutcome::Done(Some(ref_val)))
+   }
+   Ok(LocalRequestResult::BusyFallback)=>{
+    if inserted_ref{if let Some(refs)=self.actor.direct_refs.get(){lock(refs).entries.remove(&reference);}}
+    Ok(InlineOpOutcome::Suspend)
+   }
+   Err(fault)=>{
+    if inserted_ref{if let Some(refs)=self.actor.direct_refs.get(){lock(refs).entries.remove(&reference);}}
+    Err(fault)
+   }
+  }
+ }
+ fn receive_inline(&self,callee:&str,args:&[Value],options:&Options)->Result<crate::owned_async::InlineOpOutcome,Fault>{
+  use crate::owned_async::InlineOpOutcome;
+  let Some(local)=self.local else{return Ok(InlineOpOutcome::Suspend);};
+  let Some(owner)=self.owner.as_ref() else{return Err(Fault::Cancelled);};
+  if owner.config.service.is_some()||self.uses_wait_any||options.shared.as_ref().is_some_and(|b|b.is_scoped_work()){
+   return Ok(InlineOpOutcome::Suspend);
+  }
+  let ptr=callee.as_ptr() as usize;
+  let len=callee.len();
+  let (target_type,handler,unwrap)={
+   let mut cache=self.recv_cache.borrow_mut();
+   if cache.callee_ptr==ptr&&cache.callee_len==len&&cache.target_type!=0{
+    (cache.target_type,cache.handler,cache.unwrap)
+   }else{
+    let Some(resolved)=local.resolve_direct_receive(callee) else{return Ok(InlineOpOutcome::Suspend);};
+    cache.callee_ptr=ptr;cache.callee_len=len;cache.target_type=resolved.0;cache.handler=resolved.1;cache.unwrap=resolved.2;
+    resolved
+   }
+  };
+  let selected=parse_ref_value(&args[0])?;
+  let Value::U64(milliseconds)=args[1] else{return Err(invalid("receive timeout requires u64 milliseconds"));};
+  if milliseconds>86_400_000{return Err(invalid("receive timeout exceeds 24 hours"));}
+  let at=Instant::now().checked_add(Duration::from_millis(milliseconds)).ok_or_else(||invalid("receive timeout overflow"))?;
+  {
+   let mut slot_ref=self.last_direct_ref.borrow_mut();
+   if slot_ref.as_ref().is_some_and(|last|last.reference==selected){
+    let last=slot_ref.as_ref().unwrap();
+    if last.arrived>at{
+     if unwrap{return Err(Fault::DeadlineExceeded);}
+     return Ok(InlineOpOutcome::Done(Some(Value::Ok(Box::new(Value::None)))));
+    }
+    if last.actor_type!=target_type||last.handler!=handler{
+     return Err(invalid("receive reply schema differs; message retained at its original position"));
+    }
+    let last=slot_ref.take().unwrap();
+    return Ok(InlineOpOutcome::Done(format_direct_receive_reply(last.result,unwrap)?));
+   }
+  }
+  if let Some(refs)=self.actor.direct_refs.get(){
+   let mut guard=lock(refs);
+   if let Some(entry)=guard.entries.get_mut(&selected){
+    if let Some((res,arrived))=entry.result.take(){
+     if arrived>at{
+      entry.result=Some((res,arrived));
+      drop(guard);
+      if unwrap{return Err(Fault::DeadlineExceeded);}
+      return Ok(InlineOpOutcome::Done(Some(Value::Ok(Box::new(Value::None)))));
+     }
+     if entry.actor_type!=target_type||entry.handler!=handler{
+      entry.result=Some((res,arrived));
+      drop(guard);
+      return Err(invalid("receive reply schema differs; message retained at its original position"));
+     }
+     guard.entries.remove(&selected);
+     drop(guard);
+     return Ok(InlineOpOutcome::Done(format_direct_receive_reply(res,unwrap)?));
+    }
+    if milliseconds==0{
+     drop(guard);
+     if unwrap{return Err(Fault::DeadlineExceeded);}
+     return Ok(InlineOpOutcome::Done(Some(Value::Ok(Box::new(Value::None)))));
+    }
+   }
+  }
+  Ok(InlineOpOutcome::Suspend)
+ }
 }
 impl ScheduledActor{
  fn wake_local(&self){if let Some(local)=&self.local{local.wake_if_inflight();}}
@@ -1062,7 +1364,7 @@ impl ScheduledActor{
   }
   if self.close_failed_turn(state){return (false,true);}
   let slice=crate::slice_budget(budget) as u32;
-  let send_ctx=self.local.is_some().then(||InlineSendCtx::new(self));
+  let send_ctx=self.local.is_some().then(||InlineSendCtx::new(self,state.core.plan_uses_wait_any(),state.last_direct_ref.take()));
   let send_host=send_ctx.as_ref().map(|c|c as &dyn crate::owned_async::DirectSendHost);
   let mut burst:Option<crate::async_actor::FastBurst>=None;
   let mut notify_local=false;
@@ -1070,6 +1372,7 @@ impl ScheduledActor{
   for _ in 0..max_turns{
    if !state.stopping&&state.core.at_handler_boundary()&&
     (self.gate.pauses_shell_type(self.actor_type)||self.gate.pause_release_mailbox.load(Ordering::Acquire)){
+    if let Some(ctx)=&send_ctx{state.last_direct_ref=ctx.take_last_ref();}
     state.scheduled=false;self.scheduled_atomic.store(false,Ordering::Release);return (false,notify_local);
    }
    let polled=if state.core.can_fast_direct(){
@@ -1093,15 +1396,18 @@ impl ScheduledActor{
    match polled{
     Poll::Awaiting(_)=>{
      if let Some(request)=state.core.take_request(){
+      if let Some(ctx)=&send_ctx{state.last_direct_ref=ctx.take_last_ref();}
       if let Err(fault)=self.register(state,request){
        state.core.abort_current(fault);
        if self.close_failed_turn(state){return (false,true);}
       }else if state.wait.is_none()&&state.direct_receive.is_none(){
        // Synchronous fast-path effect (std_table / std_atomic / direct send / direct request)
        // resumed immediately without parking — continue executing in this slice!
+       if let Some(ctx)=&send_ctx{ctx.put_last_ref(state.last_direct_ref.take());}
        continue;
       }
      }else{
+      if let Some(ctx)=&send_ctx{state.last_direct_ref=ctx.take_last_ref();}
       return (true,notify_local);
      }
      break;
@@ -1114,6 +1420,7 @@ impl ScheduledActor{
     Poll::Idle|Poll::Yielded=>break,
    }
   }
+  if let Some(ctx)=&send_ctx{state.last_direct_ref=ctx.take_last_ref();}
   drop(burst);
   state.core.flush_hot_state();
   let again=state.wait.is_none()&&state.direct_receive.is_none()&&(state.core.pending()>0||!unsafe{self.direct_inbox.is_empty_consumer()});

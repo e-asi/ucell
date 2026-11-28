@@ -568,6 +568,7 @@ impl Machine{
    });
    match result{
     Ok(resumable_jit::Stop::Yielded)=>return Poll::Yielded,
+    Ok(resumable_jit::Stop::Await)=>return Poll::Failed(Fault::InvalidPlan("inline await outside async frame".into())),
     Ok(resumable_jit::Stop::Switched)=>{},
     Ok(resumable_jit::Stop::Complete(out))=>{self.terminal=true;self.clear_values();return Poll::Complete(out);}
     Err(e)=>{self.terminal=true;self.clear_values();return Poll::Failed(e);}

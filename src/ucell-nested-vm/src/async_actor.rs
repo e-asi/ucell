@@ -31,12 +31,12 @@ fn contains_shared_shape(shape:&ucellc_mir::sum_layout::ValueShape)->bool{
   _=>false,
  }
 }
-pub struct Plan{contract:Arc<ActorTypeContract>,initial_state:Arc<WireValue>,handlers:BTreeMap<u32,Arc<owned_async::Executable>>,shell_entry:bool}
+pub struct Plan{contract:Arc<ActorTypeContract>,initial_state:Arc<WireValue>,handlers:BTreeMap<u32,Arc<owned_async::Executable>>,shell_entry:bool,uses_wait_any:bool}
 impl Plan{
  pub fn native_programs(&self)->Vec<Arc<OwnedProgram>>{self.handlers.values().map(|exe|exe.program_arc()).collect()}
  pub fn with_native(&self,registry:&crate::native_segments::Registry)->Result<Self,String>{
   let handlers=self.handlers.iter().map(|(id,exe)|Ok((*id,exe.with_native(registry.engine(&exe.program_arc())?)))).collect::<Result<_,String>>()?;
-  Ok(Self{contract:Arc::clone(&self.contract),initial_state:Arc::clone(&self.initial_state),handlers,shell_entry:self.shell_entry})
+  Ok(Self{contract:Arc::clone(&self.contract),initial_state:Arc::clone(&self.initial_state),handlers,shell_entry:self.shell_entry,uses_wait_any:self.uses_wait_any})
  }
  pub fn compile(program:&ucellc_parser::Program,name:&str,version:u32)->Result<Self,Fault>{
   Self::compile_external(program,name,version,&[])
@@ -52,8 +52,13 @@ impl Plan{
    return Err(Fault::InvalidPlan(ucellc_async_mir::shared::DISABLED_MESSAGE.into()));
   }
   let initial_state=Arc::new(contract.validate_state(&contract.state_initial).map_err(|error|invalid(error.0))?);
-  let handlers=handlers.into_iter().map(|(id,plan)|owned_async::Executable::prepare(Arc::new(plan)).map(|executable|(id,executable)).map_err(|error|fault(&error))).collect::<Result<_,_>>()?;
-  Ok(Self{contract:Arc::new(contract),initial_state,handlers,shell_entry:name==crate::scheduled_actor::SHELL_ENTRY_ACTOR})
+  let handlers:BTreeMap<u32,Arc<owned_async::Executable>>=handlers.into_iter().map(|(id,plan)|owned_async::Executable::prepare(Arc::new(plan)).map(|executable|(id,executable)).map_err(|error|fault(&error))).collect::<Result<_,_>>()?;
+  let uses_wait_any=handlers.values().any(|exe|{
+   exe.program().functions().values().any(|f|{
+    f.segments().iter().any(|seg|matches!(&seg.exit,ucellc_async_mir::owned::SegmentExit::Await{callee,..} if callee.contains("wait_any")))
+   })
+  });
+  Ok(Self{contract:Arc::new(contract),initial_state,handlers,shell_entry:name==crate::scheduled_actor::SHELL_ENTRY_ACTOR,uses_wait_any})
  }
  pub fn contract(&self)->&ActorTypeContract{&self.contract}
  pub(crate) fn require_shell_compatible(&self,next:&Self)->Result<(),Fault>{
@@ -91,6 +96,11 @@ pub(crate) struct FastBurst{
  frame:owned_async::Frame,
  custom_options:bool,
 }
+pub(crate) enum SyncLocalOutcome{
+ Completed(Result<Option<Value>,Fault>),
+ Yielded{handler_id:u32,frame:owned_async::Frame,revision:u64},
+ Fallback,
+}
 /// An embedding can poll this owner explicitly, or use scheduled_actor::Service
 /// to arrange scheduler/timer wakeups. Waiting does not re-enter Actor state.
 pub struct Actor{
@@ -105,6 +115,7 @@ pub struct Actor{
  queued_upgrade:Option<Box<upgrade::Queued>>,
  hot_state:Option<Box<(u64,Arc<WireValue>,Vec<Value>)>>,
  spare_buffers:Option<Box<crate::RegisterBuffers>>,
+ cached_burst:Option<Box<FastBurst>>,
 }
 fn invalid(message:impl Into<String>)->Fault{Fault::InvalidValue(message.into())}
 pub(crate) fn fault(error:&owned_async::Error)->Fault{
@@ -130,7 +141,7 @@ impl Actor{
  }
  pub fn new(plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,options:owned_async::Options)->Result<Self,Fault>{
   let store=ActorStore::new_async_shared(&plan.contract,Arc::clone(&image),Arc::clone(&plan.initial_state))?;
-  Ok(Self{events:None,plan,image,store,capacity,queue:VecDeque::new(),queued_bytes:0,current:None,closed:false,options,last_stats:Default::default(),admission_closed:false,last_failure:None,last_options:None,queued_upgrade:None,hot_state:None,spare_buffers:None})
+  Ok(Self{events:None,plan,image,store,capacity,queue:VecDeque::new(),queued_bytes:0,current:None,closed:false,options,last_stats:Default::default(),admission_closed:false,last_failure:None,last_options:None,queued_upgrade:None,hot_state:None,spare_buffers:None,cached_burst:None})
  }
  /// Any Actor state without `Owned<T>` boundary carriers can stay in native
  /// `Value` form inside `hot_state` across a `drive_locked` burst, avoiding
@@ -138,12 +149,24 @@ impl Actor{
  fn hot_state_eligible(&self)->bool{
   self.plan.contract.state.iter().all(|f|!ucellc_mir::owned_boundary::contains_carrier(&f.shape))
  }
- /// Flush any batched hot scalar state from fire-and-forget turns back into `ActorStore`.
+ /// Flush any batched hot state from fire-and-forget turns back into `ActorStore`.
  pub(crate) fn flush_hot_state(&mut self){
   self.spare_buffers=None;
+  self.cached_burst=None;
   if let Some(hot)=self.hot_state.take(){
    let (revision,original,values)=*hot;
    let _=self.store.commit_async_state_only(&self.plan.contract,&self.image,revision,original,&values);
+   // If an active frame yielded/awaited while borrowing `hot_state` (`original: None`),
+   // refresh its `(revision, original)` from the newly committed store snapshot so
+   // completing in a later slice commits cleanly without panicking or stale-revision errors.
+   if let Some(active)=self.current.as_mut(){
+    if active.original.is_none(){
+     if let Ok((new_rev,new_orig,_))=self.store.snapshot_release(&self.plan.contract){
+      active.revision=new_rev;
+      active.original=Some(new_orig);
+     }
+    }
+   }
   }
  }
  pub(crate) fn track_events(&mut self,id:u64,journal:Arc<crate::service_events::Journal>){self.events=Some((id,journal));}
@@ -179,6 +202,7 @@ impl Actor{
  pub(crate) fn install_shell_plan(&mut self,next:Arc<Plan>){
   // A running Frame retains its executable. Its commit uses the same
   // contract and CodeImage, and the next turn selects the new Handler code.
+  self.cached_burst=None;
   self.plan=next;
  }
  pub fn snapshot(&self)->(u64,WireValue){self.store.snapshot()}
@@ -280,13 +304,7 @@ impl Actor{
  }
  /// Zero-copy local Actor-to-Actor call with direct completion callback (no
  /// `mpsc::channel`, no `CallReport`, no `local_actor::Driver` thread hop).
- pub(crate) fn plan_uses_wait_any(&self)->bool{
-  self.plan.handlers.values().any(|exe|{
-   exe.program().functions().values().any(|f|{
-    f.segments().iter().any(|seg|matches!(&seg.exit,ucellc_async_mir::owned::SegmentExit::Await{callee,..} if callee.contains("wait_any")))
-   })
-  })
- }
+ pub(crate) fn plan_uses_wait_any(&self)->bool{self.plan.uses_wait_any}
  pub(crate) fn try_call_callback(
   &mut self,
   handler:u32,
@@ -614,8 +632,143 @@ impl Actor{
   if let Some(report)=&active.report{*crate::lock(report)=CallReport{stats:self.last_stats,output:active.frame.take_output()};}
   self.last_failure=Some(fault.clone());active.frame.cancel();let _=active.call.reply.send(Err(fault));true
  }
+  /// Eagerly execute one local `request` inline inside the caller's worker
+  /// when this Actor is idle and the target Handler is a single-segment pure
+  /// turn (no awaits). Reuses `hot_state` and `cached_burst` to avoid per-call
+  /// `ActorStore` encode/decode, `Frame` allocation, scheduler enqueue, and
+  /// `WaitRegistry` timer registration.
+  pub(crate) fn try_run_local_sync(
+   &mut self,
+   handler_id:u32,
+   arguments:&[Value],
+   options:&owned_async::Options,
+   budget:u32,
+  )->Result<SyncLocalOutcome,Fault>{
+   if !self.can_fast_direct()
+    ||options.deadline.is_some()
+    ||options.shared.as_ref().is_some_and(|b|b.is_scoped_work()){
+    return Ok(SyncLocalOutcome::Fallback);
+   }
+   let signature=self.plan.contract.handlers.iter().find(|c|c.id==handler_id)
+    .ok_or_else(||invalid("unknown async Handler"))?;
+   if signature.arguments.len()!=arguments.len(){
+    return Err(invalid("async Handler argument count differs"));
+   }
+   for (value,field) in arguments.iter().zip(&signature.arguments){
+    if ucellc_mir::owned_boundary::contains_carrier(&field.shape){
+     return Ok(SyncLocalOutcome::Fallback);
+    }
+    validate_local_value(&field.shape,value)?;
+   }
+   let Some(plan)=self.plan.handlers.get(&handler_id) else{
+    return Ok(SyncLocalOutcome::Fallback);
+   };
+   if !owned_async::Frame::is_single_segment_complete(plan){
+    return Ok(SyncLocalOutcome::Fallback);
+   }
+   let has_output=signature.output.is_some();
+   let state_len=self.plan.contract.state.len();
+   if self.hot_state.is_none(){
+    let Ok((revision,original,_))=self.store.snapshot_release(&self.plan.contract) else{
+     return Ok(SyncLocalOutcome::Fallback);
+    };
+    let WireValue::Record(fields)=original.as_ref() else{
+     return Ok(SyncLocalOutcome::Fallback);
+    };
+    let mut values=Vec::with_capacity(state_len);
+    for field in &self.plan.contract.state{
+     let Some(raw)=fields.get(&field.id) else{return Ok(SyncLocalOutcome::Fallback);};
+     let Ok(val)=decode_typed(&field.shape,raw) else{return Ok(SyncLocalOutcome::Fallback);};
+     values.push(val);
+    }
+    self.hot_state=Some(Box::new((revision,original,values)));
+   }
+   let reuse_hit=self.cached_burst.as_ref().is_some_and(|b|b.handler_id==handler_id);
+   if reuse_hit{
+    let hot=self.hot_state.as_ref().unwrap();
+    let b=self.cached_burst.as_mut().unwrap();
+    let direct_args=match arguments.len(){
+     0=>owned_async::DirectArgs::Empty,
+     1=>owned_async::DirectArgs::One(arguments[0].clone()),
+     _=>owned_async::DirectArgs::Many(arguments.to_vec()),
+    };
+    if b.frame.reset_reusable(&hot.2,&direct_args,&self.options).is_err(){
+     self.cached_burst=None;
+     return Ok(SyncLocalOutcome::Fallback);
+    }
+   }else{
+    let hot=self.hot_state.as_ref().unwrap();
+    let mut params=Vec::with_capacity(hot.2.len()+arguments.len());
+    params.extend(hot.2.iter().cloned());
+    params.extend(arguments.iter().cloned());
+    let buffers=self.spare_buffers.take().map(|b|*b).unwrap_or_default();
+    let Ok(mut frame)=owned_async::Frame::with_executable_owned_reusing(
+     Arc::clone(&self.image),Arc::clone(plan),params,self.options.clone(),buffers
+    ) else{
+     return Ok(SyncLocalOutcome::Fallback);
+    };
+    frame.set_reusable(true);
+    self.cached_burst=Some(Box::new(FastBurst{handler_id,frame,custom_options:false}));
+   }
+   let step=self.cached_burst.as_mut().unwrap().frame.poll_with_send(budget,None);
+   match step{
+    owned_async::Poll::Complete(reply)=>{
+     self.last_stats=self.cached_burst.as_ref().unwrap().frame.statistics();
+     match reply{
+      Some(Value::Record(mut values))=>{
+       let ret=if has_output{
+        if values.is_empty(){
+         let err=invalid("async Actor reply missing");
+         self.last_failure=Some(err.clone());
+         return Ok(SyncLocalOutcome::Completed(Err(err)));
+        }
+        Some(values.remove(0))
+       }else{None};
+       if !has_output&&state_len==0{values.clear();}
+       if values.len()==state_len{
+        self.hot_state.as_mut().unwrap().2=values;
+        Ok(SyncLocalOutcome::Completed(Ok(ret)))
+       }else{
+        let err=invalid("Actor state field count mismatch");
+        self.last_failure=Some(err.clone());
+        Ok(SyncLocalOutcome::Completed(Err(err)))
+       }
+      }
+      _=>{
+       let err=invalid("async Actor did not return candidate state");
+       self.last_failure=Some(err.clone());
+       Ok(SyncLocalOutcome::Completed(Err(err)))
+      }
+     }
+    }
+    owned_async::Poll::Yielded|owned_async::Poll::Awaiting(_)=>{
+     let mut b=self.cached_burst.take().unwrap();
+     b.frame.set_reusable(false);
+     let rev=self.hot_state.as_ref().unwrap().0;
+     Ok(SyncLocalOutcome::Yielded{handler_id,frame:b.frame,revision:rev})
+    }
+    owned_async::Poll::Failed(error)=>{
+     self.cached_burst=None;
+     let f=fault(&error);
+     self.last_failure=Some(f.clone());
+     Ok(SyncLocalOutcome::Completed(Err(f)))
+    }
+   }
+  }
+  pub(crate) fn install_yielded_callback(
+   &mut self,
+   handler_id:u32,
+   frame:owned_async::Frame,
+   revision:u64,
+   on_done:impl FnOnce(Result<Option<Value>,Fault>)+Send+'static,
+  ){
+   self.current=Some(Box::new(Active{
+    call:VmActorCall::local_callback(handler_id,Vec::new(),on_done),
+    frame,revision,original:None,failure:None,report:None,turn:None,log_offset:0,
+   }));
+  }
  pub fn shutdown(&mut self){
-  self.closed=true;self.discard_pending_upgrade();self.cancel_current();self.queue.clear();self.queued_bytes=0;
+  self.closed=true;self.cached_burst=None;self.discard_pending_upgrade();self.cancel_current();self.queue.clear();self.queued_bytes=0;
  }
 }
 impl Drop for Actor{fn drop(&mut self){self.shutdown();}}

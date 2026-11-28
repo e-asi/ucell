@@ -23,6 +23,18 @@ pub(crate) trait Host {
     fn direct_send(&mut self, _name: &str, _args: &[Reg]) -> Result<(), Fault> {
         Err(Fault::InvalidValue("local Actor driver is not attached".into()))
     }
+    /// Inline local `request`: returns `Ok(true)` if completed synchronously
+    /// (writing `dest` and advancing cursor), or `Ok(false)` to suspend at
+    /// `(block, next_op)` for async host/Driver handling.
+    fn direct_request(&mut self, _name: &str, _args: &[Reg], _dest: Reg) -> Result<bool, Fault> {
+        Err(Fault::InvalidValue("local Actor driver is not attached".into()))
+    }
+    /// Inline local `receive`: returns `Ok(true)` if reply already arrived
+    /// (writing `dest` and advancing cursor), or `Ok(false)` to suspend at
+    /// `(block, next_op)` waiting on the reply / timer.
+    fn direct_receive(&mut self, _name: &str, _args: &[Reg], _dest: Reg) -> Result<bool, Fault> {
+        Err(Fault::InvalidValue("local Actor driver is not attached".into()))
+    }
     fn returning(
         &mut self,
         reply: Option<Reg>,
@@ -41,6 +53,7 @@ pub(crate) enum Stop {
     Yielded,
     Switched,
     Complete(Completed),
+    Await,
 }
 
 use crate::cranelift_jit::CodeMemory;
@@ -60,6 +73,7 @@ const YIELDED: u32 = 2;
 const SWITCHED: u32 = 3;
 const COMPLETE: u32 = 4;
 const ARITHMETIC: u32 = 5;
+const AWAIT: u32 = 6;
 #[repr(C)]
 struct Execution<'a> {
     budget: u32,
@@ -193,26 +207,55 @@ fn runtime_op(op: &Op, primitive: Primitive) -> Site {
     }
 }
 fn call_site(op: &Op, name: &str, args: &[Reg], dest: Option<Reg>) -> Site {
-    let inline = dest.is_none() && ucellc_async_mir::owned::is_direct_send(name);
-    let name = name.to_owned();
-    let args = args.to_owned();
-    if inline {
+    let name_owned = name.to_owned();
+    let args_owned = args.to_owned();
+    if dest.is_none() && ucellc_async_mir::owned::is_direct_send(name) {
         return Site {
             direct_send: true,
             reduction: None,
             operation: None,
             action: Box::new(move |exec| {
-                exec.host.direct_send(&name, &args)?;
+                exec.host.direct_send(&name_owned, &args_owned)?;
                 Ok(0)
             }),
         };
+    }
+    if let Some(dest) = dest {
+        if ucellc_async_mir::owned::is_direct_request(name) {
+            return Site {
+                direct_send: true,
+                reduction: None,
+                operation: None,
+                action: Box::new(move |exec| {
+                    if exec.host.direct_request(&name_owned, &args_owned, dest)? {
+                        Ok(0)
+                    } else {
+                        Ok(AWAIT)
+                    }
+                }),
+            };
+        }
+        if ucellc_async_mir::owned::is_direct_receive(name) {
+            return Site {
+                direct_send: true,
+                reduction: None,
+                operation: None,
+                action: Box::new(move |exec| {
+                    if exec.host.direct_receive(&name_owned, &args_owned, dest)? {
+                        Ok(0)
+                    } else {
+                        Ok(AWAIT)
+                    }
+                }),
+            };
+        }
     }
     Site {
         direct_send: false,
         reduction: None,
         operation: Some(op.clone()),
         action: Box::new(move |exec| {
-            exec.host.call(&name, &args, dest)?;
+            exec.host.call(&name_owned, &args_owned, dest)?;
             Ok(SWITCHED)
         }),
     }
@@ -437,7 +480,15 @@ impl Body {
                 }
                 let (site, flow) = match op {
                     Op::Call { dest, name, args } => {
-                        (call_site(op, name, args, Some(*dest)), Flow::Stop)
+                        let flow = if ucellc_async_mir::owned::is_direct_request(name)
+                            || ucellc_async_mir::owned::is_direct_receive(name)
+                        {
+                            has_direct_send = true;
+                            Flow::Next(sites.len() + 1)
+                        } else {
+                            Flow::Stop
+                        };
+                        (call_site(op, name, args, Some(*dest)), flow)
                     }
                     Op::CallUnit { name, args } => {
                         let flow = if ucellc_async_mir::owned::is_direct_send(name) {
@@ -739,6 +790,7 @@ impl Body {
         match code {
             YIELDED => Ok(Stop::Yielded),
             SWITCHED => Ok(Stop::Switched),
+            AWAIT => Ok(Stop::Await),
             ARITHMETIC => Err(Fault::Arithmetic),
             COMPLETE => exec
                 .complete

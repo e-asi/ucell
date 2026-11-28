@@ -342,4 +342,145 @@ fn local_zero_copy_call_passes_binary_value_directly_and_validates_shape(){
  service.shutdown();vm.shutdown();
 }
 
+#[test]
+fn mutual_concurrent_direct_requests_never_deadlock_workers(){
+ // Regression for P0 ABBA deadlock: Actor A holds A.state while issuing
+ // `request(B, ...)` and Actor B simultaneously holds B.state while issuing
+ // `request(A, ...)` — without even calling `receive`. On contention, direct
+ // request falls back to the local_actor Driver so neither worker blocks.
+ let source=r#"
+ actor Peer {
+  state { hits: u64 = 0; }
+  on Echo(v: u64) -> u64 {
+   state.hits += 1;
+   return v + 1;
+  }
+  on BlastRequests(peer: ActorRef<Peer>, rounds: u64) -> u64 {
+   i: u64 = 0;
+   while i < rounds {
+    _p = request(peer, Peer::Echo(i));
+    i += 1;
+   }
+   return rounds;
+  }
+  on Hits() -> u64 { return state.hits; }
+ }
+ "#;
+ let ast=ucellc_actor::local_actor::prepare(&ucellc_parser::parse(source).unwrap()).unwrap();
+ let image=Arc::new(CodeImage::new(1,[1;32],1,()));
+ let catalog=Arc::new(Catalog::compile(&ast,Arc::clone(&image)).unwrap());
+ let mut vm=Vm::new(2,64).unwrap();
+ let service=Service::attach_local(&vm,Config{max_actors:16,frame:Options{fuel:50_000_000,..Default::default()},..Default::default()},Arc::clone(&catalog),1024,None).unwrap();
+ let a=service.spawn(catalog.plans()["Peer"].clone(),Arc::clone(&image),1024).unwrap();
+ let b=service.spawn(catalog.plans()["Peer"].clone(),Arc::clone(&image),1024).unwrap();
+ let domain=vm.instance_id();
+ let rounds=200u64;
+ let ref_a=Value::Record(vec![Value::U64(domain),Value::U64(a.id())]);
+ let ref_b=Value::Record(vec![Value::U64(domain),Value::U64(b.id())]);
+ let call_a=a.try_call(2,vec![ref_b,Value::U64(rounds)]).unwrap();
+ let call_b=b.try_call(2,vec![ref_a,Value::U64(rounds)]).unwrap();
+ let wire_a=call_a.receiver().recv_timeout(Duration::from_secs(10)).expect("actor A deadlocked").unwrap();
+ let wire_b=call_b.receiver().recv_timeout(Duration::from_secs(10)).expect("actor B deadlocked").unwrap();
+ let shape_blast=catalog.plans()["Peer"].contract().handlers[1].output.clone().unwrap();
+ assert_eq!(ucellc_actor::nested_contract::decode_typed(&shape_blast,&wire_a).unwrap(),Value::U64(rounds));
+ assert_eq!(ucellc_actor::nested_contract::decode_typed(&shape_blast,&wire_b).unwrap(),Value::U64(rounds));
+ // Poll until all 200 Echo requests sent by each peer have been processed.
+ let shape_hits=catalog.plans()["Peer"].contract().handlers[2].output.clone().unwrap();
+ let deadline=Instant::now()+Duration::from_secs(5);
+ for peer in [&a,&b]{
+  loop{
+   let c=peer.try_call(3,vec![]).unwrap();
+   let w=c.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+   if ucellc_actor::nested_contract::decode_typed(&shape_hits,&w).unwrap()==Value::U64(rounds){break;}
+   assert!(Instant::now()<deadline,"peer did not drain mutual Echo requests");
+   std::thread::sleep(Duration::from_millis(2));
+  }
+ }
+ service.shutdown();vm.shutdown();
+}
+
+#[test]
+fn direct_receive_timeout_wakes_without_reply_or_subsequent_messages(){
+ // Regression for P1: direct_receive timer expiry must wake the waiting Actor
+ // even when the target never replies and no other message arrives.
+ let source=r#"
+ actor Slow {
+  on Hold() -> u64 {
+   std::time::sleep_ms(2000);
+   return 42;
+  }
+ }
+ actor Caller {
+  on WaitTimeout(target: ActorRef<Slow>) -> Result<u64, String> {
+   pending = request(target, Slow::Hold());
+   case receive(pending, Slow::Hold, 30)? of
+    Some(v) -> begin return Ok(v); end;
+    None -> begin return Ok(0); end
+   end
+  }
+ }
+ "#;
+ let ast=ucellc_actor::local_actor::prepare(&ucellc_parser::parse(source).unwrap()).unwrap();
+ let image=Arc::new(CodeImage::new(1,[1;32],1,()));
+ let catalog=Arc::new(Catalog::compile(&ast,Arc::clone(&image)).unwrap());
+ let mut vm=Vm::new(2,64).unwrap();
+ let service=Service::attach_local(&vm,Config{max_actors:16,tick:Duration::from_millis(5),..Default::default()},Arc::clone(&catalog),16,None).unwrap();
+ let slow=service.spawn(catalog.plans()["Slow"].clone(),Arc::clone(&image),16).unwrap();
+ let caller=service.spawn(catalog.plans()["Caller"].clone(),Arc::clone(&image),16).unwrap();
+ let tref=Value::Record(vec![Value::U64(vm.instance_id()),Value::U64(slow.id())]);
+ let start=Instant::now();
+ let call=caller.try_call(1,vec![tref]).unwrap();
+ let wire=call.receiver().recv_timeout(Duration::from_millis(800)).expect("direct_receive failed to wake on timeout").unwrap();
+ let elapsed=start.elapsed();
+ assert!(elapsed<Duration::from_millis(800),"direct_receive woke too late: {elapsed:?}");
+ let shape=catalog.plans()["Caller"].contract().handlers[0].output.clone().unwrap();
+ assert_eq!(ucellc_actor::nested_contract::decode_typed(&shape,&wire).unwrap(),Value::Ok(Box::new(Value::U64(0))));
+ service.shutdown();vm.shutdown();
+}
+
+#[test]
+fn fast_burst_yielding_across_slices_commits_state_without_panic(){
+ // Regression for P1: a fire-and-forget direct send entering `FastBurst` that
+ // exceeds a single slice budget yields to `self.current` with `original: None`.
+ // Flushing `hot_state` at slice end must refresh `active.(revision, original)`
+ // so completing on a later slice commits cleanly without panicking.
+ let source=r#"
+ actor HeavySink {
+  state { total: u64 = 0; }
+  on Work(iters: u64) {
+   i: u64 = 0;
+   acc: u64 = 0;
+   while i < iters {
+    acc += 1;
+    i += 1;
+   }
+   state.total += acc;
+  }
+  on Read() -> u64 { return state.total; }
+ }
+ "#;
+ let ast=ucellc_actor::local_actor::prepare(&ucellc_parser::parse(source).unwrap()).unwrap();
+ let image=Arc::new(CodeImage::new(1,[1;32],1,()));
+ let catalog=Arc::new(Catalog::compile(&ast,Arc::clone(&image)).unwrap());
+ // Small quantum (16 steps) guarantees `Work(2000)` yields across many slices.
+ let mut vm=Vm::new(1,16).unwrap();
+ let service=Service::attach_local(&vm,Config{max_actors:16,frame:Options{fuel:50_000_000,..Default::default()},..Default::default()},Arc::clone(&catalog),0,None).unwrap();
+ let sink=service.spawn(catalog.plans()["HeavySink"].clone(),Arc::clone(&image),0).unwrap();
+ // Push a short send (updates hot_state), then a heavy yielding send, then another short send.
+ sink.try_send_direct(1,crate::owned_async::DirectArgs::One(Value::U64(5)),None).unwrap();
+ sink.try_send_direct(1,crate::owned_async::DirectArgs::One(Value::U64(2000)),None).unwrap();
+ sink.try_send_direct(1,crate::owned_async::DirectArgs::One(Value::U64(7)),None).unwrap();
+ let until=Instant::now()+Duration::from_secs(5);
+ while sink.pending()>0{
+  assert!(Instant::now()<until,"HeavySink stalled across slices");
+  std::thread::sleep(Duration::from_millis(2));
+ }
+ let read=sink.try_call(2,vec![]).unwrap();
+ let wire=read.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+ let shape=catalog.plans()["HeavySink"].contract().handlers[1].output.clone().unwrap();
+ assert_eq!(ucellc_actor::nested_contract::decode_typed(&shape,&wire).unwrap(),Value::U64(2012));
+ service.shutdown();vm.shutdown();
+}
+
+
 

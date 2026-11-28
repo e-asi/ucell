@@ -225,6 +225,45 @@ impl Machine{
   if prepared.needs_calls{machine.calls=Some(State{functions:Arc::clone(&prepared.functions),targets:prepared.targets.clone(),current:prepared.entry,parents:Vec::new(),spare:Vec::new(),spare_bytes:0,bytes:0,storage_bytes:0});}
   Ok(machine)
  }
+ /// Switch an existing `Machine` in-place to another prepared segment of the
+ /// same async function, reusing `code`, `jit`, `registers`, and `memory.costs`
+ /// without atomic refcount churn or heap reallocations.
+ pub(crate) fn switch_prepared_segment(&mut self,prepared:&Prepared,parameters:Vec<Value>)->Result<(),Fault>{
+  if parameters.len()!=prepared.function.parameters.len(){
+   return Err(Fault::InvalidValue("Actor parameter count mismatch".into()));
+  }
+  let regs_len=prepared.function.kinds.len();
+  self.registers.clear();
+  self.registers.resize_with(regs_len,||None);
+  let mut live=0usize;
+  if let Some(memory)=&mut self.memory{
+   memory.costs.clear();
+   memory.costs.resize(regs_len,0);
+   memory.views=None;
+   for (r,value) in prepared.function.parameters.iter().copied().zip(parameters){
+    let cost=crate::eval::typed_logical_bytes(&value,&prepared.function.kinds[r.0])?;
+    live=live.checked_add(cost).filter(|total|*total<=crate::MAX_MANAGED_FRAME_BYTES)
+     .ok_or_else(||Fault::InvalidValue("managed frame exceeds 64 MiB logical value budget".into()))?;
+    memory.costs[r.0]=cost;
+    self.registers[r.0]=Some(value);
+   }
+   memory.live=live;
+  }else{
+   for (r,value) in prepared.function.parameters.iter().copied().zip(parameters){
+    self.registers[r.0]=Some(value);
+   }
+  }
+  self.function=Arc::clone(&prepared.function);
+  self.vectors=prepared.vectors.clone();
+  self.active_body=prepared.targets[prepared.entry].compiled.get()
+   .map(|body|(Arc::clone(&prepared.function),Arc::clone(body)));
+  self.calls=if prepared.needs_calls{
+   Some(State{functions:Arc::clone(&prepared.functions),targets:prepared.targets.clone(),current:prepared.entry,parents:Vec::new(),spare:Vec::new(),spare_bytes:0,bytes:0,storage_bytes:0})
+  }else{None};
+  self.cursor=crate::Cursor{block:0,next_op:0,entered:false,predecessor:None};
+  self.terminal=false;
+  Ok(())
+ }
  pub fn call_depth(&self)->usize{1+self.calls.as_ref().map_or(0,|calls|calls.parents.len())}
  pub(crate) fn helper_storage(&self)->Option<usize>{
   let calls=self.calls.as_ref()?;let id=calls.callee(self.cursor)?;

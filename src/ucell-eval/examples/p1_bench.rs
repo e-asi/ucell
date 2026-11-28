@@ -197,12 +197,21 @@ fn bench_p1_large_payload(workers: usize, payload_bytes: usize, iters: usize) {
         .collect();
     let domain = vm.instance_id();
     let template = vec![0xA5u8; payload_bytes];
+    let relay_output = catalog.plans()["Relay"].contract().handlers[0]
+        .output
+        .clone()
+        .unwrap();
+    let expected_one = payload_bytes as u64 + 0xA5 + 0xA5;
+    let expected_pair = expected_one * per_pair;
+    let shared_buf: ucellc_mir::sum_layout::SharedBytes = template.into();
     // Warmup
     let wref = Value::Record(vec![Value::U64(domain), Value::U64(receivers[0].id())]);
     let w = relays[0]
-        .try_call(1, vec![wref, Value::Bytes(template.clone().into()), Value::U64(2)])
+        .try_call(1, vec![wref, Value::Bytes(shared_buf.clone()), Value::U64(2)])
         .unwrap();
-    w.receiver().recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+    let w_wire = w.receiver().recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+    let w_val = ucellc_actor::nested_contract::decode_typed(&relay_output, &w_wire).unwrap();
+    assert_eq!(w_val, Value::Ok(Box::new(Value::U64(expected_one * 2))));
 
     let rss_before = rss_bytes();
     let t0 = Instant::now();
@@ -211,23 +220,54 @@ fn bench_p1_large_payload(workers: usize, payload_bytes: usize, iters: usize) {
         let tref = Value::Record(vec![Value::U64(domain), Value::U64(recv.id())]);
         calls.push(
             relay
-                .try_call(1, vec![tref, Value::Bytes(template.clone().into()), Value::U64(per_pair)])
+                .try_call(1, vec![tref, Value::Bytes(shared_buf.clone()), Value::U64(per_pair)])
                 .unwrap(),
         );
     }
     for c in calls {
-        c.receiver().recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
+        let wire = c.receiver().recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
+        let val = ucellc_actor::nested_contract::decode_typed(&relay_output, &wire).unwrap();
+        assert_eq!(
+            val,
+            Value::Ok(Box::new(Value::U64(expected_pair))),
+            "Relay::Forward did not complete all rounds cleanly"
+        );
     }
     let elapsed = t0.elapsed();
     let rss_after = rss_bytes();
+
+    // Separate single-pair sequential RTT probe (500 single-round calls) so
+    // per-call RTT and P99 are never conflated with 4-pair aggregate wall/ops.
+    let rtt_samples = 500usize;
+    let mut rtt_lats = Vec::with_capacity(rtt_samples);
+    let rtt_tref = Value::Record(vec![Value::U64(domain), Value::U64(receivers[0].id())]);
+    for _ in 0..rtt_samples {
+        let payload = Value::Bytes(shared_buf.clone());
+        let s0 = Instant::now();
+        let c = relays[0]
+            .try_call(1, vec![rtt_tref.clone(), payload, Value::U64(1)])
+            .unwrap();
+        let wire = c.receiver().recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        let rtt = s0.elapsed().as_nanos() as u64;
+        let val = ucellc_actor::nested_contract::decode_typed(&relay_output, &wire).unwrap();
+        assert_eq!(val, Value::Ok(Box::new(Value::U64(expected_one))));
+        rtt_lats.push(rtt);
+    }
+    rtt_lats.sort_unstable();
+    let rtt_mean_us = (rtt_lats.iter().sum::<u64>() as f64 / rtt_lats.len() as f64) / 1000.0;
+
     let total_ops = pairs as u64 * per_pair;
     let mb_per_sec = (total_ops as f64 * payload_bytes as f64) / (1024.0 * 1024.0) / elapsed.as_secs_f64();
     println!(
-        "{{\"runtime\":\"ucell_vm\",\"bench\":\"p1_large_payload_{}k\",\"workers\":{workers},\"payload_bytes\":{payload_bytes},\"ops\":{total_ops},\"wall_ms\":{:.3},\"ops_per_sec\":{:.1},\"mb_per_sec\":{:.1},\"rss_delta_bytes\":{}}}",
+        "{{\"runtime\":\"ucell_vm\",\"bench\":\"p1_large_payload_{}k\",\"workers\":{workers},\"pairs\":{pairs},\"payload_bytes\":{payload_bytes},\"ops\":{total_ops},\"wall_ms\":{:.3},\"ops_per_sec\":{:.1},\"mb_per_sec\":{:.1},\"single_rtt_mean_us\":{:.3},\"single_rtt_p50_us\":{:.3},\"single_rtt_p95_us\":{:.3},\"single_rtt_p99_us\":{:.3},\"rss_delta_bytes\":{}}}",
         payload_bytes / 1024,
         elapsed.as_secs_f64() * 1000.0,
         total_ops as f64 / elapsed.as_secs_f64(),
         mb_per_sec,
+        rtt_mean_us,
+        p(&rtt_lats, 50),
+        p(&rtt_lats, 95),
+        p(&rtt_lats, 99),
         rss_after.saturating_sub(rss_before)
     );
     service.shutdown();

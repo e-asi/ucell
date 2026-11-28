@@ -27,15 +27,27 @@ pub fn is_print(name:&str)->bool{matches!(name,"print"|"print_i64"|"print_u64"|"
 /// Matched on every emitted `send` in the VM hot path, so it stays a bounded
 /// byte scan: no substring search allocation and no integer parse.
 pub fn is_direct_send(name:&str)->bool{
+ is_direct_local_suffix(name,b"_send_")
+}
+pub fn is_direct_request(name:&str)->bool{
+ is_direct_local_suffix(name,b"_request_")
+}
+pub fn is_direct_receive(name:&str)->bool{
+ is_direct_local_suffix(name,b"_receive_")
+}
+pub fn is_direct_local_op(name:&str)->bool{
+ is_direct_send(name)||is_direct_request(name)||is_direct_receive(name)
+}
+fn is_direct_local_suffix(name:&str,tag:&[u8])->bool{
  const PREFIX:&str="__ucell_local_op_";
  let Some(rest)=name.strip_prefix(PREFIX) else{return false;};
  let bytes=rest.as_bytes();
  let mut at=bytes.len();
- while at>=6{
-  if &bytes[at-6..at]==b"_send_"{break;}
+ while at>=tag.len(){
+  if &bytes[at-tag.len()..at]==tag{break;}
   at-=1;
  }
- if at<6{return false;}
+ if at<tag.len(){return false;}
  let digits=&bytes[at..];
  !digits.is_empty()&&digits.len()<=10&&digits.iter().all(u8::is_ascii_digit)
 }
