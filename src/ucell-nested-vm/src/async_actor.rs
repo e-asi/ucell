@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
 use std::time::Instant;
 use ucell_code_lifetime::CodeImage;
 use ucell_schema::Value as WireValue;
-use ucellc_actor::nested_contract::{ActorTypeContract,decode_typed,encode_typed};
+use ucellc_actor::nested_contract::{ActorTypeContract,HandlerContract,decode_typed,encode_typed};
 use ucellc_async_mir::owned::{OwnedPlan,OwnedProgram};
 use ucellc_mir::sum_layout::Value;
 use crate::{Completed,Fault,actor::ActorStore,owned_async};
@@ -31,12 +31,21 @@ fn contains_shared_shape(shape:&ucellc_mir::sum_layout::ValueShape)->bool{
   _=>false,
  }
 }
-pub struct Plan{contract:Arc<ActorTypeContract>,initial_state:Arc<WireValue>,handlers:BTreeMap<u32,Arc<owned_async::Executable>>,shell_entry:bool,uses_wait_any:bool,sync_local_handlers:BTreeSet<u32>}
+// Compiler contracts are sorted by stable Handler ID. Dense IDs use a
+// checked array index; sparse/versioned IDs use a logarithmic fallback.
+// Never allocate an array sized by the maximum externally declared ID.
+fn handler_index(handlers:&[HandlerContract],id:u32)->Option<usize>{
+ if let Some(index)=id.checked_sub(1).map(|n|n as usize){
+  if handlers.get(index).is_some_and(|h|h.id==id){return Some(index);}
+ }
+ handlers.binary_search_by_key(&id,|h|h.id).ok()
+}
+pub struct Plan{contract:Arc<ActorTypeContract>,initial_state:Arc<WireValue>,handlers:BTreeMap<u32,Arc<owned_async::Executable>>,shell_entry:bool,uses_wait_any:bool,hot_state_eligible:bool,sync_local_handlers:BTreeSet<u32>}
 impl Plan{
  pub fn native_programs(&self)->Vec<Arc<OwnedProgram>>{self.handlers.values().map(|exe|exe.program_arc()).collect()}
  pub fn with_native(&self,registry:&crate::native_segments::Registry)->Result<Self,String>{
   let handlers=self.handlers.iter().map(|(id,exe)|Ok((*id,exe.with_native(registry.engine(&exe.program_arc())?)))).collect::<Result<_,String>>()?;
-  Ok(Self{contract:Arc::clone(&self.contract),initial_state:Arc::clone(&self.initial_state),handlers,shell_entry:self.shell_entry,uses_wait_any:self.uses_wait_any,sync_local_handlers:BTreeSet::new()})
+  Ok(Self{contract:Arc::clone(&self.contract),initial_state:Arc::clone(&self.initial_state),handlers,shell_entry:self.shell_entry,uses_wait_any:self.uses_wait_any,hot_state_eligible:self.hot_state_eligible,sync_local_handlers:BTreeSet::new()})
  }
  pub fn compile(program:&ucellc_parser::Program,name:&str,version:u32)->Result<Self,Fault>{
   Self::compile_external(program,name,version,&[])
@@ -68,9 +77,16 @@ impl Plan{
      block.operations.iter().all(|op|!matches!(op,Op::Call{..}|Op::CallUnit{..}))))
     .then_some(*id)
   }).collect();
-  Ok(Self{contract:Arc::new(contract),initial_state,handlers,shell_entry:name==crate::scheduled_actor::SHELL_ENTRY_ACTOR,uses_wait_any,sync_local_handlers})
+  let hot_state_eligible=contract.state.iter().all(|f|!ucellc_mir::owned_boundary::contains_carrier(&f.shape));
+  Ok(Self{contract:Arc::new(contract),initial_state,handlers,shell_entry:name==crate::scheduled_actor::SHELL_ENTRY_ACTOR,uses_wait_any,hot_state_eligible,sync_local_handlers})
  }
  pub fn contract(&self)->&ActorTypeContract{&self.contract}
+ #[inline]
+ fn handler_index(&self,id:u32)->Option<usize>{handler_index(&self.contract.handlers,id)}
+ #[inline]
+ fn signature(&self,id:u32)->Option<&HandlerContract>{
+  self.handler_index(id).map(|index|&self.contract.handlers[index])
+ }
  pub(crate) fn require_shell_compatible(&self,next:&Self)->Result<(),Fault>{
   if self.contract.directory_hash!=next.contract.directory_hash
    ||self.contract.state!=next.contract.state||self.contract.handlers!=next.contract.handlers{
@@ -200,7 +216,7 @@ impl Actor{
  /// `Value` form inside `hot_state` across a `drive_locked` burst, avoiding
  /// per-message `WireValue` encode/decode round-trips on `Struct`/`Vec`/`Map`/`String`.
  fn hot_state_eligible(&self)->bool{
-  self.plan.contract.state.iter().all(|f|!ucellc_mir::owned_boundary::contains_carrier(&f.shape))
+  self.plan.hot_state_eligible
  }
  /// Flush any batched hot state from fire-and-forget turns back into `ActorStore`.
  pub(crate) fn flush_hot_state(&mut self){
@@ -226,7 +242,7 @@ impl Actor{
  fn event_turn(&self,frame:&owned_async::Frame,handler:u32)->Option<crate::service_events::Turn>{
   let(id,journal)=self.events.as_ref()?;if !journal.enabled(){return None;}
   let(version,schema,release)=frame.event_version();
-  Some(crate::service_events::Turn{actor_id:*id,actor_type:self.plan.contract.actor_type_id,handler_id:handler,handler:crate::service_events::clipped(&self.plan.contract.handlers.iter().find(|h|h.id==handler)?.name,512),invocation:frame.turn_id(),version,schema,release,native:frame.is_native()})
+  Some(crate::service_events::Turn{actor_id:*id,actor_type:self.plan.contract.actor_type_id,handler_id:handler,handler:crate::service_events::clipped(&self.plan.signature(handler)?.name,512),invocation:frame.turn_id(),version,schema,release,native:frame.is_native()})
  }
  fn flush_logs(&self,active:&mut Active){
   let(Some((_,journal)),Some(turn))=(&self.events,&mut active.turn)else{return;};if !journal.enabled(){return;}
@@ -271,7 +287,7 @@ impl Actor{
  pub(crate) fn current_turn_id(&self)->Option<u64>{self.current.as_ref().map(|active|active.turn.as_ref().map_or_else(||active.frame.turn_id(),|turn|turn.invocation))}
  pub(crate) fn diagnostic_stack(&self)->(Option<String>,Vec<owned_async::FrameLocation>){
   self.current.as_ref().map_or((None,vec![]),|active|(
-   self.plan.contract.handlers.iter().find(|handler|handler.id==active.call.handler_id).map(|handler|handler.name.clone()),active.frame.diagnostic_stack()))
+   self.plan.signature(active.call.handler_id).map(|handler|handler.name.clone()),active.frame.diagnostic_stack()))
  }
  pub(crate) fn current_deadline(&self)->Option<Instant>{self.current.as_ref().and_then(|active|active.frame.deadline())}
  pub(crate) fn current_options(&self)->Option<owned_async::Options>{self.current.as_ref().map(|active|active.frame.execution_options())}
@@ -333,7 +349,7 @@ impl Actor{
   let admitted=(||{
    if self.closed||self.admission_closed{return Err(Fault::Cancelled);}
    if self.capacity>0&&self.pending()>=self.capacity{return Err(invalid("async Actor mailbox is full"));}
-   let signature_idx=self.plan.contract.handlers.iter().position(|candidate|candidate.id==handler)
+   let signature_idx=self.plan.handler_index(handler)
     .ok_or_else(||invalid("unknown async Handler"))?;
    let signature=&self.plan.contract.handlers[signature_idx];
    if signature.arguments.len()!=arguments.len(){return Err(invalid("async Handler argument count differs"));}
@@ -364,7 +380,7 @@ impl Actor{
   let admitted=(||{
    if self.closed||self.admission_closed{return Err(Fault::Cancelled);}
    if self.capacity>0&&self.pending()>=self.capacity{return Err(invalid("async Actor mailbox is full"));}
-   let signature=self.plan.contract.handlers.iter().find(|candidate|candidate.id==handler)
+   let signature=self.plan.signature(handler)
     .ok_or_else(||invalid("unknown async Handler"))?;
    if signature.arguments.len()!=arguments.len(){return Err(invalid("async Handler argument count differs"));}
    let mut bytes=0usize;
@@ -404,7 +420,7 @@ impl Actor{
   let admitted=(||{
    if self.closed||self.admission_closed{return Err(Fault::Cancelled);}
    if self.capacity>0&&self.pending()>=self.capacity{return Err(invalid("async Actor mailbox is full"));}
-   let signature=self.plan.contract.handlers.iter().find(|candidate|candidate.id==handler)
+   let signature=self.plan.signature(handler)
     .ok_or_else(||invalid("unknown async Handler"))?;
    if signature.arguments.len()!=arguments.len(){return Err(invalid("async Handler argument count differs"));}
    let mut bytes=0usize;
@@ -430,7 +446,7 @@ impl Actor{
  /// channel or CallReport. Used by the lock-free MPSC inbox drain path.
  pub(crate) fn admit_direct_send(&mut self,handler:u32,arguments:owned_async::DirectArgs,options:Option<owned_async::Options>,reservation:Option<MailboxReservation>)->Result<(),Fault>{
   if self.closed||self.admission_closed{return Err(Fault::Cancelled);}
-  let signature=self.plan.contract.handlers.iter().find(|candidate|candidate.id==handler)
+  let signature=self.plan.signature(handler)
    .ok_or_else(||invalid("unknown async Handler"))?;
   if signature.arguments.len()!=arguments.len(){return Err(invalid("async Handler argument count differs"));}
   let options=match options{Some(opts)=>opts,None=>self.options.as_ref().clone()};
@@ -464,7 +480,7 @@ impl Actor{
   burst:&mut Option<FastBurst>,
  )->Result<Poll,(owned_async::DirectArgs,Option<owned_async::Options>)>{
   if !self.can_fast_direct(){return Err((args,options));}
-  let Some(signature)=self.plan.contract.handlers.iter().find(|c|c.id==handler_id) else{return Err((args,options));};
+  let Some(signature)=self.plan.signature(handler_id) else{return Err((args,options));};
   if signature.arguments.len()!=args.len(){return Err((args,options));}
   let has_output=signature.output.is_some();
   let state_len=self.plan.contract.state.len();
@@ -609,7 +625,7 @@ impl Actor{
   if active.call.reply.is_discard()&&self.hot_state_eligible(){
    let result=result.and_then(|reply|{
     let Some(Value::Record(mut values))=reply else{return Err(invalid("async Actor did not return candidate state"));};
-    let signature=self.plan.contract.handlers.iter().find(|candidate|candidate.id==handler).ok_or_else(||invalid("Handler missing"))?;
+    let signature=self.plan.signature(handler).ok_or_else(||invalid("Handler missing"))?;
     if signature.output.is_some()&&!values.is_empty(){values.remove(0);}
     if signature.output.is_none()&&self.plan.contract.state.is_empty(){values.clear();}
     if values.len()!=self.plan.contract.state.len(){return Err(invalid("Actor state field count mismatch"));}
@@ -628,7 +644,7 @@ impl Actor{
    let result=result.and_then(|reply|{
     let _profile=crate::perf::Span::new(crate::perf::Stage::Commit);
     let Some(Value::Record(mut values))=reply else{return Err(invalid("async Actor did not return candidate state"));};
-    let signature=self.plan.contract.handlers.iter().find(|candidate|candidate.id==handler).ok_or_else(||invalid("Handler missing"))?;
+    let signature=self.plan.signature(handler).ok_or_else(||invalid("Handler missing"))?;
     let reply=if signature.output.is_some(){
      if values.is_empty(){return Err(invalid("async Actor reply missing"));}
      Some(values.remove(0))
@@ -647,7 +663,7 @@ impl Actor{
   let result=result.and_then(|reply|{
    let _profile=crate::perf::Span::new(crate::perf::Stage::Commit);
    let Some(Value::Record(mut values))=reply else{return Err(invalid("async Actor did not return candidate state"));};
-   let signature=self.plan.contract.handlers.iter().find(|candidate|candidate.id==handler).ok_or_else(||invalid("Handler missing"))?;
+   let signature=self.plan.signature(handler).ok_or_else(||invalid("Handler missing"))?;
    let reply=if signature.output.is_some(){
     if values.is_empty(){return Err(invalid("async Actor reply missing"));}
     Some(values.remove(0))
@@ -679,7 +695,7 @@ impl Actor{
     Err((call,fault))=>{
      self.last_failure=Some(fault.clone());let handler=call.handler_id;
      if let Some((id,journal))=&self.events{if journal.enabled(){
-      let turn=crate::service_events::Turn{actor_id:*id,actor_type:self.plan.contract.actor_type_id,handler_id:handler,handler:self.plan.contract.handlers.iter().find(|h|h.id==handler).map_or_else(||handler.to_string(),|h|crate::service_events::clipped(&h.name,512)),invocation:0,version:self.image.version,schema:self.image.state_schema,release:self.image.release_id,native:self.plan.handlers.get(&handler).is_some_and(|exe|exe.native_enabled())};
+      let turn=crate::service_events::Turn{actor_id:*id,actor_type:self.plan.contract.actor_type_id,handler_id:handler,handler:self.plan.signature(handler).map_or_else(||handler.to_string(),|h|crate::service_events::clipped(&h.name,512)),invocation:0,version:self.image.version,schema:self.image.state_schema,release:self.image.release_id,native:self.plan.handlers.get(&handler).is_some_and(|exe|exe.native_enabled())};
       journal.publish(turn,crate::service_events::Kind::Failure{error:crate::service_events::clipped(&format!("{fault:?}"),4096),phase:"admission",stack:vec![]});
      }}
      let has_waiter=!call.reply.is_discard();
@@ -736,7 +752,7 @@ impl Actor{
     ||options.shared.as_ref().is_some_and(|b|b.is_scoped_work()){
     return Ok(SyncLocalOutcome::Fallback);
    }
-   let signature=self.plan.contract.handlers.iter().find(|c|c.id==handler_id)
+   let signature=self.plan.signature(handler_id)
     .ok_or_else(||invalid("unknown async Handler"))?;
    if signature.arguments.len()!=arguments.len(){
     return Err(invalid("async Handler argument count differs"));
@@ -873,6 +889,20 @@ mod prepared_tests{
   let reply=actor.try_call(1,vec![Value::U64(1)]).unwrap();
   for _ in 0..100{if matches!(actor.poll(32),Poll::Finished{committed:true,..}){return reply.recv().unwrap().unwrap();}}
   panic!("Actor did not finish")
+ }
+ #[test]
+ fn handler_lookup_matches_sorted_contract_for_dense_sparse_and_unknown_ids(){
+  let dense=plan(0,1);
+  assert_eq!(dense.signature(1).unwrap().name,"Add");
+  assert!(dense.signature(0).is_none());
+  assert!(dense.signature(u32::MAX).is_none());
+  assert!(dense.hot_state_eligible);
+  let make=|id|HandlerContract{id,name:format!("handler_{id}"),arguments:vec![],output:None};
+  let sparse=vec![make(1),make(3),make(99),make(u32::MAX)];
+  for id in [0,1,2,3,4,98,99,100,u32::MAX-1,u32::MAX]{
+   assert_eq!(handler_index(&sparse,id),sparse.iter().position(|h|h.id==id));
+  }
+  assert_eq!(handler_index(&[],1),None);
  }
  #[test]
  fn rejected_frame_restores_arguments_and_leaves_state_uncommitted(){
