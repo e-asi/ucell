@@ -233,7 +233,7 @@ impl Machine{
  }
  /// Reset a single-segment Machine in-place for the next fire-and-forget turn
  /// without reallocating `registers`, `costs`, or `active_body`.
- pub(crate) fn reset_single_segment(&mut self,state:&[Value],args:&owned_async::DirectArgs)->Result<usize,Fault>{
+ pub(crate) fn reset_single_segment(&mut self,state:&[Value],args:&[Value])->Result<usize,Fault>{
   if state.len()+args.len()!=self.function.parameters.len(){
    return Err(Fault::InvalidValue("Actor parameter count mismatch".into()));
   }
@@ -251,7 +251,7 @@ impl Machine{
     memory.costs[r.0]=cost;
     self.registers[r.0]=Some(value.clone());
    }
-   for value in args.as_slice(){
+   for value in args{
     let r=self.function.parameters[idx];idx+=1;
     let cost=eval::typed_logical_bytes(value,&self.function.kinds[r.0])?;
     live=live.checked_add(cost).filter(|total|*total<=MAX_MANAGED_FRAME_BYTES)
@@ -262,7 +262,7 @@ impl Machine{
    memory.live=live;
   }else{
    for value in state{let r=self.function.parameters[idx];idx+=1;self.registers[r.0]=Some(value.clone());}
-   for value in args.as_slice(){let r=self.function.parameters[idx];idx+=1;self.registers[r.0]=Some(value.clone());}
+   for value in args{let r=self.function.parameters[idx];idx+=1;self.registers[r.0]=Some(value.clone());}
   }
   self.cursor=Cursor{block:0,next_op:0,entered:false,predecessor:None};
   self.terminal=false;

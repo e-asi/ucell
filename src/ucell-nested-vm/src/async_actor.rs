@@ -491,7 +491,7 @@ impl Actor{
      self.options.as_ref()
     }
    };
-   if b.frame.reset_reusable(&hot.2,&args,effective).is_err(){
+   if b.frame.reset_reusable(&hot.2,args.as_slice(),effective).is_err(){
     *burst=None;
     return Err((args,options));
    }
@@ -775,13 +775,10 @@ impl Actor{
    if reuse_hit{
     let hot=self.hot_state.as_ref().unwrap();
     let b=self.cached_burst.as_mut().unwrap();
-    let direct_args=match arguments.len(){
-     0=>owned_async::DirectArgs::Empty,
-     1=>owned_async::DirectArgs::One(arguments[0].clone()),
-     _=>owned_async::DirectArgs::Many(arguments.to_vec()),
-    };
+    // The reusable machine clones each value directly from the original
+    // payload once. Do not construct a second owned argument container.
     b.frame.adopt_options(options);
-    if b.frame.reset_reusable(&hot.2,&direct_args,options).is_err(){
+    if b.frame.reset_reusable(&hot.2,arguments,options).is_err(){
      self.cached_burst=None;
      return Ok(SyncLocalOutcome::Fallback);
     }

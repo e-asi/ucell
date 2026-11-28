@@ -109,13 +109,34 @@ pub struct AwaitRequest{
 }
 #[derive(Debug,PartialEq,Eq)]
 pub enum Poll{Yielded,Awaiting(AwaitTicket),Complete(Option<Value>),Failed(Error)}
-/// Compact inline argument payload for direct local `send` (zero `Vec` alloc
-/// for 0-arg and 1-arg messages).
+/// Compact inline argument payload for direct local send/request (zero Vec
+/// allocation for zero- and one-argument messages).
 pub(crate) enum DirectArgs{Empty,One(Value),Many(Vec<Value>)}
 impl DirectArgs{
  pub(crate) fn len(&self)->usize{match self{Self::Empty=>0,Self::One(_)=>1,Self::Many(v)=>v.len()}}
  pub(crate) fn as_slice(&self)->&[Value]{match self{Self::Empty=>&[],Self::One(v)=>std::slice::from_ref(v),Self::Many(v)=>v.as_slice()}}
  pub(crate) fn into_vec(self)->Vec<Value>{match self{Self::Empty=>Vec::new(),Self::One(v)=>vec![v],Self::Many(v)=>v}}
+ pub(crate) fn from_vec(mut values:Vec<Value>)->Self{
+  match values.len(){0=>Self::Empty,1=>Self::One(values.pop().unwrap()),_=>Self::Many(values)}
+ }
+ fn read_from(machine:&Machine,regs:&[nested::Reg])->Result<Self,Fault>{
+  Ok(match regs{
+   []=>Self::Empty,
+   [reg]=>Self::One(machine.read(*reg)?),
+   many=>{
+    let mut values=Vec::with_capacity(many.len());
+    for &reg in many{values.push(machine.read(reg)?);}
+    Self::Many(values)
+   }
+  })
+ }
+ fn into_request(self,receiver:Value)->Vec<Value>{
+  match self{
+   Self::Empty=>vec![receiver],
+   Self::One(value)=>vec![receiver,value],
+   Self::Many(mut values)=>{values.insert(0,receiver);values}
+  }
+ }
 }
 pub(crate) enum InlineOpOutcome{
  Done(Option<Value>),
@@ -123,10 +144,10 @@ pub(crate) enum InlineOpOutcome{
 }
 pub(crate) trait DirectSendHost{
  fn send_inline(&self,callee:&str,domain:u64,slot:u64,arguments:DirectArgs,options:&Options)->Result<(),Fault>;
- fn request_inline(&self,_callee:&str,_args:&mut Vec<Value>,_options:&Options)->Result<InlineOpOutcome,Fault>{
+ fn request_inline(&self,_callee:&str,_receiver:&Value,_args:&mut DirectArgs,_options:&Options)->Result<InlineOpOutcome,Fault>{
   Ok(InlineOpOutcome::Suspend)
  }
- fn receive_inline(&self,_callee:&str,_args:&[Value],_options:&Options)->Result<InlineOpOutcome,Fault>{
+ fn receive_inline(&self,_callee:&str,_reference:&Value,_timeout:&Value,_options:&Options)->Result<InlineOpOutcome,Fault>{
   Ok(InlineOpOutcome::Suspend)
  }
 }
@@ -366,7 +387,7 @@ impl Frame{
   if let Some(shared)=&self.options.shared{shared.charge(work)?;}
   Ok(())
  }
- pub(crate) fn reset_reusable(&mut self,state:&[Value],args:&DirectArgs,options:&Options)->Result<(),Error>{
+ pub(crate) fn reset_reusable(&mut self,state:&[Value],args:&[Value],options:&Options)->Result<(),Error>{
   let machine=self.machine.as_mut().ok_or_else(||Error::Plan("reusable machine missing".into()))?;
   let live=machine.for_jit().reset_single_segment(state,args)?;
   let loading=1+(live as u64)/64;
@@ -882,15 +903,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
    let Some(&receiver_reg)=args.first() else{return Err(Fault::InvalidValue("send needs ActorRef".into()));};
    let Value::Record(receiver)=machine.read_ref(receiver_reg)? else{return Err(Fault::InvalidValue("send needs ActorRef".into()));};
    let [Value::U64(domain),Value::U64(slot)]=receiver.as_slice() else{return Err(Fault::InvalidValue("invalid send ActorRef".into()));};
-   let payload=match &args[1..]{
-    []=>DirectArgs::Empty,
-    [one]=>DirectArgs::One(machine.read(*one)?),
-    many=>{
-     let mut v=Vec::with_capacity(many.len());
-     for &reg in many{v.push(machine.read(reg)?);}
-     DirectArgs::Many(v)
-    }
-   };
+   let payload=DirectArgs::read_from(machine,&args[1..])?;
    (*domain,*slot,payload)
   };
   host.send_inline(name,domain,slot,payload,&self.frame.options)?;
@@ -901,22 +914,28 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
   let result=self.frame.charge(1);
   self.budget(result)?;
   self.frame.stats.steps=self.frame.stats.steps.saturating_add(1);
-  let mut values=Vec::with_capacity(args.len());
-  {
+  // Borrow the caller's ActorRef. Only payload values cross custody, and
+  // a complete inline request never needs a Vec containing the receiver.
+  let values=if let Some(host)=self.send_host{
+   let Some((&receiver_reg,payload_regs))=args.split_first() else{
+    return Err(Fault::InvalidValue("request needs ActorRef".into()));
+   };
    let machine=self.frame.machine.as_ref().expect("active async segment");
-   for &reg in args{values.push(machine.read(reg)?);}
-  }
-  if let Some(host)=self.send_host{
-   match host.request_inline(name,&mut values,&self.frame.options)?{
+   let receiver=machine.read_ref(receiver_reg)?;
+   let mut payload=DirectArgs::read_from(machine,payload_regs)?;
+   match host.request_inline(name,receiver,&mut payload,&self.frame.options)?{
     InlineOpOutcome::Done(reply)=>{
      let machine=self.machine();
      if let Some(val)=reply{machine.write(dest,val)?;}
      machine.cursor.next_op+=1;
      return Ok(true);
     }
-    InlineOpOutcome::Suspend=>{}
+    InlineOpOutcome::Suspend=>payload.into_request(receiver.clone())
    }
-  }
+  }else{
+   let machine=self.frame.machine.as_ref().expect("active async segment");
+   args.iter().map(|&reg|machine.read(reg)).collect::<Result<Vec<_>,_>>()?
+  };
   self.suspend_inline(name,values,dest)?;
   Ok(false)
  }
@@ -924,22 +943,25 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
   let result=self.frame.charge(1);
   self.budget(result)?;
   self.frame.stats.steps=self.frame.stats.steps.saturating_add(1);
-  let mut values=Vec::with_capacity(args.len());
-  {
-   let machine=self.frame.machine.as_ref().expect("active async segment");
-   for &reg in args{values.push(machine.read(reg)?);}
-  }
+  // Successful selective receive inspects two registers directly. Build
+  // the owned argument vector only when the operation actually suspends.
   if let Some(host)=self.send_host{
-   match host.receive_inline(name,&values,&self.frame.options)?{
-    InlineOpOutcome::Done(reply)=>{
-     let machine=self.machine();
-     if let Some(val)=reply{machine.write(dest,val)?;}
-     machine.cursor.next_op+=1;
-     return Ok(true);
-    }
-    InlineOpOutcome::Suspend=>{}
+   let [reference,timeout]=args else{
+    return Err(Fault::InvalidValue("receive requires Ref and timeout".into()));
+   };
+   let machine=self.frame.machine.as_ref().expect("active async segment");
+   let outcome=host.receive_inline(name,machine.read_ref(*reference)?,machine.read_ref(*timeout)?,&self.frame.options)?;
+   if let InlineOpOutcome::Done(reply)=outcome{
+    let machine=self.machine();
+    if let Some(val)=reply{machine.write(dest,val)?;}
+    machine.cursor.next_op+=1;
+    return Ok(true);
    }
   }
+  let values={
+   let machine=self.frame.machine.as_ref().expect("active async segment");
+   args.iter().map(|&reg|machine.read(reg)).collect::<Result<Vec<_>,_>>()?
+  };
   self.suspend_inline(name,values,dest)?;
   Ok(false)
  }
