@@ -653,7 +653,9 @@ impl ScheduledActor{
  // Coalesce cancellation notifications per target. The atomic flag on the
  // specific request is authoritative; no extra unbounded command queue.
  fn signal_direct_cancel(&self){
-  self.cancel_pending.store(true,Ordering::Release);
+  // RMWs chain concurrent producers' flag publications even when their
+  // notifications coalesce into the same pending bit.
+  self.cancel_pending.swap(true,Ordering::AcqRel);
   self.schedule_atomic();
  }
  // The caller of this helper owns state and has just cleared the token
@@ -1643,16 +1645,26 @@ mod direct_cancel_tests{
   assert!(matches!(cancel_rx.recv_timeout(Duration::from_secs(2)).unwrap(),Err(Fault::Cancelled)));
   assert!(matches!(held_rx.try_recv(),Err(mpsc::TryRecvError::Empty)));
   assert!(matches!(next_rx.try_recv(),Err(mpsc::TryRecvError::Empty)));
-  assert_eq!(actor.pending(),2);
-  assert!(actor.waits.is_pending(ticket));
+  // Callbacks can deliver before the reservation is dropped. Synchronize
+  // with the worker's state lock before inspecting mailbox accounting.
+  {
+   let state=lock(&actor.state);
+   assert_eq!(state.core.pending(),2);
+   assert_eq!(actor.pending(),2);
+   assert!(actor.waits.is_pending(ticket));
+  }
   {
    let _state=lock(&actor.state);
    entry(hold,&hold_flag).cancel();
   }
   assert!(matches!(held_rx.recv_timeout(Duration::from_secs(2)).unwrap(),Err(Fault::Cancelled)));
   assert!(matches!(next_rx.recv_timeout(Duration::from_secs(2)).unwrap(),Ok(Some(Value::U64(7)))));
-  assert!(!actor.waits.is_pending(ticket));
-  assert_eq!(actor.pending(),0);
+  {
+   let state=lock(&actor.state);
+   assert_eq!(state.core.pending(),0);
+   assert!(!actor.waits.is_pending(ticket));
+   assert_eq!(actor.pending(),0);
+  }
   service.shutdown();vm.shutdown();
  }
 }
