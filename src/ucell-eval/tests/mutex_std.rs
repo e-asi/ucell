@@ -54,24 +54,34 @@ fn mutex_deadlines_unlock_and_ownership_across_actor_turns() {
 fn cancelling_a_parked_holder_releases_the_mutex_for_another_turn() {
     run(r#"
         actor Holder {
-            on Hold(m:u64,ready:Shared<bool>)->Result<bool,String> {
+            on Hold(m:u64,ready:u64)->Result<bool,String> {
                 assert(std_mutex:try_lock(m)?);
-                shared_set(ready,true)?;
+                assert(std_atomic:store_bool(ready,true)?);
                 std::process::wait_shutdown();
                 return Ok(true);
             }
         }
         fn main()->Result<bool,String> {
             m=std_mutex:new()?;
-            ready:Shared<bool>=shared_new(false)?;
+            ready=std_atomic:new_bool(false)?;
             holder=spawn(Holder);
             holding=request(holder,Holder::Hold(m,ready));
-            seen=shared_get(ready)?;
-            while not seen {std::time::sleep_ms(1);seen=shared_get(ready)?;}
+            seen=std_atomic:load_bool(ready)?;
+            attempts:u64=0;
+            while not seen andalso attempts<2000 {
+                std::time::sleep_ms(1);
+                seen=std_atomic:load_bool(ready)?;
+                attempts+=1;
+            }
+            assert(seen);
             assert(not std_mutex:try_lock(m)?);
             assert(cancel_request(holding));
             acquired=std_mutex:lock_timeout(m,2000)?;
+            assert(acquired);
+            assert(std_mutex:unlock(m)?);
             stop(holder,Holder);
+            assert(std_atomic:close(ready)?);
+            assert(std_mutex:close(m)?);
             return Ok(acquired);
         }
     "#);

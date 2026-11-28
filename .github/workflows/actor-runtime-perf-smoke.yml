@@ -57,6 +57,10 @@ jobs:
           cargo test --locked -p ucell-nested-vm --lib detached_send_default_elision_checks_all_execution_limits -- --test-threads=1 |& tee target/actor-perf-smoke/send-limits.log
           cargo test --locked -p ucell-nested-vm --lib coordinated_upgrade_refreshes_new_direct_send_routes -- --test-threads=1 |& tee target/actor-perf-smoke/upgrade-routes.log
           cargo test --locked -p ucell-net --lib native_epoll_full_duplex_read_write_turns_are_bounded_and_pinned -- --test-threads=1 |& tee target/actor-perf-smoke/linux-duplex.log
+      - name: Standard library integration regression
+        run: |
+          set -o pipefail
+          cargo test --locked --no-fail-fast -p ucell-eval --test mutex_std --test term_wire -- --test-threads=1 |& tee target/actor-perf-smoke/stdlib-integration.log
       - name: Build Release benchmarks
         run: |
           cargo build --release --locked -p ucell-eval --example p0_p2_bench --example p1_bench

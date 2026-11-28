@@ -10,28 +10,27 @@ fn public_term_wire_roundtrip_runs_in_mir_and_cranelift() {
     let ast = ucellc_project::link_standard_imports(ucellc_parser::parse(source).unwrap()).unwrap();
     let ast = ucellc_async_mir::callables::prepare_synchronous(&ast).unwrap();
     let functions = ucellc_mir::nested::lower(&ast).unwrap();
-    let public_codecs: Vec<_> = functions
-        .iter()
-        .filter(|f| {
-            [
-                "std_term__term_to_binary",
-                "std_term__binary_to_term",
-                "std_term__binary_to_term_with_atoms",
-            ]
-            .iter()
-            .any(|suffix| f.name.ends_with(suffix))
-        })
-        .map(|f| f.name.clone())
-        .collect();
-    assert_eq!(public_codecs.len(), 3);
+    // The linker canonicalizes std_term to std.term and length-prefixes
+    // module components (3_std_4_term_), not the old std_term__ suffix.
+    // Select the exact canonical exports rather than arbitrary suffix
+    // matches. A missing or duplicate codec is still a hard test failure.
+    const ENCODE: &str = "__ucell_mod_3_std_4_term__term_to_binary";
+    const DECODE: &str = "__ucell_mod_3_std_4_term__binary_to_term";
+    const DECODE_WITH_ATOMS: &str =
+        "__ucell_mod_3_std_4_term__binary_to_term_with_atoms";
+    let public_codecs = [ENCODE, DECODE, DECODE_WITH_ATOMS];
+    for entry in public_codecs {
+        assert_eq!(
+            functions.iter().filter(|f| f.name == entry).count(),
+            1,
+            "expected exactly one canonical public codec {entry}; available functions: {:?}",
+            functions.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()
+        );
+    }
     let program = Program::new(functions).unwrap();
-    let encode = public_codecs
-        .iter()
-        .find(|name| name.ends_with("std_term__term_to_binary"))
-        .unwrap();
-    for entry in &public_codecs {
+    for entry in public_codecs {
         assert!(program.supports_cranelift_jit(entry), "{entry}");
-        if entry.ends_with("std_term__binary_to_term") {
+        if entry == DECODE {
             let direct = program.run_with_engine(
                 entry,
                 &[Value::Bytes(b"UCT\x01\0".to_vec().into())],
@@ -47,7 +46,7 @@ fn public_term_wire_roundtrip_runs_in_mir_and_cranelift() {
                 })))
             );
         }
-        if entry.ends_with("std_term__term_to_binary") {
+        if entry == ENCODE {
             // No child is decodable. The container's minimum node count must
             // reject it before unboxing children or collecting all Map keys.
             let invalid_child = Value::Record(vec![Value::Bytes(Vec::new().into())]);
@@ -90,7 +89,7 @@ fn public_term_wire_roundtrip_runs_in_mir_and_cranelift() {
             // arena lifetimes, both directions and the atom-allowlist entry.
             let wire = Value::Bytes(b"UCT\x01\x0a\x01\0\0\0\x05\x02\0\0\0ok\x08\x01\0\0\0\x09\x02\0\0\0\0\x07\x02\0\0\0\0\xff".to_vec().into());
             let mut args = vec![wire.clone()];
-            if entry.ends_with("_with_atoms") {
+            if entry == DECODE_WITH_ATOMS {
                 args.push(Value::Vector {
                     elements: vec![],
                     capacity: 0,
@@ -106,7 +105,7 @@ fn public_term_wire_roundtrip_runs_in_mir_and_cranelift() {
                 };
                 for consumer in [Engine::CraneliftJit, Engine::Mir] {
                     let encoded = program.run_with_engine(
-                        encode,
+                        ENCODE,
                         std::slice::from_ref(&term),
                         Options::default(),
                         consumer,
