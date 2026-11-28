@@ -69,7 +69,7 @@ impl ActorDirectory{
  fn remove(&self,id:u64){self.shard(id).write().unwrap_or_else(|e|e.into_inner()).remove(&id);}
  fn clear(&self){for shard in &self.shards{shard.write().unwrap_or_else(|e|e.into_inner()).clear();}}
 }
-struct DirectMessage{handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Box<Options>>}
+struct DirectMessage{handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>}
 
 pub(crate) struct Owner{
  concurrent:Arc<crate::concurrent::Registry>,
@@ -190,8 +190,8 @@ impl Owner{
   let io=lock(&self.io).as_ref().map(|io|io.handle());let local=lock(&self.local).as_ref().map(|local|local.handle());
   Ok(Arc::new_cyclic(|weak|ScheduledActor{id,owner:self.this.clone(),this:weak.clone(),scheduler:self.scheduler.clone(),
    waits:Arc::clone(&self.waits),timeout:self.config.await_timeout,defaults:self.config.frame.clone(),gate:Arc::clone(&self.gate),
-   direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),
-   state:Mutex::new(State{core,owns_resources:false,scheduled:false,wait:None,effect:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None}),concurrent:self.concurrent.clone(),io,local,process:self.config.process.clone(),actor_type,fail_stop,isolated}))
+   direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),direct_refs:std::sync::OnceLock::new(),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),
+   state:Mutex::new(State{core,owns_resources:false,scheduled:false,wait:None,direct_receive:None,effect:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None}),concurrent:self.concurrent.clone(),io,local,process:self.config.process.clone(),actor_type,fail_stop,isolated}))
  }
  pub(crate) fn spawn_managed(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
   let actor=self.build_actor(plan,image,capacity,fail_stop,isolated)?;
@@ -362,13 +362,59 @@ impl Service{
  }
  pub fn shutdown(&self){self.owner.close();}
 }
+struct DirectRefEntry{
+ actor_type:u128,
+ handler:u32,
+ result:Option<(Result<Option<Value>,Fault>,Instant)>,
+ waiting:bool,
+ cancel:Arc<AtomicBool>,
+}
+#[derive(Default)]
+struct DirectRefBox{
+ entries:HashMap<ucell_mailbox::Reference,DirectRefEntry>,
+}
+struct DirectReceiveWait{
+ reference:ucell_mailbox::Reference,
+ actor_type:u128,
+ handler:u32,
+ unwrap:bool,
+ deadline:Instant,
+ await_ticket:AwaitTicket,
+ timer:Option<WaitTicket>,
+}
+fn parse_ref_value(value:&Value)->Result<ucell_mailbox::Reference,Fault>{
+ let Value::Record(parts)=value else{return Err(invalid("Ref carrier is missing"));};
+ let [Value::U64(a),Value::U64(b),Value::U64(serial)]=parts.as_slice() else{return Err(invalid("invalid Ref carrier"));};
+ ucell_mailbox::Reference::from_parts([*a,*b,*serial]).map_err(|_|invalid("invalid Ref identity"))
+}
+fn format_direct_receive_reply(res:Result<Option<Value>,Fault>,unwrap:bool)->Result<Option<Value>,Fault>{
+ match res{
+  Ok(Some(v))=>{
+   if unwrap{Ok(Some(v))}else{Ok(Some(Value::Ok(Box::new(Value::Some(Box::new(v))))))}
+  }
+  Ok(None)=>{
+   let msg="local reply missing value";
+   if unwrap{Err(invalid(msg))}else{Ok(Some(Value::Err(Box::new(Value::Text(msg.into())))))}
+  }
+  Err(fault)=>{
+   let mut text=format!("{fault:?}");
+   if text.len()>512{
+    let mut end=512;
+    while end>0&&!text.is_char_boundary(end){end-=1;}
+    text.truncate(end);
+   }
+   if unwrap{Err(invalid(format!("select branch failed: {text}")))}else{Ok(Some(Value::Err(Box::new(Value::Text(text)))))}
+  }
+ }
+}
 struct Slot{ticket:WaitTicket,await_ticket:AwaitTicket,source:WaitSource,result:Option<ValueShape>,image:Arc<CodeImage>}
-struct State{core:Actor,owns_resources:bool,scheduled:bool,wait:Option<Box<Slot>>,effect:Option<Box<AwaitRequest>>,closed:bool,stopping:bool,exit:Option<ExitReason>,ready:bool,exit_context:Option<Options>}
+struct State{core:Actor,owns_resources:bool,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,effect:Option<Box<AwaitRequest>>,closed:bool,stopping:bool,exit:Option<ExitReason>,ready:bool,exit_context:Option<Options>}
 pub struct ScheduledActor{
  concurrent:Arc<crate::concurrent::Registry>,
  id:u64,owner:Weak<Owner>,this:Weak<Self>,scheduler:SchedulerHandle,waits:Arc<WaitRegistry>,
  timeout:Duration,defaults:Options,
  direct_inbox:crate::mpsc_inbox::MpscInbox<DirectMessage>,
+ direct_refs:std::sync::OnceLock<Arc<Mutex<DirectRefBox>>>,
  scheduled_atomic:AtomicBool,
  closed_atomic:AtomicBool,
  state:Mutex<State>,
@@ -469,7 +515,7 @@ impl ScheduledActor{
  }
  pub fn id(&self)->u64{self.id}
  pub fn snapshot(&self)->(u64,WireValue){lock(&self.state).core.snapshot()}
- pub fn pending(&self)->usize{lock(&self.state).core.pending()+self.direct_inbox.len()}
+ pub fn pending(&self)->usize{let state=lock(&self.state);state.core.pending()+unsafe{self.direct_inbox.pending_consumer()}}
  pub fn is_closed(&self)->bool{lock(&self.state).closed}
  pub fn is_ready(&self)->bool{let state=lock(&self.state);state.ready&&!state.closed&&!state.stopping}
  pub(crate) fn gate_startup(&self){lock(&self.state).ready=false;}
@@ -524,6 +570,7 @@ impl ScheduledActor{
    return Err(Rejected{fault:if state.closed||state.stopping{Fault::Cancelled}else{invalid("use the scheduled call cancellation handle")},arguments});
   }
   if !state.ready{return Err(Rejected{fault:invalid("Actor initialization has not completed"),arguments});}
+  self.fold_directs_for_ordering(&mut state);
   let cancel=Arc::new(AtomicBool::new(false));options.cancel=Some(Arc::clone(&cancel));
   let invocation=state.core.try_call_local(handler,arguments,options.clone())?;
   if state.wait.is_none(){self.schedule(&mut state);}
@@ -536,6 +583,7 @@ impl ScheduledActor{
   }
   if !startup&&!state.ready{return Err(Rejected{fault:invalid("Actor initialization has not completed"),arguments});}
   if startup&&(state.ready||state.core.pending()!=0){return Err(Rejected{fault:invalid("startup admission requires a gated idle Actor"),arguments});}
+  self.fold_directs_for_ordering(&mut state);
   let run_inline=inline>0&&!state.scheduled&&state.wait.is_none()&&state.core.pending()==0;
   let cancel=Arc::new(AtomicBool::new(false));options.cancel=Some(Arc::clone(&cancel));
   let invocation=state.core.try_call_reported(handler,arguments,options.clone())?;
@@ -551,7 +599,7 @@ impl ScheduledActor{
   Ok(Call{invocation,cancel,actor:self.this.clone(),isolated:self.isolated,scope:None,control:options.shared.as_ref().is_some_and(|budget|budget.is_control())})
  }
  /// Wait-free local fire-and-forget send. Never acquires `self.state` execution lock.
- pub(crate) fn try_send_direct(&self,handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Box<Options>>)->Result<(),Fault>{
+ pub(crate) fn try_send_direct(&self,handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>)->Result<(),Fault>{
   if self.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
   let _gate=self.gate.admit(true)?;
   self.direct_inbox.push(DirectMessage{handler,arguments,options}).map_err(|(err,_)|match err{
@@ -563,6 +611,9 @@ impl ScheduledActor{
  }
  fn schedule_atomic(&self){
   if self.closed_atomic.load(Ordering::Acquire){return;}
+  // Steady-state burst path: the target is already scheduled, so a relaxed
+  // load settles it without paying for a locked compare-exchange per message.
+  if self.scheduled_atomic.load(Ordering::Relaxed){return;}
   if self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
    if !self.this.upgrade().is_some_and(|actor|self.scheduler.enqueue(actor)){
     self.scheduled_atomic.store(false,Ordering::Release);
@@ -580,6 +631,12 @@ impl ScheduledActor{
  }
  fn retire_wait(&self,state:&mut State){
   if let Some(slot)=state.wait.take(){self.waits.discard(slot.ticket);}
+  if let Some(wait)=state.direct_receive.take(){
+   if let Some(timer)=wait.timer{self.waits.discard(timer);}
+   if let Some(refs)=self.direct_refs.get(){
+    if let Some(entry)=lock(refs).entries.get_mut(&wait.reference){entry.waiting=false;}
+   }
+  }
   state.effect=None;
  }
  fn close_locked(&self,state:&mut State){
@@ -591,9 +648,22 @@ impl ScheduledActor{
   if let Some(budget)=state.core.current_options().and_then(|options|options.shared).filter(|budget|budget.is_request()){budget.fail(Fault::Cancelled);}
   self.closed_atomic.store(true,Ordering::Release);
   self.direct_inbox.close();
+  if let Some(refs)=self.direct_refs.get(){lock(refs).entries.clear();}
   state.core.flush_hot_state();
   state.closed=true;state.scheduled=false;self.scheduled_atomic.store(false,Ordering::Release);self.retire_wait(state);state.core.shutdown();
   if std::mem::take(&mut state.owns_resources){self.concurrent.retire(self.id);}
+ }
+ fn direct_refs_box(&self)->Arc<Mutex<DirectRefBox>>{
+  Arc::clone(self.direct_refs.get_or_init(||Arc::new(Mutex::new(DirectRefBox::default()))))
+ }
+ fn admit_local_callback(&self,handler:u32,arguments:Vec<Value>,options:Options,on_done:impl FnOnce(Result<Option<Value>,Fault>)+Send+'static)->Result<(),Fault>{
+  let _gate=self.gate.admit(true)?;
+  let mut state=lock(&self.state);
+  if state.closed||state.stopping||!state.ready{return Err(Fault::Cancelled);}
+  self.fold_directs_for_ordering(&mut state);
+  state.core.try_call_callback(handler,arguments,options,on_done).map_err(|r|r.fault)?;
+  if state.wait.is_none()&&state.direct_receive.is_none(){self.schedule(&mut state);}
+  Ok(())
  }
  fn close_failed_turn(&self,state:&mut State)->bool{
   let Some(fault)=state.core.take_failure() else{return false;};
@@ -653,7 +723,8 @@ impl ScheduledActor{
   // Never suspends the caller, never allocates a reply channel, never enters
   // the single-threaded local_actor driver, and never touches target.state.
   if local_actor{
-   if let Some((target_type,handler))=self.local.as_ref().unwrap().resolve_direct_send(&request.callee){
+   let local_handle=self.local.as_ref().unwrap();
+   if let Some((target_type,handler))=local_handle.resolve_direct_send(&request.callee){
     let owner=self.owner.upgrade().ok_or(Fault::Cancelled)?;
     let mut args=std::mem::take(&mut request.arguments).into_iter();
     let Some(Value::Record(receiver))=args.next() else{return Err(invalid("send needs ActorRef"));};
@@ -664,7 +735,12 @@ impl ScheduledActor{
     };
     let options=state.core.current_options().and_then(|mut opts|{
      opts.cancel=None;
-     (opts.deadline.is_some()||opts.shared.is_some()).then(||Box::new(opts))
+     let same_shared=match (&opts.shared,&owner.config.frame.shared){
+      (None,None)=>true,
+      (Some(a),Some(b))=>Arc::ptr_eq(a,b),
+      _=>false,
+     };
+     if opts.deadline.is_none()&&same_shared&&owner.config.service.is_none(){None}else{Some(opts)}
     });
     let payload:Vec<Value>=args.collect();
     let direct_args=match payload.len(){
@@ -674,6 +750,103 @@ impl ScheduledActor{
     };
     target.try_send_direct(handler,direct_args,options)?;
     return state.core.resume(request.ticket,None).map_err(|e|crate::async_actor::fault(&e));
+   }
+   // In-worker zero-Driver-hop fast path for local `request` / `receive` / `cancel_request`.
+   if let Some(owner)=self.owner.upgrade().filter(|owner|owner.config.service.is_none()){
+    let cur_opts=state.core.current_options().unwrap_or_else(||self.defaults.clone());
+    let scoped=cur_opts.shared.as_ref().is_some_and(|b|b.is_scoped_work());
+    if !scoped&&!state.core.plan_uses_wait_any(){
+     if let Some((target_type,handler))=local_handle.resolve_direct_request(&request.callee){
+      let Some(Value::Record(receiver))=request.arguments.first() else{return Err(invalid("request needs ActorRef"));};
+      let [Value::U64(domain),Value::U64(slot)]=receiver.as_slice() else{return Err(invalid("invalid request ActorRef"));};
+      if *domain!=owner.domain(){return Err(invalid("ActorRef belongs to a different VM"));}
+      if *slot!=self.id{
+       let Some(target)=owner.directory.get(*slot).filter(|actor|actor.actor_type==target_type) else{
+        return Err(invalid("stale ActorRef or Actor type mismatch"));
+       };
+       let refs=self.direct_refs_box();
+       if lock(&refs).entries.len()>=4096{return Err(invalid("Ref reply mailbox is full"));}
+       let reference=ucell_mailbox::Reference::fresh().map_err(|e|invalid(format!("request Ref: {e:?}")))?;
+       let cancel=Arc::new(AtomicBool::new(false));
+       lock(&refs).entries.insert(reference,DirectRefEntry{actor_type:target_type,handler,result:None,waiting:false,cancel:Arc::clone(&cancel)});
+       let mut call_opts=cur_opts;
+       call_opts.cancel=Some(cancel);
+       let caller_weak=self.this.clone();
+       let refs_cb=Arc::clone(&refs);
+       let args:Vec<Value>=std::mem::take(&mut request.arguments).into_iter().skip(1).collect();
+       let admit_res=target.admit_local_callback(handler,args,call_opts,move |res|{
+        let wake={
+         let mut guard=lock(&refs_cb);
+         if let Some(entry)=guard.entries.get_mut(&reference){
+          entry.result=Some((res,Instant::now()));
+          entry.waiting
+         }else{false}
+        };
+        if wake{
+         if let Some(caller)=caller_weak.upgrade(){caller.schedule_atomic();}
+        }
+       });
+       if let Err(fault)=admit_res{
+        lock(&refs).entries.remove(&reference);
+        return Err(fault);
+       }
+       let ref_val=Value::Record(reference.parts().into_iter().map(Value::U64).collect());
+       return state.core.resume(request.ticket,Some(ref_val)).map_err(|e|crate::async_actor::fault(&e));
+      }
+     }
+     if let Some((target_type,handler,unwrap))=local_handle.resolve_direct_receive(&request.callee){
+      if let Some(refs)=self.direct_refs.get(){
+       let selected=parse_ref_value(&request.arguments[0])?;
+       let Value::U64(milliseconds)=request.arguments[1] else{return Err(invalid("receive timeout requires u64 milliseconds"));};
+       if milliseconds>86_400_000{return Err(invalid("receive timeout exceeds 24 hours"));}
+       let at=Instant::now().checked_add(Duration::from_millis(milliseconds)).ok_or_else(||invalid("receive timeout overflow"))?;
+       let mut guard=lock(refs);
+       if let Some(entry)=guard.entries.get_mut(&selected){
+        if let Some((res,arrived))=entry.result.take(){
+         if arrived>at{
+          entry.result=Some((res,arrived));
+          drop(guard);
+          if unwrap{return Err(Fault::DeadlineExceeded);}
+          return state.core.resume(request.ticket,Some(Value::Ok(Box::new(Value::None)))).map_err(|e|crate::async_actor::fault(&e));
+         }
+         if entry.actor_type!=target_type||entry.handler!=handler{
+          entry.result=Some((res,arrived));
+          drop(guard);
+          return Err(invalid("receive reply schema differs; message retained at its original position"));
+         }
+         guard.entries.remove(&selected);
+         drop(guard);
+         let reply=format_direct_receive_reply(res,unwrap)?;
+         return state.core.resume(request.ticket,reply).map_err(|e|crate::async_actor::fault(&e));
+        }
+        if milliseconds==0{
+         drop(guard);
+         if unwrap{return Err(Fault::DeadlineExceeded);}
+         return state.core.resume(request.ticket,Some(Value::Ok(Box::new(Value::None)))).map_err(|e|crate::async_actor::fault(&e));
+        }
+        entry.waiting=true;
+        drop(guard);
+        let timer=if milliseconds<86_400_000{
+         let id=fresh()?;
+         let runnable:Arc<dyn Runnable>=Arc::new(WakeActor{actor:self.this.clone(),ticket:request.ticket});
+         let image=state.core.code_image();
+         Some(self.waits.register_timer(id,image,runnable,at,state.core.current_deadline()).map_err(|e|invalid(format!("direct receive timer: {e:?}")))?)
+        }else{None};
+        state.direct_receive=Some(Box::new(DirectReceiveWait{reference:selected,actor_type:target_type,handler,unwrap,deadline:at,await_ticket:request.ticket,timer}));
+        return Ok(());
+       }
+      }
+     }
+     if local_handle.is_direct_cancel_request(&request.callee){
+      if let Some(refs)=self.direct_refs.get(){
+       let selected=parse_ref_value(&request.arguments[0])?;
+       if let Some(entry)=lock(refs).entries.remove(&selected){
+        entry.cancel.store(true,Ordering::Release);
+        return state.core.resume(request.ticket,Some(Value::Bool(true))).map_err(|e|crate::async_actor::fault(&e));
+       }
+      }
+     }
+    }
    }
   }
   let id=fresh()?;let now=Instant::now();let image=state.core.code_image();
@@ -716,6 +889,44 @@ impl ScheduledActor{
   Ok(())
  }
  fn consume(&self,state:&mut State)->bool{
+  if let Some(wait)=state.direct_receive.as_ref(){
+   let outcome=if let Some(refs)=self.direct_refs.get(){
+    let mut guard=lock(refs);
+    if let Some(entry)=guard.entries.get_mut(&wait.reference){
+     if let Some((res,arrived))=entry.result.take(){
+      if arrived>wait.deadline{
+       entry.result=Some((res,arrived));
+       entry.waiting=false;
+       Some(if wait.unwrap{Err(Fault::DeadlineExceeded)}else{Ok(Some(Value::Ok(Box::new(Value::None))))})
+      }else if entry.actor_type!=wait.actor_type||entry.handler!=wait.handler{
+       entry.result=Some((res,arrived));
+       entry.waiting=false;
+       Some(Err(invalid("receive reply schema differs; message retained at its original position")))
+      }else{
+       guard.entries.remove(&wait.reference);
+       Some(format_direct_receive_reply(res,wait.unwrap))
+      }
+     }else if Instant::now()>=wait.deadline{
+      entry.waiting=false;
+      Some(if wait.unwrap{Err(Fault::DeadlineExceeded)}else{Ok(Some(Value::Ok(Box::new(Value::None))))})
+     }else{None}
+    }else{
+     Some(Err(Fault::Cancelled))
+    }
+   }else{
+    Some(Err(Fault::Cancelled))
+   };
+   let Some(result)=outcome else{return false;};
+   let wait=state.direct_receive.take().unwrap();
+   if let Some(timer)=wait.timer{self.waits.discard(timer);}
+   match result{
+    Ok(reply)=>{if let Err(error)=state.core.resume(wait.await_ticket,reply){
+     state.core.abort_current(crate::async_actor::fault(&error));
+    }},
+    Err(fault)=>{state.core.abort_current(fault);},
+   }
+   return true;
+  }
   let Some(slot)=state.wait.as_ref() else{return true;};
   let Some(delivery)=self.waits.take_ready(slot.ticket) else{return false;};
   let slot=state.wait.take().unwrap();state.effect=None;
@@ -788,11 +999,18 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   let Some(local)=self.local else{return Err(invalid("local Actor driver is not attached"));};
   let Some(owner)=self.owner.as_ref() else{return Err(Fault::Cancelled);};
   if domain!=owner.domain(){return Err(invalid("ActorRef belongs to a different VM"));}
-  let opts=if options.deadline.is_some()||options.shared.is_some(){
+  let same_shared=match (&options.shared,&owner.config.frame.shared){
+   (None,None)=>true,
+   (Some(a),Some(b))=>Arc::ptr_eq(a,b),
+   _=>false,
+  };
+  let opts=if options.deadline.is_none()&&same_shared&&owner.config.service.is_none(){
+   None
+  }else{
    let mut copy=options.clone();
    copy.cancel=None;
-   Some(Box::new(copy))
-  }else{None};
+   Some(copy)
+  };
   let ptr=callee.as_ptr() as usize;
   let len=callee.len();
   let mut cache=self.cache.borrow_mut();
@@ -821,6 +1039,14 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
 }
 impl ScheduledActor{
  fn wake_local(&self){if let Some(local)=&self.local{local.wake_if_inflight();}}
+ /// A call admitted while fire-and-forget messages are still sitting in the
+ /// lock-free inbox must run after them: they were sent before it. Folding the
+ /// inbox into the FIFO keeps per-sender order without giving up the wait-free
+ /// direct path in the steady state. Called with `state` already locked, which
+ /// also guarantees the Actor is not concurrently draining the inbox.
+ fn fold_directs_for_ordering(&self,state:&mut State){
+  if !unsafe{self.direct_inbox.is_empty_consumer()}{self.drain_direct_inbox(state);}
+ }
  fn drain_direct_inbox(&self,state:&mut State){
   while let Some(msg)=unsafe{self.direct_inbox.pop()}{
    let _=state.core.admit_direct_send(msg.handler,msg.arguments,msg.options);
@@ -870,8 +1096,8 @@ impl ScheduledActor{
       if let Err(fault)=self.register(state,request){
        state.core.abort_current(fault);
        if self.close_failed_turn(state){return (false,true);}
-      }else if state.wait.is_none(){
-       // Synchronous fast-path effect (std_table / std_atomic / direct send)
+      }else if state.wait.is_none()&&state.direct_receive.is_none(){
+       // Synchronous fast-path effect (std_table / std_atomic / direct send / direct request)
        // resumed immediately without parking — continue executing in this slice!
        continue;
       }
@@ -882,21 +1108,22 @@ impl ScheduledActor{
     }
     Poll::Idle|Poll::Finished{..} if state.stopping=>{self.close_locked(state);return (false,true);},
     Poll::Finished{..}=>{
-     if state.wait.is_some(){break;}
-     if state.core.pending()==0&&self.direct_inbox.is_empty(){break;}
+     if state.wait.is_some()||state.direct_receive.is_some(){break;}
+     if state.core.pending()==0&&unsafe{self.direct_inbox.is_empty_consumer()}{break;}
     },
     Poll::Idle|Poll::Yielded=>break,
    }
   }
   drop(burst);
   state.core.flush_hot_state();
-  let again=state.wait.is_none()&&(state.core.pending()>0||!self.direct_inbox.is_empty());
+  let again=state.wait.is_none()&&state.direct_receive.is_none()&&(state.core.pending()>0||!unsafe{self.direct_inbox.is_empty_consumer()});
   if !again{
    state.scheduled=false;
    self.scheduled_atomic.store(false,Ordering::Release);
    // Double-check against a concurrent wait-free producer that pushed just
    // before `scheduled_atomic` was cleared.
-   if state.wait.is_none()&&!self.direct_inbox.is_empty()
+   let direct_ready=state.direct_receive.as_ref().is_some_and(|w|self.direct_refs.get().is_some_and(|r|lock(r).entries.get(&w.reference).is_some_and(|e|e.result.is_some())));
+   if ((state.wait.is_none()&&state.direct_receive.is_none()&&!unsafe{self.direct_inbox.is_empty_consumer()})||direct_ready)
     &&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
     state.scheduled=true;
     return (true,notify_local);

@@ -1,14 +1,50 @@
+%% P0/P2 comparisons against the UCell VM.
+%%
+%% Rules this module follows, because the earlier table did not:
+%%   1. Pin the scheduler count to the VM worker count. OTP defaults to one
+%%      scheduler per core, so an unpinned run compares 32 schedulers against
+%%      4 workers. Use `erl +S 4:4 -noshell -pa . -eval "p0_p2_compare:main()."`.
+%%   2. Repeat every measurement and publish the median, never a single run.
+%%   3. Publish the clock resolution next to latency percentiles. On OTP 17
+%%      `monotonic_time(nanosecond)` can be quantised far above 1 ns, which
+%%      turns a "P99" into a single tick count.
+%%   4. Publish the send phase separately (`send_ms`) so it can be compared
+%%      with the VM's `senders_ms`, not only with total wall time.
 -module(p0_p2_compare).
 -export([main/0]).
 
 main() ->
-    bench_p0_internal_send_burst(8, 20000),
-    bench_p0_deep_ref_selective(5000, 2000),
-    bench_p2_ets_crash_storm(200),
+    Schedulers = erlang:system_info(schedulers_online),
+    io:format(
+        "{\"runtime\":\"erlang\",\"context\":\"p0_p2\",\"schedulers\":~p,\"clock_resolution_ns\":~p}~n",
+        [Schedulers, clock_resolution()]
+    ),
+    bench_p0_internal_send_burst(8, 20000, 5),
+    bench_p0_deep_ref_selective(5000, 2000, 5),
+    bench_p2_ets_crash_storm(200, 3),
     bench_p0_million_actors(1000000),
     halt(0).
 
-%% P0-1: Pure in-BEAM process-to-process `!` send burst
+%% Smallest non-zero step the monotonic clock can report.
+clock_resolution() ->
+    lists:foldl(
+        fun(_, Acc) ->
+            T0 = erlang:monotonic_time(nanosecond),
+            T1 = wait_tick(T0),
+            min(Acc, T1 - T0)
+        end,
+        1 bsl 40,
+        lists:seq(1, 2000)
+    ).
+
+wait_tick(T0) ->
+    case erlang:monotonic_time(nanosecond) of
+        T0 -> wait_tick(T0);
+        T1 -> T1
+    end.
+
+%% P0-1: Pure in-BEAM process-to-process `!` send burst.
+%% The sender is timed on its own, mirroring the VM's `senders_ms`.
 sink_loop(Total) ->
     receive
         {push, V} -> sink_loop(Total + V);
@@ -20,37 +56,49 @@ blast_send(Target, N) ->
     Target ! {push, 1},
     blast_send(Target, N - 1).
 
-bench_p0_internal_send_burst(Pairs, PerPair) ->
-    TotalMsgs = Pairs * PerPair,
+run_send_burst(Pairs, PerPair) ->
     Sinks = [spawn(fun() -> sink_loop(0) end) || _ <- lists:seq(1, Pairs)],
     Parent = self(),
     T0 = erlang:monotonic_time(nanosecond),
     Senders = [spawn(fun() ->
+        S0 = erlang:monotonic_time(nanosecond),
         blast_send(S, PerPair),
-        Parent ! {sent, self()}
+        S1 = erlang:monotonic_time(nanosecond),
+        Parent ! {sent, self(), S1 - S0}
     end) || S <- Sinks],
-    lists:foreach(fun(P) -> receive {sent, P} -> ok end end, Senders),
+    SendNs = lists:max([receive {sent, P, D} -> D end || P <- Senders]),
     Sum = lists:sum([begin
         Ref = make_ref(),
         S ! {total, self(), Ref},
         receive {Ref, V} -> V end
     end || S <- Sinks]),
-    T1 = erlang:monotonic_time(nanosecond),
-    TotalMsgs = Sum,
-    WallMs = (T1 - T0) / 1.0e6,
-    MsgsPerSec = TotalMsgs / ((T1 - T0) / 1.0e9),
-    io:format("{\"runtime\":\"erlang\",\"bench\":\"p0_internal_send_burst\",\"workers\":4,\"pairs\":~p,\"msgs\":~p,\"wall_ms\":~.3f,\"msgs_per_sec\":~.1f}~n",
-        [Pairs, TotalMsgs, WallMs, MsgsPerSec]).
+    T2 = erlang:monotonic_time(nanosecond),
+    Total = Pairs * PerPair,
+    Total = Sum,
+    #{wall_ns => T2 - T0, send_ns => SendNs}.
 
-%% P0-3: Deep mailbox (5,000 unrelated queued messages) selective receive
-%% Note: Passing Ref into a helper prevents the BEAM compiler's local
-%% recv_mark/recv_set optimization, reflecting real dynamic Ref receive cost.
+bench_p0_internal_send_burst(Pairs, PerPair, Reps) ->
+    Samples = [run_send_burst(Pairs, PerPair) || _ <- lists:seq(1, Reps)],
+    Wall = median([maps:get(wall_ns, S) || S <- Samples]),
+    Send = median([maps:get(send_ns, S) || S <- Samples]),
+    Total = Pairs * PerPair,
+    io:format(
+        "{\"runtime\":\"erlang\",\"bench\":\"p0_internal_send_burst\",\"pairs\":~p,"
+        "\"per_pair\":~p,\"msgs\":~p,\"reps\":~p,\"wall_ms\":~.3f,\"send_ms\":~.3f,"
+        "\"per_send_ns\":~.1f,\"msgs_per_sec\":~.1f}~n",
+        [Pairs, PerPair, Total, Reps, Wall / 1.0e6, Send / 1.0e6, Send / PerPair,
+         Total / (Wall / 1.0e9)]
+    ).
+
+%% P0-3: Deep mailbox (5,000 unrelated queued messages) selective receive.
+%% Passing the Ref through a helper defeats the compiler's recv_mark/recv_set
+%% optimisation so the dynamic-Ref cost is what gets measured.
 receive_dynamic_ref(TargetRef) ->
     receive
         {TargetRef, Val} -> Val
     end.
 
-bench_p0_deep_ref_selective(Depth, Queries) ->
+run_deep_ref_selective(Depth, Queries) ->
     Self = self(),
     lists:foreach(fun(I) -> Self ! {noise, make_ref(), I} end, lists:seq(1, Depth)),
     T0 = erlang:monotonic_time(nanosecond),
@@ -65,17 +113,26 @@ bench_p0_deep_ref_selective(Depth, Queries) ->
     end || I <- lists:seq(0, Queries - 1)],
     T1 = erlang:monotonic_time(nanosecond),
     drain_noise(Depth),
-    Sorted = lists:sort(Lats),
-    WallMs = (T1 - T0) / 1.0e6,
-    OpsPerSec = Queries / ((T1 - T0) / 1.0e9),
-    io:format("{\"runtime\":\"erlang\",\"bench\":\"p0_deep_ref_selective\",\"depth\":~p,\"queries\":~p,\"wall_ms\":~.3f,\"ops_per_sec\":~.1f,\"p50_us\":~.3f,\"p95_us\":~.3f,\"p99_us\":~.3f}~n",
-        [Depth, Queries, WallMs, OpsPerSec, pct(Sorted, 50), pct(Sorted, 95), pct(Sorted, 99)]).
+    #{wall_ns => T1 - T0, lats => Lats}.
+
+bench_p0_deep_ref_selective(Depth, Queries, Reps) ->
+    Samples = [run_deep_ref_selective(Depth, Queries) || _ <- lists:seq(1, Reps)],
+    Wall = median([maps:get(wall_ns, S) || S <- Samples]),
+    Lats = lists:sort([L || S <- Samples, L <- maps:get(lats, S)]),
+    io:format(
+        "{\"runtime\":\"erlang\",\"bench\":\"p0_deep_ref_selective\",\"depth\":~p,"
+        "\"queries\":~p,\"reps\":~p,\"wall_ms\":~.3f,\"ops_per_sec\":~.1f,"
+        "\"p50_us\":~.3f,\"p95_us\":~.3f,\"p99_us\":~.3f}~n",
+        [Depth, Queries, Reps, Wall / 1.0e6, Queries / (Wall / 1.0e9),
+         pct(Lats, 50), pct(Lats, 95), pct(Lats, 99)]
+    ).
 
 drain_noise(0) -> ok;
 drain_noise(N) ->
     receive {noise, _, _} -> drain_noise(N - 1) end.
 
-%% P2-1: 200 ETS owners create tables + 64 rows and exit while Player ticks run
+%% P2-1: 200 ETS owners create a table + 64 rows and are killed while the
+%% player keeps ticking. ETS is the closest BEAM analogue of the VM table.
 player_loop(Score) ->
     receive
         {tick, From, Ref, V} ->
@@ -85,7 +142,7 @@ player_loop(Score) ->
         stop -> ok
     end.
 
-bench_p2_ets_crash_storm(Owners) ->
+run_ets_crash_storm(Owners) ->
     Player = spawn(fun() -> player_loop(0) end),
     StopRef = atomics:new(1, []),
     Parent = self(),
@@ -107,9 +164,18 @@ bench_p2_ets_crash_storm(Owners) ->
     receive storm_done -> ok end,
     T1 = erlang:monotonic_time(nanosecond),
     Player ! stop,
-    Sorted = lists:sort(Lats),
-    io:format("{\"runtime\":\"erlang\",\"bench\":\"p2_table_crash_storm\",\"workers\":4,\"owners_retired\":~p,\"player_ops\":~p,\"wall_ms\":~.3f,\"player_p50_us\":~.3f,\"player_p95_us\":~.3f,\"player_p99_us\":~.3f}~n",
-        [Owners, length(Sorted), (T1 - T0) / 1.0e6, pct(Sorted, 50), pct(Sorted, 95), pct(Sorted, 99)]).
+    #{wall_ns => T1 - T0, lats => Lats}.
+
+bench_p2_ets_crash_storm(Owners, Reps) ->
+    Samples = [run_ets_crash_storm(Owners) || _ <- lists:seq(1, Reps)],
+    Wall = median([maps:get(wall_ns, S) || S <- Samples]),
+    Lats = lists:sort([L || S <- Samples, L <- maps:get(lats, S)]),
+    io:format(
+        "{\"runtime\":\"erlang\",\"bench\":\"p2_table_crash_storm\",\"owners_retired\":~p,"
+        "\"reps\":~p,\"player_ops\":~p,\"wall_ms\":~.3f,\"player_p50_us\":~.3f,"
+        "\"player_p95_us\":~.3f,\"player_p99_us\":~.3f}~n",
+        [Owners, Reps, length(Lats), Wall / 1.0e6, pct(Lats, 50), pct(Lats, 95), pct(Lats, 99)]
+    ).
 
 player_tick_loop(Player, StopRef, Acc) ->
     case atomics:get(StopRef, 1) of
@@ -123,7 +189,9 @@ player_tick_loop(Player, StopRef, Acc) ->
         _ -> Acc
     end.
 
-%% P0-2: 1,000,000 Erlang processes spawn + memory + 10k wakeup
+%% P0-2: 1,000,000 processes.
+%% `erlang:memory(total)` is the emulator's own allocation total, not process
+%% RSS, so it must never be compared against an OS RSS delta without a note.
 idle_loop() ->
     receive
         {set, _V} -> idle_loop();
@@ -157,9 +225,19 @@ bench_p0_million_actors(Count) ->
     LastP ! {get, self(), Ref},
     receive {Ref, _} -> ok end,
     TW1 = erlang:monotonic_time(nanosecond),
-    io:format("{\"runtime\":\"erlang\",\"bench\":\"p0_million_actors\",\"actors\":~p,\"wall_ms\":~.3f,\"spawns_per_sec\":~.1f,\"rss_delta_bytes\":~p,\"bytes_per_actor\":~.1f,\"wake_10k_ms\":~.3f}~n",
-        [Count, (T1 - T0) / 1.0e6, Count / ((T1 - T0) / 1.0e9), Delta, Delta / Count, (TW1 - TW0) / 1.0e6]),
+    io:format(
+        "{\"runtime\":\"erlang\",\"bench\":\"p0_million_actors\",\"actors\":~p,"
+        "\"wall_ms\":~.3f,\"spawns_per_sec\":~.1f,\"beam_memory_delta_bytes\":~p,"
+        "\"bytes_per_actor\":~.1f,\"wake_10k_ms\":~.3f}~n",
+        [Count, (T1 - T0) / 1.0e6, Count / ((T1 - T0) / 1.0e9), Delta,
+         Delta / Count, (TW1 - TW0) / 1.0e6]
+    ),
     lists:foreach(fun(P) -> P ! stop end, Pids).
+
+median([]) -> 0;
+median(Values) ->
+    Sorted = lists:sort(Values),
+    lists:nth((length(Sorted) + 1) div 2, Sorted).
 
 pct([], _) -> 0.0;
 pct(Sorted, P) ->

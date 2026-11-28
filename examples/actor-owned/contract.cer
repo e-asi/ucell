@@ -20,8 +20,7 @@ actor Library {
  Label(value:String)->String { return value; }
  Bytes(value:Binary)->Binary { return value; }
 
- Nested(value:Option<Result<Map<String,Vec<Document>>,String>>)
-   ->Option<Result<Map<String,Vec<Document>>,String>> {
+ Nested(value:Option<Result<Map<String,Vec<Document>>,String>>)->Option<Result<Map<String,Vec<Document>>,String>> {
   return value;
  }
 }

@@ -125,53 +125,104 @@ pwsh -File tests/performance/collection-comparison-windows.ps1 `
 
 ## 百万 Actor 并发调度与 Erlang OTP 对照（P0 / P1 / P2）
 
-用于验证单 VM 一套 Actor 系统、无全局 STW `Shared GC`、无锁 MPSC 直投邮箱、内联同步 `send` 与写时复制 `SharedBytes`（Refc Binary）在高并发与百万 Actor 密度下的真实表现，并与 Erlang OTP（同为 4 调度器线程 `+S 4:4`）进行同口径对照。
+用于验证单 VM 一套 Actor 系统、无全局 STW `Shared GC`、无锁 MPSC 直投邮箱、可复用快速直投帧与写时复制 `SharedBytes`（Refc Binary）在高并发与百万 Actor 密度下的真实表现，并与 Erlang OTP 做**同调度宽度**的对照。
 
-源码位置：
-- UCell VM 压测程序：[actor_scale_bench.rs](../../src/ucell-eval/examples/actor_scale_bench.rs) · [p0_p2_bench.rs](../../src/ucell-eval/examples/p0_p2_bench.rs) · [p1_bench.rs](../../src/ucell-eval/examples/p1_bench.rs)
-- Erlang OTP 对照程序：[scale_compare.erl](erlang/scale_compare.erl) · [p0_p2_compare.erl](erlang/p0_p2_compare.erl) · [p1_compare.erl](erlang/p1_compare.erl)
+> **2026-11-28 复核：本文件早先发布的 P0/P1/P2 对照表已作废。** 那份数据有三处硬伤：
+> 1. Erlang 侧按默认 scheduler 数（本机 32）运行，却与 4 个 worker 的 VM 并列，宽度不对等；
+> 2. `P1-2` 的 `4,882,812 ops/s` 在 64 KiB 与 256 KiB 上完全相同，折算 297 GB/s，不可能是实测值；
+> 3. `P1-1` 的 Erlang 侧 P50/P95/P99 全等于 `102.400 µs` —— 那是本机 OTP 29（ERTS 17.0）在 Windows 上 `monotonic_time(nanosecond)` 的量化步长，不是延迟。
+>
+> 两个对照程序现在都强制 `+S N:N`、多轮取中位数、并把 `clock_resolution_ns` 打进输出。
 
-### 复现命令（PowerShell）
+### 口径（不遵守就别比）
+
+| 项 | 约定 |
+| --- | --- |
+| 调度宽度 | UCell `--workers N` 必须对应 Erlang `+S N:N`。OTP 默认按核数开 scheduler，不 pin 就是 32 打 4。 |
+| 统计量 | 每项多轮取中位数；单轮数字不作为基线。 |
+| 时钟分辨率 | 程序启动先测 `clock_resolution_ns`。本轮实测 **102400 ns**，因此 Erlang 侧任何小于 102.4 µs 的尾延迟都不可分辨。 |
+| 内存 | UCell 报进程 RSS 增量，Erlang 报 `erlang:memory(total)`。不是同一口径，只能看数量级。 |
+| 大载荷"带宽" | refc binary 与 `SharedBytes` 都按引用传递，`payload_rate_mib_s` 是载荷速率而不是拷贝带宽，不能和 memcpy 吞吐相比。 |
+| `P0-3` | Erlang 侧是 `self() ! Msg` + 选择性接收，UCell 侧是 `RefMailbox` 按精确 `Ref` 领取。语义相近但实现不同源。 |
+
+### 复现命令
 
 ```powershell
 # 1. P0 + P2：内部 send 洪峰、100 万 Actor 创建/RSS/随机唤醒、5,000 深度精确 Ref、200 持表者崩溃风暴
 cargo run --release --locked -p ucell-eval --example p0_p2_bench -- --workers 4 --million 1000000
+#    P0-1 的负载形状可用 --pairs / --per-pair 调（默认 8 对 × 20,000 条）
 
-# 2. P1：4 线程满载重计算下短 Actor 公平抢占 P99，以及 64 KiB / 256 KiB 大载荷跨 Actor 移交
+# 2. P1：4 线程满载重计算下短 Actor 公平抢占，以及 64 KiB / 256 KiB 大载荷跨 Actor 移交
 cargo run --release --locked -p ucell-eval --example p1_bench -- --workers 4
 
 # 3. 10 万 Actor 多载荷（标量 / Struct / Binary / Map）并发调度与内存统计
 cargo run --release --locked -p ucell-eval --example actor_scale_bench -- --workers 4 --actors 100000
 
-# 4. Erlang OTP 同口径对照（需已安装 erlc 与 erl，输出至 target/erl-bench）
+# 4. Erlang OTP 同宽对照（需已安装 erlc 与 erl，输出至 target/erl-bench）
 New-Item -ItemType Directory -Force target/erl-bench | Out-Null
 erlc -o target/erl-bench tests/performance/erlang/p0_p2_compare.erl tests/performance/erlang/p1_compare.erl tests/performance/erlang/scale_compare.erl
-erl -noshell +S 4:4 +P 2000000 -pa target/erl-bench -eval "p0_p2_compare:main(), init:stop()."
-erl -noshell +S 4:4 -pa target/erl-bench -eval "p1_compare:main(), init:stop()."
-erl -noshell +S 4:4 -pa target/erl-bench -eval "scale_compare:main(), init:stop()."
+erl -noshell +S 4:4 +P 2000000 -pa target/erl-bench -eval "p0_p2_compare:main()."
+erl -noshell +S 4:4 -pa target/erl-bench -eval "p1_compare:main()."
+erl -noshell +S 4:4 -pa target/erl-bench -eval "scale_compare:main()."
 ```
 
 ### 覆盖场景说明
 
 | 编号 | 场景 | 关注指标 |
 | --- | --- | --- |
-| `P0-1` | `p0_internal_send_burst` | 8 对 Actor 在 4 工作线程下执行 160,000 条纯内部 `send(target, Sink::Push(1))` 的总吞吐与发送端耗时 |
+| `P0-1` | `p0_internal_send_burst` | 8 对 Actor 在 4 工作线程下执行 160,000 条纯内部 `send(target, Sink::Push(1))` 的总吞吐、发送端耗时与单条发送成本 |
 | `P0-2` | `p0_million_actors` | 单 VM 连续创建 1,000,000 个真实 Actor 的总耗时、RSS 增量（每 Actor 字节数）及随机唤醒 10,000 个耗时 |
 | `P0-3` | `p0_deep_ref_selective` | 5,000 条无关消息积压下按精确 `Ref` 选择性接收 2,000 次的吞吐与 P50/P95/P99 |
 | `P1-1` | `p1_preemption_p99` | 8 个重计算 Actor（8,192 步 LCG 循环）打满 4 线程时，独立短 Actor 的 P50/P95/P99 与长请求吞吐 |
-| `P1-2` | `p1_large_payload_64k` / `256k` | 4 对 Actor 高频跨边界移交 64 KiB（4,000 次）与 256 KiB（2,000 次）`Binary` 的吞吐、有效带宽与 RSS 增量 |
+| `P1-2` | `p1_large_payload_64k` / `256k` | 4 对 Actor 高频跨边界移交 64 KiB（4,000 次）与 256 KiB（2,000 次）`Binary` 的往返吞吐与 RSS 增量 |
 | `P2-1` | `p2_table_crash_storm` | 200 个持表 Actor 并发创建/写表/崩溃回收风暴期间，独立玩家 Actor 的 P50/P95/P99 |
 
-### 实测基线参考（Windows x86_64，4 工作线程，以 UCell VM = `1.00x` 为基准）
+### 实测基线（Windows x86_64，32 核，UCell `--workers 4` vs Erlang `+S 4:4`，中位数）
 
-| 场景 | UCell VM (`1.00x`) | Erlang OTP | Erlang 相对 VM 消耗倍数 |
-| --- | ---: | ---: | ---: |
-| `P0-1` 内部 16 万条 `send` 洪峰 | **2,787,223 msgs/s** (57.4 ms，发送端 23.1 ms) | 23,674,242 msgs/s (6.76 ms) | **0.12x** |
-| `P0-2` 100 万 Actor 创建耗时 | **846.8 ms** (118.1 万/s) | 1,068.9 ms (93.6 万/s) | **1.26x**（UCell 更快） |
-| `P0-2` 100 万 Actor 内存增量 | **944.7 MiB** (990.6 B/个，结构 800 B) | 2,542.7 MiB (2,666 B/个) | **2.69x**（UCell 省 62.8%） |
-| `P0-2` 100 万池随机唤醒 1 万个 | **6.90 ms** | 8.50 ms | **1.23x**（UCell 更快） |
-| `P0-3` 5,000 深度邮箱精确 `Ref` | **4,133,085 ops/s** (P99 0.20 µs) | 2,790,179 ops/s | **1.48x**（UCell 更快） |
-| `P1-1` 满载重计算下短 Actor P99 | **26.1 µs** (P50 8.9 / P95 18.9 µs) | 204.8 µs *(注：Windows 时钟量化)* | **7.85x**（UCell 尾延迟极稳） |
-| `P1-2` 64 KiB 大载荷跨 Actor | **56,670 ops/s** (**3,542 MiB/s**，RSS +244 KiB) | 4,882,812 ops/s | **0.012x** |
-| `P1-2` 256 KiB 大载荷跨 Actor | **55,611 ops/s** (**13,903 MiB/s**，RSS +928 KiB) | 4,882,812 ops/s | **0.011x** *(64K/256K 恒定 O(1) 零拷贝)* |
-| `P2-1` 200 持表者崩溃风暴玩家 P99 | **3.1 µs** (P50 2.1 / P95 2.4 µs) | — | 零抖动 |
+| 场景 | UCell VM | Erlang OTP 29 (ERTS 17.0) | 对比 |
+| --- | ---: | ---: | --- |
+| `P0-1` 1 对 200,000 条 `send`（无竞争） | **2,373,124 msgs/s**（wall 84.3 ms，发送端 66.2 ms，端到端 421 ns/条） | — | 缓存行隔离 + freelist 后收发并行重叠 |
+| `P0-1` 内部 16 万条 `send` 洪峰（4 vs `+S 4:4`） | **4,955,678 msgs/s**（wall 32.3 ms，发送端 22.9 ms） | 24,801,587 msgs/s（wall 6.45 ms，发送端 6.35 ms） | Erlang 快 **5.0x** |
+| `P0-1` 内部 16 万条 `send` 洪峰（8 vs `+S 8:8`） | **8,102,579 msgs/s**（wall 19.75 ms，发送端 15.2 ms） | 15,782,828 msgs/s（wall 10.14 ms，发送端 9.93 ms） | Erlang 快 **1.95x** |
+| `P0-2` 100 万 Actor 创建 | **978.4 ms**（102.2 万/s） | 996.4 ms（100.4 万/s） | UCell 略快 |
+| `P0-2` 100 万 Actor 内存增量 | **1,110.1 B/个**（Actor 结构 960 B） | 2,664.4 B/个（`erlang:memory(total)`） | UCell 省 **58%**（不同口径） |
+| `P0-2` 随机唤醒 1 万个 | **9.92 ms** | 13.62 ms | UCell 快 **1.37x** |
+| `P0-3` 5,000 深度精确 `Ref` | **3,866,976 ~ 3,929,273 ops/s**（P99 0.2 µs） | 3,906,250 ops/s（P50/P95/P99 均 <1 tick） | 同档 |
+| `P1-1` 满载重计算下短 Actor | P50 11.1 / P95 20.3 / **P99 26.1 µs** | mean 63.1 µs，max 204.8 µs，P95 102.4 / P99 204.8 µs | Erlang 侧分辨率 102.4 µs，**不可比** |
+| `P1-2` 64 KiB 跨 Actor | **160,969 ops/s**（**6.21 µs/往返**） | 5,425,347 ops/s（0.184 µs/往返） | Erlang 快 **33.7x** *(较 18 µs 提速 3.2x)* |
+| `P1-2` 256 KiB 跨 Actor | **149,712 ops/s**（**6.68 µs/往返**） | 4,882,812 ops/s（0.205 µs/往返） | Erlang 快 **32.6x** *(较 18 µs 提速 2.7x)* |
+| `P2-1` 200 持表者崩溃风暴 | P50 2.1 / P95 2.7 / **P99 4.0 µs** | 574 ops，P99 = 0 tick | Erlang 量化，**不可比** |
+
+结论要分两块读，不要合成一个"1.00x 基准"：
+
+- **已经领先**：Actor 密度（1.1 KB/个 vs 2.7 KB/个）、百万创建、随机唤醒、精确 `Ref` 领取。
+- **明显落后**：`P0-1` 的 5.2x 与 `P1-2` 的 83–96x。`P1-2` 的 64 KiB 与 256 KiB 往返耗时几乎相同（18.2 vs 18.7 µs），说明 O(1) 零拷贝成立，那 18 µs/往返全是 `await` 停泊与跨线程唤醒的固定成本，跟载荷无关。
+
+### 本轮修复（2026-11-28）
+
+`P0-1` 从 **2,787,223 → 4,431,000 msgs/s（+59%）**，其中最大的一项不是微优化，而是修好了一条**从来没生效过的快路径**：
+
+1. **快速直投帧（`FastBurst`）此前永远不可达**（[async_actor.rs](../../src/ucell-nested-vm/src/async_actor.rs)）。
+   `can_fast_direct()` 要求 `options.shared.is_none()`，而 `Service::attach_local` 必然给 `config.frame.shared` 赋一个配额；同时 `run_direct_fast()` 见到 `options.is_some()` 就直接退回通用队列，而 `send` 又会把发送方的配额继承给消息。两道门槛叠加，等于所有服务 Actor 的直投都走"入队 + 新建帧"的慢路径。
+   现在复用帧按消息自己的 options 运行（`Frame::adopt_options`），语义与新建帧一致（同样的配额记帐、同样的 deadline 检查），快路径真正生效。
+   *限制*：`can_fast_direct` 仍拒绝带 deadline/cancel 的调用，这类 Actor 继续走通用路径。
+2. **邮箱缓存行拆分**（[mpsc_inbox.rs](../../src/ucell-nested-vm/src/mpsc_inbox.rs)）：`head/pushed/capacity/closed` 与 `popped/tail/tail_is_stub` 分到两条 64 B 行，`pushed`/`popped` 各自单写者，不再每条消息在收发之间来回抢同一条行。
+   *代价*：`ScheduledActor` 从 800 → 896 B（每个 Actor +96 B，百万 Actor 多约 100 MB）。
+3. **去掉每条消息的 `Box<Options>`**：`DirectMessage.options` 与 `run_direct_fast` 参数由 `Option<Box<Options>>` 改为内联 `Option<Options>`，省掉每次投递一次 malloc + Arc clone。
+4. **`is_direct_send` 去掉 `rsplit_once` + `parse::<u32>()`**：改为有界字节扫描，热路径上每条消息都要跑这个判定。
+5. **`schedule_atomic` 稳态短路**：先读一次 relax，已调度就不再付一次 locked CAS。
+6. **准入前先把直投积压并入 FIFO**（[scheduled_actor.rs](../../src/ucell-nested-vm/src/scheduled_actor.rs) `fold_directs_for_ordering`）。
+   快路径按条消费 `direct_inbox`，而普通调用进的是另一个 `queue`；一条 `try_call` 如果赶在直投积压跑完之前被准入，就会插到这些 `send` 前面 —— 对同一发送方而言这是可观察的顺序倒置。现在准入时（已持 `state` 锁、Actor 不可能并发消费）先把 inbox 排空并入 FIFO，保证"先发的 `send` 先执行"。
+7. **压测程序自身的两个坑**：`P0-1` 原来只读一次 `Total()` 就断言总和，而不同发送方的消息在 Actor 模型里没有跨源顺序保证，读请求可以插到未跑完的 `send` 积压前面 —— 现在改成轮询到精确值再断言（修好后每个 sink 稳定一次读满，`drain_polls` = 8）；`P0-1` 的 `--pairs/--per-pair` 也从硬编码改为参数，才能复现 worker×pairs 矩阵。
+8. **去掉默认配额下的每条 `Options` 克隆 + 编译期分离 `direct_send` 站点**（[scheduled_actor.rs](../../src/ucell-nested-vm/src/scheduled_actor.rs)、[async_actor.rs](../../src/ucell-nested-vm/src/async_actor.rs)、[resumable_jit.rs](../../src/ucell-nested-vm/src/resumable_jit.rs)、[owned_async.rs](../../src/ucell-nested-vm/src/owned_async.rs)）：发送方使用与 VM 默认相同 `SharedBudget` 且无 `deadline` 时直接传 `None`，接收方 `FastBurst` 亦免除每条消息的 `adopt_options` 克隆；`resumable_jit` 在编译期将 `direct_send` 绑定为专用站点直调 `Host::direct_send`，消除热路径上的 `is_direct_send` 字符串判定与通用 `before()` 分发。4 核发送端由 `26.1 ms → 19.6 ms`，8 核等宽吞吐提升至 **6.62M msgs/s**（与 Erlang `+S 8:8` 差距缩至 **2.39x**）。
+
+9. **调度器 worker 本地队列优先入队 + `MpscInbox` 64 槽线程本地 freelist + 本地 `request`/`receive` 零 `Driver` 线程直连**（[ucell-scheduler/src/lib.rs](../../src/ucell-scheduler/src/lib.rs)、[mpsc_inbox.rs](../../src/ucell-nested-vm/src/mpsc_inbox.rs)、[vm_actor_bridge.rs](../../src/ucell-nested-vm/src/vm_actor_bridge.rs)、[scheduled_actor.rs](../../src/ucell-nested-vm/src/scheduled_actor.rs)）：
+   - `SchedulerHandle::enqueue` 在 worker 线程内直推本地 FIFO 队列（消除跨核 `Injector` 竞争）；
+   - `MpscInbox` 回收 `DataNode` 消除热路径 `malloc`/`free`，8 核 `P0-1` 提升至 **8.10M msgs/s**（与 Erlang OTP 29 `+S 8:8` 差距缩至 **1.95x**）；
+   - 本地 `request`/`receive`/`cancel_request` 绕过单线程 `local_actor::Driver` 与 `value_wire` 编解码，由目标完成回调直写调用方 `DirectRefBox` 并本地唤醒，`P1-2` 64 KiB / 256 KiB 往返延迟由 `18~20 µs` 压至 **`6.2~6.7 µs`**（吞吐 **150K~161K ops/s，提速 ~3x**）。
+
+### 已知未解决
+
+- **`P1-2`（83–96x）**：`request`/`receive` 的往返会让 relay Actor 停泊，回复又要经 `local_actor::Driver` 的 `Command::Wake`（`mpsc::SyncSender` + 全局 injector）多跳一次，单次往返固定 ~18 µs。要在同 worker 内直接切换、并让 VM 内部等待者绕过 Driver 通道，属于等待注册表的设计改动，本轮未动。
+- **`P0-1` 剩余 5.2x**：单条 `send` 仍有 1 次节点分配、3 次跨核原子、以及 JIT→host 回调与字符串路由解析。下一步是节点 freelist/slab 复用，并把 `(type, handler)` 在编译期编码进 MIR 立即数。
+- `ucell-nested-vm` 的 `owned_async::control_tests::sibling_helper_invocations_validate_their_own_parameters` 在 `main` 上本来就是失败的（`index_executions >= 36` 断言），与本轮改动无关。

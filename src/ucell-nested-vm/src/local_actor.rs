@@ -169,8 +169,45 @@ fn build_direct_sends(catalog:&Catalog)->HashMap<String,(u128,u32)>{
  }
  map
 }
+struct DirectRefRoutes{
+ uses_select:bool,
+ requests:HashMap<String,(u128,u32)>,
+ receives:HashMap<String,(u128,u32,bool)>,
+ cancel_request:Option<String>,
+}
+fn build_direct_refs(catalog:&Catalog)->DirectRefRoutes{
+ let uses_select=catalog.plans.values().any(|plan|{
+  plan.contract().handlers.iter().any(|h|{
+   plan.handler_program(h.id).is_some_and(|prog|{
+    prog.functions().values().any(|f|{
+     f.segments().iter().any(|seg|matches!(&seg.exit,ucellc_async_mir::owned::SegmentExit::Await{callee,..} if callee.contains("wait_any")))
+    })
+   })
+  })
+ });
+ let mut requests=HashMap::new();
+ let mut receives=HashMap::new();
+ let mut cancel_request=None;
+ for (name,resolved) in &catalog.operations{
+  match resolved.operation.kind{
+   Kind::Request=>{
+    if let (Some(plan),Some(handler))=(catalog.plans.get(&resolved.operation.actor),resolved.operation.handler){
+     requests.insert(name.clone(),(plan.contract().actor_type_id,handler));
+    }
+   },
+   Kind::Receive|Kind::ReceiveValue=>{
+    if let (Some(plan),Some(handler))=(catalog.plans.get(&resolved.operation.actor),resolved.operation.handler){
+     receives.insert(name.clone(),(plan.contract().actor_type_id,handler,resolved.operation.kind==Kind::ReceiveValue));
+    }
+   },
+   Kind::CancelRequest=>{cancel_request=Some(name.clone());},
+   _=>{},
+  }
+ }
+ DirectRefRoutes{uses_select,requests,receives,cancel_request}
+}
 struct Shared{sender:Mutex<Option<SyncSender<Command>>>,closed:AtomicBool,inflight:AtomicUsize,wake_pending:AtomicBool,
- business:AtomicUsize,failures:AtomicUsize,first_failure:Mutex<Option<Fault>>,report:Mutex<CallReport>,report_limit:AtomicUsize,catalog:Mutex<Arc<Catalog>>,direct_sends:std::sync::RwLock<HashMap<String,(u128,u32)>>}
+ business:AtomicUsize,failures:AtomicUsize,first_failure:Mutex<Option<Fault>>,report:Mutex<CallReport>,report_limit:AtomicUsize,catalog:Mutex<Arc<Catalog>>,direct_sends:std::sync::RwLock<HashMap<String,(u128,u32)>>,direct_refs:std::sync::RwLock<DirectRefRoutes>}
 struct Lease{shared:Arc<Shared>,business:AtomicBool}
 impl Drop for Lease{fn drop(&mut self){if self.business.load(Ordering::Acquire){self.shared.business.fetch_sub(1,Ordering::AcqRel);}self.shared.inflight.fetch_sub(1,Ordering::AcqRel);}}
 #[derive(Clone)]
@@ -236,12 +273,27 @@ impl Handle{
  pub(crate) fn resolve_direct_send(&self,callee:&str)->Option<(u128,u32)>{
   self.shared.direct_sends.read().unwrap_or_else(|e|e.into_inner()).get(callee).copied()
  }
+ pub(crate) fn resolve_direct_request(&self,callee:&str)->Option<(u128,u32)>{
+  let routes=self.shared.direct_refs.read().unwrap_or_else(|e|e.into_inner());
+  if routes.uses_select{return None;}
+  routes.requests.get(callee).copied()
+ }
+ pub(crate) fn resolve_direct_receive(&self,callee:&str)->Option<(u128,u32,bool)>{
+  let routes=self.shared.direct_refs.read().unwrap_or_else(|e|e.into_inner());
+  if routes.uses_select{return None;}
+  routes.receives.get(callee).copied()
+ }
+ pub(crate) fn is_direct_cancel_request(&self,callee:&str)->bool{
+  let routes=self.shared.direct_refs.read().unwrap_or_else(|e|e.into_inner());
+  !routes.uses_select&&routes.cancel_request.as_deref()==Some(callee)
+ }
  pub(crate) fn quiescent(&self)->bool{!self.shared.closed.load(Ordering::Acquire)&&self.shared.inflight.load(Ordering::Acquire)==0}
  pub(crate) fn with_catalog_update<T>(&self,expected:&Arc<Catalog>,next:Arc<Catalog>,apply:impl FnOnce()->Result<T,Fault>)->Result<T,Fault>{
   let mut current=crate::lock(&self.shared.catalog);
   if self.shared.closed.load(Ordering::Acquire)||self.shared.inflight.load(Ordering::Acquire)!=0||!Arc::ptr_eq(&current,expected){return Err(invalid("Actor catalog changed or still has inflight work"));}
   let result=apply()?;
   *self.shared.direct_sends.write().unwrap_or_else(|e|e.into_inner())=build_direct_sends(&next);
+  *self.shared.direct_refs.write().unwrap_or_else(|e|e.into_inner())=build_direct_refs(&next);
   *current=next;Ok(result)
  }
  #[allow(clippy::result_large_err)] // Return the original one-shot effect without allocating on backpressure.
@@ -321,8 +373,9 @@ impl Driver{
  pub(crate) fn start(owner:Weak<Owner>,catalog:Arc<Catalog>,mailbox:usize,node:Option<ucell_distributed::rpc_node::Node>)->std::io::Result<Self>{
   let (sender,receiver)=mpsc::sync_channel(CAPACITY+1);
   let direct_sends=std::sync::RwLock::new(build_direct_sends(&catalog));
+  let direct_refs=std::sync::RwLock::new(build_direct_refs(&catalog));
   let handle=Handle{shared:Arc::new(Shared{sender:Mutex::new(Some(sender)),closed:AtomicBool::new(false),inflight:AtomicUsize::new(0),wake_pending:AtomicBool::new(false),
-   business:AtomicUsize::new(0),failures:AtomicUsize::new(0),first_failure:Mutex::new(None),report:Mutex::new(CallReport::default()),report_limit:AtomicUsize::new(usize::MAX),catalog:Mutex::new(catalog),direct_sends})};
+   business:AtomicUsize::new(0),failures:AtomicUsize::new(0),first_failure:Mutex::new(None),report:Mutex::new(CallReport::default()),report_limit:AtomicUsize::new(usize::MAX),catalog:Mutex::new(catalog),direct_sends,direct_refs})};
   let worker=handle.clone();let thread=thread::Builder::new().name("ucell-local-actors".into()).spawn(move||run(owner,mailbox,worker,receiver,node))?;
   Ok(Self{handle,thread:Some(thread)})
  }

@@ -24,8 +24,20 @@ mod control_lower;
 
 const PREFIX:&str="__ucell_owned_async_";
 pub fn is_print(name:&str)->bool{matches!(name,"print"|"print_i64"|"print_u64"|"print_bool")}
+/// Matched on every emitted `send` in the VM hot path, so it stays a bounded
+/// byte scan: no substring search allocation and no integer parse.
 pub fn is_direct_send(name:&str)->bool{
- name.starts_with("__ucell_local_op_")&&name.rsplit_once("_send_").is_some_and(|(_,id)|id.parse::<u32>().is_ok())
+ const PREFIX:&str="__ucell_local_op_";
+ let Some(rest)=name.strip_prefix(PREFIX) else{return false;};
+ let bytes=rest.as_bytes();
+ let mut at=bytes.len();
+ while at>=6{
+  if &bytes[at-6..at]==b"_send_"{break;}
+  at-=1;
+ }
+ if at<6{return false;}
+ let digits=&bytes[at..];
+ !digits.is_empty()&&digits.len()<=10&&digits.iter().all(u8::is_ascii_digit)
 }
 pub fn is_host_intrinsic(name:&str)->bool{is_print(name)||name==nested::STACKTRACE}
 /// Closed async call graph. Source async bodies run internally unless the

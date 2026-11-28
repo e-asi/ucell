@@ -14,11 +14,23 @@ use crate::native::NativeEntrypoint;
 /// discarded during VM shutdown before its Handler runs, dropping this
 /// owner sends Cancelled instead of silently disconnecting the receiver.
 /// No mailbox/scheduler lock is held during destruction.
-#[derive(Debug)]
+type DirectCallback = Box<dyn FnOnce(Result<Option<Value>,Fault>) + Send>;
+
 enum ReplyChannel{
     Wire(mpsc::Sender<Result<WireValue,Fault>>),
     Local(mpsc::Sender<Result<Option<Value>,Fault>>),
+    Callback(std::cell::Cell<Option<DirectCallback>>),
     Discard,
+}
+impl std::fmt::Debug for ReplyChannel{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        match self{
+            Self::Wire(_)=>f.write_str("Wire"),
+            Self::Local(_)=>f.write_str("Local"),
+            Self::Callback(_)=>f.write_str("Callback"),
+            Self::Discard=>f.write_str("Discard"),
+        }
+    }
 }
 #[derive(Debug)]
 pub struct VmActorReply{
@@ -37,21 +49,32 @@ impl VmActorReply{
     pub(crate) fn local(sender:mpsc::Sender<Result<Option<Value>,Fault>>)->Self{
         Self{sender:ReplyChannel::Local(sender),completed:std::cell::Cell::new(false)}
     }
+    pub(crate) fn callback(f:impl FnOnce(Result<Option<Value>,Fault>)+Send+'static)->Self{
+        Self{sender:ReplyChannel::Callback(std::cell::Cell::new(Some(Box::new(f)))),completed:std::cell::Cell::new(false)}
+    }
     pub(crate) fn is_local(&self)->bool{
-        matches!(self.sender,ReplyChannel::Local(_))
+        matches!(self.sender,ReplyChannel::Local(_)|ReplyChannel::Callback(_))
+    }
+    pub(crate) fn is_callback(&self)->bool{
+        matches!(self.sender,ReplyChannel::Callback(_))
     }
     pub(crate) fn is_discard(&self)->bool{
         matches!(self.sender,ReplyChannel::Discard)
     }
     pub(crate) fn send_local(&self,value:Result<Option<Value>,Fault>){
         if self.completed.replace(true){return;}
-        if let ReplyChannel::Local(sender)=&self.sender{let _=sender.send(value);}
+        match &self.sender{
+            ReplyChannel::Local(sender)=>{let _=sender.send(value);},
+            ReplyChannel::Callback(cb)=>{if let Some(f)=cb.take(){f(value);}},
+            _=>{},
+        }
     }
     pub(crate) fn send_error(&self,fault:Fault){
         if self.completed.replace(true){return;}
         match &self.sender{
             ReplyChannel::Wire(sender)=>{let _=sender.send(Err(fault));},
             ReplyChannel::Local(sender)=>{let _=sender.send(Err(fault));},
+            ReplyChannel::Callback(cb)=>{if let Some(f)=cb.take(){f(Err(fault));}},
             ReplyChannel::Discard=>{},
         }
     }
@@ -66,6 +89,10 @@ impl VmActorReply{
                 if let Err(fault)=value{let _=sender.send(Err(fault));}
                 Ok(())
             },
+            ReplyChannel::Callback(cb)=>{
+                if let Err(fault)=value{if let Some(f)=cb.take(){f(Err(fault));}}
+                Ok(())
+            },
             ReplyChannel::Discard=>Ok(()),
         }
     }
@@ -76,6 +103,7 @@ impl Drop for VmActorReply{
             match &self.sender{
                 ReplyChannel::Wire(sender)=>{let _=sender.send(Err(Fault::Cancelled));},
                 ReplyChannel::Local(sender)=>{let _=sender.send(Err(Fault::Cancelled));},
+                ReplyChannel::Callback(cb)=>{if let Some(f)=cb.take(){f(Err(Fault::Cancelled));}},
                 ReplyChannel::Discard=>{},
             }
         }
@@ -105,6 +133,13 @@ impl VmActorCall{
         reply:mpsc::Sender<Result<Option<Value>,Fault>>,
     )->Self{
         Self{handler_id,arguments,reply:VmActorReply::local(reply)}
+    }
+    /// Local Actor-to-Actor call delivering `Option<Value>` directly via a completion callback.
+    pub(crate) fn local_callback(
+        handler_id:u32,arguments:Vec<Value>,
+        on_done:impl FnOnce(Result<Option<Value>,Fault>)+Send+'static,
+    )->Self{
+        Self{handler_id,arguments,reply:VmActorReply::callback(on_done)}
     }
     /// Fire-and-forget local send without allocating a reply channel.
     pub(crate) fn fire_and_forget(handler_id:u32,arguments:Vec<Value>)->Self{

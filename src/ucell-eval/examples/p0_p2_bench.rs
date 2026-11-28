@@ -64,8 +64,8 @@ fn bench_p0_internal_send_burst(workers: usize) {
         None,
     )
     .unwrap();
-    let pairs = 8usize;
-    let per_pair = 20_000u64;
+    let pairs = support::option("--pairs", 8) as usize;
+    let per_pair = support::option("--per-pair", 20_000);
     let total_msgs = pairs as u64 * per_pair;
     let sinks: Vec<Arc<ScheduledActor>> = (0..pairs)
         .map(|_| service.spawn(catalog.plans()["Sink"].clone(), Arc::clone(&image), 0).unwrap())
@@ -88,24 +88,39 @@ fn bench_p0_internal_send_burst(workers: usize) {
         call.receiver().recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
     }
     let senders_elapsed = t0.elapsed();
-    // Wait until all sinks have drained their lock-free MPSC inboxes
-    let mut sum = 0u64;
+    // Actor mailboxes from different senders have no cross-sender ordering
+    // guarantee, so a `Total()` request may be served while a sink still has
+    // queued `Push` traffic. Poll each sink until it reports the exact count
+    // instead of assuming one read observes the drained mailbox.
     let shape = catalog.plans()["Sink"].contract().handlers[1]
         .output
         .clone()
         .unwrap();
+    let expected = per_pair;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut sum = 0u64;
+    let mut polls = 0u32;
     for sink in &sinks {
-        let read = sink.try_call(2, vec![]).unwrap();
-        let wire = read.receiver().recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
-        let Value::U64(v) = ucellc_actor::nested_contract::decode_typed(&shape, &wire).unwrap() else {
-            panic!("expected u64");
-        };
-        sum += v;
+        loop {
+            let read = sink.try_call(2, vec![]).unwrap();
+            let wire = read.receiver().recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
+            let Value::U64(v) = ucellc_actor::nested_contract::decode_typed(&shape, &wire).unwrap() else {
+                panic!("expected u64");
+            };
+            polls += 1;
+            if v == expected {
+                sum += v;
+                break;
+            }
+            assert!(v <= expected, "sink over-counted: {v} > {expected}");
+            assert!(Instant::now() < deadline, "sink stalled at {v}/{expected}");
+            std::hint::spin_loop();
+        }
     }
     let elapsed = t0.elapsed();
     assert_eq!(sum, total_msgs);
     println!(
-        "{{\"runtime\":\"ucell_vm\",\"bench\":\"p0_internal_send_burst\",\"workers\":{workers},\"pairs\":{pairs},\"msgs\":{total_msgs},\"wall_ms\":{:.3},\"senders_ms\":{:.3},\"msgs_per_sec\":{:.1}}}",
+        "{{\"runtime\":\"ucell_vm\",\"bench\":\"p0_internal_send_burst\",\"workers\":{workers},\"pairs\":{pairs},\"msgs\":{total_msgs},\"wall_ms\":{:.3},\"senders_ms\":{:.3},\"msgs_per_sec\":{:.1},\"drain_polls\":{polls}}}",
         elapsed.as_secs_f64() * 1000.0,
         senders_elapsed.as_secs_f64() * 1000.0,
         total_msgs as f64 / elapsed.as_secs_f64()

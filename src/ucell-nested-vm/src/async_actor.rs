@@ -89,6 +89,7 @@ struct Active{call:VmActorCall,frame:owned_async::Frame,revision:u64,original:Op
 pub(crate) struct FastBurst{
  handler_id:u32,
  frame:owned_async::Frame,
+ custom_options:bool,
 }
 /// An embedding can poll this owner explicitly, or use scheduled_actor::Service
 /// to arrange scheduler/timer wakeups. Waiting does not re-enter Actor state.
@@ -131,10 +132,11 @@ impl Actor{
   let store=ActorStore::new_async_shared(&plan.contract,Arc::clone(&image),Arc::clone(&plan.initial_state))?;
   Ok(Self{events:None,plan,image,store,capacity,queue:VecDeque::new(),queued_bytes:0,current:None,closed:false,options,last_stats:Default::default(),admission_closed:false,last_failure:None,last_options:None,queued_upgrade:None,hot_state:None,spare_buffers:None})
  }
- fn scalar_state(&self)->bool{
-  self.plan.contract.state.len()<=4&&self.plan.contract.state.iter().all(|f|matches!(
-   f.shape,ucellc_mir::sum_layout::ValueShape::I64|ucellc_mir::sum_layout::ValueShape::U64|ucellc_mir::sum_layout::ValueShape::Bool
-  ))
+ /// Any Actor state without `Owned<T>` boundary carriers can stay in native
+ /// `Value` form inside `hot_state` across a `drive_locked` burst, avoiding
+ /// per-message `WireValue` encode/decode round-trips on `Struct`/`Vec`/`Map`/`String`.
+ fn hot_state_eligible(&self)->bool{
+  self.plan.contract.state.iter().all(|f|!ucellc_mir::owned_boundary::contains_carrier(&f.shape))
  }
  /// Flush any batched hot scalar state from fire-and-forget turns back into `ActorStore`.
  pub(crate) fn flush_hot_state(&mut self){
@@ -276,21 +278,75 @@ impl Actor{
   self.queue.push_back(Queued{call:VmActorCall::local(handler,arguments,sender),bytes,options,report:Some(Arc::clone(&report))});
   self.queued_bytes+=bytes;Ok(LocalInvocation{receiver,report})
  }
+ /// Zero-copy local Actor-to-Actor call with direct completion callback (no
+ /// `mpsc::channel`, no `CallReport`, no `local_actor::Driver` thread hop).
+ pub(crate) fn plan_uses_wait_any(&self)->bool{
+  self.plan.handlers.values().any(|exe|{
+   exe.program().functions().values().any(|f|{
+    f.segments().iter().any(|seg|matches!(&seg.exit,ucellc_async_mir::owned::SegmentExit::Await{callee,..} if callee.contains("wait_any")))
+   })
+  })
+ }
+ pub(crate) fn try_call_callback(
+  &mut self,
+  handler:u32,
+  arguments:Vec<Value>,
+  options:owned_async::Options,
+  on_done:impl FnOnce(Result<Option<Value>,Fault>)+Send+'static,
+ )->Result<(),Rejected>{
+  if self.capacity>0&&self.pending()>=self.capacity{
+   let mut keep=VecDeque::with_capacity(self.queue.len());
+   while let Some(queued)=self.queue.pop_front(){
+    if queued.options.cancel.as_ref().is_some_and(|flag|flag.load(std::sync::atomic::Ordering::Acquire)){
+     self.queued_bytes-=queued.bytes;
+     queued.call.reply.send_error(Fault::Cancelled);
+    }else{keep.push_back(queued);}
+   }
+   self.queue=keep;
+  }
+  let admitted=(||{
+   if self.closed||self.admission_closed{return Err(Fault::Cancelled);}
+   if self.capacity>0&&self.pending()>=self.capacity{return Err(invalid("async Actor mailbox is full"));}
+   let signature=self.plan.contract.handlers.iter().find(|candidate|candidate.id==handler)
+    .ok_or_else(||invalid("unknown async Handler"))?;
+   if signature.arguments.len()!=arguments.len(){return Err(invalid("async Handler argument count differs"));}
+   let mut bytes=0usize;
+   for (value,field) in arguments.iter().zip(&signature.arguments){
+    if ucellc_mir::owned_boundary::contains_carrier(&field.shape){
+     encode_typed(&field.shape,value).map_err(|error|invalid(error.0))?;
+    }else{
+     validate_local_value(&field.shape,value)?;
+    }
+    bytes=bytes.checked_add(crate::eval::logical_value_bytes(value)?).ok_or_else(||invalid("mailbox size overflow"))?;
+   }
+   if self.capacity>0&&self.queued_bytes.checked_add(bytes).is_none_or(|total|total>8*1024*1024){return Err(invalid("async mailbox exceeds 8 MiB logical arguments"));}
+   Ok(bytes)
+  })();
+  let bytes=match admitted{Ok(ok)=>ok,Err(fault)=>return Err(Rejected{fault,arguments})};
+  self.queue.push_back(Queued{call:VmActorCall::local_callback(handler,arguments,on_done),bytes,options,report:None});
+  self.queued_bytes+=bytes;Ok(())
+ }
  /// Enqueue a fire-and-forget direct local send without allocating a reply
  /// channel or CallReport. Used by the lock-free MPSC inbox drain path.
- pub(crate) fn admit_direct_send(&mut self,handler:u32,arguments:owned_async::DirectArgs,options:Option<Box<owned_async::Options>>)->Result<(),Fault>{
+ pub(crate) fn admit_direct_send(&mut self,handler:u32,arguments:owned_async::DirectArgs,options:Option<owned_async::Options>)->Result<(),Fault>{
   if self.closed||self.admission_closed{return Err(Fault::Cancelled);}
   let signature=self.plan.contract.handlers.iter().find(|candidate|candidate.id==handler)
    .ok_or_else(||invalid("unknown async Handler"))?;
   if signature.arguments.len()!=arguments.len(){return Err(invalid("async Handler argument count differs"));}
-  let options=match options{Some(opts)=>*opts,None=>self.options.clone()};
+  let options=match options{Some(opts)=>opts,None=>self.options.clone()};
   self.queue.push_back(Queued{call:VmActorCall::fire_and_forget(handler,arguments.into_vec()),bytes:0,options,report:None});
   Ok(())
  }
  pub(crate) fn can_fast_direct(&self)->bool{
   !self.closed&&!self.admission_closed&&self.current.is_none()&&self.queue.is_empty()
-   &&self.queued_upgrade.is_none()&&self.scalar_state()
-   &&self.options.deadline.is_none()&&self.options.shared.is_none()&&self.options.cancel.is_none()
+   &&self.queued_upgrade.is_none()&&self.hot_state_eligible()
+   &&self.options.deadline.is_none()&&self.options.cancel.is_none()
+   // Every actor attached through `Service::attach_local` carries the service
+   // frame budget, so requiring `shared == None` disabled the reusable
+   // fast-direct frame for all production actors. A service (Finite/Control)
+   // budget keeps identical accounting: the frame charges it per operation.
+   // Scoped request/startup quotas stay on the general path.
+   &&self.options.shared.as_ref().is_none_or(|budget|!budget.is_scoped_work())
    &&self.events.as_ref().is_none_or(|(_,journal)|!journal.enabled())
  }
  /// Execute one direct fire-and-forget message inline using a stack-lived
@@ -300,12 +356,12 @@ impl Actor{
   &mut self,
   handler_id:u32,
   args:owned_async::DirectArgs,
-  options:Option<Box<owned_async::Options>>,
+  options:Option<owned_async::Options>,
   budget:u32,
   send_host:Option<&dyn owned_async::DirectSendHost>,
   burst:&mut Option<FastBurst>,
- )->Result<Poll,(owned_async::DirectArgs,Option<Box<owned_async::Options>>)>{
-  if options.is_some()||!self.can_fast_direct(){return Err((args,options));}
+ )->Result<Poll,(owned_async::DirectArgs,Option<owned_async::Options>)>{
+  if !self.can_fast_direct(){return Err((args,options));}
   let Some(signature)=self.plan.contract.handlers.iter().find(|c|c.id==handler_id) else{return Err((args,options));};
   if signature.arguments.len()!=args.len(){return Err((args,options));}
   let has_output=signature.output.is_some();
@@ -325,7 +381,15 @@ impl Actor{
   let reuse_hit=burst.as_ref().is_some_and(|b|b.handler_id==handler_id);
   if reuse_hit{
    let hot=self.hot_state.as_ref().unwrap();
-   if burst.as_mut().unwrap().frame.reset_reusable(&hot.2,&args,&self.options).is_err(){
+   let b=burst.as_mut().unwrap();
+   let effective=match &options{
+    Some(custom)=>{b.frame.adopt_options(custom);b.custom_options=true;custom},
+    None=>{
+     if b.custom_options{b.frame.adopt_options(&self.options);b.custom_options=false;}
+     &self.options
+    }
+   };
+   if b.frame.reset_reusable(&hot.2,&args,effective).is_err(){
     *burst=None;
     return Err((args,options));
    }
@@ -337,11 +401,13 @@ impl Actor{
    params.extend(hot.2.iter().cloned());
    params.extend(args.as_slice().iter().cloned());
    let buffers=self.spare_buffers.take().map(|b|*b).unwrap_or_default();
+   let custom_options=options.is_some();
+   let frame_opts=match options.clone(){Some(custom)=>custom,None=>self.options.clone()};
    let Ok(mut frame)=owned_async::Frame::with_executable_owned_reusing(
-    Arc::clone(&self.image),Arc::clone(plan),params,self.options.clone(),buffers
+    Arc::clone(&self.image),Arc::clone(plan),params,frame_opts,buffers
    ) else{return Err((args,options));};
    frame.set_reusable(true);
-   *burst=Some(FastBurst{handler_id,frame});
+   *burst=Some(FastBurst{handler_id,frame,custom_options});
   }
   let step=burst.as_mut().unwrap().frame.poll_with_send(budget,send_host);
   match step{
@@ -438,7 +504,7 @@ impl Actor{
   self.last_stats=active.frame.statistics();
   if let Some(report)=&active.report{*crate::lock(report)=CallReport{stats:self.last_stats,output:active.frame.take_output()};}
   let handler=active.call.handler_id;
-  if active.call.reply.is_discard()&&self.scalar_state(){
+  if active.call.reply.is_discard()&&self.hot_state_eligible(){
    let result=result.and_then(|reply|{
     let Some(Value::Record(mut values))=reply else{return Err(invalid("async Actor did not return candidate state"));};
     let signature=self.plan.contract.handlers.iter().find(|candidate|candidate.id==handler).ok_or_else(||invalid("Handler missing"))?;
@@ -471,8 +537,9 @@ impl Actor{
    });
    if let Err(error)=&result{self.publish_failure(&active,error,if execution_failed{"execute"}else{"commit"});}
    self.last_failure=result.as_ref().err().cloned();
+   let has_waiter=!active.call.reply.is_callback();
    let committed=result.is_ok();active.call.reply.send_local(result);
-   return Poll::Finished{handler_id:handler,committed,has_waiter:true};
+   return Poll::Finished{handler_id:handler,committed,has_waiter};
   }
   let has_waiter=!active.call.reply.is_discard();
   let result=result.and_then(|reply|{

@@ -1,13 +1,51 @@
+%% P1 comparisons against the UCell VM.
+%%
+%% Rules this module follows, because the earlier table did not:
+%%   1. Pin the scheduler count to the VM worker count:
+%%      `erl +S 4:4 -noshell -pa . -eval "p1_compare:main()."`
+%%   2. Report `clock_resolution_ns`. On OTP 17 `monotonic_time(nanosecond)`
+%%      is quantised (102400 ns on the reference machine), so a single-tick
+%%      "P99" must never be published as a latency measurement. The mean
+%%      latency comes from window wall time / completed pings instead.
+%%   3. A refc binary (`byte_size > 64`) is passed by reference, so 64 KiB and
+%%      256 KiB cost the same per op. `payload_rate_mib_s` is therefore a
+%%      payload rate, not a memory bandwidth, and must not be compared with a
+%%      copy throughput.
+%%   4. Repeat every measurement and publish the median.
 -module(p1_compare).
 -export([main/0]).
 
 main() ->
-    bench_p1_preemption_p99(4),
-    bench_p1_large_payload(64 * 1024, 4000),
-    bench_p1_large_payload(256 * 1024, 2000),
+    Schedulers = erlang:system_info(schedulers_online),
+    io:format(
+        "{\"runtime\":\"erlang\",\"context\":\"p1\",\"schedulers\":~p,\"clock_resolution_ns\":~p}~n",
+        [Schedulers, clock_resolution()]
+    ),
+    bench_p1_preemption(Schedulers, 3),
+    bench_p1_large_payload(64 * 1024, 20000, 3),
+    bench_p1_large_payload(256 * 1024, 10000, 3),
     halt(0).
 
-%% P1-1: Heavy CPU-bound processes saturating 4 schedulers while Short process handles pings
+clock_resolution() ->
+    lists:foldl(
+        fun(_, Acc) ->
+            T0 = erlang:monotonic_time(nanosecond),
+            T1 = wait_tick(T0),
+            min(Acc, T1 - T0)
+        end,
+        1 bsl 40,
+        lists:seq(1, 2000)
+    ).
+
+wait_tick(T0) ->
+    case erlang:monotonic_time(nanosecond) of
+        T0 -> wait_tick(T0);
+        T1 -> T1
+    end.
+
+%% P1-1: Heavy CPU-bound processes saturating every scheduler while a short
+%% process answers pings. Latency is derived from the window, not from a
+%% quantised per-op clock read.
 crunch(0, X) -> X;
 crunch(I, X) ->
     Next = (((X band 4294967295) * 1664525 + 1013904223) band 16#FFFFFFFFFFFFFFFF) bxor (X bsr 7),
@@ -31,7 +69,7 @@ short_loop(Hits) ->
         stop -> ok
     end.
 
-bench_p1_preemption_p99(Workers) ->
+run_preemption(Workers, WindowMs) ->
     HeavyCount = Workers * 2,
     Heavies = [spawn(fun() -> heavy_loop(0) end) || _ <- lists:seq(1, HeavyCount)],
     Short = spawn(fun() -> short_loop(0) end),
@@ -44,17 +82,38 @@ bench_p1_preemption_p99(Workers) ->
         Parent ! {driver_done, self()}
     end) || {Idx, H} <- lists:zip(lists:seq(0, HeavyCount - 1), Heavies)],
     timer:sleep(100),
-    ProbeEnd = erlang:monotonic_time(nanosecond) + 1200000000,
-    Lats = probe_short(Short, ProbeEnd, 1, []),
+    ProbeEnd = erlang:monotonic_time(nanosecond) + WindowMs * 1000000,
+    {Pings, LatSum, LatMax, Lats} = probe_short(Short, ProbeEnd, 1, 0, 0, 0, []),
     atomics:put(StopRef, 1, 1),
     lists:foreach(fun(D) -> receive {driver_done, D} -> ok end end, Drivers),
     T1 = erlang:monotonic_time(nanosecond),
     lists:foreach(fun(H) -> H ! stop end, Heavies),
     Short ! stop,
     LongOps = atomics:get(LongCounter, 1),
-    Sorted = lists:sort(Lats),
-    io:format("{\"runtime\":\"erlang\",\"bench\":\"p1_preemption_p99\",\"workers\":~p,\"long_ops\":~p,\"long_ops_per_sec\":~.1f,\"short_samples\":~p,\"short_p50_us\":~.3f,\"short_p95_us\":~.3f,\"short_p99_us\":~.3f}~n",
-        [Workers, LongOps, LongOps / ((T1 - T0) / 1.0e9), length(Sorted), pct(Sorted, 50), pct(Sorted, 95), pct(Sorted, 99)]).
+    ObservedNs = T1 - T0,
+    #{long_ops => LongOps, long_ops_per_sec => LongOps / (ObservedNs / 1.0e9),
+      pings => Pings, lat_sum => LatSum, lat_max => LatMax, lats => Lats,
+      observed_ns => ObservedNs}.
+
+bench_p1_preemption(Workers, Reps) ->
+    Samples = [run_preemption(Workers, 1200) || _ <- lists:seq(1, Reps)],
+    LongOps = median([maps:get(long_ops, S) || S <- Samples]),
+    LongRate = median([maps:get(long_ops_per_sec, S) || S <- Samples]),
+    Pings = median([maps:get(pings, S) || S <- Samples]),
+    LatSum = lists:sum([maps:get(lat_sum, S) || S <- Samples]),
+    LatCount = lists:sum([maps:get(pings, S) || S <- Samples]),
+    LatMax = lists:max([maps:get(lat_max, S) || S <- Samples]),
+    Lats = lists:sort([L || S <- Samples, L <- maps:get(lats, S)]),
+    Observed = median([maps:get(observed_ns, S) || S <- Samples]),
+    io:format(
+        "{\"runtime\":\"erlang\",\"bench\":\"p1_preemption_p99\",\"workers\":~p,"
+        "\"long_ops\":~p,\"long_ops_per_sec\":~.1f,\"short_samples\":~p,"
+        "\"short_mean_us\":~.3f,\"short_max_us\":~.3f,\"short_p50_us\":~.3f,"
+        "\"short_p95_us\":~.3f,\"short_p99_us\":~.3f,\"window_ms\":~.3f}~n",
+        [Workers, LongOps, LongRate, Pings,
+         LatSum / 1000.0 / max(1, LatCount), LatMax / 1000.0,
+         pct(Lats, 50), pct(Lats, 95), pct(Lats, 99), Observed / 1.0e6]
+    ).
 
 heavy_driver(H, Seed, StopRef, Counter) ->
     case atomics:get(StopRef, 1) of
@@ -67,7 +126,7 @@ heavy_driver(H, Seed, StopRef, Counter) ->
         _ -> ok
     end.
 
-probe_short(Short, EndNs, Seq, Acc) ->
+probe_short(Short, EndNs, Seq, Count, Sum, Max, Acc) ->
     case erlang:monotonic_time(nanosecond) < EndNs of
         true ->
             S0 = erlang:monotonic_time(nanosecond),
@@ -76,11 +135,13 @@ probe_short(Short, EndNs, Seq, Acc) ->
             receive {Ref, _} -> ok end,
             Lat = erlang:monotonic_time(nanosecond) - S0,
             timer:sleep(2),
-            probe_short(Short, EndNs, Seq + 1, [Lat | Acc]);
-        false -> Acc
+            probe_short(Short, EndNs, Seq + 1, Count + 1, Sum + Lat, max(Max, Lat), [Lat | Acc]);
+        false -> {Count, Sum, Max, Acc}
     end.
 
-%% P1-2: High-frequency large payload (64 KiB & 256 KiB Binary) cross-process handoff
+%% P1-2: High-frequency large payload (64 KiB & 256 KiB binary) handoff.
+%% `byte_size(Buf) > 64` makes both sizes refc binaries, so the handoff is O(1)
+%% in the payload and the measured cost is the round trip.
 recv_bin_loop(Bytes) ->
     receive
         {ingest, From, Ref, Buf} ->
@@ -98,7 +159,7 @@ relay_loop(Target, Buf, N, Acc) ->
     Val = receive {Ref, V} -> V end,
     relay_loop(Target, Buf, N - 1, Acc + Val).
 
-bench_p1_large_payload(PayloadBytes, Iters) ->
+run_large_payload(PayloadBytes, Iters) ->
     Pairs = 4,
     PerPair = Iters div Pairs,
     Receivers = [spawn(fun() -> recv_bin_loop(0) end) || _ <- lists:seq(1, Pairs)],
@@ -114,11 +175,29 @@ bench_p1_large_payload(PayloadBytes, Iters) ->
     T1 = erlang:monotonic_time(nanosecond),
     MemAfter = erlang:memory(total),
     lists:foreach(fun(R) -> R ! stop end, Receivers),
-    TotalOps = Pairs * PerPair,
-    WallSec = (T1 - T0) / 1.0e9,
-    MbPerSec = (TotalOps * PayloadBytes) / (1024.0 * 1024.0) / WallSec,
-    io:format("{\"runtime\":\"erlang\",\"bench\":\"p1_large_payload_~pk\",\"workers\":4,\"payload_bytes\":~p,\"ops\":~p,\"wall_ms\":~.3f,\"ops_per_sec\":~.1f,\"mb_per_sec\":~.1f,\"rss_delta_bytes\":~p}~n",
-        [PayloadBytes div 1024, PayloadBytes, TotalOps, WallSec * 1000.0, TotalOps / WallSec, MbPerSec, max(0, MemAfter - MemBefore)]).
+    #{wall_ns => T1 - T0, ops => Pairs * PerPair,
+      mem_delta => max(0, MemAfter - MemBefore)}.
+
+bench_p1_large_payload(PayloadBytes, Iters, Reps) ->
+    Samples = [run_large_payload(PayloadBytes, Iters) || _ <- lists:seq(1, Reps)],
+    Wall = median([maps:get(wall_ns, S) || S <- Samples]),
+    Ops = median([maps:get(ops, S) || S <- Samples]),
+    Mem = median([maps:get(mem_delta, S) || S <- Samples]),
+    WallSec = Wall / 1.0e9,
+    io:format(
+        "{\"runtime\":\"erlang\",\"bench\":\"p1_large_payload_~pk\",\"payload_bytes\":~p,"
+        "\"ops\":~p,\"reps\":~p,\"wall_ms\":~.3f,\"ops_per_sec\":~.1f,"
+        "\"us_per_roundtrip\":~.3f,\"payload_rate_mib_s\":~.1f,"
+        "\"beam_memory_delta_bytes\":~p}~n",
+        [PayloadBytes div 1024, PayloadBytes, Ops, Reps, WallSec * 1000.0,
+         Ops / WallSec, WallSec * 1.0e6 / Ops,
+         (Ops * PayloadBytes) / (1024.0 * 1024.0) / WallSec, Mem]
+    ).
+
+median([]) -> 0;
+median(Values) ->
+    Sorted = lists:sort(Values),
+    lists:nth((length(Sorted) + 1) div 2, Sorted).
 
 pct([], _) -> 0.0;
 pct(Sorted, P) ->

@@ -330,10 +330,16 @@ impl Frame{
    &&executable.program.entry().segments().len()==1
    &&matches!(executable.program.entry().segments()[0].exit,SegmentExit::Complete)
  }
+ /// A reused frame runs the next message under that message's own options
+ /// (inherited quota/deadline), exactly like a freshly constructed frame.
+ pub(crate) fn adopt_options(&mut self,options:&Options){self.options=options.clone();}
  pub(crate) fn reset_reusable(&mut self,state:&[Value],args:&DirectArgs,options:&Options)->Result<(),Error>{
   let machine=self.machine.as_mut().ok_or_else(||Error::Plan("reusable machine missing".into()))?;
   let live=machine.for_jit().reset_single_segment(state,args)?;
   let loading=1+(live as u64)/64;
+  // The reusable frame bypasses ordinary frame construction, so charge the
+  // reload cost to the shared budget here to keep accounting identical.
+  if let Some(shared)=&options.shared{shared.charge(loading)?;}
   let remaining=options.fuel.checked_sub(loading).ok_or(Error::FuelExceeded)?;
   let storage=self.plan.segments()[0].function.kinds.len()*(std::mem::size_of::<Option<Value>>()+std::mem::size_of::<usize>());
   let initial=live.saturating_mul(2).saturating_add(storage);
@@ -766,31 +772,35 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
   })();
   self.budget(result)
  }
+ fn direct_send(&mut self,name:&str,args:&[nested::Reg])->Result<(),Fault>{
+  let result=self.frame.charge(1);
+  self.budget(result)?;
+  self.frame.stats.steps=self.frame.stats.steps.saturating_add(1);
+  let Some(host)=self.send_host else{
+   return Err(Fault::InvalidValue("local Actor driver is not attached".into()));
+  };
+  let (domain,slot,payload)={
+   let machine=self.frame.machine.as_ref().expect("active async segment");
+   let Some(&receiver_reg)=args.first() else{return Err(Fault::InvalidValue("send needs ActorRef".into()));};
+   let Value::Record(receiver)=machine.read_ref(receiver_reg)? else{return Err(Fault::InvalidValue("send needs ActorRef".into()));};
+   let [Value::U64(domain),Value::U64(slot)]=receiver.as_slice() else{return Err(Fault::InvalidValue("invalid send ActorRef".into()));};
+   let payload=match &args[1..]{
+    []=>DirectArgs::Empty,
+    [one]=>DirectArgs::One(machine.read(*one)?),
+    many=>{
+     let mut v=Vec::with_capacity(many.len());
+     for &reg in many{v.push(machine.read(reg)?);}
+     DirectArgs::Many(v)
+    }
+   };
+   (*domain,*slot,payload)
+  };
+  host.send_inline(name,domain,slot,payload,&self.frame.options)?;
+  self.machine().cursor.next_op+=1;
+  Ok(())
+ }
  fn call(&mut self,name:&str,args:&[nested::Reg],dest:Option<nested::Reg>)->Result<(),Fault>{
-  if dest.is_none()&&ucellc_async_mir::owned::is_direct_send(name){
-   let Some(host)=self.send_host else{
-    return Err(Fault::InvalidValue("local Actor driver is not attached".into()));
-   };
-   let (domain,slot,payload)={
-    let machine=self.frame.machine.as_ref().expect("active async segment");
-    let Some(&receiver_reg)=args.first() else{return Err(Fault::InvalidValue("send needs ActorRef".into()));};
-    let Value::Record(receiver)=machine.read_ref(receiver_reg)? else{return Err(Fault::InvalidValue("send needs ActorRef".into()));};
-    let [Value::U64(domain),Value::U64(slot)]=receiver.as_slice() else{return Err(Fault::InvalidValue("invalid send ActorRef".into()));};
-    let payload=match &args[1..]{
-     []=>DirectArgs::Empty,
-     [one]=>DirectArgs::One(machine.read(*one)?),
-     many=>{
-      let mut v=Vec::with_capacity(many.len());
-      for &reg in many{v.push(machine.read(reg)?);}
-      DirectArgs::Many(v)
-     }
-    };
-    (*domain,*slot,payload)
-   };
-   host.send_inline(name,domain,slot,payload,&self.frame.options)?;
-   self.machine().cursor.next_op+=1;
-   return Ok(());
-  }else if dest.is_none()&&is_print(name){
+  if dest.is_none()&&is_print(name){
    let result=self.frame.capture_print(name,args);self.budget(result)?;
    self.machine().cursor.next_op+=1;
   }else if name==nested::STACKTRACE{

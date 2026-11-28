@@ -2,11 +2,24 @@
 //! A task must enforce its own single-consumer scheduling token.
 //! This is not CPU preemption; long native handlers can still block a worker.
 use crossbeam_deque::{Injector,Steal,Stealer,Worker};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize,Ordering};
 use std::sync::{Arc,OnceLock};
 use std::panic::{catch_unwind,AssertUnwindSafe};
 use std::thread::{self,JoinHandle,Thread};
 use std::time::Duration;
+
+thread_local! {
+ // Points to the active worker's local FIFO deque while executing a task on
+ // that worker thread: `(Arc::as_ptr(&shared) as usize, &local as *const Worker<Job>)`.
+ static ACTIVE_WORKER: Cell<Option<(usize, *const Worker<Job>)>> = const { Cell::new(None) };
+}
+struct WorkerGuard;
+impl Drop for WorkerGuard {
+ fn drop(&mut self) {
+  ACTIVE_WORKER.set(None);
+ }
+}
 
 const STOPPED_BIT:usize=1<<(usize::BITS-1);
 const INFLIGHT_MASK:usize=!STOPPED_BIT;
@@ -67,6 +80,19 @@ impl SchedulerHandle{
  }
  /// Admission is not a durability guarantee. Shutdown may drop queued work.
  pub fn enqueue(&self,job:Job)->bool{
+  // Fast path: when called from a worker thread of this exact scheduler,
+  // push directly to the worker's local FIFO deque (zero Injector contention,
+  // warm cache locality). Still wake an idle peer if one is parked.
+  let shared_id=Arc::as_ptr(&self.shared) as usize;
+  let local_ptr=ACTIVE_WORKER.with(|cell|cell.get().and_then(|(id,ptr)|(id==shared_id).then_some(ptr)));
+  if let Some(ptr)=local_ptr{
+   if self.shared.is_stopped(){return false;}
+   // SAFETY: `ptr` is valid for the entire duration of `task.run` on this thread
+   // and `Worker::push` is called exclusively by the owning worker thread.
+   unsafe{(*ptr).push(job);}
+   self.shared.wake_idle();
+   return true;
+  }
   // Reject stopped submissions without incrementing the in-flight counter,
   // so post-shutdown traffic cannot prolong `shutdown()` waiting.
   if self.shared.admission.0.fetch_update(Ordering::AcqRel,Ordering::Acquire,|cur|{
@@ -224,7 +250,10 @@ fn worker_loop(
    if peers.len()>1{balance_slices+=1;}
    // One bad native Runnable must not permanently kill a scheduler
    // worker and strand unrelated Actors in the ready queue.
+   ACTIVE_WORKER.set(Some((Arc::as_ptr(&shared) as usize, &local as *const Worker<Job>)));
+   let _guard=WorkerGuard;
    let outcome=catch_unwind(AssertUnwindSafe(||task.run(budget)));
+   drop(_guard);
    match outcome{
     Ok(true) if !shared.is_stopped()=>{
      local.push(task);
@@ -244,6 +273,7 @@ fn worker_loop(
    }
   }
  }
+ while let Some(job)=local.pop(){dispose_untrusted(job);}
 }
 #[cfg(test)]
 mod tests{

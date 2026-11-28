@@ -36,7 +36,7 @@ struct PreparedGroup{actors:Vec<Arc<ScheduledActor>>,states:Vec<Replacement>,rev
 fn settled(state:&State,online:bool,carry_mailbox:bool)->bool{
  if state.closed||state.stopping||!state.ready{return false;}
  if let Some(slot)=&state.wait{return online&&state.core.parked_control()&&!matches!(slot.source,WaitSource::Io(_));}
- state.effect.is_none()&&state.core.at_handler_boundary()&&(carry_mailbox||state.core.pending()==0)
+ state.direct_receive.is_none()&&state.effect.is_none()&&state.core.at_handler_boundary()&&(carry_mailbox||state.core.pending()==0)
 }
 #[must_use="poll the drain, then commit/release or explicitly abort"]
 pub struct CatalogUpgrade{id:u64,targets:Vec<CatalogUpdate>,migrations:Vec<BTreeMap<u128,Migration>>,deadline:Instant,phase:ReleasePhase,prepared:Vec<PreparedGroup>,members:Vec<(u64,Vec<u64>)>,result:Vec<(u64,u64)>}

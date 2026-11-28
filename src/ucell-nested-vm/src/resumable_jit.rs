@@ -20,6 +20,9 @@ pub(crate) trait Host {
     fn call(&mut self, name: &str, args: &[Reg], dest: Option<Reg>) -> Result<(), Fault> {
         self.machine().begin_call(name, args, dest)
     }
+    fn direct_send(&mut self, _name: &str, _args: &[Reg]) -> Result<(), Fault> {
+        Err(Fault::InvalidValue("local Actor driver is not attached".into()))
+    }
     fn returning(
         &mut self,
         reply: Option<Reg>,
@@ -71,12 +74,17 @@ type Entry = unsafe extern "C" fn(&mut Execution<'_>, u32) -> u32;
 type Action = Box<dyn Fn(&mut Execution<'_>) -> Result<u32, Fault> + Send + Sync>;
 
 struct Site {
+    direct_send: bool,
     reduction: Option<crate::jit_fuel::Reduction>,
     operation: Option<Op>,
     action: Action,
 }
 extern "C" fn invoke(exec: &mut Execution<'_>, site: &Site) -> u32 {
     boundary(exec, |exec| {
+        if site.direct_send {
+            exec.budget = exec.budget.saturating_sub(1);
+            return (site.action)(exec);
+        }
         let spent = exec.host.before(site.operation.as_ref(), site.reduction)?;
         exec.budget = exec.budget.saturating_sub(spent);
         (site.action)(exec)
@@ -109,6 +117,7 @@ fn entry_site(
     use ucellc_mir::vector_liveness::{Phi, PhiEdge, Transfer};
     let Some(Op::Phi { sources, .. }) = block.operations.first() else {
         return Ok(Site {
+            direct_send: false,
             reduction: None,
             operation: None,
             action: Box::new(|exec| {
@@ -154,6 +163,7 @@ fn entry_site(
         edges.push((pred.0, edge));
     }
     Ok(Site {
+        direct_send: false,
         reduction: None,
         operation: None,
         action: Box::new(move |exec| {
@@ -170,6 +180,7 @@ fn entry_site(
 }
 fn runtime_op(op: &Op, primitive: Primitive) -> Site {
     Site {
+        direct_send: false,
         reduction: None,
         operation: Some(op.clone()),
         action: Box::new(move |exec| {
@@ -185,17 +196,30 @@ fn call_site(op: &Op, name: &str, args: &[Reg], dest: Option<Reg>) -> Site {
     let inline = dest.is_none() && ucellc_async_mir::owned::is_direct_send(name);
     let name = name.to_owned();
     let args = args.to_owned();
+    if inline {
+        return Site {
+            direct_send: true,
+            reduction: None,
+            operation: None,
+            action: Box::new(move |exec| {
+                exec.host.direct_send(&name, &args)?;
+                Ok(0)
+            }),
+        };
+    }
     Site {
+        direct_send: false,
         reduction: None,
         operation: Some(op.clone()),
         action: Box::new(move |exec| {
             exec.host.call(&name, &args, dest)?;
-            Ok(if inline { 0 } else { SWITCHED })
+            Ok(SWITCHED)
         }),
     }
 }
 fn return_site(reply: Option<Reg>, captures: Option<Vec<Reg>>) -> Site {
     Site {
+        direct_send: false,
         reduction: None,
         operation: None,
         action: Box::new(move |exec| {
@@ -274,6 +298,7 @@ fn scalar_site(op: &Op, function: &Function) -> Option<(Site, Flow)> {
     });
     Some((
         Site {
+            direct_send: false,
             reduction: None,
             operation: Some(op.clone()),
             action,
@@ -323,6 +348,7 @@ fn exit_site(exit: &Exit, starts: &[(usize, usize)]) -> (Site, Flow) {
     };
     (
         Site {
+            direct_send: false,
             reduction: None,
             operation: None,
             action,
