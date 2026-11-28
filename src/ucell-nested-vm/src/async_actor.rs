@@ -185,6 +185,8 @@ impl HotState{
 }
 pub struct Actor{
  events:Option<(u64,Arc<crate::service_events::Journal>)>,
+ // Direct turns bypass reply channels, not the existing group output report.
+ output_report:Option<crate::local_actor::Handle>,
  plan:Arc<Plan>,image:Arc<CodeImage>,store:ActorStore,capacity:usize,mailbox_quota:Option<Arc<MailboxQuota>>,
  queue:VecDeque<Queued>,queued_bytes:usize,current:Option<Box<Active>>,closed:bool,
  options:Arc<owned_async::Options>,
@@ -216,7 +218,7 @@ impl Actor{
    return Err(invalid("Shell entry replacement requires the same idle stateless Actor"));
   }
   let mut next=Self::new_shared(plan,image,self.capacity,Arc::clone(&self.options))?;
-  next.events=self.events.clone();
+  next.events=self.events.clone();next.output_report=self.output_report.clone();
   next.mailbox_quota=self.mailbox_quota.clone();
   *self=next;Ok(())
  }
@@ -225,7 +227,7 @@ impl Actor{
  }
  pub(crate) fn new_shared(plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,options:Arc<owned_async::Options>)->Result<Self,Fault>{
   let store=ActorStore::new_async_shared(&plan.contract,Arc::clone(&image),Arc::clone(&plan.initial_state))?;
-  Ok(Self{events:None,plan,image,store,capacity,mailbox_quota:(capacity>0).then(||Arc::new(MailboxQuota::new(capacity))),queue:VecDeque::new(),queued_bytes:0,current:None,closed:false,options,last_stats:Default::default(),admission_closed:false,last_failure:None,last_options:None,queued_upgrade:None,hot_state:None,spare_buffers:None,cached_burst:None})
+  Ok(Self{events:None,output_report:None,plan,image,store,capacity,mailbox_quota:(capacity>0).then(||Arc::new(MailboxQuota::new(capacity))),queue:VecDeque::new(),queued_bytes:0,current:None,closed:false,options,last_stats:Default::default(),admission_closed:false,last_failure:None,last_options:None,queued_upgrade:None,hot_state:None,spare_buffers:None,cached_burst:None})
  }
  /// Any Actor state without `Owned<T>` boundary carriers can stay in native
  /// `Value` form inside `hot_state` across a `drive_locked` burst, avoiding
@@ -282,6 +284,12 @@ impl Actor{
   }
  }
  pub(crate) fn track_events(&mut self,id:u64,journal:Arc<crate::service_events::Journal>){self.events=Some((id,journal));}
+ pub(crate) fn track_output(&mut self,report:Option<crate::local_actor::Handle>){self.output_report=report;}
+ #[inline]
+ fn collect_unreported_output(&self,frame:&owned_async::Frame){
+  // The frame already charged output quotas; empty turns need no report lock.
+  if !frame.output().is_empty(){if let Some(report)=&self.output_report{report.collect_output(frame.output());}}
+ }
  fn event_turn(&self,frame:&owned_async::Frame,handler:u32)->Option<crate::service_events::Turn>{
   let(id,journal)=self.events.as_ref()?;if !journal.enabled(){return None;}
   let(version,schema,release)=frame.event_version();
@@ -573,7 +581,8 @@ impl Actor{
   let step=burst.as_mut().unwrap().frame.poll_with_send(budget,send_host);
   match step{
    owned_async::Poll::Complete(reply)=>{
-    self.last_stats=burst.as_ref().unwrap().frame.statistics();
+    let frame=&burst.as_ref().unwrap().frame;
+    self.last_stats=frame.statistics();self.collect_unreported_output(frame);
     let committed=match reply{
      Some(Value::Record(mut values))=>{
       if has_output&&!values.is_empty(){values.remove(0);}
@@ -614,6 +623,7 @@ impl Actor{
     Ok(Poll::Awaiting(ticket))
    }
    owned_async::Poll::Failed(error)=>{
+    self.collect_unreported_output(&burst.as_ref().unwrap().frame);
     *burst=None;
     self.last_failure=Some(fault(&error));
     Ok(Poll::Finished{handler_id,committed:false,has_waiter:false})
@@ -664,6 +674,7 @@ impl Actor{
   self.flush_logs(&mut active);let execution_failed=result.is_err();
   self.last_stats=active.frame.statistics();
   if let Some(report)=&active.report{*crate::lock(report)=CallReport{stats:self.last_stats,output:active.frame.take_output()};}
+  else{self.collect_unreported_output(&active.frame);}
   let handler=active.call.handler_id;
   if active.call.reply.is_discard()&&self.hot_state_eligible(){
    let result=result.and_then(|reply|{
@@ -775,6 +786,7 @@ impl Actor{
   self.flush_logs(&mut active);self.publish_failure(&active,&fault,"retire");
   self.last_stats=active.frame.statistics();
   if let Some(report)=&active.report{*crate::lock(report)=CallReport{stats:self.last_stats,output:active.frame.take_output()};}
+  else{self.collect_unreported_output(&active.frame);}
   self.last_failure=Some(fault.clone());active.frame.cancel();let _=active.call.reply.send(Err(fault));true
  }
   /// Eagerly execute one local `request` inline inside the caller's worker
@@ -860,7 +872,8 @@ impl Actor{
    let step=self.cached_burst.as_mut().unwrap().frame.poll_with_send(budget,None);
    match step{
     owned_async::Poll::Complete(reply)=>{
-     self.last_stats=self.cached_burst.as_ref().unwrap().frame.statistics();
+     let frame=&self.cached_burst.as_ref().unwrap().frame;
+     self.last_stats=frame.statistics();self.collect_unreported_output(frame);
      match reply{
       Some(Value::Record(mut values))=>{
        let ret=if has_output{
@@ -895,6 +908,7 @@ impl Actor{
      Ok(SyncLocalOutcome::Yielded{handler_id,frame:b.frame,revision:rev,reservation})
     }
     owned_async::Poll::Failed(error)=>{
+     self.collect_unreported_output(&self.cached_burst.as_ref().unwrap().frame);
      self.cached_burst=None;
      let f=fault(&error);
      self.last_failure=Some(f.clone());
