@@ -1258,3 +1258,12 @@ main(): Result<bool, String> ->
     assert_eq!(exec.outcome.stats.backend, "cranelift-jit", "Extended Erlang modules must stay on Cranelift JIT");
     assert_eq!(exec.outcome.reply, Some(Value::Ok(Box::new(Value::Bool(true)))), "{:?}", exec.outcome.error);
 }
+
+#[test]
+fn generic_owned_example_preserves_numeric_bool_stdout() {
+    let source = include_str!("../../../examples/generic-owned/main.cer");
+    let execution = run(source);
+    assert_eq!(execution.outcome.error, None);
+    assert_eq!(execution.outcome.reply, Some(Value::U64(10)));
+    assert_eq!(execution.outcome.output, b"owned generics\n1");
+}
