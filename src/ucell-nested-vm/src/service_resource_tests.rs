@@ -71,9 +71,9 @@ fn catalog(version:u32)->Arc<Catalog>{
  let extra=if version>1{"generation:u64=2;"}else{""};
  let suffix=if version>1{"\"v2\""}else{"\"v1\""};
  let source=format!(r#"actor Root{{on Ping()->u64{{return 1;}}}}
- actor Resource{{state{{socket:u64=0;value:Option<Shared<String>>=None;{extra}}}
- on Init(address:String)->Result<bool,String>{{state.socket=std::net::tcp_listen(address)?;cell:Shared<String>=shared_new("kept")?;state.value=Some(cell);return Ok(true);}}
- on Peek()->Result<String,String>{{case clone(state.value) of Some(cell) -> begin retained:Shared<String>=cell;address=std::net::tcp_local_addr(state.socket)?;return Ok(str_concat(str_concat(address,shared_get(retained)?),{suffix})); end; None -> begin return Err("missing shared state"); end end}}
+ actor Resource{{state{{socket:u64=0;table:u64=0;{extra}}}
+ on Init(address:String)->Result<bool,String>{{state.socket=std::net::tcp_listen(address)?;t:u64=std::table::new(8,1024)?;assert(std::table::put(t,<<1>>,<<"kept">>)?) ;state.table=t;return Ok(true);}}
+ on Peek()->Result<String,String>{{case std::table::get(state.table,<<1>>)? of Some(bytes) -> begin assert(len(bytes)==4);address=std::net::tcp_local_addr(state.socket)?;return Ok(str_concat(str_concat(address,"kept"),{suffix})); end; None -> begin return Err("missing table state"); end end}}
  on Hold()->Result<u64,String>{{return std::net::tcp_accept_or_shutdown(state.socket);}}
  }}"#);
  let ast=ucellc_actor::local_actor::prepare(&ucellc_parser::parse(&source).unwrap()).unwrap();
@@ -104,11 +104,11 @@ fn frozen_recovery_upgrade_preserves_live_socket_shared_state_then_restart_uses_
  let until=Instant::now()+Duration::from_secs(2);while ticket.poll_prepare()==ReleasePhase::Draining{assert!(Instant::now()<until);std::thread::sleep(Duration::from_millis(1));}
  assert_eq!(ticket.phase(),ReleasePhase::Prepared);ticket.commit().unwrap();ticket.release().unwrap();assert_eq!(peek(&actor),format!("{address}keptv2"));assert_eq!(service.io_stats().unwrap().sockets,1);
  assert!(service.owner.terminate_child(parent.id(),spec,kind).unwrap());
- wait(&service,||service.owner.child_status(parent.id(),spec,kind).unwrap().is_none()&&service.io_stats().unwrap().sockets==0&&service.shared_stats().collected>=1);
+ wait(&service,||service.owner.child_status(parent.id(),spec,kind).unwrap().is_none()&&service.io_stats().unwrap().sockets==0);
  let mut administrative=service.owner.config.frame.clone();let request_budget=administrative.shared.as_ref().unwrap().fork_service(false);administrative.shared=Some(request_budget.clone());
  let replacement=service.owner.restart_child(parent.id(),spec,kind,administrative).unwrap();service.cancel_request(&request_budget);
  let restarted=ready(&service,parent.id(),spec,kind);assert_eq!(restarted.id(),replacement);assert_ne!(actor.id(),replacement);assert_eq!(lock(&restarted.state).core.code_image().version,2);assert_eq!(peek(&restarted),format!("{address}keptv2"));
- service.owner.unsupervise(parent.id(),spec,kind).unwrap();wait(&service,||service.io_stats().unwrap().sockets==0&&service.shared_stats().collected>=2);
+ service.owner.unsupervise(parent.id(),spec,kind).unwrap();wait(&service,||service.io_stats().unwrap().sockets==0);
  service.shutdown();vm.shutdown();drop(std::net::TcpListener::bind(address).unwrap());
 }
 
@@ -171,11 +171,175 @@ fn grouped_restart(strategy:RestartStrategy){
  wait(&service,||children.iter().enumerate().all(|(index,spec)|service.owner.poll_child_ready(parent.id(),*spec,kind).is_ok_and(|r|r.is_ok_and(|id|id.is_some_and(|id|if index<first{id==originals[index].id()}else{id!=originals[index].id()})))));
  for(index,spec)in children.iter().enumerate(){let actor=ready(&service,parent.id(),*spec,kind);assert_eq!(peek(&actor),format!("{}keptv1",addresses[index]));}
  assert_eq!(service.lifecycle_stats().restarts,(3-first)as u64);assert_eq!(service.io_stats().unwrap().sockets,3);
- wait(&service,||service.shared_stats().collected>=(3-first)as u64);
  for spec in children{service.owner.unsupervise(parent.id(),spec,kind).unwrap();}wait(&service,||service.io_stats().unwrap().sockets==0);
  service.shutdown();vm.shutdown();for address in addresses{drop(std::net::TcpListener::bind(address).unwrap());}
 }
 #[test]fn frozen_recovery_one_for_all_retires_all_sibling_resources_before_startup(){grouped_restart(RestartStrategy::OneForAll);}
 #[test]fn frozen_recovery_rest_for_one_preserves_prefix_and_retires_tail_resources(){grouped_restart(RestartStrategy::RestForOne);}
+
+#[test]
+fn shared_is_rejected_at_compile_and_plan_load_entry_points(){
+ let user_source="actor Bad{on Create()->Result<bool,String>{c:Shared<u64>=shared_new(1)?;return Ok(true);}}";
+ let parsed=ucellc_parser::parse(user_source).unwrap();
+ let compile_err=ucellc_actor::local_actor::prepare(&parsed).err().expect("Shared<T> must be rejected at compile entry");
+ assert!(compile_err.0.contains("Shared<T> is disabled"),"unexpected compile error: {}",compile_err.0);
+
+ let forged_source="actor __ucell_shared_actor_forged{on Ping()->u64{return 1;}}";
+ let forged_program=ucellc_parser::parse(forged_source).unwrap();
+ let load_err=Plan::compile(&forged_program,"__ucell_shared_actor_forged",1).err().expect("forged __ucell_shared_* actor must be rejected at load entry");
+ assert!(format!("{load_err:?}").contains("Shared<T> is disabled"),"unexpected load error: {load_err:?}");
+}
+
+#[test]
+fn leaderboard_table_update_never_acquires_unrelated_player_actor_lock(){
+ let source=r#"
+ actor Leaderboard{
+  state{table:u64=0;}
+  on Init()->Result<u64,String>{
+   t=std::table::new(16,65536)?;
+   assert(std::table::put(t,<<1>>,<<"init">>)?) ;
+   state.table=t;
+   return Ok(t);
+  }
+  on Publish(snapshot:Binary)->Result<bool,String>{
+   return std::table::put(state.table,<<1>>,snapshot);
+  }
+ }
+ actor Player{
+  on ReadBoard(table:u64)->Result<u64,String>{
+   case std::table::get(table,<<1>>)? of
+    Some(bytes) -> begin return Ok(len(bytes)); end;
+    None -> begin return Err("missing snapshot"); end
+   end
+  }
+ }
+ "#;
+ let ast=ucellc_actor::local_actor::prepare(&ucellc_parser::parse(source).unwrap()).unwrap();
+ let image=Arc::new(CodeImage::new(1,[1;32],1,()));
+ let catalog=Arc::new(Catalog::compile(&ast,Arc::clone(&image)).unwrap());
+ let mut vm=Vm::new(2,64).unwrap();
+ let service=Service::attach_local(&vm,Config{max_actors:16,..Default::default()},Arc::clone(&catalog),32,None).unwrap();
+ let board=service.spawn(catalog.plans()["Leaderboard"].clone(),Arc::clone(&image),32).unwrap();
+ let player=service.spawn(catalog.plans()["Player"].clone(),Arc::clone(&image),32).unwrap();
+ let unrelated=service.spawn(catalog.plans()["Player"].clone(),Arc::clone(&image),32).unwrap();
+
+ let init=board.try_call(1,vec![]).unwrap();
+ let wire=init.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+ let shape=catalog.plans()["Leaderboard"].contract().handlers[0].output.clone().unwrap();
+ let Value::Ok(table_val)=ucellc_actor::nested_contract::decode_typed(&shape,&wire).unwrap() else{panic!("init table failed")};
+ let Value::U64(table_id)=*table_val else{panic!("expected table id")};
+
+ // Deliberately hold an unrelated Player Actor's execution lock throughout
+ // repeated leaderboard snapshot updates and active player reads. With
+ // Shared GC removed, neither table updates nor reads touch this lock.
+ let held_unrelated_guard=lock(&unrelated.state);
+ let mut latencies_us=Vec::with_capacity(64);
+ for round in 0..64u64{
+  let snapshot=vec![(round%251) as u8;256];
+  let pub_call=board.try_call(2,vec![Value::Bytes(snapshot.into())]).unwrap();
+  pub_call.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+  let start=Instant::now();
+  let read_call=player.try_call(1,vec![Value::U64(table_id)]).unwrap();
+  let reply=read_call.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+  latencies_us.push(start.elapsed().as_micros() as u64);
+  let rshape=catalog.plans()["Player"].contract().handlers[0].output.clone().unwrap();
+  assert_eq!(ucellc_actor::nested_contract::decode_typed(&rshape,&reply).unwrap(),Value::Ok(Box::new(Value::U64(256))));
+ }
+ drop(held_unrelated_guard);
+ latencies_us.sort_unstable();
+ let p99=latencies_us[(latencies_us.len()*99)/100];
+ assert!(p99<50_000,"player p99 latency unexpectedly high: {p99}us");
+ service.shutdown();vm.shutdown();
+}
+
+#[test]
+fn one_vm_allows_only_one_actor_system_and_preserves_vm_instance_identity(){
+ let mut vm1=Vm::new(1,32).unwrap();
+ let service1=Service::attach(&vm1,Config::default()).unwrap();
+ assert_eq!(service1.domain(),vm1.instance_id());
+ assert!(matches!(Service::attach(&vm1,Config::default()),Err(Error::Runtime(ucell_runtime::RuntimeError::ActorSystemAlreadyAttached))));
+ let mut vm2=Vm::new(1,32).unwrap();
+ let service2=Service::attach(&vm2,Config::default()).unwrap();
+ assert_ne!(service1.domain(),service2.domain());
+ service1.shutdown();service2.shutdown();vm1.shutdown();vm2.shutdown();
+}
+
+#[test]
+fn lock_free_direct_send_never_blocks_on_busy_target_actor_and_delivers_all_messages(){
+ let source="actor Accum{state{total:u64=0;}on Add(v:u64){state.total+=v;}on Read()->u64{return state.total;}}";
+ let ast=ucellc_actor::local_actor::prepare(&ucellc_parser::parse(source).unwrap()).unwrap();
+ let image=Arc::new(CodeImage::new(1,[1;32],1,()));
+ let catalog=Arc::new(Catalog::compile(&ast,Arc::clone(&image)).unwrap());
+ let mut vm=Vm::new(2,128).unwrap();
+ let service=Service::attach_local(&vm,Config{max_actors:1024,..Default::default()},Arc::clone(&catalog),0,None).unwrap();
+ let target=service.spawn(catalog.plans()["Accum"].clone(),Arc::clone(&image),0).unwrap();
+
+ // Hold the target Actor's execution lock while pushing 1,000 fire-and-forget
+ // direct messages. Because MpscInbox::push is wait-free, this never blocks.
+ let held_target_lock=lock(&target.state);
+ for i in 1..=1000u64{
+  target.try_send_direct(1,crate::owned_async::DirectArgs::One(Value::U64(i)),None).unwrap();
+ }
+ drop(held_target_lock);
+
+ let until=Instant::now()+Duration::from_secs(5);
+ while target.pending()>0{
+  assert!(Instant::now()<until,"direct inbox did not drain");
+  std::thread::sleep(Duration::from_millis(2));
+ }
+ let read=target.try_call(2,vec![]).unwrap();
+ let wire=read.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+ let shape=catalog.plans()["Accum"].contract().handlers[1].output.clone().unwrap();
+ assert_eq!(ucellc_actor::nested_contract::decode_typed(&shape,&wire).unwrap(),Value::U64(500_500));
+ service.shutdown();vm.shutdown();
+}
+
+#[test]
+fn spawn_ten_thousand_actors_beyond_old_128_and_4096_caps(){
+ assert!(std::mem::size_of::<ScheduledActor>()<=1024,"expected slim ScheduledActor, got {} bytes",std::mem::size_of::<ScheduledActor>());
+ let source="actor Leaf{state{v:u64=0;}on Set(x:u64){state.v=x;}on Get()->u64{return state.v;}}";
+ let ast=ucellc_actor::local_actor::prepare(&ucellc_parser::parse(source).unwrap()).unwrap();
+ let image=Arc::new(CodeImage::new(1,[1;32],1,()));
+ let catalog=Arc::new(Catalog::compile(&ast,Arc::clone(&image)).unwrap());
+ let mut vm=Vm::new(2,128).unwrap();
+ let service=Service::attach_local(&vm,Config{max_actors:100_000,..Default::default()},Arc::clone(&catalog),0,None).unwrap();
+ let plan=catalog.plans()["Leaf"].clone();
+ let mut last=None;
+ for i in 0..10_000u64{
+  let actor=service.spawn(Arc::clone(&plan),Arc::clone(&image),0).unwrap();
+  if i==9_999{last=Some(actor);}
+ }
+ let last=last.unwrap();
+ last.try_send_direct(1,crate::owned_async::DirectArgs::One(Value::U64(12345)),None).unwrap();
+ let until=Instant::now()+Duration::from_secs(5);
+ while last.pending()>0{assert!(Instant::now()<until);std::thread::sleep(Duration::from_millis(1));}
+ let read=last.try_call(2,vec![]).unwrap();
+ let wire=read.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+ let shape=plan.contract().handlers[1].output.clone().unwrap();
+ assert_eq!(ucellc_actor::nested_contract::decode_typed(&shape,&wire).unwrap(),Value::U64(12345));
+ service.shutdown();vm.shutdown();
+}
+
+#[test]
+fn local_zero_copy_call_passes_binary_value_directly_and_validates_shape(){
+ let source="actor Echo{on Bounce(data:Binary)->Binary{return data;}}";
+ let ast=ucellc_actor::local_actor::prepare(&ucellc_parser::parse(source).unwrap()).unwrap();
+ let image=Arc::new(CodeImage::new(1,[1;32],1,()));
+ let catalog=Arc::new(Catalog::compile(&ast,Arc::clone(&image)).unwrap());
+ let mut vm=Vm::new(1,64).unwrap();
+ let service=Service::attach_local(&vm,Config{max_actors:16,..Default::default()},Arc::clone(&catalog),16,None).unwrap();
+ let echo=service.spawn(catalog.plans()["Echo"].clone(),Arc::clone(&image),16).unwrap();
+
+ // Type mismatch rejected by zero-alloc validate_local_value without wire encoding.
+ let bad=service.owner.admit_local(echo.id(),echo.actor_type,1,vec![Value::U64(7)],Options::default());
+ assert!(bad.is_err(),"expected type mismatch rejection");
+
+ // 64 KiB Binary round-trips directly as `Value::Bytes` without WireValue encode/decode.
+ let payload=(0..65536usize).map(|i|(i%251) as u8).collect::<Vec<u8>>();
+ let call=service.owner.admit_local(echo.id(),echo.actor_type,1,vec![Value::Bytes(payload.clone().into())],Options::default()).unwrap();
+ let reply=call.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+ assert_eq!(reply,Some(Value::Bytes(payload.into())));
+ service.shutdown();vm.shutdown();
+}
 
 

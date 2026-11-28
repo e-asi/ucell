@@ -2,7 +2,7 @@
 //! stateless entry plan. Worker actors and pending replies use the same service.
 use std::sync::{Arc, atomic::Ordering, mpsc::RecvTimeoutError};
 use std::time::{Duration, Instant};
-use ucell_nested_vm::{eval::Error, owned_async, scheduled_actor::{Config, ScheduledActor, Service}, shared_resources::Lease};
+use ucell_nested_vm::{eval::Error, owned_async, scheduled_actor::{Config, ScheduledActor, Service}};
 use ucell_runtime::Vm;
 use ucellc_mir::sum_layout::{Value, ValueShape};
 use crate::{Diagnostic, Options, Outcome, Result, asynchronous::{self, Prepared}};
@@ -11,8 +11,6 @@ pub(super) struct Runtime {
     vm: Vm,
     service: Service,
     entry: Arc<ScheduledActor>,
-    roots: Option<Lease>,
-    reply_roots: Option<Lease>,
 }
 
 fn runtime_error(message: impl Into<String>) -> Vec<Diagnostic> {
@@ -36,7 +34,7 @@ impl Runtime {
             .map_err(|error| runtime_error(format!("{error:?}")))?;
         let entry = service.spawn(Arc::clone(&prepared.plan), Arc::clone(&prepared.image), 1)
             .map_err(|error| runtime_error(format!("{error:?}")))?;
-        Ok(Self { vm, service, entry, roots: None, reply_roots: None })
+        Ok(Self { vm, service, entry })
     }
 
     pub(super) fn install_catalog(&self, prepared: &Prepared, options: &Options, deadline: Instant) -> Result<()> {
@@ -68,7 +66,6 @@ impl Runtime {
         frame.shared = Some(Arc::new(owned_async::SharedBudget::new(options.fuel, options.max_output_bytes)));
         let call = runtime.entry.try_call_with_options(prepared.handler, parameters, frame)
             .map_err(|rejected| runtime_error(format!("{:?}", rejected.fault)))?;
-        runtime.reply_roots = call.retain_shared_reply();
         loop {
             if let Some(error) = control() { call.cancel(); outcome.error = Some(error); break; }
             let interval = Duration::from_millis(10);
@@ -96,10 +93,7 @@ impl Runtime {
         Ok(outcome)
     }
 
-    pub(super) fn publish_bindings<'a>(&mut self, values: impl IntoIterator<Item = (&'a ValueShape, &'a Value)>) {
-        self.roots = self.service.retain_shell_roots(values);
-        self.reply_roots = None;
-    }
+    pub(super) fn publish_bindings<'a>(&mut self, _values: impl IntoIterator<Item = (&'a ValueShape, &'a Value)>) {}
 }
 
 impl Drop for Runtime {

@@ -97,3 +97,149 @@ async fn main()->bool{
  assert_eq!(result.outcome.error,None);assert_eq!(result.outcome.reply,Some(Value::Bool(true)));
  assert!(!root.join("never.txt").exists());std::fs::remove_file(root.join("message.txt")).unwrap();std::fs::remove_dir(root).unwrap();
 }
+
+#[test]
+fn ref_receive_after_timeout_still_receives_late_reply_without_duplicate_delivery(){
+ let source=r#"actor Slow{
+  async on Echo(delay:u64,value:u64)->u64{
+   await std::time::sleep_ms(delay);
+   return value;
+  }
+ }
+ async fn main()->u64{
+  worker=await spawn(Slow);
+  pending=await request(worker,Slow::Echo(80,99));
+  // Short timeout returns None, but does NOT cancel or drop the pending Ref reply.
+  case await receive(pending,Slow::Echo,10) of
+   Ok(response) -> begin case response of Some(_) -> begin assert(false); end; None -> begin end end end;
+   Err(_) -> begin assert(false); end
+  end
+  // Same Ref receives the late reply once it arrives.
+  got:u64=0;
+  case await receive(pending,Slow::Echo,2000) of
+   Ok(response) -> begin case response of Some(v) -> begin got=v; end; None -> begin assert(false); end end end;
+   Err(_) -> begin assert(false); end
+  end
+  // Consumed reply is never delivered a second time.
+  case await receive(pending,Slow::Echo,0) of
+   Ok(response) -> begin case response of Some(_) -> begin assert(false); end; None -> begin end end end;
+   Err(_) -> begin assert(false); end
+  end
+  await stop(worker,Slow);
+  return got;
+ }"#;
+ let result=evaluate(source,Mode::Program,Options::default()).unwrap();
+ assert_eq!(result.outcome.error,None,"{:?}",result.outcome);
+ assert_eq!(result.outcome.reply,Some(Value::U64(99)));
+}
+
+#[test]
+fn ref_cancel_request_prevents_mailbox_accumulation_and_reclaims_capacity(){
+ let source=r#"actor Worker{
+  on Fast(v:u64)->u64{return v+1;}
+  async on Slow(v:u64)->u64{await std::time::sleep_ms(200);return v;}
+ }
+ async fn main()->u64{
+  w=await spawn(Worker);
+  // Mailbox capacity is 4; loop 24 times cancelling both in-flight and arrived replies.
+  i:u64=0;
+  while i<24 {
+   p1=await request(w,Worker::Slow(i));
+   assert(await cancel_request(p1));
+   assert(not await cancel_request(p1));
+   p2=await request(w,Worker::Fast(i));
+   await std::time::sleep_ms(5);
+   assert(await cancel_request(p2));
+   assert(not await cancel_request(p2));
+   i+=1;
+  }
+  final_ref=await request(w,Worker::Fast(41));
+  got:u64=0;
+  case await receive(final_ref,Worker::Fast,1000) of
+   Ok(response) -> begin case response of Some(v) -> begin got=v; end; None -> begin assert(false); end end end;
+   Err(_) -> begin assert(false); end
+  end
+  await stop(w,Worker);
+  return got;
+ }"#;
+ let runtime=Runtime{mailbox_capacity:4,..Default::default()};
+ let result=evaluate_with_runtime(source,Mode::Program,Options::default(),runtime).unwrap();
+ assert_eq!(result.outcome.error,None,"{:?}",result.outcome);
+ assert_eq!(result.outcome.reply,Some(Value::U64(42)));
+}
+
+#[test]
+fn ref_receiver_exit_reclaims_unconsumed_reply_capacity(){
+ let source=r#"actor Echo{on Ping(v:u64)->u64{return v;}}
+ actor Leaker{
+  async on Fill(echo:ActorRef<Echo>)->bool{
+   i:u64=0;
+   while i<8 {
+    _unused=await request(echo,Echo::Ping(i));
+    i+=1;
+   }
+   await std::time::sleep_ms(20);
+   return true;
+  }
+ }
+ async fn main()->u64{
+  echo=await spawn(Echo);
+  round:u64=0;
+  while round<6 {
+   leaker=await spawn(Leaker);
+   done=await request(leaker,Leaker::Fill(echo));
+   case await receive(done,Leaker::Fill,2000) of
+    Ok(response) -> begin case response of Some(ok) -> begin assert(ok); end; None -> begin assert(false); end end end;
+    Err(_) -> begin assert(false); end
+   end
+   await stop(leaker,Leaker);
+   round+=1;
+  }
+  check=await request(echo,Echo::Ping(77));
+  got:u64=0;
+  case await receive(check,Echo::Ping,1000) of
+   Ok(response) -> begin case response of Some(v) -> begin got=v; end; None -> begin assert(false); end end end;
+   Err(_) -> begin assert(false); end
+  end
+  await stop(echo,Echo);
+  return got;
+ }"#;
+ let runtime=Runtime{mailbox_capacity:16,..Default::default()};
+ let result=evaluate_with_runtime(source,Mode::Program,Options::default(),runtime).unwrap();
+ assert_eq!(result.outcome.error,None,"{:?}",result.outcome);
+ assert_eq!(result.outcome.reply,Some(Value::U64(77)));
+}
+
+#[test]
+fn ref_high_concurrency_small_requests_exceed_old_8_request_limit(){
+ let source=r#"actor Echo{
+  on Add(v:u64)->u64{return v+10;}
+ }
+ async fn main()->u64{
+  echo=await spawn(Echo);
+  refs:Vec<Ref>=vec_new();
+  // Previously 1 MiB pessimistic reservation capped the entire VM at 8 in-flight requests.
+  i:u64=0;
+  while i<48 {
+   r=await request(echo,Echo::Add(i));
+   vec_push(refs,r);
+   i+=1;
+  }
+  total:u64=0;
+  j:u64=0;
+  while j<48 {
+   case await receive(refs[j],Echo::Add,2000) of
+    Ok(response) -> begin case response of Some(v) -> begin total+=v; end; None -> begin assert(false); end end end;
+    Err(_) -> begin assert(false); end
+   end
+   j+=1;
+  }
+  await stop(echo,Echo);
+  return total;
+ }"#;
+ let runtime=Runtime{mailbox_capacity:64,..Default::default()};
+ let result=evaluate_with_runtime(source,Mode::Program,Options::default(),runtime).unwrap();
+ assert_eq!(result.outcome.error,None,"{:?}",result.outcome);
+ // sum_{i=0..48} (i + 10) = 48*47/2 + 480 = 1128 + 480 = 1608
+ assert_eq!(result.outcome.reply,Some(Value::U64(1608)));
+}

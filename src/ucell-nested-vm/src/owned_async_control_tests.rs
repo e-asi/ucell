@@ -10,7 +10,7 @@ fn frame(source:&str,parameters:&[Value],options:Options)->Frame{
 #[test]
 fn async_binary_readers_fit_a_small_budget_after_await() {
     let options = Options { fuel: 4096, max_memory_bytes: 64 * 1024, ..Options::default() };
-    let data = Value::Bytes(vec![65; 4096]);
+    let data = Value::Bytes(vec![65; 4096].into());
     for check in [
         "std::binary::read_i64(data, 0, 8, false) == 65",
         "std::binary::read_f64(data, 0, 32, false) > 0.0",
@@ -308,7 +308,7 @@ fn cooperative_word_loops_match_single_step_costs_and_precise_faults(){
     f.stats.backend="cranelift-jit";
     let body=f.machine.as_mut().unwrap().take_jit_body().unwrap().1;
     loop{
-     let mut host=FrameHost{frame:&mut f,error:None};let mut one=1;
+     let mut host=FrameHost{frame:&mut f,error:None,send_host:None};let mut one=1;
      match body.run(&mut host,&mut one){
       Ok(crate::resumable_jit::Stop::Complete(done))=>break f.complete_segment(done.reply).unwrap(),
       Ok(crate::resumable_jit::Stop::Yielded|crate::resumable_jit::Stop::Switched)=>{},
@@ -369,7 +369,7 @@ fn check_scalar_yields(source: &str, n: u64, cases: &[(u64,u64)], slices: &[u32]
                 let actual = fast.poll(slice);
                 let mut expected = Poll::Yielded;
                 for _ in 0..slice {
-                    let mut host = FrameHost { frame: &mut reference, error: None };
+                    let mut host = FrameHost { frame: &mut reference, error: None, send_host: None };
                     match body.run(&mut host, &mut 1) {
                         Ok(crate::resumable_jit::Stop::Yielded) => (),
                         Ok(crate::resumable_jit::Stop::Complete(done)) => {
@@ -430,7 +430,7 @@ fn partial_scalar_phi_edges_preserve_signed_and_boolean_registers_at_yield() {
             let result = actual.poll(slice);
             let mut expected = Poll::Yielded;
             for _ in 0..slice {
-                let mut host = FrameHost { frame: &mut reference, error: None };
+                let mut host = FrameHost { frame: &mut reference, error: None, send_host: None };
                 match body.run(&mut host, &mut 1).unwrap() {
                     crate::resumable_jit::Stop::Yielded => (),
                     crate::resumable_jit::Stop::Complete(done) => {
@@ -511,7 +511,7 @@ fn mixed_frame_word_loop_preserves_live_text_and_large_register_sets() {
         let result = if slice == 0 {
             frame.stats.backend = "cranelift-jit";
             loop {
-                let mut host = FrameHost {frame: &mut frame, error: None};
+                let mut host = FrameHost {frame: &mut frame, error: None, send_host: None};
                 match body.run(&mut host, &mut 1).unwrap() {
                     crate::resumable_jit::Stop::Complete(done) => break frame.complete_segment(done.reply).unwrap(),
                     crate::resumable_jit::Stop::Yielded => (),
@@ -779,7 +779,7 @@ fn scalar_kernel_extended_types_and_readonly_views_match_across_slices() {
     }";
     let payload: Vec<u8> = (0u8..=200).collect();
     let expected_bin = payload.iter().fold(0u64, |acc, &b| (acc * 31 + u64::from(b)) % 65521);
-    let bin_out = run_slices(bin_src, &[Value::Bytes(payload)], true);
+    let bin_out = run_slices(bin_src, &[Value::Bytes(payload.into())], true);
     assert_eq!(bin_out, Value::U64(expected_bin));
 
     // 4. Read-only Array & Vec Len + Index loops.
@@ -835,7 +835,7 @@ fn scalar_kernel_extended_types_and_readonly_views_match_across_slices() {
         while i<10 { acc = acc + data[i]; i = i + 1; }
         return acc;
     }";
-    let mut f_oob = frame(oob_src, &[Value::Bytes(vec![1, 2, 3])], Options::default());
+    let mut f_oob = frame(oob_src, &[Value::Bytes(vec![1, 2, 3].into())], Options::default());
     let outcome = loop {
         match f_oob.poll(4096) {
             Poll::Yielded => (),
@@ -856,7 +856,7 @@ fn readonly_container_loops_enter_scalar_kernel_and_skip_redundant_vec_scans() {
         let reply = if slice == 0 {
             let body = f.machine.as_mut().unwrap().take_jit_body().unwrap().1;
             loop {
-                let mut host = FrameHost { frame: &mut f, error: None };
+                let mut host = FrameHost { frame: &mut f, error: None, send_host: None };
                 match body.run(&mut host, &mut 1).unwrap() {
                     crate::resumable_jit::Stop::Complete(done) => {
                         break match f.complete_segment(done.reply).unwrap() {
@@ -1568,7 +1568,7 @@ fn aggregate_leaf_reads_unprojected_records_and_replays_wrong_variant() {
 fn result_phi_charges_the_selected_input_independently_of_frame_size() {
     for (ty, value, arm) in [
         ("u64", Value::U64(7), "v"),
-        ("Binary", Value::Bytes(vec![7; 256]), "len(v)"),
+        ("Binary", Value::Bytes(vec![7; 256].into()), "len(v)"),
     ] {
         let src = format!("async fn entry(pad:Binary,a:Result<{ty},{ty}>,b:Result<{ty},{ty}>,left:bool,n:u64)->u64{{
             i:u64=0; total:u64=0; while i<n {{
@@ -1580,7 +1580,7 @@ fn result_phi_charges_the_selected_input_independently_of_frame_size() {
         let exe = Executable::prepare(Arc::new(program)).unwrap();
         let image = Arc::new(CodeImage::new(1, [0;32], 1, ()));
         let run = |pad, n, left| {
-            let args = [Value::Bytes(vec![0;pad]), Value::Ok(Box::new(value.clone())),
+            let args = [Value::Bytes(vec![0;pad].into()), Value::Ok(Box::new(value.clone())),
                 Value::Err(Box::new(value.clone())), Value::Bool(left), Value::U64(n)];
             let build = || Frame::with_executable(image.clone(), exe.clone(), &args, Options::default()).unwrap();
             let fast = build();
@@ -1629,7 +1629,7 @@ fn vector_push_cost_matches_owned_storage_after_moves_and_copies() {
     let row = || {
         let mut bytes = Vec::with_capacity(128);
         bytes.push(9);
-        Value::Record(vec![Value::Bytes(bytes)])
+        Value::Record(vec![Value::Bytes(bytes.into())])
     };
     let f = Arc::new(f);
     let signatures = [(f.name.clone(), f.signature.clone())].into_iter().collect();

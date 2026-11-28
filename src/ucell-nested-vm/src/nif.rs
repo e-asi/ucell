@@ -220,7 +220,7 @@ fn decode_result(module: &str, name: &str, status: i32, out: NifValue,
             let mut result = Vec::new();
             result.try_reserve_exact(length).map_err(|_| Fault::MemoryExceeded)?;
             result.extend_from_slice(bytes);
-            return Ok(Some(Value::Bytes(result)));
+            return Ok(Some(Value::Bytes(result.into())));
         }
     }
     if status != 0 {
@@ -311,7 +311,7 @@ mod tests {
         assert_eq!(result(TAG_ERROR,1,&[0xff],3),Err(crate::Fault::InvalidPlan("�".into())));
         assert_eq!(result(TAG_STRING,0,b"abc",3),Ok(Some(Value::Text("abc".into()))));
         assert!(matches!(result(TAG_BINARY,2,b"x",1),Err(crate::Fault::InvalidPlan(_))));
-        assert_eq!(result(TAG_BINARY,0,b"",0),Ok(Some(Value::Bytes(Vec::new()))));
+        assert_eq!(result(TAG_BINARY,0,b"",0),Ok(Some(Value::Bytes(Vec::new().into()))));
         assert_eq!(RELEASED.load(Ordering::Relaxed),8);
     }
 }

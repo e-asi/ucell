@@ -15,28 +15,69 @@ use crate::native::NativeEntrypoint;
 /// owner sends Cancelled instead of silently disconnecting the receiver.
 /// No mailbox/scheduler lock is held during destruction.
 #[derive(Debug)]
+enum ReplyChannel{
+    Wire(mpsc::Sender<Result<WireValue,Fault>>),
+    Local(mpsc::Sender<Result<Option<Value>,Fault>>),
+    Discard,
+}
+#[derive(Debug)]
 pub struct VmActorReply{
-    sender:mpsc::Sender<Result<WireValue,Fault>>,
+    sender:ReplyChannel,
     completed:std::cell::Cell<bool>,
 }
 impl From<mpsc::Sender<Result<WireValue,Fault>>> for VmActorReply{
     fn from(sender:mpsc::Sender<Result<WireValue,Fault>>)->Self{
-        Self{sender,completed:std::cell::Cell::new(false)}
+        Self{sender:ReplyChannel::Wire(sender),completed:std::cell::Cell::new(false)}
     }
 }
 impl VmActorReply{
+    pub(crate) fn discard()->Self{
+        Self{sender:ReplyChannel::Discard,completed:std::cell::Cell::new(true)}
+    }
+    pub(crate) fn local(sender:mpsc::Sender<Result<Option<Value>,Fault>>)->Self{
+        Self{sender:ReplyChannel::Local(sender),completed:std::cell::Cell::new(false)}
+    }
+    pub(crate) fn is_local(&self)->bool{
+        matches!(self.sender,ReplyChannel::Local(_))
+    }
+    pub(crate) fn is_discard(&self)->bool{
+        matches!(self.sender,ReplyChannel::Discard)
+    }
+    pub(crate) fn send_local(&self,value:Result<Option<Value>,Fault>){
+        if self.completed.replace(true){return;}
+        if let ReplyChannel::Local(sender)=&self.sender{let _=sender.send(value);}
+    }
+    pub(crate) fn send_error(&self,fault:Fault){
+        if self.completed.replace(true){return;}
+        match &self.sender{
+            ReplyChannel::Wire(sender)=>{let _=sender.send(Err(fault));},
+            ReplyChannel::Local(sender)=>{let _=sender.send(Err(fault));},
+            ReplyChannel::Discard=>{},
+        }
+    }
     pub fn send(&self,value:Result<WireValue,Fault>)
       ->Result<(),mpsc::SendError<Result<WireValue,Fault>>>{
         if self.completed.replace(true){
             return Err(mpsc::SendError(value));
         }
-        self.sender.send(value)
+        match &self.sender{
+            ReplyChannel::Wire(sender)=>sender.send(value),
+            ReplyChannel::Local(sender)=>{
+                if let Err(fault)=value{let _=sender.send(Err(fault));}
+                Ok(())
+            },
+            ReplyChannel::Discard=>Ok(()),
+        }
     }
 }
 impl Drop for VmActorReply{
     fn drop(&mut self){
         if !self.completed.replace(true){
-            let _=self.sender.send(Err(Fault::Cancelled));
+            match &self.sender{
+                ReplyChannel::Wire(sender)=>{let _=sender.send(Err(Fault::Cancelled));},
+                ReplyChannel::Local(sender)=>{let _=sender.send(Err(Fault::Cancelled));},
+                ReplyChannel::Discard=>{},
+            }
         }
     }
 }
@@ -57,6 +98,17 @@ impl VmActorCall{
         reply:mpsc::Sender<Result<WireValue,Fault>>,
     )->Self{
         Self{handler_id,arguments,reply:reply.into()}
+    }
+    /// Local Actor-to-Actor call delivering `Option<Value>` directly without wire round-trip.
+    pub(crate) fn local(
+        handler_id:u32,arguments:Vec<Value>,
+        reply:mpsc::Sender<Result<Option<Value>,Fault>>,
+    )->Self{
+        Self{handler_id,arguments,reply:VmActorReply::local(reply)}
+    }
+    /// Fire-and-forget local send without allocating a reply channel.
+    pub(crate) fn fire_and_forget(handler_id:u32,arguments:Vec<Value>)->Self{
+        Self{handler_id,arguments,reply:VmActorReply::discard()}
     }
 }
 #[derive(Debug,Clone,PartialEq,Eq)]

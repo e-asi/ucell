@@ -1965,7 +1965,7 @@ mod vector_tests{
   for len in [4096,8192,16384,32768]{
    let mut bytes=vec![0;len];
    bytes[len-1]=42;
-   let args=[Value::Bytes(bytes),Value::I64((len-1) as i64)];
+   let args=[Value::Bytes(bytes.into()),Value::I64((len-1) as i64)];
    let run=|args:&[Value],options|program.run_with_engine("read",args,options,Engine::Mir);
    let success=run(&args,Options::default());
    assert_eq!(success.error,None);
@@ -2009,11 +2009,11 @@ mod vector_tests{
   assert!(function.function.blocks.iter().enumerate().any(|(block,body)|
    body.operations.iter().enumerate().any(|(op,value)|
     matches!(value,Op::BinaryPush{..})&&plan.moves_update_source(block,op))));
-  let mut args=[Value::Bytes(vec![1,2,3,4,5,6,7,8]),Value::I64(255)];
+  let mut args=[Value::Bytes(vec![1,2,3,4,5,6,7,8].into()),Value::I64(255)];
   let run=|args:&[Value],options|program.run_with_engine("append",args,options,Engine::Mir);
   let success=run(&args,Options::default());
   assert_eq!(success.error,None);
-  assert_eq!(success.reply,Some(Value::Bytes(vec![1,2,3,4,5,6,7,8,255])));
+  assert_eq!(success.reply,Some(Value::Bytes(vec![1,2,3,4,5,6,7,8,255].into())));
   let exact=Options{fuel:success.stats.fuel_used,max_memory_bytes:success.stats.peak_memory_bytes,..Options::default()};
   assert_eq!(run(&args,exact.clone()),success);
   let low_fuel=run(&args,Options{fuel:exact.fuel-1,..exact.clone()});
@@ -2027,7 +2027,7 @@ mod vector_tests{
    assert_eq!(invalid.error,Some(Error::InvalidValue(diagnostic.into())));
    assert_eq!(invalid.output,b"before");
   }
-  args[0]=Value::Bytes(vec![0;ucellc_mir::sum_layout::MAX_HEAP_BYTES]);
+  args[0]=Value::Bytes(vec![0;ucellc_mir::sum_layout::MAX_HEAP_BYTES].into());
   args[1]=Value::I64(0);
   let options=Options{fuel:200_000_000,max_memory_bytes:256*1024*1024,..Options::default()};
   let overflow=run(&args,options);
@@ -2060,14 +2060,14 @@ mod vector_tests{
    assert_eq!(left==right,alias,"{name}");
    assert_eq!(plan.moves_update_source(block,op),moved,"{name}");
   }
-  let args=[Value::Bytes(vec![1,2,3]),Value::Bytes(vec![4,5])];
+  let args=[Value::Bytes(vec![1,2,3].into()),Value::Bytes(vec![4,5].into())];
   let success=run("join",&args,Options::default());
   assert_eq!(success.error,None);
-  assert_eq!(success.reply,Some(Value::Bytes(vec![1,2,3,4,5])));
+  assert_eq!(success.reply,Some(Value::Bytes(vec![1,2,3,4,5].into())));
   assert_eq!(success.output,b"before");
   let alias=run("alias",&args[..1],Options::default());
   assert_eq!(alias.error,None);
-  assert_eq!(alias.reply,Some(Value::Bytes(vec![1,2,3,1,2,3])));
+  assert_eq!(alias.reply,Some(Value::Bytes(vec![1,2,3,1,2,3].into())));
   let reuse=run("reuse",&args,Options::default());
   assert_eq!(reuse.error,None);
   assert_eq!(reuse.reply,Some(Value::U64(10)));
@@ -2080,7 +2080,7 @@ mod vector_tests{
   assert_eq!(low_memory.error,Some(Error::MemoryExceeded));
 
   let half=ucellc_mir::sum_layout::MAX_HEAP_BYTES/2;
-  let oversized=[Value::Bytes(vec![0;half]),Value::Bytes(vec![0;half+1])];
+  let oversized=[Value::Bytes(vec![0;half].into()),Value::Bytes(vec![0;half+1].into())];
   let options=Options{fuel:200_000_000,max_memory_bytes:256*1024*1024,..Options::default()};
   let overflow=run("join",&oversized,options);
   assert_eq!(overflow.error,Some(Error::InvalidValue("Binary concatenation exceeds its allocation quota".into())));

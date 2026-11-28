@@ -707,7 +707,7 @@ fn binary_patterns_guard_bounds_and_bind_prefixes_and_tails() {
             "{source}: {:?}", result.outcome);
     }
     let binding = shell.submit("<<first, rest/binary>> = <<42, 0, 255>>; {first, clone(rest)}").unwrap();
-    assert_eq!(binding.outcome.reply, Some(Value::Record(vec![Value::U64(42), Value::Bytes(vec![0, 255])])));
+    assert_eq!(binding.outcome.reply, Some(Value::Record(vec![Value::U64(42), Value::Bytes(vec![0, 255].into())])));
     for source in [
         "<<pending, first, _/binary>> = <<1>>",
         "<<first, 255, pending/binary>> = <<0, 2>>",

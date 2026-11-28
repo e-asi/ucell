@@ -138,7 +138,7 @@ fn freeze_handle(handle: u64, depth: usize) -> Result<V, String> {
     out.extend_from_slice(name.as_bytes());
     u32_bytes(&mut out, inner.len())?;
     out.extend_from_slice(&inner);
-    Ok(V::Bytes(out))
+    Ok(V::Bytes(out.into()))
 }
 
 fn thaw_container(bytes: &[u8], depth: usize) -> Result<V, String> {
@@ -392,11 +392,11 @@ mod tests {
         assert_eq!(&container[..4], MAGIC);
 
         for damaged in [b"XXXX".to_vec(), {
-            let mut broken = container.clone();
+            let mut broken = container.to_vec();
             broken[12] ^= 0xff; // corrupt the embedded shape name
             broken
         }] {
-            let tampered = V::Ok(Box::new(V::Bytes(damaged)));
+            let tampered = V::Ok(Box::new(V::Bytes(damaged.into())));
             let bytes = value_wire::encode_described(&wire_shape, &descriptor, &tampered).unwrap();
             assert!(value_wire::decode(&shape, &bytes).is_err(), "tampered container was accepted");
         }

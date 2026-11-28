@@ -29,5 +29,5 @@ fn cer_service_existing_file_and_exchange_effects_share_the_socket_driver(){
  async on Exchange(address:String)->Result<Binary,String>{return await std::net::tcp_exchange(address,<<112,105,110,103>>,64);}}"#;
  let mut session=resident::Plan::compile(source,"Io",config).unwrap().start().unwrap();assert_eq!(value(&mut session,"Save()"),Value::Ok(Box::new(Value::Text("kept".into()))));
  let listener=TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();let peer=std::thread::spawn(move||{let(mut socket,_)=listener.accept().unwrap();socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();let mut bytes=vec![];socket.read_to_end(&mut bytes).unwrap();assert_eq!(bytes,b"ping");socket.write_all(b"pong").unwrap();});
- assert_eq!(value(&mut session,&format!("Exchange(\"{address}\")")),Value::Ok(Box::new(Value::Bytes(b"pong".to_vec()))));peer.join().unwrap();session.shutdown();std::fs::remove_file(root.join("message.txt")).unwrap();std::fs::remove_dir(root).unwrap();
+ assert_eq!(value(&mut session,&format!("Exchange(\"{address}\")")),Value::Ok(Box::new(Value::Bytes(b"pong".to_vec().into()))));peer.join().unwrap();session.shutdown();std::fs::remove_file(root.join("message.txt")).unwrap();std::fs::remove_dir(root).unwrap();
 }

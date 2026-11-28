@@ -137,7 +137,7 @@ pub(super) extern "C" fn jit_codec(ctx: *mut JitContext, id: u32, handle: u64) -
             if !super::map::check_mem(ctx, bytes.capacity()) {
                 return FAULT_MEMORY as u8;
             }
-            let Some(id) = super::binary::push_buffer(ctx, bytes) else {
+            let Some(id) = super::binary::push_buffer(ctx, bytes.into_vec()) else {
                 return FAULT_MEMORY as u8;
             };
             id

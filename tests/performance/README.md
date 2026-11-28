@@ -13,6 +13,9 @@
 | 两份构建交替 A/B | `pwsh -File tests/performance/actor-handoff-ab.ps1 -BeforeExecutable OLD -AfterExecutable NEW` |
 | 同一 Handler 的普通 JIT、可恢复 JIT、256 步 Actor、Tokio 和 Erlang | [测试说明、重跑命令和逐请求原始数据](handler-jit/README.md) |
 | Actor 等待策略对照 | `pwsh -File tests/performance/actor-wait-comparison.ps1 -OutputDirectory target/actor-wait` |
+| 10 万 Actor 多载荷并发调度与内存统计（含 Erlang 对照） | `cargo run --release --locked -p ucell-eval --example actor_scale_bench -- --workers 4 --actors 100000` |
+| P0/P2：内部 `send` 洪峰、100 万 Actor 密度、5,000 深度精确 `Ref` 与 200 持表者崩溃风暴（含 Erlang 对照） | `cargo run --release --locked -p ucell-eval --example p0_p2_bench -- --workers 4 --million 1000000` |
+| P1：满载重计算公平抢占 P99 与 64 KiB / 256 KiB 大载荷跨 Actor 移交（含 Erlang 对照） | `cargo run --release --locked -p ucell-eval --example p1_bench -- --workers 4` |
 
 跑分程序位于 [ucell-eval 的 Actor 基准](../../src/ucell-eval/examples/actor_bench.rs)、[ucell-distributed 的网络基准](../../src/ucell-distributed/examples/)和 [Erlang 对照源码](erlang/)。脚本支持调整预热、测量时长和重复次数。比较时保持这些设置和工作负载一致，并保留脚本输出的版本、协议配置和原始数据。[历史对照结果](../../docs/工程记录/Rust-Erlang-ucell性能对照-2026-11-13.md)
 
@@ -119,3 +122,56 @@ pwsh -File tests/performance/collection-comparison-windows.ps1 `
     -BeforeExecutable target/previous/ucell-bench.exe `
     -BeforeNativeExecutable target/previous/ucell-native-bench.exe
 ```
+
+## 百万 Actor 并发调度与 Erlang OTP 对照（P0 / P1 / P2）
+
+用于验证单 VM 一套 Actor 系统、无全局 STW `Shared GC`、无锁 MPSC 直投邮箱、内联同步 `send` 与写时复制 `SharedBytes`（Refc Binary）在高并发与百万 Actor 密度下的真实表现，并与 Erlang OTP（同为 4 调度器线程 `+S 4:4`）进行同口径对照。
+
+源码位置：
+- UCell VM 压测程序：[actor_scale_bench.rs](../../src/ucell-eval/examples/actor_scale_bench.rs) · [p0_p2_bench.rs](../../src/ucell-eval/examples/p0_p2_bench.rs) · [p1_bench.rs](../../src/ucell-eval/examples/p1_bench.rs)
+- Erlang OTP 对照程序：[scale_compare.erl](erlang/scale_compare.erl) · [p0_p2_compare.erl](erlang/p0_p2_compare.erl) · [p1_compare.erl](erlang/p1_compare.erl)
+
+### 复现命令（PowerShell）
+
+```powershell
+# 1. P0 + P2：内部 send 洪峰、100 万 Actor 创建/RSS/随机唤醒、5,000 深度精确 Ref、200 持表者崩溃风暴
+cargo run --release --locked -p ucell-eval --example p0_p2_bench -- --workers 4 --million 1000000
+
+# 2. P1：4 线程满载重计算下短 Actor 公平抢占 P99，以及 64 KiB / 256 KiB 大载荷跨 Actor 移交
+cargo run --release --locked -p ucell-eval --example p1_bench -- --workers 4
+
+# 3. 10 万 Actor 多载荷（标量 / Struct / Binary / Map）并发调度与内存统计
+cargo run --release --locked -p ucell-eval --example actor_scale_bench -- --workers 4 --actors 100000
+
+# 4. Erlang OTP 同口径对照（需已安装 erlc 与 erl，输出至 target/erl-bench）
+New-Item -ItemType Directory -Force target/erl-bench | Out-Null
+erlc -o target/erl-bench tests/performance/erlang/p0_p2_compare.erl tests/performance/erlang/p1_compare.erl tests/performance/erlang/scale_compare.erl
+erl -noshell +S 4:4 +P 2000000 -pa target/erl-bench -eval "p0_p2_compare:main(), init:stop()."
+erl -noshell +S 4:4 -pa target/erl-bench -eval "p1_compare:main(), init:stop()."
+erl -noshell +S 4:4 -pa target/erl-bench -eval "scale_compare:main(), init:stop()."
+```
+
+### 覆盖场景说明
+
+| 编号 | 场景 | 关注指标 |
+| --- | --- | --- |
+| `P0-1` | `p0_internal_send_burst` | 8 对 Actor 在 4 工作线程下执行 160,000 条纯内部 `send(target, Sink::Push(1))` 的总吞吐与发送端耗时 |
+| `P0-2` | `p0_million_actors` | 单 VM 连续创建 1,000,000 个真实 Actor 的总耗时、RSS 增量（每 Actor 字节数）及随机唤醒 10,000 个耗时 |
+| `P0-3` | `p0_deep_ref_selective` | 5,000 条无关消息积压下按精确 `Ref` 选择性接收 2,000 次的吞吐与 P50/P95/P99 |
+| `P1-1` | `p1_preemption_p99` | 8 个重计算 Actor（8,192 步 LCG 循环）打满 4 线程时，独立短 Actor 的 P50/P95/P99 与长请求吞吐 |
+| `P1-2` | `p1_large_payload_64k` / `256k` | 4 对 Actor 高频跨边界移交 64 KiB（4,000 次）与 256 KiB（2,000 次）`Binary` 的吞吐、有效带宽与 RSS 增量 |
+| `P2-1` | `p2_table_crash_storm` | 200 个持表 Actor 并发创建/写表/崩溃回收风暴期间，独立玩家 Actor 的 P50/P95/P99 |
+
+### 实测基线参考（Windows x86_64，4 工作线程，以 UCell VM = `1.00x` 为基准）
+
+| 场景 | UCell VM (`1.00x`) | Erlang OTP | Erlang 相对 VM 消耗倍数 |
+| --- | ---: | ---: | ---: |
+| `P0-1` 内部 16 万条 `send` 洪峰 | **2,787,223 msgs/s** (57.4 ms，发送端 23.1 ms) | 23,674,242 msgs/s (6.76 ms) | **0.12x** |
+| `P0-2` 100 万 Actor 创建耗时 | **846.8 ms** (118.1 万/s) | 1,068.9 ms (93.6 万/s) | **1.26x**（UCell 更快） |
+| `P0-2` 100 万 Actor 内存增量 | **944.7 MiB** (990.6 B/个，结构 800 B) | 2,542.7 MiB (2,666 B/个) | **2.69x**（UCell 省 62.8%） |
+| `P0-2` 100 万池随机唤醒 1 万个 | **6.90 ms** | 8.50 ms | **1.23x**（UCell 更快） |
+| `P0-3` 5,000 深度邮箱精确 `Ref` | **4,133,085 ops/s** (P99 0.20 µs) | 2,790,179 ops/s | **1.48x**（UCell 更快） |
+| `P1-1` 满载重计算下短 Actor P99 | **26.1 µs** (P50 8.9 / P95 18.9 µs) | 204.8 µs *(注：Windows 时钟量化)* | **7.85x**（UCell 尾延迟极稳） |
+| `P1-2` 64 KiB 大载荷跨 Actor | **56,670 ops/s** (**3,542 MiB/s**，RSS +244 KiB) | 4,882,812 ops/s | **0.012x** |
+| `P1-2` 256 KiB 大载荷跨 Actor | **55,611 ops/s** (**13,903 MiB/s**，RSS +928 KiB) | 4,882,812 ops/s | **0.011x** *(64K/256K 恒定 O(1) 零拷贝)* |
+| `P2-1` 200 持表者崩溃风暴玩家 P99 | **3.1 µs** (P50 2.1 / P95 2.4 µs) | — | 零抖动 |

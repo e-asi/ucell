@@ -274,7 +274,7 @@ fn read_value(shape:&ValueShape,input:&mut Input<'_>,budget:&mut Budget,depth:us
    let text=std::str::from_utf8(input.take(count)?).map_err(|_|Error("portable String is not UTF-8".into()))?;
    Value::Text(text.to_owned())
   }
-  ValueShape::Binary=>{let count=input.number()?;Value::Bytes(input.take(count)?.to_vec())}
+  ValueShape::Binary=>{let count=input.number()?;Value::Bytes(input.take(count)?.to_vec().into())}
   ValueShape::Array(child,length)=>{
    let count=input.number()?;if count!=*length{return fail("portable array length mismatch");}
    Value::Array(values(child,input,count,budget,depth)?)
@@ -684,9 +684,9 @@ fn constant(shape:&ValueShape,expr:&Expr,budget:&mut Budget,depth:usize)->Result
   (ValueShape::Binary,Expr::BinaryLiteral(values))=>{
    let mut bytes=Vec::new();
    for value in values{budget.literal(1)?;bytes.push(u8::try_from(unsigned(value,budget,depth+1)?).map_err(|_|Error("constant binary byte exceeds 255".into()))?);}
-   Value::Bytes(bytes)
+   Value::Bytes(bytes.into())
   }
-  (ValueShape::Binary,_) if matches!(call(expr),Some(("binary_new",[])))=>Value::Bytes(Vec::new()),
+  (ValueShape::Binary,_) if matches!(call(expr),Some(("binary_new",[])))=>Value::Bytes(Vec::new().into()),
   _=>return fail("expression is not a portable constant of the declared shape"),
  })
 }
@@ -715,7 +715,7 @@ mod list_reader_tests {
         let link = Value::Variant {
             tag: 1,
             payload: Some(Box::new(Value::Record(vec![
-                Value::I64(42), Value::Record(vec![Value::Bytes(empty.clone())]),
+                Value::I64(42), Value::Record(vec![Value::Bytes(empty.clone().into())]),
             ]))),
         };
         let encoded = encode(&shape, &link).unwrap();

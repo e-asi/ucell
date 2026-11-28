@@ -34,13 +34,7 @@ pub mod release_journal;
 #[cfg(test)]
 #[path="closure_session_tests.rs"] mod closure_session_tests;
 #[cfg(test)]
-#[path="anonymous_shared_tests.rs"] mod anonymous_shared_tests;
-#[cfg(test)]
-#[path="shared_shell_tests.rs"] mod shared_shell_tests;
-#[cfg(test)]
-#[path="shared_service_tests.rs"] mod shared_service_tests;
-#[cfg(test)]
-#[path="generic_shared_tests.rs"] mod generic_shared_tests;
+#[path="shared_disabled_tests.rs"] mod shared_disabled_tests;
 #[cfg(test)]
 #[path="generic_nominal_tests.rs"] mod generic_nominal_tests;
 #[cfg(test)]

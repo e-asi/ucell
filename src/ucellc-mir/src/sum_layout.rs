@@ -35,6 +35,81 @@ pub enum ValueShape{
  Struct{name:String,fields:Vec<(String,ValueShape)>},
  Enum{name:String,variants:Vec<(String,Option<ValueShape>)>},
 }
+/// Copy-on-Write reference-counted byte buffer (Erlang Refc Binary semantics).
+/// Cloning across Actor boundaries, `std::table`, or VM frames is O(1) (`Arc::clone`).
+/// Mutating operations copy only when shared (`Arc::make_mut`).
+#[derive(Clone,Debug,Default,Eq)]
+pub struct SharedBytes(std::sync::Arc<Vec<u8>>);
+impl SharedBytes{
+ #[inline] pub fn new()->Self{Self(std::sync::Arc::new(Vec::new()))}
+ #[inline] pub fn with_capacity(cap:usize)->Self{Self(std::sync::Arc::new(Vec::with_capacity(cap)))}
+ #[inline] pub fn from_vec(v:Vec<u8>)->Self{Self(std::sync::Arc::new(v))}
+ #[inline] pub fn as_slice(&self)->&[u8]{&self.0}
+ #[inline] pub fn len(&self)->usize{self.0.len()}
+ #[inline] pub fn is_empty(&self)->bool{self.0.is_empty()}
+ #[inline] pub fn capacity(&self)->usize{self.0.capacity()}
+ #[inline] pub fn make_mut(&mut self)->&mut Vec<u8>{std::sync::Arc::make_mut(&mut self.0)}
+ #[inline] pub fn push(&mut self,byte:u8){self.make_mut().push(byte);}
+ #[inline] pub fn extend_from_slice(&mut self,slice:&[u8]){self.make_mut().extend_from_slice(slice);}
+ #[inline] pub fn clear(&mut self){self.make_mut().clear();}
+ #[inline] pub fn truncate(&mut self,len:usize){self.make_mut().truncate(len);}
+ #[inline] pub fn reserve(&mut self,additional:usize){self.make_mut().reserve(additional);}
+ #[inline] pub fn into_vec(self)->Vec<u8>{std::sync::Arc::try_unwrap(self.0).unwrap_or_else(|a|(*a).clone())}
+ #[inline] pub fn to_vec(&self)->Vec<u8>{(*self.0).clone()}
+ #[inline] pub fn as_arc(&self)->&std::sync::Arc<Vec<u8>>{&self.0}
+ #[inline] pub fn from_arc(arc:std::sync::Arc<Vec<u8>>)->Self{Self(arc)}
+}
+impl std::ops::Deref for SharedBytes{
+ type Target=[u8];
+ #[inline] fn deref(&self)->&[u8]{&self.0}
+}
+impl AsRef<[u8]> for SharedBytes{
+ #[inline] fn as_ref(&self)->&[u8]{&self.0}
+}
+impl PartialEq for SharedBytes{
+ #[inline] fn eq(&self,other:&Self)->bool{std::sync::Arc::ptr_eq(&self.0,&other.0)||*self.0==*other.0}
+}
+impl PartialEq<[u8]> for SharedBytes{
+ #[inline] fn eq(&self,other:&[u8])->bool{self.0.as_slice()==other}
+}
+impl PartialEq<&[u8]> for SharedBytes{
+ #[inline] fn eq(&self,other:&&[u8])->bool{self.0.as_slice()==*other}
+}
+impl PartialEq<Vec<u8>> for SharedBytes{
+ #[inline] fn eq(&self,other:&Vec<u8>)->bool{self.0.as_slice()==other.as_slice()}
+}
+impl PartialEq<SharedBytes> for Vec<u8>{
+ #[inline] fn eq(&self,other:&SharedBytes)->bool{self.as_slice()==other.0.as_slice()}
+}
+impl PartialOrd for SharedBytes{
+ #[inline] fn partial_cmp(&self,other:&Self)->Option<std::cmp::Ordering>{Some(self.cmp(other))}
+}
+impl Ord for SharedBytes{
+ #[inline] fn cmp(&self,other:&Self)->std::cmp::Ordering{self.0.as_slice().cmp(other.0.as_slice())}
+}
+impl std::hash::Hash for SharedBytes{
+ #[inline] fn hash<H:std::hash::Hasher>(&self,state:&mut H){self.0.as_slice().hash(state);}
+}
+impl From<Vec<u8>> for SharedBytes{
+ #[inline] fn from(v:Vec<u8>)->Self{Self::from_vec(v)}
+}
+impl From<&[u8]> for SharedBytes{
+ #[inline] fn from(s:&[u8])->Self{Self::from_vec(s.to_vec())}
+}
+impl From<Box<[u8]>> for SharedBytes{
+ #[inline] fn from(b:Box<[u8]>)->Self{Self::from_vec(b.into_vec())}
+}
+impl From<std::sync::Arc<Vec<u8>>> for SharedBytes{
+ #[inline] fn from(a:std::sync::Arc<Vec<u8>>)->Self{Self(a)}
+}
+impl From<SharedBytes> for Vec<u8>{
+ #[inline] fn from(b:SharedBytes)->Self{b.into_vec()}
+}
+impl<'a> IntoIterator for &'a SharedBytes{
+ type Item=&'a u8;
+ type IntoIter=std::slice::Iter<'a,u8>;
+ #[inline] fn into_iter(self)->Self::IntoIter{self.0.iter()}
+}
 /// Typed value tree for the bounded, compiler-owned inline layout.
 ///
 /// No native pointers, padding aliases or sentinel integers are used.
@@ -45,10 +120,14 @@ pub enum Value{
  I64(i64),U64(u64),Owned(crate::heap_codec::OwnedHandle),Wide(WideValue),Float(FloatValue),Bool(bool),Char(char),
  Text(String),Atom(std::sync::Arc<str>),Array(Vec<Value>),Slice(Vec<Value>),
  Vector{elements:Vec<Value>,capacity:usize},
- Map(OrderedMap),Bytes(Vec<u8>),
+ Map(OrderedMap),Bytes(SharedBytes),
  None,Some(Box<Value>),Ok(Box<Value>),Err(Box<Value>),
  Record(Vec<Value>),
  Variant{tag:u8,payload:Option<Box<Value>>},
+}
+impl Value{
+ #[inline]
+ pub fn bytes(v:impl Into<SharedBytes>)->Self{Self::Bytes(v.into())}
 }
 pub fn narrow_literal(kind:NarrowInt,number:i128)->Option<Value>{
  if !kind.contains(number){return None;}

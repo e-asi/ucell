@@ -103,7 +103,7 @@ primitives!(machine,moved;
     let removed=entries.remove(&key).map(|value|Value::Some(Box::new(value))).unwrap_or(Value::None);
     machine.write_built(*dest,removed)?;machine.write_built(*updated,Value::Map(entries))
    },
- BinaryNew{dest} => machine.write(*dest,Value::Bytes(Vec::new())),
+ BinaryNew{dest} => machine.write(*dest,Value::Bytes(Vec::new().into())),
  BinaryConcat{dest,left,right} => {
     // The move plan leaves the left operand in place when both refer to it.
     let (Value::Bytes(mut left),Value::Bytes(right))=(machine.operand(*left,moved)?,machine.read_ref(*right)?) else{
@@ -232,7 +232,7 @@ primitives!(machine,moved;
      Value::Text(v)=>Value::Text(v.get(start..end)
       .ok_or_else(||Fault::InvalidValue("String range exceeds bounds or UTF-8 boundaries".into()))?.to_owned()),
      Value::Bytes(v)=>Value::Bytes(v.get(start..end)
-      .ok_or_else(||Fault::InvalidValue("Binary range out of bounds".into()))?.to_vec()),
+      .ok_or_else(||Fault::InvalidValue("Binary range out of bounds".into()))?.to_vec().into()),
      Value::Vector{elements,..}=>{
       let elements=elements.get(start..end).ok_or_else(||Fault::InvalidValue("Vec range out of bounds".into()))?.to_vec();
       let capacity=elements.len();Value::Vector{elements,capacity}

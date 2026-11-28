@@ -747,10 +747,10 @@ impl Prepared {
                 Some((_, wire_digest)) => {
                     let (frozen_shape, frozen_value) = owned_boundary::freeze(&self.shape, value)?;
                     value_wire::encode_digested(&frozen_shape, wire_digest, &frozen_value)
-                        .map(V::Bytes).map_err(|error| error.0)
+                        .map(V::bytes).map_err(|error| error.0)
                 }
                 None => value_wire::encode_digested(&self.shape, &self.digest, value)
-                    .map(V::Bytes).map_err(|error| error.0),
+                    .map(V::bytes).map_err(|error| error.0),
             }
         };
         Ok(match result {
@@ -1097,7 +1097,7 @@ mod tests {
         );
         let raw = V::Record(vec![V::U64(0x8000_0000_0000_0001)]);
         let legacy = value_wire::encode_digested(&carrier, &logical_digest, &raw).unwrap();
-        let error = unpack.execute(&[&V::Bytes(legacy)]).unwrap_err();
+        let error = unpack.execute(&[&V::Bytes(legacy.into())]).unwrap_err();
         assert!(error.contains("legacy Owned"), "{error}");
     }
 
@@ -1107,11 +1107,11 @@ mod tests {
         assert!(prepared.wire.is_none(), "a data-only shape must not take the freezing path");
         let V::Ok(boxed) = prepared.execute(&[&V::U64(42)]).unwrap() else { panic!("pack") };
         let expected = value_wire::encode_digested(&S::U64, &prepared.digest, &V::U64(42)).unwrap();
-        assert_eq!(boxed.as_ref(), &V::Bytes(expected.clone()));
+        assert_eq!(boxed.as_ref(), &V::Bytes(expected.clone().into()));
         let decoded = Prepared::new(&name(&S::U64, true).unwrap()).unwrap();
         assert!(decoded.wire.is_none());
         assert_eq!(
-            decoded.execute(&[&V::Bytes(expected)]).unwrap(),
+            decoded.execute(&[&V::Bytes(expected.into())]).unwrap(),
             V::Ok(Box::new(V::U64(42)))
         );
 

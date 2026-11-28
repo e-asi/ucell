@@ -1838,7 +1838,7 @@ fn encode_entry_value(
     match (shape, value) {
         (ValueShape::Binary, Value::Bytes(bytes)) => {
             ctx.heap_bytes = ctx.heap_bytes.saturating_add(bytes.capacity());
-            out.push(binary::push_buffer(ctx, bytes.clone())?);
+            out.push(binary::push_buffer(ctx, bytes.to_vec())?);
             Some(())
         }
         (ValueShape::Text | ValueShape::HeapText, Value::Text(s)) => {
@@ -2008,7 +2008,7 @@ fn decode_entry_value(
         }
         ValueShape::Binary => {
             let bytes = ctx.binaries.get(*slots.first()? as usize)?.to_vec();
-            Some((Value::Bytes(bytes), 1))
+            Some((Value::Bytes(bytes.into()), 1))
         }
         ValueShape::Text | ValueShape::HeapText => {
             let s = text::resolve_str(ctx, *slots.first()?)?.to_owned();

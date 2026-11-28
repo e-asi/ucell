@@ -25,7 +25,7 @@ fn take_bytes(v: &mut Value) -> Box<[u8]> {
     let Value::Bytes(b) = v else {
         unreachable!("validated binary");
     };
-    std::mem::take(b).into_boxed_slice()
+    std::mem::take(b).into_vec().into_boxed_slice()
 }
 fn message(e: Error) -> String {
     match e {
@@ -39,7 +39,7 @@ fn message(e: Error) -> String {
 }
 fn snapshot(row: Option<Row>, versioned: bool) -> Value {
     row.map_or(Value::None, |r| {
-        let value = Value::Bytes(r.bytes.to_vec());
+        let value = Value::Bytes(r.bytes.to_vec().into());
         Value::Some(Box::new(if versioned {
             Value::Record(vec![Value::U64(r.version), value])
         } else {

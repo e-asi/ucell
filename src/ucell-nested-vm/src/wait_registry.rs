@@ -13,7 +13,7 @@ use ucell_code_lifetime::CodeImage;
 use ucell_io::{ConfirmedCompletion,IoResult,OpToken,OperationTable};
 use ucell_scheduler::{Runnable,SchedulerHandle};
 
-const MAX_CAPACITY:usize=65_536;
+const MAX_CAPACITY:usize=1_048_576;
 const MAX_RPC_BYTES:usize=1024*1024;
 const DEFAULT_READY_BYTES:usize=8*1024*1024;
 const MAX_READY_BYTES:usize=64*1024*1024;

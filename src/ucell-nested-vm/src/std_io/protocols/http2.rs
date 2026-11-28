@@ -322,7 +322,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, args: Vec<Value>) -> Result<
             };
             let client = cx.get::<Client>(id)?;
             let head = request_head(&method, &uri, http_fields::headers(headers)?)?;
-            let (head, body) = client.request(head, body, cx.limit()).await?;
+            let (head, body) = client.request(head, body.into_vec(), cx.limit()).await?;
             Ok(http_fields::response(head.status, &head.headers, body))
         }
         "accept_request" => {
@@ -362,7 +362,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, args: Vec<Value>) -> Result<
             let headers = http_fields::headers(headers)?;
             let incoming = cx.get::<Incoming>(id)?;
             http_fields::check_body(&headers, body.len(), Some((&incoming.method, status)))?;
-            let result = incoming.respond(status, headers, body).await;
+            let result = incoming.respond(status, headers, body.into_vec()).await;
             cx.close(id)?;
             result?;
             Ok(Value::Bool(true))
@@ -386,7 +386,7 @@ mod tests {
     fn pairs(parts: &[&[u8]]) -> Value {
         Value::Vector {
             capacity: parts.len(),
-            elements: parts.iter().map(|p| Value::Bytes(p.to_vec())).collect(),
+            elements: parts.iter().map(|p| Value::Bytes(p.to_vec().into())).collect(),
         }
     }
     fn handle(value: Value) -> u64 {
@@ -456,7 +456,7 @@ mod tests {
                     id.clone(),
                     Value::U64(201),
                     pairs(&[b"x-reply", b"yes"]),
-                    Value::Bytes(body.clone()),
+                    Value::Bytes(body.clone().into()),
                 ],
             )
             .await
@@ -471,7 +471,7 @@ mod tests {
                 text("POST"),
                 text("https://localhost/large"),
                 pairs(&[b"x-test", b"a", b"x-test", b"b"]),
-                Value::Bytes(body.clone()),
+                Value::Bytes(body.clone().into()),
             ],
         );
         let ((), reply) = tokio::join!(serving, requesting);
@@ -497,7 +497,7 @@ mod tests {
                 run(
                     &mut server,
                     "respond",
-                    vec![id, Value::U64(204), pairs(&[]), Value::Bytes(vec![])],
+                    vec![id, Value::U64(204), pairs(&[]), Value::Bytes(vec![].into())],
                 )
                 .await
                 .unwrap();
@@ -518,7 +518,7 @@ mod tests {
                 text("POST"),
                 text("http://localhost/"),
                 pairs(&[b"content-length", b"99"]),
-                Value::Bytes(vec![1])
+                Value::Bytes(vec![1].into())
             ]
         )
         .await
@@ -532,7 +532,7 @@ mod tests {
                     text(method),
                     text("http://localhost/"),
                     pairs(&[]),
-                    Value::Bytes(vec![]),
+                    Value::Bytes(vec![].into()),
                 ],
             );
             let reply = async {
@@ -547,17 +547,17 @@ mod tests {
                         Value::Bytes(data),
                     ]
                 };
-                assert!(run(&mut server, "respond", args(pairs(&[]), vec![1]))
+                assert!(run(&mut server, "respond", args(pairs(&[]), vec![1].into()))
                     .await
                     .is_err());
                 let mut head = pairs(&[b"content-length", b"1234"]);
                 if status == 204 {
-                    assert!(run(&mut server, "respond", args(head, vec![]))
+                    assert!(run(&mut server, "respond", args(head, vec![].into()))
                         .await
                         .is_err());
                     head = pairs(&[]);
                 }
-                run(&mut server, "respond", args(head, vec![]))
+                run(&mut server, "respond", args(head, vec![].into()))
                     .await
                     .unwrap();
             };

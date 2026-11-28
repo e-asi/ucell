@@ -53,16 +53,6 @@ struct Trapping{enabled:bool,waiting:bool,signals:VecDeque<ExitSignal>}
 #[derive(Default)]
 pub(super) struct Lifecycle{draining:BTreeSet<u64>,monitors:BTreeMap<u64,Monitor>,links:BTreeSet<(u64,u64)>,children:BTreeMap<u64,Child>,groups:BTreeMap<u64,Group>,starts:BTreeMap<u64,StartRun>,pending:BTreeMap<u64,RestartBatch>,retiring:BTreeMap<u64,Arc<AtomicBool>>,finished_budgets:Vec<Arc<crate::owned_async::SharedBudget>>,exit_contexts:BTreeMap<u64,Options>,names:BTreeMap<String,(u64,u128)>,traps:BTreeMap<u64,Trapping>,restarts:u64,restart_batches:u64,exits:u64}
 impl Lifecycle{
- pub(super) fn trace_shared(&self,domain:u64,roots:&mut crate::shared_resources::Edges){
-  for child in self.children.values(){if let Some(start)=&child.start{
-   if let Some(handler)=child.plan.contract().handlers.iter().find(|handler|handler.id==start.handler){
-    for(field,value)in handler.arguments.iter().zip(&start.arguments){
-     crate::shared_resources::trace(&field.shape,value,domain,&mut roots.cells);
-     crate::shared_resources::trace_refs(&field.shape,value,&mut roots.refs);
-    }
-   }
-  }}
- }
  pub(super) fn upgraded_children(&self,catalog:&crate::local_actor::Catalog)->Result<Vec<(u64,Arc<Plan>)>,Fault>{
   if self.pending()!=0||self.children.values().any(|child|matches!(child.phase,Phase::Starting|Phase::Backoff)){return Err(invalid("supervision must settle before group publication"));}
   self.children.iter().map(|(id,child)|{
@@ -231,11 +221,11 @@ if let Some(actor)=current.and_then(|id|state.actors.get(&id)){actor.stop_with_r
   validate_intensity(limit,window)?;
   let mut state=lock(&self.state);if !active(&state,parent){return Err(Fault::Cancelled);}
   if state.life.draining.contains(&parent){return Err(invalid("supervisor is draining"));}
-  if state.life.children.len()>=128||state.actors.len()>=self.config.max_actors{return Err(invalid("supervised child capacity reached"));}
+  if state.actors.len()>=self.config.max_actors{return Err(invalid("supervised child capacity reached"));}
   startup::validate_arguments(&state,start.as_ref())?;context=startup::inherit_context(startup::supervision_context(&state,parent,context),None);
   let actor=self.build_actor(Arc::clone(&plan),Arc::clone(&image),capacity,true,true).map_err(|e|invalid(format!("supervised spawn: {e:?}")))?;
   let initializing=start.is_some();if initializing{actor.gate_startup();}
-  let id=fresh()?;let actor_type=actor.actor_type;let current=Some(actor.id);state.actors.insert(actor.id,actor);
+  let id=fresh()?;let actor_type=actor.actor_type;let current=Some(actor.id);self.directory.insert(actor.id,Arc::clone(&actor));state.actors.insert(actor.id,actor);
   state.life.children.insert(id,Child{parent,actor_type,current,plan,image,capacity,policy,limit:limit as usize,window:Duration::from_millis(window),history:VecDeque::new(),start,context,
    phase:if initializing{Phase::Starting}else{Phase::Ready},failures:0,last_error:String::new()});
   if initializing{startup::launch(self,&mut state,id);}Ok(id)
@@ -269,7 +259,7 @@ if let Some(actor)=current.and_then(|id|state.actors.get(&id)){actor.stop_with_r
   let initializing=child.start.is_some()||!state.life.retiring.is_empty();if initializing{actor.gate_startup();}
   let replacement=actor.id;let now=Instant::now();let child=state.life.children.get_mut(&id).unwrap();child.current=Some(replacement);child.history.push_back(now);
   child.context=context;child.phase=if initializing{Phase::Starting}else{Phase::Ready};
-  state.actors.insert(replacement,actor);if let Some(group)=state.life.groups.get_mut(&parent){group.history.push_back(now);}
+  self.directory.insert(replacement,Arc::clone(&actor));state.actors.insert(replacement,actor);if let Some(group)=state.life.groups.get_mut(&parent){group.history.push_back(now);}
   state.life.restarts=state.life.restarts.saturating_add(1);state.life.restart_batches=state.life.restart_batches.saturating_add(1);if initializing{startup::launch(self,&mut state,id);}Ok(replacement)
  }
  pub(crate) fn unsupervise(&self,parent:u64,id:u64,actor_type:u128)->Result<(),Fault>{
@@ -356,7 +346,7 @@ fn drain_exits(owner:&Owner,state:&mut ServiceState,seeds:&mut BTreeSet<u64>,ret
   let stopped=state.actors.iter().filter_map(|(id,actor)|actor.exit_reason().map(|reason|(*id,reason,actor.exit_context()))).collect::<Vec<_>>();if stopped.is_empty(){break;}
   for (id,reason,context) in stopped{
    let context=state.life.exit_contexts.remove(&id).or(context);
-   if let Some(actor)=state.actors.remove(&id){retired.push(actor);if let Some(io)=owner.io_handle(){state.life.retiring.insert(id,io.retire_actor(id));}}state.life.exits=state.life.exits.saturating_add(1);state.life.draining.remove(&id);
+   owner.directory.remove(id);if let Some(actor)=state.actors.remove(&id){retired.push(actor);if let Some(io)=owner.io_handle(){state.life.retiring.insert(id,io.retire_actor(id));}}state.life.exits=state.life.exits.saturating_add(1);state.life.draining.remove(&id);
    state.life.names.retain(|_,(target,_)|*target!=id);state.life.traps.remove(&id);state.life.groups.remove(&id);state.life.pending.remove(&id);
    state.life.monitors.retain(|_,monitor|monitor.observer!=id);
    for monitor in state.life.monitors.values_mut().filter(|monitor|monitor.target==id){if monitor.event.is_none(){monitor.event=Some(reason.clone());}}

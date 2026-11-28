@@ -38,8 +38,8 @@ fn main(){
   let mut request=Vec::new();stream.read_to_end(&mut request).unwrap();assert_eq!(request,b"ping");
   stream.write_all(b"pong").unwrap();
  });
- let exchanged=actor.try_call(3,vec![Value::Text(address.to_string()),Value::Bytes(b"ping".to_vec())]).unwrap();
- assert_eq!(receive(&plan,3,exchanged),Value::Ok(Box::new(Value::Bytes(b"pong".to_vec()))));
+ let exchanged=actor.try_call(3,vec![Value::Text(address.to_string()),Value::Bytes(b"ping".to_vec().into())]).unwrap();
+ assert_eq!(receive(&plan,3,exchanged),Value::Ok(Box::new(Value::Bytes(b"pong".to_vec().into()))));
  peer.join().unwrap();assert_eq!(actor.snapshot().0,3);
  vm.shutdown();
  std::fs::remove_file(root.join("message.txt")).unwrap();std::fs::remove_dir(root).unwrap();

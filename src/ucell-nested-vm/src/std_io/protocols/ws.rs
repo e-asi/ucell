@@ -382,7 +382,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, mut args: Vec<Value>) -> Res
                 .handshake
                 .iter()
                 .cloned()
-                .map(Value::Bytes)
+                .map(Value::bytes)
                 .collect::<Vec<_>>();
             Ok(Value::Vector {
                 capacity: elements.len(),
@@ -397,7 +397,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, mut args: Vec<Value>) -> Res
                         cx.close(*id)?;
                     }
                     Ok(Value::Vector {
-                        elements: vec![Value::Bytes(vec![opcode]), Value::Bytes(body)],
+                        elements: vec![Value::Bytes(vec![opcode].into()), Value::Bytes(body.into())],
                         capacity: 2,
                     })
                 }
@@ -413,7 +413,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, mut args: Vec<Value>) -> Res
             let Some(Value::Bytes(body)) = args.pop() else {
                 unreachable!()
             };
-            let message = outgoing(opcode, body, cx.limit())?;
+            let message = outgoing(opcode, body.into_vec(), cx.limit())?;
             match session.send(message).await {
                 Ok(()) => Ok(Value::Bool(true)),
                 Err(e) => {

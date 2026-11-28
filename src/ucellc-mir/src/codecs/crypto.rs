@@ -107,7 +107,7 @@ pub fn aead_encrypt(
     let tag = sealing_key
         .seal_in_place_separate_tag(nonce, Aad::from(aad), &mut buf)
         .map_err(|_| "AEAD encryption failed".to_string())?;
-    Ok(Value::Record(vec![Value::Bytes(buf), Value::Bytes(tag.as_ref().to_vec())]))
+    Ok(Value::Record(vec![Value::Bytes(buf.into()), Value::Bytes(tag.as_ref().to_vec().into())]))
 }
 
 /// Authenticated decryption aligned with Erlang `crypto:crypto_one_time_aead/7`.

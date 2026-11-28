@@ -239,11 +239,47 @@ impl ActorStore{
   let revision=guard.revision+1;
   Ok((Self{state:Mutex::new(StoredActor{type_id:new.actor_type_id,schema_version:new.version,directory_hash:new.directory_hash,revision,state:Arc::new(state),active_image:Some(image)})},bytes,revision))
  }
- pub(crate) fn new_async(contract:&ActorTypeContract,image:Arc<CodeImage>)->Result<Self,Fault>{
+ pub(crate) fn new_async_shared(contract:&ActorTypeContract,image:Arc<CodeImage>,initial:Arc<WireValue>)->Result<Self,Fault>{
   if image.state_schema!=contract.version{return Err(invalid("async Actor image schema differs"));}
-  let state=contract.validate_state(&contract.state_initial).map_err(|error|invalid(error.0))?;
   Ok(Self{state:Mutex::new(StoredActor{type_id:contract.actor_type_id,schema_version:contract.version,
-   directory_hash:contract.directory_hash,revision:0,state:Arc::new(state),active_image:Some(image)})})
+   directory_hash:contract.directory_hash,revision:0,state:initial,active_image:Some(image)})})
+ }
+ /// Commit batched hot scalar state back to `ActorStore` once at slice end.
+ pub(crate) fn commit_async_state_only(
+  &self,contract:&ActorTypeContract,image:&CodeImage,
+  revision:u64,original:Arc<WireValue>,state_values:&[Value],
+ )->Result<(),Fault>{
+  let mut guard=self.state.lock().unwrap_or_else(|error|error.into_inner());
+  Self::check_guard(&guard,contract)?;Self::check_image(&guard,image)?;
+  if guard.revision!=revision||(!Arc::ptr_eq(&guard.state,&original)&&guard.state.as_ref()!=original.as_ref()){
+   return Err(invalid("async Actor state/revision changed while waiting"));
+  }
+  let next_revision=revision.checked_add(1).ok_or_else(||invalid("async Actor revision exhausted"))?;
+  let count=state_values.len();
+  if count!=contract.state.len(){return Err(invalid("Actor state field count mismatch"));}
+  if count<=4&&contract.state.iter().all(|f|matches!(
+   f.shape,ucellc_mir::sum_layout::ValueShape::I64|ucellc_mir::sum_layout::ValueShape::U64|ucellc_mir::sum_layout::ValueShape::Bool
+  )){
+   let mut encoded=[const{(0u32,WireValue::Null)};4];
+   for ((slot,value),field) in encoded.iter_mut().zip(state_values).zip(&contract.state){
+    *slot=(field.id,encode_typed(&field.shape,value).map_err(|e|invalid(e.0))?);
+   }
+   drop(original);
+   if let WireValue::Record(fields)=Arc::make_mut(&mut guard.state){
+    for (id,wire) in encoded.into_iter().take(count){fields.insert(id,wire);}
+    guard.revision=next_revision;
+    return Ok(());
+   }
+   return Err(invalid("async Actor state is not a record"));
+  }
+  let mut fields=std::collections::BTreeMap::new();
+  for (field,value) in contract.state.iter().zip(state_values){
+   fields.insert(field.id,encode_typed(&field.shape,value).map_err(|e|invalid(e.0))?);
+  }
+  guard.revision=next_revision;
+  let old=std::mem::replace(&mut guard.state,Arc::new(WireValue::Record(fields)));
+  drop(guard);drop(old);
+  Ok(())
  }
  pub(crate) fn commit_async(
   &self,contract:&ActorTypeContract,image:&CodeImage,handler:u32,
@@ -282,6 +318,58 @@ impl ActorStore{
   let (next,reply)=finalize_value(contract,handler,&original,completed)?;
   guard.revision=next_revision;
   let old=std::mem::replace(&mut guard.state,Arc::new(next));drop(guard);drop(old);Ok(reply)
+ }
+ /// Commit Actor state and return the typed reply `Value` directly for local
+ /// Actor-to-Actor calls, avoiding a wire encode/decode round-trip.
+ pub(crate) fn commit_async_local(
+  &self,contract:&ActorTypeContract,image:&CodeImage,handler:u32,
+  revision:u64,original:Arc<WireValue>,completed:Completed,
+ )->Result<Option<Value>,Fault>{
+  let mut guard=self.state.lock().unwrap_or_else(|error|error.into_inner());
+  Self::check_guard(&guard,contract)?;Self::check_image(&guard,image)?;
+  if guard.revision!=revision||(!Arc::ptr_eq(&guard.state,&original)&&guard.state.as_ref()!=original.as_ref()){
+   return Err(invalid("async Actor state/revision changed while waiting"));
+  }
+  let next_revision=revision.checked_add(1).ok_or_else(||invalid("async Actor revision exhausted"))?;
+  let signature=contract.handlers.iter().find(|h|h.id==handler).ok_or_else(||invalid("Handler removed"))?;
+  let reply=match (&signature.output,completed.reply){
+   (None,None)=>None,
+   (Some(shape),Some(value))=>{
+    if ucellc_mir::owned_boundary::contains_carrier(shape){
+     let wire=encode_typed(shape,&value).map_err(|e|invalid(e.0))?;
+     Some(decode_typed(shape,&wire).map_err(|e|invalid(e.0))?)
+    }else{
+     crate::async_actor::validate_local_value(shape,&value)?;
+     Some(value)
+    }
+   },
+   _=>return Err(invalid("Actor reply signature mismatch")),
+  };
+  let count=completed.state.len();
+  if count!=contract.state.len(){return Err(invalid("Actor state field count mismatch"));}
+  if count<=4&&contract.state.iter().all(|f|matches!(
+   f.shape,ucellc_mir::sum_layout::ValueShape::I64|ucellc_mir::sum_layout::ValueShape::U64|ucellc_mir::sum_layout::ValueShape::Bool
+  )){
+   let mut encoded=[const{(0u32,WireValue::Null)};4];
+   for ((slot,value),field) in encoded.iter_mut().zip(&completed.state).zip(&contract.state){
+    *slot=(field.id,encode_typed(&field.shape,value).map_err(|e|invalid(e.0))?);
+   }
+   drop(original);
+   if let WireValue::Record(fields)=Arc::make_mut(&mut guard.state){
+    for (id,wire) in encoded.into_iter().take(count){fields.insert(id,wire);}
+    guard.revision=next_revision;
+    return Ok(reply);
+   }
+   return Err(invalid("async Actor state is not a record"));
+  }
+  let mut fields=std::collections::BTreeMap::new();
+  for (field,value) in contract.state.iter().zip(&completed.state){
+   fields.insert(field.id,encode_typed(&field.shape,value).map_err(|e|invalid(e.0))?);
+  }
+  guard.revision=next_revision;
+  let old=std::mem::replace(&mut guard.state,Arc::new(WireValue::Record(fields)));
+  drop(guard);drop(old);
+  Ok(reply)
  }
  pub fn new(plan:&ActorPlan,initial:&WireValue,revision:u64)
   ->Result<Self,Fault>{

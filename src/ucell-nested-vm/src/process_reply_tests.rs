@@ -42,7 +42,7 @@ impl Fixture{
   let ticket=self.register(id,deadline);
   assert!(self.waits.claim_rpc_effect(ticket,id));
   Effect{request,waits:Arc::clone(&self.waits),ticket,id,
-   submitted:false,options:Options::default(),owner:Weak::new(),scope:Weak::new(),resources:None,
+   submitted:false,options:Options::default(),owner:Weak::new(),scope:Weak::new(),
    created:Instant::now(),operation_deadline:None}
  }
 

@@ -11,7 +11,7 @@ use ucell_code_lifetime::CodeImage;
 use ucellc_actor::{local_actor::{Prepared,Operation,Kind},nested_contract::decode_typed};
 use ucellc_actor::select::is_shell_task;
 use ucellc_mir::sum_layout::{Value,ValueShape};
-use crate::{Fault,async_actor::{Plan,CallReport},scheduled_actor::{Owner,Call,Effect,Reply,RestartPolicy,RestartStrategy},wait_registry::WaitError};
+use crate::{Fault,async_actor::{Plan,CallReport},scheduled_actor::{Owner,Call,LocalCall,Effect,Reply,RestartPolicy,RestartStrategy},wait_registry::WaitError};
 use crate::state_migration::Migration;
 #[path="ref_actor.rs"]
 mod references;
@@ -127,6 +127,11 @@ impl Catalog{
  fn compile_profile(source:&Prepared,image:Arc<CodeImage>,shell:bool)->Result<Self,Fault>{
   let mut schemas=BTreeMap::new();
   let program=Arc::new(source.program().clone());
+  for item in &program.items{match item{
+   ucellc_parser::Item::Actor(actor) if actor.name.starts_with("__ucell_shared_")=>return Err(Fault::InvalidPlan(ucellc_async_mir::shared::DISABLED_MESSAGE.into())),
+   ucellc_parser::Item::Function(function) if function.name.starts_with("__ucell_shared_")=>return Err(Fault::InvalidPlan(ucellc_async_mir::shared::DISABLED_MESSAGE.into())),
+   _=>{},
+  }}
   for item in &program.items{if let ucellc_parser::Item::Actor(actor)=item{
    let actor_image=if shell{
     let version=actor.state_version.unwrap_or(1);
@@ -153,8 +158,19 @@ impl Catalog{
 }
 #[derive(Clone,Debug)]
 pub struct Stats{pub inflight:usize,pub failures:usize,pub first_failure:Option<Fault>}
+fn build_direct_sends(catalog:&Catalog)->HashMap<String,(u128,u32)>{
+ let mut map=HashMap::new();
+ for (name,resolved) in &catalog.operations{
+  if resolved.operation.kind==Kind::Send{
+   if let (Some(plan),Some(handler))=(catalog.plans.get(&resolved.operation.actor),resolved.operation.handler){
+    map.insert(name.clone(),(plan.contract().actor_type_id,handler));
+   }
+  }
+ }
+ map
+}
 struct Shared{sender:Mutex<Option<SyncSender<Command>>>,closed:AtomicBool,inflight:AtomicUsize,wake_pending:AtomicBool,
- business:AtomicUsize,failures:AtomicUsize,first_failure:Mutex<Option<Fault>>,report:Mutex<CallReport>,report_limit:AtomicUsize,catalog:Mutex<Arc<Catalog>>}
+ business:AtomicUsize,failures:AtomicUsize,first_failure:Mutex<Option<Fault>>,report:Mutex<CallReport>,report_limit:AtomicUsize,catalog:Mutex<Arc<Catalog>>,direct_sends:std::sync::RwLock<HashMap<String,(u128,u32)>>}
 struct Lease{shared:Arc<Shared>,business:AtomicBool}
 impl Drop for Lease{fn drop(&mut self){if self.business.load(Ordering::Acquire){self.shared.business.fetch_sub(1,Ordering::AcqRel);}self.shared.inflight.fetch_sub(1,Ordering::AcqRel);}}
 #[derive(Clone)]
@@ -215,11 +231,18 @@ impl Handle{
  pub(crate) fn take_shell_report(&self)->CallReport{std::mem::take(&mut *crate::lock(&self.shared.report))}
  pub(crate) fn publication_idle(&self)->bool{!self.shared.closed.load(Ordering::Acquire)&&self.shared.business.load(Ordering::Acquire)==0}
  pub(crate) fn catalog_lock(&self)->std::sync::MutexGuard<'_,Arc<Catalog>>{crate::lock(&self.shared.catalog)}
+ /// Resolve a local fire-and-forget `send` operation for the lock-free direct
+ /// fast path without contending on `Mutex<Arc<Catalog>>`.
+ pub(crate) fn resolve_direct_send(&self,callee:&str)->Option<(u128,u32)>{
+  self.shared.direct_sends.read().unwrap_or_else(|e|e.into_inner()).get(callee).copied()
+ }
  pub(crate) fn quiescent(&self)->bool{!self.shared.closed.load(Ordering::Acquire)&&self.shared.inflight.load(Ordering::Acquire)==0}
  pub(crate) fn with_catalog_update<T>(&self,expected:&Arc<Catalog>,next:Arc<Catalog>,apply:impl FnOnce()->Result<T,Fault>)->Result<T,Fault>{
   let mut current=crate::lock(&self.shared.catalog);
   if self.shared.closed.load(Ordering::Acquire)||self.shared.inflight.load(Ordering::Acquire)!=0||!Arc::ptr_eq(&current,expected){return Err(invalid("Actor catalog changed or still has inflight work"));}
-  let result=apply()?;*current=next;Ok(result)
+  let result=apply()?;
+  *self.shared.direct_sends.write().unwrap_or_else(|e|e.into_inner())=build_direct_sends(&next);
+  *current=next;Ok(result)
  }
  #[allow(clippy::result_large_err)] // Return the original one-shot effect without allocating on backpressure.
  pub(crate) fn try_submit(&self,caller:u64,effect:Effect)->Result<(),(Fault,Effect)>{
@@ -237,7 +260,7 @@ impl Handle{
   },Err(_)=>unreachable!("submitted a Job command")}
  }
  pub(crate) fn wake_if_inflight(&self){
-  if self.shared.inflight.load(Ordering::Acquire)>0{self.wake();}
+  self.wake();
  }
  fn wake(&self){
   if self.shared.wake_pending.swap(true,Ordering::AcqRel){return;}
@@ -297,8 +320,9 @@ pub(crate) struct Driver{handle:Handle,thread:Option<JoinHandle<()>>}
 impl Driver{
  pub(crate) fn start(owner:Weak<Owner>,catalog:Arc<Catalog>,mailbox:usize,node:Option<ucell_distributed::rpc_node::Node>)->std::io::Result<Self>{
   let (sender,receiver)=mpsc::sync_channel(CAPACITY+1);
+  let direct_sends=std::sync::RwLock::new(build_direct_sends(&catalog));
   let handle=Handle{shared:Arc::new(Shared{sender:Mutex::new(Some(sender)),closed:AtomicBool::new(false),inflight:AtomicUsize::new(0),wake_pending:AtomicBool::new(false),
-   business:AtomicUsize::new(0),failures:AtomicUsize::new(0),first_failure:Mutex::new(None),report:Mutex::new(CallReport::default()),report_limit:AtomicUsize::new(usize::MAX),catalog:Mutex::new(catalog)})};
+   business:AtomicUsize::new(0),failures:AtomicUsize::new(0),first_failure:Mutex::new(None),report:Mutex::new(CallReport::default()),report_limit:AtomicUsize::new(usize::MAX),catalog:Mutex::new(catalog),direct_sends})};
   let worker=handle.clone();let thread=thread::Builder::new().name("ucell-local-actors".into()).spawn(move||run(owner,mailbox,worker,receiver,node))?;
   Ok(Self{handle,thread:Some(thread)})
  }
@@ -493,7 +517,7 @@ fn route(owner:&Owner,catalog:&Catalog,mailbox:usize,mut job:Job,pending:&mut Ve
   let image=catalog.actor_image(&operation.actor);
   let spawned=if operation.kind==Kind::SpawnScoped{owner.spawn_scoped(job.caller,job.effect.task_scope(),Arc::clone(plan),image,mailbox)}else{owner.spawn_managed(Arc::clone(plan),image,mailbox,true,false)};
   return match spawned{
-   Ok(actor)=>{if plan.is_shared_cell(){job.effect.retain_shared_cell(actor.id());}result(job.effect,Some(Value::Record(vec![Value::U64(owner.domain()),Value::U64(actor.id())])),job.permit,ready);Ok(())},
+   Ok(actor)=>{result(job.effect,Some(Value::Record(vec![Value::U64(owner.domain()),Value::U64(actor.id())])),job.permit,ready);Ok(())},
    Err(error)=>Err((invalid(format!("Actor spawn admission: {error:?}")),job.effect)),
   };
  }
@@ -680,9 +704,6 @@ fn run(owner:Weak<Owner>,mailbox:usize,handle:Handle,receiver:mpsc::Receiver<Com
      result=>{owner.resume_shell_migration(&update);let _=reply.try_send(result.map(|_|()));}
     }
    }
-   let catalog=Arc::clone(&crate::lock(&handle.shared.catalog));
-   if catalog.plans().values().any(|plan|plan.is_shared_cell()){owner.resources.enable();}
-   match owner.collect_shared(){Ok(Some(references_live))=>references.prune_shared_replies(&references_live),Ok(None)=>{},Err(fault)=>handle.failure(fault)}
   }else{break;}
  }
  if let Some((update,reply))=shell_update.take(){

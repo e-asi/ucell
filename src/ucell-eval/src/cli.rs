@@ -344,7 +344,7 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
   return Err("Actor selection requires run or eval --program; start project Actors from async main".into());
  }
  if io_root.is_some()&&!allow_io{return Err("--io-root requires --allow-io".into());}
- if result.runtime.max_actors>128||result.runtime.mailbox_capacity>4096{return Err("--max-actors must be <=128 and --mailbox-capacity <=4096".into());}
+ if result.runtime.max_actors==0{return Err("--max-actors must be >=1".into());}
  if allow_io{result.runtime.io=Some(ucell_nested_vm::std_io::Config{root:io_root.unwrap_or_else(||".".into()),..Default::default()});}
  if result.command=="run"&&result.runtime.service.is_some(){result.runtime.service_update=result.upgrade.clone();}
  Ok(result)

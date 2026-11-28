@@ -27,7 +27,7 @@ impl ReceiverState {
         self.events.push_back(vec![
             Value::U64(socket),
             Value::U64(kind),
-            Value::Bytes(body),
+            Value::Bytes(body.into()),
         ]);
     }
     fn data(&mut self, socket: u64, bytes: Vec<u8>) {

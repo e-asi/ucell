@@ -24,6 +24,9 @@ mod control_lower;
 
 const PREFIX:&str="__ucell_owned_async_";
 pub fn is_print(name:&str)->bool{matches!(name,"print"|"print_i64"|"print_u64"|"print_bool")}
+pub fn is_direct_send(name:&str)->bool{
+ name.starts_with("__ucell_local_op_")&&name.rsplit_once("_send_").is_some_and(|(_,id)|id.parse::<u32>().is_ok())
+}
 pub fn is_host_intrinsic(name:&str)->bool{is_print(name)||name==nested::STACKTRACE}
 /// Closed async call graph. Source async bodies run internally unless the
 /// embedding explicitly designates their names as external effect intents.

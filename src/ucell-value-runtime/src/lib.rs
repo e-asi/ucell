@@ -92,9 +92,9 @@ unsafe fn decode(shape: &ValueShape, source: *const u8, budget: &mut Budget) -> 
             if matches!(shape, ValueShape::Binary) {
                 let blob = ptr::read_unaligned(source.cast::<*const u8>());
                 if blob.cast::<u64>().read() & heap_fast::SNAPSHOT != 0 {
-                    Value::Bytes(heap_fast::materialize(blob, budget)?)
+                    Value::Bytes(heap_fast::materialize(blob, budget)?.into())
                 } else {
-                    Value::Bytes(bytes.to_vec())
+                    Value::Bytes(bytes.to_vec().into())
                 }
             }
             else {

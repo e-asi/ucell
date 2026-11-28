@@ -182,6 +182,7 @@ fn runtime_op(op: &Op, primitive: Primitive) -> Site {
     }
 }
 fn call_site(op: &Op, name: &str, args: &[Reg], dest: Option<Reg>) -> Site {
+    let inline = dest.is_none() && ucellc_async_mir::owned::is_direct_send(name);
     let name = name.to_owned();
     let args = args.to_owned();
     Site {
@@ -189,7 +190,7 @@ fn call_site(op: &Op, name: &str, args: &[Reg], dest: Option<Reg>) -> Site {
         operation: Some(op.clone()),
         action: Box::new(move |exec| {
             exec.host.call(&name, &args, dest)?;
-            Ok(SWITCHED)
+            Ok(if inline { 0 } else { SWITCHED })
         }),
     }
 }
@@ -351,6 +352,7 @@ fn isa(speed: bool) -> Result<Arc<dyn TargetIsa>, String> {
 }
 pub(crate) struct Body {
     pub(crate) ordinary: bool,
+    pub(crate) has_direct_send: bool,
     pub(crate) scalar: Option<scalar::Kernel>,
     _code: CodeMemory,
     _sites: Box<[Site]>,
@@ -397,6 +399,7 @@ impl Body {
             .then(|| crate::jit_fuel::Schedule::new(function, true).costs);
         let mut sites = Vec::with_capacity(count);
         let mut flows = Vec::with_capacity(count);
+        let mut has_direct_send = false;
         for (block_id, block) in function.blocks.iter().enumerate() {
             flows.push(Flow::Next(sites.len() + 1));
             sites.push(entry_site(block_id, block, plan)?);
@@ -410,7 +413,15 @@ impl Body {
                     Op::Call { dest, name, args } => {
                         (call_site(op, name, args, Some(*dest)), Flow::Stop)
                     }
-                    Op::CallUnit { name, args } => (call_site(op, name, args, None), Flow::Stop),
+                    Op::CallUnit { name, args } => {
+                        let flow = if ucellc_async_mir::owned::is_direct_send(name) {
+                            has_direct_send = true;
+                            Flow::Next(sites.len() + 1)
+                        } else {
+                            Flow::Stop
+                        };
+                        (call_site(op, name, args, None), flow)
+                    }
                     _ => {
                         let moved = plan.is_some_and(|plan| {
                             plan.moves_update_source(block_id, index)
@@ -635,6 +646,7 @@ impl Body {
         };
         Ok(Self {
             ordinary: reductions.is_some(),
+            has_direct_send,
             scalar,
             _code: code,
             _sites: sites,

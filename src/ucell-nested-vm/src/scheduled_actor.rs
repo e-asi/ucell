@@ -1,8 +1,8 @@
 //! Scheduler-owned Owned async Actors. A waiting Handler retains its exclusive
 //! turn and code pin, while relinquishing its scheduler token. The service
 //! owns a bounded registry and clock, and closes all Actors on VM shutdown.
-use std::collections::BTreeMap;
-use std::sync::{Arc,Mutex,MutexGuard,Weak,mpsc};
+use std::collections::{BTreeMap,HashMap};
+use std::sync::{Arc,Mutex,MutexGuard,RwLock,Weak,mpsc};
 use std::sync::atomic::{AtomicBool,AtomicU64,AtomicUsize,Ordering};
 use std::time::{Duration,Instant};
 use ucell_code_lifetime::CodeImage;
@@ -52,20 +52,34 @@ struct ServiceState{closed:bool,actors:BTreeMap<u64,Arc<ScheduledActor>>,life:li
 #[cfg(test)]
 #[path="process_reply_tests.rs"] mod process_reply_tests;
 #[path="scheduled_actor_release.rs"] mod release;
-#[path="shared_gc.rs"] mod shared_gc;
 #[cfg(test)]
 #[path="service_resource_tests.rs"] mod service_resource_tests;
 pub use release::{CatalogUpdate,CatalogUpgrade,ReleasePhase};
 pub const SHELL_ENTRY_ACTOR:&str="__ucell_shell_actor_entry";
+const DIRECTORY_SHARDS:usize=64;
+struct ActorDirectory{shards:[RwLock<HashMap<u64,Arc<ScheduledActor>>>;DIRECTORY_SHARDS]}
+impl Default for ActorDirectory{
+ fn default()->Self{Self{shards:std::array::from_fn(|_|RwLock::new(HashMap::new()))}}
+}
+impl ActorDirectory{
+ #[inline]
+ fn shard(&self,id:u64)->&RwLock<HashMap<u64,Arc<ScheduledActor>>>{&self.shards[(id as usize)&(DIRECTORY_SHARDS-1)]}
+ fn insert(&self,id:u64,actor:Arc<ScheduledActor>){self.shard(id).write().unwrap_or_else(|e|e.into_inner()).insert(id,actor);}
+ pub(crate) fn get(&self,id:u64)->Option<Arc<ScheduledActor>>{self.shard(id).read().unwrap_or_else(|e|e.into_inner()).get(&id).cloned()}
+ fn remove(&self,id:u64){self.shard(id).write().unwrap_or_else(|e|e.into_inner()).remove(&id);}
+ fn clear(&self){for shard in &self.shards{shard.write().unwrap_or_else(|e|e.into_inner()).clear();}}
+}
+struct DirectMessage{handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Box<Options>>}
+
 pub(crate) struct Owner{
  concurrent:Arc<crate::concurrent::Registry>,
  events:Arc<crate::service_events::Journal>,
+ directory:ActorDirectory,
  this:Weak<Owner>,
  state:Mutex<ServiceState>,scheduler:SchedulerHandle,waits:Arc<WaitRegistry>,
  timer:Mutex<Option<TimerDriver>>,config:Config,
  io:Mutex<Option<crate::std_io::Driver>>,
  local:Mutex<Option<crate::local_actor::Driver>>,domain:u64,lifecycle_reports:AtomicUsize,gate:Arc<release::Gate>,
- pub(crate) resources:Arc<crate::shared_resources::Registry>,
 }
 impl Owner{
  fn close(&self){
@@ -73,8 +87,8 @@ impl Owner{
    let mut state=lock(&self.state);if state.closed{return;}state.closed=true;let starts=state.life.take_start_calls();state.life.clear();
    state.scoped.clear();(std::mem::take(&mut state.actors),starts)
   };
+  self.directory.clear();
   for actor in actors.values(){actor.shutdown();}
-  self.resources.close();
   self.collect_start_reports(starts.into_iter().map(|call|{call.cancel();call.report()}).collect());
   self.waits.close();
   self.config.process.poll();
@@ -118,6 +132,27 @@ impl Owner{
  pub(crate) fn admit(&self,id:u64,actor_type:u128,handler:u32,arguments:Vec<Value>,options:Options)->Result<Call,Fault>{
   self.admit_message(id,actor_type,handler,arguments,options,true).map_err(|rejected|rejected.fault)
  }
+ pub(crate) fn admit_local(&self,id:u64,actor_type:u128,handler:u32,arguments:Vec<Value>,options:Options)->Result<LocalCall,Fault>{
+  let _gate=self.gate.admit(true)?;
+  let target=self.directory.get(id).filter(|actor|actor.actor_type==actor_type)
+   .ok_or_else(||invalid("stale ActorRef or Actor type mismatch"))?;
+  let mut options=options;let mut scope=None;
+  if let (Some(policy),Some(parent))=(&self.config.service,&options.shared){
+   if parent.is_control(){
+    let control=policy.control_handlers.contains(&(actor_type,handler));
+    let budget=parent.fork_service(control);
+    if !control{
+     let at=Instant::now()+policy.request_timeout;
+     options.deadline=Some(options.deadline.map_or(at,|old|old.min(at)));
+     scope=Some(Arc::clone(&budget));
+    }
+    options.shared=Some(budget);
+   }
+  }
+  let mut call=target.admit_local_unguarded(handler,arguments,&mut options).map_err(|r|r.fault)?;
+  if let Some(budget)=scope{call.scope=Some((budget,self.this.clone()));}
+  Ok(call)
+ }
  fn admit_message(&self,id:u64,actor_type:u128,handler:u32,arguments:Vec<Value>,options:Options,continuation:bool)->Result<Call,Rejected>{
   let _gate=match self.gate.admit(continuation){Ok(g)=>g,Err(fault)=>return Err(Rejected{fault,arguments})};
   // Close, removal and message admission share this seal. No Actor path
@@ -150,21 +185,22 @@ impl Owner{
  pub(crate) fn build_actor(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
   let actor_type=plan.contract().actor_type_id;
   let mut core=Actor::new(plan,image,capacity,self.config.frame.clone()).map_err(Error::Actor)?;
-  core.track_shared(Arc::clone(&self.resources));
   let id=fresh().map_err(Error::Actor)?;
   core.track_events(id,Arc::clone(&self.events));
   let io=lock(&self.io).as_ref().map(|io|io.handle());let local=lock(&self.local).as_ref().map(|local|local.handle());
   Ok(Arc::new_cyclic(|weak|ScheduledActor{id,owner:self.this.clone(),this:weak.clone(),scheduler:self.scheduler.clone(),
    waits:Arc::clone(&self.waits),timeout:self.config.await_timeout,defaults:self.config.frame.clone(),gate:Arc::clone(&self.gate),
+   direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),
    state:Mutex::new(State{core,owns_resources:false,scheduled:false,wait:None,effect:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None}),concurrent:self.concurrent.clone(),io,local,process:self.config.process.clone(),actor_type,fail_stop,isolated}))
  }
  pub(crate) fn spawn_managed(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
-  let shared_cell=plan.is_shared_cell();
   let actor=self.build_actor(plan,image,capacity,fail_stop,isolated)?;
   let mut state=lock(&self.state);
   if state.closed||self.scheduler.is_stopped(){return Err(Error::Closed);}
   if state.actors.len()>=self.config.max_actors{return Err(Error::Full);}
-  state.actors.insert(actor.id,Arc::clone(&actor));if shared_cell&&self.resources.enabled(){self.resources.created();}Ok(actor)
+  state.actors.insert(actor.id,Arc::clone(&actor));
+  self.directory.insert(actor.id,Arc::clone(&actor));
+  Ok(actor)
  }
  fn pending(&self)->usize{
   let (actors,lifecycle)={let state=lock(&self.state);(state.actors.values().cloned().collect::<Vec<_>>(),state.life.pending())};actors.iter().map(|actor|actor.pending()+usize::from(actor.is_closed())).sum::<usize>()+lifecycle+self.lifecycle_reports.load(Ordering::Acquire)
@@ -199,10 +235,9 @@ impl Service{
   Self::attach_local_with_node(vm,config,catalog,mailbox,io,None)
  }
  pub fn attach_local_with_node(vm:&Vm,mut config:Config,catalog:Arc<crate::local_actor::Catalog>,mailbox:usize,io:Option<crate::std_io::Config>,node:Option<ucell_distributed::rpc_node::Node>)->Result<Self,Error>{
-  if config.max_actors>128||mailbox==0||mailbox>4096{return Err(Error::InvalidConfig);}
+  if config.max_actors==0{return Err(Error::InvalidConfig);}
   if config.frame.shared.is_none(){config.frame.shared=Some(Arc::new(if config.service.is_some(){crate::owned_async::SharedBudget::service_control(config.frame.fuel,config.frame.max_output_bytes)}else{crate::owned_async::SharedBudget::new(config.frame.fuel,config.frame.max_output_bytes)}));}
   let service=match io{Some(io)=>Self::attach_with_io(vm,config,io),None=>Self::attach(vm,config)}?;
-  if catalog.plans().values().any(|plan|plan.is_shared_cell()){service.owner.resources.enable();}
   let local=crate::local_actor::Driver::start(Arc::downgrade(&service.owner),catalog,mailbox,node)
    .map_err(|error|Error::Io(error.to_string()))?;
   *lock(&service.owner.local)=Some(local);Ok(service)
@@ -233,20 +268,22 @@ impl Service{
   handle.bind_export(address,root)
  }
  fn attach_inner(vm:&Vm,config:Config,io:Option<crate::std_io::Driver>)->Result<Self,Error>{
-  if config.max_actors==0||config.max_actors>4096||config.frame.cancel.is_some()||
+  if config.max_actors==0||config.frame.cancel.is_some()||
    config.await_timeout<Duration::from_millis(1)||config.await_timeout>Duration::from_secs(86400)||
    config.service.as_ref().is_some_and(|service|service.request_timeout.is_zero()||service.request_timeout>Duration::from_secs(86400)){
    return Err(Error::InvalidConfig);
   }
+  // 1 VM = 1 Actor system. Keep VM instance identity for ActorRef fencing.
+  let domain=vm.claim_actor_system().map_err(Error::Runtime)?;
   let scheduler=vm.scheduler_handle();
-  let waits=Arc::new(WaitRegistry::new(scheduler.clone(),config.max_actors).map_err(Error::Registry)?);
+  let wait_capacity=config.max_actors.clamp(1024,1_048_576);
+  let waits=Arc::new(WaitRegistry::new(scheduler.clone(),wait_capacity).map_err(Error::Registry)?);
   let process=config.process.clone();
   let concurrent=Arc::new(crate::concurrent::Registry::default());
   let waiters=Arc::clone(&concurrent);
   let timer=TimerDriver::start_with_poll(&waits,config.tick,256,move||{process.poll();waiters.poll();}).map_err(|error|Error::Clock(error.to_string()))?;
-  let domain=fresh().map_err(Error::Actor)?;
-  let owner=Arc::new_cyclic(|this|Owner{concurrent,events:Arc::new(Default::default()),this:this.clone(),state:Mutex::new(ServiceState{closed:false,actors:BTreeMap::new(),life:Default::default(),scoped:BTreeMap::new()}),
-   scheduler,waits,timer:Mutex::new(Some(timer)),config,io:Mutex::new(io),local:Mutex::new(None),domain,lifecycle_reports:AtomicUsize::new(0),gate:Arc::new(release::Gate::default()),resources:Arc::new(crate::shared_resources::Registry::new(domain))});
+  let owner=Arc::new_cyclic(|this|Owner{concurrent,events:Arc::new(Default::default()),directory:ActorDirectory::default(),this:this.clone(),state:Mutex::new(ServiceState{closed:false,actors:BTreeMap::new(),life:Default::default(),scoped:BTreeMap::new()}),
+   scheduler,waits,timer:Mutex::new(Some(timer)),config,io:Mutex::new(io),local:Mutex::new(None),domain,lifecycle_reports:AtomicUsize::new(0),gate:Arc::new(release::Gate::default())});
   let weak=Arc::downgrade(&owner);
   vm.register_shutdown_hook(move||{if let Some(owner)=weak.upgrade(){owner.close();}}).map_err(Error::Runtime)?;
   Ok(Self{owner})
@@ -266,7 +303,6 @@ impl Service{
   if let Some(actor)=actor{actor.stop_with_reason(ExitReason::Stopped);true}else{false}
  }
  pub fn lifecycle_stats(&self)->LifecycleStats{self.owner.lifecycle_stats()}
- pub fn shared_stats(&self)->crate::shared_resources::Stats{self.owner.resources.stats()}
  /// Copy the bounded Actor registry, then try individual frames without
  /// blocking a scheduler slice or holding locks across Actors.
  pub fn diagnostics(&self)->Vec<ActorDiagnostic>{
@@ -304,11 +340,6 @@ impl Service{
    local.catalog_lock().align_member_ids(program);
   }
  }
- pub fn retain_shell_roots<'a>(&self,values:impl IntoIterator<Item=(&'a ValueShape,&'a Value)>)->Option<crate::shared_resources::Lease>{
-  let lease=self.owner.resources.lease()?;
-  for(shape,value)in values{lease.add(shape,value);}
-  Some(lease)
- }
  pub fn take_shell_report(&self)->Option<crate::async_actor::CallReport>{
   lock(&self.owner.local).as_ref().map(|local|local.handle().take_shell_report())
  }
@@ -332,15 +363,40 @@ impl Service{
  pub fn shutdown(&self){self.owner.close();}
 }
 struct Slot{ticket:WaitTicket,await_ticket:AwaitTicket,source:WaitSource,result:Option<ValueShape>,image:Arc<CodeImage>}
-struct State{core:Actor,owns_resources:bool,scheduled:bool,wait:Option<Slot>,effect:Option<AwaitRequest>,closed:bool,stopping:bool,exit:Option<ExitReason>,ready:bool,exit_context:Option<Options>}
+struct State{core:Actor,owns_resources:bool,scheduled:bool,wait:Option<Box<Slot>>,effect:Option<Box<AwaitRequest>>,closed:bool,stopping:bool,exit:Option<ExitReason>,ready:bool,exit_context:Option<Options>}
 pub struct ScheduledActor{
  concurrent:Arc<crate::concurrent::Registry>,
  id:u64,owner:Weak<Owner>,this:Weak<Self>,scheduler:SchedulerHandle,waits:Arc<WaitRegistry>,
- timeout:Duration,defaults:Options,state:Mutex<State>,
+ timeout:Duration,defaults:Options,
+ direct_inbox:crate::mpsc_inbox::MpscInbox<DirectMessage>,
+ scheduled_atomic:AtomicBool,
+ closed_atomic:AtomicBool,
+ state:Mutex<State>,
  io:Option<crate::std_io::Handle>,
  process:crate::process::Context,
  local:Option<crate::local_actor::Handle>,pub(crate) actor_type:u128,fail_stop:bool,isolated:bool,
  gate:Arc<release::Gate>,
+}
+pub(crate) struct LocalCall{
+ invocation:crate::async_actor::LocalInvocation,cancel:Arc<AtomicBool>,actor:Weak<ScheduledActor>,
+ scope:Option<(Arc<crate::owned_async::SharedBudget>,Weak<Owner>)>,
+ control:bool,
+}
+impl LocalCall{
+ pub(crate) fn receiver(&self)->&mpsc::Receiver<Result<Option<Value>,Fault>>{&self.invocation.receiver}
+ pub(crate) fn report(&self)->crate::async_actor::CallReport{self.invocation.report()}
+ pub(crate) fn service_control(&self)->bool{self.control}
+ pub(crate) fn finish_scope(&self){
+  if let Some((budget,owner))=&self.scope{
+   budget.fail(Fault::Cancelled);
+   if let Some(owner)=owner.upgrade(){Service{owner}.cancel_request(budget);}
+  }
+ }
+ pub(crate) fn cancel(&self){
+  self.finish_scope();
+  self.cancel.store(true,Ordering::Release);
+  if let Some(actor)=self.actor.upgrade(){actor.cancel(&self.cancel);}
+ }
 }
 /// Dropping a call handle does not undo an admitted operation. Use cancel()
 /// to synchronously retire a queued or parked call and wake later messages.
@@ -351,10 +407,7 @@ pub struct Call{
 }
 impl Call{
  pub fn receiver(&self)->&mpsc::Receiver<Result<WireValue,Fault>>{&self.invocation.receiver}
- pub fn into_receiver(self)->ReplyReceiver{ReplyReceiver{receiver:self.invocation.receiver,_resources:self.invocation.resources}}
- /// Keep a returned Shared capability alive when the host retains its decoded
- /// value beyond this call/receiver. Source Actor code transfers custody itself.
- pub fn retain_shared_reply(&self)->Option<crate::shared_resources::Lease>{self.invocation.resources.clone()}
+ pub fn into_receiver(self)->ReplyReceiver{ReplyReceiver{receiver:self.invocation.receiver}}
  /// Stable per-call data, published before its terminal reply. Later mailbox
  /// turns cannot replace this invocation's output or execution statistics.
  pub fn report(&self)->crate::async_actor::CallReport{self.invocation.report()}
@@ -372,9 +425,8 @@ impl Call{
   if let Some(actor)=self.actor.upgrade(){actor.cancel(&self.cancel);}
  }
 }
-pub struct ReplyReceiver{receiver:mpsc::Receiver<Result<WireValue,Fault>>,_resources:Option<crate::shared_resources::Lease>}
+pub struct ReplyReceiver{receiver:mpsc::Receiver<Result<WireValue,Fault>>}
 impl ReplyReceiver{
- pub fn retain_shared_reply(&self)->Option<crate::shared_resources::Lease>{self._resources.clone()}
  pub fn recv(&self)->Result<Result<WireValue,Fault>,mpsc::RecvError>{self.receiver.recv()}
  pub fn recv_timeout(&self,timeout:Duration)->Result<Result<WireValue,Fault>,mpsc::RecvTimeoutError>{self.receiver.recv_timeout(timeout)}
  pub fn try_recv(&self)->Result<Result<WireValue,Fault>,mpsc::TryRecvError>{self.receiver.try_recv()}
@@ -417,7 +469,7 @@ impl ScheduledActor{
  }
  pub fn id(&self)->u64{self.id}
  pub fn snapshot(&self)->(u64,WireValue){lock(&self.state).core.snapshot()}
- pub fn pending(&self)->usize{lock(&self.state).core.pending()}
+ pub fn pending(&self)->usize{lock(&self.state).core.pending()+self.direct_inbox.len()}
  pub fn is_closed(&self)->bool{lock(&self.state).closed}
  pub fn is_ready(&self)->bool{let state=lock(&self.state);state.ready&&!state.closed&&!state.stopping}
  pub(crate) fn gate_startup(&self){lock(&self.state).ready=false;}
@@ -466,6 +518,17 @@ impl ScheduledActor{
   let _gate=match self.gate.admit(true){Ok(gate)=>gate,Err(fault)=>return Err(Rejected{fault,arguments})};
   self.admit_unguarded(handler,arguments,&mut options,false,0)
  }
+ fn admit_local_unguarded(&self,handler:u32,arguments:Vec<Value>,options:&mut Options)->Result<LocalCall,Rejected>{
+  let mut state=lock(&self.state);
+  if state.closed||state.stopping||options.cancel.is_some(){
+   return Err(Rejected{fault:if state.closed||state.stopping{Fault::Cancelled}else{invalid("use the scheduled call cancellation handle")},arguments});
+  }
+  if !state.ready{return Err(Rejected{fault:invalid("Actor initialization has not completed"),arguments});}
+  let cancel=Arc::new(AtomicBool::new(false));options.cancel=Some(Arc::clone(&cancel));
+  let invocation=state.core.try_call_local(handler,arguments,options.clone())?;
+  if state.wait.is_none(){self.schedule(&mut state);}
+  Ok(LocalCall{invocation,cancel,actor:self.this.clone(),scope:None,control:options.shared.as_ref().is_some_and(|budget|budget.is_control())})
+ }
  fn admit_unguarded(&self,handler:u32,arguments:Vec<Value>,options:&mut Options,startup:bool,inline:u32)->Result<Call,Rejected>{
   let mut state=lock(&self.state);
   if state.closed||state.stopping||options.cancel.is_some(){
@@ -487,10 +550,31 @@ impl ScheduledActor{
   }else if state.wait.is_none(){self.schedule(&mut state);}
   Ok(Call{invocation,cancel,actor:self.this.clone(),isolated:self.isolated,scope:None,control:options.shared.as_ref().is_some_and(|budget|budget.is_control())})
  }
+ /// Wait-free local fire-and-forget send. Never acquires `self.state` execution lock.
+ pub(crate) fn try_send_direct(&self,handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Box<Options>>)->Result<(),Fault>{
+  if self.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
+  let _gate=self.gate.admit(true)?;
+  self.direct_inbox.push(DirectMessage{handler,arguments,options}).map_err(|(err,_)|match err{
+   crate::mpsc_inbox::PushError::Closed=>Fault::Cancelled,
+   crate::mpsc_inbox::PushError::Full=>invalid("Actor mailbox backpressure limit reached"),
+  })?;
+  self.schedule_atomic();
+  Ok(())
+ }
+ fn schedule_atomic(&self){
+  if self.closed_atomic.load(Ordering::Acquire){return;}
+  if self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
+   if !self.this.upgrade().is_some_and(|actor|self.scheduler.enqueue(actor)){
+    self.scheduled_atomic.store(false,Ordering::Release);
+   }
+  }
+ }
  fn schedule(&self,state:&mut State){
   if state.closed||state.scheduled{return;}
   state.scheduled=true;
+  if self.scheduled_atomic.swap(true,Ordering::AcqRel){return;}
   if !self.this.upgrade().is_some_and(|actor|self.scheduler.enqueue(actor)){
+   self.scheduled_atomic.store(false,Ordering::Release);
    self.close_locked(state);
   }
  }
@@ -505,7 +589,10 @@ impl ScheduledActor{
   // In particular, collecting a Shared cell after Get must not cancel the
   // caller that is still receiving its already committed reply.
   if let Some(budget)=state.core.current_options().and_then(|options|options.shared).filter(|budget|budget.is_request()){budget.fail(Fault::Cancelled);}
-  state.closed=true;state.scheduled=false;self.retire_wait(state);state.core.shutdown();
+  self.closed_atomic.store(true,Ordering::Release);
+  self.direct_inbox.close();
+  state.core.flush_hot_state();
+  state.closed=true;state.scheduled=false;self.scheduled_atomic.store(false,Ordering::Release);self.retire_wait(state);state.core.shutdown();
   if std::mem::take(&mut state.owns_resources){self.concurrent.retire(self.id);}
  }
  fn close_failed_turn(&self,state:&mut State)->bool{
@@ -562,6 +649,33 @@ impl ScheduledActor{
   let local_actor=ucellc_async_mir::builtins::is_local_actor(&request.callee);
   if standard_io&&self.io.is_none(){return Err(invalid("standard I/O is disabled; attach_with_io is required"));}
   if local_actor&&self.local.is_none(){return Err(invalid("local Actor driver is not attached"));}
+  // Lock-free direct synchronous fast path for fire-and-forget local `send`.
+  // Never suspends the caller, never allocates a reply channel, never enters
+  // the single-threaded local_actor driver, and never touches target.state.
+  if local_actor{
+   if let Some((target_type,handler))=self.local.as_ref().unwrap().resolve_direct_send(&request.callee){
+    let owner=self.owner.upgrade().ok_or(Fault::Cancelled)?;
+    let mut args=std::mem::take(&mut request.arguments).into_iter();
+    let Some(Value::Record(receiver))=args.next() else{return Err(invalid("send needs ActorRef"));};
+    let [Value::U64(domain),Value::U64(slot)]=receiver.as_slice() else{return Err(invalid("invalid send ActorRef"));};
+    if *domain!=owner.domain(){return Err(invalid("ActorRef belongs to a different VM"));}
+    let Some(target)=owner.directory.get(*slot).filter(|actor|actor.actor_type==target_type) else{
+     return Err(invalid("stale ActorRef or Actor type mismatch"));
+    };
+    let options=state.core.current_options().and_then(|mut opts|{
+     opts.cancel=None;
+     (opts.deadline.is_some()||opts.shared.is_some()).then(||Box::new(opts))
+    });
+    let payload:Vec<Value>=args.collect();
+    let direct_args=match payload.len(){
+     0=>crate::owned_async::DirectArgs::Empty,
+     1=>crate::owned_async::DirectArgs::One(payload.into_iter().next().unwrap()),
+     _=>crate::owned_async::DirectArgs::Many(payload),
+    };
+    target.try_send_direct(handler,direct_args,options)?;
+    return state.core.resume(request.ticket,None).map_err(|e|crate::async_actor::fault(&e));
+   }
+  }
   let id=fresh()?;let now=Instant::now();let image=state.core.code_image();
   let runnable:Arc<dyn Runnable>=Arc::new(WakeActor{actor:self.this.clone(),ticket:request.ticket});
   let (ticket,source)=if request.callee==ucellc_async_mir::builtins::SLEEP_MS{
@@ -579,8 +693,8 @@ impl ScheduledActor{
    (self.waits.register(source,Arc::clone(&image),runnable,deadline),source)
   };
   let ticket=ticket.map_err(|error|invalid(format!("await registry: {error:?}")))?;
-  state.wait=Some(Slot{ticket,await_ticket:request.ticket,source,result:request.result_shape.clone(),image});
-  if matches!(source,WaitSource::Rpc(_)){state.effect=Some(request);}
+  state.wait=Some(Box::new(Slot{ticket,await_ticket:request.ticket,source,result:request.result_shape.clone(),image}));
+  if matches!(source,WaitSource::Rpc(_)){state.effect=Some(Box::new(request));}
   if mutex_wait{
    let result=self.claim_effect(state).ok_or(Fault::Cancelled).and_then(|effect|self.concurrent.wait_mutex(effect));
    if let Err(fault)=result{self.retire_wait(state);return Err(fault);}
@@ -642,41 +756,153 @@ impl ScheduledActor{
   let slot=state.wait.as_ref()?;
   let WaitSource::Rpc(id)=slot.source else{return None;};
   if !self.waits.claim_rpc_effect(slot.ticket,id){return None;}
-  let ticket=slot.ticket;let request=state.effect.take()?;
+  let ticket=slot.ticket;let request=*state.effect.take()?;
   let options=state.core.current_options()?;
-  Some(Effect{request,waits:Arc::clone(&self.waits),ticket,id,submitted:false,options,owner:self.this.clone(),scope:state.core.current_lifetime()?,resources:state.core.current_shared(),created:Instant::now(),operation_deadline:None})
+  Some(Effect{request,waits:Arc::clone(&self.waits),ticket,id,submitted:false,options,owner:self.this.clone(),scope:state.core.current_lifetime()?,created:Instant::now(),operation_deadline:None})
+ }
+}
+struct InlineSendCache{
+ callee_ptr:usize,
+ callee_len:usize,
+ target_type:u128,
+ handler:u32,
+ slot:u64,
+ target:Option<Arc<ScheduledActor>>,
+}
+struct InlineSendCtx<'a>{
+ owner:Option<Arc<Owner>>,
+ local:Option<&'a crate::local_actor::Handle>,
+ cache:std::cell::RefCell<InlineSendCache>,
+}
+impl<'a> InlineSendCtx<'a>{
+ fn new(actor:&'a ScheduledActor)->Self{
+  Self{
+   owner:actor.owner.upgrade(),
+   local:actor.local.as_ref(),
+   cache:std::cell::RefCell::new(InlineSendCache{callee_ptr:0,callee_len:0,target_type:0,handler:0,slot:u64::MAX,target:None}),
+  }
+ }
+}
+impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
+ fn send_inline(&self,callee:&str,domain:u64,slot:u64,arguments:crate::owned_async::DirectArgs,options:&Options)->Result<(),Fault>{
+  let Some(local)=self.local else{return Err(invalid("local Actor driver is not attached"));};
+  let Some(owner)=self.owner.as_ref() else{return Err(Fault::Cancelled);};
+  if domain!=owner.domain(){return Err(invalid("ActorRef belongs to a different VM"));}
+  let opts=if options.deadline.is_some()||options.shared.is_some(){
+   let mut copy=options.clone();
+   copy.cancel=None;
+   Some(Box::new(copy))
+  }else{None};
+  let ptr=callee.as_ptr() as usize;
+  let len=callee.len();
+  let mut cache=self.cache.borrow_mut();
+  if cache.callee_ptr==ptr&&cache.callee_len==len&&cache.slot==slot{
+   if let Some(target)=cache.target.as_ref(){
+    if !target.closed_atomic.load(Ordering::Acquire){
+     return target.try_send_direct(cache.handler,arguments,opts);
+    }
+   }
+  }
+  let (target_type,handler)=if cache.callee_ptr==ptr&&cache.callee_len==len&&cache.target_type!=0{
+   (cache.target_type,cache.handler)
+  }else{
+   let resolved=local.resolve_direct_send(callee).ok_or_else(||invalid("unknown direct send operation"))?;
+   cache.callee_ptr=ptr;cache.callee_len=len;cache.target_type=resolved.0;cache.handler=resolved.1;
+   resolved
+  };
+  let Some(target)=owner.directory.get(slot).filter(|actor|actor.actor_type==target_type) else{
+   return Err(invalid("stale ActorRef or Actor type mismatch"));
+  };
+  let res=target.try_send_direct(handler,arguments,opts);
+  cache.slot=slot;
+  cache.target=Some(target);
+  res
  }
 }
 impl ScheduledActor{
  fn wake_local(&self){if let Some(local)=&self.local{local.wake_if_inflight();}}
+ fn drain_direct_inbox(&self,state:&mut State){
+  while let Some(msg)=unsafe{self.direct_inbox.pop()}{
+   let _=state.core.admit_direct_send(msg.handler,msg.arguments,msg.options);
+  }
+ }
  fn drive_locked(&self,state:&mut State,budget:usize)->(bool,bool){
-  if state.closed{state.scheduled=false;return (false,false);}
-  if self.gate.pause.load(Ordering::Acquire)&&state.wait.is_some()&&state.core.parked_control(){state.scheduled=false;return (false,false);}
-  if !self.consume(state){state.scheduled=false;return (false,false);}
-  if self.close_failed_turn(state){return (false,true);}
-  if !state.stopping&&state.core.at_handler_boundary()&&
-   (self.gate.pauses_shell_type(self.actor_type)||self.gate.pause_release_mailbox.load(Ordering::Acquire)){
-   state.scheduled=false;return (false,false);
+  if state.closed{state.scheduled=false;self.scheduled_atomic.store(false,Ordering::Release);return (false,false);}
+  if !state.core.can_fast_direct(){self.drain_direct_inbox(state);}
+  if self.gate.pause.load(Ordering::Acquire)&&state.wait.is_some()&&state.core.parked_control(){state.scheduled=false;self.scheduled_atomic.store(false,Ordering::Release);return (false,false);}
+  if !self.consume(state){
+   state.scheduled=false;self.scheduled_atomic.store(false,Ordering::Release);
+   return (false,false);
   }
-  let polled=state.core.poll(crate::slice_budget(budget) as u32);
-  let mut notify_local=matches!(polled,Poll::Finished{..});
   if self.close_failed_turn(state){return (false,true);}
-  state.core.apply_pending_upgrade();
-  match polled{
-   Poll::Awaiting(_)=>{
-    if let Some(request)=state.core.take_request(){
-     if let Err(fault)=self.register(state,request){state.core.abort_current(fault);notify_local|=self.close_failed_turn(state);}
-    }else{
-     // take_request can observe cancellation/deadline and terminalize the
-     // frame. A later slice consumes that terminal outcome exactly once.
-     return (true,notify_local);
-    }
+  let slice=crate::slice_budget(budget) as u32;
+  let send_ctx=self.local.is_some().then(||InlineSendCtx::new(self));
+  let send_host=send_ctx.as_ref().map(|c|c as &dyn crate::owned_async::DirectSendHost);
+  let mut burst:Option<crate::async_actor::FastBurst>=None;
+  let mut notify_local=false;
+  let max_turns=512usize;
+  for _ in 0..max_turns{
+   if !state.stopping&&state.core.at_handler_boundary()&&
+    (self.gate.pauses_shell_type(self.actor_type)||self.gate.pause_release_mailbox.load(Ordering::Acquire)){
+    state.scheduled=false;self.scheduled_atomic.store(false,Ordering::Release);return (false,notify_local);
    }
-   Poll::Idle|Poll::Finished{..} if state.stopping=>{self.close_locked(state);return (false,true);},
-   Poll::Idle=>{},Poll::Yielded|Poll::Finished{..}=>{},
+   let polled=if state.core.can_fast_direct(){
+    if let Some(msg)=unsafe{self.direct_inbox.pop()}{
+     match state.core.run_direct_fast(msg.handler,msg.arguments,msg.options,slice,send_host,&mut burst){
+      Ok(polled)=>polled,
+      Err((args,opts))=>{
+       let _=state.core.admit_direct_send(msg.handler,args,opts);
+       state.core.poll_with_send(slice,send_host)
+      }
+     }
+    }else{
+     Poll::Idle
+    }
+   }else{
+    state.core.poll_with_send(slice,send_host)
+   };
+   if matches!(polled,Poll::Finished{has_waiter:true,..}){notify_local=true;}
+   if self.close_failed_turn(state){return (false,true);}
+   state.core.apply_pending_upgrade();
+   match polled{
+    Poll::Awaiting(_)=>{
+     if let Some(request)=state.core.take_request(){
+      if let Err(fault)=self.register(state,request){
+       state.core.abort_current(fault);
+       if self.close_failed_turn(state){return (false,true);}
+      }else if state.wait.is_none(){
+       // Synchronous fast-path effect (std_table / std_atomic / direct send)
+       // resumed immediately without parking — continue executing in this slice!
+       continue;
+      }
+     }else{
+      return (true,notify_local);
+     }
+     break;
+    }
+    Poll::Idle|Poll::Finished{..} if state.stopping=>{self.close_locked(state);return (false,true);},
+    Poll::Finished{..}=>{
+     if state.wait.is_some(){break;}
+     if state.core.pending()==0&&self.direct_inbox.is_empty(){break;}
+    },
+    Poll::Idle|Poll::Yielded=>break,
+   }
   }
-  let again=state.wait.is_none()&&state.core.pending()>0;
-  if !again{state.scheduled=false;}(again,notify_local)
+  drop(burst);
+  state.core.flush_hot_state();
+  let again=state.wait.is_none()&&(state.core.pending()>0||!self.direct_inbox.is_empty());
+  if !again{
+   state.scheduled=false;
+   self.scheduled_atomic.store(false,Ordering::Release);
+   // Double-check against a concurrent wait-free producer that pushed just
+   // before `scheduled_atomic` was cleared.
+   if state.wait.is_none()&&!self.direct_inbox.is_empty()
+    &&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
+    state.scheduled=true;
+    return (true,notify_local);
+   }
+  }
+  (again,notify_local)
  }
 }
 impl Runnable for ScheduledActor{
@@ -690,9 +916,8 @@ impl Drop for ScheduledActor{fn drop(&mut self){self.close_locked(&mut lock(&sel
 
 /// One host-owned effect intent; request data is borrowed to keep the
 /// completion shape and correlation immutable across external execution.
-pub struct Effect{request:AwaitRequest,waits:Arc<WaitRegistry>,ticket:WaitTicket,id:u128,submitted:bool,options:Options,owner:Weak<ScheduledActor>,scope:Weak<AtomicBool>,resources:Option<crate::shared_resources::Lease>,created:Instant,operation_deadline:Option<Instant>}
+pub struct Effect{request:AwaitRequest,waits:Arc<WaitRegistry>,ticket:WaitTicket,id:u128,submitted:bool,options:Options,owner:Weak<ScheduledActor>,scope:Weak<AtomicBool>,created:Instant,operation_deadline:Option<Instant>}
 impl Effect{
- pub(crate) fn retain_shared_cell(&self,id:u64){if let Some(resources)=&self.resources{resources.add_cell(id);}}
  pub(crate) fn task_scope(&self)->Weak<AtomicBool>{self.scope.clone()}
  pub(crate) fn io_deadline(&mut self)->Result<Instant,Fault>{
   if let Some(at)=self.operation_deadline{return Ok(at);}
@@ -731,10 +956,7 @@ impl Effect{
    (None,None)=>Ok(Vec::new()),_=>Err(invalid("effect reply type mismatch")),
   };
   match encoded{
-   Ok(bytes) if bytes.len()<=1024*1024=>{
-    if let (Some(resources),Some(shape),Some(value))=(&self.resources,&self.request.result_shape,&reply){resources.add(shape,value);}
-    Ok(Reply{waits:Arc::clone(&self.waits),ticket:self.ticket,id:self.id,bytes,_resources:self.resources.clone()})
-   },
+   Ok(bytes) if bytes.len()<=1024*1024=>Ok(Reply{waits:Arc::clone(&self.waits),ticket:self.ticket,id:self.id,bytes}),
    Ok(_)=>Err((invalid("effect reply exceeds 1 MiB"),self,reply)),Err(error)=>Err((error,self,reply)),
   }
  }
@@ -746,16 +968,13 @@ impl Effect{
   let encoded=self.request.result_shape.as_ref().ok_or_else(||invalid("receive needs a value result"))
    .and_then(|shape|value_wire::encode(shape,reply).map_err(|error|invalid(error.0)));
   match encoded{
-   Ok(bytes) if bytes.len()<=1024*1024=>{
-    if let (Some(resources),Some(shape))=(&self.resources,&self.request.result_shape){resources.add(shape,reply);}
-    Ok(Reply{waits:Arc::clone(&self.waits),ticket:self.ticket,id:self.id,bytes,_resources:self.resources.clone()})
-   },
+   Ok(bytes) if bytes.len()<=1024*1024=>Ok(Reply{waits:Arc::clone(&self.waits),ticket:self.ticket,id:self.id,bytes}),
    Ok(_)=>Err((invalid("receive reply exceeds 1 MiB"),self)),Err(fault)=>Err((fault,self)),
   }
  }
 }
 impl Drop for Effect{fn drop(&mut self){if !self.submitted{self.waits.cancel_unsubmitted_rpc_effect(self.ticket,self.id);}}}
-pub struct Reply{waits:Arc<WaitRegistry>,ticket:WaitTicket,id:u128,bytes:Vec<u8>,_resources:Option<crate::shared_resources::Lease>}
+pub struct Reply{waits:Arc<WaitRegistry>,ticket:WaitTicket,id:u128,bytes:Vec<u8>}
 impl Reply{
  pub(crate) fn is_pending(&self)->bool{self.waits.is_pending(self.ticket)}
  pub(crate) fn cancel_wait(&self){let _=self.waits.cancel_or_expire(self.ticket);}

@@ -139,7 +139,6 @@ impl Session{
  pub fn is_stopped(&self)->bool{self.stopped||self.root.is_closed()}
  pub fn closed_reason(&self)->Option<&'static str>{self.closed_reason}
  pub fn lifecycle_stats(&self)->ucell_nested_vm::scheduled_actor::LifecycleStats{self.service.maintain();self.service.lifecycle_stats()}
- pub fn shared_stats(&self)->ucell_nested_vm::shared_resources::Stats{self.service.shared_stats()}
  pub fn exit_reason(&self)->Option<ucell_nested_vm::scheduled_actor::ExitReason>{self.root.exit_reason()}
  fn idle(&self)->bool{self.service.pending()==0&&self.service.local_stats().is_none_or(|stats|stats.inflight==0)}
  /// Calls are deliberately serialized through &mut self. No request may

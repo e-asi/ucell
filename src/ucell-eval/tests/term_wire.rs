@@ -34,7 +34,7 @@ fn public_term_wire_roundtrip_runs_in_mir_and_cranelift() {
         if entry.ends_with("std_term__binary_to_term") {
             let direct = program.run_with_engine(
                 entry,
-                &[Value::Bytes(b"UCT\x01\0".to_vec())],
+                &[Value::Bytes(b"UCT\x01\0".to_vec().into())],
                 Options::default(),
                 Engine::CraneliftJit,
             );
@@ -50,7 +50,7 @@ fn public_term_wire_roundtrip_runs_in_mir_and_cranelift() {
         if entry.ends_with("std_term__term_to_binary") {
             // No child is decodable. The container's minimum node count must
             // reject it before unboxing children or collecting all Map keys.
-            let invalid_child = Value::Record(vec![Value::Bytes(Vec::new())]);
+            let invalid_child = Value::Record(vec![Value::Bytes(Vec::new().into())]);
             let too_many = Value::Vector {
                 elements: vec![invalid_child.clone(); 4096],
                 capacity: 4096,
@@ -88,7 +88,7 @@ fn public_term_wire_roundtrip_runs_in_mir_and_cranelift() {
         } else {
             // Map{'ok' => List[Tuple[Nil, Binary(00 ff)]]} exercises multiple
             // arena lifetimes, both directions and the atom-allowlist entry.
-            let wire = Value::Bytes(b"UCT\x01\x0a\x01\0\0\0\x05\x02\0\0\0ok\x08\x01\0\0\0\x09\x02\0\0\0\0\x07\x02\0\0\0\0\xff".to_vec());
+            let wire = Value::Bytes(b"UCT\x01\x0a\x01\0\0\0\x05\x02\0\0\0ok\x08\x01\0\0\0\x09\x02\0\0\0\0\x07\x02\0\0\0\0\xff".to_vec().into());
             let mut args = vec![wire.clone()];
             if entry.ends_with("_with_atoms") {
                 args.push(Value::Vector {
@@ -145,7 +145,7 @@ fn packed_nil_nodes_respect_decode_memory_limits() {
     let mut bytes = b"UCT\x01\x08".to_vec();
     bytes.extend(256u32.to_le_bytes());
     bytes.resize(bytes.len() + 256, 0);
-    let args = [Value::Bytes(bytes)];
+    let args = [Value::Bytes(bytes.into())];
     for engine in [Engine::Mir, Engine::CraneliftJit] {
         let ok = program.run_with_engine("count", &args, Options::default(), engine);
         assert_eq!(ok.reply, Some(Value::U64(257)));

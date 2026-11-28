@@ -65,7 +65,7 @@ impl Actor{
   if self.queued_upgrade.is_some(){return Err(invalid("an async Actor upgrade is already pending"));}
   self.validate_upgrade(&next,&image)?;
   let receipt=Upgrade{version:image.version,schema:image.state_schema,state:Arc::new(Mutex::new(UpgradeStatus::Pending))};
-  self.queued_upgrade=Some(Queued{plan:next,image,receipt:receipt.clone()});
+  self.queued_upgrade=Some(Box::new(Queued{plan:next,image,receipt:receipt.clone()}));
   self.apply_pending_upgrade();Ok(receipt)
  }
  pub fn cancel_upgrade(&mut self,receipt:&Upgrade)->bool{

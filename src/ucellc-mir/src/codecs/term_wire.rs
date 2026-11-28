@@ -291,7 +291,7 @@ pub(super) fn decode(input: &[u8], allowed: &[Value]) -> Result<Value, String> {
             Value::Float(FloatValue::F64(bits)),
             Value::Atom(atom),
             Value::Text(text),
-            Value::Bytes(binary),
+            Value::Bytes(binary.into()),
         ]))));
     }
     tree.finish()?;

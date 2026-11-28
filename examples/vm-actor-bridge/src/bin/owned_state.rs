@@ -19,7 +19,7 @@ fn main(){
  let actor=CooperativeVmActor::spawn(&vm,8,Arc::clone(&plan),image,
   plan.contract().state_initial.clone(),8).expect("cooperative Owned Actor");
  for (index,title,bytes) in [(1,"first",vec![0,255]),(2,"second",vec![42])]{
-  let reply=actor.try_call(1,vec![Value::Text(title.into()),Value::Bytes(bytes)])
+  let reply=actor.try_call(1,vec![Value::Text(title.into()),Value::Bytes(bytes.into())])
    .expect("Add admission").recv_timeout(Duration::from_secs(5))
    .expect("Add completion").expect("Add succeeded");
   assert_eq!(reply,WireValue::U64(index));
@@ -35,7 +35,7 @@ fn main(){
   .recv_timeout(Duration::from_secs(5)).expect("Reset completion").expect("Reset succeeded");
  let shape=plan.contract().handlers.iter().find(|handler|handler.id==5)
   .and_then(|handler|handler.output.as_ref()).expect("Reset return shape");
- assert_eq!(decode_typed(shape,&reset).unwrap(),Value::Bytes(vec![0,255,42]));
+ assert_eq!(decode_typed(shape,&reset).unwrap(),Value::Bytes(vec![0,255,42].into()));
  // The returned snapshot owns independent values after clearing Actor state.
  assert_eq!(elements.len(),2);
  println!("Owned Actor committed {} revisions in {} slices",

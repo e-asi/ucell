@@ -235,10 +235,10 @@ fn private_batch_reuse_preserves_capacity_snapshots_and_aliases() {
         assert_eq!(out.stats.backend,"cranelift-jit");
     }
     for i in [0,3] {
-        assert_matches_mir(&program,"bytes",&[Value::Bytes(vec![1,2,3]),Value::I64(i)]);
+        assert_matches_mir(&program,"bytes",&[Value::Bytes(vec![1,2,3].into()),Value::I64(i)]);
     }
     for i in [-1,4] {
-        let out=program.run_with_engine("bytes",&[Value::Bytes(vec![1,2,3]),Value::I64(i)],Options::default(),Engine::CraneliftJit);
+        let out=program.run_with_engine("bytes",&[Value::Bytes(vec![1,2,3].into()),Value::I64(i)],Options::default(),Engine::CraneliftJit);
         assert!(matches!(out.error,Some(Error::InvalidValue(_))));
     }
     let out=program.run_with_engine("batch",&[Value::U64(16_384)],
@@ -566,9 +566,9 @@ fn codecs_match_mir_for_valid_inputs_errors_and_limits() {
     "#);
     for (name, arg) in [
         ("encode", Value::Text("中文🌍".into())),
-        ("decode", Value::Bytes("中文🌍".as_bytes().to_vec())),
-        ("decode", Value::Bytes(vec![0xff])),
-        ("hex", Value::Bytes(vec![0, 0xab, 0xff])),
+        ("decode", Value::Bytes("中文🌍".as_bytes().to_vec().into())),
+        ("decode", Value::Bytes(vec![0xff].into())),
+        ("hex", Value::Bytes(vec![0, 0xab, 0xff].into())),
         ("unhex", Value::Text("00aBff".into())),
         ("unhex", Value::Text("fg".into())),
         ("parse", Value::Text(r#"{"list":[1,true]}"#.into())),
@@ -584,7 +584,7 @@ fn codecs_match_mir_for_valid_inputs_errors_and_limits() {
             if engine == Engine::CraneliftJit { assert_eq!(out.stats.backend, "cranelift-jit"); }
         }
     }
-    let input = [Value::Bytes(vec![42; 1024])];
+    let input = [Value::Bytes(vec![42; 1024].into())];
     for (options, expected) in [
         (Options { fuel: 128, ..Options::default() }, Error::FuelExceeded),
         (Options { max_memory_bytes: 8192, ..Options::default() }, Error::MemoryExceeded),
@@ -595,7 +595,7 @@ fn codecs_match_mir_for_valid_inputs_errors_and_limits() {
         }
     }
     // Hex encoding returns String directly, so exceeding its limit is a VM error.
-    let oversized = [Value::Bytes(vec![0; ucellc_mir::codecs::MAX_BYTES / 2 + 1])];
+    let oversized = [Value::Bytes(vec![0; ucellc_mir::codecs::MAX_BYTES / 2 + 1].into())];
     for engine in [Engine::Mir, Engine::CraneliftJit] {
         let options = Options { fuel: 10_000_000, max_memory_bytes: 64 << 20, ..Options::default() };
         let out = program.run_with_engine("hex", &oversized, options, engine);
@@ -653,7 +653,7 @@ fn every_standard_value_primitive_runs_on_cranelift() {
                 "std::http::decode_chunked" => b"2\r\nok\r\n0\r\n\r\n",
                 "std::binary::read_f64" => b"12345678",
                 _ => b"ok",
-            }.to_vec()),
+            }.to_vec().into()),
             "Json" => json(match name {
                 "std::http::build_request" | "std::http::build_response" => "{}",
                 "std::http::header" => r#"{"headers":{"host":"localhost"}}"#,
@@ -670,14 +670,14 @@ fn every_standard_value_primitive_runs_on_cranelift() {
                 let value = if name == "std::term::encode_tokens" {
                     return Value::Vector { capacity: 1, elements: vec![Value::Ok(Box::new(Value::Record(vec![
                         Value::U64(0), Value::U64(0), Value::I64(0), Value::Float(FloatValue::F64(0)),
-                        Value::Atom("nil".into()), Value::Text(String::new()), Value::Bytes(vec![]),
+                        Value::Atom("nil".into()), Value::Text(String::new()), Value::Bytes(vec![].into()),
                     ])))] };
                 } else if name == "std::term::decode_tokens" {
                     Value::Atom("ok".into())
                 } else if name == "std::binary::concat_parts" {
-                    Value::Bytes(vec![0, 255])
+                    Value::Bytes(vec![0, 255].into())
                 } else if name == "std::zip::create" {
-                    Value::Record(vec![Value::Text("a.txt".into()), Value::Bytes(vec![1, 2])])
+                    Value::Record(vec![Value::Text("a.txt".into()), Value::Bytes(vec![1, 2].into())])
                 } else {
                     json(r#"{"k":1}"#)
                 };
@@ -720,11 +720,11 @@ fn binary_concat_codec_preserves_arguments_and_limits_on_cranelift() {
             return std::binary::concat(value, value);
         }
     "#);
-    assert_matches_mir(&program, "aliases", &[Value::Bytes(vec![0, 255])]);
+    assert_matches_mir(&program, "aliases", &[Value::Bytes(vec![0, 255].into())]);
     let half = ucellc_mir::codecs::MAX_BYTES / 2;
-    let at_limit = [Value::Bytes(vec![0; half]), Value::Bytes(vec![1; half])];
+    let at_limit = [Value::Bytes(vec![0; half].into()), Value::Bytes(vec![1; half].into())];
     assert_matches_mir(&program, "concat", &at_limit);
-    let too_large = [Value::Bytes(vec![0; half]), Value::Bytes(vec![1; half + 1])];
+    let too_large = [Value::Bytes(vec![0; half].into()), Value::Bytes(vec![1; half + 1].into())];
     let mir = program.run_with_engine("concat", &too_large, Options::default(), Engine::Mir);
     let jit = program.run_with_engine("concat", &too_large, Options::default(), Engine::CraneliftJit);
     assert!(mir.error.is_some());
@@ -734,7 +734,7 @@ fn binary_concat_codec_preserves_arguments_and_limits_on_cranelift() {
         (Options { fuel: 128, ..Options::default() }, Error::FuelExceeded),
         (Options { max_memory_bytes: 8192, ..Options::default() }, Error::MemoryExceeded),
     ] {
-        let inputs = [Value::Bytes(vec![0; 1024]), Value::Bytes(vec![1; 1024])];
+        let inputs = [Value::Bytes(vec![0; 1024].into()), Value::Bytes(vec![1; 1024].into())];
         let jit = program.run_with_engine("concat", &inputs, options, Engine::CraneliftJit);
         assert_eq!(jit.error, Some(expected));
         assert_eq!(jit.stats.backend, "cranelift-jit");
@@ -751,7 +751,7 @@ fn aggregate_codec_preflights_repeated_buffer_handles() {
             return std::binary::concat_parts(parts);
         }
     "#);
-    let inputs = [Value::Bytes(vec![9; 1024])];
+    let inputs = [Value::Bytes(vec![9; 1024].into())];
     assert_matches_mir(&program, "join", &inputs);
     let options = Options { max_memory_bytes: 32 * 1024, ..Options::default() };
     let jit = program.run_with_engine("join", &inputs, options, Engine::CraneliftJit);
@@ -776,7 +776,7 @@ fn tcp_wait_resumes_into_a_cranelift_codec_segment() {
     let mut frame = Frame::with_executable(
         image,
         Arc::clone(&executable),
-        &[Value::U64(1), Value::Bytes(vec![1, 2])],
+        &[Value::U64(1), Value::Bytes(vec![1, 2].into())],
         AsyncOptions::default(),
     ).unwrap();
     // Even a single scheduling tick runs native code before the socket wait.
@@ -787,9 +787,9 @@ fn tcp_wait_resumes_into_a_cranelift_codec_segment() {
     assert_eq!(request.callee, "std::net::tcp_read");
     assert_eq!(request.arguments, [Value::U64(1), Value::U64(32)]);
     assert!(executable.is_jit_compiled("join"));
-    frame.resume(ticket, Some(Value::Ok(Box::new(Value::Bytes(vec![3]))))).unwrap();
+    frame.resume(ticket, Some(Value::Ok(Box::new(Value::Bytes(vec![3].into()))))).unwrap();
     let finished = (0..16).map(|_| frame.poll(4096)).find(|poll| *poll != Poll::Yielded);
-    assert_eq!(finished, Some(Poll::Complete(Some(Value::Ok(Box::new(Value::Bytes(vec![1, 2, 3])))))));
+    assert_eq!(finished, Some(Poll::Complete(Some(Value::Ok(Box::new(Value::Bytes(vec![1, 2, 3].into())))))));
     assert_eq!(frame.statistics().backend, "cranelift-jit");
 }
 
@@ -1609,7 +1609,7 @@ fn host_heap_validates_portable_nodes_and_meters_resident_payloads() {
         assert_eq!(out.stats.backend, "cranelift-jit");
         out
     };
-    let data = Value::Bytes(vec![42; 8192]);
+    let data = Value::Bytes(vec![42; 8192].into());
     let name = heap_codec::name(&ValueShape::Binary, false).unwrap();
     let Value::Ok(wire) = heap_codec::execute(&name, &[&data]).unwrap() else { panic!() };
     let portable = Value::Record(vec![*wire]);
@@ -1624,7 +1624,7 @@ fn host_heap_validates_portable_nodes_and_meters_resident_payloads() {
         let low_fuel = Options { fuel: 128, ..Options::default() };
         assert_eq!(jit("size", args, low_fuel).error, Some(Error::FuelExceeded));
     }
-    let malformed = Value::Record(vec![Value::Bytes(vec![1, 2])]);
+    let malformed = Value::Record(vec![Value::Bytes(vec![1, 2].into())]);
     assert_matches_mir(&program, "size", &[malformed]);
     for invalid in [vec![], vec![Value::Bool(false)]] {
         let expected = program.run_with_engine("size", &invalid, Options::default(), Engine::Mir);
@@ -2534,14 +2534,14 @@ fn erlang_tier2_value_builtins_run_on_cranelift_jit_and_enforce_fuel_and_memory(
         }
     "#);
 
-    let payload = Value::Bytes(b"erlang-jit-codec-payload-".repeat(16));
+    let payload = Value::Bytes(b"erlang-jit-codec-payload-".repeat(16).into());
     assert_matches_mir(&program, "zlib_roundtrip", std::slice::from_ref(&payload));
     assert_matches_mir(&program, "zip_roundtrip", std::slice::from_ref(&payload));
     assert_matches_mir(&program, "crypto_and_re", &[payload.clone(), Value::Text("a12,b34".into())]);
 
     // Verify byte-scaled fuel and memory limits on Cranelift JIT
-    let small = Value::Bytes(b"x".repeat(64));
-    let large = Value::Bytes(b"x".repeat(8192));
+    let small = Value::Bytes(b"x".repeat(64).into());
+    let large = Value::Bytes(b"x".repeat(8192).into());
     let small_out = program.run_with_engine("zlib_roundtrip", &[small], Options::default(), Engine::CraneliftJit);
     let large_out = program.run_with_engine("zlib_roundtrip", std::slice::from_ref(&large), Options::default(), Engine::CraneliftJit);
     assert_eq!(small_out.stats.backend, "cranelift-jit");
@@ -2818,7 +2818,7 @@ fn review_regressions_single_binary_budget_and_byte_range() {
             std::text::decode_utf8(sub).
     "#);
     let opts = Options { max_memory_bytes: 64 * 1024, ..Options::default() };
-    let big = Value::Bytes(vec![b'A'; 4096]);
+    let big = Value::Bytes(vec![b'A'; 4096].into());
     let res = slice_prog.run_with_engine("decode_one", std::slice::from_ref(&big), opts.clone(), Engine::CraneliftJit);
     assert_eq!(res.error, None, "1-byte CowBinary slice should not be charged 4 KiB codec budget");
     assert_eq!(res.reply, Some(Value::Ok(Box::new(Value::Text("A".into())))));

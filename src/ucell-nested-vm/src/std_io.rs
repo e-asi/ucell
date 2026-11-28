@@ -263,21 +263,21 @@ fn socket_request(effect:&mut Effect)->io::Result<sockets::Request>{
    let Some(Value::U64(limit))=args.next()else{return Err(input("frame read limit missing"));};
    sockets::Request::ReadFrame2(handle,limit as usize)
   },
-  builtins::TCP_READ_UNTIL|builtins::TCP_UNTIL_SHUTDOWN=>{let Some(Value::Bytes(delimiter))=args.next()else{return Err(input("socket read delimiter missing"))};let Some(Value::U64(limit))=args.next()else{return Err(input("socket read limit missing"))};sockets::Request::ReadUntil(handle,limit as usize,delimiter)},
-  builtins::TCP_WRITE=>{let Some(Value::Bytes(bytes))=args.next()else{return Err(input("socket write bytes missing"))};sockets::Request::Write(handle,bytes)},
+  builtins::TCP_READ_UNTIL|builtins::TCP_UNTIL_SHUTDOWN=>{let Some(Value::Bytes(delimiter))=args.next()else{return Err(input("socket read delimiter missing"))};let Some(Value::U64(limit))=args.next()else{return Err(input("socket read limit missing"))};sockets::Request::ReadUntil(handle,limit as usize,delimiter.into_vec())},
+  builtins::TCP_WRITE=>{let Some(Value::Bytes(bytes))=args.next()else{return Err(input("socket write bytes missing"))};sockets::Request::Write(handle,bytes.into_vec())},
   builtins::TCP_WRITE_VECTORED=>{
    let Some(Value::Vector{elements,..})=args.next()else{return Err(input("socket vectored write chunks missing"))};
    let mut chunks=Vec::with_capacity(elements.len());
    for item in elements{
     let Value::Bytes(bytes)=item else{return Err(input("vectored write chunk must be Binary"))};
-    chunks.push(bytes);
+    chunks.push(bytes.into_vec());
    }
    sockets::Request::WriteVectored(handle,chunks)
   },
-  builtins::TCP_WRITE_FRAME|builtins::TCP_WRITE_LINE=>{let Some(Value::Bytes(bytes))=args.next()else{return Err(input("frame write bytes missing"))};if name==builtins::TCP_WRITE_FRAME{sockets::Request::WriteFrame(handle,bytes)}else{sockets::Request::WriteLine(handle,bytes)}},
+  builtins::TCP_WRITE_FRAME|builtins::TCP_WRITE_LINE=>{let Some(Value::Bytes(bytes))=args.next()else{return Err(input("frame write bytes missing"))};if name==builtins::TCP_WRITE_FRAME{sockets::Request::WriteFrame(handle,bytes.into_vec())}else{sockets::Request::WriteLine(handle,bytes.into_vec())}},
   builtins::TCP_WRITE_FRAME2=>{
    let Some(Value::Bytes(bytes))=args.next()else{return Err(input("frame write bytes missing"));};
-   sockets::Request::WriteFrame2(handle,bytes)
+   sockets::Request::WriteFrame2(handle,bytes.into_vec())
   },
   _=>return Err(input("unknown socket operation")),
  })
@@ -297,8 +297,8 @@ fn socket_completion(job:Job,result:io::Result<sockets::Value>,sockets:&mut sock
  let owner=SocketOwner::for_effect(&job.effect,job.effect.socket_owner());
  let mut created=None;let result=result.map(|value|match value{
   sockets::Value::Handle(handle)=>{created=Some(handle);Value::U64(handle)},sockets::Value::Count(count)=>Value::U64(count),
-  sockets::Value::Closed(flag)|sockets::Value::OptionValue(flag)=>Value::Bool(flag),sockets::Value::Address(address)=>Value::Text(address),sockets::Value::Bytes(bytes)=>Value::Bytes(bytes),
-  sockets::Value::Frame(bytes)=>bytes.map(|bytes|Value::Some(Box::new(Value::Bytes(bytes)))).unwrap_or(Value::None),
+  sockets::Value::Closed(flag)|sockets::Value::OptionValue(flag)=>Value::Bool(flag),sockets::Value::Address(address)=>Value::Text(address),sockets::Value::Bytes(bytes)=>Value::Bytes(bytes.into()),
+  sockets::Value::Frame(bytes)=>bytes.map(|bytes|Value::Some(Box::new(Value::Bytes(bytes.into())))).unwrap_or(Value::None),
  }).map_err(|error|error.to_string());
  if let Some(mut completed)=complete(job,result){if let Some(handle)=created{owners.insert(handle,owner);}completed.socket=created;replies.push_back(completed);}else if let Some(handle)=created{sockets.close(handle);}
 }
@@ -381,7 +381,7 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut reactor:Reactor,mut sockets
     };
     let id=next;let Some(after)=next.checked_add(1) else{job.effect.cancel_wait();continue;};next=after;
     let result=address.parse::<SocketAddr>().map_err(|_|input("tcp_exchange needs a numeric IP:port address"))
-     .and_then(|address|reactor.submit(id,address,bytes,limit as usize,job.deadline));
+     .and_then(|address|reactor.submit(id,address,bytes.into_vec(),limit as usize,job.deadline));
     match result{Ok(())=>{network.insert(id,job);},Err(error)=>{if let Some(reply)=complete(job,Err(error.to_string())){replies.push_back(reply);}}}
    }else{
     if !job.effect.begin_submission(){continue;}
@@ -435,7 +435,7 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut reactor:Reactor,mut sockets
   match reactor.poll(Duration::ZERO){
    Ok(results)=>for result in results{
     if let Some(job)=network.remove(&result.id){
-     if let Some(reply)=complete(job,result.result.map(Value::Bytes).map_err(|error|error.to_string())){replies.push_back(reply);}
+     if let Some(reply)=complete(job,result.result.map(Value::bytes).map_err(|error|error.to_string())){replies.push_back(reply);}
     }
    },
    Err(_)=>break,
@@ -512,7 +512,7 @@ fn file_operation(shared:&Shared,callee:&str,arguments:Vec<Value>,cancel:&Atomic
  if callee==builtins::FS_SIZE{return Ok(Value::U64(path.metadata()?.len()));}
  let data=arguments.next().ok_or_else(||input("file data/limit missing"))?;
  if write{
-  let bytes=match data{Value::Bytes(bytes)=>bytes,Value::Text(text)=>text.into_bytes(),_=>return Err(input("write data missing"))};
+  let bytes=match data{Value::Bytes(bytes)=>bytes,Value::Text(text)=>text.into_bytes().into(),_=>return Err(input("write data missing"))};
   let mut file=OpenOptions::new().write(true).create(true).append(append).truncate(!append).open(path)?;
   for chunk in bytes.chunks(16*1024){check(shared,cancel,deadline)?;file.write_all(chunk)?;}
   check(shared,cancel,deadline)?;file.flush()?;Ok(Value::U64(bytes.len() as u64))
@@ -522,7 +522,7 @@ fn file_operation(shared:&Shared,callee:&str,arguments:Vec<Value>,cancel:&Atomic
   let ranged=callee==builtins::FS_READ_RANGE;
   let limit=if ranged{
    let Some(Value::U64(limit))=arguments.next() else{return Err(input("range limit missing"));};
-   if first>=file.metadata()?.len(){return Ok(Value::Bytes(vec![]));}
+   if first>=file.metadata()?.len(){return Ok(Value::Bytes(vec![].into()));}
    file.seek(SeekFrom::Start(first))?;
    limit
   }else{first} as usize;
@@ -541,6 +541,6 @@ fn file_operation(shared:&Shared,callee:&str,arguments:Vec<Value>,cancel:&Atomic
    }
   }
   if callee==builtins::FS_READ_TEXT{String::from_utf8(bytes).map(Value::Text).map_err(|_|io::Error::new(io::ErrorKind::InvalidData,"file is not valid UTF-8"))}
-  else{Ok(Value::Bytes(bytes))}
+  else{Ok(Value::Bytes(bytes.into()))}
  }
 }

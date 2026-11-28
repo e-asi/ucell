@@ -254,7 +254,7 @@ pub fn extract(archive: &[u8]) -> Result<Value> {
         if total_bytes > MAX_BYTES {
             return Err("zip extracted output exceeds 512KiB limit".into());
         }
-        elements.push(Value::Record(vec![Value::Text(e.name), Value::Bytes(body)]));
+        elements.push(Value::Record(vec![Value::Text(e.name), Value::Bytes(body.into())]));
     }
     Ok(Value::Vector { capacity: elements.len(), elements })
 }

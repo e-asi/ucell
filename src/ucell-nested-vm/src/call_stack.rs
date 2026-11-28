@@ -62,9 +62,6 @@ impl Prepared{
 }
 fn invalid(message:impl Into<String>)->Fault{Fault::InvalidPlan(message.into())}
 impl State{
- pub(crate) fn trace_shared(&self,domain:u64,roots:&mut crate::shared_resources::Edges){
-  for parent in &self.parents{for(shape,value)in parent.function.kinds.iter().zip(&parent.registers){if let Some(value)=value{crate::shared_resources::trace(shape,value,domain,&mut roots.cells);crate::shared_resources::trace_refs(shape,value,&mut roots.refs);}}}
- }
  pub(crate) fn bytes(&self)->usize{self.bytes}
  pub(crate) fn clear(&mut self){self.parents.clear();self.spare.clear();self.spare_bytes=0;self.bytes=0;self.storage_bytes=0;}
  fn callee(&self,pc:Cursor)->Option<usize>{
@@ -114,10 +111,6 @@ impl Machine{
   let loc=self.function.location(self.cursor.block,self.cursor.next_op);
   locations.push((crate::service_events::clipped(&self.function.name,512),self.cursor.block,self.cursor.next_op,self.function.file.clone(),loc));
   locations
- }
- pub(crate) fn trace_shared(&self,domain:u64,roots:&mut crate::shared_resources::Edges){
-  for(shape,value)in self.function.kinds.iter().zip(&self.registers){if let Some(value)=value{crate::shared_resources::trace(shape,value,domain,&mut roots.cells);crate::shared_resources::trace_refs(shape,value,&mut roots.refs);}}
-  if let Some(calls)=&self.calls{calls.trace_shared(domain,roots);}
  }
  /// Only continuation bookkeeping is allowed here. Computational operations
  /// must have a compiled checkpoint; there is no interpreter fallback.
@@ -220,9 +213,15 @@ impl Machine{
   Self::with_prepared_functions_owned(code,prepared,parameters.to_vec())
  }
  pub(crate) fn with_prepared_functions_owned(code:Arc<CodeImage>,prepared:&Prepared,parameters:Vec<Value>)->Result<Self,Fault>{
-  let mut machine=Self::frame_owned(code,Arc::clone(&prepared.function),&HashMap::new(),parameters,prepared.function.recoverable,true)?;
+  Self::with_prepared_functions_reusing(code,prepared,parameters,false,RegisterBuffers::default())
+ }
+ pub(crate) fn with_prepared_functions_reusing(code:Arc<CodeImage>,prepared:&Prepared,parameters:Vec<Value>,verified:bool,buffers:RegisterBuffers)->Result<Self,Fault>{
+  let mut machine=Self::frame_owned_reusing(code,Arc::clone(&prepared.function),&HashMap::new(),parameters,prepared.function.recoverable,true,verified,buffers)?;
   machine.vectors=prepared.vectors.clone();
   machine.jit=Some(Arc::clone(&prepared.jit));
+  if let Some(body)=prepared.targets[prepared.entry].compiled.get(){
+   machine.active_body=Some((Arc::clone(&prepared.function),Arc::clone(body)));
+  }
   if prepared.needs_calls{machine.calls=Some(State{functions:Arc::clone(&prepared.functions),targets:prepared.targets.clone(),current:prepared.entry,parents:Vec::new(),spare:Vec::new(),spare_bytes:0,bytes:0,storage_bytes:0});}
   Ok(machine)
  }

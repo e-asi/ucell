@@ -111,7 +111,7 @@ impl State{
   let Some(binding)=self.imports.get(id).cloned() else{return fail(invalid("stale RemoteRef"),job)};
   if binding.actor_type!=contract.actor_type_id||binding.version!=contract.version||binding.directory!=contract.directory_hash{return fail(invalid("RemoteRef contract mismatch"),job);}
   if let Err(fault)=self.room(job.caller){return fail(fault,job);}
-  let bytes=match self.reserve(MESSAGE_BYTES){Ok(value)=>value,Err(fault)=>return fail(fault,job)};
+  let bytes=match self.reserve(job.caller,reply_reservation_bytes(signature.output.as_ref().unwrap())){Ok(value)=>value,Err(fault)=>return fail(fault,job)};
   let selected=match Reference::fresh(){Ok(value)=>value,Err(_)=>return fail(invalid("remote Ref allocation failed"),job)};
   let payload=match contract.encode_message(handler,u128::from(selected.parts()[2]),&arguments[1..]){Ok(bytes) if bytes.len()<=rpc::MAX_BODY=>bytes,_=>return fail(invalid("remote request encoding/size limit"),job)};
   let mut options=owner.remote_options(job.effect.execution_options());options.cancel=None;
@@ -122,7 +122,7 @@ impl State{
    Err((fault,effect,_))=>{effect.fail(fault);drop(receipt);},
   }
   // Dispatch starts only after the Ref result was committed to the VM.
-  self.requests.push(Request{caller:job.caller,reference:selected,actor:contract.actor_type_id,handler,shape:signature.output.clone().unwrap(),
+  self.requests.push(Request{caller:job.caller,reference:selected,actor:contract.actor_type_id,handler,
    work:Work::Remote{binding,plan:Arc::clone(plan),payload:Some(payload),pending:None,options},_permit:job.permit,bytes:Some(bytes),start});Ok(())
  }
  pub(super) fn sweep_lookups(&mut self,owner:&Owner,ready:&mut VecDeque<Ready>){

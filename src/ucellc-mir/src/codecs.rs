@@ -167,14 +167,14 @@ fn hex_decode(input: &str) -> Result<Value> {
         if high == INVALID || low == INVALID { return Err("invalid hex".into()); }
         out.push((high << 4) | low);
     }
-    Ok(Value::Bytes(out))
+    Ok(Value::Bytes(out.into()))
 }
 
 /// Unary codecs accept borrowed buffers from either execution engine.
 pub fn execute_text_codec(op: ValueBuiltin, input: &str) -> Result<Value> {
     if input.len() > MAX_BYTES { return Err("text exceeds 512KiB".into()); }
     match op {
-        ValueBuiltin::TextEncodeUtf8 => Ok(Value::Bytes(input.as_bytes().to_vec())),
+        ValueBuiltin::TextEncodeUtf8 => Ok(Value::Bytes(input.as_bytes().to_vec().into())),
         ValueBuiltin::BinaryHexDecode => Ok(success(hex_decode(input))),
         ValueBuiltin::BinaryBase64Decode | ValueBuiltin::BinaryBase64UrlDecode => {
             let decoded = if op == ValueBuiltin::BinaryBase64Decode {
@@ -182,7 +182,7 @@ pub fn execute_text_codec(op: ValueBuiltin, input: &str) -> Result<Value> {
             } else {
                 Base64UrlUnpadded::decode_vec(input)
             };
-            Ok(success(decoded.map(Value::Bytes).map_err(|_| "invalid Base64".into())))
+            Ok(success(decoded.map(Value::bytes).map_err(|_| "invalid Base64".into())))
         }
         ValueBuiltin::TextTrim => Ok(Value::Text(input.trim().into())),
         ValueBuiltin::TextLowerAscii => Ok(Value::Text(input.to_ascii_lowercase())),
@@ -205,13 +205,13 @@ pub fn execute_binary_codec(op: ValueBuiltin, input: &[u8]) -> Result<Value> {
         ValueBuiltin::BinaryHexEncode => hex_encode(input),
         ValueBuiltin::BinaryBase64Encode => base64_encode::<Base64>(input),
         ValueBuiltin::BinaryBase64UrlEncode => base64_encode::<Base64UrlUnpadded>(input),
-        ValueBuiltin::HttpEncodeChunked => Ok(success(crate::http::encode_chunked(input).map(Value::Bytes))),
-        ValueBuiltin::ZlibCompress => Ok(success(zlib::zlib_compress(input).map(Value::Bytes))),
-        ValueBuiltin::ZlibUncompress => Ok(success(zlib::zlib_uncompress(input).map(Value::Bytes))),
-        ValueBuiltin::ZlibGzip => Ok(success(zlib::gzip_compress(input).map(Value::Bytes))),
-        ValueBuiltin::ZlibGunzip => Ok(success(zlib::gunzip_decompress(input).map(Value::Bytes))),
-        ValueBuiltin::ZlibZip => Ok(success(zlib::deflate_raw(input).map(Value::Bytes))),
-        ValueBuiltin::ZlibUnzip => Ok(success(zlib::inflate_raw(input).map(Value::Bytes))),
+        ValueBuiltin::HttpEncodeChunked => Ok(success(crate::http::encode_chunked(input).map(Value::bytes))),
+        ValueBuiltin::ZlibCompress => Ok(success(zlib::zlib_compress(input).map(Value::bytes))),
+        ValueBuiltin::ZlibUncompress => Ok(success(zlib::zlib_uncompress(input).map(Value::bytes))),
+        ValueBuiltin::ZlibGzip => Ok(success(zlib::gzip_compress(input).map(Value::bytes))),
+        ValueBuiltin::ZlibGunzip => Ok(success(zlib::gunzip_decompress(input).map(Value::bytes))),
+        ValueBuiltin::ZlibZip => Ok(success(zlib::deflate_raw(input).map(Value::bytes))),
+        ValueBuiltin::ZlibUnzip => Ok(success(zlib::inflate_raw(input).map(Value::bytes))),
         ValueBuiltin::TextDecodeUtf8 => Ok(success(std::str::from_utf8(input)
             .map(|s| Value::Text(s.into())).map_err(|_| "invalid UTF-8 byte sequence".into()))),
         _ => Err("expected unary binary codec".into()),
@@ -270,7 +270,7 @@ fn binary_split(subject: &[u8], pattern: &[u8], global: bool) -> Result<Value> {
         return Err("binary exceeds 512KiB".into());
     }
     if pattern.is_empty() {
-        return Ok(Value::Vector { elements: vec![Value::Bytes(subject.to_vec())], capacity: 1 });
+        return Ok(Value::Vector { elements: vec![Value::Bytes(subject.to_vec().into())], capacity: 1 });
     }
     let finder = memchr::memmem::Finder::new(pattern);
     let mut out = Vec::new();
@@ -278,13 +278,13 @@ fn binary_split(subject: &[u8], pattern: &[u8], global: bool) -> Result<Value> {
     while pos <= subject.len() {
         let Some(rel) = finder.find(&subject[pos..]) else { break; };
         let abs = pos + rel;
-        out.push(Value::Bytes(subject[pos..abs].to_vec()));
+        out.push(Value::Bytes(subject[pos..abs].to_vec().into()));
         pos = abs + pattern.len();
         if !global {
             break;
         }
     }
-    out.push(Value::Bytes(subject[pos..].to_vec()));
+    out.push(Value::Bytes(subject[pos..].to_vec().into()));
     Ok(Value::Vector { capacity: out.len(), elements: out })
 }
 
@@ -337,7 +337,7 @@ fn binary_copy(subject: &[u8], count: u64) -> Result<Vec<u8>> {
 
 pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
  match(builtin,args){
-  (ValueBuiltin::TermEncodeTokens,[Value::Vector{elements,..}])=>Ok(success(term_wire::encode(elements).map(Value::Bytes))),
+  (ValueBuiltin::TermEncodeTokens,[Value::Vector{elements,..}])=>Ok(success(term_wire::encode(elements).map(Value::bytes))),
   (ValueBuiltin::TermDecodeTokens,[Value::Bytes(bytes),Value::Vector{elements,..}])=>Ok(success(term_wire::decode(bytes,elements))),
   (ValueBuiltin::TextEncodeUtf8 | ValueBuiltin::BinaryHexDecode | ValueBuiltin::BinaryBase64Decode | ValueBuiltin::BinaryBase64UrlDecode |
    ValueBuiltin::TextTrim | ValueBuiltin::TextLowerAscii | ValueBuiltin::TextUpperAscii | ValueBuiltin::JsonParse,[value]) =>
@@ -349,11 +349,11 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
       execute_binary_codec(builtin, bytes(value)?),
   (ValueBuiltin::ZlibCrc32,[value]) => Ok(Value::U64(u64::from(zlib::crc32(bytes(value)?)))),
   (ValueBuiltin::ZlibAdler32,[value]) => Ok(Value::U64(u64::from(zlib::adler32(bytes(value)?)))),
-  (ValueBuiltin::ZipCreate,[Value::Vector{elements,..}]) => Ok(success(zip::create(elements).map(Value::Bytes))),
+  (ValueBuiltin::ZipCreate,[Value::Vector{elements,..}]) => Ok(success(zip::create(elements).map(Value::bytes))),
   (ValueBuiltin::ZipExtract,[value]) => Ok(success(zip::extract(bytes(value)?))),
   (ValueBuiltin::ZipListDir,[value]) => Ok(success(zip::list_dir(bytes(value)?))),
-  (ValueBuiltin::CryptoHash,[algo,data]) => Ok(success(crypto::hash(text(algo)?, bytes(data)?).map(Value::Bytes))),
-  (ValueBuiltin::CryptoMac,[algo,key,data]) => Ok(success(crypto::mac(text(algo)?, bytes(key)?, bytes(data)?).map(Value::Bytes))),
+  (ValueBuiltin::CryptoHash,[algo,data]) => Ok(success(crypto::hash(text(algo)?, bytes(data)?).map(Value::bytes))),
+  (ValueBuiltin::CryptoMac,[algo,key,data]) => Ok(success(crypto::mac(text(algo)?, bytes(key)?, bytes(data)?).map(Value::bytes))),
   (ValueBuiltin::CryptoHashEquals,[a,b]) => Ok(Value::Bool(crypto::hash_equals(bytes(a)?, bytes(b)?)?)),
   (ValueBuiltin::ReRun,[subject,pattern]) => Ok(success(re::run(text(subject)?, text(pattern)?))),
   (ValueBuiltin::ReFindAll,[subject,pattern]) => Ok(success(re::find_all(text(subject)?, text(pattern)?))),
@@ -363,15 +363,15 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
   (ValueBuiltin::CryptoAeadEncrypt,[cipher,key,iv,plaintext,aad]) =>
       Ok(success(crypto::aead_encrypt(text(cipher)?, bytes(key)?, bytes(iv)?, bytes(plaintext)?, bytes(aad)?))),
   (ValueBuiltin::CryptoAeadDecrypt,[cipher,key,iv,ciphertext,aad,tag]) =>
-      Ok(success(crypto::aead_decrypt(text(cipher)?, bytes(key)?, bytes(iv)?, bytes(ciphertext)?, bytes(aad)?, bytes(tag)?).map(Value::Bytes))),
+      Ok(success(crypto::aead_decrypt(text(cipher)?, bytes(key)?, bytes(iv)?, bytes(ciphertext)?, bytes(aad)?, bytes(tag)?).map(Value::bytes))),
   (ValueBuiltin::CryptoPbkdf2,[algo,password,salt,Value::U64(iters),Value::U64(key_len)]) =>
-      Ok(success(crypto::pbkdf2_hmac(text(algo)?, bytes(password)?, bytes(salt)?, *iters, *key_len).map(Value::Bytes))),
+      Ok(success(crypto::pbkdf2_hmac(text(algo)?, bytes(password)?, bytes(salt)?, *iters, *key_len).map(Value::bytes))),
   (ValueBuiltin::BinaryMatches,[subject,pattern]) => binary_matches(bytes(subject)?, bytes(pattern)?),
   (ValueBuiltin::BinarySplit,[subject,pattern,Value::Bool(global)]) => binary_split(bytes(subject)?, bytes(pattern)?, *global),
   (ValueBuiltin::BinaryReplace,[subject,pattern,replacement,Value::Bool(global)]) =>
-      Ok(success(binary_replace(bytes(subject)?, bytes(pattern)?, bytes(replacement)?, *global).map(Value::Bytes))),
+      Ok(success(binary_replace(bytes(subject)?, bytes(pattern)?, bytes(replacement)?, *global).map(Value::bytes))),
   (ValueBuiltin::BinaryCopy,[subject,Value::U64(count)]) =>
-      Ok(success(binary_copy(bytes(subject)?, *count).map(Value::Bytes))),
+      Ok(success(binary_copy(bytes(subject)?, *count).map(Value::bytes))),
   (ValueBuiltin::BinaryReadI64,[data,Value::U64(offset),Value::U64(bits),Value::Bool(little)]) => {
    let b=bytes(data)?;
    let rest=usize::try_from(*offset).ok().and_then(|off| b.get(off..));
@@ -403,7 +403,7 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
     64 => if *little { f.to_le_bytes().to_vec() } else { f.to_be_bytes().to_vec() },
     _ => return Err("binary encode_float supports 32 or 64 bits".into()),
    };
-   Ok(Value::Bytes(out))
+   Ok(Value::Bytes(out.into()))
   }
   (ValueBuiltin::BinaryReadF64,[data,Value::U64(offset),Value::U64(bits),Value::Bool(little)]) => {
    let b=bytes(data)?;
@@ -425,7 +425,7 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
    let ch=u32::try_from(*cp).ok().and_then(char::from_u32)
     .ok_or_else(|| "invalid Unicode scalar value for utf8 segment".to_string())?;
    let mut buf=[0u8; 4];
-   Ok(Value::Bytes(ch.encode_utf8(&mut buf).as_bytes().to_vec()))
+   Ok(Value::Bytes(ch.encode_utf8(&mut buf).as_bytes().to_vec().into()))
   }
   (ValueBuiltin::BinaryReadUtf8Char,[data,Value::U64(offset)]) => {
    let b=bytes(data)?;
@@ -442,7 +442,7 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
    Ok(some(decoded))
   }
   (ValueBuiltin::BinaryConcat,[left,right])=>
-   Ok(success(Ok(Value::Bytes(concat_binary(bytes(left)?,bytes(right)?)?)))),
+   Ok(success(Ok(Value::Bytes(concat_binary(bytes(left)?,bytes(right)?)?.into())))),
   (ValueBuiltin::BinaryConcatParts,[Value::Vector{elements,..}])=>{
    let mut size=0usize;
    for part in elements{
@@ -451,7 +451,7 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
    }
    let mut out=Vec::with_capacity(size);
    for part in elements{out.extend_from_slice(bytes(part)?);}
-   Ok(success(Ok(Value::Bytes(out))))},
+   Ok(success(Ok(Value::Bytes(out.into()))))},
   (ValueBuiltin::JsonStringify,[value])=>Ok(Value::Text(encode(&document(value)?)?)),
   (ValueBuiltin::BinaryFind | ValueBuiltin::BinaryStartsWith | ValueBuiltin::BinaryEndsWith,[data,pattern]) =>
    binary_match(builtin,bytes(data)?,bytes(pattern)?),
@@ -518,13 +518,13 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
   (ValueBuiltin::HttpParseResponse,[value])=>Ok(success(crate::http::parse_response(bytes(value)?).and_then(json))),
   (ValueBuiltin::HttpBuildResponse,[Value::U64(status),headers,body])=>{
    let raw=crate::http::build_response(*status,&document(headers)?,bytes(body)?);
-   Ok(success(raw.map(Value::Bytes)))},
+   Ok(success(raw.map(Value::bytes)))},
   (ValueBuiltin::HttpBuildRequest,[method,target,host,headers,body])=>{
    let raw=crate::http::build_request(text(method)?,text(target)?,text(host)?,&document(headers)?,bytes(body)?);
-   Ok(success(raw.map(Value::Bytes)))},
+   Ok(success(raw.map(Value::bytes)))},
   (ValueBuiltin::HttpHeader,[value,name])=>{let value=document(value)?;Ok(some(crate::http::header(&value,text(name)?).map(Value::Text)))},
   (ValueBuiltin::HttpChunkSize,[value])=>Ok(success(crate::http::chunk_size(bytes(value)?).map(Value::U64))),
-  (ValueBuiltin::HttpDecodeChunked,[value,Value::U64(max)])=>Ok(success(crate::http::decode_chunked(bytes(value)?,*max).map(Value::Bytes))),
+  (ValueBuiltin::HttpDecodeChunked,[value,Value::U64(max)])=>Ok(success(crate::http::decode_chunked(bytes(value)?,*max).map(Value::bytes))),
   _=>Err("unknown value intrinsic or incompatible arguments".into()),
  }
 }
@@ -621,7 +621,7 @@ mod tests{
  #[test]
  fn service_codec_utf8_hex_and_composed_values_are_owned_and_strict(){
   let original=Value::Text("你\0😀".into());let encoded=execute("std::text::encode_utf8",&[&original]).unwrap();assert_eq!(execute("std::text::decode_utf8",&[&encoded]).unwrap(),Value::Ok(Box::new(original.clone())));
-  assert!(matches!(execute("std::text::decode_utf8",&[&Value::Bytes(vec![255])]).unwrap(),Value::Err(_)));
+  assert!(matches!(execute("std::text::decode_utf8",&[&Value::Bytes(vec![255].into())]).unwrap(),Value::Err(_)));
   let hex=execute("std::binary::hex_encode",&[&encoded]).unwrap();assert_eq!(execute("std::binary::hex_decode",&[&hex]).unwrap(),Value::Ok(Box::new(encoded)));
   for text in ["0","gg","你好"]{assert!(matches!(execute("std::binary::hex_decode",&[&Value::Text(text.into())]).unwrap(),Value::Err(_)));}
   let value=execute("std::json::string",&[&original]).unwrap();let array=execute("std::json::array",&[&Value::Vector{elements:vec![value],capacity:1}]).unwrap();assert_eq!(parse(&json_text(&array).unwrap()).unwrap(),serde_json::json!(["你\0😀"]));
@@ -634,36 +634,36 @@ mod tests{
    assert_eq!(decode(s),invalid("invalid hex"),"{s:?}");
   }
   assert_eq!(decode("a"),invalid("hex needs an even byte count"));
-  assert_eq!(decode(""),Ok(Value::Ok(Box::new(Value::Bytes(vec![])))));
+  assert_eq!(decode(""),Ok(Value::Ok(Box::new(Value::Bytes(vec![].into())))));
   let expected:Vec<u8>=(0..=255).collect();
   let mixed:String=expected.iter().map(|b|format!("{:x}{:X}",b>>4,b&15)).collect();
-  assert_eq!(decode(&mixed),Ok(Value::Ok(Box::new(Value::Bytes(expected)))));
+  assert_eq!(decode(&mixed),Ok(Value::Ok(Box::new(Value::Bytes(expected.into())))));
   let limit="aB".repeat(MAX_BYTES/2);
-  assert_eq!(decode(&limit),Ok(Value::Ok(Box::new(Value::Bytes(vec![0xab;MAX_BYTES/2])))));
+  assert_eq!(decode(&limit),Ok(Value::Ok(Box::new(Value::Bytes(vec![0xab;MAX_BYTES/2].into())))));
   assert_eq!(decode(&(limit+"0")),Err("text exceeds 512KiB".into()));
  }
  #[test]
  fn hex_encode_matches_lowercase_format_for_every_byte_and_keeps_size_limits(){
   let encode=|value:&Value|execute_builtin(ValueBuiltin::BinaryHexEncode,&[value]);
-  assert_eq!(encode(&Value::Bytes(vec![])),Ok(Value::Text(String::new())));
+  assert_eq!(encode(&Value::Bytes(vec![].into())),Ok(Value::Text(String::new())));
   let pattern:Vec<u8>=(0..=255).collect();
   let expected:String=pattern.iter().map(|byte|format!("{byte:02x}")).collect();
-  assert_eq!(encode(&Value::Bytes(pattern.clone())),Ok(Value::Text(expected.clone())));
+  assert_eq!(encode(&Value::Bytes(pattern.clone().into())),Ok(Value::Text(expected.clone())));
   let repetitions=MAX_BYTES/2/pattern.len();
   let mut limit=pattern.repeat(repetitions);
-  assert_eq!(encode(&Value::Bytes(limit.clone())),Ok(Value::Text(expected.repeat(repetitions))));
+  assert_eq!(encode(&Value::Bytes(limit.clone().into())),Ok(Value::Text(expected.repeat(repetitions))));
   limit.push(0);
-  assert_eq!(encode(&Value::Bytes(limit)),Err("hex output exceeds 512KiB".into()));
-  assert_eq!(encode(&Value::Bytes(vec![0;MAX_BYTES+1])),Err("binary exceeds 512KiB".into()));
+  assert_eq!(encode(&Value::Bytes(limit.into())),Err("hex output exceeds 512KiB".into()));
+  assert_eq!(encode(&Value::Bytes(vec![0;MAX_BYTES+1].into())),Err("binary exceeds 512KiB".into()));
  }
  #[test]
  fn binary_concat_is_bounded_and_returns_an_owned_value(){
-  let left=Value::Bytes(b"ab".to_vec());let right=Value::Bytes(vec![0,255]);
-  assert_eq!(execute("std::binary::concat",&[&left,&right]).unwrap(),Value::Ok(Box::new(Value::Bytes(vec![b'a',b'b',0,255]))));
-  assert_eq!(execute("std::binary::concat",&[&Value::Bytes(vec![]),&left]).unwrap(),Value::Ok(Box::new(Value::Bytes(b"ab".to_vec()))));
-  let big=Value::Bytes(vec![0;MAX_BYTES]);
+  let left=Value::Bytes(b"ab".to_vec().into());let right=Value::Bytes(vec![0,255].into());
+  assert_eq!(execute("std::binary::concat",&[&left,&right]).unwrap(),Value::Ok(Box::new(Value::Bytes(vec![b'a',b'b',0,255].into()))));
+  assert_eq!(execute("std::binary::concat",&[&Value::Bytes(vec![].into()),&left]).unwrap(),Value::Ok(Box::new(Value::Bytes(b"ab".to_vec().into()))));
+  let big=Value::Bytes(vec![0;MAX_BYTES].into());
   // Oversized results are resource failures, matching the other text/binary entry points.
-  assert!(execute("std::binary::concat",&[&big,&Value::Bytes(vec![1])]).is_err());
+  assert!(execute("std::binary::concat",&[&big,&Value::Bytes(vec![1].into())]).is_err());
  }
  #[test]
  fn binary_concat_parts_preserves_order_and_enforces_the_total_limit(){
@@ -671,25 +671,25 @@ mod tests{
    let parts=Value::Vector{capacity:elements.len(),elements};
    execute_builtin(ValueBuiltin::BinaryConcatParts,&[&parts])
   };
-  assert_eq!(concat(vec![]),Ok(Value::Ok(Box::new(Value::Bytes(vec![])))));
+  assert_eq!(concat(vec![]),Ok(Value::Ok(Box::new(Value::Bytes(vec![].into())))));
   let start=vec![0;MAX_BYTES-2];
   let end=vec![0xff,0x42];
   let mut expected=start.clone();
   expected.extend_from_slice(&end);
-  assert_eq!(concat(vec![Value::Bytes(start.clone()),Value::Bytes(vec![]),Value::Bytes(end.clone())]),
-   Ok(Value::Ok(Box::new(Value::Bytes(expected)))));
-  assert_eq!(concat(vec![Value::Bytes(start),Value::Bytes(end),Value::Bytes(vec![1])]),
+  assert_eq!(concat(vec![Value::Bytes(start.clone().into()),Value::Bytes(vec![].into()),Value::Bytes(end.clone().into())]),
+   Ok(Value::Ok(Box::new(Value::Bytes(expected.into())))));
+  assert_eq!(concat(vec![Value::Bytes(start.into()),Value::Bytes(end.into()),Value::Bytes(vec![1].into())]),
    Err("concatenated binary exceeds 512KiB".into()));
  }
  #[test]
  fn zlib_zip_crypto_re_builtins_roundtrip_and_enforce_bounds() {
   // CRC32 & Adler32 standard vectors
   assert_eq!(
-   execute_builtin(ValueBuiltin::ZlibCrc32, &[&Value::Bytes(b"123456789".to_vec())]).unwrap(),
+   execute_builtin(ValueBuiltin::ZlibCrc32, &[&Value::Bytes(b"123456789".to_vec().into())]).unwrap(),
    Value::U64(0xCBF4_3926)
   );
   assert_eq!(
-   execute_builtin(ValueBuiltin::ZlibAdler32, &[&Value::Bytes(b"Wikipedia".to_vec())]).unwrap(),
+   execute_builtin(ValueBuiltin::ZlibAdler32, &[&Value::Bytes(b"Wikipedia".to_vec().into())]).unwrap(),
    Value::U64(0x11E6_0398)
   );
 
@@ -708,7 +708,7 @@ mod tests{
     }
     assert_eq!(
      execute_binary_codec(decomp, cbytes).unwrap(),
-     Value::Ok(Box::new(Value::Bytes(data.to_vec())))
+     Value::Ok(Box::new(Value::Bytes(data.to_vec().into())))
     );
    }
   }
@@ -717,8 +717,8 @@ mod tests{
   let entries = Value::Vector {
    capacity: 2,
    elements: vec![
-    Value::Record(vec![Value::Text("a.txt".into()), Value::Bytes(b"alpha".repeat(30))]),
-    Value::Record(vec![Value::Text("dir/b.bin".into()), Value::Bytes(vec![1, 2, 3, 4])]),
+    Value::Record(vec![Value::Text("a.txt".into()), Value::Bytes(b"alpha".repeat(30).into())]),
+    Value::Record(vec![Value::Text("dir/b.bin".into()), Value::Bytes(vec![1, 2, 3, 4].into())]),
    ],
   };
   let Value::Ok(archive) = execute_builtin(ValueBuiltin::ZipCreate, &[&entries]).unwrap() else {
@@ -733,14 +733,14 @@ mod tests{
 
   let bad_entries = Value::Vector {
    capacity: 1,
-   elements: vec![Value::Record(vec![Value::Text("../evil".into()), Value::Bytes(b"x".to_vec())])],
+   elements: vec![Value::Record(vec![Value::Text("../evil".into()), Value::Bytes(b"x".to_vec().into())])],
   };
   assert!(matches!(execute_builtin(ValueBuiltin::ZipCreate, &[&bad_entries]).unwrap(), Value::Err(_)));
 
   // Crypto SHA-256 ("abc") & HMAC-SHA256 & constant-time equals
   let Value::Ok(digest) = execute_builtin(
    ValueBuiltin::CryptoHash,
-   &[&Value::Text("sha256".into()), &Value::Bytes(b"abc".to_vec())],
+   &[&Value::Text("sha256".into()), &Value::Bytes(b"abc".to_vec().into())],
   ).unwrap() else { panic!("sha256 failed"); };
   assert_eq!(
    execute_builtin(ValueBuiltin::BinaryHexEncode, &[&digest]).unwrap(),
@@ -748,7 +748,7 @@ mod tests{
   );
   let Value::Ok(mac) = execute_builtin(
    ValueBuiltin::CryptoMac,
-   &[&Value::Text("sha256".into()), &Value::Bytes(b"key".to_vec()), &Value::Bytes(b"The quick brown fox jumps over the lazy dog".to_vec())],
+   &[&Value::Text("sha256".into()), &Value::Bytes(b"key".to_vec().into()), &Value::Bytes(b"The quick brown fox jumps over the lazy dog".to_vec().into())],
   ).unwrap() else { panic!("hmac failed"); };
   assert_eq!(
    execute_builtin(ValueBuiltin::BinaryHexEncode, &[&mac]).unwrap(),
@@ -783,11 +783,11 @@ mod tests{
   );
 
   // AEAD (AES-256-GCM, AES-128-GCM, ChaCha20-Poly1305) + tamper rejection + PBKDF2
-  let iv = Value::Bytes(vec![7u8; 12]);
-  let pt = Value::Bytes(b"secret erlang payload".to_vec());
-  let aad = Value::Bytes(b"header".to_vec());
+  let iv = Value::Bytes(vec![7u8; 12].into());
+  let pt = Value::Bytes(b"secret erlang payload".to_vec().into());
+  let aad = Value::Bytes(b"header".to_vec().into());
   for (cipher, key_len) in [("aes_128_gcm", 16), ("aes_256_gcm", 32), ("chacha20_poly1305", 32)] {
-   let key = Value::Bytes(vec![0x42u8; key_len]);
+   let key = Value::Bytes(vec![0x42u8; key_len].into());
    let Value::Ok(sealed) = execute_builtin(
     ValueBuiltin::CryptoAeadEncrypt,
     &[&Value::Text(cipher.into()), &key, &iv, &pt, &aad],
@@ -806,14 +806,14 @@ mod tests{
    assert!(matches!(
     execute_builtin(
      ValueBuiltin::CryptoAeadDecrypt,
-     &[&Value::Text(cipher.into()), &key, &iv, &ct, &Value::Bytes(b"bad".to_vec()), &tag],
+     &[&Value::Text(cipher.into()), &key, &iv, &ct, &Value::Bytes(b"bad".to_vec().into()), &tag],
     ).unwrap(),
     Value::Err(_)
    ));
   }
   let Value::Ok(dk) = execute_builtin(
    ValueBuiltin::CryptoPbkdf2,
-   &[&Value::Text("sha256".into()), &Value::Bytes(b"password".to_vec()), &Value::Bytes(b"salt".to_vec()), &Value::U64(1), &Value::U64(32)],
+   &[&Value::Text("sha256".into()), &Value::Bytes(b"password".to_vec().into()), &Value::Bytes(b"salt".to_vec().into()), &Value::U64(1), &Value::U64(32)],
   ).unwrap() else { panic!("pbkdf2 failed"); };
   assert_eq!(
    execute_builtin(ValueBuiltin::BinaryHexEncode, &[&dk]).unwrap(),
@@ -822,7 +822,7 @@ mod tests{
 
   // Binary high-frequency search/split/replace/copy
   assert_eq!(
-   execute_builtin(ValueBuiltin::BinaryMatches, &[&Value::Bytes(b"ababa".to_vec()), &Value::Bytes(b"ab".to_vec())]).unwrap(),
+   execute_builtin(ValueBuiltin::BinaryMatches, &[&Value::Bytes(b"ababa".to_vec().into()), &Value::Bytes(b"ab".to_vec().into())]).unwrap(),
    Value::Vector {
     capacity: 2,
     elements: vec![
@@ -833,25 +833,25 @@ mod tests{
   );
   assert_eq!(
    execute_builtin(ValueBuiltin::BinaryReplace, &[
-    &Value::Bytes(b"a-b-c".to_vec()),
-    &Value::Bytes(b"-".to_vec()),
-    &Value::Bytes(b"::".to_vec()),
+    &Value::Bytes(b"a-b-c".to_vec().into()),
+    &Value::Bytes(b"-".to_vec().into()),
+    &Value::Bytes(b"::".to_vec().into()),
     &Value::Bool(true),
    ]).unwrap(),
-   Value::Ok(Box::new(Value::Bytes(b"a::b::c".to_vec())))
+   Value::Ok(Box::new(Value::Bytes(b"a::b::c".to_vec().into())))
   );
   assert!(matches!(
-   execute_builtin(ValueBuiltin::BinaryCopy, &[&Value::Bytes(vec![1; 1024]), &Value::U64(1000)]).unwrap(),
+   execute_builtin(ValueBuiltin::BinaryCopy, &[&Value::Bytes(vec![1; 1024].into()), &Value::U64(1000)]).unwrap(),
    Value::Err(_)
   ));
   // #3: BinaryReadI64 / BinaryReadF64 must never overflow or panic on u64::MAX offset
   assert!(execute_builtin(
    ValueBuiltin::BinaryReadI64,
-   &[&Value::Bytes(vec![1, 2, 3, 4, 5, 6, 7, 8]), &Value::U64(u64::MAX), &Value::U64(64), &Value::Bool(false)]
+   &[&Value::Bytes(vec![1, 2, 3, 4, 5, 6, 7, 8].into()), &Value::U64(u64::MAX), &Value::U64(64), &Value::Bool(false)]
   ).is_err());
   assert!(execute_builtin(
    ValueBuiltin::BinaryReadF64,
-   &[&Value::Bytes(vec![1, 2, 3, 4, 5, 6, 7, 8]), &Value::U64(u64::MAX), &Value::U64(64), &Value::Bool(false)]
+   &[&Value::Bytes(vec![1, 2, 3, 4, 5, 6, 7, 8].into()), &Value::U64(u64::MAX), &Value::U64(64), &Value::Bool(false)]
   ).is_err());
  }
 }

@@ -441,7 +441,7 @@ mod tests {
              fn pass(xs:Vec<u64>)->Vec<u64> {return echo(xs);}";
         let program = Program::new(nested::lower(&ucellc_parser::parse(source).unwrap()).unwrap()).unwrap();
         for n in [0, 257] {
-            for (name, arg) in [("hex", Value::Bytes(vec![3; n])), ("size", Value::Bytes(vec![3; n])),
+            for (name, arg) in [("hex", Value::Bytes(vec![3; n].into())), ("size", Value::Bytes(vec![3; n].into())),
                 ("echo", Value::Vector{elements:vec![Value::U64(2);n],capacity:n}),
                 ("pass", Value::Vector{elements:vec![Value::U64(2);n],capacity:n})] {
                 let args = [arg];

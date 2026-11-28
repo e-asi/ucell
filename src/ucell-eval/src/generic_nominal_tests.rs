@@ -51,12 +51,12 @@ fn generic_nominal_constraints_arity_unknown_types_moves_and_messages_reject(){
  ]{assert!(evaluate(source,Mode::Program,Options::default()).is_err(),"accepted {source}");}
 }
 #[test]
-fn generic_nominal_shared_payload_and_actor_state_keep_last_root_cleanup(){
+fn generic_nominal_actor_private_state_roundtrips_and_stops_cleanly(){
  let source=r#"
  struct Envelope<T>{value:T}
- actor Holder<T>{state{cell:Option<Shared<Envelope<T>>>=None;}
-  on Put(value:T)->Result<bool,String>{cell:Shared<Envelope<T>>=shared_new(Envelope{value:value})?;state.cell=Some(cell);return Ok(true);}
-  on Read()->Result<T,String>{case state.cell of Some(cell) -> begin item:Envelope<T>=shared_get(cell)?;return Ok(item.value); end; None -> begin return Err("empty"); end end}
+ actor Holder<T>{state{item:Option<Envelope<T>>=None;}
+  on Put(value:T)->Result<bool,String>{state.item=Some(Envelope{value:value});return Ok(true);}
+  on Read()->Result<T,String>{case clone(state.item) of Some(item) -> begin return Ok(item.value); end; None -> begin return Err("empty"); end end}
  }
  actor Root{state{holder:Option<ActorRef<Holder<String>>>=None;}
   on Init()->Result<bool,String>{holder=spawn(Holder::<String>);pending=request(holder,Holder::<String>::Put("retained"));
@@ -68,9 +68,7 @@ fn generic_nominal_shared_payload_and_actor_state_keep_last_root_cleanup(){
  let mut session=resident::Plan::compile(source,"Root",Default::default()).unwrap_or_else(|e|panic!("{e:?}")).start().unwrap();
  let init=session.request("Init()").unwrap();assert_eq!(init.outcome.error,None);assert_eq!(init.outcome.reply,Some(V::Ok(Box::new(V::Bool(true)))));
  let value=session.request("Read()").unwrap();assert_eq!(value.outcome.reply,Some(V::Ok(Box::new(V::Text("retained".into())))));
- assert_eq!(session.shared_stats().live,1);assert_eq!(session.request("Clear()").unwrap().outcome.error,None);
- let end=std::time::Instant::now()+std::time::Duration::from_secs(2);while session.shared_stats().live!=0{assert!(std::time::Instant::now()<end);std::thread::sleep(std::time::Duration::from_millis(5));}
- assert_eq!(session.shared_stats().collected,1);
+ assert_eq!(session.request("Clear()").unwrap().outcome.error,None);
 }
 #[test]
 fn generic_nominal_enum_explicit_nullary_and_nested_containers(){
@@ -100,11 +98,11 @@ fn generic_nominal_shell_retains_values_closures_and_rejects_live_schema_changes
  assert!(s.drop_binding("callback"));submit(&mut s,"struct Envelope<T>{value:T,revision:u64}");
 }
 #[test]
-fn generic_nominal_callable_fields_capture_shared_and_suspend(){
+fn generic_nominal_callable_fields_capture_value_and_suspend(){
  let source=r#"
  struct Task<T>{run:Fn<Result<T,String>>}
- fn task<T>(value:T)->Result<Task<T>,String>{cell:Shared<T>=shared_new(value)?;
-  return Ok(Task{run:fn[cell:Shared<T>]()->Result<T,String>{std::time::sleep_ms(0);return shared_get(cell);}});
+ fn task<T>(value:T)->Result<Task<T>,String>{
+  return Ok(Task{run:fn[value:T]()->Result<T,String>{std::time::sleep_ms(0);return Ok(value);}});
  }
  fn main()->Result<String,String>{saved:Task<String>=task("job")?;callback=saved.run;return callback();}
  "#;

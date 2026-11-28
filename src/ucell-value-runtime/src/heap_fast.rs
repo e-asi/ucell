@@ -559,7 +559,7 @@ mod tests {
 
     #[test]
     fn ordinary_binary_with_a_snapshot_like_prefix_roundtrips_verbatim() {
-        let v = Value::Bytes([b"UCELFAST".as_slice(), &[0; 32]].concat());
+        let v = Value::Bytes([b"UCELFAST".as_slice(), &[0; 32]].concat().into());
         let mut b = native::Buffer::encode(ValueShape::Binary, &v).unwrap();
         assert_eq!(unsafe { b.accept() }.unwrap(), v);
     }

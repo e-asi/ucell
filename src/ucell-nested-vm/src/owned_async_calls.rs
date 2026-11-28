@@ -30,7 +30,8 @@ impl Frame{
    .and_then(|total|total.checked_add(storage)).ok_or(Error::MemoryExceeded)?;
   self.memory(memory)?;self.charge(loading)?;
   let request=self.request.take().unwrap();let waiting=self.waiting.take().unwrap();
-  let machine=make_machine(Arc::clone(&self.code),&plan,0,request.arguments,self.executable.as_deref())?;
+  let buffers=self.spare_buffers.take().unwrap_or_default();
+  let machine=make_machine(Arc::clone(&self.code),&plan,0,request.arguments,self.executable.as_deref(),buffers)?;
   let invocation=fresh_invocation()?;self.check_control()?;
   self.parent_bytes=self.parent_bytes.checked_add(parent_size).ok_or(Error::MemoryExceeded)?;
   self.parents.push(Parent{plan:std::mem::replace(&mut self.plan,plan),segment:self.segment,
@@ -39,7 +40,7 @@ impl Frame{
   self.stats.max_depth=self.stats.max_depth.max(self.parents.len()+1);Ok(())
  }
  pub(super) fn return_async(&mut self,reply:Option<Value>)->Result<(),Error>{
-  if let Some(machine)=&mut self.machine{machine.clear_values();}self.machine=None;
+  self.recycle_machine();
   let parent=self.parents.pop().ok_or_else(||Error::Plan("async parent missing".into()))?;
   self.parent_bytes-=parent.bytes;
   self.plan=parent.plan;self.segment=parent.segment;self.invocation=parent.invocation;self.ordinal=parent.ordinal;

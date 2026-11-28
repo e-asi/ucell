@@ -43,12 +43,12 @@ pub mod async_session;
 pub mod shared_session;
 mod state_migration;
 pub mod guest_actor_migration;
-pub mod shared_resources;
 pub mod owned_async;
 pub mod call_stack;
 pub mod async_actor;
 pub mod wait_timer;
 pub mod scheduled_actor;
+mod mpsc_inbox;
 mod concurrent;
 pub mod service_events;
 pub mod std_io;
@@ -157,6 +157,13 @@ impl Machine{
   code:Arc<CodeImage>,function:Arc<Function>,
   signatures:&HashMap<String,Signature>,parameters:Vec<Value>,actor:bool,allow_calls:bool
  )->Result<Self,Fault>{
+  Self::frame_owned_reusing(code,function,signatures,parameters,actor,allow_calls,false,RegisterBuffers::default())
+ }
+ pub(crate) fn frame_owned_reusing(
+  code:Arc<CodeImage>,function:Arc<Function>,
+  signatures:&HashMap<String,Signature>,parameters:Vec<Value>,actor:bool,allow_calls:bool,
+  verified:bool,buffers:RegisterBuffers
+ )->Result<Self,Fault>{
   // Call programs were verified as a closed immutable set at admission.
   // Rechecking a whole function on every recursive call would consume an
   // unmetered amount of work inside one scheduler instruction.
@@ -176,7 +183,7 @@ impl Machine{
     ));
    }
   }
-  let (registers,memory)=Self::argument_registers(&function,parameters.into_iter().map(Ok),false,RegisterBuffers::default())?;
+  let (registers,memory)=Self::argument_registers(&function,parameters.into_iter().map(Ok),verified,buffers)?;
   Ok(Self{code,function,registers,
    cursor:Cursor{block:0,next_op:0,entered:false,predecessor:None},
    terminal:false,memory:Some(memory),calls:None,vectors:None,jit:None,active_body:None})
@@ -184,7 +191,9 @@ impl Machine{
  fn argument_registers(function:&Function,arguments:impl Iterator<Item=Result<Value,Fault>>,verified:bool,buffers:RegisterBuffers)
   ->Result<(Vec<Option<Value>>,RegisterBudget),Fault>{
   let RegisterBuffers{mut registers,mut costs}=buffers;
+  registers.clear();
   registers.resize_with(function.kinds.len(),||None);
+  costs.clear();
   costs.resize(function.kinds.len(),0);
   let mut memory=RegisterBudget{costs,live:0,views:None};
   for ((&r,argument),shape) in function.parameters.iter().zip(arguments).zip(&function.signature.parameters){
@@ -208,6 +217,56 @@ impl Machine{
   self.registers.clear();
   if let Some(calls)=&mut self.calls{calls.clear();}
   if let Some(memory)=&mut self.memory{memory.costs.clear();memory.live=0;memory.views=None;}
+ }
+ /// Clear live values and extract backing register/cost buffers for reuse by
+ /// the next segment or Actor turn without reallocating `Vec`s.
+ pub(crate) fn take_buffers(&mut self)->RegisterBuffers{
+  let mut registers=std::mem::take(&mut self.registers);
+  registers.clear();
+  let mut costs=if let Some(memory)=&mut self.memory{
+   memory.live=0;memory.views=None;
+   std::mem::take(&mut memory.costs)
+  }else{Vec::new()};
+  costs.clear();
+  if let Some(calls)=&mut self.calls{calls.clear();}
+  RegisterBuffers{registers,costs}
+ }
+ /// Reset a single-segment Machine in-place for the next fire-and-forget turn
+ /// without reallocating `registers`, `costs`, or `active_body`.
+ pub(crate) fn reset_single_segment(&mut self,state:&[Value],args:&owned_async::DirectArgs)->Result<usize,Fault>{
+  if state.len()+args.len()!=self.function.parameters.len(){
+   return Err(Fault::InvalidValue("Actor parameter count mismatch".into()));
+  }
+  for slot in &mut self.registers{*slot=None;}
+  let mut live=0usize;
+  let mut idx=0usize;
+  if let Some(memory)=&mut self.memory{
+   memory.costs.fill(0);
+   memory.views=None;
+   for value in state{
+    let r=self.function.parameters[idx];idx+=1;
+    let cost=eval::typed_logical_bytes(value,&self.function.kinds[r.0])?;
+    live=live.checked_add(cost).filter(|total|*total<=MAX_MANAGED_FRAME_BYTES)
+     .ok_or_else(||Fault::InvalidValue("managed frame exceeds 64 MiB logical value budget".into()))?;
+    memory.costs[r.0]=cost;
+    self.registers[r.0]=Some(value.clone());
+   }
+   for value in args.as_slice(){
+    let r=self.function.parameters[idx];idx+=1;
+    let cost=eval::typed_logical_bytes(value,&self.function.kinds[r.0])?;
+    live=live.checked_add(cost).filter(|total|*total<=MAX_MANAGED_FRAME_BYTES)
+     .ok_or_else(||Fault::InvalidValue("managed frame exceeds 64 MiB logical value budget".into()))?;
+    memory.costs[r.0]=cost;
+    self.registers[r.0]=Some(value.clone());
+   }
+   memory.live=live;
+  }else{
+   for value in state{let r=self.function.parameters[idx];idx+=1;self.registers[r.0]=Some(value.clone());}
+   for value in args.as_slice(){let r=self.function.parameters[idx];idx+=1;self.registers[r.0]=Some(value.clone());}
+  }
+  self.cursor=Cursor{block:0,next_op:0,entered:false,predecessor:None};
+  self.terminal=false;
+  Ok(live)
  }
  pub(crate) fn rebudget(&mut self)->Result<(),Fault>{
   if self.memory.is_none(){return Ok(());}

@@ -8,6 +8,7 @@ use crate::state_migration::Migration;
 pub enum ReleasePhase{Draining,Prepared,Committed,Released,Aborted,Failed(Fault)}
 #[derive(Default)]
 pub(super) struct Gate{
+ active:AtomicBool,
  state:Mutex<Option<(u64,ReleasePhase)>>,pub(super) pause:AtomicBool,
  // Set with all execution locks held. Queued turns wait through commit and
  // resume only after the release fence opens.
@@ -15,9 +16,12 @@ pub(super) struct Gate{
  shell_migration_pending:AtomicBool,shell_migration:Mutex<std::collections::BTreeSet<u128>>,
 }
 impl Gate{
- pub(super) fn admit(&self,continuation:bool)->Result<std::sync::MutexGuard<'_,Option<(u64,ReleasePhase)>>,Fault>{
+ #[inline]
+ pub(super) fn admit(&self,continuation:bool)->Result<Option<std::sync::MutexGuard<'_,Option<(u64,ReleasePhase)>>>,Fault>{
+  if !self.active.load(Ordering::Acquire){return Ok(None);}
   let guard=lock(&self.state);
-  if guard.as_ref().is_some_and(|(_,phase)|!continuation||*phase!=ReleasePhase::Draining){return Err(invalid("Actor group publication is fencing new admission"));}Ok(guard)
+  if guard.as_ref().is_some_and(|(_,phase)|!continuation||*phase!=ReleasePhase::Draining){return Err(invalid("Actor group publication is fencing new admission"));}
+  Ok(Some(guard))
  }
  pub(super) fn set_shell_migration(&self,types:std::collections::BTreeSet<u128>){
   let active=!types.is_empty();*lock(&self.shell_migration)=types;
@@ -52,7 +56,7 @@ impl CatalogUpgrade{
   let mut gates=targets.iter().map(|target|lock(&target.service.owner.gate.state)).collect::<Vec<_>>();
   if gates.iter().any(|gate|gate.is_some()){return Err(invalid("a VM publication is already queued"));}
   for target in &targets{if lock(&target.service.owner.state).closed{return Err(Fault::Cancelled);}}
-  for(gate,target)in gates.iter_mut().zip(&targets){**gate=Some((id,ReleasePhase::Draining));target.service.owner.gate.pause.store(target.service.owner.config.service.is_some(),Ordering::Release);}drop(gates);
+  for(gate,target)in gates.iter_mut().zip(&targets){target.service.owner.gate.active.store(true,Ordering::Release);**gate=Some((id,ReleasePhase::Draining));target.service.owner.gate.pause.store(target.service.owner.config.service.is_some(),Ordering::Release);}drop(gates);
   Ok(Self{id,targets,migrations,deadline:Instant::now()+timeout,phase:ReleasePhase::Draining,prepared:vec![],members:vec![],result:vec![]})
  }
  pub fn id(&self)->u64{self.id}
@@ -155,9 +159,6 @@ impl CatalogUpgrade{
    }
    children_retired.extend(owners[index].life.install_children(std::mem::take(&mut group.children),self.targets[index].next.image()));
    *catalogs[index]=Arc::clone(&self.targets[index].next);
-   // A newly introduced Shared operation must have custody tracking before
-   // releasing admission, including the first invocation after publication.
-   if self.targets[index].next.plans().values().any(|plan|plan.is_shared_cell()){self.targets[index].service.owner.resources.enable();}
    *gates[index]=Some((self.id,ReleasePhase::Committed));
   }
   drop(pins);drop(catalogs);drop(guards);drop(owners);drop(gates);drop(retired);drop(children_retired);
@@ -185,6 +186,7 @@ impl CatalogUpgrade{
   for(gate,target)in gates.iter_mut().zip(&self.targets){if gate.as_ref().is_some_and(|(id,_)|*id==self.id){
    **gate=None;target.service.owner.gate.pause.store(false,Ordering::Release);
    target.service.owner.gate.pause_release_mailbox.store(false,Ordering::Release);
+   target.service.owner.gate.active.store(false,Ordering::Release);
   }}drop(gates);
   for target in &self.targets{let actors=lock(&target.service.owner.state).actors.values().cloned().collect::<Vec<_>>();for actor in actors{let mut state=lock(&actor.state);if state.core.pending()>0{actor.schedule(&mut state);}}}
  }

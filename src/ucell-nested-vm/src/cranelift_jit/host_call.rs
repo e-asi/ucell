@@ -296,7 +296,7 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
                 }
                 super::Value::Bytes(bytes) => {
                     if !super::map::check_mem(ctx,bytes.capacity()) {return Err(FAULT_MEMORY as u8);}
-                    ctx.ret_slots[0]=super::binary::push_buffer(ctx,bytes).ok_or(FAULT_MEMORY as u8)?;
+                    ctx.ret_slots[0]=super::binary::push_buffer(ctx,bytes.into_vec()).ok_or(FAULT_MEMORY as u8)?;
                 }
                 scalar_or_pattern => {
                     let mut slots = Vec::new();

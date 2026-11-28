@@ -95,6 +95,7 @@ pub enum RuntimeError {
     InvalidBudget,
     InvalidMailboxCapacity,
     ActorIdExhausted,
+    ActorSystemAlreadyAttached,
     Shutdown,
 }
 
@@ -415,6 +416,8 @@ pub type Vm = Runtime;
 pub type VmError = RuntimeError;
 
 pub struct Runtime {
+    instance_id: u64,
+    actor_system_attached: std::sync::atomic::AtomicBool,
     scheduler: Scheduler,
     // Actor registration and VM shutdown are fenced by the actors mutex.
     // This flag is written under that mutex and checked again at insertion.
@@ -906,10 +909,28 @@ impl Runtime {
     pub fn scheduler_handle(&self)->SchedulerHandle{
         self.scheduler.handle()
     }
+    /// Unique process-local VM instance identity used to fence ActorRefs.
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+    /// Claim exclusive Actor system attachment for this VM (1 VM = 1 Actor system).
+    pub fn claim_actor_system(&self) -> Result<u64, RuntimeError> {
+        if self.shutdown_requested.load(Ordering::Acquire) || self.scheduler.handle().is_stopped() {
+            return Err(RuntimeError::Shutdown);
+        }
+        self.actor_system_attached
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| self.instance_id)
+            .map_err(|_| RuntimeError::ActorSystemAlreadyAttached)
+    }
     pub fn new(worker_count: usize, messages_per_turn: usize) -> Result<Self, RuntimeError> {
+        static NEXT_VM_ID: AtomicU64 = AtomicU64::new(1);
         if worker_count == 0 { return Err(RuntimeError::InvalidWorkerCount); }
         if messages_per_turn == 0 { return Err(RuntimeError::InvalidBudget); }
+        let instance_id = NEXT_VM_ID.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
+            instance_id,
+            actor_system_attached: std::sync::atomic::AtomicBool::new(false),
             scheduler: Scheduler::new(worker_count, messages_per_turn),
             shutdown_requested: std::sync::atomic::AtomicBool::new(false),
             next_slot: AtomicU64::new(1),

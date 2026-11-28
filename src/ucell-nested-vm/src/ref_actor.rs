@@ -12,18 +12,84 @@ mod watch;
 pub(super) use links::Receipt as LinkReceipt;
 pub(super) use watch::Receipt as WatchReceipt;
 const MESSAGE_BYTES:usize=1024*1024;
-const MAILBOX_BYTES:usize=8*MESSAGE_BYTES;
+const MAILBOX_BYTES:usize=64*MESSAGE_BYTES;
+const CALLER_MAILBOX_BYTES:usize=8*MESSAGE_BYTES;
+const MAX_ERROR_TEXT_BYTES:usize=512;
 
-struct Bytes { used:Arc<AtomicUsize>,count:usize }
-impl Drop for Bytes{fn drop(&mut self){self.used.fetch_sub(self.count,Ordering::AcqRel);}}
-pub(super) struct Message { actor:u128,handler:u32,value:Value,arrived:Instant,_bytes:Bytes,_resources:Option<crate::shared_resources::Lease> }
-struct Inbox { queue:Arc<RefMailbox<Message>>,pending:usize,resource_keys:std::collections::BTreeSet<Reference> }
+fn clip_error_text(text:String)->String{
+ if text.len()<=MAX_ERROR_TEXT_BYTES&&text.capacity()<=MAX_ERROR_TEXT_BYTES{return text;}
+ let mut end=text.len().min(MAX_ERROR_TEXT_BYTES);
+ while end>0&&!text.is_char_boundary(end){end-=1;}
+ text[..end].to_owned()
+}
+fn err_payload(text:String)->Value{Value::Err(Box::new(Value::Text(clip_error_text(text))))}
+fn provable_value_upper_bound(shape:&ValueShape)->Option<usize>{
+ let slot=std::mem::size_of::<Value>();
+ match shape{
+  ValueShape::I64|ValueShape::U64|ValueShape::Narrow(_)|ValueShape::Wide(_)
+  |ValueShape::Float(_)|ValueShape::Bool|ValueShape::Char=>Some(slot),
+  ValueShape::Option(inner)=>slot.checked_add(provable_value_upper_bound(inner)?),
+  ValueShape::Result(ok,err)=>{
+   let ok=provable_value_upper_bound(ok)?;let err=provable_value_upper_bound(err)?;
+   slot.checked_add(ok.max(err))
+  },
+  ValueShape::Enum{variants,..}=>{
+   let mut best=0usize;
+   for(_,payload)in variants{if let Some(shape)=payload{best=best.max(provable_value_upper_bound(shape)?);}}
+   slot.checked_add(best)
+  },
+  ValueShape::Struct{fields,..}=>{
+   // Account for Vec capacity slack up to 2x length for Record storage.
+   let mut total=slot.checked_add(fields.len().checked_mul(2)?.checked_mul(slot)?)?;
+   for(_,field)in fields{total=total.checked_add(provable_value_upper_bound(field)?.saturating_sub(slot))?;}
+   Some(total)
+  },
+  ValueShape::Array(element,len)=>{
+   let elem=provable_value_upper_bound(element)?;
+   let slots=len.checked_mul(2)?.checked_mul(slot)?;
+   let extra=len.checked_mul(elem.saturating_sub(slot))?;
+   slot.checked_add(slots)?.checked_add(extra)
+  },
+  ValueShape::Text|ValueShape::HeapText|ValueShape::Atom|ValueShape::Vector(_)
+  |ValueShape::Map(_)|ValueShape::Binary|ValueShape::Slice(_)=>None,
+ }
+}
+fn reply_reservation_bytes(shape:&ValueShape)->usize{
+ let slot=std::mem::size_of::<Value>();
+ let err_bound=slot.saturating_mul(2).saturating_add(MAX_ERROR_TEXT_BYTES);
+ let ok_bound=provable_value_upper_bound(shape)
+  .and_then(|value|slot.checked_mul(2)?.checked_add(value))
+  .unwrap_or(MESSAGE_BYTES);
+ ok_bound.max(err_bound).min(MESSAGE_BYTES)
+}
+
+struct Bytes { global:Arc<AtomicUsize>,caller:Arc<AtomicUsize>,count:usize }
+impl Bytes{
+ fn settle(&mut self,actual:usize){
+  debug_assert!(actual<=self.count);
+  if let Some(refund)=self.count.checked_sub(actual){
+   if refund>0{
+    self.global.fetch_sub(refund,Ordering::AcqRel);
+    self.caller.fetch_sub(refund,Ordering::AcqRel);
+    self.count=actual;
+   }
+  }
+ }
+}
+impl Drop for Bytes{
+ fn drop(&mut self){
+  self.global.fetch_sub(self.count,Ordering::AcqRel);
+  self.caller.fetch_sub(self.count,Ordering::AcqRel);
+ }
+}
+pub(super) struct Message { actor:u128,handler:u32,value:Value,arrived:Instant,_bytes:Bytes }
+struct Inbox { queue:Arc<RefMailbox<Message>>,pending:usize,bytes:Arc<AtomicUsize> }
 pub(super) struct StartReceipt { state:Arc<AtomicU8>,committed:bool }
 impl StartReceipt{pub(super) fn commit(mut self){self.state.store(1,Ordering::Release);self.committed=true;}}
 impl Drop for StartReceipt{fn drop(&mut self){if !self.committed{self.state.store(2,Ordering::Release);}}}
 #[expect(clippy::large_enum_variant)] // Keep local/remote request custody inline on the call path.
-enum Work{Local(Option<Call>),Remote{binding:rpc::Binding,plan:Arc<Plan>,payload:Option<Vec<u8>>,pending:Option<rpc::Pending>,options:crate::owned_async::Options}}
-struct Request { caller:u64,reference:Reference,actor:u128,handler:u32,shape:ValueShape,work:Work,_permit:Permit,bytes:Option<Bytes>,start:Arc<AtomicU8> }
+enum Work{Local(Option<LocalCall>),Remote{binding:rpc::Binding,plan:Arc<Plan>,payload:Option<Vec<u8>>,pending:Option<rpc::Pending>,options:crate::owned_async::Options}}
+struct Request { caller:u64,reference:Reference,actor:u128,handler:u32,work:Work,_permit:Permit,bytes:Option<Bytes>,start:Arc<AtomicU8> }
 impl Drop for Request{fn drop(&mut self){if let Work::Local(Some(call))=&self.work{call.cancel();}}}
 struct Receive { caller:u64,reference:Reference,actor:u128,handler:u32,at:Instant,effect:Effect,permit:Permit,unwrap:bool }
 struct Select{caller:u64,keys:Vec<Reference>,at:Instant,shutdown:bool,effect:Effect,permit:Permit}
@@ -46,19 +112,17 @@ impl State{
  pub(super) fn bind_export(&mut self,address:ucell_distributed::RemoteActor,root:Arc<crate::scheduled_actor::ScheduledActor>)->Result<(),Fault>{
   let node=self.remote.as_ref().ok_or_else(||invalid("node is not attached"))?;self.links.bind_export(node,address,root)
  }
- fn reserve(&self,count:usize)->Result<Bytes,Fault>{
+ fn reserve(&mut self,caller:u64,count:usize)->Result<Bytes,Fault>{
+  let caller_bytes=Arc::clone(&self.inbox(caller).bytes);
   self.bytes.fetch_update(Ordering::AcqRel,Ordering::Acquire,|used|used.checked_add(count).filter(|total|*total<=MAILBOX_BYTES))
    .map_err(|_|invalid("Ref reply mailbox byte budget reached"))?;
-  Ok(Bytes{used:Arc::clone(&self.bytes),count})
- }
- fn inbox(&mut self,caller:u64)->&mut Inbox{self.inboxes.entry(caller).or_insert_with(||Inbox{queue:Arc::new(RefMailbox::new(self.capacity)),pending:0,resource_keys:Default::default()})}
- pub(super) fn prune_shared_replies(&mut self,live:&std::collections::BTreeSet<Reference>){
-  for inbox in self.inboxes.values_mut(){
-   let dead=inbox.resource_keys.difference(live).copied().collect::<Vec<_>>();
-   for key in dead{while let Ok(Some(claim))=inbox.queue.try_claim(key){drop(claim.commit());}inbox.resource_keys.remove(&key);}
-   inbox.resource_keys.retain(|key|inbox.queue.contains_tag(*key));
+  if caller_bytes.fetch_update(Ordering::AcqRel,Ordering::Acquire,|used|used.checked_add(count).filter(|total|*total<=CALLER_MAILBOX_BYTES)).is_err(){
+   self.bytes.fetch_sub(count,Ordering::AcqRel);
+   return Err(invalid("Ref reply mailbox byte budget reached"));
   }
+  Ok(Bytes{global:Arc::clone(&self.bytes),caller:caller_bytes,count})
  }
+ fn inbox(&mut self,caller:u64)->&mut Inbox{self.inboxes.entry(caller).or_insert_with(||Inbox{queue:Arc::new(RefMailbox::new(self.capacity)),pending:0,bytes:Arc::new(AtomicUsize::new(0))})}
  fn room(&mut self,caller:u64)->Result<(),Fault>{let capacity=self.capacity;let inbox=self.inbox(caller);
   if inbox.queue.len()+inbox.pending>=capacity{Err(invalid("Ref reply mailbox is full"))}else{Ok(())}
  }
@@ -87,7 +151,7 @@ impl State{
    let selected=match reference(&job.effect.request().arguments[0]){Ok(key)=>key,Err(fault)=>return fail(fault,job)};
    self.scoped.remove(&(job.caller,selected));let mut changed=false;
    for request in self.requests.iter().filter(|request|request.caller==job.caller&&request.reference==selected){changed|=request.start.swap(2,Ordering::AcqRel)!=2;}
-   if let Some(claim)=self.inboxes.get(&job.caller).and_then(|inbox|inbox.queue.try_claim(selected).ok().flatten()){drop(claim.commit());changed=true;}
+   if let Some(inbox)=self.inboxes.get(&job.caller){while let Ok(Some(claim))=inbox.queue.try_claim(selected){drop(claim.commit());changed=true;}}
    result(job.effect,Some(Value::Bool(changed)),job.permit,ready);return Ok(());
   }
   let plan=&catalog.plans[&operation.actor];let actor=plan.contract().actor_type_id;let handler=operation.handler.unwrap();
@@ -112,29 +176,25 @@ impl State{
   if operation.kind==Kind::Post{
    let selected=match reference(&arguments[1]){Ok(reference)=>reference,Err(fault)=>return fail(fault,job)};
    if let Err(fault)=self.room(slot){return fail(fault,job);}
-   let resources=owner.resources.lease();
-   if let Some(resources)=&resources{resources.for_reference(selected);}
-   if let (Some(resources),Some(shape))=(&resources,plan.contract().handlers.iter().find(|h|h.id==handler).and_then(|h|h.output.as_ref())){resources.add(shape,&arguments[2]);}
    let payload=ok(arguments.into_iter().nth(2).unwrap());
    let count=match crate::eval::logical_value_bytes(&payload){Ok(count) if count<=MESSAGE_BYTES=>count,_=>return fail(invalid("post payload exceeds 1 MiB"),job)};
-   let bytes=match self.reserve(count){Ok(bytes)=>bytes,Err(fault)=>return fail(fault,job)};
-   let message=Message{actor,handler,value:payload,arrived:Instant::now(),_bytes:bytes,_resources:resources};
-   let tracked=message._resources.is_some();let inbox=self.inbox(slot);
+   let bytes=match self.reserve(slot,count){Ok(bytes)=>bytes,Err(fault)=>return fail(fault,job)};
+   let message=Message{actor,handler,value:payload,arrived:Instant::now(),_bytes:bytes};
+   let inbox=self.inbox(slot);
    if inbox.queue.try_send(selected,message).is_err(){return fail(invalid("post mailbox admission failed"),job);}
-if tracked{inbox.resource_keys.insert(selected);}
    result(job.effect,None,job.permit,ready);return Ok(());
   }
   if let Err(fault)=self.room(job.caller){reject_request!(fault);}
-  // Reserve a complete bounded result slot BEFORE admitting the request, so
-  // its future reply cannot be displaced by subsequent post/request traffic.
-  let bytes=match self.reserve(MESSAGE_BYTES){Ok(bytes)=>bytes,Err(fault)=>{reject_request!(fault);}};
+  let shape=plan.contract().handlers.iter().find(|candidate|candidate.id==handler).unwrap().output.clone().unwrap();
+  // Reserve a provable upper bound BEFORE admitting the request, so its future
+  // reply cannot be displaced by subsequent post/request traffic; settle to
+  // actual logical bytes when the reply is enqueued.
+  let bytes=match self.reserve(job.caller,reply_reservation_bytes(&shape)){Ok(bytes)=>bytes,Err(fault)=>{reject_request!(fault);}};
   let selected=match Reference::fresh(){Ok(reference)=>reference,Err(error)=>{reject_request!(invalid(format!("request Ref: {error:?}")));}};
   let mut options=job.effect.execution_options();options.cancel=None;
-  let call=match owner.admit(slot,actor,handler,arguments.into_iter().skip(1).collect(),options){Ok(call)=>call,Err(fault)=>{reject_request!(fault);}};
+  let call=match owner.admit_local(slot,actor,handler,arguments.into_iter().skip(1).collect(),options){Ok(call)=>call,Err(fault)=>{reject_request!(fault);}};
   if call.service_control(){job.permit.control();}
-  if let Some(resources)=call.retain_shared_reply(){resources.for_reference(selected);}
   if job.effect.execution_options().shared.as_ref().is_some_and(|budget|budget.is_scoped_work())||owner.scoped_source(job.caller,&job.effect.task_scope(),slot,actor).is_ok(){self.scoped.insert((job.caller,selected),job.effect.task_scope());}
-  let shape=plan.contract().handlers.iter().find(|candidate|candidate.id==handler).unwrap().output.clone().unwrap();
   self.inbox(job.caller).pending+=1;
   let start=Arc::new(AtomicU8::new(0));let receipt=StartReceipt{state:Arc::clone(&start),committed:false};
   let reference=if operation.kind==Kind::TryRequest{Value::Ok(Box::new(value(selected)))}else{value(selected)};
@@ -142,14 +202,14 @@ if tracked{inbox.resource_keys.insert(selected);}
    Ok(reply)=>ready.push_back(Ready{reply:Some(reply),_permit:job.permit.clone(),receipt:None,reference:None,start:Some(receipt),watch:None,link_exit:None}),
    Err((fault,effect,_))=>{effect.fail(fault);drop(receipt);},
   }
-  self.requests.push(Request{caller:job.caller,reference:selected,actor,handler,shape,work:Work::Local(Some(call)),_permit:job.permit,bytes:Some(bytes),start});
+  self.requests.push(Request{caller:job.caller,reference:selected,actor,handler,work:Work::Local(Some(call)),_permit:job.permit,bytes:Some(bytes),start});
   Ok(())
  }
  pub(super) fn sweep(&mut self,owner:&Owner,handle:&Handle,ready:&mut VecDeque<Ready>){
   let ended=self.scoped.iter().filter(|(_,scope)|scope.upgrade().is_none_or(|live|!live.load(Ordering::Acquire))).map(|(key,_)|*key).collect::<Vec<_>>();
   for(caller,key)in ended{
    self.scoped.remove(&(caller,key));for request in self.requests.iter().filter(|request|request.caller==caller&&request.reference==key){request.start.store(2,Ordering::Release);}
-   if let Some(claim)=self.inboxes.get(&caller).and_then(|inbox|inbox.queue.try_claim(key).ok().flatten()){drop(claim.commit());}
+   if let Some(inbox)=self.inboxes.get(&caller){while let Ok(Some(claim))=inbox.queue.try_claim(key){drop(claim.commit());}}
   }
   self.sweep_lookups(owner,ready);
   self.sweep_watches(owner,ready);
@@ -162,30 +222,33 @@ if tracked{inbox.resource_keys.insert(selected);}
     if let Some(inbox)=self.inboxes.get_mut(&request.caller){inbox.pending-=1;}continue;
    }
    if request.start.load(Ordering::Acquire)==0{keep.push(request);continue;}
-   let mut resources=None;
    let payload=match &mut request.work{
     Work::Local(call)=>{
      let active=call.as_ref().unwrap();
      let received=match active.receiver().try_recv(){Ok(value)=>value,Err(TryRecvError::Empty)=>{keep.push(request);continue;},Err(TryRecvError::Disconnected)=>Err(Fault::Cancelled)};
-     resources=active.retain_shared_reply();handle.collect(active.report());active.finish_scope();*call=None;
-     received.and_then(|wire|{
-      if matches!(&wire,ucell_schema::Value::Bytes(bytes) if bytes.len()>MESSAGE_BYTES){return Err(invalid("reply wire exceeds 1 MiB"));}
-      decode_typed(&request.shape,&wire).map_err(|error|invalid(error.0))
-     })
+     handle.collect(active.report());active.finish_scope();*call=None;
+     received.and_then(|value|value.ok_or_else(||invalid("local reply missing value")))
     },
     work@Work::Remote{..}=>match remote_failure.map(Err).or_else(||remote::poll(work,self.remote.as_ref(),request.reference,request.handler)){
      Some(value)=>value,None=>{keep.push(request);continue;},
     },
    };
-   let payload=match payload{Ok(value)=>ok(value),Err(fault)=>Value::Err(Box::new(Value::Text(format!("{fault:?}"))))};
-   let payload=if crate::eval::logical_value_bytes(&payload).is_ok_and(|bytes|bytes<=MESSAGE_BYTES){payload}
-    else{Value::Err(Box::new(Value::Text("reply exceeds 1 MiB".into())))};
+   let mut bytes=request.bytes.take().unwrap();
+   let payload=match payload{Ok(value)=>ok(value),Err(fault)=>err_payload(format!("{fault:?}"))};
+   let (payload,actual)=match crate::eval::logical_value_bytes(&payload){
+    Ok(actual) if actual<=MESSAGE_BYTES&&actual<=bytes.count=>(payload,actual),
+    _=>{
+     let error=err_payload("reply exceeds 1 MiB".into());
+     let actual=crate::eval::logical_value_bytes(&error).unwrap_or(bytes.count).min(bytes.count);
+     (error,actual)
+    },
+   };
+   bytes.settle(actual);
    if let Some(inbox)=self.inboxes.get_mut(&request.caller){
     inbox.pending-=1;
-    let message=Message{actor:request.actor,handler:request.handler,value:payload,arrived:Instant::now(),_bytes:request.bytes.take().unwrap(),_resources:resources};
+    let message=Message{actor:request.actor,handler:request.handler,value:payload,arrived:Instant::now(),_bytes:bytes};
     // Its slot was reserved at request admission; no other producer can fill it.
-    let tracked=message._resources.is_some();
-    if inbox.queue.try_send(request.reference,message).is_err(){handle.failure(invalid("reserved Ref reply mailbox slot was lost"));}else if tracked{inbox.resource_keys.insert(request.reference);}
+    if inbox.queue.try_send(request.reference,message).is_err(){handle.failure(invalid("reserved Ref reply mailbox slot was lost"));}
    }
   }self.requests=keep;
   self.inboxes.retain(|caller,_|owner.actor_live(*caller));
@@ -229,3 +292,42 @@ if tracked{inbox.resource_keys.insert(selected);}
  }
 }
 impl Drop for State{fn drop(&mut self){for select in self.selects.drain(..){select.effect.cancel_wait();}for receive in self.receives.drain(..){receive.effect.cancel_wait();}for lookup in self.lookups.drain(..){lookup.effect.cancel_wait();}if let Some(node)=&self.remote{self.links.retire_exports(node);}}}
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ #[test]
+ fn small_reply_shapes_use_provable_small_reservation_and_settle_to_actual(){
+  let u64_reserved=reply_reservation_bytes(&ValueShape::U64);
+  assert!(u64_reserved<2048,"expected small reservation, got {u64_reserved}");
+  let ok_bytes=crate::eval::logical_value_bytes(&ok(Value::U64(42))).unwrap();
+  let err_bytes=crate::eval::logical_value_bytes(&err_payload("x".repeat(4096))).unwrap();
+  assert!(ok_bytes<=u64_reserved,"ok={ok_bytes} > reserved={u64_reserved}");
+  assert!(err_bytes<=u64_reserved,"err={err_bytes} > reserved={u64_reserved}");
+  assert_eq!(reply_reservation_bytes(&ValueShape::HeapText),MESSAGE_BYTES);
+  assert_eq!(reply_reservation_bytes(&ValueShape::Binary),MESSAGE_BYTES);
+  let mut state=State::new(16,None);
+  let mut guard=state.reserve(7,u64_reserved).unwrap();
+  assert_eq!(state.bytes.load(Ordering::Acquire),u64_reserved);
+  assert_eq!(state.inboxes[&7].bytes.load(Ordering::Acquire),u64_reserved);
+  guard.settle(ok_bytes);
+  assert_eq!(state.bytes.load(Ordering::Acquire),ok_bytes);
+  assert_eq!(state.inboxes[&7].bytes.load(Ordering::Acquire),ok_bytes);
+  drop(guard);
+  assert_eq!(state.bytes.load(Ordering::Acquire),0);
+  assert_eq!(state.inboxes[&7].bytes.load(Ordering::Acquire),0);
+ }
+ #[test]
+ fn caller_budget_rollback_leaves_global_budget_clean(){
+  let mut state=State::new(16,None);
+  let mut guards=Vec::new();
+  for _ in 0..8{guards.push(state.reserve(1,MESSAGE_BYTES).unwrap());}
+  assert!(state.reserve(1,1).is_err());
+  assert_eq!(state.bytes.load(Ordering::Acquire),CALLER_MAILBOX_BYTES);
+  // Another caller can still reserve from global budget.
+  let other=state.reserve(2,1024).unwrap();
+  assert_eq!(state.bytes.load(Ordering::Acquire),CALLER_MAILBOX_BYTES+1024);
+  drop(other);drop(guards);
+  assert_eq!(state.bytes.load(Ordering::Acquire),0);
+ }
+}

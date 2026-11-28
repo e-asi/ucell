@@ -68,7 +68,6 @@ impl Owner{
    owner.life.install_shell_children(&plans,next);
    Ok(())
   })?;
-  if plans.values().any(|(_,plan)|plan.is_shared_cell()){self.resources.enable();}
   Ok(true)
  }
 }
@@ -103,12 +102,10 @@ impl Service{
    if bytes>8*1024*1024{return Err(Fault::MemoryExceeded);}
    revisions.push((actor.id,replacement.revision));prepared.push(replacement);
   }
-  let shared_enabled=next.plans().values().any(|plan|plan.is_shared_cell());
   let retired=local.with_catalog_update(expected,next,||{
    let retired=guards.iter_mut().zip(prepared).map(|(state,replacement)|state.core.swap_replacement(replacement)).collect::<Vec<_>>();
    let children=owner.life.install_children(children,image);Ok((retired,children))
   })?;
-  if shared_enabled{self.owner.resources.enable();}
   drop(guards);drop(owner);drop(retired);Ok(revisions)
  }
 }

@@ -4,7 +4,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 use std::alloc::{GlobalAlloc, Layout, System};
 
-pub const SMALL_LIMIT: usize = 512;
+pub const SMALL_LIMIT: usize = 512 * 1024;
 pub struct RuntimeAllocator;
 
 // SAFETY: Both backends implement GlobalAlloc. Rust supplies the original

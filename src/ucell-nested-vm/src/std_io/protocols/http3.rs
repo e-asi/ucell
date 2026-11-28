@@ -384,7 +384,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, argv: Vec<Value>) -> Result<
                 .body(())
                 .map_err(error)?;
             *head.headers_mut() = http_fields::headers(fields)?;
-            exchange(&client, head, body, cx.limit()).await
+            exchange(&client, head, body.into_vec(), cx.limit()).await
         }
         "read_request" => {
             let [Value::U64(id)] = args(argv)? else {
@@ -415,7 +415,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, argv: Vec<Value>) -> Result<
                 body.len(),
                 Some((&incoming.method, head.status())),
             )?;
-            let result = respond(&incoming, head, body).await;
+            let result = respond(&incoming, head, body.into_vec()).await;
             cx.close(id)?;
             result?;
             Ok(Value::Bool(true))
@@ -521,7 +521,7 @@ mod tests {
                         panic!("uri")
                     };
                     let data = if uri.ends_with(b"/c") {
-                        Value::Bytes(vec![42; 20])
+                        Value::Bytes(vec![42; 20].into())
                     } else {
                         elements[2].clone()
                     };
@@ -545,7 +545,7 @@ mod tests {
                 };
                 assert_eq!(
                     &elements[..2],
-                    &[Value::Bytes(b"201".to_vec()), Value::Bytes(body)]
+                    &[Value::Bytes(b"201".to_vec().into()), Value::Bytes(body.into())]
                 );
             }
             assert!(oversized.unwrap_err().contains("limit"));
@@ -554,7 +554,7 @@ mod tests {
                 text("POST"),
                 text("https://localhost/upload"),
                 fields(),
-                Value::Bytes(vec![8; 240_000]),
+                Value::Bytes(vec![8; 240_000].into()),
             ];
             let early = async {
                 let id = run(&mut host, "accept_request", vec![server.clone()])
@@ -574,7 +574,7 @@ mod tests {
                         Value::U64(handle),
                         Value::U64(413),
                         fields(),
-                        Value::Bytes(vec![]),
+                        Value::Bytes(vec![].into()),
                     ],
                 )
                 .await
@@ -584,7 +584,7 @@ mod tests {
             let Value::Vector { elements, .. } = reply.unwrap() else {
                 panic!("early response")
             };
-            assert_eq!(elements[0], Value::Bytes(b"413".to_vec()));
+            assert_eq!(elements[0], Value::Bytes(b"413".to_vec().into()));
             let mut sender = client.sender.clone();
             let request = sender
                 .send_request(Request::get("https://localhost/retire").body(()).unwrap())
@@ -601,7 +601,7 @@ mod tests {
                     Value::U64(handle),
                     Value::U64(status),
                     fields(),
-                    Value::Bytes(vec![]),
+                    Value::Bytes(vec![].into()),
                 ]
             };
             assert!(run(&mut host, "respond", response(103)).await.is_err());
@@ -615,7 +615,7 @@ mod tests {
                 text("POST"),
                 text("http://localhost/"),
                 fields(),
-                Value::Bytes(vec![]),
+                Value::Bytes(vec![].into()),
             ];
             assert!(run(&mut caller, "request", bad).await.is_err());
         })

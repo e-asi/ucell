@@ -51,12 +51,12 @@ pub(super) fn headers(value:Value)->Result<HeaderMap,String>{
     Ok(fields)
 }
 fn message(mut elements:Vec<Value>,fields:&HeaderMap)->Value{
-    for (name,value) in fields{elements.push(Value::Bytes(name.as_str().as_bytes().to_vec()));elements.push(Value::Bytes(value.as_bytes().to_vec()));}
+    for (name,value) in fields{elements.push(Value::Bytes(name.as_str().as_bytes().to_vec().into()));elements.push(Value::Bytes(value.as_bytes().to_vec().into()));}
     Value::Vector{capacity:elements.len(),elements}
 }
 pub(super) fn response(status:StatusCode,fields:&HeaderMap,body:Vec<u8>)->Value{
-    message(vec![Value::Bytes(status.as_str().as_bytes().to_vec()),Value::Bytes(body)],fields)
+    message(vec![Value::Bytes(status.as_str().as_bytes().to_vec().into()),Value::Bytes(body.into())],fields)
 }
 pub(super) fn request(method:&Method,uri:&Uri,fields:&HeaderMap,body:Vec<u8>)->Value{
-    message(vec![Value::Bytes(method.as_str().as_bytes().to_vec()),Value::Bytes(uri.to_string().into_bytes()),Value::Bytes(body)],fields)
+    message(vec![Value::Bytes(method.as_str().as_bytes().to_vec().into()),Value::Bytes(uri.to_string().into_bytes().into()),Value::Bytes(body.into())],fields)
 }

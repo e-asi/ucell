@@ -64,73 +64,36 @@ fn request(session: &mut Session, input: &str) -> Value {
 }
 
 #[test]
-fn table_rows_survive_shared_collection_and_owner_exit_releases_domain_quotas() {
-    for with_gc in [false, true] {
-        let shared = if with_gc {
-            "on Orphan()->Result<bool,String>{cell:Shared<u64>=shared_new(7)?;return Ok(true);}"
-        } else {
-            ""
-        };
-        let source = ACTORS.replace("SHARED_HANDLER", shared);
-        let mut session = Plan::compile(&source, "Root", Default::default())
-            .unwrap()
-            .start()
-            .unwrap();
-        let ok_rows = Value::Ok(Box::new(Value::U64(ROWS)));
-        let first = request(&mut session, "Start()");
-        assert!(matches!(first, Value::Ok(_)));
-        assert!(matches!(request(&mut session, "Full()"), Value::Err(_)));
-        assert_eq!(request(&mut session, &format!("Fill({ROWS})")), ok_rows);
-        if with_gc {
-            let before = session.shared_stats().passes;
-            assert_eq!(
-                request(&mut session, "Orphan()"),
-                Value::Ok(Box::new(Value::Bool(true)))
-            );
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                let stats = session.shared_stats();
-                if stats.passes >= before + 3
-                    && stats.created == 1
-                    && stats.collected == 1
-                    && stats.live == 0
-                {
-                    break;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "no Shared collection progress: {stats:?}"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
+fn table_rows_survive_and_owner_exit_releases_domain_quotas() {
+    let source = ACTORS.replace("SHARED_HANDLER", "");
+    let mut session = Plan::compile(&source, "Root", Default::default())
+        .unwrap()
+        .start()
+        .unwrap();
+    let ok_rows = Value::Ok(Box::new(Value::U64(ROWS)));
+    let first = request(&mut session, "Start()");
+    assert!(matches!(first, Value::Ok(_)));
+    assert!(matches!(request(&mut session, "Full()"), Value::Err(_)));
+    assert_eq!(request(&mut session, &format!("Fill({ROWS})")), ok_rows);
+    assert_eq!(request(&mut session, &format!("Verify({ROWS})")), ok_rows);
+    assert_eq!(request(&mut session, "StopOwner()"), Value::Bool(true));
+    assert!(matches!(request(&mut session, "Stale()"), Value::Err(_)));
+    // An invalidated handle can precede the return of its capacity. Each
+    // failed attempt also retires any partial reservations from that turn.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let second = loop {
+        let value = request(&mut session, "Start()");
+        if matches!(value, Value::Ok(_)) {
+            break value;
         }
-        assert_eq!(request(&mut session, &format!("Verify({ROWS})")), ok_rows);
-        if !with_gc {
-            let stats = session.shared_stats();
-            assert_eq!(
-                (stats.passes, stats.created, stats.live, stats.root_leases),
-                (0, 0, 0, 0)
-            );
-        }
-        assert_eq!(request(&mut session, "StopOwner()"), Value::Bool(true));
-        assert!(matches!(request(&mut session, "Stale()"), Value::Err(_)));
-        // An invalidated handle can precede the return of its capacity. Each
-        // failed attempt also retires any partial reservations from that turn.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let second = loop {
-            let value = request(&mut session, "Start()");
-            if matches!(value, Value::Ok(_)) {
-                break value;
-            }
-            assert!(matches!(&value, Value::Err(reason) if matches!(reason.as_ref(),Value::Text(message) if message.contains("resource limit"))), "{value:?}");
-            assert!(
-                Instant::now() < deadline,
-                "capacity was not returned: {value:?}"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        assert!(matches!(second, Value::Ok(_)));
-        assert_ne!(first, second);
-        assert!(matches!(request(&mut session, "Full()"), Value::Err(_)));
-    }
+        assert!(matches!(&value, Value::Err(reason) if matches!(reason.as_ref(),Value::Text(message) if message.contains("resource limit"))), "{value:?}");
+        assert!(
+            Instant::now() < deadline,
+            "capacity was not returned: {value:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(matches!(second, Value::Ok(_)));
+    assert_ne!(first, second);
+    assert!(matches!(request(&mut session, "Full()"), Value::Err(_)));
 }
