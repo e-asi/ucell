@@ -413,6 +413,7 @@ impl Frame{
   }
  }
  pub fn code_image(&self)->Arc<CodeImage>{Arc::clone(&self.code)}
+ pub(crate) fn code_image_is(&self,image:&Arc<CodeImage>)->bool{Arc::ptr_eq(&self.code,image)}
  pub fn is_finished(&self)->bool{self.finished}
  pub fn fuel_remaining(&self)->u64{self.remaining}
  pub fn statistics(&self)->crate::eval::Stats{self.stats}

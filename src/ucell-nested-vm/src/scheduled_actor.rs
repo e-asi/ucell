@@ -1480,6 +1480,7 @@ impl ScheduledActor{
    if !state.stopping&&state.core.at_handler_boundary()&&
     (self.gate.pauses_shell_type(self.actor_type)||self.gate.pause_release_mailbox.load(Ordering::Acquire)){
     if let Some(ctx)=&send_ctx{state.last_direct_ref=ctx.take_last_ref();}
+    drop(burst);state.core.flush_hot_state();
     state.scheduled=false;self.scheduled_atomic.swap(false,Ordering::AcqRel);return (self.rearm_cancel(state),notify_local);
    }
    let polled=if state.core.can_fast_direct(){
@@ -1524,6 +1525,7 @@ impl ScheduledActor{
       }
      }else{
       if let Some(ctx)=&send_ctx{state.last_direct_ref=ctx.take_last_ref();}
+      drop(burst);state.core.flush_hot_state();
       return (true,notify_local);
      }
      break;
@@ -1538,8 +1540,9 @@ impl ScheduledActor{
   }
   if let Some(ctx)=&send_ctx{state.last_direct_ref=ctx.take_last_ref();}
   drop(burst);
-  state.core.flush_hot_state();
   let again=state.wait.is_none()&&state.direct_receive.is_none()&&(state.core.pending()>0||!unsafe{self.direct_inbox.is_empty_consumer()});
+  state.core.finish_hot_state(again);
+  if self.close_failed_turn(state){return (false,true);}
   if !again{
    state.scheduled=false;
    self.scheduled_atomic.swap(false,Ordering::AcqRel);
