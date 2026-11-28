@@ -199,6 +199,7 @@ pub struct Program{
  pin:Arc<CodeImage>,
  bytecode:std::sync::OnceLock<Vec<Option<bytecode::Code>>>,
  cranelift:crate::cranelift_jit::EntryCache,
+ llvm_kernel:std::sync::OnceLock<Option<crate::jit::Image>>,
  jit_promotion_threshold:AtomicU64,
  call_counts:Vec<AtomicU64>,
  fuel_counts:Vec<AtomicU64>,
@@ -331,6 +332,7 @@ impl Program{
   let fuel_counts=(0..fn_count).map(|_|AtomicU64::new(0)).collect();
   Ok(Self{functions,function_ids,value_signatures,heap_operations,const_tables,nif_targets,
    pin:Arc::new(CodeImage::new(0,[0;32],0,())),bytecode,cranelift:crate::cranelift_jit::EntryCache::new(fn_count),
+   llvm_kernel:std::sync::OnceLock::new(),
    jit_promotion_threshold:AtomicU64::new(initial_jit_promotion_threshold()),
    call_counts,fuel_counts})
  }
@@ -462,7 +464,7 @@ impl Program{
    .and_then(|&index|self.functions.get(index))
    .is_some_and(|f|crate::jit::jit_entry_is_scalar_kernel(&f.function.signature));
   if !scalar{return self.run_with_engine(entry,parameters,options,Engine::default());}
-  let native=crate::jit::image(||{
+  let native=crate::jit::image(&self.llvm_kernel,||{
    let functions=self.functions.iter().map(|f|(*f.function).clone()).collect::<Vec<Function>>();
    let names=self.function_ids.keys().cloned().collect::<Vec<String>>();
    (functions,names)
@@ -2368,6 +2370,20 @@ mod jit_control_tests{
   let rerouted=program.run_jit("loop_sum",&args,strict);
   assert_eq!(rerouted.error,Some(Error::FuelExceeded),"{rerouted:?}");
   assert!(!rerouted.stats.jit_unaccounted,"an interpreter result was marked unaccounted");
+ }
+ #[test]
+ fn llvm_kernel_cache_isolated_between_programs_with_same_export(){
+  let make=|source:&str|Program::new(nested::lower(&ucellc_parser::parse(source).unwrap()).unwrap()).unwrap();
+  let first=make("fn same(a:u64,b:u64)->u64{return a+b;}");
+  let second=make("fn same(a:u64,b:u64)->u64{return a*b;}");
+  let args=[Value::U64(6),Value::U64(7)];
+  for (program,expected) in [(&first,13),(&second,42),(&first,13)]{
+   let outcome=program.run_jit("same",&args,Options::default());
+   assert_eq!(outcome.error,None,"{outcome:?}");
+   assert_eq!(outcome.reply,Some(Value::U64(expected)));
+   assert!(outcome.stats.jit_unaccounted,"native kernel was not executed: {outcome:?}");
+   assert_eq!(outcome.stats.fuel_used,0);
+  }
  }
  /// The fail-safe must not accidentally disable the measured JIT path: a
  /// default or explicitly enlarged budget keeps whole-function native code.

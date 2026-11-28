@@ -31,6 +31,12 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
 
+      # The all-features VM loads the audited static runtime from a separate
+      # Cargo build. Prebuild it with dependency access rather than discovering
+      # missing offline dependencies from inside a running test process.
+      - name: Build native audit runtime
+        run: cargo build --locked -p ucell-value-audit
+
       - name: Unit and integration tests
         run: cargo test --workspace --all-features --locked --no-fail-fast -- --test-threads=1
 

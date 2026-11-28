@@ -326,15 +326,18 @@ pub fn value_runtime_library() -> Result<PathBuf, String> {
     let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
     cargo.args(["build", "--locked", "--offline"]);
     if profile == "release" { cargo.arg("--release"); }
-    let status = cargo
+    let output = cargo
         .arg("--manifest-path")
         .arg(manifest)
         .arg("--target-dir")
         .arg(&target)
-        .status()
+        .output()
         .map_err(|error| format!("native value runtime build: {error}"))?;
-    if !status.success() {
-        return Err(format!("native value runtime build exited with {status}"));
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail = stderr.lines().rev().take(32).collect::<Vec<_>>();
+        let detail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+        return Err(format!("native value runtime build exited with {}:\n{detail}", output.status));
     }
     require_file(target.join(profile).join(filename))
 }
@@ -410,7 +413,7 @@ fn toolchain_version(clang:&OsString)->Result<String,String>{
  if let Ok(mut map)=cache.lock(){map.insert(clang.clone(),first_line.clone());}
  Ok(first_line)
 }
-fn runtime_file_sha256(path:&Path)->Result<String,String>{
+pub(crate) fn runtime_file_sha256(path:&Path)->Result<String,String>{
  use sha2::{Digest,Sha256};
  let meta=std::fs::metadata(path).map_err(|e|format!("native value runtime metadata: {e}"))?;
  let len=meta.len();
