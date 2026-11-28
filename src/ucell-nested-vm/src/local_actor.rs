@@ -261,6 +261,7 @@ impl Handle{
   let mut current=self.catalog_lock();
   if !Arc::ptr_eq(&current,&update.expected){return Err(invalid("Shell Actor catalog changed during the queued update"));}
   apply()?;
+  self.refresh_direct_routes(&update.merged);
   *current=Arc::clone(&update.merged);
   self.shared.report_limit.store(update.limit,Ordering::Release);
   Ok(())
@@ -292,9 +293,16 @@ impl Handle{
   let mut current=crate::lock(&self.shared.catalog);
   if self.shared.closed.load(Ordering::Acquire)||self.shared.inflight.load(Ordering::Acquire)!=0||!Arc::ptr_eq(&current,expected){return Err(invalid("Actor catalog changed or still has inflight work"));}
   let result=apply()?;
-  *self.shared.direct_sends.write().unwrap_or_else(|e|e.into_inner())=build_direct_sends(&next);
-  *self.shared.direct_refs.write().unwrap_or_else(|e|e.into_inner())=build_direct_refs(&next);
+  self.refresh_direct_routes(&next);
   *current=next;Ok(result)
+ }
+ /// Called only while publishing a catalog under the Actor execution and
+ /// catalog fences. All publication mechanisms must update these indexes.
+ pub(crate) fn refresh_direct_routes(&self,next:&Catalog){
+  let sends=build_direct_sends(next);
+  let refs=build_direct_refs(next);
+  *self.shared.direct_sends.write().unwrap_or_else(|e|e.into_inner())=sends;
+  *self.shared.direct_refs.write().unwrap_or_else(|e|e.into_inner())=refs;
  }
  #[allow(clippy::result_large_err)] // Return the original one-shot effect without allocating on backpressure.
  pub(crate) fn try_submit(&self,caller:u64,effect:Effect)->Result<(),(Fault,Effect)>{

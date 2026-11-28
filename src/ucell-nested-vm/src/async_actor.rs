@@ -156,11 +156,11 @@ pub struct Actor{
  events:Option<(u64,Arc<crate::service_events::Journal>)>,
  plan:Arc<Plan>,image:Arc<CodeImage>,store:ActorStore,capacity:usize,mailbox_quota:Option<Arc<MailboxQuota>>,
  queue:VecDeque<Queued>,queued_bytes:usize,current:Option<Box<Active>>,closed:bool,
- options:owned_async::Options,
+ options:Arc<owned_async::Options>,
  last_stats:crate::eval::Stats,
  admission_closed:bool,
  last_failure:Option<Fault>,
- last_options:Option<owned_async::Options>,
+ last_options:Option<Box<owned_async::Options>>,
  queued_upgrade:Option<Box<upgrade::Queued>>,
  hot_state:Option<Box<(u64,Arc<WireValue>,Vec<Value>)>>,
  spare_buffers:Option<Box<crate::RegisterBuffers>>,
@@ -184,12 +184,15 @@ impl Actor{
    ||!self.contract().state.is_empty()||!plan.contract().state.is_empty(){
    return Err(invalid("Shell entry replacement requires the same idle stateless Actor"));
   }
-  let mut next=Self::new(plan,image,self.capacity,self.options.clone())?;
+  let mut next=Self::new_shared(plan,image,self.capacity,Arc::clone(&self.options))?;
   next.events=self.events.clone();
   next.mailbox_quota=self.mailbox_quota.clone();
   *self=next;Ok(())
  }
  pub fn new(plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,options:owned_async::Options)->Result<Self,Fault>{
+  Self::new_shared(plan,image,capacity,Arc::new(options))
+ }
+ pub(crate) fn new_shared(plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,options:Arc<owned_async::Options>)->Result<Self,Fault>{
   let store=ActorStore::new_async_shared(&plan.contract,Arc::clone(&image),Arc::clone(&plan.initial_state))?;
   Ok(Self{events:None,plan,image,store,capacity,mailbox_quota:(capacity>0).then(||Arc::new(MailboxQuota::new(capacity))),queue:VecDeque::new(),queued_bytes:0,current:None,closed:false,options,last_stats:Default::default(),admission_closed:false,last_failure:None,last_options:None,queued_upgrade:None,hot_state:None,spare_buffers:None,cached_burst:None})
  }
@@ -274,7 +277,11 @@ impl Actor{
  pub(crate) fn current_options(&self)->Option<owned_async::Options>{self.current.as_ref().map(|active|active.frame.execution_options())}
  pub(crate) fn current_lifetime(&self)->Option<std::sync::Weak<AtomicBool>>{self.current.as_ref().map(|active|active.frame.task_lifetime())}
  pub(crate) fn take_failure(&mut self)->Option<Fault>{self.last_failure.take()}
- pub(crate) fn last_options(&self)->Option<owned_async::Options>{self.last_options.clone()}
+ pub(crate) fn last_options(&self)->Option<owned_async::Options>{self.last_options.as_deref().cloned()}
+ fn remember_options(&mut self,options:&owned_async::Options){
+  if let Some(last)=self.last_options.as_deref_mut(){last.clone_from(options);}
+  else{self.last_options=Some(Box::new(options.clone()));}
+ }
  pub(crate) fn seal(&mut self){self.admission_closed=true;self.discard_pending_upgrade();self.queue.clear();self.queued_bytes=0;}
  pub(crate) fn cancel_budget(&mut self,budget:&Arc<owned_async::SharedBudget>)->bool{
   let mut keep=VecDeque::new();
@@ -299,7 +306,7 @@ impl Actor{
   }else{false}
  }
  pub fn try_call(&mut self,handler:u32,arguments:Vec<Value>)->Result<mpsc::Receiver<Result<WireValue,Fault>>,Rejected>{
-  self.try_call_with_options(handler,arguments,self.options.clone())
+  self.try_call_with_options(handler,arguments,self.options.as_ref().clone())
  }
  pub fn try_call_with_options(&mut self,handler:u32,arguments:Vec<Value>,options:owned_async::Options)->Result<mpsc::Receiver<Result<WireValue,Fault>>,Rejected>{
   self.try_call_reported(handler,arguments,options).map(|invocation|invocation.receiver)
@@ -415,7 +422,7 @@ impl Actor{
   let signature=self.plan.contract.handlers.iter().find(|candidate|candidate.id==handler)
    .ok_or_else(||invalid("unknown async Handler"))?;
   if signature.arguments.len()!=arguments.len(){return Err(invalid("async Handler argument count differs"));}
-  let options=match options{Some(opts)=>opts,None=>self.options.clone()};
+  let options=match options{Some(opts)=>opts,None=>self.options.as_ref().clone()};
   let bytes=reservation.as_ref().map_or(0,|slot|slot.bytes);
   self.queue.push_back(Queued{call:VmActorCall::fire_and_forget(handler,arguments.into_vec()),bytes,options,report:None,reservation});
   self.queued_bytes+=bytes;
@@ -469,8 +476,8 @@ impl Actor{
    let effective=match &options{
     Some(custom)=>{b.frame.adopt_options(custom);b.custom_options=true;custom},
     None=>{
-     if b.custom_options{b.frame.adopt_options(&self.options);b.custom_options=false;}
-     &self.options
+     if b.custom_options{b.frame.adopt_options(self.options.as_ref());b.custom_options=false;}
+     self.options.as_ref()
     }
    };
    if b.frame.reset_reusable(&hot.2,&args,effective).is_err(){
@@ -486,7 +493,7 @@ impl Actor{
    params.extend(args.as_slice().iter().cloned());
    let buffers=self.spare_buffers.take().map(|b|*b).unwrap_or_default();
    let custom_options=options.is_some();
-   let frame_opts=match options.clone(){Some(custom)=>custom,None=>self.options.clone()};
+   let frame_opts=match options.clone(){Some(custom)=>custom,None=>self.options.as_ref().clone()};
    let Ok(mut frame)=owned_async::Frame::with_executable_owned_reusing(
     Arc::clone(&self.image),Arc::clone(plan),params,frame_opts,buffers
    ) else{return Err((args,options));};
@@ -653,7 +660,7 @@ impl Actor{
    let Some(queued)=self.queue.pop_front() else{return Poll::Idle;};
    self.queued_bytes-=queued.bytes;
    self.last_stats=Default::default();
-   self.last_options=Some(queued.options.clone());
+   self.remember_options(&queued.options);
    let mut reservation=queued.reservation;
    if let Some(slot)=reservation.as_mut(){slot.start();}
    match self.start(queued.call,queued.options,queued.report){
@@ -782,7 +789,7 @@ impl Actor{
     self.cached_burst=Some(Box::new(FastBurst{handler_id,frame,custom_options:false}));
    }
    if let Some(slot)=reservation.as_mut(){slot.start();}
-   self.last_options=Some(options.clone());
+   self.remember_options(options);
    let step=self.cached_burst.as_mut().unwrap().frame.poll_with_send(budget,None);
    match step{
     owned_async::Poll::Complete(reply)=>{

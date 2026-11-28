@@ -2244,3 +2244,20 @@ async fn entry(n: u64, dump: bool) -> u64 {
     let printed = String::from_utf8(f.take_output()).unwrap();
     assert!(printed.contains("at entry") && printed.contains("[<source>:7:"), "printed:\n{printed}");
 }
+
+#[test]
+fn detached_send_default_elision_checks_all_execution_limits(){
+ let defaults=Options::default();
+ let mut custom=defaults.clone();
+ assert!(custom.same_detached_limits(&defaults));
+ custom.cancel=Some(Arc::new(AtomicBool::new(false)));
+ assert!(custom.same_detached_limits(&defaults),"send deliberately detaches cancellation");
+ for options in [
+  Options{fuel:defaults.fuel-1,..defaults.clone()},
+  Options{max_depth:defaults.max_depth-1,..defaults.clone()},
+  Options{max_memory_bytes:defaults.max_memory_bytes-1,..defaults.clone()},
+  Options{max_output_bytes:defaults.max_output_bytes-1,..defaults.clone()},
+  Options{deadline:Some(Instant::now()),..defaults.clone()},
+  Options{shared:Some(Arc::new(SharedBudget::new(defaults.fuel,defaults.max_output_bytes))),..defaults.clone()},
+ ]{assert!(!options.same_detached_limits(&defaults));}
+}

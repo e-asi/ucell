@@ -152,3 +152,25 @@ fn eager_request_respects_caller_fuel_instead_of_target_default(){
  assert_eq!(reply(root.try_call(1,vec![Value::I64(1)]).unwrap()),1);
  service.shutdown();vm.shutdown();
 }
+
+#[test]
+fn coordinated_upgrade_refreshes_new_direct_send_routes(){
+ fn make(version:u32)->Arc<Catalog>{
+  let extra=if version==1{""}else{"on Deliver(target:ActorRef<Sink>)->u64{send(target,Sink::Push(7));return 1;}"};
+  let source=format!("actor Sink{{state{{n:u64=0;}}on Push(v:u64){{state.n+=v;}}on Read()->u64{{return state.n;}}}}actor Sender{{on Ping()->u64{{return 1;}}{extra}}}");
+  let ast=ucellc_actor::local_actor::prepare(&ucellc_parser::parse(&source).unwrap()).unwrap();
+  Arc::new(Catalog::compile(&ast,Arc::new(CodeImage::new(version as u64,[version as u8;32],version,()))).unwrap())
+ }
+ let old=make(1);let next=make(2);let mut vm=Vm::new(1,64).unwrap();
+ let service=Service::attach_local(&vm,Config{max_actors:8,..Default::default()},old.clone(),8,None).unwrap();
+ let sink=service.spawn(old.plans()["Sink"].clone(),old.image(),8).unwrap();
+ let sender=service.spawn(old.plans()["Sender"].clone(),old.image(),8).unwrap();
+ let mut ticket=service.queue_catalog_upgrade(old,next,Duration::from_secs(2)).unwrap();
+ prepared(&mut ticket);ticket.commit().unwrap();ticket.release().unwrap();
+ let target=Value::Record(vec![Value::U64(vm.instance_id()),Value::U64(sink.id())]);
+ let call=sender.try_call(2,vec![target]).unwrap();
+ assert_eq!(call.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),ucell_schema::Value::U64(1));
+ let read=sink.try_call(2,vec![]).unwrap();
+ assert_eq!(read.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),ucell_schema::Value::U64(7));
+ service.shutdown();vm.shutdown();
+}

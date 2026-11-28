@@ -195,6 +195,7 @@ impl CatalogUpgrade{
     revisions.push((actor.id,replacement.revision));if let Some(slot)=&mut state.wait{slot.image=self.targets[index].next.image();}retired.push(state.core.swap_replacement(replacement));
    }
    children_retired.extend(owners[index].life.install_children(std::mem::take(&mut group.children),self.targets[index].next.image()));
+   local[index].refresh_direct_routes(&self.targets[index].next);
    *catalogs[index]=Arc::clone(&self.targets[index].next);
    *gates[index]=Some((self.id,ReleasePhase::Committed));
   }

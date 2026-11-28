@@ -74,6 +74,18 @@ impl SharedBudget{
    .map(|_|()).map_err(|_|{self.fail(Fault::OutputExceeded);Error::OutputExceeded})
  }
 }
+impl Options{
+ /// Fire-and-forget sends detach the caller's cancellation token, but
+ /// must inherit every other execution limit, not just the shared ledger.
+ pub(crate) fn same_detached_limits(&self,defaults:&Self)->bool{
+  self.fuel==defaults.fuel&&self.deadline==defaults.deadline&&
+  self.max_depth==defaults.max_depth&&self.max_memory_bytes==defaults.max_memory_bytes&&
+  self.max_output_bytes==defaults.max_output_bytes&&
+  match (&self.shared,&defaults.shared){
+   (None,None)=>true,(Some(a),Some(b))=>Arc::ptr_eq(a,b),_=>false,
+  }
+ }
+}
 impl Default for Options{
  fn default()->Self{Self{fuel:10_000_000,deadline:None,cancel:None,max_depth:128,max_memory_bytes:64*1024*1024,max_output_bytes:1024*1024,shared:None}}
 }
