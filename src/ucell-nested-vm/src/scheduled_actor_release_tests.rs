@@ -126,3 +126,29 @@ fn coordinated_release_detects_prepared_member_loss_before_any_vm_swap_and_prepa
  assert!(matches!(sa.publication_phase(),Some((_,ReleasePhase::Prepared))));assert!(ra.try_call(1,vec![Value::I64(1)]).is_err());
  sa.shutdown();sb.shutdown();a.shutdown();b.shutdown();
 }
+
+#[test]
+fn eager_request_state_is_committed_before_coordinated_upgrade(){
+ let old=catalog(1);let next=catalog(2);let(mut vm,service,root)=group(&old);
+ {
+  let mut state=lock(&root.state);
+  let outcome=state.core.try_run_local_sync(1,&[Value::I64(7)],&Options::default(),256).unwrap();
+  assert!(matches!(outcome,crate::async_actor::SyncLocalOutcome::Completed(Ok(Some(Value::I64(7))))));
+ }
+ // No intervening host snapshot or queued call: publication must flush.
+ let mut ticket=service.queue_catalog_upgrade(old,next,Duration::from_secs(2)).unwrap();
+ prepared(&mut ticket);ticket.commit().unwrap();ticket.release().unwrap();
+ assert_eq!(reply(root.try_call(1,vec![Value::I64(1)]).unwrap()),108);
+ service.shutdown();vm.shutdown();
+}
+#[test]
+fn eager_request_respects_caller_fuel_instead_of_target_default(){
+ let old=catalog(1);let(mut vm,service,root)=group(&old);
+ {
+  let mut state=lock(&root.state);
+  let outcome=state.core.try_run_local_sync(1,&[Value::I64(7)],&Options{fuel:0,..Default::default()},256).unwrap();
+  assert!(!matches!(outcome,crate::async_actor::SyncLocalOutcome::Completed(Ok(_))));
+ }
+ assert_eq!(reply(root.try_call(1,vec![Value::I64(1)]).unwrap()),1);
+ service.shutdown();vm.shutdown();
+}

@@ -93,8 +93,32 @@ impl CatalogUpgrade{
   let local=self.targets.iter().map(|target|lock(&target.service.owner.local).as_ref().map(|driver|driver.handle()).ok_or_else(||invalid("publication local driver is absent"))).collect::<Result<Vec<_>,_>>()?;
   if local.iter().zip(&self.targets).any(|(local,target)|if target.service.owner.config.service.is_some(){!local.publication_idle()}else{!local.quiescent()}){return Ok(None);}
   let actors=owners.iter().map(|owner|owner.actors.values().cloned().collect::<Vec<_>>()).collect::<Vec<_>>();
-  let guards=actors.iter().map(|actors|actors.iter().map(|actor|lock(&actor.state)).collect::<Vec<_>>()).collect::<Vec<_>>();
+  // Publication holds the admission/owner locks. Do not wait on an Actor
+  // which may itself be trying to admit a descendant under those locks.
+  let mut guards=Vec::with_capacity(actors.len());
+  for group in &actors{
+   let mut states=Vec::with_capacity(group.len());
+   for actor in group{
+    let state=match actor.state.try_lock(){
+     Ok(state)=>state,
+     Err(std::sync::TryLockError::Poisoned(error))=>error.into_inner(),
+     Err(std::sync::TryLockError::WouldBlock)=>return Ok(None),
+    };
+    states.push(state);
+   }
+   guards.push(states);
+  }
   if guards.iter().flatten().any(|state|state.closed||state.stopping){return Err(Fault::Cancelled);}
+  for ((states,group),migrations) in guards.iter_mut().zip(&actors).zip(&self.migrations){
+   for (state,actor) in states.iter_mut().zip(group){
+    if !unsafe{actor.direct_inbox.is_empty_consumer()}{
+     if migrations.is_empty(){return Ok(None);}
+     actor.fold_directs_for_ordering(state);
+    }
+    if !unsafe{actor.direct_inbox.is_empty_consumer()}{return Ok(None);}
+    state.core.flush_hot_state();
+   }
+  }
   if guards.iter().zip(&self.targets).zip(&self.migrations).any(|((states,target),migrations)|
    states.iter().any(|state|!settled(state,target.service.owner.config.service.is_some(),!migrations.is_empty()))){return Ok(None);}
   let catalogs=local.iter().map(|local|local.catalog_lock()).collect::<Vec<_>>();
@@ -139,7 +163,20 @@ impl CatalogUpgrade{
   if gates.iter().any(|gate|gate.as_ref()!=Some(&(self.id,ReleasePhase::Prepared))){return Err(invalid("prepared publication fence changed"));}
   let mut owners=self.targets.iter().map(|target|lock(&target.service.owner.state)).collect::<Vec<_>>();
   let actors=self.prepared.iter().map(|group|group.actors.clone()).collect::<Vec<_>>();
-  let mut guards=actors.iter().map(|actors|actors.iter().map(|actor|lock(&actor.state)).collect::<Vec<_>>()).collect::<Vec<_>>();
+  let mut guards=Vec::with_capacity(actors.len());
+  for group in &actors{
+   let mut states=Vec::with_capacity(group.len());
+   for actor in group{
+    let state=match actor.state.try_lock(){
+     Ok(state)=>state,
+     Err(std::sync::TryLockError::Poisoned(error))=>error.into_inner(),
+     Err(std::sync::TryLockError::WouldBlock)=>return Err(invalid("prepared Actor execution lock busy; retry commit")),
+    };
+    if !unsafe{actor.direct_inbox.is_empty_consumer()}{return Err(invalid("prepared Actor has new direct messages"));}
+    states.push(state);
+   }
+   guards.push(states);
+  }
   let local=self.targets.iter().map(|target|lock(&target.service.owner.local).as_ref().map(|driver|driver.handle()).ok_or_else(||invalid("publication driver disappeared"))).collect::<Result<Vec<_>,_>>()?;
   let mut catalogs=local.iter().map(|local|local.catalog_lock()).collect::<Vec<_>>();
   for(index,((owner,group),target))in owners.iter().zip(&self.prepared).zip(&self.targets).enumerate(){
@@ -188,7 +225,7 @@ impl CatalogUpgrade{
    target.service.owner.gate.pause_release_mailbox.store(false,Ordering::Release);
    target.service.owner.gate.active.store(false,Ordering::Release);
   }}drop(gates);
-  for target in &self.targets{let actors=lock(&target.service.owner.state).actors.values().cloned().collect::<Vec<_>>();for actor in actors{let mut state=lock(&actor.state);if state.core.pending()>0{actor.schedule(&mut state);}}}
+  for target in &self.targets{let actors=lock(&target.service.owner.state).actors.values().cloned().collect::<Vec<_>>();for actor in actors{let mut state=lock(&actor.state);if state.core.pending()>0||!unsafe{actor.direct_inbox.is_empty_consumer()}{actor.schedule(&mut state);}}}
  }
  fn fail(&mut self,fault:Fault){self.clear_gates();self.prepared.clear();self.targets.clear();self.migrations.clear();self.phase=ReleasePhase::Failed(fault);}
 }

@@ -351,7 +351,7 @@ impl Frame{
  /// A reused frame runs the next message under that message's own options
  /// (inherited quota/deadline), exactly like a freshly constructed frame.
  pub(crate) fn adopt_options(&mut self,options:&Options){self.release_shared_credit();self.options=options.clone();}
- fn release_shared_credit(&mut self){
+ pub(crate) fn release_shared_credit(&mut self){
   if self.local_shared_credit>0{
    let unused=std::mem::take(&mut self.local_shared_credit);
    if let Some(shared)=&self.options.shared{shared.refund(unused);}

@@ -9,10 +9,10 @@ impl Owner{
  pub(crate) fn resume_shell_migration(&self,update:&ShellPublication){
   if update.migrations.is_empty(){return;}
   self.gate.set_shell_migration(Default::default());
-  let owner=lock(&self.state);
-  for actor in owner.actors.values().filter(|actor|update.migrations.contains_key(&actor.actor_type)){
+  let actors=lock(&self.state).actors.values().filter(|actor|update.migrations.contains_key(&actor.actor_type)).cloned().collect::<Vec<_>>();
+  for actor in actors{
    let mut state=lock(&actor.state);
-   if state.wait.is_none()&&state.core.pending()!=0{actor.schedule(&mut state);}
+   if state.wait.is_none()&&(state.core.pending()!=0||!unsafe{actor.direct_inbox.is_empty_consumer()}){actor.schedule(&mut state);}
   }
  }
  /// The local driver serializes this with every operation that uses its
@@ -27,7 +27,7 @@ impl Owner{
   // A canceled Shell submission can still be retiring its scoped workers.
   // Keep their operation signatures installed until those workers close.
   if update.expected.plans().iter().filter(|(name,_)|ucellc_actor::select::is_shell_task(name))
-   .any(|(_,plan)|owner.actors.values().any(|actor|actor.actor_type==plan.contract().actor_type_id&&!actor.is_closed())){
+   .any(|(_,plan)|owner.actors.values().any(|actor|actor.actor_type==plan.contract().actor_type_id&&!actor.closed_atomic.load(Ordering::Acquire))){
    return Ok(false);
   }
   let next=&update.next;
@@ -35,7 +35,20 @@ impl Owner{
    .map(|(name,plan)|(plan.contract().actor_type_id,(name,plan))).collect::<BTreeMap<_,_>>();
   let actors=owner.actors.values().filter_map(|actor|plans.get(&actor.actor_type).map(|(name,plan)|(Arc::clone(actor),*name,Arc::clone(plan))))
    .collect::<Vec<_>>();
-  let mut states=actors.iter().map(|(actor,name,plan)|(lock(&actor.state),*name,plan)).collect::<Vec<_>>();
+  let mut states=Vec::with_capacity(actors.len());
+  for (actor,name,plan) in &actors{
+   let mut state=match actor.state.try_lock(){
+    Ok(state)=>state,
+    Err(std::sync::TryLockError::Poisoned(error))=>error.into_inner(),
+    Err(std::sync::TryLockError::WouldBlock)=>return Ok(false),
+   };
+   if !state.closed&&!state.stopping&&update.migrations.contains_key(&plan.contract().actor_type_id){
+    actor.fold_directs_for_ordering(&mut state);
+    if !unsafe{actor.direct_inbox.is_empty_consumer()}{return Ok(false);}
+    state.core.flush_hot_state();
+   }
+   states.push((state,*name,plan));
+  }
   if states.iter().any(|(state,_,plan)|!state.closed&&!state.stopping
    &&update.migrations.contains_key(&plan.contract().actor_type_id)
    &&(!state.core.at_handler_boundary()||state.wait.is_some()||state.effect.is_some())){return Ok(false);}
@@ -86,7 +99,21 @@ impl Service{
   let local=lock(&self.owner.local).as_ref().map(|driver|driver.handle()).ok_or_else(||invalid("local Actor driver is missing"))?;
   if !local.quiescent(){return Err(invalid("local Actor effects are still draining"));}
   let actors=owner.actors.values().cloned().collect::<Vec<_>>();
-  let mut guards=actors.iter().map(|actor|lock(&actor.state)).collect::<Vec<_>>();
+  let mut guards=Vec::with_capacity(actors.len());
+  for actor in &actors{
+   let mut state=match actor.state.try_lock(){
+    Ok(state)=>state,
+    Err(std::sync::TryLockError::Poisoned(error))=>error.into_inner(),
+    Err(std::sync::TryLockError::WouldBlock)=>return Err(invalid("group Actor execution lock busy")),
+   };
+   if !unsafe{actor.direct_inbox.is_empty_consumer()}{
+    if !carry_mailbox{return Err(invalid("group Actor direct mailbox is not drained"));}
+    actor.fold_directs_for_ordering(&mut state);
+    if !unsafe{actor.direct_inbox.is_empty_consumer()}{return Err(invalid("group Actor direct mailbox is not drained"));}
+   }
+   state.core.flush_hot_state();
+   guards.push(state);
+  }
   let mut prepared=Vec::with_capacity(actors.len());let mut revisions=Vec::with_capacity(actors.len());let mut bytes=0usize;
   let deadline=Instant::now().checked_add(self.owner.config.await_timeout).ok_or(Fault::DeadlineExceeded)?;
   let mut budget=crate::eval::Options{fuel:self.owner.config.frame.fuel,max_depth:self.owner.config.frame.max_depth,

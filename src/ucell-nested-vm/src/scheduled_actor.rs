@@ -602,12 +602,18 @@ impl ScheduledActor{
   let run_inline=inline>0&&!state.scheduled&&state.wait.is_none()&&state.core.pending()==0;
   let cancel=Arc::new(AtomicBool::new(false));options.cancel=Some(Arc::clone(&cancel));
   let invocation=state.core.try_call_reported(handler,arguments,options.clone())?;
-  if run_inline{
-   // Reserve the runner while holding the same lock as admission. No queued
-   // scheduler token exists for this Actor, so the turn cannot run twice.
+  if run_inline&&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
+   // The atomic token also covers direct inbox producers which do not
+   // take state. Reserving it prevents a competing scheduler execution.
    state.scheduled=true;
    let(again,notify_local)=self.drive_locked(&mut state,inline as usize);
-   if again{state.scheduled=false;self.schedule(&mut state);}
+   if again{
+    // The inline caller owns the existing token; transfer it, rather
+    // than trying to acquire the same token a second time.
+    if !self.this.upgrade().is_some_and(|actor|self.scheduler.enqueue(actor)){
+     self.close_locked(&mut state);
+    }
+   }
    drop(state);
    if notify_local{self.wake_local();}
   }else if state.wait.is_none(){self.schedule(&mut state);}
@@ -626,10 +632,10 @@ impl ScheduledActor{
  }
  fn schedule_atomic(&self){
   if self.closed_atomic.load(Ordering::Acquire){return;}
-  // Steady-state burst path: the target is already scheduled, so a relaxed
-  // load settles it without paying for a locked compare-exchange per message.
-  if self.scheduled_atomic.load(Ordering::Relaxed){return;}
-  if self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
+  // Publish even when the token was already true. The consumer's
+  // AcqRel clear synchronizes with this RMW before checking its inbox.
+  // A load-only early return can lose a wake during the clear/check race.
+  if !self.scheduled_atomic.swap(true,Ordering::AcqRel){
    if !self.this.upgrade().is_some_and(|actor|self.scheduler.enqueue(actor)){
     self.scheduled_atomic.store(false,Ordering::Release);
    }
@@ -697,9 +703,14 @@ impl ScheduledActor{
      if res.is_err(){self.close_failed_turn(&mut state);}
      return Ok(LocalRequestResult::Completed(res));
     }
-    crate::async_actor::SyncLocalOutcome::Yielded{handler_id,frame,revision}=>{
-     let (_call_opts,on_done)=make_callback();
+    crate::async_actor::SyncLocalOutcome::Yielded{handler_id,mut frame,revision}=>{
+     let (call_opts,on_done)=make_callback();
+     // The continuation owns the request's cancellation token, not the
+     // caller's token. Commit prior hot turns and refresh its original
+     // snapshot before a queued continuation can complete.
+     frame.adopt_options(&call_opts);
      state.core.install_yielded_callback(handler_id,frame,revision,on_done);
+     state.core.flush_hot_state();
      self.schedule(&mut state);
      return Ok(LocalRequestResult::Queued);
     }
@@ -1361,7 +1372,15 @@ impl ScheduledActor{
   if !state.core.can_fast_direct(){self.drain_direct_inbox(state);}
   if self.gate.pause.load(Ordering::Acquire)&&state.wait.is_some()&&state.core.parked_control(){state.scheduled=false;self.scheduled_atomic.store(false,Ordering::Release);return (false,false);}
   if !self.consume(state){
-   state.scheduled=false;self.scheduled_atomic.store(false,Ordering::Release);
+   state.scheduled=false;
+   self.scheduled_atomic.swap(false,Ordering::AcqRel);
+   // A direct reply can arrive between consume() and clearing the token.
+   // Timer/ordinary wait wakeups take the state lock before scheduling.
+   let direct_ready=state.direct_receive.as_ref().is_some_and(|w|
+    self.direct_refs.get().is_some_and(|r|lock(r).entries.get(&w.reference).is_some_and(|e|e.result.is_some())));
+   if direct_ready&&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
+    state.scheduled=true;return (true,false);
+   }
    return (false,false);
   }
   if self.close_failed_turn(state){return (false,true);}
@@ -1371,7 +1390,12 @@ impl ScheduledActor{
   let mut burst:Option<crate::async_actor::FastBurst>=None;
   let mut notify_local=false;
   let max_turns=512usize;
+  // Bound the aggregate work of a burst, not just each individual Handler.
+  // A bulk primitive remains cooperative; this is not native preemption.
+  let mut burst_remaining=(slice as u64).saturating_mul(4);
   for _ in 0..max_turns{
+   if burst_remaining==0{break;}
+   let slice=slice.min(burst_remaining as u32);
    if !state.stopping&&state.core.at_handler_boundary()&&
     (self.gate.pauses_shell_type(self.actor_type)||self.gate.pause_release_mailbox.load(Ordering::Acquire)){
     if let Some(ctx)=&send_ctx{state.last_direct_ref=ctx.take_last_ref();}
@@ -1392,6 +1416,12 @@ impl ScheduledActor{
    }else{
     state.core.poll_with_send(slice,send_host)
    };
+   let charged=match &polled{
+    Poll::Finished{..}=>state.core.statistics().steps.max(1) as u64,
+    Poll::Idle=>0,
+    _=>slice as u64,
+   };
+   burst_remaining=burst_remaining.saturating_sub(charged);
    if matches!(polled,Poll::Finished{has_waiter:true,..}){notify_local=true;}
    if self.close_failed_turn(state){return (false,true);}
    state.core.apply_pending_upgrade();
@@ -1428,9 +1458,9 @@ impl ScheduledActor{
   let again=state.wait.is_none()&&state.direct_receive.is_none()&&(state.core.pending()>0||!unsafe{self.direct_inbox.is_empty_consumer()});
   if !again{
    state.scheduled=false;
-   self.scheduled_atomic.store(false,Ordering::Release);
-   // Double-check against a concurrent wait-free producer that pushed just
-   // before `scheduled_atomic` was cleared.
+   self.scheduled_atomic.swap(false,Ordering::AcqRel);
+   // Double-check against a concurrent producer whose RMW published a
+   // message or reply before the token was cleared.
    let direct_ready=state.direct_receive.as_ref().is_some_and(|w|self.direct_refs.get().is_some_and(|r|lock(r).entries.get(&w.reference).is_some_and(|e|e.result.is_some())));
    if ((state.wait.is_none()&&state.direct_receive.is_none()&&!unsafe{self.direct_inbox.is_empty_consumer()})||direct_ready)
     &&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){

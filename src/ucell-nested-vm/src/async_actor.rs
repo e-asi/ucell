@@ -1,7 +1,7 @@
 //! Explicitly driven async Actor mailbox. A suspended Handler retains the
 //! exclusive turn; subsequent messages stay in a bounded queue. No background
 //! scheduler/effect thread, native image or network request is started here.
-use std::collections::{BTreeMap,VecDeque};
+use std::collections::{BTreeMap,BTreeSet,VecDeque};
 use std::sync::{Arc,Mutex,mpsc};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -31,12 +31,12 @@ fn contains_shared_shape(shape:&ucellc_mir::sum_layout::ValueShape)->bool{
   _=>false,
  }
 }
-pub struct Plan{contract:Arc<ActorTypeContract>,initial_state:Arc<WireValue>,handlers:BTreeMap<u32,Arc<owned_async::Executable>>,shell_entry:bool,uses_wait_any:bool}
+pub struct Plan{contract:Arc<ActorTypeContract>,initial_state:Arc<WireValue>,handlers:BTreeMap<u32,Arc<owned_async::Executable>>,shell_entry:bool,uses_wait_any:bool,sync_local_handlers:BTreeSet<u32>}
 impl Plan{
  pub fn native_programs(&self)->Vec<Arc<OwnedProgram>>{self.handlers.values().map(|exe|exe.program_arc()).collect()}
  pub fn with_native(&self,registry:&crate::native_segments::Registry)->Result<Self,String>{
   let handlers=self.handlers.iter().map(|(id,exe)|Ok((*id,exe.with_native(registry.engine(&exe.program_arc())?)))).collect::<Result<_,String>>()?;
-  Ok(Self{contract:Arc::clone(&self.contract),initial_state:Arc::clone(&self.initial_state),handlers,shell_entry:self.shell_entry,uses_wait_any:self.uses_wait_any})
+  Ok(Self{contract:Arc::clone(&self.contract),initial_state:Arc::clone(&self.initial_state),handlers,shell_entry:self.shell_entry,uses_wait_any:self.uses_wait_any,sync_local_handlers:BTreeSet::new()})
  }
  pub fn compile(program:&ucellc_parser::Program,name:&str,version:u32)->Result<Self,Fault>{
   Self::compile_external(program,name,version,&[])
@@ -58,7 +58,17 @@ impl Plan{
     f.segments().iter().any(|seg|matches!(&seg.exit,ucellc_async_mir::owned::SegmentExit::Await{callee,..} if callee.contains("wait_any")))
    })
   });
-  Ok(Self{contract:Arc::new(contract),initial_state,handlers,shell_entry:name==crate::scheduled_actor::SHELL_ENTRY_ACTOR,uses_wait_any})
+  // Eager request execution holds the caller's execution lock. Only a
+  // verified local MIR leaf without generic calls may run there; helper,
+  // NIF, host-effect and inline Actor calls retain normal queued execution.
+  let sync_local_handlers=handlers.iter().filter_map(|(id,exe)|{
+   use ucellc_mir::nested::Op;
+   (owned_async::Frame::is_single_segment_complete(exe)&&
+    exe.program().entry().segments()[0].function.blocks.iter().all(|block|
+     block.operations.iter().all(|op|!matches!(op,Op::Call{..}|Op::CallUnit{..}))))
+    .then_some(*id)
+  }).collect();
+  Ok(Self{contract:Arc::new(contract),initial_state,handlers,shell_entry:name==crate::scheduled_actor::SHELL_ENTRY_ACTOR,uses_wait_any,sync_local_handlers})
  }
  pub fn contract(&self)->&ActorTypeContract{&self.contract}
  pub(crate) fn require_shell_compatible(&self,next:&Self)->Result<(),Fault>{
@@ -645,6 +655,7 @@ impl Actor{
    budget:u32,
   )->Result<SyncLocalOutcome,Fault>{
    if !self.can_fast_direct()
+    ||!self.plan.sync_local_handlers.contains(&handler_id)
     ||options.deadline.is_some()
     ||options.shared.as_ref().is_some_and(|b|b.is_scoped_work()){
     return Ok(SyncLocalOutcome::Fallback);
@@ -692,7 +703,8 @@ impl Actor{
      1=>owned_async::DirectArgs::One(arguments[0].clone()),
      _=>owned_async::DirectArgs::Many(arguments.to_vec()),
     };
-    if b.frame.reset_reusable(&hot.2,&direct_args,&self.options).is_err(){
+    b.frame.adopt_options(options);
+    if b.frame.reset_reusable(&hot.2,&direct_args,options).is_err(){
      self.cached_burst=None;
      return Ok(SyncLocalOutcome::Fallback);
     }
@@ -703,17 +715,22 @@ impl Actor{
     params.extend(arguments.iter().cloned());
     let buffers=self.spare_buffers.take().map(|b|*b).unwrap_or_default();
     let Ok(mut frame)=owned_async::Frame::with_executable_owned_reusing(
-     Arc::clone(&self.image),Arc::clone(plan),params,self.options.clone(),buffers
+     Arc::clone(&self.image),Arc::clone(plan),params,options.clone(),buffers
     ) else{
      return Ok(SyncLocalOutcome::Fallback);
     };
     frame.set_reusable(true);
     self.cached_burst=Some(Box::new(FastBurst{handler_id,frame,custom_options:false}));
    }
+   self.last_options=Some(options.clone());
    let step=self.cached_burst.as_mut().unwrap().frame.poll_with_send(budget,None);
    match step{
     owned_async::Poll::Complete(reply)=>{
-     self.last_stats=self.cached_burst.as_ref().unwrap().frame.statistics();
+     // Cached target frames may remain idle indefinitely. Never retain a
+     // speculative reservation in such a frame after a request completes.
+     let cached=self.cached_burst.as_mut().unwrap();
+     cached.frame.release_shared_credit();
+     self.last_stats=cached.frame.statistics();
      match reply{
       Some(Value::Record(mut values))=>{
        let ret=if has_output{

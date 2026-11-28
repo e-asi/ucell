@@ -54,6 +54,9 @@ impl Actor{
   self.plan.contract.require_additive(&next.contract).map_err(|error|Fault::InvalidPlan(error.0))
  }
  fn install_upgrade(&mut self,next:Arc<Plan>,image:Arc<CodeImage>)->Result<u64,Fault>{
+  // Completed eager requests and fire-and-forget turns can have state in
+  // the hot cache that is newer than the portable ActorStore snapshot.
+  self.flush_hot_state();
   let(revision,_)=self.store.upgrade_contracts(&self.plan.contract,&next.contract,Arc::clone(&image))?;
   self.plan=next;self.image=image;Ok(revision)
  }
