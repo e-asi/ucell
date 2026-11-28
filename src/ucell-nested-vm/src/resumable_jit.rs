@@ -78,6 +78,7 @@ const AWAIT: u32 = 6;
 struct Execution<'a> {
     budget: u32,
     step_mode: u8,
+    scalar_handoff: u8,
     left: u64,
     right: u64,
     host: &'a mut dyn Host,
@@ -603,6 +604,26 @@ impl Body {
             exec,
             std::mem::offset_of!(Execution<'_>, step_mode) as i32,
         );
+        let scalar_handoff = b.ins().load(
+            types::I8,
+            MemFlags::trusted(),
+            exec,
+            std::mem::offset_of!(Execution<'_>, scalar_handoff) as i32,
+        );
+        // Emit checkpoints only for functions with a Scalar plan. Generic
+        // execution keeps the original uninterrupted path when not requested.
+        let mut handoff_sites = vec![false; count];
+        if !has_direct_send {
+            if let Some(plan) = &scalar_plan {
+                for (block_id, block) in function.blocks.iter().enumerate() {
+                    let (start, phis) = starts[block_id];
+                    handoff_sites[start] = plan.can_resume(block_id, None);
+                    for op in phis..=block.operations.len() {
+                        handoff_sites[start + 1 + op - phis] = plan.can_resume(block_id, Some(op));
+                    }
+                }
+            }
+        }
         let addr = b.ins().iconst(ptr, invoke as *const () as usize as i64);
         let labels: Vec<_> = (0..count).map(|_| b.create_block()).collect();
         let done = b.create_block();
@@ -618,7 +639,23 @@ impl Body {
         resume.emit(&mut b, pc, invalid);
         for (index, (site, flow)) in sites.iter().zip(&flows).enumerate() {
             b.switch_to_block(labels[index]);
-            if site.reduction.is_none_or(crate::jit_fuel::Reduction::needs_budget) {
+            if handoff_sites[index] {
+                use cranelift_codegen::ir::condcodes::IntCC;
+                // The initial site must execute (or reach a real budget
+                // boundary). A later eligible label can hand control back
+                // to Scalar without charging a fake reduction or clipping
+                // the caller's quantum. At zero credit, continue through
+                // free sites exactly as the ordinary body would.
+                let progressed = b.ins().icmp_imm(IntCC::NotEqual, pc, index as i64);
+                let credit = b.ins().load(types::I32, MemFlags::trusted(), exec, 0);
+                let funded = b.ins().icmp_imm(IntCC::NotEqual, credit, 0);
+                let handoff = b.ins().band(scalar_handoff, progressed);
+                let handoff = b.ins().band(handoff, funded);
+                let work = b.create_block();
+                b.ins().brif(handoff, yielded, &[], work, &[]);
+                b.switch_to_block(work);
+            }
+            if site.direct_send || site.reduction.is_none_or(crate::jit_fuel::Reduction::needs_budget) {
                 let remaining = b.ins().load(types::I32, MemFlags::trusted(), exec, 0);
                 let work = b.create_block();
                 b.ins().brif(remaining, work, &[], yielded, &[]);
@@ -749,9 +786,15 @@ impl Body {
         };
         self._sites
             .get(index)
-            .is_none_or(|site| site.reduction.is_none_or(crate::jit_fuel::Reduction::needs_budget))
+            .is_none_or(|site| site.direct_send || site.reduction.is_none_or(crate::jit_fuel::Reduction::needs_budget))
     }
     pub(crate) fn run(&self, host: &mut impl Host, budget: &mut u32) -> Result<Stop, Fault> {
+        self.run_inner(host, budget, false)
+    }
+    pub(crate) fn run_scalar_fallback(&self, host: &mut impl Host, budget: &mut u32) -> Result<Stop, Fault> {
+        self.run_inner(host, budget, true)
+    }
+    fn run_inner(&self, host: &mut impl Host, budget: &mut u32, scalar_handoff: bool) -> Result<Stop, Fault> {
         let cursor = host.machine().cursor;
         let &(start, phis) = self
             .starts
@@ -779,6 +822,7 @@ impl Body {
         let mut exec = Execution {
             budget: *budget,
             step_mode: u8::from(host.check_every_site()),
+            scalar_handoff: u8::from(scalar_handoff),
             left: 0,
             right: 0,
             host,

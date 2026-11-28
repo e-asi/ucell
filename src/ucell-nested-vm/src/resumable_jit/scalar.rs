@@ -1346,6 +1346,13 @@ fn available(b: &mut FunctionBuilder, present: &[V], group: usize, mask: u64) ->
 }
 
 impl Plan {
+    /// Compile-time eligibility for handing a generic cursor back to Scalar.
+    /// Runtime validation still owns all register/view safety checks.
+    pub(super) fn can_resume(&self, block: usize, op: Option<usize>) -> bool {
+        self.blocks.get(block).and_then(Option::as_ref).is_some_and(|plan|
+            op.is_none_or(|pc| plan.managed_sites.binary_search(&pc).is_err()))
+    }
+
     pub(super) fn prepare(f: &Function, reductions: &[u64], helpers: Option<&HashMap<String, Arc<Function>>>, vectors: Option<&ucellc_mir::vector_liveness::VectorPlan>) -> Option<Self> {
         if f.blocks.len() > 128 || f.blocks.iter().map(|b| b.operations.len()).sum::<usize>() > 1024
         {

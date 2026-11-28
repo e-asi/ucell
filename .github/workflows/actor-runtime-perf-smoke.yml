@@ -46,6 +46,10 @@ jobs:
           cargo test --locked -p ucell-nested-vm --lib direct_receive_timeout_wakes_without_reply_or_subsequent_messages -- --test-threads=1 |& tee target/actor-perf-smoke/timeout.log
           cargo test --locked -p ucell-nested-vm --lib lock_free_direct_send_never_blocks_on_busy_target_actor_and_delivers_all_messages -- --test-threads=1 |& tee target/actor-perf-smoke/direct-send.log
           cargo test --locked -p ucell-nested-vm --lib shared_credit_ -- --test-threads=1 |& tee target/actor-perf-smoke/shared-credit.log
+          cargo test --locked -p ucell-nested-vm --lib cooperative_word_loop_observes_shared_cancellation_while_running -- --test-threads=1 |& tee target/actor-perf-smoke/shared-cancel.log
+          cargo test --locked -p ucell-nested-vm --lib aggregate_leaf_reads_unprojected_records_and_replays_wrong_variant -- --test-threads=1 |& tee target/actor-perf-smoke/scalar-differential.log
+          cargo test --locked -p ucell-nested-vm --lib scalar_kernel_differential_fuzz_matches_generic_jit -- --test-threads=1 |& tee target/actor-perf-smoke/scalar-fuzz.log
+          cargo test --locked -p ucell-nested-vm --lib readonly_container_loops_enter_scalar_kernel_and_skip_redundant_vec_scans -- --test-threads=1 |& tee target/actor-perf-smoke/scalar-views.log
           cargo test --locked -p ucell-net --lib linux_accept::tests:: -- --test-threads=1 |& tee target/actor-perf-smoke/linux-accept.log
           cargo test --locked -p ucell-nested-vm --lib vyukov_mpsc_ -- --test-threads=1 |& tee target/actor-perf-smoke/mpsc.log
           cargo test --locked -p ucell-nested-vm --lib eager_request_ -- --test-threads=1 |& tee target/actor-perf-smoke/eager-request.log

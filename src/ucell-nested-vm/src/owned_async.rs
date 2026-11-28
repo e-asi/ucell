@@ -64,11 +64,6 @@ impl SharedBudget{
   if self.is_control(){let _=self.used.fetch_update(Ordering::AcqRel,Ordering::Acquire,|used|Some(used.saturating_add(work)));}
   true
  }
- pub(crate) fn refund(&self,unused:u64){
-  if unused==0{return;}
-  let _=self.fuel.fetch_update(Ordering::AcqRel,Ordering::Acquire,|remaining|Some(remaining.saturating_add(unused).min(self.initial)));
-  if self.is_control(){let _=self.used.fetch_update(Ordering::AcqRel,Ordering::Acquire,|used|Some(used.saturating_sub(unused)));}
- }
  pub(crate) fn charge_output(&self,bytes:usize)->Result<(),Error>{
   self.output.fetch_update(Ordering::AcqRel,Ordering::Acquire,|remaining|remaining.checked_sub(bytes))
    .map(|_|()).map_err(|_|{self.fail(Fault::OutputExceeded);Error::OutputExceeded})
@@ -172,7 +167,7 @@ pub fn format_stacktrace(stack:&[FrameLocation])->String{
  trace_terminal:bool,terminal_stack:Vec<FrameLocation>,
  lifetime:std::sync::OnceLock<Arc<AtomicBool>>,
  plan:Arc<OwnedPlan>,code:Arc<CodeImage>,machine:Option<crate::resumable_jit::FrameMachine>,segment:usize,
- invocation:u64,ordinal:u64,remaining:u64,local_shared_credit:u64,options:Options,
+ invocation:u64,ordinal:u64,remaining:u64,options:Options,
  waiting:Option<Waiting>,request:Option<AwaitRequest>,finished:bool,terminal_error:Option<Error>,
  stats:crate::eval::Stats,
  program:Option<Arc<OwnedProgram>>,parents:Vec<Parent>,parent_bytes:usize,output:Vec<u8>,output_used:usize,
@@ -332,7 +327,7 @@ impl Frame{
   let invocation=if executable.is_some()&&plan.segments().len()==1&&matches!(plan.segments()[0].exit,SegmentExit::Complete){0}else{match fresh_invocation(){Ok(id)=>id,Err(e)=>return Err((e,Vec::new()))}};
   let prepared_segments=executable.as_ref().and_then(|exe|exe.machines.get(plan.name()).cloned());
   Ok(Self{lifetime:std::sync::OnceLock::new(),plan,code,machine:Some(machine.into()),segment:0,invocation,ordinal:0,
-   remaining,local_shared_credit:0,options,waiting:None,request:None,finished:false,terminal_error:None,
+   remaining,options,waiting:None,request:None,finished:false,terminal_error:None,
    stats:crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()},
    program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,prepared_segments,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,spare_buffers:None,reusable:false,#[cfg(test)] generic_jit_only:false,trace_terminal:false,terminal_stack:vec![]})
  }
@@ -362,44 +357,20 @@ impl Frame{
  }
  /// A reused frame runs the next message under that message's own options
  /// (inherited quota/deadline), exactly like a freshly constructed frame.
- pub(crate) fn adopt_options(&mut self,options:&Options){self.release_shared_credit();self.options=options.clone();}
- pub(crate) fn release_shared_credit(&mut self){
-  if self.local_shared_credit>0{
-   let unused=std::mem::take(&mut self.local_shared_credit);
-   if let Some(shared)=&self.options.shared{shared.refund(unused);}
-  }
- }
- fn charge_shared(&mut self,work:u64)->Result<(),Error>{
-  const BATCH:u64=65_536;
-  let Some(shared)=&self.options.shared else{return Ok(());};
-  // Scoped hard quotas and rolling control budgets require exact debits:
-  // a reservation in one frame must not hide fuel from sibling requests,
-  // or survive a control-budget replenishment in another frame.
-  if shared.is_scoped_work()||shared.is_control(){return shared.charge(work);}
-  if self.local_shared_credit>=work{
-   self.local_shared_credit-=work;
-   return Ok(());
-  }
-  let deficit=work-self.local_shared_credit;
-  let lease=deficit.max(BATCH);
-  if shared.try_charge(lease){
-   // lease covers the deficit, not the entire charge. When a single
-   // operation exceeds BATCH while old credit remains, lease < work.
-   self.local_shared_credit=lease-deficit;
-   Ok(())
-  }else{
-   shared.charge(deficit)?;
-   self.local_shared_credit=0;
-   Ok(())
-  }
+ pub(crate) fn adopt_options(&mut self,options:&Options){self.options=options.clone();}
+ // A shared hard budget is also a progress counter observable by other
+ // Actors. Reserve only the work actually executed: speculative leases
+ // could falsely exhaust a sibling's quota and make fuel_used fall after
+ // a cancellation. Scalar and generic paths use the same exact ledger.
+ fn charge_shared(&self,work:u64)->Result<(),Error>{
+  if let Some(shared)=&self.options.shared{shared.charge(work)?;}
+  Ok(())
  }
  pub(crate) fn reset_reusable(&mut self,state:&[Value],args:&DirectArgs,options:&Options)->Result<(),Error>{
   let machine=self.machine.as_mut().ok_or_else(||Error::Plan("reusable machine missing".into()))?;
   let live=machine.for_jit().reset_single_segment(state,args)?;
   let loading=1+(live as u64)/64;
-  // The reusable frame bypasses ordinary frame construction, so charge the
-  // reload cost to the shared budget here (via local batched credit) to keep
-  // accounting identical without cross-core atomic contention.
+  // Reuse must charge the same logical reload cost as a fresh frame.
   let remaining=options.fuel.checked_sub(loading).ok_or(Error::FuelExceeded)?;
   let storage=self.plan.segments()[0].function.kinds.len()*(std::mem::size_of::<Option<Value>>()+std::mem::size_of::<usize>());
   let initial=live.saturating_mul(2).saturating_add(storage);
@@ -443,7 +414,7 @@ impl Frame{
  }
  fn clear(&mut self){
   if self.trace_terminal&&self.terminal_stack.is_empty(){self.terminal_stack=self.diagnostic_stack();}
-  self.release_shared_credit();
+  
   self.recycle_machine();
   self.waiting=None;self.request=None;self.parents.clear();self.parent_bytes=0;
  }
@@ -456,7 +427,7 @@ impl Frame{
  fn fail(&mut self,error:Error)->Poll{self.finished=true;self.clear();Poll::Failed(error)}
  fn charge(&mut self,work:u64)->Result<(),Error>{
   self.check_control()?;
-  if work>self.remaining{self.release_shared_credit();if let Some(shared)=&self.options.shared{shared.fail(Fault::FuelExceeded);}return Err(Error::FuelExceeded);}
+  if work>self.remaining{if let Some(shared)=&self.options.shared{shared.fail(Fault::FuelExceeded);}return Err(Error::FuelExceeded);}
   self.charge_shared(work)?;
   self.remaining-=work;self.stats.fuel_used+=work;Ok(())
  }
@@ -514,14 +485,6 @@ impl Frame{
   self.poll_with_send(budget,None)
  }
  pub(crate) fn poll_with_send(&mut self,budget:u32,send_host:Option<&dyn DirectSendHost>)->Poll{
-  let outcome=self.poll_slice_with_send(budget,send_host);
-  // Do not hold speculative VM credit while another Actor is scheduled,
-  // or while a request is suspended. FastBurst completions keep their
-  // credit only within the current bounded scheduler run.
-  if matches!(&outcome,Poll::Yielded|Poll::Awaiting(_)){self.release_shared_credit();}
-  outcome
- }
- fn poll_slice_with_send(&mut self,budget:u32,send_host:Option<&dyn DirectSendHost>)->Poll{
   if let Some(error)=self.terminal_error.take(){return Poll::Failed(error);}
   if self.finished{return Poll::Failed(Error::AlreadyFinished);}
   if let Err(error)=self.check_control(){return self.fail(error);}
@@ -590,7 +553,6 @@ impl Frame{
    let body=&pin.1;
    self.stats.backend="cranelift-jit";
    self.stats.jit_frames="resumable";
-   let mut slice=quantum;
    let kernel=body.scalar.as_ref();
    #[cfg(test)] let kernel=kernel.filter(|_|!self.generic_jit_only);
    if let Some(kernel)=kernel{
@@ -606,18 +568,14 @@ impl Frame{
       Err(fault)=>{let error=host.error.unwrap_or(Error::Machine(fault));return self.fail(error);}
      }
     }
-    // Run a small batch in the generic body before checking whether control
-    // has re-entered the compiled scalar kernel. When the segment contains
-    // inline direct sends, run the full slice in the generic JIT loop so
-    // `while` send loops never bounce between scalar and generic kernels.
-    slice=if body.has_direct_send{quantum}else{quantum.min(4)};
    }
-   let before_slice=slice;
    let mut host=FrameHost{frame:self,error:None,send_host};
-   let result=body.run(&mut host,&mut slice);
+   // Backend dispatch is not guest work. Pass the actual remaining slice
+   // through both engines; a native handoff may return with credit left.
+   let result=if kernel.is_some()&&!body.has_direct_send{
+    body.run_scalar_fallback(&mut host,&mut quantum)
+   }else{body.run(&mut host,&mut quantum)};
    if let Some(machine)=&mut host.frame.machine{machine.keep_jit_body(pin);}
-   let spent=before_slice.saturating_sub(slice).max(1);
-   quantum=quantum.saturating_sub(spent);
    match result{
     Ok(crate::resumable_jit::Stop::Switched|crate::resumable_jit::Stop::Yielded) if quantum!=0=>continue,
     Ok(crate::resumable_jit::Stop::Switched|crate::resumable_jit::Stop::Yielded)=>return Poll::Yielded,
@@ -755,7 +713,7 @@ impl Frame{
   }
   if let Some(dest)=waiting.inline_dest{
    if external&&self.options.shared.as_ref().is_some_and(|budget|budget.is_control()){
-    self.release_shared_credit();
+    
     self.options.shared.as_ref().unwrap().replenish_control();
     self.remaining=self.options.fuel;
    }
@@ -780,7 +738,7 @@ impl Frame{
   }
   self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(memory);
   if external&&self.options.shared.as_ref().is_some_and(|budget|budget.is_control()){
-   self.release_shared_credit();
+   
    self.options.shared.as_ref().unwrap().replenish_control();
    self.remaining=self.options.fuel;
   }
@@ -804,7 +762,7 @@ impl Frame{
  }
 }
 
-impl Drop for Frame{fn drop(&mut self){self.release_shared_credit();if let Some(lifetime)=self.lifetime.get(){lifetime.store(false,Ordering::Release);}}}
+impl Drop for Frame{fn drop(&mut self){if let Some(lifetime)=self.lifetime.get(){lifetime.store(false,Ordering::Release);}}}
 
 /// Keep rich request faults across the native callback ABI.
 struct FrameHost<'a>{frame:&'a mut Frame,error:Option<Error>,send_host:Option<&'a dyn DirectSendHost>}
@@ -894,11 +852,10 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
    }else if matches!(op,Some(nested::Op::Call{..}|nested::Op::CallUnit{..})){
     frame.check_control()?;
    }
-   // Slice preemption budget tracks actual CPU operations (1 unit per chargeable
-   // op) rather than O(N) logical byte fuel on O(1) CoW `SharedBytes` moves/clones,
-   // so holding a large `Binary` does not force spurious scheduler yields.
-   let slice_cost=u32::from(fuel!=0);
-   Ok(slice_cost)
+   // Match the Scalar kernel's reduction accounting. Logical work is the
+   // observable scheduling contract, including dynamic collection costs.
+   // A bulk site may finish atomically and saturate the current slice.
+   Ok(fuel.min(u64::from(u32::MAX)) as u32)
   })();
   self.budget(result)
  }

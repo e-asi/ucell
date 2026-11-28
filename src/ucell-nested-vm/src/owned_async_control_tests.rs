@@ -8,7 +8,7 @@ fn frame(source:&str,parameters:&[Value],options:Options)->Frame{
     Frame::with_program(Arc::new(CodeImage::new(1,[0;32],1,())),program,parameters,options).unwrap()
 }
 #[test]
-fn shared_credit_large_charge_refunds_exactly_without_underflow() {
+fn shared_credit_large_charge_is_exact_and_monotonic_at_every_boundary() {
     let fuel = 1_000_000;
     let ledger = Arc::new(SharedBudget::new(fuel, 64));
     let mut execution = frame(
@@ -16,27 +16,23 @@ fn shared_credit_large_charge_refunds_exactly_without_underflow() {
         &[],
         Options { fuel, shared: Some(ledger.clone()), ..Default::default() },
     );
-    execution.charge(1).unwrap();
-    assert!(execution.local_shared_credit > 0);
-    execution.charge(200_000).unwrap();
-    assert_eq!(execution.local_shared_credit, 0);
-    assert_eq!(ledger.fuel_used(), execution.statistics().fuel_used);
-    // Credit acquired after the large operation must be returned at a yield.
-    execution.charge(1).unwrap();
-    assert!(execution.local_shared_credit > 0);
+    for work in [1, 200_000, 1] {
+        let before = ledger.fuel_used();
+        execution.charge(work).unwrap();
+        assert_eq!(ledger.fuel_used(), before + work);
+        assert_eq!(ledger.fuel_used(), execution.statistics().fuel_used);
+    }
     assert_eq!(execution.poll(0), Poll::Yielded);
-    assert_eq!(execution.local_shared_credit, 0);
     assert_eq!(ledger.fuel_used(), execution.statistics().fuel_used);
-    // The external await also returns unused credit before parking.
     assert!(matches!(execution.poll(256), Poll::Awaiting(_)));
-    assert_eq!(execution.local_shared_credit, 0);
     assert_eq!(ledger.fuel_used(), execution.statistics().fuel_used);
 }
 
 #[test]
-fn shared_credit_scoped_and_control_budgets_charge_exactly() {
+fn shared_credit_siblings_can_consume_exact_remaining_quota() {
     let fuel = 100_000;
     for ledger in [
+        Arc::new(SharedBudget::new(fuel, 64)),
         Arc::new(SharedBudget::new(fuel, 64)).fork_service(false),
         Arc::new(SharedBudget::new(fuel, 64)).fork_startup(),
         Arc::new(SharedBudget::service_control(fuel, 64)),
@@ -46,10 +42,15 @@ fn shared_credit_scoped_and_control_budgets_charge_exactly() {
         let mut a = frame(source, &[], options.clone());
         let mut b = frame(source, &[], options);
         a.charge(1).unwrap();
-        assert_eq!(a.local_shared_credit, 0);
-        b.charge(60_000).unwrap();
-        assert_eq!(b.local_shared_credit, 0);
-        assert_eq!(ledger.fuel_used(), a.statistics().fuel_used + b.statistics().fuel_used);
+        let used = a.statistics().fuel_used + b.statistics().fuel_used;
+        assert_eq!(ledger.fuel_used(), used);
+        b.charge(fuel - used).unwrap();
+        assert_eq!(ledger.fuel_used(), fuel);
+        assert_eq!(a.charge(1), Err(Error::FuelExceeded));
+        assert_eq!(ledger.failure(), Some(Fault::FuelExceeded));
+        drop(a);
+        drop(b);
+        assert_eq!(ledger.fuel_used(), fuel);
     }
 }
 

@@ -793,11 +793,7 @@ impl Actor{
    let step=self.cached_burst.as_mut().unwrap().frame.poll_with_send(budget,None);
    match step{
     owned_async::Poll::Complete(reply)=>{
-     // Cached target frames may remain idle indefinitely. Never retain a
-     // speculative reservation in such a frame after a request completes.
-     let cached=self.cached_burst.as_mut().unwrap();
-     cached.frame.release_shared_credit();
-     self.last_stats=cached.frame.statistics();
+     self.last_stats=self.cached_burst.as_ref().unwrap().frame.statistics();
      match reply{
       Some(Value::Record(mut values))=>{
        let ret=if has_output{
