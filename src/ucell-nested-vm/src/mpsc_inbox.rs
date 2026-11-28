@@ -1,34 +1,47 @@
-//! Wait-free multi-producer, single-consumer (MPSC) lock-free linked queue
-//! (Vyukov intrusive stub-node algorithm) for Actor direct message delivery.
-//!
-//! - Idle Actors allocate only an 8-byte `NodeHeader` stub (no `T` payload).
-//! - Producer (`head`) and consumer (`tail`) live on separate 64-byte cache
-//!   lines to prevent false sharing during concurrent send/receive bursts.
-//! - Unbounded inboxes (`capacity == 0`) skip the shared `len` atomic counter
-//!   completely on both `push` and `pop`.
-//! - Retired `DataNode<T>` allocations are recycled through a bounded
-//!   thread-local freelist (up to 64 nodes per thread) to avoid per-message
-//!   allocator round-trips on the hot path.
-//! - `capacity > 0` enforces explicit backpressure (`PushError::Full`) without
-//!   silently dropping messages.
+//! MPSC linked inbox with lazy stub allocation and bounded node recycling.
+//! The steady-state producer uses a head exchange followed by link publication.
+//! Allocation and first-use initialization are not formally wait-free.
+//! The scheduler's consumer never spins on an incomplete producer publication.
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::cell::{RefCell, UnsafeCell};
 use std::ptr;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 const NODE_POOL_CAP: usize = 64;
+const SHARED_POOL_CAP: usize = 2048;
+const TRANSFER_BATCH: usize = 16;
+const MAX_CACHED_NODE_BYTES: usize = 4096;
+
+// Retired storage has no live T. There is exactly one owner of each
+// allocation, either a pool or the allocator caller.
+struct CachedNode {
+    ptr: *mut u8,
+    layout: Layout,
+}
+unsafe impl Send for CachedNode {}
 
 struct NodePool {
-    entries: Vec<(*mut u8, Layout)>,
+    entries: Vec<CachedNode>,
+}
+impl NodePool {
+    #[inline]
+    fn take(&mut self, layout: Layout) -> Option<*mut u8> {
+        if self.entries.last().is_some_and(|node| node.layout == layout) {
+            return self.entries.pop().map(|node| node.ptr);
+        }
+        self.entries.iter().rposition(|node| node.layout == layout)
+            .map(|i| self.entries.swap_remove(i).ptr)
+    }
 }
 impl Drop for NodePool {
     fn drop(&mut self) {
-        for (ptr, layout) in self.entries.drain(..) {
-            unsafe { dealloc(ptr, layout) };
+        for node in self.entries.drain(..) {
+            unsafe { dealloc(node.ptr, node.layout) };
         }
     }
 }
-
+static SHARED_POOL: Mutex<NodePool> = Mutex::new(NodePool { entries: Vec::new() });
 thread_local! {
     static NODE_POOL: RefCell<NodePool> = const { RefCell::new(NodePool { entries: Vec::new() }) };
 }
@@ -36,31 +49,33 @@ thread_local! {
 #[inline]
 fn alloc_data_node<T>(value: T) -> *mut DataNode<T> {
     let layout = Layout::new::<DataNode<T>>();
-    let raw = NODE_POOL
-        .try_with(|pool| {
+    let raw = if layout.size() <= MAX_CACHED_NODE_BYTES {
+        NODE_POOL.try_with(|pool| {
             let mut pool = pool.borrow_mut();
-            pool.entries
-                .iter()
-                .rposition(|(_, l)| *l == layout)
-                .map(|i| pool.entries.swap_remove(i).0)
-        })
-        .ok()
-        .flatten();
+            if let Some(ptr) = pool.take(layout) { return Some(ptr); }
+            // Transfer retired nodes across worker threads in batches.
+            // A contended pool falls back to allocation, never blocks.
+            let mut shared = SHARED_POOL.try_lock().ok()?;
+            let ptr = shared.take(layout)?;
+            for _ in 1..TRANSFER_BATCH {
+                if pool.entries.len() >= NODE_POOL_CAP { break; }
+                let Some(ptr) = shared.take(layout) else { break; };
+                pool.entries.push(CachedNode { ptr, layout });
+            }
+            Some(ptr)
+        }).ok().flatten()
+    } else { None };
     let ptr = match raw {
         Some(p) => p as *mut DataNode<T>,
         None => {
             let p = unsafe { alloc(layout) };
-            if p.is_null() {
-                handle_alloc_error(layout);
-            }
+            if p.is_null() { handle_alloc_error(layout); }
             p as *mut DataNode<T>
         }
     };
     unsafe {
         ptr.write(DataNode {
-            header: NodeHeader {
-                next: AtomicPtr::new(ptr::null_mut()),
-            },
+            header: NodeHeader { next: AtomicPtr::new(ptr::null_mut()) },
             value: Some(value),
         });
     }
@@ -69,52 +84,44 @@ fn alloc_data_node<T>(value: T) -> *mut DataNode<T> {
 
 #[inline]
 unsafe fn free_data_node<T>(ptr: *mut DataNode<T>) {
-    // Drop any remaining value (usually already `None` after `pop()`).
+    // Guest destructors never run while a pool lock is held.
     unsafe { ptr::drop_in_place(&mut (*ptr).value) };
     let layout = Layout::new::<DataNode<T>>();
-    let recycled = NODE_POOL
-        .try_with(|pool| {
+    let recycled = layout.size() <= MAX_CACHED_NODE_BYTES &&
+        NODE_POOL.try_with(|pool| {
             let mut pool = pool.borrow_mut();
-            if pool.entries.len() < NODE_POOL_CAP {
-                pool.entries.push((ptr as *mut u8, layout));
-                true
-            } else {
-                false
+            if pool.entries.len() >= NODE_POOL_CAP {
+                if let Ok(mut shared) = SHARED_POOL.try_lock() {
+                    let n = TRANSFER_BATCH.min(SHARED_POOL_CAP.saturating_sub(shared.entries.len()));
+                    for _ in 0..n {
+                        let Some(node) = pool.entries.pop() else { break; };
+                        shared.entries.push(node);
+                    }
+                }
             }
-        })
-        .unwrap_or(false);
-    if !recycled {
-        unsafe { dealloc(ptr as *mut u8, layout) };
-    }
+            if pool.entries.len() < NODE_POOL_CAP {
+                pool.entries.push(CachedNode { ptr: ptr as *mut u8, layout });
+                true
+            } else { false }
+        }).unwrap_or(false);
+    if !recycled { unsafe { dealloc(ptr as *mut u8, layout) }; }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PushError {
-    Full,
-    Closed,
-}
+pub(crate) enum PushError { Full, Closed }
 
 #[repr(align(64))]
 struct CachePadded<T>(T);
-
 #[repr(C)]
-struct NodeHeader {
-    next: AtomicPtr<NodeHeader>,
-}
-
+struct NodeHeader { next: AtomicPtr<NodeHeader> }
 #[repr(C)]
-struct DataNode<T> {
-    header: NodeHeader,
-    value: Option<T>,
-}
+struct DataNode<T> { header: NodeHeader, value: Option<T> }
 
 pub(crate) struct MpscInbox<T> {
-    // Producer-hot cache line
     head: CachePadded<AtomicPtr<NodeHeader>>,
-    // Consumer-hot cache line (separated from `head`)
     tail: UnsafeCell<*mut NodeHeader>,
     tail_is_stub: UnsafeCell<bool>,
-    // Cold / bounded-only metadata
+    initialized: OnceLock<()>,
     len: AtomicUsize,
     capacity: usize,
     closed: AtomicBool,
@@ -126,13 +133,11 @@ unsafe impl<T: Send> Sync for MpscInbox<T> {}
 
 impl<T> MpscInbox<T> {
     pub(crate) fn new(capacity: usize) -> Self {
-        let stub = Box::into_raw(Box::new(NodeHeader {
-            next: AtomicPtr::new(ptr::null_mut()),
-        }));
         Self {
-            head: CachePadded(AtomicPtr::new(stub)),
-            tail: UnsafeCell::new(stub),
+            head: CachePadded(AtomicPtr::new(ptr::null_mut())),
+            tail: UnsafeCell::new(ptr::null_mut()),
             tail_is_stub: UnsafeCell::new(true),
+            initialized: OnceLock::new(),
             len: AtomicUsize::new(0),
             capacity,
             closed: AtomicBool::new(false),
@@ -140,12 +145,23 @@ impl<T> MpscInbox<T> {
         }
     }
 
-    /// Single-consumer emptiness check. Avoids touching any shared `len` atomic.
-    ///
-    /// # Safety
-    /// Must only be called while the caller holds exclusive consumer access.
+    #[inline]
+    fn ensure_initialized(&self) {
+        self.initialized.get_or_init(|| {
+            let stub = Box::into_raw(Box::new(NodeHeader {
+                next: AtomicPtr::new(ptr::null_mut()),
+            }));
+            // No consumer reads tail before observing the once-cell fence.
+            // No producer exchanges head until initialization completes.
+            unsafe { *self.tail.get() = stub; }
+            self.head.0.store(stub, Ordering::Release);
+        });
+    }
+
+    /// Caller must hold exclusive consumer access.
     #[inline]
     pub(crate) unsafe fn is_empty_consumer(&self) -> bool {
+        if self.initialized.get().is_none() { return true; }
         let tail = unsafe { *self.tail.get() };
         let next_null = unsafe { (*tail).next.load(Ordering::Acquire).is_null() };
         next_null && tail == self.head.0.load(Ordering::Acquire)
@@ -153,82 +169,69 @@ impl<T> MpscInbox<T> {
 
     #[inline]
     pub(crate) unsafe fn pending_consumer(&self) -> usize {
-        if self.capacity > 0 {
-            self.len.load(Ordering::Acquire)
-        } else {
-            usize::from(!unsafe { self.is_empty_consumer() })
-        }
+        if self.capacity > 0 { self.len.load(Ordering::Acquire) }
+        else { usize::from(!unsafe { self.is_empty_consumer() }) }
     }
 
-    pub(crate) fn close(&self) {
-        self.closed.store(true, Ordering::Release);
-    }
+    pub(crate) fn close(&self) { self.closed.store(true, Ordering::Release); }
 
-    /// Wait-free enqueue from any producer thread. Never acquires Actor locks.
+    /// Never acquires the Actor execution lock.
     #[inline]
     pub(crate) fn push(&self, value: T) -> Result<(), (PushError, T)> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err((PushError::Closed, value));
-        }
-        if self.capacity > 0 {
-            if self
-                .len
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                    (n < self.capacity).then_some(n + 1)
-                })
-                .is_err()
-            {
-                return Err((PushError::Full, value));
-            }
-        }
+        if self.closed.load(Ordering::Acquire) { return Err((PushError::Closed, value)); }
+        if self.capacity > 0 && self.len.fetch_update(
+            Ordering::AcqRel, Ordering::Acquire,
+            |n| (n < self.capacity).then_some(n + 1)
+        ).is_err() { return Err((PushError::Full, value)); }
+        self.ensure_initialized();
         let node = alloc_data_node(value) as *mut NodeHeader;
         let prev = self.head.0.swap(node, Ordering::AcqRel);
-        // SAFETY: `prev` is owned by the queue until the consumer advances `tail`
-        // past `prev`, which cannot happen until `prev.next` becomes non-null.
-        unsafe {
-            (*prev).next.store(node, Ordering::Release);
-        }
+        // The consumer cannot retire prev until this link is published.
+        unsafe { (*prev).next.store(node, Ordering::Release); }
         Ok(())
     }
 
-    /// Single-consumer pop.
-    ///
-    /// # Safety
-    /// Must only be called while the caller holds exclusive consumer access
-    /// (e.g., the Actor's execution mutex or `&mut self` in `Drop`).
+    /// Nonblocking single-consumer receive. None may mean a producer has
+    /// exchanged head but not linked it yet. Check is_empty_consumer.
+    /// Caller must hold exclusive consumer access.
     #[inline]
-    pub(crate) unsafe fn pop(&self) -> Option<T> {
-        // SAFETY: Exclusive consumer access guarantees no concurrent mutation of `tail`.
+    pub(crate) unsafe fn pop_ready(&self) -> Option<T> {
+        if self.initialized.get().is_none() { return None; }
         let tail = unsafe { *self.tail.get() };
-        let mut next = unsafe { (*tail).next.load(Ordering::Acquire) };
-        if next.is_null() {
-            if tail == self.head.0.load(Ordering::Acquire) {
-                return None;
-            }
-            // A producer has swapped `head` and is about to publish `prev.next`.
-            loop {
-                next = unsafe { (*tail).next.load(Ordering::Acquire) };
-                if !next.is_null() {
-                    break;
-                }
-                std::hint::spin_loop();
-            }
-        }
+        let next = unsafe { (*tail).next.load(Ordering::Acquire) };
+        if next.is_null() { return None; }
         unsafe {
             let was_stub = *self.tail_is_stub.get();
             *self.tail.get() = next;
             *self.tail_is_stub.get() = false;
-            let data = next as *mut DataNode<T>;
-            let value = (*data).value.take();
-            if was_stub {
-                drop(Box::from_raw(tail));
-            } else {
-                free_data_node(tail as *mut DataNode<T>);
-            }
-            if self.capacity > 0 {
-                self.len.fetch_sub(1, Ordering::AcqRel);
-            }
+            let value = (*(next as *mut DataNode<T>)).value.take();
+            if was_stub { drop(Box::from_raw(tail)); }
+            else { free_data_node(tail as *mut DataNode<T>); }
+            if self.capacity > 0 { self.len.fetch_sub(1, Ordering::AcqRel); }
             value
+        }
+    }
+
+    /// Ordered admission may wait for a previously exchanged head.
+    /// The normal scheduler path uses pop_ready, not this method.
+    pub(crate) unsafe fn pop(&self) -> Option<T> {
+        let mut spins = 0;
+        loop {
+            if let Some(value) = unsafe { self.pop_ready() } { return Some(value); }
+            if unsafe { self.is_empty_consumer() } { return None; }
+            if spins < 32 { std::hint::spin_loop(); spins += 1; }
+            else { std::thread::yield_now(); }
+        }
+    }
+
+    /// Fold exactly the prefix present at entry, not messages published
+    /// later by unrelated producers. Caller holds exclusive consumer access.
+    pub(crate) unsafe fn drain_snapshot(&self, mut consume: impl FnMut(T)) {
+        if self.initialized.get().is_none() { return; }
+        let boundary = self.head.0.load(Ordering::Acquire);
+        while unsafe { *self.tail.get() } != boundary {
+            if let Some(value) = unsafe { self.pop() } { consume(value); }
+            else { break; }
         }
     }
 }
@@ -239,11 +242,8 @@ impl<T> Drop for MpscInbox<T> {
         let tail = *self.tail.get_mut();
         if !tail.is_null() {
             unsafe {
-                if *self.tail_is_stub.get_mut() {
-                    drop(Box::from_raw(tail));
-                } else {
-                    free_data_node(tail as *mut DataNode<T>);
-                }
+                if *self.tail_is_stub.get_mut() { drop(Box::from_raw(tail)); }
+                else { free_data_node(tail as *mut DataNode<T>); }
             }
         }
     }
@@ -278,6 +278,67 @@ mod tests {
         for (i, &v) in seen.iter().enumerate() {
             assert_eq!(v, i as u64);
         }
+        assert!(unsafe { inbox.is_empty_consumer() });
+    }
+
+    #[test]
+    fn vyukov_mpsc_lazy_first_use_and_preempted_publisher_are_safe() {
+        let inbox = MpscInbox::<u64>::new(0);
+        assert!(inbox.initialized.get().is_none());
+        assert!(unsafe { inbox.is_empty_consumer() });
+        assert_eq!(unsafe { inbox.pop_ready() }, None);
+        inbox.ensure_initialized();
+        let node = alloc_data_node(7u64) as *mut NodeHeader;
+        let previous = inbox.head.0.swap(node, Ordering::AcqRel);
+        assert_eq!(unsafe { inbox.pop_ready() }, None);
+        assert!(!unsafe { inbox.is_empty_consumer() });
+        unsafe { (*previous).next.store(node, Ordering::Release); }
+        assert_eq!(unsafe { inbox.pop_ready() }, Some(7));
+        assert!(unsafe { inbox.is_empty_consumer() });
+    }
+
+    #[test]
+    fn vyukov_mpsc_concurrent_consumer_preserves_each_producer_fifo() {
+        let inbox = Arc::new(MpscInbox::<(usize,usize)>::new(0));
+        const PRODUCERS: usize = 4;
+        const MESSAGES: usize = 20_000;
+        let mut next = [0usize; PRODUCERS];
+        std::thread::scope(|scope| {
+            for producer in 0..PRODUCERS {
+                let inbox = Arc::clone(&inbox);
+                scope.spawn(move || {
+                    for sequence in 0..MESSAGES { inbox.push((producer,sequence)).unwrap(); }
+                });
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            for _ in 0..PRODUCERS * MESSAGES {
+                loop {
+                    assert!(std::time::Instant::now() < deadline, "inbox lost a publication");
+                    if let Some((producer, sequence)) = unsafe { inbox.pop_ready() } {
+                        assert_eq!(sequence, next[producer]);
+                        next[producer] += 1;
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        });
+        assert_eq!(next, [MESSAGES; PRODUCERS]);
+        assert!(unsafe { inbox.is_empty_consumer() });
+    }
+
+    #[test]
+    fn vyukov_mpsc_snapshot_does_not_consume_later_appends() {
+        let inbox = MpscInbox::<u64>::new(0);
+        inbox.push(1).unwrap();
+        inbox.push(2).unwrap();
+        let mut seen = vec![];
+        unsafe { inbox.drain_snapshot(|value| {
+            seen.push(value);
+            if value == 1 { inbox.push(3).unwrap(); }
+        }); }
+        assert_eq!(seen, vec![1,2]);
+        assert_eq!(unsafe { inbox.pop_ready() }, Some(3));
         assert!(unsafe { inbox.is_empty_consumer() });
     }
 

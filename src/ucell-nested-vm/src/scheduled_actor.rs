@@ -619,7 +619,7 @@ impl ScheduledActor{
   }else if state.wait.is_none(){self.schedule(&mut state);}
   Ok(Call{invocation,cancel,actor:self.this.clone(),isolated:self.isolated,scope:None,control:options.shared.as_ref().is_some_and(|budget|budget.is_control())})
  }
- /// Wait-free local fire-and-forget send. Never acquires `self.state` execution lock.
+ /// Local fire-and-forget send. Never acquires `self.state` execution lock.
  pub(crate) fn try_send_direct(&self,handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>)->Result<(),Fault>{
   if self.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
   let _gate=self.gate.admit(true)?;
@@ -1360,10 +1360,15 @@ impl ScheduledActor{
  /// direct path in the steady state. Called with `state` already locked, which
  /// also guarantees the Actor is not concurrently draining the inbox.
  fn fold_directs_for_ordering(&self,state:&mut State){
-  if !unsafe{self.direct_inbox.is_empty_consumer()}{self.drain_direct_inbox(state);}
+  // Fixed head boundary: do not chase unrelated concurrent producers.
+  unsafe{self.direct_inbox.drain_snapshot(|msg|{
+   let _=state.core.admit_direct_send(msg.handler,msg.arguments,msg.options);
+  });}
  }
  fn drain_direct_inbox(&self,state:&mut State){
-  while let Some(msg)=unsafe{self.direct_inbox.pop()}{
+  // Never wait for a preempted publisher on the scheduler path.
+  for _ in 0..512{
+   let Some(msg)=unsafe{self.direct_inbox.pop_ready()} else{break;};
    let _=state.core.admit_direct_send(msg.handler,msg.arguments,msg.options);
   }
  }
@@ -1402,7 +1407,7 @@ impl ScheduledActor{
     state.scheduled=false;self.scheduled_atomic.store(false,Ordering::Release);return (false,notify_local);
    }
    let polled=if state.core.can_fast_direct(){
-    if let Some(msg)=unsafe{self.direct_inbox.pop()}{
+    if let Some(msg)=unsafe{self.direct_inbox.pop_ready()}{
      match state.core.run_direct_fast(msg.handler,msg.arguments,msg.options,slice,send_host,&mut burst){
       Ok(polled)=>polled,
       Err((args,opts))=>{
