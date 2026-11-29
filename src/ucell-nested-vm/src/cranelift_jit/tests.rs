@@ -321,7 +321,7 @@ fn exporting_a_vec_checks_the_host_result_memory_budget() {
     let over = run(Options { max_memory_bytes: ok.stats.peak_memory_bytes - 1, ..Options::default() });
     assert_eq!(over.stats.backend, "cranelift-jit");
     assert_eq!(over.error, Some(Error::MemoryExceeded));
-    assert_eq!(over.output, b"true");
+    assert_eq!(over.output, b"1");
 }
 
 #[test]
@@ -2857,4 +2857,31 @@ fn review_regressions_single_binary_budget_and_byte_range() {
         ucellc_parser::parse("f(): Binary -> <<1e40:32/float>>.").is_err(),
         "overflowing f32 literal 1e40 must be rejected in 32-bit /float constructor"
     );
+}
+
+#[test]
+fn print_bool_numeric_abi_matches_mir_and_jit_with_exact_output_budget() {
+    let program = build_program(
+        "fn emit(flag:bool)->bool { print_bool(flag); print_bool(not flag); return flag; }",
+    );
+    assert!(program.supports_cranelift_jit("emit"));
+    for (flag, expected) in [(true, b"10"), (false, b"01")] {
+        let args = [Value::Bool(flag)];
+        for engine in [Engine::Mir, Engine::CraneliftJit] {
+            let out = program.run_with_engine(
+                "emit", &args, Options { max_output_bytes: 2, ..Options::default() }, engine,
+            );
+            if engine == Engine::CraneliftJit {
+                assert_eq!(out.stats.backend, "cranelift-jit");
+            }
+            assert_eq!(out.error, None);
+            assert_eq!(out.reply, Some(Value::Bool(flag)));
+            assert_eq!(&out.output, expected);
+            let limited = program.run_with_engine(
+                "emit", &args, Options { max_output_bytes: 1, ..Options::default() }, engine,
+            );
+            assert_eq!(limited.error, Some(Error::OutputExceeded));
+            assert_eq!(limited.output.as_slice(), &expected[..1]);
+        }
+    }
 }

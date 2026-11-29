@@ -43,8 +43,6 @@ pub fn jit_entry_is_scalar_kernel(signature: &Signature) -> bool {
         && signature.result.as_ref().is_some_and(|s| matches!(s, ValueShape::U64))
 }
 
-static IMAGE: OnceLock<Option<Image>> = OnceLock::new();
-
 pub struct Image {
     _library: Library,
     kernels: HashMap<String, Kernel>,
@@ -63,10 +61,10 @@ impl Image {
     }
 }
 
-/// Return the process-wide image, compiling it on first use. `build` runs only
-/// on the first call, so cloning the MIR plan is a one-time cost.
-pub fn image(build: impl FnOnce() -> (Vec<Function>, Vec<String>)) -> Option<&'static Image> {
-    IMAGE
+/// Cache an image for exactly one immutable Program. Different programs may
+/// export the same function name with entirely different semantics.
+pub fn image(cache: &OnceLock<Option<Image>>, build: impl FnOnce() -> (Vec<Function>, Vec<String>)) -> Option<&Image> {
+    cache
         .get_or_init(|| {
             let (functions, names) = build();
             match compile(&functions, &names) {
@@ -82,34 +80,16 @@ pub fn image(build: impl FnOnce() -> (Vec<Function>, Vec<String>)) -> Option<&'s
 
 /// The DLL embeds a static copy of the native value runtime, so a runtime
 /// change must invalidate the cache even when the emitted IR is byte-identical.
-fn image_digest(ir: &str) -> String {
+fn image_digest(ir: &str, runtime: &Path) -> Result<String, String> {
     let mut hasher = Sha256::new();
+    // Version the link recipe as well as the emitted IR and actual library.
+    // Audit builds use a different archive from ordinary builds.
+    hasher.update(b"ucell-jit-link-v2");
+    hasher.update(std::env::consts::OS.as_bytes());
+    hasher.update(std::env::consts::ARCH.as_bytes());
     hasher.update(ir.as_bytes());
-    let candidate = std::env::var_os("UCELL_VALUE_RUNTIME_LIBRARY")
-        .map(PathBuf::from)
-        .or_else(|| {
-            let exe = std::env::current_exe().ok()?;
-            let target = exe.parent()?.parent()?;
-            let name = if cfg!(windows) {
-                "ucell_value_runtime.lib"
-            } else {
-                "libucell_value_runtime.a"
-            };
-            let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
-            Some(target.join(profile).join(name))
-        });
-    if let Some(path) = candidate {
-        hasher.update(path.as_os_str().as_encoded_bytes());
-        if let Ok(meta) = std::fs::metadata(&path) {
-            hasher.update(meta.len().to_le_bytes());
-            if let Ok(modified) = meta.modified() {
-                if let Ok(since) = modified.duration_since(std::time::UNIX_EPOCH) {
-                    hasher.update(since.as_nanos().to_le_bytes());
-                }
-            }
-        }
-    }
-    format!("{:x}", hasher.finalize())
+    hasher.update(crate::native_segments::runtime_file_sha256(runtime)?.as_bytes());
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 fn cache_dir() -> PathBuf {
@@ -153,7 +133,8 @@ fn export_names(ir: &str) -> String {
 pub fn compile(functions: &[Function], entries: &[String]) -> Result<Image, String> {
     let ir = ucellc_llvm::nested_llvm::emit_library_ir_from_functions(functions)
         .map_err(|error| error.0)?;
-    let digest = image_digest(&ir);
+    let runtime = crate::native_segments::value_runtime_library()?;
+    let digest = image_digest(&ir, &runtime)?;
     let dir = cache_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("jit cache: {e}"))?;
     let extension = if cfg!(windows) { ".dll" } else { ".so" };
@@ -163,7 +144,6 @@ pub fn compile(functions: &[Function], entries: &[String]) -> Result<Image, Stri
     if !dll.is_file() {
         let ll = dir.join(format!("{stem}.ll"));
         std::fs::write(&ll, &ir).map_err(|e| format!("jit ir: {e}"))?;
-        let runtime = crate::native_segments::value_runtime_library()?;
         let mut clang = Command::new(
             std::env::var_os("UCELL_CLANG").unwrap_or_else(|| "clang".into()),
         );
@@ -179,7 +159,7 @@ pub fn compile(functions: &[Function], entries: &[String]) -> Result<Image, Stri
             clang
                 .arg("-fms-runtime-lib=dll")
                 .arg(format!("-Wl,/DEF:{def_arg}"));
-            for name in ["kernel32", "userenv", "ws2_32", "bcrypt", "ntdll", "advapi32"] {
+            for name in ["kernel32", "userenv", "ws2_32", "bcrypt", "ntdll", "advapi32", "synchronization"] {
                 clang.arg(format!("-l{name}"));
             }
         } else {

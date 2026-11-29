@@ -224,6 +224,17 @@ impl<T> MpscInbox<T> {
         }
     }
 
+    /// Fold a ready prefix without waiting on an incomplete publisher.
+    /// False preserves the already consumed FIFO prefix for the next retry.
+    pub(crate) unsafe fn try_drain_snapshot(&self, mut consume: impl FnMut(T)) -> bool {
+        if self.initialized.get().is_none() { return true; }
+        let boundary = self.head.0.load(Ordering::Acquire);
+        while unsafe { *self.tail.get() } != boundary {
+            let Some(value) = (unsafe { self.pop_ready() }) else { return false; };
+            consume(value);
+        }
+        true
+    }
     /// Fold exactly the prefix present at entry, not messages published
     /// later by unrelated producers. Caller holds exclusive consumer access.
     pub(crate) unsafe fn drain_snapshot(&self, mut consume: impl FnMut(T)) {
@@ -327,6 +338,21 @@ mod tests {
         assert!(unsafe { inbox.is_empty_consumer() });
     }
 
+    #[test]
+    fn vyukov_mpsc_nonblocking_snapshot_retries_unlinked_publication() {
+        let inbox = MpscInbox::<u64>::new(0);
+        inbox.push(1).unwrap();
+        let node = alloc_data_node(2u64) as *mut NodeHeader;
+        let previous = inbox.head.0.swap(node, Ordering::AcqRel);
+        inbox.push(3).unwrap();
+        let mut values = Vec::new();
+        assert!(!unsafe { inbox.try_drain_snapshot(|value| values.push(value)) });
+        assert_eq!(values, vec![1]);
+        unsafe { (*previous).next.store(node, Ordering::Release); }
+        assert!(unsafe { inbox.try_drain_snapshot(|value| values.push(value)) });
+        assert_eq!(values, vec![1, 2, 3]);
+        assert!(unsafe { inbox.is_empty_consumer() });
+    }
     #[test]
     fn vyukov_mpsc_snapshot_does_not_consume_later_appends() {
         let inbox = MpscInbox::<u64>::new(0);

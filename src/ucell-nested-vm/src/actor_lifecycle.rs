@@ -343,7 +343,14 @@ fn retirement_size(state:&ServiceState,affected:&[u64])->usize{
 }
 fn drain_exits(owner:&Owner,state:&mut ServiceState,seeds:&mut BTreeSet<u64>,retired:&mut Vec<Arc<ScheduledActor>>){
  loop{
-  let stopped=state.actors.iter().filter_map(|(id,actor)|actor.exit_reason().map(|reason|(*id,reason,actor.exit_context()))).collect::<Vec<_>>();if stopped.is_empty(){break;}
+  let mut ids=std::mem::take(&mut *lock(&owner.exits));
+  if ids.is_empty(){break;}
+  // Maintain the prior BTreeMap traversal order within each retirement
+  // batch. Do not retain the queue lock while consulting Actor state.
+  ids.sort_unstable();ids.dedup();
+  let stopped=ids.into_iter().filter_map(|id|state.actors.get(&id)
+   .and_then(|actor|actor.exit_reason().map(|reason|(id,reason,actor.exit_context())))).collect::<Vec<_>>();
+  if stopped.is_empty(){continue;}
   for (id,reason,context) in stopped{
    let context=state.life.exit_contexts.remove(&id).or(context);
    owner.directory.remove(id);if let Some(actor)=state.actors.remove(&id){retired.push(actor);if let Some(io)=owner.io_handle(){state.life.retiring.insert(id,io.retire_actor(id));}}state.life.exits=state.life.exits.saturating_add(1);state.life.draining.remove(&id);

@@ -58,6 +58,24 @@ jobs:
           cargo test --locked -p ucell-nested-vm --lib detached_send_default_elision_checks_all_execution_limits -- --test-threads=1 |& tee target/actor-perf-smoke/send-limits.log
           cargo test --locked -p ucell-nested-vm --lib coordinated_upgrade_refreshes_new_direct_send_routes -- --test-threads=1 |& tee target/actor-perf-smoke/upgrade-routes.log
           cargo test --locked -p ucell-net --lib native_epoll_full_duplex_read_write_turns_are_bounded_and_pinned -- --test-threads=1 |& tee target/actor-perf-smoke/linux-duplex.log
+      - name: Actor fast path and resource retirement regression
+        run: |
+          set -o pipefail
+          cargo test --locked -p ucell-nested-vm --lib owner_index_retirement_preserves_foreign_handles_and_exact_reservations -- --test-threads=1 |& tee target/actor-perf-smoke/owner-index.log
+          cargo test --locked -p ucell-nested-vm --lib local_request_payload_transfers_and_restores_without_losing_receiver -- --test-threads=1 |& tee target/actor-perf-smoke/request-payload.log
+          cargo test --locked -p ucell-nested-vm --lib handler_lookup_matches_sorted_contract_for_dense_sparse_and_unknown_ids -- --test-threads=1 |& tee target/actor-perf-smoke/handler-index.log
+          cargo test --locked -p ucell-nested-vm --lib owner_exit_starts_a_worker_only_for_collectively_large_batches -- --test-threads=1 |& tee target/actor-perf-smoke/owner-reclaim.log
+      - name: Compact directory, Worker reuse, lifecycle and native message regressions
+        run: |
+          set -o pipefail
+          cargo test --locked -p ucell-mailbox --lib reference_ -- --test-threads=1 |& tee target/actor-perf-smoke/ref-blocks.log
+          cargo test --locked -p ucell-net --lib linux_stream::tests:: -- --test-threads=1 |& tee target/actor-perf-smoke/epoll-queue.log
+          cargo test --locked -p ucell-nested-vm --lib segmented_actor_directory_ -- --test-threads=1 |& tee target/actor-perf-smoke/compact-directory.log
+          cargo test --locked -p ucell-nested-vm --lib worker_register_pool_ -- --test-threads=1 |& tee target/actor-perf-smoke/register-pool.log
+          cargo test --locked -p ucell-nested-vm --lib actor_exit_events_ -- --test-threads=1 |& tee target/actor-perf-smoke/exit-events.log
+          cargo test --locked -p ucell-nested-vm --lib scalar_hot_state_cache_ -- --test-threads=1 |& tee target/actor-perf-smoke/hot-state.log
+          cargo test --locked -p ucell-nested-vm --lib hot_burst_never_reuses_old_code_after_upgrade -- --test-threads=1 |& tee target/actor-perf-smoke/burst-upgrade.log
+          cargo test --locked -p ucell-scheduler --lib -- --test-threads=1 |& tee target/actor-perf-smoke/scheduler.log
       - name: Standard library integration regression
         run: |
           set -o pipefail

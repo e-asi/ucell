@@ -476,3 +476,36 @@ fn pipeline_propagates_result_at_the_current_stage() {
         Value::Ok(Box::new(Value::I64(42))), Value::Err(Box::new(Value::Text("negative".into()))),
     ])));
 }
+
+#[test]
+fn direct_local_send_preserves_stdout_in_program_and_actor_entry(){
+ let source=include_str!("../../../examples/local-actors/main.cer");
+ let execution=run(source);
+ assert_eq!(execution.outcome.reply,Some(Value::U64(7)));
+ assert_eq!(execution.outcome.output,b"add;7");
+ let runtime=Runtime{actor:Some(ActorEntry{actor:"Launcher".into(),handler:"Run".into(),arguments:vec![]}),..Runtime::default()};
+ let execution=evaluate_with_runtime(source,Mode::Program,Options::default(),runtime).unwrap();
+ assert_eq!(execution.outcome.error,None);
+ assert_eq!(execution.outcome.reply,Some(Value::U64(7)));
+ assert_eq!(execution.outcome.output,b"add;7");
+}
+#[test]
+fn direct_local_send_and_request_keep_each_child_output_once(){
+ let execution=run(r#"
+ actor Worker {
+  state { total:u64=0 }
+  Add(value:u64) { state.total+=value; print("a"); }
+  Read()->u64 { print("b"); return state.total; }
+ }
+ main()->u64 {
+  worker=spawn(Worker);
+  send(worker,Worker::Add(1));
+  send(worker,Worker::Add(2));
+  value:u64=call(worker,Worker::Read());
+  print("c");
+  return value;
+ }
+ "#);
+ assert_eq!(execution.outcome.reply,Some(Value::U64(3)));
+ assert_eq!(execution.outcome.output,b"aabc");
+}

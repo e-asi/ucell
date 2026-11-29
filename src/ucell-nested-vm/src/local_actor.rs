@@ -347,13 +347,19 @@ impl Handle{
   node.with_completion_waker(Arc::new(move||{if let Some(shared)=weak.upgrade(){Handle{shared}.wake();}}))
  }
  pub(crate) fn stats(&self)->Stats{Stats{inflight:self.shared.inflight.load(Ordering::Acquire),failures:self.shared.failures.load(Ordering::Acquire),first_failure:crate::lock(&self.shared.first_failure).clone()}}
+ fn append_output(&self,aggregate:&mut CallReport,output:&[u8]){
+  let room=self.shared.report_limit.load(Ordering::Acquire).saturating_sub(aggregate.output.len());
+  let end=if output.len()<=room{output.len()}else{
+   let mut end=room;while end>0&&output[end]&0xc0==0x80{end-=1;}end
+  };
+  aggregate.output.extend_from_slice(&output[..end]);
+ }
+ pub(crate) fn collect_output(&self,output:&[u8]){
+  if !output.is_empty(){self.append_output(&mut crate::lock(&self.shared.report),output);}
+ }
  pub(crate) fn collect(&self,report:CallReport){
   let mut aggregate=crate::lock(&self.shared.report);
-  let room=self.shared.report_limit.load(Ordering::Acquire).saturating_sub(aggregate.output.len());
-  let end=if report.output.len()<=room{report.output.len()}else{
-   let mut end=room;while end>0&&report.output[end]&0xc0==0x80{end-=1;}end
-  };
-  aggregate.output.extend_from_slice(&report.output[..end]);
+  self.append_output(&mut aggregate,&report.output);
   let merge_label=|old:&'static str,new:&'static str|{
    if new.is_empty()||old==new{old}else if old.is_empty(){new}else{"mixed"}
   };

@@ -702,6 +702,12 @@ fn go()->Result<(),String>{
      println!("ucellc {}", env!("CARGO_PKG_VERSION"));
      return Ok(());
  }
+ // Source-file AOT and explicit build-project use the shared compiler CLI.
+ // Directory build remains the package/project toolchain command.
+ if args.get(1).is_some_and(|command|command=="build-project" ||
+    (command=="build" && args.get(2).is_some_and(|input|Path::new(input).extension().is_some_and(|ext|ext=="cer")))){
+  return ucellc::build_cli(&args[1..]);
+ }
  if args.get(1).is_some_and(|command|ucell_eval::cli::recognizes(command)){
   process::exit(ucell_eval::cli::run(&args[1..]));
  }

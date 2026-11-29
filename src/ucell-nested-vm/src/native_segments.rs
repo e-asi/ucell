@@ -326,15 +326,18 @@ pub fn value_runtime_library() -> Result<PathBuf, String> {
     let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
     cargo.args(["build", "--locked", "--offline"]);
     if profile == "release" { cargo.arg("--release"); }
-    let status = cargo
+    let output = cargo
         .arg("--manifest-path")
         .arg(manifest)
         .arg("--target-dir")
         .arg(&target)
-        .status()
+        .output()
         .map_err(|error| format!("native value runtime build: {error}"))?;
-    if !status.success() {
-        return Err(format!("native value runtime build exited with {status}"));
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail = stderr.lines().rev().take(32).collect::<Vec<_>>();
+        let detail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+        return Err(format!("native value runtime build exited with {}:\n{detail}", output.status));
     }
     require_file(target.join(profile).join(filename))
 }
@@ -410,7 +413,7 @@ fn toolchain_version(clang:&OsString)->Result<String,String>{
  if let Ok(mut map)=cache.lock(){map.insert(clang.clone(),first_line.clone());}
  Ok(first_line)
 }
-fn runtime_file_sha256(path:&Path)->Result<String,String>{
+pub(crate) fn runtime_file_sha256(path:&Path)->Result<String,String>{
  use sha2::{Digest,Sha256};
  let meta=std::fs::metadata(path).map_err(|e|format!("native value runtime metadata: {e}"))?;
  let len=meta.len();
@@ -454,6 +457,8 @@ fn compiler_flags_signature()->String{
  let mut flags=vec!["-shared","-O1"];
  if cfg!(windows){
   flags.push("-fms-runtime-lib=dll");
+  // Include the import library in the cache identity when link flags change.
+  flags.push("-lsynchronization");
   #[cfg(feature="native-memory-audit")]
   if std::env::var_os("UCELL_NATIVE_AUDIT_PDB").is_some(){flags.push("-Wl,/DEBUG:FULL");}
  }
@@ -618,7 +623,7 @@ fn compile(ir:&str,entries:usize,config:&Config)->Result<Module,CompileError>{
    for i in 0..entries{exports.push_str(&format!("ucell_native_checkpoint_{i}\n"));}
    std::fs::write(&def,exports).map_err(|e|CompileError::Capability(e.to_string()))?;
    cmd.arg("-fms-runtime-lib=dll").arg(format!("-Wl,/DEF:{}",def.display()));
-   for name in ["kernel32","userenv","ws2_32","bcrypt","ntdll","advapi32"]{cmd.arg(format!("-l{name}"));}
+   for name in ["kernel32","userenv","ws2_32","bcrypt","ntdll","advapi32","synchronization"]{cmd.arg(format!("-l{name}"));}
    #[cfg(feature="native-memory-audit")]if std::env::var_os("UCELL_NATIVE_AUDIT_PDB").is_some(){cmd.arg("-Wl,/DEBUG:FULL");}
    def_path=Some(def);
   }else{cmd.args(["-ldl","-lpthread","-lm"]);}
@@ -666,7 +671,7 @@ fn compile(ir:&str,entries:usize,config:&Config)->Result<Module,CompileError>{
   let def=directory.join(format!("{stem}.def"));let mut exports="EXPORTS\nucell_native_begin_v2\nucell_native_end_v1\n".to_owned();
   #[cfg(feature="native-memory-audit")]exports.push_str("ucell_native_audit_v1\n");
   for i in 0..entries{exports.push_str(&format!("ucell_native_checkpoint_{i}\n"));}std::fs::write(&def,exports).map_err(|e|CompileError::Capability(e.to_string()))?;
-  cmd.arg("-fms-runtime-lib=dll").arg(format!("-Wl,/DEF:{}",def.display()));for name in ["kernel32","userenv","ws2_32","bcrypt","ntdll","advapi32"]{cmd.arg(format!("-l{name}"));}
+  cmd.arg("-fms-runtime-lib=dll").arg(format!("-Wl,/DEF:{}",def.display()));for name in ["kernel32","userenv","ws2_32","bcrypt","ntdll","advapi32","synchronization"]{cmd.arg(format!("-l{name}"));}
   #[cfg(feature="native-memory-audit")]if std::env::var_os("UCELL_NATIVE_AUDIT_PDB").is_some(){cmd.arg("-Wl,/DEBUG:FULL");}
  }else{cmd.args(["-ldl","-lpthread","-lm"]);}
  let status=cmd.arg("-o").arg(&output).status().map_err(|e|CompileError::Capability(e.to_string()))?;

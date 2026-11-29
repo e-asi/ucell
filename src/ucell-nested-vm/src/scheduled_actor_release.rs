@@ -113,7 +113,7 @@ impl CatalogUpgrade{
    for (state,actor) in states.iter_mut().zip(group){
     if !unsafe{actor.direct_inbox.is_empty_consumer()}{
      if migrations.is_empty(){return Ok(None);}
-     actor.fold_directs_for_ordering(state);
+     if !actor.fold_directs_if_ready(state){return Ok(None);}
     }
     if !unsafe{actor.direct_inbox.is_empty_consumer()}{return Ok(None);}
     state.core.flush_hot_state();

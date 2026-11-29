@@ -88,21 +88,53 @@ struct Execution<'a> {
 type Entry = unsafe extern "C" fn(&mut Execution<'_>, u32) -> u32;
 type Action = Box<dyn Fn(&mut Execution<'_>) -> Result<u32, Fault> + Send + Sync>;
 
+type DirectEntry = extern "C" fn(&mut Execution<'_>, &DirectCall) -> u32;
+struct DirectCall {
+    entry: DirectEntry,
+    name: Box<str>,
+    args: Box<[Reg]>,
+    dest: Reg,
+}
+enum SiteAction {
+    General(Action),
+    Direct(Box<DirectCall>),
+}
 struct Site {
-    direct_send: bool,
     reduction: Option<crate::jit_fuel::Reduction>,
     operation: Option<Op>,
-    action: Action,
+    action: SiteAction,
+}
+impl Site {
+    fn direct(&self) -> bool { matches!(&self.action, SiteAction::Direct(_)) }
 }
 extern "C" fn invoke(exec: &mut Execution<'_>, site: &Site) -> u32 {
     boundary(exec, |exec| {
-        if site.direct_send {
-            exec.budget = exec.budget.saturating_sub(1);
-            return (site.action)(exec);
-        }
+        let SiteAction::General(action) = &site.action else {
+            return Err(Fault::InvalidPlan("direct Actor site used generic entry".into()));
+        };
         let spent = exec.host.before(site.operation.as_ref(), site.reduction)?;
         exec.budget = exec.budget.saturating_sub(spent);
-        (site.action)(exec)
+        action(exec)
+    })
+}
+// The compiled site chooses its concrete entry and immutable metadata.
+extern "C" fn invoke_send(exec: &mut Execution<'_>, call: &DirectCall) -> u32 {
+    boundary(exec, |exec| {
+        exec.budget = exec.budget.saturating_sub(1);
+        exec.host.direct_send(&call.name, &call.args)?;
+        Ok(0)
+    })
+}
+extern "C" fn invoke_request(exec: &mut Execution<'_>, call: &DirectCall) -> u32 {
+    boundary(exec, |exec| {
+        exec.budget = exec.budget.saturating_sub(1);
+        Ok(if exec.host.direct_request(&call.name, &call.args, call.dest)? { 0 } else { AWAIT })
+    })
+}
+extern "C" fn invoke_receive(exec: &mut Execution<'_>, call: &DirectCall) -> u32 {
+    boundary(exec, |exec| {
+        exec.budget = exec.budget.saturating_sub(1);
+        Ok(if exec.host.direct_receive(&call.name, &call.args, call.dest)? { 0 } else { AWAIT })
     })
 }
 fn boundary(
@@ -132,16 +164,15 @@ fn entry_site(
     use ucellc_mir::vector_liveness::{Phi, PhiEdge, Transfer};
     let Some(Op::Phi { sources, .. }) = block.operations.first() else {
         return Ok(Site {
-            direct_send: false,
             reduction: None,
             operation: None,
-            action: Box::new(|exec| {
+            action: SiteAction::General(Box::new(|exec| {
                 let m = exec.host.machine();
                 m.cursor.next_op = 0;
                 m.cursor.entered = true;
                 exec.host.after()?;
                 Ok(0)
-            }),
+            })),
         });
     };
     let mut edges = Vec::with_capacity(sources.len());
@@ -178,10 +209,9 @@ fn entry_site(
         edges.push((pred.0, edge));
     }
     Ok(Site {
-        direct_send: false,
         reduction: None,
         operation: None,
-        action: Box::new(move |exec| {
+        action: SiteAction::General(Box::new(move |exec| {
             let m = exec.host.machine();
             let (_, edge) = edges
                 .iter()
@@ -190,90 +220,62 @@ fn entry_site(
             m.enter_phi_edge(edge)?;
             exec.host.after()?;
             Ok(0)
-        }),
+        })),
     })
 }
 fn runtime_op(op: &Op, primitive: Primitive) -> Site {
     Site {
-        direct_send: false,
         reduction: None,
         operation: Some(op.clone()),
-        action: Box::new(move |exec| {
+        action: SiteAction::General(Box::new(move |exec| {
             let m = exec.host.machine();
             primitive(m)?;
             m.cursor.next_op += 1;
             exec.host.after()?;
             Ok(0)
-        }),
+        })),
     }
 }
 fn call_site(op: &Op, name: &str, args: &[Reg], dest: Option<Reg>) -> Site {
-    let name_owned = name.to_owned();
-    let args_owned = args.to_owned();
-    if dest.is_none() && ucellc_async_mir::owned::is_direct_send(name) {
+    let direct: Option<(DirectEntry, Reg)> = if dest.is_none() && ucellc_async_mir::owned::is_direct_send(name) {
+        Some((invoke_send, Reg(0)))
+    } else if let Some(dest) = dest {
+        if ucellc_async_mir::owned::is_direct_request(name) { Some((invoke_request, dest)) }
+        else if ucellc_async_mir::owned::is_direct_receive(name) { Some((invoke_receive, dest)) }
+        else { None }
+    } else { None };
+    if let Some((entry, dest)) = direct {
         return Site {
-            direct_send: true,
             reduction: None,
             operation: None,
-            action: Box::new(move |exec| {
-                exec.host.direct_send(&name_owned, &args_owned)?;
-                Ok(0)
-            }),
+            action: SiteAction::Direct(Box::new(DirectCall {
+                entry, name: name.into(), args: args.into(), dest,
+            })),
         };
     }
-    if let Some(dest) = dest {
-        if ucellc_async_mir::owned::is_direct_request(name) {
-            return Site {
-                direct_send: true,
-                reduction: None,
-                operation: None,
-                action: Box::new(move |exec| {
-                    if exec.host.direct_request(&name_owned, &args_owned, dest)? {
-                        Ok(0)
-                    } else {
-                        Ok(AWAIT)
-                    }
-                }),
-            };
-        }
-        if ucellc_async_mir::owned::is_direct_receive(name) {
-            return Site {
-                direct_send: true,
-                reduction: None,
-                operation: None,
-                action: Box::new(move |exec| {
-                    if exec.host.direct_receive(&name_owned, &args_owned, dest)? {
-                        Ok(0)
-                    } else {
-                        Ok(AWAIT)
-                    }
-                }),
-            };
-        }
-    }
+    let name_owned = name.to_owned();
+    let args_owned = args.to_owned();
     Site {
-        direct_send: false,
         reduction: None,
         operation: Some(op.clone()),
-        action: Box::new(move |exec| {
+        action: SiteAction::General(Box::new(move |exec| {
             exec.host.call(&name_owned, &args_owned, dest)?;
             Ok(SWITCHED)
-        }),
+        })),
     }
 }
 fn return_site(reply: Option<Reg>, captures: Option<Vec<Reg>>) -> Site {
     Site {
-        direct_send: false,
         reduction: None,
         operation: None,
-        action: Box::new(move |exec| {
+        action: SiteAction::General(Box::new(move |exec| {
             exec.complete = exec.host.returning(reply, captures.as_deref())?;
             Ok(if exec.complete.is_some() {
                 COMPLETE
             } else {
                 SWITCHED
             })
-        }),
+        })),
     }
 }
 type WriteScalar = extern "C" fn(&mut Execution<'_>, usize, u64) -> u32;
@@ -342,10 +344,9 @@ fn scalar_site(op: &Op, function: &Function) -> Option<(Site, Flow)> {
     });
     Some((
         Site {
-            direct_send: false,
             reduction: None,
             operation: Some(op.clone()),
-            action,
+            action: SiteAction::General(action),
         },
         Flow::Int(IntOp {
             op: *binary,
@@ -392,10 +393,9 @@ fn exit_site(exit: &Exit, starts: &[(usize, usize)]) -> (Site, Flow) {
     };
     (
         Site {
-            direct_send: false,
             reduction: None,
             operation: None,
-            action,
+            action: SiteAction::General(action),
         },
         flow,
     )
@@ -655,7 +655,7 @@ impl Body {
                 b.ins().brif(handoff, yielded, &[], work, &[]);
                 b.switch_to_block(work);
             }
-            if site.direct_send || site.reduction.is_none_or(crate::jit_fuel::Reduction::needs_budget) {
+            if site.direct() || site.reduction.is_none_or(crate::jit_fuel::Reduction::needs_budget) {
                 let remaining = b.ins().load(types::I32, MemFlags::trusted(), exec, 0);
                 let work = b.create_block();
                 b.ins().brif(remaining, work, &[], yielded, &[]);
@@ -672,8 +672,15 @@ impl Body {
                 b.ins().brif(stop_here, yielded, &[], work, &[]);
                 b.switch_to_block(work);
             }
-            let site_addr = b.ins().iconst(ptr, site as *const Site as usize as i64);
-            let call = b.ins().call_indirect(helper, addr, &[exec, site_addr]);
+            let (callback, metadata) = match &site.action {
+                SiteAction::General(_) => (addr, site as *const Site as usize as i64),
+                SiteAction::Direct(call) => (
+                    b.ins().iconst(ptr, call.entry as *const () as usize as i64),
+                    call.as_ref() as *const DirectCall as usize as i64,
+                ),
+            };
+            let site_addr = b.ins().iconst(ptr, metadata);
+            let call = b.ins().call_indirect(helper, callback, &[exec, site_addr]);
             let result = b.inst_results(call)[0];
             match flow {
                 Flow::Next(next) => {
@@ -786,7 +793,7 @@ impl Body {
         };
         self._sites
             .get(index)
-            .is_none_or(|site| site.direct_send || site.reduction.is_none_or(crate::jit_fuel::Reduction::needs_budget))
+            .is_none_or(|site| site.direct() || site.reduction.is_none_or(crate::jit_fuel::Reduction::needs_budget))
     }
     pub(crate) fn run(&self, host: &mut impl Host, budget: &mut u32) -> Result<Stop, Fault> {
         self.run_inner(host, budget, false)

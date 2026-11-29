@@ -291,7 +291,8 @@ pub(super) extern "C" fn jit_print(ctx: *mut JitContext, kind: u8, val: u64) {
             0 => text::resolve_str(ctx, val).ok_or(FAULT_INVALID_VALUE)?,
             1 => { number = (val as i64).to_string(); &number }
             2 => { number = val.to_string(); &number }
-            3 => if val != 0 { "true" } else { "false" },
+            // Match the language print_bool ABI used by MIR, async capture and AOT.
+            3 => if val != 0 { "1" } else { "0" },
             _ => return Err(FAULT_INVALID_VALUE),
         };
         let needed = output.len().checked_add(chunk.len()).ok_or(FAULT_OUTPUT)?;

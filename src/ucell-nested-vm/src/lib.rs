@@ -140,6 +140,68 @@ pub struct Machine{
 struct RegisterBudget{costs:Vec<usize>,live:usize,views:Option<resumable_jit::ViewCache>}
 #[derive(Default)]
 struct RegisterBuffers{registers:Vec<Option<Value>>,costs:Vec<usize>}
+const REGISTER_POOL_BYTES:usize=256*1024;
+const REGISTER_POOL_MAX:usize=8;
+const REGISTER_POOL_ITEM_BYTES:usize=64*1024;
+thread_local!{
+ static REGISTER_POOL:std::cell::RefCell<Vec<RegisterBuffers>>=const{std::cell::RefCell::new(Vec::new())};
+}
+impl RegisterBuffers{
+ fn retained_bytes(&self)->usize{
+  self.registers.capacity().saturating_mul(std::mem::size_of::<Option<Value>>())
+   .saturating_add(self.costs.capacity().saturating_mul(std::mem::size_of::<usize>()))
+ }
+ // Prefer a fitting buffer, but retain no execution data, code pins or
+ // validated layout. Slots and costs are initialized for every new frame.
+ fn acquire(self,slots:usize)->Self{
+  if self.retained_bytes()!=0||slots==0{return self;}
+  REGISTER_POOL.try_with(|pool|{
+   let mut pool=pool.borrow_mut();
+   let i=pool.iter().enumerate().filter(|(_,b)|
+    b.registers.capacity()>=slots&&b.costs.capacity()>=slots)
+    .min_by_key(|(_,b)|b.retained_bytes()).map(|(i,_)|i)?;
+   Some(pool.swap_remove(i))
+  }).ok().flatten().unwrap_or(self)
+ }
+ fn recycle(mut self){
+  // Clear values before touching TLS. A guest destructor may reenter VM.
+  self.registers.clear();self.costs.clear();
+  let size=self.retained_bytes();
+  if size==0||size>REGISTER_POOL_ITEM_BYTES{return;}
+  let _=REGISTER_POOL.try_with(|pool|{
+   let mut pool=pool.borrow_mut();
+   if pool.len()<REGISTER_POOL_MAX&&
+    pool.iter().map(Self::retained_bytes).sum::<usize>()+size<=REGISTER_POOL_BYTES{
+    pool.push(self);
+   }
+  });
+ }
+}
+#[cfg(test)]
+#[test]
+fn worker_register_pool_reuses_only_empty_bounded_buffers(){
+ REGISTER_POOL.with(|pool|pool.borrow_mut().clear());
+ let original=RegisterBuffers{registers:Vec::with_capacity(32),costs:Vec::with_capacity(32)};
+ let pointer=original.registers.as_ptr();
+ original.recycle();
+ let mut reuse=RegisterBuffers::default().acquire(16);
+ assert_eq!(reuse.registers.as_ptr(),pointer);
+ assert!(reuse.registers.is_empty()&&reuse.costs.is_empty());
+ reuse.registers.push(Some(Value::U64(42)));
+ reuse.costs.push(9);
+ reuse.recycle();
+ let reuse=RegisterBuffers::default().acquire(32);
+ assert_eq!(reuse.registers.as_ptr(),pointer);
+ assert!(reuse.registers.is_empty()&&reuse.costs.is_empty());
+ reuse.recycle();
+ for _ in 0..32{RegisterBuffers{registers:Vec::with_capacity(64),costs:Vec::with_capacity(64)}.recycle();}
+ REGISTER_POOL.with(|pool|{
+  let pool=pool.borrow();
+  assert!(pool.len()<=REGISTER_POOL_MAX);
+  assert!(pool.iter().map(RegisterBuffers::retained_bytes).sum::<usize>()<=REGISTER_POOL_BYTES);
+ });
+ REGISTER_POOL.with(|pool|pool.borrow_mut().clear());
+}
 impl Machine{
  pub fn new(
   code:Arc<CodeImage>,function:Arc<Function>,
@@ -190,7 +252,7 @@ impl Machine{
  }
  fn argument_registers(function:&Function,arguments:impl Iterator<Item=Result<Value,Fault>>,verified:bool,buffers:RegisterBuffers)
   ->Result<(Vec<Option<Value>>,RegisterBudget),Fault>{
-  let RegisterBuffers{mut registers,mut costs}=buffers;
+  let RegisterBuffers{mut registers,mut costs}=buffers.acquire(function.kinds.len());
   registers.clear();
   registers.resize_with(function.kinds.len(),||None);
   costs.clear();
@@ -233,7 +295,7 @@ impl Machine{
  }
  /// Reset a single-segment Machine in-place for the next fire-and-forget turn
  /// without reallocating `registers`, `costs`, or `active_body`.
- pub(crate) fn reset_single_segment(&mut self,state:&[Value],args:&owned_async::DirectArgs)->Result<usize,Fault>{
+ pub(crate) fn reset_single_segment(&mut self,state:&[Value],args:&[Value])->Result<usize,Fault>{
   if state.len()+args.len()!=self.function.parameters.len(){
    return Err(Fault::InvalidValue("Actor parameter count mismatch".into()));
   }
@@ -251,7 +313,7 @@ impl Machine{
     memory.costs[r.0]=cost;
     self.registers[r.0]=Some(value.clone());
    }
-   for value in args.as_slice(){
+   for value in args{
     let r=self.function.parameters[idx];idx+=1;
     let cost=eval::typed_logical_bytes(value,&self.function.kinds[r.0])?;
     live=live.checked_add(cost).filter(|total|*total<=MAX_MANAGED_FRAME_BYTES)
@@ -262,7 +324,7 @@ impl Machine{
    memory.live=live;
   }else{
    for value in state{let r=self.function.parameters[idx];idx+=1;self.registers[r.0]=Some(value.clone());}
-   for value in args.as_slice(){let r=self.function.parameters[idx];idx+=1;self.registers[r.0]=Some(value.clone());}
+   for value in args{let r=self.function.parameters[idx];idx+=1;self.registers[r.0]=Some(value.clone());}
   }
   self.cursor=Cursor{block:0,next_op:0,entered:false,predecessor:None};
   self.terminal=false;
