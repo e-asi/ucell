@@ -273,11 +273,10 @@ pub(super) fn concrete(name:&str)->Result<Type>{
      '>'=>nesting=nesting.checked_sub(1).ok_or_else(||
       Error("unbalanced Result generic descriptor".into())
      )?,
-     ',' if nesting==0=>{
-      if separator.replace(i).is_some(){
+     ',' if nesting==0
+      && separator.replace(i).is_some()=> {
        return fail("Result must have exactly two type arguments");
       }
-     }
      _=>{},
     }
    }

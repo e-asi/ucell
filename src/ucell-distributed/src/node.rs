@@ -202,7 +202,7 @@ impl NodeConnection{
  pub fn in_default_node_list(&self)->bool{self.is_connected()&&self.visibility.in_default_node_list()}
  pub fn begin_connect(&mut self)->Result<u64,NodeError>{
   if !matches!(self.state,ConnectionState::Disconnected|ConnectionState::Failed){return Err(NodeError::InvalidTransition);}
-  let previous=LAST_CONNECTION_ID.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|value|value.checked_add(1))
+  let previous=LAST_CONNECTION_ID.try_update(Ordering::Relaxed,Ordering::Relaxed,|value|value.checked_add(1))
    .map_err(|_|NodeError::ConnectionCounterExhausted)?;
   self.connection_id=previous+1;self.state=ConnectionState::Connecting;
   self.visibility=self.configured_visibility;

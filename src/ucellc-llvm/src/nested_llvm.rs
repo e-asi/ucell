@@ -2336,8 +2336,7 @@ impl Writer{
       "{status} = insertvalue {result_ty} zeroinitializer, i1 true, 0"
      ));
      let mut assembled=status;
-     let mut at=1usize;
-     for value in reply.iter().chain(values.iter()){
+     for (at, value) in (1usize..).zip(reply.iter().chain(values.iter())){
       let kind=f.kinds.get(value.0)
        .ok_or_else(||CodegenError("Actor native return has invalid register".into()))?;
       let target=self.temp();
@@ -2346,7 +2345,6 @@ impl Writer{
        ty(kind)?,reg(*value)
       ));
       assembled=target;
-      at+=1;
      }
      self.line(format!("ret {result_ty} {assembled}"));
     }

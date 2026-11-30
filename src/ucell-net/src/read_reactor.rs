@@ -89,7 +89,7 @@ impl ReadHandle{
  pub fn send(&self,connection:u64,bytes:Vec<u8>)->Result<SendReceipt,ReadError>{
   if bytes.is_empty()||bytes.len()>MAX_SEND_BYTES{return Err(ReadError::TooLarge);}
   let size=bytes.len();
-  self.shared.outbound_bytes.fetch_update(
+  self.shared.outbound_bytes.try_update(
    Ordering::AcqRel,Ordering::Acquire,
    |used|used.checked_add(size).filter(|sum|*sum<=self.shared.outbound_budget)
   ).map_err(|_|ReadError::OutboundBudget)?;
@@ -497,8 +497,7 @@ fn run(
   for id in std::mem::take(&mut send_ready){
    let Some(conn)=sessions.get_mut(&id) else{continue};
    let mut used=0usize;
-   loop{
-    let Some(front)=conn.writes.front_mut() else{break};
+   while let Some(front)=conn.writes.front_mut(){
     if used>=WRITE_BUDGET{send_ready.insert(id);break;}
     let end=front.offset.saturating_add(WRITE_BUDGET-used).min(front.bytes.len());
     match conn.stream.write(&front.bytes[front.offset..end]){

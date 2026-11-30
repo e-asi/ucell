@@ -15,9 +15,10 @@ pub(super) struct Gate{
  pub(super) pause_release_mailbox:AtomicBool,
  shell_migration_pending:AtomicBool,shell_migration:Mutex<std::collections::BTreeSet<u128>>,
 }
+pub(super) type AdmissionGuard<'a>=std::sync::MutexGuard<'a,Option<(u64,ReleasePhase)>>;
 impl Gate{
  #[inline]
- pub(super) fn admit(&self,continuation:bool)->Result<Option<std::sync::MutexGuard<'_,Option<(u64,ReleasePhase)>>>,Fault>{
+ pub(super) fn admit(&self,continuation:bool)->Result<Option<AdmissionGuard<'_>>,Fault>{
   if !self.active.load(Ordering::Acquire){return Ok(None);}
   let guard=lock(&self.state);
   if guard.as_ref().is_some_and(|(_,phase)|!continuation||*phase!=ReleasePhase::Draining){return Err(invalid("Actor group publication is fencing new admission"));}

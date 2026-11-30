@@ -204,8 +204,10 @@ impl Parser<'_> {
                 Kind::Ident(name) if name == "receive" && starts_receive_block(&self.tokens[self.pos..]) =>
                     closers.push("end"),
                 Kind::Symbol(">>") if closers.last() == Some(&">>") => { closers.pop(); }
-                Kind::Symbol(close @ (")" | "]" | "}")) | Kind::Keyword(close @ "end") => {
-                    if closers.pop() != Some(*close) { return self.fail("unbalanced delimiters in macro"); }
+                Kind::Symbol(close @ (")" | "]" | "}")) | Kind::Keyword(close @ "end")
+                    if closers.pop() != Some(*close) =>
+                {
+                    return self.fail("unbalanced delimiters in macro");
                 }
                 _ => {}
             }

@@ -327,12 +327,11 @@ fn remote(trial: u64, duration: Duration, warmup: Duration, native: bool, blocki
     worker.join().unwrap();
 }
 fn main() {
-    assert!(
-        cfg!(feature = "allocation-profile"),
-        "use --features allocation-profile for this diagnostic"
-    );
+    if !cfg!(feature = "allocation-profile") {
+        panic!("use --features allocation-profile for this diagnostic");
+    }
     support::fail_fast();
-    assert!(!cfg!(debug_assertions), "benchmark requires --release");
+    if cfg!(debug_assertions) { panic!("benchmark requires --release"); }
     let duration = Duration::from_millis(support::option("--duration-ms", 2000));
     let warmup = Duration::from_millis(support::option("--warmup-ms", 300));
     for trial in 1..=support::option("--trials", 3) {

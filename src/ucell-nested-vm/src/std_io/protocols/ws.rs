@@ -176,6 +176,7 @@ impl Listener {
             None => Box::new(socket),
         };
         let mut info = Vec::new();
+        #[allow(clippy::result_large_err)]
         let callback = |request: &Request, mut response: Response| {
             let reject = |message: String| {
                 http::Response::builder()
@@ -511,10 +512,10 @@ mod tests {
                 assert_eq!(session.handshake[1], b"b");
             }
             assert!(server.handshake[2..]
-                .chunks_exact(2)
+                .as_chunks::<2>().0.iter()
                 .any(|pair| pair[0] == b"sec-websocket-key"));
             assert!(client.handshake[2..]
-                .chunks_exact(2)
+                .as_chunks::<2>().0.iter()
                 .any(|pair| pair[0] == b"sec-websocket-accept"));
             let (echo, _, ()) = tokio::join!(
                 client.recv(),

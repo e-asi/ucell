@@ -70,6 +70,7 @@ fn bench_spawn_100k() {
     vm.shutdown();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_concurrent_calls(
     bench_name: &str,
     source: &str,

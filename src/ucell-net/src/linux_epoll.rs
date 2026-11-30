@@ -224,9 +224,9 @@ impl EpollReactor{
         state.active+=1;
         Ok(token)
     }
-    fn lookup<'a>(
-        state:&'a mut State,token:EpollToken
-    )->io::Result<&'a mut Slot>{
+    fn lookup(
+        state:&mut State,token:EpollToken
+    )->io::Result<&mut Slot>{
         let slot=state.slots.get_mut(token.slot as usize)
             .ok_or_else(invalid)?;
         if slot.generation!=token.generation||slot.stream.is_none(){
@@ -264,7 +264,7 @@ impl EpollReactor{
             token,
             stream:Arc::clone(slot.stream.as_ref().unwrap()),
             gate:Arc::clone(&slot.gate),
-            pin:slot.pin.as_ref().map(ImagePin::clone),
+            pin:slot.pin.clone(),
         })
     }
     /// Remove the fd from the kernel registry before dropping the TCP

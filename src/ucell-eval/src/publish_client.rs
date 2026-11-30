@@ -64,7 +64,7 @@ pub(super) fn request(args:&[String])->Result<()>{
  let batch=config::Batch::load(Path::new(&args[1]))?;let peer=NodeName::parse(&args[2]).map_err(|error|error.to_string())?;
  if !batch.participants.iter().any(|participant|participant.node==peer){return Err("request node is not a configured participant".into());}
  let mut bundle:Option<PathBuf>=None;let mut schema=None;
- for pair in args[6..].chunks_exact(2){match pair[0].as_str(){"--bundle" if bundle.is_none()=>bundle=Some(PathBuf::from(&pair[1])),"--schema-version" if schema.is_none()=>schema=Some(pair[1].parse::<u32>().map_err(|_|"invalid schema version")?),_=>return Err(super::HELP.into())}}
+ for pair in args[6..].as_chunks::<2>().0{match pair[0].as_str(){"--bundle" if bundle.is_none()=>bundle=Some(PathBuf::from(&pair[1])),"--schema-version" if schema.is_none()=>schema=Some(pair[1].parse::<u32>().map_err(|_|"invalid schema version")?),_=>return Err(super::HELP.into())}}
  let schema=schema.filter(|value|*value!=0).ok_or("positive --schema-version required")?;let bundle=bundle.ok_or("--bundle required")?;
  // Explicit command paths use the current directory; config paths use its parent.
  let keys=crate::spawn::trusted_keys(&batch.common.trusted).map_err(diagnostics)?;let bytes=crate::spawn::bounded_file(&bundle,2*1024*1024).map_err(diagnostics)?;

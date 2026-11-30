@@ -2,7 +2,7 @@ use std::time::{Instant,Duration};
 use ucell_eval::resident::{Plan,Config};
 use ucellc_mir::sum_layout::Value;
 fn main(){
- assert!(cfg!(feature="actor-profile"),"enable actor-profile");
+ if !cfg!(feature="actor-profile"){panic!("enable actor-profile");}
  let source="actor Counter { state { total:u64=0 } on Add(value:u64)->u64 { state.total+=value;return state.total; } }";
  let mut session=Plan::compile(source,"Counter",Config::default()).unwrap().start().unwrap();
  for _ in 0..1000{session.request_values(1,vec![Value::U64(1)],Instant::now()+Duration::from_secs(10)).unwrap();}

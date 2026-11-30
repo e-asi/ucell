@@ -179,7 +179,7 @@ impl<T> MpscInbox<T> {
     #[inline]
     pub(crate) fn push(&self, value: T) -> Result<(), (PushError, T)> {
         if self.closed.load(Ordering::Acquire) { return Err((PushError::Closed, value)); }
-        if self.capacity > 0 && self.len.fetch_update(
+        if self.capacity > 0 && self.len.try_update(
             Ordering::AcqRel, Ordering::Acquire,
             |n| (n < self.capacity).then_some(n + 1)
         ).is_err() { return Err((PushError::Full, value)); }
@@ -196,7 +196,7 @@ impl<T> MpscInbox<T> {
     /// Caller must hold exclusive consumer access.
     #[inline]
     pub(crate) unsafe fn pop_ready(&self) -> Option<T> {
-        if self.initialized.get().is_none() { return None; }
+        self.initialized.get()?;
         let tail = unsafe { *self.tail.get() };
         let next = unsafe { (*tail).next.load(Ordering::Acquire) };
         if next.is_null() { return None; }

@@ -60,12 +60,12 @@ impl SharedBudget{
  // Its ordinary frame then charges the call and callee at their original sites.
  pub(crate) fn try_charge(&self,work:u64)->bool{
   if work==0{return true;}
-  if self.fuel.fetch_update(Ordering::AcqRel,Ordering::Acquire,|remaining|remaining.checked_sub(work)).is_err(){return false;}
-  if self.is_control(){let _=self.used.fetch_update(Ordering::AcqRel,Ordering::Acquire,|used|Some(used.saturating_add(work)));}
+  if self.fuel.try_update(Ordering::AcqRel,Ordering::Acquire,|remaining|remaining.checked_sub(work)).is_err(){return false;}
+  if self.is_control(){let _=self.used.try_update(Ordering::AcqRel,Ordering::Acquire,|used|Some(used.saturating_add(work)));}
   true
  }
  pub(crate) fn charge_output(&self,bytes:usize)->Result<(),Error>{
-  self.output.fetch_update(Ordering::AcqRel,Ordering::Acquire,|remaining|remaining.checked_sub(bytes))
+  self.output.try_update(Ordering::AcqRel,Ordering::Acquire,|remaining|remaining.checked_sub(bytes))
    .map(|_|()).map_err(|_|{self.fail(Fault::OutputExceeded);Error::OutputExceeded})
  }
 }
@@ -279,7 +279,7 @@ impl Executable{
 }
 fn fresh_invocation()->Result<u64,Error>{
  static NEXT:AtomicU64=AtomicU64::new(1);
- NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|value|value.checked_add(1)).map_err(|_|Error::TicketExhausted)
+ NEXT.try_update(Ordering::Relaxed,Ordering::Relaxed,|value|value.checked_add(1)).map_err(|_|Error::TicketExhausted)
 }
 fn make_machine(code:Arc<CodeImage>,plan:&OwnedPlan,segment:usize,parameters:Vec<Value>,executable:Option<&Executable>,buffers:crate::RegisterBuffers)->Result<Machine,Error>{
  let _profile=crate::perf::Span::new(crate::perf::Stage::MachineBuild);

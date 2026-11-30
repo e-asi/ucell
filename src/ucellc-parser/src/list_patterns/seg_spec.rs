@@ -230,17 +230,13 @@ impl Parser<'_> {
             }
             SegKind::Binary => {
                 match &raw_size {
-                    Some(SegSize::Const(n)) => {
-                        if (n.saturating_mul(resolved_unit)) % 8 != 0 {
-                            return self.fail("binary segment bit size must be divisible by 8");
-                        }
+                    Some(SegSize::Const(n)) if (n.saturating_mul(resolved_unit)) % 8 != 0 => {
+                        return self.fail("binary segment bit size must be divisible by 8");
                     }
-                    Some(SegSize::Var(_)) => {
-                        if resolved_unit % 8 != 0 {
-                            return self.fail("variable-size binary segment unit must be divisible by 8");
-                        }
+                    Some(SegSize::Var(_)) if resolved_unit % 8 != 0 => {
+                        return self.fail("variable-size binary segment unit must be divisible by 8");
                     }
-                    None => {}
+                    _ => {}
                 }
                 raw_size
             }

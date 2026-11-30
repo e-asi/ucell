@@ -161,7 +161,7 @@ fn hex_decode(input: &str) -> Result<Value> {
     };
     if !input.len().is_multiple_of(2) { return Err("hex needs an even byte count".into()); }
     let mut out = Vec::with_capacity(input.len() / 2);
-    for pair in input.as_bytes().chunks_exact(2) {
+    for pair in input.as_bytes().as_chunks::<2>().0 {
         let high = DIGITS[usize::from(pair[0])];
         let low = DIGITS[usize::from(pair[1])];
         if high == INVALID || low == INVALID { return Err("invalid hex".into()); }

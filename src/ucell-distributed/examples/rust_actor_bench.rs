@@ -107,7 +107,7 @@ fn tcp(trial: u64, duration: Duration, warmup: Duration, mac: bool) {
 }
 fn main() {
     support::fail_fast();
-    assert!(!cfg!(debug_assertions));
+    if cfg!(debug_assertions) { panic!("benchmark requires --release"); }
     let duration = Duration::from_millis(support::option("--duration-ms", 2000));
     let warmup = Duration::from_millis(support::option("--warmup-ms", 300));
     for trial in 1..=support::option("--trials", 3) {

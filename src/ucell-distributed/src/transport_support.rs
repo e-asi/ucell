@@ -71,7 +71,7 @@ pub(super) fn nonce()->Result<u64>{
  // This is uniqueness within a process, not a secret/authentication token.
  // Node incarnation must change whenever a node instance is replaced.
  static NEXT:AtomicU64=AtomicU64::new(1);
- NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|value|value.checked_add(1))
+ NEXT.try_update(Ordering::Relaxed,Ordering::Relaxed,|value|value.checked_add(1))
   .map_err(|_|TransportError::Rejected(RejectReason::NonceExhausted))
 }
 pub(super) fn validate_endpoints(stream:&TcpStream,local:&NodeIdentity,expected:&NodeIdentity,options:&PeerOptions)->Result<()>{
@@ -318,7 +318,7 @@ pub(super) fn frame_header_profile(key:SessionKey,message_bytes:usize,actor:bool
  let mut bytes=[0;FRAME_PREFIX+ENVELOPE];
  bytes[..4].copy_from_slice(&length.to_le_bytes());bytes[4..12].copy_from_slice(FRAME_MAGIC);
  bytes[12..14].copy_from_slice(&VERSION.to_le_bytes());bytes[14..16].copy_from_slice(&u16::from(actor).to_le_bytes());
- for (slot,value) in bytes[16..].chunks_exact_mut(8).zip([key.local_nonce,key.peer_nonce,key.local_incarnation,key.peer_incarnation]){slot.copy_from_slice(&value.to_le_bytes());}
+ for (slot,value) in bytes[16..].as_chunks_mut::<8>().0.iter_mut().zip([key.local_nonce,key.peer_nonce,key.local_incarnation,key.peer_incarnation]){slot.copy_from_slice(&value.to_le_bytes());}
  Ok(bytes)
 }
 pub(super) fn frame_payload(bytes:&[u8],key:SessionKey)->Result<&[u8]>{

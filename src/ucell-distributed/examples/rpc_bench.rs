@@ -276,7 +276,7 @@ fn run(case: Case, trial: u64, duration: Duration, warmup: Duration) {
 }
 fn main() {
     support::fail_fast();
-    assert!(!cfg!(debug_assertions), "benchmark requires --release");
+    if cfg!(debug_assertions) { panic!("benchmark requires --release"); }
     let duration = Duration::from_millis(support::option("--duration-ms", 2000));
     let warmup = Duration::from_millis(support::option("--warmup-ms", 300));
     let trials = support::option("--trials", 3);

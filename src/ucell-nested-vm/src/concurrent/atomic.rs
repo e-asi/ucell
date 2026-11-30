@@ -52,16 +52,16 @@ impl Atomic {
                     .is_ok(),
             ),
             (Self::Signed(cell), "fetch_add_i64", [I64(delta)]) => I64(cell
-                .fetch_update(SeqCst, SeqCst, |n| n.checked_add(*delta))
+                .try_update(SeqCst, SeqCst, |n| n.checked_add(*delta))
                 .map_err(|_| "atomic i64 addition overflow")?),
             (Self::Signed(cell), "fetch_sub_i64", [I64(delta)]) => I64(cell
-                .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(*delta))
+                .try_update(SeqCst, SeqCst, |n| n.checked_sub(*delta))
                 .map_err(|_| "atomic i64 subtraction overflow")?),
             (Self::Unsigned(cell), "fetch_add_u64", [U64(delta)]) => U64(cell
-                .fetch_update(SeqCst, SeqCst, |n| n.checked_add(*delta))
+                .try_update(SeqCst, SeqCst, |n| n.checked_add(*delta))
                 .map_err(|_| "atomic u64 addition overflow")?),
             (Self::Unsigned(cell), "fetch_sub_u64", [U64(delta)]) => U64(cell
-                .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(*delta))
+                .try_update(SeqCst, SeqCst, |n| n.checked_sub(*delta))
                 .map_err(|_| "atomic u64 subtraction underflow")?),
             _ => return Err("atomic operation does not match the cell type or arguments".into()),
         })

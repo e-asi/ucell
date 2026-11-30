@@ -11,7 +11,7 @@ thread_local!{
     static SERIALS:Cell<(u64,u64)>=const{Cell::new((0,0))};
 }
 fn reserve_serials(next:&AtomicU64,amount:u64)->Result<(u64,u64),RefError>{
-    let start=next.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|{
+    let start=next.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|{
         if n==u64::MAX{None}else{Some(n.saturating_add(amount))}
     }).map_err(|_|RefError::Exhausted)?;
     Ok((start,start.saturating_add(amount)))

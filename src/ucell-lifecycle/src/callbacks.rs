@@ -70,7 +70,7 @@ impl<F>CallbackLease<F>{
 impl<F>CallbackRegistry<F>{
  pub fn new(capacity:usize)->Result<Self,CallbackError>{
   if capacity==0{return Err(CallbackError::Capacity);}
-  let id=NEXT_REGISTRY.fetch_update(
+  let id=NEXT_REGISTRY.try_update(
    Ordering::Relaxed,Ordering::Relaxed,|id|id.checked_add(1)
   ).map_err(|_|CallbackError::Exhausted)?;
   Ok(Self{id,capacity,state:Mutex::new(CallbackState{

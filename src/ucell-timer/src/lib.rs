@@ -53,7 +53,7 @@ impl TimerService{
    else if state.entries.len()>=self.shared.capacity{Err(TimerError::Full)}
    else{
     // IDs never wrap, preserving stale TimerId cancellation safety.
-    match self.shared.next.fetch_update(
+    match self.shared.next.try_update(
      Ordering::Relaxed,Ordering::Relaxed,|current|current.checked_add(1)
     ){
      Err(_)=>Err(TimerError::IdExhausted),

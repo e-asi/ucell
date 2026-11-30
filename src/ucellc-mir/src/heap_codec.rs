@@ -204,7 +204,7 @@ fn parts(name: &str) -> Result<(Operation, S, Vec<String>), String> {
     }
     let bytes = hex
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|b| {
             let digit = |b: u8| match b {
                 b'0'..=b'9' => Some(b - b'0'),

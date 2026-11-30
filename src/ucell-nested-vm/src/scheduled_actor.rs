@@ -22,7 +22,7 @@ fn lock<T>(mutex:&Mutex<T>)->MutexGuard<'_,T>{mutex.lock().unwrap_or_else(|p|p.i
 fn invalid(message:impl Into<String>)->Fault{Fault::InvalidValue(message.into())}
 fn fresh()->Result<u64,Fault>{
  static NEXT:AtomicU64=AtomicU64::new(1);
- NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|id|id.checked_add(1))
+ NEXT.try_update(Ordering::Relaxed,Ordering::Relaxed,|id|id.checked_add(1))
   .map_err(|_|invalid("scheduled await identity exhausted"))
 }
 #[derive(Clone,Debug)]
@@ -691,11 +691,10 @@ impl ScheduledActor{
   // Publish even when the token was already true. The consumer's
   // AcqRel clear synchronizes with this RMW before checking its inbox.
   // A load-only early return can lose a wake during the clear/check race.
-  if !self.scheduled_atomic.swap(true,Ordering::AcqRel){
-   if !self.this.upgrade().is_some_and(|actor|self.scheduler.enqueue(actor)){
+  if !self.scheduled_atomic.swap(true,Ordering::AcqRel)
+   && !self.this.upgrade().is_some_and(|actor|self.scheduler.enqueue(actor)){
     self.scheduled_atomic.store(false,Ordering::Release);
    }
-  }
  }
  fn schedule(&self,state:&mut State){
   if state.closed||state.scheduled{return;}
@@ -1503,7 +1502,7 @@ impl ScheduledActor{
     state.core.poll_with_send(slice,send_host)
    };
    let charged=match &polled{
-    Poll::Finished{..}=>state.core.statistics().steps.max(1) as u64,
+    Poll::Finished{..}=>state.core.statistics().steps.max(1),
     Poll::Idle=>0,
     _=>slice as u64,
    };

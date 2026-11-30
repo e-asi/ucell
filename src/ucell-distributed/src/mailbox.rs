@@ -66,7 +66,7 @@ impl RemoteMailboxRouter{
   if actor_type_id==0||owner_epoch==0||id.generation==0{return Err(Error::InvalidRoute);}
   let mut routes=lock(&self.routes);
   if routes.len()>=self.capacity{return Err(Error::Capacity);}
-  let slot=NEXT_EXPORT_SLOT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|value|value.checked_add(1))
+  let slot=NEXT_EXPORT_SLOT.try_update(Ordering::Relaxed,Ordering::Relaxed,|value|value.checked_add(1))
    .map_err(|_|Error::ExportCounterExhausted)?;
   let address=RemoteActor{slot,generation:id.generation,owner:self.local.id,owner_epoch};
   routes.insert(slot,Arc::new(Route{admission:Mutex::new(Some(Export{

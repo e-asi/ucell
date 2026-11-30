@@ -1,12 +1,14 @@
 name: ucell gates
 
 # The project no longer defers validation. Every push and PR runs:
-#   1. rust:  library/unit tests on Windows AND Linux, plus a strict lint gate.
-#   2. native: the real .cer -> IR -> object -> exe path with clang, and the
-#      signed native Actor hot-upgrade / async functional gates on Windows.
+#   1. rust:   library/unit tests on Windows AND Linux, plus a strict lint gate.
+#   2. native: the real .cer -> IR -> object -> executable path with clang, and
+#      the signed native Actor hot-upgrade / async functional gates on Windows
+#      AND Linux.
 #
-# Scripts under tests/integration/*.ps1 are the same ones used locally; they return a
-# non-zero exit code on any failed sub-step and are safe to run in CI.
+# Scripts under tests/integration/*.ps1 and *-linux.sh are the same ones used
+# locally; they return a non-zero exit code on any failed sub-step and are safe
+# to run in CI.
 on:
   push:
     branches: [main]
@@ -54,14 +56,11 @@ jobs:
       - name: Actor counter demo
         run: cargo run -q -p actor-counter
 
-      # Verified locally on Windows. Kept on Windows only until a Linux
-      # machine confirms the cfg(target_os="linux") modules are lint-clean.
       - name: Clippy (deny warnings)
-        if: runner.os == 'Windows'
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   native-windows:
-    name: native codegen and hot upgrade
+    name: native codegen and hot upgrade (windows)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -127,6 +126,57 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: compiler-smoke-ir
+          name: compiler-smoke-ir-windows
           path: target/compiler-smoke/
+          if-no-files-found: ignore
+
+  native-linux:
+    name: native codegen and hot upgrade (linux)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: native-linux-v1
+
+      - name: Ensure clang >= 15
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+          clang --version
+
+      - name: Compiler IR emission and native execution gate
+        run: bash ./tests/integration/compiler-native-linux.sh
+
+      - name: .cer native Actor V1->V2 upgrade
+        run: bash ./tests/integration/cer-native-spike-linux.sh
+
+      - name: Handwritten native guest upgrade
+        run: bash ./tests/integration/native-spike-linux.sh
+
+      - name: Handwritten native async guest
+        run: bash ./tests/integration/native-async-spike-linux.sh
+
+      - name: Generated native async guest
+        run: bash ./tests/integration/cer-generated-async-linux.sh
+
+      - name: LLVM native async guest
+        run: bash ./tests/integration/cer-llvm-async-linux.sh
+
+      - name: Direct native async guest
+        run: bash ./tests/integration/cer-direct-async-linux.sh
+
+      - name: Upload generated IR on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiler-smoke-ir-linux
+          path: target/compiler-smoke-linux/
           if-no-files-found: ignore

@@ -49,7 +49,7 @@ impl CounterJournal{
   let mut highest=0;
   let mut sequence=0u64;
   let mut previous=[0u8;32];
-  for record in contents.chunks_exact(RECORD){
+  for record in contents.as_chunks::<RECORD>().0{
    if &record[..8]!=MAGIC{return Err(Error::Corrupt);}
    let seq=u64::from_le_bytes(record[8..16].try_into().map_err(|_|Error::Corrupt)?);
    let counter=u64::from_le_bytes(record[16..24].try_into().map_err(|_|Error::Corrupt)?);

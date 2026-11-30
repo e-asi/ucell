@@ -23,7 +23,7 @@ pub(crate) struct BufferPermit {
 }
 impl BufferPermit {
     fn reserve(used: &Arc<AtomicUsize>, bytes: usize) -> Result<Self> {
-        used.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        used.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
             n.checked_add(bytes).filter(|n| *n <= MEMORY)
         })
         .map_err(|_| TransportError::Backpressure(Backpressure::Allocation))?;

@@ -59,7 +59,7 @@ pub(super) fn decode_members(packet:&Packet,name:&NodeName,lease:&PeerLease)->Re
  if packet.body.len()<2{return Err(Error::Protocol);}let count=u16::from_le_bytes(packet.body[..2].try_into().unwrap()) as usize;
  if count>128||packet.body.len()!=2+count*16{return Err(Error::Protocol);}
  let mut seen=HashSet::new();let mut bindings=Vec::with_capacity(count);
- for item in packet.body[2..].chunks_exact(16){
+ for item in packet.body[2..].as_chunks::<16>().0{
   let slot=u64::from_le_bytes(item[..8].try_into().unwrap());let generation=u64::from_le_bytes(item[8..].try_into().unwrap());
   if slot==0||generation==0||!seen.insert((slot,generation)){return Err(Error::Protocol);}
   bindings.push(Binding{peer:name.clone(),connection_id:lease.connection_id(),address:RemoteActor{slot,generation,owner:lease.info().peer.id,owner_epoch:lease.info().peer.incarnation},actor_type:packet.actor,version:packet.version,directory:packet.directory});

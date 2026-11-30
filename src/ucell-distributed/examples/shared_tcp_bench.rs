@@ -381,7 +381,7 @@ fn run(
   samples.len(),count as f64/seconds,support::percentile(&samples,50),support::percentile(&samples,95),support::percentile(&samples,99));
 }
 fn main() {
-    assert!(!cfg!(debug_assertions), "use --release");
+    if cfg!(debug_assertions) { panic!("use --release"); }
     if support::option("--serve", 0) != 0 {
         rust_server();
         return;

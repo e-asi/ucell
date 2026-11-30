@@ -768,7 +768,7 @@ fn go()->Result<(),String>{
    if args.len()!=4{return Err(usage());}
    let ast=project_program(input,&args[3])?;
    println!("project {}: {} linked functions and {} types passed source checks",
-    &args[3],ast.items.len(),ast.types.len());
+    args[3],ast.items.len(),ast.types.len());
   }
   "emit-project-mir"=>{
    if !(4..=5).contains(&args.len()){return Err(usage());}
@@ -787,7 +787,7 @@ fn go()->Result<(),String>{
    }else{
     native_link::build_program(&ast,output)?;
    }
-   println!("linked {} -> {}",&args[3],output.display());
+   println!("linked {} -> {}",args[3],output.display());
   }
   "actor-stackless-llvm-generate"|"actor-stackless-llvm-build"=>{
    if args.len()!=6{return Err(usage());}

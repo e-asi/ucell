@@ -250,7 +250,7 @@ impl Index {
 }
 
 fn low_bit(position: usize) -> usize {
-    position & position.wrapping_neg()
+    position.isolate_lowest_one()
 }
 
 fn hash(key: &Value) -> u64 {

@@ -17,7 +17,7 @@ pub fn build(ir:&str,ll:&Path,output:&Path)->Result<(),String>{
  fs::write(ll,ir).map_err(|e|e.to_string())?;
  let library=if ir.contains("@ucell_value_codec_v1(")||ir.contains("@ucell_heap_codec_v1("){Some(ucell_nested_vm::native_segments::value_runtime_library()?)}else{None};
  let mut command=clang_command();
- command.args(["-x","ir","-O2"]).arg(ll);
+ command.args(["-x","ir","-Wno-override-module","-O2"]).arg(ll);
  if let Some(library)=library{
   command.args(["-x","none"]).arg(library);
   if cfg!(windows){
@@ -25,8 +25,9 @@ pub fn build(ir:&str,ll:&Path,output:&Path)->Result<(),String>{
    // malloc/free through the same CRT when transferring owned buffers.
    command.arg("-fms-runtime-lib=dll");
    for library in ["kernel32","userenv","ws2_32","bcrypt","ntdll","advapi32","synchronization"]{command.arg(format!("-l{library}"));}
-  }else{command.args(["-ldl","-lpthread","-lm"]);}
+  }else{command.args(["-ldl","-lpthread"]);}
  }
+ if !cfg!(windows){command.arg("-lm");}
  let status=command.arg("-o").arg(output).status().map_err(|e|format!("clang not installed or failed to launch: {e}"))?;
  if status.success(){Ok(())}else{Err(format!("native clang exited with {status}"))}
 }

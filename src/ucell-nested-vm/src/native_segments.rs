@@ -561,7 +561,7 @@ fn compile(ir:&str,entries:usize,config:&Config)->Result<Module,CompileError>{
  let started=Instant::now();
  let directory=config.directory.canonicalize().or_else(|_|{std::fs::create_dir_all(&config.directory)?;config.directory.canonicalize()}).map_err(|e|CompileError::Capability(e.to_string()))?;
  static NEXT:AtomicU64=AtomicU64::new(1);
- let serial=NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).map_err(|_|CompileError::Capability("native image identity exhausted".into()))?;
+ let serial=NEXT.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).map_err(|_|CompileError::Capability("native image identity exhausted".into()))?;
  let library_path=value_runtime_library().map_err(CompileError::Capability)?;
  let clang=clang_binary();
  let cache_dir_opt=config.cache_enabled.then(||directory.join("cache"));

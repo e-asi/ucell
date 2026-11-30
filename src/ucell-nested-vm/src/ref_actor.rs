@@ -114,9 +114,9 @@ impl State{
  }
  fn reserve(&mut self,caller:u64,count:usize)->Result<Bytes,Fault>{
   let caller_bytes=Arc::clone(&self.inbox(caller).bytes);
-  self.bytes.fetch_update(Ordering::AcqRel,Ordering::Acquire,|used|used.checked_add(count).filter(|total|*total<=MAILBOX_BYTES))
+  self.bytes.try_update(Ordering::AcqRel,Ordering::Acquire,|used|used.checked_add(count).filter(|total|*total<=MAILBOX_BYTES))
    .map_err(|_|invalid("Ref reply mailbox byte budget reached"))?;
-  if caller_bytes.fetch_update(Ordering::AcqRel,Ordering::Acquire,|used|used.checked_add(count).filter(|total|*total<=CALLER_MAILBOX_BYTES)).is_err(){
+  if caller_bytes.try_update(Ordering::AcqRel,Ordering::Acquire,|used|used.checked_add(count).filter(|total|*total<=CALLER_MAILBOX_BYTES)).is_err(){
    self.bytes.fetch_sub(count,Ordering::AcqRel);
    return Err(invalid("Ref reply mailbox byte budget reached"));
   }

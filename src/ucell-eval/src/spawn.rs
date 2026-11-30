@@ -22,7 +22,7 @@ pub(crate) fn bounded_file(path:&Path,max:usize)->Result<Vec<u8>,Vec<Diagnostic>
 pub fn release_from_hex(text:&str)->Result<[u8;32],String>{
  if text.len()!=64{return Err("release ID requires 64 hexadecimal digits".into());}let mut bytes=[0;32];
  fn digit(b:u8)->Option<u8>{match b{b'0'..=b'9'=>Some(b-b'0'),b'a'..=b'f'=>Some(b-b'a'+10),b'A'..=b'F'=>Some(b-b'A'+10),_=>None}}
- for(index,pair) in text.as_bytes().chunks_exact(2).enumerate(){bytes[index]=digit(pair[0]).zip(digit(pair[1])).map(|(a,b)|a*16+b).ok_or("invalid release ID")?;}
+ for(index,pair) in text.as_bytes().as_chunks::<2>().0.iter().enumerate(){bytes[index]=digit(pair[0]).zip(digit(pair[1])).map(|(a,b)|a*16+b).ok_or("invalid release ID")?;}
  if bytes==[0;32]{return Err("release ID must be pinned".into());}Ok(bytes)
 }
 pub fn release_hex(bytes:&[u8;32])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
@@ -76,7 +76,7 @@ pub(crate) fn trusted_keys(paths:&[(String,PathBuf)])->Result<HashMap<String,Ver
     let text=std::str::from_utf8(&bytes).map_err(|_|error("E_SPAWN_KEY","public key must be raw 32 bytes or hexadecimal"))?.trim();
     // Public-key zero is rejected by the verifier, independently of release IDs.
     if text.len()!=64{return Err(error("E_SPAWN_KEY","public key requires 64 hexadecimal digits"));}
-    let mut raw=[0;32];for(i,pair)in text.as_bytes().chunks_exact(2).enumerate(){raw[i]=u8::from_str_radix(std::str::from_utf8(pair).map_err(|_|error("E_SPAWN_KEY","invalid public key"))?,16).map_err(|_|error("E_SPAWN_KEY","invalid public key"))?;}raw
+    let mut raw=[0;32];for(i,pair)in text.as_bytes().as_chunks::<2>().0.iter().enumerate(){raw[i]=u8::from_str_radix(std::str::from_utf8(pair).map_err(|_|error("E_SPAWN_KEY","invalid public key"))?,16).map_err(|_|error("E_SPAWN_KEY","invalid public key"))?;}raw
    };
    let key=VerifyingKey::from_bytes(&raw).map_err(|_|error("E_SPAWN_KEY","invalid Ed25519 public key"))?;trusted.insert(id.clone(),key);
   }

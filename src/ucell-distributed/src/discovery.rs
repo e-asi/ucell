@@ -211,7 +211,7 @@ impl Drop for Lease {
 struct ConnectionPermit(Arc<AtomicUsize>);
 impl ConnectionPermit {
     fn acquire(counter: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
-        counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+        counter.try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
             (value < limit).then_some(value + 1)
         }).ok().map(|_| Self(Arc::clone(counter)))
     }

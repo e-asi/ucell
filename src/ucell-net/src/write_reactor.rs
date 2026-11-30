@@ -138,7 +138,7 @@ impl WriteHandle{
  /// The operation is asynchronous; wait for Registration outside an Actor.
  pub fn register(&self,stream:StdTcpStream)
  ->Result<(ConnectionId,Registration),SubmitError>{
-  let id=self.shared.ids.fetch_update(Ordering::Relaxed,Ordering::Relaxed,
+  let id=self.shared.ids.try_update(Ordering::Relaxed,Ordering::Relaxed,
    |n|n.checked_add(1)).map_err(|_|SubmitError::IdExhausted)?;
   if id==0{return Err(SubmitError::IdExhausted);}
   stream.set_nonblocking(true).map_err(SubmitError::Io)?;

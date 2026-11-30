@@ -6,7 +6,7 @@ static ALLOCATOR:ucell_allocator::RuntimeAllocator=ucell_allocator::RuntimeAlloc
 use std::collections::{BTreeMap,HashMap};
 use std::env;
 use std::fs;
-use std::path::{Path,PathBuf};
+use std::path::Path;
 use std::process;
 use ed25519_dalek::{SigningKey,VerifyingKey};
 use ucell_arb::{sign,verify,Bundle,Entry};
@@ -34,7 +34,7 @@ checked sync/async entries and one-shot Actors without clang; use --help for lim
 }
 fn decode_hex(text:&str)->Result<Vec<u8>,String>{
  if !text.len().is_multiple_of(2){return Err("hex needs even length".into());}
- text.as_bytes().chunks_exact(2).map(|pair|{
+ text.as_bytes().as_chunks::<2>().0.iter().map(|pair|{
   let s=std::str::from_utf8(pair).map_err(|e|e.to_string())?;
   u8::from_str_radix(s,16).map_err(|e|e.to_string())
  }).collect()
@@ -53,7 +53,7 @@ fn files(dir:&Path,root:&Path,output:&mut BTreeMap<String,Entry>)->Result<(),Str
   if meta.is_dir(){files(&item.path(),root,output)?;continue;}
   if !meta.is_file(){return Err("non-regular file in package".into());}
   let relative=item.path().strip_prefix(root).map_err(|e|e.to_string())?.to_path_buf();
-  if relative==PathBuf::from("ucell.toml"){continue;}
+  if relative==*"ucell.toml"{continue;}
   let name=relative.components().map(|c|c.as_os_str().to_string_lossy())
    .collect::<Vec<_>>().join("/");
   let path=item.path();

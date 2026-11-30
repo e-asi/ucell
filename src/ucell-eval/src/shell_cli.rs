@@ -97,8 +97,7 @@ fn needs_more_input(tokens: &[Token]) -> bool {
             Kind::Symbol("[") => closers.push(("]", false)),
             Kind::Symbol("<<") => closers.push((">>", false)),
             Kind::Symbol(">>") if closers.last() == Some(&(">>", false)) => { closers.pop(); }
-            Kind::Symbol(close @ ("}" | ")" | "]")) | Kind::Keyword(close @ "end") =>
-                if closers.pop().map(|(expected, _)| expected) != Some(close) { return false; },
+            Kind::Symbol(close @ ("}" | ")" | "]")) | Kind::Keyword(close @ "end") if closers.pop().map(|(expected, _)| expected) != Some(close) => { return false; },
             _ => {}
         }
     }

@@ -108,7 +108,7 @@ impl SocketSlots {
  pub fn new(limit:usize)->Self{Self{used:Default::default(),limit}}
  /// Reserve one slot before publishing a new resource.
  pub fn acquire(&self)->io::Result<SocketSlot>{
-  self.used.fetch_update(Ordering::AcqRel,Ordering::Relaxed,|n|(n<self.limit).then(||n+1))
+  self.used.try_update(Ordering::AcqRel,Ordering::Relaxed,|n|(n<self.limit).then(||n+1))
     .map(|_|SocketSlot(self.clone())).map_err(|_|io::Error::new(io::ErrorKind::WouldBlock,"socket capacity reached"))
  }
 }
@@ -151,7 +151,7 @@ impl Reactor{
  }
  fn insert(&mut self,mut socket:Socket,tls:Option<Arc<ServerConfig>>)->io::Result<u64>{
   let slot=self.slots.acquire()?;
-  let handle=NEXT_HANDLE.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|id|id.checked_add(1)).map_err(|_|io::Error::other("socket handle exhausted"))?;
+  let handle=NEXT_HANDLE.try_update(Ordering::Relaxed,Ordering::Relaxed,|id|id.checked_add(1)).map_err(|_|io::Error::other("socket handle exhausted"))?;
   let token=Token(self.next);self.next=self.next.checked_add(1).ok_or_else(||io::Error::other("socket token exhausted"))?;
   match &mut socket{
    Socket::Listener(socket)=>self.poll.registry().register(socket,token,Interest::READABLE)?,

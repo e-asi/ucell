@@ -252,7 +252,7 @@ fn an_established_tls_connection_outlives_the_handshake_window(){
 fn pausing_active_reads_restores_partial_headers_payloads_and_lines(){
  for (packet,prefix,suffix,expected) in [
   (2,&[0][..],&[2,b'a',b'b'][..],&b"ab"[..]),
-  (4,&[0,0,0,2,b'a'][..],&[b'b'][..],&b"ab"[..]),
+  (4,&[0,0,0,2,b'a'][..],&b"b"[..],&b"ab"[..]),
   (1,&b"li"[..],&b"ne\n"[..],&b"line"[..]),
  ] {
   let mut reactor=Reactor::new(4,8).unwrap();

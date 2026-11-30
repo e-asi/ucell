@@ -2321,7 +2321,7 @@ impl Kernel {
                 block: window.block as usize,
                 next_op: window.next_op as usize,
                 entered: window.entered != 0,
-                predecessor: Some(window.prev as usize).filter(|_| window.prev != u32::MAX),
+                predecessor: (window.prev != u32::MAX).then_some(window.prev as usize),
             };
             match result {
                 READY => {

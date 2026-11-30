@@ -40,14 +40,14 @@ impl std::error::Error for Error{}
 fn lock<T>(value:&Mutex<T>)->MutexGuard<'_,T>{value.lock().unwrap_or_else(|error|error.into_inner())}
 fn valid_name(name:&str)->bool{!name.is_empty()&&name.len()<=128&&!name.chars().any(char::is_control)}
 struct Bytes{used:Arc<AtomicUsize>,size:usize}
-impl Bytes{fn reserve(used:&Arc<AtomicUsize>,size:usize)->Result<Self,Error>{used.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(size).filter(|n|*n<=BYTE_BUDGET)).map_err(|_|Error::Full)?;Ok(Self{used:Arc::clone(used),size})}}
+impl Bytes{fn reserve(used:&Arc<AtomicUsize>,size:usize)->Result<Self,Error>{used.try_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(size).filter(|n|*n<=BYTE_BUDGET)).map_err(|_|Error::Full)?;Ok(Self{used:Arc::clone(used),size})}}
 impl Drop for Bytes{fn drop(&mut self){self.used.fetch_sub(self.size,Ordering::AcqRel);}}
 #[derive(Clone,Debug,PartialEq,Eq,Hash)]
 pub struct Binding{pub peer:NodeName,pub connection_id:u64,pub address:RemoteActor,pub actor_type:u128,pub version:u32,pub directory:[u8;32]}
 pub fn parse_release_id(text:&str)->Result<[u8;32],Error>{
  if text.len()!=64{return Err(Error::Protocol);}let mut out=[0;32];
  let digit=|b|match b{b'0'..=b'9'=>Some(b-b'0'),b'a'..=b'f'=>Some(b-b'a'+10),b'A'..=b'F'=>Some(b-b'A'+10),_=>None};
- for(i,pair)in text.as_bytes().chunks_exact(2).enumerate(){out[i]=digit(pair[0]).zip(digit(pair[1])).map(|(a,b)|a*16+b).ok_or(Error::Protocol)?;}
+ for(i,pair)in text.as_bytes().as_chunks::<2>().0.iter().enumerate(){out[i]=digit(pair[0]).zip(digit(pair[1])).map(|(a,b)|a*16+b).ok_or(Error::Protocol)?;}
  if out==[0;32]{Err(Error::Protocol)}else{Ok(out)}
 }
 #[derive(Debug)]
@@ -297,7 +297,7 @@ impl Handle{
   if !valid_name(name)||actor==0||actor==wire::CONTROL_TYPE||version==0||handlers.is_empty()||handlers.len()>128||handlers.contains(&0){return Err(Error::Protocol);}
   let mut exports=lock(&self.shared.exports);if self.is_closed(){return Err(Error::Closed);}
 if exports.len()>=128||exports.contains_key(name){return Err(Error::Full);}
-  let slot=NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|v|v.checked_add(1)).map_err(|_|Error::Limit)?;
+  let slot=NEXT.try_update(Ordering::Relaxed,Ordering::Relaxed,|v|v.checked_add(1)).map_err(|_|Error::Limit)?;
   let address=RemoteActor{slot,generation:1,owner:self.shared.local.id,owner_epoch:self.shared.local.incarnation};
   exports.insert(name.into(),Export{binding:Binding{peer:self.shared.local.name.clone(),connection_id:0,address,actor_type:actor,version,directory},handlers,owner:None,wake:None});Ok(address)
  }
@@ -368,10 +368,10 @@ fn enqueue_payload(shared:&Arc<Shared>,name:&NodeName,session:u64,packet:&Packet
  // Local submissions cannot consume the reply reserve. Reply custody
  // remains held through the write, bounding response generation as well.
  let slot=if alive.is_some(){
-  peer.queued.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<CAPACITY).then_some(n+1)).map_err(|_|Error::Full)?;
+  peer.queued.try_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<CAPACITY).then_some(n+1)).map_err(|_|Error::Full)?;
   Some(QueueSlot{used:Arc::clone(&peer.queued)})
  }else{None};
- peer.writes.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<CAPACITY+64).then_some(n+1)).map_err(|_|Error::Full)?;
+ peer.writes.try_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<CAPACITY+64).then_some(n+1)).map_err(|_|Error::Full)?;
  let order=QueueSlot{used:Arc::clone(&peer.writes)};
  let mut state=lock(&peer.state);
  // Validate the exact remote binding at the same fence that reserves its

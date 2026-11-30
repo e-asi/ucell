@@ -114,7 +114,7 @@ fn decode_hex_key(text: &str) -> Result<[u8; 32], String> {
         return Err("hex signing key must be 64 hex chars (32 bytes)".into());
     }
     let mut out = [0u8; 32];
-    for (idx, chunk) in trimmed.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let s = std::str::from_utf8(chunk).map_err(|e| e.to_string())?;
         out[idx] = u8::from_str_radix(s, 16).map_err(|e| e.to_string())?;
     }

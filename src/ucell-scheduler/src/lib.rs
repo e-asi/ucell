@@ -95,7 +95,7 @@ impl SchedulerHandle{
   }
   // Reject stopped submissions without incrementing the in-flight counter,
   // so post-shutdown traffic cannot prolong `shutdown()` waiting.
-  if self.shared.admission.0.fetch_update(Ordering::AcqRel,Ordering::Acquire,|cur|{
+  if self.shared.admission.0.try_update(Ordering::AcqRel,Ordering::Acquire,|cur|{
    if (cur&STOPPED_BIT)!=0{None}else{Some(cur+1)}
   }).is_err(){
    return false;

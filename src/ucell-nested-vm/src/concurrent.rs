@@ -116,7 +116,7 @@ impl Registry {
         let stride =
             NAMESPACE.get_or_init(|| RandomState::new().hash_one("ucell local resources") | 1);
         let id = NEXT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| "shared resource identities exhausted")?
             .wrapping_mul(*stride);
         state.entries.insert(id, (owner, resource));

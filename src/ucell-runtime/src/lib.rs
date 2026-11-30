@@ -949,7 +949,7 @@ impl Runtime {
             return Err(RuntimeError::Shutdown);
         }
         let id = ActorId {
-            slot: self.next_slot.fetch_update(
+            slot: self.next_slot.try_update(
                 Ordering::Relaxed, Ordering::Relaxed,
                 |current| current.checked_add(1),
             ).map_err(|_| RuntimeError::ActorIdExhausted)?,

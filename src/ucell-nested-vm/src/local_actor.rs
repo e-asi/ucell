@@ -306,7 +306,7 @@ impl Handle{
  }
  #[allow(clippy::result_large_err)] // Return the original one-shot effect without allocating on backpressure.
  pub(crate) fn try_submit(&self,caller:u64,effect:Effect)->Result<(),(Fault,Effect)>{
-  if self.shared.inflight.fetch_update(Ordering::AcqRel,Ordering::Acquire,|count|count.checked_add(1).filter(|count|*count<=CAPACITY)).is_err(){
+  if self.shared.inflight.try_update(Ordering::AcqRel,Ordering::Acquire,|count|count.checked_add(1).filter(|count|*count<=CAPACITY)).is_err(){
    return Err((invalid("local Actor operation capacity reached"),effect));
   }
   self.shared.business.fetch_add(1,Ordering::AcqRel);

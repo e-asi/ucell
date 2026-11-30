@@ -118,7 +118,7 @@ impl ClientHandle{
    return Err(ClientError::WriteBudget);
   }
   let size=bytes.len();
-  if self.shared.outstanding_bytes.fetch_update(
+  if self.shared.outstanding_bytes.try_update(
    Ordering::AcqRel,Ordering::Acquire,
    |used|used.checked_add(size).filter(|n|*n<=self.shared.limit_bytes)
   ).is_err(){

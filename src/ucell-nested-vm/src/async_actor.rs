@@ -130,7 +130,7 @@ impl MailboxQuota{
  fn reserve(self:&Arc<Self>,bytes:usize)->Result<MailboxReservation,Fault>{
   if bytes>MAILBOX_BYTES_LIMIT{return Err(invalid("async mailbox exceeds 8 MiB logical arguments"));}
   let amount=MAILBOX_SLOT+bytes as u64;
-  self.used.fetch_update(Ordering::AcqRel,Ordering::Acquire,|used|{
+  self.used.try_update(Ordering::AcqRel,Ordering::Acquire,|used|{
    if used/MAILBOX_SLOT>=self.capacity as u64||
     (used&MAILBOX_BYTES_MASK)+bytes as u64>MAILBOX_BYTES_LIMIT as u64{return None;}
    used.checked_add(amount)
@@ -164,6 +164,7 @@ pub(crate) struct FastBurst{
  frame:owned_async::Frame,
  custom_options:bool,
 }
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum SyncLocalOutcome{
  Completed(Result<Option<Value>,Fault>),
  Yielded{handler_id:u32,frame:owned_async::Frame,revision:u64,reservation:Option<MailboxReservation>},
