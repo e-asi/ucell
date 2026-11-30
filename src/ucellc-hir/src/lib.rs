@@ -63,6 +63,8 @@ impl Ty{
  fn is_integer(&self)->bool{matches!(self,Self::I64|Self::U64|Self::Narrow(_)|Self::Wide(_))}
  fn is_numeric(&self)->bool{self.is_integer()||matches!(self,Self::Float(_))}
 }
+pub use ucellc_parser::comprehension::{ResultDemand, can_discard_comprehension};
+
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Diagnostic{pub code:&'static str,pub message:String}
 fn err(code:&'static str,message:impl Into<String>)->Diagnostic{

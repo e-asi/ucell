@@ -237,6 +237,7 @@ impl<T> MpscInbox<T> {
     }
     /// Fold exactly the prefix present at entry, not messages published
     /// later by unrelated producers. Caller holds exclusive consumer access.
+    #[cfg(test)]
     pub(crate) unsafe fn drain_snapshot(&self, mut consume: impl FnMut(T)) {
         if self.initialized.get().is_none() { return; }
         let boundary = self.head.0.load(Ordering::Acquire);

@@ -262,7 +262,10 @@ pub(crate) const CELL_HANDLE_TAG: u64 = 1 << 63;
 const SLOT_MASK: u64 = 0xFFFF_FFFF;
 const GEN_SHIFT: u32 = 32;
 const GEN_MASK: u64 = (1u64 << 30) - 1;
+const MAX_GENERATION: u32 = GEN_MASK as u32;
 const MAX_CELL_SLOT: u64 = 1 << 31;
+const MAX_SHAPE_CACHE_ENTRIES: usize = 4096;
+const MAX_CELL_REFS: u64 = i64::MAX as u64;
 
 /// Observable statistics for process-local `Owned<T>` and lazy `Heap<T>` cell
 /// reclamation (C8 / VM-04).
@@ -298,7 +301,10 @@ impl OwnedHandle {
 }
 impl Clone for OwnedHandle {
     fn clone(&self) -> Self {
-        owned_retain_raw(self.0);
+        assert!(
+            owned_retain_raw(self.0),
+            "OwnedHandle::clone failed to retain cell handle (stale or refcount overflow)"
+        );
         Self(self.0)
     }
 }
@@ -338,29 +344,57 @@ struct CellTable {
     lazy_reclaimed: u64,
     lazy_peak_live: usize,
 }
-fn owned_cells() -> &'static Mutex<CellTable> {
-    static CELLS: OnceLock<Mutex<CellTable>> = OnceLock::new();
-    CELLS.get_or_init(|| Mutex::new(CellTable::default()))
+const CELL_SHARD_BITS: usize = 4;
+const CELL_SHARDS: usize = 1 << CELL_SHARD_BITS;
+const CELL_SHARD_MASK: usize = CELL_SHARDS - 1;
+
+#[repr(align(64))]
+#[derive(Default)]
+struct PaddedCellShard(Mutex<CellTable>);
+
+#[inline]
+fn thread_cell_shard() -> usize {
+    thread_local! {
+        static SHARD: usize = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            std::thread::current().id().hash(&mut h);
+            (h.finish() as usize) & CELL_SHARD_MASK
+        };
+    }
+    SHARD.with(|&s| s)
 }
+
+fn owned_cell_shards() -> &'static [PaddedCellShard; CELL_SHARDS] {
+    static CELLS: OnceLock<[PaddedCellShard; CELL_SHARDS]> = OnceLock::new();
+    CELLS.get_or_init(|| std::array::from_fn(|_| PaddedCellShard::default()))
+}
+
+#[inline]
+fn owned_cells(shard: usize) -> &'static Mutex<CellTable> {
+    &owned_cell_shards()[shard & CELL_SHARD_MASK].0
+}
+
 /// Snapshot of live/reclaimed `Owned<T>` and lazy `Heap<T>` cells in this process.
 pub fn owned_stats() -> OwnedStats {
-    let table = owned_cells().lock().unwrap_or_else(|e| e.into_inner());
-    OwnedStats {
-        live: table.live,
-        capacity: table.slots.len(),
-        free: table.free.len(),
-        allocated: table.allocated,
-        reclaimed: table.reclaimed,
-        peak_live: table.peak_live,
-        lazy_live: table.lazy_live,
-        lazy_allocated: table.lazy_allocated,
-        lazy_reclaimed: table.lazy_reclaimed,
-        lazy_peak_live: table.lazy_peak_live,
+    let mut out = OwnedStats::default();
+    for shard in owned_cell_shards() {
+        let table = shard.0.lock().unwrap_or_else(|e| e.into_inner());
+        out.live += table.live;
+        out.capacity += table.slots.len();
+        out.free += table.free.len();
+        out.allocated += table.allocated;
+        out.reclaimed += table.reclaimed;
+        out.peak_live += table.peak_live;
+        out.lazy_live += table.lazy_live;
+        out.lazy_allocated += table.lazy_allocated;
+        out.lazy_reclaimed += table.lazy_reclaimed;
+        out.lazy_peak_live += table.lazy_peak_live;
     }
+    out
 }
-fn next_generation(current: u32) -> u32 {
-    let next = (u64::from(current) + 1) & GEN_MASK;
-    if next == 0 { 1 } else { next as u32 }
+fn next_generation(current: u32) -> Option<u32> {
+    (current > 0 && current < MAX_GENERATION).then_some(current + 1)
 }
 fn cell_nonce() -> u64 {
     static NONCE: OnceLock<u64> = OnceLock::new();
@@ -378,16 +412,18 @@ fn cell_nonce() -> u64 {
         (hasher.finish() & !(1u64 << 63)) | (1u64 << 62)
     })
 }
-fn encode_handle(index: usize, generation: u32) -> Result<u64, String> {
-    let slot = u64::try_from(index)
-        .ok()
+fn encode_handle(shard: usize, index: usize, generation: u32) -> Result<u64, String> {
+    let raw_index = (u64::try_from(index).ok())
+        .and_then(|i| i.checked_shl(CELL_SHARD_BITS as u32))
+        .map(|shifted| shifted | (shard as u64 & CELL_SHARD_MASK as u64));
+    let slot = raw_index
         .and_then(|i| i.checked_add(1))
         .filter(|s| *s <= MAX_CELL_SLOT)
         .ok_or_else(|| "owned cell table overflow".to_string())?;
     let payload = ((u64::from(generation) & GEN_MASK) << GEN_SHIFT) | (slot & SLOT_MASK);
     Ok(CELL_HANDLE_TAG | (payload ^ cell_nonce()))
 }
-fn decode_handle(handle: u64) -> Result<(usize, u32), String> {
+fn decode_handle(handle: u64) -> Result<(usize, usize, u32), String> {
     if handle & CELL_HANDLE_TAG == 0 {
         return Err("owned handle is not a local cell handle".into());
     }
@@ -400,18 +436,24 @@ fn decode_handle(handle: u64) -> Result<(usize, u32), String> {
     if slot == 0 || slot > MAX_CELL_SLOT || generation == 0 {
         return Err("owned handle is not a local cell handle".into());
     }
-    let index = usize::try_from(slot - 1).map_err(|_| "owned handle out of range".to_string())?;
-    Ok((index, generation))
+    let raw_index = usize::try_from(slot - 1).map_err(|_| "owned handle out of range".to_string())?;
+    let shard = raw_index & CELL_SHARD_MASK;
+    let index = raw_index >> CELL_SHARD_BITS;
+    Ok((shard, index, generation))
 }
 fn owned_retain_raw(handle: u64) -> bool {
     use std::sync::atomic::Ordering;
-    let Ok((index, generation)) = decode_handle(handle) else { return false; };
-    let table = owned_cells().lock().unwrap_or_else(|e| e.into_inner());
+    let Ok((shard, index, generation)) = decode_handle(handle) else { return false; };
+    let table = owned_cells(shard).lock().unwrap_or_else(|e| e.into_inner());
     if let Some(slot) = table.slots.get(index) {
         if slot.generation == generation {
             if let Some(cell) = slot.cell.as_ref() {
-                cell.refs.fetch_add(1, Ordering::AcqRel);
-                return true;
+                return cell
+                    .refs
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                        (n > 0 && n < MAX_CELL_REFS).then_some(n + 1)
+                    })
+                    .is_ok();
             }
         }
     }
@@ -419,16 +461,26 @@ fn owned_retain_raw(handle: u64) -> bool {
 }
 fn owned_release_one(handle: u64) -> Option<Arc<OwnedCell>> {
     use std::sync::atomic::Ordering;
-    let Ok((index, generation)) = decode_handle(handle) else { return None; };
-    let mut table = owned_cells().lock().unwrap_or_else(|e| e.into_inner());
+    let Ok((shard, index, generation)) = decode_handle(handle) else { return None; };
+    let mut table = owned_cells(shard).lock().unwrap_or_else(|e| e.into_inner());
     let slot = table.slots.get_mut(index)?;
     if slot.generation != generation { return None; }
     let cell = slot.cell.as_ref()?;
-    let prev = cell.refs.fetch_sub(1, Ordering::AcqRel);
+    let Ok(prev) = cell
+        .refs
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+    else {
+        return None;
+    };
     if prev == 1 {
         let taken = slot.cell.take();
-        slot.generation = next_generation(slot.generation);
-        table.free.push(index);
+        if let Some(next_gen) = next_generation(slot.generation) {
+            slot.generation = next_gen;
+            table.free.push(index);
+        } else {
+            // Permanently retire slot on generation exhaustion instead of wrapping (prevents ABA).
+            slot.generation = 0;
+        }
         match taken.as_ref().map(|c| c.kind) {
             Some(CellKind::Owned) => {
                 table.live -= 1;
@@ -483,7 +535,16 @@ pub fn owned_release_raw(handle: u64) {
 }
 fn shared_shape_for(digest: &[u8; 16], shape: &S) -> Arc<S> {
     match shape_cache().lock() {
-        Ok(mut cache) => cache.entry(*digest).or_insert_with(|| Arc::new(shape.clone())).clone(),
+        Ok(mut cache) => {
+            if let Some(existing) = cache.get(digest) {
+                return Arc::clone(existing);
+            }
+            let arc = Arc::new(shape.clone());
+            if cache.len() < MAX_SHAPE_CACHE_ENTRIES {
+                cache.insert(*digest, Arc::clone(&arc));
+            }
+            arc
+        }
         Err(_) => Arc::new(shape.clone()),
     }
 }
@@ -492,7 +553,8 @@ fn cell_alloc_shared(kind: CellKind, shared: &Arc<S>, digest: &[u8; 16], value: 
     // can safely acquire the table lock without re-entrancy.
     let cloned = value.clone();
     let shared = Arc::clone(shared);
-    let mut table = owned_cells().lock().map_err(|_| "owned cell table poisoned".to_string())?;
+    let shard = thread_cell_shard();
+    let mut table = owned_cells(shard).lock().map_err(|_| "owned cell table poisoned".to_string())?;
     let (index, generation) = if let Some(index) = table.free.pop() {
         let generation = table.slots[index].generation;
         (index, generation)
@@ -501,7 +563,7 @@ fn cell_alloc_shared(kind: CellKind, shared: &Arc<S>, digest: &[u8; 16], value: 
         table.slots.push(CellSlot { generation: 1, cell: None });
         (index, 1)
     };
-    let handle = encode_handle(index, generation)?;
+    let handle = encode_handle(shard, index, generation)?;
     table.slots[index].cell = Some(Arc::new(OwnedCell {
         kind,
         shape: shared,
@@ -524,9 +586,9 @@ fn cell_alloc_shared(kind: CellKind, shared: &Arc<S>, digest: &[u8; 16], value: 
     Ok(handle)
 }
 fn cell_read(handle: u64, expected: CellKind) -> Result<(Arc<S>, [u8; 16], V), String> {
-    let (index, generation) = decode_handle(handle)?;
+    let (shard, index, generation) = decode_handle(handle)?;
     let cell = {
-        let table = owned_cells().lock().map_err(|_| "owned cell table poisoned".to_string())?;
+        let table = owned_cells(shard).lock().map_err(|_| "owned cell table poisoned".to_string())?;
         let slot = table.slots.get(index).ok_or_else(|| "owned handle is stale".to_string())?;
         if slot.generation != generation {
             return Err("owned handle is stale".into());
@@ -550,9 +612,9 @@ fn cell_checked(
     expected_digest: &[u8; 16],
     mismatch_message: &str,
 ) -> Result<Arc<OwnedCell>, String> {
-    let (index, generation) = decode_handle(handle)?;
+    let (shard, index, generation) = decode_handle(handle)?;
     let cell = {
-        let table = owned_cells().lock().map_err(|_| "owned cell table poisoned".to_string())?;
+        let table = owned_cells(shard).lock().map_err(|_| "owned cell table poisoned".to_string())?;
         let slot = table.slots.get(index)
             .ok_or_else(|| "owned handle out of range".to_string())?;
         if slot.generation != generation {
@@ -858,7 +920,7 @@ mod tests {
         let before = owned_stats();
         let h1 = OwnedHandle::from_raw_retained(owned_alloc(&S::U64, &[11u8; 16], &V::U64(101)).unwrap());
         let raw1 = h1.raw();
-        let (idx1, gen1) = decode_handle(raw1).unwrap();
+        let (_shard1, idx1, gen1) = decode_handle(raw1).unwrap();
         assert_eq!(owned_cell(raw1).unwrap().2, V::U64(101));
 
         let h1_copy = h1.clone();
@@ -870,7 +932,7 @@ mod tests {
 
         let h2 = OwnedHandle::from_raw_retained(owned_alloc(&S::U64, &[11u8; 16], &V::U64(202)).unwrap());
         let raw2 = h2.raw();
-        let (idx2, gen2) = decode_handle(raw2).unwrap();
+        let (_shard2, idx2, gen2) = decode_handle(raw2).unwrap();
         assert_eq!(idx2, idx1, "freed slot must be reused");
         assert_ne!(gen2, gen1, "reused slot must bump generation to prevent ABA");
         assert_ne!(raw2, raw1);
@@ -1121,5 +1183,57 @@ mod tests {
             fields: vec![("__ucell_heap_bytes".into(), S::U64)],
         };
         assert!(Prepared::new(&name(&carrier, false).unwrap()).unwrap().wire.is_some());
+    }
+}
+
+#[cfg(test)]
+mod rc_safety_tests {
+    use super::*;
+
+    #[test]
+    fn generation_retires_instead_of_wrapping_at_max() {
+        assert_eq!(next_generation(0), None);
+        assert_eq!(next_generation(1), Some(2));
+        assert_eq!(next_generation(MAX_GENERATION - 1), Some(MAX_GENERATION));
+        assert_eq!(next_generation(MAX_GENERATION), None);
+    }
+
+    #[test]
+    fn release_and_retain_reject_stale_and_forged_handles_without_underflow() {
+        let digest = [0xAB; 16];
+        let raw = owned_alloc(&S::U64, &digest, &V::U64(42)).expect("alloc");
+        assert!(owned_retain_raw(raw));
+        owned_release_raw(raw);
+        owned_release_raw(raw);
+        // Stale double-release and retain must be rejected cleanly
+        assert!(!owned_retain_raw(raw));
+        owned_release_raw(raw);
+        assert!(!owned_retain_raw(0));
+        owned_release_raw(0);
+    }
+
+    #[test]
+    fn sharded_cell_table_handles_concurrent_alloc_retain_drop() {
+        let before = owned_stats().live;
+        let threads: Vec<_> = (0..4)
+            .map(|tid| {
+                std::thread::spawn(move || {
+                    let digest = [tid as u8; 16];
+                    for i in 0..2500u64 {
+                        let raw = owned_alloc(&S::U64, &digest, &V::U64(i)).expect("alloc");
+                        let h1 = OwnedHandle::from_raw_retained(raw);
+                        let h2 = h1.clone();
+                        let (_, _, val) = owned_cell(h2.raw()).expect("read");
+                        assert_eq!(val, V::U64(i));
+                        drop(h1);
+                        drop(h2);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().expect("thread join");
+        }
+        assert_eq!(owned_stats().live, before);
     }
 }

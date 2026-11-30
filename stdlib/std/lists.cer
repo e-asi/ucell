@@ -109,6 +109,7 @@ seq(from: i64, to: i64): Vec<i64> ->
     cur: i64 = from,
     while cur <= to {
         vec:push(out, cur);
+        if cur == to -> break; end;
         cur += 1;
     },
     out.
@@ -119,13 +120,17 @@ seq_step(from: i64, to: i64, incr: i64): Vec<i64> ->
     if incr == 0 -> return out; end,
     cur: i64 = from,
     if incr > 0 ->
+        max_bound: i64 = 9223372036854775807 - incr,
         while cur <= to {
             vec:push(out, cur);
+            if cur > max_bound -> break; end;
             cur += incr;
         }
     ; _ ->
+        min_bound: i64 = -9223372036854775808 - incr,
         while cur >= to {
             vec:push(out, cur);
+            if cur < min_bound -> break; end;
             cur += incr;
         }
      end,

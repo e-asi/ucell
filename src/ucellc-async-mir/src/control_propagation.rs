@@ -160,6 +160,44 @@ impl Expansion<'_>{
      continue;
     }
    }
+   if let Statement::Expr(Expr::Comprehension{output:comp_out,qualifiers})=&statement{
+    if matches!(&source[index],Statement::Expr(expr) if work(expr))
+     && ast::comprehension::can_discard_comprehension(comp_out){
+     let variable=|name:&str|Expr::Variable(name.into());
+     let call=|name:&str,arguments:Vec<Expr>|Expr::Call{callee:Box::new(variable(name)),arguments};
+     let mut body=match comp_out{
+      ast::ComprehensionOutput::List(value)=>vec![Statement::Expr(value.as_ref().clone())],
+      ast::ComprehensionOutput::Map{key,value}=>vec![
+       Statement::Expr(key.as_ref().clone()),
+       Statement::Expr(value.as_ref().clone()),
+      ],
+      ast::ComprehensionOutput::Binary(_)=>unreachable!(),
+     };
+     for qualifier in qualifiers.iter().rev(){body=match qualifier{
+      ast::Qualifier::Filter(condition)=>vec![Statement::If{condition:condition.clone(),then_body:body,else_body:vec![]}],
+      ast::Qualifier::Generate{name,iterable}=>vec![Statement::For{name:name.clone(),iterable:iterable.clone(),body}],
+      ast::Qualifier::BinaryGenerate{name,iterable}=>{
+       let snapshot=self.name()?;let cursor=self.name()?;
+       let mut inner=vec![];if name!="_"{inner.push(Statement::Let{name:name.clone(),ty:Some(plain("u64")),value:Expr::Index{base:Box::new(variable(&snapshot)),index:Box::new(variable(&cursor))}});}
+       inner.push(Statement::Expr(Expr::Binary{operator:"+=".into(),left:Box::new(variable(&cursor)),right:Box::new(Expr::Integer(1))}));inner.extend(body);
+       vec![Statement::Block(vec![Statement::Let{name:snapshot.clone(),ty:Some(plain("Binary")),value:call("clone",vec![iterable.clone()])},
+        Statement::Let{name:cursor.clone(),ty:Some(plain("u64")),value:Expr::Integer(0)},
+        Statement::While{condition:Expr::Binary{operator:"<".into(),left:Box::new(variable(&cursor)),right:Box::new(call("len",vec![variable(&snapshot)]))},body:inner}])]
+      },
+      ast::Qualifier::MapGenerate{key,value,iterable}=>{
+       let snapshot=self.name()?;let projection=self.name()?;let binding=if key=="_"{self.name()?}else{key.clone()};let payload=if value=="_"{self.name()?}else{value.clone()};
+       let keys=Expr::Comprehension{output:ast::ComprehensionOutput::List(Box::new(variable(&projection))),qualifiers:vec![ast::Qualifier::MapGenerate{key:projection,value:"_".into(),iterable:variable(&snapshot)}]};
+       let lookup=call("map_get",vec![variable(&snapshot),variable(&binding)]);
+       vec![Statement::Block(vec![Statement::Let{name:snapshot.clone(),ty:None,value:call("clone",vec![iterable.clone()])},Statement::For{name:binding,iterable:keys,body:vec![Statement::Match{scrutinee:lookup,arms:vec![ast::MatchArm{pattern:ast::Pattern::Variant{name:"Some".into(),binding:Some(payload)},body},ast::MatchArm{pattern:ast::Pattern::Variant{name:"None".into(),binding:None},body:vec![]}]}]}])]
+      },
+     };}
+     let old=self.hints.locals.clone();
+     let expanded=self.body(&body)?;
+     self.hints.locals=old;
+     output.extend(expanded);
+     continue;
+    }
+   }
    match &mut statement{
     Statement::Let{ty,value,name}=>{let hint=ty.clone().or_else(||self.hints.ty(value,None));let(a,v)=self.expression(value,hint.as_ref())?;actions=a;*value=v;if let Some(hint)=hint{self.hints.locals.insert(name.clone(),hint);}},
     Statement::Expr(value)|Statement::Return(Some(value))=>{let returning=matches!(source[index],Statement::Return(_));let changed=work(value);let expected=if returning{self.hints.result.clone()}else{None};let(a,v)=self.expression(value,expected.as_ref())?;actions=a;*value=v;

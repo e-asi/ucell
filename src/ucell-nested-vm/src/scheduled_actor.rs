@@ -71,12 +71,12 @@ pub(crate) struct Owner{
  state:Mutex<ServiceState>,scheduler:SchedulerHandle,waits:Arc<WaitRegistry>,
  timer:Mutex<Option<TimerDriver>>,config:Config,defaults:Arc<Options>,
  io:Mutex<Option<crate::std_io::Driver>>,
- local:Mutex<Option<crate::local_actor::Driver>>,domain:u64,lifecycle_reports:AtomicUsize,gate:Arc<release::Gate>,
+ local:Mutex<Option<crate::local_actor::Driver>>,domain:u64,lifecycle_reports:AtomicUsize,closed_atomic:AtomicBool,gate:Arc<release::Gate>,
 }
 impl Owner{
  fn close(&self){
   let (actors,starts)={
-   let mut state=lock(&self.state);if state.closed{return;}state.closed=true;let starts=state.life.take_start_calls();state.life.clear();
+   let mut state=lock(&self.state);if state.closed{return;}state.closed=true;self.closed_atomic.store(true,Ordering::Release);let starts=state.life.take_start_calls();state.life.clear();
    state.scoped.clear();(std::mem::take(&mut state.actors),starts)
   };
   self.directory.clear();
@@ -107,7 +107,7 @@ impl Owner{
  }
  pub(crate) fn shutdown_requested(&self)->bool{self.config.process.requested()}
  pub(crate) fn io_handle(&self)->Option<crate::std_io::Handle>{lock(&self.io).as_ref().map(|driver|driver.handle())}
- pub(crate) fn actor_live(&self,id:u64)->bool{lock(&self.state).actors.get(&id).is_some_and(|actor|!actor.is_closed())}
+ pub(crate) fn actor_live(&self,id:u64)->bool{!self.closed_atomic.load(Ordering::Acquire)&&self.directory.get(id).is_some_and(|actor|!actor.is_closed())}
  pub(crate) fn spawn_scoped(&self,parent:u64,scope:Weak<AtomicBool>,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize)->Result<Arc<ScheduledActor>,Error>{
   if !scope.upgrade().is_some_and(|flag|flag.load(Ordering::Acquire)){return Err(Error::Closed);}
   let actor=self.spawn_managed(plan,image,capacity,false,true)?;
@@ -201,12 +201,12 @@ impl Owner{
   let (actors,lifecycle)={let state=lock(&self.state);(state.actors.values().cloned().collect::<Vec<_>>(),state.life.pending())};actors.iter().map(|actor|actor.pending()+usize::from(actor.is_closed())).sum::<usize>()+lifecycle+self.lifecycle_reports.load(Ordering::Acquire)
  }
  pub(crate) fn validate_actor(&self,id:u64,actor_type:u128)->Result<(),Fault>{
-  let state=lock(&self.state);if state.closed{return Err(Fault::Cancelled);}
-  if state.actors.get(&id).is_some_and(|actor|actor.actor_type==actor_type&&!actor.is_closed()){Ok(())}else{Err(invalid("stale ActorRef or Actor type mismatch"))}
+  if self.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
+  if self.directory.get(id).is_some_and(|actor|actor.actor_type==actor_type&&!actor.is_closed()){Ok(())}else{Err(invalid("stale ActorRef or Actor type mismatch"))}
  }
  pub(crate) fn stop_actor(&self,id:u64,actor_type:u128,caller:u64,context:Options)->Result<(),Fault>{
-  let state=lock(&self.state);if state.closed{return Err(Fault::Cancelled);}
-  let actor=state.actors.get(&id).filter(|actor|actor.actor_type==actor_type&&!actor.is_closed()).cloned().ok_or_else(||invalid("stale ActorRef or Actor type mismatch"))?;
+  if self.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
+  let actor=self.directory.get(id).filter(|actor|actor.actor_type==actor_type&&!actor.is_closed()).ok_or_else(||invalid("stale ActorRef or Actor type mismatch"))?;
   if id==caller{actor.stop_after_turn();return Ok(());}
   actor.stop_with_context(ExitReason::Stopped,Some(context));Ok(())
  }
@@ -278,7 +278,7 @@ impl Service{
   let waiters=Arc::clone(&concurrent);
   let timer=TimerDriver::start_with_poll(&waits,config.tick,256,move||{process.poll();waiters.poll();}).map_err(|error|Error::Clock(error.to_string()))?;
   let owner=Arc::new_cyclic(|this|Owner{concurrent,events:Arc::new(Default::default()),directory:ActorDirectory::default(),exits:Arc::new(Mutex::new(Vec::new())),this:this.clone(),state:Mutex::new(ServiceState{closed:false,actors:BTreeMap::new(),life:Default::default(),scoped:BTreeMap::new()}),
-   scheduler,waits,timer:Mutex::new(Some(timer)),defaults:Arc::new(config.frame.clone()),config,io:Mutex::new(io),local:Mutex::new(None),domain,lifecycle_reports:AtomicUsize::new(0),gate:Arc::new(release::Gate::default())});
+   scheduler,waits,timer:Mutex::new(Some(timer)),defaults:Arc::new(config.frame.clone()),config,io:Mutex::new(io),local:Mutex::new(None),domain,lifecycle_reports:AtomicUsize::new(0),closed_atomic:AtomicBool::new(false),gate:Arc::new(release::Gate::default())});
   let weak=Arc::downgrade(&owner);
   vm.register_shutdown_hook(move||{if let Some(owner)=weak.upgrade(){owner.close();}}).map_err(Error::Runtime)?;
   Ok(Self{owner})
@@ -289,13 +289,11 @@ impl Service{
  }
  pub fn remove(&self,id:u64)->bool{
   let Ok(_gate)=self.owner.gate.admit(false)else{return false};
-  let actor=lock(&self.owner.state).actors.get(&id).cloned();
-  if let Some(actor)=actor{actor.stop_with_reason(ExitReason::Shutdown);true}else{false}
+  if let Some(actor)=self.owner.directory.get(id){actor.stop_with_reason(ExitReason::Shutdown);true}else{false}
  }
  pub fn stop(&self,id:u64)->bool{
   let Ok(_gate)=self.owner.gate.admit(false)else{return false};
-  let actor=lock(&self.owner.state).actors.get(&id).cloned();
-  if let Some(actor)=actor{actor.stop_with_reason(ExitReason::Stopped);true}else{false}
+  if let Some(actor)=self.owner.directory.get(id){actor.stop_with_reason(ExitReason::Stopped);true}else{false}
  }
  pub fn lifecycle_stats(&self)->LifecycleStats{self.owner.lifecycle_stats()}
  /// Copy the bounded Actor registry, then try individual frames without
@@ -357,10 +355,19 @@ impl Service{
  }
  pub fn shutdown(&self){self.owner.close();}
 }
+const MAX_DIRECT_REFS:usize=4096;
+const DIRECT_REF_REPLY_BUDGET:usize=8*1024*1024;
+fn direct_reply_bytes(res:&Result<Option<Value>,Fault>)->usize{
+ match res{
+  Ok(Some(v))=>crate::eval::logical_value_bytes(v).unwrap_or(DIRECT_REF_REPLY_BUDGET.saturating_add(1)),
+  _=>0,
+ }
+}
 struct DirectRefEntry{
  actor_type:u128,
  handler:u32,
  result:Option<(Result<Option<Value>,Fault>,Instant)>,
+ reply_bytes:usize,
  waiting:bool,
  cancel:Arc<AtomicBool>,
  target:Weak<ScheduledActor>,
@@ -378,6 +385,56 @@ impl DirectRefEntry{
 #[derive(Default)]
 struct DirectRefBox{
  entries:HashMap<ucell_mailbox::Reference,DirectRefEntry>,
+ reply_bytes:usize,
+}
+impl DirectRefBox{
+ fn can_admit(&self,extra_count:usize,extra_bytes:usize)->Result<(),Fault>{
+  if self.entries.len().saturating_add(extra_count)>=MAX_DIRECT_REFS{
+   return Err(invalid("Ref reply mailbox is full"));
+  }
+  if self.reply_bytes.saturating_add(extra_bytes)>DIRECT_REF_REPLY_BUDGET{
+   return Err(Fault::MemoryExceeded);
+  }
+  Ok(())
+ }
+ fn store_reply(&mut self,reference:&ucell_mailbox::Reference,res:Result<Option<Value>,Fault>,arrived:Instant)->bool{
+  let Some(entry)=self.entries.get_mut(reference) else{return false;};
+  let bytes=direct_reply_bytes(&res);
+  let base=self.reply_bytes.saturating_sub(entry.reply_bytes);
+  if base.saturating_add(bytes)>DIRECT_REF_REPLY_BUDGET{
+   self.reply_bytes=base;
+   entry.reply_bytes=0;
+   entry.result=Some((Err(Fault::MemoryExceeded),arrived));
+  }else{
+   self.reply_bytes=base.saturating_add(bytes);
+   entry.reply_bytes=bytes;
+   entry.result=Some((res,arrived));
+  }
+  entry.waiting
+ }
+ fn insert_completed(&mut self,old:CompletedDirectRef){
+  let (result,reply_bytes)=if self.reply_bytes.saturating_add(old.reply_bytes)>DIRECT_REF_REPLY_BUDGET{
+   (Err(Fault::MemoryExceeded),0)
+  }else{
+   self.reply_bytes=self.reply_bytes.saturating_add(old.reply_bytes);
+   (old.result,old.reply_bytes)
+  };
+  let prev=self.entries.insert(old.reference,DirectRefEntry{
+   actor_type:old.actor_type,handler:old.handler,
+   result:Some((result,old.arrived)),reply_bytes,waiting:false,
+   cancel:Arc::new(AtomicBool::new(false)),target:Weak::new(),
+  });
+  if let Some(prev)=prev{self.reply_bytes=self.reply_bytes.saturating_sub(prev.reply_bytes);}
+ }
+ fn remove_entry(&mut self,reference:&ucell_mailbox::Reference)->Option<DirectRefEntry>{
+  let entry=self.entries.remove(reference)?;
+  self.reply_bytes=self.reply_bytes.saturating_sub(entry.reply_bytes);
+  Some(entry)
+ }
+ fn drain_all(&mut self)->Vec<DirectRefEntry>{
+  self.reply_bytes=0;
+  self.entries.drain().map(|(_,entry)|entry).collect()
+ }
 }
 struct DirectReceiveWait{
  reference:ucell_mailbox::Reference,
@@ -418,6 +475,7 @@ struct CompletedDirectRef{
  actor_type:u128,
  handler:u32,
  result:Result<Option<Value>,Fault>,
+ reply_bytes:usize,
  arrived:Instant,
 }
 enum LocalRequestResult{
@@ -449,7 +507,17 @@ impl LocalRequestPayload<'_>{
   }
  }
 }
-struct Slot{ticket:WaitTicket,await_ticket:AwaitTicket,source:WaitSource,result:Option<ValueShape>,image:Arc<CodeImage>}
+struct Slot{ticket:WaitTicket,await_ticket:AwaitTicket,source:WaitSource,business_io:bool,result:Option<ValueShape>,image:Arc<CodeImage>}
+#[inline]
+fn is_parkable_wait(source:WaitSource,business_io:bool)->bool{
+ !matches!(source,WaitSource::Io(_))&&!business_io
+}
+impl Slot{
+ #[inline]
+ pub(super) fn is_parkable_control_wait(&self)->bool{
+  is_parkable_wait(self.source,self.business_io)
+ }
+}
 struct State{core:Actor,owns_resources:bool,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,closed:bool,stopping:bool,exit:Option<ExitReason>,ready:bool,exit_context:Option<Box<Options>>}
 pub struct ScheduledActor{
  concurrent:Arc<crate::concurrent::Registry>,
@@ -618,25 +686,23 @@ impl ScheduledActor{
   self.admit_unguarded(handler,arguments,&mut options,false,0)
  }
  fn admit_local_unguarded(&self,handler:u32,arguments:Vec<Value>,options:&mut Options)->Result<LocalCall,Rejected>{
-  let mut state=lock(&self.state);
+  let mut state=self.lock_and_fold_directs();
   if state.closed||state.stopping||options.cancel.is_some(){
    return Err(Rejected{fault:if state.closed||state.stopping{Fault::Cancelled}else{invalid("use the scheduled call cancellation handle")},arguments});
   }
   if !state.ready{return Err(Rejected{fault:invalid("Actor initialization has not completed"),arguments});}
-  self.fold_directs_for_ordering(&mut state);
   let cancel=Arc::new(AtomicBool::new(false));options.cancel=Some(Arc::clone(&cancel));
   let invocation=state.core.try_call_local(handler,arguments,options.clone())?;
   if state.wait.is_none(){self.schedule(&mut state);}
   Ok(LocalCall{invocation,cancel,actor:self.this.clone(),scope:None,control:options.shared.as_ref().is_some_and(|budget|budget.is_control())})
  }
  fn admit_unguarded(&self,handler:u32,arguments:Vec<Value>,options:&mut Options,startup:bool,inline:u32)->Result<Call,Rejected>{
-  let mut state=lock(&self.state);
+  let mut state=self.lock_and_fold_directs();
   if state.closed||state.stopping||options.cancel.is_some(){
    return Err(Rejected{fault:if state.closed||state.stopping{Fault::Cancelled}else{invalid("use the scheduled call cancellation handle")},arguments});
   }
   if !startup&&!state.ready{return Err(Rejected{fault:invalid("Actor initialization has not completed"),arguments});}
   if startup&&(state.ready||state.core.pending()!=0){return Err(Rejected{fault:invalid("startup admission requires a gated idle Actor"),arguments});}
-  self.fold_directs_for_ordering(&mut state);
   let run_inline=inline>0&&!state.scheduled&&state.wait.is_none()&&state.core.pending()==0;
   let cancel=Arc::new(AtomicBool::new(false));options.cancel=Some(Arc::clone(&cancel));
   let invocation=state.core.try_call_reported(handler,arguments,options.clone())?;
@@ -730,7 +796,10 @@ impl ScheduledActor{
   // inbox destructor retires that remaining prefix when its last owner drops.
   while let Some(message)=unsafe{self.direct_inbox.pop_ready()}{drop(message);}
   state.last_direct_ref=None;
-  if let Some(refs)=self.direct_refs.get(){lock(refs).entries.clear();}
+  if let Some(refs)=self.direct_refs.get(){
+   let drained=lock(refs).drain_all();
+   for entry in drained{entry.cancel();}
+  }
   state.core.flush_hot_state();
   state.closed=true;state.scheduled=false;self.scheduled_atomic.store(false,Ordering::Release);self.retire_wait(state);state.core.shutdown();
   if std::mem::take(&mut state.owns_resources){self.concurrent.retire(self.id);}
@@ -806,9 +875,8 @@ impl ScheduledActor{
  pub fn shutdown(&self){self.close_locked(&mut lock(&self.state));}
  pub fn replace_shell_entry(&self,plan:Arc<Plan>,image:Arc<CodeImage>)->Result<(),Fault>{
   let _gate=self.gate.admit(false)?;
-  let mut state=lock(&self.state);
+  let mut state=self.lock_and_fold_directs();
   if state.closed||state.stopping||!state.ready||state.wait.is_some(){return Err(Fault::Cancelled);}
-  self.fold_directs_for_ordering(&mut state);
   state.core.replace_shell_entry(plan,image)
  }
  fn cancel(&self,flag:&Arc<AtomicBool>){
@@ -889,27 +957,26 @@ impl ScheduledActor{
        let Some(target)=owner.directory.get(*slot).filter(|actor|actor.actor_type==target_type) else{
         return Err(invalid("stale ActorRef or Actor type mismatch"));
        };
-       let existing_refs=self.direct_refs.get().map_or(0,|r|lock(r).entries.len())+usize::from(state.last_direct_ref.is_some());
-       if existing_refs>=4096{return Err(invalid("Ref reply mailbox is full"));}
+       let last_count=usize::from(state.last_direct_ref.is_some());
+       let last_bytes=state.last_direct_ref.as_ref().map_or(0,|r|r.reply_bytes);
+       if let Some(r)=self.direct_refs.get(){
+        lock(r).can_admit(last_count,last_bytes)?;
+       }else if last_bytes>DIRECT_REF_REPLY_BUDGET{
+        return Err(Fault::MemoryExceeded);
+       }
        let reference=ucell_mailbox::Reference::fresh().map_err(|e|invalid(format!("request Ref: {e:?}")))?;
        let mut inserted_ref=false;
        let outcome=target.try_admit_or_run_local_request(handler,LocalRequestPayload::Effect(&mut request.arguments),&cur_opts,||{
         let refs=self.direct_refs_box();
         let cancel=Arc::new(AtomicBool::new(false));
-        lock(&refs).entries.insert(reference,DirectRefEntry{actor_type:target_type,handler,result:None,waiting:false,cancel:Arc::clone(&cancel),target:Arc::downgrade(&target)});
+        lock(&refs).entries.insert(reference,DirectRefEntry{actor_type:target_type,handler,result:None,reply_bytes:0,waiting:false,cancel:Arc::clone(&cancel),target:Arc::downgrade(&target)});
         inserted_ref=true;
         let mut call_opts=cur_opts.clone();
         call_opts.cancel=Some(cancel);
         let caller_weak=self.this.clone();
         let refs_cb=Arc::clone(&refs);
         let cb:Box<dyn FnOnce(Result<Option<Value>,Fault>)+Send>=Box::new(move |res|{
-         let wake={
-          let mut guard=lock(&refs_cb);
-          if let Some(entry)=guard.entries.get_mut(&reference){
-           entry.result=Some((res,Instant::now()));
-           entry.waiting
-          }else{false}
-         };
+         let wake=lock(&refs_cb).store_reply(&reference,res,Instant::now());
          if wake{
           if let Some(caller)=caller_weak.upgrade(){caller.schedule_atomic();}
          }
@@ -921,16 +988,22 @@ impl ScheduledActor{
          // Eager in-worker completion: store in inline 1-slot cache (spilling
          // any previous unconsumed slot to `direct_refs`) so the immediately
          // following `receive` hits with zero Mutex/HashMap/Timer overhead.
-         if let Some(old)=state.last_direct_ref.take(){
+         let box_bytes=if let Some(old)=state.last_direct_ref.take(){
           let refs=self.direct_refs_box();
-          lock(&refs).entries.insert(old.reference,DirectRefEntry{
-           actor_type:old.actor_type,handler:old.handler,
-           result:Some((old.result,old.arrived)),waiting:false,
-           cancel:Arc::new(AtomicBool::new(false)),target:Weak::new(),
-          });
-         }
+          let mut guard=lock(&refs);
+          guard.insert_completed(*old);
+          guard.reply_bytes
+         }else{
+          self.direct_refs.get().map_or(0,|r|lock(r).reply_bytes)
+         };
+         let bytes=direct_reply_bytes(&res);
+         let (result,reply_bytes)=if box_bytes.saturating_add(bytes)>DIRECT_REF_REPLY_BUDGET{
+          (Err(Fault::MemoryExceeded),0)
+         }else{
+          (res,bytes)
+         };
          state.last_direct_ref=Some(Box::new(CompletedDirectRef{
-          reference,actor_type:target_type,handler,result:res,arrived:Instant::now(),
+          reference,actor_type:target_type,handler,result,reply_bytes,arrived:Instant::now(),
          }));
          let ref_val=Value::Record(reference.parts().into_iter().map(Value::U64).collect());
          return state.core.resume(request.ticket,Some(ref_val)).map_err(|e|crate::async_actor::fault(&e));
@@ -940,10 +1013,10 @@ impl ScheduledActor{
          return state.core.resume(request.ticket,Some(ref_val)).map_err(|e|crate::async_actor::fault(&e));
         }
         Ok(LocalRequestResult::BusyFallback)=>{
-         if inserted_ref{if let Some(refs)=self.direct_refs.get(){lock(refs).entries.remove(&reference);}}
+         if inserted_ref{if let Some(refs)=self.direct_refs.get(){lock(refs).remove_entry(&reference);}}
         }
         Err(fault)=>{
-         if inserted_ref{if let Some(refs)=self.direct_refs.get(){lock(refs).entries.remove(&reference);}}
+         if inserted_ref{if let Some(refs)=self.direct_refs.get(){lock(refs).remove_entry(&reference);}}
          return Err(fault);
         }
        }
@@ -982,7 +1055,7 @@ impl ScheduledActor{
           drop(guard);
           return Err(invalid("receive reply schema differs; message retained at its original position"));
          }
-         guard.entries.remove(&selected);
+         guard.remove_entry(&selected);
          drop(guard);
          let reply=format_direct_receive_reply(res,unwrap)?;
          return state.core.resume(request.ticket,reply).map_err(|e|crate::async_actor::fault(&e));
@@ -1013,7 +1086,7 @@ impl ScheduledActor{
       }
       if let Some(refs)=self.direct_refs.get(){
        // Release the caller's Ref lock before notifying the target.
-       let entry=lock(refs).entries.remove(&selected);
+       let entry=lock(refs).remove_entry(&selected);
        if let Some(entry)=entry{
         entry.cancel();
         return state.core.resume(request.ticket,Some(Value::Bool(true))).map_err(|e|crate::async_actor::fault(&e));
@@ -1025,22 +1098,22 @@ impl ScheduledActor{
   }
   let id=fresh()?;let now=Instant::now();let image=state.core.code_image();
   let runnable:Arc<dyn Runnable>=Arc::new(WakeActor{actor:self.this.clone(),ticket:request.ticket});
-  let (ticket,source)=if request.callee==ucellc_async_mir::builtins::SLEEP_MS{
+  let (ticket,source,business_io)=if request.callee==ucellc_async_mir::builtins::SLEEP_MS{
    let [Value::U64(milliseconds)]=request.arguments.as_slice() else{return Err(invalid("sleep_ms expects u64"));};
    if request.result_shape.is_some()||*milliseconds>86_400_000{return Err(invalid("sleep_ms requires a void return and duration <= 24h"));}
    let at=now.checked_add(Duration::from_millis(*milliseconds)).ok_or_else(||invalid("timer overflow"))?;
    let ticket=self.waits.register_timer(id,Arc::clone(&image),runnable,at,state.core.current_deadline());
-   (ticket,WaitSource::Timer(id))
+   (ticket,WaitSource::Timer(id),false)
   }else{
    let timeout=now.checked_add(self.timeout).ok_or_else(||invalid("await timeout overflow"))?;
    let receive=local_actor&&(request.callee.rsplit_once("_receive_").is_some_and(|(_,id)|id.parse::<u32>().is_ok())||request.callee.ends_with("_wait_any_0")||request.callee.ends_with("_wait_any_or_shutdown_0"));
    let service_accept=request.callee==ucellc_async_mir::builtins::TCP_ACCEPT_SHUTDOWN&&state.core.current_options().and_then(|options|options.shared).is_some_and(|budget|budget.is_control());
    let deadline=if mutex_wait||receive||service_accept||request.callee==ucellc_async_mir::builtins::WAIT_SHUTDOWN||ucellc_async_mir::builtins::timeout_base(&request.callee).is_some(){state.core.current_deadline()}else{Some(state.core.current_deadline().map_or(timeout,|at|at.min(timeout)))};
    let source=WaitSource::Rpc((0x5543454c41574149u128<<64)|u128::from(id));
-   (self.waits.register(source,Arc::clone(&image),runnable,deadline),source)
+   (self.waits.register(source,Arc::clone(&image),runnable,deadline),source,standard_io&&!service_accept)
   };
   let ticket=ticket.map_err(|error|invalid(format!("await registry: {error:?}")))?;
-  state.wait=Some(Box::new(Slot{ticket,await_ticket:request.ticket,source,result:request.result_shape.clone(),image}));
+  state.wait=Some(Box::new(Slot{ticket,await_ticket:request.ticket,source,business_io,result:request.result_shape.clone(),image}));
   if matches!(source,WaitSource::Rpc(_)){state.effect=Some(Box::new(request));}
   if mutex_wait{
    let result=self.claim_effect(state).ok_or(Fault::Cancelled).and_then(|effect|self.concurrent.wait_mutex(effect));
@@ -1079,7 +1152,7 @@ impl ScheduledActor{
        entry.waiting=false;
        Some(Err(invalid("receive reply schema differs; message retained at its original position")))
       }else{
-       guard.entries.remove(&wait.reference);
+       guard.remove_entry(&wait.reference);
        Some(format_direct_receive_reply(res,wait.unwrap))
       }
      }else if matches!(timer_event,Some(WaitEvent::Deadline))||turn_expired{
@@ -1155,16 +1228,14 @@ impl ScheduledActor{
  }
 }
 struct InlineSendCache{
- callee_ptr:usize,
- callee_len:usize,
+ callee:String,
  target_type:u128,
  handler:u32,
  slot:u64,
  target:Option<Arc<ScheduledActor>>,
 }
 struct InlineRecvCache{
- callee_ptr:usize,
- callee_len:usize,
+ callee:String,
  target_type:u128,
  handler:u32,
  unwrap:bool,
@@ -1189,9 +1260,9 @@ impl<'a> InlineSendCtx<'a>{
    local:actor.local.as_ref(),
    uses_wait_any,
    last_direct_ref:std::cell::RefCell::new(last_direct_ref.map(|value| *value)),
-   cache:std::cell::RefCell::new(InlineSendCache{callee_ptr:0,callee_len:0,target_type:0,handler:0,slot:u64::MAX,target:None}),
-   req_cache:std::cell::RefCell::new(InlineSendCache{callee_ptr:0,callee_len:0,target_type:0,handler:0,slot:u64::MAX,target:None}),
-   recv_cache:std::cell::RefCell::new(InlineRecvCache{callee_ptr:0,callee_len:0,target_type:0,handler:0,unwrap:false}),
+   cache:std::cell::RefCell::new(InlineSendCache{callee:String::new(),target_type:0,handler:0,slot:u64::MAX,target:None}),
+   req_cache:std::cell::RefCell::new(InlineSendCache{callee:String::new(),target_type:0,handler:0,slot:u64::MAX,target:None}),
+   recv_cache:std::cell::RefCell::new(InlineRecvCache{callee:String::new(),target_type:0,handler:0,unwrap:false}),
   }
  }
  fn take_last_ref(&self)->Option<Box<CompletedDirectRef>>{self.last_direct_ref.borrow_mut().take().map(Box::new)}
@@ -1209,21 +1280,19 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
    copy.cancel=None;
    Some(copy)
   };
-  let ptr=callee.as_ptr() as usize;
-  let len=callee.len();
   let mut cache=self.cache.borrow_mut();
-  if cache.callee_ptr==ptr&&cache.callee_len==len&&cache.slot==slot{
+  if cache.target_type!=0&&cache.callee==callee&&cache.slot==slot{
    if let Some(target)=cache.target.as_ref(){
     if !target.closed_atomic.load(Ordering::Acquire){
      return target.try_send_direct(cache.handler,arguments,opts);
     }
    }
   }
-  let (target_type,handler)=if cache.callee_ptr==ptr&&cache.callee_len==len&&cache.target_type!=0{
+  let (target_type,handler)=if cache.target_type!=0&&cache.callee==callee{
    (cache.target_type,cache.handler)
   }else{
    let resolved=local.resolve_direct_send(callee).ok_or_else(||invalid("unknown direct send operation"))?;
-   cache.callee_ptr=ptr;cache.callee_len=len;cache.target_type=resolved.0;cache.handler=resolved.1;
+   cache.callee.clear();cache.callee.push_str(callee);cache.target_type=resolved.0;cache.handler=resolved.1;
    resolved
   };
   let Some(target)=owner.directory.get(slot).filter(|actor|actor.actor_type==target_type) else{
@@ -1246,11 +1315,9 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   let (domain,slot)=(*domain,*slot);
   if domain!=owner.domain(){return Err(invalid("ActorRef belongs to a different VM"));}
   if slot==self.actor.id{return Ok(InlineOpOutcome::Suspend);}
-  let ptr=callee.as_ptr() as usize;
-  let len=callee.len();
   let (target_type,handler,target)={
    let mut cache=self.req_cache.borrow_mut();
-   if cache.callee_ptr==ptr&&cache.callee_len==len&&cache.slot==slot{
+   if cache.target_type!=0&&cache.callee==callee&&cache.slot==slot{
     if let Some(target)=cache.target.as_ref(){
      if !target.closed_atomic.load(Ordering::Acquire){
       (cache.target_type,cache.handler,Arc::clone(target))
@@ -1269,11 +1336,11 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
      (cache.target_type,cache.handler,target)
     }
    }else{
-    let (tt,h)=if cache.callee_ptr==ptr&&cache.callee_len==len&&cache.target_type!=0{
+    let (tt,h)=if cache.target_type!=0&&cache.callee==callee{
      (cache.target_type,cache.handler)
     }else{
      let Some(resolved)=local.resolve_direct_request(callee) else{return Ok(InlineOpOutcome::Suspend);};
-     cache.callee_ptr=ptr;cache.callee_len=len;cache.target_type=resolved.0;cache.handler=resolved.1;
+     cache.callee.clear();cache.callee.push_str(callee);cache.target_type=resolved.0;cache.handler=resolved.1;
      resolved
     };
     let Some(target)=owner.directory.get(slot).filter(|a|a.actor_type==tt) else{
@@ -1284,27 +1351,28 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
     (tt,h,target)
    }
   };
-  let existing_refs=self.actor.direct_refs.get().map_or(0,|r|lock(r).entries.len())+usize::from(self.last_direct_ref.borrow().is_some());
-  if existing_refs>=4096{return Err(invalid("Ref reply mailbox is full"));}
+  let (last_count,last_bytes)={
+   let slot_ref=self.last_direct_ref.borrow();
+   (usize::from(slot_ref.is_some()),slot_ref.as_ref().map_or(0,|r|r.reply_bytes))
+  };
+  if let Some(r)=self.actor.direct_refs.get(){
+   lock(r).can_admit(last_count,last_bytes)?;
+  }else if last_bytes>DIRECT_REF_REPLY_BUDGET{
+   return Err(Fault::MemoryExceeded);
+  }
   let reference=ucell_mailbox::Reference::fresh().map_err(|e|invalid(format!("request Ref: {e:?}")))?;
   let mut inserted_ref=false;
   let outcome=target.try_admit_or_run_local_request(handler,LocalRequestPayload::Inline(args),options,||{
    let refs=self.actor.direct_refs_box();
    let cancel=Arc::new(AtomicBool::new(false));
-   lock(&refs).entries.insert(reference,DirectRefEntry{actor_type:target_type,handler,result:None,waiting:false,cancel:Arc::clone(&cancel),target:Arc::downgrade(&target)});
+   lock(&refs).entries.insert(reference,DirectRefEntry{actor_type:target_type,handler,result:None,reply_bytes:0,waiting:false,cancel:Arc::clone(&cancel),target:Arc::downgrade(&target)});
    inserted_ref=true;
    let mut call_opts=options.clone();
    call_opts.cancel=Some(cancel);
    let caller_weak=self.actor.this.clone();
    let refs_cb=Arc::clone(&refs);
    let cb:Box<dyn FnOnce(Result<Option<Value>,Fault>)+Send>=Box::new(move |res|{
-    let wake={
-     let mut guard=lock(&refs_cb);
-     if let Some(entry)=guard.entries.get_mut(&reference){
-      entry.result=Some((res,Instant::now()));
-      entry.waiting
-     }else{false}
-    };
+    let wake=lock(&refs_cb).store_reply(&reference,res,Instant::now());
     if wake{
      if let Some(caller)=caller_weak.upgrade(){caller.schedule_atomic();}
     }
@@ -1314,16 +1382,22 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   match outcome{
    Ok(LocalRequestResult::Completed(res))=>{
     let mut slot_ref=self.last_direct_ref.borrow_mut();
-    if let Some(old)=slot_ref.take(){
+    let box_bytes=if let Some(old)=slot_ref.take(){
      let refs=self.actor.direct_refs_box();
-     lock(&refs).entries.insert(old.reference,DirectRefEntry{
-      actor_type:old.actor_type,handler:old.handler,
-      result:Some((old.result,old.arrived)),waiting:false,
-      cancel:Arc::new(AtomicBool::new(false)),target:Weak::new(),
-     });
-    }
+     let mut guard=lock(&refs);
+     guard.insert_completed(old);
+     guard.reply_bytes
+    }else{
+     self.actor.direct_refs.get().map_or(0,|r|lock(r).reply_bytes)
+    };
+    let bytes=direct_reply_bytes(&res);
+    let (result,reply_bytes)=if box_bytes.saturating_add(bytes)>DIRECT_REF_REPLY_BUDGET{
+     (Err(Fault::MemoryExceeded),0)
+    }else{
+     (res,bytes)
+    };
     *slot_ref=Some(CompletedDirectRef{
-     reference,actor_type:target_type,handler,result:res,arrived:Instant::now(),
+     reference,actor_type:target_type,handler,result,reply_bytes,arrived:Instant::now(),
     });
     let ref_val=Value::Record(reference.parts().into_iter().map(Value::U64).collect());
     Ok(InlineOpOutcome::Done(Some(ref_val)))
@@ -1333,11 +1407,11 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
     Ok(InlineOpOutcome::Done(Some(ref_val)))
    }
    Ok(LocalRequestResult::BusyFallback)=>{
-    if inserted_ref{if let Some(refs)=self.actor.direct_refs.get(){lock(refs).entries.remove(&reference);}}
+    if inserted_ref{if let Some(refs)=self.actor.direct_refs.get(){lock(refs).remove_entry(&reference);}}
     Ok(InlineOpOutcome::Suspend)
    }
    Err(fault)=>{
-    if inserted_ref{if let Some(refs)=self.actor.direct_refs.get(){lock(refs).entries.remove(&reference);}}
+    if inserted_ref{if let Some(refs)=self.actor.direct_refs.get(){lock(refs).remove_entry(&reference);}}
     Err(fault)
    }
   }
@@ -1349,15 +1423,13 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   if owner.config.service.is_some()||self.uses_wait_any||options.shared.as_ref().is_some_and(|b|b.is_scoped_work()){
    return Ok(InlineOpOutcome::Suspend);
   }
-  let ptr=callee.as_ptr() as usize;
-  let len=callee.len();
   let (target_type,handler,unwrap)={
    let mut cache=self.recv_cache.borrow_mut();
-   if cache.callee_ptr==ptr&&cache.callee_len==len&&cache.target_type!=0{
+   if cache.target_type!=0&&cache.callee==callee{
     (cache.target_type,cache.handler,cache.unwrap)
    }else{
     let Some(resolved)=local.resolve_direct_receive(callee) else{return Ok(InlineOpOutcome::Suspend);};
-    cache.callee_ptr=ptr;cache.callee_len=len;cache.target_type=resolved.0;cache.handler=resolved.1;cache.unwrap=resolved.2;
+    cache.callee.clear();cache.callee.push_str(callee);cache.target_type=resolved.0;cache.handler=resolved.1;cache.unwrap=resolved.2;
     resolved
    }
   };
@@ -1396,7 +1468,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
       drop(guard);
       return Err(invalid("receive reply schema differs; message retained at its original position"));
      }
-     guard.entries.remove(&selected);
+     guard.remove_entry(&selected);
      drop(guard);
      return Ok(InlineOpOutcome::Done(format_direct_receive_reply(res,unwrap)?));
     }
@@ -1417,11 +1489,18 @@ impl ScheduledActor{
  /// inbox into the FIFO keeps per-sender order without giving up the wait-free
  /// direct path in the steady state. Called with `state` already locked, which
  /// also guarantees the Actor is not concurrently draining the inbox.
- fn fold_directs_for_ordering(&self,state:&mut State){
-  // Fixed head boundary: do not chase unrelated concurrent producers.
-  unsafe{self.direct_inbox.drain_snapshot(|msg|{
-   let _=state.core.admit_direct_send(msg.handler,msg.arguments,msg.options,msg.reservation);
-  });}
+ /// Acquire `self.state` and fold the direct inbox snapshot without ever
+ /// spinning or yielding while holding the execution mutex.
+ fn lock_and_fold_directs(&self)->std::sync::MutexGuard<'_,State>{
+  let mut spins=0u32;
+  loop{
+   let mut state=lock(&self.state);
+   if state.closed||state.stopping||self.fold_directs_if_ready(&mut state){
+    return state;
+   }
+   drop(state);
+   if spins<32{std::hint::spin_loop();spins+=1;}else{std::thread::yield_now();}
+  }
  }
  fn fold_directs_if_ready(&self,state:&mut State)->bool{
   unsafe{self.direct_inbox.try_drain_snapshot(|msg|{
@@ -1445,7 +1524,7 @@ impl ScheduledActor{
    if state.stopping&&state.core.pending()==0{self.close_locked(state);return (false,true);}
   }
   if !state.core.can_fast_direct(){self.drain_direct_inbox(state);}
-  if self.gate.pause.load(Ordering::Acquire)&&state.wait.is_some()&&state.core.parked_control(){
+  if self.gate.pause.load(Ordering::Acquire)&&state.wait.as_ref().is_some_and(|slot|slot.is_parkable_control_wait())&&state.core.parked_control(){
    state.scheduled=false;self.scheduled_atomic.swap(false,Ordering::AcqRel);
    return (self.rearm_cancel(state),false);
   }
@@ -1653,7 +1732,7 @@ mod direct_cancel_tests{
   let actor=service.spawn(catalog.plans()["Worker"].clone(),catalog.image(),8).unwrap();
   let hold=catalog.plans()["Worker"].contract().handlers.iter().find(|h|h.name=="Hold").unwrap().id;
   let work=catalog.plans()["Worker"].contract().handlers.iter().find(|h|h.name=="Work").unwrap().id;
-  let entry=|handler,flag:&Arc<AtomicBool>|DirectRefEntry{actor_type:actor.actor_type,handler,result:None,waiting:false,cancel:flag.clone(),target:Arc::downgrade(&actor)};
+  let entry=|handler,flag:&Arc<AtomicBool>|DirectRefEntry{actor_type:actor.actor_type,handler,result:None,reply_bytes:0,waiting:false,cancel:flag.clone(),target:Arc::downgrade(&actor)};
   let hold_flag=Arc::new(AtomicBool::new(false));
   let (held_tx,held_rx)=mpsc::channel();
   {
@@ -1735,5 +1814,67 @@ mod request_payload_tests{
    assert_eq!(effect[0],receiver);
    assert_eq!(&effect[1..],values.as_slice());
   }
+ }
+}
+
+#[cfg(test)]
+mod direct_ref_budget_and_slot_tests{
+ use super::*;
+
+ #[test]
+ fn direct_ref_box_enforces_reply_byte_budget_and_reclaims_on_remove(){
+  let mut rbox=DirectRefBox::default();
+  let r1=ucell_mailbox::Reference::fresh().unwrap();
+  let r2=ucell_mailbox::Reference::fresh().unwrap();
+  let r3=ucell_mailbox::Reference::fresh().unwrap();
+  rbox.entries.insert(r1,DirectRefEntry{
+   actor_type:1,handler:0,result:None,reply_bytes:0,waiting:true,
+   cancel:Arc::new(AtomicBool::new(false)),target:Weak::new(),
+  });
+  let big=Value::Bytes(vec![0u8;5*1024*1024].into());
+  assert!(rbox.store_reply(&r1,Ok(Some(big)),Instant::now()));
+  assert!(rbox.reply_bytes>=5*1024*1024);
+  assert!(rbox.can_admit(0,0).is_ok());
+
+  // Second 5 MiB reply exceeds 8 MiB budget -> fails closed with Fault::MemoryExceeded
+  rbox.entries.insert(r2,DirectRefEntry{
+   actor_type:1,handler:0,result:None,reply_bytes:0,waiting:false,
+   cancel:Arc::new(AtomicBool::new(false)),target:Weak::new(),
+  });
+  let big2=Value::Bytes(vec![1u8;5*1024*1024].into());
+  assert!(!rbox.store_reply(&r2,Ok(Some(big2)),Instant::now()));
+  let e2=rbox.entries.get(&r2).unwrap();
+  assert_eq!(e2.reply_bytes,0);
+  assert!(matches!(e2.result.as_ref().unwrap().0,Err(Fault::MemoryExceeded)));
+
+  // Spilling another 4 MiB completed ref also fails closed
+  let big3_bytes=direct_reply_bytes(&Ok(Some(Value::Bytes(vec![2u8;4*1024*1024].into()))));
+  rbox.insert_completed(CompletedDirectRef{
+   reference:r3,actor_type:1,handler:0,
+   result:Ok(Some(Value::Bytes(vec![2u8;4*1024*1024].into()))),
+   reply_bytes:big3_bytes,arrived:Instant::now(),
+  });
+  let e3=rbox.entries.get(&r3).unwrap();
+  assert_eq!(e3.reply_bytes,0);
+  assert!(matches!(e3.result.as_ref().unwrap().0,Err(Fault::MemoryExceeded)));
+
+  // Admission rejects when extra_bytes pushes total over budget
+  assert!(matches!(rbox.can_admit(1,4*1024*1024),Err(Fault::MemoryExceeded)));
+
+  // Removing r1 reclaims its bytes cleanly
+  assert!(rbox.remove_entry(&r1).is_some());
+  assert_eq!(rbox.reply_bytes,0);
+  let drained=rbox.drain_all();
+  assert_eq!(drained.len(),2);
+  assert!(rbox.entries.is_empty());
+  assert_eq!(rbox.reply_bytes,0);
+ }
+
+ #[test]
+ fn parkable_wait_rejects_raw_io_and_business_io(){
+  assert!(is_parkable_wait(WaitSource::Rpc(1),false));
+  assert!(is_parkable_wait(WaitSource::Timer(1),false));
+  assert!(!is_parkable_wait(WaitSource::Rpc(1),true));
+  assert!(!is_parkable_wait(WaitSource::Io(ucell_io::OpToken{slot:0,generation:1}),false));
  }
 }

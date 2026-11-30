@@ -32,8 +32,8 @@ impl Parser<'_> {
             }));
             loop_body.extend(body);
             Statement::Block(vec![
-                Statement::Let { name: end_var.clone(), ty: None, value: end },
                 Statement::Let { name: cur_var.clone(), ty: None, value: start },
+                Statement::Let { name: end_var.clone(), ty: None, value: end },
                 Statement::While {
                     condition: Expr::Binary {
                         operator: "<".into(),
@@ -74,8 +74,8 @@ impl Parser<'_> {
             });
             loop_body.extend(body);
             Statement::Block(vec![
-                Statement::Let { name: end_var.clone(), ty: None, value: end },
                 Statement::Let { name: cur_var.clone(), ty: None, value: start },
+                Statement::Let { name: end_var.clone(), ty: None, value: end },
                 Statement::Let {
                     name: done_var.clone(),
                     ty: None,
@@ -105,10 +105,10 @@ impl Parser<'_> {
         if raw.starts_with("r\"") || !raw.contains("${") {
             return Ok(Expr::String(value));
         }
-        let inner = if let Some(s) = raw.strip_prefix("\"\"\"").and_then(|s| s.strip_suffix("\"\"\"")) {
-            s
+        let (inner, multiline) = if let Some(s) = raw.strip_prefix("\"\"\"").and_then(|s| s.strip_suffix("\"\"\"")) {
+            (s, true)
         } else if let Some(s) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-            s
+            (s, false)
         } else {
             return Ok(Expr::String(value));
         };
@@ -118,23 +118,27 @@ impl Parser<'_> {
         let mut i = 0usize;
         let mut found_interpolation = false;
         while i < bytes.len() {
+            if multiline && inner[i..].starts_with("\r\n") {
+                literal.push('\n');
+                i += 2;
+                continue;
+            }
             if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                // Keep escapes intact by delegating literal segments to lexer unescaping
-                // or decoding common escapes directly.
                 let next = inner[i + 1..].chars().next().unwrap();
+                i += 1 + next.len_utf8();
                 match next {
-                    'n' => { literal.push('\n'); i += 2; }
-                    'r' => { literal.push('\r'); i += 2; }
-                    't' => { literal.push('\t'); i += 2; }
-                    '"' => { literal.push('"'); i += 2; }
-                    '\\' => { literal.push('\\'); i += 2; }
-                    '0' => { literal.push('\0'); i += 2; }
-                    '$' => { literal.push('$'); i += 2; }
-                    _ => {
-                        literal.push('\\');
-                        literal.push(next);
-                        i += 1 + next.len_utf8();
-                    }
+                    'n' => literal.push('\n'),
+                    'r' => literal.push('\r'),
+                    't' => literal.push('\t'),
+                    '"' => literal.push('"'),
+                    '\\' => literal.push('\\'),
+                    '0' => literal.push('\0'),
+                    '$' => literal.push('$'),
+                    'x' | 'u' => match ucellc_lexer::string_escape(inner, &mut i, next) {
+                        Ok(ch) => literal.push(ch),
+                        Err(message) => return Err(Diagnostic { span, message: message.into() }),
+                    },
+                    _ => return Err(Diagnostic { span, message: "unknown escape".into() }),
                 }
                 continue;
             }
@@ -180,7 +184,14 @@ impl Parser<'_> {
         if !literal.is_empty() {
             parts.push(Expr::String(literal));
         }
-        let mut iter = parts.into_iter();
+        let mut folded: Vec<Expr> = Vec::with_capacity(parts.len());
+        for part in parts {
+            match (folded.last_mut(), part) {
+                (Some(Expr::String(prev)), Expr::String(next)) => prev.push_str(&next),
+                (_, other) => folded.push(other),
+            }
+        }
+        let mut iter = folded.into_iter();
         let Some(first) = iter.next() else {
             return Ok(Expr::String(String::new()));
         };
@@ -206,5 +217,56 @@ impl Parser<'_> {
             return Err(Diagnostic { span: span.clone(), message: "unexpected trailing tokens in ${...} interpolation".into() });
         }
         Ok(expr)
+    }
+}
+
+#[cfg(test)]
+mod sugar_tests {
+    use super::*;
+
+    #[test]
+    fn range_for_evaluates_start_before_end() {
+        for src in [
+            "fn f() { for i in first()..second() { x = i; } }",
+            "fn f() { for i in first()..=second() { x = i; } }",
+        ] {
+            let program = parse(src).expect("parse range for");
+            let Item::Function(func) = &program.items[0] else { panic!("expected fn") };
+            let Statement::Block(stmts) = &func.body[0] else { panic!("expected block") };
+            let Statement::Let { value: Expr::Call { callee: first_callee, .. }, .. } = &stmts[0] else {
+                panic!("expected first let to be start call: {:?}", stmts[0]);
+            };
+            let Statement::Let { value: Expr::Call { callee: second_callee, .. }, .. } = &stmts[1] else {
+                panic!("expected second let to be end call: {:?}", stmts[1]);
+            };
+            assert!(matches!(first_callee.as_ref(), Expr::Variable(name) if name == "first"));
+            assert!(matches!(second_callee.as_ref(), Expr::Variable(name) if name == "second"));
+        }
+    }
+
+    #[test]
+    fn interpolation_decodes_hex_unicode_and_multiline_crlf() {
+        let src = r#"fn f(): String -> x = "ok", "\x41\u{03BB}-${x}-\${no}"."#;
+        let program = parse(src).expect("parse interpolation");
+        let Item::Function(func) = &program.items[0] else { panic!("expected fn") };
+        let dbg = format!("{:?}", func.body);
+        assert!(dbg.contains("Aλ-"), "expected decoded hex+unicode prefix in {dbg}");
+        assert!(dbg.contains("-${no}"), "expected escaped dollar in {dbg}");
+
+        let crlf = "fn f(): String -> x = \"1\", \"\"\"a\r\n${x}\r\nb\"\"\".";
+        let program = parse(crlf).expect("parse multiline interpolation");
+        let dbg = format!("{:?}", program.items[0]);
+        assert!(!dbg.contains("\\r\\n"), "CRLF should normalize to LF: {dbg}");
+    }
+
+    #[test]
+    fn multi_clause_rejects_conflicting_param_or_return_types() {
+        let bad_param = "f(1: i64): i64 -> 1;\nf(x: u64): i64 -> 2.";
+        let err = parse(bad_param).expect_err("conflicting param type must fail");
+        assert!(err.iter().any(|d| d.message.contains("clause parameter type")), "{err:?}");
+
+        let bad_ret = "f(1): i64 -> 1;\nf(_): bool -> true.";
+        let err = parse(bad_ret).expect_err("conflicting return type must fail");
+        assert!(err.iter().any(|d| d.message.contains("clause return type")), "{err:?}");
     }
 }

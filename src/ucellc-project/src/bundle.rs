@@ -298,9 +298,30 @@ fn strip_shebang(bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+const MAX_UCP_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_UCP_MODULES: usize = 4096;
+
+fn read_bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let file = fs::File::open(path)
+        .map_err(|e| format!("cannot read package {}: {e}", path.display()))?;
+    let mut raw = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("cannot read package {}: {e}", path.display()))?;
+    if raw.len() as u64 > limit {
+        return Err(format!(
+            "package {} exceeds maximum size of {} bytes",
+            path.display(),
+            limit
+        ));
+    }
+    Ok(raw)
+}
+
 /// Load and verify a `.ucp` single-file package from disk (no source files needed).
 pub fn load_package(path: &Path) -> Result<LoadedPackage, String> {
-    let raw = fs::read(path).map_err(|e| format!("cannot read package {}: {e}", path.display()))?;
+    let raw = read_bounded_file(path, MAX_UCP_BYTES)?;
     let payload = strip_shebang(&raw);
     if payload.len() < 16 || &payload[..4] != UCP_MAGIC {
         return Err(format!("invalid .ucp package header: {}", path.display()));
@@ -319,18 +340,29 @@ pub fn load_package(path: &Path) -> Result<LoadedPackage, String> {
         return Err("truncated .ucp flags".into());
     }
     let flags = body[pos];
+    if flags & !FLAG_EXECUTABLE != 0 {
+        return Err(format!("unsupported .ucp flags: 0x{flags:02x}"));
+    }
     pos += 1;
     let app = read_str(body, &mut pos)?;
     let vsn = read_str(body, &mut pos)?;
     let entry = read_str(body, &mut pos)?;
     let count = read_u32(body, &mut pos)? as usize;
+    if count > MAX_UCP_MODULES {
+        return Err(format!("too many modules in .ucp package: {count} (max {MAX_UCP_MODULES})"));
+    }
     let mut modules = BTreeMap::new();
     let mut module_names = Vec::with_capacity(count);
     for _ in 0..count {
         let name = read_str(body, &mut pos)?;
         let source = read_str(body, &mut pos)?;
-        module_names.push(name.clone());
-        modules.insert(name, source);
+        if modules.insert(name.clone(), source).is_some() {
+            return Err(format!("duplicate module `{name}` in .ucp package"));
+        }
+        module_names.push(name);
+    }
+    if pos != body.len() {
+        return Err("unexpected trailing bytes in .ucp package".into());
     }
     Ok(LoadedPackage {
         meta: PackageMeta {
@@ -362,4 +394,83 @@ pub fn link_project_for_native(cfg: &ProjectConfig) -> Result<Program, String> {
         sources.insert(name, source);
     }
     load_in_memory_native(&sources, &cfg.entry).map_err(|e| e.0)
+}
+
+#[cfg(test)]
+mod ucp_security_tests {
+    use super::*;
+
+    fn write_raw_ucp(name: &str, body: &[u8]) -> PathBuf {
+        let mut bytes = body.to_vec();
+        let checksum = fnv1a64(body);
+        bytes.extend_from_slice(&checksum.to_le_bytes());
+        let path = std::env::temp_dir().join(format!("ucell-{name}-{}.ucp", std::process::id()));
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn push_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    #[test]
+    fn rejects_unknown_flags_excessive_count_duplicate_module_and_trailing_bytes() {
+        // 1. Unknown flag bit
+        let mut body = Vec::new();
+        body.extend_from_slice(UCP_MAGIC);
+        body.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        body.push(0x80);
+        push_str(&mut body, "app");
+        push_str(&mut body, "1.0");
+        push_str(&mut body, "main");
+        body.extend_from_slice(&0u32.to_le_bytes());
+        let p = write_raw_ucp("bad-flags", &body);
+        assert!(load_package(&p).unwrap_err().contains("unsupported .ucp flags"));
+        let _ = fs::remove_file(&p);
+
+        // 2. Excessive module count (no OOM allocation)
+        let mut body = Vec::new();
+        body.extend_from_slice(UCP_MAGIC);
+        body.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        body.push(0);
+        push_str(&mut body, "app");
+        push_str(&mut body, "1.0");
+        push_str(&mut body, "main");
+        body.extend_from_slice(&u32::MAX.to_le_bytes());
+        let p = write_raw_ucp("huge-count", &body);
+        assert!(load_package(&p).unwrap_err().contains("too many modules"));
+        let _ = fs::remove_file(&p);
+
+        // 3. Duplicate module name
+        let mut body = Vec::new();
+        body.extend_from_slice(UCP_MAGIC);
+        body.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        body.push(0);
+        push_str(&mut body, "app");
+        push_str(&mut body, "1.0");
+        push_str(&mut body, "main");
+        body.extend_from_slice(&2u32.to_le_bytes());
+        push_str(&mut body, "main");
+        push_str(&mut body, "fn main(): i64 -> 1.");
+        push_str(&mut body, "main");
+        push_str(&mut body, "fn main(): i64 -> 2.");
+        let p = write_raw_ucp("dup-mod", &body);
+        assert!(load_package(&p).unwrap_err().contains("duplicate module"));
+        let _ = fs::remove_file(&p);
+
+        // 4. Trailing bytes
+        let mut body = Vec::new();
+        body.extend_from_slice(UCP_MAGIC);
+        body.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        body.push(0);
+        push_str(&mut body, "app");
+        push_str(&mut body, "1.0");
+        push_str(&mut body, "main");
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.push(0xFF);
+        let p = write_raw_ucp("trailing", &body);
+        assert!(load_package(&p).unwrap_err().contains("trailing bytes"));
+        let _ = fs::remove_file(&p);
+    }
 }

@@ -95,8 +95,11 @@ pub fn register_library(module: &str, lib_path: &Path) -> Result<(), String> {
             .map(|sym| *sym)
     };
     let loaded = Arc::new(LoadedNif { library, free_fn });
-    let mut guard = registry().write().unwrap_or_else(|p| p.into_inner());
-    guard.insert(module.to_owned(), loaded);
+    let previous = {
+        let mut guard = registry().write().unwrap_or_else(|p| p.into_inner());
+        guard.insert(module.to_owned(), loaded)
+    };
+    drop(previous);
     Ok(())
 }
 

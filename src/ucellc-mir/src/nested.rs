@@ -797,7 +797,19 @@ impl<'program> Lower<'program>{
   }
   let initial=self.reg(expected.clone());
   match expected{
-   ValueShape::Vector(_)=>{let capacity=self.expr(&Expr::Integer(0),&ValueShape::U64)?;self.op(Op::VecNew{dest:initial,capacity});}
+   ValueShape::Vector(_)=>{
+    let capacity=match qualifiers{
+     [Qualifier::Generate{iterable:Expr::Variable(name),..}]=>{
+      if let Some(&src)=self.locals.get(name){
+       if matches!(self.kinds[src.0],ValueShape::Vector(_)|ValueShape::Array(_,_)|ValueShape::Slice(_)){
+        self.length(src)?
+       }else{self.expr(&Expr::Integer(0),&ValueShape::U64)?}
+      }else{self.expr(&Expr::Integer(0),&ValueShape::U64)?}
+     }
+     _=>self.expr(&Expr::Integer(0),&ValueShape::U64)?,
+    };
+    self.op(Op::VecNew{dest:initial,capacity});
+   }
    ValueShape::Map(_)=>self.op(Op::MapNew{dest:initial}),
    ValueShape::Binary=>self.op(Op::BinaryNew{dest:initial}),
    _=>return fail("invalid comprehension accumulator type"),
@@ -809,6 +821,61 @@ impl<'program> Lower<'program>{
    self.for_statement(name,iterable,body,Some(&accumulator))?;
   }else{self.body(&body)?;}
   self.locals.remove(&accumulator).ok_or_else(||Error("comprehension accumulator escaped its scope".into()))
+ }
+ fn wrap_comprehension_qualifiers(prefix:&str,qualifiers:&[Qualifier],mut body:Vec<Statement>)->Vec<Statement>{
+  for (index,qualifier) in qualifiers.iter().enumerate().rev(){
+   body=vec![match qualifier{
+    Qualifier::Generate{name,iterable}|Qualifier::BinaryGenerate{name,iterable}=>
+     Statement::For{name:name.clone(),iterable:iterable.clone(),body},
+    Qualifier::MapGenerate{key,value,iterable}=>{
+     let entry=format!("{prefix}_entry_{index}");let mut inner=Vec::new();
+     for (binding,field) in [(key,"key"),(value,"value")]{
+      if binding!="_"{inner.push(Statement::Let{name:binding.clone(),ty:None,
+       value:Expr::Field{base:Box::new(Expr::Variable(entry.clone())),name:field.into()}});}
+     }
+     inner.extend(body);Statement::For{name:entry,iterable:iterable.clone(),body:inner}
+    }
+    Qualifier::Filter(condition)=>Statement::If{condition:condition.clone(),then_body:body,else_body:Vec::new()},
+   }];
+  }
+  body
+ }
+ fn discard_comprehension(&mut self,output:&ComprehensionOutput,qualifiers:&[Qualifier])->Result<()>{
+  if self.recoverable&&!self.actor_vm{return fail("comprehensions are not supported in native Actor handlers");}
+  self.comprehension_scope(qualifiers)?;
+  let prefix=format!("\0discard_comp_{}",self.kinds.len());
+  let inner=match output{
+   ComprehensionOutput::List(value)=>vec![Statement::Expr(value.as_ref().clone())],
+   ComprehensionOutput::Map{key,value}=>vec![
+    Statement::Expr(key.as_ref().clone()),
+    Statement::Expr(value.as_ref().clone()),
+   ],
+   ComprehensionOutput::Binary(_)=>return fail("binary comprehension cannot be discarded without validation"),
+  };
+  let body=Self::wrap_comprehension_qualifiers(&prefix,qualifiers,inner);
+  self.body(&body)
+ }
+ fn len_comprehension(&mut self,elem:&Expr,qualifiers:&[Qualifier])->Result<Reg>{
+  if self.recoverable&&!self.actor_vm{return fail("comprehensions are not supported in native Actor handlers");}
+  self.comprehension_scope(qualifiers)?;
+  let count_var=format!("\0len_comp_{}",self.kinds.len());
+  let initial=self.expr(&Expr::Integer(0),&ValueShape::U64)?;
+  self.locals.insert(count_var.clone(),initial);
+  let inner=vec![
+   Statement::Expr(elem.clone()),
+   Statement::Expr(Expr::Binary{
+    operator:"=".into(),
+    left:Box::new(Expr::Variable(count_var.clone())),
+    right:Box::new(Expr::Binary{
+     operator:"+".into(),
+     left:Box::new(Expr::Variable(count_var.clone())),
+     right:Box::new(Expr::UnsignedInteger(1)),
+    }),
+   }),
+  ];
+  let body=Self::wrap_comprehension_qualifiers(&count_var,qualifiers,inner);
+  self.body(&body)?;
+  self.locals.remove(&count_var).ok_or_else(||Error("comprehension length counter escaped its scope".into()))
  }
  fn expr(&mut self,expr:&Expr,expected:&ValueShape)->Result<Reg>{
   if let ValueShape::Wide(kind)=expected{
@@ -1217,6 +1284,11 @@ impl<'program> Lower<'program>{
       let dest=self.reg(ValueShape::Bool);self.op(Op::Equal{dest,left:length,right:zero});return Ok(dest);
      }
      ("len"|"str_len",[value]) if *expected==ValueShape::U64=>{
+      if name=="len"{
+       if let Expr::Comprehension{output:ComprehensionOutput::List(elem),qualifiers}=value{
+        return self.len_comprehension(elem,qualifiers);
+       }
+      }
       let kind=self.infer(value)?;
       if name=="str_len" && !matches!(kind,ValueShape::Text|ValueShape::HeapText){return fail("str_len requires String");}
       let source=self.expr(value,&kind)?;return self.length(source);
@@ -2035,9 +2107,67 @@ impl<'program> Lower<'program>{
   }
   Ok(())
  }
+ fn can_fuse_for_comprehension(loop_var:&str,qualifiers:&[Qualifier],body:&[Statement])->bool{
+  let mut generators=0usize;
+  let mut source_vars:Vec<&str>=Vec::new();
+  for q in qualifiers{
+   match q{
+    Qualifier::Generate{name:b,iterable}|Qualifier::BinaryGenerate{name:b,iterable}=>{
+     generators+=1;
+     if loop_var!="_" && b==loop_var{return false;}
+     if let Expr::Variable(v)=iterable{source_vars.push(v.as_str());}
+    }
+    Qualifier::MapGenerate{key,value,iterable}=>{
+     generators+=1;
+     if loop_var!="_" && (key==loop_var || value==loop_var){return false;}
+     if let Expr::Variable(v)=iterable{source_vars.push(v.as_str());}
+    }
+    Qualifier::Filter(_)=>{}
+   }
+  }
+  if generators!=1{return false;}
+  fn body_mutates_any(stmts:&[Statement],vars:&[&str])->bool{
+   stmts.iter().any(|s|match s{
+    Statement::Expr(Expr::Binary{operator,left,..})
+     if matches!(operator.as_str(),"="|"+="|"-="|"*="|"/="|"%=")=>{
+     let mut cur=left.as_ref();
+     loop{match cur{
+      Expr::Variable(v)=>return vars.contains(&v.as_str()),
+      Expr::Field{base,..}|Expr::Index{base,..}=>cur=base.as_ref(),
+      _=>return false,
+     }}
+    }
+    Statement::Expr(Expr::Call{arguments,..})=>{
+     arguments.first().is_some_and(|arg|matches!(arg,Expr::Variable(v) if vars.contains(&v.as_str())))
+    }
+    Statement::Block(b)|Statement::While{body:b,..}|Statement::For{body:b,..}=>body_mutates_any(b,vars),
+    Statement::If{then_body,else_body,..}=>body_mutates_any(then_body,vars)||body_mutates_any(else_body,vars),
+    Statement::Match{arms,..}=>arms.iter().any(|a|body_mutates_any(&a.body,vars)),
+    _=>false,
+   })
+  }
+  !body_mutates_any(body,&source_vars)
+ }
  fn for_statement(&mut self,name:&str,iterable:&Expr,body:&[Statement],fresh_output:Option<&str>)->Result<()>{
   if self.recoverable&&!self.actor_vm{return fail("for traversal is not supported in native Actor handlers");}
   if name!="_"&&self.locals.contains_key(name){return fail("for binding shadows an existing local");}
+  if fresh_output.is_none(){
+   if let Expr::Comprehension{output:ComprehensionOutput::List(elem),qualifiers}=iterable{
+    if Self::can_fuse_for_comprehension(name,qualifiers,body){
+     self.comprehension_scope(qualifiers)?;
+     let prefix=format!(" fuse_for_{}",self.kinds.len());
+     let mut inner=Vec::with_capacity(body.len()+1);
+     if name!="_"{
+      inner.push(Statement::Let{name:name.to_owned(),ty:None,value:elem.as_ref().clone()});
+     }else{
+      inner.push(Statement::Expr(elem.as_ref().clone()));
+     }
+     inner.extend(body.iter().cloned());
+     let wrapped=Self::wrap_comprehension_qualifiers(&prefix,qualifiers,inner);
+     return self.body(&wrapped);
+    }
+   }
+  }
   let kind=self.infer(iterable)?;
   if !matches!(kind,ValueShape::Array(_,_)|ValueShape::Slice(_)|ValueShape::Vector(_)|ValueShape::Map(_)|ValueShape::Binary){
    return fail("for traversal requires an array, slice or Vec");
@@ -2304,6 +2434,9 @@ impl<'program> Lower<'program>{
     self.if_statement(condition,then_body,else_body,false),
    Statement::Match{scrutinee,arms}=>self.match_statement(scrutinee,arms),
    Statement::Expr(Expr::Case{scrutinee,arms})=>self.match_statement(scrutinee,arms),
+   Statement::Expr(Expr::Comprehension{output,qualifiers})
+    if ucellc_parser::comprehension::can_discard_comprehension(output)=>
+    self.discard_comprehension(output,qualifiers),
    Statement::Expr(expr)=>{
     let kind=self.infer(expr)?;
     self.expr(expr,&kind)?;

@@ -48,3 +48,20 @@ pub fn map_children<E>(expr:&Expr,map:&mut impl FnMut(&Expr)->Result<Expr,E>)->O
   _=>unreachable!(),
  }))())
 }
+
+/// Demand placed on an expression by its surrounding context (LC-02 / LC-03).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultDemand {
+    Value,
+    Discard,
+    LenOnly,
+    Fold,
+}
+
+/// Whether a comprehension in `ResultDemand::Discard` position can safely omit
+/// its output container allocation without losing runtime validation traps.
+/// Binary comprehensions keep their accumulator so out-of-range byte checks
+/// (`0..=255`) remain observable (AUD-29).
+pub fn can_discard_comprehension(output: &ComprehensionOutput) -> bool {
+    matches!(output, ComprehensionOutput::List(_) | ComprehensionOutput::Map { .. })
+}

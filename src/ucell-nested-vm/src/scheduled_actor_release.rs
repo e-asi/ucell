@@ -6,23 +6,75 @@ use crate::async_actor::Replacement;
 use crate::state_migration::Migration;
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum ReleasePhase{Draining,Prepared,Committed,Released,Aborted,Failed(Fault)}
+const GATE_SHARDS:usize=16;
+#[repr(align(64))]
 #[derive(Default)]
+struct PaddedCounter(AtomicUsize);
+#[inline]
+fn gate_shard()->usize{
+ thread_local!{
+  static SHARD:usize={
+   use std::hash::{Hash,Hasher};
+   let mut h=std::collections::hash_map::DefaultHasher::new();
+   std::thread::current().id().hash(&mut h);
+   (h.finish() as usize)&(GATE_SHARDS-1)
+  };
+ }
+ SHARD.with(|&s|s)
+}
 pub(super) struct Gate{
  active:AtomicBool,
+ inflight:[PaddedCounter;GATE_SHARDS],
  state:Mutex<Option<(u64,ReleasePhase)>>,pub(super) pause:AtomicBool,
  // Set with all execution locks held. Queued turns wait through commit and
  // resume only after the release fence opens.
  pub(super) pause_release_mailbox:AtomicBool,
  shell_migration_pending:AtomicBool,shell_migration:Mutex<std::collections::BTreeSet<u128>>,
 }
+impl Default for Gate{
+ fn default()->Self{
+  Self{
+   active:AtomicBool::new(false),
+   inflight:std::array::from_fn(|_|PaddedCounter::default()),
+   state:Mutex::new(None),
+   pause:AtomicBool::new(false),
+   pause_release_mailbox:AtomicBool::new(false),
+   shell_migration_pending:AtomicBool::new(false),
+   shell_migration:Mutex::new(std::collections::BTreeSet::new()),
+  }
+ }
+}
 pub(super) type AdmissionGuard<'a>=std::sync::MutexGuard<'a,Option<(u64,ReleasePhase)>>;
+pub(super) struct GateTicket<'a>{
+ gate:&'a Gate,
+ shard:usize,
+ _guard:Option<AdmissionGuard<'a>>,
+}
+impl Drop for GateTicket<'_>{
+ #[inline]
+ fn drop(&mut self){
+  self.gate.inflight[self.shard].0.fetch_sub(1,Ordering::Release);
+ }
+}
 impl Gate{
  #[inline]
- pub(super) fn admit(&self,continuation:bool)->Result<Option<AdmissionGuard<'_>>,Fault>{
-  if !self.active.load(Ordering::Acquire){return Ok(None);}
+ pub(super) fn admit(&self,continuation:bool)->Result<GateTicket<'_>,Fault>{
+  let shard=gate_shard();
+  // SeqCst pairs with `active.store(true, SeqCst)` in `CatalogUpgrade::queue`
+  // so no fast-path admission can slip past `prepare()`'s `has_inflight()` check.
+  self.inflight[shard].0.fetch_add(1,Ordering::SeqCst);
+  let mut ticket=GateTicket{gate:self,shard,_guard:None};
+  if !self.active.load(Ordering::Acquire){return Ok(ticket);}
   let guard=lock(&self.state);
-  if guard.as_ref().is_some_and(|(_,phase)|!continuation||*phase!=ReleasePhase::Draining){return Err(invalid("Actor group publication is fencing new admission"));}
-  Ok(Some(guard))
+  if guard.as_ref().is_some_and(|(_,phase)|!continuation||*phase!=ReleasePhase::Draining){
+   drop(guard);
+   return Err(invalid("Actor group publication is fencing new admission"));
+  }
+  ticket._guard=Some(guard);
+  Ok(ticket)
+ }
+ pub(super) fn has_inflight(&self)->bool{
+  self.inflight.iter().any(|c|c.0.load(Ordering::SeqCst)!=0)
  }
  pub(super) fn set_shell_migration(&self,types:std::collections::BTreeSet<u128>){
   let active=!types.is_empty();*lock(&self.shell_migration)=types;
@@ -36,7 +88,7 @@ pub struct CatalogUpdate{pub service:Service,pub expected:Arc<Catalog>,pub next:
 struct PreparedGroup{actors:Vec<Arc<ScheduledActor>>,states:Vec<Replacement>,revisions:Vec<u64>,waits:Vec<Option<(WaitTicket,AwaitTicket)>>,children:Vec<(u64,Arc<Plan>)>}
 fn settled(state:&State,online:bool,carry_mailbox:bool)->bool{
  if state.closed||state.stopping||!state.ready{return false;}
- if let Some(slot)=&state.wait{return online&&state.core.parked_control()&&!matches!(slot.source,WaitSource::Io(_));}
+ if let Some(slot)=&state.wait{return online&&state.core.parked_control()&&slot.is_parkable_control_wait();}
  state.direct_receive.is_none()&&state.effect.is_none()&&state.core.at_handler_boundary()&&(carry_mailbox||state.core.pending()==0)
 }
 #[must_use="poll the drain, then commit/release or explicitly abort"]
@@ -57,7 +109,7 @@ impl CatalogUpgrade{
   let mut gates=targets.iter().map(|target|lock(&target.service.owner.gate.state)).collect::<Vec<_>>();
   if gates.iter().any(|gate|gate.is_some()){return Err(invalid("a VM publication is already queued"));}
   for target in &targets{if lock(&target.service.owner.state).closed{return Err(Fault::Cancelled);}}
-  for(gate,target)in gates.iter_mut().zip(&targets){target.service.owner.gate.active.store(true,Ordering::Release);**gate=Some((id,ReleasePhase::Draining));target.service.owner.gate.pause.store(target.service.owner.config.service.is_some(),Ordering::Release);}drop(gates);
+  for(gate,target)in gates.iter_mut().zip(&targets){target.service.owner.gate.active.store(true,Ordering::SeqCst);**gate=Some((id,ReleasePhase::Draining));target.service.owner.gate.pause.store(target.service.owner.config.service.is_some(),Ordering::Release);}drop(gates);
   Ok(Self{id,targets,migrations,deadline:Instant::now()+timeout,phase:ReleasePhase::Draining,prepared:vec![],members:vec![],result:vec![]})
  }
  pub fn id(&self)->u64{self.id}
@@ -87,6 +139,7 @@ impl CatalogUpgrade{
  fn prepare(&self,freeze:bool)->Result<Option<Vec<PreparedGroup>>,Fault>{
   let mut gates=self.targets.iter().map(|target|lock(&target.service.owner.gate.state)).collect::<Vec<_>>();
   if gates.iter().any(|gate|gate.as_ref()!=Some(&(self.id,ReleasePhase::Draining))){return Err(invalid("publication drain fence changed"));}
+  if self.targets.iter().any(|target|target.service.owner.gate.has_inflight()){return Ok(None);}
   let owners=self.targets.iter().map(|target|lock(&target.service.owner.state)).collect::<Vec<_>>();
   if owners.iter().any(|owner|owner.closed){return Err(Fault::Cancelled);}
   if owners.iter().any(|owner|owner.life.pending()!=0)||self.targets.iter().any(|target|target.service.owner.lifecycle_reports.load(Ordering::Acquire)!=0){return Ok(None);}
@@ -134,7 +187,7 @@ impl CatalogUpgrade{
     max_memory_bytes:target.service.owner.config.frame.max_memory_bytes,max_output_bytes:0,deadline:Some(self.deadline),..Default::default()};
    for(actor,state)in actors.iter().zip(guards){
     let plan=target.next.plans().values().find(|plan|plan.contract().actor_type_id==actor.actor_type).ok_or_else(||invalid("queued catalog lacks a member type"))?;
-    let replacement=if state.wait.is_some()&&state.core.parked_control(){
+    let replacement=if state.wait.as_ref().is_some_and(|slot|slot.is_parkable_control_wait())&&state.core.parked_control(){
      if migrations.contains_key(&actor.actor_type){return Err(invalid("code_change requires the control Handler to finish"));}
      state.core.prepare_parked_replacement(Arc::clone(plan),target.next.image())
     }else{
@@ -234,3 +287,18 @@ impl CatalogUpgrade{
 impl Drop for CatalogUpgrade{fn drop(&mut self){if self.phase==ReleasePhase::Draining{self.clear_gates();}}}
 #[cfg(test)]
 #[path="scheduled_actor_release_tests.rs"] mod tests;
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    #[test]
+    fn gate_tracks_fast_path_inflight_admissions() {
+        let gate = Gate::default();
+        assert!(!gate.has_inflight());
+        let ticket = gate.admit(false).expect("fast path admit");
+        assert!(gate.has_inflight());
+        drop(ticket);
+        assert!(!gate.has_inflight());
+    }
+}

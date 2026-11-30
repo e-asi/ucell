@@ -8,6 +8,7 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -27,26 +28,49 @@ fn digest_hex(payload: &str) -> String {
 }
 
 fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
+    static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create journal dir: {e}"))?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    {
+    let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{nonce}", std::process::id()));
+    let write_res = (|| -> Result<(), String> {
         let mut file = OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .write(true)
-            .truncate(true)
             .open(&tmp)
             .map_err(|e| format!("open temp state file: {e}"))?;
         file.write_all(content.as_bytes())
             .map_err(|e| format!("write temp state file: {e}"))?;
         file.sync_all()
             .map_err(|e| format!("sync temp state file: {e}"))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    if fs::rename(&tmp, path).is_err() {
-        // Windows rename fails if destination already exists; replace safely.
-        let _ = fs::remove_file(path);
-        fs::rename(&tmp, path).map_err(|e| format!("atomic publish state file: {e}"))?;
+    #[cfg(not(windows))]
+    {
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("atomic publish state file: {e}"));
+        }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(path);
+            if let Err(e) = fs::rename(&tmp, path) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("atomic publish state file: {e}"));
+            }
+        }
     }
     Ok(())
 }

@@ -60,6 +60,7 @@ mod conditional_tests;
 mod void_tests;
 #[cfg(test)]
 mod float_tests;
+#[cfg(test)] mod syntax_parity_tests;
 #[cfg(test)]
 #[path="await_input_tests.rs"]
 mod awaited_inputs;

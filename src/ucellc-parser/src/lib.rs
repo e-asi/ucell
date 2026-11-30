@@ -629,10 +629,10 @@ impl Parser<'_>{
  fn multi_clause_function(
   &mut self,name:String,public:bool,async_flag:bool,named_source:bool,decl_loc:SourceLoc,
  )->Result<Function,Diagnostic>{
-  let mut arms=Vec::new();
-  let mut output:Option<Type>=None;
+  let mut arms:Vec<MatchArm>=Vec::new();
+  let mut output:Option<Option<Type>>=None;
   let mut param_ty:Option<Type>=None;
-  let mut param_name=String::from("__ucell_clause_arg");
+  let param_name=String::from("__ucell_clause_arg");
   let previous_function=std::mem::replace(&mut self.macros.function,named_source.then(||(name.clone(),1)));
   let previous_spans=self.current_spans.replace(FunctionSpans{
    file:self.macros.file.to_owned(),decl:decl_loc,calls:Vec::new(),statements:Vec::new(),
@@ -640,15 +640,30 @@ impl Parser<'_>{
   let res:Result<(),Diagnostic>=(||{
    loop{
     let (pattern,binding,ty)=self.clause_head_pattern()?;
-    if let Some(b)=binding{param_name=b;}
-    if let Some(t)=ty{param_ty=Some(t);}
+    if let Some(t)=ty{
+     if let Some(prev)=&param_ty{
+      if prev!=&t{
+       return self.fail("clause parameter type does not match earlier clause");
+      }
+     }else{
+      param_ty=Some(t);
+     }
+    }
     if self.eat(":"){
      let out=self.output_type()?;
-     if output.is_none(){output=out;}
+     if let Some(prev)=&output{
+      if prev!=&out{
+       return self.fail("clause return type does not match earlier clause");
+      }
+     }else{
+      output=Some(out);
+     }
     }
     self.expect("->")?;
-    let tail=if output.is_some(){BlockTail::Return}else{BlockTail::Discard};
     let mut body=Vec::new();
+    if let Some(b)=binding{
+     body.push(Statement::Let{name:b,ty:None,value:Expr::Variable(param_name.clone())});
+    }
     loop{
      if self.starts_pattern_assignment(){body.extend(self.pattern_bindings()?);}
      else if self.starts_return_statement(){
@@ -666,10 +681,6 @@ impl Parser<'_>{
      }else{body.push(Statement::Expr(self.expression(0)?));}
      if !self.eat(","){break;}
     }
-    if matches!(tail,BlockTail::Return)&&matches!(body.last(),Some(Statement::Expr(_))){
-     let Some(Statement::Expr(value))=body.pop()else{unreachable!()};
-     body.push(Statement::Return(Some(value)));
-    }
     arms.push(MatchArm{pattern,body});
     if self.eat(";"){
      let next_name=self.name()?;
@@ -686,6 +697,15 @@ impl Parser<'_>{
   let finished_spans=std::mem::replace(&mut self.current_spans,previous_spans);
   self.macros.function=previous_function;
   res?;
+  let resolved_output=output.flatten();
+  if resolved_output.is_some(){
+   for arm in &mut arms{
+    if matches!(arm.body.last(),Some(Statement::Expr(_))){
+     let Some(Statement::Expr(value))=arm.body.pop()else{unreachable!()};
+     arm.body.push(Statement::Return(Some(value)));
+    }
+   }
+  }
   if let Some(spans)=finished_spans{self.function_spans.entry(name.clone()).or_insert(spans);}
   let inferred_ty=param_ty.unwrap_or_else(||{
    let first_kind=arms.iter().find_map(|a|match &a.pattern{
@@ -699,7 +719,7 @@ impl Parser<'_>{
   });
   let params=vec![Parameter{name:param_name.clone(),ty:inferred_ty}];
   let body=vec![Statement::Match{scrutinee:Expr::Variable(param_name),arms}];
-  Ok(Function{name,type_params:Vec::new(),type_bounds:Vec::new(),where_clause:Vec::new(),is_async:async_flag,public,message_id:None,params,output,body})
+  Ok(Function{name,type_params:Vec::new(),type_bounds:Vec::new(),where_clause:Vec::new(),is_async:async_flag,public,message_id:None,params,output:resolved_output,body})
  }
  fn arrow_body(&mut self, close:&str, tail:BlockTail)->Result<Vec<Statement>,Diagnostic>{
   let mut body=Vec::new();

@@ -27,7 +27,7 @@ fn ident_start(c:char)->bool{c=='_'||c.is_alphabetic()}
 fn ident_next(c:char)->bool{ident_start(c)||c.is_numeric()}
 fn next_char(s:&str,position:usize)->Option<char>{s.get(position..)?.chars().next()}
 
-fn string_escape(input: &str, pos: &mut usize, escape: char) -> Result<char, &'static str> {
+pub fn string_escape(input: &str, pos: &mut usize, escape: char) -> Result<char, &'static str> {
     const HEX_ERROR: &str = "expected exactly two hex digits after \\x";
     const UNICODE_ERROR: &str = "expected one to six hex digits in \\u{...}";
     if escape == 'x' {

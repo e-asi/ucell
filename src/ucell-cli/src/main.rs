@@ -39,27 +39,47 @@ fn decode_hex(text:&str)->Result<Vec<u8>,String>{
   u8::from_str_radix(s,16).map_err(|e|e.to_string())
  }).collect()
 }
+const MAX_KEY_FILE_BYTES:u64=1024;
+const MAX_MANIFEST_BYTES:u64=1024*1024;
+const MAX_BUNDLE_BYTES:u64=64*1024*1024;
+const MAX_PACK_DEPTH:usize=32;
+const MAX_PACK_ENTRIES:usize=1024;
+
+fn read_bounded(path:&Path,limit:u64)->Result<Vec<u8>,String>{
+ use std::io::Read;
+ let file=fs::File::open(path).map_err(|e|e.to_string())?;
+ let mut bytes=Vec::new();
+ file.take(limit+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+ if bytes.len() as u64>limit{
+  return Err(format!("file {} exceeds limit of {limit} bytes",path.display()));
+ }
+ Ok(bytes)
+}
 fn key_bytes(file:&Path)->Result<[u8;32],String>{
- let bytes=fs::read(file).map_err(|e|e.to_string())?;
+ let bytes=read_bounded(file,MAX_KEY_FILE_BYTES)?;
  let material=if bytes.len()==32{bytes}
  else{decode_hex(std::str::from_utf8(&bytes).map_err(|e|e.to_string())?.trim())?};
  material.as_slice().try_into().map_err(|_|"key must be 32 bytes".into())
 }
-fn files(dir:&Path,root:&Path,output:&mut BTreeMap<String,Entry>)->Result<(),String>{
+fn files(dir:&Path,root:&Path,depth:usize,total_bytes:&mut u64,output:&mut BTreeMap<String,Entry>)->Result<(),String>{
+ if depth>MAX_PACK_DEPTH{return Err(format!("package directory nesting exceeds max depth {MAX_PACK_DEPTH}"));}
  for item in fs::read_dir(dir).map_err(|e|e.to_string())?{
   let item=item.map_err(|e|e.to_string())?;
   let meta=fs::symlink_metadata(item.path()).map_err(|e|e.to_string())?;
   if meta.file_type().is_symlink(){return Err(format!("symlink forbidden: {:?}",item.path()));}
-  if meta.is_dir(){files(&item.path(),root,output)?;continue;}
+  if meta.is_dir(){files(&item.path(),root,depth+1,total_bytes,output)?;continue;}
   if !meta.is_file(){return Err("non-regular file in package".into());}
   let relative=item.path().strip_prefix(root).map_err(|e|e.to_string())?.to_path_buf();
   if relative==*"ucell.toml"{continue;}
+  if output.len()>=MAX_PACK_ENTRIES{return Err(format!("package entry count exceeds max {MAX_PACK_ENTRIES}"));}
   let name=relative.components().map(|c|c.as_os_str().to_string_lossy())
    .collect::<Vec<_>>().join("/");
   let path=item.path();
   let ext=path.extension().and_then(|e|e.to_str()).unwrap_or("");
   let kind=match ext{"so"|"dll"=>1,"schema"=>3,_=>2};
-  let bytes=fs::read(&path).map_err(|e|e.to_string())?;
+  let remaining=MAX_BUNDLE_BYTES.saturating_sub(*total_bytes);
+  let bytes=read_bounded(&path,remaining)?;
+  *total_bytes=total_bytes.saturating_add(bytes.len() as u64);
   if output.insert(name,Entry{kind,bytes}).is_some(){return Err("duplicate path".into());}
  }
  Ok(())
@@ -70,11 +90,12 @@ fn pack(args:&[String])->Result<(),String>{
  if fs::symlink_metadata(root).map_err(|e|e.to_string())?.file_type().is_symlink(){
   return Err("symlink package root forbidden".into());
  }
- let manifest=fs::read(root.join("ucell.toml")).map_err(|e|e.to_string())?;
+ let manifest=read_bounded(&root.join("ucell.toml"),MAX_MANIFEST_BYTES)?;
  let signing=SigningKey::from_bytes(&key_bytes(Path::new(&args[4]))?);
  let counter=args[6].parse::<u64>().map_err(|e|e.to_string())?;
  let mut entries=BTreeMap::new();
- files(root,root,&mut entries)?;
+ let mut total_bytes=manifest.len() as u64;
+ files(root,root,0,&mut total_bytes,&mut entries)?;
  let bundle=Bundle{manifest,target:args[3].clone(),abi_major:1,entries};
  let contents=sign(&bundle,&signing,&args[5],counter).map_err(|e|format!("{e:?}"))?;
  // Never overwrite an existing release artifact.
@@ -87,7 +108,7 @@ fn pack(args:&[String])->Result<(),String>{
 }
 fn inspect(args:&[String])->Result<(),String>{
  if args.len()!=6{return Err(usage());}
- let contents=fs::read(&args[2]).map_err(|e|e.to_string())?;
+ let contents=read_bounded(Path::new(&args[2]),MAX_BUNDLE_BYTES)?;
  let key=VerifyingKey::from_bytes(&key_bytes(Path::new(&args[4]))?)
   .map_err(|e|e.to_string())?;
  let trusted=HashMap::from([(args[3].clone(),key)]);

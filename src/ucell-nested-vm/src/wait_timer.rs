@@ -17,13 +17,36 @@ impl TimerDriver{
   let stop=Arc::new((Mutex::new(false),Condvar::new()));
   let signal=Arc::clone(&stop);let registry=Arc::downgrade(registry);
   let thread=thread::Builder::new().name("ucell-await-clock".into()).spawn(move||loop{
+   let wait_for=match registry.upgrade(){
+    Some(reg)=>{
+     let now=Instant::now();
+     match reg.next_due(){
+      Some(at) if at<=now=>Duration::ZERO,
+      Some(at)=>at.saturating_duration_since(now).min(tick),
+      None=>tick,
+     }
+    }
+    None=>break,
+   };
    let (mutex,condvar)=&*signal;
    let stopped=mutex.lock().unwrap_or_else(|p|p.into_inner());
-   let (stopped,_)=condvar.wait_timeout_while(stopped,tick,|stopped|!*stopped)
-    .unwrap_or_else(|p|p.into_inner());
-   if *stopped{break;}drop(stopped);
+   if *stopped{break;}
+   if !wait_for.is_zero(){
+    let (stopped,_)=condvar.wait_timeout_while(stopped,wait_for,|stopped|!*stopped)
+     .unwrap_or_else(|p|p.into_inner());
+    if *stopped{break;}
+   }else{
+    drop(stopped);
+   }
    let Some(registry)=registry.upgrade() else{break;};
-   registry.expire_due(Instant::now(),limit);
+   // Drain due bursts in bounded `limit` chunks without sleeping a full tick between chunks.
+   const MAX_BURST_SWEEPS:usize=16;
+   for _ in 0..MAX_BURST_SWEEPS{
+    let now=Instant::now();
+    let expired=registry.expire_due(now,limit);
+    if expired<limit || registry.next_due().is_none_or(|at|at>now){break;}
+    if *mutex.lock().unwrap_or_else(|p|p.into_inner()){return;}
+   }
    poll();
   })?;
   Ok(Self{stop,thread:Some(thread)})

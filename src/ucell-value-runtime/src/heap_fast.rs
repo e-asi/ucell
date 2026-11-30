@@ -6,7 +6,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     sync::{
-        atomic::{AtomicPtr, Ordering},
+        atomic::{AtomicPtr, AtomicU64, Ordering},
         Mutex, OnceLock,
     },
 };
@@ -131,9 +131,9 @@ impl Plan {
                 if !pointer.is_null() && !is_vm_cell_handle_ptr(pointer.cast()) {
                     // An invalid retain is fatal, just like LLVM's heap.retain.
                     // Continuing would publish a child without owning a reference.
-                    let next =
-                        retained_header(pointer.read()).unwrap_or_else(|| std::process::abort());
-                    pointer.write(next);
+                    AtomicU64::from_ptr(pointer)
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, retained_header)
+                        .unwrap_or_else(|_| std::process::abort());
                 }
             }
         }
@@ -154,6 +154,8 @@ pub(super) fn enabled() -> bool {
 
 // Plans contain only immutable layout data. Their lifetime covers every node
 // and compiled code image. Caller-provided name addresses are never cache keys.
+const MAX_CACHED_PLANS: usize = 4096;
+
 pub(super) unsafe fn resolve(name: *const u8, len: usize) -> Option<&'static Plan> {
     static PLANS: OnceLock<Mutex<HashMap<String, &'static Plan>>> = OnceLock::new();
     if name.is_null() || len > heap_codec::MAX_SCHEMA * 2 + 64 {
@@ -168,6 +170,9 @@ pub(super) unsafe fn resolve(name: *const u8, len: usize) -> Option<&'static Pla
     let mut plans = PLANS.get_or_init(Default::default).lock().ok()?;
     if let Some(&p) = plans.get(name) {
         return Some(p);
+    }
+    if plans.len() >= MAX_CACHED_PLANS {
+        return None;
     }
     let prepared = heap_codec::Prepared::new(name).ok()?;
     let shape = prepared.shape();

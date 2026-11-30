@@ -34,6 +34,7 @@ pub fn fetch_deps(cfg: &ProjectConfig, update: bool) -> Result<DepsReport, Strin
     }
 
     let mut visited: HashSet<String> = HashSet::new();
+    let existing_lock = load_lock_file(&cfg.root.join("ucell.lock"))?;
     let mut locked: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut fetched = 0usize;
     let mut updated = 0usize;
@@ -66,16 +67,33 @@ pub fn fetch_deps(cfg: &ProjectConfig, update: bool) -> Result<DepsReport, Strin
                 fs::create_dir_all(&deps_dir)
                     .map_err(|e| format!("cannot create {}: {e}", deps_dir.display()))?;
                 let target = deps_dir.join(&name);
+                let pinned = if !update { existing_lock.get(&name) } else { None };
+                if let Some((locked_url, _)) = pinned {
+                    if locked_url != &url {
+                        return Err(format!(
+                            "dependency `{name}` URL changed from locked `{locked_url}` to `{url}`; run with update to refresh ucell.lock"
+                        ));
+                    }
+                }
                 if target.is_dir() {
                     if update {
                         run_git(&target, &["fetch", "--all", "--tags"])?;
                         checkout_ref(&target, &git_ref)?;
                         updated += 1;
                     } else {
+                        if let Some((_, locked_rev)) = pinned {
+                            let cur = git_head_rev(&target)?;
+                            if &cur != locked_rev {
+                                run_git(&target, &["checkout", "--detach", locked_rev])?;
+                            }
+                        }
                         cached += 1;
                     }
                 } else {
                     clone_git(&url, &target, &git_ref)?;
+                    if let Some((_, locked_rev)) = pinned {
+                        run_git(&target, &["checkout", "--detach", locked_rev])?;
+                    }
                     fetched += 1;
                 }
                 let rev = git_head_rev(&target)?;
@@ -85,7 +103,12 @@ pub fn fetch_deps(cfg: &ProjectConfig, update: bool) -> Result<DepsReport, Strin
         };
 
         // Load transitive dependencies if the dependency has its own ucell.config / rebar.config.
-        if let Ok(sub_cfg) = ProjectConfig::load(&dep_root) {
+        let has_config = ["ucell.config", "rebar.config", "uMakefile", "Emakefile"]
+            .iter()
+            .any(|f| dep_root.join(f).is_file());
+        if has_config {
+            let sub_cfg = ProjectConfig::load(&dep_root)
+                .map_err(|e| format!("invalid config in dependency `{name}`: {e}"))?;
             for (sub_name, sub_spec) in sub_cfg.deps {
                 if !visited.contains(&sub_name) {
                     queue.push_back((sub_name, sub_spec, dep_root.clone()));
@@ -176,4 +199,34 @@ fn git_head_rev(dir: &Path) -> Result<String, String> {
         return Err(format!("git rev-parse HEAD failed in {}", dir.display()));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn load_lock_file(path: &Path) -> Result<BTreeMap<String, (String, String)>, String> {
+    let mut out = BTreeMap::new();
+    if !path.is_file() {
+        return Ok(out);
+    }
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') || !trimmed.contains("{git,") {
+            continue;
+        }
+        let body = trimmed.trim_start_matches('{').trim_end_matches(',').trim_end_matches('}');
+        let Some((name_part, rest)) = body.split_once(',') else { continue };
+        let name = name_part.trim();
+        let Some(git_pos) = rest.find("{git,") else { continue };
+        let after_git = &rest[git_pos + 5..];
+        let mut quotes = after_git.split('"');
+        let _ = quotes.next();
+        let Some(url_raw) = quotes.next() else { continue };
+        let _ = quotes.next();
+        let Some(rev) = quotes.next() else { continue };
+        if !name.is_empty() && !rev.is_empty() {
+            let url = url_raw.replace("\\\"", "\"").replace("\\\\", "\\");
+            out.insert(name.to_owned(), (url, rev.to_owned()));
+        }
+    }
+    Ok(out)
 }

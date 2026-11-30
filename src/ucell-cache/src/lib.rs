@@ -32,9 +32,20 @@ impl ImageCache{
  /// Root directory MUST be controlled by the hosting process, not by
  /// untrusted users or the package itself.
  pub fn open(root:&Path)->Result<Self,Error>{
-  if !root.exists(){fs::create_dir_all(root)?;}
+  match fs::symlink_metadata(root){
+   Ok(meta)=>{
+    if meta.file_type().is_symlink()||!meta.file_type().is_dir(){
+     return Err(Error::InvalidPath);
+    }
+   }
+   Err(e) if e.kind()==io::ErrorKind::NotFound=>{
+    fs::create_dir_all(root)?;
+   }
+   Err(e)=>return Err(Error::Io(e)),
+  }
   let root=root.canonicalize()?;
-  if !root.is_dir()||root.symlink_metadata()?.file_type().is_symlink(){
+  let meta=fs::symlink_metadata(&root)?;
+  if !meta.file_type().is_dir()||meta.file_type().is_symlink(){
    return Err(Error::InvalidPath);
   }
   #[cfg(unix)]
@@ -95,4 +106,22 @@ impl ImageCache{
   Ok(StagedImage{path:output,sha256:codehash,release_id:release})
  }
  pub fn root(&self)->&Path{&self.root}
+}
+
+#[cfg(all(test, unix))]
+mod cache_symlink_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn open_rejects_symlink_root() {
+        let base = std::env::temp_dir().join(format!("ucell-cache-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let real = base.join("real");
+        let link = base.join("link");
+        fs::create_dir_all(&real).unwrap();
+        symlink(&real, &link).unwrap();
+        assert!(matches!(ImageCache::open(&link), Err(Error::InvalidPath)));
+        let _ = fs::remove_dir_all(&base);
+    }
 }

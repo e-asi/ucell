@@ -21,6 +21,7 @@ pub mod actor_checkpoint;
 pub mod actor_inbox;
 pub mod actor_snapshot;
 pub mod actor_dedup;
+mod timing_wheel;
 pub mod wait_registry;
 pub mod async_wake;
 pub mod vm_async_service;

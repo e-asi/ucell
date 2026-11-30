@@ -1,3 +1,5 @@
+> **状态说明（已禁用）**：通用可变 `Shared<T>` 已在 Program / Resident / Shell 三端禁用（见 `src/ucell-eval/src/shared_disabled_tests.rs`），本文仅作历史设计归档，不再作为当前语言能力承诺。
+
 # 泛型 Shared 载荷
 
 2026-11-16。泛型普通函数可以创建、读取、写入、替换、关闭 `Shared<T>`，并把 Shared 放进返回值、容器或闭包。源码继续使用普通 fn/on、request/receive 与隐式挂起。
