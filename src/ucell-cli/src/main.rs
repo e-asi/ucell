@@ -49,7 +49,7 @@ fn read_bounded(path:&Path,limit:u64)->Result<Vec<u8>,String>{
  use std::io::Read;
  let file=fs::File::open(path).map_err(|e|e.to_string())?;
  let mut bytes=Vec::new();
- file.take(limit+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+ file.take(limit.saturating_add(1)).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
  if bytes.len() as u64>limit{
   return Err(format!("file {} exceeds limit of {limit} bytes",path.display()));
  }
@@ -86,16 +86,22 @@ fn files(dir:&Path,root:&Path,depth:usize,total_bytes:&mut u64,output:&mut BTree
 }
 fn pack(args:&[String])->Result<(),String>{
  if args.len()!=8{return Err(usage());}
- let root=Path::new(&args[2]);
- if fs::symlink_metadata(root).map_err(|e|e.to_string())?.file_type().is_symlink(){
-  return Err("symlink package root forbidden".into());
+ let root:std::path::PathBuf=Path::new(&args[2]).components().collect();
+ let root_meta=fs::symlink_metadata(&root).map_err(|e|e.to_string())?;
+ if root_meta.file_type().is_symlink()||!root_meta.is_dir(){
+  return Err("symlink or non-directory package root forbidden".into());
  }
- let manifest=read_bounded(&root.join("ucell.toml"),MAX_MANIFEST_BYTES)?;
+ let manifest_path=root.join("ucell.toml");
+ let manifest_meta=fs::symlink_metadata(&manifest_path).map_err(|e|e.to_string())?;
+ if manifest_meta.file_type().is_symlink()||!manifest_meta.is_file(){
+  return Err("ucell.toml must be a regular non-symlink file".into());
+ }
+ let manifest=read_bounded(&manifest_path,MAX_MANIFEST_BYTES)?;
  let signing=SigningKey::from_bytes(&key_bytes(Path::new(&args[4]))?);
  let counter=args[6].parse::<u64>().map_err(|e|e.to_string())?;
  let mut entries=BTreeMap::new();
  let mut total_bytes=manifest.len() as u64;
- files(root,root,0,&mut total_bytes,&mut entries)?;
+ files(&root,&root,0,&mut total_bytes,&mut entries)?;
  let bundle=Bundle{manifest,target:args[3].clone(),abi_major:1,entries};
  let contents=sign(&bundle,&signing,&args[5],counter).map_err(|e|format!("{e:?}"))?;
  // Never overwrite an existing release artifact.

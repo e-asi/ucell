@@ -64,6 +64,7 @@ pub fn fetch_deps(cfg: &ProjectConfig, update: bool) -> Result<DepsReport, Strin
                 target
             }
             DepSpec::Git { url, git_ref } => {
+                validate_dep_name(&name)?;
                 fs::create_dir_all(&deps_dir)
                     .map_err(|e| format!("cannot create {}: {e}", deps_dir.display()))?;
                 let target = deps_dir.join(&name);
@@ -83,8 +84,11 @@ pub fn fetch_deps(cfg: &ProjectConfig, update: bool) -> Result<DepsReport, Strin
                     } else {
                         if let Some((_, locked_rev)) = pinned {
                             let cur = git_head_rev(&target)?;
-                            if &cur != locked_rev {
-                                run_git(&target, &["checkout", "--detach", locked_rev])?;
+                            if &cur != locked_rev
+                                && run_git(&target, &["checkout", "--detach", locked_rev, "--"]).is_err()
+                            {
+                                run_git(&target, &["fetch", "--all", "--tags"])?;
+                                run_git(&target, &["checkout", "--detach", locked_rev, "--"])?;
                             }
                         }
                         cached += 1;
@@ -92,7 +96,7 @@ pub fn fetch_deps(cfg: &ProjectConfig, update: bool) -> Result<DepsReport, Strin
                 } else {
                     clone_git(&url, &target, &git_ref)?;
                     if let Some((_, locked_rev)) = pinned {
-                        run_git(&target, &["checkout", "--detach", locked_rev])?;
+                        run_git(&target, &["checkout", "--detach", locked_rev, "--"])?;
                     }
                     fetched += 1;
                 }
@@ -201,6 +205,52 @@ fn git_head_rev(dir: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+fn validate_dep_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(format!("invalid dependency name `{name}`"));
+    }
+    Ok(())
+}
+
+fn is_valid_git_sha(rev: &str) -> bool {
+    (rev.len() == 40 || rev.len() == 64) && rev.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_quoted_str(input: &str) -> Result<(String, &str), String> {
+    let s = input.trim_start();
+    let Some(rest) = s.strip_prefix('"') else {
+        return Err("expected quoted string in ucell.lock".into());
+    };
+    let mut out = String::new();
+    let mut chars = rest.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '"' => return Ok((out, &rest[idx + 1..])),
+            '\\' => {
+                let Some((_, esc)) = chars.next() else {
+                    return Err("unterminated escape in ucell.lock".into());
+                };
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    Err("unterminated string in ucell.lock".into())
+}
+
 fn load_lock_file(path: &Path) -> Result<BTreeMap<String, (String, String)>, String> {
     let mut out = BTreeMap::new();
     if !path.is_file() {
@@ -208,25 +258,98 @@ fn load_lock_file(path: &Path) -> Result<BTreeMap<String, (String, String)>, Str
     }
     let text = fs::read_to_string(path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    for line in text.lines() {
+    let mut saw_header = false;
+    let mut saw_footer = false;
+    for (line_no, line) in text.lines().enumerate() {
         let trimmed = line.trim();
-        if !trimmed.starts_with('{') || !trimmed.contains("{git,") {
+        if trimmed.is_empty() || trimmed.starts_with('%') {
             continue;
         }
-        let body = trimmed.trim_start_matches('{').trim_end_matches(',').trim_end_matches('}');
-        let Some((name_part, rest)) = body.split_once(',') else { continue };
+        if !saw_header {
+            if trimmed == "{ucell_lock, 1, [" {
+                saw_header = true;
+                continue;
+            }
+            return Err(format!(
+                "malformed ucell.lock header at line {}: `{trimmed}`",
+                line_no + 1
+            ));
+        }
+        if trimmed == "]}." {
+            saw_footer = true;
+            continue;
+        }
+        if saw_footer {
+            return Err(format!("trailing content after ucell.lock footer at line {}", line_no + 1));
+        }
+        let entry = trimmed.strip_suffix(',').unwrap_or(trimmed);
+        let Some(inner) = entry.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+            return Err(format!("malformed ucell.lock entry at line {}", line_no + 1));
+        };
+        let Some((name_part, rest)) = inner.split_once(',') else {
+            return Err(format!("malformed ucell.lock entry at line {}", line_no + 1));
+        };
         let name = name_part.trim();
-        let Some(git_pos) = rest.find("{git,") else { continue };
-        let after_git = &rest[git_pos + 5..];
-        let mut quotes = after_git.split('"');
-        let _ = quotes.next();
-        let Some(url_raw) = quotes.next() else { continue };
-        let _ = quotes.next();
-        let Some(rev) = quotes.next() else { continue };
-        if !name.is_empty() && !rev.is_empty() {
-            let url = url_raw.replace("\\\"", "\"").replace("\\\\", "\\");
-            out.insert(name.to_owned(), (url, rev.to_owned()));
+        validate_dep_name(name)?;
+        let Some(git_inner) = rest
+            .trim()
+            .strip_prefix("{git,")
+            .and_then(|s| s.strip_suffix('}'))
+        else {
+            return Err(format!("malformed git spec in ucell.lock at line {}", line_no + 1));
+        };
+        let (url, after_url) = parse_quoted_str(git_inner)?;
+        let Some(after_comma) = after_url.trim_start().strip_prefix(',') else {
+            return Err(format!("missing rev comma in ucell.lock at line {}", line_no + 1));
+        };
+        let (rev, trailing) = parse_quoted_str(after_comma)?;
+        if !trailing.trim().is_empty() {
+            return Err(format!("unexpected trailing tokens in ucell.lock at line {}", line_no + 1));
+        }
+        if !is_valid_git_sha(&rev) {
+            return Err(format!("invalid locked git revision `{rev}` at line {}", line_no + 1));
+        }
+        if out.insert(name.to_owned(), (url, rev)).is_some() {
+            return Err(format!("duplicate dependency `{name}` in ucell.lock"));
         }
     }
+    if !saw_header || !saw_footer {
+        return Err("incomplete ucell.lock file".into());
+    }
     Ok(out)
+}
+
+#[cfg(test)]
+mod lock_security_tests {
+    use super::*;
+
+    #[test]
+    fn load_lock_file_roundtrips_escaped_quotes_and_rejects_tampering() {
+        let dir = std::env::temp_dir().join(format!("ucell-lock-sec-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let good = dir.join("good.lock");
+        fs::write(
+            &good,
+            format!("%% Auto-generated\n{{ucell_lock, 1, [\n  {{demo, {{git, \"https://example.com/a\\\"b.git\", \"{sha}\"}}}}\n]}}.\n"),
+        )
+        .unwrap();
+        let parsed = load_lock_file(&good).expect("valid lock should parse");
+        assert_eq!(parsed.get("demo").unwrap().0, "https://example.com/a\"b.git");
+        assert_eq!(parsed.get("demo").unwrap().1, sha);
+
+        let bad_sha = dir.join("bad_sha.lock");
+        fs::write(
+            &bad_sha,
+            "{ucell_lock, 1, [\n  {demo, {git, \"https://example.com/a.git\", \"--upload-pack=evil\"}}\n]}.\n",
+        )
+        .unwrap();
+        assert!(load_lock_file(&bad_sha).is_err());
+
+        let bad_line = dir.join("bad_line.lock");
+        fs::write(&bad_line, "{ucell_lock, 1, [\n  corrupted_entry\n]}.\n").unwrap();
+        assert!(load_lock_file(&bad_line).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

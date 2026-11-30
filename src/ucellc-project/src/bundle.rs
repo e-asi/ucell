@@ -70,23 +70,25 @@ fn write_str(out: &mut Vec<u8>, s: &str) {
 }
 
 fn read_u32(bytes: &[u8], pos: &mut usize) -> Result<u32, String> {
-    if *pos + 4 > bytes.len() {
+    let end = pos.checked_add(4).ok_or_else(|| "u32 offset overflow".to_owned())?;
+    if end > bytes.len() {
         return Err("unexpected EOF reading u32".into());
     }
-    let val = u32::from_le_bytes(bytes[*pos..*pos + 4].try_into().unwrap());
-    *pos += 4;
+    let val = u32::from_le_bytes(bytes[*pos..end].try_into().unwrap());
+    *pos = end;
     Ok(val)
 }
 
 fn read_str(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
     let len = read_u32(bytes, pos)? as usize;
-    if *pos + len > bytes.len() {
+    let end = pos.checked_add(len).ok_or_else(|| "string length overflow".to_owned())?;
+    if end > bytes.len() {
         return Err("unexpected EOF reading string".into());
     }
-    let s = std::str::from_utf8(&bytes[*pos..*pos + len])
+    let s = std::str::from_utf8(&bytes[*pos..end])
         .map_err(|_| "invalid UTF-8 in artifact".to_owned())?
         .to_owned();
-    *pos += len;
+    *pos = end;
     Ok(s)
 }
 
@@ -104,7 +106,7 @@ fn encode_ucm(module_name: &str, source: &str) -> Vec<u8> {
 }
 
 fn check_ucm_cache(path: &Path, expected_hash: u64) -> bool {
-    let Ok(bytes) = fs::read(path) else { return false; };
+    let Ok(bytes) = read_bounded_file(path, MAX_UCP_BYTES) else { return false; };
     if bytes.len() < 4 + 4 + 8 + 8 {
         return false;
     }
@@ -306,7 +308,7 @@ fn read_bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     let file = fs::File::open(path)
         .map_err(|e| format!("cannot read package {}: {e}", path.display()))?;
     let mut raw = Vec::new();
-    file.take(limit + 1)
+    file.take(limit.saturating_add(1))
         .read_to_end(&mut raw)
         .map_err(|e| format!("cannot read package {}: {e}", path.display()))?;
     if raw.len() as u64 > limit {

@@ -47,31 +47,36 @@ impl Default for Gate{
 pub(super) type AdmissionGuard<'a>=std::sync::MutexGuard<'a,Option<(u64,ReleasePhase)>>;
 pub(super) struct GateTicket<'a>{
  gate:&'a Gate,
- shard:usize,
+ shard:Option<usize>,
  _guard:Option<AdmissionGuard<'a>>,
 }
 impl Drop for GateTicket<'_>{
  #[inline]
  fn drop(&mut self){
-  self.gate.inflight[self.shard].0.fetch_sub(1,Ordering::Release);
+  if let Some(shard)=self.shard{
+   self.gate.inflight[shard].0.fetch_sub(1,Ordering::Release);
+  }
  }
 }
 impl Gate{
  #[inline]
  pub(super) fn admit(&self,continuation:bool)->Result<GateTicket<'_>,Fault>{
   let shard=gate_shard();
-  // SeqCst pairs with `active.store(true, SeqCst)` in `CatalogUpgrade::queue`
-  // so no fast-path admission can slip past `prepare()`'s `has_inflight()` check.
+  // Full SeqCst Dekker pair with `active.store(true, SeqCst)` in `CatalogUpgrade::queue`
+  // and `inflight.load(SeqCst)` in `prepare()` so no fast-path admission can slip past.
   self.inflight[shard].0.fetch_add(1,Ordering::SeqCst);
-  let mut ticket=GateTicket{gate:self,shard,_guard:None};
-  if !self.active.load(Ordering::Acquire){return Ok(ticket);}
+  if !self.active.load(Ordering::SeqCst){
+   return Ok(GateTicket{gate:self,shard:Some(shard),_guard:None});
+  }
+  // Release fast-path inflight count before waiting on `self.state` so rejected
+  // external traffic cannot starve `prepare()`'s `has_inflight()` drain check.
+  self.inflight[shard].0.fetch_sub(1,Ordering::Release);
   let guard=lock(&self.state);
   if guard.as_ref().is_some_and(|(_,phase)|!continuation||*phase!=ReleasePhase::Draining){
    drop(guard);
    return Err(invalid("Actor group publication is fencing new admission"));
   }
-  ticket._guard=Some(guard);
-  Ok(ticket)
+  Ok(GateTicket{gate:self,shard:None,_guard:Some(guard)})
  }
  pub(super) fn has_inflight(&self)->bool{
   self.inflight.iter().any(|c|c.0.load(Ordering::SeqCst)!=0)

@@ -153,7 +153,10 @@ fn main(): i64 ->
 fn single_generator_list_comprehension_presizes_capacity_and_matches_backends() {
     let source = r#"
 fn main(): i64 ->
-    items = [10, 20, 30],
+    items: Vec<i64> = vec:new(),
+    vec:push(items, 10),
+    vec:push(items, 20),
+    vec:push(items, 30),
     doubled: Vec<i64> = [x * 2 || x <- items],
     doubled[0] + doubled[1] + doubled[2].
 "#;
@@ -161,17 +164,50 @@ fn main(): i64 ->
     let ast = prepare_native_program(ast).expect("prepare");
     let mir = ucellc_mir::nested::lower(&ast).expect("lower");
     let main_fn = mir.iter().find(|f| f.name == "main").expect("main");
-    let has_len = main_fn
+    let len_dests: Vec<_> = main_fn
         .blocks
         .iter()
         .flat_map(|b| &b.operations)
-        .any(|op| matches!(op, ucellc_mir::nested::Op::Len { .. }));
-    assert!(has_len, "single-generator list comprehension should pre-size capacity from source len");
+        .filter_map(|op| match op {
+            ucellc_mir::nested::Op::Len { dest, .. } => Some(*dest),
+            _ => None,
+        })
+        .collect();
+    let presized = main_fn
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .any(|op| match op {
+            ucellc_mir::nested::Op::VecNew { capacity, .. } => len_dests.contains(capacity),
+            _ => false,
+        });
+    assert!(presized, "single-generator list comprehension from Vec should pre-size VecNew capacity from Op::Len");
 
     let (interp, bytecode, jit) = run_sync_engines(source);
     assert_eq!(interp.reply, Some(V::I64(120)));
     assert_eq!(bytecode.reply, Some(V::I64(120)));
     assert_eq!(jit.reply, Some(V::I64(120)));
+}
+
+#[test]
+fn for_comprehension_with_mutated_captured_var_preserves_eager_semantics() {
+    let source = r#"
+fn main(): i64 ->
+    items = [1, 2, 3],
+    factor: i64 = 10,
+    total: i64 = 0,
+    for v in [x * factor || x <- items] {
+        factor = factor + 100;
+        total = total + v
+    },
+    total.
+"#;
+    // Eager comprehension uses factor=10 for all elements: 10 + 20 + 30 = 60.
+    // Incorrect fusion would see factor=10, 110, 210 -> 860.
+    let (interp, bytecode, jit) = run_sync_engines(source);
+    assert_eq!(interp.reply, Some(V::I64(60)));
+    assert_eq!(bytecode.reply, Some(V::I64(60)));
+    assert_eq!(jit.reply, Some(V::I64(60)));
 }
 
 #[test]

@@ -801,7 +801,7 @@ impl<'program> Lower<'program>{
     let capacity=match qualifiers{
      [Qualifier::Generate{iterable:Expr::Variable(name),..}]=>{
       if let Some(&src)=self.locals.get(name){
-       if matches!(self.kinds[src.0],ValueShape::Vector(_)|ValueShape::Array(_,_)|ValueShape::Slice(_)){
+       if matches!(self.kinds[src.0],ValueShape::Vector(_)|ValueShape::Slice(_)){
         self.length(src)?
        }else{self.expr(&Expr::Integer(0),&ValueShape::U64)?}
       }else{self.expr(&Expr::Integer(0),&ValueShape::U64)?}
@@ -1285,7 +1285,9 @@ impl<'program> Lower<'program>{
      }
      ("len"|"str_len",[value]) if *expected==ValueShape::U64=>{
       if name=="len"{
-       if let Expr::Comprehension{output:ComprehensionOutput::List(elem),qualifiers}=value{
+       let mut inner=value;
+       while let Expr::Group(g)=inner{inner=g;}
+       if let Expr::Comprehension{output:ComprehensionOutput::List(elem),qualifiers}=inner{
         return self.len_comprehension(elem,qualifiers);
        }
       }
@@ -2107,55 +2109,84 @@ impl<'program> Lower<'program>{
   }
   Ok(())
  }
- fn can_fuse_for_comprehension(loop_var:&str,qualifiers:&[Qualifier],body:&[Statement])->bool{
+ fn can_fuse_for_comprehension(loop_var:&str,elem:&Expr,qualifiers:&[Qualifier],body:&[Statement])->bool{
+  // Strict semantic-preserving fusion:
+  // 1) Exactly one generator whose iterable is a bare variable;
+  // 2) `elem` and all `Filter` expressions are strictly pure, trap-free, and only reference
+  //    generator bindings + literals (never external mutable vars, calls, or `/` `%` traps);
+  // 3) `body` neither mutates the iterable variable nor declares/shadows/references generator bindings.
+  fn is_pure_local_expr(expr:&Expr,allowed:&[&str])->bool{
+   match expr{
+    Expr::Integer(_)|Expr::Float(_)|Expr::Boolean(_)|Expr::String(_)|Expr::Char(_)|Expr::Atom(_)=>true,
+    Expr::Variable(v)=>allowed.contains(&v.as_str()),
+    Expr::Group(inner)=>is_pure_local_expr(inner,allowed),
+    Expr::Unary{operator,operand}=>matches!(operator.as_str(),"-"|"!"|"~")&&is_pure_local_expr(operand,allowed),
+    Expr::Binary{operator,left,right}=>{
+     matches!(operator.as_str(),"+"|"-"|"*"|"=="|"!="|"<"|"<="|">"|">="|"&&"|"||"|"&"|"|"|"^")
+      &&is_pure_local_expr(left,allowed)&&is_pure_local_expr(right,allowed)
+    }
+    _=>false,
+   }
+  }
+  fn expr_touches_any(expr:&Expr,vars:&[&str])->bool{
+   match expr{
+    Expr::Variable(v)=>vars.contains(&v.as_str()),
+    Expr::Group(e)|Expr::Unary{operand:e,..}|Expr::Field{base:e,..}=>expr_touches_any(e,vars),
+    Expr::Binary{left,right,..}|Expr::Index{base:left,index:right}=>expr_touches_any(left,vars)||expr_touches_any(right,vars),
+    Expr::Call{arguments,..}=>arguments.iter().any(|a|expr_touches_any(a,vars)),
+    Expr::Case{scrutinee,arms}=>expr_touches_any(scrutinee,vars)||arms.iter().any(|a|body_touches_any(&a.body,vars)),
+    _=>true, // conservative for complex/nested expressions
+   }
+  }
+  fn body_touches_any(stmts:&[Statement],vars:&[&str])->bool{
+   stmts.iter().any(|s|match s{
+    Statement::Let{name,value,..}=>vars.contains(&name.as_str())||expr_touches_any(value,vars),
+    Statement::Expr(e)=>expr_touches_any(e,vars),
+    Statement::Return(e)=>e.as_ref().is_some_and(|v|expr_touches_any(v,vars)),
+    Statement::Block(b)=>body_touches_any(b,vars),
+    Statement::While{condition,body}=>expr_touches_any(condition,vars)||body_touches_any(body,vars),
+    Statement::For{name,iterable,body}=>vars.contains(&name.as_str())||expr_touches_any(iterable,vars)||body_touches_any(body,vars),
+    Statement::If{condition,then_body,else_body}=>expr_touches_any(condition,vars)||body_touches_any(then_body,vars)||body_touches_any(else_body,vars),
+    Statement::Match{scrutinee,arms}=>expr_touches_any(scrutinee,vars)||arms.iter().any(|a|body_touches_any(&a.body,vars)),
+    Statement::Break|Statement::Continue=>false,
+   })
+  }
   let mut generators=0usize;
-  let mut source_vars:Vec<&str>=Vec::new();
+  let mut gen_vars:Vec<&str>=Vec::new();
+  let mut forbidden_in_body:Vec<&str>=Vec::new();
   for q in qualifiers{
    match q{
     Qualifier::Generate{name:b,iterable}|Qualifier::BinaryGenerate{name:b,iterable}=>{
      generators+=1;
+     let Expr::Variable(v)=iterable else{return false;};
      if loop_var!="_" && b==loop_var{return false;}
-     if let Expr::Variable(v)=iterable{source_vars.push(v.as_str());}
+     if b!="_"{gen_vars.push(b.as_str());forbidden_in_body.push(b.as_str());}
+     forbidden_in_body.push(v.as_str());
     }
     Qualifier::MapGenerate{key,value,iterable}=>{
      generators+=1;
+     let Expr::Variable(v)=iterable else{return false;};
      if loop_var!="_" && (key==loop_var || value==loop_var){return false;}
-     if let Expr::Variable(v)=iterable{source_vars.push(v.as_str());}
+     if key!="_"{gen_vars.push(key.as_str());forbidden_in_body.push(key.as_str());}
+     if value!="_"{gen_vars.push(value.as_str());forbidden_in_body.push(value.as_str());}
+     forbidden_in_body.push(v.as_str());
     }
-    Qualifier::Filter(_)=>{}
+    Qualifier::Filter(cond)=>{
+     if !is_pure_local_expr(cond,&gen_vars){return false;}
+    }
    }
   }
-  if generators!=1{return false;}
-  fn body_mutates_any(stmts:&[Statement],vars:&[&str])->bool{
-   stmts.iter().any(|s|match s{
-    Statement::Expr(Expr::Binary{operator,left,..})
-     if matches!(operator.as_str(),"="|"+="|"-="|"*="|"/="|"%=")=>{
-     let mut cur=left.as_ref();
-     loop{match cur{
-      Expr::Variable(v)=>return vars.contains(&v.as_str()),
-      Expr::Field{base,..}|Expr::Index{base,..}=>cur=base.as_ref(),
-      _=>return false,
-     }}
-    }
-    Statement::Expr(Expr::Call{arguments,..})=>{
-     arguments.first().is_some_and(|arg|matches!(arg,Expr::Variable(v) if vars.contains(&v.as_str())))
-    }
-    Statement::Block(b)|Statement::While{body:b,..}|Statement::For{body:b,..}=>body_mutates_any(b,vars),
-    Statement::If{then_body,else_body,..}=>body_mutates_any(then_body,vars)||body_mutates_any(else_body,vars),
-    Statement::Match{arms,..}=>arms.iter().any(|a|body_mutates_any(&a.body,vars)),
-    _=>false,
-   })
-  }
-  !body_mutates_any(body,&source_vars)
+  if generators!=1 || !is_pure_local_expr(elem,&gen_vars){return false;}
+  !body_touches_any(body,&forbidden_in_body)
  }
  fn for_statement(&mut self,name:&str,iterable:&Expr,body:&[Statement],fresh_output:Option<&str>)->Result<()>{
   if self.recoverable&&!self.actor_vm{return fail("for traversal is not supported in native Actor handlers");}
   if name!="_"&&self.locals.contains_key(name){return fail("for binding shadows an existing local");}
   if fresh_output.is_none(){
    if let Expr::Comprehension{output:ComprehensionOutput::List(elem),qualifiers}=iterable{
-    if Self::can_fuse_for_comprehension(name,qualifiers,body){
+    if Self::can_fuse_for_comprehension(name,elem,qualifiers,body){
      self.comprehension_scope(qualifiers)?;
-     let prefix=format!(" fuse_for_{}",self.kinds.len());
+     let prefix=format!("\0fuse_for_{}",self.kinds.len());
      let mut inner=Vec::with_capacity(body.len()+1);
      if name!="_"{
       inner.push(Statement::Let{name:name.to_owned(),ty:None,value:elem.as_ref().clone()});
@@ -2434,9 +2465,17 @@ impl<'program> Lower<'program>{
     self.if_statement(condition,then_body,else_body,false),
    Statement::Match{scrutinee,arms}=>self.match_statement(scrutinee,arms),
    Statement::Expr(Expr::Case{scrutinee,arms})=>self.match_statement(scrutinee,arms),
-   Statement::Expr(Expr::Comprehension{output,qualifiers})
-    if ucellc_parser::comprehension::can_discard_comprehension(output)=>
-    self.discard_comprehension(output,qualifiers),
+   Statement::Expr(expr)
+    if {
+     let mut inner=expr;
+     while let Expr::Group(g)=inner{inner=g;}
+     matches!(inner,Expr::Comprehension{output,..} if ucellc_parser::comprehension::can_discard_comprehension(output))
+    }=>{
+     let mut inner=expr;
+     while let Expr::Group(g)=inner{inner=g;}
+     let Expr::Comprehension{output,qualifiers}=inner else{unreachable!()};
+     self.discard_comprehension(output,qualifiers)
+    }
    Statement::Expr(expr)=>{
     let kind=self.infer(expr)?;
     self.expr(expr,&kind)?;

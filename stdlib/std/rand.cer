@@ -23,9 +23,11 @@ next_u64(st: State): {u64, State} ->
 
 /// 无偏拒绝采样：返回 `[0, span - 1]` 内的均匀随机整数（`span >= 1`）。
 uniform_below(span: u64, st: State): {u64, State} ->
+    if span <= 1 -> return {0, st}; end,
     max_u64: u64 = 18446744073709551615,
     rem = ((max_u64 - span) + 1) % span,
-    cur = st,
+    one: u64 = 1,
+    cur = if st.seed == 0 -> State { seed: one }; _ -> st end,
     out: u64 = 0,
     while true {
         {raw, next} = next_u64(cur);
@@ -83,5 +85,5 @@ shuffle<T>(xs: Vec<T>, st: State): {Vec<T>, State} ->
 pick<T>(xs: Vec<T>, st: State): {Option<T>, State} ->
     n = len(xs),
     if n == 0 -> return {None, st}; end,
-    {raw, next} = next_u64(st),
-    {Some(clone(xs[raw % n])), next}.
+    {idx, next} = uniform_below(n, st),
+    {Some(clone(xs[idx])), next}.

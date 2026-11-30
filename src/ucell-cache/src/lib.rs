@@ -31,19 +31,42 @@ fn verify_regular(path:&Path,expected:&[u8;32])->Result<(),Error>{
 impl ImageCache{
  /// Root directory MUST be controlled by the hosting process, not by
  /// untrusted users or the package itself.
+ fn reject_symlinks_in_path(path:&Path)->Result<(),Error>{
+  // Rebuild path from components so trailing `/` cannot dereference a symlink under POSIX lstat,
+  // and check every existing prefix so ancestor symlinks are rejected before create_dir_all.
+  let mut cur=PathBuf::new();
+  for comp in path.components(){
+   cur.push(comp);
+   if matches!(comp,std::path::Component::RootDir|std::path::Component::Prefix(_)|std::path::Component::CurDir){
+    continue;
+   }
+   match fs::symlink_metadata(&cur){
+    Ok(meta)=>{
+     if meta.file_type().is_symlink()||!meta.file_type().is_dir(){
+      return Err(Error::InvalidPath);
+     }
+    }
+    Err(e) if e.kind()==io::ErrorKind::NotFound=>break,
+    Err(e)=>return Err(Error::Io(e)),
+   }
+  }
+  Ok(())
+ }
  pub fn open(root:&Path)->Result<Self,Error>{
-  match fs::symlink_metadata(root){
+  Self::reject_symlinks_in_path(root)?;
+  let normalized:PathBuf=root.components().collect();
+  match fs::symlink_metadata(&normalized){
    Ok(meta)=>{
     if meta.file_type().is_symlink()||!meta.file_type().is_dir(){
      return Err(Error::InvalidPath);
     }
    }
    Err(e) if e.kind()==io::ErrorKind::NotFound=>{
-    fs::create_dir_all(root)?;
+    fs::create_dir_all(&normalized)?;
    }
    Err(e)=>return Err(Error::Io(e)),
   }
-  let root=root.canonicalize()?;
+  let root=normalized.canonicalize()?;
   let meta=fs::symlink_metadata(&root)?;
   if !meta.file_type().is_dir()||meta.file_type().is_symlink(){
    return Err(Error::InvalidPath);

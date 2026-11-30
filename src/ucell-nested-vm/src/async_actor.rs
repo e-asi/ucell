@@ -931,10 +931,12 @@ impl Actor{
    }));
   }
  pub fn shutdown(&mut self){
+  self.flush_hot_state();
   self.closed=true;
   if let Some(buffers)=self.spare_buffers.take(){(*buffers).recycle();}
   self.cached_burst=None;
   self.hot_state=None;
+  self.last_options=None;
   self.discard_pending_upgrade();self.cancel_current();self.queue.clear();self.queued_bytes=0;
  }
 }

@@ -185,7 +185,7 @@ impl Owner{
   core.track_output(local.clone());
   Ok(Arc::new_cyclic(|weak|ScheduledActor{id,owner:self.this.clone(),this:weak.clone(),scheduler:self.scheduler.clone(),
    waits:Arc::clone(&self.waits),exits:Arc::clone(&self.exits),timeout:self.config.await_timeout,defaults:Arc::clone(&self.defaults),gate:Arc::clone(&self.gate),
-   mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),direct_refs:std::sync::OnceLock::new(),cancel_pending:AtomicBool::new(false),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),
+   mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),direct_refs:std::sync::OnceLock::new(),last_direct_ref_bytes:AtomicUsize::new(0),cancel_pending:AtomicBool::new(false),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),
    state:Mutex::new(State{core,owns_resources:false,scheduled:false,wait:None,direct_receive:None,last_direct_ref:None,effect:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None}),concurrent:self.concurrent.clone(),io,local,process:self.config.process.clone(),actor_type,fail_stop,isolated}))
  }
  pub(crate) fn spawn_managed(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
@@ -202,11 +202,15 @@ impl Owner{
  }
  pub(crate) fn validate_actor(&self,id:u64,actor_type:u128)->Result<(),Fault>{
   if self.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
-  if self.directory.get(id).is_some_and(|actor|actor.actor_type==actor_type&&!actor.is_closed()){Ok(())}else{Err(invalid("stale ActorRef or Actor type mismatch"))}
+  if self.directory.get(id).is_some_and(|actor|actor.actor_type==actor_type&&!actor.is_closed()){Ok(())}
+  else if self.closed_atomic.load(Ordering::Acquire){Err(Fault::Cancelled)}
+  else{Err(invalid("stale ActorRef or Actor type mismatch"))}
  }
  pub(crate) fn stop_actor(&self,id:u64,actor_type:u128,caller:u64,context:Options)->Result<(),Fault>{
   if self.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
-  let actor=self.directory.get(id).filter(|actor|actor.actor_type==actor_type&&!actor.is_closed()).ok_or_else(||invalid("stale ActorRef or Actor type mismatch"))?;
+  let Some(actor)=self.directory.get(id).filter(|actor|actor.actor_type==actor_type&&!actor.is_closed()) else{
+   return Err(if self.closed_atomic.load(Ordering::Acquire){Fault::Cancelled}else{invalid("stale ActorRef or Actor type mismatch")});
+  };
   if id==caller{actor.stop_after_turn();return Ok(());}
   actor.stop_with_context(ExitReason::Stopped,Some(context));Ok(())
  }
@@ -288,10 +292,12 @@ impl Service{
   self.owner.spawn(plan,image,capacity)
  }
  pub fn remove(&self,id:u64)->bool{
+  if self.owner.closed_atomic.load(Ordering::Acquire){return false;}
   let Ok(_gate)=self.owner.gate.admit(false)else{return false};
   if let Some(actor)=self.owner.directory.get(id){actor.stop_with_reason(ExitReason::Shutdown);true}else{false}
  }
  pub fn stop(&self,id:u64)->bool{
+  if self.owner.closed_atomic.load(Ordering::Acquire){return false;}
   let Ok(_gate)=self.owner.gate.admit(false)else{return false};
   if let Some(actor)=self.owner.directory.get(id){actor.stop_with_reason(ExitReason::Stopped);true}else{false}
  }
@@ -397,11 +403,11 @@ impl DirectRefBox{
   }
   Ok(())
  }
- fn store_reply(&mut self,reference:&ucell_mailbox::Reference,res:Result<Option<Value>,Fault>,arrived:Instant)->bool{
+ fn store_reply(&mut self,reference:&ucell_mailbox::Reference,res:Result<Option<Value>,Fault>,arrived:Instant,inline_bytes:usize)->bool{
   let Some(entry)=self.entries.get_mut(reference) else{return false;};
   let bytes=direct_reply_bytes(&res);
   let base=self.reply_bytes.saturating_sub(entry.reply_bytes);
-  if base.saturating_add(bytes)>DIRECT_REF_REPLY_BUDGET{
+  if base.saturating_add(inline_bytes).saturating_add(bytes)>DIRECT_REF_REPLY_BUDGET{
    self.reply_bytes=base;
    entry.reply_bytes=0;
    entry.result=Some((Err(Fault::MemoryExceeded),arrived));
@@ -527,6 +533,7 @@ pub struct ScheduledActor{
  mailbox_quota:Option<Arc<MailboxQuota>>,
  direct_inbox:crate::mpsc_inbox::MpscInbox<DirectMessage>,
  direct_refs:std::sync::OnceLock<Arc<Mutex<DirectRefBox>>>,
+ last_direct_ref_bytes:AtomicUsize,
  cancel_pending:AtomicBool,
  scheduled_atomic:AtomicBool,
  closed_atomic:AtomicBool,
@@ -795,7 +802,7 @@ impl ScheduledActor{
   // A producer already inside push may still publish during close; the
   // inbox destructor retires that remaining prefix when its last owner drops.
   while let Some(message)=unsafe{self.direct_inbox.pop_ready()}{drop(message);}
-  state.last_direct_ref=None;
+  state.last_direct_ref=None;self.last_direct_ref_bytes.store(0,Ordering::Release);
   if let Some(refs)=self.direct_refs.get(){
    let drained=lock(refs).drain_all();
    for entry in drained{entry.cancel();}
@@ -976,7 +983,8 @@ impl ScheduledActor{
         let caller_weak=self.this.clone();
         let refs_cb=Arc::clone(&refs);
         let cb:Box<dyn FnOnce(Result<Option<Value>,Fault>)+Send>=Box::new(move |res|{
-         let wake=lock(&refs_cb).store_reply(&reference,res,Instant::now());
+         let inline_bytes=caller_weak.upgrade().map_or(0,|c|c.last_direct_ref_bytes.load(Ordering::Acquire));
+         let wake=lock(&refs_cb).store_reply(&reference,res,Instant::now(),inline_bytes);
          if wake{
           if let Some(caller)=caller_weak.upgrade(){caller.schedule_atomic();}
          }
@@ -1002,6 +1010,7 @@ impl ScheduledActor{
          }else{
           (res,bytes)
          };
+         self.last_direct_ref_bytes.store(reply_bytes,Ordering::Release);
          state.last_direct_ref=Some(Box::new(CompletedDirectRef{
           reference,actor_type:target_type,handler,result,reply_bytes,arrived:Instant::now(),
          }));
@@ -1036,7 +1045,7 @@ impl ScheduledActor{
        if last.actor_type!=target_type||last.handler!=handler{
         return Err(invalid("receive reply schema differs; message retained at its original position"));
        }
-       let last=state.last_direct_ref.take().unwrap();
+       let last=state.last_direct_ref.take().unwrap();self.last_direct_ref_bytes.store(0,Ordering::Release);
        let reply=format_direct_receive_reply(last.result,unwrap)?;
        return state.core.resume(request.ticket,reply).map_err(|e|crate::async_actor::fault(&e));
       }
@@ -1081,7 +1090,7 @@ impl ScheduledActor{
      if local_handle.is_direct_cancel_request(&request.callee){
       let selected=parse_ref_value(&request.arguments[0])?;
       if state.last_direct_ref.as_ref().is_some_and(|last|last.reference==selected){
-       state.last_direct_ref=None;
+       state.last_direct_ref=None;self.last_direct_ref_bytes.store(0,Ordering::Release);
        return state.core.resume(request.ticket,Some(Value::Bool(true))).map_err(|e|crate::async_actor::fault(&e));
       }
       if let Some(refs)=self.direct_refs.get(){
@@ -1227,15 +1236,41 @@ impl ScheduledActor{
   Some(Effect{request,waits:Arc::clone(&self.waits),ticket,id,submitted:false,options,owner:self.this.clone(),scope:state.core.current_lifetime()?,created:Instant::now(),operation_deadline:None})
  }
 }
+struct SmallCalleeKey{
+ inline:[u8;64],
+ len:u16,
+ overflow:Option<Box<str>>,
+}
+impl SmallCalleeKey{
+ const fn empty()->Self{Self{inline:[0;64],len:0,overflow:None}}
+ #[inline]
+ fn matches(&self,s:&str)->bool{
+  if let Some(ov)=&self.overflow{return ov.as_ref()==s;}
+  let bytes=s.as_bytes();
+  bytes.len()==self.len as usize&&&self.inline[..self.len as usize]==bytes
+ }
+ #[inline]
+ fn set(&mut self,s:&str){
+  let bytes=s.as_bytes();
+  if bytes.len()<=64{
+   self.inline[..bytes.len()].copy_from_slice(bytes);
+   self.len=bytes.len() as u16;
+   self.overflow=None;
+  }else{
+   self.len=0;
+   self.overflow=Some(s.into());
+  }
+ }
+}
 struct InlineSendCache{
- callee:String,
+ callee:SmallCalleeKey,
  target_type:u128,
  handler:u32,
  slot:u64,
  target:Option<Arc<ScheduledActor>>,
 }
 struct InlineRecvCache{
- callee:String,
+ callee:SmallCalleeKey,
  target_type:u128,
  handler:u32,
  unwrap:bool,
@@ -1260,9 +1295,9 @@ impl<'a> InlineSendCtx<'a>{
    local:actor.local.as_ref(),
    uses_wait_any,
    last_direct_ref:std::cell::RefCell::new(last_direct_ref.map(|value| *value)),
-   cache:std::cell::RefCell::new(InlineSendCache{callee:String::new(),target_type:0,handler:0,slot:u64::MAX,target:None}),
-   req_cache:std::cell::RefCell::new(InlineSendCache{callee:String::new(),target_type:0,handler:0,slot:u64::MAX,target:None}),
-   recv_cache:std::cell::RefCell::new(InlineRecvCache{callee:String::new(),target_type:0,handler:0,unwrap:false}),
+   cache:std::cell::RefCell::new(InlineSendCache{callee:SmallCalleeKey::empty(),target_type:0,handler:0,slot:u64::MAX,target:None}),
+   req_cache:std::cell::RefCell::new(InlineSendCache{callee:SmallCalleeKey::empty(),target_type:0,handler:0,slot:u64::MAX,target:None}),
+   recv_cache:std::cell::RefCell::new(InlineRecvCache{callee:SmallCalleeKey::empty(),target_type:0,handler:0,unwrap:false}),
   }
  }
  fn take_last_ref(&self)->Option<Box<CompletedDirectRef>>{self.last_direct_ref.borrow_mut().take().map(Box::new)}
@@ -1281,18 +1316,18 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
    Some(copy)
   };
   let mut cache=self.cache.borrow_mut();
-  if cache.target_type!=0&&cache.callee==callee&&cache.slot==slot{
+  if cache.target_type!=0&&cache.callee.matches(callee)&&cache.slot==slot{
    if let Some(target)=cache.target.as_ref(){
     if !target.closed_atomic.load(Ordering::Acquire){
      return target.try_send_direct(cache.handler,arguments,opts);
     }
    }
   }
-  let (target_type,handler)=if cache.target_type!=0&&cache.callee==callee{
+  let (target_type,handler)=if cache.target_type!=0&&cache.callee.matches(callee){
    (cache.target_type,cache.handler)
   }else{
    let resolved=local.resolve_direct_send(callee).ok_or_else(||invalid("unknown direct send operation"))?;
-   cache.callee.clear();cache.callee.push_str(callee);cache.target_type=resolved.0;cache.handler=resolved.1;
+   cache.callee.set(callee);cache.target_type=resolved.0;cache.handler=resolved.1;
    resolved
   };
   let Some(target)=owner.directory.get(slot).filter(|actor|actor.actor_type==target_type) else{
@@ -1317,7 +1352,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   if slot==self.actor.id{return Ok(InlineOpOutcome::Suspend);}
   let (target_type,handler,target)={
    let mut cache=self.req_cache.borrow_mut();
-   if cache.target_type!=0&&cache.callee==callee&&cache.slot==slot{
+   if cache.target_type!=0&&cache.callee.matches(callee)&&cache.slot==slot{
     if let Some(target)=cache.target.as_ref(){
      if !target.closed_atomic.load(Ordering::Acquire){
       (cache.target_type,cache.handler,Arc::clone(target))
@@ -1336,11 +1371,11 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
      (cache.target_type,cache.handler,target)
     }
    }else{
-    let (tt,h)=if cache.target_type!=0&&cache.callee==callee{
+    let (tt,h)=if cache.target_type!=0&&cache.callee.matches(callee){
      (cache.target_type,cache.handler)
     }else{
      let Some(resolved)=local.resolve_direct_request(callee) else{return Ok(InlineOpOutcome::Suspend);};
-     cache.callee.clear();cache.callee.push_str(callee);cache.target_type=resolved.0;cache.handler=resolved.1;
+     cache.callee.set(callee);cache.target_type=resolved.0;cache.handler=resolved.1;
      resolved
     };
     let Some(target)=owner.directory.get(slot).filter(|a|a.actor_type==tt) else{
@@ -1372,7 +1407,8 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
    let caller_weak=self.actor.this.clone();
    let refs_cb=Arc::clone(&refs);
    let cb:Box<dyn FnOnce(Result<Option<Value>,Fault>)+Send>=Box::new(move |res|{
-    let wake=lock(&refs_cb).store_reply(&reference,res,Instant::now());
+    let inline_bytes=caller_weak.upgrade().map_or(0,|c|c.last_direct_ref_bytes.load(Ordering::Acquire));
+    let wake=lock(&refs_cb).store_reply(&reference,res,Instant::now(),inline_bytes);
     if wake{
      if let Some(caller)=caller_weak.upgrade(){caller.schedule_atomic();}
     }
@@ -1396,6 +1432,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
     }else{
      (res,bytes)
     };
+    self.actor.last_direct_ref_bytes.store(reply_bytes,Ordering::Release);
     *slot_ref=Some(CompletedDirectRef{
      reference,actor_type:target_type,handler,result,reply_bytes,arrived:Instant::now(),
     });
@@ -1425,11 +1462,11 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   }
   let (target_type,handler,unwrap)={
    let mut cache=self.recv_cache.borrow_mut();
-   if cache.target_type!=0&&cache.callee==callee{
+   if cache.target_type!=0&&cache.callee.matches(callee){
     (cache.target_type,cache.handler,cache.unwrap)
    }else{
     let Some(resolved)=local.resolve_direct_receive(callee) else{return Ok(InlineOpOutcome::Suspend);};
-    cache.callee.clear();cache.callee.push_str(callee);cache.target_type=resolved.0;cache.handler=resolved.1;cache.unwrap=resolved.2;
+    cache.callee.set(callee);cache.target_type=resolved.0;cache.handler=resolved.1;cache.unwrap=resolved.2;
     resolved
    }
   };
@@ -1449,7 +1486,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
     if last.actor_type!=target_type||last.handler!=handler{
      return Err(invalid("receive reply schema differs; message retained at its original position"));
     }
-    let last=slot_ref.take().unwrap();
+    let last=slot_ref.take().unwrap();self.actor.last_direct_ref_bytes.store(0,Ordering::Release);
     return Ok(InlineOpOutcome::Done(format_direct_receive_reply(last.result,unwrap)?));
    }
   }
@@ -1492,10 +1529,13 @@ impl ScheduledActor{
  /// Acquire `self.state` and fold the direct inbox snapshot without ever
  /// spinning or yielding while holding the execution mutex.
  fn lock_and_fold_directs(&self)->std::sync::MutexGuard<'_,State>{
+  let boundary=self.direct_inbox.snapshot_boundary();
   let mut spins=0u32;
   loop{
    let mut state=lock(&self.state);
-   if state.closed||state.stopping||self.fold_directs_if_ready(&mut state){
+   if state.closed||state.stopping||unsafe{self.direct_inbox.try_drain_until(boundary,|msg|{
+    let _=state.core.admit_direct_send(msg.handler,msg.arguments,msg.options,msg.reservation);
+   })}{
     return state;
    }
    drop(state);
@@ -1558,7 +1598,7 @@ impl ScheduledActor{
    let slice=slice.min(burst_remaining.min(u64::from(u32::MAX)) as u32);
    if !state.stopping&&state.core.at_handler_boundary()&&
     (self.gate.pauses_shell_type(self.actor_type)||self.gate.pause_release_mailbox.load(Ordering::Acquire)){
-    if let Some(ctx)=&send_ctx{state.last_direct_ref=ctx.take_last_ref();}
+    if let Some(ctx)=&send_ctx{if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}}
     drop(burst);state.core.flush_hot_state();
     state.scheduled=false;self.scheduled_atomic.swap(false,Ordering::AcqRel);return (self.rearm_cancel(state),notify_local);
    }
@@ -1592,7 +1632,7 @@ impl ScheduledActor{
    match polled{
     Poll::Awaiting(_)=>{
      if let Some(request)=state.core.take_request(){
-      if let Some(ctx)=&send_ctx{state.last_direct_ref=ctx.take_last_ref();}
+      if let Some(ctx)=&send_ctx{if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}}
       if let Err(fault)=self.register(state,request){
        state.core.abort_current(fault);
        if self.close_failed_turn(state){return (false,true);}
@@ -1603,7 +1643,7 @@ impl ScheduledActor{
        continue;
       }
      }else{
-      if let Some(ctx)=&send_ctx{state.last_direct_ref=ctx.take_last_ref();}
+      if let Some(ctx)=&send_ctx{if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}}
       drop(burst);state.core.flush_hot_state();
       return (true,notify_local);
      }
@@ -1617,7 +1657,7 @@ impl ScheduledActor{
     Poll::Idle|Poll::Yielded=>break,
    }
   }
-  if let Some(ctx)=&send_ctx{state.last_direct_ref=ctx.take_last_ref();}
+  if let Some(ctx)=&send_ctx{if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}}
   drop(burst);
   let again=state.wait.is_none()&&state.direct_receive.is_none()&&(state.core.pending()>0||!unsafe{self.direct_inbox.is_empty_consumer()});
   state.core.finish_hot_state(again);
@@ -1832,7 +1872,7 @@ mod direct_ref_budget_and_slot_tests{
    cancel:Arc::new(AtomicBool::new(false)),target:Weak::new(),
   });
   let big=Value::Bytes(vec![0u8;5*1024*1024].into());
-  assert!(rbox.store_reply(&r1,Ok(Some(big)),Instant::now()));
+  assert!(rbox.store_reply(&r1,Ok(Some(big)),Instant::now(),0));
   assert!(rbox.reply_bytes>=5*1024*1024);
   assert!(rbox.can_admit(0,0).is_ok());
 
@@ -1842,7 +1882,7 @@ mod direct_ref_budget_and_slot_tests{
    cancel:Arc::new(AtomicBool::new(false)),target:Weak::new(),
   });
   let big2=Value::Bytes(vec![1u8;5*1024*1024].into());
-  assert!(!rbox.store_reply(&r2,Ok(Some(big2)),Instant::now()));
+  assert!(!rbox.store_reply(&r2,Ok(Some(big2)),Instant::now(),0));
   let e2=rbox.entries.get(&r2).unwrap();
   assert_eq!(e2.reply_bytes,0);
   assert!(matches!(e2.result.as_ref().unwrap().0,Err(Fault::MemoryExceeded)));

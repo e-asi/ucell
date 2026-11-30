@@ -354,15 +354,11 @@ struct PaddedCellShard(Mutex<CellTable>);
 
 #[inline]
 fn thread_cell_shard() -> usize {
+    static NEXT_SHARD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     thread_local! {
-        static SHARD: usize = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            std::thread::current().id().hash(&mut h);
-            (h.finish() as usize) & CELL_SHARD_MASK
-        };
+        static SHARD: usize = NEXT_SHARD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & CELL_SHARD_MASK;
     }
-    SHARD.with(|&s| s)
+    SHARD.try_with(|&s| s).unwrap_or(0)
 }
 
 fn owned_cell_shards() -> &'static [PaddedCellShard; CELL_SHARDS] {
@@ -505,7 +501,7 @@ pub fn owned_release_raw(handle: u64) {
         static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static QUEUE: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let already_active = ACTIVE.with(|flag| {
+    let already_active = ACTIVE.try_with(|flag| {
         if flag.get() {
             true
         } else {
@@ -513,24 +509,28 @@ pub fn owned_release_raw(handle: u64) {
             false
         }
     });
+    let Ok(already_active) = already_active else {
+        drop(owned_release_one(handle));
+        return;
+    };
     if already_active {
-        QUEUE.with(|q| q.borrow_mut().push(handle));
+        if QUEUE.try_with(|q| q.borrow_mut().push(handle)).is_err() {
+            drop(owned_release_one(handle));
+        }
         return;
     }
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
-            ACTIVE.with(|flag| flag.set(false));
+            let _ = ACTIVE.try_with(|flag| flag.set(false));
         }
     }
     let _reset = Reset;
     let mut current = Some(handle);
     while let Some(h) = current {
-        // Drop the taken Arc<OwnedCell> OUTSIDE the table lock; any nested
-        // OwnedHandle::drop pushes onto QUEUE instead of recursing.
         let taken = owned_release_one(h);
         drop(taken);
-        current = QUEUE.with(|q| q.borrow_mut().pop());
+        current = QUEUE.try_with(|q| q.borrow_mut().pop()).ok().flatten();
     }
 }
 fn shared_shape_for(digest: &[u8; 16], shape: &S) -> Arc<S> {
@@ -555,15 +555,20 @@ fn cell_alloc_shared(kind: CellKind, shared: &Arc<S>, digest: &[u8; 16], value: 
     let shared = Arc::clone(shared);
     let shard = thread_cell_shard();
     let mut table = owned_cells(shard).lock().map_err(|_| "owned cell table poisoned".to_string())?;
-    let (index, generation) = if let Some(index) = table.free.pop() {
+    let (index, handle, from_free) = if let Some(&index) = table.free.last() {
         let generation = table.slots[index].generation;
-        (index, generation)
+        let handle = encode_handle(shard, index, generation)?;
+        (index, handle, true)
     } else {
         let index = table.slots.len();
-        table.slots.push(CellSlot { generation: 1, cell: None });
-        (index, 1)
+        let handle = encode_handle(shard, index, 1)?;
+        (index, handle, false)
     };
-    let handle = encode_handle(shard, index, generation)?;
+    if from_free {
+        table.free.pop();
+    } else {
+        table.slots.push(CellSlot { generation: 1, cell: None });
+    }
     table.slots[index].cell = Some(Arc::new(OwnedCell {
         kind,
         shape: shared,

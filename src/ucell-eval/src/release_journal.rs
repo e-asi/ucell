@@ -29,7 +29,7 @@ fn digest_hex(payload: &str) -> String {
 
 fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
     static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| format!("create journal dir: {e}"))?;
     }
     let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
@@ -64,12 +64,26 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        if fs::rename(&tmp, path).is_err() {
-            let _ = fs::remove_file(path);
-            if let Err(e) = fs::rename(&tmp, path) {
-                let _ = fs::remove_file(&tmp);
-                return Err(format!("atomic publish state file: {e}"));
+        // Never remove `path` before rename: deleting the existing state file
+        // breaks anti-replay atomicity if the subsequent rename fails or crashes.
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match fs::rename(&tmp, path) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 2 {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
             }
+        }
+        if let Some(e) = last_err {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("atomic publish state file: {e}"));
         }
     }
     Ok(())

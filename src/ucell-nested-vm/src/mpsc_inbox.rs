@@ -113,7 +113,7 @@ pub(crate) enum PushError { Full, Closed }
 #[repr(align(64))]
 struct CachePadded<T>(T);
 #[repr(C)]
-struct NodeHeader { next: AtomicPtr<NodeHeader> }
+pub(crate) struct NodeHeader { next: AtomicPtr<NodeHeader> }
 #[repr(C)]
 struct DataNode<T> { header: NodeHeader, value: Option<T> }
 
@@ -224,16 +224,28 @@ impl<T> MpscInbox<T> {
         }
     }
 
-    /// Fold a ready prefix without waiting on an incomplete publisher.
-    /// False preserves the already consumed FIFO prefix for the next retry.
-    pub(crate) unsafe fn try_drain_snapshot(&self, mut consume: impl FnMut(T)) -> bool {
-        if self.initialized.get().is_none() { return true; }
-        let boundary = self.head.0.load(Ordering::Acquire);
+    /// Capture the current head pointer as a fixed snapshot boundary.
+    #[inline]
+    pub(crate) fn snapshot_boundary(&self) -> *mut NodeHeader {
+        if self.initialized.get().is_none() { return ptr::null_mut(); }
+        self.head.0.load(Ordering::Acquire)
+    }
+
+    /// Fold up to a previously captured fixed `boundary` without chasing newer producers.
+    pub(crate) unsafe fn try_drain_until(&self, boundary: *mut NodeHeader, mut consume: impl FnMut(T)) -> bool {
+        if boundary.is_null() || self.initialized.get().is_none() { return true; }
         while unsafe { *self.tail.get() } != boundary {
             let Some(value) = (unsafe { self.pop_ready() }) else { return false; };
             consume(value);
         }
         true
+    }
+
+    /// Fold a ready prefix without waiting on an incomplete publisher.
+    /// False preserves the already consumed FIFO prefix for the next retry.
+    pub(crate) unsafe fn try_drain_snapshot(&self, consume: impl FnMut(T)) -> bool {
+        let boundary = self.snapshot_boundary();
+        unsafe { self.try_drain_until(boundary, consume) }
     }
     /// Fold exactly the prefix present at entry, not messages published
     /// later by unrelated producers. Caller holds exclusive consumer access.

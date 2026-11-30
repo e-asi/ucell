@@ -41,10 +41,29 @@ pub(super) unsafe fn release(shape:&ValueShape,source:*const u8){
  match shape{
   ValueShape::HeapText|ValueShape::Atom|ValueShape::Binary|ValueShape::Vector(_)|ValueShape::Map(_)=>{
    let pointer=ptr::read_unaligned(source.cast::<*mut u8>());if pointer.is_null()||super::is_vm_cell_handle_ptr(pointer){return;}
-   let refs=ptr::read_unaligned(pointer.cast::<u64>());
-   if refs==(heap_fast::SNAPSHOT|1){heap_fast::destroy(pointer);return;}
-   if refs>1{ptr::write_unaligned(pointer.cast::<u64>(),refs-1);return;}
-if refs==0{return;}
+   debug_assert_eq!((pointer as usize) % std::mem::align_of::<u64>(), 0);
+   let atomic_refs = std::sync::atomic::AtomicU64::from_ptr(pointer.cast::<u64>());
+   let prev = match atomic_refs.try_update(
+    std::sync::atomic::Ordering::AcqRel,
+    std::sync::atomic::Ordering::Acquire,
+    |refs| {
+     if refs == 0 || refs == (heap_fast::SNAPSHOT | 1) || refs == 1 {
+      None
+     } else {
+      Some(refs - 1)
+     }
+    },
+   ) {
+    Ok(_) => return,
+    Err(refs) => refs,
+   };
+   if prev == (heap_fast::SNAPSHOT | 1) {
+    heap_fast::destroy(pointer);
+    return;
+   }
+   if prev == 0 {
+    return;
+   }
    if let ValueShape::Map(child)=shape{
     let stride=child.layout().unwrap().size;
     if let Ok(storage)=MapStorage::read(pointer,stride){

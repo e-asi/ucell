@@ -17,7 +17,25 @@ const WHEEL_SPAN_TICKS: u64 = 1u64 << (SLOT_SHIFT * LEVELS as u32);
 
 /// Opaque handle returned on insertion; enables O(1) cancellation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct TimerHandle(u32);
+pub(crate) struct TimerHandle(u64);
+impl TimerHandle {
+    #[inline]
+    fn new(idx: u32, generation: u32) -> Self {
+        Self((u64::from(generation) << 32) | u64::from(idx))
+    }
+    #[inline]
+    fn index(self) -> usize {
+        (self.0 & 0xFFFF_FFFF) as usize
+    }
+    #[inline]
+    fn raw_idx(self) -> u32 {
+        (self.0 & 0xFFFF_FFFF) as u32
+    }
+    #[inline]
+    fn generation(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Location {
@@ -46,6 +64,7 @@ impl Bucket {
 struct Node<T> {
     prev: u32,
     next: u32,
+    generation: u32,
     at: Instant,
     tick: u64,
     loc: Location,
@@ -134,22 +153,24 @@ impl<T> TimingWheel<T> {
     pub(crate) fn insert(&mut self, at: Instant, payload: T) -> TimerHandle {
         let tick = self.tick_of(at);
         let idx = self.alloc_node(at, tick, payload);
+        let generation = self.nodes[idx as usize].generation;
         self.place_node(idx, tick);
         self.len += 1;
-        TimerHandle(idx)
+        TimerHandle::new(idx, generation)
     }
 
     /// O(1) removal. Unlinks node directly and recycles its slab slot.
     pub(crate) fn remove(&mut self, handle: TimerHandle) -> Option<T> {
-        let idx = handle.0 as usize;
+        let idx = handle.index();
         let node = self.nodes.get(idx)?;
         let loc = node.loc;
-        if loc == Location::Free {
+        if loc == Location::Free || node.generation != handle.generation() {
             return None;
         }
-        self.unlink_node(handle.0, loc);
+        let raw_idx = handle.raw_idx();
+        self.unlink_node(raw_idx, loc);
         let payload = self.nodes[idx].payload.take();
-        self.free_node(handle.0);
+        self.free_node(raw_idx);
         self.len -= 1;
         payload
     }
@@ -171,34 +192,38 @@ impl<T> TimingWheel<T> {
             return None;
         }
         if !self.ready.is_empty() {
-            return Some(self.min_instant_in_bucket(self.ready));
+            return Some(self.min_instant_in_bucket(self.ready, true));
         }
         // Check L0..L3 in order from current_tick using single-instruction bitmap rotation.
+        // For L0, `cur_slot` holds ticks at `current_tick`, so scan from `cur_slot`.
+        // For L1..L3, `cur_slot` holds wrapped timers one full revolution ahead,
+        // so scan from `(cur_slot + 1) & (SLOTS - 1)`.
         let mut best: Option<Instant> = None;
         for level in 0..LEVELS {
             let bitmap = self.bitmaps[level];
             if bitmap == 0 {
                 continue;
             }
-            let start_slot = Self::slot_for(self.current_tick, level);
+            let cur_slot = Self::slot_for(self.current_tick, level);
+            let start_slot = if level == 0 {
+                cur_slot
+            } else {
+                (cur_slot + 1) & (SLOTS - 1)
+            };
             let rotated = bitmap.rotate_right(start_slot as u32);
             let offset = rotated.trailing_zeros() as usize;
             let slot = (start_slot + offset) & (SLOTS - 1);
-            let candidate = self.min_instant_in_bucket(self.levels[level][slot]);
+            let candidate = self.min_instant_in_bucket(self.levels[level][slot], level > 0);
             best = Some(match best {
                 Some(prev) => prev.min(candidate),
                 None => candidate,
             });
-            // In L0, if the earliest slot is within the first non-empty bucket,
-            // no higher level can hold an earlier timestamp (unless a wrap-around
-            // slot was placed at a lower level, which cannot be earlier than L0's
-            // current_tick..current_tick+63 window).
             if level == 0 {
                 return best;
             }
         }
         if !self.overflow.is_empty() {
-            let candidate = self.min_instant_in_bucket(self.overflow);
+            let candidate = self.min_instant_in_bucket(self.overflow, true);
             best = Some(match best {
                 Some(prev) => prev.min(candidate),
                 None => candidate,
@@ -225,6 +250,12 @@ impl<T> TimingWheel<T> {
 
         // 2. Advance wheel up to `target_tick`, cascading higher levels as needed.
         loop {
+            if !self.ready.is_empty() {
+                self.drain_ready(now, limit - (out.len() - start_out), out);
+                if out.len() - start_out >= limit {
+                    break;
+                }
+            }
             let slot = Self::slot_for(self.current_tick, 0);
             if (self.bitmaps[0] & (1u64 << slot)) != 0 {
                 self.drain_l0_slot(slot, now, limit - (out.len() - start_out), out);
@@ -236,12 +267,10 @@ impl<T> TimingWheel<T> {
                 break;
             }
 
-            // Fast-forward `current_tick` to the next occupied L0 slot, next L1 boundary,
-            // or `target_tick`, whichever comes first.
-            let next_l1_boundary = ((self.current_tick >> SLOT_SHIFT) + 1) << SLOT_SHIFT;
-            let mut next_tick = target_tick.min(next_l1_boundary);
-
-            // Check if L0 has an occupied slot strictly after `slot` and before `next_tick`.
+            // Fast-forward `current_tick` directly to the earliest occupied slot
+            // across L0..L3 (via O(1) bitmap scans) or `target_tick`.
+            let mut next_tick = target_tick;
+            let mut found_in_l0 = false;
             if self.bitmaps[0] != 0 && slot + 1 < SLOTS {
                 let remaining_mask = self.bitmaps[0] >> (slot + 1);
                 if remaining_mask != 0 {
@@ -250,13 +279,30 @@ impl<T> TimingWheel<T> {
                     if candidate < next_tick {
                         next_tick = candidate;
                     }
+                    found_in_l0 = true;
+                }
+            }
+            if !found_in_l0 {
+                for level in 1..LEVELS {
+                    let bitmap = self.bitmaps[level];
+                    if bitmap == 0 {
+                        continue;
+                    }
+                    let shift = SLOT_SHIFT * level as u32;
+                    let cur_slot = Self::slot_for(self.current_tick, level);
+                    let first_slot = (cur_slot + 1) & (SLOTS - 1);
+                    let offset = bitmap.rotate_right(first_slot as u32).trailing_zeros() as u64;
+                    let candidate = (self.current_tick >> shift)
+                        .saturating_add(1)
+                        .saturating_add(offset)
+                        .checked_shl(shift)
+                        .unwrap_or(u64::MAX);
+                    if candidate < next_tick {
+                        next_tick = candidate;
+                    }
                 }
             }
 
-            // If we're jumping past an L0 slot that still has sub-ms items (impossible
-            // since next_tick > current_tick means target_tick > current_tick, so every
-            // item in `slot` with tick == current_tick has at <= now and was drained),
-            // advance current_tick and cascade any crossed level boundaries.
             let prev_tick = self.current_tick;
             self.current_tick = next_tick;
             self.cascade_if_crossed(prev_tick, next_tick);
@@ -440,6 +486,7 @@ impl<T> TimingWheel<T> {
             self.nodes.push(Node {
                 prev: NONE,
                 next: NONE,
+                generation: 1,
                 at,
                 tick,
                 loc: Location::Free,
@@ -454,17 +501,20 @@ impl<T> TimingWheel<T> {
         let node = &mut self.nodes[idx as usize];
         node.prev = NONE;
         node.next = head;
+        node.generation = node.generation.wrapping_add(1);
+        if node.generation == 0 {
+            node.generation = 1;
+        }
         node.loc = Location::Free;
         self.free_head = idx;
     }
 
-    fn min_instant_in_bucket(&self, bucket: Bucket) -> Instant {
+    fn min_instant_in_bucket(&self, bucket: Bucket, exact: bool) -> Instant {
         let mut cur = bucket.head;
         let mut best = self.nodes[cur as usize].at;
         cur = self.nodes[cur as usize].next;
-        // Scan up to 16 entries for exact sub-ms minimum without unbounded cost.
         let mut checked = 1usize;
-        while cur != NONE && checked < 16 {
+        while cur != NONE && (exact || checked < 16) {
             let at = self.nodes[cur as usize].at;
             if at < best {
                 best = at;
@@ -580,5 +630,49 @@ mod tests {
             total += n;
         }
         assert_eq!(total, N);
+    }
+
+    #[test]
+    fn next_due_respects_higher_level_wrap_and_full_bucket_scan() {
+        let mut wheel = TimingWheel::new();
+        let base = wheel.origin;
+        let mut out = Vec::new();
+        // Advance current_tick to 65 (non-aligned L1 slot 1)
+        let _ = wheel.insert(base + Duration::from_millis(65), 0u64);
+        assert_eq!(wheel.expire_due(base + Duration::from_millis(65), 16, &mut out), 1);
+        out.clear();
+
+        // Insert a wrapped L1 timer (tick 4160 -> L1 slot 1 = current slot) and an earlier L1 timer (tick 130 -> L1 slot 2)
+        let far = base + Duration::from_millis(4160);
+        let near = base + Duration::from_millis(130);
+        let _ = wheel.insert(far, 1);
+        let _ = wheel.insert(near, 2);
+        assert_eq!(wheel.next_due(), Some(near));
+
+        // Insert 20 later timers into the same L1 bucket, then 1 earlier timer at index 21
+        let earlier = base + Duration::from_millis(129);
+        for i in 0..20u64 {
+            let _ = wheel.insert(base + Duration::from_millis(150 + (i % 10)), 10 + i);
+        }
+        let _ = wheel.insert(earlier, 99);
+        assert_eq!(wheel.next_due(), Some(earlier));
+    }
+
+    #[test]
+    fn expire_due_fast_forwards_24h_in_o1_and_handle_generation_blocks_aba() {
+        let mut wheel = TimingWheel::new();
+        let base = wheel.origin;
+        let h1 = wheel.insert(base + Duration::from_secs(10), 1u64);
+        assert_eq!(wheel.remove(h1), Some(1));
+        let h2 = wheel.insert(base + Duration::from_secs(86_400), 2u64);
+        // Reused slab index must not be removable via stale handle h1
+        assert_eq!(wheel.remove(h1), None);
+        assert_eq!(wheel.len(), 1);
+
+        let mut out = Vec::new();
+        let fired = wheel.expire_due(base + Duration::from_secs(86_400), 16, &mut out);
+        assert_eq!(fired, 1);
+        assert_eq!(out, vec![2]);
+        assert_eq!(wheel.remove(h2), None);
     }
 }
