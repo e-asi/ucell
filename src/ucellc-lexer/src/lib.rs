@@ -164,6 +164,7 @@ pub fn tokenize(input:&str)->Result<Vec<Token>,Vec<LexError>>{
     "of"=>Kind::Keyword("of"),
     "when"=>Kind::Keyword("when"),
     "if"=>Kind::Keyword("if"),
+    "else"=>Kind::Keyword("else"),
     "select"=>Kind::Keyword("select"),
     "const"=>Kind::Keyword("const"),
     "andalso"=>Kind::Keyword("andalso"),
