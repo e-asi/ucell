@@ -13,7 +13,7 @@ pub const MAX_AST_BYTES:usize=512*1024*1024;
 
 #[derive(Clone,Copy)]
 enum Node<'a>{
-    Stmt(&'a Statement),Expr(&'a Expr),Ty(&'a Type),
+    Stmt(&'a Statement),Expr(&'a Expr),Ty(&'a Type),Arm(&'a MatchArm),
 }
 
 struct Budget<'a>{stack:Vec<(Node<'a>,usize)>,count:usize,bytes:usize}
@@ -24,6 +24,11 @@ impl<'a> Budget<'a>{
         if self.count>=MAX_AST_NODES{return Err(Diagnostic{span:0..0,message:format!("AST exceeds {MAX_AST_NODES} nodes")});}
         let bytes=match n{
             Node::Ty(t)=>std::mem::size_of::<Type>()+t.name.len(),
+            Node::Arm(a)=>std::mem::size_of::<MatchArm>()+match &a.pattern{
+                Pattern::Atom(name)=>name.len(),
+                Pattern::Variant{name,binding}=>name.len()+binding.as_ref().map_or(0,String::len),
+                _=>0,
+            },
             Node::Stmt(s)=>std::mem::size_of::<Statement>()+match s{Statement::Let{name,..}|Statement::For{name,..}=>name.len(),_=>0},
             Node::Expr(e)=>std::mem::size_of::<Expr>()+match e{
                 Expr::String(s)|Expr::Atom(s)|Expr::Float(s)|Expr::Variable(s)=>s.len(),
@@ -52,6 +57,7 @@ impl<'a> Budget<'a>{
             let d=depth+1;
             match node{
                 Node::Ty(t)=>for arg in &t.arguments{self.push(Node::Ty(arg),d)?;},
+                Node::Arm(a)=>self.body(&a.body,d)?,
                 Node::Stmt(s)=>match s{
                     Statement::Let{ty,value,..}=>{
                         if let Some(t)=ty{self.push(Node::Ty(t),d)?;}
@@ -62,7 +68,7 @@ impl<'a> Budget<'a>{
                     Statement::Block(b)=>self.body(b,d)?,
                     Statement::Match{scrutinee,arms}=>{
                         self.push(Node::Expr(scrutinee),d)?;
-                        for a in arms{self.body(&a.body,d)?;}
+                        for a in arms{self.push(Node::Arm(a),d)?;}
                     }
                     Statement::If{condition,then_body,else_body}=>{
                         self.push(Node::Expr(condition),d)?;
@@ -81,7 +87,7 @@ impl<'a> Budget<'a>{
                     }
                     Expr::Case{scrutinee,arms}=>{
                         self.push(Node::Expr(scrutinee),d)?;
-                        for arm in arms{self.body(&arm.body,d)?;}
+                        for arm in arms{self.push(Node::Arm(arm),d)?;}
                     }
                     Expr::Group(e)|Expr::Unary{operand:e,..}|Expr::Field{base:e,..}=>self.push(Node::Expr(e),d)?,
                     Expr::Binary{left,right,..}|Expr::Index{base:left,index:right}=>{
@@ -173,8 +179,26 @@ pub(super) fn block_usage(body:&[Statement])->Result<(usize,usize),Diagnostic>{
 pub(super) fn expr_usage(expr:&Expr)->Result<(usize,usize),Diagnostic>{
     let mut b=Budget::new();b.push(Node::Expr(expr),1)?;b.drain()?;Ok((b.count,b.bytes))
 }
+// One expansion unit covers at most 128 estimated AST bytes, or one
+// node, whichever costs more. Thus the existing 250k-unit clone budgets
+// also cap repeated string/type payloads at about 32 MB per pass.
+fn expansion_cost((nodes,bytes):(usize,usize))->usize{nodes.max(bytes.div_ceil(128))}
 pub(super) fn block_cost(body:&[Statement])->Result<usize,Diagnostic>{
-    block_usage(body).map(|(nodes,_)|nodes)
+    block_usage(body).map(expansion_cost)
 }
+pub(super) fn expr_cost(expr:&Expr)->Result<usize,Diagnostic>{expr_usage(expr).map(expansion_cost)}
 
-pub(super) fn expr_cost(expr:&Expr)->Result<usize,Diagnostic>{expr_usage(expr).map(|(nodes,_)|nodes)}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn large_literal_cost_is_not_one_node(){
+        let e=Expr::String("x".repeat(128*1024));
+        assert!(expr_cost(&e).unwrap()>=1024);
+    }
+    #[test]
+    fn empty_arms_are_included_in_budget(){
+        let e=Expr::Case{scrutinee:Box::new(Expr::Integer(0)),arms:(0..100).map(|i|MatchArm{pattern:Pattern::Integer(i),body:vec![]}).collect()};
+        assert!(expr_usage(&e).unwrap().0>=102);
+    }
+}
