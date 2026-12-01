@@ -1,0 +1,70 @@
+//! Redis 风格高性能分片缓存表（`cache_table`）：支持毫秒 TTL 过期与 O(1) 采样近似 LRU 淘汰。
+//!
+//! 独立于 4 张核心 Erlang ETS 表；读路径仅持分片读锁并使用原子 Relaxed 更新访问时间戳，
+//! 写路径在达到条目或字节上限时自动按采样 LRU 淘汰最冷或已过期条目。
+module std_cache_table.
+export_all.
+
+new(max_entries: u64, max_bytes: u64): Result<u64, String> ->
+    std::cache_table::new(max_entries, max_bytes).
+
+close(table: u64): Result<bool, String> ->
+    std::cache_table::close(table).
+
+size(table: u64): Result<u64, String> ->
+    std::cache_table::len(table).
+
+used_bytes(table: u64): Result<u64, String> ->
+    std::cache_table::used_bytes(table).
+
+clear(table: u64): Result<u64, String> ->
+    std::cache_table::clear(table).
+
+set_access(table: u64, mode: String): Result<bool, String> ->
+    std::cache_table::set_access(table, mode).
+
+register_name(table: u64, name: String): Result<bool, String> ->
+    std::cache_table::register_name(table, name).
+
+lookup_name(name: String): Result<Option<u64>, String> ->
+    std::cache_table::whereis(name).
+
+self_id(): Result<u64, String> ->
+    std::cache_table::self_id().
+
+owner_id(table: u64): Result<u64, String> ->
+    std::cache_table::owner_id(table).
+
+set_heir(table: u64, heir: u64): Result<bool, String> ->
+    std::cache_table::set_heir(table, heir).
+
+give_away(table: u64, new_owner: u64): Result<bool, String> ->
+    std::cache_table::give_away(table, new_owner).
+
+put(table: u64, key: Binary, value: Binary): Result<bool, String> ->
+    std::cache_table::put(table, key, value).
+
+put_ex(table: u64, key: Binary, value: Binary, ttl_ms: u64): Result<bool, String> ->
+    std::cache_table::put_ex(table, key, value, ttl_ms).
+
+get(table: u64, key: Binary): Result<Option<Binary>, String> ->
+    std::cache_table::get(table, key).
+
+ttl(table: u64, key: Binary): Result<Option<u64>, String> ->
+    std::cache_table::ttl(table, key).
+
+persist(table: u64, key: Binary): Result<bool, String> ->
+    std::cache_table::persist(table, key).
+
+touch(table: u64, key: Binary): Result<bool, String> ->
+    std::cache_table::touch(table, key).
+
+remove(table: u64, key: Binary): Result<bool, String> ->
+    std::cache_table::remove(table, key).
+
+evict_expired(table: u64, budget: u64): Result<u64, String> ->
+    std::cache_table::evict_expired(table, budget).
+
+/// 返回 `{hits, misses, evictions, expirations}` 缓存统计四元组。
+stats(table: u64): Result<{u64, u64, u64, u64}, String> ->
+    std::cache_table::stats(table).

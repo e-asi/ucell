@@ -4,6 +4,8 @@
 use std::sync::{mpsc, Mutex};
 use std::thread::{self, JoinHandle};
 use ucell_table::bag::BagTable;
+use ucell_table::cache::CacheTable;
+use ucell_table::zset::ZSetTable;
 use ucell_table::ordered_set::OrderedSetTable;
 use ucell_table::snapshots::SnapshotTable;
 
@@ -18,6 +20,8 @@ pub(super) enum ManagedTable {
     OrderedSet(OrderedSetTable),
     Bag(BagTable),
     DuplicateBag(BagTable),
+    ZSet(ZSetTable),
+    Cache(CacheTable),
 }
 
 impl ManagedTable {
@@ -27,6 +31,18 @@ impl ManagedTable {
             Self::OrderedSet(_) => "ordered_set_table",
             Self::Bag(_) => "bag_table",
             Self::DuplicateBag(_) => "duplicate_bag_table",
+            Self::ZSet(_) => "zset_table",
+            Self::Cache(_) => "cache_table",
+        }
+    }
+
+    pub(super) fn live_usage(&self) -> (usize, usize) {
+        match self {
+            Self::Set(t) => (t.len(), t.used_bytes()),
+            Self::OrderedSet(t) => (t.len(), t.used_bytes()),
+            Self::Bag(t) | Self::DuplicateBag(t) => (t.len(), t.used_bytes()),
+            Self::ZSet(t) => (t.len(), t.used_bytes()),
+            Self::Cache(t) => (t.len(), t.used_bytes()),
         }
     }
 
@@ -35,6 +51,8 @@ impl ManagedTable {
             Self::Set(t) => t.limits(),
             Self::OrderedSet(t) => t.limits(),
             Self::Bag(t) | Self::DuplicateBag(t) => t.limits(),
+            Self::ZSet(t) => t.limits(),
+            Self::Cache(t) => t.limits(),
         }
     }
 
@@ -43,6 +61,8 @@ impl ManagedTable {
             Self::Set(t) => t.reclamation_size(),
             Self::OrderedSet(t) => t.reclamation_size(),
             Self::Bag(t) | Self::DuplicateBag(t) => t.reclamation_size(),
+            Self::ZSet(t) => t.reclamation_size(),
+            Self::Cache(t) => t.reclamation_size(),
         }
     }
 }

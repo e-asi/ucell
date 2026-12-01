@@ -1,0 +1,868 @@
+//! LC-07 (optional chaining `?.`, checked numeric `as?`),
+//! LC-08 (function named & default arguments),
+//! and LC-14 (`defer` LIFO scoped cleanup across all exit paths).
+
+use super::*;
+use std::collections::HashMap;
+
+pub(super) const NAMED_ARG_MARKER: &str = "__ucell_named_arg__";
+pub(super) const DEFER_MARKER: &str = "__ucell_defer__";
+
+impl Parser<'_> {
+    pub(super) fn next_sugar_id(&mut self) -> usize {
+        self.sugar_seq += 1;
+        self.sugar_seq
+    }
+
+    /// LC-07: `lhs?.field` -> fuses chained `a?.b?.c` so only one outer `Some`/`None`
+    /// is constructed, avoiding untyped intermediate Option boxes.
+    pub(super) fn desugar_optional_chain(&mut self, mut lhs: Expr, field: String) -> Expr {
+        // If `lhs` is already an optional-chain Case `case base of Some(t) -> Some(expr); None -> None end`,
+        // append `.field` directly inside the `Some(expr)` arm!
+        if let Expr::Case { arms, .. } = &mut lhs {
+            if arms.len() == 2
+                && matches!(&arms[0].pattern, Pattern::Variant { name, .. } if name == "Some")
+                && matches!(&arms[1].pattern, Pattern::Variant { name, binding: None } if name == "None")
+            {
+                if let [Statement::Expr(Expr::Call { callee, arguments })] = arms[0].body.as_mut_slice() {
+                    if matches!(callee.as_ref(), Expr::Variable(n) if n == "Some") && arguments.len() == 1 {
+                        let inner = arguments.remove(0);
+                        arguments.push(Expr::Field {
+                            base: Box::new(inner),
+                            name: field,
+                        });
+                        return lhs;
+                    }
+                }
+            }
+        }
+        let id = self.next_sugar_id();
+        let tmp = format!("{TUPLE_BINDING_PREFIX}opt_{id}");
+        Expr::Case {
+            scrutinee: Box::new(lhs),
+            arms: vec![
+                MatchArm {
+                    pattern: Pattern::Variant {
+                        name: "Some".into(),
+                        binding: Some(tmp.clone()),
+                    },
+                    body: vec![Statement::Expr(Expr::Call {
+                        callee: Box::new(Expr::Variable("Some".into())),
+                        arguments: vec![Expr::Field {
+                            base: Box::new(Expr::Variable(tmp)),
+                            name: field,
+                        }],
+                    })],
+                },
+                MatchArm {
+                    pattern: Pattern::Variant {
+                        name: "None".into(),
+                        binding: None,
+                    },
+                    body: vec![Statement::Expr(Expr::Variable("None".into()))],
+                },
+            ],
+        }
+    }
+
+    /// Fuse `(a?.b?.c) ?? fallback` or `(v as? u8) ?? fallback` directly into
+    /// a zero-allocation `case` without intermediate `Some`/`None` construction.
+    pub(super) fn fuse_coalesce_or_default(&mut self, lhs: Expr, fallback: Expr, binding: String) -> Expr {
+        let mut unwrapped = lhs;
+        while let Expr::Group(inner) = unwrapped {
+            unwrapped = *inner;
+        }
+        // Pattern 1: optional chain `case base of Some(t) -> Some(val); None -> None end`
+        if let Expr::Case { scrutinee, mut arms } = unwrapped {
+            if arms.len() == 2
+                && matches!(&arms[0].pattern, Pattern::Variant { name, .. } if name == "Some")
+                && matches!(&arms[1].pattern, Pattern::Variant { name, binding: None } if name == "None")
+            {
+                let is_some_none = matches!(
+                    arms[0].body.as_slice(),
+                    [Statement::Expr(Expr::Call { callee, arguments })]
+                    if matches!(callee.as_ref(), Expr::Variable(n) if n == "Some") && arguments.len() == 1
+                ) && matches!(
+                    arms[1].body.as_slice(),
+                    [Statement::Expr(Expr::Variable(n))] if n == "None"
+                );
+                if is_some_none {
+                    let Statement::Expr(Expr::Call { mut arguments, .. }) = arms[0].body.remove(0) else {
+                        unreachable!()
+                    };
+                    arms[0].body.push(Statement::Expr(arguments.remove(0)));
+                    arms[1].body.clear();
+                    arms[1].body.push(Statement::Expr(fallback));
+                    return Expr::Case { scrutinee, arms };
+                }
+            }
+            // Pattern 2: checked cast wrapper `case true of _ -> let tmp = lhs; case cond of true -> Some(tmp); _ -> None end end`
+            if arms.len() == 1 && matches!(arms[0].pattern, Pattern::Wildcard) && arms[0].body.len() == 2 {
+                if let Statement::Expr(Expr::Case { arms: inner_arms, .. }) = &mut arms[0].body[1] {
+                    let is_cast_case = inner_arms.len() == 2
+                        && matches!(inner_arms[0].pattern, Pattern::Bool(true))
+                        && matches!(inner_arms[1].pattern, Pattern::Wildcard)
+                        && matches!(
+                            inner_arms[0].body.as_slice(),
+                            [Statement::Expr(Expr::Call { callee, arguments })]
+                            if matches!(callee.as_ref(), Expr::Variable(n) if n == "Some") && arguments.len() == 1
+                        )
+                        && matches!(
+                            inner_arms[1].body.as_slice(),
+                            [Statement::Expr(Expr::Variable(n))] if n == "None"
+                        );
+                    if is_cast_case {
+                        let Statement::Expr(Expr::Call { mut arguments, .. }) = inner_arms[0].body.remove(0) else {
+                            unreachable!()
+                        };
+                        inner_arms[0].body.push(Statement::Expr(arguments.remove(0)));
+                        inner_arms[1].body.clear();
+                        inner_arms[1].body.push(Statement::Expr(fallback));
+                        return Expr::Case { scrutinee, arms };
+                    }
+                }
+            }
+            return coalesce::expression(Expr::Case { scrutinee, arms }, fallback, binding);
+        }
+        coalesce::expression(unwrapped, fallback, binding)
+    }
+
+    /// LC-07: `lhs as? <int_type>` -> range-checked `Option<T>` expression.
+    pub(super) fn desugar_checked_cast(&mut self, lhs: Expr, target: &str) -> Result<Expr, Diagnostic> {
+        let bounds: Option<(Option<i64>, Option<u64>)> = match target {
+            "u8" => Some((Some(0), Some(u8::MAX as u64))),
+            "u16" => Some((Some(0), Some(u16::MAX as u64))),
+            "u32" => Some((Some(0), Some(u32::MAX as u64))),
+            "u64" => Some((Some(0), None)),
+            "i8" => Some((Some(i8::MIN as i64), Some(i8::MAX as u64))),
+            "i16" => Some((Some(i16::MIN as i64), Some(i16::MAX as u64))),
+            "i32" => Some((Some(i32::MIN as i64), Some(i32::MAX as u64))),
+            "i64" => Some((None, Some(i64::MAX as u64))),
+            _ => {
+                return self.fail(format!(
+                    "unsupported checked cast target '{target}'; expected u8/u16/u32/u64/i8/i16/i32/i64"
+                ));
+            }
+        };
+        let id = self.next_sugar_id();
+        let tmp = format!("{TUPLE_BINDING_PREFIX}cast_{id}");
+        let var = Expr::Variable(tmp.clone());
+        let cond = match bounds.unwrap() {
+            (Some(lo), Some(hi)) => {
+                let lo_expr = Expr::Integer(lo);
+                let hi_expr = if hi <= i64::MAX as u64 {
+                    Expr::Integer(hi as i64)
+                } else {
+                    Expr::UnsignedInteger(hi)
+                };
+                Expr::Binary {
+                    operator: "&&".into(),
+                    left: Box::new(Expr::Binary {
+                        operator: ">=".into(),
+                        left: Box::new(var.clone()),
+                        right: Box::new(lo_expr),
+                    }),
+                    right: Box::new(Expr::Binary {
+                        operator: "<=".into(),
+                        left: Box::new(var.clone()),
+                        right: Box::new(hi_expr),
+                    }),
+                }
+            }
+            (Some(lo), None) => Expr::Binary {
+                operator: ">=".into(),
+                left: Box::new(var.clone()),
+                right: Box::new(Expr::Integer(lo)),
+            },
+            (None, Some(hi)) => Expr::Binary {
+                operator: "<=".into(),
+                left: Box::new(var.clone()),
+                right: Box::new(Expr::Integer(hi as i64)),
+            },
+            (None, None) => Expr::Boolean(true),
+        };
+        let checked = Expr::Case {
+            scrutinee: Box::new(cond),
+            arms: vec![
+                MatchArm {
+                    pattern: Pattern::Bool(true),
+                    body: vec![Statement::Expr(Expr::Call {
+                        callee: Box::new(Expr::Variable("Some".into())),
+                        arguments: vec![var],
+                    })],
+                },
+                MatchArm {
+                    pattern: Pattern::Wildcard,
+                    body: vec![Statement::Expr(Expr::Variable("None".into()))],
+                },
+            ],
+        };
+        Ok(Expr::Case {
+            scrutinee: Box::new(Expr::Boolean(true)),
+            arms: vec![MatchArm {
+                pattern: Pattern::Wildcard,
+                body: vec![
+                    Statement::Let {
+                        name: tmp,
+                        ty: None,
+                        value: lhs,
+                    },
+                    Statement::Expr(checked),
+                ],
+            }],
+        })
+    }
+
+    /// LC-14: Check whether current token starts a contextual `defer` statement.
+    pub(super) fn starts_defer_statement(&self) -> bool {
+        if !matches!(&self.current().kind, Kind::Ident(s) if s == "defer") {
+            return false;
+        }
+        match self.tokens.get(self.pos + 1).map(|t| &t.kind) {
+            None | Some(Kind::Eof) => false,
+            Some(Kind::Symbol(s))
+                if matches!(
+                    *s,
+                    "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "(" | ":" | "." | "," | ";" | ")" | "]" | "}"
+                ) =>
+            {
+                false
+            }
+            _ => true,
+        }
+    }
+
+    /// LC-14: Parse `defer { ... }` / `defer begin ... end` / `defer <expr>;`
+    /// into an internal marker statement lowered by `desugar_defers`.
+    pub(super) fn parse_defer_statement(&mut self) -> Result<Statement, Diagnostic> {
+        self.advance(); // consume `defer`
+        let body = if self.at("{") || self.at("begin") {
+            self.block()?
+        } else {
+            let expr = self.expression(0)?;
+            if !self.eat(";") && !self.at("}") && !self.at("end") {
+                return self.fail("expected semicolon after defer statement");
+            }
+            vec![Statement::Expr(expr)]
+        };
+        Ok(Statement::Expr(Expr::Call {
+            callee: Box::new(Expr::Variable(DEFER_MARKER.into())),
+            arguments: vec![Expr::Case {
+                scrutinee: Box::new(Expr::Boolean(true)),
+                arms: vec![MatchArm {
+                    pattern: Pattern::Wildcard,
+                    body,
+                }],
+            }],
+        }))
+    }
+
+    /// LC-14: Lower all `defer` markers into LIFO cleanup statements across
+    /// normal block exits, `return`, `break`, and `continue`.
+    pub(super) fn desugar_defers(&mut self, items: &mut [Item]) {
+        for item in items {
+            match item {
+                Item::Function(f) => {
+                    let mut scopes = Vec::new();
+                    let body = std::mem::take(&mut f.body);
+                    f.body = self.lower_defer_block(body, &mut scopes, false, false);
+                }
+                Item::Actor(actor) => {
+                    for h in &mut actor.handlers {
+                        let mut scopes = Vec::new();
+                        let body = std::mem::take(&mut h.body);
+                        h.body = self.lower_defer_block(body, &mut scopes, false, false);
+                    }
+                }
+            }
+        }
+    }
+
+    fn extract_defer_body(stmt: &Statement) -> Option<Vec<Statement>> {
+        if let Statement::Expr(Expr::Call { callee, arguments }) = stmt {
+            if matches!(callee.as_ref(), Expr::Variable(name) if name == DEFER_MARKER) {
+                if let [Expr::Case { arms, .. }] = arguments.as_slice() {
+                    if let [arm] = arms.as_slice() {
+                        return Some(arm.body.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn lower_defer_block(
+        &mut self,
+        stmts: Vec<Statement>,
+        scopes: &mut Vec<(bool, Vec<Vec<Statement>>)>,
+        is_loop_body: bool,
+        preserve_tail_value: bool,
+    ) -> Vec<Statement> {
+        scopes.push((is_loop_body, Vec::new()));
+        let mut out = Vec::with_capacity(stmts.len());
+        let len = stmts.len();
+        let mut terminated = false;
+
+        for (idx, stmt) in stmts.into_iter().enumerate() {
+            let is_last = idx + 1 == len;
+            if let Some(defer_body) = Self::extract_defer_body(&stmt) {
+                let lowered_defer = self.lower_defer_block(defer_body, &mut Vec::new(), false, false);
+                scopes.last_mut().expect("scope pushed").1.push(lowered_defer);
+                continue;
+            }
+            match stmt {
+                Statement::Return(val_opt) => {
+                    let all_defers: Vec<Vec<Statement>> = scopes
+                        .iter()
+                        .rev()
+                        .flat_map(|(_, list)| list.iter().rev().cloned())
+                        .collect();
+                    if all_defers.is_empty() {
+                        out.push(Statement::Return(val_opt.map(|v| self.lower_defer_expr(v))));
+                    } else if let Some(val) = val_opt {
+                        let val = self.lower_defer_expr(val);
+                        let id = self.next_sugar_id();
+                        let tmp = format!("{TUPLE_BINDING_PREFIX}dret_{id}");
+                        out.push(Statement::Let {
+                            name: tmp.clone(),
+                            ty: None,
+                            value: val,
+                        });
+                        for cleanup in all_defers {
+                            out.extend(cleanup);
+                        }
+                        out.push(Statement::Return(Some(Expr::Variable(tmp))));
+                    } else {
+                        for cleanup in all_defers {
+                            out.extend(cleanup);
+                        }
+                        out.push(Statement::Return(None));
+                    }
+                    terminated = true;
+                }
+                Statement::Break | Statement::Continue => {
+                    let mut loop_defers = Vec::new();
+                    for (is_loop, list) in scopes.iter().rev() {
+                        for cleanup in list.iter().rev() {
+                            loop_defers.push(cleanup.clone());
+                        }
+                        if *is_loop {
+                            break;
+                        }
+                    }
+                    for cleanup in loop_defers {
+                        out.extend(cleanup);
+                    }
+                    out.push(stmt);
+                    terminated = true;
+                }
+                Statement::Block(inner) => {
+                    let lowered = self.lower_defer_block(inner, scopes, false, is_last && preserve_tail_value);
+                    out.push(Statement::Block(lowered));
+                }
+                Statement::If {
+                    condition,
+                    then_body,
+                    else_body,
+                } => {
+                    let condition = self.lower_defer_expr(condition);
+                    let then_body = self.lower_defer_block(then_body, scopes, false, is_last && preserve_tail_value);
+                    let else_body = self.lower_defer_block(else_body, scopes, false, is_last && preserve_tail_value);
+                    out.push(Statement::If {
+                        condition,
+                        then_body,
+                        else_body,
+                    });
+                }
+                Statement::While { condition, body } => {
+                    let condition = self.lower_defer_expr(condition);
+                    let body = self.lower_defer_block(body, scopes, true, false);
+                    out.push(Statement::While { condition, body });
+                }
+                Statement::For {
+                    name,
+                    iterable,
+                    body,
+                } => {
+                    let iterable = self.lower_defer_expr(iterable);
+                    let body = self.lower_defer_block(body, scopes, true, false);
+                    out.push(Statement::For {
+                        name,
+                        iterable,
+                        body,
+                    });
+                }
+                Statement::Match { scrutinee, arms } => {
+                    let scrutinee = self.lower_defer_expr(scrutinee);
+                    let arms = arms
+                        .into_iter()
+                        .map(|arm| MatchArm {
+                            pattern: arm.pattern,
+                            body: self.lower_defer_block(arm.body, scopes, false, is_last && preserve_tail_value),
+                        })
+                        .collect();
+                    out.push(Statement::Match { scrutinee, arms });
+                }
+                Statement::Let { name, ty, value } => {
+                    out.push(Statement::Let {
+                        name,
+                        ty,
+                        value: self.lower_defer_expr(value),
+                    });
+                }
+                Statement::Expr(expr) => {
+                    let expr = self.lower_defer_expr(expr);
+                    let (_, current_defers) = scopes.last().expect("scope");
+                    if is_last && preserve_tail_value && !current_defers.is_empty() {
+                        let id = self.next_sugar_id();
+                        let tmp = format!("{TUPLE_BINDING_PREFIX}dval_{id}");
+                        let cleanups: Vec<Vec<Statement>> =
+                            current_defers.iter().rev().cloned().collect();
+                        out.push(Statement::Let {
+                            name: tmp.clone(),
+                            ty: None,
+                            value: expr,
+                        });
+                        for cleanup in cleanups {
+                            out.extend(cleanup);
+                        }
+                        out.push(Statement::Expr(Expr::Variable(tmp)));
+                        terminated = true;
+                    } else {
+                        out.push(Statement::Expr(expr));
+                    }
+                }
+            }
+        }
+
+        let (_, current_defers) = scopes.pop().expect("scope balanced");
+        if !terminated && !current_defers.is_empty() {
+            for cleanup in current_defers.into_iter().rev() {
+                out.extend(cleanup);
+            }
+        }
+        out
+    }
+
+    fn lower_defer_expr(&mut self, expr: Expr) -> Expr {
+        match expr {
+            Expr::Case { scrutinee, arms } => Expr::Case {
+                scrutinee: Box::new(self.lower_defer_expr(*scrutinee)),
+                arms: arms
+                    .into_iter()
+                    .map(|arm| {
+                        let mut scopes = Vec::new();
+                        MatchArm {
+                            pattern: arm.pattern,
+                            body: self.lower_defer_block(arm.body, &mut scopes, false, true),
+                        }
+                    })
+                    .collect(),
+            },
+            Expr::Call { callee, arguments } => Expr::Call {
+                callee: Box::new(self.lower_defer_expr(*callee)),
+                arguments: arguments
+                    .into_iter()
+                    .map(|a| self.lower_defer_expr(a))
+                    .collect(),
+            },
+            Expr::Unary { operator, operand } => Expr::Unary {
+                operator,
+                operand: Box::new(self.lower_defer_expr(*operand)),
+            },
+            Expr::Binary {
+                operator,
+                left,
+                right,
+            } => Expr::Binary {
+                operator,
+                left: Box::new(self.lower_defer_expr(*left)),
+                right: Box::new(self.lower_defer_expr(*right)),
+            },
+            Expr::Field { base, name } => Expr::Field {
+                base: Box::new(self.lower_defer_expr(*base)),
+                name,
+            },
+            Expr::Record { name, fields } => Expr::Record {
+                name,
+                fields: fields
+                    .into_iter()
+                    .map(|(k, v)| (k, self.lower_defer_expr(v)))
+                    .collect(),
+            },
+            Expr::Array(vals) => {
+                Expr::Array(vals.into_iter().map(|v| self.lower_defer_expr(v)).collect())
+            }
+            Expr::Group(inner) => Expr::Group(Box::new(self.lower_defer_expr(*inner))),
+            Expr::Index { base, index } => Expr::Index {
+                base: Box::new(self.lower_defer_expr(*base)),
+                index: Box::new(self.lower_defer_expr(*index)),
+            },
+            Expr::Slice { base, start, end } => Expr::Slice {
+                base: Box::new(self.lower_defer_expr(*base)),
+                start: start.map(|s| Box::new(self.lower_defer_expr(*s))),
+                end: end.map(|e| Box::new(self.lower_defer_expr(*e))),
+            },
+            other => other,
+        }
+    }
+
+    /// LC-08: Resolve named arguments and default parameter values across all
+    /// calls in `items`. Runs before `resolve_arity_overloads`.
+    pub(super) fn resolve_named_and_default_calls(
+        &mut self,
+        items: &mut [Item],
+    ) -> Result<(), Vec<Diagnostic>> {
+        // Build map of single-arity top-level functions: name -> Vec<(param_name, Option<default_expr>)>.
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for item in items.iter() {
+            if let Item::Function(f) = item {
+                *counts.entry(f.name.clone()).or_insert(0) += 1;
+            }
+        }
+        let mut sigs: HashMap<String, Vec<(String, Option<Expr>)>> = HashMap::new();
+        for item in items.iter() {
+            if let Item::Function(f) = item {
+                if counts.get(&f.name).copied().unwrap_or(0) == 1 {
+                    let defaults = self.fn_defaults.get(&f.name);
+                    let params = f
+                        .params
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| {
+                            let def = defaults.and_then(|d| d.get(i).cloned().flatten());
+                            (p.name.clone(), def)
+                        })
+                        .collect();
+                    sigs.insert(f.name.clone(), params);
+                }
+            }
+        }
+
+        let mut errors = Vec::new();
+        for item in items.iter_mut() {
+            match item {
+                Item::Function(f) => {
+                    self.rewrite_named_block(&mut f.body, &sigs, &mut errors);
+                }
+                Item::Actor(actor) => {
+                    for h in &mut actor.handlers {
+                        self.rewrite_named_block(&mut h.body, &sigs, &mut errors);
+                    }
+                }
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
+    fn unpack_named_arg(expr: &Expr) -> Option<(&str, &Expr)> {
+        if let Expr::Call { callee, arguments } = expr {
+            if matches!(callee.as_ref(), Expr::Variable(n) if n == NAMED_ARG_MARKER) {
+                if let [Expr::String(name), val] = arguments.as_slice() {
+                    return Some((name.as_str(), val));
+                }
+            }
+        }
+        None
+    }
+
+    fn rewrite_named_block(
+        &mut self,
+        stmts: &mut [Statement],
+        sigs: &HashMap<String, Vec<(String, Option<Expr>)>>,
+        errors: &mut Vec<Diagnostic>,
+    ) {
+        for stmt in stmts {
+            match stmt {
+                Statement::Let { value, .. } | Statement::Expr(value) => {
+                    self.rewrite_named_expr(value, sigs, errors);
+                }
+                Statement::Return(Some(value)) => {
+                    self.rewrite_named_expr(value, sigs, errors);
+                }
+                Statement::Return(None) | Statement::Break | Statement::Continue => {}
+                Statement::Block(b) => self.rewrite_named_block(b, sigs, errors),
+                Statement::If {
+                    condition,
+                    then_body,
+                    else_body,
+                } => {
+                    self.rewrite_named_expr(condition, sigs, errors);
+                    self.rewrite_named_block(then_body, sigs, errors);
+                    self.rewrite_named_block(else_body, sigs, errors);
+                }
+                Statement::While { condition, body } => {
+                    self.rewrite_named_expr(condition, sigs, errors);
+                    self.rewrite_named_block(body, sigs, errors);
+                }
+                Statement::For { iterable, body, .. } => {
+                    self.rewrite_named_expr(iterable, sigs, errors);
+                    self.rewrite_named_block(body, sigs, errors);
+                }
+                Statement::Match { scrutinee, arms } => {
+                    self.rewrite_named_expr(scrutinee, sigs, errors);
+                    for arm in arms {
+                        self.rewrite_named_block(&mut arm.body, sigs, errors);
+                    }
+                }
+            }
+        }
+    }
+
+    fn rewrite_named_expr(
+        &mut self,
+        expr: &mut Expr,
+        sigs: &HashMap<String, Vec<(String, Option<Expr>)>>,
+        errors: &mut Vec<Diagnostic>,
+    ) {
+        match expr {
+            Expr::Call { callee, arguments } => {
+                self.rewrite_named_expr(callee, sigs, errors);
+                for arg in arguments.iter_mut() {
+                    if let Expr::Call {
+                        callee: inner_c,
+                        arguments: inner_a,
+                    } = arg
+                    {
+                        if matches!(inner_c.as_ref(), Expr::Variable(n) if n == NAMED_ARG_MARKER) {
+                            if let Some(val) = inner_a.get_mut(1) {
+                                self.rewrite_named_expr(val, sigs, errors);
+                            }
+                            continue;
+                        }
+                    }
+                    self.rewrite_named_expr(arg, sigs, errors);
+                }
+
+                let has_named = arguments.iter().any(|a| Self::unpack_named_arg(a).is_some());
+                let Some(fname) = (match callee.as_ref() {
+                    Expr::Variable(n) => Some(n.clone()),
+                    _ => None,
+                }) else {
+                    if has_named {
+                        errors.push(Diagnostic {
+                            span: 0..0,
+                            message: "named arguments require a direct function call".into(),
+                        });
+                    }
+                    return;
+                };
+
+                let Some(params) = sigs.get(&fname) else {
+                    // Fallback: restore `mod:CONST` if mistakenly parsed as named arg
+                    if has_named {
+                        for arg in arguments.iter_mut() {
+                            if let Some((k, Expr::Variable(m))) = Self::unpack_named_arg(arg) {
+                                *arg = Expr::Variable(format!("{k}:{m}"));
+                            }
+                        }
+                    }
+                    return;
+                };
+
+                let has_defaults = params.iter().any(|(_, d)| d.is_some());
+                if !has_named && (!has_defaults || arguments.len() == params.len()) {
+                    return;
+                }
+
+                // If `has_named` is true, check whether every named key is actually a parameter;
+                // if none match and they look like `mod:CONST`, fall back cleanly.
+                if has_named
+                    && arguments.iter().all(|a| match Self::unpack_named_arg(a) {
+                        Some((k, Expr::Variable(_))) => !params.iter().any(|(pn, _)| pn == k),
+                        Some(_) => false,
+                        None => true,
+                    })
+                    && arguments.len() == params.len()
+                {
+                    for arg in arguments.iter_mut() {
+                        if let Some((k, Expr::Variable(m))) = Self::unpack_named_arg(arg) {
+                            *arg = Expr::Variable(format!("{k}:{m}"));
+                        }
+                    }
+                    return;
+                }
+
+                let n = params.len();
+                let mut slots: Vec<Option<Expr>> = vec![None; n];
+                let mut seen_named = false;
+                let mut pos_idx = 0usize;
+                let mut eval_bindings: Vec<Statement> = Vec::new();
+                let mut reordered = false;
+
+                let taken_args = std::mem::take(arguments);
+                for arg in taken_args {
+                    if let Some((k, v)) = Self::unpack_named_arg(&arg) {
+                        seen_named = true;
+                        let Some(target_idx) = params.iter().position(|(pn, _)| pn == k) else {
+                            errors.push(Diagnostic {
+                                span: 0..0,
+                                message: format!("unknown named argument '{k}' in call to '{fname}'"),
+                            });
+                            return;
+                        };
+                        if slots[target_idx].is_some() {
+                            errors.push(Diagnostic {
+                                span: 0..0,
+                                message: format!(
+                                    "duplicate argument for parameter '{k}' in call to '{fname}'"
+                                ),
+                            });
+                            return;
+                        }
+                        if target_idx != eval_bindings.len() {
+                            reordered = true;
+                        }
+                        let id = self.next_sugar_id();
+                        let tmp = format!("{TUPLE_BINDING_PREFIX}arg_{id}");
+                        eval_bindings.push(Statement::Let {
+                            name: tmp.clone(),
+                            ty: None,
+                            value: v.clone(),
+                        });
+                        slots[target_idx] = Some(Expr::Variable(tmp));
+                    } else {
+                        if seen_named {
+                            errors.push(Diagnostic {
+                                span: 0..0,
+                                message: format!(
+                                    "positional argument cannot follow named argument in call to '{fname}'"
+                                ),
+                            });
+                            return;
+                        }
+                        if pos_idx >= n {
+                            errors.push(Diagnostic {
+                                span: 0..0,
+                                message: format!("too many arguments in call to '{fname}'"),
+                            });
+                            return;
+                        }
+                        let id = self.next_sugar_id();
+                        let tmp = format!("{TUPLE_BINDING_PREFIX}arg_{id}");
+                        eval_bindings.push(Statement::Let {
+                            name: tmp.clone(),
+                            ty: None,
+                            value: arg,
+                        });
+                        slots[pos_idx] = Some(Expr::Variable(tmp));
+                        pos_idx += 1;
+                    }
+                }
+
+                let mut final_args = Vec::with_capacity(n);
+                for (i, slot) in slots.into_iter().enumerate() {
+                    if let Some(v) = slot {
+                        final_args.push(v);
+                    } else if let Some(def) = &params[i].1 {
+                        final_args.push(def.clone());
+                    } else {
+                        errors.push(Diagnostic {
+                            span: 0..0,
+                            message: format!(
+                                "missing required argument '{}' in call to '{fname}'",
+                                params[i].0
+                            ),
+                        });
+                        return;
+                    }
+                }
+
+                if !reordered && eval_bindings.len() <= 1 {
+                    // Single or zero explicit argument in order: inline directly without wrapper.
+                    if let Some(Statement::Let { name, value, .. }) = eval_bindings.pop() {
+                        for a in &mut final_args {
+                            if matches!(a, Expr::Variable(v) if v == &name) {
+                                *a = value.clone();
+                                break;
+                            }
+                        }
+                    }
+                    *arguments = final_args;
+                } else {
+                    // Preserve exact left-to-right call-site evaluation order via let bindings.
+                    let call_expr = Expr::Call {
+                        callee: Box::new(Expr::Variable(fname)),
+                        arguments: final_args,
+                    };
+                    eval_bindings.push(Statement::Expr(call_expr));
+                    *expr = Expr::Case {
+                        scrutinee: Box::new(Expr::Boolean(true)),
+                        arms: vec![MatchArm {
+                            pattern: Pattern::Wildcard,
+                            body: eval_bindings,
+                        }],
+                    };
+                }
+            }
+            Expr::Case { scrutinee, arms } => {
+                self.rewrite_named_expr(scrutinee, sigs, errors);
+                for arm in arms {
+                    self.rewrite_named_block(&mut arm.body, sigs, errors);
+                }
+            }
+            Expr::Unary { operand, .. } | Expr::Group(operand) => {
+                self.rewrite_named_expr(operand, sigs, errors);
+            }
+            Expr::Binary { left, right, .. } => {
+                self.rewrite_named_expr(left, sigs, errors);
+                self.rewrite_named_expr(right, sigs, errors);
+            }
+            Expr::Field { base, .. } => self.rewrite_named_expr(base, sigs, errors),
+            Expr::Record { fields, .. } => {
+                for (_, v) in fields {
+                    self.rewrite_named_expr(v, sigs, errors);
+                }
+            }
+            Expr::Array(vals) => {
+                for v in vals {
+                    self.rewrite_named_expr(v, sigs, errors);
+                }
+            }
+            Expr::Index { base, index } => {
+                self.rewrite_named_expr(base, sigs, errors);
+                self.rewrite_named_expr(index, sigs, errors);
+            }
+            Expr::Slice { base, start, end } => {
+                self.rewrite_named_expr(base, sigs, errors);
+                if let Some(s) = start {
+                    self.rewrite_named_expr(s, sigs, errors);
+                }
+                if let Some(e) = end {
+                    self.rewrite_named_expr(e, sigs, errors);
+                }
+            }
+            Expr::Comprehension { output, qualifiers } => {
+                match output {
+                    ComprehensionOutput::List(e) => {
+                        self.rewrite_named_expr(e, sigs, errors);
+                    }
+                    ComprehensionOutput::Binary(es) => {
+                        for e in es {
+                            self.rewrite_named_expr(e, sigs, errors);
+                        }
+                    }
+                    ComprehensionOutput::Map { key, value } => {
+                        self.rewrite_named_expr(key, sigs, errors);
+                        self.rewrite_named_expr(value, sigs, errors);
+                    }
+                }
+                for q in qualifiers {
+                    match q {
+                        Qualifier::Generate { iterable, .. }
+                        | Qualifier::MapGenerate { iterable, .. }
+                        | Qualifier::BinaryGenerate { iterable, .. } => {
+                            self.rewrite_named_expr(iterable, sigs, errors);
+                        }
+                        Qualifier::Filter(c) => self.rewrite_named_expr(c, sigs, errors),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}

@@ -432,3 +432,139 @@ fn main() -> i64 {
     assert_eq!(run.outcome.error, None, "actor error: {:?}", run.outcome);
     assert_eq!(run.outcome.reply, Some(V::I64(10 + 15 + 15)));
 }
+
+#[test]
+fn lc07_optional_chain_and_checked_cast_parity() {
+    let source = r#"
+struct Address {
+    zip: i64,
+}
+struct Profile {
+    addr: Address,
+}
+fn main() -> i64 {
+    p1: Option<Profile> = Some(Profile { addr: Address { zip: 90210 } });
+    p2: Option<Profile> = None;
+    z1 = p1?.addr?.zip ?? -1;
+    z2 = p2?.addr?.zip ?? -1;
+    c_ok = (200 as? u8) ?? -1;
+    c_bad = (300 as? u8) ?? -1;
+    c_neg = (-5 as? u16) ?? -1;
+    c_i8 = (-120 as? i8) ?? 0;
+    return z1 + z2 + c_ok + c_bad + c_neg + c_i8;
+}
+"#;
+    let (i, b, j) = run_sync_engines(source);
+    let expected = V::I64(90210 - 1 + 200 - 1 - 1 - 120);
+    assert_eq!(i.reply, Some(expected.clone()));
+    assert_eq!(b.reply, Some(expected.clone()));
+    assert_eq!(j.reply, Some(expected));
+}
+
+#[test]
+fn lc08_named_and_default_function_params_parity() {
+    let source = r#"
+fn configure(host: i64, port: i64 = 8080, timeout: i64 = 5) -> i64 {
+    return host * 100000 + port * 10 + timeout;
+}
+fn bump(v: i64) -> i64 {
+    print("B");
+    return v;
+}
+fn main() -> i64 {
+    r1 = configure(1);
+    r2 = configure(2, timeout: 9);
+    r3 = configure(timeout: bump(7), port: bump(9000), host: bump(3));
+    return r1 + r2 + r3;
+}
+"#;
+    let (i, b, j) = run_sync_engines(source);
+    let expected = V::I64(
+        (100000 + 80800 + 5)
+            + (200000 + 80800 + 9)
+            + (300000 + 90000 + 7),
+    );
+    assert_eq!(i.reply, Some(expected.clone()));
+    assert_eq!(i.output, b"BBB");
+    assert_eq!(b.reply, Some(expected.clone()));
+    assert_eq!(b.output, b"BBB");
+    assert_eq!(j.reply, Some(expected));
+    assert_eq!(j.output, b"BBB");
+}
+
+#[test]
+fn lc14_defer_lifo_all_exit_paths_parity() {
+    let source = r#"
+fn early_return(flag: bool) -> i64 {
+    defer print("1");
+    if flag -> begin
+        defer print("2");
+        return 42;
+    end end
+    defer print("3");
+    return 7;
+}
+fn main() -> i64 {
+    a = early_return(true);
+    print("|");
+    b = early_return(false);
+    print("|");
+    // Loop break & continue defers
+    acc = 0;
+    for i in 0..4 {
+        defer print("L");
+        if i == 1 -> continue; end
+        if i == 2 -> break; end
+        acc = acc + i + 10;
+    }
+    return a + b + acc;
+}
+"#;
+    let (i, b, j) = run_sync_engines(source);
+    let expected = V::I64(42 + 7 + 10);
+    // early_return(true): LIFO "21"
+    // early_return(false): LIFO "31"
+    // loop: i=0 -> "L", i=1 continue -> "L", i=2 break -> "L" => "LLL"
+    assert_eq!(i.reply, Some(expected.clone()));
+    assert_eq!(i.output, b"21|31|LLL");
+    assert_eq!(b.reply, Some(expected.clone()));
+    assert_eq!(b.output, b"21|31|LLL");
+    assert_eq!(j.reply, Some(expected));
+    assert_eq!(j.output, b"21|31|LLL");
+}
+
+#[test]
+fn lc13_structured_call_error_and_receive_call() {
+    let source = r#"
+actor Worker {
+    state {
+        val: i64 = 10;
+    }
+    on Read() -> i64 {
+        return state.val;
+    }
+}
+
+fn main() -> i64 {
+    w = spawn(Worker);
+    req = request w.Read();
+    v = case receive_call(req, Worker::Read, 2000) of
+        Ok(x) -> x;
+        Err(CallError::Timeout) -> -1;
+        Err(CallError::Stopped) -> -2;
+        Err(CallError::Closed) -> -3;
+        Err(CallError::Full) -> -4;
+        Err(CallError::Failed(_)) -> -5
+    end;
+    mapped = case call_error("timeout") of
+        CallError::Timeout -> 100;
+        _ -> 0
+    end;
+    stop(w, Worker);
+    return v + mapped;
+}
+"#;
+    let run = evaluate(source, Mode::Program, Options::default()).expect("call_error run");
+    assert_eq!(run.outcome.error, None, "actor error: {:?}", run.outcome);
+    assert_eq!(run.outcome.reply, Some(V::I64(110)));
+}

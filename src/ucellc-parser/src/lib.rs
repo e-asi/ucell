@@ -14,6 +14,7 @@ pub mod float;
 pub mod wide;
 mod exports;
 mod lc_sugar;
+mod lc_sugar_ext;
 type ClauseHeadPattern=(Pattern,Option<String>,Option<Type>);
 mod syntax_sugar;
 pub use ucellc_lexer::MAX_ATOM_BYTES;
@@ -284,10 +285,11 @@ struct Parser<'a>{tokens:Vec<Token>,pos:usize,diagnostics:Vec<Diagnostic>,lifted
  code_change:bool,constants:std::collections::HashMap<String,Function>,macros:macros::State<'a>,
  aliases:Vec<TypeAlias>,prior_aliases:&'a [TypeAlias],type_lookahead:Option<Vec<(usize,Token)>>,
  current_spans:Option<FunctionSpans>,function_spans:std::collections::HashMap<String,FunctionSpans>,
- struct_defaults:std::collections::HashMap<String,Vec<(String,Option<Expr>)>>}
+ struct_defaults:std::collections::HashMap<String,Vec<(String,Option<Expr>)>>,
+ fn_defaults:std::collections::HashMap<String,Vec<Option<Expr>>>,sugar_seq:usize}
 impl Parser<'_>{
  fn new(tokens:Vec<Token>)->Self{
-  Self{tokens,pos:0,diagnostics:vec![],lifted:vec![],type_scope:vec![],where_scope:vec![],inferred_receives:false,snippet:false,code_change:false,constants:Default::default(),macros:Default::default(),aliases:vec![],prior_aliases:&[],type_lookahead:None,current_spans:None,function_spans:Default::default(),struct_defaults:Default::default()}
+  Self{tokens,pos:0,diagnostics:vec![],lifted:vec![],type_scope:vec![],where_scope:vec![],inferred_receives:false,snippet:false,code_change:false,constants:Default::default(),macros:Default::default(),aliases:vec![],prior_aliases:&[],type_lookahead:None,current_spans:None,function_spans:Default::default(),struct_defaults:Default::default(),fn_defaults:Default::default(),sugar_seq:0}
  }
  fn source_loc(&self,offset:usize)->Option<SourceLoc>{
   if offset<self.macros.source_start||self.macros.line_starts.is_empty(){return None;}
@@ -478,8 +480,13 @@ impl Parser<'_>{
   self.params_with_receiver(false)
  }
  fn params_with_receiver(&mut self,inherent:bool)->Result<Vec<Parameter>,Diagnostic>{
-  self.expect("(")?;let mut out=Vec::new();
+  let (params,_)=self.params_with_defaults(inherent,false)?;
+  Ok(params)
+ }
+ fn params_with_defaults(&mut self,inherent:bool,allow_defaults:bool)->Result<(Vec<Parameter>,Vec<Option<Expr>>),Diagnostic>{
+  self.expect("(")?;let mut out=Vec::new();let mut defaults=Vec::new();
   let mut seen=std::collections::HashSet::new();
+  let mut seen_default=false;
   while !self.at(")"){
    let name=self.binding_name()?;
    if !seen.insert(name.clone()){
@@ -491,10 +498,17 @@ impl Parser<'_>{
    let ty=if inherent&&out.is_empty()&&name=="self"&&!self.at(":"){
     Type{name:"Self".into(),arguments:vec![]}
    }else{self.expect(":")?;self.ty()?};
-   out.push(Parameter{name,ty});
+   let def=if allow_defaults&&self.eat("="){
+    seen_default=true;
+    Some(self.expression(0)?)
+   }else{
+    if seen_default{return self.fail("parameter without default cannot follow parameter with default");}
+    None
+   };
+   out.push(Parameter{name,ty});defaults.push(def);
    if !self.eat(","){break;}
   }
-  self.expect(")")?;Ok(out)
+  self.expect(")")?;Ok((out,defaults))
  }
  fn binding_name(&mut self)->Result<String,Diagnostic>{
   let name=self.name()?;
@@ -575,8 +589,11 @@ impl Parser<'_>{
   if !on&&!inherent&&type_params.is_empty()&&self.at("(")&&self.starts_clause_pattern(){
    return self.multi_clause_function(name,public,async_flag,named_source,decl_loc);
   }
-  let params=if self.at("("){self.params_with_receiver(inherent)?}else if on{Vec::new()}
+  let (params,param_defaults)=if self.at("("){self.params_with_defaults(inherent,!on&&!inherent)?}else if on{(Vec::new(),Vec::new())}
    else{return self.fail("expected function parameters");};
+  if !on&&!inherent&&param_defaults.iter().any(|d|d.is_some()){
+   self.fn_defaults.insert(name.clone(),param_defaults);
+  }
   let colon=self.eat(":");
   let arrow_body=colon||self.at("->")&&!self.legacy_function_arrow();
   let output=if colon{self.output_type()?}else if arrow_body{None}else{self.return_type()?};
@@ -1210,6 +1227,7 @@ impl Parser<'_>{
    }
    return Ok(Statement::For{name,iterable:start,body});
   }
+  if self.starts_defer_statement(){return self.parse_defer_statement();}
   if self.eat("break"){self.expect(";")?;return Ok(Statement::Break);}
   if self.eat("continue"){self.expect(";")?;return Ok(Statement::Continue);}
   if self.at("{")&&!self.starts_tuple_statement()||self.at("begin"){return Ok(Statement::Block(self.block()?));}
@@ -1566,7 +1584,25 @@ if !self.eat(","){break;}}
   self.expect("(")?;
   let mut arguments=Vec::new();
   while !self.at(")"){
-   arguments.push(self.expression(0)?);
+   let is_adjacent_mod_call=self.tokens.get(self.pos+1).is_some_and(|colon|
+    matches!(colon.kind,Kind::Symbol(":"))&&self.current().span.end==colon.span.start
+     &&self.tokens.get(self.pos+2).is_some_and(|m|
+      matches!(m.kind,Kind::Ident(_))&&colon.span.end==m.span.start
+       &&matches!(self.tokens.get(self.pos+3).map(|t|&t.kind),Some(Kind::Symbol("(")))));
+   let is_named=matches!(self.current().kind,Kind::Ident(_))
+    &&matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol(":")))
+    &&!is_adjacent_mod_call;
+   if is_named{
+    let param_name=self.name()?;
+    self.expect(":")?;
+    let val=self.expression(0)?;
+    arguments.push(Expr::Call{
+     callee:Box::new(Expr::Variable(lc_sugar_ext::NAMED_ARG_MARKER.into())),
+     arguments:vec![Expr::String(param_name),val],
+    });
+   }else{
+    arguments.push(self.expression(0)?);
+   }
    if !self.eat(","){break;}
   }
   self.expect(")")?;
@@ -1578,9 +1614,24 @@ if !self.eat(","){break;}}
    // It is represented as an explicit AST operator so that HIR can
    // validate its enclosing Option/Result return ABI before any
    // backend attempts a lowering.
+   if self.at("?.")&&30>=min_power{
+    self.advance();
+    let field=self.name()?;
+    lhs=self.desugar_optional_chain(lhs,field);
+    continue;
+   }
    if self.at("?")&&30>=min_power{
     self.advance();
     lhs=Expr::Unary{operator:"try".into(),operand:Box::new(lhs)};
+    continue;
+   }
+   if matches!(&self.current().kind,Kind::Ident(s) if s=="as")
+    &&matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol("?")))
+    &&20>=min_power
+   {
+    self.advance();self.advance();
+    let target=self.name()?;
+    lhs=self.desugar_checked_cast(lhs,&target)?;
     continue;
    }
    if self.at("(")&&30>=min_power{
@@ -1632,10 +1683,10 @@ if !self.eat(","){break;}}
    };
    if l<min_power{break;}
    if op=="??"{
-    let binding=format!("{}{}",coalesce::PREFIX,self.binding_id());
+    let binding=format!("{}{}",coalesce::PREFIX,self.next_sugar_id());
     self.advance();
     let fallback=self.expression_context(r,followed_by_block)?;
-    lhs=coalesce::expression(lhs,fallback,binding);
+    lhs=self.fuse_coalesce_or_default(lhs,fallback,binding);
     continue;
    }
    self.advance();
@@ -1824,6 +1875,8 @@ if !self.eat(","){break;}}
    }
   }
   self.desugar_struct_records(&mut items);
+  self.desugar_defers(&mut items);
+  self.resolve_named_and_default_calls(&mut items)?;
   self.resolve_arity_overloads(&mut items);
   self.apply_exports(&export_spec,&mut items,&mut types);
   for function in std::mem::take(&mut self.lifted){

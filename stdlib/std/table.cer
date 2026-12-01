@@ -168,3 +168,7 @@ set_heir(table: u64, heir: u64): Result<bool, String> ->
 /// 立即将表的所有权移交给同域另一活跃 Actor（ETS `give_away`）。
 give_away(table: u64, new_owner: u64): Result<bool, String> ->
     std::table::give_away(table, new_owner).
+
+/// MEM-16: 返回当前运行域共享表内存归因 `{table_count, live_entries, live_bytes, reserved_bytes}`。
+memory_stats(): Result<{u64, u64, u64, u64}, String> ->
+    std::table::memory_stats().

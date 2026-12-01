@@ -1,5 +1,7 @@
 //! Bounded sharded shared table (ETS-inspired), without transactions/indexes.
 pub mod bag;
+pub mod cache;
+pub mod zset;
 mod fast_hash;
 pub mod ordered_set;
 pub mod snapshots;

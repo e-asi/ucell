@@ -35,6 +35,8 @@ fn canonical_standard_name(name: &str) -> Option<&'static str> {
         "std.ordered_set_table" | "std_ordered_set_table" => "std.ordered_set_table",
         "std.bag_table" | "std_bag_table" => "std.bag_table",
         "std.duplicate_bag_table" | "std_duplicate_bag_table" => "std.duplicate_bag_table",
+        "std.zset_table" | "std_zset_table" => "std.zset_table",
+        "std.cache_table" | "std_cache_table" => "std.cache_table",
         "std.application" | "std_application" => "std.application",
         "std.bigint" | "std_bigint" => "std.bigint",
         "std.binary" | "std_binary" | "binary" => "std.binary",
@@ -97,6 +99,8 @@ fn standard_module(name: &str) -> Option<&'static str> {
         "std.ordered_set_table" => include_str!("../../../stdlib/std/ordered_set_table.cer"),
         "std.bag_table" => include_str!("../../../stdlib/std/bag_table.cer"),
         "std.duplicate_bag_table" => include_str!("../../../stdlib/std/duplicate_bag_table.cer"),
+        "std.zset_table" => include_str!("../../../stdlib/std/zset_table.cer"),
+        "std.cache_table" => include_str!("../../../stdlib/std/cache_table.cer"),
         "std.application" => include_str!("../../../stdlib/std/application.cer"),
         "std.bigint" => include_str!("../../../stdlib/std/bigint.cer"),
         "std.binary" => include_str!("../../../stdlib/std/binary.cer"),
@@ -433,6 +437,8 @@ impl Resolver<'_>{
   if qualified=="std::debug::stacktrace"||ucellc_parser::value_builtins::signature(&qualified).is_some(){return Ok(qualified);}
   if self.allow_async&&ucellc_async_mir::builtins::is_builtin(&qualified){return Ok(qualified);}
   if self.allow_async&&name.len()==1&&actor_operation(&qualified){return Ok(qualified);}
+  if self.allow_async&&name.len()==1&&matches!(qualified.as_str(),"receive_call"|"call_error"){return Ok(qualified);}
+  if self.allow_async&&name.len()==2&&name[0]=="__ucell_infer_actor__"{return Ok(qualified);}
   if name.len()==1&&!reserved_linker(&name[0]){
    if let Some(found)=self.functions.get(&self.module.name).and_then(|table|table.get(&name[0])){
     return Ok(found.symbol.clone());

@@ -126,3 +126,56 @@ test_lc13_actor_call_sugar(): bool ->
     end,
     stop(c, Counter),
     v1 == 10 andalso v2 == 15 andalso v3 == 15.
+
+struct Addr {
+    zip: i64,
+}
+struct Profile {
+    addr: Addr,
+}
+
+fn configure_conn(host: i64, port: i64 = 8080, timeout: i64 = 5) -> i64 {
+    return host * 100000 + port * 10 + timeout;
+}
+
+fn defer_early_return(flag: bool) -> i64 {
+    defer { _ = 1; }
+    if flag -> begin
+        defer { _ = 2; }
+        return 42;
+    end end
+    return 7;
+}
+
+test_lc07_optional_chain_and_checked_cast(): bool ->
+    p1: Option<Profile> = Some(Profile { addr: Addr { zip: 90210 } }),
+    p2: Option<Profile> = None,
+    z1 = p1?.addr?.zip ?? -1,
+    z2 = p2?.addr?.zip ?? -1,
+    c_ok = (200 as? u8) ?? -1,
+    c_bad = (300 as? u8) ?? -1,
+    c_neg = (-5 as? u16) ?? -1,
+    z1 == 90210 andalso z2 == -1 andalso c_ok == 200 andalso c_bad == -1 andalso c_neg == -1.
+
+test_lc08_named_and_default_params(): bool ->
+    r1 = configure_conn(1),
+    r2 = configure_conn(2, timeout: 9),
+    r3 = configure_conn(timeout: 7, port: 9000, host: 3),
+    r1 == 180805 andalso r2 == 280809 andalso r3 == 390007.
+
+test_lc14_defer_and_lc13_call_error(): bool ->
+    d1 = defer_early_return(true),
+    d2 = defer_early_return(false),
+    c = spawn(Counter),
+    send c.Inc(12),
+    req = request c.Get(),
+    v = case receive_call(req, Counter::Get, 2000) of
+        Ok(x) -> x;
+        Err(e) -> case e of CallError::Timeout -> -1; _ -> -2 end
+    end,
+    mapped = case call_error("timeout") of
+        CallError::Timeout -> 100;
+        _ -> 0
+    end,
+    stop(c, Counter),
+    d1 == 42 andalso d2 == 7 andalso v == 12 andalso mapped == 100.

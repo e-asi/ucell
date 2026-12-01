@@ -1,8 +1,10 @@
 use super::reclaim::ManagedTable;
 use ucell_table::bag::BagTable;
+use ucell_table::cache::CacheTable;
+use ucell_table::zset::ZSetTable;
 use ucell_table::ordered_set::OrderedSetTable;
 use ucell_table::snapshots::{Condition, Error, Row, SnapshotTable};
-use ucellc_mir::sum_layout::Value;
+use ucellc_mir::sum_layout::{FloatValue, Value};
 
 const MAX_KEY: usize = 4096;
 const MAX_PAYLOAD: usize = 512 * 1024;
@@ -37,6 +39,11 @@ pub(super) fn is_write_op(module: &str, op: &str) -> bool {
         "bag_table" | "duplicate_bag_table" => {
             matches!(op, "insert" | "delete_key" | "delete_object" | "clear")
         }
+        "zset_table" => matches!(op, "zadd" | "zincrby" | "zrem" | "clear"),
+        "cache_table" => matches!(
+            op,
+            "put" | "put_ex" | "persist" | "remove" | "evict_expired" | "clear"
+        ),
         _ => true,
     }
 }
@@ -54,6 +61,8 @@ pub(super) fn create(module: &str, args: &[Value]) -> Result<ManagedTable, Strin
         "duplicate_bag_table" => {
             ManagedTable::DuplicateBag(BagTable::new_duplicate_bag(32.min(rows), rows, bytes))
         }
+        "zset_table" => ManagedTable::ZSet(ZSetTable::new(rows, bytes)),
+        "cache_table" => ManagedTable::Cache(CacheTable::new(32.min(rows), rows, bytes)),
         _ => return Err("unknown table module".into()),
     })
 }
@@ -128,6 +137,8 @@ pub(super) fn execute(
         ManagedTable::Set(set) => execute_set(set, op, args),
         ManagedTable::OrderedSet(ord) => execute_ordered_set(ord, op, args),
         ManagedTable::Bag(bag) | ManagedTable::DuplicateBag(bag) => execute_bag(bag, op, args),
+        ManagedTable::ZSet(zset) => execute_zset(zset, op, args),
+        ManagedTable::Cache(cache) => execute_cache(cache, op, args),
     }
 }
 
@@ -371,5 +382,94 @@ fn execute_bag(table: &BagTable, op: &str, args: &mut [Value]) -> Result<Value, 
             bytes(value, MAX_PAYLOAD)?,
         ) as u64),
         _ => return Err("invalid bag table arguments".into()),
+    })
+}
+
+fn zset_pair_vec(entries: Vec<(std::sync::Arc<[u8]>, f64)>) -> Value {
+    let elements: Vec<Value> = entries
+        .into_iter()
+        .map(|(k, score)| {
+            Value::Record(vec![
+                Value::Bytes(k.to_vec().into()),
+                Value::Float(FloatValue::F64(score.to_bits())),
+            ])
+        })
+        .collect();
+    Value::Vector {
+        capacity: elements.len(),
+        elements,
+    }
+}
+
+fn execute_zset(table: &ZSetTable, op: &str, args: &mut [Value]) -> Result<Value, String> {
+    use Value::{Bool, Float, U64};
+    Ok(match (op, args) {
+        ("len", []) => U64(table.len() as u64),
+        ("used_bytes", []) => U64(table.used_bytes() as u64),
+        ("clear", []) => U64(table.clear() as u64),
+        ("zadd", [member, Float(FloatValue::F64(score))]) => Bool(table.zadd(bytes(member, MAX_KEY)?, f64::from_bits(*score))?),
+        ("zincrby", [member, Float(FloatValue::F64(delta))]) => Float(FloatValue::F64(table.zincrby(bytes(member, MAX_KEY)?, f64::from_bits(*delta))?.to_bits())),
+        ("zscore", [member]) => table
+            .zscore(bytes(member, MAX_KEY)?)
+            .map_or(Value::None, |s| Value::Some(Box::new(Float(FloatValue::F64(s.to_bits()))))),
+        ("zrem", [member]) => Bool(table.zrem(bytes(member, MAX_KEY)?)),
+        ("zrank", [member]) => table
+            .zrank(bytes(member, MAX_KEY)?)
+            .map_or(Value::None, |r| Value::Some(Box::new(U64(r as u64)))),
+        ("zrevrank", [member]) => table
+            .zrevrank(bytes(member, MAX_KEY)?)
+            .map_or(Value::None, |r| Value::Some(Box::new(U64(r as u64)))),
+        ("zrange", [U64(start), U64(stop)]) => {
+            zset_pair_vec(table.zrange(*start as usize, *stop as usize, MAX_BATCH))
+        }
+        ("zrevrange", [U64(start), U64(stop)]) => {
+            zset_pair_vec(table.zrevrange(*start as usize, *stop as usize, MAX_BATCH))
+        }
+        ("zrange_by_score", [Float(FloatValue::F64(min_s)), Float(FloatValue::F64(max_s)), U64(limit)]) => {
+            let cap = (*limit as usize).min(MAX_BATCH);
+            zset_pair_vec(table.zrange_by_score(f64::from_bits(*min_s), f64::from_bits(*max_s), cap)?)
+        }
+        _ => return Err("invalid zset_table arguments".into()),
+    })
+}
+
+fn execute_cache(table: &CacheTable, op: &str, args: &mut [Value]) -> Result<Value, String> {
+    use Value::{Bool, U64};
+    Ok(match (op, args) {
+        ("len", []) => U64(table.len() as u64),
+        ("used_bytes", []) => U64(table.used_bytes() as u64),
+        ("clear", []) => U64(table.clear() as u64),
+        ("put", [key, value]) => Bool(
+            table
+                .put(bytes(key, MAX_KEY)?, bytes(value, MAX_PAYLOAD)?)
+                .map_err(message)?,
+        ),
+        ("put_ex", [key, value, U64(ttl_ms)]) => Bool(
+            table
+                .put_ex(bytes(key, MAX_KEY)?, bytes(value, MAX_PAYLOAD)?, *ttl_ms)
+                .map_err(message)?,
+        ),
+        ("get", [key]) => table
+            .get(bytes(key, MAX_KEY)?)
+            .map_or(Value::None, |v| Value::Some(Box::new(Value::Bytes(v.to_vec().into())))),
+        ("ttl", [key]) => table
+            .ttl(bytes(key, MAX_KEY)?)
+            .map_or(Value::None, |ms| Value::Some(Box::new(U64(ms)))),
+        ("persist", [key]) => Bool(table.persist(bytes(key, MAX_KEY)?)),
+        ("touch", [key]) => Bool(table.touch(bytes(key, MAX_KEY)?)),
+        ("remove", [key]) => Bool(table.remove(bytes(key, MAX_KEY)?)),
+        ("evict_expired", [U64(budget)]) => {
+            U64(table.evict_expired((*budget as usize).min(4096)) as u64)
+        }
+        ("stats", []) => {
+            let s = table.stats();
+            Value::Record(vec![
+                U64(s.hits),
+                U64(s.misses),
+                U64(s.evictions),
+                U64(s.expirations),
+            ])
+        }
+        _ => return Err("invalid cache_table arguments".into()),
     })
 }

@@ -1,0 +1,107 @@
+//! Redis 风格共享表（`std_zset_table` 与 `std_cache_table`）端到端测试。
+//! 覆盖有序集合排行榜、毫秒 TTL 过期、采样 LRU 淘汰、访问控制、命名表与 heir 自动继承。
+
+actor HeirHolder {
+    state {
+        table_id: u64 = 0;
+    }
+    on GetSelfId() -> u64 {
+        return case std_cache_table:self_id() of Ok(id) -> id; Err(_) -> 0 end;
+    }
+    on ReadCached(t: u64) -> Option<Binary> {
+        return case std_cache_table:get(t, <<"session:1">>) of Ok(v) -> v; Err(_) -> None end;
+    }
+}
+
+actor CreatorActor {
+    state {
+        created: u64 = 0;
+    }
+    on CreateAndSetHeir(heir_id: u64) -> u64 {
+        t = case std_cache_table:new(16, 4096) of Ok(h) -> h; Err(_) -> 0 end;
+        _ = std_cache_table:set_access(t, "public");
+        _ = std_cache_table:set_heir(t, heir_id);
+        _ = std_cache_table:put(t, <<"session:1">>, <<"alive">>);
+        state.created = t;
+        return t;
+    }
+}
+
+test_zset_table_leaderboard_and_range(): bool ->
+    z = case std_zset_table:new(64, 8192) of Ok(h) -> h; Err(_) -> 0 end,
+    reg_ok = case std_zset_table:register_name(z, "rank_board") of Ok(b) -> b; Err(_) -> false end,
+    lookup_ok = case std_zset_table:lookup_name("rank_board") of
+        Ok(Some(h)) -> h == z;
+        _ -> false
+    end,
+    a1 = case std_zset_table:zadd(z, <<"alice">>, 100.0) of Ok(b) -> b; Err(_) -> false end,
+    a2 = case std_zset_table:zadd(z, <<"bob">>, 250.5) of Ok(b) -> b; Err(_) -> false end,
+    a3 = case std_zset_table:zadd(z, <<"carol">>, 180.0) of Ok(b) -> b; Err(_) -> false end,
+    inc_score = case std_zset_table:zincrby(z, <<"carol">>, 100.0) of Ok(s) -> s; Err(_) -> 0.0 end,
+    top_rank = case std_zset_table:zrevrank(z, <<"carol">>) of Ok(Some(r)) -> r == 0; _ -> false end,
+    top2_len = case std_zset_table:zrevrange(z, 0, 1) of Ok(v) -> len(v); Err(_) -> 0 end,
+    by_score_len = case std_zset_table:zrange_by_score(z, 90.0, 260.0, 10) of Ok(v) -> len(v); Err(_) -> 0 end,
+    rem_ok = case std_zset_table:zrem(z, <<"bob">>) of Ok(b) -> b; Err(_) -> false end,
+    sz = case std_zset_table:size(z) of Ok(n) -> n; Err(_) -> 99 end,
+    _ = std_zset_table:close(z),
+    reg_ok
+        andalso lookup_ok
+        andalso a1 andalso a2 andalso a3
+        andalso inc_score > 279.9 andalso inc_score < 280.1
+        andalso top_rank
+        andalso top2_len == 2
+        andalso by_score_len == 2
+        andalso rem_ok
+        andalso sz == 2.
+
+test_cache_table_ttl_lru_and_stats(): bool ->
+    c = case std_cache_table:new(4, 4096) of Ok(h) -> h; Err(_) -> 0 end,
+    _ = std_cache_table:put_ex(c, <<"temp">>, <<"v1">>, 25),
+    _ = std_cache_table:put_ex(c, <<"keep">>, <<"v2">>, 40),
+    persisted = case std_cache_table:persist(c, <<"keep">>) of Ok(b) -> b; Err(_) -> false end,
+    std::time::sleep_ms(40),
+    expired_gone = case std_cache_table:get(c, <<"temp">>) of Ok(None) -> true; _ -> false end,
+    keep_alive = case std_cache_table:get(c, <<"keep">>) of Ok(Some(v)) -> len(v) == 2; _ -> false end,
+    // 写入超过 max_entries (4) 触发采样 LRU 淘汰
+    _ = std_cache_table:put(c, <<"k1">>, <<"aaa">>),
+    _ = std_cache_table:put(c, <<"k2">>, <<"bbb">>),
+    _ = std_cache_table:put(c, <<"k3">>, <<"ccc">>),
+    _ = std_cache_table:put(c, <<"k4">>, <<"ddd">>),
+    _ = std_cache_table:put(c, <<"k5">>, <<"eee">>),
+    sz = case std_cache_table:size(c) of Ok(n) -> n; Err(_) -> 99 end,
+    evicted_ok = case std_cache_table:stats(c) of
+        Ok(st) -> begin {hits, _, evictions, expirations} = st; hits >= 1 andalso evictions >= 2 andalso expirations >= 1 end;
+        Err(_) -> false
+    end,
+    _ = std_cache_table:close(c),
+    persisted andalso expired_gone andalso keep_alive andalso sz <= 4 andalso evicted_ok.
+
+test_cache_table_heir_inheritance(): bool ->
+    heir = spawn(HeirHolder),
+    heir_id = call heir.GetSelfId(),
+    creator = spawn(CreatorActor),
+    t = call creator.CreateAndSetHeir(heir_id),
+    stop(creator, CreatorActor),
+    std::time::sleep_ms(20),
+    survived = case call heir.ReadCached(t) of
+        Some(v) -> len(v) == 5;
+        None -> false
+    end,
+    stop(heir, HeirHolder),
+    survived.
+
+test_mem16_unified_table_memory_stats(): bool ->
+    z = case std_zset_table:new(32, 4096) of Ok(h) -> h; Err(_) -> 0 end,
+    c = case std_cache_table:new(32, 4096) of Ok(h) -> h; Err(_) -> 0 end,
+    _ = std_zset_table:zadd(z, <<"alice">>, 99.5),
+    _ = std_cache_table:put(c, <<"k">>, <<"payload">>),
+    ok_stats = case std_table:memory_stats() of
+        Ok(st) -> begin
+            {tables, entries, live_bytes, reserved_bytes} = st;
+            tables >= 2 andalso entries >= 2 andalso live_bytes > 0 andalso reserved_bytes >= 8192
+        end;
+        Err(_) -> false
+    end,
+    _ = std_zset_table:close(z),
+    _ = std_cache_table:close(c),
+    ok_stats.

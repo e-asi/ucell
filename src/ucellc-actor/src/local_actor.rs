@@ -176,6 +176,68 @@ impl Rewrite{
  }
  fn expr(&self,expr:&Expr)->Result<Expr>{self.expr_with_env(expr,&BTreeMap::new())}
  fn expr_with_env(&self,expr:&Expr,env:&BTreeMap<String,String>)->Result<Expr>{
+  if let Expr::Call{callee,arguments}=expr{
+   if matches!(callee.as_ref(),Expr::Variable(name) if name=="receive_call"){
+    let mut rec_args=arguments.clone();
+    if rec_args.len()==2{rec_args.push(Expr::UnsignedInteger(86400000));}
+    if rec_args.len()!=3{return fail("receive_call expects Ref, Actor::Handler and optional timeout milliseconds");}
+    let Expr::Variable(selector)=&rec_args[1] else{return fail("receive_call schema must be Actor::Handler");};
+    let (actor_name,handler_name)=selector.rsplit_once("::").ok_or_else(||CodegenError("receive_call schema must be Actor::Handler".into()))?;
+    let decl=self.actors.get(actor_name).ok_or_else(||CodegenError("receive_call names an unknown Actor".into()))?;
+    let h=decl.handlers.iter().find(|c|c.name==handler_name).ok_or_else(||CodegenError("receive_call names an unknown Handler".into()))?;
+    let Some(payload_ty)=h.output.as_ref() else{return fail("receive_call requires a value-returning Handler");};
+    let res_ty=Type{name:"Result".into(),arguments:vec![payload_ty.clone(),plain("CallError")]};
+    let inner_recv=Expr::Call{callee:Box::new(Expr::Variable("receive".into())),arguments:rec_args};
+    let mapped_case=Expr::Case{
+     scrutinee:Box::new(inner_recv),
+     arms:vec![
+      MatchArm{
+       pattern:ucellc_parser::Pattern::Variant{name:"Ok".into(),binding:Some("__ucell_rc_opt".into())},
+       body:vec![Statement::Expr(Expr::Case{
+        scrutinee:Box::new(Expr::Variable("__ucell_rc_opt".into())),
+        arms:vec![
+         MatchArm{
+          pattern:ucellc_parser::Pattern::Variant{name:"Some".into(),binding:Some("__ucell_rc_val".into())},
+          body:vec![Statement::Expr(Expr::Call{
+           callee:Box::new(Expr::Variable("Ok".into())),
+           arguments:vec![Expr::Variable("__ucell_rc_val".into())],
+          })],
+         },
+         MatchArm{
+          pattern:ucellc_parser::Pattern::Variant{name:"None".into(),binding:None},
+          body:vec![Statement::Expr(Expr::Call{
+           callee:Box::new(Expr::Variable("Err".into())),
+           arguments:vec![Expr::Variable("CallError::Timeout".into())],
+          })],
+         },
+        ],
+       })],
+      },
+      MatchArm{
+       pattern:ucellc_parser::Pattern::Variant{name:"Err".into(),binding:Some("__ucell_rc_err".into())},
+       body:vec![Statement::Expr(Expr::Call{
+        callee:Box::new(Expr::Variable("Err".into())),
+        arguments:vec![Expr::Call{
+         callee:Box::new(Expr::Variable("call_error".into())),
+         arguments:vec![Expr::Variable("__ucell_rc_err".into())],
+        }],
+       })],
+      },
+     ],
+    };
+    let typed_wrap=Expr::Case{
+     scrutinee:Box::new(Expr::Boolean(true)),
+     arms:vec![MatchArm{
+      pattern:ucellc_parser::Pattern::Wildcard,
+      body:vec![
+       Statement::Let{name:"__ucell_rc_res".into(),ty:Some(res_ty),value:mapped_case},
+       Statement::Expr(Expr::Variable("__ucell_rc_res".into())),
+      ],
+     }],
+    };
+    return self.expr_with_env(&typed_wrap,env);
+   }
+  }
   if let Expr::Case{scrutinee,arms}=expr{
    return Ok(Expr::Case{scrutinee:Box::new(self.expr_with_env(scrutinee,env)?),arms:arms.iter().map(|arm|
     Ok(MatchArm{pattern:arm.pattern.clone(),body:self.body_with_env(&arm.body,env)?})).collect::<Result<_>>()?});
@@ -523,6 +585,35 @@ fn prepare_stage(program:&Program,ready:bool,signatures_only:bool,previous:Optio
  if !rewrite.actors.is_empty(){result.types.push(TypeDecl::Enum(EnumDecl{type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],name:"ActorExit".into(),public:false,
   variants:[("Normal",None),("Stopped",None),("Failed",Some(plain("String"))),("Shutdown",None),("NoProcess",None)].into_iter()
    .map(|(name,payload)|EnumVariant{name:name.into(),payload}).collect()}));
+  result.types.push(TypeDecl::Enum(EnumDecl{type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],name:"CallError".into(),public:false,
+   variants:[("Timeout",None),("Stopped",None),("Closed",None),("Full",None),("Failed",Some(plain("String")))].into_iter()
+    .map(|(name,payload)|EnumVariant{name:name.into(),payload}).collect()}));
+  if !result.items.iter().any(|item|matches!(item,Item::Function(f) if f.name=="call_error")){
+   let mk_cmp=|lit:&str|Expr::Binary{operator:"==".into(),left:Box::new(Expr::Variable("reason".into())),right:Box::new(Expr::String(lit.into()))};
+   let mk_var=|v:&str|Statement::Return(Some(Expr::Variable(format!("CallError::{v}"))));
+   let helper_body=vec![Statement::If{
+    condition:mk_cmp("timeout"),then_body:vec![mk_var("Timeout")],
+    else_body:vec![Statement::If{
+     condition:mk_cmp("stopped"),then_body:vec![mk_var("Stopped")],
+     else_body:vec![Statement::If{
+      condition:mk_cmp("closed"),then_body:vec![mk_var("Closed")],
+      else_body:vec![Statement::If{
+       condition:mk_cmp("full"),then_body:vec![mk_var("Full")],
+       else_body:vec![Statement::Return(Some(Expr::Call{
+        callee:Box::new(Expr::Variable("CallError::Failed".into())),
+        arguments:vec![Expr::Variable("reason".into())],
+       }))],
+      }],
+     }],
+    }],
+   }];
+   result.items.push(Item::Function(Function{
+    name:"call_error".into(),type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],
+    is_async:false,public:false,message_id:None,
+    params:vec![Parameter{name:"reason".into(),ty:plain("String")}],
+    output:Some(plain("CallError")),body:helper_body,
+   }));
+  }
   result.types.push(TypeDecl::Struct(StructDecl{type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],name:"ActorExitSignal".into(),public:false,
    fields:vec![Parameter{name:"actor_id".into(),ty:plain("u64")},Parameter{name:"reason".into(),ty:plain("ActorExit")}]}));
   result.types.push(TypeDecl::Struct(StructDecl{type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],name:"SupervisionInfo".into(),public:false,

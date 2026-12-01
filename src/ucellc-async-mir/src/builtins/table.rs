@@ -21,6 +21,7 @@ pub(super) const OPS: &[ProtocolOp] = &[
     ),
     ("whereis", &[("name", "String")], "Option<u64>"),
     ("self_id", &[], "u64"),
+    ("memory_stats", &[], "{u64,u64,u64,u64}"),
     ("owner_id", &[("table", "u64")], "u64"),
     ("set_heir", &[("table", "u64"), ("heir", "u64")], "bool"),
     ("give_away", &[("table", "u64"), ("new_owner", "u64")], "bool"),

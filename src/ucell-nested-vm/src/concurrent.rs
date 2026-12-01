@@ -28,7 +28,7 @@ const ACCESS_PRIVATE: u8 = 2;
 fn is_table_module(module: &str) -> bool {
     matches!(
         module,
-        "table" | "ordered_set_table" | "bag_table" | "duplicate_bag_table"
+        "table" | "ordered_set_table" | "bag_table" | "duplicate_bag_table" | "zset_table" | "cache_table"
     )
 }
 
@@ -164,6 +164,27 @@ fn is_binary_pair(shape: &ValueShape) -> bool {
     )
 }
 
+/// MEM-16: Unified memory attribution snapshot across all live shared tables
+/// and concurrency resources in an Actor runtime domain. Zero hot-path overhead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TableMemoryAttribution {
+    pub table_count: usize,
+    pub atomic_count: usize,
+    pub mutex_count: usize,
+    pub named_tables: usize,
+    pub active_heirs: usize,
+    pub live_entries: usize,
+    pub live_bytes: usize,
+    pub reserved_entries: usize,
+    pub reserved_bytes: usize,
+    pub set_bytes: usize,
+    pub ordered_set_bytes: usize,
+    pub bag_bytes: usize,
+    pub duplicate_bag_bytes: usize,
+    pub zset_bytes: usize,
+    pub cache_bytes: usize,
+}
+
 /// Check the declared effect reply before an operation can mutate shared state.
 pub(crate) fn accepts(output: &str, shape: Option<&ValueShape>) -> bool {
     use ValueShape as S;
@@ -175,6 +196,21 @@ pub(crate) fn accepts(output: &str, shape: Option<&ValueShape>) -> bool {
     }
     match (output, ok.as_ref()) {
         ("u64", S::U64) | ("bool", S::Bool) | ("i64", S::I64) => true,
+        ("f64", S::Float(ucellc_mir::sum_layout::FloatKind::F64)) => true,
+        ("Option<f64>", S::Option(s)) => {
+            matches!(s.as_ref(), S::Float(ucellc_mir::sum_layout::FloatKind::F64))
+        }
+        ("Vec<{Binary,f64}>", S::Vector(s)) => matches!(
+            s.as_ref(),
+            S::Struct { fields, .. }
+                if s.is_tuple()
+                    && fields.len() == 2
+                    && fields[0].1 == S::Binary
+                    && matches!(fields[1].1, S::Float(ucellc_mir::sum_layout::FloatKind::F64))
+        ),
+        ("{u64,u64,u64,u64}", S::Struct { fields, .. }) => {
+            ok.is_tuple() && fields.len() == 4 && fields.iter().all(|(_, f)| *f == S::U64)
+        }
         ("Option<u64>", S::Option(s)) => **s == S::U64,
         ("Option<Binary>", S::Option(s)) => **s == S::Binary,
         ("Option<i64>", S::Option(s)) => **s == S::I64,
@@ -197,6 +233,43 @@ pub(crate) fn accepts(output: &str, shape: Option<&ValueShape>) -> bool {
 }
 
 impl Registry {
+    /// MEM-16: Collect live memory attribution across all tables and resources.
+    pub fn memory_attribution(&self) -> TableMemoryAttribution {
+        let state = self.resources.read().unwrap_or_else(|e| e.into_inner());
+        let mut out = TableMemoryAttribution {
+            named_tables: state.names.len(),
+            active_heirs: state.heirs.len(),
+            reserved_entries: state.rows,
+            reserved_bytes: state.bytes,
+            ..TableMemoryAttribution::default()
+        };
+        for (_, resource) in state.entries.values() {
+            match resource {
+                Resource::Table(entry) => {
+                    out.table_count += 1;
+                    let (entries, bytes) = entry.table.live_usage();
+                    out.live_entries = out.live_entries.saturating_add(entries);
+                    out.live_bytes = out.live_bytes.saturating_add(bytes);
+                    match entry.table.module() {
+                        "table" => out.set_bytes = out.set_bytes.saturating_add(bytes),
+                        "ordered_set_table" => {
+                            out.ordered_set_bytes = out.ordered_set_bytes.saturating_add(bytes)
+                        }
+                        "bag_table" => out.bag_bytes = out.bag_bytes.saturating_add(bytes),
+                        "duplicate_bag_table" => {
+                            out.duplicate_bag_bytes = out.duplicate_bag_bytes.saturating_add(bytes)
+                        }
+                        "zset_table" => out.zset_bytes = out.zset_bytes.saturating_add(bytes),
+                        "cache_table" => out.cache_bytes = out.cache_bytes.saturating_add(bytes),
+                        _ => {}
+                    }
+                }
+                Resource::Atomic(_) => out.atomic_count += 1,
+                Resource::Mutex(_) => out.mutex_count += 1,
+            }
+        }
+        out
+    }
     fn insert(&self, owner: u64, resource: Resource) -> Result<Value, String> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         static NAMESPACE: OnceLock<u64> = OnceLock::new();
@@ -359,6 +432,18 @@ impl Registry {
             let handle = self.insert(owner, resource)?;
             *owns_resources = true;
             return Ok(Action::Reply(handle));
+        }
+        if op == "memory_stats" && is_table_module(module) {
+            if !args.is_empty() {
+                return Err("memory_stats expects no arguments".into());
+            }
+            let m = self.memory_attribution();
+            return Ok(Action::Reply(Value::Record(vec![
+                Value::U64(m.table_count as u64),
+                Value::U64(m.live_entries as u64),
+                Value::U64(m.live_bytes as u64),
+                Value::U64(m.reserved_bytes as u64),
+            ])));
         }
         if op == "self_id" && is_table_module(module) {
             if !args.is_empty() {
