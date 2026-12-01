@@ -186,19 +186,36 @@ impl Parser<'_> {
                 Item::Function(f) => {
                     let ret_type = f.output.as_ref();
                     let mut scopes = Vec::new();
-                    let body = std::mem::take(&mut f.body);
-                    f.body = self.lower_defer_block(body, &mut scopes, false, false, ret_type);
+                    let mut body=std::mem::take(&mut f.body);
+                    Self::normalize_defer_tail(&mut body,ret_type);
+                    f.body=self.lower_defer_block(body,&mut scopes,false,false,ret_type);
                 }
                 Item::Actor(actor) => {
                     for h in &mut actor.handlers {
                         let ret_type = h.output.as_ref();
                         let mut scopes = Vec::new();
-                        let body = std::mem::take(&mut h.body);
-                        h.body = self.lower_defer_block(body, &mut scopes, false, false, ret_type);
+                        let mut body=std::mem::take(&mut h.body);
+                    Self::normalize_defer_tail(&mut body,ret_type);
+                    h.body=self.lower_defer_block(body,&mut scopes,false,false,ret_type);
                     }
                 }
             }
         }
+    }
+
+    fn normalize_defer_tail(body:&mut Vec<Statement>,ret_type:Option<&Type>){
+        if ret_type.is_some()
+            && body.iter().any(|s|Self::is_defer_marker(s))
+            && matches!(body.last(),Some(Statement::Expr(_)))
+            && body.last().is_some_and(|s|!Self::is_defer_marker(s))
+        {
+            if let Some(Statement::Expr(value))=body.pop(){body.push(Statement::Return(Some(value)));}
+        }
+    }
+
+    fn is_defer_marker(stmt:&Statement)->bool{
+        matches!(stmt,Statement::Expr(Expr::Call{callee,..})
+            if matches!(callee.as_ref(),Expr::Variable(name) if name==DEFER_MARKER))
     }
 
     fn extract_defer_body(stmt: &Statement) -> Option<Vec<Statement>> {
@@ -253,12 +270,12 @@ impl Parser<'_> {
                             value: val,
                         });
                         for cleanup in all_defers {
-                            out.extend(cleanup);
+                            out.push(Statement::Block(cleanup));
                         }
                         out.push(Statement::Return(Some(Expr::Variable(tmp))));
                     } else {
                         for cleanup in all_defers {
-                            out.extend(cleanup);
+                            out.push(Statement::Block(cleanup));
                         }
                         out.push(Statement::Return(None));
                     }
@@ -275,7 +292,7 @@ impl Parser<'_> {
                         }
                     }
                     for cleanup in loop_defers {
-                        out.extend(cleanup);
+                        out.push(Statement::Block(cleanup));
                     }
                     out.push(stmt);
                     terminated = true;
@@ -348,7 +365,7 @@ impl Parser<'_> {
                             value: expr,
                         });
                         for cleanup in cleanups {
-                            out.extend(cleanup);
+                            out.push(Statement::Block(cleanup));
                         }
                         out.push(Statement::Expr(Expr::Variable(tmp)));
                         terminated = true;
@@ -362,7 +379,7 @@ impl Parser<'_> {
         let (_, current_defers) = scopes.pop().expect("scope balanced");
         if !terminated && !current_defers.is_empty() {
             for cleanup in current_defers.into_iter().rev() {
-                out.extend(cleanup);
+                out.push(Statement::Block(cleanup));
             }
         }
         out
@@ -411,7 +428,7 @@ impl Parser<'_> {
                                 let err_var = format!("{TUPLE_BINDING_PREFIX}terr_{id}");
                                 let mut err_body = Vec::new();
                                 for cleanup in all_defers {
-                                    err_body.extend(cleanup);
+                                    err_body.push(Statement::Block(cleanup));
                                 }
                                 err_body.push(Statement::Return(Some(Expr::Call {
                                     callee: Box::new(Expr::Variable("Err".into())),
@@ -439,7 +456,7 @@ impl Parser<'_> {
                             } else if family == "Option" {
                                 let mut none_body = Vec::new();
                                 for cleanup in all_defers {
-                                    none_body.extend(cleanup);
+                                    none_body.push(Statement::Block(cleanup));
                                 }
                                 none_body.push(Statement::Return(Some(Expr::Call {
                                     callee: Box::new(Expr::Variable("None".into())),
@@ -498,6 +515,9 @@ impl Parser<'_> {
                     .map(|v| self.lower_defer_expr(v, scopes, ret_type))
                     .collect(),
             ),
+            Expr::BinaryLiteral(vals) => Expr::BinaryLiteral(
+                vals.into_iter().map(|v|self.lower_defer_expr(v,scopes,ret_type)).collect(),
+            ),
             Expr::Group(inner) => {
                 Expr::Group(Box::new(self.lower_defer_expr(*inner, scopes, ret_type)))
             }
@@ -529,7 +549,9 @@ impl Parser<'_> {
                         key: Box::new(self.lower_defer_expr(*key, scopes, ret_type)),
                         value: Box::new(self.lower_defer_expr(*value, scopes, ret_type)),
                     },
-                    ComprehensionOutput::Binary(segs) => ComprehensionOutput::Binary(segs),
+                    ComprehensionOutput::Binary(segs) => ComprehensionOutput::Binary(
+                        segs.into_iter().map(|v|self.lower_defer_expr(v,scopes,ret_type)).collect(),
+                    ),
                 };
                 let qualifiers = qualifiers
                     .into_iter()
@@ -571,7 +593,7 @@ impl Parser<'_> {
                 *counts.entry(f.name.clone()).or_insert(0) += 1;
             }
         }
-        let mut sigs: HashMap<String, Vec<(String, Option<Expr>)>> = HashMap::new();
+        let mut sigs: HashMap<String, Vec<(String, Option<Expr>, Option<Type>)>> = HashMap::new();
         for item in items.iter() {
             if let Item::Function(f) = item {
                 if counts.get(&f.name).copied().unwrap_or(0) == 1 {
@@ -582,7 +604,7 @@ impl Parser<'_> {
                         .enumerate()
                         .map(|(i, p)| {
                             let def = defaults.and_then(|d| d.get(i).cloned().flatten());
-                            (p.name.clone(), def)
+                            (p.name.clone(), def, f.type_params.is_empty().then(||p.ty.clone()))
                         })
                         .collect();
                     sigs.insert(f.name.clone(), params);
@@ -624,7 +646,7 @@ impl Parser<'_> {
     fn rewrite_named_block(
         &mut self,
         stmts: &mut [Statement],
-        sigs: &HashMap<String, Vec<(String, Option<Expr>)>>,
+        sigs: &HashMap<String, Vec<(String, Option<Expr>, Option<Type>)>>,
         errors: &mut Vec<Diagnostic>,
     ) {
         for stmt in stmts {
@@ -667,7 +689,7 @@ impl Parser<'_> {
     fn rewrite_named_expr(
         &mut self,
         expr: &mut Expr,
-        sigs: &HashMap<String, Vec<(String, Option<Expr>)>>,
+        sigs: &HashMap<String, Vec<(String, Option<Expr>, Option<Type>)>>,
         errors: &mut Vec<Diagnostic>,
     ) {
         match expr {
@@ -715,7 +737,7 @@ impl Parser<'_> {
                     return;
                 };
 
-                let has_defaults = params.iter().any(|(_, d)| d.is_some());
+                let has_defaults = params.iter().any(|(_, d, _)| d.is_some());
                 if !has_named && (!has_defaults || arguments.len() == params.len()) {
                     return;
                 }
@@ -724,7 +746,7 @@ impl Parser<'_> {
                 // if none match and they look like `mod:CONST`, fall back cleanly.
                 if has_named
                     && arguments.iter().all(|a| match Self::unpack_named_arg(a) {
-                        Some((k, Expr::Variable(_))) => !params.iter().any(|(pn, _)| pn == k),
+                        Some((k, Expr::Variable(_))) => !params.iter().any(|(pn, _, _)| pn == k),
                         Some(_) => false,
                         None => true,
                     })
@@ -749,7 +771,7 @@ impl Parser<'_> {
                 for arg in taken_args {
                     if let Some((k, v)) = Self::unpack_named_arg(&arg) {
                         seen_named = true;
-                        let Some(target_idx) = params.iter().position(|(pn, _)| pn == k) else {
+                        let Some(target_idx) = params.iter().position(|(pn, _, _)| pn == k) else {
                             errors.push(Diagnostic {
                                 span: 0..0,
                                 message: format!("unknown named argument '{k}' in call to '{fname}'"),
@@ -772,7 +794,7 @@ impl Parser<'_> {
                         let tmp = format!("{TUPLE_BINDING_PREFIX}arg_{id}");
                         eval_bindings.push(Statement::Let {
                             name: tmp.clone(),
-                            ty: None,
+                            ty: params[target_idx].2.clone(),
                             value: v.clone(),
                         });
                         slots[target_idx] = Some(Expr::Variable(tmp));
@@ -797,7 +819,7 @@ impl Parser<'_> {
                         let tmp = format!("{TUPLE_BINDING_PREFIX}arg_{id}");
                         eval_bindings.push(Statement::Let {
                             name: tmp.clone(),
-                            ty: None,
+                            ty: params[pos_idx].2.clone(),
                             value: arg,
                         });
                         slots[pos_idx] = Some(Expr::Variable(tmp));
@@ -823,17 +845,12 @@ impl Parser<'_> {
                     }
                 }
 
-                if !reordered && eval_bindings.len() <= 1 {
-                    // Single or zero explicit argument in order: inline directly without wrapper.
-                    if let Some(Statement::Let { name, value, .. }) = eval_bindings.pop() {
-                        for a in &mut final_args {
-                            if matches!(a, Expr::Variable(v) if v == &name) {
-                                *a = value.clone();
-                                break;
-                            }
-                        }
+                if !reordered {
+                    // Explicit arguments occupy a contiguous prefix; keep ordinary call typing.
+                    for (slot,binding) in final_args.iter_mut().zip(eval_bindings){
+                        if let Statement::Let{value,..}=binding{*slot=value;}
                     }
-                    *arguments = final_args;
+                    *arguments=final_args;
                 } else {
                     // Preserve exact left-to-right call-site evaluation order via let bindings.
                     let call_expr = Expr::Call {
@@ -856,7 +873,7 @@ impl Parser<'_> {
                     self.rewrite_named_block(&mut arm.body, sigs, errors);
                 }
             }
-            Expr::Unary { operand, .. } | Expr::Group(operand) => {
+            Expr::Typed{expression:operand,..} | Expr::Unary { operand, .. } | Expr::Group(operand) => {
                 self.rewrite_named_expr(operand, sigs, errors);
             }
             Expr::Binary { left, right, .. } => {
@@ -869,9 +886,15 @@ impl Parser<'_> {
                     self.rewrite_named_expr(v, sigs, errors);
                 }
             }
-            Expr::Array(vals) => {
+            Expr::Array(vals) | Expr::BinaryLiteral(vals) => {
                 for v in vals {
                     self.rewrite_named_expr(v, sigs, errors);
+                }
+            }
+            Expr::MapLiteral(entries)=>{
+                for (k,v) in entries{
+                    self.rewrite_named_expr(k,sigs,errors);
+                    self.rewrite_named_expr(v,sigs,errors);
                 }
             }
             Expr::Index { base, index } => {

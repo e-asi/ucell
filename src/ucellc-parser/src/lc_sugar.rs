@@ -429,7 +429,7 @@ impl Parser<'_> {
                         let tmp = format!("__ucell_upd_f_{id}_{idx}");
                         stmts.push(Statement::Let {
                             name: tmp.clone(),
-                            ty: None,
+                            ty: self.struct_field_types.get(name.as_str()).and_then(|fields|fields.get(&field_name)).cloned(),
                             value: field_expr,
                         });
                         explicit_temps.insert(field_name, Expr::Variable(tmp));
@@ -477,9 +477,24 @@ impl Parser<'_> {
                     for (field_name, default_opt) in schema {
                         if !provided.contains(field_name) {
                             if let Some(default_expr) = default_opt {
-                                let mut cloned = default_expr.clone();
-                                self.desugar_expr_records(&mut cloned, defaults);
-                                fields.push((field_name.clone(), cloned));
+                                let key=(name.clone(),field_name.clone());
+                                if self.default_expansion_stack.contains(&key)
+                                    || self.default_expansion_stack.len()>=96
+                                    || self.default_expansion_count>=100_000
+                                {
+                                    self.diagnostics.push(Diagnostic{
+                                        span:0..0,
+                                        message:format!("cyclic or excessive struct default expansion: {}.{}",name,field_name),
+                                    });
+                                    return;
+                                }
+                                self.default_expansion_count+=1;
+                                self.default_expansion_stack.push(key);
+                                let mut cloned=default_expr.clone();
+                                self.desugar_expr_records(&mut cloned,defaults);
+                                self.default_expansion_stack.pop();
+                                fields.push((field_name.clone(),cloned));
+                                if !self.diagnostics.is_empty(){return;}
                             }
                         }
                     }

@@ -1,6 +1,6 @@
 //! Recursive-descent .cer AST and Pratt expression parser.
 use std::ops::Range;
-use std::collections::HashSet;
+use std::collections::{HashMap,HashSet};
 use ucellc_lexer::{tokenize,Kind,Token};
 pub mod comprehension;
 pub mod coalesce;
@@ -286,10 +286,13 @@ struct Parser<'a>{tokens:Vec<Token>,pos:usize,diagnostics:Vec<Diagnostic>,lifted
  aliases:Vec<TypeAlias>,prior_aliases:&'a [TypeAlias],type_lookahead:Option<Vec<(usize,Token)>>,
  current_spans:Option<FunctionSpans>,function_spans:std::collections::HashMap<String,FunctionSpans>,
  struct_defaults:std::collections::HashMap<String,Vec<(String,Option<Expr>)>>,
- fn_defaults:std::collections::HashMap<String,Vec<Option<Expr>>>,sugar_seq:usize}
+ fn_defaults:std::collections::HashMap<String,Vec<Option<Expr>>>,sugar_seq:usize,
+ expression_depth:usize,block_depth:usize,
+ default_expansion_stack:Vec<(String,String)>,default_expansion_count:usize,
+ struct_field_types:HashMap<String,HashMap<String,Type>>}
 impl Parser<'_>{
  fn new(tokens:Vec<Token>)->Self{
-  Self{tokens,pos:0,diagnostics:vec![],lifted:vec![],type_scope:vec![],where_scope:vec![],inferred_receives:false,snippet:false,code_change:false,constants:Default::default(),macros:Default::default(),aliases:vec![],prior_aliases:&[],type_lookahead:None,current_spans:None,function_spans:Default::default(),struct_defaults:Default::default(),fn_defaults:Default::default(),sugar_seq:0}
+  Self{tokens,pos:0,diagnostics:vec![],lifted:vec![],type_scope:vec![],where_scope:vec![],inferred_receives:false,snippet:false,code_change:false,constants:Default::default(),macros:Default::default(),aliases:vec![],prior_aliases:&[],type_lookahead:None,current_spans:None,function_spans:Default::default(),struct_defaults:Default::default(),fn_defaults:Default::default(),sugar_seq:0,expression_depth:0,block_depth:0,default_expansion_stack:Vec::new(),default_expansion_count:0,struct_field_types:HashMap::new()}
  }
  fn source_loc(&self,offset:usize)->Option<SourceLoc>{
   if offset<self.macros.source_start||self.macros.line_starts.is_empty(){return None;}
@@ -375,6 +378,9 @@ impl Parser<'_>{
   }
   self.expect("}")?;
   if fields.is_empty(){return self.fail("struct requires at least one field");}
+  if type_params.is_empty(){
+   self.struct_field_types.insert(name.clone(),fields.iter().map(|p|(p.name.clone(),p.ty.clone())).collect());
+  }
   self.struct_defaults.insert(name.clone(),defaults);
   Ok(StructDecl{name,type_params,type_bounds,where_clause,fields,public})
  }
@@ -523,6 +529,13 @@ impl Parser<'_>{
   self.block_tail(BlockTail::Discard)
  }
  fn block_tail(&mut self,tail:BlockTail)->Result<Vec<Statement>,Diagnostic>{
+  if self.block_depth>=96{return self.fail("block nesting exceeds 96");}
+  self.block_depth+=1;
+  let result=self.block_tail_inner(tail);
+  self.block_depth-=1;
+  result
+ }
+ fn block_tail_inner(&mut self,tail:BlockTail)->Result<Vec<Statement>,Diagnostic>{
   let close=if self.eat("begin"){"end"}else{self.expect("{")?;"}"};
   let mut statements=Vec::new();
   while !self.at(close)&&!self.eof(){
@@ -630,10 +643,10 @@ impl Parser<'_>{
   while let Some(tok)=self.tokens.get(idx){
    if depth==0&&at_param_start{
     let is_pat=match &tok.kind{
-     Kind::Integer(_)|Kind::Atom(_)|Kind::Char(_)|Kind::String(_)=>true,
-     Kind::Symbol(s) if *s=="-" => matches!(self.tokens.get(idx+1).map(|t|&t.kind),Some(Kind::Integer(_))),
+     Kind::Integer(_)|Kind::UnsignedInteger(_)|Kind::WideInteger(_)|Kind::Atom(_)|Kind::Char(_)|Kind::String(_)=>true,
+     Kind::Symbol(s) if *s=="-" => matches!(self.tokens.get(idx+1).map(|t|&t.kind),Some(Kind::Integer(_)|Kind::UnsignedInteger(_)|Kind::WideInteger(_))),
      Kind::Keyword(k) if *k=="true"||*k=="false" => true,
-     Kind::Ident(id) if id=="_"||matches!(id.as_str(),"Some"|"None"|"Ok"|"Err") => true,
+     Kind::Ident(id) if id=="_"||matches!(id.as_str(),"true"|"false"|"Some"|"None"|"Ok"|"Err") => true,
      Kind::Ident(_) => matches!(self.tokens.get(idx+1).map(|t|&t.kind),Some(Kind::Symbol("::"))),
      _=>false,
     };
@@ -642,6 +655,17 @@ impl Parser<'_>{
    }
    match tok.kind{
     Kind::Symbol("(")|Kind::Symbol("[")|Kind::Symbol("{")|Kind::Symbol("<")=>{depth+=1;}
+    Kind::Symbol(")") if depth==0=>{
+     for next in &self.tokens[idx+1..]{
+      match &next.kind{
+       Kind::Keyword("when")=>return true,
+       Kind::Symbol("->"|"{"|"."|";"|"=")|Kind::Keyword("begin")|Kind::Eof=>break,
+       _=>{}
+      }
+     }
+     break;
+    }
+    Kind::Symbol(">>")=>{depth=depth.saturating_sub(2);}
     Kind::Symbol(")")|Kind::Symbol("]")|Kind::Symbol("}")|Kind::Symbol(">")=>{
      if depth==0{break;}
      depth-=1;
@@ -658,13 +682,20 @@ impl Parser<'_>{
   self.expect("(")?;
   let mut items=Vec::new();
   if !self.at(")"){
+   let mut names=HashSet::new();
    loop{
+    if items.len()>=256{return self.fail("too many parameters (maximum 256)");}
     let (pat,binding,ty)=if self.eat("_"){
      let ty=if self.eat(":"){Some(self.ty()?)}else{None};
      (Pattern::Wildcard,None,ty)
-    }else if matches!(&self.current().kind,Kind::Ident(_))
+    }else if matches!(&self.current().kind,Kind::Ident(n) if matches!(n.as_str(),"Some"|"None"|"Ok"|"Err")
+     || self.tokens.get(self.pos+1).is_some_and(|t|t.kind==Kind::Symbol("::"))){
+     let pat=self.shallow_variant_pattern()?;
+     let ty=if self.eat(":"){Some(self.ty()?)}else{None};
+     (pat,None,ty)
+    }else if matches!(&self.current().kind,Kind::Ident(n) if n!="true"&&n!="false")
      && matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol(s)) if *s==":"||*s==")"||*s==","){
-     let var=self.name()?;
+     let var=self.binding_name()?;
      let ty=if self.eat(":"){Some(self.ty()?)}else{None};
      (Pattern::Wildcard,Some(var),ty)
     }else{
@@ -672,6 +703,11 @@ impl Parser<'_>{
      let ty=if self.eat(":"){Some(self.ty()?)}else{None};
      (pat,None,ty)
     };
+    let bound=binding.as_ref().or_else(||match &pat{Pattern::Variant{binding,..}=>binding.as_ref(),_=>None});
+    if let Some(bound)=bound.filter(|n|n.as_str()!="_"){
+     self.check_binding_name(bound)?;
+     if !names.insert(bound.clone()){return self.fail(format!("duplicate clause binding: {bound}"));}
+    }
     items.push((pat,binding,ty));
     if !self.eat(","){break;}
    }
@@ -707,6 +743,7 @@ impl Parser<'_>{
      arity=Some(head.len());
      param_tys.resize(head.len(),None);
     }
+    if named_source{self.macros.function=Some((name.clone(),head.len()));}
     let mut patterns=Vec::with_capacity(head.len());
     for (idx,(pat,binding,ty)) in head.into_iter().enumerate(){
      if let Some(t)=ty{
@@ -799,6 +836,11 @@ impl Parser<'_>{
   // Check if all clauses are unguarded and only discriminate on a single column
   // (e.g. 1-arg multi-clause OR `damage('physical', atk, def)`). If so, emit a
   // direct Statement::Match to preserve O(1) const-table / BST dispatch!
+  for clause in clauses.iter().take(clauses.len().saturating_sub(1)){
+   if clause.guard.is_none()&&clause.patterns.iter().all(|(p,_)|matches!(p,Pattern::Wildcard)){
+    return self.fail("unreachable clause after unconditional catch-all");
+   }
+  }
   let has_guards=clauses.iter().any(|c|c.guard.is_some());
   let discriminated_cols:Vec<usize>=(0..arity)
    .filter(|&col|clauses.iter().any(|c|!matches!(c.patterns[col].0,Pattern::Wildcard)))
@@ -831,7 +873,7 @@ impl Parser<'_>{
       scrutinee:Box::new(Expr::Variable(var.into())),
       arms:vec![
        MatchArm{
-        pattern:Pattern::Variant{name:name.clone(),binding:binding.as_ref().map(|_|"__ucell_vchk".into())},
+        pattern:Pattern::Variant{name:name.clone(),binding:binding.as_ref().map(|_|"_".into())},
         body:vec![Statement::Expr(Expr::Boolean(true))],
        },
        MatchArm{
@@ -854,16 +896,15 @@ impl Parser<'_>{
       });
      }
      if let Pattern::Variant{name:vname,binding:Some(vbind)}=pat{
-      bindings.push(Statement::Let{
-       name:vbind.clone(),ty:None,
-       value:Expr::Case{
-        scrutinee:Box::new(Expr::Variable(param_names[idx].clone())),
-        arms:vec![MatchArm{
-         pattern:Pattern::Variant{name:vname.clone(),binding:Some("__ucell_vext".into())},
-         body:vec![Statement::Expr(Expr::Variable("__ucell_vext".into()))],
-        }],
-       },
-      });
+      if vbind!="_"{
+       bindings.push(Statement::Let{
+        name:vbind.clone(),ty:None,
+        value:Expr::Call{
+         callee:Box::new(Expr::Variable(list_patterns::MATCH_UNWRAP.into())),
+         arguments:vec![Expr::Variable(param_names[idx].clone()),Expr::String(vname.clone())],
+        },
+       });
+      }
      }else if let Some(b)=binding{
       bindings.push(Statement::Let{name:b.clone(),ty:None,value:Expr::Variable(param_names[idx].clone())});
      }
@@ -1421,11 +1462,14 @@ impl Parser<'_>{
   self.expression_context(min_power,false)
  }
  fn expression_context(&mut self,min_power:u8,followed_by_block:bool)->Result<Expr,Diagnostic>{
-  if !self.macros.expanding(){return self.expression_inner(min_power,followed_by_block);}
-  if self.macros.expression_depth>=96{return self.fail("macro expression nesting exceeds 96");}
-  self.macros.expression_depth+=1;
+  if self.expression_depth>=96{return self.fail("expression nesting exceeds 96");}
+  let expanding=self.macros.expanding();
+  if expanding&&self.macros.expression_depth>=96{return self.fail("macro expression nesting exceeds 96");}
+  self.expression_depth+=1;
+  if expanding{self.macros.expression_depth+=1;}
   let result=self.expression_inner(min_power,followed_by_block);
-  self.macros.expression_depth-=1;
+  if expanding{self.macros.expression_depth-=1;}
+  self.expression_depth-=1;
   result
  }
  fn wrap_expr_block(body:Vec<Statement>)->Expr{
@@ -1658,7 +1702,10 @@ if !self.eat(","){break;}}
   Ok(arguments)
  }
  fn expression_tail(&mut self,mut lhs:Expr,min_power:u8,followed_by_block:bool)->Result<Expr,Diagnostic>{
+  let mut chain=0usize;
   loop{
+   if chain>=256{return self.fail("expression operator chain exceeds 256");}
+   chain+=1;
    // Postfix propagation binds tighter than arithmetic and assignment.
    // It is represented as an explicit AST operator so that HIR can
    // validate its enclosing Option/Result return ABI before any
@@ -1917,10 +1964,6 @@ if !self.eat(","){break;}}
     }
    }
   }
-  self.desugar_struct_records(&mut items);
-  self.desugar_defers(&mut items);
-  self.resolve_named_and_default_calls(&mut items)?;
-  self.resolve_arity_overloads(&mut items);
   self.apply_exports(&export_spec,&mut items,&mut types);
   for function in std::mem::take(&mut self.lifted){
    if item_names.insert(function.name.clone()){items.push(Item::Function(function));}
@@ -1928,6 +1971,12 @@ if !self.eat(","){break;}}
     self.diagnostics.push(Diagnostic{span:0..0,message:"anonymous function identity collision".into()});
    }
   }
+  if !self.diagnostics.is_empty(){return Err(std::mem::take(&mut self.diagnostics));}
+  self.desugar_struct_records(&mut items);
+  if !self.diagnostics.is_empty(){return Err(std::mem::take(&mut self.diagnostics));}
+  self.desugar_defers(&mut items);
+  self.resolve_named_and_default_calls(&mut items)?;
+  self.resolve_arity_overloads(&mut items);
   if self.diagnostics.is_empty(){Ok(Program{traits,impls,module,imports,types,items,aliases:std::mem::take(&mut self.aliases),spans:std::mem::take(&mut self.function_spans)})}
   else{Err(std::mem::take(&mut self.diagnostics))}
  }
@@ -2637,4 +2686,20 @@ mod tests{
  }
  #[test]
  fn catches_bad_syntax(){assert!(parse("fn a( {").is_err());}
+ #[test]
+ fn syn_rejects_deep_expressions_and_recursive_struct_defaults(){
+  let nested=format!("fn main()->i64{{ {}1{} }}","(".repeat(180),")".repeat(180));
+  assert!(parse(&nested).is_err());
+  let recursive="struct Config { port: i64 = Config {}.port } fn main()->i64 { c = Config {}; c.port }";
+  assert!(parse(recursive).is_err());
+ }
+ #[test]
+ fn syn_boolean_and_guard_first_clause_parse(){
+  assert!(parse("f(true: bool): i64 -> 1; f(false: bool): i64 -> 0.").is_ok());
+  assert!(parse("f(n: i64): i64 when n > 0 -> n; f(_: i64): i64 -> 0.").is_ok());
+ }
+ #[test]
+ fn syn_export_resolves_before_overload_mangling(){
+  assert!(parse("module test. export [f/1, f/2]. f(x: i64): i64 -> x. f(x: i64,y: i64): i64 -> x+y.").is_ok());
+ }
 }
