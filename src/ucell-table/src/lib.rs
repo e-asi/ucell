@@ -1,5 +1,6 @@
 //! Bounded sharded shared table (ETS-inspired), without transactions/indexes.
 pub mod bag;
+mod fast_hash;
 pub mod ordered_set;
 pub mod snapshots;
 
@@ -49,8 +50,9 @@ fn assert_not_reentrant(addr: usize) {
   );
  });
 }
-use std::collections::{HashMap,hash_map::RandomState};
-use std::hash::{Hash,BuildHasher};
+use fast_hash::FastBuildHasher;
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::atomic::{AtomicUsize,Ordering};
 use std::sync::{RwLock,RwLockReadGuard,RwLockWriteGuard};
 fn read<T>(m:&RwLock<T>)->RwLockReadGuard<'_,T>{
@@ -88,22 +90,22 @@ impl Drop for CapacityReservation<'_>{
 pub(crate) struct AlignedShard<T>(pub(crate) RwLock<T>);
 
 pub struct ShardedTable<K,V>{
- shards:Vec<AlignedShard<HashMap<K,V>>>,
- // Per-table randomized sharding prevents user-chosen keys from
- // consistently concentrating in one worker shard.
- shard_hash:RandomState,
+ shards:Vec<AlignedShard<HashMap<K,V,FastBuildHasher>>>,
+ // Per-table randomly seeded fast hasher shared by shard selection and maps.
+ shard_hash:FastBuildHasher,
  size:AtomicUsize,max_entries:usize,
 }
 impl<K:Hash+Eq,V> ShardedTable<K,V>{
  pub fn new(shards:usize,max_entries:usize)->Self{
   assert!(shards>0);
-  Self{shards:(0..shards).map(|_|AlignedShard(RwLock::new(HashMap::new()))).collect(),
-   shard_hash:RandomState::new(),
+  let hasher=FastBuildHasher::new();
+  Self{shards:(0..shards).map(|_|AlignedShard(RwLock::new(HashMap::with_hasher(hasher)))).collect(),
+   shard_hash:hasher,
    size:AtomicUsize::new(0),max_entries}
  }
+ #[inline(always)]
  fn shard<Q:Hash+?Sized>(&self,key:&Q)->usize{
-  
-  (self.shard_hash.hash_one(key) as usize)%self.shards.len()
+  self.shard_hash.shard_index(key,self.shards.len())
  }
  pub fn len(&self)->usize{self.size.load(Ordering::Acquire)}
  pub fn is_empty(&self)->bool{self.len()==0}
@@ -165,7 +167,7 @@ impl<K:Hash+Eq,V> ShardedTable<K,V>{
   for shard in &self.shards{
    let old={
     let mut map=write(&shard.0);
-    let old=std::mem::take(&mut *map);
+    let old=std::mem::replace(&mut *map,HashMap::with_hasher(self.shard_hash));
     self.size.fetch_sub(old.len(),Ordering::AcqRel);
     old
    };

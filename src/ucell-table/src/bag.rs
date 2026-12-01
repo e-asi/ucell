@@ -8,20 +8,20 @@
 //! Both modes share lock-free atomic entry/byte quotas across shards and always
 //! drop evicted/removed storage outside shard locks.
 
+use crate::fast_hash::FastBuildHasher;
 use crate::snapshots::Error;
 use crate::AlignedShard;
-use std::collections::hash_map::{Entry, RandomState};
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
-use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
-type ShardMap = HashMap<Box<[u8]>, Vec<Arc<[u8]>>>;
+type ShardMap = HashMap<Box<[u8]>, Vec<Arc<[u8]>>, FastBuildHasher>;
 
 /// Bounded sharded multi-value table supporting ETS `bag` and `duplicate_bag`.
 pub struct BagTable {
     shards: Vec<AlignedShard<ShardMap>>,
-    shard_hash: RandomState,
+    shard_hash: FastBuildHasher,
     allow_duplicates: bool,
     entries: AtomicUsize,
     used_bytes: AtomicUsize,
@@ -32,9 +32,12 @@ pub struct BagTable {
 impl BagTable {
     pub fn new(shards: usize, max_entries: usize, max_bytes: usize, allow_duplicates: bool) -> Self {
         assert!(shards > 0);
+        let hasher = FastBuildHasher::new();
         Self {
-            shards: (0..shards).map(|_| AlignedShard(RwLock::new(HashMap::new()))).collect(),
-            shard_hash: RandomState::new(),
+            shards: (0..shards)
+                .map(|_| AlignedShard(RwLock::new(HashMap::with_hasher(hasher))))
+                .collect(),
+            shard_hash: hasher,
             allow_duplicates,
             entries: AtomicUsize::new(0),
             used_bytes: AtomicUsize::new(0),
@@ -80,8 +83,9 @@ impl BagTable {
         (slots, self.used_bytes.load(Ordering::Relaxed))
     }
 
+    #[inline(always)]
     fn shard(&self, key: &[u8]) -> usize {
-        (self.shard_hash.hash_one(key) as usize) % self.shards.len()
+        self.shard_hash.shard_index(key, self.shards.len())
     }
 
     fn try_reserve_entry(&self) -> Result<(), Error> {
@@ -261,7 +265,7 @@ impl BagTable {
         for shard in &self.shards {
             let old = {
                 let mut map = shard.0.write().unwrap_or_else(|e| e.into_inner());
-                std::mem::take(&mut *map)
+                std::mem::replace(&mut *map, HashMap::with_hasher(self.shard_hash))
             };
             if old.is_empty() {
                 continue;

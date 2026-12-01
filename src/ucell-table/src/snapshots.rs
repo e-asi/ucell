@@ -246,7 +246,7 @@ impl SnapshotTable {
         for shard in &self.rows.shards {
             let old = {
                 let mut map = write(&shard.0);
-                std::mem::take(&mut *map)
+                std::mem::replace(&mut *map, std::collections::HashMap::with_hasher(self.rows.shard_hash))
             };
             if old.is_empty() {
                 continue;
