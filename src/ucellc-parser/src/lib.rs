@@ -796,21 +796,32 @@ impl Parser<'_>{
    }).collect();
    vec![Statement::Match{scrutinee:Expr::Variable(param_names[col].clone()),arms}]
   }else{
-   // Multi-column or guarded clauses: lower to ordered if/else decision chain
-   // preserving exact first-match and guard evaluation order.
+   // Multi-column or guarded clauses: lower to O(N) linear sequential checks
+   // (never cloning subsequent clauses!) with full Variant pattern support.
    fn pat_cond(var:&str,pat:&Pattern)->Option<Expr>{
-    let rhs=match pat{
-     Pattern::Wildcard=>return None,
-     Pattern::Bool(v)=>Expr::Boolean(*v),
-     Pattern::Integer(v)=>Expr::Integer(*v),
-     Pattern::UnsignedInteger(v)=>Expr::UnsignedInteger(*v),
-     Pattern::Atom(v)=>Expr::Atom(v.clone()),
-     Pattern::Variant{..}=>return None,
-    };
-    Some(Expr::Binary{operator:"==".into(),left:Box::new(Expr::Variable(var.into())),right:Box::new(rhs)})
+    match pat{
+     Pattern::Wildcard=>None,
+     Pattern::Bool(v)=>Some(Expr::Binary{operator:"==".into(),left:Box::new(Expr::Variable(var.into())),right:Box::new(Expr::Boolean(*v))}),
+     Pattern::Integer(v)=>Some(Expr::Binary{operator:"==".into(),left:Box::new(Expr::Variable(var.into())),right:Box::new(Expr::Integer(*v))}),
+     Pattern::UnsignedInteger(v)=>Some(Expr::Binary{operator:"==".into(),left:Box::new(Expr::Variable(var.into())),right:Box::new(Expr::UnsignedInteger(*v))}),
+     Pattern::Atom(v)=>Some(Expr::Binary{operator:"==".into(),left:Box::new(Expr::Variable(var.into())),right:Box::new(Expr::Atom(v.clone()))}),
+     Pattern::Variant{name,binding}=>Some(Expr::Case{
+      scrutinee:Box::new(Expr::Variable(var.into())),
+      arms:vec![
+       MatchArm{
+        pattern:Pattern::Variant{name:name.clone(),binding:binding.as_ref().map(|_|"__ucell_vchk".into())},
+        body:vec![Statement::Expr(Expr::Boolean(true))],
+       },
+       MatchArm{
+        pattern:Pattern::Wildcard,
+        body:vec![Statement::Expr(Expr::Boolean(false))],
+       },
+      ],
+     }),
+    }
    }
-   let mut chain:Vec<Statement>=Vec::new();
-   for clause in clauses.into_iter().rev(){
+   let mut linear:Vec<Statement>=Vec::new();
+   for clause in clauses{
     let mut cond:Option<Expr>=None;
     let mut bindings=Vec::new();
     for (idx,(pat,binding)) in clause.patterns.iter().enumerate(){
@@ -820,34 +831,50 @@ impl Parser<'_>{
        Some(prev)=>Expr::Binary{operator:"&&".into(),left:Box::new(prev),right:Box::new(c)},
       });
      }
-     if let Some(b)=binding{
+     if let Pattern::Variant{name:vname,binding:Some(vbind)}=pat{
+      bindings.push(Statement::Let{
+       name:vbind.clone(),ty:None,
+       value:Expr::Case{
+        scrutinee:Box::new(Expr::Variable(param_names[idx].clone())),
+        arms:vec![MatchArm{
+         pattern:Pattern::Variant{name:vname.clone(),binding:Some("__ucell_vext".into())},
+         body:vec![Statement::Expr(Expr::Variable("__ucell_vext".into()))],
+        }],
+       },
+      });
+     }else if let Some(b)=binding{
       bindings.push(Statement::Let{name:b.clone(),ty:None,value:Expr::Variable(param_names[idx].clone())});
      }
     }
-    chain=match (cond,clause.guard){
+    let mut matched_body=clause.body;
+    if resolved_output.is_none()&&!matches!(matched_body.last(),Some(Statement::Return(_))){
+     matched_body.push(Statement::Return(None));
+    }
+    let step=match (cond,clause.guard){
      (Some(c),Some(guard))=>{
-      let mut guarded_block=bindings;
-      guarded_block.push(Statement::If{condition:guard,then_body:clause.body,else_body:chain.clone()});
-      vec![Statement::If{condition:c,then_body:guarded_block,else_body:chain}]
+      let mut inner=bindings;
+      inner.push(Statement::If{condition:guard,then_body:matched_body,else_body:Vec::new()});
+      vec![Statement::If{condition:c,then_body:inner,else_body:Vec::new()}]
      }
      (None,Some(guard))=>{
-      let mut guarded_block=bindings;
-      guarded_block.push(Statement::If{condition:guard,then_body:clause.body,else_body:chain});
-      guarded_block
+      let mut inner=bindings;
+      inner.push(Statement::If{condition:guard,then_body:matched_body,else_body:Vec::new()});
+      vec![Statement::Block(inner)]
      }
      (Some(c),None)=>{
-      let mut then_body=bindings;
-      then_body.extend(clause.body);
-      vec![Statement::If{condition:c,then_body,else_body:chain}]
+      let mut inner=bindings;
+      inner.extend(matched_body);
+      vec![Statement::If{condition:c,then_body:inner,else_body:Vec::new()}]
      }
      (None,None)=>{
-      let mut then_body=bindings;
-      then_body.extend(clause.body);
-      then_body
+      let mut inner=bindings;
+      inner.extend(matched_body);
+      inner
      }
     };
+    linear.extend(step);
    }
-   chain
+   linear
   };
   Ok(Function{name,type_params:Vec::new(),type_bounds:Vec::new(),where_clause:Vec::new(),is_async:async_flag,public,message_id:None,params,output:resolved_output,body})
  }
@@ -1614,12 +1641,6 @@ if !self.eat(","){break;}}
    // It is represented as an explicit AST operator so that HIR can
    // validate its enclosing Option/Result return ABI before any
    // backend attempts a lowering.
-   if self.at("?.")&&30>=min_power{
-    self.advance();
-    let field=self.name()?;
-    lhs=self.desugar_optional_chain(lhs,field);
-    continue;
-   }
    if self.at("?")&&30>=min_power{
     self.advance();
     lhs=Expr::Unary{operator:"try".into(),operand:Box::new(lhs)};

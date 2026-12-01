@@ -198,7 +198,7 @@ impl Registry{
     }
    }
   };
-  if !cfg!(all(windows,target_pointer_width="64")){
+  if !cfg!(all(any(windows,target_os="linux"),target_pointer_width="64")){
    return negotiate(CompileError::Capability("native Owned checkpoints currently require 64-bit Windows; other platforms remain pending".into()),0,0);
   }
   if config.segment_fuel==0||config.segment_fuel>1_000_000{return Err("native scheduling fuel must be 1..1000000".into());}

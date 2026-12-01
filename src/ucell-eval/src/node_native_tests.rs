@@ -32,7 +32,7 @@ fn frozen_node_reference_service_optional_remote_branch_checks_local_and_node_na
 #[test]
 fn frozen_node_native_export_rejects_nested_shared_and_function_values(){
  for source in [
-  "struct Envelope{value:Option<Shared<u64>>}actor Leaky{on Echo(value:Envelope)->Envelope{return value;}}",
+  "actor Target{on Ping()->u64{return 1;}}struct Envelope{value:Option<ActorRef<Target>>}actor Leaky{on Echo(value:Envelope)->Envelope{return value;}}",
   "actor Leaky{on Echo(value:Fn<u64,u64>)->Fn<u64,u64>{return value;}}",
  ]{
   let mut config=resident::Config{attached_node:true,..Default::default()};config.runtime.check_only=true;

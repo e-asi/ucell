@@ -9,13 +9,13 @@ fn run(source:&str,native:bool,actors:usize,fuel:u64)->Execution{
 }
 fn restart_source(address:&str)->String{format!(r#"
 actor Worker{{state{{socket:u64=0}}
- on Init(address:String,counter:Shared<u64>)->Result<bool,String>{{state.socket=std::net::tcp_listen(address)?;n=shared_get(counter)?;shared_set(counter,n+1)?;return Ok(true);}}
+ on Init(address:String,counter:u64)->Result<bool,String>{{state.socket=std::net::tcp_listen(address)?;n=std::atomic::fetch_add_u64(counter,1)?;return Ok(true);}}
  on Socket()->u64{{return state.socket;}}
  on Crash(divisor:u64)->u64{{return 1/divisor;}}
 }}
 fn ready(spec:ChildRef<Worker>)->Result<ActorRef<Worker>,String>{{case child_ready(spec,Worker,2000)? of Some(worker) -> begin return Ok(worker); end; None -> begin return Err("child not ready"); end end}}
 fn socket(worker:ActorRef<Worker>)->Result<u64,String>{{pending=request(worker,Worker::Socket());case receive(pending,Worker::Socket,1000)? of Some(value) -> begin return Ok(value); end; None -> begin return Err("no socket"); end end}}
-actor Manager{{on Run(counter:Shared<u64>)->Result<bool,String>{{
+actor Manager{{on Run(counter:u64)->Result<bool,String>{{
  supervision(Manager,"one_for_one",8,10000);supervision_backoff(Manager,0,0,0,1000);
  spec=supervise_start(Worker::Init("{address}",counter),"transient",8,10000,1000);
  worker=ready(spec)?;previous=socket(worker)?;i:u64=0;
@@ -26,12 +26,12 @@ actor Manager{{on Run(counter:Shared<u64>)->Result<bool,String>{{
   assert(str_eq(std::net::tcp_local_addr(current)?,"{address}"));previous=current;i+=1;
   info=child_info(spec,Worker);assert(info.failures==i);
  }}
- assert(shared_get(counter)?==5);terminate_child(spec,Worker);
+ assert(std::atomic::load_u64(counter)?==5);terminate_child(spec,Worker);
  waiting:bool=true;while waiting{{case child_status(spec,Worker) of Some(value) -> begin std::time::sleep_ms(1); end; None -> begin waiting=false; end end}}
- replacement=restart_child(spec,Worker);fresh=socket(replacement)?;assert(fresh!=previous);assert(shared_get(counter)?==6);
+ replacement=restart_child(spec,Worker);fresh=socket(replacement)?;assert(fresh!=previous);assert(std::atomic::load_u64(counter)?==6);
  unsupervise(spec,Worker);return Ok(true);
 }}}}
-fn main()->Result<bool,String>{{counter:Shared<u64>=shared_new(0)?;manager=spawn(Manager);pending=request(manager,Manager::Run(counter));
+fn main()->Result<bool,String>{{counter:u64=std::atomic::new_u64(0)?;manager=spawn(Manager);pending=request(manager,Manager::Run(counter));
  case receive(pending,Manager::Run,10000)? of Some(value) -> begin stop(manager,Manager);return value; end; None -> begin cancel_request(pending);return Err("manager timed out"); end end}}
 "#)}
 #[test]
@@ -43,14 +43,14 @@ fn frozen_recovery_service_restarts_rebind_port_and_keep_supervisor_budget(){
 #[test]
 fn frozen_recovery_service_request_expiry_retires_ready_supervision_and_specs(){
  let address=address();let source=format!(r#"
- actor Worker{{on Init(address:String,counter:Shared<u64>)->Result<bool,String>{{listener=std::net::tcp_listen(address)?;n=shared_get(counter)?;shared_set(counter,n+1)?;return Ok(true);}}}}
- actor Caller{{on Run(counter:Shared<u64>)->Result<bool,String>{{spec=supervise_start(Worker::Init("{address}",counter),"permanent",4,10000,500);
+ actor Worker{{on Init(address:String,counter:u64)->Result<bool,String>{{listener=std::net::tcp_listen(address)?;n=std::atomic::fetch_add_u64(counter,1)?;return Ok(true);}}}}
+ actor Caller{{on Run(counter:u64)->Result<bool,String>{{spec=supervise_start(Worker::Init("{address}",counter),"permanent",4,10000,500);
  case child_ready(spec,Worker,500)? of Some(worker) -> begin end; None -> begin return Err("not ready"); end end std::time::sleep_ms(5000);return Ok(true);}}}}
- actor Manager{{on Run(counter:Shared<u64>)->Result<bool,String>{{caller=spawn(Caller);i:u64=0;
+ actor Manager{{on Run(counter:u64)->Result<bool,String>{{caller=spawn(Caller);i:u64=0;
  while i<4{{pending=request(caller,Caller::Run(counter));case receive(pending,Caller::Run,2000) of Ok(value) -> begin assert(false); end; Err(error) -> begin assert(str_contains(error,"DeadlineExceeded")); end end
   bound:bool=false;while not bound{{case std::net::tcp_listen("{address}") of Ok(listener) -> begin std::net::tcp_close(listener);bound=true; end; Err(error) -> begin std::time::sleep_ms(1); end end}}i+=1;
- }}assert(shared_get(counter)?==4);stop(caller,Caller);return Ok(true);}}}}
- fn main()->Result<bool,String>{{counter:Shared<u64>=shared_new(0)?;manager=spawn(Manager);pending=request(manager,Manager::Run(counter));case receive(pending,Manager::Run,10000)? of Some(value) -> begin stop(manager,Manager);return value; end; None -> begin return Err("timeout"); end end}}
+ }}assert(std::atomic::load_u64(counter)?==4);stop(caller,Caller);return Ok(true);}}}}
+ fn main()->Result<bool,String>{{counter:u64=std::atomic::new_u64(0)?;manager=spawn(Manager);pending=request(manager,Manager::Run(counter));case receive(pending,Manager::Run,10000)? of Some(value) -> begin stop(manager,Manager);return value; end; None -> begin return Err("timeout"); end end}}
  "#);
  let mut runtime=Runtime{io:Some(Default::default()),max_actors:6,service:Some(ServiceConfig{control_handlers:vec!["Manager::Run".into()],request_timeout:Duration::from_millis(300)}),..Default::default()};
  runtime.handle_signals=false;
@@ -59,13 +59,13 @@ fn frozen_recovery_service_request_expiry_retires_ready_supervision_and_specs(){
 }
 #[test]
 fn frozen_recovery_startup_attempts_have_private_finite_budgets(){
- let source=r#"actor Worker{on Init(counter:Shared<u64>)->Result<bool,String>{n=shared_get(counter)?;shared_set(counter,n+1)?;i:u64=0;while i<100{i+=1;}if n<4 -> begin return Err("retry"); end end return Ok(true);}
+ let source=r#"actor Worker{on Init(counter:u64)->Result<bool,String>{n=std::atomic::fetch_add_u64(counter,1)?;i:u64=0;while i<100{i+=1;}if n<4 -> begin return Err("retry"); end end return Ok(true);}
  on Burn()->Result<bool,String>{i:u64=0;while true{i+=1;}return Ok(true);}}
- actor Manager{on Run(counter:Shared<u64>)->Result<bool,String>{
- good=supervise_start(Worker::Init(counter),"transient",8,10000,1000);case child_ready(good,Worker,3000)? of Some(worker) -> begin end; None -> begin return Err("retry failed"); end end assert(shared_get(counter)?==5);
+ actor Manager{on Run(counter:u64)->Result<bool,String>{
+ good=supervise_start(Worker::Init(counter),"transient",8,10000,1000);case child_ready(good,Worker,3000)? of Some(worker) -> begin end; None -> begin return Err("retry failed"); end end assert(std::atomic::load_u64(counter)?==5);
  bad=supervise_start(Worker::Burn(),"transient",8,10000,1000);case child_ready(bad,Worker,3000) of Ok(value) -> begin assert(false); end; Err(error) -> begin assert(str_contains(error,"FuelExceeded")); end end
  unsupervise(good,Worker);unsupervise(bad,Worker);return Ok(true);}}
- fn main()->Result<bool,String>{counter:Shared<u64>=shared_new(0)?;manager=spawn(Manager);pending=request(manager,Manager::Run(counter));case receive(pending,Manager::Run,10000)? of Some(value) -> begin stop(manager,Manager);return value; end; None -> begin return Err("timeout"); end end}"#;
+ fn main()->Result<bool,String>{counter:u64=std::atomic::new_u64(0)?;manager=spawn(Manager);pending=request(manager,Manager::Run(counter));case receive(pending,Manager::Run,10000)? of Some(value) -> begin stop(manager,Manager);return value; end; None -> begin return Err("timeout"); end end}"#;
  let result=run(source,false,12,8000);assert_eq!(result.outcome.error,None,"{:?}",result.outcome);assert_eq!(result.outcome.reply,Some(Value::Ok(Box::new(Value::Bool(true)))),"{:?}",result.outcome);
 }
 #[cfg(all(target_os="windows",target_arch="x86_64"))]

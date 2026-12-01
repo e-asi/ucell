@@ -14,89 +14,74 @@ impl Parser<'_> {
         self.sugar_seq
     }
 
-    /// LC-07: `lhs?.field` -> fuses chained `a?.b?.c` so only one outer `Some`/`None`
-    /// is constructed, avoiding untyped intermediate Option boxes.
-    pub(super) fn desugar_optional_chain(&mut self, mut lhs: Expr, field: String) -> Expr {
-        // If `lhs` is already an optional-chain Case `case base of Some(t) -> Some(expr); None -> None end`,
-        // append `.field` directly inside the `Some(expr)` arm!
-        if let Expr::Case { arms, .. } = &mut lhs {
-            if arms.len() == 2
-                && matches!(&arms[0].pattern, Pattern::Variant { name, .. } if name == "Some")
-                && matches!(&arms[1].pattern, Pattern::Variant { name, binding: None } if name == "None")
-            {
-                if let [Statement::Expr(Expr::Call { callee, arguments })] = arms[0].body.as_mut_slice() {
-                    if matches!(callee.as_ref(), Expr::Variable(n) if n == "Some") && arguments.len() == 1 {
-                        let inner = arguments.remove(0);
-                        arguments.push(Expr::Field {
-                            base: Box::new(inner),
-                            name: field,
-                        });
-                        return lhs;
-                    }
+    /// Extract a chain of optional-chaining field accesses (`base?.f1?.f2` parsed as
+    /// `Field { base: Unary("try", Field { base: Unary("try", base), name: f1 }), name: f2 }`)
+    /// into `(root_option_expr, fields_in_order)`.
+    fn extract_try_field_chain(expr: &Expr) -> Option<(Expr, Vec<String>)> {
+        let mut fields = Vec::new();
+        let mut cur = expr;
+        let mut saw_try = false;
+        loop {
+            match cur {
+                Expr::Group(inner) => cur = inner,
+                Expr::Field { base, name } => {
+                    fields.push(name.clone());
+                    cur = base;
                 }
+                Expr::Unary { operator, operand } if operator == "try" => {
+                    saw_try = true;
+                    cur = operand;
+                }
+                _ => break,
             }
         }
-        let id = self.next_sugar_id();
-        let tmp = format!("{TUPLE_BINDING_PREFIX}opt_{id}");
-        Expr::Case {
-            scrutinee: Box::new(lhs),
-            arms: vec![
-                MatchArm {
-                    pattern: Pattern::Variant {
-                        name: "Some".into(),
-                        binding: Some(tmp.clone()),
-                    },
-                    body: vec![Statement::Expr(Expr::Call {
-                        callee: Box::new(Expr::Variable("Some".into())),
-                        arguments: vec![Expr::Field {
-                            base: Box::new(Expr::Variable(tmp)),
-                            name: field,
-                        }],
-                    })],
-                },
-                MatchArm {
-                    pattern: Pattern::Variant {
-                        name: "None".into(),
-                        binding: None,
-                    },
-                    body: vec![Statement::Expr(Expr::Variable("None".into()))],
-                },
-            ],
+        if saw_try && !fields.is_empty() {
+            fields.reverse();
+            Some((cur.clone(), fields))
+        } else {
+            None
         }
     }
 
     /// Fuse `(a?.b?.c) ?? fallback` or `(v as? u8) ?? fallback` directly into
-    /// a zero-allocation `case` without intermediate `Some`/`None` construction.
+    /// a zero-allocation `case` without intermediate `Some`/`None` construction,
+    /// while leaving standalone `fallible()?.field` intact for `Result` propagation.
     pub(super) fn fuse_coalesce_or_default(&mut self, lhs: Expr, fallback: Expr, binding: String) -> Expr {
         let mut unwrapped = lhs;
         while let Expr::Group(inner) = unwrapped {
             unwrapped = *inner;
         }
-        // Pattern 1: optional chain `case base of Some(t) -> Some(val); None -> None end`
-        if let Expr::Case { scrutinee, mut arms } = unwrapped {
-            if arms.len() == 2
-                && matches!(&arms[0].pattern, Pattern::Variant { name, .. } if name == "Some")
-                && matches!(&arms[1].pattern, Pattern::Variant { name, binding: None } if name == "None")
-            {
-                let is_some_none = matches!(
-                    arms[0].body.as_slice(),
-                    [Statement::Expr(Expr::Call { callee, arguments })]
-                    if matches!(callee.as_ref(), Expr::Variable(n) if n == "Some") && arguments.len() == 1
-                ) && matches!(
-                    arms[1].body.as_slice(),
-                    [Statement::Expr(Expr::Variable(n))] if n == "None"
-                );
-                if is_some_none {
-                    let Statement::Expr(Expr::Call { mut arguments, .. }) = arms[0].body.remove(0) else {
-                        unreachable!()
-                    };
-                    arms[0].body.push(Statement::Expr(arguments.remove(0)));
-                    arms[1].body.clear();
-                    arms[1].body.push(Statement::Expr(fallback));
-                    return Expr::Case { scrutinee, arms };
-                }
+        if let Some((root, fields)) = Self::extract_try_field_chain(&unwrapped) {
+            let id = self.next_sugar_id();
+            let tmp = format!("{TUPLE_BINDING_PREFIX}opt_{id}");
+            let mut val = Expr::Variable(tmp.clone());
+            for f in fields {
+                val = Expr::Field {
+                    base: Box::new(val),
+                    name: f,
+                };
             }
-            // Pattern 2: checked cast wrapper `case true of _ -> let tmp = lhs; case cond of true -> Some(tmp); _ -> None end end`
+            return Expr::Case {
+                scrutinee: Box::new(root),
+                arms: vec![
+                    MatchArm {
+                        pattern: Pattern::Variant {
+                            name: "Some".into(),
+                            binding: Some(tmp),
+                        },
+                        body: vec![Statement::Expr(val)],
+                    },
+                    MatchArm {
+                        pattern: Pattern::Variant {
+                            name: "None".into(),
+                            binding: None,
+                        },
+                        body: vec![Statement::Expr(fallback)],
+                    },
+                ],
+            };
+        }
+        if let Expr::Case { scrutinee, mut arms } = unwrapped {
             if arms.len() == 1 && matches!(arms[0].pattern, Pattern::Wildcard) && arms[0].body.len() == 2 {
                 if let Statement::Expr(Expr::Case { arms: inner_arms, .. }) = &mut arms[0].body[1] {
                     let is_cast_case = inner_arms.len() == 2

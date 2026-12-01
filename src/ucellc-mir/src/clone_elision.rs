@@ -81,6 +81,7 @@ fn elide_function(f: &mut Function, stats: &mut CloneElisionStats) {
     let (live_out, _) = compute_liveness(f);
 
     let mut replacements: HashMap<Reg, Reg> = HashMap::new();
+    let mut replaced_sources: HashSet<Reg> = HashSet::new();
     let mut removed_ops: HashSet<(usize, usize)> = HashSet::new();
 
     for (block_idx, block) in f.blocks.iter().enumerate() {
@@ -111,9 +112,10 @@ fn elide_function(f: &mut Function, stats: &mut CloneElisionStats) {
                     && def_counts[dest.0] == 1
                     && def_counts[source.0] == 1
                     && !replacements.contains_key(&dest)
-                    && !replacements.values().any(|&v| v == source);
+                    && !replaced_sources.contains(&source);
                 if same_kind && ssa_ok && !live.contains(&source) {
                     replacements.insert(dest, source);
+                    replaced_sources.insert(source);
                     removed_ops.insert((block_idx, op_idx));
                     match kind {
                         0 => stats.clones_elided += 1,
@@ -159,16 +161,37 @@ fn elide_function(f: &mut Function, stats: &mut CloneElisionStats) {
         }
     };
 
+    let sync_locs = f.locations.len() == f.blocks.len();
     for (block_idx, block) in f.blocks.iter_mut().enumerate() {
         let mut kept = Vec::with_capacity(block.operations.len());
+        let mut kept_locs = if sync_locs {
+            Vec::with_capacity(f.locations[block_idx].len())
+        } else {
+            Vec::new()
+        };
+        let old_locs = if sync_locs {
+            std::mem::take(&mut f.locations[block_idx])
+        } else {
+            Vec::new()
+        };
+        let mut loc_iter = old_locs.into_iter();
         for (op_idx, mut op) in block.operations.drain(..).enumerate() {
+            let loc = loc_iter.next();
             if removed_ops.contains(&(block_idx, op_idx)) {
                 continue;
             }
             remap_op_operands(&mut op, &resolved);
             kept.push(op);
+            if sync_locs {
+                if let Some(l) = loc {
+                    kept_locs.push(l);
+                }
+            }
         }
         block.operations = kept;
+        if sync_locs {
+            f.locations[block_idx] = kept_locs;
+        }
 
         if let Some(exit) = &mut block.exit {
             match exit {

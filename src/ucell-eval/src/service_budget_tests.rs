@@ -25,7 +25,7 @@ fn frozen_service_sequential_requests_outlive_total_fuel_but_plain_run_stays_bou
 }
 #[test]
 fn frozen_service_shared_last_use_survives_request_reply_handoff(){
- let source=r#"actor Work{on Read()->Result<String,String>{cell:Shared<String>=shared_new("kept")?;return shared_get(cell);}}
+ let source=r#"actor Work{on Read()->Result<String,String>{t=std::table::new(8,1024)?;assert(std::table::put(t,<<"k">>,<<"kept">>) ?);got=std::table::get(t,<<"k">>) ?;assert(std::table::close(t)?);case got of Some(v) -> begin assert(len(v)==4);return Ok("kept"); end; None -> begin return Err("missing"); end end}}
  fn main()->Result<String,String>{work=spawn(Work);pending=request(work,Work::Read());case receive(pending,Work::Read,3000)? of Some(value) -> begin return value; end; None -> begin return Err("missing"); end end}"#;
  let result=evaluate_with_runtime(source,Mode::Program,Options{fuel:20000,deadline:Some(Instant::now()+Duration::from_secs(5)),..Default::default()},runtime()).unwrap();
  assert_eq!(result.outcome.error,None,"{:?}",result.outcome);
@@ -101,12 +101,12 @@ fn frozen_service_queue_time_counts_against_request_deadline(){
 #[test]
 fn frozen_service_failed_request_releases_shared_roots_and_successful_reply_retains_them(){
  let source=r#"actor Work{
- on Fail()->Result<bool,String>{cell=shared_new("temporary")?;n:u64=0;while true{n+=1;}return Ok(false);}
- on Make()->Result<Shared<String>,String>{return shared_new("retained");}}
+ on Fail()->Result<bool,String>{t=std::table::new(4,512)?;assert(std::table::put(t,<<"tmp">>,<<"temporary">>) ?);n:u64=0;while true{n+=1;}return Ok(false);}
+ on Make()->Result<u64,String>{t=std::table::new(4,512)?;assert(std::table::put(t,<<"k">>,<<"retained">>) ?);return Ok(t);}}
  fn main()->Result<bool,String>{work=spawn(Work);i:u64=0;
  while i<20{failed=request(work,Work::Fail());case receive(failed,Work::Fail,1000) of Ok(value) -> begin assert(false); end; Err(error) -> begin assert(str_contains(error,"FuelExceeded")); end end i+=1;}
  pending=request(work,Work::Make());
- case receive(pending,Work::Make,1000)? of Some(reply) -> begin cell:Shared<String>=reply?;std::time::sleep_ms(30);assert(str_eq(shared_get(cell)?,"retained")); end; None -> begin assert(false); end end
+ case receive(pending,Work::Make,1000)? of Some(reply) -> begin t:u64=reply?;std::time::sleep_ms(30);case std::table::get(t,<<"k">>) ? of Some(v) -> begin assert(len(v)==8); end; None -> begin assert(false); end end end; None -> begin assert(false); end end
  stop(work,Work);return Ok(true);}"#;
  let mut config=runtime();config.max_actors=8;
  let result=evaluate_with_runtime(source,Mode::Program,options(),config).unwrap();assert_eq!(result.outcome.error,None,"{:?}",result.outcome);assert_eq!(result.outcome.reply,Some(Value::Ok(Box::new(Value::Bool(true)))));

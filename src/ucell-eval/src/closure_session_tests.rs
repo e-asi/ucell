@@ -8,7 +8,7 @@ fn run(source: &str) -> Outcome {
 #[test]
 fn callable_programs_keep_managed_types_and_runtime_options() {
     let source = "inc(n: u64): u64 -> n + 1. main(): u64 -> step = fn_ref(inc), step(6).";
-    let with_shared = format!("struct Holder {{ cell: Shared<u64> }} {source}");
+    let with_shared = format!("struct Holder {{ cell: Option<u64> }} {source}");
     assert_eq!(run(&with_shared).reply, Some(V::U64(7)));
     let runtime = Runtime {
         io: Some(ucell_nested_vm::std_io::Config::default()),

@@ -4,12 +4,15 @@
 //! Kept strictly separate from the four lean Erlang ETS tables so ETS hot paths
 //! remain unaffected.
 //!
-//! Performance design:
-//! - 64-byte cache-line-aligned shards with per-table randomized `FastBuildHasher` (`wymix`).
-//! - Read-lock-only `get()` fast path: LRU timestamp updates use `AtomicU64::store(..., Relaxed)`
-//!   so concurrent readers scale linearly across cores without write-lock upgrades.
-//! - O(1) sampled approximate LRU eviction (`SAMPLE_K = 5`, matching Redis `maxmemory-samples`):
-//!   prefers expired entries first, then evicts the oldest `last_access_ms` candidate.
+//! Concurrency & safety invariants (P0-03 / P0-04 / P0-05 / P1-14 / P1-15 / P2-05 / P2-06):
+//! - Strict atomic CAS capacity reservation (`try_reserve_entry` / `try_reserve_bytes`)
+//!   guarantees concurrent writers across shards never exceed `max_entries` or `max_bytes`.
+//! - Exact `ring_idx` + O(1) swap-remove eliminates stale sampling indices and duplicate ring slots.
+//! - `clear()` drains each shard independently, subtracts only that shard's removed entries/bytes,
+//!   and drops drained entries outside the shard lock (no global `store(0)` race or underflow).
+//! - Cross-shard eviction re-checks the target key after re-acquiring the shard lock.
+//! - `get()` uses read-lock-only `fetch_max` on `last_access_ms` (monotonic, zero regression).
+//! - `evict_expired()` enforces a bounded scan budget per call via rotating shard cursor.
 
 use crate::fast_hash::FastBuildHasher;
 use crate::snapshots::Error;
@@ -28,8 +31,10 @@ struct CacheEntry {
     value: Arc<[u8]>,
     /// Monotonic milliseconds since `CacheTable::epoch`. `0` means no expiration.
     expires_at_ms: u64,
-    /// Last access timestamp in monotonic milliseconds (updated atomically under read lock).
+    /// Monotonic last-access timestamp (updated via `fetch_max` under read lock).
     last_access_ms: AtomicU64,
+    /// Exact index in `CacheShard::keys` for O(1) swap-remove with zero stale slots.
+    ring_idx: usize,
 }
 
 impl CacheEntry {
@@ -41,7 +46,7 @@ impl CacheEntry {
 
 struct CacheShard {
     entries: HashMap<Arc<[u8]>, CacheEntry, FastBuildHasher>,
-    /// Linear-indexed key ring for O(1) random sampling during LRU eviction.
+    /// Exact 1-to-1 dense key ring synchronized with `CacheEntry::ring_idx`.
     keys: Vec<Arc<[u8]>>,
     rng_state: u64,
 }
@@ -65,66 +70,76 @@ impl CacheShard {
         x as usize
     }
 
-    fn remove_key_entry(&mut self, key: &[u8]) -> Option<usize> {
-        let (k, entry) = self.entries.remove_entry(key)?;
-        let freed = k.len().saturating_add(entry.value.len());
-        // Lazily compact `keys` vector when dead ratio exceeds 50%
-        if self.keys.len() > self.entries.len().saturating_mul(2).saturating_add(16) {
-            self.keys.retain(|cand| self.entries.contains_key(cand));
-        }
-        Some(freed)
+    fn insert_fresh(&mut self, key_arc: Arc<[u8]>, value: Arc<[u8]>, expires_at_ms: u64, now: u64) {
+        let ring_idx = self.keys.len();
+        self.keys.push(Arc::clone(&key_arc));
+        self.entries.insert(
+            key_arc,
+            CacheEntry {
+                value,
+                expires_at_ms,
+                last_access_ms: AtomicU64::new(now),
+                ring_idx,
+            },
+        );
     }
 
-    /// Sample up to `SAMPLE_K` live entries in O(1) and evict either an expired
-    /// entry or the least-recently-used candidate. Returns `(evicted_bytes, was_expired)`.
-    fn evict_one_sampled(&mut self, now_ms: u64) -> Option<(usize, bool)> {
-        if self.entries.is_empty() {
-            self.keys.clear();
+    /// O(1) exact removal keeping `keys` and `ring_idx` strictly 1-to-1.
+    /// Returns `(freed_bytes, removed_value_for_off_lock_drop)`.
+    fn remove_key_entry(&mut self, key: &[u8]) -> Option<(usize, Arc<[u8]>)> {
+        let (k, entry) = self.entries.remove_entry(key)?;
+        let freed = k.len().saturating_add(entry.value.len());
+        let idx = entry.ring_idx;
+        let last = self.keys.len() - 1;
+        self.keys.swap_remove(idx);
+        if idx < last {
+            let moved_key = &self.keys[idx];
+            if let Some(moved_entry) = self.entries.get_mut(moved_key) {
+                moved_entry.ring_idx = idx;
+            }
+        }
+        Some((freed, entry.value))
+    }
+
+    /// Sample up to `SAMPLE_K` live entries in O(1) with zero stale slots and evict
+    /// either an expired entry or the least-recently-used candidate.
+    /// Returns `(evicted_bytes, was_expired, evicted_value_for_off_lock_drop)`.
+    fn evict_one_sampled(&mut self, now_ms: u64) -> Option<(usize, bool, Arc<[u8]>)> {
+        let len = self.keys.len();
+        if len == 0 {
             return None;
         }
         let mut best_key: Option<Arc<[u8]>> = None;
         let mut best_ts = u64::MAX;
         let mut best_expired = false;
 
-        let mut probes = 0usize;
-        let max_probes = SAMPLE_K.saturating_mul(3);
-        while probes < max_probes && !self.keys.is_empty() {
-            probes += 1;
-            let idx = self.next_rand() % self.keys.len();
-            let cand = Arc::clone(&self.keys[idx]);
-            match self.entries.get(&cand) {
-                None => {
-                    self.keys.swap_remove(idx);
+        let samples = SAMPLE_K.min(len);
+        let start = self.next_rand() % len;
+        let step = if len > 1 {
+            (self.next_rand() % (len - 1)) + 1
+        } else {
+            1
+        };
+        for i in 0..samples {
+            let idx = (start + i.wrapping_mul(step)) % len;
+            let cand = &self.keys[idx];
+            if let Some(entry) = self.entries.get(cand) {
+                if entry.is_expired(now_ms) {
+                    best_key = Some(Arc::clone(cand));
+                    best_expired = true;
+                    break;
                 }
-                Some(entry) => {
-                    if entry.is_expired(now_ms) {
-                        best_key = Some(cand);
-                        best_expired = true;
-                        break;
-                    }
-                    let ts = entry.last_access_ms.load(Ordering::Relaxed);
-                    if best_key.is_none() || ts < best_ts {
-                        best_ts = ts;
-                        best_key = Some(cand);
-                    }
+                let ts = entry.last_access_ms.load(Ordering::Relaxed);
+                if best_key.is_none() || ts < best_ts {
+                    best_ts = ts;
+                    best_key = Some(Arc::clone(cand));
                 }
-            }
-        }
-
-        // Fallback if random probes only hit stale ring slots
-        if best_key.is_none() {
-            if let Some(first_k) = self.entries.keys().next().cloned() {
-                best_expired = self
-                    .entries
-                    .get(&first_k)
-                    .is_some_and(|e| e.is_expired(now_ms));
-                best_key = Some(first_k);
             }
         }
 
         let victim = best_key?;
-        let freed = self.remove_key_entry(&victim)?;
-        Some((freed, best_expired))
+        let (freed, val) = self.remove_key_entry(&victim)?;
+        Some((freed, best_expired, val))
     }
 }
 
@@ -153,6 +168,7 @@ pub struct CacheTable {
     entry_count: CachePadded<AtomicUsize>,
     evictions: CachePadded<AtomicU64>,
     expirations: CachePadded<AtomicU64>,
+    sweep_cursor: CachePadded<AtomicUsize>,
 }
 
 impl CacheTable {
@@ -162,7 +178,11 @@ impl CacheTable {
         let shard_vec: Vec<_> = (0..shard_count)
             .map(|i| {
                 let seed = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul((i as u64) + 1);
-                CachePadded(ShardSlot { lock: RwLock::new(CacheShard::new(seed)), hits: AtomicU64::new(0), misses: AtomicU64::new(0) })
+                CachePadded(ShardSlot {
+                    lock: RwLock::new(CacheShard::new(seed)),
+                    hits: AtomicU64::new(0),
+                    misses: AtomicU64::new(0),
+                })
             })
             .collect();
         Self {
@@ -176,12 +196,12 @@ impl CacheTable {
             entry_count: CachePadded(AtomicUsize::new(0)),
             evictions: CachePadded(AtomicU64::new(0)),
             expirations: CachePadded(AtomicU64::new(0)),
+            sweep_cursor: CachePadded(AtomicUsize::new(0)),
         }
     }
 
     #[inline]
     fn now_ms(&self) -> u64 {
-        // Reserve 0 as "no expiration" sentinel; monotonic timestamps start at 1.
         (self.epoch.elapsed().as_millis() as u64).saturating_add(1)
     }
 
@@ -192,8 +212,60 @@ impl CacheTable {
         (h.finish() as usize) & self.shard_mask
     }
 
+    /// Atomic CAS reservation for `extra_bytes` without exceeding `max_bytes`.
+    #[inline]
+    fn try_reserve_bytes(&self, extra_bytes: usize) -> bool {
+        if extra_bytes == 0 {
+            return true;
+        }
+        let mut cur = self.used_bytes.0.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(extra_bytes) else {
+                return false;
+            };
+            if next > self.max_bytes {
+                return false;
+            }
+            match self.used_bytes.0.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Atomic CAS reservation for 1 entry + `entry_bytes` without exceeding limits.
+    #[inline]
+    fn try_reserve_entry(&self, entry_bytes: usize) -> bool {
+        let mut cur_cnt = self.entry_count.0.load(Ordering::Acquire);
+        loop {
+            if cur_cnt >= self.max_entries {
+                return false;
+            }
+            match self.entry_count.0.compare_exchange_weak(
+                cur_cnt,
+                cur_cnt + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur_cnt = actual,
+            }
+        }
+        if self.try_reserve_bytes(entry_bytes) {
+            true
+        } else {
+            self.entry_count.0.fetch_sub(1, Ordering::Release);
+            false
+        }
+    }
+
     pub fn len(&self) -> usize {
-        self.entry_count.0.load(Ordering::Relaxed)
+        self.entry_count.0.load(Ordering::Acquire)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -209,7 +281,7 @@ impl CacheTable {
     }
 
     pub fn used_bytes(&self) -> usize {
-        self.used_bytes.0.load(Ordering::Relaxed)
+        self.used_bytes.0.load(Ordering::Acquire)
     }
 
     pub fn stats(&self) -> CacheStats {
@@ -227,12 +299,17 @@ impl CacheTable {
         }
     }
 
-    /// Read-lock-only hot path. Updates LRU timestamp atomically without write lock.
+    /// Read-lock-only hot path. Uses monotonic `fetch_max` so concurrent readers
+    /// never regress `last_access_ms` or require write-lock upgrades.
     pub fn get(&self, key: &[u8]) -> Option<Arc<[u8]>> {
         let idx = self.shard_index(key);
         let now = self.now_ms();
         let expired = {
-            let guard = self.shards[idx].0.lock.read().unwrap_or_else(|e| e.into_inner());
+            let guard = self.shards[idx]
+                .0
+                .lock
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             match guard.entries.get(key) {
                 None => {
                     self.shards[idx].0.misses.fetch_add(1, Ordering::Relaxed);
@@ -240,8 +317,8 @@ impl CacheTable {
                 }
                 Some(entry) => {
                     if !entry.is_expired(now) {
-                        if entry.last_access_ms.load(Ordering::Relaxed) != now {
-                            entry.last_access_ms.store(now, Ordering::Relaxed);
+                        if entry.last_access_ms.load(Ordering::Relaxed) < now {
+                            entry.last_access_ms.fetch_max(now, Ordering::Relaxed);
                         }
                         self.shards[idx].0.hits.fetch_add(1, Ordering::Relaxed);
                         return Some(Arc::clone(&entry.value));
@@ -251,22 +328,34 @@ impl CacheTable {
             }
         };
         if expired {
-            let mut guard = self.shards[idx].0.lock.write().unwrap_or_else(|e| e.into_inner());
-            if guard.entries.get(key).is_some_and(|e| e.is_expired(now)) {
-                if let Some(freed) = guard.remove_key_entry(key) {
-                    self.used_bytes.0.fetch_sub(freed, Ordering::Relaxed);
-                    self.entry_count.0.fetch_sub(1, Ordering::Relaxed);
-                    self.expirations.0.fetch_add(1, Ordering::Relaxed);
+            let dropped = {
+                let mut guard = self.shards[idx]
+                    .0
+                    .lock
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if guard.entries.get(key).is_some_and(|e| e.is_expired(now)) {
+                    if let Some((freed, val)) = guard.remove_key_entry(key) {
+                        self.used_bytes.0.fetch_sub(freed, Ordering::Release);
+                        self.entry_count.0.fetch_sub(1, Ordering::Release);
+                        self.expirations.0.fetch_add(1, Ordering::Relaxed);
+                        Some(val)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 }
-            }
+            };
+            drop(dropped);
         }
         self.shards[idx].0.misses.fetch_add(1, Ordering::Relaxed);
         None
     }
 
     /// Insert or update an entry with optional millisecond TTL (`0` = no expiration).
-    /// Automatically performs O(1) sampled LRU eviction when `max_entries` or `max_bytes`
-    /// would be exceeded.
+    /// Strictly enforces `max_entries` and `max_bytes` via atomic CAS reservation
+    /// and O(1) sampled LRU eviction across shards, dropping evicted values off-lock.
     pub fn put_ex(&self, key: &[u8], value: &[u8], ttl_ms: u64) -> Result<bool, Error> {
         let entry_bytes = key.len().saturating_add(value.len());
         if entry_bytes > self.max_bytes {
@@ -279,164 +368,151 @@ impl CacheTable {
             now.saturating_add(ttl_ms)
         };
         let idx = self.shard_index(key);
+        let new_val: Arc<[u8]> = Arc::from(value);
 
-        // First try fast update/insert in target shard.
-        {
-            let mut guard = self.shards[idx].0.lock.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = guard.entries.get_mut(key) {
-                let old_bytes = key.len().saturating_add(existing.value.len());
-                if entry_bytes > old_bytes {
+        for _attempt in 0..4 {
+            let mut evicted_off_lock: Vec<Arc<[u8]>> = Vec::new();
+            let mut need_cross_shard = false;
+
+            {
+                let mut guard = self.shards[idx]
+                    .0
+                    .lock
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+
+                // Path A: key already exists in this shard (also handles P0-05 re-check after cross-shard eviction!)
+                if let Some(existing) = guard.entries.get_mut(key) {
+                    let old_bytes = key.len().saturating_add(existing.value.len());
+                    if entry_bytes <= old_bytes {
+                        let old_val = std::mem::replace(&mut existing.value, Arc::clone(&new_val));
+                        existing.expires_at_ms = expires_at_ms;
+                        existing.last_access_ms.fetch_max(now, Ordering::Relaxed);
+                        self.used_bytes
+                            .0
+                            .fetch_sub(old_bytes - entry_bytes, Ordering::Release);
+                        drop(guard);
+                        drop(old_val);
+                        return Ok(true);
+                    }
                     let extra = entry_bytes - old_bytes;
-                    // Evict in this shard first if over byte budget
-                    while self
-                        .used_bytes
-                        .0
-                        .load(Ordering::Relaxed)
-                        .saturating_add(extra)
-                        > self.max_bytes
-                    {
-                        if let Some((freed, was_exp)) = guard.evict_one_sampled(now) {
-                            self.used_bytes.0.fetch_sub(freed, Ordering::Relaxed);
-                            self.entry_count.0.fetch_sub(1, Ordering::Relaxed);
+                    // Try CAS reserving `extra`, evicting locally in this shard if needed.
+                    while !self.try_reserve_bytes(extra) {
+                        if let Some((freed, was_exp, val)) = guard.evict_one_sampled(now) {
+                            self.used_bytes.0.fetch_sub(freed, Ordering::Release);
+                            self.entry_count.0.fetch_sub(1, Ordering::Release);
                             if was_exp {
                                 self.expirations.0.fetch_add(1, Ordering::Relaxed);
                             } else {
                                 self.evictions.0.fetch_add(1, Ordering::Relaxed);
                             }
+                            evicted_off_lock.push(val);
                             if !guard.entries.contains_key(key) {
-                                // Victim happened to be our own key; fall through to fresh insert.
-                                drop(guard);
-                                return self.put_ex(key, value, ttl_ms);
+                                // Our own key was evicted; retry as fresh insert on next loop iteration.
+                                break;
                             }
                         } else {
+                            need_cross_shard = true;
                             break;
                         }
                     }
-                    self.used_bytes.0.fetch_add(extra, Ordering::Relaxed);
-                } else {
-                    self.used_bytes
-                        .0
-                        .fetch_sub(old_bytes - entry_bytes, Ordering::Relaxed);
-                }
-                if let Some(existing) = guard.entries.get_mut(key) {
-                    existing.value = Arc::from(value);
-                    existing.expires_at_ms = expires_at_ms;
-                    existing.last_access_ms.store(now, Ordering::Relaxed);
-                    return Ok(true);
-                }
-            }
-
-            // Fresh insert: evict locally in this shard while over budget
-            while self.entry_count.0.load(Ordering::Relaxed) >= self.max_entries
-                || self
-                    .used_bytes
-                    .0
-                    .load(Ordering::Relaxed)
-                    .saturating_add(entry_bytes)
-                    > self.max_bytes
-            {
-                if let Some((freed, was_exp)) = guard.evict_one_sampled(now) {
-                    self.used_bytes.0.fetch_sub(freed, Ordering::Relaxed);
-                    self.entry_count.0.fetch_sub(1, Ordering::Relaxed);
-                    if was_exp {
-                        self.expirations.0.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        self.evictions.0.fetch_add(1, Ordering::Relaxed);
+                    if !need_cross_shard {
+                        if let Some(existing) = guard.entries.get_mut(key) {
+                            let old_val =
+                                std::mem::replace(&mut existing.value, Arc::clone(&new_val));
+                            existing.expires_at_ms = expires_at_ms;
+                            existing.last_access_ms.fetch_max(now, Ordering::Relaxed);
+                            drop(guard);
+                            drop(old_val);
+                            drop(evicted_off_lock);
+                            return Ok(true);
+                        }
+                        // Key was evicted above; continue to retry cleanly.
+                        drop(guard);
+                        drop(evicted_off_lock);
+                        continue;
                     }
                 } else {
-                    break;
+                    // Path B: fresh insert — reserve slot+bytes via atomic CAS, evicting locally if needed.
+                    while !self.try_reserve_entry(entry_bytes) {
+                        if let Some((freed, was_exp, val)) = guard.evict_one_sampled(now) {
+                            self.used_bytes.0.fetch_sub(freed, Ordering::Release);
+                            self.entry_count.0.fetch_sub(1, Ordering::Release);
+                            if was_exp {
+                                self.expirations.0.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                self.evictions.0.fetch_add(1, Ordering::Relaxed);
+                            }
+                            evicted_off_lock.push(val);
+                        } else {
+                            need_cross_shard = true;
+                            break;
+                        }
+                    }
+                    if !need_cross_shard {
+                        guard.insert_fresh(Arc::from(key), Arc::clone(&new_val), expires_at_ms, now);
+                        drop(guard);
+                        drop(evicted_off_lock);
+                        return Ok(true);
+                    }
                 }
             }
+            drop(evicted_off_lock);
 
-            if self.entry_count.0.load(Ordering::Relaxed) < self.max_entries
-                && self
-                    .used_bytes
-                    .0
-                    .load(Ordering::Relaxed)
-                    .saturating_add(entry_bytes)
-                    <= self.max_bytes
-            {
-                let key_arc: Arc<[u8]> = Arc::from(key);
-                guard.keys.push(Arc::clone(&key_arc));
-                guard.entries.insert(
-                    key_arc,
-                    CacheEntry {
-                        value: Arc::from(value),
-                        expires_at_ms,
-                        last_access_ms: AtomicU64::new(now),
-                    },
-                );
-                self.used_bytes.0.fetch_add(entry_bytes, Ordering::Relaxed);
-                self.entry_count.0.fetch_add(1, Ordering::Relaxed);
-                return Ok(true);
-            }
+            // Cross-shard sampled eviction when target shard alone could not free enough capacity.
+            self.evict_across_shards(idx, entry_bytes, now);
         }
 
-        // Cross-shard sampled eviction when target shard alone could not free enough space.
-        self.evict_across_shards(idx, entry_bytes, now);
-
-        let mut guard = self.shards[idx].0.lock.write().unwrap_or_else(|e| e.into_inner());
-        if self.entry_count.0.load(Ordering::Relaxed) >= self.max_entries {
-            return Err(Error::Full);
+        if self.len() >= self.max_entries {
+            Err(Error::Full)
+        } else {
+            Err(Error::ByteLimit)
         }
-        if self
-            .used_bytes
-            .0
-            .load(Ordering::Relaxed)
-            .saturating_add(entry_bytes)
-            > self.max_bytes
-        {
-            return Err(Error::ByteLimit);
-        }
-        let key_arc: Arc<[u8]> = Arc::from(key);
-        guard.keys.push(Arc::clone(&key_arc));
-        guard.entries.insert(
-            key_arc,
-            CacheEntry {
-                value: Arc::from(value),
-                expires_at_ms,
-                last_access_ms: AtomicU64::new(now),
-            },
-        );
-        self.used_bytes.0.fetch_add(entry_bytes, Ordering::Relaxed);
-        self.entry_count.0.fetch_add(1, Ordering::Relaxed);
-        Ok(true)
     }
 
     fn evict_across_shards(&self, start_shard: usize, needed_bytes: usize, now: u64) {
         let total = self.shards.len();
         for offset in 1..total {
-            if self.entry_count.0.load(Ordering::Relaxed) < self.max_entries
+            if self.entry_count.0.load(Ordering::Acquire) < self.max_entries
                 && self
                     .used_bytes
                     .0
-                    .load(Ordering::Relaxed)
+                    .load(Ordering::Acquire)
                     .saturating_add(needed_bytes)
                     <= self.max_bytes
             {
                 break;
             }
             let s = (start_shard + offset) & self.shard_mask;
-            let mut guard = self.shards[s].0.lock.write().unwrap_or_else(|e| e.into_inner());
-            while self.entry_count.0.load(Ordering::Relaxed) >= self.max_entries
-                || self
-                    .used_bytes
-                    .0
-                    .load(Ordering::Relaxed)
-                    .saturating_add(needed_bytes)
-                    > self.max_bytes
+            let mut evicted_off_lock = Vec::new();
             {
-                let Some((freed, was_exp)) = guard.evict_one_sampled(now) else {
-                    break;
-                };
-                self.used_bytes.0.fetch_sub(freed, Ordering::Relaxed);
-                self.entry_count.0.fetch_sub(1, Ordering::Relaxed);
-                if was_exp {
-                    self.expirations.0.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    self.evictions.0.fetch_add(1, Ordering::Relaxed);
+                let mut guard = self.shards[s]
+                    .0
+                    .lock
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                while self.entry_count.0.load(Ordering::Acquire) >= self.max_entries
+                    || self
+                        .used_bytes
+                        .0
+                        .load(Ordering::Acquire)
+                        .saturating_add(needed_bytes)
+                        > self.max_bytes
+                {
+                    let Some((freed, was_exp, val)) = guard.evict_one_sampled(now) else {
+                        break;
+                    };
+                    self.used_bytes.0.fetch_sub(freed, Ordering::Release);
+                    self.entry_count.0.fetch_sub(1, Ordering::Release);
+                    if was_exp {
+                        self.expirations.0.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        self.evictions.0.fetch_add(1, Ordering::Relaxed);
+                    }
+                    evicted_off_lock.push(val);
                 }
             }
+            drop(evicted_off_lock);
         }
     }
 
@@ -448,7 +524,11 @@ impl CacheTable {
     pub fn ttl(&self, key: &[u8]) -> Option<u64> {
         let idx = self.shard_index(key);
         let now = self.now_ms();
-        let guard = self.shards[idx].0.lock.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self.shards[idx]
+            .0
+            .lock
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let entry = guard.entries.get(key)?;
         if entry.is_expired(now) {
             return None;
@@ -464,91 +544,153 @@ impl CacheTable {
     pub fn persist(&self, key: &[u8]) -> bool {
         let idx = self.shard_index(key);
         let now = self.now_ms();
-        let mut guard = self.shards[idx].0.lock.write().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = guard.entries.get_mut(key) else {
-            return false;
-        };
-        if entry.is_expired(now) {
-            if let Some(freed) = guard.remove_key_entry(key) {
-                self.used_bytes.0.fetch_sub(freed, Ordering::Relaxed);
-                self.entry_count.0.fetch_sub(1, Ordering::Relaxed);
-                self.expirations.0.fetch_add(1, Ordering::Relaxed);
+        let dropped = {
+            let mut guard = self.shards[idx]
+                .0
+                .lock
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = guard.entries.get_mut(key) else {
+                return false;
+            };
+            if entry.is_expired(now) {
+                if let Some((freed, val)) = guard.remove_key_entry(key) {
+                    self.used_bytes.0.fetch_sub(freed, Ordering::Release);
+                    self.entry_count.0.fetch_sub(1, Ordering::Release);
+                    self.expirations.0.fetch_add(1, Ordering::Relaxed);
+                    Some(val)
+                } else {
+                    None
+                }
+            } else {
+                entry.expires_at_ms = 0;
+                return true;
             }
-            return false;
-        }
-        entry.expires_at_ms = 0;
-        true
+        };
+        drop(dropped);
+        false
     }
 
     /// Refresh LRU timestamp for a live key without reading its payload.
     pub fn touch(&self, key: &[u8]) -> bool {
         let idx = self.shard_index(key);
         let now = self.now_ms();
-        let guard = self.shards[idx].0.lock.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self.shards[idx]
+            .0
+            .lock
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(entry) = guard.entries.get(key) else {
             return false;
         };
         if entry.is_expired(now) {
             return false;
         }
-        if entry.last_access_ms.load(Ordering::Relaxed) != now {
-            entry.last_access_ms.store(now, Ordering::Relaxed);
+        if entry.last_access_ms.load(Ordering::Relaxed) < now {
+            entry.last_access_ms.fetch_max(now, Ordering::Relaxed);
         }
         true
     }
 
     pub fn remove(&self, key: &[u8]) -> bool {
         let idx = self.shard_index(key);
-        let mut guard = self.shards[idx].0.lock.write().unwrap_or_else(|e| e.into_inner());
-        let Some(freed) = guard.remove_key_entry(key) else {
-            return false;
+        let dropped = {
+            let mut guard = self.shards[idx]
+                .0
+                .lock
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some((freed, val)) = guard.remove_key_entry(key) else {
+                return false;
+            };
+            self.used_bytes.0.fetch_sub(freed, Ordering::Release);
+            self.entry_count.0.fetch_sub(1, Ordering::Release);
+            val
         };
-        self.used_bytes.0.fetch_sub(freed, Ordering::Relaxed);
-        self.entry_count.0.fetch_sub(1, Ordering::Relaxed);
+        drop(dropped);
         true
     }
 
-    /// Actively sweep up to `budget` expired entries across shards.
+    /// Actively sweep expired entries with BOTH an eviction budget AND a strict
+    /// scan budget (`max_scans`) using a rotating shard cursor (P1-14).
     pub fn evict_expired(&self, budget: usize) -> usize {
         if budget == 0 {
             return 0;
         }
         let now = self.now_ms();
+        let max_scans = budget.saturating_mul(4).clamp(64, 4096);
+        let mut scanned = 0usize;
         let mut removed = 0usize;
-        for shard in self.shards.iter() {
-            if removed >= budget {
+        let total_shards = self.shards.len();
+        let start_shard = self.sweep_cursor.0.fetch_add(1, Ordering::Relaxed) & self.shard_mask;
+
+        for offset in 0..total_shards {
+            if removed >= budget || scanned >= max_scans {
                 break;
             }
-            let mut guard = shard.0.lock.write().unwrap_or_else(|e| e.into_inner());
-            let expired_keys: Vec<Arc<[u8]>> = guard
-                .entries
-                .iter()
-                .filter(|(_, e)| e.is_expired(now))
-                .take(budget - removed)
-                .map(|(k, _)| Arc::clone(k))
-                .collect();
-            for k in expired_keys {
-                if let Some(freed) = guard.remove_key_entry(&k) {
-                    self.used_bytes.0.fetch_sub(freed, Ordering::Relaxed);
-                    self.entry_count.0.fetch_sub(1, Ordering::Relaxed);
-                    self.expirations.0.fetch_add(1, Ordering::Relaxed);
-                    removed += 1;
+            let s = (start_shard + offset) & self.shard_mask;
+            let mut dropped_off_lock = Vec::new();
+            {
+                let mut guard = self.shards[s]
+                    .0
+                    .lock
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                let remaining_scans = max_scans.saturating_sub(scanned);
+                let mut expired_keys = Vec::new();
+                for (k, e) in guard.entries.iter().take(remaining_scans) {
+                    scanned += 1;
+                    if e.is_expired(now) {
+                        expired_keys.push(Arc::clone(k));
+                        if removed + expired_keys.len() >= budget {
+                            break;
+                        }
+                    }
+                }
+                for k in expired_keys {
+                    if let Some((freed, val)) = guard.remove_key_entry(&k) {
+                        self.used_bytes.0.fetch_sub(freed, Ordering::Release);
+                        self.entry_count.0.fetch_sub(1, Ordering::Release);
+                        self.expirations.0.fetch_add(1, Ordering::Relaxed);
+                        dropped_off_lock.push(val);
+                        removed += 1;
+                    }
                 }
             }
+            drop(dropped_off_lock);
         }
         removed
     }
 
+    /// Per-shard clear that subtracts ONLY what each shard actually removed and
+    /// drops drained memory outside the shard lock (P0-04 & P1-15).
     pub fn clear(&self) -> usize {
         let mut total = 0usize;
         for shard in self.shards.iter() {
-            let mut guard = shard.0.lock.write().unwrap_or_else(|e| e.into_inner());
-            total += guard.entries.len();
-            guard.entries.clear();
-            guard.keys.clear();
+            let (drained_entries, drained_keys) = {
+                let mut guard = shard.0.lock.write().unwrap_or_else(|e| e.into_inner());
+                if guard.entries.is_empty() {
+                    continue;
+                }
+                let count = guard.entries.len();
+                let bytes: usize = guard
+                    .entries
+                    .iter()
+                    .map(|(k, e)| k.len().saturating_add(e.value.len()))
+                    .sum();
+                let entries = std::mem::replace(
+                    &mut guard.entries,
+                    HashMap::with_hasher(FastBuildHasher::new()),
+                );
+                let keys = std::mem::take(&mut guard.keys);
+                self.used_bytes.0.fetch_sub(bytes, Ordering::Release);
+                self.entry_count.0.fetch_sub(count, Ordering::Release);
+                total += count;
+                (entries, keys)
+            };
+            drop(drained_keys);
+            drop(drained_entries);
         }
-        self.used_bytes.0.store(0, Ordering::Relaxed);
-        self.entry_count.0.store(0, Ordering::Relaxed);
         total
     }
 }
@@ -582,16 +724,52 @@ mod tests {
             c.put(&[b'k', i], b"val").unwrap();
         }
         assert_eq!(c.len(), 4);
-        // Sleep 5ms and touch k3 so it is fresher
         thread::sleep(Duration::from_millis(5));
         assert!(c.touch(b"k\x03"));
-        // Insert 6 more entries; total entries must never exceed max_entries (4)
         for i in 4..10u8 {
             c.put(&[b'k', i], b"val").unwrap();
             assert!(c.len() <= 4);
         }
         assert!(c.stats().evictions >= 6);
-        assert_eq!(c.clear(), c.len().max(4));
+        let cleared = c.clear();
+        assert_eq!(cleared, 4);
+        assert_eq!(c.len(), 0);
+        assert_eq!(c.used_bytes(), 0);
+    }
+
+    #[test]
+    fn concurrent_writers_eviction_and_clear_never_exceed_bounds_or_underflow() {
+        let max_entries = 64usize;
+        let max_bytes = 2048usize;
+        let c = Arc::new(CacheTable::new(8, max_entries, max_bytes));
+        let mut threads = Vec::new();
+        for tid in 0..4usize {
+            let tbl = Arc::clone(&c);
+            threads.push(thread::spawn(move || {
+                for i in 0..1000usize {
+                    let key = format!("k:{}:{}", tid, i % 128);
+                    let val = format!("v:{tid}:{i:04}");
+                    let _ = tbl.put_ex(key.as_bytes(), val.as_bytes(), 500);
+                    assert!(tbl.len() <= max_entries, "len exceeded: {}", tbl.len());
+                    assert!(
+                        tbl.used_bytes() <= max_bytes,
+                        "used_bytes exceeded: {}",
+                        tbl.used_bytes()
+                    );
+                    if i % 250 == 0 {
+                        let _ = tbl.clear();
+                    }
+                    let _ = tbl.get(key.as_bytes());
+                }
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert!(c.len() <= max_entries);
+        assert!(c.used_bytes() <= max_bytes);
+        let _ = c.clear();
+        assert_eq!(c.len(), 0);
         assert_eq!(c.used_bytes(), 0);
     }
 }

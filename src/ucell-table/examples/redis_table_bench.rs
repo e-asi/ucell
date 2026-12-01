@@ -115,4 +115,21 @@ fn main() {
         (n as f64 / dt_zscore.as_secs_f64()) / 1e6,
         dt_zscore
     );
+
+    let t6 = Instant::now();
+    let mut rank_sum = 0usize;
+    for k in &keys {
+        if let Some(r) = zset.zrevrank(k) {
+            rank_sum = rank_sum.wrapping_add(r);
+        }
+    }
+    let dt_zrank = t6.elapsed();
+    assert!(rank_sum > 0);
+    println!(
+        "zset::zrevrank(1T, {} ops, N={}): {:.2}M ops/s ({:.2?})",
+        n,
+        n,
+        (n as f64 / dt_zrank.as_secs_f64()) / 1e6,
+        dt_zrank
+    );
 }

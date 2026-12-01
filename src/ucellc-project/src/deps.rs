@@ -78,15 +78,18 @@ pub fn fetch_deps(cfg: &ProjectConfig, update: bool) -> Result<DepsReport, Strin
                 }
                 if target.is_dir() {
                     if update {
-                        run_git(&target, &["fetch", "--all", "--tags"])?;
-                        checkout_ref(&target, &git_ref)?;
+                        sync_origin_url(&target, &url)?;
+                        run_git(&target, &["fetch", "--all", "--tags", "--prune"])?;
+                        checkout_remote_ref(&target, &git_ref)?;
                         updated += 1;
                     } else {
                         if let Some((_, locked_rev)) = pinned {
+                            verify_clean_worktree(&target, &name)?;
                             let cur = git_head_rev(&target)?;
                             if &cur != locked_rev
                                 && run_git(&target, &["checkout", "--detach", locked_rev, "--"]).is_err()
                             {
+                                sync_origin_url(&target, &url)?;
                                 run_git(&target, &["fetch", "--all", "--tags"])?;
                                 run_git(&target, &["checkout", "--detach", locked_rev, "--"])?;
                             }
@@ -171,12 +174,52 @@ fn clone_git(url: &str, target: &Path, git_ref: &GitRef) -> Result<(), String> {
     Ok(())
 }
 
-fn checkout_ref(target: &Path, git_ref: &GitRef) -> Result<(), String> {
+fn sync_origin_url(target: &Path, expected_url: &str) -> Result<(), String> {
+    let out = Command::new("git")
+        .current_dir(target)
+        .args(["remote", "get-url", "origin"])
+        .output()
+        .map_err(|e| format!("failed to inspect git remote: {e}"))?;
+    if out.status.success() {
+        let current = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if current != expected_url {
+            run_git(target, &["remote", "set-url", "origin", expected_url])?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_clean_worktree(target: &Path, name: &str) -> Result<(), String> {
+    let out = Command::new("git")
+        .current_dir(target)
+        .args(["status", "--porcelain"])
+        .output()
+        .map_err(|e| format!("failed to verify worktree for `{name}`: {e}"))?;
+    if out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
+        return Err(format!(
+            "locked dependency `{name}` has local uncommitted modifications; clean it or re-fetch"
+        ));
+    }
+    Ok(())
+}
+
+fn checkout_remote_ref(target: &Path, git_ref: &GitRef) -> Result<(), String> {
     match git_ref {
-        GitRef::Default => Ok(()),
-        GitRef::Branch(b) => run_git(target, &["checkout", "--quiet", b]),
-        GitRef::Tag(t) => run_git(target, &["checkout", "--quiet", t]),
-        GitRef::Rev(r) => run_git(target, &["checkout", "--quiet", r]),
+        GitRef::Default => {
+            if run_git(target, &["checkout", "--quiet", "--detach", "origin/HEAD"]).is_err() {
+                let _ = run_git(target, &["pull", "--ff-only", "--quiet"]);
+            }
+            Ok(())
+        }
+        GitRef::Branch(b) => {
+            let remote_ref = format!("origin/{b}");
+            if run_git(target, &["checkout", "--quiet", "--detach", &remote_ref]).is_err() {
+                run_git(target, &["checkout", "--quiet", b])?;
+            }
+            Ok(())
+        }
+        GitRef::Tag(t) => run_git(target, &["checkout", "--quiet", "--detach", t]),
+        GitRef::Rev(r) => run_git(target, &["checkout", "--quiet", "--detach", r]),
     }
 }
 

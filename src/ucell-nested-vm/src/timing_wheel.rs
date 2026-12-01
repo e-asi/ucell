@@ -192,7 +192,7 @@ impl<T> TimingWheel<T> {
             return None;
         }
         if !self.ready.is_empty() {
-            return Some(self.min_instant_in_bucket(self.ready, true));
+            return Some(self.min_instant_in_bucket(self.ready));
         }
         // Check L0..L3 in order from current_tick using single-instruction bitmap rotation.
         // For L0, `cur_slot` holds ticks at `current_tick`, so scan from `cur_slot`.
@@ -213,17 +213,14 @@ impl<T> TimingWheel<T> {
             let rotated = bitmap.rotate_right(start_slot as u32);
             let offset = rotated.trailing_zeros() as usize;
             let slot = (start_slot + offset) & (SLOTS - 1);
-            let candidate = self.min_instant_in_bucket(self.levels[level][slot], level > 0);
+            let candidate = self.min_instant_in_bucket(self.levels[level][slot]);
             best = Some(match best {
                 Some(prev) => prev.min(candidate),
                 None => candidate,
             });
-            if level == 0 {
-                return best;
-            }
         }
         if !self.overflow.is_empty() {
-            let candidate = self.min_instant_in_bucket(self.overflow, true);
+            let candidate = self.min_instant_in_bucket(self.overflow);
             best = Some(match best {
                 Some(prev) => prev.min(candidate),
                 None => candidate,
@@ -249,7 +246,13 @@ impl<T> TimingWheel<T> {
         }
 
         // 2. Advance wheel up to `target_tick`, cascading higher levels as needed.
+        let mut loop_steps = 0usize;
+        const MAX_LOOP_STEPS_WITH_OUTPUT: usize = 512;
         loop {
+            loop_steps += 1;
+            if loop_steps > MAX_LOOP_STEPS_WITH_OUTPUT && out.len() > start_out {
+                break;
+            }
             if !self.ready.is_empty() {
                 self.drain_ready(now, limit - (out.len() - start_out), out);
                 if out.len() - start_out >= limit {
@@ -268,38 +271,33 @@ impl<T> TimingWheel<T> {
             }
 
             // Fast-forward `current_tick` directly to the earliest occupied slot
-            // across L0..L3 (via O(1) bitmap scans) or `target_tick`.
+            // across ALL levels (full rotated L0 bitmap so wrapped slots are never
+            // skipped, plus L1..L3 cascade boundaries) or `target_tick`.
             let mut next_tick = target_tick;
-            let mut found_in_l0 = false;
-            if self.bitmaps[0] != 0 && slot + 1 < SLOTS {
-                let remaining_mask = self.bitmaps[0] >> (slot + 1);
-                if remaining_mask != 0 {
-                    let delta = (remaining_mask.trailing_zeros() as u64) + 1;
-                    let candidate = self.current_tick.saturating_add(delta);
-                    if candidate < next_tick {
-                        next_tick = candidate;
-                    }
-                    found_in_l0 = true;
+            if self.bitmaps[0] != 0 {
+                let first_slot = (slot + 1) & (SLOTS - 1);
+                let offset = self.bitmaps[0].rotate_right(first_slot as u32).trailing_zeros() as u64;
+                let candidate = self.current_tick.saturating_add(offset + 1);
+                if candidate < next_tick {
+                    next_tick = candidate;
                 }
             }
-            if !found_in_l0 {
-                for level in 1..LEVELS {
-                    let bitmap = self.bitmaps[level];
-                    if bitmap == 0 {
-                        continue;
-                    }
-                    let shift = SLOT_SHIFT * level as u32;
-                    let cur_slot = Self::slot_for(self.current_tick, level);
-                    let first_slot = (cur_slot + 1) & (SLOTS - 1);
-                    let offset = bitmap.rotate_right(first_slot as u32).trailing_zeros() as u64;
-                    let candidate = (self.current_tick >> shift)
-                        .saturating_add(1)
-                        .saturating_add(offset)
-                        .checked_shl(shift)
-                        .unwrap_or(u64::MAX);
-                    if candidate < next_tick {
-                        next_tick = candidate;
-                    }
+            for level in 1..LEVELS {
+                let bitmap = self.bitmaps[level];
+                if bitmap == 0 {
+                    continue;
+                }
+                let shift = SLOT_SHIFT * level as u32;
+                let cur_slot = Self::slot_for(self.current_tick, level);
+                let first_slot = (cur_slot + 1) & (SLOTS - 1);
+                let offset = bitmap.rotate_right(first_slot as u32).trailing_zeros() as u64;
+                let candidate = (self.current_tick >> shift)
+                    .saturating_add(1)
+                    .saturating_add(offset)
+                    .checked_shl(shift)
+                    .unwrap_or(u64::MAX);
+                if candidate < next_tick {
+                    next_tick = candidate;
                 }
             }
 
@@ -509,18 +507,16 @@ impl<T> TimingWheel<T> {
         self.free_head = idx;
     }
 
-    fn min_instant_in_bucket(&self, bucket: Bucket, exact: bool) -> Instant {
+    fn min_instant_in_bucket(&self, bucket: Bucket) -> Instant {
         let mut cur = bucket.head;
         let mut best = self.nodes[cur as usize].at;
         cur = self.nodes[cur as usize].next;
-        let mut checked = 1usize;
-        while cur != NONE && (exact || checked < 16) {
+        while cur != NONE {
             let at = self.nodes[cur as usize].at;
             if at < best {
                 best = at;
             }
             cur = self.nodes[cur as usize].next;
-            checked += 1;
         }
         best
     }
@@ -674,5 +670,134 @@ mod tests {
         assert_eq!(fired, 1);
         assert_eq!(out, vec![2]);
         assert_eq!(wheel.remove(h2), None);
+    }
+
+    #[test]
+    fn wrapped_l0_slot_and_earlier_l1_next_due_never_skipped() {
+        let origin = Instant::now();
+        let mut wheel = TimingWheel::with_origin(origin);
+        let mut out = Vec::new();
+
+        // Advance to tick 60
+        wheel.expire_due(origin + Duration::from_millis(60), 64, &mut out);
+        assert!(out.is_empty());
+
+        // Insert due at tick 70 (L0 wrapped slot 6, since 70 & 63 == 6)
+        wheel.insert(origin + Duration::from_millis(70), 70u64);
+        // Jump straight to tick 80 — must NOT skip wrapped L0 slot 6!
+        let fired = wheel.expire_due(origin + Duration::from_millis(80), 64, &mut out);
+        assert_eq!(fired, 1);
+        assert_eq!(out, vec![70u64]);
+
+        // P1-01 case 1: L1 has earlier timer than L0
+        let mut wheel2 = TimingWheel::with_origin(origin);
+        wheel2.insert(origin + Duration::from_millis(64), 64u64); // goes to L1 slot 1
+        out.clear();
+        wheel2.expire_due(origin + Duration::from_millis(60), 64, &mut out);
+        wheel2.insert(origin + Duration::from_millis(100), 100u64); // goes to L0 slot 36
+        assert_eq!(wheel2.next_due(), Some(origin + Duration::from_millis(64)));
+
+        // P1-01 case 2: >16 timers in same L0 slot, 20th is earliest sub-ms
+        let mut wheel3 = TimingWheel::with_origin(origin);
+        for i in 1..=20u64 {
+            let offset_us = 500 - i * 10; // decreasing sub-ms offset, 20th is earliest
+            wheel3.insert(origin + Duration::from_micros(offset_us), i);
+        }
+        assert_eq!(wheel3.next_due(), Some(origin + Duration::from_micros(300)));
+    }
+
+    #[test]
+    fn randomized_differential_against_binary_heap() {
+        use std::cmp::Reverse;
+        use std::collections::{BinaryHeap, HashSet};
+
+        let origin = Instant::now();
+        let mut wheel = TimingWheel::with_origin(origin);
+        let mut heap: BinaryHeap<Reverse<(Instant, u64)>> = BinaryHeap::new();
+        let mut live: HashSet<u64> = HashSet::new();
+        let mut handles: Vec<(u64, TimerHandle)> = Vec::new();
+
+        let mut rng = 0x5eed_cafe_1234_5678u64;
+        let mut next_rand = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut now_us: u64 = 0;
+        let mut next_id: u64 = 1;
+        let mut wheel_out = Vec::new();
+
+        for _step in 0..3000 {
+            let action = next_rand() % 10;
+            if action < 5 {
+                // Insert with varied delays covering sub-ms, L0 wrap, L1, L2
+                let delay_us = match next_rand() % 4 {
+                    0 => next_rand() % 100_000,      // 0..100ms (L0 & wrap)
+                    1 => next_rand() % 5_000_000,    // 0..5s (L1)
+                    2 => next_rand() % 300_000_000,  // 0..300s (L2)
+                    _ => next_rand() % 2_000,        // 0..2ms (sub-ms collisions)
+                };
+                let at = origin + Duration::from_micros(now_us.saturating_add(delay_us));
+                let id = next_id;
+                next_id += 1;
+                let h = wheel.insert(at, id);
+                heap.push(Reverse((at, id)));
+                live.insert(id);
+                handles.push((id, h));
+            } else if action < 7 && !handles.is_empty() {
+                // Cancel a random handle
+                let idx = (next_rand() as usize) % handles.len();
+                let (id, h) = handles.swap_remove(idx);
+                let removed = wheel.remove(h);
+                if live.remove(&id) {
+                    assert_eq!(removed, Some(id));
+                } else {
+                    assert_eq!(removed, None);
+                }
+            } else {
+                // Advance time by a random jump (0..250ms) and compare expired sets
+                now_us = now_us.saturating_add(next_rand() % 250_000);
+                let now = origin + Duration::from_micros(now_us);
+                wheel_out.clear();
+                loop {
+                    let n = wheel.expire_due(now, 64, &mut wheel_out);
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let mut expected = Vec::new();
+                while let Some(&Reverse((at, id))) = heap.peek() {
+                    if !live.contains(&id) {
+                        heap.pop();
+                        continue;
+                    }
+                    if at <= now {
+                        heap.pop();
+                        live.remove(&id);
+                        expected.push(id);
+                    } else {
+                        break;
+                    }
+                }
+                wheel_out.sort_unstable();
+                expected.sort_unstable();
+                assert_eq!(wheel_out, expected, "mismatch at now_us={now_us}");
+            }
+
+            // Verify `next_due()` matches heap minimum at every single step
+            let expected_next = loop {
+                match heap.peek() {
+                    Some(&Reverse((_, id))) if !live.contains(&id) => {
+                        heap.pop();
+                    }
+                    Some(&Reverse((at, _))) => break Some(at),
+                    None => break None,
+                }
+            };
+            assert_eq!(wheel.next_due(), expected_next);
+            assert_eq!(wheel.len(), live.len());
+        }
     }
 }

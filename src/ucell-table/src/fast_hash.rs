@@ -95,7 +95,9 @@ impl Hasher for FastHasher {
                     rest = &rest[16..];
                 }
                 self.state = acc;
-                (read_u64(rest), read_u64(&bytes[len - 8..]))
+                // `len > 16` guarantees `&bytes[len - 16..]` has 16 bytes,
+                // covering all remaining 1..=16 bytes without ever indexing out of bounds.
+                (read_u64(&bytes[len - 16..]), read_u64(&bytes[len - 8..]))
             }
         } else if len >= 4 {
             (read_u32(bytes), read_u32(&bytes[len - 4..]))
@@ -151,6 +153,24 @@ mod tests {
         assert_ne!(h_empty, h_zero1);
         assert_ne!(h_zero1, h_zero2);
         assert_ne!(h_a, h_b);
+    }
+
+    #[test]
+    fn hashes_all_lengths_0_to_4096_without_panic_and_distinguishes_tail_bytes() {
+        let h = FastBuildHasher::new();
+        for len in 0..=4096usize {
+            let mut buf = vec![0x5au8; len];
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(31).wrapping_add(7)) & 0xff) as u8;
+            }
+            let h1 = h.hash_one(&buf[..]);
+            if len > 0 {
+                // Flip the very last byte and verify hash changes
+                buf[len - 1] ^= 0x01;
+                let h2 = h.hash_one(&buf[..]);
+                assert_ne!(h1, h2, "tail byte flip did not change hash for len={len}");
+            }
+        }
     }
 
     #[test]

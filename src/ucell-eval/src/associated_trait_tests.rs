@@ -158,8 +158,8 @@ fn main()->Result<u64,String>{node:Heap<Packet<Number>>=heap_new(Packet{source:N
  return Ok(heap_unbox(node)?.item);}
 "#;
     assert_eq!(run(source), V::Ok(Box::new(V::U64(9))));
-    let hidden = r#"trait Source{type Item;}struct Number{value:u64}impl Source for Number{type Item=Shared<u64>;}struct Packet<T:Source>{source:T,item:T::Item}
-fn main()->Result<Heap<Packet<Number>>,String>{return heap_new(Packet{source:Number{value:1},item:shared_new(9)?});}"#;
+    let hidden = r#"actor Worker{on Ping()->u64{return 1;}}trait Source{type Item;}struct Number{value:u64}impl Source for Number{type Item=ActorRef<Worker>;}struct Packet<T:Source>{source:T,item:T::Item}
+fn main()->Result<Heap<Packet<Number>>,String>{return heap_new(Packet{source:Number{value:1},item:spawn(Worker)});}"#;
     let error = evaluate(hidden, Mode::Program, Options::default())
         .err()
         .expect("hidden capability accepted");

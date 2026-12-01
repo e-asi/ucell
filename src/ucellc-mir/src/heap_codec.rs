@@ -1219,7 +1219,6 @@ mod rc_safety_tests {
 
     #[test]
     fn sharded_cell_table_handles_concurrent_alloc_retain_drop() {
-        let before = owned_stats().live;
         let threads: Vec<_> = (0..4)
             .map(|tid| {
                 std::thread::spawn(move || {
@@ -1232,6 +1231,9 @@ mod rc_safety_tests {
                         assert_eq!(val, V::U64(i));
                         drop(h1);
                         drop(h2);
+                        // Deterministically assert this handle's cell was reclaimed,
+                        // avoiding flakiness from unrelated parallel tests on global `live`.
+                        assert!(!owned_retain_raw(raw), "cell {raw} leaked after last drop");
                     }
                 })
             })
@@ -1239,6 +1241,5 @@ mod rc_safety_tests {
         for t in threads {
             t.join().expect("thread join");
         }
-        assert_eq!(owned_stats().live, before);
     }
 }

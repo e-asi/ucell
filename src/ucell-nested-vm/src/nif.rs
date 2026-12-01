@@ -153,6 +153,11 @@ fn lookup_loaded(release_id: Option<[u8; 32]>, module: &str) -> Option<Arc<Loade
         if let Some(found) = guard.get(&(rid, module.to_owned())) {
             return Some(Arc::clone(found));
         }
+        // Strict version isolation (P1-05): if this release_id has ANY scoped NIF
+        // registered, never silently fall back to the legacy global registry.
+        if guard.keys().any(|(k_rid, _)| *k_rid == rid) {
+            return None;
+        }
     }
     let guard = registry().read().unwrap_or_else(|p| p.into_inner());
     guard.get(module).cloned()

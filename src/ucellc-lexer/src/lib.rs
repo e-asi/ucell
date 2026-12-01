@@ -218,7 +218,8 @@ pub fn tokenize(input:&str)->Result<Vec<Token>,Vec<LexError>>{
    }else{Kind::String(value)}
   }else{
    let mut symbol=None;
-   for op in ["=:=","=/=","..=","->","<-",":=","<<",">>","=>","==","!=","<=",">=","||","|>","+=","-=","*=","/=","%=","::","..","??","?=","?."]{
+   for op in ["=:=","=/=","..=","->","<-",":=","<<",">>","=>","==","!=","<=",">=","||","|>","+=","-=","*=","/=","%=","::","..","??","?="]{
+    if op=="?="&&input[start..].starts_with("?=="){continue;}
     if input[start..].starts_with(op){symbol=Some(op);pos+=op.len();break;}
    }
    if symbol.is_none(){

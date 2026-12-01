@@ -52,7 +52,7 @@ impl Parser<'_> {
         };
         match &next.kind {
             Kind::Eof => false,
-            Kind::Symbol(sym) => matches!(*sym, "(" | "[" | "{" | "<<" | "#"),
+            Kind::Symbol(sym) => matches!(*sym, "[" | "{" | "<<" | "#"),
             Kind::Keyword(kw) => !matches!(*kw, "end" | "else" | "of" | "after" | "when"),
             Kind::Ident(id) => !matches!(
                 id.as_str(),

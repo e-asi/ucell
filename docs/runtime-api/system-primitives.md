@@ -441,3 +441,127 @@ cargo test --locked -p ucell-nested-vm --lib tcp_wait_resumes_into_a_cranelift_c
 | `std::binary::read_f64(data: Binary, offset: u64, bits: u64, little: bool) -> f64` | 从指定偏移按 32/64 位大端或小端 IEEE-754 读取浮点数。 |
 | `std::binary::encode_utf8_char(codepoint: u64) -> Binary` | 将 Unicode 码点编码为 1–4 字节 UTF-8 字节串。 |
 | `std::binary::read_utf8_char(data: Binary, offset: u64) -> Option<{u64, u64}>` | 从指定偏移解码单个 UTF-8 码点，返回 `Some({codepoint, byte_len})`。 |
+
+## ETS 与 Redis 共享表扩展原语
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::table::len(table: u64) -> Result<u64, String>` | `table` 共享表原语 `len`。 |
+| `std::table::used_bytes(table: u64) -> Result<u64, String>` | `table` 共享表原语 `used_bytes`。 |
+| `std::table::clear(table: u64) -> Result<u64, String>` | `table` 共享表原语 `clear`。 |
+| `std::table::set_access(table: u64, mode: String) -> Result<bool, String>` | `table` 共享表原语 `set_access`。 |
+| `std::table::register_name(table: u64, name: String) -> Result<bool, String>` | `table` 共享表原语 `register_name`。 |
+| `std::table::whereis(name: String) -> Result<Option<u64>, String>` | `table` 共享表原语 `whereis`。 |
+| `std::table::self_id() -> Result<u64, String>` | `table` 共享表原语 `self_id`。 |
+| `std::table::memory_stats() -> Result<{u64, u64, u64, u64}, String>` | `table` 共享表原语 `memory_stats`。 |
+| `std::table::owner_id(table: u64) -> Result<u64, String>` | `table` 共享表原语 `owner_id`。 |
+| `std::table::set_heir(table: u64, heir: u64) -> Result<bool, String>` | `table` 共享表原语 `set_heir`。 |
+| `std::table::give_away(table: u64, new_owner: u64) -> Result<bool, String>` | `table` 共享表原语 `give_away`。 |
+| `std::table::scan(table: u64, cursor: u64, limit: u64) -> Result<{u64, Vec<{Binary, Binary}>}, String>` | `table` 共享表原语 `scan`。 |
+| `std::ordered_set_table::new(max_entries: u64, max_bytes: u64) -> Result<u64, String>` | `ordered_set_table` 共享表原语 `new`。 |
+| `std::ordered_set_table::close(table: u64) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `close`。 |
+| `std::ordered_set_table::len(table: u64) -> Result<u64, String>` | `ordered_set_table` 共享表原语 `len`。 |
+| `std::ordered_set_table::used_bytes(table: u64) -> Result<u64, String>` | `ordered_set_table` 共享表原语 `used_bytes`。 |
+| `std::ordered_set_table::clear(table: u64) -> Result<u64, String>` | `ordered_set_table` 共享表原语 `clear`。 |
+| `std::ordered_set_table::set_access(table: u64, mode: String) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `set_access`。 |
+| `std::ordered_set_table::register_name(table: u64, name: String) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `register_name`。 |
+| `std::ordered_set_table::whereis(name: String) -> Result<Option<u64>, String>` | `ordered_set_table` 共享表原语 `whereis`。 |
+| `std::ordered_set_table::self_id() -> Result<u64, String>` | `ordered_set_table` 共享表原语 `self_id`。 |
+| `std::ordered_set_table::owner_id(table: u64) -> Result<u64, String>` | `ordered_set_table` 共享表原语 `owner_id`。 |
+| `std::ordered_set_table::set_heir(table: u64, heir: u64) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `set_heir`。 |
+| `std::ordered_set_table::give_away(table: u64, new_owner: u64) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `give_away`。 |
+| `std::ordered_set_table::get(table: u64, key: Binary) -> Result<Option<Binary>, String>` | `ordered_set_table` 共享表原语 `get`。 |
+| `std::ordered_set_table::get_versioned(table: u64, key: Binary) -> Result<Option<{u64, Binary}>, String>` | `ordered_set_table` 共享表原语 `get_versioned`。 |
+| `std::ordered_set_table::put(table: u64, key: Binary, value: Binary) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `put`。 |
+| `std::ordered_set_table::put_if_absent(table: u64, key: Binary, value: Binary) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `put_if_absent`。 |
+| `std::ordered_set_table::compare_exchange(table: u64, key: Binary, version: u64, value: Binary) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `compare_exchange`。 |
+| `std::ordered_set_table::remove(table: u64, key: Binary) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `remove`。 |
+| `std::ordered_set_table::remove_if_version(table: u64, key: Binary, version: u64) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `remove_if_version`。 |
+| `std::ordered_set_table::init_counter(table: u64, key: Binary, initial: i64) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `init_counter`。 |
+| `std::ordered_set_table::get_counter(table: u64, key: Binary) -> Result<Option<i64>, String>` | `ordered_set_table` 共享表原语 `get_counter`。 |
+| `std::ordered_set_table::update_counter(table: u64, key: Binary, delta: i64) -> Result<i64, String>` | `ordered_set_table` 共享表原语 `update_counter`。 |
+| `std::ordered_set_table::first(table: u64) -> Result<Option<{Binary, Binary}>, String>` | `ordered_set_table` 共享表原语 `first`。 |
+| `std::ordered_set_table::last(table: u64) -> Result<Option<{Binary, Binary}>, String>` | `ordered_set_table` 共享表原语 `last`。 |
+| `std::ordered_set_table::next(table: u64, key: Binary) -> Result<Option<{Binary, Binary}>, String>` | `ordered_set_table` 共享表原语 `next`。 |
+| `std::ordered_set_table::prev(table: u64, key: Binary) -> Result<Option<{Binary, Binary}>, String>` | `ordered_set_table` 共享表原语 `prev`。 |
+| `std::ordered_set_table::range(table: u64, start: Binary, end: Binary, limit: u64) -> Result<Vec<{Binary, Binary}>, String>` | `ordered_set_table` 共享表原语 `range`。 |
+| `std::ordered_set_table::prefix(table: u64, prefix: Binary, limit: u64) -> Result<Vec<{Binary, Binary}>, String>` | `ordered_set_table` 共享表原语 `prefix`。 |
+| `std::ordered_set_table::remove_range(table: u64, start: Binary, end: Binary) -> Result<u64, String>` | `ordered_set_table` 共享表原语 `remove_range`。 |
+| `std::bag_table::new(max_entries: u64, max_bytes: u64) -> Result<u64, String>` | `bag_table` 共享表原语 `new`。 |
+| `std::bag_table::close(table: u64) -> Result<bool, String>` | `bag_table` 共享表原语 `close`。 |
+| `std::bag_table::len(table: u64) -> Result<u64, String>` | `bag_table` 共享表原语 `len`。 |
+| `std::bag_table::used_bytes(table: u64) -> Result<u64, String>` | `bag_table` 共享表原语 `used_bytes`。 |
+| `std::bag_table::clear(table: u64) -> Result<u64, String>` | `bag_table` 共享表原语 `clear`。 |
+| `std::bag_table::set_access(table: u64, mode: String) -> Result<bool, String>` | `bag_table` 共享表原语 `set_access`。 |
+| `std::bag_table::register_name(table: u64, name: String) -> Result<bool, String>` | `bag_table` 共享表原语 `register_name`。 |
+| `std::bag_table::whereis(name: String) -> Result<Option<u64>, String>` | `bag_table` 共享表原语 `whereis`。 |
+| `std::bag_table::self_id() -> Result<u64, String>` | `bag_table` 共享表原语 `self_id`。 |
+| `std::bag_table::owner_id(table: u64) -> Result<u64, String>` | `bag_table` 共享表原语 `owner_id`。 |
+| `std::bag_table::set_heir(table: u64, heir: u64) -> Result<bool, String>` | `bag_table` 共享表原语 `set_heir`。 |
+| `std::bag_table::give_away(table: u64, new_owner: u64) -> Result<bool, String>` | `bag_table` 共享表原语 `give_away`。 |
+| `std::bag_table::insert(table: u64, key: Binary, value: Binary) -> Result<bool, String>` | `bag_table` 共享表原语 `insert`。 |
+| `std::bag_table::lookup(table: u64, key: Binary) -> Result<Vec<Binary>, String>` | `bag_table` 共享表原语 `lookup`。 |
+| `std::bag_table::contains(table: u64, key: Binary, value: Binary) -> Result<bool, String>` | `bag_table` 共享表原语 `contains`。 |
+| `std::bag_table::count(table: u64, key: Binary) -> Result<u64, String>` | `bag_table` 共享表原语 `count`。 |
+| `std::bag_table::delete_key(table: u64, key: Binary) -> Result<u64, String>` | `bag_table` 共享表原语 `delete_key`。 |
+| `std::bag_table::delete_object(table: u64, key: Binary, value: Binary) -> Result<u64, String>` | `bag_table` 共享表原语 `delete_object`。 |
+| `std::duplicate_bag_table::new(max_entries: u64, max_bytes: u64) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `new`。 |
+| `std::duplicate_bag_table::close(table: u64) -> Result<bool, String>` | `duplicate_bag_table` 共享表原语 `close`。 |
+| `std::duplicate_bag_table::len(table: u64) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `len`。 |
+| `std::duplicate_bag_table::used_bytes(table: u64) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `used_bytes`。 |
+| `std::duplicate_bag_table::clear(table: u64) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `clear`。 |
+| `std::duplicate_bag_table::set_access(table: u64, mode: String) -> Result<bool, String>` | `duplicate_bag_table` 共享表原语 `set_access`。 |
+| `std::duplicate_bag_table::register_name(table: u64, name: String) -> Result<bool, String>` | `duplicate_bag_table` 共享表原语 `register_name`。 |
+| `std::duplicate_bag_table::whereis(name: String) -> Result<Option<u64>, String>` | `duplicate_bag_table` 共享表原语 `whereis`。 |
+| `std::duplicate_bag_table::self_id() -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `self_id`。 |
+| `std::duplicate_bag_table::owner_id(table: u64) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `owner_id`。 |
+| `std::duplicate_bag_table::set_heir(table: u64, heir: u64) -> Result<bool, String>` | `duplicate_bag_table` 共享表原语 `set_heir`。 |
+| `std::duplicate_bag_table::give_away(table: u64, new_owner: u64) -> Result<bool, String>` | `duplicate_bag_table` 共享表原语 `give_away`。 |
+| `std::duplicate_bag_table::insert(table: u64, key: Binary, value: Binary) -> Result<bool, String>` | `duplicate_bag_table` 共享表原语 `insert`。 |
+| `std::duplicate_bag_table::lookup(table: u64, key: Binary) -> Result<Vec<Binary>, String>` | `duplicate_bag_table` 共享表原语 `lookup`。 |
+| `std::duplicate_bag_table::contains(table: u64, key: Binary, value: Binary) -> Result<bool, String>` | `duplicate_bag_table` 共享表原语 `contains`。 |
+| `std::duplicate_bag_table::count(table: u64, key: Binary) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `count`。 |
+| `std::duplicate_bag_table::delete_key(table: u64, key: Binary) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `delete_key`。 |
+| `std::duplicate_bag_table::delete_object(table: u64, key: Binary, value: Binary) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `delete_object`。 |
+| `std::zset_table::new(max_entries: u64, max_bytes: u64) -> Result<u64, String>` | `zset_table` 共享表原语 `new`。 |
+| `std::zset_table::close(table: u64) -> Result<bool, String>` | `zset_table` 共享表原语 `close`。 |
+| `std::zset_table::len(table: u64) -> Result<u64, String>` | `zset_table` 共享表原语 `len`。 |
+| `std::zset_table::used_bytes(table: u64) -> Result<u64, String>` | `zset_table` 共享表原语 `used_bytes`。 |
+| `std::zset_table::clear(table: u64) -> Result<u64, String>` | `zset_table` 共享表原语 `clear`。 |
+| `std::zset_table::set_access(table: u64, mode: String) -> Result<bool, String>` | `zset_table` 共享表原语 `set_access`。 |
+| `std::zset_table::register_name(table: u64, name: String) -> Result<bool, String>` | `zset_table` 共享表原语 `register_name`。 |
+| `std::zset_table::whereis(name: String) -> Result<Option<u64>, String>` | `zset_table` 共享表原语 `whereis`。 |
+| `std::zset_table::self_id() -> Result<u64, String>` | `zset_table` 共享表原语 `self_id`。 |
+| `std::zset_table::owner_id(table: u64) -> Result<u64, String>` | `zset_table` 共享表原语 `owner_id`。 |
+| `std::zset_table::set_heir(table: u64, heir: u64) -> Result<bool, String>` | `zset_table` 共享表原语 `set_heir`。 |
+| `std::zset_table::give_away(table: u64, new_owner: u64) -> Result<bool, String>` | `zset_table` 共享表原语 `give_away`。 |
+| `std::zset_table::zadd(table: u64, member: Binary, score: f64) -> Result<bool, String>` | `zset_table` 共享表原语 `zadd`。 |
+| `std::zset_table::zincrby(table: u64, member: Binary, delta: f64) -> Result<f64, String>` | `zset_table` 共享表原语 `zincrby`。 |
+| `std::zset_table::zscore(table: u64, member: Binary) -> Result<Option<f64>, String>` | `zset_table` 共享表原语 `zscore`。 |
+| `std::zset_table::zrem(table: u64, member: Binary) -> Result<bool, String>` | `zset_table` 共享表原语 `zrem`。 |
+| `std::zset_table::zrank(table: u64, member: Binary) -> Result<Option<u64>, String>` | `zset_table` 共享表原语 `zrank`。 |
+| `std::zset_table::zrevrank(table: u64, member: Binary) -> Result<Option<u64>, String>` | `zset_table` 共享表原语 `zrevrank`。 |
+| `std::zset_table::zrange(table: u64, start: u64, stop: u64) -> Result<Vec<{Binary, f64}>, String>` | `zset_table` 共享表原语 `zrange`。 |
+| `std::zset_table::zrevrange(table: u64, start: u64, stop: u64) -> Result<Vec<{Binary, f64}>, String>` | `zset_table` 共享表原语 `zrevrange`。 |
+| `std::zset_table::zrange_by_score(table: u64, min_score: f64, max_score: f64, limit: u64) -> Result<Vec<{Binary, f64}>, String>` | `zset_table` 共享表原语 `zrange_by_score`。 |
+| `std::cache_table::new(max_entries: u64, max_bytes: u64) -> Result<u64, String>` | `cache_table` 共享表原语 `new`。 |
+| `std::cache_table::close(table: u64) -> Result<bool, String>` | `cache_table` 共享表原语 `close`。 |
+| `std::cache_table::len(table: u64) -> Result<u64, String>` | `cache_table` 共享表原语 `len`。 |
+| `std::cache_table::used_bytes(table: u64) -> Result<u64, String>` | `cache_table` 共享表原语 `used_bytes`。 |
+| `std::cache_table::clear(table: u64) -> Result<u64, String>` | `cache_table` 共享表原语 `clear`。 |
+| `std::cache_table::set_access(table: u64, mode: String) -> Result<bool, String>` | `cache_table` 共享表原语 `set_access`。 |
+| `std::cache_table::register_name(table: u64, name: String) -> Result<bool, String>` | `cache_table` 共享表原语 `register_name`。 |
+| `std::cache_table::whereis(name: String) -> Result<Option<u64>, String>` | `cache_table` 共享表原语 `whereis`。 |
+| `std::cache_table::self_id() -> Result<u64, String>` | `cache_table` 共享表原语 `self_id`。 |
+| `std::cache_table::owner_id(table: u64) -> Result<u64, String>` | `cache_table` 共享表原语 `owner_id`。 |
+| `std::cache_table::set_heir(table: u64, heir: u64) -> Result<bool, String>` | `cache_table` 共享表原语 `set_heir`。 |
+| `std::cache_table::give_away(table: u64, new_owner: u64) -> Result<bool, String>` | `cache_table` 共享表原语 `give_away`。 |
+| `std::cache_table::put(table: u64, key: Binary, value: Binary) -> Result<bool, String>` | `cache_table` 共享表原语 `put`。 |
+| `std::cache_table::put_ex(table: u64, key: Binary, value: Binary, ttl_ms: u64) -> Result<bool, String>` | `cache_table` 共享表原语 `put_ex`。 |
+| `std::cache_table::get(table: u64, key: Binary) -> Result<Option<Binary>, String>` | `cache_table` 共享表原语 `get`。 |
+| `std::cache_table::ttl(table: u64, key: Binary) -> Result<Option<u64>, String>` | `cache_table` 共享表原语 `ttl`。 |
+| `std::cache_table::persist(table: u64, key: Binary) -> Result<bool, String>` | `cache_table` 共享表原语 `persist`。 |
+| `std::cache_table::touch(table: u64, key: Binary) -> Result<bool, String>` | `cache_table` 共享表原语 `touch`。 |
+| `std::cache_table::remove(table: u64, key: Binary) -> Result<bool, String>` | `cache_table` 共享表原语 `remove`。 |
+| `std::cache_table::evict_expired(table: u64, budget: u64) -> Result<u64, String>` | `cache_table` 共享表原语 `evict_expired`。 |
+| `std::cache_table::stats(table: u64) -> Result<{u64, u64, u64, u64}, String>` | `cache_table` 共享表原语 `stats`。 |
