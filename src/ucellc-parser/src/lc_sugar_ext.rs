@@ -216,7 +216,7 @@ impl Parser<'_> {
 
     fn normalize_defer_tail(body:&mut Vec<Statement>,ret_type:Option<&Type>){
         if ret_type.is_some()
-            && body.iter().any(|s|Self::is_defer_marker(s))
+            && body.iter().any(Self::is_defer_marker)
             && matches!(body.last(),Some(Statement::Expr(_)))
             && body.last().is_some_and(|s|!Self::is_defer_marker(s))
         {

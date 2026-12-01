@@ -703,7 +703,7 @@ impl Parser<'_>{
      let ty=if self.eat(":"){Some(self.ty()?)}else{None};
      (pat,None,ty)
     };
-    let bound=binding.as_ref().or_else(||match &pat{Pattern::Variant{binding,..}=>binding.as_ref(),_=>None});
+    let bound=binding.as_ref().or(match &pat{Pattern::Variant{binding,..}=>binding.as_ref(),_=>None});
     if let Some(bound)=bound.filter(|n|n.as_str()!="_"){
      self.check_binding_name(bound)?;
      if !names.insert(bound.clone()){return self.fail(format!("duplicate clause binding: {bound}"));}
