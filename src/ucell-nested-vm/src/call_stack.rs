@@ -345,7 +345,7 @@ impl Machine{
  pub(crate) fn call_nif(&mut self,module:&str,function:&str,args:&[Reg],dest:Option<Reg>,available:usize)->Result<(),Fault>{
   let values=args.iter().map(|&reg|crate::nif::Argument::from_value(self.read_ref(reg)?));
   let limit=available.saturating_sub(if dest.is_some(){std::mem::size_of::<Value>()}else{0});
-  let result=crate::nif::invoke_bounded(module,function,values,limit)?;
+  let result=crate::nif::invoke_bounded_for_image(Some(self.code.release_id),module,function,values,limit)?;
   match (dest,result){
    (Some(reg),Some(value))=>self.write(reg,value)?,
    (None,None)=>{},

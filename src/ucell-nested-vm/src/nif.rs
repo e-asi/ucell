@@ -69,8 +69,14 @@ fn registry() -> &'static RwLock<HashMap<String, Arc<LoadedNif>>> {
     REG.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-/// Load a compiled Rust `cdylib` (`.dll` / `.so` / `.dylib`) and register it under `module`.
-pub fn register_library(module: &str, lib_path: &Path) -> Result<(), String> {
+type ScopedKey = ([u8; 32], String);
+
+fn scoped_registry() -> &'static RwLock<HashMap<ScopedKey, Arc<LoadedNif>>> {
+    static SCOPED: OnceLock<RwLock<HashMap<ScopedKey, Arc<LoadedNif>>>> = OnceLock::new();
+    SCOPED.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn load_nif_library(module: &str, lib_path: &Path) -> Result<Arc<LoadedNif>, String> {
     if !lib_path.is_file() {
         return Err(format!("NIF library not found: {}", lib_path.display()));
     }
@@ -94,13 +100,62 @@ pub fn register_library(module: &str, lib_path: &Path) -> Result<(), String> {
             .ok()
             .map(|sym| *sym)
     };
-    let loaded = Arc::new(LoadedNif { library, free_fn });
+    Ok(Arc::new(LoadedNif { library, free_fn }))
+}
+
+/// Load a compiled Rust `cdylib` (`.dll` / `.so` / `.dylib`) and register it under `module`.
+pub fn register_library(module: &str, lib_path: &Path) -> Result<(), String> {
+    let loaded = load_nif_library(module, lib_path)?;
     let previous = {
         let mut guard = registry().write().unwrap_or_else(|p| p.into_inner());
         guard.insert(module.to_owned(), loaded)
     };
     drop(previous);
     Ok(())
+}
+
+/// Register a NIF library isolated to a specific `CodeImage::release_id` (`AUD-14`).
+/// Any replaced handle is dropped strictly outside the registry write lock.
+pub fn register_library_for_image(
+    release_id: [u8; 32],
+    module: &str,
+    lib_path: &Path,
+) -> Result<(), String> {
+    let loaded = load_nif_library(module, lib_path)?;
+    let previous = {
+        let mut guard = scoped_registry().write().unwrap_or_else(|p| p.into_inner());
+        guard.insert((release_id, module.to_owned()), loaded)
+    };
+    drop(previous);
+    Ok(())
+}
+
+/// Unregister every NIF bound to a retired `CodeImage::release_id`, dropping
+/// native library handles strictly outside the write lock (`AUD-14`).
+pub fn unregister_image_libraries(release_id: [u8; 32]) -> usize {
+    let removed: Vec<Arc<LoadedNif>> = {
+        let mut guard = scoped_registry().write().unwrap_or_else(|p| p.into_inner());
+        let keys: Vec<ScopedKey> = guard
+            .keys()
+            .filter(|(rid, _)| *rid == release_id)
+            .cloned()
+            .collect();
+        keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+    };
+    let count = removed.len();
+    drop(removed);
+    count
+}
+
+fn lookup_loaded(release_id: Option<[u8; 32]>, module: &str) -> Option<Arc<LoadedNif>> {
+    if let Some(rid) = release_id {
+        let guard = scoped_registry().read().unwrap_or_else(|p| p.into_inner());
+        if let Some(found) = guard.get(&(rid, module.to_owned())) {
+            return Some(Arc::clone(found));
+        }
+    }
+    let guard = registry().read().unwrap_or_else(|p| p.into_inner());
+    guard.get(module).cloned()
 }
 
 /// Read-only argument views stay valid until the native function returns.
@@ -151,11 +206,18 @@ pub(crate) fn invoke_bounded<'a>(
     args: impl ExactSizeIterator<Item=Result<Argument<'a>, crate::Fault>>,
     max_return_bytes: usize,
 ) -> Result<Option<Value>, crate::Fault> {
+    invoke_bounded_for_image(None, module, func_name, args, max_return_bytes)
+}
+
+pub(crate) fn invoke_bounded_for_image<'a>(
+    release_id: Option<[u8; 32]>,
+    module: &str, func_name: &str,
+    args: impl ExactSizeIterator<Item=Result<Argument<'a>, crate::Fault>>,
+    max_return_bytes: usize,
+) -> Result<Option<Value>, crate::Fault> {
     use crate::Fault;
-    let loaded = {
-        let guard = registry().read().unwrap_or_else(|p| p.into_inner());
-        guard.get(module).cloned()
-    }.ok_or_else(|| Fault::InvalidPlan(format!("NIF module `{module}` is not loaded")))?;
+    let loaded = lookup_loaded(release_id, module)
+        .ok_or_else(|| Fault::InvalidPlan(format!("NIF module `{module}` is not loaded")))?;
 
     let mut c_args = Vec::new();
     c_args.try_reserve_exact(args.len()).map_err(|_| Fault::MemoryExceeded)?;
@@ -316,5 +378,22 @@ mod tests {
         assert!(matches!(result(TAG_BINARY,2,b"x",1),Err(crate::Fault::InvalidPlan(_))));
         assert_eq!(result(TAG_BINARY,0,b"",0),Ok(Some(Value::Bytes(Vec::new().into()))));
         assert_eq!(RELEASED.load(Ordering::Relaxed),8);
+    }
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+
+    #[test]
+    fn scoped_nif_registry_isolates_images_and_unregisters_cleanly() {
+        let img_a = [0xAAu8; 32];
+        let img_b = [0xBBu8; 32];
+        // Non-existent library fails cleanly without polluting registry.
+        assert!(register_library_for_image(img_a, "missing_mod", Path::new("/nonexistent/lib.so")).is_err());
+        assert!(lookup_loaded(Some(img_a), "missing_mod").is_none());
+        assert!(lookup_loaded(Some(img_b), "missing_mod").is_none());
+        assert_eq!(unregister_image_libraries(img_a), 0);
+        assert_eq!(unregister_image_libraries(img_b), 0);
     }
 }

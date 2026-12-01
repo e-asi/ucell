@@ -59,6 +59,9 @@ pub enum TransportPolicy{
  /// non-loopback endpoints because a peer must prove the secret. Frames are
  /// still plaintext: this authorises peers, it does not hide traffic.
  Cookie,
+ /// Production mandatory TLS/mTLS profile (`AUD-20`): rejects raw plaintext TCP
+ /// connections and requires a TLS/mTLS layer (e.g. `ucell-tls` mTLS) plus cookie.
+ TlsRequired,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct TransportLimits{
@@ -104,13 +107,28 @@ pub struct PeerOptions{
  pub read_timeout:Duration,
  /// Each send gets one deadline for all writes of that Message.
  pub write_timeout:Duration,
+ /// When true, non-loopback raw plaintext TCP endpoints are rejected with
+ /// [`RejectReason::PlaintextDisallowed`] even under `Cookie` policy (`AUD-20`).
+ pub require_tls_for_non_loopback:bool,
 }
 impl Default for PeerOptions{
  fn default()->Self{Self{
   policy:TransportPolicy::Disabled,visibility:NodeVisibility::Visible,
   limits:TransportLimits::default(),cookie:None,hello_timeout:Duration::from_secs(5),
   read_timeout:Duration::from_secs(30),write_timeout:Duration::from_secs(5),
+  require_tls_for_non_loopback:false,
  }}
+}
+impl PeerOptions{
+ /// Production profile requiring TLS/mTLS transport plus shared-secret cookie.
+ pub fn production_tls(cookie:Cookie)->Self{
+  Self{
+   policy:TransportPolicy::TlsRequired,
+   cookie:Some(cookie),
+   require_tls_for_non_loopback:true,
+   ..Self::default()
+  }
+ }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Operation{Configure,HelloRead,HelloWrite,Send,Receive,Close}
@@ -124,7 +142,7 @@ pub enum Backpressure{
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum RejectReason{
- PolicyDisabled,NonLoopback,SelfConnection,
+ PolicyDisabled,NonLoopback,PlaintextDisallowed,SelfConnection,
  /// The peer did not prove knowledge of the shared cookie.
  Unauthorized,
  /// The configuration selected cookie admission without supplying one.
@@ -533,6 +551,20 @@ mod tests{
   assert_ne!(base,support::hello_tag(&cookie,support::Role::Initiator,&a,8,&b,0));
   assert_ne!(base,support::hello_tag(&cookie,support::Role::Acceptor,&a,7,&b,0));
   assert_ne!(base,support::hello_tag(&cookie,support::Role::Initiator,&a,7,&b,9));
+ }
+ #[test]
+ fn production_tls_policy_rejects_raw_plaintext_tcp(){
+  let cookie=Cookie::new(SECRET).unwrap();
+  let (initiator,acceptor)=(identity("init@127.0.0.1",70,1),identity("accept@127.0.0.1",71,1));
+  let (a2,b2,c2)=(initiator.clone(),acceptor.clone(),cookie.clone());
+  let (address,handle)=listening(move|stream|
+   PeerConnection::accept(stream,b2,a2,PeerOptions::production_tls(c2)).map(|_| ())
+  );
+  let stream=TcpStream::connect(address).unwrap();
+  let err=PeerConnection::connect(stream,initiator,acceptor,PeerOptions::production_tls(cookie)).map(|_| ()).unwrap_err();
+  assert!(matches!(err,TransportError::Rejected(RejectReason::PlaintextDisallowed)),"unexpected error: {err:?}");
+  let server_err=handle.join().unwrap().unwrap_err();
+  assert!(matches!(server_err,TransportError::Rejected(RejectReason::PlaintextDisallowed)),"unexpected server error: {server_err:?}");
  }
 }
 #[path="transport_receipt.rs"] pub(crate) mod receipt;

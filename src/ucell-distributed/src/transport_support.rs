@@ -77,6 +77,7 @@ pub(super) fn nonce()->Result<u64>{
 pub(super) fn validate_endpoints(stream:&TcpStream,local:&NodeIdentity,expected:&NodeIdentity,options:&PeerOptions)->Result<()>{
  match options.policy{
   TransportPolicy::Disabled=>return rejected(RejectReason::PolicyDisabled),
+  TransportPolicy::TlsRequired=>return rejected(RejectReason::PlaintextDisallowed),
   TransportPolicy::Cookie if options.cookie.is_none()=>return rejected(RejectReason::MissingCookie),
   TransportPolicy::LocalDev|TransportPolicy::Cookie=>{}
  }
@@ -91,6 +92,7 @@ pub(super) fn validate_endpoints(stream:&TcpStream,local:&NodeIdentity,expected:
  // LocalDev stays same-host because it has no admission at all.
  let loopback=local_addr.ip().is_loopback()&&peer_addr.ip().is_loopback();
  if !loopback&&options.policy!=TransportPolicy::Cookie{return rejected(RejectReason::NonLoopback);}
+ if !loopback&&options.require_tls_for_non_loopback{return rejected(RejectReason::PlaintextDisallowed);}
  if local_addr==peer_addr{return rejected(RejectReason::SelfConnection);}
  Ok(())
 }
