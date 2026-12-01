@@ -9,35 +9,66 @@ use std::collections::{HashMap, HashSet};
 mod private_vec;
 pub use private_vec::private_vec_resets;
 
-/// Index reads reached solely through the true edge of `i < len(v)`.
-/// Require identical SSA operands and an unsigned index. The direct Len
-/// definition dominates the guard and observes the same immutable value.
+/// Index reads dominated by the true edge of i < len(v). Only follow
+/// single-predecessor regions: joins and loop headers start a new region,
+/// so a proof cannot survive a bypass or a new iteration of an SSA value.
+/// Exact register identity is required for both the collection and index.
+/// The forest walk is linear in CFG size and uses an undoable proof map.
 pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
     let mut definitions = vec![None; f.kinds.len()];
     let mut predecessors = vec![0usize; f.blocks.len()];
-    for block in &f.blocks {
+    let mut parent=vec![0usize;f.blocks.len()];
+    for (from,block) in f.blocks.iter().enumerate() {
         for op in &block.operations {
             for r in nested::defined_register_iter(op) { definitions[r.0] = Some(op); }
         }
+        let mut edge=|to:nested::Block|{predecessors[to.0]+=1;parent[to.0]=from;};
         match block.exit {
-            Some(Exit::Jump(to)) => predecessors[to.0] += 1,
-            Some(Exit::Branch { yes, no, .. }) => { predecessors[yes.0] += 1; predecessors[no.0] += 1; }
-            _ => {}
+            Some(Exit::Jump(to))=>edge(to),
+            Some(Exit::Branch{yes,no,..})=>{edge(yes);edge(no);}
+            _=>{}
         }
     }
-    let mut guards = HashMap::new();
-    for block in &f.blocks {
-        let Some(Exit::Branch { condition, yes, .. }) = block.exit else { continue };
-        if yes.0 == 0 || predecessors[yes.0] != 1 { continue; }
-        let Some(Op::Binary { op: nested::Binary::Less, left, right, .. }) = definitions[condition.0] else { continue };
-        let Some(Op::Len { source: vector, .. }) = definitions[right.0] else { continue };
-        if f.kinds[left.0] != ValueShape::U64 || !matches!(f.kinds[vector.0], ValueShape::Vector(_) | ValueShape::Binary) {
-            continue;
-        }
-        for op in &f.blocks[yes.0].operations {
-            if let Op::Index { dest, source, index } = op {
-                if source == vector && index == left { guards.insert(*dest, *right); }
+    type Fact=((Reg,Reg),Reg);
+    let mut facts:Vec<Option<Fact>>=vec![None;f.blocks.len()];
+    let mut children=vec![Vec::new();f.blocks.len()];
+    let mut roots=Vec::new();
+    for block in 0..f.blocks.len(){
+        if block==0||predecessors[block]!=1{roots.push(block);continue;}
+        let from=parent[block];
+        children[from].push(block);
+        let Some(Exit::Branch{condition,yes,..})=f.blocks[from].exit else{continue;};
+        if yes.0!=block{continue;}
+        let Some(Op::Binary{op:nested::Binary::Less,left,right,..})=definitions[condition.0]else{continue;};
+        let Some(Op::Len{source:vector,..})=definitions[right.0]else{continue;};
+        if f.kinds[left.0]!=ValueShape::U64||
+            !matches!(f.kinds[vector.0],ValueShape::Vector(_)|ValueShape::Binary){continue;}
+        facts[block]=Some(((*vector,*left),*right));
+    }
+    // Avoid a second graph walk for the common case with no eligible guards.
+    if facts.iter().all(Option::is_none){return HashMap::new();}
+    enum Visit{Enter(usize),Leave(Option<((Reg,Reg),Option<Reg>)>)}
+    let mut work:Vec<_>=roots.into_iter().rev().map(Visit::Enter).collect();
+    let mut active=HashMap::new();
+    let mut guards=HashMap::new();
+    while let Some(visit)=work.pop(){
+        match visit{
+            Visit::Enter(block)=>{
+                let undo=facts[block].map(|(key,length)|(key,active.insert(key,length)));
+                for op in &f.blocks[block].operations{
+                    if let Op::Index{dest,source,index}=op{
+                        if let Some(length)=active.get(&(*source,*index)){
+                            guards.insert(*dest,*length);
+                        }
+                    }
+                }
+                work.push(Visit::Leave(undo));
+                work.extend(children[block].iter().rev().copied().map(Visit::Enter));
             }
+            Visit::Leave(Some((key,previous)))=>{
+                if let Some(length)=previous{active.insert(key,length);}else{active.remove(&key);}
+            }
+            Visit::Leave(None)=>{}
         }
     }
     guards
@@ -359,4 +390,32 @@ struct BlockUses {
     uses: HashSet<Reg>,
     exit: HashSet<Reg>,
     successors: Vec<usize>,
+}
+
+#[cfg(test)]
+mod guard_tests{
+    use super::*;
+    use crate::nested::{BasicBlock,Block,Signature};
+    fn block(operations:Vec<Op>,exit:Exit)->BasicBlock{BasicBlock{operations,exit:Some(exit)}}
+    #[test]
+    fn bounds_proof_crosses_single_predecessor_blocks_but_not_join(){
+        let vector=ValueShape::Vector(Box::new(ValueShape::I64));
+        let f=Function{
+            name:"guard".into(),signature:Signature{parameters:vec![vector.clone(),ValueShape::U64,ValueShape::Bool],result:None},
+            parameters:vec![Reg(0),Reg(1),Reg(2)],
+            kinds:vec![vector,ValueShape::U64,ValueShape::Bool,ValueShape::U64,ValueShape::Bool,ValueShape::I64,ValueShape::I64,ValueShape::I64],
+            blocks:vec![
+                block(vec![Op::Len{dest:Reg(3),source:Reg(0)},Op::Binary{dest:Reg(4),op:nested::Binary::Less,left:Reg(1),right:Reg(3)}],Exit::Branch{condition:Reg(4),yes:Block(1),no:Block(4)}),
+                block(vec![],Exit::Branch{condition:Reg(2),yes:Block(2),no:Block(3)}),
+                block(vec![Op::Index{dest:Reg(5),source:Reg(0),index:Reg(1)}],Exit::Jump(Block(4))),
+                block(vec![Op::Index{dest:Reg(6),source:Reg(0),index:Reg(1)}],Exit::Jump(Block(4))),
+                block(vec![Op::Index{dest:Reg(7),source:Reg(0),index:Reg(1)}],Exit::ReturnUnit),
+            ],
+            captures:vec![],recoverable:false,file:None,locations:vec![],const_tables:vec![],
+        };
+        let guards=guarded_indices(&f);
+        assert_eq!(guards.get(&Reg(5)),Some(&Reg(3)));
+        assert_eq!(guards.get(&Reg(6)),Some(&Reg(3)));
+        assert!(!guards.contains_key(&Reg(7)));
+    }
 }
