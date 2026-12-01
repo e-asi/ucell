@@ -58,6 +58,64 @@ pub fn string_escape(input: &str, pos: &mut usize, escape: char) -> Result<char,
     char::from_u32(scalar).ok_or("Unicode escape is not a scalar value")
 }
 
+/// Find the closing brace of an interpolation, starting immediately after
+/// its opening brace. Quoted literals and comments are lexical regions:
+/// braces inside them cannot close the enclosing interpolation.
+/// Keep the same scanner available to the parser so the two layers agree.
+pub fn interpolation_end(input:&str,start:usize)->Result<usize,&'static str>{
+ #[derive(Clone,Copy)]
+ enum Mode{Code(usize),Quoted(&'static [u8],bool)}
+ const MAX_NESTING:usize=64;
+ let bytes=input.as_bytes();
+ let mut stack=vec![Mode::Code(1)];
+ let mut pos=start;
+ while pos<bytes.len(){
+  let tail=&bytes[pos..];
+  match *stack.last().expect("interpolation mode"){
+   Mode::Code(depth)=>{
+    if tail.starts_with(b"//"){
+     pos=bytes[pos..].iter().position(|b|*b==b'\n').map_or(bytes.len(),|n|pos+n);
+    }else if tail.starts_with(b"/*"){
+     pos+=2;
+     let mut comments=1usize;
+     while pos<bytes.len()&&comments!=0{
+      if bytes[pos..].starts_with(b"/*"){comments+=1;pos+=2;}
+      else if bytes[pos..].starts_with(b"*/"){comments-=1;pos+=2;}
+      else{pos+=1;}
+     }
+     if comments!=0{return Err("unterminated comment in string interpolation");}
+    }else if tail.starts_with(b"r\""){
+     stack.push(Mode::Quoted(b"\"",true));pos+=2;
+    }else if tail.starts_with(b"\"\"\""){
+     stack.push(Mode::Quoted(b"\"\"\"",false));pos+=3;
+    }else if tail[0]==b'"'{
+     stack.push(Mode::Quoted(b"\"",false));pos+=1;
+    }else if tail[0]==b'\''{
+     stack.push(Mode::Quoted(b"'",false));pos+=1;
+    }else if tail[0]==b'{'{
+     if depth>=MAX_NESTING{return Err("string interpolation nesting exceeds 64");}
+     *stack.last_mut().unwrap()=Mode::Code(depth+1);pos+=1;
+    }else if tail[0]==b'}'{
+     if depth==1{
+      stack.pop();
+      if stack.is_empty(){return Ok(pos);}
+     }else{*stack.last_mut().unwrap()=Mode::Code(depth-1);}
+     pos+=1;
+    }else{pos+=1;}
+   }
+   Mode::Quoted(delimiter,raw)=>{
+    if tail.starts_with(delimiter){stack.pop();pos+=delimiter.len();}
+    else if !raw&&tail[0]==b'\\'{pos=pos.saturating_add(2).min(bytes.len());}
+    else if !raw&&delimiter!=b"'"&&tail.starts_with(b"${"){
+     stack.push(Mode::Code(1));pos+=2;
+    }else{pos+=1;}
+   }
+  }
+  if stack.len()>MAX_NESTING{return Err("string interpolation nesting exceeds 64");}
+ }
+ Err("unterminated ${...} string interpolation")
+}
+
 pub fn tokenize(input:&str)->Result<Vec<Token>,Vec<LexError>>{
  if input.len()>MAX_SOURCE_BYTES{return Err(vec![LexError{span:0..input.len(),message:"source byte budget exceeded".into()}]);}
  let mut pos=0;
@@ -199,7 +257,14 @@ pub fn tokenize(input:&str)->Result<Vec<Token>,Vec<LexError>>{
    let delimiter=if multiline{"\"\"\""}else if single_quoted{"'"}else{"\""};
    pos+=delimiter.len();let mut value=String::new();let mut terminated=false;
    while pos<input.len(){
+    if errors.len()>=MAX_LEX_ERRORS{return Err(errors);}
     if input[pos..].starts_with(delimiter){pos+=delimiter.len();terminated=true;break;}
+    if !single_quoted&&input[pos..].starts_with("${"){
+     match interpolation_end(input,pos+2){
+      Ok(end)=>{value.push_str(&input[pos..=end]);pos=end+1;continue;}
+      Err(message)=>{errors.push(LexError{span:pos..input.len(),message:message.into()});return Err(errors);}
+     }
+    }
     if multiline&&input[pos..].starts_with("\r\n"){
      value.push('\n');pos+=2;continue;
     }
@@ -264,6 +329,22 @@ pub fn tokenize(input:&str)->Result<Vec<Token>,Vec<LexError>>{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]
+ fn interpolation_scanner_ignores_quoted_and_comment_braces(){
+  for source in [
+   r#""${f(/* } */ 42)}""#,
+   r#""${f(c'}', '}', "}")}""#,
+   r#""${f(r"}", "${g("}")}")}""#,
+   "\"${f(// }\n42)}\"",
+  ]{
+   let tokens=tokenize(source).expect("valid interpolation");
+   assert!(matches!(&tokens[0].kind,Kind::String(_)));
+   assert_eq!(tokens[0].span,0..source.len());
+   assert_eq!(tokens[1].kind,Kind::Eof);
+  }
+  assert!(tokenize(r#""${f(/* } */ 42)""#).is_err());
+ }
+
  #[test]
  fn string_spellings_produce_decoded_values_and_keep_source_spans(){
   for (source,value) in [
