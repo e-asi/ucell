@@ -622,7 +622,19 @@ impl Parser<'_> {
         let ty = if self.eat(":") { Some(self.ty()?) } else { None };
         self.expect("=")?;
         let value = pattern.subject(self.expression(0)?);
+        let failure=if self.eat("else"){
+            if self.block_depth>=96{return self.fail("pattern failure block nesting exceeds 96");}
+            self.block_depth+=1;
+            let result=self.arrow_body("end",BlockTail::Discard);
+            self.block_depth-=1;
+            let body=result?;
+            if !Self::pattern_failure_exits(&body){
+                return self.fail("pattern failure block must exit with return, break or continue");
+            }
+            Some(body)
+        }else{None};
         if let ListElement::Binding(name) = &pattern {
+            if failure.is_some(){return self.fail("else requires a refutable binding pattern");}
             if name != "_" {
                 return Ok(vec![Statement::Let { name: name.clone(), ty, value: call(MATCH_BIND, vec![value]) }]);
             }
@@ -639,6 +651,7 @@ impl Parser<'_> {
         // move those fields directly, including tuples larger than clone's limit.
         if let ListElement::Record(record) = &pattern {
             if repeated.is_empty() && pattern.is_plain_tuple_member() {
+                if failure.is_some(){return self.fail("else requires a refutable binding pattern");}
                 capture.tuple_fields(record, &temporary);
                 body.extend(capture.body);
                 return Ok(body);
@@ -647,11 +660,32 @@ impl Parser<'_> {
         let test = test_element(&pattern, subject()).unwrap_or(Expr::Boolean(true));
         let condition = with_repeated(test, repeated, |capture| capture.element(&pattern, subject()));
         capture.element(&pattern, Expr::Variable(temporary));
-        if condition != Expr::Boolean(true) {
+        if let Some(failure)=failure{
+            if condition==Expr::Boolean(true){return self.fail("else requires a refutable binding pattern");}
+            // Test the entire pattern before publishing any binding. A
+            // failed match reaches the exit block with the old environment.
+            body.push(Statement::If{
+                condition:Expr::Unary{operator:"!".into(),operand:Box::new(condition)},
+                then_body:failure,
+                else_body:Vec::new(),
+            });
+        }else if condition != Expr::Boolean(true) {
             body.push(Statement::Expr(call("assert", vec![condition])));
         }
         body.extend(capture.body);
         Ok(body)
+    }
+
+    fn pattern_failure_exits(body:&[Statement])->bool{
+        body.iter().any(|statement|match statement{
+            Statement::Return(_)|Statement::Break|Statement::Continue=>true,
+            Statement::Block(body)=>Self::pattern_failure_exits(body),
+            Statement::If{then_body,else_body,..}=>
+                Self::pattern_failure_exits(then_body)&&Self::pattern_failure_exits(else_body),
+            Statement::Match{arms,..}|Statement::Expr(Expr::Case{arms,..})=>
+                !arms.is_empty()&&arms.iter().all(|a|Self::pattern_failure_exits(&a.body)),
+            _=>false,
+        })
     }
 
     fn starts_member_pattern(&self) -> bool {
@@ -1534,6 +1568,20 @@ fn simple_arm(pattern: CasePattern, mut body: Vec<Statement>) -> MatchArm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binding_failure_requires_an_exit_and_does_not_bind_on_failure(){
+        for source in [
+            "f(v: Option<i64>): i64 -> Some(n) = v else return 0 end, n.",
+            "f(v: Option<i64>): i64 -> n = 8, Some(n) = v else return n end, n.",
+            "f(v: Option<i64>): i64 -> sum = 0, for i in 0..4 { Some(n) = v else continue end; sum += n; }, sum.",
+        ]{assert!(parse(source).is_ok(),"{source}");}
+        for source in [
+            "f(v: Option<i64>): i64 -> Some(n) = v else 0 end, n.",
+            "f(v: i64): i64 -> n = v else return 0 end, n.",
+            "f(v: Option<i64>): i64 -> Some(n) = v else if true -> return 0; end end, n.",
+        ]{assert!(parse(source).is_err(),"{source}");}
+    }
 
     #[test]
     fn integer_ranges_work_in_case_heads_and_nested_patterns(){
