@@ -103,6 +103,25 @@ pub(super) struct CaseArm {
     pub(super) body: Vec<Statement>,
 }
 
+pub(super) struct FunctionRow{
+    pub(super) patterns:Vec<ListElement>,
+    pub(super) aliases:Vec<Option<String>>,
+    pub(super) guard:Option<Expr>,
+    pub(super) body:Vec<Statement>,
+}
+impl FunctionRow{
+    fn visit_names<'a>(&'a self,visit:&mut dyn FnMut(PatternName<'a>)){
+        for (p,alias) in self.patterns.iter().zip(&self.aliases){p.visit_names(visit);if let Some(name)=alias{visit(PatternName::Bind(name));}}
+    }
+    fn collect<'a>(&'a self,params:&[String],capture:&mut Capture<'a>){
+        capture.sizes=PatternSizes::collect(capture.phase(),|visit|self.visit_names(visit));
+        for ((p,alias),param) in self.patterns.iter().zip(&self.aliases).zip(params){
+            let subject=||call("clone",vec![Expr::Variable(param.clone())]);
+            capture.member(p,subject());if let Some(name)=alias{capture.capture(name,subject());}
+        }
+    }
+}
+
 impl CaseArm {
     pub(super) fn is_catch_all(&self) -> bool {
         self.guard.is_none() && matches!(self.pattern, CasePattern::Ordinary(Pattern::Wildcard))
@@ -355,13 +374,6 @@ impl CasePattern {
             Self::List(p)=>ListElement::Nested(p),
             Self::Aggregate(p)=>p,
         }
-    }
-    pub(super) fn head_tuple(elements:Vec<ListElement>,id:String)->Self{
-        let arity=elements.len();
-        Self::Aggregate(ListElement::Record(RecordPattern{
-            name:TUPLE_TYPE.into(),
-            fields:elements.into_iter().enumerate().map(|(i,p)|(tuple_field(arity,i),p)).collect(),id,
-        }))
     }
     fn visit_bindings<'a>(&'a self, mut visit: impl FnMut(&'a str)) {
         match self {
@@ -901,6 +913,49 @@ impl Parser<'_> {
             if complete_payloads { subject } else { call(VARIANT_PROBE, vec![subject]) }
         } else { subject };
         Ok(Statement::Match { scrutinee: subject, arms })
+    }
+
+    /// Ordered row matching over independent parameters. Do not allocate a
+    /// synthetic tuple (or impose its layout limit) for a function head.
+    pub(super) fn lower_function_rows(&self,params:&[String],rows:Vec<FunctionRow>,id:&str)->Result<Expr,Diagnostic>{
+        let choice=Expr::Variable(format!("{PREFIX}_{id}_choice"));
+        let unmatched=rows.len() as u64;
+        let mut body=vec![binding(format!("{PREFIX}_{id}_choice"),Expr::UnsignedInteger(unmatched))];
+        let mut selected=Vec::with_capacity(rows.len());
+        let mut exhaustive=false;
+        for (index,row) in rows.into_iter().enumerate(){
+            if exhaustive{return self.fail(format!("function clause {} is unreachable",index+1));}
+            let repeated=CasePattern::repeated_names(|visit|{
+                for (pattern,alias) in row.patterns.iter().zip(&row.aliases){
+                    pattern.visit_bindings(visit);
+                    if let Some(name)=alias{visit(name);}
+                }
+            });
+            let mut sizes=PatternSizes::collect("test",|visit|row.visit_names(visit));
+            let mut tests=Vec::new();
+            for (pattern,param) in row.patterns.iter().zip(params){
+                if let Some(test)=test_member(pattern,pattern.probe(Expr::Variable(param.clone())),&mut sizes){tests.push(test);}
+            }
+            // Balanced, left-to-right short-circuit conditions avoid deep
+            // chains for wide heads. Never reorder potentially trapping tests.
+            fn conjunction(tests:&mut [Expr])->Expr{
+                match tests.len(){
+                    0=>Expr::Boolean(true),
+                    1=>std::mem::replace(&mut tests[0],Expr::Boolean(true)),
+                    n=>{let (left,right)=tests.split_at_mut(n/2);binary("&&",conjunction(left),conjunction(right))}
+                }
+            }
+            let remaining=binary("==",choice.clone(),Expr::UnsignedInteger(unmatched));
+            let condition=binary("&&",remaining,sizes.predicate(conjunction(&mut tests)));
+            exhaustive=row.guard.is_none()&&row.patterns.iter().all(|p|!p.constrained())&&repeated.is_empty();
+            let condition=with_repeated(condition,repeated,|capture|row.collect(params,capture));
+            let mut captures=Capture::bindings();row.collect(params,&mut captures);
+            let condition=with_guard(condition,row.guard.as_ref(),||captures.body.clone());
+            select_arm(&mut body,&choice,condition,index);
+            captures.body.extend(row.body);
+            selected.push(MatchArm{pattern:if exhaustive{Pattern::Wildcard}else{Pattern::UnsignedInteger(index as u64)},body:captures.body});
+        }
+        Ok(scoped(body,Expr::Case{scrutinee:Box::new(choice),arms:selected}))
     }
 
     fn lower_member_case(

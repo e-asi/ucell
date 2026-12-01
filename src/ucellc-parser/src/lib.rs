@@ -305,11 +305,11 @@ struct Parser<'a>{tokens:Vec<Token>,pos:usize,diagnostics:Vec<Diagnostic>,lifted
  struct_defaults:std::collections::HashMap<String,Vec<(String,Option<Expr>)>>,
  fn_defaults:std::collections::HashMap<(String,usize),Vec<Option<Expr>>>,sugar_seq:usize,
  expression_depth:usize,block_depth:usize,
- default_expansion_stack:Vec<(String,String)>,default_expansion_count:usize,defer_cloned_nodes:usize,
+ default_expansion_stack:Vec<(String,String)>,default_expansion_count:usize,defer_cloned_nodes:usize,pattern_cloned_nodes:usize,
  struct_field_types:HashMap<String,HashMap<String,Type>>}
 impl Parser<'_>{
  fn new(tokens:Vec<Token>)->Self{
-  Self{tokens,pos:0,diagnostics:vec![],lifted:vec![],type_scope:vec![],where_scope:vec![],inferred_receives:false,snippet:false,code_change:false,constants:Default::default(),macros:Default::default(),aliases:vec![],prior_aliases:&[],type_lookahead:None,current_spans:None,function_spans:Default::default(),struct_defaults:Default::default(),fn_defaults:Default::default(),sugar_seq:0,expression_depth:0,block_depth:0,default_expansion_stack:Vec::new(),default_expansion_count:0,defer_cloned_nodes:0,struct_field_types:HashMap::new()}
+  Self{tokens,pos:0,diagnostics:vec![],lifted:vec![],type_scope:vec![],where_scope:vec![],inferred_receives:false,snippet:false,code_change:false,constants:Default::default(),macros:Default::default(),aliases:vec![],prior_aliases:&[],type_lookahead:None,current_spans:None,function_spans:Default::default(),struct_defaults:Default::default(),fn_defaults:Default::default(),sugar_seq:0,expression_depth:0,block_depth:0,default_expansion_stack:Vec::new(),default_expansion_count:0,defer_cloned_nodes:0,pattern_cloned_nodes:0,struct_field_types:HashMap::new()}
  }
  fn source_loc(&self,offset:usize)->Option<SourceLoc>{
   if offset<self.macros.source_start||self.macros.line_starts.is_empty(){return None;}
@@ -616,8 +616,12 @@ impl Parser<'_>{
    }
    self.expect(">")?;
   }
-  if !on&&!inherent&&type_params.is_empty()&&self.at("(")&&self.starts_clause_pattern(){
-   return self.multi_clause_function(name,public,async_flag,named_source,decl_loc);
+  if !on&&!inherent&&self.at("(")&&self.starts_clause_pattern(){
+   let previous=self.type_scope.clone();
+   self.type_scope.extend(type_params.iter().cloned().zip(type_bounds.iter().cloned()));
+   let result=self.multi_clause_function(name,public,async_flag,named_source,decl_loc,type_params,type_bounds);
+   self.type_scope=previous;
+   return result;
   }
   let (params,param_defaults)=if self.at("("){self.params_with_defaults(inherent,allow_defaults)?}else if on{(Vec::new(),Vec::new())}
    else{return self.fail("expected function parameters");};
@@ -644,7 +648,7 @@ impl Parser<'_>{
   let finished_spans=std::mem::replace(&mut self.current_spans,previous_spans);
   self.macros.function=previous_function;
   self.type_scope=previous;self.where_scope=previous_where;let body=body?;
-  if let Some(spans)=finished_spans{self.function_spans.entry(name.clone()).or_insert(spans);}
+  if let Some(spans)=finished_spans{self.function_spans.insert(format!("{}__ucell_arity_{}",name,params.len()),spans.clone());self.function_spans.entry(name.clone()).or_insert(spans);}
   Ok(Function{name,type_params,type_bounds,where_clause,is_async:async_flag,public,message_id:None,params,output,body})
  }
  fn legacy_function_arrow(&self)->bool{
@@ -658,13 +662,15 @@ impl Parser<'_>{
   let mut depth=0usize;
   let mut at_param_start=true;
   let mut names=HashSet::new();
+  let mut wildcard=false;
   while let Some(tok)=self.tokens.get(idx){
    if depth==0&&at_param_start{
     let is_pat=match &tok.kind{
      Kind::Integer(_)|Kind::UnsignedInteger(_)|Kind::WideInteger(_)|Kind::Atom(_)|Kind::Char(_)|Kind::String(_)=>true,
      Kind::Symbol(s) if *s=="-" => matches!(self.tokens.get(idx+1).map(|t|&t.kind),Some(Kind::Integer(_)|Kind::UnsignedInteger(_)|Kind::WideInteger(_))),
      Kind::Keyword(k) if *k=="true"||*k=="false" => true,
-     Kind::Ident(id) if id=="_"||matches!(id.as_str(),"true"|"false"|"Some"|"None"|"Ok"|"Err") => true,
+     Kind::Ident(id) if id=="_"=>{wildcard=true;false},
+     Kind::Ident(id) if matches!(id.as_str(),"true"|"false"|"Some"|"None"|"Ok"|"Err") => true,
      Kind::Ident(n) => !names.insert(n.as_str())||matches!(self.tokens.get(idx+1).map(|t|&t.kind),Some(Kind::Symbol("::"|"{"|"@"))),
      Kind::Symbol("["|"{"|"#"|"<<")=>true,
      _=>false,
@@ -675,10 +681,12 @@ impl Parser<'_>{
    match tok.kind{
     Kind::Symbol("(")|Kind::Symbol("[")|Kind::Symbol("{")|Kind::Symbol("<")=>{depth+=1;}
     Kind::Symbol(")") if depth==0=>{
-     for next in &self.tokens[idx+1..]{
+     let colon=matches!(self.tokens.get(idx+1).map(|t|&t.kind),Some(Kind::Symbol(":")));
+     for (offset,next) in self.tokens[idx+1..].iter().enumerate(){
       match &next.kind{
        Kind::Keyword("when")=>return true,
-       Kind::Symbol("->"|"{"|"."|";"|"=")|Kind::Keyword("begin")|Kind::Eof=>break,
+       Kind::Symbol("->")=>return wildcard&&(colon||!legacy_arrow_tail(&self.tokens[idx+offset+2..])),
+       Kind::Symbol("{"|"."|";"|"=")|Kind::Keyword("begin")|Kind::Eof=>break,
        _=>{}
       }
      }
@@ -726,6 +734,7 @@ impl Parser<'_>{
  }
  fn multi_clause_function(
   &mut self,name:String,public:bool,async_flag:bool,named_source:bool,decl_loc:SourceLoc,
+  type_params:Vec<String>,type_bounds:Vec<Option<String>>,
  )->Result<Function,Diagnostic>{
   struct RawClause{
    patterns:Vec<(Pattern,Option<String>)>,
@@ -824,7 +833,7 @@ impl Parser<'_>{
     }
    }
   }
-  if let Some(spans)=finished_spans{self.function_spans.entry(name.clone()).or_insert(spans);}
+  if let Some(spans)=finished_spans{self.function_spans.insert(format!("{name}__ucell_arity_{arity}"),spans.clone());self.function_spans.entry(name.clone()).or_insert(spans);}
   let param_names:Vec<String>=if arity==1{
    vec![String::from("__ucell_clause_arg")]
   }else{
@@ -857,22 +866,11 @@ impl Parser<'_>{
    })
   });
   if complex{
-   use list_patterns::{CaseArm,CasePattern};
-   if arity>MAX_TUPLE_FIELDS{return self.fail("complex function heads support at most 32 arguments");}
+   use list_patterns::{CaseArm,CasePattern,FunctionRow};
    let id=self.binding_id();
-   let alias_columns:Vec<bool>=(0..arity).map(|i|clauses.iter().any(|c|c.heads[i].alias&&c.heads[i].binding.is_some())).collect();
-   let subject=|i:usize|{
-    let arg=Expr::Variable(param_names[i].clone());
-    if alias_columns[i]||(arity==1&&clauses.iter().any(|c|c.heads[i].binding.is_some())){
-     Expr::Call{callee:Box::new(Expr::Variable("clone".into())),arguments:vec![arg]}
-    }else{arg}
-   };
-   let scrutinee=if arity==1{subject(0)}else{
-    Expr::Record{name:TUPLE_TYPE.into(),fields:(0..arity).map(|i|(tuple_field(arity,i),subject(i))).collect()}
-   };
    let mut arms=Vec::new();
+   let mut rows=Vec::new();
    for clause in clauses{
-    // Bounded cartesian expansion preserves the same order as case A | B.
     let mut combinations:Vec<Vec<CasePattern>>=vec![Vec::new()];
     for head in &clause.heads{
      if combinations.len().saturating_mul(head.patterns.len())>256{return self.fail("function head expands to more than 256 alternatives");}
@@ -884,27 +882,30 @@ impl Parser<'_>{
      }
      combinations=next;
     }
+    self.charge_pattern_expansion(&clause.body,clause.guard.as_ref(),combinations.len())?;
     for row in combinations{
-     if arms.len()>=4096{return self.fail("complex function exceeds 4096 expanded clauses");}
-     let pattern=if arity==1{
-      row.into_iter().next().expect("one argument")
+     if arms.len()+rows.len()>=4096{return self.fail("complex function exceeds 4096 expanded clauses");}
+     if arity==1{
+      let mut arm=CaseArm{pattern:row.into_iter().next().expect("one argument"),guard:clause.guard.clone(),body:clause.body.clone()};
+      if let Some(binding)=&clause.heads[0].binding{arm.bind_reply(binding.clone(),&param_names[0]);}
+      arms.push(arm);
      }else{
-      CasePattern::head_tuple(row.into_iter().zip(&clause.heads).map(|(p,h)|
-       p.head_element(if h.alias{None}else{h.binding.as_deref()})).collect(),self.binding_id())
-     };
-     let mut arm=CaseArm{pattern,guard:clause.guard.clone(),body:clause.body.clone()};
-     for (i,head) in clause.heads.iter().enumerate(){
-      if arity==1||head.alias{
-       if let Some(binding)=&head.binding{arm.bind_reply(binding.clone(),&param_names[i]);}
-      }
+      rows.push(FunctionRow{
+       patterns:row.into_iter().zip(&clause.heads).map(|(p,h)|p.head_element(if h.alias{None}else{h.binding.as_deref()})).collect(),
+       aliases:clause.heads.iter().map(|h|if h.alias{h.binding.clone()}else{None}).collect(),
+       guard:clause.guard.clone(),body:clause.body.clone(),
+      });
      }
-     arms.push(arm);
     }
    }
-   let lowered=self.lower_list_case(scrutinee,arms,&id)?;
+   let lowered=if arity==1{
+    self.lower_list_case(Expr::Call{callee:Box::new(Expr::Variable("clone".into())),arguments:vec![Expr::Variable(param_names[0].clone())]},arms,&id)?
+   }else{
+    self.lower_function_rows(&param_names,rows,&id)?
+   };
    let Expr::Case{scrutinee,arms}=lowered else{return self.fail("invalid lowered function head");};
    let body=vec![Self::lower_case(*scrutinee,arms,resolved_output.is_some())];
-   return Ok(Function{name,type_params:Vec::new(),type_bounds:Vec::new(),where_clause:Vec::new(),
+   return Ok(Function{name,type_params,type_bounds,where_clause:Vec::new(),
     is_async:async_flag,public,message_id:None,params,output:resolved_output,body});
   }
 
@@ -1052,7 +1053,7 @@ impl Parser<'_>{
     clauses.into_iter().flat_map(|clause|lower_clause(clause,None)).collect()
    }
   };
-  Ok(Function{name,type_params:Vec::new(),type_bounds:Vec::new(),where_clause:Vec::new(),is_async:async_flag,public,message_id:None,params,output:resolved_output,body})
+  Ok(Function{name,type_params,type_bounds,where_clause:Vec::new(),is_async:async_flag,public,message_id:None,params,output:resolved_output,body})
  }
  fn arrow_body(&mut self, close:&str, tail:BlockTail)->Result<Vec<Statement>,Diagnostic>{
   let mut body=Vec::new();
@@ -1183,6 +1184,13 @@ impl Parser<'_>{
   }else{None};
   Ok((self.case_pattern()?,alias))
  }
+ fn charge_pattern_expansion(&mut self,body:&[Statement],guard:Option<&Expr>,copies:usize)->Result<(),Diagnostic>{
+  if copies==0{return Ok(());}
+  let cost=ast_budget::block_cost(body)?.saturating_add(match guard{Some(g)=>ast_budget::expr_cost(g)?,None=>0});
+  self.pattern_cloned_nodes=self.pattern_cloned_nodes.saturating_add(cost.saturating_mul(copies));
+  if self.pattern_cloned_nodes>ast_budget::MAX_PATTERN_CLONED_NODES{return self.fail("pattern alternative expansion budget exceeded");}
+  Ok(())
+ }
  fn case_expression(&mut self)->Result<Expr,Diagnostic>{
   let id=self.binding_id();
   self.expect("case")?;
@@ -1195,13 +1203,15 @@ impl Parser<'_>{
    let first=self.case_pattern_with_alias()?;
    let mut alternatives=vec![first];
    while self.eat("|"){
+    if alternatives.len()>=256{return self.fail("case exceeds 256 pattern alternatives");}
     alternatives.push(self.case_pattern_with_alias()?);
    }
    let mut iter=alternatives.into_iter();
    let (first_pat,first_alias)=iter.next().expect("at least one case pattern");
    let (mut first_arm,control)=self.pattern_branch(first_pat,true)?;
-   let guard_template=first_arm.guard.clone();
-   let body_template=first_arm.body.clone();
+   self.charge_pattern_expansion(&first_arm.body,first_arm.guard.as_ref(),iter.len())?;
+   let guard_template=if iter.len()>0{first_arm.guard.clone()}else{None};
+   let body_template=if iter.len()>0{first_arm.body.clone()}else{Vec::new()};
    if let Some(alias)=first_alias{
     has_alias=true;
     first_arm.bind_reply(alias,&scrutinee_var);

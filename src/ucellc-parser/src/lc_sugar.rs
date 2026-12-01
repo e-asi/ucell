@@ -409,7 +409,7 @@ impl Parser<'_> {
             if let Item::Function(f)=item{
                 if f.name!="main"&&counts.get(&f.name).copied().unwrap_or(0)>1{
                     let name=format!("{}__ucell_arity_{}",f.name,f.params.len());
-                    if let Some(spans)=self.function_spans.get(&f.name).cloned(){self.function_spans.insert(name.clone(),spans);}
+                    if !self.function_spans.contains_key(&name){if let Some(spans)=self.function_spans.get(&f.name).cloned(){self.function_spans.insert(name.clone(),spans);}}
                     f.name=name;
                 }
             }

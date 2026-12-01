@@ -1145,7 +1145,7 @@ fn rewrite_actor(actor:&Actor,resolver:&Resolver<'_>)->Result<Actor>{
 }
 fn rewrite_modules<'a>(modules:&'a [Module],functions:&Exports,types:&TypeExports,allow_async:bool)->Result<(Program,Vec<&'a Module>)>{
  let mut items=Vec::new();let mut declarations=Vec::new();let mut aliases=Vec::new();let mut traits=Vec::new();let mut impls=Vec::new();
- let mut impl_modules=Vec::new();
+ let mut impl_modules=Vec::new();let mut spans=HashMap::new();
  for module in modules{
   let resolver=Resolver{module,functions,types,allow_async,trusted_types:None,locals:HashSet::new(),parameters:Vec::new()};
   for declaration in &module.program.types{declarations.push(rewrite_declaration(declaration,&resolver)?);}
@@ -1163,10 +1163,15 @@ fn rewrite_modules<'a>(modules:&'a [Module],functions:&Exports,types:&TypeExport
    for parameter in &mut emitted.params{parameter.ty=resolver.ty(&parameter.ty,&function.type_params)?;}
    emitted.output=function.output.as_ref().map(|ty|resolver.ty(ty,&function.type_params)).transpose()?;
    emitted.body=rewrite_function_body(function,&resolver)?;
+   if let Some(source)=module.program.spans.get(&function.name){
+    let mut source=source.clone();
+    for (name,_) in &mut source.calls{if let Some(export)=functions[&module.name].get(name){*name=export.symbol.clone();}}
+    spans.insert(emitted.name.clone(),source);
+   }
    items.push(Item::Function(emitted));
   }
  }
- Ok((Program{module:None,imports:vec![],types:declarations,aliases,items,traits,impls,spans:Default::default()},impl_modules))
+ Ok((Program{module:None,imports:vec![],types:declarations,aliases,items,traits,impls,spans},impl_modules))
 }
 #[cfg(test)]
 mod tests{

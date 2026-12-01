@@ -7,6 +7,7 @@ use super::*;
 pub const MAX_AST_NODES:usize=4_000_000;
 pub const MAX_AST_DEPTH:usize=384;
 pub const MAX_DEFER_CLONED_NODES:usize=250_000;
+pub const MAX_PATTERN_CLONED_NODES:usize=250_000;
 pub const MAX_SOURCE_TOKENS:usize=ucellc_lexer::MAX_SOURCE_TOKENS;
 pub const MAX_AST_BYTES:usize=512*1024*1024;
 
@@ -168,3 +169,5 @@ pub fn validate_program(program:&Program)->Result<(),Diagnostic>{
 pub(super) fn block_cost(body:&[Statement])->Result<usize,Diagnostic>{
     let mut b=Budget::new();b.body(body,1)?;b.drain()?;Ok(b.count)
 }
+
+pub(super) fn expr_cost(expr:&Expr)->Result<usize,Diagnostic>{let mut b=Budget::new();b.push(Node::Expr(expr),1)?;b.drain()?;Ok(b.count)}
