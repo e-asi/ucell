@@ -50,8 +50,18 @@ impl Lower<'_>{
         };
         let base=fields.iter().position(|(field,_)|field==lc_sugar::RECORD_BASE_FIELD).map(|i|fields.remove(i).1);
         if let Some(base)=base{
-            let indices=fields.iter().map(|(n,_)|schema.fields.iter().position(|p|p.name==*n)).collect::<Option<Vec<_>>>();
-            let Some(indices)=indices else{self.error=Some(format!("unknown field in update of {name}"));return;};
+            let positions:HashMap<&str,usize>=schema.fields.iter().enumerate().map(|(i,p)|(p.name.as_str(),i)).collect();
+            let mut seen=HashSet::with_capacity(fields.len());
+            let mut indices=Vec::with_capacity(fields.len());
+            for (field,_) in fields.iter(){
+                let Some(&index)=positions.get(field.as_str())else{
+                    self.error=Some(format!("unknown field {field} in update of {name}"));return;
+                };
+                if !seen.insert(index){
+                    self.error=Some(format!("duplicate field {field} in update of {name}"));return;
+                }
+                indices.push(index);
+            }
             if self.expanded.saturating_add(schema.fields.len())>ast_budget::MAX_AST_NODES{
                 self.error=Some("record expansion budget exceeded".into());return;
             }
@@ -67,7 +77,7 @@ impl Lower<'_>{
                     let base_name=format!("{TUPLE_BINDING_PREFIX}update_base");
                     let mut params=indices.iter().map(|i|Parameter{name:format!("__ucell_update_field_{i}"),ty:schema.fields[*i].ty.clone()}).collect::<Vec<_>>();
                     params.push(Parameter{name:base_name.clone(),ty:ty.clone()});
-                    let full=schema.fields.iter().enumerate().map(|(i,p)|(p.name.clone(),if indices.contains(&i){Expr::Variable(format!("__ucell_update_field_{i}"))}else{Expr::Field{base:Box::new(Expr::Variable(base_name.clone())),name:p.name.clone()}})).collect();
+                    let full=schema.fields.iter().enumerate().map(|(i,p)|(p.name.clone(),if seen.contains(&i){Expr::Variable(format!("__ucell_update_field_{i}"))}else{Expr::Field{base:Box::new(Expr::Variable(base_name.clone())),name:p.name.clone()}})).collect();
                     self.generated.push(Function{name:target.clone(),type_params:schema.type_params.clone(),type_bounds:schema.type_bounds.clone(),where_clause:schema.where_clause.clone(),is_async:false,public:false,message_id:None,params,output:Some(ty),body:vec![Statement::Return(Some(Expr::Record{name:name.clone(),fields:full}))]});
                     self.adapters.insert(key,target.clone());target
                 };
@@ -81,12 +91,14 @@ impl Lower<'_>{
             }
             let base_name=format!("{TUPLE_BINDING_PREFIX}update_{id}");
             body.push(Statement::Let{name:base_name.clone(),ty:Some(Type{name:name.clone(),arguments:Vec::new()}),value:base});
-            let full=schema.fields.iter().enumerate().map(|(i,p)|(p.name.clone(),if indices.contains(&i){Expr::Variable(format!("__ucell_update_{id}_{i}"))}else{Expr::Field{base:Box::new(Expr::Variable(base_name.clone())),name:p.name.clone()}})).collect();
+            let full=schema.fields.iter().enumerate().map(|(i,p)|(p.name.clone(),if seen.contains(&i){Expr::Variable(format!("__ucell_update_{id}_{i}"))}else{Expr::Field{base:Box::new(Expr::Variable(base_name.clone())),name:p.name.clone()}})).collect();
             body.push(Statement::Expr(Expr::Record{name:name.clone(),fields:full}));
             *e=Expr::Case{scrutinee:Box::new(Expr::Boolean(true)),arms:vec![MatchArm{pattern:Pattern::Wildcard,body}]};
         }else if fields.len()<schema.fields.len(){
-            for (i,p) in schema.fields.iter().enumerate(){
-                if fields.iter().any(|(n,_)|n==&p.name){continue;}
+            // Build the membership index before mutating the field vector.
+            let present:HashSet<&str>=fields.iter().map(|(n,_)|n.as_str()).collect();
+            let missing:Vec<_>=schema.fields.iter().enumerate().filter(|(_,p)|!present.contains(p.name.as_str())).collect();
+            for (i,p) in missing{
                 let target=field_helper_name(name,i);
                 if let Some(literal)=self.defaults.get(&target){
                     self.expanded+=1;
@@ -140,4 +152,22 @@ pub(super) fn finalize_records(program:&mut Program)->Result<(),String>{
     program.items.extend(lower.generated.into_iter().map(Item::Function));
     validate_cycles(&mut program.items)?;
     ast_budget::validate_program(program).map_err(|e|e.message)
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn duplicate_update_fields_are_rejected_before_lowering(){
+        for source in [
+            "struct Point { x: i64, y: i64 } f(p: Point): Point -> Point { x: 1, x: 2, ..p }.",
+            "struct Box<T> { x: T } f(p: Box<i64>): Box<i64> -> Box { x: 1, x: 2, ..p }.",
+        ]{
+            assert!(parse(source).is_err(),"duplicate update silently accepted: {source}");
+        }
+    }
+    #[test]
+    fn valid_record_update_preserves_schema(){
+        assert!(parse("struct Point { x: i64, y: i64 } f(p: Point): Point -> Point { x: 1, ..p }.").is_ok());
+    }
 }
