@@ -616,7 +616,7 @@ impl Parser<'_>{
   if !on&&!inherent&&self.at("(")&&self.starts_clause_pattern(){
    let previous=self.type_scope.clone();
    self.type_scope.extend(type_params.iter().cloned().zip(type_bounds.iter().cloned()));
-   let result=self.multi_clause_function(name,public,async_flag,named_source,decl_loc,type_params,type_bounds);
+   let result=self.multi_clause_function(name,public,async_flag,named_source,decl_loc,(type_params,type_bounds));
    self.type_scope=previous;
    return result;
   }
@@ -731,8 +731,9 @@ impl Parser<'_>{
  }
  fn multi_clause_function(
   &mut self,name:String,public:bool,async_flag:bool,named_source:bool,decl_loc:SourceLoc,
-  type_params:Vec<String>,type_bounds:Vec<Option<String>>,
+  generics:(Vec<String>,Vec<Option<String>>),
  )->Result<Function,Diagnostic>{
+  let (type_params,type_bounds)=generics;
   struct RawClause{
    patterns:Vec<(Pattern,Option<String>)>,
    heads:Vec<ClauseHeadPattern>,
@@ -2835,6 +2836,13 @@ mod tests{
  fn syn_boolean_and_guard_first_clause_parse(){
   assert!(parse("f(true: bool): i64 -> 1; f(false: bool): i64 -> 0.").is_ok());
   assert!(parse("f(n: i64): i64 when n > 0 -> n; f(_: i64): i64 -> 0.").is_ok());
+ }
+ #[test]
+ fn review_wide_structural_function_head_and_generic_guard(){
+  let rest=(0..35).map(|i|format!("p{i}: i64")).collect::<Vec<_>>().join(", ");
+  let source=format!("choose(Some(v): Option<i64>, {rest}): i64 -> v; choose(_: Option<i64>, {rest}): i64 -> 0.");
+  assert!(parse(&source).is_ok(),"wide head rejected");
+  assert!(parse("choose<T>(x: T, true: bool): T -> x; choose(x: T, false: bool): T -> x.").is_ok());
  }
  #[test]
  fn syn_export_resolves_before_overload_mangling(){

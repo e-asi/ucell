@@ -3432,7 +3432,7 @@ fn lower_profiles(
  let retains=|name:&str|retained.filter(|(entry,_)|*entry==name).map(|(_,names)|names);
  let mut result=Vec::new();let mut returns=Vec::new();
  for f in &functions{
-  let (lowered,sites)=lower_entry(f,program,&signatures,&shape_cache,captures.get(&f.name).map(Vec::as_slice),retains(&f.name),actor_vm,&[])?;
+  let (lowered,sites)=lower_entry(f,program,(&signatures,&shape_cache),captures.get(&f.name).map(Vec::as_slice),retains(&f.name),actor_vm,&[])?;
   result.push(lowered);
   returns.extend(sites);
  }
@@ -3453,7 +3453,7 @@ fn lower_profiles(
   if blocks>MAX_BLOCKS||registers>MAX_REGS||operations>MAX_OPS{continue;}
   let combined=group.iter().map(|&index|{
    let partners=group.iter().copied().filter(|&peer|peer!=index).map(|peer|functions[peer]).collect::<Vec<_>>();
-   lower_entry(functions[index],program,&signatures,&shape_cache,None,None,actor_vm,&partners).map(|(function,_)|function)
+   lower_entry(functions[index],program,(&signatures,&shape_cache),None,None,actor_vm,&partners).map(|(function,_)|function)
   }).collect::<Result<Vec<_>>>();
   // The original functions have already passed verification. A size or
   // control-flow limit on the combined graph cannot reject valid source.
@@ -3475,9 +3475,10 @@ fn lower_profiles(
  Ok((result,returns))
 }
 fn lower_entry(
- f:&ucellc_parser::Function,program:&Program,signatures:&HashMap<String,Signature>,shape_cache:&ShapeCache,
+ f:&ucellc_parser::Function,program:&Program,context:(&HashMap<String,Signature>,&ShapeCache),
  captures:Option<&[String]>,retained:Option<&[String]>,actor_vm:bool,partners:&[&ucellc_parser::Function],
-)->Result<(Function,Vec<session::ReturnSite>)>{
+ )->Result<(Function,Vec<session::ReturnSite>)>{
+  let (signatures,shape_cache)=context;
   let signature=signatures.get(&f.name).expect("indexed signature").clone();
   let recoverable=captures.is_some();
   let capture_names=captures.unwrap_or_default().to_vec();

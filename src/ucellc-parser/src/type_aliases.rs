@@ -12,10 +12,11 @@ pub fn builtin_type(name: &str) -> bool {
         "ChildInfo" | "NodeInfo" | "NodeMonitorRef" | "NodeDown" | "RemoteActorDown")
 }
 
+type ResolvedAliases=std::cell::RefCell<HashMap<(Type,Vec<String>),Type>>;
 struct Aliases<'a> {
     definitions: HashMap<&'a str, &'a TypeAlias>,
     nominal: Option<HashMap<&'a str, usize>>,
-    resolved:std::cell::RefCell<HashMap<(Type,Vec<String>),Type>>,
+    resolved:ResolvedAliases,
 }
 
 fn limit(depth: usize, remaining: &mut usize) -> Result<(), String> {

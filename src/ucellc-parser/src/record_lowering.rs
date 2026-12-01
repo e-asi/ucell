@@ -44,7 +44,10 @@ impl Lower<'_>{
         }
         ast_walk::children(e,&mut |child|self.expr(child));
         let Expr::Record{name,fields}=e else{return;};
-        let Some(schema)=self.schemas.get(name).copied()else{return;};
+        let Some(schema)=self.schemas.get(name).copied()else{
+            if fields.is_empty()&&!matches!(name.as_str(),TUPLE_TYPE|CODE_CHANGE_STATE){self.error=Some(format!("unknown empty record {name}"));}
+            return;
+        };
         let base=fields.iter().position(|(field,_)|field==lc_sugar::RECORD_BASE_FIELD).map(|i|fields.remove(i).1);
         if let Some(base)=base{
             let indices=fields.iter().map(|(n,_)|schema.fields.iter().position(|p|p.name==*n)).collect::<Option<Vec<_>>>();
@@ -116,7 +119,6 @@ fn validate_cycles(items:&mut [Item])->Result<(),String>{
 }
 pub(super) fn finalize_records(program:&mut Program)->Result<(),String>{
     let schemas=program.types.iter().filter_map(|ty|match ty{TypeDecl::Struct(s)=>Some((s.name.clone(),s)),_=>None}).collect::<HashMap<_,_>>();
-    if schemas.is_empty(){return Ok(());}
     let mut defaults=HashMap::new();
     for item in &program.items{
         let Item::Function(f)=item else{continue;};
