@@ -1,10 +1,10 @@
 //! Share equivalent terminal cleanup suffixes without changing their order.
-//! This first pass handles straight-line Const/CallUnit cleanup sequences,
+//! Handles straight-line Const/Copy scalar operations and CallUnit cleanup sequences,
 //! including scalar captured arguments. Complex or recoverable paths retain
 //! their original CFG. The caller verifies the rewritten function.
 use std::collections::{BTreeMap,HashMap,HashSet};
 use crate::clone_elision::{remap_op_defs,remap_op_operands};
-use crate::nested::{BasicBlock,Block,Exit,Function,Op,Reg,defined_register_iter};
+use crate::nested::{BasicBlock,Block,Exit,Function,Op,Reg,defined_register_iter,operand_iter};
 use crate::sum_layout::ValueShape;
 
 #[derive(PartialEq,Eq)]
@@ -37,7 +37,8 @@ fn candidate(f:&Function,index:usize)->Option<(Key,Tail)>{
     if !matches!(block.operations.last(),Some(Op::CallUnit{..})){return None;}
     while start>0&&end-start<64{
         let op=&block.operations[start-1];
-        if !matches!(op,Op::Const{..}|Op::CallUnit{..}){break;}
+        if !matches!(op,Op::Const{..}|Op::CallUnit{..}|Op::Unary{..}|Op::Binary{..}|Op::Equal{..}){break;}
+        if matches!(op,Op::Unary{..}|Op::Binary{..}|Op::Equal{..})&&operand_iter(op).chain(defined_register_iter(op)).any(|r|!f.kinds.get(r.0).is_some_and(ValueShape::is_copy_value)){break;}
         if result.is_some_and(|r|defined_register_iter(op).any(|d|d==r)){break;}
         start-=1;
     }
@@ -45,7 +46,7 @@ fn candidate(f:&Function,index:usize)->Option<(Key,Tail)>{
         // Keep unrelated constants in the predecessor. A constant used
         // by a call in the suffix is eligible to move.
         let Op::Const{dest,..}=&block.operations[start]else{unreachable!()};
-        if block.operations[start+1..end].iter().any(|op|matches!(op,Op::CallUnit{args,..}if args.contains(dest))){break;}
+        if block.operations[start+1..end].iter().any(|op|operand_iter(op).any(|r|r==*dest)){break;}
         start+=1;
     }
     if end-start<2{return None;}
@@ -58,16 +59,14 @@ fn candidate(f:&Function,index:usize)->Option<(Key,Tail)>{
     let mut ops=Vec::with_capacity(suffix.len());
     for op in suffix{
         let mut op=op.clone();
-        if let Op::CallUnit{args,..}=&op{
-            for arg in args{
-                if !map.contains_key(arg){
-                    let kind=f.kinds.get(arg.0)?;
-                    // Ownership-sensitive operands retain their current CFG.
-                    if !kind.is_copy_value(){return None;}
-                    let id=Reg(defs.len()+inputs.len());
-                    map.insert(*arg,id);
-                    inputs.push(*arg);external_kinds.push(kind.clone());
-                }
+        for arg in operand_iter(&op){
+            if !map.contains_key(&arg){
+                let kind=f.kinds.get(arg.0)?;
+                // Ownership-sensitive operands retain their current CFG.
+                if !kind.is_copy_value(){return None;}
+                let id=Reg(defs.len()+inputs.len());
+                map.insert(arg,id);
+                inputs.push(arg);external_kinds.push(kind.clone());
             }
         }
         remap_op_defs(&mut op,&map);remap_op_operands(&mut op,&map);ops.push(op);
@@ -104,8 +103,12 @@ pub(crate) fn share(f:&Function)->Option<Function>{
         else if bucket.len()<64{bucket.push(Group{key,tails:vec![tail]});}
     }
     let groups:Vec<Group>=buckets.into_values().flatten().filter(|g|{
-        g.tails.len()>1
-            &&(g.tails.len()-1)*g.key.ops.len()>g.key.external_kinds.len()+usize::from(g.key.returns_value)+1
+        g.tails.len()>1&&{
+            let first=&g.tails[0];
+            let phis=(0..first.inputs.len()).filter(|&i|g.tails.iter().any(|t|t.inputs[i]!=first.inputs[i])).count()
+                +usize::from(g.tails.iter().any(|t|t.result!=first.result));
+            (g.tails.len()-1)*g.key.ops.len()>phis+1
+        }
     }).collect();
     if groups.is_empty(){return None;}
     let mut f=f.clone();

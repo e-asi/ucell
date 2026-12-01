@@ -923,7 +923,8 @@ impl Parser<'_> {
         let mut body=vec![binding(format!("{PREFIX}_{id}_choice"),Expr::UnsignedInteger(unmatched))];
         let mut selected=Vec::with_capacity(rows.len());
         let mut exhaustive=false;
-        for (index,row) in rows.into_iter().enumerate(){
+        for (index,mut row) in rows.into_iter().enumerate(){
+            let arm_body=std::mem::take(&mut row.body);
             if exhaustive{return self.fail(format!("function clause {} is unreachable",index+1));}
             let repeated=CasePattern::repeated_names(|visit|{
                 for (pattern,alias) in row.patterns.iter().zip(&row.aliases){
@@ -952,7 +953,7 @@ impl Parser<'_> {
             let mut captures=Capture::bindings();row.collect(params,&mut captures);
             let condition=with_guard(condition,row.guard.as_ref(),||captures.body.clone());
             select_arm(&mut body,&choice,condition,index);
-            captures.body.extend(row.body);
+            captures.body.extend(arm_body);
             selected.push(MatchArm{pattern:if exhaustive{Pattern::Wildcard}else{Pattern::UnsignedInteger(index as u64)},body:captures.body});
         }
         Ok(scoped(body,Expr::Case{scrutinee:Box::new(choice),arms:selected}))

@@ -870,6 +870,7 @@ impl Parser<'_>{
    let id=self.binding_id();
    let mut arms=Vec::new();
    let mut rows=Vec::new();
+   let preserve_subject=arity==1&&clauses.iter().any(|c|c.heads[0].binding.is_some());
    for clause in clauses{
     let mut combinations:Vec<Vec<CasePattern>>=vec![Vec::new()];
     for head in &clause.heads{
@@ -899,7 +900,9 @@ impl Parser<'_>{
     }
    }
    let lowered=if arity==1{
-    self.lower_list_case(Expr::Call{callee:Box::new(Expr::Variable("clone".into())),arguments:vec![Expr::Variable(param_names[0].clone())]},arms,&id)?
+    let subject=Expr::Variable(param_names[0].clone());
+    let subject=if preserve_subject{Expr::Call{callee:Box::new(Expr::Variable("clone".into())),arguments:vec![subject]}}else{subject};
+    self.lower_list_case(subject,arms,&id)?
    }else{
     self.lower_function_rows(&param_names,rows,&id)?
    };

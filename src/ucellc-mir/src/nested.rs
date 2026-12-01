@@ -2374,21 +2374,42 @@ impl<'program> Lower<'program>{
  }
  /// Prove that checked scalar arithmetic cannot fault in its inferred type.
  /// Bounds are conservative; unknown/wide ranges never authorize fusion.
- fn scalar_range(&self,expr:&Expr)->Option<(i128,i128)>{
+ fn scalar_range(&self,expr:&Expr)->Option<(ValueShape,(i128,i128))>{
   fn bounds(shape:&ValueShape)->Option<(i128,i128)>{
    let (lo,hi)=fixed_int_bounds(shape)?;Some((lo,i128::try_from(hi).ok()?))
   }
-  let kind=self.infer(expr).ok()?;
+  let (kind,left,right)=match expr{
+   Expr::Group(v)|Expr::Unary{operator:_,operand:v}=>{
+    let a=self.scalar_range(v)?;
+    (a.0.clone(),Some(a),None)
+   }
+   Expr::Binary{left,right,..}=>{
+    let a=self.scalar_range(left)?;let b=self.scalar_range(right)?;
+    let kind=Self::operand_kind(left,Some(a.0.clone()),Some(b.0.clone()))?;
+    (kind,Some(a),Some(b))
+   }
+   _=>(self.infer(expr).ok()?,None,None),
+  };
   let (min,max)=bounds(&kind)?;
+  // A numeric literal may adopt the other operand's type. For compound
+  // operands, reject a change of width instead of proving the wrong range.
+  let fits=|fact:&(ValueShape,(i128,i128)),operand:&Expr|{
+   fact.1.0>=min&&fact.1.1<=max&&(fact.0==kind||matches!(operand,Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::WideInteger(_)))
+  };
+  let (lhs_range,rhs_range)=if let Expr::Binary{left:lhs,right:rhs,..}=expr{
+   let a=left.as_ref()?;let b=right.as_ref()?;
+   if !fits(a,lhs)||!fits(b,rhs){return None;}
+   (Some(a.1),Some(b.1))
+  }else{(None,None)};
   let result=match expr{
    Expr::Integer(v)=>(i128::from(*v),i128::from(*v)),
    Expr::UnsignedInteger(v)=>(i128::from(*v),i128::from(*v)),
    Expr::WideInteger(v)=>{let n=i128::try_from(*v).ok()?;(n,n)}
    Expr::Variable(_)=>(min,max),
-   Expr::Group(v)=>self.scalar_range(v)?,
-   Expr::Unary{operator,operand} if operator=="-"=>{let (a,b)=self.scalar_range(operand)?;(b.checked_neg()?,a.checked_neg()?)}
+   Expr::Group(_)=>left?.1,
+   Expr::Unary{operator,operand} if operator=="-"=>{let _=operand;let (a,b)=left?.1;(b.checked_neg()?,a.checked_neg()?)}
    Expr::Binary{operator,left,right}=>{
-    let (a,b)=self.scalar_range(left)?;let (c,d)=self.scalar_range(right)?;
+    let _=(left,right);let (a,b)=lhs_range?;let (c,d)=rhs_range?;
     match operator.as_str(){
      "+"=>(a.checked_add(c)?,b.checked_add(d)?),
      "-"=>(a.checked_sub(d)?,b.checked_sub(c)?),
@@ -2408,20 +2429,20 @@ impl<'program> Lower<'program>{
    }
    _=>return None,
   };
-  (result.0>=min&&result.1<=max).then_some(result)
+  (result.0>=min&&result.1<=max).then_some((kind,result))
  }
  fn proven_scalar_total(&self,expr:&Expr)->bool{
   match expr{
    Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::Boolean(_)|Expr::Char(_)=>true,
    Expr::Variable(_)=>self.infer(expr).is_ok_and(|kind|kind.is_copy_value()),
    Expr::Group(v)=>self.proven_scalar_total(v),
-   Expr::Unary{operator,operand}=>self.proven_scalar_total(operand)&&match operator.as_str(){
+   Expr::Unary{operator,operand}=>match operator.as_str(){
     "-" => self.scalar_range(expr).is_some(),
-    "!"|"bnot"=>true,_=>false,
+    "!"|"bnot"=>self.proven_scalar_total(operand),_=>false,
    },
-   Expr::Binary{operator,left,right}=>self.proven_scalar_total(left)&&self.proven_scalar_total(right)&&match operator.as_str(){
+   Expr::Binary{operator,left,right}=>match operator.as_str(){
     "+"|"-"|"*"|"/"|"%"=>self.scalar_range(expr).is_some(),
-    "=="|"!="|"<"|"<="|">"|">="|"&&"|"||"|"band"|"bor"|"bxor"=>true,
+    "=="|"!="|"<"|"<="|">"|">="|"&&"|"||"|"band"|"bor"|"bxor"=>self.proven_scalar_total(left)&&self.proven_scalar_total(right),
     _=>false,
    },
    _=>false,

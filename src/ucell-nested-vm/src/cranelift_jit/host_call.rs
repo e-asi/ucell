@@ -169,7 +169,7 @@ enum Target {
     Nif { module: String, function: String },
     Pattern(Arc<heap_codec::Prepared>),
     ConstTable(Arc<ConstTable>),
-    FlatConstTable(FlatConstTable),
+    FlatConstTable(Arc<FlatConstTable>),
 }
 
 pub(super) struct Call {
@@ -192,7 +192,7 @@ pub(super) fn intern(calls: &mut Calls, name: &str, function: &Function,
     let target = if let Some((module, function)) = crate::nif::parse_nif_callee(name) {
         Target::Nif { module: module.to_owned(), function: function.to_owned() }
     } else if let Some(table) = function.const_table(name).cloned() {
-        if let Some(flat) = FlatConstTable::try_from(&table) {
+        if let Some(flat) = table.jit_encoding(FlatConstTable::try_from) {
             Target::FlatConstTable(flat)
         } else {
             Target::ConstTable(table)

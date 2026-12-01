@@ -61,6 +61,7 @@ pub enum Storage {
 #[derive(Debug)]
 pub struct ConstTable {
     registry_id: Option<u64>,
+    jit_encoding: OnceLock<Option<Arc<dyn std::any::Any+Send+Sync>>>,
     pub key_shape: ValueShape,
     pub result_shape: ValueShape,
     pub storage: Storage,
@@ -72,6 +73,11 @@ pub struct ConstTable {
 pub fn portable_result(shape:&ValueShape)->bool{!shape.contains_heap()||matches!(shape,ValueShape::HeapText|ValueShape::Atom)}
 
 impl ConstTable {
+    /// One lazy machine-word encoding per immutable table. The encoding
+    /// is reclaimed with its table and shared by all compiled call sites.
+    pub fn jit_encoding<T:std::any::Any+Send+Sync>(&self,encode:impl FnOnce(&Self)->Option<T>)->Option<Arc<T>>{
+        self.jit_encoding.get_or_init(||encode(self).map(|v|Arc::new(v) as Arc<dyn std::any::Any+Send+Sync>)).as_ref()?.clone().downcast::<T>().ok()
+    }
     pub fn from_int_entries(
         key_shape: ValueShape,
         result_shape: ValueShape,
@@ -104,7 +110,7 @@ impl ConstTable {
         } else {
             Storage::SparseInt(HashMap::with_hasher(FastBuildHasher::default()))
         };
-        Self { registry_id:None,key_shape, result_shape, storage, default }
+        Self { registry_id:None,jit_encoding:OnceLock::new(),key_shape, result_shape, storage, default }
     }
 
     pub fn from_atom_entries(
@@ -117,7 +123,7 @@ impl ConstTable {
             map.insert(k, v);
         }
         Self {
-            registry_id:None,
+            registry_id:None,jit_encoding:OnceLock::new(),
             key_shape: ValueShape::Atom,
             result_shape,
             storage: Storage::Atoms(map),
