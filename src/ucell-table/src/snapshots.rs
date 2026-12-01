@@ -1,9 +1,10 @@
 //! Per-key atomic, versioned byte snapshots for managed Actor tables.
-use super::{write, ShardedTable};
-use std::collections::hash_map::Entry;
+use super::{read, write, AlignedShard};
+use crate::fast_hash::FastBuildHasher;
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
-    Arc,
+    Arc, RwLock,
 };
 
 /// An immutable value and its revision. Cloning pins its storage.
@@ -58,9 +59,52 @@ pub enum Error {
 #[repr(align(64))]
 struct AlignedAtomicUsize(AtomicUsize);
 
+struct Slot {
+    row: Row,
+    /// Exact index in `SnapshotShard::keys` for O(1) swap-remove and O(K) pagination (AUD-04).
+    ring_idx: usize,
+}
+
+struct SnapshotShard {
+    entries: HashMap<Arc<[u8]>, Slot, FastBuildHasher>,
+    keys: Vec<Arc<[u8]>>,
+}
+
+impl SnapshotShard {
+    fn new(hasher: FastBuildHasher) -> Self {
+        Self {
+            entries: HashMap::with_hasher(hasher),
+            keys: Vec::new(),
+        }
+    }
+
+    fn insert_fresh(&mut self, key: Arc<[u8]>, row: Row) {
+        let ring_idx = self.keys.len();
+        self.keys.push(Arc::clone(&key));
+        self.entries.insert(key, Slot { row, ring_idx });
+    }
+
+    fn remove_key(&mut self, key: &[u8]) -> Option<(Arc<[u8]>, Row)> {
+        let (owned_key, slot) = self.entries.remove_entry(key)?;
+        let idx = slot.ring_idx;
+        let last = self.keys.len() - 1;
+        self.keys.swap_remove(idx);
+        if idx < last {
+            let moved_key = &self.keys[idx];
+            if let Some(moved_slot) = self.entries.get_mut(moved_key) {
+                moved_slot.ring_idx = idx;
+            }
+        }
+        Some((owned_key, slot.row))
+    }
+}
+
 pub struct SnapshotTable {
-    rows: ShardedTable<Box<[u8]>, Row>,
-    // Cache-line-isolated atomic byte quota eliminates false sharing with `rows.size`.
+    shards: Vec<AlignedShard<SnapshotShard>>,
+    shard_hash: FastBuildHasher,
+    size: AlignedAtomicUsize,
+    max_entries: usize,
+    // Cache-line-isolated atomic byte quota eliminates false sharing with `size`.
     bytes: AlignedAtomicUsize,
     max_bytes: usize,
     revisions: Vec<Revision>,
@@ -73,52 +117,62 @@ struct Revision(AtomicU64);
 
 impl SnapshotTable {
     /// Allocate the shard headers. Storage for rows is allocated on demand.
-    /// As with ShardedTable::new, shards must be positive.
     pub fn new(shards: usize, entries: usize, max_bytes: usize) -> Self {
+        assert!(shards > 0);
+        let shard_hash = FastBuildHasher::new();
         Self {
-            rows: ShardedTable::new(shards, entries),
+            shards: (0..shards)
+                .map(|_| AlignedShard(RwLock::new(SnapshotShard::new(shard_hash))))
+                .collect(),
+            shard_hash,
+            size: AlignedAtomicUsize(AtomicUsize::new(0)),
+            max_entries: entries,
             bytes: AlignedAtomicUsize(AtomicUsize::new(0)),
             max_bytes,
             revisions: (0..shards).map(|_| Revision(AtomicU64::new(0))).collect(),
         }
     }
+
+    #[inline(always)]
+    fn shard(&self, key: &[u8]) -> usize {
+        self.shard_hash.shard_index(key, self.shards.len())
+    }
+
     /// Return the configured maximum number of rows and total key/value bytes.
     pub fn limits(&self) -> (usize, usize) {
-        (self.rows.max_entries, self.max_bytes)
+        (self.max_entries, self.max_bytes)
     }
+
     /// Number of admitted rows at the time of the read.
     pub fn len(&self) -> usize {
-        self.rows.len()
+        self.size.0.load(Ordering::Acquire)
     }
+
     /// Returns true when no rows are admitted.
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+        self.len() == 0
     }
+
     /// Bucket capacity and resident logical payload after the caller detaches
     /// the table. A once-large table may still own buckets after its last erase.
     pub fn reclamation_size(&mut self) -> (usize, usize) {
         let slots = self
-            .rows
             .shards
             .iter_mut()
             .map(|shard| {
-                shard.0
-                    .get_mut()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .capacity()
+                let s = shard.0.get_mut().unwrap_or_else(|e| e.into_inner());
+                s.entries.capacity().saturating_add(s.keys.capacity())
             })
             .sum();
-        (
-            slots,
-            self.bytes.0.load(Ordering::Relaxed),
-        )
+        (slots, self.bytes.0.load(Ordering::Relaxed))
     }
 
     /// Only the Arc is copied under the read lock. The caller can copy or decode later.
     pub fn get(&self, key: &[u8]) -> Option<Row> {
-        super::read(&self.rows.shards[self.rows.shard(key)].0)
+        read(&self.shards[self.shard(key)].0)
+            .entries
             .get(key)
-            .cloned()
+            .map(|slot| slot.row.clone())
     }
 
     // Caller holds this shard's write lock.
@@ -137,9 +191,9 @@ impl SnapshotTable {
 
     #[inline]
     fn try_reserve_entry(&self) -> Result<(), Error> {
-        let prev = self.rows.size.fetch_add(1, Ordering::AcqRel);
-        if prev >= self.rows.max_entries {
-            self.rows.size.fetch_sub(1, Ordering::AcqRel);
+        let prev = self.size.0.fetch_add(1, Ordering::AcqRel);
+        if prev >= self.max_entries {
+            self.size.0.fetch_sub(1, Ordering::AcqRel);
             return Err(Error::Full);
         }
         Ok(())
@@ -173,95 +227,114 @@ impl SnapshotTable {
         bytes: Box<[u8]>,
         condition: Condition,
     ) -> Result<bool, Error> {
-        let shard = self.rows.shard(&key);
-        let mut map = write(&self.rows.shards[shard].0);
-        let slot = map.entry(key);
-        let old = match &slot {
-            Entry::Occupied(e) => Some(e.get()),
-            Entry::Vacant(_) => None,
-        };
-        match condition {
-            Condition::Absent if old.is_some() => return Ok(false),
-            Condition::Version(n) if old.map(|row| row.version) != Some(n) => return Ok(false),
-            _ => {}
-        }
-        let version = self.next_version(shard)?;
-        let old_bytes = old.map_or(0, |row| row.bytes.len());
-        let inserting = old.is_none();
-        let new_bytes = if inserting {
-            bytes
-                .len()
-                .checked_add(slot.key().len())
-                .ok_or(Error::ByteLimit)?
-        } else {
-            bytes.len()
-        };
-        if inserting {
-            self.try_reserve_entry()?;
-        }
-        if let Err(err) = self.try_adjust_bytes(old_bytes, new_bytes) {
-            if inserting {
-                self.rows.size.fetch_sub(1, Ordering::AcqRel);
+        let shard_idx = self.shard(&key);
+        let mut shard = write(&self.shards[shard_idx].0);
+        if let Some(existing) = shard.entries.get_mut(key.as_ref()) {
+            match condition {
+                Condition::Absent => return Ok(false),
+                Condition::Version(n) if existing.row.version != n => return Ok(false),
+                _ => {}
             }
+            let version = self.next_version(shard_idx)?;
+            let old_bytes = existing.row.bytes.len();
+            let new_bytes = bytes.len();
+            self.try_adjust_bytes(old_bytes, new_bytes)?;
+            let replaced = std::mem::replace(
+                &mut existing.row,
+                Row {
+                    version,
+                    bytes: Arc::from(bytes),
+                },
+            );
+            self.revisions[shard_idx].0.store(version, Ordering::Relaxed);
+            drop(shard);
+            drop(replaced);
+            drop(key);
+            return Ok(true);
+        }
+
+        // Fresh key insertion
+        if matches!(condition, Condition::Version(_)) {
+            return Ok(false);
+        }
+        let version = self.next_version(shard_idx)?;
+        let new_bytes = bytes
+            .len()
+            .checked_add(key.len())
+            .ok_or(Error::ByteLimit)?;
+        self.try_reserve_entry()?;
+        if let Err(err) = self.try_adjust_bytes(0, new_bytes) {
+            self.size.0.fetch_sub(1, Ordering::AcqRel);
             return Err(err);
         }
-        let row = Row {
-            version,
-            bytes: Arc::from(bytes),
-        };
-        let replaced = match slot {
-            Entry::Occupied(mut e) => Some(e.insert(row)),
-            Entry::Vacant(e) => {
-                e.insert(row);
-                None
-            }
-        };
-        self.revisions[shard].0.store(version, Ordering::Relaxed);
-        drop(map);
-        drop(replaced);
+        let key_arc: Arc<[u8]> = Arc::from(key);
+        shard.insert_fresh(
+            key_arc,
+            Row {
+                version,
+                bytes: Arc::from(bytes),
+            },
+        );
+        self.revisions[shard_idx].0.store(version, Ordering::Relaxed);
+        drop(shard);
         Ok(true)
     }
+
     /// Delete a matching key. Supplying a revision also checks for intervening writes.
     pub fn remove(&self, key: &[u8], version: Option<u64>) -> bool {
         let removed = {
-            let mut map = write(&self.rows.shards[self.rows.shard(key)].0);
-            if version.is_some_and(|v| map.get(key).is_none_or(|r| r.version != v)) {
+            let mut shard = write(&self.shards[self.shard(key)].0);
+            if version.is_some_and(|v| shard.entries.get(key).is_none_or(|s| s.row.version != v)) {
                 return false;
             }
-            map.remove_entry(key)
+            shard.remove_key(key)
         };
         let Some((owned_key, row)) = removed else {
             return false;
         };
         self.bytes.0
             .fetch_sub(owned_key.len() + row.bytes.len(), Ordering::AcqRel);
-        self.rows.size.fetch_sub(1, Ordering::AcqRel);
+        self.size.0.fetch_sub(1, Ordering::AcqRel);
         drop(owned_key);
         drop(row);
         true
     }
+
     /// Remove every entry across all shards, dropping storage outside shard locks.
     pub fn clear(&self) -> usize {
-        let mut total = 0usize;
-        for shard in &self.rows.shards {
-            let old = {
-                let mut map = write(&shard.0);
-                std::mem::replace(&mut *map, std::collections::HashMap::with_hasher(self.rows.shard_hash))
-            };
-            if old.is_empty() {
-                continue;
-            }
-            let count = old.len();
-            let freed: usize = old.iter().map(|(k, r)| k.len() + r.bytes.len()).sum();
-            self.bytes.0.fetch_sub(freed, Ordering::AcqRel);
-            self.rows.size.fetch_sub(count, Ordering::AcqRel);
-            total += count;
-            drop(old);
-        }
+        let (total, detached) = self.clear_detached();
+        drop(detached);
         total
     }
-    /// Bounded shard-by-shard cursor scan. Cursor 0 starts at shard 0; a
-    /// returned cursor of 0 indicates scan completion.
+
+    /// Detach all shard maps + key rings so large clears can be dropped off Actor worker threads (`AUD-05`).
+    pub fn clear_detached(&self) -> (usize, Vec<Box<dyn std::any::Any + Send>>) {
+        let mut total = 0usize;
+        let mut detached: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
+        for shard in &self.shards {
+            let old = {
+                let mut guard = write(&shard.0);
+                std::mem::replace(&mut *guard, SnapshotShard::new(self.shard_hash))
+            };
+            if old.entries.is_empty() {
+                continue;
+            }
+            let count = old.entries.len();
+            let freed: usize = old
+                .entries
+                .iter()
+                .map(|(k, slot)| k.len() + slot.row.bytes.len())
+                .sum();
+            self.bytes.0.fetch_sub(freed, Ordering::AcqRel);
+            self.size.0.fetch_sub(count, Ordering::AcqRel);
+            total += count;
+            detached.push(Box::new(old));
+        }
+        (total, detached)
+    }
+
+    /// Strict O(K)-per-page, O(N)-total shard-by-shard cursor scan via dense key ring (`AUD-04`).
+    /// Cursor 0 starts at shard 0; a returned cursor of 0 indicates scan completion.
     pub fn scan(
         &self,
         cursor: u64,
@@ -272,54 +345,64 @@ impl SnapshotTable {
             return Ok((cursor, Vec::new()));
         }
         let mut shard_idx = (cursor >> 32) as usize;
-        let mut skip = (cursor & 0xffff_ffff) as usize;
-        let mut out = Vec::new();
+        let mut offset = (cursor & 0xffff_ffff) as usize;
+        let mut out = Vec::with_capacity(limit.min(256));
         let mut remaining = max_bytes;
-        while shard_idx < self.rows.shards.len() && out.len() < limit {
-            let map = super::read(&self.rows.shards[shard_idx].0);
-            let total_in_shard = map.len();
+        while shard_idx < self.shards.len() && out.len() < limit {
+            let shard = read(&self.shards[shard_idx].0);
+            let total_in_shard = shard.keys.len();
             let mut consumed = 0usize;
-            for (k, v) in map.iter().skip(skip) {
-                if out.len() >= limit {
-                    break;
-                }
-                let entry_bytes = k.len() + v.bytes.len();
-                if entry_bytes > remaining {
-                    if out.is_empty() {
-                        return Err(Error::ByteLimit);
+            if offset < total_in_shard {
+                for key in &shard.keys[offset..] {
+                    if out.len() >= limit {
+                        break;
                     }
-                    let next_cursor = ((shard_idx as u64) << 32) | ((skip + consumed) as u64);
-                    return Ok((next_cursor, out));
+                    if let Some(slot) = shard.entries.get(key) {
+                        let entry_bytes = key.len() + slot.row.bytes.len();
+                        if entry_bytes > remaining {
+                            if out.is_empty() {
+                                return Err(Error::ByteLimit);
+                            }
+                            let next_cursor =
+                                ((shard_idx as u64) << 32) | ((offset + consumed) as u64);
+                            return Ok((next_cursor, out));
+                        }
+                        remaining -= entry_bytes;
+                        out.push((Box::from(key.as_ref()), slot.row.clone()));
+                    }
+                    consumed += 1;
                 }
-                remaining -= entry_bytes;
-                out.push((k.clone(), v.clone()));
-                consumed += 1;
             }
-            if skip + consumed < total_in_shard {
-                let next_cursor = ((shard_idx as u64) << 32) | ((skip + consumed) as u64);
+            if offset + consumed < total_in_shard {
+                let next_cursor = ((shard_idx as u64) << 32) | ((offset + consumed) as u64);
                 return Ok((next_cursor, out));
             }
             shard_idx += 1;
-            skip = 0;
+            offset = 0;
         }
-        let next_cursor = if shard_idx < self.rows.shards.len() {
+        let next_cursor = if shard_idx < self.shards.len() {
             (shard_idx as u64) << 32
         } else {
             0
         };
         Ok((next_cursor, out))
     }
+
     /// Add to an existing eight-byte big-endian i64 and return the new value.
     pub fn update_counter(&self, key: &[u8], delta: i64) -> Result<i64, Error> {
-        let shard = self.rows.shard(key);
-        let mut map = write(&self.rows.shards[shard].0);
-        let row = map.get_mut(key).ok_or(Error::InvalidCounter)?;
-        let next = row.counter()?.checked_add(delta).ok_or(Error::Overflow)?;
-        row.version = self.next_version(shard)?;
-        self.revisions[shard]
+        let shard_idx = self.shard(key);
+        let mut shard = write(&self.shards[shard_idx].0);
+        let slot = shard.entries.get_mut(key).ok_or(Error::InvalidCounter)?;
+        let next = slot.row.counter()?.checked_add(delta).ok_or(Error::Overflow)?;
+        slot.row.version = self.next_version(shard_idx)?;
+        self.revisions[shard_idx]
             .0
-            .store(row.version, Ordering::Relaxed);
-        if let Some(buf) = Arc::get_mut(&mut row.bytes) { buf.copy_from_slice(&next.to_be_bytes()); } else { row.bytes = Arc::from(next.to_be_bytes().as_slice()); }
+            .store(slot.row.version, Ordering::Relaxed);
+        if let Some(buf) = Arc::get_mut(&mut slot.row.bytes) {
+            buf.copy_from_slice(&next.to_be_bytes());
+        } else {
+            slot.row.bytes = Arc::from(next.to_be_bytes().as_slice());
+        }
         Ok(next)
     }
 }
@@ -391,7 +474,37 @@ mod tests {
                 });
             }
         });
-        assert_eq!(table.rows.len(), 10);
+        assert_eq!(table.len(), 10);
         assert_eq!(table.used_bytes(), 30);
+    }
+
+    #[test]
+    fn aud04_dense_key_ring_full_table_scan_visits_every_entry_once_in_linear_time() {
+        let t = SnapshotTable::new(16, 20_000, 10 * 1024 * 1024);
+        for i in 0..10_000u32 {
+            let k = format!("k:{i:05}");
+            t.put(k.as_bytes().into(), b"payload".as_slice().into(), Condition::Any)
+                .unwrap();
+        }
+        // Delete 2,000 keys to exercise swap_remove ring_idx updates.
+        for i in (0..10_000u32).step_by(5) {
+            let k = format!("k:{i:05}");
+            assert!(t.remove(k.as_bytes(), None));
+        }
+        assert_eq!(t.len(), 8_000);
+
+        let mut cursor = 0u64;
+        let mut seen = std::collections::HashSet::with_capacity(8_000);
+        loop {
+            let (next, page) = t.scan(cursor, 64, 1024 * 1024).unwrap();
+            for (k, _) in page {
+                assert!(seen.insert(k), "duplicate key during dense-ring pagination");
+            }
+            if next == 0 {
+                break;
+            }
+            cursor = next;
+        }
+        assert_eq!(seen.len(), 8_000);
     }
 }

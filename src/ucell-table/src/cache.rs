@@ -702,33 +702,40 @@ impl CacheTable {
     /// Per-shard clear that subtracts ONLY what each shard actually removed and
     /// drops drained memory outside the shard lock (P0-04 & P1-15).
     pub fn clear(&self) -> usize {
+        let (total, detached) = self.clear_detached();
+        drop(detached);
+        total
+    }
+
+    /// Detach all shard maps + key rings so large clears can be dropped off Actor worker threads (`AUD-05`).
+    pub fn clear_detached(&self) -> (usize, Vec<Box<dyn std::any::Any + Send>>) {
         let mut total = 0usize;
+        let mut detached: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
         for shard in self.shards.iter() {
             let (drained_entries, drained_keys) = {
                 let mut guard = shard.0.lock.write().unwrap_or_else(|e| e.into_inner());
                 if guard.entries.is_empty() {
                     continue;
                 }
-                let count = guard.entries.len();
-                let bytes: usize = guard
-                    .entries
-                    .iter()
-                    .map(|(k, e)| k.len().saturating_add(e.value.len()))
-                    .sum();
-                let entries = std::mem::replace(
+                let drained_entries = std::mem::replace(
                     &mut guard.entries,
                     HashMap::with_hasher(FastBuildHasher::new()),
                 );
-                let keys = std::mem::take(&mut guard.keys);
-                self.used_bytes.0.fetch_sub(bytes, Ordering::Release);
-                self.entry_count.0.fetch_sub(count, Ordering::Release);
-                total += count;
-                (entries, keys)
+                let drained_keys = std::mem::take(&mut guard.keys);
+                guard.expire_cursor = 0;
+                (drained_entries, drained_keys)
             };
-            drop(drained_keys);
-            drop(drained_entries);
+            let removed = drained_entries.len();
+            let freed_bytes: usize = drained_entries
+                .iter()
+                .map(|(k, e)| k.len().saturating_add(e.value.len()))
+                .sum();
+            self.used_bytes.0.fetch_sub(freed_bytes, Ordering::Release);
+            self.entry_count.0.fetch_sub(removed, Ordering::Release);
+            total += removed;
+            detached.push(Box::new((drained_entries, drained_keys)));
         }
-        total
+        (total, detached)
     }
 }
 

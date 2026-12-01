@@ -20,10 +20,32 @@ const DEDUP_PROMOTE_THRESHOLD: usize = 16;
 /// Approximate per-entry Arc/Vec pointer metadata overhead for accurate reclamation sizing (P1-04).
 const PER_OBJECT_RECLAIM_BYTES: usize = 32;
 
+/// Split memory usage breakdown for accurate attribution (`AUD-03`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TableMemoryUsage {
+    pub payload_bytes: usize,
+    pub allocated_bytes_estimate: usize,
+    pub live_objects: usize,
+    pub reserved_bytes: usize,
+}
+
+/// Dual item-count + byte budget enforced BEFORE allocating output storage (`AUD-03`).
+pub type BagLookupPage = (u64, Vec<Arc<[u8]>>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LookupBudget {
+    pub max_items: usize,
+    pub max_bytes: usize,
+}
+
+const DEFAULT_LOOKUP_MAX_ITEMS: usize = 65_536;
+
 struct BagBucket {
     items: Vec<Arc<[u8]>>,
     /// Lazily promoted in `bag` mode once `items.len() > DEDUP_PROMOTE_THRESHOLD` (P1-08).
     dedup: Option<HashSet<Arc<[u8]>, FastBuildHasher>>,
+    /// Monotonic structural version incremented on insert/delete for version-bound pagination (`AUD-03`).
+    version: u64,
 }
 
 impl BagBucket {
@@ -31,6 +53,7 @@ impl BagBucket {
         Self {
             items: vec![val],
             dedup: None,
+            version: 1,
         }
     }
 
@@ -56,6 +79,7 @@ impl BagBucket {
             }
         }
         self.items.push(val);
+        self.version = self.version.wrapping_add(1).max(1);
     }
 
     fn remove_matching(&mut self, value: &[u8], evicted: &mut Vec<Arc<[u8]>>) -> usize {
@@ -72,14 +96,12 @@ impl BagBucket {
                 i += 1;
             }
         }
+        if removed > 0 {
+            self.version = self.version.wrapping_add(1).max(1);
+        }
         removed
     }
 
-    fn reclaim_slots(&self) -> usize {
-        self.items
-            .capacity()
-            .saturating_add(self.dedup.as_ref().map_or(0, HashSet::capacity))
-    }
 }
 
 type ShardMap = HashMap<Box<[u8]>, BagBucket, FastBuildHasher>;
@@ -140,16 +162,25 @@ impl BagTable {
         self.used_bytes.load(Ordering::Acquire)
     }
 
-    pub fn reclamation_size(&mut self) -> (usize, usize) {
-        let mut slots = 0usize;
-        for s in &mut self.shards {
-            let map = s.0.get_mut().unwrap_or_else(|e| e.into_inner());
-            slots = slots.saturating_add(map.capacity());
-            for bucket in map.values() {
-                slots = slots.saturating_add(bucket.reclaim_slots());
-            }
+    /// Split memory usage breakdown without scanning shards (`AUD-03`).
+    pub fn memory_usage(&self) -> TableMemoryUsage {
+        let live_objects = self.entries.load(Ordering::Acquire);
+        let payload_bytes = self.used_bytes.load(Ordering::Acquire);
+        let allocated_bytes_estimate = payload_bytes
+            .saturating_add(live_objects.saturating_mul(PER_OBJECT_RECLAIM_BYTES))
+            .saturating_add(self.shards.len().saturating_mul(128));
+        TableMemoryUsage {
+            payload_bytes,
+            allocated_bytes_estimate,
+            live_objects,
+            reserved_bytes: self.max_bytes,
         }
+    }
+
+    pub fn reclamation_size(&mut self) -> (usize, usize) {
         let entries = self.entries.load(Ordering::Relaxed);
+        // O(1) incremental estimate avoids scanning millions of buckets on Actor exit (AUD-03/05).
+        let slots = entries.saturating_add(self.shards.len().saturating_mul(8));
         let bytes = self
             .used_bytes
             .load(Ordering::Relaxed)
@@ -243,21 +274,106 @@ impl BagTable {
         Ok(true)
     }
 
-    /// Return all values stored under `key` (bounded by `max_bytes` total payload).
+    /// Return all values stored under `key` (bounded by `max_bytes` total payload
+    /// and `DEFAULT_LOOKUP_MAX_ITEMS` item cap checked BEFORE allocating output `Vec`).
     pub fn lookup(&self, key: &[u8], max_bytes: usize) -> Result<Vec<Arc<[u8]>>, Error> {
+        self.lookup_budgeted(
+            key,
+            LookupBudget {
+                max_items: DEFAULT_LOOKUP_MAX_ITEMS,
+                max_bytes,
+            },
+        )
+    }
+
+    /// Dual item-count + byte-budget lookup checked BEFORE allocating output `Vec` (`AUD-03`).
+    pub fn lookup_budgeted(
+        &self,
+        key: &[u8],
+        budget: LookupBudget,
+    ) -> Result<Vec<Arc<[u8]>>, Error> {
         let map = self.shards[self.shard(key)].0
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let Some(bucket) = map.get(key) else {
             return Ok(Vec::new());
         };
-        let mut remaining = max_bytes;
+        if bucket.items.len() > budget.max_items {
+            return Err(Error::Full);
+        }
+        let mut total_bytes = 0usize;
+        for val in &bucket.items {
+            total_bytes = total_bytes.checked_add(val.len()).ok_or(Error::ByteLimit)?;
+            if total_bytes > budget.max_bytes {
+                return Err(Error::ByteLimit);
+            }
+        }
         let mut out = Vec::with_capacity(bucket.items.len());
         for val in &bucket.items {
-            remaining = remaining.checked_sub(val.len()).ok_or(Error::ByteLimit)?;
             out.push(Arc::clone(val));
         }
         Ok(out)
+    }
+
+    /// Version-bound paginated lookup for a single key (`AUD-03`).
+    /// Cursor `0` starts at index `0`; returned cursor `0` signals completion.
+    /// If the bucket was mutated between pages, returns `Err(Error::VersionExhausted)`.
+    pub fn lookup_page(
+        &self,
+        key: &[u8],
+        cursor: u64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<BagLookupPage, Error> {
+        if limit == 0 {
+            return Ok((cursor, Vec::new()));
+        }
+        let map = self.shards[self.shard(key)].0
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(bucket) = map.get(key) else {
+            return if cursor == 0 {
+                Ok((0, Vec::new()))
+            } else {
+                Err(Error::VersionExhausted)
+            };
+        };
+        let ver_tag = bucket.version & 0xffff_ffff;
+        let offset = if cursor == 0 {
+            0usize
+        } else {
+            let cur_ver = cursor >> 32;
+            if cur_ver != ver_tag {
+                return Err(Error::VersionExhausted);
+            }
+            (cursor & 0xffff_ffff) as usize
+        };
+        if offset >= bucket.items.len() {
+            return Ok((0, Vec::new()));
+        }
+        let slice = &bucket.items[offset..];
+        let cap = limit.min(slice.len());
+        let mut out = Vec::with_capacity(cap);
+        let mut remaining = max_bytes;
+        let mut consumed = 0usize;
+        for val in slice.iter().take(limit) {
+            if val.len() > remaining {
+                if out.is_empty() {
+                    return Err(Error::ByteLimit);
+                }
+                break;
+            }
+            remaining -= val.len();
+            out.push(Arc::clone(val));
+            consumed += 1;
+        }
+        let next_offset = offset + consumed;
+        let next_cursor = if next_offset < bucket.items.len() {
+            (ver_tag << 32) | (next_offset as u64)
+        } else {
+            0
+        };
+        Ok((next_cursor, out))
     }
 
     pub fn contains(&self, key: &[u8], value: &[u8]) -> bool {
@@ -328,7 +444,15 @@ impl BagTable {
     }
 
     pub fn clear(&self) -> usize {
+        let (total, detached) = self.clear_detached();
+        drop(detached);
+        total
+    }
+
+    /// Detach all shard maps so large clears can be dropped on the background Reclaimer (`AUD-05`).
+    pub fn clear_detached(&self) -> (usize, Vec<Box<dyn std::any::Any + Send>>) {
         let mut total_removed = 0usize;
+        let mut detached: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
         for shard in &self.shards {
             let old = {
                 let mut map = shard.0.write().unwrap_or_else(|e| e.into_inner());
@@ -346,9 +470,9 @@ impl BagTable {
             self.entries.fetch_sub(shard_entries, Ordering::AcqRel);
             self.used_bytes.fetch_sub(shard_bytes, Ordering::AcqRel);
             total_removed += shard_entries;
-            drop(old);
+            detached.push(Box::new(old));
         }
-        total_removed
+        (total_removed, detached)
     }
 }
 
@@ -424,5 +548,43 @@ mod tests {
         let (hot_slots, hot_bytes) = t.reclamation_size();
         assert!(hot_slots >= 64);
         assert!(hot_bytes > t.used_bytes());
+    }
+
+    #[test]
+    fn aud03_lookup_budget_and_versioned_pagination_protect_against_empty_binary_flood() {
+        let t = BagTable::new_duplicate_bag(4, 1000, 1024);
+        for _ in 0..200 {
+            t.insert(b(b"k"), b(b"")).unwrap();
+        }
+        // Item cap is enforced even when payload bytes == 0.
+        assert_eq!(
+            t.lookup_budgeted(b"k", LookupBudget { max_items: 50, max_bytes: 1024 }),
+            Err(Error::Full)
+        );
+        let usage = t.memory_usage();
+        assert_eq!(usage.live_objects, 200);
+        assert!(usage.allocated_bytes_estimate >= 200 * PER_OBJECT_RECLAIM_BYTES);
+
+        // Version-bound pagination traverses all 200 items in pages of 64.
+        let mut cursor = 0u64;
+        let mut collected = 0usize;
+        loop {
+            let (next, page) = t.lookup_page(b"k", cursor, 64, 1024).unwrap();
+            collected += page.len();
+            if next == 0 {
+                break;
+            }
+            cursor = next;
+        }
+        assert_eq!(collected, 200);
+
+        // Mutating the bucket invalidates an in-flight cursor cleanly instead of skipping items.
+        let (mid_cursor, _) = t.lookup_page(b"k", 0, 64, 1024).unwrap();
+        assert_ne!(mid_cursor, 0);
+        t.insert(b(b"k"), b(b"new")).unwrap();
+        assert_eq!(
+            t.lookup_page(b"k", mid_cursor, 64, 1024),
+            Err(Error::VersionExhausted)
+        );
     }
 }

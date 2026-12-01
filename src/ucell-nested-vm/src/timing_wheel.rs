@@ -71,6 +71,24 @@ struct Node<T> {
     payload: Option<T>,
 }
 
+/// Node-level work budget for a single `TimingWheel` sweep (`AUD-01`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SweepBudget {
+    pub max_scanned_nodes: usize,
+    pub max_cascaded_nodes: usize,
+    pub max_expired_nodes: usize,
+}
+
+impl Default for SweepBudget {
+    fn default() -> Self {
+        Self {
+            max_scanned_nodes: 4096,
+            max_cascaded_nodes: 1024,
+            max_expired_nodes: 256,
+        }
+    }
+}
+
 pub(crate) struct TimingWheel<T> {
     origin: Instant,
     current_tick: u64,
@@ -78,6 +96,9 @@ pub(crate) struct TimingWheel<T> {
     levels: [[Bucket; SLOTS]; LEVELS],
     bitmaps: [u64; LEVELS],
     overflow: Bucket,
+    /// Interruptible queue of higher-level / overflow buckets awaiting cascade (`AUD-01`).
+    /// Nodes remain in their original buckets until moved, so O(1) cancel & `next_due()` stay exact.
+    pending_cascade: Vec<Location>,
     nodes: Vec<Node<T>>,
     free_head: u32,
     len: usize,
@@ -96,6 +117,7 @@ impl<T> TimingWheel<T> {
             levels: [[Bucket::empty(); SLOTS]; LEVELS],
             bitmaps: [0; LEVELS],
             overflow: Bucket::empty(),
+            pending_cascade: Vec::new(),
             nodes: Vec::new(),
             free_head: NONE,
             len: 0,
@@ -233,19 +255,54 @@ impl<T> TimingWheel<T> {
     /// Never fires sub-millisecond future timers (`at > now`), and respects
     /// `limit` strictly so callers keep lock hold times bounded.
     pub(crate) fn expire_due(&mut self, now: Instant, limit: usize, out: &mut Vec<T>) -> usize {
-        if limit == 0 || self.len == 0 {
+        let budget = SweepBudget {
+            max_scanned_nodes: 4096usize.max(limit.saturating_mul(4)),
+            max_cascaded_nodes: 1024usize.max(limit.saturating_mul(2)),
+            max_expired_nodes: limit,
+        };
+        self.expire_due_budgeted(now, budget, out)
+    }
+
+    pub(crate) fn expire_due_budgeted(
+        &mut self,
+        now: Instant,
+        budget: SweepBudget,
+        out: &mut Vec<T>,
+    ) -> usize {
+        let target_tick = self.tick_of(now);
+        if self.len == 0 {
+            if target_tick > self.current_tick {
+                self.current_tick = target_tick;
+            }
+            self.pending_cascade.clear();
             return 0;
         }
+        if budget.max_expired_nodes == 0 {
+            return 0;
+        }
+
         let start_out = out.len();
-        let target_tick = self.tick_of(now);
+        let mut scanned = 0usize;
+        let mut cascaded = 0usize;
+
+        // 0. Resume any pending interrupted cascades before advancing `current_tick` (AUD-01).
+        self.drain_pending_cascades(&mut cascaded, budget.max_cascaded_nodes);
 
         // 1. Drain already-ready bucket first.
-        self.drain_ready(now, limit, out);
-        if out.len() - start_out >= limit {
+        self.drain_ready(
+            now,
+            budget.max_expired_nodes,
+            &mut scanned,
+            budget.max_scanned_nodes,
+            out,
+        );
+        if out.len() - start_out >= budget.max_expired_nodes
+            || scanned >= budget.max_scanned_nodes
+        {
             return out.len() - start_out;
         }
 
-        // 2. Advance wheel up to `target_tick`, cascading higher levels as needed.
+        // 2. Advance wheel up to `target_tick`, cascading higher levels within budget.
         let mut loop_steps = 0usize;
         const MAX_LOOP_STEPS_WITH_OUTPUT: usize = 512;
         loop {
@@ -253,16 +310,64 @@ impl<T> TimingWheel<T> {
             if loop_steps > MAX_LOOP_STEPS_WITH_OUTPUT && out.len() > start_out {
                 break;
             }
+            if !self.pending_cascade.is_empty() {
+                self.drain_pending_cascades(&mut cascaded, budget.max_cascaded_nodes);
+                if !self.pending_cascade.is_empty() {
+                    if !self.ready.is_empty() {
+                        self.drain_ready(
+                            now,
+                            budget.max_expired_nodes - (out.len() - start_out),
+                            &mut scanned,
+                            budget.max_scanned_nodes,
+                            out,
+                        );
+                    }
+                    let slot = Self::slot_for(self.current_tick, 0);
+                    if (self.bitmaps[0] & (1u64 << slot)) != 0
+                        && out.len() - start_out < budget.max_expired_nodes
+                        && scanned < budget.max_scanned_nodes
+                    {
+                        self.drain_l0_slot(
+                            slot,
+                            now,
+                            budget.max_expired_nodes - (out.len() - start_out),
+                            &mut scanned,
+                            budget.max_scanned_nodes,
+                            out,
+                        );
+                    }
+                    if out.len() > start_out || cascaded >= budget.max_cascaded_nodes || scanned >= budget.max_scanned_nodes {
+                        break;
+                    }
+                }
+            }
             if !self.ready.is_empty() {
-                self.drain_ready(now, limit - (out.len() - start_out), out);
-                if out.len() - start_out >= limit {
+                self.drain_ready(
+                    now,
+                    budget.max_expired_nodes - (out.len() - start_out),
+                    &mut scanned,
+                    budget.max_scanned_nodes,
+                    out,
+                );
+                if out.len() - start_out >= budget.max_expired_nodes
+                    || scanned >= budget.max_scanned_nodes
+                {
                     break;
                 }
             }
             let slot = Self::slot_for(self.current_tick, 0);
             if (self.bitmaps[0] & (1u64 << slot)) != 0 {
-                self.drain_l0_slot(slot, now, limit - (out.len() - start_out), out);
-                if out.len() - start_out >= limit {
+                self.drain_l0_slot(
+                    slot,
+                    now,
+                    budget.max_expired_nodes - (out.len() - start_out),
+                    &mut scanned,
+                    budget.max_scanned_nodes,
+                    out,
+                );
+                if out.len() - start_out >= budget.max_expired_nodes
+                    || scanned >= budget.max_scanned_nodes
+                {
                     break;
                 }
             }
@@ -270,9 +375,6 @@ impl<T> TimingWheel<T> {
                 break;
             }
 
-            // Fast-forward `current_tick` directly to the earliest occupied slot
-            // across ALL levels (full rotated L0 bitmap so wrapped slots are never
-            // skipped, plus L1..L3 cascade boundaries) or `target_tick`.
             let mut next_tick = target_tick;
             if self.bitmaps[0] != 0 {
                 let first_slot = (slot + 1) & (SLOTS - 1);
@@ -303,16 +405,53 @@ impl<T> TimingWheel<T> {
 
             let prev_tick = self.current_tick;
             self.current_tick = next_tick;
-            self.cascade_if_crossed(prev_tick, next_tick);
+            self.enqueue_crossed_cascades(prev_tick, next_tick);
+            self.drain_pending_cascades(&mut cascaded, budget.max_cascaded_nodes);
+            if !self.pending_cascade.is_empty() {
+                if !self.ready.is_empty() {
+                    self.drain_ready(
+                        now,
+                        budget.max_expired_nodes - (out.len() - start_out),
+                        &mut scanned,
+                        budget.max_scanned_nodes,
+                        out,
+                    );
+                }
+                let cur_slot = Self::slot_for(self.current_tick, 0);
+                if (self.bitmaps[0] & (1u64 << cur_slot)) != 0
+                    && out.len() - start_out < budget.max_expired_nodes
+                    && scanned < budget.max_scanned_nodes
+                {
+                    self.drain_l0_slot(
+                        cur_slot,
+                        now,
+                        budget.max_expired_nodes - (out.len() - start_out),
+                        &mut scanned,
+                        budget.max_scanned_nodes,
+                        out,
+                    );
+                }
+                if out.len() > start_out || scanned >= budget.max_scanned_nodes {
+                    break;
+                }
+            }
         }
 
         out.len() - start_out
     }
 
-    fn drain_ready(&mut self, now: Instant, limit: usize, out: &mut Vec<T>) {
+    fn drain_ready(
+        &mut self,
+        now: Instant,
+        limit: usize,
+        scanned: &mut usize,
+        max_scanned: usize,
+        out: &mut Vec<T>,
+    ) {
         let mut cur = self.ready.head;
         let mut emitted = 0usize;
-        while cur != NONE && emitted < limit {
+        while cur != NONE && emitted < limit && *scanned < max_scanned {
+            *scanned += 1;
             let next = self.nodes[cur as usize].next;
             if self.nodes[cur as usize].at <= now {
                 self.unlink_node(cur, Location::Ready);
@@ -327,10 +466,19 @@ impl<T> TimingWheel<T> {
         }
     }
 
-    fn drain_l0_slot(&mut self, slot: usize, now: Instant, remaining: usize, out: &mut Vec<T>) {
+    fn drain_l0_slot(
+        &mut self,
+        slot: usize,
+        now: Instant,
+        remaining: usize,
+        scanned: &mut usize,
+        max_scanned: usize,
+        out: &mut Vec<T>,
+    ) {
         let mut cur = self.levels[0][slot].head;
         let mut emitted = 0usize;
-        while cur != NONE && emitted < remaining {
+        while cur != NONE && emitted < remaining && *scanned < max_scanned {
+            *scanned += 1;
             let next = self.nodes[cur as usize].next;
             if self.nodes[cur as usize].at <= now {
                 self.unlink_node(cur, Location::Wheel { level: 0, slot: slot as u8 });
@@ -345,9 +493,7 @@ impl<T> TimingWheel<T> {
         }
     }
 
-    fn cascade_if_crossed(&mut self, prev_tick: u64, next_tick: u64) {
-        // For each higher level L (1..LEVELS), if the coarse tick (tick >> 6*L) advanced,
-        // cascade every crossed slot in that level down into lower levels / ready.
+    fn enqueue_crossed_cascades(&mut self, prev_tick: u64, next_tick: u64) {
         for level in 1..LEVELS {
             let shift = SLOT_SHIFT * level as u32;
             let prev_coarse = prev_tick >> shift;
@@ -359,44 +505,81 @@ impl<T> TimingWheel<T> {
             for step in 1..=steps {
                 let slot = ((prev_coarse + step) & SLOT_MASK) as usize;
                 if (self.bitmaps[level] & (1u64 << slot)) != 0 {
-                    self.cascade_bucket(Location::Wheel { level: level as u8, slot: slot as u8 });
+                    let loc = Location::Wheel { level: level as u8, slot: slot as u8 };
+                    if !self.pending_cascade.contains(&loc) {
+                        self.pending_cascade.push(loc);
+                    }
                 }
             }
-            // If we jumped a full wheel span (or crossed L3 wrap), also re-place overflow items.
-            if level == LEVELS - 1 && !self.overflow.is_empty() {
-                self.cascade_overflow();
+            if level == LEVELS - 1 && !self.overflow.is_empty() && !self.pending_cascade.contains(&Location::Overflow) {
+                self.pending_cascade.push(Location::Overflow);
             }
         }
     }
 
-    fn cascade_bucket(&mut self, loc: Location) {
-        let Location::Wheel { level, slot } = loc else { return };
-        let bucket = self.levels[level as usize][slot as usize];
-        self.levels[level as usize][slot as usize] = Bucket::empty();
-        self.bitmaps[level as usize] &= !(1u64 << slot);
-        let mut cur = bucket.head;
-        while cur != NONE {
-            let next = self.nodes[cur as usize].next;
-            self.nodes[cur as usize].prev = NONE;
-            self.nodes[cur as usize].next = NONE;
-            let tick = self.nodes[cur as usize].tick;
-            self.place_node(cur, tick);
-            cur = next;
+    fn drain_pending_cascades(&mut self, cascaded: &mut usize, max_cascaded: usize) {
+        while !self.pending_cascade.is_empty() && *cascaded < max_cascaded {
+            let loc = self.pending_cascade[0];
+            let finished = self.cascade_location_budgeted(loc, cascaded, max_cascaded);
+            if finished {
+                self.pending_cascade.remove(0);
+            } else {
+                break;
+            }
         }
     }
 
-    fn cascade_overflow(&mut self) {
-        let bucket = self.overflow;
-        self.overflow = Bucket::empty();
-        let mut cur = bucket.head;
-        while cur != NONE {
-            let next = self.nodes[cur as usize].next;
-            self.nodes[cur as usize].prev = NONE;
-            self.nodes[cur as usize].next = NONE;
-            let tick = self.nodes[cur as usize].tick;
-            self.place_node(cur, tick);
-            cur = next;
+    fn cascade_location_budgeted(
+        &mut self,
+        loc: Location,
+        cascaded: &mut usize,
+        max_cascaded: usize,
+    ) -> bool {
+        if loc == Location::Overflow {
+            let mut kept_head = NONE;
+            let mut kept_tail = NONE;
+            while self.overflow.head != NONE && *cascaded < max_cascaded {
+                let idx = self.overflow.head;
+                self.unlink_node(idx, Location::Overflow);
+                *cascaded += 1;
+                let tick = self.nodes[idx as usize].tick;
+                if tick >= self.current_tick && Self::level_for_delta(tick - self.current_tick).is_none() {
+                    self.nodes[idx as usize].prev = kept_tail;
+                    self.nodes[idx as usize].next = NONE;
+                    self.nodes[idx as usize].loc = Location::Overflow;
+                    if kept_tail == NONE {
+                        kept_head = idx;
+                    } else {
+                        self.nodes[kept_tail as usize].next = idx;
+                    }
+                    kept_tail = idx;
+                } else {
+                    self.place_node(idx, tick);
+                }
+            }
+            let finished = self.overflow.head == NONE;
+            if kept_head != NONE {
+                if self.overflow.head == NONE {
+                    self.overflow.head = kept_head;
+                    self.overflow.tail = kept_tail;
+                } else {
+                    let tail = self.overflow.tail;
+                    self.nodes[tail as usize].next = kept_head;
+                    self.nodes[kept_head as usize].prev = tail;
+                    self.overflow.tail = kept_tail;
+                }
+            }
+            return finished;
         }
+        let Location::Wheel { level, slot } = loc else { return true };
+        while self.levels[level as usize][slot as usize].head != NONE && *cascaded < max_cascaded {
+            let idx = self.levels[level as usize][slot as usize].head;
+            self.unlink_node(idx, loc);
+            *cascaded += 1;
+            let tick = self.nodes[idx as usize].tick;
+            self.place_node(idx, tick);
+        }
+        self.levels[level as usize][slot as usize].is_empty()
     }
 
     fn place_node(&mut self, idx: u32, tick: u64) {
@@ -799,5 +982,43 @@ mod tests {
             assert_eq!(wheel.next_due(), expected_next);
             assert_eq!(wheel.len(), live.len());
         }
+    }
+
+    #[test]
+    fn aud01_work_budget_interrupts_large_cascade_and_resumes_without_loss() {
+        let mut wheel = TimingWheel::new();
+        let base = wheel.origin;
+        // Put 2,000 timers all in the SAME L1 slot (100ms..150ms).
+        for i in 0..2000usize {
+            let at = base + Duration::from_millis(100 + (i as u64 % 50));
+            wheel.insert(at, i);
+        }
+        let budget = SweepBudget {
+            max_scanned_nodes: 256,
+            max_cascaded_nodes: 128,
+            max_expired_nodes: 100,
+        };
+        let mut fired = Vec::new();
+        let mut rounds = 0usize;
+        while !wheel.is_empty() && rounds < 200 {
+            let before = fired.len();
+            wheel.expire_due_budgeted(base + Duration::from_millis(200), budget, &mut fired);
+            assert!(fired.len() - before <= budget.max_expired_nodes);
+            rounds += 1;
+        }
+        assert!(wheel.is_empty(), "all 2000 timers must drain cleanly");
+        assert_eq!(fired.len(), 2000);
+        fired.sort_unstable();
+        fired.dedup();
+        assert_eq!(fired.len(), 2000, "no duplicate or lost timers across interrupted cascades");
+    }
+
+    #[test]
+    fn aud01_empty_wheel_advances_current_tick() {
+        let mut wheel: TimingWheel<u64> = TimingWheel::new();
+        let base = wheel.origin;
+        let mut out = Vec::new();
+        assert_eq!(wheel.expire_due(base + Duration::from_millis(500), 16, &mut out), 0);
+        assert!(wheel.current_tick >= 500);
     }
 }

@@ -128,18 +128,36 @@ fn pair_vec(entries: Vec<(Box<[u8]>, Row)>) -> Value {
     }
 }
 
+pub(super) type DetachedClear = (usize, Vec<Box<dyn std::any::Any + Send>>);
+
 pub(super) fn execute(
     table: &ManagedTable,
     op: &str,
     args: &mut [Value],
-) -> Result<Value, String> {
-    match table {
-        ManagedTable::Set(set) => execute_set(set, op, args),
-        ManagedTable::OrderedSet(ord) => execute_ordered_set(ord, op, args),
-        ManagedTable::Bag(bag) | ManagedTable::DuplicateBag(bag) => execute_bag(bag, op, args),
-        ManagedTable::ZSet(zset) => execute_zset(zset, op, args),
-        ManagedTable::Cache(cache) => execute_cache(cache, op, args),
+) -> Result<(Value, Option<DetachedClear>), String> {
+    if op == "clear" && args.is_empty() {
+        let (count, detached) = match table {
+            ManagedTable::Set(t) => t.clear_detached(),
+            ManagedTable::Bag(t) | ManagedTable::DuplicateBag(t) => t.clear_detached(),
+            ManagedTable::Cache(t) => t.clear_detached(),
+            ManagedTable::OrderedSet(t) => (t.clear(), Vec::new()),
+            ManagedTable::ZSet(t) => (t.clear(), Vec::new()),
+        };
+        let pending = if detached.is_empty() {
+            None
+        } else {
+            Some((count, detached))
+        };
+        return Ok((Value::U64(count as u64), pending));
     }
+    let val = match table {
+        ManagedTable::Set(set) => execute_set(set, op, args)?,
+        ManagedTable::OrderedSet(ord) => execute_ordered_set(ord, op, args)?,
+        ManagedTable::Bag(bag) | ManagedTable::DuplicateBag(bag) => execute_bag(bag, op, args)?,
+        ManagedTable::ZSet(zset) => execute_zset(zset, op, args)?,
+        ManagedTable::Cache(cache) => execute_cache(cache, op, args)?,
+    };
+    Ok((val, None))
 }
 
 fn execute_set(table: &SnapshotTable, op: &str, args: &mut [Value]) -> Result<Value, String> {

@@ -137,11 +137,19 @@ impl Tables {
     }
 }
 
+pub(super) enum ReclaimWork {
+    Tables(Tables),
+    /// Large cleared table storage dropped asynchronously off Actor worker threads (`AUD-05`).
+    Detached(Vec<Box<dyn std::any::Any + Send>>),
+}
+
+pub(super) const INLINE_DETACHED_ENTRIES: usize = INLINE_BUCKETS;
+
 #[derive(Default)]
 enum Worker {
     #[default]
     Dormant,
-    Running(mpsc::Sender<Tables>, JoinHandle<()>),
+    Running(mpsc::Sender<ReclaimWork>, JoinHandle<()>),
     Finished,
 }
 
@@ -168,15 +176,22 @@ impl Reclaimer {
             Worker::Finished => return Err("shared table service closed".into()),
             Worker::Dormant => {}
         }
-        let (send, receive) = mpsc::channel::<Tables>();
+        let (send, receive) = mpsc::channel::<ReclaimWork>();
         let pending = Arc::clone(&self.pending_tables);
         let thread = thread::Builder::new()
             .name("ucell-table-reclaim".into())
             .spawn(move || {
-                for tables in receive {
-                    let (count, limits) = tables.destroy();
-                    pending.fetch_sub(count, Ordering::Relaxed);
-                    release(count, limits);
+                for work in receive {
+                    match work {
+                        ReclaimWork::Tables(tables) => {
+                            let (count, limits) = tables.destroy();
+                            pending.fetch_sub(count, Ordering::Relaxed);
+                            release(count, limits);
+                        }
+                        ReclaimWork::Detached(payloads) => {
+                            drop(payloads);
+                        }
+                    }
                 }
             })
             .map_err(|e| format!("shared table reclamation thread: {e}"))?;
@@ -190,16 +205,35 @@ impl Reclaimer {
             Worker::Running(send, _) => {
                 let count = tables.table_count();
                 self.pending_tables.fetch_add(count, Ordering::Relaxed);
-                match send.send(tables) {
+                match send.send(ReclaimWork::Tables(tables)) {
                     Ok(()) => Ok(()),
                     Err(e) => {
                         self.pending_tables.fetch_sub(count, Ordering::Relaxed);
-                        Err(e.0)
+                        match e.0 {
+                            ReclaimWork::Tables(t) => Err(t),
+                            ReclaimWork::Detached(_) => unreachable!(),
+                        }
                     }
                 }
             }
             Worker::Dormant | Worker::Finished => Err(tables),
         }
+    }
+
+    /// Offload detached bulk storage (`clear_detached`) to the background destructor thread (`AUD-05`).
+    /// Falls back to synchronous drop if the worker is dormant or shutting down.
+    pub(super) fn submit_detached(&self, payloads: Vec<Box<dyn std::any::Any + Send>>) {
+        if payloads.is_empty() {
+            return;
+        }
+        let fallback = {
+            let worker = self.worker.lock().unwrap_or_else(|p| p.into_inner());
+            match &*worker {
+                Worker::Running(send, _) => send.send(ReclaimWork::Detached(payloads)).err().map(|e| e.0),
+                Worker::Dormant | Worker::Finished => Some(ReclaimWork::Detached(payloads)),
+            }
+        };
+        drop(fallback);
     }
 
     pub(super) fn finish(&self) {

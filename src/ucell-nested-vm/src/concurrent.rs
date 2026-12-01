@@ -587,7 +587,19 @@ impl Registry {
                     Value::Bool(true)
                 } else {
                     entry.check_access(owner, *creator, table::is_write_op(module, op))?;
-                    table::execute(&entry.table, op, args)?
+                    let (reply, detached) = table::execute(&entry.table, op, args)?;
+                    if let Some((count, payloads)) = detached {
+                        drop(state);
+                        if count > reclaim::INLINE_DETACHED_ENTRIES
+                            && self.prepare_reclaimer().is_ok()
+                        {
+                            self.reclaimer.submit_detached(payloads);
+                        } else {
+                            drop(payloads);
+                        }
+                        return Ok(Action::Reply(reply));
+                    }
+                    reply
                 }
             }
             Resource::Mutex(lock) => match (op, args) {
