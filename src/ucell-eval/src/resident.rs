@@ -39,6 +39,9 @@ impl Plan{
   Self::compile_image(source,file,actor,config,Arc::new(CodeImage::new(counter,release,schema,())))
  }
  fn compile_image(source:&str,file:&str,actor:&str,config:Config,image:Arc<CodeImage>)->Result<Self>{
+  Self::compile_image_aligned(source,file,actor,config,image,None)
+ }
+ fn compile_image_aligned(source:&str,file:&str,actor:&str,config:Config,image:Arc<CodeImage>,previous:Option<&Catalog>)->Result<Self>{
   crate::check_source(source)?;
   crate::service_status::validate_resident(&config.runtime)?;
   if let Some(node)=&config.runtime.node{node.validate().map_err(|e|error("arguments","E_NODE_CONFIG",e))?;}
@@ -52,7 +55,8 @@ impl Plan{
   let (ast,_)=ucellc_parser::parse_source(source,context,&[],&Default::default())
    .map_err(|errors|errors.into_iter().map(|e|Diagnostic::source("parse","E_PARSE",e.message,source,e.span)).collect::<Vec<_>>())?;
   let display_name=actor.to_owned();
-  let(ast,entry)=ucellc_mir::monomorphize::nominal::actor_entry(&ast,actor).map_err(|e|error("entry","E_ACTOR",e.0))?;let actor=entry.as_str();
+  let(mut ast,entry)=ucellc_mir::monomorphize::nominal::actor_entry(&ast,actor).map_err(|e|error("entry","E_ACTOR",e.0))?;let actor=entry.as_str();
+  if let Some(previous)=previous{previous.align_member_ids(&mut ast);}
   let local=ucellc_actor::local_actor::prepare(&ast).map_err(|e|error("actor","E_ACTOR_LANGUAGE",e.0))?;
   let catalog=Arc::new(Catalog::compile(&local,Arc::clone(&image)).map_err(|e|error("lower","E_ACTOR_CATALOG",ucellc_actor::local_actor::display_error(&format!("{e:?}"))))?);
   let root=catalog.plans().get(actor).cloned().ok_or_else(||error("entry","E_ACTOR","unknown resident Actor"))?;

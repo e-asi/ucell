@@ -24,7 +24,9 @@ fn code_change_publication_keeps_queued_calls_frozen_until_release_and_rolls_bac
   code_change(1, old) ->
    if old.total < 0 -> Err("negative balance"); _ -> Ok(State { balance: Some(old.total) }) end.
  }"#;
- let ast=ucellc_actor::local_actor::prepare(&ucellc_parser::parse(source).unwrap()).unwrap();
+ let mut parsed=ucellc_parser::parse(source).unwrap();
+ old.align_member_ids(&mut parsed);
+ let ast=ucellc_actor::local_actor::prepare(&parsed).unwrap();
  let next=Arc::new(Catalog::compile(&ast,Arc::new(CodeImage::new(2,[2;32],2,()))).unwrap());
  let (mut vm,service,first)=group(&old);
  let (mut other_vm,other_service,second)=group(&old);

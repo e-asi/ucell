@@ -155,26 +155,43 @@ impl Parser<'_> {
             return self.fail("maybe expression requires at least one body expression");
         }
 
-        let mut else_arms: Vec<list_patterns::CaseArm> = Vec::new();
+        let mut else_arms: Vec<(list_patterns::CaseArm, Option<String>)> = Vec::new();
         if self.eat("else") {
             while !self.at("end") && !self.eof() {
                 let first = self.case_pattern_with_alias()?;
                 let mut alternatives = vec![first];
                 while self.eat("|") {
+                    if alternatives.len() >= 256 {
+                        return self.fail("maybe else exceeds 256 pattern alternatives");
+                    }
                     alternatives.push(self.case_pattern_with_alias()?);
                 }
+                if alternatives.len() > 1 {
+                    let expected = alternatives[0].0.binding_names(alternatives[0].1.as_deref());
+                    if alternatives
+                        .iter()
+                        .skip(1)
+                        .any(|(p, a)| p.binding_names(a.as_deref()) != expected)
+                    {
+                        return self.fail("maybe else pattern alternatives must bind identical names");
+                    }
+                }
                 let mut iter = alternatives.into_iter();
-                let (first_pat, _) = iter.next().expect("at least one else pattern");
+                let (first_pat, first_alias) = iter.next().expect("at least one else pattern");
                 let (first_arm, control) = self.pattern_branch(first_pat, true)?;
-                let guard_template = first_arm.guard.clone();
-                let body_template = first_arm.body.clone();
-                else_arms.push(first_arm);
-                for (extra_pat, _) in iter {
-                    else_arms.push(list_patterns::CaseArm {
-                        pattern: extra_pat,
-                        guard: guard_template.clone(),
-                        body: body_template.clone(),
-                    });
+                self.charge_pattern_expansion(&first_arm.body, first_arm.guard.as_ref(), iter.len())?;
+                let guard_template = if iter.len() > 0 { first_arm.guard.clone() } else { None };
+                let body_template = if iter.len() > 0 { first_arm.body.clone() } else { Vec::new() };
+                else_arms.push((first_arm, first_alias));
+                for (extra_pat, extra_alias) in iter {
+                    else_arms.push((
+                        list_patterns::CaseArm {
+                            pattern: extra_pat,
+                            guard: guard_template.clone(),
+                            body: body_template.clone(),
+                        },
+                        extra_alias,
+                    ));
                 }
                 if self.at("end") {
                     break;
@@ -223,16 +240,38 @@ impl Parser<'_> {
                         let family = pattern_family(&arms[0].pattern);
                         let filtered: Vec<_> = else_arms
                             .iter()
-                            .filter(|arm| arm_matches_family(arm, family))
+                            .filter(|(arm, _)| arm_matches_family(arm, family))
                             .cloned()
                             .collect();
-                        if filtered.is_empty() {
-                            arms.extend(else_arms.iter().cloned());
+                        let selected = if filtered.is_empty() {
+                            else_arms.clone()
                         } else {
-                            arms.extend(filtered);
+                            filtered
+                        };
+                        let has_alias = selected.iter().any(|(_, alias)| alias.is_some());
+                        let rhs_var = format!("__ucell_maybe_rhs_{id}");
+                        for (mut arm, alias) in selected {
+                            self.charge_pattern_expansion(&arm.body, arm.guard.as_ref(), 1)?;
+                            if let Some(alias) = alias {
+                                arm.bind_reply(alias, &rhs_var);
+                            }
+                            arms.push(arm);
                         }
-                        let lowered = self.lower_list_case(rhs, arms, &id)?;
-                        body = vec![Statement::Expr(lowered)];
+                        if has_alias {
+                            let lowered =
+                                self.lower_list_case(Expr::Variable(rhs_var.clone()), arms, &id)?;
+                            body = vec![
+                                Statement::Let {
+                                    name: rhs_var,
+                                    ty: None,
+                                    value: rhs,
+                                },
+                                Statement::Expr(lowered),
+                            ];
+                        } else {
+                            let lowered = self.lower_list_case(rhs, arms, &id)?;
+                            body = vec![Statement::Expr(lowered)];
+                        }
                     }
                 }
             }

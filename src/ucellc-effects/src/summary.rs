@@ -93,7 +93,9 @@ impl Local{
                 self.expr(left);self.expr(right);
             }
             Expr::Call{callee,arguments}=>{
-                if let Expr::Variable(name)=callee.as_ref(){self.calls.insert(name.clone());}
+                let mut target=callee.as_ref();
+                while let Expr::Group(inner)|Expr::Typed{expression:inner,..}=target{target=inner;}
+                if let Expr::Variable(name)=target{self.calls.insert(name.clone());}
                 else{self.expr(callee);self.effects.add(Effects::UNKNOWN.union(Effects::MAY_FAIL));}
                 for arg in arguments{self.expr(arg);}
             }
@@ -143,10 +145,19 @@ fn builtin(name:&str)->Effects{
         "Some"|"None"|"Ok"|"Err"=>Effects::ALLOCATE,
         "len"|"str_len"|"str_eq"|"vec_capacity"|"map_has"|"assert"=>Effects::MAY_FAIL,
         "print"|"print_i64"|"print_u64"|"print_bool"=>Effects::IO.union(Effects::MAY_FAIL),
-        "call"|"receive"|"select"|"std::time::sleep_ms"=>
+        "call"|"receive"|"receive_call"|"select"|"wait_any"|"down"|"remote_down"|"node_down"|
+        "child_ready"|"receive_exit"|"receive_remote_exit"|"remote_request"|
+        "std::time::sleep_ms"|"std::process::wait_shutdown"=>
             Effects::SUSPEND.union(Effects::IO).union(Effects::MAY_FAIL),
-        "send"|"request"|"spawn"|"stop"|"cancel_request"=>
+        "spawn"|"stop"|"cancel_request"|"remote_spawn"|"remote_spawn_start"|
+        "remote_group_members"|"remote_group_join"|"remote_group_leave"=>
+            Effects::SUSPEND.union(Effects::WRITE).union(Effects::IO).union(Effects::MAY_FAIL),
+        "send"|"request"=>
             Effects::WRITE.union(Effects::IO).union(Effects::MAY_FAIL),
+        n if n.starts_with("std::fs::")||n.starts_with("std::net::")||
+            n.starts_with("std::http2::")||n.starts_with("std::http3::")||
+            n.starts_with("std::ws::")=>
+            Effects::SUSPEND.union(Effects::IO).union(Effects::MAY_FAIL),
         "clone"|"str_concat"|"str_slice"|"str_clone"|"vec_clone"|"vec_from"|
         "vec_new"|"vec_with_capacity"|"map_new"|"binary_new"|"binary_concat"|"binary_slice"=>
             Effects::ALLOCATE.union(Effects::MAY_FAIL),
@@ -172,10 +183,12 @@ pub(super) fn summarize_checked(program:&Program)->HashMap<String,Effects>{
     let functions=program.items.iter().filter_map(|item|match item{
         Item::Function(f)=>Some(f),_=>None,
     }).collect::<Vec<_>>();
-    let mut index=HashMap::new();
+    let mut by_name:HashMap<&str,Vec<usize>>=HashMap::new();
     let mut ambiguous=HashSet::new();
     for (i,&f) in functions.iter().enumerate(){
-        if index.insert(f.name.as_str(),i).is_some(){ambiguous.insert(f.name.as_str());}
+        let entry=by_name.entry(f.name.as_str()).or_default();
+        if !entry.is_empty(){ambiguous.insert(f.name.as_str());}
+        entry.push(i);
     }
     let mut effects=vec![Effects::default();functions.len()];
     let mut callers=vec![Vec::new();functions.len()];
@@ -186,11 +199,14 @@ pub(super) fn summarize_checked(program:&Program)->HashMap<String,Effects>{
         local.body(&f.body);
         if f.is_async{local.effects.add(Effects::SUSPEND);}
         for call in &local.calls{
-            if local.bindings.contains(call)||ambiguous.contains(call.as_str()){
+            if local.bindings.contains(call){
                 local.effects.add(Effects::UNKNOWN.union(Effects::MAY_FAIL));
-            }else if let Some(&target)=index.get(call.as_str()){
-                callers[target].push(i);
-                outdegree[i]+=1;
+            }else if let Some(targets)=by_name.get(call.as_str()){
+                if targets.len()>1{local.effects.add(Effects::UNKNOWN.union(Effects::MAY_FAIL));}
+                for &target in targets{
+                    callers[target].push(i);
+                    outdegree[i]+=1;
+                }
             }else{local.effects.add(builtin(call));}
         }
         effects[i]=local.effects;
@@ -220,10 +236,12 @@ pub(super) fn summarize_checked(program:&Program)->HashMap<String,Effects>{
             }
         }
     }
-    functions.iter().zip(effects).map(|(f,mut effect)|{
+    let mut out:HashMap<String,Effects>=HashMap::new();
+    for (f,mut effect) in functions.iter().zip(effects){
         if ambiguous.contains(f.name.as_str()){effect.add(Effects::UNKNOWN);}
-        (f.name.clone(),effect)
-    }).collect()
+        out.entry(f.name.clone()).and_modify(|existing|existing.add(effect)).or_insert(effect);
+    }
+    out
 }
 
 pub(super) fn expression_effects(expr:&Expr,params:&[ucellc_parser::Parameter],summaries:&HashMap<String,Effects>)->Effects{

@@ -426,6 +426,7 @@ impl Rewrite{
    Expr::Record{name,fields}=>{reserved(name)?;Expr::Record{name:name.clone(),fields:fields.iter().map(|(name,value)|{reserved(name)?;Ok((name.clone(),self.expr_with_env(value,env)?))}).collect::<Result<_>>()?}},
    Expr::Array(values)=>Expr::Array(values.iter().map(|value|self.expr_with_env(value,env)).collect::<Result<_>>()?),
    Expr::Group(value)=>Expr::Group(Box::new(self.expr_with_env(value,env)?)),
+   Expr::Typed{ty,expression}=>Expr::Typed{ty:self.ty(ty)?,expression:Box::new(self.expr_with_env(expression,env)?)},
    Expr::Index{base,index}=>Expr::Index{base:Box::new(self.expr_with_env(base,env)?),index:Box::new(self.expr_with_env(index,env)?)},
    Expr::Slice{base,start,end}=>Expr::Slice{base:Box::new(self.expr_with_env(base,env)?),start:start.as_ref().map(|v|self.expr_with_env(v,env).map(Box::new)).transpose()?,end:end.as_ref().map(|v|self.expr_with_env(v,env).map(Box::new)).transpose()?},
    _=>expr.clone(),
@@ -741,7 +742,7 @@ pub(crate) fn suspends(statement:&Statement)->bool{
  fn expr(value:&Expr)->bool{match value{
   Expr::Case{scrutinee,arms}=>expr(scrutinee)||arms.iter().any(|arm|arm.body.iter().any(suspends)),
   Expr::Unary{operator,operand}=>operator=="await"||expr(operand),
-  Expr::Group(value)|Expr::Field{base:value,..}=>expr(value),
+  Expr::Group(value)|Expr::Field{base:value,..}|Expr::Typed{expression:value,..}=>expr(value),
   Expr::Binary{left,right,..}|Expr::Index{base:left,index:right}=>expr(left)||expr(right),
   Expr::Call{callee,arguments}=>expr(callee)||arguments.iter().any(expr),Expr::Record{fields,..}=>fields.iter().any(|(_,value)|expr(value)),
   Expr::Array(values)=>values.iter().any(expr),Expr::Slice{base,start,end}=>expr(base)||start.iter().chain(end).any(|value|expr(value)),

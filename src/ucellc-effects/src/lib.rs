@@ -233,4 +233,19 @@ mod tests{
   let ast=parse("fn main() -> i64 { return await foo(); }").unwrap();
   assert!(check(&ast).iter().any(|e|e.code=="AwaitOutsideAsync"));
  }
+ #[test]
+ fn initializer_detects_parenthesized_and_stdlib_suspending_calls(){
+  let paren="async fn slow() -> i64 { return 1; } actor A { state { n: i64 = (slow)() } Ping(): i64 -> state.n. }";
+  assert!(check(&parse(paren).unwrap()).iter().any(|d|d.code=="InitializerMaySuspend"));
+  let stdlib="actor A { state { n: i64 = std::fs::size(\"x\") } Ping(): i64 -> state.n. }";
+  assert!(check(&parse(stdlib).unwrap()).iter().any(|d|d.code=="InitializerMaySuspend"));
+ }
+ #[test]
+ fn ambiguous_function_summaries_union_all_definitions(){
+  let mut ast=parse("async fn dup() -> i64 { return 1; } fn other() -> i64 { return 2; } actor A { state { n: i64 = dup() } Ping(): i64 -> state.n. }").unwrap();
+  if let Item::Function(f)=&mut ast.items[1]{f.name="dup".into();}
+  let summaries=summary::summarize(&ast).unwrap();
+  assert!(summaries["dup"].contains(summary::Effects::SUSPEND));
+  assert!(check(&ast).iter().any(|d|d.code=="InitializerMaySuspend"));
+ }
 }

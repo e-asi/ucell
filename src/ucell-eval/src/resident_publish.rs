@@ -36,7 +36,7 @@ impl Plan{
   // Recheck against the actual host profile, rather than the attached-node
   // profile used to verify resource bundles for remote spawning.
   let mut host=next.config.clone();host.runtime.native=None;
-  next=Plan::compile_image(&entry.source,&entry.source_file,&next.display_name,host,Arc::clone(&next.image))?;
+  next=Plan::compile_image_aligned(&entry.source,&entry.source_file,&next.display_name,host,Arc::clone(&next.image),Some(&self.catalog))?;
   next.config.runtime.native=self.config.runtime.native.clone();
   if next.name!=self.name||next.image.version<=self.image.version||next.image.release_id==self.image.release_id{
    return Err(error("publish","E_PUBLISH_VERSION","candidate must be a newer distinct release of the same Actor"));

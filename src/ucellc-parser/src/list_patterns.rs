@@ -587,6 +587,17 @@ impl Parser<'_> {
             while let [Token { kind: Kind::Symbol("::"), .. }, Token { kind: Kind::Ident(_), .. }, rest @ ..] = tokens {
                 tokens = rest;
             }
+            if matches!(tokens.first().map(|token| &token.kind), Some(Kind::Symbol(".." | "..="))) {
+                tokens = &tokens[1..];
+                if matches!(tokens.first().map(|token| &token.kind), Some(Kind::Symbol("-"))) {
+                    tokens = &tokens[1..];
+                }
+                if matches!(tokens.first().map(|token| &token.kind), Some(Kind::Integer(_))) {
+                    tokens = &tokens[1..];
+                } else {
+                    return false;
+                }
+            }
         }
         let assignment = |index| matches!(tokens.get(index), Some(Token { kind: Kind::Symbol("=" | ":"), .. }));
         if !matches!(tokens.first().map(|token| &token.kind), Some(Kind::Symbol("{" | "[" | "(" | "<<"))) {

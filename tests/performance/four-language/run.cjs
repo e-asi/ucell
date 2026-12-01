@@ -96,13 +96,18 @@ function build(output, needsMicro, withNative) {
     run('rustc', [...rustFlags, rustSource, '-o', rust]);
     if (needsMicro) {
         const flags = ['--cfg', 'ucell_vm'];
+        const depDirs = new Set(
+            artifacts.flatMap(x => x.filenames)
+                .filter(file => /\.(rlib|rmeta|dll|so|dylib)$/.test(file))
+                .map(file => path.dirname(file))
+        );
         for (const crate of ['ucell_nested_vm', 'ucellc_mir', 'ucellc_parser', 'ucell_allocator', 'ucellc_llvm']) {
             const files = artifacts.filter(x => x.target.name.replaceAll('-', '_') === crate)
                 .flatMap(x => x.filenames).filter(file => file.endsWith('.rlib'));
             if (files.length !== 1) throw new Error(`expected one Release library for ${crate}`);
             flags.push('--extern', `${crate}=${files[0]}`);
-            if (crate === 'ucell_nested_vm') flags.push('-L', `dependency=${path.dirname(files[0])}`);
         }
+        for (const dir of depDirs) flags.push('-L', `dependency=${dir}`);
         for (const p of nativeLinkPaths) flags.push('-L', p);
         run('rustc', [...rustFlags, ...flags, rustSource, '-o', ucell]);
     }
@@ -122,7 +127,7 @@ function build(output, needsMicro, withNative) {
         if (runtime) workers.nativeValueRuntime = runtime;
         const link = runtime ? ['-x', 'none', runtime] : [];
         if (runtime && process.platform === 'win32')
-            link.push('-fms-runtime-lib=dll', '-lkernel32', '-luserenv', '-lbcrypt', '-lntdll', '-ladvapi32');
+            link.push('-fms-runtime-lib=dll', '-lkernel32', '-luserenv', '-lbcrypt', '-lntdll', '-ladvapi32', '-lsynchronization');
         run(cpp, [...cppFlags, '-DUCELL_AOT_BENCH', ir, ...link, '-o', workers.ucell_native]);
     }
     return workers;

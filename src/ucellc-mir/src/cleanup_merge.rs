@@ -70,12 +70,12 @@ fn candidate(f:&Function,index:usize)->Option<(Key,Tail)>{
     for op in suffix{
         let mut op=op.clone();
         for arg in operand_iter(&op){
-            if !map.contains_key(&arg){
+            if let std::collections::hash_map::Entry::Vacant(entry)=map.entry(arg){
                 let kind=f.kinds.get(arg.0)?;
                 // Ownership-sensitive operands retain their current CFG.
                 if !kind.is_copy_value(){return None;}
                 let id=Reg(defs.len()+inputs.len());
-                map.insert(arg,id);
+                entry.insert(id);
                 inputs.push(arg);external_kinds.push(kind.clone());
             }
         }

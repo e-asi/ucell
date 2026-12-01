@@ -49,7 +49,7 @@ impl Parser<'_> {
         let mut depth = 0;
         for token in &self.tokens[self.pos + 1..] {
             match token.kind {
-                Kind::Symbol("{" | "(" | "[" | "<<") | Kind::Keyword("begin" | "if" | "case") => depth += 1,
+                Kind::Symbol("{" | "(" | "[" | "<<") | Kind::Keyword("begin" | "if" | "case" | "else") => depth += 1,
                 Kind::Symbol("}" | ")" | "]" | ">>") | Kind::Keyword("end") if depth != 0 => depth -= 1,
                 Kind::Symbol(separator @ ("," | ";" | "}")) if depth == 0 => return Some(separator),
                 _ => {}

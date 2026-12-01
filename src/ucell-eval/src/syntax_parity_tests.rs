@@ -440,10 +440,10 @@ struct Address {
     zip: i64,
 }
 struct Profile {
-    addr: Address,
+    addr: Option<Address>,
 }
 fn main() -> i64 {
-    p1: Option<Profile> = Some(Profile { addr: Address { zip: 90210 } });
+    p1: Option<Profile> = Some(Profile { addr: Some(Address { zip: 90210 }) });
     p2: Option<Profile> = None;
     z1 = p1?.addr?.zip ?? -1;
     z2 = p2?.addr?.zip ?? -1;
@@ -935,4 +935,40 @@ fn main()->u64{
 "#;
     let (i,b,j)=run_sync_engines(source);
     for outcome in [i,b,j]{assert_eq!(outcome.reply,Some(V::U64(42)));}
+}
+
+#[test]
+fn audit_const_table_tail_case_and_enum_local_shadowing_parity(){
+    let source=r#"
+enum Mode { a, b }
+
+fn tail_lookup(n: i64, k: i64) -> i64 {
+    if n <= 0 ->
+        return case k of
+            0 -> 10; 1 -> 11; 2 -> 12; 3 -> 13;
+            4 -> 14; 5 -> 15; 6 -> 16; 7 -> 17;
+            _ -> 99
+        end;
+    _ ->
+        return tail_lookup(n - 1, k);
+    end;
+}
+
+fn pick_mode(k: i64, a: Mode) -> Mode {
+    return case k of
+        0 -> Mode::a; 1 -> Mode::a; 2 -> Mode::a; 3 -> Mode::a;
+        4 -> Mode::a; 5 -> Mode::a; 6 -> Mode::a; 7 -> Mode::a;
+        _ -> a
+    end;
+}
+
+fn main() -> i64 {
+    t = tail_lookup(3, 5);
+    m = pick_mode(99, Mode::b);
+    mv = case m of Mode::a -> 100; Mode::b -> 200 end;
+    return t + mv;
+}
+"#;
+    let (i,b,j)=run_sync_engines(source);
+    for outcome in [i,b,j]{assert_eq!(outcome.reply,Some(V::I64(215)));}
 }

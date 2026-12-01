@@ -18,6 +18,7 @@ fn expression(value:&Expr,waiting:bool,functions:&HashSet<String>)->Expr{
   }
   Expr::Unary{operator,operand}=>Expr::Unary{operator:operator.clone(),operand:Box::new(expression(operand,false,functions))},
   Expr::Group(value)=>Expr::Group(Box::new(expression(value,waiting,functions))),
+  Expr::Typed{ty,expression:inner}=>Expr::Typed{ty:ty.clone(),expression:Box::new(expression(inner,waiting,functions))},
   Expr::Binary{operator,left,right}=>Expr::Binary{operator:operator.clone(),left:Box::new(expression(left,false,functions)),right:Box::new(expression(right,false,functions))},
   Expr::Field{base,name}=>Expr::Field{base:Box::new(expression(base,false,functions)),name:name.clone()},
   Expr::Record{name,fields}=>Expr::Record{name:name.clone(),fields:fields.iter().map(|(name,value)|(name.clone(),expression(value,false,functions))).collect()},

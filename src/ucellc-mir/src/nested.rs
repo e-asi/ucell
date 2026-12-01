@@ -497,13 +497,15 @@ impl<'program> Lower<'program>{
  }
  fn tail_case(&mut self,scrutinee:&Expr,arms:&[MatchArm])->Result<()>{
   let result=self.signature.result.clone();
-  self.lower_match(scrutinee,arms,result.as_ref(),|lower,body|{
+  if let Some(val)=self.lower_match(scrutinee,arms,result.as_ref(),|lower,body|{
    lower.body_tail(body,true)?;
    if lower.signature.result.is_some()&&lower.blocks[lower.current.0].exit.is_none(){
     return fail("tail case arm must return a value");
    }
    Ok(None)
-  })?;
+  })?{
+   self.ret(Some(val))?;
+  }
   Ok(())
  }
  fn exit(&mut self,exit:Exit)->Result<()>{
@@ -1842,13 +1844,13 @@ impl<'program> Lower<'program>{
     Some(Value::Record(vals))
    }
    (Expr::Variable(vname),ValueShape::Enum{name:ename,variants})=>{
-    let short=vname.strip_prefix(&format!("{ename}::")).unwrap_or(vname);
+    let short=vname.strip_prefix(&format!("{ename}::"))?;
     let (tag,(_,payload))=variants.iter().enumerate().find(|(_, (n,_))|n==short)?;
     if payload.is_none(){Some(Value::Variant{tag:tag as u8,payload:None})}else{None}
    }
    (Expr::Call{callee,arguments},ValueShape::Enum{name:ename,variants}) if arguments.len()==1=>{
     let Expr::Variable(vname)=callee.as_ref() else{return None;};
-    let short=vname.strip_prefix(&format!("{ename}::")).unwrap_or(vname);
+    let short=vname.strip_prefix(&format!("{ename}::"))?;
     let (tag,(_,payload))=variants.iter().enumerate().find(|(_, (n,_))|n==short)?;
     let pshape=payload.as_ref()?;
     Some(Value::Variant{tag:tag as u8,payload:Some(Box::new(Self::try_eval_const_expr(&arguments[0],pshape)?))})

@@ -2909,4 +2909,19 @@ mod tests{
  fn syn_export_resolves_before_overload_mangling(){
   assert!(parse("module test. export [f/1, f/2]. f(x: i64): i64 -> x. f(x: i64,y: i64): i64 -> x+y.").is_ok());
  }
+ #[test]
+ fn block_with_refutable_else_comma_and_top_level_range_assignment_parse(){
+  let block="fn f(opt: Option<i64>) -> i64 { Some(x) = opt else print(\"miss\"), return 0 end; return x; }";
+  assert!(parse(block).is_ok(),"refutable else block with comma should not parse as tuple");
+  let range="fn g(x: i64) -> i64 { 0..=10 = x else return -1 end; return x; }";
+  assert!(parse(range).is_ok(),"top-level range pattern assignment should parse");
+ }
+ #[test]
+ fn maybe_else_checks_alternative_bindings_and_keeps_alias(){
+  let bad="fn f(x: Option<i64>) -> i64 { return maybe Some(a) ?= x, a else Some(v) | None -> 0 end; }";
+  let errors=parse(bad).expect_err("maybe else must reject mismatched alternative bindings");
+  assert!(errors.iter().any(|e|e.message.contains("identical names")),"{errors:?}");
+  let ok="fn f(x: Option<i64>) -> i64 { return maybe Some(a) ?= x, a else whole @ None -> case whole of None -> 7; Some(_) -> 0 end end; }";
+  assert!(parse(ok).is_ok(),"maybe else alias pattern should parse");
+ }
 }

@@ -120,6 +120,7 @@ impl Migration {
         if upgrade.to != new.version {
             return Err(invalid(format!("Actor {name}: code_change targets version {}, but the release uses {}", upgrade.to, new.version)));
         }
+        old.require_upgrade_handlers(new).map_err(|error| invalid(format!("Actor {name}: {}", error.0)))?;
 
         let mut types = source.types.clone();
         let mut old_fields = actor_fields(previous, name, old);

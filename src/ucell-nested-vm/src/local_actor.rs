@@ -25,7 +25,7 @@ pub(crate) struct ActorSourceSchema{
 }
 pub struct Catalog{plans:BTreeMap<String,Arc<Plan>>,operations:BTreeMap<String,Resolved>,image:Arc<CodeImage>,sources:BTreeMap<String,ActorSourceSchema>}
 impl Catalog{
- pub(crate) fn align_member_ids(&self,program:&mut ucellc_parser::Program){
+ pub fn align_member_ids(&self,program:&mut ucellc_parser::Program){
   for item in &mut program.items{
    let ucellc_parser::Item::Actor(actor)=item else{continue;};
    let Some(plan)=self.plans.get(&actor.name)else{continue;};
