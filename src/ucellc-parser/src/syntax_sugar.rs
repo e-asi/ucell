@@ -149,28 +149,15 @@ impl Parser<'_> {
                 }
                 i += 2;
                 let expr_start = i;
-                let mut depth = 1usize;
-                let mut in_str = false;
-                while i < bytes.len() && depth > 0 {
-                    let b = bytes[i];
-                    if b == b'\\' && in_str && i + 1 < bytes.len() {
-                        i += 2;
-                        continue;
-                    }
-                    if b == b'"' { in_str = !in_str; }
-                    else if !in_str && b == b'{' { depth += 1; }
-                    else if !in_str && b == b'}' { depth -= 1; if depth == 0 { break; } }
-                    i += 1;
+                let end = ucellc_lexer::interpolation_end(inner, expr_start)
+                    .map_err(|message| Diagnostic { span: span.clone(), message: message.into() })?;
+                let expr_src = &inner[expr_start..end];
+                let offset = span.start + if multiline { 3 } else { 1 } + expr_start;
+                if expr_src.trim().is_empty() {
+                    return Err(Diagnostic { span: offset..offset+expr_src.len(), message: "empty string interpolation".into() });
                 }
-                if depth != 0 {
-                    return Err(Diagnostic { span, message: "unterminated ${...} string interpolation".into() });
-                }
-                let expr_src = inner[expr_start..i].trim();
-                if expr_src.is_empty() {
-                    return Err(Diagnostic { span, message: "empty ${} string interpolation".into() });
-                }
-                i += 1; // consume '}'
-                let expr = self.parse_interpolated_expr(expr_src, &span)?;
+                i = end + 1;
+                let expr = self.parse_interpolated_expr(expr_src, offset)?;
                 parts.push(expr);
                 continue;
             }
@@ -201,22 +188,19 @@ impl Parser<'_> {
         }))
     }
 
-    fn parse_interpolated_expr(&self, source: &str, span: &Range<usize>) -> Result<Expr, Diagnostic> {
-        let tokens = tokenize(source).map_err(|errors| Diagnostic {
-            span: span.clone(),
-            message: format!("invalid interpolation expression: {}", errors[0].message),
+    fn parse_interpolated_expr(&mut self, source: &str, offset: usize) -> Result<Expr, Diagnostic> {
+        let mut tokens = tokenize(source).map_err(|errors| {
+            let error = &errors[0];
+            Diagnostic {
+                span: offset+error.span.start..offset+error.span.end,
+                message: format!("invalid interpolation expression: {}", error.message),
+            }
         })?;
-        let mut sub = Parser::new(tokens);
-        sub.macros.source = source;
-        sub.macros.file = self.macros.file;
-        sub.macros.module = self.macros.module.clone();
-        sub.macros.function = self.macros.function.clone();
-        sub.macros.definitions = self.macros.definitions.clone();
-        let expr = sub.expression(0).map_err(|e| Diagnostic { span: span.clone(), message: e.message })?;
-        if !sub.eof() {
-            return Err(Diagnostic { span: span.clone(), message: "unexpected trailing tokens in ${...} interpolation".into() });
+        for token in &mut tokens {
+            token.span.start += offset;
+            token.span.end += offset;
         }
-        Ok(expr)
+        self.parse_interpolation_tokens(tokens)
     }
 }
 
@@ -257,6 +241,29 @@ mod sugar_tests {
         let program = parse(crlf).expect("parse multiline interpolation");
         let dbg = format!("{:?}", program.items[0]);
         assert!(!dbg.contains("\\r\\n"), "CRLF should normalize to LF: {dbg}");
+    }
+
+
+    #[test]
+    fn interpolation_shares_lexical_regions_and_lifted_functions() {
+        for source in [
+            r#"f(): String -> "${format(/* } */ 42)}"."#,
+            r#"f(): String -> "${format(c'}', '}', "}")}"."#,
+            r#"f(): String -> "${format("${format("}")}")}"."#,
+            r#"f(): String -> "${format(fn (x: i64): i64 -> x end)}"."#,
+        ] {
+            let program=parse(source).expect("parse embedded expression");
+            if source.contains("fn ("){
+                assert!(program.items.iter().any(|item|matches!(item,Item::Function(f) if is_anonymous_name(&f.name))));
+            }
+        }
+    }
+
+    #[test]
+    fn interpolation_rejects_reserved_symbols_and_reports_inner_span() {
+        let source=r#"f(): String -> "prefix ${__ucell_lambda_fake} suffix"."#;
+        let errors=parse(source).expect_err("reserved identifier");
+        assert!(errors.iter().any(|e|source.get(e.span.clone())==Some("__ucell_lambda_fake")));
     }
 
     #[test]
