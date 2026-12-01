@@ -76,6 +76,7 @@ fn head_at(heads: &str, index: usize) -> Expr {
     call(SEQUENCE_ITEM, vec![Expr::Variable(heads.into()), Expr::UnsignedInteger(index as u64)])
 }
 
+#[derive(Clone)]
 pub(super) enum ListElement {
     Binding(String),
     Literal(Pattern),
@@ -88,12 +89,14 @@ pub(super) enum ListElement {
     Variant(VariantPattern),
 }
 
+#[derive(Clone)]
 pub(super) enum CasePattern {
     Ordinary(Pattern),
     List(ListPattern),
     Aggregate(ListElement),
 }
 
+#[derive(Clone)]
 pub(super) struct CaseArm {
     pub(super) pattern: CasePattern,
     pub(super) guard: Option<Expr>,
@@ -113,12 +116,16 @@ impl CaseArm {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct RecordPattern { name: String, fields: Vec<(String, ListElement)>, id: String }
+#[derive(Clone)]
 pub(super) struct MapPattern { entries: Vec<(Expr, ListElement)>, id: String }
-pub(super) struct VariantPattern { name: String, payload: Option<Box<ListElement>>, id: String }
+#[derive(Clone)]
+pub(super) struct VariantPattern { pub(super) name: String, payload: Option<Box<ListElement>>, id: String }
 
 type VariantChoice<'a> = (usize, &'a VariantPattern, Option<&'a Expr>);
 
+#[derive(Clone)]
 struct VariantDispatch<'a> {
     choice: &'a Expr,
     unmatched: u64,
@@ -139,6 +146,7 @@ impl VariantDispatch<'_> {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct ListPattern {
     heads: Vec<ListElement>,
     tail: Option<String>,

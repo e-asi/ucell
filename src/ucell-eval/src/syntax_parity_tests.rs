@@ -246,3 +246,189 @@ fn main(): i64 ->
     assert_eq!(jit.reply, interp.reply);
     assert_eq!(jit.output, interp.output);
 }
+
+#[test]
+fn lc08_struct_defaults_and_update_syntax_parity() {
+    let source = r#"
+struct User {
+    id: u64,
+    name: String = "anon",
+    level: u64 = 1,
+    online: bool = false
+}
+fn main() -> u64 {
+    u1 = User { id: 10 };
+    assert(u1.level == 1 andalso not u1.online andalso len(u1.name) == 4);
+    u2 = User { level: u1.level + 5, online: true, ..u1 };
+    assert(u2.id == 10 andalso u2.level == 6 andalso u2.online andalso len(u2.name) == 4);
+    return u2.id + u2.level;
+}
+"#;
+    let (i, b, j) = run_sync_engines(source);
+    assert_eq!(i.reply, Some(V::U64(16)));
+    assert_eq!(b.reply, Some(V::U64(16)));
+    assert_eq!(j.reply, Some(V::U64(16)));
+}
+
+#[test]
+fn lc06_maybe_expression_short_circuit_and_else_parity() {
+    let source = r#"
+fn lookup(id: i64) -> Option<i64> {
+    if id > 0 -> Some(id * 10); _ -> None end
+}
+fn check_limit(v: i64) -> Result<i64, String> {
+    if v <= 50 -> Ok(v + 1); _ -> Err("too_large") end
+}
+fn pipeline(id: i64) -> i64 {
+    maybe
+        Some(v) ?= lookup(id),
+        Ok(final_v) ?= check_limit(v),
+        final_v
+    else
+        None -> -1;
+        Err(_) -> -2
+    end
+}
+fn main() -> i64 {
+    a = pipeline(3);   // 30 -> 31
+    b = pipeline(0);   // None -> -1
+    c = pipeline(9);   // 90 -> Err -> -2
+    // Verify `maybe` remains usable as a regular local variable name.
+    maybe: i64 = 100;
+    return a + b + c + maybe;
+}
+"#;
+    let (i, b, j) = run_sync_engines(source);
+    assert_eq!(i.reply, Some(V::I64(128)));
+    assert_eq!(b.reply, Some(V::I64(128)));
+    assert_eq!(j.reply, Some(V::I64(128)));
+}
+
+#[test]
+fn lc05_arity_overloading_and_multi_param_clauses_parity() {
+    let source = r#"
+connect(host: i64): i64 -> connect(host, 8080).
+connect(host: i64, port: i64): i64 -> connect(host, port, 5).
+connect(host: i64, port: i64, timeout: i64): i64 -> host + port + timeout.
+
+damage('physical', atk: i64, def: i64): i64 -> atk - def;
+damage('magic', atk: i64, def: i64): i64 -> atk - def / 2;
+damage('real', atk: i64, _: i64): i64 -> atk;
+damage(_, _, _): i64 -> 0.
+
+factorial(0: i64): i64 -> 1;
+factorial(n: i64): i64 when n > 0 -> n * factorial(n - 1);
+factorial(_: i64): i64 -> 0.
+
+fn main() -> i64 {
+    c1 = connect(1);          // 1 + 8080 + 5 = 8086
+    c2 = connect(2, 9000);    // 2 + 9000 + 5 = 9007
+    c3 = connect(3, 4000, 10);// 4013
+    d1 = damage('physical', 50, 20); // 30
+    d2 = damage('magic', 50, 20);    // 40
+    d3 = damage('real', 50, 20);     // 50
+    f5 = factorial(5);               // 120
+    return c1 + c2 + c3 + d1 + d2 + d3 + f5;
+}
+"#;
+    let (i, b, j) = run_sync_engines(source);
+    let expected = V::I64(8086 + 9007 + 4013 + 30 + 40 + 50 + 120);
+    assert_eq!(i.reply, Some(expected.clone()));
+    assert_eq!(b.reply, Some(expected.clone()));
+    assert_eq!(j.reply, Some(expected));
+}
+
+#[test]
+fn lc11_borrow_and_move_traversal_sugar_parity() {
+    let source = r#"
+fn main() -> i64 {
+    xs = [10, 20, 30];
+    sum_borrow = 0;
+    for x in &xs {
+        sum_borrow = sum_borrow + x;
+    }
+    doubled = [x * 2 || x <- &xs];
+    // `xs` must remain usable after `&xs` borrow traversals.
+    assert(len(xs) == 3 andalso len(doubled) == 3);
+    sum_move = 0;
+    for x in move xs {
+        sum_move = sum_move + x;
+    }
+    ys = [1, 2, 3];
+    bumped = [y + 10 || y <- move ys];
+    sum_bumped = 0;
+    for z in &bumped {
+        sum_bumped = sum_bumped + z;
+    }
+    assert(len(bumped) == 3);
+    return sum_borrow + sum_move + sum_bumped;
+}
+"#;
+    let (i, b, j) = run_sync_engines(source);
+    let expected = V::I64(60 + 60 + 36);
+    assert_eq!(i.reply, Some(expected.clone()));
+    assert_eq!(b.reply, Some(expected.clone()));
+    assert_eq!(j.reply, Some(expected));
+
+    // Ownership checker must accept `&xs` followed by post-loop use,
+    // and reject use-after-move for `for x in move xs`.
+    let ast_ok = ucellc_parser::parse(source).expect("parse ok");
+    let diags_ok = ucellc_ownership::check(&ast_ok);
+    assert!(diags_ok.is_empty(), "unexpected ownership diags: {diags_ok:?}");
+
+    let use_after_move = r#"
+fn main() -> i64 {
+    xs: Vec<i64> = [1, 2, 3];
+    total = 0;
+    for x in move xs {
+        total = total + x;
+    }
+    return total + len(xs);
+}
+"#;
+    let ast_bad = ucellc_parser::parse(use_after_move).expect("parse bad");
+    let diags_bad = ucellc_ownership::check(&ast_bad);
+    assert!(
+        !diags_bad.is_empty(),
+        "expected ownership diagnostic for use-after-move on `for x in move xs`"
+    );
+}
+
+#[test]
+fn lc13_actor_call_sugar_send_call_request() {
+    let source = r#"
+actor Counter {
+    state {
+        count: i64 = 0;
+    }
+    on Inc(delta: i64) {
+        state.count = state.count + delta;
+    }
+    on Get() -> i64 {
+        return state.count;
+    }
+}
+
+fn bump_and_read(target: ActorRef<Counter>, delta: i64) -> i64 {
+    send target.Inc(delta);
+    return call target.Get();
+}
+
+fn main() -> i64 {
+    c = spawn(Counter);
+    send c.Inc(10);
+    v1 = call c.Get();
+    v2 = bump_and_read(c, 5);
+    req = request c.Get();
+    v3 = case receive(req, Counter::Get, 2000) of
+        Ok(Some(v)) -> v;
+        _ -> -1
+    end;
+    stop(c, Counter);
+    return v1 + v2 + v3;
+}
+"#;
+    let run = evaluate(source, Mode::Program, Options::default()).expect("actor sugar run");
+    assert_eq!(run.outcome.error, None, "actor error: {:?}", run.outcome);
+    assert_eq!(run.outcome.reply, Some(V::I64(10 + 15 + 15)));
+}

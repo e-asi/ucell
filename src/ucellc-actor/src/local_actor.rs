@@ -112,23 +112,79 @@ impl Rewrite{
   Ok(Type{name:ty.name.clone(),arguments:ty.arguments.iter().map(|ty|self.ty(ty)).collect::<Result<_>>()?})
  }
  fn param(&self,param:&Parameter)->Result<Parameter>{reserved(&param.name)?;Ok(Parameter{name:param.name.clone(),ty:self.ty(&param.ty)?})}
+ fn actor_name_from_type(&self,ty:&Type)->Option<String>{
+  if matches!(ty.name.as_str(),"ActorRef"|"RemoteRef"){
+   if let [actor]=ty.arguments.as_slice(){
+    if actor.arguments.is_empty()&&self.actors.contains_key(&actor.name){return Some(actor.name.clone());}
+   }
+  }
+  for prefix in [REF_PREFIX,REMOTE_PREFIX]{
+   if let Some(rest)=ty.name.strip_prefix(prefix){
+    if self.actors.contains_key(rest){return Some(rest.to_owned());}
+   }
+  }
+  None
+ }
+ fn infer_expr_actor(&self,expr:&Expr,env:&BTreeMap<String,String>)->Option<String>{
+  match expr{
+   Expr::Group(inner)=>self.infer_expr_actor(inner,env),
+   Expr::Unary{operator,operand} if operator=="await"=>self.infer_expr_actor(operand,env),
+   Expr::Variable(name)=>env.get(name).cloned(),
+   Expr::Field{base,name}=>{
+    if let Expr::Variable(root)=base.as_ref(){
+     if root=="state"{return env.get(&format!("state.{name}")).cloned();}
+    }
+    None
+   },
+   Expr::Call{callee,arguments}=>{
+    if let Expr::Variable(op)=callee.as_ref(){
+     if matches!(op.as_str(),"spawn"|"spawn_scoped"|"self"|"remote"|"remote_spawn"){
+      if let Some(Expr::Variable(actor))=arguments.first(){
+       if self.actors.contains_key(actor){return Some(actor.clone());}
+      }
+     }
+    }
+    None
+   },
+   _=>None,
+  }
+ }
+ fn resolve_inferred_actor(&self,receiver:&Expr,handler_name:&str,arg_count:usize,env:&BTreeMap<String,String>)->Result<String>{
+  if let Some(actor)=self.infer_expr_actor(receiver,env){return Ok(actor);}
+  let mut matches=Vec::new();
+  for (actor_name,decl) in &self.actors{
+   if decl.handlers.iter().any(|h|h.name==handler_name&&h.params.len()==arg_count){
+    matches.push(actor_name.clone());
+   }
+  }
+  if matches.len()==1{return Ok(matches.remove(0));}
+  fail(format!("cannot infer Actor type for `.{handler_name}(...)`; annotate `ActorRef<Actor>` or use `Actor::{handler_name}(...)`"))
+ }
  fn function(&self,function:&Function)->Result<Function>{
+  self.function_with_env(function,&BTreeMap::new())
+ }
+ fn function_with_env(&self,function:&Function,base_env:&BTreeMap<String,String>)->Result<Function>{
   reserved(&function.name)?;
   if function.type_params.iter().any(|name|reserved_type(name)||name.starts_with(PREFIX)){return fail("reserved local Actor type parameter");}
+  let mut env=base_env.clone();
+  for p in &function.params{
+   if let Some(actor)=self.actor_name_from_type(&p.ty){env.insert(p.name.clone(),actor);}
+  }
   let mut result=function.clone();result.params=function.params.iter().map(|p|self.param(p)).collect::<Result<_>>()?;
-  result.output=function.output.as_ref().map(|ty|self.ty(ty)).transpose()?;result.body=self.body(&function.body)?;
+  result.output=function.output.as_ref().map(|ty|self.ty(ty)).transpose()?;result.body=self.body_with_env(&function.body,&env)?;
   if result.body.iter().any(suspends){result.is_async=true;}Ok(result)
  }
- fn expr(&self,expr:&Expr)->Result<Expr>{
+ fn expr(&self,expr:&Expr)->Result<Expr>{self.expr_with_env(expr,&BTreeMap::new())}
+ fn expr_with_env(&self,expr:&Expr,env:&BTreeMap<String,String>)->Result<Expr>{
   if let Expr::Case{scrutinee,arms}=expr{
-   return Ok(Expr::Case{scrutinee:Box::new(self.expr(scrutinee)?),arms:arms.iter().map(|arm|
-    Ok(MatchArm{pattern:arm.pattern.clone(),body:self.body(&arm.body)?})).collect::<Result<_>>()?});
+   return Ok(Expr::Case{scrutinee:Box::new(self.expr_with_env(scrutinee,env)?),arms:arms.iter().map(|arm|
+    Ok(MatchArm{pattern:arm.pattern.clone(),body:self.body_with_env(&arm.body,env)?})).collect::<Result<_>>()?});
   }
   if matches!(expr,Expr::Variable(name)if self.trusted_operations.contains(name)){return Ok(expr.clone());}
   // Source operations suspend implicitly where necessary. The internal await
   // node is a VM continuation detail, not the source request/reply protocol.
   if matches!(expr,Expr::Call{callee,..} if matches!(callee.as_ref(),Expr::Variable(name) if operation(name).is_some())){
-   return self.expr(&Expr::Unary{operator:"await".into(),operand:Box::new(expr.clone())});
+   return self.expr_with_env(&Expr::Unary{operator:"await".into(),operand:Box::new(expr.clone())},env);
   }
   if let Expr::Unary{operator,operand}=expr{
    if operator=="await"{
@@ -141,15 +197,15 @@ impl Rewrite{
         ("node".into(),None,selected,Vec::new())
        }else if matches!(selected,Kind::MonitorNode|Kind::NodeDown|Kind::DemonitorNode){
         if arguments.len()!=if selected==Kind::NodeDown{2}else{1}{return fail("monitor_node/demonitor_node take one argument; node_down takes monitor and timeout");}
-        ("node".into(),None,selected,arguments.iter().map(|value|self.expr(value)).collect::<Result<_>>()?)
+        ("node".into(),None,selected,arguments.iter().map(|value|self.expr_with_env(value,env)).collect::<Result<_>>()?)
        }else if selected==Kind::ReceiveRemoteExit{
         let [Expr::Variable(actor),timeout]=arguments.as_slice() else{return fail("receive_remote_exit expects current Actor type and timeout milliseconds");};
         if !self.actors.contains_key(actor){return fail("receive_remote_exit names an unknown Actor");}
-        (actor.clone(),None,selected,vec![self.expr(timeout)?])
+        (actor.clone(),None,selected,vec![self.expr_with_env(timeout,env)?])
        }else if selected==Kind::RemoteSpawn||selected==Kind::RemoteGroupMembers{
         let Some(Expr::Variable(actor))=arguments.first()else{return fail("remote_spawn/group_members require Actor type first");};
         if !self.actors.contains_key(actor)||arguments.len()!=if selected==Kind::RemoteSpawn{4}else{3}{return fail("remote_spawn expects Actor,node,entry,release; group_members expects Actor,node,group");}
-        (actor.clone(),None,selected,arguments[1..].iter().map(|value|self.expr(value)).collect::<Result<_>>()?)
+        (actor.clone(),None,selected,arguments[1..].iter().map(|value|self.expr_with_env(value,env)).collect::<Result<_>>()?)
        }else if selected==Kind::RemoteSpawnStart{
         let [Expr::Call{callee,arguments:init_args},peer,entry,release]=arguments.as_slice()else{return fail("remote_spawn_start expects Actor::Init(args),node,entry,release");};
         let Expr::Variable(selector)=callee.as_ref()else{return fail("initializer must be named")};
@@ -157,29 +213,29 @@ impl Rewrite{
         let declaration=self.actors.get(actor).ok_or_else(||CodegenError("unknown initializer Actor".into()))?;
         let initializer=declaration.handlers.iter().find(|h|h.name==name).ok_or_else(||CodegenError("unknown initializer Handler".into()))?;
         if initializer.params.len()!=init_args.len()||initializer.output!=Some(Type{name:"Result".into(),arguments:vec![plain("bool"),plain("String")]}){return fail("initializer must return Result<bool,String> with matching arguments");}
-        let mut args=vec![self.expr(peer)?,self.expr(entry)?,self.expr(release)?];args.extend(init_args.iter().map(|v|self.expr(v)).collect::<Result<Vec<_>>>()?);
+        let mut args=vec![self.expr_with_env(peer,env)?,self.expr_with_env(entry,env)?,self.expr_with_env(release,env)?];args.extend(init_args.iter().map(|v|self.expr_with_env(v,env)).collect::<Result<Vec<_>>>()?);
         (actor.into(),initializer.message_id,selected,args)
        }else if selected==Kind::RemoteGroupJoin||selected==Kind::RemoteGroupLeave{
         let[receiver,Expr::Variable(actor),group]=arguments.as_slice()else{return fail("group change expects RemoteRef,Actor,group")};
         if !self.actors.contains_key(actor){return fail("unknown group Actor");}
-        (actor.clone(),None,selected,vec![self.expr(receiver)?,self.expr(group)?])
+        (actor.clone(),None,selected,vec![self.expr_with_env(receiver,env)?,self.expr_with_env(group,env)?])
        }else if selected==Kind::RemoteDown{
         let [receiver,Expr::Variable(actor),timeout]=arguments.as_slice() else{return fail("remote_down expects RemoteMonitorRef, Actor and timeout milliseconds");};
         if !self.actors.contains_key(actor){return fail("remote_down names an unknown Actor");}
-        (actor.clone(),None,selected,vec![self.expr(receiver)?,self.expr(timeout)?])
+        (actor.clone(),None,selected,vec![self.expr_with_env(receiver,env)?,self.expr_with_env(timeout,env)?])
        }else if selected==Kind::NodeInfo{
         let [name]=arguments.as_slice() else{return fail("node_info expects one node name String");};
-        ("node".into(),None,selected,vec![self.expr(name)?])
+        ("node".into(),None,selected,vec![self.expr_with_env(name,env)?])
        }else if matches!(selected,Kind::WaitAny|Kind::WaitAnyShutdown|Kind::CancelRequest){
         if arguments.len()!=if selected==Kind::CancelRequest{1}else{2}{return fail("wait_any takes Vec<Ref>,timeout; cancel_request takes one Ref");}
-        ("ref".into(),None,selected,arguments.iter().map(|value|self.expr(value)).collect::<Result<_>>()?)
+        ("ref".into(),None,selected,arguments.iter().map(|value|self.expr_with_env(value,env)).collect::<Result<_>>()?)
        }else if selected==Kind::MakeRef||selected==Kind::RefEqual{
         if arguments.len()!=if selected==Kind::MakeRef{0}else{2}{return fail("make_ref takes no arguments; ref_eq takes two Refs");}
-        ("ref".into(),None,selected,arguments.iter().map(|value|self.expr(value)).collect::<Result<_>>()?)
+        ("ref".into(),None,selected,arguments.iter().map(|value|self.expr_with_env(value,env)).collect::<Result<_>>()?)
        }else if selected==Kind::Remote{
         let [Expr::Variable(actor),node,key]=arguments.as_slice() else{return fail("remote expects Actor, node name and export name");};
         if !self.actors.contains_key(actor){return fail("remote names an unknown Actor contract");}
-        (actor.clone(),None,selected,vec![self.expr(node)?,self.expr(key)?])
+        (actor.clone(),None,selected,vec![self.expr_with_env(node,env)?,self.expr_with_env(key,env)?])
        }else if selected==Kind::Post{
         let [receiver,reference,Expr::Call{callee,arguments}]=arguments.as_slice() else{return fail("post expects ActorRef, Ref and Actor::Handler(value) reply schema");};
         let Expr::Variable(selector)=callee.as_ref() else{return fail("post reply schema must be named");};
@@ -188,7 +244,7 @@ impl Rewrite{
         let handler=declaration.handlers.iter().find(|candidate|candidate.name==handler).ok_or_else(||CodegenError("post schema names an unknown Handler".into()))?;
         if handler.output.is_none()||arguments.len()!=1{return fail("post requires one payload matching the Handler reply type");}
         (actor.into(),Some(handler.message_id.ok_or_else(||CodegenError("post schema needs stable Handler ID".into()))?),selected,
-         vec![self.expr(receiver)?,self.expr(reference)?,self.expr(&arguments[0])?])
+         vec![self.expr_with_env(receiver,env)?,self.expr_with_env(reference,env)?,self.expr_with_env(&arguments[0],env)?])
        }else if matches!(selected,Kind::Receive|Kind::ReceiveValue){
         let expanded=if selected==Kind::ReceiveValue{let mut args=arguments.clone();args.push(Expr::UnsignedInteger(86400000));args}else{arguments.clone()};
         let [reference,Expr::Variable(selector),timeout]=expanded.as_slice() else{return fail("receive expects Ref, Actor::Handler reply schema and timeout milliseconds");};
@@ -196,7 +252,7 @@ impl Rewrite{
         let declaration=self.actors.get(actor).ok_or_else(||CodegenError("receive schema names an unknown Actor".into()))?;
         let handler=declaration.handlers.iter().find(|candidate|candidate.name==handler).ok_or_else(||CodegenError("receive schema names an unknown Handler".into()))?;
         if handler.output.is_none(){return fail("request/receive requires a value-returning Handler; use send for one-way messages");}
-        (actor.into(),Some(handler.message_id.ok_or_else(||CodegenError("receive schema needs stable Handler ID".into()))?),selected,vec![self.expr(reference)?,self.expr(timeout)?])
+        (actor.into(),Some(handler.message_id.ok_or_else(||CodegenError("receive schema needs stable Handler ID".into()))?),selected,vec![self.expr_with_env(reference,env)?,self.expr_with_env(timeout,env)?])
        }else if selected==Kind::SuperviseStart{
         let [Expr::Call{callee,arguments},policy,limit,window,timeout]=arguments.as_slice() else{return fail("supervise_start expects Actor::Init(arguments), policy, limit, window and startup timeout");};
         let Expr::Variable(selector)=callee.as_ref() else{return fail("startup Handler must be named");};
@@ -204,17 +260,17 @@ impl Rewrite{
         let declaration=self.actors.get(actor).ok_or_else(||CodegenError("unknown startup Actor".into()))?;
         let handler=declaration.handlers.iter().find(|candidate|candidate.name==handler).ok_or_else(||CodegenError("unknown startup Handler".into()))?;
         if handler.output!=Some(Type{name:"Result".into(),arguments:vec![plain("bool"),plain("String")]})||handler.params.len()!=arguments.len(){return fail("startup requires Result<bool,String> and matching arguments");}
-        let mut values=vec![self.expr(policy)?,self.expr(limit)?,self.expr(window)?,self.expr(timeout)?];
-        values.extend(arguments.iter().map(|value|self.expr(value)).collect::<Result<Vec<_>>>()?);
+        let mut values=vec![self.expr_with_env(policy,env)?,self.expr_with_env(limit,env)?,self.expr_with_env(window,env)?,self.expr_with_env(timeout,env)?];
+        values.extend(arguments.iter().map(|value|self.expr_with_env(value,env)).collect::<Result<Vec<_>>>()?);
         (actor.into(),Some(handler.message_id.ok_or_else(||CodegenError("startup Handler needs stable ID".into()))?),selected,values)
        }else if selected==Kind::SupervisionBackoff{
         let [Expr::Variable(actor),initial,max,jitter,reset]=arguments.as_slice() else{return fail("supervision_backoff expects Actor, initial/max milliseconds, jitter percent and stable reset milliseconds");};
         if !self.actors.contains_key(actor){return fail("unknown supervision Actor");}
-        (actor.clone(),None,selected,vec![self.expr(initial)?,self.expr(max)?,self.expr(jitter)?,self.expr(reset)?])
+        (actor.clone(),None,selected,vec![self.expr_with_env(initial,env)?,self.expr_with_env(max,env)?,self.expr_with_env(jitter,env)?,self.expr_with_env(reset,env)?])
        }else if selected==Kind::ChildReady{
         let [receiver,Expr::Variable(actor),timeout]=arguments.as_slice() else{return fail("child_ready expects ChildRef, Actor and timeout milliseconds");};
         if !self.actors.contains_key(actor){return fail("unknown child Actor");}
-        (actor.clone(),None,selected,vec![self.expr(receiver)?,self.expr(timeout)?])
+        (actor.clone(),None,selected,vec![self.expr_with_env(receiver,env)?,self.expr_with_env(timeout,env)?])
        }else if name=="spawn"||name=="spawn_scoped"||name=="self"{
         let [Expr::Variable(actor)]=arguments.as_slice() else{return fail("spawn/self expects one Actor name");};
         if !self.actors.contains_key(actor){return fail("spawn/self names an unknown Actor");}
@@ -222,11 +278,11 @@ impl Rewrite{
        }else if matches!(selected,Kind::Supervise|Kind::Supervision){
         let [Expr::Variable(actor),policy,limit,window]=arguments.as_slice() else{return fail(format!("{name} expects Actor, policy/strategy String, restart limit and window milliseconds"));};
         if !self.actors.contains_key(actor){return fail(format!("{name} names an unknown Actor"));}
-        (actor.clone(),None,selected,vec![self.expr(policy)?,self.expr(limit)?,self.expr(window)?])
+        (actor.clone(),None,selected,vec![self.expr_with_env(policy,env)?,self.expr_with_env(limit,env)?,self.expr_with_env(window,env)?])
        }else if selected==Kind::TrapExit{
         let [Expr::Variable(actor),enabled]=arguments.as_slice() else{return fail("trap_exit expects current Actor type and bool");};
         if !self.actors.contains_key(actor){return fail("trap_exit names an unknown Actor");}
-        (actor.clone(),None,selected,vec![self.expr(enabled)?])
+        (actor.clone(),None,selected,vec![self.expr_with_env(enabled,env)?])
        }else if matches!(selected,Kind::ReceiveExit|Kind::SupervisionInfo|Kind::SupervisionDrain){
         let [Expr::Variable(actor)]=arguments.as_slice() else{return fail(format!("{name} expects current Actor type"));};
         if !self.actors.contains_key(actor){return fail(format!("{name} names an unknown Actor"));}
@@ -234,45 +290,55 @@ impl Rewrite{
        }else if selected==Kind::Whereis{
         let [Expr::Variable(actor),key]=arguments.as_slice() else{return fail("whereis expects Actor and name String");};
         if !self.actors.contains_key(actor){return fail("whereis names an unknown Actor");}
-        (actor.clone(),None,selected,vec![self.expr(key)?])
+        (actor.clone(),None,selected,vec![self.expr_with_env(key,env)?])
        }else if selected==Kind::ControllingProcess{
         let [receiver,Expr::Variable(actor),socket]=arguments.as_slice()else{return fail("controlling_process expects ActorRef, Actor type and socket handle");};
         if !self.actors.contains_key(actor){return fail("unknown socket controller Actor");}
-        (actor.clone(),None,selected,vec![self.expr(receiver)?,self.expr(socket)?])
+        (actor.clone(),None,selected,vec![self.expr_with_env(receiver,env)?,self.expr_with_env(socket,env)?])
        }else if matches!(selected,Kind::Exit|Kind::Register|Kind::Unregister){
         let [receiver,Expr::Variable(actor),reason]=arguments.as_slice() else{return fail("operation expects ActorRef, Actor name and String");};
         if !self.actors.contains_key(actor){return fail("operation names an unknown Actor");}
-        (actor.clone(),None,selected,vec![self.expr(receiver)?,self.expr(reason)?])
+        (actor.clone(),None,selected,vec![self.expr_with_env(receiver,env)?,self.expr_with_env(reason,env)?])
        }else if selected==Kind::CancelTimer{
         let [timer_id]=arguments.as_slice() else{return fail("cancel_timer expects timer_id: u64");};
-        ("ref".into(),None,selected,vec![self.expr(timer_id)?])
+        ("ref".into(),None,selected,vec![self.expr_with_env(timer_id,env)?])
        }else if selected==Kind::SendAfter{
         let [delay_ms,receiver,message]=arguments.as_slice() else{return fail("send_after expects delay_ms, ActorRef and Actor::Handler(arguments)");};
         let Expr::Call{callee,arguments}=message else{return fail("message selector must be Actor::Handler(arguments)");};
         let Expr::Variable(selector)=callee.as_ref() else{return fail("message selector must be named");};
-        let (actor,handler)=selector.rsplit_once("::").ok_or_else(||CodegenError("message selector must name its Actor".into()))?;
+        let (raw_actor,handler)=selector.rsplit_once("::").ok_or_else(||CodegenError("message selector must name its Actor".into()))?;
+        let inferred_actor;
+        let actor=if raw_actor=="__ucell_infer_actor__"{
+         inferred_actor=self.resolve_inferred_actor(receiver,handler,arguments.len(),env)?;
+         inferred_actor.as_str()
+        }else{raw_actor};
         let declaration=self.actors.get(actor).ok_or_else(||CodegenError("unknown message Actor".into()))?;
         let handler=declaration.handlers.iter().find(|candidate|candidate.name==handler).ok_or_else(||CodegenError("unknown Actor Handler".into()))?;
         if arguments.len()!=handler.params.len(){return fail("message argument count differs from Handler");}
         let id=handler.message_id.ok_or_else(||CodegenError("local Actor Handler requires stable ID".into()))?;
-        let mut args=vec![self.expr(receiver)?,self.expr(delay_ms)?];
-        args.extend(arguments.iter().map(|value|self.expr(value)).collect::<Result<Vec<_>>>()?);
+        let mut args=vec![self.expr_with_env(receiver,env)?,self.expr_with_env(delay_ms,env)?];
+        args.extend(arguments.iter().map(|value|self.expr_with_env(value,env)).collect::<Result<Vec<_>>>()?);
         (actor.to_owned(),Some(id),selected,args)
        }else if !matches!(selected,Kind::Send|Kind::Call|Kind::Request|Kind::TryRequest|Kind::RemoteRequest){
         let [receiver,Expr::Variable(actor)]=arguments.as_slice() else{return fail("stop expects ActorRef and Actor name");};
         if !self.actors.contains_key(actor){return fail("operation names an unknown Actor");}
-        (actor.clone(),None,selected,vec![self.expr(receiver)?])
+        (actor.clone(),None,selected,vec![self.expr_with_env(receiver,env)?])
        }else{
         let [receiver,message]=arguments.as_slice() else{return fail("send/call expects ActorRef and Actor::Handler(arguments)");};
         let Expr::Call{callee,arguments}=message else{return fail("message selector must be Actor::Handler(arguments)");};
         let Expr::Variable(selector)=callee.as_ref() else{return fail("message selector must be named");};
-        let (actor,handler)=selector.rsplit_once("::").ok_or_else(||CodegenError("message selector must name its Actor".into()))?;
+        let (raw_actor,handler)=selector.rsplit_once("::").ok_or_else(||CodegenError("message selector must name its Actor".into()))?;
+        let inferred_actor;
+        let actor=if raw_actor=="__ucell_infer_actor__"{
+         inferred_actor=self.resolve_inferred_actor(receiver,handler,arguments.len(),env)?;
+         inferred_actor.as_str()
+        }else{raw_actor};
         let declaration=self.actors.get(actor).ok_or_else(||CodegenError("unknown message Actor".into()))?;
         let handler=declaration.handlers.iter().find(|candidate|candidate.name==handler).ok_or_else(||CodegenError("unknown Actor Handler".into()))?;
         if arguments.len()!=handler.params.len(){return fail("message argument count differs from Handler");}
         if matches!(selected,Kind::Request|Kind::TryRequest|Kind::RemoteRequest)&&handler.output.is_none(){return fail("request requires a value-returning Handler");}
         let id=handler.message_id.ok_or_else(||CodegenError("local Actor Handler requires stable ID".into()))?;
-        let mut args=vec![self.expr(receiver)?];args.extend(arguments.iter().map(|value|self.expr(value)).collect::<Result<Vec<_>>>()?);
+        let mut args=vec![self.expr_with_env(receiver,env)?];args.extend(arguments.iter().map(|value|self.expr_with_env(value,env)).collect::<Result<Vec<_>>>()?);
         (actor.to_owned(),Some(id),selected,args)
        };
        if matches!(kind,Kind::Send|Kind::Request|Kind::Receive){
@@ -285,35 +351,47 @@ impl Rewrite{
     }
    }
   }
-  if let Some(mapped)=ucellc_parser::comprehension::map_children(expr,&mut |value|self.expr(value)){return mapped;}
+  if let Some(mapped)=ucellc_parser::comprehension::map_children(expr,&mut |value|self.expr_with_env(value,env)){return mapped;}
   Ok(match expr{
    Expr::Variable(name)=>{reserved(name)?;expr.clone()},
    Expr::Call{callee,arguments}=>{
     if matches!(callee.as_ref(),Expr::Variable(name) if operation(name).is_some()){return fail("local Actor operations must be awaited");}
-    Expr::Call{callee:Box::new(self.expr(callee)?),arguments:arguments.iter().map(|value|self.expr(value)).collect::<Result<_>>()?}
+    Expr::Call{callee:Box::new(self.expr_with_env(callee,env)?),arguments:arguments.iter().map(|value|self.expr_with_env(value,env)).collect::<Result<_>>()?}
    },
-   Expr::Unary{operator,operand}=>Expr::Unary{operator:operator.clone(),operand:Box::new(self.expr(operand)?)},
-   Expr::Binary{operator,left,right}=>Expr::Binary{operator:operator.clone(),left:Box::new(self.expr(left)?),right:Box::new(self.expr(right)?)},
-   Expr::Field{base,name}=>{reserved(name)?;Expr::Field{base:Box::new(self.expr(base)?),name:name.clone()}},
-   Expr::Record{name,fields}=>{reserved(name)?;Expr::Record{name:name.clone(),fields:fields.iter().map(|(name,value)|{reserved(name)?;Ok((name.clone(),self.expr(value)?))}).collect::<Result<_>>()?}},
-   Expr::Array(values)=>Expr::Array(values.iter().map(|value|self.expr(value)).collect::<Result<_>>()?),
-   Expr::Group(value)=>Expr::Group(Box::new(self.expr(value)?)),
-   Expr::Index{base,index}=>Expr::Index{base:Box::new(self.expr(base)?),index:Box::new(self.expr(index)?)},
-   Expr::Slice{base,start,end}=>Expr::Slice{base:Box::new(self.expr(base)?),start:start.as_ref().map(|v|self.expr(v).map(Box::new)).transpose()?,end:end.as_ref().map(|v|self.expr(v).map(Box::new)).transpose()?},
+   Expr::Unary{operator,operand}=>Expr::Unary{operator:operator.clone(),operand:Box::new(self.expr_with_env(operand,env)?)},
+   Expr::Binary{operator,left,right}=>Expr::Binary{operator:operator.clone(),left:Box::new(self.expr_with_env(left,env)?),right:Box::new(self.expr_with_env(right,env)?)},
+   Expr::Field{base,name}=>{reserved(name)?;Expr::Field{base:Box::new(self.expr_with_env(base,env)?),name:name.clone()}},
+   Expr::Record{name,fields}=>{reserved(name)?;Expr::Record{name:name.clone(),fields:fields.iter().map(|(name,value)|{reserved(name)?;Ok((name.clone(),self.expr_with_env(value,env)?))}).collect::<Result<_>>()?}},
+   Expr::Array(values)=>Expr::Array(values.iter().map(|value|self.expr_with_env(value,env)).collect::<Result<_>>()?),
+   Expr::Group(value)=>Expr::Group(Box::new(self.expr_with_env(value,env)?)),
+   Expr::Index{base,index}=>Expr::Index{base:Box::new(self.expr_with_env(base,env)?),index:Box::new(self.expr_with_env(index,env)?)},
+   Expr::Slice{base,start,end}=>Expr::Slice{base:Box::new(self.expr_with_env(base,env)?),start:start.as_ref().map(|v|self.expr_with_env(v,env).map(Box::new)).transpose()?,end:end.as_ref().map(|v|self.expr_with_env(v,env).map(Box::new)).transpose()?},
    _=>expr.clone(),
   })
  }
- fn body(&self,body:&[Statement])->Result<Vec<Statement>>{
-  body.iter().map(|statement|Ok(match statement{
-   Statement::Let{name,ty,value}=>{reserved(name)?;Statement::Let{name:name.clone(),ty:ty.as_ref().map(|ty|self.ty(ty)).transpose()?,value:self.expr(value)?}},
-   Statement::Expr(value)=>Statement::Expr(self.expr(value)?),Statement::Return(value)=>Statement::Return(value.as_ref().map(|v|self.expr(v)).transpose()?),
-   Statement::Block(body)=>Statement::Block(self.body(body)?),
-   Statement::If{condition,then_body,else_body}=>Statement::If{condition:self.expr(condition)?,then_body:self.body(then_body)?,else_body:self.body(else_body)?},
-   Statement::While{condition,body}=>Statement::While{condition:self.expr(condition)?,body:self.body(body)?},
-   Statement::For{name,iterable,body}=>{reserved(name)?;Statement::For{name:name.clone(),iterable:self.expr(iterable)?,body:self.body(body)?}},
-   Statement::Match{scrutinee,arms}=>Statement::Match{scrutinee:self.expr(scrutinee)?,arms:arms.iter().map(|arm|Ok(MatchArm{pattern:arm.pattern.clone(),body:self.body(&arm.body)?})).collect::<Result<_>>()?},
-   Statement::Break|Statement::Continue=>statement.clone(),
-  })).collect()
+ fn body_with_env(&self,body:&[Statement],env:&BTreeMap<String,String>)->Result<Vec<Statement>>{
+  let mut local=env.clone();
+  let mut out=Vec::with_capacity(body.len());
+  for statement in body{
+   out.push(match statement{
+    Statement::Let{name,ty,value}=>{
+     reserved(name)?;
+     let inferred=ty.as_ref().and_then(|t|self.actor_name_from_type(t)).or_else(||self.infer_expr_actor(value,&local));
+     let rewritten=Statement::Let{name:name.clone(),ty:ty.as_ref().map(|ty|self.ty(ty)).transpose()?,value:self.expr_with_env(value,&local)?};
+     if let Some(actor)=inferred{local.insert(name.clone(),actor);}
+     rewritten
+    },
+    Statement::Expr(value)=>Statement::Expr(self.expr_with_env(value,&local)?),
+    Statement::Return(value)=>Statement::Return(value.as_ref().map(|v|self.expr_with_env(v,&local)).transpose()?),
+    Statement::Block(body)=>Statement::Block(self.body_with_env(body,&local)?),
+    Statement::If{condition,then_body,else_body}=>Statement::If{condition:self.expr_with_env(condition,&local)?,then_body:self.body_with_env(then_body,&local)?,else_body:self.body_with_env(else_body,&local)?},
+    Statement::While{condition,body}=>Statement::While{condition:self.expr_with_env(condition,&local)?,body:self.body_with_env(body,&local)?},
+    Statement::For{name,iterable,body}=>{reserved(name)?;Statement::For{name:name.clone(),iterable:self.expr_with_env(iterable,&local)?,body:self.body_with_env(body,&local)?}},
+    Statement::Match{scrutinee,arms}=>Statement::Match{scrutinee:self.expr_with_env(scrutinee,&local)?,arms:arms.iter().map(|arm|Ok(MatchArm{pattern:arm.pattern.clone(),body:self.body_with_env(&arm.body,&local)?})).collect::<Result<_>>()?},
+    Statement::Break|Statement::Continue=>statement.clone(),
+   });
+  }
+  Ok(out)
  }
 }
 pub fn prepare(program:&Program)->Result<Prepared>{
@@ -390,8 +468,13 @@ fn prepare_stage(program:&Program,ready:bool,signatures_only:bool,previous:Optio
   },
   Item::Actor(actor)=>{
    reserved(&actor.name)?;actor.params=actor.params.iter().map(|p|rewrite.param(p)).collect::<Result<_>>()?;
-   for field in &mut actor.state{reserved(&field.name)?;field.ty=rewrite.ty(&field.ty)?;field.initial=rewrite.expr(&field.initial)?;}
-   actor.handlers=actor.handlers.iter().map(|f|rewrite.function(f)).collect::<Result<_>>()?;
+   let mut state_env=BTreeMap::new();
+   for field in &mut actor.state{
+    reserved(&field.name)?;
+    if let Some(target)=rewrite.actor_name_from_type(&field.ty){state_env.insert(format!("state.{}",field.name),target);}
+    field.ty=rewrite.ty(&field.ty)?;field.initial=rewrite.expr(&field.initial)?;
+   }
+   actor.handlers=actor.handlers.iter().map(|f|rewrite.function_with_env(f,&state_env)).collect::<Result<_>>()?;
    if !actor.upgrades.is_empty(){return fail("local Actor language profile does not support source upgrade blocks");}
   },
  }}

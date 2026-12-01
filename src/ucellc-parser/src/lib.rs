@@ -13,6 +13,8 @@ pub mod native_entry;
 pub mod float;
 pub mod wide;
 mod exports;
+mod lc_sugar;
+type ClauseHeadPattern=(Pattern,Option<String>,Option<Type>);
 mod syntax_sugar;
 pub use ucellc_lexer::MAX_ATOM_BYTES;
 pub const TUPLE_TYPE: &str = "__ucell_tuple";
@@ -281,10 +283,11 @@ pub fn legacy_arrow_tail(tokens:&[Token])->bool{
 struct Parser<'a>{tokens:Vec<Token>,pos:usize,diagnostics:Vec<Diagnostic>,lifted:Vec<Function>,type_scope:Vec<(String,Option<String>)>,where_scope:Vec<WherePredicate>,inferred_receives:bool,snippet:bool,
  code_change:bool,constants:std::collections::HashMap<String,Function>,macros:macros::State<'a>,
  aliases:Vec<TypeAlias>,prior_aliases:&'a [TypeAlias],type_lookahead:Option<Vec<(usize,Token)>>,
- current_spans:Option<FunctionSpans>,function_spans:std::collections::HashMap<String,FunctionSpans>}
+ current_spans:Option<FunctionSpans>,function_spans:std::collections::HashMap<String,FunctionSpans>,
+ struct_defaults:std::collections::HashMap<String,Vec<(String,Option<Expr>)>>}
 impl Parser<'_>{
  fn new(tokens:Vec<Token>)->Self{
-  Self{tokens,pos:0,diagnostics:vec![],lifted:vec![],type_scope:vec![],where_scope:vec![],inferred_receives:false,snippet:false,code_change:false,constants:Default::default(),macros:Default::default(),aliases:vec![],prior_aliases:&[],type_lookahead:None,current_spans:None,function_spans:Default::default()}
+  Self{tokens,pos:0,diagnostics:vec![],lifted:vec![],type_scope:vec![],where_scope:vec![],inferred_receives:false,snippet:false,code_change:false,constants:Default::default(),macros:Default::default(),aliases:vec![],prior_aliases:&[],type_lookahead:None,current_spans:None,function_spans:Default::default(),struct_defaults:Default::default()}
  }
  fn source_loc(&self,offset:usize)->Option<SourceLoc>{
   if offset<self.macros.source_start||self.macros.line_starts.is_empty(){return None;}
@@ -354,19 +357,23 @@ impl Parser<'_>{
   let (type_params,mut type_bounds)=self.generic_params()?;
   let where_clause=self.where_clause(&type_params,&mut type_bounds)?;
   self.expect("{")?;
-  let mut fields=Vec::new();let mut seen=HashSet::new();
+  let mut fields=Vec::new();let mut defaults=Vec::new();let mut seen=HashSet::new();
   while !self.at("}")&&!self.eof(){
    if fields.len()>=64{return self.fail("struct exceeds 64 fields");}
-   let name=self.name()?;
-   if !seen.insert(name.clone()){
-    return self.fail(format!("duplicate struct field: {name}"));
+   let field_name=self.name()?;
+   if !seen.insert(field_name.clone()){
+    return self.fail(format!("duplicate struct field: {field_name}"));
    }
    self.expect(":")?;
-   fields.push(Parameter{name,ty:self.ty()?});
+   let field_ty=self.ty()?;
+   let default_expr=if self.eat("="){Some(self.expression(0)?)}else{None};
+   defaults.push((field_name.clone(),default_expr));
+   fields.push(Parameter{name:field_name,ty:field_ty});
    if !self.eat(","){break;}
   }
   self.expect("}")?;
   if fields.is_empty(){return self.fail("struct requires at least one field");}
+  self.struct_defaults.insert(name.clone(),defaults);
   Ok(StructDecl{name,type_params,type_bounds,where_clause,fields,public})
  }
  fn enum_decl(&mut self,public:bool)->Result<EnumDecl,Diagnostic>{
@@ -608,46 +615,71 @@ impl Parser<'_>{
    _=>false,
   }
  }
- fn clause_head_pattern(&mut self)->Result<(Pattern,Option<String>,Option<Type>),Diagnostic>{
+ fn clause_head_patterns(&mut self)->Result<Vec<ClauseHeadPattern>,Diagnostic>{
   self.expect("(")?;
-  let (pat,binding,ty)=if self.eat("_"){
-   let ty=if self.eat(":"){Some(self.ty()?)}else{None};
-   (Pattern::Wildcard,None,ty)
-  }else if matches!(&self.current().kind,Kind::Ident(_))
-   && matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol(s)) if *s==":"||*s==")"){
-   let var=self.name()?;
-   let ty=if self.eat(":"){Some(self.ty()?)}else{None};
-   (Pattern::Wildcard,Some(var),ty)
-  }else{
-   let pat=self.match_pattern()?;
-   let ty=if self.eat(":"){Some(self.ty()?)}else{None};
-   (pat,None,ty)
-  };
+  let mut items=Vec::new();
+  if !self.at(")"){
+   loop{
+    let (pat,binding,ty)=if self.eat("_"){
+     let ty=if self.eat(":"){Some(self.ty()?)}else{None};
+     (Pattern::Wildcard,None,ty)
+    }else if matches!(&self.current().kind,Kind::Ident(_))
+     && matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol(s)) if *s==":"||*s==")"||*s==","){
+     let var=self.name()?;
+     let ty=if self.eat(":"){Some(self.ty()?)}else{None};
+     (Pattern::Wildcard,Some(var),ty)
+    }else{
+     let pat=self.match_pattern()?;
+     let ty=if self.eat(":"){Some(self.ty()?)}else{None};
+     (pat,None,ty)
+    };
+    items.push((pat,binding,ty));
+    if !self.eat(","){break;}
+   }
+  }
   self.expect(")")?;
-  Ok((pat,binding,ty))
+  if items.is_empty(){return self.fail("multi-clause function requires at least one parameter");}
+  Ok(items)
  }
  fn multi_clause_function(
   &mut self,name:String,public:bool,async_flag:bool,named_source:bool,decl_loc:SourceLoc,
  )->Result<Function,Diagnostic>{
-  let mut arms:Vec<MatchArm>=Vec::new();
+  struct RawClause{
+   patterns:Vec<(Pattern,Option<String>)>,
+   guard:Option<Expr>,
+   body:Vec<Statement>,
+  }
+  let mut clauses:Vec<RawClause>=Vec::new();
   let mut output:Option<Option<Type>>=None;
-  let mut param_ty:Option<Type>=None;
-  let param_name=String::from("__ucell_clause_arg");
+  let mut param_tys:Vec<Option<Type>>=Vec::new();
+  let mut arity:Option<usize>=None;
   let previous_function=std::mem::replace(&mut self.macros.function,named_source.then(||(name.clone(),1)));
   let previous_spans=self.current_spans.replace(FunctionSpans{
    file:self.macros.file.to_owned(),decl:decl_loc,calls:Vec::new(),statements:Vec::new(),
   });
   let res:Result<(),Diagnostic>=(||{
    loop{
-    let (pattern,binding,ty)=self.clause_head_pattern()?;
-    if let Some(t)=ty{
-     if let Some(prev)=&param_ty{
-      if prev!=&t{
-       return self.fail("clause parameter type does not match earlier clause");
-      }
-     }else{
-      param_ty=Some(t);
+    let head=self.clause_head_patterns()?;
+    if let Some(expected)=arity{
+     if head.len()!=expected{
+      return self.fail("clause parameter count does not match earlier clause");
      }
+    }else{
+     arity=Some(head.len());
+     param_tys.resize(head.len(),None);
+    }
+    let mut patterns=Vec::with_capacity(head.len());
+    for (idx,(pat,binding,ty)) in head.into_iter().enumerate(){
+     if let Some(t)=ty{
+      if let Some(prev)=&param_tys[idx]{
+       if prev!=&t{
+        return self.fail("clause parameter type does not match earlier clause");
+       }
+      }else{
+       param_tys[idx]=Some(t);
+      }
+     }
+     patterns.push((pat,binding));
     }
     if self.eat(":"){
      let out=self.output_type()?;
@@ -659,11 +691,9 @@ impl Parser<'_>{
       output=Some(out);
      }
     }
+    let guard=if self.eat("when"){Some(self.expression(0)?)}else{None};
     self.expect("->")?;
     let mut body=Vec::new();
-    if let Some(b)=binding{
-     body.push(Statement::Let{name:b,ty:None,value:Expr::Variable(param_name.clone())});
-    }
     loop{
      if self.starts_pattern_assignment(){body.extend(self.pattern_bindings()?);}
      else if self.starts_return_statement(){
@@ -681,7 +711,7 @@ impl Parser<'_>{
      }else{body.push(Statement::Expr(self.expression(0)?));}
      if !self.eat(","){break;}
     }
-    arms.push(MatchArm{pattern,body});
+    clauses.push(RawClause{patterns,guard,body});
     if self.eat(";"){
      let next_name=self.name()?;
      if next_name!=name{
@@ -697,28 +727,111 @@ impl Parser<'_>{
   let finished_spans=std::mem::replace(&mut self.current_spans,previous_spans);
   self.macros.function=previous_function;
   res?;
+  let arity=arity.unwrap_or(1);
   let resolved_output=output.flatten();
   if resolved_output.is_some(){
-   for arm in &mut arms{
-    if matches!(arm.body.last(),Some(Statement::Expr(_))){
-     let Some(Statement::Expr(value))=arm.body.pop()else{unreachable!()};
-     arm.body.push(Statement::Return(Some(value)));
+   for clause in &mut clauses{
+    if matches!(clause.body.last(),Some(Statement::Expr(_))){
+     let Some(Statement::Expr(value))=clause.body.pop()else{unreachable!()};
+     clause.body.push(Statement::Return(Some(value)));
     }
    }
   }
   if let Some(spans)=finished_spans{self.function_spans.entry(name.clone()).or_insert(spans);}
-  let inferred_ty=param_ty.unwrap_or_else(||{
-   let first_kind=arms.iter().find_map(|a|match &a.pattern{
-    Pattern::Integer(_)=>Some("i64"),
-    Pattern::UnsignedInteger(_)=>Some("u64"),
-    Pattern::Bool(_)=>Some("bool"),
-    Pattern::Atom(_)=>Some("atom"),
-    _=>None,
-   }).unwrap_or("i64");
-   Type{name:first_kind.into(),arguments:Vec::new()}
-  });
-  let params=vec![Parameter{name:param_name.clone(),ty:inferred_ty}];
-  let body=vec![Statement::Match{scrutinee:Expr::Variable(param_name),arms}];
+  let param_names:Vec<String>=if arity==1{
+   vec![String::from("__ucell_clause_arg")]
+  }else{
+   (0..arity).map(|i|format!("__ucell_clause_arg_{i}")).collect()
+  };
+  let params:Vec<Parameter>=param_names.iter().enumerate().map(|(idx,pname)|{
+   let ty=param_tys[idx].clone().unwrap_or_else(||{
+    let first_kind=clauses.iter().find_map(|c|match &c.patterns[idx].0{
+     Pattern::Integer(_)=>Some("i64"),
+     Pattern::UnsignedInteger(_)=>Some("u64"),
+     Pattern::Bool(_)=>Some("bool"),
+     Pattern::Atom(_)=>Some("atom"),
+     _=>None,
+    }).unwrap_or("i64");
+    Type{name:first_kind.into(),arguments:Vec::new()}
+   });
+   Parameter{name:pname.clone(),ty}
+  }).collect();
+
+  // Check if all clauses are unguarded and only discriminate on a single column
+  // (e.g. 1-arg multi-clause OR `damage('physical', atk, def)`). If so, emit a
+  // direct Statement::Match to preserve O(1) const-table / BST dispatch!
+  let has_guards=clauses.iter().any(|c|c.guard.is_some());
+  let discriminated_cols:Vec<usize>=(0..arity)
+   .filter(|&col|clauses.iter().any(|c|!matches!(c.patterns[col].0,Pattern::Wildcard)))
+   .collect();
+  let body=if !has_guards&&discriminated_cols.len()<=1{
+   let col=discriminated_cols.first().copied().unwrap_or(0);
+   let arms:Vec<MatchArm>=clauses.into_iter().map(|mut clause|{
+    let pat=clause.patterns[col].0.clone();
+    let mut prefix=Vec::new();
+    for (idx,(_,binding)) in clause.patterns.into_iter().enumerate(){
+     if let Some(b)=binding{
+      prefix.push(Statement::Let{name:b,ty:None,value:Expr::Variable(param_names[idx].clone())});
+     }
+    }
+    prefix.append(&mut clause.body);
+    MatchArm{pattern:pat,body:prefix}
+   }).collect();
+   vec![Statement::Match{scrutinee:Expr::Variable(param_names[col].clone()),arms}]
+  }else{
+   // Multi-column or guarded clauses: lower to ordered if/else decision chain
+   // preserving exact first-match and guard evaluation order.
+   fn pat_cond(var:&str,pat:&Pattern)->Option<Expr>{
+    let rhs=match pat{
+     Pattern::Wildcard=>return None,
+     Pattern::Bool(v)=>Expr::Boolean(*v),
+     Pattern::Integer(v)=>Expr::Integer(*v),
+     Pattern::UnsignedInteger(v)=>Expr::UnsignedInteger(*v),
+     Pattern::Atom(v)=>Expr::Atom(v.clone()),
+     Pattern::Variant{..}=>return None,
+    };
+    Some(Expr::Binary{operator:"==".into(),left:Box::new(Expr::Variable(var.into())),right:Box::new(rhs)})
+   }
+   let mut chain:Vec<Statement>=Vec::new();
+   for clause in clauses.into_iter().rev(){
+    let mut cond:Option<Expr>=None;
+    let mut bindings=Vec::new();
+    for (idx,(pat,binding)) in clause.patterns.iter().enumerate(){
+     if let Some(c)=pat_cond(&param_names[idx],pat){
+      cond=Some(match cond{
+       None=>c,
+       Some(prev)=>Expr::Binary{operator:"&&".into(),left:Box::new(prev),right:Box::new(c)},
+      });
+     }
+     if let Some(b)=binding{
+      bindings.push(Statement::Let{name:b.clone(),ty:None,value:Expr::Variable(param_names[idx].clone())});
+     }
+    }
+    chain=match (cond,clause.guard){
+     (Some(c),Some(guard))=>{
+      let mut guarded_block=bindings;
+      guarded_block.push(Statement::If{condition:guard,then_body:clause.body,else_body:chain.clone()});
+      vec![Statement::If{condition:c,then_body:guarded_block,else_body:chain}]
+     }
+     (None,Some(guard))=>{
+      let mut guarded_block=bindings;
+      guarded_block.push(Statement::If{condition:guard,then_body:clause.body,else_body:chain});
+      guarded_block
+     }
+     (Some(c),None)=>{
+      let mut then_body=bindings;
+      then_body.extend(clause.body);
+      vec![Statement::If{condition:c,then_body,else_body:chain}]
+     }
+     (None,None)=>{
+      let mut then_body=bindings;
+      then_body.extend(clause.body);
+      then_body
+     }
+    };
+   }
+   chain
+  };
   Ok(Function{name,type_params:Vec::new(),type_bounds:Vec::new(),where_clause:Vec::new(),is_async:async_flag,public,message_id:None,params,output:resolved_output,body})
  }
  fn arrow_body(&mut self, close:&str, tail:BlockTail)->Result<Vec<Statement>,Diagnostic>{
@@ -1079,14 +1192,22 @@ impl Parser<'_>{
   if self.eat("for"){
    let name=self.binding_name()?;
    self.expect("in")?;
-   let start=self.expression_context(0,true)?;
-   let inclusive=if self.eat("..="){Some(true)}else if self.eat(".."){Some(false)}else{None};
-   if let Some(inclusive)=inclusive{
-    let end=self.expression_context(0,true)?;
-    let body=self.block()?;
-    return Ok(self.desugar_range_for(name,start,end,inclusive,body));
+   let (start,moved_tmp)=self.parse_traversal_iterable(true)?;
+   if moved_tmp.is_none(){
+    let inclusive=if self.eat("..="){Some(true)}else if self.eat(".."){Some(false)}else{None};
+    if let Some(inclusive)=inclusive{
+     let end=self.expression_context(0,true)?;
+     let body=self.block()?;
+     return Ok(self.desugar_range_for(name,start,end,inclusive,body));
+    }
    }
    let body=self.block()?;
+   if let Some(tmp)=moved_tmp{
+    return Ok(Statement::Block(vec![
+     Statement::Let{name:tmp.clone(),ty:None,value:start},
+     Statement::For{name,iterable:Expr::Variable(tmp),body},
+    ]));
+   }
    return Ok(Statement::For{name,iterable:start,body});
   }
   if self.eat("break"){self.expect(";")?;return Ok(Statement::Break);}
@@ -1106,10 +1227,14 @@ impl Parser<'_>{
     Qualifier::BinaryGenerate{name,iterable:self.expression(0)?}
    }else if matches!(next,Some(Kind::Symbol("<-"))){
     let name=self.name()?;self.expect("<-")?;
-    Qualifier::Generate{name,iterable:self.expression(0)?}
+    let (expr,moved_tmp)=self.parse_traversal_iterable(false)?;
+    let iterable=match moved_tmp{Some(tmp)=>Self::wrap_move_iterable_expr(expr,tmp),None=>expr};
+    Qualifier::Generate{name,iterable}
    }else if matches!(next,Some(Kind::Symbol(":="))){
     let key=self.name()?;self.expect(":=")?;let value=self.name()?;self.expect("<-")?;
-    Qualifier::MapGenerate{key,value,iterable:self.expression(0)?}
+    let (expr,moved_tmp)=self.parse_traversal_iterable(false)?;
+    let iterable=match moved_tmp{Some(tmp)=>Self::wrap_move_iterable_expr(expr,tmp),None=>expr};
+    Qualifier::MapGenerate{key,value,iterable}
    }else{Qualifier::Filter(self.expression(0)?)};
    qualifiers.push(qualifier);
    if !self.eat(","){break;}
@@ -1306,6 +1431,10 @@ impl Parser<'_>{
   }else if self.eat("{"){self.tuple_literal()?
   }else if self.eat("#"){self.map_expression()?
   }else if self.eat("<<"){self.binary_expression()?
+  }else if let Some(actor_call)=self.try_actor_call_sugar()?{
+   return self.expression_tail(actor_call,min_power,followed_by_block);
+  }else if self.starts_maybe_expression(){
+   self.maybe_expression()?
   }else if self.at("("){
    self.expression_inner_paren()?
   }else{
@@ -1365,11 +1494,19 @@ if !self.eat(","){break;}}
      if self.at("{")&&
         (next_state&&matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol("}")))||
          (!followed_by_block||self.brace_has_expression_suffix())&&
-         matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Ident(_)))&&
-         matches!(self.tokens.get(self.pos+2).map(|t|&t.kind),Some(Kind::Symbol(":" | "," | "}")))){
+         (matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol("..")))||
+          (matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol("}")))&&self.struct_defaults.contains_key(&name))||
+          (matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Ident(_)))&&
+           matches!(self.tokens.get(self.pos+2).map(|t|&t.kind),Some(Kind::Symbol(":" | "," | "}")))))){
       self.advance();
       let mut fields=Vec::new();let mut seen=HashSet::new();
       while !self.at("}")&&!self.eof(){
+       if self.eat(".."){
+        let base_expr=self.expression(0)?;
+        fields.push((lc_sugar::RECORD_BASE_FIELD.into(),base_expr));
+        let _=self.eat(",");
+        break;
+       }
        if fields.len()>=64{return self.fail("record literal exceeds 64 fields");}
        let field=self.name()?;
        if !seen.insert(field.clone()){
@@ -1568,6 +1705,8 @@ if !self.eat(","){break;}}
   // declarations. Keep an indexed set instead of rescanning every previous
   // declaration (quadratic on large generated source files).
   let mut item_names=HashSet::new();
+  let mut non_fn_names:HashSet<String>=HashSet::new();
+  let mut fn_arities:HashSet<(String,usize)>=HashSet::new();
   while !self.eof(){
    let start=self.pos;
    if starts_definition(&self.tokens[self.pos..]){
@@ -1638,16 +1777,31 @@ if !self.eat(","){break;}}
      // One source module must not publish two declarations under the
      // same name. Later lowering and project linking use name-keyed
      // symbol tables, so silently keeping both would be ambiguous.
-     let name=match &declaration{
-      Declaration::Item(Item::Function(function))=>constant_name(&function.name).unwrap_or(&function.name),
-      Declaration::Item(Item::Actor(actor))=>actor.name.as_str(),
-      Declaration::Type(TypeDecl::Struct(declaration))=>declaration.name.as_str(),
-      Declaration::Type(TypeDecl::Enum(declaration))=>declaration.name.as_str(),
-      Declaration::Alias(alias)=>alias.name.as_str(),
-      Declaration::Trait(t)=>t.name.as_str(),
+     let (name,fn_arity)=match &declaration{
+      Declaration::Item(Item::Function(function))=>{
+       let raw=constant_name(&function.name);
+       (raw.unwrap_or(&function.name), if raw.is_some(){None}else{Some(function.params.len())})
+      }
+      Declaration::Item(Item::Actor(actor))=>(actor.name.as_str(),None),
+      Declaration::Type(TypeDecl::Struct(declaration))=>(declaration.name.as_str(),None),
+      Declaration::Type(TypeDecl::Enum(declaration))=>(declaration.name.as_str(),None),
+      Declaration::Alias(alias)=>(alias.name.as_str(),None),
+      Declaration::Trait(t)=>(t.name.as_str(),None),
       Declaration::Impl(i)=>{impls.push(i.clone());continue;},
      };
-     if !item_names.insert(name.to_owned()){
+     let is_duplicate=if let Some(arity)=fn_arity{
+      // LC-05: Allow name/arity overloading among top-level non-main functions,
+      // while rejecting duplicate (name, arity) or collision with types/actors.
+      let collides_non_fn=non_fn_names.contains(name);
+      let collides_main=name=="main"&&!item_names.insert(name.to_owned());
+      let collides_same_arity=!fn_arities.insert((name.to_owned(),arity));
+      item_names.insert(name.to_owned());
+      collides_non_fn||collides_main||collides_same_arity
+     }else{
+      non_fn_names.insert(name.to_owned());
+      !item_names.insert(name.to_owned())
+     };
+     if is_duplicate{
       self.diagnostics.push(Diagnostic{
        span:self.tokens[start].span.clone(),
        message:format!("duplicate top-level declaration: {name}"),
@@ -1669,6 +1823,8 @@ if !self.eat(","){break;}}
     }
    }
   }
+  self.desugar_struct_records(&mut items);
+  self.resolve_arity_overloads(&mut items);
   self.apply_exports(&export_spec,&mut items,&mut types);
   for function in std::mem::take(&mut self.lifted){
    if item_names.insert(function.name.clone()){items.push(Item::Function(function));}
@@ -2005,7 +2161,7 @@ mod tests{
    "fn main(){p=Point{x:1,x:2};}",
    "struct Point{}",
    "enum Choice{}",
-   "struct Point{x:i64=1}",
+   
    "enum Choice{Value(i64,bool)}",
    "fn main(){p=Point{};}",
    "fn main(){case value of Choice::Value(left,right) -> begin end end}",
@@ -2102,7 +2258,8 @@ mod tests{
  }
  #[test]
  fn top_level_symbol_names_are_unique_across_item_kinds(){
-  assert!(parse("fn f() {} fn f(x:i64) {}").is_err());
+  assert!(parse("fn f(a:i64) {} fn f(b:i64) {}").is_err());
+  assert!(parse("fn f() {} fn f(x:i64) {}").is_ok());
   assert!(parse("actor A {} actor A {}").is_err());
   assert!(parse("fn Same() {} actor Same {}").is_err());
   assert!(parse("actor Same {} fn Same() {}").is_err());

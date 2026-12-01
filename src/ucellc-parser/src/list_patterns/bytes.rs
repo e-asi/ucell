@@ -1,11 +1,13 @@
 use super::seg_spec::{float_literal_expr, SegKind, SegSize, SegSpec};
 use super::*;
 
+#[derive(Clone)]
 enum BytePattern {
     Binding(String),
     Literal(u8),
 }
 
+#[derive(Clone)]
 enum MatchSegment {
     LiteralBytes(Vec<u8>),
     LiteralInt { signed_val: i64, unsigned_val: Option<u64>, spec: SegSpec },
@@ -13,6 +15,7 @@ enum MatchSegment {
     Binding { name: String, spec: SegSpec },
 }
 
+#[derive(Clone)]
 pub(crate) struct BinaryPattern {
     prefix: Vec<BytePattern>,
     tail: Option<String>,
