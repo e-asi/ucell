@@ -1457,8 +1457,11 @@ impl Parser<'_>{
     let inclusive=if self.eat("..="){Some(true)}else if self.eat(".."){Some(false)}else{None};
     if let Some(inclusive)=inclusive{
      let end=self.expression_context(0,true)?;
+     let step=if self.eat("by"){Some(self.expression_context(0,true)?)}else{None};
      let body=self.block()?;
-     return Ok(self.desugar_range_for(name,start,end,inclusive,body));
+     return Ok(if let Some(step)=step{
+      self.desugar_stepped_range_for(name,start,end,step,inclusive,body)
+     }else{self.desugar_range_for(name,start,end,inclusive,body)});
     }
    }
    let body=self.block()?;
@@ -2892,6 +2895,14 @@ mod tests{
   let p=parse("choose<T>(true: bool, x: T): T where T: Integer -> x; choose(false: bool, x: T): T -> x.").unwrap();
   let Item::Function(f)=&p.items[0]else{panic!("expected function")};
   assert_eq!(f.type_bounds[0].as_deref(),Some("Integer"));
+ }
+ #[test]
+ fn stepped_ranges_parse_without_changing_unit_stride(){
+  for source in [
+   "f(): i64 -> total = 0, for i in 0..10 by 2 { total += i; }, total.",
+   "f(start: i64, stop: i64, step: i64): i64 -> total = 0, for i in start..=stop by step { total += i; }, total.",
+   "f(): i64 -> total = 0, for i in 0..10 { total += i; }, total.",
+  ]{assert!(parse(source).is_ok(),"{source}");}
  }
  #[test]
  fn syn_export_resolves_before_overload_mangling(){
