@@ -12,10 +12,7 @@ pub const DISABLED_MESSAGE: &str =
     "Shared<T> is disabled; use std_table, std_atomic, or std_mutex instead";
 
 pub fn operation(name: &str) -> bool {
-    matches!(
-        name,
-        "shared_new" | "shared_get" | "shared_set" | "shared_swap" | "shared_add" | "shared_close"
-    )
+    ucellc_parser::runtime_primitives::disabled_shared(name)
 }
 
 /// Validate source before specialization can erase template names.
