@@ -578,6 +578,19 @@ impl ValueShape{
   let offset=if matches!(self,Self::Slice(_)){8}else{0};
   Ok((offset+index*element.layout()?.size,element))
  }
+ /// Walk field layouts once in declaration order. For bulk operations,
+ /// avoid calling field_slot for every field (which scans the prefix).
+ pub fn field_slots(&self)->Result<impl Iterator<Item=Result<(usize,&ValueShape,Layout)>>+'_>{
+  let Self::Struct{fields,..}=self else{return bad("field access requires a struct");};
+  self.layout()?;
+  let mut end=0usize;
+  Ok(fields.iter().map(move |(_,child)|{
+   let layout=child.layout()?;
+   let offset=round_up(end,layout.align)?;
+   end=offset.checked_add(layout.size).ok_or(LayoutError("struct offset overflow".into()))?;
+   Ok((offset,child,layout))
+  }))
+ }
  /// Exact field offset in the canonical byte aggregate, in declaration order.
  pub fn field_slot(&self,index:usize)->Result<(usize,&ValueShape)>{
   let Self::Struct{fields,..}=self else{return bad("field access requires a struct");};
@@ -771,12 +784,11 @@ impl ValueShape{
      bytes[..8].copy_from_slice(&(value.len() as u64).to_le_bytes());
      bytes[8..8+value.len()].copy_from_slice(value.as_bytes());
     },
-    (ValueShape::Array(_,length),Value::Array(values))=>{
+    (ValueShape::Array(child,length),Value::Array(values))=>{
      if values.len()!=*length{return bad("array value length mismatch");}
-     for (index,value) in values.iter().enumerate(){
-      let (offset,child)=shape.element_slot(index)?;
-      let encoded=child.encode(value)?;
-      bytes[offset..offset+encoded.len()].copy_from_slice(&encoded);
+     let stride=child.layout()?.size;
+     for (value,target) in values.iter().zip(bytes.chunks_exact_mut(stride)){
+      fill(child,value,target)?;
      }
     },
     (ValueShape::Slice(_),Value::Slice(values))=>{
@@ -803,10 +815,9 @@ impl ValueShape{
     }
     (ValueShape::Struct{fields,..},Value::Record(values))=>{
      if fields.len()!=values.len(){return bad("struct value field count mismatch");}
-     for (index,value) in values.iter().enumerate(){
-      let (offset,child)=shape.field_slot(index)?;
-      let encoded=child.encode(value)?;
-      bytes[offset..offset+encoded.len()].copy_from_slice(&encoded);
+     for (slot,value) in shape.field_slots()?.zip(values){
+      let (offset,child,layout)=slot?;
+      fill(child,value,&mut bytes[offset..offset+layout.size])?;
      }
     }
     (ValueShape::Enum{..},Value::Variant{tag,payload})=>{
@@ -899,11 +910,12 @@ impl ValueShape{
     Value::Text(text.to_owned())
    },
    ValueShape::HeapText|ValueShape::Atom|ValueShape::Vector(_)|ValueShape::Map(_)|ValueShape::Binary=>return bad("heap-owned values cannot use the inline byte codec"),
-   ValueShape::Array(_,length)=>{
-    let mut values=Vec::with_capacity(*length);
-    for index in 0..*length{
-     let (offset,child)=self.element_slot(index)?;
-     values.push(child.decode(&bytes[offset..offset+child.layout()?.size])?);
+   ValueShape::Array(child,length)=>{
+    let mut values=Vec::new();
+    values.try_reserve_exact(*length).map_err(|_|LayoutError("array decode allocation failed".into()))?;
+    let stride=child.layout()?.size;
+    for element in bytes.chunks_exact(stride){
+     values.push(child.decode(element)?);
     }
     Value::Array(values)
    },
@@ -930,10 +942,9 @@ impl ValueShape{
    },
    ValueShape::Struct{fields,..}=>{
     let mut values=Vec::with_capacity(fields.len());
-    for index in 0..fields.len(){
-     let (offset,child)=self.field_slot(index)?;
-     let size=child.layout()?.size;
-     values.push(child.decode(&bytes[offset..offset+size])?);
+    for slot in self.field_slots()?{
+     let (offset,child,layout)=slot?;
+     values.push(child.decode(&bytes[offset..offset+layout.size])?);
     }
     Value::Record(values)
    }

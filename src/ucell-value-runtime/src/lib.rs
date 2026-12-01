@@ -105,8 +105,8 @@ unsafe fn decode(shape: &ValueShape, source: *const u8, budget: &mut Budget) -> 
         }
         ValueShape::Struct { fields, .. } => {
             let mut values = Vec::with_capacity(fields.len());
-            for (index, (_, child)) in fields.iter().enumerate() {
-                let (offset, _) = shape.field_slot(index).map_err(|_| ())?;
+            for slot in shape.field_slots().map_err(|_|())? {
+                let (offset,child,_)=slot.map_err(|_|())?;
                 values.push(decode(child, source.add(offset), budget)?);
             }
             Value::Record(values)
@@ -215,8 +215,8 @@ unsafe fn encode(shape: &ValueShape, value: &Value, target: *mut u8, allocations
             if let Some(value)=payload{encode(slot.payload.ok_or(())?,value,target.add(slot.payload_offset.ok_or(())?),allocations)?;}
         }
         (ValueShape::Struct { fields, .. }, Value::Record(values)) if fields.len() == values.len() => {
-            for (index, ((_, child), value)) in fields.iter().zip(values).enumerate() {
-                let (offset, _) = shape.field_slot(index).map_err(|_| ())?;
+            for (slot,value) in shape.field_slots().map_err(|_|())?.zip(values) {
+                let (offset,child,_)=slot.map_err(|_|())?;
                 encode(child, value, target.add(offset), allocations)?;
             }
         }

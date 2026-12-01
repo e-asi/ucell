@@ -73,7 +73,10 @@ pub(super) unsafe fn release(shape:&ValueShape,source:*const u8){
    if let ValueShape::Vector(child)=shape{let stride=child.layout().unwrap().size;let len=ptr::read_unaligned(pointer.add(8).cast::<u64>()) as usize;let cap=ptr::read_unaligned(pointer.add(16).cast::<u64>()) as usize;if len<=cap&&cap.checked_mul(stride).is_some_and(|size|size<=MAX_WORK){for i in 0..len{release(child,pointer.add(24+i*stride));}}}
    super::free(pointer.cast());
   },
-  ValueShape::Struct{fields,..}=>for(i,(_,child))in fields.iter().enumerate(){release(child,source.add(shape.field_slot(i).unwrap().0));},
+  ValueShape::Struct{..}=>for slot in shape.field_slots().expect("verified struct layout"){
+   let (offset,child,_)=slot.expect("verified struct field layout");
+   if child.contains_heap(){release(child,source.add(offset));}
+  },
   ValueShape::Option(_)|ValueShape::Result(_,_)|ValueShape::Enum{..}=>{
    let tag=*source;let variant=match shape{ValueShape::Option(_)=>if tag==0{SumVariant::None}else{SumVariant::Some},ValueShape::Result(_,_)=>if tag==0{SumVariant::Ok}else{SumVariant::Err},_=>SumVariant::Named(tag)};
    if let Ok(slot)=shape.variant_slot(variant){if let Some(child)=slot.payload{release(child,source.add(slot.payload_offset.unwrap()));}}

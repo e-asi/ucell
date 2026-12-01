@@ -1018,3 +1018,14 @@ fn atom_id_equality_map_and_constant_dispatch_across_engines(){
  let(i,b,j)=run_sync_engines(source);
  for result in [i,b,j]{assert_eq!(result.reply,Some(V::I64(42)));}
 }
+
+#[test]
+fn larger_struct_tuple_and_fixed_array_have_backend_parity(){
+ let fields=(0..128).map(|i|format!("f{i}:i64")).collect::<Vec<_>>().join(",");
+ let values=(0..128).map(|i|format!("f{i}:{i}")).collect::<Vec<_>>().join(",");
+ let tuple=(0..96).map(|i|i.to_string()).collect::<Vec<_>>().join(",");
+ let names=(0..96).map(|i|if i==95{"last"}else{"_"}).collect::<Vec<_>>().join(",");
+ let source=format!("struct Large{{{fields}}} fn main()->i64{{ r=Large{{{values}}}; r.f127=12; a:[i64;1024]=[7;1024]; a[1023]=5; t=({{{tuple}}}); {{{names}}}=t; return r.f127+a[1023]+last; }}");
+ let(i,b,j)=run_sync_engines(&source);
+ for result in [i,b,j]{assert_eq!(result.reply,Some(V::I64(112)));}
+}

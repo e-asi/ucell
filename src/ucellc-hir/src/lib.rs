@@ -143,6 +143,7 @@ fn validate_type(ty:&Type,types:&AggregateTypes,errors:&mut Vec<Diagnostic>){
  }
  let inline=match &resolved{
   Ty::Array(..)|Ty::Slice(_)=>types.copy_layout(ty),
+  Ty::Tuple(_)=>types.value_layout(ty),
   Ty::Other(name) if types.contains(name)=>types.value_layout(ty),
   _=>return,
  };

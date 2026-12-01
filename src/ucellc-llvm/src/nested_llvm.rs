@@ -1318,9 +1318,10 @@ impl Writer{
      self.line(format!("br label %managednext{id}"));self.label(format!("managednext{id}"));
     }
    }
-   ValueShape::Struct{fields,..}=>{
-    for (index,(_,child)) in fields.iter().enumerate().filter(|(_,(_,child))|child.contains_heap()){
-     let (offset,_)=shape.field_slot(index).map_err(|e|CodegenError(e.0))?;
+   ValueShape::Struct{..}=>{
+    for slot in shape.field_slots().map_err(|e|CodegenError(e.0))?{
+     let (offset,child,_)=slot.map_err(|e|CodegenError(e.0))?;
+     if !child.contains_heap(){continue;}
      let address=self.byte_pointer(&pointer,&offset.to_string());let selected=self.temp();
      self.line(format!("{selected} = load {}, ptr {address}, align 1",ty(child)?));
      self.manage_value(child,&selected,retain)?;
@@ -1870,8 +1871,10 @@ impl Writer{
    }
    Op::Array{dest,elements}=>{
     let shape=kind(*dest)?;let pointer=self.stack_value(shape,"zeroinitializer")?;
+    let child=shape.sequence_element().map_err(|e|CodegenError(e.0))?;
+    let stride=size(child)?;
     for (index,value) in elements.iter().enumerate(){
-     let (offset,child)=shape.element_slot(index).map_err(|e|CodegenError(e.0))?;
+     let offset=index.checked_mul(stride).ok_or_else(||CodegenError("array offset overflow".into()))?;
      let address=self.byte_pointer(&pointer,&offset.to_string());
      self.write_pointer(child,&address,*value)?;
     }
@@ -2054,8 +2057,8 @@ impl Writer{
     let shape=kind(*dest)?;
     let aggregate=ty(shape)?;
     let pointer=self.stack_value(shape,"zeroinitializer")?;
-    for (index,source) in fields.iter().enumerate(){
-     let (offset,child)=shape.field_slot(index).map_err(|e|CodegenError(e.0))?;
+    for (source,slot) in fields.iter().zip(shape.field_slots().map_err(|e|CodegenError(e.0))?){
+     let (offset,child,_)=slot.map_err(|e|CodegenError(e.0))?;
      let address=self.byte_pointer(&pointer,&offset.to_string());
      self.write_pointer(child,&address,*source)?;
     }
