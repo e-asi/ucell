@@ -832,3 +832,24 @@ fn main() -> i64 { return choose(42); }
     let (i,b,j)=run_sync_engines(source);
     for outcome in [i,b,j]{assert_eq!(outcome.reply,Some(V::I64(42)));}
 }
+
+#[test]
+fn syn_complex_function_heads_share_case_patterns(){
+    let source=r#"
+struct Point { x: i64, y: i64 }
+choose(Point {x: 0, y: v}:Point):i64 -> v;
+choose(_:Point):i64 -> -1.
+equal(x:i64,x:i64):i64 -> 1;
+equal(_:i64,_:i64):i64 -> 0.
+message("ready":String):i64 -> 7;
+message(_:String):i64 -> 0.
+fn main()->i64{
+    a=choose(Point{x:0,y:32});
+    b=equal(9,9);
+    c=equal(9,8);
+    return a+b+c+message("ready");
+}
+"#;
+    let (i,b,j)=run_sync_engines(source);
+    for outcome in [i,b,j]{assert_eq!(outcome.reply,Some(V::I64(40)));}
+}

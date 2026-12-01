@@ -334,6 +334,35 @@ impl ListPattern {
 }
 
 impl CasePattern {
+    pub(super) fn shallow_head(&self)->Option<Pattern>{
+        match self{
+            Self::Ordinary(p)=>Some(p.clone()),
+            Self::Aggregate(ListElement::Variant(v))=>v.shallow(),
+            _=>None,
+        }
+    }
+    pub(super) fn head_literal_type(&self)->Option<&'static str>{
+        match self{
+            Self::Aggregate(ListElement::String(_))=>Some("String"),
+            Self::Aggregate(ListElement::Char(_))=>Some("char"),
+            _=>None,
+        }
+    }
+    pub(super) fn head_element(self,binding:Option<&str>)->ListElement{
+        match self{
+            Self::Ordinary(Pattern::Wildcard)=>ListElement::Binding(binding.unwrap_or("_").to_owned()),
+            Self::Ordinary(p)=>ListElement::Literal(p),
+            Self::List(p)=>ListElement::Nested(p),
+            Self::Aggregate(p)=>p,
+        }
+    }
+    pub(super) fn head_tuple(elements:Vec<ListElement>,id:String)->Self{
+        let arity=elements.len();
+        Self::Aggregate(ListElement::Record(RecordPattern{
+            name:TUPLE_TYPE.into(),
+            fields:elements.into_iter().enumerate().map(|(i,p)|(tuple_field(arity,i),p)).collect(),id,
+        }))
+    }
     fn visit_bindings<'a>(&'a self, mut visit: impl FnMut(&'a str)) {
         match self {
             Self::List(list) => list.visit_names(&mut |event| if let PatternName::Bind(name) = event { visit(name); }),

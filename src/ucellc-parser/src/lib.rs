@@ -16,7 +16,12 @@ mod exports;
 mod lc_sugar;
 mod lc_sugar_ext;
 mod ast_walk;
-type ClauseHeadPattern=(Pattern,Option<String>,Option<Type>);
+struct ClauseHeadPattern{
+ patterns:Vec<list_patterns::CasePattern>,
+ binding:Option<String>,
+ alias:bool,
+ ty:Option<Type>,
+}
 mod syntax_sugar;
 pub use ucellc_lexer::MAX_ATOM_BYTES;
 pub const TUPLE_TYPE: &str = "__ucell_tuple";
@@ -644,6 +649,7 @@ impl Parser<'_>{
   let mut idx=self.pos+1;
   let mut depth=0usize;
   let mut at_param_start=true;
+  let mut names=HashSet::new();
   while let Some(tok)=self.tokens.get(idx){
    if depth==0&&at_param_start{
     let is_pat=match &tok.kind{
@@ -651,7 +657,8 @@ impl Parser<'_>{
      Kind::Symbol(s) if *s=="-" => matches!(self.tokens.get(idx+1).map(|t|&t.kind),Some(Kind::Integer(_)|Kind::UnsignedInteger(_)|Kind::WideInteger(_))),
      Kind::Keyword(k) if *k=="true"||*k=="false" => true,
      Kind::Ident(id) if id=="_"||matches!(id.as_str(),"true"|"false"|"Some"|"None"|"Ok"|"Err") => true,
-     Kind::Ident(_) => matches!(self.tokens.get(idx+1).map(|t|&t.kind),Some(Kind::Symbol("::"))),
+     Kind::Ident(n) => !names.insert(n.as_str())||matches!(self.tokens.get(idx+1).map(|t|&t.kind),Some(Kind::Symbol("::"|"{"|"@"))),
+     Kind::Symbol("["|"{"|"#"|"<<")=>true,
      _=>false,
     };
     if is_pat{return true;}
@@ -683,38 +690,27 @@ impl Parser<'_>{
   false
  }
  fn clause_head_patterns(&mut self)->Result<Vec<ClauseHeadPattern>,Diagnostic>{
+  use list_patterns::CasePattern;
   self.expect("(")?;
   let mut items=Vec::new();
-  if !self.at(")"){
-   let mut names=HashSet::new();
-   loop{
-    if items.len()>=256{return self.fail("too many parameters (maximum 256)");}
-    let (pat,binding,ty)=if self.eat("_"){
-     let ty=if self.eat(":"){Some(self.ty()?)}else{None};
-     (Pattern::Wildcard,None,ty)
-    }else if matches!(&self.current().kind,Kind::Ident(n) if matches!(n.as_str(),"Some"|"None"|"Ok"|"Err")
-     || self.tokens.get(self.pos+1).is_some_and(|t|t.kind==Kind::Symbol("::"))){
-     let pat=self.shallow_variant_pattern()?;
-     let ty=if self.eat(":"){Some(self.ty()?)}else{None};
-     (pat,None,ty)
-    }else if matches!(&self.current().kind,Kind::Ident(n) if n!="true"&&n!="false")
-     && matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol(s)) if *s==":"||*s==")"||*s==","){
-     let var=self.binding_name()?;
-     let ty=if self.eat(":"){Some(self.ty()?)}else{None};
-     (Pattern::Wildcard,Some(var),ty)
-    }else{
-     let pat=self.match_pattern()?;
-     let ty=if self.eat(":"){Some(self.ty()?)}else{None};
-     (pat,None,ty)
-    };
-    let bound=binding.as_ref().or(match &pat{Pattern::Variant{binding,..}=>binding.as_ref(),_=>None});
-    if let Some(bound)=bound.filter(|n|n.as_str()!="_"){
-     self.check_binding_name(bound)?;
-     if !names.insert(bound.clone()){return self.fail(format!("duplicate clause binding: {bound}"));}
-    }
-    items.push((pat,binding,ty));
-    if !self.eat(","){break;}
+  while !self.at(")"){
+   if items.len()>=256{return self.fail("too many parameters (maximum 256)");}
+   let bare=matches!(&self.current().kind,Kind::Ident(n) if !matches!(n.as_str(),"true"|"false"|"Some"|"None"|"Ok"|"Err"))
+    &&matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol(":"|")"|",")));
+   let (mut patterns,binding,alias)=if bare{
+    let name=self.binding_name()?;
+    (vec![CasePattern::Ordinary(Pattern::Wildcard)],(name!="_").then_some(name),false)
+   }else{
+    let (pattern,binding)=self.case_pattern_with_alias()?;
+    (vec![pattern],binding,true)
+   };
+   while self.eat("|"){
+    if patterns.len()>=32{return self.fail("function head exceeds 32 pattern alternatives");}
+    patterns.push(self.case_pattern()?);
    }
+   let ty=if self.eat(":"){Some(self.ty()?)}else{None};
+   items.push(ClauseHeadPattern{patterns,binding,alias,ty});
+   if !self.eat(","){break;}
   }
   self.expect(")")?;
   if items.is_empty(){return self.fail("multi-clause function requires at least one parameter");}
@@ -725,6 +721,7 @@ impl Parser<'_>{
  )->Result<Function,Diagnostic>{
   struct RawClause{
    patterns:Vec<(Pattern,Option<String>)>,
+   heads:Vec<ClauseHeadPattern>,
    guard:Option<Expr>,
    body:Vec<Statement>,
   }
@@ -738,7 +735,7 @@ impl Parser<'_>{
   });
   let res:Result<(),Diagnostic>=(||{
    loop{
-    let head=self.clause_head_patterns()?;
+    let mut head=self.clause_head_patterns()?;
     if let Some(expected)=arity{
      if head.len()!=expected{
       return self.fail("clause parameter count does not match earlier clause");
@@ -749,8 +746,8 @@ impl Parser<'_>{
     }
     if named_source{self.macros.function=Some((name.clone(),head.len()));}
     let mut patterns=Vec::with_capacity(head.len());
-    for (idx,(pat,binding,ty)) in head.into_iter().enumerate(){
-     if let Some(t)=ty{
+    for (idx,entry) in head.iter_mut().enumerate(){
+     if let Some(t)=entry.ty.take(){
       if let Some(prev)=&param_tys[idx]{
        if prev!=&t{
         return self.fail("clause parameter type does not match earlier clause");
@@ -759,7 +756,8 @@ impl Parser<'_>{
        param_tys[idx]=Some(t);
       }
      }
-     patterns.push((pat,binding));
+     let simple=entry.patterns.first().and_then(list_patterns::CasePattern::shallow_head).unwrap_or(Pattern::Wildcard);
+     patterns.push((simple,entry.binding.clone()));
     }
     if self.eat(":"){
      let out=self.output_type()?;
@@ -792,7 +790,7 @@ impl Parser<'_>{
      }else{body.push(Statement::Expr(self.expression(0)?));}
      if !self.eat(","){break;}
     }
-    clauses.push(RawClause{patterns,guard,body});
+    clauses.push(RawClause{patterns,heads:head,guard,body});
     if self.eat(";"){
      let next_name=self.name()?;
      if next_name!=name{
@@ -826,17 +824,81 @@ impl Parser<'_>{
   };
   let params:Vec<Parameter>=param_names.iter().enumerate().map(|(idx,pname)|{
    let ty=param_tys[idx].clone().unwrap_or_else(||{
-    let first_kind=clauses.iter().find_map(|c|match &c.patterns[idx].0{
+    let first_kind=clauses.iter().find_map(|c|c.heads[idx].patterns.first().and_then(list_patterns::CasePattern::head_literal_type).or_else(||match &c.patterns[idx].0{
      Pattern::Integer(_)=>Some("i64"),
      Pattern::UnsignedInteger(_)=>Some("u64"),
      Pattern::Bool(_)=>Some("bool"),
      Pattern::Atom(_)=>Some("atom"),
      _=>None,
-    }).unwrap_or("i64");
+    })).unwrap_or("i64");
     Type{name:first_kind.into(),arguments:Vec::new()}
    });
    Parameter{name:pname.clone(),ty}
   }).collect();
+
+  // Reuse the existing complete case-pattern compiler for structural heads,
+  // alternatives, aliases and repeated cross-argument bindings. Retain the
+  // scalar fast paths below for ordinary literal configuration tables.
+  let complex=clauses.iter().any(|c|{
+   let mut seen=HashSet::new();
+   c.heads.iter().any(|h|{
+    let repeated=h.binding.as_ref().is_some_and(|n|!seen.insert(n.as_str()));
+    let nested=h.patterns.iter().any(|p|p.shallow_head().is_none());
+    let variant=h.patterns.first().and_then(list_patterns::CasePattern::shallow_head).is_some_and(|p|matches!(p,Pattern::Variant{..}));
+    repeated||nested||h.patterns.len()>1||(h.alias&&h.binding.is_some())||(variant&&(arity>1||c.guard.is_some()))
+   })
+  });
+  if complex{
+   use list_patterns::{CaseArm,CasePattern};
+   if arity>MAX_TUPLE_FIELDS{return self.fail("complex function heads support at most 32 arguments");}
+   let id=self.binding_id();
+   let alias_columns:Vec<bool>=(0..arity).map(|i|clauses.iter().any(|c|c.heads[i].alias&&c.heads[i].binding.is_some())).collect();
+   let subject=|i:usize|{
+    let arg=Expr::Variable(param_names[i].clone());
+    if alias_columns[i]||(arity==1&&clauses.iter().any(|c|c.heads[i].binding.is_some())){
+     Expr::Call{callee:Box::new(Expr::Variable("clone".into())),arguments:vec![arg]}
+    }else{arg}
+   };
+   let scrutinee=if arity==1{subject(0)}else{
+    Expr::Record{name:TUPLE_TYPE.into(),fields:(0..arity).map(|i|(tuple_field(arity,i),subject(i))).collect()}
+   };
+   let mut arms=Vec::new();
+   for clause in clauses{
+    // Bounded cartesian expansion preserves the same order as case A | B.
+    let mut combinations:Vec<Vec<CasePattern>>=vec![Vec::new()];
+    for head in &clause.heads{
+     if combinations.len().saturating_mul(head.patterns.len())>256{return self.fail("function head expands to more than 256 alternatives");}
+     let mut next=Vec::new();
+     for prefix in combinations{
+      for p in &head.patterns{
+       let mut row=prefix.clone();row.push(p.clone());next.push(row);
+      }
+     }
+     combinations=next;
+    }
+    for row in combinations{
+     if arms.len()>=4096{return self.fail("complex function exceeds 4096 expanded clauses");}
+     let pattern=if arity==1{
+      row.into_iter().next().expect("one argument")
+     }else{
+      CasePattern::head_tuple(row.into_iter().zip(&clause.heads).map(|(p,h)|
+       p.head_element(if h.alias{None}else{h.binding.as_deref()})).collect(),self.binding_id())
+     };
+     let mut arm=CaseArm{pattern,guard:clause.guard.clone(),body:clause.body.clone()};
+     for (i,head) in clause.heads.iter().enumerate(){
+      if arity==1||head.alias{
+       if let Some(binding)=&head.binding{arm.bind_reply(binding.clone(),&param_names[i]);}
+      }
+     }
+     arms.push(arm);
+    }
+   }
+   let lowered=self.lower_list_case(scrutinee,arms,&id)?;
+   let Expr::Case{scrutinee,arms}=lowered else{return self.fail("invalid lowered function head");};
+   let body=vec![Self::lower_case(*scrutinee,arms,resolved_output.is_some())];
+   return Ok(Function{name,type_params:Vec::new(),type_bounds:Vec::new(),where_clause:Vec::new(),
+    is_async:async_flag,public,message_id:None,params,output:resolved_output,body});
+  }
 
   // Check if all clauses are unguarded and only discriminate on a single column
   // (e.g. 1-arg multi-clause OR `damage('physical', atk, def)`). If so, emit a
