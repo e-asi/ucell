@@ -13,7 +13,9 @@ impl Context{
  fn is_upgrade(self)->bool{matches!(self,Context::Upgrade)}
  fn allows_collections(self)->bool{matches!(self,Context::Sync|Context::ActorVmSync|Context::OwnedAsyncVm)}
 }
+const MAX_EFFECT_DIAGNOSTICS:usize=128;
 fn inspect_expr(expr:&Expr,context:Context,diags:&mut Vec<Diagnostic>){
+ if diags.len()>=MAX_EFFECT_DIAGNOSTICS{return;}
  match expr{
   Expr::Case{scrutinee,arms}=>{
    inspect_expr(scrutinee,context,diags);
@@ -71,6 +73,7 @@ fn inspect_expr(expr:&Expr,context:Context,diags:&mut Vec<Diagnostic>){
  }
 }
 fn inspect_stmt(stmt:&Statement,context:Context,diags:&mut Vec<Diagnostic>){
+ if diags.len()>=MAX_EFFECT_DIAGNOSTICS{return;}
  match stmt{
   Statement::Let{value,..}|Statement::Expr(value)=>inspect_expr(value,context,diags),
   Statement::Return(Some(value))=>inspect_expr(value,context,diags),
@@ -104,7 +107,10 @@ fn inspect_stmt(stmt:&Statement,context:Context,diags:&mut Vec<Diagnostic>){
  }
 }
 fn inspect_body(body:&[Statement],context:Context,diags:&mut Vec<Diagnostic>){
- for stmt in body{inspect_stmt(stmt,context,diags);}
+ for stmt in body{
+  if diags.len()>=MAX_EFFECT_DIAGNOSTICS{break;}
+  inspect_stmt(stmt,context,diags);
+ }
 }
 fn inspect_fn(function:&Function,diags:&mut Vec<Diagnostic>,owned_async_vm:bool){
  let context=if function.is_async{
@@ -113,6 +119,9 @@ fn inspect_fn(function:&Function,diags:&mut Vec<Diagnostic>,owned_async_vm:bool)
  inspect_body(&function.body,context,diags);
 }
 fn inspect_actor(actor:&Actor,diags:&mut Vec<Diagnostic>,actor_vm:bool){
+ // Construction is synchronous; initializer expressions must not hide
+ // an explicit suspension in nested aggregates or comprehensions.
+ for field in &actor.state{inspect_expr(&field.initial,Context::Sync,diags);}
  for handler in &actor.handlers{
   let context=if handler.is_async{Context::ActorAsync}else if actor_vm{Context::ActorVmSync}else{Context::ActorSync};
   inspect_body(&handler.body,context,diags);
@@ -125,19 +134,47 @@ pub fn check(program:&Program)->Vec<Diagnostic>{
 pub fn check_actor_vm(program:&Program)->Vec<Diagnostic>{check_profile(program,true,false)}
 pub fn check_owned_async_vm(program:&Program)->Vec<Diagnostic>{check_profile(program,false,true)}
 fn check_profile(program:&Program,actor_vm:bool,owned_async_vm:bool)->Vec<Diagnostic>{
+ if let Err(error)=ucellc_parser::ast_budget::validate_program(program){
+  return vec![diag("EffectAnalysisBudget",error.message)];
+ }
  let mut diagnostics=Vec::new();
  for item in &program.items{
+  if diagnostics.len()>=MAX_EFFECT_DIAGNOSTICS{break;}
   match item{
    Item::Function(function)=>inspect_fn(function,&mut diagnostics,owned_async_vm),
    Item::Actor(actor)=>inspect_actor(actor,&mut diagnostics,actor_vm),
   }
  }
+ // Trait defaults and inherent/trait implementations are executable
+ // bodies too. Do not rely on specialization to visit every declaration.
+ for declaration in &program.traits{
+  for method in &declaration.methods{
+   if method.has_default{inspect_fn(&method.function,&mut diagnostics,owned_async_vm);}
+  }
+ }
+ for declaration in &program.impls{
+  for method in &declaration.methods{inspect_fn(method,&mut diagnostics,owned_async_vm);}
+ }
+ diagnostics.truncate(MAX_EFFECT_DIAGNOSTICS);
  diagnostics
 }
 #[cfg(test)]
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn initializer_and_trait_default_cannot_hide_explicit_await(){
+  let source="actor A { state { n: i64 = await get() } Ping(): i64 -> state.n. }";
+  assert!(check(&parse(source).unwrap()).iter().any(|d|d.code=="AwaitOutsideAsync"));
+  let source="trait T { fn read(value: Self) -> i64 { return await get(); } }";
+  assert!(check(&parse(source).unwrap()).iter().any(|d|d.code=="AwaitOutsideAsync"));
+ }
+ #[test]
+ fn effect_diagnostics_are_bounded(){
+  let source=format!("f() -> {}.",(0..200).map(|_|"await get()").collect::<Vec<_>>().join(", "));
+  let diagnostics=check(&parse(&source).unwrap());
+  assert_eq!(diagnostics.len(),MAX_EFFECT_DIAGNOSTICS);
+ }
  #[test]
  fn record_fields_cannot_hide_suspension_or_upgrade_effects(){
   let source="fn sync(){value=Wrap{first:0,second:Inner{value:await fetch()}};}";
