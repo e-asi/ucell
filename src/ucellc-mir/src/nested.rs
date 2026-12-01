@@ -947,9 +947,11 @@ impl<'program> Lower<'program>{
   match expected{
    ValueShape::Vector(_)=>{
     let capacity=match qualifiers{
-     [Qualifier::Generate{iterable:Expr::Variable(name),..}]=>{
+     [Qualifier::Generate{iterable:Expr::Variable(name),..}|
+      Qualifier::BinaryGenerate{iterable:Expr::Variable(name),..}|
+      Qualifier::MapGenerate{iterable:Expr::Variable(name),..}]=>{
       if let Some(&src)=self.locals.get(name){
-       if matches!(self.kinds[src.0],ValueShape::Vector(_)|ValueShape::Slice(_)){
+       if matches!(self.kinds[src.0],ValueShape::Vector(_)|ValueShape::Slice(_)|ValueShape::Array(_,_)|ValueShape::Map(_)|ValueShape::Binary){
         self.length(src)?
        }else{self.expr(&Expr::Integer(0),&ValueShape::U64)?}
       }else{self.expr(&Expr::Integer(0),&ValueShape::U64)?}
@@ -1006,6 +1008,27 @@ impl<'program> Lower<'program>{
  fn len_comprehension(&mut self,elem:&Expr,qualifiers:&[Qualifier])->Result<Reg>{
   if self.recoverable&&!self.actor_vm{return fail("comprehensions are not supported in native Actor handlers");}
   self.comprehension_scope(qualifiers)?;
+  // A single unfiltered generator produces exactly one element per
+  // input. Eliminate the traversal only for an elementary, Copy result
+  // and a Copy input element, preserving faults and ownership for all
+  // other heads. This fast path applies across array/Vec/Map/Binary.
+  if let [qualifier]=qualifiers{
+   let (iterable,head_is_bound)=match qualifier{
+    Qualifier::Generate{name,iterable}|Qualifier::BinaryGenerate{name,iterable}=>
+     (Some(iterable),matches!(elem,Expr::Variable(v) if v==name&&name!="_")),
+    Qualifier::MapGenerate{key,value,iterable}=>
+     (Some(iterable),matches!(elem,Expr::Variable(v) if (v==key||v==value)&&v!="_")),
+    Qualifier::Filter(_)=>(None,false),
+   };
+   let literal=matches!(elem,Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::Boolean(_)|Expr::Char(_));
+   if head_is_bound||literal{
+    if let Some(Expr::Variable(name))=iterable{
+     if let Some(&source)=self.locals.get(name){
+      if self.fusion_copy_values(elem,qualifiers)?{return self.length(source);}
+     }
+    }
+   }
+  }
   let count_var=format!("\0len_comp_{}",self.kinds.len());
   let initial=self.expr(&Expr::Integer(0),&ValueShape::U64)?;
   self.locals.insert(count_var.clone(),initial);
@@ -3547,6 +3570,28 @@ fn lower_entry(
 mod tests{
  use super::*;
  use ucellc_parser::parse;
+ #[test]
+ fn length_of_unfiltered_copy_comprehension_uses_direct_len(){
+  for source in [
+   "f(xs: Vec<i64>): u64 -> len([x || x <- xs]).",
+   "f(xs: [i64;4]): u64 -> len([1 || x <- xs]).",
+   "f(xs: Binary): u64 -> len([x || <<x>> <= xs]).",
+   "f(xs: Map<i64,i64>): u64 -> len([v || k := v <- xs]).",
+  ]{
+   let functions=lower(&parse(source).unwrap()).unwrap();
+   let f=functions.iter().find(|f|f.name=="f").unwrap();
+   let ops=f.blocks.iter().flat_map(|b|&b.operations).collect::<Vec<_>>();
+   assert_eq!(ops.iter().filter(|op|matches!(op,Op::Len{..})).count(),1,"{source}");
+   assert!(!ops.iter().any(|op|matches!(op,Op::Index{..}|Op::VecNew{..})),"{source}");
+  }
+ }
+ #[test]
+ fn length_of_filtered_comprehension_still_evaluates_predicate(){
+  let functions=lower(&parse("f(xs: Vec<i64>): u64 -> len([x || x <- xs, x > 0]).").unwrap()).unwrap();
+  let f=functions.iter().find(|f|f.name=="f").unwrap();
+  assert!(f.blocks.iter().flat_map(|b|&b.operations).any(|op|matches!(op,Op::Index{..})));
+ }
+
  #[test]
  fn mutual_tail_cycles_lower_to_typed_edges_instead_of_calls(){
   let program=parse(r#"
