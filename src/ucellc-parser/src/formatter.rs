@@ -3,14 +3,14 @@
 //! This is a whitespace normalizer, not a grammar-rewriting pretty printer.
 use ucellc_lexer::{Kind,LexError,tokenize};
 
-fn gap(text:&str,at_line_start:bool,out:&mut String){
+fn gap(text:&str,at_line_start:bool,out:&mut String)->bool{
     // Non-ASCII whitespace and comments are preserved byte for byte.
     if !text.bytes().all(|b|matches!(b,b' '|b'\t'|b'\r'|b'\n')){
-        out.push_str(text);return;
+        out.push_str(text);return true;
     }
     if !text.contains('\n')&&!text.contains('\r')&&!at_line_start{
         if !text.is_empty(){out.push(' ');}
-        return;
+        return true;
     }
     // Preserve newline count and CRLF spelling. Strip trailing horizontal
     // spaces, retain indentation depth, and expand tabs to four-column stops.
@@ -33,9 +33,9 @@ fn gap(text:&str,at_line_start:bool,out:&mut String){
     // Do not increase hostile input size without a bound.
     if columns<=ucellc_lexer::MAX_SOURCE_BYTES.saturating_sub(out.len()){
         out.extend(std::iter::repeat_n(' ',columns));
+        true
     }else{
-        // Lexical verification rejects a changed or missing gap.
-        out.push_str(text);
+        false
     }
 }
 
@@ -45,7 +45,10 @@ pub fn format_source(source:&str)->Result<String,Vec<LexError>>{
     let mut previous=0;
     for token in &tokens{
         if token.kind==Kind::Eof{break;}
-        gap(&source[previous..token.span.start],previous==0,&mut out);
+        if !gap(&source[previous..token.span.start],previous==0,&mut out)
+            || token.span.len()>ucellc_lexer::MAX_SOURCE_BYTES.saturating_sub(out.len()){
+            return Err(vec![LexError{span:0..source.len(),message:"formatted source byte budget exceeded".into()}]);
+        }
         out.push_str(&source[token.span.clone()]);
         previous=token.span.end;
     }
@@ -56,6 +59,9 @@ pub fn format_source(source:&str)->Result<String,Vec<LexError>>{
         for c in suffix.chars().filter(|c|matches!(c,'\r'|'\n')){out.push(c);}
     }else{out.push_str(suffix);}
     let formatted=tokenize(&out)?;
+    if source.matches('\n').count()!=out.matches('\n').count(){
+        return Err(vec![LexError{span:0..source.len(),message:"formatter would change source line numbers".into()}]);
+    }
     let same=tokens.len()==formatted.len()&&tokens.iter().zip(&formatted).all(|(a,b)|
         a.kind==b.kind&&source[a.span.clone()]==out[b.span.clone()])
         &&tokens.windows(2).zip(formatted.windows(2)).all(|(a,b)|
