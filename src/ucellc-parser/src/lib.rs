@@ -2160,19 +2160,9 @@ pub fn parse_source_with_parameters(
  }
  Ok((program,macros))
 }
-/// Parse a Shell entry and carry direct request selectors with its retained locals.
-pub fn parse_shell_source(
- source:&str,context:SourceContext<'_>,constants:&[Function],macros:&MacroDefinitions,
- entry:Option<(&str,Vec<Parameter>)>,selectors:&ReplySelectors,aliases:&[TypeAlias],
-)->Result<(Program,MacroDefinitions,ReplySelectors),Vec<Diagnostic>>{
- let tokens=tokenize(source).map_err(|errors|errors.into_iter()
-    .map(|e|Diagnostic{span:e.span,message:e.message}).collect::<Vec<_>>())?;
- if tokens.len()>ast_budget::MAX_SOURCE_TOKENS{return Err(vec![Diagnostic{span:0..source.len(),message:"source token budget exceeded".into()}]);}
- let tokens=match select_conditionals(&tokens,macros,context.synthetic_prefix_bytes)
-    .map_err(|error|vec![error.diagnostic])?{
-  std::borrow::Cow::Borrowed(_)=>tokens,
-  std::borrow::Cow::Owned(selected)=>selected,
- };
+/// Reject compiler-generated identifiers in all source token streams, including
+/// expressions nested in string interpolation.
+fn validate_source_tokens(tokens:&[Token])->Result<(),Vec<Diagnostic>>{
  if let Some(token)=tokens.iter().find(|t|matches!(&t.kind,Kind::Ident(n)if is_anonymous_name(n)||is_inferred_lambda_type(n)||n.starts_with("__ucell_heap_")||n.starts_with("__ucell_trait_impl_")||call_lowering::is_default_helper(n)||n.contains(call_lowering::NAMED_ORDER_MARKER)||n.starts_with(record_lowering::UPDATE_PREFIX)||n.contains(DEFAULT_ARITY_MARKER)||n.contains("__ucell_arity_")||n==lc_sugar_ext::NAMED_ARG_MARKER||n==lc_sugar_ext::DEFER_MARKER)){return Err(vec![Diagnostic{span:token.span.clone(),message:"anonymous compiler identifiers are reserved".into()}]);}
  if let Some(token)=tokens.iter().find(|t|matches!(&t.kind,Kind::Ident(n)if n.starts_with(RECEIVE_BINDING_PREFIX)||n.starts_with(receive_selectors::PREFIX))){
   return Err(vec![Diagnostic{span:token.span.clone(),message:"receive compiler identifiers are reserved".into()}]);
@@ -2186,6 +2176,22 @@ pub fn parse_shell_source(
  if let Some(token)=tokens.iter().find(|t|matches!(&t.kind,Kind::Ident(n)if n.starts_with(coalesce::PREFIX))){
   return Err(vec![Diagnostic{span:token.span.clone(),message:"coalescing compiler identifiers are reserved".into()}]);
  }
+ Ok(())
+}
+/// Parse a Shell entry and carry direct request selectors with its retained locals.
+pub fn parse_shell_source(
+ source:&str,context:SourceContext<'_>,constants:&[Function],macros:&MacroDefinitions,
+ entry:Option<(&str,Vec<Parameter>)>,selectors:&ReplySelectors,aliases:&[TypeAlias],
+)->Result<(Program,MacroDefinitions,ReplySelectors),Vec<Diagnostic>>{
+ let tokens=tokenize(source).map_err(|errors|errors.into_iter()
+    .map(|e|Diagnostic{span:e.span,message:e.message}).collect::<Vec<_>>())?;
+ if tokens.len()>ast_budget::MAX_SOURCE_TOKENS{return Err(vec![Diagnostic{span:0..source.len(),message:"source token budget exceeded".into()}]);}
+ let tokens=match select_conditionals(&tokens,macros,context.synthetic_prefix_bytes)
+    .map_err(|error|vec![error.diagnostic])?{
+  std::borrow::Cow::Borrowed(_)=>tokens,
+  std::borrow::Cow::Owned(selected)=>selected,
+ };
+ validate_source_tokens(&tokens)?;
  let mut parser=Parser::new(tokens);
  parser.snippet=context.snippet;
  parser.macros.source=source;
