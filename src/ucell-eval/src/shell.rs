@@ -146,7 +146,7 @@ fn ends_with_period(source: &str) -> bool {
 fn strip_declaration_period(source: &str) -> &str {
     let Ok(tokens) = ucellc_lexer::tokenize(source) else { return source; };
     if let [.., prev, dot, ucellc_lexer::Token { kind: ucellc_lexer::Kind::Eof, .. }] = tokens.as_slice() {
-        if dot.kind == ucellc_lexer::Kind::Symbol(".") && prev.kind == ucellc_lexer::Kind::Symbol("}") {
+        if dot.kind == ucellc_lexer::Kind::Symbol(".") && matches!(prev.kind, ucellc_lexer::Kind::Symbol("}" | ";")) {
             return &source[..dot.span.start];
         }
     }

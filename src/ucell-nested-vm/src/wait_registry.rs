@@ -54,7 +54,7 @@ enum RpcEffectPhase{Unclaimed,Claimed,Submitting}
 struct Registration{
  source:WaitSource,code:Arc<CodeImage>,
  runnable:Arc<dyn Runnable>,deadline:Option<Instant>,
- deadline_handle:Option<TimerHandle>,timer_handle:Option<TimerHandle>,
+ wheel_handle:Option<TimerHandle>,
  phase:Phase,
  rpc_effect:RpcEffectPhase,
 }
@@ -69,8 +69,7 @@ struct State{
 impl State{
  #[inline]
  fn disarm_entry(wheel:&mut TimingWheel<(WaitTicket,bool)>,entry:&mut Registration){
-  if let Some(h)=entry.deadline_handle.take(){wheel.remove(h);}
-  if let Some(h)=entry.timer_handle.take(){wheel.remove(h);}
+  if let Some(h)=entry.wheel_handle.take(){wheel.remove(h);}
  }
  #[inline]
  fn mark_ready(&mut self,ticket:WaitTicket,event:WaitEvent){
@@ -130,12 +129,18 @@ impl WaitRegistry{
   let ticket=WaitTicket(s.next);
   s.next=s.next.checked_add(1).ok_or(WaitError::SequenceExhausted)?;
   s.sources.insert(source,ticket);
-  // Insert deadline before timer_at so if both share the exact same Instant,
-  // deadline sits ahead in the bucket and wins deterministically.
-  let deadline_handle=deadline.map(|at|s.wheel.insert(at,(ticket,true)));
-  let timer_handle=timer_at.map(|at|s.wheel.insert(at,(ticket,false)));
+  // AUD-02: Register a single effective timer node for min(timer_at, deadline).
+  // Earliest instant wins deterministically (even under delayed sweep in the same ms slot);
+  // exact ties resolve to Deadline.
+  let effective=match (deadline,timer_at){
+   (Some(d),Some(t))=>if d<=t{Some((d,true))}else{Some((t,false))},
+   (Some(d),None)=>Some((d,true)),
+   (None,Some(t))=>Some((t,false)),
+   (None,None)=>None,
+  };
+  let wheel_handle=effective.map(|(at,is_deadline)|s.wheel.insert(at,(ticket,is_deadline)));
   s.entries.insert(ticket,Registration{
-   source,code,runnable,deadline,deadline_handle,timer_handle,
+   source,code,runnable,deadline,wheel_handle,
    phase:Phase::Pending,rpc_effect:RpcEffectPhase::Unclaimed,
   });
   Ok(ticket)
@@ -456,7 +461,7 @@ impl WaitRegistry{
    let mut ids=Vec::with_capacity(fired.len());
    for (ticket,is_deadline) in fired{
     if let Some(entry)=s.entries.get_mut(&ticket){
-     if is_deadline{entry.deadline_handle=None;}else{entry.timer_handle=None;}
+     let _=is_deadline;entry.wheel_handle=None;
      if matches!(&entry.phase,Phase::Pending){
       let event=if is_deadline{WaitEvent::Deadline}else{WaitEvent::Timer};
       s.mark_ready(ticket,event);
@@ -508,8 +513,7 @@ impl WaitRegistry{
    s.wheel.clear();
    let mut ids=Vec::new();
    for (id,entry) in &mut s.entries{
-    entry.deadline_handle=None;
-    entry.timer_handle=None;
+    entry.wheel_handle=None;
     if matches!(&entry.phase,Phase::Pending){
      entry.phase=Phase::Ready{event:WaitEvent::Cancelled,notified:false};
      ids.push(*id);
@@ -1171,6 +1175,30 @@ mod tests{
   wait_count(&job,1);
   assert_eq!(registry.take_ready(t).unwrap().event,
    WaitEvent::Rpc(vec![0;MAX_RPC_BYTES]));
+  scheduler.shutdown();
+ }
+
+ #[test]
+ fn aud02_timer_earlier_than_deadline_in_same_ms_slot_wins_under_delayed_sweep(){
+  let mut scheduler=Scheduler::new(1,8);
+  let registry=WaitRegistry::new(scheduler.handle(),8).unwrap();
+  let job1=CountJob::new();
+  let job2=CountJob::new();
+  let job3=CountJob::new();
+  let base=Instant::now()+Duration::from_millis(5);
+  // Timer 100us BEFORE deadline (same 1ms slot): delayed sweep must still fire Timer!
+  let t1=registry.register_timer(1,image(),job1.clone(),base,Some(base+Duration::from_micros(100))).unwrap();
+  // Exact tie must fire Deadline.
+  let t2=registry.register_timer(2,image(),job2.clone(),base,Some(base)).unwrap();
+  // Deadline earlier than timer must fire Deadline.
+  let t3=registry.register_timer(3,image(),job3.clone(),base+Duration::from_micros(100),Some(base)).unwrap();
+  let _=registry.expire_due(base+Duration::from_millis(20),64);
+  wait_count(&job1,1);
+  wait_count(&job2,1);
+  wait_count(&job3,1);
+  assert_eq!(registry.take_ready(t1).unwrap().event,WaitEvent::Timer);
+  assert_eq!(registry.take_ready(t2).unwrap().event,WaitEvent::Deadline);
+  assert_eq!(registry.take_ready(t3).unwrap().event,WaitEvent::Deadline);
   scheduler.shutdown();
  }
 }

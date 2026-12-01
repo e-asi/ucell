@@ -8,7 +8,8 @@
 use crate::fast_hash::FastBuildHasher;
 use crate::snapshots::Error;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{hash_map::RandomState, HashMap};
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
 
@@ -56,6 +57,27 @@ struct TreapNode {
     size: usize,
     left: Option<Box<TreapNode>>,
     right: Option<Box<TreapNode>>,
+}
+
+
+impl Drop for TreapNode {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        if let Some(l) = self.left.take() {
+            stack.push(l);
+        }
+        if let Some(r) = self.right.take() {
+            stack.push(r);
+        }
+        while let Some(mut node) = stack.pop() {
+            if let Some(l) = node.left.take() {
+                stack.push(l);
+            }
+            if let Some(r) = node.right.take() {
+                stack.push(r);
+            }
+        }
+    }
 }
 
 impl TreapNode {
@@ -163,7 +185,7 @@ impl TreapNode {
         None
     }
 
-    /// Strict O(log N + K) ascending range `[start, stop]` (inclusive, 0-based).
+    /// Strict O(log N + K) iterative ascending range `[start, stop]` (inclusive, 0-based).
     fn collect_range_asc(
         node: &Option<Box<Self>>,
         base_rank: usize,
@@ -172,30 +194,47 @@ impl TreapNode {
         limit: usize,
         out: &mut Vec<ZSetEntry>,
     ) {
-        let Some(n) = node.as_ref() else {
+        let Some(root) = node.as_deref() else {
             return;
         };
-        if out.len() >= limit {
+        if limit == 0 || start > stop {
             return;
         }
-        let end_rank = base_rank + n.size - 1;
-        if end_rank < start || base_rank > stop {
-            return;
-        }
-        let left_size = Self::subtree_size(&n.left);
-        let my_rank = base_rank + left_size;
-        if start < my_rank {
-            Self::collect_range_asc(&n.left, base_rank, start, stop, limit, out);
-        }
-        if out.len() < limit && my_rank >= start && my_rank <= stop {
-            out.push((Arc::clone(&n.member), n.score.0));
-        }
-        if out.len() < limit && stop > my_rank {
-            Self::collect_range_asc(&n.right, my_rank + 1, start, stop, limit, out);
+        // Stack items: (node, base_rank, emit_self_only)
+        let mut stack: Vec<(&Self, usize, bool)> = Vec::with_capacity(64);
+        stack.push((root, base_rank, false));
+        while let Some((n, base, emit_only)) = stack.pop() {
+            if out.len() >= limit {
+                break;
+            }
+            if emit_only {
+                out.push((Arc::clone(&n.member), n.score.0));
+                continue;
+            }
+            let end_rank = base + n.size - 1;
+            if end_rank < start || base > stop {
+                continue;
+            }
+            let left_size = Self::subtree_size(&n.left);
+            let my_rank = base + left_size;
+            // Push in reverse order (right, self, left) so LIFO visits left -> self -> right.
+            if stop > my_rank {
+                if let Some(r) = n.right.as_deref() {
+                    stack.push((r, my_rank + 1, false));
+                }
+            }
+            if my_rank >= start && my_rank <= stop {
+                stack.push((n, my_rank, true));
+            }
+            if start < my_rank {
+                if let Some(l) = n.left.as_deref() {
+                    stack.push((l, base, false));
+                }
+            }
         }
     }
 
-    /// Strict O(log N + K) descending range `[start, stop]` (inclusive, 0-based from highest).
+    /// Strict O(log N + K) iterative descending range `[start, stop]` (inclusive, 0-based).
     fn collect_range_desc(
         node: &Option<Box<Self>>,
         base_rank: usize,
@@ -204,26 +243,41 @@ impl TreapNode {
         limit: usize,
         out: &mut Vec<ZSetEntry>,
     ) {
-        let Some(n) = node.as_ref() else {
+        let Some(root) = node.as_deref() else {
             return;
         };
-        if out.len() >= limit {
+        if limit == 0 || start > stop {
             return;
         }
-        let end_rank = base_rank + n.size - 1;
-        if end_rank < start || base_rank > stop {
-            return;
-        }
-        let right_size = Self::subtree_size(&n.right);
-        let my_rank = base_rank + right_size;
-        if start < my_rank {
-            Self::collect_range_desc(&n.right, base_rank, start, stop, limit, out);
-        }
-        if out.len() < limit && my_rank >= start && my_rank <= stop {
-            out.push((Arc::clone(&n.member), n.score.0));
-        }
-        if out.len() < limit && stop > my_rank {
-            Self::collect_range_desc(&n.left, my_rank + 1, start, stop, limit, out);
+        let mut stack: Vec<(&Self, usize, bool)> = Vec::with_capacity(64);
+        stack.push((root, base_rank, false));
+        while let Some((n, base, emit_only)) = stack.pop() {
+            if out.len() >= limit {
+                break;
+            }
+            if emit_only {
+                out.push((Arc::clone(&n.member), n.score.0));
+                continue;
+            }
+            let end_rank = base + n.size - 1;
+            if end_rank < start || base > stop {
+                continue;
+            }
+            let right_size = Self::subtree_size(&n.right);
+            let my_rank = base + right_size;
+            if stop > my_rank {
+                if let Some(l) = n.left.as_deref() {
+                    stack.push((l, my_rank + 1, false));
+                }
+            }
+            if my_rank >= start && my_rank <= stop {
+                stack.push((n, my_rank, true));
+            }
+            if start < my_rank {
+                if let Some(r) = n.right.as_deref() {
+                    stack.push((r, base, false));
+                }
+            }
         }
     }
 
@@ -287,7 +341,7 @@ impl ZSetTable {
             inner: RwLock::new(ZSetInner {
                 scores: HashMap::with_hasher(FastBuildHasher::new()),
                 root: None,
-                rng_state: 0x9e37_79b9_7f4a_7c15,
+                rng_state: RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15u64) | 1,
             }),
             max_entries: max_entries.max(1),
             max_bytes: max_bytes.max(1),
@@ -573,6 +627,75 @@ mod tests {
         assert_eq!(rev_slice.len(), 10);
         for (offset, (_, score)) in rev_slice.iter().enumerate() {
             assert_eq!(*score, (n - 1 - offset) as f64);
+        }
+    }
+
+    #[test]
+    fn aud09_per_table_seed_and_randomized_differential_against_btreeset() {
+        use std::collections::{BTreeSet, HashMap as StdMap};
+        let z = ZSetTable::new(4096, 1024 * 1024);
+        let z_other = ZSetTable::new(16, 1024);
+        let s1 = z.inner.read().unwrap().rng_state;
+        let s2 = z_other.inner.read().unwrap().rng_state;
+        assert_ne!(s1, 0);
+        assert_ne!(s2, 0);
+
+        let mut ref_scores: StdMap<Vec<u8>, f64> = StdMap::new();
+        let mut ref_order: BTreeSet<(OrderedScore, Vec<u8>)> = BTreeSet::new();
+        let mut rng: u64 = 0xfeed_face_cafe_beef;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        for step in 0..1500usize {
+            let id = (next_u64() % 200) as usize;
+            let key = format!("player:{id:03}").into_bytes();
+            let op = next_u64() % 10;
+            if op < 7 {
+                // Include frequent duplicate scores to stress tie-breaking by member bytes.
+                let score = ((next_u64() % 40) as f64) - 10.0;
+                z.zadd(&key, score).unwrap();
+                if let Some(old) = ref_scores.insert(key.clone(), score) {
+                    ref_order.remove(&(OrderedScore(old), key.clone()));
+                }
+                ref_order.insert((OrderedScore(score), key));
+            } else {
+                let removed_z = z.zrem(&key);
+                let removed_ref = if let Some(old) = ref_scores.remove(&key) {
+                    ref_order.remove(&(OrderedScore(old), key));
+                    true
+                } else {
+                    false
+                };
+                assert_eq!(removed_z, removed_ref, "step {step}");
+            }
+            assert_eq!(z.len(), ref_order.len(), "step {step}");
+            if step % 150 == 0 && !ref_order.is_empty() {
+                let expected_asc: Vec<(Vec<u8>, f64)> =
+                    ref_order.iter().map(|(s, m)| (m.clone(), s.0)).collect();
+                let actual_asc: Vec<(Vec<u8>, f64)> = z
+                    .zrange(0, expected_asc.len(), usize::MAX)
+                    .into_iter()
+                    .map(|(m, s)| (m.to_vec(), s))
+                    .collect();
+                assert_eq!(actual_asc, expected_asc, "zrange mismatch at step {step}");
+
+                let mut expected_desc = expected_asc.clone();
+                expected_desc.reverse();
+                let actual_desc: Vec<(Vec<u8>, f64)> = z
+                    .zrevrange(0, expected_desc.len(), usize::MAX)
+                    .into_iter()
+                    .map(|(m, s)| (m.to_vec(), s))
+                    .collect();
+                assert_eq!(actual_desc, expected_desc, "zrevrange mismatch at step {step}");
+
+                for (rank, (m, _)) in expected_asc.iter().enumerate() {
+                    assert_eq!(z.zrank(m), Some(rank), "zrank mismatch at step {step}");
+                }
+            }
         }
     }
 }

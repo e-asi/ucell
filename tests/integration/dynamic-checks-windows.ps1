@@ -86,24 +86,24 @@ try {
     Assert-Equal $record.result.value '42' 'VM uses an inherent implementation declared through an alias'
     Assert-Equal $record.stdout '42' 'VM alias project output'
     $aliasSession = @'
-load("audit.main")
-audit.main.main()
-quit()
+load("audit.main").
+audit.main.main().
+quit().
 '@
     $records = @(Invoke-Dynamic @('shell', '--module-root', $aliasProject, '--json') $aliasSession -CheckOnlyRequests @('1'))
     $result = @($records | Where-Object { $_.result.type -eq 'u64' })[0]
     Assert-Equal $result.result.value $record.result.value 'Shell loads the same alias project'
     Assert-Equal $result.stdout $record.stdout 'Shell alias project output matches the VM'
     $loopSession = @'
-running = true;
-total: u64 = 0;
+running = true.
+total: u64 = 0.
 while running {
     n: u64 = 0;
     total += n + 42;
     running = false;
-}
-total
-quit()
+}.
+total.
+quit().
 '@
     $records = @(Invoke-Dynamic @('shell', '--json') $loopSession)
     $result = @($records | Where-Object { $_.result.type -eq 'u64' })[-1]
@@ -113,7 +113,7 @@ quit()
     Assert-Equal $record.result.value '42' 'VM mutual tail calls reuse the frame'
     Assert-Equal $record.stdout '42' 'VM mutual tail call output'
     Assert-Equal $record.stats.maxDepth 2 'VM mutual tail depth'
-    $tailSession = "begin`n$(Get-Content -LiteralPath $tailSource -Raw)`nend`nwalk(50001, 7, 42)`nquit()`n"
+    $tailSession = "begin`n$(Get-Content -LiteralPath $tailSource -Raw)`nend.`nwalk(50001, 7, 42).`nquit().`n"
     $records = @(Invoke-Dynamic @('shell', '--max-depth', '2', '--json') $tailSession)
     $result = @($records | Where-Object { $_.result.type -eq 'u64' })[-1]
     Assert-Equal $result.result.value '42' 'Shell mutual tail calls reuse the frame'
@@ -131,23 +131,23 @@ quit()
     Assert-Equal $record.result.value '42' 'Guarded receive branches in .cer'
     Assert-Equal $record.stdout 'first;second;' 'Receive skips nonmatching guards and tests guards in source order'
     $receiveGuardSession = @'
-load("guards")
-expected = 42
-worker = spawn(Worker)
-reference = request(worker, Worker::Reply(expected))
+load("guards").
+expected = 42.
+worker = spawn(Worker).
+reference = request(worker, Worker::Reply(expected)).
 answer = receive reference of
     Some(n) when n < 0 -> 0;
     Some(n) when n == expected -> n;
     _ -> -1;
     Err(reason) -> -2
-after 1000 -> -3 end
-answer
-reference = request(worker, Worker::Add(20))
-receive reference of Some(n) -> n; _ -> 0; Err(reason) -> -1 after 1000 -> -2 end
-reference = request(worker, Worker::Add(22))
-receive reference of Some(n) -> n; _ -> 0; Err(reason) -> -1 after 1000 -> -2 end
-stop(worker, Worker)
-quit()
+after 1000 -> -3 end.
+answer.
+reference = request(worker, Worker::Add(20)).
+receive reference of Some(n) -> n; _ -> 0; Err(reason) -> -1 after 1000 -> -2 end.
+reference = request(worker, Worker::Add(22)).
+receive reference of Some(n) -> n; _ -> 0; Err(reason) -> -1 after 1000 -> -2 end.
+stop(worker, Worker).
+quit().
 '@
     $lines = @((Invoke-Dynamic @('shell', '--module-root', 'examples/receive-ref') $receiveGuardSession) -split '\r?\n' | Where-Object { $_.Length -gt 0 })
     Assert-Equal ($lines -join "`n") ('checked: void', '42', '20', '42' -join "`n") 'Shell Actor, Ref and state across submissions'
@@ -159,21 +159,21 @@ actor Counter
         state.total += n;
         state.total
     end
-}
-definitions()
-worker = spawn(Counter)
-reference = request(worker, Counter::Add(20))
-receive reference of total when total > 0 -> total; _ -> 0; Err(reason) -> -1 after 1000 -> -2 end
+}.
+definitions().
+worker = spawn(Counter).
+reference = request(worker, Counter::Add(20)).
+receive reference of total when total > 0 -> total; _ -> 0; Err(reason) -> -1 after 1000 -> -2 end.
 actor Counter {
     state { total: i64 = 100 }
     Add(n: i64) -> i64 { state.total += n * 2; state.total }
-}
-reference = request(worker, Counter::Add(11))
-receive reference of total when total > 0 -> total; _ -> 0; Err(reason) -> -1 after 1000 -> -2 end
-fresh = spawn(Counter)
-reference = request(fresh, Counter::Add(21))
-receive reference of total -> total; Err(reason) -> -1 after 1000 -> -2 end
-quit()
+}.
+reference = request(worker, Counter::Add(11)).
+receive reference of total when total > 0 -> total; _ -> 0; Err(reason) -> -1 after 1000 -> -2 end.
+fresh = spawn(Counter).
+reference = request(fresh, Counter::Add(21)).
+receive reference of total -> total; Err(reason) -> -1 after 1000 -> -2 end.
+quit().
 '@
     $lines = @((Invoke-Dynamic @('shell') $inlineActorSession) -split '\r?\n' | Where-Object { $_.Length -gt 0 })
     Assert-Equal ($lines -join "`n") ('actor Counter', '20', '42', '142' -join "`n") 'Shell inline Actor redefinition preserves existing state and updates code'
@@ -182,25 +182,25 @@ actor Counter {
     state { total: i64 = 0 }
     Add(n: i64) -> i64 { state.total += n; state.total }
     Read() -> i64 { state.total }
-}
-worker = spawn(Counter)
-pending = request(worker, Counter::Add(20))
-call(worker, Counter::Read())
+}.
+worker = spawn(Counter).
+pending = request(worker, Counter::Add(20)).
+call(worker, Counter::Read()).
 actor Counter version 2 {
     state { total: i64 = 100, bonus: i64 = 2 }
     Add(n: i64) -> i64 { state.total += n; state.total }
     Read() -> i64 { state.total + state.bonus }
-}
-call(worker, Counter::Read())
+}.
+call(worker, Counter::Read()).
 actor Counter version 3 {
     state { balance: Option<i64> = None(), bonus: i64 = 99 }
     Add(n: i64) -> i64 { n }
     Read() -> i64 { case state.balance of Some(n) -> n + state.bonus; None -> 0 end }
     code_change(2, old) -> Ok(State { balance: Some(old.total * 2), bonus: old.bonus }).
-}
-call(worker, Counter::Read())
-receive pending of n -> n; Err(reason) -> -1 after 1000 -> -2 end
-quit()
+}.
+call(worker, Counter::Read()).
+receive pending of n -> n; Err(reason) -> -1 after 1000 -> -2 end.
+quit().
 '@
     $lines = @((Invoke-Dynamic @('shell') $stateMigrationSession) -split '\r?\n' | Where-Object { $_.Length -gt 0 })
     Assert-Equal ($lines -join "`n") ('20', '22', '42', '20' -join "`n") 'Shell versioned state migration preserves the ActorRef and pending reply'
@@ -208,14 +208,14 @@ quit()
 add(n: i64): i64 ->
     result = n + 1,
     result.
-add(41)
-20 |>
-    add() |>
-    add()
+add(41).
+20 |>.
+    add() |>.
+    add().
 twice: Fn<i64, i64> = fn (n) ->
-    n * 2 end
-21 |> twice()
-quit()
+    n * 2 end.
+21 |> twice().
+quit().
 '@
     $lines = @((Invoke-Dynamic @('shell') $arrowSession) -split '\r?\n' | Where-Object { $_.Length -gt 0 })
     Assert-Equal ($lines -join "`n") ('42', '22', '42' -join "`n") 'Shell arrow definitions, pipelines and inferred lambdas continue across lines'
@@ -241,8 +241,8 @@ quit()
     $records = @(Invoke-Dynamic @('shell', '--json') @'
 const ANSWER: u8 = 40 + 2;
 {number, ready} = {ANSWER, true};
-{number, ready}
-quit()
+{number, ready}.
+quit().
 '@)
     $submissions = @($records | Where-Object requestId)
     Assert-Equal $submissions[-1].result.type '{u8, bool}' 'Shell tuple shape'
@@ -250,14 +250,14 @@ quit()
     Assert-Equal $submissions[-1].result.value[1] $true 'Shell tuple second member'
     $records = @(Invoke-Dynamic @('shell', '--json') @'
 ready = 42;
-{tag, value} = {'ready', ready};
+{tag, value} = {'ready', ready}.
 tag
-{tag, value}
+{tag, value}.
 case tag of
     'ready' -> value;
     _ -> -1
-end
-quit()
+end.
+quit().
 '@)
     $submissions = @($records | Where-Object requestId)
     Assert-Equal $submissions[-3].result.type 'atom' 'Shell atom shape'
@@ -273,11 +273,11 @@ quit()
 -define(a, 10).
 -define(a(value),
     {value}
-)
+).
 .
 -define(show(value), {??value, value}).
-{?a, ?a(42), ?show(20 + 22), ?LINE, ?MODULE, ?FILE}
-quit()
+{?a, ?a(42), ?show(20 + 22), ?LINE, ?MODULE, ?FILE}.
+quit().
 '@)
     $value = (@($records | Where-Object requestId)[-1]).result.value
     Assert-Equal $value[0] '10' 'Shell macro with no arguments'
@@ -305,11 +305,11 @@ quit()
     -define(ABORTED, 0).
 abort()
 -ifndef(ABORTED).
-    {?RESULT, ?LINE}
+    {?RESULT, ?LINE}.
 -else.
-    ?UNKNOWN
+    ?UNKNOWN.
 -endif.
-quit()
+quit().
 '@)
     $submissions = @($records | Where-Object requestId)
     Assert-Equal $submissions[-2].result.value '42' 'Shell conditional definition survives submission'
@@ -323,11 +323,11 @@ quit()
     Assert-Equal $record.resultType 'void' 'Static void program result type'
     Assert-Equal $record.result $null 'Checking has no execution result'
     $records = @(Invoke-Dynamic @('shell', '--json') @'
-fn emit() -> void { print("hello"); }
-callback: Fn<void> = fn_ref(emit);
-bindings()
-callback();
-quit()
+fn emit() -> void { print("hello"); }.
+callback: Fn<void> = fn_ref(emit).
+bindings().
+callback().
+quit().
 '@)
     $bindings = @($records | Where-Object event -eq bindings)[0].bindings
     Assert-Equal $bindings[0].type 'Fn<void>' 'Shell callable return type'
@@ -337,12 +337,12 @@ quit()
     Assert-Equal $submissions[-1].result.value $null 'Shell void call has no value'
     Assert-Equal $submissions[-1].stdout 'hello' 'Shell void call executes'
     $records = @(Invoke-Dynamic @('shell', '--json') @'
-3.14
-x: f32 = 1.25;
+3.14.
+x: f32 = 1.25.
 x *= 2.0;
-{1.0 + x, x >= 2.5}
-1.0 / 0.0
-quit()
+{1.0 + x, x >= 2.5}.
+1.0 / 0.0.
+quit().
 '@)
     $submissions = @($records | Where-Object requestId)
     Assert-Equal $submissions[0].result.type 'f64' 'Floating literal default type'
@@ -386,7 +386,7 @@ actor Counter {
     $record = @(Invoke-Dynamic @('run', '-', '--actor', 'Counter', '--handler', 'Size', '--json') $queueActor)[0]
     Assert-Equal $record.result.value '1' 'Bundled import preserves the standalone Actor selector'
     $queueSession = @'
-load("std.queue")
+load("std.queue").
 begin
     queue: std::queue::Queue<u64> = std.queue.new();
     queue = std.queue.push(queue, 4);
@@ -397,23 +397,23 @@ begin
         {Some(tens), Some(ones)} -> tens * 10 + ones;
         _ -> 0
     end
-end
-quit()
+end.
+quit().
 '@
     $records = @(Invoke-Dynamic @('shell', '--json') $queueSession -CheckOnlyRequests @('1'))
     $record = @($records | Where-Object requestId)[-1]
     Assert-Equal $record.result.value '42' 'Shell uses the same bundled queue'
     $collectionSession = @'
-load("std.list")
-load("std.decimal")
-tail: std::list::List<char> = std.list.new();
-std.list.cons(c'λ', clone(tail))
-std.decimal.parse("0.10")
-huge: i128 = -170141183460469231731687303715884105728;
-huge / 2
-c'😀'
-#{'ready' => huge}
-quit()
+load("std.list").
+load("std.decimal").
+tail: std::list::List<char> = std.list.new().
+std.list.cons(c'λ', clone(tail)).
+std.decimal.parse("0.10").
+huge: i128 = -170141183460469231731687303715884105728.
+huge / 2.
+c'😀'.
+#{'ready' => huge}.
+quit().
 '@
     $records = @(Invoke-Dynamic @('shell', '--json') $collectionSession -CheckOnlyRequests @('1', '2'))
     $submissions = @($records | Where-Object requestId)
@@ -428,17 +428,17 @@ quit()
     Assert-Equal $record.result.value.variant 'Ok' 'Project list pattern result'
     Assert-Equal $record.result.value.value 'headtail' 'Project recursive patterns and owned heads'
     $listSession = @'
-load("std.list")
-empty: List<String> = std.list.new();
-case clone(empty) of [] -> "empty"; [head | _] -> head end
+load("std.list").
+empty: List<String> = std.list.new().
+case clone(empty) of [] -> "empty"; [head | _] -> head end.
 case std.list.cons("hello", clone(empty)) of
     Ok(items) -> case items of
         [] -> "unexpected";
         [head | tail] -> case tail of [] -> head; [_ | _] -> "unexpected" end
     end;
     Err(_) -> "error"
-end
-quit()
+end.
+quit().
 '@
     $records = @(Invoke-Dynamic @('shell', '--json') $listSession -CheckOnlyRequests @('1'))
     $submissions = @($records | Where-Object requestId)
@@ -449,15 +449,15 @@ quit()
     Assert-Equal $record.result.value '42' 'Project list literals with typed and inferred elements'
     Assert-Equal $record.stdout '123' 'List elements and tail evaluate left to right'
     $literalSession = @'
-load("std.list")
-[1, 2, 3]
-empty: List<i64> = [];
-items: List<i64> = [1, 2, 3];
-added = [0 | clone(items)];
-case clone(empty) of [] -> true; [_ | _] -> false end
-case clone(added) of [] -> -1; [head | tail] -> head end
-case [5, 6] of [] -> -1; [head | _] -> head end
-quit()
+load("std.list").
+[1, 2, 3].
+empty: List<i64> = [].
+items: List<i64> = [1, 2, 3].
+added = [0 | clone(items)].
+case clone(empty) of [] -> true; [_ | _] -> false end.
+case clone(added) of [] -> -1; [head | tail] -> head end.
+case [5, 6] of [] -> -1; [head | _] -> head end.
+quit().
 '@
     $records = @(Invoke-Dynamic @('shell', '--json') $literalSession -CheckOnlyRequests @('1'))
     $submissions = @($records | Where-Object requestId)
@@ -466,19 +466,19 @@ quit()
     Assert-Equal $submissions[-2].result.value '0' 'Shell explicit-tail literal'
     Assert-Equal $submissions[-1].result.value '5' 'Shell list pattern provides literal context'
     $displaySession = @'
-load("std.list")
-empty: List<i64> = [];
-empty
-items: List<i64> = [1, 2, 3];
-items
-[0 | clone(items)]
-nested: List<List<i64>> = [[1, 2], [], [3]];
+load("std.list").
+empty: List<i64> = [].
+empty.
+items: List<i64> = [1, 2, 3].
+items.
+[0 | clone(items)].
+nested: List<List<i64>> = [[1, 2], [], [3]].
 nested
-{clone(items), clone(nested)}
-names: List<String> = ["line\n", "text"];
-names
-[1, 2, 3]
-quit()
+{clone(items), clone(nested)}.
+names: List<String> = ["line\n", "text"].
+names.
+[1, 2, 3].
+quit().
 '@
     $lines = @((Invoke-Dynamic @('shell') $displaySession) -split '\r?\n' | Where-Object { $_.Length -gt 0 })
     $expectedLines = @(
@@ -490,15 +490,15 @@ quit()
     Assert-Equal $record.result.value '42' 'Exact lengths and prefix matches in .cer'
     Assert-Equal $record.stdout 'pair' 'List case evaluates its input once'
     $prefixSession = @'
-load("std.list")
-case [1] of [a, b] -> a + b; _ -> 0 end
-case [1, 2] of [a, b] -> a + b; _ -> 0 end
+load("std.list").
+case [1] of [a, b] -> a + b; _ -> 0 end.
+case [1, 2] of [a, b] -> a + b; _ -> 0 end.
 case [1, 2, 3, 4] of
     [a, b] -> {a, b, [0 | []]};
     [a, b | tail] -> {a, b, tail};
     _ -> {0, 0, [0 | []]}
-end
-quit()
+end.
+quit().
 '@
     $lines = @((Invoke-Dynamic @('shell') $prefixSession) -split '\r?\n' | Where-Object { $_.Length -gt 0 })
     Assert-Equal ($lines -join "`n") ("checked: void", '0', '3', '{1, 2, [3, 4]}' -join "`n") 'Shell exact length and prefix matching'
@@ -506,19 +506,19 @@ quit()
     Assert-Equal $record.result.value '42' 'List element literals in .cer'
     Assert-Equal $record.stdout 'once' 'Literal branches share a single input evaluation'
     $literalPatternSession = @'
-load("std.list")
+load("std.list").
 case [1, 42] of
     [1, 99] -> 0;
     [1, b] -> b;
     _ -> -1
-end
-case [1] of [1, b] -> b; _ -> 42 end
+end.
+case [1] of [1, b] -> b; _ -> 42 end.
 case ['waiting', 'ready'] of
     ['ready' | tail] -> tail;
     ['waiting' | tail] -> tail;
     _ -> ['missing']
-end
-quit()
+end.
+quit().
 '@
     $lines = @((Invoke-Dynamic @('shell') $literalPatternSession) -split '\r?\n' | Where-Object { $_.Length -gt 0 })
     Assert-Equal ($lines -join "`n") ("checked: void", '42', '42', "['ready']" -join "`n") 'Shell literal list patterns and fallthrough'
@@ -526,20 +526,20 @@ quit()
     Assert-Equal $record.result.value '42' 'Recursive list patterns in .cer'
     Assert-Equal $record.stdout 'once' 'Recursive list patterns evaluate the input once'
     $nestedPatternSession = @'
-load("std.list")
-empty: List<List<i64>> = [];
+load("std.list").
+empty: List<List<i64>> = [].
 case [[1, 42], [5]] of
     [[1, b] | tail] -> {b, tail};
     _ -> {0, clone(empty)}
-end
+end.
 case [[2, 42], [5]] of
     [[1, b] | _] -> b;
     [[2, b] | _] -> b;
     _ -> 0
-end
-case [[1], [5]] of [[1, b] | _] -> b; [[1] | _] -> 42; _ -> 0 end
-case [[], [1, 42]] of [[], [1, b]] -> b; _ -> 0 end
-quit()
+end.
+case [[1], [5]] of [[1, b] | _] -> b; [[1] | _] -> 42; _ -> 0 end.
+case [[], [1, 42]] of [[], [1, b]] -> b; _ -> 0 end.
+quit().
 '@
     $lines = @((Invoke-Dynamic @('shell') $nestedPatternSession) -split '\r?\n' | Where-Object { $_.Length -gt 0 })
     Assert-Equal ($lines -join "`n") ("checked: void", '{42, [[5]]}', '42', '42', '42' -join "`n") 'Shell recursive list patterns and fallthrough'
@@ -547,17 +547,17 @@ quit()
     Assert-Equal $record.result.value '42' 'List tail patterns in .cer'
     Assert-Equal $record.stdout 'once' 'List tail patterns share the same input'
     $tailPatternSession = @'
-load("std.list")
-case [42] of [a | []] -> a; _ -> 0 end
-case [1, 2, 3] of [a | [b, c]] -> {a, b, c}; _ -> {0, 0, 0} end
+load("std.list").
+case [42] of [a | []] -> a; _ -> 0 end.
+case [1, 2, 3] of [a | [b, c]] -> {a, b, c}; _ -> {0, 0, 0} end.
 case [1, 2, 3, 4] of
     [_ | [_, _]] -> [];
     [_ | [_ | rest]] -> rest;
     _ -> []
-end
-case [1, 2, 42] of [_ | [9, c]] -> 0; [_ | [2, c]] -> c; _ -> -1 end
-case [[1, 20], [2, 22]] of [[1, a] | [[2, b] | []]] -> a + b; _ -> 0 end
-quit()
+end.
+case [1, 2, 42] of [_ | [9, c]] -> 0; [_ | [2, c]] -> c; _ -> -1 end.
+case [[1, 20], [2, 22]] of [[1, a] | [[2, b] | []]] -> a + b; _ -> 0 end.
+quit().
 '@
     $lines = @((Invoke-Dynamic @('shell') $tailPatternSession) -split '\r?\n' | Where-Object { $_.Length -gt 0 })
     Assert-Equal ($lines -join "`n") ("checked: void", '42', '{1, 2, 3}', '[3, 4]', '42', '42' -join "`n") 'Shell recursive tail patterns and fallthrough'
@@ -565,16 +565,16 @@ quit()
     Assert-Equal $record.result.value '42' 'Composite and repeated patterns in .cer'
     Assert-Equal $record.stdout 'once' 'Composite matching evaluates its input once'
     $compositePatternSession = @'
-load("std.list")
-struct Reading { value: i64, source: atom }
-case [1, 2] of [n, n] -> 0; [a, b] -> a + b; _ -> 0 end
-case [[20, 3], [22, 3]] of [[a | t], [b | t]] -> a + b; _ -> 0 end
+load("std.list").
+struct Reading { value: i64, source: atom }.
+case [1, 2] of [n, n] -> 0; [a, b] -> a + b; _ -> 0 end.
+case [[20, 3], [22, 3]] of [[a | t], [b | t]] -> a + b; _ -> 0 end.
 case {Reading {value: 42, source: 'sensor'}, #{'sample' => 42, 'extra' => 0}} of
     {Reading {value: n}, #{'missing' := n}} -> 0;
     {Reading {value: n}, #{'sample' := n}} -> n;
     _ -> 0
-end
-quit()
+end.
+quit().
 '@
     $lines = @((Invoke-Dynamic @('shell') $compositePatternSession) -split '\r?\n' | Where-Object { $_.Length -gt 0 })
     Assert-Equal ($lines -join "`n") ('checked: void', '3', '42', '42' -join "`n") 'Shell composite and repeated patterns'
@@ -582,24 +582,24 @@ quit()
     Assert-Equal $record.result.value '42' 'Recursive variant case and pattern assignment in .cer'
     Assert-Equal $record.stdout 'once' 'Pattern matching evaluates its input once'
     $variantPatternSession = @'
-load("std.list")
-struct Point { x: i64 }
-enum Event { Data(Map<atom, List<i64>>), Idle }
-case Some({20, 22}) of Some({a, b}) -> a + b; None -> 0 end
-Ok(Point {x}): Result<Point, String> = Ok(Point {x: 0});
-Event::Data(#{'items' := [x, x]}) = Event::Data(#{'items' => [42, 42]})
-x
-quit()
+load("std.list").
+struct Point { x: i64 }.
+enum Event { Data(Map<atom, List<i64>>), Idle }.
+case Some({20, 22}) of Some({a, b}) -> a + b; None -> 0 end.
+Ok(Point {x}): Result<Point, String> = Ok(Point {x: 0}).
+Event::Data(#{'items' := [x, x]}) = Event::Data(#{'items' => [42, 42]}).
+x.
+quit().
 '@
     $lines = @((Invoke-Dynamic @('shell') $variantPatternSession) -split '\r?\n' | Where-Object { $_.Length -gt 0 })
     Assert-Equal ($lines -join "`n") ('checked: void', '42', '42' -join "`n") 'Shell recursive variant case and pattern assignment'
     $assignmentSession = @'
 n: u64 =
-40
+40.
 n = n + 2
 {n, extra}: {u64, bool} = {n, true}
-{n, extra}
-quit()
+{n, extra}.
+quit().
 '@
     $lines = @((Invoke-Dynamic @('shell') $assignmentSession) -split '\r?\n' | Where-Object { $_.Length -gt 0 })
     Assert-Equal ($lines -join "`n") '{42, true}' 'Shell typed declaration, reassignment and multiline input'
@@ -608,27 +608,27 @@ quit()
     Assert-Equal $record.result.value '42' 'String, char and Binary patterns in .cer'
     Assert-Equal $record.stdout 'once' 'Pattern assignment evaluates the source once'
     $literalBinarySession = @'
-case "你好" of "ready" -> 0; "你好" -> 42; _ -> 0 end
-c'λ' = c'λ'
-case c'你' of c'你' -> 42; _ -> 0 end
+case "你好" of "ready" -> 0; "你好" -> 42; _ -> 0 end.
+c'λ' = c'λ'.
+case c'你' of c'你' -> 42; _ -> 0 end.
 <<head,
   rest/binary>> = <<42, 0, 255>>
-{head, rest[1], len(rest)}
-quit()
+{head, rest[1], len(rest)}.
+quit().
 '@
     $lines = @((Invoke-Dynamic @('shell') $literalBinarySession) -split '\r?\n' | Where-Object { $_.Length -gt 0 })
     Assert-Equal ($lines -join "`n") ('42', '42', '{42, 255, 2}' -join "`n") 'Shell literal and multiline Binary patterns'
     $stringLiteralsSession = @'
-"\x41\xFF\u{1F600}"
-r"C:\tmp\new\u{41}"
+"\x41\xFF\u{1F600}".
+r"C:\tmp\new\u{41}".
 message = """row "1"
 abort()
 
 quit()
-row 2: \x42 \u{03BB}"""
-message
-case "A" of "\x41" -> "matched"; _ -> "" end
-quit()
+row 2: \x42 \u{03BB}""".
+message.
+case "A" of "\x41" -> "matched"; _ -> "" end.
+quit().
 '@
     $values = @(Invoke-Dynamic @('shell', '--json') $stringLiteralsSession | Where-Object { $_.result.type -eq 'String' })
     Assert-Equal $values.Count 4 'Shell string submissions'
@@ -637,46 +637,46 @@ quit()
     Assert-Equal $values[2].result.value ('row "1"' + "`nabort()`n`nquit()`n" + 'row 2: B λ') 'Shell retains multiline text'
     Assert-Equal $values[3].result.value 'matched' 'Shell string pattern uses decoded value'
     $typeAliasSession = @'
-type Id = u64;
+type Id = u64;.
 type Items<T> =
-    Vec<T>;
-const ANSWER: Id = 42;
+    Vec<T>.
+const ANSWER: Id = 42;.
 first<T>(items: Items<T>): T -> items[0].
-ids: Items<Id> = vec_new();
-vec_push(ids, ANSWER);
-first(clone(ids))
-quit()
+ids: Items<Id> = vec_new().
+vec_push(ids, ANSWER).
+first(clone(ids)).
+quit().
 '@
     $values = @(Invoke-Dynamic @('shell', '--json') $typeAliasSession | Where-Object { $_.result.type -eq 'u64' })
     Assert-Equal $values.Count 1 'Shell retains scalar and generic aliases across submissions'
     Assert-Equal $values[0].result.value '42' 'Shell generic function uses expanded type alias'
     $methodSession = @'
-struct Point { x: u64 }
+struct Point { x: u64 }.
 impl Point {
     get(self): u64 -> self.x.
-}
-point = Point { x: 40 };
-point.get()
-impl Point { plus(self: Self, delta: u64): Self -> Point { x: self.x + delta }. }
-point.plus(2).get()
-impl Point { get(self): u64 -> self.x + 2. }
-point.get()
-quit()
+}.
+point = Point { x: 40 }.
+point.get().
+impl Point { plus(self: Self, delta: u64): Self -> Point { x: self.x + delta }. }.
+point.plus(2).get().
+impl Point { get(self): u64 -> self.x + 2. }.
+point.get().
+quit().
 '@
     $values = @(Invoke-Dynamic @('shell', '--json') $methodSession | Where-Object { $_.result.type -eq 'u64' })
     Assert-Equal ($values.result.value -join ',') '40,42,42' 'Shell retains and replaces methods by name'
     $remainderSession = @'
-struct Counter { value: u64, items: [u64; 1] }
+struct Counter { value: u64, items: [u64; 1] }.
 index(): u64 -> print("i"), 0.
 divisor(): u64 -> print("r"), 16.
-n: u64 = 27;
+n: u64 = 27.
 n %=
-    10;
-c = Counter { value: 29, items: [30] };
-c.value %= 8;
-c.items[index()] %= divisor();
-n + c.value + c.items[0]
-quit()
+    10.
+c = Counter { value: 29, items: [30] }.
+c.value %= 8.
+c.items[index()] %= divisor().
+n + c.value + c.items[0].
+quit().
 '@
     $records = @(Invoke-Dynamic @('shell', '--json') $remainderSession)
     Assert-Equal (($records | Where-Object { $_.result.type -eq 'u64' }).result.value -join ',') '26' 'Shell remainder assignments persist'
@@ -684,13 +684,13 @@ quit()
     $coalesceSession = @'
 -define(trace(value, fallback), {??fallback, value??fallback}).
 fallback(): u64 -> print("f"), 42.
-empty: Option<u64> = None;
-present: Option<u64> = Some(42);
-?trace(present, fallback())
+empty: Option<u64> = None.
+present: Option<u64> = Some(42).
+?trace(present, fallback()).
 result: u64 = empty ??
-    None() ?? fallback();
-result
-quit()
+    None() ?? fallback().
+result.
+quit().
 '@
     $records = @(Invoke-Dynamic @('shell', '--json') $coalesceSession)
     $tuple = @($records | Where-Object { $_.result.type -eq '{String, u64}' })[0]
@@ -700,19 +700,19 @@ quit()
     $coalesceReturnSession = @'
 -define(trace_return(fallback), {return ?? fallback, ??fallback, return??fallback}).
 choose(return: Option<i64>): i64 -> {first, source, last} = ?trace_return(6 * 7), assert(str_eq(source, "6 * 7")), assert(first == last), last.
-choose(None)
-choose(Some(20))
-return: Option<i64> = Some(21);
-return ?? 42
-quit()
+choose(None).
+choose(Some(20)).
+return: Option<i64> = Some(21).
+return ?? 42.
+quit().
 '@
     $records = @(Invoke-Dynamic @('shell', '--json') $coalesceReturnSession)
     Assert-Equal (($records | Where-Object { $_.result.type -eq 'i64' }).result.value -join ',') '42,20,21' 'Shell coalesces a variable named return while preserving stringification'
     $selectSession = @'
 first(): u64 -> print("first"), 42.
 later(): u64 -> std::time::sleep_ms(1000), print("late"), 0.
-select(first(), later())
-quit()
+select(first(), later()).
+quit().
 '@
     $records = @(Invoke-Dynamic @('shell', '--json') $selectSession)
     Assert-Equal (($records | Where-Object { $_.result.type -eq 'u64' }).result.value -join ',') '42' 'Shell direct select returns the first task result'
@@ -722,16 +722,16 @@ quit()
     Assert-Equal $record.result.value '42' 'Array, Vec and Slice patterns in .cer'
     Assert-Equal $record.stdout 'once' 'Bracket assignment evaluates its source once'
     $sequencePatternSession = @'
-case [20, 22] of [a, b] -> a + b end
-xs: [i64; 2] = [20, 22]
-[head | rest] = xs
-[last] = rest
-vector: Vec<i64> = vec_from(xs)
-case clone(vector) of [] -> 0; [a, b] -> a + b; [a | _] -> a end
-[] = rest[1..]
+case [20, 22] of [a, b] -> a + b end.
+xs: [i64; 2] = [20, 22].
+[head | rest] = xs.
+[last] = rest.
+vector: Vec<i64> = vec_from(xs).
+case clone(vector) of [] -> 0; [a, b] -> a + b; [a | _] -> a end.
+[] = rest[1..].
 [ignored | suffix] = clone(vector)
-{head, last, suffix[0]}
-quit()
+{head, last, suffix[0]}.
+quit().
 '@
     $lines = @((Invoke-Dynamic @('shell') $sequencePatternSession) -split '\r?\n' | Where-Object { $_.Length -gt 0 })
     Assert-Equal ($lines -join "`n") ('42', '42', '{20, 22, 22}' -join "`n") 'Shell Array, Vec and Slice patterns'
@@ -743,9 +743,9 @@ case [-1, 42] of
     [head | rest] when head > 0 -> head;
     [head | rest] when head < 0 andalso len(rest) == 1 -> rest[0];
     _ -> 0
-end
-case Some(42) of Some(n) when n < 0 -> 0; _ when false -> 0; Some(n) -> n; None -> 0 end
-quit()
+end.
+case Some(42) of Some(n) when n < 0 -> 0; _ when false -> 0; Some(n) -> n; None -> 0 end.
+quit().
 '@
     $lines = @((Invoke-Dynamic @('shell') $caseGuardSession) -split '\r?\n' | Where-Object { $_.Length -gt 0 })
     Assert-Equal ($lines -join "`n") ('42', '42' -join "`n") 'Shell multiline case guards and guarded wildcard'

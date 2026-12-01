@@ -1,7 +1,8 @@
 //! Dependency fetcher (`ucell get-deps`) and auto-fetch before compilation.
 //! Supports local path dependencies and Git dependencies (default/branch/tag/rev),
 //! transitive `ucell.config` resolution, and deterministic `ucell.lock` generation.
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -33,7 +34,7 @@ pub fn fetch_deps(cfg: &ProjectConfig, update: bool) -> Result<DepsReport, Strin
         queue.push_back((name.clone(), spec.clone(), cfg.root.clone()));
     }
 
-    let mut visited: HashSet<String> = HashSet::new();
+    let mut resolved_specs: BTreeMap<String, DepSpec> = BTreeMap::new();
     let existing_lock = load_lock_file(&cfg.root.join("ucell.lock"))?;
     let mut locked: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut fetched = 0usize;
@@ -43,10 +44,16 @@ pub fn fetch_deps(cfg: &ProjectConfig, update: bool) -> Result<DepsReport, Strin
     let mut names = Vec::new();
 
     while let Some((name, spec, owner_root)) = queue.pop_front() {
-        if !visited.insert(name.clone()) {
+        if let Some(prev) = resolved_specs.get(&name) {
+            if prev != &spec {
+                return Err(format!(
+                    "conflicting declarations for dependency `{name}`: `{prev:?}` vs `{spec:?}`"
+                ));
+            }
             continue;
         }
-        if visited.len() > 64 {
+        resolved_specs.insert(name.clone(), spec.clone());
+        if resolved_specs.len() > 64 {
             return Err("dependency graph exceeds 64 dependencies".into());
         }
         names.push(name.clone());
@@ -117,9 +124,8 @@ pub fn fetch_deps(cfg: &ProjectConfig, update: bool) -> Result<DepsReport, Strin
             let sub_cfg = ProjectConfig::load(&dep_root)
                 .map_err(|e| format!("invalid config in dependency `{name}`: {e}"))?;
             for (sub_name, sub_spec) in sub_cfg.deps {
-                if !visited.contains(&sub_name) {
-                    queue.push_back((sub_name, sub_spec, dep_root.clone()));
-                }
+                // Push even if already seen so conflicting transitive declarations are diagnosed.
+                queue.push_back((sub_name, sub_spec, dep_root.clone()));
             }
         }
     }
@@ -133,8 +139,7 @@ pub fn fetch_deps(cfg: &ProjectConfig, update: bool) -> Result<DepsReport, Strin
             content.push_str(&format!("  {{{name}, {{git, \"{url_esc}\", \"{rev}\"}}}}{comma}\n"));
         }
         content.push_str("]}.\n");
-        fs::write(&path, content)
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        atomic_write_lock(&path, content.as_bytes())?;
         Some(path)
     } else {
         None
@@ -189,13 +194,36 @@ fn sync_origin_url(target: &Path, expected_url: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn atomic_write_lock(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    static NEXT_LOCK_TMP: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_LOCK_TMP.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp = target.with_file_name(format!(".ucell.lock.{pid}.{seq}.tmp"));
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {e}", tmp.display()));
+    }
+    if let Err(e) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot finalize {}: {e}", target.display()));
+    }
+    Ok(())
+}
+
 fn verify_clean_worktree(target: &Path, name: &str) -> Result<(), String> {
     let out = Command::new("git")
         .current_dir(target)
         .args(["status", "--porcelain"])
         .output()
         .map_err(|e| format!("failed to verify worktree for `{name}`: {e}"))?;
-    if out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "git status failed while verifying locked dependency `{name}`: {}",
+            stderr.trim()
+        ));
+    }
+    if !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
         return Err(format!(
             "locked dependency `{name}` has local uncommitted modifications; clean it or re-fetch"
         ));
@@ -207,7 +235,7 @@ fn checkout_remote_ref(target: &Path, git_ref: &GitRef) -> Result<(), String> {
     match git_ref {
         GitRef::Default => {
             if run_git(target, &["checkout", "--quiet", "--detach", "origin/HEAD"]).is_err() {
-                let _ = run_git(target, &["pull", "--ff-only", "--quiet"]);
+                run_git(target, &["pull", "--ff-only", "--quiet"])?;
             }
             Ok(())
         }
@@ -393,6 +421,25 @@ mod lock_security_tests {
         fs::write(&bad_line, "{ucell_lock, 1, [\n  corrupted_entry\n]}.\n").unwrap();
         assert!(load_lock_file(&bad_line).is_err());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_clean_worktree_fails_closed_on_non_git_dir_and_atomic_lock_roundtrips() {
+        let dir = std::env::temp_dir().join(format!("ucell-deps-aud07-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // A non-git directory must fail closed rather than silently succeeding.
+        assert!(verify_clean_worktree(&dir, "broken_dep").is_err());
+
+        let sha = "abcdef0123456789abcdef0123456789abcdef01";
+        let lock = dir.join("ucell.lock");
+        let body = format!(
+            "{{ucell_lock, 1, [\n  {{dep, {{git, \"https://example.com/d.git\", \"{sha}\"}}}}\n]}}.\n"
+        );
+        atomic_write_lock(&lock, body.as_bytes()).unwrap();
+        let parsed = load_lock_file(&lock).unwrap();
+        assert_eq!(parsed.get("dep").unwrap().1, sha);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -49,10 +49,10 @@ function inputForShell(source) {
     const imports = [];
     const declarations = source.replace(/^\s*module [\w.]+;\s*/m, '')
         .replace(/^\s*import ([\w.]+);\s*/gm, (_, name) => {
-            imports.push('load(' + JSON.stringify(name) + ')');
+            imports.push('load(' + JSON.stringify(name) + ').');
             return '';
         });
-    return [...imports, 'begin', declarations.trim(), 'end', 'main()', 'quit()', ''].join('\n');
+    return [...imports, 'begin', declarations.trim(), 'end.', 'main().', 'quit().', ''].join('\n');
 }
 
 function expectedExit(result) {
@@ -98,7 +98,7 @@ async function auditProbe(probe) {
         checkArgs = ['check-project', project, entry];
         buildArgs = ['build-project', project, entry, executable];
         shellArgs.push('--module-root', project);
-        shellInput = 'load(' + JSON.stringify(entry) + ')\n' + entry + '.main()\nquit()\n';
+        shellInput = 'load(' + JSON.stringify(entry) + ').\n' + entry + '.main().\nquit().\n';
     } else {
         const source = probe.file ? fs.readFileSync(path.join(root, probe.file), 'utf8') : probe.source;
         fs.writeFileSync(file, source.trimEnd() + '\n');

@@ -636,7 +636,7 @@
     "title": "Shell 直接表达式与宏混用",
     "detail": "跨提交和续行，与文件版本交叉验证",
     "source": "-define(pick(value, fallback), {??fallback, value ?? fallback}). main():i64 -> {text, answer}=?pick(None, 42), assert(str_eq(text,\"42\")), answer.",
-    "shell": "-define(pick(value, fallback), {??fallback, value ?? fallback}).\n{source, answer} = ?pick(None, 42);\nassert(str_eq(source, \"42\"));\noption: Option<i64> = Some(answer);\noption ??\n  0\nquit()\n"
+    "shell": "-define(pick(value, fallback), {??fallback, value ?? fallback}).\n{source, answer} = ?pick(None, 42);\nassert(str_eq(source, \"42\"));\noption: Option<i64> = Some(answer);\noption ??\n  0.\nquit().\n"
   },
   {
     "id": "92",
@@ -644,7 +644,7 @@
     "title": "Shell 绑定跨提交后 %=",
     "detail": "直接提交类型、字段和数组下标赋值",
     "source": "struct Counter {x:u64} main():u64 -> c=Counter{x:89}, c.x%=47, a:[u64;1]=[86], a[0]%=44, assert(c.x==42), a[0].",
-    "shell": "struct Counter {x:u64}\nc=Counter{x:89};\nc.x%=47;\na:[u64;1]=[86];\na[0]%=44;\nassert(c.x==42);\na[0]\nquit()\n"
+    "shell": "struct Counter {x:u64}\nc=Counter{x:89};\nc.x%=47;\na:[u64;1]=[86];\na[0]%=44;\nassert(c.x==42);\na[0].\nquit().\n"
   },
   {
     "id": "93",
@@ -652,7 +652,7 @@
     "title": "Shell 直接三引号多行字符串",
     "detail": "直接跨行输入含空白的字符串",
     "source": "main():u64 -> len(\"\"\"line 1\n  line 2\n\"\"\").",
-    "shell": "text = \"\"\"line 1\n  line 2\n\"\"\"\nlen(text)\nquit()\n"
+    "shell": "text = \"\"\"line 1\n  line 2\n\"\"\"\nlen(text).\nquit().\n"
   },
   {
     "id": "94",
@@ -764,7 +764,7 @@
     "title": "表达式开头的 return ?? fallback",
     "detail": "文件箭头函数体和 Shell 独立提交都读取名为 return 的绑定",
     "source": "pick(return:Option<u64>):u64 -> return ?? 0. main():u64 -> pick(Some(42)).",
-    "shell": "return: Option<u64> = Some(42);\nreturn ?? 0\nquit()\n"
+    "shell": "return: Option<u64> = Some(42);\nreturn ?? 0.\nquit().\n"
   },
   {
     "id": "108",
@@ -772,7 +772,7 @@
     "title": "名为 select 的变量",
     "detail": "文件中的类型标注赋值和 Shell 独立提交都拒绝保留关键字",
     "source": "main():u64 -> select:u64=42, 42.",
-    "shell": "select: u64 = 42;\nquit()\n"
+    "shell": "select: u64 = 42.\nquit().\n"
   },
   {
     "id": "109",
@@ -780,7 +780,7 @@
     "title": "Shell 独立提交 select 任务竞争",
     "detail": "两条定义分别提交，再执行 select，和同一源码中的 .cer 入口比较返回值与输出",
     "source": "first():u64 -> print(\"first\"), 42. later():u64 -> std::time::sleep_ms(1000), print(\"late\"), 0. main():u64 -> select(first(),later()).",
-    "shell": "first():u64 -> print(\"first\"), 42.\nlater():u64 -> std::time::sleep_ms(1000), print(\"late\"), 0.\nselect(first(),later())\nquit()\n"
+    "shell": "first():u64 -> print(\"first\"), 42.\nlater():u64 -> std::time::sleep_ms(1000), print(\"late\"), 0.\nselect(first(),later()).\nquit().\n"
   },
   {
     "id": "110",
@@ -795,6 +795,9 @@
     "title": "不同参数签名的互相尾调用 50001 次",
     "detail": "以深度上限 3 比较 .cer、Shell 与原生结果，Shell 审计通过一次额外的 main 调用进入",
     "file": "tests/integration/mutual-tail.cer",
-    "flags": ["--max-depth", "3"]
+    "flags": [
+      "--max-depth",
+      "3"
+    ]
   }
 ]

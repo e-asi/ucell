@@ -95,11 +95,44 @@ fn registry() -> &'static RwLock<HashMap<String, Arc<LoadedNif>>> {
     REG.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+/// Explicit NIF lookup isolation policy per `CodeImage::release_id` (`AUD-06`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NifBindingPolicy {
+    /// Only resolve NIFs explicitly registered for this `release_id`; never fall back to global.
+    Strict,
+    /// Prefer `release_id`-scoped NIFs, falling back to legacy global registry when absent.
+    GlobalShared,
+    /// Disallow all NIF calls for this `release_id`.
+    Disabled,
+}
+
 type ScopedKey = ([u8; 32], String);
 
 fn scoped_registry() -> &'static RwLock<HashMap<ScopedKey, Arc<LoadedNif>>> {
     static SCOPED: OnceLock<RwLock<HashMap<ScopedKey, Arc<LoadedNif>>>> = OnceLock::new();
     SCOPED.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn policy_registry() -> &'static RwLock<HashMap<[u8; 32], NifBindingPolicy>> {
+    static POLICIES: OnceLock<RwLock<HashMap<[u8; 32], NifBindingPolicy>>> = OnceLock::new();
+    POLICIES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Explicitly configure the NIF binding policy for a `CodeImage::release_id` (`AUD-06`).
+pub fn set_image_policy(release_id: [u8; 32], policy: NifBindingPolicy) {
+    policy_registry()
+        .write()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(release_id, policy);
+}
+
+/// Query the explicit NIF binding policy configured for a `CodeImage::release_id`.
+pub fn image_policy(release_id: [u8; 32]) -> Option<NifBindingPolicy> {
+    policy_registry()
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&release_id)
+        .copied()
 }
 
 fn load_nif_library(module: &str, lib_path: &Path) -> Result<Arc<LoadedNif>, String> {
@@ -168,6 +201,10 @@ pub fn unregister_image_libraries(release_id: [u8; 32]) -> usize {
             .collect();
         keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
     };
+    policy_registry()
+        .write()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&release_id);
     let count = removed.len();
     drop(removed);
     count
@@ -175,18 +212,33 @@ pub fn unregister_image_libraries(release_id: [u8; 32]) -> usize {
 
 fn lookup_in_registries<T: Clone>(
     scoped: &HashMap<ScopedKey, T>,
+    policies: &HashMap<[u8; 32], NifBindingPolicy>,
     global: &HashMap<String, T>,
     release_id: Option<[u8; 32]>,
     module: &str,
 ) -> Option<T> {
     if let Some(rid) = release_id {
-        if let Some(found) = scoped.get(&(rid, module.to_owned())) {
-            return Some(found.clone());
-        }
-        // Strict version isolation (P1-05): if this release_id has ANY scoped NIF
-        // registered, never silently fall back to the legacy global registry.
-        if scoped.keys().any(|(k_rid, _)| *k_rid == rid) {
-            return None;
+        match policies.get(&rid).copied() {
+            Some(NifBindingPolicy::Disabled) => return None,
+            Some(NifBindingPolicy::Strict) => {
+                return scoped.get(&(rid, module.to_owned())).cloned();
+            }
+            Some(NifBindingPolicy::GlobalShared) => {
+                if let Some(found) = scoped.get(&(rid, module.to_owned())) {
+                    return Some(found.clone());
+                }
+                return global.get(module).cloned();
+            }
+            None => {
+                if let Some(found) = scoped.get(&(rid, module.to_owned())) {
+                    return Some(found.clone());
+                }
+                // Default fallback guard: if this release_id has ANY scoped NIF registered,
+                // do not silently fall back to the legacy global registry.
+                if scoped.keys().any(|(k_rid, _)| *k_rid == rid) {
+                    return None;
+                }
+            }
         }
     }
     global.get(module).cloned()
@@ -194,8 +246,9 @@ fn lookup_in_registries<T: Clone>(
 
 fn lookup_loaded(release_id: Option<[u8; 32]>, module: &str) -> Option<Arc<LoadedNif>> {
     let scoped = scoped_registry().read().unwrap_or_else(|p| p.into_inner());
+    let policies = policy_registry().read().unwrap_or_else(|p| p.into_inner());
     let global = registry().read().unwrap_or_else(|p| p.into_inner());
-    lookup_in_registries(&scoped, &global, release_id, module)
+    lookup_in_registries(&scoped, &policies, &global, release_id, module)
 }
 
 /// Read-only argument views stay valid until the native function returns.
@@ -445,12 +498,25 @@ mod isolation_tests {
         scoped.insert((img_v1, "crypto".to_owned()), "v1_crypto");
         scoped.insert((img_v2, "crypto".to_owned()), "v2_crypto");
 
-        // Scoped images resolve their own version and never leak global modules.
-        assert_eq!(lookup_in_registries(&scoped, &global, Some(img_v1), "crypto"), Some("v1_crypto"));
-        assert_eq!(lookup_in_registries(&scoped, &global, Some(img_v2), "crypto"), Some("v2_crypto"));
-        assert_eq!(lookup_in_registries(&scoped, &global, Some(img_v1), "math"), None);
-        // Unscoped release or None falls back to legacy global registry.
-        assert_eq!(lookup_in_registries(&scoped, &global, Some(img_unscoped), "math"), Some("global_math"));
-        assert_eq!(lookup_in_registries(&scoped, &global, None, "crypto"), Some("global_crypto"));
+        let mut policies: HashMap<[u8; 32], NifBindingPolicy> = HashMap::new();
+        // Default implicit behavior: scoped images resolve own version and block global fallback.
+        assert_eq!(lookup_in_registries(&scoped, &policies, &global, Some(img_v1), "crypto"), Some("v1_crypto"));
+        assert_eq!(lookup_in_registries(&scoped, &policies, &global, Some(img_v2), "crypto"), Some("v2_crypto"));
+        assert_eq!(lookup_in_registries(&scoped, &policies, &global, Some(img_v1), "math"), None);
+        assert_eq!(lookup_in_registries(&scoped, &policies, &global, Some(img_unscoped), "math"), Some("global_math"));
+        assert_eq!(lookup_in_registries(&scoped, &policies, &global, None, "crypto"), Some("global_crypto"));
+
+        // Explicit AUD-06 policies:
+        // 1) Strict blocks global fallback even when zero scoped NIFs are registered.
+        policies.insert(img_unscoped, NifBindingPolicy::Strict);
+        assert_eq!(lookup_in_registries(&scoped, &policies, &global, Some(img_unscoped), "math"), None);
+        // 2) GlobalShared allows fallback to global even when other scoped NIFs exist.
+        policies.insert(img_v1, NifBindingPolicy::GlobalShared);
+        assert_eq!(lookup_in_registries(&scoped, &policies, &global, Some(img_v1), "crypto"), Some("v1_crypto"));
+        assert_eq!(lookup_in_registries(&scoped, &policies, &global, Some(img_v1), "math"), Some("global_math"));
+        // 3) Disabled blocks both scoped and global NIFs.
+        policies.insert(img_v2, NifBindingPolicy::Disabled);
+        assert_eq!(lookup_in_registries(&scoped, &policies, &global, Some(img_v2), "crypto"), None);
+        assert_eq!(lookup_in_registries(&scoped, &policies, &global, Some(img_v2), "math"), None);
     }
 }

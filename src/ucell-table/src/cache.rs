@@ -48,6 +48,8 @@ struct CacheShard {
     entries: HashMap<Arc<[u8]>, CacheEntry, FastBuildHasher>,
     /// Exact 1-to-1 dense key ring synchronized with `CacheEntry::ring_idx`.
     keys: Vec<Arc<[u8]>>,
+    /// Persistent per-shard scan cursor over `keys` so active expiration never starves tail entries (AUD-08).
+    expire_cursor: usize,
     rng_state: u64,
 }
 
@@ -56,6 +58,7 @@ impl CacheShard {
         Self {
             entries: HashMap::with_hasher(FastBuildHasher::new()),
             keys: Vec::new(),
+            expire_cursor: 0,
             rng_state: seed | 1,
         }
     }
@@ -367,8 +370,10 @@ impl CacheTable {
         } else {
             now.saturating_add(ttl_ms)
         };
+        const MAX_PUT_EVICTIONS_PER_CALL: usize = 256;
         let idx = self.shard_index(key);
         let new_val: Arc<[u8]> = Arc::from(value);
+        let mut evicted_this_call = 0usize;
 
         for _attempt in 0..4 {
             let mut evicted_off_lock: Vec<Arc<[u8]>> = Vec::new();
@@ -398,6 +403,11 @@ impl CacheTable {
                     let extra = entry_bytes - old_bytes;
                     // Try CAS reserving `extra`, evicting locally in this shard if needed.
                     while !self.try_reserve_bytes(extra) {
+                        if evicted_this_call >= MAX_PUT_EVICTIONS_PER_CALL {
+                            drop(guard);
+                            drop(evicted_off_lock);
+                            return Err(Error::ByteLimit);
+                        }
                         if let Some((freed, was_exp, val)) = guard.evict_one_sampled(now) {
                             self.used_bytes.0.fetch_sub(freed, Ordering::Release);
                             self.entry_count.0.fetch_sub(1, Ordering::Release);
@@ -407,6 +417,7 @@ impl CacheTable {
                                 self.evictions.0.fetch_add(1, Ordering::Relaxed);
                             }
                             evicted_off_lock.push(val);
+                            evicted_this_call += 1;
                             if !guard.entries.contains_key(key) {
                                 // Our own key was evicted; retry as fresh insert on next loop iteration.
                                 break;
@@ -435,6 +446,11 @@ impl CacheTable {
                 } else {
                     // Path B: fresh insert — reserve slot+bytes via atomic CAS, evicting locally if needed.
                     while !self.try_reserve_entry(entry_bytes) {
+                        if evicted_this_call >= MAX_PUT_EVICTIONS_PER_CALL {
+                            drop(guard);
+                            drop(evicted_off_lock);
+                            return Err(Error::ByteLimit);
+                        }
                         if let Some((freed, was_exp, val)) = guard.evict_one_sampled(now) {
                             self.used_bytes.0.fetch_sub(freed, Ordering::Release);
                             self.entry_count.0.fetch_sub(1, Ordering::Release);
@@ -444,6 +460,7 @@ impl CacheTable {
                                 self.evictions.0.fetch_add(1, Ordering::Relaxed);
                             }
                             evicted_off_lock.push(val);
+                            evicted_this_call += 1;
                         } else {
                             need_cross_shard = true;
                             break;
@@ -636,25 +653,45 @@ impl CacheTable {
                     .lock
                     .write()
                     .unwrap_or_else(|e| e.into_inner());
-                let remaining_scans = max_scans.saturating_sub(scanned);
-                let mut expired_keys = Vec::new();
-                for (k, e) in guard.entries.iter().take(remaining_scans) {
-                    scanned += 1;
-                    if e.is_expired(now) {
-                        expired_keys.push(Arc::clone(k));
-                        if removed + expired_keys.len() >= budget {
-                            break;
+                let initial_len = guard.keys.len();
+                if initial_len == 0 {
+                    guard.expire_cursor = 0;
+                } else {
+                    let mut cursor = guard.expire_cursor % initial_len;
+                    let mut shard_steps = 0usize;
+                    while scanned < max_scans
+                        && removed < budget
+                        && shard_steps < initial_len
+                        && !guard.keys.is_empty()
+                    {
+                        if cursor >= guard.keys.len() {
+                            cursor = 0;
+                        }
+                        scanned += 1;
+                        shard_steps += 1;
+                        let is_exp = guard
+                            .entries
+                            .get(&guard.keys[cursor])
+                            .is_some_and(|e| e.is_expired(now));
+                        if is_exp {
+                            let k = Arc::clone(&guard.keys[cursor]);
+                            if let Some((freed, val)) = guard.remove_key_entry(&k) {
+                                self.used_bytes.0.fetch_sub(freed, Ordering::Release);
+                                self.entry_count.0.fetch_sub(1, Ordering::Release);
+                                self.expirations.0.fetch_add(1, Ordering::Relaxed);
+                                dropped_off_lock.push(val);
+                                removed += 1;
+                            }
+                            // Do NOT advance cursor: swap_remove moved the tail element into `cursor`.
+                        } else {
+                            cursor += 1;
                         }
                     }
-                }
-                for k in expired_keys {
-                    if let Some((freed, val)) = guard.remove_key_entry(&k) {
-                        self.used_bytes.0.fetch_sub(freed, Ordering::Release);
-                        self.entry_count.0.fetch_sub(1, Ordering::Release);
-                        self.expirations.0.fetch_add(1, Ordering::Relaxed);
-                        dropped_off_lock.push(val);
-                        removed += 1;
-                    }
+                    guard.expire_cursor = if guard.keys.is_empty() {
+                        0
+                    } else {
+                        cursor % guard.keys.len()
+                    };
                 }
             }
             drop(dropped_off_lock);
@@ -771,5 +808,29 @@ mod tests {
         let _ = c.clear();
         assert_eq!(c.len(), 0);
         assert_eq!(c.used_bytes(), 0);
+    }
+
+    #[test]
+    fn aud08_expire_cursor_sweeps_tail_entries_without_starvation() {
+        let c = CacheTable::new(4, 4096, 1024 * 1024);
+        // Fill with 1000 permanent entries first, then 40 short-TTL entries at the tail.
+        for i in 0..1000u32 {
+            let k = format!("perm:{i:04}");
+            c.put_ex(k.as_bytes(), b"keep", 0).unwrap();
+        }
+        for i in 0..40u32 {
+            let k = format!("ttl:{i:04}");
+            c.put_ex(k.as_bytes(), b"temp", 15).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        let mut total_swept = 0usize;
+        for _ in 0..64 {
+            total_swept += c.evict_expired(16);
+            if total_swept >= 40 {
+                break;
+            }
+        }
+        assert_eq!(total_swept, 40, "expire_cursor must reach all tail expired entries");
+        assert_eq!(c.len(), 1000);
     }
 }

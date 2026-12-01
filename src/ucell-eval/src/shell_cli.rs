@@ -452,10 +452,18 @@ pub(super) fn run(parsed: Arguments) -> i32 {
             }
             let mut source = std::mem::take(&mut pending);
             if std::mem::take(&mut grouped) {
-                if let Ok([first, .., last, Token { kind: Kind::Eof, .. }]) = tokens.as_deref() {
-                    if last.kind == Kind::Keyword("end") {
+                match tokens.as_deref() {
+                    Ok([first, .., end_tok, dot_tok, Token { kind: Kind::Eof, .. }])
+                        if end_tok.kind == Kind::Keyword("end") && dot_tok.kind == Kind::Symbol(".") =>
+                    {
+                        source = source[first.span.end..end_tok.span.start].to_owned();
+                    }
+                    Ok([first, .., last, Token { kind: Kind::Eof, .. }])
+                        if last.kind == Kind::Keyword("end") =>
+                    {
                         source = source[first.span.end..last.span.start].to_owned();
                     }
+                    _ => {}
                 }
             }
             source
