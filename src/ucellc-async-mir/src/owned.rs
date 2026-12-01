@@ -76,7 +76,12 @@ impl OwnedProgram{
     }
    }
   }
-  if segments>4096||operations>65_536{return fail("async program exceeds 4096 segments or 65536 MIR operations");}Ok(())
+  if segments>4096||operations>65_536{return fail("async program exceeds 4096 segments or 65536 MIR operations");}
+  if ucellc_mir::borrow_shadow::shadow_enabled(){
+   let report=check_program_shadow(self);
+   ucellc_mir::borrow_shadow::emit_shadow_report_if_enabled("async-owned",&report);
+  }
+  Ok(())
  }
 }
 pub fn lower_program(program:&Program,entry:&str)->Result<OwnedProgram>{lower_program_external(program,entry,&[])}
@@ -418,5 +423,145 @@ mod tests {
   ]{
    assert!(lower_program(&ast::parse(source).unwrap(),"entry").is_err(),"{source}");
   }
+ }
+}
+
+/// Shadow-check a single async `OwnedPlan`: runs Typed MIR move/region checks
+/// on every segment and helper function, and verifies that no borrow-shaped
+/// value enters an `await` call (`BorrowIntoAwait`) or is carried across an
+/// `await` suspension boundary (`BorrowAcrossSuspend`).
+pub fn check_plan_shadow(plan: &OwnedPlan) -> ucellc_mir::borrow_shadow::ShadowReport {
+ use ucellc_mir::borrow_shadow::{
+  check_function, is_borrow_shape, is_copy_shape, BorrowDiagnostic, BorrowDiagnosticKind,
+  ShadowReport,
+ };
+ let mut report = ShadowReport::default();
+ for (seg_idx, segment) in plan.segments().iter().enumerate() {
+  report.functions_checked += 1;
+  report.non_copy_registers += segment.function.kinds.iter().filter(|s| !is_copy_shape(s)).count();
+  report.borrow_registers += segment.function.kinds.iter().filter(|s| is_borrow_shape(s)).count();
+  report.diagnostics.extend(check_function(&segment.function));
+  if let SegmentExit::Await { callee, arguments, carry, .. } = &segment.exit {
+   for (arg_idx, shape) in arguments.iter().enumerate() {
+    if is_borrow_shape(shape) {
+     report.diagnostics.push(BorrowDiagnostic {
+      function: plan.name().to_owned(),
+      kind: BorrowDiagnosticKind::BorrowIntoAwait,
+      reg: nested::Reg(arg_idx),
+      block: nested::Block(seg_idx),
+      op: None,
+      location: segment.await_loc,
+      message: format!(
+       "borrow-shaped argument #{arg_idx} passed into await `{callee}` in {} (segment {seg_idx})",
+       plan.name()
+      ),
+     });
+    }
+   }
+   for (carry_idx, shape) in carry.iter().enumerate() {
+    if is_borrow_shape(shape) {
+     report.diagnostics.push(BorrowDiagnostic {
+      function: plan.name().to_owned(),
+      kind: BorrowDiagnosticKind::BorrowAcrossSuspend,
+      reg: nested::Reg(carry_idx),
+      block: nested::Block(seg_idx),
+      op: None,
+      location: segment.await_loc,
+      message: format!(
+       "borrow-shaped local #{carry_idx} carried across await `{callee}` in {} (segment {seg_idx})",
+       plan.name()
+      ),
+     });
+    }
+   }
+  }
+ }
+ for helper in plan.helpers() {
+  report.functions_checked += 1;
+  report.non_copy_registers += helper.kinds.iter().filter(|s| !is_copy_shape(s)).count();
+  report.borrow_registers += helper.kinds.iter().filter(|s| is_borrow_shape(s)).count();
+  report.diagnostics.extend(check_function(helper));
+ }
+ report
+}
+
+/// Shadow-check an entire async `OwnedProgram` (all reachable async plans,
+/// segments, helpers, and cross-`await` boundaries).
+pub fn check_program_shadow(program: &OwnedProgram) -> ucellc_mir::borrow_shadow::ShadowReport {
+ let mut total = ucellc_mir::borrow_shadow::ShadowReport::default();
+ for plan in program.functions().values() {
+  let sub = check_plan_shadow(plan);
+  total.functions_checked += sub.functions_checked;
+  total.non_copy_registers += sub.non_copy_registers;
+  total.borrow_registers += sub.borrow_registers;
+  total.diagnostics.extend(sub.diagnostics);
+ }
+ total
+}
+
+#[cfg(test)]
+mod shadow_tests {
+ use super::*;
+ use ucellc_mir::borrow_shadow::BorrowDiagnosticKind;
+
+ #[test]
+ fn shadow_checker_accepts_valid_async_program_with_owned_carry() {
+  let source = r#"
+async step(msg: String) -> u64 {
+ return len(msg);
+}
+async main() -> u64 {
+ kept: String = "carried";
+ first: u64 = await step(clone(kept));
+ second: u64 = len(kept);
+ return first + second;
+}
+"#;
+  let ast = ucellc_parser::parse(source).expect("parse async");
+  let program = lower_program(&ast, "main").expect("lower async");
+  let report = check_program_shadow(&program);
+  assert!(report.functions_checked >= 2);
+  assert!(report.diagnostics.is_empty(), "unexpected diagnostics: {:?}", report.diagnostics);
+ }
+
+ #[test]
+ fn shadow_checker_detects_borrow_into_await_and_across_suspend() {
+  let ref_shape = ValueShape::Struct {
+   name: "&String".into(),
+   fields: vec![("ptr".into(), ValueShape::U64)],
+  };
+  let dummy_fn = Function {
+   name: "seg0".into(),
+   signature: nested::Signature { parameters: vec![], result: None },
+   parameters: vec![],
+   kinds: vec![],
+   blocks: vec![nested::BasicBlock { operations: vec![], exit: Some(nested::Exit::ReturnUnit) }],
+   captures: vec![],
+   recoverable: false,
+   file: None,
+   locations: vec![],
+  };
+  let plan = OwnedPlan {
+   name: "bad_async".into(),
+   parameters: vec![],
+   result: None,
+   segments: vec![Segment {
+    function: dummy_fn,
+    exit: SegmentExit::Await {
+     callee: "remote_io".into(),
+     arguments: vec![ref_shape.clone()],
+     result: None,
+     carry: vec![ValueShape::U64, ref_shape],
+     bind_result: false,
+     next: 0,
+    },
+    await_loc: None,
+   }],
+   helpers: vec![],
+  };
+  let report = check_plan_shadow(&plan);
+  assert_eq!(report.diagnostics.len(), 2, "got {:?}", report.diagnostics);
+  assert!(report.diagnostics.iter().any(|d| d.kind == BorrowDiagnosticKind::BorrowIntoAwait));
+  assert!(report.diagnostics.iter().any(|d| d.kind == BorrowDiagnosticKind::BorrowAcrossSuspend));
  }
 }
