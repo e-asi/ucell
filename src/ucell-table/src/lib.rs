@@ -1,5 +1,54 @@
 //! Bounded sharded shared table (ETS-inspired), without transactions/indexes.
+pub mod bag;
+pub mod ordered_set;
 pub mod snapshots;
+
+thread_local! {
+ static ACTIVE_CALLBACK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+ static ACTIVE_CALLBACK_TABLES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct ReentrancyGuard {
+ addr: usize,
+}
+impl ReentrancyGuard {
+ fn enter(addr: usize) -> Self {
+  let _ = ACTIVE_CALLBACK_TABLES.try_with(|list| {
+   let mut list = list.borrow_mut();
+   assert!(
+    !list.contains(&addr),
+    "re-entrant ShardedTable access inside with()/update() callback would deadlock"
+   );
+   list.push(addr);
+  });
+  let _ = ACTIVE_CALLBACK_DEPTH.try_with(|d| d.set(d.get() + 1));
+  Self { addr }
+ }
+}
+impl Drop for ReentrancyGuard {
+ fn drop(&mut self) {
+  let _ = ACTIVE_CALLBACK_DEPTH.try_with(|d| d.set(d.get().saturating_sub(1)));
+  let _ = ACTIVE_CALLBACK_TABLES.try_with(|list| {
+   let mut list = list.borrow_mut();
+   if let Some(pos) = list.iter().rposition(|&a| a == self.addr) {
+    list.swap_remove(pos);
+   }
+  });
+ }
+}
+#[inline]
+fn assert_not_reentrant(addr: usize) {
+ let active = ACTIVE_CALLBACK_DEPTH.try_with(|d| d.get()).unwrap_or(0);
+ if active == 0 {
+  return;
+ }
+ let _ = ACTIVE_CALLBACK_TABLES.try_with(|list| {
+  assert!(
+   !list.borrow().contains(&addr),
+   "re-entrant ShardedTable access inside with()/update() callback would deadlock"
+  );
+ });
+}
 use std::collections::{HashMap,hash_map::RandomState};
 use std::hash::{Hash,BuildHasher};
 use std::sync::atomic::{AtomicUsize,Ordering};
@@ -56,6 +105,7 @@ impl<K:Hash+Eq,V> ShardedTable<K,V>{
  pub fn len(&self)->usize{self.size.load(Ordering::Acquire)}
  pub fn is_empty(&self)->bool{self.len()==0}
  pub fn insert(&self,key:K,value:V)->Result<Option<V>,TableError<V>>{
+  assert_not_reentrant(self as *const Self as usize);
   let mut map=write(&self.shards[self.shard(&key)]);
   if let Some(existing)=map.get_mut(&key){
    // HashMap::insert on an existing key discards the NEW key while
@@ -88,6 +138,7 @@ impl<K:Hash+Eq,V> ShardedTable<K,V>{
   Ok(replaced)
  }
  pub fn remove(&self,key:&K)->Option<V>{
+  assert_not_reentrant(self as *const Self as usize);
   let mut map=write(&self.shards[self.shard(key)]);
   // Remove the owned key WITHOUT destructing it under the shard lock.
   let entry=map.remove_entry(key);
@@ -106,6 +157,7 @@ impl<K:Hash+Eq,V> ShardedTable<K,V>{
  /// Returns the number of removed entries. A panicking native Drop in
  /// one entry cannot prevent attempts to reclaim subsequent entries.
  pub fn clear(&self)->usize{
+  assert_not_reentrant(self as *const Self as usize);
   let mut removed=0usize;
   for shard in &self.shards{
    let old={
@@ -125,18 +177,21 @@ impl<K:Hash+Eq,V> ShardedTable<K,V>{
   removed
  }
  pub fn with<R>(&self,key:&K,f:impl FnOnce(Option<&V>)->R)->R{
+  let _guard=ReentrancyGuard::enter(self as *const Self as usize);
   let map=read(&self.shards[self.shard(key)]);
   f(map.get(key))
  }
  /// Returns an owned copy without keeping a shard lock during
  /// user processing. Prefer this to re-entering the table from with().
  pub fn get_cloned(&self,key:&K)->Option<V> where V:Clone{
+  assert_not_reentrant(self as *const Self as usize);
   let map=read(&self.shards[self.shard(key)]);
   map.get(key).cloned()
  }
  /// Callback executes under a shard WRITE lock. Never re-enter this
  /// table from inside the callback or block on another Actor.
  pub fn update<R>(&self,key:&K,f:impl FnOnce(Option<&mut V>)->R)->R{
+  let _guard=ReentrancyGuard::enter(self as *const Self as usize);
   let mut map=write(&self.shards[self.shard(key)]);
   f(map.get_mut(key))
  }
@@ -269,5 +324,16 @@ mod tests{
   assert_eq!(table.insert(1,11),Ok(Some(10)));
   assert_eq!(table.remove(&2),Some(20));
   assert_eq!(table.len(),1);
+ }
+ #[test]
+ #[should_panic(expected = "re-entrant ShardedTable access")]
+ fn reentrant_update_inside_with_panics_instead_of_deadlocking() {
+  let table = ShardedTable::new(1, 4);
+  table.insert(1u64, 10u64).unwrap();
+  table.with(&1u64, |_| {
+   table.update(&1u64, |v| {
+    if let Some(n) = v { *n += 1; }
+   });
+  });
  }
 }

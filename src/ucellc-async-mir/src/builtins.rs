@@ -94,8 +94,10 @@ pub fn is_socket(name:&str)->bool{is_socket_base(timeout_base(name).unwrap_or(na
 pub fn is_io(name:&str)->bool{plain_io(name)||timeout_base(name).is_some()}
 mod atomic;
 mod mutex;
+mod bag_table;
+mod ordered_set_table;
 mod table;
-const CONCURRENT: &[(&str, &[ProtocolOp])] = &[("atomic",atomic::OPS),("mutex",mutex::OPS),("table",table::OPS)];
+const CONCURRENT: &[(&str, &[ProtocolOp])] = &[("atomic",atomic::OPS),("mutex",mutex::OPS),("table",table::OPS),("ordered_set_table",ordered_set_table::OPS),("bag_table",bag_table::OPS),("duplicate_bag_table",bag_table::OPS)];
 /// In-memory effects scoped to one scheduled Actor group.
 pub fn concurrent_operation(name:&str)->Option<(&str,&str,&'static str)>{
  let (module,op)=name.strip_prefix("std::")?.split_once("::")?;
@@ -107,6 +109,8 @@ fn ty(name:&str)->Type{
  if let Some(inner)=name.strip_prefix("Vec<").and_then(|s|s.strip_suffix('>')){return Type{name:"Vec".into(),arguments:vec![ty(inner)]};}
  if let Some(inner)=name.strip_prefix("Option<").and_then(|s|s.strip_suffix('>')){return Type{name:"Option".into(),arguments:vec![ty(inner)]};}
  if name=="{u64, Binary}"{return Type{name:ucellc_parser::TUPLE_TYPE.into(),arguments:vec![ty("u64"),ty("Binary")]};}
+ if name=="{Binary, Binary}"{return Type{name:ucellc_parser::TUPLE_TYPE.into(),arguments:vec![ty("Binary"),ty("Binary")]};}
+ if name=="{u64, Vec<{Binary, Binary}>}"{return Type{name:ucellc_parser::TUPLE_TYPE.into(),arguments:vec![ty("u64"),ty("Vec<{Binary, Binary}>")]};}
  Type{name:name.into(),arguments:Vec::new()}
 }
 fn signature(name:&str,parameters:&[(&str,&str)],result:Option<&str>)->Function{

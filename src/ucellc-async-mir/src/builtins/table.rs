@@ -6,6 +6,20 @@ pub(super) const OPS: &[ProtocolOp] = &[
         "u64",
     ),
     ("close", &[("table", "u64")], "bool"),
+    ("len", &[("table", "u64")], "u64"),
+    ("used_bytes", &[("table", "u64")], "u64"),
+    ("clear", &[("table", "u64")], "u64"),
+    (
+        "set_access",
+        &[("table", "u64"), ("mode", "String")],
+        "bool",
+    ),
+    (
+        "register_name",
+        &[("table", "u64"), ("name", "String")],
+        "bool",
+    ),
+    ("whereis", &[("name", "String")], "Option<u64>"),
     (
         "get",
         &[("table", "u64"), ("key", "Binary")],
@@ -38,6 +52,11 @@ pub(super) const OPS: &[ProtocolOp] = &[
     ),
     ("remove", &[("table", "u64"), ("key", "Binary")], "bool"),
     (
+        "remove_if_version",
+        &[("table", "u64"), ("key", "Binary"), ("version", "u64")],
+        "bool",
+    ),
+    (
         "init_counter",
         &[("table", "u64"), ("key", "Binary"), ("initial", "i64")],
         "bool",
@@ -46,11 +65,6 @@ pub(super) const OPS: &[ProtocolOp] = &[
         "get_counter",
         &[("table", "u64"), ("key", "Binary")],
         "Option<i64>",
-    ),
-    (
-        "remove_if_version",
-        &[("table", "u64"), ("key", "Binary"), ("version", "u64")],
-        "bool",
     ),
     (
         "update_counter",
@@ -70,5 +84,10 @@ pub(super) const OPS: &[ProtocolOp] = &[
             ("values", "Vec<Binary>"),
         ],
         "u64",
+    ),
+    (
+        "scan",
+        &[("table", "u64"), ("cursor", "u64"), ("limit", "u64")],
+        "{u64, Vec<{Binary, Binary}>}",
     ),
 ];

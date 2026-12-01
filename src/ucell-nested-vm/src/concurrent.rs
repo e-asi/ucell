@@ -6,36 +6,85 @@ mod reclaim;
 mod table;
 
 use crate::{scheduled_actor::Effect, Fault};
+use reclaim::ManagedTable;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::OnceLock;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
     Arc, RwLock, Weak,
 };
-use ucell_table::snapshots::SnapshotTable;
 use ucellc_mir::sum_layout::{Value, ValueShape};
 
 const MAX_RESOURCES: usize = 4096;
 const MAX_ROWS: usize = 1_048_576;
 const MAX_BYTES: usize = 256 * 1024 * 1024;
+const MAX_TABLE_NAME_BYTES: usize = 128;
+
+const ACCESS_PUBLIC: u8 = 0;
+const ACCESS_PROTECTED: u8 = 1;
+const ACCESS_PRIVATE: u8 = 2;
+
+fn is_table_module(module: &str) -> bool {
+    matches!(
+        module,
+        "table" | "ordered_set_table" | "bag_table" | "duplicate_bag_table"
+    )
+}
+
+struct TableEntry {
+    table: ManagedTable,
+    access: AtomicU8,
+}
+
+impl TableEntry {
+    fn new(table: ManagedTable) -> Self {
+        Self {
+            table,
+            access: AtomicU8::new(ACCESS_PUBLIC),
+        }
+    }
+
+    fn set_access(&self, mode: &str) -> Result<(), String> {
+        let code = match mode {
+            "public" => ACCESS_PUBLIC,
+            "protected" => ACCESS_PROTECTED,
+            "private" => ACCESS_PRIVATE,
+            _ => return Err("table access must be \"public\", \"protected\", or \"private\"".into()),
+        };
+        self.access.store(code, Ordering::Release);
+        Ok(())
+    }
+
+    fn check_access(&self, caller: u64, creator: u64, is_write: bool) -> Result<(), String> {
+        if caller == creator {
+            return Ok(());
+        }
+        match self.access.load(Ordering::Acquire) {
+            ACCESS_PUBLIC => Ok(()),
+            ACCESS_PROTECTED if !is_write => Ok(()),
+            ACCESS_PROTECTED => Err("protected table allows writes only from its owner".into()),
+            _ => Err("private table allows access only from its owner".into()),
+        }
+    }
+}
 
 enum Resource {
-    Table(SnapshotTable),
+    Table(TableEntry),
     Atomic(atomic::Atomic),
     Mutex(Arc<mutex::ActorMutex>),
 }
 impl Resource {
     fn module(&self) -> &'static str {
         match self {
-            Self::Table(_) => "table",
+            Self::Table(entry) => entry.table.module(),
             Self::Atomic(_) => "atomic",
             Self::Mutex(_) => "mutex",
         }
     }
     fn limits(&self) -> (usize, usize) {
         match self {
-            Self::Table(table) => table.limits(),
+            Self::Table(entry) => entry.table.limits(),
             _ => (0, 0),
         }
     }
@@ -51,6 +100,9 @@ struct Resources {
     // Reverse ownership index, maintained under the same write guard as
     // entries. Actor retirement visits only that owner's live handles.
     by_owner: HashMap<u64, HashSet<u64>>,
+    // Domain-local named table registry (ETS named_table equivalent).
+    names: HashMap<String, u64>,
+    by_id_name: HashMap<u64, String>,
     reserved: usize,
     rows: usize,
     bytes: usize,
@@ -60,6 +112,11 @@ impl Resources {
         self.reserved -= count;
         self.rows -= rows;
         self.bytes -= bytes;
+    }
+    fn unregister_name(&mut self, id: u64) {
+        if let Some(name) = self.by_id_name.remove(&id) {
+            self.names.remove(&name);
+        }
     }
 }
 #[derive(Default)]
@@ -74,6 +131,17 @@ pub(crate) enum Action {
     Wait,
 }
 
+fn is_binary_pair(shape: &ValueShape) -> bool {
+    matches!(
+        shape,
+        ValueShape::Struct { fields, .. }
+            if shape.is_tuple()
+                && fields.len() == 2
+                && fields[0].1 == ValueShape::Binary
+                && fields[1].1 == ValueShape::Binary
+    )
+}
+
 /// Check the declared effect reply before an operation can mutate shared state.
 pub(crate) fn accepts(output: &str, shape: Option<&ValueShape>) -> bool {
     use ValueShape as S;
@@ -85,13 +153,23 @@ pub(crate) fn accepts(output: &str, shape: Option<&ValueShape>) -> bool {
     }
     match (output, ok.as_ref()) {
         ("u64", S::U64) | ("bool", S::Bool) | ("i64", S::I64) => true,
+        ("Option<u64>", S::Option(s)) => **s == S::U64,
         ("Option<Binary>", S::Option(s)) => **s == S::Binary,
         ("Option<i64>", S::Option(s)) => **s == S::I64,
+        ("Vec<Binary>", S::Vector(s)) => **s == S::Binary,
         ("Vec<Option<Binary>>", S::Vector(s)) => {
             matches!(s.as_ref(), S::Option(item) if **item == S::Binary)
         }
         ("Option<{u64, Binary}>", S::Option(s)) => matches!(s.as_ref(), S::Struct{fields,..}
             if s.is_tuple() && fields.len()==2 && fields[0].1==S::U64 && fields[1].1==S::Binary),
+        ("Option<{Binary, Binary}>", S::Option(s)) => is_binary_pair(s),
+        ("Vec<{Binary, Binary}>", S::Vector(s)) => is_binary_pair(s),
+        ("{u64, Vec<{Binary, Binary}>}", S::Struct { fields, .. }) => {
+            ok.is_tuple()
+                && fields.len() == 2
+                && fields[0].1 == S::U64
+                && matches!(&fields[1].1, S::Vector(item) if is_binary_pair(item))
+        }
         _ => false,
     }
 }
@@ -100,7 +178,7 @@ impl Registry {
     fn insert(&self, owner: u64, resource: Resource) -> Result<Value, String> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         static NAMESPACE: OnceLock<u64> = OnceLock::new();
-        if matches!(&resource,Resource::Table(t) if reclaim::prepare_for(t)) {
+        if matches!(&resource, Resource::Table(entry) if reclaim::prepare_for(&entry.table)) {
             self.prepare_reclaimer()?;
         }
         let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
@@ -135,6 +213,7 @@ impl Registry {
             return Err("only the owner can close a matching resource".into());
         }
         let (_, resource) = state.entries.remove(&id).unwrap();
+        state.unregister_name(id);
         let handles = state.by_owner.get_mut(&owner).expect("indexed owner");
         let indexed = handles.remove(&id);
         debug_assert!(indexed);
@@ -143,7 +222,7 @@ impl Registry {
         }
         drop(state);
         match resource {
-            Resource::Table(table) => self.dispose_tables(reclaim::Tables::One(table)),
+            Resource::Table(entry) => self.dispose_tables(reclaim::Tables::One(entry.table)),
             resource => {
                 resource.close();
                 drop(resource);
@@ -165,8 +244,9 @@ impl Registry {
         for id in handles {
             let (creator, resource) = state.entries.remove(&id).expect("indexed resource");
             debug_assert_eq!(creator, owner);
+            state.unregister_name(id);
             match resource {
-                Resource::Table(table) => tables.push(table),
+                Resource::Table(entry) => tables.push(entry.table),
                 resource => other.push(resource),
             }
         }
@@ -223,7 +303,7 @@ impl Registry {
     ) -> Result<Action, String> {
         if op == "new" || op.starts_with("new_") {
             let resource = match module {
-                "table" => Resource::Table(table::create(args)?),
+                m if is_table_module(m) => Resource::Table(TableEntry::new(table::create(m, args)?)),
                 "atomic" => Resource::Atomic(atomic::create(op, args)?),
                 "mutex" if args.is_empty() => Resource::Mutex(Arc::default()),
                 _ => return Err("invalid shared resource constructor".into()),
@@ -232,21 +312,72 @@ impl Registry {
             *owns_resources = true;
             return Ok(Action::Reply(handle));
         }
+        if op == "whereis" && is_table_module(module) {
+            let [Value::Text(name)] = args else {
+                return Err("whereis expects a table name string".into());
+            };
+            let state = self.resources.read().unwrap_or_else(|e| e.into_inner());
+            let found = state.names.get(name.as_str()).copied().filter(|id| {
+                state
+                    .entries
+                    .get(id)
+                    .is_some_and(|(_, r)| r.module() == module)
+            });
+            return Ok(Action::Reply(
+                found.map_or(Value::None, |id| Value::Some(Box::new(Value::U64(id)))),
+            ));
+        }
         let Some((Value::U64(id), args)) = args.split_first_mut() else {
             return Err("expected a shared resource handle".into());
         };
         if op == "close" && args.is_empty() {
             return self.remove(owner, module, *id).map(Action::Reply);
         }
+        if op == "register_name" && is_table_module(module) {
+            let [Value::Text(name)] = args else {
+                return Err("register_name expects a table handle and name string".into());
+            };
+            if name.is_empty() || name.len() > MAX_TABLE_NAME_BYTES {
+                return Err("table name must be 1..=128 bytes".into());
+            }
+            let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
+            let Some((creator, resource)) = state.entries.get(id) else {
+                return Err("closed, foreign or incorrect shared resource handle".into());
+            };
+            if resource.module() != module || *creator != owner {
+                return Err("only the owner can register a table name".into());
+            }
+            if state.names.contains_key(name.as_str()) {
+                return Ok(Action::Reply(Value::Bool(false)));
+            }
+            state.unregister_name(*id);
+            state.names.insert(name.clone(), *id);
+            state.by_id_name.insert(*id, name.clone());
+            return Ok(Action::Reply(Value::Bool(true)));
+        }
         let state = self.resources.read().unwrap_or_else(|e| e.into_inner());
-        let (_, resource) = state
+        let (creator, resource) = state
             .entries
             .get(id)
             .filter(|(_, r)| r.module() == module)
             .ok_or("closed, foreign or incorrect shared resource handle")?;
         let value = match resource {
             Resource::Atomic(cell) => cell.execute(op, args)?,
-            Resource::Table(table) => table::execute(table, op, args)?,
+            Resource::Table(entry) => {
+                if op == "set_access" {
+                    let [Value::Text(mode)] = args else {
+                        return Err("set_access expects a mode string".into());
+                    };
+                    if *creator != owner {
+                        return Err("only the owner can change table access".into());
+                    }
+                    entry.set_access(mode)?;
+                    Value::Bool(true)
+                } else {
+                    entry.check_access(owner, *creator, table::is_write_op(module, op))?;
+                    table::execute(&entry.table, op, args)?
+                }
+            }
             Resource::Mutex(lock) => match (op, args) {
                 ("try_lock", []) => Value::Bool(lock.try_lock(scope)?),
                 ("unlock", []) => Value::Bool(lock.unlock(scope)?),
@@ -287,7 +418,7 @@ mod reclaim_tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
-    use ucell_table::snapshots::Condition;
+    use ucell_table::snapshots::{Condition, SnapshotTable};
 
     #[test]
     fn owner_index_retirement_preserves_foreign_handles_and_exact_reservations() {
@@ -299,9 +430,9 @@ mod reclaim_tests {
             id
         };
         let new_table = |owner| {
-            let Value::U64(id) = pool.insert(owner, Resource::Table(
-                SnapshotTable::new(1, 2, 8),
-            )).unwrap() else { panic!("table handle") };
+            let Value::U64(id) = pool.insert(owner, Resource::Table(TableEntry::new(
+                ManagedTable::Set(SnapshotTable::new(1, 2, 8)),
+            ))).unwrap() else { panic!("table handle") };
             id
         };
         let a = new_cell(1);
@@ -364,7 +495,10 @@ mod reclaim_tests {
         for i in 0..8192u64 {
             assert!(table.remove(&i.to_be_bytes(), None));
         }
-        let Value::U64(id) = pool.insert(23, Resource::Table(table)).unwrap() else {
+        let Value::U64(id) = pool
+            .insert(23, Resource::Table(TableEntry::new(ManagedTable::Set(table))))
+            .unwrap()
+        else {
             panic!("table handle")
         };
         assert_eq!(pool.remove(23, "table", id).unwrap(), Value::Bool(true));
@@ -379,7 +513,10 @@ mod reclaim_tests {
             );
         }
         assert!(pool
-            .insert(23, Resource::Table(SnapshotTable::new(1, 1, 1)))
+            .insert(
+                23,
+                Resource::Table(TableEntry::new(ManagedTable::Set(SnapshotTable::new(1, 1, 1))))
+            )
             .is_err());
         std::thread::scope(|threads| {
             let (started, starting) = mpsc::channel();

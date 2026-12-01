@@ -1,0 +1,53 @@
+//! 当前运行域的分片一键多值可重复表（ETS `duplicate_bag` 语义）。
+//!
+//! 同一个键可关联多个值，且允许完全相同的 `(key, value)` 重复出现。
+module std_duplicate_bag_table.
+export_all.
+
+new(max_entries: u64, max_bytes: u64): Result<u64, String> ->
+    std::duplicate_bag_table::new(max_entries, max_bytes).
+
+close(table: u64): Result<bool, String> ->
+    std::duplicate_bag_table::close(table).
+
+size(table: u64): Result<u64, String> ->
+    std::duplicate_bag_table::len(table).
+
+used_bytes(table: u64): Result<u64, String> ->
+    std::duplicate_bag_table::used_bytes(table).
+
+clear(table: u64): Result<u64, String> ->
+    std::duplicate_bag_table::clear(table).
+
+set_access(table: u64, mode: String): Result<bool, String> ->
+    std::duplicate_bag_table::set_access(table, mode).
+
+register_name(table: u64, name: String): Result<bool, String> ->
+    std::duplicate_bag_table::register_name(table, name).
+
+lookup_name(name: String): Result<Option<u64>, String> ->
+    std::duplicate_bag_table::whereis(name).
+
+/// 追加插入 `(key, value)`，允许重复值。
+insert(table: u64, key: Binary, value: Binary): Result<bool, String> ->
+    std::duplicate_bag_table::insert(table, key, value).
+
+/// 返回 `key` 下的全部值快照（含重复值）。
+lookup(table: u64, key: Binary): Result<Vec<Binary>, String> ->
+    std::duplicate_bag_table::lookup(table, key).
+
+/// 判断 `(key, value)` 是否存在。
+contains(table: u64, key: Binary, value: Binary): Result<bool, String> ->
+    std::duplicate_bag_table::contains(table, key, value).
+
+/// 返回 `key` 下关联的值个数（含重复值）。
+count(table: u64, key: Binary): Result<u64, String> ->
+    std::duplicate_bag_table::count(table, key).
+
+/// 删除 `key` 及全部关联值，返回删除条数。
+delete_key(table: u64, key: Binary): Result<u64, String> ->
+    std::duplicate_bag_table::delete_key(table, key).
+
+/// 删除所有匹配的 `(key, value)`（与 Erlang `ets:delete_object/2` 一致），返回删除条数。
+delete_object(table: u64, key: Binary, value: Binary): Result<u64, String> ->
+    std::duplicate_bag_table::delete_object(table, key, value).

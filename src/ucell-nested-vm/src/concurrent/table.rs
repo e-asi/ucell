@@ -1,3 +1,6 @@
+use super::reclaim::ManagedTable;
+use ucell_table::bag::BagTable;
+use ucell_table::ordered_set::OrderedSetTable;
 use ucell_table::snapshots::{Condition, Error, Row, SnapshotTable};
 use ucellc_mir::sum_layout::Value;
 
@@ -5,28 +8,70 @@ const MAX_KEY: usize = 4096;
 const MAX_PAYLOAD: usize = 512 * 1024;
 const MAX_BATCH: usize = 256;
 
-pub(super) fn create(args: &[Value]) -> Result<SnapshotTable, String> {
+pub(super) fn is_write_op(module: &str, op: &str) -> bool {
+    match module {
+        "table" => matches!(
+            op,
+            "put"
+                | "put_if_absent"
+                | "compare_exchange"
+                | "remove"
+                | "remove_if_version"
+                | "init_counter"
+                | "update_counter"
+                | "put_many"
+                | "clear"
+        ),
+        "ordered_set_table" => matches!(
+            op,
+            "put"
+                | "put_if_absent"
+                | "compare_exchange"
+                | "remove"
+                | "remove_if_version"
+                | "init_counter"
+                | "update_counter"
+                | "remove_range"
+                | "clear"
+        ),
+        "bag_table" | "duplicate_bag_table" => {
+            matches!(op, "insert" | "delete_key" | "delete_object" | "clear")
+        }
+        _ => true,
+    }
+}
+
+pub(super) fn create(module: &str, args: &[Value]) -> Result<ManagedTable, String> {
     let [Value::U64(rows @ 1..=1_048_576), Value::U64(bytes @ 1..=67_108_864)] = args else {
         return Err("table needs 1..1048576 rows and 1..67108864 bytes".into());
     };
-    Ok(SnapshotTable::new(
-        32.min(*rows as usize),
-        *rows as usize,
-        *bytes as usize,
-    ))
+    let rows = *rows as usize;
+    let bytes = *bytes as usize;
+    Ok(match module {
+        "table" => ManagedTable::Set(SnapshotTable::new(32.min(rows), rows, bytes)),
+        "ordered_set_table" => ManagedTable::OrderedSet(OrderedSetTable::new(rows, bytes)),
+        "bag_table" => ManagedTable::Bag(BagTable::new_bag(32.min(rows), rows, bytes)),
+        "duplicate_bag_table" => {
+            ManagedTable::DuplicateBag(BagTable::new_duplicate_bag(32.min(rows), rows, bytes))
+        }
+        _ => return Err("unknown table module".into()),
+    })
 }
+
 fn bytes(v: &Value, limit: usize) -> Result<&[u8], String> {
     match v {
         Value::Bytes(b) if b.len() <= limit => Ok(b),
         _ => Err("expected Binary within table byte limit".into()),
     }
 }
+
 fn take_bytes(v: &mut Value) -> Box<[u8]> {
     let Value::Bytes(b) = v else {
         unreachable!("validated binary");
     };
     std::mem::take(b).into_vec().into_boxed_slice()
 }
+
 fn message(e: Error) -> String {
     match e {
         Error::Full => "table entry limit reached",
@@ -37,6 +82,7 @@ fn message(e: Error) -> String {
     }
     .into()
 }
+
 fn snapshot(row: Option<Row>, versioned: bool) -> Value {
     row.map_or(Value::None, |r| {
         let value = Value::Bytes(r.bytes.to_vec().into());
@@ -47,13 +93,56 @@ fn snapshot(row: Option<Row>, versioned: bool) -> Value {
         }))
     })
 }
+
+fn pair_option(entry: Option<(Box<[u8]>, Row)>) -> Value {
+    entry.map_or(Value::None, |(k, r)| {
+        Value::Some(Box::new(Value::Record(vec![
+            Value::Bytes(k.into_vec().into()),
+            Value::Bytes(r.bytes.to_vec().into()),
+        ])))
+    })
+}
+
+fn pair_vec(entries: Vec<(Box<[u8]>, Row)>) -> Value {
+    let elements: Vec<Value> = entries
+        .into_iter()
+        .map(|(k, r)| {
+            Value::Record(vec![
+                Value::Bytes(k.into_vec().into()),
+                Value::Bytes(r.bytes.to_vec().into()),
+            ])
+        })
+        .collect();
+    Value::Vector {
+        capacity: elements.len(),
+        elements,
+    }
+}
+
 pub(super) fn execute(
-    table: &SnapshotTable,
+    table: &ManagedTable,
     op: &str,
     args: &mut [Value],
 ) -> Result<Value, String> {
+    match table {
+        ManagedTable::Set(set) => execute_set(set, op, args),
+        ManagedTable::OrderedSet(ord) => execute_ordered_set(ord, op, args),
+        ManagedTable::Bag(bag) | ManagedTable::DuplicateBag(bag) => execute_bag(bag, op, args),
+    }
+}
+
+fn execute_set(table: &SnapshotTable, op: &str, args: &mut [Value]) -> Result<Value, String> {
     use Value::{Bool, Vector, I64, U64};
     Ok(match (op, args) {
+        ("len", []) => U64(table.len() as u64),
+        ("used_bytes", []) => U64(table.used_bytes() as u64),
+        ("clear", []) => U64(table.clear() as u64),
+        ("scan", [U64(cursor), U64(limit)]) if *limit <= MAX_BATCH as u64 => {
+            let (next, entries) = table
+                .scan(*cursor, *limit as usize, MAX_PAYLOAD)
+                .map_err(message)?;
+            Value::Record(vec![U64(next), pair_vec(entries)])
+        }
         ("get" | "get_versioned", [key]) => {
             snapshot(table.get(bytes(key, MAX_KEY)?), op == "get_versioned")
         }
@@ -145,5 +234,142 @@ pub(super) fn execute(
             U64(count)
         }
         _ => return Err("invalid shared table arguments or batch size (maximum 256 keys)".into()),
+    })
+}
+
+fn execute_ordered_set(
+    table: &OrderedSetTable,
+    op: &str,
+    args: &mut [Value],
+) -> Result<Value, String> {
+    use Value::{Bool, I64, U64};
+    Ok(match (op, args) {
+        ("len", []) => U64(table.len() as u64),
+        ("used_bytes", []) => U64(table.used_bytes() as u64),
+        ("clear", []) => U64(table.clear() as u64),
+        ("get" | "get_versioned", [key]) => {
+            snapshot(table.get(bytes(key, MAX_KEY)?), op == "get_versioned")
+        }
+        ("put" | "put_if_absent", [key, value]) => {
+            bytes(key, MAX_KEY)?;
+            bytes(value, MAX_PAYLOAD)?;
+            let condition = if op == "put" {
+                Condition::Any
+            } else {
+                Condition::Absent
+            };
+            Bool(
+                table
+                    .put(take_bytes(key), take_bytes(value), condition)
+                    .map_err(message)?,
+            )
+        }
+        ("compare_exchange", [key, U64(version), value]) => {
+            bytes(key, MAX_KEY)?;
+            bytes(value, MAX_PAYLOAD)?;
+            Bool(
+                table
+                    .put(
+                        take_bytes(key),
+                        take_bytes(value),
+                        Condition::Version(*version),
+                    )
+                    .map_err(message)?,
+            )
+        }
+        ("remove", [key]) => Bool(table.remove(bytes(key, MAX_KEY)?, None)),
+        ("remove_if_version", [key, U64(version)]) => {
+            Bool(table.remove(bytes(key, MAX_KEY)?, Some(*version)))
+        }
+        ("init_counter", [key, I64(initial)]) => {
+            bytes(key, MAX_KEY)?;
+            Bool(
+                table
+                    .put(
+                        take_bytes(key),
+                        Box::new(initial.to_be_bytes()),
+                        Condition::Absent,
+                    )
+                    .map_err(message)?,
+            )
+        }
+        ("get_counter", [key]) => match table.get(bytes(key, MAX_KEY)?) {
+            Some(r) => Value::Some(Box::new(I64(r.counter().map_err(message)?))),
+            None => Value::None,
+        },
+        ("update_counter", [key, I64(delta)]) => I64(table
+            .update_counter(bytes(key, MAX_KEY)?, *delta)
+            .map_err(message)?),
+        ("first", []) => pair_option(table.first()),
+        ("last", []) => pair_option(table.last()),
+        ("next", [key]) => pair_option(table.next(bytes(key, MAX_KEY)?)),
+        ("prev", [key]) => pair_option(table.prev(bytes(key, MAX_KEY)?)),
+        ("range", [start, end, U64(limit)]) if *limit <= MAX_BATCH as u64 => {
+            let entries = table
+                .range(
+                    bytes(start, MAX_KEY)?,
+                    bytes(end, MAX_KEY)?,
+                    *limit as usize,
+                    MAX_PAYLOAD,
+                )
+                .map_err(message)?;
+            pair_vec(entries)
+        }
+        ("prefix", [prefix, U64(limit)]) if *limit <= MAX_BATCH as u64 => {
+            let entries = table
+                .prefix(bytes(prefix, MAX_KEY)?, *limit as usize, MAX_PAYLOAD)
+                .map_err(message)?;
+            pair_vec(entries)
+        }
+        ("remove_range", [start, end]) => {
+            U64(table.remove_range(bytes(start, MAX_KEY)?, bytes(end, MAX_KEY)?) as u64)
+        }
+        _ => {
+            return Err(
+                "invalid ordered_set_table arguments or batch size (maximum 256 keys)".into(),
+            )
+        }
+    })
+}
+
+fn execute_bag(table: &BagTable, op: &str, args: &mut [Value]) -> Result<Value, String> {
+    use Value::{Bool, Vector, U64};
+    Ok(match (op, args) {
+        ("len", []) => U64(table.len() as u64),
+        ("used_bytes", []) => U64(table.used_bytes() as u64),
+        ("clear", []) => U64(table.clear() as u64),
+        ("insert", [key, value]) => {
+            bytes(key, MAX_KEY)?;
+            bytes(value, MAX_PAYLOAD)?;
+            Bool(
+                table
+                    .insert(take_bytes(key), take_bytes(value))
+                    .map_err(message)?,
+            )
+        }
+        ("lookup", [key]) => {
+            let values = table
+                .lookup(bytes(key, MAX_KEY)?, MAX_PAYLOAD)
+                .map_err(message)?;
+            let elements: Vec<Value> = values
+                .into_iter()
+                .map(|v| Value::Bytes(v.to_vec().into()))
+                .collect();
+            Vector {
+                capacity: elements.len(),
+                elements,
+            }
+        }
+        ("contains", [key, value]) => Bool(table.contains(
+            bytes(key, MAX_KEY)?,
+            bytes(value, MAX_PAYLOAD)?,
+        )),
+        ("count", [key]) => U64(table.count(bytes(key, MAX_KEY)?) as u64),
+        ("delete_key", [key]) => U64(table.delete_key(bytes(key, MAX_KEY)?) as u64),
+        ("delete_object", [key, value]) => U64(table.delete_object(
+            bytes(key, MAX_KEY)?,
+            bytes(value, MAX_PAYLOAD)?,
+        ) as u64),
+        _ => return Err("invalid bag table arguments".into()),
     })
 }

@@ -125,3 +125,30 @@ get_term_with_atoms(table: u64, key: Binary, allowed: Vec<atom>): Result<Option<
         None -> Ok(None)
     end.
 
+/// 返回当前表内条目数量。
+size(table: u64): Result<u64, String> ->
+    std::table::len(table).
+
+/// 返回当前表已占用的逻辑键值字节数。
+used_bytes(table: u64): Result<u64, String> ->
+    std::table::used_bytes(table).
+
+/// 清空全表并返回删除的条目数量。
+clear(table: u64): Result<u64, String> ->
+    std::table::clear(table).
+
+/// 有界分片游标扫描。cursor=0 表示从头开始；返回的新 cursor=0 表示扫描结束。
+scan(table: u64, cursor: u64, limit: u64): Result<{u64, Vec<{Binary, Binary}>}, String> ->
+    std::table::scan(table, cursor, limit).
+
+/// 设置访问权限："public"、"protected" 或 "private"（仅创建者可修改）。
+set_access(table: u64, mode: String): Result<bool, String> ->
+    std::table::set_access(table, mode).
+
+/// 为表注册域内唯一名称（1..=128 字节）。名称已被占用返回 false。
+register_name(table: u64, name: String): Result<bool, String> ->
+    std::table::register_name(table, name).
+
+/// 按名称查找同域已注册的 set 表句柄。
+lookup_name(name: String): Result<Option<u64>, String> ->
+    std::table::whereis(name).
