@@ -1070,7 +1070,9 @@ fn exports_for(modules:&[Module],entry:&str,native_entry:bool,unmangled:Option<&
    if !local_names.insert(function.name.clone()){
     return fail(format!("duplicate type or function {} in {}",function.name,module.name));
    }
-   let symbol=if preserve_names{function.name.clone()}else{mangle(&module.name,&function.name,entry)?};
+   let symbol=if let Some((owner,index))=ucellc_parser::record_lowering::field_helper_parts(&function.name){
+    ucellc_parser::record_lowering::field_helper_name(&type_symbol(owner)?,index)
+   }else if preserve_names{function.name.clone()}else{mangle(&module.name,&function.name,entry)?};
    if !symbols.insert(symbol.clone()){return fail("two module declarations map to the same linker symbol");}
    let public=function.public&&!(module.name==LIST_MODULE&&
     matches!(function.name.as_str(),LIST_TAIL_HELPER|list_patterns::SCAN_HELPER|list_patterns::SKIP_HELPER|list_patterns::BUILD_HELPER));
@@ -1647,5 +1649,19 @@ main(): Vec<i64> ->
   assert_eq!(reverse_defs, 1, "lists and std_lists should canonicalize to one module; got: {:?}", fn_names);
   assert!(fn_names.len() <= 5, "unused std_lists functions should be tree-shaken; got {} functions: {:?}", fn_names.len(), fn_names);
   fs::remove_dir_all(root).unwrap();
+ }
+}
+
+#[cfg(test)]
+mod linked_record_default_review_tests{
+ use super::*;
+ #[test]
+ fn record_defaults_and_update_use_declaring_module(){
+  let modules=BTreeMap::from([
+   ("app.model".to_owned(),"module app.model; struct C { x: u64 = 7, y: u64 }".to_owned()),
+   ("app.main".to_owned(),"module app.main; import app.model; main(): u64 -> c = app::model::C { y: 3 }, d = app::model::C { y: 5, ..c }, d.x + d.y.".to_owned()),
+  ]);
+  let program=load_in_memory_native(&modules,"app.main").unwrap();
+  ucellc_llvm::emit_ir(&program).unwrap();
  }
 }

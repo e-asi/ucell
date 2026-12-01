@@ -7,7 +7,7 @@ use std::collections::{HashMap,HashSet};
 pub const DEFAULT_PARAM_MARKER:&str="__ucell_default_param_";
 pub const NAMED_ORDER_MARKER:&str="__ucell_named_order_";
 pub fn is_default_helper(name:&str)->bool{
-    name.contains(DEFAULT_PARAM_MARKER)||name.starts_with("__ucell_param_default_")
+    name.contains(DEFAULT_PARAM_MARKER)||name.starts_with("__ucell_param_default_")||super::record_lowering::field_helper_parts(name).is_some()
 }
 pub fn default_helper_name(function:&str,index:usize)->String{
     format!("{function}{DEFAULT_PARAM_MARKER}{index}")

@@ -212,7 +212,7 @@ pub fn expand(program: &mut Program, selectors: &mut ReplySelectors) -> Result<(
 }
 
 pub(super) fn expand_after_calls(program: &mut Program, selectors: &mut ReplySelectors) -> Result<(), String> {
-    if program.aliases.is_empty() { return super::lc_sugar_ext::finalize_defers(program); }
+    if program.aliases.is_empty() { super::record_lowering::finalize_records(program)?;return super::lc_sugar_ext::finalize_defers(program); }
     let definitions = std::mem::take(&mut program.aliases);
     let mut nominal = HashMap::new();
     for decl in &program.types {
@@ -291,6 +291,7 @@ pub(super) fn expand_after_calls(program: &mut Program, selectors: &mut ReplySel
         }
     }
     for selector in selectors.values_mut() { aliases.expr(selector, &[])?; }
+    super::record_lowering::finalize_records(program)?;
     super::lc_sugar_ext::finalize_defers(program)
 }
 

@@ -28,7 +28,12 @@ impl State{
   if decl.type_params.is_empty(){return Some(typ(name));}
   if let Some(t)=expected.and_then(|t|concrete(t).ok()).filter(|t|t.name==name){return Some(t);}
   let vars=decl.type_params.iter().cloned().collect::<HashSet<_>>();let mut b=HashMap::new();
-  for (name,e)in fields{let formal=&decl.fields.iter().find(|p|p.name==*name)?.ty;let hint=resolved_hint(formal,&vars,&b);let actual=self.infer_argument(e,locals,hint.as_deref())?;bind_formal(formal,&actual,&vars,&mut b).ok()?;}
+  for (name,e)in fields{
+   // Synthesized defaults are contextual. Infer the nominal arguments from
+   // explicit fields first, then typecheck every field in nominal_expr.
+   if matches!(e,Expr::Call{callee,..}if matches!(callee.as_ref(),Expr::Variable(n)if ucellc_parser::record_lowering::field_helper_parts(n).is_some())){continue;}
+   let formal=&decl.fields.iter().find(|p|p.name==*name)?.ty;let hint=resolved_hint(formal,&vars,&b);let actual=self.infer_argument(e,locals,hint.as_deref())?;bind_formal(formal,&actual,&vars,&mut b).ok()?;
+  }
   self.traits.infer_bindings(&decl.type_params,&decl.type_bounds,&decl.where_clause,&mut b).ok()?;
   Some(Type{name:name.into(),arguments:decl.type_params.iter().map(|p|concrete(b.get(p)?).ok()).collect::<Option<_>>()?})
  }

@@ -17,6 +17,7 @@ mod lc_sugar;
 mod lc_sugar_ext;
 mod ast_walk;
 pub mod call_lowering;
+pub mod record_lowering;
 pub mod ast_budget;
 struct ClauseHeadPattern{
  patterns:Vec<list_patterns::CasePattern>,
@@ -305,11 +306,10 @@ struct Parser<'a>{tokens:Vec<Token>,pos:usize,diagnostics:Vec<Diagnostic>,lifted
  struct_defaults:std::collections::HashMap<String,Vec<(String,Option<Expr>)>>,
  fn_defaults:std::collections::HashMap<(String,usize),Vec<Option<Expr>>>,sugar_seq:usize,
  expression_depth:usize,block_depth:usize,
- default_expansion_stack:Vec<(String,String)>,default_expansion_count:usize,defer_cloned_nodes:usize,pattern_cloned_nodes:usize,
- struct_field_types:HashMap<String,HashMap<String,Type>>}
+ defer_cloned_nodes:usize,pattern_cloned_nodes:usize}
 impl Parser<'_>{
  fn new(tokens:Vec<Token>)->Self{
-  Self{tokens,pos:0,diagnostics:vec![],lifted:vec![],type_scope:vec![],where_scope:vec![],inferred_receives:false,snippet:false,code_change:false,constants:Default::default(),macros:Default::default(),aliases:vec![],prior_aliases:&[],type_lookahead:None,current_spans:None,function_spans:Default::default(),struct_defaults:Default::default(),fn_defaults:Default::default(),sugar_seq:0,expression_depth:0,block_depth:0,default_expansion_stack:Vec::new(),default_expansion_count:0,defer_cloned_nodes:0,pattern_cloned_nodes:0,struct_field_types:HashMap::new()}
+  Self{tokens,pos:0,diagnostics:vec![],lifted:vec![],type_scope:vec![],where_scope:vec![],inferred_receives:false,snippet:false,code_change:false,constants:Default::default(),macros:Default::default(),aliases:vec![],prior_aliases:&[],type_lookahead:None,current_spans:None,function_spans:Default::default(),struct_defaults:Default::default(),fn_defaults:Default::default(),sugar_seq:0,expression_depth:0,block_depth:0,defer_cloned_nodes:0,pattern_cloned_nodes:0}
  }
  fn source_loc(&self,offset:usize)->Option<SourceLoc>{
   if offset<self.macros.source_start||self.macros.line_starts.is_empty(){return None;}
@@ -395,9 +395,6 @@ impl Parser<'_>{
   }
   self.expect("}")?;
   if fields.is_empty(){return self.fail("struct requires at least one field");}
-  if type_params.is_empty(){
-   self.struct_field_types.insert(name.clone(),fields.iter().map(|p|(p.name.clone(),p.ty.clone())).collect());
-  }
   self.struct_defaults.insert(name.clone(),defaults);
   Ok(StructDecl{name,type_params,type_bounds,where_clause,fields,public})
  }
@@ -1738,7 +1735,7 @@ if !self.eat(","){break;}}
         (next_state&&matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol("}")))||
          (!followed_by_block||self.brace_has_expression_suffix())&&
          (matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol("..")))||
-          (matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol("}")))&&self.struct_defaults.contains_key(&name))||
+          (matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol("}")))&&(self.struct_defaults.contains_key(&name)||name.contains("::")||specialization.is_some()||name.chars().next().is_some_and(char::is_uppercase)))||
           (matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Ident(_)))&&
            matches!(self.tokens.get(self.pos+2).map(|t|&t.kind),Some(Kind::Symbol(":" | "," | "}")))))){
       self.advance();
@@ -2109,7 +2106,7 @@ if !self.eat(","){break;}}
   ast_budget::check_parts(&items,&types,&traits,&impls,&self.aliases).map_err(|e|vec![e])?;
   self.mangle_arity_declarations(&mut items);
   self.materialize_function_defaults(&mut items)?;
-  self.desugar_struct_records(&mut items,&mut traits,&mut impls);
+  record_lowering::materialize_defaults(&types,&mut self.struct_defaults,&mut items);
   if !self.diagnostics.is_empty(){return Err(std::mem::take(&mut self.diagnostics));}
   // Calls retain their source argument order until lexical/module resolution.
   // Finalization happens after module linking, alongside alias resolution.
@@ -2175,7 +2172,7 @@ pub fn parse_shell_source(
   std::borrow::Cow::Borrowed(_)=>tokens,
   std::borrow::Cow::Owned(selected)=>selected,
  };
- if let Some(token)=tokens.iter().find(|t|matches!(&t.kind,Kind::Ident(n)if is_anonymous_name(n)||is_inferred_lambda_type(n)||n.starts_with("__ucell_heap_")||n.starts_with("__ucell_trait_impl_")||call_lowering::is_default_helper(n)||n.contains(call_lowering::NAMED_ORDER_MARKER)||n.contains(DEFAULT_ARITY_MARKER)||n.contains("__ucell_arity_")||n==lc_sugar_ext::NAMED_ARG_MARKER||n==lc_sugar_ext::DEFER_MARKER)){return Err(vec![Diagnostic{span:token.span.clone(),message:"anonymous compiler identifiers are reserved".into()}]);}
+ if let Some(token)=tokens.iter().find(|t|matches!(&t.kind,Kind::Ident(n)if is_anonymous_name(n)||is_inferred_lambda_type(n)||n.starts_with("__ucell_heap_")||n.starts_with("__ucell_trait_impl_")||call_lowering::is_default_helper(n)||n.contains(call_lowering::NAMED_ORDER_MARKER)||n.starts_with(record_lowering::UPDATE_PREFIX)||n.contains(DEFAULT_ARITY_MARKER)||n.contains("__ucell_arity_")||n==lc_sugar_ext::NAMED_ARG_MARKER||n==lc_sugar_ext::DEFER_MARKER)){return Err(vec![Diagnostic{span:token.span.clone(),message:"anonymous compiler identifiers are reserved".into()}]);}
  if let Some(token)=tokens.iter().find(|t|matches!(&t.kind,Kind::Ident(n)if n.starts_with(RECEIVE_BINDING_PREFIX)||n.starts_with(receive_selectors::PREFIX))){
   return Err(vec![Diagnostic{span:token.span.clone(),message:"receive compiler identifiers are reserved".into()}]);
  }
