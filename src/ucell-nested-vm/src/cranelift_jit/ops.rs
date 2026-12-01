@@ -1140,6 +1140,7 @@ fn lower_unary(
                 Ok(builder.ins().band_imm(inv, mask))
             }
         }
+        (Unary::IntCast, ValueShape::I64 | ValueShape::U64 | ValueShape::Narrow(_)) => Ok(v),
         _ => Err(format!("unsupported unary op {op:?} on {shape:?}")),
     }
 }

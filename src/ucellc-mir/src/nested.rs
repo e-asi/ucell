@@ -18,6 +18,38 @@ pub mod session;
 pub struct Error(pub String);
 pub type Result<T>=std::result::Result<T,Error>;
 fn fail<T>(msg:impl Into<String>)->Result<T>{Err(Error(msg.into()))}
+fn is_fixed_int_shape(shape:&ValueShape)->bool{
+ matches!(shape,ValueShape::I64|ValueShape::U64|ValueShape::Narrow(_))
+}
+fn fixed_int_shape(name:&str)->Result<ValueShape>{
+ match name{
+  "i64"=>Ok(ValueShape::I64),
+  "u64"=>Ok(ValueShape::U64),
+  other=>ucellc_parser::narrow::NarrowInt::from_name(other)
+   .map(ValueShape::Narrow)
+   .ok_or_else(||Error(format!("unsupported checked cast target '{other}'"))),
+ }
+}
+fn fixed_int_bounds(shape:&ValueShape)->Option<(i128,i128)>{
+ match shape{
+  ValueShape::I64=>Some((i128::from(i64::MIN),i128::from(i64::MAX))),
+  ValueShape::U64=>Some((0,i128::from(u64::MAX))),
+  ValueShape::Narrow(kind) if kind.signed()=>{
+   let limit=1i128<<(kind.bits()-1);
+   Some((-limit,limit-1))
+  }
+  ValueShape::Narrow(kind)=>Some((0,(1i128<<kind.bits())-1)),
+  _=>None,
+ }
+}
+fn fixed_int_const(shape:&ValueShape,value:i128)->Result<Value>{
+ match shape{
+  ValueShape::I64=>i64::try_from(value).map(Value::I64).map_err(|_|Error("i64 cast bound overflow".into())),
+  ValueShape::U64=>u64::try_from(value).map(Value::U64).map_err(|_|Error("u64 cast bound overflow".into())),
+  ValueShape::Narrow(kind)=>narrow_literal(*kind,value).ok_or_else(||Error("narrow cast bound overflow".into())),
+  _=>fail("expected fixed-width integer shape"),
+ }
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct Reg(pub usize);
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
@@ -29,7 +61,7 @@ pub enum Binary{
  Less,LessEqual,Greater,GreaterEqual,NotEqual,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Unary{Neg,Not,BitNot}
+pub enum Unary{Neg,Not,BitNot,IntCast}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum TextQuery{Contains,StartsWith,EndsWith,Find}
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -485,6 +517,72 @@ impl<'program> Lower<'program>{
    _=>return fail("? requires an Option/Result return type"),
   }
   Ok(source)
+ }
+ fn checked_int_cast(&mut self,operand:&Expr,target:&str,expected:&ValueShape)->Result<Reg>{
+  let dst_shape=fixed_int_shape(target)?;
+  if expected!=&ValueShape::Option(Box::new(dst_shape.clone())){
+   return fail("checked cast expected type mismatch");
+  }
+  let src_shape=self.infer(operand)?;
+  let Some((src_min,src_max))=fixed_int_bounds(&src_shape) else{
+   return fail("checked cast requires a fixed-width integer operand");
+  };
+  let (dst_min,dst_max)=fixed_int_bounds(&dst_shape).expect("validated target int");
+  let src_reg=self.expr(operand,&src_shape)?;
+  let need_lo=src_min<dst_min;
+  let need_hi=src_max>dst_max;
+  if !need_lo&&!need_hi{
+   let cast_reg=if src_shape==dst_shape{src_reg}else{
+    let r=self.reg(dst_shape);
+    self.op(Op::Unary{dest:r,op:Unary::IntCast,value:src_reg});
+    r
+   };
+   let dest=self.reg(expected.clone());
+   self.op(Op::Make{dest,variant:SumVariant::Some,payload:Some(cast_reg)});
+   return Ok(dest);
+  }
+  let ok_block=self.block();
+  let none_block=self.block();
+  let join_block=self.block();
+  if need_lo{
+   let lo_val=fixed_int_const(&src_shape,dst_min)?;
+   let lo_reg=self.reg(src_shape.clone());
+   self.op(Op::Const{dest:lo_reg,value:lo_val});
+   let lo_ok=self.reg(ValueShape::Bool);
+   self.op(Op::Binary{dest:lo_ok,op:Binary::GreaterEqual,left:src_reg,right:lo_reg});
+   if need_hi{
+    let hi_block=self.block();
+    self.exit(Exit::Branch{condition:lo_ok,yes:hi_block,no:none_block})?;
+    self.current=hi_block;
+   }else{
+    self.exit(Exit::Branch{condition:lo_ok,yes:ok_block,no:none_block})?;
+   }
+  }
+  if need_hi{
+   let hi_val=fixed_int_const(&src_shape,dst_max)?;
+   let hi_reg=self.reg(src_shape.clone());
+   self.op(Op::Const{dest:hi_reg,value:hi_val});
+   let hi_ok=self.reg(ValueShape::Bool);
+   self.op(Op::Binary{dest:hi_ok,op:Binary::LessEqual,left:src_reg,right:hi_reg});
+   self.exit(Exit::Branch{condition:hi_ok,yes:ok_block,no:none_block})?;
+  }
+  self.current=ok_block;
+  let cast_reg=if src_shape==dst_shape{src_reg}else{
+   let r=self.reg(dst_shape);
+   self.op(Op::Unary{dest:r,op:Unary::IntCast,value:src_reg});
+   r
+  };
+  let some_reg=self.reg(expected.clone());
+  self.op(Op::Make{dest:some_reg,variant:SumVariant::Some,payload:Some(cast_reg)});
+  self.exit(Exit::Jump(join_block))?;
+  self.current=none_block;
+  let none_reg=self.reg(expected.clone());
+  self.op(Op::Make{dest:none_reg,variant:SumVariant::None,payload:None});
+  self.exit(Exit::Jump(join_block))?;
+  self.current=join_block;
+  let dest=self.reg(expected.clone());
+  self.op(Op::Phi{dest,sources:vec![(ok_block,some_reg),(none_block,none_reg)]});
+  Ok(dest)
  }
  fn try_value(&mut self,operand:&Expr,expected:&ValueShape)->Result<Reg>{
   let input=self.try_input_shape(operand,Some(expected))?;
@@ -974,6 +1072,9 @@ impl<'program> Lower<'program>{
    }
    Expr::Unary{operator,operand}=>{
     if operator=="try"{return self.try_value(operand,expected);}
+    if let Some(target)=ucellc_parser::narrow::checked_cast_target(operator){
+     return self.checked_int_cast(operand,target,expected);
+    }
     let op=match operator.as_str(){
      "-" if expected.supports_negation()=>Unary::Neg,
      "!" if *expected==ValueShape::Bool=>Unary::Not,
@@ -1410,7 +1511,13 @@ impl<'program> Lower<'program>{
      Some(kind)=>Ok(ValueShape::Wide(kind)),
      None=>self.infer(operand),
     },
-    _=>fail("cannot infer nested unary expression"),
+    other=>{
+     if let Some(target)=ucellc_parser::narrow::checked_cast_target(other){
+      Ok(ValueShape::Option(Box::new(fixed_int_shape(target)?)))
+     }else{
+      fail("cannot infer nested unary expression")
+     }
+    }
    },
    Expr::Binary{operator,left,right}=>match operator.as_str(){
     "=="|"!="|"=:="|"=/="|"<"|"<="|">"|">="|"&&"|"||"=>
@@ -2985,6 +3092,7 @@ pub fn verify(function:&Function,all:&HashMap<String,Signature>)->Result<()>{
       Unary::Neg if input.supports_negation()&&output==input=>{},
       Unary::Not if input==&ValueShape::Bool&&output==input=>{},
       Unary::BitNot if input.is_integer()&&output==input=>{},
+      Unary::IntCast if is_fixed_int_shape(input)&&is_fixed_int_shape(output)=>{},
       _=>return fail("invalid nested unary operation types"),
      }
      used.push(*value);

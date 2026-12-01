@@ -354,6 +354,18 @@ primitives!(machine,moved;
      }
      (Unary::BitNot,Value::Wide(WideValue::I128(value)))=>Value::Wide(WideValue::I128(!value)),
      (Unary::BitNot,Value::Wide(WideValue::U128(value)))=>Value::Wide(WideValue::U128(!value)),
+     (Unary::IntCast,Value::I64(n))=>match machine.kind(*dest)?{
+      ValueShape::I64=>Value::I64(n),
+      ValueShape::Narrow(kind) if kind.signed()=>Value::I64(n),
+      ValueShape::U64|ValueShape::Narrow(_)=>Value::U64(u64::try_from(n).map_err(|_|Fault::Arithmetic)?),
+      _=>return Err(Fault::InvalidPlan("wrong int cast target".into())),
+     },
+     (Unary::IntCast,Value::U64(n))=>match machine.kind(*dest)?{
+      ValueShape::U64=>Value::U64(n),
+      ValueShape::Narrow(kind) if !kind.signed()=>Value::U64(n),
+      ValueShape::I64|ValueShape::Narrow(_)=>Value::I64(i64::try_from(n).map_err(|_|Fault::Arithmetic)?),
+      _=>return Err(Fault::InvalidPlan("wrong int cast target".into())),
+     },
      _=>return Err(Fault::InvalidPlan("wrong unary operand".into())),
     };
     if matches!(machine.kind(*dest)?,ValueShape::Narrow(_))&&machine.kind(*dest)?.validate_value(&output).is_err(){

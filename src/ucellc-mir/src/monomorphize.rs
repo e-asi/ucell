@@ -589,7 +589,7 @@ impl State{
      if !matches!(family.name.as_str(),"Option"|"Result"){return None;}
      family.arguments.first().and_then(|payload|type_name(payload).ok())
     }
-    _=>None
+    other=>ucellc_parser::narrow::checked_cast_target(other).map(|t|format!("Option<{t}>"))
    },
    Expr::Binary{operator,left,right}=>match operator.as_str(){
     "=="|"!="|"=:="|"=/="|"<"|"<="|">"|">="|"&&"|"||"=>Some("bool".into()),

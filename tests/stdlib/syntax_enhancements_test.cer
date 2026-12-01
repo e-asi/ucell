@@ -152,10 +152,15 @@ test_lc07_optional_chain_and_checked_cast(): bool ->
     p2: Option<Profile> = None,
     z1 = p1?.addr?.zip ?? -1,
     z2 = p2?.addr?.zip ?? -1,
-    c_ok = (200 as? u8) ?? -1,
-    c_bad = (300 as? u8) ?? -1,
-    c_neg = (-5 as? u16) ?? -1,
-    z1 == 90210 andalso z2 == -1 andalso c_ok == 200 andalso c_bad == -1 andalso c_neg == -1.
+    b_ok: Option<u8> = 200 as? u8,
+    b_bad: Option<u8> = 300 as? u8,
+    u16_neg: Option<u16> = -5 as? u16,
+    s_i8: Option<i8> = -120 as? i8,
+    c_ok = ((b_ok ?? 0) as? i64) ?? -1,
+    c_bad = case b_bad of Some(_) -> 999; None -> -1 end,
+    c_neg = case u16_neg of Some(_) -> 999; None -> -1 end,
+    c_i8 = ((s_i8 ?? 0) as? i64) ?? 0,
+    z1 == 90210 andalso z2 == -1 andalso c_ok == 200 andalso c_bad == -1 andalso c_neg == -1 andalso c_i8 == -120.
 
 test_lc08_named_and_default_params(): bool ->
     r1 = configure_conn(1),

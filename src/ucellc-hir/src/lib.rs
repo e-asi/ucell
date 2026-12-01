@@ -972,6 +972,18 @@ impl Context<'_>{
    }
    Expr::Group(inner)=>self.resolve_expected(inner,None),
    Expr::Unary{operator,operand}=>{
+    if let Some(target)=ucellc_parser::narrow::checked_cast_target(operator){
+     let value=self.resolve(operand);
+     if !matches!(value,Ty::I64|Ty::U64|Ty::Narrow(_)){
+      self.diagnostics.push(err("TypeMismatch",format!("as? {target} requires a fixed-width integer operand, got {value:?}")));
+     }
+     let target_ty=match target{
+      "i64"=>Ty::I64,
+      "u64"=>Ty::U64,
+      other=>Ty::Narrow(NarrowInt::from_name(other).expect("validated narrow target")),
+     };
+     return Ty::Option(Box::new(target_ty));
+    }
     if operator=="bnot"{return self.resolve_bit_not(operand,None);}
     if operator=="try"{return self.resolve_expected(expr,None);}
     if let Some(kind)=wide::inferred_kind(expr){

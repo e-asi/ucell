@@ -112,89 +112,16 @@ impl Parser<'_> {
         coalesce::expression(unwrapped, fallback, binding)
     }
 
-    /// LC-07: `lhs as? <int_type>` -> range-checked `Option<T>` expression.
+    /// LC-07 / P1-11: `lhs as? <int_type>` -> typed checked cast unary node producing `Option<target>`.
     pub(super) fn desugar_checked_cast(&mut self, lhs: Expr, target: &str) -> Result<Expr, Diagnostic> {
-        let bounds: Option<(Option<i64>, Option<u64>)> = match target {
-            "u8" => Some((Some(0), Some(u8::MAX as u64))),
-            "u16" => Some((Some(0), Some(u16::MAX as u64))),
-            "u32" => Some((Some(0), Some(u32::MAX as u64))),
-            "u64" => Some((Some(0), None)),
-            "i8" => Some((Some(i8::MIN as i64), Some(i8::MAX as u64))),
-            "i16" => Some((Some(i16::MIN as i64), Some(i16::MAX as u64))),
-            "i32" => Some((Some(i32::MIN as i64), Some(i32::MAX as u64))),
-            "i64" => Some((None, Some(i64::MAX as u64))),
-            _ => {
-                return self.fail(format!(
-                    "unsupported checked cast target '{target}'; expected u8/u16/u32/u64/i8/i16/i32/i64"
-                ));
-            }
-        };
-        let id = self.next_sugar_id();
-        let tmp = format!("{TUPLE_BINDING_PREFIX}cast_{id}");
-        let var = Expr::Variable(tmp.clone());
-        let cond = match bounds.unwrap() {
-            (Some(lo), Some(hi)) => {
-                let lo_expr = Expr::Integer(lo);
-                let hi_expr = if hi <= i64::MAX as u64 {
-                    Expr::Integer(hi as i64)
-                } else {
-                    Expr::UnsignedInteger(hi)
-                };
-                Expr::Binary {
-                    operator: "&&".into(),
-                    left: Box::new(Expr::Binary {
-                        operator: ">=".into(),
-                        left: Box::new(var.clone()),
-                        right: Box::new(lo_expr),
-                    }),
-                    right: Box::new(Expr::Binary {
-                        operator: "<=".into(),
-                        left: Box::new(var.clone()),
-                        right: Box::new(hi_expr),
-                    }),
-                }
-            }
-            (Some(lo), None) => Expr::Binary {
-                operator: ">=".into(),
-                left: Box::new(var.clone()),
-                right: Box::new(Expr::Integer(lo)),
-            },
-            (None, Some(hi)) => Expr::Binary {
-                operator: "<=".into(),
-                left: Box::new(var.clone()),
-                right: Box::new(Expr::Integer(hi as i64)),
-            },
-            (None, None) => Expr::Boolean(true),
-        };
-        let checked = Expr::Case {
-            scrutinee: Box::new(cond),
-            arms: vec![
-                MatchArm {
-                    pattern: Pattern::Bool(true),
-                    body: vec![Statement::Expr(Expr::Call {
-                        callee: Box::new(Expr::Variable("Some".into())),
-                        arguments: vec![var],
-                    })],
-                },
-                MatchArm {
-                    pattern: Pattern::Wildcard,
-                    body: vec![Statement::Expr(Expr::Variable("None".into()))],
-                },
-            ],
-        };
-        Ok(Expr::Case {
-            scrutinee: Box::new(Expr::Boolean(true)),
-            arms: vec![MatchArm {
-                pattern: Pattern::Wildcard,
-                body: vec![
-                    Statement::Let {
-                        name: tmp,
-                        ty: None,
-                        value: lhs,
-                    },
-                    Statement::Expr(checked),
-                ],
-            }],
+        if !matches!(target, "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64") {
+            return self.fail(format!(
+                "unsupported checked cast target '{target}'; expected u8/u16/u32/u64/i8/i16/i32/i64"
+            ));
+        }
+        Ok(Expr::Unary {
+            operator: format!("as?{target}"),
+            operand: Box::new(lhs),
         })
     }
 

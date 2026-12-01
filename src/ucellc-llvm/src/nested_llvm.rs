@@ -2103,6 +2103,23 @@ impl Writer{
     Unary::BitNot=>self.line(format!(
      "{} = xor {} {}, -1",reg(*dest),ty(kind(*value)?)?,reg(*value)
     )),
+    Unary::IntCast=>{
+     let src_shape=kind(*value)?;
+     let dst_shape=kind(*dest)?;
+     let src_bits=match src_shape{ValueShape::Narrow(k)=>k.bits(),_=>64};
+     let dst_bits=match dst_shape{ValueShape::Narrow(k)=>k.bits(),_=>64};
+     let src_signed=matches!(src_shape,ValueShape::I64)||matches!(src_shape,ValueShape::Narrow(k) if k.signed());
+     let src_ty=ty(src_shape)?;
+     let dst_ty=ty(dst_shape)?;
+     if src_bits>dst_bits{
+      self.line(format!("{} = trunc {src_ty} {} to {dst_ty}",reg(*dest),reg(*value)));
+     }else if src_bits<dst_bits{
+      let inst=if src_signed{"sext"}else{"zext"};
+      self.line(format!("{} = {inst} {src_ty} {} to {dst_ty}",reg(*dest),reg(*value)));
+     }else{
+      self.line(format!("{} = add {dst_ty} {}, 0",reg(*dest),reg(*value)));
+     }
+    }
    },
    Op::Call{name,args,..}|Op::CallUnit{name,args}=>{
     if ucellc_mir::codecs::is_builtin(name){
@@ -3219,5 +3236,17 @@ mod tests{
   for bad in ["2","flase","enabled","jit"]{
    assert!(parse_env_flag("UCELL_JIT_POLL",Some(OsStr::new(bad))).is_err(),"{bad}");
   }
+ }
+
+ #[test]
+ fn checked_int_cast_emits_native_trunc_zext_and_sext_ir(){
+  let source="fn main()->i64{    b:Option<u8>=200 as? u8;    s:Option<i8>=-120 as? i8;    u_wide:i64=((b ?? 0) as? i64) ?? -1;    s_wide:i64=((s ?? 0) as? i64) ?? -1;    return u_wide+s_wide;}";
+  let ir=emit_ir(&parse(source).unwrap()).expect("emit checked cast llvm ir");
+  assert!(ir.contains("trunc i64"),"expected trunc i64 in IR:
+{ir}");
+  assert!(ir.contains("zext i8"),"expected zext i8 in IR:
+{ir}");
+  assert!(ir.contains("sext i8"),"expected sext i8 in IR:
+{ir}");
  }
 }

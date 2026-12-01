@@ -44,6 +44,10 @@ impl<'a> Hints<'a>{
   Expr::Unary{operator,operand}if matches!(operator.as_str(),"await"|"bnot")=>self.ty(operand,expected),
   Expr::Unary{operator,operand}if operator=="try"=>child(self.ty(operand,self.result.as_ref()).as_ref(),0),
   Expr::Unary{operator,..}if operator=="!"=>Some(plain("bool")),
+  Expr::Unary{operator,..}if ucellc_parser::narrow::checked_cast_target(operator).is_some()=>{
+   let t=ucellc_parser::narrow::checked_cast_target(operator).unwrap();
+   Some(ucellc_parser::Type{name:"Option".into(),arguments:vec![plain(t)]})
+  }
   Expr::Call{callee,arguments}=>{if let Some(ty)=self.ty(callee,None){if ty.name=="Fn"{return ty.arguments.last().cloned();}}let Expr::Variable(name)=bare(callee)else{return None;};
    if name=="shared_new"{return expected.cloned().filter(|t|t.name=="Result"&&t.arguments.first().is_some_and(|t|t.name=="Shared")).or_else(||arguments.first().and_then(|e|self.ty(e,None)).map(|t|Type{name:"Result".into(),arguments:vec![Type{name:"Shared".into(),arguments:vec![t]},plain("String")]}));}
    if matches!(name.as_str(),"shared_get"|"shared_swap"|"shared_add"|"shared_set"){let t=arguments.first().and_then(|e|self.ty(e,None)).filter(|t|t.name=="Shared").and_then(|t|child(Some(&t),0));return t.map(|t|Type{name:"Result".into(),arguments:vec![if name=="shared_set"{plain("bool")}else{t},plain("String")]});}

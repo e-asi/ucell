@@ -1105,9 +1105,17 @@ fn check_block(func: &Function, block: &BasicBlock, callees: &mut Vec<String>) -
                     _ => return None,
                 }
             }
-            Op::Unary { op, value, .. } => {
+            Op::Unary { dest, op, value } => {
                 let shape = &func.kinds[value.0];
+                let dst_shape = &func.kinds[dest.0];
                 match (op, shape) {
+                    (
+                        Unary::IntCast,
+                        ValueShape::I64 | ValueShape::U64 | ValueShape::Narrow(_),
+                    ) if matches!(
+                        dst_shape,
+                        ValueShape::I64 | ValueShape::U64 | ValueShape::Narrow(_)
+                    ) => {}
                     (Unary::Neg, ValueShape::I64 | ValueShape::Float(_)) => {}
                     (Unary::Neg, ValueShape::Narrow(k)) if k.signed() => {}
                     (Unary::Neg, ValueShape::Wide(WideInt::I128)) => {}
