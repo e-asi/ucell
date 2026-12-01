@@ -46,13 +46,20 @@ impl Parser<'_> {
     }
 
     pub(super) fn first_brace_separator(&self) -> Option<&'static str> {
-        let mut depth = 0;
-        for token in &self.tokens[self.pos + 1..] {
-            match token.kind {
-                Kind::Symbol("{" | "(" | "[" | "<<") | Kind::Keyword("begin" | "if" | "case" | "else") => depth += 1,
-                Kind::Symbol("}" | ")" | "]" | ">>") | Kind::Keyword("end") if depth != 0 => depth -= 1,
-                Kind::Symbol(separator @ ("," | ";" | "}")) if depth == 0 => return Some(separator),
-                _ => {}
+        let mut closers=Vec::new();
+        for index in self.pos+1..self.tokens.len(){
+            let token=&self.tokens[index];
+            if syntax_boundaries::advance_word(&self.tokens,index,&mut closers){continue;}
+            match token.kind{
+                Kind::Symbol("{")=>closers.push("}"),
+                Kind::Symbol("(")=>closers.push(")"),
+                Kind::Symbol("[")=>closers.push("]"),
+                Kind::Symbol("<<")=>closers.push(">>"),
+                Kind::Symbol(close @ ("}"|")"|"]"|">>"))|Kind::Keyword(close @ "end")
+                    if closers.last().is_some_and(|expected|syntax_boundaries::matches_close(expected,close))=>{closers.pop();}
+                Kind::Symbol(separator @ (","|";"|"}")) if closers.is_empty()=>return Some(separator),
+                Kind::Eof=>break,
+                _=>{}
             }
         }
         None

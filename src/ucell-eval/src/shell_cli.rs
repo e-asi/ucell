@@ -48,26 +48,29 @@ fn command<'a>(tokens: &'a [Token], session: &Session) -> Option<(&'a str, Optio
 }
 
 fn needs_more_input(tokens: &[Token]) -> bool {
-    let mut closers = Vec::new();
-    let mut function_type = false;
-    for (index, token) in tokens.iter().enumerate() {
-        if ucellc_parser::starts_receive_block(&tokens[index..]) {
-            closers.push(("end", false));
+    use ucellc_parser::syntax_boundaries::{self as boundary,WordBoundary};
+    let mut closers=Vec::new();
+    let mut function_type=false;
+    for (index,token) in tokens.iter().enumerate(){
+        if boundary::starts_lambda(&tokens[index..]){
+            closers.push(("lambda",false));continue;
+        }
+        let top=closers.last().map(|(close,_)|*close);
+        if let Some(word)=boundary::word_boundary(tokens,index,top){
+            match word{
+                WordBoundary::Open(close)=>{
+                    if token.kind==Kind::Keyword("begin")&&top==Some("lambda"){closers.pop();}
+                    closers.push((close,token.kind==Kind::Keyword("if")));
+                }
+                WordBoundary::Switch(close)=>{*closers.last_mut().unwrap()=(close,false);}
+            }
+            continue;
         }
         match token.kind {
-            Kind::Ident(ref name) if name == "fn" &&
-                matches!(tokens.get(index + 1).map(|next| &next.kind), Some(Kind::Symbol("(" | "["))) =>
-                closers.push(("lambda", false)),
             Kind::Symbol(":") if closers.last().is_some_and(|(close, _)| *close == "lambda") =>
                 closers.last_mut().unwrap().1 = true,
             Kind::Symbol(":") if closers.is_empty() && index > 0 && tokens[index - 1].kind == Kind::Symbol(")") =>
                 function_type = true,
-            Kind::Keyword("begin") => {
-                if matches!(closers.last(), Some(&("lambda", _))) { closers.pop(); }
-                closers.push(("end", false));
-            }
-            Kind::Keyword("case" | "else") => closers.push(("end", false)),
-            Kind::Keyword("if") => closers.push(("end", true)),
             Kind::Symbol("->") => {
                 if let Some(&("lambda", typed)) = closers.last() {
                     closers.pop();
@@ -97,7 +100,7 @@ fn needs_more_input(tokens: &[Token]) -> bool {
             Kind::Symbol("[") => closers.push(("]", false)),
             Kind::Symbol("<<") => closers.push((">>", false)),
             Kind::Symbol(">>") if closers.last() == Some(&(">>", false)) => { closers.pop(); }
-            Kind::Symbol(close @ ("}" | ")" | "]")) | Kind::Keyword(close @ "end") if closers.pop().map(|(expected, _)| expected) != Some(close) => { return false; },
+            Kind::Symbol(close @ ("}" | ")" | "]")) | Kind::Keyword(close @ "end") if !closers.pop().is_some_and(|(expected,_)|boundary::matches_close(expected,close)) => { return false; },
             _ => {}
         }
     }
@@ -570,4 +573,17 @@ mod tests {
         let out = String::from_utf8_lossy(&printed.outcome.output);
         assert!(out.contains("__ucell_shell_entry"), "got stdout: {out:?}");
     }
+}
+
+#[cfg(test)]
+mod maybe_boundary_tests{
+ use super::*;
+ #[test]
+ fn shell_waits_for_maybe_end_but_not_an_extra_else_end(){
+  for source in ["maybe Some(n) ?= x,","maybe Some(n) ?= x, n else None -> 0"]{
+   assert!(needs_more_input(&tokenize(source).unwrap()));
+  }
+  assert!(!needs_more_input(&tokenize("maybe Some(n) ?= x, n else None -> 0 end.").unwrap()));
+  assert!(!needs_more_input(&tokenize("maybe Some(n) ?= x, n end.").unwrap()));
+ }
 }

@@ -188,7 +188,7 @@ impl Parser<'_> {
             }
             let previous = self.pos.checked_sub(1).map(|index| &self.tokens[index].kind);
             let closes_type = symbol(kind, ">") && closers.last() == Some(&">");
-            match kind {
+            if !syntax_boundaries::advance_word(&self.tokens,self.pos,&mut closers){match kind {
                 Kind::Symbol("(") => closers.push(")"),
                 Kind::Symbol("[") => closers.push("]"),
                 Kind::Symbol("{") => closers.push("}"),
@@ -200,17 +200,14 @@ impl Parser<'_> {
                     if closers.last() == Some(&">") { closers.pop(); }
                 }
                 Kind::Symbol(">" | ">=") if closers.last() == Some(&">") => { closers.pop(); }
-                Kind::Keyword("case" | "if" | "begin" | "else") => closers.push("end"),
-                Kind::Ident(name) if name == "receive" && starts_receive_block(&self.tokens[self.pos..]) =>
-                    closers.push("end"),
                 Kind::Symbol(">>") if closers.last() == Some(&">>") => { closers.pop(); }
                 Kind::Symbol(close @ (")" | "]" | "}")) | Kind::Keyword(close @ "end")
-                    if closers.pop() != Some(*close) =>
+                    if !closers.pop().is_some_and(|expected|syntax_boundaries::matches_close(expected,close)) =>
                 {
                     return self.fail("unbalanced delimiters in macro");
                 }
                 _ => {}
-            }
+            }}
             if closers.len() > MAX_NESTING || tokens.len() == MAX_TOKENS {
                 return self.fail("macro token or delimiter limit exceeded");
             }

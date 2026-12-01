@@ -43,6 +43,7 @@ mod macros;
 pub use macros::{MacroDefinitions, SourceContext, source_file_name, starts_definition};
 pub use receive_selectors::ReplySelectors;
 mod conditionals;
+pub mod syntax_boundaries;
 pub use conditionals::{ConditionalError, select_conditionals};
 mod traits;
 mod tuples;
@@ -2937,6 +2938,24 @@ mod tests{
   let straight=(0..2000).map(|i|format!("v{i} = {i}")).collect::<Vec<_>>().join(", ");
   let source=format!("f(): i64 -> maybe {straight}, v1999 end.");
   assert!(parse(&source).is_ok());
+ }
+ #[test]
+ fn maybe_boundaries_are_shared_with_macros_and_conditionals(){
+  let source=r#"
+   -define(CHOOSE(v), maybe Some(n) ?= v, n else None -> 0 end).
+   -ifdef(CHOOSE).
+   f(x: Option<i64>): i64 -> ?CHOOSE(x).
+   -else.
+   f(x: Option<i64>): i64 -> 0.
+   -endif.
+   g(x: Option<i64>): i64 -> begin
+       y = maybe Some(n) ?= x, n else None -> 0 end;
+       y
+   end.
+  "#;
+  assert!(parse(source).is_ok());
+  let source="fn f(x: Option<i64>) -> i64 { maybe Some(n) ?= x, n else None -> 0 end; return 1; }";
+  assert!(parse(source).is_ok());
  }
  #[test]
  fn maybe_else_checks_alternative_bindings_and_keeps_alias(){

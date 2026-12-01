@@ -44,28 +44,7 @@ impl Parser<'_> {
     /// is followed by something that starts a `maybe` body (and NOT a variable
     /// use like `maybe: T = ...`, `maybe = ...`, `f(maybe)`, `maybe.x`).
     pub(super) fn starts_maybe_expression(&self) -> bool {
-        if !matches!(&self.current().kind, Kind::Ident(s) if s == "maybe") {
-            return false;
-        }
-        let Some(next) = self.tokens.get(self.pos + 1) else {
-            return false;
-        };
-        match &next.kind {
-            Kind::Eof => false,
-            Kind::Symbol(sym) => matches!(*sym, "[" | "{" | "<<" | "#"),
-            Kind::Keyword(kw) => !matches!(*kw, "end" | "else" | "of" | "after" | "when"),
-            Kind::Ident(id) => !matches!(
-                id.as_str(),
-                "andalso" | "orelse" | "in" | "end" | "else" | "of" | "after" | "when"
-            ),
-            Kind::Integer(_)
-            | Kind::UnsignedInteger(_)
-            | Kind::WideInteger(_)
-            | Kind::Float(_)
-            | Kind::String(_)
-            | Kind::Atom(_)
-            | Kind::Char(_) => true,
-        }
+        syntax_boundaries::starts_maybe_block(&self.tokens[self.pos..])
     }
 
     /// Scan ahead at nesting depth 0 to check whether the next item inside

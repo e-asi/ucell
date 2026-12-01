@@ -1,5 +1,5 @@
 //! Select source forms before the language parser sees either branch.
-use super::{macros, starts_receive_block, Diagnostic, Kind, MacroDefinitions, Token};
+use super::{macros, syntax_boundaries, Diagnostic, Kind, MacroDefinitions, Token};
 use std::{borrow::Cow, collections::HashSet, ops::Range};
 
 const MAX_DEPTH: usize = 64;
@@ -135,17 +135,15 @@ pub fn select_conditionals<'a>(
         }
         if active {
             if closers.is_empty() { names.extend(macros::definition_name(remaining)); }
-            if starts_receive_block(remaining) { closers.push("end"); }
-            match token.kind {
+            if !syntax_boundaries::advance_word(tokens,index,&mut closers){match token.kind {
                 Kind::Symbol("(") => closers.push(")"),
                 Kind::Symbol("[") => closers.push("]"),
                 Kind::Symbol("{") => closers.push("}"),
                 Kind::Symbol("<<") => closers.push(">>"),
-                Kind::Keyword("case" | "if" | "begin" | "else") => closers.push("end"),
                 Kind::Symbol(close @ (")" | "]" | "}" | ">>")) | Kind::Keyword(close @ "end")
-                    if closers.last() == Some(&close) => { closers.pop(); }
+                    if closers.last().is_some_and(|expected|syntax_boundaries::matches_close(expected,close)) => { closers.pop(); }
                 _ => {}
-            }
+            }}
             selected.push(token.clone());
         }
         index += 1;
