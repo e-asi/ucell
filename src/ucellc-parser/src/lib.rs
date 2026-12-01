@@ -2146,6 +2146,7 @@ pub fn parse_source_with_parameters(
 )->Result<(Program,MacroDefinitions),Vec<Diagnostic>>{
  let (mut program,macros,_)=parse_shell_source(source,context,constants,macros,entry,&ReplySelectors::new(),&[])?;
  if program.imports.is_empty(){
+  call_lowering::finalize_calls_diagnostics(&mut program)?;
   type_aliases::expand(&mut program,&mut ReplySelectors::new()).map_err(|message|vec![Diagnostic{span:0..0,message}])?;
  }
  Ok((program,macros))

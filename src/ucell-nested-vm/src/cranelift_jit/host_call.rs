@@ -191,7 +191,7 @@ pub(super) fn intern(calls: &mut Calls, name: &str, function: &Function,
     args: &[Reg], dest: Option<Reg>) -> Result<u32, String> {
     let target = if let Some((module, function)) = crate::nif::parse_nif_callee(name) {
         Target::Nif { module: module.to_owned(), function: function.to_owned() }
-    } else if let Some(table) = ucellc_mir::const_table::get(name) {
+    } else if let Some(table) = function.const_table(name).cloned() {
         if let Some(flat) = FlatConstTable::try_from(&table) {
             Target::FlatConstTable(flat)
         } else {

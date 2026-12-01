@@ -1185,7 +1185,7 @@ mod tests {
             captures: Vec::new(),
             recoverable: false,
             file: None,
-            locations: Vec::new(),
+            locations: Vec::new(),const_tables:Vec::new(),
         }
     }
 

@@ -7,7 +7,7 @@
 //! 1 lookup call, eliminating CFG/Phi blowup and block-count limits.
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock, Weak, atomic::{AtomicU64, Ordering}};
 
 use crate::nested::Signature;
 use crate::sum_layout::{Value, ValueShape};
@@ -58,8 +58,9 @@ pub enum Storage {
     Atoms(HashMap<String, Value, FastBuildHasher>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ConstTable {
+    registry_id: Option<u64>,
     pub key_shape: ValueShape,
     pub result_shape: ValueShape,
     pub storage: Storage,
@@ -99,7 +100,7 @@ impl ConstTable {
         } else {
             Storage::SparseInt(HashMap::with_hasher(FastBuildHasher::default()))
         };
-        Self { key_shape, result_shape, storage, default }
+        Self { registry_id:None,key_shape, result_shape, storage, default }
     }
 
     pub fn from_atom_entries(
@@ -112,6 +113,7 @@ impl ConstTable {
             map.insert(k, v);
         }
         Self {
+            registry_id:None,
             key_shape: ValueShape::Atom,
             result_shape,
             storage: Storage::Atoms(map),
@@ -162,29 +164,47 @@ impl ConstTable {
     }
 }
 
-static REGISTRY: OnceLock<RwLock<Vec<Arc<ConstTable>>>> = OnceLock::new();
-
-fn registry() -> &'static RwLock<Vec<Arc<ConstTable>>> {
-    REGISTRY.get_or_init(|| RwLock::new(Vec::new()))
+// Weak compatibility index for consumers of intrinsic signatures. A name
+// never keeps a table alive. The final MIR/VM/code-version owner removes it.
+static REGISTRY: OnceLock<RwLock<HashMap<u64,Weak<ConstTable>>>>=OnceLock::new();
+static NEXT_ID:AtomicU64=AtomicU64::new(0);
+fn registry()->&'static RwLock<HashMap<u64,Weak<ConstTable>>>{
+    REGISTRY.get_or_init(||RwLock::new(HashMap::new()))
 }
-
-pub fn register(table: ConstTable) -> String {
-    let mut guard = registry().write().unwrap_or_else(|e| e.into_inner());
-    let id = guard.len();
-    guard.push(Arc::new(table));
-    format!("{PREFIX}{id}")
+impl Drop for ConstTable{
+    fn drop(&mut self){
+        if let Some(id)=self.registry_id{
+            registry().write().unwrap_or_else(|e|e.into_inner()).remove(&id);
+        }
+    }
 }
-
-pub fn is_const_table(name: &str) -> bool {
-    name.starts_with(PREFIX)
+pub fn register(mut table:ConstTable)->(String,Arc<ConstTable>){
+    let id=NEXT_ID.fetch_add(1,Ordering::Relaxed);
+    table.registry_id=Some(id);
+    let table=Arc::new(table);
+    registry().write().unwrap_or_else(|e|e.into_inner()).insert(id,Arc::downgrade(&table));
+    (format!("{PREFIX}{id}"),table)
 }
-
-pub fn get(name: &str) -> Option<Arc<ConstTable>> {
-    let id: usize = name.strip_prefix(PREFIX)?.parse().ok()?;
-    let guard = registry().read().unwrap_or_else(|e| e.into_inner());
-    guard.get(id).cloned()
+pub fn is_const_table(name:&str)->bool{name.starts_with(PREFIX)}
+pub fn get(name:&str)->Option<Arc<ConstTable>>{
+    let id=name.strip_prefix(PREFIX)?.parse::<u64>().ok()?;
+    registry().read().unwrap_or_else(|e|e.into_inner()).get(&id).and_then(Weak::upgrade)
 }
 
 pub fn signature(name: &str) -> Option<Signature> {
     get(name).map(|t| t.signature())
+}
+
+#[cfg(test)]
+mod ownership_tests{
+    use super::*;
+    #[test]
+    fn table_registry_does_not_pin_old_code(){
+        let (name,table)=register(ConstTable::from_int_entries(ValueShape::I64,ValueShape::I64,vec![(1,Value::I64(42))],Some(Value::I64(0))));
+        let pin=get(&name).expect("live table");
+        drop(table);
+        assert_eq!(pin.lookup_i128(1),Some(&Value::I64(42)));
+        drop(pin);
+        assert!(get(&name).is_none());
+    }
 }

@@ -99,7 +99,7 @@ impl Scope{
 struct Lower{
     specs:Vec<Spec>,by_name:HashMap<String,Vec<usize>>,
     generated:Vec<Function>,adapter_names:HashSet<String>,next:usize,
-    expanded:usize,errors:Vec<String>,
+    expanded:usize,errors:Vec<Diagnostic>,error_span:Range<usize>,
 }
 impl Lower{
     fn new(items:&[Item])->Self{
@@ -117,7 +117,7 @@ impl Lower{
                 }
             }
         }
-        let mut lower=Self{specs:Vec::new(),by_name:HashMap::new(),generated:Vec::new(),adapter_names:HashSet::new(),next:0,expanded:0,errors:Vec::new()};
+        let mut lower=Self{specs:Vec::new(),by_name:HashMap::new(),generated:Vec::new(),adapter_names:HashSet::new(),next:0,expanded:0,errors:Vec::new(),error_span:0..0};
         for item in items{
             let Item::Function(f)=item else{continue;};
             lower.adapter_names.insert(f.name.clone());
@@ -136,7 +136,7 @@ impl Lower{
         }
         lower
     }
-    fn error(&mut self,message:String){if self.errors.len()<64{self.errors.push(message);}}
+    fn error(&mut self,message:String){if self.errors.len()<64{self.errors.push(Diagnostic{span:self.error_span.clone(),message});}}
     fn function(&mut self,f:&mut Function,implicit:Option<&str>){
         let mut scope=Scope::default();
         for p in &f.params{scope.insert(&p.name);}
@@ -191,7 +191,9 @@ impl Lower{
                         if let Expr::Call{arguments,..}=a{self.expr(&mut arguments[1],scope);}
                     }else{self.expr(a,scope);}
                 }
-                let named=arguments.iter().any(|a|named_argument(a).is_some());
+                let span=arguments.iter().find_map(|a|named_argument(a).map(|(_,_,span,_)|span));
+                let named=span.is_some();
+                self.error_span=span.unwrap_or(0..0);
                 let Expr::Variable(name)=callee.as_ref()else{
                     if named{self.error("named arguments require a resolved direct function".into());}
                     return;
@@ -295,7 +297,7 @@ impl Lower{
         }
     }
 }
-pub fn finalize_calls(program:&mut Program)->Result<(),String>{
+pub fn finalize_calls_diagnostics(program:&mut Program)->Result<(),Vec<Diagnostic>>{
     let mut lower=Lower::new(&program.items);
     for item in &mut program.items{
         match item{
@@ -310,7 +312,11 @@ pub fn finalize_calls(program:&mut Program)->Result<(),String>{
     }
     for t in &mut program.traits{for m in &mut t.methods{lower.function(&mut m.function,None);}}
     for i in &mut program.impls{for m in &mut i.methods{lower.function(m,None);}}
-    if !lower.errors.is_empty(){return Err(lower.errors.join("; "));}
+    if !lower.errors.is_empty(){return Err(lower.errors);}
     program.items.extend(lower.generated.into_iter().map(Item::Function));
     Ok(())
+}
+
+pub fn finalize_calls(program:&mut Program)->Result<(),String>{
+    finalize_calls_diagnostics(program).map_err(|errors|errors.into_iter().map(|e|format!("{}..{}: {}",e.span.start,e.span.end,e.message)).collect::<Vec<_>>().join("; "))
 }

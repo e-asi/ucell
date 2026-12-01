@@ -3171,7 +3171,7 @@ mod tests{
    result:Some(ValueShape::U64),
   };
   let f=Function{
-   name:"phi_tail".into(),signature:signature.clone(),file:None,locations:vec![],
+   name:"phi_tail".into(),signature:signature.clone(),file:None,locations:vec![],const_tables:Vec::new(),
    captures:Vec::new(),recoverable:false,
    parameters:vec![Reg(0),Reg(1)],
    kinds:vec![sum,ValueShape::Bool,ValueShape::Bool,

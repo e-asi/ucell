@@ -111,7 +111,7 @@ pub fn emit(functions:&[Function])->Result<Module>{
     let parameters=kinds[..inputs.len()].to_vec();let results=kinds[inputs.len()..].to_vec();
     let name=format!("__ucell_checkpoint_{}",bodies.len());
     let body=Function{name:name.clone(),signature:Signature{parameters:parameters.clone(),result:None},parameters:(0..inputs.len()).map(Reg).collect(),kinds,
-     blocks:vec![nested::BasicBlock{operations,exit:Some(Exit::ReturnCaptured{reply:None,values:outputs.iter().map(|r|mapping[r]).collect()})}],captures:results.clone(),recoverable:true,file:None,locations:Vec::new()};
+     blocks:vec![nested::BasicBlock{operations,exit:Some(Exit::ReturnCaptured{reply:None,values:outputs.iter().map(|r|mapping[r]).collect()})}],captures:results.clone(),recoverable:true,file:None,locations:Vec::new(),const_tables:function.const_tables.clone()};
     let mut signatures=nested::intrinsic_signatures();signatures.insert(name,body.signature.clone());nested::verify(&body,&signatures).map_err(|e|CodegenError(e.0))?;
     bodies.push(body);checkpoints.push(Checkpoint{function:function_index,block:block_index,operation:at,count,inputs,outputs,parameters,results});at+=count;
    }

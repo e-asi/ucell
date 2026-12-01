@@ -168,7 +168,7 @@ fn final_map_index_checks_the_fuel_used_by_ordinal_lookup() {
     let program = Program::new(vec![Function {
         name: "last_entry".into(),
         file: None,
-        locations: vec![],
+        locations: vec![],const_tables:Vec::new(),
         signature: Signature {
             parameters: vec![map.clone(), ValueShape::U64],
             result: Some(entry.clone()),
@@ -2320,7 +2320,7 @@ fn phi_copy_edge_isolates_vec_handle_in_cranelift_jit() {
     let func = Function {
         name: "phi_vec_copy".into(),
         file: None,
-        locations: vec![],
+        locations: vec![],const_tables:Vec::new(),
         signature: Signature {
             parameters: vec![ValueShape::Bool],
             result: Some(ValueShape::U64),

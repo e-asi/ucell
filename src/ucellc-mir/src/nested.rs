@@ -221,6 +221,8 @@ pub struct Function{
  pub file:Option<String>,
  /// Cold per-operation source locations parallel to `blocks[b].operations`.
  pub locations:Vec<Vec<Option<SourceLoc>>>,
+ /// Immutable constants pinned for exactly this MIR/code-image lifetime.
+ pub const_tables:Vec<(String,std::sync::Arc<crate::const_table::ConstTable>)>,
 }
 impl PartialEq for Function{
  fn eq(&self,other:&Self)->bool{
@@ -230,6 +232,9 @@ impl PartialEq for Function{
  }
 }
 impl Function{
+ pub fn const_table(&self,name:&str)->Option<&std::sync::Arc<crate::const_table::ConstTable>>{
+  self.const_tables.iter().find(|(symbol,_)|symbol==name).map(|(_,table)|table)
+ }
  pub fn location(&self,block:usize,op:usize)->Option<SourceLoc>{
   self.locations.get(block).and_then(|ops|ops.get(op).copied().flatten())
  }
@@ -375,6 +380,7 @@ struct Lower<'a>{
  retained:Option<Retained>,
  tail_headers:HashMap<&'a str,Block>,
  locations:Vec<Vec<Option<SourceLoc>>>,
+ const_tables:Vec<(String,std::sync::Arc<crate::const_table::ConstTable>)>,
  call_locs:HashMap<String,std::collections::VecDeque<SourceLoc>>,
  stmt_locs:std::collections::VecDeque<SourceLoc>,
  decl_loc:Option<SourceLoc>,
@@ -849,7 +855,7 @@ impl<'program> Lower<'program>{
   let mut scope=Lower{signature:self.signature.clone(),all:self.all,defs:self.defs,kinds:self.kinds.clone(),
    parameters:Vec::new(),blocks:Vec::new(),current:Block(0),locals:self.locals.clone(),
    loops:Vec::new(),capture_names:Vec::new(),recoverable:self.recoverable,actor_vm:self.actor_vm,retained:None,tail_headers:HashMap::new(),
-   locations:Vec::new(),call_locs:HashMap::new(),stmt_locs:Default::default(),decl_loc:None,current_loc:None};
+   locations:Vec::new(),const_tables:Vec::new(),call_locs:HashMap::new(),stmt_locs:Default::default(),decl_loc:None,current_loc:None};
   for qualifier in qualifiers{
    let bindings=match qualifier{
     Qualifier::Filter(expr)=>{
@@ -1887,7 +1893,7 @@ impl<'program> Lower<'program>{
    let value=branch(self,body)?;
    if self.blocks[self.current.0].exit.is_none(){
     for (name,reg) in &mut outer{
-     if let Some(next)=self.locals.get(name){*reg=*next;}
+     if let Some(next)=self.locals.get(name){*reg = *next;}
     }
    }
    self.locals=outer;
@@ -2000,7 +2006,8 @@ impl<'program> Lower<'program>{
     }else{
      crate::const_table::ConstTable::from_int_entries(source_kind.clone(),expected.clone(),int_entries,default_val)
     };
-    let callee=crate::const_table::register(table);
+    let (callee,table)=crate::const_table::register(table);
+    self.const_tables.push((callee.clone(),table));
     let dest=self.reg(expected);
     self.op(Op::Call{dest,name:callee,args:vec![source]});
     if all_return {
@@ -3247,7 +3254,7 @@ pub fn verify(function:&Function,all:&HashMap<String,Signature>)->Result<()>{
       continue;
      }
      // Codec schemas own their ABI; a caller-supplied table cannot override it.
-     let sig=if crate::codecs::is_builtin(name)||crate::const_table::is_const_table(name){value_intrinsic_signature(name)}else{all.get(name).cloned()}.ok_or_else(||
+     let sig=if crate::const_table::is_const_table(name){function.const_table(name).map(|t|t.signature())}else if crate::codecs::is_builtin(name){value_intrinsic_signature(name)}else{all.get(name).cloned()}.ok_or_else(||
       Error("unknown nested call signature".into())
      )?;
      if args.len()!=sig.parameters.len(){
@@ -3456,7 +3463,7 @@ fn lower_entry(
    capture_names,recoverable,actor_vm,
    retained:retained.map(|names|Retained{names:names.to_vec(),returns:Vec::new()}),
    tail_headers:HashMap::new(),
-   locations:vec![Vec::new()],
+   locations:vec![Vec::new()],const_tables:Vec::new(),
    call_locs,stmt_locs,decl_loc,current_loc:decl_loc,
   };
   for (p,ty) in f.params.iter().zip(&signature.parameters){
@@ -3482,7 +3489,7 @@ fn lower_entry(
   let lowered=Function{
    name:f.name.clone(),signature,
    parameters:builder.parameters,kinds:builder.kinds,blocks:builder.blocks,
-   captures:captured,recoverable,file,locations:builder.locations,
+   captures:captured,recoverable,file,locations:builder.locations,const_tables:builder.const_tables,
   };
   verify(&lowered,signatures)?;
   Ok((lowered,returns))

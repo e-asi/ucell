@@ -150,7 +150,7 @@ mod tests {
             functions: vec![Function {
                 name: "entry".into(),
                 file: None,
-                locations: vec![],
+                locations: vec![],const_tables:Vec::new(),
                 signature: Signature { parameters: vec![ValueShape::Bool, ValueShape::I64], result: Some(ValueShape::I64) },
                 parameters: vec![Reg(0), Reg(1)],
                 kinds: vec![ValueShape::Bool, ValueShape::I64, ValueShape::I64, ValueShape::I64, ValueShape::I64],
@@ -263,7 +263,7 @@ mod tests {
         plan.functions.push(Function {
             name: "helper".into(),
             file: None,
-            locations: vec![],
+            locations: vec![],const_tables:Vec::new(),
             signature: Signature { parameters: vec![ValueShape::Bool, ValueShape::I64], result: Some(ValueShape::I64) },
             parameters: vec![Reg(0), Reg(1)],
             kinds: vec![ValueShape::Bool, ValueShape::I64, ValueShape::I64],

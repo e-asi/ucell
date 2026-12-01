@@ -612,7 +612,7 @@ mod tests {
             captures: vec![],
             recoverable: false,
             file: None,
-            locations: vec![],
+            locations: vec![],const_tables:Vec::new(),
         };
         let mut st = CloneElisionStats::default();
         elide_function(&mut live_fn, &mut st);
@@ -643,7 +643,7 @@ mod tests {
             captures: vec![],
             recoverable: false,
             file: None,
-            locations: vec![],
+            locations: vec![],const_tables:Vec::new(),
         };
         elide_function(&mut dead_fn, &mut st);
         assert_eq!(st.vec_clones_elided, 1, "must elide last-use VecClone");

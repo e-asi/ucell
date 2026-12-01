@@ -85,7 +85,7 @@ fn merge_input(f:&mut Function,tails:&[Tail],regs:Vec<Reg>,ops:&mut Vec<Op>)->Re
     dest
 }
 fn remap_exit(exit:&mut Exit,map:&HashMap<Reg,Reg>){
-    let r=|v:&mut Reg|{if let Some(n)=map.get(v){*v=*n;}};
+    let r=|v:&mut Reg|{if let Some(n)=map.get(v){*v = *n;}};
     match exit{
         Exit::Return(v)=>r(v),
         Exit::ReturnCaptured{reply,values}=>{if let Some(v)=reply{r(v);}for v in values{r(v);}}
