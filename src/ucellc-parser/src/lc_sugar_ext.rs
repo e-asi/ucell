@@ -699,41 +699,7 @@ impl Parser<'_> {
         sigs: &NamedSignatures,
         errors: &mut Vec<Diagnostic>,
     ) {
-        for stmt in stmts {
-            match stmt {
-                Statement::Let { value, .. } | Statement::Expr(value) => {
-                    self.rewrite_named_expr(value, sigs, errors);
-                }
-                Statement::Return(Some(value)) => {
-                    self.rewrite_named_expr(value, sigs, errors);
-                }
-                Statement::Return(None) | Statement::Break | Statement::Continue => {}
-                Statement::Block(b) => self.rewrite_named_block(b, sigs, errors),
-                Statement::If {
-                    condition,
-                    then_body,
-                    else_body,
-                } => {
-                    self.rewrite_named_expr(condition, sigs, errors);
-                    self.rewrite_named_block(then_body, sigs, errors);
-                    self.rewrite_named_block(else_body, sigs, errors);
-                }
-                Statement::While { condition, body } => {
-                    self.rewrite_named_expr(condition, sigs, errors);
-                    self.rewrite_named_block(body, sigs, errors);
-                }
-                Statement::For { iterable, body, .. } => {
-                    self.rewrite_named_expr(iterable, sigs, errors);
-                    self.rewrite_named_block(body, sigs, errors);
-                }
-                Statement::Match { scrutinee, arms } => {
-                    self.rewrite_named_expr(scrutinee, sigs, errors);
-                    for arm in arms {
-                        self.rewrite_named_block(&mut arm.body, sigs, errors);
-                    }
-                }
-            }
-        }
+        ast_walk::block(stmts, &mut |expr| self.rewrite_named_expr(expr, sigs, errors));
     }
 
     fn rewrite_named_expr(
@@ -920,76 +886,7 @@ impl Parser<'_> {
                     };
                 }
             }
-            Expr::Case { scrutinee, arms } => {
-                self.rewrite_named_expr(scrutinee, sigs, errors);
-                for arm in arms {
-                    self.rewrite_named_block(&mut arm.body, sigs, errors);
-                }
-            }
-            Expr::Typed{expression:operand,..} | Expr::Unary { operand, .. } | Expr::Group(operand) => {
-                self.rewrite_named_expr(operand, sigs, errors);
-            }
-            Expr::Binary { left, right, .. } => {
-                self.rewrite_named_expr(left, sigs, errors);
-                self.rewrite_named_expr(right, sigs, errors);
-            }
-            Expr::Field { base, .. } => self.rewrite_named_expr(base, sigs, errors),
-            Expr::Record { fields, .. } => {
-                for (_, v) in fields {
-                    self.rewrite_named_expr(v, sigs, errors);
-                }
-            }
-            Expr::Array(vals) | Expr::BinaryLiteral(vals) => {
-                for v in vals {
-                    self.rewrite_named_expr(v, sigs, errors);
-                }
-            }
-            Expr::MapLiteral(entries)=>{
-                for (k,v) in entries{
-                    self.rewrite_named_expr(k,sigs,errors);
-                    self.rewrite_named_expr(v,sigs,errors);
-                }
-            }
-            Expr::Index { base, index } => {
-                self.rewrite_named_expr(base, sigs, errors);
-                self.rewrite_named_expr(index, sigs, errors);
-            }
-            Expr::Slice { base, start, end } => {
-                self.rewrite_named_expr(base, sigs, errors);
-                if let Some(s) = start {
-                    self.rewrite_named_expr(s, sigs, errors);
-                }
-                if let Some(e) = end {
-                    self.rewrite_named_expr(e, sigs, errors);
-                }
-            }
-            Expr::Comprehension { output, qualifiers } => {
-                match output {
-                    ComprehensionOutput::List(e) => {
-                        self.rewrite_named_expr(e, sigs, errors);
-                    }
-                    ComprehensionOutput::Binary(es) => {
-                        for e in es {
-                            self.rewrite_named_expr(e, sigs, errors);
-                        }
-                    }
-                    ComprehensionOutput::Map { key, value } => {
-                        self.rewrite_named_expr(key, sigs, errors);
-                        self.rewrite_named_expr(value, sigs, errors);
-                    }
-                }
-                for q in qualifiers {
-                    match q {
-                        Qualifier::Generate { iterable, .. }
-                        | Qualifier::MapGenerate { iterable, .. }
-                        | Qualifier::BinaryGenerate { iterable, .. } => {
-                            self.rewrite_named_expr(iterable, sigs, errors);
-                        }
-                        Qualifier::Filter(c) => self.rewrite_named_expr(c, sigs, errors),
-                    }
-                }
-            }
-            _ => {}
+            _ => ast_walk::children(expr, &mut |child| self.rewrite_named_expr(child, sigs, errors)),
         }
     }
 }

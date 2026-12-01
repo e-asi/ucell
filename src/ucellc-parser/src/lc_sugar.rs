@@ -258,7 +258,7 @@ impl Parser<'_> {
         if self.struct_defaults.is_empty() {
             return;
         }
-        let defaults = self.struct_defaults.clone();
+        let defaults = std::mem::take(&mut self.struct_defaults);
         for item in items {
             match item {
                 Item::Function(f) => self.desugar_stmts_records(&mut f.body, &defaults),
@@ -269,9 +269,13 @@ impl Parser<'_> {
                     for handler in &mut actor.handlers {
                         self.desugar_stmts_records(&mut handler.body, &defaults);
                     }
+                    for upgrade in &mut actor.upgrades {
+                        self.desugar_stmts_records(&mut upgrade.body, &defaults);
+                    }
                 }
             }
         }
+        self.struct_defaults = defaults;
     }
 
     fn desugar_stmts_records(
@@ -279,39 +283,7 @@ impl Parser<'_> {
         stmts: &mut [Statement],
         defaults: &HashMap<String, Vec<(String, Option<Expr>)>>,
     ) {
-        for stmt in stmts {
-            match stmt {
-                Statement::Let { value, .. } | Statement::Expr(value) => {
-                    self.desugar_expr_records(value, defaults);
-                }
-                Statement::Return(Some(value)) => self.desugar_expr_records(value, defaults),
-                Statement::Return(None) | Statement::Break | Statement::Continue => {}
-                Statement::Block(inner) => self.desugar_stmts_records(inner, defaults),
-                Statement::If {
-                    condition,
-                    then_body,
-                    else_body,
-                } => {
-                    self.desugar_expr_records(condition, defaults);
-                    self.desugar_stmts_records(then_body, defaults);
-                    self.desugar_stmts_records(else_body, defaults);
-                }
-                Statement::While { condition, body } => {
-                    self.desugar_expr_records(condition, defaults);
-                    self.desugar_stmts_records(body, defaults);
-                }
-                Statement::For { iterable, body, .. } => {
-                    self.desugar_expr_records(iterable, defaults);
-                    self.desugar_stmts_records(body, defaults);
-                }
-                Statement::Match { scrutinee, arms } => {
-                    self.desugar_expr_records(scrutinee, defaults);
-                    for arm in arms {
-                        self.desugar_stmts_records(&mut arm.body, defaults);
-                    }
-                }
-            }
-        }
+        ast_walk::block(stmts, &mut |expr| self.desugar_expr_records(expr, defaults));
     }
 
     fn desugar_expr_records(
@@ -320,88 +292,6 @@ impl Parser<'_> {
         defaults: &HashMap<String, Vec<(String, Option<Expr>)>>,
     ) {
         match expr {
-            Expr::Integer(_)
-            | Expr::UnsignedInteger(_)
-            | Expr::WideInteger(_)
-            | Expr::Float(_)
-            | Expr::Boolean(_)
-            | Expr::String(_)
-            | Expr::Atom(_)
-            | Expr::Char(_)
-            | Expr::Variable(_) => {}
-            Expr::Case { scrutinee, arms } => {
-                self.desugar_expr_records(scrutinee, defaults);
-                for arm in arms {
-                    self.desugar_stmts_records(&mut arm.body, defaults);
-                }
-            }
-            Expr::Typed { expression, .. }
-            | Expr::Unary {
-                operand: expression,
-                ..
-            }
-            | Expr::Field {
-                base: expression, ..
-            }
-            | Expr::Group(expression) => self.desugar_expr_records(expression, defaults),
-            Expr::Binary { left, right, .. } => {
-                self.desugar_expr_records(left, defaults);
-                self.desugar_expr_records(right, defaults);
-            }
-            Expr::Call { callee, arguments } => {
-                self.desugar_expr_records(callee, defaults);
-                for arg in arguments {
-                    self.desugar_expr_records(arg, defaults);
-                }
-            }
-            Expr::Array(items) | Expr::BinaryLiteral(items) => {
-                for item in items {
-                    self.desugar_expr_records(item, defaults);
-                }
-            }
-            Expr::MapLiteral(entries) => {
-                for (k, v) in entries {
-                    self.desugar_expr_records(k, defaults);
-                    self.desugar_expr_records(v, defaults);
-                }
-            }
-            Expr::Comprehension { output, qualifiers } => {
-                match output {
-                    ComprehensionOutput::List(v) => self.desugar_expr_records(v, defaults),
-                    ComprehensionOutput::Map { key, value } => {
-                        self.desugar_expr_records(key, defaults);
-                        self.desugar_expr_records(value, defaults);
-                    }
-                    ComprehensionOutput::Binary(vs) => {
-                        for v in vs {
-                            self.desugar_expr_records(v, defaults);
-                        }
-                    }
-                }
-                for q in qualifiers {
-                    match q {
-                        Qualifier::Generate { iterable, .. }
-                        | Qualifier::MapGenerate { iterable, .. }
-                        | Qualifier::BinaryGenerate { iterable, .. } => {
-                            self.desugar_expr_records(iterable, defaults);
-                        }
-                        Qualifier::Filter(cond) => self.desugar_expr_records(cond, defaults),
-                    }
-                }
-            }
-            Expr::Index { base, index } => {
-                self.desugar_expr_records(base, defaults);
-                self.desugar_expr_records(index, defaults);
-            }
-            Expr::Slice { base, start, end } => {
-                self.desugar_expr_records(base, defaults);
-                if let Some(s) = start {
-                    self.desugar_expr_records(s, defaults);
-                }
-                if let Some(e) = end {
-                    self.desugar_expr_records(e, defaults);
-                }
-            }
             Expr::Record { name, fields } => {
                 for (_, value) in fields.iter_mut() {
                     self.desugar_expr_records(value, defaults);
@@ -500,6 +390,7 @@ impl Parser<'_> {
                     }
                 }
             }
+            _ => ast_walk::children(expr, &mut |child| self.desugar_expr_records(child, defaults)),
         }
     }
 
@@ -539,6 +430,9 @@ impl Parser<'_> {
                     for handler in &mut actor.handlers {
                         self.rewrite_overloaded_stmts(&mut handler.body, &arities);
                     }
+                    for upgrade in &mut actor.upgrades {
+                        self.rewrite_overloaded_stmts(&mut upgrade.body, &arities);
+                    }
                 }
             }
         }
@@ -549,39 +443,7 @@ impl Parser<'_> {
         stmts: &mut [Statement],
         arities: &HashMap<String, Vec<usize>>,
     ) {
-        for stmt in stmts {
-            match stmt {
-                Statement::Let { value, .. } | Statement::Expr(value) => {
-                    self.rewrite_overloaded_expr(value, arities);
-                }
-                Statement::Return(Some(value)) => self.rewrite_overloaded_expr(value, arities),
-                Statement::Return(None) | Statement::Break | Statement::Continue => {}
-                Statement::Block(inner) => self.rewrite_overloaded_stmts(inner, arities),
-                Statement::If {
-                    condition,
-                    then_body,
-                    else_body,
-                } => {
-                    self.rewrite_overloaded_expr(condition, arities);
-                    self.rewrite_overloaded_stmts(then_body, arities);
-                    self.rewrite_overloaded_stmts(else_body, arities);
-                }
-                Statement::While { condition, body } => {
-                    self.rewrite_overloaded_expr(condition, arities);
-                    self.rewrite_overloaded_stmts(body, arities);
-                }
-                Statement::For { iterable, body, .. } => {
-                    self.rewrite_overloaded_expr(iterable, arities);
-                    self.rewrite_overloaded_stmts(body, arities);
-                }
-                Statement::Match { scrutinee, arms } => {
-                    self.rewrite_overloaded_expr(scrutinee, arities);
-                    for arm in arms {
-                        self.rewrite_overloaded_stmts(&mut arm.body, arities);
-                    }
-                }
-            }
-        }
+        ast_walk::block(stmts, &mut |expr| self.rewrite_overloaded_expr(expr, arities));
     }
 
     fn rewrite_overloaded_expr(
@@ -590,34 +452,6 @@ impl Parser<'_> {
         arities: &HashMap<String, Vec<usize>>,
     ) {
         match expr {
-            Expr::Integer(_)
-            | Expr::UnsignedInteger(_)
-            | Expr::WideInteger(_)
-            | Expr::Float(_)
-            | Expr::Boolean(_)
-            | Expr::String(_)
-            | Expr::Atom(_)
-            | Expr::Char(_)
-            | Expr::Variable(_) => {}
-            Expr::Case { scrutinee, arms } => {
-                self.rewrite_overloaded_expr(scrutinee, arities);
-                for arm in arms {
-                    self.rewrite_overloaded_stmts(&mut arm.body, arities);
-                }
-            }
-            Expr::Typed { expression, .. }
-            | Expr::Unary {
-                operand: expression,
-                ..
-            }
-            | Expr::Field {
-                base: expression, ..
-            }
-            | Expr::Group(expression) => self.rewrite_overloaded_expr(expression, arities),
-            Expr::Binary { left, right, .. } => {
-                self.rewrite_overloaded_expr(left, arities);
-                self.rewrite_overloaded_expr(right, arities);
-            }
             Expr::Call { callee, arguments } => {
                 for arg in arguments.iter_mut() {
                     self.rewrite_overloaded_expr(arg, arities);
@@ -640,59 +474,7 @@ impl Parser<'_> {
                     self.rewrite_overloaded_expr(callee, arities);
                 }
             }
-            Expr::Record { fields, .. } => {
-                for (_, v) in fields {
-                    self.rewrite_overloaded_expr(v, arities);
-                }
-            }
-            Expr::Array(items) | Expr::BinaryLiteral(items) => {
-                for item in items {
-                    self.rewrite_overloaded_expr(item, arities);
-                }
-            }
-            Expr::MapLiteral(entries) => {
-                for (k, v) in entries {
-                    self.rewrite_overloaded_expr(k, arities);
-                    self.rewrite_overloaded_expr(v, arities);
-                }
-            }
-            Expr::Comprehension { output, qualifiers } => {
-                match output {
-                    ComprehensionOutput::List(v) => self.rewrite_overloaded_expr(v, arities),
-                    ComprehensionOutput::Map { key, value } => {
-                        self.rewrite_overloaded_expr(key, arities);
-                        self.rewrite_overloaded_expr(value, arities);
-                    }
-                    ComprehensionOutput::Binary(vs) => {
-                        for v in vs {
-                            self.rewrite_overloaded_expr(v, arities);
-                        }
-                    }
-                }
-                for q in qualifiers {
-                    match q {
-                        Qualifier::Generate { iterable, .. }
-                        | Qualifier::MapGenerate { iterable, .. }
-                        | Qualifier::BinaryGenerate { iterable, .. } => {
-                            self.rewrite_overloaded_expr(iterable, arities);
-                        }
-                        Qualifier::Filter(c) => self.rewrite_overloaded_expr(c, arities),
-                    }
-                }
-            }
-            Expr::Index { base, index } => {
-                self.rewrite_overloaded_expr(base, arities);
-                self.rewrite_overloaded_expr(index, arities);
-            }
-            Expr::Slice { base, start, end } => {
-                self.rewrite_overloaded_expr(base, arities);
-                if let Some(s) = start {
-                    self.rewrite_overloaded_expr(s, arities);
-                }
-                if let Some(e) = end {
-                    self.rewrite_overloaded_expr(e, arities);
-                }
-            }
+            _ => ast_walk::children(expr, &mut |child| self.rewrite_overloaded_expr(child, arities)),
         }
     }
 

@@ -15,6 +15,7 @@ pub mod wide;
 mod exports;
 mod lc_sugar;
 mod lc_sugar_ext;
+mod ast_walk;
 type ClauseHeadPattern=(Pattern,Option<String>,Option<Type>);
 mod syntax_sugar;
 pub use ucellc_lexer::MAX_ATOM_BYTES;
