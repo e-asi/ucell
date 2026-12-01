@@ -166,8 +166,15 @@ pub(super) fn check_parts(items:&[Item],types:&[TypeDecl],traits:&[TraitDecl],im
 pub fn validate_program(program:&Program)->Result<(),Diagnostic>{
     check_parts(&program.items,&program.types,&program.traits,&program.impls,&program.aliases)
 }
+/// Account for large strings and identifier/type payloads in cloning passes.
+pub(super) fn block_usage(body:&[Statement])->Result<(usize,usize),Diagnostic>{
+    let mut b=Budget::new();b.body(body,1)?;b.drain()?;Ok((b.count,b.bytes))
+}
+pub(super) fn expr_usage(expr:&Expr)->Result<(usize,usize),Diagnostic>{
+    let mut b=Budget::new();b.push(Node::Expr(expr),1)?;b.drain()?;Ok((b.count,b.bytes))
+}
 pub(super) fn block_cost(body:&[Statement])->Result<usize,Diagnostic>{
-    let mut b=Budget::new();b.body(body,1)?;b.drain()?;Ok(b.count)
+    block_usage(body).map(|(nodes,_)|nodes)
 }
 
-pub(super) fn expr_cost(expr:&Expr)->Result<usize,Diagnostic>{let mut b=Budget::new();b.push(Node::Expr(expr),1)?;b.drain()?;Ok(b.count)}
+pub(super) fn expr_cost(expr:&Expr)->Result<usize,Diagnostic>{expr_usage(expr).map(|(nodes,_)|nodes)}
