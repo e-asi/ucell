@@ -9,16 +9,18 @@
 //! drop evicted/removed storage outside shard locks.
 
 use crate::snapshots::Error;
-use std::collections::{hash_map::RandomState, HashMap};
+use crate::AlignedShard;
+use std::collections::hash_map::{Entry, RandomState};
+use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
-type ShardMap = HashMap<Box<[u8]>, Vec<Arc<Box<[u8]>>>>;
+type ShardMap = HashMap<Box<[u8]>, Vec<Arc<[u8]>>>;
 
 /// Bounded sharded multi-value table supporting ETS `bag` and `duplicate_bag`.
 pub struct BagTable {
-    shards: Vec<RwLock<ShardMap>>,
+    shards: Vec<AlignedShard<ShardMap>>,
     shard_hash: RandomState,
     allow_duplicates: bool,
     entries: AtomicUsize,
@@ -31,7 +33,7 @@ impl BagTable {
     pub fn new(shards: usize, max_entries: usize, max_bytes: usize, allow_duplicates: bool) -> Self {
         assert!(shards > 0);
         Self {
-            shards: (0..shards).map(|_| RwLock::new(HashMap::new())).collect(),
+            shards: (0..shards).map(|_| AlignedShard(RwLock::new(HashMap::new()))).collect(),
             shard_hash: RandomState::new(),
             allow_duplicates,
             entries: AtomicUsize::new(0),
@@ -73,7 +75,7 @@ impl BagTable {
         let slots = self
             .shards
             .iter_mut()
-            .map(|s| s.get_mut().unwrap_or_else(|e| e.into_inner()).capacity())
+            .map(|s| s.0.get_mut().unwrap_or_else(|e| e.into_inner()).capacity())
             .sum();
         (slots, self.used_bytes.load(Ordering::Relaxed))
     }
@@ -122,47 +124,50 @@ impl BagTable {
     /// `(key, value)` pair already exists; otherwise `Ok(true)`.
     pub fn insert(&self, key: Box<[u8]>, value: Box<[u8]>) -> Result<bool, Error> {
         let shard = self.shard(&key);
-        let mut map = self.shards[shard]
+        let mut map = self.shards[shard].0
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        let key_exists = map.contains_key(&key);
-        if !self.allow_duplicates {
-            if let Some(bucket) = map.get(&key) {
-                if bucket.iter().any(|existing| existing.as_ref().as_ref() == value.as_ref()) {
+        match map.entry(key) {
+            Entry::Occupied(mut occ) => {
+                if !self.allow_duplicates
+                    && occ.get().iter().any(|existing| existing.as_ref() == value.as_ref())
+                {
                     drop(map);
-                    drop(key);
                     drop(value);
                     return Ok(false);
                 }
+                let add_bytes = value.len();
+                self.try_reserve_entry()?;
+                if let Err(err) = self.try_reserve_bytes(add_bytes) {
+                    self.entries.fetch_sub(1, Ordering::AcqRel);
+                    drop(map);
+                    drop(value);
+                    return Err(err);
+                }
+                occ.get_mut().push(Arc::from(value));
             }
-        }
-        let add_bytes = if key_exists {
-            value.len()
-        } else {
-            key.len().checked_add(value.len()).ok_or(Error::ByteLimit)?
-        };
-        self.try_reserve_entry()?;
-        if let Err(err) = self.try_reserve_bytes(add_bytes) {
-            self.entries.fetch_sub(1, Ordering::AcqRel);
-            drop(map);
-            drop(key);
-            drop(value);
-            return Err(err);
-        }
-        let val = Arc::new(value);
-        if let Some(bucket) = map.get_mut(&key) {
-            bucket.push(val);
-            drop(map);
-            drop(key);
-        } else {
-            map.insert(key, vec![val]);
+            Entry::Vacant(vac) => {
+                let add_bytes = vac
+                    .key()
+                    .len()
+                    .checked_add(value.len())
+                    .ok_or(Error::ByteLimit)?;
+                self.try_reserve_entry()?;
+                if let Err(err) = self.try_reserve_bytes(add_bytes) {
+                    self.entries.fetch_sub(1, Ordering::AcqRel);
+                    drop(map);
+                    drop(value);
+                    return Err(err);
+                }
+                vac.insert(vec![Arc::from(value)]);
+            }
         }
         Ok(true)
     }
 
     /// Return all values stored under `key` (bounded by `max_bytes` total payload).
-    pub fn lookup(&self, key: &[u8], max_bytes: usize) -> Result<Vec<Arc<Box<[u8]>>>, Error> {
-        let map = self.shards[self.shard(key)]
+    pub fn lookup(&self, key: &[u8], max_bytes: usize) -> Result<Vec<Arc<[u8]>>, Error> {
+        let map = self.shards[self.shard(key)].0
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let Some(bucket) = map.get(key) else {
@@ -178,15 +183,15 @@ impl BagTable {
     }
 
     pub fn contains(&self, key: &[u8], value: &[u8]) -> bool {
-        let map = self.shards[self.shard(key)]
+        let map = self.shards[self.shard(key)].0
             .read()
             .unwrap_or_else(|e| e.into_inner());
         map.get(key)
-            .is_some_and(|bucket| bucket.iter().any(|v| v.as_ref().as_ref() == value))
+            .is_some_and(|bucket| bucket.iter().any(|v| v.as_ref() == value))
     }
 
     pub fn count(&self, key: &[u8]) -> usize {
-        let map = self.shards[self.shard(key)]
+        let map = self.shards[self.shard(key)].0
             .read()
             .unwrap_or_else(|e| e.into_inner());
         map.get(key).map_or(0, Vec::len)
@@ -195,7 +200,7 @@ impl BagTable {
     /// Delete `key` and all of its associated values. Returns number of removed values.
     pub fn delete_key(&self, key: &[u8]) -> usize {
         let removed = {
-            let mut map = self.shards[self.shard(key)]
+            let mut map = self.shards[self.shard(key)].0
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             map.remove_entry(key)
@@ -216,16 +221,16 @@ impl BagTable {
     /// Returns number of removed occurrences.
     pub fn delete_object(&self, key: &[u8], value: &[u8]) -> usize {
         let mut removed_key: Option<Box<[u8]>> = None;
-        let mut removed_vals: Vec<Arc<Box<[u8]>>> = Vec::new();
+        let mut removed_vals: Vec<Arc<[u8]>> = Vec::new();
         {
-            let mut map = self.shards[self.shard(key)]
+            let mut map = self.shards[self.shard(key)].0
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             let mut empty = false;
             if let Some(bucket) = map.get_mut(key) {
                 let mut i = 0;
                 while i < bucket.len() {
-                    if bucket[i].as_ref().as_ref() == value {
+                    if bucket[i].as_ref() == value {
                         removed_vals.push(bucket.swap_remove(i));
                     } else {
                         i += 1;
@@ -255,7 +260,7 @@ impl BagTable {
         let mut total_removed = 0usize;
         for shard in &self.shards {
             let old = {
-                let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+                let mut map = shard.0.write().unwrap_or_else(|e| e.into_inner());
                 std::mem::take(&mut *map)
             };
             if old.is_empty() {

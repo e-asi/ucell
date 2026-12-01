@@ -17,15 +17,12 @@ pub struct Row {
     /// Compare revisions of successive observations of the same key.
     pub version: u64,
     /// Compact shared storage for the value bytes.
-    pub bytes: Arc<Box<[u8]>>,
+    pub bytes: Arc<[u8]>,
 }
 impl Row {
     /// Read the eight-byte big-endian representation used by table counters.
     pub fn counter(&self) -> Result<i64, Error> {
-        self.bytes
-            .as_ref()
-            .as_ref()
-            .try_into()
+        self.bytes.as_ref().try_into()
             .map(i64::from_be_bytes)
             .map_err(|_| Error::InvalidCounter)
     }
@@ -58,10 +55,13 @@ pub enum Error {
 }
 
 /// Bounds key and value bytes as well as entry count, across all shards.
+#[repr(align(64))]
+struct AlignedAtomicUsize(AtomicUsize);
+
 pub struct SnapshotTable {
     rows: ShardedTable<Box<[u8]>, Row>,
-    // Lock-free atomic byte quota eliminates cross-shard global mutex contention.
-    bytes: AtomicUsize,
+    // Cache-line-isolated atomic byte quota eliminates false sharing with `rows.size`.
+    bytes: AlignedAtomicUsize,
     max_bytes: usize,
     revisions: Vec<Revision>,
 }
@@ -77,7 +77,7 @@ impl SnapshotTable {
     pub fn new(shards: usize, entries: usize, max_bytes: usize) -> Self {
         Self {
             rows: ShardedTable::new(shards, entries),
-            bytes: AtomicUsize::new(0),
+            bytes: AlignedAtomicUsize(AtomicUsize::new(0)),
             max_bytes,
             revisions: (0..shards).map(|_| Revision(AtomicU64::new(0))).collect(),
         }
@@ -102,7 +102,7 @@ impl SnapshotTable {
             .shards
             .iter_mut()
             .map(|shard| {
-                shard
+                shard.0
                     .get_mut()
                     .unwrap_or_else(|e| e.into_inner())
                     .capacity()
@@ -110,13 +110,13 @@ impl SnapshotTable {
             .sum();
         (
             slots,
-            self.bytes.load(Ordering::Relaxed),
+            self.bytes.0.load(Ordering::Relaxed),
         )
     }
 
     /// Only the Arc is copied under the read lock. The caller can copy or decode later.
     pub fn get(&self, key: &[u8]) -> Option<Row> {
-        super::read(&self.rows.shards[self.rows.shard(key)])
+        super::read(&self.rows.shards[self.rows.shard(key)].0)
             .get(key)
             .cloned()
     }
@@ -132,49 +132,38 @@ impl SnapshotTable {
 
     /// Current logical key+value bytes admitted across all shards.
     pub fn used_bytes(&self) -> usize {
-        self.bytes.load(Ordering::Acquire)
+        self.bytes.0.load(Ordering::Acquire)
     }
 
+    #[inline]
     fn try_reserve_entry(&self) -> Result<(), Error> {
-        loop {
-            let cur = self.rows.size.load(Ordering::Acquire);
-            if cur >= self.rows.max_entries {
-                return Err(Error::Full);
-            }
-            if self
-                .rows
-                .size
-                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return Ok(());
-            }
+        let prev = self.rows.size.fetch_add(1, Ordering::AcqRel);
+        if prev >= self.rows.max_entries {
+            self.rows.size.fetch_sub(1, Ordering::AcqRel);
+            return Err(Error::Full);
         }
+        Ok(())
     }
 
+    #[inline]
     fn try_adjust_bytes(&self, old_bytes: usize, new_bytes: usize) -> Result<(), Error> {
         if new_bytes == old_bytes {
             return Ok(());
         }
         if new_bytes < old_bytes {
-            self.bytes.fetch_sub(old_bytes - new_bytes, Ordering::AcqRel);
+            self.bytes.0.fetch_sub(old_bytes - new_bytes, Ordering::AcqRel);
             return Ok(());
         }
         let delta = new_bytes - old_bytes;
-        loop {
-            let cur = self.bytes.load(Ordering::Acquire);
-            let next = cur
-                .checked_add(delta)
-                .filter(|n| *n <= self.max_bytes)
-                .ok_or(Error::ByteLimit)?;
-            if self
-                .bytes
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return Ok(());
-            }
+        if delta > self.max_bytes {
+            return Err(Error::ByteLimit);
         }
+        let prev = self.bytes.0.fetch_add(delta, Ordering::AcqRel);
+        if prev > self.max_bytes - delta {
+            self.bytes.0.fetch_sub(delta, Ordering::AcqRel);
+            return Err(Error::ByteLimit);
+        }
+        Ok(())
     }
 
     /// Return false on a condition mismatch. An admission error preserves the old row.
@@ -185,7 +174,7 @@ impl SnapshotTable {
         condition: Condition,
     ) -> Result<bool, Error> {
         let shard = self.rows.shard(&key);
-        let mut map = write(&self.rows.shards[shard]);
+        let mut map = write(&self.rows.shards[shard].0);
         let slot = map.entry(key);
         let old = match &slot {
             Entry::Occupied(e) => Some(e.get()),
@@ -218,7 +207,7 @@ impl SnapshotTable {
         }
         let row = Row {
             version,
-            bytes: Arc::new(bytes),
+            bytes: Arc::from(bytes),
         };
         let replaced = match slot {
             Entry::Occupied(mut e) => Some(e.insert(row)),
@@ -235,7 +224,7 @@ impl SnapshotTable {
     /// Delete a matching key. Supplying a revision also checks for intervening writes.
     pub fn remove(&self, key: &[u8], version: Option<u64>) -> bool {
         let removed = {
-            let mut map = write(&self.rows.shards[self.rows.shard(key)]);
+            let mut map = write(&self.rows.shards[self.rows.shard(key)].0);
             if version.is_some_and(|v| map.get(key).is_none_or(|r| r.version != v)) {
                 return false;
             }
@@ -244,7 +233,7 @@ impl SnapshotTable {
         let Some((owned_key, row)) = removed else {
             return false;
         };
-        self.bytes
+        self.bytes.0
             .fetch_sub(owned_key.len() + row.bytes.len(), Ordering::AcqRel);
         self.rows.size.fetch_sub(1, Ordering::AcqRel);
         drop(owned_key);
@@ -256,7 +245,7 @@ impl SnapshotTable {
         let mut total = 0usize;
         for shard in &self.rows.shards {
             let old = {
-                let mut map = write(shard);
+                let mut map = write(&shard.0);
                 std::mem::take(&mut *map)
             };
             if old.is_empty() {
@@ -264,7 +253,7 @@ impl SnapshotTable {
             }
             let count = old.len();
             let freed: usize = old.iter().map(|(k, r)| k.len() + r.bytes.len()).sum();
-            self.bytes.fetch_sub(freed, Ordering::AcqRel);
+            self.bytes.0.fetch_sub(freed, Ordering::AcqRel);
             self.rows.size.fetch_sub(count, Ordering::AcqRel);
             total += count;
             drop(old);
@@ -287,12 +276,10 @@ impl SnapshotTable {
         let mut out = Vec::new();
         let mut remaining = max_bytes;
         while shard_idx < self.rows.shards.len() && out.len() < limit {
-            let map = super::read(&self.rows.shards[shard_idx]);
-            let mut entries: Vec<(&Box<[u8]>, &Row)> = map.iter().collect();
-            entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
-            let total_in_shard = entries.len();
+            let map = super::read(&self.rows.shards[shard_idx].0);
+            let total_in_shard = map.len();
             let mut consumed = 0usize;
-            for (k, v) in entries.into_iter().skip(skip) {
+            for (k, v) in map.iter().skip(skip) {
                 if out.len() >= limit {
                     break;
                 }
@@ -325,14 +312,14 @@ impl SnapshotTable {
     /// Add to an existing eight-byte big-endian i64 and return the new value.
     pub fn update_counter(&self, key: &[u8], delta: i64) -> Result<i64, Error> {
         let shard = self.rows.shard(key);
-        let mut map = write(&self.rows.shards[shard]);
+        let mut map = write(&self.rows.shards[shard].0);
         let row = map.get_mut(key).ok_or(Error::InvalidCounter)?;
         let next = row.counter()?.checked_add(delta).ok_or(Error::Overflow)?;
         row.version = self.next_version(shard)?;
         self.revisions[shard]
             .0
             .store(row.version, Ordering::Relaxed);
-        Arc::make_mut(&mut row.bytes).copy_from_slice(&next.to_be_bytes());
+        if let Some(buf) = Arc::get_mut(&mut row.bytes) { buf.copy_from_slice(&next.to_be_bytes()); } else { row.bytes = Arc::from(next.to_be_bytes().as_slice()); }
         Ok(next)
     }
 }
@@ -359,7 +346,7 @@ mod tests {
         assert!(table
             .put(b(b"a"), b(b""), Condition::Version(saved.version))
             .unwrap());
-        assert_eq!(saved.bytes.as_ref().as_ref(), b"12");
+        assert_eq!(saved.bytes.as_ref(), b"12");
         assert!(!table.remove(b"a", Some(saved.version)));
         assert!(table.remove(b"a", None));
         assert!(table.put(b(b"a"), b(b"34"), Condition::Absent).unwrap());
@@ -386,7 +373,7 @@ mod tests {
             }
         });
         let row = table.get(b"c").unwrap();
-        assert_eq!(row.bytes.as_ref().as_ref(), &8000i64.to_be_bytes());
+        assert_eq!(row.bytes.as_ref(), &8000i64.to_be_bytes());
         assert_eq!(table.update_counter(b"c", i64::MAX), Err(Error::Overflow));
         assert_eq!(table.get(b"c").unwrap().version, row.version);
     }

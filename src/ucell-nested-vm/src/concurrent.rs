@@ -70,7 +70,7 @@ impl TableEntry {
 }
 
 enum Resource {
-    Table(TableEntry),
+    Table(Box<TableEntry>),
     Atomic(atomic::Atomic),
     Mutex(Arc<mutex::ActorMutex>),
 }
@@ -246,7 +246,7 @@ impl Registry {
         }
         drop(state);
         match resource {
-            Resource::Table(entry) => self.dispose_tables(reclaim::Tables::One(entry.table)),
+            Resource::Table(entry) => self.dispose_tables(reclaim::Tables::One(Box::new(entry.table))),
             resource => {
                 resource.close();
                 drop(resource);
@@ -351,7 +351,7 @@ impl Registry {
     ) -> Result<Action, String> {
         if op == "new" || op.starts_with("new_") {
             let resource = match module {
-                m if is_table_module(m) => Resource::Table(TableEntry::new(table::create(m, args)?)),
+                m if is_table_module(m) => Resource::Table(Box::new(TableEntry::new(table::create(m, args)?))),
                 "atomic" => Resource::Atomic(atomic::create(op, args)?),
                 "mutex" if args.is_empty() => Resource::Mutex(Arc::default()),
                 _ => return Err("invalid shared resource constructor".into()),
@@ -551,9 +551,9 @@ mod reclaim_tests {
             id
         };
         let new_table = |owner| {
-            let Value::U64(id) = pool.insert(owner, Resource::Table(TableEntry::new(
+            let Value::U64(id) = pool.insert(owner, Resource::Table(Box::new(TableEntry::new(
                 ManagedTable::Set(SnapshotTable::new(1, 2, 8)),
-            ))).unwrap() else { panic!("table handle") };
+            )))).unwrap() else { panic!("table handle") };
             id
         };
         let a = new_cell(1);
@@ -617,7 +617,7 @@ mod reclaim_tests {
             assert!(table.remove(&i.to_be_bytes(), None));
         }
         let Value::U64(id) = pool
-            .insert(23, Resource::Table(TableEntry::new(ManagedTable::Set(table))))
+            .insert(23, Resource::Table(Box::new(TableEntry::new(ManagedTable::Set(table)))))
             .unwrap()
         else {
             panic!("table handle")
@@ -636,7 +636,7 @@ mod reclaim_tests {
         assert!(pool
             .insert(
                 23,
-                Resource::Table(TableEntry::new(ManagedTable::Set(SnapshotTable::new(1, 1, 1))))
+                Resource::Table(Box::new(TableEntry::new(ManagedTable::Set(SnapshotTable::new(1, 1, 1)))))
             )
             .is_err());
         std::thread::scope(|threads| {

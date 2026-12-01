@@ -113,7 +113,7 @@ impl OrderedSetTable {
         }
         let row = Row {
             version,
-            bytes: Arc::new(bytes),
+            bytes: Arc::from(bytes),
         };
         let replaced = match slot {
             Entry::Occupied(mut e) => Some(e.insert(row)),
@@ -152,7 +152,7 @@ impl OrderedSetTable {
         let version = self.next_version()?;
         row.version = version;
         self.revision.store(version, Ordering::Relaxed);
-        Arc::make_mut(&mut row.bytes).copy_from_slice(&next.to_be_bytes());
+        if let Some(buf) = Arc::get_mut(&mut row.bytes) { buf.copy_from_slice(&next.to_be_bytes()); } else { row.bytes = Arc::from(next.to_be_bytes().as_slice()); }
         Ok(next)
     }
 

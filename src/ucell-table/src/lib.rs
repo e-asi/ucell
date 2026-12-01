@@ -84,8 +84,11 @@ impl Drop for CapacityReservation<'_>{
   }
  }
 }
+#[repr(align(64))]
+pub(crate) struct AlignedShard<T>(pub(crate) RwLock<T>);
+
 pub struct ShardedTable<K,V>{
- shards:Vec<RwLock<HashMap<K,V>>>,
+ shards:Vec<AlignedShard<HashMap<K,V>>>,
  // Per-table randomized sharding prevents user-chosen keys from
  // consistently concentrating in one worker shard.
  shard_hash:RandomState,
@@ -94,7 +97,7 @@ pub struct ShardedTable<K,V>{
 impl<K:Hash+Eq,V> ShardedTable<K,V>{
  pub fn new(shards:usize,max_entries:usize)->Self{
   assert!(shards>0);
-  Self{shards:(0..shards).map(|_|RwLock::new(HashMap::new())).collect(),
+  Self{shards:(0..shards).map(|_|AlignedShard(RwLock::new(HashMap::new()))).collect(),
    shard_hash:RandomState::new(),
    size:AtomicUsize::new(0),max_entries}
  }
@@ -106,7 +109,7 @@ impl<K:Hash+Eq,V> ShardedTable<K,V>{
  pub fn is_empty(&self)->bool{self.len()==0}
  pub fn insert(&self,key:K,value:V)->Result<Option<V>,TableError<V>>{
   assert_not_reentrant(self as *const Self as usize);
-  let mut map=write(&self.shards[self.shard(&key)]);
+  let mut map=write(&self.shards[self.shard(&key)].0);
   if let Some(existing)=map.get_mut(&key){
    // HashMap::insert on an existing key discards the NEW key while
    // the shard write lock is held. Native key Drop may reenter table.
@@ -139,7 +142,7 @@ impl<K:Hash+Eq,V> ShardedTable<K,V>{
  }
  pub fn remove(&self,key:&K)->Option<V>{
   assert_not_reentrant(self as *const Self as usize);
-  let mut map=write(&self.shards[self.shard(key)]);
+  let mut map=write(&self.shards[self.shard(key)].0);
   // Remove the owned key WITHOUT destructing it under the shard lock.
   let entry=map.remove_entry(key);
   if entry.is_some(){self.size.fetch_sub(1,Ordering::AcqRel);}
@@ -161,7 +164,7 @@ impl<K:Hash+Eq,V> ShardedTable<K,V>{
   let mut removed=0usize;
   for shard in &self.shards{
    let old={
-    let mut map=write(shard);
+    let mut map=write(&shard.0);
     let old=std::mem::take(&mut *map);
     self.size.fetch_sub(old.len(),Ordering::AcqRel);
     old
@@ -178,21 +181,21 @@ impl<K:Hash+Eq,V> ShardedTable<K,V>{
  }
  pub fn with<R>(&self,key:&K,f:impl FnOnce(Option<&V>)->R)->R{
   let _guard=ReentrancyGuard::enter(self as *const Self as usize);
-  let map=read(&self.shards[self.shard(key)]);
+  let map=read(&self.shards[self.shard(key)].0);
   f(map.get(key))
  }
  /// Returns an owned copy without keeping a shard lock during
  /// user processing. Prefer this to re-entering the table from with().
  pub fn get_cloned(&self,key:&K)->Option<V> where V:Clone{
   assert_not_reentrant(self as *const Self as usize);
-  let map=read(&self.shards[self.shard(key)]);
+  let map=read(&self.shards[self.shard(key)].0);
   map.get(key).cloned()
  }
  /// Callback executes under a shard WRITE lock. Never re-enter this
  /// table from inside the callback or block on another Actor.
  pub fn update<R>(&self,key:&K,f:impl FnOnce(Option<&mut V>)->R)->R{
   let _guard=ReentrancyGuard::enter(self as *const Self as usize);
-  let mut map=write(&self.shards[self.shard(key)]);
+  let mut map=write(&self.shards[self.shard(key)].0);
   f(map.get_mut(key))
  }
 }
@@ -216,7 +219,7 @@ mod tests{
  impl Drop for LockProbeKey{
   fn drop(&mut self){
    if let Some(table)=self.table.as_ref().and_then(|owner|owner.upgrade()){
-    assert!(table.shards[0].try_read().is_ok(),
+    assert!(table.shards[0].0.try_read().is_ok(),
      "owned key Drop executed while shard write lock is held");
     self.dropped.fetch_add(1,Ordering::SeqCst);
    }

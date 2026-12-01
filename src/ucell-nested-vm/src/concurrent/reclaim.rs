@@ -53,14 +53,14 @@ pub(super) fn prepare_for(table: &ManagedTable) -> bool {
 }
 
 pub(super) enum Tables {
-    One(ManagedTable),
+    One(Box<ManagedTable>),
     Batch(Vec<ManagedTable>),
 }
 
 impl Tables {
     pub(super) fn offload(&mut self) -> bool {
         let tables = match self {
-            Self::One(table) => std::slice::from_mut(table),
+            Self::One(table) => std::slice::from_mut(table.as_mut()),
             Self::Batch(tables) => tables.as_mut_slice(),
         };
         if tables.len() > INLINE_TABLES {

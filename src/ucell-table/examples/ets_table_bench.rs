@@ -69,35 +69,45 @@ fn bench_set_single() {
 }
 
 fn bench_set_concurrent() {
-    let threads = 4usize;
-    let per_thread = 50_000usize;
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(4));
+    let per_thread = 100_000usize;
     let total = threads * per_thread;
     let t = Arc::new(SnapshotTable::new(32, total, 64 * 1024 * 1024));
+    let all_keys: Vec<Vec<Box<[u8]>>> = (0..threads)
+        .map(|tid| {
+            (0..per_thread)
+                .map(|i| format!("t{tid}:{i:07}").into_bytes().into_boxed_slice())
+                .collect()
+        })
+        .collect();
+    let val: Box<[u8]> = b"concurrent-value-1234567".to_vec().into_boxed_slice();
 
     let t0 = Instant::now();
     thread::scope(|s| {
-        for tid in 0..threads {
+        for keys in &all_keys {
             let t = Arc::clone(&t);
+            let val = val.clone();
             s.spawn(move || {
-                let val: Box<[u8]> = b"concurrent-value-1234567".to_vec().into_boxed_slice();
-                for i in 0..per_thread {
-                    let key = format!("t{tid}:{i:07}").into_bytes().into_boxed_slice();
-                    t.put(key, val.clone(), Condition::Any).unwrap();
+                for key in keys {
+                    t.put(key.clone(), val.clone(), Condition::Any).unwrap();
                 }
             });
         }
     });
-    report("set::put (4T concurrent, atomic quota)", total, t0.elapsed().as_nanos());
+    report(
+        &format!("set::put ({threads}T concurrent, atomic quota)"),
+        total,
+        t0.elapsed().as_nanos(),
+    );
 
     let t0 = Instant::now();
     thread::scope(|s| {
-        for tid in 0..threads {
+        for keys in &all_keys {
             let t = Arc::clone(&t);
             s.spawn(move || {
                 let mut hits = 0usize;
-                for i in 0..per_thread {
-                    let key = format!("t{tid}:{i:07}");
-                    if t.get(key.as_bytes()).is_some() {
+                for key in keys {
+                    if t.get(key).is_some() {
                         hits += 1;
                     }
                 }
@@ -105,7 +115,7 @@ fn bench_set_concurrent() {
             });
         }
     });
-    report("set::get (4T concurrent)", total, t0.elapsed().as_nanos());
+    report(&format!("set::get ({threads}T concurrent)"), total, t0.elapsed().as_nanos());
 }
 
 fn bench_ordered_set() {
@@ -145,21 +155,24 @@ fn bench_ordered_set() {
 
 fn bench_bags() {
     let n = 50_000usize;
+    let bag_keys: Vec<Box<[u8]>> = (0..1000)
+        .map(|i| format!("k:{i:04}").into_bytes().into_boxed_slice())
+        .collect();
+    let bag_vals: Vec<Box<[u8]>> = (0..n)
+        .map(|i| format!("v:{i:06}").into_bytes().into_boxed_slice())
+        .collect();
+
     let bag = BagTable::new_bag(32, n, 32 * 1024 * 1024);
     let t0 = Instant::now();
     for i in 0..n {
-        let k = format!("k:{}", i % 1000).into_bytes().into_boxed_slice();
-        let v = format!("v:{i:06}").into_bytes().into_boxed_slice();
-        assert!(bag.insert(k, v).unwrap());
+        assert!(bag.insert(bag_keys[i % 1000].clone(), bag_vals[i].clone()).unwrap());
     }
     report("bag::insert (50 vals/key, dedup)", n, t0.elapsed().as_nanos());
 
     let dup = BagTable::new_duplicate_bag(32, n, 32 * 1024 * 1024);
     let t0 = Instant::now();
     for i in 0..n {
-        let k = format!("k:{}", i % 1000).into_bytes().into_boxed_slice();
-        let v = format!("v:{}", i % 10).into_bytes().into_boxed_slice();
-        assert!(dup.insert(k, v).unwrap());
+        assert!(dup.insert(bag_keys[i % 1000].clone(), bag_vals[i % 10].clone()).unwrap());
     }
     report("duplicate_bag::insert (50 vals/key)", n, t0.elapsed().as_nanos());
 
@@ -167,8 +180,7 @@ fn bench_bags() {
     let t0 = Instant::now();
     let mut total = 0usize;
     for i in 0..lookups {
-        let k = format!("k:{}", i % 1000);
-        total += bag.lookup(k.as_bytes(), 512 * 1024).unwrap().len();
+        total += bag.lookup(&bag_keys[i % 1000], 512 * 1024).unwrap().len();
     }
     assert_eq!(total, lookups * 50);
     report("bag::lookup (50 vals/key)", lookups, t0.elapsed().as_nanos());
