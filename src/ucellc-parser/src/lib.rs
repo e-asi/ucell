@@ -16,6 +16,7 @@ mod exports;
 mod lc_sugar;
 mod lc_sugar_ext;
 mod ast_walk;
+pub mod call_lowering;
 pub mod ast_budget;
 struct ClauseHeadPattern{
  patterns:Vec<list_patterns::CasePattern>,
@@ -47,7 +48,7 @@ pub mod list_patterns;
 mod receive_selectors;
 #[cfg(test)] mod trait_tests;
 pub fn is_defer_marker_name(name:&str)->bool{name==lc_sugar_ext::DEFER_MARKER}
-pub fn is_default_helper_name(name:&str)->bool{name.starts_with(lc_sugar_ext::DEFAULT_HELPER_PREFIX)}
+pub fn is_default_helper_name(name:&str)->bool{call_lowering::is_default_helper(name)}
 pub const DEFAULT_ARITY_MARKER:&str="__ucell_default_arity_";
 pub fn default_arity_name(name:&str,arity:usize)->String{format!("{name}{DEFAULT_ARITY_MARKER}{arity}")}
 pub fn is_anonymous_name(name:&str)->bool{name.starts_with("__ucell_lambda_")}
@@ -2093,13 +2094,14 @@ if !self.eat(","){break;}}
   }
   if !self.diagnostics.is_empty(){return Err(std::mem::take(&mut self.diagnostics));}
   ast_budget::check_parts(&items,&types,&traits,&impls,&self.aliases).map_err(|e|vec![e])?;
+  self.mangle_arity_declarations(&mut items);
   self.materialize_function_defaults(&mut items)?;
   ast_budget::check_parts(&items,&types,&traits,&impls,&self.aliases).map_err(|e|vec![e])?;
   self.desugar_struct_records(&mut items,&mut traits,&mut impls);
   if !self.diagnostics.is_empty(){return Err(std::mem::take(&mut self.diagnostics));}
   ast_budget::check_parts(&items,&types,&traits,&impls,&self.aliases).map_err(|e|vec![e])?;
-  self.resolve_named_and_default_calls(&mut items,&mut traits,&mut impls)?;
-  self.resolve_arity_overloads(&mut items,&mut traits,&mut impls);
+  // Calls retain their source argument order until lexical/module resolution.
+  // Finalization happens after module linking, alongside alias resolution.
   ast_budget::check_parts(&items,&types,&traits,&impls,&self.aliases).map_err(|e|vec![e])?;
   if self.diagnostics.is_empty(){Ok(Program{traits,impls,module,imports,types,items,aliases:std::mem::take(&mut self.aliases),spans:std::mem::take(&mut self.function_spans)})}
   else{Err(std::mem::take(&mut self.diagnostics))}
@@ -2161,7 +2163,7 @@ pub fn parse_shell_source(
   std::borrow::Cow::Borrowed(_)=>tokens,
   std::borrow::Cow::Owned(selected)=>selected,
  };
- if let Some(token)=tokens.iter().find(|t|matches!(&t.kind,Kind::Ident(n)if is_anonymous_name(n)||is_inferred_lambda_type(n)||n.starts_with("__ucell_heap_")||n.starts_with("__ucell_trait_impl_")||n.starts_with(lc_sugar_ext::DEFAULT_HELPER_PREFIX)||n.contains(DEFAULT_ARITY_MARKER)||n.contains("__ucell_arity_")||n==lc_sugar_ext::NAMED_ARG_MARKER||n==lc_sugar_ext::DEFER_MARKER)){return Err(vec![Diagnostic{span:token.span.clone(),message:"anonymous compiler identifiers are reserved".into()}]);}
+ if let Some(token)=tokens.iter().find(|t|matches!(&t.kind,Kind::Ident(n)if is_anonymous_name(n)||is_inferred_lambda_type(n)||n.starts_with("__ucell_heap_")||n.starts_with("__ucell_trait_impl_")||call_lowering::is_default_helper(n)||n.contains(call_lowering::NAMED_ORDER_MARKER)||n.contains(DEFAULT_ARITY_MARKER)||n.contains("__ucell_arity_")||n==lc_sugar_ext::NAMED_ARG_MARKER||n==lc_sugar_ext::DEFER_MARKER)){return Err(vec![Diagnostic{span:token.span.clone(),message:"anonymous compiler identifiers are reserved".into()}]);}
  if let Some(token)=tokens.iter().find(|t|matches!(&t.kind,Kind::Ident(n)if n.starts_with(RECEIVE_BINDING_PREFIX)||n.starts_with(receive_selectors::PREFIX))){
   return Err(vec![Diagnostic{span:token.span.clone(),message:"receive compiler identifiers are reserved".into()}]);
  }

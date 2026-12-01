@@ -7,9 +7,7 @@ use std::collections::HashMap;
 
 pub(super) const NAMED_ARG_MARKER: &str = "__ucell_named_arg__";
 pub(super) const DEFER_MARKER: &str = "__ucell_defer__";
-pub(super) const DEFAULT_HELPER_PREFIX:&str="__ucell_param_default_";
-type NamedParam=(String,Option<Expr>,Option<Type>);
-type NamedSignatures=HashMap<String,Vec<Vec<NamedParam>>>;
+
 
 impl Parser<'_> {
     pub(super) fn next_sugar_id(&mut self) -> usize {
@@ -648,363 +646,32 @@ impl Parser<'_> {
         }
     }
 
-    /// Materialize defaults in the declaring module. A nonliteral default cannot
-    /// capture a caller's locals; it executes in a zero-argument typed helper.
-    /// Generic defaults retain the current specialization path.
+    /// A declaration-owned, typed helper is the only source of a default.
+    /// Generic helpers retain type variables inferable from the result,
+    /// with dependencies required by their bounds.
     pub(super) fn materialize_function_defaults(&mut self,items:&mut Vec<Item>)->Result<(),Vec<Diagnostic>>{
         if self.fn_defaults.is_empty(){return Ok(());}
         let mut helpers=Vec::new();
-        let mut names:HashSet<String>=items.iter().filter_map(|i|match i{
-            Item::Function(f)=>Some(f.name.clone()),_=>None,
-        }).collect();
+        let mut defaults=std::mem::take(&mut self.fn_defaults);
         for item in items.iter(){
             let Item::Function(f)=item else{continue;};
-            if !f.type_params.is_empty(){continue;}
-            let Some(defaults)=self.fn_defaults.get_mut(&(f.name.clone(),f.params.len()))else{continue;};
-            for (index,slot) in defaults.iter_mut().enumerate(){
-                let Some(value)=slot.as_ref()else{continue;};
-                let name=format!("{DEFAULT_HELPER_PREFIX}{}_{}_{}",f.name,f.params.len(),index);
-                if !names.insert(name.clone()){
-                    return Err(vec![Diagnostic{span:0..0,message:"compiler default helper name collision".into()}]);
-                }
-                let inline=matches!(value,Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::WideInteger(_)|Expr::Float(_)|Expr::Boolean(_)|Expr::Char(_)|Expr::Atom(_)|Expr::String(_));
+            let Some(values)=defaults.remove(&(call_lowering::base_name(&f.name).to_owned(),f.params.len()))else{continue;};
+            for (index,value) in values.into_iter().enumerate(){
+                let Some(value)=value else{continue;};
+                let ty=f.params[index].ty.clone();
+                let (type_params,type_bounds,where_clause)=call_lowering::default_generics(f,&ty);
                 helpers.push(Item::Function(Function{
-                    name:name.clone(),type_params:Vec::new(),type_bounds:Vec::new(),where_clause:Vec::new(),
-                    is_async:false,public:false,message_id:None,params:Vec::new(),output:Some(f.params[index].ty.clone()),
-                    body:vec![Statement::Return(Some(value.clone()))],
+                    name:call_lowering::default_helper_name(&f.name,index),
+                    type_params,type_bounds,where_clause,is_async:false,public:false,
+                    message_id:None,params:Vec::new(),output:Some(ty),
+                    body:vec![Statement::Return(Some(value))],
                 }));
-                if !inline{
-                    *slot=Some(Expr::Call{callee:Box::new(Expr::Variable(name)),arguments:Vec::new()});
-                }
             }
         }
         items.extend(helpers);
-        self.materialize_default_adapters(items);
         Ok(())
     }
 
-    fn materialize_default_adapters(&self,items:&mut Vec<Item>){
-        fn contains_type(ty:&Type,name:&str)->bool{
-            ty.name==name||ty.name.starts_with(&format!("{name}::"))
-                ||ty.arguments.iter().any(|t|contains_type(t,name))
-        }
-        let exact:HashSet<(&str,usize)>=items.iter().filter_map(|item|match item{
-            Item::Function(f)=>Some((f.name.as_str(),f.params.len())),_=>None,
-        }).collect();
-        let mut candidates:HashMap<(String,usize),Vec<&Function>>=HashMap::new();
-        for item in items.iter(){
-            let Item::Function(f)=item else{continue;};
-            if f.name=="main"{continue;}
-            let Some(defaults)=self.fn_defaults.get(&(f.name.clone(),f.params.len()))else{continue;};
-            let Some(first)=defaults.iter().position(Option::is_some)else{continue;};
-            for arity in first..f.params.len(){
-                if exact.contains(&(f.name.as_str(),arity)){continue;}
-                if !f.type_params.iter().all(|name|f.params[..arity].iter().any(|p|contains_type(&p.ty,name))
-                    ||f.output.as_ref().is_some_and(|ty|contains_type(ty,name))){continue;}
-                candidates.entry((f.name.clone(),arity)).or_default().push(f);
-            }
-        }
-        let mut keys:Vec<_>=candidates.keys().cloned().collect();
-        keys.sort();
-        let mut adapters=Vec::new();
-        for (name,arity) in keys{
-            let owners=&candidates[&(name.clone(),arity)];
-            if owners.len()!=1{continue;}
-            let f=owners[0];
-            let defaults=&self.fn_defaults[&(name.clone(),f.params.len())];
-            let params=f.params[..arity].to_vec();
-            let mut args:Vec<_>=params.iter().map(|p|Expr::Variable(p.name.clone())).collect();
-            let mut body=Vec::new();
-            for (index,slot) in defaults.iter().enumerate().skip(arity){
-                let value=slot.as_ref().expect("trailing default").clone();
-                let p=&f.params[index];
-                body.push(Statement::Let{name:p.name.clone(),ty:Some(p.ty.clone()),value});
-                args.push(Expr::Variable(p.name.clone()));
-            }
-            let call=Expr::Call{callee:Box::new(Expr::Variable(name.clone())),arguments:args};
-            if f.output.is_some(){body.push(Statement::Return(Some(call)));}
-            else{body.push(Statement::Expr(call));}
-            adapters.push(Item::Function(Function{
-                name:default_arity_name(&name,arity),
-                type_params:f.type_params.clone(),type_bounds:f.type_bounds.clone(),where_clause:f.where_clause.clone(),
-                is_async:f.is_async,public:f.public,message_id:None,params,output:f.output.clone(),body,
-            }));
-        }
-        items.extend(adapters);
-    }
-
-    /// LC-08: Resolve named arguments and default parameter values across all
-    /// calls in `items`. Runs before `resolve_arity_overloads`.
-    pub(super) fn resolve_named_and_default_calls(
-        &mut self,
-        items: &mut [Item],
-        traits:&mut [TraitDecl],
-        impls:&mut [ImplDecl],
-    ) -> Result<(), Vec<Diagnostic>> {
-        let mut sigs=NamedSignatures::new();
-        for item in items.iter(){
-            if let Item::Function(f)=item{
-                let defaults=self.fn_defaults.get(&(f.name.clone(),f.params.len()));
-                let params=f.params.iter().enumerate().map(|(i,p)|{
-                    let def=defaults.and_then(|d|d.get(i).cloned().flatten());
-                    (p.name.clone(),def,f.type_params.is_empty().then(||p.ty.clone()))
-                }).collect();
-                sigs.entry(f.name.clone()).or_default().push(params);
-            }
-        }
-
-        let mut errors = Vec::new();
-        for item in items.iter_mut() {
-            match item {
-                Item::Function(f) => {
-                    self.rewrite_named_block(&mut f.body, &sigs, &mut errors);
-                }
-                Item::Actor(actor)=>{
-                    for field in &mut actor.state{self.rewrite_named_expr(&mut field.initial,&sigs,&mut errors);}
-                    for h in &mut actor.handlers{self.rewrite_named_block(&mut h.body,&sigs,&mut errors);}
-                    for u in &mut actor.upgrades{self.rewrite_named_block(&mut u.body,&sigs,&mut errors);}
-                }
-            }
-        }
-        for t in traits{for m in &mut t.methods{self.rewrite_named_block(&mut m.function.body,&sigs,&mut errors);}}
-        for i in impls{for m in &mut i.methods{self.rewrite_named_block(&mut m.body,&sigs,&mut errors);}}
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
-        }
-    }
-
-    fn unpack_named_arg(expr:&Expr)->Option<(&str,&Expr,Range<usize>,bool)>{
-        if let Expr::Call{callee,arguments}=expr{
-            if matches!(callee.as_ref(),Expr::Variable(n) if n==NAMED_ARG_MARKER){
-                if let [Expr::String(name),val,Expr::UnsignedInteger(start),Expr::UnsignedInteger(end),Expr::Boolean(explicit)]=arguments.as_slice(){
-                    return Some((name.as_str(),val,*start as usize..*end as usize,*explicit));
-                }
-            }
-        }
-        None
-    }
-
-    fn named_call_fits(params:&[NamedParam],arguments:&[Expr])->bool{
-        let mut used=vec![false;params.len()];
-        let mut position=0usize;
-        let mut named=false;
-        for arg in arguments{
-            let index=if let Some((key,_,_,_))=Self::unpack_named_arg(arg){
-                named=true;
-                let Some(index)=params.iter().position(|(name,_,_)|name==key)else{return false;};
-                index
-            }else{
-                if named{return false;}
-                let index=position;position+=1;index
-            };
-            if index>=used.len()||used[index]{return false;}
-            used[index]=true;
-        }
-        used.iter().zip(params).all(|(provided,(_,default,_))|*provided||default.is_some())
-    }
-
-    fn rewrite_named_block(
-        &mut self,
-        stmts: &mut [Statement],
-        sigs: &NamedSignatures,
-        errors: &mut Vec<Diagnostic>,
-    ) {
-        ast_walk::block(stmts, &mut |expr| self.rewrite_named_expr(expr, sigs, errors));
-    }
-
-    fn rewrite_named_expr(
-        &mut self,
-        expr: &mut Expr,
-        sigs: &NamedSignatures,
-        errors: &mut Vec<Diagnostic>,
-    ) {
-        match expr {
-            Expr::Call { callee, arguments } => {
-                self.rewrite_named_expr(callee, sigs, errors);
-                for arg in arguments.iter_mut() {
-                    if let Expr::Call {
-                        callee: inner_c,
-                        arguments: inner_a,
-                    } = arg
-                    {
-                        if matches!(inner_c.as_ref(), Expr::Variable(n) if n == NAMED_ARG_MARKER) {
-                            if let Some(val) = inner_a.get_mut(1) {
-                                self.rewrite_named_expr(val, sigs, errors);
-                            }
-                            continue;
-                        }
-                    }
-                    self.rewrite_named_expr(arg, sigs, errors);
-                }
-
-                let named_span=arguments.iter().find_map(|a|Self::unpack_named_arg(a).map(|(_,_,span,_)|span));
-                let has_named=named_span.is_some();
-                let call_span=named_span.unwrap_or(0..0);
-                let Some(fname)=(match callee.as_ref(){Expr::Variable(n)=>Some(n.clone()),_=>None})else{
-                    if has_named{errors.push(Diagnostic{span:call_span,message:"named arguments require a direct function call".into()});}
-                    return;
-                };
-                let Some(overloads)=sigs.get(&fname)else{
-                    // Preserve the existing module:CONST interpretation only for legacy colon syntax.
-                    for arg in arguments.iter_mut(){
-                        if let Some((k,value,span,explicit))=Self::unpack_named_arg(arg){
-                            if !explicit{
-                                if let Expr::Variable(m)=value{*arg=Expr::Variable(format!("{k}:{m}"));continue;}
-                            }
-                            errors.push(Diagnostic{span,message:format!("named arguments require a known local function: {fname}")});
-                            return;
-                        }
-                    }
-                    return;
-                };
-                if !has_named&&overloads.iter().any(|p|p.len()==arguments.len()){return;}
-                if !has_named&&overloads.iter().any(|p|p.iter().any(|(_,_,ty)|ty.is_none())){
-                    let adapter=default_arity_name(&fname,arguments.len());
-                    if sigs.contains_key(&adapter){**callee=Expr::Variable(adapter);return;}
-                }
-                // Existing colon spelling can be a qualified constant; explicit => never falls back.
-                if has_named
-                    && overloads.iter().any(|p|p.len()==arguments.len())
-                    && arguments.iter().all(|a|match Self::unpack_named_arg(a){
-                        Some((k,Expr::Variable(_),_,false))=>!overloads.iter().any(|p|p.iter().any(|(pn,_,_)|pn==k)),
-                        Some(_)=>false,None=>true,
-                    })
-                {
-                    for arg in arguments.iter_mut(){
-                        if let Some((k,Expr::Variable(m),_,false))=Self::unpack_named_arg(arg){
-                            *arg=Expr::Variable(format!("{k}:{m}"));
-                        }
-                    }
-                    return;
-                }
-                let params=if overloads.len()==1{
-                    &overloads[0]
-                }else{
-                    let fits=overloads.iter().filter(|p|Self::named_call_fits(p,arguments)).collect::<Vec<_>>();
-                    if let Some(exact)=fits.iter().find(|p|p.len()==arguments.len()){
-                        *exact
-                    }else if fits.len()==1{
-                        fits[0]
-                    }else{
-                        errors.push(Diagnostic{span:call_span.clone(),message:format!("no unique overload of '{fname}' matches the supplied arguments")});
-                        return;
-                    }
-                };
-                let has_defaults=params.iter().any(|(_,d,_)|d.is_some());
-                if !has_named&&!has_defaults{return;}
-
-                let n = params.len();
-                let mut slots: Vec<Option<Expr>> = vec![None; n];
-                let mut seen_named = false;
-                let mut pos_idx = 0usize;
-                let mut eval_bindings: Vec<Statement> = Vec::new();
-                let mut reordered = false;
-
-                let taken_args = std::mem::take(arguments);
-                for arg in taken_args {
-                    if let Some((k, v, span, _)) = Self::unpack_named_arg(&arg) {
-                        seen_named = true;
-                        let Some(target_idx) = params.iter().position(|(pn, _, _)| pn == k) else {
-                            errors.push(Diagnostic {
-                                span: span.clone(),
-                                message: format!("unknown named argument '{k}' in call to '{fname}'"),
-                            });
-                            return;
-                        };
-                        if slots[target_idx].is_some() {
-                            errors.push(Diagnostic {
-                                span,
-                                message: format!(
-                                    "duplicate argument for parameter '{k}' in call to '{fname}'"
-                                ),
-                            });
-                            return;
-                        }
-                        if target_idx != eval_bindings.len() {
-                            reordered = true;
-                        }
-                        let id = self.next_sugar_id();
-                        let tmp = format!("{TUPLE_BINDING_PREFIX}arg_{id}");
-                        eval_bindings.push(Statement::Let {
-                            name: tmp.clone(),
-                            ty: params[target_idx].2.clone(),
-                            value: v.clone(),
-                        });
-                        slots[target_idx] = Some(Expr::Variable(tmp));
-                    } else {
-                        if seen_named {
-                            errors.push(Diagnostic {
-                                span:call_span.clone(),
-                                message:format!(
-                                    "positional argument cannot follow named argument in call to '{fname}'"
-                                ),
-                            });
-                            return;
-                        }
-                        if pos_idx >= n {
-                            errors.push(Diagnostic {
-                                span:call_span.clone(),
-                                message:format!("too many arguments in call to '{fname}'"),
-                            });
-                            return;
-                        }
-                        let id = self.next_sugar_id();
-                        let tmp = format!("{TUPLE_BINDING_PREFIX}arg_{id}");
-                        eval_bindings.push(Statement::Let {
-                            name: tmp.clone(),
-                            ty: params[pos_idx].2.clone(),
-                            value: arg,
-                        });
-                        slots[pos_idx] = Some(Expr::Variable(tmp));
-                        pos_idx += 1;
-                    }
-                }
-
-                let mut final_args = Vec::with_capacity(n);
-                for (i, slot) in slots.into_iter().enumerate() {
-                    if let Some(v) = slot {
-                        final_args.push(v);
-                    } else if let Some(def) = &params[i].1 {
-                        final_args.push(def.clone());
-                    } else {
-                        errors.push(Diagnostic {
-                            span:call_span.clone(),
-                                message:format!(
-                                    "missing required argument '{}' in call to '{fname}'",
-                                params[i].0
-                            ),
-                        });
-                        return;
-                    }
-                }
-
-                if !reordered {
-                    // Explicit arguments occupy a contiguous prefix; keep ordinary call typing.
-                    for (slot,binding) in final_args.iter_mut().zip(eval_bindings){
-                        if let Statement::Let{value,..}=binding{*slot=value;}
-                    }
-                    *arguments=final_args;
-                } else {
-                    // Preserve exact left-to-right call-site evaluation order via let bindings.
-                    let call_expr = Expr::Call {
-                        callee: Box::new(Expr::Variable(fname)),
-                        arguments: final_args,
-                    };
-                    eval_bindings.push(Statement::Expr(call_expr));
-                    *expr = Expr::Case {
-                        scrutinee: Box::new(Expr::Boolean(true)),
-                        arms: vec![MatchArm {
-                            pattern: Pattern::Wildcard,
-                            body: eval_bindings,
-                        }],
-                    };
-                }
-            }
-            _ => ast_walk::children(expr, &mut |child| self.rewrite_named_expr(child, sigs, errors)),
-        }
-    }
 }
 
 /// Finalize registrations after imported aliases are resolved. Idempotent.

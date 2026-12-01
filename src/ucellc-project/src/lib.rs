@@ -295,7 +295,7 @@ impl Loader<'_>{
  }
 }
 #[derive(Clone)]
-struct Export{symbol:String,public:bool,arity:usize}
+struct Export{symbol:String,public:bool,arity:usize,parameters:Vec<String>,defaults:Vec<bool>}
 type Exports=HashMap<String,HashMap<String,Export>>;
 #[derive(Clone)]
 struct TypeExport{symbol:String,public:bool,variants:Option<HashSet<String>>,actor:bool,arity:usize,is_trait:bool}
@@ -481,7 +481,8 @@ impl Resolver<'_>{
  }
  /// Resolve calls using exact name/arity before a declaration-owned
  /// default adapter; preserve local visibility and imported ambiguity checks.
- fn function_call(&self,name:&[String],argc:usize)->Result<String>{
+ fn function_call(&self,name:&[String],arguments:&[Expr])->Result<String>{
+  let argc=arguments.len();
   let Some(short)=name.last()else{return self.function(name);};
   // System primitives must bypass std module wrappers, including wrappers
   // that invoke the same-named intrinsic. Otherwise the wrapper recurses.
@@ -495,21 +496,37 @@ impl Resolver<'_>{
   if reserved_linker(short)||short.contains("__ucell_arity_")||short.contains(ucellc_parser::DEFAULT_ARITY_MARKER){
    return self.function(name);
   }
+  let named=arguments.iter().any(|a|ucellc_parser::call_lowering::named_argument(a).is_some());
   let exact=format!("{short}__ucell_arity_{argc}");
-  let adapter=ucellc_parser::default_arity_name(short,argc);
-  let lookup=|owner:&str|{
-   let table=self.functions.get(owner)?;
-   table.get(short).filter(|e|e.arity==argc).or_else(||table.get(&exact)).or_else(||table.get(&adapter))
+  let lookup=|owner:&str,external:bool|->Result<Option<&Export>>{
+   let Some(table)=self.functions.get(owner)else{return Ok(None);};
+   if !named{
+    if let Some(e)=table.get(short).filter(|e|e.arity==argc).or_else(||table.get(&exact)){
+     if external&&!e.public{return fail(format!("private function {owner}.{short}/{argc}"));}
+     return Ok(Some(e));
+    }
+   }
+   let mut best=None;let mut ambiguous=false;let mut best_exact=false;
+   for (raw,e) in table{
+    if ucellc_parser::call_lowering::base_name(raw)!=short||external&&!e.public{continue;}
+    if ucellc_parser::call_lowering::bind_arguments(&e.parameters,&e.defaults,arguments).is_err(){continue;}
+    let exact=e.arity==argc;
+    if best.is_none()||exact&&!best_exact{best=Some(e);best_exact=exact;ambiguous=false;}
+    else if exact==best_exact{ambiguous=true;}
+   }
+   if ambiguous{return fail(format!("ambiguous function overload: {owner}.{short}/{argc}"));}
+   Ok(best)
   };
   if name.len()==1{
-   if let Some(local)=lookup(&self.module.name){return Ok(local.symbol.clone());}
-   if self.functions.get(&self.module.name).is_some_and(|table|table.contains_key(short)){
+   if let Some(local)=lookup(&self.module.name,false)?{return Ok(local.symbol.clone());}
+   if self.functions.get(&self.module.name).is_some_and(|table|table.contains_key(short)||table.keys().any(|n|ucellc_parser::call_lowering::base_name(n)==short)){
     return self.function(name);
    }
    if builtin(short)||actor_operation(short){return self.function(name);}
    let mut found=None;
    for owner in &self.module.program.imports{
-    if let Some(export)=lookup(owner).filter(|e|e.public){
+    // Unqualified imports skip private declarations, as ordinary lookup does.
+    if let Some(export)=lookup(owner,false)?.filter(|e|e.public){
      if found.replace(export.symbol.clone()).is_some(){return fail(format!("ambiguous imported function: {short}/{argc}"));}
     }
    }
@@ -518,12 +535,10 @@ impl Resolver<'_>{
    let raw=name[..name.len()-1].join(".");
    let owner=canonical_standard_name(&raw).unwrap_or(&raw);
    if owner==self.module.name||self.module.program.imports.iter().any(|m|m==owner){
-    if let Some(export)=lookup(owner){
-     if owner!=self.module.name&&!export.public{return fail(format!("private function {owner}.{short}/{argc}"));}
-     return Ok(export.symbol.clone());
-    }
+    if let Some(export)=lookup(owner,owner!=self.module.name)?{return Ok(export.symbol.clone());}
    }
   }
+
   self.function(name)
  }
  fn constructor(&self,name:&str)->Result<String>{
@@ -602,7 +617,7 @@ fn rewrite_expr(expr:&Expr,resolver:&Resolver<'_>)->Result<Expr>{
     arguments:arguments.iter().map(|value|rewrite_expr(value,resolver)).collect::<Result<_>>()?,
    });
    if let Expr::Variable(name)=callee.as_ref(){
-    if ucellc_parser::is_defer_marker_name(name)||matches!(name.as_str(),list_patterns::MATCH_EQUAL|list_patterns::MATCH_SHAPE|list_patterns::MATCH_UNWRAP|
+    if ucellc_parser::is_defer_marker_name(name)||ucellc_parser::call_lowering::is_named_marker(name)||matches!(name.as_str(),list_patterns::MATCH_EQUAL|list_patterns::MATCH_SHAPE|list_patterns::MATCH_UNWRAP|
       list_patterns::MATCH_SUBJECT|list_patterns::MATCH_INDEXED_ITEM|list_patterns::MATCH_INDEXED_TAIL|
       list_patterns::SCAN|list_patterns::SEQUENCE_INPUT|list_patterns::SEQUENCE_LEN|
       list_patterns::SEQUENCE_ITEM|list_patterns::SEQUENCE_TAIL|list_patterns::SEQUENCE_COVERAGE|
@@ -633,7 +648,7 @@ fn rewrite_expr(expr:&Expr,resolver:&Resolver<'_>)->Result<Expr>{
     return indirect();
    };
    let qualified=name.join("::");
-   let function=resolver.function_call(&name,arguments.len());
+   let function=resolver.function_call(&name,arguments);
    let symbol=match function{
     Ok(symbol)=>symbol,
     Err(_) if qualified_callee(callee)&&resolver.constructor_candidate(&qualified)=>resolver.constructor(&qualified)?,
@@ -870,6 +885,7 @@ fn load_profile(root:&Path,entry:&str,native_entry:bool)->Result<Program>{
 fn link_modules(modules:&[Module],entry:&str,native_entry:bool,unmangled:Option<&str>)->Result<Program>{
  let (functions,types)=exports_for(modules,entry,native_entry,unmangled)?;
  let (mut program,impl_modules)=rewrite_modules(modules,&functions,&types,!native_entry)?;
+ ucellc_parser::ast_budget::validate_program(&program).map_err(|e|Error(e.message))?;
  program.module=modules.last().and_then(|entry|entry.program.module.clone());
  type_aliases::expand(&mut program,&mut ucellc_parser::ReplySelectors::new()).map_err(Error)?;
  check_inherent_impls(program.impls.iter().zip(impl_modules),&types)?;
@@ -996,6 +1012,7 @@ fn exports_for(modules:&[Module],entry:&str,native_entry:bool,unmangled:Option<&
  for module in modules{
   let preserve_names=unmangled==Some(module.name.as_str());
   let type_symbol=|name:&str|if preserve_names{Ok(name.to_owned())}else{mangle_type(&module.name,name)};
+  let declared_functions:HashSet<&str>=module.program.items.iter().filter_map(|i|match i{Item::Function(f)=>Some(f.name.as_str()),_=>None}).collect();
   let mut function_table=HashMap::new();let mut type_table=HashMap::new();let mut local_names=HashSet::new();
   for declaration in &module.program.types{
    let (name,public)=declaration_name(declaration);
@@ -1057,7 +1074,8 @@ fn exports_for(modules:&[Module],entry:&str,native_entry:bool,unmangled:Option<&
    if !symbols.insert(symbol.clone()){return fail("two module declarations map to the same linker symbol");}
    let public=function.public&&!(module.name==LIST_MODULE&&
     matches!(function.name.as_str(),LIST_TAIL_HELPER|list_patterns::SCAN_HELPER|list_patterns::SKIP_HELPER|list_patterns::BUILD_HELPER));
-   function_table.insert(function.name.clone(),Export{symbol,public:public&&!ucellc_parser::is_default_helper_name(&function.name),arity:function.params.len()});
+   let defaults=(0..function.params.len()).map(|i|declared_functions.contains(ucellc_parser::call_lowering::default_helper_name(&function.name,i).as_str())).collect();
+   function_table.insert(function.name.clone(),Export{symbol,public:public&&!ucellc_parser::is_default_helper_name(&function.name),arity:function.params.len(),parameters:function.params.iter().map(|p|p.name.clone()).collect(),defaults});
   }
   functions.insert(module.name.clone(),function_table);types.insert(module.name.clone(),type_table);
  }
@@ -1345,7 +1363,17 @@ mod tests{
   write(&root,"app.main","module app.main; import app.util; fn main()->i64{return add(35);}");
   let linked=load(&root,"app.main").unwrap();
   let ir=ucellc_llvm::emit_ir(&linked).unwrap();
-  assert!(ir.contains("add__ucell_default_arity_1"));
+  assert!(ir.contains("add__ucell_default_param_1"));
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn imported_named_defaults_preserve_typed_generic_context(){
+  let root=folder();
+  write(&root,"app.util","module app.util; pub fn choose<T>(x:T,y:Option<T>=None)->T{case y of Some(v)->v; None->x end}");
+  write(&root,"app.main","module app.main; import app.util; fn main()->i64{return app.util.choose(x=>42);}");
+  let linked=load(&root,"app.main").unwrap();
+  let ir=ucellc_llvm::emit_ir(&linked).unwrap();
+  assert!(ir.contains("choose__ucell_default_arity_1"));
   fs::remove_dir_all(root).unwrap();
  }
  #[test]

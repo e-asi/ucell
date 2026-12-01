@@ -203,7 +203,8 @@ impl Snapshot {
                 return fail("Shell function or generic parameter uses an invalid or reserved compiler name");
             }
             if !local_names.insert(function.name.clone()) { return fail(format!("duplicate Shell declaration {}", function.name)); }
-            function_table.insert(function.name.clone(), Export { symbol: function.name.clone(), public: function.public, arity: function.params.len() });
+            let defaults=(0..function.params.len()).map(|i|program.items.iter().any(|item|matches!(item,Item::Function(f)if f.name==ucellc_parser::call_lowering::default_helper_name(&function.name,i)))).collect();
+            function_table.insert(function.name.clone(), Export { symbol: function.name.clone(), public: function.public, arity: function.params.len(), parameters: function.params.iter().map(|p|p.name.clone()).collect(),defaults });
         }
         functions.insert(SHELL_MODULE.into(), function_table);
         types.insert(SHELL_MODULE.into(), type_table);

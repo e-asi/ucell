@@ -919,3 +919,20 @@ fn main()->i64{
         assert_eq!(outcome.output,b"ABB");
     }
 }
+
+#[test]
+fn review_generic_named_defaults_keep_declaration_scope_and_types(){
+    let source=r#"
+const FALLBACK=17;
+fn choose<T>(x:T,y:i64=FALLBACK)->i64{ return y; }
+fn first<T>(a:T,b:T)->T{return a;}
+fn main()->u64{
+    value:u64=first(b=>1,a=>42);
+    result=choose(x=>true);
+    assert(result==17);
+    return value;
+}
+"#;
+    let (i,b,j)=run_sync_engines(source);
+    for outcome in [i,b,j]{assert_eq!(outcome.reply,Some(V::U64(42)));}
+}

@@ -398,87 +398,21 @@ impl Parser<'_> {
 
     /// Resolve `name/arity` overloaded top-level functions (LC-05):
     /// Functions with a single arity keep their original name untouched.
-    /// Functions with multiple distinct arities are mangled to
-    /// `{name}__ucell_arity_{arity}` and call sites are rewritten by argument count.
-    pub(super) fn resolve_arity_overloads(&mut self, items: &mut [Item],traits:&mut [TraitDecl],impls:&mut [ImplDecl]) {
-        let mut arities: HashMap<String, Vec<usize>> = HashMap::new();
-        for item in items.iter() {
-            if let Item::Function(f) = item {
-                arities.entry(f.name.clone()).or_default().push(f.params.len());
-            }
+    /// Mangle declarations only; call binding is lexical and happens after
+    /// module name resolution rather than guessing from bare identifiers.
+    pub(super) fn mangle_arity_declarations(&mut self,items:&mut [Item]){
+        let mut counts:HashMap<String,usize>=HashMap::new();
+        for item in items.iter(){
+            if let Item::Function(f)=item{*counts.entry(f.name.clone()).or_default()+=1;}
         }
-        arities.retain(|name, list| name != "main" && list.len() > 1);
-        if arities.is_empty() {
-            return;
-        }
-        for item in items.iter_mut() {
-            if let Item::Function(f) = item {
-                if arities.contains_key(&f.name) {
-                    let mangled = format!("{}__ucell_arity_{}", f.name, f.params.len());
-                    if let Some(spans) = self.function_spans.remove(&f.name) {
-                        self.function_spans.insert(mangled.clone(), spans);
-                    }
-                    f.name = mangled;
+        for item in items{
+            if let Item::Function(f)=item{
+                if f.name!="main"&&counts.get(&f.name).copied().unwrap_or(0)>1{
+                    let name=format!("{}__ucell_arity_{}",f.name,f.params.len());
+                    if let Some(spans)=self.function_spans.get(&f.name).cloned(){self.function_spans.insert(name.clone(),spans);}
+                    f.name=name;
                 }
             }
-        }
-        for item in items.iter_mut() {
-            match item {
-                Item::Function(f) => self.rewrite_overloaded_stmts(&mut f.body, &arities),
-                Item::Actor(actor) => {
-                    for field in &mut actor.state {
-                        self.rewrite_overloaded_expr(&mut field.initial, &arities);
-                    }
-                    for handler in &mut actor.handlers {
-                        self.rewrite_overloaded_stmts(&mut handler.body, &arities);
-                    }
-                    for upgrade in &mut actor.upgrades {
-                        self.rewrite_overloaded_stmts(&mut upgrade.body, &arities);
-                    }
-                }
-            }
-        }
-        for t in traits{for m in &mut t.methods{self.rewrite_overloaded_stmts(&mut m.function.body,&arities);}}
-        for i in impls{for m in &mut i.methods{self.rewrite_overloaded_stmts(&mut m.body,&arities);}}
-    }
-
-    fn rewrite_overloaded_stmts(
-        &mut self,
-        stmts: &mut [Statement],
-        arities: &HashMap<String, Vec<usize>>,
-    ) {
-        ast_walk::block(stmts, &mut |expr| self.rewrite_overloaded_expr(expr, arities));
-    }
-
-    fn rewrite_overloaded_expr(
-        &mut self,
-        expr: &mut Expr,
-        arities: &HashMap<String, Vec<usize>>,
-    ) {
-        match expr {
-            Expr::Call { callee, arguments } => {
-                for arg in arguments.iter_mut() {
-                    self.rewrite_overloaded_expr(arg, arities);
-                }
-                if let Expr::Variable(name) = callee.as_mut() {
-                    if let Some(valid) = arities.get(name.as_str()) {
-                        let argc = arguments.len();
-                        if valid.contains(&argc) {
-                            *name = format!("{name}__ucell_arity_{argc}");
-                        } else {
-                            self.diagnostics.push(Diagnostic {
-                                span: 0..0,
-                                message: format!(
-                                    "no overload of `{name}` accepts {argc} arguments (available arities: {valid:?})"
-                                ),
-                            });
-                        }
-                    }
-                } else {
-                    self.rewrite_overloaded_expr(callee, arities);
-                }
-            }
-            _ => ast_walk::children(expr, &mut |child| self.rewrite_overloaded_expr(child, arities)),
         }
     }
 
