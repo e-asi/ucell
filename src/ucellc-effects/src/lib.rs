@@ -1,6 +1,7 @@
 //! Conservative compile-time effect analysis for the M0 language subset.
 //! Failing closed is deliberate: purity and suspension are safety contracts.
 use ucellc_parser::{Actor,Expr,Function,Item,Program,Statement};
+pub mod summary;
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Diagnostic{pub code:&'static str,pub message:String}
 fn diag(code:&'static str,message:impl Into<String>)->Diagnostic{
@@ -118,10 +119,21 @@ fn inspect_fn(function:&Function,diags:&mut Vec<Diagnostic>,owned_async_vm:bool)
  }else{Context::Sync};
  inspect_body(&function.body,context,diags);
 }
-fn inspect_actor(actor:&Actor,diags:&mut Vec<Diagnostic>,actor_vm:bool){
+fn inspect_actor(actor:&Actor,diags:&mut Vec<Diagnostic>,actor_vm:bool,summaries:Option<&std::collections::HashMap<String,summary::Effects>>){
  // Construction is synchronous; initializer expressions must not hide
  // an explicit suspension in nested aggregates or comprehensions.
- for field in &actor.state{inspect_expr(&field.initial,Context::Sync,diags);}
+ for field in &actor.state{
+  if diags.len()>=MAX_EFFECT_DIAGNOSTICS{break;}
+  let before=diags.len();
+  inspect_expr(&field.initial,Context::Sync,diags);
+  if !diags[before..].iter().any(|d|d.code=="AwaitOutsideAsync"){
+   if let Some(summaries)=summaries{
+    if summary::expression_effects(&field.initial,&actor.params,summaries).contains(summary::Effects::SUSPEND){
+     diags.push(diag("InitializerMaySuspend","Actor state initializer calls a potentially suspending function"));
+    }
+   }
+  }
+ }
  for handler in &actor.handlers{
   let context=if handler.is_async{Context::ActorAsync}else if actor_vm{Context::ActorVmSync}else{Context::ActorSync};
   inspect_body(&handler.body,context,diags);
@@ -138,11 +150,12 @@ fn check_profile(program:&Program,actor_vm:bool,owned_async_vm:bool)->Vec<Diagno
   return vec![diag("EffectAnalysisBudget",error.message)];
  }
  let mut diagnostics=Vec::new();
+ let summaries=program.items.iter().any(|item|matches!(item,Item::Actor(actor) if !actor.state.is_empty())).then(||summary::summarize_checked(program));
  for item in &program.items{
   if diagnostics.len()>=MAX_EFFECT_DIAGNOSTICS{break;}
   match item{
    Item::Function(function)=>inspect_fn(function,&mut diagnostics,owned_async_vm),
-   Item::Actor(actor)=>inspect_actor(actor,&mut diagnostics,actor_vm),
+   Item::Actor(actor)=>inspect_actor(actor,&mut diagnostics,actor_vm,summaries.as_ref()),
   }
  }
  // Trait defaults and inherent/trait implementations are executable
