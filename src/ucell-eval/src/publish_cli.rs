@@ -6,7 +6,7 @@ type Result<T>=std::result::Result<T,String>;
 #[path="publish_config.rs"] mod config;
 #[path="publish_host.rs"] mod host;
 #[path="publish_client.rs"] mod client;
-const HELP:&str="ucell publish serve NODE.conf [--check]\nucell publish apply BATCH.conf [--check]\nucell publish request BATCH.conf NODE EXPORT ENTRY 'Handler(constants)' --bundle FILE.arb --schema-version N\n\nNode config: UCELL-PUBLISH-NODE-1 header, node/coordinator/discovery/cookie_env/scope/bundle/candidate, repeated trust=ID|PUBFILE and entry=ENTRY|EXPORT|INSTANCES.\nBatch config: UCELL-PUBLISH-BATCH-1 header, node/discovery/cookie_env/bundle, repeated trust=ID|PUBFILE and participant=NODE|SCOPE|DISCOVERY. Paths are relative to the config file.\nAll output is NDJSON. --check validates signatures and plans without VMs, credentials or sockets.";
+const HELP:&str="ucell publish serve NODE.conf [--check] [--max-atoms N]\nucell publish apply BATCH.conf [--check]\nucell publish request BATCH.conf NODE EXPORT ENTRY 'Handler(constants)' --bundle FILE.arb --schema-version N\n\nNode config: UCELL-PUBLISH-NODE-1 header, node/coordinator/discovery/cookie_env/scope/bundle/candidate, repeated trust=ID|PUBFILE and entry=ENTRY|EXPORT|INSTANCES.\nBatch config: UCELL-PUBLISH-BATCH-1 header, node/discovery/cookie_env/bundle, repeated trust=ID|PUBFILE and participant=NODE|SCOPE|DISCOVERY. Paths are relative to the config file.\nAll output is NDJSON. --check validates signatures and plans without VMs, credentials or sockets.";
 fn diagnostics(errors:Vec<crate::Diagnostic>)->String{errors.into_iter().map(|error|format!("{}: {}",error.code,error.message)).collect::<Vec<_>>().join("; ")}
 fn emit(event:&str,fields:&[(&str,String)])->Result<()>{
  let mut json=super::Json::new();json.raw("{\"event\":").map_err(|_|"output limit")?;json.string(event).map_err(|_|"output limit")?;
@@ -28,7 +28,21 @@ pub(super) fn run(args:&[String])->i32{
  let result=(||{
   let command=args.first().map(String::as_str).unwrap();let file=args.get(1).ok_or(HELP)?;
   match command{
-   "serve"|"apply"=>{let check=match &args[2..]{[]=>false,[flag]if flag=="--check"=>true,_=>return Err(HELP.into())};if command=="serve"{host::run(config::Node::load(Path::new(file))?,check)}else{client::apply(config::Batch::load(Path::new(file))?,check)}},
+   "serve"|"apply"=>{
+    let mut check=false;let mut limit=None;let mut flags=args[2..].iter();
+    while let Some(flag)=flags.next(){
+     match flag.as_str(){
+      "--check" if !check=>check=true,
+      "--max-atoms" if command=="serve"&&limit.is_none()=>{
+       let number=flags.next().ok_or("--max-atoms requires a positive integer")?.parse::<usize>().map_err(|_|"invalid --max-atoms")?;
+       ucellc_mir::atom::validate_limit(number).map_err(|e|e.to_string())?;limit=Some(number);
+      },
+      _=>return Err(HELP.into()),
+     }
+    }
+    if let Some(limit)=limit{ucellc_mir::atom::configure_limit(limit).map_err(|e|e.to_string())?;}
+    if command=="serve"{host::run(config::Node::load(Path::new(file))?,check)}else{client::apply(config::Batch::load(Path::new(file))?,check)}
+   },
    "request"=>client::request(args),_=>Err(HELP.into()),
   }
  })();

@@ -48,6 +48,7 @@ pub const USAGE:&str="Direct source execution & project toolchain:
   ucell shell [--module-root DIR] [--json] [--check] [--timeout-ms N]
               [--node NAME [--connect PEER | --accept PEER]]
 Options: --memory-bytes N --output-bytes N --max-depth N
+  --max-atoms N              process-wide Atom name limit (default 1048576)
   --max-actors N --mailbox-capacity N   local Actor group limits (64/64)
   --service                trusted long-running run/run-project entry
   --control-handler Actor::Handler    repeatable service control allowlist
@@ -114,10 +115,11 @@ struct Arguments{
  schema_version:u32,
  upgrade_spawn:bool,
  control_stdin:bool,
+ max_atoms:Option<usize>,
 }
 fn arguments(args:&[String])->std::result::Result<Arguments,String>{
  let command=args.first().filter(|command|recognizes(command)).ok_or(USAGE)?.clone();
- let mut result=Arguments{command,input:Vec::new(),stdin:false,program:false,json:false,options:Options::default(),runtime:Runtime::default(),serve_actor:None,timeout_ms:None,request_checks:Vec::new(),module_root:None,export:None,export_handlers:vec![],max_requests:None,spawn:Default::default(),upgrade:None,schema_version:1,upgrade_spawn:false,control_stdin:false};
+ let mut result=Arguments{command,input:Vec::new(),stdin:false,program:false,json:false,options:Options::default(),runtime:Runtime::default(),serve_actor:None,timeout_ms:None,request_checks:Vec::new(),module_root:None,export:None,export_handlers:vec![],max_requests:None,spawn:Default::default(),upgrade:None,schema_version:1,upgrade_spawn:false,control_stdin:false,max_atoms:None};
  let mut actor=None;let mut handler=None;let mut call_args=Vec::new();let mut io_root=None;let mut allow_io=false;
  let mut node_name=None;let mut peer=None;let mut accepting=false;let mut discovery=None;let mut cookie_env=None;let mut local_dev=false;let mut node_timeout=None;
  let mut node_listen=None;let mut node_advertise=None;let mut peer_discovery=None;
@@ -140,7 +142,12 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
   }
   if !positional&&value.starts_with("--"){
    match value.as_str(){
-    "--json"=>result.json=true,"--stdin"=>result.stdin=true,"--program"=>result.program=true,
+    "--max-atoms"=>{
+      if result.max_atoms.is_some(){return Err("duplicate --max-atoms".into());}
+      index+=1;let limit=args.get(index).ok_or("--max-atoms requires a positive integer")?.parse::<usize>().map_err(|_|"invalid --max-atoms")?;
+      ucellc_mir::atom::validate_limit(limit).map_err(|e|e.to_string())?;result.max_atoms=Some(limit);
+     },
+     "--json"=>result.json=true,"--stdin"=>result.stdin=true,"--program"=>result.program=true,
     "--async"=>result.runtime.async_snippet=true,"--allow-io"=>allow_io=true,"--check"=>result.runtime.check_only=true,
     "--service"=>{if result.runtime.service.is_some(){return Err("duplicate --service".into());}result.runtime.service=Some(Default::default());},
     "--control-stdin"=>{if result.control_stdin{return Err("duplicate --control-stdin".into());}result.control_stdin=true;},
@@ -376,6 +383,11 @@ pub fn run(args:&[String])->i32{
    return render(Err(vec![Diagnostic::new("arguments","E_ARGUMENTS",error)]),json_requested);
   }
  };
+ if let Some(limit)=parsed.max_atoms{
+  if let Err(error)=ucellc_mir::atom::configure_limit(limit){
+   return render(Err(vec![Diagnostic::new("arguments","E_ATOM_LIMIT",error.to_string())]),json_requested);
+  }
+ }
  if parsed.command=="serve"{return resident::run(parsed);}
  if parsed.command=="serve-node"{return node::run(parsed);}
  if parsed.command=="shell"{return shell::run(parsed);}
@@ -646,5 +658,19 @@ mod stats_report_tests{
   assert!(marked.contains(",\"accounted\":false}"),"{marked}");
   assert_eq!(marked.replace(",\"accounted\":false",""),plain,
    "the interpreter report changed");
+ }
+}
+
+#[cfg(test)]
+mod atom_limit_option_tests{
+ use super::*;
+ #[test]
+ fn service_atom_count_option_is_parsed_before_runtime_start(){
+  let args=["serve","main.cer","--actor","Worker","--max-atoms","5000000"].map(str::to_owned);
+  assert_eq!(arguments(&args).ok().unwrap().max_atoms,Some(5_000_000));
+  for invalid in ["0","-1","invalid"]{
+   let args=["serve","main.cer","--actor","Worker","--max-atoms",invalid].map(str::to_owned);
+   assert!(arguments(&args).is_err());
+  }
  }
 }

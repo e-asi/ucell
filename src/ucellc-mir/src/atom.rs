@@ -5,7 +5,7 @@ use std::collections::{HashMap,hash_map::RandomState};
 use std::fmt;
 use std::hash::BuildHasher;
 use std::num::NonZeroU64;
-use std::sync::{OnceLock,RwLock};
+use std::sync::{OnceLock,RwLock,atomic::{AtomicUsize,Ordering}};
 
 const SHARD_BITS:u32=6;
 const SHARDS:usize=1<<SHARD_BITS;
@@ -13,22 +13,33 @@ const INDEX_BITS:u32=32;
 const LEN_SHIFT:u32=SHARD_BITS+INDEX_BITS;
 const INDEX_MASK:u64=(1u64<<INDEX_BITS)-1;
 const SHARD_MASK:u64=(SHARDS-1) as u64;
-/// Independent quotas bound the permanently resident names, including across
-/// successful/failed hot reloads. Allocation metadata is additionally bounded
-/// by the name-count quota. A saturated shard fails without evicting names.
-pub const MAX_ATOMS:usize=1_048_576;
-pub const MAX_NAME_BYTES:usize=64*1024*1024;
-const PER_SHARD_ATOMS:usize=MAX_ATOMS/SHARDS;
-const PER_SHARD_BYTES:usize=MAX_NAME_BYTES/SHARDS;
+/// Default process-wide name count. Configurable before the first registry
+/// access. There is no separate total name byte quota.
+pub const DEFAULT_MAX_ATOMS:usize=1_048_576;
+pub const MAX_REPRESENTABLE_ATOMS:u64=INDEX_MASK*(SHARDS as u64);
+static LIMIT:OnceLock<usize>=OnceLock::new();
 
+pub fn validate_limit(limit:usize)->Result<(),AtomError>{
+    if limit==0||limit as u64>MAX_REPRESENTABLE_ATOMS{return Err(AtomError::InvalidLimit);}
+    Ok(())
+}
+/// Freeze the count limit before creating the registry.
+pub fn configure_limit(limit:usize)->Result<(),AtomError>{
+    validate_limit(limit)?;
+    if *LIMIT.get_or_init(||limit)!=limit{return Err(AtomError::AlreadyConfigured);}
+    Ok(())
+}
+pub fn configured_limit()->usize{*LIMIT.get_or_init(||DEFAULT_MAX_ATOMS)}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum AtomError{TooLong,Quota,Allocation}
+pub enum AtomError{TooLong,Quota,Allocation,InvalidLimit,AlreadyConfigured}
 impl fmt::Display for AtomError{
     fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{
         f.write_str(match self{
             Self::TooLong=>"atom exceeds 255 UTF-8 bytes",
             Self::Quota=>"atom registry quota exceeded",
             Self::Allocation=>"atom registry allocation failed",
+            Self::InvalidLimit=>"max-atoms must be positive and fit the AtomId index space",
+            Self::AlreadyConfigured=>"atom registry limit is already configured",
         })
     }
 }
@@ -42,76 +53,87 @@ impl std::error::Error for AtomError{}
 pub struct AtomId(NonZeroU64);
 
 const PAGE_SIZE:usize=256;
-const PAGES_PER_SHARD:usize=PER_SHARD_ATOMS.div_ceil(PAGE_SIZE);
-type NameCell=OnceLock<&'static str>;
-type NamePage=Box<[NameCell]>;
+type Directory<T>=Box<[OnceLock<T>]>;
+type NamePage=Directory<&'static str>;
+type Level1=Directory<NamePage>;
+type Level2=Directory<Level1>;
+type Root=Directory<Level2>;
+fn directory<T>(cell:&OnceLock<Directory<T>>)->Result<&[OnceLock<T>],AtomError>{
+    if cell.get().is_none(){
+        let mut entries=Vec::new();
+        entries.try_reserve_exact(PAGE_SIZE).map_err(|_|AtomError::Allocation)?;
+        entries.resize_with(PAGE_SIZE,OnceLock::new);
+        // The shard's writer serializes directory initialization.
+        assert!(cell.set(entries.into_boxed_slice()).is_ok());
+    }
+    Ok(cell.get().expect("published directory"))
+}
 #[derive(Default)]
 struct Forward{
     ids:HashMap<&'static str,AtomId>,
     count:usize,
-    bytes:usize,
 }
+#[derive(Default)]
 struct Shard{
     forward:RwLock<Forward>,
-    pages:[OnceLock<NamePage>;PAGES_PER_SHARD],
-}
-impl Default for Shard{
-    fn default()->Self{
-        Self{forward:RwLock::new(Forward::default()),pages:std::array::from_fn(|_|OnceLock::new())}
-    }
+    root:OnceLock<Root>,
 }
 impl Shard{
     fn existing(&self,name:&str)->Option<AtomId>{
         self.forward.read().unwrap_or_else(|e|e.into_inner()).ids.get(name).copied()
     }
-    /// Reverse resolution and raw-slot validation never acquire the forward
-    /// table lock. Entries are published exactly once and never removed.
+    /// Sparse radix directories cover the entire local 32-bit index space.
+    /// Only populated pages are allocated; reverse lookup takes no lock.
     fn name(&self,index:usize)->Option<&'static str>{
-        self.pages.get(index/PAGE_SIZE)?.get()?.get(index%PAGE_SIZE)?.get().copied()
+        if index as u64>=INDEX_MASK{return None;}
+        self.root.get()?.get((index>>24)&255)?.get()?
+            .get((index>>16)&255)?.get()?
+            .get((index>>8)&255)?.get()?
+            .get(index&255)?.get().copied()
     }
-    fn insert(&self,shard:usize,name:&str,max_atoms:usize,max_bytes:usize)->Result<AtomId,AtomError>{
+    fn insert(&self,shard:usize,name:&str,total:&AtomicUsize,limit:usize)->Result<AtomId,AtomError>{
         let mut forward=self.forward.write().unwrap_or_else(|e|e.into_inner());
         if let Some(&id)=forward.ids.get(name){return Ok(id);}
-        let bytes=forward.bytes.checked_add(name.len()).ok_or(AtomError::Quota)?;
-        if forward.count>=max_atoms.min(PER_SHARD_ATOMS)||bytes>max_bytes{return Err(AtomError::Quota);}
-        // Reserve all fallible allocations before retaining or publishing a
-        // name. Allocate reverse pages lazily (only 256 names per page).
+        if total.load(Ordering::Relaxed)>=limit||forward.count as u64>=INDEX_MASK{return Err(AtomError::Quota);}
+        // Reserve storage before admission. No per-shard or name-byte quota.
         forward.ids.try_reserve(1).map_err(|_|AtomError::Allocation)?;
         let at=forward.count;
-        let page=&self.pages[at/PAGE_SIZE];
-        if page.get().is_none(){
-            let mut cells=Vec::new();
-            cells.try_reserve_exact(PAGE_SIZE).map_err(|_|AtomError::Allocation)?;
-            cells.resize_with(PAGE_SIZE,OnceLock::new);
-            // Only the forward write lock's owner can initialize a page.
-            assert!(page.set(cells.into_boxed_slice()).is_ok());
-        }
-        let cell=&page.get().expect("published atom page")[at%PAGE_SIZE];
+        let top=directory(&self.root)?;
+        let mid=directory(&top[(at>>24)&255])?;
+        let low=directory(&mid[(at>>16)&255])?;
+        let page=directory(&low[(at>>8)&255])?;
+        let cell=&page[at&255];
         debug_assert!(cell.get().is_none());
         let mut owned=String::new();
         owned.try_reserve_exact(name.len()).map_err(|_|AtomError::Allocation)?;
         owned.push_str(name);
+        // One global atomic admission per new name, not per Atom access.
+        total.fetch_update(Ordering::AcqRel,Ordering::Acquire,|count|
+            (count<limit).then(||count+1)).map_err(|_|AtomError::Quota)?;
         let index=(at+1) as u64;
         let raw=((name.len() as u64)<<LEN_SHIFT)|(index<<SHARD_BITS)|shard as u64;
         let id=AtomId(NonZeroU64::new(raw).expect("nonzero atom index"));
         let name:&'static str=Box::leak(owned.into_boxed_str());
-        // OnceLock publishes the immutable name with acquire/release
-        // synchronization before the corresponding ID becomes visible.
         assert!(cell.set(name).is_ok());
         forward.ids.insert(name,id);
         forward.count+=1;
-        forward.bytes=bytes;
         Ok(id)
     }
 }
 struct Table{
     hash:RandomState,
     shards:[Shard;SHARDS],
+    total:AtomicUsize,
+    limit:usize,
 }
 fn table()->&'static Table{
     static TABLE:OnceLock<Table>=OnceLock::new();
-    TABLE.get_or_init(||Table{hash:RandomState::new(),shards:std::array::from_fn(|_|Shard::default())})
+    TABLE.get_or_init(||Table{
+        hash:RandomState::new(),shards:std::array::from_fn(|_|Shard::default()),
+        total:AtomicUsize::new(0),limit:configured_limit(),
+    })
 }
+pub fn atom_count()->usize{table().total.load(Ordering::Acquire)}
 impl AtomId{
     pub fn try_intern(name:&str)->Result<Self,AtomError>{
         if name.len()>ucellc_parser::MAX_ATOM_BYTES{return Err(AtomError::TooLong);}
@@ -119,7 +141,7 @@ impl AtomId{
         let index=t.hash.hash_one(name) as usize&(SHARDS-1);
         let shard=&t.shards[index];
         if let Some(id)=shard.existing(name){return Ok(id);}
-        shard.insert(index,name,PER_SHARD_ATOMS,PER_SHARD_BYTES)
+        shard.insert(index,name,&t.total,t.limit)
     }
     /// Name lookup without allocating a missing name.
     pub fn existing(name:&str)->Option<Self>{
@@ -192,17 +214,46 @@ mod tests{
         assert!(results.windows(2).all(|pair|pair[0]==pair[1]));
     }
     #[test]
-    fn quota_rejects_new_names_but_keeps_existing_entries(){
-        let shard=Shard::default();
-        let a=shard.insert(0,"a",1,1).unwrap();
-        // A local test shard is not the process registry; compare raw IDs
-        // without invoking their global name-based Debug implementation.
-        assert_eq!(shard.insert(0,"a",1,1).unwrap().raw(),a.raw());
-        assert!(matches!(shard.insert(0,"b",1,1),Err(AtomError::Quota)));
-        assert_eq!(shard.name(0),Some("a"));
-        assert_eq!(shard.name(1),None);
-        let forward=shard.forward.read().unwrap();
-        assert_eq!(forward.bytes,1);
-        assert_eq!(forward.count,1);
+    fn global_quota_is_shared_and_existing_names_remain_valid(){
+        let a=Shard::default();let b=Shard::default();
+        let total=AtomicUsize::new(0);
+        let id=a.insert(0,"a",&total,2).unwrap();
+        b.insert(1,"a much longer name",&total,2).unwrap();
+        assert_eq!(a.insert(0,"a",&total,2).unwrap().raw(),id.raw());
+        assert!(matches!(b.insert(1,"c",&total,2),Err(AtomError::Quota)));
+        assert_eq!(total.load(Ordering::Relaxed),2);
+        assert_eq!(a.name(0),Some("a"));
+        assert_eq!(b.name(0),Some("a much longer name"));
+        assert_eq!(b.name(1),None);
+    }
+    #[test]
+    fn radix_pages_grow_beyond_old_per_shard_limit(){
+        let shard=Shard::default();let total=AtomicUsize::new(0);
+        for i in 0..17_000{shard.insert(0,&format!("page-test-{i}"),&total,20_000).unwrap();}
+        assert_eq!(shard.name(16_999),Some("page-test-16999"));
+        assert_eq!(total.load(Ordering::Relaxed),17_000);
+    }
+    #[test]
+    fn concurrent_admission_does_not_overshoot_global_quota(){
+        let total=AtomicUsize::new(0);
+        std::thread::scope(|scope|{
+            for shard in 0..8{
+                let total=&total;
+                scope.spawn(move ||{
+                    let local=Shard::default();
+                    for i in 0..100{let _=local.insert(shard,&format!("{shard}-{i}"),total,123);}
+                });
+            }
+        });
+        assert_eq!(total.load(Ordering::Acquire),123);
+    }
+    #[test]
+    fn count_limit_validation_rejects_zero_and_unrepresentable_values(){
+        assert!(validate_limit(0).is_err());
+        assert!(validate_limit(DEFAULT_MAX_ATOMS).is_ok());
+        assert!(validate_limit(10_000_000).is_ok());
+        if let Ok(too_large)=usize::try_from(MAX_REPRESENTABLE_ATOMS+1){
+            assert!(validate_limit(too_large).is_err());
+        }
     }
 }
