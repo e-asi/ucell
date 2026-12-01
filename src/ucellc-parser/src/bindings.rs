@@ -3,7 +3,38 @@ use super::*;
 use list_patterns::{CASE_BIND, MATCH_BIND, PREFIX};
 
 // A case capture can hide an outer name for the duration of one guard or arm.
-type Scope = std::collections::HashMap<String, Option<String>>;
+#[derive(Default)]
+struct Scope {
+    names: HashMap<String, Option<String>>,
+    undo: Vec<(String, Option<Option<String>>)>,
+    depth: usize,
+}
+impl Scope {
+    fn get(&self, name: &str) -> Option<&Option<String>> { self.names.get(name) }
+    fn insert(&mut self, name: String, alias: Option<String>) {
+        if self.depth == 0 { self.names.insert(name, alias); }
+        else {
+            let previous = self.names.insert(name.clone(), alias);
+            self.undo.push((name, previous));
+        }
+    }
+    fn enter(&mut self) -> usize { self.depth += 1; self.undo.len() }
+    fn leave(&mut self, mark: usize) {
+        while self.undo.len() > mark {
+            let (name, previous) = self.undo.pop().expect("scope undo");
+            match previous {
+                Some(alias) => { self.names.insert(name, alias); }
+                None => { self.names.remove(&name); }
+            }
+        }
+        self.depth -= 1;
+    }
+}
+impl FromIterator<(String, Option<String>)> for Scope {
+    fn from_iter<T: IntoIterator<Item=(String, Option<String>)>>(iter: T) -> Self {
+        Self { names: iter.into_iter().collect(), ..Self::default() }
+    }
+}
 
 #[derive(Default)]
 struct Resolver {
@@ -14,8 +45,14 @@ impl Resolver {
     fn function(&mut self, function: &mut Function, implicit: Option<&str>) {
         self.next_temporary = 0;
         let mut scope = function.params.iter().map(|param| (param.name.clone(), None)).collect::<Scope>();
-        scope.extend(implicit.map(|name| (name.to_owned(), None)));
+        if let Some(name) = implicit { scope.insert(name.to_owned(), None); }
         self.body(&mut function.body, &mut scope);
+    }
+
+    fn scoped_body(&mut self, body: &mut Vec<Statement>, scope: &mut Scope) {
+        let mark=scope.enter();
+        self.body(body, scope);
+        scope.leave(mark);
     }
 
     fn body(&mut self, body: &mut Vec<Statement>, scope: &mut Scope) {
@@ -60,21 +97,22 @@ impl Resolver {
                 mut statement => {
                     match &mut statement {
                         Statement::Expr(value) | Statement::Return(Some(value)) => self.expr(value, scope),
-                        Statement::Block(body) => self.body(body, &mut scope.clone()),
+                        Statement::Block(body) => self.scoped_body(body, scope),
                         Statement::If { condition, then_body, else_body } => {
                             self.expr(condition, scope);
-                            self.body(then_body, &mut scope.clone());
-                            self.body(else_body, &mut scope.clone());
+                            self.scoped_body(then_body, scope);
+                            self.scoped_body(else_body, scope);
                         }
                         Statement::While { condition, body } => {
                             self.expr(condition, scope);
-                            self.body(body, &mut scope.clone());
+                            self.scoped_body(body, scope);
                         }
                         Statement::For { name, iterable, body } => {
                             self.expr(iterable, scope);
-                            let mut inner = scope.clone();
-                            inner.insert(name.clone(), None);
-                            self.body(body, &mut inner);
+                            let mark = scope.enter();
+                            scope.insert(name.clone(), None);
+                            self.body(body, scope);
+                            scope.leave(mark);
                         }
                         Statement::Match { scrutinee, arms } => self.arms(scrutinee, arms, scope),
                         _ => {}
@@ -86,18 +124,19 @@ impl Resolver {
         *body = resolved;
     }
 
-    fn arms(&mut self, scrutinee: &mut Expr, arms: &mut [MatchArm], scope: &Scope) {
+    fn arms(&mut self, scrutinee: &mut Expr, arms: &mut [MatchArm], scope: &mut Scope) {
         self.expr(scrutinee, scope);
         for arm in arms {
-            let mut inner = scope.clone();
+            let mark=scope.enter();
             if let Pattern::Variant { binding: Some(name), .. } = &arm.pattern {
-                inner.insert(name.clone(), None);
+                scope.insert(name.clone(), None);
             }
-            self.body(&mut arm.body, &mut inner);
+            self.body(&mut arm.body, scope);
+            scope.leave(mark);
         }
     }
 
-    fn expr(&mut self, expr: &mut Expr, scope: &Scope) {
+    fn expr(&mut self, expr: &mut Expr, scope: &mut Scope) {
         match expr {
             Expr::Variable(name) => if let Some(Some(local)) = scope.get(name) { name.clone_from(local); },
             Expr::Case { scrutinee, arms } => self.arms(scrutinee, arms, scope),
@@ -122,29 +161,30 @@ impl Resolver {
                 self.expr(value, scope);
             },
             Expr::Comprehension { output, qualifiers } => {
-                let mut inner = scope.clone();
+                let mark=scope.enter();
                 for qualifier in qualifiers {
                     match qualifier {
                         Qualifier::Generate { name, iterable } | Qualifier::BinaryGenerate { name, iterable } => {
-                            self.expr(iterable, &inner);
-                            inner.insert(name.clone(), None);
+                            self.expr(iterable, scope);
+                            scope.insert(name.clone(), None);
                         }
                         Qualifier::MapGenerate { key, value, iterable } => {
-                            self.expr(iterable, &inner);
-                            inner.insert(key.clone(), None);
-                            inner.insert(value.clone(), None);
+                            self.expr(iterable, scope);
+                            scope.insert(key.clone(), None);
+                            scope.insert(value.clone(), None);
                         }
-                        Qualifier::Filter(condition) => self.expr(condition, &inner),
+                        Qualifier::Filter(condition) => self.expr(condition, scope),
                     }
                 }
                 match output {
-                    ComprehensionOutput::List(value) => self.expr(value, &inner),
+                    ComprehensionOutput::List(value) => self.expr(value, scope),
                     ComprehensionOutput::Map { key, value } => {
-                        self.expr(key, &inner);
-                        self.expr(value, &inner);
+                        self.expr(key, scope);
+                        self.expr(value, scope);
                     }
-                    ComprehensionOutput::Binary(values) => for value in values { self.expr(value, &inner); },
+                    ComprehensionOutput::Binary(values) => for value in values { self.expr(value, scope); },
                 }
+                scope.leave(mark);
             }
             _ => {}
         }
@@ -157,11 +197,12 @@ pub(super) fn resolve(program: &mut Program) {
         match item {
             Item::Function(function) => resolver.function(function, None),
             Item::Actor(actor) => {
-                let scope = actor.params.iter().map(|param| (param.name.clone(), None)).collect();
-                for field in &mut actor.state { resolver.expr(&mut field.initial, &scope); }
+                let mut scope = actor.params.iter().map(|param| (param.name.clone(), None)).collect();
+                for field in &mut actor.state { resolver.expr(&mut field.initial, &mut scope); }
                 for handler in &mut actor.handlers { resolver.function(handler, Some("state")); }
                 for upgrade in &mut actor.upgrades {
-                    resolver.body(&mut upgrade.body, &mut Scope::from([(upgrade.old_parameter.clone(), None)]));
+                    let mut scope=std::iter::once((upgrade.old_parameter.clone(),None)).collect();
+                    resolver.body(&mut upgrade.body, &mut scope);
                 }
             }
         }
@@ -171,5 +212,25 @@ pub(super) fn resolve(program: &mut Program) {
     }
     for declaration in &mut program.impls {
         for method in &mut declaration.methods { resolver.function(method, None); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scope_undo_restores_shadowed_and_absent_names() {
+        let mut scope=Scope::default();
+        scope.insert("outer".into(),Some("original".into()));
+        let first=scope.enter();
+        scope.insert("outer".into(),None);
+        scope.insert("local".into(),Some("inner".into()));
+        let second=scope.enter();
+        scope.insert("local".into(),None);
+        scope.leave(second);
+        assert_eq!(scope.get("local"),Some(&Some("inner".into())));
+        scope.leave(first);
+        assert_eq!(scope.get("outer"),Some(&Some("original".into())));
+        assert!(scope.get("local").is_none());
     }
 }
