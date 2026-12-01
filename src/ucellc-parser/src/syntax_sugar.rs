@@ -153,6 +153,64 @@ impl Parser<'_> {
         ])
     }
 
+    /// A literal step is contextually typed by the counter. Test the
+    /// remaining distance without overflowing signed or unsigned arithmetic.
+    /// Advance before executing the body so continue cannot skip advancement.
+    pub(super) fn desugar_stepped_range_for(
+        &mut self,name:String,start:Expr,end:Expr,inclusive:bool,
+        descending:bool,step:Expr,body:Vec<Statement>,
+    )->Statement{
+        if !descending&&step==Expr::Integer(1){
+            return self.desugar_range_for(name,start,end,inclusive,body);
+        }
+        let id=self.binding_id();
+        let current=format!("{TUPLE_BINDING_PREFIX}step_cur_{id}");
+        let limit=format!("{TUPLE_BINDING_PREFIX}step_end_{id}");
+        let done=format!("{TUPLE_BINDING_PREFIX}step_done_{id}");
+        let var=|name:&str|Expr::Variable(name.into());
+        let binary=|op:&str,left:Expr,right:Expr|Expr::Binary{
+            operator:op.into(),left:Box::new(left),right:Box::new(right),
+        };
+        let assign=|name:&str,value:Expr|Statement::Expr(binary("=",var(name),value));
+        let zero=||Expr::Integer(0);
+        let outside=||binary(match (descending,inclusive){
+            (false,false)=>">=",(false,true)=>">",(true,false)=>"<=",(true,true)=>"<",
+        },var(&current),var(&limit));
+        // If the endpoints straddle zero, adding/subtracting a representable
+        // positive magnitude is safe. Otherwise their ordered difference
+        // fits the counter type. Short circuit before forming that difference.
+        let cross_zero=if descending{
+            binary("&&",binary(">=",var(&current),zero()),binary("<",var(&limit),zero()))
+        }else{
+            binary("&&",binary("<",var(&current),zero()),binary(">=",var(&limit),zero()))
+        };
+        let distance=if descending{
+            binary("-",var(&current),var(&limit))
+        }else{
+            binary("-",var(&limit),var(&current))
+        };
+        let can_advance=binary("||",cross_zero,binary("<=",step.clone(),distance));
+        let next=binary(if descending{"-"}else{"+"},var(&current),step);
+        let mut loop_body=vec![
+            Statement::Let{name,ty:None,value:var(&current)},
+            Statement::If{
+                condition:can_advance,
+                then_body:vec![assign(&current,next),assign(&done,outside())],
+                else_body:vec![assign(&done,Expr::Boolean(true))],
+            },
+        ];
+        loop_body.extend(body);
+        Statement::Block(vec![
+            Statement::Let{name:current.clone(),ty:None,value:start},
+            Statement::Let{name:limit.clone(),ty:None,value:end},
+            Statement::Let{name:done.clone(),ty:None,value:outside()},
+            Statement::While{
+                condition:Expr::Unary{operator:"!".into(),operand:Box::new(var(&done))},
+                body:loop_body,
+            },
+        ])
+    }
+
     /// Lower `"hello ${expr}!"` string interpolation into `str_concat` chains.
     /// Raw strings (`r"..."`) and escaped `\${` are left untouched.
     pub(super) fn string_expression(&mut self, value: String, span: Range<usize>) -> Result<Expr, Diagnostic> {
