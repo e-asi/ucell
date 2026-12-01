@@ -406,6 +406,23 @@ impl ActorTypeContract{
   if self.actor_type_id!=newer.actor_type_id||newer.version<=self.version{
    return Err(error("Actor contract version or identity mismatch"));
   }
+  // These tables are public contract data. Verify their ordering and
+  // identity uniqueness before relying on binary search/high-water logic.
+  fn validate_ids<'a>(kind:&str,members:impl Iterator<Item=(u32,&'a str)>)->Result<()>{
+   let mut previous=0;
+   let mut names=std::collections::HashSet::new();
+   for (id,name) in members{
+    if id<=previous||name.is_empty()||!names.insert(name){
+     return Err(error(format!("invalid {kind} stable ID table: {name} ({id})")));
+    }
+    previous=id;
+   }
+   Ok(())
+  }
+  for contract in [self,newer]{
+   validate_ids("Actor state",contract.state.iter().map(|f|(f.id,f.name.as_str())))?;
+   validate_ids("Actor Handler",contract.handlers.iter().map(|h|(h.id,h.name.as_str())))?;
+  }
   // A source rename is a removal plus a new field, not permission
   // to reinterpret an existing field ID as a different logical member.
   // Preserve names' IDs even during explicit state migration. New
@@ -933,6 +950,18 @@ impl ActorTypeContract{
   assert!(old.require_upgrade_handlers(&newer).unwrap_err().0.contains("reuses"));
   let mut newer=compile("flags:bool=true",2);
   newer.state[0].id=3;
+  assert!(old.require_upgrade_handlers(&newer).unwrap_err().0.contains("stable ID"));
+ }
+ #[test]
+ fn upgrade_identity_table_rejects_duplicate_names_and_nonmonotonic_ids(){
+  let old=compile("",1);
+  let mut newer=compile("flags:bool=true",2);
+  newer.state.push(newer.state[0].clone());
+  assert!(old.require_upgrade_handlers(&newer).unwrap_err().0.contains("stable ID"));
+  let mut newer=compile("flags:bool=true",2);
+  let mut duplicate=newer.handlers[0].clone();
+  duplicate.id=newer.handlers.last().unwrap().id+1;
+  newer.handlers.push(duplicate);
   assert!(old.require_upgrade_handlers(&newer).unwrap_err().0.contains("stable ID"));
  }
  #[test]
