@@ -721,6 +721,12 @@ impl Parser<'_>{
     if patterns.len()>=32{return self.fail("function head exceeds 32 pattern alternatives");}
     patterns.push(self.case_pattern()?);
    }
+   if patterns.len()>1{
+    let expected=patterns[0].binding_names(binding.as_deref());
+    if patterns.iter().skip(1).any(|p|p.binding_names(binding.as_deref())!=expected){
+     return self.fail("function-head pattern alternatives must bind identical names");
+    }
+   }
    let ty=if self.eat(":"){Some(self.ty()?)}else{None};
    items.push(ClauseHeadPattern{patterns,binding,alias,ty});
    if !self.eat(","){break;}
@@ -733,7 +739,9 @@ impl Parser<'_>{
   &mut self,name:String,public:bool,async_flag:bool,named_source:bool,decl_loc:SourceLoc,
   generics:(Vec<String>,Vec<Option<String>>),
  )->Result<Function,Diagnostic>{
-  let (type_params,type_bounds)=generics;
+  let (type_params,mut type_bounds)=generics;
+  let mut where_clause=Vec::new();
+  let previous_where=self.where_scope.clone();
   struct RawClause{
    patterns:Vec<(Pattern,Option<String>)>,
    heads:Vec<ClauseHeadPattern>,
@@ -784,6 +792,14 @@ impl Parser<'_>{
       output=Some(out);
      }
     }
+    if self.at("where"){
+     if !clauses.is_empty(){return self.fail("declare function-head where constraints on the first clause");}
+     where_clause=self.where_clause(&type_params,&mut type_bounds)?;
+     for (name,bound) in type_params.iter().zip(&type_bounds){
+      if let Some((_,slot))=self.type_scope.iter_mut().rev().find(|(n,_)|n==name){slot.clone_from(bound);}
+     }
+     self.where_scope.extend(where_clause.clone());
+    }
     let guard=if self.eat("when"){Some(self.expression(0)?)}else{None};
     self.expect("->")?;
     let mut body=Vec::new();
@@ -820,6 +836,7 @@ impl Parser<'_>{
   })();
   let finished_spans=std::mem::replace(&mut self.current_spans,previous_spans);
   self.macros.function=previous_function;
+  self.where_scope=previous_where;
   res?;
   let arity=arity.unwrap_or(1);
   let resolved_output=output.flatten();
@@ -906,7 +923,7 @@ impl Parser<'_>{
    };
    let Expr::Case{scrutinee,arms}=lowered else{return self.fail("invalid lowered function head");};
    let body=vec![Self::lower_case(*scrutinee,arms,resolved_output.is_some())];
-   return Ok(Function{name,type_params,type_bounds,where_clause:Vec::new(),
+   return Ok(Function{name,type_params,type_bounds,where_clause,
     is_async:async_flag,public,message_id:None,params,output:resolved_output,body});
   }
 
@@ -962,14 +979,11 @@ impl Parser<'_>{
     }
    }
    let lower_clause=|clause:RawClause,skip_col:Option<usize>|->Vec<Statement>{
-    let mut cond:Option<Expr>=None;
+    let mut conditions=Vec::new();
     let mut bindings=Vec::new();
     for (idx,(pat,binding)) in clause.patterns.iter().enumerate(){
      if let Some(c)=(skip_col!=Some(idx)).then(||pat_cond(&param_names[idx],pat)).flatten(){
-      cond=Some(match cond{
-       None=>c,
-       Some(prev)=>Expr::Binary{operator:"&&".into(),left:Box::new(prev),right:Box::new(c)},
-      });
+      conditions.push(c);
      }
      if let Pattern::Variant{name:vname,binding:Some(vbind)}=pat{
       if vbind!="_"{
@@ -985,6 +999,12 @@ impl Parser<'_>{
       bindings.push(Statement::Let{name:b.clone(),ty:None,value:Expr::Variable(param_names[idx].clone())});
      }
     }
+    fn conjunction(tests:&mut [Expr])->Expr{
+     if tests.len()==1{return std::mem::replace(&mut tests[0],Expr::Boolean(true));}
+     let (left,right)=tests.split_at_mut(tests.len()/2);
+     Expr::Binary{operator:"&&".into(),left:Box::new(conjunction(left)),right:Box::new(conjunction(right))}
+    }
+    let cond=(!conditions.is_empty()).then(||conjunction(&mut conditions));
     let mut matched_body=clause.body;
     if resolved_output.is_none()&&!matches!(matched_body.last(),Some(Statement::Return(_))){
      matched_body.push(Statement::Return(None));
@@ -1054,7 +1074,7 @@ impl Parser<'_>{
     clauses.into_iter().flat_map(|clause|lower_clause(clause,None)).collect()
    }
   };
-  Ok(Function{name,type_params,type_bounds,where_clause:Vec::new(),is_async:async_flag,public,message_id:None,params,output:resolved_output,body})
+  Ok(Function{name,type_params,type_bounds,where_clause,is_async:async_flag,public,message_id:None,params,output:resolved_output,body})
  }
  fn arrow_body(&mut self, close:&str, tail:BlockTail)->Result<Vec<Statement>,Diagnostic>{
   let mut body=Vec::new();
@@ -1206,6 +1226,12 @@ impl Parser<'_>{
    while self.eat("|"){
     if alternatives.len()>=256{return self.fail("case exceeds 256 pattern alternatives");}
     alternatives.push(self.case_pattern_with_alias()?);
+   }
+   if alternatives.len()>1{
+    let expected=alternatives[0].0.binding_names(alternatives[0].1.as_deref());
+    if alternatives.iter().skip(1).any(|(p,a)|p.binding_names(a.as_deref())!=expected){
+     return self.fail("case pattern alternatives must bind identical names");
+    }
    }
    let mut iter=alternatives.into_iter();
    let (first_pat,first_alias)=iter.next().expect("at least one case pattern");
@@ -2849,6 +2875,23 @@ mod tests{
   let source=format!("choose(Some(v): Option<i64>, {rest}): i64 -> v; choose(_: Option<i64>, {rest}): i64 -> 0.");
   assert!(parse(&source).is_ok(),"wide head rejected");
   assert!(parse("choose<T>(x: T, true: bool): T -> x; choose(x: T, false: bool): T -> x.").is_ok());
+ }
+ #[test]
+ fn alternative_binding_names_are_checked_before_branch_duplication(){
+  let invalid=[
+   "f(x: Option<i64>): i64 -> case x of Some(v) | None -> 0; _ -> 1 end.",
+   "f(Some(v) | None: Option<i64>): i64 -> 0; f(_: Option<i64>): i64 -> 1.",
+  ];
+  for source in invalid{
+   let errors=parse(source).expect_err("incompatible pattern bindings");
+   assert!(errors.iter().any(|e|e.message.contains("identical names")),"{errors:?}");
+  }
+ }
+ #[test]
+ fn generic_multi_clause_retains_where_constraints(){
+  let p=parse("choose<T>(true: bool, x: T): T where T: Integer -> x; choose(false: bool, x: T): T -> x.").unwrap();
+  let Item::Function(f)=&p.items[0]else{panic!("expected function")};
+  assert_eq!(f.type_bounds[0].as_deref(),Some("Integer"));
  }
  #[test]
  fn syn_export_resolves_before_overload_mangling(){
